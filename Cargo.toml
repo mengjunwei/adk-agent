@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# 内部 crate
+util = { path = "crates/util" }
+util-id = { path = "crates/util-id" }
+util-crypto = { path = "crates/util-crypto" }
+util-redact = { path = "crates/util-redact" }
+config = { path = "crates/config" }
+telemetry = { path = "crates/telemetry" }
+# 外部依赖（版本唯一来源）
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "0.8"
+thiserror = "2"
+uuid = { version = "1.29", features = ["v7", "serde"] }
+aes-gcm = "0.10"
+argon2 = "0.5"
+jsonwebtoken = "9"
+base64 = "0.22"
+figment = { version = "0.10", features = ["toml", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+hex = "0.4"
+regex = "1"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+await_holding_lock = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
