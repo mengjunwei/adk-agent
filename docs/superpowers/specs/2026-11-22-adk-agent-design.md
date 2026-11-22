@@ -1,8 +1,8 @@
-# adk-agent 总体设计方案（v4，含两轮对抗性审查修订 + 组装澄清）
+# adk-agent 总体设计方案
 
 > 日期：2026-11-22
-> 状态：已完成两轮 4 视角对抗性审查（R1：一致性/技术可行性/需求覆盖/完备性，5 blocker+19 major+13 minor；R2：修复核验+新矛盾扫描，2 blocker+4 major+10 minor），全部修复；v4 按用户澄清补能力域 feature 组装与 MCP 范围修正
-> 定位：全新 Rust 智能体平台（多端智能体会话/工具/安全/权限/模型管理），工程实现与组织方式均为全新设计，无历史包袱。
+> 状态：定稿（已经多视角对抗性评审收敛，可进入实现计划）
+> 定位：全新 Rust 智能体平台（多端智能体会话/工具/安全/权限/模型管理），从零设计，无任何历史包袱与存量约束。
 
 ---
 
@@ -19,8 +19,8 @@
 7. 所有模块拆**子 crate**，按编译目标/部署形态/CPU 架构裁剪
 8. 表设计针对**性能优化**（高并发写入、大容量演进、三库可移植）
 9. **零重复代码**：函数抽离、类型唯一源、trait 扩展点依赖倒置
-10. **零历史包袱**（命名、结构、依赖均全新；crate 命名避免与任何既有内部项目前缀冲突。`mcp`、`worktree` 等为行业通用术语，属全新实现）
-11. V1 范围（用户拍板）：MVP 分层 —— **不做知识库 RAG、不做微信通道**（架构预留扩展点）；MCP 为 V1 核心、仅前端管理页后置（详见 D6 澄清）
+10. **零历史包袱**：命名、结构、依赖均为全新设计（`mcp`、`worktree` 等为行业通用术语，属全新实现）
+11. V1 范围（用户拍板）：MVP 分层 —— **不做知识库 RAG、不做 IM 通道**（架构预留扩展点）；MCP 为 V1 核心、仅前端管理页后置（详见 D6）
 
 **V1 显式非目标**（防止范围漂移）：i18n 多语言界面与时区偏好设置（服务端全 UTC，前端按浏览器本地时区渲染为默认行为）、租户级配额与限流、平台级 token 计费面板、移动端（iOS/Android）、存量外部系统数据迁移（**不提供**，全新部署）。
 
@@ -33,7 +33,7 @@
 | D3 | 桌面 App 定位 | **混合双模式**：默认进程内嵌服务（本地 SQLite 可离线）；可切换连接远程集群（纯客户端，不入集群） |
 | D4 | 集群规模 | **大规模 + 强一致**：chitchat 发现 + openraft 权威元数据/Leader 选举 + 共享 DB 事务 |
 | D5 | 多租户 | **显式 tenant_id 列** + 自研租户作用域网关（兼作分片键） |
-| D6 | V1 范围 | MVP 分层，无 KB、无微信。**澄清（2026-11-22）**：MCP 属 V1 核心能力（plugin/skill 域依赖其客户端层），仅**前端管理页面**后置（管理 API 保留，前端页面二期） |
+| D6 | V1 范围 | MVP 分层：无知识库 RAG、无 IM 通道。MCP 属 V1 核心能力（plugin/skill 域依赖其客户端层），仅**前端管理页面**后置（管理 API 保留，前端页面二期） |
 | D7 | 架构方案 | **模块化单体 + 协议内核分层**（见 §1.0；否决微服务/微内核，防止实现向每域一服务漂移） |
 
 ## 0.2 选型依据（2026-11-22 查证；实现前须按 crates.io 复核版本）
@@ -43,11 +43,11 @@
 | ORM | SeaORM 2.0（底层 sqlx 0.9） | 2.0.4 | 唯一"一码三库"主流 async ORM；迁移按方言分支；热点路径可回落 sqlx 裸 SQL |
 | 主键 | UUIDv7（uuid crate，应用层生成） | 1.29 | 时间有序、多节点免协调；IdGenerator trait 可插拔雪花 |
 | 对象存储 | object_store trait + RustFS（Apache 2.0） | 0.14.2 / 1.0 | 单机 LocalFileSystem 零依赖起步，集群切 S3 后端；备选 Garage（AGPL 需法务确认） |
-| 节点发现 | chitchat（SWIM/Scuttlebutt） | **0.11.0**（crates.io 实查 2026-11-22；此前调研所称 0.14 系误报） | Quickwit 生产验证；秒级收敛；gossip 携带负载 KV |
+| 节点发现 | chitchat（SWIM/Scuttlebutt） | **0.11.0**（crates.io 实查 2026-11-22） | Quickwit 生产验证；秒级收敛；gossip 携带负载 KV |
 | 强一致 | openraft | **0.9.24**（0.10 线均为 alpha 预发布，不采用） | Databend 生产验证（0.9 系）；仅 cluster profile 引入；trait 门面隔离 |
 | 缓存客户端 | redis-rs（覆盖 Redis/Valkey/Dragonfly） | 活跃 | 官方参与维护；fred 已停更 21 个月仅作备选 |
 | 内存缓存 | moka | - | Caffeine 风格并发缓存 |
-| 队列 | **V1 不引入 apalis**；周期任务由 Raft Leader 节点 tokio interval 驱动 | - | 消除三处表述分歧的权威定稿；二期 scheduler 域落地时再评估 apalis（trait 门面隔离 0.x 风险） |
+| 队列 | **V1 不引入 apalis**；周期任务由 Raft Leader 节点 tokio interval 驱动 | - | 周期任务轻量自持；二期 scheduler 域落地时再评估 apalis（trait 门面隔离 0.x 风险） |
 | Web 框架 | axum | 0.8 | SSE 一流支持；与 tower 生态协同 |
 | 桌面壳 | Tauri 2 | stable | 三桌面平台成熟；移动端为非目标 |
 
@@ -95,7 +95,9 @@ adk-agent/
 │  └─ desktop/          Tauri 2 桌面壳（内嵌 server-core、托盘/更新/快捷键 isTauri 门控）
 ├─ bins/
 │  ├─ server/           无头集群节点二进制（axum + ServeDir，无 GUI/WebView 依赖）
-│  └─ admin-cli/        bootstrap 引导 / 迁移执行 / 用户租户管理 / 集群诊断 / 密钥轮换 / 备份校验
+│  └─ admin-cli/        bootstrap 引导 / 迁移执行 / 用户租户管理 / mcp 配置管理
+│                       （add/list/patch/enable/probe/import，直写 DB + 进程内 KeyProvider
+│                       加密 env/headers，不依赖服务在线）/ 集群诊断 / 密钥轮换 / 备份校验
 ├─ crates/
 │  ├─ 基础设施层（零业务语义，不依赖任何业务 crate）
 │  │  ├─ util           错误码分段信封 + AppResult + 通用工具（全项目唯一错误出口，见 §2.5）
@@ -103,11 +105,11 @@ adk-agent/
 │  │  ├─ util-crypto    AES-256-GCM 信封加密 / JWT 签发校验 / argon2id facade
 │  │  │                 KeyProvider trait（env / KMS / Vault 适配，支持轮换）
 │  │  ├─ util-redact    脱敏与日志掩码（工具输出治理第三段复用）
-│  │  ├─ config         分层配置（默认值+profile+env 覆盖链）+ JSON Schema 导出（见 §6）
+│  │  ├─ config         分层配置（默认值+profile+env 覆盖链）+ JSON Schema 导出（见 §5.5）
 │  │  └─ telemetry      tracing/OTLP + trace context 编解码（W3C；跨节点传播由 bus 执行）
 │  ├─ 数据与持久化层（统一 ORM）
 │  │  ├─ db-core        SeaORM 连接工厂 / 方言探测 / 事务助手 / 读写分离（自研双池路由）
-│  │  │                 / TenantScope 查询网关（统一注入 tenant_id 与软删过滤，见 §2.1.4）
+│  │  │                 / TenantScope 查询网关（统一注入 tenant_id 与软删过滤，见 §2.1 规范 4）
 │  │  │                 / ShardRouter 预留（L3）；feature: sqlite | mysql | postgres
 │  │  │                 （SQLite 写池=1 + busy_timeout）
 │  │  ├─ db-entities    SeaORM 实体：UUIDv7 主键、显式 tenant_id、全 FK 级联（含豁免条款）
@@ -142,6 +144,9 @@ adk-agent/
 │  │  ├─ tools          工具框架：ToolSpec / Router / 并发策略（只读并发副作用串行）
 │  │  │                 / 输出治理三段管线（压缩→截断→脱敏）/ 审批上下文回调
 │  │  ├─ builtin-tools  code 五件套（unified diff + 同文件写锁）/ shell / screenshot / ask_user / env_probe
+│  │  ├─ mcp-client     MCP 客户端核心（L2，agent 工具集运行时能力）：transport（stdio 子进程
+│  │  │                 + StreamableHTTP）/ 连接池惰性建连 / 健康回收 / mcp__{slug}__{tool}
+│  │  │                 命名空间挂载；消费方为 tools 路由与二期 plugin/skill（L3→L2 合法依赖）
 │  │  └─ attachments    入站多模态归一化：图片长边降采样、文档抽取转 Markdown（后端 feature 门控）
 │  ├─ 安全域（平台 crate 按 target 裁剪）
 │  │  ├─ approval       三层管线：ShellRule 匹配 → 会话审批策略 → 沙箱调度
@@ -154,12 +159,13 @@ adk-agent/
 │  │  │                 JWT 短时效 access + refresh 轮换（无黑名单，消除 fail-closed）
 │  │  ├─ authz          组织树 / 角色 / 授权簿 grants / 祖孙闭包继承 / 六步判定 + 短 TTL 缓存
 │  │  ├─ session        会话服务：配置合并 / 历史回放 / fork 语义 / 级联删除（FK 化）
-│  │  ├─ mcp            MCP 客户端（V1 核心：plugin/skill 域依赖此层）：连接池惰性建连 /
-│  │  │                 健康回收 / stdio+HTTP 双 transport
-│  │  │                 mcp__{slug}__{tool} 命名空间挂载（slug 租户内唯一；前端管理页二期）
+│  │  ├─ mcp            MCP 域服务（L3，仅管理面）：mcp_servers 配置 CRUD 服务与 REST、
+│  │  │                 probe 连通性探测、bus 变更失效广播；配置消费走内核 mcp-client
+│  │  │                 （初始配置经 admin-cli 导入；前端管理页二期，范围见 D6）
 │  │  ├─ artifact       出站产物：截图 / 生成文件归属校验、代理读、生命周期回收
-│  │  └─ audit          审计记录服务 + 分区归档（拦截由 http-api 挂 tower layer 调用
-│  │                    audit 的 AuditRecorder 接口——audit 自身不含 axum 代码）
+│  │  └─ audit          审计记录服务 + 分区归档（实现 AuditRecorder 接口——接口定义在
+│  │                    http-api 并经 inventory 注册挂载 tower layer；audit 自身不含
+│  │                    axum 代码；feature 关闭时 layer 无注册者自动 no-op）
 │  └─ 装配层
 │     ├─ server-core    trait→实现 DI 绑定 / 模块生命周期（见 §5）/ solo/cluster 装配 / 入网退网
 │     ├─ http-api       axum REST+SSE：统一信封 / 错误码分段 / 两段式删除 / 上传 / 静态托管
@@ -182,7 +188,7 @@ adk-agent/
 | 业务域 | L3 | 依赖 L0-L2；**域间禁止横向依赖**（共享抽内核或基础设施） |
 | 装配 | L4 | 只被 bins/apps 依赖；依赖全部下层 |
 
-任何 crate 不得依赖 bins/apps；违反分层的 PR 由 CI 断言拦截（§5.4）。
+任何 crate 不得依赖 bins/apps；违反分层的 PR 由 CI 断言拦截（§6.4）。
 
 ### 1.3 编译裁剪（两级 profile × 能力域 feature × 平台 × 架构）
 
@@ -193,20 +199,33 @@ adk-agent/
 | **solo**（默认） | SQLite（WAL、写池=1、busy_timeout、读写分离） | LocalFileSystem（`with_fsync(true)`，见 §3.4） | kv-memory | 无（cluster/consensus 不编译） |
 | **cluster** | MySQL 8+ / PG 14+（读写分离可选） | S3 后端（RustFS/MinIO/AWS） | kv-redis | chitchat + consensus |
 
-**（二）能力域 feature 组装**（adk-rust 式框架组装）：`bins/server`、`apps/desktop` 与 `server-core` 暴露**每个能力域一个同名 feature**，default = V1 全量；关一个域 = 少编译一组 crate（依赖按 feature 声明，不进依赖图）。域服务经 trait 扩展点注册（inventory 链接期收集，zed 模式），feature 关闭时注册代码不参与编译，主装配零 `cfg` 散布：
+**（二）能力域 feature 组装**（参照 adk-rust 框架的 feature 组织方式）：`bins/server`、`apps/desktop` 与 `server-core` 暴露**每个能力域一个同名 feature**，default = V1 全量；关一个域 = 少编译一组 crate（依赖按 feature 声明，不进依赖图）。域服务经 trait 扩展点注册（inventory 链接期收集，zed 模式），feature 关闭时注册代码不参与编译，主装配零 `cfg` 散布：
 
 | feature（bins/server 上） | 拉入的 crate | 关闭影响 |
 |---|---|---|
-| `agent`（不可关） | agent-core/context/tools/builtin-tools/llm-core/llm-openai/llm-anthropic/wire | 对话核心，恒开 |
+| `agent`（不可关） | agent-core/context/tools/builtin-tools/**mcp-client**/llm-core/llm-openai/llm-anthropic/wire/session/transcript | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
 | `auth`（不可关） | authn/authz/db-* | 认证与租户隔离基座，恒开 |
-| `mcp` | mcp | 无外部 MCP 工具集；plugin/skill（二期）依赖此 feature |
-| `attachments` | attachments/artifact/storage 大块路径 | 无图片/文档/截图产物 |
-| `audit` | audit | 无写操作审计（合规部署必开） |
-| `sandbox-*` | approval/sandbox-{linux,windows,macos} | 沙箱降级为审批门（高危部署不建议关） |
+| `mcp` | mcp | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（内核 mcp-client 随 `agent` 恒开）；plugin/skill（二期，feature 图声明 `= ["mcp"]`）依赖此管理面 |
+| `attachments` | attachments/artifact | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
+| `audit` | audit | 审计 tower layer 无注册者，自动 no-op |
+| `sandbox-*` | approval/sandbox-{linux,windows,macos} | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |
 | `oidc` | authn 的 SSO 模块 | 仅本地账号登录 |
 | 二期域（`scheduler`/`skill`/`plugin`/`board`/…） | 各自 crate | 落地时按同模式追加 feature |
 
-裁剪示例：`cargo build -p server --no-default-features --features agent,auth,sandbox-linux` → 最小对话内核；`cargo build -p server --features cluster` → 全量集群节点。前端 SPA 不做编译期裁剪（同一 dist 全功能，按 API 404/权限码隐藏入口）。
+**恒开基座**（不参与能力域裁剪，随 profile 编译）：server-core/http-api/bus/lease/kv-core/telemetry/config/util-*/storage——transcript 大块写入与 lease 租约互斥是 `agent` 恒开链的传递依赖，storage 因此恒开（其 local/s3 后端选择由 profile 决定，与能力域正交）。`bins/admin-cli` 不参与能力域 feature（CLI 按全量编译）：其域相关子命令在目标服务端未编译对应域时给出明确错误指引。
+
+裁剪示例：`cargo build -p server --no-default-features --features agent,auth,sandbox-linux` → 最小对话内核（CI feature 组合测试用同一组合）；`cargo build -p server` → default 全量；`cargo build -p server --features cluster` → 全量集群节点。**apps/desktop 发布产物 = default 全量**（sandbox-* 按 target 自动三选一；桌面为成品 App，不提供编译期裁剪）。前端 SPA 不做编译期裁剪（同一 dist 全功能，入口显隐判定顺序：能力清单为主 → API 404 兜底 → 权限码管可见性，见 §4.1）。
+
+**feature 关闭的连带行为矩阵**（统一策略）：
+
+| 维度 | 策略 |
+|---|---|
+| 数据库迁移 | **恒建全表**：db-migration 属恒开基座，迁移含全部域表且版本号线性递增——feature 只裁服务实现不裁 schema，保证任意组合的库结构一致、后续开启即用 |
+| API 路由 | 域路由经 inventory 注册，feature 关闭 = 编译期不存在；统一回退路由返回 404 + 标准信封（防探测文案） |
+| wire 协议面 | **恒定**：DTO/SSE 事件枚举全部照常导出（TS 类型不随 feature 变化） |
+| 权限码种子 | perm_items 恒定播种全部码（含 `mcp:manage` 等）；feature 关闭时该码无对应端点 |
+| DB 配置 | 域 feature 关闭但 DB 存量配置行存在 → 启动**忽略 + 告警日志**（不报错不加载） |
+| admin-cli | 子命令先探测目标服务端能力（health 能力清单）再执行；域未编译时明确报错指引 |
 
 **（三）平台与架构**：
 - **数据库 feature 与集群 feature 绑定**（solo=SQLite，cluster=MySQL|PG）。单机 MySQL/PG 场景（§2.4 L1）使用 cluster profile 单节点部署——单成员 Raft + 单节点 gossip 合法且无额外运维，写清楚部署文档即可
@@ -221,7 +240,7 @@ adk-agent/
 ### 2.1 全库规范（13 条，面向性能与三库可移植性）
 
 1. **主键**：单列代理主键一律 UUIDv7（应用层生成）；纯关联表与 append-only 事实表允许**租户内复合主键**（如 session_events 的 (session_id, ordinal)）。存储：PG `uuid` / MySQL `BINARY(16)` / SQLite `BLOB`，ORM 归一
-2. **外键**：业务库内关联列全 FK + ON DELETE（CASCADE 或 RESTRICT）。**豁免条款**（两类）：① 独立协调库白名单表（见 2.4）的跨库引用不建 FK，引用完整性由应用层校验；② **分区表不建 FK**（MySQL 分区 InnoDB 不支持外键，ERROR 1506），级联删除由应用层执行（session 域删除与 TTL 归档任务负责清理 session_events）
+2. **外键**：业务库内关联列全 FK + ON DELETE（CASCADE 或 RESTRICT）。**豁免条款**（两类）：① 独立协调库白名单表（见 §2.4）的跨库引用不建 FK，引用完整性由应用层校验；② **分区表不建 FK**（MySQL 分区 InnoDB 不支持外键，ERROR 1506），级联删除由应用层执行（session 域删除与 TTL 归档任务负责清理 session_events）
 3. **列宽/命名统一**：`*_id` 一律 16 字节二进制
 4. **显式 `tenant_id`**：所有业务表（含 session_events）带 tenant_id 列，写入时随上级实体带入；查询经 db-core 的 **TenantScope 查询网关**统一注入（自研 Repository 模式：域 crate 只经网关访问实体，禁止直接 `Entity::find()`，CI clippy 自定义规则强制）。无 tenant_id 的纯关联表（org_unit_members 等）经上级表 join 实现租户过滤，网关封装此路径。**注意**：SeaORM 无全局查询过滤器（QueryFilter 只是逐查询条件 trait，官方 issue 长期未落地），网关为自研组件，工作量已计入
 5. 布尔统一 BOOLEAN；枚举统一 SMALLINT + CHECK（三库公共子集，禁 PG 专属语法如 `CHECK ANY(ARRAY)`、部分索引 `WHERE`）
@@ -263,7 +282,7 @@ session_events (                                -- transcript 事实源，append
                                                 -- checkpoint/model_switched/compacted/artifact/steer/
                                                 -- run_started/run_finished/run_error/
                                                 -- run_interrupted/approval_requested
-                                                -- （与 §4.1 SSE 事件映射表一一对应）
+                                                -- （其中 13 种与 §4.1 SSE 事件映射表一一对应；checkpoint/model_switched 为服务端内部事件，不经 SSE 下发）
   role           smallint NULL,                 -- 1 user / 2 assistant / 3 system / 4 tool
   agent_path     varchar(128) NOT NULL DEFAULT '',  -- 子代理路径（二期预留，root=''）
   text           text NULL,                     -- ≤64KB 内联
@@ -472,18 +491,18 @@ REST（统一信封 `{code, message, data}`；**除登录/refresh 外全部 Bear
 | SSE 事件（前端消费） | 落库 kind（session_events） | 说明 |
 |---|---|---|
 | run_started / run_finished | run_started / run_finished | **落库**：接管方据此区分"进行中/已结束" |
-| run_error | run_error（11 号之后的追加值） | 落库；ErrorEnvelope 存 meta |
-| run_interrupted（新增 SSE 事件，共 13 种） | run_interrupted | 优雅关停写入；**非优雅宕机由接管方取得租约后补写** |
+| run_error | run_error | 落库；ErrorEnvelope 存 meta |
+| run_interrupted（SSE 事件共 13 种） | run_interrupted | 优雅关停写入；**非优雅宕机由接管方取得租约后补写** |
 | text_delta / thinking_delta | message / thinking（终态） | 增量不落库，仅终态落库 |
 | tool_call_started / tool_call_finished | tool_call / tool_result | 终态落库 |
-| approval_requested | approval_requested（追加 kind） | 落库：重启后未决审批可恢复 |
+| approval_requested | approval_requested | 落库：重启后未决审批可恢复 |
 | context_usage / context_compacted | usage / compacted | 落库 |
 | artifact_created | artifact | 落库（meta 含 object_key/digest） |
 | steer_accepted | steer | 落库 |
 
 | 域 | 端点 | 说明 |
 |---|---|---|
-| 健康 | GET /api/health | 探针（无鉴权） |
+| 健康 | GET /api/health | 探针（无鉴权）。响应定稿：`{status, version, capabilities: ["agent","auth","mcp","attachments","audit",…]}`——能力名与 feature 名一一对应，类型入 wire 并 ts-rs 导出；无鉴权暴露的仅为此粗粒度能力布尔清单（信息泄露面可接受） |
 | 认证 | POST /api/auth/login、/refresh、/logout；GET /api/auth/me | 本地账号；OIDC 回调 feature 门控 |
 | 会话 | GET/POST /api/sessions、PATCH/DELETE /api/sessions/{id} | 列表分页/创建/改名配置/两段式删除 |
 | 运行 | POST /api/sessions/{id}/run（SSE）、POST .../steer、POST .../cancel | 单活跃 run；steer 打断 |
@@ -491,16 +510,16 @@ REST（统一信封 `{code, message, data}`；**除登录/refresh 外全部 Bear
 | 审批 | POST /api/runs/{id}/approve、POST /api/ask-answer | 反向 REST（带 run 幂等键，处理"run 已结束"竞态→幂等丢弃并回执） |
 | 上传 | POST /api/uploads（≤20MB）、GET /api/files/{id} | 归属校验代理读 |
 | 模型 | GET/POST/PATCH/DELETE /api/providers、/api/models；POST /api/providers/{id}/probe | 探测模型列表 |
-| MCP | GET/POST/PATCH/DELETE /api/mcp-servers；POST .../probe | 管理 API 保留（供 admin-cli 与二期页面）；**V1 前端无管理页**，初始配置经 admin-cli/迁移种子导入；连通性探测 |
+| MCP | GET/POST/PATCH/DELETE /api/mcp-servers；POST .../probe | 管理 API（供 admin-cli 与二期页面，以 `mcp` feature 开启为前提）；**V1 前端无管理页**；初始配置经 admin-cli `mcp import`（JSON/TOML 文件导入，密钥现场加密直写 DB，不依赖服务在线）；桌面 solo 经首访向导可选步骤导入后调内嵌服务此 API；连通性探测 |
 | 规则 | GET/POST/DELETE /api/shell-rules、/api/approval-rules | 管理面 |
 | 审计 | GET /api/audit-logs | 分页（管理权限） |
 | 管理 | GET/POST… /api/org-units、/roles、/users、/tenants、/grants；GET /api/perm-tree（只读） | 管理面 CRUD；权限码见命名规范 |
 
-**V1 SSE 事件枚举**（从旧 17 种裁剪为 13 种；全部 ts-rs 导出）：`run_started`、`run_finished`、`run_error`（含 ErrorEnvelope）、`run_interrupted`（本节点优雅关停或接管方补写的中断通知）、`text_delta`、`thinking_delta`、`tool_call_started`、`tool_call_finished`、`approval_requested`（合并 shell 审批与确认）、`context_usage`、`context_compacted`、`artifact_created`、`steer_accepted`。（裁掉：子代理活动流/goal 更新/异步用户消息——随二期域回归。）
+**V1 SSE 事件枚举**（定稿 13 种；全部 ts-rs 导出）：`run_started`、`run_finished`、`run_error`（含 ErrorEnvelope）、`run_interrupted`（本节点优雅关停或接管方补写的中断通知）、`text_delta`、`thinking_delta`、`tool_call_started`、`tool_call_finished`、`approval_requested`（合并 shell 审批与确认）、`context_usage`、`context_compacted`、`artifact_created`、`steer_accepted`。（子代理活动流/goal 更新/异步用户消息等事件——随二期域扩展。）
 
 **权限码命名规范**（perm_items 种子清单遵循，`域:动作` 二段式小写下划线）：V1 管理面至少包含 `session:manage_any`（代管他人会话）、`audit:read`（审计检索）、`org:manage`（组织/角色/用户管理）、`tenant:manage`（租户管理）、`rules:manage`（shell/审批规则管理）、`provider:manage`（模型供应商管理）、`mcp:manage`（MCP server 管理，V1 供 admin-cli/API 消费）；新增码按需追加并登记于迁移（§5.3）。`/api/perm-tree` 为**只读**端点（权限码维护只经迁移，无 POST 写路径）。
 
-**V1 前端页面范围**：登录、会话列表、聊天（流式/审批卡/附件/工具卡）、会话设置、个人设置、模型供应商配置。**管理面页面（组织/角色/用户/租户/授权/MCP/审计检索）与 MCP 管理页为二期**——V1 期间这些 API 由 admin-cli 与运维消费；前端对未授权/未启用入口按权限码与 feature 探测（`GET /api/health` 返回能力清单）隐藏。
+**V1 前端页面范围**：登录、会话列表、聊天（流式/审批卡/附件/工具卡）、会话设置、个人设置、模型供应商配置。**管理面页面（组织/角色/用户/租户/授权/审计检索/规则管理/MCP 管理）为二期**——V1 期间这些 API 由 admin-cli 与运维消费；前端对未授权/未启用入口的显隐判定顺序：能力清单（health capabilities）为主 → API 404 兜底 → 权限码管可见性。
 
 ### 4.2 通信与渲染
 
@@ -529,7 +548,7 @@ config → telemetry → db(迁移校验) → kv → storage → lease → clust
 
 ### 5.2 优雅关停（严格逆序）
 
-1. http 停止接新连接/新 run；存量 run 给截止窗口（默认 30s），未完成**写中断标记事件**（steer kind 扩展 `run_interrupted`）供其他节点接管重放
+1. http 停止接新连接/新 run；存量 run 给截止窗口（默认 30s），未完成**写中断标记事件**（独立 kind：`run_interrupted`）供其他节点接管重放
 2. SSE 连接排空（发 `run_error` + 关闭提示）
 3. 释放全部租约（主动让渡，不等超时）
 4. Raft：Leader 先 transfer 再快照关停（仅 cluster）
@@ -541,7 +560,7 @@ config → telemetry → db(迁移校验) → kv → storage → lease → clust
 ### 5.3 首次部署引导
 
 - **服务器形态**：`admin-cli bootstrap`（幂等可重入）——创建首租户 + 首管理员 + 写种子 perm_items + 绑定超管角色；种子权限码维护方式：迁移内固定清单 + 版本升级追加规则（不修改既有行）
-- **桌面 solo**：首访向导创建本地管理员（argon2id）
+- **桌面 solo**：首访向导创建本地管理员（argon2id），可选步骤导入 MCP server 配置（本地文件 → 调内嵌服务 /api/mcp-servers）
 - **显式声明**：不提供存量数据迁移工具（全新部署）
 
 ### 5.4 备份与恢复
@@ -558,7 +577,7 @@ admin-cli 提供 `backup`（触发/编排）与 `restore-verify`（恢复演练�
 
 **二分原则：部署拓扑与凭证进文件，租户业务配置进 DB**（llm_providers/mcp_servers/shell_rules 等表即第二层配置）。
 
-**profile × 配置段交叉校验**：config crate 在加载后校验——profile 不匹配的段（如 solo 下出现 `[cluster]` 或 `database.backend=mysql`）**启动报错**而非静默忽略（防配置漂移）；solo 下 `[database]/[storage]/[kv]` 全部省略时取默认值（SQLite 本地文件 / LocalFileSystem / kv-memory），即零配置启动。
+**profile × 配置段交叉校验**：config crate 在加载后校验——profile 不匹配的段（如 solo 下出现 `[cluster]` 或 `database.backend=mysql`）**启动报错**而非静默忽略（防配置漂移）；solo 下 `[database]/[storage]/[kv]` 全部省略时取默认值（SQLite 本地文件 / LocalFileSystem / kv-memory），即零配置启动。**profile × 编译期 feature 校验**：配置为 cluster 但二进制未编译 `cluster` feature 时，config 于加载期报错（能力未编译入本二进制）。
 
 cluster 最小配置示例（合法 TOML，JSON Schema 导出供编辑器校验）：
 
@@ -627,6 +646,7 @@ DB 内配置读取路径：启动加载 + 变更后经 bus 失效广播热生效
 | LLM | Provider trait + VCR 录制回放（CI 不烧真钱） |
 | 集群 | 单进程多节点（内存 gossip/raft）+ 故障注入（宕机/脑裂/时钟漂移对租约与接管） |
 | consensus | RaftStorage SQLite 追加吞吐基准（§3.2） |
+| MCP | mock MCP server（进程内 stdio echo + 容器化 http 双 transport）集成测试：建连/probe/不可用摘除/配置变更 bus 失效广播热生效 |
 | 沙箱 | 每平台逃逸对抗测试 |
 | 前端 | 组件测试 + 长会话性能基准 |
 | 工程 | workspace clippy deny 40+；lib crate deny print_stdout；cargo-shear 未用依赖清理 |
@@ -641,11 +661,11 @@ telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace contex
 - 桌面：Windows 签名 / macOS 公证 / Linux AppImage+deb+rpm；自动更新通道
 - 服务器：Docker multi-arch（amd64+arm64）+ systemd unit；admin-cli 迁移/bootstrap 流水线
 - 版本纪律：wire 版本协商；schema N-1 兼容窗口；0.x 依赖（chitchat/openraft）锁次版本 + trait 门面隔离
-- **工程治理**：`docs/adr/` 目录 + 纪律"架构级决策必须落 ADR"（本设计为 ADR-0001 前置输入）；zed 实践来源标注：workspace 集中依赖/lints（zed）、default-members（zed）、协议类型导出（codex）、InProcessClient（codex）、test-support feature（zed collab）
+- **工程治理**：`docs/adr/` 目录 + 纪律"架构级决策必须落 ADR"（本设计为 ADR-0001 前置输入）；实践来源标注——workspace 集中依赖/lints（zed）、default-members（zed）、协议类型导出（codex）、InProcessClient（codex）、test-support feature（zed collab）、能力域 feature 组装（adk-rust 公开框架的 feature 组织方式）、rAF 合帧/sccache（社区通用实践）
 
 ## 7. 二期路线图（trait 扩展点已预留；本清单为二期范围的唯一权威源，散落各章的"二期"标注以本清单为准）
 
-multi-agent 子代理树（agent_path 列已预留；子代理活动流/goal SSE 事件随之回归）→ scheduler（届时评估 apalis，Queue trait 的首个消费者）/goal/board → memory/skill/plugin（skill 与 plugin 依赖 `mcp` feature 的客户端层，V1 已就位）→ project 共享工作区 + worktree → a2a/acp → channel（微信等）→ kb + vector（若届时需要）→ 移动端评估 → i18n/配额限流 → **管理面前端页面（组织/角色/用户/租户/授权/MCP/审计检索，API 均已就位）** → kv-disk（redb 离线持久后端）→ L4 分析卸载（exporter trait / Parquet）。
+multi-agent 子代理树（agent_path 列已预留；子代理活动流/goal SSE 事件随之回归）→ scheduler（届时评估 apalis，Queue trait 的首个消费者）/goal/board → memory/skill/plugin（依赖内核 mcp-client，V1 已就位）→ project 共享工作区 + worktree → a2a/acp → channel（IM 通道接入）→ kb + vector（若届时需要）→ 移动端评估 → i18n/配额限流 → **管理面前端页面（组织/角色/用户/租户/授权/规则/审计检索/MCP 管理，API 均已就位）** → kv-disk（redb 离线持久后端）→ L4 分析卸载（exporter trait / Parquet）。
 
 ## 8. 风险与对策
 
@@ -658,7 +678,7 @@ multi-agent 子代理树（agent_path 列已预留；子代理活动流/goal SSE
 | chitchat 0.11 | 发现层非权威，视图过期由 Raft+租约仲裁，升级影响面小 |
 | Tauri Linux 兼容（webkit2gtk 要求新发行版） | CI 多发行版矩阵 + 环境变量绕行清单；服务器形态绝不跑 Tauri |
 | SSE 经企业代理被缓冲 | 禁用代理缓冲 + HTTP/2；保留 WS 降级路径（同一连接层） |
-| 全量自研工程量重 | MVP 分层 + 扩展点预留；V1 不含 KB/微信/多智能体树 |
+| 全量自研工程量重 | MVP 分层 + 扩展点预留；V1 不含 KB/IM 通道/多智能体树 |
 | 本地 blob 掉电丢件（Windows） | with_fsync(true) + digest 读校验 + 两阶段 GC（§3.4） |
 | Garnet 部署无 STREAMS | 能力矩阵启动探测，队列路径禁用并降级（§3.3） |
 
