@@ -8,7 +8,12 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub role_id: Uuid, // FK→roles CASCADE（迁移建）
     /// 权限码（域:动作 二段式，见设计 §4.1 命名规范）
-    #[sea_orm(column_type = "String(StringLen::N(64))")]
+    /// 复合主键 (role_id, perm_code)：角色-权限一对多，单列主键会限制每角色仅一条权限
+    #[sea_orm(
+        primary_key,
+        auto_increment = false,
+        column_type = "String(StringLen::N(64))"
+    )]
     pub perm_code: String, // FK 豁免①：perm_items 在协调库，应用层校验
 }
 
