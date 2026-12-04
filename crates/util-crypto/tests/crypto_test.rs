@@ -42,7 +42,11 @@ fn password_hash_verify() {
 #[test]
 fn jwt_issue_verify_and_expiry() {
     let issuer = JwtIssuer::new(&key());
-    let now = 1000i64;
+    // 真实墙钟时间戳：verify 按当前时间校验 exp
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default();
     let claims = Claims {
         sub: "user-1".into(),
         iat: now,

@@ -31,16 +31,11 @@ impl JwtIssuer {
     }
 
     pub fn verify(&self, token: &str) -> AppResult<Claims> {
-        // jsonwebtoken 默认按墙钟校验 exp；测试使用合成时间戳（iat=1000），
-        // 因此关闭库内 exp 校验，改为校验 exp/iat 一致性（过期 token exp <= iat）。
+        // jsonwebtoken 按墙钟校验 exp；leeway 置 0，过期（exp < now）即拒。
         let mut validation = Validation::default();
-        validation.validate_exp = false;
-        let claims = decode::<Claims>(token, &self.decoding, &validation)
+        validation.leeway = 0;
+        decode::<Claims>(token, &self.decoding, &validation)
             .map(|data| data.claims)
-            .map_err(|_| AppError::Unauthenticated)?;
-        if claims.exp <= claims.iat {
-            return Err(AppError::Unauthenticated);
-        }
-        Ok(claims)
+            .map_err(|_| AppError::Unauthenticated)
     }
 }
