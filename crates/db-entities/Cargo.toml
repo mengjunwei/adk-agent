@@ -10,6 +10,18 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["sqlite"]
+sqlite = ["sea-orm/sqlx-sqlite"]
+mysql = ["sea-orm/sqlx-mysql"]
+postgres = ["sea-orm/sqlx-postgres"]
+test-support = []
 
 [dependencies]
+db-core.workspace = true
+sea-orm.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
