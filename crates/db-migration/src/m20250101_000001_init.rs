@@ -15,6 +15,7 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let backend = manager.get_database_backend();
         // 建表顺序按 FK 依赖：tenants → users → 其余身份域 → 模型域 → 工具安全域 → 文件域 → 集群域
         manager.exec_stmt(create_tenants()).await?;
         manager.exec_stmt(create_users()).await?;
@@ -30,7 +31,7 @@ impl MigrationTrait for Migration {
         manager.exec_stmt(create_llm_providers()).await?;
         manager.exec_stmt(create_llm_models()).await?;
         manager.exec_stmt(create_mcp_servers()).await?;
-        manager.exec_stmt(create_approval_rules()).await?;
+        manager.exec_stmt(create_approval_rules(backend)).await?;
         manager.exec_stmt(create_shell_rules()).await?;
         manager.exec_stmt(create_attachments()).await?;
         manager.exec_stmt(create_nodes()).await?;
@@ -38,7 +39,7 @@ impl MigrationTrait for Migration {
         manager.exec_stmt(create_leases()).await?;
         manager.exec_stmt(create_sessions()).await?;
         // 分区表：按后端分支
-        match manager.get_database_backend() {
+        match backend {
             DatabaseBackend::Postgres => {
                 create_session_events_postgres(manager).await?;
                 create_audit_logs_postgres(manager).await?;
@@ -840,7 +841,16 @@ fn create_mcp_servers() -> TableCreateStatement {
         .to_owned()
 }
 
-fn create_approval_rules() -> TableCreateStatement {
+fn create_approval_rules(backend: DatabaseBackend) -> TableCreateStatement {
+    // 规范 12：哨兵值而非 NULL（NULL 免检会令唯一约束对 scope=0 整体失效）。
+    // 哨兵默认值按后端分支：sea_query 将 .uuid() 渲染为 MySQL binary(16)，
+    // 36 字符字符串字面量会被严格模式拒绝/静默截断为 ASCII 前缀（≠ sqlx 写入的 16 字节零 UUID），
+    // 故 MySQL 用 16 字节零值的表达式默认值 DEFAULT (X'00…00')（MySQL ≥ 8.0.13 方支持
+    // 括号表达式默认值，低于该版本的 MySQL 不在支持矩阵内）；PG uuid/SQLite uuid_text 保留字符串字面量。
+    let session_id_default: Expr = match backend {
+        DatabaseBackend::MySql => Expr::cust("X'00000000000000000000000000000000'"),
+        _ => Expr::val("00000000-0000-0000-0000-000000000000"),
+    };
     Table::create()
         .table(ApprovalRules::Table)
         .if_not_exists()
@@ -858,12 +868,11 @@ fn create_approval_rules() -> TableCreateStatement {
                 .not_null()
                 .check(Expr::col((ApprovalRules::Table, ApprovalRules::Scope)).between(0, 1)),
         )
-        // 规范 12：哨兵值而非 NULL（NULL 免检会令唯一约束对 scope=0 整体失效）
         .col(
             ColumnDef::new(ApprovalRules::SessionId)
                 .uuid()
                 .not_null()
-                .default("00000000-0000-0000-0000-000000000000"),
+                .default(session_id_default),
         )
         .col(ColumnDef::new(ApprovalRules::Tool).string_len(64))
         .col(ColumnDef::new(ApprovalRules::Prefix).string_len(512))
@@ -1229,13 +1238,15 @@ async fn partition_session_events_mysql(manager: &SchemaManager<'_>) -> Result<(
 }
 
 async fn partition_audit_logs_mysql(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
-    // MySQL RANGE COLUMNS：p_init 吞历史、p_max 兜底未来；月度滚动由 singleton 维护任务
-    // REORGANIZE PARTITION p_max INTO (p2026_12, pmax) 扩展（设计 §2.1 规范 10）
+    // MySQL：RANGE COLUMNS 不允许 TIMESTAMP 列（ERROR 1659），故用 RANGE (UNIX_TIMESTAMP(created_at))
+    // ——UNIX_TIMESTAMP 是 MySQL 对 TIMESTAMP 列特批的分区函数；p_init 吞历史、p_max 兜底未来；
+    // 月度滚动由 singleton 维护任务 REORGANIZE PARTITION p_max 扩展（设计 §2.1 规范 10）。
+    // 分区表达式唯一性约束：created_at 已在主键 (created_at, id) 前导，满足 MySQL 分区键规则。
     manager
         .get_connection()
         .execute_unprepared(
-            "ALTER TABLE audit_logs PARTITION BY RANGE COLUMNS(created_at) (\
-             PARTITION p_init VALUES LESS THAN ('2026-12-01'),\
+            "ALTER TABLE audit_logs PARTITION BY RANGE (UNIX_TIMESTAMP(created_at)) (\
+             PARTITION p_init VALUES LESS THAN (UNIX_TIMESTAMP('2026-12-01 00:00:00')),\
              PARTITION p_max VALUES LESS THAN (MAXVALUE));",
         )
         .await?;
@@ -1327,10 +1338,12 @@ fn build_indexes() -> Vec<IndexCreateStatement> {
             .col(Sessions::OwnerUserId)
             .col((Sessions::LastActiveAt, IndexOrder::Desc))
             .to_owned(),
-        // session_events 回放（复合主键已覆盖，租户路由索引补 tenant 视角）
+        // session_events 回放（复合主键已覆盖，租户路由索引补 tenant 视角；
+        // PG 分支已在原生 DDL 内建同名索引，if_not_exists 幂等吸收）
         Index::create()
             .name("idx_session_events_tenant")
             .table(SessionEvents::Table)
+            .if_not_exists()
             .col(SessionEvents::TenantId)
             .col(SessionEvents::SessionId)
             .col(SessionEvents::Ordinal)

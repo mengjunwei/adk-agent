@@ -40,8 +40,9 @@ pub async fn verify_partitioned_tables(db: &db_core::Database) -> AppResult<()> 
     let backend = db.backend();
     let sql = match backend {
         DatabaseBackend::MySql => {
-            "SELECT COUNT(*) FROM information_schema.partitions \
-             WHERE table_name IN ('session_events','audit_logs') AND partition_name IS NOT NULL;"
+            "SELECT COUNT(DISTINCT table_name) FROM information_schema.partitions \
+             WHERE table_schema = DATABASE() \
+             AND table_name IN ('session_events','audit_logs') AND partition_name IS NOT NULL;"
         }
         DatabaseBackend::Postgres => {
             "SELECT COUNT(*) FROM pg_partitioned_table pt \
