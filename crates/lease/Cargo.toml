@@ -10,6 +10,22 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["sqlite"]
+sqlite = ["db-core/sqlite", "db-entities/sqlite"]
+mysql = ["db-core/mysql", "db-entities/mysql"]
+postgres = ["db-core/postgres", "db-entities/postgres"]
+test-support = []
 
 [dependencies]
+util.workspace = true
+db-core.workspace = true
+db-entities.workspace = true
+sea-orm.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+db-migration = { workspace = true, features = ["sqlite", "test-support"] }
+db-core = { workspace = true, features = ["test-support"] }
