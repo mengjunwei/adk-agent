@@ -682,6 +682,7 @@ name = "db-core"
 version = "0.1.0"
 dependencies = [
  "config",
+ "db-core",
  "sea-orm",
  "tokio",
  "tracing",
