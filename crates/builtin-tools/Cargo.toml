@@ -1,0 +1,21 @@
+[package]
+name = "builtin-tools"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tools.workspace = true
+util.workspace = true
+util-redact.workspace = true
+glob.workspace = true
+regex.workspace = true
+similar.workspace = true
+dashmap.workspace = true
+tokio.workspace = true
+uuid.workspace = true
