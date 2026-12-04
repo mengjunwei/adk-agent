@@ -10,6 +10,21 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["local"]
+local = []
+s3 = ["object_store/aws"]
+test-support = []
 
 [dependencies]
+util.workspace = true
+config.workspace = true
+object_store.workspace = true
+bytes.workspace = true
+tokio-stream.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+uuid.workspace = true
