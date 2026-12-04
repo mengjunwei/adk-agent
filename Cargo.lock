@@ -696,6 +696,14 @@ dependencies = [
 [[package]]
 name = "db-entities"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "db-core",
+ "sea-orm",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "db-migration"
