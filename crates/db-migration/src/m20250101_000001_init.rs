@@ -16,7 +16,8 @@ pub struct Migration;
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let backend = manager.get_database_backend();
-        // 建表顺序按 FK 依赖：tenants → users → 其余身份域 → 模型域 → 工具安全域 → 文件域 → 集群域
+        // 建表顺序按 FK 依赖拓扑排序：tenants → users → 身份/权限域 → 模型域 → 工具安全域 →
+        // 集群域 → sessions → attachments（文件域依赖 sessions）；被引用方必先于引用方创建
         manager.exec_stmt(create_tenants()).await?;
         manager.exec_stmt(create_users()).await?;
         manager.exec_stmt(create_user_identities()).await?;
@@ -33,11 +34,12 @@ impl MigrationTrait for Migration {
         manager.exec_stmt(create_mcp_servers()).await?;
         manager.exec_stmt(create_approval_rules(backend)).await?;
         manager.exec_stmt(create_shell_rules()).await?;
-        manager.exec_stmt(create_attachments()).await?;
         manager.exec_stmt(create_nodes()).await?;
         manager.exec_stmt(create_session_assignments()).await?;
         manager.exec_stmt(create_leases()).await?;
         manager.exec_stmt(create_sessions()).await?;
+        // attachments 依赖 sessions（fk_attachments_session SET NULL），必须在 sessions 之后建
+        manager.exec_stmt(create_attachments()).await?;
         // 分区表：按后端分支
         match backend {
             DatabaseBackend::Postgres => {
@@ -74,11 +76,12 @@ impl MigrationTrait for Migration {
         drop_table![
             AuditLogs::Table,
             SessionEvents::Table,
+            // attachments 引用 sessions（FK），必须先删子表再删父表（MySQL 否则 ERROR 1217/3730）
+            Attachments::Table,
             Sessions::Table,
             Leases::Table,
             SessionAssignments::Table,
             Nodes::Table,
-            Attachments::Table,
             ShellRules::Table,
             ApprovalRules::Table,
             McpServers::Table,
