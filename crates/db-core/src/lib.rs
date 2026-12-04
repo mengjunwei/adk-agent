@@ -2,6 +2,8 @@
 //! 分层：本 crate 只依赖 L0（util/config）与 SeaORM，禁止依赖 db-entities 及任何上层。
 pub mod tenant;
 
+pub use tenant::{TenantScope, TenantScoped};
+
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database as SeaDatabase, DatabaseBackend, DatabaseConnection,
     Statement,

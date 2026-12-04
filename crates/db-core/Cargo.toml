@@ -30,3 +30,5 @@ config.workspace = true
 sea-orm.workspace = true
 tokio.workspace = true
 util.workspace = true
+uuid.workspace = true
+chrono.workspace = true
