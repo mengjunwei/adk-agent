@@ -11,5 +11,16 @@ workspace = true
 
 [features]
 default = []
+test-support = []
 
 [dependencies]
+util.workspace = true
+kv-core.workspace = true
+bytes.workspace = true
+moka.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
