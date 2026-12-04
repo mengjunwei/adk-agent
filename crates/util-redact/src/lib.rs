@@ -70,10 +70,7 @@ fn rules() -> Vec<Rule> {
             re: re(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
             forbid_adjacent: None,
         },
-        Rule {
-            re: re(r"1[3-9]\d{9}"),
-            forbid_adjacent: Some(is_digit),
-        },
+        // bearer/apikey 必须先于 phone：避免 token 内数字串被 phone 抢先掩码导致 token 前缀残留明文
         Rule {
             re: re(r"(?i)bearer\s+[A-Za-z0-9._\-]{8,}"),
             forbid_adjacent: None,
@@ -81,6 +78,10 @@ fn rules() -> Vec<Rule> {
         Rule {
             re: re(r"sk-[A-Za-z0-9\-_]{8,}"),
             forbid_adjacent: None,
+        },
+        Rule {
+            re: re(r"1[3-9]\d{9}"),
+            forbid_adjacent: Some(is_digit),
         },
         Rule {
             re: re(r"[0-9a-fA-F]{32,}"),

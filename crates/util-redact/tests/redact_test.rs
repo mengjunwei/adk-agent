@@ -42,6 +42,17 @@ fn redacts_hex_body_with_0x_prefix() {
 }
 
 #[test]
+fn bearer_token_takes_precedence_over_phone() {
+    let r = Redactor::new();
+    // bearer 规则必须先于 phone 执行：token 整体脱敏，不得残留 abc/手机号形明文
+    let out = r.redact("Authorization: Bearer abc13800138000");
+    assert_eq!(
+        out, "Authorization: B***",
+        "Bearer token 应整体被 bearer 规则脱敏：{out}"
+    );
+}
+
+#[test]
 fn boundary_semantics_match_brief_intent() {
     let r = Redactor::new();
     // 字母紧邻手机号：前邻非数字，应脱敏（与原 (?<!\d) 意图一致）
