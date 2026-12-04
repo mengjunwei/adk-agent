@@ -10,6 +10,20 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["sqlite"]
+sqlite = ["sea-orm-migration/sqlx-sqlite", "db-core/sqlite"]
+mysql = ["sea-orm-migration/sqlx-mysql", "db-core/mysql"]
+postgres = ["sea-orm-migration/sqlx-postgres", "db-core/postgres"]
+test-support = []
 
 [dependencies]
+util.workspace = true
+db-core.workspace = true
+sea-orm.workspace = true
+sea-orm-migration.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+config.workspace = true
+db-core = { workspace = true, features = ["test-support"] }
