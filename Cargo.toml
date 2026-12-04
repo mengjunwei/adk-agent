@@ -72,8 +72,9 @@ similar = "2"
 glob = "0.3"
 eventsource-stream = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-# brief 原写 rmcp 0.5 + transport-streamable-http-runtime/tokio，crates.io 无此版本/feature；
-# 按复核指示取 0.x 最新次版本 0.17，features 映射为实际存在的等价项
+# brief 原写 rmcp 0.5 + transport-streamable-http-runtime/tokio；0.5.0 在 crates.io 存在，
+# 但该 feature 在任何版本均不存在，故按复核指示取 0.x 最新次版本 0.17，
+# features 映射为 0.17 中真实存在的等价项
 rmcp = { version = "0.17", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 
 [workspace.lints.rust]
