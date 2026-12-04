@@ -87,11 +87,46 @@ async fn sqlite_write_pool_serializes_concurrent_writes() {
 }
 
 #[tokio::test]
+async fn sqlite_busy_timeout_pragma_is_set() {
+    let Ok(db) = Database::test_sqlite().await else {
+        panic!("测试 SQLite 夹具连接失败");
+    };
+    let row: Option<i64> = db
+        .conn()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA busy_timeout;",
+        ))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.try_get_by_index::<i64>(0).ok());
+    assert_eq!(row, Some(5000), "写连接 busy_timeout 必须为 5000ms");
+}
+
+#[tokio::test]
 async fn uncompiled_backend_is_rejected() {
-    // backend 名非法（拼错/未编译）必须在 connect 阶段报 Invalid，不落到底层 DSN 解析
+    // 合法后端名但 feature 未编译（本 crate default 仅 sqlite）必须在 connect 阶段报 Invalid，
+    // 真正命中 cfg! 门控守卫而非非法名兜底臂。若未来 CI/默认开启 postgres feature，本用例需调整。
+    let cfg = config::DatabaseSection {
+        backend: "postgres".into(),
+        dsn: String::new(),
+    };
+    let Err(err) = Database::connect(&cfg).await else {
+        panic!("未编译后端必须拒绝连接");
+    };
+    assert!(
+        matches!(err, util::AppError::Invalid(_)),
+        "未编译后端必须报 AppError::Invalid，实际 {err:?}"
+    );
+
+    // 非法名字（拼错）同样报 Invalid，不落到底层 DSN 解析
     let cfg = config::DatabaseSection {
         backend: "oracle".into(),
         dsn: String::new(),
     };
-    assert!(Database::connect(&cfg).await.is_err());
+    let Err(err) = Database::connect(&cfg).await else {
+        panic!("非法后端名必须拒绝连接");
+    };
+    assert!(matches!(err, util::AppError::Invalid(_)));
 }

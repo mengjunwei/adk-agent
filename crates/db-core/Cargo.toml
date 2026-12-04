@@ -29,3 +29,4 @@ db-core = { path = ".", features = ["test-support"] }
 config.workspace = true
 sea-orm.workspace = true
 tokio.workspace = true
+util.workspace = true
