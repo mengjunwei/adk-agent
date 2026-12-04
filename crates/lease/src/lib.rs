@@ -4,6 +4,10 @@
 //! 规避 Redlock 时钟漂移缺陷——权威在 DB 事务与 generation 比较，不在时钟。
 //! 消费方持有的 generation 必须随写路径传递（如 session_events 写入的会话租约），
 //! 消费端校验 generation 即可拒绝旧持有者的迟到写入（fencing 本义）。
+//! 行保留纪律：软释放使 leases 表行永不删除——每 distinct key 一行可被 CAS 复用
+//! （按 acquire 次数不增长），但按 distinct key 数单调增长。这是 fencing 单调性
+//! 的必要代价：消费方 key 基数须有界或由上层复用 key 命名；无界基数 key 场景
+//! （如 sess/<uuid>）需后续 GC/sweeper 任务兜底，本 crate 暂无 GC 入口。
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
@@ -113,6 +117,8 @@ impl LeaseStore {
     }
 
     /// 续期：owner+generation 双校验，返回 false = 已易主（调用方必须停止写）。
+    /// 注意：renew 成功本身不保证互斥——续期后租约仍可能因暂停过长被抢占，
+    /// 消费端必须按 generation 校验每次写入（fencing 本义），而非仅依赖 renew 结果。
     pub async fn renew(&self, guard: &LeaseGuard, ttl: Duration) -> AppResult<bool> {
         let res = db_entities::leases::Entity::update_many()
             .col_expr(
@@ -131,6 +137,9 @@ impl LeaseStore {
     /// 主动释放（优雅关停第 3 步：释放全部租约，不等超时，设计 §5.2）。
     /// 语义：不删除行，而是把 expires_at 置为当前时刻（软释放）——重取走 CAS
     /// 抢占路径 generation+1，保证 fencing token 跨释放周期单调不回退。
+    /// 不可改为 DELETE：删行后重取走 INSERT 路径 generation 重置为 1，新旧持有者
+    /// 的 fencing token 不可区分，直接破坏 fencing 单调性。代价是行按 distinct
+    /// key 数永久保留（见模块文档行保留纪律）。
     /// generation 校验防误释放：旧持有者的 release 在易主后未命中行（不影响新
     /// 持有者），记 warn 不报错——竞态属正常。
     pub async fn release(&self, guard: &LeaseGuard) -> AppResult<()> {
