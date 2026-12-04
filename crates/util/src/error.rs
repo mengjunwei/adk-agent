@@ -1,0 +1,106 @@
+//! 错误码分段信封（全项目唯一错误出口）。
+//! 分段：0 成功 | 1000 参数 | 2000 认证 | 3000 权限 | 4000 业务 | 5000 数据库 | 6000 网络与上游 | 9000 内部
+use serde::{Deserialize, Serialize};
+
+pub struct ErrorCode;
+impl ErrorCode {
+    pub const OK: i32 = 0;
+    // 1000-1999 参数
+    pub const INVALID_PARAM: i32 = 1001;
+    pub const BODY_PARSE: i32 = 1002;
+    // 2000-2999 认证
+    pub const UNAUTHENTICATED: i32 = 2001;
+    pub const TOKEN_EXPIRED: i32 = 2002;
+    pub const BAD_CREDENTIAL: i32 = 2003;
+    // 3000-3999 权限
+    pub const PERMISSION_DENIED: i32 = 3001;
+    pub const RESOURCE_NOT_FOUND: i32 = 3002;
+    // 4000-4999 业务（子段：4001-4099 会话 | 4100-4199 run | 4200-4299 审批 | 4300-4399 模型 | 4400-4499 MCP | 4500-4599 artifact | 4600-4699 audit | 4700-4799 认证授权细节；未列域按需追加并登记）
+    pub const SESSION_NOT_FOUND: i32 = 4001;
+    pub const SESSION_CONFLICT: i32 = 4002; // 单会话单活跃 run 冲突
+    pub const RUN_NOT_ACTIVE: i32 = 4101;
+    pub const APPROVAL_REJECTED: i32 = 4201;
+    pub const MODEL_UNAVAILABLE: i32 = 4301;
+    pub const MCP_UNREACHABLE: i32 = 4401;
+    pub const ARTIFACT_TOO_LARGE: i32 = 4501;
+    pub const AUDIT_WRITE_FAILED: i32 = 4601;
+    // 5000-5999 数据库
+    pub const DB_CONSTRAINT: i32 = 5001;
+    pub const DB_UNAVAILABLE: i32 = 5002;
+    pub const DB_MIGRATION_VERSION: i32 = 5003;
+    // 6000-6999 网络与上游
+    pub const UPSTREAM_NETWORK: i32 = 6001;
+    pub const LLM_UPSTREAM: i32 = 6002;
+    pub const UPSTREAM_TIMEOUT: i32 = 6003;
+    // 9000-9999 内部
+    pub const INTERNAL: i32 = 9001;
+    pub const SANDBOX_FAILURE: i32 = 9101;
+    pub const OBJECT_STORE_FAILURE: i32 = 9102;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorEnvelope {
+    pub code: i32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+    pub trace_id: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("未认证")]
+    Unauthenticated,
+    #[error("无权访问")]
+    Forbidden,
+    #[error("资源不存在")]
+    NotFound,
+    #[error("会话冲突：{0}")]
+    Conflict(String),
+    #[error("校验失败：{0}")]
+    Validation(String),
+    #[error("数据库错误")]
+    Database(String),
+    #[error("上游服务错误")]
+    Upstream(String),
+    #[error("上游超时")]
+    Timeout,
+    #[error("内部错误")]
+    Internal(String),
+    #[error("沙箱故障")]
+    Sandbox(String),
+    #[error("对象存储故障")]
+    ObjectStore(String),
+}
+
+pub type AppResult<T> = Result<T, AppError>;
+
+impl From<AppError> for ErrorEnvelope {
+    fn from(err: AppError) -> Self {
+        use AppError::*;
+        let (code, message, detail) = match &err {
+            Invalid(m) => (ErrorCode::INVALID_PARAM, m.clone(), None),
+            Unauthenticated => (ErrorCode::UNAUTHENTICATED, "未认证".into(), None),
+            // Forbidden 与 NotFound 统一文案（防探测合并，设计 §2.5）
+            Forbidden => (ErrorCode::PERMISSION_DENIED, "资源不存在".into(), None),
+            NotFound => (ErrorCode::RESOURCE_NOT_FOUND, "资源不存在".into(), None),
+            Conflict(m) => (ErrorCode::SESSION_CONFLICT, format!("会话冲突：{m}"), None),
+            Validation(m) => (ErrorCode::INVALID_PARAM, format!("校验失败：{m}"), None),
+            Database(_) => (ErrorCode::DB_UNAVAILABLE, "数据库错误".into(), None), // 细节不透出
+            Upstream(_) => (ErrorCode::UPSTREAM_NETWORK, "上游服务错误".into(), None),
+            Timeout => (ErrorCode::UPSTREAM_TIMEOUT, "上游超时".into(), None),
+            Internal(_) => (ErrorCode::INTERNAL, "内部错误".into(), None), // 细节不透出
+            Sandbox(_) => (ErrorCode::SANDBOX_FAILURE, "沙箱故障".into(), None),
+            ObjectStore(_) => (ErrorCode::OBJECT_STORE_FAILURE, "对象存储故障".into(), None),
+        };
+        ErrorEnvelope {
+            code,
+            message,
+            detail,
+            trace_id: String::new(),
+        }
+    }
+}

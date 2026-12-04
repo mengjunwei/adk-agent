@@ -1,0 +1,20 @@
+profile = "cluster"
+
+[server]
+listen = "0.0.0.0:8080"
+
+[database]
+backend = "postgres"
+dsn = "postgres://u:p@h/db"
+
+[storage]
+backend = "s3"
+endpoint = "http://10.0.0.9:9000"
+bucket = "artifacts"
+
+[kv]
+backend = "redis"
+addrs = ["10.0.0.9:6379"]
+
+[cluster]
+seeds = ["10.0.0.1:7946"]

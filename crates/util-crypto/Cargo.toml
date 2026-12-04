@@ -1,0 +1,18 @@
+[package]
+name = "util-crypto"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+util.workspace = true
+aes-gcm.workspace = true
+argon2.workspace = true
+jsonwebtoken.workspace = true
+serde.workspace = true
+hex.workspace = true
