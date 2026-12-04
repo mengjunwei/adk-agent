@@ -29,6 +29,12 @@ pub fn parse(s: &str) -> AppResult<TraceContext> {
     {
         return Err(AppError::Invalid("traceparent 字段长度/字符非法".into()));
     }
+    // W3C 规范：全零 trace-id 与全零 span-id 均为非法值
+    if trace_id.chars().all(|c| c == '0') || span_id.chars().all(|c| c == '0') {
+        return Err(AppError::Invalid(
+            "traceparent 全零 trace-id/span-id 非法".into(),
+        ));
+    }
     let flags = u8::from_str_radix(flags_hex, 16)
         .map_err(|_| AppError::Invalid("traceparent flags 非法".into()))?;
     Ok(TraceContext {
