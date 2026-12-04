@@ -18,3 +18,42 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo install cargo-deny --locked && cargo deny check
+  db-matrix:
+    name: 迁移三库矩阵（mysql/postgres 容器）
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_USER: adk
+          MYSQL_PASSWORD: adk
+          MYSQL_DATABASE: adk_test
+          MYSQL_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -padk"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: adk
+          POSTGRES_PASSWORD: adk
+          POSTGRES_DB: adk_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U adk"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "clippy" }
+      - uses: Swatinem/rust-cache@v2
+      - name: 迁移矩阵（DDL 先 MySQL 实测——设计 §2.1 规范 11）
+        env:
+          ADK_TEST_MYSQL_DSN: mysql://adk:adk@127.0.0.1:3306/adk_test
+          ADK_TEST_PG_DSN: postgres://adk:adk@127.0.0.1:5432/adk_test
+        run: |
+          cargo clippy -p db-migration -p db-core --features db-migration/mysql,db-migration/postgres -- -D warnings
+          cargo test -p db-migration --features mysql,postgres
+      - name: SQLite 全量（无容器段）
+        run: cargo test -p db-migration -p db-core -p db-entities -p transcript -p lease

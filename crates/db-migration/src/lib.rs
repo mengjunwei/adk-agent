@@ -1,0 +1,67 @@
+//! sea-orm-migration 编号迁移：编译期嵌入、按后端分支（设计 §1.2、§2.1 规范 11）。
+//! feature 与 db-core 同步门控后端。恒建全表（设计 §1.3 连带行为矩阵：
+//! feature 只裁服务实现不裁 schema，任意组合库结构一致，后续开启即用）。
+pub mod m20250101_000001_init;
+
+use sea_orm_migration::MigratorTrait;
+use util::{AppError, AppResult};
+
+pub struct Migrator;
+
+#[async_trait::async_trait]
+impl MigratorTrait for Migrator {
+    fn migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
+        vec![Box::new(m20250101_000001_init::Migration)]
+    }
+}
+
+/// 迁移入口（server-core 启动第 3 步：db(迁移校验)，设计 §5.1）。
+pub async fn migrate(db: &db_core::Database) -> AppResult<()> {
+    Migrator::up(db.conn(), None)
+        .await
+        .map_err(|e| AppError::Database(format!("迁移失败：{e}")))?;
+    Ok(())
+}
+
+/// 协调库白名单表组（设计 §2.4：cluster 拆独立协调库预留；V1 同库逻辑分组，
+/// 拆库决策归第 5 份装配计划）。
+pub const COORDINATOR_TABLES: &[&str] = &[
+    "perm_items",
+    "user_identities",
+    "api_tokens",
+    "nodes",
+    "leases",
+    "session_assignments",
+];
+
+/// 矩阵测试辅助：校验 cluster 后端两张分区表确实分区（SQLite 返回 Ok——不适用）。
+pub async fn verify_partitioned_tables(db: &db_core::Database) -> AppResult<()> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let backend = db.backend();
+    let sql = match backend {
+        DatabaseBackend::MySql => {
+            "SELECT COUNT(DISTINCT table_name) FROM information_schema.partitions \
+             WHERE table_schema = DATABASE() \
+             AND table_name IN ('session_events','audit_logs') AND partition_name IS NOT NULL;"
+        }
+        DatabaseBackend::Postgres => {
+            "SELECT COUNT(*) FROM pg_partitioned_table pt \
+             JOIN pg_class c ON c.oid = pt.partrelid \
+             WHERE c.relname IN ('session_events','audit_logs');"
+        }
+        // SQLite（及未来后端）：无分区诉求，直接通过
+        _ => return Ok(()),
+    };
+    let n: i64 = db
+        .conn()
+        .query_one_raw(Statement::from_string(backend, sql))
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .and_then(|r| r.try_get_by_index::<i64>(0).ok())
+        .unwrap_or(0);
+    if n >= 2 {
+        Ok(())
+    } else {
+        Err(AppError::Database("分区表校验失败：期望 2 张分区表".into()))
+    }
+}

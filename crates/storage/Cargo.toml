@@ -1,0 +1,30 @@
+[package]
+name = "storage"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["local"]
+local = []
+s3 = ["object_store/aws"]
+test-support = []
+
+[dependencies]
+util.workspace = true
+config.workspace = true
+object_store.workspace = true
+bytes.workspace = true
+tokio-stream.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+uuid.workspace = true

@@ -318,8 +318,8 @@ api_tokens (id PK, user_id FK CASCADE, name, token_hash binary(32) UNIQUE,
 org_units (id PK, tenant_id, parent_id NULL FK, name, is_leaf)
 org_unit_members (unit_id FK CASCADE, user_id FK CASCADE, PK(unit_id, user_id))   -- 经上级表租户过滤
 roles (id PK, tenant_id, code, UNIQUE (tenant_id, code))
-role_permissions (role_id FK CASCADE, perm_code, PK)   -- perm_items 在协调库：FK 豁免①，应用层校验
-user_roles (user_id FK CASCADE, role_id FK CASCADE, PK)
+role_permissions (role_id FK CASCADE, perm_code, PK(role_id, perm_code))   -- perm_items 在协调库：FK 豁免①，应用层校验
+user_roles (user_id FK CASCADE, role_id FK CASCADE, PK(user_id, role_id))
 perm_items (id PK, code UNIQUE, parent_id)  -- 协调库白名单；种子与迁移分离
 grants (                                        -- 授权簿
   id PK, tenant_id, subject_type, subject_id,

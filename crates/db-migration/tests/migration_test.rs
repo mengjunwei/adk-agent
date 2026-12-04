@@ -1,0 +1,145 @@
+//! 迁移 SQLite 全量测试（三库矩阵的本地段；MySQL/PG 见 matrix_test）。
+use db_migration::{Migrator, migrate};
+use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
+use sea_orm_migration::MigratorTrait;
+
+async fn table_count(db: &DatabaseConnection, name: &str) -> i64 {
+    let sql = format!("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='{name}';");
+    db.query_one_raw(Statement::from_string(
+        sea_orm::DatabaseBackend::Sqlite,
+        sql,
+    ))
+    .await
+    .ok()
+    .flatten()
+    .and_then(|r| r.try_get_by_index::<i64>(0).ok())
+    .unwrap_or(0)
+}
+
+async fn table_sql(db: &DatabaseConnection, name: &str) -> String {
+    let sql = format!("SELECT sql FROM sqlite_master WHERE type='table' AND name='{name}';");
+    db.query_one_raw(Statement::from_string(
+        sea_orm::DatabaseBackend::Sqlite,
+        sql,
+    ))
+    .await
+    .ok()
+    .flatten()
+    .and_then(|r| r.try_get_by_index::<String>(0).ok())
+    .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn up_creates_all_tables_on_sqlite() {
+    let Ok(db) = db_core::Database::test_sqlite().await else {
+        panic!("夹具失败")
+    };
+    let Ok(()) = migrate(&db).await else {
+        panic!("迁移失败")
+    };
+    for t in [
+        "sessions",
+        "session_events",
+        "tenants",
+        "users",
+        "user_identities",
+        "api_tokens",
+        "org_units",
+        "org_unit_members",
+        "roles",
+        "role_permissions",
+        "user_roles",
+        "perm_items",
+        "grants",
+        "llm_providers",
+        "llm_models",
+        "mcp_servers",
+        "approval_rules",
+        "shell_rules",
+        "attachments",
+        "audit_logs",
+        "nodes",
+        "session_assignments",
+        "leases",
+    ] {
+        assert_eq!(
+            table_count(db.conn(), t).await,
+            1,
+            "表 {t} 必须存在（恒建全表，设计 §1.3 连带行为矩阵）"
+        );
+    }
+}
+
+#[tokio::test]
+async fn migrate_is_idempotent() {
+    let Ok(db) = db_core::Database::test_sqlite().await else {
+        panic!("夹具失败")
+    };
+    assert!(migrate(&db).await.is_ok());
+    assert!(
+        migrate(&db).await.is_ok(),
+        "重复迁移必须幂等（sea-orm-migration 版本表跳过）"
+    );
+}
+
+#[tokio::test]
+async fn applied_migration_version_recorded() {
+    let Ok(db) = db_core::Database::test_sqlite().await else {
+        panic!("夹具失败")
+    };
+    let Ok(()) = migrate(&db).await else {
+        panic!("迁移失败")
+    };
+    let applied = Migrator::get_applied_migrations(db.conn())
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
+    assert_eq!(applied, 1, "恰好一个已应用版本（m20250101_000001_init）");
+}
+
+#[tokio::test]
+async fn down_drops_core_tables() {
+    let Ok(db) = db_core::Database::test_sqlite().await else {
+        panic!("夹具失败")
+    };
+    let Ok(()) = migrate(&db).await else {
+        panic!("迁移失败")
+    };
+    let ok = Migrator::down(db.conn(), None).await.map(|_| ()).is_ok();
+    assert!(ok, "down 必须可执行（回滚脚本与 up 同步维护）");
+    assert_eq!(table_count(db.conn(), "sessions").await, 0);
+    assert_eq!(table_count(db.conn(), "session_events").await, 0);
+}
+
+#[tokio::test]
+async fn sqlite_unique_index_and_composite_pk_present() {
+    // 低成本抽查约束落库：approval_rules 五列唯一（规范 7/12）、session_events 复合主键。
+    // 注：SQLite 不支持表内命名索引，sea_query 把 .index(..).unique() 归一为表级
+    // CONSTRAINT <name> UNIQUE (...)——约束生效但索引名注册为 sqlite_autoindex_*，
+    // 故这里断言建表 SQL 文本含约束名与 UNIQUE（MySQL/PG 侧为真名索引/约束）。
+    let Ok(db) = db_core::Database::test_sqlite().await else {
+        panic!("夹具失败")
+    };
+    let Ok(()) = migrate(&db).await else {
+        panic!("迁移失败")
+    };
+    let ddl = table_sql(db.conn(), "approval_rules").await;
+    assert!(
+        ddl.contains("uq_approval_rules_full") && ddl.contains("UNIQUE"),
+        "approval_rules 唯一约束必须落进建表 SQL：{ddl}"
+    );
+    let ddl_users = table_sql(db.conn(), "users").await;
+    assert!(
+        ddl_users.contains("uq_users_tenant_username") && ddl_users.contains("UNIQUE"),
+        "users nullable-unique 约束必须落进建表 SQL（规范 12）：{ddl_users}"
+    );
+    let ddl = table_sql(db.conn(), "session_events").await;
+    let Some(pos) = ddl.find("PRIMARY KEY") else {
+        panic!("session_events 建表 SQL 缺 PRIMARY KEY：{ddl}")
+    };
+    let pk_tail = &ddl[pos..];
+    assert!(
+        pk_tail.contains("session_id") && pk_tail.contains("ordinal"),
+        "session_events 复合主键须为 (session_id, ordinal)：{ddl}"
+    );
+}

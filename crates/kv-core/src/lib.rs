@@ -1,0 +1,82 @@
+//! 缓存抽象层：Cache / PubSub / Queue 三 trait + 能力矩阵（设计 §1.2、§3.3）。
+//! 纪律：**互斥不在此层**——一律走 lease（DB CAS + generation fencing），消除
+//! 双轨；kv-core 不提供 Lock trait。
+//! trait 只允许使用 RESP 家族共同能力子集；Queue 为二期 scheduler 域预留，
+//! V1 无消费者（届时评估 apalis，trait 门面隔离 0.x 风险——设计 §0.2 队列行）。
+use std::pin::Pin;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use util::AppResult;
+
+/// 后端能力枚举（设计 §3.3 矩阵列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Capability {
+    Cache,
+    PubSub,
+    /// 队列能力（RESP 家族经 STREAMS 实现——Redis/Valkey/Dragonfly 有、Garnet 无；
+    /// memory 后端为进程内实现）
+    Queue,
+    Streams,
+}
+
+/// 后端能力描述：启动探测后写入节点 capabilities（cluster gossip 载荷）。
+/// 本实现的 `detect` 是静态基线矩阵；kv-redis 的运行期版本探测覆盖之
+/// （如 Dragonfly STREAMS 版本验证）。
+#[derive(Debug, Clone)]
+pub struct BackendDescriptor {
+    pub backend: String,
+    pub capabilities: Vec<Capability>,
+}
+
+impl BackendDescriptor {
+    pub fn detect(backend: &str) -> Self {
+        use Capability::*;
+        let capabilities = match backend {
+            "redis" | "valkey" | "dragonfly" => vec![Cache, PubSub, Queue, Streams],
+            "garnet" => vec![Cache, PubSub], // 无 STREAMS：队列依赖路径禁用
+            "memory" => vec![Cache, PubSub, Queue], // 进程内（solo/测试；跨节点不可见）
+            _ => Vec::new(),
+        };
+        Self {
+            backend: backend.to_string(),
+            capabilities,
+        }
+    }
+
+    pub fn has(&self, c: Capability) -> bool {
+        self.capabilities.contains(&c)
+    }
+}
+
+/// 键值缓存（authz 判定短 TTL 缓存 / 会话配置缓存的抽象底座）。
+#[async_trait]
+pub trait Cache<K, V>: Send + Sync {
+    async fn get(&self, key: &K) -> AppResult<Option<V>>;
+    async fn set_with_ttl(&self, key: K, value: V, ttl: Duration) -> AppResult<()>;
+}
+
+/// PubSub 消息（bus 在 payload 上叠加 W3C trace context，编解码由 telemetry 提供）。
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub channel: String,
+    pub payload: Bytes,
+}
+
+/// 订阅句柄：跨后端统一的消息流（memory 广播 / redis 订阅均归一到此形态）。
+pub type Subscription = Pin<Box<dyn tokio_stream::Stream<Item = Message> + Send>>;
+
+/// 发布订阅（bus 只依赖本 trait——Garnet 的 PubSub 受支持，bus 不受影响，设计 §3.3）。
+#[async_trait]
+pub trait PubSub: Send + Sync {
+    async fn publish(&self, channel: &str, payload: &[u8]) -> AppResult<()>;
+    async fn subscribe(&self, channel: &str) -> AppResult<Subscription>;
+}
+
+/// FIFO 队列（V1 无消费者——二期 scheduler 域的首个消费者；届时评估 apalis）。
+#[async_trait]
+pub trait Queue<V>: Send + Sync {
+    async fn enqueue(&self, topic: &str, value: V) -> AppResult<()>;
+    async fn dequeue(&self, topic: &str, max: usize) -> AppResult<Vec<V>>;
+}
