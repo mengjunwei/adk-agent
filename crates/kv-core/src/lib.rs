@@ -15,7 +15,8 @@ use util::AppResult;
 pub enum Capability {
     Cache,
     PubSub,
-    /// STREAMS 队列语义（Redis/Valkey/Dragonfly 有、Garnet 无）
+    /// 队列能力（RESP 家族经 STREAMS 实现——Redis/Valkey/Dragonfly 有、Garnet 无；
+    /// memory 后端为进程内实现）
     Queue,
     Streams,
 }

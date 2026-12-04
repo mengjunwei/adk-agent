@@ -1,6 +1,6 @@
 //! MySQL/PG 迁移矩阵（设计 §2.1 规范 11：CI 三库矩阵；DDL 先 MySQL 实测）。
 //! 本地：ADK_TEST_MYSQL_DSN / ADK_TEST_PG_DSN 未设置时跳过。
-//! CI：Task 12 的 services 容器注入 DSN（含唯一后缀防并行污染——测试库由 CI job 一次性创建）。
+//! CI：Task 12 的 services 容器注入 DSN（CI job 使用固定测试库 adk_test，由 job 一次性创建）。
 use db_migration::{Migrator, migrate};
 use sea_orm_migration::MigratorTrait;
 

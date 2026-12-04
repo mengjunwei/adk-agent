@@ -200,7 +200,7 @@ impl TranscriptStore {
         Ok(out)
     }
 
-    /// fork 前缀寻址原语（零复制语义）：读 src 会话 [0, at_ordinal] 的事件。
+    /// fork 前缀寻址原语（零复制语义）：读 src 会话 [1, at_ordinal] 的事件（ordinal 从 1 起）。
     /// 调用方契约（session 域）：先建好新 session 行（fork_session_id=src、
     /// fork_ordinal=at_ordinal），回放 = 本前缀 + 新会话增量（ordinal 从 1 续）。
     /// 本方法不写任何数据。
@@ -236,7 +236,13 @@ impl TranscriptStore {
                         .map_err(|_| AppError::ObjectStore("事件外置内容非 UTF-8".into()))?,
                 )
             }
-            _ => r.text,
+            (Some(_), None) => {
+                // 外置行缺 digest 或 digest 非 32 字节——行已损坏，显式报错而非静默丢弃文本
+                return Err(AppError::ObjectStore(
+                    "事件外置内容缺 digest 或 digest 畸形（非 32 字节）".into(),
+                ));
+            }
+            (None, _) => r.text,
         };
         Ok(SessionEventRecord {
             session_id: r.session_id,
