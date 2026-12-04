@@ -11,5 +11,13 @@ workspace = true
 
 [features]
 default = []
+test-support = []
 
 [dependencies]
+util.workspace = true
+bytes.workspace = true
+async-trait.workspace = true
+tokio-stream.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

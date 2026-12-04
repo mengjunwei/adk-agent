@@ -1717,6 +1717,13 @@ dependencies = [
 [[package]]
 name = "kv-core"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "tokio",
+ "tokio-stream",
+ "util",
+]
 
 [[package]]
 name = "kv-memory"
