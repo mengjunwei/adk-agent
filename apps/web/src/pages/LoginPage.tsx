@@ -4,14 +4,21 @@ import { useApi } from '@/api/context';
 import type { TokenPair } from '@/api/types';
 import { tokenStore } from '@/auth/tokenStore';
 import { ApiError } from '@/api/client';
+import { desktopMode } from '@/env';
+import { PairingGate } from '@/pages/PairingGate';
 
 export function LoginPage() {
   const client = useApi();
   const navigate = useNavigate();
+  // hooks 全部置于桌面分支之前：提前 return 不得截断 hooks 调用序列（rules-of-hooks）。
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 桌面首访：先走 6 位配对码免密绑定本机用户；浏览器模式与配对完成后回落账号表单。
+  if (desktopMode && tokenStore.accessToken === null) {
+    return <PairingGate onPaired={() => navigate('/')} />;
+  }
 
   const submit = async () => {
     setBusy(true);

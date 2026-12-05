@@ -7,6 +7,7 @@ export type { EventDto } from './EventDto';
 export type { ModelCapabilities } from './ModelCapabilities';
 export type { ModelDto } from './ModelDto';
 export type { Page } from './Page';
+export type { PairingCode } from './PairingCode';
 export type { SessionDto } from './SessionDto';
 export type { SessionSettings } from './SessionSettings';
 export type { SseEvent } from './SseEvent';
