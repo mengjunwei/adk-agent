@@ -706,6 +706,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "authz"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "config",
+ "db-core",
+ "db-entities",
+ "db-migration",
+ "kv-core",
+ "kv-memory",
+ "sea-orm",
+ "tokio",
+ "util",
+ "uuid",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
