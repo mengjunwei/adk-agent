@@ -1,0 +1,35 @@
+[package]
+name = "goal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# postgres run store 由 cluster 链透传开启（默认面零泄漏：solo 依赖图不含 sqlx-postgres）
+postgres = ["adk-session/postgres"]
+
+[dependencies]
+db-core.workspace = true
+util.workspace = true
+util-id.workspace = true
+wire.workspace = true
+sea-orm.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+# 本 crate 代码暂不直接消费（run store 工厂在后续任务接入）；
+# 声明依赖仅为 postgres feature 透传链路（Task 1 根声明承接点）
+adk-session.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+db-migration.workspace = true
+# 自引用开启 test-support：集成测试夹具（test_sqlite）仅测试期编译
+db-core = { workspace = true, features = ["test-support"] }
+sea-orm.workspace = true
+uuid.workspace = true
