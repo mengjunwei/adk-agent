@@ -282,6 +282,22 @@ impl McpAdminService {
         })
     }
 
+    /// 按 id 取解密配置（http-api 管理端点 probe 前的 egress 守卫用）：http 传输
+    /// 需先读 base_url 判公网再放行内核 probe；未命中行报 NotFound（3002）。
+    pub async fn get_config_by_id_for_guard(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+    ) -> AppResult<ResolvedMcpConfig> {
+        let m = db_entities::mcp_servers::Entity::find_by_id(id)
+            .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        self.get_config(tenant_id, &m.slug).await
+    }
+
     pub async fn patch(&self, tenant_id: Uuid, id: Uuid, patch: McpServerPatch) -> AppResult<()> {
         let m = db_entities::mcp_servers::Entity::find_by_id(id)
             .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))

@@ -1,0 +1,441 @@
+//! 模型域管理端点：llm_providers / llm_models CRUD + probe（§4.1 模型行）。
+//! api_key 经 KeyProvider 现场加密入库（AES-GCM 信封，AAD 绑定行身份）；响应只回
+//! key_suffix（末 5 位）。probe 为本任务本地实现（契约 E 无 provider 探测原语，
+//! reqwest 直连 /models——探测入口不依赖内核，按 deviations 登记口径）。
+use axum::extract::{Path, State};
+use axum::response::Response;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+use uuid::Uuid;
+use wire::dto::{ModelDto, ProbeResult, ProviderDto};
+
+use crate::envelope::ok_json;
+use crate::error_map::{error_response, new_trace_id};
+use crate::routes::{db_err, require_perm};
+use crate::state::{AppState, Auth};
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBody {
+    /// create 必填；PATCH 语义为部分更新（空串即忽略该字段）
+    #[serde(default)]
+    pub name: String,
+    /// create 必填；PATCH 忽略
+    #[serde(default)]
+    pub protocol: i16,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+pub async fn list_providers(State(state): State<AppState>, Auth(p): Auth) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+        return resp;
+    }
+    match db_entities::llm_providers::Entity::find()
+        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .all(state.db.conn())
+        .await
+    {
+        Ok(rows) => ok_json(
+            rows.into_iter()
+                .map(|m| ProviderDto {
+                    id: m.id.to_string(),
+                    name: m.name,
+                    protocol: i32::from(m.protocol),
+                    base_url: m.base_url,
+                    key_suffix: m.key_suffix.unwrap_or_default(),
+                    enabled: m.enabled,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Err(e) => error_response(db_err(e), &new_trace_id()),
+    }
+}
+
+pub async fn create_provider(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    axum::Json(body): axum::Json<ProviderBody>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+        return resp;
+    }
+    // create 必填项校验（Body 字段为兼容 PATCH 部分更新语义而带 default）
+    if body.name.is_empty() {
+        return error_response(util::AppError::Invalid("name 必填".into()), &new_trace_id());
+    }
+    if !matches!(body.protocol, 1 | 2) {
+        return error_response(
+            util::AppError::Invalid("protocol 必须为 1(openai-compatible)/2(anthropic)".into()),
+            &new_trace_id(),
+        );
+    }
+    let id = Uuid::now_v7();
+    let (enc, suffix) = match body.api_key.as_deref() {
+        Some(k) if !k.is_empty() => match seal_key(&state, &p.tenant_id, id, k) {
+            Ok(v) => v,
+            Err(e) => return error_response(e, &new_trace_id()),
+        },
+        _ => (None, None),
+    };
+    let am = db_entities::llm_providers::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(p.tenant_id),
+        name: Set(body.name),
+        protocol: Set(body.protocol),
+        base_url: Set(body.base_url.unwrap_or_default()),
+        api_key_enc: Set(enc),
+        key_suffix: Set(suffix),
+        enabled: Set(body.enabled.unwrap_or(true)),
+    };
+    match am.insert(state.db.conn()).await {
+        Ok(m) => ok_json(ProviderDto {
+            id: m.id.to_string(),
+            name: m.name,
+            protocol: i32::from(m.protocol),
+            base_url: m.base_url,
+            key_suffix: m.key_suffix.unwrap_or_default(),
+            enabled: m.enabled,
+        }),
+        Err(e) => error_response(db_err(e), &new_trace_id()),
+    }
+}
+
+/// 明文 key 信封加密入库，返回 (密文, 末 5 位回显串)。AAD 绑定
+/// `llm_providers:{tenant}:{id}`——跨行密文搬运即解密失败（防行身份混淆）。
+fn seal_key(
+    state: &AppState,
+    tenant: &Uuid,
+    id: Uuid,
+    key: &str,
+) -> util::AppResult<(Option<Vec<u8>>, Option<String>)> {
+    let mk = state.key.master_key()?;
+    let aad = format!("llm_providers:{tenant}:{id}");
+    let sealed = util_crypto::envelope::seal(&mk, key.as_bytes(), aad.as_bytes())?;
+    let suffix = key
+        .chars()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>();
+    Ok((Some(sealed), Some(suffix)))
+}
+
+pub async fn patch_provider(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+    axum::Json(body): axum::Json<ProviderBody>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+        return resp;
+    }
+    let m = match db_entities::llm_providers::Entity::find_by_id(id)
+        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .one(state.db.conn())
+        .await
+    {
+        Ok(Some(m)) => m,
+        Ok(None) => return error_response(util::AppError::NotFound, &new_trace_id()),
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let mut am = m.into_active_model();
+    if !body.name.is_empty() {
+        am.name = Set(body.name);
+    }
+    if let Some(b) = body.base_url {
+        am.base_url = Set(b);
+    }
+    if let Some(k) = body.api_key.as_deref()
+        && !k.is_empty()
+    {
+        match seal_key(&state, &p.tenant_id, id, k) {
+            Ok((enc, suffix)) => {
+                am.api_key_enc = Set(enc);
+                am.key_suffix = Set(suffix);
+            }
+            Err(e) => return error_response(e, &new_trace_id()),
+        }
+    }
+    if let Some(e) = body.enabled {
+        am.enabled = Set(e);
+    }
+    match am.update(state.db.conn()).await {
+        Ok(_) => ok_json(serde_json::json!({})),
+        Err(e) => error_response(db_err(e), &new_trace_id()),
+    }
+}
+
+pub async fn delete_provider(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+        return resp;
+    }
+    match db_entities::llm_providers::Entity::delete_by_id(id)
+        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .exec(state.db.conn())
+        .await
+    {
+        Ok(_) => ok_json(serde_json::json!({})),
+        Err(e) => error_response(db_err(e), &new_trace_id()),
+    }
+}
+
+/// probe：egress 守卫（私网/DNS rebinding 拦截）→ 本地 probe_provider_models 拉模型
+/// 列表。探测端点不向上抛错：不可达/被守卫拦截/上游失败一律折叠为
+/// `ProbeResult{ok:false}` 200 信封（与 mcp probe 同语义；brief 原形态对守卫拦截
+/// 返回 Forbidden，与本任务测试断言的允许集冲突，对齐测试契约并登记偏差）。
+pub async fn probe_provider(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+        return resp;
+    }
+    let m = match db_entities::llm_providers::Entity::find_by_id(id)
+        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .one(state.db.conn())
+        .await
+    {
+        Ok(Some(m)) => m,
+        Ok(None) => return error_response(util::AppError::NotFound, &new_trace_id()),
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let base_url = m.base_url.clone();
+    if base_url.is_empty() {
+        return error_response(
+            util::AppError::Invalid("provider 未配置 baseUrl".into()),
+            &new_trace_id(),
+        );
+    }
+    let host = base_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    if !crate::egress::is_public_egress(host) {
+        return ok_json(ProbeResult {
+            ok: false,
+            message: "目标不在公网可达范围（egress 守卫拦截）".into(),
+            models: vec![],
+        });
+    }
+    let api_key = open_key(&state, &p.tenant_id, m.id, m.api_key_enc).unwrap_or_default();
+    let protocol = llm::ProviderProtocol::from_i16(m.protocol)
+        .ok()
+        .unwrap_or(llm::ProviderProtocol::OpenAiCompatible);
+    match probe_provider_models(protocol, &base_url, &api_key).await {
+        Ok(models) => ok_json(ProbeResult {
+            ok: true,
+            message: "ok".into(),
+            models,
+        }),
+        Err(e) => ok_json(ProbeResult {
+            ok: false,
+            message: util::ErrorEnvelope::from(e).message,
+            models: vec![],
+        }),
+    }
+}
+
+/// provider 探测（本地实现，契约 E 不含此原语）：GET {base_url}/models
+/// （openai-compatible）或 {base_url}/v1/models（anthropic），Bearer 鉴权，取
+/// data[].id。仅管理面探测调用；超时 10s；错误细节经 ErrorEnvelope.message 回显
+/// （不含密钥）。
+async fn probe_provider_models(
+    protocol: llm::ProviderProtocol,
+    base_url: &str,
+    api_key: &str,
+) -> util::AppResult<Vec<String>> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| util::AppError::Internal(format!("http client 构造失败：{e}")))?;
+    let url = match protocol {
+        llm::ProviderProtocol::OpenAiCompatible => format!("{base_url}/models"),
+        llm::ProviderProtocol::Anthropic => format!("{base_url}/v1/models"),
+    };
+    let resp = client
+        .get(&url)
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .map_err(|e| util::AppError::Upstream(format!("provider 不可达：{e}")))?;
+    if !resp.status().is_success() {
+        return Err(util::AppError::Upstream(format!(
+            "provider 返回 {}",
+            resp.status()
+        )));
+    }
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| util::AppError::Upstream(format!("模型列表解析失败：{e}")))?;
+    Ok(v["data"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default())
+}
+
+/// 信封解密出明文 key（probe 请求鉴权用）；密钥缺失/解密失败均回 None（探测匿名进行）。
+fn open_key(state: &AppState, tenant: &Uuid, id: Uuid, enc: Option<Vec<u8>>) -> Option<String> {
+    let sealed = enc?;
+    let mk = state.key.master_key().ok()?;
+    let aad = format!("llm_providers:{tenant}:{id}");
+    let plain = util_crypto::envelope::open(&mk, &sealed, aad.as_bytes()).ok()?;
+    String::from_utf8(plain).ok()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelBody {
+    /// create 必填；PATCH 语义为部分更新，缺省字段不改动（空串即忽略）
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub model_key: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+}
+
+pub async fn list_models(State(state): State<AppState>, Auth(p): Auth) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+        return resp;
+    }
+    match db_entities::llm_models::Entity::find()
+        .filter(db_entities::llm_models::Column::TenantId.eq(p.tenant_id))
+        .all(state.db.conn())
+        .await
+    {
+        Ok(rows) => ok_json(
+            rows.into_iter()
+                .map(|m| ModelDto {
+                    id: m.id.to_string(),
+                    provider_id: m.provider_id.to_string(),
+                    model_key: m.model_key,
+                    display_name: m.display_name,
+                    capabilities: parse_caps(m.capabilities),
+                    is_default: m.default_chat_model_id.map(|d| d == m.id).unwrap_or(false),
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Err(e) => error_response(db_err(e), &new_trace_id()),
+    }
+}
+
+/// capabilities 列（无结构 JSON，规范 7）→ wire ModelCapabilities；缺省/形态漂移
+/// 回退零值默认（能力字段仅 UI 展示语义，不阻断列表）。
+fn parse_caps(v: Option<serde_json::Value>) -> wire::dto::ModelCapabilities {
+    v.and_then(|j| serde_json::from_value(j).ok())
+        .unwrap_or(wire::dto::ModelCapabilities {
+            context_window: 0,
+            thinking: false,
+            vision: false,
+            max_output: 0,
+        })
+}
+
+pub async fn create_model(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    axum::Json(body): axum::Json<ModelBody>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+        return resp;
+    }
+    // create 必填项校验（Body 字段为兼容 PATCH 部分更新语义而带 default）
+    if body.model_key.is_empty() {
+        return error_response(
+            util::AppError::Invalid("modelKey 必填".into()),
+            &new_trace_id(),
+        );
+    }
+    let Ok(provider_id) = Uuid::parse_str(&body.provider_id) else {
+        return error_response(
+            util::AppError::Invalid("providerId 非法".into()),
+            &new_trace_id(),
+        );
+    };
+    let id = Uuid::now_v7();
+    let default_id = if body.is_default.unwrap_or(false) {
+        Some(id)
+    } else {
+        None
+    };
+    let am = db_entities::llm_models::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(p.tenant_id),
+        provider_id: Set(provider_id),
+        model_key: Set(body.model_key.clone()),
+        display_name: Set(body.display_name.unwrap_or(body.model_key)),
+        capabilities: Set(None),
+        default_chat_model_id: Set(default_id),
+    };
+    match am.insert(state.db.conn()).await {
+        Ok(_) => ok_json(serde_json::json!({ "id": id.to_string() })),
+        Err(e) => error_response(db_err(e), &new_trace_id()),
+    }
+}
+
+pub async fn patch_model(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+    axum::Json(body): axum::Json<ModelBody>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+        return resp;
+    }
+    let m = match db_entities::llm_models::Entity::find_by_id(id)
+        .filter(db_entities::llm_models::Column::TenantId.eq(p.tenant_id))
+        .one(state.db.conn())
+        .await
+    {
+        Ok(Some(m)) => m,
+        Ok(None) => return error_response(util::AppError::NotFound, &new_trace_id()),
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let mut am = m.into_active_model();
+    if let Some(d) = body.display_name {
+        am.display_name = Set(d);
+    }
+    if let Some(def) = body.is_default {
+        // 自引用：= 本行 id 或 NULL（§2.2）
+        am.default_chat_model_id = Set(if def { Some(id) } else { None });
+    }
+    match am.update(state.db.conn()).await {
+        Ok(_) => ok_json(serde_json::json!({})),
+        Err(e) => error_response(db_err(e), &new_trace_id()),
+    }
+}
+
+pub async fn delete_model(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+        return resp;
+    }
+    match db_entities::llm_models::Entity::delete_by_id(id)
+        .filter(db_entities::llm_models::Column::TenantId.eq(p.tenant_id))
+        .exec(state.db.conn())
+        .await
+    {
+        Ok(_) => ok_json(serde_json::json!({})),
+        Err(e) => error_response(db_err(e), &new_trace_id()),
+    }
+}

@@ -27,6 +27,9 @@ pub struct Inner {
     #[cfg(feature = "audit")]
     pub audit_query: Option<Arc<audit_crate::AuditRecorderImpl>>,
     pub audit: Option<Arc<dyn crate::audit::AuditRecorder>>, // collect_recorder 填充
+    /// OIDC 实现方挂点（feature "oidc"；server-core 装配注入，None = 未配置）
+    #[cfg(feature = "oidc")]
+    pub oidc: Option<Arc<dyn authn::oidc::OidcProvider>>,
     #[cfg(feature = "test-support")]
     pub test_storage: storage::ObjectStorage, // minimal_state 持有，测试夹具取用（Task 11）
     pub capabilities: Vec<String>,
@@ -79,6 +82,12 @@ impl AppState {
         if let Some(i) = exclusive {
             i.allowed_origins = origins;
         }
+    }
+
+    /// OIDC 实现方读取（auth 端点回调判定"已配置/未配置"用；feature "oidc" 下存在）。
+    #[cfg(feature = "oidc")]
+    pub fn oidc_provider(&self) -> Option<Arc<dyn authn::oidc::OidcProvider>> {
+        self.oidc.clone()
     }
 }
 

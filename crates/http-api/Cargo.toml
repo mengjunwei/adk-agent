@@ -16,7 +16,8 @@ mcp = ["dep:mcp-admin"]
 attachments = []
 # 挂点 feature：audit_query 接 dep:audit-crate 于 Task 13 装配（本任务仅挂中间件，走 trait 面）
 audit = []
-oidc = []
+# OIDC 接口预留：联动 authn/oidc（OidcProvider trait 所在模块本身被门控）
+oidc = ["authn/oidc"]
 # 测试支撑（minimal_state 夹具）；db-migration/kv-memory 仅夹具需要，optional 挂载
 test-support = ["dep:db-migration", "dep:kv-memory"]
 
@@ -64,6 +65,7 @@ tower.workspace = true
 tower-http.workspace = true
 sha2.workspace = true
 inventory.workspace = true
+reqwest.workspace = true           # provider probe（管理面本地探测 /models，Task 12）
 
 [dev-dependencies]
 # 自引用开启 test-support：minimal_state 夹具仅测试期编译（db-core 同款惯例）

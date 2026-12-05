@@ -3,7 +3,7 @@
 //! DSN 用临时文件而非 sqlite::memory:——读写双池下内存库每连接独立互不可见
 //! （session 域测试同款结论），文件名 UUIDv7 防并行测试互踩。
 use crate::state::{AppState, Inner};
-use sea_orm::ActiveModelTrait;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -70,9 +70,27 @@ pub async fn minimal_state() -> (AppState, Uuid) {
         transcript::TranscriptStore::new(db.clone(), mk_storage()),
     ));
     let transcript = transcript::TranscriptStore::new(db.clone(), mk_storage());
-    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
-    // db 挂点共享：approval/artifacts 装配与 Inner.db 同库
+    // 固定主密钥测试桩（mcp-admin 测试同款先例）：不直接用 EnvKeyProvider+环境变量——
+    // 测试进程并行 case 间 set_var 竞态且 CI 环境未必注入 ADK_MASTER_KEY；Task 12 起
+    // provider/api_key 加密入库路径（seal/open）依赖 master_key 必须稳定可用。
+    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(FixedKey);
+    // db/bus/key 挂点共享：approval/artifacts/mcp 装配与 Inner 同库同总线同密钥
     let db_for_approval = db.clone();
+    let bus_for_mcp = bus.clone();
+    let key_for_mcp = key.clone();
+
+    // perm_items 种子（admin-cli bootstrap 的测试替身）：perm-tree 端点断言
+    // "种子即全部权限码"依赖本播种（authz::perms 为 Rust 侧唯一字面源）
+    for code in authz::perms::ALL {
+        db_entities::perm_items::ActiveModel {
+            id: sea_orm::Set(Uuid::now_v7()),
+            code: sea_orm::Set((*code).into()),
+            parent_id: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("播种权限码失败: {e}"));
+    }
 
     let mut inner = Inner {
         cfg,
@@ -91,7 +109,14 @@ pub async fn minimal_state() -> (AppState, Uuid) {
             tenant,
         ))),
         #[cfg(feature = "mcp")]
-        mcp: None,
+        // mcp 管理域装配（Task 12：端点组 B 依赖；runtime=None 管理面只读写配置，
+        // 内核 probe 未注入——probe 链路由 mcp-admin 的 NotFound/Invalid 兜底）
+        mcp: Some(Arc::new(mcp_admin::McpAdminService::new(
+            db_for_approval.clone(),
+            None,
+            bus_for_mcp.clone(),
+            key_for_mcp,
+        ))),
         #[cfg(feature = "attachments")]
         artifacts: Some(Arc::new(artifact::ArtifactService::new(
             mk_storage(),
@@ -100,6 +125,9 @@ pub async fn minimal_state() -> (AppState, Uuid) {
         #[cfg(feature = "audit")]
         audit_query: None,
         audit: None,
+        // OIDC 挂点（feature "oidc"）：测试固定未配置（None）
+        #[cfg(feature = "oidc")]
+        oidc: None,
         #[cfg(feature = "test-support")]
         test_storage: mk_storage(),
         capabilities: vec!["agent".into(), "auth".into()],
@@ -113,6 +141,19 @@ pub async fn minimal_state() -> (AppState, Uuid) {
     // 保持挂点语义不变。
     inner.audit = Some(Arc::new(crate::audit::NoopRecorder));
     (AppState::from_inner(inner), tenant)
+}
+
+/// 固定主密钥测试桩（字节 "01"/"02" 交错；mcp-admin 测试 FixedKey 同款）。
+struct FixedKey;
+
+impl util_crypto::KeyProvider for FixedKey {
+    fn master_key(&self) -> util::AppResult<[u8; 32]> {
+        let mut k = [0u8; 32];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = if i % 2 == 0 { 0x01 } else { 0x02 };
+        }
+        Ok(k)
+    }
 }
 
 fn mk_storage() -> storage::ObjectStorage {
@@ -237,6 +278,24 @@ impl crate::state::AppState {
         );
         if let Some(inner) = exclusive {
             inner.approval = Some(gate);
+        }
+    }
+
+    /// 测试辅助：把夹具用户（tester）降为普通用户（is_admin=false、无角色）。
+    /// 用于端点组 B 的权限码门控 403 用例（管理员经 GrantsBook::has_perm 角色链
+    /// 短路放行，降级后方可验证默认拒绝语义）。async 版本：测试是 async 函数，
+    /// 直接 await DB 更新（block_in_place 与测试 runtime 冲突，brief 备选形态）。
+    pub async fn downgrade_to_normal_user(&self) {
+        let m = db_entities::users::Entity::find()
+            .filter(db_entities::users::Column::Username.eq("tester"))
+            .one(self.db.conn())
+            .await
+            .ok()
+            .flatten();
+        if let Some(m) = m {
+            let mut am = m.into_active_model();
+            am.is_admin = sea_orm::Set(false);
+            am.update(self.db.conn()).await.ok();
         }
     }
 }

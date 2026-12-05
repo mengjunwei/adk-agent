@@ -33,10 +33,12 @@ fn cors_layer(state: &AppState) -> tower_http::cors::CorsLayer {
     }
 }
 
-/// 组装全部路由与中间件（Task 12 扩充端点，签名不变）。
+/// 组装全部路由与中间件（端点组 A/B 全量，签名不变）。静态托管仅当 static_dir
+/// 存在时挂载（ServeDir SPA fallback）；cfg 门控路由（mcp/oidc）必须在 layer 之前
+/// 追加——Router::layer 只作用于此前注册的路由，后插路由会绕过中间件链。
 pub fn build_router(state: AppState) -> Router {
     let cors = cors_layer(&state);
-    Router::new()
+    let mut router = Router::new()
         .route("/api/health", get(routes::health::health))
         // 认证（login/refresh/pairing 无鉴权；logout/me 需 Bearer）
         .route("/api/auth/login", post(routes::auth::login))
@@ -71,7 +73,99 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
         .route("/api/files/{id}", get(routes::uploads::get_file))
-        .fallback(fallback_not_found)
+        // 模型域（provider:manage 门控；api_key 信封加密入库，响应只回尾 5 位）
+        .route(
+            "/api/providers",
+            get(routes::providers::list_providers).post(routes::providers::create_provider),
+        )
+        .route(
+            "/api/providers/{id}",
+            axum::routing::patch(routes::providers::patch_provider)
+                .delete(routes::providers::delete_provider),
+        )
+        .route(
+            "/api/providers/{id}/probe",
+            post(routes::providers::probe_provider),
+        )
+        .route(
+            "/api/models",
+            get(routes::providers::list_models).post(routes::providers::create_model),
+        )
+        .route(
+            "/api/models/{id}",
+            axum::routing::patch(routes::providers::patch_model)
+                .delete(routes::providers::delete_model),
+        )
+        // 规则（rules:manage 门控；approval_rules 唯一索引用 prefix_digest 口径）
+        .route(
+            "/api/shell-rules",
+            get(routes::rules::list_shell).post(routes::rules::create_shell),
+        )
+        .route(
+            "/api/shell-rules/{id}",
+            axum::routing::delete(routes::rules::delete_shell),
+        )
+        .route(
+            "/api/approval-rules",
+            get(routes::rules::list_approval).post(routes::rules::create_approval),
+        )
+        .route(
+            "/api/approval-rules/{id}",
+            axum::routing::delete(routes::rules::delete_approval),
+        )
+        // 审计检索（audit:read；查询挂点接通归 Task 13，当前 404 兜底）
+        .route("/api/audit-logs", get(routes::audit_logs::list))
+        // 管理面（org:manage / tenant:manage 门控）
+        .route(
+            "/api/org-units",
+            get(routes::admin::list_org_units).post(routes::admin::create_org_unit),
+        )
+        .route(
+            "/api/roles",
+            get(routes::admin::list_roles).post(routes::admin::create_role),
+        )
+        .route(
+            "/api/users",
+            get(routes::admin::list_users).post(routes::admin::create_user),
+        )
+        .route(
+            "/api/users/{id}",
+            axum::routing::delete(routes::admin::delete_user),
+        )
+        .route(
+            "/api/tenants",
+            get(routes::admin::list_tenants).post(routes::admin::create_tenant),
+        )
+        .route(
+            "/api/grants",
+            get(routes::admin::list_grants).post(routes::admin::create_grant),
+        )
+        // 只读权限码树（登录即可读；无写路径）
+        .route("/api/perm-tree", get(routes::admin::perm_tree))
+        .fallback(fallback_not_found);
+    #[cfg(feature = "mcp")]
+    {
+        router = router
+            .route(
+                "/api/mcp-servers",
+                get(routes::mcp_servers::list).post(routes::mcp_servers::create),
+            )
+            .route(
+                "/api/mcp-servers/{id}",
+                axum::routing::patch(routes::mcp_servers::patch)
+                    .delete(routes::mcp_servers::delete),
+            )
+            .route(
+                "/api/mcp-servers/{id}/probe",
+                post(routes::mcp_servers::probe),
+            );
+    }
+    #[cfg(feature = "oidc")]
+    {
+        // OIDC 回调（feature 门控，§4.1 认证行）；V1 无默认实现方时端点返回错误信封
+        router = router.route("/api/auth/oidc/callback", get(routes::auth::oidc_callback));
+    }
+    let mut router = router
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::audit_mw::audit_mw,
@@ -80,8 +174,13 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             origin::origin_guard,
         ))
-        .layer(cors)
-        .with_state(state)
+        .layer(cors);
+    if let Some(dir) = state.static_dir.clone()
+        && dir.is_dir()
+    {
+        router = router.nest_service("/", routes::static_files::serve_dir(&dir));
+    }
+    router.with_state(state)
 }
 
 /// 统一回退：404 + 标准错误信封（防探测统一文案，§1.3 API 路由行）。

@@ -114,6 +114,23 @@ pub async fn pairing_login(
     }
 }
 
+/// OIDC 回调（feature "oidc"；§4.1 认证行）。V1 设计钦定的接口预留：trait 与配置
+/// 已就位、无默认实现方——已配置实现方时报内部错误（code 交换链路未落地），
+/// 未配置时落参数段 1001"OIDC 未配置"（设计未定义 4701 码，不启用）。
+#[cfg(feature = "oidc")]
+pub async fn oidc_callback(State(state): State<AppState>) -> Response {
+    match state.oidc_provider() {
+        Some(_) => error_response(
+            util::AppError::Internal("OIDC 实现方未完成 code 交换".into()),
+            &new_trace_id(),
+        ),
+        None => error_response(
+            util::AppError::Invalid("OIDC 未配置".into()),
+            &new_trace_id(),
+        ),
+    }
+}
+
 /// 缺省租户解析：取首个租户（solo 单租户体验；登录体无 tenant 字段——多租户路由由
 /// 网关/子域承载，§4.1）。
 async fn resolve_default_tenant(state: &AppState) -> AppResult<Uuid> {
