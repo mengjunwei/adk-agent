@@ -2,5 +2,6 @@
 // 业务代码统一从 '@/api/types' 导入 wire 类型。
 export type { Envelope } from './Envelope';
 export type { ErrorEnvelope } from './ErrorEnvelope';
+export type { SseEvent } from './SseEvent';
 export type { TokenPair } from './TokenPair';
 export type { JsonValue } from './serde_json/JsonValue';
