@@ -7,4 +7,4 @@ pub mod router; // Task 4 提供 MembershipView 消费，Task 8 扩展 SessionRo
 
 pub use discovery::{Discovery, NodeView};
 pub use node_sync::NodeSync;
-pub use router::MembershipView;
+pub use router::{MembershipView, SessionRouter, TakeoverReport};

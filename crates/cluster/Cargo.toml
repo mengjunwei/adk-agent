@@ -30,3 +30,6 @@ transcript.workspace = true
 # 自引用开启 test-support：test_sqlite 夹具仅测试期编译（计划 2 定稿入口）
 db-core = { workspace = true, features = ["test-support"] }
 db-migration.workspace = true
+storage.workspace = true
+# 测试内 uuid::Uuid::new_v4 需要 v4 feature（workspace 根声明仅含 v7）
+uuid = { workspace = true, features = ["v4"] }
