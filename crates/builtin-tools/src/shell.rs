@@ -1,0 +1,79 @@
+//! shell 工具：执行器接口反转（L3 sandbox 注入），本层不做任何逃逸控制。
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{Tool, ToolContext, ToolEffect};
+use adk_tool::FunctionTool;
+use serde_json::{Value, json};
+use util::AppResult;
+
+use tools::OutputGovernor;
+
+/// 执行输出。
+#[derive(Debug, Clone)]
+pub struct ShellOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub timed_out: bool,
+}
+
+/// 沙箱执行器（L3 `sandbox::PlatformSandbox` 实现；接口反转同 audit/审批）。
+#[async_trait::async_trait]
+pub trait ShellExecutor: Send + Sync {
+    async fn exec(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Duration,
+    ) -> AppResult<ShellOutput>;
+}
+
+pub fn shell_tool(
+    executor: Arc<dyn ShellExecutor>,
+    governor: Arc<OutputGovernor>,
+) -> Arc<dyn Tool> {
+    Arc::new(
+        FunctionTool::new(
+            "shell",
+            "在沙箱内执行 shell 命令（需审批）",
+            move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                let executor = executor.clone();
+                let governor = governor.clone();
+                async move {
+                    let command = args
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let cwd = args
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let timeout = Duration::from_secs(
+                        args.get("timeout_sec")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(60),
+                    );
+                    let out = executor
+                        .exec(command, cwd.as_deref(), timeout)
+                        .await
+                        .map_err(|e| {
+                            adk_core::AdkError::new(
+                                adk_core::ErrorComponent::Tool,
+                                adk_core::ErrorCategory::Unavailable,
+                                "tool.shell.failed",
+                                e.to_string(),
+                            )
+                        })?;
+                    Ok(json!({
+                        "stdout": governor.govern(&out.stdout),
+                        "stderr": governor.govern(&out.stderr),
+                        "exitCode": out.exit_code,
+                        "timedOut": out.timed_out,
+                    }))
+                }
+            },
+        )
+        .with_effect(ToolEffect::NonIdempotent),
+    )
+}

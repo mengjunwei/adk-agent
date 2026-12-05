@@ -1,0 +1,1111 @@
+//! AgentService 全链路：MockLlm 回放 + transcript 落库 + SSE 序列（SQLite，不触网）。
+//!
+//! 覆盖：run 全链路（lifecycle/text_delta/tool_call/usage 落库）、无模型 4301 语义、
+//! steer 注入（MockLlm recorded 里可见）、cancel 中断活跃 run、审批桥回路与 service.approve。
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{
+    Content, LlmResponse, Part, ToolConfirmationHandler, ToolConfirmationRequest, UsageMetadata,
+};
+use adk_session::SessionService as _;
+use agent::{AgentDeps, AgentService, EventSink, RunInput, StoreSessionLease};
+use llm::{DbModelSource, ModelResolver};
+use sea_orm::ActiveModelTrait;
+use sea_orm::ActiveValue::Set;
+use transcript::EventKind;
+use wire::SseEvent;
+
+// ---------------------------------------------------------------------------
+// 夹具
+// ---------------------------------------------------------------------------
+
+struct FixedKeyProvider([u8; 32]);
+
+impl util_crypto::KeyProvider for FixedKeyProvider {
+    fn master_key(&self) -> util::AppResult<[u8; 32]> {
+        Ok(self.0)
+    }
+}
+
+/// 多线程共享的 SSE 收集器（run 在 spawn 里执行时轮询断言用）。
+#[derive(Clone, Default)]
+struct SharedSink(Arc<std::sync::Mutex<Vec<SseEvent>>>);
+
+#[async_trait::async_trait]
+impl EventSink for SharedSink {
+    async fn send(&mut self, ev: SseEvent) -> util::AppResult<()> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(ev);
+        Ok(())
+    }
+}
+
+impl SharedSink {
+    fn snapshot(&self) -> Vec<SseEvent> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// 测试工具：延迟后回显参数（给 steer/cancel 留活跃窗口）。
+struct EchoTool {
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl adk_core::Tool for EchoTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+    fn description(&self) -> &str {
+        "回显输入参数（测试工具）"
+    }
+    async fn execute(
+        &self,
+        _ctx: Arc<dyn adk_core::ToolContext>,
+        args: serde_json::Value,
+    ) -> adk_core::Result<serde_json::Value> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        Ok(serde_json::json!({ "echo": args }))
+    }
+}
+
+/// 审批存储内存实现（桥回路断言用）。
+#[derive(Default)]
+struct MockApprovalStore {
+    pending: std::sync::Mutex<Vec<tools::ApprovalRequest>>,
+    /// function_call_id → 已回填决定（take_decision 消费）
+    decisions: std::sync::Mutex<HashMap<String, tools::ApprovalDecision>>,
+}
+
+#[async_trait::async_trait]
+impl tools::ApprovalStore for MockApprovalStore {
+    async fn record_pending(&self, req: tools::ApprovalRequest) -> util::AppResult<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        pending.retain(|r| r.function_call_id != req.function_call_id); // upsert 幂等
+        pending.push(req);
+        Ok(())
+    }
+
+    async fn list_pending(
+        &self,
+        tenant_id: uuid::Uuid,
+        session_id: Option<uuid::Uuid>,
+    ) -> util::AppResult<Vec<tools::ApprovalRequest>> {
+        Ok(self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|r| r.tenant_id == tenant_id && session_id.is_none_or(|s| r.session_id == s))
+            .cloned()
+            .collect())
+    }
+
+    async fn take_decision(
+        &self,
+        function_call_id: &str,
+    ) -> util::AppResult<Option<tools::ApprovalDecision>> {
+        Ok(self
+            .decisions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(function_call_id))
+    }
+
+    async fn decide(
+        &self,
+        request_id: uuid::Uuid,
+        decision: tools::ApprovalDecision,
+    ) -> util::AppResult<bool> {
+        let call_id = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|r| r.request_id == request_id)
+            .map(|r| r.function_call_id.clone());
+        match call_id {
+            Some(id) => {
+                self.decisions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id, decision);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn pending_count(&self, tenant_id: uuid::Uuid) -> util::AppResult<u64> {
+        Ok(self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|r| r.tenant_id == tenant_id)
+            .count() as u64)
+    }
+
+    async fn cancel_pending(&self, function_call_id: &str) -> util::AppResult<bool> {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let before = pending.len();
+        pending.retain(|r| r.function_call_id != function_call_id);
+        Ok(pending.len() != before)
+    }
+}
+
+/// install_default/reset_default 是进程级单例：用到全局 mock 的测试须持此锁串行执行，
+/// 防并行测试的 reset 清掉他测试刚 install 的 mock（表现为 ProviderFactory 走真实上游）。
+/// tokio Mutex：guard 需跨 await 持有（cover 整个 run 过程）。
+static MOCK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 构造一份完整 AgentDeps（SQLite + 本地对象存储 + 内存审批/工具）。
+async fn setup(
+    registry: tools::ToolRegistry,
+    approvals: Option<Arc<dyn tools::ApprovalStore>>,
+) -> AgentDeps {
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+    let root = std::env::temp_dir().join(format!("adk-ag-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败：{e}"));
+    let storage_cfg = config::StorageSection {
+        backend: "local".into(),
+        endpoint: root.display().to_string(),
+        bucket: String::new(),
+    };
+    // TranscriptStore 不实现 Clone（DbSessionService 持所有权），构造两份等价实例
+    let store1 =
+        storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("对象存储失败：{e}"));
+    let store2 =
+        storage::ObjectStorage::new(&storage_cfg).unwrap_or_else(|e| panic!("对象存储失败：{e}"));
+    let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), store1));
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), store2),
+    ));
+    let source = DbModelSource::new(db.clone(), Arc::new(FixedKeyProvider([7u8; 32])));
+    let resolver = Arc::new(ModelResolver::new(Arc::new(source)));
+    // db 字段 move 进 AgentDeps 前先给 LeaseStore 留一份
+    let deps_db_for_lease = db.clone();
+    AgentDeps {
+        db,
+        transcript,
+        sessions,
+        resolver,
+        tools: Arc::new(registry),
+        attachments: Arc::new(attachments::AttachmentNormalizer::new(
+            attachments::NormalizeConfig::default(),
+        )),
+        governor: Arc::new(tools::OutputGovernor::new(
+            2048,
+            util_redact::Redactor::new(),
+        )),
+        approvals,
+        leases: Arc::new(StoreSessionLease::new(Arc::new(lease::LeaseStore::new(
+            deps_db_for_lease,
+        )))),
+        approval_timeout: Duration::from_secs(30),
+    }
+}
+
+/// seed 租户 + 用户行（sessions.owner_user_id 有 FK → users.id）。
+async fn seed_tenant_and_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uuid::Uuid) {
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set("测试租户".into()),
+        brand_ref: Set(None),
+        created_at: Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("seed tenants 失败：{e}"));
+    db_entities::users::ActiveModel {
+        id: Set(owner),
+        tenant_id: Set(tenant),
+        username: Set(Some("tester".into())),
+        deleted_username: Set(None),
+        password_hash: Set("test-only".into()),
+        display_name: Set("测试用户".into()),
+        is_admin: Set(false),
+        created_at: Set(chrono::Utc::now()),
+        deleted_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("seed users 失败：{e}"));
+}
+
+/// seed 一条 llm_providers + llm_models 默认行（信封加密 api_key，capabilities 含窗口）。
+async fn seed_default_model(db: &db_core::Database, tenant: uuid::Uuid) -> uuid::Uuid {
+    let provider_id = uuid::Uuid::now_v7();
+    let model_id = uuid::Uuid::now_v7();
+    let sealed = util_crypto::envelope::seal(
+        &[7u8; 32],
+        b"sk-test",
+        &llm::api_key_aad(tenant, provider_id),
+    )
+    .unwrap_or_else(|e| panic!("api_key 信封加密失败：{e}"));
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider_id),
+        tenant_id: Set(tenant),
+        name: Set("mock-provider".into()),
+        protocol: Set(1),
+        base_url: Set("http://127.0.0.1:1".into()),
+        api_key_enc: Set(Some(sealed)),
+        key_suffix: Set(None),
+        enabled: Set(true),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("seed llm_providers 失败：{e}"));
+    db_entities::llm_models::ActiveModel {
+        id: Set(model_id),
+        tenant_id: Set(tenant),
+        provider_id: Set(provider_id),
+        model_key: Set("mock-model".into()),
+        display_name: Set("Mock 模型".into()),
+        capabilities: Set(Some(serde_json::json!({
+            "context_window": 128_000u64,
+            "thinking": false,
+            "vision": false,
+            "max_output": 4096u64,
+        }))),
+        default_chat_model_id: Set(Some(model_id)),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("seed llm_models 失败：{e}"));
+    model_id
+}
+
+/// 预建 sessions 行（transcript.append 与 Runner 的 get_for_identity 都依赖）。
+async fn create_session(
+    sessions: &session_store::DbSessionService,
+    tenant: uuid::Uuid,
+    owner: uuid::Uuid,
+    session: uuid::Uuid,
+) {
+    sessions
+        .create(adk_session::CreateRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: Some(session.to_string()),
+            state: Default::default(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("session 创建失败：{e}"));
+}
+
+fn run_input(run_id: &str, text: &str) -> RunInput {
+    RunInput {
+        run_id: run_id.into(),
+        trace_id: format!("trace-{run_id}"),
+        messages: vec![wire::dto::RunMessage {
+            role: "user".into(),
+            text: text.into(),
+        }],
+        attachments: vec![],
+        model_override: None,
+        thinking: false,
+    }
+}
+
+// ---- MockLlm 脚本构件 ----
+
+fn partial_text(text: &str) -> LlmResponse {
+    let mut r = LlmResponse::new(Content::new("model").with_text(text));
+    r.partial = true;
+    r.turn_complete = false; // 流式语义：partial 帧不是 turn 末尾（否则 LlmAgent 提前收流）
+    r
+}
+
+fn final_text(text: &str, usage: Option<UsageMetadata>) -> LlmResponse {
+    let mut r = LlmResponse::new(Content::new("model").with_text(text));
+    r.turn_complete = true;
+    r.usage_metadata = usage;
+    r
+}
+
+fn final_call(name: &str, args: serde_json::Value, call_id: &str) -> LlmResponse {
+    let mut r = LlmResponse::new(Content {
+        role: "model".into(),
+        parts: vec![Part::FunctionCall {
+            name: name.into(),
+            args,
+            id: Some(call_id.into()),
+            thought_signature: None,
+        }],
+    });
+    r.turn_complete = false; // 有工具调用 → 下一迭代
+    r
+}
+
+fn usage_15() -> Option<UsageMetadata> {
+    Some(UsageMetadata {
+        prompt_token_count: 10,
+        candidates_token_count: 5,
+        total_token_count: 15,
+        ..Default::default()
+    })
+}
+
+/// 轮询直到 sink 满足谓词或超时（run 在 spawn 中执行时的时序同步点）。
+async fn wait_for(sink: &SharedSink, pred: impl Fn(&SseEvent) -> bool, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if sink.snapshot().iter().any(&pred) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sink.snapshot().iter().any(&pred)
+}
+
+// ---------------------------------------------------------------------------
+// 用例：无外部依赖的轻量路径
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn run_without_model_binding_fails_not_panics() {
+    let deps = setup(tools::ToolRegistry::new(), None).await; // 无 seed → 三级解析全空
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let svc = AgentService::new(deps);
+    let mut sink = SharedSink::default();
+    let res = svc
+        .run(
+            tenant,
+            owner,
+            session,
+            run_input("run-nm", "你好"),
+            &mut sink,
+        )
+        .await;
+    let err = match res {
+        Err(e) => e,
+        // 若环境意外装配出模型（不应发生），退而求其次验证有输出
+        Ok(()) => panic!("无模型绑定时 run 必须失败"),
+    };
+    let env: util::ErrorEnvelope = (&err).into();
+    assert_eq!(
+        env.code,
+        util::ErrorCode::MODEL_UNAVAILABLE,
+        "模型解析失败精确归 4301（审查 I4-1：原死断言恒不命中 MODEL_UNAVAILABLE 分支）"
+    );
+    // 租约释放兜底（审查 C2）：装配期 `?` 提前返回不得泄漏租约，同 owner 立即可再 run
+    let held = svc.deps().leases.is_held(session).await;
+    assert!(!held, "run 失败后租约必须已释放，实际仍被持有（泄漏）");
+}
+
+#[tokio::test]
+async fn cancel_without_run_returns_false() {
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let svc = AgentService::new(deps);
+    let got = svc
+        .cancel(tenant, owner, session)
+        .await
+        .unwrap_or_else(|e| panic!("cancel 不应报错：{e}"));
+    assert!(
+        !got,
+        "无活跃 run 时 cancel 返回 false（RUN_NOT_ACTIVE 由调用方转 4101）"
+    );
+}
+
+#[tokio::test]
+async fn steer_without_run_errors() {
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let svc = AgentService::new(deps);
+    let res = svc.steer(tenant, owner, session, "改用中文".into()).await;
+    assert!(res.is_err(), "无活跃 run 时 steer 必须报错（4101 语义）");
+}
+
+#[tokio::test]
+async fn persisted_rows_use_expected_kinds() {
+    // 落库 kind 常量映射的静态校验（§4.1 表）
+    assert_eq!(EventKind::RUN_STARTED, 11);
+    assert_eq!(EventKind::RUN_FINISHED, 12);
+    assert_eq!(EventKind::RUN_ERROR, 13);
+    assert_eq!(EventKind::RUN_INTERRUPTED, 14);
+    assert_eq!(EventKind::APPROVAL_REQUESTED, 15);
+    assert_eq!(EventKind::MESSAGE, 1);
+    assert_eq!(EventKind::TOOL_CALL, 2);
+    assert_eq!(EventKind::TOOL_RESULT, 3);
+    assert_eq!(EventKind::USAGE, 5);
+    assert_eq!(EventKind::STEER, 10);
+}
+
+// ---------------------------------------------------------------------------
+// 用例：审批桥回路（不经 Runner）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn approval_bridge_polls_store_and_resolves_decision() {
+    let store: Arc<dyn tools::ApprovalStore> = Arc::new(MockApprovalStore::default());
+    let tenant_id = uuid::Uuid::now_v7();
+    let bridge = tools::AdkConfirmationBridge::new(
+        store.clone(),
+        tools::ApprovalCtx {
+            tenant_id,
+            session_id: uuid::Uuid::now_v7(),
+            run_id: "run-x".into(),
+        },
+        Duration::from_secs(5),
+    );
+    let req = ToolConfirmationRequest {
+        tool_name: "shell".into(),
+        function_call_id: Some("call-9".into()),
+        args: serde_json::json!({ "command": "ls" }),
+        acting: None,
+        origin: None,
+        evidence: vec![],
+    };
+    let handle = tokio::spawn(async move { bridge.decide(&req).await });
+    // 等 record_pending 登记（轮询 pending_count）
+    let mut request_id = None;
+    for _ in 0..100 {
+        let pend = store
+            .list_pending(tenant_id, None)
+            .await
+            .unwrap_or_else(|e| panic!("list_pending 失败：{e}"));
+        if let Some(first) = pend.first() {
+            request_id = Some(first.request_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let request_id = request_id.unwrap_or_else(|| panic!("桥必须先把确认登记为 pending"));
+    // REST approve 回填 → 桥轮询取到 → 返回 Approve
+    let ok = store
+        .decide(request_id, tools::ApprovalDecision::Approve)
+        .await
+        .unwrap_or_else(|e| panic!("decide 失败：{e}"));
+    assert!(ok, "存在的 request_id 回填应成功");
+    let decision = handle
+        .await
+        .unwrap_or_else(|e| panic!("桥任务 join 失败：{e}"))
+        .unwrap_or_else(|e| panic!("桥 decide 失败：{}", e.message));
+    assert_eq!(decision, adk_core::ToolConfirmationDecision::Approve);
+}
+
+#[tokio::test]
+async fn approval_bridge_times_out_to_deny_and_cleans_pending() {
+    let store: Arc<dyn tools::ApprovalStore> = Arc::new(MockApprovalStore::default());
+    let tenant_id = uuid::Uuid::now_v7();
+    let bridge = tools::AdkConfirmationBridge::new(
+        store.clone(),
+        tools::ApprovalCtx {
+            tenant_id,
+            session_id: uuid::Uuid::now_v7(),
+            run_id: "run-y".into(),
+        },
+        Duration::from_millis(150),
+    )
+    .with_poll_interval(Duration::from_millis(20));
+    let req = ToolConfirmationRequest {
+        tool_name: "shell".into(),
+        function_call_id: Some("call-t".into()),
+        args: serde_json::json!({ "command": "rm -rf /" }),
+        acting: None,
+        origin: None,
+        evidence: vec![],
+    };
+    let decision = bridge
+        .decide(&req)
+        .await
+        .unwrap_or_else(|e| panic!("超时路径不应报错：{}", e.message));
+    assert_eq!(
+        decision,
+        adk_core::ToolConfirmationDecision::Deny,
+        "超时默认拒绝"
+    );
+    let left = store
+        .pending_count(tenant_id)
+        .await
+        .unwrap_or_else(|e| panic!("pending_count 失败：{e}"));
+    assert_eq!(left, 0, "超时后 pending 必须清理");
+}
+
+#[tokio::test]
+async fn service_approve_forwards_to_store() {
+    let store: Arc<dyn tools::ApprovalStore> = Arc::new(MockApprovalStore::default());
+    let request_id = uuid::Uuid::now_v7();
+    store
+        .record_pending(tools::ApprovalRequest {
+            request_id,
+            tenant_id: uuid::Uuid::now_v7(),
+            session_id: uuid::Uuid::now_v7(),
+            run_id: "run-z".into(),
+            function_call_id: "call-1".into(),
+            tool: "shell".into(),
+            preview: "{}".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("record_pending 失败：{e}"));
+    let deps = setup(tools::ToolRegistry::new(), Some(store.clone())).await;
+    let svc = AgentService::new(deps);
+    let got = svc
+        .approve(
+            uuid::Uuid::now_v7(),
+            request_id,
+            tools::ApprovalDecision::Deny {
+                reason: "危险命令".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("approve 失败：{e}"));
+    assert!(got, "存在的 request_id 审批应成功");
+    let taken = store
+        .take_decision("call-1")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    assert_eq!(
+        taken,
+        Some(tools::ApprovalDecision::Deny {
+            reason: "危险命令".into()
+        }),
+        "决定已写入桥的轮询通道"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例：同会话连续两个 run 的上下文纯度（审查 C1）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn second_run_context_stays_clean() {
+    // 双写共存下，session_events 同时存 Runner codec 行与翻译层业务行；读路径
+    // （SessionService::load）跳过业务行后，第二次 run 的模型请求不得出现：
+    // ① 业务行被当 other-agent 上下文的 "[​] said:" 包装回灌；
+    // ② RUN_ERROR/RUN_INTERRUPTED/STEER 等业务行垃圾文本。
+    // 正常回放（codec 行，author=root）的第一次回答全文允许出现且仅一次。
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-clean",
+        vec![
+            vec![final_text("第一次回答全文", usage_15())],
+            vec![final_text("第二次回答", usage_15())],
+        ],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let svc = Arc::new(AgentService::new(deps));
+    {
+        let mut sink = SharedSink::default();
+        svc.run(
+            tenant,
+            owner,
+            session,
+            run_input("run-a", "第一问"),
+            &mut sink,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("run1 应成功：{e}"));
+    }
+    {
+        let mut sink = SharedSink::default();
+        svc.run(
+            tenant,
+            owner,
+            session,
+            run_input("run-b", "第二问"),
+            &mut sink,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("run2 应成功：{e}"));
+    }
+    llm::test_support::reset_default();
+
+    let recorded = mock.recorded();
+    assert!(
+        recorded.len() >= 2,
+        "两次 run 各一次模型调用，实际 {} 次",
+        recorded.len()
+    );
+    let second = &recorded[recorded.len() - 1];
+    let texts: Vec<String> = second
+        .contents
+        .iter()
+        .flat_map(|c| {
+            c.parts.iter().filter_map(|p| match p {
+                Part::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("第二问")),
+        "用户第二问必须在请求里，实际 {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("said:")),
+        "不得出现 other-agent（[] said:）包装的业务行回灌，实际 {texts:?}"
+    );
+    let replays = texts
+        .iter()
+        .filter(|t| t.contains("第一次回答全文"))
+        .count();
+    assert!(
+        replays <= 1,
+        "第一次回答全文最多正常回放一次，实际 {replays} 次（>1 即业务行污染）"
+    );
+    for junk in [
+        "RUN_ERROR",
+        "RUN_INTERRUPTED",
+        "用户取消",
+        "上游中断",
+        "steer",
+    ] {
+        assert!(
+            !texts.iter().any(|t| t.contains(junk)),
+            "run 生命周期垃圾文本「{junk}」不得进入模型请求，实际 {texts:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 用例：全链路（install 全局 mock，段内串行避免脚本互踩）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn full_run_lifecycle_tools_steer_and_cancel() {
+    // 全局 mock 与其他 install_default 测试互斥（段内串行避免脚本互踩）
+    let _mock_guard = MOCK_LOCK.lock().await;
+    // ========= 段 1：基础全链路（text_delta 顺序、tool 之外的最小面） =========
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-1",
+        // 流式累积语义：partial 带前缀增量、终态帧只带未发后缀（真实流式 provider 行为；
+        // LlmAgent 将两帧累积为全文落库，终态事件经 EventTextDeltas 剥前缀补发后缀）
+        vec![vec![
+            partial_text("你好"),
+            final_text("，我是助手", usage_15()),
+        ]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let svc = Arc::new(AgentService::new(deps));
+    let sink = SharedSink::default();
+    let svc1 = svc.clone();
+    let sink1 = sink.clone();
+    let in1 = run_input("run-1", "你好");
+    let handle = tokio::spawn(async move {
+        let mut s = sink1;
+        svc1.run(tenant, owner, session, in1, &mut s).await
+    });
+    let res = handle
+        .await
+        .unwrap_or_else(|e| panic!("run1 join 失败：{e}"));
+    res.unwrap_or_else(|e| panic!("run1 应成功：{e:?} | sink={:?}", sink.snapshot()));
+    let evs = sink.snapshot();
+    assert!(
+        matches!(&evs[0], SseEvent::RunStarted { run_id } if run_id.as_str() == "run-1"),
+        "首事件必为 RunStarted，实际 {:?}",
+        evs.first()
+    );
+    assert!(
+        matches!(&evs[evs.len() - 1], SseEvent::RunFinished { run_id } if run_id.as_str() == "run-1"),
+        "末事件必为 RunFinished，实际 {:?}",
+        evs.last()
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, SseEvent::TextDelta { delta } if delta.as_str() == "你好")),
+        "partial 文本以增量下发"
+    );
+    // 审查 I1：终态经 EventTextDeltas 换算补发未发后缀"，我是助手"
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, SseEvent::TextDelta { delta } if delta.as_str() == "，我是助手")),
+        "终态补发未发后缀增量；sink={evs:?}"
+    );
+    if !evs
+        .iter()
+        .any(|e| matches!(e, SseEvent::ContextUsage { .. }))
+    {
+        let dumped = svc
+            .deps()
+            .transcript
+            .read(session, 0, 1000)
+            .await
+            .unwrap_or_default();
+        panic!(
+            "usage 未翻译为 ContextUsage；sink={evs:?}；rows={:?}",
+            dumped
+                .iter()
+                .map(|r| (r.kind, r.text.clone(), r.meta.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SseEvent::TextDelta { delta } if delta == "你好，我是助手")),
+        "终态不整段重发（后缀已剥前缀）"
+    );
+    // 落库：业务 kind 全数在案（Runner 的 codec 行与 agent 翻译行并存，用包含断言）
+    let rows = svc
+        .deps()
+        .transcript
+        .read(session, 0, 1000)
+        .await
+        .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    // 客户端按 SSE 拼接的正文 == transcript 落库全文（审查 I1 收敛断言）。
+    // 翻译层业务行以 meta=None 区别于 Runner codec 行（RowMeta；partial 事件行也占 MESSAGE）
+    let sse_text: String = evs
+        .iter()
+        .filter_map(|e| match e {
+            SseEvent::TextDelta { delta } => Some(delta.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    let msg_text = rows
+        .iter()
+        .find(|r| r.kind == EventKind::MESSAGE && r.meta.is_none())
+        .and_then(|r| r.text.clone())
+        .unwrap_or_else(|| panic!("翻译层 MESSAGE 业务行必落库"));
+    assert_eq!(
+        sse_text, msg_text,
+        "SSE 拼接正文必须等于落库全文（I1：非流式补发全文/流式补发后缀）"
+    );
+    let kinds: Vec<i16> = rows.iter().map(|r| r.kind).collect();
+    for k in [
+        EventKind::RUN_STARTED,
+        EventKind::RUN_FINISHED,
+        EventKind::MESSAGE,
+        EventKind::USAGE,
+    ] {
+        assert!(kinds.contains(&k), "kind {k} 必须落库，实际 {kinds:?}");
+    }
+    let msg_texts: Vec<String> = rows
+        .iter()
+        .filter(|r| r.kind == EventKind::MESSAGE)
+        .filter_map(|r| r.text.clone())
+        .collect();
+    assert!(
+        msg_texts.iter().any(|t| t.contains("我是助手")),
+        "MESSAGE 行存完整正文，实际 {msg_texts:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.kind == EventKind::USAGE
+            && r.input_tokens == Some(10)
+            && r.output_tokens == Some(5)),
+        "USAGE 行带 token 列"
+    );
+    // 请求录制：用户消息注入模型请求
+    let recorded = mock.recorded();
+    assert!(
+        !recorded.is_empty()
+            && recorded[0].contents.iter().any(|c| c
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Text { text } if text.contains("你好")))),
+        "用户消息应注入模型请求"
+    );
+    llm::test_support::reset_default();
+
+    // ========= 段 2：工具调用 + steer 注入 =========
+    let deps = setup(
+        {
+            let mut reg = tools::ToolRegistry::new();
+            reg.register(Arc::new(EchoTool {
+                delay: Duration::from_millis(300),
+            }));
+            reg
+        },
+        None,
+    )
+    .await;
+    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let mock = Arc::new(
+        llm::test_support::MockLlm::new(
+            "mock-2",
+            vec![
+                vec![final_call(
+                    "echo",
+                    serde_json::json!({ "q": "hi" }),
+                    "call-a",
+                )],
+                vec![
+                    partial_text("收到steer"),
+                    // 流式累积语义：终态帧只带未发后缀（partial 已发前缀"收到steer"）
+                    final_text("，处理完成", usage_15()),
+                ],
+            ],
+        )
+        .with_chunk_delay(Duration::from_millis(120)),
+    );
+    llm::test_support::install_default(mock.clone());
+    let svc = Arc::new(AgentService::new(deps));
+    let sink = SharedSink::default();
+    let svc2 = svc.clone();
+    let sink2 = sink.clone();
+    let in2 = run_input("run-2", "调用工具");
+    let handle = tokio::spawn(async move {
+        let mut s = sink2;
+        svc2.run(tenant, owner, session, in2, &mut s).await
+    });
+    let got_call = wait_for(
+        &sink,
+        |e| matches!(e, SseEvent::ToolCallStarted { tool, .. } if tool.as_str() == "echo"),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(got_call, "工具调用必须产生 ToolCallStarted（超时未现）");
+    // 工具执行窗口内 steer（不打断 run）
+    let steer_id = svc
+        .steer(tenant, owner, session, "改用中文回答".into())
+        .await
+        .unwrap_or_else(|e| panic!("活跃 run 的 steer 不应失败：{e}"));
+    assert!(!steer_id.is_empty());
+    let res = tokio::time::timeout(Duration::from_secs(30), handle)
+        .await
+        .unwrap_or_else(|_| panic!("run2 超时未完成"))
+        .unwrap_or_else(|e| panic!("run2 join 失败：{e}"));
+    res.unwrap_or_else(|e| panic!("run2 应成功：{e}"));
+    let evs = sink.snapshot();
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            SseEvent::ToolCallFinished { call_id, is_error, .. } if call_id.as_str() == "call-a" && !*is_error
+        )),
+        "工具结果下发 ToolCallFinished（is_error=false）"
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, SseEvent::RunFinished { run_id } if run_id.as_str() == "run-2")),
+        "run2 正常收尾"
+    );
+    // steer 注入断言：下一次模型请求 contents 携带注入文本
+    let recorded = mock.recorded();
+    assert!(
+        recorded.len() >= 2,
+        "工具回合后必有第二次模型调用，实际 {} 次",
+        recorded.len()
+    );
+    let turn2 = &recorded[1];
+    assert!(
+        turn2.contents.iter().any(|c| c
+            .parts
+            .iter()
+            .any(|p| matches!(p, Part::Text { text } if text.contains("改用中文回答")))),
+        "steer 文本必须注入后续模型请求，实际 contents={:?}",
+        turn2.contents
+    );
+    // 客户端按 SSE 拼接的正文 == 落库全文（审查 I1，三段场景逐一验证）
+    let rows = svc
+        .deps()
+        .transcript
+        .read(session, 0, 1000)
+        .await
+        .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    let sse_text: String = evs
+        .iter()
+        .filter_map(|e| match e {
+            SseEvent::TextDelta { delta } => Some(delta.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    let msg_text = rows
+        .iter()
+        .find(|r| r.kind == EventKind::MESSAGE && r.meta.is_none())
+        .and_then(|r| r.text.clone())
+        .unwrap_or_else(|| panic!("翻译层 MESSAGE 业务行必落库"));
+    assert_eq!(sse_text, msg_text, "段 2 SSE 拼接正文 == 落库全文");
+    // STEER 落库（流内 steering 事件翻译行；I3 后 service.steer 不再直接落行）
+    assert!(
+        rows.iter().any(|r| r.kind == EventKind::STEER),
+        "steer 必须落 STEER 行"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.kind == EventKind::TOOL_CALL && r.text.as_deref() == Some("echo")),
+        "TOOL_CALL 行落工具名"
+    );
+    llm::test_support::reset_default();
+
+    // ========= 段 3：cancel 中断活跃 run =========
+    let deps = setup(
+        {
+            let mut reg = tools::ToolRegistry::new();
+            reg.register(Arc::new(EchoTool {
+                delay: Duration::from_millis(800),
+            }));
+            reg
+        },
+        None,
+    )
+    .await;
+    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-3",
+        vec![vec![final_call(
+            "echo",
+            serde_json::json!({ "q": "bye" }),
+            "call-b",
+        )]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let svc = Arc::new(AgentService::new(deps));
+    let sink = SharedSink::default();
+    let svc3 = svc.clone();
+    let sink3 = sink.clone();
+    let in3 = run_input("run-3", "调用工具");
+    let handle = tokio::spawn(async move {
+        let mut s = sink3;
+        svc3.run(tenant, owner, session, in3, &mut s).await
+    });
+    let got_call = wait_for(
+        &sink,
+        |e| matches!(e, SseEvent::ToolCallStarted { tool, .. } if tool.as_str() == "echo"),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(got_call, "run3 工具启动（超时未现）");
+    let cancelled = svc
+        .cancel(tenant, owner, session)
+        .await
+        .unwrap_or_else(|e| panic!("cancel 不应报错：{e}"));
+    assert!(cancelled, "活跃 run 的 cancel 必须命中");
+    // 幂等（审查 M7）：并发二次 cancel 只有一次 true——cancelled 标记已置，直接 false
+    let again = svc
+        .cancel(tenant, owner, session)
+        .await
+        .unwrap_or_else(|e| panic!("二次 cancel 不应报错：{e}"));
+    assert!(!again, "同一活跃 run 的第二次 cancel 必须返回 false");
+    let res = tokio::time::timeout(Duration::from_secs(20), handle)
+        .await
+        .unwrap_or_else(|_| panic!("cancel 后 run 未终止"))
+        .unwrap_or_else(|e| panic!("run3 join 失败：{e}"));
+    // 取消后 run 终止；错误形态（Cancelled → RunError）或干净结束均可接受
+    let _ = res;
+    let evs = sink.snapshot();
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SseEvent::RunFinished { run_id } if run_id.as_str() == "run-3")),
+        "取消后不应发 RunFinished"
+    );
+    // RUN_INTERRUPTED 行已落库（run 任务收尾写入，真实 run_id；I3 后 cancel 不直接落行）
+    let rows = svc
+        .deps()
+        .transcript
+        .read(session, 0, 1000)
+        .await
+        .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    assert!(
+        rows.iter().any(|r| r.kind == EventKind::RUN_INTERRUPTED),
+        "取消必须落 RUN_INTERRUPTED 行"
+    );
+    llm::test_support::reset_default();
+}
+
+// ---------------------------------------------------------------------------
+// 用例：终态收尾清场不受 emit 失败短路影响（终审必修项①）
+// ---------------------------------------------------------------------------
+
+/// SSE 客户端中途断连模拟：首事件（RunStarted）放行让 run 活到收尾区，
+/// 其后 send 恒失败——流内 deliver 与三臂终态 emit 全部走失败路径。
+struct DieAfterFirstSink(bool);
+
+#[async_trait::async_trait]
+impl EventSink for DieAfterFirstSink {
+    async fn send(&mut self, _ev: SseEvent) -> util::AppResult<()> {
+        if !self.0 {
+            self.0 = true;
+            return Ok(());
+        }
+        Err(util::AppError::Internal("SSE 客户端断连".into()))
+    }
+}
+
+#[tokio::test]
+async fn emit_failure_at_finalization_still_clears_pending() {
+    // 终审必修项①：三臂终态 emit 失败（`?` 短路）不得跳过审批 pending 清场。
+    // 夹具：run 前手动登记一条本会话幽灵 pending（桥超时 Deny 兜底之外的残留形态，
+    // clear_pending_approvals 是其唯一清理点），sink 中途断连后 run 必以 Err 收场，
+    // 断言收尾清场仍把 pending 取消干净（list_pending 空）。
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let store: Arc<dyn tools::ApprovalStore> = Arc::new(MockApprovalStore::default());
+    let deps = setup(tools::ToolRegistry::new(), Some(store.clone())).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-drop",
+        vec![vec![final_text("正常回答", None)]],
+    ));
+    llm::test_support::install_default(mock);
+    let svc = AgentService::new(deps);
+    store
+        .record_pending(tools::ApprovalRequest {
+            request_id: uuid::Uuid::now_v7(),
+            tenant_id: tenant,
+            session_id: session,
+            run_id: "run-drop".into(),
+            function_call_id: "call-ghost".into(),
+            tool: "shell".into(),
+            preview: "{}".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("record_pending 失败：{e}"));
+    let before = store
+        .list_pending(tenant, Some(session))
+        .await
+        .unwrap_or_else(|e| panic!("list_pending 失败：{e}"));
+    assert_eq!(before.len(), 1, "夹具前置：本会话幽灵 pending 已登记");
+
+    let mut sink = DieAfterFirstSink(false);
+    let res = svc
+        .run(
+            tenant,
+            owner,
+            session,
+            run_input("run-drop", "你好"),
+            &mut sink,
+        )
+        .await;
+    llm::test_support::reset_default();
+    assert!(res.is_err(), "sink 中途断连时 run 必须以 Err 收场");
+    let left = store
+        .list_pending(tenant, Some(session))
+        .await
+        .unwrap_or_else(|e| panic!("list_pending 失败：{e}"));
+    assert!(
+        left.is_empty(),
+        "终态 emit 失败短路后收尾清场必须已取消 pending（终审必修项①），残留 {left:?}"
+    );
+}

@@ -38,8 +38,9 @@ impl ErrorCode {
     pub const OBJECT_STORE_FAILURE: i32 = 9102;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct ErrorEnvelope {
     pub code: i32,
     pub message: String,
@@ -52,6 +53,15 @@ pub struct ErrorEnvelope {
 pub enum AppError {
     #[error("{0}")]
     Invalid(String),
+    /// 模型不可用（解析不到可执行模型 / provider 构造失败）——业务子段 4301
+    /// MODEL_UNAVAILABLE（L0 扩点：契约审查 I4-1 定稿，run 启动前的模型解析失败归此）。
+    #[error("模型不可用：{0}")]
+    ModelUnavailable(String),
+    /// 会话无活跃 run（steer/cancel 落空）——业务子段 4101 RUN_NOT_ACTIVE
+    /// （L0 扩点：契约审查 I4-2 定稿；cancel 幂等面仍以 Ok(false) 表达，此变体供 steer 等
+    /// 需要显式报错的路径使用）。
+    #[error("会话无活跃 run：{0}")]
+    RunNotActive(String),
     #[error("未认证")]
     Unauthenticated,
     #[error("无权访问")]
@@ -78,11 +88,16 @@ pub enum AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
-impl From<AppError> for ErrorEnvelope {
-    fn from(err: AppError) -> Self {
+/// 借用版映射（AppError 无 Clone；错误收尾需先转信封再返回原错误时使用，
+/// 保证 code 分段映射逻辑单点）。Message 细节与消费版完全一致。
+impl From<&AppError> for ErrorEnvelope {
+    fn from(err: &AppError) -> Self {
         use AppError::*;
-        let (code, message, detail) = match &err {
+        let (code, message, detail) = match err {
             Invalid(m) => (ErrorCode::INVALID_PARAM, m.clone(), None),
+            // 业务子段精确归位：模型解析失败 4301、无活跃 run 4101（细节不透出）
+            ModelUnavailable(_) => (ErrorCode::MODEL_UNAVAILABLE, "模型不可用".into(), None),
+            RunNotActive(_) => (ErrorCode::RUN_NOT_ACTIVE, "会话无活跃 run".into(), None),
             Unauthenticated => (ErrorCode::UNAUTHENTICATED, "未认证".into(), None),
             // Forbidden 与 NotFound 统一文案（防探测合并，设计 §2.5）
             Forbidden => (ErrorCode::PERMISSION_DENIED, "资源不存在".into(), None),
@@ -102,5 +117,11 @@ impl From<AppError> for ErrorEnvelope {
             detail,
             trace_id: String::new(),
         }
+    }
+}
+
+impl From<AppError> for ErrorEnvelope {
+    fn from(err: AppError) -> Self {
+        Self::from(&err)
     }
 }

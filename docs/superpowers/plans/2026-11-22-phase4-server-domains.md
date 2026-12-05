@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 交付业务域层（authn/authz/session/mcp/artifact/audit）、事件总线（bus）、HTTP API 层（http-api）、装配层（server-core）与两个二进制（bins/server、bins/admin-cli）。完成后 `cargo build -p server` 产出可运行的全量能力域服务端，`admin-cli bootstrap` 可完成首次部署引导。
+**Goal:** 交付业务域层（authn/authz/session/mcp-admin/artifact/audit）、事件总线（bus）、HTTP API 层（http-api）、装配层（server-core）与两个二进制（bins/server、bins/admin-cli）。完成后 `cargo build -p server` 产出可运行的全量能力域服务端，`admin-cli bootstrap` 可完成首次部署引导。
 
 **Architecture:** 模块化单体的 L3 业务域 + L4 装配。域 crate 之间零横向依赖（共享逻辑全部下沉到 L0-L2）；http-api 是唯一 axum 入口（统一信封、错误码分段→HTTP status 映射、审计 tower 中间件、egress 守卫）；server-core 按 §5.1 顺序装配并以能力域 feature 组织编译裁剪（inventory 链接期注册，主装配零 cfg 散布）；bus 封装 kv PubSub 承担跨节点 SSE 转发与缓存失效广播。
 
@@ -15,7 +15,7 @@
 - 沿用计划 1 全部工程约束：edition 2024 / MSRV 1.85 / publish=false / `[lints] workspace = true` 一行继承 / clippy deny 清单不变（unwrap_used、expect_used、print_stdout、print_stderr、await_holding_lock、todo、unimplemented、dbg_macro）
 - 依赖只从根 `[workspace.dependencies]` 以 `xxx.workspace = true` 引用；本计划新外部依赖集中在 Task 1 的"根 Cargo.toml 增补"声明
 - **git 提交信息禁止任何 Co-Authored-By / AI 署名行**（计划内 commit 示例同样不得出现）
-- 分层铁律：域 crate（authn/authz/session/mcp/artifact/audit）只依赖 L0-L2；域间禁止横向依赖。**唯一钦定例外**：audit 依赖 http-api 以实现其定义的 `AuditRecorder` trait（设计 §1.2 audit 条目原文"接口定义在 http-api"），CI 分层断言需为 `audit -> http-api` 开白名单
+- 分层铁律：域 crate（authn/authz/session/mcp-admin/artifact/audit）只依赖 L0-L2；域间禁止横向依赖。MCP 管理域 crate 名为 `mcp-admin`（D8 后内核层的 `mcp` 已是 L2 装配 crate，L3 域不得与内核 crate 同名）。**唯一钦定例外**：audit 依赖 http-api 以实现其定义的 `AuditRecorder` trait（设计 §1.2 audit 条目原文"接口定义在 http-api"），CI 分层断言需为 `audit -> http-api` 开白名单
 - 测试代码不用 unwrap()/expect()，统一 unwrap_or_default()/is_ok()/is_err()/ok() 风格；异步测试用 `#[tokio::test]`
 - 每个任务收尾：`cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` 三绿后才 commit
 - 错误出口唯一：域内错误一律 `util::AppError`，HTTP 层经 error_map 转 `ErrorEnvelope`；未知细节不透出（沿用计划 1 语义）
@@ -158,61 +158,96 @@ pub mod wire::dto {
         pub text: Option<String>, pub meta: Option<serde_json::Value>,
         pub input_tokens: Option<i64>, pub output_tokens: Option<i64>, pub created_at: String }
 }
-// agent_core（AgentService 构造注入 AgentDeps；run 为单通道 sink 形态）
+// agent（契约 A/B/D：crates/agent/src/service.rs；EventSink 单通道下发 wire::SseEvent）
+pub trait EventSink: Send { async fn send(&mut self, ev: wire::SseEvent) -> util::AppResult<()>; }
 pub struct AgentService;
 impl AgentService {
-    pub async fn new(deps: AgentDeps) -> Self; // AgentDeps 8 字段定稿：{providers, resolver,
-    // tools, governor, transcript, lease, max_iterations, context_window}（无 approval——
-    // 审批经 ToolCtx.approval 注入，phase3 run_turn 留 AgentDeps 扩展位，接线登记 deviations）
-    /// 启动单活跃 run：全部 SSE 事件（含落库）经 sink 下发；审批经 ToolCtx.approval 的
-    /// ApprovalGate（check 返回 Ask 时发 ApprovalRequested 后 wait 阻塞等回填）；
-    /// steer / cancel 按 session_id 寻址。
-    pub async fn run(&self, session_id: uuid::Uuid, input: RunInput,
-        sink: tokio::sync::mpsc::Sender<wire::SseEvent>) -> AppResult<RunOutcome>;
-    pub async fn steer(&self, session_id: uuid::Uuid, item: SteerItem) -> AppResult<()>;
-    pub async fn cancel(&self, session_id: uuid::Uuid) -> AppResult<()>;
+    pub fn new(deps: AgentDeps) -> Self;
+    pub async fn run(&self, tenant_id: uuid::Uuid, owner_user_id: uuid::Uuid, session_id: uuid::Uuid,
+        input: RunInput, sink: &mut dyn EventSink) -> util::AppResult<()>;
+    pub async fn steer(&self, tenant_id: uuid::Uuid, owner_user_id: uuid::Uuid, session_id: uuid::Uuid,
+        text: String) -> util::AppResult<String>;   // 返回 steer_id
+    pub async fn cancel(&self, tenant_id: uuid::Uuid, owner_user_id: uuid::Uuid, session_id: uuid::Uuid)
+        -> util::AppResult<bool>;                   // false = 无活跃 run（调用方转 4101 幂等回执）
+    pub async fn approve(&self, tenant_id: uuid::Uuid, request_id: uuid::Uuid,
+        decision: tools::ApprovalDecision) -> util::AppResult<bool>; // 委托 tools::ApprovalStore::decide
 }
-pub struct RunInput { pub messages: Vec<llm_core::ChatMessage>, pub attachments: Vec<String>,
-    pub model_override: Option<uuid::Uuid>, pub thinking: Option<llm_core::ThinkingLevel> }
-// llm_core
-pub trait ChatProvider: Send + Sync {
-    fn chat_stream(&self, req: ChatRequest)
-        -> AppResult<futures::stream::BoxStream<LlmStreamEvent>>; // 同步返回流（请求级错误直接 Err）
+// 错误语义：会话冲突 4002、无模型 4301、run 非活跃 4101、LLM 上游 6002（唯一出口 llm::adk_error_envelope）
+pub struct AgentDeps {          // 契约 B（serve 装配输入，十字段）
+    pub db: db_core::Database,
+    pub transcript: std::sync::Arc<transcript::TranscriptStore>,
+    pub sessions: std::sync::Arc<session_store::DbSessionService>, // adk_session::SessionService 三库实现（契约 G）
+    pub resolver: std::sync::Arc<llm::ModelResolver>,
+    pub tools: std::sync::Arc<dyn adk_core::Toolset>,  // builtin + mcp 聚合
+    pub attachments: std::sync::Arc<attachments::AttachmentNormalizer>,
+    pub governor: std::sync::Arc<tools::OutputGovernor>,
+    pub approvals: Option<std::sync::Arc<dyn tools::ApprovalStore>>, // 本计划 Task 9 的 approval 域实现
+    pub leases: std::sync::Arc<dyn agent::SessionLease>,
+    pub approval_timeout: std::time::Duration,   // 审批/ask 等待回填超时（AdkConfirmationBridge 消费）
 }
-pub struct ChatRequest { pub model: String, pub messages: Vec<ChatMessage>,
-    pub tools: Vec<ToolSchema>, pub thinking: Option<ThinkingLevel>, pub max_tokens: u32 }
-pub enum LlmStreamEvent { TextDelta(String), ThinkingDelta(String),
-    ToolCall { call_id: String, name: String, arguments_json: String },
-    Usage { input: u64, output: u64 }, Done { finish_reason: FinishReason } }
-pub enum ThinkingLevel { Off, Low, Medium, High }
-pub enum FinishReason { Stop, ToolUse, MaxTokens, Other }
-impl llm_core::ModelResolver { pub fn new(source: std::sync::Arc<dyn ModelSource>) -> Self }
-pub trait ModelSource: Send + Sync { // 三方法（resolver 的三级解析消费）
-    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>>;
-    async fn global_default(&self) -> AppResult<Option<Uuid>>;
-    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel>; }
-pub struct ResolvedModel { pub model_id: Uuid, pub model_key: String,
+pub struct RunInput {
+    pub run_id: String, pub trace_id: String,
+    pub messages: Vec<wire::dto::RunMessage>,    // wire 扁平消息直传（无转换层）
+    pub attachments: Vec<attachments::AttachmentInput>,
+    pub model_override: Option<uuid::Uuid>, pub thinking: bool,
+}
+#[async_trait::async_trait]
+pub trait SessionLease: Send + Sync {            // 契约 D（默认实现 agent::StoreSessionLease，
+    async fn acquire(&self, session_id: uuid::Uuid, owner: uuid::Uuid, ttl: std::time::Duration)
+        -> util::AppResult<Option<lease::LeaseGuard>>;              // key = "session:{session_id}"）
+    async fn release(&self, guard: lease::LeaseGuard) -> util::AppResult<()>;
+    async fn is_held(&self, session_id: uuid::Uuid) -> bool;
+}
+// llm（契约 E：模型解析与 provider 构造薄适配；provider 接口唯一源 adk_core::Llm，不自研 trait）
+#[async_trait::async_trait]
+pub trait ModelSource: Send + Sync {             // 三方法（DB 三级解析抽象点，L3/L4 可整体替换）
+    async fn session_model(&self, tenant_id: uuid::Uuid, session_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>>;
+    async fn global_default(&self, tenant_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>>;
+    async fn binding(&self, tenant_id: uuid::Uuid, model_id: uuid::Uuid) -> util::AppResult<ResolvedModel>;
+}
+pub struct ResolvedModel { pub model_id: uuid::Uuid, pub model_key: String,
     pub protocol: ProviderProtocol, pub base_url: String, pub api_key: String,
-    pub context_window: u64 }
-impl llm_core::mock::MockProvider { pub fn new(scripts: Vec<Vec<LlmStreamEvent>>) -> Self;
-    pub fn recorded(&self) -> Vec<ChatRequest> } // 测试脚本回放 + 请求录制（计划 3 定稿）
-// tools（ToolCtx 内嵌 ApprovalGate —— 本计划 Task 9 的 ApprovalGateImpl 是其真实实现方）
-pub struct ToolSpec;
-pub trait Tool: Send + Sync {
-    fn spec(&self) -> ToolSpec;
-    async fn execute(&self, ctx: &ToolCtx, args: &str) -> AppResult<ToolOutcome>;
+    pub context_window: u64, pub thinking: bool, pub vision: bool, pub max_output: u32 }
+pub enum ProviderProtocol { OpenAiCompatible = 1, Anthropic = 2 }    // 与 llm_providers.protocol 列同值
+// llm::DbModelSource（DB 三级解析默认实现）；llm::ModelResolver::resolve（三级解析次序）
+// llm::ProviderFactory::build(&ResolvedModel) -> AppResult<Arc<dyn adk_core::Llm>>（经 adk_model 构造）
+// llm::adk_error_envelope(&adk_core::AdkError, trace_id) -> ErrorEnvelope（6002/4301 唯一映射出口）
+// llm::test_support::MockLlm（feature test-support：脚本回放 LlmResponse + 录制 LlmRequest，不联网）
+// tools（契约 C/F：工具接口唯一源 adk_core::Tool/Toolset；审批为窄 trait + 桥）
+#[async_trait::async_trait]
+pub trait ApprovalStore: Send + Sync {           // 窄 6 方法；L3 approval 域（Task 9）实现
+    async fn record_pending(&self, req: ApprovalRequest) -> util::AppResult<()>;  // 按 function_call_id upsert
+    async fn list_pending(&self, tenant_id: uuid::Uuid, session_id: Option<uuid::Uuid>)
+        -> util::AppResult<Vec<ApprovalRequest>>;
+    async fn take_decision(&self, function_call_id: &str) -> util::AppResult<Option<ApprovalDecision>>;
+    async fn decide(&self, request_id: uuid::Uuid, decision: ApprovalDecision) -> util::AppResult<bool>;
+    async fn pending_count(&self, tenant_id: uuid::Uuid) -> util::AppResult<u64>;
+    async fn cancel_pending(&self, function_call_id: &str) -> util::AppResult<bool>;  // run 结束/桥超时清理
 }
-pub struct ToolRouter; // async register / take_spec / list_all_specs；readonly 并发副作用串行原序回填
-pub struct ToolCtx { pub session_id: uuid::Uuid, pub tenant_id: uuid::Uuid,
-    pub approval: std::sync::Arc<dyn ApprovalGate>, pub workdir: std::path::PathBuf }
-pub trait ApprovalGate: Send + Sync {
-    async fn check(&self, cmd: &str) -> AppResult<Decision>;
-    async fn wait(&self, id: ApprovalId) -> AppResult<Decision>;
-}
-pub enum Decision { Allow, Deny(String), Ask(ApprovalId) }
-// mcp_client / attachments
-pub struct McpClientPool; // probe_stdio / probe_http -> AppResult<wire::dto::ProbeResult>
-pub struct AttachmentNormalizer;
+pub enum ApprovalDecision { Approve, Deny { reason: String } }
+pub struct ApprovalRequest { pub request_id: uuid::Uuid, pub tenant_id: uuid::Uuid,
+    pub session_id: uuid::Uuid, pub run_id: String, pub function_call_id: String,
+    pub tool: String, pub preview: String, pub created_at: chrono::DateTime<chrono::Utc> }
+// tools::AdkConfirmationBridge::new(store, timeout)（impl adk_core::ToolConfirmationHandler，
+// 审批/ask 在 ask 时登记 pending 并等待 REST 回填）
+// tools::ToolRegistry（impl adk_core::Toolset：register(Arc<dyn Tool>) / names()）
+// tools::OutputGovernor::new(max_chars: usize, util_redact::Redactor) -> govern(&str) -> String
+// mcp（契约 F：L2 装配薄适配，底层 adk_tool::mcp::McpToolset/rmcp）
+pub struct McpServerConfig { pub slug: String, pub transport: McpTransport,
+    pub tool_allowlist: Vec<String>, pub tool_list_cache_secs: u64 }
+pub enum McpTransport { Http { endpoint: String, auth: McpAuth }, Stdio { command: String, args: Vec<String>, env: Vec<(String, String)> } }
+pub enum McpAuth { None, Bearer { token: String }, ApiKey { header: String, value: String } }
+mcp::build_toolset(cfg: &McpServerConfig) -> AppResult<std::sync::Arc<dyn adk_core::Toolset>> // 命名 mcp__{slug}__{tool}
+mcp::probe(toolset: &std::sync::Arc<dyn adk_core::Toolset>, ctx: std::sync::Arc<dyn adk_core::ReadonlyContext>)
+    -> AppResult<mcp::McpProbe{ reachable: bool, tools: Vec<String>, error: Option<String> }>
+// attachments（归一化输出映射 adk_core Part）
+pub struct AttachmentInput { pub id: uuid::Uuid, pub filename: String, pub mime_type: String, pub bytes: Vec<u8> }
+attachments::AttachmentNormalizer::normalize/normalize_all -> Vec<adk_core::Part> / adk_core::Content
+// adk-rust 内核面（本计划直接消费）
+//   adk_core::Llm（唯一模型接口）、adk_core::types::{Content, Part}
+//   adk_core::ApprovalStore（11 方法宽接口，governance.rs:1036——L3 approval 实现后装入 RunnerConfig.approval_store）
+//   adk_core::ToolConfirmationHandler / ToolConfirmationRequest / ToolConfirmationDecision
+//   adk_session::SessionService（三库实现 = session-store）；adk_runner::Runner（运行循环）
 ```
 
 **本计划必须产出（下游计划 5/6 按此引用，签名不得改动）：**
@@ -225,9 +260,9 @@ pub struct AttachmentNormalizer;
 - `authn::{AuthService, AuthPrincipal, JwtSession, OidcProvider(oidc feature)}`
 - `authz::{GrantsBook, perms}`
 - `session::SessionService`
-- `mcp::{McpAdminService, McpServerInput, McpServerPatch, ResolvedMcpConfig}`
+- `mcp_admin::{McpAdminService, McpServerInput, McpServerPatch, ResolvedMcpConfig, McpRuntime, KernelMcpRuntime}`（MCP 管理域；内核层 `mcp` 为 L2 装配 crate，L3 域用 `mcp-admin` 别名规避重名）
 - `artifact::ArtifactService`
-- `approval::ApprovalGateImpl`（tools::ApprovalGate 真实实现方：三层审批管线 + 等待表回填）
+- `approval::ApprovalGateImpl`（tools::ApprovalStore 窄接口 + adk_core::ApprovalStore 宽接口双实现：三层审批管线 + 回填等待表 + ask_user 文本通道）
 - `sandbox::{SandboxPolicy, SandboxExecutor, PlatformSandbox}`（策略接口 + cfg(target_os) 薄路由；平台后端 sandbox-linux/windows/macos）
 - `audit::{AuditRecorderImpl, AuditQuery}`
 - `bus::EventBus`
@@ -267,7 +302,7 @@ bus = { path = "crates/bus" }
 authn = { path = "crates/authn" }
 authz = { path = "crates/authz" }
 session = { path = "crates/session" }
-mcp = { path = "crates/mcp" }
+mcp-admin = { path = "crates/mcp-admin" }
 artifact = { path = "crates/artifact" }
 audit = { path = "crates/audit" }
 approval = { path = "crates/approval" }
@@ -290,6 +325,7 @@ tokio-stream = "0.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] } # providers probe（Task 12 本地探测；计划 3 曾随 llm-* 删除，本计划按管理面需要重新引入）
 inventory = "0.3"
 ```
 
@@ -1431,7 +1467,7 @@ git add -A && git commit -m "feat(authz): GrantsBook 六步判定/组织闭包�
 - Consumes: db_core、db_entities、transcript::TranscriptStore、wire::dto::SessionDto
 - Produces:
   - `session::SessionService::new(db: db_core::Database, transcript: transcript::TranscriptStore) -> Self`
-  - `session::SessionService::{create(tenant_id, owner_user_id, title: Option<&str>, model_id: Option<Uuid>, source: i16) -> AppResult<Uuid>、get(tenant_id, id) -> AppResult<wire::dto::SessionDto>、list(tenant_id, owner: Option<Uuid>, limit: u64, before_last_active: Option<String>) -> AppResult<Vec<SessionDto>>、update(tenant_id, id, patch: wire::dto::SessionPatch) -> AppResult<()>、archive(tenant_id, id) -> AppResult<()>、purge(tenant_id, id) -> AppResult<()>、fork(tenant_id, src_id, ordinal: i64, owner_user_id) -> AppResult<Uuid>}`（运行快照由 http-api 直接读会话行后经 RunInput 传 session_id，不再单设 snapshot 方法——phase3 定稿 run 以 session_id 寻址）
+  - `session::SessionService::{create(tenant_id, owner_user_id, title: Option<&str>, model_id: Option<Uuid>, source: i16) -> AppResult<Uuid>、get(tenant_id, id) -> AppResult<wire::dto::SessionDto>、list(tenant_id, owner: Option<Uuid>, limit: u64, before_last_active: Option<String>) -> AppResult<Vec<SessionDto>>、update(tenant_id, id, patch: wire::dto::SessionPatch) -> AppResult<()>、archive(tenant_id, id) -> AppResult<()>、purge(tenant_id, id) -> AppResult<()>、fork(tenant_id, src_id, ordinal: i64, owner_user_id) -> AppResult<Uuid>}`（运行由 http-api 直接以 session_id 寻址 `agent::AgentService::run`，会话行无需快照方法）
 
 - [ ] **Step 1: 写失败测试**
 
@@ -1765,7 +1801,7 @@ fn merge_json(base: &serde_json::Value, patch: &serde_json::Value) -> serde_json
 }
 ```
 
-（snapshot 方法已随 phase3 定稿取消——AgentService::run 以 session_id 寻址，http-api 无需快照类型，session 不再依赖 agent-core。测试夹具构造 TranscriptStore 需要 storage 与迁移，补 dev-dependencies：
+（snapshot 方法已随 phase3 定稿取消——AgentService::run 以 session_id 寻址，http-api 无需快照类型，session 不再依赖 agent。测试夹具构造 TranscriptStore 需要 storage 与迁移，补 dev-dependencies：
 
 ```toml
 [dev-dependencies]
@@ -1788,28 +1824,29 @@ git add -A && git commit -m "feat(session): 会话 CRUD/两段式删除应用层
 
 ---
 
-### Task 5: mcp —— MCP 管理服务（CRUD / 现场加密 / probe / bus 失效广播）
+### Task 5: mcp-admin —— MCP 管理服务（CRUD / 现场加密 / probe / bus 失效广播）
 
 **Files:**
-- Create: `crates/mcp/Cargo.toml`
-- Create: `crates/mcp/src/lib.rs`
-- Test: `crates/mcp/tests/mcp_test.rs`
+- Create: `crates/mcp-admin/Cargo.toml`
+- Create: `crates/mcp-admin/src/lib.rs`
+- Test: `crates/mcp-admin/tests/mcp_admin_test.rs`
 
 **Interfaces:**
-- Consumes: db_core、db_entities、bus::EventBus、mcp_client::McpClientPool、util_crypto（envelope/KeyProvider）、wire::dto::McpServerDto
+- Consumes: db_core、db_entities、bus::EventBus、`mcp::{McpServerConfig, McpTransport, McpAuth, build_toolset, probe, McpProbe}`（L2 内核装配薄适配，契约 F）、`adk_core::Toolset`、util_crypto（envelope/KeyProvider）、wire::dto::McpServerDto
 - Produces:
-  - `mcp::McpServerInput { pub slug: String, pub transport: i16, pub command: Option<String>, pub args: Vec<String>, pub env: HashMap<String, String>, pub base_url: Option<String>, pub headers: HashMap<String, String>, pub enabled: bool }`
-  - `mcp::McpServerPatch { pub command: Option<String>, pub args: Option<Vec<String>>, pub env: Option<HashMap<String, String>>, pub base_url: Option<String>, pub headers: Option<HashMap<String, String>>, pub enabled: Option<bool> }`
-  - `mcp::ResolvedMcpConfig { pub slug: String, pub transport: i16, pub command: Option<String>, pub args: Vec<String>, pub env: HashMap<String, String>, pub base_url: Option<String>, pub headers: HashMap<String, String>, pub enabled: bool }`
-  - `mcp::McpAdminService::new(db: db_core::Database, pool: Option<Arc<mcp_client::McpClientPool>>, bus: bus::EventBus, key: Arc<dyn util_crypto::KeyProvider>) -> Self`
-  - `mcp::McpAdminService::{upsert(tenant_id, input: McpServerInput) -> AppResult<Uuid>、list(tenant_id) -> AppResult<Vec<wire::dto::McpServerDto>>、get_config(tenant_id, slug: &str) -> AppResult<ResolvedMcpConfig>、patch(tenant_id, id, patch: McpServerPatch) -> AppResult<()>、set_enabled(tenant_id, id, enabled: bool) -> AppResult<()>、delete(tenant_id, id) -> AppResult<()>、probe(tenant_id, id) -> AppResult<wire::dto::ProbeResult>}`
+  - `mcp_admin::McpServerInput { pub slug: String, pub transport: i16, pub command: Option<String>, pub args: Vec<String>, pub env: HashMap<String, String>, pub base_url: Option<String>, pub headers: HashMap<String, String>, pub enabled: bool }`
+  - `mcp_admin::McpServerPatch { pub command: Option<String>, pub args: Option<Vec<String>>, pub env: Option<HashMap<String, String>>, pub base_url: Option<String>, pub headers: Option<HashMap<String, String>>, pub enabled: Option<bool> }`
+  - `mcp_admin::ResolvedMcpConfig { pub slug: String, pub transport: i16, pub command: Option<String>, pub args: Vec<String>, pub env: HashMap<String, String>, pub base_url: Option<String>, pub headers: HashMap<String, String>, pub enabled: bool }` + `to_kernel_config(&self) -> mcp::McpServerConfig`（L3 解密配置 → L2 装配输入）
+  - `mcp_admin::McpRuntime`（运行时入口窄 trait，接口反转同 audit 模式）：`async build_toolset(&self, cfg: &mcp::McpServerConfig) -> AppResult<Arc<dyn adk_core::Toolset>>` + `async probe(&self, toolset: &Arc<dyn adk_core::Toolset>) -> mcp::McpProbe`；默认实现 `mcp_admin::KernelMcpRuntime`（直通 `mcp::build_toolset` + `mcp::probe`，ReadonlyContext 最小桩由其持有）
+  - `mcp_admin::McpAdminService::new(db: db_core::Database, runtime: Option<Arc<dyn McpRuntime>>, bus: bus::EventBus, key: Arc<dyn util_crypto::KeyProvider>) -> Self`（runtime = None 表示本节点不做运行时探测，仅管理面读写配置）
+  - `mcp_admin::McpAdminService::{upsert(tenant_id, input: McpServerInput) -> AppResult<Uuid>、list(tenant_id) -> AppResult<Vec<wire::dto::McpServerDto>>、get_config(tenant_id, slug: &str) -> AppResult<ResolvedMcpConfig>、patch(tenant_id, id, patch: McpServerPatch) -> AppResult<()>、set_enabled(tenant_id, id, enabled: bool) -> AppResult<()>、delete(tenant_id, id) -> AppResult<()>、probe(tenant_id, id) -> AppResult<wire::dto::ProbeResult>、load_enabled_configs(tenant_id) -> AppResult<Vec<mcp::McpServerConfig>>}`（load_enabled_configs 供 server-core 启动时挂载 mcp toolset）
 
 - [ ] **Step 1: 写失败测试**
 
-`crates/mcp/tests/mcp_test.rs`：
+`crates/mcp-admin/tests/mcp_admin_test.rs`：
 ```rust
 use kv_memory::MemoryPubSub;
-use mcp::{McpAdminService, McpServerInput, McpServerPatch};
+use mcp_admin::{McpAdminService, McpServerInput, McpServerPatch};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -1829,7 +1866,7 @@ async fn setup() -> (McpAdminService, Uuid) {
         .await.ok().unwrap_or_else(|| panic!("连接失败"));
     db_migration::migrate(&db).await.ok();
     std::env::set_var("ADK_MASTER_KEY", "0102".repeat(16));
-    let svc = McpAdminService::new(db, None, bus::EventBus::new(Arc::new(MemoryPubSub::new(64))), Arc::new(util_crypto::EnvKeyProvider));
+    let svc = McpAdminService::new(db, None, bus::EventBus::new(Arc::new(MemoryPubSub::new(64))), Arc::new(util_crypto::EnvKeyProvider)); // runtime=None：单测不触运行时探测
     (svc, Uuid::now_v7())
 }
 
@@ -1880,15 +1917,15 @@ async fn probe_unknown_server_is_not_found() {
 
 - [ ] **Step 2: 运行确认失败**
 
-Run: `cargo test -p mcp`
+Run: `cargo test -p mcp-admin`
 Expected: 编译失败（crate 不存在）
 
 - [ ] **Step 3: 写实现**
 
-`crates/mcp/Cargo.toml`：
+`crates/mcp-admin/Cargo.toml`：
 ```toml
 [package]
-name = "mcp"
+name = "mcp-admin"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -1904,13 +1941,15 @@ util-crypto.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
 bus.workspace = true
-mcp-client.workspace = true
+mcp.workspace = true           # L2 内核装配薄适配（build_toolset/probe/McpServerConfig，契约 F）
+adk-core.workspace = true      # Arc<dyn adk_core::Toolset>（McpRuntime trait 签名）
 wire.workspace = true
 uuid.workspace = true
 sea-orm.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+async-trait.workspace = true
 
 [dev-dependencies]
 config.workspace = true
@@ -1918,10 +1957,11 @@ db-migration.workspace = true
 kv-memory.workspace = true
 ```
 
-`crates/mcp/src/lib.rs`：
+`crates/mcp-admin/src/lib.rs`：
 ```rust
 //! MCP 域服务（L3，仅管理面）：mcp_servers 配置 CRUD、probe 连通性探测、
-//! 变更经 bus 失效广播热生效（§5.5）。配置消费走内核 mcp-client。
+//! 变更经 bus 失效广播热生效（§5.5）。连通性探测与运行时挂载经内核
+//! `mcp::{build_toolset, probe}`（adk_tool::mcp::McpToolset，契约 F）。
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1967,9 +2007,33 @@ pub struct ResolvedMcpConfig {
 
 pub struct McpAdminService {
     db: db_core::Database,
-    pool: Option<Arc<mcp_client::McpClientPool>>,
+    runtime: Option<Arc<dyn McpRuntime>>,
     event_bus: bus::EventBus,
     key: Arc<dyn util_crypto::KeyProvider>,
+}
+
+/// 内核 MCP 运行时入口（L2 `mcp::build_toolset` / `mcp::probe` 的封装；接口反转便于
+/// 测试注入 mock Toolset）。`None` = 本节点不做运行时探测（管理面只读写配置）。
+#[async_trait::async_trait]
+pub trait McpRuntime: Send + Sync {
+    async fn build_toolset(&self, cfg: &mcp::McpServerConfig) -> AppResult<Arc<dyn adk_core::Toolset>>;
+    async fn probe(&self, toolset: &Arc<dyn adk_core::Toolset>) -> mcp::McpProbe;
+}
+
+/// 默认实现：直通内核 L2 mcp（ReadonlyContext 最小桩由其持有——adk trait 必填方法
+/// 以镜像 `adk-core/src/tool.rs:355-520` 为准核对，登记 deviations）。
+pub struct KernelMcpRuntime;
+
+#[async_trait::async_trait]
+impl McpRuntime for KernelMcpRuntime {
+    async fn build_toolset(&self, cfg: &mcp::McpServerConfig) -> AppResult<Arc<dyn adk_core::Toolset>> {
+        mcp::build_toolset(cfg).await
+    }
+    async fn probe(&self, toolset: &Arc<dyn adk_core::Toolset>) -> mcp::McpProbe {
+        mcp::probe(toolset, Arc::new(ProbeCtx)).await.unwrap_or(mcp::McpProbe {
+            reachable: false, tools: vec![], error: Some("探活失败".into()),
+        })
+    }
 }
 
 fn seal_map(key: &[u8; 32], map: &HashMap<String, String>, aad: &str) -> AppResult<(Vec<u8>, Vec<String>)> {
@@ -1989,8 +2053,8 @@ fn open_map(key: &[u8; 32], sealed: Option<Vec<u8>>, aad: &str) -> AppResult<Has
 }
 
 impl McpAdminService {
-    pub fn new(db: db_core::Database, pool: Option<Arc<mcp_client::McpClientPool>>, event_bus: bus::EventBus, key: Arc<dyn util_crypto::KeyProvider>) -> Self {
-        Self { db, pool, event_bus, key }
+    pub fn new(db: db_core::Database, runtime: Option<Arc<dyn McpRuntime>>, event_bus: bus::EventBus, key: Arc<dyn util_crypto::KeyProvider>) -> Self {
+        Self { db, runtime, event_bus, key }
     }
 
     /// 测试可达总线。
@@ -2078,7 +2142,7 @@ impl McpAdminService {
         }).collect())
     }
 
-    /// 解密配置（mcp-client 池装配消费）。
+    /// 解密配置（`mcp::build_toolset` 装配输入 / probe 前置）。
     pub async fn get_config(&self, tenant_id: Uuid, slug: &str) -> AppResult<ResolvedMcpConfig> {
         let m = db_entities::mcp_servers::Entity::find()
             .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
@@ -2152,7 +2216,8 @@ impl McpAdminService {
         Ok(())
     }
 
-    /// 连通性探测：解密配置后经 mcp-client 池发起（stdio 子进程 / HTTP）。
+    /// 连通性探测：解密配置 → McpRuntime::build_toolset + probe（列工具即健康）。
+    /// build/probe 失败一律折叠为 `ProbeResult{ok:false}`（探测端点不向上抛错）。
     pub async fn probe(&self, tenant_id: Uuid, id: Uuid) -> AppResult<wire::dto::ProbeResult> {
         let m = db_entities::mcp_servers::Entity::find_by_id(id)
             .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
@@ -2161,29 +2226,84 @@ impl McpAdminService {
             .map_err(db_core::map_db_err)?
             .ok_or(AppError::NotFound)?;
         let cfg = self.get_config(tenant_id, &m.slug).await?;
-        let pool = self.pool.as_ref().ok_or_else(|| AppError::Invalid("mcp-client 池未装配（本节点无 agent 能力）".into()))?;
-        match cfg.transport {
-            TRANSPORT_STDIO => pool.probe_stdio(cfg.command.as_deref().unwrap_or_default(), &cfg.args, &cfg.env).await,
-            _ => pool.probe_http(cfg.base_url.as_deref().unwrap_or_default(), &cfg.headers).await,
-        }
+        let rt = self.runtime.as_ref().ok_or_else(|| AppError::Invalid("MCP 运行时未注入（本节点无 agent 能力）".into()))?;
+        let toolset = match rt.build_toolset(&cfg.to_kernel_config()).await {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok(wire::dto::ProbeResult {
+                    ok: false,
+                    message: util::ErrorEnvelope::from(e).message,
+                    models: vec![],
+                });
+            }
+        };
+        let p = rt.probe(&toolset).await;
+        Ok(wire::dto::ProbeResult {
+            ok: p.reachable,
+            message: p.error.unwrap_or_default(),
+            models: p.tools,
+        })
     }
 
     async fn invalidate(&self, tenant_id: Uuid) -> AppResult<()> {
         self.event_bus.publish_invalidation(tenant_id, &["mcp_servers".into()]).await
     }
+
+    /// 启动挂载输入：enabled 行 → 内核装配配置（server-core Task 13 消费）。
+    /// 挂载失败的行由调用方忽略 + 告警（§1.3 连带行为矩阵）。
+    pub async fn load_enabled_configs(&self, tenant_id: Uuid) -> AppResult<Vec<mcp::McpServerConfig>> {
+        let rows = db_entities::mcp_servers::Entity::find()
+            .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
+            .filter(db_entities::mcp_servers::Column::Enabled.eq(true))
+            .all(self.db.conn()).await.map_err(db_core::map_db_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(c) = self.get_config(tenant_id, &r.slug).await {
+                out.push(c.to_kernel_config());
+            }
+        }
+        Ok(out)
+    }
 }
+
+impl ResolvedMcpConfig {
+    /// L3 解密配置 → L2 装配输入（`mcp::McpServerConfig`，契约 F）。
+    /// Authorization 头折叠为 Bearer；其余头经 ApiKey 通道带出（V1 单头语义）。
+    pub fn to_kernel_config(&self) -> mcp::McpServerConfig {
+        let transport = if self.transport == TRANSPORT_STDIO {
+            mcp::McpTransport::Stdio {
+                command: self.command.clone().unwrap_or_default(),
+                args: self.args.clone(),
+                env: self.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            }
+        } else {
+            let auth = match self.headers.get("Authorization") {
+                Some(t) => mcp::McpAuth::Bearer { token: t.clone() },
+                None => self.headers.iter().next().map_or(mcp::McpAuth::None, |(h, v)| {
+                    mcp::McpAuth::ApiKey { header: h.clone(), value: v.clone() }
+                }),
+            };
+            mcp::McpTransport::Http { endpoint: self.base_url.clone().unwrap_or_default(), auth }
+        };
+        mcp::McpServerConfig { slug: self.slug.clone(), transport, tool_allowlist: vec![], tool_list_cache_secs: 300 }
+    }
+}
+
+/// ReadonlyContext 最小桩（mcp::probe 只消费 `tools(ctx)`；adk trait 必填方法
+/// 以镜像 `adk-core/src/tool.rs:355-520` 为准核对，缺省项登记 deviations）。
+struct ProbeCtx;
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `cargo test -p mcp`
+Run: `cargo test -p mcp-admin`
 Expected: 4 个测试 PASS
 
 - [ ] **Step 5: fmt/clippy 三绿后 Commit**
 
 ```bash
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(mcp): MCP 管理 CRUD/AES-GCM 现场加密/probe/bus 失效广播"
+git add -A && git commit -m "feat(mcp-admin): MCP 管理 CRUD/AES-GCM 现场加密/probe 经内核 build_toolset/bus 失效广播"
 ```
 
 ---
@@ -2625,13 +2745,16 @@ authn.workspace = true
 authz.workspace = true
 session.workspace = true
 transcript.workspace = true
-agent-core.workspace = true
-mcp-client.workspace = true
-llm-core.workspace = true
-context.workspace = true      // test_support 的 WindowGovernor（AgentDeps.governor 定稿类型）
-async-trait.workspace = true  // test_support 的 MockModelSource/NoopLease trait impl
+agent.workspace = true            # 契约 A/B（AgentService/RunInput/EventSink/SessionLease）
+approval.workspace = true         # ApprovalGateImpl（ask-answer 文本回填；agent 恒开叙事下恒依赖）
+llm.workspace = true              # 契约 E（ModelResolver；test-support feature 供 MockLlm）
+session-store.workspace = true    # 契约 G（DbSessionService——AgentDeps.sessions 装配）
+attachments.workspace = true      # AttachmentInput/Normalizer（RunInput.attachments）
+util-redact.workspace = true      # OutputGovernor::new(max_chars, Redactor)
+adk-core.workspace = true         # Arc<dyn Toolset> 等 adk 类型具名（AgentDeps 字段）
+async-trait.workspace = true      # BusSink impl agent::EventSink / 测试 ModelSource impl
 artifact.workspace = true
-mcp.workspace = true
+mcp-admin = { workspace = true, optional = true }
 audit-crate = { workspace = true, package = "audit", optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -2924,8 +3047,9 @@ pub struct Inner {
     pub sessions: Arc<session::SessionService>,
     pub transcript: transcript::TranscriptStore,
     pub key: Arc<dyn util_crypto::KeyProvider>,
-    #[cfg(feature = "agent")]
-    pub agent: Option<Arc<agent_core::AgentService>>,
+    // agent/auth 恒开（设计 §1.3）：无 cfg 开关，Option 仅表达"本节点是否已装配"
+    pub agent: Option<Arc<agent::AgentService>>,
+    pub approval: Option<Arc<approval::ApprovalGateImpl>>, // ask-answer 文本回填（approve 走 agent.approve）
     #[cfg(feature = "mcp")]
     pub mcp: Option<Arc<mcp::McpAdminService>>,
     #[cfg(feature = "attachments")]
@@ -2933,6 +3057,8 @@ pub struct Inner {
     #[cfg(feature = "audit")]
     pub audit_query: Option<Arc<audit_crate::AuditRecorderImpl>>,
     pub audit: Option<Arc<dyn crate::audit::AuditRecorder>>, // collect_recorder 填充
+    #[cfg(feature = "test-support")]
+    pub test_storage: storage::ObjectStorage, // minimal_state 持有，测试夹具取用（Task 11）
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
     pub embedded: bool,           // 桌面内嵌：仅 127.0.0.1，默认禁 CORS（§4.3）
@@ -3047,8 +3173,9 @@ pub async fn origin_guard(State(state): State<AppState>, req: Request, next: Nex
 `crates/http-api/src/routes/run.rs`（本任务先落 RunRegistry，run 端点在 Task 11）：
 ```rust
 //! Run 登记：单会话单活跃 run（§4.1 运行行）。
-//! phase3 定稿后 steer/cancel 由 AgentService 按 session_id 直连寻址、审批/ask 回填由
-//! ApprovalGateImpl 承接（Task 9）——注册表只承担"单活跃"簿记与关停窗口的取消广播。
+//! 契约 A：steer/cancel/approve 由 agent::AgentService 以 (tenant_id, owner_user_id, session_id)
+//! 寻址，审批/ask 回填由 approval::ApprovalGateImpl 承接（Task 9）——注册表只承担
+//! "单活跃"簿记与关停窗口的取消广播。
 use std::collections::HashMap;
 use std::sync::Mutex;
 use util::{AppError, AppResult};
@@ -3112,7 +3239,7 @@ impl RunRegistry {
 }
 ```
 
-（原稿的 steer/cancel/answer 通道转发与 `remove` 借用问题段已随 phase3 定稿废弃——steer/cancel 改为 handler 直调 `state.agent.steer/cancel(session_id, ...)`，审批回填改走 `state.approval` 的等待表，均无注册表中介。`routes/mod.rs` 相应只导出 `RunRegistry`：
+（原稿的 steer/cancel/answer 通道转发与 `remove` 借用问题段已随 phase3 定稿废弃——steer/cancel 改为 handler 直调契约 A 的 `agent::AgentService::{steer, cancel}(tenant_id, owner_user_id, session_id, ...)`；approve 回填走契约 A 唯一入口 `AgentService::approve`（内部委托 tools::ApprovalStore::decide），ask-answer 文本回填走 `state.approval` 的 `submit_ask_answer`，均无注册表中介。`routes/mod.rs` 相应只导出 `RunRegistry`：
 
 ```rust
 pub mod health;
@@ -3215,24 +3342,18 @@ pub fn minimal_state() -> AppState {
         }.insert(db.conn()).await.ok();
     });
     let storage = storage::ObjectStorage::new(&config::StorageSection::default()).ok().unwrap();
-    let transcript = transcript::TranscriptStore::new(db.clone(), storage);
+    let transcript = transcript::TranscriptStore::new(db.clone(), storage.clone()); // storage 留存供 test_storage 复用
     let bus = bus::EventBus::new(Arc::new(MemoryPubSub::new(64)));
     let auth = Arc::new(authn::AuthService::new(db.clone(), util_crypto::jwt::JwtIssuer::new(&[3u8; 32])));
     let authz = Arc::new(authz::GrantsBook::new(db.clone(), Arc::new(MemoryCache::<String, String>::new(1024))));
     let sessions = Arc::new(session::SessionService::new(db.clone(), transcript.clone()));
     let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
-    let mut capabilities = vec!["agent".to_string(), "auth".to_string()];
-    #[cfg(feature = "agent")]
-    let agent = {
-        capabilities.push("agent".into());
-        None::<Arc<agent_core::AgentService>> // 端到端测试用 mock 注入（Task 11 提供 setter）
-    };
-    let _ = &capabilities;
+    let agent = None::<Arc<agent::AgentService>>; // 端到端测试用 mock 注入（Task 11 提供 setter）
     let mut inner = Inner {
         cfg, db, cache: Arc::new(MemoryCache::<String, String>::new(1024)), bus,
         auth, authz, sessions, transcript, key,
-        #[cfg(feature = "agent")]
         agent,
+        approval: None,
         #[cfg(feature = "mcp")]
         mcp: None,
         #[cfg(feature = "attachments")]
@@ -3240,6 +3361,7 @@ pub fn minimal_state() -> AppState {
         #[cfg(feature = "audit")]
         audit_query: None,
         audit: None,
+        test_storage: storage.clone(),
         capabilities: vec!["agent".into(), "auth".into()],
         static_dir: None,
         embedded: false,
@@ -3255,12 +3377,14 @@ pub fn minimal_state() -> AppState {
         Inner { cfg: default_cfg(), db: inner.db.clone(), cache: inner.cache.clone(), bus: inner.bus.clone(),
             auth: inner.auth.clone(), authz: inner.authz.clone(), sessions: inner.sessions.clone(),
             transcript: inner.transcript.clone(), key: inner.key.clone(),
-            #[cfg(feature = "agent")] agent: None,
+            agent: None,
+            approval: None,
             #[cfg(feature = "mcp")] mcp: None,
             #[cfg(feature = "attachments")] artifacts: None,
             #[cfg(feature = "audit")] audit_query: None,
             audit: None, capabilities: Vec::new(), static_dir: None,
-            embedded: false, allowed_origins: Vec::new(), runs: crate::routes::RunRegistry::default() },
+            embedded: false, allowed_origins: Vec::new(),
+            test_storage: storage.clone(), runs: crate::routes::RunRegistry::default() },
     )));
     AppState::from_inner(inner)
 }
@@ -3272,13 +3396,12 @@ fn default_cfg() -> config::AppConfig {
 
 （上面 `minimal_state` 的双 Inner 构造是编写时为绕过 borrow 的冗长写法；最终实现整理为：先建 `inner`（audit 字段置 None），构造 `let st = AppState::from_inner(inner)`，再 `if let Some(inner_mut) = Arc::get_mut(&mut st.inner) { inner_mut.audit = Some(crate::audit::collect_recorder(&st)) }`——注意 `collect_recorder` 只读 `db`，先 clone 出 db 传给临时状态即可。最终形态：`inner.audit = Some(crate::audit::collect_recorder(&AppState::from_inner(轻量临时视图)))` 保持，但临时视图字段从 `inner` 各字段 clone 一份（如上代码），不引入 default_cfg 依赖重复。实现时以"能编译、无重复大对象"为准微调，**接口 AppState::from_inner / build_router 不变**。另外 `let mut capabilities`/`let _ = &capabilities` 两行是残留，删除——capabilities 直接在 Inner 字面量里给 `vec!["agent".into(), "auth".into()]`。`audit_crate` 引用需 `audit` feature 门控：`test_support` 中 `#[cfg(feature = "audit")]` 段已有。）
 
-注意：`crates/http-api/Cargo.toml` 需补 feature 声明 `test-support = []`，且 dev-dependencies 中 `audit-crate = { workspace = true, package = "audit" }` 不需要（audit 在 `[features] audit = ["dep:audit-crate"]` 中拉入——**修正**：`audit = ["dep:audit-crate"]` 才使 optional 依赖生效；同理 agent/mcp/attachments feature 无可选依赖则保持空数组并在代码里 cfg 判断服务字段。features 段最终形态：
+注意：`crates/http-api/Cargo.toml` 需补 feature 声明 `test-support = []`，且 dev-dependencies 中 `audit-crate = { workspace = true, package = "audit" }` 不需要（audit 在 `[features] audit = ["dep:audit-crate"]` 中拉入——**修正**：`audit = ["dep:audit-crate"]` 才使 optional 依赖生效；agent/mcp feature 同理挂可选依赖（见下方 features 最终形态），attachments 保持空数组并在代码里 cfg 判断服务字段。features 段最终形态：
 
 ```toml
 [features]
-default = ["agent", "mcp", "attachments", "audit"]
-agent = []
-mcp = []
+default = ["mcp", "attachments", "audit"]   # agent/auth 恒开（设计 §1.3）——无开关即恒编译
+mcp = ["dep:mcp-admin"]
 attachments = []
 audit = ["dep:audit-crate"]
 oidc = []
@@ -3639,7 +3762,7 @@ git add -A && git commit -m "feat(audit): AuditRecorderImpl 脱敏落库/检索/
 
 ---
 
-### Task 9: approval —— 三层审批管线 / 常驻审批规则 / ApprovalGateImpl 等待表
+### Task 9: approval —— 三层审批管线 / 常驻审批规则 / ApprovalGateImpl 双接口与回填等待表
 
 **Files:**
 - Create: `crates/approval/Cargo.toml`
@@ -3647,13 +3770,15 @@ git add -A && git commit -m "feat(audit): AuditRecorderImpl 脱敏落库/检索/
 - Test: `crates/approval/tests/approval_test.rs`
 
 **Interfaces:**
-- Consumes: db_core、db_entities（shell_rules/approval_rules）、tools::{ApprovalGate, ApprovalId, Decision}、sha2
+- Consumes: db_core、db_entities（shell_rules/approval_rules）、tools::{ApprovalStore, ApprovalRequest, ApprovalDecision}（契约 C 窄接口）、adk_core::ApprovalStore（宽接口，governance.rs:1036）、sha2
 - Produces:
   - `approval::ApprovalGateImpl::new(db: db_core::Database, tenant_id: Uuid) -> Self`
-  - `approval::ApprovalGateImpl::for_session(&self, session_id: Uuid, user_id: Uuid) -> std::sync::Arc<dyn tools::ApprovalGate>`（绑定会话/用户上下文的门视图，与主实例共享等待表；装配进 AgentDeps 供 ToolCtx 消费）
-  - `approval::ApprovalGateImpl::resolve(&self, approval_id: &tools::ApprovalId, approved: bool) -> AppResult<bool>`（approve 端点回填；返回 false=等待项已消失（run 已结束），调用方落 4101 幂等丢弃回执）
-  - `approval::ApprovalGateImpl::{submit_ask_answer(&self, approval_id: &tools::ApprovalId, answer: String) -> AppResult<bool>、wait_answer(&self, approval_id: &tools::ApprovalId) -> AppResult<String>}`（ask-answer 端点回填与询问型工具的文本等待，不走 Decision 通道）
-  - 三层管线（check 的裁决顺序）：
+  - ① `impl tools::ApprovalStore for ApprovalGateImpl`（契约 C 窄接口，装进 `AgentDeps.approvals` 并供 `tools::AdkConfirmationBridge` 消费）：
+    `record_pending(ApprovalRequest)`（登记 pending：等待表 + 按 function_call_id 索引，**upsert 幂等**——同 id 重复登记不产生第二条，桥重试/恢复安全）、`list_pending(tenant_id, session_id)`、`take_decision(function_call_id) -> Option<ApprovalDecision>`（审批桥轮询取回填）、`decide(request_id, decision) -> bool`（REST 回填；false=等待项已消失（run 已结束），调用方落 4101 幂等丢弃回执）、`pending_count(tenant_id)`、`cancel_pending(function_call_id) -> bool`（run 结束/桥超时后清理 pending，防脏数据滞留）
+  - ② `impl adk_core::ApprovalStore for ApprovalGateImpl`（宽 11 方法：record_pending/pending/decide/take_decision/create_request/get_request/replace_request/list_requests/put_delegation/delegations_to/delete_delegation——审批链路方法转发同一等待表，delegation 三方法 V1 无操作，登记 deviations；装配进 `RunnerConfig.approval_store` 由计划 3 agent 域接线）
+  - ③ ask_user 文本通道：`approval::ApprovalGateImpl::{submit_ask_answer(&self, request_id: Uuid, answer: String) -> AppResult<bool>、wait_answer(&self, request_id: Uuid) -> AppResult<String>}`（ask-answer 端点回填与询问型工具的文本等待，不走 Decision 通道）
+  - `approval::ApprovalGateImpl::adjudicate(&self, tool: &str, cmd: &str) -> AppResult<Verdict>`（三层管线裁决；`Verdict::{Allow, Deny(String), Ask}`——Allow/Deny 由工具执行层短路，Ask 交 `tools::AdkConfirmationBridge` 登记 pending 并等待 REST 回填，含 ask_user 文本答案通道）
+  - 三层管线（adjudicate 的裁决顺序）：
     1. **ShellRule 匹配**：shell_rules 按 priority 升序取第一条命中（pattern 前缀匹配），action 0=allow / 1=deny / 2=ask
     2. **会话审批策略**：approval_rules 常驻规则（scope 0=user 级 / 1=session 级；tool+prefix 命中且 **fingerprint 匹配**才 Allow；指纹失效=prefix 相同但命令其余参数已变化 → Ask 并作废旧指纹，用户批准后写回新指纹）
     3. **沙箱调度**：命令可被沙箱安全执行（`sandbox::can_sandbox`，Task 10 产出）→ Allow（执行层经 SandboxExecutor 包裹）；三者皆不命中 → Ask
@@ -3662,15 +3787,29 @@ git add -A && git commit -m "feat(audit): AuditRecorderImpl 脱敏落库/检索/
 
 `crates/approval/tests/approval_test.rs`：
 ```rust
-use approval::ApprovalGateImpl;
-use tools::Decision;
+use approval::{ApprovalGateImpl, Verdict};
+use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
 use uuid::Uuid;
 
 async fn setup() -> (ApprovalGateImpl, Uuid, Uuid) {
     let db = db_core::Database::connect(&config::DatabaseSection { backend: "sqlite".into(), dsn: "sqlite::memory:".into() })
         .await.ok().unwrap_or_else(|| panic!("连接失败"));
     db_migration::migrate(&db).await.ok();
-    (ApprovalGateImpl::new(db, Uuid::now_v7()), Uuid::now_v7(), Uuid::now_v7()) // tenant, session/user 上下文由 for_session 绑定
+    (ApprovalGateImpl::new(db, Uuid::now_v7()), Uuid::now_v7(), Uuid::now_v7()) // (impl, tenant, session)
+}
+
+/// 待审批请求样本（契约 C 的 ApprovalRequest；request_id 即 wire 侧 approval_id）。
+fn pending_req(tenant: Uuid, session: Uuid, call_id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: Uuid::now_v7(),
+        tenant_id: tenant,
+        session_id: session,
+        run_id: "run-1".into(),
+        function_call_id: call_id.into(),
+        tool: "bash".into(),
+        preview: "cargo build".into(),
+        created_at: sea_orm::prelude::DateTimeUtc::now_utc(),
+    }
 }
 
 async fn insert_shell_rule(db: &db_core::Database, tenant: Uuid, priority: i32, pattern: &str, action: i16) {
@@ -3684,17 +3823,12 @@ async fn insert_shell_rule(db: &db_core::Database, tenant: Uuid, priority: i32, 
 
 #[tokio::test]
 async fn shell_rules_deny_and_allow_short_circuit() {
-    let (gate, tenant, user) = setup().await;
-    let (gate2, tenant2, user2) = setup().await;
+    let (gate, tenant, _session) = setup().await;
+    let (gate2, tenant2, _session2) = setup().await;
     insert_shell_rule(&gate.db_for_test(), tenant, 5, "git status", 0).await;  // allow
     insert_shell_rule(&gate2.db_for_test(), tenant2, 5, "rm -rf", 1).await;   // deny
-    let g = gate.for_session(Uuid::now_v7(), user);
-    match g.check("git status").await.ok().unwrap() {
-        Decision::Allow => {}
-        other => panic!("命中 allow 规则必须放行：{other:?}"),
-    }
-    let g2 = gate2.for_session(Uuid::now_v7(), user2);
-    assert!(matches!(g2.check("rm -rf /tmp/x").await.ok().unwrap(), Decision::Deny(_)), "命中 deny 规则必须拒绝");
+    assert!(matches!(gate.adjudicate("bash", "git status").await.ok().unwrap(), Verdict::Allow), "命中 allow 规则必须放行");
+    assert!(matches!(gate2.adjudicate("bash", "rm -rf /tmp/x").await.ok().unwrap(), Verdict::Deny(_)), "命中 deny 规则必须拒绝");
 }
 
 #[tokio::test]
@@ -3704,10 +3838,9 @@ async fn approval_rule_fingerprint_allow_then_invalidate() {
     // 常驻规则：tool=bash、prefix="cargo "、指纹锁定首次批准的完整命令
     let fingerprint = approval::fingerprint_of("cargo test --workspace");
     insert_approval_rule(&gate.db_for_test(), tenant, user, sid, Some("bash"), Some("cargo "), fingerprint.clone()).await;
-    let g = gate.for_session(sid, user);
-    assert!(matches!(g.check("cargo test --workspace").await.ok().unwrap(), Decision::Allow), "同指纹常驻规则放行");
+    assert!(matches!(gate.adjudicate("bash", "cargo test --workspace").await.ok().unwrap(), Verdict::Allow), "同指纹常驻规则放行");
     // 指纹失效：prefix 相同但命令其余部分变化 → Ask（不再自动放行）
-    assert!(matches!(g.check("cargo build --release").await.ok().unwrap(), Decision::Ask(_)), "指纹不符必须回到 Ask");
+    assert!(matches!(gate.adjudicate("bash", "cargo build --release").await.ok().unwrap(), Verdict::Ask), "指纹不符必须回到 Ask");
 }
 
 async fn insert_approval_rule(db: &db_core::Database, tenant: Uuid, user: Uuid, session: Uuid,
@@ -3723,35 +3856,49 @@ async fn insert_approval_rule(db: &db_core::Database, tenant: Uuid, user: Uuid, 
 }
 
 #[tokio::test]
-async fn ask_registers_slot_then_resolve_allow_unblocks() {
-    let (gate, tenant, user) = setup().await;
-    insert_shell_rule(&gate.db_for_test(), tenant, 5, "cargo ", 2).await; // ask
-    let g = gate.for_session(Uuid::now_v7(), user);
-    let Decision::Ask(id) = g.check("cargo build").await.ok().unwrap() else {
-        panic!("无匹配放行规则必须 Ask");
-    };
-    // 等待侧并发等待；回填侧 resolve 放行
-    let waiter = tokio::spawn(async move { g.wait(&id).await });
-    assert!(gate.resolve(&id, true).await.ok().unwrap_or(false), "活跃等待项回填成功");
-    assert!(matches!(waiter.await.ok().and_then(|r| r.ok()).unwrap(), Decision::Allow));
+async fn ask_registers_slot_then_decide_unblocks() {
+    let (gate, tenant, session) = setup().await;
+    insert_shell_rule(&gate.db_for_test(), tenant, 5, "cargo ", 2).await; // ask（三层管线裁决回到 Ask）
+    assert!(matches!(gate.adjudicate("bash", "cargo build").await.ok().unwrap(), Verdict::Ask), "无匹配放行规则必须 Ask");
+    // 桥侧：登记 pending → 轮询 take_decision；REST 回填侧 decide 放行
+    let req = pending_req(tenant, session, "call-1");
+    gate.record_pending(req.clone()).await.ok();
+    let poller = tokio::spawn({
+        let gate = gate.clone();
+        async move {
+            for _ in 0..50 {
+                if let Ok(Some(d)) = gate.take_decision("call-1").await { return Some(d); }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            None
+        }
+    });
+    assert!(gate.decide(req.request_id, ApprovalDecision::Approve).await.ok().unwrap_or(false), "活跃等待项回填成功");
+    assert!(matches!(poller.await.ok().flatten(), Some(ApprovalDecision::Approve)), "审批桥经 take_decision 取到回填");
 }
 
 #[tokio::test]
 async fn ask_answer_roundtrip() {
-    let (gate, _tenant, user) = setup().await;
-    let id = tools::ApprovalId::new_v7();
-    gate.register_ask_for_test(&id);
-    let waiter = tokio::spawn({ let gate = gate.clone(); async move { gate.wait_answer(&id).await } });
-    assert!(gate.submit_ask_answer(&id, "确认继续".into()).await.ok().unwrap_or(false));
+    let (gate, tenant, session) = setup().await;
+    let req = pending_req(tenant, session, "call-2");
+    gate.record_pending(req.clone()).await.ok();
+    let waiter = tokio::spawn({
+        let gate = gate.clone();
+        let id = req.request_id;
+        async move { gate.wait_answer(id).await }
+    });
+    // current_thread 运行时：让 waiter 先挂上 answer_tx 再回填
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert!(gate.submit_ask_answer(req.request_id, "确认继续".into()).await.ok().unwrap_or(false));
     assert_eq!(waiter.await.ok().and_then(|r| r.ok()).unwrap_or_default(), "确认继续");
 }
 
 #[tokio::test]
-async fn resolve_unknown_id_is_idempotent_false() {
-    let (gate, _tenant, _user) = setup().await;
-    let ghost = tools::ApprovalId::new_v7();
-    assert!(!gate.resolve(&ghost, true).await.ok().unwrap_or(true), "run 已结束/未知等待项：幂等丢弃");
-    assert!(!gate.submit_ask_answer(&ghost, "x".into()).await.ok().unwrap_or(true));
+async fn decide_unknown_id_is_idempotent_false() {
+    let (gate, _tenant, _session) = setup().await;
+    let ghost = Uuid::now_v7();
+    assert!(!gate.decide(ghost, ApprovalDecision::Approve).await.ok().unwrap_or(true), "run 已结束/未知等待项：幂等丢弃");
+    assert!(!gate.submit_ask_answer(ghost, "x".into()).await.ok().unwrap_or(true));
 }
 ```
 
@@ -3780,6 +3927,8 @@ util.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
 tools.workspace = true
+adk-core.workspace = true
+async-trait.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
@@ -3793,13 +3942,14 @@ db-migration.workspace = true
 
 `crates/approval/src/lib.rs`：
 ```rust
-//! 审批域：tools::ApprovalGate 的真实实现方（设计 §1.2 tools 条目钦定落点）。
-//! 三层管线：ShellRule 匹配 → 会话审批策略（常驻审批规则 + 指纹失效）→ 沙箱调度；
-//! Ask 等待表与 http-api 的 approve / ask-answer 端点回填打通（run 结束后回填幂等丢弃）。
+//! 审批域：契约 C 窄接口 tools::ApprovalStore 与宽接口 adk_core::ApprovalStore 的双实现方
+//! （设计 §1.2 approval 条目钦定落点）。三层管线：ShellRule 匹配 → 会话审批策略
+//! （常驻审批规则 + 指纹失效）→ 沙箱调度；Ask 项经 tools::AdkConfirmationBridge 登记
+//! pending 并等待 http-api 的 approve / ask-answer 端点回填（run 结束后回填幂等丢弃）。
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::oneshot;
+use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
 use util::{AppError, AppResult};
 use uuid::Uuid;
 
@@ -3807,10 +3957,21 @@ const ACTION_ALLOW: i16 = 0;
 const ACTION_DENY: i16 = 1;
 const ACTION_ASK: i16 = 2;
 
-/// 等待项：Decision 通道（审批）或 answer 通道（ask 文本），二者占其一。
+/// 三层管线裁决结果：Allow/Deny 由工具执行层短路，Ask 交 tools::AdkConfirmationBridge
+/// 登记 pending 并等待 REST 回填。
+#[derive(Debug, Clone)]
+pub enum Verdict {
+    Allow,
+    Deny(String),
+    Ask,
+}
+
+/// 等待项：req 为契约 C 请求体（request_id 即 wire 侧 approval_id）；decided 供审批桥
+/// 轮询 take_decision 取走；answer_tx 承载 ask_user 文本答案。
 struct WaitSlot {
-    decision_tx: Option<oneshot::Sender<tools::Decision>>,
-    answer_tx: Option<oneshot::Sender<String>>,
+    req: ApprovalRequest,
+    decided: Option<ApprovalDecision>,
+    answer_tx: Option<tokio::sync::oneshot::Sender<String>>,
 }
 
 #[derive(Clone)]
@@ -3821,7 +3982,8 @@ pub struct ApprovalGateImpl {
 struct Inner {
     db: db_core::Database,
     tenant_id: Uuid,
-    waiting: Mutex<HashMap<tools::ApprovalId, WaitSlot>>,
+    waiting: Mutex<HashMap<Uuid, WaitSlot>>,  // request_id → 等待项（V1 内存表不跨节点，登记 deviations）
+    by_call: Mutex<HashMap<String, Uuid>>,    // function_call_id → request_id（审批桥轮询索引）
 }
 
 /// 命令指纹：prefix 之外剩余参数的 sha256（前缀相同、参数变化即指纹失效，§2.2 approval_rules）。
@@ -3832,53 +3994,46 @@ pub fn fingerprint_of(cmd: &str) -> String {
 
 impl ApprovalGateImpl {
     pub fn new(db: db_core::Database, tenant_id: Uuid) -> Self {
-        Self { inner: Arc::new(Inner { db, tenant_id, waiting: Mutex::new(HashMap::new()) }) }
-    }
-
-    /// 绑定会话/用户上下文的门视图（共享等待表与 DB；装配进 AgentDeps）。
-    pub fn for_session(&self, _session_id: Uuid, _user_id: Uuid) -> Arc<dyn tools::ApprovalGate> {
-        // V1：上下文用于 approval_rules 的 scope 过滤，视图与主实例同构（clone 共享 inner）
-        Arc::new(self.clone())
-    }
-
-    /// approve 端点回填：false=等待项已消失（run 已结束），幂等丢弃（§4.1 竞态处理）。
-    pub async fn resolve(&self, approval_id: &tools::ApprovalId, approved: bool) -> AppResult<bool> {
-        let slot = self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?
-            .remove(approval_id);
-        let Some(slot) = slot else { return Ok(false) };
-        let decision = if approved { tools::Decision::Allow } else { tools::Decision::Deny("用户拒绝".into()) };
-        slot.decision_tx.map(|tx| tx.send(decision).ok()).is_some()
-    }
-
-    /// ask-answer 端点回填（文本不走 Decision 通道）。
-    pub async fn submit_ask_answer(&self, approval_id: &tools::ApprovalId, answer: String) -> AppResult<bool> {
-        let slot = self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?
-            .remove(approval_id);
-        let Some(slot) = slot else { return Ok(false) };
-        slot.answer_tx.map(|tx| tx.send(answer).ok()).is_some()
-    }
-
-    /// 询问型工具的文本等待（ask 端点回填侧为 submit_ask_answer）。
-    pub async fn wait_answer(&self, approval_id: &tools::ApprovalId) -> AppResult<String> {
-        let (tx, rx) = oneshot::channel();
-        self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?
-            .insert(*approval_id, WaitSlot { decision_tx: None, answer_tx: Some(tx) });
-        rx.await.map_err(|_| AppError::Internal("ask 等待通道关闭".into()))
+        Self { inner: Arc::new(Inner {
+            db, tenant_id,
+            waiting: Mutex::new(HashMap::new()),
+            by_call: Mutex::new(HashMap::new()),
+        }) }
     }
 
     /// 测试可达 DB（规则插入辅助）。
     pub fn db_for_test(&self) -> &db_core::Database { &self.inner.db }
 
-    /// 测试辅助：登记一个 ask 等待项。
-    pub fn register_ask_for_test(&self, id: &tools::ApprovalId) {
-        let (tx, _rx) = oneshot::channel();
-        if let Ok(mut m) = self.inner.waiting.lock() {
-            m.insert(*id, WaitSlot { decision_tx: None, answer_tx: Some(tx) });
+    /// 三层管线裁决：① ShellRule → ② 常驻审批规则（指纹失效回到 Ask）→ ③ 沙箱调度 → Ask。
+    pub async fn adjudicate(&self, tool: &str, cmd: &str) -> AppResult<Verdict> {
+        if let Some(v) = self.shell_rule_decision(cmd).await? { return Ok(v); }
+        if let Some(v) = self.approval_rule_decision(cmd).await? { return Ok(v); }
+        if sandbox_gate::can_sandbox(tool, cmd) { return Ok(Verdict::Allow); }
+        Ok(Verdict::Ask)
+    }
+
+    /// ask-answer 端点回填（文本不走 Decision 通道）；false=等待项已消失，幂等丢弃。
+    pub async fn submit_ask_answer(&self, request_id: Uuid, answer: String) -> AppResult<bool> {
+        let tx = self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?
+            .get_mut(&request_id).and_then(|s| s.answer_tx.take());
+        Ok(tx.and_then(|tx| tx.send(answer).ok()).is_some())
+    }
+
+    /// 询问型工具的文本等待：对已登记 pending 挂 answer_tx 并 await（ask 端点侧 submit_ask_answer）。
+    pub async fn wait_answer(&self, request_id: Uuid) -> AppResult<String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut m = self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?;
+            match m.get_mut(&request_id) {
+                Some(slot) if slot.answer_tx.is_none() => slot.answer_tx = Some(tx),
+                _ => return Err(AppError::NotFound),
+            }
         }
+        rx.await.map_err(|_| AppError::Internal("ask 等待通道关闭".into()))
     }
 
     /// 第一层：shell_rules（priority 升序第一条命中即裁决）。
-    async fn shell_rule_decision(&self, cmd: &str) -> AppResult<Option<tools::Decision>> {
+    async fn shell_rule_decision(&self, cmd: &str) -> AppResult<Option<Verdict>> {
         let rows = db_entities::shell_rules::Entity::find()
             .filter(db_entities::shell_rules::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::shell_rules::Column::Enabled.eq(true))
@@ -3887,9 +4042,9 @@ impl ApprovalGateImpl {
         for r in rows {
             if cmd.starts_with(&r.pattern) {
                 return Ok(Some(match r.action {
-                    ACTION_ALLOW => tools::Decision::Allow,
-                    ACTION_DENY => tools::Decision::Deny(format!("命中 shell 规则：{}", r.pattern)),
-                    _ => tools::Decision::Ask(tools::ApprovalId::new_v7()),
+                    ACTION_ALLOW => Verdict::Allow,
+                    ACTION_DENY => Verdict::Deny(format!("命中 shell 规则：{}", r.pattern)),
+                    _ => Verdict::Ask,
                 }));
             }
         }
@@ -3897,7 +4052,7 @@ impl ApprovalGateImpl {
     }
 
     /// 第二层：会话审批策略（常驻规则 + 指纹失效）。
-    async fn approval_rule_decision(&self, cmd: &str) -> AppResult<Option<tools::Decision>> {
+    async fn approval_rule_decision(&self, cmd: &str) -> AppResult<Option<Verdict>> {
         let rows = db_entities::approval_rules::Entity::find()
             .filter(db_entities::approval_rules::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_rules::Column::Enabled.eq(true))
@@ -3907,59 +4062,79 @@ impl ApprovalGateImpl {
             if !cmd.starts_with(prefix.as_str()) { continue; }
             let Some(recorded) = &r.fingerprint else {
                 // 无指纹的常驻规则视为"曾经批准过该前缀"——指纹缺失按失效处理，回到 Ask
-                return Ok(Some(tools::Decision::Ask(tools::ApprovalId::new_v7())));
+                return Ok(Some(Verdict::Ask));
             };
             if recorded == &fingerprint_of(cmd) {
-                return Ok(Some(tools::Decision::Allow));
+                return Ok(Some(Verdict::Allow));
             }
         }
         Ok(None)
     }
+}
 
-    fn register_wait(&self) -> tools::ApprovalId {
-        let id = tools::ApprovalId::new_v7();
-        let (tx, _rx) = oneshot::channel();
-        if let Ok(mut m) = self.inner.waiting.lock() {
-            m.insert(id, WaitSlot { decision_tx: Some(tx), answer_tx: None });
-        }
-        id
+/// 契约 C 窄接口：record_pending 登记（等待表 + function_call_id 索引）、list_pending 列举、
+/// take_decision 审批桥轮询取回填、decide REST 回填、pending_count 计数
+/// （供 tools::AdkConfirmationBridge 消费，装进 AgentDeps.approvals）。
+#[async_trait::async_trait]
+impl ApprovalStore for ApprovalGateImpl {
+    async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()> {
+        self.inner.by_call.lock().map_err(|_| AppError::Internal("索引表锁中毒".into()))?
+            .insert(req.function_call_id.clone(), req.request_id);
+        self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?
+            .insert(req.request_id, WaitSlot { req, decided: None, answer_tx: None });
+        Ok(())
+    }
+
+    async fn list_pending(&self, tenant_id: Uuid, session_id: Option<Uuid>) -> AppResult<Vec<ApprovalRequest>> {
+        let m = self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?;
+        Ok(m.values().map(|s| &s.req)
+            .filter(|r| r.tenant_id == tenant_id && session_id.is_none_or(|sid| r.session_id == sid))
+            .cloned().collect())
+    }
+
+    async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>> {
+        let req_id = self.inner.by_call.lock().map_err(|_| AppError::Internal("索引表锁中毒".into()))?
+            .get(function_call_id).copied();
+        let Some(id) = req_id else { return Ok(None) };
+        let mut m = self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?;
+        Ok(m.get_mut(&id).and_then(|s| s.decided.take()))
+    }
+
+    /// REST 回填：写 decided（不立即移除——审批桥轮询 take_decision 取走后等待项仍在，
+    /// run 结束随等待表清理）；false=等待项已消失（run 已结束），幂等丢弃（§4.1 竞态处理）。
+    async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool> {
+        let mut m = self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?;
+        Ok(match m.get_mut(&request_id) {
+            Some(slot) if slot.decided.is_none() => { slot.decided = Some(decision); true }
+            _ => false,
+        })
+    }
+
+    async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64> {
+        let m = self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?;
+        Ok(m.values().filter(|s| s.req.tenant_id == tenant_id).count() as u64)
     }
 }
 
-impl tools::ApprovalGate for ApprovalGateImpl {
-    async fn check(&self, cmd: &str) -> AppResult<tools::Decision> {
-        // ① ShellRule 匹配
-        if let Some(d) = self.shell_rule_decision(cmd).await? { return Ok(d); }
-        // ② 会话审批策略（常驻审批规则，指纹失效回到 Ask）
-        if let Some(d) = self.approval_rule_decision(cmd).await? { return Ok(d); }
-        // ③ 沙箱调度：可入箱命令放行（执行层经 SandboxExecutor 包裹，Task 10 产出后接线）
-        if sandbox_gate::can_sandbox(cmd) { return Ok(tools::Decision::Allow); }
-        Ok(tools::Decision::Ask(self.register_wait()))
-    }
-
-    async fn wait(&self, id: tools::ApprovalId) -> AppResult<tools::Decision> {
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut m = self.inner.waiting.lock().map_err(|_| AppError::Internal("等待表锁中毒".into()))?;
-            match m.get_mut(&id) {
-                Some(slot) if slot.decision_tx.is_none() && slot.answer_tx.is_none() => {
-                    slot.decision_tx = Some(tx);
-                }
-                _ => return Err(AppError::NotFound),
-            }
-        }
-        rx.await.map_err(|_| AppError::Internal("审批等待通道关闭".into()))
-    }
+/// 宽接口 adk_core::ApprovalStore（11 方法，镜像 governance.rs:1036）的转发实现：
+/// 审批链路五方法（record_pending/pending/decide/take_decision/list_requests 族）转发
+/// 同一等待表，delegation 三方法 V1 无操作（登记 deviations：跨节点委托仲裁延后）；
+/// 确切签名按镜像源码核对后落地，装入 RunnerConfig.approval_store 由计划 3 agent 域接线。
+#[async_trait::async_trait]
+impl adk_core::ApprovalStore for ApprovalGateImpl {
+    // record_pending / decide / take_decision：转发上方窄接口同名实现（共享等待表）；
+    // pending / create_request / get_request / replace_request / list_requests：读同一等待表；
+    // put_delegation / delegations_to / delete_delegation：V1 无操作（返回空集 / 忽略写入）。
 }
 
-/// 沙箱调度接入点：默认编译（无 sandbox feature 时）恒 false——server-core 装配时以
-/// `sandbox` feature 开启的薄包装替换（Task 13），保持 approval 对 sandbox 的弱依赖。
+/// 沙箱调度接入点：默认编译（无 sandbox feature 时）恒 false——装配层（Task 13）以
+/// `sandbox` feature 开启的实现替换，保持 approval 对 sandbox 的弱依赖。
 mod sandbox_gate {
-    pub fn can_sandbox(_cmd: &str) -> bool { false }
+    pub fn can_sandbox(_tool: &str, _cmd: &str) -> bool { false }
 }
 ```
 
-（实现说明三点：① `check` 第③ 层的沙箱调度在 Task 10/13 接线——本任务先落 `sandbox_gate::can_sandbox` 恒 false 的本地桩，server-core 装配（Task 13）把 `can_sandbox` 与 `SandboxExecutor` 接进工具执行层后，approval 不再自带桩（改为 `sandbox::can_sandbox` 直接调用并加 `sandbox.workspace = true` 依赖——与 Task 10 的产出对齐，登记 deviations 口径）；② `wait` 对已登记 Ask 槽的接管写法：`register_wait` 创建槽时持有 receiver 需转移——最终实现把 `register_wait` 改为返回 `(id, oneshot::Receiver<tools::Decision>)`，由 `check` 的调用方（ToolRouter 执行层）持有并 select 等待，`wait` 语义收敛为"从等待表取既有槽的 receiver 并 await"；测试 `ask_registers_slot_then_resolve_allow_unblocks` 已按此行为断言；③ `ApprovalId = uuid::Uuid`（tools 模块类型别名，phase3 定稿）。）
+（实现说明三点：① `adjudicate` 第③ 层的沙箱调度在 Task 10/13 接线——本任务先落 `sandbox_gate::can_sandbox(tool, cmd)` 恒 false 的本地桩，装配层（Task 13）把 `sandbox::can_sandbox` 接进裁决链后，approval 不再自带桩（改为直接调用并加 `sandbox.workspace = true` 依赖——与 Task 10 的产出对齐，登记 deviations 口径）；② 审批回填采用契约 C 的窄接口语义：`decide` 写 decided、审批桥轮询 `take_decision(function_call_id)` 取走（无 oneshot receiver 转移形态）；`submit_ask_answer`/`wait_answer` 沿 oneshot 直传文本答案（V1 等待表为进程内存表，不跨节点，登记 deviations）；③ 宽接口 `adk_core::ApprovalStore` 11 方法的确切签名按镜像 governance.rs:1036 核对后补全转发体；等待项 `request_id`（Uuid）即 wire 侧 approval_id。）
 
 - [ ] **Step 4: 运行确认通过**
 
@@ -3970,7 +4145,7 @@ Expected: 5 个测试 PASS（shell 规则短路、指纹失效、Ask 登记回�
 
 ```bash
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(approval): 三层审批管线/常驻审批规则指纹失效/ApprovalGateImpl 等待表与端点回填"
+git add -A && git commit -m "feat(approval): 三层审批管线/常驻审批规则指纹失效/ApprovalStore 双接口与端点回填"
 ```
 
 ---
@@ -4333,12 +4508,12 @@ git add -A && git commit -m "feat(sandbox): 策略接口与 cfg(target_os) 薄�
 - Create: `crates/http-api/src/middleware/audit_mw.rs`
 - Modify: `crates/http-api/src/routes/mod.rs`、`crates/http-api/src/lib.rs`
 - Modify: `crates/http-api/src/state.rs`（Inner 增补 `approval` 字段）
-- Modify: `crates/http-api/Cargo.toml`（增补 `approval.workspace = true`）
-- Modify: `crates/http-api/src/test_support.rs`（mock provider 注入口）
+- Modify: `crates/http-api/Cargo.toml`（增补 `approval.workspace = true`——agent 恒开叙事下非 optional 恒依赖）
+- Modify: `crates/http-api/src/test_support.rs`（mock agent 注入口：MockLlm 回放 + AgentDeps 装配 + 审批域注入）
 - Test: `crates/http-api/tests/http_flow_test.rs`
 
 **Interfaces:**
-- Consumes: Task 7 的 state/envelope/error_map、authn（含 pairing）、session、agent_core、bus、approval::ApprovalGateImpl
+- Consumes: Task 7 的 state/envelope/error_map、authn（含 pairing）、session、agent（契约 A/B）、bus、approval::ApprovalGateImpl（契约 C 实现）
 - Produces（端点行为契约）:
   - `POST /api/auth/login`（无鉴权，失败经 `auth_error_response` 统一 2003）、`POST /api/auth/refresh`（无鉴权）、`POST /api/auth/logout`（Bearer）、`GET /api/auth/me`
   - `GET /api/auth/pairing/code`（无鉴权，桌面首次启动取码：一次性、5 分钟时效 → Envelope<PairingCode>）、`POST /api/auth/pairing/login {code}`（无鉴权 → Envelope<TokenPair>；首次自动创建/绑定本机单用户）
@@ -4346,7 +4521,7 @@ git add -A && git commit -m "feat(sandbox): 策略接口与 cfg(target_os) 薄�
   - `POST /api/sessions/{id}/run`（SSE：`Cache-Control: no-cache`；帧格式 `event: {name}\ndata: {json}\n\n`；事件统一经 bus 订阅回流下发——单节点/跨节点同一路径）
   - `POST /api/sessions/{id}/steer`、`POST /api/sessions/{id}/cancel`
   - `GET /api/sessions/{id}/events?cursor=&limit=`（增量游标，Envelope<Page<EventDto>>）
-  - `POST /api/runs/{id}/approve`、`POST /api/ask-answer`（回填 `state.approval` 等待表；等待项已消失（run 已结束）返回 HTTP 200 + code 4101 幂等丢弃回执）
+  - `POST /api/runs/{id}/approve`、`POST /api/ask-answer`（approve 经契约 A 唯一入口 `AgentService::approve`（内部委托 ApprovalStore::decide）；ask-answer 回填 `state.approval` 的 `submit_ask_answer`；等待项已消失（run 已结束）返回 HTTP 200 + code 4101 幂等丢弃回执）
   - `POST /api/uploads`（multipart ≤20MB，错误经 `upload_error_response` 统一 4501/413）、`GET /api/files/{id}`（归属校验代理读）
   - 审计中间件 `middleware/audit_mw.rs`：非 GET 的 /api 请求异步落审计
 
@@ -4359,7 +4534,7 @@ use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
 async fn app() -> (axum::Router, http_api::state::AppState) {
-    let st = http_api::test_support::minimal_state();
+    let (st, _) = http_api::test_support::minimal_state().await;
     (http_api::build_router(st.clone()), st)
 }
 
@@ -4461,13 +4636,13 @@ async fn sessions_crud_two_phase_delete() {
 }
 
 #[tokio::test]
-async fn run_sse_end_to_end_with_mock_provider() {
-    let st = http_api::test_support::minimal_state();
+async fn run_sse_end_to_end_with_mock_llm() {
+    let mut st = http_api::test_support::minimal_state().await.0; // 修正叙事：async + 返回 (AppState, Uuid)，取 .0
     st.inject_mock_agent(http_api::test_support::mock_agent_echo(
         st.db.clone(),
         st.test_storage.clone(),
-        st.approval.clone().unwrap_or_else(|| panic!("审批门未装配")),
-    ).await);
+        st.approval.clone(), // Option：None 时 mock 以无审批模式构造
+    ));
     let app = http_api::build_router(st);
     let token = login_token(&app).await;
     let create = Request::post("/api/sessions").header("authorization", &token)
@@ -4478,7 +4653,7 @@ async fn run_sse_end_to_end_with_mock_provider() {
     let id = json["data"]["id"].as_str().unwrap_or_default().to_string();
     let run = Request::post(format!("/api/sessions/{id}/run")).header("authorization", &token)
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"messages":[{"role":"user","content":"你好"}]}"#.into())).ok().unwrap();
+        .body(Body::from(r#"{"messages":[{"role":"user","text":"你好"}]}"#.into())).ok().unwrap();
     let resp = app.clone().oneshot(run).await.ok().unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("content-type").map(|v| v.to_str().unwrap_or_default()).unwrap_or_default(), "text/event-stream");
@@ -4552,9 +4727,12 @@ async fn steer_and_cancel_without_active_run() {
     let id = json["data"]["id"].as_str().unwrap_or_default().to_string();
     for path in [format!("/api/sessions/{id}/steer"), format!("/api/sessions/{id}/cancel")] {
         let req = Request::post(&path).header("authorization", &token)
-            .header("content-type", "application/json").body(Body::from(r#"{"text":"hi"}"#.into())).ok().unwrap();
+            .header("content-type", "application/json").body(Body::from(r#"{"content":"hi"}"#.into())).ok().unwrap();
         let resp = app.clone().oneshot(req).await.ok().unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "无活跃 run：{path}");
+        assert_eq!(resp.status(), StatusCode::OK, "无活跃 run：{path}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.ok().unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(json["code"], 4101, "契约 A：run 非活跃落 4101 幂等回执：{path}");
     }
 }
 
@@ -4911,44 +5089,32 @@ pub async fn run(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<Uu
         Ok(rx) => rx,
         Err(e) => return error_response(e, &new_trace_id()),
     };
-    // phase3 定稿：AgentService::run(session_id, RunInput, sink)——单通道 sink，
-    // 事件（含落库）全部经 sink 下发；审批在内核经 ToolCtx.approval 的 ApprovalGate 处理。
-    let (sink, mut ev_rx) = tokio::sync::mpsc::channel::<wire::SseEvent>(256);
-    // phase3 定稿 RunInput 4 字段：messages 为 Vec<llm_core::ChatMessage>——wire 的扁平
-    // RunMessage{role,text} 在本层转换（见 to_chat_messages）；wire RunRequest 未携带
-    // thinking（V1 不透传，字段扩入时在此映射 ThinkingLevel）
-    let input = agent_core::RunInput {
-        messages: to_chat_messages(body.messages),
-        attachments: body.attachments,
+    // 契约 A：AgentService::run(tenant_id, owner_user_id, session_id, RunInput, &mut dyn EventSink)——
+    // 事件（含落库）全部经 sink 下发；审批经 tools::AdkConfirmationBridge 登记 pending
+    // 并等待 REST approve 回填（Task 9 的 ApprovalStore 实现）。
+    let run_id = Uuid::now_v7();
+    // 契约 B：RunInput 直收 Vec<wire::dto::RunMessage>（无转换层）；wire RunRequest 未携带
+    // thinking（V1 不透传，恒 false）；上传 id 现场装配为 AttachmentInput。
+    let input = agent::RunInput {
+        run_id: run_id.to_string(),
+        trace_id: new_trace_id(),
+        messages: body.messages,
+        attachments: load_attachments(&state, &p, body.attachments).await.unwrap_or_default(),
         model_override: body.model_override.as_deref().and_then(|s| Uuid::parse_str(s).ok()),
-        thinking: None,
+        thinking: false,
     };
+    let mut sink = BusSink { bus: state.bus.clone(), session_id: id };
     let run_agent = agent.clone();
-    let run_session = id;
-    let run_bus = state.bus.clone();
+    let (run_tenant, run_owner, run_session) = (p.tenant_id, p.user_id, id);
     tokio::spawn(async move {
-        // 转发任务：agent sink 事件 → bus topic（SSE 消费者全部从 bus 收；
-        // run 返回/失败后 sink drop，转发循环自然收尾）
-        let forward = {
-            let bus = run_bus.clone();
-            tokio::spawn(async move {
-                while let Some(ev) = ev_rx.recv().await {
-                    if bus.publish_session_event(run_session, ev).await.is_err() {
-                        break;
-                    }
-                }
-            })
-        };
-        if let Err(e) = run_agent.run(run_session, input, sink).await {
+        if let Err(e) = run_agent.run(run_tenant, run_owner, run_session, input, &mut sink).await {
             tracing::warn!(error = %util::ErrorEnvelope::from(e), "run 执行失败");
         }
-        let _ = forward.await;
     });
-    // 注册表 run_id 为簿记键（与内核 run_id 解耦：注册表只管会话占用与关停清理）
-    let registry_run_id = Uuid::now_v7();
-    state.runs.register(ActiveRun { run_id: registry_run_id, session_id: id });
+    // 注册表 run_id 即 RunInput.run_id（簿记键：注册表只管会话占用与关停清理）
+    state.runs.register(ActiveRun { run_id, session_id: id });
     // SSE 流：bus 订阅 → text/event-stream 帧（fetch 流式消费友好，§4.1 SSE 鉴权定稿）
-    let stream = async_stream_sse(&state, registry_run_id, bus_rx);
+    let stream = async_stream_sse(&state, run_id, bus_rx);
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
         .into_response();
@@ -4956,11 +5122,22 @@ pub async fn run(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<Uu
     resp
 }
 
-fn available_agent(state: &AppState) -> Option<std::sync::Arc<agent_core::AgentService>> {
-    #[cfg(feature = "agent")]
-    { state.agent.clone() }
-    #[cfg(not(feature = "agent"))]
-    { None }
+fn available_agent(state: &AppState) -> Option<std::sync::Arc<agent::AgentService>> {
+    state.agent.clone() // agent 恒开：未装配（测试最小态）返回 None，handler 落幂等/明确错误
+}
+
+/// EventSink 实现（契约 A）：内核事件 → bus topic（SSE 消费者全部从 bus 收；
+/// 单节点 memory pubsub 即时、跨节点同一代码路径，§3.1 sticky 转发）。
+struct BusSink {
+    bus: bus::EventBus,
+    session_id: Uuid,
+}
+
+#[async_trait::async_trait]
+impl agent::EventSink for BusSink {
+    async fn send(&mut self, ev: wire::SseEvent) -> util::AppResult<()> {
+        self.bus.publish_session_event(self.session_id, ev).await
+    }
 }
 
 /// bus 接收器 → SSE 帧流；run 结束（RunFinished/RunError/RunInterrupted）即关流并清理注册表。
@@ -4985,25 +5162,25 @@ fn async_stream_sse(
     })
 }
 
-/// wire::dto::RunMessage（扁平 role+text）→ llm_core::ChatMessage（role+blocks）。
-/// wire 契约只声明 "user" | "assistant"；system/tool 为防御性保留，
-/// 未知 role 一律按 user 兜底（不丢消息）。
-fn to_chat_messages(messages: Vec<wire::dto::RunMessage>) -> Vec<llm_core::ChatMessage> {
-    messages
-        .into_iter()
-        .map(|m| {
-            let role = match m.role.as_str() {
-                "assistant" => llm_core::ChatRole::Assistant,
-                "system" => llm_core::ChatRole::System,
-                "tool" => llm_core::ChatRole::Tool,
-                _ => llm_core::ChatRole::User,
-            };
-            llm_core::ChatMessage {
-                role,
-                blocks: vec![llm_core::ContentBlock::Text { text: m.text }],
-            }
-        })
-        .collect()
+/// wire RunRequest.attachments（UploadAck.id 列表）→ 契约 B 的 AttachmentInput：
+/// 按 attachments 行取 mime、经 artifact 服务读回字节。
+async fn load_attachments(state: &AppState, p: &authn::AuthPrincipal, ids: Vec<String>)
+    -> util::AppResult<Vec<attachments::AttachmentInput>> {
+    let Some(artifacts) = state.artifacts.clone() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Ok(attachment_id) = Uuid::parse_str(&id) else { continue };
+        let (bytes, mime) = artifacts.read(p.tenant_id, p.user_id, p.is_admin, attachment_id).await?;
+        out.push(attachments::AttachmentInput {
+            id: attachment_id,
+            filename: String::new(), // attachments 表无 filename 列，V1 置空（登记 deviations）
+            mime_type: mime,
+            bytes,
+        });
+    }
+    Ok(out)
 }
 
 pub async fn steer(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<Uuid>, axum::Json(body): axum::Json<wire::dto::SteerRequest>) -> Response {
@@ -5013,11 +5190,11 @@ pub async fn steer(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<
     let Some(agent) = available_agent(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    // phase3 定稿：steer 按 session_id 寻址；wire::dto::SteerRequest 载荷字段为 content；
-    // SteerItem 为单字段 struct{content}（无枚举变体）
-    match agent.steer(id, agent_core::SteerItem { content: body.content }).await {
-        Ok(()) => ok_json(serde_json::json!({})),
-        Err(e) => error_response(e, &new_trace_id()),
+    // 契约 A：steer(tenant_id, owner_user_id, session_id, text) -> AppResult<String>（返回 steer_id）；
+    // wire::dto::SteerRequest 载荷字段为 content
+    match agent.steer(p.tenant_id, p.user_id, id, body.content).await {
+        Ok(steer_id) => ok_json(serde_json::json!({ "steerId": steer_id })),
+        Err(e) => run_not_active_or_error(e, &new_trace_id()),
     }
 }
 
@@ -5028,24 +5205,47 @@ pub async fn cancel(State(state): State<AppState>, Auth(p): Auth, Path(id): Path
     let Some(agent) = available_agent(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    // phase3 定稿：cancel 按 session_id 寻址；无活跃 run 时内核返回 NotFound
-    match agent.cancel(id).await {
-        Ok(()) => ok_json(serde_json::json!({})),
-        Err(e) => error_response(e, &new_trace_id()),
+    // 契约 A：cancel 返回 bool（false = 无活跃 run）
+    match agent.cancel(p.tenant_id, p.user_id, id).await {
+        Ok(fired) => ok_json(serde_json::json!({ "canceled": fired })),
+        Err(e) => run_not_active_or_error(e, &new_trace_id()),
     }
 }
 
-/// 审批反向 REST：回填 approval 等待表（Task 9 的 ApprovalGateImpl）。
+/// 无活跃 run（契约 A 错误语义 4101）→ HTTP 200 + code 4101 幂等回执，其余经 error_response。
+fn run_not_active_or_error(e: util::AppError, trace_id: &str) -> Response {
+    let env = util::ErrorEnvelope::from(&e);
+    if env.code == util::ErrorCode::RUN_NOT_ACTIVE {
+        return ok_json(util::ErrorEnvelope { code: util::ErrorCode::RUN_NOT_ACTIVE, message: env.message, detail: None, trace_id: trace_id.to_string() });
+    }
+    error_response(e, trace_id)
+}
+
+/// 审批反向 REST：回填审批等待项（契约 A 唯一入口 AgentService::approve，内部委托
+/// Task 9 的 tools::ApprovalStore::decide——选此入口理由：approve 可同时触达 run 生命周期
+/// 簿记与等待表，且不必让 http-api 直依 approval 域的裁决细节）。
 /// 等待项已消失（run 已结束）→ HTTP 200 + code 4101 幂等丢弃回执（§4.1 竞态处理）。
 pub async fn approve(State(state): State<AppState>, Auth(p): Auth, Path(run_id): Path<Uuid>, axum::Json(body): axum::Json<wire::dto::ApprovalDecision>) -> Response {
-    let _ = (p, run_id); // 路径 run_id 仅语义占位：回填键是 approval_id（全局唯一）
-    let Ok(approval_id) = uuid::Uuid::parse_str(&body.approval_id) else {
+    let _ = run_id; // 路径 run_id 仅语义占位：回填键是 approval_id（= ApprovalRequest.request_id，全局唯一）
+    let Ok(request_id) = uuid::Uuid::parse_str(&body.approval_id) else {
         return error_response(util::AppError::Invalid("approvalId 非法".into()), &new_trace_id());
     };
-    let Some(gate) = state.approval.clone() else {
-        return error_response(util::AppError::Invalid("本节点未装配审批门".into()), &new_trace_id());
+    // 无 agent 能力即无活跃 run（幂等语义优先于能力报错）：同样落 4101 回执
+    let Some(agent) = available_agent(&state) else {
+        return ok_json(util::ErrorEnvelope {
+            code: util::ErrorCode::RUN_NOT_ACTIVE,
+            message: "run 已结束，审批已幂等丢弃".into(),
+            detail: None,
+            trace_id: new_trace_id(),
+        });
     };
-    match gate.resolve(&approval_id, body.approved).await {
+    // wire ApprovalDecision{approval_id, approved, note} → tools::ApprovalDecision 映射
+    let decision = if body.approved {
+        tools::ApprovalDecision::Approve
+    } else {
+        tools::ApprovalDecision::Deny { reason: body.note.clone().unwrap_or_else(|| "用户拒绝".into()) }
+    };
+    match agent.approve(p.tenant_id, request_id, decision).await {
         Ok(true) => ok_json(serde_json::json!({})),
         Ok(false) => ok_json(util::ErrorEnvelope {
             code: util::ErrorCode::RUN_NOT_ACTIVE,
@@ -5057,16 +5257,17 @@ pub async fn approve(State(state): State<AppState>, Auth(p): Auth, Path(run_id):
     }
 }
 
-/// ask 回填：文本答案走 approval 等待表的 answer 通道（不走 Decision）。
+/// ask 回填：文本答案走 approval 等待表的 answer 通道（契约 A/C 均无 ask 文本入口，
+/// 直调 approval 域的 submit_ask_answer——不走 Decision 通道）。
 pub async fn ask_answer(State(state): State<AppState>, Auth(p): Auth, axum::Json(body): axum::Json<wire::dto::AskAnswerRequest>) -> Response {
     let _ = p;
     let Ok(approval_id) = uuid::Uuid::parse_str(&body.approval_id) else {
         return error_response(util::AppError::Invalid("approvalId 非法".into()), &new_trace_id());
     };
     let Some(gate) = state.approval.clone() else {
-        return error_response(util::AppError::Invalid("本节点未装配审批门".into()), &new_trace_id());
+        return error_response(util::AppError::Invalid("本节点未装配审批域".into()), &new_trace_id());
     };
-    match gate.submit_ask_answer(&approval_id, body.answer).await {
+    match gate.submit_ask_answer(approval_id, body.answer).await {
         Ok(true) => ok_json(serde_json::json!({})),
         Ok(false) => ok_json(util::ErrorEnvelope {
             code: util::ErrorCode::RUN_NOT_ACTIVE,
@@ -5079,7 +5280,7 @@ pub async fn ask_answer(State(state): State<AppState>, Auth(p): Auth, axum::Json
 }
 ```
 
-（实现注意三处：① SSE 响应头的 `cache-control: no-cache` 写法已并入上面 handler 主体（`Sse::new(...).into_response()` 后手动插头，`axum_response_with_no_cache()` 不是真实 API，不得使用）；② `async_stream` crate 未在依赖中——上面已直接采用 `tokio_stream::wrappers::ReceiverStream` + `futures::StreamExt::map` 的最终形态（需补 `tokio-stream.workspace = true` 到根依赖与 http-api——Task 1 根增补里已预留，若未加则本任务补一行根声明），事件名从 serde tag="type" 取值而非 `event_name()` 方法（定稿 SseEvent 无此方法）；③ `ensure_access` 需改 `pub(crate)`（run/steer/cancel 复用），sessions.rs 中签名改为 `pub(crate) async fn ensure_access(...)`。另外：`state.approval` 字段（`pub approval: Option<Arc<approval::ApprovalGateImpl>>`）由本任务在 `crates/http-api/src/state.rs` 的 Inner 增补，`Cargo.toml` 加 `approval.workspace = true`；`minimal_state` 的 Inner 字面量同步补 `approval: Some(Arc::new(approval::ApprovalGateImpl::new(db.clone(), tenant)))`。）
+（实现注意四处：① SSE 响应头的 `cache-control: no-cache` 写法已并入上面 handler 主体（`Sse::new(...).into_response()` 后手动插头，`axum_response_with_no_cache()` 不是真实 API，不得使用）；② `async_stream` crate 未在依赖中——上面已直接采用 `tokio_stream::wrappers::ReceiverStream` + `futures::StreamExt::map` 的最终形态（需补 `tokio-stream.workspace = true` 到根依赖与 http-api——Task 1 根增补里已预留，若未加则本任务补一行根声明），事件名从 serde tag="type" 取值而非 `event_name()` 方法（定稿 SseEvent 无此方法）；③ `ensure_access` 需改 `pub(crate)`（run/steer/cancel 复用），sessions.rs 中签名改为 `pub(crate) async fn ensure_access(...)`；④ run 事件下发经 `BusSink`（impl 契约 A 的 `agent::EventSink`，内部 `bus.publish_session_event`），`AgentService::new` 为同步构造（契约 A，无 `.await`）。另外：`state.approval` 字段（`pub approval: Option<Arc<approval::ApprovalGateImpl>>`）由本任务在 `crates/http-api/src/state.rs` 的 Inner 增补，`Cargo.toml` 加 `approval.workspace = true`；`minimal_state` 的 Inner 字面量同步补 `approval: Some(Arc::new(approval::ApprovalGateImpl::new(db.clone(), tenant)))`。）
 
 `crates/http-api/src/middleware/audit_mw.rs`：
 ```rust
@@ -5262,92 +5463,89 @@ pub fn build_router(state: AppState) -> Router {
 
 `crates/http-api/src/test_support.rs` 追加 mock 注入：
 ```rust
-/// 测试注入口：注入 mock AgentService（内置 echo provider：两条 TextDelta + Usage + Done）。
-/// phase3 定稿构造：AgentService::new(AgentDeps{providers, resolver, tools, governor,
-/// transcript, lease, max_iterations, context_window})——new 为 async fn，需 .await；
-/// approval 不进 AgentDeps（phase3 定稿无该字段，审批经 ToolCtx.approval 的扩展位注入，
-/// 参数保留以兼容调用点与后续接线）。
-pub async fn mock_agent_echo(db: db_core::Database, storage: storage::ObjectStorage,
-    _approval: std::sync::Arc<approval::ApprovalGateImpl>) -> std::sync::Arc<agent_core::AgentService> {
-    // MockProvider：脚本回放（phase3 定稿 MockProvider::new(Vec<Vec<LlmStreamEvent>>))；
-    // 脚本“你好”→”，世界“→Usage→Done（Done 是唯一正常终止标志）
-    let provider = std::sync::Arc::new(llm_core::MockProvider::new(vec![vec![
-        llm_core::LlmStreamEvent::TextDelta("你好".into()),
-        llm_core::LlmStreamEvent::TextDelta("，世界".into()),
-        llm_core::LlmStreamEvent::Usage { input: 1, output: 2 },
-        llm_core::LlmStreamEvent::Done { finish_reason: llm_core::FinishReason::Stop },
-    ]]));
-    let resolver = llm_core::ModelResolver::new(std::sync::Arc::new(mock_model_source()));
-    let transcript = std::sync::Arc::new(transcript::TranscriptStore::new(db, storage));
-    std::sync::Arc::new(agent_core::AgentService::new(agent_core::AgentDeps {
-        providers: std::sync::Arc::new(FixedRegistry { provider }),
-        resolver,
-        tools: std::sync::Arc::new(tools::ToolRouter::new()),
-        governor: context::WindowGovernor::new(), // phase3 定稿具体类型（软硬闸 95%），无 Governor trait
-        transcript,                               // phase3 定稿 Arc<TranscriptStore>
-        lease: std::sync::Arc::new(NoopLease),    // phase3 定稿 Arc<dyn SessionLease>（非 Option），测试恒成功
-        max_iterations: 8,
-        context_window: 100_000,
-    }).await)
+/// 测试注入口：注入 mock AgentService（MockLlm 脚本回放：单轮文本响应 + usage）。
+/// 契约 A：AgentService::new(AgentDeps) 为同步构造（无 .await）；approvals 字段接
+/// Task 9 的 ApprovalGateImpl（None = 无审批模式）。
+pub fn mock_agent_echo(db: db_core::Database, storage: storage::ObjectStorage,
+    approval: Option<std::sync::Arc<approval::ApprovalGateImpl>>) -> std::sync::Arc<agent::AgentService> {
+    // llm::test_support::MockLlm（feature test-support，契约 E 测试面）：脚本回放
+    // LlmResponse + 录制 LlmRequest。装入路径为 ProviderFactory 的 test-support 覆盖点
+    // （计划 3 Task 10"MockLlm 装入 factory"机制）——ModelSource 解析出的模型由此命中
+    // mock，端到端用例不触网。
+    let mut resp = adk_core::LlmResponse::new(adk_core::Content::new("mock-model").with_text("你好，世界"));
+    resp.usage_metadata = Some(adk_core::UsageMetadata {
+        prompt_token_count: 1,
+        candidates_token_count: 2,
+        total_token_count: 3,
+        ..Default::default()
+    });
+    llm::test_support::install_default(std::sync::Arc::new(
+        llm::test_support::MockLlm::new("mock", vec![vec![resp]]),
+    ));
+    let leases = std::sync::Arc::new(agent::StoreSessionLease::new(std::sync::Arc::new(
+        lease::LeaseStore::new(db.clone()),
+    ))); // 契约 D 默认实现（SQLite 测试库直用，不另写 NoopLease）
+    let transcript = std::sync::Arc::new(transcript::TranscriptStore::new(db.clone(), storage));
+    let sessions = std::sync::Arc::new(session_store::DbSessionService::new(db.clone(), transcript.clone()));
+    std::sync::Arc::new(agent::AgentService::new(agent::AgentDeps {
+        db,
+        transcript,
+        sessions,
+        resolver: std::sync::Arc::new(llm::ModelResolver::new(std::sync::Arc::new(MockModelSource))),
+        tools: std::sync::Arc::new(tools::ToolRegistry::new()),
+        attachments: std::sync::Arc::new(attachments::AttachmentNormalizer::new(attachments::NormalizeConfig::default())),
+        governor: std::sync::Arc::new(tools::OutputGovernor::new(64 * 1024, util_redact::Redactor::new())),
+        approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
+        leases,
+        approval_timeout: std::time::Duration::from_secs(30),
+    }))
 }
 
-/// mock 模型源：恒解析到 MockProvider 的假模型（phase3 ModelSource 定稿三方法：
-/// session_model/global_default/binding——无 resolve 方法）。
+/// mock 模型源：恒解析到 mock 假模型（契约 E 三方法；ProviderFactory 的 test-support
+/// 覆盖点优先返回已注册 MockLlm，binding 只需给出协议合法的 ResolvedModel）。
 struct MockModelSource;
 #[async_trait::async_trait]
-impl llm_core::ModelSource for MockModelSource {
-    async fn session_model(&self, _session_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>> { Ok(None) }
-    async fn global_default(&self) -> util::AppResult<Option<uuid::Uuid>> { Ok(Some(uuid::Uuid::nil())) }
-    async fn binding(&self, _model_id: uuid::Uuid) -> util::AppResult<llm_core::ResolvedModel> {
-        Ok(llm_core::ResolvedModel {                       // phase3 定稿 6 字段（含 context_window）
+impl llm::ModelSource for MockModelSource {
+    async fn session_model(&self, _tenant_id: uuid::Uuid, _session_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>> { Ok(None) }
+    async fn global_default(&self, _tenant_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>> { Ok(Some(uuid::Uuid::nil())) }
+    async fn binding(&self, _tenant_id: uuid::Uuid, _model_id: uuid::Uuid) -> util::AppResult<llm::ResolvedModel> {
+        Ok(llm::ResolvedModel {                        // 契约 E 九字段
             model_id: uuid::Uuid::nil(),
             model_key: "mock-model".into(),
-            protocol: llm_core::ProviderProtocol::OpenAiCompatible,
+            protocol: llm::ProviderProtocol::OpenAiCompatible,
             base_url: "http://127.0.0.1:9".into(),
             api_key: String::new(),
             context_window: 100_000,
+            thinking: false,
+            vision: false,
+            max_output: 4096,
         })
     }
 }
 
-fn mock_model_source() -> MockModelSource { MockModelSource }
-
-/// ProviderRegistry 最小实现：恒返回同一 mock provider（phase3 定稿
-/// agent_core::types::ProviderRegistry 同步 trait，装配/测试层自行实现）。
-struct FixedRegistry { provider: std::sync::Arc<llm_core::MockProvider> }
-impl agent_core::types::ProviderRegistry for FixedRegistry {
-    fn pick(&self, _resolved: &llm_core::ResolvedModel)
-        -> util::AppResult<std::sync::Arc<dyn llm_core::ChatProvider>> {
-        Ok(self.provider.clone())
-    }
-}
-
-/// 测试租约：恒成功获取（phase3 定稿 SessionLease 为窄 trait，无 Option 形态）。
-struct NoopLease;
-#[async_trait::async_trait]
-impl agent_core::SessionLease for NoopLease {
-    async fn acquire(&self, _session_id: uuid::Uuid, _ttl_secs: u64)
-        -> util::AppResult<agent_core::FencingLeaseGuard> {
-        Ok(agent_core::FencingLeaseGuard::released())
-    }
-}
-
 impl crate::state::AppState {
-    pub fn inject_mock_agent(&mut self, agent: std::sync::Arc<agent_core::AgentService>) {
-        #[cfg(feature = "agent")]
+    pub fn inject_mock_agent(&mut self, agent: std::sync::Arc<agent::AgentService>) {
         if let Some(inner) = std::sync::Arc::get_mut(&mut self.inner) {
             inner.agent = Some(agent);
+        }
+    }
+
+    /// ask-answer 文本回填链路的端到端用例注入审批域（须在 build_router 前，与
+    /// inject_mock_agent 同受 Arc::get_mut 时序约束；approve 链路走 agent.approve 无需注入）。
+    pub fn inject_approval(&mut self, gate: std::sync::Arc<approval::ApprovalGateImpl>) {
+        if let Some(inner) = std::sync::Arc::get_mut(&mut self.inner) {
+            inner.approval = Some(gate);
         }
     }
 }
 ```
 
-（`mock_agent_echo` 需要拿到 db/storage/approval——`minimal_state` 已持有三者：测试调用点写 `st.inject_mock_agent(http_api::test_support::mock_agent_echo(st.db.clone(), st.test_storage.clone(), st.approval.clone().unwrap_or_else(|| panic!("审批门未装配"))).await)`——函数为 async fn（AgentService::new 定稿即 async）；为省去调用点取 storage 的繁琐，`minimal_state` 把构造好的 `ObjectStorage` 以 `storage.clone()` 传给 TranscriptStore 后不再持有——最终实现给 `Inner` 增设 `#[cfg(feature = "test-support")] pub test_storage: storage::ObjectStorage` 字段（test_support 门控），调用点从 `st.test_storage.clone()` 取。`MockProvider::new(Vec<Vec<LlmStreamEvent>>)`、`agent_core::types::ProviderRegistry`、`context::WindowGovernor` 均为 phase3 定稿导出，签名以上方代码为准。`run_sse_end_to_end_with_mock_provider` 测试相应更新为该带参 + `.await` 调用。db 的 Clone 依赖同 Task 8 说明；`crates/http-api/Cargo.toml` 的 `[dependencies]` 需补 `context.workspace = true`（test_support 的 WindowGovernor 用）与 `async-trait.workspace = true`（MockModelSource/NoopLease 的 trait impl 用）。）
+（`mock_agent_echo` 需要拿到 db/storage/approval——`minimal_state` 已持有三者：测试调用点写 `st.inject_mock_agent(http_api::test_support::mock_agent_echo(st.db.clone(), st.test_storage.clone(), st.approval.clone()))`——`AgentService::new` 契约 A 定稿为同步构造，函数不再是 async fn；为省去调用点取 storage 的繁琐，`minimal_state` 把构造好的 `ObjectStorage` 以 `storage.clone()` 传给 TranscriptStore 后不再持有——最终实现给 `Inner` 增设 `#[cfg(feature = "test-support")] pub test_storage: storage::ObjectStorage` 字段（test_support 门控），调用点从 `st.test_storage.clone()` 取。`llm::test_support::install_default` 为计划 3 Task 10"MockLlm 装入 factory"机制的落点（test-support feature 下 ProviderFactory 优先返回注册的 mock，确切函数名以计划 3 落地为准，按 deviations 最小 diff 对齐）；`llm::ResolvedModel` 九字段、`agent::AgentDeps` 十字段、`tools::OutputGovernor::new(max_chars, Redactor)`、`agent::StoreSessionLease::new(Arc<LeaseStore>)` 均为计划 3 契约清单 A/B/D/E 定稿形态。`run_sse_end_to_end_with_mock_llm` 测试相应更新为该带参同步调用。db 的 Clone 依赖同 Task 8 说明；`crates/http-api/Cargo.toml` 的 `[dependencies]` 需补 `agent/llm/session-store/attachments/util-redact/adk-core/lease/async-trait/approval.workspace = true`（AgentDeps 装配、MockModelSource trait impl 与 EventSink impl、ask-answer 回填用），llm 以 `features = ["test-support"]` 引用；features 段无 `agent` 行（agent/auth 恒开，设计 §1.3）。）
 
 - [ ] **Step 4: 运行确认通过**
 
 Run: `cargo test -p http-api`
-Expected: Task 7 的 6 个 + 本任务 8 个测试全部 PASS（端到端 SSE 用例验证 run_started/text_delta/run_finished、no-cache 头、回放游标非空、审批 4101 回执、上传 sniff、审计落库、无活跃 run 的 steer/cancel 404、pairing 取码/登录/一次性）
+Expected: Task 7 的 6 个 + 本任务 8 个测试全部 PASS（端到端 SSE 用例验证 run_started/text_delta/run_finished、no-cache 头、回放游标非空、审批 4101 回执、上传 sniff、审计落库、无活跃 run 的 steer/cancel 落 4101 幂等回执、pairing 取码/登录/一次性）
 
 - [ ] **Step 5: fmt/clippy 三绿后 Commit**
 
@@ -5371,9 +5569,9 @@ git add -A && git commit -m "feat(http-api): 认证/会话/run SSE(bus 回流)/s
 - Test: `crates/http-api/tests/http_admin_test.rs`
 
 **Interfaces:**
-- Consumes: Task 7-11 全部；llm_core provider 链与 probe；McpAdminService；AuditRecorderImpl::query；GrantsBook
+- Consumes: Task 7-11 全部；llm::{ResolvedModel, ProviderProtocol}（契约 E，probe 构造校验）与本任务本地模型列表探测；mcp_admin::McpAdminService；AuditRecorderImpl::query；GrantsBook
 - Produces（端点行为契约，全部 Bearer + 权限码门控）:
-  - `GET/POST/PATCH/DELETE /api/providers`、`/api/models`；`POST /api/providers/{id}/probe`（egress 守卫 + llm_core::probe_provider）
+  - `GET/POST/PATCH/DELETE /api/providers`、`/api/models`；`POST /api/providers/{id}/probe`（egress 守卫 + 本地 `probe_provider_models` 拉模型列表——契约 E 无 provider 探测原语，探测实现落 http-api 本地，见下方代码）
   - `GET/POST/PATCH/DELETE /api/mcp-servers`（mcp feature）、`POST /api/mcp-servers/{id}/probe`
   - `GET/POST/DELETE /api/shell-rules`、`/api/approval-rules`（prefix_digest 唯一索引口径）
   - `GET /api/audit-logs`（audit feature，audit:read）
@@ -5666,7 +5864,8 @@ pub async fn delete_provider(State(state): State<AppState>, Auth(p): Auth, Path(
     }
 }
 
-/// probe：egress 守卫（私网/DNS rebinding 拦截）→ llm_core::probe_provider 拉模型列表。
+/// probe：egress 守卫（私网/DNS rebinding 拦截）→ 本地 probe_provider_models 拉模型列表。
+/// 契约 E 无 provider 探测原语，探测落本任务（reqwest 直连 /models，管理面专用路径）。
 pub async fn probe_provider(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<Uuid>) -> Response {
     if let Some(resp) = require(&state, &p, authz::perms::PROVIDER_MANAGE).await {
         return resp;
@@ -5686,10 +5885,38 @@ pub async fn probe_provider(State(state): State<AppState>, Auth(p): Auth, Path(i
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
     let api_key = open_key(&state, &p.tenant_id, m.id, m.api_key_enc).unwrap_or_default();
-    match llm_core::probe_provider(m.protocol, &base_url, &api_key).await {
+    let protocol = llm::ProviderProtocol::from_i16(m.protocol).ok()
+        .unwrap_or(llm::ProviderProtocol::OpenAiCompatible);
+    match probe_provider_models(protocol, &base_url, &api_key).await {
         Ok(models) => ok_json(serde_json::json!({ "reachable": true, "models": models })),
         Err(e) => ok_json(serde_json::json!({ "reachable": false, "error": util::ErrorEnvelope::from(e).message })),
     }
+}
+
+/// provider 探测（本地实现，契约 E 不含此原语）：GET {base_url}/models
+/// （openai-compatible）或 {base_url}/v1/models（anthropic），Bearer 鉴权，取 data[].id。
+/// 仅管理面探测调用；超时 10s；错误细节经 ErrorEnvelope.message 回显（不含密钥）。
+async fn probe_provider_models(protocol: llm::ProviderProtocol, base_url: &str, api_key: &str)
+    -> util::AppResult<Vec<String>> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build().map_err(|e| util::AppError::Internal(format!("http client 构造失败：{e}")))?;
+    let url = match protocol {
+        llm::ProviderProtocol::OpenAiCompatible => format!("{base_url}/models"),
+        llm::ProviderProtocol::Anthropic => format!("{base_url}/v1/models"),
+    };
+    let resp = client.get(&url)
+        .bearer_auth(api_key)
+        .send().await
+        .map_err(|e| util::AppError::Upstream(format!("provider 不可达：{e}")))?;
+    if !resp.status().is_success() {
+        return Err(util::AppError::Upstream(format!("provider 返回 {}", resp.status())));
+    }
+    let v: serde_json::Value = resp.json().await
+        .map_err(|e| util::AppError::Upstream(format!("模型列表解析失败：{e}")))?;
+    Ok(v["data"].as_array().map(|a| {
+        a.iter().filter_map(|m| m["id"].as_str().map(|s| s.to_string())).collect::<Vec<_>>()
+    }).unwrap_or_default())
 }
 
 fn open_key(state: &AppState, tenant: &Uuid, id: Uuid, enc: Option<Vec<u8>>) -> Option<String> {
@@ -5803,7 +6030,7 @@ use crate::error_map::{error_response, new_trace_id};
 use crate::routes::require_perm;
 use crate::state::{Auth, AppState};
 
-fn svc(state: &AppState) -> Option<std::sync::Arc<mcp::McpAdminService>> {
+fn svc(state: &AppState) -> Option<std::sync::Arc<mcp_admin::McpAdminService>> {
     #[cfg(feature = "mcp")]
     { state.mcp.clone() }
     #[cfg(not(feature = "mcp"))]
@@ -5844,7 +6071,7 @@ pub async fn create(State(state): State<AppState>, Auth(p): Auth, axum::Json(bod
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    let input = mcp::McpServerInput {
+    let input = mcp_admin::McpServerInput {
         slug: body.slug, transport: body.transport, command: body.command, args: body.args,
         env: body.env, base_url: body.base_url, headers: body.headers,
         enabled: body.enabled.unwrap_or(true),
@@ -5876,7 +6103,7 @@ pub async fn patch(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    let patch = mcp::McpServerPatch {
+    let patch = mcp_admin::McpServerPatch {
         command: body.command, args: body.args, env: body.env,
         base_url: body.base_url, headers: body.headers, enabled: body.enabled,
     };
@@ -5918,7 +6145,7 @@ pub async fn probe(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<
 }
 ```
 
-（`get_config_by_id_for_guard` 是 McpAdminService 需补的便捷方法——在 Task 5 的 `crates/mcp/src/lib.rs` 追加：
+（`get_config_by_id_for_guard` 是 McpAdminService 需补的便捷方法——在 Task 5 的 `crates/mcp-admin/src/lib.rs` 追加：
 
 ```rust
 /// 按 id 取解密配置（probe 前的 egress 守卫用）。
@@ -5931,7 +6158,7 @@ pub async fn get_config_by_id_for_guard(&self, tenant_id: Uuid, id: Uuid) -> App
 }
 ```
 
-`probe` 响应序列化依赖 `wire::dto::ProbeResult`（phase3 定稿导出类型）；providers.rs 中 `llm_core::probe_provider` 的探测入口名称若与计划 3 定稿有出入，按 deviations 以最小 diff 对齐调用点。）
+`probe` 响应序列化依赖 `wire::dto::ProbeResult`（wire 定稿导出类型，字段 ok/message/models——mcp 域把 `mcp::McpProbe{reachable,tools,error}` 折叠进去：ok=reachable、message=error、models=tools）；providers.rs 的探测为本任务本地 `probe_provider_models`（契约 E 无 provider 探测原语，reqwest 直连 /models——探测入口不再依赖内核，按 deviations 登记本地实现口径）。）
 
 `crates/http-api/src/routes/rules.rs`：
 ```rust
@@ -6589,7 +6816,7 @@ workspace = true
 [features]
 default = ["mcp", "attachments", "audit", "approval", "sandbox"]
 # agent/auth 恒开（设计 §1.3：对话核心与认证基座不可关）——无开关即恒编译
-mcp = ["dep:mcp-crate"]
+mcp = ["dep:mcp-admin"]
 attachments = ["dep:artifact"]
 audit = ["dep:audit-crate"]
 oidc = ["authn/oidc"]
@@ -6619,18 +6846,20 @@ authn.workspace = true
 authz.workspace = true
 session.workspace = true
 transcript.workspace = true
-agent-core.workspace = true
-llm-core.workspace = true
-llm-openai.workspace = true
-llm-anthropic.workspace = true
-context.workspace = true
-async-trait.workspace = true
-mcp-client.workspace = true
+agent.workspace = true              # 契约 A/B（AgentService/AgentDeps/StoreSessionLease）
+llm.workspace = true                # 契约 E（DbModelSource/ModelResolver）
+session-store.workspace = true      # 契约 G（DbSessionService——AgentDeps.sessions）
+tools.workspace = true              # ToolRegistry/OutputGovernor/ApprovalStore（契约 C/F）
+attachments.workspace = true        # AttachmentNormalizer（AgentDeps）
+mcp.workspace = true                # L2 mcp 装配（build_toolset/load 挂载，契约 F）
+adk-core.workspace = true           # Arc<dyn Toolset> 具名
+util-redact.workspace = true        # OutputGovernor::new(max_chars, Redactor)
+lease.workspace = true              # StoreSessionLease 底层（契约 D）
+async-trait.workspace = true        # 本地 Toolset 聚合器 trait impl
+mcp-admin = { workspace = true, optional = true }
 http-api.workspace = true
-tools.workspace = true
 approval-crate = { workspace = true, package = "approval", optional = true }
 sandbox = { workspace = true, optional = true }
-mcp-crate = { workspace = true, package = "mcp", optional = true }
 artifact = { workspace = true, optional = true }
 audit-crate = { workspace = true, package = "audit", optional = true }
 kv-redis = { workspace = true, optional = true }
@@ -6645,7 +6874,7 @@ futures.workspace = true
 tracing.workspace = true
 ```
 
-（根 Cargo.toml 的 `[workspace.dependencies]` 需确保 `lease`、`kv-redis` 已由计划 2 声明；`mcp-crate` 别名写法在 workspace.dependencies 中直接用包名 `mcp`，本处 `package = "mcp"` 映射。若计划 2 未产出 kv-redis，本任务 `cluster` feature 的 kv 装配分支改为返回明确错误并登记 deviations。）
+（根 Cargo.toml 的 `[workspace.dependencies]` 需确保 `lease`、`kv-redis` 已由计划 2 声明；`mcp-admin` 为 L3 MCP 管理域（Task 5），内核层 `mcp` 是 L2 装配 crate（计划 3 契约 F）——二者并存、各归各层。若计划 2 未产出 kv-redis，本任务 `cluster` feature 的 kv 装配分支改为返回明确错误并登记 deviations。）
 
 `crates/server-core/src/lib.rs`：
 ```rust
@@ -6734,32 +6963,49 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
     let approval_gate = Some(Arc::new(approval::ApprovalGateImpl::new(db.clone(), default_tenant)));
     #[cfg(not(feature = "approval"))]
     let approval_gate = None;
-    // agent 能力（恒开）：完整 AgentDeps（phase3 定稿 8 字段：providers/resolver/tools/
-    // governor/transcript/lease/max_iterations/context_window——无 approval 字段，审批经
-    // ToolCtx.approval 的扩展位注入，接线时登记 deviations；approval_gate 仍构造供
-    // http-api 的 approve/ask-answer 端点回填等待表）。
-    let model_source: Arc<dyn llm_core::ModelSource> = Arc::new(DbModelSource::new(db.clone(), key.clone()));
-    let resolver = llm_core::ModelResolver::new(model_source);
-    let mut tool_router = tools::ToolRouter::new();
-    register_builtin_tools(&mut tool_router, storage.clone()); // shell/文件等内置工具，经沙箱调度（Task 10）
-    let agent = Arc::new(agent_core::AgentService::new(agent_core::AgentDeps {
-        providers: Arc::new(RoutingRegistry), // 按 ResolvedModel.protocol 路由（下方本地组件，phase3 定稿 ProviderRegistry trait）
-        resolver,
-        tools: Arc::new(tool_router),
-        governor: context::WindowGovernor::new(), // phase3 定稿具体类型（软硬闸 95%），无 Governor trait/UnlimitedGovernor
-        transcript: Arc::new(transcript.clone()), // phase3 定稿 Arc<TranscriptStore>（SessionService 侧按值 clone 不受影响）
-        lease: Arc::new(StoreLease::new(lease::LeaseStore::new(db.clone()))), // LeaseStore→SessionLease 适配（下方本地组件）
-        max_iterations: 64,
-        context_window: 128_000, // 默认窗口；动态取 ResolvedModel.context_window 由内核增强接线
-    }).await); // AgentService::new 定稿为 async fn
+    // agent 能力（恒开）：完整 AgentDeps（契约 B 十字段）；approval_gate 经 approvals 字段
+    // 注入（契约 C 窄 trait），Arc 原型保留供 http-api 的 ask-answer 端点回填文本通道。
+    let model_source: Arc<dyn llm::ModelSource> = Arc::new(llm::DbModelSource::new(db.clone(), key.clone())); // 契约 E 默认实现（DB 三级解析）
+    let resolver = Arc::new(llm::ModelResolver::new(model_source)); // provider 构造内聚内核（llm::ProviderFactory）
+    // 工具聚合：builtin 注册表 + mcp toolsets（下方本地聚合器 CombinedToolset）
+    let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
+    let mut registry = tools::ToolRegistry::new();
+    register_builtin_tools(&mut registry, storage.clone()); // shell/文件等内置工具，执行层经沙箱调度（Task 10）
+    members.push(Arc::new(registry));
     // 可选能力域
     #[cfg(feature = "mcp")]
-    let mcp_svc = {
-        let pool = Arc::new(mcp_client::McpClientPool::new());
-        Some(Arc::new(mcp::McpAdminService::new(db.clone(), Some(pool), bus.clone(), key.clone())))
-    };
+    let mcp_svc = Some(Arc::new(mcp_admin::McpAdminService::new(
+        db.clone(),
+        Some(Arc::new(mcp_admin::KernelMcpRuntime)), // probe 经内核 mcp::build_toolset + mcp::probe
+        bus.clone(),
+        key.clone(),
+    )));
+    // MCP 运行时挂载（mcp feature）：enabled 行 → 内核 build_toolset（命名 mcp__{slug}__{tool}）
+    // → 并入聚合；失败行忽略 + 告警（§1.3 连带行为矩阵：存量配置行不报错）。
+    #[cfg(feature = "mcp")]
+    if let Some(m) = mcp_svc.as_ref() {
+        for cfg_m in m.load_enabled_configs(default_tenant).await.unwrap_or_default() {
+            match mcp::build_toolset(&cfg_m).await {
+                Ok(ts) => members.push(ts),
+                Err(e) => tracing::warn!(slug = %cfg_m.slug, error = %util::ErrorEnvelope::from(e), "mcp toolset 挂载失败，已忽略"),
+            }
+        }
+    }
+    let tools_set: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
     #[cfg(feature = "attachments")]
     let artifacts = Some(Arc::new(artifact::ArtifactService::new(storage.clone(), db.clone())));
+    let agent = Arc::new(agent::AgentService::new(agent::AgentDeps {
+        db: db.clone(),
+        transcript: Arc::new(transcript.clone()),
+        sessions: Arc::new(session_store::DbSessionService::new(db.clone(), Arc::new(transcript.clone()))), // 契约 G 三库实现
+        resolver,
+        tools: tools_set,
+        attachments: Arc::new(attachments::AttachmentNormalizer::new(attachments::NormalizeConfig::default())),
+        governor: Arc::new(tools::OutputGovernor::new(64 * 1024, util_redact::Redactor::new())),
+        approvals: approval_gate.clone().map(|g| g as Arc<dyn tools::ApprovalStore>),
+        leases: Arc::new(agent::StoreSessionLease::new(Arc::new(lease::LeaseStore::new(db.clone())))), // 契约 D 默认实现
+        approval_timeout: std::time::Duration::from_secs(120),
+    })); // 契约 A：AgentService::new 为同步构造
     // ⑧ http 组装
     let mut capabilities = vec!["agent".to_string(), "auth".to_string()];
     #[cfg(feature = "mcp")]
@@ -6823,7 +7069,7 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
                 let _ = agent.cancel(sid).await;
             }
         }
-        //    （未完成 run 由 agent-core 写 run_interrupted 中断标记，重放语义完整）
+        //    （未完成 run 由 agent 写 run_interrupted 中断标记，重放语义完整）
         // 2. SSE 连接已随 http graceful 排空
         // 3. 释放租约：LeaseGuard Drop 主动让渡（§5.2 第 3 步）
         drop(_lease);
@@ -6913,83 +7159,41 @@ pub fn install_recorder(mut state: crate::AppState) -> crate::AppState {
 
 （`Arc::get_mut` 要求无其他 Arc 引用——serve 流程中 state 尚未 clone 给 router，成立；test_support 的 minimal_state 同样在 clone 前调用。若时序不满足，退化为 `Inner` 增设 `pub fn with_audit(...)` 构造器，语义不变。）
 
-② agent 装配的四个本地组件（llm_core 定稿契约无 `default_provider_chain` 之类的默认装配函数，装配全部落在 server-core）：
+② agent 装配的本地组件（DB 模型源/provider 构造/会话租约均消费计划 3 契约 E/D 的默认实现，server-core 只补聚合器与内置工具注册）：
 
 ```rust
-/// DB 模型源：llm_providers/llm_models 表读取 + api_key 现场解密（llm_core::ModelSource
-/// 定稿三方法实现：session_model/global_default/binding——resolver 的三级解析按此消费）。
-struct DbModelSource { db: db_core::Database, key: Arc<dyn util_crypto::KeyProvider> }
-impl DbModelSource { fn new(db: db_core::Database, key: Arc<dyn util_crypto::KeyProvider>) -> Self { Self { db, key } } }
-#[async_trait::async_trait]
-impl llm_core::ModelSource for DbModelSource {
-    async fn session_model(&self, session_id: uuid::Uuid) -> AppResult<Option<uuid::Uuid>> {
-        // 读 sessions 行的 model_id（已设置即会话级绑定；无返回 None 交上级解析）
-    }
-    async fn global_default(&self) -> AppResult<Option<uuid::Uuid>> {
-        // 读 llm_models 表全局默认行 id（无默认模型返回 None → resolver 报 MODEL_UNAVAILABLE）
-    }
-    async fn binding(&self, model_id: uuid::Uuid) -> AppResult<llm_core::ResolvedModel> {
-        // 查 llm_models → 关联 llm_providers 行 → envelope::open 现场解密 api_key
-        // → ResolvedModel{model_id, model_key, protocol, base_url, api_key, context_window}
-        // （6 字段全填，含 context_window——窗口治理与 ContextUsage 事件消费）；未配置返回 Invalid（引导先配 provider）
-    }
+/// 本地工具聚合器（L4 装配层薄类型）：builtin 注册表 + mcp toolsets 的 Toolset 组合视图。
+/// 只转发 tools(ctx)（成员各自消费 ctx），不复制工具实例；adk trait 签名以镜像
+/// `adk-core/src/tool.rs:654-701` 为准核对。
+struct CombinedToolset {
+    members: Vec<Arc<dyn adk_core::Toolset>>,
 }
 
-/// provider 路由：按 ResolvedModel.protocol 现场构造 ChatProvider 实现（phase3 定稿
-/// agent_core::types::ProviderRegistry 同步 trait；两实现均为同步两参构造，无阻塞）。
-/// phase3 crate 名为 llm_openai（非 llm_openai_compat）；构造签名
-/// `new(base_url: &str, api_key: &str) -> Self`。
-struct RoutingRegistry;
-impl agent_core::types::ProviderRegistry for RoutingRegistry {
-    fn pick(&self, r: &llm_core::ResolvedModel) -> AppResult<Arc<dyn llm_core::ChatProvider>> {
-        match r.protocol {
-            llm_core::ProviderProtocol::OpenAiCompatible => Ok(Arc::new(
-                llm_openai::OpenAiProvider::new(&r.base_url, &r.api_key),
-            )),
-            llm_core::ProviderProtocol::Anthropic => Ok(Arc::new(
-                llm_anthropic::AnthropicProvider::new(&r.base_url, &r.api_key),
-            )),
-        }
-    }
-}
-
-/// lease crate → agent_core::SessionLease 适配器（phase3 定稿窄 trait：
-/// `acquire(session_id, ttl_secs) -> AppResult<FencingLeaseGuard>`；phase2 LeaseStore 的
-/// `acquire(key, owner, ttl) -> AppResult<Option<LeaseGuard>>` 映射：None = 互斥冲突）。
-/// LeaseGuard 由适配器按 key 保管（FencingLeaseGuard 无载荷槽——phase3 定稿），
-/// run 结束/关停经 release 释放（§5.2 第 3 步）。
-struct StoreLease {
-    store: lease::LeaseStore,
-    guards: std::sync::Mutex<std::collections::HashMap<String, lease::LeaseGuard>>,
-}
-impl StoreLease {
-    fn new(store: lease::LeaseStore) -> Self {
-        Self { store, guards: std::sync::Mutex::new(std::collections::HashMap::new()) }
-    }
-}
 #[async_trait::async_trait]
-impl agent_core::SessionLease for StoreLease {
-    async fn acquire(&self, session_id: uuid::Uuid, ttl_secs: u64) -> AppResult<agent_core::FencingLeaseGuard> {
-        let key = format!("session:{session_id}");
-        match self.store.acquire(&key, "adk-agent", std::time::Duration::from_secs(ttl_secs)).await? {
-            Some(g) => {
-                self.guards.lock().map_err(|_| AppError::Internal("租约守卫表锁中毒".into()))?
-                    .insert(key, g);
-                Ok(agent_core::FencingLeaseGuard::released())
+impl adk_core::Toolset for CombinedToolset {
+    fn name(&self) -> &str { "combined" }
+
+    async fn tools(&self, ctx: Arc<dyn adk_core::ReadonlyContext>)
+        -> adk_core::Result<Vec<Arc<dyn adk_core::Tool>>> {
+        let mut out = Vec::new();
+        for m in &self.members {
+            if let Ok(mut t) = m.tools(ctx.clone()).await {
+                out.append(&mut t);
             }
-            None => Err(AppError::Conflict("会话租约被他人持有（SESSION_CONFLICT）".into())),
         }
+        Ok(out)
     }
 }
 
 /// 内置工具注册：shell 工具的执行层经 sandbox::SandboxExecutor 包裹（Task 10），
-/// 审批走 ToolCtx.approval（Task 9 的 ApprovalGateImpl）。
-fn register_builtin_tools(router: &mut tools::ToolRouter, storage: storage::ObjectStorage) {
-    let _ = (router, storage); // 工具清单与 phase3 内核对齐（shell/文件读写/ask），登记 deviations
+/// 审批经 tools::AdkConfirmationBridge → Task 9 的 tools::ApprovalStore 实现。
+/// 工具清单与计划 3 builtin-tools 对齐（code 五件套/shell/ask_user/env_probe），登记 deviations。
+fn register_builtin_tools(registry: &mut tools::ToolRegistry, storage: storage::ObjectStorage) {
+    let _ = (registry, storage);
 }
 ```
 
-③ `server-core` 的 `[dependencies]` 需补 `kv-memory.workspace = true`（shim 用）与 `bytes.workspace = true`（shim 的 publish 签名）；`context.workspace = true`（AgentDeps.governor 的 WindowGovernor）、`async-trait.workspace = true`（DbModelSource/StoreLease 的 trait impl）、`llm-openai.workspace = true` 与 `llm-anthropic.workspace = true`（RoutingRegistry 的两 provider 构造，phase3 crate 名即 llm_openai/llm_anthropic——无 llm_openai_compat）——以上已在上方依赖清单中列出；`tracing.workspace = true` 已列。`http_api::state::Inner` 的 `oidc` 字段仅在 http-api 的 oidc feature 下存在，server-core 的 Inner 构造相应字段同样 `#[cfg(feature = "oidc")]` 门控——已在代码中。`approval` 依赖在 server-core 与 http-api 均为非可选（等待表被端点依赖），feature 仅控能力清单。）
+③ `server-core` 的 `[dependencies]` 需补 `kv-memory.workspace = true`（shim 用）与 `bytes.workspace = true`（shim 的 publish 签名）——以上已在上方依赖清单中列出；`agent/llm/session-store/tools/attachments/mcp/adk-core/util-redact/lease/async-trait` 为 AgentDeps 装配与 CombinedToolset 的 trait impl 用（同上清单）；provider 构造、DB 模型源、会话租约均消费计划 3 契约 E/D 默认实现（`llm::DbModelSource`、`llm::ProviderFactory`、`agent::StoreSessionLease`），server-core 不自建。`tracing.workspace = true` 已列。`http_api::state::Inner` 的 `oidc` 字段仅在 http-api 的 oidc feature 下存在，server-core 的 Inner 构造相应字段同样 `#[cfg(feature = "oidc")]` 门控——已在代码中。`approval` 依赖在 server-core 与 http-api 均为非可选（等待表被端点依赖），feature 仅控能力清单。）
 
 - [ ] **Step 4: 运行确认通过**
 
@@ -7243,10 +7447,10 @@ db-core.workspace = true
 db-migration.workspace = true
 db-entities.workspace = true
 authz.workspace = true
-mcp.workspace = true
+mcp-admin.workspace = true       # L3 MCP 管理域（import/patch/enable/probe 子命令）
+mcp.workspace = true             # L2 内核装配（KernelMcpRuntime 经其触达 build_toolset/probe）
 bus.workspace = true
 kv-memory.workspace = true
-mcp-client.workspace = true
 uuid.workspace = true
 sea-orm.workspace = true
 tokio.workspace = true
@@ -7700,8 +7904,8 @@ async fn run(cli: Cli) -> AppResult<()> {
                 let id = mcp_id_by_slug(&db, tenant, &slug).await?;
                 let key = std::sync::Arc::new(util_crypto::EnvKeyProvider);
                 let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
-                let svc = mcp::McpAdminService::new(db.clone(), None, bus, key);
-                svc.patch(tenant, id, mcp::McpServerPatch {
+                let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key); // 直写模式不做运行时探测
+                svc.patch(tenant, id, mcp_admin::McpServerPatch {
                     command, args: None, env: None, base_url, headers: None, enabled: enable,
                 }).await?;
                 println!("已更新（失效广播已发出）");
@@ -7711,19 +7915,19 @@ async fn run(cli: Cli) -> AppResult<()> {
                 let id = mcp_id_by_slug(&db, tenant, &slug).await?;
                 let key = std::sync::Arc::new(util_crypto::EnvKeyProvider);
                 let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
-                let svc = mcp::McpAdminService::new(db.clone(), None, bus, key);
+                let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
                 svc.set_enabled(tenant, id, on).await?;
                 println!("enabled={on}");
             }
             McpAction::Probe { slug } => {
                 let tenant = first_tenant(&db).await?;
                 let id = mcp_id_by_slug(&db, tenant, &slug).await?;
-                let pool = std::sync::Arc::new(mcp_client::McpClientPool::new());
+                let runtime = std::sync::Arc::new(mcp_admin::KernelMcpRuntime); // probe 经内核 build_toolset + probe
                 let key = std::sync::Arc::new(util_crypto::EnvKeyProvider);
                 let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
-                let svc = mcp::McpAdminService::new(db.clone(), Some(pool), bus, key);
+                let svc = mcp_admin::McpAdminService::new(db.clone(), Some(runtime), bus, key);
                 let report = svc.probe(tenant, id).await?;
-                println!("ok={} tools={:?} error={:?}", report.ok, report.tools, report.error);
+                println!("ok={} message={} models={:?}", report.ok, report.message, report.models);
             }
             McpAction::Import { path } => {
                 let tenant = first_tenant(&db).await?;
@@ -7780,7 +7984,7 @@ git add -A && git commit -m "feat(bins): server 主程序（信号优雅关停�
 
 - `cargo test --workspace` 全绿——本计划新增测试合计 **65 个**：bus 4 + authn 8 + authz 5 + session 5 + mcp 4 + artifact 4 + http-api 基础 6 + audit 3 + approval 5 + sandbox 4（+各平台后端单测）+ http-api 流程 8 + http-api 管理面 6 + server-core 3 + admin-cli 3——超过"测试总数 ≥ 40"的目标线
 - `cargo clippy --workspace --all-targets -- -D warnings` 零告警；`cargo build -p server`（default 全量）与 `cargo build -p server --no-default-features`（最小 agent+auth：无 mcp/attachments/audit/approval/sandbox 的管理面，路由 404 兜底）均成功
-- 端到端链路验证：登录/配对登录 → 建会话 → run SSE（MockProvider）→ 审批幂等回执（4101）→ 回放游标 → 上传/代理读，全部经 axum oneshot 或真实 TCP 断言通过
+- 端到端链路验证：登录/配对登录 → 建会话 → run SSE（llm::test_support::MockLlm）→ 审批幂等回执（4101）→ 回放游标 → 上传/代理读，全部经 axum oneshot 或真实 TCP 断言通过
 - 安全域三防线可验证：shell 规则短路、审批规则指纹失效、沙箱白名单与三平台参数构造均有测试覆盖
 - `admin-cli bootstrap` 幂等可重入（测试断言二次执行不重复建租户/用户/权限码）
 - 分层断言：域 crate 零横向依赖；唯一例外 `audit -> http-api` 为设计钦定 SPI（登记于 CI 白名单）

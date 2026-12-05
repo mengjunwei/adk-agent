@@ -1,0 +1,442 @@
+//! `adk_session::SessionService` 的三库实现（MySQL/PostgreSQL/SQLite 走同一 sea-orm 代码）。
+//!
+//! 后端 = db-core TenantScope + transcript；state 读路径 = 创建初始 state（sessions.settings
+//! 保留键 "adk:state"）+ 剩余事件 `actions.state_delta` 依次重放（rewind 语义，镜像
+//! adk-session/src/service.rs:453-461 注释）。
+//!
+//! 错误出口：SessionService 方法返回 `adk_core::Result`（AdkError），故本 crate 内
+//! AppError → AdkError 用 [`app_err`] 粗映射；反向出口（AdkError → 分段信封）在
+//! llm::error（AdkError → ErrorEnvelope，计划 2 定稿），此处不重复。
+use std::collections::HashMap;
+
+use adk_core::{AdkError, AdkIdentity, ErrorCategory, ErrorComponent, Event};
+use adk_session::{CreateRequest, DeleteRequest, GetRequest, ListRequest, Session, SessionService};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
+};
+use util::{AppError, AppResult};
+use uuid::Uuid;
+
+use crate::codec;
+use crate::session::DbSession;
+use crate::state::MemState;
+
+/// sessions.settings 的保留键：初始 state（wire::SessionSettings 不暴露该键）。
+pub const INITIAL_STATE_KEY: &str = "adk:state";
+
+/// 全量读取事件的 limit 上限。不得用 u64::MAX：SQLite 绑定参数时 u64→i64 转换
+/// 失败会 panic（sea-query-sqlx BigUnsigned 分支）；i64::MAX 语义等同"无上限"且三库安全。
+const ALL_EVENTS_LIMIT: u64 = i64::MAX as u64;
+
+pub struct DbSessionService {
+    db: db_core::Database,
+    transcript: transcript::TranscriptStore,
+}
+
+/// AppError → AdkError 服务面粗映射（Session 组件；NotFound 优先于 Forbidden，
+/// 与镜像"backend failure 不得报成 not-found"的约束一致：仅 AppError::NotFound 归 NotFound）。
+fn app_err(e: AppError) -> AdkError {
+    let (category, code) = match &e {
+        AppError::NotFound => (ErrorCategory::NotFound, "session.not_found"),
+        AppError::Invalid(_) | AppError::Validation(_) => {
+            (ErrorCategory::InvalidInput, "session.invalid_identifier")
+        }
+        AppError::Conflict(_) => (ErrorCategory::Conflict, "session.conflict"),
+        AppError::Forbidden => (ErrorCategory::Forbidden, "session.forbidden"),
+        _ => (ErrorCategory::Internal, "session.backend_error"),
+    };
+    AdkError::new(ErrorComponent::Session, category, code, e.to_string())
+}
+
+impl DbSessionService {
+    pub fn new(db: db_core::Database, transcript: transcript::TranscriptStore) -> Self {
+        Self { db, transcript }
+    }
+
+    fn split_identity<'a>(
+        &self,
+        app_name: &'a str,
+        user_id: &'a str,
+        session_id: &'a str,
+    ) -> AppResult<(Uuid, Uuid, Uuid)> {
+        let tenant = Uuid::parse_str(app_name)
+            .map_err(|_| AppError::Invalid("app_name 必须是 tenant_id 的 UUID 字符串".into()))?;
+        let owner = Uuid::parse_str(user_id)
+            .map_err(|_| AppError::Invalid("user_id 必须是 owner_user_id 的 UUID 字符串".into()))?;
+        let sid = Uuid::parse_str(session_id)
+            .map_err(|_| AppError::Invalid("session_id 必须是 UUID 字符串".into()))?;
+        Ok((tenant, owner, sid))
+    }
+
+    /// sessions 行 + transcript 事件 → Box<dyn Session>（state 重放）。
+    async fn load(&self, tenant: Uuid, owner: Uuid, sid: Uuid) -> AppResult<Box<dyn Session>> {
+        let row = db_entities::sessions::Entity::find_by_id(sid)
+            .one(self.db.read_conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        if row.tenant_id != tenant || row.owner_user_id != owner {
+            // 跨租户/跨用户命中同一 id：一律"不存在"（防探测合并，设计 §2.5）
+            return Err(AppError::NotFound);
+        }
+        let rows = self.transcript.read(sid, 0, ALL_EVENTS_LIMIT).await?;
+        let mut events: Vec<Event> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            // 业务行（agent 翻译层落库，meta 非 RowMeta 形态）跳过：历史投影只由
+            // codec 行重建，防 author="" 的事件被 Runner 当 other-agent 上下文回灌（审查 C1）
+            if let Some(ev) = codec::row_to_event(r)? {
+                events.push(ev);
+            }
+        }
+        // 初始 state（settings 保留键）+ 事件 state_delta 重放
+        let mut map: HashMap<String, serde_json::Value> = row
+            .settings
+            .as_ref()
+            .and_then(|s| s.get(INITIAL_STATE_KEY).cloned())
+            .and_then(|v| match serde_json::from_value(v) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    tracing::debug!("初始 state 解析失败，按空 map 处理：{e}");
+                    None
+                }
+            })
+            .unwrap_or_default();
+        for ev in &events {
+            for (k, v) in &ev.actions.state_delta {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(Box::new(DbSession::new(
+            sid.to_string(),
+            tenant.to_string(),
+            owner.to_string(),
+            MemState::from_map(map),
+            events,
+            row.updated_at,
+        )))
+    }
+}
+
+fn db_err(e: sea_orm::DbErr) -> AppError {
+    AppError::Database(e.to_string())
+}
+
+/// 唯一约束冲突识别（三库方言，按 `db_core::Database::backend()` 分派 + 错误文本匹配）：
+/// SQLite "UNIQUE constraint failed"、PostgreSQL SQLSTATE 23505（"duplicate key value
+/// violates unique constraint"）、MySQL 错误码 1062（"duplicate entry"；1586 为同族
+/// 唯一索引冲突）。统一小写后匹配 sqlx 经 sea_orm 透出的错误文本。
+fn is_unique_violation(backend: sea_orm::DatabaseBackend, msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    match backend {
+        sea_orm::DatabaseBackend::Sqlite => m.contains("unique constraint failed"),
+        sea_orm::DatabaseBackend::Postgres => {
+            m.contains("duplicate key value violates unique constraint") || m.contains("23505")
+        }
+        sea_orm::DatabaseBackend::MySql => m.contains("duplicate entry") || m.contains("1062"),
+        // DatabaseBackend 标记 non_exhaustive：未知方言不识别为冲突，落回 Internal
+        _ => false,
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionService for DbSessionService {
+    async fn create(&self, req: CreateRequest) -> adk_core::Result<Box<dyn Session>> {
+        let tenant = Uuid::parse_str(&req.app_name)
+            .map_err(|e| app_err(AppError::Invalid(e.to_string())))?;
+        let owner =
+            Uuid::parse_str(&req.user_id).map_err(|e| app_err(AppError::Invalid(e.to_string())))?;
+        let sid = match &req.session_id {
+            Some(s) => Uuid::parse_str(s).map_err(|e| app_err(AppError::Invalid(e.to_string())))?,
+            None => Uuid::now_v7(),
+        };
+        let settings = serde_json::json!({ INITIAL_STATE_KEY: req.state });
+        db_entities::sessions::ActiveModel {
+            id: sea_orm::ActiveValue::Set(sid),
+            tenant_id: sea_orm::ActiveValue::Set(tenant),
+            owner_user_id: sea_orm::ActiveValue::Set(owner),
+            title: sea_orm::ActiveValue::Set(None),
+            model_id: sea_orm::ActiveValue::Set(None),
+            settings: sea_orm::ActiveValue::Set(Some(settings)),
+            source: sea_orm::ActiveValue::Set(3), // 3 api
+            fork_session_id: sea_orm::ActiveValue::Set(None),
+            fork_ordinal: sea_orm::ActiveValue::Set(None),
+            last_active_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
+            created_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
+            updated_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
+            archived_at: sea_orm::ActiveValue::Set(None),
+        }
+        .insert(self.db.conn())
+        .await
+        .map_err(|e| {
+            // 唯一约束冲突（session_id 已存在）→ Conflict "session.already_exists"
+            //（镜像码，adk-session service.rs session_already_exists）；其余 DB 错误保持 Internal
+            if is_unique_violation(self.db.backend(), &e.to_string()) {
+                AdkError::new(
+                    ErrorComponent::Session,
+                    ErrorCategory::Conflict,
+                    "session.already_exists",
+                    format!("session '{sid}' 已存在；省略 session_id 自动生成或换一个 ID"),
+                )
+            } else {
+                app_err(AppError::Database(e.to_string()))
+            }
+        })?;
+        self.load(tenant, owner, sid).await.map_err(app_err)
+    }
+
+    async fn get(&self, req: GetRequest) -> adk_core::Result<Box<dyn Session>> {
+        let (tenant, owner, sid) = self
+            .split_identity(&req.app_name, &req.user_id, &req.session_id)
+            .map_err(app_err)?;
+        let sess = self.load(tenant, owner, sid).await.map_err(app_err)?;
+        // num_recent_events / after 过滤（只影响返回视图，不落库）
+        let mut evs = sess.events().all();
+        if let Some(after) = req.after {
+            evs.retain(|e| e.timestamp > after);
+        }
+        if let Some(n) = req.num_recent_events {
+            let keep = evs.len().saturating_sub(n);
+            evs.drain(..keep);
+        }
+        let events = evs;
+        let sess = DbSession::new(
+            sid.to_string(),
+            tenant.to_string(),
+            owner.to_string(),
+            MemState::from_map(sess.state().all()),
+            events,
+            sess.last_update_time(),
+        );
+        Ok(Box::new(sess))
+    }
+
+    async fn list(&self, req: ListRequest) -> adk_core::Result<Vec<Box<dyn Session>>> {
+        let tenant = Uuid::parse_str(&req.app_name)
+            .map_err(|e| app_err(AppError::Invalid(e.to_string())))?;
+        let owner =
+            Uuid::parse_str(&req.user_id).map_err(|e| app_err(AppError::Invalid(e.to_string())))?;
+        let mut q = db_entities::sessions::Entity::find()
+            .filter(db_entities::sessions::Column::TenantId.eq(tenant))
+            .filter(db_entities::sessions::Column::OwnerUserId.eq(owner))
+            .filter(db_entities::sessions::Column::ArchivedAt.is_null())
+            .order_by_desc(db_entities::sessions::Column::LastActiveAt);
+        if let Some(o) = req.offset {
+            q = q.offset(o as u64);
+        }
+        if let Some(l) = req.limit {
+            q = q.limit(l as u64);
+        }
+        let rows = q
+            .all(self.db.read_conn())
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(self.load(tenant, owner, r.id).await.map_err(app_err)?);
+        }
+        Ok(out)
+    }
+
+    async fn delete(&self, req: DeleteRequest) -> adk_core::Result<()> {
+        let (tenant, owner, sid) = self
+            .split_identity(&req.app_name, &req.user_id, &req.session_id)
+            .map_err(app_err)?;
+        let row = db_entities::sessions::Entity::find_by_id(sid)
+            .one(self.db.conn())
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?
+            .ok_or_else(|| app_err(AppError::NotFound))?;
+        if row.tenant_id != tenant || row.owner_user_id != owner {
+            return Err(app_err(AppError::NotFound));
+        }
+        let txn = self
+            .db
+            .conn()
+            .begin()
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        db_entities::session_events::Entity::delete_many()
+            .filter(db_entities::session_events::Column::SessionId.eq(sid))
+            .exec(&txn)
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        db_entities::sessions::Entity::delete_by_id(sid)
+            .exec(&txn)
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        txn.commit()
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        Ok(())
+    }
+
+    /// 删除该 user 在该 app 名下的全部会话及其事件（镜像签名 delete_all_sessions）。
+    ///
+    /// 身份映射（计划 Task 3 全层约定）：app_name = tenant_id、user_id = owner_user_id 的
+    /// UUID 字符串。镜像语义为"every session with its events, and the user's `user:` state
+    /// tier"——本项目 state 内嵌于 sessions.settings（初始态）+ 事件 state_delta 重放，
+    /// 无独立 `user:` tier，随 sessions 行删除一并消失。含已归档会话；重复调用幂等成功
+    /// （镜像约定 "a repeated call succeeds"）。单事务删除 sessions+session_events，
+    /// 外置 blob 交由孤儿 GC（§3.4）。
+    async fn delete_all_sessions(&self, app_name: &str, user_id: &str) -> adk_core::Result<()> {
+        let tenant =
+            Uuid::parse_str(app_name).map_err(|e| app_err(AppError::Invalid(e.to_string())))?;
+        let owner =
+            Uuid::parse_str(user_id).map_err(|e| app_err(AppError::Invalid(e.to_string())))?;
+        let rows = db_entities::sessions::Entity::find()
+            .filter(db_entities::sessions::Column::TenantId.eq(tenant))
+            .filter(db_entities::sessions::Column::OwnerUserId.eq(owner))
+            .all(self.db.conn())
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let txn = self
+            .db
+            .conn()
+            .begin()
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        db_entities::session_events::Entity::delete_many()
+            .filter(db_entities::session_events::Column::SessionId.is_in(ids.clone()))
+            .exec(&txn)
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        db_entities::sessions::Entity::delete_many()
+            .filter(db_entities::sessions::Column::Id.is_in(ids))
+            .exec(&txn)
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        txn.commit()
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        Ok(())
+    }
+
+    async fn append_event(&self, session_id: &str, event: Event) -> adk_core::Result<()> {
+        let sid =
+            Uuid::parse_str(session_id).map_err(|e| app_err(AppError::Invalid(e.to_string())))?;
+        let row = codec::event_to_row(&event, "");
+        self.transcript
+            .append(sid, &mut vec![row])
+            .await
+            .map_err(app_err)?;
+        Ok(())
+    }
+
+    /// rewind：target_event_id = "{session_id}:{ordinal}"，删除其后缀并重建 state。
+    async fn rewind(
+        &self,
+        identity: &AdkIdentity,
+        target_event_id: &str,
+    ) -> adk_core::Result<Box<dyn Session>> {
+        let (tenant, owner, sid) = self
+            .split_identity(
+                identity.app_name.as_str(),
+                identity.user_id.as_str(),
+                identity.session_id.as_str(),
+            )
+            .map_err(app_err)?;
+        let (parsed_sid, ordinal) = codec::parse_event_id(target_event_id).map_err(app_err)?;
+        if parsed_sid != sid {
+            return Err(app_err(AppError::Invalid("event_id 与会话不匹配".into())));
+        }
+        // 会话存在性与归属校验（镜像：session 不存在报 session.not_found；本项目租户模型下
+        // 跨租户/跨用户命中同一 id 一律 NotFound——防跨租户截断他租户事件，设计 §2.5）
+        let row = db_entities::sessions::Entity::find_by_id(sid)
+            .one(self.db.read_conn())
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?
+            .ok_or_else(|| app_err(AppError::NotFound))?;
+        if row.tenant_id != tenant || row.owner_user_id != owner {
+            return Err(app_err(AppError::NotFound));
+        }
+        // 截断点合法性（镜像 rewind：target 必须是该会话持有的事件，否则
+        // session.event_not_found——防静默清空/假成功）。ordinal 从 1 起：target ≥ 1 时
+        // 要求 ordinal == target 的事件行存在（超界/负数一律非法）；target == 0 合法，
+        // 语义为清空全部事件（与 rewind_steps 步数 == 事件数一致）。一次 read(target-1, 1)
+        // 同时覆盖 target < max（返回 target 之后首行）与 target == max（返回 target 本身）。
+        let valid = if ordinal == 0 {
+            true
+        } else if ordinal < 0 {
+            // 负数 target 一律非法（ordinal 从 1 起）；先短路避免 ordinal - 1 在 i64::MIN 溢出
+            false
+        } else {
+            self.transcript
+                .read(sid, ordinal - 1, 1)
+                .await
+                .map_err(app_err)?
+                .first()
+                .is_some_and(|r| r.ordinal == ordinal)
+        };
+        if !valid {
+            return Err(AdkError::new(
+                ErrorComponent::Session,
+                ErrorCategory::NotFound,
+                "session.event_not_found",
+                format!("rewind 目标 {target_event_id} 不是该会话持有的事件"),
+            ));
+        }
+        self.transcript
+            .truncate_after(sid, ordinal)
+            .await
+            .map_err(app_err)?;
+        self.load(tenant, owner, sid).await.map_err(app_err)
+    }
+
+    async fn rewind_steps(
+        &self,
+        identity: &AdkIdentity,
+        steps: usize,
+    ) -> adk_core::Result<Box<dyn Session>> {
+        let (tenant, owner, sid) = self
+            .split_identity(
+                identity.app_name.as_str(),
+                identity.user_id.as_str(),
+                identity.session_id.as_str(),
+            )
+            .map_err(app_err)?;
+        // 会话存在性与归属校验（同 rewind：防跨租户截断他租户事件，设计 §2.5）
+        let row = db_entities::sessions::Entity::find_by_id(sid)
+            .one(self.db.read_conn())
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?
+            .ok_or_else(|| app_err(AppError::NotFound))?;
+        if row.tenant_id != tenant || row.owner_user_id != owner {
+            return Err(app_err(AppError::NotFound));
+        }
+        let rows = self
+            .transcript
+            .read(sid, 0, ALL_EVENTS_LIMIT)
+            .await
+            .map_err(app_err)?;
+        if steps > rows.len() {
+            // 镜像码 session.rewind.too_many_steps（InvalidInput）
+            return Err(AdkError::new(
+                ErrorComponent::Session,
+                ErrorCategory::InvalidInput,
+                "session.rewind.too_many_steps",
+                format!("无法回退 {steps} 步：会话仅持有 {} 条事件", rows.len()),
+            ));
+        }
+        let keep = rows.len() - steps;
+        let at = if keep == 0 { 0 } else { rows[keep - 1].ordinal };
+        self.transcript
+            .truncate_after(sid, at)
+            .await
+            .map_err(app_err)?;
+        self.load(tenant, owner, sid).await.map_err(app_err)
+    }
+
+    async fn health_check(&self) -> adk_core::Result<()> {
+        self.db
+            .conn()
+            .execute_unprepared("SELECT 1")
+            .await
+            .map_err(|e| app_err(AppError::Database(e.to_string())))?;
+        Ok(())
+    }
+}

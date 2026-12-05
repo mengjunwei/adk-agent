@@ -161,13 +161,13 @@ impl AppConfig {
                         "profile=solo 不允许配置 [cluster] 段".into(),
                     ));
                 }
-                if let Some(db) = &self.database {
-                    if db.backend != "sqlite" {
-                        return Err(AppError::Invalid(format!(
-                            "profile=solo 数据库后端必须是 sqlite，实际 {}",
-                            db.backend
-                        )));
-                    }
+                if let Some(db) = &self.database
+                    && db.backend != "sqlite"
+                {
+                    return Err(AppError::Invalid(format!(
+                        "profile=solo 数据库后端必须是 sqlite，实际 {}",
+                        db.backend
+                    )));
                 }
                 Ok(())
             }

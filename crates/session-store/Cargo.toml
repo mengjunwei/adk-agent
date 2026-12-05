@@ -1,0 +1,36 @@
+[package]
+name = "session-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-support = ["db-core/test-support"]
+
+[dependencies]
+adk-core.workspace = true
+adk-session.workspace = true
+db-core.workspace = true
+db-entities.workspace = true
+transcript.workspace = true
+storage.workspace = true
+config.workspace = true
+util.workspace = true
+sea-orm.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+db-migration = { workspace = true, features = ["sqlite", "test-support"] }
+db-core = { workspace = true, features = ["test-support"] }

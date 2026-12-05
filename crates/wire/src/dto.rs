@@ -1,0 +1,300 @@
+//! REST DTO 全集（设计 §4.1 端点表的请求/响应体）。
+//! 约定：id/时间戳一律 String（RFC3339 / UUID 字符串），前端零二次转换；
+//! serde camelCase 与 ts-rs camelCase 同步（ts-rs serde-compat 默认开启，跟随 serde 属性）。
+use serde::{Deserialize, Serialize};
+use util::ErrorEnvelope;
+
+/// 统一成功/失败信封：`{code, message, data}`（设计 §4.1）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Envelope<T> {
+    pub code: i32,
+    pub message: String,
+    pub data: T,
+}
+
+impl<T> Envelope<T> {
+    pub fn ok(data: T) -> Self {
+        Self {
+            code: 0,
+            message: "ok".into(),
+            data,
+        }
+    }
+    pub fn err(envelope: ErrorEnvelope) -> Envelope<ErrorEnvelope> {
+        // 先克隆 message 再移动 envelope，避免部分移动（语义与 brief 一致）
+        let message = envelope.message.clone();
+        Envelope {
+            code: envelope.code,
+            message,
+            data: envelope,
+        }
+    }
+}
+
+/// 增量游标分页（设计 §2.1 规范 9：回放一律增量游标）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
+// ---- 会话域 ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionDto {
+    pub id: String,
+    pub title: String,
+    pub model_id: Option<String>,
+    pub settings: Option<SessionSettings>, // 会话级覆盖项（结构化形态，phase4/5 按此消费）
+    pub source: i32,                       // 1 web / 2 desktop / 3 api
+    pub fork_session_id: Option<String>,
+    pub fork_ordinal: Option<i64>,
+    pub last_active_at: String,
+    pub created_at: String,
+    pub archived_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionPatch {
+    pub title: Option<String>,
+    pub model_id: Option<String>,
+    pub settings: Option<serde_json::Value>,
+}
+
+/// 会话级运行设置覆盖项（JSON 形态即 SessionPatch.settings 的结构化定义，供前端设置页读写）。
+/// 全字段可选：None 表示该项回落到全局默认（模型走三级解析，审批/沙箱策略由计划 4 域服务定稿取值域）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SessionSettings {
+    pub model_id: Option<String>, // 覆盖模型 id（UUID 字符串，与 SessionDto.model_id 同形态）
+    pub thinking_level: Option<String>, // "off"/"low"/"medium"/"high"（思考预算档位）
+    pub approval_policy: Option<String>, // 审批策略（取值域由计划 4 审批域定稿）
+    pub sandbox_mode: Option<String>, // 沙箱模式（取值域由计划 4 沙箱域定稿）
+}
+
+// ---- 运行域 ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RunMessage {
+    pub role: String, // "user" | "assistant"
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RunRequest {
+    #[serde(default)]
+    pub messages: Vec<RunMessage>,
+    #[serde(default)]
+    pub attachments: Vec<String>, // UploadAck.id 引用
+    #[serde(default)]
+    pub model_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SteerRequest {
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ApprovalDecision {
+    pub approval_id: String,
+    pub approved: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AskAnswerRequest {
+    pub approval_id: String, // 与审批共用幂等键语义
+    pub answer: String,
+}
+
+// ---- 认证域 ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TokenPair {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub token_type: String,
+    pub expires_in: i64,
+}
+
+/// 桌面端首次配对码（code 一次性展示与校验，expires_in_secs 为有效期秒数；签发/校验由计划 4 认证域实现）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct PairingCode {
+    pub code: String,
+    pub expires_in_secs: u64,
+}
+
+// ---- 模型域 ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ProviderDto {
+    pub id: String,
+    pub name: String,
+    pub protocol: i32, // 1 openai-compatible / 2 anthropic
+    pub base_url: String,
+    pub key_suffix: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ProviderUpsert {
+    pub name: String,
+    pub protocol: i32,
+    pub base_url: String,
+    pub api_key: Option<String>, // 写入前经 KeyProvider 加密，响应永不回显
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ModelCapabilities {
+    pub context_window: u64,
+    pub thinking: bool,
+    pub vision: bool,
+    pub max_output: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ModelDto {
+    pub id: String,
+    pub provider_id: String,
+    pub model_key: String,
+    pub display_name: String,
+    pub capabilities: ModelCapabilities,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ModelUpsert {
+    pub provider_id: String,
+    pub model_key: String,
+    pub display_name: String,
+    pub capabilities: ModelCapabilities,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ProbeResult {
+    pub ok: bool,
+    pub message: String,
+    pub models: Vec<String>,
+}
+
+// ---- MCP 域 ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct McpServerDto {
+    pub id: String,
+    pub slug: String,
+    pub transport: i32, // 1 stdio / 2 http
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env_mask: Vec<String>, // 脱敏后的展示键值（真实值加密存库）
+    pub base_url: Option<String>,
+    pub headers_mask: Vec<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct McpServerUpsert {
+    pub slug: String,
+    pub transport: i32,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>, // 落库前加密
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>, // 落库前加密
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+// ---- 上传与事件回放 ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct UploadAck {
+    pub id: String,
+    pub kind: i32, // 1 image / 2 doc / 3 file
+    pub mime: String,
+    pub size: i64,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct EventDto {
+    pub ordinal: i64,
+    pub kind: String, // snake_case 事件种类（与 SSE 落库 kind 同名）
+    pub role: Option<i32>,
+    pub text: Option<String>,
+    pub meta: Option<serde_json::Value>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub created_at: String,
+}
+
+// ---- 健康 ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CapabilityReport {
+    pub status: String,
+    pub version: String,
+    pub capabilities: Vec<String>, // 能力名与 feature 名一一对应（设计 §4.1）
+}

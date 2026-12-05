@@ -1,0 +1,166 @@
+//! 审批域窄接口（接口反转，同 audit 模式）：本层定义、L3 `approval` 域实现。
+//! adk 侧的宽接口 `adk_core::ApprovalStore`（11 方法，镜像 governance.rs:1036）由 L3 直接实现；
+//! 本层只保留 run 生命周期真正需要的窄面，避免 L2 反向依赖 L3。
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{ToolConfirmationDecision, ToolConfirmationHandler, ToolConfirmationRequest};
+use serde::{Deserialize, Serialize};
+use util::AppResult;
+use uuid::Uuid;
+
+/// 审批决定（窄侧；`Deny` 携带原因，adk 侧 `ToolConfirmationDecision::Deny` 无原因字段）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    Deny { reason: String },
+}
+
+/// 待审批记录（wire::ApprovalDecision 的服务端内核形态）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub request_id: Uuid,
+    pub tenant_id: Uuid,
+    pub session_id: Uuid,
+    pub run_id: String,
+    pub function_call_id: String,
+    pub tool: String,
+    /// 工具参数预览（已脱敏，供前端展示）
+    pub preview: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// 窄审批存储：L3 `approval::ApprovalGateImpl` 实现（计划 4 消费点）。
+#[async_trait::async_trait]
+pub trait ApprovalStore: Send + Sync {
+    /// 按 `function_call_id` upsert（同 id 重复登记不产生第二条——桥重试/恢复场景幂等）。
+    async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()>;
+    async fn list_pending(
+        &self,
+        tenant_id: Uuid,
+        session_id: Option<Uuid>,
+    ) -> AppResult<Vec<ApprovalRequest>>;
+    async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>>;
+    async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool>;
+    async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64>;
+    /// run 结束/桥超时后清理 pending（防脏数据滞留）；返回是否确有清理项。
+    async fn cancel_pending(&self, function_call_id: &str) -> AppResult<bool>;
+}
+
+/// adk → 窄侧决定映射。
+pub fn adk_decision(d: ToolConfirmationDecision) -> ApprovalDecision {
+    match d {
+        ToolConfirmationDecision::Approve => ApprovalDecision::Approve,
+        ToolConfirmationDecision::Deny => ApprovalDecision::Deny {
+            reason: "拒绝".into(),
+        },
+    }
+}
+
+/// 窄侧 → adk 决定映射（reason 只留窄侧/审计，adk 侧丢弃）。
+pub fn to_adk(d: ApprovalDecision) -> ToolConfirmationDecision {
+    match d {
+        ApprovalDecision::Approve => ToolConfirmationDecision::Approve,
+        ApprovalDecision::Deny { .. } => ToolConfirmationDecision::Deny,
+    }
+}
+
+/// store 访问失败 → adk 错误（Agent 组件 Internal）。
+fn store_err(e: util::AppError) -> adk_core::AdkError {
+    adk_core::AdkError::new(
+        adk_core::ErrorComponent::Agent,
+        adk_core::ErrorCategory::Internal,
+        "approval.store.failed",
+        e.to_string(),
+    )
+}
+
+/// 审批上下文：桥构造时注入（record_pending/list_pending 的租户归属来源；
+/// 替代此前 nil 占位——nil 记录会被生产 REST 回路的 list_pending(tenant) 漏掉）。
+#[derive(Debug, Clone)]
+pub struct ApprovalCtx {
+    pub tenant_id: Uuid,
+    pub session_id: Uuid,
+    pub run_id: String,
+}
+
+/// 审批桥：把 `ToolConfirmationHandler::decide` 接到窄 `ApprovalStore`。
+///
+/// 回路（设计 §4.1/§5）：工具触发确认 → 桥 record_pending（upsert 幂等）+ 落
+/// APPROVAL_REQUESTED + SSE `approval_requested` → REST approve 写回 store →
+/// 桥在 timeout 内轮询 `take_decision` → 决定注入下一轮 `RunConfig::tool_confirmation_decisions`；
+/// 超时 Deny 后 `cancel_pending` 清理，防止脏 pending 滞留。
+pub struct AdkConfirmationBridge {
+    store: Arc<dyn ApprovalStore>,
+    ctx: ApprovalCtx,
+    timeout: Duration,
+    poll_interval: Duration,
+}
+
+impl AdkConfirmationBridge {
+    pub fn new(store: Arc<dyn ApprovalStore>, ctx: ApprovalCtx, timeout: Duration) -> Self {
+        Self {
+            store,
+            ctx,
+            timeout,
+            // 50ms 固定间隔对 60s timeout 约 1200 次 store 往返——L3 实现的 take 查询
+            // 需低成本（主键点查）；等待更久的部署可用 with_poll_interval 调大间隔。
+            poll_interval: Duration::from_millis(50),
+        }
+    }
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+}
+
+impl std::fmt::Debug for AdkConfirmationBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdkConfirmationBridge")
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolConfirmationHandler for AdkConfirmationBridge {
+    async fn decide(
+        &self,
+        request: &ToolConfirmationRequest,
+    ) -> adk_core::Result<ToolConfirmationDecision> {
+        let call_id = request
+            .function_call_id
+            .clone()
+            .unwrap_or_else(|| format!("anon-{}", Uuid::now_v7()));
+        // 登记 pending（upsert 幂等）：REST approve 回路的查询来源（SSE approval_requested
+        // 与 APPROVAL_REQUESTED 落库由 run 侧翻译层在收到该确认事件时完成）。
+        let pending = ApprovalRequest {
+            request_id: Uuid::now_v7(),
+            tenant_id: self.ctx.tenant_id,
+            session_id: self.ctx.session_id,
+            run_id: self.ctx.run_id.clone(),
+            function_call_id: call_id.clone(),
+            tool: request.tool_name.clone(),
+            preview: serde_json::to_string(&request.args).unwrap_or_default(),
+            created_at: chrono::Utc::now(),
+        };
+        self.store
+            .record_pending(pending)
+            .await
+            .map_err(store_err)?;
+        let deadline = std::time::Instant::now() + self.timeout;
+        loop {
+            match self.store.take_decision(&call_id).await {
+                Ok(Some(d)) => return Ok(to_adk(d)),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        // 超时拒绝：清理 pending 防脏数据滞留（迟到 decide 落 false 幂等回执）
+                        let _ = self.store.cancel_pending(&call_id).await;
+                        return Ok(ToolConfirmationDecision::Deny);
+                    }
+                    tokio::time::sleep(self.poll_interval).await;
+                }
+                Err(e) => return Err(store_err(e)),
+            }
+        }
+    }
+}

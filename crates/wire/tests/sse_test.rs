@@ -1,0 +1,134 @@
+use wire::sse::SseEvent;
+
+/// 13 种事件 type 名定稿清单（设计 §4.1）。
+const ALL_TYPES: [&str; 13] = [
+    "run_started",
+    "run_finished",
+    "run_error",
+    "run_interrupted",
+    "text_delta",
+    "thinking_delta",
+    "tool_call_started",
+    "tool_call_finished",
+    "approval_requested",
+    "context_usage",
+    "context_compacted",
+    "artifact_created",
+    "steer_accepted",
+];
+
+#[test]
+fn all_thirteen_variants_use_snake_case_tag() {
+    let samples: Vec<SseEvent> = vec![
+        SseEvent::RunStarted { run_id: "r".into() },
+        SseEvent::RunFinished { run_id: "r".into() },
+        SseEvent::RunError {
+            run_id: "r".into(),
+            envelope: util::ErrorEnvelope {
+                code: 1,
+                message: "m".into(),
+                detail: None,
+                trace_id: "t".into(),
+            },
+        },
+        SseEvent::RunInterrupted {
+            run_id: "r".into(),
+            reason: "shutdown".into(),
+        },
+        SseEvent::TextDelta { delta: "a".into() },
+        SseEvent::ThinkingDelta { delta: "b".into() },
+        SseEvent::ToolCallStarted {
+            call_id: "c".into(),
+            tool: "read_file".into(),
+        },
+        SseEvent::ToolCallFinished {
+            call_id: "c".into(),
+            tool: "read_file".into(),
+            is_error: false,
+            summary: "ok".into(),
+        },
+        SseEvent::ApprovalRequested {
+            run_id: "r".into(),
+            tool: "shell".into(),
+            preview: "rm -rf /tmp/x".into(),
+        },
+        SseEvent::ContextUsage {
+            used: 100,
+            window: 1000,
+        },
+        SseEvent::ContextCompacted {
+            used_before: 950,
+            used_after: 300,
+        },
+        SseEvent::ArtifactCreated {
+            object_key: "k".into(),
+            digest: "d".into(),
+        },
+        SseEvent::SteerAccepted {
+            note: "已加入下一轮".into(),
+        },
+    ];
+    for s in &samples {
+        let j = serde_json::to_value(s).unwrap_or_default();
+        let tag = j["type"].as_str().unwrap_or_default().to_string();
+        assert!(ALL_TYPES.contains(&tag.as_str()), "未知事件 tag: {tag}");
+    }
+    assert_eq!(samples.len(), 13);
+}
+
+#[test]
+fn context_usage_serializes_camel_case_fields() {
+    let e = SseEvent::ContextUsage {
+        used: 950,
+        window: 1000,
+    };
+    let j = serde_json::to_value(&e).unwrap_or_default();
+    assert_eq!(j["type"], "context_usage");
+    assert_eq!(j["used"], 950);
+    assert_eq!(j["window"], 1000);
+    let back: SseEvent = serde_json::from_value(j).unwrap_or(SseEvent::TextDelta {
+        delta: String::new(),
+    });
+    assert!(matches!(back, SseEvent::ContextUsage { .. }));
+}
+
+#[test]
+fn run_error_carries_error_envelope() {
+    let e = SseEvent::RunError {
+        run_id: "r-9".into(),
+        envelope: util::ErrorEnvelope {
+            code: 6002,
+            message: "LLM 上游异常".into(),
+            detail: None,
+            trace_id: "trace-9".into(),
+        },
+    };
+    let j = serde_json::to_value(&e).unwrap_or_default();
+    assert_eq!(j["runId"], "r-9");
+    assert_eq!(j["envelope"]["code"], 6002);
+    assert_eq!(j["envelope"]["traceId"], "trace-9");
+}
+
+#[test]
+fn export_all_ts_writes_type_files() {
+    let dir = std::env::temp_dir().join(format!("ts-export-{}", util_id_for_test()));
+    let dir_str = dir.to_str().unwrap_or_default().to_string();
+    let count = wire::export::export_all_ts(&dir_str).unwrap_or(0);
+    assert!(count >= 20, "导出文件数不足: {count}");
+    assert!(dir.join("SessionDto.ts").exists(), "SessionDto.ts 缺失");
+    assert!(dir.join("SseEvent.ts").exists(), "SseEvent.ts 缺失");
+    assert!(dir.join("Envelope.ts").exists(), "Envelope.ts 缺失");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 测试专用目录名后缀（避免并发测试互踩）。
+fn util_id_for_test() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    format!("{}", SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+#[test]
+fn protocol_version_is_one() {
+    assert_eq!(wire::PROTOCOL_VERSION, 1u32);
+}

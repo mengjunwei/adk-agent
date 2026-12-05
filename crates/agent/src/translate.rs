@@ -1,0 +1,290 @@
+//! Event → wire::SseEvent + transcript 行的翻译（§4.1 映射表）。
+//!
+//! 增量语义：`EventTextDeltas::push(&event) -> Cow<Event>`（adk-core 3.0.0 event_stream.rs）
+//! ——partial 事件的 parts 即增量，终态事件返回"仅新增后缀"的副本；此前无 partial 前置
+//! （非流式模型）时终态原样返回全文。终态文本落库存**原始全文**（会话历史完整性），
+//! SSE 侧把 push 换算出的 effective 非空部分**补发** TextDelta/ThinkingDelta（后缀或
+//! 全文）——"终态不重发"的前提（增量已发过全文）对非流式模型不成立（审查 I1）。
+use std::sync::OnceLock;
+
+use adk_core::{Event, EventTextDeltas};
+use transcript::{EventKind, EventRole, NewSessionEvent};
+use util::ErrorEnvelope;
+use wire::SseEvent;
+
+/// 审批预览治理器（翻译层专用 500 字窗；静态复用免逐事件重建，审查 M10）。
+fn preview_governor() -> &'static tools::OutputGovernor {
+    static GOVERNOR: OnceLock<tools::OutputGovernor> = OnceLock::new();
+    GOVERNOR.get_or_init(|| tools::OutputGovernor::new(500, util_redact::Redactor::new()))
+}
+
+/// 一条翻译产出：可选 SSE 事件 + 可选落库行（partial 只产 SSE、终态正文只产行）。
+pub struct Outbound {
+    /// None = 本次产出仅落库、无 SSE 下发（终态全文不重发）。
+    pub sse: Option<SseEvent>,
+    /// None = partial 增量不落库。
+    pub row: Option<NewSessionEvent>,
+}
+
+/// run 生命周期行（agent 层显式产生，不经 Event 翻译）。
+pub fn row_lifecycle(kind: i16, run_id: &str, text: Option<String>) -> NewSessionEvent {
+    NewSessionEvent {
+        kind,
+        role: Some(EventRole::SYSTEM),
+        agent_path: String::new(),
+        text,
+        content_ref: None,
+        content_digest: None,
+        meta: Some(serde_json::json!({ "runId": run_id })),
+        input_tokens: None,
+        output_tokens: None,
+    }
+}
+
+/// 错误事件（统一走 llm::adk_error_envelope 唯一映射出口）。
+pub fn sse_of_error(err: &adk_core::AdkError, run_id: &str, trace_id: &str) -> SseEvent {
+    let envelope: ErrorEnvelope = llm::adk_error_envelope(err, trace_id);
+    SseEvent::RunError {
+        run_id: run_id.to_string(),
+        envelope,
+    }
+}
+
+/// 单事件翻译：返回零或多条 SSE + 落库行。
+pub fn plan(
+    event: &Event,
+    run_id: &str,
+    deltas: &mut EventTextDeltas,
+    window: u64,
+) -> Vec<Outbound> {
+    let mut out = Vec::new();
+    let is_partial = event.llm_response.partial;
+
+    // ① 文本/思考（partial 走增量 SSE；终态落库原始全文 + 补发 effective 增量 SSE）。
+    // 仅处理模型输出：user 事件（steering 注入的 user turn）文本经 Runner codec 行
+    // 持久化，混入此处会以 TextDelta 下发并落 MESSAGE 行（role=ASSISTANT）污染正文流
+    // push 同时维护适配器状态（终态"替换式"文本的后缀剥离仍由其负责）
+    let pushed = deltas.push(event);
+    let effective: &Event = &pushed;
+    let is_model_output = event.author != "user";
+    let mut text_chunks: Vec<String> = Vec::new();
+    let mut think_chunks: Vec<String> = Vec::new();
+    if is_partial && is_model_output {
+        // partial 事件 push 返回 Borrowed 自身，parts 即增量
+        collect_text(effective, &mut text_chunks, &mut think_chunks);
+        for t in text_chunks {
+            out.push(Outbound {
+                sse: Some(SseEvent::TextDelta { delta: t }),
+                row: None,
+            });
+        }
+        for t in think_chunks {
+            out.push(Outbound {
+                sse: Some(SseEvent::ThinkingDelta { delta: t }),
+                row: None,
+            });
+        }
+    } else if is_model_output {
+        // 终态：正文用原始事件全文落库（历史完整性）；SSE 用 push 换算出的 effective
+        // 补发——非流式模型（无 partial 前置）effective 即全文，流式为未发后缀，后缀
+        // 已发完（空）则不补发（审查 I1：客户端拼接正文 == 落库全文）
+        let mut sse_text: Vec<String> = Vec::new();
+        let mut sse_think: Vec<String> = Vec::new();
+        collect_text(effective, &mut sse_text, &mut sse_think);
+        for t in sse_text {
+            out.push(Outbound {
+                sse: Some(SseEvent::TextDelta { delta: t }),
+                row: None,
+            });
+        }
+        for t in sse_think {
+            out.push(Outbound {
+                sse: Some(SseEvent::ThinkingDelta { delta: t }),
+                row: None,
+            });
+        }
+        collect_text(event, &mut text_chunks, &mut think_chunks);
+        // 落库正文按 parts 原序拼接、不加分隔（流式累积事件的 parts=[已发前缀, 未发后缀]，
+        // 加换行会破坏"客户端 SSE 拼接 == 落库全文"的收敛关系，审查 I1）
+        if !text_chunks.is_empty() {
+            out.push(Outbound {
+                sse: None,
+                row: Some(row_text(
+                    EventKind::MESSAGE,
+                    &text_chunks.concat(),
+                    Some(EventRole::ASSISTANT),
+                )),
+            });
+        }
+        if !think_chunks.is_empty() {
+            out.push(Outbound {
+                sse: None,
+                row: Some(row_text(
+                    EventKind::THINKING,
+                    &think_chunks.concat(),
+                    Some(EventRole::ASSISTANT),
+                )),
+            });
+        }
+    }
+
+    // ② 工具调用/结果
+    for call in effective.tool_calls() {
+        // 3.0.0 的 call_id 为 Option（Gemini 类无 id），回退工具名做关联
+        let call_id = call.call_id.unwrap_or(call.name).to_string();
+        out.push(Outbound {
+            sse: Some(SseEvent::ToolCallStarted {
+                call_id: call_id.clone(),
+                tool: call.name.to_string(),
+            }),
+            row: Some(row_json(
+                EventKind::TOOL_CALL,
+                call.name,
+                serde_json::json!({ "callId": call_id, "args": call.args }),
+            )),
+        });
+    }
+    for res in effective.tool_results() {
+        let result_id = res.call_id.unwrap_or(res.name).to_string();
+        // is_error 由 response 形态判定：带非 null "error" 键视为失败
+        let is_error = res
+            .response
+            .get("error")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        out.push(Outbound {
+            sse: Some(SseEvent::ToolCallFinished {
+                call_id: result_id.clone(),
+                tool: res.name.to_string(),
+                is_error,
+                summary: summarize(res.response),
+            }),
+            row: Some(row_json(
+                EventKind::TOOL_RESULT,
+                res.name,
+                serde_json::json!({ "callId": result_id, "response": res.response, "isError": is_error }),
+            )),
+        });
+    }
+
+    // ③ 审批确认（与 REST approve 组成回路）
+    if let Some(req) = &effective.actions.tool_confirmation {
+        let preview = preview_governor().govern(&req.args.to_string());
+        out.push(Outbound {
+            sse: Some(SseEvent::ApprovalRequested {
+                run_id: run_id.to_string(),
+                tool: req.tool_name.clone(),
+                preview,
+            }),
+            row: Some(row_json(
+                EventKind::APPROVAL_REQUESTED,
+                &req.tool_name,
+                req.args.clone(),
+            )),
+        });
+    }
+
+    // ④ 压缩 / steer
+    if let Some(cmp) = &effective.actions.compaction {
+        // 3.0.0 的事件无"压缩前用量"字段，用摘要内容的 token 估算作 used_after 展示值
+        let used_after = adk_core::intra_compaction::estimate_content_tokens(
+            std::slice::from_ref(&cmp.compacted_content),
+            4,
+        );
+        out.push(Outbound {
+            sse: Some(SseEvent::ContextCompacted {
+                used_before: used_after,
+                used_after,
+            }),
+            row: Some(row_json(
+                EventKind::COMPACTED,
+                "compaction",
+                serde_json::json!({}),
+            )),
+        });
+    }
+    if let Some(marker) = &effective.actions.steering {
+        out.push(Outbound {
+            sse: Some(SseEvent::SteerAccepted {
+                note: format!("steer {} 已注入", marker.steer_id),
+            }),
+            row: Some(row_text(EventKind::STEER, "steer", Some(EventRole::USER))),
+        });
+    }
+
+    // ⑤ 用量
+    if let Some(u) = &effective.llm_response.usage_metadata {
+        out.push(Outbound {
+            sse: Some(SseEvent::ContextUsage {
+                used: u.total_token_count.max(0) as u64,
+                window,
+            }),
+            row: Some(NewSessionEvent {
+                kind: EventKind::USAGE,
+                role: Some(EventRole::SYSTEM),
+                agent_path: String::new(),
+                text: None,
+                content_ref: None,
+                content_digest: None,
+                meta: Some(serde_json::json!({
+                    "prompt": u.prompt_token_count,
+                    "candidates": u.candidates_token_count,
+                    "total": u.total_token_count,
+                })),
+                input_tokens: Some(u.prompt_token_count),
+                output_tokens: Some(u.candidates_token_count),
+            }),
+        });
+    }
+
+    out
+}
+
+/// 抽取事件正文里的文本/思考块（非空才收）。
+fn collect_text(event: &Event, texts: &mut Vec<String>, thinks: &mut Vec<String>) {
+    if let Some(c) = &event.llm_response.content {
+        for p in &c.parts {
+            match p {
+                adk_core::Part::Text { text } if !text.is_empty() => texts.push(text.clone()),
+                adk_core::Part::Thinking { thinking, .. } if !thinking.is_empty() => {
+                    thinks.push(thinking.clone())
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 文本落库行（MESSAGE/THINKING/STEER 等；正文存 text 列）。
+pub fn row_text(kind: i16, text: &str, role: Option<i16>) -> NewSessionEvent {
+    NewSessionEvent {
+        kind,
+        role,
+        agent_path: String::new(),
+        text: Some(text.to_string()),
+        content_ref: None,
+        content_digest: None,
+        meta: None,
+        input_tokens: None,
+        output_tokens: None,
+    }
+}
+
+fn row_json(kind: i16, name: &str, payload: serde_json::Value) -> NewSessionEvent {
+    NewSessionEvent {
+        kind,
+        role: Some(EventRole::TOOL),
+        agent_path: String::new(),
+        text: Some(name.to_string()),
+        content_ref: None,
+        content_digest: None,
+        meta: Some(payload),
+        input_tokens: None,
+        output_tokens: None,
+    }
+}
+
+fn summarize(response: &serde_json::Value) -> String {
+    let s = response.to_string();
+    s.chars().take(200).collect()
+}

@@ -2984,6 +2984,7 @@ git add -A && git commit -m "feat(storage): object_store 封装（local fsync/s3
   - `pub async fn append(&self, session_id: uuid::Uuid, events: &mut Vec<NewSessionEvent>) -> AppResult<()>`（>64KB 先落 blob 再事务；ordinal 事务内 MAX+1 单调分配；大块事件处理后回写 `content_ref`/`content_digest` 并清空 `text`——`&mut` 的用途）
   - `pub async fn read(&self, session_id: uuid::Uuid, after_ordinal: i64, limit: u64) -> AppResult<Vec<SessionEvent>>`（增量游标 `ordinal > after` 升序 limit；外置行读回 blob 并按 digest 校验，不一致报 9102 语义错误）
   - `pub async fn fork(&self, src_session: uuid::Uuid, at_ordinal: i64) -> AppResult<Vec<SessionEvent>>`（前缀寻址原语：读 `ordinal <= at_ordinal` 的前缀事件，零复制——新 session 行由调用方（session 域）先建好 fork_session_id/fork_ordinal 再来读前缀）
+  - `pub async fn truncate_after(&self, session_id: uuid::Uuid, after_ordinal: i64) -> AppResult<u64>`（截断原语：删除 `ordinal > after_ordinal` 的事件、回收其外置 blob，返回删除行数——会话 rewind 的存储侧支撑，由第 3 份计划 session-store 消费；契约扩点 2026-12-05 补注）
   - `transcript::{SessionEventRecord, NewSessionEvent, SessionEvent}`（`pub type SessionEvent = SessionEventRecord;`）：字段 `kind: i16 / role: Option<i16> / agent_path: String / text: Option<String> / content_ref: Option<String> / content_digest: Option<[u8; 32]> / meta: Option<serde_json::Value> / input_tokens: Option<i32> / output_tokens: Option<i32>`（Record 另含 `session_id: Uuid / ordinal: i64 / created_at: DateTimeUtc`）
   - `transcript::{EventKind, EventRole}`（i16 常量组，15 种 kind 与 4 种 role，与设计 §2.2/§4.1 映射表一致）
   - `pub const INLINE_LIMIT: usize = 64 * 1024;`
@@ -3212,7 +3213,7 @@ db-core = { workspace = true, features = ["test-support"] }
 //! 写入路径（§3.4）：① 大块先落 blob（内容寻址 key，digest 命名——先于事务、
 //! 不依赖 ordinal 分配）→ ② DB 事务提交引用。①后崩溃=孤儿 blob 由 GC 回收；
 //! ②前崩溃=DB 无引用、会话不完整但不损坏。
-//! 消费者：agent-core（运行时事件写入）与 session（回放/级联删除）；
+//! 消费者：agent（运行时事件写入）与 session（回放/级联删除）；
 //! fork 语义归 session，本 crate 只提供前缀寻址读取原语。
 use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
@@ -4369,7 +4370,7 @@ git add -A && git commit -m "ci(db): 三库迁移矩阵（MySQL/PG 容器 job + 
   - `db_migration::migrate(&db_core::Database) -> AppResult<()>`；22 表 + 分区分支（MySQL KEY/RANGE COLUMNS、PG HASH/RANGE+DEFAULT）；`COORDINATOR_TABLES` 导出
   - `db_entities`：§2.2 全部表实体 + TenantScoped 元数据 + 规范 1-13 注释落位（UUIDv7 主键、复合主键、nullable-unique、哨兵 session_id、prefix_digest、FK 豁免①②）
   - `storage::ObjectStorage`：`new(&StorageSection)` / `put/get/delete/exists` / `normalize_key/event_key/attachment_key` / `scan_orphans(Duration)` + `purge(&[String])`；local `with_fsync(true)`
-  - `transcript::TranscriptStore`：`new(Database, ObjectStorage)` / `append(Uuid, &mut Vec<NewSessionEvent>)` / `read(Uuid, i64, u64)` / `fork(Uuid, i64)`；`SessionEventRecord`/`NewSessionEvent`/`SessionEvent` 别名与 64KB 阈值
+  - `transcript::TranscriptStore`：`new(Database, ObjectStorage)` / `append(Uuid, &mut Vec<NewSessionEvent>)` / `read(Uuid, i64, u64)` / `fork(Uuid, i64)` / `truncate_after(Uuid, i64) -> AppResult<u64>`（rewind 截断原语，契约扩点）；`SessionEventRecord`/`NewSessionEvent`/`SessionEvent` 别名与 64KB 阈值
   - `kv_core::{Cache, PubSub, Queue, Capability, BackendDescriptor, Message, Subscription}`；无 Lock trait（互斥归 lease）
   - `kv_memory::{MemoryCache, MemoryPubSub, MemoryQueue}`
   - `lease::{LeaseStore, LeaseGuard}`：`new(Database)` / `acquire(key, owner, ttl) -> Option<LeaseGuard>` / `renew(&guard, ttl) -> bool` / `release(&guard)` / `is_held(key) -> bool`；generation 单调 fencing

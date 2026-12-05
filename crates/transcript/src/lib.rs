@@ -3,7 +3,7 @@
 //! 写入路径（§3.4）：① 大块先落 blob（内容寻址 key，digest 命名——先于事务、
 //! 不依赖 ordinal 分配）→ ② DB 事务提交引用。①后崩溃=孤儿 blob 由 GC 回收；
 //! ②前崩溃=DB 无引用、会话不完整但不损坏。
-//! 消费者：agent-core（运行时事件写入）与 session（回放/级联删除）；
+//! 消费者：agent（运行时事件写入）与 session（回放/级联删除）；
 //! fork 语义归 session，本 crate 只提供前缀寻址读取原语。
 use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
@@ -217,6 +217,19 @@ impl TranscriptStore {
             out.push(self.hydrate(r).await?);
         }
         Ok(out)
+    }
+
+    /// 截断：删除 ordinal > after_ordinal 的全部行，返回删除行数。
+    /// rewind 语义（设计 §4.1 回滚）：保留 target 事件本身，删其后缀。
+    /// 外置 blob 不在本方法回收（孤儿 GC 由 storage::scan_orphans/purge 兜底，§3.4）。
+    pub async fn truncate_after(&self, session_id: Uuid, after_ordinal: i64) -> AppResult<u64> {
+        let res = db_entities::session_events::Entity::delete_many()
+            .filter(db_entities::session_events::Column::SessionId.eq(session_id))
+            .filter(db_entities::session_events::Column::Ordinal.gt(after_ordinal))
+            .exec(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected)
     }
 
     /// DB 行 → 读出 DTO：外置行读 blob + digest 校验，text 无感还原。
