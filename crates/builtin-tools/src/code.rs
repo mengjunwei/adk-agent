@@ -72,13 +72,30 @@ fn lexical_escapes(root: &Path, joined: &Path) -> bool {
 }
 
 /// entry 是否位于 root 内：能 canonicalize 则按规范路径比较（权威判定），
-/// 失败按词法前缀。glob 模式含 `..` 组件时走真实目录遍历把遍历引到 root 外，
+/// 失败按词法组件归一（`..` 弹出深度、root 后深度为负即越界；绝对 entry 一律越界）。
+/// glob 模式含 `..` 组件时走真实目录遍历把遍历引到 root 外，
 /// `strip_prefix` 兜不住（`..` 作为字面组件仍匹配 root 前缀），故循环内逐 entry 前置校验。
-fn within_root(root: &Path, entry: &Path) -> bool {
-    if let (Ok(canon_root), Ok(canon_entry)) = (root.canonicalize(), entry.canonicalize()) {
-        return canon_entry.starts_with(&canon_root);
+/// `canon_root` 由调用方在循环外预算（避免逐 entry 重复系统调用）。
+fn within_root(root: &Path, entry: &Path, canon_root: Option<&Path>) -> bool {
+    if let (Some(cr), Ok(ce)) = (canon_root, entry.canonicalize()) {
+        return ce.starts_with(cr);
     }
-    entry.starts_with(root)
+    let root_len = root.components().count();
+    let mut depth: isize = 0;
+    for comp in entry.components().skip(root_len) {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => return false,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+        }
+    }
+    true
 }
 
 /// unified diff（`-`/`+` 前缀行，供 edit/write 回显）。
@@ -238,12 +255,13 @@ pub fn code_tools(
                         let limit =
                             args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
                         let full = glob_pattern(&root, pattern);
+                        let canon_root = root.canonicalize().ok();
                         let mut hits = Vec::new();
                         for entry in
                             glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))?
                         {
                             let Ok(p) = entry else { continue };
-                            if !within_root(&root, &p) {
+                            if !within_root(&root, &p, canon_root.as_deref()) {
                                 continue;
                             }
                             if let Ok(rel) = p.strip_prefix(&root) {
@@ -278,17 +296,20 @@ pub fn code_tools(
                     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
                     let mut hits = Vec::new();
                     let full = glob_pattern(&root, sub);
+                    let canon_root = root.canonicalize().ok();
                     for entry in glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))? {
                         let Ok(p) = entry else { continue };
                         if !p.is_file() { continue; }
                         // 前置校验：`..` 穿越的遍历结果不读、不回显（strip_prefix 兜不住字面 `..`）
-                        if !within_root(&root, &p) { continue; }
+                        if !within_root(&root, &p, canon_root.as_deref()) { continue; }
                         let Ok(text) = std::fs::read_to_string(&p) else { continue };
                         for (i, line) in text.lines().enumerate() {
                             if re.is_match(line) {
                                 let governed = gov.govern(line);
                                 hits.push(json!({
-                                    "path": p.strip_prefix(&root).map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                                    "path": gov.govern(
+                                        p.strip_prefix(&root).map(|x| x.to_string_lossy().to_string()).unwrap_or_default().as_str(),
+                                    ),
                                     "line": i + 1,
                                     "text": governed.chars().take(200).collect::<String>(),
                                 }));
