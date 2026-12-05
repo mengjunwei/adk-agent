@@ -39,7 +39,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 llm = { workspace = true, features = ["test-support"] }
-db-core = { workspace = true, features = ["test-support"] }
+# 三库贯通矩阵（three_db_test）：postgres/mysql 驱动仅测试期编译（#[ignore] + env 门控），
+# SQLite（default）为主路径随时可跑
+db-core = { workspace = true, features = ["test-support", "postgres", "mysql"] }
 db-migration.workspace = true
 db-entities.workspace = true
 storage.workspace = true

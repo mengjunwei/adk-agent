@@ -98,8 +98,8 @@ impl AttachmentNormalizer {
     #[cfg(feature = "image")]
     fn image_part(&self, input: &AttachmentInput) -> AppResult<Part> {
         use image::ImageFormat;
+        use image::Limits;
         use image::imageops::FilterType;
-        use image::io::Limits;
         use std::io::Cursor;
         use util::AppError;
 
