@@ -3074,7 +3074,8 @@ impl SessionRouter {
 
     /// 执行节点周期续租（心跳回路调用）：续 assignment 行的 lease_expires_at。
     /// 注：lease 表租约的 guard 续约（LeaseStore::renew 需持有 LeaseGuard）归执行路径
-    /// （agent-core 运行时装配）——本路由以 assignment 行为主事实，租约为接管仲裁兜底
+    /// （agent 运行时装配；契约 D 默认实现 agent::StoreSessionLease，key 同为 session:{session_id}）——
+    /// 本路由以 assignment 行为主事实，租约为接管仲裁兜底
     /// （接管方经 acquire 抢占过期租约，fencing generation 单调保安全，设计 §3.1）。
     pub async fn heartbeat(&self, session_id: Uuid) -> AppResult<()> {
         let Some(m) = self.row(session_id).await? else {

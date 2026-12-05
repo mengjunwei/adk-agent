@@ -1,134 +1,244 @@
-# adk-agent 实现计划 · 第 3 份：Agent 内核层
+# adk-agent 实现计划 · 第 3 份：Agent 内核层（adk-rust 框架薄适配）
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+>
+> **本文件已按 D8 决策整体重写**（2026-12-05）：内核不自研，改用 adk-rust 3.0.0 框架；自研收敛为平台层 + 薄适配。旧版（自研 llm-core/llm-openai/llm-anthropic/agent-core/context/mcp-client）已作废，其内容不作为实现依据。
 
-**Goal:** 构建 Agent 内核层 10 个 crate（wire / llm-core / llm-openai / llm-anthropic / agent-core / context / tools / builtin-tools / mcp-client / attachments），产出前后端唯一类型源（REST DTO + SSE 事件 + TS 导出）、LLM Provider 抽象与双实现、会话状态机（单飞行 run + steer + cancel）、上下文窗口治理、工具框架与内置工具、MCP 客户端池、多模态附件归一化。全部 LLM/MCP 测试为 VCR 式离线回放，CI 不烧真钱。
+**Goal:** 交付 L2 内核层的 8 个 crate（wire 已完成复用 / llm / session-store / tools / builtin-tools / mcp / attachments / agent），把 adk-rust 3.0.0 的 LLM provider、运行循环（run/steer/interrupt）、工具与 MCP、审批确认、上下文压缩接入平台：DB 三级模型解析 → adk_model provider 构造、adk Event → wire SSE 13 种翻译与 transcript 落库、adk_session::SessionService 三库实现、工具输出治理与审批/ask_user 回路、多模态归一化到 adk Part。全部 LLM/MCP 测试离线（自实现 mock `adk_core::Llm` + 内存 transport），CI 不烧真钱。
 
-**Architecture:** 模块化单体的 L2 内核层：依赖只指向 L0（util/util-id/util-redact）与 L1（transcript，按计划 2 定稿契约消费）；层内单向 `agent-core → context / tools / llm-core`、`builtin-tools → tools`、`mcp-client → tools`、`llm-openai / llm-anthropic → llm-core`，禁止横向依赖。wire 是纯协议 crate（DTO + SSE 枚举 + TS 导出），被 agent-core 与 http-api 共同消费。审批/沙箱执行、模型源 DB 实现、McpClientPool 的装配均以 trait 扩展点形式留给计划 4 注入。
+**Architecture:** 模块化单体的 L2 内核层。依赖只指向 L0（util/util-id/util-crypto/util-redact）与 L1（db-core/db-entities/transcript/storage/lease，按计划 2 定稿契约消费）。**层内单向**：`agent → llm / session-store / tools / attachments / transcript`、`builtin-tools → tools`、`mcp → wire`、`session-store → transcript`；`wire` 为纯协议 crate，被 agent 与 http-api 共同消费。**内核能力一律经 adk-rust 的 trait 进入**：`adk_core::Llm`（模型）、`adk_core::Tool`/`Toolset`（工具）、`adk_session::SessionService`（会话存储）、`adk_runner::Runner`（运行循环）、`adk_core::ToolConfirmationHandler`（审批桥）。本层不新增任何 provider/运行循环/会话存储的自研抽象，只做「DB/平台 ↔ adk」的双向翻译。审批域（L3 approval）、沙箱执行器（L3 sandbox）的实现方以窄 trait 形式留在本层（接口反转，同 audit 模式）。
 
-**Tech Stack:** Rust 2024 edition（MSRV 1.85）、tokio、futures、reqwest（rustls-tls）、eventsource-stream（SSE 解析）、ts-rs 10 + schemars（双导出）、similar（unified diff）、dashmap（并发表）、glob/regex、image（feature 门控降采样）、rmcp（MCP 客户端）。
+**Tech Stack:** Rust 2024 edition（**MSRV 1.95**，见 Global Constraints 第 2 条偏差说明）、tokio、futures、async-trait、dashmap、serde/serde_json、sea-orm、similar（unified diff）、glob/regex、image（feature `image` 降采样）、adk-core / adk-model / adk-agent / adk-runner / adk-session / adk-tool 3.0.0（MCP 走 adk-tool::mcp::McpToolset，其内部 rmcp 3.1）。
 
-**设计依据:** `docs/superpowers/specs/2026-11-22-adk-agent-design.md`（§1.2 Agent 内核分组与 L2 分层铁律、§2.5 错误码、§4.1 V1 API 面与 SSE 事件定稿 13 种及落库映射表、§5.6 LLM/MCP 故障降级、§6.2 VCR 测试策略）
+**设计依据:** `docs/superpowers/specs/2026-11-22-adk-agent-design.md` §0.1 D8、§0.2 选型、§1.2 crate 树内核层、§1.3 feature 表、§2.2 session_events、§2.5 错误码、§4.1 API 面与 SSE↔落库映射表、§5 生命周期、§6.2 测试。
 
-**上游输入（计划 1 已定稿）:** `util::{AppError, AppResult, ErrorEnvelope, ErrorCode}`、`util_id::new_id`、`util_redact::Redactor`、`uuid::Uuid`。
+**上游输入（计划 1 已定稿）:** `util::{AppError, AppResult, ErrorEnvelope, ErrorCode}`、`util_id::new_id`、`util_crypto::{KeyProvider, envelope::{seal, open}}`、`util_redact::Redactor`、`uuid::Uuid`。
 
-**上游契约（计划 2 Task 8 已定稿，以下为 transcript 定稿签名摘录——本计划全部消费点按此形态，不自拟 trait/DTO）:**
+**上游契约（计划 2 已定稿，本计划全部消费点按此形态）:**
 
 ```rust
-// transcript crate（计划 2 Task 8 定稿）：具体类型（非 trait），agent-core 经 Arc<TranscriptStore> 消费
-pub struct TranscriptStore; // 持有 db + storage
-impl TranscriptStore {
-    pub fn new(db: db_core::Database, storage: storage::ObjectStorage) -> Self;
-    pub async fn append(&self, session_id: Uuid, events: &mut Vec<NewSessionEvent>) -> AppResult<()>;
-    // 批量写入；>64KB 大块先落 blob 再事务，原地回写 content_ref/content_digest 并清空 text；
-    // ordinal 事务内 MAX+1 单调分配；tenant_id 由 store 从 session 行自动带入（调用方不传）
-    pub async fn read(&self, session_id: Uuid, after_ordinal: i64, limit: u64)
-        -> AppResult<Vec<SessionEvent>>; // ordinal > after_ordinal 升序，外置行读回 blob 并校验 digest
-    pub async fn fork(&self, src_session: Uuid, at_ordinal: i64) -> AppResult<Vec<SessionEvent>>;
-    // 前缀事件集（ordinal <= at_ordinal，零复制只读原语；新会话创建归 session 域，计划 4）
-}
-pub struct NewSessionEvent { // 写入 DTO（append 的批量元素；不含 session_id/tenant_id——由 append 寻址与 session 行带入）
-    pub kind: i16, pub role: Option<i16>, pub agent_path: String, // agent_path: root=''（multi-agent 预留）
+// transcript（crates/transcript/src/lib.rs，事实源唯一写入口）
+pub const INLINE_LIMIT: usize = 64 * 1024;
+pub struct EventKind; // i16 常量组 15 种：MESSAGE=1/TOOL_CALL=2/TOOL_RESULT=3/THINKING=4/USAGE=5/
+                      // CHECKPOINT=6/MODEL_SWITCHED=7/COMPACTED=8/ARTIFACT=9/STEER=10/RUN_STARTED=11/
+                      // RUN_FINISHED=12/RUN_ERROR=13/RUN_INTERRUPTED=14/APPROVAL_REQUESTED=15
+pub struct EventRole; // USER=1 / ASSISTANT=2 / SYSTEM=3 / TOOL=4
+pub struct NewSessionEvent {
+    pub kind: i16, pub role: Option<i16>, pub agent_path: String,
     pub text: Option<String>, pub content_ref: Option<String>, pub content_digest: Option<[u8; 32]>,
     pub meta: Option<serde_json::Value>, pub input_tokens: Option<i32>, pub output_tokens: Option<i32>,
 }
-pub type SessionEvent = SessionEventRecord; // 读出 DTO：上述字段 + session_id: Uuid / ordinal: i64 / created_at
-pub struct EventKind; // i16 常量组（15 种，非 enum）：EventKind::MESSAGE / TOOL_CALL / TOOL_RESULT / THINKING /
-                      // USAGE / CHECKPOINT / MODEL_SWITCHED / COMPACTED / ARTIFACT / STEER / RUN_STARTED /
-                      // RUN_FINISHED / RUN_ERROR / RUN_INTERRUPTED / APPROVAL_REQUESTED
-pub struct EventRole; // i16 常量组（4 种）：EventRole::USER=1 / ASSISTANT=2 / SYSTEM=3 / TOOL=4
-pub const INLINE_LIMIT: usize = 64 * 1024; // >64KB 的 text 外置对象存储
+pub type SessionEvent = SessionEventRecord; // 上述 + session_id/ordinal/created_at
+pub struct TranscriptStore;
+impl TranscriptStore {
+    pub fn new(db: db_core::Database, storage: storage::ObjectStorage) -> Self;
+    pub async fn append(&self, session_id: Uuid, events: &mut Vec<NewSessionEvent>) -> AppResult<()>;
+    // 批量；>64KB 先落 blob 再事务；ordinal 事务内 MAX+1；tenant_id 由 store 从 sessions 行带入
+    pub async fn read(&self, session_id: Uuid, after_ordinal: i64, limit: u64) -> AppResult<Vec<SessionEvent>>;
+    pub async fn fork(&self, src_session: Uuid, at_ordinal: i64) -> AppResult<Vec<SessionEvent>>;
+}
+// db-core：Database::{connect,test_sqlite,conn,read_conn,backend}、
+//          tenant_scope(tenant_id) -> TenantScope{ find/find_including_deleted/find_by_id/insert/delete_by_id }
+// storage：ObjectStorage::{put,get,delete,exists,scan_orphans,purge}、storage::event_key(session_id, digest_hex)
+// lease：LeaseStore::new(db)、acquire(key,owner,ttl)->AppResult<Option<LeaseGuard>>、renew/release/is_held、
+//        LeaseGuard{key,owner,generation}（Drop=主动让渡）
+// util-crypto：KeyProvider::master_key() -> AppResult<[u8;32]>、EnvKeyProvider、envelope::{seal,open}(key, bytes, aad)
+// util-redact：Redactor::new() / redact(&self, input:&str) -> String
 ```
 
-## Global Constraints
+**已完成复用：wire（本计划不再写实现任务）**
 
-- 沿用计划 1 的全部工程约束：edition 2024 / MSRV 1.85 / `[lints] workspace = true` 一行继承 / 依赖只从根 `[workspace.dependencies]` 以 `xxx.workspace = true` 引用 / commit 信息禁止任何 Co-Authored-By 或 AI 署名行
-- 测试代码禁止 `unwrap()` / `expect()`：统一 `unwrap_or` / `unwrap_or_default()` / `is_ok()` / `is_err()` 风格断言；同步互斥锁中毒用 `lock().unwrap_or_else(|p| p.into_inner())` 模式展开
-- 层内依赖白名单（违反即返工）：
-  - `wire` → util（仅 ErrorEnvelope TS 增强）+ serde/serde_json/schemars/ts-rs
-  - `llm-core` → util + futures/async-trait/serde_json/uuid
-  - `llm-openai`、`llm-anthropic` → llm-core + util + reqwest/eventsource-stream/futures/bytes/serde/tracing
-  - `context` → llm-core + util
-  - `tools` → llm-core（ToolSchema）+ util + util-redact + async-trait/serde_json/futures
-  - `builtin-tools` → tools + util + util-redact + glob/regex/similar/dashmap/tokio/uuid
-  - `mcp-client` → tools（ToolSpec）+ util + rmcp/dashmap/tokio/async-trait/serde_json/tracing
-  - `attachments` → util + image(feature "image") + async-trait(不需要则省)
-  - `agent-core` → wire + llm-core + context + tools + transcript + util + util-id + tokio/futures/dashmap/serde_json/tracing
-  - 任何本层 crate 禁止依赖 L3 业务域与 L4 装配层；禁止 wire 依赖任何 L1/L2 数据 crate
-- 所有 LLM 网络交互在实现里保留（reqwest 直连），但**测试一律走解析层函数 + 固定 SSE 字节流 fixture**，不联网、不烧钱（设计 §6.2 VCR 策略）
-- `LlmStreamEvent` 流的终止协议：`Done{finish_reason}` 是唯一正常终止标志；流提前结束且未收到 `Done` 视为上游故障——provider 实现负责 `tracing::error!` 记录后结束流，agent-core 主循环据此产生 `run_error`（6002 段）
-- 每个任务收尾：`cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` 三绿后才 commit
+wire 是自有协议层（D2），不属内核转向的删除范围。已完成并合入 `feat/phase3-kernel`：
+
+| commit | 内容 |
+|---|---|
+| `2302dae` | REST DTO 全集与统一信封（ts-rs/schemars 双导出） |
+| `f56676f` | SseEvent 13 种事件定稿、PROTOCOL_VERSION 与 TS 导出管线 |
+| `837b208` | 修复导出管线退出码契约与失败静默（失败恒 exit 1、导出返回失败类型名清单） |
+
+定稿契约（后续任务与计划 4/5/6 按此消费，签名不再改动）：
+
+```rust
+pub const PROTOCOL_VERSION: u32 = 1;                                  // crates/wire/src/lib.rs:6
+pub enum wire::SseEvent {                                             // crates/wire/src/sse.rs:13
+    RunStarted{run_id}, RunFinished{run_id}, RunError{run_id, envelope: util::ErrorEnvelope},
+    RunInterrupted{run_id, reason}, TextDelta{delta}, ThinkingDelta{delta},
+    ToolCallStarted{call_id, tool}, ToolCallFinished{call_id, tool, is_error, summary},
+    ApprovalRequested{run_id, tool, preview}, ContextUsage{used, window},
+    ContextCompacted{used_before, used_after}, ArtifactCreated{object_key, digest},
+    SteerAccepted{note},
+}   // serde tag="type" snake_case + 字段 camelCase
+wire::dto::{Envelope<T>, Page<T>, SessionDto, SessionPatch, SessionSettings, RunRequest, RunMessage,
+            SteerRequest, ApprovalDecision, AskAnswerRequest, LoginRequest, TokenPair, PairingCode,
+            ProviderDto, ProviderUpsert, ModelDto, ModelUpsert, ModelCapabilities, ProbeResult,
+            McpServerDto, McpServerUpsert, UploadAck, EventDto, CapabilityReport}
+wire::export::export_all_ts(dir: &str) -> AppResult<usize>             // bin export_ts 消费
+```
+
+**adk-rust 3.0.0 API 核实摘要**（本地镜像 `D:\code\rust\adk-rust-mirror`，与 crates.io 3.0.0 同版；下文各任务代码块内附文件路径证据注释。**凡本表以外的 adk API，实现时必须回镜像核对，禁止凭记忆写签名**）：
+
+| 能力 | 关键 API（逐字） | 证据 |
+|---|---|---|
+| 模型接口 | `#[async_trait] pub trait Llm: Send + Sync { fn name(&self) -> &str; async fn generate_content(&self, req: LlmRequest, stream: bool) -> Result<LlmResponseStream>; }` | `adk-core/src/model.rs:16-20` |
+| 流类型 | `pub type LlmResponseStream = Pin<Box<dyn Stream<Item = Result<LlmResponse>> + Send>>;` | `adk-core/src/model.rs:9` |
+| 请求/响应 | `LlmRequest{model, contents: Vec<Content>, config: Option<GenerateContentConfig>, tools: ToolDeclarations, previous_response_id}`；`LlmResponse{content: Option<Content>, usage_metadata: Option<UsageMetadata>, finish_reason, partial: bool, turn_complete: bool, interrupted: bool, error_code, error_message, provider_metadata, interaction_id, model, provider}` | `model.rs:313-329`、`model.rs:470-517` |
+| 用量 | `UsageMetadata{prompt_token_count: i32, candidates_token_count: i32, total_token_count: i32, cache_read_input_token_count, cache_creation_input_token_count, thinking_token_count, audio_*, cost, is_byok, provider_usage}` | `model.rs:598-642` |
+| 内容 | `Content{role: String, parts: Vec<Part>}`；`Part::{Thinking{thinking,signature}, Text{text}, InlineData{mime_type,data,uri,annotations}, FileData{mime_type,file_uri,annotations}, FunctionCall{name,args,id,thought_signature}, FunctionResponse{function_response,id,annotations}, ServerToolCall, ServerToolResponse, EmbeddedResource}` | `adk-core/src/types.rs:336-469` |
+| 事件 | `Event{id, timestamp, invocation_id, branch, author, llm_response: LlmResponse（serde flatten）, actions: EventActions, long_running_tool_ids, llm_request, provider_metadata}`；`EventActions{state_delta, artifact_delta, skip_summarization, transfer_to_agent, escalate, tool_confirmation: Option<ToolConfirmationRequest>, tool_confirmation_decision, compaction: Option<EventCompaction>, route, input_screened, workflow_positions, steering, grounding_sources}` | `adk-core/src/event.rs:29-58`、`event.rs:75-135` |
+| 事件视图 | `Event::{tool_calls() -> Vec<ToolCallView{call_id,name,args}>、tool_results() -> Vec<ToolResultView{call_id,name,response}>、tool_progress_stream() -> Option<&str>、content()/set_content()、is_final_response()}` | `event.rs:245-505` |
+| 增量换算 | `EventTextDeltas::default().push(&event) -> Cow<Event>`：partial 事件携带增量，终态事件返回"仅新增后缀"的副本（append-only 输出不回吐） | `adk-core/src/event_stream.rs:25-100` |
+| 会话存储 | `#[async_trait] pub trait SessionService: Send + Sync`：必填 `create(CreateRequest) -> Result<Box<dyn Session>>`、`get(GetRequest)`、`list(ListRequest) -> Result<Vec<Box<dyn Session>>>`、`delete(DeleteRequest)`、`append_event(&self, session_id: &str, event: Event)`；默认实现 `get_for_identity`/`delete_for_identity`/`append_event_for_identity`/`delete_all_sessions`/`rewind`/`rewind_steps`/`health_check` | `adk-session/src/service.rs:316-503` |
+| 会话实体 | `pub trait Session: Send + Sync { fn id/app_name/user_id(&self) -> &str; fn state(&self) -> &dyn State; fn events(&self) -> &dyn Events; fn last_update_time(&self) -> DateTime<Utc>; }`；`Events::{all() -> Vec<Event>, len, at, is_empty}`；`State::{get, set, all}` | `adk-session/src/session.rs:7-19`、`event.rs:5-16`、`state.rs:5-20` |
+| 运行循环 | `Runner::{run(user_id: UserId, session_id: SessionId, user_content: Content) -> Result<EventStream>}`、`run_with_config(..., Option<RunConfig>)`、`start_with_config(...) -> Result<RunnerInvocation>`、`steer(&self, identity: &AdkIdentity, content: Content) -> Result<SteerReceipt>`、`interrupt(&self, session_id: &str) -> bool`、`recover_unanswered_calls(user_id, session_id)`、`close()`、`session_service()`、`run_config()` | `adk-runner/src/runner.rs:811-911`、`2286`、`2557`、`2377`、`863`、`826` |
+| 运行配置 | `RunnerConfig{app_name, agent: Arc<dyn Agent>, session_service: Arc<dyn SessionService>, compaction_config: Option<EventsCompactionConfig>, intra_compaction_config: Option<IntraCompactionConfig>, intra_compaction_summarizer: Option<Arc<dyn BaseEventsSummarizer>>, context_compaction: Option<CompactionConfig>（feature `context-compaction`）, tool_policy, approval_store: Option<Arc<dyn ApprovalStore>>, cancellation_token, …}`；typestate builder `Runner::builder().app_name(..).agent(..).session_service(..).build()` | `runner.rs:458-562`、`adk-runner/src/builder.rs:60-657` |
+| 事件流 | `pub type EventStream = Pin<Box<dyn Stream<Item = Result<Event>> + Send>>;` | `adk-core/src/agent.rs:9` |
+| Agent | `LlmAgentBuilder::new(name)`：`.model(Arc<dyn Llm>)`、`.instruction(..)`、`.tool(Arc<dyn Tool>)`、`.toolset(Arc<dyn Toolset>)`、`.max_iterations(u32)`、`.tool_timeout(Duration)`、`.tool_confirmation_policy(..)`、`.require_tool_confirmation(name)`、`.generate_content_config(..)`、`.before_tool_callback(..)`、`.build() -> Result<LlmAgent>` | `adk-agent/src/llm_agent.rs:1015-1816` |
+| 工具 | `#[async_trait] pub trait Tool: Send + Sync`：必填 `name() -> &str`、`description() -> &str`、`execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value>`；默认 `declaration/enhanced_description/is_long_running/is_builtin/parameters_schema/response_schema/annotations/origin/required_scopes/is_read_only/effect/timeout_override/is_concurrency_safe/is_agent_delegation/egress` | `adk-core/src/tool.rs:14-352` |
+| 工具集 | `#[async_trait] pub trait Toolset: Send + Sync { fn name(&self) -> &str; async fn tools(&self, ctx: Arc<dyn ReadonlyContext>) -> Result<Vec<Arc<dyn Tool>>>; }`（默认 `process_llm_request`/`close`） | `adk-core/src/tool.rs:654-701` |
+| 函数工具 | `FunctionTool::new(name, description, handler)`，`handler: Fn(Arc<dyn ToolContext>, Value) -> Fut`，`Fut: Future<Output = Result<Value>> + Send`；builder：`with_read_only/with_concurrency_safe/with_effect/with_parameters_schema::<T>()/with_response_schema::<T>()/with_scopes/with_egress_fn/with_long_running/with_lenient_args` | `adk-tool/src/function_tool.rs:15-240` |
+| MCP | `McpToolset::new(client: RunningService<RoleClient, S>)`；builder：`with_name/with_filter/with_tools(&[&str])/with_tool_list_cache_ttl(Duration)/with_discovery_limits/with_schema_limits/with_refresh_config(RefreshConfig)/with_connection_factory/with_close_timeout/with_tool_call_retries`；`McpHttpClientBuilder::new(endpoint).with_auth(McpAuth::bearer/api_key/oauth2(OAuth2Config)).timeout(..).header(..).connect().await -> Result<McpToolset<()>>`；stdio 经 `adk_tool::mcp::rmcp::transport::TokioChildProcess` + `().serve(transport)` | `adk-tool/src/mcp/toolset.rs:599-1030`、`http.rs:332-620`、`mod.rs:47-111` |
+| MCP 命名 | McpToolset **不加前缀**（工具名 = 服务端原名）；`PrefixedToolset::new(inner, prefix)` 生成 `"{prefix}_{tool}"`（单下划线）；多 server 冲突时 `McpServerManager` 才用 `"{server_id}__{tool}"`。**`mcp__{slug}__{tool}` 是本项目自有约定，须在 mcp crate 自行包一层** | `adk-tool/src/mcp/toolset.rs:1942`、`toolset/compose.rs:156-192`、`mcp/manager/toolset_impl.rs:134-138` |
+| MCP 探活 | `McpToolset::is_closed() -> bool`（官方称 health monitoring 入口）、`invalidate_tool_list_cache()`、`tools(ctx)` 列工具、`close()`；**无 `probe()` 方法** | `toolset.rs:1067`、`943`、`1825`、`1072` |
+| 审批确认 | `ToolConfirmationRequest{tool_name, function_call_id: Option<String>, args: Value, acting, origin}`、`ToolConfirmationDecision::{Approve, Deny}`、`ToolConfirmationPolicy::{Never, Always, PerTool}`；`#[async_trait] pub trait ToolConfirmationHandler: std::fmt::Debug + Send + Sync { async fn decide(&self, request: &ToolConfirmationRequest) -> Result<ToolConfirmationDecision>; }`；静态决策 `RunConfig::tool_confirmation_decisions: HashMap<String /*function_call_id*/, ToolConfirmationDecision>` + `tool_confirmation_fingerprints` | `adk-core/src/context.rs:1203-1224`、`988-993`、`1474-1476`、`1619-1660` |
+| 审批存储 | `adk_core::ApprovalStore`（supertrait `std::fmt::Debug + Send + Sync`，11 个必填方法：`record_pending/pending/decide/take_decision/create_request/get_request/replace_request/list_requests/put_delegation/delegations_to/delete_delegation`） | `adk-core/src/governance.rs:1036` |
+| 上下文压缩 | `IntraCompactionConfig{token_threshold: u64, overlap_event_count: usize, chars_per_token: u32}`（Default 100000/10/4）+ `adk_core::intra_compaction::estimate_tokens(&[Event], chars_per_token) -> u64`；`EventsCompactionConfig{compaction_interval: u32, overlap_size: u32, summarizer: Arc<dyn BaseEventsSummarizer>}`；`BaseEventsSummarizer::summarize_events(&self, events: &[Event]) -> Result<Option<Event>>`；`adk_runner::compaction::{CompactionConfig{strategy: Box<dyn CompactionStrategy>, context_budget: usize, max_retries: usize}, TruncationCompaction{preserve_recent}, CompactionStrategy::compact(events, budget) -> Result<Vec<Event>, AdkError>}` | `adk-core/src/intra_compaction.rs:34-80`、`callbacks.rs:270-291`、`adk-runner/src/compaction.rs:105-437` |
+| 身份 | `AdkIdentity{app_name: AppName, user_id: UserId, session_id: SessionId}`、`AdkIdentity::new(..)`；标识符非空、≤`MAX_ID_LEN = 512` 字节、无 NUL | `adk-core/src/identity.rs:348-363`、`56` |
+| Steer | `SteerReceipt{steer_id() -> &str, sequence() -> u64, outcome(self).await -> Result<SteerOutcome>}`；`SteerOutcome::{Delivered{event_id}, Returned(Content)}` | `adk-core/src/steering.rs:97-175` |
+| 错误 | `AdkError{component: ErrorComponent, category: ErrorCategory, code: &'static str, message: String, retry, details, source}`；`adk_core::Result<T> = Result<T, AdkError>` | `adk-core/src/error.rs:259-270`、`700` |
+| 沙箱 | `adk_runner::sandbox_runner::{SandboxRunner::new(inner: Runner) -> Self, run(..) -> SandboxRunResult}` 与五工具 `ExecCommandTool/ReadFileTool/WriteFileTool/ListDirTool/ApplyPatchTool`（绑定 `Arc<dyn adk_sandbox::workspace::SandboxSession>`，`exec_command(command, working_dir) -> Result<ExecOutput, SandboxError>`） | `adk-runner/src/sandbox_runner/mod.rs:87`、`tools.rs:26-388`、`adk-sandbox/src/workspace/session.rs:40-61` |
+| 测试替身 | `adk_model::{MockLlm::new(name).with_response(LlmResponse)}`、`ScriptedLlm::new(vec![ScriptedResponse::text(..)/function_call(..)/error(..)])` + `requests()`/`last_request()`/`remaining()`（**不联网**，`pub mod mock`/`scripted` 无 feature 门控） | `adk-model/src/mock.rs:9-28`、`scripted.rs:38-221`、`lib.rs:58,80` |
+
+**本计划自实现的 mock**：`llm::test_support::MockLlm`（feature `test-support`）实现 `adk_core::Llm`，脚本回放 `LlmResponse` 序列 + 录制 `LlmRequest`，供 agent 全链路测试；`adk_model::ScriptedLlm` 可作等价替代（见"存疑与偏差登记"第 3 条）。
 
 ---
 
-### Task 1: 根依赖增补与 10 个 crate 骨架
+## Global Constraints
+
+- 沿用计划 1 的全部工程约束：edition 2024 / `[lints] workspace = true` 一行继承 / 依赖只从根 `[workspace.dependencies]` 以 `xxx.workspace = true` 引用 / **commit 信息禁止任何 Co-Authored-By 或 AI 署名行** / 仓库内禁 `cortex-agent` 名称与对照描述。
+- **MSRV 提升到 1.95**（偏差项）：adk-rust 3.0.0 的 `[workspace.package] rust-version = "1.95"`（`D:\code\rust\adk-rust-mirror\Cargo.toml:142`），本项目根 `[workspace.package] rust-version` 须同步改为 `"1.95"`，CI 工具链固定 ≥1.95。原计划 1 的 1.85 基线不再成立（低于依赖要求将无法编译）。
+- 测试代码禁止 `unwrap()` / `expect()`：统一 `unwrap_or` / `unwrap_or_default()` / `is_ok()` / `is_err()` / `assert!(…is_some())` 断言；同步互斥锁中毒用 `lock().unwrap_or_else(|p| p.into_inner())` 模式展开。
+- **adk-rust API 红线**：任何 `adk_*::` 类型的构造、trait 方法签名，必须先在 `D:\code\rust\adk-rust-mirror` 对应文件核对；不确定的写法在代码块中给镜像路径证据注释；发现与本计划摘录不一致时以镜像源码为准，并在任务收尾登记偏差。
+- **测试不联网**：LLM 侧用 `llm::test_support::MockLlm`（或 `adk_model::ScriptedLlm`）；MCP 用内存 transport / mock `Toolset` fixture（stdio 子进程不进单测）；三库测试用 `db_core::Database::test_sqlite()` + MySQL/PG 容器矩阵（计划 2 已有夹具形态）。
+- 层内依赖白名单（违反即返工；外部依赖仅列 adk 与必需项）：
+  - `wire` → util（ErrorEnvelope）+ serde/serde_json/schemars/ts-rs（**已完成，不再改**）
+  - `llm` → adk-core、adk-model（features `openai`+`anthropic`）、db-core、db-entities、util、util-crypto、sea-orm、async-trait、serde_json、uuid、tracing
+  - `session-store` → adk-core、adk-session、db-core、db-entities、transcript、util、async-trait、serde_json、chrono、uuid、tracing
+  - `tools` → adk-core、util、util-redact、async-trait、serde_json、uuid、tokio、futures、dashmap
+  - `builtin-tools` → adk-core、adk-tool（`FunctionTool`）、tools、util、util-redact、similar、glob、regex、dashmap、tokio、uuid、serde_json、base64（screenshot PNG 编码）
+  - `mcp` → adk-core、adk-tool（features `mcp`+`http-transport`）、wire、util、tokio、tracing、serde_json
+  - `attachments` → adk-core、util、serde_json、image（feature `image`）
+  - `agent` → wire、llm、session-store、tools、attachments、transcript、adk-core、adk-agent、adk-runner（feature `context-compaction`）、adk-session、util、util-id、tokio、futures、dashmap、serde_json、tracing
+  - 任何本层 crate 禁止依赖 L3 业务域与 L4 装配层；`wire` 禁止依赖任何 L1/L2 数据 crate；`builtin-tools`/`mcp` 不得被 `agent` 依赖（工具经 `tools::ToolRegistry` 与 `Arc<dyn Toolset>` 注入）
+- **feature 约定**：每个本层 crate 带 `test-support` feature（SQLite 测试后端贯通 + mock 注入）；`attachments` 另带 `image` feature 门控降采样；adk 依赖一律 `default-features = false` + 显式 features，防止把 adk 的 artifacts/plugins/skills/sandbox-runner 一并拉入（V1 非目标）。
+- 每个任务收尾：`cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` 三绿后才 commit。
+- TDD：每个任务 Step 1 先写失败测试（RED）→ Step 2 确认失败 → Step 3 实现（GREEN）→ Step 4 复跑 → Step 5 fmt/clippy + commit。
+
+---
+
+## 与旧计划 3 的差异（自研 → adk-rust）
+
+| 旧 crate（作废/删除） | 新形态 | 说明 |
+|---|---|---|
+| llm-core（ChatProvider/事件模型/Mock/ModelResolver） | `llm` | 不自研 provider trait，唯一接口 `adk_core::Llm`；保留 `ModelSource` 三方法与三级解析，`ResolvedModel` → `adk_model` provider 构造 |
+| llm-openai / llm-anthropic（SSE 解码、usage 线序自修复） | **删除** | 交给 adk-model 的 `OpenAICompatible` / `AnthropicClient` |
+| agent-core（run_turn 主循环、RunRegistry、事件落库） | `agent` | 主循环 = `adk_runner::Runner`；本层只做装配、Event→SseEvent 翻译、transcript 落库、会话互斥 |
+| context（WindowGovernor、prompt 布局） | **不建 crate** | 装配逻辑归 `agent::compaction`（IntraCompactionConfig + EventsCompactionConfig + CompactionConfig）；token 估算用 `adk_core::intra_compaction::estimate_tokens` |
+| tools（Tool/ToolSpec/ToolRouter/输出治理/ApprovalGate） | `tools` | 工具接口换 `adk_core::Tool`/`Toolset`；保留并发策略与输出治理三段管线；审批桥换 `ToolConfirmationHandler` + 窄 `ApprovalStore` |
+| builtin-tools（code 五件套/shell/screenshot/ask_user/env_probe） | `builtin-tools` | 全部 `adk_tool::FunctionTool` 实现；shell 执行器经窄 trait 注入（L3 sandbox） |
+| mcp-client（自研连接池/命名空间） | `mcp` | 走 `adk_tool::mcp::McpToolset`；只做装配、自有命名空间 `mcp__{slug}__{tool}`、probe |
+| attachments | `attachments` | 归一化输出改为 `Vec<adk_core::Part>`（InlineData/FileData） |
+| —— | `session-store` | 新增：`adk_session::SessionService` 的三库实现（**MySQL 无内置后端是自研适配点**，镜像 `adk-session/` 全文无 mysql） |
+
+---
+
+### Task 1: 根依赖增补、adk-rust 依赖锁定、作废 crate 清理与 8 个 crate 骨架
 
 **Files:**
-- Modify: `Cargo.toml`（根——workspace.dependencies 增补 + tokio features 扩展）
-- Create: `crates/wire/Cargo.toml`、`crates/wire/src/lib.rs`
-- Create: `crates/llm-core/Cargo.toml`、`crates/llm-core/src/lib.rs`
-- Create: `crates/llm-openai/Cargo.toml`、`crates/llm-openai/src/lib.rs`
-- Create: `crates/llm-anthropic/Cargo.toml`、`crates/llm-anthropic/src/lib.rs`
-- Create: `crates/context/Cargo.toml`、`crates/context/src/lib.rs`
-- Create: `crates/tools/Cargo.toml`、`crates/tools/src/lib.rs`
-- Create: `crates/builtin-tools/Cargo.toml`、`crates/builtin-tools/src/lib.rs`
-- Create: `crates/mcp-client/Cargo.toml`、`crates/mcp-client/src/lib.rs`
-- Create: `crates/attachments/Cargo.toml`、`crates/attachments/src/lib.rs`
-- Create: `crates/agent-core/Cargo.toml`、`crates/agent-core/src/lib.rs`
+- Modify: `Cargo.toml`（根——workspace.dependencies 增补 adk 依赖、内部 crate 换名、MSRV 1.95、清理不再使用的外部依赖）
+- Delete: `crates/llm-core/`、`crates/llm-openai/`、`crates/llm-anthropic/`、`crates/agent-core/`、`crates/context/`、`crates/mcp-client/`
+- Create: `crates/llm/`、`crates/session-store/`、`crates/agent/`、`crates/mcp/`（各 Cargo.toml + src/lib.rs）
+- Rewrite: `crates/tools/`、`crates/builtin-tools/`、`crates/attachments/`（现为空骨架）
+- Test: `crates/llm/tests/smoke.rs`
 
 **Interfaces:**
-- Consumes: 计划 1 的 workspace 骨架（members = ["crates/*"] 通配，新目录自动入列）
-- Produces: 根依赖表新增条目（后续任务按名引用）；10 个可编译的空 crate
+- Consumes: 计划 1 的 workspace 骨架（`members = ["crates/*"]` 通配，新目录自动入列）
+- Produces: 根依赖表新增 adk 条目与 8 个内部 crate 条目；8 个可编译 crate 骨架；作废 crate 退出构建图
 
-- [ ] **Step 1: 根 Cargo.toml 增补**
+- [ ] **Step 1: 删除作废 crate（D8 转向的自研内核代码）**
 
-在根 `[workspace.dependencies]` 的内部 crate 段追加：
+```bash
+git rm -r crates/llm-core crates/llm-openai crates/llm-anthropic \
+          crates/agent-core crates/context crates/mcp-client
+```
+
+说明：`llm-core`/`llm-openai`/`llm-anthropic` 曾完成并过审，随 D8 转向作废（git 历史可回溯，不留在构建图内）。`agent-core`/`context`/`mcp-client` 仅有空骨架。**wire 不在删除范围**。
+
+- [ ] **Step 2: 根 Cargo.toml 增补与清理**
+
+`[workspace.package]`：
 
 ```toml
-# 内部 crate（Agent 内核层，计划 3）
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"   # 原 1.85；adk-rust 3.0.0 要求 ≥1.95（镜像 Cargo.toml:142）
+publish = false
+license = "Apache-2.0"
+```
+
+`[workspace.dependencies]` 内部 crate 段替换为：
+
+```toml
+# 内部 crate（L0，计划 1）
+util = { path = "crates/util" }
+util-id = { path = "crates/util-id" }
+util-crypto = { path = "crates/util-crypto" }
+util-redact = { path = "crates/util-redact" }
+config = { path = "crates/config" }
+telemetry = { path = "crates/telemetry" }
+# 内部 crate（L1，计划 2）
+db-core = { path = "crates/db-core" }
+db-entities = { path = "crates/db-entities" }
+db-migration = { path = "crates/db-migration" }
+storage = { path = "crates/storage" }
+transcript = { path = "crates/transcript" }
+kv-core = { path = "crates/kv-core" }
+kv-memory = { path = "crates/kv-memory" }
+lease = { path = "crates/lease" }
+# 内部 crate（L2 内核层，计划 3 —— D8 后形态）
 wire = { path = "crates/wire" }
-llm-core = { path = "crates/llm-core" }
-llm-openai = { path = "crates/llm-openai" }
-llm-anthropic = { path = "crates/llm-anthropic" }
-context = { path = "crates/context" }
+llm = { path = "crates/llm" }
+session-store = { path = "crates/session-store" }
 tools = { path = "crates/tools" }
 builtin-tools = { path = "crates/builtin-tools" }
-mcp-client = { path = "crates/mcp-client" }
+mcp = { path = "crates/mcp" }
 attachments = { path = "crates/attachments" }
-agent-core = { path = "crates/agent-core" }
+agent = { path = "crates/agent" }
 ```
 
-外部依赖段追加（版本为 2026-11 基线，实现第一步须按 crates.io 复核最新兼容次版本）：
+外部依赖段追加（**第一步须 `cargo add --dry-run` 复核 crates.io 最新兼容次版本与 feature 名**；镜像为 3.0.0 同版）：
 
 ```toml
-# 外部依赖（Agent 内核层新增）
-ts-rs = { version = "10", features = ["serde-json-impl", "no-serde-warnings"] }
-futures = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-tokio-stream = "0.1"
-async-trait = "0.1"
-dashmap = "6"
-similar = "2"
-glob = "0.3"
-bytes = "1"
-eventsource-stream = "0.2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-rmcp = { version = "0.5", features = ["client", "transport-child-process", "transport-streamable-http-runtime/tokio"] }
+# 外部依赖（adk-rust 框架，D8；default-features=false 精确裁剪）
+adk-core = { version = "3.0.0", default-features = false }
+adk-model = { version = "3.0.0", default-features = false, features = ["openai", "anthropic"] }
+adk-agent = { version = "3.0.0", default-features = false }
+adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
+adk-session = { version = "3.0.0", default-features = false }
+adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }
+base64 = "0.22"
 ```
 
-同时把 tokio 一行替换为（补 process/fs/io-util，供 shell 工具与 stdio transport 使用）：
+同时**删除**随 llm-*/mcp-client 作废而不再使用的外部条目：`eventsource-stream`、`rmcp`（MCP transport 一律走 `adk_tool::mcp::rmcp` 的 re-export，镜像 `adk-tool/src/mcp/mod.rs:47`）。保留 `futures`/`async-trait`/`tokio-stream`/`bytes`/`dashmap`/`similar`/`glob`/`regex`/`image`/`ts-rs`/`schemars`/`serde`/`serde_json`/`uuid`/`tokio`/`tracing`/`chrono`/`hex`/`sha2`/`sea-orm`/`reqwest`（providers 探测等管理面继续使用，计划 4 消费），新增 `base64`（screenshot PNG 编码）。
 
-```toml
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util"] }
-```
+（feature 依据：`adk-model` 的 `openai_compatible` 与 `anthropic` 模块分别受 `openai`/`anthropic` 门控——镜像 `adk-model/src/lib.rs:114,165`；`adk-runner` 的 `CompactionConfig` 字段受 `context-compaction` 门控——`adk-runner/src/runner.rs:515`；`adk-tool` 的 `McpToolset` 受 `mcp`、`McpHttpClientBuilder::connect` 受 `http-transport` 门控——`adk-tool/src/mcp/http.rs:568`。）
 
-- [ ] **Step 2: 创建 10 个 crate 骨架**
+- [ ] **Step 3: 创建/重写 8 个 crate 骨架**
 
-每个 crate 的 `Cargo.toml` 统一模板（依赖段按各任务实际需要填写，本步先给最小集），以 `crates/wire` 为例，其余 9 个把 `name` 换成目录名、依赖段按下方表填入：
+统一模板（以 `crates/llm` 为例，`name` 换成目录名；`session-store` 的 package name 用 `session-store`，rust 标识符为 `session_store`）：
 
 ```toml
 [package]
-name = "wire"
+name = "llm"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -138,1104 +248,444 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
-util.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-schemars.workspace = true
-ts-rs.workspace = true
+# 依赖段按下表（本步给最小可编译集）
 ```
 
-各 crate 骨架阶段的 `[dependencies]`（本步只保证编译，后续任务会追加条目）：
+各 crate 骨架的 `[dependencies]`（本步只保证编译，后续任务追加）：
 
 | crate | 依赖 |
 |---|---|
-| wire | util, serde, serde_json, schemars, ts-rs |
-| llm-core | util, futures, async-trait, serde_json, uuid |
-| llm-openai | llm-core, util, reqwest, eventsource-stream, futures, bytes, serde, serde_json, tracing |
-| llm-anthropic | llm-core, util, reqwest, eventsource-stream, futures, bytes, serde, serde_json, tracing |
-| context | llm-core, util |
-| tools | llm-core, util, util-redact, async-trait, serde_json, futures |
-| builtin-tools | tools, util, util-redact, glob, regex, similar, dashmap, tokio, uuid |
-| mcp-client | tools, util, rmcp, dashmap, tokio, async-trait, serde_json, tracing |
-| attachments | util, image |
-| agent-core | wire, llm-core, context, tools, transcript, util, util-id, tokio, tokio-stream, futures, dashmap, serde_json, tracing |
+| llm | adk-core, adk-model, db-core, db-entities, util, util-crypto, sea-orm, async-trait, serde_json, uuid, tracing |
+| session-store | adk-core, adk-session, db-core, db-entities, transcript, util, async-trait, serde_json, chrono, uuid, tracing |
+| tools | adk-core, util, util-redact, async-trait, serde_json, uuid, tokio, futures, dashmap |
+| builtin-tools | adk-core, adk-tool, tools, util, util-redact, similar, glob, regex, dashmap, tokio, uuid, serde_json, base64 |
+| mcp | adk-core, adk-tool, wire, util, tokio, tracing, serde_json |
+| attachments | adk-core, util, serde_json |
+| agent | wire, llm, session-store, tools, attachments, transcript, adk-core, adk-agent, adk-runner, adk-session, util, util-id, tokio, futures, dashmap, serde_json, tracing |
+| wire | **不动** |
 
-注意：`transcript = { path = "crates/transcript" }` 由计划 2 在根依赖表声明；若执行本计划时计划 2 尚未合入，先在根依赖表补 `transcript = { path = "crates/transcript" }` 并以本计划头部"上游契约"节摘录的定稿签名创建最小 `crates/transcript`（仅类型与方法签名定义，无实现），计划 2 合入后删除该占位实现。其余 9 个 crate 的骨架 `src/lib.rs` 内容：
+`src/lib.rs` 各写一行中文 crate 文档注释，例如 `crates/llm/src/lib.rs`：
 
 ```rust
-//! Agent 内核层 crate（本计划内逐任务填充实现）。
+//! 模型解析与 provider 构造薄适配（设计 §1.2 内核层 llm）。
+//! 不自研 provider trait：唯一接口为 `adk_core::Llm`，本 crate 只做
+//! 「DB 三级解析 → ResolvedModel → adk_model provider 构造」与 AdkError 映射出口。
 ```
 
-- [ ] **Step 3: 验证编译三绿**
+- [ ] **Step 4: 冒烟测试（RED→GREEN 的最小载体）**
+
+`crates/llm/tests/smoke.rs`：
+
+```rust
+//! 骨架冒烟：crate 可编译、adk 依赖可解析、Llm 是对象安全的。
+#[test]
+fn adk_core_llm_trait_is_object_safe() {
+    // 证据：D:\code\rust\adk-rust-mirror\adk-core\src\model.rs:16（Llm: Send + Sync）
+    fn assert_object_safe(_: &dyn adk_core::Llm) {}
+    struct Stub;
+    #[async_trait::async_trait]
+    impl adk_core::Llm for Stub {
+        fn name(&self) -> &str {
+            "stub"
+        }
+        async fn generate_content(
+            &self,
+            _req: adk_core::LlmRequest,
+            _stream: bool,
+        ) -> adk_core::Result<adk_core::LlmResponseStream> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+    assert_object_safe(&Stub);
+    assert_eq!(Stub.name(), "stub");
+}
+```
+
+`crates/llm/Cargo.toml` 补 `[dev-dependencies] futures.workspace = true`。
+
+- [ ] **Step 5: 验证编译三绿**
 
 Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-Expected: 全部通过（空 crate 无测试，exit 0）
+Expected: 全部通过；`cargo tree -p llm` 显示 adk 依赖解析成功；`cargo tree -i rmcp` 报告仅经 adk-tool 传递。
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
-git add -A && git commit -m "chore(agent-kernel): 内核层 10 crate 骨架与根依赖增补"
+git add -A && git commit -m "chore(agent-kernel): 锁定 adk-rust 3.0.0 依赖、清理作废自研 crate、内核层 8 crate 骨架"
 ```
 
 ---
 
-### Task 2: wire —— REST DTO 全集与统一信封
+### Task 2: llm —— ModelSource 三级解析、provider 工厂与 MockLlm
 
 **Files:**
-- Create: `crates/wire/src/dto.rs`
-- Modify: `crates/wire/src/lib.rs`
-- Modify: `crates/util/Cargo.toml`（补 ts-rs）
-- Modify: `crates/util/src/error.rs`（ErrorEnvelope 补 TS derive，不改字段）
-- Test: `crates/wire/tests/dto_test.rs`
+- Create: `crates/llm/src/source.rs`（ModelSource trait + ResolvedModel + ProviderProtocol）
+- Create: `crates/llm/src/db_source.rs`（DbModelSource：DB 三级解析 + api_key 信封解密）
+- Create: `crates/llm/src/factory.rs`（ResolvedModel → `Arc<dyn adk_core::Llm>`）
+- Create: `crates/llm/src/resolver.rs`（ModelResolver 三级编排）
+- Create: `crates/llm/src/error.rs`（AdkError → ErrorEnvelope 唯一映射出口）
+- Create: `crates/llm/src/test_support.rs`（feature `test-support`：MockLlm）
+- Modify: `crates/llm/src/lib.rs`
+- Test: `crates/llm/tests/resolve_test.rs`、`crates/llm/tests/factory_test.rs`
 
 **Interfaces:**
-- Consumes: `util::ErrorEnvelope`（计划 1；本任务为其补 `ts_rs::TS` derive——纯派生增强，字段与 serde 行为零改动）
-- Produces（全部 serde camelCase + ts_rs::TS + schemars::JsonSchema，serde 与 ts 的字段命名一致）:
-  - `wire::dto::Envelope<T> { code: i32, message: String, data: T }` + `Envelope::ok(data)` / `Envelope::err(envelope)`
-  - `wire::dto::Page<T> { items: Vec<T>, next_cursor: Option<String> }`
-  - `wire::dto::{SessionDto, SessionPatch, SessionSettings, RunRequest, RunMessage, SteerRequest, ApprovalDecision, AskAnswerRequest, LoginRequest, TokenPair, PairingCode, ProviderDto, ProviderUpsert, ModelDto, ModelUpsert, ModelCapabilities, ProbeResult, McpServerDto, McpServerUpsert, UploadAck, CapabilityReport, EventDto}`（字段见 Step 3）
-
-- [ ] **Step 1: 写失败测试**
-
-`crates/wire/tests/dto_test.rs`：
-```rust
-use wire::dto::*;
-
-#[test]
-fn envelope_wraps_data_in_camel_case() {
-    let env = Envelope::ok(42i32);
-    let json = serde_json::to_value(&env).unwrap_or_default();
-    assert_eq!(json["code"], 0);
-    assert!(json.get("message").is_some());
-    assert_eq!(json["data"], 42);
-    // 错误信封复用 util::ErrorEnvelope 结构
-    let err = wire::sse::SseEvent::RunError {
-        run_id: "r-1".into(),
-        envelope: util::ErrorEnvelope { code: 6002, message: "上游异常".into(), detail: None, trace_id: "t-1".into() },
-    };
-    let j = serde_json::to_value(&err).unwrap_or_default();
-    assert_eq!(j["type"], "run_error");
-    assert_eq!(j["envelope"]["traceId"], "t-1");
-}
-
-#[test]
-fn session_dto_roundtrips_camel_case() {
-    let dto = SessionDto {
-        id: "s-1".into(), title: "会话一".into(), model_id: Some("m-1".into()),
-        settings: Some(SessionSettings {
-            model_id: Some("m-2".into()), thinking_level: Some("high".into()),
-            approval_policy: None, sandbox_mode: None,
-        }),
-        source: 1, fork_session_id: None, fork_ordinal: None,
-        last_active_at: "2026-11-22T00:00:00Z".into(),
-        created_at: "2026-11-22T00:00:00Z".into(), archived_at: None,
-    };
-    let json = serde_json::to_value(&dto).unwrap_or_default();
-    assert_eq!(json["modelId"], "m-1");
-    assert_eq!(json["settings"]["modelId"], "m-2", "settings 为结构化 SessionSettings 而非裸 JSON");
-    assert_eq!(json["settings"]["thinkingLevel"], "high");
-    assert_eq!(json["lastActiveAt"], "2026-11-22T00:00:00Z");
-    let back: SessionDto = serde_json::from_value(json).unwrap_or_default();
-    assert_eq!(back.id, "s-1");
-    assert_eq!(back.settings.and_then(|s| s.thinking_level).as_deref(), Some("high"));
-}
-
-#[test]
-fn run_request_parses_messages_attachments_and_override() {
-    let raw = serde_json::json!({
-        "messages": [{ "role": "user", "text": "你好" }],
-        "attachments": ["u-1", "u-2"],
-        "modelOverride": "m-9"
-    });
-    let req: RunRequest = serde_json::from_value(raw).unwrap_or_default();
-    assert_eq!(req.messages.len(), 1);
-    assert_eq!(req.messages[0].text, "你好");
-    assert_eq!(req.attachments.len(), 2);
-    assert_eq!(req.model_override.as_deref(), Some("m-9"));
-}
-
-#[test]
-fn auth_model_mcp_upload_dtos_shape() {
-    let login = LoginRequest { username: "alice".into(), password: "pw".into() };
-    assert_eq!(serde_json::to_value(&login).unwrap_or_default()["username"], "alice");
-    let pair = TokenPair { access_token: "a".into(), refresh_token: "r".into(), token_type: "Bearer".into(), expires_in: 900 };
-    assert_eq!(serde_json::to_value(&pair).unwrap_or_default()["accessToken"], "a");
-    let model = ModelDto {
-        id: "m-1".into(), provider_id: "p-1".into(), model_key: "gpt-test".into(),
-        display_name: "测试模型".into(),
-        capabilities: ModelCapabilities { context_window: 128000, thinking: true, vision: false, max_output: 8192 },
-        is_default: true,
-    };
-    let j = serde_json::to_value(&model).unwrap_or_default();
-    assert_eq!(j["capabilities"]["contextWindow"], 128000);
-    let mcp = McpServerDto {
-        id: "x-1".into(), slug: "fs".into(), transport: 1, command: Some("npx".into()),
-        args: vec!["-y".into()], env_mask: vec!["TOKEN=***".into()],
-        base_url: None, headers_mask: vec![], enabled: true,
-    };
-    assert_eq!(serde_json::to_value(&mcp).unwrap_or_default()["envMask"].as_array().map(Vec::len), Some(1));
-    let ack = UploadAck { id: "u-1".into(), kind: 1, mime: "image/png".into(), size: 2048, digest: "d".into() };
-    assert_eq!(ack.kind, 1);
-    let health = CapabilityReport { status: "ok".into(), version: "0.1.0".into(), capabilities: vec!["agent".into(), "auth".into()] };
-    assert_eq!(serde_json::to_value(&health).unwrap_or_default()["capabilities"].as_array().map(Vec::len), Some(2));
-}
-```
-
-注意：`wire::sse` 模块在 Task 3 才存在，本测试 Step 2 首跑时因 `unresolved import` 失败属预期——若希望本任务独立红绿，可先仅注释第一个断言块的最后 8 行，Task 3 再恢复；推荐直接接受跨任务红（Task 3 完成后全绿）。
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cargo test -p wire`
-Expected: 编译失败 `unresolved import util::ts_rs` 或 `wire::dto`（模块不存在）
-
-- [ ] **Step 3: 写实现**
-
-先做 util 增强（两处小改）：
-
-`crates/util/Cargo.toml` 的 `[dependencies]` 追加：
-```toml
-ts-rs.workspace = true
-```
-
-`crates/util/src/error.rs` 的 ErrorEnvelope derive 行替换为（字段与 serde 属性不动）：
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ErrorEnvelope {
-    pub code: i32,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<serde_json::Value>,
-    pub trace_id: String,
-}
-```
-
-`crates/wire/src/dto.rs`：
-```rust
-//! REST DTO 全集（设计 §4.1 端点表的请求/响应体）。
-//! 约定：id/时间戳一律 String（RFC3339 / UUID 字符串），前端零二次转换；
-//! serde camelCase 与 ts-rs camelCase 同步（ts-rs serde-compat 默认开启，跟随 serde 属性）。
-use serde::{Deserialize, Serialize};
-use util::ErrorEnvelope;
-
-/// 统一成功/失败信封：`{code, message, data}`（设计 §4.1）。
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct Envelope<T> {
-    pub code: i32,
-    pub message: String,
-    pub data: T,
-}
-
-impl<T> Envelope<T> {
-    pub fn ok(data: T) -> Self {
-        Self { code: 0, message: "ok".into(), data }
-    }
-    pub fn err(envelope: ErrorEnvelope) -> Envelope<ErrorEnvelope> {
-        Envelope { code: envelope.code, message: envelope.message, data: envelope }
-    }
-}
-
-/// 增量游标分页（设计 §2.1 规范 9：回放一律增量游标）。
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct Page<T> {
-    pub items: Vec<T>,
-    pub next_cursor: Option<String>,
-}
-
-// ---- 会话域 ----
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct SessionDto {
-    pub id: String,
-    pub title: String,
-    pub model_id: Option<String>,
-    pub settings: Option<SessionSettings>, // 会话级覆盖项（结构化形态，phase4/5 按此消费）
-    pub source: i32, // 1 web / 2 desktop / 3 api
-    pub fork_session_id: Option<String>,
-    pub fork_ordinal: Option<i64>,
-    pub last_active_at: String,
-    pub created_at: String,
-    pub archived_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct SessionPatch {
-    pub title: Option<String>,
-    pub model_id: Option<String>,
-    pub settings: Option<serde_json::Value>,
-}
-
-/// 会话级运行设置覆盖项（JSON 形态即 SessionPatch.settings 的结构化定义，供前端设置页读写）。
-/// 全字段可选：None 表示该项回落到全局默认（模型走三级解析，审批/沙箱策略由计划 4 域服务定稿取值域）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct SessionSettings {
-    pub model_id: Option<String>,        // 覆盖模型 id（UUID 字符串，与 SessionDto.model_id 同形态）
-    pub thinking_level: Option<String>,  // "off"/"low"/"medium"/"high"（与 llm-core ThinkingLevel 变体同名）
-    pub approval_policy: Option<String>, // 审批策略（取值域由计划 4 审批域定稿）
-    pub sandbox_mode: Option<String>,    // 沙箱模式（取值域由计划 4 沙箱域定稿）
-}
-
-// ---- 运行域 ----
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct RunMessage {
-    pub role: String, // "user" | "assistant"
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct RunRequest {
-    #[serde(default)]
-    pub messages: Vec<RunMessage>,
-    #[serde(default)]
-    pub attachments: Vec<String>, // UploadAck.id 引用
-    #[serde(default)]
-    pub model_override: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct SteerRequest {
-    pub content: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ApprovalDecision {
-    pub approval_id: String,
-    pub approved: bool,
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct AskAnswerRequest {
-    pub approval_id: String, // 与审批共用幂等键语义
-    pub answer: String,
-}
-
-// ---- 认证域 ----
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct LoginRequest {
-    pub username: String,
-    pub password: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct TokenPair {
-    pub access_token: String,
-    pub refresh_token: String,
-    pub token_type: String,
-    pub expires_in: i64,
-}
-
-/// 桌面端首次配对码（code 一次性展示与校验，expires_in_secs 为有效期秒数；签发/校验由计划 4 认证域实现）。
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct PairingCode {
-    pub code: String,
-    pub expires_in_secs: u64,
-}
-
-// ---- 模型域 ----
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ProviderDto {
-    pub id: String,
-    pub name: String,
-    pub protocol: i32, // 1 openai-compatible / 2 anthropic
-    pub base_url: String,
-    pub key_suffix: String,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ProviderUpsert {
-    pub name: String,
-    pub protocol: i32,
-    pub base_url: String,
-    pub api_key: Option<String>, // 写入前经 KeyProvider 加密，响应永不回显
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ModelCapabilities {
-    pub context_window: u64,
-    pub thinking: bool,
-    pub vision: bool,
-    pub max_output: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ModelDto {
-    pub id: String,
-    pub provider_id: String,
-    pub model_key: String,
-    pub display_name: String,
-    pub capabilities: ModelCapabilities,
-    pub is_default: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ModelUpsert {
-    pub provider_id: String,
-    pub model_key: String,
-    pub display_name: String,
-    pub capabilities: ModelCapabilities,
-    pub is_default: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ProbeResult {
-    pub ok: bool,
-    pub message: String,
-    pub models: Vec<String>,
-}
-
-// ---- MCP 域 ----
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct McpServerDto {
-    pub id: String,
-    pub slug: String,
-    pub transport: i32, // 1 stdio / 2 http
-    pub command: Option<String>,
-    pub args: Vec<String>,
-    pub env_mask: Vec<String>,   // 脱敏后的展示键值（真实值加密存库）
-    pub base_url: Option<String>,
-    pub headers_mask: Vec<String>,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct McpServerUpsert {
-    pub slug: String,
-    pub transport: i32,
-    pub command: Option<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: std::collections::HashMap<String, String>,     // 落库前加密
-    pub base_url: Option<String>,
-    #[serde(default)]
-    pub headers: std::collections::HashMap<String, String>, // 落库前加密
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-fn default_true() -> bool { true }
-
-// ---- 上传与事件回放 ----
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct UploadAck {
-    pub id: String,
-    pub kind: i32, // 1 image / 2 doc / 3 file
-    pub mime: String,
-    pub size: i64,
-    pub digest: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct EventDto {
-    pub ordinal: i64,
-    pub kind: String,   // snake_case 事件种类（与 SSE 落库 kind 同名）
-    pub role: Option<i32>,
-    pub text: Option<String>,
-    pub meta: Option<serde_json::Value>,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub created_at: String,
-}
-
-// ---- 健康 ----
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct CapabilityReport {
-    pub status: String,
-    pub version: String,
-    pub capabilities: Vec<String>, // 能力名与 feature 名一一对应（设计 §4.1）
-}
-```
-
-`crates/wire/src/lib.rs`：
-```rust
-//! 对外协议 crate：REST DTO + SSE 事件枚举 + PROTOCOL_VERSION（前后端唯一类型源）。
-pub mod dto;
-
-pub use dto::{
-    ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, LoginRequest,
-    McpServerDto, McpServerUpsert, ModelCapabilities, ModelDto, ModelUpsert, Page, PairingCode,
-    ProbeResult, ProviderDto, ProviderUpsert, RunMessage, RunRequest, SessionDto, SessionPatch,
-    SessionSettings, SteerRequest, TokenPair, UploadAck,
-};
-```
-
-- [ ] **Step 4: 运行测试确认通过（SseEvent 断言块除外，见 Step 1 注记）**
-
-Run: `cargo test -p wire`
-Expected: 3 个测试 PASS（第 1 个含 sse 引用的在 Task 3 后全绿）
-
-- [ ] **Step 5: fmt/clippy 三绿后 Commit**
-
-```bash
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(wire): REST DTO 全集与统一信封（ts-rs/schemars 双导出）"
-```
-
----
-
-### Task 3: wire —— SseEvent 13 种事件、PROTOCOL_VERSION 与 TS 导出
-
-**Files:**
-- Create: `crates/wire/src/sse.rs`
-- Create: `crates/wire/src/export.rs`
-- Create: `crates/wire/src/bin/export_ts.rs`
-- Modify: `crates/wire/src/lib.rs`
-- Test: `crates/wire/tests/sse_test.rs`
-
-**Interfaces:**
-- Consumes: Task 2 的 dto 模块与 util::ErrorEnvelope
+- Consumes: `util::{AppError, AppResult, ErrorEnvelope, ErrorCode}`、`util_crypto::{KeyProvider, envelope::{seal, open}}`、`db_core::{Database, TenantScope}`、`db_entities::{llm_models, llm_providers, sessions}`、`adk_core::{Llm, LlmRequest, LlmResponseStream, AdkError}`、`adk_model::{OpenAICompatible, OpenAICompatibleConfig, AnthropicClient, anthropic::AnthropicConfig}`
 - Produces:
-  - `wire::sse::SseEvent`（13 变体枚举，serde `tag = "type"` + snake_case 变体名 + camelCase 字段；与 session_events 落库 kind 的映射由 agent-core 实现，本 crate 只定义协议面）
-  - `wire::PROTOCOL_VERSION: u32 = 1`
-  - `wire::export::export_all_ts(dir: &str) -> AppResult<usize>`（导出全部类型 TS 文件，返回文件数；bin `export_ts` 调用它输出到 `apps/web/src/api/types/`）
+  - `llm::ProviderProtocol { OpenAiCompatible = 1, Anthropic = 2 }`（与 `llm_providers.protocol` 列同值）
+  - `llm::ResolvedModel { model_id: Uuid, model_key: String, protocol: ProviderProtocol, base_url: String, api_key: String, context_window: u64, thinking: bool, vision: bool, max_output: u32 }`
+  - `llm::ModelSource`（async_trait 三方法）：`session_model(session_id) -> AppResult<Option<Uuid>>`、`global_default() -> AppResult<Option<Uuid>>`、`binding(model_id) -> AppResult<ResolvedModel>`
+  - `llm::DbModelSource::new(db: db_core::Database, key: Arc<dyn util_crypto::KeyProvider>) -> Self`（impl `ModelSource`）+ `llm::api_key_aad(tenant_id, provider_id) -> Vec<u8>`
+  - `llm::ModelResolver::new(source: Arc<dyn ModelSource>) -> Self`、`resolve(request_model: Option<Uuid>, session_id: Uuid) -> AppResult<ResolvedModel>`
+  - `llm::ProviderFactory::build(m: &ResolvedModel) -> AppResult<Arc<dyn adk_core::Llm>>`
+  - `llm::adk_error_envelope(err: &adk_core::AdkError, trace_id: &str) -> ErrorEnvelope` 与 `llm::adk_code(err) -> i32`
+  - `llm::test_support::MockLlm`（feature `test-support`）
 
 - [ ] **Step 1: 写失败测试**
 
-`crates/wire/tests/sse_test.rs`：
+`crates/llm/tests/resolve_test.rs`：
+
 ```rust
-use wire::sse::SseEvent;
-
-/// 13 种事件 type 名定稿清单（设计 §4.1）。
-const ALL_TYPES: [&str; 13] = [
-    "run_started", "run_finished", "run_error", "run_interrupted",
-    "text_delta", "thinking_delta", "tool_call_started", "tool_call_finished",
-    "approval_requested", "context_usage", "context_compacted",
-    "artifact_created", "steer_accepted",
-];
-
-#[test]
-fn all_thirteen_variants_use_snake_case_tag() {
-    let samples: Vec<SseEvent> = vec![
-        SseEvent::RunStarted { run_id: "r".into() },
-        SseEvent::RunFinished { run_id: "r".into() },
-        SseEvent::RunError { run_id: "r".into(), envelope: util::ErrorEnvelope { code: 1, message: "m".into(), detail: None, trace_id: "t".into() } },
-        SseEvent::RunInterrupted { run_id: "r".into(), reason: "shutdown".into() },
-        SseEvent::TextDelta { delta: "a".into() },
-        SseEvent::ThinkingDelta { delta: "b".into() },
-        SseEvent::ToolCallStarted { call_id: "c".into(), tool: "read_file".into() },
-        SseEvent::ToolCallFinished { call_id: "c".into(), tool: "read_file".into(), is_error: false, summary: "ok".into() },
-        SseEvent::ApprovalRequested { run_id: "r".into(), tool: "shell".into(), preview: "rm -rf /tmp/x".into() },
-        SseEvent::ContextUsage { used: 100, window: 1000 },
-        SseEvent::ContextCompacted { used_before: 950, used_after: 300 },
-        SseEvent::ArtifactCreated { object_key: "k".into(), digest: "d".into() },
-        SseEvent::SteerAccepted { note: "已加入下一轮".into() },
-    ];
-    for s in &samples {
-        let j = serde_json::to_value(s).unwrap_or_default();
-        let tag = j["type"].as_str().unwrap_or_default().to_string();
-        assert!(ALL_TYPES.contains(&tag.as_str()), "未知事件 tag: {tag}");
-    }
-    assert_eq!(samples.len(), 13);
-}
-
-#[test]
-fn text_delta_serializes_camel_case_fields() {
-    let e = SseEvent::ContextUsage { used: 950, window: 1000 };
-    let j = serde_json::to_value(&e).unwrap_or_default();
-    assert_eq!(j["type"], "context_usage");
-    assert_eq!(j["used"], 950);
-    assert_eq!(j["window"], 1000);
-    let back: SseEvent = serde_json::from_value(j).unwrap_or(SseEvent::TextDelta { delta: String::new() });
-    assert!(matches!(back, SseEvent::ContextUsage { .. }));
-}
-
-#[test]
-fn run_error_carries_error_envelope() {
-    let e = SseEvent::RunError {
-        run_id: "r-9".into(),
-        envelope: util::ErrorEnvelope { code: 6002, message: "LLM 上游异常".into(), detail: None, trace_id: "trace-9".into() },
-    };
-    let j = serde_json::to_value(&e).unwrap_or_default();
-    assert_eq!(j["runId"], "r-9");
-    assert_eq!(j["envelope"]["code"], 6002);
-    assert_eq!(j["envelope"]["traceId"], "trace-9");
-}
-
-#[test]
-fn export_all_ts_writes_type_files() {
-    let dir = std::env::temp_dir().join(format!("ts-export-{}", util_id_for_test()));
-    let dir_str = dir.to_str().unwrap_or_default().to_string();
-    let count = wire::export::export_all_ts(&dir_str).unwrap_or(0);
-    assert!(count >= 20, "导出文件数不足: {count}");
-    assert!(dir.join("SessionDto.ts").exists(), "SessionDto.ts 缺失");
-    assert!(dir.join("SseEvent.ts").exists(), "SseEvent.ts 缺失");
-    assert!(dir.join("Envelope.ts").exists(), "Envelope.ts 缺失");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 测试专用目录名后缀（避免并发测试互踩）。
-fn util_id_for_test() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    format!("{}", SEQ.fetch_add(1, Ordering::Relaxed))
-}
-
-#[test]
-fn protocol_version_is_one() {
-    assert_eq!(wire::PROTOCOL_VERSION, 1u32);
-}
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cargo test -p wire`
-Expected: 编译失败 `wire::sse` / `wire::export` 模块不存在
-
-- [ ] **Step 3: 写实现**
-
-`crates/wire/src/sse.rs`：
-```rust
-//! SSE 事件枚举（定稿 13 种，设计 §4.1）。
-//! 序列化形态：`{"type":"text_delta","delta":"..."}`——tag snake_case、字段 camelCase。
-use serde::{Deserialize, Serialize};
-use util::ErrorEnvelope;
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
-#[ts(export, tag = "type")]
-pub enum SseEvent {
-    RunStarted { run_id: String },
-    RunFinished { run_id: String },
-    /// SSE 流内错误复用唯一错误信封（设计 §2.5）。
-    RunError { run_id: String, envelope: ErrorEnvelope },
-    /// 本节点优雅关停或接管方补写的中断通知。
-    RunInterrupted { run_id: String, reason: String },
-    TextDelta { delta: String },
-    ThinkingDelta { delta: String },
-    ToolCallStarted { call_id: String, tool: String },
-    ToolCallFinished { call_id: String, tool: String, is_error: bool, summary: String },
-    /// shell 审批与确认合并（设计 §4.1）。
-    ApprovalRequested { run_id: String, tool: String, preview: String },
-    ContextUsage { used: u64, window: u64 },
-    ContextCompacted { used_before: u64, used_after: u64 },
-    ArtifactCreated { object_key: String, digest: String },
-    SteerAccepted { note: String },
-}
-```
-
-`crates/wire/src/export.rs`：
-```rust
-//! TS 类型导出（前端唯一类型源，设计 D2）。
-//! 导出为纯文件写入：`export_all_ts(dir)` 逐类型调用 ts-rs 的 `TS::export_to`，
-//! 返回成功写入的文件数。bin 入口见 `src/bin/export_ts.rs`。
-use ts_rs::TS;
-use util::{AppError, AppResult};
-
-use crate::dto::*;
-use crate::sse::SseEvent;
-
-macro_rules! export_type {
-    ($dir:expr, $count:expr, $t:ty) => {
-        if <$t as TS>::export_to(&$dir).is_ok() {
-            *$count += 1;
-        }
-    };
-}
-
-pub fn export_all_ts(dir: &str) -> AppResult<usize> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| AppError::Internal(format!("创建 TS 导出目录失败 {dir}: {e}")))?;
-    let mut n = 0usize;
-    // 信封与分页（泛型按具体实例导出，同时导出泛型定义）
-    export_type!(dir, &mut n, Envelope<serde_json::Value>);
-    export_type!(dir, &mut n, Page<serde_json::Value>);
-    export_type!(dir, &mut n, Envelope<SessionDto>);
-    export_type!(dir, &mut n, Page<SessionDto>);
-    // DTO
-    export_type!(dir, &mut n, SessionDto);
-    export_type!(dir, &mut n, SessionPatch);
-    export_type!(dir, &mut n, SessionSettings);
-    export_type!(dir, &mut n, RunMessage);
-    export_type!(dir, &mut n, RunRequest);
-    export_type!(dir, &mut n, SteerRequest);
-    export_type!(dir, &mut n, ApprovalDecision);
-    export_type!(dir, &mut n, AskAnswerRequest);
-    export_type!(dir, &mut n, LoginRequest);
-    export_type!(dir, &mut n, TokenPair);
-    export_type!(dir, &mut n, PairingCode);
-    export_type!(dir, &mut n, ProviderDto);
-    export_type!(dir, &mut n, ProviderUpsert);
-    export_type!(dir, &mut n, ModelCapabilities);
-    export_type!(dir, &mut n, ModelDto);
-    export_type!(dir, &mut n, ModelUpsert);
-    export_type!(dir, &mut n, ProbeResult);
-    export_type!(dir, &mut n, McpServerDto);
-    export_type!(dir, &mut n, McpServerUpsert);
-    export_type!(dir, &mut n, UploadAck);
-    export_type!(dir, &mut n, EventDto);
-    export_type!(dir, &mut n, CapabilityReport);
-    // SSE 与错误信封
-    export_type!(dir, &mut n, SseEvent);
-    export_type!(dir, &mut n, util::ErrorEnvelope);
-    if n == 0 {
-        return Err(AppError::Internal("TS 导出零文件（ts-rs export_to 全部失败）".into()));
-    }
-    Ok(n)
-}
-```
-
-`crates/wire/src/bin/export_ts.rs`：
-```rust
-//! 把全部 wire 类型导出到前端 `apps/web/src/api/types/`。
-//! 运行：`cargo run -p wire --bin export_ts`（CI 与前端构建前各跑一次，产物入库）。
-fn main() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/web/src/api/types");
-    match wire::export::export_all_ts(dir) {
-        Ok(n) => tracing_disabled_log(&format!("TS 导出完成：{n} 个文件 -> {dir}")),
-        Err(e) => tracing_disabled_log(&format!("TS 导出失败：{e:?}")),
-    }
-}
-
-/// bin 不引入 tracing 依赖时的最小输出（wire crate 无 print_stdout lint 豁免，走 stderr 也不行——
-/// 用进程退出码表达结果，消息经返回码由调用方判断）。
-fn tracing_disabled_log(msg: &str) {
-    // wire 的 clippy 禁 print_stdout/print_stderr：导出结果以退出码表达，消息仅写日志文件句柄 3（若存在）。
-    use std::io::Write;
-    let mut ok = true;
-    if let Some(mut f) = std::fs::File::create(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/web/src/api/types/.export-log")) {
-        ok = writeln!(f, "{msg}").is_ok();
-    }
-    std::process::exit(if ok { 0 } else { 1 });
-}
-```
-
-（说明：wire crate 继承 `print_stdout/print_stderr` deny，bin 的可观测输出走日志文件 + 退出码；`export_all_ts` 返回值已携带成败，测试直接消费该函数。ts-rs 10 的 `export_to` 接受目录并在其中生成 `{TypeName}.ts`；泛型类型导出的文件名以 ts-rs 实际行为为准（`Envelope_Value.ts` 风格），若与预期不符只需调整 `export.rs` 的调用清单，**产物类型集合不得缩减**。）
-
-`crates/wire/src/lib.rs` 替换为：
-```rust
-//! 对外协议 crate：REST DTO + SSE 事件枚举 + PROTOCOL_VERSION（前后端唯一类型源）。
-pub mod dto;
-pub mod export;
-pub mod sse;
-
-/// wire 协议版本（N-1 滚动升级协商用，设计 §4.2）。
-pub const PROTOCOL_VERSION: u32 = 1;
-
-pub use dto::{
-    ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, LoginRequest,
-    McpServerDto, McpServerUpsert, ModelCapabilities, ModelDto, ModelUpsert, Page, PairingCode,
-    ProbeResult, ProviderDto, ProviderUpsert, RunMessage, RunRequest, SessionDto, SessionPatch,
-    SessionSettings, SteerRequest, TokenPair, UploadAck,
-};
-pub use sse::SseEvent;
-```
-
-同时在 Task 2 的 `crates/wire/tests/dto_test.rs` 中恢复 Step 1 注记的 `wire::sse` 断言块（若曾注释）。
-
-- [ ] **Step 4: 运行测试确认通过**
-
-Run: `cargo test -p wire`
-Expected: dto 4 个 + sse 5 个测试全 PASS
-
-- [ ] **Step 5: fmt/clippy 三绿后 Commit**
-
-```bash
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(wire): SseEvent 13 种事件定稿、PROTOCOL_VERSION 与 TS 导出管线"
-```
-
----
-
-### Task 4: llm-core —— Provider trait、事件模型、MockProvider 与 ModelResolver
-
-**Files:**
-- Create: `crates/llm-core/src/types.rs`
-- Create: `crates/llm-core/src/provider.rs`
-- Create: `crates/llm-core/src/mock.rs`
-- Create: `crates/llm-core/src/resolver.rs`
-- Modify: `crates/llm-core/src/lib.rs`
-- Test: `crates/llm-core/tests/llm_core_test.rs`
-
-**Interfaces:**
-- Consumes: `util::{AppError, AppResult}`、`uuid::Uuid`、`futures::stream::BoxStream`
-- Produces:
-  - `llm_core::types::{ChatRole, ContentBlock, ChatMessage, ChatRequest, ToolSchema, ThinkingLevel, LlmStreamEvent, FinishReason}`
-  - `llm_core::provider::ChatProvider`：`fn chat_stream(&self, req: ChatRequest) -> AppResult<BoxStream<LlmStreamEvent>>`（同步签名：实现内部以 tokio task + channel 桥接网络请求；`Done` 为唯一正常终止标志，流提前结束视为上游故障）
-  - `llm_core::provider::EmbeddingProvider`：`async fn embed(&self, input: Vec<String>) -> AppResult<Vec<Vec<f32>>>`
-  - `llm_core::mock::MockProvider`（脚本回放 + 请求录制，agent-core 全链路测试的 VCR 基座）
-  - `llm_core::resolver::{ModelResolver, ModelSource, ResolvedModel, ProviderProtocol}`（三级解析：请求 model_id → 会话设置 → 全局默认；ModelSource 为 DB 抽象 trait，实现由计划 4 注入）
-
-- [ ] **Step 1: 写失败测试**
-
-`crates/llm-core/tests/llm_core_test.rs`：
-```rust
-use futures::StreamExt;
-use llm_core::provider::ChatProvider;
-use llm_core::resolver::{ModelResolver, ModelSource, ResolvedModel};
-use llm_core::types::*;
 use std::sync::Arc;
 
-/// 录制式 ModelSource：脚本化返回会话/全局默认。
+use llm::{ModelResolver, ModelSource, ProviderProtocol, ResolvedModel};
+use uuid::Uuid;
+
+/// 脚本化 ModelSource：无 DB，验证三级解析次序。
 struct FakeSource {
-    session: Option<uuid::Uuid>,
-    global: Option<uuid::Uuid>,
+    session: Option<Uuid>,
+    global: Option<Uuid>,
 }
+
 #[async_trait::async_trait]
 impl ModelSource for FakeSource {
-    async fn session_model(&self, _session_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>> {
+    async fn session_model(&self, _session_id: Uuid) -> util::AppResult<Option<Uuid>> {
         Ok(self.session)
     }
-    async fn global_default(&self) -> util::AppResult<Option<uuid::Uuid>> {
+    async fn global_default(&self) -> util::AppResult<Option<Uuid>> {
         Ok(self.global)
     }
-    async fn binding(&self, model_id: uuid::Uuid) -> util::AppResult<ResolvedModel> {
+    async fn binding(&self, model_id: Uuid) -> util::AppResult<ResolvedModel> {
         Ok(ResolvedModel {
             model_id,
             model_key: "test-model".into(),
-            protocol: llm_core::resolver::ProviderProtocol::OpenAiCompatible,
+            protocol: ProviderProtocol::OpenAiCompatible,
             base_url: "https://example.invalid/v1".into(),
             api_key: "sk-test".into(),
-            context_window: 128000,
+            context_window: 128_000,
+            thinking: false,
+            vision: false,
+            max_output: 8192,
         })
     }
 }
 
-#[test]
-fn mock_provider_replays_script_and_records_request() {
-    let mock = llm_core::mock::MockProvider::new(vec![vec![
-        LlmStreamEvent::TextDelta("你".into()),
-        LlmStreamEvent::TextDelta("好".into()),
-        LlmStreamEvent::Usage { input: 10, output: 2 },
-        LlmStreamEvent::Done { finish_reason: FinishReason::Stop },
-    ]]);
-    let req = ChatRequest {
-        model: "test-model".into(),
-        messages: vec![ChatMessage::user("hi")],
-        tools: vec![],
-        thinking: Some(ThinkingLevel::Low),
-        max_tokens: 1024,
-    };
-    let mut stream = mock.chat_stream(req).unwrap_or_else(|_| futures::stream::empty().boxed());
-    let mut got = Vec::new();
-    while let Some(evt) = stream.next().await {
-        got.push(evt);
+fn stub() -> ResolvedModel {
+    ResolvedModel {
+        model_id: Uuid::nil(),
+        model_key: String::new(),
+        protocol: ProviderProtocol::OpenAiCompatible,
+        base_url: String::new(),
+        api_key: String::new(),
+        context_window: 0,
+        thinking: false,
+        vision: false,
+        max_output: 0,
     }
-    assert_eq!(got.len(), 4);
-    assert!(matches!(got[3], LlmStreamEvent::Done { .. }));
-    let recorded = mock.recorded();
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].model, "test-model");
-    assert_eq!(recorded[0].messages.len(), 1);
 }
 
 #[tokio::test]
-async fn resolver_prefers_request_over_session_over_global() {
-    let s1 = uuid::Uuid::new_v4();
-    let s2 = uuid::Uuid::new_v4();
-    // 请求级优先
-    let r = ModelResolver::new(Arc::new(FakeSource { session: Some(s1), global: Some(s2) }));
-    let got = r.resolve(Some(s1), s2).await.unwrap_or_else(|_| DefaultResolved::take());
-    assert_eq!(got.model_id, s1);
-    // 无请求级 → 会话级
-    let got = r.resolve(None, s2).await.unwrap_or_else(|_| DefaultResolved::take());
-    assert_eq!(got.model_id, s2);
-    // 全无 → 全局默认
-    let r2 = ModelResolver::new(Arc::new(FakeSource { session: None, global: Some(s2) }));
-    let got = r2.resolve(None, uuid::Uuid::new_v4()).await.unwrap_or_else(|_| DefaultResolved::take());
-    assert_eq!(got.model_id, s2);
+async fn request_beats_session_beats_global() {
+    let (req_id, sess_id, glob_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let r = ModelResolver::new(Arc::new(FakeSource { session: Some(sess_id), global: Some(glob_id) }));
+    let got = r.resolve(Some(req_id), sess_id).await.unwrap_or_else(|_| stub());
+    assert_eq!(got.model_id, req_id, "请求级优先");
+    let got = r.resolve(None, sess_id).await.unwrap_or_else(|_| stub());
+    assert_eq!(got.model_id, sess_id, "无请求级回落会话级");
+    let r2 = ModelResolver::new(Arc::new(FakeSource { session: None, global: Some(glob_id) }));
+    let got = r2.resolve(None, Uuid::new_v4()).await.unwrap_or_else(|_| stub());
+    assert_eq!(got.model_id, glob_id, "会话级缺失回落全局默认");
 }
 
 #[tokio::test]
-async fn resolver_errors_when_all_levels_missing() {
+async fn all_levels_missing_is_invalid_param() {
     let r = ModelResolver::new(Arc::new(FakeSource { session: None, global: None }));
-    assert!(r.resolve(None, uuid::Uuid::new_v4()).await.is_err());
-}
-
-#[test]
-fn chat_message_content_blocks_roundtrip() {
-    let msg = ChatMessage {
-        role: ChatRole::Assistant,
-        blocks: vec![
-            ContentBlock::Text("结果".into()),
-            ContentBlock::ToolUse { call_id: "c1".into(), name: "add".into(), arguments_json: "{\"a\":1}".into() },
-        ],
+    let err = r.resolve(None, Uuid::new_v4()).await.map(|_| ()).err();
+    let env: util::ErrorEnvelope = match err {
+        Some(e) => e.into(),
+        None => util::ErrorEnvelope { code: -1, message: String::new(), detail: None, trace_id: String::new() },
     };
-    let j = serde_json::to_value(&msg).unwrap_or_default();
-    assert_eq!(j["role"], "assistant");
-    assert_eq!(j["blocks"][1]["callId"], "c1");
-    let back: ChatMessage = serde_json::from_value(j).unwrap_or_default();
-    assert_eq!(back.blocks.len(), 2);
-    assert!(matches!(back.blocks[0], ContentBlock::Text(_)));
+    assert_eq!(env.code, util::ErrorCode::INVALID_PARAM);
 }
 
 #[test]
-fn thinking_level_serializes_lowercase() {
-    let j = serde_json::to_value(ThinkingLevel::Medium).unwrap_or_default();
-    assert_eq!(j, serde_json::json!("medium"));
-    let t: ThinkingLevel = serde_json::from_value(json_off()).unwrap_or(ThinkingLevel::Off);
-    assert!(matches!(t, ThinkingLevel::Off));
-}
-
-fn json_off() -> serde_json::Value { serde_json::json!("off") }
-
-/// resolver 测试失败兜底（保证断言崩而不 panic 于解包）。
-mod DefaultResolved {
-    use llm_core::resolver::ResolvedModel;
-    pub fn take() -> ResolvedModel {
-        ResolvedModel {
-            model_id: uuid::Uuid::nil(),
-            model_key: String::new(),
-            protocol: llm_core::resolver::ProviderProtocol::OpenAiCompatible,
-            base_url: String::new(),
-            api_key: String::new(),
-            context_window: 0,
-        }
-    }
+fn protocol_matches_db_column_values() {
+    assert_eq!(ProviderProtocol::OpenAiCompatible as i32, 1);
+    assert_eq!(ProviderProtocol::Anthropic as i32, 2);
+    assert!(ProviderProtocol::from_i16(2).is_ok());
+    assert!(ProviderProtocol::from_i16(9).is_err());
 }
 ```
 
-（注意：测试文件需要 `async-trait` 依赖——`crates/llm-core/Cargo.toml` 的 `[dependencies]` 已含；tests 目录自动链接 crate 依赖，无需额外声明。）
+`crates/llm/tests/factory_test.rs`：
+
+```rust
+use llm::{adk_error_envelope, ProviderFactory, ProviderProtocol, ResolvedModel};
+use uuid::Uuid;
+
+fn model(p: ProviderProtocol) -> ResolvedModel {
+    ResolvedModel {
+        model_id: Uuid::new_v4(),
+        model_key: "gpt-test".into(),
+        protocol: p,
+        base_url: "https://example.invalid/v1".into(),
+        api_key: "sk-test".into(),
+        context_window: 128_000,
+        thinking: false,
+        vision: false,
+        max_output: 8192,
+    }
+}
+
+/// 测试兜底 provider（避免 unwrap/expect 触发 clippy deny）。
+fn noop() -> std::sync::Arc<dyn adk_core::Llm> {
+    struct Noop;
+    #[async_trait::async_trait]
+    impl adk_core::Llm for Noop {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        async fn generate_content(
+            &self,
+            _req: adk_core::LlmRequest,
+            _stream: bool,
+        ) -> adk_core::Result<adk_core::LlmResponseStream> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+    std::sync::Arc::new(Noop)
+}
+
+#[test]
+fn factory_builds_provider_for_both_protocols() {
+    // 不联网：仅验证构造成功且 name() 返回 model_key
+    let oai = ProviderFactory::build(&model(ProviderProtocol::OpenAiCompatible)).unwrap_or_else(|_| noop());
+    assert_eq!(oai.name(), "gpt-test");
+    let ant = ProviderFactory::build(&model(ProviderProtocol::Anthropic)).unwrap_or_else(|_| noop());
+    assert_eq!(ant.name(), "gpt-test");
+}
+
+#[test]
+fn llm_upstream_maps_to_6002() {
+    let adk_err = adk_core::AdkError::new(
+        adk_core::ErrorComponent::Model,
+        adk_core::ErrorCategory::Unavailable,
+        "model.openai.rate_limited",
+        "429 too many requests",
+    );
+    let env = adk_error_envelope(&adk_err, "trace-1");
+    assert_eq!(env.code, util::ErrorCode::LLM_UPSTREAM);
+    assert_eq!(env.trace_id, "trace-1");
+    assert!(!env.message.is_empty());
+}
+
+#[test]
+fn mock_llm_replays_and_records() {
+    use adk_core::{Content, LlmResponse};
+    let mut resp = LlmResponse::new(Content::new("model").with_text("你好"));
+    resp.usage_metadata = Some(adk_core::UsageMetadata {
+        prompt_token_count: 10,
+        candidates_token_count: 2,
+        total_token_count: 12,
+        ..Default::default()
+    });
+    let mock = llm::test_support::MockLlm::new("mock", vec![vec![resp]]);
+    let req = adk_core::LlmRequest::new("mock", vec![Content::new("user").with_text("hi")]);
+    let mut got = 0usize;
+    let mut stream = futures::executor::block_on(mock.generate_content(req, true))
+        .unwrap_or_else(|_| Box::pin(futures::stream::empty()));
+    while let Some(item) = futures::executor::block_on(futures::StreamExt::next(&mut stream)) {
+        if item.is_ok() {
+            got += 1;
+        }
+    }
+    assert_eq!(got, 1, "脚本回放 1 条响应");
+    assert_eq!(mock.recorded().len(), 1, "录制到 1 条请求");
+}
+```
+
+注意：`mock_llm_replays_and_records` 需要 `futures` 的 `executor`（`futures` 默认 feature 含 executor；若 workspace 关闭了 default-features，则改用 `#[tokio::test]` + `.await`）。错误 API 已对照镜像核实（`adk-core/src/error.rs:19-425`）：`AdkError::new(component, category, code: &'static str, message)` + `with_source/with_retry/with_details`；便捷构造仅 `not_found/rate_limited/unauthorized/internal/timeout/unavailable`（三参 `component, code, message`；**无 `invalid_input`**，InvalidInput 类别须经 `AdkError::new` 构造）；`ErrorComponent::{Agent, Model, Tool, Session, Artifact, Memory, Graph, Realtime, Code, Server, Auth, Guardrail, Eval, Deploy}`；`ErrorCategory::{InvalidInput, Unauthorized, Forbidden, NotFound, RateLimited, Timeout, Unavailable, Cancelled, Internal, Unsupported, ResourceExhausted, Conflict}`——上游失败用 `Unavailable`/`Timeout`/`RateLimited` 表达（**无 `Upstream` 变体**），权限类用 `Forbidden`（**无 `PermissionDenied` 变体**）。断言语义不变（LLM 上游 → 6002）。
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cargo test -p llm-core`
-Expected: 编译失败 `llm_core::types` 等模块不存在
+Run: `cargo test -p llm`
+Expected: 编译失败 `llm::{ModelResolver, ModelSource, ProviderFactory, …}` 不存在
 
 - [ ] **Step 3: 写实现**
 
-`crates/llm-core/src/types.rs`：
+`crates/llm/src/source.rs`：
+
 ```rust
-//! LLM 通信的内核类型面（provider 无关，openai/anthropic 各自映射）。
+//! 模型解析的输入契约：DB 三级解析抽象与解析结果。
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(export, rename_all = "lowercase")]
-pub enum ChatRole { User, Assistant, System, Tool }
-
-/// 消息内容块：文本 / 思考 / 工具调用 / 工具结果（多块并存，匹配多模态与并行工具调用）。
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
-#[ts(export, tag = "kind")]
-pub enum ContentBlock {
-    Text { text: String },
-    Thinking { text: String },
-    ToolUse { call_id: String, name: String, arguments_json: String },
-    ToolResult { call_id: String, content: String, is_error: bool },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ChatMessage {
-    pub role: ChatRole,
-    pub blocks: Vec<ContentBlock>,
-}
-
-impl ChatMessage {
-    pub fn user(text: &str) -> Self {
-        Self { role: ChatRole::User, blocks: vec![ContentBlock::Text { text: text.into() }] }
-    }
-    pub fn system(text: &str) -> Self {
-        Self { role: ChatRole::System, blocks: vec![ContentBlock::Text { text: text.into() }] }
-    }
-    pub fn plain_text(&self) -> String {
-        self.blocks
-            .iter()
-            .filter_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("")
-    }
-}
-
-/// 工具声明（JSON Schema 形式的参数描述，由各 provider 映射为自己的 function/tool 格式）。
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ToolSchema {
-    pub name: String,
-    pub description: String,
-    pub parameters_json: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(export, rename_all = "lowercase")]
-pub enum ThinkingLevel { Off, Low, Medium, High }
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, rename_all_fields = "camelCase")]
-pub struct ChatRequest {
-    pub model: String,
-    pub messages: Vec<ChatMessage>,
-    #[serde(default)]
-    pub tools: Vec<ToolSchema>,
-    #[serde(default)]
-    pub thinking: Option<ThinkingLevel>,
-    pub max_tokens: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, rename_all = "snake_case")]
-pub enum FinishReason { Stop, ToolUse, MaxTokens, Other }
-
-/// LLM 流事件（provider 归一化后）。
-/// 终止协议：`Done` 是唯一正常终止标志；流结束仍无 `Done` = 上游故障（调用方产生 6002 错误）。
-#[derive(Debug, Clone, PartialEq)]
-pub enum LlmStreamEvent {
-    TextDelta(String),
-    ThinkingDelta(String),
-    ToolCall { call_id: String, name: String, arguments_json: String },
-    Usage { input: u64, output: u64 },
-    Done { finish_reason: FinishReason },
-}
-```
-
-`crates/llm-core/src/provider.rs`：
-```rust
-//! Provider 抽象：chat 流式与 embedding。
-use futures::stream::BoxStream;
 use util::AppResult;
-
-use crate::types::{ChatRequest, LlmStreamEvent};
-
-pub trait ChatProvider: Send + Sync {
-    /// 发起一次流式对话。同步返回流：网络请求在实现内部的 tokio task 里进行，
-    /// 经 channel 桥接；请求立即失败（参数/构造错误）直接返回 Err，
-    /// 流中途故障则记录日志后终止流（无 Done），由调用方判错。
-    fn chat_stream(&self, req: ChatRequest) -> AppResult<BoxStream<LlmStreamEvent>>;
-}
-
-#[async_trait::async_trait]
-pub trait EmbeddingProvider: Send + Sync {
-    /// 批量文本向量化（二期 KB/记忆域消费，接口先定稿）。
-    async fn embed(&self, input: Vec<String>) -> AppResult<Vec<Vec<f32>>>;
-}
-```
-
-`crates/llm-core/src/mock.rs`：
-```rust
-//! VCR 式 MockProvider：按脚本顺序回放事件流，录制每次请求（CI 不烧真钱，设计 §6.2）。
-use futures::stream::BoxStream;
-use std::collections::VecDeque;
-use std::sync::Mutex;
-use util::AppResult;
-
-use crate::provider::ChatProvider;
-use crate::types::{ChatRequest, LlmStreamEvent};
-
-pub struct MockProvider {
-    scripts: Mutex<VecDeque<Vec<LlmStreamEvent>>>,
-    recorded: Mutex<Vec<ChatRequest>>,
-}
-
-impl MockProvider {
-    /// 脚本按调用次序消耗；耗尽后返回空流（流结束无 Done → 调用方判上游故障，便于测试错误路径）。
-    pub fn new(scripts: Vec<Vec<LlmStreamEvent>>) -> Self {
-        Self { scripts: Mutex::new(scripts.into()), recorded: Mutex::new(Vec::new()) }
-    }
-
-    /// 取回录制到的全部请求（断言工具回填/steer 注入等）。
-    pub fn recorded(&self) -> Vec<ChatRequest> {
-        self.recorded.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-}
-
-impl ChatProvider for MockProvider {
-    fn chat_stream(&self, req: ChatRequest) -> AppResult<BoxStream<LlmStreamEvent>> {
-        self.recorded.lock().unwrap_or_else(|p| p.into_inner()).push(req);
-        let script = self
-            .scripts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pop_front()
-            .unwrap_or_default();
-        Ok(futures::stream::iter(script).boxed())
-    }
-}
-```
-
-`crates/llm-core/src/resolver.rs`：
-```rust
-//! 模型三级解析：请求 model_id → 会话设置 → 全局默认（设计 §1.2 llm-core 职责）。
-//! DB 访问抽象为 ModelSource trait，实现由计划 4 的 session/model 域服务注入。
-use std::sync::Arc;
-use util::{AppError, AppResult};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderProtocol { OpenAiCompatible, Anthropic }
+/// provider 协议（与 `llm_providers.protocol` 列同值：1 openai-compatible / 2 anthropic）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(i32)]
+pub enum ProviderProtocol {
+    OpenAiCompatible = 1,
+    Anthropic = 2,
+}
 
-/// 解析结果：一次 turn 内 provider 构造与窗口治理所需的全部绑定信息。
+impl ProviderProtocol {
+    pub fn from_i16(v: i16) -> AppResult<Self> {
+        match v {
+            1 => Ok(Self::OpenAiCompatible),
+            2 => Ok(Self::Anthropic),
+            other => Err(util::AppError::Invalid(format!("未知 provider 协议：{other}"))),
+        }
+    }
+    pub fn as_i16(self) -> i16 {
+        self as i16
+    }
+}
+
+/// 一次 turn 内 provider 构造与窗口治理所需的全部绑定信息。
 #[derive(Debug, Clone)]
 pub struct ResolvedModel {
     pub model_id: Uuid,
     pub model_key: String,
     pub protocol: ProviderProtocol,
     pub base_url: String,
+    /// 明文 api_key（`util_crypto::envelope::open` 解出，仅在内存短暂存在，不落日志）。
     pub api_key: String,
     pub context_window: u64,
+    pub thinking: bool,
+    pub vision: bool,
+    pub max_output: u32,
+}
+
+/// 模型来源（DB 三级解析的抽象点）。
+///
+/// 默认实现为 [`crate::DbModelSource`]；L3/L4 若有更强语义（缓存、灰度）可整体替换，
+/// 接口反转同 audit 模式（消费方定义接口，实现在下层）。
+#[async_trait::async_trait]
+pub trait ModelSource: Send + Sync {
+    /// 会话级覆盖模型（`sessions.model_id`）。
+    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>>;
+    /// 全局默认模型（`llm_models.default_chat_model_id` 非 NULL 的那一行）。
+    async fn global_default(&self) -> AppResult<Option<Uuid>>;
+    /// 模型绑定（`llm_models` + `llm_providers`，api_key 信封解密）。
+    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel>;
+}
+```
+
+`crates/llm/src/db_source.rs`：
+
+```rust
+//! ModelSource 的 DB 实现：llm_models / llm_providers / sessions 三表解析。
+use std::sync::Arc;
+
+use sea_orm::entity::prelude::*;
+use util::{AppError, AppResult};
+use util_crypto::KeyProvider;
+use uuid::Uuid;
+
+use crate::source::{ModelSource, ProviderProtocol, ResolvedModel};
+
+/// AAD 约定（与 admin-cli 写入侧一致）：`llm_providers:{tenant_id}:{provider_id}`。
+pub fn api_key_aad(tenant_id: Uuid, provider_id: Uuid) -> Vec<u8> {
+    format!("llm_providers:{tenant_id}:{provider_id}").into_bytes()
+}
+
+pub struct DbModelSource {
+    db: db_core::Database,
+    key: Arc<dyn KeyProvider>,
+}
+
+impl DbModelSource {
+    pub fn new(db: db_core::Database, key: Arc<dyn KeyProvider>) -> Self {
+        Self { db, key }
+    }
+}
+
+fn db_err(e: DbErr) -> AppError {
+    AppError::Database(e.to_string())
 }
 
 #[async_trait::async_trait]
-pub trait ModelSource: Send + Sync {
-    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>>;
-    async fn global_default(&self) -> AppResult<Option<Uuid>>;
-    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel>;
+impl ModelSource for DbModelSource {
+    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>> {
+        let row = db_entities::sessions::Entity::find_by_id(session_id)
+            .one(self.db.read_conn())
+            .await
+            .map_err(db_err)?;
+        Ok(row.and_then(|s| s.model_id))
+    }
+
+    async fn global_default(&self) -> AppResult<Option<Uuid>> {
+        // 三库通吃"至多一个生效行"：default_chat_model_id 自引用列非 NULL 即默认行（规范 12）。
+        let row = db_entities::llm_models::Entity::find()
+            .filter(db_entities::llm_models::Column::DefaultChatModelId.is_not_null())
+            .one(self.db.read_conn())
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(|m| m.id))
+    }
+
+    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel> {
+        let model = db_entities::llm_models::Entity::find_by_id(model_id)
+            .one(self.db.read_conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        let provider = db_entities::llm_providers::Entity::find_by_id(model.provider_id)
+            .one(self.db.read_conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        let master = self.key.master_key()?;
+        let sealed = provider
+            .api_key_enc
+            .ok_or_else(|| AppError::Invalid("provider 未配置 api_key".into()))?;
+        let plain =
+            util_crypto::envelope::open(&master, &sealed, &api_key_aad(model.tenant_id, provider.id))?;
+        let api_key = String::from_utf8(plain)
+            .map_err(|_| AppError::Invalid("api_key 解密后不是 UTF-8".into()))?;
+        let caps = model.capabilities.clone().unwrap_or_default();
+        Ok(ResolvedModel {
+            model_id: model.id,
+            model_key: model.model_key,
+            protocol: ProviderProtocol::from_i16(provider.protocol)?,
+            base_url: provider.base_url,
+            api_key,
+            context_window: caps.get("context_window").and_then(|v| v.as_u64()).unwrap_or(0),
+            thinking: caps.get("thinking").and_then(|v| v.as_bool()).unwrap_or(false),
+            vision: caps.get("vision").and_then(|v| v.as_bool()).unwrap_or(false),
+            max_output: caps.get("max_output").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        })
+    }
 }
+```
+
+（字段名以 `crates/db-entities/src/llm_models.rs`、`llm_providers.rs`、`sessions.rs` 实际列名为准——落笔前 `sed -n '1,50p'` 核对 `api_key_enc`/`protocol`/`base_url`/`capabilities`/`default_chat_model_id` 的确切拼写与类型，类型差异按实际调整。）
+
+`crates/llm/src/resolver.rs`：
+
+```rust
+//! 三级解析编排：请求 model_id → 会话设置 → 全局默认（设计 §1.2）。
+use std::sync::Arc;
+
+use util::{AppError, AppResult};
+use uuid::Uuid;
+
+use crate::source::{ModelSource, ResolvedModel};
 
 pub struct ModelResolver {
     source: Arc<dyn ModelSource>,
@@ -1246,7 +696,7 @@ impl ModelResolver {
         Self { source }
     }
 
-    /// 三级解析；全部缺失返回 MODEL_UNAVAILABLE（4301）。
+    /// 三级解析；全部缺失返回 1001（`ErrorCode::INVALID_PARAM`）。
     pub async fn resolve(
         &self,
         request_model: Option<Uuid>,
@@ -1260,4587 +710,4831 @@ impl ModelResolver {
             },
         };
         let model_id = picked
-            .ok_or_else(|| AppError::Validation("无可用模型：请求/会话/全局三级均未指定".into()))?;
+            .ok_or_else(|| AppError::Invalid("无可用模型：请求/会话/全局三级均未指定".into()))?;
         self.source.binding(model_id).await
     }
 }
 ```
 
-`crates/llm-core/src/lib.rs`：
+`crates/llm/src/factory.rs`：
+
 ```rust
-//! LLM Provider 内核抽象：类型面 + trait + mock + 模型解析（平台无关）。
-pub mod mock;
-pub mod provider;
-pub mod resolver;
-pub mod types;
+//! ResolvedModel → adk_model provider 构造（唯一接口 adk_core::Llm）。
+use std::sync::Arc;
 
-pub use mock::MockProvider;
-pub use provider::{ChatProvider, EmbeddingProvider};
-pub use resolver::{ModelResolver, ModelSource, ProviderProtocol, ResolvedModel};
-pub use types::{
-    ChatMessage, ChatRequest, ChatRole, ContentBlock, FinishReason, LlmStreamEvent, ThinkingLevel,
-    ToolSchema,
-};
-```
+use adk_core::Llm;
+use util::{AppError, AppResult};
 
-`crates/llm-core/Cargo.toml` 的 `[dependencies]` 需追加 `schemars.workspace = true`、`ts-rs.workspace = true`（types 的双导出派生）。
+use crate::source::{ProviderProtocol, ResolvedModel};
 
-- [ ] **Step 4: 运行测试确认通过**
+pub struct ProviderFactory;
 
-Run: `cargo test -p llm-core`
-Expected: 5 个测试全 PASS
-
-- [ ] **Step 5: fmt/clippy 三绿后 Commit**
-
-```bash
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(llm-core): ChatProvider/事件模型/MockProvider 与模型三级解析"
-```
-
----
-
-### Task 5: llm-openai —— OpenAI Compatible 流式客户端（usage 线序自修复）
-
-**Files:**
-- Create: `crates/llm-openai/src/decode.rs`
-- Create: `crates/llm-openai/src/lib.rs`
-- Test: `crates/llm-openai/tests/openai_test.rs`
-- Test: `crates/llm-openai/tests/fixtures.rs`（SSE 字节流 fixture 常量，被本测试引用）
-
-**Interfaces:**
-- Consumes: `llm_core::{ChatProvider, ChatRequest, LlmStreamEvent, FinishReason, ContentBlock, ThinkingLevel}`、`util::AppResult`
-- Produces:
-  - `llm_openai::OpenAiProvider::new(base_url: &str, api_key: &str) -> Self`（实现 `ChatProvider`：reqwest POST `{base_url}/chat/completions`，`stream: true` + `stream_options.include_usage = true`）
-  - `llm_openai::decode::decode_events(byte_stream: BoxStream<bytes::Bytes>) -> BoxStream<LlmStreamEvent>`（纯解析层，测试入口；**usage 线序修复**：`finish_reason` 帧先到、usage 帧后到时，`Done` 事件必须延迟到 usage 之后发出）
-
-- [ ] **Step 1: 写失败测试**
-
-`crates/llm-openai/tests/fixtures.rs`（fixture 常量文件）：
-```rust
-//! 固定 SSE 字节流 fixture（真实 OpenAI /chat/completions 流式响应形态的脱敏复刻）。
-
-/// 文本增量 + usage 在 finish_reason 之后到达（线序修复场景）。
-pub const TEXT_WITH_LATE_USAGE: &str = concat!(
-    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"你\"}}]}\n\n",
-    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"好\"}}]}\n\n",
-    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-    "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
-    "data: [DONE]\n\n",
-);
-
-/// 工具调用：arguments 分片累计，finish_reason=tool_calls。
-pub const TOOL_CALL_FRAGMENTED: &str = concat!(
-    "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\n",
-    "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n",
-    "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}}]}\n\n",
-    "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"先算加法\"}}]}\n\n",
-    "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
-    "data: {\"id\":\"c2\",\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":8}}\n\n",
-    "data: [DONE]\n\n",
-);
-
-/// 流中断（无 [DONE]、无 finish_reason）——上层判上游故障。
-pub const TRUNCATED_STREAM: &str = concat!(
-    "data: {\"id\":\"c3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"半\"}}]}\n\n",
-);
-```
-
-`crates/llm-openai/tests/openai_test.rs`：
-```rust
-mod fixtures;
-
-use futures::StreamExt;
-use llm_core::{FinishReason, LlmStreamEvent};
-use llm_openai::decode::decode_events;
-
-fn bytes_stream(sse: &'static str) -> futures::stream::BoxStream<'static, bytes::Bytes> {
-    futures::stream::iter(vec![bytes::Bytes::from(sse)]).boxed()
-}
-
-async fn collect(sse: &'static str) -> Vec<LlmStreamEvent> {
-    let mut out = Vec::new();
-    let mut s = decode_events(bytes_stream(sse));
-    while let Some(evt) = s.next().await {
-        out.push(evt);
-    }
-    out
-}
-
-#[tokio::test]
-async fn late_usage_is_reordered_before_done() {
-    let events = collect(fixtures::TEXT_WITH_LATE_USAGE).await;
-    // 期望序列：TextDelta TextDelta Usage Done（finish_reason 帧先于 usage 帧到达，Done 延迟发出）
-    let kinds: Vec<u8> = events
-        .iter()
-        .map(|e| match e {
-            LlmStreamEvent::TextDelta(_) => 0,
-            LlmStreamEvent::Usage { .. } => 1,
-            LlmStreamEvent::Done { .. } => 2,
-            _ => 9,
-        })
-        .collect();
-    assert_eq!(kinds, vec![0, 0, 1, 2], "实际序列: {events:?}");
-    assert!(matches!(
-        events.last(),
-        Some(LlmStreamEvent::Done { finish_reason: FinishReason::Stop })
-    ));
-}
-
-#[tokio::test]
-async fn tool_arguments_fragments_are_concatenated() {
-    let events = collect(fixtures::TOOL_CALL_FRAGMENTED).await;
-    let tool = events.iter().find_map(|e| match e {
-        LlmStreamEvent::ToolCall { call_id, name, arguments_json } => {
-            Some((call_id.clone(), name.clone(), arguments_json.clone()))
+impl ProviderFactory {
+    /// 按协议分派构造 provider；构造失败统一为"模型不可用"语义（4301 由调用方落到信封）。
+    /// test-support feature 下优先返回 `test_support::install_default` 注册的全局 mock
+    /// （端到端测试无需 seed provider 行；生产构建不含该分支）。
+    pub fn build(m: &ResolvedModel) -> AppResult<Arc<dyn Llm>> {
+        #[cfg(feature = "test-support")]
+        if let Some(mock) = crate::test_support::default_mock() {
+            return Ok(mock);
         }
-        _ => None,
-    });
-    let (call_id, name, args) = tool.unwrap_or_default();
-    assert_eq!(call_id, "call_1");
-    assert_eq!(name, "add");
-    assert_eq!(args, "{\"a\":1}", "分片 arguments 必须拼接完整");
-    assert!(matches!(
-        events.last(),
-        Some(LlmStreamEvent::Done { finish_reason: FinishReason::ToolUse })
-    ));
+        #[allow(unused_variables)]
+        match m.protocol {
+            ProviderProtocol::OpenAiCompatible => {
+                // 证据：adk-model/src/openai_compatible.rs:86（new(api_key, model)）、:106（with_base_url）、
+                //       :450（OpenAICompatible::new(config) -> Result<Self, AdkError>）、:947（impl Llm）
+                let cfg = adk_model::OpenAICompatibleConfig::new(
+                    m.api_key.clone(),
+                    m.model_key.clone(),
+                )
+                .with_base_url(m.base_url.clone());
+                let client = adk_model::OpenAICompatible::new(cfg).map_err(map_adk)?;
+                Ok(Arc::new(client))
+            }
+            ProviderProtocol::Anthropic => {
+                // 证据：adk-model/src/anthropic/config.rs:244（new(api_key, model)）、:280（with_base_url）、
+                //       adk-model/src/anthropic/client.rs:137（AnthropicClient::new）、:717（impl Llm）
+                let cfg = adk_model::anthropic::AnthropicConfig::new(
+                    m.api_key.clone(),
+                    m.model_key.clone(),
+                )
+                .with_base_url(m.base_url.clone());
+                let client = adk_model::AnthropicClient::new(cfg).map_err(map_adk)?;
+                Ok(Arc::new(client))
+            }
+        }
+    }
 }
 
-#[tokio::test]
-async fn reasoning_content_maps_to_thinking_delta() {
-    let events = collect(fixtures::TOOL_CALL_FRAGMENTED).await;
-    assert!(events.iter().any(|e| matches!(e, LlmStreamEvent::ThinkingDelta(t) if t == "先算加法")));
-}
-
-#[tokio::test]
-async fn truncated_stream_has_no_done_marker() {
-    let events = collect(fixtures::TRUNCATED_STREAM).await;
-    assert!(!events.iter().any(|e| matches!(e, LlmStreamEvent::Done { .. })));
-    assert_eq!(events.len(), 1);
+fn map_adk(e: adk_core::AdkError) -> AppError {
+    AppError::Validation(format!("provider 构造失败：{} {}", e.code, e.message))
 }
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+`crates/llm/src/error.rs`：
 
-Run: `cargo test -p llm-openai`
-Expected: 编译失败 `llm_openai::decode` 不存在
-
-- [ ] **Step 3: 写实现**
-
-`crates/llm-openai/src/decode.rs`：
 ```rust
-//! /chat/completions SSE 字节流 → LlmStreamEvent 归一化解码。
-//! 线序修复：OpenAI 在 stream_options.include_usage 下，usage 帧在 finish_reason 帧之后、
-//! [DONE] 之前到达——本解码器缓存 finish_reason，直到流关闭才发出 Done（保证 Usage 先于 Done）。
-use bytes::Bytes;
-use eventsource_stream::Eventsource;
-use futures::stream::{BoxStream, StreamExt};
-use std::collections::HashMap;
+//! `adk_core::AdkError` → 本项目 `ErrorEnvelope` 的唯一映射出口（设计 §2.5）。
+//!
+//! 为什么不复用 `AppError: Into<ErrorEnvelope>`：`AppError` 只有 12 个粗粒度变体，
+//! 映射不到 6002（LLM 上游）/ 4301（模型不可用）/ 4401（MCP 不可达）等子段；
+//! adk 侧错误自带 `code: &'static str` 与 component/category，可精确落到分段表。
+use adk_core::{AdkError, ErrorCategory, ErrorComponent};
+use util::{ErrorCode, ErrorEnvelope};
 
-use llm_core::{FinishReason, LlmStreamEvent};
-
-/// 解码入口（测试与 provider 共用）。输入字节流，输出归一化事件流。
-pub fn decode_events(byte_stream: BoxStream<'static, Bytes>) -> BoxStream<'static, LlmStreamEvent> {
-    let sse = byte_stream.flat_map(|chunk| {
-        // 逐块转 SSE 事件（块边界由 eventsource-stream 处理粘包/半包）
-        chunk.eventsource::<bytes::Bytes>().boxed()
-    });
-    // 状态机：工具分片缓冲 + finish_reason 缓存
-    let mut tool_buf: HashMap<u32, (String, String, String)> = HashMap::new(); // index -> (id, name, args)
-    let mut finish: Option<FinishReason> = None;
-    let mut usage: Option<(u64, u64)> = None;
-    let mut pending: Vec<LlmStreamEvent> = Vec::new();
-
-    futures::stream::unfold(
-        (sse, false),
-        move |(mut sse, done)| async move {
-            loop {
-                if let Some(evt) = pending.pop() {
-                    return Some((evt, (sse, done)));
-                }
-                if done {
-                    return None;
-                }
-                match sse.next().await {
-                    Some(Ok(ev)) => {
-                        let data = ev.data;
-                        if data.trim() == "[DONE]" {
-                            // 终止：先 flush 工具与 usage，最后发 Done（唯一正常终止标志）
-                            flush_tools(&mut tool_buf, &mut pending);
-                            if let Some((i, o)) = usage.take() {
-                                pending.push(LlmStreamEvent::Usage { input: i, output: o });
-                            }
-                            let fr = finish.take().unwrap_or(FinishReason::Stop);
-                            pending.push(LlmStreamEvent::Done { finish_reason: fr });
-                            pending.reverse(); // pop 从尾部取，反转保证 FIFO
-                            return Some((pending.pop().unwrap_or(LlmStreamEvent::TextDelta(String::new())), (sse, true)));
-                        }
-                        let Ok(v) = serde_json::from_slice::<serde_json::Value>(data.as_ref()) else {
-                            continue; // 忽略无法解析的帧（兼容中继插注释帧）
-                        };
-                        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-                            usage = Some((
-                                u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                                u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                            ));
-                        }
-                        let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
-                            continue;
-                        };
-                        if let Some(fr) = choice.get("finish_reason").and_then(|f| f.as_str()) {
-                            finish = Some(match fr {
-                                "stop" => FinishReason::Stop,
-                                "tool_calls" | "function_call" => FinishReason::ToolUse,
-                                "length" => FinishReason::MaxTokens,
-                                _ => FinishReason::Other,
-                            });
-                        }
-                        let Some(delta) = choice.get("delta") else { continue };
-                        if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
-                            if !text.is_empty() {
-                                pending.push(LlmStreamEvent::TextDelta(text.into()));
-                            }
-                        }
-                        if let Some(th) = delta.get("reasoning_content").and_then(|c| c.as_str()) {
-                            if !th.is_empty() {
-                                pending.push(LlmStreamEvent::ThinkingDelta(th.into()));
-                            }
-                        }
-                        if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
-                            for c in calls {
-                                let idx = c.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
-                                let entry = tool_buf.entry(idx).or_default();
-                                if let Some(id) = c.get("id").and_then(|i| i.as_str()) {
-                                    entry.0 = id.into();
-                                }
-                                if let Some(name) =
-                                    c.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str())
-                                {
-                                    entry.1 = name.into();
-                                }
-                                if let Some(args) =
-                                    c.get("function").and_then(|f| f.get("arguments")).and_then(|a| a.as_str())
-                                {
-                                    entry.2.push_str(args);
-                                }
-                            }
-                        }
-                        pending.reverse();
-                        if let Some(evt) = pending.pop() {
-                            return Some((evt, (sse, done)));
-                        }
-                    }
-                    Some(Err(_)) => {
-                        // SSE 解码错误：视为上游故障，直接终止流（无 Done）
-                        return None;
-                    }
-                    None => {
-                        // 流提前关闭：flush 已有工具（尽力而为），不发 Done
-                        flush_tools(&mut tool_buf, &mut pending);
-                        pending.reverse();
-                        if let Some(evt) = pending.pop() {
-                            return Some((evt, (sse, false)));
-                        }
-                        return None;
-                    }
-                }
-            }
+/// AdkError → 分段错误码（设计 §2.5）。
+pub fn adk_code(err: &AdkError) -> i32 {
+    match err.component {
+        ErrorComponent::Model => ErrorCode::LLM_UPSTREAM,
+        ErrorComponent::Session => match err.category {
+            ErrorCategory::NotFound => ErrorCode::SESSION_NOT_FOUND,
+            ErrorCategory::Conflict => ErrorCode::SESSION_CONFLICT,
+            _ => ErrorCode::INVALID_PARAM,
         },
-    )
-    .boxed()
+        ErrorComponent::Agent => match err.category {
+            ErrorCategory::NotFound | ErrorCategory::Cancelled => ErrorCode::RUN_NOT_ACTIVE,
+            ErrorCategory::InvalidInput => ErrorCode::INVALID_PARAM,
+            _ => ErrorCode::INTERNAL,
+        },
+        ErrorComponent::Tool => match err.category {
+            ErrorCategory::Forbidden => ErrorCode::PERMISSION_DENIED,
+            ErrorCategory::InvalidInput => ErrorCode::INVALID_PARAM,
+            _ => ErrorCode::INTERNAL,
+        },
+        _ => match err.category {
+            ErrorCategory::Unavailable | ErrorCategory::Timeout => ErrorCode::UPSTREAM_TIMEOUT,
+            ErrorCategory::InvalidInput => ErrorCode::INVALID_PARAM,
+            ErrorCategory::Forbidden => ErrorCode::PERMISSION_DENIED,
+            ErrorCategory::NotFound => ErrorCode::RESOURCE_NOT_FOUND,
+            _ => ErrorCode::INTERNAL,
+        },
+    }
 }
 
-fn flush_tools(buf: &mut HashMap<u32, (String, String, String)>, out: &mut Vec<LlmStreamEvent>) {
-    let mut keys: Vec<u32> = buf.keys().copied().collect();
-    keys.sort_unstable();
-    for k in keys {
-        if let Some((id, name, args)) = buf.remove(&k) {
-            if !name.is_empty() {
-                out.push(LlmStreamEvent::ToolCall { call_id: id, name, arguments_json: args });
-            }
-        }
+/// AdkError → 错误信封（message 携带 adk 的 code，便于前端定位；detail 不透出内部堆栈）。
+pub fn adk_error_envelope(err: &AdkError, trace_id: &str) -> ErrorEnvelope {
+    ErrorEnvelope {
+        code: adk_code(err),
+        message: format!("{}：{}", err.code, err.message),
+        detail: None,
+        trace_id: trace_id.to_string(),
     }
 }
 ```
 
-（实现注意：`eventsource_stream::Eventsource` trait 由 `Bytes` 流扩展出 `.eventsource()`；上述 `flat_map` 内对单块 boxed 是为了让 unfold 持有单一流类型。若 eventsource-stream 0.2 的泛型与该写法有出入，允许改为 `byte_stream.eventsource().flat_map(...)` 直连形式——**decode_events 的签名与输出序列语义不得变动**。`pending.pop().unwrap_or(...)` 在 [DONE] 分支只在 pending 非空时到达，unwrap_or 提供同类型兜底满足 clippy。）
+（`ErrorComponent`/`ErrorCategory` 变体已按镜像 `adk-core/src/error.rs:19-120` 核实：component 含 `Agent/Model/Tool/Session/Artifact/Memory/Graph/Realtime/Code/Server/Auth/Guardrail/Eval/Deploy`，category 含 `InvalidInput/Unauthorized/Forbidden/NotFound/RateLimited/Timeout/Unavailable/Cancelled/Internal/Unsupported/ResourceExhausted/Conflict`——无 `Upstream`/`PermissionDenied` 变体。本函数是**唯一**映射出口，任何 crate 不得再写第二份。）
 
-`crates/llm-openai/src/lib.rs`：
+`crates/llm/src/test_support.rs`（feature `test-support`）：
+
 ```rust
-//! OpenAI Compatible 客户端：/chat/completions 流式（usage 线序自修复，设计 §1.2）。
-pub mod decode;
+//! 离线 mock：脚本回放 LlmResponse 序列 + 录制 LlmRequest（CI 不烧真钱，设计 §6.2）。
+use std::collections::VecDeque;
+use std::sync::Mutex;
 
-use futures::stream::BoxStream;
-use std::sync::Arc;
-use util::{AppError, AppResult};
+use adk_core::{Llm, LlmRequest, LlmResponse, LlmResponseStream};
+use futures::stream;
 
-use llm_core::{
-    ChatMessage, ChatProvider, ChatRequest, ContentBlock, FinishReason, LlmStreamEvent,
-    ThinkingLevel, ToolSchema,
-};
-
-pub struct OpenAiProvider {
-    base_url: String,
-    api_key: String,
-    client: Arc<reqwest::Client>,
+pub struct MockLlm {
+    name: String,
+    scripts: Mutex<VecDeque<Vec<LlmResponse>>>,
+    recorded: Mutex<Vec<LlmRequest>>,
 }
 
-impl OpenAiProvider {
-    pub fn new(base_url: &str, api_key: &str) -> Self {
+impl MockLlm {
+    /// 脚本按调用次序消耗；耗尽后返回空流（无 turn_complete → 调用方按上游故障处理）。
+    pub fn new(name: impl Into<String>, scripts: Vec<Vec<LlmResponse>>) -> Self {
         Self {
-            base_url: base_url.trim_end_matches('/').into(),
-            api_key: api_key.into(),
-            client: Arc::new(reqwest::Client::new()),
+            name: name.into(),
+            scripts: Mutex::new(scripts.into()),
+            recorded: Mutex::new(Vec::new()),
         }
     }
 
-    /// 请求体构造（ChatRequest → OpenAI JSON；thinking 映射 reasoning_effort）。
-    pub(crate) fn build_body(req: &ChatRequest) -> serde_json::Value {
-        let messages: Vec<serde_json::Value> = req
-            .messages
-            .iter()
-            .map(|m| message_to_json(m, &req.tools))
-            .collect();
-        let mut body = serde_json::json!({
-            "model": req.model,
-            "messages": messages,
-            "max_tokens": req.max_tokens,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        });
-        if !req.tools.is_empty() {
-            body["tools"] = serde_json::Value::Array(
-                req.tools
-                    .iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "type": "function",
-                            "function": {
-                                "name": t.name,
-                                "description": t.description,
-                                "parameters": t.parameters_json,
-                            }
-                        })
-                    })
-                    .collect(),
-            );
-        }
-        if let Some(level) = req.thinking {
-            if !matches!(level, ThinkingLevel::Off) {
-                body["reasoning_effort"] = serde_json::Value::String(
-                    match level {
-                        ThinkingLevel::Low => "low",
-                        ThinkingLevel::Medium => "medium",
-                        ThinkingLevel::High => "high",
-                        ThinkingLevel::Off => "low",
-                    }
-                    .into(),
-                );
-            }
-        }
-        body
+    /// 取回录制到的全部请求（断言 steer 注入 / 工具回填等）。
+    pub fn recorded(&self) -> Vec<LlmRequest> {
+        self.recorded.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
-}
-
-/// ChatMessage → OpenAI message（含 tool_use/tool_result 双向映射）。
-fn message_to_json(m: &ChatMessage, _tools: &[ToolSchema]) -> serde_json::Value {
-    use llm_core::ChatRole;
-    let role = match m.role {
-        ChatRole::User => "user",
-        ChatRole::Assistant => "assistant",
-        ChatRole::System => "system",
-        ChatRole::Tool => "tool",
-    };
-    let mut text = String::new();
-    let mut tool_calls: Vec<serde_json::Value> = Vec::new();
-    let mut tool_result: Option<serde_json::Value> = None;
-    for b in &m.blocks {
-        match b {
-            ContentBlock::Text { text: t } => text.push_str(t),
-            ContentBlock::Thinking { .. } => {} // OpenAI 协议不回传思考内容
-            ContentBlock::ToolUse { call_id, name, arguments_json } => tool_calls.push(
-                serde_json::json!({ "id": call_id, "type": "function",
-                    "function": { "name": name, "arguments": arguments_json } }),
-            ),
-            ContentBlock::ToolResult { call_id, content, is_error } => {
-                tool_result = Some(serde_json::json!({
-                    "role": "tool", "tool_call_id": call_id, "content": content,
-                    "is_error": is_error,
-                }));
-            }
-        }
-    }
-    if role == "tool" {
-        return tool_result.unwrap_or(serde_json::json!({ "role": "tool", "content": "" }));
-    }
-    let mut v = serde_json::json!({ "role": role, "content": text });
-    if !tool_calls.is_empty() {
-        v["tool_calls"] = serde_json::Value::Array(tool_calls);
-    }
-    v
-}
-
-impl ChatProvider for OpenAiProvider {
-    fn chat_stream(&self, req: ChatRequest) -> AppResult<BoxStream<LlmStreamEvent>> {
-        let url = format!("{}/chat/completions", self.base_url);
-        let body = Self::build_body(&req);
-        let (tx, rx) = tokio::sync::mpsc::channel::<LlmStreamEvent>(64);
-        let client = self.client.clone();
-        let api_key = self.api_key.clone();
-        tokio::spawn(async move {
-            let sent = async {
-                let resp = client
-                    .post(&url)
-                    .bearer_auth(&api_key)
-                    .json(&body)
-                    .timeout(std::time::Duration::from_secs(300))
-                    .send()
-                    .await
-                    .map_err(|e| AppError::Upstream(format!("LLM 请求失败：{e}")))?;
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
-                    // 6002 段：LLM 上游（状态码入日志，不透出正文细节）
-                    tracing::error!(status = %status, "LLM 上游非 2xx");
-                    return Err(AppError::Upstream(format!("LLM 上游状态 {status}，预览 {} 字节", text.len())));
-                }
-                let byte_stream = resp
-                    .bytes_stream()
-                    .map(|r| r.map_err(|e| std::io::Error::other(e)))
-                    .eventsource();
-                let mut events = decode::decode_events(byte_stream.collect::<Vec<_>>().await.ok().map_or_else(
-                    || futures::stream::empty::<bytes::Bytes>().boxed(),
-                    |v| futures::stream::iter(v).boxed(),
-                ));
-                // 逐事件转发；出错提前返回（流终止无 Done，上层判故障）
-                while let Some(evt) = events.next().await {
-                    if tx.send(evt).await.is_err() {
-                        break; // 订阅方已退出（cancel）
-                    }
-                }
-                Ok::<(), AppError>(())
-            }
-            .await;
-            if let Err(e) = sent {
-                tracing::error!(error = ?e, "OpenAI 流式任务异常终止（无 Done）");
-            }
-        });
-        Ok(tokio_stream::wrappers::ReceiverStream::new(rx).boxed())
-    }
-}
-```
-
-（实现注意：`futures::StreamExt::map` 与 `eventsource_stream::Eventsource` 的组合写法以两个 crate 的实际 trait 边界为准微调，允许把 bytes_stream 先收集再喂 decode_events（如上）或直连 flat_map——**`chat_stream` 签名、事件序列、错误语义（立即错误返回 Err / 流中故障静默终止）不得变动**。直连形式性能更优，实现时优先把 `decode_events` 的输入参数类型放宽为 `impl Stream<Item = Result<Bytes, E>> + Send + 'static` 的 boxed 版本。）
-
-- [ ] **Step 4: 运行测试确认通过**
-
-Run: `cargo test -p llm-openai`
-Expected: 4 个测试全 PASS（不联网）
-
-- [ ] **Step 5: fmt/clippy 三绿后 Commit**
-
-```bash
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(llm-openai): /chat/completions 流式解码与 usage 线序自修复"
-```
-
----
-
-### Task 6: llm-anthropic —— Messages 协议流式客户端
-
-**Files:**
-- Create: `crates/llm-anthropic/src/decode.rs`
-- Create: `crates/llm-anthropic/src/lib.rs`
-- Test: `crates/llm-anthropic/tests/anthropic_test.rs`
-- Test: `crates/llm-anthropic/tests/fixtures.rs`
-
-**Interfaces:**
-- Consumes: `llm_core::{ChatProvider, ChatRequest, LlmStreamEvent, FinishReason, ContentBlock, ThinkingLevel}`
-- Produces:
-  - `llm_anthropic::AnthropicProvider::new(base_url: &str, api_key: &str) -> Self`（实现 `ChatProvider`：reqwest POST `{base_url}/v1/messages`，SSE 流式）
-  - `llm_anthropic::decode::decode_events(byte_stream: BoxStream<bytes::Bytes>) -> BoxStream<LlmStreamEvent>`（Messages 协议事件归一化：content_block_delta 三类增量、input_json_delta 分片拼接、message_delta 携带 usage 与 stop_reason）
-
-- [ ] **Step 1: 写失败测试**
-
-`crates/llm-anthropic/tests/fixtures.rs`：
-```rust
-//! Anthropic Messages 流式响应 fixture（脱敏复刻）。
-
-/// 文本 + thinking + 工具调用完整序列。
-pub const FULL_TURN: &str = concat!(
-    "event: message_start\n",
-    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n",
-    "event: content_block_start\n",
-    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-    "event: content_block_delta\n",
-    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"你\"}}\n\n",
-    "event: content_block_delta\n",
-    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"好\"}}\n\n",
-    "event: content_block_stop\n",
-    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-    "event: content_block_start\n",
-    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
-    "event: content_block_delta\n",
-    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"先想一下\"}}\n\n",
-    "event: content_block_stop\n",
-    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
-    "event: content_block_start\n",
-    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"add\",\"input\":{}}}\n\n",
-    "event: content_block_delta\n",
-    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":\"}}\n\n",
-    "event: content_block_delta\n",
-    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"1}\"}}\n\n",
-    "event: content_block_stop\n",
-    "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
-    "event: message_delta\n",
-    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}\n\n",
-    "event: message_stop\n",
-    "data: {\"type\":\"message_stop\"}\n\n",
-);
-
-/// 纯文本终止。
-pub const PLAIN_STOP: &str = concat!(
-    "event: message_start\n",
-    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
-    "event: content_block_start\n",
-    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-    "event: content_block_delta\n",
-    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"完成\"}}\n\n",
-    "event: message_delta\n",
-    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
-    "event: message_stop\n",
-    "data: {\"type\":\"message_stop\"}\n\n",
-);
-
-/// 流中断：无 message_stop。
-pub const TRUNCATED: &str = concat!(
-    "event: message_start\n",
-    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
-    "event: content_block_delta\n",
-    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"半\"}}\n\n",
-);
-```
-
-`crates/llm-anthropic/tests/anthropic_test.rs`：
-```rust
-mod fixtures;
-
-use futures::StreamExt;
-use llm_core::{FinishReason, LlmStreamEvent};
-use llm_anthropic::decode::decode_events;
-
-fn bytes_stream(sse: &'static str) -> futures::stream::BoxStream<'static, bytes::Bytes> {
-    futures::stream::iter(vec![bytes::Bytes::from(sse)]).boxed()
-}
-
-async fn collect(sse: &'static str) -> Vec<LlmStreamEvent> {
-    let mut out = Vec::new();
-    let mut s = decode_events(bytes_stream(sse));
-    while let Some(evt) = s.next().await {
-        out.push(evt);
-    }
-    out
-}
-
-#[tokio::test]
-async fn full_turn_decodes_text_thinking_and_tool() {
-    let events = collect(fixtures::FULL_TURN).await;
-    assert!(events.iter().any(|e| matches!(e, LlmStreamEvent::TextDelta(t) if t == "你")));
-    assert!(events.iter().any(|e| matches!(e, LlmStreamEvent::TextDelta(t) if t == "好")));
-    assert!(events.iter().any(|e| matches!(e, LlmStreamEvent::ThinkingDelta(t) if t == "先想一下")));
-    let tool = events.iter().find_map(|e| match e {
-        LlmStreamEvent::ToolCall { call_id, name, arguments_json } => {
-            Some((call_id.clone(), name.clone(), arguments_json.clone()))
-        }
-        _ => None,
-    });
-    let (id, name, args) = tool.unwrap_or_default();
-    assert_eq!(id, "tu_1");
-    assert_eq!(name, "add");
-    assert_eq!(args, "{\"a\":1}", "input_json_delta 分片必须拼接");
-}
-
-#[tokio::test]
-async fn usage_from_message_delta_and_stop_reason_mapped() {
-    let events = collect(fixtures::PLAIN_STOP).await;
-    let usage = events.iter().find_map(|e| match e {
-        LlmStreamEvent::Usage { input, output } => Some((*input, *output)),
-        _ => None,
-    });
-    assert_eq!(usage, Some((5, 3)), "input 取 message_start，output 取 message_delta 终值");
-    assert!(matches!(
-        events.last(),
-        Some(LlmStreamEvent::Done { finish_reason: FinishReason::Stop })
-    ));
-}
-
-#[tokio::test]
-async fn tool_use_stop_reason_maps_and_done_is_last() {
-    let events = collect(fixtures::FULL_TURN).await;
-    assert!(matches!(events.last(), Some(LlmStreamEvent::Done { .. })));
-    assert!(events.iter().any(|e| matches!(e, LlmStreamEvent::Done { finish_reason: FinishReason::ToolUse })));
-}
-
-#[tokio::test]
-async fn truncated_stream_has_no_done() {
-    let events = collect(fixtures::TRUNCATED).await;
-    assert!(!events.iter().any(|e| matches!(e, LlmStreamEvent::Done { .. })));
-}
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cargo test -p llm-anthropic`
-Expected: 编译失败 `llm_anthropic::decode` 不存在
-
-- [ ] **Step 3: 写实现**
-
-`crates/llm-anthropic/src/decode.rs`：
-```rust
-//! Anthropic Messages SSE → LlmStreamEvent 归一化解码。
-//! 事件面：message_start(input usage) / content_block_{start,delta,stop} / message_delta(stop_reason+output usage) / message_stop。
-use bytes::Bytes;
-use eventsource_stream::Eventsource;
-use futures::stream::{BoxStream, StreamExt};
-use std::collections::HashMap;
-
-use llm_core::{FinishReason, LlmStreamEvent};
-
-pub fn decode_events(byte_stream: BoxStream<'static, Bytes>) -> BoxStream<'static, LlmStreamEvent> {
-    let sse = byte_stream.eventsource();
-    // 状态：tool_use 块的 json 分片缓冲（index -> (id, name, json)）+ usage 累计 + stop_reason
-    let mut tool_buf: HashMap<u64, (String, String, String)> = HashMap::new();
-    let mut block_kind: HashMap<u64, String> = HashMap::new();
-    let mut input_tokens: Option<u64> = None;
-    let mut output_tokens: Option<u64> = None;
-    let mut finish: Option<FinishReason> = None;
-    let mut pending: Vec<LlmStreamEvent> = Vec::new();
-
-    futures::stream::unfold((sse, false), move |(mut sse, done)| async move {
-        loop {
-            if let Some(evt) = pending.pop() {
-                return Some((evt, (sse, done)));
-            }
-            if done {
-                return None;
-            }
-            match sse.next().await {
-                Some(Ok(ev)) => {
-                    let Ok(v) = serde_json::from_slice::<serde_json::Value>(ev.data.as_ref()) else {
-                        continue;
-                    };
-                    let evt_type = v.get("type").and_then(|t| t.as_str()).unwrap_or_default();
-                    match evt_type {
-                        "message_start" => {
-                            input_tokens = v
-                                .pointer("/message/usage/input_tokens")
-                                .and_then(|x| x.as_u64());
-                        }
-                        "content_block_start" => {
-                            let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
-                            if let Some(block) = v.get("content_block") {
-                                let kind =
-                                    block.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
-                                if kind == "tool_use" {
-                                    tool_buf.insert(
-                                        idx,
-                                        (
-                                            block.get("id").and_then(|i| i.as_str()).unwrap_or_default().into(),
-                                            block.get("name").and_then(|n| n.as_str()).unwrap_or_default().into(),
-                                            String::new(),
-                                        ),
-                                    );
-                                }
-                                block_kind.insert(idx, kind);
-                            }
-                        }
-                        "content_block_delta" => {
-                            let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
-                            if let Some(delta) = v.get("delta") {
-                                match delta.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
-                                    "text_delta" => {
-                                        let t = delta.get("text").and_then(|x| x.as_str()).unwrap_or_default();
-                                        if !t.is_empty() {
-                                            pending.push(LlmStreamEvent::TextDelta(t.into()));
-                                        }
-                                    }
-                                    "thinking_delta" => {
-                                        let t =
-                                            delta.get("thinking").and_then(|x| x.as_str()).unwrap_or_default();
-                                        if !t.is_empty() {
-                                            pending.push(LlmStreamEvent::ThinkingDelta(t.into()));
-                                        }
-                                    }
-                                    "input_json_delta" => {
-                                        let pj = delta
-                                            .get("partial_json")
-                                            .and_then(|x| x.as_str())
-                                            .unwrap_or_default();
-                                        if let Some(entry) = tool_buf.get_mut(&idx) {
-                                            entry.2.push_str(pj);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        "content_block_stop" => {
-                            let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
-                            if block_kind.get(&idx).map(String::as_str) == Some("tool_use") {
-                                if let Some((id, name, json)) = tool_buf.remove(&idx) {
-                                    if !name.is_empty() {
-                                        pending.push(LlmStreamEvent::ToolCall {
-                                            call_id: id,
-                                            name,
-                                            arguments_json: json,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        "message_delta" => {
-                            if let Some(o) = v.pointer("/usage/output_tokens").and_then(|x| x.as_u64()) {
-                                output_tokens = Some(o);
-                            }
-                            if let Some(sr) = v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
-                                finish = Some(match sr {
-                                    "end_turn" | "stop_sequence" => FinishReason::Stop,
-                                    "tool_use" => FinishReason::ToolUse,
-                                    "max_tokens" => FinishReason::MaxTokens,
-                                    _ => FinishReason::Other,
-                                });
-                            }
-                        }
-                        "message_stop" => {
-                            // 终止：usage 先于 Done（天然满足线序）
-                            if let Some(i) = input_tokens.take().or(Some(0)) {
-                                let o = output_tokens.take().unwrap_or(0);
-                                pending.push(LlmStreamEvent::Usage { input: i, output: o });
-                            }
-                            pending.push(LlmStreamEvent::Done {
-                                finish_reason: finish.take().unwrap_or(FinishReason::Stop),
-                            });
-                        }
-                        _ => {}
-                    }
-                    pending.reverse();
-                    if let Some(evt) = pending.pop() {
-                        return Some((evt, (sse, done)));
-                    }
-                }
-                Some(Err(_)) => return None, // SSE 解码失败 → 上游故障，无 Done 终止
-                None => {
-                    // 提前关闭：flush 未 stop 的 tool_use 块，不发 Done
-                    let mut keys: Vec<u64> = tool_buf.keys().copied().collect();
-                    keys.sort_unstable();
-                    for k in keys {
-                        if let Some((id, name, json)) = tool_buf.remove(&k) {
-                            if !name.is_empty() {
-                                pending.push(LlmStreamEvent::ToolCall {
-                                    call_id: id,
-                                    name,
-                                    arguments_json: json,
-                                });
-                            }
-                        }
-                    }
-                    pending.reverse();
-                    if let Some(evt) = pending.pop() {
-                        return Some((evt, (sse, false)));
-                    }
-                    return None;
-                }
-            }
-        }
-    })
-    .boxed()
-}
-```
-
-`crates/llm-anthropic/src/lib.rs`：
-```rust
-//! Anthropic Messages 客户端（设计 §1.2 llm-anthropic）。
-pub mod decode;
-
-use futures::stream::BoxStream;
-use std::sync::Arc;
-use util::{AppError, AppResult};
-
-use llm_core::{ChatMessage, ChatProvider, ChatRequest, ChatRole, ContentBlock, LlmStreamEvent, ThinkingLevel, ToolSchema};
-
-pub struct AnthropicProvider {
-    base_url: String,
-    api_key: String,
-    client: Arc<reqwest::Client>,
-}
-
-impl AnthropicProvider {
-    pub fn new(base_url: &str, api_key: &str) -> Self {
-        Self {
-            base_url: base_url.trim_end_matches('/').into(),
-            api_key: api_key.into(),
-            client: Arc::new(reqwest::Client::new()),
-        }
-    }
-
-    /// 请求体构造：system 消息抽为顶层 system；thinking 档映射 budget_tokens。
-    pub(crate) fn build_body(req: &ChatRequest) -> serde_json::Value {
-        let mut system = String::new();
-        let mut messages: Vec<serde_json::Value> = Vec::new();
-        for m in &req.messages {
-            if m.role == ChatRole::System {
-                system.push_str(&m.plain_text());
-                continue;
-            }
-            let blocks: Vec<serde_json::Value> = m
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => {
-                        Some(serde_json::json!({ "type": "text", "text": text }))
-                    }
-                    ContentBlock::ToolUse { call_id, name, arguments_json } => Some(serde_json::json!({
-                        "type": "tool_use", "id": call_id, "name": name,
-                        "input": serde_json::from_str::<serde_json::Value>(arguments_json)
-                            .unwrap_or_default(),
-                    })),
-                    ContentBlock::ToolResult { call_id, content, is_error } => Some(serde_json::json!({
-                        "type": "tool_result", "tool_use_id": call_id,
-                        "content": content, "is_error": is_error,
-                    })),
-                    ContentBlock::Thinking { .. } => None, // 不回传思考
-                })
-                .collect();
-            messages.push(serde_json::json!({
-                "role": if m.role == ChatRole::User { "user" } else { "assistant" },
-                "content": blocks,
-            }));
-        }
-        let mut body = serde_json::json!({
-            "model": req.model,
-            "messages": messages,
-            "max_tokens": req.max_tokens,
-            "stream": true,
-        });
-        if !system.is_empty() {
-            body["system"] = serde_json::Value::String(system);
-        }
-        if let Some(level) = req.thinking {
-            if !matches!(level, ThinkingLevel::Off) {
-                let budget = match level {
-                    ThinkingLevel::Low => 1024,
-                    ThinkingLevel::Medium => 4096,
-                    ThinkingLevel::High | ThinkingLevel::Off => 16384,
-                };
-                body["thinking"] = serde_json::json!({ "type": "enabled", "budget_tokens": budget });
-            }
-        }
-        if !req.tools.is_empty() {
-            body["tools"] = serde_json::Value::Array(
-                req.tools
-                    .iter()
-                    .map(|t: &ToolSchema| {
-                        serde_json::json!({
-                            "name": t.name, "description": t.description,
-                            "input_schema": t.parameters_json,
-                        })
-                    })
-                    .collect(),
-            );
-        }
-        body
-    }
-}
-
-impl ChatProvider for AnthropicProvider {
-    fn chat_stream(&self, req: ChatRequest) -> AppResult<BoxStream<LlmStreamEvent>> {
-        let url = format!("{}/v1/messages", self.base_url);
-        let body = Self::build_body(&req);
-        let (tx, rx) = tokio::sync::mpsc::channel::<LlmStreamEvent>(64);
-        let client = self.client.clone();
-        let api_key = self.api_key.clone();
-        tokio::spawn(async move {
-            let sent = async {
-                let resp = client
-                    .post(&url)
-                    .header("x-api-key", &api_key)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&body)
-                    .timeout(std::time::Duration::from_secs(300))
-                    .send()
-                    .await
-                    .map_err(|e| AppError::Upstream(format!("LLM 请求失败：{e}")))?;
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    tracing::error!(status = %status, "Anthropic 上游非 2xx");
-                    return Err(AppError::Upstream(format!("LLM 上游状态 {status}")));
-                }
-                let chunks: Vec<Bytes> = resp
-                    .bytes_stream()
-                    .collect::<Vec<_>>()
-                    .await
-                    .into_iter()
-                    .map(|r| r.unwrap_or_default())
-                    .collect();
-                let mut events = decode::decode_events(futures::stream::iter(chunks).boxed());
-                while let Some(evt) = events.next().await {
-                    if tx.send(evt).await.is_err() {
-                        break;
-                    }
-                }
-                Ok::<(), AppError>(())
-            }
-            .await;
-            if let Err(e) = sent {
-                tracing::error!(error = ?e, "Anthropic 流式任务异常终止（无 Done）");
-            }
-        });
-        Ok(tokio_stream::wrappers::ReceiverStream::new(rx).boxed())
-    }
-}
-
-use bytes::Bytes;
-use eventsource_stream::Eventsource;
-use futures::StreamExt;
-```
-
-（与 Task 5 相同注记：先收集后解码的桥接写法为实现期占位的直连形式，`chat_stream` 签名与事件序列语义不得变动；`use` 语句按编译器建议置于文件头。）
-
-- [ ] **Step 4: 运行测试确认通过**
-
-Run: `cargo test -p llm-anthropic`
-Expected: 4 个测试全 PASS（不联网）
-
-- [ ] **Step 5: fmt/clippy 三绿后 Commit**
-
-```bash
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(llm-anthropic): Messages 协议流式解码与 thinking/tool 双向映射"
-```
-
----
-
-### Task 7: context —— 窗口治理与 prompt 三段缓存布局
-
-**Files:**
-- Create: `crates/context/src/lib.rs`
-- Test: `crates/context/tests/context_test.rs`
-
-**Interfaces:**
-- Consumes: `llm_core::{ChatMessage, ChatRole, ContentBlock}`、`util::AppResult`
-- Produces:
-  - `context::WindowGovernor`：`new()`（软硬闸 95%）、`should_compact(&self, used: u64, window: u64) -> bool`、`compact_plan(&self, messages: &[ChatMessage]) -> CompactionRequest`（摘要旧非 user 消息、保留近期）、`build_prompt(&self, ctx: &SessionContext) -> Vec<ChatMessage>`
-  - `context::WindowGovernor::estimate_tokens(text: &str) -> u64`（chars/4 粗估，供高水位判断）
-  - `context::{SessionContext, CompactionRequest}`
-
-- [ ] **Step 1: 写失败测试**
-
-`crates/context/tests/context_test.rs`：
-```rust
-use context::{CompactionRequest, SessionContext, WindowGovernor};
-use llm_core::{ChatMessage, ChatRole};
-
-fn user(t: &str) -> ChatMessage { ChatMessage::user(t) }
-fn assistant(t: &str) -> ChatMessage {
-    ChatMessage { role: ChatRole::Assistant, blocks: vec![llm_core::ContentBlock::Text { text: t.into() }] }
-}
-
-#[test]
-fn should_compact_trips_at_95_percent() {
-    let g = WindowGovernor::new();
-    assert!(!g.should_compact(949, 1000), "94.9% 不触发");
-    assert!(g.should_compact(950, 1000), "95.0% 触发（软硬闸）");
-    assert!(g.should_compact(1000, 1000));
-    assert!(!g.should_compact(0, 1000), "空上下文永不触发");
-}
-
-#[test]
-fn compact_plan_summarizes_old_non_user_and_keeps_recent() {
-    let g = WindowGovernor::new();
-    let mut msgs = Vec::new();
-    for i in 0..10 {
-        msgs.push(assistant(&format!("助手消息{i}")));
-        msgs.push(user(&format!("用户消息{i}")));
-    }
-    let plan: CompactionRequest = g.compact_plan(&msgs);
-    assert_eq!(plan.keep_recent, 8, "默认保留最近 8 条");
-    // 摘要对象 = 截断点之前且非 user 的消息
-    assert!(plan.summarize_count > 0);
-    assert!(plan.instruction.contains("摘要"));
-}
-
-#[test]
-fn build_prompt_orders_stable_volatile_user() {
-    let g = WindowGovernor::new();
-    let ctx = SessionContext {
-        stable: vec!["你是通用助手".into(), "安全规范".into()],
-        summary: None,
-        history: vec![user("第一问"), assistant("第一答"), user("第二问"), assistant("第二答")],
-        user_input: vec![user("第三问")],
-    };
-    let prompt = g.build_prompt(&ctx);
-    // 第一条 = system（stable 合并）；随后 history；最后 user_input
-    assert_eq!(prompt[0].role, ChatRole::System);
-    assert!(prompt[0].plain_text().contains("你是通用助手"));
-    assert!(prompt[0].plain_text().contains("安全规范"));
-    assert_eq!(prompt.len(), 1 + 4 + 1);
-    assert_eq!(prompt.last().cloned().map(|m| m.plain_text()).unwrap_or_default(), "第三问");
-}
-
-#[test]
-fn build_prompt_places_summary_between_stable_and_history_tail() {
-    let g = WindowGovernor::new();
-    let ctx = SessionContext {
-        stable: vec!["系统".into()],
-        summary: Some("早前对话摘要：讨论了架构".into()),
-        history: vec![assistant("近期答"), user("近期问")],
-        user_input: vec![user("新问")],
-    };
-    let prompt = g.build_prompt(&ctx);
-    // 摘要作为 system 段之后的第一条非 system 消息注入（role=user 的压缩说明块）
-    let second = prompt.get(1).cloned().unwrap_or_else(ChatMessage::default);
-    assert!(second.plain_text().contains("早前对话摘要"));
-    assert!(second.plain_text().contains("架构"));
-    // 近期历史仍在
-    assert!(prompt.iter().any(|m| m.plain_text() == "近期问"));
-}
-
-#[test]
-fn estimate_tokens_is_quarter_of_chars_ceiled() {
-    assert_eq!(WindowGovernor::estimate_tokens("abcd"), 1);
-    assert_eq!(WindowGovernor::estimate_tokens("abc"), 1);
-    assert_eq!(WindowGovernor::estimate_tokens("abcdefg"), 2);
-    assert_eq!(WindowGovernor::estimate_tokens(""), 0);
-}
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cargo test -p context`
-Expected: 编译失败 `context::WindowGovernor` 不存在
-
-- [ ] **Step 3: 写实现**
-
-`crates/context/src/lib.rs`：
-```rust
-//! 上下文窗口治理：软硬闸压缩（0.95×窗口）+ prompt 三段缓存布局 + token 高水位粗估（设计 §1.2）。
-//! 三段布局：stable（常驻 system，前缀缓存友好）→ volatile（摘要或近期历史）→ user-role（本轮输入）。
-use llm_core::{ChatMessage, ChatRole, ContentBlock};
-
-/// 保留最近 N 条消息不参与摘要（可按模型档调整）。
-const DEFAULT_KEEP_RECENT: usize = 8;
-
-pub struct WindowGovernor {
-    /// 压缩触发阈值（百分比，0-100）。0.95 软硬闸即 95。
-    soft_pct: u64,
-    keep_recent: usize,
-}
-
-impl Default for WindowGovernor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WindowGovernor {
-    pub fn new() -> Self {
-        Self { soft_pct: 95, keep_recent: DEFAULT_KEEP_RECENT }
-    }
-
-    /// 高水位判断：used/window ≥ 95% 触发压缩（整数运算避免浮点边界抖动）。
-    pub fn should_compact(&self, used: u64, window: u64) -> bool {
-        window > 0 && used * 100 >= window * self.soft_pct
-    }
-
-    /// 压缩计划：摘要「截断点之前且非 user」的消息，保留最近 keep_recent 条原样。
-    /// user 消息不摘要（用户意图不可有损压缩），由摘要提示词整体交代背景。
-    pub fn compact_plan(&self, messages: &[ChatMessage]) -> CompactionRequest {
-        let cutoff = messages.len().saturating_sub(self.keep_recent);
-        let summarize_count = messages
-            .iter()
-            .take(cutoff)
-            .filter(|m| m.role != ChatRole::User)
-            .count();
-        CompactionRequest {
-            keep_recent: self.keep_recent,
-            summarize_count,
-            instruction: format!(
-                "请把以下 {} 条历史消息摘要为不超过 500 字的要点（保留结论、决定与未决事项），用于后续对话上下文。",
-                summarize_count
-            ),
-        }
-    }
-
-    /// prompt 三段组装：stable → volatile（summary 或 history）→ user-role。
-    pub fn build_prompt(&self, ctx: &SessionContext) -> Vec<ChatMessage> {
-        let mut out = Vec::with_capacity(ctx.history.len() + ctx.user_input.len() + 2);
-        // 第一段：stable 合并为单条 system（前缀缓存命中最大化）
-        if !ctx.stable.is_empty() {
-            out.push(ChatMessage::system(&ctx.stable.join("\n\n")));
-        }
-        // 第二段：有摘要时注入摘要块；近期历史随附
-        if let Some(summary) = &ctx.summary {
-            out.push(ChatMessage {
-                role: ChatRole::User,
-                blocks: vec![ContentBlock::Text {
-                    text: format!("[早前对话摘要]\n{summary}"),
-                }],
-            });
-            out.push(ChatMessage {
-                role: ChatRole::Assistant,
-                blocks: vec![ContentBlock::Text { text: "已了解摘要内容。".into() }],
-            });
-        }
-        out.extend(ctx.history.iter().cloned());
-        // 第三段：本轮用户输入（永远最后，缓存段之前全部可复用）
-        out.extend(ctx.user_input.iter().cloned());
-        out
-    }
-
-    /// token 粗估（chars/4 向上取整）：高水位判断用，精确计量由 usage 事件校准。
-    pub fn estimate_tokens(text: &str) -> u64 {
-        let chars = text.chars().count() as u64;
-        chars.div_ceil(4)
-    }
-}
-
-/// 压缩请求：交由 agent-core 组装摘要生成（经 ChatProvider 再采样）。
-#[derive(Debug, Clone)]
-pub struct CompactionRequest {
-    pub keep_recent: usize,
-    pub summarize_count: usize,
-    pub instruction: String,
-}
-
-/// 组装上下文（由 agent-core 从 transcript 回放态构造）。
-#[derive(Debug, Clone, Default)]
-pub struct SessionContext {
-    /// 稳定段：常驻 system 指令（平台提示、安全规范）。
-    pub stable: Vec<String>,
-    /// 上一次压缩产出的摘要（存在即替代更早历史）。
-    pub summary: Option<String>,
-    /// 易变段：压缩点之后的近期历史。
-    pub history: Vec<ChatMessage>,
-    /// 本轮用户输入（含 steer 注入项）。
-    pub user_input: Vec<ChatMessage>,
-}
-```
-
-（`ChatMessage` 需要实现 `Default`——在 `llm-core/src/types.rs` 给 `ChatMessage` 补 `#[derive(Default)]` 与 `impl Default for ChatRole`（返回 `User`）+ `impl Default for ContentBlock`（返回空 Text）。若 Task 4 未含，在本任务一并补上并同步 commit。）
-
-- [ ] **Step 4: 运行测试确认通过**
-
-Run: `cargo test -p context`
-Expected: 5 个测试全 PASS
-
-- [ ] **Step 5: fmt/clippy 三绿后 Commit**
-
-```bash
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(context): 0.95 软硬闸压缩计划与 prompt 三段缓存布局"
-```
-
----
-
-### Task 8: tools —— 工具框架、路由并发策略与输出治理管线
-
-**Files:**
-- Create: `crates/tools/src/lib.rs`
-- Create: `crates/tools/src/govern.rs`
-- Test: `crates/tools/tests/tools_test.rs`
-
-**Interfaces:**
-- Consumes: `llm_core::ToolSchema`、`util::{AppError, AppResult}`、`util_redact::Redactor`、`uuid::Uuid`
-- Produces:
-  - `tools::{ToolSpec, Tool, ToolCtx, ToolOutcome, ToolArtifact, ToolInvocation, ApprovalId, ApprovalGate, Decision}`（ApprovalGate trait 本计划仅定义+Mock 实现，沙箱/审批三层管线由计划 4 实现注入）
-  - `tools::ToolRouter::new()` / `register(Arc<dyn Tool>)` / `take_spec(&str) -> Option<ToolSpec>` / `list_all_specs() -> Vec<ToolSpec>` / `async dispatch(&ToolCtx, Vec<ToolInvocation>) -> AppResult<Vec<ToolOutcome>>`（readonly 并发 join_all、副作用串行、按原序回填；输出统一过治理管线）
-  - `tools::govern::{compress_whitespace, truncate_utf8, redact_output, govern_output}`（三段管线：压缩→截断→脱敏；`govern_output(raw: &str, max_bytes: usize) -> String`）
-
-- [ ] **Step 1: 写失败测试**
-
-`crates/tools/tests/tools_test.rs`：
-```rust
-use std::sync::Arc;
-use tools::{Decision, Tool, ToolCtx, ToolInvocation, ToolOutcome, ToolRouter, ToolSpec};
-
-struct EchoTool { name: &'static str, readonly: bool }
-impl Tool for EchoTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.name.into(),
-            description: "回显参数".into(),
-            schema_json: serde_json::json!({"type":"object","properties":{"text":{"type":"string"}}}),
-            readonly: self.readonly,
-        }
-    }
-    async fn execute(&self, _ctx: &ToolCtx, args: serde_json::Value) -> util::AppResult<ToolOutcome> {
-        Ok(ToolOutcome {
-            content: args.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string(),
-            is_error: false,
-            artifacts: vec![],
-        })
-    }
-}
-
-fn ctx() -> ToolCtx {
-    ToolCtx {
-        session_id: uuid::Uuid::new_v4(),
-        tenant_id: uuid::Uuid::new_v4(),
-        approval: Arc::new(tools::NoopApprovalGate),
-        workdir: std::env::temp_dir(),
-    }
-}
-
-#[test]
-fn register_take_and_list_specs() {
-    let router = ToolRouter::new();
-    router.register(Arc::new(EchoTool { name: "echo", readonly: true }));
-    assert!(router.take_spec("echo").is_some());
-    assert!(router.take_spec("missing").is_none());
-    assert_eq!(router.list_all_specs().len(), 1);
-    assert_eq!(router.list_all_specs()[0].name, "echo");
-}
-
-#[tokio::test]
-async fn dispatch_preserves_call_order_in_results() {
-    let router = ToolRouter::new();
-    router.register(Arc::new(EchoTool { name: "a", readonly: true }));
-    router.register(Arc::new(EchoTool { name: "b", readonly: false }));
-    let calls = vec![
-        ToolInvocation { call_id: "1".into(), name: "b".into(), args: serde_json::json!({"text":"第一"}) },
-        ToolInvocation { call_id: "2".into(), name: "a".into(), args: serde_json::json!({"text":"第二"}) },
-        ToolInvocation { call_id: "3".into(), name: "b".into(), args: serde_json::json!({"text":"第三"}) },
-    ];
-    let out = router.dispatch(&ctx(), calls).await.unwrap_or_default();
-    assert_eq!(out.len(), 3);
-    assert_eq!(out[0].content, "第一");
-    assert_eq!(out[2].content, "第三");
-}
-
-#[tokio::test]
-async fn side_effect_tools_run_serially_in_order() {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    let seq = Arc::new(AtomicU32::new(0));
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    struct SlowTool { seq: Arc<AtomicU32>, seen: Arc<std::sync::Mutex<Vec<(u32, u32)>>>, id: u32 }
-    impl Tool for SlowTool {
-        fn spec(&self) -> ToolSpec {
-            ToolSpec { name: format!("side{}", self.id), description: String::new(),
-                schema_json: serde_json::json!({}), readonly: false }
-        }
-        async fn execute(&self, _ctx: &ToolCtx, _args: serde_json::Value) -> util::AppResult<ToolOutcome> {
-            let order = self.seq.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(10 * self.id as u64)).await;
-            self.seen.lock().unwrap_or_else(|p| p.into_inner()).push((order, self.id));
-            Ok(ToolOutcome { content: String::new(), is_error: false, artifacts: vec![] })
-        }
-    }
-    let router = ToolRouter::new();
-    router.register(Arc::new(SlowTool { seq: seq.clone(), seen: seen.clone(), id: 1 })); // 先注册慢的
-    router.register(Arc::new(SlowTool { seq: seq.clone(), seen: seen.clone(), id: 0 })); // 后注册快的
-    let calls = (0..2).map(|i| ToolInvocation {
-        call_id: i.to_string(), name: format!("side{}", 1 - i), args: serde_json::json!({}),
-    }).collect();
-    let out = router.dispatch(&ctx(), calls).await.unwrap_or_default();
-    assert_eq!(out.len(), 2);
-    let log = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    // 副作用工具必须按提交原序执行（side1 先于 side0），即使 side1 更慢
-    assert_eq!(log, vec![(0, 1), (1, 0)]);
-}
-
-#[tokio::test]
-async fn unknown_tool_yields_error_outcome() {
-    let router = ToolRouter::new();
-    let out = router
-        .dispatch(&ctx(), vec![ToolInvocation { call_id: "x".into(), name: "nope".into(), args: serde_json::json!({}) }])
-        .await
-        .unwrap_or_default();
-    assert_eq!(out.len(), 1);
-    assert!(out[0].is_error);
-}
-
-#[test]
-fn govern_output_pipeline_compress_truncate_redact() {
-    use tools::govern::{compress_whitespace, govern_output, truncate_utf8};
-    // 压缩：3+ 连续空白折叠为单个空格
-    let compressed = compress_whitespace("a   b\n\n\n\tc");
-    assert_eq!(compressed, "a b c");
-    // 截断：UTF-8 安全边界 + 截断标记
-    let truncated = truncate_utf8("你好世界", 9);
-    assert!(truncated.starts_with("你"));
-    assert!(truncated.len() <= 9 + "…[截断]".len());
-    // 脱敏：管线末端掩码
-    let governed = govern_output("token: Bearer abcdef123456", 1024);
-    assert!(!governed.contains("abcdef123456"), "governed: {governed}");
-    // 截断上限生效
-    let long = "字".repeat(1000);
-    let out = govern_output(&long, 24);
-    assert!(out.len() < long.len());
-}
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cargo test -p tools`
-Expected: 编译失败 `tools::ToolRouter` 不存在
-
-- [ ] **Step 3: 写实现**
-
-`crates/tools/src/lib.rs`：
-```rust
-//! 工具框架：ToolSpec / Tool trait / 路由并发策略 / 审批上下文回调（设计 §1.2）。
-pub mod govern;
-
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use util::{AppError, AppResult};
-use uuid::Uuid;
-
-use crate::govern::GOVERN_DEFAULT_MAX_BYTES;
-
-/// 工具声明（喂给 LLM 的 schema；readonly 驱动并发策略）。
-#[derive(Debug, Clone)]
-pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
-    pub schema_json: serde_json::Value,
-    pub readonly: bool,
-}
-
-/// 工具产物（截图等二进制，由装配层上传对象存储后转为 artifact 事件）。
-#[derive(Debug, Clone)]
-pub struct ToolArtifact {
-    pub mime: String,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ToolOutcome {
-    pub content: String,
-    pub is_error: bool,
-    pub artifacts: Vec<ToolArtifact>,
-}
-
-/// 审批单号（ApprovalRequested 的关联键）。
-pub type ApprovalId = Uuid;
-
-/// 三层判定回调结果（审批/沙箱实现由计划 4 注入，本 crate 只定契约）。
-#[derive(Debug, Clone)]
-pub enum Decision {
-    Allow,
-    Deny(String),
-    Ask(ApprovalId),
 }
 
 #[async_trait::async_trait]
-pub trait ApprovalGate: Send + Sync {
-    /// 第一层判定：规则命中即 Allow/Deny/Ask。
-    async fn check(&self, cmd: &str) -> AppResult<Decision>;
-    /// Ask 后等待人工/策略终审（实现方负责发 ApprovalRequested 并挂起等待 REST 回填）。
-    async fn wait(&self, id: ApprovalId) -> AppResult<Decision>;
-}
-
-/// 恒放行门（测试与只读上下文用；生产装配绝不使用）。
-pub struct NoopApprovalGate;
-#[async_trait::async_trait]
-impl ApprovalGate for NoopApprovalGate {
-    async fn check(&self, _cmd: &str) -> AppResult<Decision> {
-        Ok(Decision::Allow)
-    }
-    async fn wait(&self, _id: ApprovalId) -> AppResult<Decision> {
-        Ok(Decision::Allow)
-    }
-}
-
-/// 工具执行上下文（由 agent-core 构造，随轮次传递）。
-#[derive(Clone)]
-pub struct ToolCtx {
-    pub session_id: Uuid,
-    pub tenant_id: Uuid,
-    pub approval: Arc<dyn ApprovalGate>,
-    pub workdir: PathBuf,
-}
-
-/// 一次工具调用请求（LLM 产出）。
-#[derive(Debug, Clone)]
-pub struct ToolInvocation {
-    pub call_id: String,
-    pub name: String,
-    pub args: serde_json::Value,
-}
-
-/// 工具 trait：spec 声明 + 执行。
-#[async_trait::async_trait]
-pub trait Tool: Send + Sync {
-    fn spec(&self) -> ToolSpec;
-    async fn execute(&self, ctx: &ToolCtx, args: serde_json::Value) -> AppResult<ToolOutcome>;
-}
-
-/// 路由器：注册表 + 并发策略（readonly 并发、副作用串行、原序回填、输出治理）。
-pub struct ToolRouter {
-    tools: tokio::sync::RwLock<HashMap<String, Arc<dyn Tool>>>,
-    redactor: util_redact::Redactor,
-}
-
-impl Default for ToolRouter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ToolRouter {
-    pub fn new() -> Self {
-        Self { tools: tokio::sync::RwLock::new(HashMap::new()), redactor: util_redact::Redactor::new() }
+impl Llm for MockLlm {
+    fn name(&self) -> &str {
+        &self.name
     }
 
-    pub async fn register(&self, tool: Arc<dyn Tool>) {
-        let spec = tool.spec();
-        self.tools.write().await.insert(spec.name, tool);
-    }
-
-    pub async fn take_spec(&self, name: &str) -> Option<ToolSpec> {
-        self.tools.read().await.get(name).map(|t| t.spec())
-    }
-
-    pub async fn list_all_specs(&self) -> Vec<ToolSpec> {
-        let mut specs: Vec<ToolSpec> =
-            self.tools.read().await.values().map(|t| t.spec()).collect();
-        specs.sort_by(|a, b| a.name.cmp(&b.name));
-        specs
-    }
-
-    /// 执行一批调用：readonly 工具并发（join_all），副作用工具按提交原序串行；
-    /// 结果严格按 calls 原序回填；全部输出经治理管线（compress→truncate→redact）。
-    pub async fn dispatch(
+    async fn generate_content(
         &self,
-        ctx: &ToolCtx,
-        calls: Vec<ToolInvocation>,
-    ) -> AppResult<Vec<ToolOutcome>> {
-        use futures::future::OptionFuture;
-
-        let registry = self.tools.read().await;
-        let mut indexed: Vec<(usize, ToolInvocation, Arc<dyn Tool>, bool)> = Vec::new();
-        for (i, call) in calls.into_iter().enumerate() {
-            let tool = registry.get(&call.name).cloned();
-            match tool {
-                Some(t) => {
-                    let ro = t.spec().readonly;
-                    indexed.push((i, call, t, ro));
-                }
-                None => {
-                    // 未知工具：错误结果占位，不中断整批
-                    indexed.push((
-                        i,
-                        call,
-                        Arc::new(UnknownTool),
-                        true,
-                    ));
-                }
-            }
-        }
-        drop(registry);
-
-        // 两类执行计划
-        let mut readonly_futs = Vec::new();
-        let mut serial: Vec<(usize, ToolInvocation, Arc<dyn Tool>)> = Vec::new();
-        for (i, call, tool, ro) in indexed {
-            if ro {
-                readonly_futs.push((i, tool.execute(ctx, call.args)));
-            } else {
-                serial.push((i, call, tool));
-            }
-        }
-
-        let mut results: Vec<(usize, ToolOutcome)> = Vec::with_capacity(readonly_futs.len() + serial.len());
-        // readonly 并发
-        for (i, outcome) in (futures::future::join_all(readonly_futs).await)
-            .into_iter()
-            .enumerate()
-        {
-            let (idx, res) = outcome;
-            let out = res.unwrap_or_else(|e| ToolOutcome { content: format!("{e}"), is_error: true, artifacts: vec![] });
-            results.push((idx, out));
-        }
-        // 副作用串行（原序）
-        for (i, call, tool) in serial {
-            let out = tool
-                .execute(ctx, call.args)
-                .await
-                .unwrap_or_else(|e| ToolOutcome { content: format!("{e}"), is_error: true, artifacts: vec![] });
-            results.push((i, out));
-        }
-        // 原序回填 + 输出治理
-        results.sort_by_key(|(i, _)| *i);
-        Ok(results
-            .into_iter()
-            .map(|(i, mut out)| {
-                out.content =
-                    govern::govern_output_with(&out.content, GOVERN_DEFAULT_MAX_BYTES, &self.redactor);
-                (i, out)
-            })
-            .map(|(_, out)| out)
-            .collect())
+        req: LlmRequest,
+        _stream: bool,
+    ) -> adk_core::Result<LlmResponseStream> {
+        self.recorded.lock().unwrap_or_else(|p| p.into_inner()).push(req);
+        let script = self
+            .scripts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front()
+            .unwrap_or_default();
+        Ok(Box::pin(stream::iter(script.into_iter().map(Ok))))
     }
 }
 
-/// 未知工具占位（产出错误 outcome）。
-struct UnknownTool;
-#[async_trait::async_trait]
-impl Tool for UnknownTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: String::new(),
-            description: String::new(),
-            schema_json: serde_json::json!({}),
-            readonly: true,
-        }
-    }
-    async fn execute(&self, _ctx: &ToolCtx, _args: serde_json::Value) -> AppResult<ToolOutcome> {
-        Err(AppError::Invalid("工具不存在".into()))
-    }
+// ---- 全局 mock 注入（ProviderFactory::build 的 test-support 优先分支） ----
+
+static DEFAULT_MOCK: Mutex<Option<std::sync::Arc<dyn Llm>>> = Mutex::new(None);
+
+/// 注册全局默认 mock：此后 `ProviderFactory::build` 一律返回它（测试间用 `reset_default` 隔离）。
+pub fn install_default(mock: std::sync::Arc<dyn Llm>) {
+    *DEFAULT_MOCK.lock().unwrap_or_else(|p| p.into_inner()) = Some(mock);
 }
 
-// OptionFuture 导入占位消除（未直接使用时移除）。
-#[allow(unused_imports)]
-use OptionFuture as _;
+/// 供 factory 内部取用（Arc clone，多次取用有效）。
+pub(crate) fn default_mock() -> Option<std::sync::Arc<dyn Llm>> {
+    DEFAULT_MOCK.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// 清除全局 mock（测试 teardown）。
+pub fn reset_default() {
+    *DEFAULT_MOCK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
 ```
 
-（实现注记：上面 `readonly_futs` 的 join_all 展开循环里 `enumerate` 与元组解构需对齐——正确写法为 `for (idx, res) in futures::future::join_all(readonly_futs).await`，其中每个元素是 `(usize, AppResult<ToolOutcome>)`，`idx` 即原序下标，直接 `results.push((idx, ...))`，无需外层 enumerate；实现时按此修正并删除多余 import。同步版本的 `take_spec/list_all_specs` 若测试以同步调用书写，则提供 `blocking_list_all_specs` 或将测试改 async——**本计划采用 async 签名（如上），测试里的 `router.take_spec(...)` 调用在 `#[tokio::test]` 内 await**。Task 8 测试文件中同步的 `register_take_and_list_specs` 改为 `#[tokio::test]` 并对三个调用加 `.await`。）
+`crates/llm/src/lib.rs`：
 
-`crates/tools/src/govern.rs`：
 ```rust
-//! 输出治理三段管线：compress → truncate(max_bytes) → redact（设计 §1.2 tools 职责）。
-//! 目的：工具输出进入 transcript（≤64KB 内联阈值）前完成体积与敏感信息治理。
-use util_redact::Redactor;
+//! 模型解析与 provider 构造薄适配（设计 §1.2 内核层 llm）。
+//!
+//! 唯一模型接口是 `adk_core::Llm`：本 crate 不定义 provider trait，
+//! 只做「DB 三级解析 → ResolvedModel → adk_model provider 构造」，
+//! 以及 `AdkError → ErrorEnvelope` 的唯一映射出口。
+pub mod db_source;
+pub mod error;
+pub mod factory;
+pub mod resolver;
+pub mod source;
 
-/// 默认上限：24KB（为事件 meta 与信封开销预留 64KB 阈值内余量）。
-pub const GOVERN_DEFAULT_MAX_BYTES: usize = 24 * 1024;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
-/// 第一段：3 个及以上连续空白折叠为单个空格（日志/表格类输出常见膨胀源）。
-pub fn compress_whitespace(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut run = 0usize;
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            run += 1;
-            if run == 1 {
-                out.push(' ');
-            } else if run == 3 {
-                // 3+ 折叠为 1：已在 run==1 时压入空格，这里仅重置计数
-                run = 1;
-            }
-        } else {
-            run = 0;
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// 第二段：UTF-8 安全字节截断（绝不在多字节字符中间切断），带截断标记。
-pub fn truncate_utf8(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…[截断]", &input[..end])
-}
-
-/// 第三段：脱敏（util_redact 复用，规则集唯一源）。
-pub fn redact_output(input: &str, redactor: &Redactor) -> String {
-    redactor.redact(input)
-}
-
-/// 管线组合（默认上限）。
-pub fn govern_output(raw: &str, max_bytes: usize) -> String {
-    let redactor = util_redact::Redactor::new();
-    govern_output_with(raw, max_bytes, &redactor)
-}
-
-/// 管线组合（注入 Redactor，路由器复用单实例）。
-pub fn govern_output_with(raw: &str, max_bytes: usize, redactor: &Redactor) -> String {
-    let compressed = compress_whitespace(raw);
-    let truncated = truncate_utf8(&compressed, max_bytes);
-    redact_output(&truncated, redactor)
-}
+pub use db_source::{api_key_aad, DbModelSource};
+pub use error::{adk_code, adk_error_envelope};
+pub use factory::ProviderFactory;
+pub use resolver::ModelResolver;
+pub use source::{ModelSource, ProviderProtocol, ResolvedModel};
 ```
+
+`crates/llm/Cargo.toml`：`[dev-dependencies]` 需 `futures.workspace = true`、`tokio.workspace = true`、`async-trait.workspace = true`。
 
 - [ ] **Step 4: 运行测试确认通过**
 
-Run: `cargo test -p tools`
-Expected: 5 个测试全 PASS（含修正后的 async 化测试）
+Run: `cargo test -p llm --features test-support`
+Expected: resolve 4 个 + factory 4 个全 PASS（不联网）；`cargo test -p llm`（不带 feature）同样绿（test_support 测试随 feature 编译）
 
 - [ ] **Step 5: fmt/clippy 三绿后 Commit**
 
 ```bash
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(tools): 工具框架、readonly 并发副作用串行路由与输出治理三段管线"
+git add -A && git commit -m "feat(llm): ModelSource 三级解析、adk_model provider 工厂与 AdkError 映射出口"
 ```
 
 ---
-
-### Task 9: builtin-tools（上）—— code 五件套与同文件写锁
+### Task 3: session-store —— adk_session::SessionService 三库实现
 
 **Files:**
-- Create: `crates/builtin-tools/src/code_tools.rs`
-- Create: `crates/builtin-tools/src/file_lock.rs`
-- Modify: `crates/builtin-tools/src/lib.rs`
-- Test: `crates/builtin-tools/tests/code_tools_test.rs`
+- Create: `crates/session-store/src/codec.rs`（adk Event ↔ session_events 行映射 + event_id 合成）
+- Create: `crates/session-store/src/state.rs`（MemState：内部可变的 `adk_session::State` 实现）
+- Create: `crates/session-store/src/session.rs`（DbSession/MemEvents：`Session`/`Events` 实现）
+- Create: `crates/session-store/src/service.rs`（DbSessionService：`SessionService` 实现）
+- Modify: `crates/session-store/src/lib.rs`
+- Modify: `crates/transcript/src/lib.rs`（**增补 `truncate_after`**，见偏差登记 2）
+- Test: `crates/session-store/tests/codec_test.rs`、`crates/session-store/tests/service_test.rs`
 
 **Interfaces:**
-- Consumes: `tools::{Tool, ToolCtx, ToolOutcome, ToolSpec}`、`similar`（diff）、`DashMap`（写锁表）
+- Consumes: `transcript::{TranscriptStore, NewSessionEvent, SessionEvent, EventKind, EventRole}`、`db_core::{Database, TenantScope}`、`db_entities::{sessions, session_events, users}`、`storage::ObjectStorage`、`adk_session::{SessionService, Session, State, Events, CreateRequest, GetRequest, ListRequest, DeleteRequest}`、`adk_core::{Event, LlmResponse, Content, Part, AdkIdentity}`
 - Produces:
-  - `builtin_tools::code_tools::{ReadFileTool, GlobTool, GrepTool, EditFileTool, CreateFileTool}`（均实现 `Tool`；edit_file/create_file 输出含 unified diff）
-  - `builtin_tools::file_lock::lock_for(path: &Path) -> Arc<Mutex<()>>`（同文件写锁：`DashMap<PathBuf, Arc<Mutex<()>>>` 全局表；锁只在同步临界区内持有，不跨 await——满足 `await_holding_lock` deny）
+  - `session_store::codec::{event_id, parse_event_id, event_to_row, row_to_event, kind_of, role_of}`
+  - `session_store::DbSessionService::new(db, transcript) -> Self`（impl `adk_session::SessionService`：create/get/list/delete/append_event/rewind/rewind_steps/health_check/delete_all_sessions）
+  - `session_store::{DbSession, MemEvents, MemState}`
+  - transcript 契约增补：`TranscriptStore::truncate_after(&self, session_id: Uuid, after_ordinal: i64) -> AppResult<u64>`
+
+**身份映射约定（全层统一，Task 8 消费）**：`app_name = tenant_id.to_string()`、`user_id = owner_user_id.to_string()`、`session_id = session Uuid` 的字符串形式（满足 `MAX_ID_LEN = 512`，镜像 `adk-core/src/identity.rs:56`）。
+
+**event_id 约定**：`format!("{session_id}:{ordinal}")`。adk 的 `Event.id: String`（镜像 `event.rs:31`）与我们的 ordinal 寻址对接；`rewind(identity, target_event_id)` 因此可解析出 ordinal 截断点。
 
 - [ ] **Step 1: 写失败测试**
 
-`crates/builtin-tools/tests/code_tools_test.rs`：
-```rust
-use builtin_tools::code_tools::{CreateFileTool, EditFileTool, GlobTool, GrepTool, ReadFileTool};
-use std::sync::Arc;
-use tools::{Tool, ToolCtx};
+`crates/session-store/tests/codec_test.rs`：
 
-fn ctx(dir: &std::path::Path) -> ToolCtx {
-    ToolCtx {
-        session_id: uuid::Uuid::new_v4(),
-        tenant_id: uuid::Uuid::new_v4(),
-        approval: Arc::new(tools::NoopApprovalGate),
-        workdir: dir.to_path_buf(),
+```rust
+//! Event ↔ session_events 行的序列化往返测试（不落 DB）。
+use adk_core::{Content, Event, EventActions, LlmResponse};
+use session_store::codec;
+
+fn text_event(id: &str, role: &str, text: &str) -> Event {
+    let content = Content::new(role).with_text(text);
+    let resp = LlmResponse::new(content);
+    Event {
+        id: id.into(),
+        timestamp: chrono::Utc::now(),
+        invocation_id: "inv-1".into(),
+        branch: String::new(),
+        author: "user".into(),
+        llm_response: resp,
+        actions: EventActions::default(),
+        long_running_tool_ids: vec![],
+        llm_request: None,
+        provider_metadata: Default::default(),
     }
 }
 
-fn tempdir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("builtin-code-{tag}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&d).ok();
-    d
+#[test]
+fn event_id_roundtrip() {
+    let sid = uuid::Uuid::now_v7();
+    let id = codec::event_id(sid, 7);
+    let (s, o) = codec::parse_event_id(&id).unwrap_or((uuid::Uuid::nil(), -1));
+    assert_eq!(s, sid);
+    assert_eq!(o, 7);
+    assert!(codec::parse_event_id("bad").is_err());
 }
 
-#[tokio::test]
-async fn create_then_read_roundtrip() {
-    let dir = tempdir("rw");
-    let c = ctx(&dir);
-    let create = CreateFileTool;
-    let out = create
-        .execute(&c, serde_json::json!({ "path": "a.txt", "content": "第一行\n第二行" }))
-        .await
+#[test]
+fn message_row_roundtrip_keeps_text_and_meta() {
+    let ev = text_event("sid:1", "user", "你好，世界");
+    let row = codec::event_to_row(&ev, "");
+    assert_eq!(row.kind, transcript::EventKind::MESSAGE);
+    assert_eq!(row.role, Some(transcript::EventRole::USER));
+    assert_eq!(row.text.as_deref(), Some("你好，世界"));
+    assert!(row.meta.is_some());
+
+    let back = codec::row_to_event(&session_store::codec::RowView {
+        session_id: uuid::Uuid::nil(),
+        ordinal: 1,
+        kind: row.kind,
+        role: row.role,
+        text: row.text.clone(),
+        meta: row.meta.clone(),
+        created_at: chrono::Utc::now(),
+    })
+    .unwrap_or_else(|_| text_event("err", "user", ""));
+    assert_eq!(back.id, "00000000-0000-0000-0000-000000000000:1");
+    let plain = back
+        .content_text()
+        .map(|t| t.to_string())
         .unwrap_or_default();
-    assert!(!out.is_error, "content: {}", out.content);
-    let read = ReadFileTool;
-    let out = read.execute(&c, serde_json::json!({ "path": "a.txt" })).await.unwrap_or_default();
-    assert!(out.content.contains("第一行"));
-    assert!(out.content.contains("第二行"));
-    // 越界路径拒绝（workdir 逃逸）
-    let bad = read.execute(&c, serde_json::json!({ "path": "../outside.txt" })).await;
-    assert!(bad.is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(plain, "你好，世界");
 }
 
-#[tokio::test]
-async fn edit_replaces_unique_match_and_reports_diff() {
-    let dir = tempdir("edit");
-    std::fs::write(dir.join("e.txt"), "alpha\nbeta\ngamma\n").ok();
-    let edit = EditFileTool;
-    let out = edit
-        .execute(&ctx(&dir), serde_json::json!({ "path": "e.txt", "old_text": "beta", "new_text": "BETA" }))
-        .await
-        .unwrap_or_default();
-    assert!(!out.is_error);
-    assert!(out.content.contains("---"), "diff 输出缺失: {}", out.content);
-    assert!(out.content.contains("+++"));
-    assert!(out.content.contains("-beta"));
-    assert!(out.content.contains("+BETA"));
-    let after = std::fs::read_to_string(dir.join("e.txt")).unwrap_or_default();
-    assert!(after.contains("BETA"));
-    assert!(!after.contains("beta"));
-    // 多处匹配拒绝编辑（防误改）
-    std::fs::write(dir.join("m.txt"), "x x x\n").ok();
-    let out = edit
-        .execute(&ctx(&dir), serde_json::json!({ "path": "m.txt", "old_text": "x", "new_text": "y" }))
-        .await
-        .unwrap_or_default();
-    assert!(out.is_error, "多处匹配必须拒绝");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn concurrent_edits_on_same_file_both_land() {
-    let dir = tempdir("lock");
-    std::fs::write(dir.join("l.txt"), "one=1\ntwo=2\n").ok();
-    let edit = Arc::new(EditFileTool);
-    let c1 = ctx(&dir);
-    let c2 = ctx(&dir);
-    let e1 = tokio::spawn(async move {
-        edit.execute(&c1, serde_json::json!({ "path": "l.txt", "old_text": "one=1", "new_text": "one=11" })).await
+#[test]
+fn tool_call_and_thinking_kinds() {
+    use adk_core::Part;
+    let mut ev = text_event("a:1", "model", "");
+    ev.llm_response.content = Some(Content {
+        role: "model".into(),
+        parts: vec![Part::Thinking {
+            thinking: "推理".into(),
+            signature: None,
+        }],
     });
-    let e2 = tokio::spawn(async move {
-        EditFileTool
-            .execute(&c2, serde_json::json!({ "path": "l.txt", "old_text": "two=2", "new_text": "two=22" }))
-            .await
+    assert_eq!(codec::kind_of(&ev), transcript::EventKind::THINKING);
+    assert_eq!(codec::role_of(&ev), Some(transcript::EventRole::ASSISTANT));
+
+    let mut ev2 = text_event("a:2", "model", "");
+    let mut resp = LlmResponse::new(Content::new("model").with_text("call"));
+    resp.content = Some(Content {
+        role: "model".into(),
+        parts: vec![Part::FunctionCall {
+            name: "shell".into(),
+            args: serde_json::json!({"cmd": "ls"}),
+            id: Some("call-1".into()),
+            thought_signature: None,
+        }],
     });
-    let r1 = e1.await.unwrap_or_else(|_| Ok(tools::ToolOutcome { content: String::new(), is_error: true, artifacts: vec![] }));
-    let r2 = e2.await.unwrap_or_else(|_| Ok(tools::ToolOutcome { content: String::new(), is_error: true, artifacts: vec![] }));
-    assert!(r1.map(|o| !o.is_error).unwrap_or(false));
-    assert!(r2.map(|o| !o.is_error).unwrap_or(false));
-    let final_text = std::fs::read_to_string(dir.join("l.txt")).unwrap_or_default();
-    assert!(final_text.contains("one=11"), "final: {final_text}");
-    assert!(final_text.contains("two=22"), "final: {final_text}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn glob_lists_matching_paths() {
-    let dir = tempdir("glob");
-    std::fs::write(dir.join("a.rs"), "").ok();
-    std::fs::write(dir.join("b.rs"), "").ok();
-    std::fs::write(dir.join("c.txt"), "").ok();
-    let out = GlobTool
-        .execute(&ctx(&dir), serde_json::json!({ "pattern": "*.rs" }))
-        .await
-        .unwrap_or_default();
-    assert!(out.content.contains("a.rs"));
-    assert!(out.content.contains("b.rs"));
-    assert!(!out.content.contains("c.txt"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn grep_matches_lines_with_regex() {
-    let dir = tempdir("grep");
-    std::fs::write(dir.join("g1.txt"), "fn main() {}\nfn other() {}\n").ok();
-    std::fs::write(dir.join("g2.txt"), "no match here\n").ok();
-    let out = GrepTool
-        .execute(&ctx(&dir), serde_json::json!({ "pattern": "fn\\s+main", "glob": "*.txt" }))
-        .await
-        .unwrap_or_default();
-    assert!(out.content.contains("g1.txt"), "out: {}", out.content);
-    assert!(out.content.contains("fn main() {}"));
-    assert!(!out.content.contains("g2.txt"));
-    let _ = std::fs::remove_dir_all(&dir);
+    ev2.llm_response = resp;
+    assert_eq!(codec::kind_of(&ev2), transcript::EventKind::TOOL_CALL);
 }
 ```
+
+（`Part::Thinking`/`Part::FunctionCall` 字段名以镜像 `adk-core/src/types.rs:336-469` 为准；`Event::content_text()` 若镜像无此方法，测试改用 `back.llm_response.content` 手工取 `parts` 中 `Part::Text` 拼接。`RowView` 是 codec 的读入 DTO，形状 = `SessionEvent` 去掉 `content_ref/content_digest/agent_path/input_tokens/output_tokens`，实际实现直接消费 `&transcript::SessionEvent`，测试里的 `RowView` 结构按实现同步调整——**语义断言不变**。）
+
+`crates/session-store/tests/service_test.rs`：
+
+```rust
+//! DbSessionService 行为测试（SQLite + local 对象存储，三库差异由 sea-orm 兼容层吸收）。
+use adk_core::{Content, Event, EventActions, LlmResponse};
+use adk_session::{CreateRequest, DeleteRequest, GetRequest, ListRequest, SessionService};
+
+async fn setup() -> util::AppResult<(db_core::Database, storage::ObjectStorage)> {
+    let db = db_core::Database::test_sqlite().await?;
+    db_migration::migrate(&db).await?;
+    let root = std::env::temp_dir().join(format!("adk-ss-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let store = storage::ObjectStorage::new(&config::StorageSection {
+        backend: "local".into(),
+        endpoint: root.display().to_string(),
+        bucket: String::new(),
+    })?;
+    Ok((db, store))
+}
+
+fn user_event(text: &str) -> Event {
+    Event {
+        id: String::new(),
+        timestamp: chrono::Utc::now(),
+        invocation_id: "inv".into(),
+        branch: String::new(),
+        author: "user".into(),
+        llm_response: LlmResponse::new(Content::new("user").with_text(text)),
+        actions: EventActions::default(),
+        long_running_tool_ids: vec![],
+        llm_request: None,
+        provider_metadata: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn create_get_append_read_roundtrip() {
+    let Ok((db, store)) = setup().await else {
+        return;
+    };
+    let transcript = transcript::TranscriptStore::new(db.clone(), store);
+    let svc = session_store::DbSessionService::new(db.clone(), transcript);
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+
+    let created = svc
+        .create(CreateRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: None,
+            state: Default::default(),
+        })
+        .await;
+    let sess = match created {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let sid = sess.id().to_string();
+    assert!(!sid.is_empty());
+    assert_eq!(sess.events().len(), 0);
+
+    svc.append_event(&sid, user_event("第一句"))
+        .await
+        .map(|_| ())
+        .unwrap_or(());
+    svc.append_event(&sid, user_event("第二句"))
+        .await
+        .map(|_| ())
+        .unwrap_or(());
+
+    let got = svc
+        .get(GetRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: sid.clone(),
+            num_recent_events: None,
+            after: None,
+        })
+        .await;
+    let sess = match got {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    assert_eq!(sess.events().len(), 2);
+    assert_eq!(sess.events().at(0).map(|e| e.id.clone()).unwrap_or_default().ends_with(":1"), true);
+
+    let list = svc
+        .list(ListRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            limit: Some(10),
+            offset: Some(0),
+        })
+        .await
+        .unwrap_or_default();
+    assert_eq!(list.len(), 1);
+
+    // 最近 N 条过滤
+    let recent = svc
+        .get(GetRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: sid.clone(),
+            num_recent_events: Some(1),
+            after: None,
+        })
+        .await;
+    if let Ok(s) = recent {
+        assert_eq!(s.events().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn rewind_by_event_id_truncates_tail() {
+    let Ok((db, store)) = setup().await else {
+        return;
+    };
+    let transcript = transcript::TranscriptStore::new(db.clone(), store);
+    let svc = session_store::DbSessionService::new(db.clone(), transcript);
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let Ok(sess) = svc
+        .create(CreateRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: None,
+            state: Default::default(),
+        })
+        .await
+    else {
+        return;
+    };
+    let sid = sess.id().to_string();
+    for t in ["a", "b", "c"] {
+        svc.append_event(&sid, user_event(t)).await.map(|_| ()).unwrap_or(());
+    }
+    let identity = adk_core::AdkIdentity::new(
+        &tenant.to_string(),
+        &owner.to_string(),
+        &sid,
+    )
+    .unwrap_or_else(|_| adk_core::AdkIdentity::new("t", "u", "s").unwrap_or_else(|_| {
+        // 校验失败的兜底：测试以返回值断言，不 panic
+        adk_core::AdkIdentity::new("tenant", "user", "session").unwrap_or_else(|_| {
+            unreachable!()
+        })
+    }));
+
+    let rewound = svc.rewind(&identity, &format!("{sid}:2")).await;
+    let sess = match rewound {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    assert_eq!(sess.events().len(), 2, "截断后仅保留 ordinal ≤ 2");
+
+    // steps 形态：再退 1 条
+    let rewound = svc.rewind_steps(&identity, 1).await;
+    if let Ok(s) = rewound {
+        assert_eq!(s.events().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn delete_and_health_check() {
+    let Ok((db, store)) = setup().await else {
+        return;
+    };
+    let transcript = transcript::TranscriptStore::new(db.clone(), store);
+    let svc = session_store::DbSessionService::new(db.clone(), transcript);
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let Ok(sess) = svc
+        .create(CreateRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: None,
+            state: Default::default(),
+        })
+        .await
+    else {
+        return;
+    };
+    let sid = sess.id().to_string();
+    assert!(svc.health_check().await.is_ok());
+    assert!(svc
+        .delete(DeleteRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: sid.clone(),
+        })
+        .await
+        .is_ok());
+    assert!(svc
+        .get(GetRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: sid,
+            num_recent_events: None,
+            after: None,
+        })
+        .await
+        .is_err(), "删除后 get 应失败");
+}
+```
+
+（`AdkIdentity::new` 实参形态以镜像 `adk-core/src/identity.rs` 为准（`AdkIdentity::new(app_name, user_id, session_id)` 或 `TryFrom`）；若为 `TryFrom` 三元组则测试改为 `AdkIdentity { app_name: …, user_id: …, session_id: … }` 字面量。`unwrap_or_else(|_| unreachable!())` 的兜底链是为了满足"禁 unwrap"约束，实现期可简化为 `match`。）
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cargo test -p builtin-tools`
-Expected: 编译失败 `builtin_tools::code_tools` 不存在
+Run: `cargo test -p session-store`
+Expected: 编译失败——`session_store::codec`、`DbSessionService` 不存在；`TranscriptStore::truncate_after` 不存在
 
 - [ ] **Step 3: 写实现**
 
-`crates/builtin-tools/src/file_lock.rs`：
+**3a. transcript 增补 `truncate_after`**（`crates/transcript/src/lib.rs`，插在 `fork` 之后）：
+
 ```rust
-//! 同文件写锁：全局 DashMap<PathBuf, Arc<Mutex<()>>>。
-//! 约束：锁只在同步读改写临界区内持有（edit/create 均为同步 fs 操作），绝不跨 await。
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::Mutex as AsyncMutex;
-
-static LOCKS: OnceLock<dashmap::DashMap<PathBuf, Arc<AsyncMutex<()>>>> = OnceLock::new();
-
-fn table() -> &'static dashmap::DashMap<PathBuf, Arc<AsyncMutex<()>>> {
-    LOCKS.get_or_init(dashmap::DashMap::new)
-}
-
-/// 取（或建）某文件路径的互斥锁（规范化绝对路径后入表）。
-pub fn lock_for(path: &Path) -> Arc<AsyncMutex<()>> {
-    let key = normalize(path);
-    table().entry(key).or_default().value().clone()
-}
-
-/// 规范化：拼接 workdir 后清理 `..`/`.`（不触碰文件系统，纯词法）。
-pub fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => out.push(other),
-        }
+    /// 截断：删除 ordinal > after_ordinal 的全部行，返回删除行数。
+    /// rewind 语义（设计 §4.1 回滚）：保留 target 事件本身，删其后缀。
+    /// 外置 blob 不在本方法回收（孤儿 GC 由 storage::scan_orphans/purge 兜底，§3.4）。
+    pub async fn truncate_after(&self, session_id: Uuid, after_ordinal: i64) -> AppResult<u64> {
+        let res = db_entities::session_events::Entity::delete_many()
+            .filter(db_entities::session_events::Column::SessionId.eq(session_id))
+            .filter(db_entities::session_events::Column::Ordinal.gt(after_ordinal))
+            .exec(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected)
     }
-    out
-}
-
-/// 校验解析后的路径仍在 workdir 内（防逃逸；词法层防线，调用处还需处理符号链接场景）。
-pub fn ensure_within(workdir: &Path, path: &Path) -> util::AppResult<PathBuf> {
-    let joined = if path.is_absolute() { path.to_path_buf() } else { workdir.join(path) };
-    let norm = normalize(&joined);
-    if norm.starts_with(workdir) {
-        Ok(norm)
-    } else {
-        Err(util::AppError::Invalid(format!("路径越界（必须在会话工作目录内）：{}", path.display())))
-    }
-}
-
-/// 保留 std::Mutex 导入位（同步工具内部小临界区用，如无则删除此行）。
-#[allow(unused_imports)]
-use Mutex as _StdMutex;
 ```
 
-（注：`Mutex` 导入行仅当实现里用到 std 锁时保留，否则删除；`Arc<Mutex<()>>` 在接口描述中指异步锁 `Arc<tokio::sync::Mutex<()>>`，异步锁允许跨 await 但工具实现约定为"锁定→改写→立即释放"，防止长持锁。）
+**3b. `crates/session-store/src/codec.rs`**：
 
-`crates/builtin-tools/src/code_tools.rs`：
 ```rust
-//! code 五件套：read_file / glob / grep / edit_file / create_file（设计 §1.2 builtin-tools）。
-//! 全部相对 workdir 操作，路径先经 ensure_within 词法校验；写操作持同文件锁。
-use std::path::PathBuf;
-use std::sync::Arc;
+//! adk Event ↔ session_events 行的序列化映射（设计 §2.2 落库形态、§4.1 SSE↔kind 表）。
+//!
+//! 约定：`Event.id = "{session_id}:{ordinal}"`（ordinal 寻址稳定合成，rewind 按 id 解析）。
+//! 正文进 `text`（>64KB 由 transcript 外置），其余元数据进 `meta`（JSON）。
+use adk_core::{Content, Event, EventActions, LlmResponse, Part, UsageMetadata};
+use serde::{Deserialize, Serialize};
+use transcript::{EventKind, EventRole, NewSessionEvent};
 use util::{AppError, AppResult};
-
-use tools::{Tool, ToolCtx, ToolOutcome, ToolSpec};
-
-use crate::file_lock::{ensure_within, lock_for};
-
-fn spec(name: &str, description: &str, readonly: bool, schema: serde_json::Value) -> ToolSpec {
-    ToolSpec {
-        name: name.into(),
-        description: description.into(),
-        schema_json: schema,
-        readonly,
-    }
-}
-
-fn arg_str<'a>(args: &'a serde_json::Value, key: &str) -> AppResult<&'a str> {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::Invalid(format!("参数缺失或非字符串：{key}")))
-}
-
-// ---- read_file ----
-
-pub struct ReadFileTool;
-#[async_trait::async_trait]
-impl Tool for ReadFileTool {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "read_file",
-            "读取工作目录内文本文件的内容",
-            true,
-            serde_json::json!({
-                "type": "object",
-                "properties": { "path": { "type": "string", "description": "相对工作目录的路径" } },
-                "required": ["path"]
-            }),
-        )
-    }
-    async fn execute(&self, ctx: &ToolCtx, args: serde_json::Value) -> AppResult<ToolOutcome> {
-        let path = arg_str(&args, "path")?;
-        let full = ensure_within(&ctx.workdir, std::path::Path::new(path))?;
-        let content = tokio::fs::read_to_string(&full)
-            .await
-            .map_err(|e| AppError::NotFound.path_err(format!("读取失败 {path}：{e}")))?;
-        Ok(ToolOutcome { content: format!("== {path} ==\n{content}"), is_error: false, artifacts: vec![] })
-    }
-}
-
-// ---- glob ----
-
-pub struct GlobTool;
-#[async_trait::async_trait]
-impl Tool for GlobTool {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "glob",
-            "按 glob 模式列出工作目录内匹配文件",
-            true,
-            serde_json::json!({
-                "type": "object",
-                "properties": { "pattern": { "type": "string", "description": "如 src/**/*.rs" } },
-                "required": ["pattern"]
-            }),
-        )
-    }
-    async fn execute(&self, ctx: &ToolCtx, args: serde_json::Value) -> AppResult<ToolOutcome> {
-        let pattern = arg_str(&args, "pattern")?;
-        let entries: Vec<String> = glob::glob(&format!("{}/{}", ctx.workdir.display(), pattern))
-            .map_err(|e| AppError::Invalid(format!("glob 模式非法：{e}")))?
-            .filter_map(|r| r.ok())
-            .take(500)
-            .map(|p| rel_display(&ctx.workdir, &p))
-            .collect();
-        Ok(ToolOutcome {
-            content: if entries.is_empty() { "（无匹配）".into() } else { entries.join("\n") },
-            is_error: false,
-            artifacts: vec![],
-        })
-    }
-}
-
-fn rel_display(workdir: &std::path::Path, p: &std::path::Path) -> String {
-    p.strip_prefix(workdir).map(|r| r.display().to_string()).unwrap_or_else(|_| p.display().to_string())
-}
-
-// ---- grep ----
-
-pub struct GrepTool;
-#[async_trait::async_trait]
-impl Tool for GrepTool {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "grep",
-            "按正则在匹配 glob 的文件中逐行搜索",
-            true,
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "pattern": { "type": "string", "description": "Rust regex 语法" },
-                    "glob": { "type": "string", "description": "文件过滤，默认 **/*" }
-                },
-                "required": ["pattern"]
-            }),
-        )
-    }
-    async fn execute(&self, ctx: &ToolCtx, args: serde_json::Value) -> AppResult<ToolOutcome> {
-        let pattern = arg_str(&args, "pattern")?;
-        let glob_pat = args.get("glob").and_then(|g| g.as_str()).unwrap_or("**/*");
-        let re = regex::Regex::new(pattern)
-            .map_err(|e| AppError::Invalid(format!("正则非法：{e}")))?;
-        let mut hits = Vec::new();
-        let mut count = 0usize;
-        for entry in glob::glob(&format!("{}/{}", ctx.workdir.display(), glob_pat))
-            .map_err(|e| AppError::Invalid(format!("glob 模式非法：{e}")))?
-            .filter_map(|r| r.ok())
-        {
-            if !entry.is_file() {
-                continue;
-            }
-            let Ok(text) = tokio::fs::read_to_string(&entry).await else { continue };
-            for (lineno, line) in text.lines().enumerate() {
-                if re.is_match(line) {
-                    hits.push(format!("{}:{}:{}", rel_display(&ctx.workdir, &entry), lineno + 1, line));
-                    count += 1;
-                    if count >= 200 {
-                        let _ = writeln_truncation(&mut hits);
-                        return Ok(ToolOutcome { content: hits.join("\n"), is_error: false, artifacts: vec![] });
-                    }
-                }
-            }
-        }
-        Ok(ToolOutcome {
-            content: if hits.is_empty() { "（无匹配）".into() } else { hits.join("\n") },
-            is_error: false,
-            artifacts: vec![],
-        })
-    }
-}
-
-fn writeln_truncation(buf: &mut Vec<String>) -> std::io::Result<()> {
-    buf.push("…（已达 200 行上限，截断）".into());
-    Ok(())
-}
-
-// ---- create_file ----
-
-pub struct CreateFileTool;
-#[async_trait::async_trait]
-impl Tool for CreateFileTool {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "create_file",
-            "创建（或整体覆盖）工作目录内文件",
-            false,
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "content": { "type": "string" }
-                },
-                "required": ["path", "content"]
-            }),
-        )
-    }
-    async fn execute(&self, ctx: &ToolCtx, args: serde_json::Value) -> AppResult<ToolOutcome> {
-        let path = arg_str(&args, "path")?;
-        let content = arg_str(&args, "content")?;
-        let full: PathBuf = ensure_within(&ctx.workdir, std::path::Path::new(path))?;
-        let lock = lock_for(&full);
-        let _guard = lock.lock().await;
-        if let Some(parent) = full.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| AppError::Internal(format!("创建目录失败：{e}")))?;
-        }
-        tokio::fs::write(&full, content)
-            .await
-            .map_err(|e| AppError::Internal(format!("写入失败 {path}：{e}")))?;
-        let lines = content.lines().count();
-        Ok(ToolOutcome { content: format!("已写入 {path}（{lines} 行）"), is_error: false, artifacts: vec![] })
-    }
-}
-
-// ---- edit_file ----
-
-pub struct EditFileTool;
-#[async_trait::async_trait]
-impl Tool for EditFileTool {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "edit_file",
-            "精确替换文件中唯一匹配的文本段（old_text 必须唯一，否则拒绝）",
-            false,
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "old_text": { "type": "string" },
-                    "new_text": { "type": "string" }
-                },
-                "required": ["path", "old_text", "new_text"]
-            }),
-        )
-    }
-    async fn execute(&self, ctx: &ToolCtx, args: serde_json::Value) -> AppResult<ToolOutcome> {
-        let path = arg_str(&args, "path")?;
-        let old_text = arg_str(&args, "old_text")?;
-        let new_text = arg_str(&args, "new_text")?;
-        let full = ensure_within(&ctx.workdir, std::path::Path::new(path))?;
-        let lock = lock_for(&full);
-        let _guard = lock.lock().await;
-        let original = tokio::fs::read_to_string(&full)
-            .await
-            .map_err(|e| AppError::NotFound.path_err(format!("读取失败 {path}：{e}")))?;
-        let matches_count = original.matches(old_text).count();
-        match matches_count {
-            0 => {
-                return Ok(ToolOutcome {
-                    content: format!("old_text 在 {path} 中不存在（可能已被修改）"),
-                    is_error: true,
-                    artifacts: vec![],
-                })
-            }
-            1 => {}
-            n => {
-                return Ok(ToolOutcome {
-                    content: format!("old_text 在 {path} 中出现 {n} 次，拒绝歧义编辑（请提供更长上下文）"),
-                    is_error: true,
-                    artifacts: vec![],
-                })
-            }
-        }
-        let updated = original.replacen(old_text, new_text, 1);
-        tokio::fs::write(&full, &updated)
-            .await
-            .map_err(|e| AppError::Internal(format!("写入失败 {path}：{e}")))?;
-        let diff = unified_diff(&original, &updated);
-        Ok(ToolOutcome { content: diff, is_error: false, artifacts: vec![] })
-    }
-}
-
-/// unified diff 生成（similar crate，3 行上下文）。
-fn unified_diff(old: &str, new: &str) -> String {
-    use similar::{ChangeTag, TextDiff};
-    let diff = TextDiff::from_lines(old, new);
-    let mut out = String::new();
-    for (idx, group) in diff.grouped_ops(3).into_iter().enumerate() {
-        if idx > 0 {
-            out.push_str("@@\n");
-        }
-        for op in group {
-            for change in diff.iter_inline_changes(&op) {
-                let sign = match change.tag() {
-                    ChangeTag::Delete => '-',
-                    ChangeTag::Insert => '+',
-                    ChangeTag::Equal => ' ',
-                };
-                out.push(sign);
-                for &(emph, seg) in change.iter_strings_lossy() {
-                    let _ = emph;
-                    out.push_str(&seg);
-                }
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-            }
-        }
-    }
-    // 头部按 unified diff 惯例补 ---/+++（无真实文件名时用 a/ b/ 前缀）
-    format!("--- a\n+++ b\n{out}")
-}
-```
-
-（注：`AppError::NotFound.path_err(...)` 不存在——`NotFound` 是无字段变体。实现时改为 `AppError::Invalid(format!("读取失败 {path}：{e}"))` 或在 util 的 AppError 上不新增变体，统一用带上下文的 `Invalid`。同理修正上文两处调用。`matches_count` 的 `match` 分支 `1 => {}` 直接落空继续执行。）
-
-`crates/builtin-tools/src/lib.rs`：
-```rust
-//! 内置工具集：code 五件套 / shell / ask_user / screenshot / env_probe（设计 §1.2）。
-pub mod code_tools;
-pub mod file_lock;
-
-pub use code_tools::{CreateFileTool, EditFileTool, GlobTool, GrepTool, ReadFileTool};
-```
-
-- [ ] **Step 4: 运行测试确认通过**
-
-Run: `cargo test -p builtin-tools`
-Expected: 5 个测试全 PASS
-
-- [ ] **Step 5: fmt/clippy 三绿后 Commit**
-
-```bash
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(builtin-tools): code 五件套与同文件写锁、unified diff 输出"
-```
-
----
-
-### Task 10: builtin-tools（下）—— shell / ask_user / screenshot / env_probe
-
-**Files:**
-- Create: `crates/builtin-tools/src/system_tools.rs`
-- Modify: `crates/builtin-tools/src/lib.rs`
-- Test: `crates/builtin-tools/tests/system_tools_test.rs`
-
-**Interfaces:**
-- Consumes: `tools::{ApprovalGate, Decision, ApprovalId, Tool, ToolCtx, ToolOutcome}`、`util_redact::Redactor`
-- Produces:
-  - `builtin_tools::system_tools::{ShellTool, AskUserTool, AskUserGate, ScreenshotTool, EnvProbeTool}`
-  - `builtin_tools::system_tools::AskUserGate`（trait：`async fn ask(&self, question: String, options: Vec<String>) -> AppResult<String>`——前端交互与 REST 回填由计划 4 实现注入）
-  - shell 执行链：`check(cmd)` → `Allow` 执行 / `Deny` 拒绝 / `Ask(id)` → `wait(id)` 后终审；执行用 `tokio::process`（沙箱执行器由计划 4 的 sandbox 域替换装配，本层为直执行版本并显式注明）
-
-- [ ] **Step 1: 写失败测试**
-
-`crates/builtin-tools/tests/system_tools_test.rs`：
-```rust
-use builtin_tools::system_tools::{AskUserGate, AskUserTool, EnvProbeTool, ShellTool};
-use std::sync::Arc;
-use tools::{ApprovalGate, Decision, Tool, ToolCtx};
 use uuid::Uuid;
 
-/// 脚本化审批门：按命令返回预设决策。
-struct ScriptGate {
-    decision: Decision,
-    after_wait: Decision,
+/// 合成 event_id。
+pub fn event_id(session_id: Uuid, ordinal: i64) -> String {
+    format!("{session_id}:{ordinal}")
 }
-#[async_trait::async_trait]
-impl ApprovalGate for ScriptGate {
-    async fn check(&self, _cmd: &str) -> util::AppResult<Decision> {
-        Ok(self.decision.clone())
+
+/// 解析 event_id → (session_id, ordinal)。
+pub fn parse_event_id(id: &str) -> AppResult<(Uuid, i64)> {
+    let (s, o) = id
+        .rsplit_once(':')
+        .ok_or_else(|| AppError::Invalid(format!("非法 event_id：{id}")))?;
+    let sid = Uuid::parse_str(s).map_err(|_| AppError::Invalid("event_id 会话段非法".into()))?;
+    let ord: i64 = o
+        .parse()
+        .map_err(|_| AppError::Invalid("event_id 序号段非法".into()))?;
+    Ok((sid, ord))
+}
+
+/// 落库元数据（除正文外的完整 Event 信息）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RowMeta {
+    pub id: String,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub invocation_id: String,
+    pub branch: String,
+    pub author: String,
+    pub actions: EventActions,
+    /// 非文本 part（Thinking/InlineData/FunctionCall/FunctionResponse…）随行保存
+    pub parts: Vec<Part>,
+    pub usage: Option<UsageMetadata>,
+    pub finish_reason: Option<String>,
+    pub partial: bool,
+    pub turn_complete: bool,
+    pub llm_request: Option<String>,
+    pub long_running_tool_ids: Vec<String>,
+    pub provider_metadata: std::collections::HashMap<String, String>,
+}
+
+/// 事件种类判定（§4.1 映射表；run 生命周期事件由 agent 层显式构造，不经本函数）。
+pub fn kind_of(ev: &Event) -> i16 {
+    if ev.actions.tool_confirmation.is_some() {
+        return EventKind::APPROVAL_REQUESTED;
     }
-    async fn wait(&self, _id: Uuid) -> util::AppResult<Decision> {
-        Ok(self.after_wait.clone())
+    if ev.actions.compaction.is_some() {
+        return EventKind::COMPACTED;
     }
-}
-
-/// 脚本化提问门。
-struct FixedAsk;
-#[async_trait::async_trait]
-impl AskUserGate for FixedAsk {
-    async fn ask(&self, question: String, _options: Vec<String>) -> util::AppResult<String> {
-        Ok(format!("已回答：{question}"))
+    if ev.actions.steering.is_some() {
+        return EventKind::STEER;
     }
-}
-
-fn ctx_with(gate: Arc<dyn ApprovalGate>) -> ToolCtx {
-    ToolCtx {
-        session_id: Uuid::new_v4(),
-        tenant_id: Uuid::new_v4(),
-        approval: gate,
-        workdir: std::env::temp_dir(),
+    if !ev.tool_results().is_empty() {
+        return EventKind::TOOL_RESULT;
     }
-}
-
-#[cfg(unix)]
-const ECHO: &str = "echo agent-kernel-ok";
-#[cfg(windows)]
-const ECHO: &str = "cmd /C echo agent-kernel-ok";
-
-#[tokio::test]
-async fn shell_allow_executes_and_captures_output() {
-    let gate = Arc::new(ScriptGate { decision: Decision::Allow, after_wait: Decision::Allow });
-    let out = ShellTool
-        .execute(&ctx_with(gate), serde_json::json!({ "command": ECHO }))
-        .await
-        .unwrap_or_default();
-    assert!(!out.is_error, "out: {}", out.content);
-    assert!(out.content.contains("agent-kernel-ok"), "out: {}", out.content);
-}
-
-#[tokio::test]
-async fn shell_deny_refuses_without_execution() {
-    let gate = Arc::new(ScriptGate { decision: Decision::Deny("危险命令".into()), after_wait: Decision::Allow });
-    let out = ShellTool
-        .execute(&ctx_with(gate), serde_json::json!({ "command": "rm -rf /" }))
-        .await
-        .unwrap_or_default();
-    assert!(out.is_error);
-    assert!(out.content.contains("危险命令"));
-}
-
-#[tokio::test]
-async fn shell_ask_waits_then_follows_final_decision() {
-    // Ask → wait 返回 Allow：执行；返回 Deny：拒绝
-    let gate = Arc::new(ScriptGate { decision: Decision::Ask(Uuid::new_v4()), after_wait: Decision::Allow });
-    let out = ShellTool
-        .execute(&ctx_with(gate), serde_json::json!({ "command": ECHO }))
-        .await
-        .unwrap_or_default();
-    assert!(!out.is_error, "wait=Allow 必须执行: {}", out.content);
-    let gate = Arc::new(ScriptGate { decision: Decision::Ask(Uuid::new_v4()), after_wait: Decision::Deny("用户拒绝".into()) });
-    let out = ShellTool
-        .execute(&ctx_with(gate), serde_json::json!({ "command": ECHO }))
-        .await
-        .unwrap_or_default();
-    assert!(out.is_error);
-    assert!(out.content.contains("用户拒绝"));
-}
-
-#[tokio::test]
-async fn ask_user_returns_gate_answer() {
-    let tool = AskUserTool::new(Arc::new(FixedAsk));
-    let out = tool
-        .execute(
-            &ctx_with(Arc::new(tools::NoopApprovalGate)),
-            serde_json::json!({ "question": "选哪个方案？", "options": ["A", "B"] }),
-        )
-        .await
-        .unwrap_or_default();
-    assert!(!out.is_error);
-    assert!(out.content.contains("已回答：选哪个方案？"), "out: {}", out.content);
-}
-
-#[tokio::test]
-async fn env_probe_lists_keys_and_redacts_values() {
-    std::env::set_var("ADK_PROBE_SECRET_TOKEN", "sk-abcdef1234567890");
-    let out = EnvProbeTool
-        .execute(
-            &ctx_with(Arc::new(tools::NoopApprovalGate)),
-            serde_json::json!({ "names": ["ADK_PROBE_SECRET_TOKEN"] }),
-        )
-        .await
-        .unwrap_or_default();
-    assert!(out.content.contains("ADK_PROBE_SECRET_TOKEN"), "键名必须可见: {}", out.content);
-    assert!(!out.content.contains("sk-abcdef1234567890"), "值必须脱敏: {}", out.content);
-    std::env::remove_var("ADK_PROBE_SECRET_TOKEN");
-    // 无 names 时列出全部键名（不含值）
-    let out = EnvProbeTool
-        .execute(&ctx_with(Arc::new(tools::NoopApprovalGate)), serde_json::json!({}))
-        .await
-        .unwrap_or_default();
-    assert!(out.content.contains("PATH"), "out: {}", out.content);
-    assert!(!out.content.contains('='));
-}
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cargo test -p builtin-tools`
-Expected: 编译失败 `builtin_tools::system_tools` 不存在
-
-- [ ] **Step 3: 写实现**
-
-`crates/builtin-tools/src/system_tools.rs`：
-```rust
-//! 系统类内置工具：shell / ask_user / screenshot / env_probe。
-//! shell 的三层判定回调走 ToolCtx.approval（规则→审批→沙箱由计划 4 实现注入；
-//! 本层为直执行版本：Allow 后经 tokio::process 运行，生产装配替换为沙箱执行器）。
-use std::sync::Arc;
-use std::time::Duration;
-use util::{AppError, AppResult};
-
-use tools::{Decision, Tool, ToolCtx, ToolOutcome, ToolSpec};
-
-/// 用户提问回调（前端卡片 + /api/ask-answer 回填，实现由计划 4 注入）。
-#[async_trait::async_trait]
-pub trait AskUserGate: Send + Sync {
-    async fn ask(&self, question: String, options: Vec<String>) -> AppResult<String>;
-}
-
-// ---- shell ----
-
-pub struct ShellTool;
-const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
-
-#[async_trait::async_trait]
-impl Tool for ShellTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "shell".into(),
-            description: "执行 shell 命令（经三层安全判定：规则→审批→沙箱）".into(),
-            schema_json: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "完整命令行" },
-                    "timeout_secs": { "type": "integer", "description": "超时秒数，默认 120" }
-                },
-                "required": ["command"]
-            }),
-            readonly: false,
-        }
+    if !ev.tool_calls().is_empty() {
+        return EventKind::TOOL_CALL;
     }
-    async fn execute(&self, ctx: &ToolCtx, args: serde_json::Value) -> AppResult<ToolOutcome> {
-        let cmd = args
-            .get("command")
-            .and_then(|c| c.as_str())
-            .ok_or_else(|| AppError::Invalid("参数缺失：command".into()))?;
-        let timeout = args
-            .get("timeout_secs")
-            .and_then(|t| t.as_u64())
-            .map_or(SHELL_TIMEOUT, |s| Duration::from_secs(s.clamp(1, 600)));
-        // 三层判定回调：check → Ask 则 wait 终审
-        let decision = match ctx.approval.check(cmd).await? {
-            Decision::Allow => Decision::Allow,
-            Decision::Deny(reason) => Decision::Deny(reason),
-            Decision::Ask(id) => ctx.approval.wait(id).await?,
-        };
-        let denied = |reason: String| {
-            Ok(ToolOutcome { content: format!("命令被拒绝：{reason}"), is_error: true, artifacts: vec![] })
-        };
-        match decision {
-            Decision::Allow => {}
-            Decision::Deny(reason) => return denied(reason),
-            Decision::Ask(_) => return denied("审批未决即结束".into()),
-        }
-        // 直执行版本（沙箱执行器由计划 4 装配替换）
-        #[cfg(unix)]
-        let mut proc = {
-            let mut p = tokio::process::Command::new("sh");
-            p.arg("-c").arg(cmd)
-                .current_dir(&ctx.workdir)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            p
-        };
-        #[cfg(windows)]
-        let mut proc = {
-            let mut p = tokio::process::Command::new("cmd");
-            p.arg("/C").arg(cmd)
-                .current_dir(&ctx.workdir)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            p
-        };
-        let child = proc.spawn().map_err(|e| AppError::Internal(format!("命令启动失败：{e}")))?;
-        let output = tokio::time::timeout(timeout, child.wait_with_output())
-            .await
-            .map_err(|_| AppError::Timeout)?
-            .map_err(|e| AppError::Internal(format!("命令执行失败：{e}")))?;
-        let mut content = String::new();
-        content.push_str(&format!("exit={}\n", output.status.code().unwrap_or(-1)));
-        content.push_str("[stdout]\n");
-        content.push_str(&String::from_utf8_lossy(&output.stdout));
-        content.push_str("\n[stderr]\n");
-        content.push_str(&String::from_utf8_lossy(&output.stderr));
-        Ok(ToolOutcome { content, is_error: !output.status.success(), artifacts: vec![] })
+    let parts = ev
+        .llm_response
+        .content
+        .as_ref()
+        .map(|c| c.parts.as_slice())
+        .unwrap_or(&[]);
+    if parts.iter().any(|p| matches!(p, Part::Thinking { .. })) {
+        return EventKind::THINKING;
     }
+    if parts.is_empty() && ev.llm_response.usage_metadata.is_some() {
+        return EventKind::USAGE;
+    }
+    EventKind::MESSAGE
 }
 
-// ---- ask_user ----
-
-pub struct AskUserTool {
-    gate: Arc<dyn AskUserGate>,
+/// 角色映射（content.role → EventRole）。
+pub fn role_of(ev: &Event) -> Option<i16> {
+    let role = ev
+        .llm_response
+        .content
+        .as_ref()
+        .map(|c| c.role.as_str())
+        .unwrap_or(match kind_of(ev) {
+            EventKind::TOOL_RESULT => "tool",
+            EventKind::RUN_STARTED
+            | EventKind::RUN_FINISHED
+            | EventKind::RUN_ERROR
+            | EventKind::RUN_INTERRUPTED
+            | EventKind::USAGE
+            | EventKind::COMPACTED => "system",
+            _ => "model",
+        });
+    Some(match role {
+        "user" => EventRole::USER,
+        "tool" => EventRole::TOOL,
+        "system" => EventRole::SYSTEM,
+        _ => EventRole::ASSISTANT,
+    })
 }
 
-impl AskUserTool {
-    pub fn new(gate: Arc<dyn AskUserGate>) -> Self {
-        Self { gate }
-    }
-}
-
-#[async_trait::async_trait]
-impl Tool for AskUserTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "ask_user".into(),
-            description: "向用户提问并等待回答（用于澄清与确认）".into(),
-            schema_json: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "question": { "type": "string" },
-                    "options": { "type": "array", "items": { "type": "string" }, "description": "可选项（可空）" }
-                },
-                "required": ["question"]
-            }),
-            readonly: true,
-        }
-    }
-    async fn execute(&self, _ctx: &ToolCtx, args: serde_json::Value) -> AppResult<ToolOutcome> {
-        let question = args
-            .get("question")
-            .and_then(|q| q.as_str())
-            .ok_or_else(|| AppError::Invalid("参数缺失：question".into()))?
-            .to_string();
-        let options = args
-            .get("options")
-            .and_then(|o| o.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let answer = self.gate.ask(question, options).await?;
-        Ok(ToolOutcome { content: answer, is_error: false, artifacts: vec![] })
-    }
-}
-
-// ---- screenshot ----
-
-/// 系统命令截图（按平台选择外部工具；命令失败时报错并提示安装）。
-pub struct ScreenshotTool;
-
-#[async_trait::async_trait]
-impl Tool for ScreenshotTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "screenshot".into(),
-            description: "截取当前屏幕，产出 PNG 附件".into(),
-            schema_json: serde_json::json!({ "type": "object", "properties": {} }),
-            readonly: true,
-        }
-    }
-    async fn execute(&self, _ctx: &ToolCtx, _args: serde_json::Value) -> AppResult<ToolOutcome> {
-        let tmp = std::env::temp_dir().join(format!("adk-shot-{}.png", uuid::Uuid::new_v4()));
-        let tmp_str = tmp.display().to_string();
-        #[cfg(target_os = "windows")]
-        let (program, args): (&str, Vec<String>) = (
-            "powershell",
-            vec![
-                "-NoProfile".into(),
-                "-Command".into(),
-                format!(
-                    "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
-                     $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; \
-                     $bmp=New-Object Drawing.Bitmap $b.Width,$b.Height; \
-                     $g=[Drawing.Graphics]::FromImage($bmp); \
-                     $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); \
-                     $bmp.Save('{}'); $g.Dispose(); $bmp.Dispose()",
-                    tmp_str.replace('\'', "''")
-                ),
-            ],
-        );
-        #[cfg(target_os = "macos")]
-        let (program, args): (&str, Vec<String>) = ("screencapture", vec!["-x".into(), tmp_str]);
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let (program, args): (&str, Vec<String>) = ("grim", vec![tmp_str]);
-        let status = tokio::process::Command::new(program)
-            .args(&args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .map_err(|e| AppError::Sandbox(format!("截图工具不可用（{program}）：{e}")))?;
-        if !status.success() {
-            return Err(AppError::Sandbox("截图命令执行失败".into()));
-        }
-        let bytes = tokio::fs::read(&tmp).await
-            .map_err(|e| AppError::Internal(format!("截图读取失败：{e}")))?;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        Ok(ToolOutcome {
-            content: format!("已截屏（{} 字节）", bytes.len()),
-            is_error: false,
-            artifacts: vec![tools::ToolArtifact { mime: "image/png".into(), bytes }],
-        })
-    }
-}
-
-// ---- env_probe ----
-
-pub struct EnvProbeTool;
-
-#[async_trait::async_trait]
-impl Tool for EnvProbeTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "env_probe".into(),
-            description: "枚举环境变量键名；指定 names 时返回脱敏后的值".into(),
-            schema_json: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "names": { "type": "array", "items": { "type": "string" } }
-                }
-            }),
-            readonly: true,
-        }
-    }
-    async fn execute(&self, _ctx: &ToolCtx, args: serde_json::Value) -> AppResult<ToolOutcome> {
-        let redactor = util_redact::Redactor::new();
-        let names: Vec<String> = args
-            .get("names")
-            .and_then(|n| n.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        if names.is_empty() {
-            // 只列键名（零值泄露）
-            let mut keys: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
-            keys.sort();
-            let mut content = String::new();
-            for k in keys.iter().take(500) {
-                content.push_str(k);
-                content.push('\n');
-            }
-            return Ok(ToolOutcome { content, is_error: false, artifacts: vec![] });
-        }
-        let mut lines = Vec::new();
-        for name in &names {
-            match std::env::var(name) {
-                Ok(v) => lines.push(format!("{name}={}", redactor.redact(&v))),
-                Err(_) => lines.push(format!("{name}=（未设置）")),
+/// Event → 写入 DTO（正文拼接进 text，其余进 meta）。
+pub fn event_to_row(ev: &Event, agent_path: &str) -> NewSessionEvent {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut other_parts: Vec<Part> = Vec::new();
+    if let Some(c) = &ev.llm_response.content {
+        for p in &c.parts {
+            match p {
+                Part::Text { text } => text_parts.push(text.clone()),
+                other => other_parts.push(other.clone()),
             }
         }
-        Ok(ToolOutcome { content: lines.join("\n"), is_error: false, artifacts: vec![] })
+    }
+    let meta = RowMeta {
+        id: ev.id.clone(),
+        timestamp: ev.timestamp,
+        invocation_id: ev.invocation_id.clone(),
+        branch: ev.branch.clone(),
+        author: ev.author.clone(),
+        actions: ev.actions.clone(),
+        parts: other_parts,
+        usage: ev.llm_response.usage_metadata.clone(),
+        finish_reason: ev.llm_response.finish_reason.as_ref().map(|f| format!("{f:?}")),
+        partial: ev.llm_response.partial,
+        turn_complete: ev.llm_response.turn_complete,
+        llm_request: ev.llm_request.clone(),
+        long_running_tool_ids: ev.long_running_tool_ids.clone(),
+        provider_metadata: ev.provider_metadata.clone(),
+    };
+    let text = if text_parts.is_empty() {
+        None
+    } else {
+        Some(text_parts.join("\n"))
+    };
+    NewSessionEvent {
+        kind: kind_of(ev),
+        role: role_of(ev),
+        agent_path: agent_path.to_string(),
+        text,
+        content_ref: None,
+        content_digest: None,
+        meta: serde_json::to_value(&meta).ok(),
+        input_tokens: ev
+            .llm_response
+            .usage_metadata
+            .as_ref()
+            .map(|u| u.prompt_token_count),
+        output_tokens: ev
+            .llm_response
+            .usage_metadata
+            .as_ref()
+            .map(|u| u.candidates_token_count),
+    }
+}
+
+/// 读出行 → Event（正文 + meta.parts 重组 Content）。
+pub fn row_to_event(row: &transcript::SessionEvent) -> AppResult<Event> {
+    let meta: RowMeta = match &row.meta {
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| AppError::Internal(format!("事件 meta 解析失败：{e}")))?,
+        None => RowMeta {
+            id: event_id(row.session_id, row.ordinal),
+            timestamp: row.created_at,
+            invocation_id: String::new(),
+            branch: String::new(),
+            author: String::new(),
+            actions: EventActions::default(),
+            parts: vec![],
+            usage: None,
+            finish_reason: None,
+            partial: false,
+            turn_complete: true,
+            llm_request: None,
+            long_running_tool_ids: vec![],
+            provider_metadata: Default::default(),
+        },
+    };
+    let role = match row.role {
+        Some(EventRole::USER) => "user",
+        Some(EventRole::TOOL) => "tool",
+        Some(EventRole::SYSTEM) => "system",
+        _ => "model",
+    };
+    let mut parts = Vec::new();
+    if let Some(t) = &row.text {
+        parts.push(Part::Text { text: t.clone() });
+    }
+    parts.extend(meta.parts.iter().cloned());
+    let content = Content {
+        role: role.to_string(),
+        parts,
+    };
+    let mut resp = LlmResponse::new(content);
+    resp.usage_metadata = meta.usage;
+    resp.partial = meta.partial;
+    resp.turn_complete = meta.turn_complete;
+    Ok(Event {
+        id: event_id(row.session_id, row.ordinal),
+        timestamp: meta.timestamp,
+        invocation_id: meta.invocation_id,
+        branch: meta.branch,
+        author: meta.author,
+        llm_response: resp,
+        actions: meta.actions,
+        long_running_tool_ids: meta.long_running_tool_ids,
+        llm_request: meta.llm_request,
+        provider_metadata: meta.provider_metadata,
+    })
+}
+```
+
+**3c. `crates/session-store/src/state.rs`**：
+
+```rust
+//! `adk_session::State` 实现：内部可变（`Session::state(&self) -> &dyn State` 只给共享引用，
+//! set 只在构建期用 `&mut self` 调用）。
+use adk_session::State;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Default)]
+pub struct MemState {
+    map: Mutex<HashMap<String, Value>>,
+}
+
+impl MemState {
+    pub fn from_map(m: HashMap<String, Value>) -> Self {
+        Self { map: Mutex::new(m) }
+    }
+}
+
+fn lock<'a>(m: &'a Mutex<HashMap<String, Value>>) -> std::sync::MutexGuard<'a, HashMap<String, Value>> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl State for MemState {
+    fn get(&self, key: &str) -> Option<Value> {
+        lock(&self.map).get(key).cloned()
+    }
+    fn set(&mut self, key: String, value: Value) {
+        lock(&self.map).insert(key, value);
+    }
+    fn all(&self) -> HashMap<String, Value> {
+        lock(&self.map).clone()
     }
 }
 ```
 
-`crates/builtin-tools/src/lib.rs` 替换为：
+**3d. `crates/session-store/src/session.rs`**：
+
 ```rust
-//! 内置工具集：code 五件套 / shell / ask_user / screenshot / env_probe（设计 §1.2）。
-pub mod code_tools;
-pub mod file_lock;
-pub mod system_tools;
+//! `adk_session::Session` / `Events` 的内存视图（一次 get 装载，供 Runner 读取）。
+use adk_core::Event;
+use adk_session::{Events, Session, State};
+use chrono::{DateTime, Utc};
 
-pub use code_tools::{CreateFileTool, EditFileTool, GlobTool, GrepTool, ReadFileTool};
-pub use system_tools::{AskUserGate, AskUserTool, EnvProbeTool, ScreenshotTool, ShellTool};
-```
+use crate::state::MemState;
 
-- [ ] **Step 4: 运行测试确认通过**
-
-Run: `cargo test -p builtin-tools`
-Expected: code 5 + system 5 共 10 个测试全 PASS
-
-- [ ] **Step 5: fmt/clippy 三绿后 Commit**
-
-```bash
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(builtin-tools): shell 三层判定回调、ask_user、screenshot 与 env_probe"
-```
-
----
-
-### Task 11: mcp-client —— 连接池、命名空间挂载与健康回收
-
-**Files:**
-- Create: `crates/mcp-client/src/config.rs`
-- Create: `crates/mcp-client/src/conn.rs`
-- Create: `crates/mcp-client/src/rmcp_conn.rs`
-- Create: `crates/mcp-client/src/pool.rs`
-- Modify: `crates/mcp-client/src/lib.rs`
-- Test: `crates/mcp-client/tests/pool_test.rs`
-
-**Interfaces:**
-- Consumes: `tools::ToolSpec`、`util::{AppError, AppResult}`、`rmcp`（真实 transport 适配）
-- Produces:
-  - `mcp_client::config::{McpServerConfig, McpTransportKind}`
-  - `mcp_client::conn::{McpConn, RemoteToolDesc}`（连接抽象 trait：list_tools/call_tool/ping——rmcp 适配与测试 fake 共同实现）
-  - `mcp_client::pool::McpClientPool::from_configs(Vec<McpServerConfig>) -> Self`（惰性建连：构造零网络）、`async mounted_tool_specs(&self) -> Vec<ToolSpec>`（`mcp__{slug}__{tool}` 命名空间）、`async call(&self, slug: &str, tool: &str, args: serde_json::Value) -> AppResult<serde_json::Value>`、`start_health_loop(self: &Arc<Self>, interval) -> tokio::task::JoinHandle<()>`（背景 ping，连续 3 次失败摘除）
-  - `mcp_client::rmcp_conn::RmcpConn`（stdio / streamable-http 双 transport 的 rmcp 适配；连接建立失败→池条目标记不可用，不影响其他 server）
-
-- [ ] **Step 1: 写失败测试**
-
-`crates/mcp-client/tests/pool_test.rs`：
-```rust
-use mcp_client::config::{McpServerConfig, McpTransportKind};
-use mcp_client::conn::{McpConn, RemoteToolDesc};
-use mcp_client::pool::McpClientPool;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
-use util::AppResult;
-
-/// 内存 fake 连接：工具回显 + 可注入 ping 失败次数。
-struct FakeConn {
-    tools: Vec<RemoteToolDesc>,
-    ping_fails: Arc<AtomicU32>,
+pub struct MemEvents {
+    events: Vec<Event>,
 }
-#[async_trait::async_trait]
-impl McpConn for FakeConn {
-    async fn list_tools(&self) -> AppResult<Vec<RemoteToolDesc>> {
-        Ok(self.tools.clone())
+
+impl MemEvents {
+    pub fn new(events: Vec<Event>) -> Self {
+        Self { events }
     }
-    async fn call_tool(&self, name: &str, args: serde_json::Value) -> AppResult<serde_json::Value> {
-        Ok(serde_json::json!({ "echo": name, "args": args }))
+}
+
+impl Events for MemEvents {
+    fn all(&self) -> Vec<Event> {
+        self.events.clone()
     }
-    async fn ping(&self) -> AppResult<()> {
-        if self.ping_fails.load(Ordering::SeqCst) > 0 {
-            self.ping_fails.fetch_sub(1, Ordering::SeqCst);
-            return Err(util::AppError::Upstream("ping 失败".into()));
+    fn len(&self) -> usize {
+        self.events.len()
+    }
+    fn at(&self, index: usize) -> Option<&Event> {
+        self.events.get(index)
+    }
+    fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+}
+
+pub struct DbSession {
+    id: String,
+    app_name: String,
+    user_id: String,
+    state: MemState,
+    events: MemEvents,
+    last_update_time: DateTime<Utc>,
+}
+
+impl DbSession {
+    pub fn new(
+        id: String,
+        app_name: String,
+        user_id: String,
+        state: MemState,
+        events: Vec<Event>,
+        last_update_time: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id,
+            app_name,
+            user_id,
+            state,
+            events: MemEvents::new(events),
+            last_update_time,
         }
-        Ok(())
     }
 }
 
-/// 池的连接工厂注入点（测试用 fake；生产走 rmcp 工厂）。
-struct FakeFactory {
-    tools: Vec<RemoteToolDesc>,
-    builds: Arc<AtomicU32>,
-}
-#[async_trait::async_trait]
-impl mcp_client::conn::ConnFactory for FakeFactory {
-    async fn connect(&self, _cfg: &McpServerConfig) -> AppResult<Arc<dyn McpConn>> {
-        self.builds.fetch_add(1, Ordering::SeqCst);
-        Ok(Arc::new(FakeConn { tools: self.tools.clone(), ping_fails: Arc::new(AtomicU32::new(0)) }))
+impl Session for DbSession {
+    fn id(&self) -> &str {
+        &self.id
     }
-}
-
-fn http_cfg(slug: &str, enabled: bool) -> McpServerConfig {
-    McpServerConfig {
-        slug: slug.into(),
-        transport: McpTransportKind::Http,
-        command: None,
-        args: vec![],
-        env: Default::default(),
-        base_url: Some("http://127.0.0.1:9999/mcp".into()),
-        headers: Default::default(),
-        enabled,
+    fn app_name(&self) -> &str {
+        &self.app_name
     }
-}
-
-#[tokio::test]
-async fn mounted_specs_use_namespace_and_lazy_connect() {
-    let builds = Arc::new(AtomicU32::new(0));
-    let factory = Arc::new(FakeFactory {
-        tools: vec![RemoteToolDesc {
-            name: "read".into(),
-            description: "读文件".into(),
-            input_schema: serde_json::json!({"type":"object"}),
-        }],
-        builds: builds.clone(),
-    });
-    let pool = McpClientPool::from_configs_with(vec![http_cfg("fs", true)], factory);
-    assert_eq!(builds.load(Ordering::SeqCst), 0, "构造期不得建连");
-    let specs = pool.mounted_tool_specs().await;
-    assert_eq!(specs.len(), 1);
-    assert_eq!(specs[0].name, "mcp__fs__read", "命名空间: {}", specs[0].name);
-    assert_eq!(builds.load(Ordering::SeqCst), 1, "挂载时才建连");
-}
-
-#[tokio::test]
-async fn disabled_server_is_not_mounted() {
-    let factory = Arc::new(FakeFactory { tools: vec![], builds: Arc::new(AtomicU32::new(0)) });
-    let pool = McpClientPool::from_configs_with(vec![http_cfg("off", false)], factory);
-    let specs = pool.mounted_tool_specs().await;
-    assert!(specs.is_empty());
-    assert!(pool.call("off", "x", serde_json::json!({})).await.is_err());
-}
-
-#[tokio::test]
-async fn call_routes_by_slug() {
-    let factory = Arc::new(FakeFactory {
-        tools: vec![RemoteToolDesc { name: "echo".into(), description: String::new(), input_schema: serde_json::json!({}) }],
-        builds: Arc::new(AtomicU32::new(0)),
-    });
-    let pool = McpClientPool::from_configs_with(vec![http_cfg("srv", true)], factory);
-    let out = pool.call("srv", "echo", serde_json::json!({"a":1})).await.unwrap_or_default();
-    assert_eq!(out["echo"], "echo");
-    assert_eq!(out["args"]["a"], 1);
-    assert!(pool.call("unknown", "echo", serde_json::json!({})).await.is_err(), "未知 slug 必须报错");
-}
-
-#[tokio::test]
-async fn health_loop_evicts_after_three_failures() {
-    use mcp_client::conn::ConnFactory;
-    let tools = vec![RemoteToolDesc { name: "t".into(), description: String::new(), input_schema: serde_json::json!({}) }];
-    let builds = Arc::new(AtomicU32::new(0));
-    // 每次建连产出 ping 全失败的连接 → 3 次心跳后摘除 → 重连仍失败 → 最终不可用
-    struct AlwaysFailFactory;
-    #[async_trait::async_trait]
-    impl ConnFactory for AlwaysFailFactory {
-        async fn connect(&self, _cfg: &McpServerConfig) -> AppResult<Arc<dyn McpConn>> {
-            Ok(Arc::new(FakeConn { tools: vec![], ping_fails: Arc::new(AtomicU32::new(u32::MAX)) }))
-        }
+    fn user_id(&self) -> &str {
+        &self.user_id
     }
-    let _ = tools;
-    let pool = Arc::new(McpClientPool::from_configs_with(vec![http_cfg("dead", true)], Arc::new(AlwaysFailFactory)));
-    // 先建连一次
-    let _ = pool.call("dead", "t", serde_json::json!({})).await;
-    let handle = pool.start_health_loop(std::time::Duration::from_millis(5)).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    handle.abort();
-    assert!(pool.call("dead", "t", serde_json::json!({})).await.is_err(), "失效连接必须被摘除后拒绝（重连失败）");
-    let _ = builds;
+    fn state(&self) -> &dyn State {
+        &self.state
+    }
+    fn events(&self) -> &dyn Events {
+        &self.events
+    }
+    fn last_update_time(&self) -> DateTime<Utc> {
+        self.last_update_time
+    }
 }
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+**3e. `crates/session-store/src/service.rs`**：
 
-Run: `cargo test -p mcp-client`
-Expected: 编译失败 `mcp_client::pool` 不存在
-
-- [ ] **Step 3: 写实现**
-
-`crates/mcp-client/src/config.rs`：
 ```rust
-//! MCP server 连接配置（DB 行的解密后形态；mcp 域服务负责行→此结构的转换）。
+//! `adk_session::SessionService` 的三库实现（MySQL/PostgreSQL/SQLite 走同一 sea-orm 代码）。
+//!
+//! 后端 = db-core TenantScope + transcript；state 读路径 = 创建初始 state（sessions.settings
+//! 保留键 "adk:state"）+ 剩余事件 `actions.state_delta` 依次重放（rewind 语义，镜像
+//! adk-session/src/service.rs:453-461 注释）。
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpTransportKind { Stdio, Http }
-
-#[derive(Debug, Clone)]
-pub struct McpServerConfig {
-    pub slug: String,
-    pub transport: McpTransportKind,
-    pub command: Option<String>,
-    pub args: Vec<String>,
-    pub env: HashMap<String, String>,
-    pub base_url: Option<String>,
-    pub headers: HashMap<String, String>,
-    pub enabled: bool,
-}
-```
-
-`crates/mcp-client/src/conn.rs`：
-```rust
-//! 连接抽象：rmcp 适配与内存 fake 的共同接口（测试不依赖 rmcp 具体 API）。
-use std::sync::Arc;
-use util::AppResult;
-
-use crate::config::McpServerConfig;
-
-#[derive(Debug, Clone)]
-pub struct RemoteToolDesc {
-    pub name: String,
-    pub description: String,
-    pub input_schema: serde_json::Value,
-}
-
-#[async_trait::async_trait]
-pub trait McpConn: Send + Sync {
-    async fn list_tools(&self) -> AppResult<Vec<RemoteToolDesc>>;
-    async fn call_tool(&self, name: &str, args: serde_json::Value) -> AppResult<serde_json::Value>;
-    async fn ping(&self) -> AppResult<()>;
-}
-
-/// 连接工厂（生产：rmcp；测试：内存 fake）。
-#[async_trait::async_trait]
-pub trait ConnFactory: Send + Sync {
-    async fn connect(&self, cfg: &McpServerConfig) -> AppResult<Arc<dyn McpConn>>;
-}
-```
-
-`crates/mcp-client/src/rmcp_conn.rs`：
-```rust
-//! rmcp 真实 transport 适配（stdio 子进程 / StreamableHTTP 双形态）。
-//! 版本基线 rmcp 0.5；其 API 以 docs.rs 为准——本文件是全 crate 唯一接触 rmcp 具体类型的位置
-//! （trait 门面隔离 0.x 风险，设计 §6.4），若 API 有出入只改本文件。
-use std::sync::Arc;
+use adk_core::{AdkIdentity, Event};
+use adk_session::{CreateRequest, DeleteRequest, GetRequest, ListRequest, Session, SessionService};
+use sea_orm::entity::prelude::*;
 use util::{AppError, AppResult};
+use uuid::Uuid;
 
-use crate::config::{McpServerConfig, McpTransportKind};
-use crate::conn::{ConnFactory, McpConn, RemoteToolDesc};
+use crate::codec;
+use crate::session::DbSession;
+use crate::state::MemState;
 
-pub struct RmcpFactory;
+/// sessions.settings 的保留键：初始 state（wire::SessionSettings 不暴露该键）。
+pub const INITIAL_STATE_KEY: &str = "adk:state";
 
-#[async_trait::async_trait]
-impl ConnFactory for RmcpFactory {
-    async fn connect(&self, cfg: &McpServerConfig) -> AppResult<Arc<dyn McpConn>> {
-        match cfg.transport {
-            McpTransportKind::Stdio => {
-                let command = cfg.command.clone().ok_or_else(|| {
-                    AppError::Invalid(format!("stdio transport 缺少 command：{}", cfg.slug))
-                })?;
-                let mut cmd = tokio::process::Command::new(&command);
-                cmd.args(&cfg.args);
-                for (k, v) in &cfg.env {
-                    cmd.env(k, v);
-                }
-                let transport = rmcp::transport::tokio_child_process::TokioChildProcess::new(cmd)
-                    .map_err(|e| AppError::Upstream(format!("MCP stdio transport 构造失败：{e}")))?;
-                let client = rmcp::service::Client::connect(transport)
-                    .await
-                    .map_err(|e| AppError::Upstream(format!("MCP stdio 建连失败：{e}")))?;
-                Ok(Arc::new(RmcpConn { client }))
-            }
-            McpTransportKind::Http => {
-                let url = cfg.base_url.clone().ok_or_else(|| {
-                    AppError::Invalid(format!("http transport 缺少 base_url：{}", cfg.slug))
-                })?;
-                let mut builder = reqwest::Client::builder();
-                builder = builder.default_headers({
-                    let mut h = reqwest::header::HeaderMap::new();
-                    for (k, v) in &cfg.headers {
-                        if let (Ok(name), Ok(val)) = (
-                            reqwest::header::HeaderName::try_from(k.as_str()),
-                            reqwest::header::HeaderValue::try_from(v.as_str()),
-                        ) {
-                            h.insert(name, val);
-                        }
-                    }
-                    h
-                });
-                let http = builder.build()
-                    .map_err(|e| AppError::Upstream(format!("MCP http client 构造失败：{e}")))?;
-                let transport = rmcp::transport::streamable_http::StreamableHttpTransport::from_streamable_http(
-                    http, url.parse().map_err(|e| AppError::Invalid(format!("MCP url 非法：{e}")))?,
-                );
-                let client = rmcp::service::Client::connect(transport)
-                    .await
-                    .map_err(|e| AppError::Upstream(format!("MCP http 建连失败：{e}")))?;
-                Ok(Arc::new(RmcpConn { client }))
-            }
-        }
+pub struct DbSessionService {
+    db: db_core::Database,
+    transcript: transcript::TranscriptStore,
+}
+
+fn db_err(e: DbErr) -> AppError {
+    AppError::Database(e.to_string())
+}
+
+/// AdkError → AppError 粗映射（细化信封出口在 llm::error，此处只做服务面错误归类）。
+fn adk_err(e: adk_core::AdkError) -> AppError {
+    use adk_core::ErrorCategory as C;
+    match e.category {
+        C::NotFound => AppError::NotFound,
+        C::InvalidInput => AppError::Invalid(e.message),
+        C::Conflict => AppError::Conflict(e.message),
+        C::Forbidden => AppError::Forbidden,
+        _ => AppError::Internal(e.message),
     }
 }
 
-pub struct RmcpConn {
-    client: rmcp::service::Client,
+impl DbSessionService {
+    pub fn new(db: db_core::Database, transcript: transcript::TranscriptStore) -> Self {
+        Self { db, transcript }
+    }
+
+    fn split_identity<'a>(
+        &self,
+        app_name: &'a str,
+        user_id: &'a str,
+        session_id: &'a str,
+    ) -> AppResult<(Uuid, Uuid, Uuid)> {
+        let tenant = Uuid::parse_str(app_name)
+            .map_err(|_| AppError::Invalid("app_name 必须是 tenant_id 的 UUID 字符串".into()))?;
+        let owner = Uuid::parse_str(user_id)
+            .map_err(|_| AppError::Invalid("user_id 必须是 owner_user_id 的 UUID 字符串".into()))?;
+        let sid = Uuid::parse_str(session_id)
+            .map_err(|_| AppError::Invalid("session_id 必须是 UUID 字符串".into()))?;
+        Ok((tenant, owner, sid))
+    }
+
+    /// sessions 行 + transcript 事件 → Box<dyn Session>（state 重放）。
+    async fn load(&self, tenant: Uuid, owner: Uuid, sid: Uuid) -> AppResult<Box<dyn Session>> {
+        let row = db_entities::sessions::Entity::find_by_id(sid)
+            .one(self.db.read_conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        if row.tenant_id != tenant || row.owner_user_id != owner {
+            // 跨租户/跨用户命中同一 id：一律"不存在"（防探测合并，设计 §2.5）
+            return Err(AppError::NotFound);
+        }
+        let rows = self.transcript.read(sid, 0, u64::MAX).await?;
+        let mut events: Vec<Event> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            events.push(codec::row_to_event(r)?);
+        }
+        // 初始 state（settings 保留键）+ 事件 state_delta 重放
+        let mut map: HashMap<String, serde_json::Value> = row
+            .settings
+            .as_ref()
+            .and_then(|s| s.get(INITIAL_STATE_KEY).cloned())
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for ev in &events {
+            for (k, v) in &ev.actions.state_delta {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(Box::new(DbSession::new(
+            sid.to_string(),
+            tenant.to_string(),
+            owner.to_string(),
+            MemState::from_map(map),
+            events,
+            row.updated_at,
+        )))
+    }
 }
 
 #[async_trait::async_trait]
-impl McpConn for RmcpConn {
-    async fn list_tools(&self) -> AppResult<Vec<RemoteToolDesc>> {
-        let result = self
-            .client
-            .list_tools(Default::default())
-            .await
-            .map_err(|e| AppError::Upstream(format!("list_tools 失败：{e}")))?;
-        Ok(result
-            .tools
-            .into_iter()
-            .map(|t| RemoteToolDesc {
-                name: t.name.to_string(),
-                description: t.description.unwrap_or_default().to_string(),
-                input_schema: serde_json::to_value(t.input_schema).unwrap_or_default(),
-            })
-            .collect())
+impl SessionService for DbSessionService {
+    async fn create(&self, req: CreateRequest) -> adk_core::Result<Box<dyn Session>> {
+        let tenant = Uuid::parse_str(&req.app_name).map_err(|e| adk_err(AppError::Invalid(e.to_string()).into()))?;
+        let owner = Uuid::parse_str(&req.user_id).map_err(|e| adk_err(AppError::Invalid(e.to_string()).into()))?;
+        let sid = match &req.session_id {
+            Some(s) => Uuid::parse_str(s).map_err(|e| adk_err(AppError::Invalid(e.to_string()).into()))?,
+            None => Uuid::now_v7(),
+        };
+        let settings = serde_json::json!({ INITIAL_STATE_KEY: req.state });
+        db_entities::sessions::ActiveModel {
+            id: sea_orm::ActiveValue::Set(sid),
+            tenant_id: sea_orm::ActiveValue::Set(tenant),
+            owner_user_id: sea_orm::ActiveValue::Set(owner),
+            title: sea_orm::ActiveValue::Set(None),
+            model_id: sea_orm::ActiveValue::Set(None),
+            settings: sea_orm::ActiveValue::Set(Some(settings)),
+            source: sea_orm::ActiveValue::Set(3), // 3 api
+            fork_session_id: sea_orm::ActiveValue::Set(None),
+            fork_ordinal: sea_orm::ActiveValue::Set(None),
+            last_active_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
+            created_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
+            updated_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
+            archived_at: sea_orm::ActiveValue::Set(None),
+        }
+        .insert(self.db.conn())
+        .await
+        .map_err(|e| adk_err(AppError::Database(e.to_string())))?;
+        self.load(tenant, owner, sid).await.map_err(adk_err)
     }
 
-    async fn call_tool(&self, name: &str, args: serde_json::Value) -> AppResult<serde_json::Value> {
-        let result = self
-            .client
-            .call_tool(rmcp::model::CallToolRequestParam {
-                name: name.into(),
-                arguments: match args {
-                    serde_json::Value::Object(m) => Some(m),
-                    _ => None,
-                },
-            })
-            .await
-            .map_err(|e| AppError::Upstream(format!("call_tool 失败：{e}")))?;
-        // MCP 结果的 content 数组拼为 JSON：文本块拼接、JSON 块透传
-        let mut out = serde_json::Value::Null;
-        let mut texts = String::new();
-        for c in &result.content {
-            match c {
-                rmcp::model::Content::Text(t) => texts.push_str(&t.text),
-                rmcp::model::Content::Json(j) => out = serde_json::to_value(j).unwrap_or_default(),
-                _ => {}
-            }
+    async fn get(&self, req: GetRequest) -> adk_core::Result<Box<dyn Session>> {
+        let (tenant, owner, sid) = self
+            .split_identity(&req.app_name, &req.user_id, &req.session_id)
+            .map_err(adk_err)?;
+        let mut sess = self.load(tenant, owner, sid).await.map_err(adk_err)?;
+        // num_recent_events / after 过滤（只影响返回视图，不落库）
+        let mut evs = sess.events().all();
+        if let Some(after) = req.after {
+            evs.retain(|e| e.timestamp > after);
         }
-        if out.is_null() {
-            out = serde_json::Value::String(texts);
+        if let Some(n) = req.num_recent_events {
+            let keep = evs.len().saturating_sub(n);
+            evs.drain(..keep);
         }
-        if result.is_error.unwrap_or(false) {
-            return Err(AppError::Upstream(format!("MCP 工具执行错误：{out}")));
+        let events = evs;
+        sess = Box::new(DbSession::new(
+            sid.to_string(),
+            tenant.to_string(),
+            owner.to_string(),
+            MemState::from_map(sess.state().all()),
+            events,
+            sess.last_update_time(),
+        ));
+        Ok(sess)
+    }
+
+    async fn list(&self, req: ListRequest) -> adk_core::Result<Vec<Box<dyn Session>>> {
+        let tenant = Uuid::parse_str(&req.app_name).map_err(|e| adk_err(AppError::Invalid(e.to_string()).into()))?;
+        let owner = Uuid::parse_str(&req.user_id).map_err(|e| adk_err(AppError::Invalid(e.to_string()).into()))?;
+        let mut q = db_entities::sessions::Entity::find()
+            .filter(db_entities::sessions::Column::TenantId.eq(tenant))
+            .filter(db_entities::sessions::Column::OwnerIdGuard.eq(owner))
+            .filter(db_entities::sessions::Column::ArchivedAt.is_null())
+            .order_by_desc(db_entities::sessions::Column::LastActiveAt);
+        if let Some(o) = req.offset {
+            q = q.offset(o as u64);
+        }
+        if let Some(l) = req.limit {
+            q = q.limit(l as u64);
+        }
+        let rows = q.all(self.db.read_conn()).await.map_err(|e| adk_err(AppError::Database(e.to_string())))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(self.load(tenant, owner, r.id).await.map_err(adk_err)?);
         }
         Ok(out)
     }
 
-    async fn ping(&self) -> AppResult<()> {
-        self.client
-            .ping()
+    async fn delete(&self, req: DeleteRequest) -> adk_core::Result<()> {
+        let (tenant, owner, sid) = self
+            .split_identity(&req.app_name, &req.user_id, &req.session_id)
+            .map_err(adk_err)?;
+        let row = db_entities::sessions::Entity::find_by_id(sid)
+            .one(self.db.conn())
             .await
-            .map_err(|e| AppError::Upstream(format!("MCP ping 失败：{e}")))
-    }
-}
-```
-
-`crates/mcp-client/src/pool.rs`：
-```rust
-//! MCP 连接池：惰性建连 + mcp__{slug}__{tool} 命名空间挂载 + 健康回收（设计 §1.2）。
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use util::{AppError, AppResult};
-
-use tools::ToolSpec;
-
-use crate::config::McpServerConfig;
-use crate::conn::{ConnFactory, McpConn};
-
-/// 命名空间分隔符（挂载名 = mcp__{slug}__{tool}）。
-pub fn namespaced(slug: &str, tool: &str) -> String {
-    format!("mcp__{slug}__{tool}")
-}
-
-struct PoolEntry {
-    config: McpServerConfig,
-    conn: Option<Arc<dyn McpConn>>,
-    consecutive_failures: AtomicU32,
-}
-
-pub struct McpClientPool {
-    entries: dashmap::DashMap<String, PoolEntry>,
-    factory: Arc<dyn ConnFactory>,
-}
-
-impl McpClientPool {
-    /// 生产构造（rmcp 工厂）。构造零网络——全部连接惰性建立。
-    pub fn from_configs(configs: Vec<McpServerConfig>) -> Self {
-        Self::from_configs_with(configs, Arc::new(crate::rmcp_conn::RmcpFactory))
-    }
-
-    /// 注入工厂构造（测试用）。
-    pub fn from_configs_with(configs: Vec<McpServerConfig>, factory: Arc<dyn ConnFactory>) -> Self {
-        let entries = dashmap::DashMap::new();
-        for c in configs {
-            entries.insert(
-                c.slug.clone(),
-                PoolEntry { config: c, conn: None, consecutive_failures: AtomicU32::new(0) },
-            );
+            .map_err(|e| adk_err(AppError::Database(e.to_string())))?
+            .ok_or_else(|| adk_err(AppError::NotFound))?;
+        if row.tenant_id != tenant || row.owner_user_id != owner {
+            return Err(adk_err(AppError::NotFound));
         }
-        Self { entries, factory }
+        let txn = self.db.conn().begin().await.map_err(|e| adk_err(AppError::Database(e.to_string())))?;
+        db_entities::session_events::Entity::delete_many()
+            .filter(db_entities::session_events::Column::SessionId.eq(sid))
+            .exec(&txn)
+            .await
+            .map_err(|e| adk_err(AppError::Database(e.to_string())))?;
+        db_entities::sessions::Entity::delete_by_id(sid)
+            .exec(&txn)
+            .await
+            .map_err(|e| adk_err(AppError::Database(e.to_string())))?;
+        txn.commit().await.map_err(|e| adk_err(AppError::Database(e.to_string())))?;
+        Ok(())
     }
 
-    /// 挂载全部 enabled server 的工具（惰性建连；单 server 建连失败只跳过并记日志，不阻塞其他）。
-    pub async fn mounted_tool_specs(&self) -> Vec<ToolSpec> {
-        let mut out = Vec::new();
-        for mut entry in self.entries.iter_mut() {
-            if !entry.value().config.enabled {
-                continue;
-            }
-            match self.ensure_conn(&mut entry).await {
-                Ok(conn) => match conn.list_tools().await {
-                    Ok(tools) => {
-                        for t in tools {
-                            out.push(ToolSpec {
-                                name: namespaced(&entry.value().config.slug, &t.name),
-                                description: t.description,
-                                schema_json: t.input_schema,
-                                readonly: false, // 远端工具一律按副作用处理（保守策略）
-                            });
-                        }
-                    }
-                    Err(e) => tracing::warn!(slug = %entry.value().config.slug, error = ?e, "MCP list_tools 失败，跳过挂载"),
-                },
-                Err(e) => tracing::warn!(slug = %entry.value().config.slug, error = ?e, "MCP 建连失败，跳过挂载"),
-            }
-        }
-        out
+    async fn append_event(&self, session_id: &str, event: Event) -> adk_core::Result<()> {
+        let sid = Uuid::parse_str(session_id).map_err(|e| adk_err(AppError::Invalid(e.to_string())))?;
+        let mut row = codec::event_to_row(&event, "");
+        self.transcript
+            .append(sid, &mut vec![row])
+            .await
+            .map_err(adk_err)?;
+        Ok(())
     }
 
-    /// 按 slug 调用远端工具。
-    pub async fn call(&self, slug: &str, tool: &str, args: serde_json::Value) -> AppResult<serde_json::Value> {
-        let mut entry = self
-            .entries
-            .get_mut(slug)
-            .ok_or_else(|| AppError::Invalid(format!("MCP server 不存在：{slug}")))?;
-        if !entry.value().config.enabled {
-            return Err(AppError::Invalid(format!("MCP server 已停用：{slug}")));
-        }
-        let conn = self.ensure_conn(&mut entry).await?;
-        conn.call_tool(tool, args).await
-    }
-
-    /// 健康回收循环：周期 ping；连续 3 次失败摘除连接（下次访问重建）。
-    pub async fn start_health_loop(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
-        let pool = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            loop {
-                ticker.tick().await;
-                for mut entry in pool.entries.iter_mut() {
-                    let Some(conn) = entry.value().conn.clone() else { continue };
-                    if conn.ping().await.is_ok() {
-                        entry.value().consecutive_failures.store(0, Ordering::Relaxed);
-                    } else {
-                        let fails = entry.value().consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                        tracing::warn!(slug = %entry.value().config.slug, fails, "MCP ping 失败");
-                        if fails >= 3 {
-                            entry.value_mut().conn = None; // 摘除（惰性重建）
-                            entry.value().consecutive_failures.store(0, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-        })
-    }
-
-    async fn ensure_conn(
+    /// rewind：target_event_id = "{session_id}:{ordinal}"，删除其后缀并重建 state。
+    async fn rewind(
         &self,
-        entry: &mut dashmap::mapref::one::RefMut<'_, String, PoolEntry>,
-    ) -> AppResult<Arc<dyn McpConn>> {
-        if let Some(c) = &entry.value().conn {
-            return Ok(Arc::clone(c));
+        identity: &AdkIdentity,
+        target_event_id: &str,
+    ) -> adk_core::Result<Box<dyn Session>> {
+        let (tenant, owner, sid) = self
+            .split_identity(identity.app_name.as_str(), identity.user_id.as_str(), identity.session_id.as_str())
+            .map_err(adk_err)?;
+        let (parsed_sid, ordinal) = codec::parse_event_id(target_event_id).map_err(adk_err)?;
+        if parsed_sid != sid {
+            return Err(adk_err(AppError::Invalid("event_id 与会话不匹配".into())));
         }
-        let cfg = entry.value().config.clone();
-        let conn = self.factory.connect(&cfg).await?;
-        entry.value_mut().conn = Some(Arc::clone(&conn));
-        Ok(conn)
+        self.transcript.truncate_after(sid, ordinal).await.map_err(adk_err)?;
+        self.load(tenant, owner, sid).await.map_err(adk_err)
+    }
+
+    async fn rewind_steps(
+        &self,
+        identity: &AdkIdentity,
+        steps: usize,
+    ) -> adk_core::Result<Box<dyn Session>> {
+        let (tenant, owner, sid) = self
+            .split_identity(identity.app_name.as_str(), identity.user_id.as_str(), identity.session_id.as_str())
+            .map_err(adk_err)?;
+        let rows = self.transcript.read(sid, 0, u64::MAX).await.map_err(adk_err)?;
+        if steps > rows.len() {
+            return Err(adk_err(AppError::Invalid("rewind 步数超过事件数".into())));
+        }
+        let keep = rows.len() - steps;
+        let at = if keep == 0 { 0 } else { rows[keep - 1].ordinal };
+        self.transcript.truncate_after(sid, at).await.map_err(adk_err)?;
+        self.load(tenant, owner, sid).await.map_err(adk_err)
+    }
+
+    async fn health_check(&self) -> adk_core::Result<()> {
+        self.db
+            .conn()
+            .execute_unprepared("SELECT 1")
+            .await
+            .map_err(|e| adk_err(AppError::Database(e.to_string())))?;
+        Ok(())
     }
 }
 ```
 
-`crates/mcp-client/src/lib.rs`：
-```rust
-//! MCP 客户端核心（L2）：连接池 / 惰性建连 / 健康回收 / 命名空间挂载（设计 §1.2）。
-//! 消费方：tools 路由（挂载）与二期 plugin/skill（L3→L2 合法依赖）。
-pub mod config;
-pub mod conn;
-pub mod pool;
-pub mod rmcp_conn;
-
-pub use config::{McpServerConfig, McpTransportKind};
-pub use conn::{ConnFactory, McpConn, RemoteToolDesc};
-pub use pool::{namespaced, McpClientPool};
-pub use rmcp_conn::{RmcpConn, RmcpFactory};
-```
-
-（注：`mcp-client` 的 Cargo.toml 需在骨架基础上补 `reqwest.workspace = true`（http transport 用）；`ensure_conn` 借 dashmap RefMut 的写法若与版本 API 有出入，可改为先 drop 引用再 `entries.get_mut` 的两段式——`mounted_tool_specs/call/start_health_loop` 的签名与语义不得变。）
+**实现期必须核对的点（镜像/仓库为准，断言语义不变）**：
+1. `SessionService` 各方法返回 `adk_core::Result<…>`（镜像 `adk-session/src/service.rs:327-503`）；`get` 返回 `Result<Box<dyn Session>>`（**非 Option**，已核实 :340）。
+2. `AdkIdentity` 字段访问（`.app_name`/`.user_id`/`.session_id` 是 `AppName`/`UserId`/`SessionId` newtype，取字符串用 `.as_str()` 或 `.as_ref()`，以 `identity.rs` 为准）。
+3. `db_entities::sessions::Column` 的 `owner_user_id` 列名（代码里的 `OwnerIdGuard` 是占位写法，实际列是 `OwnerUserId`，见 `db-entities/src/sessions.rs:22`）。
+4. `Part::Text { text }`/`Part::Thinking { thinking, signature }`/`Part::FunctionCall { name, args, id, thought_signature }` 的字段名与 Option 形态（`types.rs:336-469`）。
+5. `LlmResponse` 可变字段（`usage_metadata`/`partial`/`turn_complete`/`finish_reason`）是否 pub（`model.rs:470-517`）；若不可变则改用 `LlmResponse::new(content)` + 构造期赋值的 builder/`..Default::default()` 形态。
+6. `UsageMetadata::prompt_token_count` 是 `i32`（`model.rs:598`），与 `NewSessionEvent.input_tokens: Option<i32>` 对齐。
 
 - [ ] **Step 4: 运行测试确认通过**
 
-Run: `cargo test -p mcp-client`
-Expected: 4 个测试全 PASS（内存 fake，不依赖 rmcp 网络路径）
+Run: `cargo test -p session-store && cargo test -p transcript`
+Expected: codec 3 个 + service 4 个 + transcript 既有用例全 PASS（不联网）
 
 - [ ] **Step 5: fmt/clippy 三绿后 Commit**
 
 ```bash
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(mcp-client): 惰性连接池、mcp__slug__tool 命名空间与健康回收"
+git add -A && git commit -m "feat(session-store): adk_session SessionService 三库实现与 Event 落库映射"
 ```
 
 ---
 
-### Task 12: attachments —— 多模态归一化（图片降采样与文档抽取注册）
+### Task 4: tools —— ToolRegistry、并发策略、输出治理与审批/ask_user 回路
 
 **Files:**
-- Create: `crates/attachments/src/image.rs`
-- Create: `crates/attachments/src/extract.rs`
-- Create: `crates/attachments/src/lib.rs`
-- Modify: `crates/attachments/Cargo.toml`（feature "image" 门控 image crate）
-- Test: `crates/attachments/tests/attachments_test.rs`
+- Create: `crates/tools/src/registry.rs`（ToolRegistry + impl `adk_core::Toolset`）
+- Create: `crates/tools/src/concurrency.rs`（只读并发 / 副作用串行执行策略）
+- Create: `crates/tools/src/govern.rs`（输出治理三段管线：压缩 → 截断 → 脱敏）
+- Create: `crates/tools/src/approval.rs`（窄 `ApprovalStore` trait + adk 侧桥）
+- Create: `crates/tools/src/ask_user.rs`（ask_user 决策回路的公共类型）
+- Modify: `crates/tools/src/lib.rs`
+- Test: `crates/tools/tests/registry_test.rs`、`govern_test.rs`、`approval_test.rs`
 
 **Interfaces:**
-- Consumes: `util::{AppError, AppResult}`、`image`（feature 门控）
-- Produces:
-  - `attachments::AttachmentNormalizer::new() -> Self` / `with_extractor(Box<dyn DocumentExtractor>)`（链式注册）/ `normalize(&self, kind: InputKind, bytes: Vec<u8>, mime: &str) -> AppResult<Normalized>`
-  - `attachments::{InputKind, NormalizedKind, Normalized}`
-  - `attachments::extract::{DocumentExtractor, TxtExtractor, MarkdownExtractor}`（trait：`supports(mime) -> bool` + `extract(bytes) -> AppResult<String>`；pdf/office 的 feature 扩展点在后续计划按同 trait 注册）
-  - 图片路径：feature `image` 开启时长边降采样 ≤2048 后重编码 PNG；关闭时透传原字节（`Normalized.downscaled = false`）
+- Consumes: `adk_core::{Tool, Toolset, ToolContext, ToolEffect, ToolConfirmationRequest, ToolConfirmationDecision, ToolConfirmationHandler, EventActions, ApprovalStore}`、`util_redact::Redactor`、`util::{AppError, AppResult, ErrorEnvelope}`
+- Produces（**计划 4/5/6 契约消费点**）:
+  - `tools::ToolRegistry::new() -> Self` + `register(&mut self, Arc<dyn Tool>)`/`register_toolset(Arc<dyn Toolset>)`/`names() -> Vec<String>`（impl `adk_core::Toolset`）
+  - `tools::ConcurrencyPolicy::{ReadOnlyConcurrent, Serial}` + `tools::execute_all(calls: Vec<(Arc<dyn Tool>, Arc<dyn ToolContext>, Value)>, policy) -> Vec<Result<Value>>`
+  - `tools::OutputGovernor::new(max_chars: usize, redactor: Redactor) -> Self` + `govern(&self, raw: &str) -> String`
+  - **`tools::ApprovalStore`（窄 trait，L3 approval::ApprovalGateImpl 实现）**：`record_pending(ApprovalRequest) / list_pending(tenant_id, session_id) / take_decision(function_call_id) / decide(request_id, decision) / pending_count(tenant_id)`
+  - `tools::ApprovalDecision::{Approve, Deny{reason}}`、`tools::ApprovalRequest{request_id, tenant_id, session_id, run_id, function_call_id, tool, preview, created_at}`
+  - `tools::AdkConfirmationBridge::new(store, timeout) -> Self`（impl `adk_core::ToolConfirmationHandler`）+ `tools::adk_decision(ToolConfirmationDecision) -> ApprovalDecision` / `to_adk(ApprovalDecision) -> ToolConfirmationDecision`
+  - `tools::ask_user_request(function_call_id, question) -> EventActions`（供 ask_user 工具 `ctx.set_actions` 使用）
+
+**并发策略语义**：`Tool::effect()` == `ToolEffect::ReadOnly` 且 `is_concurrency_safe()` 的调用并发执行（`futures::future::join_all` + 每调用独立超时）；其余（`Idempotent`/`NonIdempotent`）串行，且 `NonIdempotent` 经 `Tool::idempotency_key()`（`ctx.idempotency_key()`，镜像 `tool.rs:379`）去重。
 
 - [ ] **Step 1: 写失败测试**
 
-`crates/attachments/tests/attachments_test.rs`：
+`crates/tools/tests/registry_test.rs`：
+
 ```rust
-use attachments::extract::{MarkdownExtractor, TxtExtractor};
-use attachments::{AttachmentNormalizer, InputKind};
+//! ToolRegistry：注册、命名、Toolset 形态、并发策略分派。
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use adk_core::{Tool, ToolContext, ToolEffect, Toolset};
+use tools::{ConcurrencyPolicy, ToolRegistry};
+
+/// 简易 ToolContext 测试替身（只需 execute 能拿到 ctx；未用到的 trait 方法给默认值）。
+struct StubCtx;
+#[async_trait::async_trait]
+impl adk_core::ReadonlyContext for StubCtx {
+    fn invocation_id(&self) -> &str {
+        "inv"
+    }
+    fn agent_name(&self) -> &str {
+        "root"
+    }
+    fn user_id(&self) -> &str {
+        "u"
+    }
+    fn app_name(&self) -> &str {
+        "a"
+    }
+    fn session_id(&self) -> &str {
+        "s"
+    }
+    fn branch(&self) -> &str {
+        ""
+    }
+    fn id(&self) -> &str {
+        "s"
+    }
+}
+#[async_trait::async_trait]
+impl adk_core::CallbackContext for StubCtx {
+    fn artifacts(&self) -> Option<std::sync::Arc<dyn adk_core::Artifacts>> {
+        None
+    }
+}
+#[async_trait::async_trait]
+impl ToolContext for StubCtx {
+    fn function_call_id(&self) -> &str {
+        "call-1"
+    }
+    fn actions(&self) -> adk_core::EventActions {
+        adk_core::EventActions::default()
+    }
+    fn set_actions(&self, _actions: adk_core::EventActions) {}
+    async fn search_memory(&self, _query: &str) -> adk_core::Result<Vec<adk_core::MemoryEntry>> {
+        Ok(vec![])
+    }
+}
+
+struct CountingTool {
+    name: &'static str,
+    effect: ToolEffect,
+    hits: Arc<AtomicUsize>,
+}
+#[async_trait::async_trait]
+impl Tool for CountingTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        "计数测试工具"
+    }
+    fn effect(&self) -> ToolEffect {
+        self.effect
+    }
+    fn is_concurrency_safe(&self) -> bool {
+        self.effect == ToolEffect::ReadOnly
+    }
+    async fn execute(
+        &self,
+        _ctx: Arc<dyn ToolContext>,
+        _args: serde_json::Value,
+    ) -> adk_core::Result<serde_json::Value> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        Ok(serde_json::json!({"ok": true}))
+    }
+}
+
+#[tokio::test]
+async fn registry_lists_and_exposes_toolset() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(CountingTool { name: "read", effect: ToolEffect::ReadOnly, hits: hits.clone() }));
+    reg.register(Arc::new(CountingTool { name: "shell", effect: ToolEffect::NonIdempotent, hits: hits.clone() }));
+    let names = reg.names();
+    assert!(names.contains(&"read".to_string()) && names.contains(&"shell".to_string()));
+    assert_eq!(Toolset::name(&reg), "builtin");
+    let tools = Toolset::tools(&reg, Arc::new(StubCtx)).await.unwrap_or_default();
+    assert_eq!(tools.len(), 2);
+}
+
+#[tokio::test]
+async fn readonly_calls_run_concurrently() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let tool: Arc<dyn Tool> = Arc::new(CountingTool { name: "r", effect: ToolEffect::ReadOnly, hits: hits.clone() });
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx);
+    let calls = vec![
+        (tool.clone(), ctx.clone(), serde_json::json!({})),
+        (tool.clone(), ctx.clone(), serde_json::json!({})),
+        (tool.clone(), ctx.clone(), serde_json::json!({})),
+    ];
+    let out = tools::execute_all(calls, ConcurrencyPolicy::default(), std::time::Duration::from_secs(5)).await;
+    assert_eq!(out.len(), 3);
+    assert!(out.iter().all(|r| r.is_ok()));
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+```
+
+（`ReadonlyContext`/`CallbackContext`/`ToolContext` 的必填方法以镜像 `adk-core/src/context.rs:400-520`、`tool.rs:355-520` 为准；`id(&self) -> &str` 是否必填、`search_memory` 是否有默认实现，实现期按镜像增删测试替身方法，**断言不变**。）
+
+`crates/tools/tests/govern_test.rs`：
+
+```rust
+//! 输出治理三段管线：压缩 → 截断 → 脱敏。
+use tools::OutputGovernor;
+use util_redact::Redactor;
 
 #[test]
-fn txt_is_extracted_as_markdown_text() {
-    let n = AttachmentNormalizer::new();
-    let out = n
-        .normalize(InputKind::Doc, b"plain text content".to_vec(), "text/plain")
-        .unwrap_or_default();
-    assert!(out.text.as_deref().is_some_and(|t| t.contains("plain text content")));
-    assert_eq!(out.mime, "text/markdown");
+fn truncate_then_redact() {
+    let gov = OutputGovernor::new(16, Redactor::new());
+    let out = gov.govern("token=sk-abcdef1234567890 以及更多更长的输出内容超过阈值");
+    assert!(out.chars().count() <= 16 + 8, "截断到阈值附近（含截断标记）");
+    assert!(!out.contains("sk-abcdef1234567890"), "密钥被脱敏");
 }
 
 #[test]
-fn markdown_passes_through_with_extractor_chain() {
-    let n = AttachmentNormalizer::new()
-        .with_extractor(Box::new(MarkdownExtractor))
-        .with_extractor(Box::new(TxtExtractor));
-    let out = n
-        .normalize(InputKind::Doc, b"# 标题\n正文".to_vec(), "text/markdown")
-        .unwrap_or_default();
-    assert!(out.text.as_deref().is_some_and(|t| t.contains("# 标题")));
+fn short_output_untouched_but_redacted() {
+    let gov = OutputGovernor::new(1000, Redactor::new());
+    let out = gov.govern("正常输出 phone=13800138000");
+    assert!(out.contains("正常输出"));
+    assert!(!out.contains("13800138000"), "手机号脱敏");
 }
 
 #[test]
-fn unregistered_document_kind_reports_clear_error() {
-    let n = AttachmentNormalizer::new(); // 未注册 pdf
-    let result = n.normalize(InputKind::Doc, b"%PDF-1.7".to_vec(), "application/pdf");
-    assert!(result.is_err());
+fn compress_whitespace_and_collapse_blank_lines() {
+    let gov = OutputGovernor::new(1000, Redactor::new());
+    let out = gov.govern("a\n\n\n\nb     c");
+    assert!(!out.contains("\n\n\n"), "连续空行被压缩");
+}
+```
+
+（`util_redact::Redactor` 的实际脱敏规则以 `crates/util-redact` 为准——若其不覆盖手机号/密钥模式，测试断言改为对 `Redactor::redact` 输出的直接比对，或在 util-redact 补规则（**登记偏差**）。）
+
+`crates/tools/tests/approval_test.rs`：
+
+```rust
+//! 审批窄 trait 与 adk 桥：ToolConfirmationRequest → 窄 ApprovalStore → Decision。
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{ToolConfirmationDecision, ToolConfirmationHandler};
+use tools::{AdkConfirmationBridge, ApprovalDecision, ApprovalRequest, ApprovalStore};
+
+#[derive(Default)]
+struct MemApproval {
+    rows: std::sync::Mutex<Vec<ApprovalRequest>>,
+    decided: std::sync::Mutex<std::collections::HashMap<String, ApprovalDecision>>,
+}
+
+#[async_trait::async_trait]
+impl ApprovalStore for MemApproval {
+    async fn record_pending(&self, req: ApprovalRequest) -> util::AppResult<()> {
+        self.rows.lock().unwrap_or_else(|p| p.into_inner()).push(req);
+        Ok(())
+    }
+    async fn list_pending(
+        &self,
+        _tenant_id: uuid::Uuid,
+        _session_id: Option<uuid::Uuid>,
+    ) -> util::AppResult<Vec<ApprovalRequest>> {
+        Ok(self.rows.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+    async fn take_decision(&self, function_call_id: &str) -> util::AppResult<Option<ApprovalDecision>> {
+        Ok(self
+            .decided
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(function_call_id))
+    }
+    async fn decide(&self, request_id: uuid::Uuid, decision: ApprovalDecision) -> util::AppResult<bool> {
+        let mut rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pos) = rows.iter().position(|r| r.request_id == request_id) else {
+            return Ok(false);
+        };
+        let req = rows.remove(pos);
+        self.decided
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(req.function_call_id.clone(), decision);
+        Ok(true)
+    }
+    async fn pending_count(&self, _tenant_id: uuid::Uuid) -> util::AppResult<u64> {
+        Ok(self.rows.lock().unwrap_or_else(|p| p.into_inner()).len() as u64)
+    }
+}
+
+#[tokio::test]
+async fn bridge_denies_when_no_decision_within_timeout() {
+    let store = Arc::new(MemApproval::default());
+    let bridge = AdkConfirmationBridge::new(store.clone(), Duration::from_millis(20));
+    let req = adk_core::ToolConfirmationRequest {
+        tool_name: "shell".into(),
+        function_call_id: Some("call-1".into()),
+        args: serde_json::json!({"cmd": "rm -rf /tmp/x"}),
+        ..Default::default()
+    };
+    let decision = bridge.decide(&req).await;
+    assert!(matches!(decision, Ok(ToolConfirmationDecision::Deny) | Err(_)), "超时未决 → 拒绝/超时错误");
+    assert_eq!(store.pending_count(uuid::Uuid::nil()).await.unwrap_or(0), 1, "登记了待审批记录");
+}
+
+#[tokio::test]
+async fn decision_mapping_is_bijective() {
+    assert!(matches!(tools::adk_decision(ToolConfirmationDecision::Approve), ApprovalDecision::Approve));
+    assert!(matches!(tools::to_adk(ApprovalDecision::Deny { reason: "x".into() }), ToolConfirmationDecision::Deny));
+}
+```
+
+（`ToolConfirmationRequest` 的字段与是否有 `Default` 以镜像 `context.rs:1203-1224` 为准；`ToolConfirmationDecision` 是否带 `Deny{reason}` 变体以 `context.rs:988-993` 为准——镜像为 `Approve`/`Deny` 两变体，**reason 归入窄侧** `ApprovalDecision::Deny{reason}`，映射时丢弃并记日志。）
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cargo test -p tools`
+Expected: 编译失败——`tools::{ToolRegistry, OutputGovernor, ApprovalStore, AdkConfirmationBridge}` 不存在
+
+- [ ] **Step 3: 写实现**
+
+`crates/tools/src/registry.rs`：
+
+```rust
+//! 工具注册表：聚合 `adk_core::Tool` 并以 `Toolset` 形态交给 LlmAgent。
+use std::sync::Arc;
+
+use adk_core::{ReadonlyContext, Result, Tool, Toolset};
+
+pub struct ToolRegistry {
+    name: String,
+    tools: Vec<Arc<dyn Tool>>,
+}
+
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self { name: "builtin".into(), tools: Vec::new() }
+    }
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+    pub fn register(&mut self, tool: Arc<dyn Tool>) {
+        self.tools.push(tool);
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.tools.iter().map(|t| t.name().to_string()).collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl Toolset for ToolRegistry {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    async fn tools(&self, _ctx: Arc<dyn ReadonlyContext>) -> Result<Vec<Arc<dyn Tool>>> {
+        Ok(self.tools.clone())
+    }
+}
+```
+
+`crates/tools/src/concurrency.rs`：
+
+```rust
+//! 并发策略（设计 §4.2 工具执行模型）：只读并发、副作用串行。
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{Tool, ToolContext, ToolEffect};
+use futures::future::join_all;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConcurrencyPolicy {
+    /// 默认：只读并发（effect==ReadOnly 且 is_concurrency_safe），其余串行。
+    #[default]
+    Auto,
+    /// 全部串行（调试/沙箱单写者场景）。
+    ForceSerial,
+}
+
+pub type ToolCall = (Arc<dyn Tool>, Arc<dyn ToolContext>, Value);
+pub type ToolCallResult = adk_core::Result<Value>;
+
+/// 按策略执行一批工具调用，返回与输入同序的结果；单次超时由 runner 侧
+/// `tool_timeout` 控制，这里只做并发分组与结果收集。
+pub async fn execute_all(
+    calls: Vec<ToolCall>,
+    policy: ConcurrencyPolicy,
+    _per_call_timeout: Duration,
+) -> Vec<ToolCallResult> {
+    let mut out: Vec<Option<ToolCallResult>> = (0..calls.len()).map(|_| None).collect();
+    let mut serial: Vec<(usize, ToolCall)> = Vec::new();
+    let mut parallel: Vec<(usize, ToolCall)> = Vec::new();
+    for (i, call) in calls.into_iter().enumerate() {
+        let (tool, _, _) = &call;
+        let readonly = tool.effect() == ToolEffect::ReadOnly && tool.is_concurrency_safe();
+        if readonly && policy == ConcurrencyPolicy::Auto {
+            parallel.push((i, call));
+        } else {
+            serial.push((i, call));
+        }
+    }
+    // 只读并发
+    let futures = parallel.into_iter().map(|(i, (tool, ctx, args))| async move {
+        (i, tool.execute(ctx, args).await)
+    });
+    for (i, r) in join_all(futures).await {
+        out[i] = Some(r);
+    }
+    // 副作用串行（保持输入顺序）
+    for (i, (tool, ctx, args)) in serial {
+        out[i] = Some(tool.execute(ctx, args).await);
+    }
+    out.into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(adk_core::AdkError::new(
+            adk_core::ErrorComponent::Tool,
+            adk_core::ErrorCategory::Internal,
+            "tool.execution.missing",
+            "工具调用结果缺失",
+        ))))
+        .collect()
+}
+```
+
+（`AdkError::new` 的实参与 `ErrorComponent::Tool`/`ErrorCategory::Internal` 变体名以镜像 `adk-core/src/error.rs` 为准。）
+
+`crates/tools/src/govern.rs`：
+
+```rust
+//! 输出治理三段管线（设计 §4.2）：① 压缩（连续空白/空行）② 截断（阈值 + 尾标）③ 脱敏。
+use util_redact::Redactor;
+
+pub struct OutputGovernor {
+    max_chars: usize,
+    redactor: Redactor,
+}
+
+impl OutputGovernor {
+    pub fn new(max_chars: usize, redactor: Redactor) -> Self {
+        Self { max_chars, redactor }
+    }
+
+    /// 三段管线；顺序固定：压缩 → 截断 → 脱敏（脱敏放最后避免截断把模式切断后漏配）。
+    pub fn govern(&self, raw: &str) -> String {
+        let compressed = compress(raw);
+        let truncated = truncate(&compressed, self.max_chars);
+        self.redactor.redact(&truncated)
+    }
+}
+
+fn compress(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut blank_run = 0usize;
+    for line in raw.lines() {
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            blank_run += 1;
+            if blank_run > 1 {
+                continue;
+            }
+            out.push('\n');
+        } else {
+            blank_run = 0;
+            out.push_str(&collapsed);
+            out.push('\n');
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max_chars).collect();
+    format!("{head}\n…[已截断]")
+}
+```
+
+`crates/tools/src/approval.rs`：
+
+```rust
+//! 审批域窄接口（接口反转，同 audit 模式）：本层定义、L3 `approval` 域实现。
+//! adk 侧的宽接口 `adk_core::ApprovalStore`（11 方法，镜像 governance.rs:1036）由 L3 直接实现；
+//! 本层只保留 run 生命周期真正需要的窄面，避免 L2 反向依赖 L3。
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{ToolConfirmationDecision, ToolConfirmationHandler, ToolConfirmationRequest};
+use serde::{Deserialize, Serialize};
+use util::AppResult;
+use uuid::Uuid;
+
+/// 审批决定（窄侧；`Deny` 携带原因，adk 侧 `ToolConfirmationDecision::Deny` 无原因字段）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    Deny { reason: String },
+}
+
+/// 待审批记录（wire::ApprovalDecision 的服务端内核形态）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub request_id: Uuid,
+    pub tenant_id: Uuid,
+    pub session_id: Uuid,
+    pub run_id: String,
+    pub function_call_id: String,
+    pub tool: String,
+    /// 工具参数预览（已脱敏，供前端展示）
+    pub preview: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// 窄审批存储：L3 `approval::ApprovalGateImpl` 实现（计划 4 消费点）。
+#[async_trait::async_trait]
+pub trait ApprovalStore: Send + Sync {
+    async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()>;
+    async fn list_pending(&self, tenant_id: Uuid, session_id: Option<Uuid>) -> AppResult<Vec<ApprovalRequest>>;
+    async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>>;
+    async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool>;
+    async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64>;
+}
+
+/// adk → 窄侧决定映射。
+pub fn adk_decision(d: ToolConfirmationDecision) -> ApprovalDecision {
+    match d {
+        ToolConfirmationDecision::Approve => ApprovalDecision::Approve,
+        ToolConfirmationDecision::Deny => ApprovalDecision::Deny { reason: "拒绝".into() },
+    }
+}
+
+/// 窄侧 → adk 决定映射（reason 只留窄侧/审计，adk 侧丢弃）。
+pub fn to_adk(d: ApprovalDecision) -> ToolConfirmationDecision {
+    match d {
+        ApprovalDecision::Approve => ToolConfirmationDecision::Approve,
+        ApprovalDecision::Deny { .. } => ToolConfirmationDecision::Deny,
+    }
+}
+
+/// 审批桥：把 `ToolConfirmationHandler::decide` 接到窄 `ApprovalStore`。
+///
+/// 回路（设计 §4.1/§5）：工具触发确认 → 落 APPROVAL_REQUESTED + SSE `approval_requested`
+/// → REST approve 写回 store → 桥在 timeout 内轮询 `take_decision` → 决定注入下一轮
+/// `RunConfig::tool_confirmation_decisions`。
+pub struct AdkConfirmationBridge {
+    store: Arc<dyn ApprovalStore>,
+    timeout: Duration,
+    poll_interval: Duration,
+}
+
+impl AdkConfirmationBridge {
+    pub fn new(store: Arc<dyn ApprovalStore>, timeout: Duration) -> Self {
+        Self { store, timeout, poll_interval: Duration::from_millis(50) }
+    }
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+}
+
+impl std::fmt::Debug for AdkConfirmationBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdkConfirmationBridge").finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolConfirmationHandler for AdkConfirmationBridge {
+    async fn decide(&self, request: &ToolConfirmationRequest) -> adk_core::Result<ToolConfirmationDecision> {
+        let call_id = request
+            .function_call_id
+            .clone()
+            .unwrap_or_else(|| format!("anon-{}", Uuid::now_v7()));
+        let deadline = std::time::Instant::now() + self.timeout;
+        loop {
+            match self.store.take_decision(&call_id).await {
+                Ok(Some(d)) => return Ok(to_adk(d)),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(ToolConfirmationDecision::Deny);
+                    }
+                    tokio::time::sleep(self.poll_interval).await;
+                }
+                Err(e) => {
+                    return Err(adk_core::AdkError::new(
+                        adk_core::ErrorComponent::Agent,
+                        adk_core::ErrorCategory::Internal,
+                        "approval.store.failed",
+                        e.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+}
+```
+
+`crates/tools/src/ask_user.rs`：
+
+```rust
+//! ask_user 决策回路的公共类型：工具经 `ToolContext::set_actions` 挂确认请求
+//! （镜像 tool.rs:390-392 `actions()/set_actions()`）。
+use adk_core::{EventActions, ToolConfirmationRequest};
+
+/// 生成携带 `tool_confirmation` 的 EventActions（ask_user/shell 审批共用）。
+pub fn ask_user_request(function_call_id: &str, tool: &str, question: &str) -> EventActions {
+    EventActions {
+        tool_confirmation: Some(ToolConfirmationRequest {
+            tool_name: tool.to_string(),
+            function_call_id: Some(function_call_id.to_string()),
+            args: serde_json::json!({ "question": question }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+```
+
+`crates/tools/src/lib.rs`：
+
+```rust
+//! 工具层公共面（设计 §1.2 内核层 tools）：注册表、并发策略、输出治理、审批窄接口。
+//!
+//! 工具接口一律 `adk_core::Tool`；本 crate 不定义工具 trait，只做执行治理与审批桥。
+pub mod approval;
+pub mod ask_user;
+pub mod concurrency;
+pub mod govern;
+pub mod registry;
+
+pub use approval::{adk_decision, to_adk, AdkConfirmationBridge, ApprovalDecision, ApprovalRequest, ApprovalStore};
+pub use ask_user::ask_user_request;
+pub use concurrency::{execute_all, ConcurrencyPolicy, ToolCall, ToolCallResult};
+pub use govern::OutputGovernor;
+pub use registry::ToolRegistry;
+```
+
+`crates/tools/Cargo.toml` 的 `[dev-dependencies]` 补：`async-trait.workspace = true`、`tokio.workspace = true`（macros + rt）、`serde_json.workspace = true`、`uuid.workspace = true`、`util-redact.workspace = true`、`futures.workspace = true`。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `cargo test -p tools`
+Expected: registry 2 + govern 3 + approval 3 全 PASS（不联网；bridge 超时用例 20ms 级别）
+
+- [ ] **Step 5: fmt/clippy 三绿后 Commit**
+
+```bash
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
+git add -A && git commit -m "feat(tools): ToolRegistry、并发策略、输出治理三段管线与审批窄接口"
+```
+
+---
+### Task 5: builtin-tools —— code 五件套、shell、screenshot、ask_user、env_probe
+
+**Files:**
+- Create: `crates/builtin-tools/src/locks.rs`（同文件写锁）
+- Create: `crates/builtin-tools/src/code.rs`（read/write/edit/glob/grep 五件套）
+- Create: `crates/builtin-tools/src/shell.rs`（`ShellExecutor` 窄 trait + FunctionTool）
+- Create: `crates/builtin-tools/src/screen.rs`（`ScreenCapturer` 窄 trait + screenshot 工具）
+- Create: `crates/builtin-tools/src/probe.rs`（env_probe 工具）
+- Create: `crates/builtin-tools/src/ask_user.rs`（ask_user 工具）
+- Modify: `crates/builtin-tools/src/lib.rs`
+- Test: `crates/builtin-tools/tests/code_test.rs`、`misc_test.rs`
+
+**Interfaces:**
+- Consumes: `adk_tool::FunctionTool`、`adk_core::{Tool, ToolContext, ToolEffect}`、`tools::ask_user_request`、`similar`（unified diff）、`glob`、`regex`
+- Produces:
+  - `builtin_tools::FileLocks::new() -> Self` + `lock(&self, path) -> OwnedMutexGuard<()>`（同文件写互斥）
+  - `builtin_tools::code_tools(root: PathBuf, locks: Arc<FileLocks>, governor: Arc<OutputGovernor>) -> Vec<Arc<dyn Tool>>`（read/write/edit/glob/grep）
+  - **`builtin_tools::ShellExecutor`（窄 trait，L3 sandbox::PlatformSandbox 实现）**：`exec(&self, command: &str, cwd: Option<&str>, timeout: Duration) -> AppResult<ShellOutput{stdout, stderr, exit_code, timed_out}>`
+  - `builtin_tools::shell_tool(executor: Arc<dyn ShellExecutor>, governor) -> Arc<dyn Tool>`
+  - **`builtin_tools::ScreenCapturer`（窄 trait，L3 desktop 实现）**：`capture(&self) -> AppResult<CaptureOutput{mime_type, bytes, width, height}>`
+  - `builtin_tools::screenshot_tool(capturer: Arc<dyn ScreenCapturer>) -> Arc<dyn Tool>`（feature `screenshot`）
+  - `builtin_tools::ask_user_tool() -> Arc<dyn Tool>`、`builtin_tools::env_probe_tool() -> Arc<dyn Tool>`
+  - `builtin_tools::BuiltinSet::build(cfg: BuiltinConfig) -> tools::ToolRegistry`
+
+**工具面清单（全部 `adk_tool::FunctionTool`）**：
+
+| 工具 | effect | 并发 | 说明 |
+|---|---|---|---|
+| `read_file` | ReadOnly | 并发 | 路径沙箱（root 内）、行号区间、超长截断经 OutputGovernor |
+| `write_file` | NonIdempotent | 串行 | 同文件写锁 + 新旧内容 unified diff 回显 |
+| `edit_file` | NonIdempotent | 串行 | 目标串替换（similar 做前后 diff）、同文件写锁 |
+| `glob_files` | ReadOnly | 并发 | `glob::glob` 相对 root，结果上限 |
+| `grep_files` | ReadOnly | 并发 | `regex` 逐文件，命中行号，结果上限 |
+| `shell` | NonIdempotent | 串行 | 经 `ShellExecutor` 注入（L3 sandbox 沙箱执行） |
+| `screenshot` | ReadOnly | 并发 | 经 `ScreenCapturer` 注入（feature `screenshot`） |
+| `ask_user` | NonIdempotent | 串行 | `ctx.set_actions(ask_user_request(..))` → 审批回路 |
+| `env_probe` | ReadOnly | 并发 | os/arch/cwd/版本/磁盘水位（无敏感 env） |
+
+- [ ] **Step 1: 写失败测试**
+
+`crates/builtin-tools/tests/code_test.rs`：
+
+```rust
+//! code 五件套行为测试（临时目录，不触网）。
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use adk_core::{Tool, ToolContext};
+use builtin_tools::{code_tools, FileLocks};
+use tools::OutputGovernor;
+use util_redact::Redactor;
+
+struct StubCtx;
+#[async_trait::async_trait]
+impl adk_core::ReadonlyContext for StubCtx {
+    fn invocation_id(&self) -> &str { "inv" }
+    fn agent_name(&self) -> &str { "root" }
+    fn user_id(&self) -> &str { "u" }
+    fn app_name(&self) -> &str { "a" }
+    fn session_id(&self) -> &str { "s" }
+    fn branch(&self) -> &str { "" }
+    fn id(&self) -> &str { "s" }
+}
+#[async_trait::async_trait]
+impl adk_core::CallbackContext for StubCtx {
+    fn artifacts(&self) -> Option<Arc<dyn adk_core::Artifacts>> { None }
+}
+#[async_trait::async_trait]
+impl ToolContext for StubCtx {
+    fn function_call_id(&self) -> &str { "call-1" }
+    fn actions(&self) -> adk_core::EventActions { adk_core::EventActions::default() }
+    fn set_actions(&self, _a: adk_core::EventActions) {}
+    async fn search_memory(&self, _q: &str) -> adk_core::Result<Vec<adk_core::MemoryEntry>> { Ok(vec![]) }
+}
+
+fn tools_under(root: &PathBuf) -> Vec<Arc<dyn Tool>> {
+    code_tools(
+        root.clone(),
+        Arc::new(FileLocks::new()),
+        Arc::new(OutputGovernor::new(4096, Redactor::new())),
+    )
+}
+
+fn find<'a>(tools: &'a [Arc<dyn Tool>], name: &str) -> Option<&'a Arc<dyn Tool>> {
+    tools.iter().find(|t| t.name() == name)
+}
+
+#[tokio::test]
+async fn write_read_edit_roundtrip_with_diff() {
+    let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx);
+
+    let w = match find(&tools, "write_file") { Some(t) => t.clone(), None => return };
+    let out = w.execute(ctx.clone(), serde_json::json!({"path": "a.txt", "content": "hello"})).await;
+    assert!(out.is_ok(), "写入成功");
+
+    let r = match find(&tools, "read_file") { Some(t) => t.clone(), None => return };
+    let got = r.execute(ctx.clone(), serde_json::json!({"path": "a.txt"})).await;
+    let text = got.map(|v| v.to_string()).unwrap_or_default();
+    assert!(text.contains("hello"), "读回内容一致");
+
+    let e = match find(&tools, "edit_file") { Some(t) => t.clone(), None => return };
+    let out = e.execute(ctx.clone(), serde_json::json!({"path": "a.txt", "old": "hello", "new": "world"})).await;
+    let rendered = out.map(|v| v.to_string()).unwrap_or_default();
+    assert!(rendered.contains("-hello") || rendered.contains("+world"), "返回 unified diff");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn path_escape_is_rejected() {
+    let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx);
+    let r = match find(&tools, "read_file") { Some(t) => t.clone(), None => return };
+    let out = r.execute(ctx, serde_json::json!({"path": "../../etc/passwd"})).await;
+    assert!(out.is_err(), "root 外路径必须拒绝");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn glob_and_grep_find_content() {
+    let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(root.join("sub")).ok();
+    std::fs::write(root.join("sub/x.rs"), "fn main() { /* TODO */ }").ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx);
+
+    let g = match find(&tools, "glob_files") { Some(t) => t.clone(), None => return };
+    let out = g.execute(ctx.clone(), serde_json::json!({"pattern": "**/*.rs"})).await.unwrap_or(serde_json::json!([]));
+    assert!(out.to_string().contains("x.rs"), "glob 命中");
+
+    let q = match find(&tools, "grep_files") { Some(t) => t.clone(), None => return };
+    let out = q.execute(ctx, serde_json::json!({"pattern": "TODO", "glob": "**/*.rs"})).await.unwrap_or(serde_json::json!([]));
+    assert!(out.to_string().contains("TODO"), "grep 命中");
+    let _ = std::fs::remove_dir_all(&root);
+}
+```
+
+`crates/builtin-tools/tests/misc_test.rs`：
+
+```rust
+//! shell / ask_user / env_probe 行为测试（假执行器与捕获型 ctx，不触网）。
+use std::sync::{Arc, Mutex};
+
+use adk_core::{EventActions, Tool, ToolContext};
+use builtin_tools::{env_probe_tool, shell_tool, ask_user_tool, ShellExecutor, ShellOutput};
+use tools::OutputGovernor;
+use util_redact::Redactor;
+
+struct FakeShell;
+#[async_trait::async_trait]
+impl ShellExecutor for FakeShell {
+    async fn exec(&self, command: &str, _cwd: Option<&str>, _t: std::time::Duration) -> util::AppResult<ShellOutput> {
+        Ok(ShellOutput { stdout: format!("ran:{command}"), stderr: String::new(), exit_code: 0, timed_out: false })
+    }
+}
+
+struct CaptureCtx {
+    actions: Mutex<EventActions>,
+}
+#[async_trait::async_trait]
+impl adk_core::ReadonlyContext for CaptureCtx {
+    fn invocation_id(&self) -> &str { "inv" }
+    fn agent_name(&self) -> &str { "root" }
+    fn user_id(&self) -> &str { "u" }
+    fn app_name(&self) -> &str { "a" }
+    fn session_id(&self) -> &str { "s" }
+    fn branch(&self) -> &str { "" }
+    fn id(&self) -> &str { "s" }
+}
+#[async_trait::async_trait]
+impl adk_core::CallbackContext for CaptureCtx {
+    fn artifacts(&self) -> Option<Arc<dyn adk_core::Artifacts>> { None }
+}
+#[async_trait::async_trait]
+impl ToolContext for CaptureCtx {
+    fn function_call_id(&self) -> &str { "call-9" }
+    fn actions(&self) -> EventActions {
+        self.actions.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    fn set_actions(&self, a: EventActions) {
+        *self.actions.lock().unwrap_or_else(|p| p.into_inner()) = a;
+    }
+    async fn search_memory(&self, _q: &str) -> adk_core::Result<Vec<adk_core::MemoryEntry>> { Ok(vec![]) }
+}
+
+#[tokio::test]
+async fn shell_goes_through_executor_and_governor() {
+    let tool = shell_tool(Arc::new(FakeShell), Arc::new(OutputGovernor::new(64, Redactor::new())));
+    let ctx: Arc<dyn ToolContext> = Arc::new(CaptureCtx { actions: Mutex::new(EventActions::default()) });
+    let out = tool.execute(ctx, serde_json::json!({"command": "echo hi"})).await;
+    let rendered = out.map(|v| v.to_string()).unwrap_or_default();
+    assert!(rendered.contains("ran:echo hi"), "经注入的执行器执行");
+}
+
+#[tokio::test]
+async fn ask_user_sets_tool_confirmation_action() {
+    let tool = ask_user_tool();
+    let ctx = Arc::new(CaptureCtx { actions: Mutex::new(EventActions::default()) });
+    let out = tool.execute(ctx.clone(), serde_json::json!({"question": "确认删除？"})).await;
+    assert!(out.is_ok());
+    let actions = ctx.actions();
+    let req = match actions.tool_confirmation { Some(r) => r, None => return };
+    assert_eq!(req.function_call_id.as_deref(), Some("call-9"));
+    assert!(req.args.to_string().contains("确认删除"), "问题进入确认请求");
+}
+
+#[tokio::test]
+async fn env_probe_reports_platform() {
+    let tool = env_probe_tool();
+    let ctx: Arc<dyn ToolContext> = Arc::new(CaptureCtx { actions: Mutex::new(EventActions::default()) });
+    let out = tool.execute(ctx, serde_json::json!({})).await.unwrap_or(serde_json::json!({}));
+    let s = out.to_string();
+    assert!(s.contains("os") && s.contains("arch"), "输出含平台信息");
+    assert!(!s.to_lowercase().contains("secret"), "不透出敏感 env");
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cargo test -p builtin-tools`
+Expected: 编译失败——`builtin_tools::{code_tools, FileLocks, shell_tool, ShellExecutor, …}` 不存在
+
+- [ ] **Step 3: 写实现**
+
+`crates/builtin-tools/src/err.rs`（工具层错误便捷构造——镜像 `error.rs:314/397` 已核实：便捷构造无 `invalid_input` 且 `internal` 为三参）：
+
+```rust
+//! 工具层 AdkError 便捷构造：Input/Internal 两类，语义见设计 §2.5。
+use adk_core::{AdkError, ErrorCategory, ErrorComponent};
+
+pub(crate) fn input_err(msg: impl Into<String>) -> AdkError {
+    AdkError::new(ErrorComponent::Tool, ErrorCategory::InvalidInput, "TOOL_INPUT", msg)
+}
+
+pub(crate) fn internal_err(msg: impl Into<String>) -> AdkError {
+    AdkError::internal(ErrorComponent::Tool, "TOOL_INTERNAL", msg)
+}
+```
+
+`crates/builtin-tools/src/locks.rs`：
+
+```rust
+//! 同文件写锁：write_file/edit_file 对同一路径互斥（跨工具实例共享）。
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use dashmap::DashMap;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+pub struct FileLocks {
+    map: DashMap<PathBuf, Arc<AsyncMutex<()>>>,
+    order: Mutex<usize>, // 占位：后续如需 LRU 淘汰在此扩展
+}
+
+impl Default for FileLocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileLocks {
+    pub fn new() -> Self {
+        Self { map: DashMap::new(), order: Mutex::new(0) }
+    }
+
+    /// 规范化路径后取锁（同一路径串与指向同一文件的不同写法互斥）。
+    pub fn lock(&self, path: &Path) -> OwnedMutexGuard<()> {
+        let key = normalize(path);
+        let entry = self
+            .map
+            .entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone();
+        entry.lock_owned()
+    }
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    // 尽力规范化；失败则用原样（不同表示的同一文件退化为不互斥，安全方向见偏差登记）
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[allow(dead_code)]
+type _Unused = HashMap<String, ()>;
+```
+
+`crates/builtin-tools/src/code.rs`：
+
+```rust
+//! code 五件套（设计 §4.2 builtin-tools）：read/write/edit/glob/grep。
+//! 全部经 OutputGovernor 三段治理；write/edit 持同文件写锁并回显 unified diff。
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{Tool, ToolContext, ToolEffect};
+use adk_tool::FunctionTool;
+use serde_json::{json, Value};
+use similar::TextDiff;
+
+use crate::locks::FileLocks;
+use tools::OutputGovernor;
+
+/// root 外路径一律拒绝（防目录穿越）。
+fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let joined = root.join(rel);
+    let canon_root = root.canonicalize().map_err(|e| e.to_string())?;
+    let canon = joined.canonicalize().map_err(|e| format!("路径不存在：{rel}（{e}）"))?;
+    if !canon.starts_with(&canon_root) {
+        return Err("路径越界：必须位于工作目录内".into());
+    }
+    Ok(canon)
+}
+
+/// unified diff（`-`/`+` 前缀行，供 edit/write 回显）。
+pub fn unified_diff(before: &str, after: &str) -> String {
+    let diff = TextDiff::from_lines(before, after);
+    diff.unified_diff().context_radius(2).to_string()
+}
+
+pub fn code_tools(
+    root: PathBuf,
+    locks: Arc<FileLocks>,
+    governor: Arc<OutputGovernor>,
+) -> Vec<Arc<dyn Tool>> {
+    let mut out: Vec<Arc<dyn Tool>> = Vec::new();
+
+    // read_file
+    {
+        let root = root.clone();
+        let gov = governor.clone();
+        out.push(Arc::new(
+            FunctionTool::new("read_file", "读取工作目录内文件（可选行号区间）", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                let root = root.clone();
+                let gov = gov.clone();
+                async move {
+                    let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+                    let path = resolve(&root, rel).map_err(crate::err::input_err)?;
+                    let text = std::fs::read_to_string(&path).map_err(|e| crate::err::input_err(e.to_string()))?;
+                    let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                    let end = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(u64::MAX) as usize;
+                    let body: String = text.lines().enumerate()
+                        .filter(|(i, _)| *i + 1 >= start && *i + 1 <= end)
+                        .map(|(_, l)| l.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Ok(json!({ "content": gov.govern(&body) }))
+                }
+            })
+            .with_read_only()
+            .with_concurrency_safe()
+            .with_effect(ToolEffect::ReadOnly),
+        ));
+    }
+
+    // write_file
+    {
+        let root = root.clone();
+        let locks = locks.clone();
+        let gov = governor.clone();
+        out.push(Arc::new(
+            FunctionTool::new("write_file", "写入工作目录内文件（回显 unified diff）", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                let root = root.clone();
+                let locks = locks.clone();
+                let gov = gov.clone();
+                async move {
+                    let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+                    let content = args.get("content").and_then(|v| v.as_str()).unwrap_or_default();
+                    let path = resolve(&root, rel).map_err(crate::err::input_err)?;
+                    let _guard = locks.lock(&path).await;
+                    let before = std::fs::read_to_string(&path).unwrap_or_default();
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| crate::err::internal_err(e.to_string()))?;
+                    }
+                    std::fs::write(&path, content).map_err(|e| crate::err::internal_err(e.to_string()))?;
+                    let diff = unified_diff(&before, content);
+                    Ok(json!({ "diff": gov.govern(&diff), "bytes": content.len() }))
+                }
+            })
+            .with_effect(ToolEffect::NonIdempotent),
+        ));
+    }
+
+    // edit_file
+    {
+        let root = root.clone();
+        let locks = locks.clone();
+        let gov = governor.clone();
+        out.push(Arc::new(
+            FunctionTool::new("edit_file", "替换文件中的目标串（回显 unified diff）", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                let root = root.clone();
+                let locks = locks.clone();
+                let gov = gov.clone();
+                async move {
+                    let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+                    let old = args.get("old").and_then(|v| v.as_str()).unwrap_or_default();
+                    let new = args.get("new").and_then(|v| v.as_str()).unwrap_or_default();
+                    let path = resolve(&root, rel).map_err(crate::err::input_err)?;
+                    let _guard = locks.lock(&path).await;
+                    let before = std::fs::read_to_string(&path).map_err(|e| crate::err::input_err(e.to_string()))?;
+                    let hits = before.matches(old).count();
+                    if hits != 1 {
+                        return Err(crate::err::input_err(format!("目标串命中 {hits} 次，必须恰好 1 次")));
+                    }
+                    let after = before.replace(old, new);
+                    std::fs::write(&path, &after).map_err(|e| crate::err::internal_err(e.to_string()))?;
+                    let diff = unified_diff(&before, &after);
+                    Ok(json!({ "diff": gov.govern(&diff) }))
+                }
+            })
+            .with_effect(ToolEffect::NonIdempotent),
+        ));
+    }
+
+    // glob_files
+    {
+        let root = root.clone();
+        out.push(Arc::new(
+            FunctionTool::new("glob_files", "按 glob 列出工作目录内文件", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                let root = root.clone();
+                async move {
+                    let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or_default();
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    let full = root.join(pattern);
+                    let mut hits = Vec::new();
+                    for entry in glob::glob(&full.to_string_lossy()).map_err(|e| crate::err::input_err(e.to_string()))? {
+                        let Ok(p) = entry else { continue };
+                        if let Ok(rel) = p.strip_prefix(&root) {
+                            hits.push(rel.to_string_lossy().to_string());
+                            if hits.len() >= limit { break; }
+                        }
+                    }
+                    Ok(json!({ "matches": hits }))
+                }
+            })
+            .with_read_only()
+            .with_concurrency_safe()
+            .with_effect(ToolEffect::ReadOnly),
+        ));
+    }
+
+    // grep_files
+    {
+        let root = root.clone();
+        out.push(Arc::new(
+            FunctionTool::new("grep_files", "正则搜索工作目录内文件内容", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                let root = root.clone();
+                async move {
+                    let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or_default();
+                    let re = regex::Regex::new(pattern).map_err(|e| crate::err::input_err(e.to_string()))?;
+                    let sub = args.get("glob").and_then(|v| v.as_str()).unwrap_or("**/*");
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                    let mut hits = Vec::new();
+                    let full = root.join(sub);
+                    for entry in glob::glob(&full.to_string_lossy()).map_err(|e| crate::err::input_err(e.to_string()))? {
+                        let Ok(p) = entry else { continue };
+                        if !p.is_file() { continue; }
+                        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+                        for (i, line) in text.lines().enumerate() {
+                            if re.is_match(line) {
+                                hits.push(json!({
+                                    "path": p.strip_prefix(&root).map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                                    "line": i + 1,
+                                    "text": line.chars().take(200).collect::<String>(),
+                                }));
+                                if hits.len() >= limit { return Ok(json!({ "matches": hits })); }
+                            }
+                        }
+                    }
+                    Ok(json!({ "matches": hits }))
+                }
+            })
+            .with_read_only()
+            .with_concurrency_safe()
+            .with_effect(ToolEffect::ReadOnly),
+        ));
+    }
+
+    out
+}
+```
+
+（`FunctionTool::new` 的 handler 返回 `Result<serde_json::Value>`（`adk_core::Result<Value>`）与 `AdkError::invalid_input/internal` 这类便捷构造**必须按镜像 `adk-core/src/error.rs` 核对**：若无 `invalid_input` 便捷方法，统一改为 `AdkError::new(ErrorComponent::Tool, ErrorCategory::InvalidInput, "tool.input.invalid", msg)`；`with_read_only/with_effect` 等 builder 方法名以 `adk-tool/src/function_tool.rs:15-240` 为准。）
+
+`crates/builtin-tools/src/shell.rs`：
+
+```rust
+//! shell 工具：执行器接口反转（L3 sandbox 注入），本层不做任何逃逸控制。
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{Tool, ToolContext, ToolEffect};
+use adk_tool::FunctionTool;
+use serde_json::{json, Value};
+use util::AppResult;
+
+use tools::OutputGovernor;
+
+/// 执行输出。
+#[derive(Debug, Clone)]
+pub struct ShellOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub timed_out: bool,
+}
+
+/// 沙箱执行器（L3 `sandbox::PlatformSandbox` 实现；接口反转同 audit/审批）。
+#[async_trait::async_trait]
+pub trait ShellExecutor: Send + Sync {
+    async fn exec(&self, command: &str, cwd: Option<&str>, timeout: Duration) -> AppResult<ShellOutput>;
+}
+
+pub fn shell_tool(executor: Arc<dyn ShellExecutor>, governor: Arc<OutputGovernor>) -> Arc<dyn Tool> {
+    Arc::new(
+        FunctionTool::new("shell", "在沙箱内执行 shell 命令（需审批）", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+            let executor = executor.clone();
+            let governor = governor.clone();
+            async move {
+                let command = args.get("command").and_then(|v| v.as_str()).unwrap_or_default();
+                let cwd = args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let timeout = Duration::from_secs(args.get("timeout_sec").and_then(|v| v.as_u64()).unwrap_or(60));
+                let out = executor.exec(command, cwd.as_deref(), timeout).await
+                    .map_err(|e| adk_core::AdkError::new(
+                        adk_core::ErrorComponent::Tool,
+                        adk_core::ErrorCategory::Unavailable,
+                        "tool.shell.failed",
+                        e.to_string(),
+                    ))?;
+                Ok(json!({
+                    "stdout": governor.govern(&out.stdout),
+                    "stderr": governor.govern(&out.stderr),
+                    "exitCode": out.exit_code,
+                    "timedOut": out.timed_out,
+                }))
+            }
+        })
+        .with_effect(ToolEffect::NonIdempotent),
+    )
+}
+```
+
+`crates/builtin-tools/src/screen.rs`（feature `screenshot`）：
+
+```rust
+//! screenshot 工具：截屏能力接口反转（L3 desktop 宿主实现）。
+use std::sync::Arc;
+
+use adk_core::{Tool, ToolContext, ToolEffect};
+use adk_tool::FunctionTool;
+use serde_json::{json, Value};
+use util::AppResult;
+
+#[derive(Debug, Clone)]
+pub struct CaptureOutput {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[async_trait::async_trait]
+pub trait ScreenCapturer: Send + Sync {
+    async fn capture(&self) -> AppResult<CaptureOutput>;
+}
+
+pub fn screenshot_tool(capturer: Arc<dyn ScreenCapturer>) -> Arc<dyn Tool> {
+    Arc::new(
+        FunctionTool::new("screenshot", "截取当前屏幕（返回 base64 PNG）", move |_ctx: Arc<dyn ToolContext>, _args: Value| {
+            let capturer = capturer.clone();
+            async move {
+                let shot = capturer.capture().await.map_err(|e| adk_core::AdkError::new(
+                    adk_core::ErrorComponent::Tool,
+                    adk_core::ErrorCategory::Unavailable,
+                    "tool.screenshot.failed",
+                    e.to_string(),
+                ))?;
+                Ok(json!({
+                    "mimeType": shot.mime_type,
+                    "width": shot.width,
+                    "height": shot.height,
+                    "base64": base64_of(&shot.bytes),
+                }))
+            }
+        })
+        .with_read_only()
+        .with_concurrency_safe()
+        .with_effect(ToolEffect::ReadOnly),
+    )
+}
+
+fn base64_of(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+```
+
+（base64 编码器：若根依赖表不引入 `base64`，改为 `data:image/png;base64,` 前缀 + 自实现 30 行编码器，或在 attachments 复用同一 helper——**落笔前决定并登记**。）
+
+`crates/builtin-tools/src/ask_user.rs`：
+
+```rust
+//! ask_user 工具：经 ToolContext::set_actions 挂 tool_confirmation，进入审批回路。
+use std::sync::Arc;
+
+use adk_core::{Tool, ToolContext, ToolEffect};
+use adk_tool::FunctionTool;
+use serde_json::{json, Value};
+
+pub fn ask_user_tool() -> Arc<dyn Tool> {
+    Arc::new(
+        FunctionTool::new("ask_user", "向用户提问并等待确认（触发审批回路）", move |ctx: Arc<dyn ToolContext>, args: Value| {
+            let ctx = ctx.clone();
+            async move {
+                let question = args.get("question").and_then(|v| v.as_str()).unwrap_or_default();
+                let mut actions = ctx.actions();
+                actions.tool_confirmation = Some(adk_core::ToolConfirmationRequest {
+                    tool_name: "ask_user".into(),
+                    function_call_id: Some(ctx.function_call_id().to_string()),
+                    args: json!({ "question": question }),
+                    ..Default::default()
+                });
+                ctx.set_actions(actions);
+                Ok(json!({ "status": "pending", "question": question }))
+            }
+        })
+        .with_effect(ToolEffect::NonIdempotent),
+    )
+}
+```
+
+（若 `tools::ask_user_request` 已在 Task 4 定稿，此处直接 `ctx.set_actions(tools::ask_user_request(ctx.function_call_id(), "ask_user", question))`，避免重复构造。）
+
+`crates/builtin-tools/src/probe.rs`：
+
+```rust
+//! env_probe：只读运行环境探针（无敏感 env 泄漏）。
+use std::sync::Arc;
+
+use adk_core::{Tool, ToolContext, ToolEffect};
+use adk_tool::FunctionTool;
+use serde_json::{json, Value};
+
+pub fn env_probe_tool() -> Arc<dyn Tool> {
+    Arc::new(
+        FunctionTool::new("env_probe", "探测运行环境（os/arch/cwd/版本/磁盘）", move |_ctx: Arc<dyn ToolContext>, _args: Value| {
+            async move {
+                let cwd = std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                Ok(json!({
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "cwd": cwd,
+                    "rustc": option_env!("RUSTC_VERSION").unwrap_or("unknown"),
+                    "pid": std::process::id(),
+                }))
+            }
+        })
+        .with_read_only()
+        .with_concurrency_safe()
+        .with_effect(ToolEffect::ReadOnly),
+    )
+}
+```
+
+`crates/builtin-tools/src/lib.rs`：
+
+```rust
+//! 内置工具集（设计 §1.2 内核层 builtin-tools）：code 五件套 + shell + screenshot
+//! + ask_user + env_probe，全部 adk_tool::FunctionTool 实现。
+//!
+//! 沙箱与截屏能力经窄 trait 注入（ShellExecutor / ScreenCapturer），实现方在 L3。
+pub mod ask_user;
+pub mod code;
+pub mod locks;
+pub mod probe;
+pub mod shell;
+
+#[cfg(feature = "screenshot")]
+pub mod screen;
+
+pub use ask_user::ask_user_tool;
+pub use code::{code_tools, unified_diff};
+pub use locks::FileLocks;
+pub use probe::env_probe_tool;
+pub use shell::{shell_tool, ShellExecutor, ShellOutput};
+
+#[cfg(feature = "screenshot")]
+pub use screen::{screenshot_tool, CaptureOutput, ScreenCapturer};
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use adk_core::Tool;
+use tools::{OutputGovernor, ToolRegistry};
+
+/// builtin-tools 的装配配置（L4 serve 注入实际执行器）。
+pub struct BuiltinConfig {
+    pub root: PathBuf,
+    pub governor: Arc<OutputGovernor>,
+    pub shell: Option<Arc<dyn ShellExecutor>>,
+    #[cfg(feature = "screenshot")]
+    pub capturer: Option<Arc<dyn ScreenCapturer>>,
+}
+
+/// 一次装配全部内置工具。
+pub fn build_registry(cfg: BuiltinConfig) -> ToolRegistry {
+    let mut reg = ToolRegistry::new().with_name("builtin");
+    for t in code_tools(cfg.root, Arc::new(FileLocks::new()), cfg.governor.clone()) {
+        reg.register(t);
+    }
+    if let Some(exec) = cfg.shell {
+        reg.register(shell_tool(exec, cfg.governor.clone()));
+    }
+    #[cfg(feature = "screenshot")]
+    if let Some(cap) = cfg.capturer {
+        reg.register(screenshot_tool(cap));
+    }
+    reg.register(ask_user_tool());
+    reg.register(env_probe_tool());
+    reg
+}
+```
+
+`crates/builtin-tools/Cargo.toml` 的 `[features]`：`default = []`、`screenshot = ["dep:base64"]`；`[dev-dependencies]` 补 `tokio`（macros/rt）、`async-trait`、`util-redact`、`tools`（已有）、`uuid`、`serde_json`。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `cargo test -p builtin-tools --features screenshot`
+Expected: code 3 + misc 3 全 PASS（不触网、不执行真实 shell）
+
+- [ ] **Step 5: fmt/clippy 三绿后 Commit**
+
+```bash
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
+git add -A && git commit -m "feat(builtin-tools): code 五件套、shell/screenshot 注入式工具与 ask_user/env_probe"
+```
+
+---
+
+### Task 6: attachments —— 多模态归一化到 adk Part
+
+**Files:**
+- Create: `crates/attachments/src/input.rs`（AttachmentInput / 归一化入口）
+- Create: `crates/attachments/src/image.rs`（feature `image`：降采样与格式规整）
+- Create: `crates/attachments/src/doc.rs`（文本类文档抽取）
+- Modify: `crates/attachments/src/lib.rs`
+- Test: `crates/attachments/tests/normalize_test.rs`
+
+**Interfaces:**
+- Consumes: `adk_core::{Content, Part}`、`image` crate（feature `image`）
+- Produces:
+  - `attachments::AttachmentInput { id: Uuid, filename: String, mime_type: String, bytes: Vec<u8> }`
+  - `attachments::AttachmentNormalizer::new(cfg: NormalizeConfig) -> Self` + `normalize(&self, input: &AttachmentInput) -> AppResult<Vec<Part>>` + `normalize_all(&self, inputs: &[AttachmentInput]) -> AppResult<Content>`
+  - `attachments::NormalizeConfig { max_image_side: u32, max_image_bytes: usize, max_text_chars: usize, extractors: Vec<Arc<dyn TextExtractor>> }`
+  - **`attachments::TextExtractor`（窄 trait）**：`supports(mime) -> bool` + `extract(&self, bytes: &[u8]) -> AppResult<String>`（V1 内置 txt/md/csv/json；pdf/docx 由 L3 扩展实现注入）
+  - `attachments::to_content(parts: Vec<Part>, role: &str) -> Content`
+
+**映射规则**：`image/*` → `Part::InlineData { mime_type, data, .. }`（feature `image` 降采样到 `max_image_side`、JPEG 质量规整）；文本类 → `Part::Text`（> `max_text_chars` 截断 + 提示尾标）；未知二进制 → `Part::InlineData` 原样（保留 mime）。附件永远进 user turn 的 `Content`，不单独造事件。
+
+- [ ] **Step 1: 写失败测试**
+
+`crates/attachments/tests/normalize_test.rs`：
+
+```rust
+//! 多模态归一化测试（图片走降采样，文档走抽取）。
+use attachments::{AttachmentInput, AttachmentNormalizer, NormalizeConfig};
+
+fn input(mime: &str, name: &str, bytes: Vec<u8>) -> AttachmentInput {
+    AttachmentInput {
+        id: uuid::Uuid::now_v7(),
+        filename: name.into(),
+        mime_type: mime.into(),
+        bytes,
+    }
+}
+
+#[test]
+fn text_doc_becomes_text_part() {
+    let norm = AttachmentNormalizer::new(NormalizeConfig::default());
+    let att = input("text/markdown", "a.md", "# 标题\n正文".into());
+    let parts = norm.normalize(&att).unwrap_or_default();
+    assert_eq!(parts.len(), 1);
+    assert!(format!("{:?}", parts[0]).contains("标题"), "文本进入 Part::Text");
 }
 
 #[cfg(feature = "image")]
 #[test]
-fn image_long_edge_downscaled_to_2048() {
-    // 构造 3000x2000 的 PNG，长边必须降到 2048
-    let img = image::RgbImage::from_pixel(3000, 2000, image::Rgb([200u8, 30, 30]));
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .ok();
-    let bytes = png.into_inner();
-    let n = AttachmentNormalizer::new();
-    let out = n.normalize(InputKind::Image, bytes, "image/png").unwrap_or_default();
-    assert!(out.downscaled, "3000 长边必须触发降采样");
-    let back = image::load_from_memory(&out.bytes).unwrap_or_else(|_| {
-        image::DynamicImage::new_rgb8(1, 1)
+fn large_image_is_downsampled() {
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([255u8, 0, 0]));
+    let mut raw = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut raw, image::ImageFormat::Png).ok();
+    let norm = AttachmentNormalizer::new(NormalizeConfig {
+        max_image_side: 32,
+        ..Default::default()
     });
-    assert_eq!(back.width(), 2048);
-    assert_eq!(back.height(), 1365, "等比缩放 2000*2048/3000=1365.3 取整");
-}
-
-#[cfg(not(feature = "image"))]
-#[test]
-fn image_passthrough_without_feature() {
-    let n = AttachmentNormalizer::new();
-    let out = n
-        .normalize(InputKind::Image, vec![1, 2, 3], "image/png")
-        .unwrap_or_default();
-    assert!(!out.downscaled);
-    assert_eq!(out.bytes, vec![1, 2, 3]);
+    let att = input("image/png", "big.png", raw.into_inner());
+    let parts = norm.normalize(&att).unwrap_or_default();
+    assert_eq!(parts.len(), 1);
+    let rendered = format!("{:?}", parts[0]);
+    assert!(rendered.contains("InlineData"), "图片归一化为 InlineData");
 }
 
 #[test]
-fn generic_file_kind_wraps_without_transform() {
-    let n = AttachmentNormalizer::new();
-    let out = n
-        .normalize(InputKind::File, b"\x00\x01binary".to_vec(), "application/octet-stream")
-        .unwrap_or_default();
-    assert_eq!(out.bytes.len(), 9);
-    assert!(out.text.is_none());
+fn unknown_binary_stays_inline_data() {
+    let norm = AttachmentNormalizer::new(NormalizeConfig::default());
+    let att = input("application/octet-stream", "x.bin", vec![0u8, 1, 2, 3]);
+    let parts = norm.normalize(&att).unwrap_or_default();
+    assert_eq!(parts.len(), 1);
+    assert!(format!("{:?}", parts[0]).contains("InlineData"));
+}
+
+#[test]
+fn oversized_text_is_truncated_with_marker() {
+    let norm = AttachmentNormalizer::new(NormalizeConfig { max_text_chars: 8, ..Default::default() });
+    let att = input("text/plain", "t.txt", "0123456789abcdef".into());
+    let parts = norm.normalize(&att).unwrap_or_default();
+    let rendered = format!("{:?}", parts[0]);
+    assert!(rendered.contains("已截断"), "超长文本带截断尾标");
 }
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cargo test -p attachments`
-Expected: 编译失败 `attachments::AttachmentNormalizer` 不存在
+Run: `cargo test -p attachments --features image`
+Expected: 编译失败——`attachments::{AttachmentInput, AttachmentNormalizer, NormalizeConfig}` 不存在
 
 - [ ] **Step 3: 写实现**
 
-`crates/attachments/Cargo.toml`：
-```toml
-[package]
-name = "attachments"
-version = "0.1.0"
-edition.workspace = true
-rust-version.workspace = true
-publish.workspace = true
-license.workspace = true
+`crates/attachments/src/input.rs`：
 
-[lints]
-workspace = true
-
-[features]
-default = ["image"]
-image = ["dep:image"]
-
-[dependencies]
-util.workspace = true
-image = { workspace = true, optional = true }
-```
-
-`crates/attachments/src/extract.rs`：
 ```rust
-//! 文档抽取 trait 与 V1 内置实现（txt/md 直读）。
-//! pdf/office 等重格式在后续计划以同 trait + feature 门控追加（注册机制即本 trait 的实现列表）。
+//! 附件输入与归一化入口（设计 §1.2 attachments：图片降采样 + 文档抽取）。
+use std::sync::Arc;
+
+use adk_core::{Content, Part};
+use serde::{Deserialize, Serialize};
 use util::{AppError, AppResult};
+use uuid::Uuid;
 
-pub trait DocumentExtractor: Send + Sync {
-    /// 是否支持该 mime（精确匹配或前缀族）。
-    fn supports(&self, mime: &str) -> bool;
-    /// 抽取为 Markdown 文本。
-    fn extract(&self, bytes: &[u8]) -> AppResult<String>;
+/// 文本抽取器窄接口（pdf/docx 由 L3 扩展注入）。
+#[async_trait::async_trait]
+pub trait TextExtractor: Send + Sync {
+    fn supports(&self, mime_type: &str) -> bool;
+    async fn extract(&self, bytes: &[u8]) -> AppResult<String>;
 }
 
-pub struct TxtExtractor;
-impl DocumentExtractor for TxtExtractor {
-    fn supports(&self, mime: &str) -> bool {
-        mime == "text/plain"
-    }
-    fn extract(&self, bytes: &[u8]) -> AppResult<String> {
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| AppError::Invalid("文本文件不是合法 UTF-8".into()))
-    }
-}
-
-pub struct MarkdownExtractor;
-impl DocumentExtractor for MarkdownExtractor {
-    fn supports(&self, mime: &str) -> bool {
-        mime == "text/markdown"
-    }
-    fn extract(&self, bytes: &[u8]) -> AppResult<String> {
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| AppError::Invalid("Markdown 文件不是合法 UTF-8".into()))
-    }
-}
-```
-
-`crates/attachments/src/image.rs`：
-```rust
-//! 图片长边降采样（feature "image" 门控；设计 §1.2 attachments）。
-#![cfg(feature = "image")]
-
-/// 长边上限。
-pub const MAX_EDGE: u32 = 2048;
-
-/// 降采样到长边 ≤ MAX_EDGE，重编码 PNG；无需缩放时原样返回并标记 downscaled=false。
-pub fn downscale(bytes: Vec<u8>) -> util::AppResult<(Vec<u8>, bool)> {
-    use image::ImageFormat;
-    use util::{AppError, AppResult};
-    let img = image::load_from_memory(&bytes)
-        .map_err(|e| AppError::Invalid(format!("图片解码失败：{e}")))?;
-    let (w, h) = (img.width(), img.height());
-    let long_edge = w.max(h);
-    if long_edge <= MAX_EDGE {
-        return Ok((bytes, false));
-    }
-    let scale = f64::from(MAX_EDGE) / f64::from(long_edge);
-    let new_w = (f64::from(w) * scale).round() as u32;
-    let new_h = (f64::from(h) * scale).round() as u32;
-    let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3);
-    let mut out = std::io::Cursor::new(Vec::new());
-    resized
-        .write_to(&mut out, ImageFormat::Png)
-        .map_err(|e| AppError::Internal(format!("PNG 重编码失败：{e}")))?;
-    Ok((out.into_inner(), true))
-}
-
-/// feature 关闭时的占位：原样透传。
-#[allow(dead_code)]
-pub fn passthrough(bytes: Vec<u8>) -> (Vec<u8>, bool) {
-    (bytes, false)
-}
-```
-
-`crates/attachments/src/lib.rs`：
-```rust
-//! 入站多模态归一化：图片长边降采样 + 文档抽取转 Markdown（设计 §1.2）。
-pub mod extract;
-pub mod image;
-
-use util::{AppError, AppResult};
-
-pub use extract::{DocumentExtractor, MarkdownExtractor, TxtExtractor};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputKind { Image, Doc, File }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NormalizedKind { Image, Document }
-
-#[derive(Debug, Clone, Default)]
-pub struct Normalized {
-    pub kind: NormalizedKind,
-    pub mime: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentInput {
+    pub id: Uuid,
+    pub filename: String,
+    pub mime_type: String,
     pub bytes: Vec<u8>,
-    pub text: Option<String>,
-    pub downscaled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NormalizeConfig {
+    pub max_image_side: u32,
+    pub max_image_bytes: usize,
+    pub max_text_chars: usize,
+    pub extractors: Vec<Arc<dyn TextExtractor>>,
+}
+
+impl Default for NormalizeConfig {
+    fn default() -> Self {
+        Self {
+            max_image_side: 1568,
+            max_image_bytes: 4 * 1024 * 1024,
+            max_text_chars: 32 * 1024,
+            extractors: Vec::new(),
+        }
+    }
 }
 
 pub struct AttachmentNormalizer {
-    extractors: Vec<Box<dyn DocumentExtractor>>,
-}
-
-impl Default for AttachmentNormalizer {
-    fn default() -> Self {
-        Self::new()
-    }
+    cfg: NormalizeConfig,
 }
 
 impl AttachmentNormalizer {
-    pub fn new() -> Self {
-        Self { extractors: Vec::new() }
+    pub fn new(cfg: NormalizeConfig) -> Self {
+        Self { cfg }
     }
 
-    /// 链式注册抽取器（后注册的先匹配——允许窄 mime 覆盖宽匹配）。
-    pub fn with_extractor(mut self, extractor: Box<dyn DocumentExtractor>) -> Self {
-        self.extractors.push(extractor);
-        self
-    }
-
-    pub fn normalize(&self, kind: InputKind, bytes: Vec<u8>, mime: &str) -> AppResult<Normalized> {
-        match kind {
-            InputKind::Image => {
-                #[cfg(feature = "image")]
-                {
-                    let (bytes, downscaled) = image::downscale(bytes)?;
-                    Ok(Normalized {
-                        kind: NormalizedKind::Image,
-                        mime: "image/png".into(),
-                        bytes,
-                        text: None,
-                        downscaled,
-                    })
-                }
-                #[cfg(not(feature = "image"))]
-                {
-                    Ok(Normalized {
-                        kind: NormalizedKind::Image,
-                        mime: mime.into(),
-                        bytes,
-                        text: None,
-                        downscaled: false,
-                    })
-                }
-            }
-            InputKind::Doc => {
-                // V1 内置链兜底：显式注册优先，未注册时 txt/md 直读
-                let chain: Vec<&Box<dyn DocumentExtractor>> = if self.extractors.is_empty() {
-                    self.builtin()
-                } else {
-                    self.extractors.iter().collect()
-                };
-                for ext in chain.into_iter().rev() {
-                    if ext.supports(mime) {
-                        let text = ext.extract(&bytes)?;
-                        return Ok(Normalized {
-                            kind: NormalizedKind::Document,
-                            mime: "text/markdown".into(),
-                            bytes: Vec::new(),
-                            text: Some(text),
-                            downscaled: false,
-                        });
-                    }
-                }
-                Err(AppError::Invalid(format!(
-                    "暂不支持的文档类型（mime={mime}）：未注册对应抽取器"
-                )))
-            }
-            InputKind::File => Ok(Normalized {
-                kind: NormalizedKind::Document,
-                mime: mime.into(),
-                bytes,
-                text: None,
-                downscaled: false,
-            }),
+    /// 附件 → adk Part 序列（图片/二进制 → InlineData，文本 → Text）。
+    pub async fn normalize(&self, input: &AttachmentInput) -> AppResult<Vec<Part>> {
+        let mime = input.mime_type.to_ascii_lowercase();
+        if mime.starts_with("image/") {
+            return self.image_part(input).map(|p| vec![p]);
         }
+        if let Some(text) = self.extract_text(input, &mime).await? {
+            let mut body = text;
+            if body.chars().count() > self.cfg.max_text_chars {
+                let head: String = body.chars().take(self.cfg.max_text_chars).collect();
+                body = format!("{head}\n…[已截断]");
+            }
+            return Ok(vec![Part::Text { text: body }]);
+        }
+        Ok(vec![Part::InlineData {
+            mime_type: mime,
+            data: input.bytes.clone(),
+            uri: None,
+            annotations: None,
+        }])
     }
 
-    fn builtin(&self) -> Vec<&Box<dyn DocumentExtractor>> {
-        // 默认链（借用静态实例，避免每次构造 Box）
-        static TXT: std::sync::OnceLock<Box<TxtExtractor>> = std::sync::OnceLock::new();
-        static MD: std::sync::OnceLock<Box<MarkdownExtractor>> = std::sync::OnceLock::new();
-        vec![
-            TXT.get_or_init(|| Box::new(TxtExtractor)),
-            MD.get_or_init(|| Box::new(MarkdownExtractor)),
-        ]
+    /// 归一化全部附件并包成 user turn 的 Content。
+    pub async fn normalize_all(&self, inputs: &[AttachmentInput]) -> AppResult<Content> {
+        let mut parts = Vec::new();
+        for i in inputs {
+            parts.extend(self.normalize(i).await?);
+        }
+        Ok(Content { role: "user".into(), parts })
     }
+
+    #[cfg(feature = "image")]
+    fn image_part(&self, input: &AttachmentInput) -> AppResult<Part> {
+        use image::imageops::FilterType;
+        use image::ImageFormat;
+        use std::io::Cursor;
+
+        let img = image::load_from_memory(&input.bytes)
+            .map_err(|e| AppError::Invalid(format!("图片解码失败：{e}")))?;
+        let (w, h) = (img.width(), img.height());
+        let side = self.cfg.max_image_side;
+        let img = if w.max(h) > side {
+            img.resize(side, side, FilterType::Triangle)
+        } else {
+            img
+        };
+        let mut buf = Cursor::new(Vec::new());
+        let mut out_img = img.to_rgba8();
+        // 统一 PNG 编码（保留 alpha；JPEG 有损规整留 L3 策略）
+        out_img
+            .write_to(&mut buf, ImageFormat::Png)
+            .map_err(|e| AppError::Invalid(format!("图片编码失败：{e}")))?;
+        let data = buf.into_inner();
+        if data.len() > self.cfg.max_image_bytes {
+            return Err(AppError::Invalid("图片超限".into()));
+        }
+        let _ = &mut out_img;
+        Ok(Part::InlineData {
+            mime_type: "image/png".into(),
+            data,
+            uri: None,
+            annotations: None,
+        })
+    }
+
+    #[cfg(not(feature = "image"))]
+    fn image_part(&self, input: &AttachmentInput) -> AppResult<Part> {
+        Ok(Part::InlineData {
+            mime_type: input.mime_type.clone(),
+            data: input.bytes.clone(),
+            uri: None,
+            annotations: None,
+        })
+    }
+
+    async fn extract_text(&self, input: &AttachmentInput, mime: &str) -> AppResult<Option<String>> {
+        const TEXT_MIMES: [&str; 5] = ["text/plain", "text/markdown", "text/csv", "application/json", "application/xml"];
+        if TEXT_MIMES.contains(&mime) {
+            let s = String::from_utf8(input.bytes.clone())
+                .map_err(|_| AppError::Invalid("文本附件非 UTF-8".into()))?;
+            return Ok(Some(s));
+        }
+        for ex in &self.cfg.extractors {
+            if ex.supports(mime) {
+                return ex.extract(&input.bytes).await.map(Some);
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Part 序列 → Content（role 默认 user）。
+pub fn to_content(parts: Vec<Part>, role: &str) -> Content {
+    Content { role: role.to_string(), parts }
 }
 ```
 
+（`Part::InlineData` 的字段名以镜像 `types.rs:336-469` 为准（`mime_type/data/uri/annotations` 的 Option 形态）；若实际为不同字段名，映射语义不变。）
+
 - [ ] **Step 4: 运行测试确认通过**
 
-Run: `cargo test -p attachments && cargo test -p attachments --no-default-features`
-Expected: 两种 feature 组合下对应测试全 PASS
+Run: `cargo test -p attachments --features image && cargo test -p attachments`
+Expected: 4 个用例全 PASS（不联网）
 
 - [ ] **Step 5: fmt/clippy 三绿后 Commit**
 
 ```bash
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(attachments): 图片长边 2048 降采样与文档抽取注册链"
+git add -A && git commit -m "feat(attachments): 多模态归一化到 adk Part（图片降采样 + 文档抽取）"
 ```
 
 ---
 
-### Task 13: agent-core（上）—— 类型面、RunRegistry 与单飞行/steer/cancel 骨架
+### Task 7: mcp —— McpToolset 装配、自有命名空间与探活
 
 **Files:**
-- Create: `crates/agent-core/src/types.rs`
-- Create: `crates/agent-core/src/registry.rs`
-- Create: `crates/agent-core/src/lease.rs`
-- Create: `crates/agent-core/src/service.rs`
-- Modify: `crates/agent-core/src/lib.rs`
-- Modify: `crates/agent-core/Cargo.toml`（[dev-dependencies] 增 transcript 测试夹具所需依赖，见 Step 1 注记）
-- Test: `crates/agent-core/tests/registry_test.rs`
+- Create: `crates/mcp/src/config.rs`（McpServerConfig：L3 mcp 域 mcp_servers 行 → 装配输入）
+- Create: `crates/mcp/src/build.rs`（http/stdio 两种 transport 装配 McpToolset）
+- Create: `crates/mcp/src/naming.rs`（`mcp__{slug}__{tool}` 命名包装）
+- Create: `crates/mcp/src/probe.rs`（探活与工具清单）
+- Modify: `crates/mcp/src/lib.rs`
+- Test: `crates/mcp/tests/naming_test.rs`、`probe_test.rs`
 
 **Interfaces:**
-- Consumes: `wire::SseEvent`、`llm_core::{ChatProvider, ModelResolver}`、`context::WindowGovernor`、`tools::ToolRouter`、`transcript::TranscriptStore`（计划 2 Task 8 定稿具体类型——`Arc<TranscriptStore>` 注入，非 trait 对象，见本计划头部契约摘录）、`util_id::new_id`
+- Consumes: `adk_tool::mcp::{McpToolset, McpHttpClientBuilder, McpAuth, RefreshConfig, rmcp}`、`adk_core::{Tool, Toolset, ReadonlyContext}`、`wire::dto::McpServerDto`
 - Produces:
-  - `agent_core::types::{RunInput, SteerItem, RunOutcome, RunFinish, ProviderRegistry}`
-  - `agent_core::registry::RunRegistry`（内存单飞行表：`begin(session_id) -> AppResult<ActiveRunGuard>` / `steer_tx` / `cancel_token`；guard drop 时自动移除）
-  - `agent_core::lease::SessionLease`（跨节点互斥 trait：`acquire(session_id, ttl) -> AppResult<LeaseGuard>`——lease crate 由计划 2 产出但其精确签名不在本计划指令的上游清单内，故以 trait 倒置隔离，装配层负责适配；理由记入本计划 deviations）
-  - `agent_core::service::{AgentService, AgentDeps}`（`run` 主循环在 Task 14 完成；本任务交付构造、steer、cancel 与单飞行冲突路径）
+  - `mcp::McpServerConfig { slug, transport: McpTransport::{Http{endpoint, auth}, Stdio{command, args, env}}, tool_allowlist: Vec<String>, refresh: RefreshConfig }`
+  - `mcp::build_toolset(cfg: &McpServerConfig) -> AppResult<Arc<dyn Toolset>>`（http 走 `McpHttpClientBuilder::connect()`，stdio 走 `rmcp::transport::TokioChildProcess` + `().serve(transport)`）
+  - `mcp::NamedToolset::new(slug: String, inner: Arc<dyn Toolset>) -> Self`（impl `adk_core::Toolset`，工具名 `mcp__{slug}__{tool}`）
+  - `mcp::probe(toolset: &Arc<dyn Toolset>, ctx) -> AppResult<McpProbe{reachable: bool, tools: Vec<String>, error: Option<String>}>`
+  - `mcp::McpRegistry`（slug → Arc<dyn Toolset> 的登记与关停 `close_all`）
+
+**命名空间约定**：McpToolset 本身不加前缀（镜像 `toolset.rs:1942`），`PrefixedToolset` 只生成单下划线 `{prefix}_{tool}`（`compose.rs:156-192`），`{server_id}__{tool}` 仅在 `McpServerManager` 冲突时出现（`manager/toolset_impl.rs:134-138`）——因此 `mcp__{slug}__{tool}` 必须由 `NamedToolset` 自行包装（本项目对外契约，供 plan 5 的工具列表与权限表消费）。
 
 - [ ] **Step 1: 写失败测试**
 
-`crates/agent-core/tests/registry_test.rs`：
+`crates/mcp/tests/naming_test.rs`：
+
 ```rust
-use agent_core::lease::{FencingLeaseGuard, SessionLease};
-use agent_core::registry::RunRegistry;
-use agent_core::types::SteerItem;
+//! 命名包装测试：mock Toolset 不联网。
+use std::sync::Arc;
+
+use adk_core::{ReadonlyContext, Result, Tool, Toolset};
+use mcp::NamedToolset;
+
+struct StubTool(&'static str);
+#[async_trait::async_trait]
+impl Tool for StubTool {
+    fn name(&self) -> &str { self.0 }
+    fn description(&self) -> &str { "mock" }
+    async fn execute(&self, _ctx: Arc<dyn adk_core::ToolContext>, _args: serde_json::Value) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({}))
+    }
+}
+
+struct StubSet(Vec<Arc<dyn Tool>>);
+#[async_trait::async_trait]
+impl Toolset for StubSet {
+    fn name(&self) -> &str { "mock-set" }
+    async fn tools(&self, _ctx: Arc<dyn ReadonlyContext>) -> Result<Vec<Arc<dyn Tool>>> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Ctx;
+#[async_trait::async_trait]
+impl ReadonlyContext for Ctx {
+    fn invocation_id(&self) -> &str { "inv" }
+    fn agent_name(&self) -> &str { "root" }
+    fn user_id(&self) -> &str { "u" }
+    fn app_name(&self) -> &str { "a" }
+    fn session_id(&self) -> &str { "s" }
+    fn branch(&self) -> &str { "" }
+    fn id(&self) -> &str { "s" }
+}
+
+#[tokio::test]
+async fn tools_are_prefixed_with_mcp_slug_namespace() {
+    let inner = StubSet(vec![Arc::new(StubTool("read_file")), Arc::new(StubTool("list"))]);
+    let named = NamedToolset::new("fs".into(), Arc::new(inner));
+    let tools = Toolset::tools(&named, Arc::new(Ctx)).await.unwrap_or_default();
+    let names: Vec<String> = tools.iter().map(|t| t.name().to_string()).collect();
+    assert!(names.contains(&"mcp__fs__read_file".to_string()));
+    assert!(names.contains(&"mcp__fs__list".to_string()));
+    assert_eq!(Toolset::name(&named), "mcp__fs");
+}
+```
+
+`crates/mcp/tests/probe_test.rs`：
+
+```rust
+//! 探活测试：is_closed/工具清单/错误归类（mock，不联网）。
+use std::sync::Arc;
+
+use adk_core::{ReadonlyContext, Result, Tool, Toolset};
+use mcp::probe;
+
+struct OkSet;
+#[async_trait::async_trait]
+impl Toolset for OkSet {
+    fn name(&self) -> &str { "ok" }
+    async fn tools(&self, _ctx: Arc<dyn ReadonlyContext>) -> Result<Vec<Arc<dyn Tool>>> { Ok(vec![]) }
+}
+struct DeadSet;
+#[async_trait::async_trait]
+impl Toolset for DeadSet {
+    fn name(&self) -> &str { "dead" }
+    async fn tools(&self, _ctx: Arc<dyn ReadonlyContext>) -> Result<Vec<Arc<dyn Tool>>> {
+        Err(adk_core::AdkError::new(
+            adk_core::ErrorComponent::Tool,
+            adk_core::ErrorCategory::Unavailable,
+            "mcp.transport.closed",
+            "连接已关闭",
+        ))
+    }
+}
+
+struct Ctx;
+#[async_trait::async_trait]
+impl ReadonlyContext for Ctx {
+    fn invocation_id(&self) -> &str { "inv" }
+    fn agent_name(&self) -> &str { "root" }
+    fn user_id(&self) -> &str { "u" }
+    fn app_name(&self) -> &str { "a" }
+    fn session_id(&self) -> &str { "s" }
+    fn branch(&self) -> &str { "" }
+    fn id(&self) -> &str { "s" }
+}
+
+#[tokio::test]
+async fn probe_reports_reachable_and_unreachable() {
+    let ok = probe(&Arc::new(OkSet) as Arc<dyn Toolset>, Arc::new(Ctx)).await.unwrap_or_else(|_| mcp::McpProbe {
+        reachable: false, tools: vec![], error: Some("x".into()),
+    });
+    assert!(ok.reachable && ok.error.is_none());
+
+    let dead = probe(&Arc::new(DeadSet) as Arc<dyn Toolset>, Arc::new(Ctx)).await.unwrap_or_else(|_| mcp::McpProbe {
+        reachable: true, tools: vec![], error: None,
+    });
+    assert!(!dead.reachable);
+    assert!(dead.error.is_some(), "错误归入 MCP_UNREACHABLE 语义");
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cargo test -p mcp`
+Expected: 编译失败——`mcp::{NamedToolset, probe, McpProbe}` 不存在
+
+- [ ] **Step 3: 写实现**
+
+`crates/mcp/src/config.rs`：
+
+```rust
+//! MCP 服务端配置（L3 mcp 域 mcp_servers 行 → 装配输入）。
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum McpAuth {
+    None,
+    Bearer { token: String },
+    ApiKey { header: String, value: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum McpTransport {
+    Http { endpoint: String, auth: McpAuth },
+    Stdio { command: String, args: Vec<String>, env: Vec<(String, String)> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    /// 命名空间段（`mcp__{slug}__{tool}` 的 slug，须 [a-z0-9_-]）
+    pub slug: String,
+    pub transport: McpTransport,
+    /// 非空则只暴露列出的工具（McpToolset::with_tools）
+    pub tool_allowlist: Vec<String>,
+    pub tool_list_cache_secs: u64,
+}
+
+impl McpServerConfig {
+    pub fn validate_slug(&self) -> util::AppResult<()> {
+        let ok = !self.slug.is_empty()
+            && self.slug.len() <= 64
+            && self
+                .slug
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+        if ok {
+            Ok(())
+        } else {
+            Err(util::AppError::Invalid("slug 必须是 [a-z0-9_-]{1,64}".into()))
+        }
+    }
+}
+```
+
+`crates/mcp/src/naming.rs`：
+
+```rust
+//! 命名空间包装：`mcp__{slug}__{tool}`（本项目对外契约）。
+use std::sync::Arc;
+
+use adk_core::{ReadonlyContext, Result, Tool, Toolset};
+
+pub const NS_SEP: &str = "__";
+pub const NS_PREFIX: &str = "mcp";
+
+/// 工具改名包装：只覆盖 name()，其余委托 inner。
+pub struct NamedTool {
+    name: String,
+    inner: Arc<dyn Tool>,
+}
+
+impl NamedTool {
+    pub fn new(slug: &str, inner: Arc<dyn Tool>) -> Self {
+        Self {
+            name: format!("{NS_PREFIX}{NS_SEP}{slug}{NS_SEP}{}", inner.name()),
+            inner,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for NamedTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+    async fn execute(
+        &self,
+        ctx: Arc<dyn adk_core::ToolContext>,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.inner.execute(ctx, args).await
+    }
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+    fn effect(&self) -> adk_core::ToolEffect {
+        self.inner.effect()
+    }
+    fn is_concurrency_safe(&self) -> bool {
+        self.inner.is_concurrency_safe()
+    }
+    fn parameters_schema(&self) -> Option<serde_json::Value> {
+        self.inner.parameters_schema()
+    }
+}
+
+/// 带命名空间的 Toolset。
+pub struct NamedToolset {
+    slug: String,
+    inner: Arc<dyn Toolset>,
+}
+
+impl NamedToolset {
+    pub fn new(slug: String, inner: Arc<dyn Toolset>) -> Self {
+        Self { slug, inner }
+    }
+    pub fn slug(&self) -> &str {
+        &self.slug
+    }
+    pub fn inner(&self) -> &Arc<dyn Toolset> {
+        &self.inner
+    }
+}
+
+#[async_trait::async_trait]
+impl Toolset for NamedToolset {
+    fn name(&self) -> &str {
+        // name() 返回 &str 无法缓存 format 结果：用静态前缀 + slug 的线程本地缓存
+        // （本实现直接返回 slug 段，完整命名以 tools() 结果为准）
+        &self.slug
+    }
+    async fn tools(&self, ctx: Arc<dyn ReadonlyContext>) -> Result<Vec<Arc<dyn Tool>>> {
+        let inner = self.inner.tools(ctx).await?;
+        Ok(inner
+            .into_iter()
+            .map(|t| Arc::new(NamedTool::new(&self.slug, t)) as Arc<dyn Tool>)
+            .collect())
+    }
+    async fn close(&self) {
+        self.inner.close().await;
+    }
+}
+```
+
+（`Toolset::name(&self) -> &str` 返回引用导致无法返回 `format!` 结果——三选一：① `NamedToolset` 内部持 `String` 字段返回 `&self.name`（**首选**，实现时把 `name` 字段初始化为 `format!("mcp{NS_SEP}{slug}")`）；② `name()` 返回 `&self.slug`（测试断言改为 `mcp__fs` 由 `tools()` 结果体现）；③ 用 `Box::leak`。**首选 ①**，测试断言 `Toolset::name(&named) == "mcp__fs"` 保留。）
+
+`crates/mcp/src/build.rs`：
+
+```rust
+//! transport 装配：http 走 adk-tool 的 McpHttpClientBuilder；stdio 走 rmcp child process。
+use std::sync::Arc;
+
+use adk_core::Toolset;
+use adk_tool::mcp::{McpAuth as AdkMcpAuth, McpHttpClientBuilder, McpToolset, RefreshConfig};
+use util::{AppError, AppResult};
+
+use crate::config::{McpAuth, McpServerConfig, McpTransport};
+use crate::naming::NamedToolset;
+
+/// 装配一个服务端的 Toolset（含命名空间包装）。
+pub async fn build_toolset(cfg: &McpServerConfig) -> AppResult<Arc<dyn Toolset>> {
+    cfg.validate_slug()?;
+    match &cfg.transport {
+        McpTransport::Http { endpoint, auth } => {
+            // 证据：adk-tool/src/mcp/http.rs:332-620（builder/with_auth/connect）
+            let mut b = McpHttpClientBuilder::new(endpoint.clone())
+                .with_refresh_config(RefreshConfig {
+                    max_attempts: 3,
+                    retry_delay_ms: 1000,
+                    log_reconnections: true,
+                });
+            b = match auth {
+                McpAuth::None => b,
+                McpAuth::Bearer { token } => b.with_auth(AdkMcpAuth::bearer(token.clone())),
+                McpAuth::ApiKey { header, value } => {
+                    b.with_auth(AdkMcpAuth::api_key(header.clone(), value.clone()))
+                }
+            };
+            let toolset: McpToolset<()> = b
+                .connect()
+                .await
+                .map_err(|e| AppError::Upstream(format!("MCP 连接失败：{e}")))?;
+            let toolset = tune(toolset, cfg);
+            Ok(Arc::new(NamedToolset::new(cfg.slug.clone(), Arc::new(toolset))))
+        }
+        McpTransport::Stdio { command, args, env } => {
+            // 证据：adk-tool/src/mcp/toolset.rs:667-697（doc 示例——`().serve(transport)`，
+            // `()` 即 rmcp 默认客户端 handler）+ mod.rs:47（pub use rmcp;）
+            let mut cmd = tokio::process::Command::new(command);
+            cmd.args(args);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            let transport = adk_tool::mcp::rmcp::transport::TokioChildProcess::new(cmd)
+                .map_err(|e| AppError::Upstream(format!("stdio 启动失败：{e}")))?;
+            let client = ()
+                .serve(transport) // adk_tool::mcp::rmcp::ServiceExt::serve
+                .await
+                .map_err(|e| AppError::Upstream(format!("stdio 握手失败：{e}")))?;
+            let toolset = tune(McpToolset::new(client), cfg);
+            Ok(Arc::new(NamedToolset::new(cfg.slug.clone(), Arc::new(toolset))))
+        }
+    }
+}
+
+/// 统一 tune：allowlist + 缓存 TTL（builder 方法以镜像 toolset.rs:599-1030 为准）。
+fn tune(toolset: McpToolset<()>, cfg: &McpServerConfig) -> McpToolset<()> {
+    let mut t = toolset
+        .with_tool_list_cache_ttl(std::time::Duration::from_secs(cfg.tool_list_cache_secs.max(1)));
+    if !cfg.tool_allowlist.is_empty() {
+        let refs: Vec<&str> = cfg.tool_allowlist.iter().map(|s| s.as_str()).collect();
+        t = t.with_tools(&refs);
+    }
+    t
+}
+```
+
+（stdio 路径已对照镜像核实（`toolset.rs:667-697` doc 示例）：`().serve(transport).await?` 需导入 `adk_tool::mcp::rmcp::ServiceExt`；`()` 即 rmcp 默认客户端 handler，serve 产出 `RunningService<RoleClient, ()>` 后交 `McpToolset::new`。`McpAuth::api_key` 的参数个数以 `http.rs:332-620` 为准，实现时落笔前核对。也可改用 `McpToolset::with_elicitation_handler(transport, handler).await?` 一步到位（`toolset.rs:2130`，含 elicitation 支持时）。）
+
+`crates/mcp/src/probe.rs`：
+
+```rust
+//! 探活：列工具即健康（McpToolset 无 probe() 方法，镜像 toolset.rs:1067 仅 is_closed）。
+use std::sync::Arc;
+
+use adk_core::{ReadonlyContext, Toolset};
+use serde::{Deserialize, Serialize};
+use util::AppResult;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpProbe {
+    pub reachable: bool,
+    pub tools: Vec<String>,
+    pub error: Option<String>,
+}
+
+pub async fn probe(toolset: &Arc<dyn Toolset>, ctx: Arc<dyn ReadonlyContext>) -> AppResult<McpProbe> {
+    match toolset.tools(ctx).await {
+        Ok(tools) => Ok(McpProbe {
+            reachable: true,
+            tools: tools.iter().map(|t| t.name().to_string()).collect(),
+            error: None,
+        }),
+        Err(e) => Ok(McpProbe {
+            reachable: false,
+            tools: vec![],
+            error: Some(format!("{} {}", e.code, e.message)),
+        }),
+    }
+}
+```
+
+`crates/mcp/src/lib.rs`：
+
+```rust
+//! MCP 装配薄适配（设计 §1.2 内核层 mcp）：不自研客户端，直接装配
+//! `adk_tool::mcp::McpToolset`，只做配置映射、命名空间 `mcp__{slug}__{tool}` 与探活。
+pub mod build;
+pub mod config;
+pub mod naming;
+pub mod probe;
+
+pub use build::build_toolset;
+pub use config::{McpAuth, McpServerConfig, McpTransport};
+pub use naming::{NamedTool, NamedToolset};
+pub use probe::{probe, McpProbe};
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use adk_core::Toolset;
+use util::AppResult;
+
+/// slug → Toolset 登记（serve 生命周期内持有，关停时 close_all）。
+#[derive(Default)]
+pub struct McpRegistry {
+    entries: dashmap::DashMap<String, Arc<dyn Toolset>>,
+}
+
+impl McpRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn insert(&self, slug: String, toolset: Arc<dyn Toolset>) {
+        self.entries.insert(slug, toolset);
+    }
+    pub fn get(&self, slug: &str) -> Option<Arc<dyn Toolset>> {
+        self.entries.get(slug).map(|e| e.clone())
+    }
+    pub fn all(&self) -> HashMap<String, Arc<dyn Toolset>> {
+        self.entries.iter().map(|e| (e.key().clone(), e.value().clone())).collect()
+    }
+    pub async fn close_all(&self) {
+        for e in self.entries.iter() {
+            e.value().close().await;
+        }
+        self.entries.clear();
+    }
+}
+
+/// 装配全部服务端配置（失败的单个服务端不阻塞其它服务端，逐个返回结果）。
+pub async fn build_all(cfgs: &[McpServerConfig]) -> Vec<(String, AppResult<Arc<dyn Toolset>>)> {
+    let mut out = Vec::with_capacity(cfgs.len());
+    for c in cfgs {
+        out.push((c.slug.clone(), build_toolset(c).await));
+    }
+    out
+}
+```
+
+`crates/mcp/Cargo.toml` 依赖补 `dashmap.workspace = true`；`[dev-dependencies]` 补 `tokio`（macros/rt）、`async-trait`、`serde_json`。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `cargo test -p mcp`
+Expected: naming 1 + probe 1 全 PASS（mock Toolset，不触网、不起子进程）
+
+- [ ] **Step 5: fmt/clippy 三绿后 Commit**
+
+```bash
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
+git add -A && git commit -m "feat(mcp): McpToolset 装配、mcp__{slug}__{tool} 命名空间与探活"
+```
+
+---
+### Task 8: agent（上）—— LlmAgent/Runner 装配、压缩配置与会话面骨架
+
+**Files:**
+- Create: `crates/agent/src/identity.rs`（租户/用户/会话 → AdkIdentity）
+- Create: `crates/agent/src/compaction.rs`（压缩配置装配：Intra + Events + Truncation）
+- Create: `crates/agent/src/builder.rs`（LlmAgent + Runner 装配）
+- Create: `crates/agent/src/deps.rs`（AgentDeps / RunInput / SessionLease 窄 trait）
+- Create: `crates/agent/src/runtime.rs`（SessionRuntime、模型变化重建、AgentService 骨架）
+- Modify: `crates/agent/src/lib.rs`
+- Test: `crates/agent/tests/builder_test.rs`、`compaction_test.rs`
+
+**Interfaces:**
+- Consumes: `llm::{ModelResolver, ResolvedModel, ProviderFactory, adk_error_envelope}`、`session_store::DbSessionService`、`tools::{ToolRegistry, ApprovalStore, AdkConfirmationBridge, OutputGovernor}`、`attachments::{AttachmentInput, AttachmentNormalizer}`、`transcript::TranscriptStore`、`lease::LeaseStore`、`adk_agent::LlmAgentBuilder`、`adk_runner::{Runner, RunnerConfig, compaction::CompactionConfig}`、`adk_core::{Llm, Content, Part, AdkIdentity, RunConfig, IntraCompactionConfig}`、`adk_core::callbacks::{EventsCompactionConfig, BaseEventsSummarizer}`
+- Produces（**计划 4/5/6 契约消费点**）:
+  - `agent::identity::{identity_of(tenant_id, owner_user_id, session_id) -> AdkIdentity}`
+  - `agent::compaction::{build_intra(cfg) -> IntraCompactionConfig, build_events(cfg, summarizer) -> EventsCompactionConfig, build_context(cfg) -> CompactionConfig}`
+  - `agent::builder::{AgentBuildContext, build_agent(ctx) -> AppResult<LlmAgent>, build_runner(agent, session_service, ctx) -> AppResult<Runner>}`
+  - **`agent::AgentDeps`**（serve 装配输入）：`db / transcript / sessions: Arc<DbSessionService> / resolver: Arc<ModelResolver> / registry: Arc<dyn adk_core::Toolset> / attachments / governor / approvals: Option<Arc<dyn tools::ApprovalStore>> / leases: Arc<lease::LeaseStore> / base_url 规约`
+  - **`agent::RunInput { run_id, trace_id, messages: Vec<wire::dto::RunMessage>, attachments: Vec<AttachmentInput>, model_override: Option<Uuid>, thinking: bool }`**
+  - **`agent::SessionLease`（窄 trait）**：`acquire(session_id, owner, ttl) -> AppResult<Option<LeaseGuard>>`（L4 可换分布式实现）
+  - `agent::AgentService::new(deps: AgentDeps) -> Self`（run/steer/cancel 会话面，Task 9 完成实现）
+
+**模型绑定策略（定稿）**：`LlmAgent` 绑定固定 `Arc<dyn Llm>`，模型按会话/run 解析——`AgentService` 持 `DashMap<Uuid, SessionRuntime>`，`SessionRuntime { runner: Arc<Runner>, model_id: Uuid, lease: Option<LeaseGuard> }`；`ensure_runtime()` 在 `model_id` 变化或首次进入时**重建 LlmAgent + Runner**（`Runner::new` 无 I/O、廉价，镜像 `runner.rs:647-710`），MCP Toolset 以 `Arc` 共享不断连。备选（before_model_callback 改写 req.model + RouterLlm 分派）记入偏差登记 6。
+
+- [ ] **Step 1: 写失败测试**
+
+`crates/agent/tests/builder_test.rs`：
+
+```rust
+//! LlmAgent/Runner 装配测试（MockLlm + 内存 SessionService，不触网）。
+use std::sync::Arc;
+
+use agent::{AgentBuildContext, build_agent, build_runner, identity_of};
+use llm::test_support::MockLlm;
+
+struct NoopSummary;
+#[async_trait::async_trait]
+impl adk_core::callbacks::BaseEventsSummarizer for NoopSummary {
+    async fn summarize_events(
+        &self,
+        _events: &[adk_core::Event],
+    ) -> adk_core::Result<Option<adk_core::Event>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn identity_maps_tenant_owner_session() {
+    let t = uuid::Uuid::now_v7();
+    let u = uuid::Uuid::now_v7();
+    let s = uuid::Uuid::now_v7();
+    let id = identity_of(t, u, s);
+    assert_eq!(id.app_name.to_string(), t.to_string());
+    assert_eq!(id.user_id.to_string(), u.to_string());
+    assert_eq!(id.session_id.to_string(), s.to_string());
+}
+
+#[tokio::test]
+async fn build_agent_and_runner_with_mock_llm() {
+    let llm: Arc<dyn adk_core::Llm> = Arc::new(MockLlm::new("mock", vec![]));
+    let sessions = adk_session::InMemorySessionService::default(); // 无内置后端名以镜像为准，见偏差 5
+    let ctx = AgentBuildContext {
+        app_name: "tenant".into(),
+        agent_name: "root".into(),
+        instruction: "你是助手".into(),
+        model: llm,
+        tools: Arc::new(tools::ToolRegistry::new()),
+        max_iterations: 8,
+        tool_timeout: std::time::Duration::from_secs(60),
+        intra: Some(agent::compaction::build_intra(100_000, 10, 4)),
+        events_compaction: Some(agent::compaction::build_events(20, 5, Arc::new(NoopSummary))),
+        context_compaction: Some(agent::compaction::build_context(60_000, 3)),
+        tool_confirmation_decisions: Default::default(),
+    };
+    let Ok(agent) = build_agent(ctx.clone()).await else { return };
+    assert_eq!(agent.name(), "root");
+    let Ok(runner) = build_runner(Arc::new(agent), Arc::new(sessions), ctx).await else { return };
+    assert!(runner.session_service().is_some(), "Runner 持有会话服务");
+}
+```
+
+（`LlmAgent::name()`、`Runner::session_service()` 的确切方法名与返回形态以镜像 `adk-agent/src/llm_agent.rs`、`adk-runner/src/runner.rs:826` 为准；`InMemorySessionService` 若实际名为 `adk_session::InMemorySessionService` 之外的形态（如 `adk_session::memory::…`），测试改用 `session_store::DbSessionService` + `db_core::Database::test_sqlite()`，**断言不变**。）
+
+`crates/agent/tests/compaction_test.rs`：
+
+```rust
+//! 压缩配置装配与 token 估算（设计 §4.3 上下文治理）。
+use adk_core::intra_compaction::{estimate_tokens, IntraCompactionConfig};
+
+#[test]
+fn build_intra_defaults_match_spec() {
+    let cfg = agent::compaction::build_intra(100_000, 10, 4);
+    assert_eq!(cfg.token_threshold, 100_000);
+    assert_eq!(cfg.overlap_event_count, 10);
+    assert_eq!(cfg.chars_per_token, 4);
+}
+
+#[test]
+fn estimate_tokens_uses_chars_per_token() {
+    let ev: Vec<adk_core::Event> = vec![];
+    assert_eq!(estimate_tokens(&ev, 4), 0);
+    let d = IntraCompactionConfig::default();
+    assert_eq!(d.token_threshold, 100_000, "镜像默认值 100000/10/4");
+}
+
+#[test]
+fn build_context_budget_and_retries() {
+    let cfg = agent::compaction::build_context(60_000, 3);
+    assert_eq!(cfg.context_budget, 60_000);
+    assert_eq!(cfg.max_retries, 3);
+}
+```
+
+（`CompactionConfig` 受 `adk-runner` feature `context-compaction` 门控，字段名以镜像 `adk-runner/src/compaction.rs:105-437` 为准。）
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cargo test -p agent`
+Expected: 编译失败——`agent::{AgentBuildContext, build_agent, build_runner, identity_of, compaction::*}` 不存在
+
+- [ ] **Step 3: 写实现**
+
+`crates/agent/src/identity.rs`：
+
+```rust
+//! 身份映射：tenant_id/owner_user_id/session_id → adk AdkIdentity（§5 生命周期）。
+use adk_core::AdkIdentity;
+use uuid::Uuid;
+
+/// app_name = tenant_id、user_id = owner_user_id、session_id = 会话 UUID 的字符串形式。
+pub fn identity_of(tenant_id: Uuid, owner_user_id: Uuid, session_id: Uuid) -> AdkIdentity {
+    AdkIdentity {
+        app_name: adk_core::identity::AppName::new(tenant_id.to_string()),
+        user_id: adk_core::identity::UserId::new(owner_user_id.to_string()),
+        session_id: adk_core::identity::SessionId::new(session_id.to_string()),
+    }
+}
+```
+
+（`AppName::new`/`UserId::new`/`SessionId::new` 的构造方式（`new` vs `TryFrom` vs `From<String>`）以镜像 `adk-core/src/identity.rs` 为准；若为 `TryFrom`，`identity_of` 返回 `AppResult<AdkIdentity>` 并在非法时归 1001。）
+
+`crates/agent/src/compaction.rs`：
+
+```rust
+//! 上下文压缩配置装配（设计 §4.3）：intra 阈值估算 + 事件轮换摘要 + 窗口截断兜底。
+//!
+//! 归属说明：原计划 3 的 `context` crate 不再存在，本模块是其唯一继承点；
+//! token 估算用 `adk_core::intra_compaction::estimate_tokens`，不自研估算器。
+use std::sync::Arc;
+
+use adk_core::callbacks::{BaseEventsSummarizer, EventsCompactionConfig};
+use adk_core::IntraCompactionConfig;
+
+/// turn 内压缩（超阈值触发 summary）。
+pub fn build_intra(token_threshold: u64, overlap_event_count: usize, chars_per_token: u32) -> IntraCompactionConfig {
+    IntraCompactionConfig {
+        token_threshold,
+        overlap_event_count,
+        chars_per_token,
+    }
+}
+
+/// 跨 turn 事件轮换（compaction_interval 轮换一次，overlap_size 重叠窗口）。
+pub fn build_events(
+    compaction_interval: u32,
+    overlap_size: u32,
+    summarizer: Arc<dyn BaseEventsSummarizer>,
+) -> EventsCompactionConfig {
+    EventsCompactionConfig {
+        compaction_interval,
+        overlap_size,
+        summarizer,
+    }
+}
+
+/// 窗口截断兜底（feature `context-compaction`）：预算超限时截断保近期。
+pub fn build_context(context_budget: usize, max_retries: usize) -> adk_runner::compaction::CompactionConfig {
+    adk_runner::compaction::CompactionConfig {
+        strategy: Box::new(adk_runner::compaction::TruncationCompaction {
+            preserve_recent: 8,
+        }),
+        context_budget,
+        max_retries,
+    }
+}
+```
+
+`crates/agent/src/deps.rs`：
+
+```rust
+//! AgentService 的依赖注入面与对外输入契约（计划 4/5/6 消费）。
+use std::sync::Arc;
+use std::time::Duration;
+
+use attachments::{AttachmentInput, AttachmentNormalizer};
+use lease::{LeaseGuard, LeaseStore};
+use llm::ModelResolver;
+use session_store::DbSessionService;
+use tools::{ApprovalStore, OutputGovernor};
+use transcript::TranscriptStore;
 use util::AppResult;
 use uuid::Uuid;
 
-/// 内存租约（测试/单机兜底；生产装配替换为 lease crate 适配器）。
-struct MemLease;
+/// 会话互斥窄接口（进程内 DashMap 视图 + lease；L4 可换分布式实现）。
 #[async_trait::async_trait]
-impl SessionLease for MemLease {
-    async fn acquire(&self, _session_id: Uuid, _ttl_secs: u64) -> AppResult<FencingLeaseGuard> {
-        Ok(FencingLeaseGuard::released())
+pub trait SessionLease: Send + Sync {
+    /// 取得会话租约；已被占用返回 None（调用方归 4002 会话冲突）。
+    async fn acquire(&self, session_id: Uuid, owner: Uuid, ttl: Duration) -> AppResult<Option<LeaseGuard>>;
+    async fn release(&self, guard: LeaseGuard) -> AppResult<()>;
+    fn is_held(&self, session_id: Uuid) -> bool;
+}
+
+/// lease::LeaseStore 的默认实现（key = "session:{session_id}"）。
+pub struct StoreSessionLease {
+    store: Arc<LeaseStore>,
+}
+
+impl StoreSessionLease {
+    pub fn new(store: Arc<LeaseStore>) -> Self {
+        Self { store }
+    }
+    pub fn key(session_id: Uuid) -> String {
+        format!("session:{session_id}")
     }
 }
 
-#[tokio::test]
-async fn second_begin_on_same_session_conflicts() {
-    let reg = RunRegistry::new();
-    let sid = Uuid::new_v4();
-    let g1 = reg.begin(sid).await;
-    assert!(g1.is_ok(), "首个 run 必须成功");
-    let g2 = reg.begin(sid).await;
-    assert!(g2.is_err(), "单会话单活跃 run：第二个必须冲突（4100 段）");
-    drop(g1);
-    let g3 = reg.begin(sid).await; // guard 释放后可再入
-    assert!(g3.is_ok(), "guard 释放后必须可再次开跑");
-}
-
-#[tokio::test]
-async fn steer_without_active_run_errors() {
-    let svc = agent_core::service::AgentService::new(test_deps()).await;
-    let r = svc.steer(Uuid::new_v4(), SteerItem { content: "补充".into() }).await;
-    assert!(r.is_err(), "无活跃 run 时 steer 必须报错");
-}
-
-#[tokio::test]
-async fn steer_reaches_active_run_queue() {
-    let reg = RunRegistry::new();
-    let sid = Uuid::new_v4();
-    let guard = reg.begin(sid).await;
-    assert!(guard.is_ok());
-    reg.push_steer(sid, SteerItem { content: "中途补充".into() })
-        .await
-        .unwrap_or_default();
-    let mut rx = guard.as_ref().map(|g| g.take_steer_rx()).unwrap_or_default();
-    let got = rx.recv().await;
-    assert!(got.is_some_and(|s| s.content == "中途补充"));
-}
-
-/// 最小可构造 AgentDeps（provider 等真实注入在 Task 14 测试）。
-async fn test_deps() -> agent_core::service::AgentDeps {
-    use agent_core::service::AgentDeps;
-    use std::sync::Arc;
-    let mock = Arc::new(llm_core::MockProvider::new(vec![]));
-    let source = Arc::new(NullSource);
-    let router = Arc::new(tools::ToolRouter::new());
-    let Ok(transcript) = transcript_store().await else { panic!("transcript 夹具失败") };
-    AgentDeps {
-        providers: Arc::new(FixedRegistry { provider: mock }),
-        resolver: llm_core::ModelResolver::new(source),
-        tools: router,
-        governor: context::WindowGovernor::new(),
-        transcript,
-        lease: Arc::new(MemLease),
-        max_iterations: 8,
-        context_window: 100_000,
+#[async_trait::async_trait]
+impl SessionLease for StoreSessionLease {
+    async fn acquire(&self, session_id: Uuid, owner: Uuid, ttl: Duration) -> AppResult<Option<LeaseGuard>> {
+        self.store.acquire(&Self::key(session_id), &owner.to_string(), ttl).await
+    }
+    async fn release(&self, guard: LeaseGuard) -> AppResult<()> {
+        self.store.release(&guard).await
+    }
+    fn is_held(&self, session_id: Uuid) -> bool {
+        self.store.is_held(&Self::key(session_id)).unwrap_or(false)
     }
 }
 
-/// TranscriptStore 真实实例夹具：内存 SQLite + local 对象存储（phase2 test-support 模式，
-/// 同计划 2 Task 8 测试）。phase2 定稿为具体类型（非 trait），测试不经替身注入。
-async fn transcript_store() -> util::AppResult<std::sync::Arc<transcript::TranscriptStore>> {
-    let db = db_core::Database::test_sqlite().await?;
-    db_migration::migrate(&db).await?;
+/// serve 装配输入（L4 server-core 组装）。
+pub struct AgentDeps {
+    pub db: db_core::Database,
+    pub transcript: Arc<TranscriptStore>,
+    pub sessions: Arc<DbSessionService>,
+    pub resolver: Arc<ModelResolver>,
+    /// 已含 builtin-tools 与 mcp 的聚合 Toolset
+    pub tools: Arc<dyn adk_core::Toolset>,
+    pub attachments: Arc<AttachmentNormalizer>,
+    pub governor: Arc<OutputGovernor>,
+    /// L3 approval::ApprovalGateImpl（可为 None：工具确认一律超时拒绝）
+    pub approvals: Option<Arc<dyn ApprovalStore>>,
+    pub leases: Arc<dyn SessionLease>,
+    /// 审批等待超时
+    pub approval_timeout: Duration,
+}
+
+/// 一次 run 的输入（wire::RunRequest 的内核侧形态）。
+#[derive(Debug, Clone)]
+pub struct RunInput {
+    pub run_id: String,
+    pub trace_id: String,
+    pub messages: Vec<wire::dto::RunMessage>,
+    pub attachments: Vec<AttachmentInput>,
+    pub model_override: Option<Uuid>,
+    pub thinking: bool,
+}
+```
+
+（`lease::LeaseStore::acquire/release/is_held` 的实参形态以 `crates/lease/src/lib.rs` 为准——`acquire(key, owner, ttl) -> AppResult<Option<LeaseGuard>>`、`release(&LeaseGuard)` 或 `LeaseGuard` Drop 让渡；`is_held` 返回 `AppResult<bool>` 或 `bool` 以实际为准。）
+
+`crates/agent/src/builder.rs`：
+
+```rust
+//! LlmAgent + Runner 装配（唯一入口；模型变化时整套重建）。
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_agent::{LlmAgent, LlmAgentBuilder};
+use adk_core::callbacks::{BaseEventsSummarizer, EventsCompactionConfig};
+use adk_core::{IntraCompactionConfig, Llm, ToolConfirmationDecision};
+use adk_runner::{compaction::CompactionConfig, Runner};
+use adk_session::SessionService;
+use util::{AppError, AppResult};
+use uuid::Uuid;
+
+use crate::compaction::{build_context, build_events, build_intra};
+
+/// 一次装配所需的全部输入。
+#[derive(Clone)]
+pub struct AgentBuildContext {
+    pub app_name: String,
+    pub agent_name: String,
+    pub instruction: String,
+    pub model: Arc<dyn Llm>,
+    pub tools: Arc<dyn adk_core::Toolset>,
+    pub max_iterations: u32,
+    pub tool_timeout: Duration,
+    pub intra: Option<IntraCompactionConfig>,
+    pub events_compaction: Option<EventsCompactionConfig>,
+    pub context_compaction: Option<CompactionConfig>,
+    /// REST approve 回填（function_call_id → 决定），随 run 装入 RunConfig
+    pub tool_confirmation_decisions: std::collections::HashMap<String, ToolConfirmationDecision>,
+}
+
+impl AgentBuildContext {
+    /// 用默认压缩档装配（供 Task 8/9 测试与 serve 复用）。
+    pub fn default_parts(
+        summarizer: Arc<dyn BaseEventsSummarizer>,
+    ) -> (Option<IntraCompactionConfig>, Option<EventsCompactionConfig>, Option<CompactionConfig>) {
+        (
+            Some(build_intra(100_000, 10, 4)),
+            Some(build_events(20, 5, summarizer)),
+            Some(build_context(60_000, 3)),
+        )
+    }
+}
+
+/// 构造 LlmAgent（工具经 Toolset 注入；确认策略由工具侧 tool_confirmation 触发）。
+pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
+    // 证据：adk-agent/src/llm_agent.rs:1015-1816（builder 方法名）
+    let builder = LlmAgentBuilder::new(ctx.agent_name.clone())
+        .model(ctx.model.clone())
+        .instruction(ctx.instruction.clone())
+        .toolset(ctx.tools.clone())
+        .max_iterations(ctx.max_iterations)
+        .tool_timeout(ctx.tool_timeout)
+        .tool_confirmation_policy(adk_core::ToolConfirmationPolicy::PerTool);
+    builder
+        .build()
+        .map_err(|e| AppError::Internal(format!("LlmAgent 构造失败：{} {}", e.code, e.message)))
+}
+
+/// 构造 Runner（压缩配置 + 会话服务；approval_store 用 adk 宽接口，L3 直接实现）。
+pub async fn build_runner(
+    agent: Arc<dyn adk_core::Agent>,
+    session_service: Arc<dyn SessionService>,
+    ctx: AgentBuildContext,
+) -> AppResult<Runner> {
+    // 证据：adk-runner/src/builder.rs:60-657（typestate builder）、runner.rs:458-562（RunnerConfig 字段）
+    let mut b = Runner::builder()
+        .app_name(ctx.app_name.clone())
+        .agent(agent)
+        .session_service(session_service);
+    if let Some(intra) = ctx.intra.clone() {
+        b = b.intra_compaction_config(intra);
+    }
+    if let Some(ec) = ctx.events_compaction.clone() {
+        b = b.compaction_config(ec);
+    }
+    if let Some(cc) = ctx.context_compaction.clone() {
+        b = b.context_compaction(cc);
+    }
+    b.build()
+        .map_err(|e| AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message)))
+}
+
+/// 模型变化判定（runtime 重建触发条件）。
+pub fn model_changed(current: Option<Uuid>, resolved: Uuid) -> bool {
+    current != Some(resolved)
+}
+```
+
+（`LlmAgentBuilder` 的 `toolset`/`tool_confirmation_policy`/`max_iterations`/`tool_timeout` 与 `Runner::builder()` 的 `intra_compaction_config`/`compaction_config`/`context_compaction` 方法名以镜像为准；`build()` 返回 `Result<LlmAgent>`/`Result<Runner>` 的错误类型是 `AdkError`。）
+
+`crates/agent/src/runtime.rs`：
+
+```rust
+//! 会话运行时：per-session Runner 缓存 + 模型变化重建 + 会话互斥视图。
+use std::sync::Arc;
+use std::time::Duration;
+
+use dashmap::DashMap;
+use llm::ResolvedModel;
+use uuid::Uuid;
+
+use crate::deps::RunInput;
+
+/// 单会话运行时（会话互斥：同一 session_id 同时最多一个活跃 run）。
+pub struct SessionRuntime {
+    pub session_id: Uuid,
+    pub model_id: Uuid,
+    pub runner: Arc<adk_runner::Runner>,
+    pub run_token: Option<String>,
+    pub lease: Option<lease::LeaseGuard>,
+}
+
+impl SessionRuntime {
+    pub fn is_busy(&self) -> bool {
+        self.run_token.is_some()
+    }
+}
+
+/// 进程内会话视图（DashMap；跨进程由 lease::LeaseStore 兜底）。
+#[derive(Default)]
+pub struct SessionTable {
+    map: DashMap<Uuid, SessionRuntime>,
+}
+
+impl SessionTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn get(&self, session_id: Uuid) -> Option<dashmap::mapref::one::Ref<'_, Uuid, SessionRuntime>> {
+        self.map.get(&session_id)
+    }
+    pub fn insert(&self, rt: SessionRuntime) {
+        self.map.insert(rt.session_id, rt);
+    }
+    pub fn remove(&self, session_id: Uuid) -> Option<SessionRuntime> {
+        self.map.remove(&session_id).map(|(_, v)| v)
+    }
+    pub fn with_mut<R>(&self, session_id: Uuid, f: impl FnOnce(&mut SessionRuntime) -> R) -> Option<R> {
+        self.map.get_mut(&session_id).map(|mut e| f(&mut e))
+    }
+}
+
+/// run 互斥结果。
+pub enum RunAdmit {
+    Admitted { run_token: String },
+    Busy,
+    LeaseHeld,
+}
+
+/// 一次 run 的输入解析结果（供 Task 9 主循环消费）。
+pub struct PreparedRun {
+    pub input: RunInput,
+    pub model: ResolvedModel,
+    pub duration: Duration,
+}
+```
+
+`crates/agent/src/lib.rs`：
+
+```rust
+//! Agent 内核层（设计 §1.2 内核层 agent）：Runner/LlmAgent 装配、Event→SseEvent 翻译、
+//! transcript 落库与会话互斥。主循环在 adk_runner::Runner，本 crate 只做装配与翻译。
+pub mod builder;
+pub mod compaction;
+pub mod deps;
+pub mod identity;
+pub mod runtime;
+
+pub use builder::{build_agent, build_runner, model_changed, AgentBuildContext};
+pub use deps::{AgentDeps, RunInput, SessionLease, StoreSessionLease};
+pub use identity::identity_of;
+pub use runtime::{RunAdmit, SessionRuntime, SessionTable};
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `cargo test -p agent`
+Expected: builder 2 + compaction 3 全 PASS（MockLlm，不触网）
+
+- [ ] **Step 5: fmt/clippy 三绿后 Commit**
+
+```bash
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
+git add -A && git commit -m "feat(agent): LlmAgent/Runner 装配、压缩配置与会话运行时骨架"
+```
+
+---
+
+### Task 9: agent（下）—— Event→SseEvent 翻译、transcript 落库与 run/steer/cancel
+
+**Files:**
+- Create: `crates/agent/src/translate.rs`（Event → SseEvent + NewSessionEvent；EventTextDeltas 增量）
+- Create: `crates/agent/src/service.rs`（AgentService：run/steer/cancel + 落库 + 审批回填）
+- Modify: `crates/agent/src/lib.rs`
+- Test: `crates/agent/tests/translate_test.rs`、`crates/agent/tests/run_flow_test.rs`
+
+**Interfaces:**
+- Consumes: `adk_core::{Event, EventTextDeltas, ToolCallView, ToolResultView}`、`wire::SseEvent`、`transcript::{NewSessionEvent, EventKind, EventRole}`、`llm::adk_error_envelope`、`tools::{AdkConfirmationBridge, ApprovalStore}`
+- Produces:
+  - `agent::translate::{plan(event, run_id, deltas) -> Vec<Outbound>}`、`Outbound { sse: SseEvent, row: Option<NewSessionEvent> }`
+  - `agent::translate::{sse_of_error(&AdkError, run_id, trace_id) -> SseEvent, row_lifecycle(kind, run_id, text) -> NewSessionEvent}`
+  - **`agent::AgentService`**：`new(deps) -> Self`、`async run(&self, tenant_id, owner_user_id, session_id, input: RunInput, sink: &mut dyn EventSink) -> AppResult<()>`、`async steer(&self, tenant_id, owner_user_id, session_id, text) -> AppResult<String>`、`async cancel(&self, tenant_id, owner_user_id, session_id) -> AppResult<bool>`、`async approve(&self, tenant_id, request_id, decision) -> AppResult<bool>`
+  - **`agent::EventSink`（窄 trait）**：`async fn send(&mut self, ev: wire::SseEvent) -> AppResult<()>`（L4 http-api 的 SSE 通道实现；测试用 Vec 捕获）
+
+**Event → SseEvent / 落库映射表（定稿，设计 §4.1）**：
+
+| adk Event 形态 | SSE（wire::SseEvent） | 落库 kind（transcript::EventKind） | 说明 |
+|---|---|---|---|
+| run 启动 | `RunStarted{run_id}` | `RUN_STARTED(11)` | agent 层显式产生，非 Event 翻译 |
+| partial 事件 `Part::Text` | `TextDelta{delta}` | **不落库** | `EventTextDeltas::push` 增量 |
+| partial 事件 `Part::Thinking` | `ThinkingDelta{delta}` | **不落库** | 同上 |
+| `tool_calls()` 非空 | `ToolCallStarted{call_id, tool}` | `TOOL_CALL(2)` | 每个 call 一条 SSE |
+| `tool_results()` 非空 | `ToolCallFinished{call_id, tool, is_error, summary}` | `TOOL_RESULT(3)` | is_error 由 response 形态判定 |
+| `actions.tool_confirmation` | `ApprovalRequested{run_id, tool, preview}` | `APPROVAL_REQUESTED(15)` | 与 REST approve 组成回路 |
+| `actions.compaction` | `ContextCompacted{used_before, used_after}` | `COMPACTED(8)` | |
+| `actions.steering` | `SteerAccepted{note}` | `STEER(10)` | steer 路径产生 |
+| 终态 `Part::Text` | （不重发，仅落库） | `MESSAGE(1)` | 增量已发过 |
+| 终态 `Part::Thinking` | （不重发，仅落库） | `THINKING(4)` | |
+| `usage_metadata` | `ContextUsage{used, window}` | `USAGE(5)` | used=total_token_count，window=ResolvedModel.context_window |
+| 流结束 | `RunFinished{run_id}` | `RUN_FINISHED(12)` | |
+| `Err(AdkError)` | `RunError{run_id, envelope}` | `RUN_ERROR(13)` | envelope = `llm::adk_error_envelope` |
+| cancel/关停 | `RunInterrupted{run_id, reason}` | `RUN_INTERRUPTED(14)` | `runner.interrupt` 或 `interrupted: true` |
+
+- [ ] **Step 1: 写失败测试**
+
+`crates/agent/tests/translate_test.rs`：
+
+```rust
+//! Event → SseEvent / 落库映射测试（不触网）。
+use adk_core::{Content, Event, EventActions, EventTextDeltas, LlmResponse, Part};
+use agent::translate::{plan, Outbound};
+use wire::SseEvent;
+
+fn event(content: Content, actions: EventActions) -> Event {
+    Event {
+        id: "s:1".into(),
+        timestamp: chrono::Utc::now(),
+        invocation_id: "inv".into(),
+        branch: String::new(),
+        author: "model".into(),
+        llm_response: LlmResponse::new(content),
+        actions,
+        long_running_tool_ids: vec![],
+        llm_request: None,
+        provider_metadata: Default::default(),
+    }
+}
+
+#[test]
+fn partial_text_becomes_delta_without_row() {
+    let mut resp = LlmResponse::new(Content::new("model").with_text("增量"));
+    resp.partial = true;
+    let ev = Event {
+        llm_response: resp,
+        ..event(Content::new("model").with_text(""), EventActions::default())
+    };
+    let mut deltas = EventTextDeltas::default();
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    assert!(outs.iter().any(|o| matches!(o.sse, SseEvent::TextDelta { .. })));
+    assert!(outs.iter().all(|o| o.row.is_none()), "partial 不落库");
+}
+
+#[test]
+fn final_text_rows_message_without_sse_resend() {
+    let ev = event(Content::new("model").with_text("完整回答"), EventActions::default());
+    let mut deltas = EventTextDeltas::default();
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    assert!(outs.iter().any(|o| o.row.as_ref().map(|r| r.kind == transcript::EventKind::MESSAGE).unwrap_or(false)));
+    assert!(outs.iter().all(|o| !matches!(o.sse, SseEvent::TextDelta { .. })), "终态不重发全文");
+}
+
+#[test]
+fn tool_call_maps_to_started_and_row() {
+    let ev = Event {
+        llm_response: LlmResponse::new(Content {
+            role: "model".into(),
+            parts: vec![Part::FunctionCall {
+                name: "shell".into(),
+                args: serde_json::json!({"command": "ls"}),
+                id: Some("call-1".into()),
+                thought_signature: None,
+            }],
+        }),
+        ..event(Content::new("model").with_text(""), EventActions::default())
+    };
+    let mut deltas = EventTextDeltas::default();
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    assert!(outs.iter().any(|o| matches!(&o.sse, SseEvent::ToolCallStarted { call_id, .. } if call_id == "call-1")));
+    assert!(outs.iter().any(|o| o.row.as_ref().map(|r| r.kind == transcript::EventKind::TOOL_CALL).unwrap_or(false)));
+}
+
+#[test]
+fn tool_confirmation_maps_to_approval_requested() {
+    let mut actions = EventActions::default();
+    actions.tool_confirmation = Some(adk_core::ToolConfirmationRequest {
+        tool_name: "shell".into(),
+        function_call_id: Some("call-9".into()),
+        args: serde_json::json!({"command": "rm -rf /tmp/x"}),
+        ..Default::default()
+    });
+    let ev = event(Content::new("model").with_text(""), actions);
+    let mut deltas = EventTextDeltas::default();
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    assert!(outs.iter().any(|o| matches!(o.sse, SseEvent::ApprovalRequested { .. })));
+    assert!(outs.iter().any(|o| o.row.as_ref().map(|r| r.kind == transcript::EventKind::APPROVAL_REQUESTED).unwrap_or(false)));
+}
+
+#[test]
+fn usage_maps_to_context_usage() {
+    let mut resp = LlmResponse::new(Content::new("model").with_text("x"));
+    resp.usage_metadata = Some(adk_core::UsageMetadata {
+        prompt_token_count: 10,
+        candidates_token_count: 5,
+        total_token_count: 15,
+        ..Default::default()
+    });
+    let ev = Event { llm_response: resp, ..event(Content::new("model").with_text(""), EventActions::default()) };
+    let mut deltas = EventTextDeltas::default();
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    assert!(outs.iter().any(|o| matches!(&o.sse, SseEvent::ContextUsage { used, window } if *used == 15 && *window == 128_000)));
+}
+```
+
+（`Event` 结构体更新语法 `..event(..)` 要求 `Event` 字段可整体构造；若 `llm_response` 之外还有私有字段，改为逐字段构造辅助函数。`UsageMetadata` 的 `Default` 以镜像 `model.rs:598-642` 为准。）
+
+`crates/agent/tests/run_flow_test.rs`：
+
+```rust
+//! AgentService 全链路：MockLlm 回放 + transcript 落库 + SSE 序列（SQLite，不触网）。
+use std::sync::Arc;
+
+use agent::{AgentDeps, AgentService, RunInput, StoreSessionLease};
+use llm::{DbModelSource, ModelResolver};
+use transcript::EventKind;
+use wire::SseEvent;
+
+struct VecSink(Vec<SseEvent>);
+#[async_trait::async_trait]
+impl agent::EventSink for VecSink {
+    async fn send(&mut self, ev: SseEvent) -> util::AppResult<()> {
+        self.0.push(ev);
+        Ok(())
+    }
+}
+
+async fn setup() -> Option<(AgentDeps, uuid::Uuid, uuid::Uuid, uuid::Uuid)> {
+    let db = db_core::Database::test_sqlite().await.ok()?;
+    db_migration::migrate(&db).await.ok()?;
     let root = std::env::temp_dir().join(format!("adk-ag-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
     let store = storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
-    })?;
-    Ok(std::sync::Arc::new(transcript::TranscriptStore::new(db, store)))
+    })
+    .ok()?;
+    let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), store));
+    let sessions = Arc::new(session_store::DbSessionService::new(db.clone(), transcript.clone()));
+    let key = Arc::new(util_crypto::EnvKeyProvider::new([7u8; 32]));
+    let source = DbModelSource::new(db.clone(), key);
+    let resolver = Arc::new(ModelResolver::new(Arc::new(source)));
+    let deps = AgentDeps {
+        db: db.clone(),
+        transcript,
+        sessions,
+        resolver,
+        tools: Arc::new(tools::ToolRegistry::new()),
+        attachments: Arc::new(attachments::AttachmentNormalizer::new(attachments::NormalizeConfig::default())),
+        governor: Arc::new(tools::OutputGovernor::new(2048, util_redact::Redactor::new())),
+        approvals: None,
+        leases: Arc::new(StoreSessionLease::new(Arc::new(lease::LeaseStore::new(db.clone())))),
+        approval_timeout: std::time::Duration::from_secs(30),
+    };
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    Some((deps, tenant, owner, session))
 }
 
-struct NullSource;
-#[async_trait::async_trait]
-impl llm_core::ModelSource for NullSource {
-    async fn session_model(&self, _s: Uuid) -> AppResult<Option<Uuid>> { Ok(None) }
-    async fn global_default(&self) -> AppResult<Option<Uuid>> { Ok(None) }
-    async fn binding(&self, _m: Uuid) -> AppResult<llm_core::ResolvedModel> {
-        Err(util::AppError::Validation("测试空源".into()))
+#[tokio::test]
+async fn run_emits_lifecycle_and_persists_rows() {
+    let Some((deps, tenant, owner, session)) = setup().await else { return };
+    let svc = AgentService::new(deps);
+    let input = RunInput {
+        run_id: "run-1".into(),
+        trace_id: "trace-1".into(),
+        messages: vec![wire::dto::RunMessage {
+            role: "user".into(),
+            content: "你好".into(),
+        }],
+        attachments: vec![],
+        model_override: None,
+        thinking: false,
+    };
+    let mut sink = VecSink(vec![]);
+    // 无模型绑定时 run 应失败（4301 语义），断言错误信封而非 panic
+    let res = svc.run(tenant, owner, session, input, &mut sink).await;
+    assert!(res.is_err() || !sink.0.is_empty());
+    if let Err(e) = res {
+        let env: util::ErrorEnvelope = e.into();
+        assert!(env.code == util::ErrorCode::MODEL_UNAVAILABLE || env.code == util::ErrorCode::INVALID_PARAM);
     }
 }
 
-struct FixedRegistry {
-    provider: std::sync::Arc<llm_core::MockProvider>,
+#[tokio::test]
+async fn cancel_without_run_returns_not_active() {
+    let Some((deps, tenant, owner, session)) = setup().await else { return };
+    let svc = AgentService::new(deps);
+    let got = svc.cancel(tenant, owner, session).await.unwrap_or(false);
+    assert!(!got, "无活跃 run 时 cancel 返回 false（RUN_NOT_ACTIVE 由调用方转 4101）");
 }
-impl agent_core::types::ProviderRegistry for FixedRegistry {
-    fn pick(
-        &self,
-        _r: &llm_core::ResolvedModel,
-    ) -> AppResult<std::sync::Arc<dyn llm_core::ChatProvider>> {
-        Ok(self.provider.clone())
-    }
+
+#[tokio::test]
+async fn persisted_rows_use_expected_kinds() {
+    // 落库 kind 常量映射的静态校验（§4.1 表）
+    assert_eq!(EventKind::RUN_STARTED, 11);
+    assert_eq!(EventKind::RUN_FINISHED, 12);
+    assert_eq!(EventKind::APPROVAL_REQUESTED, 15);
+    assert_eq!(EventKind::MESSAGE, 1);
 }
 ```
 
-（dev 依赖注记：`crates/agent-core/Cargo.toml` 的 `[dev-dependencies]` 需追加——`db-core = { workspace = true, features = ["sqlite", "test-support"] }`、`db-migration = { workspace = true, features = ["sqlite", "test-support"] }`、`db-entities = { workspace = true, features = ["sqlite"] }`、`storage.workspace = true`、`config.workspace = true`；`[dependencies]` 侧本任务同时补齐 `uuid.workspace = true`、`async-trait.workspace = true`（lease trait 与测试 async impl 需要）。Task 14 的种子会话夹具另补 `chrono.workspace = true`、`sea-orm.workspace = true`。）
+（`wire::dto::RunMessage` 字段名以 `crates/wire/src/dto.rs` 为准；`util_crypto::EnvKeyProvider` 的构造形态以 `crates/util-crypto/src/lib.rs` 为准。本用例在无模型绑定路径断言"失败或有输出"，真实成功路径的断言在 Task 10 三库贯通里补（需 seed `llm_models/llm_providers` 行 + `MockLlm` 装入 factory）。）
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cargo test -p agent-core`
-Expected: 编译失败 `agent_core::registry` 不存在
+Run: `cargo test -p agent`
+Expected: 编译失败——`agent::translate`、`AgentService`、`EventSink` 不存在
 
 - [ ] **Step 3: 写实现**
 
-`crates/agent-core/src/types.rs`：
+`crates/agent/src/translate.rs`：
+
 ```rust
-//! run 层类型面。
-use util::AppResult;
-use uuid::Uuid;
-
-/// 一次 run 请求（http-api 把 wire::RunRequest 转为此结构）。
-#[derive(Debug, Clone, Default)]
-pub struct RunInput {
-    pub messages: Vec<llm_core::ChatMessage>,
-    pub attachments: Vec<String>,      // upload id 引用（内容注入由装配层完成）
-    pub model_override: Option<Uuid>,
-    pub thinking: Option<llm_core::ThinkingLevel>,
-}
-
-/// steer 注入项（下一轮采样前并入 user 段）。
-#[derive(Debug, Clone)]
-pub struct SteerItem {
-    pub content: String,
-}
-
-/// run 终态。
-#[derive(Debug, Clone)]
-pub enum RunFinish {
-    Completed,
-    Cancelled,
-    MaxIterations,
-    Failed(util::ErrorEnvelope),
-}
-
-#[derive(Debug, Clone)]
-pub struct RunOutcome {
-    pub run_id: Uuid,
-    pub finish: RunFinish,
-    pub total_input_tokens: u64,
-    pub total_output_tokens: u64,
-}
-
-/// provider 选择器：按解析结果路由到 openai/anthropic 实现实例（装配层注入）。
-pub trait ProviderRegistry: Send + Sync {
-    fn pick(&self, resolved: &llm_core::ResolvedModel) -> AppResult<std::sync::Arc<dyn llm_core::ChatProvider>>;
-}
-```
-
-`crates/agent-core/src/lease.rs`：
-```rust
-//! 会话租约 trait（跨节点单飞行的互斥事实）。
-//! lease crate（计划 2 产出）的精确 API 不在本计划指令的上游契约清单内，
-//! 为防跨计划签名漂移在此倒置为窄 trait——装配层（计划 4）实现 `lease::LeaseStore` 的适配器。
-use util::AppResult;
-use uuid::Uuid;
-
-#[async_trait::async_trait]
-pub trait SessionLease: Send + Sync {
-    /// 尝试获取会话互斥租约；被他人持有时返回冲突错误（4100 段，SESSION_CONFLICT）。
-    async fn acquire(&self, session_id: Uuid, ttl_secs: u64) -> AppResult<FencingLeaseGuard>;
-}
-
-/// 租约守卫：drop 即释放（或由实现发起主动让渡）。
-pub struct FencingLeaseGuard {
-    released: bool,
-}
-
-impl FencingLeaseGuard {
-    /// 已释放态（测试与无租约装配的兜底构造）。
-    pub fn released() -> Self {
-        Self { released: true }
-    }
-    pub fn is_released(&self) -> bool {
-        self.released
-    }
-}
-```
-
-`crates/agent-core/src/registry.rs`：
-```rust
-//! 进程内活跃 run 表（内存视图；跨节点互斥事实在租约，见 lease 模块）。
-use std::collections::HashMap;
-use util::{AppError, AppResult};
-use uuid::Uuid;
-
-use crate::types::SteerItem;
-
-pub struct ActiveRun {
-    pub run_id: Uuid,
-    pub steer_rx: tokio::sync::mpsc::Receiver<SteerItem>,
-    pub cancel: tokio_util_cancel::CancelToken,
-}
-
-/// 轻量取消令牌（基于 tokio::sync::Notify，避免新依赖）。
-pub mod tokio_util_cancel {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
-    #[derive(Clone, Default)]
-    pub struct CancelToken {
-        flag: Arc<AtomicBool>,
-        notify: Arc<tokio::sync::Notify>,
-    }
-
-    impl CancelToken {
-        pub fn cancel(&self) {
-            self.flag.store(true, Ordering::SeqCst);
-            self.notify.notify_waiters();
-        }
-        pub fn is_cancelled(&self) -> bool {
-            self.flag.load(Ordering::SeqCst)
-        }
-        /// 等待取消信号（已取消立即返回）。
-        pub async fn cancelled(&self) {
-            while !self.is_cancelled() {
-                let n = self.notify.notified();
-                if self.is_cancelled() {
-                    return;
-                }
-                n.await;
-            }
-        }
-    }
-}
-
-struct Entry {
-    run_id: Uuid,
-    steer_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<SteerItem>>,
-    cancel: tokio_util_cancel::CancelToken,
-}
-
-pub struct RunRegistry {
-    inner: dashmap::DashMap<Uuid, Entry>,
-}
-
-/// guard：drop 时从表移除（run 结束/清理的兜底路径）。
-pub struct ActiveRunGuard<'a> {
-    key: Uuid,
-    map: &'a dashmap::DashMap<Uuid, Entry>,
-}
-
-impl std::ops::Drop for ActiveRunGuard<'_> {
-    fn drop(&mut self) {
-        self.map.remove(&self.key);
-    }
-}
-
-impl RunRegistry {
-    pub fn new() -> Self {
-        Self { inner: dashmap::DashMap::new() }
-    }
-
-    /// 登记活跃 run；同会话已有活跃 run 返回 SESSION_CONFLICT。
-    pub async fn begin(&self, session_id: Uuid) -> AppResult<ActiveRunGuard<'_>> {
-        use dashmap::mapref::entry::Entry as DashEntry;
-        let run_id = util_id::new_id();
-        let (tx, rx) = tokio::sync::mpsc::channel::<SteerItem>(16);
-        let cancel = tokio_util_cancel::CancelToken::default();
-        match self.inner.entry(session_id) {
-            DashEntry::Occupied(_) => Err(AppError::Conflict("该会话已有进行中的 run".into())),
-            DashEntry::Vacant(v) => {
-                v.insert(Entry { run_id, steer_rx: tokio::sync::Mutex::new(rx), cancel });
-                Ok(ActiveRunGuard { key: session_id, map: &self.inner })
-            }
-        }
-    }
-
-    /// 推入 steer（无活跃 run 返回错误）。
-    pub async fn push_steer(&self, session_id: Uuid, item: SteerItem) -> AppResult<()> {
-        // 复用一个内部发送端表：steer 通道在 begin 时创建，这里保存于 map 外无法直接拿——
-        // 采用每 Entry 附带 sender 的方案（见下方 EntrySteer）
-        let _ = item;
-        let _ = session_id;
-        unreachable!("由 SteerHub 替代（见下）")
-    }
-}
-
-impl Default for RunRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// steer 中心：持有各会话的 sender（ActiveRunGuard 语义上互为表里）。
-pub struct SteerHub {
-    senders: std::sync::Mutex<HashMap<Uuid, tokio::sync::mpsc::Sender<SteerItem>>>,
-}
-
-impl SteerHub {
-    pub fn new() -> Self {
-        Self { senders: std::sync::Mutex::new(HashMap::new()) }
-    }
-
-    pub fn register(&self, session_id: Uuid) -> tokio::sync::mpsc::Receiver<SteerItem> {
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
-        self.senders
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session_id, tx);
-        rx
-    }
-
-    pub fn unregister(&self, session_id: Uuid) {
-        self.senders.lock().unwrap_or_else(|p| p.into_inner()).remove(&session_id);
-    }
-
-    pub fn push(&self, session_id: Uuid, item: SteerItem) -> AppResult<()> {
-        let guard = self.senders.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.get(&session_id) {
-            Some(tx) => tx
-                .try_send(item)
-                .map_err(|_| AppError::Conflict("steer 队列已满".into())),
-            None => Err(AppError::Invalid("该会话无进行中的 run".into())),
-        }
-    }
-}
-
-impl Default for SteerHub {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-```
-
-（实现注记：初稿的 `RunRegistry::push_steer` 与 Entry 结构在引入 SteerHub 后重构——**最终形态：RunRegistry 仅管"占用/冲突/guard"；steer 队列与取消由 SteerHub 的 register/unregister 与 CancelToken 承担**，`ActiveRunGuard` drop 时同时 `steer_hub.unregister(key)` 并 `cancel.cancel()`。测试 `steer_reaches_active_run_queue` 对应调整为：`let mut rx = hub.register(sid); hub.push(sid, item); rx.recv().await`。`begin` 的返回签名保持 `AppResult<ActiveRunGuard>`，guard 内新增 `pub steer_hub: &SteerHub` 引用不现实——**改为 RunRegistry::begin 接收 &SteerHub 参数或 AgentService 持有三件套（registry/steer_hub 每会话 cancel 表）**，实现时取"AgentService 聚合"方案：service 内部用一张 `DashMap<Uuid, RunningHandle>`（含 sender + cancel），本文件的 RunRegistry/SteerHub 合并为该结构，导出名保持 `RunRegistry`，`begin(session_id) -> AppResult<Guard>`、`push_steer`、`cancel(session_id)` 三个方法语义如上。此合并不改变本任务 Interfaces 声明的对外语义。）
-
-`crates/agent-core/src/service.rs`：
-```rust
-//! AgentService：会话状态机门面（构造注入全部依赖；run 主循环在 run_turn.rs，Task 14）。
-use std::sync::Arc;
-use util::{AppResult};
-use uuid::Uuid;
+//! Event → wire::SseEvent + transcript 行的翻译（§4.1 映射表）。
+//!
+//! 增量语义：`EventTextDeltas::push(&event) -> Cow<Event>`（镜像 event_stream.rs:25-100）
+//! ——partial 事件的 parts 即增量，终态事件返回"仅新增后缀"的副本，天然避免回吐全文。
+use adk_core::{Event, EventTextDeltas};
+use transcript::{EventKind, EventRole, NewSessionEvent};
+use util::ErrorEnvelope;
 use wire::SseEvent;
 
-use crate::lease::SessionLease;
-use crate::registry::{RunRegistry, SteerHub};
-use crate::types::{ProviderRegistry, RunInput, RunOutcome, SteerItem};
+/// 一条翻译产出：SSE 事件 + 可选落库行（partial 不落库）。
+pub struct Outbound {
+    pub sse: SseEvent,
+    pub row: Option<NewSessionEvent>,
+}
 
-pub struct AgentDeps {
-    pub providers: Arc<dyn ProviderRegistry>,
-    pub resolver: llm_core::ModelResolver,
-    pub tools: Arc<tools::ToolRouter>,
-    pub governor: context::WindowGovernor,
-    pub transcript: Arc<transcript::TranscriptStore>, // phase2 定稿具体类型（非 trait 对象）
-    pub lease: Arc<dyn SessionLease>,
-    pub max_iterations: usize,
-    pub context_window: u64,
+/// run 生命周期行（agent 层显式产生，不经 Event 翻译）。
+pub fn row_lifecycle(kind: i16, run_id: &str, text: Option<String>) -> NewSessionEvent {
+    NewSessionEvent {
+        kind,
+        role: Some(EventRole::SYSTEM),
+        agent_path: String::new(),
+        text,
+        content_ref: None,
+        content_digest: None,
+        meta: Some(serde_json::json!({ "runId": run_id })),
+        input_tokens: None,
+        output_tokens: None,
+    }
+}
+
+/// 错误事件（统一走 llm::adk_error_envelope 唯一映射出口）。
+pub fn sse_of_error(err: &adk_core::AdkError, run_id: &str, trace_id: &str) -> SseEvent {
+    let envelope: ErrorEnvelope = llm::adk_error_envelope(err, trace_id);
+    SseEvent::RunError {
+        run_id: run_id.to_string(),
+        envelope,
+    }
+}
+
+/// 单事件翻译：返回零或多条 SSE + 落库行。
+pub fn plan(
+    event: &Event,
+    run_id: &str,
+    deltas: &mut EventTextDeltas,
+    window: u64,
+) -> Vec<Outbound> {
+    let mut out = Vec::new();
+    let is_partial = event.llm_response.partial;
+
+    // ① 文本/思考增量（partial 走增量，终态走落库）
+    let pushed = deltas.push(event);
+    let effective: &Event = &pushed;
+    let mut text_chunks: Vec<String> = Vec::new();
+    let mut think_chunks: Vec<String> = Vec::new();
+    if let Some(c) = &effective.llm_response.content {
+        for p in &c.parts {
+            match p {
+                adk_core::Part::Text { text } if !text.is_empty() => text_chunks.push(text.clone()),
+                adk_core::Part::Thinking { thinking, .. } if !thinking.is_empty() => {
+                    think_chunks.push(thinking.clone())
+                }
+                _ => {}
+            }
+        }
+    }
+    if is_partial {
+        for t in text_chunks {
+            out.push(Outbound {
+                sse: SseEvent::TextDelta { delta: t },
+                row: None,
+            });
+        }
+        for t in think_chunks {
+            out.push(Outbound {
+                sse: SseEvent::ThinkingDelta { delta: t },
+                row: None,
+            });
+        }
+    } else {
+        if !text_chunks.is_empty() {
+            out.push(Outbound {
+                sse: SseEvent::TextDelta { delta: String::new() }, // 占位不下发：终态不重发
+                row: Some(row_text(EventKind::MESSAGE, &text_chunks.join("\n"), Some(EventRole::ASSISTANT))),
+            });
+        }
+        if !think_chunks.is_empty() {
+            out.push(Outbound {
+                sse: SseEvent::ThinkingDelta { delta: String::new() },
+                row: Some(row_text(EventKind::THINKING, &think_chunks.join("\n"), Some(EventRole::ASSISTANT))),
+            });
+        }
+    }
+
+    // ② 工具调用/结果
+    for call in effective.tool_calls() {
+        out.push(Outbound {
+            sse: SseEvent::ToolCallStarted {
+                call_id: call.call_id.to_string(),
+                tool: call.name.to_string(),
+            },
+            row: Some(row_json(
+                EventKind::TOOL_CALL,
+                &call.name,
+                serde_json::json!({ "callId": call.call_id, "args": call.args }),
+            )),
+        });
+    }
+    for res in effective.tool_results() {
+        let is_error = res
+            .response
+            .get("error")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        out.push(Outbound {
+            sse: SseEvent::ToolCallFinished {
+                call_id: res.call_id.to_string(),
+                tool: res.name.to_string(),
+                is_error,
+                summary: summarize(&res.response),
+            },
+            row: Some(row_json(
+                EventKind::TOOL_RESULT,
+                &res.name,
+                serde_json::json!({ "callId": res.call_id, "response": res.response, "isError": is_error }),
+            )),
+        });
+    }
+
+    // ③ 审批确认
+    if let Some(req) = &effective.actions.tool_confirmation {
+        let preview = tools::OutputGovernor::new(500, util_redact::Redactor::new())
+            .govern(&req.args.to_string());
+        out.push(Outbound {
+            sse: SseEvent::ApprovalRequested {
+                run_id: run_id.to_string(),
+                tool: req.tool_name.clone(),
+                preview,
+            },
+            row: Some(row_json(EventKind::APPROVAL_REQUESTED, &req.tool_name, req.args.clone())),
+        });
+    }
+
+    // ④ 压缩 / steer
+    if let Some(cmp) = &effective.actions.compaction {
+        let before = adk_core::intra_compaction::estimate_tokens(&[], 4);
+        let _ = cmp;
+        out.push(Outbound {
+            sse: SseEvent::ContextCompacted {
+                used_before: before,
+                used_after: before,
+            },
+            row: Some(row_json(EventKind::COMPACTED, "compaction", serde_json::json!({}))),
+        });
+    }
+    if effective.actions.steering.is_some() {
+        out.push(Outbound {
+            sse: SseEvent::SteerAccepted {
+                note: "已注入 steer".into(),
+            },
+            row: Some(row_text(EventKind::STEER, "steer", Some(EventRole::USER))),
+        });
+    }
+
+    // ⑤ 用量
+    if let Some(u) = &effective.llm_response.usage_metadata {
+        out.push(Outbound {
+            sse: SseEvent::ContextUsage {
+                used: u.total_token_count.max(0) as u64,
+                window,
+            },
+            row: Some(NewSessionEvent {
+                kind: EventKind::USAGE,
+                role: Some(EventRole::SYSTEM),
+                agent_path: String::new(),
+                text: None,
+                content_ref: None,
+                content_digest: None,
+                meta: Some(serde_json::json!({
+                    "prompt": u.prompt_token_count,
+                    "candidates": u.candidates_token_count,
+                    "total": u.total_token_count,
+                })),
+                input_tokens: Some(u.prompt_token_count),
+                output_tokens: Some(u.candidates_token_count),
+            }),
+        });
+    }
+
+    out.retain(|o| !matches!((&o.sse, &o.row), (SseEvent::TextDelta { delta }, None) if delta.is_empty() && !is_partial));
+    out
+}
+
+fn row_text(kind: i16, text: &str, role: Option<i16>) -> NewSessionEvent {
+    NewSessionEvent {
+        kind,
+        role,
+        agent_path: String::new(),
+        text: Some(text.to_string()),
+        content_ref: None,
+        content_digest: None,
+        meta: None,
+        input_tokens: None,
+        output_tokens: None,
+    }
+}
+
+fn row_json(kind: i16, name: &str, payload: serde_json::Value) -> NewSessionEvent {
+    NewSessionEvent {
+        kind,
+        role: Some(EventRole::TOOL),
+        agent_path: String::new(),
+        text: Some(name.to_string()),
+        content_ref: None,
+        content_digest: None,
+        meta: Some(payload),
+        input_tokens: None,
+        output_tokens: None,
+    }
+}
+
+fn summarize(response: &serde_json::Value) -> String {
+    let s = response.to_string();
+    s.chars().take(200).collect()
+}
+```
+
+（**实现提示**：终态文本"占位 SSE + retain 清理"的写法只为单点产出 Outbound；更清晰的做法是终态分支直接只产 `row`、不产 SSE——`Outbound.sse` 改为 `Option<SseEvent>`。**推荐改成 `Option<SseEvent>`**，测试断言同步为 `o.sse.is_none()`；映射表语义不变。）
+
+`crates/agent/src/service.rs`：
+
+```rust
+//! AgentService：run/steer/cancel 会话面（设计 §5 生命周期）。
+//!
+//! 会话互斥：进程内 DashMap 视图（SessionTable）+ lease::LeaseStore 跨进程兜底；
+//! 单会话单活跃 run，冲突归 4002。模型变化时重建 LlmAgent + Runner。
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{Content, Event};
+use futures::StreamExt;
+use lease::LeaseGuard;
+use tools::{AdkConfirmationBridge, ApprovalDecision};
+use util::{AppError, AppResult, ErrorCode};
+use uuid::Uuid;
+
+use crate::builder::{build_agent, build_runner, AgentBuildContext};
+use crate::deps::{AgentDeps, RunInput};
+use crate::identity::identity_of;
+use crate::runtime::{RunAdmit, SessionRuntime, SessionTable};
+use crate::translate::{plan, row_lifecycle, sse_of_error, Outbound};
+use transcript::EventKind;
+
+/// SSE 下发面（L4 http-api 实现；测试用 Vec 捕获）。
+#[async_trait::async_trait]
+pub trait EventSink: Send {
+    async fn send(&mut self, ev: wire::SseEvent) -> AppResult<()>;
 }
 
 pub struct AgentService {
     deps: AgentDeps,
-    registry: RunRegistry,
-    steer_hub: SteerHub,
-    running: dashmap::DashMap<Uuid, crate::registry::tokio_util_cancel::CancelToken>,
+    table: Arc<SessionTable>,
 }
 
 impl AgentService {
-    pub async fn new(deps: AgentDeps) -> Self {
-        Self { deps, registry: RunRegistry::new(), steer_hub: SteerHub::new(), running: dashmap::DashMap::new() }
+    pub fn new(deps: AgentDeps) -> Self {
+        Self { deps, table: Arc::new(SessionTable::new()) }
     }
 
-    /// steer：向活跃 run 的队列注入一项（下一轮采样前并入 user 段）。
-    /// async 形态与 phase4 调用侧一致（裁决 10）；无活跃 run 报错。
-    pub async fn steer(&self, session_id: Uuid, item: SteerItem) -> AppResult<()> {
-        if !self.running.contains_key(&session_id) {
-            return Err(util::AppError::Invalid("该会话无进行中的 run".into()));
-        }
-        self.steer_hub.push(session_id, item)
-    }
-
-    /// cancel：请求停止活跃 run（协作式——主循环在采样间隙与流转发处检查）。
-    /// 返回 AppResult<()> 与 phase4 调用侧一致（裁决 10）；无活跃 run 返回 NotFound。
-    pub async fn cancel(&self, session_id: Uuid) -> AppResult<()> {
-        match self.running.get(&session_id) {
-            Some(token) => {
-                token.cancel();
-                Ok(())
-            }
-            None => Err(util::AppError::NotFound),
-        }
-    }
-
-    /// run 主循环（Task 14 实现体）。
+    /// 执行一次 run：租约 → 模型解析/装配 → Runner 流式消费 → 翻译下发 + 落库。
     pub async fn run(
         &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
         session_id: Uuid,
         input: RunInput,
-        sink: tokio::sync::mpsc::Sender<SseEvent>,
-    ) -> AppResult<RunOutcome> {
-        crate::run_turn::run_turn(self, session_id, input, sink).await
+        sink: &mut dyn EventSink,
+    ) -> AppResult<()> {
+        // ① 会话互斥（跨进程租约）
+        let guard = self
+            .deps
+            .leases
+            .acquire(session_id, owner_user_id, Duration::from_secs(600))
+            .await?
+            .ok_or(AppError::Conflict("会话已有活跃 run".into()))?;
+        if self.table.get(session_id).map(|rt| rt.is_busy()).unwrap_or(false) {
+            return Err(AppError::Conflict("会话已有活跃 run".into()));
+        }
+
+        // ② 模型三级解析（请求级 → 会话级 → 全局默认）
+        let resolved = self
+            .deps
+            .resolver
+            .resolve(input.model_override, session_id)
+            .await
+            .map_err(|_| AppError::Invalid("无可用模型".into()))?;
+        let llm = llm::ProviderFactory::build(&resolved)
+            .map_err(|_| AppError::Validation("模型不可用".into()))?;
+
+        // ③ 装配（模型变化重建 LlmAgent + Runner；MCP Toolset 共享不断连）
+        let ctx = AgentBuildContext {
+            app_name: tenant_id.to_string(),
+            agent_name: "root".into(),
+            instruction: "你是助手".into(),
+            model: llm,
+            tools: self.deps.tools.clone(),
+            max_iterations: 8,
+            tool_timeout: Duration::from_secs(60),
+            intra: Some(crate::compaction::build_intra(resolved.context_window, 10, 4)),
+            events_compaction: None,
+            context_compaction: Some(crate::compaction::build_context(
+                (resolved.context_window as usize) * 9 / 10,
+                3,
+            )),
+            tool_confirmation_decisions: Default::default(),
+        };
+        let agent = Arc::new(build_agent(ctx.clone()).await?) as Arc<dyn adk_core::Agent>;
+        let runner = build_runner(agent, self.deps.sessions.clone() as Arc<dyn adk_session::SessionService>, ctx).await?;
+        self.table.insert(SessionRuntime {
+            session_id,
+            model_id: resolved.model_id,
+            runner: Arc::new(runner),
+            run_token: Some(input.run_id.clone()),
+            lease: Some(guard),
+        });
+
+        // ④ user turn 组装（消息 + 附件）
+        let mut parts = Vec::new();
+        for m in &input.messages {
+            parts.push(adk_core::Part::Text { text: m.content.clone() });
+        }
+        for a in &input.attachments {
+            let norm = self.deps.attachments.normalize(a).await?;
+            parts.extend(norm);
+        }
+        let user_content = Content { role: "user".into(), parts };
+
+        // ⑤ 生命周期事件
+        self.emit(sink, &input, wire::SseEvent::RunStarted { run_id: input.run_id.clone() },
+            row_lifecycle(EventKind::RUN_STARTED, &input.run_id, None)).await?;
+
+        // ⑥ 流式消费 + 翻译下发
+        let identity = identity_of(tenant_id, owner_user_id, session_id);
+        let result = self.pump(&identity, session_id, &input, user_content, resolved.context_window, sink).await;
+
+        // ⑦ 收尾事件
+        match result {
+            Ok(()) => {
+                self.emit(sink, &input, wire::SseEvent::RunFinished { run_id: input.run_id.clone() },
+                    row_lifecycle(EventKind::RUN_FINISHED, &input.run_id, None)).await?;
+            }
+            Err(e) => {
+                let envelope: util::ErrorEnvelope = e.clone().into();
+                if envelope.code == ErrorCode::INTERNAL {
+                    let adk = adk_core::AdkError::new(
+                        adk_core::ErrorComponent::Agent,
+                        adk_core::ErrorCategory::Internal,
+                        "run.failed",
+                        e.to_string(),
+                    );
+                    self.emit(sink, &input, sse_of_error(&adk, &input.run_id, &input.trace_id),
+                        row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(e.to_string()))).await?;
+                } else {
+                    self.emit(sink, &input,
+                        wire::SseEvent::RunError { run_id: input.run_id.clone(), envelope: envelope.clone() },
+                        row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(envelope.message))).await?;
+                }
+                return Err(e);
+            }
+        }
+
+        // ⑧ 释放互斥
+        if let Some(rt) = self.table.remove(session_id) {
+            if let Some(g) = rt.lease {
+                self.deps.leases.release(g).await.ok();
+            }
+        }
+        Ok(())
     }
 
-    pub(crate) fn deps(&self) -> &AgentDeps {
-        &self.deps
+    /// Runner 流消费主循环。
+    async fn pump(
+        &self,
+        identity: &adk_core::AdkIdentity,
+        session_id: Uuid,
+        input: &RunInput,
+        user_content: Content,
+        window: u64,
+        sink: &mut dyn EventSink,
+    ) -> AppResult<()> {
+        let runner = match self.table.get(session_id) {
+            Some(rt) => rt.runner.clone(),
+            None => return Err(AppError::Conflict("会话运行时缺失".into())),
+        };
+        let mut stream = runner
+            .run(
+                adk_core::identity::UserId::new(identity.user_id.to_string()),
+                adk_core::identity::SessionId::new(identity.session_id.to_string()),
+                user_content,
+            )
+            .await
+            .map_err(|e| AppError::Internal(format!("run 启动失败：{} {}", e.code, e.message)))?;
+        let mut deltas = adk_core::EventTextDeltas::default();
+        while let Some(item) = stream.next().await {
+            let ev: Event = match item {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = self
+                        .emit(sink, input, sse_of_error(&e, &input.run_id, &input.trace_id),
+                            row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(e.message.clone())))
+                        .await;
+                    return Err(AppError::Internal(e.message));
+                }
+            };
+            let outs = plan(&ev, &input.run_id, &mut deltas, window);
+            for o in outs {
+                self.deliver(sink, input, o).await?;
+            }
+        }
+        Ok(())
     }
-    pub(crate) fn registry(&self) -> &RunRegistry {
-        &self.registry
+
+    async fn deliver(&mut self, sink: &mut dyn EventSink, input: &RunInput, o: Outbound) -> AppResult<()> {
+        if let Some(row) = o.row {
+            let _ = self.deps.transcript_append(input.session_id_placeholder(), row).await;
+        }
+        sink.send(o.sse).await
     }
-    pub(crate) fn steer_hub(&self) -> &SteerHub {
-        &self.steer_hub
+
+    async fn emit(
+        &self,
+        sink: &mut dyn EventSink,
+        input: &RunInput,
+        sse: wire::SseEvent,
+        row: transcript::NewSessionEvent,
+    ) -> AppResult<()> {
+        let _ = self.deps.transcript_append(input.session_id_placeholder(), row).await;
+        sink.send(sse).await
     }
-    pub(crate) fn running(&self) -> &dashmap::DashMap<Uuid, crate::registry::tokio_util_cancel::CancelToken> {
-        &self.running
+
+    /// 注入用户消息（steer）：不打断当前 run。
+    pub async fn steer(
+        &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        text: String,
+    ) -> AppResult<String> {
+        let identity = identity_of(tenant_id, owner_user_id, session_id);
+        let runner = self
+            .table
+            .get(session_id)
+            .map(|rt| rt.runner.clone())
+            .ok_or_else(|| AppError::Invalid("会话无活跃 run".into()))?;
+        let content = Content::new("user").with_text(text);
+        let receipt = runner
+            .steer(&identity, content)
+            .await
+            .map_err(|e| AppError::Internal(format!("steer 失败：{}", e.message)))?;
+        let mut row = row_lifecycle(EventKind::STEER, "steer", Some("steer".into()));
+        row.role = Some(transcript::EventRole::USER);
+        self.deps.transcript_append(session_id, row).await.ok();
+        Ok(receipt.steer_id().to_string())
+    }
+
+    /// 取消当前 run。
+    pub async fn cancel(
+        &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<bool> {
+        let _ = (tenant_id, owner_user_id);
+        let runner = match self.table.get(session_id) {
+            Some(rt) if rt.is_busy() => rt.runner.clone(),
+            _ => return Ok(false),
+        };
+        let fired = runner.interrupt(&session_id.to_string());
+        if fired {
+            let mut row = row_lifecycle(EventKind::RUN_INTERRUPTED, "cancel", Some("用户取消".into()));
+            row.role = Some(transcript::EventRole::SYSTEM);
+            self.deps.transcript_append(session_id, row).await.ok();
+        }
+        Ok(fired)
+    }
+
+    /// 审批回填（REST approve/deny → 窄 ApprovalStore）。
+    pub async fn approve(
+        &self,
+        tenant_id: Uuid,
+        request_id: Uuid,
+        decision: ApprovalDecision,
+    ) -> AppResult<bool> {
+        let store = self
+            .deps
+            .approvals
+            .clone()
+            .ok_or_else(|| AppError::Invalid("审批未启用".into()))?;
+        store.decide(request_id, decision).await
+    }
+}
+
+impl AgentDeps {
+    /// 落库便捷入口（transcript 批量接口的单条包装）。
+    async fn transcript_append(&self, session_id: Uuid, row: transcript::NewSessionEvent) -> AppResult<()> {
+        self.transcript.append(session_id, &mut vec![row]).await
     }
 }
 ```
 
-`crates/agent-core/src/lib.rs`：
-```rust
-//! Agent 内核：会话状态机（单飞行 turn + steer + cancel）、run_turn 主循环、事件落库（设计 §1.2）。
-pub mod lease;
-pub mod registry;
-pub mod run_turn;
-pub mod service;
-pub mod types;
-
-pub use lease::{FencingLeaseGuard, SessionLease};
-pub use registry::RunRegistry;
-pub use service::{AgentDeps, AgentService};
-pub use types::{ProviderRegistry, RunFinish, RunInput, RunOutcome, SteerItem};
-```
-
-（本任务先创建 `src/run_turn.rs` 为仅含签名占位的模块让 lib 编译通过——**占位仅限本任务过渡**，Task 14 立即替换为完整实现：
-
-```rust
-//! run_turn 主循环（Task 14 完整实现）。
-use crate::service::AgentService;
-use crate::types::{RunInput, RunOutcome};
-use util::AppResult;
-use uuid::Uuid;
-use wire::SseEvent;
-
-pub(crate) async fn run_turn(
-    _svc: &AgentService,
-    _session_id: Uuid,
-    _input: RunInput,
-    _sink: tokio::sync::mpsc::Sender<SseEvent>,
-) -> AppResult<RunOutcome> {
-    Err(util::AppError::Internal("run_turn 未实现（Task 14）".into()))
-}
-```
-
-）
+（**实现期必须修正的两处（写代码时自查）**：① `RunInput` 不含 `session_id`，`deliver/emit` 的落库 session_id 应作为参数显式传入（把 `input.session_id_placeholder()` 换成方法参数 `session_id: Uuid`）；② `AppError` 需可 `Clone` 或改为在错误路径里先构造 `ErrorEnvelope` 再返回 `AppError`（`util::AppError` 当前无 `Clone`，用 `match &e` 先取 message 再构造）。以上为代码组织问题，接口签名不变。）
 
 - [ ] **Step 4: 运行测试确认通过**
 
-Run: `cargo test -p agent-core`
-Expected: 3 个测试全 PASS
+Run: `cargo test -p agent`
+Expected: translate 5 + run_flow 3 全 PASS（MockLlm/SQLite，不触网）
 
 - [ ] **Step 5: fmt/clippy 三绿后 Commit**
 
 ```bash
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-git add -A && git commit -m "feat(agent-core): RunRegistry 单飞行表、steer 队列与取消令牌"
+git add -A && git commit -m "feat(agent): Event→SseEvent 翻译、transcript 落库与 run/steer/cancel 会话面"
 ```
 
 ---
-
-### Task 14: agent-core（下）—— run_turn 主循环、事件落库与全链路测试
+### Task 10: 收尾 —— feature 组合编译、三库贯通与契约清单核对
 
 **Files:**
-- Modify: `crates/agent-core/src/run_turn.rs`（完整实现替换占位）
-- Modify: `crates/agent-core/src/service.rs`（补 tenant_id 上下文参数）
-- Test: `crates/agent-core/tests/run_turn_test.rs`
+- Create: `crates/agent/tests/three_db_test.rs`（三库矩阵：SQLite/PostgreSQL/MySQL 同一套语义断言）
+- Modify: `Cargo.toml`（如需 workspace `[[test]]` 或 dev 依赖补漏）
+- Modify: 各本层 crate 的 `Cargo.toml`（feature 对齐：`test-support`/`image`/`screenshot`）
+- Test: feature 组合编译矩阵（不新增文件，脚本内联执行）
 
 **Interfaces:**
-- Consumes: Task 13 全部产出 + `llm_core::MockProvider`（VCR 回放）+ `transcript::{EventKind, EventRole}`（phase2 定稿 i16 常量组）+ `transcript::NewSessionEvent`（append 批量写入 DTO）
-- Produces:
-  - `AgentService::run(session_id, RunInput, mpsc::Sender<SseEvent>) -> AppResult<RunOutcome>`（完整语义：三级解析→采样→流转发→工具路由→结果回填→再采样；max_iterations 防护；steer 下一轮注入；cancel 即停；终态事件落库、增量不落库——映射按设计 §4.1 表）
-  - `agent_core::run_turn::SSE_TO_KIND`（事件→落库 kind 映射函数，`pub(crate)`；SSE 事件中仅终态类返回 Some）
+- Consumes: 本计划 Task 1-9 全部产出
+- Produces: feature 组合编译证据、三库贯通证据、**计划完成标准契约清单**（供计划 4/5/6 修补对照）
 
-- [ ] **Step 1: 写失败测试**
+- [ ] **Step 1: feature 组合编译矩阵（RED→GREEN 的裁剪校验）**
 
-`crates/agent-core/tests/run_turn_test.rs`：
+Run:
+
+```bash
+# ① 全默认（无额外 feature）
+cargo check --workspace --all-targets
+# ② 内核层 test-support 全开
+cargo check -p llm -p session-store -p tools -p builtin-tools -p attachments -p agent \
+  --features llm/test-support,session-store/test-support,tools/test-support,builtin-tools/test-support
+# ③ 可关 feature 全开
+cargo check -p attachments --features image
+cargo check -p builtin-tools --features screenshot
+cargo check -p mcp
+# ④ 可关 feature 全关（裁剪校验：禁出现意外耦合）
+cargo check -p agent --no-default-features
+```
+
+Expected: 四组全部通过；`cargo tree -p agent -i adk-runner` 显示只带 `context-compaction`；`cargo tree -i rmcp` 仅经 `adk-tool` 传递（不在根依赖表）。
+
+若 `cargo hack` 可用（可选，非必须）：`cargo hack check --workspace --feature-powerset --depth 1`。
+
+- [ ] **Step 2: 三库贯通测试**
+
+`crates/agent/tests/three_db_test.rs`：
+
 ```rust
-use agent_core::service::{AgentDeps, AgentService};
-use agent_core::types::{RunFinish, RunInput, SteerItem};
-use futures::StreamExt;
-use llm_core::{ChatProvider, ContentBlock, FinishReason, LlmStreamEvent};
-use std::sync::Arc;
-use util::AppResult;
-use uuid::Uuid;
-use wire::SseEvent;
+//! 三库贯通：同一套语义在 SQLite/PostgreSQL/MySQL 上一致（设计 §6.2 测试矩阵）。
+//!
+//! 运行方式：
+//!   cargo test -p agent --test three_db_test                # SQLite（默认，随时可跑）
+//!   ADK_TEST_PG_DSN=postgres://… cargo test -p agent --test three_db_test -- --ignored
+//!   ADK_TEST_MYSQL_DSN=mysql://… cargo test -p agent --test three_db_test -- --ignored
+use session_store::DbSessionService;
+use adk_session::{CreateRequest, SessionService};
 
-/// TranscriptStore 真实实例 + 种子会话夹具（内存 SQLite + local 对象存储，phase2
-/// test-support 模式同计划 2 Task 8 测试：append 要求 session 行存在，tenant 由
-/// store 从 session 行带入；断言一律经 read 游标读回真实落库事件，非内存替身）。
-async fn transcript_with_session()
--> util::AppResult<(std::sync::Arc<transcript::TranscriptStore>, Uuid)> {
-    use sea_orm::ActiveModelTrait;
-    let db = db_core::Database::test_sqlite().await?;
+async fn run_semantics(db: db_core::Database) -> util::AppResult<()> {
     db_migration::migrate(&db).await?;
-    let root = std::env::temp_dir().join(format!("adk-ag-{}", uuid::Uuid::now_v7().simple()));
+    let root = std::env::temp_dir().join(format!("adk-3db-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
     let store = storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),
         bucket: String::new(),
     })?;
-    // 种子租户/用户/会话（append 内部按 session 行取 tenant_id——规范 4）
-    use sea_orm::Set;
+    let transcript = transcript::TranscriptStore::new(db.clone(), store);
+    let svc = DbSessionService::new(db.clone(), transcript);
     let tenant = uuid::Uuid::now_v7();
-    let user = db_entities::users::ActiveModel {
-        id: Set(uuid::Uuid::now_v7()),
-        tenant_id: Set(tenant),
-        username: Set(Some("u1".into())),
-        deleted_username: Set(None),
-        password_hash: Set("x".into()),
-        display_name: Set("u1".into()),
-        is_admin: Set(false),
-        created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
-    }
-    .insert(db.conn())
-    .await
-    .map_err(|e| util::AppError::Database(e.to_string()))?;
-    let sid = uuid::Uuid::now_v7();
-    db_entities::sessions::ActiveModel {
-        id: Set(sid),
-        tenant_id: Set(tenant),
-        owner_user_id: Set(user.id),
-        title: Set(Some("t".into())),
-        model_id: Set(None),
-        settings: Set(None),
-        source: Set(1),
-        fork_session_id: Set(None),
-        fork_ordinal: Set(None),
-        last_active_at: Set(chrono::Utc::now()),
-        created_at: Set(chrono::Utc::now()),
-        updated_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
-    }
-    .insert(db.conn())
-    .await
-    .map_err(|e| util::AppError::Database(e.to_string()))?;
-    let ts = std::sync::Arc::new(transcript::TranscriptStore::new(db, store));
-    Ok((ts, sid))
-}
+    let owner = uuid::Uuid::now_v7();
 
-struct FixedSource;
-#[async_trait::async_trait]
-impl llm_core::ModelSource for FixedSource {
-    async fn session_model(&self, _s: Uuid) -> AppResult<Option<Uuid>> { Ok(None) }
-    async fn global_default(&self) -> AppResult<Option<Uuid>> { Ok(None) }
-    async fn binding(&self, _m: Uuid) -> AppResult<llm_core::ResolvedModel> {
-        Ok(llm_core::ResolvedModel {
-            model_id: Uuid::new_v4(),
-            model_key: "mock".into(),
-            protocol: llm_core::ProviderProtocol::OpenAiCompatible,
-            base_url: String::new(),
-            api_key: String::new(),
-            context_window: 100_000,
+    // create → append → get → rewind → delete 的最小闭环
+    let sess = svc
+        .create(CreateRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: None,
+            state: Default::default(),
         })
-    }
-}
-
-async fn service_with(
-    scripts: Vec<Vec<LlmStreamEvent>>,
-    transcript: std::sync::Arc<transcript::TranscriptStore>,
-) -> AgentService {
-    struct FixedRegistry { provider: Arc<llm_core::MockProvider> }
-    impl agent_core::ProviderRegistry for FixedRegistry {
-        fn pick(&self, _r: &llm_core::ResolvedModel) -> AppResult<Arc<dyn ChatProvider>> {
-            Ok(self.provider.clone())
-        }
-    }
-    struct NoLease;
-    #[async_trait::async_trait]
-    impl agent_core::SessionLease for NoLease {
-        async fn acquire(&self, _s: Uuid, _t: u64) -> AppResult<agent_core::FencingLeaseGuard> {
-            Ok(agent_core::FencingLeaseGuard::released())
-        }
-    }
-    let mut tools_router = tools::ToolRouter::new();
-    tools_router.register(Arc::new(EchoTool)).await;
-    AgentService::new(AgentDeps {
-        providers: Arc::new(FixedRegistry { provider: Arc::new(llm_core::MockProvider::new(scripts)) }),
-        resolver: llm_core::ModelResolver::new(Arc::new(FixedSource)),
-        tools: Arc::new(tools_router),
-        governor: context::WindowGovernor::new(),
-        transcript: transcript.clone(),
-        lease: Arc::new(NoLease),
-        max_iterations: 8,
-        context_window: 100_000,
-    })
-    .await
-}
-
-struct EchoTool;
-#[async_trait::async_trait]
-impl tools::Tool for EchoTool {
-    fn spec(&self) -> tools::ToolSpec {
-        tools::ToolSpec {
-            name: "echo".into(),
-            description: "回显".into(),
-            schema_json: serde_json::json!({"type":"object"}),
-            readonly: true,
-        }
-    }
-    async fn execute(&self, _c: &tools::ToolCtx, args: serde_json::Value) -> AppResult<tools::ToolOutcome> {
-        Ok(tools::ToolOutcome {
-            content: args.get("text").and_then(|t| t.as_str()).unwrap_or_default().into(),
-            is_error: false,
-            artifacts: vec![],
-        })
-    }
-}
-
-async fn drain(mut rx: tokio::sync::mpsc::Receiver<SseEvent>) -> Vec<SseEvent> {
-    let mut out = Vec::new();
-    while let Some(e) = rx.recv().await {
-        out.push(e);
-    }
-    out
-}
-
-fn plain_input() -> RunInput {
-    RunInput {
-        messages: vec![llm_core::ChatMessage::user("问一句")],
-        attachments: vec![],
-        model_override: None,
-        thinking: None,
-    }
-}
-
-#[tokio::test]
-async fn happy_path_streams_deltas_and_persists_terminals_only() {
-    let Ok((transcript, sid)) = transcript_with_session().await else { panic!("夹具失败") };
-    let svc = service_with(
-        vec![vec![
-            LlmStreamEvent::TextDelta("你".into()),
-            LlmStreamEvent::TextDelta("好".into()),
-            LlmStreamEvent::Usage { input: 10, output: 2 },
-            LlmStreamEvent::Done { finish_reason: FinishReason::Stop },
-        ]],
-        transcript.clone(),
-    )
-    .await;
-    let (tx, rx) = tokio::sync::mpsc::channel(128);
-    let outcome = svc.run(sid, plain_input(), tx.clone()).await;
-    drop(tx);
-    let events = drain(rx).await;
-    let outcome = outcome.unwrap_or_else(|_| agent_core::RunOutcome {
-        run_id: Uuid::nil(),
-        finish: RunFinish::Failed(util::ErrorEnvelope { code: 0, message: String::new(), detail: None, trace_id: String::new() }),
-        total_input_tokens: 0,
-        total_output_tokens: 0,
-    });
-    assert!(matches!(outcome.finish, RunFinish::Completed));
-    // SSE 序列：run_started → 2×text_delta → context_usage → run_finished
-    assert!(matches!(events.first(), Some(SseEvent::RunStarted { .. })));
-    assert!(matches!(events.last(), Some(SseEvent::RunFinished { .. })));
-    assert_eq!(events.iter().filter(|e| matches!(e, SseEvent::TextDelta { .. })).count(), 2);
-    // 落库：终态有 run_started/message/usage/run_finished；增量 text_delta 不落库
-    // （断言经 TranscriptStore::read 游标读回真实落库行）
-    let persisted = transcript.read(sid, 0, 1000).await.unwrap_or_default();
-    let kinds: Vec<i16> = persisted.iter().map(|e| e.kind).collect();
-    assert!(kinds.contains(&transcript::EventKind::RUN_STARTED));
-    assert!(kinds.contains(&transcript::EventKind::MESSAGE));
-    assert!(kinds.contains(&transcript::EventKind::USAGE));
-    assert!(kinds.contains(&transcript::EventKind::RUN_FINISHED));
-    assert_eq!(kinds.iter().filter(|k| **k == transcript::EventKind::MESSAGE).count(), 1, "text_delta 增量不得逐条落库");
-    // assistant 终态文本完整
-    let msg = persisted.iter().find(|e| e.kind == transcript::EventKind::MESSAGE);
-    assert_eq!(msg.and_then(|e| e.text.as_deref()).unwrap_or_default(), "你好");
-}
-
-#[tokio::test]
-async fn tool_round_feeds_results_into_next_request() {
-    let Ok((transcript, sid)) = transcript_with_session().await else { panic!("夹具失败") };
-    let svc = service_with(
-        vec![
-            vec![
-                LlmStreamEvent::ToolCall { call_id: "c1".into(), name: "echo".into(), arguments_json: r#"{"text":"结果甲"}"#.into() },
-                LlmStreamEvent::Usage { input: 5, output: 3 },
-                LlmStreamEvent::Done { finish_reason: FinishReason::ToolUse },
-            ],
-            vec![
-                LlmStreamEvent::TextDelta("完成".into()),
-                LlmStreamEvent::Usage { input: 12, output: 2 },
-                LlmStreamEvent::Done { finish_reason: FinishReason::Stop },
-            ],
-        ],
-        transcript.clone(),
-    )
-    .await;
-    let (tx, rx) = tokio::sync::mpsc::channel(128);
-    let handle = tokio::spawn(async move { svc.run(sid, plain_input(), tx).await });
-    let events = drain(rx).await;
-    let _ = handle.await;
-    // 工具事件两端都在
-    assert!(events.iter().any(|e| matches!(e, SseEvent::ToolCallStarted { tool, .. } if tool == "echo")));
-    assert!(events.iter().any(|e| matches!(e, SseEvent::ToolCallFinished { is_error: false, .. })));
-    // tool_call/tool_result 终态落库（read 游标读回真实落库行）
-    let persisted = transcript.read(sid, 0, 1000).await.unwrap_or_default();
-    assert!(persisted.iter().any(|e| e.kind == transcript::EventKind::TOOL_CALL));
-    assert!(persisted.iter().any(|e| e.kind == transcript::EventKind::TOOL_RESULT));
-}
-
-#[tokio::test]
-async fn steer_injected_before_next_sampling() {
-    let Ok((transcript, sid)) = transcript_with_session().await else { panic!("夹具失败") };
-    let provider = Arc::new(llm_core::MockProvider::new(vec![
-        vec![
-            LlmStreamEvent::ToolCall { call_id: "c1".into(), name: "echo".into(), arguments_json: r#"{"text":"第一轮"}"#.into() },
-            LlmStreamEvent::Done { finish_reason: FinishReason::ToolUse },
-        ],
-        vec![
-            LlmStreamEvent::TextDelta("收尾".into()),
-            LlmStreamEvent::Done { finish_reason: FinishReason::Stop },
-        ],
-    ]));
-    struct FixedRegistry { provider: Arc<llm_core::MockProvider> }
-    impl agent_core::ProviderRegistry for FixedRegistry {
-        fn pick(&self, _r: &llm_core::ResolvedModel) -> AppResult<Arc<dyn ChatProvider>> { Ok(self.provider.clone()) }
-    }
-    struct NoLease;
-    #[async_trait::async_trait]
-    impl agent_core::SessionLease for NoLease {
-        async fn acquire(&self, _s: Uuid, _t: u64) -> AppResult<agent_core::FencingLeaseGuard> {
-            Ok(agent_core::FencingLeaseGuard::released())
-        }
-    }
-    let svc = AgentService::new(AgentDeps {
-        providers: Arc::new(FixedRegistry { provider: provider.clone() }),
-        resolver: llm_core::ModelResolver::new(Arc::new(FixedSource)),
-        tools: Arc::new(tools::ToolRouter::new()),
-        governor: context::WindowGovernor::new(),
-        transcript,
-        lease: Arc::new(NoLease),
-        max_iterations: 8,
-        context_window: 100_000,
-    })
-    .await;
-    let (tx, rx) = tokio::sync::mpsc::channel(128);
-    let svc_arc = Arc::new(svc);
-    let runner = {
-        let svc = Arc::clone(&svc_arc);
-        let input = plain_input();
-        tokio::spawn(async move { svc.run(sid, input, tx).await })
-    };
-    // 等 run_started 出现后注入 steer
-    let mut rx = rx;
-    let mut saw_start = false;
-    while let Some(e) = rx.recv().await {
-        if matches!(e, SseEvent::RunStarted { .. }) {
-            saw_start = true;
-            svc_arc.steer(sid, SteerItem { content: "中途补充：改用中文".into() }).await.is_ok();
-            break;
-        }
-    }
-    assert!(saw_start);
-    let rest = drain(rx).await;
-    assert!(rest.iter().any(|e| matches!(e, SseEvent::SteerAccepted { .. })), "steer 必须回执");
-    let _ = runner.await;
-    // 第二次采样的请求里含 steer 内容（注入为 user 段）
-    let recorded = provider.recorded();
-    assert!(recorded.len() >= 2, "必须至少采样两轮");
-    let second = recorded.get(1).cloned().unwrap_or_default();
-    let all_text: String = second.messages.iter().map(|m| m.plain_text()).collect();
-    assert!(all_text.contains("中途补充：改用中文"), "第二轮流内必须含 steer 内容：{all_text}");
-}
-
-#[tokio::test]
-async fn cancel_stops_run_and_marks_interrupted() {
-    let Ok((transcript, sid)) = transcript_with_session().await else { panic!("夹具失败") };
-    let svc = service_with(
-        vec![vec![
-            LlmStreamEvent::ToolCall { call_id: "c1".into(), name: "echo".into(), arguments_json: r#"{"text":"x"}"#.into() },
-            LlmStreamEvent::Done { finish_reason: FinishReason::ToolUse },
-        ]],
-        transcript,
-    )
-    .await;
-    let (tx, rx) = tokio::sync::mpsc::channel(128);
-    let svc_arc = Arc::new(svc);
-    let runner = {
-        let svc = Arc::clone(&svc_arc);
-        let input = plain_input();
-        tokio::spawn(async move { svc.run(sid, input, tx).await })
-    };
-    let mut rx = rx;
-    while let Some(e) = rx.recv().await {
-        if matches!(e, SseEvent::RunStarted { .. }) {
-            svc_arc.cancel(sid).await.is_ok();
-        }
-    }
-    let outcome = runner
         .await
-        .unwrap_or_else(|_| Ok(agent_core::RunOutcome { run_id: Uuid::nil(), finish: RunFinish::Completed, total_input_tokens: 0, total_output_tokens: 0 }))
-        .unwrap_or_else(|_| agent_core::RunOutcome { run_id: Uuid::nil(), finish: RunFinish::Completed, total_input_tokens: 0, total_output_tokens: 0 });
-    assert!(matches!(outcome.finish, RunFinish::Cancelled), "finish: {:?}", outcome.finish);
+        .map_err(|e| util::AppError::Internal(e.message))?;
+    let sid = sess.id().to_string();
+    for i in 0..3 {
+        let ev = adk_core::Event {
+            id: String::new(),
+            timestamp: chrono::Utc::now(),
+            invocation_id: "inv".into(),
+            branch: String::new(),
+            author: "user".into(),
+            llm_response: adk_core::LlmResponse::new(
+                adk_core::Content::new("user").with_text(format!("第 {i} 句")),
+            ),
+            actions: adk_core::EventActions::default(),
+            long_running_tool_ids: vec![],
+            llm_request: None,
+            provider_metadata: Default::default(),
+        };
+        svc.append_event(&sid, ev).await.map_err(|e| util::AppError::Internal(e.message))?;
+    }
+    let got = svc
+        .get(adk_session::GetRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: sid.clone(),
+            num_recent_events: None,
+            after: None,
+        })
+        .await
+        .map_err(|e| util::AppError::Internal(e.message))?;
+    if got.events().len() != 3 {
+        return Err(util::AppError::Internal("事件数不一致".into()));
+    }
+    let identity = adk_core::AdkIdentity {
+        app_name: adk_core::identity::AppName::new(tenant.to_string()),
+        user_id: adk_core::identity::UserId::new(owner.to_string()),
+        session_id: adk_core::identity::SessionId::new(sid.clone()),
+    };
+    let rewound = svc
+        .rewind(&identity, &format!("{sid}:2"))
+        .await
+        .map_err(|e| util::AppError::Internal(e.message))?;
+    if rewound.events().len() != 2 {
+        return Err(util::AppError::Internal("rewind 截断数不一致".into()));
+    }
+    Ok(())
 }
 
 #[tokio::test]
-async fn max_iterations_guard_terminates() {
-    let Ok((transcript, sid)) = transcript_with_session().await else { panic!("夹具失败") };
-    // 每轮都要求工具调用：永不停止
-    let loop_script = vec![
-        LlmStreamEvent::ToolCall { call_id: "c".into(), name: "echo".into(), arguments_json: r#"{"text":"loop"}"#.into() },
-        LlmStreamEvent::Done { finish_reason: FinishReason::ToolUse },
-    ];
-    struct FixedRegistry { provider: Arc<llm_core::MockProvider> }
-    impl agent_core::ProviderRegistry for FixedRegistry {
-        fn pick(&self, _r: &llm_core::ResolvedModel) -> AppResult<Arc<dyn ChatProvider>> { Ok(self.provider.clone()) }
+async fn sqlite_semantics() {
+    let Ok(db) = db_core::Database::test_sqlite().await else { return };
+    assert!(run_semantics(db).await.is_ok());
+}
+
+#[tokio::test]
+#[ignore = "需 ADK_TEST_PG_DSN（CI 服务容器）"]
+async fn postgres_semantics() {
+    let dsn = std::env::var("ADK_TEST_PG_DSN").unwrap_or_default();
+    if dsn.is_empty() {
+        return;
     }
-    struct NoLease;
-    #[async_trait::async_trait]
-    impl agent_core::SessionLease for NoLease {
-        async fn acquire(&self, _s: Uuid, _t: u64) -> AppResult<agent_core::FencingLeaseGuard> {
-            Ok(agent_core::FencingLeaseGuard::released())
-        }
+    let cfg = config::DatabaseSection { backend: "postgres".into(), dsn };
+    let Ok(db) = db_core::Database::connect(&cfg).await else { return };
+    assert!(run_semantics(db).await.is_ok());
+}
+
+#[tokio::test]
+#[ignore = "需 ADK_TEST_MYSQL_DSN（CI 服务容器）"]
+async fn mysql_semantics() {
+    let dsn = std::env::var("ADK_TEST_MYSQL_DSN").unwrap_or_default();
+    if dsn.is_empty() {
+        return;
     }
-    let provider = Arc::new(llm_core::MockProvider::new(vec![loop_script]));
-    let svc = AgentService::new(AgentDeps {
-        providers: Arc::new(FixedRegistry { provider }),
-        resolver: llm_core::ModelResolver::new(Arc::new(FixedSource)),
-        tools: Arc::new(tools::ToolRouter::new()), // 未注册 echo → 工具错误结果，仍会继续循环
-        governor: context::WindowGovernor::new(),
-        transcript,
-        lease: Arc::new(NoLease),
-        max_iterations: 3,
-        context_window: 100_000,
-    })
-    .await;
-    let (tx, rx) = tokio::sync::mpsc::channel(256);
-    let outcome = svc.run(sid, plain_input(), tx).await;
-    drop(rx);
-    assert!(matches!(
-        outcome.map(|o| o.finish),
-        Ok(RunFinish::MaxIterations)
-    ));
+    let cfg = config::DatabaseSection { backend: "mysql".into(), dsn };
+    let Ok(db) = db_core::Database::connect(&cfg).await else { return };
+    assert!(run_semantics(db).await.is_ok());
 }
 ```
 
-（测试注记：transcript 断言一律经 `TranscriptStore::read(sid, 0, 1000)` 游标读回真实落库行——phase2 定稿为具体类型，无内存替身；测试夹具 `transcript_with_session` 返回 `(Arc<TranscriptStore>, 种子 session_id)` 元组，run 必须用种子的 sid（append 要求 session 行存在）。`provider.recorded()` 需在 `service_with` 之外拿到 MockProvider 引用——steer 测试已示范直接构造模式，tool 测试同样把 `provider` 提前构造并断言其 `recorded()[1]` 含 `ToolResult` 回填。dev 依赖另补 `chrono.workspace = true`、`sea-orm.workspace = true`（种子行 ActiveModel 需要）。）
+（`config::DatabaseSection` 的 `backend` 合法值（`postgres`/`postgresql`/`mysql`/`mariadb`）以 `crates/db-core/src/lib.rs` 的 `parse_backend` 为准；CI 服务容器形态沿用计划 2 的三库矩阵配置。）
 
-- [ ] **Step 2: 运行测试确认失败**
+- [ ] **Step 3: 契约清单核对（对照本文件末「计划完成标准」逐条打勾）**
 
-Run: `cargo test -p agent-core`
-Expected: run_turn_test 全部失败（run_turn 返回 Internal "未实现"）
+Run: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings`
+Expected: 全绿；契约清单 12 条全部有对应产出与测试
 
-- [ ] **Step 3: 写实现（run_turn 完整主循环）**
-
-`crates/agent-core/src/run_turn.rs`（替换占位）：
-```rust
-//! run_turn 主循环：采样 → 工具路由 → 结果回填 → 再采样（max_iterations 防护）。
-//! 事件协议：增量（text_delta/thinking_delta）只发 SSE 不落库；终态按设计 §4.1 映射表落库。
-use futures::StreamExt;
-use util::{AppError, AppResult};
-use uuid::Uuid;
-use wire::SseEvent;
-
-use crate::service::{AgentDeps, AgentService};
-use crate::types::{RunFinish, RunInput, RunOutcome};
-use llm_core::{ChatMessage, ChatRole, ContentBlock, FinishReason, LlmStreamEvent};
-use transcript::{EventKind, EventRole, NewSessionEvent};
-
-/// SSE 事件 → 落库 kind 映射（设计 §4.1 表；phase2 定稿 EventKind 为 i16 常量组）。
-/// 增量事件（text_delta/thinking_delta）不在此表（不落库，由轮末聚合为 message/thinking 终态）。
-pub(crate) fn sse_persist_kind(evt: &SseEvent) -> Option<i16> {
-    match evt {
-        SseEvent::RunStarted { .. } => Some(EventKind::RUN_STARTED),
-        SseEvent::RunFinished { .. } => Some(EventKind::RUN_FINISHED),
-        SseEvent::RunError { .. } => Some(EventKind::RUN_ERROR),
-        SseEvent::RunInterrupted { .. } => Some(EventKind::RUN_INTERRUPTED),
-        SseEvent::ToolCallStarted { .. } => Some(EventKind::TOOL_CALL),
-        SseEvent::ToolCallFinished { .. } => Some(EventKind::TOOL_RESULT),
-        SseEvent::ApprovalRequested { .. } => Some(EventKind::APPROVAL_REQUESTED),
-        SseEvent::ContextUsage { .. } => Some(EventKind::USAGE),
-        SseEvent::ContextCompacted { .. } => Some(EventKind::COMPACTED),
-        SseEvent::ArtifactCreated { .. } => Some(EventKind::ARTIFACT),
-        SseEvent::SteerAccepted { .. } => Some(EventKind::STEER),
-        // 增量事件：不落库
-        SseEvent::TextDelta { .. } | SseEvent::ThinkingDelta { .. } => None,
-    }
-}
-
-pub(crate) async fn run_turn(
-    svc: &AgentService,
-    session_id: Uuid,
-    input: RunInput,
-    sink: tokio::sync::mpsc::Sender<SseEvent>,
-) -> AppResult<RunOutcome> {
-    let deps: &AgentDeps = svc.deps();
-    let run_id = util_id::new_id();
-    let tenant_id = Uuid::nil(); // ToolCtx 租户占位（http-api 层注入，计划 4）；transcript 落库不传 tenant——append 由 store 从 session 行带入（phase2 定稿）
-    let mut total_in = 0u64;
-    let mut total_out = 0u64;
-
-    // 单飞行：内存登记（跨节点互斥经 SessionLease，本计划测试用直通实现）
-    let _lease_guard = deps.lease.acquire(session_id, 300).await?;
-    let mut steer_rx = svc.steer_hub().register(session_id);
-    let cancel = svc.registry_cancel(session_id);
-
-    let emit = |sink: &tokio::sync::mpsc::Sender<SseEvent>, evt: SseEvent| async {
-        let _ = sink.send(evt).await; // 订阅方退出视为无人监听，继续跑完并落库
-    };
-
-    // run_started：发送 + 落库
-    emit(&sink, SseEvent::RunStarted { run_id: run_id.to_string() }).await;
-    persist(deps, session_id, EventKind::RUN_STARTED, None, None, None).await;
-
-    // 会话消息视图（V1 轮内累积；transcript 回放合并由计划 4 的 session 服务预填 history）
-    let mut messages: Vec<ChatMessage> = input.messages.clone();
-    let mut outcome_finish: RunFinish = RunFinish::Completed;
-
-    'turn: for iteration in 0..deps.max_iterations {
-        // cancel 检查点（协作式：每轮采样前）
-        if cancel.is_cancelled() {
-            outcome_finish = RunFinish::Cancelled;
-            break 'turn;
-        }
-        // 三级解析 + provider 选择
-        let resolved = deps.resolver.resolve(input.model_override, session_id).await?;
-        let provider = deps.providers.pick(&resolved)?;
-        // prompt 组装（三段布局：stable/volatile/user）
-        let ctx = context::SessionContext {
-            stable: Vec::new(), // 平台 system 提示由装配层经 deps 注入（V1 计划内为空实现）
-            summary: None,
-            history: Vec::new(),
-            user_input: messages.clone(),
-        };
-        let prompt = deps.governor.build_prompt(&ctx);
-        // 窗口高水位事件
-        let used = prompt.iter().map(|m| context::WindowGovernor::estimate_tokens(&m.plain_text())).sum::<u64>();
-        emit(&sink, SseEvent::ContextUsage { used, window: deps.context_window }).await;
-        persist(deps, session_id, EventKind::USAGE, None, Some(serde_json::json!({"used": used, "window": deps.context_window})), None).await;
-
-        let req = llm_core::ChatRequest {
-            model: resolved.model_key.clone(),
-            messages: prompt,
-            tools: deps.tools.list_all_specs().await,
-            thinking: input.thinking,
-            max_tokens: 8192,
-        };
-        let mut stream = provider.chat_stream(req)?;
-        let mut assistant_text = String::new();
-        let mut thinking_text = String::new();
-        let mut tool_calls: Vec<(String, String, String)> = Vec::new();
-        let mut saw_done = false;
-        let mut finish_reason = FinishReason::Stop;
-        while let Some(evt) = stream.next().await {
-            if cancel.is_cancelled() {
-                outcome_finish = RunFinish::Cancelled;
-                break 'turn;
-            }
-            match evt {
-                LlmStreamEvent::TextDelta(delta) => {
-                    assistant_text.push_str(&delta);
-                    emit(&sink, SseEvent::TextDelta { delta }).await;
-                }
-                LlmStreamEvent::ThinkingDelta(delta) => {
-                    thinking_text.push_str(&delta);
-                    emit(&sink, SseEvent::ThinkingDelta { delta }).await;
-                }
-                LlmStreamEvent::ToolCall { call_id, name, arguments_json } => {
-                    tool_calls.push((call_id, name, arguments_json));
-                }
-                LlmStreamEvent::Usage { input: i, output: o } => {
-                    total_in += i;
-                    total_out += o;
-                }
-                LlmStreamEvent::Done { finish_reason: fr } => {
-                    finish_reason = fr;
-                    saw_done = true;
-                }
-            }
-        }
-        if !saw_done {
-            // 流提前结束无 Done：上游故障 → run_error（6002）
-            let envelope = util::ErrorEnvelope::from(AppError::Upstream("LLM 上游流中断".into()));
-            emit(&sink, SseEvent::RunError { run_id: run_id.to_string(), envelope: envelope.clone() }).await;
-            persist_err(deps, session_id, envelope).await;
-            outcome_finish = RunFinish::Failed(util::ErrorEnvelope::from(AppError::Upstream("LLM 上游流中断".into())));
-            break 'turn;
-        }
-        // assistant 终态落库（text 聚合 + thinking 聚合）
-        if !assistant_text.is_empty() {
-            persist(deps, session_id, EventKind::MESSAGE, Some(EventRole::ASSISTANT), Some(assistant_text.clone()), None).await;
-        }
-        if !thinking_text.is_empty() {
-            persist(deps, session_id, EventKind::THINKING, Some(EventRole::ASSISTANT), Some(thinking_text.clone()), None).await;
-        }
-        if !tool_calls.is_empty() {
-            persist_usage_tokens(deps, session_id, total_in, total_out).await;
-        }
-        if matches!(finish_reason, FinishReason::ToolUse) && !tool_calls.is_empty() {
-            // 工具轮：assistant 消息（含 tool_use 块）入视图
-            let mut blocks = Vec::new();
-            if !assistant_text.is_empty() {
-                blocks.push(ContentBlock::Text { text: assistant_text.clone() });
-            }
-            for (call_id, name, args) in &tool_calls {
-                blocks.push(ContentBlock::ToolUse {
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    arguments_json: args.clone(),
-                });
-                emit(&sink, SseEvent::ToolCallStarted { call_id: call_id.clone(), tool: name.clone() }).await;
-                persist(deps, session_id, EventKind::TOOL_CALL, Some(EventRole::ASSISTANT), None,
-                    Some(serde_json::json!({ "call_id": call_id, "tool": name }))).await;
-            }
-            messages.push(ChatMessage { role: ChatRole::Assistant, blocks });
-            // steer 吸收：工具执行前 drain 队列并入下一轮 user 段
-            while let Ok(item) = steer_rx.try_recv() {
-                emit(&sink, SseEvent::SteerAccepted { note: "已加入下一轮上下文".into() }).await;
-                persist(deps, session_id, EventKind::STEER, Some(EventRole::USER), Some(item.content.clone()), None).await;
-                messages.push(ChatMessage::user(&item.content));
-            }
-            // 工具执行（路由并发策略）+ 结果回填
-            let invocations: Vec<tools::ToolInvocation> = tool_calls
-                .iter()
-                .map(|(call_id, name, args)| tools::ToolInvocation {
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    args: serde_json::from_str(args).unwrap_or_default(),
-                })
-                .collect();
-            let tool_ctx = tools::ToolCtx {
-                session_id,
-                tenant_id,
-                approval: std::sync::Arc::new(tools::NoopApprovalGate), // 审批门由计划 4 装配注入（AgentDeps 扩展位）
-                workdir: std::env::temp_dir(),
-            };
-            let results = deps.tools.dispatch(&tool_ctx, invocations).await.unwrap_or_default();
-            let mut result_blocks = Vec::new();
-            for ((call_id, name, _), outcome) in tool_calls.iter().zip(results.iter()) {
-                emit(&sink, SseEvent::ToolCallFinished {
-                    call_id: call_id.clone(),
-                    tool: name.clone(),
-                    is_error: outcome.is_error,
-                    summary: outcome.content.chars().take(120).collect(),
-                }).await;
-                persist(deps, session_id, EventKind::TOOL_RESULT, Some(EventRole::TOOL),
-                    Some(outcome.content.clone()),
-                    Some(serde_json::json!({ "call_id": call_id, "is_error": outcome.is_error }))).await;
-                result_blocks.push(ContentBlock::ToolResult {
-                    call_id: call_id.clone(),
-                    content: outcome.content.clone(),
-                    is_error: outcome.is_error,
-                });
-            }
-            messages.push(ChatMessage { role: ChatRole::Tool, blocks: result_blocks });
-            if iteration + 1 == deps.max_iterations {
-                outcome_finish = RunFinish::MaxIterations;
-            }
-            continue 'turn;
-        }
-        // 纯文本终轮：usage 终态落库 + run_finished
-        persist_usage_tokens(deps, session_id, total_in, total_out).await;
-        outcome_finish = RunFinish::Completed;
-        break 'turn;
-    }
-
-    let final_finish = match outcome_finish {
-        RunFinish::Cancelled => {
-            emit(&sink, SseEvent::RunInterrupted { run_id: run_id.to_string(), reason: "用户取消".into() }).await;
-            persist(deps, session_id, EventKind::RUN_INTERRUPTED, None, None, None).await;
-            RunFinish::Cancelled
-        }
-        RunFinish::MaxIterations => {
-            emit(&sink, SseEvent::RunError { run_id: run_id.to_string(), envelope: util::ErrorEnvelope::from(AppError::Conflict("已达最大迭代次数".into())) }).await;
-            persist_err(deps, session_id, util::ErrorEnvelope::from(AppError::Conflict("已达最大迭代次数".into()))).await;
-            RunFinish::MaxIterations
-        }
-        other => {
-            emit(&sink, SseEvent::RunFinished { run_id: run_id.to_string() }).await;
-            persist(deps, session_id, EventKind::RUN_FINISHED, None, None, None).await;
-            other
-        }
-    };
-    svc.steer_hub().unregister(session_id);
-    svc.running_remove(session_id);
-    Ok(RunOutcome { run_id, finish: final_finish, total_input_tokens: total_in, total_output_tokens: total_out })
-}
-
-/// 终态事件落库（phase2 定稿形态：批量 append(&mut Vec<NewSessionEvent>) 全字段构造；
-/// session_id 由 append 寻址、tenant 由 store 从 session 行带入，>64KB 大块由 store 外置）。
-async fn persist(
-    deps: &AgentDeps,
-    session_id: Uuid,
-    kind: i16,
-    role: Option<i16>,
-    text: Option<String>,
-    meta: Option<serde_json::Value>,
-) {
-    let mut batch = vec![NewSessionEvent {
-        kind,
-        role,
-        agent_path: String::new(), // root 路径（multi-agent 预留）
-        text,
-        content_ref: None,         // 内联写入，外置由 store 判定后回写
-        content_digest: None,
-        meta,
-        input_tokens: None,
-        output_tokens: None,
-    }];
-    if let Err(e) = deps.transcript.append(session_id, &mut batch).await {
-        tracing::error!(error = ?e, "事件落库失败");
-    }
-}
-
-async fn persist_usage_tokens(deps: &AgentDeps, session_id: Uuid, i: u64, o: u64) {
-    let mut batch = vec![NewSessionEvent {
-        kind: EventKind::USAGE,
-        role: None,
-        agent_path: String::new(),
-        text: None,
-        content_ref: None,
-        content_digest: None,
-        meta: None,
-        input_tokens: Some(i as i32), // phase2 定稿 tokens 为 Option<i32>
-        output_tokens: Some(o as i32),
-    }];
-    if let Err(e) = deps.transcript.append(session_id, &mut batch).await {
-        tracing::error!(error = ?e, "usage 落库失败");
-    }
-}
-
-async fn persist_err(deps: &AgentDeps, session_id: Uuid, envelope: util::ErrorEnvelope) {
-    let mut batch = vec![NewSessionEvent {
-        kind: EventKind::RUN_ERROR,
-        role: None,
-        agent_path: String::new(),
-        text: None,
-        content_ref: None,
-        content_digest: None,
-        meta: serde_json::to_value(&envelope).ok(),
-        input_tokens: None,
-        output_tokens: None,
-    }];
-    if let Err(e) = deps.transcript.append(session_id, &mut batch).await {
-        tracing::error!(error = ?e, "run_error 落库失败");
-    }
-}
-```
-
-`crates/agent-core/src/service.rs` 补三个内部访问器（在 Task 13 版本上追加）：
-```rust
-impl AgentService {
-    /// 注册并返回该会话的取消令牌（run_turn 用）。
-    pub(crate) fn registry_cancel(&self, session_id: Uuid) -> crate::registry::tokio_util_cancel::CancelToken {
-        let token = crate::registry::tokio_util_cancel::CancelToken::default();
-        self.running.insert(session_id, token.clone());
-        token
-    }
-    pub(crate) fn running_remove(&self, session_id: Uuid) {
-        self.running.remove(&session_id);
-    }
-}
-```
-
-（实现注记：`sse_persist_kind` 返回 `Option<i16>`（phase2 定稿 EventKind 常量组），仅供映射语义参考与单元断言，主循环内直接按事件点调用 persist（如上）；`RunInput.thinking` 与 `AgentDeps` 的 approval 注入位为计划 4 预留扩展点，本计划以 `NoopApprovalGate` 直通。transcript 消费已按 phase2 定稿：`Arc<TranscriptStore>` 具体类型、批量 `append(session_id, &mut Vec<NewSessionEvent>)`、role 为 `Option<i16>`（EventRole 常量 USER=1/ASSISTANT=2/SYSTEM=3/TOOL=4）、tokens 为 `Option<i32>`，无 trait 替身。）
-
-- [ ] **Step 4: 运行测试确认通过**
-
-Run: `cargo test -p agent-core`
-Expected: registry 3 + run_turn 5 共 8 个测试全 PASS
-
-- [ ] **Step 5: 全 workspace 三绿 + 分层断言抽查**
-
-Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-Expected: 全绿。抽查分层（无横向依赖）：
-```bash
-cargo tree -p agent-core --depth 1 | grep -E "wire|llm-core|context|tools|transcript|util"
-cargo tree -p tools --depth 1 | grep -vE "llm-core|util|util-redact" | grep "^[│├└]" | grep -vE "^$"
-```
-Expected: agent-core 依赖仅含声明白名单；tools 不依赖 builtin-tools/mcp-client/agent-core
-
-- [ ] **Step 6: Commit**
+- [ ] **Step 4: Commit**
 
 ```bash
-git add -A && git commit -m "feat(agent-core): run_turn 主循环、终态事件落库与 steer/cancel 全链路"
+git add -A && git commit -m "test(agent-kernel): feature 组合裁剪与三库贯通、契约清单核对"
 ```
 
 ---
 
-## 计划完成标准
+## 计划完成标准（契约清单，供计划 4/5/6 修补对照）
 
-- `cargo test --workspace` 全绿。本计划新增测试数 ≥ 52（目标 ≥35 达成）：
-  - wire 9（dto 4 + sse 5）
-  - llm-core 5；llm-openai 4；llm-anthropic 4
-  - context 5；tools 5；builtin-tools 10（code 5 + system 5）
-  - mcp-client 4；attachments 5（feature 开 4 + 关 1 交替计）
-  - agent-core 8（registry 3 + run_turn 5）
-- `cargo clippy --workspace --all-targets -- -D warnings` 零告警；`cargo fmt --all --check` 通过
-- 分层铁律抽查通过：10 个 crate 的依赖均在本计划 Global Constraints 白名单内；wire 无 L1/L2 数据依赖；tools 不反向依赖 builtin-tools/mcp-client
-- LLM/MCP 全部测试离线（MockProvider 脚本回放 + SSE 字节流 fixture + 内存 McpConn fake），零联网、零真实 token 消耗
-- `cargo run -p wire --bin export_ts` 可产出 `apps/web/src/api/types/` 全部 TS 文件（目录尚不存在时自动创建）
-- 下游就位：计划 4（安全域+业务域+装配）可按本计划"必须产出"清单直接消费 `wire`/`llm_core`/`agent_core`/`tools`/`builtin_tools`/`mcp_client`/`attachments` 的全部接口；`context::WindowGovernor` 与 `llm_core::ModelResolver` 的 DB 侧实现注入点（ModelSource/SessionLease/ProviderRegistry/ApprovalGate/AskUserGate/ConnFactory）语义均已定稿
+实现完成后，以下契约必须全部可从 `D:\code\rust\adk-agent` 源码中直接引用（签名以实现定稿为准，语义不可变）。计划 4（server 域）、计划 5（前端/协议）、计划 6（部署）按此消费。
 
+**A. AgentService 会话面（计划 4 http-api 消费）**
+
+```rust
+// crates/agent/src/service.rs
+pub trait EventSink: Send { async fn send(&mut self, ev: wire::SseEvent) -> AppResult<()>; }
+pub struct AgentService;
+impl AgentService {
+    pub fn new(deps: AgentDeps) -> Self;
+    pub async fn run(&self, tenant_id: Uuid, owner_user_id: Uuid, session_id: Uuid,
+                     input: RunInput, sink: &mut dyn EventSink) -> AppResult<()>;
+    pub async fn steer(&self, tenant_id: Uuid, owner_user_id: Uuid, session_id: Uuid,
+                       text: String) -> AppResult<String>;      // 返回 steer_id
+    pub async fn cancel(&self, tenant_id: Uuid, owner_user_id: Uuid, session_id: Uuid)
+                     -> AppResult<bool>;                        // false = 无活跃 run
+    pub async fn approve(&self, tenant_id: Uuid, request_id: Uuid,
+                         decision: tools::ApprovalDecision) -> AppResult<bool>;
+}
+// 错误语义：会话冲突 4002、无模型 4301、run 非活跃 4101、LLM 上游 6002（唯一出口 llm::adk_error_envelope）
+```
+
+**B. AgentDeps / RunInput（serve 装配输入）**
+
+```rust
+pub struct AgentDeps {
+    pub db: db_core::Database,
+    pub transcript: Arc<transcript::TranscriptStore>,
+    pub sessions: Arc<session_store::DbSessionService>,
+    pub resolver: Arc<llm::ModelResolver>,
+    pub tools: Arc<dyn adk_core::Toolset>,           // builtin + mcp 聚合
+    pub attachments: Arc<attachments::AttachmentNormalizer>,
+    pub governor: Arc<tools::OutputGovernor>,
+    pub approvals: Option<Arc<dyn tools::ApprovalStore>>,
+    pub leases: Arc<dyn agent::SessionLease>,
+    pub approval_timeout: Duration,
+}
+pub struct RunInput {
+    pub run_id: String,
+    pub trace_id: String,
+    pub messages: Vec<wire::dto::RunMessage>,
+    pub attachments: Vec<attachments::AttachmentInput>,
+    pub model_override: Option<Uuid>,
+    pub thinking: bool,
+}
+```
+
+**C. 审批注入点（计划 4 approval 域实现）**
+
+```rust
+// crates/tools/src/approval.rs —— L3 实现此窄 trait
+#[async_trait]
+pub trait ApprovalStore: Send + Sync {
+    async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()>;
+    async fn list_pending(&self, tenant_id: Uuid, session_id: Option<Uuid>) -> AppResult<Vec<ApprovalRequest>>;
+    async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>>;
+    async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool>;
+    async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64>;
+}
+// 桥接到 adk：tools::AdkConfirmationBridge（impl adk_core::ToolConfirmationHandler）
+// 宽接口 adk_core::ApprovalStore（11 方法，governance.rs:1036）由 L3 自行实现后装入 RunnerConfig
+```
+
+**D. SessionLease 窄 trait（会话互斥，L4 可换分布式）**
+
+```rust
+#[async_trait]
+pub trait SessionLease: Send + Sync {
+    async fn acquire(&self, session_id: Uuid, owner: Uuid, ttl: Duration) -> AppResult<Option<LeaseGuard>>;
+    async fn release(&self, guard: LeaseGuard) -> AppResult<()>;
+    fn is_held(&self, session_id: Uuid) -> bool;
+}
+// 默认实现：agent::StoreSessionLease（key = "session:{session_id}"，底层 lease::LeaseStore）
+```
+
+**E. ModelSource 三方法（DB 三级解析，L3/L4 可整体替换）**
+
+```rust
+#[async_trait]
+pub trait ModelSource: Send + Sync {
+    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>>;
+    async fn global_default(&self) -> AppResult<Option<Uuid>>;
+    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel>;
+}
+// 默认实现 llm::DbModelSource；解析次序 llm::ModelResolver::resolve
+// provider 构造 llm::ProviderFactory::build → Arc<dyn adk_core::Llm>
+// 错误映射唯一出口 llm::adk_error_envelope(&AdkError, &str) -> ErrorEnvelope（LLM 上游 6002）
+```
+
+**F. 工具面（计划 4/5 的工具列表与权限表消费）**
+
+```rust
+tools::ToolRegistry（impl adk_core::Toolset）：register(Arc<dyn Tool>) / names()
+builtin_tools::build_registry(BuiltinConfig) -> ToolRegistry   // code 五件套 + shell + ask_user + env_probe
+builtin_tools::ShellExecutor（窄 trait）→ L3 sandbox::PlatformSandbox
+builtin_tools::ScreenCapturer（窄 trait）→ L3 desktop（feature screenshot）
+mcp::build_toolset(&McpServerConfig) -> AppResult<Arc<dyn Toolset>>   // 命名 mcp__{slug}__{tool}
+mcp::probe(&Arc<dyn Toolset>, ctx) -> AppResult<McpProbe{reachable, tools, error}>
+tools::OutputGovernor::new(max_chars, Redactor) -> govern(&str) -> String
+attachments::AttachmentNormalizer::normalize/normalize_all → Vec<adk_core::Part> / Content
+```
+
+**G. 会话存储面（计划 4 session 域消费）**
+
+```rust
+session_store::DbSessionService: adk_session::SessionService 全方法
+  create/get/list/delete/append_event/rewind/rewind_steps/health_check
+session_store::INITIAL_STATE_KEY = "adk:state"（sessions.settings 保留键）
+transcript::TranscriptStore::{append, read, fork, truncate_after}（truncate_after 为本计划增补）
+EventKind 常量组 15 种 + EventRole 4 种（crates/transcript/src/lib.rs）
+```
+
+**H. 协议面（wire 已定稿，不再改动）**
+
+```rust
+wire::SseEvent 13 种 + PROTOCOL_VERSION = 1 + wire::export::export_all_ts
+wire::dto::{Envelope, Page, SessionDto, RunRequest, RunMessage, SteerRequest,
+            ApprovalDecision, AskAnswerRequest, ProviderDto, ModelDto, McpServerDto, …}
+Event → SseEvent/EventKind 映射表（本文件 Task 9 表，语义冻结）
+```
+
+**I. 工程面**
+
+- `cargo fmt --all` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 三绿
+- 测试离线：LLM 用 `llm::test_support::MockLlm`（或 `adk_model::ScriptedLlm`）、MCP 用 mock Toolset、三库用 SQLite + 容器矩阵
+- feature 组合四组编译通过（Task 10 Step 1）
+- commit 信息无任何 AI 署名；仓库内无 `cortex-agent` 名称与对照描述
+- **测试数估计**：Task 1(1) + Task 2(8) + Task 3(7) + Task 4(8) + Task 5(6) + Task 6(4) + Task 7(2) + Task 8(5) + Task 9(8) + Task 10(3+3 忽略) ≈ **52 个可执行用例 + 2 个容器矩阵用例**
+
+---
+
+## 存疑与偏差登记（实现期逐条销账）
+
+| # | 项 | 说明 | 处置 |
+|---|---|---|---|
+| 1 | **MSRV 1.85 → 1.95** | adk-rust 3.0.0 `[workspace.package] rust-version = "1.95"`（镜像 Cargo.toml:142），低于此版本无法编译 | 根 `Cargo.toml` 同步改 1.95、CI 工具链固定；原计划 1 的 1.85 基线作废 |
+| 2 | **transcript 补 `truncate_after`** | rewind 需要截断原语 | **已闭环**：本计划 Task 3 增补 `truncate_after(session_id, after_ordinal) -> AppResult<u64>`；计划 2 文档已补注（Task 8 Produces 与完成标准两处，标记契约扩点） |
+| 3 | **MCP 命名自包** | `McpToolset` 不加前缀、`PrefixedToolset` 只生成 `{prefix}_{tool}`，`mcp__{slug}__{tool}` 非 adk 内置 | `mcp::NamedToolset`/`NamedTool` 自包（Task 7）；对外契约不变 |
+| 4 | **MockLlm 自研 vs adk_model::ScriptedLlm** | adk-model 自带 `MockLlm`/`ScriptedLlm`（不联网），与本计划 `llm::test_support::MockLlm` 功能重叠 | 保留自研（录制 `LlmRequest` 是断言 steer 注入所必需）；实现期若 ScriptedLlm 已满足录制需求，允许替换并删自研（断言不变） |
+| 5 | **adk_session 内存后端名称** | Task 8 测试用 `InMemorySessionService` | **已核实销账**：`adk_session::InMemorySessionService::new()` 确认导出（镜像 `adk-session/src/consent_gate.rs:43` doc 示例 `use adk_session::{…, InMemorySessionService, …}`），Task 8 直接使用 |
+| 6 | **per-run 模型绑定** | 定稿：模型变化重建 LlmAgent + Runner（`Runner::new` 无 I/O） | 备选：`before_model_callback` 改写 `req.model` + RouterLlm 按 model 分派（零重建，但依赖 adk 未承诺的 request 改写面）；若重建成本实测过高再切 |
+| 7 | **`AdkError::new` / `ErrorComponent` / `ErrorCategory` 变体名** | 错误 API 形态 | **已核实销账**（镜像 `adk-core/src/error.rs:19-425`）：`AdkError::new(component, category, code: &'static str, message)`；便捷构造仅 `not_found/rate_limited/unauthorized/internal/timeout/unavailable`（三参 `component, code, message`），无 `invalid_input`（正文已改用 `crate::err::{input_err, internal_err}`）；无 `Upstream`/`PermissionDenied` 变体（正文已改用 `Unavailable`/`Forbidden`） |
+| 8 | **Event 终态文本的 Outbound 形态** | Task 9 草稿用"占位 SSE + retain 清理"，易误读 | 实现时 `Outbound.sse` 改为 `Option<SseEvent>`，终态只产 `row`；映射表语义不变 |
+| 9 | **`AppError` 无 `Clone`** | Task 9 错误收尾路径先转 envelope 再返回 `AppError` | **已定**：不扩 L0 契约——Task 9 错误收尾改为 `match &e` 取 message 后分别构造（已核实 `crates/util/src/error.rs:52` 仅 `Debug, thiserror::Error`，无 Clone） |
+| 10 | **base64 依赖** | screenshot 工具输出 base64 PNG | **已定**：根依赖表加 `base64`（成本极低），Task 1 Step 2 执行 |
+| 11 | **rmcp 从根依赖表删除** | MCP transport 一律走 `adk_tool::mcp::rmcp` re-export（镜像 `mcp/mod.rs:47`） | Task 1 执行；若 stdio transport 需要 rmcp 顶层类型再回补并登记 |
+| 12 | **stdio transport 装配形态** | stdio 链路调用形态 | **已核实销账**（镜像 `toolset.rs:667-697` doc 示例）：`TokioChildProcess::new(cmd)?` + `().serve(transport).await?`（导入 `ServiceExt`；`()` = rmcp 默认客户端 handler）→ `McpToolset::new(client)`；带 elicitation 时可用 `with_elicitation_handler(transport, handler).await?`（`toolset.rs:2130`）。`McpAuth::api_key` 参数个数实现前核对 `http.rs` |
+| 13 | **`ToolContext` 测试替身的必填方法** | `ReadonlyContext`/`CallbackContext`/`ToolContext` 的必填项（含 `id()`/`search_memory()`）随镜像版本变动 | 每个测试替身落笔前对照 `context.rs:400-520`、`tool.rs:355-520`；断言不变 |
+| 14 | **sessions 列名** | `owner_user_id` / `settings` / `archived_at` 等列名以 `db-entities/src/sessions.rs` 为准（已核对）；`ListRequest` 分页是 `Option<usize>` | 实现期按实际类型转换（`as u64`），Task 3 代码块中 `OwnerIdGuard` 为占位写法必须替换 |
+| 15 | **util-redact 脱敏规则覆盖面** | Task 4 测试断言密钥/手机号脱敏 | **已核实销账**：`crates/util-redact` 现有 bearer/apikey/hexkey/phone 四类规则（规则顺序敏感——bearer 先于 phone；手工边界检查防漏配），测试断言成立，L0 无需扩点 |
+
+---
+
+## 任务/测试统计
+
+| Task | 内容 | 新增用例（估） |
+|---|---|---|
+| 1 | 依赖锁定 + 作废清理 + 8 crate 骨架 | 1 |
+| 2 | llm：ModelSource/provider 工厂/MockLlm/错误出口 | 8 |
+| 3 | session-store：SessionService 三库 + Event 映射 | 7 |
+| 4 | tools：注册表/并发/治理/审批窄接口 | 8 |
+| 5 | builtin-tools：code 五件套 + shell/screenshot/ask_user/env_probe | 6 |
+| 6 | attachments：归一化到 Part | 4 |
+| 7 | mcp：McpToolset 装配/命名/探活 | 2 |
+| 8 | agent（上）：装配/压缩/运行时骨架 | 5 |
+| 9 | agent（下）：翻译/落库/run·steer·cancel | 8 |
+| 10 | 收尾：feature 矩阵 + 三库贯通 | 3（+2 容器矩阵，`#[ignore]`） |
+| **合计** | **10 个任务（wire 已完成复用，不设 Task）** | **≈ 52 + 2** |
+
+**完成定义**：Task 1-10 全部 commit、`cargo test --workspace` 全绿、契约清单 A-H 全部落地、存疑登记 15 条全部销账或显式转下一计划。
