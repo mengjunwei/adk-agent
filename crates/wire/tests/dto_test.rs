@@ -7,15 +7,19 @@ fn envelope_wraps_data_in_camel_case() {
     assert_eq!(json["code"], 0);
     assert!(json.get("message").is_some());
     assert_eq!(json["data"], 42);
-    // TODO(task-3): wire::sse 模块在 Task 3 才存在，以下 8 行届时恢复
     // 错误信封复用 util::ErrorEnvelope 结构
-    // let err = wire::sse::SseEvent::RunError {
-    //     run_id: "r-1".into(),
-    //     envelope: util::ErrorEnvelope { code: 6002, message: "上游异常".into(), detail: None, trace_id: "t-1".into() },
-    // };
-    // let j = serde_json::to_value(&err).unwrap_or_default();
-    // assert_eq!(j["type"], "run_error");
-    // assert_eq!(j["envelope"]["traceId"], "t-1");
+    let err = wire::sse::SseEvent::RunError {
+        run_id: "r-1".into(),
+        envelope: util::ErrorEnvelope {
+            code: 6002,
+            message: "上游异常".into(),
+            detail: None,
+            trace_id: "t-1".into(),
+        },
+    };
+    let j = serde_json::to_value(&err).unwrap_or_default();
+    assert_eq!(j["type"], "run_error");
+    assert_eq!(j["envelope"]["traceId"], "t-1");
 }
 
 #[test]
