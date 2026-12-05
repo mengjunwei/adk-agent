@@ -41,6 +41,9 @@ pub async fn build_toolset(cfg: &McpServerConfig) -> AppResult<Arc<dyn Toolset>>
             for (k, v) in env {
                 cmd.env(k, v);
             }
+            // 纵深防御：rmcp ChildWithCleanup::Drop 与 McpToolset::close 均会杀子进程，
+            // kill_on_drop 兜底 tokio Child 句柄自身被丢弃的场景
+            cmd.kill_on_drop(true);
             let transport = adk_tool::mcp::rmcp::transport::TokioChildProcess::new(cmd)
                 .map_err(|e| AppError::Upstream(format!("stdio 启动失败：{e}")))?;
             let client = ()

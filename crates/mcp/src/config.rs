@@ -33,8 +33,11 @@ pub struct McpServerConfig {
 
 impl McpServerConfig {
     pub fn validate_slug(&self) -> util::AppResult<()> {
+        // 禁止连续下划线：全名 `mcp__{slug}__{tool}` 以 `__` 为分界，slug 含 `__`
+        // 会使解析归属歧义（权限表按 slug 归属即错乱）。
         let ok = !self.slug.is_empty()
             && self.slug.len() <= 64
+            && !self.slug.contains("__")
             && self
                 .slug
                 .chars()
@@ -43,7 +46,7 @@ impl McpServerConfig {
             Ok(())
         } else {
             Err(util::AppError::Invalid(
-                "slug 必须是 [a-z0-9_-]{1,64}".into(),
+                "slug 必须是 [a-z0-9_-]{1,64} 且不含连续下划线".into(),
             ))
         }
     }
