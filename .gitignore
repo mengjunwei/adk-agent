@@ -2,3 +2,7 @@
 /dist
 *.local.toml
 .superpowers/
+node_modules/
+/apps/web/dist
+*.tsbuildinfo
+

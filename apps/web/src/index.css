@@ -1,0 +1,10 @@
+@import 'tailwindcss';
+
+/* Tailwind 4 零配置主题变量：品牌色与界面底色在此定义 */
+@theme {
+  --color-brand-50: #f0f7ff;
+  --color-brand-500: #3b82f6;
+  --color-brand-700: #1d4ed8;
+  --color-surface: #ffffff;
+  --color-canvas: #f8fafc;
+}
