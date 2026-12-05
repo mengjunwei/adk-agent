@@ -8,6 +8,12 @@ use sea_orm::ActiveModelTrait;
 use uuid::Uuid;
 
 async fn setup() -> (ArtifactService, Uuid, Uuid) {
+    let (svc, tenant, owner, _db) = setup_full().await;
+    (svc, tenant, owner)
+}
+
+/// 带 db 句柄的完整夹具：供需要补插 sessions 行（FK 挂载链路）的测试使用。
+async fn setup_full() -> (ArtifactService, Uuid, Uuid, db_core::Database) {
     let file = std::env::temp_dir().join(format!("adk-artifact-{}.db", Uuid::now_v7().simple()));
     // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
     let dsn = format!(
@@ -43,7 +49,7 @@ async fn setup() -> (ArtifactService, Uuid, Uuid) {
     // solo 默认本地盘：endpoint 空 → 系统临时目录 adk-objects（key 含 UUID 不会互踩）
     let storage = storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("存储初始化失败: {e}"));
-    (ArtifactService::new(storage, db), tenant, owner)
+    (ArtifactService::new(storage, db.clone()), tenant, owner, db)
 }
 
 #[test]
@@ -131,4 +137,57 @@ async fn read_denies_other_user_without_admin() {
         svc.read(tenant, other, true, id).await.is_ok(),
         "管理员代读允许"
     );
+}
+
+#[tokio::test]
+async fn store_with_session_mounts_and_delete_roundtrips() {
+    // 挂载 Some(session) 成功（FK 链路）+ delete 行先删后对象删（读回 NotFound）
+    let (svc, tenant, owner, db) = setup_full().await;
+    // FK 父行 sessions：挂载 Some(session) 的归属链路
+    let session_id = Uuid::now_v7();
+    db_entities::sessions::ActiveModel {
+        id: sea_orm::Set(session_id),
+        tenant_id: sea_orm::Set(tenant),
+        owner_user_id: sea_orm::Set(owner),
+        title: sea_orm::Set(Some("挂载目标".into())),
+        model_id: sea_orm::Set(None),
+        settings: sea_orm::Set(None),
+        source: sea_orm::Set(1),
+        fork_session_id: sea_orm::Set(None),
+        fork_ordinal: sea_orm::Set(None),
+        last_active_at: sea_orm::Set(chrono::Utc::now()),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+        updated_at: sea_orm::Set(chrono::Utc::now()),
+        archived_at: sea_orm::Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 sessions 失败: {e}"));
+    let ack = svc
+        .store(
+            tenant,
+            owner,
+            Some(session_id),
+            "报告.pdf",
+            b"%PDF-1.4 fake".to_vec(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("挂载上传失败: {e}"));
+    assert_eq!(ack.mime, "application/pdf");
+    let aid = uuid::Uuid::parse_str(&ack.id).unwrap_or_else(|e| panic!("ack.id 非法: {e}"));
+    let (bytes, mime) = svc
+        .read(tenant, owner, false, aid)
+        .await
+        .unwrap_or_else(|e| panic!("代理读失败: {e}"));
+    assert_eq!(bytes, b"%PDF-1.4 fake");
+    assert_eq!(mime, "application/pdf");
+    svc.delete(tenant, aid)
+        .await
+        .unwrap_or_else(|e| panic!("删除失败: {e}"));
+    assert!(
+        svc.read(tenant, owner, false, aid).await.is_err(),
+        "删除后读应 NotFound"
+    );
+    // 二次删除同 id → NotFound（幂等语义一致）
+    assert!(svc.delete(tenant, aid).await.is_err());
 }

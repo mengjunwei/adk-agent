@@ -86,6 +86,8 @@ impl ArtifactService {
     }
 
     /// 1 image / 2 doc / 3 file（attachments.kind 语义，§2.2）。
+    /// `text/` 分支为预留：当前 mime 只出自 sniff_mime（兜底 octet-stream）不可达，
+    /// 保留以支持未来文本类嗅探接入。
     fn kind_of(mime: &str) -> i16 {
         if mime.starts_with("image/") {
             1
@@ -118,6 +120,9 @@ impl ArtifactService {
         let key = Self::object_key(tenant_id, owner_user_id, id, filename);
         self.storage.put(&key, &data).await?;
         let digest: [u8; 32] = Sha256::digest(&data).into();
+        // 落库 key 与物理存储同形：storage::normalize_key 会小写化/清洗，
+        // GC scan_orphans 按物理 key 对照本列过滤孤儿，形态不一致会误删有引用对象
+        let normalized_key = storage::normalize_key(&key)?;
         db_entities::attachments::ActiveModel {
             id: Set(id),
             tenant_id: Set(tenant_id),
@@ -126,7 +131,7 @@ impl ArtifactService {
             kind: Set(Self::kind_of(mime)),
             mime: Set(mime.into()),
             size: Set(data.len() as i64),
-            object_key: Set(key),
+            object_key: Set(normalized_key),
             digest: Set(digest.to_vec()),
             created_at: Set(now_utc()),
         }
@@ -166,7 +171,8 @@ impl ArtifactService {
         Ok((bytes, m.mime))
     }
 
-    /// 删除：先删对象后删行（删行失败残留对象由 GC scan_orphans 兜底，§3.4）。
+    /// 删除：先删行后删对象（删行成功、对象删除失败残留孤儿对象，由 GC scan_orphans 兜底；
+    /// 反序则残留悬挂行——读报 9102 而 GC 管不到行）。
     pub async fn delete(&self, tenant_id: Uuid, attachment_id: Uuid) -> AppResult<()> {
         let m = db_entities::attachments::Entity::find_by_id(attachment_id)
             .filter(db_entities::attachments::Column::TenantId.eq(tenant_id))
@@ -174,12 +180,12 @@ impl ArtifactService {
             .await
             .map_err(db_err)?
             .ok_or(AppError::NotFound)?;
-        self.storage.delete(&m.object_key).await?;
         db_entities::attachments::Entity::delete_by_id(attachment_id)
             .filter(db_entities::attachments::Column::TenantId.eq(tenant_id))
             .exec(self.db.conn())
             .await
             .map_err(db_err)?;
+        self.storage.delete(&m.object_key).await?;
         Ok(())
     }
 }
