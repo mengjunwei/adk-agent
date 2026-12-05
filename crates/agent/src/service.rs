@@ -1,13 +1,15 @@
 //! AgentService 会话面：run/steer/cancel/approve + EventSink（设计 §5 生命周期）。
 //!
 //! 红线（Task 8 审查）：
-//! 1. `lease::LeaseGuard` 无 Drop——run 的所有结束路径（正常/错误/取消）统一经
-//!    [`AgentService::run`] 尾部的清理点显式 `SessionLease::release`；提前返回（互斥冲突）
-//!    在返回前就地释放。panic 路径无法 async 释放，依赖 TTL（600s）过期自愈。
+//! 1. `lease::LeaseGuard` 无 Drop——租约凭据以 `Option<LeaseGuard>` 外置于 `run`、
+//!    `run_locked` 借用（runtime 登记时 take）；装配期任何 `?` 提前返回租约仍在
+//!    Option 里，收尾统一显式 `SessionLease::release`。panic 路径无法 async 释放，
+//!    依赖 TTL（600s）过期自愈。
 //! 2. dashmap Ref 不跨 await——`SessionTable` 取快照（clone 出 runner 等所需值）后再 await。
 //!
-//! 错误语义（契约 A）：会话冲突 4002（Conflict）、无模型 4301 语义（Invalid，信封 1001 段）、
-//! run 非活跃 4101（Invalid，由 L4 转 4101）、LLM 上游 6002（唯一出口 llm::adk_error_envelope）。
+//! 错误语义（契约 A）：会话冲突 4002（Conflict）、模型不可用 4301（ModelUnavailable）、
+//! run 非活跃 4101（RunNotActive；cancel 幂等面以 Ok(false) 表达）、LLM 上游 6002
+//! （唯一出口 llm::adk_error_envelope，run 启动失败与流内错误同源同出口）。
 //! `AppError` 无 Clone：错误收尾用 `ErrorEnvelope::from(&AppError)`（借用映射）构造信封。
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +18,7 @@ use adk_core::{Content, Event, EventTextDeltas};
 use futures::StreamExt;
 use lease::LeaseGuard;
 use tools::{AdkConfirmationBridge, ApprovalCtx, ApprovalDecision};
-use transcript::{EventKind, EventRole};
+use transcript::EventKind;
 use util::{AppError, AppResult, ErrorEnvelope};
 use uuid::Uuid;
 
@@ -24,7 +26,7 @@ use crate::builder::{AgentBuildContext, build_agent, build_runner};
 use crate::deps::{AgentDeps, RunInput};
 use crate::identity::identity_of;
 use crate::runtime::{AgentService, SessionRuntime, SessionTable};
-use crate::translate::{Outbound, plan, row_lifecycle, row_text, sse_of_error};
+use crate::translate::{Outbound, plan, row_lifecycle, sse_of_error};
 
 /// 会话互斥租约 TTL：单 run 上限 10 分钟（超时由 LeaseStore 过期抢占兜底）。
 const LEASE_TTL: Duration = Duration::from_secs(600);
@@ -56,12 +58,13 @@ impl AgentService {
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
         // ① 会话互斥（跨进程租约；None = 已被占用 → 4002）
-        let guard = self
-            .deps()
-            .leases
-            .acquire(session_id, owner_user_id, LEASE_TTL)
-            .await?
-            .ok_or_else(|| AppError::Conflict("会话已有活跃 run".into()))?;
+        let mut guard = Some(
+            self.deps()
+                .leases
+                .acquire(session_id, owner_user_id, LEASE_TTL)
+                .await?
+                .ok_or_else(|| AppError::Conflict("会话已有活跃 run".into()))?,
+        );
 
         // ② 进程内视图二次确认（快照后立即结束 Ref，不跨 await——红线 2）
         if self
@@ -70,40 +73,58 @@ impl AgentService {
             .map(|rt| rt.is_busy())
             .unwrap_or(false)
         {
-            let _ = self.deps().leases.release(guard).await;
+            if let Some(g) = guard.take() {
+                let _ = self.deps().leases.release(g).await;
+            }
             return Err(AppError::Conflict("会话已有活跃 run".into()));
         }
 
-        // ③ 主体（resolve/装配/流消费/收尾）；④ 统一清理（红线 1：所有结束路径释放租约）
+        // ③ 主体（resolve/装配/流消费/收尾）。guard 以 Option 外置、run_locked 借用：
+        //    装配期任何 `?` 提前返回时 guard 仍在 Option 里，④ 统一释放（审查 C2：
+        //    按值 move 进 run_locked 会在 runtime 插入前泄漏租约，同会话后续 run 全 4002）
         let outcome = self
-            .run_locked(tenant_id, owner_user_id, session_id, input, guard, sink)
+            .run_locked(
+                tenant_id,
+                owner_user_id,
+                session_id,
+                input,
+                &mut guard,
+                sink,
+            )
             .await;
-        if let Some(g) = self.runtimes().remove(session_id).and_then(|rt| rt.lease) {
+        // ④ 统一清理（红线 1）：guard 未被取走 = 未走到 runtime 登记（装配失败）→ 就地
+        //    释放；已被取走 = 随 runtime 条目持有 → remove 后释放
+        if let Some(g) = guard.take() {
+            let _ = self.deps().leases.release(g).await;
+        } else if let Some(g) = self.runtimes().remove(session_id).and_then(|rt| rt.lease) {
             let _ = self.deps().leases.release(g).await;
         }
         outcome
     }
 
-    /// 已持租约的 run 主体；任何提前返回都发生在 runtime 插入前（租约由外层统一释放）。
+    /// 已持租约的 run 主体；租约凭据经 `guard` 外置（登记 runtime 时 take），装配期
+    /// 提前返回不触碰租约。
+    #[allow(clippy::too_many_arguments)]
     async fn run_locked(
         &self,
         tenant_id: Uuid,
         owner_user_id: Uuid,
         session_id: Uuid,
         input: RunInput,
-        guard: LeaseGuard,
+        guard: &mut Option<LeaseGuard>,
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
         // ① 模型三级解析（请求级 → 会话级 → 全局默认；全链路租户维度）
+        // 失败归 4301 MODEL_UNAVAILABLE（审查 I4-1：契约要求模型解析失败精确归位）
         let resolved = self
             .deps()
             .resolver
             .resolve(tenant_id, input.model_override, session_id)
             .await
-            .map_err(|_| AppError::Invalid("无可用模型".into()))?;
-        // ② provider 构造（test-support 下 mock 优先；失败统一"模型不可用"）
+            .map_err(|_| AppError::ModelUnavailable("无可用模型".into()))?;
+        // ② provider 构造（test-support 下 mock 优先；失败同样归 4301）
         let llm = llm::ProviderFactory::build(&resolved)
-            .map_err(|_| AppError::Validation("模型不可用".into()))?;
+            .map_err(|_| AppError::ModelUnavailable("模型不可用".into()))?;
 
         // ③ 装配（AgentBuildContext 持 Box<dyn> 不可 Clone，模型/压缩档按需构造两份）
         let window = resolved.context_window;
@@ -126,7 +147,7 @@ impl AgentService {
             runner: runner.clone(),
             run_token: Some(input.run_id.clone()),
             cancelled: false,
-            lease: Some(guard),
+            lease: guard.take(),
         });
 
         // ⑤ 审批桥（REST approve 回填的轮询通道；未启用时工具确认走超时拒绝）
@@ -179,7 +200,8 @@ impl AgentService {
             .get(session_id)
             .map(|rt| rt.cancelled)
             .unwrap_or(false);
-        match outcome {
+        // ⑩ 三臂终态 + 统一清场（审批 pending 兜底取消，I2）
+        let result = match outcome {
             PumpOutcome::Completed if !was_cancelled => {
                 self.emit(
                     session_id,
@@ -194,8 +216,10 @@ impl AgentService {
             }
             PumpOutcome::Failed { err, notified } if !was_cancelled => {
                 if !notified {
-                    // 统一信封出口：借用映射（AppError 无 Clone）；细节不透出
-                    let envelope = ErrorEnvelope::from(&err);
+                    // 统一信封出口：借用映射（AppError 无 Clone）；细节不透出。
+                    // trace_id 与流内 sse_of_error 同源（审查 M3）
+                    let mut envelope = ErrorEnvelope::from(&err);
+                    envelope.trace_id = input.trace_id.clone();
                     self.emit(
                         session_id,
                         sink,
@@ -232,6 +256,37 @@ impl AgentService {
                 .await?;
                 Ok(())
             }
+        };
+        self.clear_pending_approvals(tenant_id, session_id).await;
+        result
+    }
+
+    /// run 收尾统一清场：取消本会话残留的审批 pending（桥超时 Deny 自带 cancel，此处
+    /// 兜底正常结束/异常终止/用户取消三条路上未走到确认回路的幽灵 pending，审查 I2）。
+    async fn clear_pending_approvals(&self, tenant_id: Uuid, session_id: Uuid) {
+        let Some(store) = &self.deps().approvals else {
+            return;
+        };
+        match store.list_pending(tenant_id, Some(session_id)).await {
+            Ok(pending) => {
+                for req in pending {
+                    if let Err(e) = store.cancel_pending(&req.function_call_id).await {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            function_call_id = %req.function_call_id,
+                            error = %e,
+                            "run 收尾清理审批 pending 失败"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "run 收尾拉取审批 pending 列表失败"
+                );
+            }
         }
     }
 
@@ -259,9 +314,15 @@ impl AgentService {
         {
             Ok(s) => s,
             Err(e) => {
+                // 启动失败与流内错误同源同出口：adk_error_envelope 唯一映射（Model 组件
+                // 归 6002），RunError SSE 就地下发，收尾不再重复（审查 I4-3）
+                let sse = sse_of_error(&e, &input.run_id, &input.trace_id);
+                let row =
+                    row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(e.message.clone()));
+                let notified = self.emit(session_id, sink, sse, row).await.is_ok();
                 return PumpOutcome::Failed {
                     err: AppError::Upstream(format!("run 启动失败：{} {}", e.code, e.message)),
-                    notified: false,
+                    notified,
                 };
             }
         };
@@ -302,15 +363,21 @@ impl AgentService {
         }
     }
 
-    /// 翻译产出的投递：行落库（失败不阻断 SSE）+ SSE 下发（失败上抛终止 run）。
+    /// 翻译产出的投递：行落库（失败仅告警不阻断 SSE）+ SSE 下发（失败上抛终止 run）。
     async fn deliver(
         &self,
         session_id: Uuid,
         sink: &mut dyn EventSink,
         o: Outbound,
     ) -> AppResult<()> {
-        if let Some(row) = o.row {
-            let _ = self.deps().transcript_append(session_id, row).await;
+        if let Some(row) = o.row
+            && let Err(e) = self.deps().transcript_append(session_id, row).await
+        {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %e,
+                "transcript 落库失败（不阻断 SSE 下发）"
+            );
         }
         if let Some(sse) = o.sse {
             sink.send(sse).await?;
@@ -318,7 +385,7 @@ impl AgentService {
         Ok(())
     }
 
-    /// 生命周期事件：先落库（失败不阻断）再下发。
+    /// 生命周期事件：先落库（失败仅告警不阻断）再下发。
     async fn emit(
         &self,
         session_id: Uuid,
@@ -326,7 +393,13 @@ impl AgentService {
         sse: wire::SseEvent,
         row: transcript::NewSessionEvent,
     ) -> AppResult<()> {
-        let _ = self.deps().transcript_append(session_id, row).await;
+        if let Err(e) = self.deps().transcript_append(session_id, row).await {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %e,
+                "生命周期行落库失败（不阻断 SSE 下发）"
+            );
+        }
         sink.send(sse).await
     }
 
@@ -355,7 +428,6 @@ impl AgentService {
                 (resolved.context_window as usize) * 9 / 10,
                 3,
             )),
-            tool_confirmation_decisions: Default::default(),
         }
     }
 
@@ -377,7 +449,11 @@ impl AgentService {
         })
     }
 
-    /// 注入用户消息（steer）：不打断当前 run；注入内容落 STEER 行。
+    /// 注入用户消息（steer）：不打断当前 run。
+    ///
+    /// STEER 行落库责任主体是 run 任务（流内 steering 事件翻译，translate ④）——本方法
+    /// 不直接落行，避免"注入文本行 + 流内行"双写污染历史（审查 I3）；注入内容本身经
+    /// Runner 的 user turn 事件（codec 行）持久化。
     pub async fn steer(
         &self,
         tenant_id: Uuid,
@@ -391,18 +467,17 @@ impl AgentService {
             .runtimes()
             .get(session_id)
             .map(|rt| rt.runner.clone())
-            .ok_or_else(|| AppError::Invalid("会话无活跃 run".into()))?;
+            .ok_or_else(|| AppError::RunNotActive("会话无活跃 run".into()))?;
         let receipt = runner
             .steer(&identity, Content::new("user").with_text(text.clone()))
             .await
             .map_err(|e| AppError::Internal(format!("steer 失败：{}", e.message)))?;
-        let steer_id = receipt.steer_id().to_string();
-        let row = row_text(EventKind::STEER, &text, Some(EventRole::USER));
-        let _ = self.deps().transcript_append(session_id, row).await;
-        Ok(steer_id)
+        Ok(receipt.steer_id().to_string())
     }
 
-    /// 取消当前 run：命中返回 true 并落 RUN_INTERRUPTED 行；无活跃 run 返回 false（4101 语义）。
+    /// 取消当前 run：命中返回 true 并由 run 任务收尾落 RUN_INTERRUPTED 行（真实 run_id，
+    /// 审查 I3/M1——本方法不直接落行，消除并发 cancel 下的"客户端已收 RunFinished 又
+    /// 追加中断行"倒挂）；无活跃 run / 重复 cancel 返回 false（4101 语义，幂等）。
     pub async fn cancel(
         &self,
         tenant_id: Uuid,
@@ -410,22 +485,23 @@ impl AgentService {
         session_id: Uuid,
     ) -> AppResult<bool> {
         let _ = (tenant_id, owner_user_id);
-        let runner = match self.runtimes().get(session_id) {
-            Some(rt) if rt.is_busy() => rt.runner.clone(),
-            _ => return Ok(false),
-        };
-        let fired = runner.interrupt(&session_id.to_string());
-        if fired {
-            // adk 的取消检查点静默收流：标记后由 run 收尾发 RunInterrupted（标记即放 Ref）
-            self.runtimes()
-                .with_mut(session_id, |rt| rt.cancelled = true);
-            let row = row_lifecycle(
-                EventKind::RUN_INTERRUPTED,
-                "cancel",
-                Some("用户取消".into()),
-            );
-            let _ = self.deps().transcript_append(session_id, row).await;
-        }
+        // 原子判定 + 标记 + 触发（dashmap 分片锁内同步完成；interrupt 无 await 且其
+        // active_runs 锁与 dashmap 无反向持有，无死锁环）：并发二次 cancel 只有一次 true
+        //（审查 M7），adk 的取消检查点静默收流，run 收尾据 cancelled 标记发 RunInterrupted
+        let fired = self
+            .runtimes()
+            .with_mut(session_id, |rt| {
+                if !rt.is_busy() || rt.cancelled {
+                    return false;
+                }
+                if rt.runner.interrupt(&session_id.to_string()) {
+                    rt.cancelled = true;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
         Ok(fired)
     }
 

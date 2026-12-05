@@ -157,6 +157,11 @@ impl tools::ApprovalStore for MockApprovalStore {
     }
 }
 
+/// install_default/reset_default 是进程级单例：用到全局 mock 的测试须持此锁串行执行，
+/// 防并行测试的 reset 清掉他测试刚 install 的 mock（表现为 ProviderFactory 走真实上游）。
+/// tokio Mutex：guard 需跨 await 持有（cover 整个 run 过程）。
+static MOCK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 构造一份完整 AgentDeps（SQLite + 本地对象存储 + 内存审批/工具）。
 async fn setup(
     registry: tools::ToolRegistry,
@@ -392,12 +397,14 @@ async fn run_without_model_binding_fails_not_panics() {
         Ok(()) => panic!("无模型绑定时 run 必须失败"),
     };
     let env: util::ErrorEnvelope = (&err).into();
-    assert!(
-        env.code == util::ErrorCode::MODEL_UNAVAILABLE
-            || env.code == util::ErrorCode::INVALID_PARAM,
-        "无模型错误码应为 4301/1001 段，实际 {}",
-        env.code
+    assert_eq!(
+        env.code,
+        util::ErrorCode::MODEL_UNAVAILABLE,
+        "模型解析失败精确归 4301（审查 I4-1：原死断言恒不命中 MODEL_UNAVAILABLE 分支）"
     );
+    // 租约释放兜底（审查 C2）：装配期 `?` 提前返回不得泄漏租约，同 owner 立即可再 run
+    let held = svc.deps().leases.is_held(session).await;
+    assert!(!held, "run 失败后租约必须已释放，实际仍被持有（泄漏）");
 }
 
 #[tokio::test]
@@ -578,11 +585,114 @@ async fn service_approve_forwards_to_store() {
 }
 
 // ---------------------------------------------------------------------------
+// 用例：同会话连续两个 run 的上下文纯度（审查 C1）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn second_run_context_stays_clean() {
+    // 双写共存下，session_events 同时存 Runner codec 行与翻译层业务行；读路径
+    // （SessionService::load）跳过业务行后，第二次 run 的模型请求不得出现：
+    // ① 业务行被当 other-agent 上下文的 "[​] said:" 包装回灌；
+    // ② RUN_ERROR/RUN_INTERRUPTED/STEER 等业务行垃圾文本。
+    // 正常回放（codec 行，author=root）的第一次回答全文允许出现且仅一次。
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-clean",
+        vec![
+            vec![final_text("第一次回答全文", usage_15())],
+            vec![final_text("第二次回答", usage_15())],
+        ],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let svc = Arc::new(AgentService::new(deps));
+    {
+        let mut sink = SharedSink::default();
+        svc.run(
+            tenant,
+            owner,
+            session,
+            run_input("run-a", "第一问"),
+            &mut sink,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("run1 应成功：{e}"));
+    }
+    {
+        let mut sink = SharedSink::default();
+        svc.run(
+            tenant,
+            owner,
+            session,
+            run_input("run-b", "第二问"),
+            &mut sink,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("run2 应成功：{e}"));
+    }
+    llm::test_support::reset_default();
+
+    let recorded = mock.recorded();
+    assert!(
+        recorded.len() >= 2,
+        "两次 run 各一次模型调用，实际 {} 次",
+        recorded.len()
+    );
+    let second = &recorded[recorded.len() - 1];
+    let texts: Vec<String> = second
+        .contents
+        .iter()
+        .flat_map(|c| {
+            c.parts.iter().filter_map(|p| match p {
+                Part::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("第二问")),
+        "用户第二问必须在请求里，实际 {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("said:")),
+        "不得出现 other-agent（[] said:）包装的业务行回灌，实际 {texts:?}"
+    );
+    let replays = texts
+        .iter()
+        .filter(|t| t.contains("第一次回答全文"))
+        .count();
+    assert!(
+        replays <= 1,
+        "第一次回答全文最多正常回放一次，实际 {replays} 次（>1 即业务行污染）"
+    );
+    for junk in [
+        "RUN_ERROR",
+        "RUN_INTERRUPTED",
+        "用户取消",
+        "上游中断",
+        "steer",
+    ] {
+        assert!(
+            !texts.iter().any(|t| t.contains(junk)),
+            "run 生命周期垃圾文本「{junk}」不得进入模型请求，实际 {texts:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 用例：全链路（install 全局 mock，段内串行避免脚本互踩）
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn full_run_lifecycle_tools_steer_and_cancel() {
+    // 全局 mock 与其他 install_default 测试互斥（段内串行避免脚本互踩）
+    let _mock_guard = MOCK_LOCK.lock().await;
     // ========= 段 1：基础全链路（text_delta 顺序、tool 之外的最小面） =========
     let deps = setup(tools::ToolRegistry::new(), None).await;
     let tenant = uuid::Uuid::now_v7();
@@ -593,9 +703,11 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
     create_session(&deps.sessions, tenant, owner, session).await;
     let mock = Arc::new(llm::test_support::MockLlm::new(
         "mock-1",
+        // 流式累积语义：partial 带前缀增量、终态帧只带未发后缀（真实流式 provider 行为；
+        // LlmAgent 将两帧累积为全文落库，终态事件经 EventTextDeltas 剥前缀补发后缀）
         vec![vec![
             partial_text("你好"),
-            final_text("你好，我是助手", usage_15()),
+            final_text("，我是助手", usage_15()),
         ]],
     ));
     llm::test_support::install_default(mock.clone());
@@ -628,6 +740,12 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
             .any(|e| matches!(e, SseEvent::TextDelta { delta } if delta.as_str() == "你好")),
         "partial 文本以增量下发"
     );
+    // 审查 I1：终态经 EventTextDeltas 换算补发未发后缀"，我是助手"
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, SseEvent::TextDelta { delta } if delta.as_str() == "，我是助手")),
+        "终态补发未发后缀增量；sink={evs:?}"
+    );
     if !evs
         .iter()
         .any(|e| matches!(e, SseEvent::ContextUsage { .. }))
@@ -648,8 +766,8 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
     }
     assert!(
         !evs.iter()
-            .any(|e| matches!(e, SseEvent::TextDelta { delta } if delta.contains("我是助手"))),
-        "终态全文不重发"
+            .any(|e| matches!(e, SseEvent::TextDelta { delta } if delta == "你好，我是助手")),
+        "终态不整段重发（后缀已剥前缀）"
     );
     // 落库：业务 kind 全数在案（Runner 的 codec 行与 agent 翻译行并存，用包含断言）
     let rows = svc
@@ -658,6 +776,24 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
         .read(session, 0, 1000)
         .await
         .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    // 客户端按 SSE 拼接的正文 == transcript 落库全文（审查 I1 收敛断言）。
+    // 翻译层业务行以 meta=None 区别于 Runner codec 行（RowMeta；partial 事件行也占 MESSAGE）
+    let sse_text: String = evs
+        .iter()
+        .filter_map(|e| match e {
+            SseEvent::TextDelta { delta } => Some(delta.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    let msg_text = rows
+        .iter()
+        .find(|r| r.kind == EventKind::MESSAGE && r.meta.is_none())
+        .and_then(|r| r.text.clone())
+        .unwrap_or_else(|| panic!("翻译层 MESSAGE 业务行必落库"));
+    assert_eq!(
+        sse_text, msg_text,
+        "SSE 拼接正文必须等于落库全文（I1：非流式补发全文/流式补发后缀）"
+    );
     let kinds: Vec<i16> = rows.iter().map(|r| r.kind).collect();
     for k in [
         EventKind::RUN_STARTED,
@@ -720,7 +856,8 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
                 )],
                 vec![
                     partial_text("收到steer"),
-                    final_text("处理完成", usage_15()),
+                    // 流式累积语义：终态帧只带未发后缀（partial 已发前缀"收到steer"）
+                    final_text("，处理完成", usage_15()),
                 ],
             ],
         )
@@ -783,13 +920,27 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
         "steer 文本必须注入后续模型请求，实际 contents={:?}",
         turn2.contents
     );
-    // STEER 落库（service.steer 显式写 + 流内 steering 事件行）
+    // 客户端按 SSE 拼接的正文 == 落库全文（审查 I1，三段场景逐一验证）
     let rows = svc
         .deps()
         .transcript
         .read(session, 0, 1000)
         .await
         .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    let sse_text: String = evs
+        .iter()
+        .filter_map(|e| match e {
+            SseEvent::TextDelta { delta } => Some(delta.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    let msg_text = rows
+        .iter()
+        .find(|r| r.kind == EventKind::MESSAGE && r.meta.is_none())
+        .and_then(|r| r.text.clone())
+        .unwrap_or_else(|| panic!("翻译层 MESSAGE 业务行必落库"));
+    assert_eq!(sse_text, msg_text, "段 2 SSE 拼接正文 == 落库全文");
+    // STEER 落库（流内 steering 事件翻译行；I3 后 service.steer 不再直接落行）
     assert!(
         rows.iter().any(|r| r.kind == EventKind::STEER),
         "steer 必须落 STEER 行"
@@ -846,6 +997,12 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
         .await
         .unwrap_or_else(|e| panic!("cancel 不应报错：{e}"));
     assert!(cancelled, "活跃 run 的 cancel 必须命中");
+    // 幂等（审查 M7）：并发二次 cancel 只有一次 true——cancelled 标记已置，直接 false
+    let again = svc
+        .cancel(tenant, owner, session)
+        .await
+        .unwrap_or_else(|e| panic!("二次 cancel 不应报错：{e}"));
+    assert!(!again, "同一活跃 run 的第二次 cancel 必须返回 false");
     let res = tokio::time::timeout(Duration::from_secs(20), handle)
         .await
         .unwrap_or_else(|_| panic!("cancel 后 run 未终止"))
@@ -858,7 +1015,7 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
             .any(|e| matches!(e, SseEvent::RunFinished { run_id } if run_id.as_str() == "run-3")),
         "取消后不应发 RunFinished"
     );
-    // RUN_INTERRUPTED 行已落库（cancel 显式写入）
+    // RUN_INTERRUPTED 行已落库（run 任务收尾写入，真实 run_id；I3 后 cancel 不直接落行）
     let rows = svc
         .deps()
         .transcript

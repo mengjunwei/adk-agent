@@ -83,7 +83,11 @@ impl DbSessionService {
         let rows = self.transcript.read(sid, 0, ALL_EVENTS_LIMIT).await?;
         let mut events: Vec<Event> = Vec::with_capacity(rows.len());
         for r in &rows {
-            events.push(codec::row_to_event(r)?);
+            // 业务行（agent 翻译层落库，meta 非 RowMeta 形态）跳过：历史投影只由
+            // codec 行重建，防 author="" 的事件被 Runner 当 other-agent 上下文回灌（审查 C1）
+            if let Some(ev) = codec::row_to_event(r)? {
+                events.push(ev);
+            }
         }
         // 初始 state（settings 保留键）+ 事件 state_delta 重放
         let mut map: HashMap<String, serde_json::Value> = row

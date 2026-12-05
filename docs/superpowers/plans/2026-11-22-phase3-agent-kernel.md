@@ -4505,12 +4505,16 @@ git add -A && git commit -m "feat(agent): LlmAgent/Runner 装配、压缩配置�
 | `actions.tool_confirmation` | `ApprovalRequested{run_id, tool, preview}` | `APPROVAL_REQUESTED(15)` | 与 REST approve 组成回路 |
 | `actions.compaction` | `ContextCompacted{used_before, used_after}` | `COMPACTED(8)` | |
 | `actions.steering` | `SteerAccepted{note}` | `STEER(10)` | steer 路径产生 |
-| 终态 `Part::Text` | （不重发，仅落库） | `MESSAGE(1)` | 增量已发过 |
-| 终态 `Part::Thinking` | （不重发，仅落库） | `THINKING(4)` | |
+| 终态 `Part::Text` | `TextDelta{delta}`（补发 effective 非空部分） | `MESSAGE(1)` | 原始全文落库；见表后注 1 |
+| 终态 `Part::Thinking` | `ThinkingDelta{delta}`（同上） | `THINKING(4)` | 见表后注 1 |
 | `usage_metadata` | `ContextUsage{used, window}` | `USAGE(5)` | used=total_token_count，window=ResolvedModel.context_window |
 | 流结束 | `RunFinished{run_id}` | `RUN_FINISHED(12)` | |
 | `Err(AdkError)` | `RunError{run_id, envelope}` | `RUN_ERROR(13)` | envelope = `llm::adk_error_envelope` |
-| cancel/关停 | `RunInterrupted{run_id, reason}` | `RUN_INTERRUPTED(14)` | `runner.interrupt` 或 `interrupted: true` |
+| cancel/关停 | `RunInterrupted{run_id, reason}` | `RUN_INTERRUPTED(14)` | `runner.interrupt` 或 `interrupted: true`；见表后注 2 |
+
+> **注 1（终态文本，审查 I1 裁决）**："不重发"的前提（增量已发过全文）不成立——非流式模型终态携带全文、流式终态携带未发后缀。实现：终态文本经 `EventTextDeltas::push` 换算，effective（Borrowed 全文 / Owned 剥前缀后缀）**非空部分补发 Delta SSE**；落库行仍存原始事件全文，客户端按 SSE 拼接的正文 == transcript 落库全文。映射表其余语义不变。
+>
+> **注 2（生命周期行落库责任主体，审查 I3 裁决）**：`STEER(10)` 行由流内 steering 事件翻译落库、`RUN_INTERRUPTED(14)` 行由 run 任务收尾（发 RunInterrupted SSE 时）落库——`steer`/`cancel` 会话方法**不直接落行**，消除 STEER 双写与 cancel 竞态下"客户端已收 RunFinished 又追加中断行"的倒挂（cancel 时 run 已不在会话表则无中断行，可接受）。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -5534,7 +5538,7 @@ EventKind 常量组 15 种 + EventRole 4 种（crates/transcript/src/lib.rs）
 wire::SseEvent 13 种 + PROTOCOL_VERSION = 1 + wire::export::export_all_ts
 wire::dto::{Envelope, Page, SessionDto, RunRequest, RunMessage, SteerRequest,
             ApprovalDecision, AskAnswerRequest, ProviderDto, ModelDto, McpServerDto, …}
-Event → SseEvent/EventKind 映射表（本文件 Task 9 表，语义冻结）
+Event → SseEvent/EventKind 映射表（本文件 Task 9 表；终态文本补发与生命周期行落库主体见表后注 1/注 2，其余语义冻结）
 ```
 
 **I. 工程面**

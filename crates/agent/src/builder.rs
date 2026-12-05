@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use adk_agent::{LlmAgent, LlmAgentBuilder};
 use adk_core::callbacks::{BaseEventsSummarizer, EventsCompactionConfig};
-use adk_core::{IntraCompactionConfig, Llm, ToolConfirmationDecision};
+use adk_core::{IntraCompactionConfig, Llm};
 use adk_runner::{Runner, compaction::CompactionConfig};
 use adk_session::SessionService;
 use util::{AppError, AppResult};
@@ -27,8 +27,6 @@ pub struct AgentBuildContext {
     pub intra: Option<IntraCompactionConfig>,
     pub events_compaction: Option<EventsCompactionConfig>,
     pub context_compaction: Option<CompactionConfig>,
-    /// REST approve 回填（function_call_id → 决定），随 run 装入 RunConfig
-    pub tool_confirmation_decisions: std::collections::HashMap<String, ToolConfirmationDecision>,
 }
 
 impl AgentBuildContext {

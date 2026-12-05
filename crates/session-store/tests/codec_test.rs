@@ -53,7 +53,8 @@ fn message_row_roundtrip_keeps_text_and_meta() {
         output_tokens: None,
         created_at: chrono::Utc::now(),
     })
-    .unwrap_or_else(|_| text_event("err", "user", ""));
+    .unwrap_or_else(|e| panic!("row_to_event 失败: {e}"))
+    .unwrap_or_else(|| panic!("codec 行必须还原为事件"));
     assert_eq!(back.id, "00000000-0000-0000-0000-000000000000:1");
     // Event 无 content_text()（镜像无此方法）：手工取 parts 中 Part::Text 拼接
     let plain = back
@@ -139,7 +140,8 @@ fn finish_reason_roundtrip() {
         );
 
         let back = codec::row_to_event(&row_of(row.meta.clone(), row.text.clone()))
-            .unwrap_or_else(|e| panic!("row_to_event 失败: {e}"));
+            .unwrap_or_else(|e| panic!("row_to_event 失败: {e}"))
+            .unwrap_or_else(|| panic!("codec 行必须还原为事件"));
         assert_eq!(back.llm_response.finish_reason, Some(reason));
     }
 }
@@ -166,9 +168,46 @@ fn finish_reason_legacy_debug_string_compat() {
         "provider_metadata": {}
     });
     let back = codec::row_to_event(&row_of(Some(meta), Some("回答".into())))
-        .unwrap_or_else(|e| panic!("旧数据解析失败: {e}"));
+        .unwrap_or_else(|e| panic!("旧数据解析失败: {e}"))
+        .unwrap_or_else(|| panic!("codec 行必须还原为事件"));
     assert_eq!(
         back.llm_response.finish_reason,
         Some(FinishReason::MaxTokens)
+    );
+}
+
+/// 业务行（agent 翻译层落库：meta 非 RowMeta 形态或无 meta）读路径跳过——历史投影
+/// 只由 codec 行重建，防 author="" 事件被 Runner 当 other-agent 上下文回灌（审查 C1）。
+#[test]
+fn business_rows_are_skipped_on_read_path() {
+    // 无 meta 行（row_text 形态：MESSAGE/STEER 业务行）
+    let no_meta = row_of(None, Some("助手全文".into()));
+    assert!(
+        codec::row_to_event(&no_meta)
+            .unwrap_or_else(|e| panic!("无 meta 行不应报错: {e}"))
+            .is_none(),
+        "无 meta 业务行跳过"
+    );
+    // 业务 meta 行（row_lifecycle 的 {"runId": ...} 形态）
+    let lifecycle = row_of(
+        Some(serde_json::json!({ "runId": "run-1" })),
+        Some("开始".into()),
+    );
+    assert!(
+        codec::row_to_event(&lifecycle)
+            .unwrap_or_else(|e| panic!("业务 meta 行不应报错: {e}"))
+            .is_none(),
+        "run 生命周期业务行跳过"
+    );
+    // USAGE 业务行（{prompt, candidates, total}）
+    let usage = row_of(
+        Some(serde_json::json!({ "prompt": 10, "candidates": 5, "total": 15 })),
+        None,
+    );
+    assert!(
+        codec::row_to_event(&usage)
+            .unwrap_or_else(|e| panic!("USAGE 行不应报错: {e}"))
+            .is_none(),
+        "USAGE 业务行跳过"
     );
 }

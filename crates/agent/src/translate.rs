@@ -1,12 +1,22 @@
 //! Event → wire::SseEvent + transcript 行的翻译（§4.1 映射表）。
 //!
 //! 增量语义：`EventTextDeltas::push(&event) -> Cow<Event>`（adk-core 3.0.0 event_stream.rs）
-//! ——partial 事件的 parts 即增量，终态事件返回"仅新增后缀"的副本，天然避免回吐全文。
-//! 终态文本落库存**原始全文**（会话历史完整性），SSE 侧终态不重发（增量已发过）。
+//! ——partial 事件的 parts 即增量，终态事件返回"仅新增后缀"的副本；此前无 partial 前置
+//! （非流式模型）时终态原样返回全文。终态文本落库存**原始全文**（会话历史完整性），
+//! SSE 侧把 push 换算出的 effective 非空部分**补发** TextDelta/ThinkingDelta（后缀或
+//! 全文）——"终态不重发"的前提（增量已发过全文）对非流式模型不成立（审查 I1）。
+use std::sync::OnceLock;
+
 use adk_core::{Event, EventTextDeltas};
 use transcript::{EventKind, EventRole, NewSessionEvent};
 use util::ErrorEnvelope;
 use wire::SseEvent;
+
+/// 审批预览治理器（翻译层专用 500 字窗；静态复用免逐事件重建，审查 M10）。
+fn preview_governor() -> &'static tools::OutputGovernor {
+    static GOVERNOR: OnceLock<tools::OutputGovernor> = OnceLock::new();
+    GOVERNOR.get_or_init(|| tools::OutputGovernor::new(500, util_redact::Redactor::new()))
+}
 
 /// 一条翻译产出：可选 SSE 事件 + 可选落库行（partial 只产 SSE、终态正文只产行）。
 pub struct Outbound {
@@ -50,13 +60,16 @@ pub fn plan(
     let mut out = Vec::new();
     let is_partial = event.llm_response.partial;
 
-    // ① 文本/思考（partial 走增量 SSE；终态走全文落库、不重发 SSE）
+    // ① 文本/思考（partial 走增量 SSE；终态落库原始全文 + 补发 effective 增量 SSE）。
+    // 仅处理模型输出：user 事件（steering 注入的 user turn）文本经 Runner codec 行
+    // 持久化，混入此处会以 TextDelta 下发并落 MESSAGE 行（role=ASSISTANT）污染正文流
     // push 同时维护适配器状态（终态"替换式"文本的后缀剥离仍由其负责）
     let pushed = deltas.push(event);
     let effective: &Event = &pushed;
+    let is_model_output = event.author != "user";
     let mut text_chunks: Vec<String> = Vec::new();
     let mut think_chunks: Vec<String> = Vec::new();
-    if is_partial {
+    if is_partial && is_model_output {
         // partial 事件 push 返回 Borrowed 自身，parts 即增量
         collect_text(effective, &mut text_chunks, &mut think_chunks);
         for t in text_chunks {
@@ -71,15 +84,34 @@ pub fn plan(
                 row: None,
             });
         }
-    } else {
-        // 终态：正文用原始事件全文落库（历史完整性），不产 SSE
+    } else if is_model_output {
+        // 终态：正文用原始事件全文落库（历史完整性）；SSE 用 push 换算出的 effective
+        // 补发——非流式模型（无 partial 前置）effective 即全文，流式为未发后缀，后缀
+        // 已发完（空）则不补发（审查 I1：客户端拼接正文 == 落库全文）
+        let mut sse_text: Vec<String> = Vec::new();
+        let mut sse_think: Vec<String> = Vec::new();
+        collect_text(effective, &mut sse_text, &mut sse_think);
+        for t in sse_text {
+            out.push(Outbound {
+                sse: Some(SseEvent::TextDelta { delta: t }),
+                row: None,
+            });
+        }
+        for t in sse_think {
+            out.push(Outbound {
+                sse: Some(SseEvent::ThinkingDelta { delta: t }),
+                row: None,
+            });
+        }
         collect_text(event, &mut text_chunks, &mut think_chunks);
+        // 落库正文按 parts 原序拼接、不加分隔（流式累积事件的 parts=[已发前缀, 未发后缀]，
+        // 加换行会破坏"客户端 SSE 拼接 == 落库全文"的收敛关系，审查 I1）
         if !text_chunks.is_empty() {
             out.push(Outbound {
                 sse: None,
                 row: Some(row_text(
                     EventKind::MESSAGE,
-                    &text_chunks.join("\n"),
+                    &text_chunks.concat(),
                     Some(EventRole::ASSISTANT),
                 )),
             });
@@ -89,7 +121,7 @@ pub fn plan(
                 sse: None,
                 row: Some(row_text(
                     EventKind::THINKING,
-                    &think_chunks.join("\n"),
+                    &think_chunks.concat(),
                     Some(EventRole::ASSISTANT),
                 )),
             });
@@ -137,8 +169,7 @@ pub fn plan(
 
     // ③ 审批确认（与 REST approve 组成回路）
     if let Some(req) = &effective.actions.tool_confirmation {
-        let preview = tools::OutputGovernor::new(500, util_redact::Redactor::new())
-            .govern(&req.args.to_string());
+        let preview = preview_governor().govern(&req.args.to_string());
         out.push(Outbound {
             sse: Some(SseEvent::ApprovalRequested {
                 run_id: run_id.to_string(),

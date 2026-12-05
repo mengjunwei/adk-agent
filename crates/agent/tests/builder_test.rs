@@ -32,7 +32,6 @@ fn make_ctx(llm: Arc<dyn Llm>, summarizer: Arc<dyn BaseEventsSummarizer>) -> Age
         intra: Some(agent::compaction::build_intra(100_000, 10, 4)),
         events_compaction: Some(agent::compaction::build_events(20, 5, summarizer)),
         context_compaction: Some(agent::compaction::build_context(60_000, 3)),
-        tool_confirmation_decisions: Default::default(),
     }
 }
 

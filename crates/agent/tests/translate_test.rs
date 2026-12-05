@@ -1,7 +1,7 @@
 //! Event → SseEvent / 落库映射测试（不触网）。
 //!
-//! §4.1 映射表语义冻结的离线校验：partial→增量不落库、终态→落库不重发、
-//! 工具调用/审批/用量各归其位。
+//! §4.1 映射表语义的离线校验：partial→增量不落库、终态→落库全文 + 补发 effective
+//! 增量 SSE（审查 I1）、工具调用/审批/用量各归其位。
 use adk_core::{Content, Event, EventActions, EventTextDeltas, LlmResponse, Part};
 use agent::translate::{Outbound, plan};
 use wire::SseEvent;
@@ -40,7 +40,9 @@ fn partial_text_becomes_delta_without_row() {
 }
 
 #[test]
-fn final_text_rows_message_without_sse_resend() {
+fn final_text_supplements_delta_and_keeps_full_row() {
+    // 非流式模型形态：终态前无 partial 前置 → push 原样返回全文 → 补发 TextDelta 全文
+    //（审查 I1："终态不重发"的前提——增量已发过全文——对非流式不成立）
     let ev = event(
         Content::new("model").with_text("完整回答"),
         EventActions::default(),
@@ -55,11 +57,6 @@ fn final_text_rows_message_without_sse_resend() {
             .unwrap_or(false)),
         "终态文本落 MESSAGE 行"
     );
-    assert!(
-        outs.iter()
-            .all(|o| !matches!(o.sse, Some(SseEvent::TextDelta { .. }))),
-        "终态不重发全文"
-    );
     // 落库行应为完整正文（会话历史），而非增量后缀
     let row = outs
         .iter()
@@ -70,6 +67,96 @@ fn final_text_rows_message_without_sse_resend() {
         })
         .unwrap_or_else(|| panic!("MESSAGE 行必产"));
     assert_eq!(row.text.as_deref(), Some("完整回答"));
+    // SSE 补发全文：客户端拼接 == 落库全文
+    let joined: String = outs
+        .iter()
+        .filter_map(|o| match o.sse.as_ref() {
+            Some(SseEvent::TextDelta { delta }) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joined, "完整回答", "终态补发 Delta 拼接 == 落库全文");
+}
+
+#[test]
+fn streamed_final_supplements_only_suffix() {
+    // 流式形态：partial("你好") 已发前缀，终态全文"你好，我是助手"仅补发后缀
+    let mut resp = LlmResponse::new(Content::new("model").with_text("你好"));
+    resp.partial = true;
+    resp.turn_complete = false;
+    let ev_partial = Event {
+        llm_response: resp,
+        ..event(Content::new("model").with_text(""), EventActions::default())
+    };
+    // 终态事件带 Runner 的 content_complete 标记（EventTextDeltas 剥前缀的前提）
+    let mut resp_final = LlmResponse::new(Content::new("model").with_text("你好，我是助手"));
+    resp_final.provider_metadata = Some(serde_json::json!({ "content_complete": true }));
+    let ev_final = Event {
+        llm_response: resp_final,
+        ..event(Content::new("model").with_text(""), EventActions::default())
+    };
+    let mut deltas = EventTextDeltas::default();
+    let mut outs = plan(&ev_partial, "run-1", &mut deltas, 128_000);
+    outs.extend(plan(&ev_final, "run-1", &mut deltas, 128_000));
+    let joined: String = outs
+        .iter()
+        .filter_map(|o| match o.sse.as_ref() {
+            Some(SseEvent::TextDelta { delta }) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joined, "你好，我是助手", "客户端拼接 == 全文");
+    let row = outs
+        .iter()
+        .find_map(|o| {
+            o.row
+                .as_ref()
+                .filter(|r| r.kind == transcript::EventKind::MESSAGE)
+        })
+        .unwrap_or_else(|| panic!("终态必落 MESSAGE 行"));
+    assert_eq!(
+        row.text.as_deref(),
+        Some("你好，我是助手"),
+        "MESSAGE 行存原始全文"
+    );
+}
+
+#[test]
+fn final_delta_empty_when_suffix_fully_emitted() {
+    // 后缀已发完：partial("你好") + 终态全文"你好" → 终态不补发 SSE，仅落库
+    let mut resp = LlmResponse::new(Content::new("model").with_text("你好"));
+    resp.partial = true;
+    resp.turn_complete = false;
+    let ev_partial = Event {
+        llm_response: resp,
+        ..event(Content::new("model").with_text(""), EventActions::default())
+    };
+    let mut resp_final = LlmResponse::new(Content::new("model").with_text("你好"));
+    resp_final.provider_metadata = Some(serde_json::json!({ "content_complete": true }));
+    let ev_final = Event {
+        llm_response: resp_final,
+        ..event(Content::new("model").with_text(""), EventActions::default())
+    };
+    let mut deltas = EventTextDeltas::default();
+    let mut outs = plan(&ev_partial, "run-1", &mut deltas, 128_000);
+    outs.extend(plan(&ev_final, "run-1", &mut deltas, 128_000));
+    let final_deltas = outs[1..]
+        .iter()
+        .filter(|o| {
+            o.sse
+                .as_ref()
+                .is_some_and(|s| matches!(s, SseEvent::TextDelta { .. }))
+        })
+        .count();
+    assert_eq!(final_deltas, 0, "后缀已发完时终态不补发");
+    assert!(
+        outs.iter().any(|o| o
+            .row
+            .as_ref()
+            .map(|r| r.kind == transcript::EventKind::MESSAGE)
+            .unwrap_or(false)),
+        "MESSAGE 行仍落全文"
+    );
 }
 
 #[test]
@@ -95,7 +182,7 @@ fn thinking_delta_and_final_thinking_row() {
     );
     assert!(outs.iter().all(|o| o.row.is_none()));
 
-    // 终态 thinking → THINKING 行，不重发
+    // 终态 thinking → THINKING 行全文 + 补发 ThinkingDelta（非流式形态 effective 即全文）
     let ev_final = event(
         Content {
             role: "model".into(),
@@ -114,6 +201,26 @@ fn thinking_delta_and_final_thinking_row() {
             .map(|r| r.kind == transcript::EventKind::THINKING)
             .unwrap_or(false)),
         "终态 thinking 落 THINKING 行"
+    );
+    let think_row = outs
+        .iter()
+        .find_map(|o| {
+            o.row
+                .as_ref()
+                .filter(|r| r.kind == transcript::EventKind::THINKING)
+        })
+        .unwrap_or_else(|| panic!("THINKING 行必产"));
+    assert_eq!(think_row.text.as_deref(), Some("完整推理"));
+    let joined: String = outs
+        .iter()
+        .filter_map(|o| match o.sse.as_ref() {
+            Some(SseEvent::ThinkingDelta { delta }) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        joined, "完整推理",
+        "终态补发 ThinkingDelta 拼接 == 落库全文"
     );
 }
 
@@ -339,15 +446,21 @@ fn lifecycle_row_carries_run_id_meta() {
 
 #[test]
 fn outbound_option_semantics_hold() {
-    // Outbound.sse 为 Option：终态文本只产 row、不产 SSE（brief 实现提示的推荐形态）
-    let ev = event(
-        Content::new("model").with_text("终文"),
-        EventActions::default(),
-    );
+    // Outbound 的 Option 组合语义：partial 只产 SSE 不落库（row 全 None）；
+    // 终态产 row 落库（sse/row 双 Option 各司其职）
+    let mut resp = LlmResponse::new(Content::new("model").with_text("增量"));
+    resp.partial = true;
+    resp.turn_complete = false;
+    let ev = Event {
+        llm_response: resp,
+        ..event(Content::new("model").with_text(""), EventActions::default())
+    };
     let mut deltas = EventTextDeltas::default();
     let outs: Vec<Outbound> = plan(&ev, "run-1", &mut deltas, 128_000);
+    assert!(outs.iter().all(|o| o.row.is_none()), "partial 增量不落库");
     assert!(
-        outs.iter().all(|o| o.sse.is_none()),
-        "纯终态文本不应产生 SSE"
+        outs.iter()
+            .any(|o| matches!(o.sse, Some(SseEvent::TextDelta { .. }))),
+        "partial 增量下发 SSE"
     );
 }
