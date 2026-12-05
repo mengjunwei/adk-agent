@@ -1,0 +1,241 @@
+// 聊天 UI 状态机：SseEvent 分发（applySseEvent 纯函数）+ Context 装配。
+// 渲染链第一段（rAF 合帧）在 hooks.ts，本文件只做确定性归约。
+import { createContext, useContext, useReducer, type Dispatch, type ReactNode } from 'react';
+import type { ErrorEnvelope, EventDto, SseEvent } from '@/api/types';
+
+export interface MessageItem {
+  kind: 'message';
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  thinking?: string;
+  streaming?: boolean;
+}
+
+export interface ToolCallItem {
+  kind: 'tool';
+  id: string;
+  callId: string;
+  tool: string;
+  status: 'running' | 'ok' | 'failed';
+  summary: string;
+}
+
+export interface ErrorItem {
+  kind: 'run_error';
+  id: string;
+  envelope: ErrorEnvelope;
+}
+
+export type UiItem = MessageItem | ToolCallItem | ErrorItem;
+
+export interface ChatState {
+  items: UiItem[];
+  running: boolean;
+  // 现状对齐：wire 生成物 context_usage 的 used/window 为 bigint
+  usage: { used: bigint; window: bigint } | null;
+  pendingApproval: { runId: string; tool: string; preview: string } | null;
+}
+
+export const initialChatState: ChatState = {
+  items: [],
+  running: false,
+  usage: null,
+  pendingApproval: null,
+};
+
+let seq = 0;
+function nextId(prefix: string): string {
+  seq += 1;
+  return `${prefix}-${seq}`;
+}
+
+function endStreaming(items: UiItem[]): UiItem[] {
+  return items.map((it) =>
+    it.kind === 'message' && it.streaming ? { ...it, streaming: false } : it,
+  );
+}
+
+export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
+  switch (event.type) {
+    case 'run_started':
+      return { ...state, running: true };
+    case 'text_delta': {
+      const last = state.items[state.items.length - 1];
+      if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
+        const items = state.items.slice(0, -1).concat({ ...last, text: last.text + event.delta });
+        return { ...state, items };
+      }
+      const items = state.items.concat({
+        kind: 'message',
+        id: nextId('m'),
+        role: 'assistant',
+        text: event.delta,
+        streaming: true,
+      });
+      return { ...state, items };
+    }
+    case 'thinking_delta': {
+      const last = state.items[state.items.length - 1];
+      if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
+        const items = state.items
+          .slice(0, -1)
+          .concat({ ...last, thinking: (last.thinking ?? '') + event.delta });
+        return { ...state, items };
+      }
+      const items = state.items.concat({
+        kind: 'message',
+        id: nextId('m'),
+        role: 'assistant',
+        text: '',
+        thinking: event.delta,
+        streaming: true,
+      });
+      return { ...state, items };
+    }
+    case 'tool_call_started': {
+      const items = state.items.concat({
+        kind: 'tool',
+        id: nextId('t'),
+        callId: event.callId,
+        tool: event.tool,
+        status: 'running',
+        summary: '',
+      });
+      return { ...state, items };
+    }
+    case 'tool_call_finished': {
+      const items = state.items.map((it) =>
+        it.kind === 'tool' && it.callId === event.callId
+          ? {
+              ...it,
+              status: event.isError ? ('failed' as const) : ('ok' as const),
+              summary: event.summary,
+            }
+          : it,
+      );
+      return { ...state, items };
+    }
+    case 'approval_requested':
+      return {
+        ...state,
+        pendingApproval: { runId: event.runId, tool: event.tool, preview: event.preview },
+      };
+    case 'context_usage':
+      return { ...state, usage: { used: event.used, window: event.window } };
+    case 'context_compacted':
+      return state; // 压缩提示由 UsageBar 显示，不产生消息项
+    case 'artifact_created':
+    case 'steer_accepted':
+      return state; // artifact 走附件链接（Task 8 组件消费）；steer 提示由 Composer 内联展示
+    case 'run_finished':
+      return { ...state, running: false, items: endStreaming(state.items), pendingApproval: null };
+    case 'run_error': {
+      const items = endStreaming(state.items).concat({
+        kind: 'run_error',
+        id: nextId('e'),
+        envelope: event.envelope,
+      });
+      return { ...state, running: false, items, pendingApproval: null };
+    }
+    case 'run_interrupted':
+      return { ...state, running: false, items: endStreaming(state.items), pendingApproval: null };
+    default:
+      return state;
+  }
+}
+
+/** 历史回放：终态 session_events → UI 项（增量游标语义见 GET events?cursor=）。 */
+export function replayToItems(events: EventDto[]): UiItem[] {
+  const items: UiItem[] = [];
+  for (const ev of events) {
+    const meta = (ev.meta ?? {}) as Record<string, unknown>;
+    if (ev.kind === 'message' && (ev.role === 1 || ev.role === 2)) {
+      items.push({
+        kind: 'message',
+        id: `o-${ev.ordinal}`,
+        role: ev.role === 1 ? 'user' : 'assistant',
+        text: ev.text ?? '',
+      });
+    } else if (ev.kind === 'tool_call' || ev.kind === 'tool_result') {
+      items.push({
+        kind: 'tool',
+        id: `o-${ev.ordinal}`,
+        callId: String(meta['callId'] ?? `unknown-${ev.ordinal}`),
+        tool: String(meta['tool'] ?? 'unknown'),
+        status: ev.kind === 'tool_call' ? 'running' : 'ok',
+        summary: typeof meta['summary'] === 'string' ? meta['summary'] : '',
+      });
+    } else if (ev.kind === 'run_error') {
+      items.push({
+        kind: 'run_error',
+        id: `o-${ev.ordinal}`,
+        // 现状对齐：ErrorEnvelope 必填 detail（JsonValue | null）
+        envelope: (meta['envelope'] as ErrorEnvelope | undefined) ?? {
+          code: 9001,
+          message: '未知错误',
+          detail: null,
+          traceId: '',
+        },
+      });
+    }
+    // thinking/usage/compacted/artifact/steer/run_started/run_finished/run_interrupted/approval_requested
+    // 在回放视图不单独成项（thinking 并入相邻 assistant 消息、usage 并入状态条、
+    // approval 回放时已不可交互）。
+  }
+  return items;
+}
+
+export type ChatAction =
+  | { type: 'apply'; event: SseEvent }
+  | { type: 'reset'; items: UiItem[] }
+  | { type: 'optimistic_user'; text: string }
+  | { type: 'approval_done' }
+  | { type: 'noop' };
+
+export function chatReducer(state: ChatState, action: ChatAction): ChatState {
+  switch (action.type) {
+    case 'apply':
+      return applySseEvent(state, action.event);
+    case 'reset':
+      return { ...initialChatState, items: action.items };
+    case 'optimistic_user':
+      return {
+        ...state,
+        items: state.items.concat({
+          kind: 'message',
+          id: nextId('m'),
+          role: 'user',
+          text: action.text,
+        }),
+      };
+    case 'approval_done':
+      return { ...state, pendingApproval: null };
+    case 'noop':
+      return state;
+  }
+}
+
+const chatStateContext = createContext<ChatState>(initialChatState);
+const chatDispatchContext = createContext<Dispatch<ChatAction> | null>(null);
+
+export function ChatProvider(props: { children: ReactNode }) {
+  const [state, dispatch] = useReducer(chatReducer, initialChatState);
+  const { Provider } = chatStateContext;
+  const { Provider: DispatchProvider } = chatDispatchContext;
+  return (
+    <DispatchProvider value={dispatch}>
+      <Provider value={state}>{props.children}</Provider>
+    </DispatchProvider>
+  );
+}
+
+export function useChatState(): ChatState {
+  return useContext(chatStateContext);
+}
+
+export function useChatDispatch(): Dispatch<ChatAction> {
+  const dispatch = useContext(chatDispatchContext);
+  if (!dispatch) throw new Error('ChatDispatch 未注入：缺少 ChatProvider');
+  return dispatch;
+}
