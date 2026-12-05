@@ -158,22 +158,28 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         text: ev.text ?? '',
       });
     } else if (ev.kind === 'tool_call' || ev.kind === 'tool_result') {
+      // 落库形态（translate.rs row_json，行 140-144/162-165）：工具名在 text 列；
+      // meta 仅 {callId, args} / {callId, response, isError}——SSE 的 tool/summary
+      // 字段不落库，tool_result 状态由 isError 判定而非恒 ok
       items.push({
         kind: 'tool',
         id: `o-${ev.ordinal}`,
         callId: String(meta['callId'] ?? `unknown-${ev.ordinal}`),
-        tool: String(meta['tool'] ?? 'unknown'),
-        status: ev.kind === 'tool_call' ? 'running' : 'ok',
-        summary: typeof meta['summary'] === 'string' ? meta['summary'] : '',
+        tool: ev.text ?? 'unknown',
+        status:
+          ev.kind === 'tool_result' ? (meta['isError'] === true ? 'failed' : 'ok') : 'running',
+        summary: '',
       });
     } else if (ev.kind === 'run_error') {
+      // 落库形态（translate.rs row_lifecycle，行 30-41）：meta 仅 {runId}，
+      // 真实错误 message 在 text 列
       items.push({
         kind: 'run_error',
         id: `o-${ev.ordinal}`,
         // 现状对齐：ErrorEnvelope 必填 detail（JsonValue | null）
-        envelope: (meta['envelope'] as ErrorEnvelope | undefined) ?? {
+        envelope: {
           code: 9001,
-          message: '未知错误',
+          message: ev.text ?? '未知错误',
           detail: null,
           traceId: '',
         },

@@ -83,6 +83,41 @@ describe('applySseEvent', () => {
   });
 });
 
+describe('applySseEvent 缺口事件', () => {
+  it('context_compacted 不产生消息项、不改运行状态', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    const before = s;
+    s = applySseEvent(s, { type: 'context_compacted', usedBefore: 100n, usedAfter: 60n });
+    expect(s).toBe(before);
+  });
+
+  it('artifact_created 不产生消息项、不改运行状态', () => {
+    const s = applySseEvent(empty, { type: 'artifact_created', objectKey: 'k', digest: 'd' });
+    expect(s).toBe(empty);
+  });
+
+  it('steer_accepted 不产生消息项、不改运行状态', () => {
+    const s = applySseEvent(empty, { type: 'steer_accepted', note: 'steer s1 已注入' });
+    expect(s).toBe(empty);
+  });
+
+  it('run_interrupted 收敛 running/streaming 并清除审批挂起', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, { type: 'text_delta', delta: '半截' });
+    s = applySseEvent(s, {
+      type: 'approval_requested',
+      runId: 'r-1',
+      tool: 'shell',
+      preview: 'x',
+    });
+    s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: 'user_cancel' });
+    expect(s.running).toBe(false);
+    expect(s.pendingApproval).toBeNull();
+    const first = s.items[0];
+    if (first?.kind === 'message') expect(first.streaming).toBe(false);
+  });
+});
+
 describe('replayToItems', () => {
   it('终态事件映射为 UI 项（user/assistant/tool_result）', () => {
     // 现状对齐：EventDto.ordinal 为 bigint，且 meta/inputTokens/outputTokens 为必填可空字段
@@ -98,11 +133,12 @@ describe('replayToItems', () => {
         createdAt: '2026-01-01T00:00:00Z',
       },
       {
+        // 落库形态对齐 translate.rs row_json：工具名在 text 列，meta 仅 {callId, response, isError}
         ordinal: 2n,
         kind: 'tool_result',
-        role: null,
-        text: null,
-        meta: { callId: 'c-1', tool: 'code_write', summary: '写入完成' },
+        role: 4,
+        text: 'code_write',
+        meta: { callId: 'c-1', response: { ok: true }, isError: false },
         inputTokens: null,
         outputTokens: null,
         createdAt: '2026-01-01T00:00:01Z',
@@ -122,6 +158,98 @@ describe('replayToItems', () => {
     expect(items.length).toBe(3);
     expect(items[0]?.kind).toBe('message');
     expect(items[1]?.kind).toBe('tool');
+    if (items[1]?.kind === 'tool') expect(items[1].tool).toBe('code_write');
     expect(items[2]?.kind).toBe('message');
+  });
+
+  // 以下三条样例逐行对照 crates/agent/src/translate.rs 落库定稿形态
+  it('tool_call 行：工具名取 text 列，meta 仅 {callId, args}', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'shell',
+        meta: { callId: 'c-9', args: { cmd: 'ls' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const tool = items[0];
+    expect(tool?.kind).toBe('tool');
+    if (tool?.kind === 'tool') {
+      expect(tool.tool).toBe('shell');
+      expect(tool.callId).toBe('c-9');
+      expect(tool.status).toBe('running');
+    }
+  });
+
+  it('tool_result 行：工具名取 text 列，isError 决定 ok/failed（SSE summary 不落库）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'shell',
+        meta: { callId: 'c-9', response: { out: 'a.txt' }, isError: false },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'code_write',
+        meta: { callId: 'c-10', response: { error: '磁盘已满' }, isError: true },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const ok = items[0];
+    const failed = items[1];
+    if (ok?.kind === 'tool') {
+      expect(ok.tool).toBe('shell');
+      expect(ok.status).toBe('ok');
+      expect(ok.summary).toBe('');
+    }
+    if (failed?.kind === 'tool') {
+      expect(failed.tool).toBe('code_write');
+      expect(failed.status).toBe('failed');
+    }
+  });
+
+  it('run_error 行：错误 message 取 text 列（meta 仅 {runId}）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'run_error',
+        role: 3,
+        text: '上游服务超时',
+        meta: { runId: 'r-1' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'run_error',
+        role: 3,
+        text: null,
+        meta: { runId: 'r-2' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const e1 = items[0];
+    const e2 = items[1];
+    if (e1?.kind === 'run_error') expect(e1.envelope.message).toBe('上游服务超时');
+    if (e2?.kind === 'run_error') expect(e2.envelope.message).toBe('未知错误');
   });
 });

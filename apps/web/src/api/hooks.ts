@@ -67,6 +67,18 @@ export function useRunStream(
   const cancelFlushRef = useRef<(() => void) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  // 卸载清理：中断在途流并取消挂起的合帧帧（帧回调在卸载后不应再触发 dispatch）
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (cancelFlushRef.current) {
+        cancelFlushRef.current();
+        cancelFlushRef.current = null;
+      }
+    };
+  }, []);
+
   const flush = useCallback(
     (controller: AbortController) => {
       const buf = bufferRef.current;
@@ -89,6 +101,14 @@ export function useRunStream(
 
   const start = useCallback(
     async (prompt: string) => {
+      // 跨 run 隔离：清零上一 run 可能残留的增量缓冲，并取消其挂起的合帧帧
+      //（流异常中断时 buffer 不经 flush，直接复用会把残留拼进本次 run 的消息）
+      if (cancelFlushRef.current) {
+        cancelFlushRef.current();
+        cancelFlushRef.current = null;
+      }
+      bufferRef.current.text = '';
+      bufferRef.current.thinking = '';
       const controller = new AbortController();
       abortRef.current = controller;
       dispatch({ type: 'optimistic_user', text: prompt });
@@ -102,8 +122,12 @@ export function useRunStream(
           } else if (event.type === 'thinking_delta') {
             bufferRef.current.thinking += event.delta;
           } else {
-            // 非增量事件先冲刷缓冲保证顺序，再直接派发
-            if (cancelFlushRef.current) cancelFlushRef.current();
+            // 非增量事件先冲刷缓冲保证顺序，再直接派发；cancel 后必须把引用置回
+            // null，否则后续 `!cancelFlushRef.current` 恒 false，delta 不再被合帧调度
+            if (cancelFlushRef.current) {
+              cancelFlushRef.current();
+              cancelFlushRef.current = null;
+            }
             flush(controller);
             dispatch({ type: 'apply', event });
             if (
