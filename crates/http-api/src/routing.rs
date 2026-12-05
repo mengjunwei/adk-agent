@@ -43,25 +43,33 @@ impl ClusterRouter {
         if node == self.self_node_uuid || self.probe.healthy() {
             RoutingDecision::Execute
         } else {
-            let addr = self
-                .router
-                .live_addr(node)
-                .await
-                .unwrap_or(self.self_node.clone());
-            RoutingDecision::RedirectTo(addr)
+            // 硬要求⑧（Task 11）：目标地址查无（节点已离开 live 视图且 nodes 表无
+            // 兜底行）时放行自处理，不回退 307 到本节点 origin——兜底值即本节点
+            // 的 307 是自环（307 → 自己 → 再判定 → 再 307 死循环），必须防死循环
+            match self.router.live_addr(node).await {
+                Some(addr) if addr != self.self_node => RoutingDecision::RedirectTo(addr),
+                _ => RoutingDecision::Execute,
+            }
         }
     }
 }
 
-/// 从 `/api/sessions/{id}/...` 路径提取会话 id；其余路径返回 None（中间件放行）。
+/// 从 `/api/sessions/{id}/(run|steer|cancel|events)` 提取会话 id；其余路径返回 None
+/// （中间件放行）。拦截面收窄（ledger Task 11 硬要求⑥）：只有会话执行面四端点触发
+/// assign 落行——会话本体读改（GET/PATCH/DELETE /api/sessions/{id}）与未知子资源
+/// 不判定，未认证读不触发 assignment 行写入。
 pub fn extract_session_id(path: &str) -> Option<Uuid> {
     let rest = path.strip_prefix("/api/sessions/")?;
-    let id = rest.split('/').next()?;
+    let (id, action) = rest.split_once('/')?;
+    if !matches!(action, "run" | "steer" | "cancel" | "events") {
+        return None;
+    }
     Uuid::parse_str(id).ok()
 }
 
 /// SSE 路由判定中间件（middleware::from_fn_with_state 适配）。
-/// 仅拦截会话子资源路径（run/steer/cancel/events）；判定 Execute 一律放行。
+/// 仅拦截会话执行面路径（run/steer/cancel/events，见 [`extract_session_id`]）；
+/// 判定 Execute 一律放行。
 pub async fn sse_routing_mw(
     State(svc): State<Arc<ClusterRouter>>,
     req: Request,
@@ -72,7 +80,14 @@ pub async fn sse_routing_mw(
         Some(session_id) => match svc.decide(session_id).await {
             RoutingDecision::Execute => next.run(req).await,
             RoutingDecision::RedirectTo(loc) => {
-                (StatusCode::TEMPORARY_REDIRECT, [("Location", loc)]).into_response()
+                // 硬要求⑦（Task 11）：Location 必须含原路径（307 语义 = 客户端以
+                // 同方法同 body 重放 Location）——仅 origin 会让 POST run 落到对端
+                // 根路径（404）。携带 query（events 的游标/since 参数必须保留）
+                let target = match req.uri().query() {
+                    Some(q) => format!("{loc}{path}?{q}"),
+                    None => format!("{loc}{path}"),
+                };
+                (StatusCode::TEMPORARY_REDIRECT, [("Location", target)]).into_response()
             }
         },
         None => next.run(req).await,

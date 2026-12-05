@@ -37,10 +37,34 @@ pub async fn join(addr: std::net::SocketAddr) -> AppResult<()> {
 
 /// 装配并启动服务（§5.1：config → telemetry → db(迁移) → kv → storage → lease → 域
 /// 服务 → http）。返回 handle 后立即生效；shutdown 触发 §5.2 优雅关停。
+/// Task 11（集群装配）：serve 按 profile 分派——solo 为 main 现状装配流程原样移入
+/// serve_solo（域装配段与 cluster 分支共用，防两份装配代码漂移）；cluster 分支仅在
+/// feature "cluster" 开启时编译、未编译时报明确装配错误。
 pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppResult<ServerHandle> {
-    // ① config 校验（profile × 段交叉 + 编译期 feature 校验，§5.5）
+    match cfg.profile {
+        config::Profile::Solo => serve_solo(cfg, shutdown).await,
+        #[cfg(feature = "cluster")]
+        config::Profile::Cluster => cluster_setup::serve_cluster(cfg, shutdown).await,
+        #[cfg(not(feature = "cluster"))]
+        config::Profile::Cluster => Err(util::AppError::Invalid(
+            "配置为 cluster 但本二进制未编译 cluster feature（cargo build --features cluster）"
+                .into(),
+        )),
+    }
+}
+
+#[cfg(feature = "cluster")]
+pub mod cluster_setup;
+
+/// solo profile 装配（main 现状 serve 装配流程原样移入，含计划 5 已合并的审批/
+/// 关停修复：shell Ask 事件流确认、取消前置于排空窗口、排空超时兜底；§5.1 顺序
+/// 与 ServerHandle 返回不动。域装配段（⑥⑦⑧）抽为公共函数供两分支共用）。
+async fn serve_solo(
+    cfg: config::AppConfig,
+    shutdown: CancellationToken,
+) -> AppResult<ServerHandle> {
+    // ① config 校验（profile × 段交叉校验，§5.5；编译期 feature 校验由 serve 分派承担）
     cfg.validate()?;
-    check_compiled_features(&cfg)?;
     // ② telemetry（重复初始化安全忽略——同进程测试多次 serve）
     let tele_cfg = telemetry::TelemetryConfig {
         otlp_endpoint: cfg.telemetry.otlp_endpoint.clone(),
@@ -52,17 +76,17 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
         .database
         .clone()
         .ok_or_else(|| util::AppError::Invalid("配置缺 [database] 段".into()))?;
-    let db = db_core::Database::connect(&db_section).await?;
-    db_migration::migrate(&db).await?;
+    let db = Arc::new(db_core::Database::connect(&db_section).await?);
+    db_migration::migrate(db.as_ref()).await?;
     // ④ kv（solo=memory；cluster=redis——fail-open 降级语义在 kv 层，§5.6）
     let (cache, pubsub): (
         Arc<dyn kv_core::Cache<String, String>>,
         Arc<dyn kv_core::PubSub>,
     ) = if cfg.kv.as_ref().map(|k| k.backend.as_str()) == Some("redis") {
-        // kv-redis crate 由计划 2 承接、计划 4 未产出（登记 deviations）：配置 redis
-        // 时明确报错而非静默降级内存 kv（fail-closed，防部署者误以为已持久化）
+        // solo 形态零外部依赖（内存 kv）；redis 后端属 cluster profile 装配面
+        //（kv-redis 已随第 6 份计划接线，由 serve 的 cluster 分支消费）
         return Err(util::AppError::Invalid(
-            "配置 kv.backend=redis 但本构建未编译 redis 能力（kv-redis 由第 6 份计划接线）".into(),
+            "配置 kv.backend=redis 但 profile=solo——solo 形态使用内存 kv，redis 后端请改用 profile=cluster".into(),
         ));
     } else {
         let mem = Arc::new(kv_memory_shim::MemoryKv::new());
@@ -71,165 +95,17 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
         (cache, pubsub)
     };
     // ⑤ storage（solo=LocalFileSystem fsync=true；cluster=S3）
-    let storage_section = cfg.storage.clone().unwrap_or_default();
-    let storage = storage::ObjectStorage::new(&storage_section)?;
+    let storage = storage::ObjectStorage::new(&cfg.storage.clone().unwrap_or_default())?;
     // ⑥ lease（全系统互斥唯一出口；solo 落同一 SQLite 同样成立）
-    let lease_store = Arc::new(lease::LeaseStore::new(db.clone()));
-    // ⑦ 域服务装配（agent/auth 恒开链）
-    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
-    let bus = bus::EventBus::new(pubsub);
-    let default_tenant = db_entities::tenants::Entity::find()
-        .one(db.conn())
-        .await
-        .ok()
-        .flatten()
-        .map(|t| t.id)
-        .unwrap_or_else(uuid::Uuid::new_v4);
-    let auth = Arc::new(authn::AuthService::new(
-        db.clone(),
-        util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
-    ));
-    let authz = Arc::new(authz::GrantsBook::new(db.clone(), cache.clone()));
-    // TranscriptStore 不可 Clone（测试夹具同款惯例：各消费方独立构造，local 后端同
-    // 根目录语义等价）
-    let sessions = Arc::new(session::SessionService::new(
-        db.clone(),
-        transcript::TranscriptStore::new(db.clone(), storage.clone()),
-    ));
-    // 审批门（Task 9）：恒构造（等待表被 http-api approve/ask-answer 端点依赖）；
-    // `approval` feature 仅控能力清单标记（设计 §1.3 审批域不可裁出编译面）
-    let approval_gate = Arc::new(approval::ApprovalGateImpl::new(db.clone(), default_tenant));
-    // 沙箱调度 gate（ledger ⑥：第三层管线的白名单直判桥——复合命令先验 + 白名单 +
-    // 后端真沙箱三重判定在 SandboxExecutor::allows_direct；Windows 占位后端不直放）
-    #[cfg(feature = "sandbox")]
-    approval::set_sandbox_gate(Arc::new(SandboxGateBridge::new()))
-        .map_err(|e| util::AppError::Internal(e.to_string()))?;
-
-    // LLM 三级解析装配（契约 E，ledger ⑨）：DB 三级解析 → 解析器（provider 构造
-    // ProviderFactory 内聚在 agent run 装配段消费）
-    let model_source: Arc<dyn llm::ModelSource> =
-        Arc::new(llm::DbModelSource::new(db.clone(), key.clone()));
-    let resolver = Arc::new(llm::ModelResolver::new(model_source));
-    // 工具聚合（ledger ⑨）：builtin 注册表（shell 执行经沙箱桥）+ mcp toolsets，
-    // 外层包审批过滤视图（只有 shell 类工具走三层裁决，ledger ①）
-    let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
-    members.push(Arc::new(ApprovalFilterToolset {
-        name: "builtin",
-        inner: Arc::new(build_builtin_toolset(
-            storage.clone(),
-            approval_gate.clone(),
-        )),
-        gate: approval_gate.clone(),
-    }));
-    // MCP 运行时挂载（mcp feature）：enabled 行 → 内核 build_toolset（命名
-    // mcp__{slug}__{tool}）→ 并入聚合；失败行忽略 + 告警（§1.3 连带行为矩阵）
-    #[cfg(feature = "mcp")]
-    let mcp_svc = {
-        let svc = Arc::new(mcp_admin::McpAdminService::new(
-            db.clone(),
-            Some(Arc::new(mcp_admin::KernelMcpRuntime)),
-            bus.clone(),
-            key.clone(),
-        ));
-        let (configs, failed) = svc
-            .load_enabled_configs(default_tenant)
-            .await
-            .unwrap_or_default();
-        for slug in &failed {
-            tracing::warn!(slug = %slug, "mcp 配置解密失败，已忽略挂载");
-        }
-        for cfg_m in &configs {
-            match mcp::build_toolset(cfg_m).await {
-                Ok(ts) => members.push(ts),
-                Err(e) => tracing::warn!(
-                    slug = %cfg_m.slug,
-                    error = %e,
-                    "mcp toolset 挂载失败，已忽略"
-                ),
-            }
-        }
-        Some(svc)
-    };
-    let tools_set: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
-    #[cfg(feature = "attachments")]
-    let artifacts = Some(Arc::new(artifact::ArtifactService::new(
-        storage.clone(),
-        db.clone(),
-    )));
-    // agent 能力（恒开）：完整 AgentDeps（契约 B 十字段）
-    let agent = Arc::new(agent::AgentService::new(agent::AgentDeps {
-        db: db.clone(),
-        transcript: Arc::new(transcript::TranscriptStore::new(
-            db.clone(),
-            storage.clone(),
-        )),
-        sessions: Arc::new(session_store::DbSessionService::new(
-            db.clone(),
-            transcript::TranscriptStore::new(db.clone(), storage.clone()),
-        )),
-        resolver,
-        tools: tools_set,
-        attachments: Arc::new(attachments::AttachmentNormalizer::new(
-            attachments::NormalizeConfig::default(),
-        )),
-        governor: Arc::new(tools::OutputGovernor::new(
-            64 * 1024,
-            util_redact::Redactor::new(),
-        )),
-        approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
-        leases: Arc::new(agent::StoreSessionLease::new(lease_store)),
-        approval_timeout: std::time::Duration::from_secs(120),
-    }));
-    // ⑧ http 组装（能力清单随 feature 收敛；agent/auth 恒在）
-    let mut capabilities = vec!["agent".to_string(), "auth".to_string()];
-    #[cfg(feature = "mcp")]
-    capabilities.push("mcp".into());
-    #[cfg(feature = "attachments")]
-    capabilities.push("attachments".into());
-    #[cfg(feature = "audit")]
-    capabilities.push("audit".into());
-    #[cfg(feature = "approval")]
-    capabilities.push("approval".into());
-    #[cfg(feature = "sandbox")]
-    capabilities.push("sandbox".into());
-    let static_dir = resolve_static_dir();
-    // 审计装配直填（ledger ⑤）：server-core 直接依赖 audit crate 构造实现——
-    // inventory 注册链是死路（trait 归属例外 + gc-sections 丢弃面），直填即直接链接；
-    // 单实例双填（审查 M-2）：写入（audit）与检索（audit_query）指向同一份实现，
-    // 双份构造只是徒增实例与句柄开销
-    #[cfg(feature = "audit")]
-    let audit_impl = Arc::new(audit::AuditRecorderImpl::new(db.clone()));
-    let inner = http_api::state::Inner {
-        cfg: cfg.clone(),
-        db: db.clone(),
-        cache,
-        bus: bus.clone(),
-        auth: auth.clone(),
-        authz,
-        sessions,
-        // Inner.transcript 独立构造（TranscriptStore 不可 Clone，同上惯例）
-        transcript: transcript::TranscriptStore::new(db.clone(), storage.clone()),
-        key: key.clone(),
-        agent: Some(agent),
-        approval: Some(approval_gate),
-        #[cfg(feature = "mcp")]
-        mcp: mcp_svc,
-        #[cfg(feature = "attachments")]
-        artifacts,
-        #[cfg(feature = "audit")]
-        audit_query: Some(audit_impl.clone() as _),
-        audit: Some(audit_impl as _),
-        #[cfg(feature = "oidc")]
-        oidc: None,
-        // 测试支撑存储恒 None（生产装配；夹具形态见 http-api test_support，Task 13）
-        test_storage: None,
-        capabilities,
-        static_dir: static_dir.clone(),
-        embedded: cfg.server.listen.starts_with("127.0.0.1"),
-        allowed_origins: resolve_allowed_origins(),
-        runs: http_api::routes::RunRegistry::default(),
-    };
-    let state = http_api::AppState::from_inner(inner);
+    //    run 租约 owner 口径（Task 11 硬要求②）：solo 单进程无集群身份，owner 仍为
+    //    发起用户 UUID（agent::StoreSessionLease 原样）；cluster 分支注入
+    //    NodeScopedSessionLease（owner 统一为节点 UUID，见 cluster_setup.rs）
+    let lease_store = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let leases: Arc<dyn agent::SessionLease> =
+        Arc::new(agent::StoreSessionLease::new(Arc::clone(&lease_store)));
+    // ⑦⑧ 域服务装配段（两分支共用，Task 11 防漂移）
+    let ds = build_domain_services(Arc::clone(&db), cache.clone(), pubsub, storage, leases).await?;
+    let state = assemble_http_state(&cfg, Arc::clone(&db), cache, &ds);
     let app = http_api::build_router(state.clone());
     // ⑨ 监听（127.0.0.1:0 = 随机端口，桌面内嵌模式）
     let listener = tokio::net::TcpListener::bind(&cfg.server.listen)
@@ -293,13 +169,234 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
     Ok(ServerHandle { addr, shutdown })
 }
 
+// ---------------------------------------------------------------------------
+// 公共域装配段（Task 11 防漂移）：solo/cluster 两分支共用的 ⑥⑦⑧ 段抽取。
+// cluster 分支差异仅 kv 段（cache/pubsub 经 KvRedis 派生）与 run 租约 owner
+// （NodeScopedSessionLease 经 leases 参数注入）+ 集群组件挂载，域服务构造与本
+// 函数同源不增删。
+// ---------------------------------------------------------------------------
+
+/// 公共域装配段产出句柄集：serve_solo / cluster_setup 共用的 ⑦ 段（域服务）与
+/// capabilities/static_dir（⑧ 段前半）。暴露面只含 cluster 分支复用所需最小集。
+pub(crate) struct DomainServices {
+    pub bus: bus::EventBus,
+    pub auth: Arc<authn::AuthService>,
+    pub authz: Arc<authz::GrantsBook>,
+    pub sessions: Arc<session::SessionService>,
+    pub agent: Arc<agent::AgentService>,
+    pub approval_gate: Arc<approval::ApprovalGateImpl>,
+    pub key: Arc<dyn util_crypto::KeyProvider>,
+    pub storage: storage::ObjectStorage,
+    pub capabilities: Vec<String>,
+    pub static_dir: Option<std::path::PathBuf>,
+    #[cfg(feature = "mcp")]
+    pub mcp_svc: Option<Arc<mcp_admin::McpAdminService>>,
+    #[cfg(feature = "attachments")]
+    pub artifacts: Option<Arc<artifact::ArtifactService>>,
+}
+
+/// ⑦ 域服务装配（agent/auth 恒开链；原 serve ⑦ 段原样移入）。`leases` 参数注入
+/// run 互斥租约实现（lease_store 由调用方构造并自持——solo 传 StoreSessionLease
+/// （owner=发起用户 UUID），cluster 传 NodeScopedSessionLease（owner=节点 UUID，
+/// 硬要求② owner 口径统一）并复用同一实例给 SessionRouter：同 key 同互斥出口）。
+pub(crate) async fn build_domain_services(
+    db: Arc<db_core::Database>,
+    cache: Arc<dyn kv_core::Cache<String, String>>,
+    pubsub: Arc<dyn kv_core::PubSub>,
+    storage: storage::ObjectStorage,
+    leases: Arc<dyn agent::SessionLease>,
+) -> AppResult<DomainServices> {
+    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
+    let bus = bus::EventBus::new(pubsub);
+    let default_tenant = db_entities::tenants::Entity::find()
+        .one(db.conn())
+        .await
+        .ok()
+        .flatten()
+        .map(|t| t.id)
+        .unwrap_or_else(uuid::Uuid::new_v4);
+    let auth = Arc::new(authn::AuthService::new(
+        db.as_ref().clone(),
+        util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
+    ));
+    let authz = Arc::new(authz::GrantsBook::new(db.as_ref().clone(), cache.clone()));
+    // TranscriptStore 不可 Clone（测试夹具同款惯例：各消费方独立构造，local 后端同
+    // 根目录语义等价）
+    let sessions = Arc::new(session::SessionService::new(
+        db.as_ref().clone(),
+        transcript::TranscriptStore::new(db.as_ref().clone(), storage.clone()),
+    ));
+    // 审批门（Task 9）：恒构造（等待表被 http-api approve/ask-answer 端点依赖）；
+    // `approval` feature 仅控能力清单标记（设计 §1.3 审批域不可裁出编译面）
+    let approval_gate = Arc::new(approval::ApprovalGateImpl::new(
+        db.as_ref().clone(),
+        default_tenant,
+    ));
+    // 沙箱调度 gate（ledger ⑥：第三层管线的白名单直判桥——复合命令先验 + 白名单 +
+    // 后端真沙箱三重判定在 SandboxExecutor::allows_direct；Windows 占位后端不直放）
+    #[cfg(feature = "sandbox")]
+    approval::set_sandbox_gate(Arc::new(SandboxGateBridge::new()))
+        .map_err(|e| util::AppError::Internal(e.to_string()))?;
+
+    // LLM 三级解析装配（契约 E，ledger ⑨）：DB 三级解析 → 解析器（provider 构造
+    // ProviderFactory 内聚在 agent run 装配段消费）
+    let model_source: Arc<dyn llm::ModelSource> =
+        Arc::new(llm::DbModelSource::new(db.as_ref().clone(), key.clone()));
+    let resolver = Arc::new(llm::ModelResolver::new(model_source));
+    // 工具聚合（ledger ⑨）：builtin 注册表（shell 执行经沙箱桥）+ mcp toolsets，
+    // 外层包审批过滤视图（只有 shell 类工具走三层裁决，ledger ①）
+    let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
+    members.push(Arc::new(ApprovalFilterToolset {
+        name: "builtin",
+        inner: Arc::new(build_builtin_toolset(
+            storage.clone(),
+            approval_gate.clone(),
+        )),
+        gate: approval_gate.clone(),
+    }));
+    // MCP 运行时挂载（mcp feature）：enabled 行 → 内核 build_toolset（命名
+    // mcp__{slug}__{tool}）→ 并入聚合；失败行忽略 + 告警（§1.3 连带行为矩阵）
+    #[cfg(feature = "mcp")]
+    let mcp_svc = {
+        let svc = Arc::new(mcp_admin::McpAdminService::new(
+            db.as_ref().clone(),
+            Some(Arc::new(mcp_admin::KernelMcpRuntime)),
+            bus.clone(),
+            key.clone(),
+        ));
+        let (configs, failed) = svc
+            .load_enabled_configs(default_tenant)
+            .await
+            .unwrap_or_default();
+        for slug in &failed {
+            tracing::warn!(slug = %slug, "mcp 配置解密失败，已忽略挂载");
+        }
+        for cfg_m in &configs {
+            match mcp::build_toolset(cfg_m).await {
+                Ok(ts) => members.push(ts),
+                Err(e) => tracing::warn!(
+                    slug = %cfg_m.slug,
+                    error = %e,
+                    "mcp toolset 挂载失败，已忽略"
+                ),
+            }
+        }
+        Some(svc)
+    };
+    let tools_set: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
+    #[cfg(feature = "attachments")]
+    let artifacts = Some(Arc::new(artifact::ArtifactService::new(
+        storage.clone(),
+        db.as_ref().clone(),
+    )));
+    // agent 能力（恒开）：完整 AgentDeps（契约 B 十字段）
+    let agent = Arc::new(agent::AgentService::new(agent::AgentDeps {
+        db: db.as_ref().clone(),
+        transcript: Arc::new(transcript::TranscriptStore::new(
+            db.as_ref().clone(),
+            storage.clone(),
+        )),
+        sessions: Arc::new(session_store::DbSessionService::new(
+            db.as_ref().clone(),
+            transcript::TranscriptStore::new(db.as_ref().clone(), storage.clone()),
+        )),
+        resolver,
+        tools: tools_set,
+        attachments: Arc::new(attachments::AttachmentNormalizer::new(
+            attachments::NormalizeConfig::default(),
+        )),
+        governor: Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util_redact::Redactor::new(),
+        )),
+        approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
+        leases,
+        approval_timeout: std::time::Duration::from_secs(120),
+    }));
+    // 能力清单（⑧ 段前半，随 feature 收敛；agent/auth 恒在）
+    let mut capabilities = vec!["agent".to_string(), "auth".to_string()];
+    #[cfg(feature = "mcp")]
+    capabilities.push("mcp".into());
+    #[cfg(feature = "attachments")]
+    capabilities.push("attachments".into());
+    #[cfg(feature = "audit")]
+    capabilities.push("audit".into());
+    #[cfg(feature = "approval")]
+    capabilities.push("approval".into());
+    #[cfg(feature = "sandbox")]
+    capabilities.push("sandbox".into());
+    Ok(DomainServices {
+        bus,
+        auth,
+        authz,
+        sessions,
+        agent,
+        approval_gate,
+        key,
+        storage,
+        capabilities,
+        static_dir: resolve_static_dir(),
+        #[cfg(feature = "mcp")]
+        mcp_svc,
+        #[cfg(feature = "attachments")]
+        artifacts,
+    })
+}
+
+/// ⑧ http state 构造（原 serve ⑧ 段原样移入）：Inner 全字段 + 审计直填。
+pub(crate) fn assemble_http_state(
+    cfg: &config::AppConfig,
+    db: Arc<db_core::Database>,
+    cache: Arc<dyn kv_core::Cache<String, String>>,
+    ds: &DomainServices,
+) -> http_api::AppState {
+    // 审计装配直填（ledger ⑤）：server-core 直接依赖 audit crate 构造实现——
+    // inventory 注册链是死路（trait 归属例外 + gc-sections 丢弃面），直填即直接链接；
+    // 单实例双填（审查 M-2）：写入（audit）与检索（audit_query）指向同一份实现，
+    // 双份构造只是徒增实例与句柄开销
+    #[cfg(feature = "audit")]
+    let audit_impl = Arc::new(audit::AuditRecorderImpl::new(db.as_ref().clone()));
+    let inner = http_api::state::Inner {
+        cfg: cfg.clone(),
+        db: db.as_ref().clone(),
+        cache,
+        bus: ds.bus.clone(),
+        auth: ds.auth.clone(),
+        authz: ds.authz.clone(),
+        sessions: ds.sessions.clone(),
+        // Inner.transcript 独立构造（TranscriptStore 不可 Clone，同上惯例）
+        transcript: transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
+        key: ds.key.clone(),
+        agent: Some(ds.agent.clone()),
+        approval: Some(ds.approval_gate.clone()),
+        #[cfg(feature = "mcp")]
+        mcp: ds.mcp_svc.clone(),
+        #[cfg(feature = "attachments")]
+        artifacts: ds.artifacts.clone(),
+        #[cfg(feature = "audit")]
+        audit_query: Some(audit_impl.clone() as _),
+        audit: Some(audit_impl as _),
+        #[cfg(feature = "oidc")]
+        oidc: None,
+        // 测试支撑存储恒 None（生产装配；夹具形态见 http-api test_support，Task 13）
+        test_storage: None,
+        capabilities: ds.capabilities.clone(),
+        static_dir: ds.static_dir.clone(),
+        embedded: cfg.server.listen.starts_with("127.0.0.1"),
+        allowed_origins: resolve_allowed_origins(),
+        runs: http_api::routes::RunRegistry::default(),
+    };
+    http_api::AppState::from_inner(inner)
+}
+
 /// §5.2 排空超时兜底（审查 I-1）：SSE 长连接只能等自然结束，超时即放弃排空强退。
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// §5.2 第 1 步排空截止窗口（审查 I-1 提取）：遍历 run 注册表的活跃会话逐一执行取消
 /// 动作，返回触达会话数。取消执行端参数化——生产装配传 AgentService::cancel 桥（serve
-/// ⑩ 段），测试注入观测面直调断言取消可达。
-async fn cancel_active_sessions(
+/// ⑩ 段），测试注入观测面直调断言取消可达。cluster 分支经同款转发（cancel_cluster_
+/// active_sessions）保持单一实现。
+pub(crate) async fn cancel_active_sessions(
     runs: &http_api::routes::RunRegistry,
     cancel: impl Fn(uuid::Uuid) -> futures::future::BoxFuture<'static, ()>,
 ) -> usize {
@@ -309,16 +406,6 @@ async fn cancel_active_sessions(
         n += 1;
     }
     n
-}
-
-/// profile × 编译期 feature 校验（§5.5：配置 cluster 但未编译能力 → 加载期报错）。
-fn check_compiled_features(cfg: &config::AppConfig) -> AppResult<()> {
-    if matches!(cfg.profile, config::Profile::Cluster) && cfg!(not(feature = "cluster")) {
-        return Err(util::AppError::Invalid(
-            "配置 profile=cluster 但二进制未编译 cluster feature".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// 静态目录解析：环境变量 ADK_WEB_DIST 覆盖，默认 apps/web/dist（相对 cwd）；

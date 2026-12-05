@@ -31,8 +31,9 @@ const LEAVING_GRACE_PERIOD: Duration = Duration::from_secs(60);
 /// 退群标记主动扩散后的等待时延（毫秒）：覆盖一轮对端握手的本机时延余量。
 const LEAVING_PROPAGATION_DELAY: Duration = Duration::from_millis(300);
 
-/// 发现层成员视图快照（非权威）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 发现层成员视图快照（非权威）。Serialize/Deserialize：管理面 JSON 视图 wire
+/// （server-core 内部集群端点 /internal/cluster/status 与 admin-cli status 消费）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeView {
     /// gossip 标识（http origin，chitchat ChitchatId.node_id）。
     pub node_id: String,

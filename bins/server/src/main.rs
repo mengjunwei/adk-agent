@@ -1,4 +1,6 @@
 //! 无头服务节点：加载配置 → serve → 等待 systemd/终端信号 → 优雅关停（§5.2）。
+//! profile 分派在 server_core::serve 内完成（solo/cluster 装配流程共用装配段）；
+//! main 只透传配置与关停令牌，并在 cluster 未编译时给出更早的指引（Task 11）。
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
@@ -57,6 +59,18 @@ async fn run(args: Args) -> Result<(), std::process::ExitCode> {
         tracing::info!("收到关停信号，开始优雅关停（§5.2）");
         signal_shutdown.cancel();
     });
+    // cluster profile × 编译期 feature 前置指引（Task 11；serve 内同款校验兜底——
+    // 此处报错早于配置校验，运维指引更直接）。workspace lints 对 bins 同样 deny
+    // print_stderr，输出走 tracing（tracing 系统在上方已初始化）
+    if matches!(cfg.profile, config::Profile::Cluster) {
+        #[cfg(not(feature = "cluster"))]
+        {
+            tracing::error!(
+                "配置为 cluster 但本二进制未编译 cluster feature；用 cargo build --features cluster 重建"
+            );
+            return Err(std::process::ExitCode::FAILURE);
+        }
+    }
     let handle = match server_core::serve(cfg, shutdown).await {
         Ok(h) => h,
         Err(e) => {

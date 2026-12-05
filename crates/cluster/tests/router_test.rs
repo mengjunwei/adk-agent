@@ -425,3 +425,70 @@ async fn concurrent_takeovers_single_winner() {
     let n = common::count_events(&db, sid, EventKind::RUN_INTERRUPTED).await;
     assert_eq!(n, 1, "补写仅由 CAS 赢家执行一次，无重复补写");
 }
+
+/// Task 11 硬要求②（接管遗留 guard 释放通道）：takeover 成功后 guard 在尾部软释放
+/// ——接管节点上的首个 run acquire（owner 统一为节点 UUID，与 takeover 的 acquire
+/// 同域）立即可抢占，不再被 takeover 遗留 guard（acquire 写入的 30s TTL）顶成 4002。
+#[tokio::test]
+async fn takeover_releases_guard_for_immediate_run_acquire() {
+    let Some(db) = common::setup_db().await else {
+        return;
+    };
+    // 视图仅含远端 A：assign 落 A（本节点 SELF 不在视图，接管语义 = 本节点代 A 收尸）
+    let view = Arc::new(FakeView::with(vec![(
+        "http://10.0.0.1:8080".into(),
+        UUID_A.into(),
+        0,
+    )]));
+    let Some(transcript) = common::transcript_for(&db).await else {
+        return;
+    };
+    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
+    let router = Arc::new(SessionRouter::new(
+        Arc::clone(&db),
+        view.clone() as Arc<dyn MembershipView>,
+        Arc::clone(&lease),
+        Arc::new(transcript),
+        "http://10.0.0.9:8080",
+        self_uuid,
+    ));
+    let sid = uuid::Uuid::new_v4();
+    // 会话先路由到远端节点 A（assignment 行 + guard 都指向 A）
+    let first = router.assign(sid).await.ok();
+    let Some(first) = first else {
+        return;
+    };
+    assert_eq!(first.to_string(), UUID_A, "前置：会话路由到远端 A");
+    // 故障注入：A 宕机（视图消失）+ A 的 guard 过期——接管互斥门① 前提
+    {
+        let mut nodes = view.nodes.lock().await;
+        nodes.retain(|v| v.uuid != first.to_string());
+    }
+    common::expire_lease(&db, sid).await;
+    let report = router.takeover(sid).await.ok().flatten();
+    let Some(report) = report else {
+        panic!("节点失联后必须触发接管");
+    };
+    assert_eq!(report.new_node, self_uuid, "接管成功（行指向本节点）");
+    // 释放通道断言：本节点（owner = 节点 UUID，与 run 侧装饰器统一口径）acquire
+    // 立即可抢占过期行——若 takeover 未尾部释放 guard，此处被 30s TTL 挡成 None
+    //（上层归 4002 会话冲突）
+    let run_guard = lease
+        .acquire(
+            &format!("session:{sid}"),
+            &self_uuid.to_string(),
+            std::time::Duration::from_secs(600),
+        )
+        .await
+        .ok()
+        .flatten();
+    let Some(run_guard) = run_guard else {
+        panic!("takeover 后首个 run acquire 必须立即可达（遗留 guard 已尾部释放）");
+    };
+    assert_eq!(
+        run_guard.owner,
+        self_uuid.to_string(),
+        "run guard owner 是节点 UUID（owner 口径统一后的消费形态）"
+    );
+}

@@ -1,6 +1,7 @@
 //! openraft 0.10 网络落地：节点间 Raft RPC 经内部 HTTP。
-//! 客户端 reqwest + 服务端 axum 路由（装配时挂**独立内部端口**，集群内部通信与
-//! 业务 API 分离；装配点见 server-core 集群装配）。
+//! 客户端 reqwest + 服务端 axum 路由（装配形态见 server-core cluster_setup：与业务
+//! API 合并主端口——单端口部署形态；无鉴权 RPC 的暴露面收敛依赖部署层 ACL，生产
+//! 必须限制 /internal/raft/ 仅集群网段可达，server-core::cluster_setup 文档同步）。
 //! wire 类型直接用 openraft 自带 serde（feature "serde"），不引入第二套协议定义。
 //! 对端地址约定：NodeRecord.addr（含 scheme 的 origin）→ BasicNode.addr。
 //!
@@ -219,7 +220,14 @@ impl RaftNetworkV2<TypeConfig> for HttpRaftNetwork {
 }
 
 /// 服务端路由：Raft 内部端点（反序列化请求 → 调用本节点 Raft → 返回其 Result 的 serde
-/// 形态）。与 openraft 官方示例的服务端形态等价（0.10 签名核对）。装配时挂独立内部端口。
+/// 形态）。与 openraft 官方示例的服务端形态等价（0.10 签名核对）。装配形态见
+/// server-core::cluster_setup（合并业务主端口；ACL 约束见模块文档）。
+///
+/// 请求体上限（Task 11 硬要求⑨）：axum 默认 2MB——快照 wire（vote + meta + 完整
+/// 载荷 JSON）经 JSON 文本编码有 3-4x 放大（u8 数组逐字节十进制编码），集群元数据
+/// 快照在大成员表/扩展 meta 下会越过默认值；放宽至 64MB 并仅作用于本路由（layer
+/// 限定，不抬全局默认）。V1 meta 状态机仅成员表（KB 级），上限给足余量；无鉴权
+/// RPC 的 DoS 面由部署层 ACL 收敛（仅集群网段可达），不依赖 body limit 兜底。
 pub fn raft_routes(raft: Raft<TypeConfig, RaftStateMachineStore>) -> Router {
     let raft = Arc::new(raft);
     Router::new()
@@ -227,6 +235,7 @@ pub fn raft_routes(raft: Raft<TypeConfig, RaftStateMachineStore>) -> Router {
         .route("/internal/raft/pre_vote", post(raft_pre_vote))
         .route("/internal/raft/append", post(raft_append))
         .route("/internal/raft/snapshot", post(raft_snapshot))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(raft)
 }
 

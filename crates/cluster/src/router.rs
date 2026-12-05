@@ -261,6 +261,15 @@ impl SessionRouter {
             }];
             self.transcript.append(session_id, &mut batch).await?;
         }
+        // 接管遗留 guard 释放通道（Task 11 硬要求②："30s 内新 run 4002"的消除面）：
+        // guard 的互斥仲裁职责在门① 已完成（过期前提确认），落行成功即让渡——尾部
+        // 软释放（expires_at=now），接管节点上的首个 run acquire 立即可抢占过期行，
+        // 不再被 takeover 遗留 guard（本 acquire 写入的 30s TTL）顶成 4002。并发
+        // takeover 面不变：释放后他节点 takeover 门① 可重新抢占（run_in_progress
+        // 已翻 false 不再补写），行 CAS + fencing generation 保单调正确（V1 无周期
+        // takeover 调用方，实际漂移面不触发；注释语义备二期接线）。release 失败仅
+        // 把本节点首个 run 的可达性推迟一个 TTL（guard 30s 过期自愈），无正确性影响。
+        let _ = self.lease.release(&guard).await;
         Ok(Some(TakeoverReport {
             interrupted,
             new_node: self.self_node_uuid,
