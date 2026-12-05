@@ -10,7 +10,8 @@ use sea_orm::EntityTrait;
 use tower::ServiceExt;
 
 async fn state() -> http_api::state::AppState {
-    http_api::test_support::minimal_state().await
+    // Task 11 起 minimal_state 返回 (AppState, tenant_id)（审计/审批装配需租户）
+    http_api::test_support::minimal_state().await.0
 }
 
 /// 读响应体 JSON（无效体回退 Value::Null，由调用方断言失败呈现）。

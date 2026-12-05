@@ -1,0 +1,88 @@
+//! 审计 tower 中间件：非 GET 的 /api 请求异步落审计（不阻塞响应）。
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
+use uuid::Uuid;
+
+/// 审计条目的 IP 提取（内联最小实现：仅 x-forwarded-for 首段；直连场景回退 unknown）。
+mod http_api_audit_ip {
+    pub fn client_ip(headers: &axum::http::HeaderMap) -> String {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(|v| v.trim().to_string())
+            .unwrap_or_else(|| "unknown".into())
+    }
+}
+
+pub async fn audit_mw(State(state): State<crate::AppState>, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let auth_header = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
+    let ip = http_api_audit_ip::client_ip(req.headers());
+    let resp = next.run(req).await;
+    if path.starts_with("/api/") && method != axum::http::Method::GET {
+        let state = state.clone();
+        let status = resp.status();
+        // operation 取 域.动作（/api/sessions/{id} 第二段是 UUID，按 method 推导更稳定）
+        let domain = path_segment(&path, 1).to_string();
+        let action = match method {
+            axum::http::Method::POST => "create",
+            axum::http::Method::PATCH | axum::http::Method::PUT => "update",
+            axum::http::Method::DELETE => "delete",
+            _ => "other",
+        };
+        let operation = format!("{domain}.{action}");
+        let resource_type = domain;
+        // /api/{domain}/{id}：id 为第 3 段（split 索引 2）
+        let resource_id = path_segment(&path, 2).parse::<Uuid>().ok();
+        let principal = auth_header
+            .as_deref()
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|t| t.to_string());
+        tokio::spawn(async move {
+            let (tenant_id, user_id) = resolve_principal(&state, principal.as_deref()).await;
+            let entry = crate::audit::AuditEntry {
+                tenant_id,
+                user_id,
+                operation,
+                resource_type,
+                resource_id,
+                detail: Some(serde_json::json!({ "status": status.as_u16() })),
+                ip,
+                trace_id: crate::error_map::new_trace_id(),
+                timestamp: chrono::Utc::now(),
+            };
+            if let Some(recorder) = state.audit.clone() {
+                let _ = recorder.record(entry).await;
+            }
+        });
+    }
+    resp
+}
+
+/// Bearer token → (tenant_id, user_id)（无效/缺失 token 落 None——审计仍记录匿名操作）。
+async fn resolve_principal(
+    state: &crate::AppState,
+    token: Option<&str>,
+) -> (Option<Uuid>, Option<Uuid>) {
+    match token {
+        Some(t) => match state.auth.verify_access(t).await {
+            Ok(p) => (Some(p.tenant_id), Some(p.user_id)),
+            Err(_) => (None, None),
+        },
+        None => (None, None),
+    }
+}
+
+fn path_segment(path: &str, idx: usize) -> &str {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .nth(idx)
+        .unwrap_or("")
+}

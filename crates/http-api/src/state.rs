@@ -16,11 +16,10 @@ pub struct Inner {
     pub sessions: Arc<session::SessionService>,
     pub transcript: transcript::TranscriptStore,
     pub key: Arc<dyn util_crypto::KeyProvider>,
-    // agent/auth 恒开（设计 §1.3）：无 cfg 开关，Option 仅表达"本节点是否已装配"
+    // agent/auth/approval 恒开（设计 §1.3）：无 cfg 开关，Option 仅表达"本节点是否已装配"
     pub agent: Option<Arc<agent::AgentService>>,
-    // approval/audit 为挂点 feature（对应 crate Task 9/8 落地后挂 dep 并改挂实类型）
-    #[cfg(feature = "approval")]
-    pub approval: Option<Arc<approval::ApprovalGateImpl>>, // ask-answer 文本回填（approve 走 agent.approve）
+    /// ask-answer 文本回填挂点（approve 走 agent.approve → ApprovalStore::decide）
+    pub approval: Option<Arc<approval::ApprovalGateImpl>>,
     #[cfg(feature = "mcp")]
     pub mcp: Option<Arc<mcp_admin::McpAdminService>>,
     #[cfg(feature = "attachments")]

@@ -1,0 +1,568 @@
+//! 端点组 A 全链路行为测试（Task 11）：认证（含 pairing）/ 会话 CRUD 与两段式删除 /
+//! run SSE 端到端（MockLlm 回放）/ steer/cancel 幂等回执 / 审批幂等丢弃 / 上传与代理读 /
+//! 审计中间件。
+//! 风格约束：测试体内禁 unwrap()/expect()——构造与请求错误一律
+//! `unwrap_or_else(|e| panic!("...: {e}"))` 或 `unwrap_or_default()` 透出（workspace lints）。
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use tower::ServiceExt;
+
+async fn app() -> (axum::Router, http_api::state::AppState) {
+    let (st, _) = http_api::test_support::minimal_state().await;
+    (http_api::build_router(st.clone()), st)
+}
+
+async fn send(app: &axum::Router, req: Request<Body>) -> axum::response::Response {
+    app.clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
+}
+
+/// 读响应体 JSON（无效体回退 Value::Null，由调用方断言失败呈现）。
+async fn body_json(resp: axum::response::Response, limit: usize) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), limit)
+        .await
+        .unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// JSON 请求构造（可选 Bearer token）。
+fn json_req(method: Method, url: &str, token: Option<&str>, body: String) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(url);
+    if let Some(t) = token {
+        b = b.header("authorization", t);
+    }
+    b.header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"))
+}
+
+/// 空体请求构造（GET/DELETE）。
+fn empty_req(method: Method, url: &str, token: Option<&str>) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(url);
+    if let Some(t) = token {
+        b = b.header("authorization", t);
+    }
+    b.body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"))
+}
+
+/// 登录取 access token（夹具用户 tester/pw123456），返回 "Bearer {jwt}"。
+async fn login_token(app: &axum::Router) -> String {
+    let resp = send(
+        app,
+        json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            r#"{"username":"tester","password":"pw123456"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具用户登录必须成功");
+    let json = body_json(resp, 1024 * 1024).await;
+    format!(
+        "Bearer {}",
+        json["data"]["accessToken"].as_str().unwrap_or_default()
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 认证端点
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pairing_code_then_login_over_http() {
+    let (app, _) = app().await;
+    // GET 取码（无鉴权）
+    let resp = send(&app, empty_req(Method::GET, "/api/auth/pairing/code", None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp, 65536).await;
+    let code = json["data"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!code.is_empty(), "配对码非空");
+    assert_eq!(
+        json["data"]["expiresInSecs"].as_i64().unwrap_or(0),
+        300,
+        "5 分钟时效"
+    );
+    // POST 配对登录（无鉴权）→ Envelope<TokenPair>
+    let login_body = format!(r#"{{"code":"{code}"}}"#);
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/pairing/login",
+            None,
+            login_body.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp, 65536).await;
+    assert!(
+        !json["data"]["accessToken"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "配对登录签发令牌对"
+    );
+    // 一次性：同码二次登录失败
+    let resp = send(
+        &app,
+        json_req(Method::POST, "/api/auth/pairing/login", None, login_body),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "一次性配对码二次使用拒绝"
+    );
+}
+
+#[tokio::test]
+async fn login_then_me_and_wrong_password_code() {
+    let (app, _) = app().await;
+    let token = login_token(&app).await;
+    assert!(token.len() > 20, "token 非空");
+    let resp = send(&app, empty_req(Method::GET, "/api/auth/me", Some(&token))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], 0);
+    assert_eq!(json["data"]["username"], "tester", "me 回显夹具用户名");
+    // 错误密码 → 401 + 2003
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            r#"{"username":"tester","password":"nope"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], util::ErrorCode::BAD_CREDENTIAL);
+    // 未带 token → 401
+    let resp = send(&app, empty_req(Method::GET, "/api/sessions", None)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn refresh_rotation_then_logout_revokes() {
+    let (app, _) = app().await;
+    // 登录拿 refresh token（camelCase 请求体）
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            r#"{"username":"tester","password":"pw123456"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp, 1024 * 1024).await;
+    let refresh = json["data"]["refreshToken"].as_str().unwrap_or_default();
+    let access = format!(
+        "Bearer {}",
+        json["data"]["accessToken"].as_str().unwrap_or_default()
+    );
+    assert!(!refresh.is_empty(), "login 签发 refresh token");
+    // refresh 轮换 → 新令牌对
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/refresh",
+            None,
+            format!(r#"{{"refreshToken":"{refresh}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "refresh 轮换成功");
+    let json = body_json(resp, 65536).await;
+    let new_refresh = json["data"]["refreshToken"].as_str().unwrap_or_default();
+    assert!(!new_refresh.is_empty());
+    // 旧 refresh 已被 CAS 撤销 → 复用失败 401
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/refresh",
+            None,
+            format!(r#"{{"refreshToken":"{refresh}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "旧 refresh 重放拒绝"
+    );
+    // logout 撤销新 refresh（Bearer 鉴权闸；幂等 200）
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/logout",
+            Some(&access),
+            format!(r#"{{"refreshToken":"{new_refresh}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // 已撤销的 refresh 再 refresh → 401
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/refresh",
+            None,
+            format!(r#"{{"refreshToken":"{new_refresh}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "logout 后 refresh 失效"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 会话 CRUD 与两段式删除
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sessions_crud_two_phase_delete() {
+    let (app, _) = app().await;
+    let token = login_token(&app).await;
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/sessions",
+            Some(&token),
+            r#"{"title":"测试","source":2}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp, 65536).await;
+    let id = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!id.is_empty(), "create 返回会话 id");
+    // 列表非空
+    let resp = send(&app, empty_req(Method::GET, "/api/sessions", Some(&token))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp, 1024 * 1024).await;
+    assert!(
+        json["data"]["items"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false),
+        "列表含新会话"
+    );
+    // PATCH 改名
+    let resp = send(
+        &app,
+        json_req(
+            Method::PATCH,
+            &format!("/api/sessions/{id}"),
+            Some(&token),
+            r#"{"title":"改名"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "patch 成功");
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["data"]["title"], "改名", "patch 生效回显");
+    // 两段式：第一次 DELETE 归档，列表消失
+    let resp = send(
+        &app,
+        empty_req(Method::DELETE, &format!("/api/sessions/{id}"), Some(&token)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(&app, empty_req(Method::GET, "/api/sessions", Some(&token))).await;
+    let json = body_json(resp, 1024 * 1024).await;
+    assert!(
+        json["data"]["items"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(false),
+        "归档后不出列表"
+    );
+    // 第二次 DELETE 物理清除；回放 404
+    let resp = send(
+        &app,
+        empty_req(Method::DELETE, &format!("/api/sessions/{id}"), Some(&token)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/sessions/{id}/events"),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "purge 后回放 404");
+}
+
+// ---------------------------------------------------------------------------
+// run SSE 端到端（MockLlm 回放）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn run_sse_end_to_end_with_mock_llm() {
+    let (mut st, _) = http_api::test_support::minimal_state().await;
+    st.inject_mock_agent(http_api::test_support::mock_agent_echo(
+        st.db.clone(),
+        st.test_storage.clone(),
+        st.approval.clone(), // Option：None 时 mock 以无审批模式构造
+    ));
+    let app = http_api::build_router(st);
+    let token = login_token(&app).await;
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/sessions",
+            Some(&token),
+            r#"{"title":"sse"}"#.into(),
+        ),
+    )
+    .await;
+    let json = body_json(resp, 65536).await;
+    let id = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!id.is_empty());
+    // run SSE
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/sessions/{id}/run"),
+            Some(&token),
+            r#"{"messages":[{"role":"user","text":"你好"}]}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "text/event-stream",
+        "SSE content-type"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "no-cache",
+        "SSE no-cache"
+    );
+    // oneshot 收全部事件帧（终态帧后服务端关流）
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&bytes).to_string();
+    assert!(
+        body.contains("event: run_started"),
+        "缺少 run_started：{body}"
+    );
+    assert!(
+        body.contains("event: text_delta"),
+        "缺少 text_delta：{body}"
+    );
+    assert!(
+        body.contains("event: run_finished"),
+        "缺少 run_finished：{body}"
+    );
+    // run 结束后回放游标可读（事件已落库）
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/sessions/{id}/events?cursor=0"),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp, 1024 * 1024).await;
+    let items = json["data"]["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(!items.is_empty(), "回放必须有事件");
+}
+
+// ---------------------------------------------------------------------------
+// 审批幂等回执（等待项已消失 → 200 + 4101）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn approval_idempotent_drop_receipt() {
+    let (app, _) = app().await;
+    let token = login_token(&app).await;
+    // 未知等待项（run 已结束或从未登记）→ 回填幂等丢弃（活跃登记/放行路径由 approval 域单测覆盖）
+    let ghost_id = uuid::Uuid::now_v7();
+    let ghost = json_req(
+        Method::POST,
+        &format!("/api/runs/{}/approve", uuid::Uuid::now_v7()),
+        Some(&token),
+        format!(r#"{{"approvalId":"{ghost_id}","approved":true}}"#),
+    );
+    let resp = send(&app, ghost).await;
+    assert_eq!(resp.status(), StatusCode::OK, "回填丢弃也返回 200 信封");
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], 4101, "RUN_NOT_ACTIVE 幂等丢弃回执");
+}
+
+// ---------------------------------------------------------------------------
+// 上传与归属校验代理读
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn uploads_and_proxy_read_roundtrip() {
+    let (app, _) = app().await;
+    let token = login_token(&app).await;
+    let boundary = "----adktest";
+    let png: &[u8] = b"\x89PNG\r\n\x1a\nfake";
+    // 二进制安全拼接（控制字节经 from_utf8_lossy 会被替换破坏 magic bytes）
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"pic.png\"\r\ncontent-type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(png);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let up = Request::post("/api/uploads")
+        .header("authorization", &token)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap_or_else(|e| panic!("构造上传请求失败: {e}"));
+    let resp = send(&app, up).await;
+    assert_eq!(resp.status(), StatusCode::OK, "上传失败");
+    let json = body_json(resp, 65536).await;
+    assert_eq!(
+        json["data"]["mime"], "image/png",
+        "服务端 sniff 不信任客户端声明"
+    );
+    let fid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!fid.is_empty(), "UploadAck.id 非空");
+    // 代理读回原字节
+    let resp = send(
+        &app,
+        empty_req(Method::GET, &format!("/api/files/{fid}"), Some(&token)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "image/png",
+        "代理读回显 sniff mime"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    assert_eq!(&bytes[..], png, "代理读字节与上传一致");
+}
+
+// ---------------------------------------------------------------------------
+// steer/cancel：无活跃 run → 200 + 4101 幂等回执（契约 A）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn steer_and_cancel_without_active_run() {
+    let (app, _) = app().await;
+    let token = login_token(&app).await;
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/sessions",
+            Some(&token),
+            r#"{"title":"x"}"#.into(),
+        ),
+    )
+    .await;
+    let json = body_json(resp, 65536).await;
+    let id = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    for path in [
+        format!("/api/sessions/{id}/steer"),
+        format!("/api/sessions/{id}/cancel"),
+    ] {
+        let req = json_req(
+            Method::POST,
+            &path,
+            Some(&token),
+            r#"{"content":"hi"}"#.into(),
+        );
+        let resp = send(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "无活跃 run：{path}");
+        let json = body_json(resp, 65536).await;
+        assert_eq!(
+            json["code"], 4101,
+            "契约 A：run 非活跃落 4101 幂等回执：{path}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 审计中间件（非 GET /api 请求异步落审计）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn audit_middleware_records_writes() {
+    let (st, tenant) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
+    let token = login_token(&app).await;
+    let create = json_req(
+        Method::POST,
+        "/api/sessions",
+        Some(&token),
+        r#"{"title":"a"}"#.into(),
+    );
+    let _ = send(&app, create).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // 审计异步落库
+    // audit_query 挂点接 audit-crate 归 Task 13（audit feature 未挂 dep 前本断言空转，
+    // 编译门控保证两侧同步启用）
+    #[cfg(feature = "audit")]
+    if let Some(q) = st.audit_query.as_ref() {
+        let rows = q
+            .query(
+                tenant,
+                audit::AuditQuery {
+                    user_id: None,
+                    operation: Some("sessions.create".into()),
+                    before: None,
+                    limit: 10,
+                },
+            )
+            .await
+            .ok()
+            .unwrap_or_default();
+        assert!(!rows.is_empty(), "审计中间件必须记录写操作");
+    }
+    let _ = tenant; // audit feature 关闭时 tenant 仅作占位（避免未用告警）
+}

@@ -10,13 +10,12 @@ license.workspace = true
 workspace = true
 
 [features]
-# agent/auth 恒开（设计 §1.3）：无开关即恒编译，不设 feature
+# agent/auth/approval 恒开（设计 §1.3）：无开关即恒编译，不设 feature
 default = ["mcp", "attachments"]
 mcp = ["dep:mcp-admin"]
 attachments = []
-# 挂点 feature：audit 于 Task 8、approval 于 Task 9 落地后改挂 dep:audit-crate / dep:approval
+# 挂点 feature：audit_query 接 dep:audit-crate 于 Task 13 装配（本任务仅挂中间件，走 trait 面）
 audit = []
-approval = []
 oidc = []
 # 测试支撑（minimal_state 夹具）；db-migration/kv-memory 仅夹具需要，optional 挂载
 test-support = ["dep:db-migration", "dep:kv-memory"]
@@ -38,16 +37,20 @@ authn.workspace = true
 authz.workspace = true
 session.workspace = true
 agent.workspace = true            # 契约 A/B（AgentService/RunInput/EventSink/SessionLease，Task 11 装配）
-llm.workspace = true              # 契约 E（ModelResolver；test-support feature 供 MockLlm，Task 11）
+llm = { workspace = true, features = ["test-support"] } # 契约 E（ModelResolver；test-support 供 MockLlm，Task 11）
 session-store.workspace = true    # 契约 G（DbSessionService——AgentDeps.sessions 装配，Task 11）
 attachments.workspace = true      # AttachmentInput/Normalizer（RunInput.attachments，Task 11）
 util-redact.workspace = true      # OutputGovernor::new(max_chars, Redactor)（Task 11）
 adk-core.workspace = true         # Arc<dyn Toolset> 等 adk 类型具名（AgentDeps 字段，Task 11）
 async-trait.workspace = true      # BusSink impl agent::EventSink（Task 11）
+tools.workspace = true            # ApprovalDecision/ApprovalStore/ToolRegistry（AgentDeps.approvals，Task 11）
+lease.workspace = true            # LeaseStore（StoreSessionLease 装配，Task 11）
+approval.workspace = true         # 契约 C（ApprovalGateImpl——ask-answer 文本回填，Task 11 恒开接入）
+tokio-stream.workspace = true     # ReceiverStream（bus 订阅 → SSE 帧流，Task 11）
+tracing.workspace = true          # run 后台任务失败告警（Task 11）
 artifact.workspace = true
 mcp-admin = { workspace = true, optional = true }
-# approval.workspace = true       # Task 9 落地后接入（ApprovalGateImpl——ask-answer 文本回填）
-# audit-crate = { workspace = true, package = "audit", optional = true } # Task 8 落地后接入（AuditRecorderImpl）
+# audit-crate = { workspace = true, package = "audit", optional = true } # Task 13 接入（audit_query 挂点）
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

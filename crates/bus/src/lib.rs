@@ -49,6 +49,9 @@ enum SsePayload {
     Keys(Vec<String>),
 }
 
+/// Clone 廉价（内部 Arc<dyn PubSub> 共享）：run SSE 的 BusSink 每请求克隆一份
+/// （Task 11 run.rs），订阅/发布语义不变。
+#[derive(Clone)]
 pub struct EventBus {
     ps: Arc<dyn kv_core::PubSub>,
 }
