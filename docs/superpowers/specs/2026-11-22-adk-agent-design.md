@@ -36,6 +36,7 @@
 | D6 | V1 范围 | MVP 分层：无知识库 RAG、无 IM 通道。MCP 属 V1 核心能力（plugin/skill 域依赖其客户端层），仅**前端管理页面**后置（管理 API 保留，前端页面二期） |
 | D7 | 架构方案 | **模块化单体 + 协议内核分层**（见 §1.0；否决微服务/微内核，防止实现向每域一服务漂移） |
 | D8 | 智能体内核 | **不自研内核——采用 adk-rust 框架**（crates.io 3.0.0，2026-12-05 拍板）：LLM provider（adk-core::Llm + adk-model 的 OpenAI 兼容/Anthropic 等 12 家）、运行循环（adk-runner：run/steer/interrupt）、工具（adk-core::Tool + adk-tool，含 MCP 客户端 McpToolset）、审批（adk-core ApprovalService/ApprovalStore + tool_confirmation 事件）、上下文压缩（IntraCompaction/CompactionConfig）、plugin/skill（adk-plugin/adk-skill）。自研范围收敛为平台层：数据层三库持久化、租户/权限/认证、HTTP/wire 协议、会话域服务、集群、桌面壳；内核侧只保留薄适配 crate（DB→provider 构造、SessionService 三库实现、ApprovalStore DB 实现、事件→wire SSE 翻译） |
+| D9 | 任务编排 | **五组件建立在 adk-rust 3.0.0 内置任务编排面上**（2026-12-05 调研拍板，接入细纲唯一权威：best-practices §12）：goal→DurableRunStore（goals 表不带租约列，续跑认领下沉 adk_runs；记账三层分工 RunBudget 单轮/goals 列跨轮/SpendLedger 管钱；审批 pause 默认档+wait 可配）；scheduler→ScheduleStore（**apalis 永久否决**，CronTrigger 仅限进程内维护任务）；子代理→SubagentHost+SubagentLaunch+SubagentTools（**独立子会话 subagent-{id}**，agent_path 列用途改为 notice 标注+回放过滤）；board→纯自建（框架 blackboard 不适用）。自研收敛四件：durable worker claim 循环（开工前必须 spike）、业务状态机表、SSE/回放映射、MySQL 后端实现（**cluster 以 PG 先行**）。双租约划界：leases/session_assignments=会话在哪个节点，adk_runs lease=哪个 worker 认领 run。kv-core::Queue 降级为无消费者预留 |
 
 ## 0.2 选型依据（2026-11-22 查证；实现前须按 crates.io 复核版本）
 
@@ -48,7 +49,7 @@
 | 强一致 | openraft | **0.9.24**（0.10 线均为 alpha 预发布，不采用） | Databend 生产验证（0.9 系）；仅 cluster profile 引入；trait 门面隔离 |
 | 缓存客户端 | redis-rs（覆盖 Redis/Valkey/Dragonfly） | 活跃 | 官方参与维护；fred 已停更 21 个月仅作备选 |
 | 内存缓存 | moka | - | Caffeine 风格并发缓存 |
-| 队列 | **V1 不引入 apalis**；周期任务由 Raft Leader 节点 tokio interval 驱动 | - | 周期任务轻量自持；二期 scheduler 域落地时再评估 apalis（trait 门面隔离 0.x 风险） |
+| 队列 | **V1 不引入 apalis**；周期任务由 Raft Leader 节点 tokio interval 驱动 | - | 周期任务轻量自持。**二期 scheduler 已拍板（2026-12-05）：采用 adk-core::ScheduleStore**（3.0.0 内置：幂等键 schedule:{id}:{fire_time}、advance revision CAS 多副本推进、IANA 时区、错过三策略；adk-session 带六后端实现，锁定源码核实）——apalis 永久否决；kv-core::Queue trait 降级为无消费者预留 |
 | Web 框架 | axum | 0.8 | SSE 一流支持；与 tower 生态协同 |
 | 桌面壳 | Tauri 2 | stable | 三桌面平台成熟；移动端为非目标 |
 | 智能体内核 | **adk-rust 框架**（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session 等） | **3.0.0**（cargo search 实查 2026-12-05） | 用户拍板（D8）：内核不自研。覆盖 LLM provider/运行循环 steer+interrupt/工具+MCP/审批/上下文压缩/plugin/skill；本地镜像 ../adk-rust-mirror 同版，API 以镜像源码为准 |
@@ -358,7 +359,7 @@ mcp_servers (id PK, tenant_id, slug, transport /*1 stdio 2 http*/,
   base_url varchar(512), headers_enc blob, headers_mask jsonb, enabled,
   UNIQUE (tenant_id, slug))                     -- 租户内唯一（规范 13）
 approval_rules (id PK, tenant_id, user_id FK CASCADE,
-  scope /*0 user 1 session*/,
+  scope /*0 user 1 session；二期补无人值守档（映射框架 ApprovalService 的 quorum/delegation/escalation/expiry，approval.rs:1801-1830）*/,
   session_id uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
                       -- 哨兵值而非 NULL（NULL 免检会令唯一约束对 scope=0 整体失效，规范 12）；
                       -- scope=1 时为真实会话 id，应用层校验归属
@@ -456,6 +457,7 @@ lease（fencing 层：DB 单调 generation，一切互斥的最终裁判）
 - **成员资格仲裁**：gossip 视图与 Raft 集群配置冲突时，**以 Raft 集群配置为唯一权威**；`change_membership` 只由运维经 admin-cli（走 Raft 提交）触发，gossip 只影响流量调度不改变成员资格
 - **会话路由**：sticky by session；SSE 网关节点 ≠ 执行节点时事件经 bus（kv PubSub）转发；节点宕机 → 租约超时回收 → 任一节点接管（transcript 在 DB+对象存储，接管零数据迁移）；**非优雅宕机（无人写中断标记）由接管方取得租约后补写 `run_interrupted` 事件**，保证重放语义完整
 - **singleton 驱动**（V1：会话 TTL 归档、审计分区维护、密钥轮换巡检）由 Raft Leader 持有，**tokio interval 驱动**（不引入 apalis/cron 库）；Leader 切换自动漂移
+- **双租约划界（2026-12-05 定案，D9）**：`leases`/`session_assignments` 管"会话在哪个节点"（sticky 路由+宕机接管）；`adk_runs` lease（adk DurableRunStore）管"哪个 worker 认领这个 run"（epoch fencing）——两套租约各管其事，goals 等业务表**不带租约列**
 - **锁正确性**：互斥一律 leases 表 CAS + generation fencing（规避 Redlock 时钟漂移缺陷）；kv-core 不提供 Lock trait，消除双轨
 - **桌面 App**：内嵌模式不入集群；远程模式是纯客户端
 
@@ -522,7 +524,7 @@ REST（统一信封 `{code, message, data}`；**除登录/refresh 外全部 Bear
 | 审计 | GET /api/audit-logs | 分页（管理权限） |
 | 管理 | GET/POST… /api/org-units、/roles、/users、/tenants、/grants；GET /api/perm-tree（只读） | 管理面 CRUD；权限码见命名规范 |
 
-**V1 SSE 事件枚举**（定稿 13 种；全部 ts-rs 导出）：`run_started`、`run_finished`、`run_error`（含 ErrorEnvelope）、`run_interrupted`（本节点优雅关停或接管方补写的中断通知）、`text_delta`、`thinking_delta`、`tool_call_started`、`tool_call_finished`、`approval_requested`（合并 shell 审批与确认）、`context_usage`、`context_compacted`、`artifact_created`、`steer_accepted`。（子代理活动流/goal 更新/异步用户消息等事件——随二期域扩展。）
+**V1 SSE 事件枚举**（定稿 13 种；全部 ts-rs 导出）：`run_started`、`run_finished`、`run_error`（含 ErrorEnvelope）、`run_interrupted`（本节点优雅关停或接管方补写的中断通知）、`text_delta`、`thinking_delta`、`tool_call_started`、`tool_call_finished`、`approval_requested`（合并 shell 审批与确认）、`context_usage`、`context_compacted`、`artifact_created`、`steer_accepted`。（子代理活动流/goal 更新/异步用户消息等事件——随二期域扩展。**二期扩展策略（2026-12-05 定案）**：加变体 + `PROTOCOL_VERSION` bump + health capabilities 新能力名 + 前端"未知 type 一律忽略"消费约定；二期变体清单：`GoalUpdated` + `subagent_started/finished/waiting_approval`。）
 
 **权限码命名规范**（perm_items 种子清单遵循，`域:动作` 二段式小写下划线）：V1 管理面至少包含 `session:manage_any`（代管他人会话）、`audit:read`（审计检索）、`org:manage`（组织/角色/用户管理）、`tenant:manage`（租户管理）、`rules:manage`（shell/审批规则管理）、`provider:manage`（模型供应商管理）、`mcp:manage`（MCP server 管理，V1 供 admin-cli/API 消费）；新增码按需追加并登记于迁移（§5.3）。`/api/perm-tree` 为**只读**端点（权限码维护只经迁移，无 POST 写路径）。
 
@@ -555,7 +557,7 @@ config → telemetry → db(迁移校验) → kv → storage → lease → clust
 
 ### 5.2 优雅关停（严格逆序）
 
-1. http 停止接新连接/新 run；存量 run 给截止窗口（默认 30s），未完成**写中断标记事件**（独立 kind：`run_interrupted`）供其他节点接管重放
+1. http 停止接新连接/新 run；存量 run 给截止窗口（默认 30s），未完成**写中断标记事件**（独立 kind：`run_interrupted`）供其他节点接管重放；二期 goal 记账缺口：abort 路径跳过 pump 收尾，关停钩子需补记 goal 用量或声明该轮丢失下轮重算（best-practices §12.2）
 2. SSE 连接排空（发 `run_error` + 关闭提示）
 3. 释放全部租约（主动让渡，不等超时）
 4. Raft：Leader 先 transfer 再快照关停（仅 cluster）
@@ -672,7 +674,7 @@ telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace contex
 
 ## 7. 二期路线图（trait 扩展点已预留；本清单为二期范围的唯一权威源，散落各章的"二期"标注以本清单为准）
 
-multi-agent 子代理树（agent_path 列已预留；子代理活动流/goal SSE 事件随之回归）→ scheduler（届时评估 apalis，Queue trait 的首个消费者）/goal/board → memory/skill/plugin（依赖内核 MCP 客户端（adk-tool McpToolset），V1 已就位）→ project 共享工作区 + worktree → a2a/acp → channel（IM 通道接入）→ kb + vector（若届时需要）→ 移动端评估 → i18n/配额限流 → **管理面前端页面（组织/角色/用户/租户/授权/规则/审计检索/MCP 管理，API 均已就位）** → kv-disk（redb 离线持久后端）→ L4 分析卸载（exporter trait / Parquet）。
+任务编排四域（2026-12-05 拍板重排；接入细纲唯一权威：docs/superpowers/specs/2026-12-05-adk-rust-best-practices.md §12）：**前置 spike**（durable worker claim 全链路 claim→run→heartbeat→checkpoint→finish+崩溃恢复；adk-runner 3.0.0 无消费端 worker，唯一无参考实现风险项）→ **goal 无人值守**【P1：use_adk=DurableRunStore（续跑认领+AwaitingApproval 停靠）+RunBudget；self_build=goals 五态表（不带租约列）+worker+记账挂点+审批 pause 默认档】→ **scheduler**【P2：use_adk=ScheduleStore；self_build=驱动循环约 200 行；apalis 否决】→ **multi-agent 子代理树**【P3：use_adk=SubagentHost+SubagentLaunch+SubagentTools 四工具，独立子会话 subagent-{id}；self_build=PlatformSubagentHost 引擎+subagents 表+SSE 三变体；先定 §4.1 wire 扩展】→ **board**【P4：纯自建，cortex pending_injections SKIP LOCKED 模式平移】→ memory/skill/plugin（依赖内核 MCP 客户端（adk-tool McpToolset），V1 已就位）→ project 共享工作区 + worktree → a2a/acp → channel（IM 通道接入）→ kb + vector（若届时需要）→ 移动端评估 → i18n/配额限流 → **管理面前端页面（组织/角色/用户/租户/授权/规则/审计检索/MCP 管理，API 均已就位）** → kv-disk（redb 离线持久后端）→ L4 分析卸载（exporter trait / Parquet）。
 
 ## 8. 风险与对策
 
@@ -702,4 +704,5 @@ multi-agent 子代理树（agent_path 列已预留；子代理活动流/goal SSE
 | MCP 客户端集成 | mcp | ✅（核心集成+管理 API；前端管理页二期） |
 | 截图/上传/产物 | artifact + attachments + storage | ✅ |
 | 审计 | audit + http-api 拦截 layer | ✅（面板二期） |
-| 多智能体树 / board / goal / 定时 / A2A / ACP / IM 通道 / 插件包 / KB | 二期 crate（扩展点预留） | 🔒 |
+| 任务编排四域：goal 无人值守（P1）/ scheduler 定时（P2）/ 多智能体树（P3）/ board（P4）——use_adk/self_build 边界见 §7 与 best-practices §12 | 二期 crate | 🔒 |
+| A2A / ACP / IM 通道 / 插件包 / KB / project+worktree / kv-disk / L4 分析卸载 / 管理面前端页 | 二期 crate（扩展点预留） | 🔒 |
