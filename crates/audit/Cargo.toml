@@ -29,6 +29,7 @@ chrono.workspace = true           # AuditEntry.timestamp 采集打点 / TTL cuto
 uuid.workspace = true
 sea-orm.workspace = true
 futures.workspace = true          # BoxFuture（trait 目标签名 dyn 兼容）
+tracing.workspace = true          # 归档逐会话容错 warn（I-3）
 serde.workspace = true
 serde_json.workspace = true
 

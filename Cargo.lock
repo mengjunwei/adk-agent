@@ -720,6 +720,7 @@ dependencies = [
  "serde_json",
  "storage",
  "tokio",
+ "tracing",
  "transcript",
  "util",
  "util-redact",
