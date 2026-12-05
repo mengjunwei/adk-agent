@@ -196,7 +196,7 @@ pub trait SessionLease: Send + Sync {            // 契约 D（默认实现 agen
     async fn acquire(&self, session_id: uuid::Uuid, owner: uuid::Uuid, ttl: std::time::Duration)
         -> util::AppResult<Option<lease::LeaseGuard>>;              // key = "session:{session_id}"）
     async fn release(&self, guard: lease::LeaseGuard) -> util::AppResult<()>;
-    fn is_held(&self, session_id: uuid::Uuid) -> bool;
+    async fn is_held(&self, session_id: uuid::Uuid) -> bool;
 }
 // llm（契约 E：模型解析与 provider 构造薄适配；provider 接口唯一源 adk_core::Llm，不自研 trait）
 #[async_trait::async_trait]
@@ -215,13 +215,14 @@ pub enum ProviderProtocol { OpenAiCompatible = 1, Anthropic = 2 }    // 与 llm_
 // llm::test_support::MockLlm（feature test-support：脚本回放 LlmResponse + 录制 LlmRequest，不联网）
 // tools（契约 C/F：工具接口唯一源 adk_core::Tool/Toolset；审批为窄 trait + 桥）
 #[async_trait::async_trait]
-pub trait ApprovalStore: Send + Sync {           // 窄 5 方法；L3 approval 域（Task 9）实现
-    async fn record_pending(&self, req: ApprovalRequest) -> util::AppResult<()>;
+pub trait ApprovalStore: Send + Sync {           // 窄 6 方法；L3 approval 域（Task 9）实现
+    async fn record_pending(&self, req: ApprovalRequest) -> util::AppResult<()>;  // 按 function_call_id upsert
     async fn list_pending(&self, tenant_id: uuid::Uuid, session_id: Option<uuid::Uuid>)
         -> util::AppResult<Vec<ApprovalRequest>>;
     async fn take_decision(&self, function_call_id: &str) -> util::AppResult<Option<ApprovalDecision>>;
     async fn decide(&self, request_id: uuid::Uuid, decision: ApprovalDecision) -> util::AppResult<bool>;
     async fn pending_count(&self, tenant_id: uuid::Uuid) -> util::AppResult<u64>;
+    async fn cancel_pending(&self, function_call_id: &str) -> util::AppResult<bool>;  // run 结束/桥超时清理
 }
 pub enum ApprovalDecision { Approve, Deny { reason: String } }
 pub struct ApprovalRequest { pub request_id: uuid::Uuid, pub tenant_id: uuid::Uuid,
@@ -3773,7 +3774,7 @@ git add -A && git commit -m "feat(audit): AuditRecorderImpl 脱敏落库/检索/
 - Produces:
   - `approval::ApprovalGateImpl::new(db: db_core::Database, tenant_id: Uuid) -> Self`
   - ① `impl tools::ApprovalStore for ApprovalGateImpl`（契约 C 窄接口，装进 `AgentDeps.approvals` 并供 `tools::AdkConfirmationBridge` 消费）：
-    `record_pending(ApprovalRequest)`（登记 pending：等待表 + 按 function_call_id 索引）、`list_pending(tenant_id, session_id)`、`take_decision(function_call_id) -> Option<ApprovalDecision>`（审批桥轮询取回填）、`decide(request_id, decision) -> bool`（REST 回填；false=等待项已消失（run 已结束），调用方落 4101 幂等丢弃回执）、`pending_count(tenant_id)`
+    `record_pending(ApprovalRequest)`（登记 pending：等待表 + 按 function_call_id 索引，**upsert 幂等**——同 id 重复登记不产生第二条，桥重试/恢复安全）、`list_pending(tenant_id, session_id)`、`take_decision(function_call_id) -> Option<ApprovalDecision>`（审批桥轮询取回填）、`decide(request_id, decision) -> bool`（REST 回填；false=等待项已消失（run 已结束），调用方落 4101 幂等丢弃回执）、`pending_count(tenant_id)`、`cancel_pending(function_call_id) -> bool`（run 结束/桥超时后清理 pending，防脏数据滞留）
   - ② `impl adk_core::ApprovalStore for ApprovalGateImpl`（宽 11 方法：record_pending/pending/decide/take_decision/create_request/get_request/replace_request/list_requests/put_delegation/delegations_to/delete_delegation——审批链路方法转发同一等待表，delegation 三方法 V1 无操作，登记 deviations；装配进 `RunnerConfig.approval_store` 由计划 3 agent 域接线）
   - ③ ask_user 文本通道：`approval::ApprovalGateImpl::{submit_ask_answer(&self, request_id: Uuid, answer: String) -> AppResult<bool>、wait_answer(&self, request_id: Uuid) -> AppResult<String>}`（ask-answer 端点回填与询问型工具的文本等待，不走 Decision 通道）
   - `approval::ApprovalGateImpl::adjudicate(&self, tool: &str, cmd: &str) -> AppResult<Verdict>`（三层管线裁决；`Verdict::{Allow, Deny(String), Ask}`——Allow/Deny 由工具执行层短路，Ask 交 `tools::AdkConfirmationBridge` 登记 pending 并等待 REST 回填，含 ask_user 文本答案通道）

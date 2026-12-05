@@ -582,7 +582,7 @@ pub trait ModelSource: Send + Sync {
     async fn session_model(&self, tenant_id: Uuid, session_id: Uuid) -> AppResult<Option<Uuid>>;
     /// 全局默认模型（该租户 `llm_models.default_chat_model_id` 非 NULL 的那一行）。
     async fn global_default(&self, tenant_id: Uuid) -> AppResult<Option<Uuid>>;
-    /// 模型绑定（`llm_models` + `llm_providers`，api_key 信封解密；model 不属于 tenant_id时报 NotFound——防跨租户枚举）。
+    /// 模型绑定（`llm_models` + `llm_providers`，api_key 信封解密；model 不属于 tenant_id 时报 NotFound——防跨租户枚举）。
     async fn binding(&self, tenant_id: Uuid, model_id: Uuid) -> AppResult<ResolvedModel>;
 }
 ```
@@ -1937,9 +1937,9 @@ git add -A && git commit -m "feat(session-store): adk_session SessionService 三
   - `tools::ToolRegistry::new() -> Self` + `register(&mut self, Arc<dyn Tool>)`/`register_toolset(Arc<dyn Toolset>)`/`names() -> Vec<String>`（impl `adk_core::Toolset`）
   - `tools::ConcurrencyPolicy::{ReadOnlyConcurrent, Serial}` + `tools::execute_all(calls: Vec<(Arc<dyn Tool>, Arc<dyn ToolContext>, Value)>, policy) -> Vec<Result<Value>>`
   - `tools::OutputGovernor::new(max_chars: usize, redactor: Redactor) -> Self` + `govern(&self, raw: &str) -> String`
-  - **`tools::ApprovalStore`（窄 trait，L3 approval::ApprovalGateImpl 实现）**：`record_pending(ApprovalRequest) / list_pending(tenant_id, session_id) / take_decision(function_call_id) / decide(request_id, decision) / pending_count(tenant_id)`
+  - **`tools::ApprovalStore`（窄 trait，L3 approval::ApprovalGateImpl 实现）**：`record_pending(ApprovalRequest)（按 function_call_id upsert 幂等） / list_pending(tenant_id, session_id) / take_decision(function_call_id) / decide(request_id, decision) / pending_count(tenant_id) / cancel_pending(function_call_id) -> bool（run 结束/桥超时清理）`
   - `tools::ApprovalDecision::{Approve, Deny{reason}}`、`tools::ApprovalRequest{request_id, tenant_id, session_id, run_id, function_call_id, tool, preview, created_at}`
-  - `tools::AdkConfirmationBridge::new(store, timeout) -> Self`（impl `adk_core::ToolConfirmationHandler`）+ `tools::adk_decision(ToolConfirmationDecision) -> ApprovalDecision` / `to_adk(ApprovalDecision) -> ToolConfirmationDecision`
+  - `tools::AdkConfirmationBridge::new(store, ctx: ApprovalCtx{tenant_id, session_id, run_id}, timeout) -> Self`（impl `adk_core::ToolConfirmationHandler`；decide 先 upsert record_pending、超时 Deny 后 cancel_pending 清理）+ `tools::adk_decision(ToolConfirmationDecision) -> ApprovalDecision` / `to_adk(ApprovalDecision) -> ToolConfirmationDecision`
   - `tools::ask_user_request(function_call_id, question) -> EventActions`（供 ask_user 工具 `ctx.set_actions` 使用）
 
 **并发策略语义**：`Tool::effect()` == `ToolEffect::ReadOnly` 且 `is_concurrency_safe()` 的调用并发执行（`futures::future::join_all` + 每调用独立超时）；其余（`Idempotent`/`NonIdempotent`）串行，且 `NonIdempotent` 经 `Tool::idempotency_key()`（`ctx.idempotency_key()`，镜像 `tool.rs:379`）去重。
@@ -2308,11 +2308,12 @@ impl OutputGovernor {
         Self { max_chars, redactor }
     }
 
-    /// 三段管线；顺序固定：压缩 → 截断 → 脱敏（脱敏放最后避免截断把模式切断后漏配）。
+    /// 三段管线；顺序固定：压缩 → 脱敏 → 截断（脱敏必须在截断之前——截断切开密钥会使
+    /// 前半截不再命中规则而原样泄漏；Redactor 占位符远短于 max_chars，反向顺序无泄漏面）。
     pub fn govern(&self, raw: &str) -> String {
         let compressed = compress(raw);
-        let truncated = truncate(&compressed, self.max_chars);
-        self.redactor.redact(&truncated)
+        let redacted = self.redactor.redact(&compressed);
+        truncate(&redacted, self.max_chars)
     }
 }
 
@@ -2383,11 +2384,14 @@ pub struct ApprovalRequest {
 /// 窄审批存储：L3 `approval::ApprovalGateImpl` 实现（计划 4 消费点）。
 #[async_trait::async_trait]
 pub trait ApprovalStore: Send + Sync {
+    /// 按 `function_call_id` upsert（同 id 重复登记不产生第二条——桥重试/恢复场景幂等）。
     async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()>;
     async fn list_pending(&self, tenant_id: Uuid, session_id: Option<Uuid>) -> AppResult<Vec<ApprovalRequest>>;
     async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>>;
     async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool>;
     async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64>;
+    /// run 结束/桥超时后清理 pending（防脏数据滞留）；返回是否确有清理项。
+    async fn cancel_pending(&self, function_call_id: &str) -> AppResult<bool>;
 }
 
 /// adk → 窄侧决定映射。
@@ -2406,20 +2410,41 @@ pub fn to_adk(d: ApprovalDecision) -> ToolConfirmationDecision {
     }
 }
 
+/// store 访问失败 → adk 错误（Agent 组件 Internal）。
+fn store_err(e: util::AppError) -> adk_core::AdkError {
+    adk_core::AdkError::new(
+        adk_core::ErrorComponent::Agent,
+        adk_core::ErrorCategory::Internal,
+        "approval.store.failed",
+        e.to_string(),
+    )
+}
+
+/// 审批上下文：桥构造时注入（record_pending/list_pending 的租户归属来源；
+/// 替代此前 nil 占位——nil 记录会被生产 REST 回路的 list_pending(tenant) 漏掉）。
+#[derive(Debug, Clone)]
+pub struct ApprovalCtx {
+    pub tenant_id: Uuid,
+    pub session_id: Uuid,
+    pub run_id: String,
+}
+
 /// 审批桥：把 `ToolConfirmationHandler::decide` 接到窄 `ApprovalStore`。
 ///
-/// 回路（设计 §4.1/§5）：工具触发确认 → 落 APPROVAL_REQUESTED + SSE `approval_requested`
-/// → REST approve 写回 store → 桥在 timeout 内轮询 `take_decision` → 决定注入下一轮
-/// `RunConfig::tool_confirmation_decisions`。
+/// 回路（设计 §4.1/§5）：工具触发确认 → 桥 record_pending（upsert 幂等）+ 落
+/// APPROVAL_REQUESTED + SSE `approval_requested` → REST approve 写回 store →
+/// 桥在 timeout 内轮询 `take_decision` → 决定注入下一轮 `RunConfig::tool_confirmation_decisions`；
+/// 超时 Deny 后 `cancel_pending` 清理，防止脏 pending 滞留。
 pub struct AdkConfirmationBridge {
     store: Arc<dyn ApprovalStore>,
+    ctx: ApprovalCtx,
     timeout: Duration,
     poll_interval: Duration,
 }
 
 impl AdkConfirmationBridge {
-    pub fn new(store: Arc<dyn ApprovalStore>, timeout: Duration) -> Self {
-        Self { store, timeout, poll_interval: Duration::from_millis(50) }
+    pub fn new(store: Arc<dyn ApprovalStore>, ctx: ApprovalCtx, timeout: Duration) -> Self {
+        Self { store, ctx, timeout, poll_interval: Duration::from_millis(50) }
     }
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
@@ -2440,23 +2465,36 @@ impl ToolConfirmationHandler for AdkConfirmationBridge {
             .function_call_id
             .clone()
             .unwrap_or_else(|| format!("anon-{}", Uuid::now_v7()));
+        // 登记 pending（upsert 幂等）：REST approve 回路的查询来源（SSE approval_requested
+        // 与 APPROVAL_REQUESTED 落库由 run 侧翻译层在收到该确认事件时完成）。
+        let pending = ApprovalRequest {
+            request_id: Uuid::now_v7(),
+            tenant_id: self.ctx.tenant_id,
+            session_id: self.ctx.session_id,
+            run_id: self.ctx.run_id.clone(),
+            function_call_id: call_id.clone(),
+            tool: request.tool_name.clone(),
+            preview: serde_json::to_string(&request.args).unwrap_or_default(),
+            created_at: chrono::Utc::now(),
+        };
+        self.store
+            .record_pending(pending)
+            .await
+            .map_err(store_err)?;
         let deadline = std::time::Instant::now() + self.timeout;
         loop {
             match self.store.take_decision(&call_id).await {
                 Ok(Some(d)) => return Ok(to_adk(d)),
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
+                        // 超时拒绝：清理 pending 防脏数据滞留（迟到 decide 落 false 幂等回执）
+                        let _ = self.store.cancel_pending(&call_id).await;
                         return Ok(ToolConfirmationDecision::Deny);
                     }
                     tokio::time::sleep(self.poll_interval).await;
                 }
                 Err(e) => {
-                    return Err(adk_core::AdkError::new(
-                        adk_core::ErrorComponent::Agent,
-                        adk_core::ErrorCategory::Internal,
-                        "approval.store.failed",
-                        e.to_string(),
-                    ));
+                    return Err(store_err(e));
                 }
             }
         }
@@ -4186,7 +4224,7 @@ pub trait SessionLease: Send + Sync {
     /// 取得会话租约；已被占用返回 None（调用方归 4002 会话冲突）。
     async fn acquire(&self, session_id: Uuid, owner: Uuid, ttl: Duration) -> AppResult<Option<LeaseGuard>>;
     async fn release(&self, guard: LeaseGuard) -> AppResult<()>;
-    fn is_held(&self, session_id: Uuid) -> bool;
+    async fn is_held(&self, session_id: Uuid) -> bool;
 }
 
 /// lease::LeaseStore 的默认实现（key = "session:{session_id}"）。
@@ -4211,7 +4249,7 @@ impl SessionLease for StoreSessionLease {
     async fn release(&self, guard: LeaseGuard) -> AppResult<()> {
         self.store.release(&guard).await
     }
-    fn is_held(&self, session_id: Uuid) -> bool {
+    async fn is_held(&self, session_id: Uuid) -> bool {
         self.store.is_held(&Self::key(session_id)).unwrap_or(false)
     }
 }
@@ -5428,13 +5466,16 @@ pub struct RunInput {
 // crates/tools/src/approval.rs —— L3 实现此窄 trait
 #[async_trait]
 pub trait ApprovalStore: Send + Sync {
-    async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()>;
+    async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()>;   // 按 function_call_id upsert
     async fn list_pending(&self, tenant_id: Uuid, session_id: Option<Uuid>) -> AppResult<Vec<ApprovalRequest>>;
     async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>>;
     async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool>;
     async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64>;
+    async fn cancel_pending(&self, function_call_id: &str) -> AppResult<bool>; // run 结束/桥超时清理
 }
-// 桥接到 adk：tools::AdkConfirmationBridge（impl adk_core::ToolConfirmationHandler）
+// 桥接到 adk：tools::AdkConfirmationBridge（impl adk_core::ToolConfirmationHandler，
+// 构造注入 ApprovalCtx{tenant_id, session_id, run_id}；decide 先 upsert record_pending、
+// 超时 Deny 后 cancel_pending 清理——run 侧翻译层在收到确认事件时落 APPROVAL_REQUESTED+SSE）
 // 宽接口 adk_core::ApprovalStore（11 方法，governance.rs:1036）由 L3 自行实现后装入 RunnerConfig
 ```
 
@@ -5445,7 +5486,7 @@ pub trait ApprovalStore: Send + Sync {
 pub trait SessionLease: Send + Sync {
     async fn acquire(&self, session_id: Uuid, owner: Uuid, ttl: Duration) -> AppResult<Option<LeaseGuard>>;
     async fn release(&self, guard: LeaseGuard) -> AppResult<()>;
-    fn is_held(&self, session_id: Uuid) -> bool;
+    async fn is_held(&self, session_id: Uuid) -> bool;
 }
 // 默认实现：agent::StoreSessionLease（key = "session:{session_id}"，底层 lease::LeaseStore）
 ```

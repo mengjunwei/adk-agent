@@ -74,10 +74,10 @@ pub async fn build_runner(
         .app_name(ctx.app_name.clone())
         .agent(agent)
         .session_service(session_service);
-    if let Some(intra) = ctx.intra.clone() {
+    if let Some(intra) = ctx.intra {
         b = b.intra_compaction_config(intra);
     }
-    if let Some(ec) = ctx.events_compaction.clone() {
+    if let Some(ec) = ctx.events_compaction {
         b = b.compaction_config(ec);
     }
     if let Some(cc) = ctx.context_compaction {
