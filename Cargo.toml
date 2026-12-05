@@ -95,6 +95,8 @@ adk-agent = { version = "3.0.0", default-features = false }
 adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
 adk-session = { version = "3.0.0", default-features = false }
 adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }
+# 内部 crate（L2.5 board 域，二期 board P4）
+board = { path = "crates/board" }
 # 外部依赖（服务端域新增，计划 4；reqwest/futures/sha2/tokio-stream/bytes 沿用上方既有声明）
 axum = { version = "0.8", features = ["multipart"] }
 tower = { version = "0.5", features = ["util"] }

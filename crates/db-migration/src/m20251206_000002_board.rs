@@ -62,6 +62,7 @@ fn create_boards(backend: DatabaseBackend) -> String {
         &format!(
             "CREATE TABLE boards (\
              board_id {id} NOT NULL PRIMARY KEY, \
+             tenant_id {id} NOT NULL, \
              user_id {id} NOT NULL UNIQUE, \
              created_at {ts} NOT NULL)",
             id = id_type,

@@ -1125,6 +1125,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "board"
+version = "0.1.0"
+dependencies = [
+ "adk-core",
+ "async-trait",
+ "chrono",
+ "config",
+ "db-core",
+ "db-entities",
+ "db-migration",
+ "futures",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "util",
+ "uuid",
+]
+
+[[package]]
 name = "borrow-or-share"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
