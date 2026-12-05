@@ -5500,11 +5500,11 @@ pub trait SessionLease: Send + Sync {
 ```rust
 #[async_trait]
 pub trait ModelSource: Send + Sync {
-    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>>;
-    async fn global_default(&self) -> AppResult<Option<Uuid>>;
-    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel>;
+    async fn session_model(&self, tenant_id: Uuid, session_id: Uuid) -> AppResult<Option<Uuid>>;
+    async fn global_default(&self, tenant_id: Uuid) -> AppResult<Option<Uuid>>;
+    async fn binding(&self, tenant_id: Uuid, model_id: Uuid) -> AppResult<ResolvedModel>;
 }
-// 默认实现 llm::DbModelSource；解析次序 llm::ModelResolver::resolve
+// 默认实现 llm::DbModelSource；解析次序 llm::ModelResolver::resolve(tenant_id, request_model, session_id)
 // provider 构造 llm::ProviderFactory::build → Arc<dyn adk_core::Llm>
 // 错误映射唯一出口 llm::adk_error_envelope(&AdkError, &str) -> ErrorEnvelope（LLM 上游 6002）
 ```
