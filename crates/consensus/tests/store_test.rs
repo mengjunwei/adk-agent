@@ -199,3 +199,62 @@ async fn snapshot_build_and_install_roundtrip() {
     let cur = expect_io("get_current_snapshot", sm2.get_current_snapshot().await);
     assert!(cur.is_some(), "安装后 get_current_snapshot 必须可见");
 }
+
+#[tokio::test]
+async fn reopen_recovers_vote_logs_and_state_machine() {
+    // 崩溃恢复核心面：同一文件关闭后重新 RaftDb::open，vote/log/state machine 全部恢复
+    let path = tmp_db("reopen");
+
+    // 第一进程：写 vote、append 两条日志、apply 一条
+    {
+        let db = match RaftDb::open(&path) {
+            Ok(d) => d,
+            Err(e) => panic!("open-1 失败：{e}"),
+        };
+        let mut log_store = RaftLogStore::new(&db);
+        let vote = Vote::new_committed(3, 1);
+        expect_io("save_vote", log_store.save_vote(&vote).await);
+        let entries: Vec<EntryOf<TypeConfig>> = vec![
+            set_members_entry(1, 1, &[(1, "http://10.0.0.1:8080")]),
+            set_members_entry(
+                1,
+                2,
+                &[(1, "http://10.0.0.1:8080"), (2, "http://10.0.0.2:8080")],
+            ),
+        ];
+        expect_io(
+            "append",
+            log_store
+                .append(entries, IOFlushed::<TypeConfig>::noop())
+                .await,
+        );
+        let mut sm = RaftStateMachineStore::new(&db);
+        let apply_entries = vec![set_members_entry(1, 1, &[(1, "http://10.0.0.1:8080")])];
+        let strm = stream::iter(apply_entries.into_iter().map(|e| Ok((e, None))));
+        expect_io("apply", sm.apply(strm).await);
+    } // 全部句柄 drop —— 模拟进程退出
+
+    // 第二进程：重新 open，断言全部状态恢复
+    let db = match RaftDb::open(&path) {
+        Ok(d) => d,
+        Err(e) => panic!("open-2 失败：{e}"),
+    };
+    let mut log_store = RaftLogStore::new(&db);
+    let got_vote = expect_io("read_vote", log_store.read_vote().await);
+    assert_eq!(got_vote, Some(Vote::new_committed(3, 1)), "vote 恢复");
+
+    let log_state = expect_io("get_log_state", log_store.get_log_state().await);
+    assert_eq!(
+        log_state.last_log_id.map(|l| l.index),
+        Some(2),
+        "日志恢复到第二条"
+    );
+
+    let sm = RaftStateMachineStore::new(&db);
+    let meta = expect_app("read_meta", sm.read_meta().await);
+    assert_eq!(
+        meta.members.len(),
+        1,
+        "membership 恢复（cluster_meta 持久化）"
+    );
+}

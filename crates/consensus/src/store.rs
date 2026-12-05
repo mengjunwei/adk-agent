@@ -200,7 +200,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         I: IntoIterator<Item = EntryOf<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let rows: Vec<(i64, Vec<u8>)> = entries
+        let rows: Vec<(i64, Vec<u8>)> = match entries
             .into_iter()
             .map(|e| {
                 let idx = e.log_id.index as i64;
@@ -208,7 +208,16 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                     .map(|data| (idx, data))
                     .map_err(|e| serde_err("日志条目序列化", e))
             })
-            .collect::<StorageResult<_>>()?;
+            .collect::<StorageResult<_>>()
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                // 契约：append 无论成败必须回调 io_completed——序列化失败也要通知
+                // openraft（共享 watch 上的 waiter 否则可能悬挂至下一次 IO 回调）
+                callback.io_completed(Err(io::Error::other(e.to_string())));
+                return Err(e);
+            }
+        };
         let res = RaftDb::blocking(&self.conn, move |c| {
             let tx = c.transaction().map_err(|e| sql_err("开启事务", e))?;
             for (idx, data) in &rows {
