@@ -18,18 +18,19 @@ impl ModelResolver {
     /// 三级解析；全部缺失返回 1001（`ErrorCode::INVALID_PARAM`）。
     pub async fn resolve(
         &self,
+        tenant_id: Uuid,
         request_model: Option<Uuid>,
         session_id: Uuid,
     ) -> AppResult<ResolvedModel> {
         let picked = match request_model {
             Some(m) => Some(m),
-            None => match self.source.session_model(session_id).await? {
+            None => match self.source.session_model(tenant_id, session_id).await? {
                 Some(m) => Some(m),
-                None => self.source.global_default().await?,
+                None => self.source.global_default(tenant_id).await?,
             },
         };
         let model_id = picked
             .ok_or_else(|| AppError::Invalid("无可用模型：请求/会话/全局三级均未指定".into()))?;
-        self.source.binding(model_id).await
+        self.source.binding(tenant_id, model_id).await
     }
 }

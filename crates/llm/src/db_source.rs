@@ -30,17 +30,22 @@ fn db_err(e: DbErr) -> AppError {
 
 #[async_trait::async_trait]
 impl ModelSource for DbModelSource {
-    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>> {
+    async fn session_model(&self, tenant_id: Uuid, session_id: Uuid) -> AppResult<Option<Uuid>> {
         let row = db_entities::sessions::Entity::find_by_id(session_id)
             .one(self.db.read_conn())
             .await
             .map_err(db_err)?;
-        Ok(row.and_then(|s| s.model_id))
+        // 防御性租户过滤：会话不存在/不属于本租户/已归档一律按"无覆盖"处理（归属校验主责在 session 域）。
+        Ok(row
+            .filter(|s| s.tenant_id == tenant_id && s.archived_at.is_none())
+            .and_then(|s| s.model_id))
     }
 
-    async fn global_default(&self) -> AppResult<Option<Uuid>> {
-        // 三库通吃"至多一个生效行"：default_chat_model_id 自引用列非 NULL 即默认行（规范 12）。
+    async fn global_default(&self, tenant_id: Uuid) -> AppResult<Option<Uuid>> {
+        // 租户内"至多一个生效行"：default_chat_model_id 自引用列非 NULL 即默认行（规范 12），
+        // 过滤 tenant_id 防多租户下行不确定导致串租。
         let row = db_entities::llm_models::Entity::find()
+            .filter(db_entities::llm_models::Column::TenantId.eq(tenant_id))
             .filter(db_entities::llm_models::Column::DefaultChatModelId.is_not_null())
             .one(self.db.read_conn())
             .await
@@ -48,11 +53,12 @@ impl ModelSource for DbModelSource {
         Ok(row.map(|m| m.id))
     }
 
-    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel> {
+    async fn binding(&self, tenant_id: Uuid, model_id: Uuid) -> AppResult<ResolvedModel> {
         let model = db_entities::llm_models::Entity::find_by_id(model_id)
             .one(self.db.read_conn())
             .await
             .map_err(db_err)?
+            .filter(|m| m.tenant_id == tenant_id)
             .ok_or(AppError::NotFound)?;
         let provider = db_entities::llm_providers::Entity::find_by_id(model.provider_id)
             .one(self.db.read_conn())

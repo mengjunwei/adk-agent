@@ -338,9 +338,9 @@ git add -A && git commit -m "chore(agent-kernel): 锁定 adk-rust 3.0.0 依赖�
 - Produces:
   - `llm::ProviderProtocol { OpenAiCompatible = 1, Anthropic = 2 }`（与 `llm_providers.protocol` 列同值）
   - `llm::ResolvedModel { model_id: Uuid, model_key: String, protocol: ProviderProtocol, base_url: String, api_key: String, context_window: u64, thinking: bool, vision: bool, max_output: u32 }`
-  - `llm::ModelSource`（async_trait 三方法）：`session_model(session_id) -> AppResult<Option<Uuid>>`、`global_default() -> AppResult<Option<Uuid>>`、`binding(model_id) -> AppResult<ResolvedModel>`
+  - `llm::ModelSource`（async_trait 三方法，**全部带租户维度**）：`session_model(tenant_id, session_id) -> AppResult<Option<Uuid>>`、`global_default(tenant_id) -> AppResult<Option<Uuid>>`、`binding(tenant_id, model_id) -> AppResult<ResolvedModel>`
   - `llm::DbModelSource::new(db: db_core::Database, key: Arc<dyn util_crypto::KeyProvider>) -> Self`（impl `ModelSource`）+ `llm::api_key_aad(tenant_id, provider_id) -> Vec<u8>`
-  - `llm::ModelResolver::new(source: Arc<dyn ModelSource>) -> Self`、`resolve(request_model: Option<Uuid>, session_id: Uuid) -> AppResult<ResolvedModel>`
+  - `llm::ModelResolver::new(source: Arc<dyn ModelSource>) -> Self`、`resolve(tenant_id: Uuid, request_model: Option<Uuid>, session_id: Uuid) -> AppResult<ResolvedModel>`
   - `llm::ProviderFactory::build(m: &ResolvedModel) -> AppResult<Arc<dyn adk_core::Llm>>`
   - `llm::adk_error_envelope(err: &adk_core::AdkError, trace_id: &str) -> ErrorEnvelope` 与 `llm::adk_code(err) -> i32`
   - `llm::test_support::MockLlm`（feature `test-support`）
@@ -363,13 +363,13 @@ struct FakeSource {
 
 #[async_trait::async_trait]
 impl ModelSource for FakeSource {
-    async fn session_model(&self, _session_id: Uuid) -> util::AppResult<Option<Uuid>> {
+    async fn session_model(&self, _tenant_id: Uuid, _session_id: Uuid) -> util::AppResult<Option<Uuid>> {
         Ok(self.session)
     }
-    async fn global_default(&self) -> util::AppResult<Option<Uuid>> {
+    async fn global_default(&self, _tenant_id: Uuid) -> util::AppResult<Option<Uuid>> {
         Ok(self.global)
     }
-    async fn binding(&self, model_id: Uuid) -> util::AppResult<ResolvedModel> {
+    async fn binding(&self, _tenant_id: Uuid, model_id: Uuid) -> util::AppResult<ResolvedModel> {
         Ok(ResolvedModel {
             model_id,
             model_key: "test-model".into(),
@@ -400,21 +400,22 @@ fn stub() -> ResolvedModel {
 
 #[tokio::test]
 async fn request_beats_session_beats_global() {
+    let tenant = Uuid::new_v4();
     let (req_id, sess_id, glob_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let r = ModelResolver::new(Arc::new(FakeSource { session: Some(sess_id), global: Some(glob_id) }));
-    let got = r.resolve(Some(req_id), sess_id).await.unwrap_or_else(|_| stub());
+    let got = r.resolve(tenant, Some(req_id), sess_id).await.unwrap_or_else(|_| stub());
     assert_eq!(got.model_id, req_id, "请求级优先");
-    let got = r.resolve(None, sess_id).await.unwrap_or_else(|_| stub());
+    let got = r.resolve(tenant, None, sess_id).await.unwrap_or_else(|_| stub());
     assert_eq!(got.model_id, sess_id, "无请求级回落会话级");
     let r2 = ModelResolver::new(Arc::new(FakeSource { session: None, global: Some(glob_id) }));
-    let got = r2.resolve(None, Uuid::new_v4()).await.unwrap_or_else(|_| stub());
+    let got = r2.resolve(tenant, None, Uuid::new_v4()).await.unwrap_or_else(|_| stub());
     assert_eq!(got.model_id, glob_id, "会话级缺失回落全局默认");
 }
 
 #[tokio::test]
 async fn all_levels_missing_is_invalid_param() {
     let r = ModelResolver::new(Arc::new(FakeSource { session: None, global: None }));
-    let err = r.resolve(None, Uuid::new_v4()).await.map(|_| ()).err();
+    let err = r.resolve(Uuid::new_v4(), None, Uuid::new_v4()).await.map(|_| ()).err();
     let env: util::ErrorEnvelope = match err {
         Some(e) => e.into(),
         None => util::ErrorEnvelope { code: -1, message: String::new(), detail: None, trace_id: String::new() },
@@ -577,12 +578,12 @@ pub struct ResolvedModel {
 /// 接口反转同 audit 模式（消费方定义接口，实现在下层）。
 #[async_trait::async_trait]
 pub trait ModelSource: Send + Sync {
-    /// 会话级覆盖模型（`sessions.model_id`）。
-    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>>;
-    /// 全局默认模型（`llm_models.default_chat_model_id` 非 NULL 的那一行）。
-    async fn global_default(&self) -> AppResult<Option<Uuid>>;
-    /// 模型绑定（`llm_models` + `llm_providers`，api_key 信封解密）。
-    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel>;
+    /// 会话级覆盖模型（`sessions.model_id`；会话不属于 tenant_id 或已归档时按 None 处理）。
+    async fn session_model(&self, tenant_id: Uuid, session_id: Uuid) -> AppResult<Option<Uuid>>;
+    /// 全局默认模型（该租户 `llm_models.default_chat_model_id` 非 NULL 的那一行）。
+    async fn global_default(&self, tenant_id: Uuid) -> AppResult<Option<Uuid>>;
+    /// 模型绑定（`llm_models` + `llm_providers`，api_key 信封解密；model 不属于 tenant_id时报 NotFound——防跨租户枚举）。
+    async fn binding(&self, tenant_id: Uuid, model_id: Uuid) -> AppResult<ResolvedModel>;
 }
 ```
 
@@ -621,17 +622,21 @@ fn db_err(e: DbErr) -> AppError {
 
 #[async_trait::async_trait]
 impl ModelSource for DbModelSource {
-    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>> {
+    async fn session_model(&self, tenant_id: Uuid, session_id: Uuid) -> AppResult<Option<Uuid>> {
         let row = db_entities::sessions::Entity::find_by_id(session_id)
             .one(self.db.read_conn())
             .await
             .map_err(db_err)?;
-        Ok(row.and_then(|s| s.model_id))
+        // 防御性租户过滤：会话不存在/不属于本租户/已归档一律按"无覆盖"处理（归属校验主责在 session 域）。
+        Ok(row.filter(|s| s.tenant_id == tenant_id && s.archived_at.is_none())
+            .and_then(|s| s.model_id))
     }
 
-    async fn global_default(&self) -> AppResult<Option<Uuid>> {
-        // 三库通吃"至多一个生效行"：default_chat_model_id 自引用列非 NULL 即默认行（规范 12）。
+    async fn global_default(&self, tenant_id: Uuid) -> AppResult<Option<Uuid>> {
+        // 租户内"至多一个生效行"：default_chat_model_id 自引用列非 NULL 即默认行（规范 12），
+        // 过滤 tenant_id 防多租户下行不确定导致串租。
         let row = db_entities::llm_models::Entity::find()
+            .filter(db_entities::llm_models::Column::TenantId.eq(tenant_id))
             .filter(db_entities::llm_models::Column::DefaultChatModelId.is_not_null())
             .one(self.db.read_conn())
             .await
@@ -639,11 +644,12 @@ impl ModelSource for DbModelSource {
         Ok(row.map(|m| m.id))
     }
 
-    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel> {
+    async fn binding(&self, tenant_id: Uuid, model_id: Uuid) -> AppResult<ResolvedModel> {
         let model = db_entities::llm_models::Entity::find_by_id(model_id)
             .one(self.db.read_conn())
             .await
             .map_err(db_err)?
+            .filter(|m| m.tenant_id == tenant_id)
             .ok_or(AppError::NotFound)?;
         let provider = db_entities::llm_providers::Entity::find_by_id(model.provider_id)
             .one(self.db.read_conn())
@@ -699,19 +705,20 @@ impl ModelResolver {
     /// 三级解析；全部缺失返回 1001（`ErrorCode::INVALID_PARAM`）。
     pub async fn resolve(
         &self,
+        tenant_id: Uuid,
         request_model: Option<Uuid>,
         session_id: Uuid,
     ) -> AppResult<ResolvedModel> {
         let picked = match request_model {
             Some(m) => Some(m),
-            None => match self.source.session_model(session_id).await? {
+            None => match self.source.session_model(tenant_id, session_id).await? {
                 Some(m) => Some(m),
-                None => self.source.global_default().await?,
+                None => self.source.global_default(tenant_id).await?,
             },
         };
         let model_id = picked
             .ok_or_else(|| AppError::Invalid("无可用模型：请求/会话/全局三级均未指定".into()))?;
-        self.source.binding(model_id).await
+        self.source.binding(tenant_id, model_id).await
     }
 }
 ```
@@ -4966,11 +4973,11 @@ impl AgentService {
             return Err(AppError::Conflict("会话已有活跃 run".into()));
         }
 
-        // ② 模型三级解析（请求级 → 会话级 → 全局默认）
+        // ② 模型三级解析（请求级 → 会话级 → 全局默认；全链路租户维度）
         let resolved = self
             .deps
             .resolver
-            .resolve(input.model_override, session_id)
+            .resolve(tenant_id, input.model_override, session_id)
             .await
             .map_err(|_| AppError::Invalid("无可用模型".into()))?;
         let llm = llm::ProviderFactory::build(&resolved)

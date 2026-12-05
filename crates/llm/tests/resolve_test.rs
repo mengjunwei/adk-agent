@@ -11,13 +11,17 @@ struct FakeSource {
 
 #[async_trait::async_trait]
 impl ModelSource for FakeSource {
-    async fn session_model(&self, _session_id: Uuid) -> util::AppResult<Option<Uuid>> {
+    async fn session_model(
+        &self,
+        _tenant_id: Uuid,
+        _session_id: Uuid,
+    ) -> util::AppResult<Option<Uuid>> {
         Ok(self.session)
     }
-    async fn global_default(&self) -> util::AppResult<Option<Uuid>> {
+    async fn global_default(&self, _tenant_id: Uuid) -> util::AppResult<Option<Uuid>> {
         Ok(self.global)
     }
-    async fn binding(&self, model_id: Uuid) -> util::AppResult<ResolvedModel> {
+    async fn binding(&self, _tenant_id: Uuid, model_id: Uuid) -> util::AppResult<ResolvedModel> {
         Ok(ResolvedModel {
             model_id,
             model_key: "test-model".into(),
@@ -48,24 +52,28 @@ fn stub() -> ResolvedModel {
 
 #[tokio::test]
 async fn request_beats_session_beats_global() {
+    let tenant = Uuid::new_v4();
     let (req_id, sess_id, glob_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let r = ModelResolver::new(Arc::new(FakeSource {
         session: Some(sess_id),
         global: Some(glob_id),
     }));
     let got = r
-        .resolve(Some(req_id), sess_id)
+        .resolve(tenant, Some(req_id), sess_id)
         .await
         .unwrap_or_else(|_| stub());
     assert_eq!(got.model_id, req_id, "请求级优先");
-    let got = r.resolve(None, sess_id).await.unwrap_or_else(|_| stub());
+    let got = r
+        .resolve(tenant, None, sess_id)
+        .await
+        .unwrap_or_else(|_| stub());
     assert_eq!(got.model_id, sess_id, "无请求级回落会话级");
     let r2 = ModelResolver::new(Arc::new(FakeSource {
         session: None,
         global: Some(glob_id),
     }));
     let got = r2
-        .resolve(None, Uuid::new_v4())
+        .resolve(tenant, None, Uuid::new_v4())
         .await
         .unwrap_or_else(|_| stub());
     assert_eq!(got.model_id, glob_id, "会话级缺失回落全局默认");
@@ -77,7 +85,11 @@ async fn all_levels_missing_is_invalid_param() {
         session: None,
         global: None,
     }));
-    let err = r.resolve(None, Uuid::new_v4()).await.map(|_| ()).err();
+    let err = r
+        .resolve(Uuid::new_v4(), None, Uuid::new_v4())
+        .await
+        .map(|_| ())
+        .err();
     let env: util::ErrorEnvelope = match err {
         Some(e) => e.into(),
         None => util::ErrorEnvelope {

@@ -201,9 +201,9 @@ pub trait SessionLease: Send + Sync {            // 契约 D（默认实现 agen
 // llm（契约 E：模型解析与 provider 构造薄适配；provider 接口唯一源 adk_core::Llm，不自研 trait）
 #[async_trait::async_trait]
 pub trait ModelSource: Send + Sync {             // 三方法（DB 三级解析抽象点，L3/L4 可整体替换）
-    async fn session_model(&self, session_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>>;
-    async fn global_default(&self) -> util::AppResult<Option<uuid::Uuid>>;
-    async fn binding(&self, model_id: uuid::Uuid) -> util::AppResult<ResolvedModel>;
+    async fn session_model(&self, tenant_id: uuid::Uuid, session_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>>;
+    async fn global_default(&self, tenant_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>>;
+    async fn binding(&self, tenant_id: uuid::Uuid, model_id: uuid::Uuid) -> util::AppResult<ResolvedModel>;
 }
 pub struct ResolvedModel { pub model_id: uuid::Uuid, pub model_key: String,
     pub protocol: ProviderProtocol, pub base_url: String, pub api_key: String,
@@ -5505,9 +5505,9 @@ pub fn mock_agent_echo(db: db_core::Database, storage: storage::ObjectStorage,
 struct MockModelSource;
 #[async_trait::async_trait]
 impl llm::ModelSource for MockModelSource {
-    async fn session_model(&self, _session_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>> { Ok(None) }
-    async fn global_default(&self) -> util::AppResult<Option<uuid::Uuid>> { Ok(Some(uuid::Uuid::nil())) }
-    async fn binding(&self, _model_id: uuid::Uuid) -> util::AppResult<llm::ResolvedModel> {
+    async fn session_model(&self, _tenant_id: uuid::Uuid, _session_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>> { Ok(None) }
+    async fn global_default(&self, _tenant_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>> { Ok(Some(uuid::Uuid::nil())) }
+    async fn binding(&self, _tenant_id: uuid::Uuid, _model_id: uuid::Uuid) -> util::AppResult<llm::ResolvedModel> {
         Ok(llm::ResolvedModel {                        // 契约 E 九字段
             model_id: uuid::Uuid::nil(),
             model_key: "mock-model".into(),

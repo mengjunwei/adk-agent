@@ -47,10 +47,10 @@ pub struct ResolvedModel {
 /// 接口反转同 audit 模式（消费方定义接口，实现在下层）。
 #[async_trait::async_trait]
 pub trait ModelSource: Send + Sync {
-    /// 会话级覆盖模型（`sessions.model_id`）。
-    async fn session_model(&self, session_id: Uuid) -> AppResult<Option<Uuid>>;
-    /// 全局默认模型（`llm_models.default_chat_model_id` 非 NULL 的那一行）。
-    async fn global_default(&self) -> AppResult<Option<Uuid>>;
-    /// 模型绑定（`llm_models` + `llm_providers`，api_key 信封解密）。
-    async fn binding(&self, model_id: Uuid) -> AppResult<ResolvedModel>;
+    /// 会话级覆盖模型（`sessions.model_id`；会话不属于 tenant_id 或已归档时按 None 处理）。
+    async fn session_model(&self, tenant_id: Uuid, session_id: Uuid) -> AppResult<Option<Uuid>>;
+    /// 全局默认模型（该租户 `llm_models.default_chat_model_id` 非 NULL 的那一行）。
+    async fn global_default(&self, tenant_id: Uuid) -> AppResult<Option<Uuid>>;
+    /// 模型绑定（`llm_models` + `llm_providers`，api_key 信封解密；model 不属于 tenant_id 时报 NotFound——防跨租户枚举）。
+    async fn binding(&self, tenant_id: Uuid, model_id: Uuid) -> AppResult<ResolvedModel>;
 }

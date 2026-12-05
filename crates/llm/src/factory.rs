@@ -17,7 +17,6 @@ impl ProviderFactory {
         if let Some(mock) = crate::test_support::default_mock() {
             return Ok(mock);
         }
-        #[allow(unused_variables)]
         match m.protocol {
             ProviderProtocol::OpenAiCompatible => {
                 // 证据：adk-model/src/openai_compatible.rs:86（new(api_key, model)）、:106（with_base_url）、
