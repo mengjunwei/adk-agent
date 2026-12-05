@@ -1,0 +1,242 @@
+//! scheduler 管理端点（二期 P2 触发层）：/api/schedules 四端点映射
+//! `ScheduleStore` trait（upsert/get/list/set_paused/delete——零自建 SQL）。
+//! 权限：scheduler:manage 门控（perms.rs 常量 + bootstrap 播种）。
+//! store 缺席（cfg.scheduler.enabled=false）→ 统一"未启用"错误响应。
+use axum::extract::{Path, State};
+use axum::response::Response;
+use chrono::Utc;
+
+use uuid::Uuid;
+
+use crate::envelope::ok_json;
+use crate::error_map::{error_response, new_trace_id};
+use crate::routes::require_perm;
+use crate::state::{AppState, Auth};
+
+/// ScheduleStore 的 Err（adk_core::AdkError）→ AppError::Upstream（与 pump 唯一信封出口同源形态）。
+fn adk_upstream(e: adk_core::AdkError) -> util::AppError {
+    util::AppError::Upstream(format!("{} {}", e.code, e.message))
+}
+
+const SCHED_NOT_ENABLED: &str = "scheduler 未启用（config.scheduler.enabled）";
+
+fn not_enabled() -> Response {
+    error_response(util::AppError::Invalid(SCHED_NOT_ENABLED.into()), &new_trace_id())
+}
+
+/// Schedule → JSON（spec 展开 + 派生字段，前端卡片直用）。
+fn schedule_json(s: &adk_core::Schedule) -> serde_json::Value {
+    let spec = match &s.spec {
+        adk_core::ScheduleSpec::Cron { expr, timezone } => serde_json::json!({
+            "kind": "cron", "expr": expr, "timezone": timezone,
+        }),
+        adk_core::ScheduleSpec::At(at) => serde_json::json!({
+            "kind": "at", "at": at.to_rfc3339(),
+        }),
+        adk_core::ScheduleSpec::Every(d) => serde_json::json!({
+            "kind": "every", "period_secs": d.as_secs(),
+        }),
+        other => serde_json::json!({ "kind": format!("{other:?}") }),
+    };
+    let missed = match &s.missed {
+        adk_core::MissedFirePolicy::Skip => serde_json::json!("skip"),
+        adk_core::MissedFirePolicy::FireOnce => serde_json::json!("fire_once"),
+        adk_core::MissedFirePolicy::CatchUp(n) => serde_json::json!({ "catch_up": n }),
+        other => serde_json::json!(format!("{other:?}")),
+    };
+    serde_json::json!({
+        "id": s.id,
+        "spec": spec,
+        "missed_policy": missed,
+        "paused": s.paused,
+        "next_fire_at": s.next_fire_at.map(|t| t.to_rfc3339()),
+        "revision": s.revision,
+        "target_session": s.run.target,
+        "text": s.run.input.get("text").cloned().unwrap_or_default(),
+    })
+}
+
+pub async fn list(State(state): State<AppState>, Auth(p): Auth) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+        return resp;
+    }
+    let Some(store) = state.schedules.clone() else {
+        return not_enabled();
+    };
+    match store.list().await {
+        Ok(rows) => ok_json(rows.iter().map(schedule_json).collect::<Vec<_>>()),
+        Err(e) => error_response(adk_upstream(e), &new_trace_id()),
+    }
+}
+
+pub async fn get_one(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+        return resp;
+    }
+    let Some(store) = state.schedules.clone() else {
+        return not_enabled();
+    };
+    match store.get(&id).await {
+        Ok(Some(s)) => ok_json(schedule_json(&s)),
+        Ok(None) => error_response(
+            util::AppError::Upstream(format!("schedule 不存在：{id}")),
+            &new_trace_id(),
+        ),
+        Err(e) => error_response(adk_upstream(e), &new_trace_id()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleBody {
+    /// schedule id（省略时服务端生成 uuid）
+    pub id: Option<String>,
+    pub spec: serde_json::Value,
+    /// 目标会话 id（触发时在该会话上下文 enqueue run；归属=操作者校验）
+    pub target_session_id: String,
+    /// 触发时注入 user turn 的文本
+    pub text: String,
+    /// "skip" | "fire_once" | {"catch_up": n}（省略 = skip）
+    pub missed_policy: Option<serde_json::Value>,
+    pub paused: Option<bool>,
+}
+
+/// body → adk Schedule（spec 三态解析 + missed 策略解析；非法即 Invalid）。
+fn parse_body(body: &ScheduleBody) -> Result<adk_core::Schedule, String> {
+    let spec = match body.spec.get("kind").and_then(|k| k.as_str()) {
+        Some("cron") => adk_core::ScheduleSpec::Cron {
+            expr: body
+                .spec
+                .get("expr")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .into(),
+            timezone: body
+                .spec
+                .get("timezone")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UTC")
+                .into(),
+        },
+        Some("every") => adk_core::ScheduleSpec::Every(std::time::Duration::from_secs(
+            body.spec
+                .get("period_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+        )),
+        Some("at") => adk_core::ScheduleSpec::At(
+            body.spec
+                .get("at")
+                .and_then(|v| v.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .unwrap_or_else(Utc::now),
+        ),
+        other => {
+            return Err(format!(
+                "spec.kind 非法：{other:?}（支持 cron/every/at）"
+            ));
+        }
+    };
+    let missed = match body.missed_policy.as_ref() {
+        Some(v) if v.get("catch_up").is_some() => adk_core::MissedFirePolicy::CatchUp(
+            v.get("catch_up").and_then(|n| n.as_u64()).unwrap_or(1) as u32,
+        ),
+        Some(v) if v.as_str() == Some("fire_once") => adk_core::MissedFirePolicy::FireOnce,
+        _ => adk_core::MissedFirePolicy::Skip,
+    };
+    let id = body.id.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+    let paused = body.paused.unwrap_or(false);
+    let run = adk_core::run_store::NewRun::new(
+        // 队列名由服务端统一（SchedulerSection.queue 对齐 "tasks"——管理面不暴露）
+        "tasks",
+        // app_name/user_id 在 upsert 前由调用方覆盖目标会话归属（见下）
+        String::new(),
+        String::new(),
+        &body.target_session_id,
+        serde_json::json!({ "text": body.text, "source": "scheduler" }),
+    );
+    let mut schedule = adk_core::Schedule::new(id, spec, run, missed);
+    schedule.paused = paused;
+    Ok(schedule)
+}
+
+pub async fn upsert(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    body: Option<axum::Json<ScheduleBody>>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+        return resp;
+    }
+    let Some(store) = state.schedules.clone() else {
+        return not_enabled();
+    };
+    let Some(axum::Json(body)) = body else {
+        return error_response(
+            util::AppError::Invalid("请求体缺失".into()),
+            &new_trace_id(),
+        );
+    };
+    let schedule = match parse_body(&body) {
+        Ok(s) => s,
+        Err(msg) => return error_response(util::AppError::Invalid(msg), &new_trace_id()),
+    };
+    // 归属覆盖：app_name/user_id 以操作者为准（管理面操作即代表租户管理该会话）
+    let mut owned = schedule;
+    owned.run.app_name = p.tenant_id.to_string();
+    owned.run.user_id = p.user_id.to_string();
+    match store.upsert(owned).await {
+        Ok(s) => ok_json(schedule_json(&s)),
+        Err(e) => error_response(
+            util::AppError::Invalid(format!("schedule 保存失败：{}", e.message)),
+            &new_trace_id(),
+        ),
+    }
+}
+
+/// PATCH 挂起/恢复（set_paused 语义：revision 仅在变化时移动）。
+pub async fn set_paused(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<String>,
+    body: axum::Json<PausedBody>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+        return resp;
+    }
+    let Some(store) = state.schedules.clone() else {
+        return not_enabled();
+    };
+    match store.set_paused(&id, body.paused).await {
+        Ok(s) => ok_json(schedule_json(&s)),
+        Err(e) => error_response(adk_upstream(e), &new_trace_id()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct PausedBody {
+    pub paused: bool,
+}
+
+pub async fn delete(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+        return resp;
+    }
+    let Some(store) = state.schedules.clone() else {
+        return not_enabled();
+    };
+    match store.delete(&id).await {
+        Ok(()) => ok_json(serde_json::json!({ "deleted": id })),
+        Err(e) => error_response(adk_upstream(e), &new_trace_id()),
+    }
+}
+

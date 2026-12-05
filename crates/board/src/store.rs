@@ -3,7 +3,6 @@
 //! 投递 at-most-once 按后端分派（评审必修项）：PG 单语句 SKIP LOCKED RETURNING；
 //! SQLite/MySQL 事务内两步（先标后读，单写池/BEGIN 排队保证原子）。失败姿态统一
 //! warn + 空 Vec 不 Err——"板是事实源，通知尽力而为"（mod.rs:18-19 同款）。
-use std::sync::Arc;
 
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
@@ -72,7 +71,7 @@ pub struct NotifyTarget {
 /// 板存储句柄（db 连接 + 全部 SQL）。
 #[derive(Clone)]
 pub struct BoardStore {
-    db: Arc<DatabaseConnection>,
+    db: db_core::Database,
 }
 
 impl std::fmt::Debug for BoardStore {
@@ -84,16 +83,16 @@ impl std::fmt::Debug for BoardStore {
 }
 
 impl BoardStore {
-    pub fn new(db: Arc<DatabaseConnection>) -> Self {
+    pub fn new(db: db_core::Database) -> Self {
         Self { db }
     }
 
     fn conn(&self) -> &DatabaseConnection {
-        &self.db
+        self.db.conn()
     }
 
     fn backend(&self) -> sea_orm::DatabaseBackend {
-        self.db.get_database_backend()
+        self.db.backend()
     }
 
     /// 幂等取/建用户板（INSERT ON CONFLICT DO NOTHING + SELECT 读回，cortex :593-614）。

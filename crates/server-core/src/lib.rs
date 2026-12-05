@@ -194,6 +194,9 @@ pub(crate) struct DomainServices {
     pub sessions: Arc<session::SessionService>,
     pub agent: Arc<agent::AgentService>,
     pub approval_gate: Arc<approval::ApprovalGateImpl>,
+    /// scheduler 触发层（二期 P2）：cfg.scheduler.enabled 时装配（独立文件
+    /// adk-runs.db——与 runs 表同库，migrate 表名空间独立）
+    pub schedules: Option<Arc<dyn adk_core::ScheduleStore>>,
     pub key: Arc<dyn util_crypto::KeyProvider>,
     pub storage: storage::ObjectStorage,
     pub capabilities: Vec<String>,
@@ -373,6 +376,9 @@ pub(crate) async fn build_domain_services(
         sessions,
         agent,
         approval_gate,
+        // scheduler 触发层（二期 P2）：cfg.scheduler.enabled 时装配 SqliteScheduleStore
+        //（独立文件 cfg.scheduler.dsn 挂数据目录，migrate 自理；None=域关闭）
+        schedules: build_schedule_store(cfg).await,
         key,
         storage,
         capabilities,
@@ -382,6 +388,24 @@ pub(crate) async fn build_domain_services(
         #[cfg(feature = "attachments")]
         artifacts,
     })
+}
+
+/// scheduler 触发层存储装配（cfg.scheduler.enabled 门控；独立 SQLite 文件
+/// cfg.scheduler.dsn 挂数据目录，migrate 自理）。
+async fn build_schedule_store(
+    cfg: &config::AppConfig,
+) -> Option<Arc<dyn adk_core::ScheduleStore>> {
+    if !cfg.scheduler.enabled {
+        return None;
+    }
+    let store = adk_session::SqliteScheduleStore::new(&cfg.scheduler.dsn)
+        .await
+        .unwrap_or_else(|e| panic!("schedule store 构造失败（{}）：{}", cfg.scheduler.dsn, e.message));
+    store
+        .migrate()
+        .await
+        .unwrap_or_else(|e| panic!("schedule store migrate 失败：{e}"));
+    Some(Arc::new(store) as Arc<dyn adk_core::ScheduleStore>)
 }
 
 /// ⑧ http state 构造（原 serve ⑧ 段原样移入）：Inner 全字段 + 审计直填。
@@ -417,6 +441,7 @@ pub(crate) fn assemble_http_state(
         #[cfg(feature = "audit")]
         audit_query: Some(audit_impl.clone() as _),
         audit: Some(audit_impl as _),
+        schedules: ds.schedules.clone(),
         #[cfg(feature = "oidc")]
         oidc: None,
         // 测试支撑存储恒 None（生产装配；夹具形态见 http-api test_support，Task 13）

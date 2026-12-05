@@ -54,6 +54,7 @@ builtin-tools.workspace = true      # build_registry（内置工具装配，ledg
 attachments.workspace = true        # AttachmentNormalizer（AgentDeps）
 mcp.workspace = true                # L2 mcp 装配（build_toolset/build_all，契约 F）
 adk-core.workspace = true           # Arc<dyn Toolset> 具名
+adk-session = { workspace = true, features = ["sqlite"] } # scheduler 触发层 SqliteScheduleStore（二期 P2）
 util-redact.workspace = true        # OutputGovernor::new(max_chars, Redactor)
 async-trait.workspace = true        # 本地 Toolset 聚合器 trait impl
 agent.workspace = true              # 契约 A/B（AgentService/AgentDeps/StoreSessionLease）
@@ -70,6 +71,7 @@ consensus = { workspace = true, optional = true } # RaftNode/LeaderElectionDrive
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true             # ApprovalRequest.created_at（shell Ask 等待表登记）
+board.workspace = true              # board 域存储（二期 P4：板工具/run 前注入/purge）
 sea-orm.workspace = true            # tenants::Entity::find（缺省租户解析）
 uuid.workspace = true
 tokio.workspace = true

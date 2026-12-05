@@ -1,7 +1,6 @@
 //! BoardStore 集成测试（board P4 T2）：幂等/自动订阅与 opt_out 抵消/线程 root 校验/
 //! at-most-once 投递/窥视不消费/目标校验词边界/检索与分页/摘要/已消费清理。
 //! 夹具沿 approval_test.rs 惯例：临时文件 SQLite DSN（UUID 命名防并行互踩）+ 全表迁移。
-use std::sync::Arc;
 
 use board::{BoardIdentity, BoardStore, PostDestination, PostIn, PENDING_KIND_BOARD_POST};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
@@ -25,7 +24,7 @@ async fn setup() -> (BoardStore, DatabaseConnection) {
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
     let conn = db.conn().clone();
-    (BoardStore::new(Arc::new(conn.clone())), conn)
+    (BoardStore::new(db), conn)
 }
 
 /// 身份样本（三 UUID 全随机：user/tenant/session 互不相干）。

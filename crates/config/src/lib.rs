@@ -122,6 +122,8 @@ pub struct SchedulerSection {
     pub poll_interval_ms: u64,
     /// MissedFirePolicy::CatchUp 的补跑上限
     pub catch_up_limit: u32,
+    /// schedule store 独立 SQLite 文件 DSN（与业务库物理隔离，双池裁决沿用）
+    pub dsn: String,
 }
 
 impl Default for SchedulerSection {
@@ -131,6 +133,7 @@ impl Default for SchedulerSection {
             queue: "tasks".into(),
             poll_interval_ms: 1_000,
             catch_up_limit: 3,
+            dsn: "sqlite://data/adk-schedules.db?mode=rwc".into(),
         }
     }
 }
