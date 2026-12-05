@@ -1,5 +1,5 @@
 //! 同文件写锁：write_file/edit_file 对同一路径互斥（跨工具实例共享）。
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -35,6 +35,32 @@ impl FileLocks {
 }
 
 fn normalize(path: &Path) -> PathBuf {
-    // 尽力规范化；失败则用原样（不同表示的同一文件退化为不互斥，安全方向见偏差登记）
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    // 尽力规范化；失败则词法归一：清洗 `.` 组件（`./a.txt` 与 `a.txt` 同键），
+    // Windows 下统一小写（路径大小写不敏感，`A.txt` 与 `a.txt` 同键）。
+    let normalized = path
+        .canonicalize()
+        .unwrap_or_else(|_| lexical_normalize(path));
+    fold_case(normalized)
+}
+
+/// 词法归一：逐组件拷贝，跳过 `.`（CurDir）组件。
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if matches!(comp, Component::CurDir) {
+            continue;
+        }
+        out.push(comp);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn fold_case(p: PathBuf) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_lowercase())
+}
+
+#[cfg(not(windows))]
+fn fold_case(p: PathBuf) -> PathBuf {
+    p
 }

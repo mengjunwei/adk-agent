@@ -9,7 +9,7 @@ pub fn env_probe_tool() -> Arc<dyn Tool> {
     Arc::new(
         FunctionTool::new(
             "env_probe",
-            "探测运行环境（os/arch/cwd/版本/磁盘）",
+            "探测运行环境（os/arch/cwd/版本）",
             move |_ctx: Arc<dyn ToolContext>, _args: Value| async move {
                 let cwd = std::env::current_dir()
                     .map(|p| p.to_string_lossy().to_string())

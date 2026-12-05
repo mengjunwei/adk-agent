@@ -1,5 +1,6 @@
 //! code 五件套（设计 §4.2 builtin-tools）：read/write/edit/glob/grep。
-//! 全部经 OutputGovernor 三段治理；write/edit 持同文件写锁并回显 unified diff。
+//! 输出全部经 OutputGovernor 三段治理（shell 同理，见 shell.rs）；
+//! write/edit 持同文件写锁并回显 unified diff。
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,9 +23,21 @@ fn glob_pattern(root: &Path, sub: &str) -> String {
 
 /// root 外路径一律拒绝（防目录穿越）。
 ///
-/// 先按规范路径校验（文件已存在时的权威判定）；文件尚不存在（write 新建）时
-/// 回退为词法校验：相对 root 逐组件扫描，出现逃出 root 的 `..` 即拒绝。
+/// 两层防御：
+/// 1. 绝对 rel 直接拒绝——`Path::join` 遇盘符/UNC/根组件会整体替换 root
+///    （Windows 盘符 `C:\x`、drive-relative `C:x`、UNC `\\srv\share`、Unix `/x`）；
+/// 2. 先按规范路径校验（文件已存在时的权威判定）；文件尚不存在（write 新建）时
+///    回退为词法校验：`..` 组件逃出 root 即拒绝，且 joined 必须仍以 root 为前缀。
 fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    let absolute = rel_path.is_absolute()
+        || matches!(
+            rel_path.components().next(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        );
+    if absolute {
+        return Err("路径越界：拒绝绝对路径".into());
+    }
     let joined = root.join(rel);
     let canon_root = root.canonicalize().map_err(|e| e.to_string())?;
     match joined.canonicalize() {
@@ -36,7 +49,7 @@ fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
         }
         Err(_) => {
             // 不存在的路径：词法校验（供 write_file 新建文件）
-            if lexical_escapes(&canon_root, &joined) {
+            if lexical_escapes(&canon_root, &joined) || !joined.starts_with(root) {
                 return Err("路径越界：必须位于工作目录内".into());
             }
             Ok(joined)
@@ -56,6 +69,16 @@ fn lexical_escapes(root: &Path, joined: &Path) -> bool {
         }
     }
     false
+}
+
+/// entry 是否位于 root 内：能 canonicalize 则按规范路径比较（权威判定），
+/// 失败按词法前缀。glob 模式含 `..` 组件时走真实目录遍历把遍历引到 root 外，
+/// `strip_prefix` 兜不住（`..` 作为字面组件仍匹配 root 前缀），故循环内逐 entry 前置校验。
+fn within_root(root: &Path, entry: &Path) -> bool {
+    if let (Ok(canon_root), Ok(canon_entry)) = (root.canonicalize(), entry.canonicalize()) {
+        return canon_entry.starts_with(&canon_root);
+    }
+    entry.starts_with(root)
 }
 
 /// unified diff（`-`/`+` 前缀行，供 edit/write 回显）。
@@ -199,12 +222,14 @@ pub fn code_tools(
     // glob_files
     {
         let root = root.clone();
+        let gov = governor.clone();
         out.push(Arc::new(
             FunctionTool::new(
                 "glob_files",
                 "按 glob 列出工作目录内文件",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
+                    let gov = gov.clone();
                     async move {
                         let pattern = args
                             .get("pattern")
@@ -218,8 +243,11 @@ pub fn code_tools(
                             glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))?
                         {
                             let Ok(p) = entry else { continue };
+                            if !within_root(&root, &p) {
+                                continue;
+                            }
                             if let Ok(rel) = p.strip_prefix(&root) {
-                                hits.push(rel.to_string_lossy().to_string());
+                                hits.push(gov.govern(rel.to_string_lossy().as_ref()));
                                 if hits.len() >= limit {
                                     break;
                                 }
@@ -238,9 +266,11 @@ pub fn code_tools(
     // grep_files
     {
         let root = root.clone();
+        let gov = governor.clone();
         out.push(Arc::new(
             FunctionTool::new("grep_files", "正则搜索工作目录内文件内容", move |_ctx: Arc<dyn ToolContext>, args: Value| {
                 let root = root.clone();
+                let gov = gov.clone();
                 async move {
                     let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or_default();
                     let re = regex::Regex::new(pattern).map_err(|e| crate::err::input_err(e.to_string()))?;
@@ -251,13 +281,16 @@ pub fn code_tools(
                     for entry in glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))? {
                         let Ok(p) = entry else { continue };
                         if !p.is_file() { continue; }
+                        // 前置校验：`..` 穿越的遍历结果不读、不回显（strip_prefix 兜不住字面 `..`）
+                        if !within_root(&root, &p) { continue; }
                         let Ok(text) = std::fs::read_to_string(&p) else { continue };
                         for (i, line) in text.lines().enumerate() {
                             if re.is_match(line) {
+                                let governed = gov.govern(line);
                                 hits.push(json!({
                                     "path": p.strip_prefix(&root).map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
                                     "line": i + 1,
-                                    "text": line.chars().take(200).collect::<String>(),
+                                    "text": governed.chars().take(200).collect::<String>(),
                                 }));
                                 if hits.len() >= limit { return Ok(json!({ "matches": hits })); }
                             }

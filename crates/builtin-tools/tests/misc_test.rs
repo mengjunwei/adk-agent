@@ -88,6 +88,33 @@ impl ToolContext for CaptureCtx {
     }
 }
 
+/// 记录调用参数的假执行器（供 cwd/timeout 透传断言）。
+struct RecordingShell {
+    calls: Mutex<Vec<(String, Option<String>, u64)>>, // (command, cwd, timeout_ms)
+}
+
+#[async_trait::async_trait]
+impl ShellExecutor for RecordingShell {
+    async fn exec(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        t: std::time::Duration,
+    ) -> util::AppResult<ShellOutput> {
+        self.calls.lock().unwrap_or_else(|p| p.into_inner()).push((
+            command.to_string(),
+            cwd.map(|s| s.to_string()),
+            t.as_millis() as u64,
+        ));
+        Ok(ShellOutput {
+            stdout: format!("ran:{command}"),
+            stderr: String::new(),
+            exit_code: 0,
+            timed_out: false,
+        })
+    }
+}
+
 #[tokio::test]
 async fn shell_goes_through_executor_and_governor() {
     let tool = shell_tool(
@@ -103,6 +130,34 @@ async fn shell_goes_through_executor_and_governor() {
         rendered.contains("ran:echo hi"),
         "经注入的执行器执行：{rendered}"
     );
+}
+
+#[tokio::test]
+async fn shell_passes_cwd_and_timeout_to_executor() {
+    let shell = Arc::new(RecordingShell {
+        calls: Mutex::new(Vec::new()),
+    });
+    let tool = shell_tool(
+        shell.clone(),
+        Arc::new(OutputGovernor::new(64, Redactor::new())),
+    );
+    let ctx: Arc<dyn ToolContext> = Arc::new(CaptureCtx::new());
+    let out = tool
+        .execute(
+            ctx,
+            serde_json::json!({"command": "echo hi", "cwd": "sub/dir", "timeout_sec": 5}),
+        )
+        .await;
+    assert!(out.is_ok(), "shell 执行成功：{:?}", out.err());
+    let calls = shell.calls.lock().unwrap_or_else(|p| p.into_inner());
+    match calls.as_slice() {
+        [(cmd, cwd, ms)] => {
+            assert_eq!(cmd, "echo hi", "命令透传：{cmd}");
+            assert_eq!(cwd.as_deref(), Some("sub/dir"), "cwd 透传：{cwd:?}");
+            assert_eq!(*ms, 5000, "timeout 透传：{ms}ms");
+        }
+        other => panic!("应恰好一次调用，实际 {other:?}"),
+    }
 }
 
 #[tokio::test]

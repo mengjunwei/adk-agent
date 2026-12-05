@@ -139,6 +139,105 @@ async fn path_escape_is_rejected() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// root 外相邻目录放置带独有标记的"受害者"文件，断言 grep/glob 经 `..` 穿越不外泄。
+#[tokio::test]
+async fn grep_and_glob_do_not_leak_content_outside_root() {
+    let uid = uuid::Uuid::now_v7().simple().to_string();
+    let root = std::env::temp_dir().join(format!("adk-bt-{uid}"));
+    std::fs::create_dir_all(&root).ok();
+    let outside = std::env::temp_dir().join(format!("adk-bt-out-{uid}"));
+    std::fs::create_dir_all(&outside).ok();
+    std::fs::write(outside.join("victim.txt"), "OUTSIDEMARK42").ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx::new());
+    // glob 子模式含 `..` 组件：走真实目录遍历把遍历引到 root 外
+    let sub = format!("../adk-bt-out-{uid}/*.txt");
+
+    let q = match find(&tools, "grep_files") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    let out = q
+        .execute(
+            ctx.clone(),
+            serde_json::json!({"pattern": "OUTSIDEMARK42", "glob": sub}),
+        )
+        .await;
+    let rendered = out.map(|v| v.to_string()).unwrap_or_default();
+    assert!(
+        !rendered.contains("OUTSIDEMARK42"),
+        "grep 不得返回 root 外文件内容：{rendered}"
+    );
+
+    let g = match find(&tools, "glob_files") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    let out = g.execute(ctx, serde_json::json!({"pattern": sub})).await;
+    let rendered = out.map(|v| v.to_string()).unwrap_or_default();
+    assert!(
+        !rendered.contains("victim.txt"),
+        "glob 不得列出 root 外文件：{rendered}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// 绝对路径形态 rel 必须拒绝：Path::join 遇盘符/根组件会整体替换 root。
+#[tokio::test]
+async fn write_file_rejects_absolute_path_escape() {
+    let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx::new());
+    let w = match find(&tools, "write_file") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    // 通用构造：temp_dir 拼接后，Windows 产生盘符绝对形态（C:\...），Unix 产生根绝对形态（/tmp/...）
+    let evil = std::env::temp_dir()
+        .join("adk-bt-evil-target")
+        .to_string_lossy()
+        .to_string();
+    let out = w
+        .execute(
+            ctx.clone(),
+            serde_json::json!({"path": evil, "content": "pwn"}),
+        )
+        .await;
+    assert!(out.is_err(), "绝对路径形态必须拒绝：{:?}", out.ok());
+    #[cfg(windows)]
+    {
+        // 盘符无根（drive-relative）形态：is_absolute 为假但 join 仍整体替换 root
+        let out = w
+            .execute(
+                ctx.clone(),
+                serde_json::json!({"path": "C:adk-evil.txt", "content": "pwn"}),
+            )
+            .await;
+        assert!(out.is_err(), "drive-relative 形态必须拒绝：{:?}", out.ok());
+        // UNC 形态（纯词法拒绝，不触网络）
+        let out = w
+            .execute(
+                ctx.clone(),
+                serde_json::json!({"path": "\\\\server\\share\\x", "content": "pwn"}),
+            )
+            .await;
+        assert!(out.is_err(), "UNC 形态必须拒绝：{:?}", out.ok());
+    }
+    #[cfg(not(windows))]
+    {
+        let out = w
+            .execute(
+                ctx,
+                serde_json::json!({"path": "/etc/adk-evil", "content": "pwn"}),
+            )
+            .await;
+        assert!(out.is_err(), "根绝对形态必须拒绝：{:?}", out.ok());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn glob_and_grep_find_content() {
     let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
