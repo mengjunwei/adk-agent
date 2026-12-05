@@ -267,7 +267,8 @@ impl kv_core::Queue<Vec<u8>> for RedisQueue {
             .query_async::<redis::Value>(&mut conn)
             .await
             .map_err(kv_err)?;
-        // 预留期即读即确认（at-least-once 由调用方幂等消费；未来消费者启用时改为显式 ack 接口）
+        // 预留期不 XACK：消息停留在 PEL（消费者 PEL 中可重投），V1 零消费者无实际影响；
+        // 二期启用真实消费者时需补 XACK/显式确认接口（at-least-once 由调用方幂等消费）
         Ok(parse_xread_group(raw))
     }
 }
