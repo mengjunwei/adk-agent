@@ -882,6 +882,113 @@ async fn ownership_returns_pending_belonging() {
     );
 }
 
+/// 终审 F1：decide_by_call（前端以 SSE functionCallId 寻址的真实放行入口）——
+/// 活跃项写决定成功、桥轮询取走；查无/已决幂等 false（4101 同形）。
+#[tokio::test]
+async fn decide_by_call_writes_decision_and_bridge_takes_it() {
+    let (gate, tenant, session) = setup().await;
+    let req = pending_req(tenant, session, "call-f1");
+    gate.record_pending(req.clone())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("登记失败"));
+    // 归属先查（can_touch_pending 同款）：ownership_by_call 命中登记三元组
+    let got = gate
+        .ownership_by_call("call-f1")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("已登记项必有归属"));
+    assert_eq!(got.0, tenant);
+    assert_eq!(got.1, req.owner_user_id);
+    assert_eq!(got.2, session);
+    assert!(
+        gate.ownership_by_call("call-ghost")
+            .await
+            .ok()
+            .unwrap_or(Some((tenant, tenant, tenant)))
+            .is_none(),
+        "查无 call_id 归属 None（端点落 4101 不泄露）"
+    );
+    // 查无 call_id 回填幂等 false
+    assert!(
+        !gate
+            .decide_by_call("call-ghost", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(true),
+        "查无 call_id 回填幂等丢弃"
+    );
+    // 活跃项按 call 键写回 → take_decision 取走 → run 收尾清场后迟到回填幂等 false
+    assert!(
+        gate.decide_by_call("call-f1", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(false),
+        "按 call_id 写回决定成功"
+    );
+    assert!(
+        matches!(
+            gate.take_decision("call-f1").await.ok().flatten(),
+            Some(ApprovalDecision::Approve)
+        ),
+        "桥轮询取到按 call 键写回的决定"
+    );
+    // 决定已取走即桥退出；run 收尾 clear_pending_approvals 清场（cancel_pending）
+    assert!(
+        gate.cancel_pending("call-f1").await.ok().unwrap_or(false),
+        "run 收尾清场命中"
+    );
+    assert!(
+        !gate
+            .decide_by_call("call-f1", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(true),
+        "清场后迟到回填幂等丢弃（4101 同形）"
+    );
+}
+
+/// 终审 F1：会话视图 decide_by_call 跨会话拒绝（与视图 decide 同款单锁原子形态）。
+#[tokio::test]
+async fn session_view_decide_by_call_rejects_cross_session() {
+    let (gate, tenant, session_a) = setup().await;
+    let session_b = Uuid::now_v7();
+    gate.record_pending(pending_req(tenant, session_a, "call-sa"))
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("登记 A 失败"));
+    gate.record_pending(pending_req(tenant, session_b, "call-sb"))
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("登记 B 失败"));
+    let view = gate.for_session(session_a, Uuid::now_v7());
+    assert!(
+        !view
+            .decide_by_call("call-sb", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(true),
+        "会话视图跨会话 call 回填必须拒绝"
+    );
+    assert!(
+        view.decide_by_call("call-sa", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(false),
+        "会话视图本会话 call 回填成功"
+    );
+    // 归属查询不过滤 session（与 ownership 口径一致：端点 4101 统一判异）
+    assert!(
+        view.ownership_by_call("call-sb")
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        "视图归属查询不做 session 过滤（端点层统一判异）"
+    );
+}
+
 /// 等待表容量上限（ledger ⑦）：超过 WAITING_CAP 的登记被写入期拒绝；TTL 惰性回收
 /// 路径见 expire_stale_reclaims_over_ttl_pending_and_call_index（created_at 为 pub
 /// 字段，过期样本可直接构造，容量与 TTL 走同一把 record_pending 锁内清理）。

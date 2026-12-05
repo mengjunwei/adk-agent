@@ -170,16 +170,25 @@ pub fn plan(
     // ③ 审批确认（与 REST approve 组成回路）
     if let Some(req) = &effective.actions.tool_confirmation {
         let preview = preview_governor().govern(&req.args.to_string());
+        // 审批寻址统一键（终审 F1）：桥登记 pending / SSE 事件 / REST approve 回填
+        // 同用 function_call_id 寻址。None（Gemini 类无 id 模型）回落 anon-{uuid}，
+        // 与桥 AdkConfirmationBridge 同规则——两侧独立生成无法对齐，该回落值仅作
+        // 事件/落库关联展示，真实放行依赖桥侧登记键（超时 Deny 兜底）。
+        let call_id = req
+            .function_call_id
+            .clone()
+            .unwrap_or_else(|| format!("anon-{}", uuid::Uuid::now_v7()));
         out.push(Outbound {
             sse: Some(SseEvent::ApprovalRequested {
                 run_id: run_id.to_string(),
+                function_call_id: call_id.clone(),
                 tool: req.tool_name.clone(),
                 preview,
             }),
             row: Some(row_json(
                 EventKind::APPROVAL_REQUESTED,
                 &req.tool_name,
-                req.args.clone(),
+                serde_json::json!({ "functionCallId": call_id, "args": req.args.clone() }),
             )),
         });
     }

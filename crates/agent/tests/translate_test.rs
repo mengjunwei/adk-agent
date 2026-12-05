@@ -303,10 +303,14 @@ fn tool_confirmation_maps_to_approval_requested() {
     let ev = event(Content::new("model").with_text(""), actions);
     let mut deltas = EventTextDeltas::default();
     let outs = plan(&ev, "run-1", &mut deltas, 128_000);
-    assert!(
-        outs.iter()
-            .any(|o| matches!(o.sse, Some(SseEvent::ApprovalRequested { .. })))
-    );
+    // 终审 F1：事件携带审批寻址统一键 functionCallId（与桥登记/REST 回填同键）
+    let carried = outs.iter().any(|o| match o.sse.as_ref() {
+        Some(SseEvent::ApprovalRequested {
+            function_call_id, ..
+        }) => function_call_id == "call-9",
+        _ => false,
+    });
+    assert!(carried, "ApprovalRequested 携带 function_call_id=call-9");
     assert!(outs.iter().any(|o| {
         o.row
             .as_ref()
@@ -323,6 +327,47 @@ fn tool_confirmation_maps_to_approval_requested() {
         })
         .unwrap_or_else(|| panic!("APPROVAL_REQUESTED 行必产"));
     assert_eq!(row.text.as_deref(), Some("shell"));
+    // 落库 meta 同步携带 functionCallId（终审 F1：回放/检索可关联审批寻址键）
+    let meta_call = row
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("functionCallId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(meta_call, "call-9", "落库 meta 携带 functionCallId");
+}
+
+#[test]
+fn tool_confirmation_without_call_id_falls_back_to_anon() {
+    // function_call_id=None（Gemini 类无 id 模型）：事件回落 anon-{uuid}，与桥
+    // AdkConfirmationBridge 同规则（两 UUID 独立生成不对齐——仅展示关联，放行
+    // 依赖桥侧登记键，超时 Deny 兜底）
+    let actions = EventActions {
+        tool_confirmation: Some(adk_core::ToolConfirmationRequest {
+            tool_name: "shell".into(),
+            function_call_id: None,
+            args: serde_json::json!({ "command": "ls" }),
+            acting: None,
+            origin: None,
+            evidence: vec![],
+        }),
+        ..EventActions::default()
+    };
+    let ev = event(Content::new("model").with_text(""), actions);
+    let mut deltas = EventTextDeltas::default();
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let call_id = outs.iter().find_map(|o| match o.sse.as_ref() {
+        Some(SseEvent::ApprovalRequested {
+            function_call_id, ..
+        }) => Some(function_call_id.clone()),
+        _ => None,
+    });
+    let call_id = call_id.unwrap_or_else(|| panic!("审批事件必产"));
+    assert!(
+        call_id.starts_with("anon-"),
+        "None 回落 anon- 前缀（与桥同规则）：{call_id}"
+    );
 }
 
 #[test]

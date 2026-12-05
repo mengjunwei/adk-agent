@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApprovalCard } from '@/components/ApprovalCard';
 
 describe('ApprovalCard', () => {
-  const approval = { runId: 'r-1', tool: 'shell', preview: 'rm -rf build 需确认' };
+  const approval = { runId: 'r-1', callId: 'call-1', tool: 'shell', preview: 'rm -rf build 需确认' };
   it('展示工具与预览，点击允许回调 true', async () => {
     const onDecision = vi.fn();
     render(<ApprovalCard approval={approval} busy={false} onDecision={onDecision} />);

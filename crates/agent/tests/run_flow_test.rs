@@ -139,6 +139,28 @@ impl tools::ApprovalStore for MockApprovalStore {
         }
     }
 
+    async fn decide_by_call(
+        &self,
+        function_call_id: &str,
+        decision: tools::ApprovalDecision,
+    ) -> util::AppResult<bool> {
+        let exists = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|r| r.function_call_id == function_call_id);
+        if exists {
+            self.decisions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(function_call_id.to_string(), decision);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     async fn pending_count(&self, tenant_id: uuid::Uuid) -> util::AppResult<u64> {
         Ok(self
             .pending
@@ -159,6 +181,19 @@ impl tools::ApprovalStore for MockApprovalStore {
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .find(|r| r.request_id == request_id)
+            .map(|r| (r.tenant_id, r.owner_user_id, r.session_id)))
+    }
+
+    async fn ownership_by_call(
+        &self,
+        function_call_id: &str,
+    ) -> util::AppResult<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> {
+        Ok(self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|r| r.function_call_id == function_call_id)
             .map(|r| (r.tenant_id, r.owner_user_id, r.session_id)))
     }
 
@@ -523,6 +558,66 @@ async fn approval_bridge_polls_store_and_resolves_decision() {
         .await
         .unwrap_or_else(|e| panic!("decide 失败：{e}"));
     assert!(ok, "存在的 request_id 回填应成功");
+    let decision = handle
+        .await
+        .unwrap_or_else(|e| panic!("桥任务 join 失败：{e}"))
+        .unwrap_or_else(|e| panic!("桥 decide 失败：{}", e.message));
+    assert_eq!(decision, adk_core::ToolConfirmationDecision::Approve);
+}
+
+/// 终审 F1 真实链路（agent 层）：桥 decide 挂起（真实 call_id）→ 按 call 键回填
+/// 决定（SSE functionCallId 寻址，REST approve 端点同款调用）→ 桥轮询取到 Approve。
+#[tokio::test]
+async fn approval_bridge_resolves_decision_via_call_id() {
+    let store: Arc<dyn tools::ApprovalStore> = Arc::new(MockApprovalStore::default());
+    let tenant_id = uuid::Uuid::now_v7();
+    let bridge = tools::AdkConfirmationBridge::new(
+        store.clone(),
+        tools::ApprovalCtx {
+            tenant_id,
+            owner_user_id: uuid::Uuid::now_v7(),
+            session_id: uuid::Uuid::now_v7(),
+            run_id: "run-f1".into(),
+        },
+        Duration::from_secs(5),
+    )
+    .with_poll_interval(Duration::from_millis(10));
+    let req = ToolConfirmationRequest {
+        tool_name: "shell".into(),
+        function_call_id: Some("call-f1".into()),
+        args: serde_json::json!({ "command": "rm -rf /tmp/x" }),
+        acting: None,
+        origin: None,
+        evidence: vec![],
+    };
+    let handle = tokio::spawn(async move { bridge.decide(&req).await });
+    // 等桥按 call_id 登记 pending（轮询 ownership_by_call 命中）
+    let mut seen = false;
+    for _ in 0..200 {
+        if store
+            .ownership_by_call("call-f1")
+            .await
+            .unwrap_or(None)
+            .is_some()
+        {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen, "桥必须先按 call_id 登记 pending");
+    // 查无的 call_id 回填落 false（4101 幂等语义）
+    let miss = store
+        .decide_by_call("call-ghost", tools::ApprovalDecision::Approve)
+        .await
+        .unwrap_or(true);
+    assert!(!miss, "查无 call_id 回填应失败");
+    // REST approve 按 call 键写回 → 桥轮询取到 → 放行
+    let wrote = store
+        .decide_by_call("call-f1", tools::ApprovalDecision::Approve)
+        .await
+        .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
+    assert!(wrote, "按 call_id 写回决定应成功");
     let decision = handle
         .await
         .unwrap_or_else(|e| panic!("桥任务 join 失败：{e}"))

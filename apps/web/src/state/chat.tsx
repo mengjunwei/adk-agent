@@ -37,7 +37,10 @@ export interface ChatState {
   // 归一点在 reducer：wire 生成物 context_usage 的 used/window 为 bigint，Number()
   // 转 number 后入 UI 状态，UsageBar 直接消费
   usage: { used: number; window: number } | null;
-  pendingApproval: { runId: string; tool: string; preview: string } | null;
+  // callId = SSE functionCallId（审批寻址统一键）：approve 回填以此寻址桥登记的
+  // pending；runId 仅作展示关联（终审 F1 修复——此前只能以 runId 寻址，后端查无
+  // pending 落 4101 假回执，桥超时 Deny）
+  pendingApproval: { runId: string; callId: string; tool: string; preview: string } | null;
 }
 
 export const initialChatState: ChatState = {
@@ -123,7 +126,12 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
     case 'approval_requested':
       return {
         ...state,
-        pendingApproval: { runId: event.runId, tool: event.tool, preview: event.preview },
+        pendingApproval: {
+          runId: event.runId,
+          callId: event.functionCallId,
+          tool: event.tool,
+          preview: event.preview,
+        },
       };
     case 'context_usage':
       return {

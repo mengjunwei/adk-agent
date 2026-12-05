@@ -356,6 +356,28 @@ impl ApprovalStore for ApprovalGateImpl {
         })
     }
 
+    /// 按 call_id 写回决定（终审 F1：前端以 SSE functionCallId 寻址的真实放行入口）——
+    /// by_call 索引查 pending → 写 decided，单锁内原子（与 take_decision/cancel_pending/
+    /// decide 同锁，三方竞态收口）；false=查无（run 已结束）或已决（决定已被取走）。
+    async fn decide_by_call(
+        &self,
+        function_call_id: &str,
+        decision: ApprovalDecision,
+    ) -> AppResult<bool> {
+        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        // 与 take_decision 同款租户组键（实例单租户构造，登记侧强制归属同一租户）
+        let key = (self.inner.tenant_id, function_call_id.to_string());
+        let req_id = t.by_call.get(&key).copied();
+        Ok(req_id
+            .and_then(|id| t.waiting.get_mut(&id))
+            .filter(|s| s.decided.is_none())
+            .map(|s| {
+                s.decided = Some(decision);
+                true
+            })
+            .unwrap_or(false))
+    }
+
     async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64> {
         let t = self.inner.tables.lock().map_err(|_| lock_err())?;
         Ok(t.waiting
@@ -383,6 +405,19 @@ impl ApprovalStore for ApprovalGateImpl {
         let t = self.inner.tables.lock().map_err(|_| lock_err())?;
         Ok(t.waiting
             .get(&request_id)
+            .map(|s| (s.req.tenant_id, s.req.owner_user_id, s.req.session_id)))
+    }
+
+    /// 归属查询的 call 键形态（终审 F1：approve 双寻址过滤先走此路）。
+    async fn ownership_by_call(
+        &self,
+        function_call_id: &str,
+    ) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
+        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        let key = (self.inner.tenant_id, function_call_id.to_string());
+        Ok(t.by_call
+            .get(&key)
+            .and_then(|id| t.waiting.get(id))
             .map(|s| (s.req.tenant_id, s.req.owner_user_id, s.req.session_id)))
     }
 }
@@ -459,6 +494,26 @@ impl ApprovalStore for SessionScopedStore {
         })
     }
 
+    /// 会话视图的 call 键回填（终审 F1）：与上方 decide 同款单锁原子形态——
+    /// by_call 索引寻址 + 跨会话拒绝收在同一把锁内。
+    async fn decide_by_call(
+        &self,
+        function_call_id: &str,
+        decision: ApprovalDecision,
+    ) -> AppResult<bool> {
+        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        let key = (self.inner.tenant_id, function_call_id.to_string());
+        let req_id = t.by_call.get(&key).copied();
+        Ok(req_id
+            .and_then(|id| t.waiting.get_mut(&id))
+            .filter(|s| s.decided.is_none() && s.req.session_id == self.session_id)
+            .map(|s| {
+                s.decided = Some(decision);
+                true
+            })
+            .unwrap_or(false))
+    }
+
     async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64> {
         let gate = ApprovalGateImpl {
             inner: Arc::clone(&self.inner),
@@ -480,6 +535,18 @@ impl ApprovalStore for SessionScopedStore {
             inner: Arc::clone(&self.inner),
         };
         gate.ownership(request_id).await
+    }
+
+    /// 会话视图归属查询的 call 键形态：主实现直接返回（口径同 ownership——
+    /// 不过滤 session，端点以 4101 语义统一判异）。
+    async fn ownership_by_call(
+        &self,
+        function_call_id: &str,
+    ) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
+        let gate = ApprovalGateImpl {
+            inner: Arc::clone(&self.inner),
+        };
+        gate.ownership_by_call(function_call_id).await
     }
 }
 

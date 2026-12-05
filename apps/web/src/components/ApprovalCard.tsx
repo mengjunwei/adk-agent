@@ -1,7 +1,7 @@
 import { useState } from 'react';
 
 export interface ApprovalCardProps {
-  approval: { runId: string; tool: string; preview: string };
+  approval: { runId: string; callId: string; tool: string; preview: string };
   busy: boolean;
   onDecision(allow: boolean): void;
 }

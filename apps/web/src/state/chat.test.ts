@@ -54,14 +54,17 @@ describe('applySseEvent', () => {
     if (first?.kind === 'message') expect(first.streaming).toBe(false);
   });
 
-  it('approval_requested 挂起审批卡，审批完成后清除', () => {
+  it('approval_requested 挂起审批卡（存 callId 寻址键），审批完成后清除', () => {
+    // 终审 F1：事件携带 functionCallId（审批寻址统一键），reducer 存为 callId
     let s = applySseEvent(empty, {
       type: 'approval_requested',
       runId: 'r-1',
+      functionCallId: 'call-9',
       tool: 'shell',
       preview: 'rm -rf /tmp/x 需确认',
     } as SseEvent);
     expect(s.pendingApproval?.runId).toBe('r-1');
+    expect(s.pendingApproval?.callId).toBe('call-9');
     expect(s.pendingApproval?.preview).toBe('rm -rf /tmp/x 需确认');
     s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' });
     expect(s.pendingApproval).toBeNull();
@@ -121,6 +124,7 @@ describe('applySseEvent 缺口事件', () => {
     s = applySseEvent(s, {
       type: 'approval_requested',
       runId: 'r-1',
+      functionCallId: 'call-i',
       tool: 'shell',
       preview: 'x',
     });

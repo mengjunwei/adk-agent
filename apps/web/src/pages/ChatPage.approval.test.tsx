@@ -63,7 +63,7 @@ async function startRun() {
 }
 
 describe('ChatPage 审批集成', () => {
-  it('approval_requested 出现审批卡，允许后 POST approve 并收起', async () => {
+  it('approval_requested 出现审批卡，允许后以 callId 寻址 POST approve 并收起', async () => {
     const { client, calls, emit } = makeClient();
     renderChat(client);
     await startRun();
@@ -71,6 +71,7 @@ describe('ChatPage 审批集成', () => {
     emit({
       type: 'approval_requested',
       runId: 'r-9',
+      functionCallId: 'call-x1',
       tool: 'shell',
       preview: '危险命令',
     } as SseEvent);
@@ -78,9 +79,9 @@ describe('ChatPage 审批集成', () => {
     await userEvent.click(screen.getByRole('button', { name: '允许' }));
     await waitFor(() => {
       const approve = calls.find((c) => c.path === '/api/runs/r-9/approve');
-      // 对齐 wire::dto::ApprovalDecision{approvalId, approved}（camelCase）：
-      // SSE 事件不携带审批 id，前端以挂起审批的 runId 寻址（回填键语义）
-      expect(approve?.json).toEqual({ approvalId: 'r-9', approved: true });
+      // 终审 F1：approvalId 填 SSE functionCallId（审批寻址统一键，与桥登记 pending
+      // 同键；修复前以 runId 寻址 → 后端查无 pending → 4101 假回执 → 桥超时 Deny）
+      expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: true });
     });
     await waitFor(() => expect(screen.queryByText(/危险命令/)).not.toBeInTheDocument());
   });
@@ -93,6 +94,7 @@ describe('ChatPage 审批集成', () => {
     emit({
       type: 'approval_requested',
       runId: 'r-9',
+      functionCallId: 'call-x1',
       tool: 'shell',
       preview: '危险命令',
     } as SseEvent);
@@ -100,7 +102,7 @@ describe('ChatPage 审批集成', () => {
     await userEvent.click(screen.getByRole('button', { name: '拒绝' }));
     await waitFor(() => {
       const approve = calls.find((c) => c.path === '/api/runs/r-9/approve');
-      expect(approve?.json).toEqual({ approvalId: 'r-9', approved: false });
+      expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: false });
     });
     // 4101 幂等语义 UI 反馈：决策已送出即收起，不因回执恢复卡片（防重复审批）
     await waitFor(() => expect(screen.queryByText(/危险命令/)).not.toBeInTheDocument());

@@ -65,6 +65,34 @@ impl ApprovalStore for MemApproval {
             .insert(req.function_call_id.clone(), decision);
         Ok(true)
     }
+    async fn decide_by_call(
+        &self,
+        function_call_id: &str,
+        decision: ApprovalDecision,
+    ) -> util::AppResult<bool> {
+        let rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
+        if rows.iter().any(|r| r.function_call_id == function_call_id) {
+            self.decided
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(function_call_id.to_string(), decision);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    async fn ownership_by_call(
+        &self,
+        function_call_id: &str,
+    ) -> util::AppResult<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|r| r.function_call_id == function_call_id)
+            .map(|r| (r.tenant_id, r.owner_user_id, r.session_id)))
+    }
     async fn pending_count(&self, tenant_id: uuid::Uuid) -> util::AppResult<u64> {
         Ok(self
             .rows
@@ -171,6 +199,58 @@ async fn ctx_injected_and_duplicate_call_id_upserted() {
         assert_eq!(r.tool, "shell");
         assert_eq!(store.pending_count(tenant).await.unwrap_or(u64::MAX), 1);
     }
+}
+
+/// 终审 F1 放行回路：桥 decide 挂起（真实 call_id）→ decide_by_call 按 call 键
+/// 写决定 → 桥轮询 take_decision 取走 Approve——放行链路闭合（写/取两半分工）。
+#[tokio::test]
+async fn decide_by_call_writes_and_bridge_takes_decision() {
+    let store = Arc::new(MemApproval::default());
+    let ctx = ApprovalCtx {
+        tenant_id: uuid::Uuid::now_v7(),
+        owner_user_id: uuid::Uuid::now_v7(),
+        session_id: uuid::Uuid::now_v7(),
+        run_id: "run-f1".into(),
+    };
+    let bridge = AdkConfirmationBridge::new(store.clone(), ctx, Duration::from_secs(5))
+        .with_poll_interval(Duration::from_millis(5));
+    let req = adk_core::ToolConfirmationRequest::new("shell", serde_json::json!({"cmd": "rm"}))
+        .with_function_call_id("call-f1");
+    let handle = tokio::spawn(async move { bridge.decide(&req).await });
+    // 等桥登记 pending（轮询 ownership_by_call 命中）
+    let mut seen = false;
+    for _ in 0..200 {
+        if store
+            .ownership_by_call("call-f1")
+            .await
+            .unwrap_or(None)
+            .is_some()
+        {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen, "桥必须先按 call_id 登记 pending");
+    // REST 侧按 call 键写回决定（查无的 call_id → false 幂等）
+    let miss = store
+        .decide_by_call("call-ghost", ApprovalDecision::Approve)
+        .await
+        .unwrap_or(true);
+    assert!(!miss, "查无 call_id 回填落 false");
+    let wrote = store
+        .decide_by_call("call-f1", ApprovalDecision::Approve)
+        .await
+        .unwrap_or(false);
+    assert!(wrote, "按 call_id 写回决定成功");
+    let decision = handle
+        .await
+        .unwrap_or_else(|e| panic!("桥任务 join 失败: {e}"))
+        .unwrap_or_else(|e| panic!("桥 decide 失败: {}", e.message));
+    assert!(
+        matches!(decision, ToolConfirmationDecision::Approve),
+        "桥轮询取到决定 → 放行"
+    );
 }
 
 #[tokio::test]

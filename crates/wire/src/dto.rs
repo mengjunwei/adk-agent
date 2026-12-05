@@ -114,6 +114,9 @@ pub struct SteerRequest {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct ApprovalDecision {
+    /// 审批寻址键（双寻址，终审 F1 修复）：优先 function_call_id（SSE
+    /// approval_requested.functionCallId，桥登记 pending 同键），未命中回落
+    /// request_id（桥登记的 UUID 键，旧客户端兼容）。http-api 侧解析（run.rs approve）。
     pub approval_id: String,
     pub approved: bool,
     pub note: Option<String>,

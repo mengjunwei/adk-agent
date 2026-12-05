@@ -327,9 +327,15 @@ fn run_not_active_receipt(message: &str) -> Response {
         .into_response()
 }
 
-/// 审批反向 REST：回填审批等待项（契约 A 唯一入口 AgentService::approve，内部委托
-/// Task 9 的 tools::ApprovalStore::decide——选此入口理由：approve 可同时触达 run 生命周期
-/// 簿记与等待表，且不必让 http-api 直依 approval 域的裁决细节）。
+/// 审批反向 REST：回填审批等待项（终审 F1 修复：双寻址直调 approval 域——
+/// 请求体 approvalId 字段名不变，语义改为 function_call_id 或 request_id 二选一：
+/// ① 优先按 function_call_id 走 `ApprovalStore::decide_by_call`（SSE
+/// approval_requested.functionCallId 与桥登记 pending 同键，前端审批卡的真实寻址键）；
+/// ② 未命中且为 UUID 形态再回落 `decide(request_id)`（桥登记键旧路径兼容）。
+/// 归属过滤同口径双寻址（can_touch_pending）。此前经 agent.approve 仅支持 request_id
+/// 寻址，而事件不携带该键 → 前端只能以 runId 回填 → 查无 pending 落 4101 假回执 →
+/// 桥 60s 超时 Deny（放行链路断）；等待表写回不依赖 agent 能力，与 ask-answer 同款
+/// 直调 approval 域挂点）。
 /// 归属过滤（Task 13 ledger ②）：等待项 tenant==principal.tenant 且
 /// owner==principal.user（或 admin）才可回填；其余（含等待项不存在）一律
 /// HTTP 200 + code 4101 幂等丢弃回执——不泄露等待项存在性（§4.1 竞态处理）。
@@ -339,20 +345,15 @@ pub async fn approve(
     Path(run_id): Path<Uuid>,
     axum::Json(body): axum::Json<wire::dto::ApprovalDecision>,
 ) -> Response {
-    let _ = run_id; // 路径 run_id 仅语义占位：回填键是 approval_id（= ApprovalRequest.request_id，全局唯一）
-    let Ok(request_id) = uuid::Uuid::parse_str(&body.approval_id) else {
-        return error_response(
-            util::AppError::Invalid("approvalId 非法".into()),
-            &new_trace_id(),
-        );
-    };
-    // 归属过滤（先于能力报错判定：无 agent 的节点同样无等待项，4101 幂等语义一致）
-    if !can_touch_pending(&state, &p, request_id).await {
-        return run_not_active_receipt("run 已结束，审批已幂等丢弃");
+    let _ = run_id; // 路径 run_id 仅语义占位：回填键是 body.approval_id（双寻址，见上）
+    let receipt = || run_not_active_receipt("run 已结束，审批已幂等丢弃");
+    // 归属过滤（先于其余判定：等待项不存在/跨租户/非属主一律 4101 同形，防枚举探测）
+    if !can_touch_pending(&state, &p, &body.approval_id).await {
+        return receipt();
     }
-    // 无 agent 能力即无活跃 run（幂等语义优先于能力报错）：同样落 4101 回执
-    let Some(agent) = available_agent(&state) else {
-        return run_not_active_receipt("run 已结束，审批已幂等丢弃");
+    let Some(gate) = state.approval.clone() else {
+        // 归属过滤命中蕴含审批域已装配；保底分支维持幂等语义不泄露
+        return receipt();
     };
     // wire ApprovalDecision{approval_id, approved, note} → tools::ApprovalDecision 映射
     let decision = if body.approved {
@@ -362,9 +363,25 @@ pub async fn approve(
             reason: body.note.clone().unwrap_or_else(|| "用户拒绝".into()),
         }
     };
-    match agent.approve(p.tenant_id, request_id, decision).await {
+    // 双寻址回填：① call_id 优先（事件与桥登记同键，命中即回执成功）；② 查无回落
+    // request_id（UUID 形态旧路径）；非 UUID 且 call_id 查无 = 寻址键已失效（run 已
+    // 结束/条目已清），同落 4101 幂等回执不泄露存在性
+    let call_hit =
+        tools::ApprovalStore::decide_by_call(gate.as_ref(), &body.approval_id, decision.clone())
+            .await;
+    let call_hit = match call_hit {
+        Ok(v) => v,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if call_hit {
+        return ok_json(serde_json::json!({}));
+    }
+    let Ok(request_id) = uuid::Uuid::parse_str(&body.approval_id) else {
+        return receipt();
+    };
+    match tools::ApprovalStore::decide(gate.as_ref(), request_id, decision).await {
         Ok(true) => ok_json(serde_json::json!({})),
-        Ok(false) => run_not_active_receipt("run 已结束，审批已幂等丢弃"),
+        Ok(false) => receipt(),
         Err(e) => error_response(e, &new_trace_id()),
     }
 }
@@ -384,7 +401,9 @@ pub async fn ask_answer(
             &new_trace_id(),
         );
     };
-    if !can_touch_pending(&state, &p, approval_id).await {
+    // ask 文本通道按 request_id 键控（decision 通道才走 call_id 双寻址）；
+    // can_touch_pending 对 UUID 形态先查 call_id（无键即查无）再回落 request_id
+    if !can_touch_pending(&state, &p, &body.approval_id).await {
         return run_not_active_receipt("run 已结束，回答已幂等丢弃");
     }
     let Some(gate) = state.approval.clone() else {
@@ -400,17 +419,32 @@ pub async fn ask_answer(
     }
 }
 
-/// 等待项归属判定（Task 13 ledger ②）：tenant==principal.tenant 且
-/// （owner==principal.user 或 admin）→ true。等待项不存在 / 跨租户 / 非属主
+/// 等待项归属判定（Task 13 ledger ②；终审 F1 扩展双寻址）：先按 function_call_id
+/// 查 pending 归属（SSE callId 寻址优先），未命中且为 UUID 形态再按 request_id 查
+/// （桥登记键回落路径）。命中任一且 tenant==principal.tenant 且
+/// （owner==principal.user 或 admin）→ true。键双双查无 / 跨租户 / 非属主
 /// / 非管理员一律 false（调用方落 4101 幂等回执，防枚举探测）。
-async fn can_touch_pending(state: &AppState, p: &authn::AuthPrincipal, request_id: Uuid) -> bool {
+async fn can_touch_pending(state: &AppState, p: &authn::AuthPrincipal, approval_id: &str) -> bool {
     let Some(gate) = state.approval.as_ref() else {
         return false;
     };
-    match tools::ApprovalStore::ownership(gate.as_ref(), request_id).await {
-        Ok(Some((tenant, owner, _session))) => {
+    let allowed = |triple: Option<(Uuid, Uuid, Uuid)>| match triple {
+        Some((tenant, owner, _session)) => {
             tenant == p.tenant_id && (owner == p.user_id || p.is_admin)
         }
-        _ => false,
+        None => false,
+    };
+    // ① call_id 寻址
+    if let Ok(Some(triple)) =
+        tools::ApprovalStore::ownership_by_call(gate.as_ref(), approval_id).await
+    {
+        return allowed(Some(triple));
     }
+    // ② request_id 回落（UUID 形态）
+    if let Ok(request_id) = Uuid::parse_str(approval_id)
+        && let Ok(triple) = tools::ApprovalStore::ownership(gate.as_ref(), request_id).await
+    {
+        return allowed(triple);
+    }
+    false
 }

@@ -43,9 +43,12 @@ pub enum SseEvent {
         is_error: bool,
         summary: String,
     },
-    /// shell 审批与确认合并（设计 §4.1）。
+    /// shell 审批与确认合并（设计 §4.1）。function_call_id 是审批寻址统一键：
+    /// 桥登记 pending / 决定轮询 / SSE 事件 / REST approve 回填四处同键（终审 F1
+    /// 修复——此前事件不带寻址键，前端只能以 runId 回填导致放行链路断裂）。
     ApprovalRequested {
         run_id: String,
+        function_call_id: String,
         tool: String,
         preview: String,
     },

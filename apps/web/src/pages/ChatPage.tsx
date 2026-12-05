@@ -27,14 +27,15 @@ function ChatInner(props: { sessionId: string }) {
   const run = useRunStream(client, props.sessionId);
 
   const onApprovalDecision = (allow: boolean) => {
-    if (!state.activeRunId) return;
-    const runId = state.activeRunId;
+    if (!state.pendingApproval) return;
+    // 审批寻址统一键（终审 F1）：approvalId 填 SSE functionCallId——与桥登记 pending
+    // 同键寻址（后端双寻址：call_id 优先，查无回落 request_id）
+    const callId = state.pendingApproval.callId;
     setApprovalBusy(true);
     void client
-      .httpFetch(`/api/runs/${runId}/approve`, {
-        // 对齐 wire::dto::ApprovalDecision{approvalId, approved}（camelCase）：SSE
-        // approval_requested 不携带审批 id（translate.rs ③），以挂起 runId 寻址
-        json: { approvalId: runId, approved: allow },
+      .httpFetch(`/api/runs/${state.pendingApproval.runId}/approve`, {
+        // 对齐 wire::dto::ApprovalDecision{approvalId, approved}（camelCase）
+        json: { approvalId: callId, approved: allow },
       })
       .catch(() => {
         // run 已结束竞态：服务端按幂等键丢弃并回执 200+4101（设计 §4.1，经 httpFetch

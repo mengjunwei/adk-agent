@@ -46,6 +46,17 @@ pub trait ApprovalStore: Send + Sync {
     ) -> AppResult<Vec<ApprovalRequest>>;
     async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>>;
     async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool>;
+    /// 按 `function_call_id` 回填决定（终审 F1：SSE approval_requested 携带的
+    /// functionCallId 寻址——前端审批卡的真实放行入口）。语义 = REST 写回决定、
+    /// 桥轮询 `take_decision` 取走（本方法只写不取，与 take_decision 的"取走"
+    /// 区分）；与 `decide(request_id)` 的分工：本方法按 by_call 索引寻址（事件与
+    /// 桥登记同键），decide 按 UUID 键寻址（旧路径回落）。查无/已决 → false，
+    /// 调用方落 4101 幂等回执。
+    async fn decide_by_call(
+        &self,
+        function_call_id: &str,
+        decision: ApprovalDecision,
+    ) -> AppResult<bool>;
     async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64>;
     /// run 结束/桥超时后清理 pending（防脏数据滞留）；返回是否确有清理项。
     async fn cancel_pending(&self, function_call_id: &str) -> AppResult<bool>;
@@ -53,6 +64,13 @@ pub trait ApprovalStore: Send + Sync {
     /// Some((tenant_id, owner_user_id, session_id))——跨租户/非属主一律按不存在
     /// 处理（4101），防枚举探测。
     async fn ownership(&self, request_id: Uuid) -> AppResult<Option<(Uuid, Uuid, Uuid)>>;
+    /// 归属查询的 call 键形态（终审 F1：approve 双寻址的归属过滤——先按
+    /// function_call_id 查 pending 归属，未命中再回落 `ownership(request_id)`；
+    /// 过滤口径与 ownership 一致：跨租户/非属主一律按不存在处理不泄露存在性）。
+    async fn ownership_by_call(
+        &self,
+        function_call_id: &str,
+    ) -> AppResult<Option<(Uuid, Uuid, Uuid)>>;
 }
 
 /// adk → 窄侧决定映射。
