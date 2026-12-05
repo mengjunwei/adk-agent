@@ -1,0 +1,2 @@
+# ts-rs 生成物复制目录（与 eslint ignores 一致）：格式由生成器决定，不参与 prettier 检查
+src/api/types
