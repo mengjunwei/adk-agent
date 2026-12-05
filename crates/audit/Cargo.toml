@@ -24,7 +24,6 @@ db-core.workspace = true
 db-entities.workspace = true
 transcript.workspace = true
 storage.workspace = true
-inventory.workspace = true        # AuditRecorderDef 注册（http-api collect_recorder 收集）
 chrono.workspace = true           # AuditEntry.timestamp 采集打点 / TTL cutoff 计算
 uuid.workspace = true
 sea-orm.workspace = true

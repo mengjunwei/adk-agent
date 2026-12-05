@@ -248,10 +248,41 @@ impl AuditRecorder for AuditRecorderImpl {
     }
 }
 
-// inventory 注册：http-api 审计 tower layer 的实现方（audit crate 未链接进最终
-// 二进制时 collect_recorder 无注册者 → NoopRecorder 自动 no-op，设计 §1.3）。
-inventory::submit! {
-    http_api::audit::AuditRecorderDef {
-        make: |state| Some(std::sync::Arc::new(AuditRecorderImpl::new(state.db.clone()))),
+/// 审计检索协议实现（Task 13 ledger ⑤）：server-core 装配以本实现直填
+/// `Inner.audit_query`（trait 归 http-api；inventory 注册链已移除——装配直填即直接
+/// 链接，天然免疫 gc-sections 丢弃）。
+impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
+    fn query(
+        &self,
+        tenant_id: Uuid,
+        filter: http_api::audit::AuditQueryFilter,
+    ) -> BoxFuture<'static, util::AppResult<Vec<http_api::audit::AuditLogRow>>> {
+        let this = AuditRecorderImpl {
+            db: self.db.clone(),
+            redactor: util_redact::Redactor::new(),
+            storage: None,
+        };
+        Box::pin(async move {
+            let q = AuditQuery {
+                user_id: filter.user_id,
+                operation: filter.operation,
+                before: filter.before,
+                limit: filter.limit,
+            };
+            let rows = this.query(tenant_id, q).await?;
+            Ok(rows
+                .into_iter()
+                .map(|d| http_api::audit::AuditLogRow {
+                    id: d.id,
+                    created_at: d.created_at,
+                    user_id: d.user_id,
+                    operation: d.operation,
+                    resource_type: d.resource_type,
+                    resource_id: d.resource_id,
+                    detail: d.detail,
+                    ip: d.ip,
+                })
+                .collect())
+        })
     }
 }

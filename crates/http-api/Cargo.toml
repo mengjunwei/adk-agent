@@ -14,8 +14,8 @@ workspace = true
 default = ["mcp", "attachments"]
 mcp = ["dep:mcp-admin"]
 attachments = []
-# 挂点 feature：audit_query 接 dep:audit-crate 于 Task 13 装配（本任务仅挂中间件，走 trait 面）
-audit = []
+# 审计协议面（trait）恒在本 crate；audit crate 实现由 server-core 装配直填
+# Inner.audit/audit_query（Task 13 ledger ⑤：inventory 注册链为死路，已移除）
 # OIDC 接口预留：联动 authn/oidc（OidcProvider trait 所在模块本身被门控）
 oidc = ["authn/oidc"]
 # 测试支撑（minimal_state 夹具）；db-migration/kv-memory 仅夹具需要，optional 挂载
@@ -51,7 +51,6 @@ tokio-stream.workspace = true     # ReceiverStream（bus 订阅 → SSE 帧流�
 tracing.workspace = true          # run 后台任务失败告警（Task 11）
 artifact.workspace = true
 mcp-admin = { workspace = true, optional = true }
-# audit-crate = { workspace = true, package = "audit", optional = true } # Task 13 接入（audit_query 挂点）
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
@@ -64,7 +63,6 @@ axum.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 sha2.workspace = true
-inventory.workspace = true
 reqwest.workspace = true           # provider probe（管理面本地探测 /models，Task 12）
 
 [dev-dependencies]

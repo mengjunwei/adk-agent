@@ -184,6 +184,8 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 /// 统一回退：404 + 标准错误信封（防探测统一文案，§1.3 API 路由行）。
-async fn fallback_not_found() -> axum::response::Response {
+/// 门控端点（如服务器模式的 pairing，Task 13 ledger ③）复用本形态，文案与
+/// fallback 完全一致，不泄露端点存在性。
+pub(crate) async fn fallback_not_found() -> axum::response::Response {
     crate::error_map::error_response(util::AppError::NotFound, &crate::error_map::new_trace_id())
 }

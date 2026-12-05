@@ -1,0 +1,75 @@
+[package]
+name = "server-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["mcp", "attachments", "audit", "approval", "sandbox"]
+# agent/auth 恒开（设计 §1.3：对话核心与认证基座不可关）——无开关即恒编译
+# feature 与 http-api 的同款能力域联动：Inner 字段存在性由 http-api feature 决定，
+# server-core 装配必须保持一致（否则 Inner 构造缺字段/多字段）
+mcp = ["dep:mcp-admin", "http-api/mcp"]
+attachments = ["dep:artifact", "http-api/attachments"]
+audit = ["dep:audit"]
+oidc = ["authn/oidc", "http-api/oidc"]
+# 集群 kv 装配依赖 kv-redis（计划 2 未产出——kv 装配分支报明确错误，登记 deviations；
+# chitchat/consensus 生命周期模块由第 6 份计划在本 crate 追加）
+cluster = []
+# approval 依赖为非可选（等待表被 http-api approve/ask-answer 端点恒依赖，设计 §1.3
+# 审批域不可裁出编译面）；feature 仅控能力清单标记
+approval = []
+# 平台后端由 sandbox crate 的 cfg(target_os) 薄路由选择（target-specific 依赖），此处转发开关
+sandbox = ["dep:sandbox"]
+sandbox-linux = ["sandbox"]
+sandbox-windows = ["sandbox"]
+sandbox-macos = ["sandbox"]
+
+[dependencies]
+util.workspace = true
+util-crypto.workspace = true
+config.workspace = true
+telemetry.workspace = true
+db-core.workspace = true
+db-migration.workspace = true
+db-entities.workspace = true
+transcript.workspace = true
+storage.workspace = true
+lease.workspace = true              # StoreSessionLease 底层（契约 D）
+kv-core.workspace = true
+kv-memory.workspace = true          # solo kv 后端（Cache/PubSub 双实现聚合 shim）
+bus.workspace = true
+wire.workspace = true
+authn.workspace = true
+authz.workspace = true
+session.workspace = true
+session-store.workspace = true      # 契约 G（DbSessionService——AgentDeps.sessions）
+tools.workspace = true              # ToolRegistry/OutputGovernor/ApprovalStore（契约 C/F）
+builtin-tools.workspace = true      # build_registry（内置工具装配，ledger ⑨）
+attachments.workspace = true        # AttachmentNormalizer（AgentDeps）
+mcp.workspace = true                # L2 mcp 装配（build_toolset/build_all，契约 F）
+adk-core.workspace = true           # Arc<dyn Toolset> 具名
+util-redact.workspace = true        # OutputGovernor::new(max_chars, Redactor)
+async-trait.workspace = true        # 本地 Toolset 聚合器 trait impl
+agent.workspace = true              # 契约 A/B（AgentService/AgentDeps/StoreSessionLease）
+llm.workspace = true                # 契约 E（DbModelSource/ModelResolver/ProviderFactory）
+http-api.workspace = true
+approval.workspace = true           # 审批门（等待表 + 裁决接线，ledger ①②⑦；非可选见 features 注）
+sandbox = { workspace = true, optional = true }  # SandboxShellExecutor + gate 桥（ledger ⑥）
+artifact = { workspace = true, optional = true }
+audit = { workspace = true, optional = true }  # Inner.audit 直填（ledger ⑤；crate 名即 audit）
+mcp-admin = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sea-orm.workspace = true            # tenants::Entity::find（缺省租户解析）
+uuid.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+axum.workspace = true
+futures.workspace = true
+tracing.workspace = true

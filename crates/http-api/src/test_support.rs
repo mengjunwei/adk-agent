@@ -122,23 +122,22 @@ pub async fn minimal_state() -> (AppState, Uuid) {
             mk_storage(),
             db_for_approval.clone(),
         ))),
-        #[cfg(feature = "audit")]
+        // 审计挂点（Task 13 定稿）：minimal_state 不装配 audit crate 实现（无审计依赖），
+        // record 走中间件 None 短路、检索 404 兜底（§1.3 连带行为矩阵）；audit 装配在
+        // server-core 直填（ledger ⑤）。
         audit_query: None,
         audit: None,
         // OIDC 挂点（feature "oidc"）：测试固定未配置（None）
         #[cfg(feature = "oidc")]
         oidc: None,
-        #[cfg(feature = "test-support")]
-        test_storage: mk_storage(),
+        test_storage: Some(mk_storage()),
         capabilities: vec!["agent".into(), "auth".into()],
         static_dir: None,
         embedded: false,
         allowed_origins: Vec::new(),
         runs: crate::routes::RunRegistry::default(),
     };
-    // audit feature 关闭（audit crate 接 audit_query 挂点归 Task 13）时无注册者 →
-    // NoopRecorder；落地后此处应改走 collect_recorder（含 audit_query 填充），
-    // 保持挂点语义不变。
+    // 审计记录挂 no-op（测试不落审计行；真实实现由 server-core 装配直填，ledger ⑤）
     inner.audit = Some(Arc::new(crate::audit::NoopRecorder));
     (AppState::from_inner(inner), tenant)
 }

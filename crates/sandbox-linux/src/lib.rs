@@ -36,39 +36,40 @@ impl LinuxSandbox {
         }
     }
 
-    /// landlock 需内核 >=5.13，V1 视为恒可用由内核拒绝时降级。
+    /// bwrap 在场恒可用；缺席时 landlock 兜底分支已改 fail-closed（V1 执行层未接线
+    /// 进程内 landlock 域，声称 sandboxed=true 会是 fail-open——ledger ⑥），后端不可用。
     pub fn available(&self) -> bool {
-        self.bwrap_path.is_some() || cfg!(target_os = "linux")
+        self.bwrap_path.is_some()
     }
 
     pub fn wrap(&self, cmd: &str, args: &[String]) -> AppResult<PlatformWrap> {
-        if let Some(bwrap) = &self.bwrap_path {
-            let mut wrap_args = vec![
-                "--ro-bind".to_string(),
-                "/".to_string(),
-                "--proc".to_string(),
-                "/proc".to_string(),
-                "--dev".to_string(),
-                "/dev".to_string(),
-                "--unshare-net".to_string(),
-                "--die-with-parent".to_string(),
-                "--".to_string(),
-            ];
-            wrap_args.push(cmd.to_string());
-            wrap_args.extend(args.iter().cloned());
-            Ok(PlatformWrap {
-                program: bwrap.display().to_string(),
-                args: wrap_args,
-                sandboxed: true,
-            })
-        } else {
-            // landlock 模式：参数不包裹，进程内文件访问域由执行层经 landlock crate 启用
-            Ok(PlatformWrap {
-                program: cmd.to_string(),
-                args: args.to_vec(),
-                sandboxed: true,
-            })
-        }
+        let Some(bwrap) = &self.bwrap_path else {
+            // landlock 域启用失败 fail-closed（ledger ⑥）：无 bwrap 时进程内 landlock
+            // 域未接线（执行层无 landlock crate 依赖），放行=无隔离直执。拒绝包裹而非
+            // 降级 sandboxed=false（与白名单直放同时放开）——白名单直判依赖
+            // sandboxed=true，双保险不同时开。
+            return Err(util::AppError::Sandbox(
+                "沙箱后端不可用：bwrap 缺席且 landlock 域未接线（fail-closed，不降级直执）".into(),
+            ));
+        };
+        let mut wrap_args = vec![
+            "--ro-bind".to_string(),
+            "/".to_string(),
+            "--proc".to_string(),
+            "/proc".to_string(),
+            "--dev".to_string(),
+            "/dev".to_string(),
+            "--unshare-net".to_string(),
+            "--die-with-parent".to_string(),
+            "--".to_string(),
+        ];
+        wrap_args.push(cmd.to_string());
+        wrap_args.extend(args.iter().cloned());
+        Ok(PlatformWrap {
+            program: bwrap.display().to_string(),
+            args: wrap_args,
+            sandboxed: true,
+        })
     }
 }
 
@@ -97,17 +98,19 @@ mod tests {
     }
 
     #[test]
-    fn landlock_fallback_preserves_command_verbatim() {
-        // 无 bwrap 的环境（含 Windows/macOS 交叉构建）：landlock 分支参数不包裹，
-        // 目标命令与参数原样保留且标记已沙箱（进程内域由执行层启用）
+    fn landlock_fallback_is_fail_closed() {
+        // 无 bwrap 环境（含交叉构建）：landlock 兜底改 fail-closed（ledger ⑥）——
+        // wrap 报 Sandbox 错误而非声称 sandboxed=true 的未隔离执行
         let s = LinuxSandbox::new();
         if s.bwrap_path.is_none() {
-            let Ok(w) = LinuxSandbox::wrap(&s, "ls", &["-la".to_string()]) else {
-                panic!("landlock 分支 wrap 必须成功");
-            };
-            assert_eq!(w.program, "ls");
-            assert_eq!(w.args, vec!["-la".to_string()]);
-            assert!(w.sandboxed);
+            assert!(
+                LinuxSandbox::wrap(&s, "ls", &["-la".to_string()]).is_err(),
+                "landlock 域未接线时必须 fail-closed（不降级直执）"
+            );
+            assert!(
+                !s.available(),
+                "无 bwrap 时后端不可用（执行层拒绝启动进程）"
+            );
         }
     }
 

@@ -149,6 +149,19 @@ impl tools::ApprovalStore for MockApprovalStore {
             .count() as u64)
     }
 
+    async fn ownership(
+        &self,
+        request_id: uuid::Uuid,
+    ) -> util::AppResult<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> {
+        Ok(self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|r| r.request_id == request_id)
+            .map(|r| (r.tenant_id, r.owner_user_id, r.session_id)))
+    }
+
     async fn cancel_pending(&self, function_call_id: &str) -> util::AppResult<bool> {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         let before = pending.len();
@@ -475,6 +488,7 @@ async fn approval_bridge_polls_store_and_resolves_decision() {
         store.clone(),
         tools::ApprovalCtx {
             tenant_id,
+            owner_user_id: uuid::Uuid::now_v7(),
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-x".into(),
         },
@@ -524,6 +538,7 @@ async fn approval_bridge_times_out_to_deny_and_cleans_pending() {
         store.clone(),
         tools::ApprovalCtx {
             tenant_id,
+            owner_user_id: uuid::Uuid::now_v7(),
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-y".into(),
         },
@@ -562,6 +577,7 @@ async fn service_approve_forwards_to_store() {
         .record_pending(tools::ApprovalRequest {
             request_id,
             tenant_id: uuid::Uuid::now_v7(),
+            owner_user_id: uuid::Uuid::now_v7(),
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-z".into(),
             function_call_id: "call-1".into(),
@@ -1086,6 +1102,7 @@ async fn emit_failure_at_finalization_still_clears_pending() {
         .record_pending(tools::ApprovalRequest {
             request_id: uuid::Uuid::now_v7(),
             tenant_id: tenant,
+            owner_user_id: uuid::Uuid::now_v7(),
             session_id: session,
             run_id: "run-drop".into(),
             function_call_id: "call-ghost".into(),

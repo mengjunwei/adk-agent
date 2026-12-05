@@ -198,6 +198,18 @@ pub(crate) async fn ensure_access(
     p: &authn::AuthPrincipal,
     session_id: Uuid,
 ) -> util::AppResult<()> {
+    ensure_access_owner(state, p, session_id).await.map(|_| ())
+}
+
+/// 归属校验 + 会话属主读取（Task 13 ledger ④）：run/steer/cancel 的 owner_user_id
+/// 统一取 `m.owner_user_id`（会话属主）而非操作者 principal——adk 身份
+/// （app/user/session 寻址）在协作者/管理员代操作时保持与会话属主自跑一致，
+/// 租约/审批/历史寻址不随操作者漂移。归属判定与 ensure_access 同口径。
+pub(crate) async fn ensure_access_owner(
+    state: &AppState,
+    p: &authn::AuthPrincipal,
+    session_id: Uuid,
+) -> util::AppResult<Uuid> {
     let m = db_entities::sessions::Entity::find_by_id(session_id)
         .filter(db_entities::sessions::Column::TenantId.eq(p.tenant_id))
         .one(state.db.conn())
@@ -208,7 +220,7 @@ pub(crate) async fn ensure_access(
         .await
         .unwrap_or(false)
     {
-        Ok(())
+        Ok(m.owner_user_id)
     } else {
         Err(util::AppError::Forbidden)
     }

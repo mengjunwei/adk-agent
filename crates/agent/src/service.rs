@@ -311,6 +311,9 @@ impl AgentService {
                 store.clone(),
                 ApprovalCtx {
                     tenant_id,
+                    // 等待项属主=会话属主（Task 13：端点归属过滤事实源——owner==user
+                    // 或 admin 才可回填；http-api approve/ask-answer 经 ownership 查询判定）
+                    owner_user_id,
                     session_id,
                     run_id: input.run_id.clone(),
                 },

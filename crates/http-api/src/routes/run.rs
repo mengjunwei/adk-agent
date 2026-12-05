@@ -87,7 +87,7 @@ use crate::error_map::{error_response, new_trace_id};
 use crate::state::AppState;
 use crate::state::Auth;
 
-use super::sessions::ensure_access;
+use super::sessions::ensure_access_owner;
 
 /// run SSE：归属校验 → bus 订阅 → 原子登记单活跃 → 契约 A run 后台执行 → 帧流下发。
 pub async fn run(
@@ -96,9 +96,12 @@ pub async fn run(
     Path(id): Path<Uuid>,
     axum::Json(body): axum::Json<wire::dto::RunRequest>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
-    }
+    // ledger ④：owner_user_id 统一取会话属主 m.owner_user_id（协作者/管理员代操作
+    // 时 adk 身份寻址保持与属主自跑一致）
+    let owner_user_id = match ensure_access_owner(&state, &p, id).await {
+        Ok(o) => o,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
     let Some(agent) = available_agent(&state) else {
         return error_response(
             util::AppError::Invalid("本节点未装配 agent 能力".into()),
@@ -145,7 +148,7 @@ pub async fn run(
     let spawn_state = state.clone();
     tokio::spawn(async move {
         if let Err(e) = run_agent
-            .run(p.tenant_id, p.user_id, id, input, &mut sink)
+            .run(p.tenant_id, owner_user_id, id, input, &mut sink)
             .await
         {
             tracing::warn!(error = %e, "run 执行失败");
@@ -260,16 +263,20 @@ pub async fn steer(
     Path(id): Path<Uuid>,
     axum::Json(body): axum::Json<wire::dto::SteerRequest>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
-    }
+    let owner_user_id = match ensure_access_owner(&state, &p, id).await {
+        Ok(o) => o,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
     let Some(agent) = available_agent(&state) else {
         // 无 agent 能力即无活跃 run（幂等语义优先于能力报错，与 approve 同款）
         return run_not_active_receipt("会话无活跃 run");
     };
     // 契约 A：steer(tenant_id, owner_user_id, session_id, text) -> AppResult<String>
     //（返回 steer_id）；wire::dto::SteerRequest 载荷字段为 content
-    match agent.steer(p.tenant_id, p.user_id, id, body.content).await {
+    match agent
+        .steer(p.tenant_id, owner_user_id, id, body.content)
+        .await
+    {
         Ok(steer_id) => ok_json(serde_json::json!({ "steerId": steer_id })),
         Err(e) => run_not_active_or_error(e),
     }
@@ -280,14 +287,15 @@ pub async fn cancel(
     Auth(p): Auth,
     Path(id): Path<Uuid>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
-    }
+    let owner_user_id = match ensure_access_owner(&state, &p, id).await {
+        Ok(o) => o,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
     let Some(agent) = available_agent(&state) else {
         return run_not_active_receipt("会话无活跃 run");
     };
     // 契约 A：cancel 返回 bool（false = 无活跃 run）
-    match agent.cancel(p.tenant_id, p.user_id, id).await {
+    match agent.cancel(p.tenant_id, owner_user_id, id).await {
         Ok(fired) => ok_json(serde_json::json!({ "canceled": fired })),
         Err(e) => run_not_active_or_error(e),
     }
@@ -322,7 +330,9 @@ fn run_not_active_receipt(message: &str) -> Response {
 /// 审批反向 REST：回填审批等待项（契约 A 唯一入口 AgentService::approve，内部委托
 /// Task 9 的 tools::ApprovalStore::decide——选此入口理由：approve 可同时触达 run 生命周期
 /// 簿记与等待表，且不必让 http-api 直依 approval 域的裁决细节）。
-/// 等待项已消失（run 已结束）→ HTTP 200 + code 4101 幂等丢弃回执（§4.1 竞态处理）。
+/// 归属过滤（Task 13 ledger ②）：等待项 tenant==principal.tenant 且
+/// owner==principal.user（或 admin）才可回填；其余（含等待项不存在）一律
+/// HTTP 200 + code 4101 幂等丢弃回执——不泄露等待项存在性（§4.1 竞态处理）。
 pub async fn approve(
     State(state): State<AppState>,
     Auth(p): Auth,
@@ -336,6 +346,10 @@ pub async fn approve(
             &new_trace_id(),
         );
     };
+    // 归属过滤（先于能力报错判定：无 agent 的节点同样无等待项，4101 幂等语义一致）
+    if !can_touch_pending(&state, &p, request_id).await {
+        return run_not_active_receipt("run 已结束，审批已幂等丢弃");
+    }
     // 无 agent 能力即无活跃 run（幂等语义优先于能力报错）：同样落 4101 回执
     let Some(agent) = available_agent(&state) else {
         return run_not_active_receipt("run 已结束，审批已幂等丢弃");
@@ -357,18 +371,22 @@ pub async fn approve(
 
 /// ask 回填：文本答案走 approval 等待表的 answer 通道（契约 A/C 均无 ask 文本入口，
 /// 直调 approval 域的 submit_ask_answer——不走 Decision 通道）。
+/// 归属过滤（Task 13 ledger ②）：与 approve 同口径——等待项须属本租户且属主
+/// 本人（或 admin），否则 4101 幂等回执不泄露存在性。
 pub async fn ask_answer(
     State(state): State<AppState>,
     Auth(p): Auth,
     axum::Json(body): axum::Json<wire::dto::AskAnswerRequest>,
 ) -> Response {
-    let _ = p; // 等待项全局唯一（request_id），V1 不做会话归属过滤（Task 13 装配层收敛）
     let Ok(approval_id) = uuid::Uuid::parse_str(&body.approval_id) else {
         return error_response(
             util::AppError::Invalid("approvalId 非法".into()),
             &new_trace_id(),
         );
     };
+    if !can_touch_pending(&state, &p, approval_id).await {
+        return run_not_active_receipt("run 已结束，回答已幂等丢弃");
+    }
     let Some(gate) = state.approval.clone() else {
         return error_response(
             util::AppError::Invalid("本节点未装配审批域".into()),
@@ -379,5 +397,20 @@ pub async fn ask_answer(
         Ok(true) => ok_json(serde_json::json!({})),
         Ok(false) => run_not_active_receipt("run 已结束，回答已幂等丢弃"),
         Err(e) => error_response(e, &new_trace_id()),
+    }
+}
+
+/// 等待项归属判定（Task 13 ledger ②）：tenant==principal.tenant 且
+/// （owner==principal.user 或 admin）→ true。等待项不存在 / 跨租户 / 非属主
+/// / 非管理员一律 false（调用方落 4101 幂等回执，防枚举探测）。
+async fn can_touch_pending(state: &AppState, p: &authn::AuthPrincipal, request_id: Uuid) -> bool {
+    let Some(gate) = state.approval.as_ref() else {
+        return false;
+    };
+    match tools::ApprovalStore::ownership(gate.as_ref(), request_id).await {
+        Ok(Some((tenant, owner, _session))) => {
+            tenant == p.tenant_id && (owner == p.user_id || p.is_admin)
+        }
+        _ => false,
     }
 }

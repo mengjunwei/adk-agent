@@ -76,9 +76,29 @@ async fn login_token(app: &axum::Router) -> String {
 
 #[tokio::test]
 async fn pairing_code_then_login_over_http() {
-    let (app, _) = app().await;
+    // 配对端点仅桌面内嵌模式放行（Task 13 ledger ③ 服务器模式门控）——夹具切
+    // embedded；内嵌模式 origin_guard 要求 host 环回，请求统一带环回 host 头
+    let (mut st, _) = http_api::test_support::minimal_state().await;
+    st.set_embedded(true);
+    let app = http_api::build_router(st.clone());
+    let embedded_req = |method: Method, url: &str, body: Option<String>| {
+        let is_body = body.is_some();
+        let mut b = Request::builder()
+            .method(method)
+            .uri(url)
+            .header("host", "127.0.0.1");
+        if is_body {
+            b = b.header("content-type", "application/json");
+        }
+        b.body(body.map(Body::from).unwrap_or_else(Body::empty))
+            .unwrap_or_else(|e| panic!("构造请求失败: {e}"))
+    };
     // GET 取码（无鉴权）
-    let resp = send(&app, empty_req(Method::GET, "/api/auth/pairing/code", None)).await;
+    let resp = send(
+        &app,
+        embedded_req(Method::GET, "/api/auth/pairing/code", None),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp, 65536).await;
     let code = json["data"]["code"]
@@ -95,11 +115,10 @@ async fn pairing_code_then_login_over_http() {
     let login_body = format!(r#"{{"code":"{code}"}}"#);
     let resp = send(
         &app,
-        json_req(
+        embedded_req(
             Method::POST,
             "/api/auth/pairing/login",
-            None,
-            login_body.clone(),
+            Some(login_body.clone()),
         ),
     )
     .await;
@@ -115,13 +134,42 @@ async fn pairing_code_then_login_over_http() {
     // 一次性：同码二次登录失败
     let resp = send(
         &app,
-        json_req(Method::POST, "/api/auth/pairing/login", None, login_body),
+        embedded_req(Method::POST, "/api/auth/pairing/login", Some(login_body)),
     )
     .await;
     assert_eq!(
         resp.status(),
         StatusCode::UNAUTHORIZED,
         "一次性配对码二次使用拒绝"
+    );
+}
+
+#[tokio::test]
+async fn pairing_endpoints_gated_in_server_mode() {
+    // Task 13 ledger ③：服务器模式（embedded=false，夹具默认）配对端点必须门控——
+    // 取码无鉴权 + pairing_login 自动建号在 B/S 部署是越权面，落与统一回退一致的
+    // 404（不泄露端点存在性）
+    let (app, _) = app().await;
+    let resp = send(&app, empty_req(Method::GET, "/api/auth/pairing/code", None)).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "服务器模式取码必须 404 门控"
+    );
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/pairing/login",
+            None,
+            r#"{"code":"123456"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "服务器模式配对登录必须 404 门控"
     );
 }
 
@@ -328,7 +376,9 @@ async fn run_sse_end_to_end_with_mock_llm() {
     let (mut st, _) = http_api::test_support::minimal_state().await;
     st.inject_mock_agent(http_api::test_support::mock_agent_echo(
         st.db.clone(),
-        st.test_storage.clone(),
+        st.test_storage
+            .clone()
+            .unwrap_or_else(|| panic!("夹具必须持有测试存储")),
         st.approval.clone(), // Option：None 时 mock 以无审批模式构造
     ));
     let app = http_api::build_router(st);
@@ -430,6 +480,142 @@ async fn approval_idempotent_drop_receipt() {
     assert_eq!(resp.status(), StatusCode::OK, "回填丢弃也返回 200 信封");
     let json = body_json(resp, 65536).await;
     assert_eq!(json["code"], 4101, "RUN_NOT_ACTIVE 幂等丢弃回执");
+}
+
+/// 归属过滤（Task 13 ledger ②）：等待项须 tenant==principal.tenant 且
+/// owner==principal.user（或 admin）；其余一律 200 + 4101（不泄露存在性）。
+#[tokio::test]
+async fn approve_and_ask_answer_ownership_filter() {
+    let (mut st, tenant) = http_api::test_support::minimal_state().await;
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(st.db.clone(), tenant));
+    st.inject_approval(gate.clone());
+    st.inject_mock_agent(http_api::test_support::mock_agent_echo(
+        st.db.clone(),
+        st.test_storage
+            .clone()
+            .unwrap_or_else(|| panic!("夹具必须持有测试存储")),
+        Some(gate.clone()),
+    ));
+    let app = http_api::build_router(st.clone());
+    let token = login_token(&app).await;
+
+    let pending = |owner: uuid::Uuid, tenant_id: uuid::Uuid| tools::ApprovalRequest {
+        request_id: uuid::Uuid::now_v7(),
+        tenant_id,
+        owner_user_id: owner,
+        session_id: uuid::Uuid::now_v7(),
+        run_id: "run-own".into(),
+        function_call_id: format!("call-{}", uuid::Uuid::now_v7().simple()),
+        tool: "shell".into(),
+        preview: "{}".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let post_approve = |approval_id: uuid::Uuid| {
+        json_req(
+            Method::POST,
+            &format!("/api/runs/{}/approve", uuid::Uuid::now_v7()),
+            Some(&token),
+            format!(r#"{{"approvalId":"{approval_id}","approved":true}}"#),
+        )
+    };
+    let post_answer = |approval_id: uuid::Uuid| {
+        json_req(
+            Method::POST,
+            "/api/ask-answer",
+            Some(&token),
+            format!(r#"{{"approvalId":"{approval_id}","answer":"文本"}}"#),
+        )
+    };
+    let code_of = |resp: axum::response::Response| async move {
+        let json = body_json(resp, 65536).await;
+        json["code"].as_i64().unwrap_or(0)
+    };
+
+    // ① 夹具 tester 为管理员：本租户他人（owner≠tester）的等待项放行（admin 例外）
+    let other = uuid::Uuid::now_v7();
+    let own = pending(other, tenant);
+    let rid = own.request_id;
+    tools::ApprovalStore::record_pending(gate.as_ref(), own)
+        .await
+        .unwrap_or_else(|e| panic!("登记 pending 失败: {e}"));
+    assert_eq!(
+        code_of(send(&app, post_approve(rid)).await).await,
+        0,
+        "admin 回填本租户他人等待项放行（code=0 成功信封）"
+    );
+    // ask 回填同口径（admin 对他人等待项放行）：挂 wait_answer 等待通道后回填闭环
+    let gate_for_wait = gate.clone();
+    let waiter = tokio::spawn(async move {
+        gate_for_wait
+            .wait_answer(rid)
+            .await
+            .unwrap_or_else(|e| panic!("wait_answer 失败: {e}"))
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // 等通道挂上
+    assert_eq!(
+        code_of(send(&app, post_answer(rid)).await).await,
+        0,
+        "admin ask 回填他人等待项放行"
+    );
+    assert_eq!(
+        waiter.await.ok().as_deref(),
+        Some("文本"),
+        "ask 文本经等待通道送达"
+    );
+
+    // ② 跨租户等待项：一律 4101 不泄露存在性（owner 即使是本人）
+    let tenant_b = uuid::Uuid::now_v7();
+    let cross = pending(uuid::Uuid::now_v7(), tenant_b);
+    let cross_rid = cross.request_id;
+    tools::ApprovalStore::record_pending(gate.as_ref(), cross)
+        .await
+        .unwrap_or_else(|e| panic!("登记跨租户 pending 失败: {e}"));
+    assert_eq!(
+        code_of(send(&app, post_approve(cross_rid)).await).await,
+        4101,
+        "跨租户等待项 4101 幂等回执"
+    );
+    assert_eq!(
+        code_of(send(&app, post_answer(cross_rid)).await).await,
+        4101,
+        "跨租户 ask 等待项 4101 幂等回执"
+    );
+
+    // ③ 非属主非管理员：4101（把 tester 降级为普通用户后回填他人等待项）
+    st.downgrade_to_normal_user().await;
+    let stranger = pending(other, tenant);
+    let stranger_rid = stranger.request_id;
+    tools::ApprovalStore::record_pending(gate.as_ref(), stranger)
+        .await
+        .unwrap_or_else(|e| panic!("登记他人 pending 失败: {e}"));
+    assert_eq!(
+        code_of(send(&app, post_approve(stranger_rid)).await).await,
+        4101,
+        "非属主非管理员回填他人等待项 4101"
+    );
+    assert_eq!(
+        code_of(send(&app, post_answer(stranger_rid)).await).await,
+        4101,
+        "非属主非管理员 ask 回填 4101"
+    );
+
+    // ④ 属主本人（owner==principal.user）：放行——principal 取 me 端点返回的
+    // tester userId（verify_access 重读 DB，降级后 is_admin=false，纯 owner 命中路径）
+    let resp = send(&app, empty_req(Method::GET, "/api/auth/me", Some(&token))).await;
+    let json = body_json(resp, 65536).await;
+    let me = uuid::Uuid::parse_str(json["data"]["userId"].as_str().unwrap_or_default())
+        .ok()
+        .unwrap_or_else(|| panic!("me 端点必须返回合法 userId"));
+    let mine = pending(me, tenant);
+    let mine_rid = mine.request_id;
+    tools::ApprovalStore::record_pending(gate.as_ref(), mine)
+        .await
+        .unwrap_or_else(|e| panic!("登记本人 pending 失败: {e}"));
+    assert_eq!(
+        code_of(send(&app, post_approve(mine_rid)).await).await,
+        0,
+        "owner==user 路径放行"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -545,28 +731,23 @@ async fn audit_middleware_records_writes() {
         Some(&token),
         r#"{"title":"a"}"#.into(),
     );
-    let _ = send(&app, create).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // 审计异步落库
-    // audit_query 挂点接 audit-crate 归 Task 13（audit feature 未挂 dep 前本断言空转，
-    // 编译门控保证两侧同步启用）
-    #[cfg(feature = "audit")]
-    if let Some(q) = st.audit_query.as_ref() {
-        let rows = q
-            .query(
-                tenant,
-                audit::AuditQuery {
-                    user_id: None,
-                    operation: Some("sessions.create".into()),
-                    before: None,
-                    limit: 10,
-                },
-            )
-            .await
-            .ok()
-            .unwrap_or_default();
-        assert!(!rows.is_empty(), "审计中间件必须记录写操作");
-    }
-    let _ = tenant; // audit feature 关闭时 tenant 仅作占位（避免未用告警）
+    let resp = send(&app, create).await;
+    // 中间件链路：写请求经审计中间件（记录器缺席时 Noop 不落行），响应链路不受影响
+    assert_eq!(resp.status(), StatusCode::OK, "审计中间件不得阻塞响应");
+    // 真实落库与检索断言在 audit 域（record_redacts_detail_and_persists）与
+    // server-core 装配（Inner.audit_query 直填，ledger ⑤）覆盖——minimal_state
+    // 不装配 audit 实现，检索挂点 None 时端点落 404 兜底（§1.3 连带行为矩阵）。
+    let resp = send(
+        &app,
+        empty_req(Method::GET, "/api/audit-logs", Some(&token)),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "未装配审计检索时 404 兜底"
+    );
+    let _ = tenant;
 }
 
 // ---------------------------------------------------------------------------
@@ -721,7 +902,11 @@ async fn cross_owner_file_proxy_read_denied() {
     // 回归：属主自己读放行
     let resp = send(
         &app,
-        empty_req(Method::GET, &format!("/api/files/{fid}"), Some(&alice_token)),
+        empty_req(
+            Method::GET,
+            &format!("/api/files/{fid}"),
+            Some(&alice_token),
+        ),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "属主读自己的文件放行");
@@ -770,7 +955,9 @@ async fn concurrent_second_run_conflicts_409() {
     let (mut st, _) = http_api::test_support::minimal_state().await;
     st.inject_mock_agent(http_api::test_support::mock_agent_echo(
         st.db.clone(),
-        st.test_storage.clone(),
+        st.test_storage
+            .clone()
+            .unwrap_or_else(|| panic!("夹具必须持有测试存储")),
         st.approval.clone(),
     ));
     let app = http_api::build_router(st.clone());
@@ -840,7 +1027,11 @@ async fn upload_over_20mb_rejected_413() {
         "21MB 超限必须 413"
     );
     let json = body_json(resp, 65536).await;
-    assert_eq!(json["code"], util::ErrorCode::ARTIFACT_TOO_LARGE, "4501 分段");
+    assert_eq!(
+        json["code"],
+        util::ErrorCode::ARTIFACT_TOO_LARGE,
+        "4501 分段"
+    );
     assert!(
         !json["traceId"].as_str().unwrap_or_default().is_empty(),
         "trace_id 必须填充（信封 camelCase）"

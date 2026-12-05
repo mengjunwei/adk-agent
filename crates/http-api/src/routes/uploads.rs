@@ -22,7 +22,9 @@ pub async fn upload(State(state): State<AppState>, Auth(p): Auth, mut mp: Multip
         let data = match field.bytes().await {
             Ok(b) => b.to_vec(),
             Err(e) => {
-                return upload_error_response(util::AppError::Invalid(format!("读取上传失败：{e}")));
+                return upload_error_response(util::AppError::Invalid(format!(
+                    "读取上传失败：{e}"
+                )));
             }
         };
         return match artifacts

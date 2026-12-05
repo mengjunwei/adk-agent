@@ -91,7 +91,13 @@ pub struct PairingLoginBody {
 }
 
 /// 桌面首次启动取码（无鉴权）：一次性、5 分钟时效。
+/// 模式门控（Task 13 ledger ③）：配对登录在服务器模式是越权面——取码无鉴权且
+/// pairing_login 会在系统为空时自动创建管理员账号；仅桌面内嵌（embedded，仅
+/// 127.0.0.1 监听）放行，服务器模式落与统一回退一致的 404 信封（不泄露端点）。
 pub async fn pairing_code(State(state): State<AppState>) -> Response {
+    if !state.embedded {
+        return crate::fallback_not_found().await;
+    }
     match state.auth.pairing_code().await {
         Ok(code) => crate::envelope::ok_json(code),
         Err(e) => error_response(e, &new_trace_id()),
@@ -99,10 +105,14 @@ pub async fn pairing_code(State(state): State<AppState>) -> Response {
 }
 
 /// 配对登录（无鉴权）：{code} -> Envelope<TokenPair>（首次自动创建/绑定本机单用户）。
+/// 模式门控同 pairing_code：仅桌面内嵌放行（ledger ③）。
 pub async fn pairing_login(
     State(state): State<AppState>,
     axum::Json(body): axum::Json<PairingLoginBody>,
 ) -> Response {
+    if !state.embedded {
+        return crate::fallback_not_found().await;
+    }
     match state.auth.pairing_login(&body.code).await {
         Ok(sess) => crate::envelope::ok_json(wire::dto::TokenPair {
             access_token: sess.access_token,

@@ -22,6 +22,10 @@ pub struct ApprovalRequest {
     pub request_id: Uuid,
     pub tenant_id: Uuid,
     pub session_id: Uuid,
+    /// 等待项属主（会话属主 owner_user_id，Task 13 装配链路带入）——approve/ask-answer
+    /// 端点归属过滤的事实源：owner==user 或 admin 才可回填，其余一律 4101 幂等
+    /// 不泄露存在性（§4.1）。
+    pub owner_user_id: Uuid,
     pub run_id: String,
     pub function_call_id: String,
     pub tool: String,
@@ -45,6 +49,10 @@ pub trait ApprovalStore: Send + Sync {
     async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64>;
     /// run 结束/桥超时后清理 pending（防脏数据滞留）；返回是否确有清理项。
     async fn cancel_pending(&self, function_call_id: &str) -> AppResult<bool>;
+    /// 等待项归属查询（Task 13 端点过滤）：None=等待项不存在；
+    /// Some((tenant_id, owner_user_id, session_id))——跨租户/非属主一律按不存在
+    /// 处理（4101），防枚举探测。
+    async fn ownership(&self, request_id: Uuid) -> AppResult<Option<(Uuid, Uuid, Uuid)>>;
 }
 
 /// adk → 窄侧决定映射。
@@ -80,6 +88,8 @@ fn store_err(e: util::AppError) -> adk_core::AdkError {
 #[derive(Debug, Clone)]
 pub struct ApprovalCtx {
     pub tenant_id: Uuid,
+    /// 等待项属主（Task 13：agent 装配链路以会话属主 owner_user_id 注入，端点归属过滤事实源）
+    pub owner_user_id: Uuid,
     pub session_id: Uuid,
     pub run_id: String,
 }
@@ -136,6 +146,7 @@ impl ToolConfirmationHandler for AdkConfirmationBridge {
         let pending = ApprovalRequest {
             request_id: Uuid::now_v7(),
             tenant_id: self.ctx.tenant_id,
+            owner_user_id: self.ctx.owner_user_id,
             session_id: self.ctx.session_id,
             run_id: self.ctx.run_id.clone(),
             function_call_id: call_id.clone(),

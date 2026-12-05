@@ -4,7 +4,7 @@
 //! pending 并等待 http-api 的 approve / ask-answer 端点回填（run 结束后回填幂等丢弃）。
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
@@ -15,6 +15,12 @@ use uuid::Uuid;
 const ACTION_DENY: i16 = 0;
 const ACTION_ASK: i16 = 1;
 const ACTION_ALLOW: i16 = 2;
+
+/// 等待表 TTL：超过此时长的 pending 在下一次写入时惰性回收（防幽灵条目长期滞留——
+/// 桥超时自带 cancel_pending 与 run 收尾清场之外的第三道兜底，ledger ⑦）。
+const WAITING_TTL_SECS: i64 = 15 * 60;
+/// 等待表容量上限（全实例）：超过即拒绝新登记（Invalid）——无界等待表是内存放大面。
+const WAITING_CAP: usize = 512;
 
 /// 三层管线裁决结果：Allow/Deny 由工具执行层短路，Ask 交 tools::AdkConfirmationBridge
 /// 登记 pending 并等待 REST 回填。
@@ -154,6 +160,22 @@ impl ApprovalGateImpl {
         Ok(Verdict::Ask)
     }
 
+    /// 绑定会话/用户上下文的三层裁决入口（Task 13 装配层 shell 工具接线点，形态对齐
+    /// `SessionScopedStore::for_session`：session/user 以参数先行带入接口）。V1 规则
+    /// 匹配面仍为租户级（shell_rules/approval_rules 无 user/session 列，登记
+    /// deviations）——上下文参数作为 user 级规则匹配与归属审计的扩展锚点，Ask 项
+    /// 登记的 pending 已带 owner（端点归属过滤事实源）。
+    pub async fn adjudicate_for(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        tool: &str,
+        cmd: &str,
+    ) -> AppResult<Verdict> {
+        let _ = (session_id, user_id); // V1 匹配面租户级；扩展锚点（见上注）
+        self.adjudicate(tool, cmd).await
+    }
+
     /// ask-answer 端点回填（文本不走 Decision 通道）；false=等待项已消失，幂等丢弃。
     pub async fn submit_ask_answer(&self, request_id: Uuid, answer: String) -> AppResult<bool> {
         let tx = {
@@ -259,6 +281,14 @@ impl ApprovalGateImpl {
 impl ApprovalStore for ApprovalGateImpl {
     async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()> {
         let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        // TTL/上限惰性回收（ledger ⑦）：写入期统一清理过期幽灵条目（桥超时自带
+        // cancel 与 run 收尾清场之外的第三道兜底），并拒绝超容量登记（防内存放大）。
+        expire_stale(&mut t);
+        if !t.waiting.contains_key(&req.request_id) && t.waiting.len() >= WAITING_CAP {
+            return Err(AppError::Invalid(format!(
+                "审批等待表已满（上限 {WAITING_CAP}），拒绝登记"
+            )));
+        }
         // upsert 幂等：同 (tenant_id, call_id) 重登记先清旧索引（request_id 变化时旧
         // 条目被新条目取代，桥重试/恢复场景不产生第二条）
         if let Some(old) = t
@@ -347,6 +377,30 @@ impl ApprovalStore for ApprovalGateImpl {
         let removed = t.waiting.remove(&req_id).is_some();
         Ok(removed)
     }
+
+    /// 等待项归属查询（Task 13 端点过滤事实源）：登记时已强制归属本实例租户。
+    async fn ownership(&self, request_id: Uuid) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
+        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        Ok(t.waiting
+            .get(&request_id)
+            .map(|s| (s.req.tenant_id, s.req.owner_user_id, s.req.session_id)))
+    }
+}
+
+/// 等待表 TTL 惰性回收：created_at 超过 WAITING_TTL_SECS 的条目连同 by_call 索引
+/// 一并移除（ask 文本通道随 sender drop 关闭）。锁内调用（record_pending 持锁期）。
+fn expire_stale(t: &mut Tables) {
+    let now = chrono::Utc::now().timestamp();
+    let stale: Vec<Uuid> = t
+        .waiting
+        .iter()
+        .filter(|(_, s)| now - s.req.created_at.timestamp() > WAITING_TTL_SECS)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in stale {
+        t.waiting.remove(&id);
+    }
+    t.by_call.retain(|_, id| t.waiting.contains_key(id));
 }
 
 /// 绑定会话/用户上下文的窄接口视图（for_session 产出）：与主实例共享等待表，
@@ -417,6 +471,15 @@ impl ApprovalStore for SessionScopedStore {
             inner: Arc::clone(&self.inner),
         };
         gate.cancel_pending(function_call_id).await
+    }
+
+    /// 会话视图归属查询：主实现三元组直接返回（session 维度一致性由视图自身
+    /// decide 过滤兜底；此处不过滤 session，便于端点以 4101 语义统一判异）。
+    async fn ownership(&self, request_id: Uuid) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
+        let gate = ApprovalGateImpl {
+            inner: Arc::clone(&self.inner),
+        };
+        gate.ownership(request_id).await
     }
 }
 
@@ -579,10 +642,32 @@ impl adk_core::ApprovalStore for ApprovalGateImpl {
     }
 }
 
-/// 沙箱调度接入点：默认编译（无 sandbox feature 时）恒 false——装配层（Task 13）以
-/// `sandbox` feature 开启的实现替换，保持 approval 对 sandbox 的弱依赖。
+/// 沙箱调度接入点（接口反转，同 audit 模式）：默认编译（无注入时）恒 false——
+/// 装配层（Task 13）以 `sandbox` feature 开启的实现经 [`set_sandbox_gate`] 替换，
+/// 保持 approval 对 sandbox 的弱依赖。
 mod sandbox_gate {
-    pub fn can_sandbox(_tool: &str, _cmd: &str) -> bool {
-        false
+    use super::SANDBOX_GATE;
+
+    pub fn can_sandbox(tool: &str, cmd: &str) -> bool {
+        SANDBOX_GATE
+            .get()
+            .map(|g| g.can_sandbox(tool, cmd))
+            .unwrap_or(false)
     }
+}
+
+/// 沙箱调度 gate 窄接口：白名单直判准入（实现方须完成复合命令先验与后端真沙箱
+/// 判定——无 shell 元字符的单条命令 + 白名单命中 + wrap 产出 sandboxed=true 才可
+/// 直判 Allow；Windows 占位 sandboxed=false 不得与白名单直放同时放开，ledger ⑥）。
+pub trait SandboxGate: Send + Sync {
+    fn can_sandbox(&self, tool: &str, cmd: &str) -> bool;
+}
+
+static SANDBOX_GATE: OnceLock<Arc<dyn SandboxGate>> = OnceLock::new();
+
+/// 装配期注入（Task 13 server-core，feature "sandbox"）：进程级单例，重复装配幂等
+/// 忽略（gate 无状态——同进程测试多次 serve 的合法场景；一次进程只该有一份判定面）。
+pub fn set_sandbox_gate(gate: Arc<dyn SandboxGate>) -> AppResult<()> {
+    SANDBOX_GATE.get_or_init(move || gate);
+    Ok(())
 }

@@ -24,14 +24,17 @@ pub struct Inner {
     pub mcp: Option<Arc<mcp_admin::McpAdminService>>,
     #[cfg(feature = "attachments")]
     pub artifacts: Option<Arc<artifact::ArtifactService>>,
-    #[cfg(feature = "audit")]
-    pub audit_query: Option<Arc<audit_crate::AuditRecorderImpl>>,
-    pub audit: Option<Arc<dyn crate::audit::AuditRecorder>>, // collect_recorder 填充
+    /// 审计检索挂点（Task 13 解除死路：类型归本 crate trait 面 `AuditQueryProvider`，
+    /// audit crate 实现并经 server-core 直填——http-api 不反向依赖 audit crate）
+    pub audit_query: Option<Arc<dyn crate::audit::AuditQueryProvider>>,
+    pub audit: Option<Arc<dyn crate::audit::AuditRecorder>>, // server-core 装配直填（ledger ⑤）
     /// OIDC 实现方挂点（feature "oidc"；server-core 装配注入，None = 未配置）
     #[cfg(feature = "oidc")]
     pub oidc: Option<Arc<dyn authn::oidc::OidcProvider>>,
-    #[cfg(feature = "test-support")]
-    pub test_storage: storage::ObjectStorage, // minimal_state 持有，测试夹具取用（Task 11）
+    /// 测试支撑夹具存储（Task 13 从 cfg 字段改恒有 Option：feature unification 下
+    /// workspace --all-targets 会让 test-support 泄漏给所有 http-api 消费方——cfg
+    /// 字段使 server-core 的 Inner 构造在无该 feature 时编译失败；生产装配恒 None）
+    pub test_storage: Option<storage::ObjectStorage>,
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
     /// 桌面内嵌：仅 127.0.0.1，默认禁 CORS（§4.3）
