@@ -47,6 +47,16 @@ enum PumpOutcome {
     Failed { err: AppError, notified: bool },
 }
 
+/// 装配产物：RunStarted 之前的全部构件一次性产出（AgentBuildContext 不可 Clone，
+/// 模型/压缩档在 assemble 内按需构造两份；流消费段直接消费，不再有可失败步骤）。
+struct Assembled {
+    window: u64,
+    identity: adk_core::AdkIdentity,
+    runner: Arc<adk_runner::Runner>,
+    run_config: adk_core::RunConfig,
+    user_content: Content,
+}
+
 impl AgentService {
     /// 执行一次 run：租约 → 模型解析/装配 → Runner 流式消费 → 翻译下发 + 落库。
     pub async fn run(
@@ -104,7 +114,6 @@ impl AgentService {
 
     /// 已持租约的 run 主体；租约凭据经 `guard` 外置（登记 runtime 时 take），装配期
     /// 提前返回不触碰租约。
-    #[allow(clippy::too_many_arguments)]
     async fn run_locked(
         &self,
         tenant_id: Uuid,
@@ -114,59 +123,36 @@ impl AgentService {
         guard: &mut Option<LeaseGuard>,
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
-        // ① 模型三级解析（请求级 → 会话级 → 全局默认；全链路租户维度）
-        // 失败归 4301 MODEL_UNAVAILABLE（审查 I4-1：契约要求模型解析失败精确归位）
-        let resolved = self
-            .deps()
-            .resolver
-            .resolve(tenant_id, input.model_override, session_id)
+        // ①-⑥ 装配段（模型解析/ProviderFactory/agent+runner/runtime 登记/user turn）。
+        // 审查 I-1：装配失败时 RunStarted 尚未发出、sink 无任何帧——http-api 桥接任务
+        // 挂在 bus 接收器 recv 上，客户端 SSE 流永不 EOF（生产"未配置模型"首次 run 即
+        // 触发）。统一在此补发 RunError 终态帧后再返回 Err：装配失败必然未发过任何
+        // 终态（无去重顾虑，直接发），桥接任务收到终态帧即关流。
+        let asm = match self
+            .assemble(tenant_id, owner_user_id, session_id, &input, guard)
             .await
-            .map_err(|_| AppError::ModelUnavailable("无可用模型".into()))?;
-        // ② provider 构造（test-support 下 mock 优先；失败同样归 4301）
-        let llm = llm::ProviderFactory::build(&resolved)
-            .map_err(|_| AppError::ModelUnavailable("模型不可用".into()))?;
-
-        // ③ 装配（AgentBuildContext 持 Box<dyn> 不可 Clone，模型/压缩档按需构造两份）
-        let window = resolved.context_window;
-        let identity = identity_of(tenant_id, owner_user_id, session_id)?;
-        let agent_ctx = self.build_context(tenant_id, &resolved, llm.clone());
-        let agent = build_agent(agent_ctx).await?;
-        let runner_ctx = self.build_context(tenant_id, &resolved, llm);
-        let runner = build_runner(
-            Arc::new(agent),
-            self.deps().sessions.clone() as Arc<dyn adk_session::SessionService>,
-            runner_ctx,
-        )
-        .await?;
-        let runner = Arc::new(runner);
-
-        // ④ 登记会话运行时（租约凭据随条目存放，收尾统一释放）
-        self.runtimes().insert(SessionRuntime {
-            session_id,
-            model_id: resolved.model_id,
-            runner: runner.clone(),
-            run_token: Some(input.run_id.clone()),
-            cancelled: false,
-            lease: guard.take(),
-        });
-
-        // ⑤ 审批桥（REST approve 回填的轮询通道；未启用时工具确认走超时拒绝）
-        let mut run_config = adk_core::RunConfig::default();
-        if let Some(store) = &self.deps().approvals {
-            let bridge = AdkConfirmationBridge::new(
-                store.clone(),
-                ApprovalCtx {
-                    tenant_id,
-                    session_id,
-                    run_id: input.run_id.clone(),
-                },
-                self.deps().approval_timeout,
-            );
-            run_config.tool_confirmation_handler = Some(Arc::new(bridge));
-        }
-
-        // ⑥ user turn 组装（消息文本 + 附件归一化）
-        let user_content = self.user_content(&input).await?;
+        {
+            Ok(a) => a,
+            Err(e) => {
+                // 信封出口与流内错误同源（借用映射，AppError 无 Clone）；trace_id 与
+                // 三臂终态同源补齐。下发失败（客户端已断连）仅吞错——原始装配错误必须
+                // 原样上抛供调用方归位 HTTP 状态（http-api 侧 warn 分支保留为双保险）。
+                let mut envelope = ErrorEnvelope::from(&e);
+                envelope.trace_id = input.trace_id.clone();
+                let _ = self
+                    .emit(
+                        session_id,
+                        sink,
+                        wire::SseEvent::RunError {
+                            run_id: input.run_id.clone(),
+                            envelope: envelope.clone(),
+                        },
+                        row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(envelope.message)),
+                    )
+                    .await;
+                return Err(e);
+            }
+        };
 
         // ⑦ 生命周期：RunStarted
         self.emit(
@@ -179,7 +165,14 @@ impl AgentService {
         )
         .await?;
 
-        // ⑧ 流式消费 + 翻译下发
+        // ⑧ 流式消费 + 翻译下发（拆构装配产物：identity 借用与 user_content move 并存）
+        let Assembled {
+            window,
+            identity,
+            runner,
+            run_config,
+            user_content,
+        } = asm;
         let outcome = self
             .pump(
                 &identity,
@@ -262,6 +255,80 @@ impl AgentService {
                 Ok(())
             }
         }
+    }
+
+    /// 装配段（RunStarted 之前的全部可失败步骤统一收口）：模型三级解析 → provider
+    /// 构造 → agent/runner 装配 → runtime 登记（租约凭据转移）→ 审批桥 → user turn。
+    /// 失败即未发出过任何 SSE，由 run_locked 统一补发 RunError 终态帧（审查 I-1）。
+    async fn assemble(
+        &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        input: &RunInput,
+        guard: &mut Option<LeaseGuard>,
+    ) -> AppResult<Assembled> {
+        // 模型三级解析（请求级 → 会话级 → 全局默认；全链路租户维度）
+        // 失败归 4301 MODEL_UNAVAILABLE（审查 I4-1：契约要求模型解析失败精确归位）
+        let resolved = self
+            .deps()
+            .resolver
+            .resolve(tenant_id, input.model_override, session_id)
+            .await
+            .map_err(|_| AppError::ModelUnavailable("无可用模型".into()))?;
+        // provider 构造（test-support 下 mock 优先；失败同样归 4301）
+        let llm = llm::ProviderFactory::build(&resolved)
+            .map_err(|_| AppError::ModelUnavailable("模型不可用".into()))?;
+
+        // 装配（AgentBuildContext 持 Box<dyn> 不可 Clone，模型/压缩档按需构造两份）
+        let window = resolved.context_window;
+        let identity = identity_of(tenant_id, owner_user_id, session_id)?;
+        let agent_ctx = self.build_context(tenant_id, &resolved, llm.clone());
+        let agent = build_agent(agent_ctx).await?;
+        let runner_ctx = self.build_context(tenant_id, &resolved, llm);
+        let runner = build_runner(
+            Arc::new(agent),
+            self.deps().sessions.clone() as Arc<dyn adk_session::SessionService>,
+            runner_ctx,
+        )
+        .await?;
+        let runner = Arc::new(runner);
+
+        // 登记会话运行时（租约凭据随条目存放，收尾统一释放）
+        self.runtimes().insert(SessionRuntime {
+            session_id,
+            model_id: resolved.model_id,
+            runner: runner.clone(),
+            run_token: Some(input.run_id.clone()),
+            cancelled: false,
+            lease: guard.take(),
+        });
+
+        // 审批桥（REST approve 回填的轮询通道；未启用时工具确认走超时拒绝）
+        let mut run_config = adk_core::RunConfig::default();
+        if let Some(store) = &self.deps().approvals {
+            let bridge = AdkConfirmationBridge::new(
+                store.clone(),
+                ApprovalCtx {
+                    tenant_id,
+                    session_id,
+                    run_id: input.run_id.clone(),
+                },
+                self.deps().approval_timeout,
+            );
+            run_config.tool_confirmation_handler = Some(Arc::new(bridge));
+        }
+
+        // user turn 组装（消息文本 + 附件归一化）
+        let user_content = self.user_content(input).await?;
+
+        Ok(Assembled {
+            window,
+            identity,
+            runner,
+            run_config,
+            user_content,
+        })
     }
 
     /// run 收尾统一清场：取消本会话残留的审批 pending（桥超时 Deny 自带 cancel，此处

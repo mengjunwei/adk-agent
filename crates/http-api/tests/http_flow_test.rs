@@ -5,6 +5,8 @@
 //! `unwrap_or_else(|e| panic!("...: {e}"))` 或 `unwrap_or_default()` 透出（workspace lints）。
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use sea_orm::ActiveModelTrait;
+use sea_orm::ActiveValue::Set;
 use tower::ServiceExt;
 
 async fn app() -> (axum::Router, http_api::state::AppState) {
@@ -565,4 +567,282 @@ async fn audit_middleware_records_writes() {
         assert!(!rows.is_empty(), "审计中间件必须记录写操作");
     }
     let _ = tenant; // audit feature 关闭时 tenant 仅作占位（避免未用告警）
+}
+
+// ---------------------------------------------------------------------------
+// 审查 I-3：授权 deny 与边界（跨 owner 读/写、他人文件代理读、ask-answer 回填、
+// 409 双 run 冲突、uploads 超限 413）
+// ---------------------------------------------------------------------------
+
+/// 插入非管理员用户（跨 owner deny 用例的属主/越权方；夹具 tester 是 admin，
+/// can_access_session 对 admin 恒放行，不能作被害者）。
+async fn seed_plain_user(
+    st: &http_api::state::AppState,
+    tenant: uuid::Uuid,
+    username: &str,
+) -> uuid::Uuid {
+    let id = uuid::Uuid::now_v7();
+    db_entities::users::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(tenant),
+        username: Set(Some(username.into())),
+        deleted_username: Set(None),
+        password_hash: Set("test-only".into()),
+        display_name: Set(username.into()),
+        is_admin: Set(false),
+        created_at: Set(chrono::Utc::now()),
+        deleted_at: Set(None),
+    }
+    .insert(st.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入测试用户失败: {e}"));
+    id
+}
+
+/// 以夹具同 secret（minimal_state 用 [3u8; 32]）为任意已存在用户直签 access token。
+/// 返回裸 JWT：调用方须自行拼 "Bearer " 前缀（json_req/empty_req 收完整头值）。
+fn sign_access_token(user_id: uuid::Uuid) -> String {
+    let issuer = util_crypto::jwt::JwtIssuer::new(&[3u8; 32]);
+    let now = chrono::Utc::now().timestamp();
+    let claims = util_crypto::jwt::Claims {
+        sub: user_id.to_string(),
+        exp: now + 300,
+        iat: now - 60,
+        jti: uuid::Uuid::now_v7().to_string(),
+        token_type: "access".into(),
+    };
+    issuer
+        .issue(&claims)
+        .unwrap_or_else(|e| panic!("签发测试 token 失败: {e}"))
+}
+
+/// 跨 owner 读他人会话（events 回放）与写他人会话（PATCH）→ 403。
+#[tokio::test]
+async fn cross_owner_session_read_and_update_denied() {
+    let (st, tenant) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
+    let alice = seed_plain_user(&st, tenant, "alice-ow").await;
+    let bob = seed_plain_user(&st, tenant, "bob-ow").await;
+    let alice_token = format!("Bearer {}", sign_access_token(alice));
+    let bob_token = format!("Bearer {}", sign_access_token(bob));
+    // alice 创建会话（非 admin 对本端点无障碍）
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/sessions",
+            Some(&alice_token),
+            r#"{"title":"alice 的会话"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "属主建会话应成功");
+    let json = body_json(resp, 65536).await;
+    let id = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!id.is_empty(), "create 返回会话 id");
+    // ① 跨 owner 读（events 回放，走 ensure_access）→ 403
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/sessions/{id}/events"),
+            Some(&bob_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "跨 owner 读必须 403");
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], util::ErrorCode::PERMISSION_DENIED);
+    // ② 跨 owner 写（PATCH update）→ 403
+    let resp = send(
+        &app,
+        json_req(
+            Method::PATCH,
+            &format!("/api/sessions/{id}"),
+            Some(&bob_token),
+            r#"{"title":"越权篡改"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "跨 owner 写必须 403");
+    // 回归：属主自己读不受影响
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/sessions/{id}/events"),
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "属主读自己的会话放行");
+}
+
+/// 非 owner 读他人上传文件（files 代理读，artifacts.read 归属校验）→ 403。
+#[tokio::test]
+async fn cross_owner_file_proxy_read_denied() {
+    let (st, tenant) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
+    let alice = seed_plain_user(&st, tenant, "alice-f").await;
+    let bob = seed_plain_user(&st, tenant, "bob-f").await;
+    let alice_token = format!("Bearer {}", sign_access_token(alice));
+    let bob_token = format!("Bearer {}", sign_access_token(bob));
+    // alice 上传
+    let boundary = "----adkdeny";
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.png\"\r\ncontent-type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(b"\x89PNG\r\n\x1a\nfake");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let up = Request::post("/api/uploads")
+        .header("authorization", &alice_token)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap_or_else(|e| panic!("构造上传请求失败: {e}"));
+    let resp = send(&app, up).await;
+    assert_eq!(resp.status(), StatusCode::OK, "属主上传应成功");
+    let json = body_json(resp, 65536).await;
+    let fid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!fid.is_empty(), "UploadAck.id 非空");
+    // bob 读 alice 的文件 → 403
+    let resp = send(
+        &app,
+        empty_req(Method::GET, &format!("/api/files/{fid}"), Some(&bob_token)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "非 owner 读必须 403");
+    // 回归：属主自己读放行
+    let resp = send(
+        &app,
+        empty_req(Method::GET, &format!("/api/files/{fid}"), Some(&alice_token)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "属主读自己的文件放行");
+}
+
+/// ask-answer 回填：未知等待项 → 200 + 4101 幂等丢弃回执；非法 approvalId → 400。
+#[tokio::test]
+async fn ask_answer_receipts_for_missing_and_malformed() {
+    let (app, _) = app().await;
+    let token = login_token(&app).await;
+    // 未知等待项（合法 UUID，run 已结束/从未登记）→ 幂等丢弃回执
+    let ghost = uuid::Uuid::now_v7();
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/ask-answer",
+            Some(&token),
+            format!(r#"{{"approvalId":"{ghost}","answer":"文本回答"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "回填丢弃也返回 200 信封");
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], 4101, "RUN_NOT_ACTIVE 幂等丢弃回执");
+    // 非法 approvalId → 1001 参数段（400）
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/ask-answer",
+            Some(&token),
+            r#"{"approvalId":"not-a-uuid","answer":"x"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], util::ErrorCode::INVALID_PARAM);
+}
+
+/// 同会话第二个 run → 409（4002 单活跃冲突）：注册表手工占坑制造可达冲突窗口
+/// （真实并发互斥由 run_registry 原子登记单测与 agent 租约测试覆盖）。
+#[tokio::test]
+async fn concurrent_second_run_conflicts_409() {
+    let (mut st, _) = http_api::test_support::minimal_state().await;
+    st.inject_mock_agent(http_api::test_support::mock_agent_echo(
+        st.db.clone(),
+        st.test_storage.clone(),
+        st.approval.clone(),
+    ));
+    let app = http_api::build_router(st.clone());
+    let token = login_token(&app).await;
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/sessions",
+            Some(&token),
+            r#"{"title":"409"}"#.into(),
+        ),
+    )
+    .await;
+    let json = body_json(resp, 65536).await;
+    let id = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!id.is_empty());
+    let sid = uuid::Uuid::parse_str(&id).unwrap_or_else(|e| panic!("会话 id 非法: {e}"));
+    // 占坑：模拟同会话已有活跃 run 的注册表状态（首个 run 挂起中）
+    st.runs
+        .register_or_fail(sid, uuid::Uuid::now_v7())
+        .unwrap_or_else(|e| panic!("占坑登记失败: {e}"));
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/sessions/{id}/run"),
+            Some(&token),
+            r#"{"messages":[{"role":"user","text":"你好"}]}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "双 run 必须 409");
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], util::ErrorCode::SESSION_CONFLICT, "4002 分段");
+}
+
+/// uploads 超限：21MB 载荷（路由 body limit 25MB 内）→ artifacts.store 判 4501 →
+/// 413 改判（统一信封，非 axum 层裸截断）。
+#[tokio::test]
+async fn upload_over_20mb_rejected_413() {
+    let (app, _) = app().await;
+    let token = login_token(&app).await;
+    let big = vec![0x41u8; 21 * 1024 * 1024];
+    let boundary = "----adkbig";
+    let mut body: Vec<u8> = Vec::with_capacity(big.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"big.bin\"\r\ncontent-type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&big);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let up = Request::post("/api/uploads")
+        .header("authorization", &token)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap_or_else(|e| panic!("构造上传请求失败: {e}"));
+    let resp = send(&app, up).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "21MB 超限必须 413"
+    );
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], util::ErrorCode::ARTIFACT_TOO_LARGE, "4501 分段");
+    assert!(
+        !json["traceId"].as_str().unwrap_or_default().is_empty(),
+        "trace_id 必须填充（信封 camelCase）"
+    );
 }

@@ -402,6 +402,19 @@ async fn run_without_model_binding_fails_not_panics() {
         util::ErrorCode::MODEL_UNAVAILABLE,
         "模型解析失败精确归 4301（审查 I4-1：原死断言恒不命中 MODEL_UNAVAILABLE 分支）"
     );
+    // 审查 I-1：装配失败必须向 sink 补发 RunError 终态帧——http-api 桥接任务收到终态
+    // 帧才关流，否则客户端 SSE 永不 EOF。装配段在 RunStarted 之前，RunError 应为
+    // 唯一（即末帧）事件。
+    let evs = sink.snapshot();
+    assert!(
+        matches!(&evs.last(), Some(SseEvent::RunError { run_id, .. }) if run_id.as_str() == "run-nm"),
+        "装配失败必须补发 RunError 终态帧且为末帧，实际 {evs:?}"
+    );
+    assert_eq!(
+        evs.len(),
+        1,
+        "装配失败路径仅补发一帧 RunError，不得混入其他事件，实际 {evs:?}"
+    );
     // 租约释放兜底（审查 C2）：装配期 `?` 提前返回不得泄漏租约，同 owner 立即可再 run
     let held = svc.deps().leases.is_held(session).await;
     assert!(!held, "run 失败后租约必须已释放，实际仍被持有（泄漏）");
