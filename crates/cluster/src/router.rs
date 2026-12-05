@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, ExprTrait, QueryFilter, QuerySelect, Set,
+};
 use util::{AppError, AppResult};
 use uuid::Uuid;
 
@@ -108,17 +111,41 @@ impl SessionRouter {
             })
             .map(|v| Uuid::parse_str(&v.uuid).unwrap_or_default());
         let Some(target) = target else {
-            return Err(AppError::Database(
-                "无携带节点 UUID 的存活节点可路由".into(),
+            return Err(AppError::Internal(
+                "路由不可用：无携带节点 UUID 的存活节点可路由".into(),
             ));
         };
-        self.write_assignment(session_id, target).await?;
-        // 租约为兜底仲裁（assignment 行为主事实；owner 是目标节点 UUID 字符串）
-        let _ = self
-            .lease
-            .acquire(&Self::lease_key(session_id), &target.to_string(), self.ttl)
-            .await;
-        Ok(target)
+        // 行写入走乐观锁 CAS（write_assignment）：false = 他节点已并发落新鲜行，读回采用。
+        // 两轮均未收敛 = 持续外部写入竞争，报错交客户端重试。
+        for _round in 0..2 {
+            if self.write_assignment(session_id, target).await? {
+                // 租约兜底仲裁（assignment 行为主事实；owner 是目标节点 UUID 字符串）。
+                // None = 他人持有效 guard（如旧节点仍活着续约——分区残留）：路由事实已
+                // 落行（assign 是显式的会话转移意图），该残留不阻塞路由，由执行路径在
+                // 该会话首次 run 前的 lease 仲裁兜底（agent::StoreSessionLease，同 key
+                // 同 owner 口径）——此处仅登记，不丢弃为无声失败。
+                if self
+                    .lease
+                    .acquire(&Self::lease_key(session_id), &target.to_string(), self.ttl)
+                    .await?
+                    .is_none()
+                {
+                    tracing::warn!(
+                        session = %session_id,
+                        node = %target,
+                        "assign 落行成功但会话租约 guard 仍被他人持有：路由已转移，首次 run 前由执行路径 lease 仲裁"
+                    );
+                }
+                return Ok(target);
+            }
+            // CAS 未命中：并发方（assign/takeover 赢家）已写入新鲜行——读回其事实采用
+            if let Some(m) = self.row(session_id).await? {
+                return Ok(m.node_id);
+            }
+        }
+        Err(AppError::Internal(
+            "assignment 并发竞争两轮未收敛（持续外部写入），请重试".into(),
+        ))
     }
 
     /// 当前 assignment 节点（不创建）。
@@ -139,17 +166,30 @@ impl SessionRouter {
         if m.node_id != self.self_node_uuid {
             return Ok(()); // 只续自己的
         }
-        let mut am: db_entities::session_assignments::ActiveModel = m.into();
-        am.lease_expires_at =
-            Set(chrono::Utc::now() + chrono::Duration::from_std(self.ttl).unwrap_or_default());
-        am.update(self.db.conn())
+        // 条件续租（UPDATE ... WHERE session_id AND node_id）：迟到的心跳在行已易主时
+        // 不命中——不得缩短新持有者的 lease_expires_at（P3-7：按行属主限定写条件）。
+        let res = db_entities::session_assignments::Entity::update_many()
+            .col_expr(
+                db_entities::session_assignments::Column::LeaseExpiresAt,
+                Expr::val(
+                    chrono::Utc::now() + chrono::Duration::from_std(self.ttl).unwrap_or_default(),
+                ),
+            )
+            .filter(db_entities::session_assignments::Column::SessionId.eq(session_id))
+            .filter(db_entities::session_assignments::Column::NodeId.eq(self.self_node_uuid))
+            .exec(self.db.conn())
             .await
             .map_err(|e| AppError::Database(format!("续租失败：{e}")))?;
+        if res.rows_affected == 0 {
+            tracing::debug!(session = %session_id, "心跳续租未命中（行已易主），放弃续期");
+        }
         Ok(())
     }
 
-    /// 宕机接管（任一节点可调）：assignment 过期或节点失联 →
-    /// 判定"进行中 run"（尾部 RunStarted 无终态）→ 补写 run_interrupted → 重新 assign 到本节点。
+    /// 宕机接管（任一节点可调）：assignment 过期或节点失联 → 接管互斥双门：
+    /// ① lease acquire 仲裁（他人持有效 guard 即放弃）；
+    /// ② assignment 行 CAS 抢占（并发 takeover 只一个赢家）；
+    /// 双门皆胜才补写 run_interrupted（仅由赢家执行）→ 行已指向本节点。
     pub async fn takeover(&self, session_id: Uuid) -> AppResult<Option<TakeoverReport>> {
         let now = chrono::Utc::now();
         let Some(m) = self.row(session_id).await? else {
@@ -161,13 +201,51 @@ impl SessionRouter {
         if !expired && !gone {
             return Ok(None); // 健康：无需接管
         }
-        // §4.1 映射：非优雅宕机由接管方取得租约后补写 run_interrupted
+        // 接管互斥门①（acquire 仲裁）：他人持有效 guard（未过期）即放弃——分区场景
+        // 旧节点可能仍在跑，此刻写行接管 = 双主。代价：接管检测窗口 =
+        // max(assignment TTL, lease guard TTL) + 检测周期（两者 TTL 同源同值，保守正确）。
+        let Some(guard) = self
+            .lease
+            .acquire(
+                &Self::lease_key(session_id),
+                &self.self_node_uuid.to_string(),
+                self.ttl,
+            )
+            .await?
+        else {
+            tracing::warn!(
+                session = %session_id,
+                previous = %m.node_id,
+                "接管放弃：会话租约 guard 仍被他人有效持有（分区/迟续场景），待其过期后重试"
+            );
+            return Ok(None);
+        };
+        // 接管互斥门②（行 CAS）：单轮抢占，未命中 = 他节点已并发变更该行（并发
+        // takeover 赢家或 assign 重指派）——接管前提失效。释放刚抢的 guard（软释放
+        // expires_at=now，并发方的执行路径 acquire 立即可抢）后放弃；release 失败
+        // 仅把收敛推迟一个 TTL，无正确性影响。
+        if !self
+            .write_assignment(session_id, self.self_node_uuid)
+            .await?
+        {
+            let _ = self.lease.release(&guard).await;
+            tracing::warn!(
+                session = %session_id,
+                previous = %m.node_id,
+                "接管放弃：assignment 行已被并发变更（他节点已接管/重指派），本节点 guard 已软释放"
+            );
+            return Ok(None);
+        }
+        // §4.1 映射：非优雅宕机由接管方取得租约后补写 run_interrupted。
+        // TranscriptStore 单写者约定的接管例外：宕机场景原写入者已死、无法经正常
+        // 执行路径补写，接管方代写隐式合法；分区场景（旧节点活着持 guard）已被门①
+        // acquire 仲裁挡下、根本走不到此处——双写不可能。
         let interrupted = self.run_in_progress(session_id).await?;
         if interrupted {
             let meta = serde_json::json!({
                 "reason": "node_failure",
                 "previous_node": m.node_id.to_string(),
-                "generation": m.generation,
+                "generation": m.generation + 1, // 接管落行后的新 fencing token（行 CAS 已 +1）
                 "taken_over_by": self.self_node_uuid.to_string(),
             });
             let mut batch = vec![transcript::NewSessionEvent {
@@ -183,17 +261,6 @@ impl SessionRouter {
             }];
             self.transcript.append(session_id, &mut batch).await?;
         }
-        // 重新 assign 到接管节点（本节点）+ 接管租约
-        self.write_assignment(session_id, self.self_node_uuid)
-            .await?;
-        let _ = self
-            .lease
-            .acquire(
-                &Self::lease_key(session_id),
-                &self.self_node_uuid.to_string(),
-                self.ttl,
-            )
-            .await;
         Ok(Some(TakeoverReport {
             interrupted,
             new_node: self.self_node_uuid,
@@ -203,12 +270,17 @@ impl SessionRouter {
 
     /// 307 重定向目标：节点业务地址（节点 UUID → live 视图 → nodes 表兜底）。
     pub async fn live_addr(&self, node_uuid: Uuid) -> Option<String> {
+        // nil UUID 短路：live 视图里 uuid 非法的行经 unwrap_or_default 折叠为 nil，
+        // 不短路会与之误匹配（撞默认值假命中）
+        if node_uuid.is_nil() {
+            return None;
+        }
         let nodes = self.view.live_nodes().await;
-        if let Some(v) = nodes.iter().find(|v| {
-            Uuid::parse_str(&v.uuid).is_ok()
-                && Uuid::parse_str(&v.uuid).unwrap_or_default() == node_uuid
+        if let Some(addr) = nodes.iter().find_map(|v| {
+            let parsed = Uuid::parse_str(&v.uuid).ok()?;
+            (parsed == node_uuid).then(|| v.addr.clone())
         }) {
-            return Some(v.addr.clone());
+            return Some(addr);
         }
         db_entities::nodes::Entity::find()
             .filter(db_entities::nodes::Column::NodeId.eq(node_uuid))
@@ -229,6 +301,10 @@ impl SessionRouter {
 
     /// 尾部事件倒序找 run 状态：RUN_STARTED 后无终态（FINISHED/ERROR/INTERRUPTED）即进行中。
     /// 只读路径直接 SeaORM 查 session_events 尾部（写入唯一出口仍是 TranscriptStore::append）。
+    /// 已知窗口限制（P2-3 登记）：只看尾部 64 条——长 run 且尾部 64 条全是 MESSAGE 类
+    /// 事件时，RUN_STARTED 被截在窗外，进行中 run 会被误判为"无 run"→ 接管不补写
+    /// run_interrupted。后果是缺一条审计补写记录（漏报），不是双主：接管互斥门
+    /// （acquire + 行 CAS）与补写解耦，判定失误不放大为互斥破缺。
     async fn run_in_progress(&self, session_id: Uuid) -> AppResult<bool> {
         use sea_orm::QueryOrder;
         let tail: Vec<i16> = db_entities::session_events::Entity::find()
@@ -253,26 +329,52 @@ impl SessionRouter {
         Ok(false)
     }
 
-    /// upsert assignment（generation 单调递增——接管 fencing 的事实源；节点键为节点 UUID）。
-    async fn write_assignment(&self, session_id: Uuid, node_id: Uuid) -> AppResult<()> {
+    /// upsert assignment（乐观锁 CAS：`SET generation = generation + 1, node_id = ?,
+    /// lease_expires_at = ? WHERE session_id = ? AND generation = ?`，按旧 generation
+    /// 比较——generation 单调递增，接管 fencing 的事实源；节点键为节点 UUID）。
+    /// 返回 false = CAS 未命中 / 并发插入冲突：他节点已并发变更该行（另一 takeover/
+    /// assign 赢家已落行），调用方不得再补写或覆盖该决策（P1-1/P1-2 接管互斥门的行锁）。
+    async fn write_assignment(&self, session_id: Uuid, node_id: Uuid) -> AppResult<bool> {
         let now = chrono::Utc::now();
         let expires = now + chrono::Duration::from_std(self.ttl).unwrap_or_default();
-        let existing = self.row(session_id).await?;
-        let am = db_entities::session_assignments::ActiveModel {
-            session_id: Set(session_id),
-            node_id: Set(node_id),
-            lease_expires_at: Set(expires),
-            generation: Set(existing.as_ref().map(|m| m.generation + 1).unwrap_or(1)),
+        let Some(m) = self.row(session_id).await? else {
+            let ins = db_entities::session_assignments::ActiveModel {
+                session_id: Set(session_id),
+                node_id: Set(node_id),
+                lease_expires_at: Set(expires),
+                generation: Set(1),
+            };
+            return match ins.insert(self.db.conn()).await {
+                Ok(_) => Ok(true),
+                // 并发插入冲突（他方已建行，同 assign 竞态）：视同 CAS 未命中
+                Err(e) if is_unique_violation(&e) => Ok(false),
+                Err(e) => Err(AppError::Database(format!("assignment 插入失败：{e}"))),
+            };
         };
-        if existing.is_some() {
-            am.update(self.db.conn())
-                .await
-                .map_err(|e| AppError::Database(format!("assignment 更新失败：{e}")))?;
-        } else {
-            am.insert(self.db.conn())
-                .await
-                .map_err(|e| AppError::Database(format!("assignment 插入失败：{e}")))?;
-        }
-        Ok(())
+        let res = db_entities::session_assignments::Entity::update_many()
+            .col_expr(
+                db_entities::session_assignments::Column::Generation,
+                Expr::col(db_entities::session_assignments::Column::Generation).add(1),
+            )
+            .col_expr(
+                db_entities::session_assignments::Column::NodeId,
+                Expr::val(node_id),
+            )
+            .col_expr(
+                db_entities::session_assignments::Column::LeaseExpiresAt,
+                Expr::val(expires),
+            )
+            .filter(db_entities::session_assignments::Column::SessionId.eq(session_id))
+            .filter(db_entities::session_assignments::Column::Generation.eq(m.generation))
+            .exec(self.db.conn())
+            .await
+            .map_err(|e| AppError::Database(format!("assignment 更新失败：{e}")))?;
+        Ok(res.rows_affected == 1)
     }
+}
+
+/// 唯一冲突判别（lease crate 同款三库文案匹配；本 crate 仅 assignment 首插竞态一处使用）。
+fn is_unique_violation(e: &sea_orm::DbErr) -> bool {
+    let s = e.to_string().to_lowercase();
+    s.contains("unique") || s.contains("duplicate")
 }

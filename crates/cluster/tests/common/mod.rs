@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
@@ -43,9 +44,13 @@ impl FakeView {
 }
 
 /// 建测试库（临时文件 SQLite，读写双池）+ 迁移建全表。
+/// migrate 失败 panic 化（P3-5）：schema 漂移/迁移损坏必须显式失败，不得经 `?`
+/// 静默跳过造成"环境不可用"假绿通道（test_sqlite 失败仍按环境不可用跳过惯例）。
 pub async fn setup_db() -> Option<Arc<db_core::Database>> {
     let db = db_core::Database::test_sqlite().await.ok()?;
-    db_migration::migrate(&db).await.ok()?;
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("测试库迁移失败（schema 漂移即显式失败）: {e}"));
     Some(Arc::new(db))
 }
 
@@ -130,6 +135,52 @@ pub async fn insert_tail_events(
         .insert(db.conn())
         .await
         .unwrap_or_else(|e| panic!("夹具插入 session_events 失败: {e}"));
+    }
+}
+
+/// 读 assignment 行（generation / lease_expires_at / node_id 断言用）。
+pub async fn assignment_row(
+    db: &Arc<db_core::Database>,
+    session_id: uuid::Uuid,
+) -> Option<db_entities::session_assignments::Model> {
+    db_entities::session_assignments::Entity::find()
+        .filter(db_entities::session_assignments::Column::SessionId.eq(session_id))
+        .one(db.conn())
+        .await
+        .unwrap_or_default()
+}
+
+/// 故障注入：把 assignment 行的 lease_expires_at 置为过去（心跳/接管测试的时间快进，
+/// 模拟"持有节点心跳停摆"）。行必须已存在（先 assign）。
+pub async fn expire_assignment(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
+    let res = db_entities::session_assignments::Entity::update_many()
+        .col_expr(
+            db_entities::session_assignments::Column::LeaseExpiresAt,
+            Expr::val(chrono::Utc::now() - chrono::Duration::seconds(60)),
+        )
+        .filter(db_entities::session_assignments::Column::SessionId.eq(session_id))
+        .exec(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具过期 assignment 失败: {e}"));
+    if res.rows_affected != 1 {
+        panic!("夹具过期 assignment 未命中行（应先 assign 建行）");
+    }
+}
+
+/// 故障注入：把 leases 表会话租约的 expires_at 置为过去（接管 acquire 仲裁测试的
+/// 时间快进，模拟"宕机节点 guard 已过 TTL"）。lease 行必须已存在（assign 内部 acquire 建立）。
+pub async fn expire_lease(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
+    let res = db_entities::leases::Entity::update_many()
+        .col_expr(
+            db_entities::leases::Column::ExpiresAt,
+            Expr::val(chrono::Utc::now() - chrono::Duration::seconds(60)),
+        )
+        .filter(db_entities::leases::Column::Key.eq(format!("session:{session_id}")))
+        .exec(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具过期会话租约失败: {e}"));
+    if res.rows_affected != 1 {
+        panic!("夹具过期会话租约未命中行（assign 内部 acquire 应已建 lease 行）");
     }
 }
 
