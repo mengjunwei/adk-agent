@@ -159,9 +159,9 @@ fn adk_board_err(e: crate::error::BoardError) -> adk_core::AdkError {
         crate::error::BoardError::Invalid(m) => {
             (adk_core::ErrorCategory::InvalidInput, m.clone())
         }
-        crate::error::BoardError::PermissionDenied => (
+        crate::error::BoardError::PermissionDenied { action, resource } => (
             adk_core::ErrorCategory::InvalidInput,
-            "board 操作权限不足".into(),
+            format!("board 操作权限不足：{action} 于 {resource}"),
         ),
         crate::error::BoardError::Storage(m) => {
             (adk_core::ErrorCategory::Internal, m.clone())
@@ -252,11 +252,25 @@ impl Tool for BoardTool {
             }
             "get_channels" => {
                 let limit = normalize_page_limit(arg_u32(&args, "limit"));
+                let names_only = args
+                    .get("names_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                // 权限自省（codex 一手形态，预留位）：当前全部会话可写可订阅，
+                // 只读会话概念引入后由此字段收敛
+                let permissions = json!({ "can_post": true, "can_subscribe": true });
+                if names_only {
+                    let names = store
+                        .list_channel_names(id.user_id)
+                        .await
+                        .map_err(adk_board_err)?;
+                    return Ok(json!({ "names": names, "permissions": permissions }));
+                }
                 let channels = store
                     .list_channels(id.user_id, None, limit)
                     .await
                     .map_err(adk_board_err)?;
-                json!({ "channels": channels })
+                json!({ "channels": channels, "permissions": permissions })
             }
             "list_threads" => {
                 let limit = normalize_page_limit(arg_u32(&args, "limit"));
@@ -311,18 +325,26 @@ impl Tool for BoardTool {
                     .unwrap_or(0);
                 let target = arg_str(&args, "target").unwrap_or_default();
                 let board_id = store.ensure_user_board(id).await.map_err(adk_board_err)?;
-                if self.op == "subscribe" {
+                // SubscriptionState（codex 一手形态）：last_message_id 为增量读起点
+                let state = if self.op == "subscribe" {
                     store
                         .subscribe(id, board_id, kind, target.clone())
                         .await
-                        .map_err(adk_board_err)?;
+                        .map_err(adk_board_err)?
                 } else {
                     store
                         .unsubscribe(id, board_id, kind, target.clone())
                         .await
-                        .map_err(adk_board_err)?;
-                }
-                json!({ "op": self.op, "target_kind": kind, "target": target })
+                        .map_err(adk_board_err)?
+                };
+                json!({
+                    "op": self.op,
+                    "target_kind": kind,
+                    "target": target,
+                    "subscribed": state.subscribed,
+                    "last_message_id": state.last_message_id,
+                    "hint": "增量检索请以 cursor_seq >= last_message_id 起读",
+                })
             }
             other => unreachable!("未知板工具 op：{other}"),
         };

@@ -526,7 +526,7 @@ impl BoardStore {
         board_id: Uuid,
         target_kind: i16,
         target: String,
-    ) -> BoardResult<()> {
+    ) -> BoardResult<SubscriptionState> {
         self.validate_target(board_id, target_kind, &target).await?;
         let agent = identity.agent_id();
         // ① 删 opt_out（抵消）
@@ -545,7 +545,9 @@ impl BoardStore {
         }
         self.insert_subscription(board_id, target_kind, &target, &agent)
             .await?;
-        Ok(())
+        // last_message_id = 该目标的当前最大 seq（订阅后增量读起点，codex 一手形态）
+        let last_message_id = self.max_seq_of(board_id, target_kind, &target).await;
+        Ok(SubscriptionState { subscribed: true, last_message_id })
     }
 
     /// 自动订阅（post 新根帖/新频道路径）：opt_out 在场静默跳过（退订抵消），
@@ -617,7 +619,7 @@ impl BoardStore {
         board_id: Uuid,
         target_kind: i16,
         target: String,
-    ) -> BoardResult<()> {
+    ) -> BoardResult<SubscriptionState> {
         let agent = identity.agent_id();
         // ① 写 opt_out（先）
         let opt = board_subscription_opt_outs::ActiveModel {
@@ -638,6 +640,7 @@ impl BoardStore {
             .await
             .map_err(BoardError::from)?;
         // ② 删订阅（后）
+        let last_message_id = self.max_seq_of(board_id, target_kind, &target).await;
         let del = board_subscriptions::Entity::delete_many()
             .filter(board_subscriptions::Column::BoardId.eq(board_id))
             .filter(board_subscriptions::Column::TargetKind.eq(target_kind))
@@ -646,7 +649,7 @@ impl BoardStore {
             .exec(self.conn())
             .await?;
         let _ = del;
-        Ok(())
+        Ok(SubscriptionState { subscribed: false, last_message_id })
     }
 
     // ---- 检索组（V1 必要集；聚合查询用原生语句 JsonValue 行） ----
@@ -706,6 +709,17 @@ impl BoardStore {
             });
         }
         Ok(out.into_iter().take(limit as usize).collect())
+    }
+
+    /// 频道名轻量列表（names_only 变体，codex GetChannelNames——大板省 token）。
+    pub async fn list_channel_names(&self, user_id: Uuid) -> BoardResult<Vec<String>> {
+        let board_id = self.board_id_of(user_id).await?;
+        let rows = db_entities::board::board_channels::Entity::find()
+            .filter(db_entities::board::board_channels::Column::BoardId.eq(board_id))
+            .order_by_asc(db_entities::board::board_channels::Column::Name)
+            .all(self.conn())
+            .await?;
+        Ok(rows.into_iter().map(|c| c.name).collect())
     }
 
     /// 线程列表（按 root 聚合：首帖 preview + 回复数 + 活动排序）。
@@ -875,6 +889,23 @@ impl BoardStore {
             .ok_or_else(|| BoardError::Invalid("用户板尚未创建（首次 post 时自动建）".into()))
     }
 
+    /// 目标的当前最大 seq（订阅增量读起点；空目标返回 0）。
+    async fn max_seq_of(&self, board_id: Uuid, target_kind: i16, target: &str) -> i64 {
+        let mut q = db_entities::board::board_posts::Entity::find()
+            .filter(db_entities::board::board_posts::Column::BoardId.eq(board_id));
+        q = match target_kind {
+            0 => q.filter(db_entities::board::board_posts::Column::Channel.eq(target)),
+            _ => q.filter(db_entities::board::board_posts::Column::Root.eq(target)),
+        };
+        q.order_by_desc(db_entities::board::board_posts::Column::Seq)
+            .one(self.conn())
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.seq)
+            .unwrap_or(0)
+    }
+
     /// 目标存在性校验（subscribe 前置：频道须存在 / thread 须为首帖）。
     async fn validate_target(
         &self,
@@ -930,6 +961,14 @@ pub mod board_posts_row {
         pub payload: String,
         pub created_at: chrono::DateTime<chrono::Utc>,
     }
+}
+
+/// 订阅/退订返回状态（codex 一手形态：last_message_id 为增量读起点——
+/// 订阅后模型从该 seq 之后检索，不必全量重读板历史）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SubscriptionState {
+    pub subscribed: bool,
+    pub last_message_id: i64,
 }
 
 /// 频道摘要（最近活动排序）。

@@ -18,7 +18,10 @@ pub use envelope::{
 };
 pub use error::{BoardError, BoardResult};
 pub use identity::{is_valid_channel_name, normalize_max_chars, normalize_page_limit, BoardIdentity};
-pub use store::{BoardStore, PostDestination, PostIn, PostMeta, DEFAULT_PAGE_LIMIT, MAX_PAYLOAD_BYTES};
+pub use store::{
+    BoardStore, PostDestination, PostIn, PostMeta, SubscriptionState, DEFAULT_PAGE_LIMIT,
+    MAX_PAYLOAD_BYTES,
+};
 
 /// pending kind 单值：board_post（CHECK 留扩展位，D9 树内通信走 SubagentHost.send）
 pub const PENDING_KIND_BOARD_POST: i16 = 1;
