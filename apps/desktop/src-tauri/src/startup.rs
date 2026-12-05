@@ -94,7 +94,19 @@ pub async fn wait_for_ready(addr: SocketAddr, timeout: Duration) -> bool {
 }
 
 /// 启动编排入口（setup 钩子调用）。成功时 WebView 已导航到内嵌服务并显示。
+/// 失败路径统一接错误页（Task 12 审查带账①：任何出口都保证窗口可见，进程可手动关闭），
+/// 并把真实错误回传给 setup 写 stderr。
 pub fn launch(app: &AppHandle) -> util::AppResult<()> {
+    let result = launch_inner(app);
+    if result.is_err()
+        && let Some(window) = app.get_webview_window("main")
+    {
+        show_failure(&window);
+    }
+    result
+}
+
+fn launch_inner(app: &AppHandle) -> util::AppResult<()> {
     let dir = data_dir(app);
     std::fs::create_dir_all(&dir).map_err(|e| {
         util::AppError::Internal(format!("数据目录创建失败 {}: {e}", dir.display()))
@@ -121,17 +133,35 @@ pub fn launch(app: &AppHandle) -> util::AppResult<()> {
         })
         .map_err(|e| util::AppError::Internal(format!("内嵌服务线程启动失败: {e}")))?;
 
-    let addr = addr_rx
-        .recv_timeout(BIND_TIMEOUT)
-        .map_err(|_| util::AppError::Internal("内嵌服务 5s 内未完成端口绑定".into()))?;
+    let addr = match addr_rx.recv_timeout(BIND_TIMEOUT) {
+        Ok(addr) => addr,
+        // 通道关闭 ⇒ 服务线程已退出且未回传地址（带账①：不吞 Disconnected）——
+        // 此刻线程必已结束，join 立即返回，取出真实错误回传。
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(match join.join() {
+                Ok(Ok(())) => util::AppError::Internal("内嵌服务提前退出且未绑定端口".into()),
+                Ok(Err(e)) => e,
+                Err(_) => util::AppError::Internal("内嵌服务线程异常终止（panic）".into()),
+            });
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // 5s 未完成端口绑定：cancel 通知服务线程走 §5.2 退出，避免无人收尸线程。
+            shutdown.cancel();
+            return Err(util::AppError::Internal(
+                "内嵌服务 5s 内未完成端口绑定".into(),
+            ));
+        }
+    };
 
     let server = EmbeddedServer {
         addr,
-        shutdown,
+        shutdown: shutdown.clone(),
         join,
     };
     let addr = server.addr;
     if EMBEDDED.set(server).is_err() {
+        // 带账②（理论不可达兜底）：cancel 已 spawn 的服务线程，避免线程泄漏。
+        shutdown.cancel();
         return Err(util::AppError::Internal("内嵌服务重复启动".into()));
     }
 
@@ -142,7 +172,7 @@ pub fn launch(app: &AppHandle) -> util::AppResult<()> {
     // 健康轮询（复用 tauri 自带 tokio runtime 阻塞执行，窗口保持隐藏，杜绝白屏竞态）。
     let ready = tauri::async_runtime::block_on(wait_for_ready(addr, READY_TIMEOUT));
     if !ready {
-        show_failure(&main_window);
+        // 错误页由外层 launch 统一展示，此处仅回传错误
         return Err(util::AppError::Internal(
             "内嵌服务健康检查超时（10s）".into(),
         ));
