@@ -4160,6 +4160,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "session"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "config",
+ "db-core",
+ "db-entities",
+ "db-migration",
+ "sea-orm",
+ "serde_json",
+ "storage",
+ "tokio",
+ "transcript",
+ "util",
+ "uuid",
+ "wire",
+]
+
+[[package]]
 name = "session-store"
 version = "0.1.0"
 dependencies = [

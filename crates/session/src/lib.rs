@@ -1,0 +1,243 @@
+//! 会话域：配置合并 / 两段式删除（archive→purge，事件级联在应用层）/ fork 前缀零复制。
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
+    QuerySelect, Set, TransactionTrait,
+};
+use util::{AppError, AppResult};
+use uuid::Uuid;
+
+pub struct SessionService {
+    db: db_core::Database,
+    transcript: transcript::TranscriptStore,
+}
+
+fn now_utc() -> sea_orm::prelude::DateTimeUtc {
+    chrono::Utc::now()
+}
+
+fn db_err(e: sea_orm::DbErr) -> AppError {
+    AppError::Database(e.to_string())
+}
+
+fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
+    wire::dto::SessionDto {
+        id: m.id.to_string(),
+        title: m.title.unwrap_or_default(), // phase3 定稿 title 非 Option（缺省空串）
+        model_id: m.model_id.map(|v| v.to_string()),
+        settings: m.settings.and_then(|v| serde_json::from_value(v).ok()), // 结构化为 SessionSettings
+        source: i32::from(m.source), // phase3 定稿 source i32（1 web / 2 desktop / 3 api）
+        fork_session_id: m.fork_session_id.map(|v| v.to_string()),
+        fork_ordinal: m.fork_ordinal,
+        created_at: m.created_at.to_rfc3339(),
+        last_active_at: m.last_active_at.to_rfc3339(), // RFC3339（列表 Page 游标同口径）
+        archived_at: m.archived_at.map(|v| v.to_rfc3339()),
+    }
+}
+
+impl SessionService {
+    pub fn new(db: db_core::Database, transcript: transcript::TranscriptStore) -> Self {
+        Self { db, transcript }
+    }
+
+    /// 建会话：应用层生成 UUIDv7，title 物化截断（§2.2）。
+    pub async fn create(
+        &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        title: Option<&str>,
+        model_id: Option<Uuid>,
+        source: i16,
+    ) -> AppResult<Uuid> {
+        let id = Uuid::now_v7();
+        let title = title.map(|t| t.chars().take(256).collect::<String>()); // 应用层物化截断（§2.2）
+        db_entities::sessions::ActiveModel {
+            id: Set(id),
+            tenant_id: Set(tenant_id),
+            owner_user_id: Set(owner_user_id),
+            title: Set(title),
+            model_id: Set(model_id),
+            settings: Set(None),
+            source: Set(source),
+            fork_session_id: Set(None),
+            fork_ordinal: Set(None),
+            last_active_at: Set(now_utc()),
+            created_at: Set(now_utc()),
+            updated_at: Set(now_utc()),
+            archived_at: Set(None),
+        }
+        .insert(self.db.conn())
+        .await
+        .map_err(db_err)?;
+        Ok(id)
+    }
+
+    pub async fn get(&self, tenant_id: Uuid, id: Uuid) -> AppResult<wire::dto::SessionDto> {
+        let m = db_entities::sessions::Entity::find_by_id(id)
+            .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        Ok(to_dto(m))
+    }
+
+    /// 列表分页：覆盖索引扫描，零 events 访问（§2.3）；last_active_at < before 增量翻页。
+    pub async fn list(
+        &self,
+        tenant_id: Uuid,
+        owner: Option<Uuid>,
+        limit: u64,
+        before_last_active: Option<String>,
+    ) -> AppResult<Vec<wire::dto::SessionDto>> {
+        let mut q = db_entities::sessions::Entity::find()
+            .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
+            .filter(db_entities::sessions::Column::ArchivedAt.is_null())
+            .order_by_desc(db_entities::sessions::Column::LastActiveAt)
+            .limit(limit);
+        if let Some(owner) = owner {
+            q = q.filter(db_entities::sessions::Column::OwnerUserId.eq(owner));
+        }
+        if let Some(before) = before_last_active {
+            // 游标为 to_dto 产出的 RFC3339 字符串（next_cursor 原样回传 ?before=）；
+            // parse_from_rfc3339 产出 FixedOffset，回灌 Utc 后与列同口径比较
+            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&before) {
+                q = q.filter(
+                    db_entities::sessions::Column::LastActiveAt.lt(t.with_timezone(&chrono::Utc)),
+                );
+            }
+        }
+        // 只读路径走读池（db-core §2.4：列表/回放等只读路径）
+        let rows = q.all(self.db.read_conn()).await.map_err(db_err)?;
+        Ok(rows.into_iter().map(to_dto).collect())
+    }
+
+    /// 更新：title 全量替换；model_id 覆盖切换；settings JSON 合并（浅合并键级覆盖，§2.2 settings 仅会话级覆盖项）。
+    /// 入参为 phase3 定稿 wire::dto::SessionPatch（title/model_id/settings 可选字段）。
+    pub async fn update(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        patch: wire::dto::SessionPatch,
+    ) -> AppResult<()> {
+        let m = self.find_model(tenant_id, id).await?;
+        // 合并 base 取自读出的行值（不依赖 into_active_model 产出的 ActiveValue 形态）
+        let merged_settings = patch.settings.map(|p| match &m.settings {
+            Some(base) => merge_json(base, &p),
+            None => p,
+        });
+        let mut am = m.into_active_model();
+        if let Some(t) = patch.title {
+            am.title = Set(Some(t.chars().take(256).collect()));
+        }
+        if let Some(model_id) = patch.model_id {
+            // phase3 定稿 SessionPatch 含 model_id（UUID 字符串；解析失败按清除覆盖处理，回落全局默认）
+            am.model_id = Set(Uuid::parse_str(&model_id).ok());
+        }
+        if let Some(merged) = merged_settings {
+            am.settings = Set(Some(merged));
+        }
+        am.updated_at = Set(now_utc());
+        am.update(self.db.conn()).await.map_err(db_err)?;
+        Ok(())
+    }
+
+    /// 两段式删除第一段：归档（软删）。幂等：已归档再归档无副作用。
+    pub async fn archive(&self, tenant_id: Uuid, id: Uuid) -> AppResult<()> {
+        let m = self.find_model(tenant_id, id).await?;
+        if m.archived_at.is_some() {
+            return Ok(());
+        }
+        let mut am = m.into_active_model();
+        am.archived_at = Set(Some(now_utc()));
+        am.update(self.db.conn()).await.map_err(db_err)?;
+        Ok(())
+    }
+
+    /// 两段式删除第二段：物理清除。session_events 为分区表无 FK（豁免②），级联在应用层执行
+    /// （phase2 权威 transcript 只有 append/read/fork——事件行删除走 db_entities；
+    /// 外置 blob 失去引用后成为孤儿，由 storage GC（scan_orphans/purge）异步回收）。
+    /// 单事务删 events+session 行（镜像 session-store::delete 的级联一致性）。
+    pub async fn purge(&self, tenant_id: Uuid, id: Uuid) -> AppResult<()> {
+        self.find_model(tenant_id, id).await?;
+        let txn = self.db.conn().begin().await.map_err(db_err)?;
+        db_entities::session_events::Entity::delete_many()
+            .filter(db_entities::session_events::Column::SessionId.eq(id))
+            .filter(db_entities::session_events::Column::TenantId.eq(tenant_id))
+            .exec(&txn)
+            .await
+            .map_err(db_err)?;
+        db_entities::sessions::Entity::delete_by_id(id)
+            .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
+            .exec(&txn)
+            .await
+            .map_err(db_err)?;
+        txn.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    /// fork：前缀共享零复制——新会话只记 (fork_session_id, fork_ordinal)（设计 §1.2 session 条目）。
+    pub async fn fork(
+        &self,
+        tenant_id: Uuid,
+        src_id: Uuid,
+        ordinal: i64,
+        owner_user_id: Uuid,
+    ) -> AppResult<Uuid> {
+        let src = self.find_model(tenant_id, src_id).await?;
+        // phase2 权威原语：transcript.fork 读 <=ordinal 前缀事件集，末条 ordinal 即有效上界
+        // （phase2 未提供 latest_ordinal——越界校验借前缀读取完成，低频操作可接受全前缀扫描）
+        let prefix = self.transcript.fork(src_id, ordinal).await?;
+        let latest = prefix.last().map(|e| e.ordinal).unwrap_or(0);
+        if ordinal < 0 || ordinal > latest {
+            return Err(AppError::Invalid(format!("fork 点越界：0..={latest}")));
+        }
+        let id = Uuid::now_v7();
+        let title = src.title.map(|t| format!("Fork: {t}"));
+        db_entities::sessions::ActiveModel {
+            id: Set(id),
+            tenant_id: Set(tenant_id),
+            owner_user_id: Set(owner_user_id),
+            title: Set(title),
+            model_id: Set(src.model_id),
+            settings: Set(src.settings),
+            source: Set(3), // fork 派生按 api 来源计
+            fork_session_id: Set(Some(src_id)),
+            fork_ordinal: Set(Some(ordinal)),
+            last_active_at: Set(now_utc()),
+            created_at: Set(now_utc()),
+            updated_at: Set(now_utc()),
+            archived_at: Set(None),
+        }
+        .insert(self.db.conn())
+        .await
+        .map_err(db_err)?;
+        Ok(id)
+    }
+
+    async fn find_model(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+    ) -> AppResult<db_entities::sessions::Model> {
+        db_entities::sessions::Entity::find_by_id(id)
+            .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)
+    }
+}
+
+/// JSON 对象浅合并（patch 键覆盖 base；非对象直接以 patch 为准）。
+fn merge_json(base: &serde_json::Value, patch: &serde_json::Value) -> serde_json::Value {
+    match (base, patch) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(p)) => {
+            let mut out = b.clone();
+            for (k, v) in p {
+                out.insert(k.clone(), v.clone());
+            }
+            serde_json::Value::Object(out)
+        }
+        _ => patch.clone(),
+    }
+}
