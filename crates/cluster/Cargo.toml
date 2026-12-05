@@ -25,3 +25,8 @@ db-core.workspace = true
 db-entities.workspace = true
 lease.workspace = true
 transcript.workspace = true
+
+[dev-dependencies]
+# 自引用开启 test-support：test_sqlite 夹具仅测试期编译（计划 2 定稿入口）
+db-core = { workspace = true, features = ["test-support"] }
+db-migration.workspace = true

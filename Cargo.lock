@@ -1459,6 +1459,7 @@ dependencies = [
  "config",
  "db-core",
  "db-entities",
+ "db-migration",
  "lease",
  "sea-orm",
  "serde",

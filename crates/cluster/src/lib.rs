@@ -2,7 +2,9 @@
 //! 分层定位（设计 §3.1）：发现要快要容忍过期（视图可能过期，非权威）；
 //! 成员资格权威在 consensus（Raft 集群配置）；业务强一致在共享 DB。
 pub mod discovery;
-pub mod node_sync; // 占位（Task 4 实现）
-pub mod router; // 占位（Task 4 写 MembershipView 消费，Task 8 扩展 SessionRouter）
+pub mod node_sync;
+pub mod router; // Task 4 提供 MembershipView 消费，Task 8 扩展 SessionRouter
 
 pub use discovery::{Discovery, NodeView};
+pub use node_sync::NodeSync;
+pub use router::MembershipView;
