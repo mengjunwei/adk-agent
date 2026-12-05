@@ -8,4 +8,5 @@ pub mod fallback;
 pub mod probe;
 
 pub use backend::{KvRedis, RedisCache, RedisPubSub, RedisQueue, parse_xread_group, stream_key};
+pub use fallback::{CacheWithFallback, HealthCheck, KvHealthProbe, LoadFn};
 pub use probe::{descriptor_from_probes, parse_server_kind, probe_backend};
