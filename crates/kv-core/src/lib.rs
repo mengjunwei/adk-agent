@@ -74,7 +74,8 @@ pub trait PubSub: Send + Sync {
     async fn subscribe(&self, channel: &str) -> AppResult<Subscription>;
 }
 
-/// FIFO 队列（V1 无消费者——二期 scheduler 域的首个消费者；届时评估 apalis）。
+/// FIFO 队列（无消费者预留，D9）：V1 零消费者；二期任务编排走 adk-rust 内置
+/// DurableRunStore/ScheduleStore，不消费本 trait——通用数据面预留。
 #[async_trait]
 pub trait Queue<V>: Send + Sync {
     async fn enqueue(&self, topic: &str, value: V) -> AppResult<()>;
