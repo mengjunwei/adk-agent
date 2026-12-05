@@ -93,7 +93,7 @@ adk-core = { version = "3.0.0", default-features = false }
 adk-model = { version = "3.0.0", default-features = false, features = ["openai", "anthropic"] }
 adk-agent = { version = "3.0.0", default-features = false }
 adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
-adk-session = { version = "3.0.0", default-features = false }
+adk-session = { version = "3.0.0", default-features = false, features = ["sqlite"] } # sqlite run store（DurableRunStore/ScheduleStore 后端）
 adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }
 # 外部依赖（服务端域新增，计划 4；reqwest/futures/sha2/tokio-stream/bytes 沿用上方既有声明）
 axum = { version = "0.8", features = ["multipart"] }
@@ -122,6 +122,8 @@ openraft = { version = "0.10", features = ["serde"] } # serde feature：RPC 类�
 rusqlite = { version = "0.43", features = ["bundled"] } # bundled：免系统 SQLite 依赖
 # sea-orm 沿用既有声明（不含 sqlx driver features）——集群共享 DB 以 PG 先行（D9），
 # 经 db-core 的 postgres feature 开启，不在根声明追加 sqlx-postgres。
+# —— 第 7 份计划（goal 无人值守）——
+goal = { path = "crates/goal" } # 目录 Task 4 落盘；postgres run store 经 goal/postgres 由 cluster 链透传，默认面零泄漏
 
 [workspace.lints.rust]
 unsafe_code = "warn"
