@@ -4,6 +4,7 @@
 pub mod builder;
 pub mod compaction;
 pub mod deps;
+pub mod history_compactor;
 pub mod hooks;
 pub mod identity;
 pub mod normalize;
@@ -14,6 +15,7 @@ pub mod translate;
 
 pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
 pub use deps::{AgentDeps, RunInput, SessionLease, StoreSessionLease};
+pub use history_compactor::SummarizingHistoryProcessor;
 pub use hooks::PlatformHooks;
 pub use identity::identity_of;
 pub use normalize::normalize_function_pairs;

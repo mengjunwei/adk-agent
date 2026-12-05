@@ -523,6 +523,9 @@ impl AgentService {
                 (resolved.context_window as usize) * 9 / 10,
                 3,
             )),
+            // 主动压缩 processor：serve 默认不启用（runner 0.8×窗口兜底）；
+            // 显式接入点留给会话配置域（阈值需低于 runner 阈值，best-practices §3.7）
+            summarizing_history_compactor: None,
         }
     }
 
