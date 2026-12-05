@@ -57,3 +57,40 @@ jobs:
           cargo test -p db-migration --features mysql,postgres
       - name: SQLite 全量（无容器段）
         run: cargo test -p db-migration -p db-core -p db-entities -p transcript -p lease
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: 9 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter web lint && pnpm --filter web fmt:check
+      - run: pnpm --filter web test -- --run
+      - run: pnpm --filter web build
+      # 长会话性能基准（5k 消息渲染树）：结果入日志（vitest 5 bench 模式默认拦 console，须禁拦截基线行才可见）；阈值告警待基线稳定后按 PR 收紧
+      - run: pnpm --filter web exec vitest bench --run --disableConsoleIntercept
+  desktop-compile:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Tauri Linux 系统依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: pnpm/action-setup@v4
+        with: { version: 9 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt,clippy" }
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile && pnpm --filter web build
+      - run: cargo clippy -p adk-desktop --all-targets -- -D warnings
+      - run: cargo test -p adk-desktop
