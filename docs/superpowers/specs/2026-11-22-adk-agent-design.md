@@ -35,6 +35,7 @@
 | D5 | 多租户 | **显式 tenant_id 列** + 自研租户作用域网关（兼作分片键） |
 | D6 | V1 范围 | MVP 分层：无知识库 RAG、无 IM 通道。MCP 属 V1 核心能力（plugin/skill 域依赖其客户端层），仅**前端管理页面**后置（管理 API 保留，前端页面二期） |
 | D7 | 架构方案 | **模块化单体 + 协议内核分层**（见 §1.0；否决微服务/微内核，防止实现向每域一服务漂移） |
+| D8 | 智能体内核 | **不自研内核——采用 adk-rust 框架**（crates.io 3.0.0，2026-12-05 拍板）：LLM provider（adk-core::Llm + adk-model 的 OpenAI 兼容/Anthropic 等 12 家）、运行循环（adk-runner：run/steer/interrupt）、工具（adk-core::Tool + adk-tool，含 MCP 客户端 McpToolset）、审批（adk-core ApprovalService/ApprovalStore + tool_confirmation 事件）、上下文压缩（IntraCompaction/CompactionConfig）、plugin/skill（adk-plugin/adk-skill）。自研范围收敛为平台层：数据层三库持久化、租户/权限/认证、HTTP/wire 协议、会话域服务、集群、桌面壳；内核侧只保留薄适配 crate（DB→provider 构造、SessionService 三库实现、ApprovalStore DB 实现、事件→wire SSE 翻译） |
 
 ## 0.2 选型依据（2026-11-22 查证；实现前须按 crates.io 复核版本）
 
@@ -50,6 +51,7 @@
 | 队列 | **V1 不引入 apalis**；周期任务由 Raft Leader 节点 tokio interval 驱动 | - | 周期任务轻量自持；二期 scheduler 域落地时再评估 apalis（trait 门面隔离 0.x 风险） |
 | Web 框架 | axum | 0.8 | SSE 一流支持；与 tower 生态协同 |
 | 桌面壳 | Tauri 2 | stable | 三桌面平台成熟；移动端为非目标 |
+| 智能体内核 | **adk-rust 框架**（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session 等） | **3.0.0**（cargo search 实查 2026-12-05） | 用户拍板（D8）：内核不自研。覆盖 LLM provider/运行循环 steer+interrupt/工具+MCP/审批/上下文压缩/plugin/skill；本地镜像 ../adk-rust-mirror 同版，API 以镜像源码为准 |
 
 ---
 
@@ -116,7 +118,7 @@ adk-agent/
 │  │  ├─ db-migration   sea-orm-migration 编号迁移（按后端分支、编译期嵌入、up/down）
 │  │  ├─ transcript     会话事件存储原语：append-only + ordinal 寻址 + 增量游标 + 前缀寻址
 │  │  │                 写入路径：大块先落 blob → 再提交 DB 事务（崩溃一致性见 §3.4）
-│  │  │                 消费者：agent-core（运行时事件写入）与 session（回放/级联删除）
+│  │  │                 消费者：agent（运行时事件写入）与 session（回放/级联删除）
 │  │  │                 fork 语义归 session，transcript 只提供前缀寻址原语
 │  │  └─ storage        object_store 封装：local / s3 按 feature 装配、key 规范、代理读、GC
 │  ├─ 缓存/集群协调层（可插拔）
@@ -131,23 +133,28 @@ adk-agent/
 │  │  └─ consensus      openraft 强一致元数据 + Leader 选举（仅 cluster profile）
 │  │                    RaftStorage 自研实现（Raft log/state 落节点本地独立 SQLite 文件，
 │  │                    PRAGMA synchronous=FULL；见 §3.2 风险），业务零直接依赖
-│  ├─ Agent 内核层（平台无关）
+│  ├─ Agent 内核层（平台无关；D8——框架采用 adk-rust 3.0.0，本层自研仅薄适配）
 │  │  ├─ wire           对外协议：REST DTO + SSE 事件枚举 + PROTOCOL_VERSION + serde alias
-│  │  │                 ts-rs + schemars 导出 TS / JSON Schema（前后端唯一类型源）
-│  │  ├─ llm-core       Provider trait（chat/embedding）+ 模型三级解析 + usage 口径 + 退避重试
-│  │  ├─ llm-openai     OpenAI Compatible + Responses 端点协商（流式 usage 线序自修复）
-│  │  ├─ llm-anthropic  Anthropic Messages 客户端
-│  │  ├─ agent-core     会话状态机：单飞行 turn + steer 打断/移除 + RunRegistry
-│  │  │                 （进程内存视图；跨节点互斥事实在 session_assignments 表 + 租约）
-│  │  │                 经 transcript 写入事件
-│  │  ├─ context        窗口治理：软硬闸压缩（0.95×窗口）+ prompt 三段缓存布局 + token 高水位
-│  │  ├─ tools          工具框架：ToolSpec / Router / 并发策略（只读并发副作用串行）
-│  │  │                 / 输出治理三段管线（压缩→截断→脱敏）/ 审批上下文回调
-│  │  ├─ builtin-tools  code 五件套（unified diff + 同文件写锁）/ shell / screenshot / ask_user / env_probe
-│  │  ├─ mcp-client     MCP 客户端核心（L2，agent 工具集运行时能力）：transport（stdio 子进程
-│  │  │                 + StreamableHTTP）/ 连接池惰性建连 / 健康回收 / mcp__{slug}__{tool}
-│  │  │                 命名空间挂载；消费方为 tools 路由与二期 plugin/skill（L3→L2 合法依赖）
-│  │  └─ attachments    入站多模态归一化：图片长边降采样、文档抽取转 Markdown（后端 feature 门控）
+│  │  │                 ts-rs + schemars 导出 TS / JSON Schema（前后端唯一类型源，自研）
+│  │  ├─ llm            模型解析与 provider 构造薄适配：ModelSource 三级解析（DB llm_providers/
+│  │  │                 llm_models → adk_model::OpenAICompatible / AnthropicConfig 等构造）；
+│  │  │                 provider 接口唯一源为 adk-core::Llm（不自研 trait）
+│  │  ├─ agent          运行服务薄适配：adk-runner Runner 装配（run/steer/interrupt）
+│  │  │                 + adk-core Event → wire SSE 事件翻译 + 经 transcript 持久化
+│  │  │                 + 会话互斥（进程内存视图；事实在 session_assignments 表 + 租约）
+│  │  ├─ session-store  adk-session SessionService trait 的三库实现（SQLite/MySQL/PG，
+│  │  │                 后端为 transcript/session_events；MySQL 无内置后端属自研适配点）
+│  │  ├─ tools          工具装配薄适配：adk-core::Tool/Toolset 注册、并发策略、输出治理
+│  │  │                 三段管线（压缩→截断→脱敏）/ 审批回调桥（ApprovalStore 注入）
+│  │  ├─ builtin-tools  code 五件套（unified diff + 同文件写锁）/ shell / screenshot / ask_user
+│  │  │                 / env_probe——adk-core::Tool（FunctionTool）实现
+│  │  ├─ mcp-client     （已删除自研）MCP 客户端能力 = adk-tool::mcp::McpToolset（rmcp：
+│  │  │                 stdio 子进程 + StreamableHTTP + OAuth2），L2 运行时挂载；
+│  │  │                 消费方为 tools 与二期 plugin/skill
+│  │  ├─ context        （已删除自研）窗口治理 = adk IntraCompactionConfig + runner
+│  │  │                 CompactionConfig 装配（server-core 注入，含 token 高水位策略）
+│  │  └─ attachments    入站多模态归一化：图片长边降采样、文档抽取转 Markdown，
+│  │                    输出映射到 adk-core Part 变体（后端 feature 门控）
 │  ├─ 安全域（平台 crate 按 target 裁剪）
 │  │  ├─ approval       三层管线：ShellRule 匹配 → 会话审批策略 → 沙箱调度
 │  │  │                 常驻审批规则（工具声明指纹失效、offered-only 复核）
@@ -160,7 +167,7 @@ adk-agent/
 │  │  ├─ authz          组织树 / 角色 / 授权簿 grants / 祖孙闭包继承 / 六步判定 + 短 TTL 缓存
 │  │  ├─ session        会话服务：配置合并 / 历史回放 / fork 语义 / 级联删除（FK 化）
 │  │  ├─ mcp            MCP 域服务（L3，仅管理面）：mcp_servers 配置 CRUD 服务与 REST、
-│  │  │                 probe 连通性探测、bus 变更失效广播；配置消费走内核 mcp-client
+│  │  │                 probe 连通性探测、bus 变更失效广播；配置消费走 adk-tool McpToolset
 │  │  │                 （初始配置经 admin-cli 导入；前端管理页二期，范围见 D6）
 │  │  ├─ artifact       出站产物：截图 / 生成文件归属校验、代理读、生命周期回收
 │  │  └─ audit          审计记录服务 + 分区归档（实现 AuditRecorder 接口——接口定义在
@@ -184,7 +191,7 @@ adk-agent/
 |---|---|---|
 | 基础设施 | L0 | 不依赖任何上层；层内允许 util←config/telemetry 等单向细依赖 |
 | 数据与持久化、缓存/集群协调 | L1（基础设施上层） | transcript→storage、transcript→lease 允许（同层内单向）；不依赖内核/域 |
-| Agent 内核 | L2 | 依赖 L0/L1；内核 crate 间单向（agent-core→context/tools/llm-core） |
+| Agent 内核 | L2 | 依赖 L0/L1；内核 crate 间单向（agent→tools/llm；session-store→transcript） |
 | 业务域 | L3 | 依赖 L0-L2；**域间禁止横向依赖**（共享抽内核或基础设施） |
 | 装配 | L4 | 只被 bins/apps 依赖；依赖全部下层 |
 
@@ -203,9 +210,9 @@ adk-agent/
 
 | feature（bins/server 上） | 拉入的 crate | 关闭影响 |
 |---|---|---|
-| `agent`（不可关） | agent-core/context/tools/builtin-tools/**mcp-client**/llm-core/llm-openai/llm-anthropic/wire/session/transcript | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
+| `agent`（不可关） | agent/llm/tools/builtin-tools/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
 | `auth`（不可关） | authn/authz/db-* | 认证与租户隔离基座，恒开 |
-| `mcp` | mcp | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（内核 mcp-client 随 `agent` 恒开）；plugin/skill（二期，feature 图声明 `= ["mcp"]`）依赖此管理面 |
+| `mcp` | mcp | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；plugin/skill（二期，feature 图声明 `= ["mcp"]`）依赖此管理面 |
 | `attachments` | attachments/artifact | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
 | `audit` | audit | 审计 tower layer 无注册者，自动 no-op |
 | `sandbox-*` | approval/sandbox-{linux,windows,macos} | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |
@@ -665,7 +672,7 @@ telemetry：tracing + OTLP；bus 在 PubSub 载荷注入/提取 W3C trace contex
 
 ## 7. 二期路线图（trait 扩展点已预留；本清单为二期范围的唯一权威源，散落各章的"二期"标注以本清单为准）
 
-multi-agent 子代理树（agent_path 列已预留；子代理活动流/goal SSE 事件随之回归）→ scheduler（届时评估 apalis，Queue trait 的首个消费者）/goal/board → memory/skill/plugin（依赖内核 mcp-client，V1 已就位）→ project 共享工作区 + worktree → a2a/acp → channel（IM 通道接入）→ kb + vector（若届时需要）→ 移动端评估 → i18n/配额限流 → **管理面前端页面（组织/角色/用户/租户/授权/规则/审计检索/MCP 管理，API 均已就位）** → kv-disk（redb 离线持久后端）→ L4 分析卸载（exporter trait / Parquet）。
+multi-agent 子代理树（agent_path 列已预留；子代理活动流/goal SSE 事件随之回归）→ scheduler（届时评估 apalis，Queue trait 的首个消费者）/goal/board → memory/skill/plugin（依赖内核 MCP 客户端（adk-tool McpToolset），V1 已就位）→ project 共享工作区 + worktree → a2a/acp → channel（IM 通道接入）→ kb + vector（若届时需要）→ 移动端评估 → i18n/配额限流 → **管理面前端页面（组织/角色/用户/租户/授权/规则/审计检索/MCP 管理，API 均已就位）** → kv-disk（redb 离线持久后端）→ L4 分析卸载（exporter trait / Parquet）。
 
 ## 8. 风险与对策
 
@@ -686,11 +693,11 @@ multi-agent 子代理树（agent_path 列已预留；子代理活动流/goal SSE
 
 | 功能域 | 归属 crate | V1 |
 |---|---|---|
-| SSE 流式对话 / 单活跃 run / steer | wire + agent-core + http-api | ✅（13 种事件，落库映射见 §4.1） |
-| 上下文压缩 / prompt 三段缓存 | context | ✅ |
+| SSE 流式对话 / 单活跃 run / steer | wire + agent（adk-runner） + http-api | ✅（13 种事件，落库映射见 §4.1） |
+| 上下文压缩 | adk IntraCompaction + runner CompactionConfig | ✅ |
 | code 五件套 / shell / 输出治理 | tools + builtin-tools | ✅ |
 | 三层命令安全 + 常驻审批 | approval + sandbox* | ✅ |
-| 多模型供应商（AES 密钥/探测） | llm-core/openai/anthropic | ✅ |
+| 多模型供应商（AES 密钥/探测） | llm 适配（adk-model OpenAI 兼容/Anthropic 等） | ✅ |
 | 认证 / 组织权限 / 多租户 | authn + authz | ✅ |
 | MCP 客户端集成 | mcp | ✅（核心集成+管理 API；前端管理页二期） |
 | 截图/上传/产物 | artifact + attachments + storage | ✅ |
