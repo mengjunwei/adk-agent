@@ -236,3 +236,66 @@ async fn fork_shares_prefix_zero_copy() {
         .unwrap_or_else(|e| panic!("事件读取失败: {e}"));
     assert_eq!(events.len(), 2);
 }
+
+#[tokio::test]
+async fn update_settings_merges_object_keys() {
+    // Object/Object 浅合并：base 保留其他键、patch 键覆盖（merge_json 核心分支回归防线）
+    let (svc, tenant, owner, _) = setup().await;
+    let id = svc
+        .create(tenant, owner, Some("合并"), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    // 先注入 base settings（thinkingLevel + approvalPolicy），再打只含 thinkingLevel 的补丁
+    svc.update(
+        tenant,
+        id,
+        wire::dto::SessionPatch {
+            title: None,
+            model_id: None,
+            settings: Some(serde_json::json!({"thinkingLevel":"low","approvalPolicy":"always"})),
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("base 注入失败: {e}"));
+    svc.update(
+        tenant,
+        id,
+        wire::dto::SessionPatch {
+            title: None,
+            model_id: None,
+            settings: Some(serde_json::json!({"thinkingLevel":"high"})),
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("更新失败: {e}"));
+    let dto = svc
+        .get(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("读取失败: {e}"));
+    let settings = dto.settings.expect("settings 应存在");
+    assert_eq!(settings.thinking_level, Some("high".into()), "patch 键覆盖");
+    assert_eq!(
+        settings.approval_policy,
+        Some("always".into()),
+        "base 其他键保留"
+    );
+}
+
+#[tokio::test]
+async fn fork_truncates_long_title_within_column_limit() {
+    // 源标题超长时 fork 标题物化截断（VARCHAR(256)，MySQL/PG 严格模式不炸）
+    let (svc, tenant, owner, _ts) = setup().await;
+    let src = svc
+        .create(tenant, owner, Some(&"长".repeat(300)), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    let forked = svc
+        .fork(tenant, src, 0, owner)
+        .await
+        .unwrap_or_else(|e| panic!("fork 失败: {e}"));
+    let dto = svc
+        .get(tenant, forked)
+        .await
+        .unwrap_or_else(|e| panic!("读取失败: {e}"));
+    assert!(dto.title.chars().count() <= 256, "fork 标题不得超列宽");
+}

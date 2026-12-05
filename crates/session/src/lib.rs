@@ -192,7 +192,11 @@ impl SessionService {
             return Err(AppError::Invalid(format!("fork 点越界：0..={latest}")));
         }
         let id = Uuid::now_v7();
-        let title = src.title.map(|t| format!("Fork: {t}"));
+        // title 列 VARCHAR(256)：先物化截断源标题再拼前缀（前缀 "Fork: " 6 字符），
+        // 防 MySQL/PG 严格模式插入失败
+        let title = src
+            .title
+            .map(|t| format!("Fork: {}", t.chars().take(250).collect::<String>()));
         db_entities::sessions::ActiveModel {
             id: Set(id),
             tenant_id: Set(tenant_id),
