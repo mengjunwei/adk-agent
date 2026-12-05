@@ -549,6 +549,23 @@ impl adk_core::Tool for ApprovalShellTool {
                 Err(adk_tool_error(&format!("shell 命令被规则拒绝：{reason}")))
             }
             Ok(approval::Verdict::Ask) => {
+                // standing 规则短路（P2-4，best-practices §8）：'总是允许此类命令'
+                // 命中 → 直接执行（不产生 tool_confirmation actions → 不弹卡、不进
+                // Held、不登记 pending；命中审计以 tracing 为准，audit 面透传登记
+                // deviations）。Deny 已先行返回，standing 永不覆盖显式拒绝。
+                if let Ok(Some(approval::Verdict::Allow)) = self
+                    .gate
+                    .standing_allow(session_id, user_id, self.inner.name(), &cmd)
+                    .await
+                {
+                    tracing::info!(
+                        session_id = %session_id,
+                        user_id = %user_id,
+                        tool = %self.inner.name(),
+                        "standing 规则命中，shell 命令直接放行（不经审批卡）"
+                    );
+                    return self.inner.execute(ctx, args).await;
+                }
                 // 审批通道存在性检查（assemble 段注入确认桥；通道缺席 = 审批未启用，
                 // 人工确认不可达）。桥对象本身不再被工具内联调用——决定轮询改由框架
                 // resume 重入承担（confirmation_decision_available 无 approval_store
