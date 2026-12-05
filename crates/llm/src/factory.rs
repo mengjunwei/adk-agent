@@ -1,0 +1,48 @@
+//! ResolvedModel → adk_model provider 构造（唯一接口 adk_core::Llm）。
+use std::sync::Arc;
+
+use adk_core::Llm;
+use util::{AppError, AppResult};
+
+use crate::source::{ProviderProtocol, ResolvedModel};
+
+pub struct ProviderFactory;
+
+impl ProviderFactory {
+    /// 按协议分派构造 provider；构造失败统一为"模型不可用"语义（4301 由调用方落到信封）。
+    /// test-support feature 下优先返回 `test_support::install_default` 注册的全局 mock
+    /// （端到端测试无需 seed provider 行；生产构建不含该分支）。
+    pub fn build(m: &ResolvedModel) -> AppResult<Arc<dyn Llm>> {
+        #[cfg(feature = "test-support")]
+        if let Some(mock) = crate::test_support::default_mock() {
+            return Ok(mock);
+        }
+        #[allow(unused_variables)]
+        match m.protocol {
+            ProviderProtocol::OpenAiCompatible => {
+                // 证据：adk-model/src/openai_compatible.rs:86（new(api_key, model)）、:106（with_base_url）、
+                //       :450（OpenAICompatible::new(config) -> Result<Self, AdkError>）、:947（impl Llm）
+                let cfg =
+                    adk_model::OpenAICompatibleConfig::new(m.api_key.clone(), m.model_key.clone())
+                        .with_base_url(m.base_url.clone());
+                let client = adk_model::OpenAICompatible::new(cfg).map_err(map_adk)?;
+                Ok(Arc::new(client))
+            }
+            ProviderProtocol::Anthropic => {
+                // 证据：adk-model/src/anthropic/config.rs:244（new(api_key, model)）、:280（with_base_url）、
+                //       adk-model/src/anthropic/client.rs:137（AnthropicClient::new）、:717（impl Llm）
+                let cfg = adk_model::anthropic::AnthropicConfig::new(
+                    m.api_key.clone(),
+                    m.model_key.clone(),
+                )
+                .with_base_url(m.base_url.clone());
+                let client = adk_model::AnthropicClient::new(cfg).map_err(map_adk)?;
+                Ok(Arc::new(client))
+            }
+        }
+    }
+}
+
+fn map_adk(e: adk_core::AdkError) -> AppError {
+    AppError::Validation(format!("provider 构造失败：{} {}", e.code, e.message))
+}
