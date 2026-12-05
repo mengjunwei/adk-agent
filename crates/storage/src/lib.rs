@@ -14,6 +14,9 @@ use object_store::path::Path;
 use tokio_stream::StreamExt as _;
 use util::{AppError, AppResult};
 
+/// 句柄可克隆（inner 为 Arc<dyn ObjectStore>）：归档等路径需把存储句柄复制给
+/// TranscriptStore 等协作者（audit 域 archive_session_events 先例）。
+#[derive(Clone)]
 pub struct ObjectStorage {
     inner: Arc<dyn ObjectStore>,
 }

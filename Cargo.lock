@@ -704,6 +704,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "audit"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "config",
+ "db-core",
+ "db-entities",
+ "db-migration",
+ "futures",
+ "http-api",
+ "inventory",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "storage",
+ "tokio",
+ "transcript",
+ "util",
+ "util-redact",
+ "uuid",
+]
+
+[[package]]
 name = "authn"
 version = "0.1.0"
 dependencies = [
