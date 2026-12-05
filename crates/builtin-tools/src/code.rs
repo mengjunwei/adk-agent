@@ -1,0 +1,276 @@
+//! code 五件套（设计 §4.2 builtin-tools）：read/write/edit/glob/grep。
+//! 全部经 OutputGovernor 三段治理；write/edit 持同文件写锁并回显 unified diff。
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use adk_core::{Tool, ToolContext, ToolEffect};
+use adk_tool::FunctionTool;
+use serde_json::{Value, json};
+use similar::TextDiff;
+
+use crate::locks::FileLocks;
+use tools::OutputGovernor;
+
+/// glob 模式分隔符归一化：Windows 路径的反斜杠在 glob 模式中是字面量，统一转 `/`。
+fn glob_pattern(root: &Path, sub: &str) -> String {
+    format!(
+        "{}/{}",
+        root.to_string_lossy().replace('\\', "/"),
+        sub.replace('\\', "/")
+    )
+}
+
+/// root 外路径一律拒绝（防目录穿越）。
+///
+/// 先按规范路径校验（文件已存在时的权威判定）；文件尚不存在（write 新建）时
+/// 回退为词法校验：相对 root 逐组件扫描，出现逃出 root 的 `..` 即拒绝。
+fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let joined = root.join(rel);
+    let canon_root = root.canonicalize().map_err(|e| e.to_string())?;
+    match joined.canonicalize() {
+        Ok(canon) => {
+            if !canon.starts_with(&canon_root) {
+                return Err("路径越界：必须位于工作目录内".into());
+            }
+            Ok(canon)
+        }
+        Err(_) => {
+            // 不存在的路径：词法校验（供 write_file 新建文件）
+            if lexical_escapes(&canon_root, &joined) {
+                return Err("路径越界：必须位于工作目录内".into());
+            }
+            Ok(joined)
+        }
+    }
+}
+
+/// 词法判定 `joined` 是否逃出 `root`（`..` 组件弹出 root 前缀即越界）。
+fn lexical_escapes(root: &Path, joined: &Path) -> bool {
+    let root_len = root.components().count();
+    for (i, comp) in joined.components().enumerate() {
+        if i < root_len {
+            continue; // root 前缀段
+        }
+        if matches!(comp, Component::ParentDir) {
+            return true;
+        }
+    }
+    false
+}
+
+/// unified diff（`-`/`+` 前缀行，供 edit/write 回显）。
+pub fn unified_diff(before: &str, after: &str) -> String {
+    let diff = TextDiff::from_lines(before, after);
+    diff.unified_diff().context_radius(2).to_string()
+}
+
+pub fn code_tools(
+    root: PathBuf,
+    locks: Arc<FileLocks>,
+    governor: Arc<OutputGovernor>,
+) -> Vec<Arc<dyn Tool>> {
+    let mut out: Vec<Arc<dyn Tool>> = Vec::new();
+
+    // read_file
+    {
+        let root = root.clone();
+        let gov = governor.clone();
+        out.push(Arc::new(
+            FunctionTool::new(
+                "read_file",
+                "读取工作目录内文件（可选行号区间）",
+                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                    let root = root.clone();
+                    let gov = gov.clone();
+                    async move {
+                        let rel = args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let path = resolve(&root, rel).map_err(crate::err::input_err)?;
+                        let text = std::fs::read_to_string(&path)
+                            .map_err(|e| crate::err::input_err(e.to_string()))?;
+                        let start =
+                            args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                        let end = args
+                            .get("end_line")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(u64::MAX) as usize;
+                        let body: String = text
+                            .lines()
+                            .enumerate()
+                            .map(|(n, l)| (n + 1, l))
+                            .filter(|(n, _)| *n >= start && *n <= end)
+                            .map(|(_, l)| l.to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        Ok(json!({ "content": gov.govern(&body) }))
+                    }
+                },
+            )
+            .with_read_only(true)
+            .with_concurrency_safe(true)
+            .with_effect(ToolEffect::ReadOnly),
+        ));
+    }
+
+    // write_file
+    {
+        let root = root.clone();
+        let locks = locks.clone();
+        let gov = governor.clone();
+        out.push(Arc::new(
+            FunctionTool::new(
+                "write_file",
+                "写入工作目录内文件（回显 unified diff）",
+                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                    let root = root.clone();
+                    let locks = locks.clone();
+                    let gov = gov.clone();
+                    async move {
+                        let rel = args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let content = args
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let path = resolve(&root, rel).map_err(crate::err::input_err)?;
+                        let _guard = locks.lock(&path).await;
+                        let before = std::fs::read_to_string(&path).unwrap_or_default();
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| crate::err::internal_err(e.to_string()))?;
+                        }
+                        std::fs::write(&path, content)
+                            .map_err(|e| crate::err::internal_err(e.to_string()))?;
+                        let diff = unified_diff(&before, content);
+                        Ok(json!({ "diff": gov.govern(&diff), "bytes": content.len() }))
+                    }
+                },
+            )
+            .with_effect(ToolEffect::NonIdempotent),
+        ));
+    }
+
+    // edit_file
+    {
+        let root = root.clone();
+        let locks = locks.clone();
+        let gov = governor.clone();
+        out.push(Arc::new(
+            FunctionTool::new(
+                "edit_file",
+                "替换文件中的目标串（回显 unified diff）",
+                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                    let root = root.clone();
+                    let locks = locks.clone();
+                    let gov = gov.clone();
+                    async move {
+                        let rel = args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let old = args.get("old").and_then(|v| v.as_str()).unwrap_or_default();
+                        let new = args.get("new").and_then(|v| v.as_str()).unwrap_or_default();
+                        let path = resolve(&root, rel).map_err(crate::err::input_err)?;
+                        let _guard = locks.lock(&path).await;
+                        let before = std::fs::read_to_string(&path)
+                            .map_err(|e| crate::err::input_err(e.to_string()))?;
+                        let hits = before.matches(old).count();
+                        if hits != 1 {
+                            return Err(crate::err::input_err(format!(
+                                "目标串命中 {hits} 次，必须恰好 1 次"
+                            )));
+                        }
+                        let after = before.replace(old, new);
+                        std::fs::write(&path, &after)
+                            .map_err(|e| crate::err::internal_err(e.to_string()))?;
+                        let diff = unified_diff(&before, &after);
+                        Ok(json!({ "diff": gov.govern(&diff) }))
+                    }
+                },
+            )
+            .with_effect(ToolEffect::NonIdempotent),
+        ));
+    }
+
+    // glob_files
+    {
+        let root = root.clone();
+        out.push(Arc::new(
+            FunctionTool::new(
+                "glob_files",
+                "按 glob 列出工作目录内文件",
+                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                    let root = root.clone();
+                    async move {
+                        let pattern = args
+                            .get("pattern")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let limit =
+                            args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                        let full = glob_pattern(&root, pattern);
+                        let mut hits = Vec::new();
+                        for entry in
+                            glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))?
+                        {
+                            let Ok(p) = entry else { continue };
+                            if let Ok(rel) = p.strip_prefix(&root) {
+                                hits.push(rel.to_string_lossy().to_string());
+                                if hits.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(json!({ "matches": hits }))
+                    }
+                },
+            )
+            .with_read_only(true)
+            .with_concurrency_safe(true)
+            .with_effect(ToolEffect::ReadOnly),
+        ));
+    }
+
+    // grep_files
+    {
+        let root = root.clone();
+        out.push(Arc::new(
+            FunctionTool::new("grep_files", "正则搜索工作目录内文件内容", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                let root = root.clone();
+                async move {
+                    let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or_default();
+                    let re = regex::Regex::new(pattern).map_err(|e| crate::err::input_err(e.to_string()))?;
+                    let sub = args.get("glob").and_then(|v| v.as_str()).unwrap_or("**/*");
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                    let mut hits = Vec::new();
+                    let full = glob_pattern(&root, sub);
+                    for entry in glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))? {
+                        let Ok(p) = entry else { continue };
+                        if !p.is_file() { continue; }
+                        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+                        for (i, line) in text.lines().enumerate() {
+                            if re.is_match(line) {
+                                hits.push(json!({
+                                    "path": p.strip_prefix(&root).map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                                    "line": i + 1,
+                                    "text": line.chars().take(200).collect::<String>(),
+                                }));
+                                if hits.len() >= limit { return Ok(json!({ "matches": hits })); }
+                            }
+                        }
+                    }
+                    Ok(json!({ "matches": hits }))
+                }
+            })
+            .with_read_only(true)
+            .with_concurrency_safe(true)
+            .with_effect(ToolEffect::ReadOnly),
+        ));
+    }
+
+    out
+}

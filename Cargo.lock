@@ -809,6 +809,7 @@ version = "0.1.0"
 dependencies = [
  "adk-core",
  "adk-tool",
+ "async-trait",
  "base64 0.22.1",
  "dashmap",
  "glob",

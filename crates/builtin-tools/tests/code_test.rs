@@ -1,0 +1,173 @@
+//! code 五件套行为测试（临时目录，不触网）。
+use std::sync::Arc;
+
+use adk_core::{Tool, ToolContext};
+use builtin_tools::{FileLocks, code_tools};
+use tools::OutputGovernor;
+use util_redact::Redactor;
+
+/// 简易 ToolContext 测试替身（形态同 crates/tools/tests/registry_test.rs）。
+struct StubCtx {
+    content: adk_core::Content,
+}
+
+impl StubCtx {
+    fn new() -> Self {
+        Self {
+            content: adk_core::Content::new("user"),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl adk_core::ReadonlyContext for StubCtx {
+    fn invocation_id(&self) -> &str {
+        "inv"
+    }
+    fn agent_name(&self) -> &str {
+        "root"
+    }
+    fn user_id(&self) -> &str {
+        "u"
+    }
+    fn app_name(&self) -> &str {
+        "a"
+    }
+    fn session_id(&self) -> &str {
+        "s"
+    }
+    fn branch(&self) -> &str {
+        ""
+    }
+    fn user_content(&self) -> &adk_core::Content {
+        &self.content
+    }
+}
+#[async_trait::async_trait]
+impl adk_core::CallbackContext for StubCtx {
+    fn artifacts(&self) -> Option<Arc<dyn adk_core::Artifacts>> {
+        None
+    }
+}
+#[async_trait::async_trait]
+impl ToolContext for StubCtx {
+    fn function_call_id(&self) -> &str {
+        "call-1"
+    }
+    fn actions(&self) -> adk_core::EventActions {
+        adk_core::EventActions::default()
+    }
+    fn set_actions(&self, _a: adk_core::EventActions) {}
+    async fn search_memory(&self, _q: &str) -> adk_core::Result<Vec<adk_core::MemoryEntry>> {
+        Ok(vec![])
+    }
+}
+
+fn tools_under(root: &std::path::Path) -> Vec<Arc<dyn Tool>> {
+    code_tools(
+        root.to_path_buf(),
+        Arc::new(FileLocks::new()),
+        Arc::new(OutputGovernor::new(4096, Redactor::new())),
+    )
+}
+
+fn find<'a>(tools: &'a [Arc<dyn Tool>], name: &str) -> Option<&'a Arc<dyn Tool>> {
+    tools.iter().find(|t| t.name() == name)
+}
+
+#[tokio::test]
+async fn write_read_edit_roundtrip_with_diff() {
+    let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx::new());
+
+    let w = match find(&tools, "write_file") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    let out = w
+        .execute(
+            ctx.clone(),
+            serde_json::json!({"path": "a.txt", "content": "hello"}),
+        )
+        .await;
+    assert!(out.is_ok(), "写入成功：{:?}", out.err());
+
+    let r = match find(&tools, "read_file") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    let got = r
+        .execute(ctx.clone(), serde_json::json!({"path": "a.txt"}))
+        .await;
+    let text = got.map(|v| v.to_string()).unwrap_or_default();
+    assert!(text.contains("hello"), "读回内容一致：{text}");
+
+    let e = match find(&tools, "edit_file") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    let out = e
+        .execute(
+            ctx.clone(),
+            serde_json::json!({"path": "a.txt", "old": "hello", "new": "world"}),
+        )
+        .await;
+    let rendered = out.map(|v| v.to_string()).unwrap_or_default();
+    assert!(
+        rendered.contains("-hello") || rendered.contains("+world"),
+        "返回 unified diff：{rendered}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn path_escape_is_rejected() {
+    let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx::new());
+    let r = match find(&tools, "read_file") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    let out = r
+        .execute(ctx, serde_json::json!({"path": "../../etc/passwd"}))
+        .await;
+    assert!(out.is_err(), "root 外路径必须拒绝");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn glob_and_grep_find_content() {
+    let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(root.join("sub")).ok();
+    std::fs::write(root.join("sub/x.rs"), "fn main() { /* TODO */ }").ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx::new());
+
+    let g = match find(&tools, "glob_files") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    let out = g
+        .execute(ctx.clone(), serde_json::json!({"pattern": "**/*.rs"}))
+        .await
+        .unwrap_or(serde_json::json!([]));
+    assert!(out.to_string().contains("x.rs"), "glob 命中：{out}");
+
+    let q = match find(&tools, "grep_files") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    let out = q
+        .execute(
+            ctx,
+            serde_json::json!({"pattern": "TODO", "glob": "**/*.rs"}),
+        )
+        .await
+        .unwrap_or(serde_json::json!([]));
+    assert!(out.to_string().contains("TODO"), "grep 命中：{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}

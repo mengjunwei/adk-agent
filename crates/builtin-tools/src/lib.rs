@@ -1,1 +1,54 @@
-//! 内置工具集：基于 adk_tool 原生实现补齐文件/代码执行/截图等内置工具（设计 §1.2 内核层 builtin-tools）。
+//! 内置工具集（设计 §1.2 内核层 builtin-tools）：code 五件套 + shell + screenshot
+//! + ask_user + env_probe，全部 adk_tool::FunctionTool 实现。
+//!
+//! 沙箱与截屏能力经窄 trait 注入（ShellExecutor / ScreenCapturer），实现方在 L3。
+pub mod ask_user;
+pub mod code;
+mod err;
+pub mod locks;
+pub mod probe;
+pub mod shell;
+
+#[cfg(feature = "screenshot")]
+pub mod screen;
+
+pub use ask_user::ask_user_tool;
+pub use code::{code_tools, unified_diff};
+pub use locks::FileLocks;
+pub use probe::env_probe_tool;
+pub use shell::{ShellExecutor, ShellOutput, shell_tool};
+
+#[cfg(feature = "screenshot")]
+pub use screen::{CaptureOutput, ScreenCapturer, screenshot_tool};
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tools::{OutputGovernor, ToolRegistry};
+
+/// builtin-tools 的装配配置（L4 serve 注入实际执行器）。
+pub struct BuiltinConfig {
+    pub root: PathBuf,
+    pub governor: Arc<OutputGovernor>,
+    pub shell: Option<Arc<dyn ShellExecutor>>,
+    #[cfg(feature = "screenshot")]
+    pub capturer: Option<Arc<dyn ScreenCapturer>>,
+}
+
+/// 一次装配全部内置工具。
+pub fn build_registry(cfg: BuiltinConfig) -> ToolRegistry {
+    let mut reg = ToolRegistry::new().with_name("builtin");
+    for t in code_tools(cfg.root, Arc::new(FileLocks::new()), cfg.governor.clone()) {
+        reg.register(t);
+    }
+    if let Some(exec) = cfg.shell {
+        reg.register(shell_tool(exec, cfg.governor.clone()));
+    }
+    #[cfg(feature = "screenshot")]
+    if let Some(cap) = cfg.capturer {
+        reg.register(screenshot_tool(cap));
+    }
+    reg.register(ask_user_tool());
+    reg.register(env_probe_tool());
+    reg
+}
