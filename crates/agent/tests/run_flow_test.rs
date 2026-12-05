@@ -1028,3 +1028,84 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
     );
     llm::test_support::reset_default();
 }
+
+// ---------------------------------------------------------------------------
+// 用例：终态收尾清场不受 emit 失败短路影响（终审必修项①）
+// ---------------------------------------------------------------------------
+
+/// SSE 客户端中途断连模拟：首事件（RunStarted）放行让 run 活到收尾区，
+/// 其后 send 恒失败——流内 deliver 与三臂终态 emit 全部走失败路径。
+struct DieAfterFirstSink(bool);
+
+#[async_trait::async_trait]
+impl EventSink for DieAfterFirstSink {
+    async fn send(&mut self, _ev: SseEvent) -> util::AppResult<()> {
+        if !self.0 {
+            self.0 = true;
+            return Ok(());
+        }
+        Err(util::AppError::Internal("SSE 客户端断连".into()))
+    }
+}
+
+#[tokio::test]
+async fn emit_failure_at_finalization_still_clears_pending() {
+    // 终审必修项①：三臂终态 emit 失败（`?` 短路）不得跳过审批 pending 清场。
+    // 夹具：run 前手动登记一条本会话幽灵 pending（桥超时 Deny 兜底之外的残留形态，
+    // clear_pending_approvals 是其唯一清理点），sink 中途断连后 run 必以 Err 收场，
+    // 断言收尾清场仍把 pending 取消干净（list_pending 空）。
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let store: Arc<dyn tools::ApprovalStore> = Arc::new(MockApprovalStore::default());
+    let deps = setup(tools::ToolRegistry::new(), Some(store.clone())).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-drop",
+        vec![vec![final_text("正常回答", None)]],
+    ));
+    llm::test_support::install_default(mock);
+    let svc = AgentService::new(deps);
+    store
+        .record_pending(tools::ApprovalRequest {
+            request_id: uuid::Uuid::now_v7(),
+            tenant_id: tenant,
+            session_id: session,
+            run_id: "run-drop".into(),
+            function_call_id: "call-ghost".into(),
+            tool: "shell".into(),
+            preview: "{}".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("record_pending 失败：{e}"));
+    let before = store
+        .list_pending(tenant, Some(session))
+        .await
+        .unwrap_or_else(|e| panic!("list_pending 失败：{e}"));
+    assert_eq!(before.len(), 1, "夹具前置：本会话幽灵 pending 已登记");
+
+    let mut sink = DieAfterFirstSink(false);
+    let res = svc
+        .run(
+            tenant,
+            owner,
+            session,
+            run_input("run-drop", "你好"),
+            &mut sink,
+        )
+        .await;
+    llm::test_support::reset_default();
+    assert!(res.is_err(), "sink 中途断连时 run 必须以 Err 收场");
+    let left = store
+        .list_pending(tenant, Some(session))
+        .await
+        .unwrap_or_else(|e| panic!("list_pending 失败：{e}"));
+    assert!(
+        left.is_empty(),
+        "终态 emit 失败短路后收尾清场必须已取消 pending（终审必修项①），残留 {left:?}"
+    );
+}

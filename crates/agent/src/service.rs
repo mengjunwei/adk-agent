@@ -200,8 +200,13 @@ impl AgentService {
             .get(session_id)
             .map(|rt| rt.cancelled)
             .unwrap_or(false);
-        // ⑩ 三臂终态 + 统一清场（审批 pending 兜底取消，I2）
-        let result = match outcome {
+        // ⑩ 统一清场（审批 pending 兜底取消，I2）前置到三臂终态之前：三臂 emit 的 `?`
+        // 短路（SSE 客户端断连）不得跳过清场滞留幽灵 pending（终审必修项①）。pump 已
+        // 返回即桥已退出、不会再产生新 pending，前置清场语义等价；清场失败仅告警，
+        // 不影响 outcome 返回。
+        self.clear_pending_approvals(tenant_id, session_id).await;
+        // ⑪ 三臂终态（每个终止形态只发一次终态 SSE）
+        match outcome {
             PumpOutcome::Completed if !was_cancelled => {
                 self.emit(
                     session_id,
@@ -256,9 +261,7 @@ impl AgentService {
                 .await?;
                 Ok(())
             }
-        };
-        self.clear_pending_approvals(tenant_id, session_id).await;
-        result
+        }
     }
 
     /// run 收尾统一清场：取消本会话残留的审批 pending（桥超时 Deny 自带 cancel，此处
