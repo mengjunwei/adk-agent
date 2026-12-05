@@ -121,6 +121,38 @@ async fn refresh_rotates_old_token_invalid() {
 }
 
 #[tokio::test]
+async fn refresh_concurrent_replay_rejected_by_cas() {
+    let (svc, tenant, _) = setup().await;
+    let Ok(s) = svc.login(tenant, "alice", "s3cret-pw").await else {
+        panic!("登录失败")
+    };
+    // 并发重放同一 refresh：轮换走 CAS（revoked_at 条件更新），仅一方能置值成功
+    let (r1, r2) = tokio::join!(svc.refresh(&s.refresh_token), svc.refresh(&s.refresh_token));
+    let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    assert_eq!(ok_count, 1, "并发重放同一 refresh 必须恰好一方成功");
+    // 失败一方为 CAS 拒绝（重放），文案与查无此行一致
+    let replay = if r1.is_err() { &r1 } else { &r2 };
+    let env = util::ErrorEnvelope::from(
+        replay
+            .as_ref()
+            .err()
+            .unwrap_or_else(|| panic!("必有一方失败")),
+    );
+    assert_eq!(env.message, "refresh 无效", "拒绝原因必须是轮换 CAS 冲突");
+    // 成功一方完成轮换：旧令牌不可再用
+    let fresh = if r1.is_ok() { &r1 } else { &r2 };
+    let fresh = fresh
+        .as_ref()
+        .ok()
+        .unwrap_or_else(|| panic!("必有一方成功"));
+    assert_ne!(fresh.refresh_token, s.refresh_token, "轮换出新 refresh");
+    assert!(
+        svc.refresh(&s.refresh_token).await.is_err(),
+        "旧 refresh 已被胜方撤销"
+    );
+}
+
+#[tokio::test]
 async fn logout_revokes_refresh() {
     let (svc, tenant, _) = setup().await;
     let Ok(s) = svc.login(tenant, "alice", "s3cret-pw").await else {

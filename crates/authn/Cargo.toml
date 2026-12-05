@@ -16,23 +16,23 @@ sqlite = ["db-core/sqlite", "db-entities/sqlite"]
 mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 # OIDC SSO 接口预留：仅定义 OidcProvider trait 与 ExternalIdentity，实现方由 L4 装配注入
-oidc = []
+oidc = ["dep:futures", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 util.workspace = true
 util-crypto.workspace = true
-util-id.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
 wire.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 sea-orm.workspace = true
 tokio.workspace = true
 chrono.workspace = true
-futures.workspace = true
+# serde/serde_json/futures 仅 oidc 模块使用，随 feature 门控
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
 
 [dev-dependencies]
 config.workspace = true

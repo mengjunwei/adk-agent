@@ -11,6 +11,11 @@ pub const REFRESH_TTL_SECS: i64 = 7 * 24 * 3600; // refresh 7 天
 pub const PAIRING_TTL_SECS: u64 = 5 * 60; // 配对码 5 分钟时效（wire PairingCode.expires_in_secs 为 u64）
 const TOKEN_NAME_REFRESH: &str = "refresh";
 
+/// 时序对齐哑哈希：一次真实生成的合法 Argon2id PHC 串，其口令不可能匹配任何登录输入。
+/// 用户不存在分支对其执行一次完整 verify_password，与命中用户后的 Argon2 校验耗时对齐，
+/// 消除"用户名是否存在"的响应时间侧信道（防用户名枚举）。
+const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$B4gFl6OrtYTMkUGFylGZKg$tlYj8fGFxi+YG1U5sDwyzsFcfi8pWOGqSAKx3YKe+ZU";
+
 /// api_tokens.expires_at/revoked_at 的列类型（timestamp with time zone）。
 type DbTime = sea_orm::entity::prelude::DateTimeUtc;
 
@@ -39,13 +44,6 @@ pub struct AuthService {
 struct PairingSlot {
     expires_at: i64,
     used: bool,
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn now_utc() -> DbTime {
@@ -109,12 +107,15 @@ impl AuthService {
             .one(self.db.conn())
             .await
             .map_err(db_err)?;
-        // 用户不存在 / 密码不匹配 / 哈希格式异常：同一文案、同一错误形态（防用户名探测）
-        let Some(user) = user.filter(|u| {
-            util_crypto::password::verify_password(&u.password_hash, password).unwrap_or(false)
-        }) else {
+        // 用户不存在：对哑哈希跑一次等价 Argon2 校验再返回，与密码错误路径耗时对齐（防用户名枚举）
+        let Some(user) = user else {
+            let _ = util_crypto::password::verify_password(DUMMY_HASH, password);
             return Err(AppError::Invalid("用户名或密码错误".into()));
         };
+        // 密码不匹配 / 哈希格式异常：同一文案、同一错误形态（防用户名探测）
+        if !util_crypto::password::verify_password(&user.password_hash, password).unwrap_or(false) {
+            return Err(AppError::Invalid("用户名或密码错误".into()));
+        }
         self.issue_pair(user.id).await
     }
 
@@ -154,6 +155,7 @@ impl AuthService {
     pub async fn logout(&self, refresh_token: &str) -> AppResult<()> {
         let row = db_entities::api_tokens::Entity::find()
             .filter(db_entities::api_tokens::Column::TokenHash.eq(sha256_digest(refresh_token)))
+            .filter(db_entities::api_tokens::Column::Name.eq(TOKEN_NAME_REFRESH))
             .filter(db_entities::api_tokens::Column::RevokedAt.is_null())
             .one(self.db.conn())
             .await
@@ -187,7 +189,7 @@ impl AuthService {
     }
 
     async fn issue_pair(&self, user_id: Uuid) -> AppResult<JwtSession> {
-        let unix = unix_now();
+        let unix = now_utc().timestamp();
         let access_claims = Claims {
             sub: user_id.to_string(),
             exp: unix + ACCESS_TTL_SECS,
@@ -223,12 +225,12 @@ impl AuthService {
             .pairing_slots
             .lock()
             .map_err(|_| AppError::Internal("配对表锁中毒".into()))?;
-        slots.retain(|_, s| s.expires_at > unix_now()); // 顺手清过期条目（进程内内存态卫生）
+        slots.retain(|_, s| s.expires_at > now_utc().timestamp()); // 顺手清过期条目（进程内内存态卫生）
         let code = new_pairing_code();
         slots.insert(
             code.clone(),
             PairingSlot {
-                expires_at: unix_now() + PAIRING_TTL_SECS as i64,
+                expires_at: now_utc().timestamp() + PAIRING_TTL_SECS as i64,
                 used: false,
             },
         );
@@ -247,7 +249,7 @@ impl AuthService {
                 .map_err(|_| AppError::Internal("配对表锁中毒".into()))?;
             let ok = slots
                 .get(code)
-                .is_some_and(|s| !s.used && s.expires_at > unix_now());
+                .is_some_and(|s| !s.used && s.expires_at > now_utc().timestamp());
             if !ok {
                 return Err(AppError::Unauthenticated);
             }
