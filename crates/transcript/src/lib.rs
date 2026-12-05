@@ -219,6 +219,19 @@ impl TranscriptStore {
         Ok(out)
     }
 
+    /// 截断：删除 ordinal > after_ordinal 的全部行，返回删除行数。
+    /// rewind 语义（设计 §4.1 回滚）：保留 target 事件本身，删其后缀。
+    /// 外置 blob 不在本方法回收（孤儿 GC 由 storage::scan_orphans/purge 兜底，§3.4）。
+    pub async fn truncate_after(&self, session_id: Uuid, after_ordinal: i64) -> AppResult<u64> {
+        let res = db_entities::session_events::Entity::delete_many()
+            .filter(db_entities::session_events::Column::SessionId.eq(session_id))
+            .filter(db_entities::session_events::Column::Ordinal.gt(after_ordinal))
+            .exec(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected)
+    }
+
     /// DB 行 → 读出 DTO：外置行读 blob + digest 校验，text 无感还原。
     async fn hydrate(&self, r: db_entities::session_events::Model) -> AppResult<SessionEvent> {
         let digest_bytes: Option<[u8; 32]> =
