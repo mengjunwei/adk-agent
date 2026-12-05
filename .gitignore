@@ -8,3 +8,5 @@ node_modules/
 # tauri-build 运行期生成的 capability schema（生成物不入库）
 apps/desktop/src-tauri/gen/
 
+# Claude Code 隔离 worktree（harness 管理，不入库）
+.claude/worktrees/
