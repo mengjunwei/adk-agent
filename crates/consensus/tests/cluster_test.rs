@@ -20,10 +20,20 @@ fn tmp_db(name: &str) -> PathBuf {
 }
 
 /// 起一个 Raft 节点：随机 http 端口承载 raft_routes。
-async fn start_node(id: u64) -> Option<(RaftNode, String)> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
-    let addr = listener.local_addr().ok()?;
-    let raft = RaftNode::open(id, &tmp_db(&format!("n{id}"))).await.ok()?;
+/// 任何步骤失败直接 panic（不再返回 Option 让测试静默跳过——消除假绿）。
+async fn start_node(id: u64) -> (RaftNode, String) {
+    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) => panic!("节点 {id} 端口绑定失败：{e}"),
+    };
+    let addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => panic!("节点 {id} 本地地址读取失败：{e}"),
+    };
+    let raft = match RaftNode::open(id, &tmp_db(&format!("n{id}"))).await {
+        Ok(r) => r,
+        Err(e) => panic!("节点 {id} RaftNode 打开失败：{e}"),
+    };
     let node = raft_routes(raft.raft().clone());
     let raft_for_state = raft.raft().clone();
     tokio::spawn(async move {
@@ -31,7 +41,7 @@ async fn start_node(id: u64) -> Option<(RaftNode, String)> {
         // 服务退出时同时关停 Raft 核心，避免泄漏后台任务
         let _ = raft_for_state.shutdown().await;
     });
-    Some((raft, format!("http://{addr}")))
+    (raft, format!("http://{addr}"))
 }
 
 /// 测试专用断言：失败显式 panic（禁 unwrap/expect 下的强断言写法）。
@@ -57,12 +67,9 @@ async fn wait_until(deadline_secs: u64, mut check: impl AsyncFnMut() -> bool) ->
 /// 三节点选主：某一节点 is_leader 为真且三节点 leader 视图一致。
 #[tokio::test(flavor = "multi_thread")]
 async fn three_node_elect_leader() {
-    let n1 = start_node(1).await;
-    let n2 = start_node(2).await;
-    let n3 = start_node(3).await;
-    let (Some((r1, a1)), Some((_r2, a2)), Some((_r3, a3))) = (&n1, &n2, &n3) else {
-        return;
-    };
+    let (r1, a1) = start_node(1).await;
+    let (r2, a2) = start_node(2).await;
+    let (r3, a3) = start_node(3).await;
     let mut members = BTreeMap::new();
     for (id, addr) in [(1u64, a1.clone()), (2, a2.clone()), (3, a3.clone())] {
         members.insert(id, BasicNode::new(addr));
@@ -70,39 +77,23 @@ async fn three_node_elect_leader() {
     assert_ok("bootstrap", r1.bootstrap(members).await);
     assert!(
         wait_until(30, || async {
-            let leaders: Vec<Option<u64>> = [
-                Some(r1.leader()),
-                n2.as_ref().map(|(r, _)| r.leader()),
-                n3.as_ref().map(|(r, _)| r.leader()),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            !leaders.is_empty()
-                && leaders.iter().any(|l| l.is_some())
-                && leaders.iter().all(|l| *l == leaders[0])
+            let leaders = [r1.leader(), r2.leader(), r3.leader()];
+            leaders.iter().any(|l| l.is_some()) && leaders.iter().all(|l| *l == leaders[0])
         })
         .await,
         "30 秒内未选出唯一 Leader"
     );
     assert!(
-        [
-            r1.leader(),
-            n2.as_ref().and_then(|(r, _)| r.leader()),
-            n3.as_ref().and_then(|(r, _)| r.leader()),
-        ]
-        .iter()
-        .any(|l| l.is_some())
+        [r1.leader(), r2.leader(), r3.leader()]
+            .iter()
+            .any(|l| l.is_some())
     );
 }
 
 /// bootstrap 成员表应用到状态机（membership 配置日志 + SetMembers 同步后 ClusterMeta 可见）。
 #[tokio::test(flavor = "multi_thread")]
 async fn bootstrap_members_appear_in_meta() {
-    let n1 = start_node(1).await;
-    let Some((r1, a1)) = n1 else {
-        return;
-    };
+    let (r1, a1) = start_node(1).await;
     let mut members = BTreeMap::new();
     members.insert(1u64, BasicNode::new(a1.clone()));
     assert_ok("bootstrap", r1.bootstrap(members).await);
@@ -122,11 +113,8 @@ async fn bootstrap_members_appear_in_meta() {
 /// change_membership：单节点集群动态加入第二节点（Raft 提交一致性配置）。
 #[tokio::test(flavor = "multi_thread")]
 async fn change_membership_updates_meta() {
-    let n1 = start_node(1).await;
-    let n2 = start_node(2).await;
-    let (Some((r1, a1)), Some((r2, a2))) = (&n1, &n2) else {
-        return;
-    };
+    let (r1, a1) = start_node(1).await;
+    let (r2, a2) = start_node(2).await;
     let mut members = BTreeMap::new();
     members.insert(1u64, BasicNode::new(a1.clone()));
     assert_ok("bootstrap", r1.bootstrap(members).await);
@@ -161,10 +149,7 @@ async fn change_membership_updates_meta() {
 /// 同时验证 install_snapshot_timeout 显式调大（10s → soft_ttl 7.5s）后的快照链路。
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_recovery_after_purge() {
-    let n1 = start_node(1).await;
-    let Some((r1, a1)) = n1 else {
-        return;
-    };
+    let (r1, a1) = start_node(1).await;
     let mut members = BTreeMap::new();
     members.insert(1u64, BasicNode::new(a1.clone()));
     assert_ok("bootstrap", r1.bootstrap(members).await);
@@ -217,10 +202,7 @@ async fn snapshot_recovery_after_purge() {
     );
 
     // 新节点加入：add_learner 阻塞追平必须依赖快照传输，change_membership 提交一致性配置
-    let n2 = start_node(2).await;
-    let Some((r2, a2)) = n2 else {
-        return;
-    };
+    let (r2, a2) = start_node(2).await;
     let nodes = vec![
         NodeRecord {
             node_id: 1,

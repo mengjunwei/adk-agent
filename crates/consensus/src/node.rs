@@ -94,6 +94,12 @@ impl RaftNode {
     /// 两步：① initialize 写 membership 配置日志；② 等待本节点当选 Leader 后写一笔
     /// SetMembers 应用日志，使 ClusterMeta（read_meta 的成员表权威快照，设计 §3.1）
     /// 与初始成员一致——membership 配置日志不更新 ClusterMeta（store.rs apply 语义）。
+    ///
+    /// 崩溃窗口与运维修复路径：① 已提交、② 未完成时进程崩溃，重启后再调 bootstrap
+    /// 返回 Err（Raft 已初始化）。此时集群选主不受影响（membership 配置日志已持久），
+    /// 仅 ClusterMeta 成员表缺一笔应用日志——修复：对当选 Leader 节点对现成员清单
+    /// 执行一次 change_membership（内部写 SetMembers 同步 ClusterMeta，§3.1 成员
+    /// 资格仲裁幂等），即补齐快照。
     pub async fn bootstrap(&self, members: BTreeMap<NodeId, BasicNode>) -> AppResult<()> {
         self.raft
             .initialize(members.clone())
