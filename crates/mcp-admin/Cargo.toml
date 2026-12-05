@@ -1,0 +1,38 @@
+[package]
+name = "mcp-admin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 后端门控透传（与 session/authz/db-core 惯例一致：db-core.connect 按编译期 feature 选择后端）
+default = ["sqlite"]
+sqlite = ["db-core/sqlite", "db-entities/sqlite"]
+mysql = ["db-core/mysql", "db-entities/mysql"]
+postgres = ["db-core/postgres", "db-entities/postgres"]
+
+[dependencies]
+util.workspace = true
+util-crypto.workspace = true
+db-core.workspace = true
+db-entities.workspace = true
+bus.workspace = true
+mcp.workspace = true           # L2 内核装配薄适配（build_toolset/probe/McpServerConfig，契约 F）
+adk-core.workspace = true      # Arc<dyn adk_core::Toolset>（McpRuntime trait 签名）
+wire.workspace = true
+uuid.workspace = true
+sea-orm.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+config.workspace = true
+db-migration.workspace = true
+kv-memory.workspace = true

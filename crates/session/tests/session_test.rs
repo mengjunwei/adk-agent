@@ -272,7 +272,7 @@ async fn update_settings_merges_object_keys() {
         .get(tenant, id)
         .await
         .unwrap_or_else(|e| panic!("读取失败: {e}"));
-    let settings = dto.settings.expect("settings 应存在");
+    let settings = dto.settings.unwrap_or_else(|| panic!("settings 应存在"));
     assert_eq!(settings.thinking_level, Some("high".into()), "patch 键覆盖");
     assert_eq!(
         settings.approval_policy,
