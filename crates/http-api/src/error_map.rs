@@ -57,28 +57,30 @@ pub fn auth_error_response(err: AppError) -> Response {
 
 /// 上传端点包装：超限统一 4501 ARTIFACT_TOO_LARGE + HTTP 413（Task 6 约定的落点）。
 /// artifact::store 以 `ObjectStore`（9102）承载超限语义，其消息固定前缀
-/// "上传超过 20MB 上限"（域 crate 注释钦定）——改判仅命中该前缀：
+/// "上传超过 20MB 上限"（域 crate 注释钦定）。
+/// 审查 C-1：前缀匹配必须在 From 转换**之前**按 err 原文进行——From 会把
+/// ObjectStore 的 message 抹成"对象存储故障"，转换后再判断恒不命中（413/4501 死代码）。
 /// storage.put 的真实存储故障（同为 9102 但前缀不同）保持 500，防误报"文件过大"。
 pub fn upload_error_response(err: AppError) -> Response {
     const OVERSIZE_PREFIX: &str = "上传超过 20MB 上限";
-    let mut env = ErrorEnvelope::from(err);
-    if env.code == util::ErrorCode::OBJECT_STORE_FAILURE && env.message.starts_with(OVERSIZE_PREFIX)
-    {
-        env.code = util::ErrorCode::ARTIFACT_TOO_LARGE;
-        env.message = OVERSIZE_PREFIX.into();
-        env.trace_id = new_trace_id();
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            [("cache-control", "no-store")],
-            axum::Json(env),
-        )
-            .into_response();
-    }
+    let oversize_message = match &err {
+        AppError::ObjectStore(m) if m.starts_with(OVERSIZE_PREFIX) => Some(m.clone()),
+        _ => None,
+    };
+    let mut env = oversize_message.map_or_else(
+        || ErrorEnvelope::from(err),
+        |m| ErrorEnvelope {
+            code: util::ErrorCode::ARTIFACT_TOO_LARGE,
+            message: m, // 超限 message 保留原文（含具体限额细节）
+            detail: None,
+            trace_id: String::new(),
+        },
+    );
     env.trace_id = new_trace_id();
-    (
-        status_of(env.code),
-        [("cache-control", "no-store")],
-        axum::Json(env),
-    )
-        .into_response()
+    let status = if env.code == util::ErrorCode::ARTIFACT_TOO_LARGE {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        status_of(env.code)
+    };
+    (status, [("cache-control", "no-store")], axum::Json(env)).into_response()
 }

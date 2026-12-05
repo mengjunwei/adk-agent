@@ -15,6 +15,11 @@ pub struct AuditEntry {
     pub resource_id: Option<Uuid>,
     pub detail: Option<serde_json::Value>,
     pub ip: String,
+    /// 关联 trace（与 ErrorEnvelope.trace_id 同源口径；审查 M-6 补充，
+    /// Task 8 audit crate 按此协议落库与串链）
+    pub trace_id: String,
+    /// 事件时间（采集侧打点，chrono Utc；审查 M-6 补充）
+    pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 
 /// 目标签名用 BoxFuture 保持 dyn 兼容（原生 async fn in trait 不可 dyn）。

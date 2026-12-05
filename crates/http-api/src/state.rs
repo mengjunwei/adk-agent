@@ -57,10 +57,28 @@ impl AppState {
         }
     }
 
-    /// 置内嵌标记：仅装配期（Arc 独占）可写；共享后静默忽略（运行期不变式）。
+    /// 置内嵌标记：仅装配期（Arc 独占）可写；共享后调用在 debug 构建断言失败
+    /// （审查 M-3：静默忽略会掩盖装配顺序错误），release 保持原静默不变式。
     pub fn set_embedded(&mut self, embedded: bool) {
-        if let Some(i) = Arc::get_mut(&mut self.inner) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "set_embedded 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(i) = exclusive {
             i.embedded = embedded;
+        }
+    }
+
+    /// 置服务器模式 Origin 白名单：仅装配期（Arc 独占）可写，与 set_embedded 同款窗口。
+    pub fn set_allowed_origins(&mut self, origins: Vec<String>) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "set_allowed_origins 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(i) = exclusive {
+            i.allowed_origins = origins;
         }
     }
 }
@@ -75,12 +93,16 @@ impl FromRequestParts<AppState> for Auth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        // RFC 6750：scheme 大小写不敏感（审查 M-5），token 原样透传
         let bearer = parts
             .headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(|v| v.to_string());
+            .and_then(|v| {
+                v.split_once(' ')
+                    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                    .map(|(_, token)| token.to_string())
+            });
         let Some(token) = bearer else {
             return Err(crate::error_map::error_response(
                 util::AppError::Unauthenticated,
