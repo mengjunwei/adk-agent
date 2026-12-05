@@ -2,7 +2,7 @@
 //!
 //! 约定：`Event.id = "{session_id}:{ordinal}"`（ordinal 寻址稳定合成，rewind 按 id 解析）。
 //! 正文进 `text`（>64KB 由 transcript 外置），其余元数据进 `meta`（JSON）。
-use adk_core::{Content, Event, EventActions, LlmResponse, Part, UsageMetadata};
+use adk_core::{Content, Event, EventActions, FinishReason, LlmResponse, Part, UsageMetadata};
 use serde::{Deserialize, Serialize};
 use transcript::{EventKind, EventRole, NewSessionEvent};
 use util::{AppError, AppResult};
@@ -37,7 +37,10 @@ pub struct RowMeta {
     /// 非文本 part（Thinking/InlineData/FunctionCall/FunctionResponse…）随行保存
     pub parts: Vec<Part>,
     pub usage: Option<UsageMetadata>,
-    pub finish_reason: Option<String>,
+    /// finish_reason 以 serde JSON 存取（镜像 adk-core FinishReason derive
+    /// Serialize/Deserialize）；早期版本曾存 Debug 字符串——unit variant 的 Debug 输出
+    /// 恰与 serde 名一致，存量数据读回无缝兼容。
+    pub finish_reason: Option<serde_json::Value>,
     pub partial: bool,
     pub turn_complete: bool,
     pub llm_request: Option<String>,
@@ -126,8 +129,7 @@ pub fn event_to_row(ev: &Event, agent_path: &str) -> NewSessionEvent {
         finish_reason: ev
             .llm_response
             .finish_reason
-            .as_ref()
-            .map(|f| format!("{f:?}")),
+            .and_then(|f| serde_json::to_value(f).ok()),
         partial: ev.llm_response.partial,
         turn_complete: ev.llm_response.turn_complete,
         llm_request: ev.llm_request.clone(),
@@ -201,6 +203,14 @@ pub fn row_to_event(row: &transcript::SessionEvent) -> AppResult<Event> {
     resp.usage_metadata = meta.usage;
     resp.partial = meta.partial;
     resp.turn_complete = meta.turn_complete;
+    // finish_reason 往返恢复；未知名由 adk-core 反序列化回退 Other，解析失败（畸形数据）
+    // debug 记录后按 None 处理，不阻断整条事件回放
+    if let Some(v) = &meta.finish_reason {
+        match serde_json::from_value::<FinishReason>(v.clone()) {
+            Ok(f) => resp.finish_reason = Some(f),
+            Err(e) => tracing::debug!("finish_reason 反序列化失败，按 None 处理：{e}"),
+        }
+    }
     Ok(Event {
         id: event_id(row.session_id, row.ordinal),
         timestamp: meta.timestamp,
