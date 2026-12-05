@@ -2,33 +2,54 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 交付集群部署形态的全部协调组件：kv-redis（RESP 家族三 trait 实现与能力探测）、cluster（chitchat 发现 + nodes 表同步 + SessionRouter 会话路由与接管）、consensus（openraft 0.9 封装 + SQLite 自研 RaftStorage + Leader 周期任务驱动）、依赖故障降级矩阵（§5.6）、http-api 路由判定中间件（307 降级）、server-core 集群装配与 admin-cli 集群子命令。全部组件仅在 cluster profile 编译（solo 不引入 chitchat/openraft/redis 依赖）。
+**Goal:** 交付集群部署形态的全部协调组件：kv-redis（RESP 家族三 trait 实现与能力探测——Queue 为无消费者预留，D9）、cluster（chitchat 发现 + nodes 表同步 + SessionRouter 会话路由与接管）、consensus（openraft 0.9 封装 + SQLite 自研 RaftStorage + Leader 周期任务驱动）、依赖故障降级矩阵（§5.6）、http-api 路由判定中间件（307 降级）、server-core 集群装配与 admin-cli 集群子命令。全部组件仅在 cluster profile 编译（solo 不引入 chitchat/openraft/redis 依赖）。
 
-**Architecture:** 设计 §3.1 四层集群分层——chitchat（发现层，快、容忍过期）→ openraft（权威层：成员表/Leader/集群配置，Raft log 落节点本地独立 SQLite）→ 共享 DB（业务事实强一致，不经 Raft）→ lease（fencing 最终裁判）。会话 sticky 路由落 session_assignments 表 + 租约；节点宕机由接管方补写 `run_interrupted` 事件（§4.1 映射）；singleton 周期任务（audit TTL 归档、会话 TTL 归档）由 Raft Leader 持有、tokio interval 驱动，Leader 切换自动漂移。kv-redis 不可用时 fail-open（缓存 miss 直查 DB、跨节点 SSE 降级 307 直连执行节点）。
+**Architecture:** 设计 §3.1 四层集群分层——chitchat（发现层，快、容忍过期）→ openraft（权威层：成员表/Leader/集群配置，Raft log 落节点本地独立 SQLite）→ 共享 DB（业务事实强一致，不经 Raft）→ lease（fencing 最终裁判）。会话 sticky 路由落 session_assignments 表 + 租约（节点键为节点 UUID，见头部身份映射）；节点宕机由接管方补写 `run_interrupted` 事件（§4.1 映射）；singleton 周期任务（audit TTL 归档）由 Raft Leader 持有、tokio interval 驱动，Leader 切换自动漂移（二期 scheduler 驱动循环挂同一 Leader 位，D9）。kv-redis 不可用时 fail-open（缓存 miss 直查 DB、跨节点 SSE 降级 307 直连执行节点）。本计划租约语义全部属会话租约侧；adk_runs lease（run 认领）归二期 goal 域，不在本计划。
 
 **Tech Stack:** Rust 2024 edition、redis-rs（RESP 家族：Redis/Valkey/Dragonfly）、chitchat 0.11.0（SWIM/Scuttlebutt gossip，UDP 7946）、openraft 0.9.24（RaftStorage 自研落 rusqlite，PRAGMA synchronous=FULL + WAL）、axum 0.8（Raft 内部 RPC 与集群管理端点）、reqwest（Raft RPC 客户端）、sea-orm（协调库表）。
 
-**设计依据:** `docs/superpowers/specs/2026-11-22-adk-agent-design.md`（§1.2 crate 树缓存/集群协调分组、§2.2 集群域三表、§3.1-§3.3 集群分层与能力矩阵、§4.1 SSE 事件落库映射、§5.1/§5.2 启动与关停顺序、§5.6 降级矩阵、§6.2 集群测试手段）
+**设计依据:** `docs/superpowers/specs/2026-11-22-adk-agent-design.md`（§1.2 crate 树缓存/集群协调分组、§2.2 集群域三表、§3.1-§3.3 集群分层与能力矩阵、§4.1 SSE 事件落库映射、§5.1/§5.2 启动与关停顺序、§5.6 降级矩阵、§6.2 集群测试手段）与 `docs/superpowers/specs/2026-12-05-adk-rust-best-practices.md`（§12 任务编排面接入细纲）
+
+## D9 对齐声明（2026-12-05 定案，设计 §0.1 行 39 / §3.1 双租约划界）
+
+本计划是 **V1 集群计划**，与 D9（任务编排面）的边界如下，全计划按此口径写作：
+
+1. **本计划不涉任务编排五组件**：goal（DurableRunStore）/scheduler（ScheduleStore，apalis 永久否决）/子代理（SubagentHost）/board 均为二期，建于 adk-rust 3.0.0 内置编排面（细纲唯一权威：best-practices §12）。本计划的 LeaderElectionDrive（Task 7）只承载 V1 singleton 维护任务（audit TTL 归档），二期 scheduler 驱动循环届时挂同一 Leader 位（`advance` revision CAS 保多副本安全，Leader 仅省轮询非正确性依赖）。
+2. **双租约划界**（设计 §3.1）：本计划全部租约语义属于**会话租约侧**——`leases`/`session_assignments` 管"会话在哪个节点"（sticky 路由 + 宕机接管，Task 8）；`adk_runs` lease 管"哪个 worker 认领 run"（epoch fencing）属二期 goal 域（adk DurableRunStore），**goals 等业务表不带租约列**，本计划不为其预留任何结构。`crates/lease` 在二期另有"worker singleton 选举"消费（best-practices §12.2），与本计划的会话租约共用同一互斥出口，互不越界。
+3. **kv-core::Queue 为无消费者预留**（D9）：V1 任何路径不消费 Queue；二期任务编排走 adk-rust 内置 `DurableRunStore`/`ScheduleStore`（adk-session 自带 redis 后端），**不消费 kv-core::Queue**。本计划仍交付 RedisQueue trait 实现（Task 2，约 50 行，保留 STREAMS 数据面与能力探测闭环），其定位是通用数据面预留而非任何已规划组件的依赖。
+4. **集群共享 DB 验收以 PG 先行**（D9）：全栈矩阵/env 门控测试的共享库以 PostgreSQL 为先行口径；MySQL 不为本计划新增专项步骤（db-core 的 `mysql` feature 既有兼容面不动；二期任务编排的 MySQL 后端 DurableRunStore/ScheduleStore 手写另列）。
+5. **执行期附带项**：kv-core `src/lib.rs` 头注释中"Queue 为二期 scheduler 域预留（届时评估 apalis）"为 D9 前旧口径（apalis 已永久否决、二期编排已定案 ScheduleStore）——执行 Task 1 触及 kv 层时顺带把该注释更新为本节第 3 条口径，不新增独立任务。
+
+**节点身份三标识映射**（与 main 现状 db-entities 对齐，全计划统一口径）：
+
+| 标识 | 类型 | 域 | 来源 |
+|---|---|---|---|
+| Raft 节点号 | `u64`（openraft NodeId） | consensus 权威层 | 环境变量 `ADK_NODE_ID`（运维分配） |
+| 节点 UUID | `uuid::Uuid` | 协调库 `nodes.node_id`/`session_assignments.node_id` + leases owner | `ADK_NODE_UUID` 环境变量优先；缺省时首启生成 UUIDv7 持久于节点数据目录 `node-uuid` 文件并复用（Task 11 装配层解析） |
+| gossip 标识 | `String`（http origin） | chitchat ChitchatId / NodeView.node_id | 本节点业务地址（chitchat 天然寻址） |
+
+`NodeView.uuid`（gossip KV `node/uuid` 上报）是 gossip 视图行到协调库行的唯一映射键；lease owner 与 assignment 节点键统一写节点 UUID 字符串（`agent::StoreSessionLease` 的 owner 亦为 Uuid，口径一致）。
 
 ## Global Constraints
 
-- edition = "2024"、rust-version = "1.85"、publish = false、`[lints] workspace = true` 一行继承（沿用计划 1）；clippy deny 清单不变：`unwrap_used, expect_used, print_stdout, print_stderr, await_holding_lock, todo, unimplemented, dbg_macro`
+- edition = "2024"、rust-version = "1.95"（main 现状：adk-rust 3.0.0 要求 ≥1.95）、publish = false、`[lints] workspace = true` 一行继承（沿用计划 1）；clippy deny 清单不变：`unwrap_used, expect_used, print_stdout, print_stderr, await_holding_lock, todo, unimplemented, dbg_macro`
+- **集群共享 DB 以 PG 先行**（D9，见头部"D9 对齐声明"第 4 条）：全栈测试矩阵与 CI cluster 矩阵的共享库步骤只写 PostgreSQL；不新增 MySQL 专项步骤
 - 依赖只从根 `[workspace.dependencies]` 引用（`xxx.workspace = true`）；本计划新外部依赖在 Task 1 集中声明
 - **git 提交信息禁止任何 Co-Authored-By / AI 署名行**（用户硬规则，优先级最高）
 - 分层铁律（设计 §1.2）：kv-redis/cluster/consensus 属 L1（缓存/集群协调层），只允许依赖 L0（util/config/telemetry）与 L1 同层单向（kv-core/db-core/db-entities/lease/transcript）；**禁止依赖内核/业务域 crate**。consensus 依赖 axum/reqwest 属协议边界需要（Raft RPC wire 类型不得泄漏到 http-api），在 crate 文档注明
 - **openraft 版本纪律**（设计 §0.2/§8）：本计划全部代码按 **openraft 0.9.x API** 编写（已逐项核对 0.9.24 源码：`Raft::new(id, config, network, log_store, state_machine)` 五参形式、`RaftLogStorage`/`RaftStateMachine` 拆分 trait、`append(entries, callback: LogFlushed)`、`declare_raft_types!` 宏默认 Node=BasicNode/SnapshotData=Cursor<Vec<u8>>/AsyncRuntime=TokioRuntime）。**升级 0.10 必须过 consensus crate 的 trait 门面**（业务与 server-core 只见 RaftNode/JobSpec，不见 openraft 类型）
 - chitchat 0.11.0 API 已核对源码：`ChitchatConfig` 字段公开构造、`spawn_chitchat(config, initial_kvs, &UdpTransport)`、`ChitchatHandle::with_chitchat`、`NodeState::{set, set_with_ttl, key_values, heartbeat}`、`u64::from(Heartbeat)`
-- **上游契约优先级**：本文"上游契约消费表"中引用的计划 2/4 接口为写作期假设签名；执行本计划前须与已定稿计划核对，**如有出入以已定稿计划为准**并同步修订本文 Consumes 块（不改动本计划自身 Produces 契约）
+- **上游契约优先级**：本文"上游契约消费表"引用的接口一律以 **main 现状**（计划 1-5 已合并）为唯一权威；执行本计划前与 main 核对，如有出入以 main 现状为准并同步修订本文 Consumes 块（不改动本计划自身 Produces 契约）
 - 测试代码不用 `unwrap()/expect()`（`unwrap_or_default()/is_ok()/is_err()` 风格断言）；需要真实 Redis 的集成测试读环境变量 `ADK_TEST_REDIS`（如 `redis://127.0.0.1:6379`），未设置时静默跳过（CI cluster 矩阵设置该变量）；Raft 多节点测试用本地回环真实端口（无需容器，CI 容器内同样可跑）
 - 全部中文注释、代码标识符英文；错误一律经 `util::AppError`/`AppResult` 出口
 - 每个任务收尾：`cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` 三绿后才 commit
 
 ## 上游契约消费表（本文引用的前序计划接口）
 
-以下接口由计划 2（数据与持久化层）、计划 4（业务域与装配层）、计划 5（前端与桌面）产出，**已按定稿计划逐项核对**（计划 2：kv-core/lease/transcript/storage/db-core；计划 4：server-core/bus 装配面与 audit 归档函数）：
+以下接口由计划 2（数据与持久化层）、计划 4（业务域与装配层）、计划 5（前端与桌面）产出，**已合并 main**；本表已逐项与 **main 现状源码**核对（kv-core/lease/db-core/db-entities/transcript/audit/bus/server-core），以 main 为唯一契约权威：
 
 ```rust
-// —— kv-core（计划 2 定稿；Task 9 的 BackendDescriptor 注释明确"kv-redis 的运行期版本探测覆盖静态矩阵"——本计划 Task 1 即该运行期探测）——
+// —— kv-core（main 现状已核对；Task 9 的 BackendDescriptor 注释明确"kv-redis 的运行期版本探测覆盖静态矩阵"——本计划 Task 1 即该运行期探测）——
 #[async_trait]
 pub trait Cache<K, V>: Send + Sync {
     async fn get(&self, key: &K) -> AppResult<Option<V>>;
@@ -50,7 +71,7 @@ pub enum Capability { Cache, PubSub, Queue, Streams }
 pub struct BackendDescriptor { pub backend: String, pub capabilities: Vec<Capability> }
 impl BackendDescriptor { pub fn detect(backend: &str) -> Self; pub fn has(&self, c: Capability) -> bool; }
 
-// —— lease（计划 2 定稿）——
+// —— lease（计划 2 定稿，已与 main 核对）——
 pub struct LeaseStore { /* 内部持有 Database */ }
 impl LeaseStore {
     pub fn new(db: db_core::Database) -> Self;   // Database: Clone（计划 2 derive Clone）
@@ -58,10 +79,13 @@ impl LeaseStore {
     pub async fn acquire(&self, key: &str, owner: &str, ttl: std::time::Duration) -> AppResult<Option<LeaseGuard>>;
     pub async fn renew(&self, guard: &LeaseGuard, ttl: std::time::Duration) -> AppResult<bool>;
     pub async fn release(&self, guard: &LeaseGuard) -> AppResult<()>;
+    pub async fn is_held(&self, key: &str) -> bool;  // main 现状另有此读面
 }
 pub struct LeaseGuard { pub key: String, pub owner: String, pub generation: i64 }
+// owner 口径（头部身份映射）：leases.owner_node_id 为弱类型 String，本计划统一写
+// 节点 UUID 字符串——与 agent::StoreSessionLease（owner: Uuid，key = session:{id}）一致。
 
-// —— db-core（计划 2 定稿）——
+// —— db-core（计划 2 定稿，已与 main 核对）——
 #[derive(Clone, Debug)]
 pub struct Database { /* 读写双池 */ }
 impl Database {
@@ -70,13 +94,16 @@ impl Database {
 }
 // 测试后端（feature "test-support"）：
 impl Database { pub async fn test_sqlite() -> AppResult<Self>; }  // 依赖方在 dev-deps 开 features=["test-support"]
+// 三库 driver 经 db-core 自身 feature 面开启（default=["sqlite"]；mysql/postgres 为
+// 可加 feature）——根 workspace 声明不含 sqlx driver features，勿在根 Cargo.toml 覆盖。
 
-// —— db-entities（计划 2 定稿）—— 协调库表实体（设计 §2.2 集群域三表 + sessions/session_events）
+// —— db-entities（计划 2 定稿，已与 main 核对；节点键为 UUID——头部身份映射）——
 // db_entities::nodes::{Entity, Column, Model, ActiveModel}
-//   Model { node_id: String, addr: String, version: String, capabilities: Json,
+//   Model { node_id: Uuid, addr: String, version: String, capabilities: Option<Json>,
 //           state: i16, last_heartbeat_at: DateTimeUtc, joined_at: DateTimeUtc }
 // db_entities::session_assignments::{Entity, Column, Model, ActiveModel}
-//   Model { session_id: Uuid, node_id: String, lease_expires_at: DateTimeUtc, generation: i64 }
+//   Model { session_id: Uuid, node_id: Uuid, lease_expires_at: DateTimeUtc, generation: i64 }
+// db_entities::leases::Model { key: String, owner_node_id: String, generation: i64, expires_at }
 // db_entities::sessions / db_entities::session_events（takeover 判定直查尾部事件用）
 
 // —— transcript（计划 2 定稿）——
@@ -100,15 +127,19 @@ pub struct EventKind;  // i16 常量组：MESSAGE=1 ... RUN_STARTED=11, RUN_FINI
 // —— storage（计划 2 定稿；测试构造 local 后端用）——
 impl storage::ObjectStorage { pub fn new(cfg: &config::StorageSection) -> AppResult<Self>; }
 
-// —— server-core（计划 4 定稿；签名与 ServerHandle 字段照定稿，本计划不改其契约）——
+// —— server-core（main 现状，计划 1-5 已合并；签名与 ServerHandle 字段照现状，本计划不改其契约）——
 pub struct ServerHandle { pub addr: std::net::SocketAddr, pub shutdown: tokio_util::sync::CancellationToken }
 pub async fn serve(cfg: config::AppConfig, shutdown: tokio_util::sync::CancellationToken) -> AppResult<ServerHandle>;
 pub async fn join(addr: std::net::SocketAddr) -> AppResult<()>; // 等待 serve 后台任务退出（任务句柄存进程级注册表）
 // 原 serve(cfg, shutdown: CancellationToken) -> ServerHandle 不变；集群装配在 server-core 内扩展（cluster feature 门控，本计划 Task 11）
+// 【契约对齐】main 现状 serve 已含计划 5 审批/关停修复（shell Ask 事件流确认、排空超时
+// 兜底、取消前置于排空窗口）；Task 11 的 serve_solo 移入与 build_cluster_state 以 main
+// 现状装配段为准，不按写作期"计划 4 原貌"假设。
 
-// —— bus（计划 4 定稿速览）—— SSE 跨节点转发已有（publish_session_event/subscribe_session），本计划只做路由判定，不直接引用其类型
+// —— bus（main 现状已核对）—— SSE 跨节点转发已有（publish_session_event/subscribe_session），本计划只做路由判定，不直接引用其类型
 
-// —— 归档函数（计划 4 Task 8 定稿；LeaderElectionDrive 的 V1 任务，装配处闭包包装）——
+// —— 归档函数（main 现状已核对：audit/src/lib.rs with_storage + archive_session_events；
+// LeaderElectionDrive 的 V1 任务，装配处闭包包装）——
 // audit::AuditRecorderImpl::archive_session_events(now_utc: String, retention_days: i64) -> AppResult<u64>
 //   构造用 with_storage(db, storage::ObjectStorage)（TTL 归档需要对象存储）；调度接线在本计划 Task 11
 ```
@@ -136,35 +167,28 @@ pub async fn join(addr: std::net::SocketAddr) -> AppResult<()>; // 等待 serve 
 在根 `Cargo.toml` 的 `[workspace.dependencies]` 末尾追加（内部 path 项若已由计划 2/4/5 声明则跳过对应行——同 key 同值重复声明无害，以先声明为准；**外部依赖版本为本计划新增**，执行期按 crates.io 实查微调，API 面以注释为准）：
 
 ```toml
-# —— 第 6 份计划（集群层）新增 ——
-# 内部 crate（若计划 2/4/5 已声明 path 则沿用，勿重复）
-kv-core = { path = "crates/kv-core" }
+# —— 第 6 份计划（集群层）——
+# 内部 crate（计划 1-5 已声明的沿用既有行，勿重复；kv-redis/cluster/consensus 为本计划新增 path 项）
 kv-redis = { path = "crates/kv-redis" }
-lease = { path = "crates/lease" }
 cluster = { path = "crates/cluster" }
 consensus = { path = "crates/consensus" }
-db-core = { path = "crates/db-core" }
-db-entities = { path = "crates/db-entities" }
-transcript = { path = "crates/transcript" }
-http-api = { path = "crates/http-api" }
-server-core = { path = "crates/server-core" }
 admin-cli-core = { path = "bins/admin-cli" }
-# 外部依赖（版本唯一来源；版本号执行期按 crates.io 复核，破坏性变更以本计划注释的 API 面为准）
+# 外部依赖（版本唯一来源）：
+# 【本计划新增】redis / chitchat / openraft / rusqlite 四项——版本号执行期按 crates.io 复核，
+# API 面以注释为准
 redis = { version = "0.32", default-features = false, features = ["tokio-comp", "connection-manager"] }
 chitchat = "0.11.0"
 openraft = { version = "0.9.24", features = ["serde"] } # serde feature：RPC 类型 JSON 序列化必需
 rusqlite = { version = "0.37", features = ["bundled"] } # bundled：免系统 SQLite 依赖
-async-trait = "0.1"
-futures = "0.3"
-tokio-stream = "0.1"
-bytes = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-chrono = { version = "0.4", features = ["serde"] }
-sea-orm = { version = "2.0", features = ["sqlx-sqlite", "sqlx-mysql", "sqlx-postgres", "runtime-tokio", "macros", "with-uuid", "with-chrono", "with-json"] }
-# axum/tokio/serde/uuid/tracing/thiserror/serde_json 沿用计划 1-5 已有声明
+# 【沿用既有声明，勿覆盖】async-trait / futures / tokio-stream / bytes / reqwest / chrono /
+# sea-orm / axum / tokio / serde / uuid / tracing / serde_json / thiserror 均已由计划 1-5
+# 声明于根 [workspace.dependencies]（reqwest 含 stream feature、tower 0.5 已有）。
+# sea-orm 声明不含 sqlx driver features——三库 driver 经 db-core 自身 feature 面开启
+# （default=["sqlite"]，postgres/mysql 为可加 feature；D9：集群共享 DB 以 PG 先行），
+# 不在根声明追加 sqlx-sqlite/sqlx-mysql/sqlx-postgres。
 ```
 
-同时 `[workspace] members` 已是 `["crates/*"]`（计划 1），无需改动。
+同时 `[workspace] members` 已是 `["crates/*", "apps/desktop/src-tauri", "bins/*"]`（计划 1），无需改动。
 
 - [ ] **Step 2: 写失败测试**
 
@@ -242,7 +266,9 @@ serde.workspace = true
 ```rust
 //! RESP 家族 kv 后端（Redis / Valkey / Dragonfly 共用 redis-rs；设计 §3.3）。
 //! 启动能力探测：PING + STREAMS 实测 → BackendDescriptor 写入节点 capabilities；
-//! Garnet 等无 STREAMS 的部署在探测期禁用队列路径（V1 无消费者，二期 scheduler 依赖此判定）。
+//! Garnet 等无 STREAMS 的部署在探测期禁用队列路径（队列能力位仅作观测）。
+//! Queue 为无消费者预留（D9）：V1 零消费路径；二期任务编排走 adk-rust 内置
+//! DurableRunStore/ScheduleStore（adk-session 自带 redis 后端），不消费 kv-core::Queue。
 pub mod fallback;
 pub mod probe;
 
@@ -355,7 +381,7 @@ git add -A && git commit -m "feat(kv-redis): 后端能力探测（PING + STREAMS
   - `kv_redis::KvRedis`（组合装配体：`connect(addrs: &[String]) -> AppResult<Self>`、`descriptor() -> &BackendDescriptor`、`cache() -> RedisCache`、`pubsub() -> RedisPubSub`、`queue() -> RedisQueue`——**无 ping 方法**：kv_core 定稿 Cache trait 无 ping，存活探测走 Cache trait 语义，见 Task 9/Task 11）
   - `kv_redis::RedisCache`（impl `kv_core::Cache<String, Vec<u8>>`：GET / SET+PX（TTL 必填，计划 2 签名））
   - `kv_redis::RedisPubSub`（impl `kv_core::PubSub`：PUBLISH + SUBSCRIBE→`kv_core::Subscription`（Stream<Message>）mpsc 桥接）
-  - `kv_redis::RedisQueue`（impl `kv_core::Queue<Vec<u8>>`：XADD / XREADGROUP，消费组幂等创建）
+  - `kv_redis::RedisQueue`（impl `kv_core::Queue<Vec<u8>>`：XADD / XREADGROUP，消费组幂等创建——**预留语义（D9，2026-12-06 主控确认）**：保留实现不删——"降级为无消费者预留"指保留能力供二期可选（删除则二期要用需重写），V1 零消费者；二期任务编排走 adk-rust 内置 DurableRunStore/ScheduleStore（adk-session 自带 redis 后端）**不经过本实现**；它仅为 STREAMS 数据面与能力探测闭环的完整性兜底）
   - `kv_redis::stream_key(topic: &str) -> String`（队列 STREAM 键规范 `adk:queue:{topic}`）
   - `kv_redis::parse_xread_group(value: redis::Value) -> Vec<Vec<u8>>`（XREADGROUP 响应解析，纯逻辑可测）
 
@@ -372,7 +398,7 @@ fn redis_addr() -> Option<String> {
 
 #[test]
 fn stream_key_has_namespace_prefix() {
-    assert_eq!(stream_key("scheduler"), "adk:queue:scheduler");
+    assert_eq!(stream_key("jobs"), "adk:queue:jobs");
 }
 
 #[test]
@@ -623,7 +649,9 @@ impl kv_core::PubSub for RedisPubSub {
 }
 
 /// Queue trait 实现（STREAMS）：XADD 入队；XREADGROUP 消费（消费组幂等创建）。
-/// V1 无消费者（二期 scheduler 域）；Garnet 部署经启动探测禁用本路径（§3.3）。
+/// 预留语义（D9，2026-12-06 主控确认）：保留实现不删——V1 零消费者，二期任务编排
+/// 走 adk-rust 内置 DurableRunStore/ScheduleStore（adk-session 自带 redis 后端），
+/// 不消费本实现；Garnet 部署经启动探测禁用本路径（§3.3，能力位仅观测）。
 const QUEUE_GROUP: &str = "adk";
 
 #[derive(Clone)]
@@ -657,7 +685,7 @@ impl kv_core::Queue<Vec<u8>> for RedisQueue {
             .arg("MKSTREAM")
             .query_async::<()>(&mut conn)
             .await;
-        // 消费者名用本组固定名（V1 单组消费；二期 scheduler 落地时扩展 per-consumer）
+        // 消费者名用本组固定名（预留期单组消费；未来若有消费者启用时再扩展 per-consumer）
         let raw = redis::cmd("XREADGROUP")
             .arg("GROUP")
             .arg(QUEUE_GROUP)
@@ -670,7 +698,7 @@ impl kv_core::Queue<Vec<u8>> for RedisQueue {
             .query_async::<redis::Value>(&mut conn)
             .await
             .map_err(kv_err)?;
-        // V1 即读即确认（at-least-once 由调用方幂等消费；二期 scheduler 落地时改为显式 ack 接口）
+        // 预留期即读即确认（at-least-once 由调用方幂等消费；未来消费者启用时改为显式 ack 接口）
         Ok(parse_xread_group(raw))
     }
 }
@@ -702,15 +730,15 @@ git add -A && git commit -m "feat(kv-redis): Cache/PubSub/Queue 三 trait 实现
 **Interfaces:**
 - Consumes: `config::ClusterSection`（计划 1）；`util::{AppError, AppResult}`；chitchat 0.11（`ChitchatConfig/ChitchatId/spawn_chitchat/UdpTransport/FailureDetectorConfig`）
 - Produces:
-  - `cluster::NodeView { node_id: String, addr: String, state: String, heartbeat: u64, load: HashMap<String, String> }`（state 取值 `"Alive"`/`"Dead"`；load 为 gossip 自定负载 KV）
+  - `cluster::NodeView { node_id: String, uuid: String, addr: String, state: String, heartbeat: u64, load: HashMap<String, String> }`（node_id 为 gossip 标识即 http origin；uuid 为节点 UUID 字符串——gossip KV `node/uuid` 上报，协调库行映射键（头部身份映射），未上报时为空串；state 取值 `"Alive"`/`"Dead"`；load 为 gossip 自定负载 KV）
   - `cluster::Discovery`：
-    - `pub async fn new(cfg: &ClusterSection, self_addr: &str) -> AppResult<Self>`（gossip 监听 self_addr 主机 + UDP 7946；node_id = self_addr）
-    - `pub async fn new_with_gossip(cfg: &ClusterSection, self_addr: &str, gossip_addr: SocketAddr) -> AppResult<Self>`（测试/自定义端口入口）
+    - `pub async fn new(cfg: &ClusterSection, self_addr: &str, self_node_uuid: &str) -> AppResult<Self>`（gossip 监听 self_addr 主机 + UDP 7946；node_id = self_addr；节点 UUID 入 gossip 初始 KV）
+    - `pub async fn new_with_gossip(cfg: &ClusterSection, self_addr: &str, self_node_uuid: &str, gossip_addr: SocketAddr) -> AppResult<Self>`（测试/自定义端口入口）
     - `pub fn node_id(&self) -> &str`
     - `pub async fn members(&self) -> Vec<NodeView>`（发现层快照，非权威；权威为 Raft 集群配置）
     - `pub async fn report_load(&self, key: &str, value: &str)`（自身负载 KV 上报，gossip 扩散）
     - `pub async fn leave(&self)`（优雅退群：广播 leaving 标记后关停 gossip 服务）
-  - `cluster::discovery::{KEY_HTTP_ADDR, KEY_LOAD_PREFIX, GOSSIP_PORT}`（常量）
+  - `cluster::discovery::{KEY_HTTP_ADDR, KEY_NODE_UUID, KEY_LOAD_PREFIX, GOSSIP_PORT}`（常量）
 
 - [ ] **Step 1: 写失败测试**
 
@@ -742,29 +770,35 @@ async fn wait_for(deadline_secs: u64, mut check: impl FnMut() -> bool) -> bool {
 #[tokio::test]
 async fn two_nodes_converge_via_gossip() {
     let (Some(a_gossip), Some(b_gossip)) = (free_udp_addr(), free_udp_addr()) else { return; };
-    let a = Discovery::new_with_gossip(&ClusterSection::default(), "http://10.0.0.1:8080", a_gossip)
+    let a = Discovery::new_with_gossip(&ClusterSection::default(), "http://10.0.0.1:8080", "01940000-0000-7000-8000-000000000001", a_gossip)
         .await
         .ok();
     let Some(a) = a else { return; };
     let seeds = ClusterSection { seeds: vec![a_gossip.to_string()] };
-    let b = Discovery::new_with_gossip(&seeds, "http://10.0.0.2:8080", b_gossip).await.ok();
+    let b = Discovery::new_with_gossip(&seeds, "http://10.0.0.2:8080", "01940000-0000-7000-8000-000000000002", b_gossip).await.ok();
     let Some(b) = b else { return; };
     assert!(
         wait_for(15, || b.members().iter().any(|v: &NodeView| v.node_id == "http://10.0.0.1:8080")).await,
         "gossip 未在窗口内收敛"
+    );
+    // 节点 UUID 随 gossip 扩散（NodeSync 落库的映射键，头部身份映射）
+    assert!(
+        b.members().await.iter().any(|v| v.node_id == "http://10.0.0.1:8080"
+            && v.uuid == "01940000-0000-7000-8000-000000000001"),
+        "节点 UUID 未随 gossip 视图可见"
     );
 }
 
 #[tokio::test]
 async fn report_load_visible_to_peer() {
     let (Some(a_gossip), Some(b_gossip)) = (free_udp_addr(), free_udp_addr()) else { return; };
-    let a = Discovery::new_with_gossip(&ClusterSection::default(), "http://10.0.0.1:8080", a_gossip)
+    let a = Discovery::new_with_gossip(&ClusterSection::default(), "http://10.0.0.1:8080", "01940000-0000-7000-8000-000000000001", a_gossip)
         .await
         .ok();
     let Some(a) = a else { return; };
     a.report_load("sessions", "7").await;
     let seeds = ClusterSection { seeds: vec![a_gossip.to_string()] };
-    let b = Discovery::new_with_gossip(&seeds, "http://10.0.0.2:8080", b_gossip).await.ok();
+    let b = Discovery::new_with_gossip(&seeds, "http://10.0.0.2:8080", "01940000-0000-7000-8000-000000000002", b_gossip).await.ok();
     let Some(b) = b else { return; };
     assert!(
         wait_for(15, || b
@@ -780,12 +814,12 @@ async fn report_load_visible_to_peer() {
 #[tokio::test]
 async fn leave_marks_node_not_alive_for_peers() {
     let (Some(a_gossip), Some(b_gossip)) = (free_udp_addr(), free_udp_addr()) else { return; };
-    let a = Discovery::new_with_gossip(&ClusterSection::default(), "http://10.0.0.1:8080", a_gossip)
+    let a = Discovery::new_with_gossip(&ClusterSection::default(), "http://10.0.0.1:8080", "01940000-0000-7000-8000-000000000001", a_gossip)
         .await
         .ok();
     let Some(a) = a else { return; };
     let seeds = ClusterSection { seeds: vec![a_gossip.to_string()] };
-    let b = Discovery::new_with_gossip(&seeds, "http://10.0.0.2:8080", b_gossip).await.ok();
+    let b = Discovery::new_with_gossip(&seeds, "http://10.0.0.2:8080", "01940000-0000-7000-8000-000000000002", b_gossip).await.ok();
     let Some(b) = b else { return; };
     assert!(wait_for(15, || b.members().iter().any(|v: &NodeView| v.node_id == "http://10.0.0.1:8080")).await);
     a.leave().await; // 优雅退群：leaving 标记扩散后关停
@@ -897,6 +931,8 @@ use util::{AppError, AppResult};
 pub const GOSSIP_PORT: u16 = 7946;
 /// 自定义 KV：本节点业务 http 地址（307 重定向与节点寻址用；值含 scheme）。
 pub const KEY_HTTP_ADDR: &str = "node/http_addr";
+/// 自定义 KV：本节点 UUID（头部身份映射——gossip 视图行到协调库行的唯一映射键）。
+pub const KEY_NODE_UUID: &str = "node/uuid";
 /// 负载 KV 键前缀（report_load 上报：load/sessions 等）。
 pub const KEY_LOAD_PREFIX: &str = "load/";
 /// 优雅退群标记键（TTL 60s，成员视图读到即视为非 Alive）。
@@ -905,7 +941,10 @@ pub const KEY_LEAVING: &str = "node/leaving";
 /// 发现层成员视图快照（非权威）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeView {
+    /// gossip 标识（http origin，chitchat ChitchatId）。
     pub node_id: String,
+    /// 节点 UUID 字符串（KEY_NODE_UUID 上报；协调库行的映射键，未上报时为空串）。
+    pub uuid: String,
     /// 业务 http 地址（含 scheme，来自 KEY_HTTP_ADDR 上报）。
     pub addr: String,
     /// "Alive" | "Dead"（失败探测器判定 + leaving 标记合并）。
@@ -922,16 +961,21 @@ pub struct Discovery {
 
 impl Discovery {
     /// 生产装配入口：gossip 监听 self_addr 的主机部分 + 7946 端口。
-    pub async fn new(cfg: &ClusterSection, self_addr: &str) -> AppResult<Self> {
+    pub async fn new(cfg: &ClusterSection, self_addr: &str, self_node_uuid: &str) -> AppResult<Self> {
         let host = self_addr.rsplit(':').next().unwrap_or("127.0.0.1");
         let gossip: SocketAddr = format!("{host}:{GOSSIP_PORT}")
             .parse()
             .map_err(|e| AppError::Invalid(format!("gossip 地址解析失败 {host}:{GOSSIP_PORT}：{e}")))?;
-        Self::new_with_gossip(cfg, self_addr, gossip).await
+        Self::new_with_gossip(cfg, self_addr, self_node_uuid, gossip).await
     }
 
     /// 测试/自定义端口装配入口（单进程多节点测试用 127.0.0.1 随机端口）。
-    pub async fn new_with_gossip(cfg: &ClusterSection, self_addr: &str, gossip_addr: SocketAddr) -> AppResult<Self> {
+    pub async fn new_with_gossip(
+        cfg: &ClusterSection,
+        self_addr: &str,
+        self_node_uuid: &str,
+        gossip_addr: SocketAddr,
+    ) -> AppResult<Self> {
         // generation_id：节点代次（重启递增），取启动时间秒
         let generation = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -949,7 +993,10 @@ impl Discovery {
             catchup_callback: None,
             extra_liveness_predicate: None,
         };
-        let initial = vec![(KEY_HTTP_ADDR.to_string(), self_addr.to_string())];
+        let initial = vec![
+            (KEY_HTTP_ADDR.to_string(), self_addr.to_string()),
+            (KEY_NODE_UUID.to_string(), self_node_uuid.to_string()),
+        ];
         let handle = chitchat::spawn_chitchat(config, initial, &UdpTransport)
             .await
             .map_err(|e| AppError::Internal(format!("chitchat 启动失败：{e}")))?;
@@ -968,10 +1015,13 @@ impl Discovery {
                 let mut views = Vec::new();
                 for (id, state) in c.node_states() {
                     let mut addr = id.node_id.to_string();
+                    let mut uuid = String::new();
                     let mut load = HashMap::new();
                     for (k, v) in state.key_values() {
                         if k == KEY_HTTP_ADDR {
                             addr = v.to_string();
+                        } else if k == KEY_NODE_UUID {
+                            uuid = v.to_string();
                         } else if let Some(name) = k.strip_prefix(KEY_LOAD_PREFIX) {
                             load.insert(name.to_string(), v.to_string());
                         }
@@ -980,6 +1030,7 @@ impl Discovery {
                     let alive = live.contains(id.node_id.as_ref()) && !leaving;
                     views.push(NodeView {
                         node_id: id.node_id.to_string(),
+                        uuid,
                         addr,
                         state: if alive { "Alive".into() } else { "Dead".into() },
                         heartbeat: u64::from(state.heartbeat()),
@@ -1038,7 +1089,7 @@ git add -A && git commit -m "feat(cluster): chitchat 0.11 发现层封装（成�
 **Interfaces:**
 - Consumes: `db_core::Database`、`db_entities::nodes`（消费表）；Task 3 的 `Discovery/NodeView/MembershipView`
 - Produces:
-  - `cluster::NodeSync`：`new(discovery: Arc<Discovery>, db: Arc<db_core::Database>) -> Self`、`new_with_view(view: Arc<dyn MembershipView>, db: Arc<db_core::Database>) -> Self`、`sync_once() -> AppResult<usize>`（gossip 视图 upsert nodes 表）、`spawn_loop(self, stop: watch::Receiver<bool>)`（周期任务：默认 5s，优雅关停经 watch）
+  - `cluster::NodeSync`：`new(discovery: Arc<Discovery>, db: Arc<db_core::Database>) -> Self`、`new_with_view(view: Arc<dyn MembershipView>, db: Arc<db_core::Database>) -> Self`、`sync_once() -> AppResult<usize>`（gossip 视图 upsert nodes 表：主键 = NodeView.uuid 解析的节点 UUID，头部身份映射；uuid 缺失的视图行跳过并告警）、`spawn_loop(self, stop: watch::Receiver<bool>)`（周期任务：默认 5s，优雅关停经 watch）
 
 - [ ] **Step 1: 写失败测试**
 
@@ -1063,6 +1114,7 @@ impl MembershipView for FakeView {
         vec![
             cluster::NodeView {
                 node_id: "http://10.0.0.1:8080".into(),
+                uuid: "01940000-0000-7000-8000-000000000001".into(),
                 addr: "http://10.0.0.1:8080".into(),
                 state: "Alive".into(),
                 heartbeat: 42,
@@ -1070,6 +1122,7 @@ impl MembershipView for FakeView {
             },
             cluster::NodeView {
                 node_id: "http://10.0.0.2:8080".into(),
+                uuid: "01940000-0000-7000-8000-000000000002".into(),
                 addr: "http://10.0.0.2:8080".into(),
                 state: "Dead".into(),
                 heartbeat: 7,
@@ -1093,12 +1146,15 @@ async fn sync_upserts_nodes_rows() {
     assert_eq!(n, 2, "两行 gossip 视图必须全部落库");
     let rows = db_entities::nodes::Entity::find().all(db.conn()).await.unwrap_or_default();
     assert_eq!(rows.len(), 2);
-    let alive_state = rows
+    let alive_row = rows
         .iter()
-        .find(|r| r.node_id == "http://10.0.0.1:8080")
-        .map(|r| r.state)
-        .unwrap_or(0);
-    assert_eq!(alive_state, 1, "Alive 节点 state=1");
+        .find(|r| r.addr == "http://10.0.0.1:8080");
+    assert_eq!(alive_row.map(|r| r.state).unwrap_or(0), 1, "Alive 节点 state=1");
+    assert_eq!(
+        alive_row.map(|r| r.node_id.to_string()).unwrap_or_default(),
+        "01940000-0000-7000-8000-000000000001",
+        "nodes.node_id 落 gossip 上报的节点 UUID（头部身份映射）"
+    );
     // 二次同步走 upsert（不重复插入）
     let n2 = sync.sync_once().await.unwrap_or(0);
     assert_eq!(n2, 2);
@@ -1115,7 +1171,7 @@ async fn offline_node_marked_dead() {
     let rows = db_entities::nodes::Entity::find().all(db.conn()).await.unwrap_or_default();
     let dead_state = rows
         .iter()
-        .find(|r| r.node_id == "http://10.0.0.2:8080")
+        .find(|r| r.addr == "http://10.0.0.2:8080")
         .map(|r| r.state)
         .unwrap_or(1);
     assert_eq!(dead_state, 0, "Dead 节点 state=0（探针与管理面消费）");
@@ -1129,9 +1185,14 @@ async fn discovery_view_impl_filters_alive() {
     let gossip = s.local_addr().ok();
     let Some(gossip) = gossip else { return; };
     drop(s);
-    let d = Discovery::new_with_gossip(&config::ClusterSection::default(), "http://10.0.0.1:8080", gossip)
-        .await
-        .ok();
+    let d = Discovery::new_with_gossip(
+        &config::ClusterSection::default(),
+        "http://10.0.0.1:8080",
+        "01940000-0000-7000-8000-000000000001",
+        gossip,
+    )
+    .await
+    .ok();
     let Some(d) = d else { return; };
     let nodes = <Discovery as MembershipView>::live_nodes(&d).await;
     assert!(nodes.iter().all(|v| v.state == "Alive"));
@@ -1185,14 +1246,19 @@ impl NodeSync {
         Self { view, db, interval: Duration::from_secs(5) }
     }
 
-    /// 单次同步：全部视图行 upsert；返回处理行数。
+    /// 单次同步：全部视图行 upsert（主键 = 视图携带的节点 UUID，头部身份映射）；
+    /// 返回处理行数。uuid 缺失的行（未上报节点）跳过不落库并告警。
     pub async fn sync_once(&self) -> AppResult<usize> {
         let views = self.view.live_nodes().await;
         let conn = self.db.conn();
         let now = chrono::Utc::now();
         for v in &views {
+            let Ok(node_uuid) = uuid::Uuid::parse_str(&v.uuid) else {
+                tracing::warn!(node = %v.node_id, "gossip 视图行缺节点 UUID，跳过落库");
+                continue;
+            };
             let existing = db_entities::nodes::Entity::find()
-                .filter(db_entities::nodes::Column::NodeId.eq(&v.node_id))
+                .filter(db_entities::nodes::Column::NodeId.eq(node_uuid))
                 .one(conn)
                 .await
                 .map_err(|e| AppError::Database(format!("nodes 查询失败：{e}")))?;
@@ -1209,7 +1275,7 @@ impl NodeSync {
                 }
                 None => {
                     let am = db_entities::nodes::ActiveModel {
-                        node_id: Set(v.node_id.clone()),
+                        node_id: Set(node_uuid),
                         addr: Set(v.addr.clone()),
                         version: Set(env!("CARGO_PKG_VERSION").to_string()),
                         capabilities: Set(serde_json::json!({})),
@@ -2251,7 +2317,7 @@ git add -A && git commit -m "feat(consensus): Raft RPC HTTP 传输（reqwest 客
     - `pub async fn shutdown(&self) -> AppResult<()>`
   - `consensus::{LeadershipSource, PeriodicJob, JobSpec, LeaderElectionDrive}`：
     - `trait LeadershipSource: Send + Sync { fn is_leader(&self) -> bool; }`（RaftNode 实现之）
-    - `type PeriodicJob = Arc<dyn Fn() -> BoxFuture<'static, AppResult<()>> + Send + Sync>`（V1 接计划 4 Task 8 的 AuditRecorderImpl::archive_session_events——装配处闭包包装）
+    - `type PeriodicJob = Arc<dyn Fn() -> BoxFuture<'static, AppResult<()>> + Send + Sync>`（V1 接 main 现状 audit::AuditRecorderImpl::archive_session_events——装配处闭包包装）
     - `struct JobSpec { name: &'static str, period: Duration, job: PeriodicJob }`
     - `LeaderElectionDrive::new(source: Arc<dyn LeadershipSource>) -> Self`、`register(spec: JobSpec) -> &mut Self`、`run(self, shutdown: watch::Receiver<bool>) -> AppResult<()>`（仅 Leader 期间按周期派发任务；失去 Leader 停止派发、重获后重新起算）
 
@@ -2578,7 +2644,9 @@ impl LeadershipSource for RaftNode {
 ```rust
 //! Raft Leader 驱动的 singleton 周期任务（设计 §3.1/§0.2：不引入 apalis/cron，tokio interval 自持；
 //! Leader 切换自动漂移——失去 Leader 立即停、重获重新起算）。
-//! V1 注册任务：audit TTL 归档（计划 4 Task 8 的 AuditRecorderImpl::archive_session_events，装配处闭包包装）。
+//! V1 注册任务：audit TTL 归档（main 现状 audit::AuditRecorderImpl::archive_session_events，装配处闭包包装）。
+//! 二期前瞻（D9）：scheduler 驱动循环（adk-core::ScheduleStore）挂本 drive 的 Leader 位——
+//! ScheduleStore advance revision CAS 保多副本安全，Leader 仅省轮询非正确性依赖；apalis 永久否决。
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2672,17 +2740,19 @@ git add -A && git commit -m "feat(consensus): RaftNode 门面与 Leader 周期�
 - Test: `crates/cluster/tests/router_test.rs`
 - Test: `crates/cluster/tests/common/mod.rs`（共享测试基建：内存库 + 假视图 + 假 transcript）
 
+**租约语义边界（D9 双租约划界，设计 §3.1）：** 本 Task 全部租约属**会话租约侧**——`session_assignments` 行 + `leases` 表 `session:{id}` 键只回答"会话在哪个节点"（sticky 路由 + 宕机接管）。`adk_runs` lease（"哪个 worker 认领 run"，epoch fencing）是二期 goal 域 adk `DurableRunStore` 的事，goals 等业务表不带租约列，本路由不为其预留任何接口。
+
 **Interfaces:**
-- Consumes: `db_core::Database`（含 test_sqlite）、`db_entities::{session_assignments, session_events}`、`lease::LeaseStore`、`transcript::{TranscriptStore, NewSessionEvent, EventKind}`（消费表，计划 2 定稿）；Task 3 的 `MembershipView/NodeView`
+- Consumes: `db_core::Database`（含 test_sqlite）、`db_entities::{session_assignments, session_events}`、`lease::LeaseStore`、`transcript::{TranscriptStore, NewSessionEvent, EventKind}`（消费表，已与 main 核对）；Task 3 的 `MembershipView/NodeView`
 - Produces:
-  - `cluster::TakeoverReport { interrupted: bool, new_node: String }`
-  - `cluster::SessionRouter`：
-    - `pub fn new(db: Arc<db_core::Database>, view: Arc<dyn MembershipView>, lease: Arc<lease::LeaseStore>, transcript: Arc<transcript::TranscriptStore>, self_node: impl Into<String>) -> Self`（租约 TTL 默认 30s）
-    - `pub async fn assign(&self, session_id: Uuid) -> AppResult<String>`（sticky：已有未过期且节点存活的 assignment 直接返回；否则选负载最低节点 + 写 assignment（generation+1）+ 获取租约 `session:{id}` owner=目标节点）
-    - `pub async fn node_of(&self, session_id: Uuid) -> AppResult<Option<String>>`
+  - `cluster::TakeoverReport { interrupted: bool, new_node: Uuid, new_addr: String }`（节点键 = 节点 UUID，头部身份映射）
+  - `cluster::SessionRouter`（self 节点以 UUID + addr 二元组标识）：
+    - `pub fn new(db: Arc<db_core::Database>, view: Arc<dyn MembershipView>, lease: Arc<lease::LeaseStore>, transcript: Arc<transcript::TranscriptStore>, self_node_addr: impl Into<String>, self_node_uuid: Uuid) -> Self`（租约 TTL 默认 30s）
+    - `pub async fn assign(&self, session_id: Uuid) -> AppResult<Uuid>`（sticky：已有未过期且节点存活的 assignment 直接返回其节点 UUID；否则从 gossip 视图选负载最低节点（跳过 uuid 缺失行）+ 写 assignment（generation+1）+ 获取租约 `session:{id}` owner=目标节点 UUID 字符串）
+    - `pub async fn node_of(&self, session_id: Uuid) -> AppResult<Option<Uuid>>`
     - `pub async fn heartbeat(&self, session_id: Uuid) -> AppResult<()>`（执行节点周期续租：assignment.lease_expires_at + lease.renew）
     - `pub async fn takeover(&self, session_id: Uuid) -> AppResult<Option<TakeoverReport>>`（租约超时或节点失联后由任一节点调用：判定 run 进行中 → 经 transcript 补写 `run_interrupted` 事件（§4.1 映射，meta 携带 previous_node/generation）→ 重新 assign 到本节点；无需接管返回 None）
-    - `pub async fn live_addr(&self, node_id: &str) -> Option<String>`（307 重定向目标地址查询）
+    - `pub async fn live_addr(&self, node_uuid: Uuid) -> Option<String>`（307 重定向目标地址查询：节点 UUID → 业务地址）
 
 - [ ] **Step 1: 写共享测试基建**
 
@@ -2699,6 +2769,7 @@ use sea_orm::{Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use cluster::NodeView;
 
 /// 可编程视图：节点集合与负载可变（tokio::sync::Mutex）。
+/// 节点以 (addr, uuid, load) 三元组描述——uuid 即协调库行映射键（头部身份映射）。
 pub struct FakeView {
     pub nodes: tokio::sync::Mutex<Vec<NodeView>>,
 }
@@ -2711,14 +2782,15 @@ impl cluster::MembershipView for FakeView {
 }
 
 impl FakeView {
-    pub fn with(nodes: Vec<(String, u64)>) -> Self {
+    pub fn with(nodes: Vec<(String, String, u64)>) -> Self {
         Self {
             nodes: tokio::sync::Mutex::new(
                 nodes
                     .into_iter()
-                    .map(|(id, sessions)| NodeView {
-                        node_id: id.clone(),
-                        addr: id,
+                    .map(|(addr, uuid, sessions)| NodeView {
+                        node_id: addr.clone(),
+                        uuid,
+                        addr,
                         state: "Alive".into(),
                         heartbeat: 1,
                         load: HashMap::from([("sessions".to_string(), sessions.to_string())]),
@@ -2817,7 +2889,13 @@ use transcript::EventKind;
 
 use cluster::SessionRouter;
 
-async fn new_router(nodes: Vec<(String, u64)>) -> Option<Arc<SessionRouter>> {
+/// 测试用固定节点 UUID（与 addr 一一对应；头部身份映射）。
+const UUID_A: &str = "01940000-0000-7000-8000-00000000000a";
+const UUID_B: &str = "01940000-0000-7000-8000-00000000000b";
+const UUID_C: &str = "01940000-0000-7000-8000-00000000000c";
+const UUID_SELF: &str = "01940000-0000-7000-8000-000000000009";
+
+async fn new_router(nodes: Vec<(String, String, u64)>) -> Option<Arc<SessionRouter>> {
     let db = common::setup_db().await?;
     let view = Arc::new(FakeView::with(nodes));
     let transcript = common::transcript_for(&db).await?;
@@ -2828,44 +2906,59 @@ async fn new_router(nodes: Vec<(String, u64)>) -> Option<Arc<SessionRouter>> {
         lease,
         Arc::new(transcript),
         "http://10.0.0.9:8080",
+        uuid::Uuid::parse_str(UUID_SELF).ok()?,
     )))
 }
 
 #[tokio::test]
 async fn assign_is_sticky_within_lease() {
     let Some(router) = new_router(vec![
-        ("http://10.0.0.1:8080".into(), 5),
-        ("http://10.0.0.2:8080".into(), 1),
+        ("http://10.0.0.1:8080".into(), UUID_A.into(), 5),
+        ("http://10.0.0.2:8080".into(), UUID_B.into(), 1),
     ])
     .await
     else { return; };
     let sid = uuid::Uuid::new_v4();
     let first = router.assign(sid).await.ok();
     let Some(first) = first else { return; };
-    let second = router.assign(sid).await.unwrap_or_default();
-    assert_eq!(Some(second.clone()), first, "租约未过期时必须 sticky 返回原节点");
+    let second = router.assign(sid).await.ok();
+    assert_eq!(Some(first), second, "租约未过期时必须 sticky 返回原节点");
 }
 
 #[tokio::test]
 async fn assign_picks_least_loaded_node() {
     let Some(router) = new_router(vec![
-        ("http://10.0.0.1:8080".into(), 9),
-        ("http://10.0.0.2:8080".into(), 2),
-        ("http://10.0.0.3:8080".into(), 4),
+        ("http://10.0.0.1:8080".into(), UUID_A.into(), 9),
+        ("http://10.0.0.2:8080".into(), UUID_B.into(), 2),
+        ("http://10.0.0.3:8080".into(), UUID_C.into(), 4),
     ])
     .await
     else { return; };
     let sid = uuid::Uuid::new_v4();
-    let node = router.assign(sid).await.unwrap_or_default();
-    assert_eq!(node, Some("http://10.0.0.2:8080".to_string()), "必须选负载最低节点");
+    let node = router.assign(sid).await.ok();
+    assert_eq!(
+        node,
+        Some(uuid::Uuid::parse_str(UUID_B).ok().unwrap_or_default()),
+        "必须选负载最低节点（返回节点 UUID）"
+    );
 }
 
 #[tokio::test]
 async fn heartbeat_extends_lease() {
-    let Some(router) = new_router(vec![("http://10.0.0.9:8080".into(), 0)]).await else { return; };
+    let Some(router) = new_router(vec![(
+        "http://10.0.0.9:8080".into(),
+        UUID_SELF.into(),
+        0,
+    )])
+    .await
+    else { return; };
     let sid = uuid::Uuid::new_v4();
-    let node = router.assign(sid).await.unwrap_or_default();
-    assert_eq!(node, Some("http://10.0.0.9:8080".to_string()), "唯一节点即本节点");
+    let node = router.assign(sid).await.ok();
+    assert_eq!(
+        node.map(|u| u.to_string()),
+        Some(UUID_SELF.to_string()),
+        "唯一节点即本节点（返回本节点 UUID）"
+    );
     router.heartbeat(sid).await.ok();
     // 续租后 takeover 无事可做（租约未过期）
     let report = router.takeover(sid).await.unwrap_or_default();
@@ -2877,21 +2970,23 @@ async fn takeover_writes_run_interrupted_and_reassigns() {
     let db_holder = common::setup_db().await;
     let Some(db) = db_holder else { return; };
     let view = Arc::new(FakeView::with(vec![
-        ("http://10.0.0.1:8080".into(), 0),
-        ("http://10.0.0.9:8080".into(), 0),
+        ("http://10.0.0.1:8080".into(), UUID_A.into(), 0),
+        ("http://10.0.0.9:8080".into(), UUID_SELF.into(), 0),
     ]));
     let transcript = common::transcript_for(&db).await;
     let Some(transcript) = transcript else { return; };
     let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
         view.clone(),
         lease,
         Arc::new(transcript),
         "http://10.0.0.9:8080",
+        self_uuid,
     ));
     let sid = uuid::Uuid::new_v4();
-    let first = router.assign(sid).await.unwrap_or_default();
+    let first = router.assign(sid).await.ok();
     let Some(first) = first else { return; };
     common::seed_session(&db, sid).await;
     // 模拟该节点持有"进行中 run"（RunStarted 无终态）——直插表
@@ -2904,15 +2999,16 @@ async fn takeover_writes_run_interrupted_and_reassigns() {
     // 故障注入：执行节点从存活视图消失（宕机）
     {
         let mut nodes = view.nodes.lock().await;
-        nodes.retain(|v| v.node_id != first);
+        nodes.retain(|v| v.uuid != first.to_string());
     }
-    let report = router.takeover(sid).await.unwrap_or_default();
+    let report = router.takeover(sid).await.ok();
     let Some(report) = report else {
         assert!(false, "节点失联后必须触发接管");
         return;
     };
     assert!(report.interrupted, "进行中 run 必须补写 run_interrupted");
-    assert_eq!(report.new_node, "http://10.0.0.9:8080", "接管后 assignment 指向接管节点");
+    assert_eq!(report.new_node, self_uuid, "接管后 assignment 指向接管节点（节点 UUID）");
+    assert_eq!(report.new_addr, "http://10.0.0.9:8080", "接管报告同时携带新节点业务地址");
     // §4.1 映射断言：run_interrupted 已经 transcript 落库（查表验证）
     let n = common::count_events(&db, sid, EventKind::RUN_INTERRUPTED).await;
     assert_eq!(n, 1, "事件序列必须恰好补写一条 run_interrupted");
@@ -2923,30 +3019,32 @@ async fn takeover_of_finished_run_does_not_write_interrupted() {
     let db_holder = common::setup_db().await;
     let Some(db) = db_holder else { return; };
     let view = Arc::new(FakeView::with(vec![
-        ("http://10.0.0.1:8080".into(), 0),
-        ("http://10.0.0.9:8080".into(), 0),
+        ("http://10.0.0.1:8080".into(), UUID_A.into(), 0),
+        ("http://10.0.0.9:8080".into(), UUID_SELF.into(), 0),
     ]));
     let transcript = common::transcript_for(&db).await;
     let Some(transcript) = transcript else { return; };
     let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
         view.clone(),
         lease,
         Arc::new(transcript),
         "http://10.0.0.9:8080",
+        self_uuid,
     ));
     let sid = uuid::Uuid::new_v4();
-    let first = router.assign(sid).await.unwrap_or_default();
+    let first = router.assign(sid).await.ok();
     let Some(first) = first else { return; };
     common::seed_session(&db, sid).await;
     // 已结束的 run（终态在前）
     common::insert_tail_events(&db, sid, &[EventKind::RUN_STARTED, EventKind::RUN_FINISHED]).await;
     {
         let mut nodes = view.nodes.lock().await;
-        nodes.retain(|v| v.node_id != first);
+        nodes.retain(|v| v.uuid != first.to_string());
     }
-    let report = router.takeover(sid).await.unwrap_or_default();
+    let report = router.takeover(sid).await.ok();
     let Some(report) = report else {
         assert!(false, "失联节点仍需接管 assignment");
         return;
@@ -2999,11 +3097,12 @@ impl MembershipView for crate::Discovery {
     }
 }
 
-/// 接管结果：是否补写了 run_interrupted、新的 assignment 节点。
+/// 接管结果：是否补写了 run_interrupted、新的 assignment 节点（节点 UUID + 业务地址）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakeoverReport {
     pub interrupted: bool,
-    pub new_node: String,
+    pub new_node: Uuid,
+    pub new_addr: String,
 }
 
 pub struct SessionRouter {
@@ -3011,20 +3110,31 @@ pub struct SessionRouter {
     view: Arc<dyn MembershipView>,
     lease: Arc<lease::LeaseStore>,
     transcript: Arc<transcript::TranscriptStore>,
-    self_node: String,
+    self_node_addr: String,
+    self_node_uuid: Uuid,
     ttl: Duration,
 }
 
 impl SessionRouter {
     /// 生产构造（租约 TTL 默认 30s：接管检测窗口 = TTL + 心跳间隔）。
+    /// self 节点以 (addr, uuid) 二元组标识——uuid 是协调库行与租约 owner 的键（头部身份映射）。
     pub fn new(
         db: Arc<db_core::Database>,
         view: Arc<dyn MembershipView>,
         lease: Arc<lease::LeaseStore>,
         transcript: Arc<transcript::TranscriptStore>,
-        self_node: impl Into<String>,
+        self_node_addr: impl Into<String>,
+        self_node_uuid: Uuid,
     ) -> Self {
-        Self { db, view, lease, transcript, self_node: self_node.into(), ttl: Duration::from_secs(30) }
+        Self {
+            db,
+            view,
+            lease,
+            transcript,
+            self_node_addr: self_node_addr.into(),
+            self_node_uuid,
+            ttl: Duration::from_secs(30),
+        }
     }
 
     fn lease_key(session_id: Uuid) -> String {
@@ -3040,48 +3150,52 @@ impl SessionRouter {
     }
 
     /// sticky 路由：未过期且节点存活 → 原节点；否则选负载最低节点并写新 assignment。
-    pub async fn assign(&self, session_id: Uuid) -> AppResult<String> {
+    pub async fn assign(&self, session_id: Uuid) -> AppResult<Uuid> {
         let now = chrono::Utc::now();
         if let Some(m) = self.row(session_id).await? {
             let alive = self.alive_set().await?;
             if m.lease_expires_at > now && alive.contains(&m.node_id) {
-                return Ok(m.node_id); // sticky：未过期 assignment 直接返回
+                return Ok(m.node_id); // sticky：未过期 assignment 直接返回（节点 UUID）
             }
         }
         let nodes = self.view.live_nodes().await;
-        if nodes.is_empty() {
-            return Err(AppError::Database("无存活节点可路由".into()));
-        }
-        // 负载最低者（load["sessions"] 数值；缺省 0；平局按 node_id 排序保证确定性）
+        // 只选携带节点 UUID 的存活行（uuid 是落库与租约 owner 的键；缺 uuid 的行不可路由）
         let target = nodes
             .iter()
+            .filter(|v| Uuid::parse_str(&v.uuid).is_ok())
             .min_by_key(|v| {
                 let load: u64 = v.load.get("sessions").and_then(|s| s.parse().ok()).unwrap_or(0);
-                (load, v.node_id.clone())
+                (load, v.uuid.clone())
             })
-            .map(|v| v.node_id.clone())
-            .unwrap_or_default();
-        self.write_assignment(session_id, target.clone()).await?;
-        // 租约为兜底仲裁（assignment 行为主事实；owner 是目标节点）
-        let _ = self.lease.acquire(&Self::lease_key(session_id), &target, self.ttl).await;
+            .map(|v| Uuid::parse_str(&v.uuid).unwrap_or_default());
+        let Some(target) = target else {
+            return Err(AppError::Database("无携带节点 UUID 的存活节点可路由".into()));
+        };
+        self.write_assignment(session_id, target).await?;
+        // 租约为兜底仲裁（assignment 行为主事实；owner 是目标节点 UUID 字符串）
+        let _ = self
+            .lease
+            .acquire(&Self::lease_key(session_id), &target.to_string(), self.ttl)
+            .await;
         Ok(target)
     }
 
     /// 当前 assignment 节点（不创建）。
-    pub async fn node_of(&self, session_id: Uuid) -> AppResult<Option<String>> {
+    pub async fn node_of(&self, session_id: Uuid) -> AppResult<Option<Uuid>> {
         Ok(self.row(session_id).await?.map(|m| m.node_id))
     }
 
     /// 执行节点周期续租（心跳回路调用）：续 assignment 行的 lease_expires_at。
     /// 注：lease 表租约的 guard 续约（LeaseStore::renew 需持有 LeaseGuard）归执行路径
-    /// （agent 运行时装配；契约 D 默认实现 agent::StoreSessionLease，key 同为 session:{session_id}）——
-    /// 本路由以 assignment 行为主事实，租约为接管仲裁兜底
-    /// （接管方经 acquire 抢占过期租约，fencing generation 单调保安全，设计 §3.1）。
+    /// （agent 运行时装配；main 现状 agent::StoreSessionLease，key 同为 session:{session_id}、
+    /// owner 亦为节点 UUID——口径一致）。本路由以 assignment 行为主事实，租约为接管仲裁
+    /// 兜底（接管方经 acquire 抢占过期租约，fencing generation 单调保安全，设计 §3.1）；
+    /// 会话租约语义边界见本 Task 头部"D9 双租约划界"声明。
     pub async fn heartbeat(&self, session_id: Uuid) -> AppResult<()> {
         let Some(m) = self.row(session_id).await? else {
             return Ok(());
         };
-        if m.node_id != self.self_node {
+        if m.node_id != self.self_node_uuid {
             return Ok(()); // 只续自己的
         }
         let mut am: db_entities::session_assignments::ActiveModel = m.into();
@@ -3110,9 +3224,9 @@ impl SessionRouter {
         if interrupted {
             let meta = serde_json::json!({
                 "reason": "node_failure",
-                "previous_node": m.node_id,
+                "previous_node": m.node_id.to_string(),
                 "generation": m.generation,
-                "taken_over_by": self.self_node,
+                "taken_over_by": self.self_node_uuid.to_string(),
             });
             let mut batch = vec![transcript::NewSessionEvent {
                 kind: transcript::EventKind::RUN_INTERRUPTED,
@@ -3128,19 +3242,26 @@ impl SessionRouter {
             self.transcript.append(session_id, &mut batch).await?;
         }
         // 重新 assign 到接管节点（本节点）+ 接管租约
-        self.write_assignment(session_id, self.self_node.clone()).await?;
-        let _ = self.lease.acquire(&Self::lease_key(session_id), &self.self_node, self.ttl).await;
-        Ok(Some(TakeoverReport { interrupted, new_node: self.self_node.clone() }))
+        self.write_assignment(session_id, self.self_node_uuid).await?;
+        let _ = self
+            .lease
+            .acquire(&Self::lease_key(session_id), &self.self_node_uuid.to_string(), self.ttl)
+            .await;
+        Ok(Some(TakeoverReport {
+            interrupted,
+            new_node: self.self_node_uuid,
+            new_addr: self.self_node_addr.clone(),
+        }))
     }
 
-    /// 307 重定向目标：节点业务地址（live 视图 → nodes 表兜底）。
-    pub async fn live_addr(&self, node_id: &str) -> Option<String> {
+    /// 307 重定向目标：节点业务地址（节点 UUID → live 视图 → nodes 表兜底）。
+    pub async fn live_addr(&self, node_uuid: Uuid) -> Option<String> {
         let nodes = self.view.live_nodes().await;
-        if let Some(v) = nodes.iter().find(|v| v.node_id == node_id) {
+        if let Some(v) = nodes.iter().find(|v| Uuid::parse_str(&v.uuid).is_ok() && Uuid::parse_str(&v.uuid).unwrap_or_default() == node_uuid) {
             return Some(v.addr.clone());
         }
         db_entities::nodes::Entity::find()
-            .filter(db_entities::nodes::Column::NodeId.eq(node_id))
+            .filter(db_entities::nodes::Column::NodeId.eq(node_uuid))
             .one(self.db.conn())
             .await
             .ok()
@@ -3148,9 +3269,12 @@ impl SessionRouter {
             .map(|m| m.addr)
     }
 
-    async fn alive_set(&self) -> AppResult<std::collections::HashSet<String>> {
+    async fn alive_set(&self) -> AppResult<std::collections::HashSet<Uuid>> {
         let nodes = self.view.live_nodes().await;
-        Ok(nodes.into_iter().map(|v| v.node_id).collect())
+        Ok(nodes
+            .into_iter()
+            .filter_map(|v| Uuid::parse_str(&v.uuid).ok())
+            .collect())
     }
 
     /// 尾部事件倒序找 run 状态：RUN_STARTED 后无终态（FINISHED/ERROR/INTERRUPTED）即进行中。
@@ -3179,8 +3303,8 @@ impl SessionRouter {
         Ok(false)
     }
 
-    /// upsert assignment（generation 单调递增——接管 fencing 的事实源）。
-    async fn write_assignment(&self, session_id: Uuid, node_id: String) -> AppResult<()> {
+    /// upsert assignment（generation 单调递增——接管 fencing 的事实源；节点键为节点 UUID）。
+    async fn write_assignment(&self, session_id: Uuid, node_id: Uuid) -> AppResult<()> {
         let now = chrono::Utc::now();
         let expires = now + chrono::Duration::from_std(self.ttl).unwrap_or_default();
         let existing = self.row(session_id).await?;
@@ -3495,8 +3619,8 @@ git add -A && git commit -m "feat(kv-redis): fail-open 降级装饰器与 kv 健
 - Consumes: Task 8 的 `cluster::SessionRouter`；Task 9 的 `kv_redis::KvHealthProbe`；axum 0.8 中间件 API
 - Produces:
   - `http_api::routing::RoutingDecision`（`Execute` | `RedirectTo(String)`）
-  - `http_api::routing::ClusterRouter { router: Arc<SessionRouter>, self_node: String, probe: Arc<KvHealthProbe> }`：
-    - `pub async fn decide(&self, session_id: Uuid) -> RoutingDecision`（本节点或 bus 健康 → Execute（远端会话由 SSE handler 经 bus 订阅转发——计划 4 已有）；总线降级 → RedirectTo(执行节点 origin)）
+  - `http_api::routing::ClusterRouter { router: Arc<SessionRouter>, self_node: String, self_node_uuid: Uuid, probe: Arc<KvHealthProbe> }`（节点键为节点 UUID，头部身份映射）：
+    - `pub async fn decide(&self, session_id: Uuid) -> RoutingDecision`（本节点或 bus 健康 → Execute（远端会话由 SSE handler 经 bus 订阅转发——main 现状已有）；总线降级 → RedirectTo(执行节点 origin)）
   - `http_api::routing::extract_session_id(path: &str) -> Option<Uuid>`（`/api/sessions/{id}/*` 提取）
   - `http_api::routing::sse_routing_mw(State<Arc<ClusterRouter>>, Request, Next) -> Response`（axum middleware::from_fn_with_state 适配；仅拦 `/api/sessions/{id}/run`，307 临时重定向）
 
@@ -3511,7 +3635,7 @@ use std::sync::Arc;
 use common::FakeView;
 use http_api::routing::{extract_session_id, ClusterRouter, RoutingDecision};
 
-async fn new_router(nodes: Vec<(String, u64)>, healthy: bool) -> Option<Arc<ClusterRouter>> {
+async fn new_router(nodes: Vec<(String, String, u64)>, healthy: bool) -> Option<Arc<ClusterRouter>> {
     let db = common::setup_db().await?;
     let view = Arc::new(FakeView::with(nodes));
     let transcript = common::transcript_for(&db).await?;
@@ -3522,6 +3646,7 @@ async fn new_router(nodes: Vec<(String, u64)>, healthy: bool) -> Option<Arc<Clus
         lease,
         Arc::new(transcript),
         "http://10.0.0.9:8080",
+        uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000009").ok()?,
     ));
     // 固定健康态的探针：healthy 传入值决定（不启动后台任务）
     let probe = if healthy {
@@ -3529,7 +3654,12 @@ async fn new_router(nodes: Vec<(String, u64)>, healthy: bool) -> Option<Arc<Clus
     } else {
         kv_redis::test_support::static_probe(false)
     };
-    Some(Arc::new(ClusterRouter { router, self_node: "http://10.0.0.9:8080".into(), probe }))
+    Some(Arc::new(ClusterRouter {
+        router,
+        self_node: "http://10.0.0.9:8080".into(),
+        self_node_uuid: uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000009").ok()?,
+        probe,
+    }))
 }
 
 #[test]
@@ -3544,25 +3674,52 @@ fn extract_session_id_parses_and_rejects() {
 
 #[tokio::test]
 async fn local_session_executes() {
-    let Some(svc) = new_router(vec![("http://10.0.0.9:8080".into(), 0)], false).await else { return; };
+    let Some(svc) = new_router(
+        vec![(
+            "http://10.0.0.9:8080".into(),
+            "01940000-0000-7000-8000-000000000009".into(),
+            0,
+        )],
+        false,
+    )
+    .await
+    else { return; };
     let sid = uuid::Uuid::new_v4();
     assert_eq!(svc.decide(sid).await, RoutingDecision::Execute, "本节点会话即便总线降级也直接执行");
 }
 
 #[tokio::test]
 async fn remote_session_executes_via_bus_when_healthy() {
-    let Some(svc) = new_router(vec![("http://10.0.0.1:8080".into(), 0)], true).await else { return; };
+    let Some(svc) = new_router(
+        vec![(
+            "http://10.0.0.1:8080".into(),
+            "01940000-0000-7000-8000-000000000001".into(),
+            0,
+        )],
+        true,
+    )
+    .await
+    else { return; };
     let sid = uuid::Uuid::new_v4();
     assert_eq!(
         svc.decide(sid).await,
         RoutingDecision::Execute,
-        "总线健康时远端会话放行（SSE handler 经 bus 订阅转发——计划 4 已有）"
+        "总线健康时远端会话放行（SSE handler 经 bus 订阅转发——main 现状已有）"
     );
 }
 
 #[tokio::test]
 async fn remote_session_redirects_when_bus_down() {
-    let Some(svc) = new_router(vec![("http://10.0.0.1:8080".into(), 0)], false).await else { return; };
+    let Some(svc) = new_router(
+        vec![(
+            "http://10.0.0.1:8080".into(),
+            "01940000-0000-7000-8000-000000000001".into(),
+            0,
+        )],
+        false,
+    )
+    .await
+    else { return; };
     let sid = uuid::Uuid::new_v4();
     assert_eq!(
         svc.decide(sid).await,
@@ -3573,7 +3730,16 @@ async fn remote_session_redirects_when_bus_down() {
 
 #[tokio::test]
 async fn middleware_redirects_sse_request() {
-    let Some(svc) = new_router(vec![("http://10.0.0.1:8080".into(), 0)], false).await else { return; };
+    let Some(svc) = new_router(
+        vec![(
+            "http://10.0.0.1:8080".into(),
+            "01940000-0000-7000-8000-000000000001".into(),
+            0,
+        )],
+        false,
+    )
+    .await
+    else { return; };
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt; // oneshot
     let sid = uuid::Uuid::new_v4();
@@ -3664,9 +3830,11 @@ pub enum RoutingDecision {
 }
 
 /// 集群路由判定服务（server-core 集群装配注入中间件）。
+/// self_node_uuid 是本节点 UUID（头部身份映射；与 SessionRouter 的 self_node_uuid 同源）。
 pub struct ClusterRouter {
     pub router: Arc<SessionRouter>,
     pub self_node: String,
+    pub self_node_uuid: Uuid,
     pub probe: Arc<KvHealthProbe>,
 }
 
@@ -3677,15 +3845,15 @@ impl ClusterRouter {
             .router
             .assign(session_id)
             .await
-            .unwrap_or_else(|_| self.self_node.clone());
-        if node == self.self_node || self.probe.healthy() {
+            .unwrap_or_else(|_| self.self_node_uuid);
+        if node == self.self_node_uuid || self.probe.healthy() {
             RoutingDecision::Execute
         } else {
             let addr = self
                 .router
-                .live_addr(&node)
+                .live_addr(node)
                 .await
-                .unwrap_or_else(|| node.clone());
+                .unwrap_or_else(|| self.self_node.clone());
             RoutingDecision::RedirectTo(addr)
         }
     }
@@ -3770,7 +3938,7 @@ git add -A && git commit -m "feat(http-api): 集群 SSE 路由判定中间件（
 **Interfaces:**
 - Consumes: 计划 4 的 `serve/ServerHandle/join/http_api::build_router` 与 Task 8 的 `AuditRecorderImpl::archive_session_events`（消费表）；本计划 Task 1-10 全部产出
 - Produces:
-  - `server_core::cluster_setup::serve_cluster(cfg: config::AppConfig, shutdown: tokio_util::sync::CancellationToken) -> AppResult<ServerHandle>`（feature "cluster"，serve 的 cluster 分支实现——签名与 serve 对齐、共用 ServerHandle 契约；装配顺序严格按设计 §5.1：config 校验 → db → kv-redis+探测 → Discovery → RaftNode → SessionRouter/ClusterRouter → NodeSync 循环 → LeaderElectionDrive 注册归档任务 → http 监听含 raft_routes/内部集群端点/路由中间件 → ready）
+  - `server_core::cluster_setup::serve_cluster(cfg: config::AppConfig, shutdown: tokio_util::sync::CancellationToken) -> AppResult<ServerHandle>`（feature "cluster"，serve 的 cluster 分支实现——签名与 serve 对齐、共用 ServerHandle 契约；装配顺序严格按设计 §5.1：config 校验 → 节点身份解析（Raft 号 + 节点 UUID，头部身份映射）→ db → kv-redis+探测 → Discovery → RaftNode → SessionRouter/ClusterRouter → NodeSync 循环 → LeaderElectionDrive 注册归档任务 → http 监听含 raft_routes/内部集群端点/路由中间件 → ready）
   - `server_core::cluster_setup::internal_cluster_routes(raft: Arc<RaftNode>, discovery: Arc<Discovery>) -> axum::Router`（`GET /internal/cluster/status`、`POST /internal/cluster/membership`——change_membership 走 Raft 提交）
   - server-core `cluster` feature = `["dep:kv-redis", "dep:cluster", "dep:consensus", "http-api/cluster"]`；bins/server `cluster` = `["server-core/cluster"]`
 
@@ -3779,7 +3947,8 @@ git add -A && git commit -m "feat(http-api): 集群 SSE 路由判定中间件（
 `crates/server-core/tests/cluster_setup_test.rs`：
 ```rust
 // 集群装配冒烟：无外部依赖的失败路径 + env 门控的全栈路径。
-// 全栈路径需要 MySQL/PG + Redis + S3（CI cluster 矩阵容器），设 ADK_TEST_CLUSTER=1 才执行。
+// 全栈路径需要 PG + Redis + S3（CI cluster 矩阵容器；D9：集群共享 DB 以 PG 先行），
+// 设 ADK_TEST_CLUSTER=1 才执行。
 
 fn missing_node_id_cfg() -> config::AppConfig {
     // cluster 配置（数据库指 SQLite 仅测试装配分支——serve_cluster 内不再重复 validate，
@@ -3812,7 +3981,7 @@ async fn missing_node_id_is_clear_error() {
 #[tokio::test]
 async fn cluster_stack_reaches_ready() {
     if std::env::var("ADK_TEST_CLUSTER").ok().filter(|v| v == "1").is_none() {
-        return; // 需要真实 MySQL/PG + Redis（CI cluster 矩阵设置 ADK_TEST_CLUSTER=1 与配套连接串）
+        return; // 需要真实 PG + Redis（CI cluster 矩阵设置 ADK_TEST_CLUSTER=1 与配套连接串；D9 PG 先行）
     }
     std::env::set_var("ADK_NODE_ID", "1");
     let mut cfg = missing_node_id_cfg();
@@ -3838,7 +4007,7 @@ async fn cluster_stack_reaches_ready() {
         let resp = reqwest::get(&url).await.ok();
         let resp = resp.filter(|r| r.status().is_success());
         assert!(resp.is_some(), "status 端点必须可达");
-        h.shutdown.cancel(); // 计划 4 定稿 ServerHandle 字段：shutdown 为 CancellationToken
+        h.shutdown.cancel(); // main 现状 ServerHandle 字段：shutdown 为 CancellationToken
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), server_core::join(h.addr)).await.ok();
     }
     std::env::remove_var("ADK_NODE_ID");
@@ -3867,11 +4036,11 @@ cluster = { workspace = true, optional = true }
 consensus = { workspace = true, optional = true }
 ```
 
-`crates/server-core/src/lib.rs` 对计划 4 的 `serve` 做 diff 式修改（**修改说明**：原 `serve(cfg, shutdown: CancellationToken) -> AppResult<ServerHandle>` 与 `ServerHandle { addr, shutdown }` 两字段、`join(addr)` 注册表语义**均不变**——集群装配在 server-core 内扩展：serve 主体按 profile 分派，solo 路径为计划 4 原装配流程原样移入 `serve_solo`（§5.1 顺序与 ServerHandle 返回不动），cluster 分支仅在 feature 开启时编译、未编译时沿用计划 4 `check_compiled_features` 的加载期报错）：
+`crates/server-core/src/lib.rs` 对 main 现状 `serve` 做 diff 式修改（**修改说明**：main 现状 `serve(cfg, shutdown: CancellationToken) -> AppResult<ServerHandle>` 与 `ServerHandle { addr, shutdown }` 两字段、`join(addr)` 注册表语义**均不变**——集群装配在 server-core 内扩展：serve 主体按 profile 分派，solo 路径为 **main 现状 serve 装配流程原样移入** `serve_solo`（含计划 5 已合并的审批/关停修复：shell Ask 事件流确认、取消前置于排空窗口、排空超时兜底；§5.1 顺序与 ServerHandle 返回不动），cluster 分支仅在 feature 开启时编译、未编译时沿用现状 `check_compiled_features` 的加载期报错。**域服务装配段两分支共用**：把 serve 现状的 ⑥⑦⑧ 段（lease/域服务/HTTP state 构造）抽为公共函数供两分支调用，防止两份装配代码漂移；cluster 分支差异仅 ④ kv 段（KvRedis 派生 cache/pubsub）与集群组件挂载（Discovery/Raft/NodeSync/Drive/中间件/内部端点））：
 ```rust
 pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppResult<ServerHandle> {
     match cfg.profile {
-        config::Profile::Solo => serve_solo(cfg, shutdown).await,  // 计划 4 原装配流程原样移入
+        config::Profile::Solo => serve_solo(cfg, shutdown).await,  // main 现状装配流程原样移入（域装配段与 cluster 分支共用）
         #[cfg(feature = "cluster")]
         config::Profile::Cluster => cluster_setup::serve_cluster(cfg, shutdown).await,
         #[cfg(not(feature = "cluster"))]
@@ -3885,15 +4054,18 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
 pub mod cluster_setup;
 ```
 
-（`serve_solo` 移入后 `Ok(ServerHandle { addr, shutdown })` 返回与 `tasks()` 注册表插入逻辑原样保留——两分支共用计划 4 定稿的同一 ServerHandle 契约。）
+（`serve_solo` 移入后 `Ok(ServerHandle { addr, shutdown })` 返回与 `tasks()` 注册表插入逻辑原样保留——两分支共用现状的同一 ServerHandle 契约。`agent::AgentDeps` 等域服务构造签名一律以 main 现状为准（本轮写作后已随计划 5 收敛），不按任何写作期假设。）
 
 `crates/server-core/src/cluster_setup.rs`（全文）：
 ```rust
 //! cluster profile 装配（设计 §5.1 启动顺序的集群分支 + §5.2 优雅关停逆序）。
-//! 启动顺序：db → kv-redis(探测) → Discovery → RaftNode → SessionRouter/ClusterRouter
-//! → NodeSync 循环 → LeaderElectionDrive(注册归档任务) → http 监听(raft_routes +
-//! 内部集群端点 + 路由中间件) → ready。
+//! 启动顺序：节点身份解析 → db → kv-redis(探测) → Discovery → RaftNode →
+//! SessionRouter/ClusterRouter → NodeSync 循环 → LeaderElectionDrive(注册归档任务)
+//! → http 监听(raft_routes + 内部集群端点 + 路由中间件) → ready。
 //! 关停逆序：http 停新连接 → 释放租约 → Raft shutdown → gossip leave → kv 探针停。
+//! 节点身份（头部身份映射）：Raft 号 = ADK_NODE_ID（u64，运维分配）；
+//! 节点 UUID = ADK_NODE_UUID 优先，缺省时首启生成 UUIDv7 持久于数据目录 node-uuid
+//! 文件并复用（协调库行/租约 owner 的键）。
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -3902,20 +4074,22 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use util::{AppError, AppResult};
+use uuid::Uuid;
 
 use crate::ServerHandle;
 
 /// 集群装配主入口（serve 的 cluster 分支实现；签名与 serve 对齐——共用 ServerHandle 契约）。
 pub async fn serve_cluster(cfg: config::AppConfig, shutdown: CancellationToken) -> AppResult<ServerHandle> {
-    // 0) 节点标识：环境变量 ADK_NODE_ID（集群内稳定唯一；运维分配，Raft 持久依赖）
+    // 0) 节点身份：Raft 号（ADK_NODE_ID）+ 节点 UUID（ADK_NODE_UUID 或数据目录持久文件）
     let node_id: u64 = std::env::var("ADK_NODE_ID")
         .map_err(|_| AppError::Invalid("cluster profile 必须设置 ADK_NODE_ID（集群节点号）".into()))?
         .parse()
         .map_err(|_| AppError::Invalid("ADK_NODE_ID 必须是数字节点号".into()))?;
+    let self_node_uuid = resolve_node_uuid(&cfg)?;
     let self_addr = advertise_addr(&cfg)?;
 
-    // 1) 数据库（业务事实源；fail-closed 边界）。计划 2 定稿 Database 无 ping 方法——
-    //    connect 成功即完成建池与可达性验证。
+    // 1) 数据库（业务事实源；fail-closed 边界）。main 现状 Database 无 ping 方法——
+    //    connect 成功即完成建池与可达性验证。集群共享 DB 以 PG 先行（D9）。
     let db_cfg = cfg.database.clone().ok_or_else(|| AppError::Invalid("cluster 必须配置 [database]".into()))?;
     let db = Arc::new(db_core::Database::connect(&db_cfg).await?);
 
@@ -3934,21 +4108,23 @@ pub async fn serve_cluster(cfg: config::AppConfig, shutdown: CancellationToken) 
         Duration::from_secs(5),
     );
 
-    // 3) 发现层（gossip；seeds 来自 [cluster] 段）
+    // 3) 发现层（gossip；seeds 来自 [cluster] 段；节点 UUID 随 gossip 上报）
     let cluster_cfg = cfg.cluster.clone().unwrap_or_default();
-    let discovery = Arc::new(cluster::Discovery::new(&cluster_cfg, &self_addr).await?);
+    let discovery = Arc::new(
+        cluster::Discovery::new(&cluster_cfg, &self_addr, &self_node_uuid.to_string()).await?,
+    );
 
     // 4) 权威层（Raft；节点本地独立 SQLite 文件）
-    let data_dir = data_dir(&cfg);
+    let data_dir = data_dir();
     std::fs::create_dir_all(&data_dir).map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
     let raft = Arc::new(consensus::RaftNode::open(node_id, &data_dir.join("raft.db")).await?);
 
     // 5) 会话路由 + 集群路由判定（对象存储先行构造：TranscriptStore 与 audit 归档共用）
     let storage_cfg = cfg.storage.clone().ok_or_else(|| AppError::Invalid("cluster 必须配置 [storage]".into()))?;
-    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone())); // Database: Clone（计划 2 定稿值构造）
+    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone())); // Database: Clone（定稿值构造）
     let transcript = Arc::new(transcript::TranscriptStore::new(
         db.as_ref().clone(),
-        storage::ObjectStorage::new(&storage_cfg)?, // 计划 2 定稿：同步构造，具体类型
+        storage::ObjectStorage::new(&storage_cfg)?, // 定稿：同步构造，具体类型
     ));
     let session_router = Arc::new(cluster::SessionRouter::new(
         Arc::clone(&db),
@@ -3956,10 +4132,12 @@ pub async fn serve_cluster(cfg: config::AppConfig, shutdown: CancellationToken) 
         Arc::clone(&lease),
         transcript,
         self_addr.clone(),
+        self_node_uuid,
     ));
     let cluster_router = Arc::new(http_api::routing::ClusterRouter {
         router: Arc::clone(&session_router),
         self_node: self_addr.clone(),
+        self_node_uuid,
         probe: Arc::clone(&probe),
     });
 
@@ -3978,9 +4156,10 @@ pub async fn serve_cluster(cfg: config::AppConfig, shutdown: CancellationToken) 
         cluster::NodeSync::new(Arc::clone(&discovery), Arc::clone(&db)).spawn_loop(stop_nodesync.clone()),
     );
 
-    // 7) Leader 周期任务注册（V1：audit TTL 归档——计划 4 Task 8 的 AuditRecorderImpl::
+    // 7) Leader 周期任务注册（V1：audit TTL 归档——main 现状 audit::AuditRecorderImpl::
     //    archive_session_events 闭包包装；它本身就是会话级 TTL 归档（过期已归档会话的事件
-    //    导出 NDJSON 至对象存储后删除），不再单列第二个会话归档任务）
+    //    导出 NDJSON 至对象存储后删除），不再单列第二个会话归档任务。二期 scheduler 驱动
+    //    循环（adk-core::ScheduleStore，D9）届时挂同一 Leader 位）
     let mut drive = consensus::LeaderElectionDrive::new(Arc::clone(&raft) as Arc<dyn consensus::LeadershipSource>);
     {
         let recorder = Arc::new(audit::AuditRecorderImpl::with_storage(
@@ -4001,9 +4180,9 @@ pub async fn serve_cluster(cfg: config::AppConfig, shutdown: CancellationToken) 
     }
     tokio::spawn(drive.run(stop_drive.clone()));
 
-    // 8) http 装配：计划 4 定稿的 http_api::build_router(state)（state 按 serve 的 ⑦-⑧ 步构造
-    //    Inner → AppState：cache/pubsub 经 KvRedis 派生，其余域服务字段照计划 4 定稿不增删——
-    //    实现期照定稿落地）+ raft 内部端点 + 集群管理端点 + 路由判定中间件
+    // 8) http 装配：main 现状 http_api::build_router(state)（state 按 serve_solo 同源的公共
+    //    域装配段构造 Inner → AppState：cache/pubsub 经 KvRedis 派生，其余域服务字段与 solo
+    //    分支同源不增删）+ raft 内部端点 + 集群管理端点 + 路由判定中间件
     let state = build_cluster_state(&cfg, Arc::clone(&db), Arc::clone(&kv)).await?; // 本模块私有装配辅助，见文末装配衔接说明
     let mut app = http_api::build_router(state);
     app = app
@@ -4088,14 +4267,37 @@ fn advertise_addr(cfg: &config::AppConfig) -> AppResult<String> {
     Ok(format!("http://{host}:{port}"))
 }
 
-fn data_dir(cfg: &config::AppConfig) -> PathBuf {
+/// 节点 UUID 解析（头部身份映射）：ADK_NODE_UUID 环境变量优先；缺省时读数据目录
+/// node-uuid 文件，不存在则生成 UUIDv7 写入并复用（首启生成、重启稳定，运维零负担）。
+/// 裁决依据（2026-12-06 主控拍板）：此方案避免动已合并迁移的列类型（nodes/
+/// session_assignments.node_id 恒为 Uuid）；持久文件节点身份与 gossip addr、Raft u64 号
+/// 三标识各自解耦——重启换 addr 不换身份，Raft 重编号不影响协调库行。
+fn resolve_node_uuid(cfg: &config::AppConfig) -> AppResult<Uuid> {
+    if let Ok(v) = std::env::var("ADK_NODE_UUID") {
+        return Uuid::parse_str(&v)
+            .map_err(|e| AppError::Invalid(format!("ADK_NODE_UUID 非法 UUID：{e}")));
+    }
+    let path = data_dir().join("node-uuid");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        if let Ok(u) = Uuid::parse_str(existing.trim()) {
+            return Ok(u);
+        }
+    }
+    let u = Uuid::now_v7();
+    std::fs::create_dir_all(data_dir()).map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
+    std::fs::write(&path, u.to_string()).map_err(|e| AppError::Internal(format!("node-uuid 写入失败：{e}")))?;
+    let _ = cfg;
+    Ok(u)
+}
+
+fn data_dir() -> PathBuf {
     std::env::var("ADK_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data"))
-        .join(format!("node-{}", node_id_or_zero(cfg)))
+        .join(format!("node-{}", node_id_or_zero()))
 }
 
-fn node_id_or_zero(_cfg: &config::AppConfig) -> u64 {
+fn node_id_or_zero() -> u64 {
     std::env::var("ADK_NODE_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
@@ -4108,7 +4310,7 @@ async fn probe_kv(cache: &dyn kv_core::Cache<String, Vec<u8>>) -> bool {
 }
 ```
 
-（**装配衔接说明**：本块引用点全部对齐生产者定稿——`http_api::build_router(state)` 为计划 4 定稿的路由构建入口，`build_cluster_state` 为本模块私有装配辅助（按计划 4 serve 的 Inner 字段清单构造 AppState：cache/pubsub 改经 KvRedis 派生，其余字段不增删）；`transcript::TranscriptStore::new(db, storage::ObjectStorage)` 与 `storage::ObjectStorage::new(&StorageSection)` 为计划 2 定稿签名；归档任务经计划 4 Task 8 的 `audit::AuditRecorderImpl::with_storage(db, storage::ObjectStorage)` 构造、`archive_session_events(now_utc: String, retention_days: i64) -> AppResult<u64>` 驱动；`ServerHandle { addr, shutdown: CancellationToken }` 与 `join(addr)` 注册表语义照计划 4 定稿。若后续定稿微调符号名，以定稿为准替换调用处，**本任务的装配顺序与中间件/端点结构不变**。）
+（**装配衔接说明**：本块引用点全部对齐 main 现状——`http_api::build_router(state)` 为现状路由构建入口，`build_cluster_state` 为本模块私有装配辅助，**与 serve_solo 共用同一份公共域装配段**（从现状 serve 的 ⑥⑦⑧ 段抽取：lease/域服务/HTTP state 构造），cluster 分支只替换 kv 段（cache/pubsub 经 KvRedis 派生）并追加集群组件挂载，其余域服务字段（agent::AgentDeps 十字段、审批门、audit 双填等）与 solo 分支同源不增删；`transcript::TranscriptStore::new(db, storage::ObjectStorage)` 与 `storage::ObjectStorage::new(&StorageSection)` 为定稿签名（已与 main 核对）；归档任务经现状 `audit::AuditRecorderImpl::with_storage(db, storage::ObjectStorage)` 构造、`archive_session_events(now_utc: String, retention_days: i64) -> AppResult<u64>` 驱动（已与 main 核对）；`ServerHandle { addr, shutdown: CancellationToken }` 与 `join(addr)` 注册表语义照现状。集群共享 DB 以 PG 先行（D9）。若 main 后续微调符号名，以现状为准替换调用处，**本任务的装配顺序与中间件/端点结构不变**。）
 
 `bins/server/Cargo.toml` 增补：
 ```toml
@@ -4119,7 +4321,7 @@ cluster = ["server-core/cluster"]
 
 `bins/server/src/main.rs` diff（修改说明：启动处按 profile 提示集群 feature；实际分派在 server_core::serve 内完成，main 只透传配置与关停令牌）：
 ```rust
-// 原（计划 4 定稿）：let handle = server_core::serve(cfg, shutdown.clone()).await?;
+// 原（main 现状）：let handle = server_core::serve(cfg, shutdown.clone()).await?;
 // 新（serve 签名不变——分派在 serve 内；此处仅在 cluster 未编译时给出更早的指引日志）：
 if matches!(cfg.profile, config::Profile::Cluster) {
     #[cfg(not(feature = "cluster"))]
@@ -4420,9 +4622,9 @@ git add -A && git commit -m "feat(admin-cli): 集群子命令 status/join/leave�
   - server-core 2（装配失败路径 1 + env 门控全栈 1）
   - admin-cli 3（端到端 status/join 2 + 解析 1）
 - `cargo clippy --workspace --all-targets -- -D warnings` 零告警；`--features cluster` 组合与默认组合均编译通过（feature 组合腐化防护，设计 §6.4）
-- env 门控测试约定：`ADK_TEST_REDIS`（真实 Redis）、`ADK_TEST_CLUSTER`（全栈：MySQL/PG + Redis + S3，CI cluster 矩阵容器提供）；未设置时静默跳过不算失败
+- env 门控测试约定：`ADK_TEST_REDIS`（真实 Redis）、`ADK_TEST_CLUSTER`（全栈：**PG** + Redis + S3——D9：集群共享 DB 以 PG 先行，MySQL 不设矩阵步骤，CI cluster 矩阵容器提供）；未设置时静默跳过不算失败
 - 分层断言：kv-redis/cluster/consensus 不依赖任何 L2/L3 crate；consensus 的 axum/reqwest 依赖限于 transport 协议边界（crate 文档注明理由）
-- **契约对齐检查**（执行完 Task 1 后立即做）：与计划 2/4 定稿核对"上游契约消费表"逐项签名；不一致处以定稿为准修订 Consumes 块
+- **契约对齐检查**（执行完 Task 1 后立即做）：与 main 现状核对"上游契约消费表"逐项签名（计划 1-5 已合并，kv-core/lease/db-entities/transcript/audit/bus/server-core 均以 main 为准）；不一致处以 main 现状为准修订 Consumes 块；kv-core 头注释的"届时评估 apalis"旧口径按头部"D9 对齐声明"第 5 条顺带更新
 - 集成验收（手动/CI cluster 矩阵）：
   1. 三节点回环集群选出唯一 Leader（consensus 测试覆盖）
   2. 节点宕机 → 租约超时 → 接管方补写 `run_interrupted`（SessionRouter 测试覆盖）
