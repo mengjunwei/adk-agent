@@ -9,6 +9,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
+adk-core.workspace = true
 util.workspace = true
-image.workspace = true
+serde_json.workspace = true

@@ -9,10 +9,17 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
-llm-core.workspace = true
+adk-core.workspace = true
 util.workspace = true
 util-redact.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
+tokio.workspace = true
 futures.workspace = true
+dashmap.workspace = true

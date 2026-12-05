@@ -4,19 +4,19 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95" # adk-rust 3.0.0 要求 ≥1.95（镜像 Cargo.toml:142）
 publish = false
 license = "Apache-2.0"
 
 [workspace.dependencies]
-# 内部 crate（L0，计划 1 已有）
+# 内部 crate（L0，计划 1）
 util = { path = "crates/util" }
 util-id = { path = "crates/util-id" }
 util-crypto = { path = "crates/util-crypto" }
 util-redact = { path = "crates/util-redact" }
 config = { path = "crates/config" }
 telemetry = { path = "crates/telemetry" }
-# 内部 crate（L1，本计划新增）
+# 内部 crate（L1，计划 2）
 db-core = { path = "crates/db-core" }
 db-entities = { path = "crates/db-entities" }
 db-migration = { path = "crates/db-migration" }
@@ -25,17 +25,15 @@ transcript = { path = "crates/transcript" }
 kv-core = { path = "crates/kv-core" }
 kv-memory = { path = "crates/kv-memory" }
 lease = { path = "crates/lease" }
-# 内部 crate（Agent 内核层，计划 3）
+# 内部 crate（L2 内核层，计划 3 —— D8 后形态）
 wire = { path = "crates/wire" }
-llm-core = { path = "crates/llm-core" }
-llm-openai = { path = "crates/llm-openai" }
-llm-anthropic = { path = "crates/llm-anthropic" }
-context = { path = "crates/context" }
+llm = { path = "crates/llm" }
+session-store = { path = "crates/session-store" }
 tools = { path = "crates/tools" }
 builtin-tools = { path = "crates/builtin-tools" }
-mcp-client = { path = "crates/mcp-client" }
+mcp = { path = "crates/mcp" }
 attachments = { path = "crates/attachments" }
-agent-core = { path = "crates/agent-core" }
+agent = { path = "crates/agent" }
 # 外部依赖（版本唯一来源；计划 1 已有）
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -70,12 +68,14 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 dashmap = "6"
 similar = "2"
 glob = "0.3"
-eventsource-stream = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-# brief 原写 rmcp 0.5 + transport-streamable-http-runtime/tokio；0.5.0 在 crates.io 存在，
-# 但该 feature 在任何版本均不存在，故按复核指示取 0.x 最新次版本 0.17，
-# features 映射为 0.17 中真实存在的等价项
-rmcp = { version = "0.17", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+# 外部依赖（adk-rust 框架，D8；default-features=false 精确裁剪）
+adk-core = { version = "3.0.0", default-features = false }
+adk-model = { version = "3.0.0", default-features = false, features = ["openai", "anthropic"] }
+adk-agent = { version = "3.0.0", default-features = false }
+adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
+adk-session = { version = "3.0.0", default-features = false }
+adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

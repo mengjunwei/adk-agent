@@ -78,7 +78,7 @@ pub struct SessionSettings {
     pub model_id: Option<String>, // 覆盖模型 id（UUID 字符串，与 SessionDto.model_id 同形态）
     pub thinking_level: Option<String>, // "off"/"low"/"medium"/"high"（思考预算档位）
     pub approval_policy: Option<String>, // 审批策略（取值域由计划 4 审批域定稿）
-    pub sandbox_mode: Option<String>,   // 沙箱模式（取值域由计划 4 沙箱域定稿）
+    pub sandbox_mode: Option<String>, // 沙箱模式（取值域由计划 4 沙箱域定稿）
 }
 
 // ---- 运行域 ----

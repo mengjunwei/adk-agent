@@ -1,5 +1,5 @@
 [package]
-name = "mcp-client"
+name = "session-store"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -9,12 +9,19 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
-tools.workspace = true
+adk-core.workspace = true
+adk-session.workspace = true
+db-core.workspace = true
+db-entities.workspace = true
+transcript.workspace = true
 util.workspace = true
-rmcp.workspace = true
-dashmap.workspace = true
-tokio.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
 tracing.workspace = true

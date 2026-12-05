@@ -3,7 +3,7 @@
 //! 写入路径（§3.4）：① 大块先落 blob（内容寻址 key，digest 命名——先于事务、
 //! 不依赖 ordinal 分配）→ ② DB 事务提交引用。①后崩溃=孤儿 blob 由 GC 回收；
 //! ②前崩溃=DB 无引用、会话不完整但不损坏。
-//! 消费者：agent-core（运行时事件写入）与 session（回放/级联删除）；
+//! 消费者：agent（运行时事件写入）与 session（回放/级联删除）；
 //! fork 语义归 session，本 crate 只提供前缀寻址读取原语。
 use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
