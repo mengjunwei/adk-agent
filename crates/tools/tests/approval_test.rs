@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adk_core::{ToolConfirmationDecision, ToolConfirmationHandler};
-use tools::{AdkConfirmationBridge, ApprovalDecision, ApprovalRequest, ApprovalStore};
+use tools::{AdkConfirmationBridge, ApprovalCtx, ApprovalDecision, ApprovalRequest, ApprovalStore};
 
 #[derive(Default)]
 struct MemApproval {
@@ -13,19 +13,31 @@ struct MemApproval {
 
 #[async_trait::async_trait]
 impl ApprovalStore for MemApproval {
+    // upsert：同 function_call_id 重复登记不产生第二条（桥重试/恢复场景幂等）。
     async fn record_pending(&self, req: ApprovalRequest) -> util::AppResult<()> {
-        self.rows
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(req);
+        let mut rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
+        match rows
+            .iter_mut()
+            .find(|r| r.function_call_id == req.function_call_id)
+        {
+            Some(slot) => *slot = req,
+            None => rows.push(req),
+        }
         Ok(())
     }
     async fn list_pending(
         &self,
-        _tenant_id: uuid::Uuid,
-        _session_id: Option<uuid::Uuid>,
+        tenant_id: uuid::Uuid,
+        session_id: Option<uuid::Uuid>,
     ) -> util::AppResult<Vec<ApprovalRequest>> {
-        Ok(self.rows.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        Ok(self
+            .rows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|r| r.tenant_id == tenant_id && session_id.is_none_or(|s| r.session_id == s))
+            .cloned()
+            .collect())
     }
     async fn take_decision(
         &self,
@@ -53,15 +65,38 @@ impl ApprovalStore for MemApproval {
             .insert(req.function_call_id.clone(), decision);
         Ok(true)
     }
-    async fn pending_count(&self, _tenant_id: uuid::Uuid) -> util::AppResult<u64> {
-        Ok(self.rows.lock().unwrap_or_else(|p| p.into_inner()).len() as u64)
+    async fn pending_count(&self, tenant_id: uuid::Uuid) -> util::AppResult<u64> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|r| r.tenant_id == tenant_id)
+            .count() as u64)
+    }
+    async fn cancel_pending(&self, function_call_id: &str) -> util::AppResult<bool> {
+        let mut rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pos) = rows
+            .iter()
+            .position(|r| r.function_call_id == function_call_id)
+        else {
+            return Ok(false);
+        };
+        rows.remove(pos);
+        Ok(true)
     }
 }
 
 #[tokio::test]
-async fn bridge_denies_when_no_decision_within_timeout() {
+async fn bridge_denies_and_cleans_pending_on_timeout() {
     let store = Arc::new(MemApproval::default());
-    let bridge = AdkConfirmationBridge::new(store.clone(), Duration::from_millis(20));
+    let ctx = ApprovalCtx {
+        tenant_id: uuid::Uuid::now_v7(),
+        session_id: uuid::Uuid::now_v7(),
+        run_id: "run-1".into(),
+    };
+    let tenant = ctx.tenant_id;
+    let bridge = AdkConfirmationBridge::new(store.clone(), ctx, Duration::from_millis(20));
     let req = adk_core::ToolConfirmationRequest::new(
         "shell",
         serde_json::json!({"cmd": "rm -rf /tmp/x"}),
@@ -73,10 +108,55 @@ async fn bridge_denies_when_no_decision_within_timeout() {
         "超时未决 → 拒绝/超时错误"
     );
     assert_eq!(
-        store.pending_count(uuid::Uuid::nil()).await.unwrap_or(0),
-        1,
-        "登记了待审批记录"
+        store.pending_count(tenant).await.unwrap_or(u64::MAX),
+        0,
+        "超时 Deny 后 cancel_pending 清理，无脏数据滞留"
     );
+}
+
+#[tokio::test]
+async fn ctx_injected_and_duplicate_call_id_upserted() {
+    let store = Arc::new(MemApproval::default());
+    let ctx = ApprovalCtx {
+        tenant_id: uuid::Uuid::now_v7(),
+        session_id: uuid::Uuid::now_v7(),
+        run_id: "run-1".into(),
+    };
+    let (tenant, session) = (ctx.tenant_id, ctx.session_id);
+    let bridge = AdkConfirmationBridge::new(store.clone(), ctx, Duration::from_secs(5))
+        .with_poll_interval(Duration::from_millis(5));
+    let req = adk_core::ToolConfirmationRequest::new("shell", serde_json::json!({"cmd": "ls"}))
+        .with_function_call_id("call-1");
+
+    // 预置决定 → 桥轮询立即取回（不触超时），同 call_id 连续两次 decide。
+    for _ in 0..2 {
+        store
+            .decided
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert("call-1".into(), ApprovalDecision::Approve);
+        let decision = bridge.decide(&req).await;
+        assert!(
+            matches!(decision, Ok(ToolConfirmationDecision::Approve)),
+            "take_decision 命中 → Approve"
+        );
+    }
+
+    // ctx 注入生效：生产 REST 回路按 tenant（+session）可查到记录，且非 nil 占位。
+    let pending = store
+        .list_pending(tenant, Some(session))
+        .await
+        .unwrap_or_default();
+    assert_eq!(pending.len(), 1, "同 call_id 二次登记 upsert，不产生第二条");
+    let row = pending.first();
+    assert!(row.is_some(), "list_pending(tenant, session) 命中登记记录");
+    if let Some(r) = row {
+        assert_eq!(r.tenant_id, tenant, "租户来自 ApprovalCtx，非 nil 占位");
+        assert_eq!(r.session_id, session);
+        assert_eq!(r.run_id, "run-1");
+        assert_eq!(r.tool, "shell");
+        assert_eq!(store.pending_count(tenant).await.unwrap_or(u64::MAX), 1);
+    }
 }
 
 #[tokio::test]
@@ -84,6 +164,14 @@ async fn decision_mapping_is_bijective() {
     assert!(matches!(
         tools::adk_decision(ToolConfirmationDecision::Approve),
         ApprovalDecision::Approve
+    ));
+    assert!(matches!(
+        tools::adk_decision(ToolConfirmationDecision::Deny),
+        ApprovalDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        tools::to_adk(ApprovalDecision::Approve),
+        ToolConfirmationDecision::Approve
     ));
     assert!(matches!(
         tools::to_adk(ApprovalDecision::Deny { reason: "x".into() }),

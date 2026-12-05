@@ -1,4 +1,4 @@
-//! 输出治理三段管线（设计 §4.2）：① 压缩（连续空白/空行）② 截断（阈值 + 尾标）③ 脱敏。
+//! 输出治理三段管线（设计 §4.2）：① 压缩（连续空白/空行）② 脱敏 ③ 截断（阈值 + 尾标）。
 use util_redact::Redactor;
 
 pub struct OutputGovernor {
@@ -14,11 +14,12 @@ impl OutputGovernor {
         }
     }
 
-    /// 三段管线；顺序固定：压缩 → 截断 → 脱敏（脱敏放最后避免截断把模式切断后漏配）。
+    /// 三段管线；顺序固定：压缩 → 脱敏 → 截断（脱敏必须在截断之前——截断切开密钥会使
+    /// 前半截不再命中规则而原样泄漏；Redactor 占位符远短于 max_chars，反向顺序无泄漏面）。
     pub fn govern(&self, raw: &str) -> String {
         let compressed = compress(raw);
-        let truncated = truncate(&compressed, self.max_chars);
-        self.redactor.redact(&truncated)
+        let redacted = self.redactor.redact(&compressed);
+        truncate(&redacted, self.max_chars)
     }
 }
 

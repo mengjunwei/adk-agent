@@ -8,7 +8,8 @@ pub mod govern;
 pub mod registry;
 
 pub use approval::{
-    AdkConfirmationBridge, ApprovalDecision, ApprovalRequest, ApprovalStore, adk_decision, to_adk,
+    AdkConfirmationBridge, ApprovalCtx, ApprovalDecision, ApprovalRequest, ApprovalStore,
+    adk_decision, to_adk,
 };
 pub use ask_user::ask_user_request;
 pub use concurrency::{ConcurrencyPolicy, ToolCall, ToolCallResult, execute_all};
