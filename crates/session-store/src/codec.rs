@@ -163,26 +163,25 @@ pub fn event_to_row(ev: &Event, agent_path: &str) -> NewSessionEvent {
 }
 
 /// 读出行 → Event（正文 + meta.parts 重组 Content）。
+///
+/// meta 非本 crate RowMeta 形态（agent 翻译层的业务行：run 生命周期/审批/用量等）
+/// 不视为损坏：降级为默认元数据（正文仍进 text part），保证 Runner 读历史的
+/// 路径不因业务行失败——§4.1 的业务行与 codec 行共存于 session_events。
 pub fn row_to_event(row: &transcript::SessionEvent) -> AppResult<Event> {
     let meta: RowMeta = match &row.meta {
-        Some(v) => serde_json::from_value(v.clone())
-            .map_err(|e| AppError::Internal(format!("事件 meta 解析失败：{e}")))?,
-        None => RowMeta {
-            id: event_id(row.session_id, row.ordinal),
-            timestamp: row.created_at,
-            invocation_id: String::new(),
-            branch: String::new(),
-            author: String::new(),
-            actions: EventActions::default(),
-            parts: vec![],
-            usage: None,
-            finish_reason: None,
-            partial: false,
-            turn_complete: true,
-            llm_request: None,
-            long_running_tool_ids: vec![],
-            provider_metadata: Default::default(),
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!(
+                    session_id = %row.session_id,
+                    ordinal = row.ordinal,
+                    error = %e,
+                    "业务行 meta 非 RowMeta 形态，按默认元数据还原"
+                );
+                fallback_meta(row)
+            }
         },
+        None => fallback_meta(row),
     };
     let role = match row.role {
         Some(EventRole::USER) => "user",
@@ -212,6 +211,7 @@ pub fn row_to_event(row: &transcript::SessionEvent) -> AppResult<Event> {
         }
     }
     Ok(Event {
+        // 权威 id 恒为 "{session_id}:{ordinal}" 合成（rewind 寻址契约），meta.id 仅存档
         id: event_id(row.session_id, row.ordinal),
         timestamp: meta.timestamp,
         invocation_id: meta.invocation_id,
@@ -223,4 +223,24 @@ pub fn row_to_event(row: &transcript::SessionEvent) -> AppResult<Event> {
         llm_request: meta.llm_request,
         provider_metadata: meta.provider_metadata,
     })
+}
+
+/// 无 meta / 非本 crate 形态的行的默认元数据（id 按 ordinal 稳定合成）。
+fn fallback_meta(row: &transcript::SessionEvent) -> RowMeta {
+    RowMeta {
+        id: event_id(row.session_id, row.ordinal),
+        timestamp: row.created_at,
+        invocation_id: String::new(),
+        branch: String::new(),
+        author: String::new(),
+        actions: EventActions::default(),
+        parts: vec![],
+        usage: None,
+        finish_reason: None,
+        partial: false,
+        turn_complete: true,
+        llm_request: None,
+        long_running_tool_ids: vec![],
+        provider_metadata: Default::default(),
+    }
 }

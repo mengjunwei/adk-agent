@@ -1,14 +1,19 @@
 //! 离线 mock：脚本回放 LlmResponse 序列 + 录制 LlmRequest（CI 不烧真钱，设计 §6.2）。
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use adk_core::{Llm, LlmRequest, LlmResponse, LlmResponseStream};
+use futures::StreamExt;
 use futures::stream;
 
 pub struct MockLlm {
     name: String,
     scripts: Mutex<VecDeque<Vec<LlmResponse>>>,
     recorded: Mutex<Vec<LlmRequest>>,
+    /// 相邻回放 chunk 间的注入延迟（0 = 不延迟）：
+    /// 给 run 侧在"partial 已发、final 未回"的窗口里做 steer/cancel 留时间。
+    chunk_delay: Duration,
 }
 
 impl MockLlm {
@@ -18,7 +23,14 @@ impl MockLlm {
             name: name.into(),
             scripts: Mutex::new(scripts.into()),
             recorded: Mutex::new(Vec::new()),
+            chunk_delay: Duration::ZERO,
         }
+    }
+
+    /// 设置相邻 chunk 间的延迟（测 steer/cancel 的活跃窗口用）。
+    pub fn with_chunk_delay(mut self, delay: Duration) -> Self {
+        self.chunk_delay = delay;
+        self
     }
 
     /// 取回录制到的全部请求（断言 steer 注入 / 工具回填等）。
@@ -51,7 +63,15 @@ impl Llm for MockLlm {
             .unwrap_or_else(|p| p.into_inner())
             .pop_front()
             .unwrap_or_default();
-        Ok(Box::pin(stream::iter(script.into_iter().map(Ok))))
+        let delay = self.chunk_delay;
+        Ok(Box::pin(stream::iter(script.into_iter().map(Ok)).then(
+            move |item| async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                item
+            },
+        )))
     }
 }
 

@@ -14,6 +14,8 @@ pub struct SessionRuntime {
     pub model_id: Uuid,
     pub runner: Arc<adk_runner::Runner>,
     pub run_token: Option<String>,
+    /// 本轮 run 是否被 cancel() 触发过（adk 取消检查点静默收流，run 侧据此发 RunInterrupted）。
+    pub cancelled: bool,
     pub lease: Option<lease::LeaseGuard>,
 }
 

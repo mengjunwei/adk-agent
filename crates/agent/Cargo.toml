@@ -28,6 +28,7 @@ adk-runner.workspace = true
 adk-session.workspace = true
 util.workspace = true
 util-id.workspace = true
+util-redact.workspace = true
 async-trait.workspace = true
 uuid.workspace = true
 tokio.workspace = true
@@ -38,3 +39,11 @@ tracing.workspace = true
 
 [dev-dependencies]
 llm = { workspace = true, features = ["test-support"] }
+db-core = { workspace = true, features = ["test-support"] }
+db-migration.workspace = true
+db-entities.workspace = true
+storage.workspace = true
+config.workspace = true
+util-crypto.workspace = true
+sea-orm.workspace = true
+chrono.workspace = true

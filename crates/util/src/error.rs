@@ -79,10 +79,12 @@ pub enum AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
-impl From<AppError> for ErrorEnvelope {
-    fn from(err: AppError) -> Self {
+/// 借用版映射（AppError 无 Clone；错误收尾需先转信封再返回原错误时使用，
+/// 保证 code 分段映射逻辑单点）。Message 细节与消费版完全一致。
+impl From<&AppError> for ErrorEnvelope {
+    fn from(err: &AppError) -> Self {
         use AppError::*;
-        let (code, message, detail) = match &err {
+        let (code, message, detail) = match err {
             Invalid(m) => (ErrorCode::INVALID_PARAM, m.clone(), None),
             Unauthenticated => (ErrorCode::UNAUTHENTICATED, "未认证".into(), None),
             // Forbidden 与 NotFound 统一文案（防探测合并，设计 §2.5）
@@ -103,5 +105,11 @@ impl From<AppError> for ErrorEnvelope {
             detail,
             trace_id: String::new(),
         }
+    }
+}
+
+impl From<AppError> for ErrorEnvelope {
+    fn from(err: AppError) -> Self {
+        Self::from(&err)
     }
 }
