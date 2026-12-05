@@ -1,0 +1,39 @@
+[package]
+name = "authn"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 后端门控透传（与 lease/db-core 惯例一致：db-core.connect 按编译期 feature 选择后端）
+default = ["sqlite"]
+sqlite = ["db-core/sqlite", "db-entities/sqlite"]
+mysql = ["db-core/mysql", "db-entities/mysql"]
+postgres = ["db-core/postgres", "db-entities/postgres"]
+# OIDC SSO 接口预留：仅定义 OidcProvider trait 与 ExternalIdentity，实现方由 L4 装配注入
+oidc = ["dep:futures", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+util.workspace = true
+util-crypto.workspace = true
+db-core.workspace = true
+db-entities.workspace = true
+wire.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+sea-orm.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+# serde/serde_json/futures 仅 oidc 模块使用，随 feature 门控
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+
+[dev-dependencies]
+config.workspace = true
+db-migration.workspace = true

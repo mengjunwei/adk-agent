@@ -1,0 +1,37 @@
+[package]
+name = "approval"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 后端门控透传（audit/artifact 同款惯例：db-core.connect 按编译期 feature 选择后端）
+default = ["sqlite"]
+sqlite = ["db-core/sqlite", "db-entities/sqlite"]
+mysql = ["db-core/mysql", "db-entities/mysql"]
+postgres = ["db-core/postgres", "db-entities/postgres"]
+
+[dependencies]
+util.workspace = true
+db-core.workspace = true
+db-entities.workspace = true
+tools.workspace = true
+adk-core.workspace = true
+async-trait.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sea-orm.workspace = true
+chrono.workspace = true           # AdkSlot.requested_at 时点 / adjudicate 生效窗口比较
+tokio.workspace = true
+
+[dev-dependencies]
+config.workspace = true
+db-migration.workspace = true
+chrono.workspace = true
+tokio.workspace = true

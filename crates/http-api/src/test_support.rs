@@ -1,0 +1,314 @@
+//! 测试支撑：最小可运行 AppState（临时文件 SQLite + kv-memory）。
+//! 仅 test-support feature 下编译；agent 由本模块提供 mock 注入（Task 11）。
+//! DSN 用临时文件而非 sqlite::memory:——读写双池下内存库每连接独立互不可见
+//! （session 域测试同款结论），文件名 UUIDv7 防并行测试互踩。
+use crate::state::{AppState, Inner};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter};
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// 返回 (AppState, tenant_id)：审计/审批装配需租户维度（Task 11 测试查询用）。
+pub async fn minimal_state() -> (AppState, Uuid) {
+    let (inner, tenant) = minimal_inner().await;
+    (AppState::from_inner(inner), tenant)
+}
+
+/// 带 static_dir 的夹具（审查 C1 静态托管 fallback 测试用）：目录需已存在
+/// （build_router 按 is_dir() 决定是否挂载）。
+pub async fn state_with_static_dir(dir: std::path::PathBuf) -> AppState {
+    let (mut inner, _) = minimal_inner().await;
+    inner.static_dir = Some(dir);
+    AppState::from_inner(inner)
+}
+
+/// minimal_state 主体（Inner 未包装态）：供 static_dir 等装配期覆盖后再 from_inner。
+async fn minimal_inner() -> (Inner, Uuid) {
+    let cfg = config::AppConfig::default();
+    let file = std::env::temp_dir().join(format!("adk-http-{}.db", Uuid::now_v7().simple()));
+    // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
+    let dsn = format!(
+        "sqlite:///{path}?mode=rwc",
+        path = file.to_string_lossy().replace('\\', "/")
+    );
+    let db = db_core::Database::connect(&config::DatabaseSection {
+        backend: "sqlite".into(),
+        dsn,
+    })
+    .await
+    .unwrap_or_else(|e| panic!("测试库连接失败: {e}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e}"));
+
+    // FK 父行：tenants → users（foreign_keys=ON 下 users.tenant_id 引用 tenants.id）
+    let tenant = Uuid::now_v7();
+    db_entities::tenants::ActiveModel {
+        id: sea_orm::Set(tenant),
+        name: sea_orm::Set("t0".into()),
+        brand_ref: sea_orm::Set(None),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入租户失败: {e}"));
+    db_entities::users::ActiveModel {
+        id: sea_orm::Set(Uuid::now_v7()),
+        tenant_id: sea_orm::Set(tenant),
+        username: sea_orm::Set(Some("tester".into())),
+        deleted_username: sea_orm::Set(None),
+        password_hash: sea_orm::Set(
+            util_crypto::password::hash_password("pw123456").unwrap_or_default(),
+        ),
+        display_name: sea_orm::Set("Tester".into()),
+        is_admin: sea_orm::Set(true),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+        deleted_at: sea_orm::Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入用户失败: {e}"));
+
+    // ObjectStorage/TranscriptStore 不可 Clone 的旧结论已失效（storage::ObjectStorage
+    // derive(Clone)）：各消费方独立装配保留（local 后端同根目录，语义等价）
+    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let auth = Arc::new(authn::AuthService::new(
+        db.clone(),
+        util_crypto::jwt::JwtIssuer::new(&[3u8; 32]),
+    ));
+    let authz = Arc::new(authz::GrantsBook::new(
+        db.clone(),
+        Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+    ));
+    let sessions = Arc::new(session::SessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), mk_storage()),
+    ));
+    let transcript = transcript::TranscriptStore::new(db.clone(), mk_storage());
+    // 固定主密钥测试桩（mcp-admin 测试同款先例）：不直接用 EnvKeyProvider+环境变量——
+    // 测试进程并行 case 间 set_var 竞态且 CI 环境未必注入 ADK_MASTER_KEY；Task 12 起
+    // provider/api_key 加密入库路径（seal/open）依赖 master_key 必须稳定可用。
+    let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(FixedKey);
+    // db/bus/key 挂点共享：approval/artifacts/mcp 装配与 Inner 同库同总线同密钥
+    let db_for_approval = db.clone();
+    let bus_for_mcp = bus.clone();
+    let key_for_mcp = key.clone();
+
+    // perm_items 种子（admin-cli bootstrap 的测试替身）：perm-tree 端点断言
+    // "种子即全部权限码"依赖本播种（authz::perms 为 Rust 侧唯一字面源）
+    for code in authz::perms::ALL {
+        db_entities::perm_items::ActiveModel {
+            id: sea_orm::Set(Uuid::now_v7()),
+            code: sea_orm::Set((*code).into()),
+            parent_id: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("播种权限码失败: {e}"));
+    }
+
+    let mut inner = Inner {
+        cfg,
+        db,
+        cache: Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+        bus,
+        auth,
+        authz,
+        sessions,
+        transcript,
+        key,
+        agent: None, // 端到端测试用 mock 注入（inject_mock_agent）
+        // 审批域恒开挂点：ask-answer 回填链路端到端可用（Task 11）
+        approval: Some(Arc::new(approval::ApprovalGateImpl::new(
+            db_for_approval.clone(),
+            tenant,
+        ))),
+        #[cfg(feature = "mcp")]
+        // mcp 管理域装配（Task 12：端点组 B 依赖；runtime=None 管理面只读写配置，
+        // 内核 probe 未注入——probe 链路由 mcp-admin 的 NotFound/Invalid 兜底）
+        mcp: Some(Arc::new(mcp_admin::McpAdminService::new(
+            db_for_approval.clone(),
+            None,
+            bus_for_mcp.clone(),
+            key_for_mcp,
+        ))),
+        #[cfg(feature = "attachments")]
+        artifacts: Some(Arc::new(artifact::ArtifactService::new(
+            mk_storage(),
+            db_for_approval.clone(),
+        ))),
+        // 审计挂点（Task 13 定稿）：minimal_state 不装配 audit crate 实现（无审计依赖），
+        // record 走中间件 None 短路、检索 404 兜底（§1.3 连带行为矩阵）；audit 装配在
+        // server-core 直填（ledger ⑤）。
+        audit_query: None,
+        audit: None,
+        // OIDC 挂点（feature "oidc"）：测试固定未配置（None）
+        #[cfg(feature = "oidc")]
+        oidc: None,
+        test_storage: Some(mk_storage()),
+        capabilities: vec!["agent".into(), "auth".into()],
+        static_dir: None,
+        embedded: false,
+        allowed_origins: Vec::new(),
+        runs: crate::routes::RunRegistry::default(),
+    };
+    // 审计记录挂 no-op（测试不落审计行；真实实现由 server-core 装配直填，ledger ⑤）
+    inner.audit = Some(Arc::new(crate::audit::NoopRecorder));
+    (inner, tenant)
+}
+
+/// 固定主密钥测试桩（字节 "01"/"02" 交错；mcp-admin 测试 FixedKey 同款）。
+struct FixedKey;
+
+impl util_crypto::KeyProvider for FixedKey {
+    fn master_key(&self) -> util::AppResult<[u8; 32]> {
+        let mut k = [0u8; 32];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = if i % 2 == 0 { 0x01 } else { 0x02 };
+        }
+        Ok(k)
+    }
+}
+
+fn mk_storage() -> storage::ObjectStorage {
+    storage::ObjectStorage::new(&config::StorageSection::default())
+        .unwrap_or_else(|e| panic!("测试存储装配失败: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// mock agent 注入（Task 11）：MockLlm 脚本回放 + AgentDeps 装配 + 审批域注入
+// ---------------------------------------------------------------------------
+
+/// 测试注入口：注入 mock AgentService（MockLlm 脚本回放：单轮文本响应 + usage）。
+/// 契约 A：AgentService::new(AgentDeps) 为同步构造（无 .await）；approvals 字段接
+/// approval::ApprovalGateImpl（None = 无审批模式：工具确认一律超时拒绝）。
+pub fn mock_agent_echo(
+    db: db_core::Database,
+    storage: storage::ObjectStorage,
+    approval: Option<Arc<approval::ApprovalGateImpl>>,
+) -> Arc<agent::AgentService> {
+    // llm::test_support::MockLlm（feature test-support，契约 E 测试面）：脚本回放
+    // LlmResponse + 录制 LlmRequest；install_default 后 ProviderFactory::build 的
+    // test-support 分支优先返回该 mock，端到端用例不触网。
+    let mut resp =
+        adk_core::LlmResponse::new(adk_core::Content::new("mock-model").with_text("你好，世界"));
+    resp.turn_complete = true; // 单轮收束（脚本耗尽会被 Runner 视作上游故障）
+    resp.usage_metadata = Some(adk_core::UsageMetadata {
+        prompt_token_count: 1,
+        candidates_token_count: 2,
+        total_token_count: 3,
+        ..Default::default()
+    });
+    llm::test_support::install_default(std::sync::Arc::new(llm::test_support::MockLlm::new(
+        "mock",
+        vec![vec![resp]],
+    )));
+    let leases = Arc::new(agent::StoreSessionLease::new(Arc::new(
+        lease::LeaseStore::new(db.clone()),
+    ))); // 契约 D 默认实现（SQLite 测试库直用，不另写 NoopLease）
+    let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), storage));
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), mk_storage()),
+    ));
+    std::sync::Arc::new(agent::AgentService::new(agent::AgentDeps {
+        db,
+        transcript,
+        sessions,
+        resolver: std::sync::Arc::new(llm::ModelResolver::new(std::sync::Arc::new(
+            MockModelSource,
+        ))),
+        tools: std::sync::Arc::new(tools::ToolRegistry::new()),
+        attachments: std::sync::Arc::new(attachments::AttachmentNormalizer::new(
+            attachments::NormalizeConfig::default(),
+        )),
+        governor: std::sync::Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util_redact::Redactor::new(),
+        )),
+        approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
+        leases,
+        approval_timeout: std::time::Duration::from_secs(30),
+    }))
+}
+
+/// mock 模型源：恒解析到 mock 假模型（契约 E 三方法；ProviderFactory 的 test-support
+/// 覆盖点优先返回已注册 MockLlm，binding 只需给出协议合法的 ResolvedModel）。
+struct MockModelSource;
+
+#[async_trait::async_trait]
+impl llm::ModelSource for MockModelSource {
+    async fn session_model(
+        &self,
+        _tenant_id: uuid::Uuid,
+        _session_id: uuid::Uuid,
+    ) -> util::AppResult<Option<uuid::Uuid>> {
+        Ok(None)
+    }
+    async fn global_default(&self, _tenant_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>> {
+        Ok(Some(uuid::Uuid::nil()))
+    }
+    async fn binding(
+        &self,
+        _tenant_id: uuid::Uuid,
+        _model_id: uuid::Uuid,
+    ) -> util::AppResult<llm::ResolvedModel> {
+        Ok(llm::ResolvedModel {
+            // 契约 E 九字段
+            model_id: uuid::Uuid::nil(),
+            model_key: "mock-model".into(),
+            protocol: llm::ProviderProtocol::OpenAiCompatible,
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: String::new(),
+            context_window: 100_000,
+            thinking: false,
+            vision: false,
+            max_output: 4096,
+        })
+    }
+}
+
+impl crate::state::AppState {
+    /// 注入 mock AgentService：仅装配期（AppState 共享/build_router 前）可调用——
+    /// Arc 独占窗口与 set_embedded 同款约束（共享后静默忽略，debug 构建断言失败）。
+    pub fn inject_mock_agent(&mut self, agent: std::sync::Arc<agent::AgentService>) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "inject_mock_agent 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(inner) = exclusive {
+            inner.agent = Some(agent);
+        }
+    }
+
+    /// ask-answer 文本回填链路的端到端用例注入审批域（须在 build_router 前，与
+    /// inject_mock_agent 同受 Arc::get_mut 时序约束；approve 链路走 agent.approve 无需注入）。
+    pub fn inject_approval(&mut self, gate: std::sync::Arc<approval::ApprovalGateImpl>) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "inject_approval 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(inner) = exclusive {
+            inner.approval = Some(gate);
+        }
+    }
+
+    /// 测试辅助：把夹具用户（tester）降为普通用户（is_admin=false、无角色）。
+    /// 用于端点组 B 的权限码门控 403 用例（管理员经 GrantsBook::has_perm 角色链
+    /// 短路放行，降级后方可验证默认拒绝语义）。async 版本：测试是 async 函数，
+    /// 直接 await DB 更新（block_in_place 与测试 runtime 冲突，brief 备选形态）。
+    pub async fn downgrade_to_normal_user(&self) {
+        let m = db_entities::users::Entity::find()
+            .filter(db_entities::users::Column::Username.eq("tester"))
+            .one(self.db.conn())
+            .await
+            .ok()
+            .flatten();
+        if let Some(m) = m {
+            let mut am = m.into_active_model();
+            am.is_admin = sea_orm::Set(false);
+            am.update(self.db.conn()).await.ok();
+        }
+    }
+}

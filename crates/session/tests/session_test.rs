@@ -1,0 +1,301 @@
+//! 会话域行为测试：CRUD 往返 / 列表排序 / 配置合并 / 两段式删除级联 / fork 前缀零复制。
+//! 测试全程离线；夹具用临时文件 SQLite——读写双池共享同一文件（内存库每连接独立，
+//! transcript 读路径走读池会拿到空库）；夹具补插 FK 父行 users（foreign_keys=ON 下
+//! sessions.owner_user_id 引用 users）。风格约束：测试体内禁 unwrap()/expect()——
+//! 夹具与查询错误一律 `unwrap_or_else(|e| panic!("...: {e}"))` 透出，防静默吞错假红/假绿。
+use sea_orm::ActiveModelTrait;
+use session::SessionService;
+use uuid::Uuid;
+
+async fn setup() -> (SessionService, Uuid, Uuid, transcript::TranscriptStore) {
+    let file = std::env::temp_dir().join(format!("adk-session-{}.db", Uuid::now_v7().simple()));
+    // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
+    let dsn = format!(
+        "sqlite:///{path}?mode=rwc",
+        path = file.to_string_lossy().replace('\\', "/")
+    );
+    let db = db_core::Database::connect(&config::DatabaseSection {
+        backend: "sqlite".into(),
+        dsn,
+    })
+    .await
+    .unwrap_or_else(|e| panic!("连接失败: {e}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e}"));
+    let tenant = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    // FK 父行：users（foreign_keys=ON 下 sessions.owner_user_id 引用 users.id）
+    db_entities::users::ActiveModel {
+        id: sea_orm::Set(owner),
+        tenant_id: sea_orm::Set(tenant),
+        username: sea_orm::Set(Some("u1".into())),
+        deleted_username: sea_orm::Set(None),
+        password_hash: sea_orm::Set("x".into()),
+        display_name: sea_orm::Set("u1".into()),
+        is_admin: sea_orm::Set(false),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+        deleted_at: sea_orm::Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 users 失败: {e}"));
+    // TranscriptStore 非 Clone：服务与测试断言各持一个实例（local 后端空 endpoint 同根目录）
+    let objects = || {
+        storage::ObjectStorage::new(&config::StorageSection::default())
+            .unwrap_or_else(|e| panic!("存储初始化失败: {e}"))
+    };
+    let ts = transcript::TranscriptStore::new(db.clone(), objects());
+    let svc = SessionService::new(db.clone(), transcript::TranscriptStore::new(db, objects()));
+    (svc, tenant, owner, ts)
+}
+
+#[tokio::test]
+async fn create_then_get_roundtrip() {
+    let (svc, tenant, owner, _) = setup().await;
+    let id = svc
+        .create(tenant, owner, Some("调试会话"), None, 2)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    let dto = svc
+        .get(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("读取失败: {e}"));
+    assert_eq!(dto.title, "调试会话"); // phase3 定稿 title 非 Option（String）
+    assert_eq!(dto.source, 2);
+    assert_eq!(dto.archived_at, None);
+    // 跨租户隔离
+    assert!(svc.get(Uuid::now_v7(), id).await.is_err());
+}
+
+#[tokio::test]
+async fn list_orders_by_last_active_desc() {
+    let (svc, tenant, owner, _) = setup().await;
+    let a = svc
+        .create(tenant, owner, Some("a"), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    // 隔开 last_active_at（亚毫秒碰撞会让 DESC 排序不稳定，防 flaky）
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let b = svc
+        .create(tenant, owner, Some("b"), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    let list = svc
+        .list(tenant, Some(owner), 10, None)
+        .await
+        .unwrap_or_else(|e| panic!("列表失败: {e}"));
+    assert_eq!(list.len(), 2);
+    assert_eq!(
+        list[0].id,
+        b.to_string(),
+        "最新创建（last_active_at 更大）在前"
+    );
+    assert_eq!(list[1].id, a.to_string());
+}
+
+#[tokio::test]
+async fn update_merges_title_and_settings() {
+    let (svc, tenant, owner, _) = setup().await;
+    let id = svc
+        .create(tenant, owner, Some("旧标题"), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    svc.update(
+        tenant,
+        id,
+        wire::dto::SessionPatch {
+            title: Some("新标题".into()),
+            model_id: None,
+            settings: Some(serde_json::json!({"thinkingLevel":"high"})), // SessionSettings camelCase 键
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("更新失败: {e}"));
+    let dto = svc
+        .get(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("读取失败: {e}"));
+    assert_eq!(dto.title, "新标题");
+    assert_eq!(
+        dto.settings.and_then(|s| s.thinking_level),
+        Some("high".into())
+    );
+}
+
+#[tokio::test]
+async fn two_phase_delete_cascades_events() {
+    let (svc, tenant, owner, ts) = setup().await;
+    let id = svc
+        .create(tenant, owner, Some("待删"), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    ts.append(
+        id,
+        &mut vec![
+            transcript::NewSessionEvent {
+                kind: 1,
+                role: Some(1),
+                agent_path: String::new(),
+                text: Some("hello".into()),
+                content_ref: None,
+                content_digest: None,
+                meta: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+            transcript::NewSessionEvent {
+                kind: 1,
+                role: Some(2),
+                agent_path: String::new(),
+                text: Some("world".into()),
+                content_ref: None,
+                content_digest: None,
+                meta: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+        ],
+    )
+    .await
+    .unwrap_or_else(|e| panic!("事件写入失败: {e}"));
+    // 第一段：归档（软删，列表不再出现）
+    svc.archive(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("归档失败: {e}"));
+    let list = svc
+        .list(tenant, Some(owner), 10, None)
+        .await
+        .unwrap_or_else(|e| panic!("列表失败: {e}"));
+    assert!(
+        list.iter().all(|d| d.id != id.to_string()),
+        "归档后不出列表"
+    );
+    // 第二段：purge（应用层级联删 session_events——分区表无 FK，豁免条款②）
+    svc.purge(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("清除失败: {e}"));
+    let events = ts
+        .read(id, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("事件读取失败: {e}"));
+    assert!(events.is_empty(), "事件已级联清理");
+    assert!(svc.get(tenant, id).await.is_err());
+}
+
+#[tokio::test]
+async fn fork_shares_prefix_zero_copy() {
+    let (svc, tenant, owner, ts) = setup().await;
+    let src = svc
+        .create(tenant, owner, Some("原会话"), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    ts.append(
+        src,
+        &mut vec![
+            transcript::NewSessionEvent {
+                kind: 1,
+                role: Some(1),
+                agent_path: String::new(),
+                text: Some("m1".into()),
+                content_ref: None,
+                content_digest: None,
+                meta: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+            transcript::NewSessionEvent {
+                kind: 1,
+                role: Some(1),
+                agent_path: String::new(),
+                text: Some("m2".into()),
+                content_ref: None,
+                content_digest: None,
+                meta: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+        ],
+    )
+    .await
+    .unwrap_or_else(|e| panic!("事件写入失败: {e}"));
+    let forked = svc
+        .fork(tenant, src, 1, owner)
+        .await
+        .unwrap_or_else(|e| panic!("fork 失败: {e}"));
+    let dto = svc
+        .get(tenant, forked)
+        .await
+        .unwrap_or_else(|e| panic!("读取失败: {e}"));
+    assert_eq!(dto.fork_session_id, Some(src.to_string()));
+    assert_eq!(dto.fork_ordinal, Some(1));
+    // 前缀共享零复制：源会话事件不受影响
+    let events = ts
+        .read(src, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("事件读取失败: {e}"));
+    assert_eq!(events.len(), 2);
+}
+
+#[tokio::test]
+async fn update_settings_merges_object_keys() {
+    // Object/Object 浅合并：base 保留其他键、patch 键覆盖（merge_json 核心分支回归防线）
+    let (svc, tenant, owner, _) = setup().await;
+    let id = svc
+        .create(tenant, owner, Some("合并"), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    // 先注入 base settings（thinkingLevel + approvalPolicy），再打只含 thinkingLevel 的补丁
+    svc.update(
+        tenant,
+        id,
+        wire::dto::SessionPatch {
+            title: None,
+            model_id: None,
+            settings: Some(serde_json::json!({"thinkingLevel":"low","approvalPolicy":"always"})),
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("base 注入失败: {e}"));
+    svc.update(
+        tenant,
+        id,
+        wire::dto::SessionPatch {
+            title: None,
+            model_id: None,
+            settings: Some(serde_json::json!({"thinkingLevel":"high"})),
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("更新失败: {e}"));
+    let dto = svc
+        .get(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("读取失败: {e}"));
+    let settings = dto.settings.unwrap_or_else(|| panic!("settings 应存在"));
+    assert_eq!(settings.thinking_level, Some("high".into()), "patch 键覆盖");
+    assert_eq!(
+        settings.approval_policy,
+        Some("always".into()),
+        "base 其他键保留"
+    );
+}
+
+#[tokio::test]
+async fn fork_truncates_long_title_within_column_limit() {
+    // 源标题超长时 fork 标题物化截断（VARCHAR(256)，MySQL/PG 严格模式不炸）
+    let (svc, tenant, owner, _ts) = setup().await;
+    let src = svc
+        .create(tenant, owner, Some(&"长".repeat(300)), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    let forked = svc
+        .fork(tenant, src, 0, owner)
+        .await
+        .unwrap_or_else(|e| panic!("fork 失败: {e}"));
+    let dto = svc
+        .get(tenant, forked)
+        .await
+        .unwrap_or_else(|e| panic!("读取失败: {e}"));
+    assert!(dto.title.chars().count() <= 256, "fork 标题不得超列宽");
+}

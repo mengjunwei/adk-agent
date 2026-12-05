@@ -1,0 +1,28 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["mcp", "attachments", "audit"]
+mcp = ["server-core/mcp"]
+attachments = ["server-core/attachments"]
+audit = ["server-core/audit"]
+oidc = ["server-core/oidc"]
+cluster = ["server-core/cluster"]
+
+[dependencies]
+server-core.workspace = true
+config.workspace = true
+telemetry.workspace = true
+util.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

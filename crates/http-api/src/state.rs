@@ -1,0 +1,155 @@
+//! 应用状态：全部域服务经此注入（DI 由 server-core 装配，http-api 只声明形态）。
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::response::Response;
+use std::sync::Arc;
+use util::AppResult;
+use uuid::Uuid;
+
+pub struct Inner {
+    pub cfg: config::AppConfig,
+    pub db: db_core::Database,
+    pub cache: Arc<dyn kv_core::Cache<String, String>>,
+    pub bus: bus::EventBus,
+    pub auth: Arc<authn::AuthService>,
+    pub authz: Arc<authz::GrantsBook>,
+    pub sessions: Arc<session::SessionService>,
+    pub transcript: transcript::TranscriptStore,
+    pub key: Arc<dyn util_crypto::KeyProvider>,
+    // agent/auth/approval 恒开（设计 §1.3）：无 cfg 开关，Option 仅表达"本节点是否已装配"
+    pub agent: Option<Arc<agent::AgentService>>,
+    /// ask-answer 文本回填挂点（approve 走 agent.approve → ApprovalStore::decide）
+    pub approval: Option<Arc<approval::ApprovalGateImpl>>,
+    #[cfg(feature = "mcp")]
+    pub mcp: Option<Arc<mcp_admin::McpAdminService>>,
+    #[cfg(feature = "attachments")]
+    pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    /// 审计检索挂点（Task 13 解除死路：类型归本 crate trait 面 `AuditQueryProvider`，
+    /// audit crate 实现并经 server-core 直填——http-api 不反向依赖 audit crate）
+    pub audit_query: Option<Arc<dyn crate::audit::AuditQueryProvider>>,
+    pub audit: Option<Arc<dyn crate::audit::AuditRecorder>>, // server-core 装配直填（ledger ⑤）
+    /// OIDC 实现方挂点（feature "oidc"；server-core 装配注入，None = 未配置）
+    #[cfg(feature = "oidc")]
+    pub oidc: Option<Arc<dyn authn::oidc::OidcProvider>>,
+    /// 测试支撑夹具存储（Task 13 从 cfg 字段改恒有 Option：feature unification 下
+    /// workspace --all-targets 会让 test-support 泄漏给所有 http-api 消费方——cfg
+    /// 字段使 server-core 的 Inner 构造在无该 feature 时编译失败；生产装配恒 None）
+    pub test_storage: Option<storage::ObjectStorage>,
+    pub capabilities: Vec<String>,
+    pub static_dir: Option<std::path::PathBuf>,
+    /// 桌面内嵌：仅 127.0.0.1，默认禁 CORS（§4.3）
+    pub embedded: bool,
+    pub allowed_origins: Vec<String>,
+    pub runs: crate::routes::RunRegistry,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl std::ops::Deref for AppState {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+impl AppState {
+    pub fn from_inner(inner: Inner) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// 置内嵌标记：仅装配期（Arc 独占）可写；共享后调用在 debug 构建断言失败
+    /// （审查 M-3：静默忽略会掩盖装配顺序错误），release 保持原静默不变式。
+    pub fn set_embedded(&mut self, embedded: bool) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "set_embedded 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(i) = exclusive {
+            i.embedded = embedded;
+        }
+    }
+
+    /// 置服务器模式 Origin 白名单：仅装配期（Arc 独占）可写，与 set_embedded 同款窗口。
+    pub fn set_allowed_origins(&mut self, origins: Vec<String>) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "set_allowed_origins 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(i) = exclusive {
+            i.allowed_origins = origins;
+        }
+    }
+
+    /// OIDC 实现方读取（auth 端点回调判定"已配置/未配置"用；feature "oidc" 下存在）。
+    #[cfg(feature = "oidc")]
+    pub fn oidc_provider(&self) -> Option<Arc<dyn authn::oidc::OidcProvider>> {
+        self.oidc.clone()
+    }
+}
+
+/// Bearer 鉴权提取器：除 login/refresh/health 外全部端点使用（§4.1）。
+pub struct Auth(pub authn::AuthPrincipal);
+
+impl FromRequestParts<AppState> for Auth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        // RFC 6750：scheme 大小写不敏感（审查 M-5），token 原样透传
+        let bearer = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                v.split_once(' ')
+                    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                    .map(|(_, token)| token.to_string())
+            });
+        let Some(token) = bearer else {
+            return Err(crate::error_map::error_response(
+                util::AppError::Unauthenticated,
+                &crate::error_map::new_trace_id(),
+            ));
+        };
+        match state.auth.verify_access(&token).await {
+            Ok(p) => Ok(Self(p)),
+            Err(e) => Err(crate::error_map::error_response(
+                e,
+                &crate::error_map::new_trace_id(),
+            )),
+        }
+    }
+}
+
+/// 归属判定助手：会话属主本人、管理员或持 session:manage_any。
+pub async fn can_access_session(
+    state: &AppState,
+    p: &authn::AuthPrincipal,
+    owner: Uuid,
+    session_id: Uuid,
+) -> AppResult<bool> {
+    if p.user_id == owner || p.is_admin {
+        return Ok(true);
+    }
+    if state
+        .authz
+        .has_perm(p.tenant_id, p.user_id, authz::perms::SESSION_MANAGE_ANY)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(true);
+    }
+    state
+        .authz
+        .check(p.tenant_id, p.user_id, "session", session_id, "reader")
+        .await
+}

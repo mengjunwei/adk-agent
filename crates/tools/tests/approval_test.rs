@@ -85,6 +85,18 @@ impl ApprovalStore for MemApproval {
         rows.remove(pos);
         Ok(true)
     }
+    async fn ownership(
+        &self,
+        request_id: uuid::Uuid,
+    ) -> util::AppResult<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|r| r.request_id == request_id)
+            .map(|r| (r.tenant_id, r.owner_user_id, r.session_id)))
+    }
 }
 
 #[tokio::test]
@@ -92,6 +104,7 @@ async fn bridge_denies_and_cleans_pending_on_timeout() {
     let store = Arc::new(MemApproval::default());
     let ctx = ApprovalCtx {
         tenant_id: uuid::Uuid::now_v7(),
+        owner_user_id: uuid::Uuid::now_v7(),
         session_id: uuid::Uuid::now_v7(),
         run_id: "run-1".into(),
     };
@@ -119,6 +132,7 @@ async fn ctx_injected_and_duplicate_call_id_upserted() {
     let store = Arc::new(MemApproval::default());
     let ctx = ApprovalCtx {
         tenant_id: uuid::Uuid::now_v7(),
+        owner_user_id: uuid::Uuid::now_v7(),
         session_id: uuid::Uuid::now_v7(),
         run_id: "run-1".into(),
     };

@@ -1,0 +1,32 @@
+[package]
+name = "authz"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 后端门控透传（与 authn/db-core 惯例一致：db-core.connect 按编译期 feature 选择后端）
+default = ["sqlite"]
+sqlite = ["db-core/sqlite", "db-entities/sqlite"]
+mysql = ["db-core/mysql", "db-entities/mysql"]
+postgres = ["db-core/postgres", "db-entities/postgres"]
+
+[dependencies]
+util.workspace = true
+db-core.workspace = true
+db-entities.workspace = true
+kv-core.workspace = true
+uuid.workspace = true
+sea-orm.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+config.workspace = true
+db-migration.workspace = true
+kv-memory.workspace = true
+tokio.workspace = true

@@ -1,0 +1,40 @@
+[package]
+name = "admin-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "admin_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "admin-cli"
+path = "src/main.rs"
+
+[dependencies]
+util.workspace = true
+util-crypto.workspace = true
+config.workspace = true
+db-core.workspace = true
+db-migration.workspace = true
+db-entities.workspace = true
+authz.workspace = true
+mcp-admin.workspace = true       # L3 MCP 管理域（McpAdminService/McpServerInput/KernelMcpRuntime）
+bus.workspace = true             # CLI 直写后失效广播（构造语义与在线服务一致）
+kv-memory.workspace = true       # bus 的内存 PubSub 后端（CLI 场景无订阅者，仅满足构造）
+uuid.workspace = true
+sea-orm.workspace = true
+chrono.workspace = true          # 时间戳（仓库统一 chrono::Utc::now 惯例）
+tokio.workspace = true
+clap.workspace = true
+toml.workspace = true            # mcp import TOML 格式解析
+serde.workspace = true
+serde_json.workspace = true      # mcp import JSON 格式解析
+hex.workspace = true             # key-rotate new_key 解码
+reqwest.workspace = true         # --server 在线模式 /api/health 能力校验

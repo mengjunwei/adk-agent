@@ -1,0 +1,38 @@
+[package]
+name = "audit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 后端门控透传（artifact/transcript 同款惯例：db-core.connect 按编译期 feature 选择后端）
+default = ["sqlite"]
+sqlite = ["db-core/sqlite", "db-entities/sqlite"]
+mysql = ["db-core/mysql", "db-entities/mysql"]
+postgres = ["db-core/postgres", "db-entities/postgres"]
+
+[dependencies]
+util.workspace = true
+util-redact.workspace = true
+http-api.workspace = true         # 设计钦定分层例外（trait 定义在 http-api，§1.2 audit 条目）
+db-core.workspace = true
+db-entities.workspace = true
+transcript.workspace = true
+storage.workspace = true
+chrono.workspace = true           # AuditEntry.timestamp 采集打点 / TTL cutoff 计算
+uuid.workspace = true
+sea-orm.workspace = true
+futures.workspace = true          # BoxFuture（trait 目标签名 dyn 兼容）
+tracing.workspace = true          # 归档逐会话容错 warn（I-3）
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+config.workspace = true
+db-migration.workspace = true
+tokio.workspace = true

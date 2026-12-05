@@ -149,6 +149,19 @@ impl tools::ApprovalStore for MockApprovalStore {
             .count() as u64)
     }
 
+    async fn ownership(
+        &self,
+        request_id: uuid::Uuid,
+    ) -> util::AppResult<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> {
+        Ok(self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|r| r.request_id == request_id)
+            .map(|r| (r.tenant_id, r.owner_user_id, r.session_id)))
+    }
+
     async fn cancel_pending(&self, function_call_id: &str) -> util::AppResult<bool> {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         let before = pending.len();
@@ -402,6 +415,19 @@ async fn run_without_model_binding_fails_not_panics() {
         util::ErrorCode::MODEL_UNAVAILABLE,
         "模型解析失败精确归 4301（审查 I4-1：原死断言恒不命中 MODEL_UNAVAILABLE 分支）"
     );
+    // 审查 I-1：装配失败必须向 sink 补发 RunError 终态帧——http-api 桥接任务收到终态
+    // 帧才关流，否则客户端 SSE 永不 EOF。装配段在 RunStarted 之前，RunError 应为
+    // 唯一（即末帧）事件。
+    let evs = sink.snapshot();
+    assert!(
+        matches!(&evs.last(), Some(SseEvent::RunError { run_id, .. }) if run_id.as_str() == "run-nm"),
+        "装配失败必须补发 RunError 终态帧且为末帧，实际 {evs:?}"
+    );
+    assert_eq!(
+        evs.len(),
+        1,
+        "装配失败路径仅补发一帧 RunError，不得混入其他事件，实际 {evs:?}"
+    );
     // 租约释放兜底（审查 C2）：装配期 `?` 提前返回不得泄漏租约，同 owner 立即可再 run
     let held = svc.deps().leases.is_held(session).await;
     assert!(!held, "run 失败后租约必须已释放，实际仍被持有（泄漏）");
@@ -462,6 +488,7 @@ async fn approval_bridge_polls_store_and_resolves_decision() {
         store.clone(),
         tools::ApprovalCtx {
             tenant_id,
+            owner_user_id: uuid::Uuid::now_v7(),
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-x".into(),
         },
@@ -511,6 +538,7 @@ async fn approval_bridge_times_out_to_deny_and_cleans_pending() {
         store.clone(),
         tools::ApprovalCtx {
             tenant_id,
+            owner_user_id: uuid::Uuid::now_v7(),
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-y".into(),
         },
@@ -549,6 +577,7 @@ async fn service_approve_forwards_to_store() {
         .record_pending(tools::ApprovalRequest {
             request_id,
             tenant_id: uuid::Uuid::now_v7(),
+            owner_user_id: uuid::Uuid::now_v7(),
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-z".into(),
             function_call_id: "call-1".into(),
@@ -1073,6 +1102,7 @@ async fn emit_failure_at_finalization_still_clears_pending() {
         .record_pending(tools::ApprovalRequest {
             request_id: uuid::Uuid::now_v7(),
             tenant_id: tenant,
+            owner_user_id: uuid::Uuid::now_v7(),
             session_id: session,
             run_id: "run-drop".into(),
             function_call_id: "call-ghost".into(),
