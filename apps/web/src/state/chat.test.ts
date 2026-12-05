@@ -3,9 +3,22 @@ import { describe, expect, it } from 'vitest';
 import { applySseEvent, replayToItems, type ChatState } from '@/state/chat';
 import type { EventDto, SseEvent } from '@/api/types';
 
-const empty: ChatState = { items: [], running: false, usage: null, pendingApproval: null };
+const empty: ChatState = {
+  items: [],
+  running: false,
+  activeRunId: null,
+  usage: null,
+  pendingApproval: null,
+};
 
 describe('applySseEvent', () => {
+  it('run_started 记录 activeRunId，终态事件清空', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    expect(s.activeRunId).toBe('r-1');
+    s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' });
+    expect(s.activeRunId).toBeNull();
+  });
+
   it('text_delta 追加到同一条流式 assistant 消息', () => {
     let s = empty;
     s = applySseEvent(s, { type: 'run_started', runId: 'r-1' });
@@ -29,11 +42,12 @@ describe('applySseEvent', () => {
     if (first?.kind === 'message') expect(first.thinking).toBe('思考中');
   });
 
-  // 现状对齐：wire 生成物 context_usage 的 used/window 为 bigint（非 brief 假定的 number）
-  it('context_usage 记录 usage，run_finished 收敛流式标记与 running', () => {
+  // 现状对齐：wire 生成物 context_usage 的 used/window 为 bigint（非 brief 假定的 number）；
+  // Task 8 起归一点在 reducer——Number() 转 number 后入 UI 状态，UsageBar 直接消费
+  it('context_usage 记录 usage（bigint 归一 number），run_finished 收敛流式标记与 running', () => {
     let s = applySseEvent(empty, { type: 'text_delta', delta: '答' } as SseEvent);
     s = applySseEvent(s, { type: 'context_usage', used: 120n, window: 200000n });
-    expect(s.usage).toEqual({ used: 120n, window: 200000n });
+    expect(s.usage).toEqual({ used: 120, window: 200000 });
     s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' });
     expect(s.running).toBe(false);
     const first = s.items[0];

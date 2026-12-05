@@ -2,17 +2,12 @@ import { useEffect, useRef } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { UiItem } from '@/state/chat';
 import { MessageBubble } from '@/components/MessageBubble';
+import { ToolCard } from '@/components/ToolCard';
 
 function Row(props: { item: UiItem }) {
   const { item } = props;
   if (item.kind === 'message') return <MessageBubble item={item} />;
-  if (item.kind === 'tool') {
-    return (
-      <div className="my-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 text-sm text-slate-600">
-        工具 {item.tool}（{item.status}）
-      </div>
-    );
-  }
+  if (item.kind === 'tool') return <ToolCard item={item} />;
   return (
     <div className="my-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700">
       出错了：{item.envelope.message}（码 {item.envelope.code}）

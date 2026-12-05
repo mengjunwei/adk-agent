@@ -1,27 +1,51 @@
+import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
 import { useSession, useRunStream } from '@/api/hooks';
-import { ChatProvider, useChatState } from '@/state/chat';
+import { ChatProvider, useChatState, useChatDispatch } from '@/state/chat';
 import { MessageList } from '@/components/MessageList';
 import { Composer } from '@/components/Composer';
+import { ApprovalCard } from '@/components/ApprovalCard';
+import { UsageBar } from '@/components/UsageBar';
 
 export function ChatPage() {
   const { id } = useParams();
-  const client = useApi();
   const sessionId = id ?? '';
   return (
     <ChatProvider>
-      <ChatInner sessionId={sessionId} clientKey={client} />
+      <ChatInner sessionId={sessionId} />
     </ChatProvider>
   );
 }
 
-function ChatInner(props: { sessionId: string; clientKey: unknown }) {
+function ChatInner(props: { sessionId: string }) {
   const client = useApi();
-  void props.clientKey;
   useSession(client, props.sessionId);
   const state = useChatState();
+  const dispatch = useChatDispatch();
+  const [approvalBusy, setApprovalBusy] = useState(false);
   const run = useRunStream(client, props.sessionId);
+
+  const onApprovalDecision = (allow: boolean) => {
+    if (!state.activeRunId) return;
+    const runId = state.activeRunId;
+    setApprovalBusy(true);
+    void client
+      .httpFetch(`/api/runs/${runId}/approve`, {
+        // 对齐 wire::dto::ApprovalDecision{approvalId, approved}（camelCase）：SSE
+        // approval_requested 不携带审批 id（translate.rs ③），以挂起 runId 寻址
+        json: { approvalId: runId, approved: allow },
+      })
+      .catch(() => {
+        // run 已结束竞态：服务端按幂等键丢弃并回执 200+4101（设计 §4.1，经 httpFetch
+        // 归一为 ApiError）——前端不恢复卡片防重复审批
+      })
+      .finally(() => {
+        setApprovalBusy(false);
+        dispatch({ type: 'approval_done' });
+      });
+  };
+
   return (
     <div className="flex h-screen flex-col bg-canvas">
       <header className="flex items-center justify-between border-b border-slate-200 bg-surface px-4 py-2">
@@ -31,11 +55,21 @@ function ChatInner(props: { sessionId: string; clientKey: unknown }) {
           </Link>
           <h1 className="text-sm font-semibold">会话 {props.sessionId.slice(0, 8)}</h1>
         </div>
-        <Link to={`/sessions/${props.sessionId}/settings`} className="text-sm text-brand-700">
-          会话设置
-        </Link>
+        <div className="flex items-center gap-4">
+          <UsageBar usage={state.usage} />
+          <Link to={`/sessions/${props.sessionId}/settings`} className="text-sm text-brand-700">
+            会话设置
+          </Link>
+        </div>
       </header>
       <MessageList items={state.items} />
+      {state.pendingApproval ? (
+        <ApprovalCard
+          approval={state.pendingApproval}
+          busy={approvalBusy}
+          onDecision={onApprovalDecision}
+        />
+      ) : null}
       <Composer
         running={state.running}
         onSend={(text) => void run.start(text)}

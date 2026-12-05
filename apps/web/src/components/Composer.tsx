@@ -31,6 +31,13 @@ export function Composer(props: ComposerProps) {
           rows={2}
           value={text}
           onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            // Enter 发送、Shift+Enter 换行；IME 组合期 Enter 是候选词确认，不触发
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              submit(props.running ? 'steer' : 'send');
+            }
+          }}
           placeholder={
             props.running ? '运行中：可输入指示调整方向，或点击打断' : '输入消息，Enter 发送'
           }

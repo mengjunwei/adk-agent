@@ -32,14 +32,18 @@ export type UiItem = MessageItem | ToolCallItem | ErrorItem;
 export interface ChatState {
   items: UiItem[];
   running: boolean;
-  // 现状对齐：wire 生成物 context_usage 的 used/window 为 bigint
-  usage: { used: bigint; window: bigint } | null;
+  // 活跃 run 幂等键：审批等反向 REST（POST /runs/{id}/approve）的寻址来源
+  activeRunId: string | null;
+  // 归一点在 reducer：wire 生成物 context_usage 的 used/window 为 bigint，Number()
+  // 转 number 后入 UI 状态，UsageBar 直接消费
+  usage: { used: number; window: number } | null;
   pendingApproval: { runId: string; tool: string; preview: string } | null;
 }
 
 export const initialChatState: ChatState = {
   items: [],
   running: false,
+  activeRunId: null,
   usage: null,
   pendingApproval: null,
 };
@@ -59,7 +63,7 @@ function endStreaming(items: UiItem[]): UiItem[] {
 export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
   switch (event.type) {
     case 'run_started':
-      return { ...state, running: true };
+      return { ...state, running: true, activeRunId: event.runId };
     case 'text_delta': {
       const last = state.items[state.items.length - 1];
       if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
@@ -122,24 +126,39 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         pendingApproval: { runId: event.runId, tool: event.tool, preview: event.preview },
       };
     case 'context_usage':
-      return { ...state, usage: { used: event.used, window: event.window } };
+      return {
+        ...state,
+        usage: { used: Number(event.used), window: Number(event.window) },
+      };
     case 'context_compacted':
       return state; // 压缩提示由 UsageBar 显示，不产生消息项
     case 'artifact_created':
     case 'steer_accepted':
       return state; // artifact 走附件链接（Task 8 组件消费）；steer 提示由 Composer 内联展示
     case 'run_finished':
-      return { ...state, running: false, items: endStreaming(state.items), pendingApproval: null };
+      return {
+        ...state,
+        running: false,
+        activeRunId: null,
+        items: endStreaming(state.items),
+        pendingApproval: null,
+      };
     case 'run_error': {
       const items = endStreaming(state.items).concat({
         kind: 'run_error',
         id: nextId('e'),
         envelope: event.envelope,
       });
-      return { ...state, running: false, items, pendingApproval: null };
+      return { ...state, running: false, activeRunId: null, items, pendingApproval: null };
     }
     case 'run_interrupted':
-      return { ...state, running: false, items: endStreaming(state.items), pendingApproval: null };
+      return {
+        ...state,
+        running: false,
+        activeRunId: null,
+        items: endStreaming(state.items),
+        pendingApproval: null,
+      };
     default:
       return state;
   }
