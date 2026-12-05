@@ -1,0 +1,27 @@
+[package]
+name = "cluster"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+util.workspace = true
+config.workspace = true
+async-trait.workspace = true
+chitchat.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+sea-orm.workspace = true
+uuid.workspace = true
+db-core.workspace = true
+db-entities.workspace = true
+lease.workspace = true
+transcript.workspace = true
