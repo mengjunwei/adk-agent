@@ -5,4 +5,6 @@
 node_modules/
 /apps/web/dist
 *.tsbuildinfo
+# tauri-build 运行期生成的 capability schema（生成物不入库）
+apps/desktop/src-tauri/gen/
 
