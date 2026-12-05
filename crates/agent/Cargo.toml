@@ -20,14 +20,21 @@ session-store.workspace = true
 tools.workspace = true
 attachments.workspace = true
 transcript.workspace = true
+lease.workspace = true
+db-core.workspace = true
 adk-core.workspace = true
 adk-agent.workspace = true
 adk-runner.workspace = true
 adk-session.workspace = true
 util.workspace = true
 util-id.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
 tokio.workspace = true
 futures.workspace = true
 dashmap.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+llm = { workspace = true, features = ["test-support"] }

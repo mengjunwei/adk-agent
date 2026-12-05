@@ -1,0 +1,92 @@
+//! AgentService 的依赖注入面与对外输入契约（计划 4/5/6 消费）。
+use std::sync::Arc;
+use std::time::Duration;
+
+use attachments::{AttachmentInput, AttachmentNormalizer};
+use lease::{LeaseGuard, LeaseStore};
+use llm::ModelResolver;
+use session_store::DbSessionService;
+use tools::{ApprovalStore, OutputGovernor};
+use transcript::TranscriptStore;
+use util::AppResult;
+use uuid::Uuid;
+
+/// 会话互斥窄接口（进程内 DashMap 视图 + lease；L4 可换分布式实现）。
+#[async_trait::async_trait]
+pub trait SessionLease: Send + Sync {
+    /// 取得会话租约；已被占用返回 None（调用方归 4002 会话冲突）。
+    async fn acquire(
+        &self,
+        session_id: Uuid,
+        owner: Uuid,
+        ttl: Duration,
+    ) -> AppResult<Option<LeaseGuard>>;
+    async fn release(&self, guard: LeaseGuard) -> AppResult<()>;
+    /// 是否被持有（lease::LeaseStore::is_held 为异步读池，trait 同步化为 async）。
+    async fn is_held(&self, session_id: Uuid) -> bool;
+}
+
+/// lease::LeaseStore 的默认实现（key = "session:{session_id}"）。
+pub struct StoreSessionLease {
+    store: Arc<LeaseStore>,
+}
+
+impl StoreSessionLease {
+    pub fn new(store: Arc<LeaseStore>) -> Self {
+        Self { store }
+    }
+
+    pub fn key(session_id: Uuid) -> String {
+        format!("session:{session_id}")
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionLease for StoreSessionLease {
+    async fn acquire(
+        &self,
+        session_id: Uuid,
+        owner: Uuid,
+        ttl: Duration,
+    ) -> AppResult<Option<LeaseGuard>> {
+        self.store
+            .acquire(&Self::key(session_id), &owner.to_string(), ttl)
+            .await
+    }
+
+    async fn release(&self, guard: LeaseGuard) -> AppResult<()> {
+        self.store.release(&guard).await
+    }
+
+    async fn is_held(&self, session_id: Uuid) -> bool {
+        self.store.is_held(&Self::key(session_id)).await
+    }
+}
+
+/// serve 装配输入（L4 server-core 组装）。
+pub struct AgentDeps {
+    pub db: db_core::Database,
+    pub transcript: Arc<TranscriptStore>,
+    pub sessions: Arc<DbSessionService>,
+    pub resolver: Arc<ModelResolver>,
+    /// 已含 builtin-tools 与 mcp 的聚合 Toolset
+    pub tools: Arc<dyn adk_core::Toolset>,
+    pub attachments: Arc<AttachmentNormalizer>,
+    pub governor: Arc<OutputGovernor>,
+    /// L3 approval::ApprovalGateImpl（可为 None：工具确认一律超时拒绝）
+    pub approvals: Option<Arc<dyn ApprovalStore>>,
+    pub leases: Arc<dyn SessionLease>,
+    /// 审批等待超时
+    pub approval_timeout: Duration,
+}
+
+/// 一次 run 的输入（wire::RunRequest 的内核侧形态）。
+#[derive(Debug, Clone)]
+pub struct RunInput {
+    pub run_id: String,
+    pub trace_id: String,
+    pub messages: Vec<wire::dto::RunMessage>,
+    pub attachments: Vec<AttachmentInput>,
+    pub model_override: Option<Uuid>,
+    pub thinking: bool,
+}

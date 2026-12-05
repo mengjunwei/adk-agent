@@ -242,9 +242,12 @@ dependencies = [
  "adk-core",
  "adk-runner",
  "adk-session",
+ "async-trait",
  "attachments",
  "dashmap",
+ "db-core",
  "futures",
+ "lease",
  "llm",
  "serde_json",
  "session-store",
@@ -254,6 +257,7 @@ dependencies = [
  "transcript",
  "util",
  "util-id",
+ "uuid",
  "wire",
 ]
 
