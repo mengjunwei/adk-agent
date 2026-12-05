@@ -108,6 +108,33 @@ impl Default for TelemetrySection {
     }
 }
 
+/// scheduler 域配置（二期 P2 触发层）：驱动循环装配参数。
+/// 消费侧（worker 消费 enqueue 的 run）归 goal 域 worker（主控 Task 6 产物，
+/// 队列名中性 "tasks" 双方对齐）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct SchedulerSection {
+    /// 总开关：false 时全链零装配（无驱动循环、health capabilities 不带 scheduler 位）
+    pub enabled: bool,
+    /// durable run enqueue 队列名（中性 "tasks"——goal/scheduler 共享同一 worker）
+    pub queue: String,
+    /// 驱动循环空闲轮询间隔（毫秒）
+    pub poll_interval_ms: u64,
+    /// MissedFirePolicy::CatchUp 的补跑上限
+    pub catch_up_limit: u32,
+}
+
+impl Default for SchedulerSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queue: "tasks".into(),
+            poll_interval_ms: 1_000,
+            catch_up_limit: 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct AppConfig {
@@ -118,6 +145,8 @@ pub struct AppConfig {
     pub kv: Option<KvSection>,
     pub cluster: Option<ClusterSection>,
     pub telemetry: TelemetrySection,
+    /// scheduler 域（二期 P2 触发层）：默认关闭——enabled=true 时装配驱动循环
+    pub scheduler: SchedulerSection,
     /// board 域（二期 board P4）：默认关闭——enabled=true 时装配板工具/消费注入
     pub board: BoardSection,
 }
