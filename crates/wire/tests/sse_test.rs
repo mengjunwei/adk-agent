@@ -77,7 +77,7 @@ fn all_thirteen_variants_use_snake_case_tag() {
 }
 
 #[test]
-fn text_delta_serializes_camel_case_fields() {
+fn context_usage_serializes_camel_case_fields() {
     let e = SseEvent::ContextUsage {
         used: 950,
         window: 1000,
