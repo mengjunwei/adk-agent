@@ -21,7 +21,7 @@ ScheduleStore 持久化 = adk-session 自带 `adk_schedules` 表（schedule.rs:2
 ```rust
 pub struct SchedulerSection {
     pub enabled: bool,           // 默认 false（总开关：false 零装配）
-    pub queue: String,           // enqueue 队列名（默认 "scheduler"；见 §3 决策点）
+    pub queue: String,           // enqueue 队列名（默认 "tasks"——主控裁定中性名，goal/scheduler 共享 worker）
     pub poll_interval_ms: u64,   // 驱动循环空闲轮询（默认 1000）
     pub catch_up_limit: u32,     // MissedFirePolicy::CatchUp 上限（默认 3）
 }
@@ -37,7 +37,7 @@ loop select shutdown.cancelled() → break
   for s in due:
     for fire in plan_fires(&s.spec, s.last_fired_at, now)?  // 错过策略 Skip(grace)/CatchUp(n)/FireOnce
       let run = s.run_for(fire)                        // NewRun 模板：queue/input/idempotency_key=fire key
-      runs_store.enqueue(run).await                    // durable 队列（消费=goal worker）
+      runs_store.enqueue(run).await                    // durable 队列 "tasks"（goal worker 通用消费，input 自描述路由）
     store.advance(&s.id, s.revision, now).await        // revision CAS（多副本安全）
   sleep(poll_interval) | shutdown 竞
 ```
@@ -69,3 +69,8 @@ loop select shutdown.cancelled() → break
 - 触发层：驱动循环约 200-300 行 + 管理面 300 行 + 测试，2 个工作日等效量
 - 依赖：feat/goal-p1 Task 1 的 config 形态与 adk-session sqlite feature（已落）；消费侧等主控 Task 6
 - **decide wake 钩子挂起说明**：钩子需 `wake(run_id)` 的 run_id 契约（enqueue 的 NewRun.id 是否 = 业务 run_id）——该契约由 goal Task 7（enqueue 编排）定稿；待 Task 6/7 落 feat/goal-p1 后我 rebase 承接（不阻塞 scheduler）
+
+## 7. 评审裁定补记（2026-12-06 主控）
+
+- 队列名裁定：**中性 "tasks"**（goal/scheduler 共享同一 worker——§12.3 既定"执行队列与 goal 共享"；"goal" 名会误导；Task 6 worker claim 队列名主控侧同步对齐为一行常量改动）
+- NewRun.id 契约预告（Task 7 定稿）：倾向**独立 durable run id（uuid）**，业务 run_id 映射存 checkpoint/metadata——避免业务重试语义与 durable 恢复语义纠缠；decide wake 钩子按定稿契约接线（本计划范围外）
