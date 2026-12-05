@@ -4043,6 +4043,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox"
+version = "0.1.0"
+dependencies = [
+ "sandbox-linux",
+ "sandbox-macos",
+ "sandbox-windows",
+ "util",
+]
+
+[[package]]
+name = "sandbox-linux"
+version = "0.1.0"
+dependencies = [
+ "util",
+]
+
+[[package]]
+name = "sandbox-macos"
+version = "0.1.0"
+dependencies = [
+ "util",
+]
+
+[[package]]
+name = "sandbox-windows"
+version = "0.1.0"
+dependencies = [
+ "util",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
