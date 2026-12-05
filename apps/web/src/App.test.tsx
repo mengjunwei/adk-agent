@@ -1,10 +1,20 @@
 import { render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router';
 import { describe, expect, it } from 'vitest';
-import { App } from '@/App';
+import { AppRouter } from '@/router';
+import { ApiClientProvider } from '@/api/context';
+import { ApiClient } from '@/api/client';
 
-describe('App 骨架', () => {
-  it('渲染应用标识', () => {
-    render(<App />);
-    expect(screen.getByText('adk-agent')).toBeInTheDocument();
+describe('App 路由骨架', () => {
+  it('未登录时默认进入登录页', () => {
+    const client = new ApiClient({ baseURL: '' });
+    render(
+      <ApiClientProvider client={client}>
+        <MemoryRouter initialEntries={['/']}>
+          <AppRouter />
+        </MemoryRouter>
+      </ApiClientProvider>,
+    );
+    expect(screen.getByText('登录 adk-agent')).toBeInTheDocument();
   });
 });

@@ -227,12 +227,14 @@ describe('ApiClient.sseFetch', () => {
   });
 
   it('data 非 JSON 的帧静默丢弃（不派发），合法帧正常派发', async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(
-      sseStreamResponse([
-        'event: keep-alive\ndata: not-json\n\n',
-        'event: run_finished\ndata: {"runId":"r-2"}\n\n',
-      ]),
-    );
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(
+        sseStreamResponse([
+          'event: keep-alive\ndata: not-json\n\n',
+          'event: run_finished\ndata: {"runId":"r-2"}\n\n',
+        ]),
+      );
     const client = new ApiClient({ baseURL: '', fetchImpl });
     const events: SseEvent[] = [];
     await client.sseFetch('/api/sessions/s-1/run', {
@@ -249,9 +251,11 @@ describe('ApiClient.sseFetch', () => {
       }),
     );
     const client = new ApiClient({ baseURL: '', fetchImpl });
-    const err = await client.sseFetch('/api/sessions/s-1/run', {
-      onEvent: () => undefined,
-    }).catch((e: unknown) => e);
+    const err = await client
+      .sseFetch('/api/sessions/s-1/run', {
+        onEvent: () => undefined,
+      })
+      .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     if (err instanceof ApiError) {
       expect(err.status).toBe(409);
@@ -266,9 +270,11 @@ describe('ApiClient.sseFetch', () => {
       .fn()
       .mockResolvedValue(new Response('<html>gateway error</html>', { status: 502 }));
     const client = new ApiClient({ baseURL: '', fetchImpl });
-    const err = await client.sseFetch('/api/sessions/s-1/run', {
-      onEvent: () => undefined,
-    }).catch((e: unknown) => e);
+    const err = await client
+      .sseFetch('/api/sessions/s-1/run', {
+        onEvent: () => undefined,
+      })
+      .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     if (err instanceof ApiError) {
       expect(err.status).toBe(502);
