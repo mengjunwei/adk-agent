@@ -20,7 +20,7 @@
 //! 步的定义 = 物理行数，含业务行，投影过滤不影响步计数）。
 use adk_core::{Content, Event, EventActions, LlmResponse};
 // Session trait 方法经 Box<dyn Session> 对象类型直接解析，无须导入 trait 本身
-use adk_session::{CreateRequest, DeleteRequest, GetRequest, SessionService};
+use adk_session::{CreateRequest, DeleteRequest, GetRequest, ListRequest, SessionService};
 use util::AppResult;
 
 fn user_event(text: &str) -> Event {
@@ -121,6 +121,23 @@ async fn run_semantics(db: db_core::Database) -> AppResult<()> {
         .map_err(|e| util::AppError::Internal(e.message))?;
     // 3 次 append = 3 物理行（RowMeta），投影无业务行可滤，事件数必为 3
     assert_eq!(got.events().len(), 3, "get 投影事件数应等于物理行数 3");
+
+    // list 语义：该用户名下应能看到刚建的会话
+    let listed = svc
+        .list(ListRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            limit: None,
+            offset: None,
+        })
+        .await
+        .map_err(|e| util::AppError::Internal(e.message))?;
+    assert_eq!(listed.len(), 1, "list 应命中刚建的会话");
+
+    // health_check 语义：健康库返回通过
+    svc.health_check()
+        .await
+        .map_err(|e| util::AppError::Internal(e.message))?;
     assert!(
         got.events()
             .at(0)
@@ -168,7 +185,7 @@ async fn run_semantics(db: db_core::Database) -> AppResult<()> {
             after: None,
         })
         .await;
-    debug_assert!(after.is_err(), "delete 后 get 应失败");
+    assert!(after.is_err(), "delete 后 get 应失败");
     Ok(())
 }
 
