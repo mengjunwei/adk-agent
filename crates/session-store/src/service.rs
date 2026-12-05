@@ -357,6 +357,9 @@ impl SessionService for DbSessionService {
         // 同时覆盖 target < max（返回 target 之后首行）与 target == max（返回 target 本身）。
         let valid = if ordinal == 0 {
             true
+        } else if ordinal < 0 {
+            // 负数 target 一律非法（ordinal 从 1 起）；先短路避免 ordinal - 1 在 i64::MIN 溢出
+            false
         } else {
             self.transcript
                 .read(sid, ordinal - 1, 1)
