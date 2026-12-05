@@ -455,12 +455,6 @@ impl RaftStateMachine<TypeConfig> for RaftStateMachineStore {
                         // V1 仅单变体（SetMembers）；后续新增变体时需在此分发响应类型
                         let ClientRequest::SetMembers { members } = req;
                         sm.cluster_meta = ClusterMeta { members };
-                        outcomes.push((
-                            responder,
-                            ClientResponse {
-                                log_index: log_id.index,
-                            },
-                        ));
                     }
                     // membership 配置日志：状态机只需记录（openraft 从状态机读回配置）
                     EntryPayload::Membership(m) => {
@@ -468,6 +462,15 @@ impl RaftStateMachine<TypeConfig> for RaftStateMachineStore {
                     }
                 }
                 sm.last_applied = Some(log_id);
+                // 0.10 契约（RaftStateMachine::apply 文档）：每个条目的 responder 都必须
+                // send，否则等待方（如 change_membership 的配置日志）永不返回——
+                // Blank/Membership 日志同样可能有等待者，响应值统一取提交 index
+                outcomes.push((
+                    responder,
+                    ClientResponse {
+                        log_index: log_id.index,
+                    },
+                ));
             }
             RaftStateMachineStore::write_sm(&tx, &sm)?;
             tx.commit().map_err(|e| sql_err("apply 事务提交", e))?;
