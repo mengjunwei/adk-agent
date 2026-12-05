@@ -1,7 +1,8 @@
 //! 审批域集成测试（Task 9 Step 1）：三层管线 / 常驻规则指纹失效 / 窄接口等待表 /
 //! ask_user 文本通道 / 宽接口 adk_core::ApprovalStore 转发面；审查修复轮补测：
 //! allow 尾巴元字符降级 / 遍历确定性不屏蔽指纹 allow / by_call 租户命名空间 /
-//! wait_answer 通道关闭 / 同 call_id 换 request_id 清旧条目。
+//! wait_answer 通道关闭 / 同 call_id 换 request_id 清旧条目 / TTL 惰性回收与
+//! by_call 索引清理。
 //! 夹具沿 audit_test.rs 惯例：临时文件 SQLite DSN（db-core 读写双池，内存库不可用）、
 //! 迁移建全表、内存等待表。
 use approval::{ApprovalGateImpl, Verdict};
@@ -881,13 +882,12 @@ async fn ownership_returns_pending_belonging() {
     );
 }
 
-/// 等待表 TTL/上限（ledger ⑦）：超 TTL 条目在下一次写入时惰性回收；上限拒绝新登记。
+/// 等待表容量上限（ledger ⑦）：超过 WAITING_CAP 的登记被写入期拒绝；TTL 惰性回收
+/// 路径见 expire_stale_reclaims_over_ttl_pending_and_call_index（created_at 为 pub
+/// 字段，过期样本可直接构造，容量与 TTL 走同一把 record_pending 锁内清理）。
 #[tokio::test]
 async fn waiting_table_ttl_and_cap() {
     let (gate, tenant, session) = setup().await;
-    // TTL 惰性回收：created_at 超过 15 分钟的条目（手搓过期样本直插内存表不可行——
-    // 契约面无时钟注入，此处以容量上限验证同一把惰性回收锁路径；TTL 由
-    // WAITING_TTL_SECS 常量在 record_pending 统一执行，行为面以容量拒绝为代表断言）
     // 前 512 条（不同 call_id，不触发 upsert 替换）逐一成功；第 513 条起被拒
     for i in 0..513 {
         let mut req = pending_req(tenant, session, &format!("call-cap-{i}"));
@@ -903,4 +903,56 @@ async fn waiting_table_ttl_and_cap() {
     }
     let count = gate.pending_count(tenant).await.ok().unwrap_or(0);
     assert_eq!(count, 512, "表内条目数封顶 512");
+}
+
+/// TTL 惰性回收（审查修复轮 M-1）：created_at 是契约面 pub 字段——回拨超
+/// WAITING_TTL（15min）的过期样本直接登记；下一次 record_pending 写入期 expire_stale
+/// 回收。断言等待表出表（迟到 decide 幂等 false、pending_count 只剩新鲜项）与
+/// by_call 索引同步清理（take_decision 对过期 call_id 落空），且新鲜项不受波及。
+#[tokio::test]
+async fn expire_stale_reclaims_over_ttl_pending_and_call_index() {
+    let (gate, tenant, session) = setup().await;
+    let mut stale = pending_req(tenant, session, "call-stale");
+    stale.created_at = chrono::Utc::now() - chrono::Duration::minutes(16);
+    gate.record_pending(stale.clone())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("过期样本登记失败"));
+    // 写入期惰性回收触发点：登记一条新鲜项，过期条目随本次 expire_stale 出表
+    let fresh = pending_req(tenant, session, "call-fresh");
+    gate.record_pending(fresh.clone())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("新鲜项登记失败"));
+    // 等待表回收：过期条目不可回填（迟到 decide 幂等丢弃）、计数只剩新鲜项
+    assert!(
+        !gate
+            .decide(stale.request_id, ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(true),
+        "超 TTL 条目已被回收，迟到回填幂等丢弃"
+    );
+    assert_eq!(
+        gate.pending_count(tenant).await.ok().unwrap_or(2),
+        1,
+        "过期条目出表，仅剩新鲜项"
+    );
+    // by_call 索引同步清理：过期条目的 call_id 轮询不到任何决定
+    assert!(
+        gate.take_decision("call-stale")
+            .await
+            .ok()
+            .flatten()
+            .is_none(),
+        "by_call 索引随条目回收一并清理"
+    );
+    // 新鲜项不受波及：正常回填成功
+    assert!(
+        gate.decide(fresh.request_id, ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(false),
+        "新鲜项不受惰性回收波及"
+    );
 }

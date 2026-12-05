@@ -193,6 +193,12 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
     #[cfg(feature = "sandbox")]
     capabilities.push("sandbox".into());
     let static_dir = resolve_static_dir();
+    // 审计装配直填（ledger ⑤）：server-core 直接依赖 audit crate 构造实现——
+    // inventory 注册链是死路（trait 归属例外 + gc-sections 丢弃面），直填即直接链接；
+    // 单实例双填（审查 M-2）：写入（audit）与检索（audit_query）指向同一份实现，
+    // 双份构造只是徒增实例与句柄开销
+    #[cfg(feature = "audit")]
+    let audit_impl = Arc::new(audit::AuditRecorderImpl::new(db.clone()));
     let inner = http_api::state::Inner {
         cfg: cfg.clone(),
         db: db.clone(),
@@ -211,10 +217,8 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
         #[cfg(feature = "attachments")]
         artifacts,
         #[cfg(feature = "audit")]
-        // 审计装配直填（ledger ⑤）：server-core 直接依赖 audit crate 构造实现——
-        // inventory 注册链是死路（trait 归属例外 + gc-sections 丢弃面），直填即直接链接
-        audit_query: Some(Arc::new(audit::AuditRecorderImpl::new(db.clone())) as _),
-        audit: Some(Arc::new(audit::AuditRecorderImpl::new(db.clone())) as _),
+        audit_query: Some(audit_impl.clone() as _),
+        audit: Some(audit_impl as _),
         #[cfg(feature = "oidc")]
         oidc: None,
         // 测试支撑存储恒 None（生产装配；夹具形态见 http-api test_support，Task 13）
@@ -238,22 +242,44 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
     // ⑩ 服务循环 + §5.2 优雅关停（solo 语境的四步；cluster 专属步在第 6 份计划挂载）
     let run_shutdown = shutdown.clone();
     let task = tokio::spawn(async move {
-        let serve_task = axum::serve(listener, app.into_make_service())
-            .with_graceful_shutdown(async move { run_shutdown.cancelled().await });
-        let result = serve_task.await;
-        // —— §5.2 逆序 ——
-        // 1. http 已停接新连接；存量 run 截止窗口：向全部活跃会话发取消（经
-        //    AgentService::cancel——未完成 run 由 agent 写 run_interrupted 中断标记）。
-        //    tenant/owner 以 nil 占位：契约 A 的 cancel 寻址仅消费 session_id
-        //    （runtime 表键），tenant/owner 形参 V1 未参与取消判定
-        for sid in state.runs.active_sessions() {
-            if let Some(agent) = state.agent.as_ref() {
-                let _ = agent
-                    .cancel(uuid::Uuid::nil(), uuid::Uuid::nil(), sid)
-                    .await;
+        // §5.2 第 1 步前置于 shutdown future 内（审查 I-1）：信号到达 → 先向全部活跃
+        // 会话发取消（此刻 RunRegistry 仍持有活跃 run）→ shutdown future 完成，axum
+        // 才开始排空存量连接。原实现把取消排在 serve_task.await 之后——axum graceful
+        // 等全部连接关闭（SSE 长连接只能等自然结束），彼时注册表已随 run 收尾清空，
+        // 遍历恒空集，取消不可达（死代码）
+        let state_for_cancel = state.clone();
+        let serve_task =
+            axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async move {
+                run_shutdown.cancelled().await;
+                cancel_active_sessions(&state_for_cancel.runs, |sid: uuid::Uuid| {
+                    let agent = state_for_cancel.agent.clone();
+                    Box::pin(async move {
+                        if let Some(agent) = agent {
+                            // tenant/owner 以 nil 占位：契约 A 的 cancel 寻址仅消费
+                            // session_id（runtime 表键），tenant/owner 形参 V1 未参与
+                            // 取消判定；未完成 run 由 agent 写 run_interrupted 中断标记
+                            let _ = agent
+                                .cancel(uuid::Uuid::nil(), uuid::Uuid::nil(), sid)
+                                .await;
+                        }
+                    })
+                })
+                .await;
+            });
+        // 排空超时兜底（审查 I-1）：SSE 长连接不受 graceful 排空强制约束，超时后弃置
+        // serve future 放弃等待——监听已关、存留连接随进程退出终止，防关停路径悬挂
+        let result = match tokio::time::timeout(DRAIN_TIMEOUT, serve_task).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = DRAIN_TIMEOUT.as_secs(),
+                    "优雅排空超时，存留连接强制终止"
+                );
+                Ok(())
             }
-        }
-        // 2. SSE 连接已随 http graceful 排空
+        };
+        // —— §5.2 其余步（第 1 步取消已前置于排空窗口完成）——
+        // 2. SSE 连接已随 http graceful 排空（或超时强退）
         // 3. 释放租约：LeaseGuard Drop 主动让渡（§5.2 第 3 步；租约凭据随 runtime
         //    条目持有，cancel 收尾即释放；此处的 store 引用仅保链接面）
         // 4. kv 退订（PubSub 订阅任务随 bus drop 终止）+ storage/db 连接收尾（Arc 归零）
@@ -265,6 +291,24 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
         m.insert(addr, task);
     }
     Ok(ServerHandle { addr, shutdown })
+}
+
+/// §5.2 排空超时兜底（审查 I-1）：SSE 长连接只能等自然结束，超时即放弃排空强退。
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// §5.2 第 1 步排空截止窗口（审查 I-1 提取）：遍历 run 注册表的活跃会话逐一执行取消
+/// 动作，返回触达会话数。取消执行端参数化——生产装配传 AgentService::cancel 桥（serve
+/// ⑩ 段），测试注入观测面直调断言取消可达。
+async fn cancel_active_sessions(
+    runs: &http_api::routes::RunRegistry,
+    cancel: impl Fn(uuid::Uuid) -> futures::future::BoxFuture<'static, ()>,
+) -> usize {
+    let mut n = 0usize;
+    for sid in runs.active_sessions() {
+        cancel(sid).await;
+        n += 1;
+    }
+    n
 }
 
 /// profile × 编译期 feature 校验（§5.5：配置 cluster 但未编译能力 → 加载期报错）。
@@ -310,6 +354,14 @@ fn resolve_allowed_origins() -> Vec<String> {
 // 组合视图；shell 类工具经审批过滤视图包装
 // ---------------------------------------------------------------------------
 
+/// 工具工作区根（审查 I-2 登记）：V1 桌面单用户形态，全部会话的工具共享同一临时
+/// 目录 root——B/S 多用户部署下这是已知的跨用户共享面。分域 root 须按会话/属主隔离
+/// 工作目录，而工具执行层当前无会话上下文，需要 AgentDeps → 工具层的会话贯通改造
+/// （第 6 份/集群计划的前置债务）；本轮只登记，不改结构。
+fn tool_workspace_root() -> std::path::PathBuf {
+    std::env::temp_dir().join("adk-agent-workspace")
+}
+
 /// 内置工具装配：builtin build_registry（code 五件套/shell/ask_user/env_probe），
 /// shell 执行层接 SandboxShellExecutor（feature sandbox）——执行器缺席即无执行层，
 /// 不注册无执行层的裸命令工具。
@@ -323,7 +375,7 @@ fn build_builtin_toolset(
         util_redact::Redactor::new(),
     ));
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
-        root: std::env::temp_dir().join("adk-agent-workspace"),
+        root: tool_workspace_root(),
         governor,
         shell: Some(Arc::new(sandbox::SandboxShellExecutor::new())),
     });
@@ -342,7 +394,7 @@ fn build_builtin_toolset(
         util_redact::Redactor::new(),
     ));
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
-        root: std::env::temp_dir().join("adk-agent-workspace"),
+        root: tool_workspace_root(),
         governor,
         shell: None,
     });
@@ -587,5 +639,58 @@ mod kv_memory_shim {
         async fn subscribe(&self, channel: &str) -> util::AppResult<kv_core::Subscription> {
             self.pubsub.subscribe(channel).await
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 审查修复轮补测（I-1）：关停取消窗口——提取的全量取消函数经注册表占坑直调验证
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::cancel_active_sessions;
+
+    /// 注册表占坑两个会话 → 直调 cancel_active_sessions（观测面收集触达会话）→
+    /// 断言每个占坑会话都进入取消窗口。原实现把取消排在 serve_task.await 之后，
+    /// 彼时注册表已清空、遍历恒空集（死代码）；提取函数是信号到达窗口（shutdown
+    /// future 内、axum 排空之前）的执行体，单测直调断言取消可达。
+    #[tokio::test]
+    async fn cancel_active_sessions_reaches_every_registered_session() {
+        let runs = http_api::routes::RunRegistry::default();
+        let s1 = uuid::Uuid::now_v7();
+        let s2 = uuid::Uuid::now_v7();
+        runs
+            .register_or_fail(s1, uuid::Uuid::now_v7())
+            .ok()
+            .unwrap_or_else(|| panic!("占坑 s1 失败"));
+        runs
+            .register_or_fail(s2, uuid::Uuid::now_v7())
+            .ok()
+            .unwrap_or_else(|| panic!("占坑 s2 失败"));
+        let observed: std::sync::Arc<std::sync::Mutex<Vec<uuid::Uuid>>> = Default::default();
+        let record = observed.clone();
+        let n = cancel_active_sessions(&runs, move |sid: uuid::Uuid| {
+            let record = record.clone();
+            Box::pin(async move {
+                if let Ok(mut g) = record.lock() {
+                    g.push(sid);
+                }
+            })
+        })
+        .await;
+        assert_eq!(n, 2, "两个占坑会话全部进入取消窗口");
+        let hits = observed.lock().map(|g| g.clone()).unwrap_or_default();
+        assert!(
+            hits.contains(&s1) && hits.contains(&s2),
+            "每个占坑会话都被取消触达，取消窗口不可跳过"
+        );
+    }
+
+    /// 空注册表：零触达即零遍历（关停窗口无活跃 run 时为无害空转）。
+    #[tokio::test]
+    async fn cancel_active_sessions_no_active_run_is_noop() {
+        let runs = http_api::routes::RunRegistry::default();
+        let n = cancel_active_sessions(&runs, |_| Box::pin(async {})).await;
+        assert_eq!(n, 0, "无活跃 run 时取消窗口空转");
     }
 }
