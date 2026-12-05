@@ -21,7 +21,11 @@ export function SessionListPage() {
   const load = useCallback(
     (nextCursor: string) => {
       void client
-        .httpFetch<Page<SessionDto>>(`/api/sessions?cursor=${nextCursor}&limit=${PAGE_SIZE}`)
+        // 后端游标参数名为 before（routes/sessions.rs ListQuery），值为 RFC3339 时间串：
+        // 必须 encodeURIComponent——未编码的 '+' 会被 query 解码为空格致解析失败静默拉第一页
+        .httpFetch<Page<SessionDto>>(
+          `/api/sessions?before=${encodeURIComponent(nextCursor)}&limit=${PAGE_SIZE}`,
+        )
         .then((data) => {
           // 清错误放在异步回调内：effect 体内同步 setState 会触发 react-hooks/set-state-in-effect
           setLoadError(null);

@@ -43,7 +43,7 @@ describe('SessionListPage', () => {
     renderList(fetchImpl);
     await waitFor(() => expect(screen.getByText('重构认证模块')).toBeInTheDocument());
     expect(screen.getByText('写部署文档')).toBeInTheDocument();
-    expect(fetchImpl).toHaveBeenCalledWith('/api/sessions?cursor=&limit=20', expect.anything());
+    expect(fetchImpl).toHaveBeenCalledWith('/api/sessions?before=&limit=20', expect.anything());
   });
 
   it('空列表显示引导文案', async () => {
@@ -94,7 +94,7 @@ describe('SessionListPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '下一页' }));
     await waitFor(() => expect(screen.getByText('第二页')).toBeInTheDocument());
     expect(fetchImpl).toHaveBeenLastCalledWith(
-      '/api/sessions?cursor=1&limit=20',
+      '/api/sessions?before=1&limit=20',
       expect.anything(),
     );
   });
