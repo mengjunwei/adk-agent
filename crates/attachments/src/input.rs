@@ -99,10 +99,25 @@ impl AttachmentNormalizer {
     fn image_part(&self, input: &AttachmentInput) -> AppResult<Part> {
         use image::ImageFormat;
         use image::imageops::FilterType;
+        use image::io::Limits;
         use std::io::Cursor;
         use util::AppError;
 
-        let img = image::load_from_memory(&input.bytes)
+        // 解码前先卡业务上限：避免超大输入走完 解码+resize+重编码 全程才被拒
+        // （解压炸弹在 decode 阶段峰值最高）；同时显式收紧解码器资源限额
+        //（image 0.25 的 `limits` 是 &mut self setter，先构造 reader 再设置）。
+        if input.bytes.len() > self.cfg.max_image_bytes {
+            return Err(AppError::Invalid("图片超过大小上限".into()));
+        }
+        let mut reader = image::ImageReader::new(Cursor::new(&input.bytes))
+            .with_guessed_format()
+            .map_err(|e| AppError::Invalid(format!("图片格式识别失败：{e}")))?;
+        let mut limits = Limits::default();
+        // 解码分配上限收紧到业务上限的 8 倍（像素展开余量），防解压炸弹放大
+        limits.max_alloc = Some(self.cfg.max_image_bytes.saturating_mul(8) as u64);
+        reader.limits(limits);
+        let img = reader
+            .decode()
             .map_err(|e| AppError::Invalid(format!("图片解码失败：{e}")))?;
         let (w, h) = (img.width(), img.height());
         let side = self.cfg.max_image_side;
@@ -112,16 +127,14 @@ impl AttachmentNormalizer {
             img
         };
         let mut buf = Cursor::new(Vec::new());
-        let mut out_img = img.to_rgba8();
         // 统一 PNG 编码（保留 alpha；JPEG 有损规整留 L3 策略）
-        out_img
+        img.to_rgba8()
             .write_to(&mut buf, ImageFormat::Png)
             .map_err(|e| AppError::Invalid(format!("图片编码失败：{e}")))?;
         let data = buf.into_inner();
         if data.len() > self.cfg.max_image_bytes {
             return Err(AppError::Invalid("图片超限".into()));
         }
-        let _ = &mut out_img;
         Ok(Part::InlineData {
             mime_type: "image/png".into(),
             data,
@@ -133,7 +146,7 @@ impl AttachmentNormalizer {
     #[cfg(not(feature = "image"))]
     fn image_part(&self, input: &AttachmentInput) -> AppResult<Part> {
         Ok(Part::InlineData {
-            mime_type: input.mime_type.clone(),
+            mime_type: input.mime_type.to_lowercase(),
             data: input.bytes.clone(),
             uri: None,
             annotations: None,
