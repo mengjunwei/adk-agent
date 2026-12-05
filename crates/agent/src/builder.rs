@@ -55,7 +55,15 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
         .instruction(ctx.instruction.clone())
         .toolset(ctx.tools.clone())
         .max_iterations(ctx.max_iterations)
-        .tool_timeout(ctx.tool_timeout);
+        .tool_timeout(ctx.tool_timeout)
+        // 请求级 FC/FR 配对归一化（best-practices §2.4）：历史裁剪/压缩残留的孤儿对
+        // 会触发严格 provider 400；Continue 语义只替换本次请求、不写回持久历史。
+        .before_model_callback(Box::new(|_ctx, mut request| {
+            Box::pin(async move {
+                crate::normalize::normalize_function_pairs(&mut request.contents);
+                Ok(adk_core::callbacks::BeforeModelResult::Continue(request))
+            })
+        }));
     builder
         .build()
         .map_err(|e| AppError::Internal(format!("LlmAgent 构造失败：{} {}", e.code, e.message)))
