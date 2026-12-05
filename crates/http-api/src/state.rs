@@ -1,0 +1,122 @@
+//! 应用状态：全部域服务经此注入（DI 由 server-core 装配，http-api 只声明形态）。
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::response::Response;
+use std::sync::Arc;
+use util::AppResult;
+use uuid::Uuid;
+
+pub struct Inner {
+    pub cfg: config::AppConfig,
+    pub db: db_core::Database,
+    pub cache: Arc<dyn kv_core::Cache<String, String>>,
+    pub bus: bus::EventBus,
+    pub auth: Arc<authn::AuthService>,
+    pub authz: Arc<authz::GrantsBook>,
+    pub sessions: Arc<session::SessionService>,
+    pub transcript: transcript::TranscriptStore,
+    pub key: Arc<dyn util_crypto::KeyProvider>,
+    // agent/auth 恒开（设计 §1.3）：无 cfg 开关，Option 仅表达"本节点是否已装配"
+    pub agent: Option<Arc<agent::AgentService>>,
+    // approval/audit 为挂点 feature（对应 crate Task 9/8 落地后挂 dep 并改挂实类型）
+    #[cfg(feature = "approval")]
+    pub approval: Option<Arc<approval::ApprovalGateImpl>>, // ask-answer 文本回填（approve 走 agent.approve）
+    #[cfg(feature = "mcp")]
+    pub mcp: Option<Arc<mcp_admin::McpAdminService>>,
+    #[cfg(feature = "attachments")]
+    pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    #[cfg(feature = "audit")]
+    pub audit_query: Option<Arc<audit_crate::AuditRecorderImpl>>,
+    pub audit: Option<Arc<dyn crate::audit::AuditRecorder>>, // collect_recorder 填充
+    #[cfg(feature = "test-support")]
+    pub test_storage: storage::ObjectStorage, // minimal_state 持有，测试夹具取用（Task 11）
+    pub capabilities: Vec<String>,
+    pub static_dir: Option<std::path::PathBuf>,
+    /// 桌面内嵌：仅 127.0.0.1，默认禁 CORS（§4.3）
+    pub embedded: bool,
+    pub allowed_origins: Vec<String>,
+    pub runs: crate::routes::RunRegistry,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl std::ops::Deref for AppState {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+impl AppState {
+    pub fn from_inner(inner: Inner) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// 置内嵌标记：仅装配期（Arc 独占）可写；共享后静默忽略（运行期不变式）。
+    pub fn set_embedded(&mut self, embedded: bool) {
+        if let Some(i) = Arc::get_mut(&mut self.inner) {
+            i.embedded = embedded;
+        }
+    }
+}
+
+/// Bearer 鉴权提取器：除 login/refresh/health 外全部端点使用（§4.1）。
+pub struct Auth(pub authn::AuthPrincipal);
+
+impl FromRequestParts<AppState> for Auth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let bearer = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|v| v.to_string());
+        let Some(token) = bearer else {
+            return Err(crate::error_map::error_response(
+                util::AppError::Unauthenticated,
+                &crate::error_map::new_trace_id(),
+            ));
+        };
+        match state.auth.verify_access(&token).await {
+            Ok(p) => Ok(Self(p)),
+            Err(e) => Err(crate::error_map::error_response(
+                e,
+                &crate::error_map::new_trace_id(),
+            )),
+        }
+    }
+}
+
+/// 归属判定助手：会话属主本人、管理员或持 session:manage_any。
+pub async fn can_access_session(
+    state: &AppState,
+    p: &authn::AuthPrincipal,
+    owner: Uuid,
+    session_id: Uuid,
+) -> AppResult<bool> {
+    if p.user_id == owner || p.is_admin {
+        return Ok(true);
+    }
+    if state
+        .authz
+        .has_perm(p.tenant_id, p.user_id, authz::perms::SESSION_MANAGE_ANY)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(true);
+    }
+    state
+        .authz
+        .check(p.tenant_id, p.user_id, "session", session_id, "reader")
+        .await
+}
