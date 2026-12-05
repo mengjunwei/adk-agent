@@ -1,4 +1,4 @@
-//! 授权簿：grants 六步判定 + 组织祖孙闭包继承 + kv 短 TTL 缓存。
+//! 授权簿：grants 五步判定 + 组织祖孙闭包继承 + kv 短 TTL 缓存。
 pub mod perms;
 
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
