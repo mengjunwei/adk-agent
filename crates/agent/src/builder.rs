@@ -30,7 +30,8 @@ pub struct AgentBuildContext {
     /// 主动压缩 processor（best-practices §3.7 层 2）：Some 时每轮模型调用前
     /// 检查占用，超阈值 LLM 摘要替换 turn 历史（在 runner compactor 之前，
     /// 阈值必须低于 runner 的 0.8×窗口才有意义）。None=不启用（runner 兜底）。
-    pub summarizing_history_compactor: Option<crate::history_compactor::SummarizingHistoryProcessor>,
+    pub summarizing_history_compactor:
+        Option<crate::history_compactor::SummarizingHistoryProcessor>,
 }
 
 impl AgentBuildContext {

@@ -1,8 +1,8 @@
 //! 缓存抽象层：Cache / PubSub / Queue 三 trait + 能力矩阵（设计 §1.2、§3.3）。
 //! 纪律：**互斥不在此层**——一律走 lease（DB CAS + generation fencing），消除
 //! 双轨；kv-core 不提供 Lock trait。
-//! trait 只允许使用 RESP 家族共同能力子集；Queue 为二期 scheduler 域预留，
-//! V1 无消费者（届时评估 apalis，trait 门面隔离 0.x 风险——设计 §0.2 队列行）。
+//! trait 只允许使用 RESP 家族共同能力子集；Queue 为无消费者预留（D9：二期编排
+//! 走 adk-rust ScheduleStore 不经过本 trait，实现保留供可选场景——设计 §0.2 队列行）。
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -74,7 +74,8 @@ pub trait PubSub: Send + Sync {
     async fn subscribe(&self, channel: &str) -> AppResult<Subscription>;
 }
 
-/// FIFO 队列（V1 无消费者——二期 scheduler 域的首个消费者；届时评估 apalis）。
+/// FIFO 队列（无消费者预留，D9）：V1 零消费者；二期任务编排走 adk-rust 内置
+/// DurableRunStore/ScheduleStore，不消费本 trait——通用数据面预留。
 #[async_trait]
 pub trait Queue<V>: Send + Sync {
     async fn enqueue(&self, topic: &str, value: V) -> AppResult<()>;

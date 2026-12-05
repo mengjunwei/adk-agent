@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use adk_core::intra_compaction::{
-    estimate_tokens, IntraCompactionConfig, DEFAULT_CONTEXT_WINDOW_FRACTION,
+    DEFAULT_CONTEXT_WINDOW_FRACTION, IntraCompactionConfig, estimate_tokens,
 };
 use adk_core::{AdkIdentity, Llm, LlmEventSummarizer};
 use adk_runner::IntraInvocationCompactor;
@@ -78,14 +78,15 @@ pub async fn precompact_if_needed(
         .get(USAGE_SEED_KEY)
         .and_then(|v| v.get("window").cloned())
         .and_then(|w| w.as_u64());
-    if let (Some(sw), true) = (seed_window, seed_est > 0) {
-        if sw != window {
-            tracing::warn!(
-                seed_window = sw,
-                current_window = window,
-                "usage 种子窗口与当前模型窗口失配，取 max 口径继续"
-            );
-        }
+    if let Some(sw) = seed_window
+        .filter(|_| seed_est > 0)
+        .filter(|sw| *sw != window)
+    {
+        tracing::warn!(
+            seed_window = sw,
+            current_window = window,
+            "usage 种子窗口与当前模型窗口失配，取 max 口径继续"
+        );
     }
 
     let estimated = char_est.max(seed_est);

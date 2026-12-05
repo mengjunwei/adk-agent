@@ -1,4 +1,4 @@
-//! admin-cli 入口：bootstrap / migrate / user / mcp / key-rotate / backup。
+//! admin-cli 入口：bootstrap / migrate / user / mcp / key-rotate / backup / cluster。
 #![allow(clippy::print_stdout, clippy::print_stderr)] // bin 豁免输出（lib crate 无 print 限制）
 use clap::{Parser, Subcommand};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -45,6 +45,8 @@ enum Cmd {
     },
     /// 备份操作指引（V1 不实现触发本体）
     Backup,
+    /// 集群诊断与成员运维（status/join/leave，经目标节点内部管理端点）
+    Cluster(admin_cli::cluster_cmd::ClusterCli),
 }
 
 #[derive(Subcommand, Debug)]
@@ -174,6 +176,15 @@ async fn check_server_capability(server: Option<&str>) {
 }
 
 async fn run(cli: Cli) -> AppResult<()> {
+    // cluster 子命令走目标节点内部管理端点（纯 HTTP，不依赖本地 DB 配置），先于直写分派
+    let Cmd::Cluster(cluster) = cli.cmd else {
+        return run_direct(cli).await;
+    };
+    cluster.command.run().await
+}
+
+/// 既有直写 DB 子命令分派（bootstrap/migrate/user/mcp/key-rotate/backup；先按配置开库）。
+async fn run_direct(cli: Cli) -> AppResult<()> {
     let cfg = config::load(cli.config.as_deref())?;
     cfg.validate()?;
     let db = admin_cli::open_db_async(&cfg).await?;
@@ -343,6 +354,8 @@ async fn run(cli: Cli) -> AppResult<()> {
         Cmd::Backup => {
             println!("{}", admin_cli::backup_guide());
         }
+        // 不可达（run 已先行分派 cluster），穷尽匹配兜底
+        Cmd::Cluster(_) => {}
     }
     Ok(())
 }

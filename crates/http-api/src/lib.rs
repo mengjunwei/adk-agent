@@ -7,9 +7,14 @@ pub mod error_map;
 pub mod middleware;
 pub mod origin;
 pub mod routes;
+#[cfg(feature = "cluster")]
+pub mod routing;
 pub mod state;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+
+#[cfg(feature = "cluster")]
+use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -38,6 +43,49 @@ fn cors_layer(state: &AppState) -> tower_http::cors::CorsLayer {
 /// 作用于此前注册的路由，后插路由会绕过中间件链。
 pub fn build_router(state: AppState) -> Router {
     let cors = cors_layer(&state);
+    let router = build_routes(&state)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::audit_mw::audit_mw,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            origin::origin_guard,
+        ))
+        .layer(cors);
+    router.with_state(state)
+}
+
+/// 集群装配入口（feature "cluster"；Task 11）：与 [`build_router`] 同构，唯一差异
+/// 是集群路由判定中间件置于 audit_mw **内层**（先 layer 者在内，ledger Task 11
+/// 硬要求⑤）——请求先落 audit 再到路由判定，307 短路响应同样经 audit 链落审计；
+/// 若挂在外层，降级窗口的 run/steer/cancel 请求将绕过审计直达 307（审计缺口）。
+#[cfg(feature = "cluster")]
+pub fn build_router_with_cluster(
+    state: AppState,
+    cluster_router: Arc<crate::routing::ClusterRouter>,
+) -> Router {
+    let cors = cors_layer(&state);
+    let router = build_routes(&state)
+        .layer(axum::middleware::from_fn_with_state(
+            cluster_router,
+            crate::routing::sse_routing_mw,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::audit_mw::audit_mw,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            origin::origin_guard,
+        ))
+        .layer(cors);
+    router.with_state(state)
+}
+
+/// 路由注册公共段（layer 链前段）：全部端点 + cfg 门控路由 + fallback 覆盖。
+/// cfg 门控路由必须在 layer 之前追加（Router::layer 只作用于此前注册的路由）。
+fn build_routes(state: &AppState) -> axum::Router<AppState> {
     let mut router = Router::new()
         .route("/api/health", get(routes::health::health))
         // 认证（login/refresh/pairing 无鉴权；logout/me 需 Bearer）
@@ -181,17 +229,7 @@ pub fn build_router(state: AppState) -> Router {
     {
         router = router.fallback_service(routes::static_files::serve_dir(&dir));
     }
-    let router = router
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            middleware::audit_mw::audit_mw,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            origin::origin_guard,
-        ))
-        .layer(cors);
-    router.with_state(state)
+    router
 }
 
 /// 统一回退：404 + 标准错误信封（防探测统一文案，§1.3 API 路由行）。
@@ -199,4 +237,143 @@ pub fn build_router(state: AppState) -> Router {
 /// fallback 完全一致，不泄露端点存在性。
 pub(crate) async fn fallback_not_found() -> axum::response::Response {
     crate::error_map::error_response(util::AppError::NotFound, &crate::error_map::new_trace_id())
+}
+
+// ---------------------------------------------------------------------------
+// 集群层序测试（feature "cluster"；ledger Task 11 硬要求⑤验证面）：路由判定置于
+// audit_mw 内层——降级窗口的 307 短路响应必须经 audit 链落审计记录
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, feature = "cluster"))]
+mod cluster_layer_tests {
+    use super::build_router_with_cluster;
+    use crate::audit::{AuditEntry, AuditRecorder};
+    use crate::routing::ClusterRouter;
+    use futures::future::BoxFuture;
+    use std::sync::Arc;
+
+    /// 固定成员视图（单远端节点恒 Alive；测试用静态桩）。
+    struct StaticView(Vec<cluster::NodeView>);
+
+    #[async_trait::async_trait]
+    impl cluster::MembershipView for StaticView {
+        async fn live_nodes(&self) -> Vec<cluster::NodeView> {
+            self.0.clone()
+        }
+    }
+
+    /// 内存收集审计桩（替换 minimal_state 的 no-op 挂点——307 是否经过 audit 链
+    /// 的唯一观测面；audit_logs 落库由真实 audit crate 实现承担，测试不触表）。
+    struct CollectingRecorder {
+        hits: std::sync::Mutex<Vec<AuditEntry>>,
+    }
+
+    impl AuditRecorder for CollectingRecorder {
+        fn record(&self, entry: AuditEntry) -> BoxFuture<'static, Result<(), util::ErrorEnvelope>> {
+            if let Ok(mut g) = self.hits.lock() {
+                g.push(entry);
+            }
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    fn remote_cluster_router(db: db_core::Database) -> Arc<ClusterRouter> {
+        let self_uuid = uuid::Uuid::now_v7();
+        let view = StaticView(vec![cluster::NodeView {
+            node_id: "http://10.0.0.1:8080".into(),
+            uuid: uuid::Uuid::now_v7().to_string(),
+            addr: "http://10.0.0.1:8080".into(),
+            state: "Alive".into(),
+            heartbeat: 1,
+            load: Default::default(),
+        }]);
+        let storage = storage::ObjectStorage::new(&config::StorageSection {
+            backend: "local".into(),
+            endpoint: std::env::temp_dir()
+                .join(format!(
+                    "adk-cluster-layer-{}",
+                    uuid::Uuid::now_v7().simple()
+                ))
+                .to_string_lossy()
+                .replace('\\', "/"),
+            bucket: String::new(),
+        })
+        .unwrap_or_else(|e| panic!("本地存储构造失败：{e}"));
+        let transcript = transcript::TranscriptStore::new(db.clone(), storage);
+        let router = Arc::new(cluster::SessionRouter::new(
+            Arc::new(db.clone()),
+            Arc::new(view) as Arc<dyn cluster::MembershipView>,
+            Arc::new(lease::LeaseStore::new(db)),
+            Arc::new(transcript),
+            "http://10.0.0.9:8080",
+            self_uuid,
+        ));
+        Arc::new(ClusterRouter {
+            router,
+            self_node: "http://10.0.0.9:8080".into(),
+            self_node_uuid: self_uuid,
+            probe: kv_redis::test_support::static_probe(false),
+        })
+    }
+
+    /// 降级窗口 POST run → 307，且 307 短路响应必须已被 audit_mw 记录（若 routing
+    /// 判定挂在 audit 外层，短路响应绕过 audit_mw——本断言即层序回归探针）。
+    #[tokio::test]
+    async fn redirect_response_still_reaches_audit_chain() {
+        let (mut state, _) = crate::test_support::minimal_state().await;
+        let recorder = Arc::new(CollectingRecorder {
+            hits: std::sync::Mutex::new(Vec::new()),
+        });
+        // 独占窗口（inject_mock_agent 同款约束）：注入收集桩替换 no-op
+        let exclusive = Arc::get_mut(&mut state.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "audit 注入需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(inner) = exclusive {
+            inner.audit = Some(recorder.clone() as Arc<dyn AuditRecorder>);
+        }
+        let db = state.inner.db.clone();
+        let app = build_router_with_cluster(state, remote_cluster_router(db));
+        let sid = uuid::Uuid::now_v7();
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/api/sessions/{sid}/run"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap_or_else(|e| panic!("请求构造失败：{e}"));
+        let resp = tower::ServiceExt::oneshot(app, req).await.ok();
+        let Some(resp) = resp else {
+            panic!("请求执行失败");
+        };
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::TEMPORARY_REDIRECT,
+            "降级窗口 POST run 必须 307 到执行节点"
+        );
+        let loc = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            loc.contains(&format!("/api/sessions/{sid}/run")),
+            "Location 携带原路径（硬要求⑦）：{loc}"
+        );
+        // audit_mw 落记录走 spawn（不阻塞响应）：短暂轮询收集面
+        let mut hit = false;
+        for _ in 0..40 {
+            let count = recorder.hits.lock().map(|g| g.len()).unwrap_or_default();
+            if count > 0 {
+                hit = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            hit,
+            "307 短路响应必须经 audit 链留下审计记录（硬要求⑤层序：routing 判定置于 audit_mw 内层）"
+        );
+    }
 }

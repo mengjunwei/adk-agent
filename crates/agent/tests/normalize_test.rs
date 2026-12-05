@@ -50,9 +50,10 @@ fn normalize_removes_orphan_function_response() {
     let changed = normalize_function_pairs(&mut contents);
     assert_eq!(changed, 2, "孤立 FR part 删除 1 + 删空消息 1");
     assert!(
-        contents
+        contents.iter().all(|c| c
+            .parts
             .iter()
-            .all(|c| c.parts.iter().all(|p| !matches!(p, Part::FunctionResponse { .. }))),
+            .all(|p| !matches!(p, Part::FunctionResponse { .. }))),
         "不应残留任何 FR"
     );
     assert_eq!(contents.len(), 2, "删空后的 function 消息整条移除");
@@ -88,7 +89,10 @@ fn normalize_drops_emptied_function_message_only() {
     assert_eq!(contents.len(), 1, "function 消息整条移除");
     assert_eq!(contents[0].role, "user");
 
-    let mut contents2 = vec![content("model", vec![]), content("user", vec![fr(Some("zz"), "x")])];
+    let mut contents2 = vec![
+        content("model", vec![]),
+        content("user", vec![fr(Some("zz"), "x")]),
+    ];
     let _ = normalize_function_pairs(&mut contents2);
     assert!(
         contents2.iter().any(|c| c.role == "model"),
@@ -135,18 +139,29 @@ fn normalize_synthesizes_ids_for_empty_id_calls() {
     let mut contents = vec![content("model", vec![fc(None, "shell"), fc(None, "shell")])];
     let changed = normalize_function_pairs(&mut contents);
     assert_eq!(changed, 2, "2 个 FC 各计 1");
-    let ids: Vec<String> = contents[0].parts.iter().filter_map(|p| match p {
-        Part::FunctionCall { id, .. } => id.clone(),
-        _ => None,
-    }).collect();
+    let ids: Vec<String> = contents[0]
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::FunctionCall { id, .. } => id.clone(),
+            _ => None,
+        })
+        .collect();
     assert_eq!(ids.len(), 2);
-    assert!(ids.iter().all(|i| i.starts_with("call_s")), "合成 id 前缀：{ids:?}");
+    assert!(
+        ids.iter().all(|i| i.starts_with("call_s")),
+        "合成 id 前缀：{ids:?}"
+    );
     assert_ne!(ids[0], ids[1], "同名 FC 的合成 id 必须互异");
     assert_eq!(contents.len(), 2, "占位 FR 消息已插入");
-    let filler_ids: Vec<String> = contents[1].parts.iter().filter_map(|p| match p {
-        Part::FunctionResponse { id, .. } => id.clone(),
-        _ => None,
-    }).collect();
+    let filler_ids: Vec<String> = contents[1]
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::FunctionResponse { id, .. } => id.clone(),
+            _ => None,
+        })
+        .collect();
     assert_eq!(filler_ids, ids, "占位 FR 与 FC 一一同 id 配对");
 }
 
@@ -192,7 +207,11 @@ fn normalize_multi_call_insert_order() {
     // 同消息三个孤立 FC：占位 FR 按原 FC 顺序逐一配对（插入后序正确）。
     let mut contents = vec![content(
         "model",
-        vec![fc(Some("a"), "t1"), fc(Some("b"), "t2"), fc(Some("c"), "t3")],
+        vec![
+            fc(Some("a"), "t1"),
+            fc(Some("b"), "t2"),
+            fc(Some("c"), "t3"),
+        ],
     )];
     let changed = normalize_function_pairs(&mut contents);
     assert_eq!(changed, 3);
@@ -217,7 +236,10 @@ fn normalize_counts_all_change_kinds() {
     // 混合场景：1 孤立 FR 删 part + 1 删空消息 + 2 孤立 FC 补占位 = 4。
     let mut contents = vec![
         content("user", vec![text_part("q")]),
-        content("model", vec![fc(Some("c1"), "shell"), fc(Some("c2"), "grep")]),
+        content(
+            "model",
+            vec![fc(Some("c1"), "shell"), fc(Some("c2"), "grep")],
+        ),
         content("function", vec![fr(Some("orphan"), "other")]), // 孤立 FR（part 删 1 + 消息删空 1）
     ];
     let changed = normalize_function_pairs(&mut contents);

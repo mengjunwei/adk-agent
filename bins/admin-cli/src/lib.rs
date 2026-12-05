@@ -1,5 +1,7 @@
 //! admin-cli 业务库：bootstrap 幂等引导 / 迁移 / 用户管理 / MCP 配置导入（现场加密直写 DB，
 //! 不依赖服务在线，§1.2 bins 条目）/ key-rotate / backup 操作指引。
+/// 集群诊断与成员运维子命令（挂 lib 供集成测试与 bin 共用；输出豁免见模块内说明）。
+pub mod cluster_cmd;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
 use std::collections::HashMap;
 use std::path::Path;

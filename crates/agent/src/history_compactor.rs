@@ -11,9 +11,7 @@ use std::sync::Arc;
 use adk_core::intra_compaction::{
     compaction_summary, estimate_content_tokens, render_part_for_summary,
 };
-use adk_core::{
-    CallbackContext, Content, FinishReason, HistoryProcessor, Llm, LlmRequest, Part,
-};
+use adk_core::{CallbackContext, Content, FinishReason, HistoryProcessor, Llm, LlmRequest, Part};
 use futures::StreamExt;
 
 /// 默认摘要 prompt 模板（须含 {conversation_history}）。
@@ -62,10 +60,12 @@ impl SummarizingHistoryProcessor {
     /// 产出可挂 `LlmAgentBuilder::history_processor` 的闭包。
     pub fn into_processor(self) -> HistoryProcessor {
         let this = Arc::new(self);
-        Box::new(move |ctx: Arc<dyn CallbackContext>, history: Vec<Content>| {
-            let this = Arc::clone(&this);
-            Box::pin(async move { compact_history(&this, ctx, history).await })
-        })
+        Box::new(
+            move |ctx: Arc<dyn CallbackContext>, history: Vec<Content>| {
+                let this = Arc::clone(&this);
+                Box::pin(async move { compact_history(&this, ctx, history).await })
+            },
+        )
     }
 }
 
@@ -123,8 +123,13 @@ async fn compact_history(
     let (old, kept) = rest.split_at(cut);
 
     // ④ 摘要调用（单条 user 消息）。
-    let prompt = p.prompt_template.replace("{conversation_history}", &render_history(old));
-    let req = LlmRequest::new(p.summary_llm.name(), vec![Content::new("user").with_text(prompt)]);
+    let prompt = p
+        .prompt_template
+        .replace("{conversation_history}", &render_history(old));
+    let req = LlmRequest::new(
+        p.summary_llm.name(),
+        vec![Content::new("user").with_text(prompt)],
+    );
     let Ok(mut stream) = p.summary_llm.generate_content(req, false).await else {
         return Ok(history); // fail-open
     };

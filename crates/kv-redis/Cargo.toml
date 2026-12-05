@@ -1,0 +1,29 @@
+[package]
+name = "kv-redis"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 测试支撑（static_probe 固定健康态探针）；仅测试期编译（db-core/http-api 同款惯例）
+test-support = []
+
+[dependencies]
+util.workspace = true
+util-id.workspace = true
+kv-core.workspace = true
+redis.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+serde.workspace = true
+
+[dev-dependencies]

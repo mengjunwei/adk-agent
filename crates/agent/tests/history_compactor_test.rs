@@ -80,6 +80,7 @@ fn summary_mock(text: &str, calls: usize) -> Arc<MockLlm> {
     Arc::new(MockLlm::new("summarizer", scripts))
 }
 
+#[allow(dead_code)]
 fn big_history() -> Vec<Content> {
     vec![
         Content::new("user").with_text("任务目标：完成一个复杂任务，请牢记此目标。"),
@@ -139,7 +140,9 @@ async fn processor_passes_short_history_through() {
         .with_keep_recent(2)
         .into_processor();
     let history = vec![text(300), text(300)];
-    let out = run_processor(p, history.clone()).await.expect("不应 Err");
+    let out = run_processor(p, history.clone())
+        .await
+        .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     assert_eq!(out, history, "低于阈值原样返回");
     assert_eq!(mock.recorded().len(), 0, "不触发摘要调用");
 }
@@ -153,10 +156,11 @@ async fn processor_preserves_system_preamble() {
         .into_processor();
     let preamble = Content::new("system").with_text("系统指令（永不压缩）");
     let history = vec![preamble, text(30_000), text(30_000), text(30_000)];
-    let out = run_processor(p, history).await.expect("不应 Err");
+    let out = run_processor(p, history)
+        .await
+        .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     assert!(
-        adk_core::history::is_system_notice(&out[0])
-            || out[0].role == "system",
+        adk_core::history::is_system_notice(&out[0]) || out[0].role == "system",
         "返回仍以原 system 条目开头：{:?}",
         out[0].role
     );
@@ -181,7 +185,9 @@ async fn processor_cuts_at_balanced_point() {
         content_fn_with_parts(vec![fr("c1", "shell")]),
         Content::new("user").with_text("最后一问"),
     ];
-    let out = run_processor(p, history).await.expect("不应 Err");
+    let out = run_processor(p, history)
+        .await
+        .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     // 结构：[摘要 system notice] + 尾部保留段。balanced_cut 保证保留段的 FC/FR
     // 配对完整（FC 的 FR 必须同在保留段，不得从配对中间切断）。
     let kept = &out[1..];
@@ -208,8 +214,7 @@ async fn processor_cuts_at_balanced_point() {
         );
     }
     assert!(
-        out.iter()
-            .any(|c| adk_core::history::is_system_notice(c)),
+        out.iter().any(adk_core::history::is_system_notice),
         "压缩段必须以 system notice 摘要开头"
     );
 }
@@ -222,7 +227,9 @@ async fn processor_replaces_with_summary_when_shorter() {
         .with_keep_recent(1)
         .into_processor();
     let history = vec![text(30_000), Content::new("user").with_text("最后一问")];
-    let out = run_processor(p, history).await.expect("不应 Err");
+    let out = run_processor(p, history)
+        .await
+        .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     assert!(
         out.len() >= 2 && adk_core::history::is_system_notice(&out[0]),
         "首条为摘要 notice"
@@ -273,7 +280,9 @@ async fn processor_fails_open_when_summary_too_long() {
         .with_keep_recent(1)
         .into_processor();
     let history = vec![text(30_000), Content::new("user").with_text("尾")];
-    let out = run_processor(p, history.clone()).await.expect("fail-open 不应 Err");
+    let out = run_processor(p, history.clone())
+        .await
+        .unwrap_or_else(|e| panic!("fail-open 不应 Err: {e}"));
     assert_eq!(out, history, "不更短即原样返回");
 }
 
@@ -286,7 +295,9 @@ async fn processor_fails_open_on_llm_error() {
         .with_keep_recent(1)
         .into_processor();
     let history = vec![text(30_000), Content::new("user").with_text("尾")];
-    let out = run_processor(p, history.clone()).await.expect("fail-open 不应 Err");
+    let out = run_processor(p, history.clone())
+        .await
+        .unwrap_or_else(|e| panic!("fail-open 不应 Err: {e}"));
     assert_eq!(out, history);
 }
 
@@ -306,13 +317,17 @@ async fn threshold_boundary_uses_chars_per_token() {
     let p = SummarizingHistoryProcessor::new(summary_mock("s", 1))
         .at_tokens(3_100)
         .into_processor();
-    let out = run_processor(p, history.clone()).await.expect("不应 Err");
+    let out = run_processor(p, history.clone())
+        .await
+        .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     assert_eq!(out, history, "等于阈值不触发（<= 语义）");
     assert_eq!(out.len(), 6, "条目数 <= keep_recent 时不压缩（保护）");
     let p = SummarizingHistoryProcessor::new(summary_mock("s", 1))
         .at_tokens(3_099)
         .into_processor();
-    let out = run_processor(p, history).await.expect("不应 Err");
+    let out = run_processor(p, history)
+        .await
+        .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     assert!(
         adk_core::history::is_system_notice(&out[0]),
         "超阈值触发压缩"
@@ -334,10 +349,12 @@ async fn build_agent_wires_history_processor() {
         intra: None,
         events_compaction: None,
         context_compaction: None,
-        summarizing_history_compactor: Some(
-            SummarizingHistoryProcessor::new(llm.clone()),
-        ),
+        summarizing_history_compactor: Some(SummarizingHistoryProcessor::new(llm.clone())),
     };
     let built = agent::build_agent(ctx).await;
-    assert!(built.is_ok(), "带压缩 processor 的装配应成功：{:?}", built.err());
+    assert!(
+        built.is_ok(),
+        "带压缩 processor 的装配应成功：{:?}",
+        built.err()
+    );
 }

@@ -22,11 +22,11 @@ pub use hooks::PlatformHooks;
 pub use identity::identity_of;
 pub use normalize::normalize_function_pairs;
 pub use precompact::precompact_if_needed;
-pub use soft_finish::{SoftFinishAgent, SOFT_FINISH_INSTRUCTION};
-pub use window::{
-    new_window_slot, read_window_slot, usage_seed_value, write_window_slot, SharedWindowSlot,
-    WindowSeed, USAGE_SEED_KEY,
-};
 pub use runtime::{AgentService, PreparedRun, RunAdmit, SessionRuntime, SessionTable};
 pub use service::EventSink;
+pub use soft_finish::{SOFT_FINISH_INSTRUCTION, SoftFinishAgent};
 pub use translate::{Outbound, plan, row_lifecycle, sse_of_error};
+pub use window::{
+    SharedWindowSlot, USAGE_SEED_KEY, WindowSeed, new_window_slot, read_window_slot,
+    usage_seed_value, write_window_slot,
+};

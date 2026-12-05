@@ -1,0 +1,582 @@
+//! cluster profile 装配（设计 §5.1 启动顺序的集群分支 + §5.2 优雅关停逆序）。
+//! 启动顺序：config 校验(§5.5 交叉校验) → 节点身份解析 → db(迁移) → kv-redis(探测) →
+//! Discovery → RaftNode → SessionRouter/ClusterRouter → NodeSync 循环 →
+//! LeaderElectionDrive(注册归档任务) → http 监听(raft_routes + 内部集群端点 + 路由
+//! 中间件) → ready。
+//! 关停逆序：http 停新连接 → 释放租约 → Raft shutdown → gossip leave → kv 探针停。
+//! 其中 Raft shutdown/gossip leave 在 http 排空完成（graceful 结束或 DRAIN_TIMEOUT
+//! 强退）之后执行——排空窗口内 leader 仍在服务 raft RPC，选举扰动不与排空交叠。
+//! 节点身份（头部身份映射）：Raft 号 = ADK_NODE_ID（u64，运维分配）；
+//! 节点 UUID = ADK_NODE_UUID 优先，缺省时首启生成 UUIDv7 持久于数据目录 node-uuid
+//! 文件并复用（协调库行/租约 owner 的键）。
+//!
+//! 【部署约束文档化（ledger Task 11 硬要求③——NTP）】
+//! lease 互斥（[`lease::LeaseStore`]）与 assignment 行新鲜度的判定基准是
+//! `expires_at vs 查询方 Utc::now()` 的跨节点时钟比较：节点间时钟偏差必须远小于
+//! 租约 TTL（assignment 行 TTL 30s）——偏差逼近 TTL 时，持约节点的"未过期"与新
+//! 节点的"已过期"判定不一致，互斥窗口失真（过早接管 = 双主风险窗口）。
+//! **部署要求：全部集群节点运行 NTP/ chrony 同步，偏差控制在数秒以内**（V1 无
+//! 混合逻辑时钟，时钟同步是互斥正确性的部署前提）。
+//!
+//! 【TTL 两级语义声明（硬要求①）】同一会话键 `session:{session_id}` 上有两级租约：
+//! - assignment 行 TTL 30s（SessionRouter.ttl）：sticky 路由新鲜度/心跳窗口，接管
+//!   检测窗口 = TTL + 心跳间隔；
+//! - run guard TTL 600s（agent::service::LEASE_TTL）：单 run 互斥上限，run 进行中
+//!   未释放时 takeover 门①（lease acquire 仲裁）拒绝未过期 guard——**run 进行中
+//!   宕机的接管延迟上限实为 600s**（assignment 30s 只覆盖空闲会话场景）。两级 TTL
+//!   同 key 不同 owner 域（见下），互不覆盖语义、由 takeover 门①统一仲裁。
+//!
+//! 【事件流交错已知限制声明（硬要求④）】分区假死复活场景：节点 A 分区期间被 B
+//! 接管（run guard 过期抢占 + run_interrupted 补写），A 复活后其存量 run 若仍在
+//! 写事件——V1 依赖执行路径的 generation/fencing 校验拒绝旧持有者写入；未被校验
+//! 挡住的存量写窗口内，A/B 的事件在 transcript 交错（序号各自单调，不丢不重，
+//! 但阅读时序非全局单调）。这是 gossip 容忍过期视图 + lease 最终仲裁的组合代价，
+//! V1 接受并声明；二期可经事件 meta 节点标识区分来源。
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use util::{AppError, AppResult};
+use uuid::Uuid;
+
+use crate::ServerHandle;
+
+/// 集群装配主入口（serve 的 cluster 分支实现；签名与 serve 对齐——共用 ServerHandle 契约）。
+pub async fn serve_cluster(
+    cfg: config::AppConfig,
+    shutdown: CancellationToken,
+) -> AppResult<ServerHandle> {
+    // 0) config 校验（spec 装配顺序第 0 步，与 serve_solo 同源；§5.5 profile × 段
+    //    交叉校验——cluster 必须 mysql/postgres + s3 + redis。缺此步 cluster 节点可用
+    //    sqlite backend 静默启动，运行期才在共享协调面上暴露不一致，故必须在入口拒绝）
+    cfg.validate()?;
+    // 1) 节点身份：Raft 号（ADK_NODE_ID）+ 节点 UUID（ADK_NODE_UUID 或数据目录持久文件）
+    let node_id: u64 = std::env::var("ADK_NODE_ID")
+        .map_err(|_| {
+            AppError::Invalid("cluster profile 必须设置 ADK_NODE_ID（集群节点号）".into())
+        })?
+        .parse()
+        .map_err(|_| AppError::Invalid("ADK_NODE_ID 必须是数字节点号".into()))?;
+    let self_node_uuid = resolve_node_uuid()?;
+    let self_addr = advertise_addr(&cfg)?;
+
+    // 1) 数据库（业务事实源；fail-closed 边界）+ 迁移（幂等建全表——与 solo 分支
+    //    同源；集群首节点装配即完成 schema 就绪）。Database 无 ping 方法——
+    //    connect 成功即完成建池与可达性验证。集群共享 DB 以 PG 先行（D9）。
+    let db_cfg = cfg
+        .database
+        .clone()
+        .ok_or_else(|| AppError::Invalid("cluster 必须配置 [database]".into()))?;
+    let db = Arc::new(db_core::Database::connect(&db_cfg).await?);
+    db_migration::migrate(db.as_ref()).await?;
+
+    // 2) kv-redis + 能力探测 + 健康探针（fail-open 降级矩阵）
+    let kv_cfg = cfg
+        .kv
+        .clone()
+        .ok_or_else(|| AppError::Invalid("cluster 必须配置 [kv]".into()))?;
+    let kv = Arc::new(kv_redis::KvRedis::connect(&kv_cfg.addrs).await?);
+    tracing::info!(descriptor = ?kv.descriptor(), "kv 后端能力探测完成");
+    // 存活探测走 Cache trait 语义（kv_core 定稿无 ping，不新增 trait 方法）：
+    // 一次 set_with_ttl("__healthcheck__")+get 往返即视为存活（probe_kv 见文末辅助函数区）。
+    let cache_for_probe: Arc<dyn kv_core::Cache<String, Vec<u8>>> = Arc::new(kv.cache());
+    let probe = kv_redis::KvHealthProbe::spawn(
+        Arc::new(move || {
+            let cache = Arc::clone(&cache_for_probe);
+            Box::pin(async move { probe_kv(cache.as_ref()).await })
+                as futures::future::BoxFuture<'static, bool>
+        }),
+        Duration::from_secs(5),
+    );
+
+    // 3) 发现层（gossip；seeds 来自 [cluster] 段；节点 UUID 随 gossip 上报）
+    let cluster_cfg = cfg.cluster.clone().unwrap_or_default();
+    let discovery = Arc::new(
+        cluster::Discovery::new(&cluster_cfg, &self_addr, &self_node_uuid.to_string()).await?,
+    );
+
+    // 4) 权威层（Raft；节点本地独立 SQLite 文件）
+    let data_dir = data_dir();
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
+    let raft = Arc::new(consensus::RaftNode::open(node_id, &data_dir.join("raft.db")).await?);
+
+    // 5) 会话路由 + 集群路由判定（对象存储先行构造：TranscriptStore 与 audit 归档共用）
+    //    会话互斥唯一出口：lease_store 由 SessionRouter（assign/takeover 仲裁）与
+    //    run 侧装饰器（NodeScopedSessionLease）共用同一实例（同 key 同互斥出口）
+    let storage_cfg = cfg
+        .storage
+        .clone()
+        .ok_or_else(|| AppError::Invalid("cluster 必须配置 [storage]".into()))?;
+    let storage = storage::ObjectStorage::new(&storage_cfg)?;
+    let transcript = Arc::new(transcript::TranscriptStore::new(
+        db.as_ref().clone(),
+        storage.clone(),
+    ));
+    let lease_store = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let session_router = Arc::new(cluster::SessionRouter::new(
+        Arc::clone(&db),
+        Arc::clone(&discovery) as Arc<dyn cluster::MembershipView>,
+        Arc::clone(&lease_store),
+        transcript,
+        self_addr.clone(),
+        self_node_uuid,
+    ));
+    let cluster_router = Arc::new(http_api::routing::ClusterRouter {
+        router: Arc::clone(&session_router),
+        self_node: self_addr.clone(),
+        self_node_uuid,
+        probe: Arc::clone(&probe),
+    });
+
+    // 6) 关停信号与后台任务（CancellationToken → watch 桥接：NodeSync/LeaderElectionDrive 以 watch 为形参）
+    let (stop_tx, shutdown_rx) = watch::channel(false);
+    {
+        let shutdown_bridge = shutdown.clone();
+        tokio::spawn(async move {
+            shutdown_bridge.cancelled().await;
+            stop_tx.send(true).ok();
+        });
+    }
+    let stop_nodesync = shutdown_rx.clone();
+    let stop_drive = shutdown_rx.clone();
+    tokio::spawn(
+        cluster::NodeSync::new(Arc::clone(&discovery), Arc::clone(&db)).spawn_loop(stop_nodesync),
+    );
+
+    // 7) Leader 周期任务注册（V1：audit TTL 归档——audit::AuditRecorderImpl::
+    //    archive_session_events 闭包包装；它本身就是会话级 TTL 归档（过期已归档会话的事件
+    //    导出 NDJSON 至对象存储后删除），不再单列第二个会话归档任务。二期 scheduler 驱动
+    //    循环（adk-core::ScheduleStore，D9）届时挂同一 Leader 位）
+    #[cfg(feature = "audit")]
+    tokio::spawn({
+        let mut drive = consensus::LeaderElectionDrive::new(
+            Arc::clone(&raft) as Arc<dyn consensus::LeadershipSource>
+        );
+        let recorder = Arc::new(audit::AuditRecorderImpl::with_storage(
+            db.as_ref().clone(),
+            storage.clone(),
+        ));
+        drive.register(consensus::JobSpec {
+            name: "audit-ttl-archive",
+            period: Duration::from_secs(3600),
+            job: Arc::new(move || {
+                let recorder = Arc::clone(&recorder);
+                Box::pin(async move {
+                    let now = chrono::Utc::now().to_rfc3339();
+                    recorder.archive_session_events(now, 365).await.map(|_| ())
+                }) as futures::future::BoxFuture<'static, AppResult<()>>
+            }),
+        });
+        drive.run(stop_drive)
+    });
+
+    // 8) 域服务装配段（两分支共用——与 serve_solo 同源不增删）：run 租约 owner 口径
+    //    统一为节点 UUID（硬要求②，NodeScopedSessionLease 装饰器；lease_store 与
+    //    SessionRouter 共用同一实例，见第 5 步）；kv 段差异：cache/pubsub 经 KvRedis
+    //    派生（cache 值域适配 Vec<u8> → String，见文件尾部 shim）
+    let leases: Arc<dyn agent::SessionLease> = Arc::new(NodeScopedSessionLease {
+        store: lease_store,
+        node_uuid: self_node_uuid,
+    });
+    let ds = crate::build_domain_services(
+        Arc::clone(&db),
+        Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
+        Arc::new(kv.pubsub()),
+        storage.clone(),
+        leases,
+    )
+    .await?;
+    // 9) http 装配：build_router_with_cluster（公共域 state + 路由判定中间件置于
+    //    audit_mw 内层，硬要求⑤）+ raft 内部端点 + 集群管理端点
+    let state = crate::assemble_http_state(
+        &cfg,
+        Arc::clone(&db),
+        Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
+        &ds,
+    );
+    let mut app = http_api::build_router_with_cluster(state.clone(), cluster_router);
+    app = app
+        .merge(consensus::raft_routes(raft.raft().clone()))
+        .merge(internal_cluster_routes(
+            Arc::clone(&raft),
+            Arc::clone(&discovery),
+        ));
+
+    let listener = tokio::net::TcpListener::bind(&cfg.server.listen)
+        .await
+        .map_err(|e| AppError::Internal(format!("http 监听失败 {}：{e}", cfg.server.listen)))?;
+    let addr: SocketAddr = listener
+        .local_addr()
+        .map_err(|e| AppError::Internal(format!("获取监听地址失败：{e}")))?;
+    tracing::info!(%addr, node_id, "集群节点就绪（cluster profile）");
+
+    // §5.2 优雅关停：graceful 挂 shutdown.cancelled()（同 solo 定稿：取消前置于排空
+    // 窗口 + 排空超时兜底），任务句柄入 tasks() 注册表（join(addr) 语义不变）。
+    // 集群逆序尾步（http 排空后）：Raft shutdown → gossip leave——实现在下方
+    // serve_task 结束（graceful 排空完成或 DRAIN_TIMEOUT 强退）之后，与本文件头部
+    // §5.2 声明一致：排空窗口内 leader 仍在服务 raft RPC，选举扰动窗口不与 http
+    // 排空交叠；DRAIN_TIMEOUT 兜底保证 SSE 长连接悬挂时尾步仍可达（kv 探针循环
+    // 随进程终止——KvHealthProbe 无 stop 手柄，进程级单 serve 语义下无害）。
+    let run_shutdown = shutdown.clone();
+    let raft_for_stop = Arc::clone(&raft);
+    let discovery_for_stop = Arc::clone(&discovery);
+    let task = tokio::spawn(async move {
+        let state_for_cancel = state.clone();
+        let serve_task =
+            axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async move {
+                run_shutdown.cancelled().await;
+                cancel_cluster_active_sessions(&state_for_cancel).await;
+            });
+        let result = match tokio::time::timeout(crate::DRAIN_TIMEOUT, serve_task).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = crate::DRAIN_TIMEOUT.as_secs(),
+                    "优雅排空超时，存留连接强制终止"
+                );
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            tracing::error!(error = %e, "服务循环异常退出");
+        }
+        // §5.2 集群专属逆序步（第 4/5 步，http 排空完成后才执行）：Raft shutdown →
+        // gossip leave。回归覆盖：cluster_setup_test::cluster_stack_reaches_ready
+        // （ADK_TEST_CLUSTER=1）的 join 超时断言——尾步悬挂即关停超时失败。
+        if let Err(e) = raft_for_stop.shutdown().await {
+            tracing::warn!(error = %e, "raft 关停失败（继续退网）");
+        }
+        discovery_for_stop.leave().await;
+    });
+    if let Ok(mut m) = crate::tasks().lock() {
+        m.insert(addr, task);
+    }
+
+    Ok(ServerHandle { addr, shutdown })
+}
+
+/// §5.2 第 1 步排空截止窗口（与 serve_solo 同款语义）：集群分支的活跃会话取消。
+/// cancel_active_sessions 为 crate 内共享实现，此处转发保持单一实现（防漂移）。
+async fn cancel_cluster_active_sessions(state: &http_api::AppState) {
+    let runs = &state.runs;
+    let _ = crate::cancel_active_sessions(runs, |sid: uuid::Uuid| {
+        let agent = state.agent.clone();
+        Box::pin(async move {
+            if let Some(agent) = agent {
+                let _ = agent
+                    .cancel(uuid::Uuid::nil(), uuid::Uuid::nil(), sid)
+                    .await;
+            }
+        })
+    })
+    .await;
+}
+
+/// 内部集群管理端点（admin-cli 消费；网络边界由部署层 ACL 保证仅集群网段可达——
+/// 硬要求⑨绑定面决定：raft RPC 与管理端点合并业务端口（单端口部署形态），无鉴权
+/// RPC 的暴露面收敛依赖部署层 ACL（生产必须限制 /internal/ 仅集群网段可达）。
+/// membership 请求体为成员表清单（KB 级），axum 默认 2MB body limit 足够，不放宽；
+/// raft 快照路由的放宽见 consensus::raft_routes）。
+pub fn internal_cluster_routes(
+    raft: Arc<consensus::RaftNode>,
+    discovery: Arc<cluster::Discovery>,
+) -> axum::Router {
+    use axum::extract::State;
+    use axum::routing::{get, post};
+
+    #[derive(serde::Deserialize)]
+    struct MembershipRequest {
+        nodes: Vec<consensus::NodeRecord>,
+    }
+
+    async fn status(
+        State((raft, discovery)): State<(Arc<consensus::RaftNode>, Arc<cluster::Discovery>)>,
+    ) -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "node_id": raft.node_id(),
+            "leader": raft.leader(),
+            "is_leader": raft.is_leader(),
+            "meta": raft.read_meta().await.unwrap_or_default(),
+            "members": discovery.members().await,
+        }))
+    }
+
+    async fn membership(
+        State((raft, _)): State<(Arc<consensus::RaftNode>, Arc<cluster::Discovery>)>,
+        axum::Json(req): axum::Json<MembershipRequest>,
+    ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+        raft.change_membership(req.nodes)
+            .await
+            .map(|_| axum::Json(serde_json::json!({ "ok": true })))
+            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    }
+
+    axum::Router::new()
+        .route("/internal/cluster/status", get(status))
+        .route("/internal/cluster/membership", post(membership))
+        .with_state((raft, discovery))
+}
+
+fn advertise_addr(cfg: &config::AppConfig) -> AppResult<String> {
+    if let Ok(addr) = std::env::var("ADK_ADVERTISE_ADDR") {
+        return Ok(addr);
+    }
+    // 兜底：监听地址去掉 0.0.0.0 通配（部署文档要求生产显式配置 ADK_ADVERTISE_ADDR）
+    let listen = cfg.server.listen.clone();
+    let host = listen
+        .rsplit_once(':')
+        .map(|(h, _)| h.to_string())
+        .unwrap_or_else(|| listen.clone());
+    let port = listen
+        .rsplit_once(':')
+        .map(|(_, p)| p.to_string())
+        .unwrap_or_else(|| "8080".into());
+    Ok(format!("http://{host}:{port}"))
+}
+
+/// 节点 UUID 解析（头部身份映射）：ADK_NODE_UUID 环境变量优先；缺省时读数据目录
+/// node-uuid 文件，不存在则生成 UUIDv7 写入并复用（首启生成、重启稳定，运维零负担）。
+/// 裁决依据（2026-12-06 主控拍板）：此方案避免动已合并迁移的列类型（nodes/
+/// session_assignments.node_id 恒为 Uuid）；持久文件节点身份与 gossip addr、Raft u64 号
+/// 三标识各自解耦——重启换 addr 不换身份，Raft 重编号不影响协调库行。
+fn resolve_node_uuid() -> AppResult<Uuid> {
+    if let Ok(v) = std::env::var("ADK_NODE_UUID") {
+        return Uuid::parse_str(&v)
+            .map_err(|e| AppError::Invalid(format!("ADK_NODE_UUID 非法 UUID：{e}")));
+    }
+    let path = data_dir().join("node-uuid");
+    if let Ok(existing) = std::fs::read_to_string(&path)
+        && let Ok(u) = Uuid::parse_str(existing.trim())
+    {
+        return Ok(u);
+    }
+    let u = Uuid::now_v7();
+    std::fs::create_dir_all(data_dir())
+        .map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
+    std::fs::write(&path, u.to_string())
+        .map_err(|e| AppError::Internal(format!("node-uuid 写入失败：{e}")))?;
+    Ok(u)
+}
+
+fn data_dir() -> PathBuf {
+    std::env::var("ADK_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./data"))
+        .join(format!("node-{}", node_id_or_zero()))
+}
+
+fn node_id_or_zero() -> u64 {
+    std::env::var("ADK_NODE_ID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// kv 存活探测（Cache trait 语义——kv_core 定稿无 ping，不新增 trait 方法）：
+/// 一次 set_with_ttl("__healthcheck__") + get 往返即视为存活；探测键 1s TTL 自动过期，不污染键空间。
+async fn probe_kv(cache: &dyn kv_core::Cache<String, Vec<u8>>) -> bool {
+    let key = "__healthcheck__".to_string();
+    cache
+        .set_with_ttl(key.clone(), b"1".to_vec(), Duration::from_secs(1))
+        .await
+        .is_ok()
+        && matches!(cache.get(&key).await, Ok(Some(_)))
+}
+
+// ---------------------------------------------------------------------------
+// 集群 run 租约装饰器与 kv 值域适配（装配层 shim；契约差异见各自注释）
+// ---------------------------------------------------------------------------
+
+/// 集群 run 租约装饰器（ledger Task 11 硬要求②——owner 口径统一）：
+/// run 侧会话互斥租约的 owner 从发起用户 UUID 统一为**节点 UUID**——与
+/// SessionRouter::assign/takeover 的 acquire owner 同域（头部身份映射：lease owner
+/// 与 assignment 节点键统一写节点 UUID）。统一后的互斥语义：
+/// - 跨节点互斥不变：异节点 acquire（owner 不同）互为冲突（None → 4002）；
+/// - takeover 遗留 guard 释放通道（"30s 内新 run 4002"问题的消除面）：接管方在
+///   takeover 尾部软释放 guard（见 cluster::SessionRouter::takeover——互斥仲裁
+///   完成即让渡，行 CAS 与补写已落定），本节点新 run acquire 立即可抢占过期行，
+///   不再被 takeover 遗留 guard（30s TTL）顶成 4002；
+/// - 进程重启遗留 guard（run 崩溃未释放）仍由 600s TTL 过期自愈（不判 owner——
+///   同 owner 重入不计数是 LeaseStore 互斥语义，本装饰器不改）。
+struct NodeScopedSessionLease {
+    store: Arc<lease::LeaseStore>,
+    node_uuid: Uuid,
+}
+
+#[async_trait::async_trait]
+impl agent::SessionLease for NodeScopedSessionLease {
+    async fn acquire(
+        &self,
+        session_id: Uuid,
+        _owner: Uuid,
+        ttl: Duration,
+    ) -> AppResult<Option<lease::LeaseGuard>> {
+        // owner 参数（发起用户）被节点身份覆盖——集群互斥的持有者主体是节点
+        self.store
+            .acquire(
+                &agent::StoreSessionLease::key(session_id),
+                &self.node_uuid.to_string(),
+                ttl,
+            )
+            .await
+    }
+
+    async fn release(&self, guard: lease::LeaseGuard) -> AppResult<()> {
+        self.store.release(&guard).await
+    }
+
+    async fn is_held(&self, session_id: Uuid) -> bool {
+        self.store
+            .is_held(&agent::StoreSessionLease::key(session_id))
+            .await
+    }
+}
+
+/// RedisCache（kv-redis 定稿值域 Cache<String, Vec<u8>>）→ http-api Inner.cache
+/// 值域 Cache<String, String> 的装配层适配 shim（契约差异登记：brief 假设 KvRedis
+/// 派生 cache 可直接填 Inner.cache——实际两处值域泛型不同，此处薄转发对齐）。
+struct RedisCacheStringAdapter {
+    inner: kv_redis::RedisCache,
+}
+
+#[async_trait::async_trait]
+impl kv_core::Cache<String, String> for RedisCacheStringAdapter {
+    async fn get(&self, key: &String) -> AppResult<Option<String>> {
+        Ok(self
+            .inner
+            .get(key)
+            .await?
+            // from_utf8_lossy 在本适配面往返无损：值只经本 shim 的 set_with_ttl 写入
+            //（String → into_bytes，UTF-8 恒真），读回 bytes 必为合法 UTF-8，lossy 零
+            // 替换；替换分支仅是防御 Redis 侧外部写入/数据损坏的兜底（坏字节以
+            // U+FFFD 呈现而非 panic），不影响域内值语义。
+            .map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
+    async fn set_with_ttl(&self, key: String, value: String, ttl: Duration) -> AppResult<()> {
+        self.inner.set_with_ttl(key, value.into_bytes(), ttl).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试：owner 口径统一（硬要求②）与透传语义（SQLite 夹具；feature cluster 门控）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::NodeScopedSessionLease;
+    use agent::SessionLease;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    async fn lease_store() -> Arc<lease::LeaseStore> {
+        let db = db_core::Database::test_sqlite()
+            .await
+            .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
+        db_migration::migrate(&db)
+            .await
+            .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+        Arc::new(lease::LeaseStore::new(db))
+    }
+
+    /// owner 口径统一：acquire 的发起用户参数被节点 UUID 覆盖——leases 表行 owner
+    /// 必须是节点 UUID 字符串（与 SessionRouter::assign/takeover 同域）。
+    #[tokio::test]
+    async fn acquire_owners_lease_by_node_uuid() {
+        let store = lease_store().await;
+        let node_uuid = Uuid::now_v7();
+        let lease = NodeScopedSessionLease {
+            store: Arc::clone(&store),
+            node_uuid,
+        };
+        let session = Uuid::now_v7();
+        let user = Uuid::now_v7(); // 发起用户（被覆盖的 owner 实参）
+        let guard = lease
+            .acquire(session, user, Duration::from_secs(30))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("空闲会话 acquire 必须成功"));
+        assert_eq!(
+            guard.owner,
+            node_uuid.to_string(),
+            "guard owner 必须是节点 UUID（硬要求② owner 口径统一——行写入值即 guard.owner）"
+        );
+    }
+
+    /// 透传语义：异 owner（节点 UUID 不同）acquire 同会话互为冲突（None → 上层 4002）；
+    /// release 软释放后另一节点立即可抢占（takeover 遗留 guard 释放通道的消费面）。
+    #[tokio::test]
+    async fn cross_node_acquire_conflicts_then_release_opens_takeover() {
+        let store = lease_store().await;
+        let node_a = Uuid::now_v7();
+        let node_b = Uuid::now_v7();
+        let a = NodeScopedSessionLease {
+            store: Arc::clone(&store),
+            node_uuid: node_a,
+        };
+        let b = NodeScopedSessionLease {
+            store: Arc::clone(&store),
+            node_uuid: node_b,
+        };
+        let session = Uuid::now_v7();
+        let g1 = a
+            .acquire(session, Uuid::now_v7(), Duration::from_secs(30))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("A 节点空闲会话 acquire 成功"));
+        let g1_generation = g1.generation;
+        let blocked = b
+            .acquire(session, Uuid::now_v7(), Duration::from_secs(30))
+            .await
+            .ok()
+            .flatten();
+        assert!(
+            blocked.is_none(),
+            "B 节点 acquire 他人持有（未过期）guard 必须得 None（跨节点互斥保持）"
+        );
+        // 释放通道：A 释放（软释放 expires_at=now）→ B 立即可抢（generation 单调 +1）
+        a.release(g1).await.ok();
+        let g2 = b
+            .acquire(session, Uuid::now_v7(), Duration::from_secs(30))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("释放后 B 节点 acquire 必须立即可抢占（释放通道语义）"));
+        assert_eq!(
+            g2.owner,
+            node_b.to_string(),
+            "抢占后 guard owner 是新持有节点 B"
+        );
+        assert!(
+            g2.generation > g1_generation,
+            "fencing generation 单调不回退"
+        );
+    }
+
+    /// is_held 透传（会话键前缀一致——与 agent::StoreSessionLease 同 key 形态）。
+    #[tokio::test]
+    async fn is_held_reads_same_key_shape() {
+        let store = lease_store().await;
+        let lease = NodeScopedSessionLease {
+            store: Arc::clone(&store),
+            node_uuid: Uuid::now_v7(),
+        };
+        let session = Uuid::now_v7();
+        assert!(!lease.is_held(session).await, "空闲会话 is_held = false");
+        let g = lease
+            .acquire(session, Uuid::now_v7(), Duration::from_secs(30))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("acquire 失败"));
+        assert!(lease.is_held(session).await, "持有后 is_held = true");
+        lease.release(g).await.ok();
+    }
+}

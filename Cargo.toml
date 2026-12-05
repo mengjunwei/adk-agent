@@ -106,6 +106,22 @@ inventory = "0.3"
 # 外部依赖（桌面壳新增，计划 5；tauri 3 已发 alpha 预发布，锁 2.x stable）
 tauri = "2"
 tauri-build = "2"
+# —— 第 6 份计划（集群层）——
+# 内部 crate：kv-redis/cluster/consensus 为本计划新增 path 项（目录随后续任务落盘；
+# path 未引用前不解析，同计划 4 先声明后落盘的纪律）；admin-cli 复用计划 4 既有 path
+kv-redis = { path = "crates/kv-redis" }
+cluster = { path = "crates/cluster" }
+consensus = { path = "crates/consensus" }
+admin-cli-core = { path = "bins/admin-cli" }
+# 外部依赖（集群层新增）：版本号已按 crates.io 实查（2026-12-06）：
+# redis 1.8.3（2.0 尚为 rc 预发布，锁 1.8 stable）/ chitchat 0.14.0 /
+# openraft 0.10.2 / rusqlite 0.43.0；brief 原写 0.32/0.11.0/0.9.24/0.37 均已过时
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager"] }
+chitchat = "0.14"
+openraft = { version = "0.10", features = ["serde"] } # serde feature：RPC 类型 JSON 序列化必需
+rusqlite = { version = "0.43", features = ["bundled"] } # bundled：免系统 SQLite 依赖
+# sea-orm 沿用既有声明（不含 sqlx driver features）——集群共享 DB 以 PG 先行（D9），
+# 经 db-core 的 postgres feature 开启，不在根声明追加 sqlx-postgres。
 
 [workspace.lints.rust]
 unsafe_code = "warn"

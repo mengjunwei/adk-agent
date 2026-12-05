@@ -10,11 +10,8 @@ use adk_core::{
     LlmResponseStream,
 };
 use adk_session::SessionService as _;
-use agent::{
-    AgentDeps, AgentService, EventSink, RunInput, SoftFinishAgent, StoreSessionLease,
-};
+use agent::{AgentDeps, AgentService, RunInput, SoftFinishAgent, StoreSessionLease};
 use llm::test_support::{self, MockLlm};
-use llm::{DbModelSource, ModelResolver};
 use sea_orm::ActiveModelTrait;
 use sea_orm::ActiveValue::Set;
 use wire::SseEvent;
@@ -38,10 +35,7 @@ struct SharedSink(std::sync::Mutex<Vec<SseEvent>>);
 #[async_trait::async_trait]
 impl agent::EventSink for SharedSink {
     async fn send(&mut self, sse: SseEvent) -> util::AppResult<()> {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(sse);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(sse);
         Ok(())
     }
 }
@@ -100,7 +94,12 @@ async fn setup() -> AgentDeps {
     }
 }
 
-async fn seed_and_session(deps: &AgentDeps, tenant: uuid::Uuid, owner: uuid::Uuid, session: uuid::Uuid) {
+async fn seed_and_session(
+    deps: &AgentDeps,
+    tenant: uuid::Uuid,
+    owner: uuid::Uuid,
+    session: uuid::Uuid,
+) {
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         name: Set("测试租户".into()),
@@ -187,8 +186,6 @@ fn run_input(run_id: &str) -> RunInput {
     }
 }
 
-use adk_session::CreateRequest;
-
 // ---- 单元：两类软终局错误判定 ----
 
 #[test]
@@ -252,11 +249,22 @@ async fn wrapper_identity_matches_inner() {
         .await
         .unwrap_or_else(|e| panic!("build_agent 失败：{e}"));
     let inner_desc = inner.description().to_string();
-    let wrapper = SoftFinishAgent::wrap(Arc::new(inner), llm)
-        .unwrap_or_else(|e| panic!("wrap 失败：{e}"));
-    assert_eq!(wrapper.name(), "root", "与 inner 同名（starts_run/author 一致性）");
-    assert_eq!(wrapper.description(), inner_desc, "description 与 inner 一致");
-    assert!(wrapper.sub_agents().is_empty(), "官方 Wrapper 模式：sub_agents 为空");
+    let wrapper =
+        SoftFinishAgent::wrap(Arc::new(inner), llm).unwrap_or_else(|e| panic!("wrap 失败：{e}"));
+    assert_eq!(
+        wrapper.name(),
+        "root",
+        "与 inner 同名（starts_run/author 一致性）"
+    );
+    assert_eq!(
+        wrapper.description(),
+        inner_desc,
+        "description 与 inner 一致"
+    );
+    assert!(
+        wrapper.sub_agents().is_empty(),
+        "官方 Wrapper 模式：sub_agents 为空"
+    );
 }
 
 // ---- 端到端：空轮触发收尾 ----
@@ -271,16 +279,17 @@ async fn empty_response_triggers_soft_finish() {
     seed_and_session(&deps, tenant, owner, session).await;
     // 空轮帧：content=None + turn_complete=true → LlmAgent 判 empty_response Err；
     // 第二次调用（finisher）返回收尾文本。
-    let empty_frame = {
-        let mut r = LlmResponse::default();
-        r.turn_complete = true;
-        r
+    let empty_frame = LlmResponse {
+        turn_complete: true,
+        ..Default::default()
     };
     let mock = Arc::new(MockLlm::new(
         "mock-sf",
         vec![
             vec![empty_frame],
-            vec![llm_final_text("已处理到一半：任务目标已确认，建议稍后重试。")],
+            vec![llm_final_text(
+                "已处理到一半：任务目标已确认，建议稍后重试。",
+            )],
         ],
     ));
     test_support::install_default(mock.clone());
@@ -330,8 +339,10 @@ impl Llm for TwoPhaseLlm {
         let mut first = self.first_done.lock().unwrap_or_else(|p| p.into_inner());
         if !*first {
             *first = true;
-            let mut r = LlmResponse::default();
-            r.turn_complete = true;
+            let r = LlmResponse {
+                turn_complete: true,
+                ..Default::default()
+            };
             return Ok(Box::pin(futures::stream::iter(vec![Ok(r)])));
         }
         Err(AdkError::new(
@@ -357,7 +368,9 @@ async fn finisher_failure_falls_back_to_original_error() {
     }));
     let svc = AgentService::new(deps);
     let mut sink = SharedSink::default();
-    let res = svc.run(tenant, owner, session, run_input("run-sf2"), &mut sink).await;
+    let res = svc
+        .run(tenant, owner, session, run_input("run-sf2"), &mut sink)
+        .await;
     test_support::reset_default();
     let err = match res {
         Err(e) => e,

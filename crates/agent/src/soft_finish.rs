@@ -12,7 +12,6 @@ use std::sync::Arc;
 use adk_agent::LlmAgentBuilder;
 use adk_core::{AdkError, Agent, Content, EventStream, InvocationContext, Llm};
 use async_stream::stream;
-use async_trait::async_trait;
 use futures::StreamExt;
 
 /// 收尾指令（finisher 无工具，模型只能以文本交代进展与结论）。
@@ -121,10 +120,7 @@ impl Agent for SoftFinishAgent {
                     Ok(_) => false,
                 };
                 if soft {
-                    soft_error = match item {
-                        Err(e) => Some(e),
-                        Ok(_) => None,
-                    };
+                    soft_error = item.err();
                     break; // 吞下软终局错误，改由 finisher 收尾
                 }
                 yield item;
@@ -151,10 +147,9 @@ impl Agent for SoftFinishAgent {
                                 }
                             }
                         }
-                        if !forwarded {
-                            if let Some(e) = original.take() {
-                                yield Err(e);
-                            }
+                        // 收尾轮零转发（空流）时回退原始软终局错误
+                        if !forwarded && let Some(e) = original.take() {
+                            yield Err(e);
                         }
                     }
                     Err(fe) => {

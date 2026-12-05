@@ -98,8 +98,9 @@ async fn on_model_error_answers_turn_gracefully() {
     let resp = hooks
         .on_model_error(Arc::new(FakeCtx::new()), request, &sample_error())
         .await
-        .expect("hook 本身不应失败");
-    let resp = resp.expect("模型失败必须给出体面终答，而非硬 Err 丢弃整轮上下文");
+        .unwrap_or_else(|e| panic!("hook 本身不应失败: {e}"));
+    let resp =
+        resp.unwrap_or_else(|| panic!("模型失败必须给出体面终答，而非硬 Err 丢弃整轮上下文"));
     assert!(resp.turn_complete, "兜底答复必须是终态");
     assert!(!resp.partial, "兜底答复不是流式 partial 帧");
     assert!(
@@ -108,7 +109,7 @@ async fn on_model_error_answers_turn_gracefully() {
     );
     let text = resp
         .content
-        .expect("兜底答复必须携带文本")
+        .unwrap_or_else(|| panic!("兜底答复必须携带文本"))
         .parts
         .iter()
         .find_map(|p| match p {
@@ -131,7 +132,8 @@ async fn on_tool_error_backfills_error_payload() {
             "命令超时".to_string(),
         )
         .await
-        .expect("hook 本身不应失败");
-    let out = out.expect("工具失败必须回填 error JSON 让模型自纠，而非上抛终止 run");
+        .unwrap_or_else(|e| panic!("hook 本身不应失败: {e}"));
+    let out =
+        out.unwrap_or_else(|| panic!("工具失败必须回填 error JSON 让模型自纠，而非上抛终止 run"));
     assert_eq!(out["error"], "命令超时", "错误消息原样回填：{out}");
 }

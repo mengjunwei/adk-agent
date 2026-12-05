@@ -499,7 +499,8 @@ impl AgentService {
         // 种子写入（尽力而为）：完成/挂起/中断/失败路径只要流内出现过 usage 就写——
         // 真实消耗已发生，下个 run 的预压缩与窗口工具需要它。启动失败（无 usage）不写。
         if let Some(u) = last_usage {
-            self.write_usage_seed(session_id, &u, window, &input.run_id).await;
+            self.write_usage_seed(session_id, &u, window, &input.run_id)
+                .await;
         }
         if held {
             PumpOutcome::Held

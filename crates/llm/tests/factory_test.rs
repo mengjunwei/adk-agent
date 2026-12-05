@@ -94,7 +94,7 @@ fn anthropic_default_retry_config_guard() {
         "test-key",
         "claude-test",
     ))
-    .expect("构造不应失败");
+    .unwrap_or_else(|e| panic!("构造不应失败: {e}"));
     let rc = client.retry_config();
     assert!(rc.enabled, "模型调用重试必须默认开启（零改动即生效的前提）");
     assert_eq!(rc.max_retries, 3);
@@ -104,10 +104,9 @@ fn anthropic_default_retry_config_guard() {
 #[test]
 fn openai_compatible_default_retry_config_guard() {
     let client = adk_model::OpenAICompatible::new(adk_model::OpenAICompatibleConfig::new(
-        "test-key",
-        "gpt-test",
+        "test-key", "gpt-test",
     ))
-    .expect("构造不应失败");
+    .unwrap_or_else(|e| panic!("构造不应失败: {e}"));
     let rc = client.retry_config();
     assert!(rc.enabled);
     assert_eq!(rc.max_retries, 3);

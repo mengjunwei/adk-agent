@@ -1,0 +1,24 @@
+[package]
+name = "consensus"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+util.workspace = true
+util-id.workspace = true
+openraft.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+async-trait.workspace = true
+futures.workspace = true

@@ -58,7 +58,7 @@ mod tests {
                 model_id: Uuid::now_v7(),
             },
         );
-        let got = read_window_slot(&slot).expect("写入后读到 Some");
+        let got = read_window_slot(&slot).unwrap_or_else(|| panic!("写入后读到 Some"));
         assert_eq!(got.context_window, 128_000);
     }
 

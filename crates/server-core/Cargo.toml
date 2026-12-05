@@ -18,9 +18,9 @@ mcp = ["dep:mcp-admin", "http-api/mcp"]
 attachments = ["dep:artifact", "http-api/attachments"]
 audit = ["dep:audit"]
 oidc = ["authn/oidc", "http-api/oidc"]
-# 集群 kv 装配依赖 kv-redis（计划 2 未产出——kv 装配分支报明确错误，登记 deviations；
-# chitchat/consensus 生命周期模块由第 6 份计划在本 crate 追加）
-cluster = []
+# 集群 kv 装配依赖 kv-redis；cluster 装配（cluster_setup.rs）依赖 cluster/consensus，
+# 并透传 http-api/cluster（routing 中间件与 build_router_with_cluster；Task 11）
+cluster = ["dep:kv-redis", "dep:cluster", "dep:consensus", "http-api/cluster"]
 # approval 依赖为非可选（等待表被 http-api approve/ask-answer 端点恒依赖，设计 §1.3
 # 审批域不可裁出编译面）；feature 仅控能力清单标记
 approval = []
@@ -64,6 +64,9 @@ sandbox = { workspace = true, optional = true }  # SandboxShellExecutor + gate �
 artifact = { workspace = true, optional = true }
 audit = { workspace = true, optional = true }  # Inner.audit 直填（ledger ⑤；crate 名即 audit）
 mcp-admin = { workspace = true, optional = true }
+kv-redis = { workspace = true, optional = true }  # cluster profile kv 后端（CacheWithFallback 数据面）
+cluster = { workspace = true, optional = true }   # Discovery/NodeSync/SessionRouter（cluster 装配）
+consensus = { workspace = true, optional = true } # RaftNode/LeaderElectionDrive/raft_routes（cluster 装配）
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true             # ApprovalRequest.created_at（shell Ask 等待表登记）

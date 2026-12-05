@@ -47,7 +47,7 @@ async fn seed_user(db: &db_core::Database, tenant: Uuid, user: Uuid) {
     db_entities::users::ActiveModel {
         id: Set(user),
         tenant_id: Set(tenant),
-        username: Set(Some(format!("tester-{}", Uuid::now_v7().simple())).into()),
+        username: Set(Some(format!("tester-{}", Uuid::now_v7().simple()))),
         deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("测试用户".into()),
@@ -61,6 +61,7 @@ async fn seed_user(db: &db_core::Database, tenant: Uuid, user: Uuid) {
 }
 
 /// 插入 standing 规则行（fingerprint=None + prefix_digest=sha256(prefix)）。
+#[allow(clippy::too_many_arguments)]
 async fn insert_standing_rule(
     db: &db_core::Database,
     tenant: Uuid,
@@ -99,7 +100,15 @@ fn allow(v: Option<Verdict>) -> bool {
 async fn word_prefix_hit_and_boundary() {
     let (gate, db, _tenant, user, _session) = setup().await;
     insert_standing_rule(
-        &db, _tenant, user, 0, Uuid::nil(), Some("shell"), "cargo test", true, None,
+        &db,
+        _tenant,
+        user,
+        0,
+        Uuid::nil(),
+        Some("shell"),
+        "cargo test",
+        true,
+        None,
     )
     .await;
     // 词级前缀命中：前 2 词相等，尾巴 "--workspace" 是 plain word
@@ -129,7 +138,15 @@ async fn word_prefix_hit_and_boundary() {
 async fn metachar_command_fails_plain_gate() {
     let (gate, db, _tenant, user, _session) = setup().await;
     insert_standing_rule(
-        &db, _tenant, user, 0, Uuid::nil(), Some("shell"), "git status", true, None,
+        &db,
+        _tenant,
+        user,
+        0,
+        Uuid::nil(),
+        Some("shell"),
+        "git status",
+        true,
+        None,
     )
     .await;
     // 含元字符的命令在 plain 词法关即失格（规则不命中 → 走原 Ask），防
@@ -148,7 +165,15 @@ async fn scope_session_isolation() {
     let other_session = Uuid::now_v7();
     // scope=1 精确会话
     insert_standing_rule(
-        &db, _tenant, user, 1, session, Some("shell"), "npm run build", true, None,
+        &db,
+        _tenant,
+        user,
+        1,
+        session,
+        Some("shell"),
+        "npm run build",
+        true,
+        None,
     )
     .await;
     let in_session = gate
@@ -171,7 +196,15 @@ async fn user_scope_rules_apply_across_sessions() {
     let another_session = Uuid::now_v7();
     // scope=0 常驻（哨兵 session 零值）：该 user 全部会话命中
     insert_standing_rule(
-        &db, _tenant, user, 0, Uuid::nil(), Some("shell"), "cargo build", true, None,
+        &db,
+        _tenant,
+        user,
+        0,
+        Uuid::nil(),
+        Some("shell"),
+        "cargo build",
+        true,
+        None,
     )
     .await;
     let a = gate
@@ -242,7 +275,15 @@ async fn user_isolation_and_tool_lock() {
     let other_user = Uuid::now_v7();
     seed_user(&db, _tenant, other_user).await;
     insert_standing_rule(
-        &db, _tenant, user, 0, Uuid::nil(), Some("shell"), "cargo build", true, None,
+        &db,
+        _tenant,
+        user,
+        0,
+        Uuid::nil(),
+        Some("shell"),
+        "cargo build",
+        true,
+        None,
     )
     .await;
     // 其他 user 不命中（规则归属人自用）
@@ -267,7 +308,15 @@ async fn legacy_pipeline_skips_standing_rows() {
     // adjudicate_for 对同命令仍走 Ask（不误放行、无双路径）。
     let (gate, db, _tenant, user, _session) = setup().await;
     insert_standing_rule(
-        &db, _tenant, user, 0, Uuid::nil(), Some("shell"), "cargo test", true, None,
+        &db,
+        _tenant,
+        user,
+        0,
+        Uuid::nil(),
+        Some("shell"),
+        "cargo test",
+        true,
+        None,
     )
     .await;
     let v = gate

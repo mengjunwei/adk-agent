@@ -10,16 +10,11 @@
 //!
 //! 规则移植自 cortex mod.rs:213-301，adk 适配差异：FR 的工具名在
 //! `function_response.name`（part 顶层无 name 字段）。
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use adk_core::types::FunctionResponseData;
 use adk_core::{Content, Part};
 
 /// 孤立 FC 占位 FR 的固定语义载荷。
 const ABORTED_PLACEHOLDER: &str = "[aborted: tool result missing after context compaction]";
-
-/// 进程级 nonce（uuid v7 前 8 位），保证跨请求合成 id 不回环。
-static NONCE: AtomicUsize = AtomicUsize::new(0);
 
 fn nonce_prefix() -> String {
     uuid::Uuid::now_v7().simple().to_string()[..8].to_string()
@@ -74,9 +69,7 @@ pub fn normalize_function_pairs(contents: &mut Vec<Content>) -> usize {
     for c in contents.iter_mut() {
         let before = c.parts.len();
         c.parts.retain(|p| match p {
-            Part::FunctionResponse { id, .. } => {
-                id.as_deref().is_some_and(|i| fc_ids.contains(i))
-            }
+            Part::FunctionResponse { id, .. } => id.as_deref().is_some_and(|i| fc_ids.contains(i)),
             _ => true,
         });
         changed += before - c.parts.len();
@@ -120,7 +113,13 @@ pub fn normalize_function_pairs(contents: &mut Vec<Content>) -> usize {
     }
     // 从后往前插入，保下标稳定；组内 parts 保持原 FC 序。
     for (pos, parts) in inserts.into_iter().rev() {
-        contents.insert(pos, Content { role: "function".into(), parts });
+        contents.insert(
+            pos,
+            Content {
+                role: "function".into(),
+                parts,
+            },
+        );
     }
     changed
 }

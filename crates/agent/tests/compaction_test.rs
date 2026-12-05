@@ -43,7 +43,7 @@ fn default_parts_uses_recommended_profile() {
     // serve 复用档必须与推荐档一致（防止调用侧回退旧参数）。
     let summarizer: Arc<dyn BaseEventsSummarizer> = Arc::new(NoopSummary);
     let (intra, _events, _context) = agent::AgentBuildContext::default_parts(summarizer);
-    let cfg = intra.expect("推荐档 intra 必须装配");
+    let cfg = intra.unwrap_or_else(|| panic!("推荐档 intra 必须装配"));
     assert_eq!(cfg.token_threshold, None);
     assert_eq!(cfg.chars_per_token, 3);
     assert!(cfg.background);

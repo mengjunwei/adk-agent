@@ -124,7 +124,9 @@ pub fn fingerprint_of(cmd: &str) -> String {
 fn plain_shell_words(cmd: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     for (i, w) in cmd.split_whitespace().enumerate() {
-        let plain = !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "+-_./:=,+@%".contains(c));
+        let plain = !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-_./:=,+@%".contains(c));
         if !plain {
             return None;
         }
@@ -133,11 +135,7 @@ fn plain_shell_words(cmd: &str) -> Option<Vec<String>> {
         }
         words.push(w.to_string());
     }
-    if words.is_empty() {
-        None
-    } else {
-        Some(words)
-    }
+    if words.is_empty() { None } else { Some(words) }
 }
 
 impl ApprovalGateImpl {
@@ -231,9 +229,7 @@ impl ApprovalGateImpl {
                     .add(
                         sea_orm::Condition::all()
                             .add(db_entities::approval_rules::Column::Scope.eq(1i16))
-                            .add(
-                                db_entities::approval_rules::Column::SessionId.eq(session_id),
-                            ),
+                            .add(db_entities::approval_rules::Column::SessionId.eq(session_id)),
                     ),
             )
             .order_by_asc(db_entities::approval_rules::Column::CreatedAt)
@@ -256,7 +252,9 @@ impl ApprovalGateImpl {
                 continue;
             }
             let Some(prefix) = &r.prefix else { continue };
-            let Some(digest) = &r.prefix_digest else { continue };
+            let Some(digest) = &r.prefix_digest else {
+                continue;
+            };
             // 写读一致自检：digest == sha256(prefix)，脏行跳过
             let expected = Sha256::digest(prefix.as_bytes()).to_vec();
             if *digest != expected {
