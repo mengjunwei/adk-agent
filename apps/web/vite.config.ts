@@ -11,7 +11,19 @@ export default defineConfig({
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
   },
   build: { outDir: 'dist', sourcemap: true },
-  server: { port: 5173, strictPort: true },
+  server: {
+    port: 5173,
+    strictPort: true,
+    // dev /api 代理：转发到本地后端（服务器模式示例端口 8080；ADK_DEV_API_TARGET 可覆盖）。
+    // 无代理时 vite SPA fallback 会把 /api/* 以 200 HTML 兜底，sameOriginHealthy 探测
+    // 会被误判为同源后端可达，发现链错误归 same-origin。
+    proxy: {
+      '/api': {
+        target: process.env.ADK_DEV_API_TARGET ?? 'http://127.0.0.1:8080',
+        changeOrigin: true,
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     globals: true,

@@ -10,7 +10,11 @@ export const REMOTE_BASE_KEY = 'adk.remoteBase';
 async function sameOriginHealthy(fetchImpl: typeof fetch): Promise<boolean> {
   try {
     const res = await fetchImpl('/api/health', { method: 'GET' });
-    return res.ok;
+    if (!res.ok) return false;
+    // 信封校验：命中统一信封 code=0 才算同源后端。vite dev 未配 /api 代理时 SPA fallback
+    // 会把 /api/health 以 200 HTML 兜底（res.ok 为真），仅查状态码会误判 same-origin。
+    const body = (await res.json().catch(() => null)) as { code?: unknown } | null;
+    return body !== null && body.code === 0;
   } catch {
     return false;
   }

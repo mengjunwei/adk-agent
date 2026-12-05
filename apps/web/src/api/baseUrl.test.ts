@@ -13,6 +13,18 @@ describe('resolveBaseURL 发现顺序', () => {
     expect(fetchImpl).toHaveBeenCalledWith('/api/health', expect.anything());
   });
 
+  it('同源返回 200 HTML（dev SPA fallback）时不判 same-origin', async () => {
+    // vite dev 无 /api 代理时 SPA fallback 以 200 HTML 兜底：仅查 res.ok 会误判同源后端可达
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response('<!doctype html><html><body>shell</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    );
+    const r = await resolveBaseURL(fetchImpl);
+    expect(r.kind).toBe('unconfigured');
+  });
+
   it('同源失败且存有远程地址时返回 remote', async () => {
     localStorage.setItem('adk.remoteBase', 'https://cluster.example.com');
     const fetchImpl = vi.fn().mockRejectedValue(new TypeError('fail'));
