@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"] # bins/* 待 bins/server 落地后并入（届时补 default-members = ["bins/server"]）
+members = ["crates/*", "bins/*"]
+default-members = ["bins/server"] # 裸 cargo build/test 默认只构建服务节点及其依赖树
 
 [workspace.package]
 edition = "2024"

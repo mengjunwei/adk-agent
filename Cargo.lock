@@ -200,6 +200,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "admin-cli"
+version = "0.1.0"
+dependencies = [
+ "authz",
+ "bus",
+ "chrono",
+ "clap",
+ "config",
+ "db-core",
+ "db-entities",
+ "db-migration",
+ "hex",
+ "kv-memory",
+ "mcp-admin",
+ "reqwest 0.12.28",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "util",
+ "util-crypto",
+ "uuid",
+]
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4489,6 +4515,20 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "server"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "config",
+ "server-core",
+ "telemetry",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "util",
 ]
 
 [[package]]
