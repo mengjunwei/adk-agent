@@ -11,9 +11,18 @@ workspace = true
 
 [features]
 default = []
+image = ["dep:image"]
 test-support = []
 
 [dependencies]
 adk-core.workspace = true
 util.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
+image = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+
