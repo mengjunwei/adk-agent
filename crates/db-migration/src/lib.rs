@@ -2,6 +2,7 @@
 //! feature 与 db-core 同步门控后端。恒建全表（设计 §1.3 连带行为矩阵：
 //! feature 只裁服务实现不裁 schema，任意组合库结构一致，后续开启即用）。
 pub mod m20250101_000001_init;
+pub mod m20261206_000001_goals;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -11,7 +12,10 @@ pub struct Migrator;
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
-        vec![Box::new(m20250101_000001_init::Migration)]
+        vec![
+            Box::new(m20250101_000001_init::Migration),
+            Box::new(m20261206_000001_goals::Migration),
+        ]
     }
 }
 

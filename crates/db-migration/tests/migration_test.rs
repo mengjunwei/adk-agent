@@ -61,6 +61,7 @@ async fn up_creates_all_tables_on_sqlite() {
         "nodes",
         "session_assignments",
         "leases",
+        "goals",
     ] {
         assert_eq!(
             table_count(db.conn(), t).await,
@@ -94,7 +95,10 @@ async fn applied_migration_version_recorded() {
         .await
         .map(|v| v.len())
         .unwrap_or(0);
-    assert_eq!(applied, 1, "恰好一个已应用版本（m20250101_000001_init）");
+    assert_eq!(
+        applied, 2,
+        "恰好两个已应用版本（m20250101_000001_init + m20261206_000001_goals）"
+    );
 }
 
 #[tokio::test]
