@@ -18,8 +18,20 @@ adk-core.workspace = true
 util.workspace = true
 util-redact.workspace = true
 async-trait.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+chrono.workspace = true
 tokio.workspace = true
 futures.workspace = true
 dashmap.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+util.workspace = true
+util-redact.workspace = true
+futures.workspace = true
