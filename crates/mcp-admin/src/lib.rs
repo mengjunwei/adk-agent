@@ -89,6 +89,13 @@ impl McpRuntime for KernelMcpRuntime {
     }
 }
 
+/// Authorization 头存裸 token：写入侧剥离值首部 "Bearer " 前缀。读取侧
+/// `to_kernel_config` 折叠为 `McpAuth::Bearer{token}` 时只加单前缀——若存带前缀值
+/// 会产出 "Bearer Bearer x" 双前缀破坏授权语义。
+fn strip_bearer_prefix(v: &str) -> String {
+    v.strip_prefix("Bearer ").unwrap_or(v).to_string()
+}
+
 fn seal_map(
     key: &[u8; 32],
     map: &HashMap<String, String>,
@@ -136,13 +143,25 @@ impl McpAdminService {
 
     /// upsert：同租户同 slug 覆盖（admin-cli import 幂等依赖此语义）。
     pub async fn upsert(&self, tenant_id: Uuid, input: McpServerInput) -> AppResult<Uuid> {
+        // slug 写入侧对齐内核 `mcp::McpServerConfig::validate_slug`（[a-z0-9_-]{1,64} 且禁 `__`，
+        // 与内核 mcp/src/config.rs 同一规则）：构造空壳配置复用内核实现防两处漂移。
+        // 含大写或 `__` 的 slug 一旦入库，`mcp__{slug}__{tool}` 命名空间解析歧义、probe 永远失败，
+        // 故入库前以 Invalid 拦截。patch 不提供 slug 修改路径（McpServerPatch 无 slug 字段）。
+        mcp::McpServerConfig {
+            slug: input.slug.clone(),
+            transport: mcp::McpTransport::Stdio {
+                command: String::new(),
+                args: vec![],
+                env: vec![],
+            },
+            tool_allowlist: vec![],
+            tool_list_cache_secs: 0,
+        }
+        .validate_slug()?;
         if !matches!(input.transport, TRANSPORT_STDIO | TRANSPORT_HTTP) {
             return Err(AppError::Invalid(
                 "transport 必须为 1(stdio)/2(http)".into(),
             ));
-        }
-        if input.slug.is_empty() || input.slug.len() > 64 {
-            return Err(AppError::Invalid("slug 长度 1..=64".into()));
         }
         if input.transport == TRANSPORT_STDIO
             && input.command.as_deref().unwrap_or_default().is_empty()
@@ -157,7 +176,12 @@ impl McpAdminService {
         let key = self.key.master_key()?;
         let aad = format!("mcp_servers:{tenant_id}:{}", input.slug);
         let (env_enc, env_mask) = seal_map(&key, &input.env, &aad)?;
-        let (headers_enc, headers_mask) = seal_map(&key, &input.headers, &aad)?;
+        // Authorization 存裸 token（M3）：写入侧统一剥前缀，读取侧折叠只加单前缀
+        let mut headers_plain = input.headers.clone();
+        if let Some(v) = headers_plain.get_mut("Authorization") {
+            *v = strip_bearer_prefix(v);
+        }
+        let (headers_enc, headers_mask) = seal_map(&key, &headers_plain, &aad)?;
         let existing = db_entities::mcp_servers::Entity::find()
             .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
             .filter(db_entities::mcp_servers::Column::Slug.eq(&input.slug))
@@ -283,6 +307,11 @@ impl McpAdminService {
             am.base_url = Set(Some(b));
         }
         if let Some(h) = patch.headers {
+            // Authorization 存裸 token（M3）：patch 重加密分支同样剥前缀
+            let mut h = h;
+            if let Some(v) = h.get_mut("Authorization") {
+                *v = strip_bearer_prefix(v);
+            }
             let (enc, mask) = seal_map(&key, &h, &aad)?;
             am.headers_enc = Set(Some(enc));
             am.headers_mask = Set(Some(serde_json::json!(mask)));
@@ -307,7 +336,16 @@ impl McpAdminService {
         .await
     }
 
+    /// 删除：删前 find 校验租户归属与存在性——未命中报 NotFound（3002），与
+    /// patch/probe 判定一致（delete_by_id 影响行数区分不了"不存在"与"租户不符"，
+    /// 直接删会静默成功并掩盖越权/重复删除）。
     pub async fn delete(&self, tenant_id: Uuid, id: Uuid) -> AppResult<()> {
+        db_entities::mcp_servers::Entity::find_by_id(id)
+            .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
         db_entities::mcp_servers::Entity::delete_by_id(id)
             .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
             .exec(self.db.conn())
@@ -356,30 +394,39 @@ impl McpAdminService {
     }
 
     /// 启动挂载输入：enabled 行 → 内核装配配置（server-core Task 13 消费）。
-    /// 挂载失败的行由调用方忽略 + 告警（§1.3 连带行为矩阵）。
+    /// 返回 `(可用配置, 解密失败行 slug 清单)`：解密失败的行（如密钥轮换后旧密文）
+    /// 不进结果集，逐条 `warn`（只记 slug 与脱敏错误，不记密文/明文）后由调用方按
+    /// §1.3 连带行为矩阵忽略挂载失败并告警。
     pub async fn load_enabled_configs(
         &self,
         tenant_id: Uuid,
-    ) -> AppResult<Vec<mcp::McpServerConfig>> {
+    ) -> AppResult<(Vec<mcp::McpServerConfig>, Vec<String>)> {
         let rows = db_entities::mcp_servers::Entity::find()
             .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
             .filter(db_entities::mcp_servers::Column::Enabled.eq(true))
             .all(self.db.read_conn())
             .await
             .map_err(db_err)?;
-        let mut out = Vec::new();
+        let mut configs = Vec::new();
+        let mut failed_slugs = Vec::new();
         for r in rows {
-            if let Ok(c) = self.get_config(tenant_id, &r.slug).await {
-                out.push(c.to_kernel_config());
+            match self.get_config(tenant_id, &r.slug).await {
+                Ok(c) => configs.push(c.to_kernel_config()),
+                Err(e) => {
+                    tracing::warn!(slug = %r.slug, error = %e, "解密失败，跳过挂载");
+                    failed_slugs.push(r.slug);
+                }
             }
         }
-        Ok(out)
+        Ok((configs, failed_slugs))
     }
 }
 
 impl ResolvedMcpConfig {
     /// L3 解密配置 → L2 装配输入（`mcp::McpServerConfig`，契约 F）。
-    /// Authorization 头折叠为 Bearer；其余头经 ApiKey 通道带出（V1 单头语义）。
+    /// Authorization 头折叠为 Bearer（值在写入侧已剥前缀存裸 token）；其余头经
+    /// ApiKey 通道带出。V1 仅支持单授权头语义：无 Authorization 时多备选头按
+    /// 头名字典序取首（HashMap 遍历无序，不排序则选择不确定）。
     pub fn to_kernel_config(&self) -> mcp::McpServerConfig {
         let transport = if self.transport == TRANSPORT_STDIO {
             mcp::McpTransport::Stdio {
@@ -394,14 +441,13 @@ impl ResolvedMcpConfig {
         } else {
             let auth = match self.headers.get("Authorization") {
                 Some(t) => mcp::McpAuth::Bearer { token: t.clone() },
-                None => self
-                    .headers
-                    .iter()
-                    .next()
-                    .map_or(mcp::McpAuth::None, |(h, v)| mcp::McpAuth::ApiKey {
+                None => self.headers.iter().min_by_key(|(h, _)| h.as_str()).map_or(
+                    mcp::McpAuth::None,
+                    |(h, v)| mcp::McpAuth::ApiKey {
                         header: h.clone(),
                         value: v.clone(),
-                    }),
+                    },
+                ),
             };
             mcp::McpTransport::Http {
                 endpoint: self.base_url.clone().unwrap_or_default(),

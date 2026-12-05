@@ -28,6 +28,7 @@ wire.workspace = true
 uuid.workspace = true
 sea-orm.workspace = true
 tokio.workspace = true
+tracing.workspace = true       # load_enabled_configs 解密失败逐条告警（只记 slug）
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
