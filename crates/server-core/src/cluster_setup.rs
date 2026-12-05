@@ -1,8 +1,11 @@
 //! cluster profile 装配（设计 §5.1 启动顺序的集群分支 + §5.2 优雅关停逆序）。
-//! 启动顺序：节点身份解析 → db(迁移) → kv-redis(探测) → Discovery → RaftNode →
-//! SessionRouter/ClusterRouter → NodeSync 循环 → LeaderElectionDrive(注册归档任务)
-//! → http 监听(raft_routes + 内部集群端点 + 路由中间件) → ready。
+//! 启动顺序：config 校验(§5.5 交叉校验) → 节点身份解析 → db(迁移) → kv-redis(探测) →
+//! Discovery → RaftNode → SessionRouter/ClusterRouter → NodeSync 循环 →
+//! LeaderElectionDrive(注册归档任务) → http 监听(raft_routes + 内部集群端点 + 路由
+//! 中间件) → ready。
 //! 关停逆序：http 停新连接 → 释放租约 → Raft shutdown → gossip leave → kv 探针停。
+//! 其中 Raft shutdown/gossip leave 在 http 排空完成（graceful 结束或 DRAIN_TIMEOUT
+//! 强退）之后执行——排空窗口内 leader 仍在服务 raft RPC，选举扰动不与排空交叠。
 //! 节点身份（头部身份映射）：Raft 号 = ADK_NODE_ID（u64，运维分配）；
 //! 节点 UUID = ADK_NODE_UUID 优先，缺省时首启生成 UUIDv7 持久于数据目录 node-uuid
 //! 文件并复用（协调库行/租约 owner 的键）。
@@ -46,7 +49,11 @@ pub async fn serve_cluster(
     cfg: config::AppConfig,
     shutdown: CancellationToken,
 ) -> AppResult<ServerHandle> {
-    // 0) 节点身份：Raft 号（ADK_NODE_ID）+ 节点 UUID（ADK_NODE_UUID 或数据目录持久文件）
+    // 0) config 校验（spec 装配顺序第 0 步，与 serve_solo 同源；§5.5 profile × 段
+    //    交叉校验——cluster 必须 mysql/postgres + s3 + redis。缺此步 cluster 节点可用
+    //    sqlite backend 静默启动，运行期才在共享协调面上暴露不一致，故必须在入口拒绝）
+    cfg.validate()?;
+    // 1) 节点身份：Raft 号（ADK_NODE_ID）+ 节点 UUID（ADK_NODE_UUID 或数据目录持久文件）
     let node_id: u64 = std::env::var("ADK_NODE_ID")
         .map_err(|_| {
             AppError::Invalid("cluster profile 必须设置 ADK_NODE_ID（集群节点号）".into())
@@ -209,8 +216,11 @@ pub async fn serve_cluster(
 
     // §5.2 优雅关停：graceful 挂 shutdown.cancelled()（同 solo 定稿：取消前置于排空
     // 窗口 + 排空超时兜底），任务句柄入 tasks() 注册表（join(addr) 语义不变）。
-    // 集群逆序尾步（http 排空后）：Raft shutdown → gossip leave（kv 探针循环随进程
-    // 终止——KvHealthProbe 无 stop 手柄，进程级单 serve 语义下无害）。
+    // 集群逆序尾步（http 排空后）：Raft shutdown → gossip leave——实现在下方
+    // serve_task 结束（graceful 排空完成或 DRAIN_TIMEOUT 强退）之后，与本文件头部
+    // §5.2 声明一致：排空窗口内 leader 仍在服务 raft RPC，选举扰动窗口不与 http
+    // 排空交叠；DRAIN_TIMEOUT 兜底保证 SSE 长连接悬挂时尾步仍可达（kv 探针循环
+    // 随进程终止——KvHealthProbe 无 stop 手柄，进程级单 serve 语义下无害）。
     let run_shutdown = shutdown.clone();
     let raft_for_stop = Arc::clone(&raft);
     let discovery_for_stop = Arc::clone(&discovery);
@@ -220,11 +230,6 @@ pub async fn serve_cluster(
             axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async move {
                 run_shutdown.cancelled().await;
                 cancel_cluster_active_sessions(&state_for_cancel).await;
-                // §5.2 集群专属逆序步（第 4/5 步）：Raft shutdown → gossip leave
-                if let Err(e) = raft_for_stop.shutdown().await {
-                    tracing::warn!(error = %e, "raft 关停失败（继续退网）");
-                }
-                discovery_for_stop.leave().await;
             });
         let result = match tokio::time::timeout(crate::DRAIN_TIMEOUT, serve_task).await {
             Ok(result) => result,
@@ -239,6 +244,13 @@ pub async fn serve_cluster(
         if let Err(e) = result {
             tracing::error!(error = %e, "服务循环异常退出");
         }
+        // §5.2 集群专属逆序步（第 4/5 步，http 排空完成后才执行）：Raft shutdown →
+        // gossip leave。回归覆盖：cluster_setup_test::cluster_stack_reaches_ready
+        // （ADK_TEST_CLUSTER=1）的 join 超时断言——尾步悬挂即关停超时失败。
+        if let Err(e) = raft_for_stop.shutdown().await {
+            tracing::warn!(error = %e, "raft 关停失败（继续退网）");
+        }
+        discovery_for_stop.leave().await;
     });
     if let Ok(mut m) = crate::tasks().lock() {
         m.insert(addr, task);
@@ -438,6 +450,10 @@ impl kv_core::Cache<String, String> for RedisCacheStringAdapter {
             .inner
             .get(key)
             .await?
+            // from_utf8_lossy 在本适配面往返无损：值只经本 shim 的 set_with_ttl 写入
+            //（String → into_bytes，UTF-8 恒真），读回 bytes 必为合法 UTF-8，lossy 零
+            // 替换；替换分支仅是防御 Redis 侧外部写入/数据损坏的兜底（坏字节以
+            // U+FFFD 呈现而非 panic），不影响域内值语义。
             .map(|v| String::from_utf8_lossy(&v).into_owned()))
     }
 

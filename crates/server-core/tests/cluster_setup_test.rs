@@ -5,18 +5,24 @@
 #![cfg(feature = "cluster")]
 
 fn missing_node_id_cfg() -> config::AppConfig {
-    // cluster 配置（数据库指 SQLite 仅测试装配分支——serve_cluster 内不再重复
-    // validate，由 main 入口负责；此处直接构造最小段）
+    // cluster 合法段组合（§5.5 交叉校验：cluster 必须 mysql/postgres + s3 + redis）——
+    // serve_cluster 首步即 cfg.validate()?（与 serve_solo 同源），夹具必须给合法组合
+    // 才能穿过校验到达目标失败步（ADK_NODE_ID 缺失）；postgres dsn 不会被消费
+    // （校验与身份检查先于 db 连接，此测试路径连不上数据库即返回）。
     config::AppConfig {
         profile: config::Profile::Cluster,
         server: config::ServerSection {
             listen: "127.0.0.1:0".into(),
         },
         database: Some(config::DatabaseSection {
-            backend: "sqlite".into(),
-            dsn: ":memory:".into(),
+            backend: "postgres".into(),
+            dsn: "postgres://adk:adk@127.0.0.1:1/adk".into(),
         }),
-        storage: None,
+        storage: Some(config::StorageSection {
+            backend: "s3".into(),
+            endpoint: "http://127.0.0.1:1".into(),
+            bucket: "adk-test".into(),
+        }),
         kv: Some(config::KvSection {
             backend: "redis".into(),
             addrs: vec!["127.0.0.1:1".into()],
@@ -76,6 +82,30 @@ async fn missing_node_id_is_clear_error() {
     assert!(
         msg.contains("ADK_NODE_ID"),
         "错误信息必须指明缺失的环境变量：{msg}"
+    );
+}
+
+/// 负例（§5.5 回归）：cluster profile 配 sqlite backend 必须在装配入口被 validate
+/// 拒绝——不允许 cluster 节点以 sqlite backend 静默启动后运行期才在共享协调面上
+/// 暴露不一致。validate 是 serve_cluster 首步纯同步检查，无外部依赖（离线可跑）。
+#[tokio::test]
+async fn cluster_sqlite_backend_rejected_at_entry() {
+    let mut cfg = missing_node_id_cfg();
+    cfg.database = Some(config::DatabaseSection {
+        backend: "sqlite".into(),
+        dsn: ":memory:".into(),
+    });
+    let handle =
+        server_core::cluster_setup::serve_cluster(cfg, tokio_util::sync::CancellationToken::new())
+            .await;
+    assert!(
+        handle.is_err(),
+        "cluster + sqlite backend 必须被入口校验拒绝"
+    );
+    let msg = handle.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        msg.contains("mysql/postgres"),
+        "错误信息必须指明 cluster 数据库后端约束（mysql/postgres）：{msg}"
     );
 }
 
