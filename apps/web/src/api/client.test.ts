@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, ApiError } from '@/api/client';
+import type { SseEvent } from '@/api/types';
 import { tokenStore } from '@/auth/tokenStore';
 
 function envelope(code: number, data?: unknown): Response {
@@ -11,6 +12,21 @@ function envelope(code: number, data?: unknown): Response {
   return new Response(body, {
     status: code === 0 ? 200 : 400,
     headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+/** SSE 流响应：逐帧编码为 text/event-stream 响应体（测试禁真实网络，mock ReadableStream） */
+function sseStreamResponse(frames: string[]): Response {
+  const encoder = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const f of frames) controller.enqueue(encoder.encode(f));
+      controller.close();
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
   });
 }
 
@@ -172,6 +188,92 @@ describe('ApiClient.httpFetch 信封解包', () => {
       expect(err.envelope.code).toBe(4001);
       expect(err.envelope.detail).toEqual({ sessionId: 's-1' });
       expect(err.envelope.traceId).toBe('trace-abc');
+    }
+  });
+});
+
+describe('ApiClient.sseFetch', () => {
+  it('json 通道透传：fetch 收到 POST + JSON body + Content-Type/Bearer/Accept（run 端点形态）', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(sseStreamResponse(['event: run_started\ndata: {"runId":"r-1"}\n\n']));
+    const client = new ApiClient({ baseURL: 'http://api.test', fetchImpl });
+    await client.sseFetch('/api/sessions/s-1/run', {
+      json: { messages: [{ role: 'user', text: '你好' }] },
+      onEvent: () => undefined,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('http://api.test/api/sessions/s-1/run');
+    // 服务端唯一 SSE 端点为 POST（axum Json<RunRequest>），GET 会被 405 拒绝
+    expect(init.method).toBe('POST');
+    expect(init.body).toBe(JSON.stringify({ messages: [{ role: 'user', text: '你好' }] }));
+    const headers = init.headers as Record<string, string>;
+    expect(headers['Content-Type']).toBe('application/json');
+    expect(headers['Accept']).toBe('text/event-stream');
+    expect(headers['Authorization']).toBe('Bearer access-1');
+  });
+
+  it('event: 行映射为 SseEvent.type，data: JSON 反序列化为其余字段', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(sseStreamResponse(['event: text_delta\ndata: {"delta":"A"}\n\n']));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    const events: SseEvent[] = [];
+    await client.sseFetch('/api/sessions/s-1/run', {
+      onEvent: (e) => events.push(e),
+    });
+    expect(events).toEqual([{ type: 'text_delta', delta: 'A' }]);
+  });
+
+  it('data 非 JSON 的帧静默丢弃（不派发），合法帧正常派发', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      sseStreamResponse([
+        'event: keep-alive\ndata: not-json\n\n',
+        'event: run_finished\ndata: {"runId":"r-2"}\n\n',
+      ]),
+    );
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    const events: SseEvent[] = [];
+    await client.sseFetch('/api/sessions/s-1/run', {
+      onEvent: (e) => events.push(e),
+    });
+    expect(events.length).toBe(1);
+    expect(events[0]?.type).toBe('run_finished');
+  });
+
+  it('非 2xx 合法错误信封归一 ApiError（错误形态与 REST 统一）', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response('{"code":4002,"message":"会话已有进行中的 run","detail":null,"traceId":"t-1"}', {
+        status: 409,
+      }),
+    );
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    const err = await client.sseFetch('/api/sessions/s-1/run', {
+      onEvent: () => undefined,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    if (err instanceof ApiError) {
+      expect(err.status).toBe(409);
+      expect(err.envelope.code).toBe(4002);
+      expect(err.envelope.message).toBe('会话已有进行中的 run');
+      expect(err.envelope.traceId).toBe('t-1');
+    }
+  });
+
+  it('非 2xx 非 JSON 响应体归一 9001 兜底信封 ApiError', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(new Response('<html>gateway error</html>', { status: 502 }));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    const err = await client.sseFetch('/api/sessions/s-1/run', {
+      onEvent: () => undefined,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    if (err instanceof ApiError) {
+      expect(err.status).toBe(502);
+      expect(err.envelope.code).toBe(9001);
+      expect(err.envelope.message).toBe('SSE 连接失败：HTTP 502');
     }
   });
 });

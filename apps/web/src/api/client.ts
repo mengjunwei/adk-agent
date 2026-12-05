@@ -1,5 +1,5 @@
 // REST 统一信封 {code, message, data} 的解包器与 401 refresh 轮换重试。
-import { consumeSseStream, type SseMessage } from '@/api/sse';
+import { consumeSseStream, SseHttpError, type SseMessage } from '@/api/sse';
 import type { Envelope, ErrorEnvelope, SseEvent, TokenPair } from '@/api/types';
 import { tokenStore } from '@/auth/tokenStore';
 
@@ -150,20 +150,29 @@ export class ApiClient {
     return body.data as T;
   }
 
-  /** POST SSE 流：event: 行映射为 SseEvent.type，data: JSON 反序列化为其余字段。 */
+  /**
+   * SSE 流式请求：json 通道透传（存在时 sse 层切 POST + JSON body，对齐服务端
+   * POST /run）；event: 行映射 SseEvent.type。非 2xx 经 SseHttpError 归一转
+   * ApiError 抛出，调用方错误形态与 REST 统一。
+   */
   async sseFetch(path: string, opts: ApiSseOptions): Promise<void> {
     const token = tokenStore.accessToken;
     const headers: Record<string, string> = { Accept: 'text/event-stream' };
-    if (opts.json !== undefined) headers['Content-Type'] = 'application/json';
     if (token) headers['Authorization'] = `Bearer ${token}`;
-    await consumeSseStream(this.fetchImpl, this.opts.baseURL + path, {
-      headers,
-      signal: opts.signal,
-      onEvent: (msg: SseMessage) => {
-        const event = this.decodeSse(msg);
-        if (event) opts.onEvent(event);
-      },
-    });
+    try {
+      await consumeSseStream(this.fetchImpl, this.opts.baseURL + path, {
+        json: opts.json,
+        headers,
+        signal: opts.signal,
+        onEvent: (msg: SseMessage) => {
+          const event = this.decodeSse(msg);
+          if (event) opts.onEvent(event);
+        },
+      });
+    } catch (err) {
+      if (err instanceof SseHttpError) throw new ApiError(err.envelope, err.status);
+      throw err;
+    }
   }
 
   private decodeSse(msg: SseMessage): SseEvent | null {

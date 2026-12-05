@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { consumeSseStream, parseSseBlock } from '@/api/sse';
+import { consumeSseStream, parseSseBlock, SseHttpError } from '@/api/sse';
 
 function streamOf(chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -70,6 +70,31 @@ describe('consumeSseStream', () => {
     expect(msgs[0]?.data).toBe('{"delta":"尾块"}');
   });
 
+  it('json 通道存在时以 POST + JSON body + Content-Type 发送（run 端点形态）', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(sseResponse([]));
+    await consumeSseStream(fetchImpl, '/api/sessions/s-1/run', {
+      json: { messages: [{ role: 'user', text: '你好' }] },
+      onEvent: () => undefined,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/sessions/s-1/run');
+    expect(init.method).toBe('POST');
+    expect(init.body).toBe(JSON.stringify({ messages: [{ role: 'user', text: '你好' }] }));
+    const headers = init.headers as Record<string, string>;
+    expect(headers['Content-Type']).toBe('application/json');
+    expect(headers['Accept']).toBe('text/event-stream');
+  });
+
+  it('缺省（无 json 通道）保持 GET 且不带 body', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(sseResponse([]));
+    await consumeSseStream(fetchImpl, '/api/x', { onEvent: () => undefined });
+    const [, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(init.method).toBe('GET');
+    expect(init.body).toBeUndefined();
+    expect((init.headers as Record<string, string>)['Accept']).toBe('text/event-stream');
+  });
+
   it('AbortSignal 中断后不再派发且正常返回', async () => {
     const msgs: SseMessageLike[] = [];
     const controller = new AbortController();
@@ -90,10 +115,81 @@ describe('consumeSseStream', () => {
     expect(msgs.length).toBe(1);
   });
 
-  it('非 2xx 响应抛错', async () => {
+  it('非 2xx 非 JSON 响应体归一 SseHttpError：落 9001 兜底信封', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(sseResponse(['x'], 500));
+    const err = await consumeSseStream(fetchImpl, '/api/x', {
+      onEvent: () => undefined,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SseHttpError);
+    if (err instanceof SseHttpError) {
+      expect(err.status).toBe(500);
+      expect(err.envelope.code).toBe(9001);
+      expect(err.envelope.message).toBe('SSE 连接失败：HTTP 500');
+      expect(err.envelope.detail).toBeNull();
+      expect(err.envelope.traceId).toBe('');
+    }
+  });
+
+  it('非 2xx 合法错误信封透传 code/message/traceId（与 REST 错误形态统一）', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response('{"code":2001,"message":"未认证","detail":null,"traceId":"t-9"}', {
+        status: 401,
+      }),
+    );
+    const err = await consumeSseStream(fetchImpl, '/api/x', {
+      onEvent: () => undefined,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SseHttpError);
+    if (err instanceof SseHttpError) {
+      expect(err.status).toBe(401);
+      expect(err.envelope.code).toBe(2001);
+      expect(err.envelope.message).toBe('未认证');
+      expect(err.envelope.traceId).toBe('t-9');
+    }
+  });
+
+  it('中断收窄：挂起 read 以 AbortError 拒绝时视为正常结束不外抛', async () => {
+    // 模拟 abort 后 fetch 实现让挂起 read 以 DOMException('AbortError') 拒绝
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(new DOMException('The operation was aborted.', 'AbortError'));
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    const controller = new AbortController();
     await expect(
-      consumeSseStream(fetchImpl, '/api/x', { onEvent: () => undefined }),
-    ).rejects.toThrow('SSE 连接失败');
+      consumeSseStream(fetchImpl, '/api/x', {
+        signal: controller.signal,
+        onEvent: () => undefined,
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('中断收窄：读取过程中非 abort 类错误照抛（不被吞掉）', async () => {
+    const encoder = new TextEncoder();
+    let errored = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: text_delta\ndata: {"delta":"A"}\n\n'));
+      },
+      pull(controller) {
+        if (!errored) {
+          errored = true;
+          controller.error(new TypeError('网络中断'));
+        }
+      },
+    });
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(stream, { status: 200 }));
+    const controller = new AbortController();
+    await expect(
+      consumeSseStream(fetchImpl, '/api/x', {
+        signal: controller.signal,
+        onEvent: () => undefined,
+      }),
+    ).rejects.toThrow('网络中断');
   });
 });

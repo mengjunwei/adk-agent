@@ -1,14 +1,62 @@
 // 手写 SSE 流解析器：按 event:/data: 行解析（设计 §4.1 SSE 鉴权定稿——
 // 不用原生 EventSource，fetch 流式消费以携带 Authorization header）。
+import type { ErrorEnvelope } from '@/api/types';
+
 export interface SseMessage {
   event: string;
   data: string;
 }
 
 export interface SseOptions {
+  /** 请求体 JSON：存在时切换 POST + application/json（run 端点为 axum Json<RunRequest>），缺省保持 GET */
+  json?: unknown;
   signal?: AbortSignal;
   headers?: Record<string, string>;
   onEvent: (msg: SseMessage) => void;
+}
+
+/**
+ * SSE 非 2xx 归一错误：携带与 REST 一致的 ErrorEnvelope 信封与 HTTP 状态码。
+ * 定义在本层（而非 client）以避免 sse→client 循环依赖；client.sseFetch 捕获后
+ * 转成 ApiError 向外抛出，调用方拿到的错误形态与 REST 统一。
+ */
+export class SseHttpError extends Error {
+  constructor(
+    public readonly envelope: ErrorEnvelope,
+    public readonly status: number,
+  ) {
+    super(envelope.message);
+    this.name = 'SseHttpError';
+  }
+}
+
+/**
+ * 非 2xx 响应体 → 错误信封：与 client.toEnvelope 同款健壮性读取——非对象 /
+ * code 非 number（误入的 HTML、伪信封）统一落 9001 兜底信封，message 保留
+ * HTTP 状态线索便于排查；合法信封则透传 code/message/detail/traceId。
+ */
+async function toErrorEnvelope(res: Response): Promise<ErrorEnvelope> {
+  const fallbackMessage = `SSE 连接失败：HTTP ${res.status}`;
+  const raw: unknown = await res.json().catch(() => null);
+  if (
+    raw === null ||
+    typeof raw !== 'object' ||
+    typeof (raw as { code?: unknown }).code !== 'number'
+  ) {
+    return { code: 9001, message: fallbackMessage, detail: null, traceId: '' };
+  }
+  const env = raw as { code: number; message?: unknown; detail?: unknown; traceId?: unknown };
+  return {
+    code: env.code,
+    message: typeof env.message === 'string' ? env.message : fallbackMessage,
+    detail: (env.detail ?? null) as ErrorEnvelope['detail'],
+    traceId: typeof env.traceId === 'string' ? env.traceId : '',
+  };
+}
+
+/** 中断判定：fetch 取消时挂起 read 以 AbortError（DOMException 或同名 Error）拒绝。 */
+function isAbortError(err: unknown): boolean {
+  return (err as { name?: unknown } | null)?.name === 'AbortError';
 }
 
 /** 解析一个不含分隔空行的事件块；无 data 行（纯注释/心跳）返回 null。 */
@@ -50,12 +98,22 @@ export async function consumeSseStream(
   url: string,
   opts: SseOptions,
 ): Promise<void> {
+  const headers: Record<string, string> = { Accept: 'text/event-stream', ...opts.headers };
+  // json 通道存在 → POST + 请求体（服务端唯一 SSE 端点 POST /run 要求 JSON body），
+  // 缺省保持 GET（通用 SSE 订阅形态）
+  const method = opts.json !== undefined ? 'POST' : 'GET';
+  if (opts.json !== undefined)
+    headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
   const res = await fetchImpl(url, {
-    method: 'GET',
-    headers: { Accept: 'text/event-stream', ...opts.headers },
+    method,
+    headers,
+    body: opts.json !== undefined ? JSON.stringify(opts.json) : undefined,
     signal: opts.signal,
   });
-  if (!res.ok || !res.body) throw new Error(`SSE 连接失败：HTTP ${res.status}`);
+  if (!res.ok || !res.body) {
+    // 非 2xx 归一信封错误（错误形态与 REST 统一），上层转 ApiError
+    throw new SseHttpError(await toErrorEnvelope(res), res.status);
+  }
   const reader = res.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
@@ -86,8 +144,9 @@ export async function consumeSseStream(
     const tail = parseSseBlock(buffer);
     if (tail) opts.onEvent(tail);
   } catch (err) {
-    // 中断导致的读取失败（AbortError / 流被取消）视为正常结束，不向外抛错
-    if (opts.signal?.aborted) return;
+    // 中断收窄：仅吞 abort 类错误（signal 中断使挂起 read 以 AbortError 拒绝），
+    // 其余错误（真实网络故障等）照抛，防止中断路径掩盖真实异常
+    if (isAbortError(err)) return;
     throw err;
   } finally {
     opts.signal?.removeEventListener('abort', onAbort);
