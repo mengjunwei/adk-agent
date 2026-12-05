@@ -228,6 +228,7 @@ pub fn mock_agent_echo(
         approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
         leases,
         approval_timeout: std::time::Duration::from_secs(30),
+        window_slot: None,
     }))
 }
 

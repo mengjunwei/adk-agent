@@ -260,6 +260,7 @@ async fn setup(
             deps_db_for_lease,
         )))),
         approval_timeout: Duration::from_secs(30),
+        window_slot: None,
     }
 }
 

@@ -28,6 +28,7 @@ use crate::identity::identity_of;
 use crate::runtime::{AgentService, SessionRuntime, SessionTable};
 use crate::soft_finish::SoftFinishAgent;
 use crate::translate::{Outbound, plan, row_lifecycle, sse_of_error};
+use adk_session::SessionService as _;
 
 /// 会话互斥租约 TTL：单 run 上限 10 分钟（超时由 LeaseStore 过期抢占兜底）。
 const LEASE_TTL: Duration = Duration::from_secs(600);
@@ -129,6 +130,33 @@ impl AgentService {
         guard: &mut Option<LeaseGuard>,
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
+        // ⓪ run 前预压缩（best-practices §3.5，尽力而为不阻断）：读 usage 种子 +
+        //    字符估算，超阈值先摘要压缩落库再放行 runner。独立 resolve 一次拿窗口与
+        //    provider（不改 assemble 签名；多一次三级解析查询，成本可接受）。
+        if let Ok(resolved) = self
+            .deps()
+            .resolver
+            .resolve(tenant_id, input.model_override, session_id)
+            .await
+            && let Ok(llm) = llm::ProviderFactory::build(&resolved)
+        {
+            let identity = identity_of(tenant_id, owner_user_id, session_id)?;
+            let report = crate::precompact::precompact_if_needed(
+                &self.deps().sessions,
+                &identity,
+                resolved.context_window,
+                llm,
+            )
+            .await;
+            if report.compacted {
+                tracing::info!(
+                    session_id = %session_id,
+                    estimated = report.estimated,
+                    threshold = report.threshold,
+                    "run 前预压缩已执行"
+                );
+            }
+        }
         // ①-⑥ 装配段（模型解析/ProviderFactory/agent+runner/runtime 登记/user turn）。
         // 审查 I-1：装配失败时 RunStarted 尚未发出、sink 无任何帧——http-api 桥接任务
         // 挂在 bus 接收器 recv 上，客户端 SSE 流永不 EOF（生产"未配置模型"首次 run 即
@@ -295,6 +323,16 @@ impl AgentService {
 
         // 装配（AgentBuildContext 持 Box<dyn> 不可 Clone，模型/压缩档按需构造两份）
         let window = resolved.context_window;
+        // 动态窗口槽（best-practices §3.6）：get_context_remaining 闭包读这里
+        if let Some(slot) = &self.deps().window_slot {
+            crate::window::write_window_slot(
+                slot,
+                crate::window::WindowSeed {
+                    context_window: resolved.context_window,
+                    model_id: resolved.model_id,
+                },
+            );
+        }
         let identity = identity_of(tenant_id, owner_user_id, session_id)?;
         let agent_ctx = self.build_context(tenant_id, &resolved, llm.clone());
         let agent = build_agent(agent_ctx).await?;
@@ -422,6 +460,8 @@ impl AgentService {
         // Held 优先于 interrupted——确认事件同时置 llm_response.interrupted，但语义
         // 是"等待决定"而非中断。
         let mut held = false;
+        // usage 种子（best-practices §3.5）：覆盖式保留流内最后一次 provider 上报
+        let mut last_usage: Option<adk_core::UsageMetadata> = None;
         while let Some(item) = stream.next().await {
             let ev: Event = match item {
                 Ok(e) => e,
@@ -443,6 +483,9 @@ impl AgentService {
             if ev.llm_response.interrupted {
                 interrupted = true;
             }
+            if let Some(u) = &ev.llm_response.usage_metadata {
+                last_usage = Some(u.clone());
+            }
             let outs = plan(&ev, &input.run_id, &mut deltas, window);
             for o in outs {
                 if let Err(e) = self.deliver(session_id, sink, o).await {
@@ -453,12 +496,49 @@ impl AgentService {
                 }
             }
         }
+        // 种子写入（尽力而为）：完成/挂起/中断/失败路径只要流内出现过 usage 就写——
+        // 真实消耗已发生，下个 run 的预压缩与窗口工具需要它。启动失败（无 usage）不写。
+        if let Some(u) = last_usage {
+            self.write_usage_seed(session_id, &u, window, &input.run_id).await;
+        }
         if held {
             PumpOutcome::Held
         } else if interrupted {
             PumpOutcome::Interrupted
         } else {
             PumpOutcome::Completed
+        }
+    }
+
+    /// pump 出口：provider 上报 token 持久化到 session state（codec 行非业务行）。
+    /// append_event 携带 state_delta → codec 落库 → 下次 load 重放进 state；
+    /// content=None 事件在历史投影中被跳过（adk-runner context.rs:235-236），
+    /// 零历史污染。
+    async fn write_usage_seed(
+        &self,
+        session_id: Uuid,
+        u: &adk_core::UsageMetadata,
+        window: u64,
+        run_id: &str,
+    ) {
+        let mut ev = adk_core::Event::new("usage-seed");
+        ev.llm_response.usage_metadata = Some(u.clone());
+        ev.actions.state_delta.insert(
+            crate::window::USAGE_SEED_KEY.into(),
+            crate::window::usage_seed_value(
+                i64::from(u.total_token_count),
+                window,
+                run_id,
+                chrono::Utc::now().timestamp(),
+            ),
+        );
+        if let Err(e) = self
+            .deps()
+            .sessions
+            .append_event(&session_id.to_string(), ev)
+            .await
+        {
+            tracing::warn!(session_id = %session_id, error = %e, "usage 种子写入失败（不阻断）");
         }
     }
 

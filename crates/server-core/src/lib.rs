@@ -112,12 +112,15 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
     let resolver = Arc::new(llm::ModelResolver::new(model_source));
     // 工具聚合（ledger ⑨）：builtin 注册表（shell 执行经沙箱桥）+ mcp toolsets，
     // 外层包审批过滤视图（只有 shell 类工具走三层裁决，ledger ①）
+    // 动态窗口槽（best-practices §3.6）：assemble 写、get_context_remaining 读
+    let window_slot = agent::new_window_slot();
     let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
     members.push(Arc::new(ApprovalFilterToolset {
         name: "builtin",
         inner: Arc::new(build_builtin_toolset(
             storage.clone(),
             approval_gate.clone(),
+            Some(Arc::clone(&window_slot)),
         )),
         gate: approval_gate.clone(),
     }));
@@ -179,6 +182,7 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
         leases: Arc::new(agent::StoreSessionLease::new(lease_store)),
         approval_timeout: std::time::Duration::from_secs(120),
+        window_slot: Some(window_slot),
     }));
     // ⑧ http 组装（能力清单随 feature 收敛；agent/auth 恒在）
     let mut capabilities = vec!["agent".to_string(), "auth".to_string()];
@@ -370,6 +374,7 @@ fn tool_workspace_root() -> std::path::PathBuf {
 fn build_builtin_toolset(
     storage: storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
+    window_slot: Option<agent::SharedWindowSlot>,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
@@ -379,9 +384,12 @@ fn build_builtin_toolset(
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
         root: tool_workspace_root(),
         governor,
-        // context_window_of：动态窗口接线（模型 per-run 解析→静态注册）与 usage 种子一并
-        // 于 P2 统一接（best-practices §3.6），届时 get_context_remaining 随注册生效。
-        context_window_of: None,
+        // 动态窗口接线（best-practices §3.6）：闭包读共享槽（assemble 每次解析刷新）
+        context_window_of: window_slot.map(|slot| {
+            Arc::new(move || {
+                agent::read_window_slot(&slot).map(|w| w.context_window)
+            }) as builtin_tools::WindowProvider
+        }),
         shell: Some(Arc::new(sandbox::SandboxShellExecutor::new())),
         approvals: Some(approvals),
     });
@@ -394,6 +402,7 @@ fn build_builtin_toolset(
 fn build_builtin_toolset(
     storage: storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
+    window_slot: Option<agent::SharedWindowSlot>,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
@@ -403,7 +412,12 @@ fn build_builtin_toolset(
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
         root: tool_workspace_root(),
         governor,
-        context_window_of: None,
+        // 动态窗口接线（best-practices §3.6）：闭包读共享槽（assemble 每次解析刷新）
+        context_window_of: window_slot.map(|slot| {
+            Arc::new(move || {
+                agent::read_window_slot(&slot).map(|w| w.context_window)
+            }) as builtin_tools::WindowProvider
+        }),
         shell: None,
         approvals: Some(approvals),
     });
