@@ -8,6 +8,9 @@ use util::{AppError, AppResult};
 use uuid::Uuid;
 
 const CACHE_TTL_SECS: u64 = 30;
+/// epoch 键 TTL（24h）：单用户仅一条内存记录，成本可忽略；远长于判定键 30s TTL，
+/// epoch 不回落即旧代判定键必先于 epoch 键过期，彻底消除代号复活窗口。
+const EPOCH_TTL_SECS: u64 = 24 * 3600;
 
 /// DB 错误统一映射（authn/db-core 同款先例：私有 fn，细节入 AppError::Database）。
 fn db_err(e: sea_orm::DbErr) -> AppError {
@@ -41,9 +44,10 @@ impl GrantsBook {
         self.db.conn()
     }
 
-    /// 六步判定（设计 §1.2 authz 条目）：
-    /// ① 规整参数（relation/resource 归一）② 查短 TTL 缓存 ③ 主体闭包展开（用户 + 组织闭包）
-    /// ④ grants 匹配（subject IN 闭包 AND resource AND relation）⑤ 回填缓存 ⑥ 返回结论。
+    /// 判定五步（设计 §1.2 authz 条目）：
+    /// ① 组缓存键（嵌入 epoch）② 查短 TTL 缓存 ③ 主体闭包展开（用户 + 组织闭包）
+    /// ④ grants 匹配（subject IN 闭包 AND resource AND relation AND subject_type ∈
+    /// {user, org_unit}——role 侧行不参与 user 判定）⑤ 回填缓存并返回结论。
     /// 默认拒绝语义：无 grant 命中即 false。
     pub async fn check(
         &self,
@@ -73,6 +77,9 @@ impl GrantsBook {
         let rows = db_entities::grants::Entity::find()
             .filter(db_entities::grants::Column::TenantId.eq(tenant_id))
             .filter(db_entities::grants::Column::SubjectId.is_in(subjects))
+            // subject_type 收紧为 user(1)/org_unit(3)：role(2) 的授权行只能经角色链判定，
+            // 不得直接命中 user 的 grants 匹配（否则 role 侧脏数据即 user 放行面）。
+            .filter(db_entities::grants::Column::SubjectType.is_in([1_i16, 3_i16]))
             .filter(db_entities::grants::Column::ResourceType.eq(resource_type))
             .filter(db_entities::grants::Column::ResourceId.eq(resource_id))
             .filter(db_entities::grants::Column::Relation.eq(relation))
@@ -91,7 +98,9 @@ impl GrantsBook {
         Ok(ok)
     }
 
-    /// 角色权限链：user_roles -> role_permissions -> perm_code（管理员短路 true）。
+    /// 角色权限链：user_roles -> roles（租户过滤）-> role_permissions -> perm_code（管理员短路 true）。
+    /// roles 侧必须按租户收窄：user_roles 仅 (user_id, role_id) 两列、无租户语义，role_id
+    /// 指向他租户角色时不加 roles.tenant_id 过滤即构成跨租户提权面，故两段式先剔除再匹配。
     pub async fn has_perm(&self, tenant_id: Uuid, user_id: Uuid, perm: &str) -> AppResult<bool> {
         let user = db_entities::users::Entity::find_by_id(user_id)
             .filter(db_entities::users::Column::TenantId.eq(tenant_id))
@@ -101,7 +110,7 @@ impl GrantsBook {
         if user.map(|u| u.is_admin).unwrap_or(false) {
             return Ok(true);
         }
-        let roles: Vec<Uuid> = db_entities::user_roles::Entity::find()
+        let role_ids: Vec<Uuid> = db_entities::user_roles::Entity::find()
             .filter(db_entities::user_roles::Column::UserId.eq(user_id))
             .all(self.db.conn())
             .await
@@ -109,11 +118,24 @@ impl GrantsBook {
             .into_iter()
             .map(|r| r.role_id)
             .collect();
-        if roles.is_empty() {
+        if role_ids.is_empty() {
+            return Ok(false);
+        }
+        // roles 侧租户过滤：仅保留本租户角色，他租户 role_id 在此剔除
+        let scoped: Vec<Uuid> = db_entities::roles::Entity::find()
+            .filter(db_entities::roles::Column::TenantId.eq(tenant_id))
+            .filter(db_entities::roles::Column::Id.is_in(role_ids))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        if scoped.is_empty() {
             return Ok(false);
         }
         let hit = db_entities::role_permissions::Entity::find()
-            .filter(db_entities::role_permissions::Column::RoleId.is_in(roles))
+            .filter(db_entities::role_permissions::Column::RoleId.is_in(scoped))
             .filter(db_entities::role_permissions::Column::PermCode.eq(perm))
             .one(self.db.conn())
             .await
@@ -190,6 +212,9 @@ impl GrantsBook {
         Ok(id)
     }
 
+    /// 删除授权行。生效契约：删除即落库，但 check 的判定缓存不受此影响——
+    /// 已缓存的 allow 最长存活一个缓存 TTL（30s）才自然过期；调用方需立即生效时
+    /// 必须在 revoke 后对该用户显式 invalidate（管理端点/bus 失效广播即如此串联）。
     pub async fn revoke(&self, tenant_id: Uuid, grant_id: Uuid) -> AppResult<()> {
         db_entities::grants::Entity::delete_by_id(grant_id)
             .filter(db_entities::grants::Column::TenantId.eq(tenant_id))
@@ -202,7 +227,8 @@ impl GrantsBook {
     /// 显式失效某用户判定缓存（授权变更后由管理端点/bus 失效广播调用）。
     /// 契约 Cache 只有 get/set_with_ttl（无逐键删除），失效经 epoch 递增实现：
     /// check 的缓存键嵌入 epoch，invalidate 仅把 epoch+1 写回——旧键 30s TTL 自然过期。
-    /// epoch 键 TTL 取判定键的 2 倍：epoch 回落（键过期）前，旧代判定键必已过期，无复活窗口。
+    /// epoch 键 TTL 24h：远长于判定键 30s TTL，epoch 回落（键过期）不可能早于
+    /// 旧代判定键消亡，无代号复活窗口。
     pub async fn invalidate(&self, tenant_id: Uuid, user_id: Uuid) -> AppResult<()> {
         let idx = format!("authz-epoch:{tenant_id}:{user_id}");
         let next = self.user_epoch(tenant_id, user_id).await + 1;
@@ -210,7 +236,7 @@ impl GrantsBook {
             .set_with_ttl(
                 idx,
                 next.to_string(),
-                std::time::Duration::from_secs(CACHE_TTL_SECS * 2),
+                std::time::Duration::from_secs(EPOCH_TTL_SECS),
             )
             .await
             .ok();
@@ -245,6 +271,45 @@ impl GrantsBook {
     }
 }
 
+/// 缓存键段转义：`%`→`%25`、`:`→`%3A`（先转义 `%` 保证可逆），防 rt/relation 参数内
+/// `:` 与键分隔符交叉产生碰撞键（tenant/user/rid/epoch 为 UUID/u64 字面格式，天然无 `:`）。
+fn escape_seg(seg: &str) -> String {
+    seg.replace('%', "%25").replace(':', "%3A")
+}
+
 fn cache_key(epoch: u64, tenant: Uuid, user: Uuid, rt: &str, rid: Uuid, relation: &str) -> String {
-    format!("authz:{epoch}:{tenant}:{user}:{rt}:{rid}:{relation}")
+    format!(
+        "authz:{epoch}:{tenant}:{user}:{}:{rid}:{}",
+        escape_seg(rt),
+        escape_seg(relation)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 含 `:` 的 rt/relation 必须转义：不同参数不得因分隔符折叠出相同键，
+    /// 键段数恒定 7，且 `%` 自身先行转义保证解码唯一可逆。
+    #[test]
+    fn cache_key_escapes_colon_segments() {
+        let t = Uuid::now_v7();
+        let u = Uuid::now_v7();
+        let r = Uuid::now_v7();
+        let k1 = cache_key(0, t, u, "a:b", r, "c");
+        let k2 = cache_key(0, t, u, "a", r, "b:c");
+        let k3 = cache_key(0, t, u, "a:b", r, "c:d");
+        assert_ne!(k1, k2, "含 `:` 的不同参数必须生成不同键");
+        assert_ne!(k1, k3);
+        assert_ne!(k2, k3);
+        // 字面 "%3A" 与真实 `:` 折叠不得同键：escape("a%3Ab") = "a%253Ab"
+        assert_ne!(
+            cache_key(0, t, u, "a%3Ab", r, "c"),
+            cache_key(0, t, u, "a:b", r, "c")
+        );
+        // 转义不引入新分隔符，键段数恒定 7
+        for k in [k1, k2, k3] {
+            assert_eq!(k.split(':').count(), 7, "键段数恒定：{k}");
+        }
+    }
 }
