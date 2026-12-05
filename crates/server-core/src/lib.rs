@@ -379,6 +379,9 @@ fn build_builtin_toolset(
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
         root: tool_workspace_root(),
         governor,
+        // context_window_of：动态窗口接线（模型 per-run 解析→静态注册）与 usage 种子一并
+        // 于 P2 统一接（best-practices §3.6），届时 get_context_remaining 随注册生效。
+        context_window_of: None,
         shell: Some(Arc::new(sandbox::SandboxShellExecutor::new())),
         approvals: Some(approvals),
     });
@@ -400,6 +403,7 @@ fn build_builtin_toolset(
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
         root: tool_workspace_root(),
         governor,
+        context_window_of: None,
         shell: None,
         approvals: Some(approvals),
     });

@@ -513,11 +513,7 @@ impl AgentService {
             tools: self.deps().tools.clone(),
             max_iterations: 8,
             tool_timeout: Duration::from_secs(60),
-            intra: Some(crate::compaction::build_intra(
-                resolved.context_window,
-                10,
-                4,
-            )),
+            intra: Some(crate::compaction::build_intra(10, 3)),
             events_compaction: None,
             context_compaction: Some(crate::compaction::build_context(
                 (resolved.context_window as usize) * 9 / 10,

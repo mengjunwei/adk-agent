@@ -4,6 +4,7 @@
 //! 沙箱与截屏能力经窄 trait 注入（ShellExecutor / ScreenCapturer），实现方在 L3。
 pub mod ask_user;
 pub mod code;
+pub mod context;
 mod err;
 pub mod locks;
 pub mod probe;
@@ -14,6 +15,7 @@ pub mod screen;
 
 pub use ask_user::ask_user_tool;
 pub use code::{code_tools, unified_diff};
+pub use context::{WindowProvider, context_usage_tool};
 pub use locks::FileLocks;
 pub use probe::env_probe_tool;
 pub use shell::{ShellExecutor, ShellOutput, shell_tool};
@@ -31,6 +33,9 @@ pub struct BuiltinConfig {
     pub root: PathBuf,
     pub governor: Arc<OutputGovernor>,
     pub shell: Option<Arc<dyn ShellExecutor>>,
+    /// 当前默认模型窗口提供者：Some 时注册 get_context_remaining 自查工具
+    ///（serve 侧随模型解析更新；None=不注册，工具查询层不报错只缺席）。
+    pub context_window_of: Option<WindowProvider>,
     #[cfg(feature = "screenshot")]
     pub capturer: Option<Arc<dyn ScreenCapturer>>,
     /// 审批等待表挂点（C2 修复）：ask_user 挂确认事件时自行登记等待表——REST
@@ -51,6 +56,10 @@ pub fn build_registry(cfg: BuiltinConfig) -> ToolRegistry {
     #[cfg(feature = "screenshot")]
     if let Some(cap) = cfg.capturer {
         reg.register(screenshot_tool(cap));
+    }
+    // chars_per_token=3 与压缩推荐档一致（best-practices §3.2）
+    if let Some(window_of) = cfg.context_window_of {
+        reg.register(context_usage_tool(window_of, 3));
     }
     reg.register(ask_user_tool(cfg.approvals));
     reg.register(env_probe_tool());

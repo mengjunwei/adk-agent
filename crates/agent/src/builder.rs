@@ -39,7 +39,7 @@ impl AgentBuildContext {
         Option<CompactionConfig>,
     ) {
         (
-            Some(build_intra(100_000, 10, 4)),
+            Some(build_intra(10, 3)),
             Some(build_events(20, 5, summarizer)),
             Some(build_context(60_000, 3)),
         )
@@ -61,17 +61,24 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
         .map_err(|e| AppError::Internal(format!("LlmAgent 构造失败：{} {}", e.code, e.message)))
 }
 
-/// 构造 Runner（压缩配置 + 会话服务；approval_store 用 adk 宽接口，L3 直接实现）。
+/// 构造 Runner（压缩配置 + 会话服务 + 平台兜底钩子；approval_store 用 adk 宽接口，L3 直接实现）。
 pub async fn build_runner(
     agent: Arc<dyn adk_core::Agent>,
     session_service: Arc<dyn SessionService>,
     ctx: AgentBuildContext,
 ) -> AppResult<Runner> {
     // 证据：adk-runner/src/builder.rs:60-657（typestate builder）、runner.rs:458-562（RunnerConfig 字段）
+    // RunConfig.invocation_hooks：PlatformHooks 全租户兜底（模型失败体面终答 / 工具失败
+    // 回填），其余字段取框架默认（adk-core context.rs:1948 RunConfig::default）。
+    let run_config = adk_core::RunConfig {
+        invocation_hooks: vec![Arc::new(crate::hooks::PlatformHooks::new())],
+        ..adk_core::RunConfig::default()
+    };
     let mut b = Runner::builder()
         .app_name(ctx.app_name.clone())
         .agent(agent)
-        .session_service(session_service);
+        .session_service(session_service)
+        .run_config(run_config);
     if let Some(intra) = ctx.intra {
         b = b.intra_compaction_config(intra);
     }

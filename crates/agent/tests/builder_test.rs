@@ -29,7 +29,7 @@ fn make_ctx(llm: Arc<dyn Llm>, summarizer: Arc<dyn BaseEventsSummarizer>) -> Age
         tools: Arc::new(tools::ToolRegistry::new()),
         max_iterations: 8,
         tool_timeout: Duration::from_secs(60),
-        intra: Some(agent::compaction::build_intra(100_000, 10, 4)),
+        intra: Some(agent::compaction::build_intra(10, 3)),
         events_compaction: Some(agent::compaction::build_events(20, 5, summarizer)),
         context_compaction: Some(agent::compaction::build_context(60_000, 3)),
     }

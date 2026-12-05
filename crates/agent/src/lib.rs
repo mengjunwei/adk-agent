@@ -4,6 +4,7 @@
 pub mod builder;
 pub mod compaction;
 pub mod deps;
+pub mod hooks;
 pub mod identity;
 pub mod runtime;
 pub mod service;
@@ -11,6 +12,7 @@ pub mod translate;
 
 pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
 pub use deps::{AgentDeps, RunInput, SessionLease, StoreSessionLease};
+pub use hooks::PlatformHooks;
 pub use identity::identity_of;
 pub use runtime::{AgentService, PreparedRun, RunAdmit, SessionRuntime, SessionTable};
 pub use service::EventSink;
