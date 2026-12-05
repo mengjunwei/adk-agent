@@ -1,7 +1,7 @@
 use wire::sse::SseEvent;
 
-/// 13 种事件 type 名定稿清单（设计 §4.1）。
-const ALL_TYPES: [&str; 13] = [
+/// 事件 type 名定稿清单（设计 §4.1 定稿 13 种 + 协议 v2 增补 goal_updated）。
+const ALL_TYPES: [&str; 14] = [
     "run_started",
     "run_finished",
     "run_error",
@@ -15,10 +15,11 @@ const ALL_TYPES: [&str; 13] = [
     "context_compacted",
     "artifact_created",
     "steer_accepted",
+    "goal_updated",
 ];
 
 #[test]
-fn all_thirteen_variants_use_snake_case_tag() {
+fn all_fourteen_variants_use_snake_case_tag() {
     let samples: Vec<SseEvent> = vec![
         SseEvent::RunStarted { run_id: "r".into() },
         SseEvent::RunFinished { run_id: "r".into() },
@@ -68,13 +69,33 @@ fn all_thirteen_variants_use_snake_case_tag() {
         SseEvent::SteerAccepted {
             note: "已加入下一轮".into(),
         },
+        SseEvent::GoalUpdated {
+            goal: goal_fixture("active"),
+        },
     ];
     for s in &samples {
         let j = serde_json::to_value(s).unwrap_or_default();
         let tag = j["type"].as_str().unwrap_or_default().to_string();
         assert!(ALL_TYPES.contains(&tag.as_str()), "未知事件 tag: {tag}");
     }
-    assert_eq!(samples.len(), 13);
+    assert_eq!(samples.len(), 14);
+}
+
+/// goal 快照夹具（与 goal_protocol_test 同形态；status 传五态 snake_case 串）。
+fn goal_fixture(status: &str) -> wire::dto::GoalSnapshot {
+    wire::dto::GoalSnapshot {
+        goal_id: "g-1".into(),
+        session_id: "s-1".into(),
+        objective: "整理仓库目录".into(),
+        status: status.into(),
+        pause_reason: None,
+        token_budget: None,
+        tokens_used: 0,
+        run_seq: 0,
+        consecutive_empty_runs: 0,
+        created_at: "2026-12-06T00:00:00Z".into(),
+        updated_at: "2026-12-06T00:00:00Z".into(),
+    }
 }
 
 #[test]
@@ -150,6 +171,6 @@ fn util_id_for_test() -> String {
 }
 
 #[test]
-fn protocol_version_is_one() {
-    assert_eq!(wire::PROTOCOL_VERSION, 1u32);
+fn protocol_version_is_two() {
+    assert_eq!(wire::PROTOCOL_VERSION, 2u32);
 }

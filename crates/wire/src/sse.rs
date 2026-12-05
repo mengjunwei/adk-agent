@@ -1,7 +1,9 @@
-//! SSE 事件枚举（定稿 13 种，设计 §4.1）。
+//! SSE 事件枚举（定稿 13 种，设计 §4.1；协议 v2 增补 goal_updated，best-practices §12.6）。
 //! 序列化形态：`{"type":"text_delta","delta":"..."}`——tag snake_case、字段 camelCase。
 use serde::{Deserialize, Serialize};
 use util::ErrorEnvelope;
+
+use crate::dto::GoalSnapshot;
 
 /// run 以挂起（等待审批确认）收尾时的 RunInterrupted.reason 稳定标记（C2 修复）：
 /// 框架确认事件（actions.tool_confirmation 携带）使 run 以挂起结束，终态复用
@@ -72,5 +74,13 @@ pub enum SseEvent {
     },
     SteerAccepted {
         note: String,
+    },
+    /// goal 无人值守状态推送（协议 v2 唯一新增变体，best-practices §12.6 协议流程：
+    /// 加变体 + PROTOCOL_VERSION bump + capabilities 新能力名 "goal"）。
+    /// 裁决要点：goal 事件不落 session_events（goals 表是唯一事实源），前端重进
+    /// 经 GET 回读；"未知 type 一律忽略"的前端既有消费约定覆盖本变体——旧客户端
+    /// 收到后静默跳过，不破坏既有会话流。
+    GoalUpdated {
+        goal: GoalSnapshot,
     },
 }

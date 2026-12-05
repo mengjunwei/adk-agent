@@ -291,6 +291,35 @@ pub struct EventDto {
     pub created_at: String,
 }
 
+// ---- goal 域（二期 goal 无人值守，协议 v2） ----
+
+/// goal 快照（goals 表唯一事实源的只读投影）。前端经 REST GET 回读与 SSE
+/// `GoalUpdated` 两个入口消费同一形态；goal 不落 session_events。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct GoalSnapshot {
+    pub goal_id: String,
+    pub session_id: String,
+    /// 目标文本（域层校验长度上限 4096）
+    pub objective: String,
+    /// 五态 snake_case：`"active" | "paused" | "blocked" | "budget_limited" | "complete"`
+    pub status: String,
+    /// 置 paused 原因（无人值守轮遇审批存触发命令文本；恢复 active 时清空）
+    pub pause_reason: Option<String>,
+    /// 跨轮 token 预算上限；None = 不限
+    pub token_budget: Option<i64>,
+    /// 跨轮累计 token 用量（数据源 = 事件流 usage）
+    pub tokens_used: i64,
+    /// 续跑轮序号（幂等键成分，非租约语义）
+    pub run_seq: i64,
+    /// 连续空转轮数（达阈值置 blocked）
+    pub consecutive_empty_runs: i16,
+    /// 时间一律 RFC3339 字符串（wire 既有口径）
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 // ---- 健康 ----
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]

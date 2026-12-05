@@ -35,6 +35,8 @@ pub struct Inner {
     /// workspace --all-targets 会让 test-support 泄漏给所有 http-api 消费方——cfg
     /// 字段使 server-core 的 Inner 构造在无该 feature 时编译失败；生产装配恒 None）
     pub test_storage: Option<storage::ObjectStorage>,
+    /// health 上报能力名清单（server-core 装配填；goal 无人值守经 wire::CAPABILITY_GOAL
+    /// 常量追加，`GoalSection.enabled` 时上报——协议 v2 登记，装配接线在 goal 计划 Task 9）
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
     /// 桌面内嵌：仅 127.0.0.1，默认禁 CORS（§4.3）
