@@ -229,6 +229,7 @@ pub fn mock_agent_echo(
         leases,
         approval_timeout: std::time::Duration::from_secs(30),
         window_slot: None,
+        board: None,
     }))
 }
 

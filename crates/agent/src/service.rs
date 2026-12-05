@@ -205,8 +205,28 @@ impl AgentService {
             identity,
             runner,
             run_config,
-            user_content,
+            mut user_content,
         } = asm;
+        // board 消费端注入（best-practices §12.5，形态 1）：runner 就绪后、pump 前
+        // 一次性 drain ≤8 条信封 + digest 引导行追加为本轮 user turn 的文本 parts
+        // ——at-most-once（drain 即标记 consumed），此点失败窗口最小（runner 已就绪，
+        // 注入内容随本轮 user turn 正常落库）。
+        if let Some(board) = &self.deps().board {
+            let sid = session_id.to_string();
+            if let Some(digest) = board.board_digest(owner_user_id, &sid).await {
+                user_content
+                    .parts
+                    .push(adk_core::Part::Text { text: digest });
+            }
+            for (_, envelope) in board
+                .drain_pending(&sid, board::DRAIN_LIMIT_PER_RUN)
+                .await
+            {
+                user_content
+                    .parts
+                    .push(adk_core::Part::Text { text: envelope });
+            }
+        }
         let outcome = self
             .pump(
                 &identity,
@@ -374,6 +394,23 @@ impl AgentService {
                 self.deps().approval_timeout,
             );
             run_config.tool_confirmation_handler = Some(Arc::new(bridge));
+        }
+        // board 板工具注入（二期 board P4）：deps.board=Some 时以 per-session 身份
+        // 构造板工具集经 runtime_toolsets 注入（RunConfig 一等公民，context.rs:1645
+        // "available only for this invocation"——身份构建期绑定不可伪造）
+        if let Some(store) = &self.deps().board {
+            let identity = board::BoardIdentity {
+                tenant_id,
+                user_id: owner_user_id,
+                session_id,
+            };
+            let mut reg = tools::ToolRegistry::new().with_name("board");
+            for t in board::tools::create_board_tools(store.clone(), identity) {
+                reg.register(t);
+            }
+            run_config
+                .runtime_toolsets
+                .push(adk_core::RuntimeToolset::new(Arc::new(reg)));
         }
 
         // user turn 组装（消息文本 + 附件归一化）

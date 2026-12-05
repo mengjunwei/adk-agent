@@ -118,6 +118,18 @@ pub struct AppConfig {
     pub kv: Option<KvSection>,
     pub cluster: Option<ClusterSection>,
     pub telemetry: TelemetrySection,
+    /// board 域（二期 board P4）：默认关闭——enabled=true 时装配板工具/消费注入
+    pub board: BoardSection,
+}
+
+/// board 域配置（二期 board P4）：开关语义只控制板工具与消费注入
+///（pending 通道与板域整体缺席的粒度权衡，登记 deviations——cortex 为
+/// "pending 恒用"三粒度）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct BoardSection {
+    /// 板工具 + 消费注入总开关（默认关闭，cortex BoardConfig.enabled 默认 false 同款）
+    pub enabled: bool,
 }
 
 /// 装载分层配置：默认值 → TOML 文件 → `ADK_` 前缀 env 覆盖（`__` 分层）。

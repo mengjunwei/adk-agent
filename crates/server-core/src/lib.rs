@@ -104,7 +104,15 @@ async fn serve_solo(
     let leases: Arc<dyn agent::SessionLease> =
         Arc::new(agent::StoreSessionLease::new(Arc::clone(&lease_store)));
     // ⑦⑧ 域服务装配段（两分支共用，Task 11 防漂移）
-    let ds = build_domain_services(Arc::clone(&db), cache.clone(), pubsub, storage, leases).await?;
+    let ds = build_domain_services(
+        &cfg,
+        Arc::clone(&db),
+        cache.clone(),
+        pubsub,
+        storage,
+        leases,
+    )
+    .await?;
     let state = assemble_http_state(&cfg, Arc::clone(&db), cache, &ds);
 
     let app = http_api::build_router(state.clone());
@@ -201,6 +209,7 @@ pub(crate) struct DomainServices {
 /// （owner=发起用户 UUID），cluster 传 NodeScopedSessionLease（owner=节点 UUID，
 /// 硬要求② owner 口径统一）并复用同一实例给 SessionRouter：同 key 同互斥出口）。
 pub(crate) async fn build_domain_services(
+    cfg: &config::AppConfig,
     db: Arc<db_core::Database>,
     cache: Arc<dyn kv_core::Cache<String, String>>,
     pubsub: Arc<dyn kv_core::PubSub>,
@@ -317,7 +326,34 @@ pub(crate) async fn build_domain_services(
         leases,
         approval_timeout: std::time::Duration::from_secs(120),
         window_slot: Some(window_slot),
+        // board 域（二期 P4）：cfg.board.enabled 总开关——开则板工具/run 前注入全启
+        //（pending 通道随 BoardStore 存在），关则整体缺席（deviations 登记）
+        board: cfg
+            .board
+            .enabled
+            .then(|| Arc::new(board::BoardStore::new(db.as_ref().clone()))),
     }));
+    // board pending 清理（二期 P4）：每小时清 7 天前已消费通知。幂等无害，
+    // 多实例并发安全（各实例独立跑，DELETE 幂等），不进 Leader singleton 清单
+    if cfg.board.enabled {
+        let purge_db = db.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let store = board::BoardStore::new(purge_db.as_ref().clone());
+                let purged = store
+                    .purge_consumed_pending_before(
+                        chrono::Utc::now() - chrono::Duration::hours(24 * 7),
+                    )
+                    .await;
+                if purged > 0 {
+                    tracing::info!(purged, "board pending 已消费通知清理完成");
+                }
+            }
+        });
+    }
     // 能力清单（⑧ 段前半，随 feature 收敛；agent/auth 恒在）
     let mut capabilities = vec!["agent".to_string(), "auth".to_string()];
     #[cfg(feature = "mcp")]

@@ -81,6 +81,9 @@ pub struct AgentDeps {
     /// 动态窗口槽（best-practices §3.6）：assemble 写、get_context_remaining 读；
     /// None=未接线（工具不注册、预压缩退化为纯字符估算）
     pub window_slot: Option<crate::window::SharedWindowSlot>,
+    /// 板域存储（二期 board P4）：Some 时 run 前 drain 板通知注入 user turn；
+    /// None=board 域关闭（工具不注册、注入跳过）
+    pub board: Option<Arc<board::BoardStore>>,
 }
 
 /// 一次 run 的输入（wire::RunRequest 的内核侧形态）。
