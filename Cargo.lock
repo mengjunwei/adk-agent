@@ -365,6 +365,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "approval"
+version = "0.1.0"
+dependencies = [
+ "adk-core",
+ "async-trait",
+ "chrono",
+ "config",
+ "db-core",
+ "db-entities",
+ "db-migration",
+ "sea-orm",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tools",
+ "util",
+ "uuid",
+]
+
+[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
