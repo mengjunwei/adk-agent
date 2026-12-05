@@ -84,3 +84,31 @@ fn mock_llm_replays_and_records() {
     assert_eq!(got, 1, "脚本回放 1 条响应");
     assert_eq!(mock.recorded().len(), 1, "录制到 1 条请求");
 }
+
+/// 上游默认重试守卫（P1-3 确认项，2026-12-06）：adk-model 3.0.0 的 client 层
+/// 重试默认开启（retry.rs:22-33），factory 未调任何 retry setter 即受益。
+/// adk-model 升级若改默认（如 3→5），此测试先红提示人工确认——有意的升级信号。
+#[test]
+fn anthropic_default_retry_config_guard() {
+    let client = adk_model::AnthropicClient::new(adk_model::anthropic::AnthropicConfig::new(
+        "test-key",
+        "claude-test",
+    ))
+    .expect("构造不应失败");
+    let rc = client.retry_config();
+    assert!(rc.enabled, "模型调用重试必须默认开启（零改动即生效的前提）");
+    assert_eq!(rc.max_retries, 3);
+    assert_eq!(rc.initial_delay, std::time::Duration::from_millis(250));
+}
+
+#[test]
+fn openai_compatible_default_retry_config_guard() {
+    let client = adk_model::OpenAICompatible::new(adk_model::OpenAICompatibleConfig::new(
+        "test-key",
+        "gpt-test",
+    ))
+    .expect("构造不应失败");
+    let rc = client.retry_config();
+    assert!(rc.enabled);
+    assert_eq!(rc.max_retries, 3);
+}

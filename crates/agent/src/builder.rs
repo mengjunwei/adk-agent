@@ -27,6 +27,10 @@ pub struct AgentBuildContext {
     pub intra: Option<IntraCompactionConfig>,
     pub events_compaction: Option<EventsCompactionConfig>,
     pub context_compaction: Option<CompactionConfig>,
+    /// 主动压缩 processor（best-practices §3.7 层 2）：Some 时每轮模型调用前
+    /// 检查占用，超阈值 LLM 摘要替换 turn 历史（在 runner compactor 之前，
+    /// 阈值必须低于 runner 的 0.8×窗口才有意义）。None=不启用（runner 兜底）。
+    pub summarizing_history_compactor: Option<crate::history_compactor::SummarizingHistoryProcessor>,
 }
 
 impl AgentBuildContext {
@@ -39,7 +43,7 @@ impl AgentBuildContext {
         Option<CompactionConfig>,
     ) {
         (
-            Some(build_intra(100_000, 10, 4)),
+            Some(build_intra(10, 3)),
             Some(build_events(20, 5, summarizer)),
             Some(build_context(60_000, 3)),
         )
@@ -50,28 +54,49 @@ impl AgentBuildContext {
 /// agent 级 policy 保持镜像默认 Never，避免与 PerTool 元组变体的语义混淆）。
 pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
     // 证据：adk-agent/src/llm_agent.rs:1069-1816（builder 方法名）
-    let builder = LlmAgentBuilder::new(ctx.agent_name.clone())
+    let mut builder = LlmAgentBuilder::new(ctx.agent_name.clone())
         .model(ctx.model.clone())
         .instruction(ctx.instruction.clone())
         .toolset(ctx.tools.clone())
         .max_iterations(ctx.max_iterations)
         .tool_timeout(ctx.tool_timeout);
+    // 主动压缩（best-practices §3.7 层 2）：先于 runner compactor 执行（每轮
+    // 模型调用前），摘要替换 turn 历史；None 时不挂（runner 阈值兜底）。
+    if let Some(compactor) = ctx.summarizing_history_compactor {
+        builder = builder.history_processor(compactor.into_processor());
+    }
+    let builder = builder
+        // 请求级 FC/FR 配对归一化（best-practices §2.4）：历史裁剪/压缩残留的孤儿对
+        // 会触发严格 provider 400；Continue 语义只替换本次请求、不写回持久历史。
+        .before_model_callback(Box::new(|_ctx, mut request| {
+            Box::pin(async move {
+                crate::normalize::normalize_function_pairs(&mut request.contents);
+                Ok(adk_core::callbacks::BeforeModelResult::Continue(request))
+            })
+        }));
     builder
         .build()
         .map_err(|e| AppError::Internal(format!("LlmAgent 构造失败：{} {}", e.code, e.message)))
 }
 
-/// 构造 Runner（压缩配置 + 会话服务；approval_store 用 adk 宽接口，L3 直接实现）。
+/// 构造 Runner（压缩配置 + 会话服务 + 平台兜底钩子；approval_store 用 adk 宽接口，L3 直接实现）。
 pub async fn build_runner(
     agent: Arc<dyn adk_core::Agent>,
     session_service: Arc<dyn SessionService>,
     ctx: AgentBuildContext,
 ) -> AppResult<Runner> {
     // 证据：adk-runner/src/builder.rs:60-657（typestate builder）、runner.rs:458-562（RunnerConfig 字段）
+    // RunConfig.invocation_hooks：PlatformHooks 全租户兜底（模型失败体面终答 / 工具失败
+    // 回填），其余字段取框架默认（adk-core context.rs:1948 RunConfig::default）。
+    let run_config = adk_core::RunConfig {
+        invocation_hooks: vec![Arc::new(crate::hooks::PlatformHooks::new())],
+        ..adk_core::RunConfig::default()
+    };
     let mut b = Runner::builder()
         .app_name(ctx.app_name.clone())
         .agent(agent)
-        .session_service(session_service);
+        .session_service(session_service)
+        .run_config(run_config);
     if let Some(intra) = ctx.intra {
         b = b.intra_compaction_config(intra);
     }

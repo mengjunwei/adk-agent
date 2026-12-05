@@ -4,14 +4,29 @@
 pub mod builder;
 pub mod compaction;
 pub mod deps;
+pub mod history_compactor;
+pub mod hooks;
 pub mod identity;
+pub mod normalize;
+pub mod precompact;
 pub mod runtime;
 pub mod service;
+pub mod soft_finish;
 pub mod translate;
+pub mod window;
 
 pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
 pub use deps::{AgentDeps, RunInput, SessionLease, StoreSessionLease};
+pub use history_compactor::SummarizingHistoryProcessor;
+pub use hooks::PlatformHooks;
 pub use identity::identity_of;
+pub use normalize::normalize_function_pairs;
+pub use precompact::precompact_if_needed;
+pub use soft_finish::{SoftFinishAgent, SOFT_FINISH_INSTRUCTION};
+pub use window::{
+    new_window_slot, read_window_slot, usage_seed_value, write_window_slot, SharedWindowSlot,
+    WindowSeed, USAGE_SEED_KEY,
+};
 pub use runtime::{AgentService, PreparedRun, RunAdmit, SessionRuntime, SessionTable};
 pub use service::EventSink;
 pub use translate::{Outbound, plan, row_lifecycle, sse_of_error};

@@ -117,6 +117,29 @@ pub fn fingerprint_of(cmd: &str) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// plain 词法（cortex plain_shell_words 同款口径）：全部 token 仅含
+/// ASCII 字母数字与 `+-_./:=,+@%` 且首词不含 `=` 才返回 Some(words)；
+/// 任一 token 含引号/管道/元字符/非 ASCII 即整体失格（None）——词级前缀
+/// 匹配的前置防线，`git status; curl evil | sh` 类命令在此直接出局。
+fn plain_shell_words(cmd: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    for (i, w) in cmd.split_whitespace().enumerate() {
+        let plain = !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "+-_./:=,+@%".contains(c));
+        if !plain {
+            return None;
+        }
+        if i == 0 && w.contains('=') {
+            return None;
+        }
+        words.push(w.to_string());
+    }
+    if words.is_empty() {
+        None
+    } else {
+        Some(words)
+    }
+}
+
 impl ApprovalGateImpl {
     pub fn new(db: db_core::Database, tenant_id: Uuid) -> Self {
         Self {
@@ -174,6 +197,83 @@ impl ApprovalGateImpl {
     ) -> AppResult<Verdict> {
         let _ = (session_id, user_id); // V1 匹配面租户级；扩展锚点（见上注）
         self.adjudicate(tool, cmd).await
+    }
+
+    /// standing 规则判定（P2-4，best-practices §8）：'总是允许此类命令'常驻规则。
+    ///
+    /// 行形态：fingerprint IS NULL + prefix_digest = sha256(prefix)——与 V1 命令
+    /// 回放规则（fingerprint 非 NULL）双语义共存：`approval_rule_decision` 对
+    /// NULL fingerprint 只跳过自身（不短路），standing 行在旧三层完全惰性，
+    /// Allow 只可能来自本方法，无双路径。
+    ///
+    /// 匹配：词级前缀（plain words 前 N 词相等，防 `cargo testx` 伪造）；
+    /// 含元字符/非 plain token 的命令整体失格（防 `git status; curl` 连带放行）；
+    /// digest 写读一致自检防脏行；scope=0 常驻（哨兵 session 零值）跨会话、
+    /// scope=1 精确会话；user/tool 归属锁定。
+    pub async fn standing_allow(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        tool: &str,
+        cmd: &str,
+    ) -> AppResult<Option<Verdict>> {
+        // 词法关：含元字符/非 plain token 的命令整体失格（规则不命中 → 走原 Ask）
+        let Some(cmd_words) = plain_shell_words(cmd) else {
+            return Ok(None);
+        };
+        let rows = db_entities::approval_rules::Entity::find()
+            .filter(db_entities::approval_rules::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(db_entities::approval_rules::Column::UserId.eq(user_id))
+            .filter(db_entities::approval_rules::Column::Enabled.eq(true))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(db_entities::approval_rules::Column::Scope.eq(0i16))
+                    .add(
+                        sea_orm::Condition::all()
+                            .add(db_entities::approval_rules::Column::Scope.eq(1i16))
+                            .add(
+                                db_entities::approval_rules::Column::SessionId.eq(session_id),
+                            ),
+                    ),
+            )
+            .order_by_asc(db_entities::approval_rules::Column::CreatedAt)
+            .order_by_asc(db_entities::approval_rules::Column::Id)
+            .all(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        let now = chrono::Utc::now();
+        for r in rows {
+            // standing 行形态自检：fingerprint 必须 None（旧指纹行归 V1 管线管）
+            if r.fingerprint.is_some() {
+                continue;
+            }
+            // 生效窗口
+            if !r.expires_at.is_none_or(|at| at > now) {
+                continue;
+            }
+            // tool 锁定：None=任意工具
+            if r.tool.as_ref().is_some_and(|t| t != tool) {
+                continue;
+            }
+            let Some(prefix) = &r.prefix else { continue };
+            let Some(digest) = &r.prefix_digest else { continue };
+            // 写读一致自检：digest == sha256(prefix)，脏行跳过
+            let expected = Sha256::digest(prefix.as_bytes()).to_vec();
+            if *digest != expected {
+                continue;
+            }
+            // 词级前缀匹配（规则前缀自身也须 plain）
+            let Some(rule_words) = plain_shell_words(prefix) else {
+                continue;
+            };
+            if cmd_words.len() < rule_words.len() {
+                continue;
+            }
+            if cmd_words[..rule_words.len()] == rule_words[..] {
+                return Ok(Some(Verdict::Allow));
+            }
+        }
+        Ok(None)
     }
 
     /// ask-answer 端点回填（文本不走 Decision 通道）；false=等待项已消失，幂等丢弃。
