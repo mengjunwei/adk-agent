@@ -12,4 +12,4 @@ pub use dto::{
     ProbeResult, ProviderDto, ProviderUpsert, RunMessage, RunRequest, SessionDto, SessionPatch,
     SessionSettings, SteerRequest, TokenPair, UploadAck,
 };
-pub use sse::SseEvent;
+pub use sse::{RUN_HELD_REASON, SseEvent};

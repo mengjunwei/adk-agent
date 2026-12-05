@@ -146,12 +146,16 @@ pub fn plan(
     }
     for res in effective.tool_results() {
         let result_id = res.call_id.unwrap_or(res.name).to_string();
-        // is_error 由 response 形态判定：带非 null "error" 键视为失败
+        // is_error 由 response 形态判定：带非 null "error" 键视为失败；确认挂起响应
+        // （confirmation_pending_response 同形态，镜像 governance.rs:3455——"error"
+        // 键承载等待原因）不是工具失败，而是审批回路的挂起中间态（C2 修复：原实现
+        // 前端工具卡误报 failed，与随后到达的审批卡自相矛盾）
         let is_error = res
             .response
             .get("error")
             .map(|v| !v.is_null())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && !adk_core::is_confirmation_pending(res.response);
         out.push(Outbound {
             sse: Some(SseEvent::ToolCallFinished {
                 call_id: result_id.clone(),

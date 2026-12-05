@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::{ToolConfirmationDecision, ToolConfirmationHandler, ToolConfirmationRequest};
+use adk_core::{
+    EventActions, ToolConfirmationDecision, ToolConfirmationHandler, ToolConfirmationRequest,
+};
 use serde::{Deserialize, Serialize};
 use util::AppResult;
 use uuid::Uuid;
@@ -110,6 +112,61 @@ pub struct ApprovalCtx {
     pub owner_user_id: Uuid,
     pub session_id: Uuid,
     pub run_id: String,
+}
+
+/// 从工具执行上下文解析审批等待项的身份三元组 (tenant, owner, session)。
+///
+/// 装配口径（identity.rs）：app_name=tenant、user_id=会话属主、session_id=会话
+/// UUID 的字符串形式——解析失败按非法请求拒绝（不进裁决/不登记，fail-closed）。
+/// shell 审批包装（server-core）与 ask_user（builtin-tools）共用，等待项归属过滤
+/// （http-api approve/ask-answer 的 ownership 判定）的事实源。
+pub fn identity_from_ctx(ctx: &dyn adk_core::ToolContext) -> adk_core::Result<(Uuid, Uuid, Uuid)> {
+    match (
+        Uuid::parse_str(ctx.app_name()),
+        Uuid::parse_str(ctx.user_id()),
+        Uuid::parse_str(ctx.session_id()),
+    ) {
+        (Ok(t), Ok(u), Ok(s)) => Ok((t, u, s)),
+        _ => Err(adk_core::AdkError::new(
+            adk_core::ErrorComponent::Tool,
+            adk_core::ErrorCategory::InvalidInput,
+            "tool.approval.identity",
+            "会话/用户身份串非法，审批登记不可执行".to_string(),
+        )),
+    }
+}
+
+/// 工具内确认的统一事件流挂起入口（C1 修复：shell 审批包装与 ask_user 共用）。
+///
+/// 语义对齐框架确认流（镜像 governance.rs `confirm_tool_call` 的工具内形态 +
+/// llm_agent.rs:3754-3785 的 actions 消费）：
+/// ① 先查等待表已回填决定（resume 重入/早到回填场景）——有决定原样返回，调用方
+///    直接消费（Approve 执行 / Deny 拒绝），本轮不挂起；
+/// ② 无决定：按窄接口登记 pending（REST approve 回填的寻址事实源，同 call_id
+///    upsert 幂等）+ `set_actions(confirmation_actions)` 挂确认事件 actions——
+///    框架把调用置 Held、发确认事件并以挂起结束 run（SSE `approval_requested`
+///    由翻译层在确认事件上产生），返回 `None` 表调用方应以 pending 响应收尾。
+///
+/// 红线：本函数不阻塞等待决定（决定轮询由框架 resume 重入承担——新一轮 run 的
+/// RESUME HELD CALLS 段重新 dispatch 同一 call，工具再次进入本函数取决定）。
+pub async fn hold_or_take_decision(
+    store: Arc<dyn ApprovalStore>,
+    pending: ApprovalRequest,
+    request: ToolConfirmationRequest,
+    set_actions: impl FnOnce(EventActions),
+) -> adk_core::Result<Option<ApprovalDecision>> {
+    let call_id = pending.function_call_id.clone();
+    // ① resume/早到回填：决定已在等待表（REST approve 写回、工具未消费）→ 直接消费
+    if let Some(decision) = store.take_decision(&call_id).await.map_err(store_err)? {
+        return Ok(Some(decision));
+    }
+    // ② 登记 pending（upsert 幂等；同 call_id 已决条目由 store 保留语义兜底）
+    store.record_pending(pending).await.map_err(store_err)?;
+    // ③ 挂确认事件 actions：框架据此 Held + 发确认事件 + 挂起收尾（原始请求原样
+    //    上屏——function_call_id/args/acting/evidence 全保留，翻译层 SSE 与 resume
+    //    扫描同键）
+    set_actions(crate::ask_user::confirmation_actions(request));
+    Ok(None)
 }
 
 /// 审批桥：把 `ToolConfirmationHandler::decide` 接到窄 `ApprovalStore`。

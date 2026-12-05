@@ -111,7 +111,11 @@ export function useRunStream(
       bufferRef.current.thinking = '';
       const controller = new AbortController();
       abortRef.current = controller;
-      dispatch({ type: 'optimistic_user', text: prompt });
+      // 空文本 run = 审批回填后的 resume（框架 RESUME HELD CALLS 语义：空 user turn
+      // 不入历史、恢复已决的挂起调用）——不产 optimistic 气泡，避免 UI 出现空消息
+      if (prompt.length > 0) {
+        dispatch({ type: 'optimistic_user', text: prompt });
+      }
       await client.sseFetch(`/api/sessions/${sessionId}/run`, {
         // 请求体对齐 wire::dto::RunRequest：messages 数组（RunMessage{role,text}），无 prompt 字段
         json: { messages: [{ role: 'user', text: prompt }] },

@@ -287,6 +287,36 @@ fn tool_result_maps_to_finished_with_error_flag() {
 }
 
 #[test]
+fn confirmation_pending_result_is_not_an_error() {
+    // C2 修复回归：确认挂起响应（confirmation_pending_response 形态——"error" 键
+    // 承载等待原因）不是工具失败。原实现按"带 error 键"判 is_error=true，前端工具
+    // 卡误报 failed，与随后到达的审批卡自相矛盾。
+    let ev = Event {
+        llm_response: LlmResponse::new(Content {
+            role: "function".into(),
+            parts: vec![Part::FunctionResponse {
+                function_response: adk_core::FunctionResponseData::new(
+                    "shell",
+                    adk_core::confirmation_pending_response("Tool 'shell' 等待审批确认"),
+                ),
+                id: Some("call-hold".into()),
+                annotations: None,
+            }],
+        }),
+        ..event(Content::new("model").with_text(""), EventActions::default())
+    };
+    let mut deltas = EventTextDeltas::default();
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let finished = outs.iter().any(|o| match o.sse.as_ref() {
+        Some(SseEvent::ToolCallFinished {
+            call_id, is_error, ..
+        }) => call_id.as_str() == "call-hold" && !*is_error,
+        _ => false,
+    });
+    assert!(finished, "挂起结果下发 ToolCallFinished 且 is_error=false");
+}
+
+#[test]
 fn tool_confirmation_maps_to_approval_requested() {
     // ToolConfirmationRequest 无 Default（crates.io 3.0.0），全字段构造
     let actions = EventActions {

@@ -43,6 +43,11 @@ enum PumpOutcome {
     Completed,
     /// 流以 interrupted 事件结束 → RunInterrupted。
     Interrupted,
+    /// 挂起收尾（C2 修复）：流内出现确认事件（actions.tool_confirmation 携带，
+    /// 框架镜像 llm_agent.rs:282-297 confirmation_event 同事件形态）→ run 以
+    /// RunInterrupted{reason: RUN_HELD_REASON} 收尾且**不清审批等待表**——卡与
+    /// 等待项存活到回填后的 resume run。
+    Held,
     /// 失败：err 上抛；notified=true 表示 pump 内已下发过 RunError SSE（收尾不再重复）。
     Failed { err: AppError, notified: bool },
 }
@@ -196,8 +201,12 @@ impl AgentService {
         // ⑩ 统一清场（审批 pending 兜底取消，I2）前置到三臂终态之前：三臂 emit 的 `?`
         // 短路（SSE 客户端断连）不得跳过清场滞留幽灵 pending（终审必修项①）。pump 已
         // 返回即桥已退出、不会再产生新 pending，前置清场语义等价；清场失败仅告警，
-        // 不影响 outcome 返回。
-        self.clear_pending_approvals(tenant_id, session_id).await;
+        // 不影响 outcome 返回。挂起收尾（Held）例外：等待表条目是 REST approve 回填
+        // 的寻址事实源，必须存活到回填后的 resume run（C2 修复——原实现 run 以
+        // interrupted 收尾即清场，前端回填永远 4101）
+        if !matches!(outcome, PumpOutcome::Held) {
+            self.clear_pending_approvals(tenant_id, session_id).await;
+        }
         // ⑪ 三臂终态（每个终止形态只发一次终态 SSE）
         match outcome {
             PumpOutcome::Completed if !was_cancelled => {
@@ -231,25 +240,28 @@ impl AgentService {
                 }
                 Err(err)
             }
-            // 其余终局统一按中断收尾：cancel 命中（含流静默收束/带错终止）或上游 interrupted 事件
-            PumpOutcome::Interrupted | PumpOutcome::Completed | PumpOutcome::Failed { .. } => {
+            // 其余终局统一按中断收尾：cancel 命中（含流静默收束/带错终止）、上游
+            // interrupted 事件，或挂起等待审批（Held——reason 携带稳定标记供前端
+            // 区分挂起与真实中断，C2 修复）
+            PumpOutcome::Interrupted
+            | PumpOutcome::Completed
+            | PumpOutcome::Held
+            | PumpOutcome::Failed { .. } => {
                 let reason = if was_cancelled {
-                    "用户取消"
+                    "用户取消".to_string()
+                } else if matches!(outcome, PumpOutcome::Held) {
+                    wire::RUN_HELD_REASON.to_string()
                 } else {
-                    "上游中断"
+                    "上游中断".to_string()
                 };
                 self.emit(
                     session_id,
                     sink,
                     wire::SseEvent::RunInterrupted {
                         run_id: input.run_id.clone(),
-                        reason: reason.into(),
+                        reason: reason.clone(),
                     },
-                    row_lifecycle(
-                        EventKind::RUN_INTERRUPTED,
-                        &input.run_id,
-                        Some(reason.into()),
-                    ),
+                    row_lifecycle(EventKind::RUN_INTERRUPTED, &input.run_id, Some(reason)),
                 )
                 .await?;
                 Ok(())
@@ -401,6 +413,11 @@ impl AgentService {
         };
         let mut deltas = EventTextDeltas::default();
         let mut interrupted = false;
+        // 挂起检测（C2 修复）：确认事件（actions.tool_confirmation 携带）= run 以
+        // 挂起收尾（框架 confirmation_event 同事件形态，镜像 llm_agent.rs:282-297）。
+        // Held 优先于 interrupted——确认事件同时置 llm_response.interrupted，但语义
+        // 是"等待决定"而非中断。
+        let mut held = false;
         while let Some(item) = stream.next().await {
             let ev: Event = match item {
                 Ok(e) => e,
@@ -416,6 +433,9 @@ impl AgentService {
                     };
                 }
             };
+            if ev.actions.tool_confirmation.is_some() {
+                held = true;
+            }
             if ev.llm_response.interrupted {
                 interrupted = true;
             }
@@ -429,7 +449,9 @@ impl AgentService {
                 }
             }
         }
-        if interrupted {
+        if held {
+            PumpOutcome::Held
+        } else if interrupted {
             PumpOutcome::Interrupted
         } else {
             PumpOutcome::Completed

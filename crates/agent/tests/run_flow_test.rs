@@ -1234,3 +1234,135 @@ async fn emit_failure_at_finalization_still_clears_pending() {
         "终态 emit 失败短路后收尾清场必须已取消 pending（终审必修项①），残留 {left:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// C2 修复端到端：ask_user 挂起 → SSE 审批事件 → REST 同款回填 → resume 恢复
+// （真实 Runner 装配：builtin ask_user 工具经 registry 注入 AgentDeps.tools，
+// 审批等待表经 AgentDeps.approvals——与生产 serve 装配同构）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ask_user_hold_emits_approval_then_resume_completes() {
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let store: Arc<dyn tools::ApprovalStore> = Arc::new(MockApprovalStore::default());
+    let mut registry = tools::ToolRegistry::new();
+    registry.register(builtin_tools::ask_user_tool(Some(store.clone())));
+    let deps = setup(registry, Some(store.clone())).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    // 脚本：run1 触发 ask_user 调用（挂起）；run2 在恢复后回答
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-ask",
+        vec![
+            vec![final_call(
+                "ask_user",
+                serde_json::json!({ "question": "继续执行吗？" }),
+                "call-hold-1",
+            )],
+            vec![final_text("已获用户确认，任务继续", usage_15())],
+        ],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let svc = Arc::new(AgentService::new(deps));
+
+    // —— run1：工具挂起 → SSE approval_requested + 挂起终态（不清等待表）——
+    let mut sink1 = SharedSink::default();
+    svc.run(
+        tenant,
+        owner,
+        session,
+        run_input("run-hold", "问一下用户"),
+        &mut sink1,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("挂起 run 应正常收尾（非错误）：{e}"));
+    let evs1 = sink1.snapshot();
+    assert!(
+        evs1.iter().any(|ev| matches!(
+            ev,
+            SseEvent::ApprovalRequested {
+                function_call_id,
+                tool,
+                ..
+            } if function_call_id == "call-hold-1" && tool == "ask_user"
+        )),
+        "挂起 run 必须产生 SSE approval_requested（C2：此前等待表无条目、事件不产生），实际 {evs1:?}"
+    );
+    assert!(
+        evs1.iter().any(|ev| matches!(
+            ev,
+            SseEvent::ToolCallFinished {
+                call_id,
+                is_error,
+                ..
+            } if call_id == "call-hold-1" && !*is_error
+        )),
+        "挂起结果不得误报 is_error（挂起是审批回路中间态）"
+    );
+    assert!(
+        evs1.iter().any(|ev| matches!(
+            ev,
+            SseEvent::RunInterrupted { reason, .. }
+                if reason == wire::RUN_HELD_REASON
+        )),
+        "挂起收尾的终态必须携带稳定标记（前端据此保留审批卡）"
+    );
+    // 挂起 run 收尾不清等待表：条目存活可寻址回填（C2：原实现收尾即清场 → 4101）
+    let pending = store
+        .list_pending(tenant, Some(session))
+        .await
+        .unwrap_or_else(|e| panic!("list_pending 失败：{e}"));
+    assert_eq!(pending.len(), 1, "挂起收尾后等待表条目必须存活");
+    assert_eq!(pending[0].function_call_id, "call-hold-1");
+
+    // —— REST approve 端点同款回填（前端审批卡真实调用形态）——
+    let wrote = store
+        .decide_by_call("call-hold-1", tools::ApprovalDecision::Approve)
+        .await
+        .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
+    assert!(wrote, "按 SSE functionCallId 回填决定应成功");
+
+    // —— run2：空文本 resume run → 框架 RESUME HELD CALLS 重新 dispatch → 工具消费
+    //    决定返回确认 → 模型继续 → run_finished ——
+    let mut sink2 = SharedSink::default();
+    svc.run(
+        tenant,
+        owner,
+        session,
+        run_input("run-resume", ""),
+        &mut sink2,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("resume run 应正常收尾：{e}"));
+    let evs2 = sink2.snapshot();
+    assert!(
+        evs2.iter().any(|ev| matches!(
+            ev,
+            SseEvent::ToolCallFinished {
+                call_id,
+                is_error,
+                ..
+            } if call_id == "call-hold-1" && !*is_error
+        )),
+        "resume run 中挂起调用被重新 dispatch 并以确认结果收尾，实际 {evs2:?}"
+    );
+    assert!(
+        evs2.iter()
+            .any(|ev| matches!(ev, SseEvent::RunFinished { .. })),
+        "决定消费后 run 正常完成，实际 {evs2:?}"
+    );
+    // 决定已被工具消费（take-or-consume）：再次回填落 false（幂等语义）
+    let replay = store
+        .decide_by_call("call-hold-1", tools::ApprovalDecision::Approve)
+        .await
+        .unwrap_or_else(|e| panic!("二次回填失败：{e}"));
+    assert!(
+        !replay,
+        "决定已被 resume 消费，迟到回填落 false（MockApprovalStore 的 take 消费语义）"
+    );
+    llm::test_support::reset_default();
+}

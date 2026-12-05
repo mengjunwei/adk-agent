@@ -37,9 +37,17 @@ function ChatInner(props: { sessionId: string }) {
         // 对齐 wire::dto::ApprovalDecision{approvalId, approved}（camelCase）
         json: { approvalId: callId, approved: allow },
       })
+      .then(() => {
+        // 回填成功（允许/拒绝都一样）→ 立即发起 resume run：框架 RESUME HELD CALLS
+        // 段重新 dispatch 挂起调用并消费决定（C2 修复的闭合段——原实现回填后只能
+        // 等用户手发新消息才恢复，且挂起 run 收尾即清等待表使回填永远 4101）。
+        // 空文本 = 不带新用户输入的恢复 run。
+        return run.start('');
+      })
       .catch(() => {
         // run 已结束竞态：服务端按幂等键丢弃并回执 200+4101（设计 §4.1，经 httpFetch
-        // 归一为 ApiError）——前端不恢复卡片防重复审批
+        // 归一为 ApiError）——前端不恢复卡片防重复审批；resume 中的 SSE 错误同样在此
+        // 兜底不阻断 UI
       })
       .finally(() => {
         setApprovalBusy(false);

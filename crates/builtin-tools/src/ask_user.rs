@@ -1,30 +1,105 @@
 //! ask_user 工具：经 ToolContext::set_actions 挂 tool_confirmation，进入审批回路。
-//! 请求体由 tools::ask_user_request 统一构造（Task 4 定稿，避免重复拼装）。
+//!
+//! C2 修复（挂起生命周期）：工具挂确认事件 actions 的同时**自行登记审批等待表**
+//! （注入窄接口 `tools::ApprovalStore`）——等待表条目是 REST approve/ask-answer
+//! 回填的寻址事实源；此前条目只由 `AdkConfirmationBridge` 在 governed resume 被
+//! 询问时登记，而本项目确认策略恒 Never（builder.rs），桥从不被询问 → 等待表无
+//! 条目 → 前端回填落 4101。工具同时承担 resume 重入的决定消费：新一轮 run 的
+//! RESUME HELD CALLS 段重新 dispatch 本工具（框架镜像 llm_agent.rs:4154-4196），
+//! 经 `tools::hold_or_take_decision` 取走已回填决定。
+//!
+//! 确认请求携带 acting（ctx.acting_context）与 origin（ToolOrigin::of(self)）：
+//! 框架 resume 校验（镜像 governance.rs `resume_mismatch`）要求 hold 记录发起
+//! agent 与工具声明摘要，缺任一即拒绝恢复（"does not record which agent/tool"）。
+//! FunctionTool 闭包拿不到自身 `ToolOrigin`，故以自定义 Tool 实现替代。
 use std::sync::Arc;
 
-use adk_core::{Tool, ToolContext, ToolEffect};
-use adk_tool::FunctionTool;
+use adk_core::{Tool, ToolConfirmationRequest, ToolContext, ToolOrigin};
 use serde_json::{Value, json};
-use tools::ask_user_request;
+use tools::{ApprovalRequest, ApprovalStore, confirmation_actions, hold_or_take_decision};
 
-pub fn ask_user_tool() -> Arc<dyn Tool> {
-    Arc::new(
-        FunctionTool::new(
-            "ask_user",
-            "向用户提问并等待确认（触发审批回路）",
-            move |ctx: Arc<dyn ToolContext>, args: Value| {
-                let ctx = ctx.clone();
-                async move {
-                    let question = args
-                        .get("question")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    let actions = ask_user_request(ctx.function_call_id(), "ask_user", question);
-                    ctx.set_actions(actions);
-                    Ok(json!({ "status": "pending", "question": question }))
+/// ask_user 工具：向用户提问并等待确认（触发审批回路）。
+pub struct AskUserTool {
+    approvals: Option<Arc<dyn ApprovalStore>>,
+}
+
+impl AskUserTool {
+    pub fn new(approvals: Option<Arc<dyn ApprovalStore>>) -> Self {
+        Self { approvals }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for AskUserTool {
+    fn name(&self) -> &str {
+        "ask_user"
+    }
+
+    fn description(&self) -> &str {
+        "向用户提问并等待确认（触发审批回路）"
+    }
+
+    async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
+        let question = args
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let request = ToolConfirmationRequest {
+            tool_name: self.name().to_string(),
+            function_call_id: Some(ctx.function_call_id().to_string()),
+            args: json!({ "question": question }),
+            // resume 校验（governance.rs resume_mismatch）的发起 agent 记录
+            acting: Some(Box::new(ctx.acting_context().clone())),
+            // resume 校验的工具发布者 + 声明摘要（本工具声明固定，跨 run 确定性）
+            origin: Some(ToolOrigin::of(self)),
+            evidence: Vec::new(),
+        };
+        match &self.approvals {
+            Some(store) => {
+                // 挂起或消费决定（resume 重入）——统一走事件流挂起入口
+                let (tenant, owner, session) = tools::identity_from_ctx(ctx.as_ref())?;
+                let pending = ApprovalRequest {
+                    request_id: uuid::Uuid::now_v7(),
+                    tenant_id: tenant,
+                    owner_user_id: owner,
+                    session_id: session,
+                    run_id: ctx.invocation_id().to_string(),
+                    function_call_id: ctx.function_call_id().to_string(),
+                    tool: self.name().to_string(),
+                    preview: json!({ "question": question }).to_string(),
+                    created_at: chrono::Utc::now(),
+                };
+                let store = Arc::clone(store);
+                match hold_or_take_decision(store, pending, request, |a| ctx.set_actions(a)).await?
+                {
+                    Some(tools::ApprovalDecision::Approve) => Ok(json!({
+                        "status": "ok",
+                        "answer": "用户已确认",
+                        "question": question,
+                    })),
+                    Some(tools::ApprovalDecision::Deny { reason }) => Err(adk_core::AdkError::new(
+                        adk_core::ErrorComponent::Tool,
+                        adk_core::ErrorCategory::Unavailable,
+                        "tool.ask_user.denied",
+                        format!("用户拒绝回答：{reason}"),
+                    )),
+                    // 已挂起：框架持有调用等待决定，工具以 pending 响应收尾
+                    None => Ok(adk_core::confirmation_pending_response(
+                        "Tool 'ask_user' 等待用户回复",
+                    )),
                 }
-            },
-        )
-        .with_effect(ToolEffect::NonIdempotent),
-    )
+            }
+            None => {
+                // 审批域缺席：仅挂事件 actions（框架挂起流照走，无回填通道）
+                ctx.set_actions(confirmation_actions(request));
+                Ok(json!({ "status": "pending", "question": question }))
+            }
+        }
+    }
+}
+
+/// 装配便捷入口（保留原函数名：lib.rs build_registry 与测试共用）。
+pub fn ask_user_tool(approvals: Option<Arc<dyn ApprovalStore>>) -> Arc<dyn Tool> {
+    Arc::new(AskUserTool::new(approvals))
 }

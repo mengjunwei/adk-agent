@@ -57,6 +57,12 @@ function nextId(prefix: string): string {
   return `${prefix}-${seq}`;
 }
 
+// run 挂起收尾的终态标记（C2 修复）：与 wire crate 的 RUN_HELD_REASON 常量同源
+// 对齐（"等待审批确认"）。挂起形态复用 run_interrupted 终态（框架确认事件同时置
+// interrupted），但审批卡与等待表条目必须存活到回填后的 resume run——只有真实
+// 中断（用户取消/上游中断）才清卡。
+export const RUN_HELD_REASON = '等待审批确认';
+
 function endStreaming(items: UiItem[]): UiItem[] {
   return items.map((it) =>
     it.kind === 'message' && it.streaming ? { ...it, streaming: false } : it,
@@ -165,7 +171,11 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         running: false,
         activeRunId: null,
         items: endStreaming(state.items),
-        pendingApproval: null,
+        // 挂起等待审批的收尾（reason=RUN_HELD_REASON，wire RUN_HELD_REASON 对齐）
+        // 不清卡：审批卡存活到回填后的 resume run；真实中断（用户取消/上游中断）
+        // 仍然清卡（后端已随非挂起收尾清空等待表，留卡只会 4101）
+        pendingApproval:
+          event.reason === RUN_HELD_REASON ? state.pendingApproval : null,
       };
     default:
       return state;

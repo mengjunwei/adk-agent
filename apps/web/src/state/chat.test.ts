@@ -134,6 +134,27 @@ describe('applySseEvent 缺口事件', () => {
     const first = s.items[0];
     if (first?.kind === 'message') expect(first.streaming).toBe(false);
   });
+
+  it('run_interrupted 挂起收尾（等待审批确认）保留审批卡（C2：卡存活到回填后的 resume）', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, {
+      type: 'approval_requested',
+      runId: 'r-1',
+      functionCallId: 'call-hold',
+      tool: 'shell',
+      preview: 'rm -rf /tmp/x',
+    });
+    // 挂起终态复用 run_interrupted，reason 携带 wire RUN_HELD_REASON 稳定标记
+    s = applySseEvent(s, {
+      type: 'run_interrupted',
+      runId: 'r-1',
+      reason: '等待审批确认',
+    });
+    expect(s.running).toBe(false);
+    expect(s.activeRunId).toBeNull();
+    expect(s.pendingApproval).not.toBeNull();
+    expect(s.pendingApproval?.callId).toBe('call-hold');
+  });
 });
 
 describe('replayToItems', () => {

@@ -66,6 +66,7 @@ audit = { workspace = true, optional = true }  # Inner.audit 直填（ledger ⑤
 mcp-admin = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+chrono.workspace = true             # ApprovalRequest.created_at（shell Ask 等待表登记）
 sea-orm.workspace = true            # tenants::Entity::find（缺省租户解析）
 uuid.workspace = true
 tokio.workspace = true
@@ -73,3 +74,9 @@ tokio-util.workspace = true
 axum.workspace = true
 futures.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+# shell Ask 事件流路径测试（src 内嵌 #[cfg(test)]）：SQLite 夹具（adjudicate 查
+# shell_rules/approval_rules 表）+ 迁移建全表
+db-core = { workspace = true, features = ["test-support"] }
+db-migration.workspace = true

@@ -289,8 +289,20 @@ impl ApprovalStore for ApprovalGateImpl {
                 "审批等待表已满（上限 {WAITING_CAP}），拒绝登记"
             )));
         }
+        // 已决条目保留（C2③）：同 (tenant, call_id) 的旧条目已写 decided（用户已
+        // 回填、桥/工具尚未 take 走）时，同 call_id 的新登记直接放弃——resume 重入
+        // /桥重试场景的 upsert 不得物理删除已回填未消费的决定（早到回填丢失缺陷）
+        let key = (req.tenant_id, req.function_call_id.clone());
+        if let Some(old_id) = t.by_call.get(&key)
+            && t.waiting
+                .get(old_id)
+                .is_some_and(|slot| slot.decided.is_some())
+        {
+            return Ok(());
+        }
         // upsert 幂等：同 (tenant_id, call_id) 重登记先清旧索引（request_id 变化时旧
-        // 条目被新条目取代，桥重试/恢复场景不产生第二条）
+        // 条目被新条目取代，桥重试/恢复场景不产生第二条；已决旧条目已被上方保留分支
+        // 拦截，此处清掉的只剩未决条目）
         if let Some(old) = t
             .by_call
             .insert(

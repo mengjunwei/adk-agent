@@ -162,7 +162,9 @@ async fn shell_passes_cwd_and_timeout_to_executor() {
 
 #[tokio::test]
 async fn ask_user_sets_tool_confirmation_action() {
-    let tool = ask_user_tool();
+    // None = 审批域缺席的降级形态：仍挂 tool_confirmation（框架挂起流照走），
+    // 无等待表登记（审批域装配侧覆盖完整闭环，run_flow_test C2 端到端）
+    let tool = ask_user_tool(None);
     let ctx = Arc::new(CaptureCtx::new());
     let out = tool
         .execute(ctx.clone(), serde_json::json!({"question": "确认删除？"}))
