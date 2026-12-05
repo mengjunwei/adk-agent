@@ -38,8 +38,9 @@ impl ErrorCode {
     pub const OBJECT_STORE_FAILURE: i32 = 9102;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct ErrorEnvelope {
     pub code: i32,
     pub message: String,
