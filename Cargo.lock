@@ -2615,6 +2615,9 @@ version = "0.1.0"
 dependencies = [
  "adk-core",
  "adk-tool",
+ "async-trait",
+ "dashmap",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
