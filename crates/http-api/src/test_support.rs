@@ -229,6 +229,8 @@ pub fn mock_agent_echo(
         leases,
         approval_timeout: std::time::Duration::from_secs(30),
         window_slot: None,
+        // 无人值守 run store（Task 5）：http-api 测试为 attended 路径，恒 None
+        durable_runs: None,
     }))
 }
 

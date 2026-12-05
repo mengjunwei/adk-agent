@@ -81,6 +81,11 @@ pub struct AgentDeps {
     /// 动态窗口槽（best-practices §3.6）：assemble 写、get_context_remaining 读；
     /// None=未接线（工具不注册、预压缩退化为纯字符估算）
     pub window_slot: Option<crate::window::SharedWindowSlot>,
+    /// 无人值守 run store（goal P1 Task 5）：attended 在线路径恒 None（语义不变）；
+    /// 装配 Some 时 build_runner 挂 durable_run_store——Runner::interrupt 直通
+    /// request_cancel 该会话未完结 durable runs（adk-runner runner.rs:3027），
+    /// 在线用户 cancel 即可打断无人值守轮。Task 9 server-core 装配传真值。
+    pub durable_runs: Option<Arc<dyn adk_core::DurableRunStore>>,
 }
 
 /// 一次 run 的输入（wire::RunRequest 的内核侧形态）。

@@ -317,6 +317,9 @@ pub(crate) async fn build_domain_services(
         leases,
         approval_timeout: std::time::Duration::from_secs(120),
         window_slot: Some(window_slot),
+        // 无人值守 run store（goal P1 Task 5）：装配挂点就位，Task 9 接线
+        // run_store_factory 传真值（solo 独立文件 adk-runs.db / cluster 共享库 URL）
+        durable_runs: None,
     }));
     // 能力清单（⑧ 段前半，随 feature 收敛；agent/auth 恒在）
     let mut capabilities = vec!["agent".to_string(), "auth".to_string()];

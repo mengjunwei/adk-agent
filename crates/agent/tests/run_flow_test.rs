@@ -261,6 +261,8 @@ async fn setup(
         )))),
         approval_timeout: Duration::from_secs(30),
         window_slot: None,
+        // 无人值守 run store（Task 5）：本测试为 attended 路径，恒 None
+        durable_runs: None,
     }
 }
 

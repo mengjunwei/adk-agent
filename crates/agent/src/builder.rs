@@ -32,6 +32,10 @@ pub struct AgentBuildContext {
     /// 阈值必须低于 runner 的 0.8×窗口才有意义）。None=不启用（runner 兜底）。
     pub summarizing_history_compactor:
         Option<crate::history_compactor::SummarizingHistoryProcessor>,
+    /// 无人值守 run store（goal P1 Task 5，AgentDeps 经 service::build_context 透传）：
+    /// Some 时 build_runner 挂 `durable_run_store`（adk-runner builder.rs:531 一行挂点）；
+    /// None=不挂（attended 在线路径，语义不变）。
+    pub durable_runs: Option<Arc<dyn adk_core::DurableRunStore>>,
 }
 
 impl AgentBuildContext {
@@ -107,6 +111,11 @@ pub async fn build_runner(
     if let Some(cc) = ctx.context_compaction {
         // feature context-compaction 门控（根 Cargo.toml 已启用）
         b = b.context_compaction(cc);
+    }
+    // 无人值守挂点（goal P1 Task 5）：挂上后 Runner::interrupt 直通 request_cancel
+    // 该会话未完结 durable runs（adk-runner runner.rs:3027）——goal 消费端零改动的前提
+    if let Some(store) = ctx.durable_runs {
+        b = b.durable_run_store(store);
     }
     b.build()
         .map_err(|e| AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message)))

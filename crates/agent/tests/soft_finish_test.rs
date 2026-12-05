@@ -91,6 +91,8 @@ async fn setup() -> AgentDeps {
         )))),
         approval_timeout: Duration::from_secs(30),
         window_slot: None,
+        // 无人值守 run store（Task 5）：本测试为 attended 路径，恒 None
+        durable_runs: None,
     }
 }
 
@@ -244,6 +246,7 @@ async fn wrapper_identity_matches_inner() {
         events_compaction: None,
         context_compaction: None,
         summarizing_history_compactor: None,
+        durable_runs: None,
     };
     let inner = agent::build_agent(ctx)
         .await

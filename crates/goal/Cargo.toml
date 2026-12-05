@@ -22,7 +22,9 @@ wire.workspace = true
 sea-orm.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-# 本 crate 代码暂不直接消费（run store 工厂在后续任务接入）；
+# run store 工厂消费面：DurableRunStore trait 类型出口 + adk-session SqliteRunStore 构造器
+adk-core.workspace = true
+# 本 crate 代码暂不直接消费（worker 循环在后续任务接入）；
 # 声明依赖仅为 postgres feature 透传链路（Task 1 根声明承接点）
 adk-session.workspace = true
 
@@ -33,3 +35,10 @@ db-migration.workspace = true
 db-core = { workspace = true, features = ["test-support"] }
 sea-orm.workspace = true
 uuid.workspace = true
+# run store 工厂测试：装配挂点（build_agent/build_runner）与测试替身
+agent.workspace = true
+tools.workspace = true
+adk-core.workspace = true
+adk-model.workspace = true
+config.workspace = true
+serde_json.workspace = true

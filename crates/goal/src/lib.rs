@@ -10,6 +10,7 @@
 //! feature：`postgres = ["adk-session/postgres"]`——postgres run store 由 cluster
 //! 链透传开启，默认面零泄漏（solo 依赖图不含 sqlx-postgres）。
 
+pub mod run_store_factory;
 pub mod status;
 pub mod store;
 

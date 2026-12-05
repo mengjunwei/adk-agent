@@ -2815,12 +2815,18 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "goal"
 version = "0.1.0"
 dependencies = [
+ "adk-core",
+ "adk-model",
  "adk-session",
+ "agent",
  "chrono",
+ "config",
  "db-core",
  "db-migration",
  "sea-orm",
+ "serde_json",
  "tokio",
+ "tools",
  "util",
  "util-id",
  "uuid",
