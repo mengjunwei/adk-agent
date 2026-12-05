@@ -49,6 +49,7 @@ fn all_thirteen_variants_use_snake_case_tag() {
         },
         SseEvent::ApprovalRequested {
             run_id: "r".into(),
+            function_call_id: "call-1".into(),
             tool: "shell".into(),
             preview: "rm -rf /tmp/x".into(),
         },
@@ -90,6 +91,26 @@ fn context_usage_serializes_camel_case_fields() {
         delta: String::new(),
     });
     assert!(matches!(back, SseEvent::ContextUsage { .. }));
+}
+
+#[test]
+fn approval_requested_carries_function_call_id() {
+    // 终审 F1：审批寻址统一键 functionCallId（桥登记/事件/REST 回填同键），
+    // serde camelCase 字段名定稿（前端以该键寻址 approve，不再以 runId 假寻址）
+    let e = SseEvent::ApprovalRequested {
+        run_id: "r-1".into(),
+        function_call_id: "call_abc".into(),
+        tool: "shell".into(),
+        preview: "ls".into(),
+    };
+    let j = serde_json::to_value(&e).unwrap_or_default();
+    assert_eq!(j["type"], "approval_requested");
+    assert_eq!(j["runId"], "r-1");
+    assert_eq!(j["functionCallId"], "call_abc");
+    let back: SseEvent = serde_json::from_value(j).unwrap_or(SseEvent::TextDelta {
+        delta: String::new(),
+    });
+    assert!(matches!(back, SseEvent::ApprovalRequested { .. }));
 }
 
 #[test]

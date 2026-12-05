@@ -3,6 +3,7 @@
 //! 审计中间件。
 //! 风格约束：测试体内禁 unwrap()/expect()——构造与请求错误一律
 //! `unwrap_or_else(|e| panic!("...: {e}"))` 或 `unwrap_or_default()` 透出（workspace lints）。
+use adk_core::ToolConfirmationHandler; // AdkConfirmationBridge::decide 的 trait 源
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use sea_orm::ActiveModelTrait;
@@ -458,6 +459,103 @@ async fn run_sse_end_to_end_with_mock_llm() {
         .cloned()
         .unwrap_or_default();
     assert!(!items.is_empty(), "回放必须有事件");
+}
+
+/// 终审 F1 放行链路端到端：桥 decide 挂起（真实 call_id）→ approve 端点以
+/// approvalId=callId 寻址回填（前端审批卡真实调用形态）→ 桥轮询取到 Approve——
+/// 放行链路闭合（修复前：前端只能以 runId 寻址 → 查无 pending → 4101 假回执 →
+/// 桥 60s 超时 Deny）；二次回填同 callId 落 4101 幂等（run 收尾清场后）。
+#[tokio::test]
+async fn approve_by_call_id_closes_release_loop() {
+    let (mut st, tenant) = http_api::test_support::minimal_state().await;
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(st.db.clone(), tenant));
+    st.inject_approval(gate.clone());
+    let app = http_api::build_router(st.clone());
+    let token = login_token(&app).await;
+
+    // 属主取 tester 本人（me 端点）：桥登记 owner 与 principal 一致，走 owner==user 放行路径
+    let resp = send(&app, empty_req(Method::GET, "/api/auth/me", Some(&token))).await;
+    let json = body_json(resp, 65536).await;
+    let owner = uuid::Uuid::parse_str(json["data"]["userId"].as_str().unwrap_or_default())
+        .ok()
+        .unwrap_or_else(|| panic!("me 端点必须返回合法 userId"));
+
+    // 桥挂起：真实 call_id 的工具确认（Windows 桌面 sandbox 占位 → Ask 的人工审批形态）
+    let session_id = uuid::Uuid::now_v7();
+    let store = gate.for_session(session_id, owner);
+    let ctx = tools::ApprovalCtx {
+        tenant_id: tenant,
+        owner_user_id: owner,
+        session_id,
+        run_id: "run-e2e".into(),
+    };
+    let bridge = tools::AdkConfirmationBridge::new(store, ctx, std::time::Duration::from_secs(5))
+        .with_poll_interval(std::time::Duration::from_millis(5));
+    let confirm = adk_core::ToolConfirmationRequest::new(
+        "shell",
+        serde_json::json!({ "command": "rm -rf /tmp/x" }),
+    )
+    .with_function_call_id("call-e2e-1");
+    let bridge_task = tokio::spawn(async move { bridge.decide(&confirm).await });
+
+    // 等桥按 call_id 登记 pending（轮询归属命中）
+    let mut registered = false;
+    for _ in 0..200 {
+        if tools::ApprovalStore::ownership_by_call(gate.as_ref(), "call-e2e-1")
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            registered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(registered, "桥必须先按 call_id 登记 pending");
+
+    // 前端审批卡真实调用形态：approvalId = SSE functionCallId（允许）
+    let approve = json_req(
+        Method::POST,
+        &format!("/api/runs/{}/approve", uuid::Uuid::now_v7()),
+        Some(&token),
+        r#"{"approvalId":"call-e2e-1","approved":true}"#.into(),
+    );
+    let resp = send(&app, approve).await;
+    assert_eq!(resp.status(), StatusCode::OK, "放行回执 HTTP 200");
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], 0, "callId 寻址回填成功（code=0 信封）");
+
+    // 桥轮询取到决定 → 放行（修复前此处 60s 超时 Deny）
+    let decision = bridge_task
+        .await
+        .unwrap_or_else(|e| panic!("桥任务 join 失败: {e}"))
+        .ok()
+        .unwrap_or_else(|| panic!("桥 decide 失败"));
+    assert_eq!(
+        decision,
+        adk_core::ToolConfirmationDecision::Approve,
+        "放行链路闭合：桥取到 Approve 而非超时 Deny"
+    );
+
+    // run 收尾清场（AgentService::clear_pending_approvals 同款，cancel_pending）
+    assert!(
+        tools::ApprovalStore::cancel_pending(gate.as_ref(), "call-e2e-1")
+            .await
+            .unwrap_or(false),
+        "run 收尾清场命中"
+    );
+
+    // 假回执回归：清场后再次回填同 callId → 4101 幂等（不复活、不重复放行）
+    let replay = json_req(
+        Method::POST,
+        &format!("/api/runs/{}/approve", uuid::Uuid::now_v7()),
+        Some(&token),
+        r#"{"approvalId":"call-e2e-1","approved":true}"#.into(),
+    );
+    let resp = send(&app, replay).await;
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], 4101, "决定已消费，迟到回填幂等丢弃");
 }
 
 // ---------------------------------------------------------------------------

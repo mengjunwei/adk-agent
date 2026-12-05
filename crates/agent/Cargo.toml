@@ -39,6 +39,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 llm = { workspace = true, features = ["test-support"] }
+builtin-tools.workspace = true      # ask_user 挂起→回填→resume 恢复端到端（C2 修复闭环）
 # 三库贯通矩阵（three_db_test）：postgres/mysql 驱动仅测试期编译（#[ignore] + env 门控），
 # SQLite（default）为主路径随时可跑
 db-core = { workspace = true, features = ["test-support", "postgres", "mysql"] }

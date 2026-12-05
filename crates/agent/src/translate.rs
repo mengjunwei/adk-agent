@@ -146,12 +146,16 @@ pub fn plan(
     }
     for res in effective.tool_results() {
         let result_id = res.call_id.unwrap_or(res.name).to_string();
-        // is_error 由 response 形态判定：带非 null "error" 键视为失败
+        // is_error 由 response 形态判定：带非 null "error" 键视为失败；确认挂起响应
+        // （confirmation_pending_response 同形态，镜像 governance.rs:3455——"error"
+        // 键承载等待原因）不是工具失败，而是审批回路的挂起中间态（C2 修复：原实现
+        // 前端工具卡误报 failed，与随后到达的审批卡自相矛盾）
         let is_error = res
             .response
             .get("error")
             .map(|v| !v.is_null())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && !adk_core::is_confirmation_pending(res.response);
         out.push(Outbound {
             sse: Some(SseEvent::ToolCallFinished {
                 call_id: result_id.clone(),
@@ -170,16 +174,25 @@ pub fn plan(
     // ③ 审批确认（与 REST approve 组成回路）
     if let Some(req) = &effective.actions.tool_confirmation {
         let preview = preview_governor().govern(&req.args.to_string());
+        // 审批寻址统一键（终审 F1）：桥登记 pending / SSE 事件 / REST approve 回填
+        // 同用 function_call_id 寻址。None（Gemini 类无 id 模型）回落 anon-{uuid}，
+        // 与桥 AdkConfirmationBridge 同规则——两侧独立生成无法对齐，该回落值仅作
+        // 事件/落库关联展示，真实放行依赖桥侧登记键（超时 Deny 兜底）。
+        let call_id = req
+            .function_call_id
+            .clone()
+            .unwrap_or_else(|| format!("anon-{}", uuid::Uuid::now_v7()));
         out.push(Outbound {
             sse: Some(SseEvent::ApprovalRequested {
                 run_id: run_id.to_string(),
+                function_call_id: call_id.clone(),
                 tool: req.tool_name.clone(),
                 preview,
             }),
             row: Some(row_json(
                 EventKind::APPROVAL_REQUESTED,
                 &req.tool_name,
-                req.args.clone(),
+                serde_json::json!({ "functionCallId": call_id, "args": req.args.clone() }),
             )),
         });
     }

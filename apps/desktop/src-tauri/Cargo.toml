@@ -1,0 +1,33 @@
+[package]
+name = "adk-desktop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+default-run = "adk-desktop"
+
+[lints]
+workspace = true
+
+[lib]
+name = "adk_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+tauri.workspace = true
+# 内嵌服务：default = V1 全量能力域 feature + solo profile 装配（计划 4 产出，
+# 设计 §1.3：apps/desktop 发布产物 = default 全量，sandbox-* 按 target 自动三选一）
+server-core.workspace = true
+config.workspace = true
+util.workspace = true
+tokio.workspace = true
+# serve 关停令牌对齐 phase4 定稿契约（tokio_util::sync::CancellationToken）
+tokio-util.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

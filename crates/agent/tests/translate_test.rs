@@ -287,6 +287,36 @@ fn tool_result_maps_to_finished_with_error_flag() {
 }
 
 #[test]
+fn confirmation_pending_result_is_not_an_error() {
+    // C2 修复回归：确认挂起响应（confirmation_pending_response 形态——"error" 键
+    // 承载等待原因）不是工具失败。原实现按"带 error 键"判 is_error=true，前端工具
+    // 卡误报 failed，与随后到达的审批卡自相矛盾。
+    let ev = Event {
+        llm_response: LlmResponse::new(Content {
+            role: "function".into(),
+            parts: vec![Part::FunctionResponse {
+                function_response: adk_core::FunctionResponseData::new(
+                    "shell",
+                    adk_core::confirmation_pending_response("Tool 'shell' 等待审批确认"),
+                ),
+                id: Some("call-hold".into()),
+                annotations: None,
+            }],
+        }),
+        ..event(Content::new("model").with_text(""), EventActions::default())
+    };
+    let mut deltas = EventTextDeltas::default();
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let finished = outs.iter().any(|o| match o.sse.as_ref() {
+        Some(SseEvent::ToolCallFinished {
+            call_id, is_error, ..
+        }) => call_id.as_str() == "call-hold" && !*is_error,
+        _ => false,
+    });
+    assert!(finished, "挂起结果下发 ToolCallFinished 且 is_error=false");
+}
+
+#[test]
 fn tool_confirmation_maps_to_approval_requested() {
     // ToolConfirmationRequest 无 Default（crates.io 3.0.0），全字段构造
     let actions = EventActions {
@@ -303,10 +333,14 @@ fn tool_confirmation_maps_to_approval_requested() {
     let ev = event(Content::new("model").with_text(""), actions);
     let mut deltas = EventTextDeltas::default();
     let outs = plan(&ev, "run-1", &mut deltas, 128_000);
-    assert!(
-        outs.iter()
-            .any(|o| matches!(o.sse, Some(SseEvent::ApprovalRequested { .. })))
-    );
+    // 终审 F1：事件携带审批寻址统一键 functionCallId（与桥登记/REST 回填同键）
+    let carried = outs.iter().any(|o| match o.sse.as_ref() {
+        Some(SseEvent::ApprovalRequested {
+            function_call_id, ..
+        }) => function_call_id == "call-9",
+        _ => false,
+    });
+    assert!(carried, "ApprovalRequested 携带 function_call_id=call-9");
     assert!(outs.iter().any(|o| {
         o.row
             .as_ref()
@@ -323,6 +357,47 @@ fn tool_confirmation_maps_to_approval_requested() {
         })
         .unwrap_or_else(|| panic!("APPROVAL_REQUESTED 行必产"));
     assert_eq!(row.text.as_deref(), Some("shell"));
+    // 落库 meta 同步携带 functionCallId（终审 F1：回放/检索可关联审批寻址键）
+    let meta_call = row
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("functionCallId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(meta_call, "call-9", "落库 meta 携带 functionCallId");
+}
+
+#[test]
+fn tool_confirmation_without_call_id_falls_back_to_anon() {
+    // function_call_id=None（Gemini 类无 id 模型）：事件回落 anon-{uuid}，与桥
+    // AdkConfirmationBridge 同规则（两 UUID 独立生成不对齐——仅展示关联，放行
+    // 依赖桥侧登记键，超时 Deny 兜底）
+    let actions = EventActions {
+        tool_confirmation: Some(adk_core::ToolConfirmationRequest {
+            tool_name: "shell".into(),
+            function_call_id: None,
+            args: serde_json::json!({ "command": "ls" }),
+            acting: None,
+            origin: None,
+            evidence: vec![],
+        }),
+        ..EventActions::default()
+    };
+    let ev = event(Content::new("model").with_text(""), actions);
+    let mut deltas = EventTextDeltas::default();
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let call_id = outs.iter().find_map(|o| match o.sse.as_ref() {
+        Some(SseEvent::ApprovalRequested {
+            function_call_id, ..
+        }) => Some(function_call_id.clone()),
+        _ => None,
+    });
+    let call_id = call_id.unwrap_or_else(|| panic!("审批事件必产"));
+    assert!(
+        call_id.starts_with("anon-"),
+        "None 回落 anon- 前缀（与桥同规则）：{call_id}"
+    );
 }
 
 #[test]

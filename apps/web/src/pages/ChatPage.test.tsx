@@ -1,0 +1,142 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { ChatPage } from '@/pages/ChatPage';
+import { ApiClientProvider } from '@/api/context';
+import { ApiClient } from '@/api/client';
+import type { SseEvent } from '@/api/types';
+
+// jsdom 无布局引擎：滚动容器 clientWidth/clientHeight 恒 0，TanStack Virtual 挂载后
+// 首次量测（getRect）会把视口裁成 0 高（initialRect 被覆盖）→ 无可见虚拟行、消息不渲染。
+// stub 出非零视口让虚拟行得以渲染（与 TanStack Virtual 官方测试同款手法；仅本文件生效）
+beforeAll(() => {
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 600 });
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, value: 800 });
+});
+
+type SseHandler = (event: SseEvent) => void;
+
+/** 路由化 mock：直接在 ApiClient 层短路（GET 会话/事件返回历史，run 流捕获回调句柄）。 */
+function makeClient(events: string) {
+  const sseHandlers: SseHandler[] = [];
+  const calls: Array<{ path: string; json: unknown }> = [];
+  const client = {
+    httpFetch: vi.fn(async (path: string, init?: { json?: unknown }) => {
+      calls.push({ path, json: init?.json });
+      if (path.endsWith('/api/sessions/s-1')) {
+        return { id: 's-1', title: '测试会话' };
+      }
+      if (path.includes('/events')) {
+        return JSON.parse(events).data;
+      }
+      return null;
+    }),
+    sseFetch: vi.fn((_path: string, opts: { json: unknown; onEvent: SseHandler }) => {
+      calls.push({ path: '/api/sessions/s-1/run', json: opts.json });
+      sseHandlers.push(opts.onEvent);
+      return Promise.resolve();
+    }),
+  } as unknown as ApiClient;
+  return { client, calls, emit: (e: SseEvent) => sseHandlers.forEach((h) => h(e)) };
+}
+
+const EMPTY_EVENTS = JSON.stringify({
+  code: 0,
+  message: 'ok',
+  data: {
+    items: [
+      {
+        ordinal: 1,
+        kind: 'message',
+        role: 1,
+        text: '帮我修这个 bug',
+        createdAt: '2026-11-22T08:00:00Z',
+      },
+      {
+        ordinal: 2,
+        kind: 'message',
+        role: 2,
+        text: '好的，正在修复。',
+        createdAt: '2026-11-22T08:00:05Z',
+      },
+    ],
+    nextCursor: null,
+  },
+});
+
+function renderChat(client: ApiClient) {
+  return render(
+    <ApiClientProvider client={client}>
+      <MemoryRouter initialEntries={['/sessions/s-1']}>
+        <Routes>
+          <Route path="/sessions/:id" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>
+    </ApiClientProvider>,
+  );
+}
+
+describe('ChatPage', () => {
+  it('渲染历史回放消息', async () => {
+    const { client } = makeClient(EMPTY_EVENTS);
+    renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    expect(screen.getByText('好的，正在修复。')).toBeInTheDocument();
+  });
+
+  it('流式 text_delta 增量渲染到 assistant 气泡', async () => {
+    const { client, emit } = makeClient(
+      JSON.stringify({ code: 0, message: 'ok', data: { items: [], nextCursor: null } }),
+    );
+    renderChat(client);
+    const box = await screen.findByRole('textbox', { name: '消息输入框' });
+    // 现状对齐：emit 经 useRunStream.start 注册的 onEvent 通道进入 reducer，
+    // 无在途 run 时通道为空——先发送一条消息建立流通道再注入增量
+    await userEvent.type(box, '开始');
+    await userEvent.click(screen.getByRole('button', { name: '发送' }));
+    emit({ type: 'text_delta', delta: '流式' } as SseEvent);
+    emit({ type: 'text_delta', delta: '输出' } as SseEvent);
+    await waitFor(() => expect(screen.getByText('流式输出')).toBeInTheDocument());
+  });
+
+  it('发送输入触发 run 流并乐观显示用户消息', async () => {
+    const { client, calls } = makeClient(
+      JSON.stringify({ code: 0, message: 'ok', data: { items: [], nextCursor: null } }),
+    );
+    renderChat(client);
+    const box = await screen.findByRole('textbox', { name: '消息输入框' });
+    await userEvent.type(box, '第一句');
+    await userEvent.click(screen.getByRole('button', { name: '发送' }));
+    expect(screen.getByText('第一句')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(calls.find((c) => c.path === '/api/sessions/s-1/run')?.json).toEqual({
+        messages: [{ role: 'user', text: '第一句' }],
+      }),
+    );
+  });
+
+  it('运行中主按钮变“打断”并 POST cancel，steer 指示走独立提交', async () => {
+    const { client, calls, emit } = makeClient(
+      JSON.stringify({ code: 0, message: 'ok', data: { items: [], nextCursor: null } }),
+    );
+    renderChat(client);
+    const box = await screen.findByRole('textbox', { name: '消息输入框' });
+    // 同上：先建立在途 run，run_started 才能经 SSE 通道把 running 置真
+    await userEvent.type(box, '开始');
+    await userEvent.click(screen.getByRole('button', { name: '发送' }));
+    emit({ type: 'run_started', runId: 'r-1' });
+    await waitFor(() => expect(screen.getByRole('button', { name: '打断' })).toBeInTheDocument());
+    await userEvent.type(screen.getByRole('textbox', { name: '消息输入框' }), '换个思路');
+    await userEvent.click(screen.getByRole('button', { name: '插入指示' }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.path === '/api/sessions/s-1/steer')?.json).toEqual({
+        content: '换个思路',
+      }),
+    );
+    await userEvent.click(screen.getByRole('button', { name: '打断' }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.path === '/api/sessions/s-1/cancel')).toBeDefined(),
+    );
+  });
+});

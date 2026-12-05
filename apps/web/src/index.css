@@ -1,0 +1,30 @@
+@import 'tailwindcss';
+/* streamdown 2.8.1 集成（官方方式）：styles.css 提供动画/组件基础样式；
+   @source 让 Tailwind 扫描其 dist 内使用的 utility 类（无 @tailwindcss/typography 依赖） */
+@import 'streamdown/styles.css';
+@source '../node_modules/streamdown/dist/*.js';
+
+/* streamdown 组件依赖 shadcn/ui 设计 token（README §CSS Custom Properties），
+   未引入 shadcn 时需补最小集，否则缺背景/边框/圆角 */
+:root {
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --radius: 0.625rem;
+}
+
+/* Tailwind 4 零配置主题变量：品牌色与界面底色在此定义 */
+@theme {
+  --color-brand-50: #f0f7ff;
+  --color-brand-500: #3b82f6;
+  --color-brand-700: #1d4ed8;
+  --color-surface: #ffffff;
+  --color-canvas: #f8fafc;
+}

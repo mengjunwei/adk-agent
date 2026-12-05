@@ -2,3 +2,14 @@
 /dist
 *.local.toml
 .superpowers/
+node_modules/
+/apps/web/dist
+*.tsbuildinfo
+# tauri-build 运行期生成的 capability schema（生成物不入库）
+apps/desktop/src-tauri/gen/
+
+# Claude Code 隔离 worktree（harness 管理，不入库）
+.claude/worktrees/
+
+# solo 零配置 SQLite 默认落盘（本机冒烟产物，不入库）
+/adk-agent.db*

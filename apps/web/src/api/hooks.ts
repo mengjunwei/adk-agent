@@ -1,0 +1,173 @@
+// 会话加载与 run 流消费 hooks。
+// 渲染链（设计 §4.2）：token → rAF 合帧（本文件 buffer）→ reducer setState
+//   → Streamdown 块级 memo（Task 7）→ TanStack Virtual 虚拟滚动（Task 7）。
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ApiClient } from '@/api/client';
+import type { EventDto, Page, SessionDto, SseEvent } from '@/api/types';
+import { replayToItems, useChatDispatch } from '@/state/chat';
+
+export function useSession(
+  client: ApiClient,
+  sessionId: string,
+): { session: SessionDto | null; reload: () => Promise<void> } {
+  const dispatch = useChatDispatch();
+  // 偏差说明：brief 原稿用 useRef 存 session 并在 render 期读 ref.current，
+  // 违反 react-hooks/refs（v7）规则，按等价行为改用 useState。
+  const [session, setSession] = useState<SessionDto | null>(null);
+  // 偏差说明：brief 的 useReload 自定义 hook（含文件中部 import）与 hooks lint 冲突，
+  // 按 brief 注释授权内联为单个 useState 计数器，行为不变。
+  const [tick, setTick] = useState(0);
+  const reload = useCallback(async () => setTick((v) => v + 1), []);
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const dto = await client.httpFetch<SessionDto>(`/api/sessions/${sessionId}`);
+        // 事件回放游标为 string 透传（phase4 定稿 Page.next_cursor: Option<String>），空串=从头回放
+        const page = await client.httpFetch<Page<EventDto>>(
+          `/api/sessions/${sessionId}/events?cursor=`,
+        );
+        if (!alive) return;
+        setSession(dto);
+        dispatch({ type: 'reset', items: replayToItems(page.items) });
+      } catch {
+        // 加载失败交由页面层错误横幅（Task 7 实现捕获后 setLocalError）
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [client, sessionId, dispatch, tick]);
+  return { session, reload };
+}
+
+export interface UseRunStreamResult {
+  start(prompt: string): Promise<void>;
+  steer(text: string): Promise<void>;
+  cancel(): void;
+}
+
+/** rAF 合帧调度：测试环境无 rAF 时退化为定时器批次。 */
+function scheduleFlush(flush: () => void): () => void {
+  if (typeof requestAnimationFrame === 'function') {
+    const id = requestAnimationFrame(() => flush());
+    return () => cancelAnimationFrame(id);
+  }
+  const id = setTimeout(() => flush(), 16);
+  return () => clearTimeout(id);
+}
+
+export function useRunStream(
+  client: ApiClient,
+  sessionId: string,
+  opts: { onFinished?: () => void } = {},
+): UseRunStreamResult {
+  const dispatch = useChatDispatch();
+  const bufferRef = useRef<{ text: string; thinking: string }>({ text: '', thinking: '' });
+  const cancelFlushRef = useRef<(() => void) | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // 卸载清理：中断在途流并取消挂起的合帧帧（帧回调在卸载后不应再触发 dispatch）
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (cancelFlushRef.current) {
+        cancelFlushRef.current();
+        cancelFlushRef.current = null;
+      }
+    };
+  }, []);
+
+  const flush = useCallback(
+    (controller: AbortController) => {
+      const buf = bufferRef.current;
+      if (buf.text.length === 0 && buf.thinking.length === 0) return;
+      if (buf.text.length > 0) {
+        dispatch({ type: 'apply', event: { type: 'text_delta', delta: buf.text } as SseEvent });
+        buf.text = '';
+      }
+      if (buf.thinking.length > 0) {
+        dispatch({
+          type: 'apply',
+          event: { type: 'thinking_delta', delta: buf.thinking } as SseEvent,
+        });
+        buf.thinking = '';
+      }
+      void controller; // 保留参数位以便未来按流身份丢弃过期帧
+    },
+    [dispatch],
+  );
+
+  const start = useCallback(
+    async (prompt: string) => {
+      // 跨 run 隔离：清零上一 run 可能残留的增量缓冲，并取消其挂起的合帧帧
+      //（流异常中断时 buffer 不经 flush，直接复用会把残留拼进本次 run 的消息）
+      if (cancelFlushRef.current) {
+        cancelFlushRef.current();
+        cancelFlushRef.current = null;
+      }
+      bufferRef.current.text = '';
+      bufferRef.current.thinking = '';
+      const controller = new AbortController();
+      abortRef.current = controller;
+      // 空文本 run = 审批回填后的 resume（框架 RESUME HELD CALLS 语义：空 user turn
+      // 不入历史、恢复已决的挂起调用）——不产 optimistic 气泡，避免 UI 出现空消息
+      if (prompt.length > 0) {
+        dispatch({ type: 'optimistic_user', text: prompt });
+      }
+      await client.sseFetch(`/api/sessions/${sessionId}/run`, {
+        // 请求体对齐 wire::dto::RunRequest：messages 数组（RunMessage{role,text}），无 prompt 字段
+        json: { messages: [{ role: 'user', text: prompt }] },
+        signal: controller.signal,
+        onEvent: (event: SseEvent) => {
+          if (event.type === 'text_delta') {
+            bufferRef.current.text += event.delta;
+          } else if (event.type === 'thinking_delta') {
+            bufferRef.current.thinking += event.delta;
+          } else {
+            // 非增量事件先冲刷缓冲保证顺序，再直接派发；cancel 后必须把引用置回
+            // null，否则后续 `!cancelFlushRef.current` 恒 false，delta 不再被合帧调度
+            if (cancelFlushRef.current) {
+              cancelFlushRef.current();
+              cancelFlushRef.current = null;
+            }
+            flush(controller);
+            dispatch({ type: 'apply', event });
+            if (
+              event.type === 'run_finished' ||
+              event.type === 'run_error' ||
+              event.type === 'run_interrupted'
+            ) {
+              opts.onFinished?.();
+            }
+            return;
+          }
+          if (!cancelFlushRef.current) {
+            cancelFlushRef.current = scheduleFlush(() => {
+              cancelFlushRef.current = null;
+              flush(controller);
+            });
+          }
+        },
+      });
+    },
+    [client, sessionId, dispatch, flush, opts],
+  );
+
+  const steer = useCallback(
+    async (text: string) => {
+      // 请求体对齐 wire::dto::SteerRequest（phase3 定稿载荷字段为 content）
+      await client.httpFetch(`/api/sessions/${sessionId}/steer`, { json: { content: text } });
+    },
+    [client, sessionId],
+  );
+
+  const cancel = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    void client.httpFetch(`/api/sessions/${sessionId}/cancel`, { json: {} });
+  }, [client, sessionId]);
+
+  return { start, steer, cancel };
+}

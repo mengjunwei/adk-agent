@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "bins/*"]
-default-members = ["bins/server"] # 裸 cargo build/test 默认只构建服务节点及其依赖树
+members = ["crates/*", "apps/desktop/src-tauri", "bins/*"]
+default-members = ["bins/server", "apps/desktop/src-tauri"] # 裸 cargo build/test 默认只构建服务节点与桌面壳及其依赖树
 
 [workspace.package]
 edition = "2024"
@@ -102,6 +102,9 @@ tokio-util = "0.7"
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 inventory = "0.3"
+# 外部依赖（桌面壳新增，计划 5；tauri 3 已发 alpha 预发布，锁 2.x stable）
+tauri = "2"
+tauri-build = "2"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

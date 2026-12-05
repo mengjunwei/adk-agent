@@ -364,20 +364,23 @@ fn tool_workspace_root() -> std::path::PathBuf {
 
 /// 内置工具装配：builtin build_registry（code 五件套/shell/ask_user/env_probe），
 /// shell 执行层接 SandboxShellExecutor（feature sandbox）——执行器缺席即无执行层，
-/// 不注册无执行层的裸命令工具。
+/// 不注册无执行层的裸命令工具。ask_user 经审批门登记等待表（C2：挂起生命周期
+/// 修复——工具自行登记 + resume 消费决定）。
 #[cfg(feature = "sandbox")]
 fn build_builtin_toolset(
     storage: storage::ObjectStorage,
-    _gate: Arc<approval::ApprovalGateImpl>,
+    gate: Arc<approval::ApprovalGateImpl>,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
         util_redact::Redactor::new(),
     ));
+    let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
         root: tool_workspace_root(),
         governor,
         shell: Some(Arc::new(sandbox::SandboxShellExecutor::new())),
+        approvals: Some(approvals),
     });
     let _ = storage; // 附件/产物域工具（V1 上传走 http 代理读，执行层不消费 storage）
     registry
@@ -387,16 +390,18 @@ fn build_builtin_toolset(
 #[cfg(not(feature = "sandbox"))]
 fn build_builtin_toolset(
     storage: storage::ObjectStorage,
-    _gate: Arc<approval::ApprovalGateImpl>,
+    gate: Arc<approval::ApprovalGateImpl>,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
         util_redact::Redactor::new(),
     ));
+    let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
         root: tool_workspace_root(),
         governor,
         shell: None,
+        approvals: Some(approvals),
     });
     let _ = storage;
     registry
@@ -471,8 +476,13 @@ impl adk_core::Toolset for CombinedToolset {
 /// 的入口形态）——
 /// · `Allow`（规则/沙箱白名单直判）→ 放行执行；
 /// · `Deny`（deny 规则）→ 短路工具错误；
-/// · `Ask` → 交 RunConfig 的确认桥（AdkConfirmationBridge 登记 pending + 轮询 REST
-///   回填；超时 Deny）——桥自带 tenant/owner/session/run 归属（Task 13 ledger ②）。
+/// · `Ask` → 走事件流确认（C1 修复）：经 `tools::hold_or_take_decision` 先取等待表
+///   已回填决定（resume 重入/早到回填），无决定则登记等待表 + `set_actions` 挂
+///   `tool_confirmation` 确认事件 actions 后以 pending 响应返回——框架把调用置
+///   Held、发确认事件并以挂起结束 run（翻译层产生 SSE `approval_requested`），
+///   决定由 REST approve 回填等待表、新一轮 run 的 RESUME HELD CALLS 段重新
+///   dispatch 本工具消费。工具内不再内联调用桥 `decide` 阻塞轮询（原实现阻塞
+///   120s 且全程无确认事件 → SSE 审批卡不产生 → 超时 Deny，复审 C1）。
 struct ApprovalShellTool {
     inner: Arc<dyn adk_core::Tool>,
     gate: Arc<approval::ApprovalGateImpl>,
@@ -521,27 +531,55 @@ impl adk_core::Tool for ApprovalShellTool {
                 Err(adk_tool_error(&format!("shell 命令被规则拒绝：{reason}")))
             }
             Ok(approval::Verdict::Ask) => {
+                // 审批通道存在性检查（assemble 段注入确认桥；通道缺席 = 审批未启用，
+                // 人工确认不可达）。桥对象本身不再被工具内联调用——决定轮询改由框架
+                // resume 重入承担（confirmation_decision_available 无 approval_store
+                // 时以 handler 存在性为"决定可用"信号，镜像 governance.rs:3898）。
                 let handler = ctx
                     .run_config()
                     .and_then(|c| c.tool_confirmation_handler.clone())
                     .ok_or_else(|| {
                         adk_tool_error("审批未启用，shell 命令需要人工确认而确认通道缺席")
                     })?;
+                drop(handler);
+                let call_id = ctx.function_call_id().to_string();
                 let request = adk_core::ToolConfirmationRequest {
                     tool_name: self.inner.name().to_string(),
-                    function_call_id: Some(ctx.function_call_id().to_string()),
-                    args,
-                    acting: None,
-                    origin: None,
+                    function_call_id: Some(call_id.clone()),
+                    args: args.clone(),
+                    // resume 校验（镜像 governance.rs resume_mismatch）要求 hold 记录
+                    // 发起 agent 与工具声明摘要——缺任一框架拒绝恢复 held call
+                    acting: Some(Box::new(ctx.acting_context().clone())),
+                    // 本包装的声明转发 inner（name/description），跨 run 确定性
+                    origin: Some(adk_core::ToolOrigin::of(self)),
                     evidence: Vec::new(),
                 };
-                match handler.decide(&request).await? {
-                    adk_core::ToolConfirmationDecision::Approve => {
-                        self.inner.execute(ctx, request.args).await
+                // 等待项身份三元组（app_name=tenant/user/session，identity_of 装配口径；
+                // 回解析失败按非法请求拒绝，不进裁决不登记）
+                let (tenant, owner, session) = tools::identity_from_ctx(ctx.as_ref())?;
+                let pending = tools::ApprovalRequest {
+                    request_id: uuid::Uuid::now_v7(),
+                    tenant_id: tenant,
+                    owner_user_id: owner,
+                    session_id: session,
+                    run_id: ctx.invocation_id().to_string(),
+                    function_call_id: call_id.clone(),
+                    tool: self.inner.name().to_string(),
+                    preview: serde_json::to_string(&args).unwrap_or_default(),
+                    created_at: chrono::Utc::now(),
+                };
+                let store: Arc<dyn tools::ApprovalStore> = self.gate.clone();
+                match tools::hold_or_take_decision(store, pending, request, |a| ctx.set_actions(a))
+                    .await?
+                {
+                    Some(tools::ApprovalDecision::Approve) => self.inner.execute(ctx, args).await,
+                    Some(tools::ApprovalDecision::Deny { reason }) => {
+                        Err(adk_tool_error(&format!("shell 命令被人工拒绝：{reason}")))
                     }
-                    adk_core::ToolConfirmationDecision::Deny => {
-                        Err(adk_tool_error("shell 命令被人工拒绝"))
-                    }
+                    // 已挂起：确认事件 actions 已挂，框架置 Held 并以确认事件收尾 run
+                    None => Ok(adk_core::confirmation_pending_response(format!(
+                        "Tool 'shell' 等待审批确认：{cmd}"
+                    ))),
                 }
             }
             Err(e) => Err(adk_tool_error(&format!("shell 审批裁决失败：{e}"))),
@@ -690,5 +728,335 @@ mod tests {
         let runs = http_api::routes::RunRegistry::default();
         let n = cancel_active_sessions(&runs, |_| Box::pin(async {})).await;
         assert_eq!(n, 0, "无活跃 run 时取消窗口空转");
+    }
+
+    // -------------------------------------------------------------------------
+    // C1 修复回归：shell Ask 走事件流确认（经 ApprovalShellTool 真实包装）
+    // -------------------------------------------------------------------------
+
+    use std::sync::Arc;
+
+    use adk_core::{
+        Content, EventActions, Result as AdkResult, Tool, ToolConfirmationHandler,
+        ToolConfirmationRequest, ToolContext,
+    };
+
+    /// 内部工具观测桩：记录 execute 是否被真正调用（挂起态不得执行内部工具）。
+    struct SpyTool {
+        called: std::sync::Mutex<bool>,
+    }
+
+    impl SpyTool {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                called: std::sync::Mutex::new(false),
+            })
+        }
+        fn was_called(&self) -> bool {
+            *self.called.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl adk_core::Tool for SpyTool {
+        fn name(&self) -> &str {
+            "shell"
+        }
+        fn description(&self) -> &str {
+            "测试内部工具"
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn ToolContext>,
+            args: serde_json::Value,
+        ) -> AdkResult<serde_json::Value> {
+            if let Ok(mut g) = self.called.lock() {
+                *g = true;
+            }
+            Ok(serde_json::json!({ "echo": args }))
+        }
+    }
+
+    /// 决定桩：被询问即报错——C1 修复后工具不得内联调 handler.decide 阻塞轮询。
+    #[derive(Debug)]
+    struct MustNotAskHandler;
+
+    #[async_trait::async_trait]
+    impl ToolConfirmationHandler for MustNotAskHandler {
+        async fn decide(
+            &self,
+            _request: &ToolConfirmationRequest,
+        ) -> AdkResult<adk_core::ToolConfirmationDecision> {
+            Err(adk_core::AdkError::agent(
+                "工具内联询问决定（C1 回归：Ask 必须走事件流挂起而非阻塞桥）",
+            ))
+        }
+    }
+
+    /// 最小 ToolContext 测试桩：身份三元组 + function_call_id + actions 收集 +
+    /// 带 MustNotAskHandler 的 RunConfig。
+    struct AskCtx {
+        app_name: String,
+        user_id: String,
+        session_id: String,
+        call_id: String,
+        invocation_id: String,
+        actions: std::sync::Mutex<EventActions>,
+        run_config: adk_core::RunConfig,
+    }
+
+    impl AskCtx {
+        #[allow(clippy::field_reassign_with_default)] // 测试桩只覆写 handler 单字段
+        fn new(tenant: uuid::Uuid, session: uuid::Uuid, call_id: &str) -> Arc<Self> {
+            let mut run_config = adk_core::RunConfig::default();
+            run_config.tool_confirmation_handler = Some(Arc::new(MustNotAskHandler));
+            Arc::new(Self {
+                app_name: tenant.to_string(),
+                user_id: uuid::Uuid::now_v7().to_string(),
+                session_id: session.to_string(),
+                call_id: call_id.to_string(),
+                invocation_id: "inv-test".to_string(),
+                actions: std::sync::Mutex::new(EventActions::default()),
+                run_config,
+            })
+        }
+        fn held_confirmation(&self) -> Option<ToolConfirmationRequest> {
+            self.actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tool_confirmation
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl adk_core::ReadonlyContext for AskCtx {
+        fn invocation_id(&self) -> &str {
+            &self.invocation_id
+        }
+        fn agent_name(&self) -> &str {
+            "root"
+        }
+        fn user_id(&self) -> &str {
+            &self.user_id
+        }
+        fn app_name(&self) -> &str {
+            &self.app_name
+        }
+        fn session_id(&self) -> &str {
+            &self.session_id
+        }
+        fn branch(&self) -> &str {
+            ""
+        }
+        fn user_content(&self) -> &Content {
+            static EMPTY: std::sync::OnceLock<Content> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| Content::new("user").with_text("测试输入"))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl adk_core::CallbackContext for AskCtx {
+        fn artifacts(&self) -> Option<Arc<dyn adk_core::Artifacts>> {
+            None
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ToolContext for AskCtx {
+        fn function_call_id(&self) -> &str {
+            &self.call_id
+        }
+        fn actions(&self) -> EventActions {
+            self.actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+        fn set_actions(&self, actions: EventActions) {
+            if let Ok(mut g) = self.actions.lock() {
+                *g = actions;
+            }
+        }
+        async fn search_memory(
+            &self,
+            _query: &str,
+        ) -> adk_core::Result<Vec<adk_core::MemoryEntry>> {
+            Ok(Vec::new())
+        }
+        fn run_config(&self) -> Option<&adk_core::RunConfig> {
+            Some(&self.run_config)
+        }
+    }
+
+    /// SQLite + 迁移夹具（空规则表 → 三层裁决落 Ask；sandbox gate 未注入恒 false）。
+    /// gate 租户与工具侧 app_name（身份解析来源）同源——by_call 索引按
+    /// (tenant, call_id) 键寻址，两侧不一致即回填查无。
+    async fn ask_gate(tenant: uuid::Uuid) -> Arc<approval::ApprovalGateImpl> {
+        let db = db_core::Database::test_sqlite()
+            .await
+            .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
+        db_migration::migrate(&db)
+            .await
+            .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+        Arc::new(approval::ApprovalGateImpl::new(db, tenant))
+    }
+
+    /// Ask 无决定：挂确认事件 actions（function_call_id 同键）+ 登记等待表 +
+    /// 返回 pending 响应，内部工具不执行；桥决定桩全程未被询问（不阻塞）。
+    #[tokio::test]
+    async fn shell_ask_holds_with_confirmation_actions_and_pending_entry() {
+        let tenant = uuid::Uuid::now_v7();
+        let gate = ask_gate(tenant).await;
+        let inner = SpyTool::new();
+        let tool = super::ApprovalShellTool {
+            inner: inner.clone() as Arc<dyn adk_core::Tool>,
+            gate: gate.clone(),
+        };
+        let session = uuid::Uuid::now_v7();
+        let ctx = AskCtx::new(tenant, session, "call-hold-1");
+        let out = tool
+            .execute(
+                ctx.clone(),
+                serde_json::json!({ "command": "rm -rf /tmp/x" }),
+            )
+            .await
+            .ok()
+            .unwrap_or_else(|| panic!("挂起路径应 Ok 返回 pending 响应"));
+        assert_eq!(
+            out.get("status").and_then(|v| v.as_str()),
+            Some("confirmation_pending"),
+            "Ask 无决定返回挂起响应（框架 Held 形态），实际 {out}"
+        );
+        // 确认事件 actions 已挂（SSE approval_requested 的事实源，function_call_id 同键）
+        let held = ctx
+            .held_confirmation()
+            .unwrap_or_else(|| panic!("确认事件 actions 必须已挂"));
+        assert_eq!(held.tool_name, "shell");
+        assert_eq!(
+            held.function_call_id.as_deref(),
+            Some("call-hold-1"),
+            "确认请求携带 function_call_id（审批寻址统一键）"
+        );
+        // 等待表条目已登记（REST approve 回填的寻址事实源），归属指向本会话
+        let owned = tools::ApprovalStore::ownership_by_call(gate.as_ref(), "call-hold-1")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("等待表条目必须已登记"));
+        assert_eq!(owned.0, tenant, "条目归属本租户");
+        assert_eq!(owned.2, session, "条目归属本会话");
+        // 内部工具未执行；决定桩未被询问（若被询问 MustNotAskHandler 已报错短路）
+        assert!(!inner.was_called(), "挂起态不得执行内部工具");
+    }
+
+    /// 早到回填/resume 重入：决定已写等待表 → Ask 分支直接消费 Approve 执行内部
+    /// 工具，不挂确认事件、不重登记。
+    #[tokio::test]
+    async fn shell_ask_consumes_early_decision_and_executes() {
+        let tenant = uuid::Uuid::now_v7();
+        let gate = ask_gate(tenant).await;
+        let inner = SpyTool::new();
+        let tool = super::ApprovalShellTool {
+            inner: inner.clone() as Arc<dyn adk_core::Tool>,
+            gate: gate.clone(),
+        };
+        let session = uuid::Uuid::now_v7();
+        // 先登记一条 pending 再回填（resume 重入前用户已批准的真实形态）
+        let (t, o, s) =
+            tools::identity_from_ctx(AskCtx::new(tenant, session, "call-early").as_ref())
+                .ok()
+                .unwrap_or_else(|| panic!("身份解析失败"));
+        tools::ApprovalStore::record_pending(
+            gate.as_ref(),
+            tools::ApprovalRequest {
+                request_id: uuid::Uuid::now_v7(),
+                tenant_id: t,
+                owner_user_id: o,
+                session_id: s,
+                run_id: "run-early".into(),
+                function_call_id: "call-early".into(),
+                tool: "shell".into(),
+                preview: "{}".into(),
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("预登记失败"));
+        assert!(
+            tools::ApprovalStore::decide_by_call(gate.as_ref(), "call-early", {
+                tools::ApprovalDecision::Approve
+            })
+            .await
+            .ok()
+            .unwrap_or(false),
+            "早到回填应成功"
+        );
+        let ctx = AskCtx::new(tenant, session, "call-early");
+        let out = tool
+            .execute(ctx.clone(), serde_json::json!({ "command": "git status" }))
+            .await
+            .ok()
+            .unwrap_or_else(|| panic!("决定消费路径应执行内部工具"));
+        assert!(out.get("echo").is_some(), "内部工具输出被返回，实际 {out}");
+        assert!(inner.was_called(), "Approve 决定放行内部工具执行");
+        assert!(
+            ctx.held_confirmation().is_none(),
+            "决定直接消费时不得挂确认事件 actions"
+        );
+    }
+
+    /// Deny 决定：Ask 分支消费拒绝决定 → 工具错误短路，内部工具不执行。
+    #[tokio::test]
+    async fn shell_ask_consumes_deny_decision() {
+        let tenant = uuid::Uuid::now_v7();
+        let gate = ask_gate(tenant).await;
+        let inner = SpyTool::new();
+        let tool = super::ApprovalShellTool {
+            inner: inner.clone() as Arc<dyn adk_core::Tool>,
+            gate: gate.clone(),
+        };
+        let session = uuid::Uuid::now_v7();
+        let ctx0 = AskCtx::new(tenant, session, "call-deny");
+        let (t, o, s) = tools::identity_from_ctx(ctx0.as_ref())
+            .ok()
+            .unwrap_or_else(|| panic!("身份解析失败"));
+        tools::ApprovalStore::record_pending(
+            gate.as_ref(),
+            tools::ApprovalRequest {
+                request_id: uuid::Uuid::now_v7(),
+                tenant_id: t,
+                owner_user_id: o,
+                session_id: s,
+                run_id: "run-deny".into(),
+                function_call_id: "call-deny".into(),
+                tool: "shell".into(),
+                preview: "{}".into(),
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("预登记失败"));
+        assert!(
+            tools::ApprovalStore::decide_by_call(
+                gate.as_ref(),
+                "call-deny",
+                tools::ApprovalDecision::Deny {
+                    reason: "危险命令".into(),
+                },
+            )
+            .await
+            .ok()
+            .unwrap_or(false),
+            "拒绝回填应成功"
+        );
+        let ctx = AskCtx::new(tenant, session, "call-deny");
+        let res = tool
+            .execute(ctx, serde_json::json!({ "command": "rm -rf /" }))
+            .await;
+        assert!(res.is_err(), "Deny 决定必须短路为工具错误");
+        assert!(!inner.was_called(), "Deny 决定不得执行内部工具");
     }
 }

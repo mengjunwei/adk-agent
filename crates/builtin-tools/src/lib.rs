@@ -24,7 +24,7 @@ pub use screen::{CaptureOutput, ScreenCapturer, screenshot_tool};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tools::{OutputGovernor, ToolRegistry};
+use tools::{ApprovalStore, OutputGovernor, ToolRegistry};
 
 /// builtin-tools 的装配配置（L4 serve 注入实际执行器）。
 pub struct BuiltinConfig {
@@ -33,6 +33,10 @@ pub struct BuiltinConfig {
     pub shell: Option<Arc<dyn ShellExecutor>>,
     #[cfg(feature = "screenshot")]
     pub capturer: Option<Arc<dyn ScreenCapturer>>,
+    /// 审批等待表挂点（C2 修复）：ask_user 挂确认事件时自行登记等待表——REST
+    /// approve/ask-answer 回填的寻址事实源。None = 审批域缺席（ask_user 降级为
+    /// 仅挂事件 actions 的形态）。
+    pub approvals: Option<Arc<dyn ApprovalStore>>,
 }
 
 /// 一次装配全部内置工具。
@@ -48,7 +52,7 @@ pub fn build_registry(cfg: BuiltinConfig) -> ToolRegistry {
     if let Some(cap) = cfg.capturer {
         reg.register(screenshot_tool(cap));
     }
-    reg.register(ask_user_tool());
+    reg.register(ask_user_tool(cfg.approvals));
     reg.register(env_probe_tool());
     reg
 }

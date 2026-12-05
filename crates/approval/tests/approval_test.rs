@@ -882,6 +882,113 @@ async fn ownership_returns_pending_belonging() {
     );
 }
 
+/// 终审 F1：decide_by_call（前端以 SSE functionCallId 寻址的真实放行入口）——
+/// 活跃项写决定成功、桥轮询取走；查无/已决幂等 false（4101 同形）。
+#[tokio::test]
+async fn decide_by_call_writes_decision_and_bridge_takes_it() {
+    let (gate, tenant, session) = setup().await;
+    let req = pending_req(tenant, session, "call-f1");
+    gate.record_pending(req.clone())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("登记失败"));
+    // 归属先查（can_touch_pending 同款）：ownership_by_call 命中登记三元组
+    let got = gate
+        .ownership_by_call("call-f1")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("已登记项必有归属"));
+    assert_eq!(got.0, tenant);
+    assert_eq!(got.1, req.owner_user_id);
+    assert_eq!(got.2, session);
+    assert!(
+        gate.ownership_by_call("call-ghost")
+            .await
+            .ok()
+            .unwrap_or(Some((tenant, tenant, tenant)))
+            .is_none(),
+        "查无 call_id 归属 None（端点落 4101 不泄露）"
+    );
+    // 查无 call_id 回填幂等 false
+    assert!(
+        !gate
+            .decide_by_call("call-ghost", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(true),
+        "查无 call_id 回填幂等丢弃"
+    );
+    // 活跃项按 call 键写回 → take_decision 取走 → run 收尾清场后迟到回填幂等 false
+    assert!(
+        gate.decide_by_call("call-f1", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(false),
+        "按 call_id 写回决定成功"
+    );
+    assert!(
+        matches!(
+            gate.take_decision("call-f1").await.ok().flatten(),
+            Some(ApprovalDecision::Approve)
+        ),
+        "桥轮询取到按 call 键写回的决定"
+    );
+    // 决定已取走即桥退出；run 收尾 clear_pending_approvals 清场（cancel_pending）
+    assert!(
+        gate.cancel_pending("call-f1").await.ok().unwrap_or(false),
+        "run 收尾清场命中"
+    );
+    assert!(
+        !gate
+            .decide_by_call("call-f1", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(true),
+        "清场后迟到回填幂等丢弃（4101 同形）"
+    );
+}
+
+/// 终审 F1：会话视图 decide_by_call 跨会话拒绝（与视图 decide 同款单锁原子形态）。
+#[tokio::test]
+async fn session_view_decide_by_call_rejects_cross_session() {
+    let (gate, tenant, session_a) = setup().await;
+    let session_b = Uuid::now_v7();
+    gate.record_pending(pending_req(tenant, session_a, "call-sa"))
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("登记 A 失败"));
+    gate.record_pending(pending_req(tenant, session_b, "call-sb"))
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("登记 B 失败"));
+    let view = gate.for_session(session_a, Uuid::now_v7());
+    assert!(
+        !view
+            .decide_by_call("call-sb", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(true),
+        "会话视图跨会话 call 回填必须拒绝"
+    );
+    assert!(
+        view.decide_by_call("call-sa", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(false),
+        "会话视图本会话 call 回填成功"
+    );
+    // 归属查询不过滤 session（与 ownership 口径一致：端点 4101 统一判异）
+    assert!(
+        view.ownership_by_call("call-sb")
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        "视图归属查询不做 session 过滤（端点层统一判异）"
+    );
+}
+
 /// 等待表容量上限（ledger ⑦）：超过 WAITING_CAP 的登记被写入期拒绝；TTL 惰性回收
 /// 路径见 expire_stale_reclaims_over_ttl_pending_and_call_index（created_at 为 pub
 /// 字段，过期样本可直接构造，容量与 TTL 走同一把 record_pending 锁内清理）。
@@ -954,5 +1061,80 @@ async fn expire_stale_reclaims_over_ttl_pending_and_call_index() {
             .ok()
             .unwrap_or(false),
         "新鲜项不受惰性回收波及"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// C2③ 修复回归：resume 重入的 record_pending 不得清除已回填未消费的决定
+// ---------------------------------------------------------------------------
+
+/// 同 call_id 重登记时旧条目已写 decided（用户早到回填、桥/工具尚未 take 走）→
+/// 保留旧条目（决定存活），新登记放弃——原实现 upsert 物理删除旧条目，早到回填
+/// 被吞掉（复审 C2 第三子项）。
+#[tokio::test]
+async fn record_pending_keeps_decided_entry_on_same_call_re_register() {
+    let (gate, tenant, session) = setup().await;
+    let first = pending_req(tenant, session, "call-hold");
+    gate.record_pending(first.clone())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("登记失败"));
+    // 用户早到回填（REST approve 同款：decide_by_call 写 decided，未被消费）
+    assert!(
+        gate.decide_by_call("call-hold", ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(false),
+        "早到回填应成功"
+    );
+    // resume 重入：同 call_id 新 request_id 重登记（工具/桥重挂形态）
+    let renewed = pending_req(tenant, session, "call-hold");
+    gate.record_pending(renewed)
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("重登记失败"));
+    // 已决条目保留：take_decision 取到早到回填的 Approve（决定未丢）
+    assert_eq!(
+        gate.take_decision("call-hold")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("早到回填的决定必须存活")),
+        ApprovalDecision::Approve,
+        "resume 重登记不得清除已回填未消费的决定"
+    );
+    // 计数不增（新登记被放弃，无第二条）
+    assert_eq!(
+        gate.pending_count(tenant).await.ok().unwrap_or(2),
+        1,
+        "已决保留语义下重登记不产生第二条"
+    );
+}
+
+/// 未决条目的同 call_id 重登记仍走替换语义（现行为回归：request_id 刷新、旧条目出表）。
+#[tokio::test]
+async fn record_pending_undecided_entry_still_replaces() {
+    let (gate, tenant, session) = setup().await;
+    let first = pending_req(tenant, session, "call-undecided");
+    gate.record_pending(first.clone())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("登记失败"));
+    let renewed = pending_req(tenant, session, "call-undecided");
+    gate.record_pending(renewed.clone())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("重登记失败"));
+    assert_eq!(
+        gate.pending_count(tenant).await.ok().unwrap_or(2),
+        1,
+        "未决重登记不产生第二条"
+    );
+    assert!(
+        gate.decide(renewed.request_id, ApprovalDecision::Approve)
+            .await
+            .ok()
+            .unwrap_or(false),
+        "新条目活跃可回填"
     );
 }
