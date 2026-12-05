@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/*"] # bins/* 待 bins/server 落地后并入（届时补 default-members = ["bins/server"]）
 
 [workspace.package]
 edition = "2024"
@@ -34,6 +34,23 @@ builtin-tools = { path = "crates/builtin-tools" }
 mcp = { path = "crates/mcp" }
 attachments = { path = "crates/attachments" }
 agent = { path = "crates/agent" }
+# 内部 crate（L3 服务端域 + bins，计划 4 —— 集中声明，path 未引用前不解析）
+bus = { path = "crates/bus" }
+authn = { path = "crates/authn" }
+authz = { path = "crates/authz" }
+session = { path = "crates/session" }
+mcp-admin = { path = "crates/mcp-admin" }
+artifact = { path = "crates/artifact" }
+audit = { path = "crates/audit" }
+approval = { path = "crates/approval" }
+sandbox = { path = "crates/sandbox" }
+sandbox-linux = { path = "crates/sandbox-linux" }
+sandbox-windows = { path = "crates/sandbox-windows" }
+sandbox-macos = { path = "crates/sandbox-macos" }
+http-api = { path = "crates/http-api" }
+server-core = { path = "crates/server-core" }
+server = { path = "bins/server" }
+admin-cli = { path = "bins/admin-cli" }
 # 外部依赖（版本唯一来源；计划 1 已有）
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -47,7 +64,7 @@ base64 = "0.22"
 figment = { version = "0.10", features = ["toml", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "signal"] }
 hex = "0.4"
 regex = "1"
 # 外部依赖（L1 新增）
@@ -76,6 +93,14 @@ adk-agent = { version = "3.0.0", default-features = false }
 adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
 adk-session = { version = "3.0.0", default-features = false }
 adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }
+# 外部依赖（服务端域新增，计划 4；reqwest/futures/sha2/tokio-stream/bytes 沿用上方既有声明）
+axum = { version = "0.8", features = ["multipart"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tokio-util = "0.7"
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+inventory = "0.3"
 
 [workspace.lints.rust]
 unsafe_code = "warn"
