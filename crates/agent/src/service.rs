@@ -26,6 +26,7 @@ use crate::builder::{AgentBuildContext, build_agent, build_runner};
 use crate::deps::{AgentDeps, RunInput};
 use crate::identity::identity_of;
 use crate::runtime::{AgentService, SessionRuntime, SessionTable};
+use crate::soft_finish::SoftFinishAgent;
 use crate::translate::{Outbound, plan, row_lifecycle, sse_of_error};
 
 /// 会话互斥租约 TTL：单 run 上限 10 分钟（超时由 LeaseStore 过期抢占兜底）。
@@ -297,9 +298,12 @@ impl AgentService {
         let identity = identity_of(tenant_id, owner_user_id, session_id)?;
         let agent_ctx = self.build_context(tenant_id, &resolved, llm.clone());
         let agent = build_agent(agent_ctx).await?;
+        // 软收尾 wrapper（best-practices §2.2）：捕获超限/空轮两类硬 Err，追加
+        // 禁工具总结轮把上下文价值保住（取消时随流 drop 自然跳过，不花额外调用）
+        let agent = SoftFinishAgent::wrap(Arc::new(agent), llm.clone())?;
         let runner_ctx = self.build_context(tenant_id, &resolved, llm);
         let runner = build_runner(
-            Arc::new(agent),
+            agent,
             self.deps().sessions.clone() as Arc<dyn adk_session::SessionService>,
             runner_ctx,
         )

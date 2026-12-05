@@ -9,6 +9,7 @@ pub mod identity;
 pub mod normalize;
 pub mod runtime;
 pub mod service;
+pub mod soft_finish;
 pub mod translate;
 
 pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
@@ -16,6 +17,7 @@ pub use deps::{AgentDeps, RunInput, SessionLease, StoreSessionLease};
 pub use hooks::PlatformHooks;
 pub use identity::identity_of;
 pub use normalize::normalize_function_pairs;
+pub use soft_finish::{SoftFinishAgent, SOFT_FINISH_INSTRUCTION};
 pub use runtime::{AgentService, PreparedRun, RunAdmit, SessionRuntime, SessionTable};
 pub use service::EventSink;
 pub use translate::{Outbound, plan, row_lifecycle, sse_of_error};

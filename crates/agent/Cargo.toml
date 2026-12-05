@@ -22,6 +22,7 @@ attachments.workspace = true
 transcript.workspace = true
 lease.workspace = true
 db-core.workspace = true
+async-stream.workspace = true
 adk-core.workspace = true
 adk-agent.workspace = true
 adk-runner.workspace = true
