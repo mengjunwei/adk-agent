@@ -25,7 +25,7 @@ pub struct Model {
     /// prefix 的 sha256 摘要（唯一索引用，规范 7）
     #[sea_orm(column_type = "Binary(32)", nullable)]
     pub prefix_digest: Option<Vec<u8>>,
-    /// 工具声明指纹（变更即失效，设计 §2.2）
+    /// 完整命令 sha256（fingerprint_of）——逐命令白名单，命令 prefix 外任何部分变化即失效回 Ask（原设计"工具声明指纹"口径由本注释修订吸收，approval 域实现为准）
     #[sea_orm(column_type = "String(StringLen::N(64))", nullable)]
     pub fingerprint: Option<String>,
     pub enabled: bool,
