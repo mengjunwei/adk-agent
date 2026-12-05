@@ -11,8 +11,9 @@
 pub mod drive; // 占位（Task 7 实现）
 pub mod node; // 占位（Task 7 实现）
 pub mod store;
-pub mod transport; // 占位（Task 6 实现）
+pub mod transport;
 pub mod types;
 
 pub use store::{RaftDb, RaftLogStore, RaftStateMachineStore};
+pub use transport::{HttpRaftNetwork, HttpRaftNetworkFactory, raft_routes};
 pub use types::{ClientRequest, ClientResponse, ClusterMeta, NodeId, NodeRecord, TypeConfig};
