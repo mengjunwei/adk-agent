@@ -7,6 +7,8 @@ pub mod error_map;
 pub mod middleware;
 pub mod origin;
 pub mod routes;
+#[cfg(feature = "cluster")]
+pub mod routing;
 pub mod state;
 #[cfg(feature = "test-support")]
 pub mod test_support;

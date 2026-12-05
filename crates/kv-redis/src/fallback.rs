@@ -103,3 +103,11 @@ impl CacheWithFallback {
         !self.healthy.load(Ordering::Relaxed)
     }
 }
+
+/// 测试支撑：构造固定健康态的探针（不启动后台任务；feature "test-support"）。
+#[cfg(feature = "test-support")]
+pub fn static_probe(healthy: bool) -> std::sync::Arc<KvHealthProbe> {
+    std::sync::Arc::new(KvHealthProbe {
+        healthy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(healthy)),
+    })
+}

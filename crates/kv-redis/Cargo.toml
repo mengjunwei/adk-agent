@@ -9,6 +9,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# 测试支撑（static_probe 固定健康态探针）；仅测试期编译（db-core/http-api 同款惯例）
+test-support = []
+
 [dependencies]
 util.workspace = true
 util-id.workspace = true

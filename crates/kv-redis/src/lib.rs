@@ -10,3 +10,9 @@ pub mod probe;
 pub use backend::{KvRedis, RedisCache, RedisPubSub, RedisQueue, parse_xread_group, stream_key};
 pub use fallback::{CacheWithFallback, HealthCheck, KvHealthProbe, LoadFn};
 pub use probe::{descriptor_from_probes, parse_server_kind, probe_backend};
+
+/// 测试支撑再导出（feature "test-support"）。
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    pub use crate::fallback::static_probe;
+}

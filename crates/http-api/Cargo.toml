@@ -20,6 +20,8 @@ attachments = []
 oidc = ["authn/oidc"]
 # 测试支撑（minimal_state 夹具）；db-migration/kv-memory 仅夹具需要，optional 挂载
 test-support = ["dep:db-migration", "dep:kv-memory"]
+# 集群 SSE 路由判定中间件（routing.rs）；cluster 关闭时零编译面——由 server-core 的同名 feature 透传开启
+cluster = ["dep:cluster", "dep:kv-redis"]
 
 [dependencies]
 util.workspace = true
@@ -64,7 +66,17 @@ tower.workspace = true
 tower-http.workspace = true
 sha2.workspace = true
 reqwest.workspace = true           # provider probe（管理面本地探测 /models，Task 12）
+cluster = { workspace = true, optional = true }  # routing.rs（feature "cluster" 门控）
+kv-redis = { workspace = true, optional = true }  # KvHealthProbe（总线降级判定，随 cluster 开启）
 
 [dev-dependencies]
 # 自引用开启 test-support：minimal_state 夹具仅测试期编译（db-core 同款惯例）
 http-api = { path = ".", features = ["test-support"] }
+# routing_test 夹具（tests/common）：cluster/crates 恒在 dev 树（测试文件本体经
+# #![cfg(feature = "cluster")] 门控，solo profile 下整文件置空不引用）
+cluster.workspace = true
+kv-redis = { workspace = true, features = ["test-support"] } # static_probe（固定健康态探针）
+# test_sqlite 夹具仅测试期编译（cluster crate 同款惯例）
+db-core = { workspace = true, features = ["test-support"] }
+# 测试内 uuid::Uuid::new_v4 需要 v4 feature（workspace 根声明仅含 v7）
+uuid = { workspace = true, features = ["v4"] }
