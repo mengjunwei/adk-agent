@@ -34,8 +34,8 @@ fn cors_layer(state: &AppState) -> tower_http::cors::CorsLayer {
 }
 
 /// 组装全部路由与中间件（端点组 A/B 全量，签名不变）。静态托管仅当 static_dir
-/// 存在时挂载（ServeDir SPA fallback）；cfg 门控路由（mcp/oidc）必须在 layer 之前
-/// 追加——Router::layer 只作用于此前注册的路由，后插路由会绕过中间件链。
+/// 存在时挂载；cfg 门控路由（mcp/oidc）必须在 layer 之前追加——Router::layer 只
+/// 作用于此前注册的路由，后插路由会绕过中间件链。
 pub fn build_router(state: AppState) -> Router {
     let cors = cors_layer(&state);
     let mut router = Router::new()
@@ -125,6 +125,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::admin::list_roles).post(routes::admin::create_role),
         )
         .route(
+            "/api/roles/{id}",
+            axum::routing::delete(routes::admin::delete_role),
+        )
+        .route(
             "/api/users",
             get(routes::admin::list_users).post(routes::admin::create_user),
         )
@@ -142,6 +146,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         // 只读权限码树（登录即可读；无写路径）
         .route("/api/perm-tree", get(routes::admin::perm_tree))
+        // 统一回退：404 + 标准错误信封（防探测统一文案，§1.3 API 路由行）。
+        // 门控端点（如服务器模式的 pairing，Task 13 ledger ③）复用本形态，文案与
+        // fallback 完全一致，不泄露端点存在性。
         .fallback(fallback_not_found);
     #[cfg(feature = "mcp")]
     {
@@ -165,7 +172,16 @@ pub fn build_router(state: AppState) -> Router {
         // OIDC 回调（feature 门控，§4.1 认证行）；V1 无默认实现方时端点返回错误信封
         router = router.route("/api/auth/oidc/callback", get(routes::auth::oidc_callback));
     }
-    let mut router = router
+    // 审查 C1：静态托管走 fallback_service（axum 0.8 的 nest_service("/", ...) 对根
+    // 路径直接 panic），未命中文件由 ServeDir::not_found_service 落统一 404 信封；
+    // 必须在 layer 之前覆盖 fallback——Router::layer 会作用于已注册的 fallback
+    // （axum routing 层对 catch_all_fallback 套 layer），静态响应才能过 audit/origin/cors 链。
+    if let Some(dir) = state.static_dir.clone()
+        && dir.is_dir()
+    {
+        router = router.fallback_service(routes::static_files::serve_dir(&dir));
+    }
+    let router = router
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::audit_mw::audit_mw,
@@ -175,11 +191,6 @@ pub fn build_router(state: AppState) -> Router {
             origin::origin_guard,
         ))
         .layer(cors);
-    if let Some(dir) = state.static_dir.clone()
-        && dir.is_dir()
-    {
-        router = router.nest_service("/", routes::static_files::serve_dir(&dir));
-    }
     router.with_state(state)
 }
 

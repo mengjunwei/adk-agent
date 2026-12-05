@@ -207,6 +207,98 @@ fn egress_guard_blocks_private_ranges() {
     }
 }
 
+// ---- 审查 I2：url_host 剥 path/query/fragment（带 /v1 的公网 base_url 通过守卫） ----
+
+#[test]
+fn egress_url_host_strips_path_query_fragment() {
+    use http_api::egress::url_host;
+    // 修复前 "https://api.openai.com/v1" 的 host 取成 "api.openai.com/v1"，解析失败误拦
+    assert_eq!(url_host("https://api.openai.com/v1"), "api.openai.com");
+    assert_eq!(
+        url_host("http://host.example.com:8080/a/b?x=1#frag"),
+        "host.example.com:8080",
+        "query/fragment 也要截断"
+    );
+    assert_eq!(
+        url_host("https://[2606:4700:4700::1111]:443/v1"),
+        "[2606:4700:4700::1111]:443",
+        "IPv6 方括号字面量整体保留（端口剥离交 strip_port）"
+    );
+    assert_eq!(
+        url_host("api.example.com"),
+        "api.example.com",
+        "无 scheme 原样返回（fail-closed 由 is_public_egress 兜底）"
+    );
+    // 组合守卫：带路径/端口的公网字面量 base_url 必须通过守卫（离线可靠：字面量无 DNS）
+    assert!(
+        http_api::egress::is_public_egress(url_host("https://8.8.8.8/v1")),
+        "带 /v1 的公网 base_url 不得被守卫误拦"
+    );
+    assert!(http_api::egress::is_public_egress(url_host(
+        "https://93.184.216.34:8443/v1/models"
+    )));
+    // 私网 + 路径依旧拦截
+    assert!(!http_api::egress::is_public_egress(url_host(
+        "https://10.1.2.3/v1"
+    )));
+}
+
+// ---- 审查 C1：静态托管 fallback（nest_service("/") 在 axum 0.8 对根路径 panic） ----
+
+#[tokio::test]
+async fn static_dir_router_serves_index_and_envelope_404() {
+    // 临时静态目录 + index.html（build_router 按 is_dir() 决定挂载）
+    let dir = std::env::temp_dir().join(format!("adk-static-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("建临时静态目录失败: {e}"));
+    std::fs::write(dir.join("index.html"), "<html>spa</html>")
+        .unwrap_or_else(|e| panic!("写 index.html 失败: {e}"));
+    let app =
+        http_api::build_router(http_api::test_support::state_with_static_dir(dir.clone()).await);
+    // 根路径回 index.html：修复前 nest_service("/", ...) 构建即 panic，能走到断言即未 panic
+    let req = Request::get("/")
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    assert_eq!(&body[..], b"<html>spa</html>", "根路径必须回 index.html");
+    // 非 API 未知路径：ServeDir 未命中 → 统一 404 信封（not_found_service）
+    let req = Request::get("/no-such-page")
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let json = body_json(resp).await;
+    assert_eq!(
+        json["code"],
+        util::ErrorCode::RESOURCE_NOT_FOUND,
+        "非 API 未命中必须与 /api 兜底同一信封"
+    );
+    // /api 未匹配路径：信封 404 语义在静态托管挂载后不回退
+    let req = Request::get("/api/no-such")
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], util::ErrorCode::RESOURCE_NOT_FOUND);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test]
 async fn embedded_mode_rejects_external_origin() {
     let mut st = state().await;

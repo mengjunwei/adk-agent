@@ -154,9 +154,9 @@ pub async fn probe(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<
     if let Ok(cfg) = svc.get_config_by_id_for_guard(p.tenant_id, id).await
         && let Some(base) = &cfg.base_url
     {
-        let host = base
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
+        // 审查 I2：host 提取剥 path/query/fragment——带 /v1 等路径的 base_url
+        // 整体送去解析会失败被误拦
+        let host = crate::egress::url_host(base);
         if !crate::egress::is_public_egress(host) {
             return error_response(util::AppError::Forbidden, &new_trace_id());
         }

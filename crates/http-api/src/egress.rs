@@ -1,8 +1,22 @@
 //! SSRF egress 守卫（§6.1）：用户可配 base_url（LLM provider / MCP server）统一过本守卫。
 //! 两段防线：①字面量/解析结果的私网段拦截 ②DNS rebinding 检查——域名解析出的
 //! **全部** A/AAAA 记录均为公网才放行（任一私网记录即拒绝）。
-//! 注：连接期二次解析复核（解析后按 IP 直连）由 provider 客户端执行，本函数负责准入判定。
+//! 注（审查 I3 勘误）：V1 的 DNS rebinding 防线即本函数的字面校验；"连接期二次
+//! 解析复核（解析后按 IP 直连）"尚未实现，归后续版本——探测链路的跳转绕过由
+//! probe client 的 redirect Policy::none() 封堵（providers.rs）。
 use std::net::{IpAddr, ToSocketAddrs};
+
+/// URL/base_url → authority（剥 scheme 与 path/query/fragment；端口保留，交由
+/// is_public_egress 的 strip_port 处理）。非 http(s) 前缀原样返回（下游解析
+/// fail-closed 兜底）。审查 I2：不剥路径会把 "api.openai.com/v1" 整体当 host
+/// 送去解析，解析失败被误判为拒绝。
+pub fn url_host(url: &str) -> &str {
+    let bare = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    bare.split(['/', '?', '#']).next().unwrap_or(bare)
+}
 
 /// 判定 host（可为裸 IP、[IPv6]、host:port、域名）是否允许出站。
 /// 解析失败一律 false（fail-closed）。

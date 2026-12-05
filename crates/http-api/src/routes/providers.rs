@@ -4,7 +4,9 @@
 //! reqwest 直连 /models——探测入口不依赖内核，按 deviations 登记口径）。
 use axum::extract::{Path, State};
 use axum::response::Response;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set, TransactionTrait,
+};
 use uuid::Uuid;
 use wire::dto::{ModelDto, ProbeResult, ProviderDto};
 
@@ -189,8 +191,9 @@ pub async fn delete_provider(
     }
 }
 
-/// probe：egress 守卫（私网/DNS rebinding 拦截）→ 本地 probe_provider_models 拉模型
-/// 列表。探测端点不向上抛错：不可达/被守卫拦截/上游失败一律折叠为
+/// probe：egress 守卫（私网/DNS rebinding 拦截，host 提取剥路径）→ 本地
+/// probe_provider_models 拉模型列表（client 禁重定向，302 跳私网不绕守卫）。
+/// 探测端点不向上抛错：不可达/被守卫拦截/上游失败一律折叠为
 /// `ProbeResult{ok:false}` 200 信封（与 mcp probe 同语义；brief 原形态对守卫拦截
 /// 返回 Forbidden，与本任务测试断言的允许集冲突，对齐测试契约并登记偏差）。
 pub async fn probe_provider(
@@ -217,9 +220,9 @@ pub async fn probe_provider(
             &new_trace_id(),
         );
     }
-    let host = base_url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
+    // 审查 I2：先剥 path/query/fragment 再取 host——"https://api.openai.com/v1" 的
+    // host 是 "api.openai.com" 而非 "api.openai.com/v1"（后者解析失败被守卫误拦）
+    let host = crate::egress::url_host(&base_url);
     if !crate::egress::is_public_egress(host) {
         return ok_json(ProbeResult {
             ok: false,
@@ -227,7 +230,22 @@ pub async fn probe_provider(
             models: vec![],
         });
     }
-    let api_key = open_key(&state, &p.tenant_id, m.id, m.api_key_enc).unwrap_or_default();
+    // 审查 M2：已入库密文解密失败时不得匿名探测（无凭证外联语义错误）——跳过该
+    // provider 折叠为探测失败；未配置密文则保持匿名探测（部分 provider 无需鉴权）
+    let api_key = match m.api_key_enc.as_deref() {
+        None => String::new(),
+        Some(enc) => match open_key(&state, &p.tenant_id, m.id, enc) {
+            Some(k) => k,
+            None => {
+                tracing::warn!(provider = %m.id, "provider 凭证解密失败，跳过探测");
+                return ok_json(ProbeResult {
+                    ok: false,
+                    message: "api key 解密失败，无法探测".into(),
+                    models: vec![],
+                });
+            }
+        },
+    };
     let protocol = llm::ProviderProtocol::from_i16(m.protocol)
         .ok()
         .unwrap_or(llm::ProviderProtocol::OpenAiCompatible);
@@ -248,19 +266,26 @@ pub async fn probe_provider(
 /// provider 探测（本地实现，契约 E 不含此原语）：GET {base_url}/models
 /// （openai-compatible）或 {base_url}/v1/models（anthropic），Bearer 鉴权，取
 /// data[].id。仅管理面探测调用；超时 10s；错误细节经 ErrorEnvelope.message 回显
-/// （不含密钥）。
+/// （不含密钥）。base_url 尾部 '/' 归一（审查 M3：防 base_url="…/v1/" 拼出
+/// /v1/models/models 畸形路径）。
+///
+/// SSRF 防线（审查 I3）：redirect Policy::none()——默认 Client 跟随 10 次重定向，
+/// 公网探测端点 302 跳内网即绕过 egress 守卫（守卫只校验首跳）。V1 的 DNS
+/// rebinding 依赖 egress::is_public_egress 字面校验，连接期复检归后续版本。
 async fn probe_provider_models(
     protocol: llm::ProviderProtocol,
     base_url: &str,
     api_key: &str,
 ) -> util::AppResult<Vec<String>> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| util::AppError::Internal(format!("http client 构造失败：{e}")))?;
+    let base = base_url.trim_end_matches('/');
     let url = match protocol {
-        llm::ProviderProtocol::OpenAiCompatible => format!("{base_url}/models"),
-        llm::ProviderProtocol::Anthropic => format!("{base_url}/v1/models"),
+        llm::ProviderProtocol::OpenAiCompatible => format!("{base}/models"),
+        llm::ProviderProtocol::Anthropic => format!("{base}/v1/models"),
     };
     let resp = client
         .get(&url)
@@ -288,12 +313,12 @@ async fn probe_provider_models(
         .unwrap_or_default())
 }
 
-/// 信封解密出明文 key（probe 请求鉴权用）；密钥缺失/解密失败均回 None（探测匿名进行）。
-fn open_key(state: &AppState, tenant: &Uuid, id: Uuid, enc: Option<Vec<u8>>) -> Option<String> {
-    let sealed = enc?;
+/// 信封解密出明文 key（probe 请求鉴权用）；密钥缺失/解密失败回 None（调用方
+/// 按审查 M2 区分：解密失败跳过探测并 warn，而非匿名外联）。
+fn open_key(state: &AppState, tenant: &Uuid, id: Uuid, sealed: &[u8]) -> Option<String> {
     let mk = state.key.master_key().ok()?;
     let aad = format!("llm_providers:{tenant}:{id}");
-    let plain = util_crypto::envelope::open(&mk, &sealed, aad.as_bytes()).ok()?;
+    let plain = util_crypto::envelope::open(&mk, sealed, aad.as_bytes()).ok()?;
     String::from_utf8(plain).ok()
 }
 
@@ -369,12 +394,23 @@ pub async fn create_model(
             &new_trace_id(),
         );
     };
+    // 审查 I5：provider 行必须存在且同租户——放任跨租户关联会以 FK/租户语义错误
+    // 落 503/脏数据，应在参数校验层拒绝（400）
+    match db_entities::llm_providers::Entity::find_by_id(provider_id)
+        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .one(state.db.conn())
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                util::AppError::Invalid("providerId 不存在或不属于当前租户".into()),
+                &new_trace_id(),
+            );
+        }
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    }
     let id = Uuid::now_v7();
-    let default_id = if body.is_default.unwrap_or(false) {
-        Some(id)
-    } else {
-        None
-    };
     let am = db_entities::llm_models::ActiveModel {
         id: Set(id),
         tenant_id: Set(p.tenant_id),
@@ -382,12 +418,52 @@ pub async fn create_model(
         model_key: Set(body.model_key.clone()),
         display_name: Set(body.display_name.unwrap_or(body.model_key)),
         capabilities: Set(None),
-        default_chat_model_id: Set(default_id),
+        default_chat_model_id: Set(if body.is_default.unwrap_or(false) {
+            Some(id)
+        } else {
+            None
+        }),
     };
-    match am.insert(state.db.conn()).await {
-        Ok(_) => ok_json(serde_json::json!({ "id": id.to_string() })),
+    // 审查 I4：置默认走事务——先清同租户其它行的 default_chat_model_id 再插入
+    // （UNIQUE(tenant_id, default_chat_model_id) 下双默认会落 DB 唯一冲突 503）
+    let txn = match state.db.conn().begin().await {
+        Ok(t) => t,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    if body.is_default.unwrap_or(false)
+        && let Err(e) = clear_other_defaults(&p.tenant_id, id, &txn).await
+    {
+        return error_response(e, &new_trace_id());
+    }
+    match am.insert(&txn).await {
+        Ok(_) => match txn.commit().await {
+            Ok(_) => ok_json(serde_json::json!({ "id": id.to_string() })),
+            Err(e) => error_response(db_err(e), &new_trace_id()),
+        },
         Err(e) => error_response(db_err(e), &new_trace_id()),
     }
+}
+
+/// 审查 I4：唯一默认语义——在事务内清除同租户其它行的 default_chat_model_id
+/// （keep_id 行保留/写入默认）。"最后设置者胜"，杜绝同租户双默认。
+async fn clear_other_defaults(
+    tenant: &Uuid,
+    keep_id: Uuid,
+    txn: &sea_orm::DatabaseTransaction,
+) -> util::AppResult<()> {
+    use sea_orm::sea_query::Expr;
+    db_entities::llm_models::Entity::update_many()
+        .col_expr(
+            db_entities::llm_models::Column::DefaultChatModelId,
+            Expr::value(None::<Uuid>),
+        )
+        .filter(db_entities::llm_models::Column::TenantId.eq(*tenant))
+        .filter(db_entities::llm_models::Column::DefaultChatModelId.is_not_null())
+        .filter(db_entities::llm_models::Column::Id.ne(keep_id))
+        .exec(txn)
+        .await
+        .map(|_| ())
+        .map_err(db_err)
 }
 
 pub async fn patch_model(
@@ -410,15 +486,40 @@ pub async fn patch_model(
     };
     let mut am = m.into_active_model();
     if let Some(d) = body.display_name {
+        // 审查 M4：display_name 空串拒绝（PATCH 部分更新里空串即清空显示名，无语义）
+        if d.is_empty() {
+            return error_response(
+                util::AppError::Invalid("displayName 不能为空".into()),
+                &new_trace_id(),
+            );
+        }
         am.display_name = Set(d);
     }
     if let Some(def) = body.is_default {
         // 自引用：= 本行 id 或 NULL（§2.2）
         am.default_chat_model_id = Set(if def { Some(id) } else { None });
     }
-    match am.update(state.db.conn()).await {
-        Ok(_) => ok_json(serde_json::json!({})),
-        Err(e) => error_response(db_err(e), &new_trace_id()),
+    if body.is_default.unwrap_or(false) {
+        // 审查 I4：唯一默认——事务内先清同租户其它行的 default_chat_model_id 再更新
+        let txn = match state.db.conn().begin().await {
+            Ok(t) => t,
+            Err(e) => return error_response(db_err(e), &new_trace_id()),
+        };
+        if let Err(e) = clear_other_defaults(&p.tenant_id, id, &txn).await {
+            return error_response(e, &new_trace_id());
+        }
+        match am.update(&txn).await {
+            Ok(_) => match txn.commit().await {
+                Ok(_) => ok_json(serde_json::json!({})),
+                Err(e) => error_response(db_err(e), &new_trace_id()),
+            },
+            Err(e) => error_response(db_err(e), &new_trace_id()),
+        }
+    } else {
+        match am.update(state.db.conn()).await {
+            Ok(_) => ok_json(serde_json::json!({})),
+            Err(e) => error_response(db_err(e), &new_trace_id()),
+        }
     }
 }
 

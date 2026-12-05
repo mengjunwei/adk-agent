@@ -9,6 +9,20 @@ use uuid::Uuid;
 
 /// 返回 (AppState, tenant_id)：审计/审批装配需租户维度（Task 11 测试查询用）。
 pub async fn minimal_state() -> (AppState, Uuid) {
+    let (inner, tenant) = minimal_inner().await;
+    (AppState::from_inner(inner), tenant)
+}
+
+/// 带 static_dir 的夹具（审查 C1 静态托管 fallback 测试用）：目录需已存在
+/// （build_router 按 is_dir() 决定是否挂载）。
+pub async fn state_with_static_dir(dir: std::path::PathBuf) -> AppState {
+    let (mut inner, _) = minimal_inner().await;
+    inner.static_dir = Some(dir);
+    AppState::from_inner(inner)
+}
+
+/// minimal_state 主体（Inner 未包装态）：供 static_dir 等装配期覆盖后再 from_inner。
+async fn minimal_inner() -> (Inner, Uuid) {
     let cfg = config::AppConfig::default();
     let file = std::env::temp_dir().join(format!("adk-http-{}.db", Uuid::now_v7().simple()));
     // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
@@ -139,7 +153,7 @@ pub async fn minimal_state() -> (AppState, Uuid) {
     };
     // 审计记录挂 no-op（测试不落审计行；真实实现由 server-core 装配直填，ledger ⑤）
     inner.audit = Some(Arc::new(crate::audit::NoopRecorder));
-    (AppState::from_inner(inner), tenant)
+    (inner, tenant)
 }
 
 /// 固定主密钥测试桩（字节 "01"/"02" 交错；mcp-admin 测试 FixedKey 同款）。

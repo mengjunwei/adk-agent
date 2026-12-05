@@ -659,12 +659,10 @@ mod tests {
         let runs = http_api::routes::RunRegistry::default();
         let s1 = uuid::Uuid::now_v7();
         let s2 = uuid::Uuid::now_v7();
-        runs
-            .register_or_fail(s1, uuid::Uuid::now_v7())
+        runs.register_or_fail(s1, uuid::Uuid::now_v7())
             .ok()
             .unwrap_or_else(|| panic!("占坑 s1 失败"));
-        runs
-            .register_or_fail(s2, uuid::Uuid::now_v7())
+        runs.register_or_fail(s2, uuid::Uuid::now_v7())
             .ok()
             .unwrap_or_else(|| panic!("占坑 s2 失败"));
         let observed: std::sync::Arc<std::sync::Mutex<Vec<uuid::Uuid>>> = Default::default();

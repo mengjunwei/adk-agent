@@ -58,6 +58,13 @@ pub async fn create_shell(
     if let Some(resp) = require_perm(&state, &p, authz::perms::RULES_MANAGE).await {
         return resp;
     }
+    // 审查 M4：pattern 空串会匹配一切命令（glob 空模式语义），必须拒绝
+    if body.pattern.is_empty() {
+        return error_response(
+            util::AppError::Invalid("pattern 必填".into()),
+            &new_trace_id(),
+        );
+    }
     let am = db_entities::shell_rules::ActiveModel {
         id: Set(Uuid::now_v7()),
         tenant_id: Set(p.tenant_id),
@@ -136,6 +143,15 @@ pub async fn create_approval(
 ) -> Response {
     if let Some(resp) = require_perm(&state, &p, authz::perms::RULES_MANAGE).await {
         return resp;
+    }
+    // 审查 M4：tool/prefix 双空的规则永不命中（匹配条件为空），只能制造脏数据
+    let tool_empty = body.tool.as_deref().is_none_or(str::is_empty);
+    let prefix_empty = body.prefix.as_deref().is_none_or(str::is_empty);
+    if tool_empty && prefix_empty {
+        return error_response(
+            util::AppError::Invalid("tool/prefix 至少提供一项".into()),
+            &new_trace_id(),
+        );
     }
     let session_id = match (body.scope, &body.session_id) {
         (0, _) => ZERO_SESSION, // 哨兵值（规范 12）
