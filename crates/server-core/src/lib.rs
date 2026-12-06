@@ -150,34 +150,50 @@ async fn serve_solo(
         // 等全部连接关闭（SSE 长连接只能等自然结束），彼时注册表已随 run 收尾清空，
         // 遍历恒空集，取消不可达（死代码）
         let state_for_cancel = state.clone();
-        let serve_task =
-            axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async move {
-                run_shutdown.cancelled().await;
-                cancel_active_sessions(&state_for_cancel.runs, |sid: uuid::Uuid| {
-                    let agent = state_for_cancel.agent.clone();
-                    Box::pin(async move {
-                        if let Some(agent) = agent {
-                            // tenant/owner 以 nil 占位：契约 A 的 cancel 寻址仅消费
-                            // session_id（runtime 表键），tenant/owner 形参 V1 未参与
-                            // 取消判定；未完成 run 由 agent 写 run_interrupted 中断标记
-                            let _ = agent
-                                .cancel(uuid::Uuid::nil(), uuid::Uuid::nil(), sid)
-                                .await;
-                        }
+        let run_shutdown_select = run_shutdown.clone();
+        // serve 进独立任务（JoinHandle: Unpin——axum 0.8 的 WithGracefulShutdown 只实现
+        // IntoFuture 不满足 select/timeout 的 Future 约束，spawn 壳统一成 Future 面）
+        let mut serve_handle = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async move {
+                    run_shutdown.cancelled().await;
+                    cancel_active_sessions(&state_for_cancel.runs, |sid: uuid::Uuid| {
+                        let agent = state_for_cancel.agent.clone();
+                        Box::pin(async move {
+                            if let Some(agent) = agent {
+                                // tenant/owner 以 nil 占位：契约 A 的 cancel 寻址仅消费
+                                // session_id（runtime 表键），tenant/owner 形参 V1 未参与
+                                // 取消判定；未完成 run 由 agent 写 run_interrupted 中断标记
+                                let _ = agent
+                                    .cancel(uuid::Uuid::nil(), uuid::Uuid::nil(), sid)
+                                    .await;
+                            }
+                        })
                     })
+                    .await;
                 })
-                .await;
-            });
-        // 排空超时兜底（审查 I-1）：SSE 长连接不受 graceful 排空强制约束，超时后弃置
-        // serve future 放弃等待——监听已关、存留连接随进程退出终止，防关停路径悬挂
-        let result = match tokio::time::timeout(DRAIN_TIMEOUT, serve_task).await {
-            Ok(result) => result,
-            Err(_) => {
-                tracing::warn!(
-                    timeout_secs = DRAIN_TIMEOUT.as_secs(),
-                    "优雅排空超时，存留连接强制终止"
-                );
-                Ok(())
+                .await
+        });
+        // 排空超时兜底（审查 I-1 修正版，流程测试实测修正）：超时窗口必须只在
+        // 关停信号之后约束"排空阶段"，不得包住常驻运行——原实现把 timeout 无条件
+        // 套在 serve_task 外，服务启动 30s 后被强制排空（健康探针实测 t+30.017s
+        // 强退，无信号路径触发）。正确结构：select 先等 cancel（常驻期无限运行），
+        // cancel 命中后才用 DRAIN_TIMEOUT 约束 axum graceful 排空（SSE 长连接不
+        // 受 graceful 强制约束，超时弃置——监听已关、存留连接随进程退出终止）
+        let join_err = |e: tokio::task::JoinError| std::io::Error::other(e.to_string());
+        let result = tokio::select! {
+            joined = &mut serve_handle => joined.map_err(join_err).and_then(|r| r),
+            _ = run_shutdown_select.cancelled() => {
+                match tokio::time::timeout(DRAIN_TIMEOUT, &mut serve_handle).await {
+                    Ok(joined) => joined.map_err(join_err).and_then(|r| r),
+                    Err(_) => {
+                        tracing::warn!(
+                            timeout_secs = DRAIN_TIMEOUT.as_secs(),
+                            "优雅排空超时，存留连接强制终止"
+                        );
+                        Ok(())
+                    }
+                }
             }
         };
         // —— §5.2 其余步（第 1 步取消已前置于排空窗口完成）——

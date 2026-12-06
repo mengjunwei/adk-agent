@@ -246,19 +246,34 @@ pub async fn serve_cluster(
     let discovery_for_stop = Arc::clone(&discovery);
     let task = tokio::spawn(async move {
         let state_for_cancel = state.clone();
-        let serve_task =
-            axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async move {
-                run_shutdown.cancelled().await;
-                cancel_cluster_active_sessions(&state_for_cancel).await;
-            });
-        let result = match tokio::time::timeout(crate::DRAIN_TIMEOUT, serve_task).await {
-            Ok(result) => result,
-            Err(_) => {
-                tracing::warn!(
-                    timeout_secs = crate::DRAIN_TIMEOUT.as_secs(),
-                    "优雅排空超时，存留连接强制终止"
-                );
-                Ok(())
+        // 排空超时兜底（流程测试实测修正，与 solo lib.rs 同构）：timeout 窗口只在
+        // 关停信号后约束排空阶段——原实现无条件包住 serve_task，节点启动 30s 后
+        // 被强制排空。select 先等 cancel（常驻期无限运行），命中后才限窗排空
+        let run_shutdown_select = run_shutdown.clone();
+        // serve 进独立任务（JoinHandle: Unpin——同 solo lib.rs 修正，IntoFuture 面
+        // 不满足 select/timeout 的 Future 约束）
+        let mut serve_handle = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async move {
+                    run_shutdown.cancelled().await;
+                    cancel_cluster_active_sessions(&state_for_cancel).await;
+                })
+                .await
+        });
+        let join_err = |e: tokio::task::JoinError| std::io::Error::other(e.to_string());
+        let result = tokio::select! {
+            joined = &mut serve_handle => joined.map_err(join_err).and_then(|r| r),
+            _ = run_shutdown_select.cancelled() => {
+                match tokio::time::timeout(crate::DRAIN_TIMEOUT, &mut serve_handle).await {
+                    Ok(joined) => joined.map_err(join_err).and_then(|r| r),
+                    Err(_) => {
+                        tracing::warn!(
+                            timeout_secs = crate::DRAIN_TIMEOUT.as_secs(),
+                            "优雅排空超时，存留连接强制终止"
+                        );
+                        Ok(())
+                    }
+                }
             }
         };
         if let Err(e) = result {
