@@ -881,6 +881,10 @@ pub(crate) async fn assemble_goal_for_serve(
                 ds.bus.clone(),
                 assembly.lifecycle.clone() as Arc<dyn board_dispatch::ParkedRunWaker>,
                 cfg.board.auto_consume,
+                goal::GoalWorkerConfig::from_section(cfg.goal.as_ref().filter(|g| g.enabled).expect("assembly 成功蕴含 goal.enabled"))
+                    .map(|c| c.queue)
+                    .unwrap_or_else(|_| "tasks".to_string()),
+                Some(db.as_ref().clone()),
             ),
         );
         board_store.set_dispatch_hook(Arc::new(board_dispatch::DispatcherHook::new(

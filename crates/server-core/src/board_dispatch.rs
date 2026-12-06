@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use adk_core::{DurableRunStore, RunFilter, RunState};
 use bus::EventBus;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use config::AutoConsumeMode;
 use goal::GoalLifecycle;
 use uuid::Uuid;
@@ -55,12 +56,14 @@ pub struct BoardDispatchNotice {
 /// 分派结果（可观测性枚举——tracing/audit 消费）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchAction {
-    /// 接收 run 活跃或空闲：bus 通知已发布。
+    /// bus 通知已发布（Running/NotifyOnly/降级路径）。
     Notified,
     /// 停靠轮已唤醒（wake 原语命中 ≥0 轮）。
     Woken,
-    /// Auto 档 consume run 未接线，按 NotifyOnly 降级（第二批接线后移除）。
-    DowngradedAuto,
+    /// Auto 档 consume run 已入队（空闲 + 身份解析成功）。
+    AutoConsumed,
+    /// 唤醒环深度达 MAX_AUTO_WAKE_CHAIN，转纯落板等人工（§9.2）。
+    ChainCapped,
 }
 
 /// board 三态分派器（server-core 装配层构造——全句柄在手：bus/runs/waker）。
@@ -69,6 +72,11 @@ pub struct BoardDispatcher {
     bus: EventBus,
     waker: Arc<dyn ParkedRunWaker>,
     auto_consume: AutoConsumeMode,
+    /// consume run 入队队列（互审契约：共享 "tasks"，goal worker claim）。
+    consume_queue: String,
+    /// consume 身份解析源（sessions 表；None = Auto 档降级 NotifyOnly——
+    /// 测试/未接业务库的装配形态）。
+    db: Option<db_core::Database>,
 }
 
 /// [`board::PostDispatchHook`] 适配层（装配接线形态）：板投递同步回调 → 三态
@@ -122,17 +130,22 @@ impl board::PostDispatchHook for DispatcherHook {
 }
 
 impl BoardDispatcher {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runs: Arc<dyn DurableRunStore>,
         bus: EventBus,
         waker: Arc<dyn ParkedRunWaker>,
         auto_consume: AutoConsumeMode,
+        consume_queue: impl Into<String>,
+        db: Option<db_core::Database>,
     ) -> Self {
         Self {
             runs,
             bus,
             waker,
             auto_consume,
+            consume_queue: consume_queue.into(),
+            db,
         }
     }
 
@@ -175,18 +188,102 @@ impl BoardDispatcher {
         // 空闲：按 auto_consume 档分派
         match self.auto_consume {
             AutoConsumeMode::Auto => {
-                // consume run 需 worker target→runner 路由就绪（第二批接线）——
-                // 当前降级 NotifyOnly：publish 提示，消费等 drain 兜底
-                tracing::info!(
-                    target = %n.target_session,
-                    depth = n.chain_depth,
-                    "空闲会话 board 通知（consume run 未接线，按 NotifyOnly 降级）"
-                );
-                self.publish(&n).await;
-                DispatchAction::DowngradedAuto
+                // 唤醒环防护（§9.2）：同对话对链路深度达上限不再自动触发
+                //（转纯落板等人工——publish 提示保留，consume run 不 enqueue）
+                if n.chain_depth >= MAX_AUTO_WAKE_CHAIN {
+                    tracing::warn!(
+                        target = %n.target_session,
+                        depth = n.chain_depth,
+                        cap = MAX_AUTO_WAKE_CHAIN,
+                        "唤醒环深度达上限，转纯落板等人工（§9.2）"
+                    );
+                    self.publish(&n).await;
+                    return DispatchAction::ChainCapped;
+                }
+                self.enqueue_consume_run(&n).await
             }
             AutoConsumeMode::NotifyOnly => {
                 self.publish(&n).await;
+                DispatchAction::Notified
+            }
+        }
+    }
+
+    /// Auto 档 consume run 入队（互审契约 2026-12-06 六条）：
+    /// - 共享队列 [`Self::consume_queue`]（中性 "tasks"——goal/scheduler/board
+    ///   共用，goal worker claim；不建 per-session 队列）；
+    /// - 身份绑定 `NewRun { app_name: tenant, user_id: owner, session_id }`——
+    ///   回帖以目标会话身份执行（审计记账归属正确；身份经 sessions 表解析，
+    ///   失败降级 NotifyOnly——落板兜底）；
+    /// - `concurrency_key = "session:{id}"` 同键——同会话 goal 轮与 consume 轮
+    ///   天然串行；
+    /// - input envelope 按互审契约键名：`source="board"`（判别键）+
+    ///   `chain_depth`（顶层内嵌位，goal worker 只透传不解释）+ `text` 消费
+    ///   指令（goal run 不带 runLimits——runner 级预算兜底，不 carve 新预算）。
+    ///   worker 侧 source 解析与记账分派归 goal P2 Task 5（对方任务面）。
+    async fn enqueue_consume_run(&self, n: &BoardDispatchNotice) -> DispatchAction {
+        let Some(db) = self.db.as_ref() else {
+            tracing::info!(
+                target = %n.target_session,
+                "consume 身份解析源未装配，按 NotifyOnly 降级（落板兜底）"
+            );
+            self.publish(n).await;
+            return DispatchAction::Notified;
+        };
+        let Some((tenant, owner)) = session_identity(db, n.target_session).await else {
+            tracing::warn!(
+                target = %n.target_session,
+                "consume 身份解析失败（会话不存在/库不可达），按 NotifyOnly 降级"
+            );
+            self.publish(n).await;
+            return DispatchAction::Notified;
+        };
+        let run = adk_core::NewRun::new(
+            self.consume_queue.clone(),
+            tenant.to_string(),
+            owner,
+            CONSUME_TARGET,
+            serde_json::json!({
+                // 消费指令信封（模型面英文——提示词语言策略拍板）：引导 drain
+                // 与回复，不复制通知原文（preview 已在 SSE/pending 两面携带）
+                "text": format!(
+                    "You have unread board notices in channel '{}' from another \
+                     session. Use the board tools (get_channels/read_thread/\
+                     search_posts) to review them, then reply via post if a \
+                     response is warranted.",
+                    n.channel
+                ),
+                "source": "board",
+                "chain_depth": n.chain_depth,
+            }),
+        )
+        .with_session_id(n.target_session.to_string())
+        .with_concurrency_key(format!("session:{}", n.target_session), adk_core::OnConflict::Enqueue);
+        match self.runs.enqueue(run).await {
+            Ok(adk_core::Enqueued::Created(_)) | Ok(adk_core::Enqueued::Existing(_)) => {
+                tracing::info!(
+                    target = %n.target_session,
+                    depth = n.chain_depth,
+                    queue = %self.consume_queue,
+                    "board 通知自动消费 run 已入队"
+                );
+                self.publish(n).await;
+                DispatchAction::AutoConsumed
+            }
+            Ok(adk_core::Enqueued::Rejected { blocking_run_id }) => {
+                // 同会话 run 在途被并发键拒绝（分派判定与 enqueue 间的窄窗口）——
+                // 落板兜底，在途 run 收尾时 drain
+                tracing::info!(
+                    %blocking_run_id,
+                    target = %n.target_session,
+                    "同会话 run 在途，consume 轮拒绝入队（串行语义）"
+                );
+                self.publish(n).await;
+                DispatchAction::Notified
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, target = %n.target_session, "consume run 入队失败（落板兜底）");
+                self.publish(n).await;
                 DispatchAction::Notified
             }
         }
@@ -208,4 +305,27 @@ impl BoardDispatcher {
             tracing::warn!(error = %e, target = %n.target_session, "BoardMessageArrived 发布失败（落板兜底）");
         }
     }
+}
+
+/// 唤醒环防护上限（§9.2：同一对话对链路深度达此值不再自动触发——建议值落地
+/// 为常量；计数在 consume 轮的回复投递时 +1，由对方 enqueue 侧传递）。
+pub const MAX_AUTO_WAKE_CHAIN: u8 = 8;
+
+/// consume run 的 target 记录值（互审契约规则 5：Runner 单 agent 不按 target
+/// 路由——仅记录字段，观测/审计面用）。
+pub const CONSUME_TARGET: &str = "board-consume";
+
+/// 会话身份解析（sessions 表：session → (tenant, owner)）——consume run 身份
+/// 绑定的事实源；查询失败/不存在返回 None（调用方降级 NotifyOnly）。
+async fn session_identity(
+    db: &db_core::Database,
+    session: Uuid,
+) -> Option<(Uuid, String)> {
+    let row = db_entities::sessions::Entity::find()
+        .filter(db_entities::sessions::Column::Id.eq(session))
+        .one(db.conn())
+        .await
+        .ok()
+        .flatten()?;
+    Some((row.tenant_id, row.owner_user_id.to_string()))
 }
