@@ -95,6 +95,10 @@ adk-agent = { version = "3.0.0", default-features = false }
 adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
 adk-session = { version = "3.0.0", default-features = false }
 adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }
+# 沙箱执行层委托（P0 best-practices 附录 B 决议）：process=ProcessBackend 子进程执行、
+# process-tree=Windows Job Object/Unix 进程组树收束、sandbox-native=三平台 OS enforcer
+# （Seatbelt/bubblewrap/restricted-token，按 target 只编译本平台分支，Windows 可编译）
+adk-sandbox = { version = "3.0.0", features = ["process", "process-tree", "sandbox-native"] }
 # 内部 crate（L2.5 board 域，二期 board P4）
 board = { path = "crates/board" }
 # 外部依赖（服务端域新增，计划 4；reqwest/futures/sha2/tokio-stream/bytes 沿用上方既有声明）
@@ -105,6 +109,7 @@ tokio-util = "0.7"
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 inventory = "0.3"
+tempfile = "3"
 # 外部依赖（桌面壳新增，计划 5；tauri 3 已发 alpha 预发布，锁 2.x stable）
 tauri = "2"
 tauri-build = "2"

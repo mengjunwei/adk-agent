@@ -246,7 +246,8 @@ pub(crate) async fn build_domain_services(
         default_tenant,
     ));
     // 沙箱调度 gate（ledger ⑥：第三层管线的白名单直判桥——复合命令先验 + 白名单 +
-    // 后端真沙箱三重判定在 SandboxExecutor::allows_direct；Windows 占位后端不直放）
+    // 真沙箱探测三重判定在 SandboxExecutor::allows_direct；探测即真沙箱性，探测失败
+    // fail-closed 不直放）
     #[cfg(feature = "sandbox")]
     approval::set_sandbox_gate(Arc::new(SandboxGateBridge::new()))
         .map_err(|e| util::AppError::Internal(e.to_string()))?;
@@ -800,9 +801,9 @@ impl SandboxGateBridge {
 #[cfg(feature = "sandbox")]
 impl approval::SandboxGate for SandboxGateBridge {
     fn can_sandbox(&self, _tool: &str, cmd: &str) -> bool {
-        // 三重判定收口在 allows_direct：复合命令先验 → 白名单 → 后端真沙箱
-        //（sandboxed=true）；Windows 占位后端恒 false——占位降级直执不得与白名单
-        // 直放同时放开（fail-closed 交 Ask 人工裁决）
+        // 三重判定收口在 allows_direct：复合命令先验 → 白名单 → 真沙箱探测
+        //（执行层委托 adk-sandbox 后探测即真沙箱性——Windows restricted-token probe /
+        // Unix enforcer probe；探测失败 fail-closed → false 交 Ask 人工裁决）
         self.exec.allows_direct(cmd)
     }
 }

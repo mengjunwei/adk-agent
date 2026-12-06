@@ -5805,11 +5805,10 @@ dependencies = [
 name = "sandbox"
 version = "0.1.0"
 dependencies = [
+ "adk-sandbox",
  "async-trait",
  "builtin-tools",
- "sandbox-linux",
- "sandbox-macos",
- "sandbox-windows",
+ "tempfile",
  "tokio",
  "util",
 ]
@@ -6371,6 +6370,7 @@ name = "server-core"
 version = "0.1.0"
 dependencies = [
  "adk-core",
+ "adk-session",
  "agent",
  "approval",
  "artifact",
