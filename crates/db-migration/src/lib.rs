@@ -4,6 +4,7 @@
 pub mod m20250101_000001_init;
 pub mod m20251206_000002_board;
 pub mod m20261206_000001_goals;
+pub mod m20261206_000003_subagent;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -17,6 +18,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20250101_000001_init::Migration),
             Box::new(m20261206_000001_goals::Migration),
             Box::new(m20251206_000002_board::Migration),
+            Box::new(m20261206_000003_subagent::Migration),
         ]
     }
 }
