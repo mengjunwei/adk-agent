@@ -1,6 +1,6 @@
 //! server-core：DI 装配 + profile + 生命周期（§5.1 启动顺序 / §5.2 优雅关停六步）。
-//! 能力域 feature 在此汇聚（agent/auth 恒开；mcp/attachments/audit/approval/sandbox
-//! 可关、oidc/cluster 可选），域服务经 http-api 的 AppState 注入——主装配零 cfg 散布
+//! 能力域 feature 在此汇聚（agent/auth 恒开；mcp/attachments/audit/approval/sandbox/
+//! skill 可关、oidc/cluster 可选），域服务经 http-api 的 AppState 注入——主装配零 cfg 散布
 //! （§1.3）。
 use sea_orm::EntityTrait;
 use std::collections::HashMap;
@@ -257,6 +257,11 @@ pub(crate) struct DomainServices {
     pub mcp_svc: Option<Arc<mcp_admin::McpAdminService>>,
     #[cfg(feature = "attachments")]
     pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    /// skill 管理面句柄（二期 skill P2 Task 5）：kill switch（cfg.skill.enabled）
+    /// 且装配成功才 Some——assemble_http_state 经此直填 Inner.skill（None =
+    /// 本节点未装配，管理端点统一 404 兜底）。
+    #[cfg(feature = "skill")]
+    pub skill_svc: Option<Arc<skill::SkillAdminService>>,
 }
 
 /// ⑦ 域服务装配（agent/auth 恒开链；原 serve ⑦ 段原样移入）。`leases` 参数注入
@@ -324,13 +329,19 @@ pub(crate) async fn build_domain_services(
     let audit_impl: Arc<audit::AuditRecorderImpl> =
         Arc::new(audit::AuditRecorderImpl::new(db.as_ref().clone()));
     let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
+    let builtin_registry = build_builtin_toolset(
+        storage.clone(),
+        approval_gate.clone(),
+        Some(Arc::clone(&window_slot)),
+    );
+    // skill allowed-tools 解析快照（skill feature，二期 P2 Task 5）：平台静态工具面
+    // 装配期同实例枚举（零重建——code 工具 FileLocks 锁表与主工具面同源）；采集
+    // 边界见 skill 装配段模块注释与 [`builtin_tool_snapshot`]。
+    #[cfg(feature = "skill")]
+    let builtin_snapshot = builtin_tool_snapshot(&builtin_registry).await;
     members.push(Arc::new(ApprovalFilterToolset {
         name: "builtin",
-        inner: Arc::new(build_builtin_toolset(
-            storage.clone(),
-            approval_gate.clone(),
-            Some(Arc::clone(&window_slot)),
-        )),
+        inner: Arc::new(builtin_registry),
         gate: approval_gate.clone(),
         // audit feature 关闭时 None（standing 放行无审计通道，行为不降级——审计旁路）
         #[cfg(feature = "audit")]
@@ -366,6 +377,43 @@ pub(crate) async fn build_domain_services(
             }
         }
         Some(svc)
+    };
+    // skill 工具集装配（skill feature，二期 skill P2 Task 5）：kill switch
+    //（cfg.skill.enabled）三断面单点——admin 服务（[`assemble_skill`]，含启动
+    // 对账）/工具集 member（本段 push）/capabilities 能力位（下方 push 区）同源
+    // 判定；enabled=false 全零。两分支同构：本函数即 Task 11 公共域装配段
+    //（solo/cluster 共用防漂移——mcp 同款无独立 _for_serve 包装）。
+    // 工具集按默认租户装配（V1 裁定，多租户动态面留后续批次——deviations ⑤）；
+    // allowed-tools 解析快照只含平台静态工具面（board/subagent/mcp 动态工具不进
+    // 快照——Permissive 兜底，边界见 skill 装配段模块注释）。
+    #[cfg(feature = "skill")]
+    let (skill_svc, skill_caps_ready) = match assemble_skill(&cfg.skill, &db).await {
+        Ok(Some(assembly)) => {
+            let registry = Arc::new(skill::PlatformToolRegistry::new(builtin_snapshot));
+            match skill::build_skill_toolset(
+                &assembly.materialize_root,
+                default_tenant,
+                registry,
+                &cfg.skill,
+            )
+            .await
+            {
+                Ok(Some(toolset)) => members.push(toolset),
+                // 空租户零 skill——零 member 不空挂三工具（能力位仍上报，见 push 区）
+                Ok(None) => {}
+                // 装载失败 warn 忽略 member 不进（mcp toolset 同槽同构纪律）
+                Err(e) => tracing::warn!(error = %e, "skill 工具集装载失败，已忽略挂载"),
+            }
+            (Some(assembly.admin), true)
+        }
+        // kill switch 关——三断面全零
+        Ok(None) => (None, false),
+        // 配置级故障已在 assemble_skill 内 panic（build_schedule_store 同款纪律）；
+        // 此臂为不可达兜底——防御性零装配零上报不带病运行
+        Err(e) => {
+            tracing::warn!(error = %e, "skill 装配失败，零装配零上报");
+            (None, false)
+        }
     };
     let tools_set: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
     #[cfg(feature = "attachments")]
@@ -449,6 +497,14 @@ pub(crate) async fn build_domain_services(
     if cfg.board.enabled {
         capabilities.push(wire::CAPABILITY_BOARD.into());
     }
+    // skill 域能力位（二期 skill P2 Task 5）：enabled 且装配成功才上报（装配成功
+    // = admin 就绪 + 对账通过）。**空租户零 skill 也上报**——能力位表态"域开启"
+    // 非"有 skill"（管理面可用与工具面独立，简报裁定）；工具集装载失败仅收
+    // member 面、能力位不收缩（与 board 同款：health 是能力探针，上报的是域开关）
+    #[cfg(feature = "skill")]
+    if skill_caps_ready {
+        capabilities.push(wire::CAPABILITY_SKILL.into());
+    }
     Ok(DomainServices {
         bus,
         auth,
@@ -475,6 +531,8 @@ pub(crate) async fn build_domain_services(
         mcp_svc,
         #[cfg(feature = "attachments")]
         artifacts,
+        #[cfg(feature = "skill")]
+        skill_svc,
         #[cfg(feature = "audit")]
         audit: audit_impl,
     })
@@ -534,6 +592,10 @@ pub(crate) fn assemble_http_state(
         approval: Some(ds.approval_gate.clone()),
         #[cfg(feature = "mcp")]
         mcp: ds.mcp_svc.clone(),
+        // skill 管理面挂点（二期 skill P2 Task 5 直填；None = kill switch 关或
+        // 装配降级——端点统一 404 兜底，能力位经 skill_caps_ready 见域装配段）
+        #[cfg(feature = "skill")]
+        skill: ds.skill_svc.clone(),
         #[cfg(feature = "attachments")]
         artifacts: ds.artifacts.clone(),
         #[cfg(feature = "audit")]
@@ -1509,6 +1571,154 @@ pub(crate) async fn join_goal_workers(workers: Vec<tokio::task::JoinHandle<()>>)
             tracing::warn!("goal worker join 超时（进程退出兜底）");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// skill 域装配段（二期 skill P2 Task 5）：kill switch 三断面 + 启动对账 + 工具集
+// member + capabilities。serve_solo / serve_cluster 经 build_domain_services 公共
+// 域装配段同点调用 [`assemble_skill`]（Task 11 防漂移——两分支零独立装配代码）。
+//
+// ============ kill switch 三断面图（cfg.skill.enabled 总开关，默认关） ============
+//
+// enabled=false → 三断面全零：
+//   ① admin 服务不建（Inner.skill = None——管理 API 统一 404 兜底）；
+//   ② 工具集不进 CombinedToolset（零 member）；
+//   ③ capabilities 不带 "skill"。
+// enabled=true → ① admin 就绪 + 启动对账（reconcile，失败 panic——配置级故障，
+//   build_schedule_store 同款纪律：kill switch 开启而对账失败是不一致配置，
+//   静默降级会"管理面可用而运行时供给缺失"带病运行）；② 空租户零 member
+//   （build_skill_toolset Ok(None)——不空挂三工具）；③ capabilities 上报
+//   （域开启表态——空租户也上报，见 build_domain_services push 区裁定）。
+//
+// ============ 默认租户裁定（V1） ============
+//
+// 工具集按"默认租户"装配（tenants 首行——build_domain_services 的 default_tenant
+// 同源）；多租户动态 per-request 工具集是框架 Toolset::tools(ctx) 能力范畴，V1
+// 单默认租户即可用，多租户全租户工具面留后续批次（deviations ⑤）。
+//
+// ============ 快照边界 ============
+//
+// PlatformToolRegistry 快照采集自 builtin 注册表（平台静态工具面，装配期同实例
+// 枚举）；board/subagent 的 runtime 工具与 mcp 动态工具**不进快照**（同步
+// resolve vs 异步 tools(ctx) 错位——skill crate registry.rs 头注边界裁定；
+// validation_mode Permissive 兜底：声明快照外工具的 skill 可激活、未知工具
+// 静默省略 + tracing 留痕）。install 后工具集重建函数已就位
+//（skill::build_skill_toolset——"下一次 agent 装配周期生效"），热重建触发挂
+// goal/model 变更链属后续接线（deviations ⑥）。
+// ---------------------------------------------------------------------------
+
+/// skill 域装配产出：admin 管理服务 + 解析后的物化根（工具集装配/重建共用入口
+/// ——build_skill_toolset 入参同源，零二次解析漂移面）。
+pub struct SkillAssembly {
+    pub admin: Arc<skill::SkillAdminService>,
+    pub materialize_root: std::path::PathBuf,
+}
+
+/// skill 域装配单入口：enabled=false → `Ok(None)`（零装配）；true → 物化根解析
+///（目录不存在创建）→ `SkillAdminService::new` → reconcile 启动对账（失败
+/// panic——见上模块注释三断面图）。db migrate 后调用（skills 表已就绪）。
+///
+/// # Errors
+///
+/// 配置级故障（物化根不可创建/对账失败）直接 panic 不走 `Err`（kill switch
+/// 开启而不带病运行，build_schedule_store 同款）——`Err` 臂仅供签名形态对齐
+/// goal/subagent 装配函数族，调用方 `Err` 分支为不可达兜底。
+pub async fn assemble_skill(
+    section: &config::SkillSection,
+    db: &Arc<db_core::Database>,
+) -> AppResult<Option<SkillAssembly>> {
+    if !section.enabled {
+        return Ok(None);
+    }
+    let materialize_root = resolve_materialize_root(section);
+    if let Err(e) = std::fs::create_dir_all(&materialize_root) {
+        panic!(
+            "skill 物化根创建失败（{}）：{e}——kill switch 开启而物化目录不可用是配置级故障",
+            materialize_root.display()
+        );
+    }
+    let admin = Arc::new(skill::SkillAdminService::new(
+        db.as_ref().clone(),
+        section.clone(),
+        materialize_root.clone(),
+    ));
+    // 启动对账（DB 权威：启用行补物化/孤儿清除）——失败即配置级故障 panic
+    if let Err(e) = admin.reconcile().await {
+        panic!("skill 启动对账失败：{e}——kill switch 开启而对账失败是配置级故障");
+    }
+    Ok(Some(SkillAssembly {
+        admin,
+        materialize_root,
+    }))
+}
+
+/// 物化根解析：显式 `materialize_dir` 优先；默认 `{data}/skills`——data 基准与
+/// run store（connect_run_store_for_profile solo 分支）/ cluster_setup::data_dir
+/// 同口径（`ADK_DATA_DIR` env / `./data`；cluster 多节点各自本地物化，DB 单源 +
+/// 启动对账收敛）。
+fn resolve_materialize_root(section: &config::SkillSection) -> std::path::PathBuf {
+    section
+        .materialize_dir
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let dir = std::env::var("ADK_DATA_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("./data"));
+            dir.join("skills")
+        })
+}
+
+/// 装配期静态工具面枚举桩：`tools::ToolRegistry` 的枚举面仅带 ctx 的异步
+/// `tools(ctx)`（其实现忽略 ctx 返回全量克隆——crates/tools registry.rs），同步
+/// 快照语义经一次性枚举达成；最小 `ReadonlyContext` 桩仅供 trait 签名满足，
+/// 零状态零分支（装配期一次即弃）。
+#[cfg(feature = "skill")]
+struct SnapshotCtx;
+
+#[cfg(feature = "skill")]
+static SNAPSHOT_USER_CONTENT: OnceLock<adk_core::Content> = OnceLock::new();
+
+#[cfg(feature = "skill")]
+#[async_trait::async_trait]
+impl adk_core::ReadonlyContext for SnapshotCtx {
+    fn invocation_id(&self) -> &str {
+        "assembly-snapshot"
+    }
+    fn agent_name(&self) -> &str {
+        "assembly"
+    }
+    fn user_id(&self) -> &str {
+        "assembly"
+    }
+    fn app_name(&self) -> &str {
+        "assembly"
+    }
+    fn session_id(&self) -> &str {
+        "assembly"
+    }
+    fn branch(&self) -> &str {
+        ""
+    }
+    fn user_content(&self) -> &adk_core::Content {
+        SNAPSHOT_USER_CONTENT.get_or_init(|| adk_core::Content::new("user").with_text("装配期枚举"))
+    }
+}
+
+/// builtin 注册表快照采集（装配期一次性；工具名 → 同实例 `Arc`——零重建，code
+/// 工具 FileLocks 锁表与主工具面同源）。枚举失败（本实现恒 Ok）按空快照兜底：
+/// allowed-tools 解析面收窄，不阻塞装配。
+#[cfg(feature = "skill")]
+async fn builtin_tool_snapshot(
+    registry: &tools::ToolRegistry,
+) -> HashMap<String, Arc<dyn adk_core::Tool>> {
+    let ctx: Arc<dyn adk_core::ReadonlyContext> = Arc::new(SnapshotCtx);
+    let list = <tools::ToolRegistry as adk_core::Toolset>::tools(registry, ctx)
+        .await
+        .unwrap_or_default();
+    list.into_iter()
+        .map(|t| (t.name().to_string(), t))
+        .collect()
 }
 
 /// 静态目录解析：环境变量 ADK_WEB_DIST 覆盖，默认 apps/web/dist（相对 cwd）；

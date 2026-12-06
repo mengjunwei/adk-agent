@@ -10,10 +10,11 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["mcp", "attachments", "audit"]
+default = ["mcp", "attachments", "audit", "skill"]
 mcp = ["server-core/mcp"]
 attachments = ["server-core/attachments"]
 audit = ["server-core/audit"]
+skill = ["server-core/skill"]
 oidc = ["server-core/oidc"]
 cluster = ["server-core/cluster"]
 

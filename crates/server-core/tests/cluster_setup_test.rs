@@ -49,6 +49,7 @@ fn missing_node_id_cfg() -> config::AppConfig {
         scheduler: Default::default(),
         board: Default::default(),
         subagent: config::SubagentSection::default(),
+        skill: config::SkillSection::default(),
     }
 }
 

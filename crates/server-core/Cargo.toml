@@ -10,13 +10,17 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["mcp", "attachments", "audit", "approval", "sandbox"]
+default = ["mcp", "attachments", "audit", "approval", "sandbox", "skill"]
 # agent/auth 恒开（设计 §1.3：对话核心与认证基座不可关）——无开关即恒编译
 # feature 与 http-api 的同款能力域联动：Inner 字段存在性由 http-api feature 决定，
 # server-core 装配必须保持一致（否则 Inner 构造缺字段/多字段）
 mcp = ["dep:mcp-admin", "http-api/mcp"]
 attachments = ["dep:artifact", "http-api/attachments"]
 audit = ["dep:audit"]
+# skill 管理面（二期 skill P2 Task 5）：透传 http-api/skill（mcp 联动同款——
+# Inner.skill 字段与路由面随 feature 编译）；运行时 kill switch 是 cfg.skill.enabled
+# （默认 false）——feature 控编译面，开关控装配面，双层自洽
+skill = ["dep:skill", "http-api/skill"]
 oidc = ["authn/oidc", "http-api/oidc"]
 # 集群 kv 装配依赖 kv-redis；cluster 装配（cluster_setup.rs）依赖 cluster/consensus，
 # 并透传 http-api/cluster（routing 中间件与 build_router_with_cluster；Task 11）。
@@ -71,6 +75,7 @@ sandbox = { workspace = true, optional = true }  # SandboxShellExecutor + gate �
 artifact = { workspace = true, optional = true }
 audit = { workspace = true, optional = true }  # Inner.audit 直填（ledger ⑤；crate 名即 audit）
 mcp-admin = { workspace = true, optional = true }
+skill = { workspace = true, optional = true }      # skill 管理面/工具集装配（feature "skill"，Task 5）
 kv-redis = { workspace = true, optional = true }  # cluster profile kv 后端（CacheWithFallback 数据面）
 cluster = { workspace = true, optional = true }   # Discovery/NodeSync/SessionRouter（cluster 装配）
 consensus = { workspace = true, optional = true } # RaftNode/LeaderElectionDrive/raft_routes（cluster 装配）
