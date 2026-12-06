@@ -31,15 +31,16 @@ use adk_core::{
     RunOutcome, SessionId, ToolConfirmationRequest, UserId,
 };
 use adk_runner::Runner;
-use adk_session::{CreateRequest, SessionService};
+use adk_session::SessionService;
 use config::GoalSection;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use util::{AppError, AppResult};
 
-/// adk 错误 → `AppError` 出口映射（run store / runner 上游错误统一 Upstream 段）。
-fn upstream(op: &'static str, error: AdkError) -> AppError {
+/// adk 错误 → `AppError` 出口映射（run store / runner 上游错误统一 Upstream 段；
+/// worker 与 lifecycle 编排共用）。
+pub(crate) fn upstream(op: &'static str, error: AdkError) -> AppError {
     AppError::Upstream(format!("{op} 失败：{} {}", error.code, error.message))
 }
 
@@ -51,8 +52,8 @@ fn is_lease_lost(error: &AdkError) -> bool {
 }
 
 /// sink 回调失败不中断 run 生命周期（记账/推送侧问题记 warn，由装配层感知）。
-fn notify(result: AppResult<()>, callback: &'static str) {
-    if let Err(error) = result {
+async fn notify(callback: &'static str, fut: impl std::future::Future<Output = AppResult<()>>) {
+    if let Err(error) = fut.await {
         tracing::warn!(
             callback,
             error = %error,
@@ -80,11 +81,24 @@ pub struct GoalWorkerConfig {
     /// 心跳周期：必须小于 `lease_ttl`（建议 ttl/3），否则租约会在两次心跳之间
     /// 过期被误判失联。
     pub heartbeat_interval: Duration,
+    /// run 最大尝试次数（租约恢复计入；达上限 store 侧判死）——enqueue 侧
+    /// `NewRun::with_max_attempts` 数据源（Task 7 编排消费）。
+    pub max_attempts: u32,
+    /// 连续零进展轮阈值（达阈值置 blocked 停链）——Task 7 `on_progress` 判定
+    /// 数据源。
+    pub empty_run_blocked_threshold: u32,
+    /// 单轮硬顶默认档（三字段全 None = 不设单轮硬顶）——Task 7
+    /// `round_budget` 与 goal 剩余预算取窄后随 runLimits 走。
+    pub run_budget: config::GoalRunBudget,
+    /// enqueue 的 `NewRun.target`（agent 名；Runner 单 agent 不按 target 路由，
+    /// 仅 `adk_runs.target` 记录字段——装配层可用 [`Self::with_target`] 覆写，
+    /// from_section 默认 [`DEFAULT_TARGET`]）。
+    pub target: String,
 }
 
 impl GoalWorkerConfig {
     /// 从 `[goal]` 配置段换算（硬校验：`heartbeat_interval < lease_ttl`、
-    /// `workers ≥ 1`、`poll ≥ 50ms`）。
+    /// `workers ≥ 1`、`poll ≥ 50ms`、`max_attempts ≥ 1`）。
     ///
     /// # Errors
     ///
@@ -112,12 +126,28 @@ impl GoalWorkerConfig {
                 section.heartbeat_interval_secs, section.lease_ttl_secs
             )));
         }
+        if section.max_attempts < 1 {
+            return Err(AppError::Invalid(format!(
+                "goal.max_attempts 必须 ≥ 1，实际 {}",
+                section.max_attempts
+            )));
+        }
+        if section.empty_run_blocked_threshold < 1 {
+            return Err(AppError::Invalid(format!(
+                "goal.empty_run_blocked_threshold 必须 ≥ 1，实际 {}",
+                section.empty_run_blocked_threshold
+            )));
+        }
         Ok(Self {
             queue: section.queue.clone(),
             worker_id: format!("goal-worker-{}", util_id::new_id().simple()),
             lease_ttl,
             poll_interval,
             heartbeat_interval,
+            max_attempts: section.max_attempts,
+            empty_run_blocked_threshold: section.empty_run_blocked_threshold,
+            run_budget: section.run_budget,
+            target: DEFAULT_TARGET.to_string(),
         })
     }
 
@@ -127,11 +157,22 @@ impl GoalWorkerConfig {
         self.worker_id = worker_id.into();
         self
     }
+
+    /// 覆写 enqueue 的 `NewRun.target`（装配层的 agent 名）。
+    #[must_use]
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = target.into();
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 业务分派注入口（Task 7 实现）
 // ---------------------------------------------------------------------------
+
+/// enqueue 默认 target（Runner 单 agent 不按 target 路由，仅 `adk_runs.target`
+/// 记录字段——装配层经 [`GoalWorkerConfig::with_target`] 覆写为真实 agent 名）。
+pub(crate) const DEFAULT_TARGET: &str = "goal";
 
 /// run 的 goal 定位（Task 7 enqueue 侧把 `goal_id`/`tenant_id` 写入 run.input；
 /// `session_id` 取 record）。
@@ -188,18 +229,25 @@ pub enum RunEnd {
 }
 
 /// 业务分派注入口（Task 7 实现消费；worker 本体只管 run 生命周期）。
+/// 回调为 async（Task 7 编排实现是持久化写：记账/连击/续跑入队——同步签名
+/// 无法承载，Task 6 的同步形态按 Task 7 消费面裁决改 async_trait，偏差已登记）。
 /// 回调失败不中断 run 生命周期（worker 侧 warn 不崩）。
+#[async_trait::async_trait]
 pub trait RunOutcomeSink: Send + Sync {
     /// 一轮执行开始（claim 后、三态判定后）。
-    fn on_started(&self, goal_ctx: &RunContext) -> AppResult<()>;
+    async fn on_started(&self, goal_ctx: &RunContext) -> AppResult<()>;
     /// 事件流 usage 累计更新（`total_tokens` 为本轮至今累计，记账数据源）。
-    fn on_usage(&self, goal_ctx: &RunContext, total_tokens: i64) -> AppResult<()>;
+    async fn on_usage(&self, goal_ctx: &RunContext, total_tokens: i64) -> AppResult<()>;
     /// 流终前的进展判定（连击计数数据源，Task 7 消费）。
-    fn on_progress(&self, goal_ctx: &RunContext, made_progress: bool) -> AppResult<()>;
+    async fn on_progress(&self, goal_ctx: &RunContext, made_progress: bool) -> AppResult<()>;
     /// 审批 hold 停靠前回调（held calls 指纹）。
-    fn on_approval_held(&self, goal_ctx: &RunContext, fingerprints: Vec<String>) -> AppResult<()>;
+    async fn on_approval_held(
+        &self,
+        goal_ctx: &RunContext,
+        fingerprints: Vec<String>,
+    ) -> AppResult<()>;
     /// 终态分派后回调（`usage` 为本轮累计）。
-    fn on_finished(&self, goal_ctx: &RunContext, end: &RunEnd, usage: i64) -> AppResult<()>;
+    async fn on_finished(&self, goal_ctx: &RunContext, end: &RunEnd, usage: i64) -> AppResult<()>;
 }
 
 // ---------------------------------------------------------------------------
@@ -361,19 +409,13 @@ impl GoalWorker {
         );
 
         // 确保会话存在（enqueue 侧已建则冲突复用；真失败才放弃本轮）。
-        if let Err(error) = self
-            .sessions
-            .create(CreateRequest {
-                app_name: record.app_name.clone(),
-                user_id: record.user_id.clone(),
-                session_id: Some(session_id.clone()),
-                state: Default::default(),
-            })
-            .await
-            && error.code != "session.already_exists"
-        {
-            return Err(upstream("session create", error));
-        }
+        crate::lifecycle::ensure_session(
+            self.sessions.as_ref(),
+            &record.app_name,
+            &record.user_id,
+            &session_id,
+        )
+        .await?;
 
         // 首轮记录续跑点（checkpoint 是恢复轮的执行上下文指针）。
         if !lease_recovered && !approval_resume {
@@ -444,7 +486,7 @@ impl GoalWorker {
             Content::new("user").with_text(text)
         };
 
-        notify(self.outcome.on_started(&ctx), "on_started");
+        notify("on_started", self.outcome.on_started(&ctx)).await;
 
         let user_id = match UserId::try_from(record.user_id.as_str()) {
             Ok(id) => id,
@@ -545,7 +587,7 @@ impl GoalWorker {
                     );
                     if let Some(usage) = &event.llm_response.usage_metadata {
                         usage_total += i64::from(usage.total_token_count);
-                        notify(self.outcome.on_usage(&ctx, usage_total), "on_usage");
+                        notify("on_usage", self.outcome.on_usage(&ctx, usage_total)).await;
                     }
                 }
                 Some(Err(error)) => {
@@ -561,7 +603,7 @@ impl GoalWorker {
         let _ = heartbeat_task.await;
 
         // 进展判定回调（连击计数数据源；所有分派臂之前统一发出）。
-        notify(self.outcome.on_progress(&ctx, made_progress), "on_progress");
+        notify("on_progress", self.outcome.on_progress(&ctx, made_progress)).await;
 
         // 流终分派：关停优先——放弃执行中 run 不 finish；若审批 hold 已发生，
         // 尽力记 AwaitingApproval checkpoint 让恢复走审批恢复路径（attempt 不增）。
@@ -582,9 +624,10 @@ impl GoalWorker {
                     );
                 }
                 notify(
-                    self.outcome.on_approval_held(&ctx, fingerprints),
                     "on_approval_held",
-                );
+                    self.outcome.on_approval_held(&ctx, fingerprints.clone()),
+                )
+                .await;
             }
             tracing::info!(
                 run_id = %run_id,
@@ -614,9 +657,10 @@ impl GoalWorker {
                 .await
                 .map_err(|error| upstream("set_checkpoint(AwaitingApproval)", error))?;
             notify(
-                self.outcome.on_approval_held(&ctx, fingerprints.clone()),
                 "on_approval_held",
-            );
+                self.outcome.on_approval_held(&ctx, fingerprints.clone()),
+            )
+            .await;
             tracing::info!(
                 run_id = %run_id,
                 fingerprints = fingerprints.len(),
@@ -640,10 +684,11 @@ impl GoalWorker {
                 .map_err(|error| upstream("finish(Cancelled)", error))?;
             tracing::info!(run_id = %run_id, "run 已取消，finish(Cancelled)");
             notify(
+                "on_finished",
                 self.outcome
                     .on_finished(&ctx, &RunEnd::Cancelled, usage_total),
-                "on_finished",
-            );
+            )
+            .await;
             return Ok(RunEnd::Cancelled);
         }
 
@@ -664,9 +709,10 @@ impl GoalWorker {
                 .map_err(|store_error| upstream("finish(Failed)", store_error))?;
             tracing::warn!(run_id = %run_id, "run 流错误，finish(Failed{{retryable}})");
             notify(
-                self.outcome.on_finished(&ctx, &end, usage_total),
                 "on_finished",
-            );
+                self.outcome.on_finished(&ctx, &end, usage_total),
+            )
+            .await;
             return Ok(end);
         }
 
@@ -679,9 +725,10 @@ impl GoalWorker {
         tracing::info!(run_id = %run_id, "run 完成，finish(Completed)");
         let end = RunEnd::Completed(result);
         notify(
-            self.outcome.on_finished(&ctx, &end, usage_total),
             "on_finished",
-        );
+            self.outcome.on_finished(&ctx, &end, usage_total),
+        )
+        .await;
         Ok(end)
     }
 
@@ -707,7 +754,7 @@ impl GoalWorker {
             .await
             .map_err(|error| upstream("finish(reject)", error))?;
         let end = RunEnd::Failed(reason.to_string());
-        notify(self.outcome.on_finished(ctx, &end, 0), "on_finished");
+        notify("on_finished", self.outcome.on_finished(ctx, &end, 0)).await;
         Ok(end)
     }
 }

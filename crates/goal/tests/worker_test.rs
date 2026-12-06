@@ -96,36 +96,41 @@ impl RecordSink {
     }
 }
 
+#[async_trait::async_trait]
 impl RunOutcomeSink for RecordSink {
-    fn on_started(&self, goal_ctx: &RunContext) -> AppResult<()> {
+    async fn on_started(&self, goal_ctx: &RunContext) -> AppResult<()> {
         self.started
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(goal_ctx.run_id.clone());
         Ok(())
     }
-    fn on_usage(&self, goal_ctx: &RunContext, total_tokens: i64) -> AppResult<()> {
+    async fn on_usage(&self, goal_ctx: &RunContext, total_tokens: i64) -> AppResult<()> {
         self.usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((goal_ctx.run_id.clone(), total_tokens));
         Ok(())
     }
-    fn on_progress(&self, goal_ctx: &RunContext, made_progress: bool) -> AppResult<()> {
+    async fn on_progress(&self, goal_ctx: &RunContext, made_progress: bool) -> AppResult<()> {
         self.progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((goal_ctx.run_id.clone(), made_progress));
         Ok(())
     }
-    fn on_approval_held(&self, goal_ctx: &RunContext, fingerprints: Vec<String>) -> AppResult<()> {
+    async fn on_approval_held(
+        &self,
+        goal_ctx: &RunContext,
+        fingerprints: Vec<String>,
+    ) -> AppResult<()> {
         self.approvals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((goal_ctx.run_id.clone(), fingerprints));
         Ok(())
     }
-    fn on_finished(&self, goal_ctx: &RunContext, end: &RunEnd, _usage: i64) -> AppResult<()> {
+    async fn on_finished(&self, goal_ctx: &RunContext, end: &RunEnd, _usage: i64) -> AppResult<()> {
         self.finished
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -271,7 +276,7 @@ fn make_worker(rig: &Rig, cfg: GoalWorkerConfig) -> GoalWorker {
     }
 }
 
-/// 常规测试配置（heartbeat < ttl 满足；poll 极短加速空闲轮）。
+/// 常规测试配置（heartbeat < ttl 满足；poll 极短加速空闲轮；编排字段取默认档）。
 fn fast_cfg(worker_id: &str) -> GoalWorkerConfig {
     GoalWorkerConfig {
         queue: QUEUE.into(),
@@ -279,6 +284,10 @@ fn fast_cfg(worker_id: &str) -> GoalWorkerConfig {
         lease_ttl: Duration::from_secs(5),
         poll_interval: Duration::from_millis(20),
         heartbeat_interval: Duration::from_millis(200),
+        max_attempts: 3,
+        empty_run_blocked_threshold: 3,
+        run_budget: GoalRunBudget::default(),
+        target: AGENT.into(),
     }
 }
 
@@ -493,11 +502,9 @@ async fn worker_recovers_expired_lease_attempt_two() {
 
     // worker A：执行中"崩溃"（abort 任务，无 finish、无续租）
     let cfg_a = GoalWorkerConfig {
-        queue: QUEUE.into(),
-        worker_id: "worker-a".into(),
         lease_ttl: Duration::from_secs(1),
-        poll_interval: Duration::from_millis(20),
         heartbeat_interval: Duration::from_secs(10),
+        ..fast_cfg("worker-a")
     };
     let worker_a = Arc::new(make_worker(&rig, cfg_a));
     let handle = {
@@ -594,11 +601,9 @@ async fn worker_max_attempts_exhausted_marks_failed() {
     // 三轮"claim 即崩溃"（abort 杀掉执行中任务；租约 1s + 心跳 10s 保证过期）
     for round in 0..3 {
         let cfg = GoalWorkerConfig {
-            queue: QUEUE.into(),
-            worker_id: format!("crasher-{round}"),
             lease_ttl: Duration::from_secs(1),
-            poll_interval: Duration::from_millis(20),
             heartbeat_interval: Duration::from_secs(10),
+            ..fast_cfg(&format!("crasher-{round}"))
         };
         let worker = Arc::new(make_worker(&rig, cfg));
         let handle = tokio::spawn(async move {
@@ -661,11 +666,8 @@ async fn worker_heartbeat_observes_cancel_request() {
 
     // 心跳 100ms（第一次 tick 立即；取消位在下一个 tick 被感知）
     let cfg = GoalWorkerConfig {
-        queue: QUEUE.into(),
-        worker_id: "worker-cancel".into(),
-        lease_ttl: Duration::from_secs(5),
-        poll_interval: Duration::from_millis(20),
         heartbeat_interval: Duration::from_millis(100),
+        ..fast_cfg("worker-cancel")
     };
     let worker = Arc::new(make_worker(&rig, cfg));
     let handle = tokio::spawn(async move {
@@ -742,11 +744,9 @@ async fn worker_stale_epoch_abandons_without_finish() {
     // 心跳 300ms（短间隔保证失守后 300ms 内感知；ttl=1s 为测试构造的非法组合，
     // 直构绕过 from_section 校验以制造检测窗口）
     let cfg = GoalWorkerConfig {
-        queue: QUEUE.into(),
-        worker_id: "worker-a".into(),
         lease_ttl: Duration::from_secs(1),
-        poll_interval: Duration::from_millis(20),
         heartbeat_interval: Duration::from_millis(300),
+        ..fast_cfg("worker-a")
     };
     let worker = Arc::new(make_worker(&rig, cfg));
     let token = tokio_util::sync::CancellationToken::new();

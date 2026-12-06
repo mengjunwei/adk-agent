@@ -33,6 +33,10 @@ futures.workspace = true
 tracing.workspace = true
 config.workspace = true
 serde_json.workspace = true
+# RunOutcomeSink async 回调（Task 7 编排实现为持久化写，dyn 下 async_trait 承载）
+async-trait.workspace = true
+# 生命周期编排（Task 7）：真实持久会话路径（app_name/user_id = tenant/owner UUID）
+session-store.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
@@ -47,4 +51,6 @@ tools.workspace = true
 adk-core.workspace = true
 adk-agent.workspace = true
 adk-model.workspace = true
-async-trait.workspace = true
+# lifecycle 测试（Task 7）：DbSessionService 装配（真实持久会话路径）
+storage.workspace = true
+transcript.workspace = true

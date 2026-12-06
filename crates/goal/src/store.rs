@@ -161,6 +161,37 @@ impl GoalStore {
         .await
     }
 
+    /// goal 归属解析（`tenant_id` 直取 + `owner_user_id` 经 sessions JOIN）——
+    /// 续跑 enqueue 的 `NewRun.user_id` 与 `input.tenant_id` 数据源（GoalSnapshot
+    /// 不携带归属列；行不存在返回 None）。
+    pub async fn ownership(
+        &self,
+        goal_id: uuid::Uuid,
+    ) -> AppResult<Option<(uuid::Uuid, uuid::Uuid)>> {
+        let row = self
+            .conn()
+            .query_one_raw(build_stmt(
+                self.backend(),
+                "SELECT g.tenant_id AS tenant_id, s.owner_user_id AS owner_user_id \
+                 FROM goals g JOIN sessions s ON s.id = g.session_id \
+                 WHERE g.goal_id = {0} LIMIT 1",
+                &[Value::Uuid(Some(goal_id))],
+            ))
+            .await
+            .map_err(sql_err)?;
+        match row {
+            Some(row) => {
+                fn col(row: &QueryResult, name: &'static str) -> AppResult<uuid::Uuid> {
+                    row.try_get("", name).map_err(|e| {
+                        AppError::Database(format!("goals 归属读取失败（{name}）：{e}"))
+                    })
+                }
+                Ok(Some((col(&row, "tenant_id")?, col(&row, "owner_user_id")?)))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// 更新目标字段（外部 API / 生命周期编排共用）。
     ///
     /// - `objective = None` 表示保留原目标描述；
