@@ -1014,7 +1014,8 @@ async fn worker_concurrent_claims_single_winner() {
 }
 
 // ---------------------------------------------------------------------------
-// 测试 11：from_section 硬校验（heartbeat < ttl / workers ≥1 / poll ≥50ms）与换算
+// 测试 11：from_section 硬校验（heartbeat < ttl / workers ≥1 / poll ≥50ms /
+// max_attempts ≥1 / threshold ≥1）与换算
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1050,7 +1051,36 @@ async fn worker_config_rejects_heartbeat_ge_ttl() {
     if GoalWorkerConfig::from_section(&bad_poll).is_ok() {
         panic!("poll_interval_ms<50 必须被拒绝");
     }
-    // ④ 合法 section：Duration 换算正确
+    // ④ max_attempts = 0 必须报错（enqueue 侧 NewRun::with_max_attempts 数据源，
+    //    0 会让 store 侧 attempt 判死失效成无限重试）
+    let bad_attempts = GoalSection {
+        max_attempts: 0,
+        ..GoalSection::default()
+    };
+    match GoalWorkerConfig::from_section(&bad_attempts) {
+        Err(AppError::Invalid(msg)) => {
+            if !msg.contains("max_attempts") {
+                panic!("报错应指明 max_attempts 约束，实际 {msg}");
+            }
+        }
+        Ok(_) => panic!("max_attempts=0 必须被拒绝"),
+        Err(e) => panic!("应返回 Invalid 错误，实际 {e:?}"),
+    }
+    // ⑤ empty_run_blocked_threshold = 0 必须报错（0 = 首轮即 blocked 的死链语义）
+    let bad_threshold = GoalSection {
+        empty_run_blocked_threshold: 0,
+        ..GoalSection::default()
+    };
+    match GoalWorkerConfig::from_section(&bad_threshold) {
+        Err(AppError::Invalid(msg)) => {
+            if !msg.contains("empty_run_blocked_threshold") {
+                panic!("报错应指明 threshold 约束，实际 {msg}");
+            }
+        }
+        Ok(_) => panic!("empty_run_blocked_threshold=0 必须被拒绝"),
+        Err(e) => panic!("应返回 Invalid 错误，实际 {e:?}"),
+    }
+    // ⑥ 合法 section：Duration 换算正确
     let ok = GoalSection {
         queue: "goals".into(),
         workers: 2,

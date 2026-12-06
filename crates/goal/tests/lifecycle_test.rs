@@ -1,8 +1,10 @@
-//! goal 生命周期编排测试（Task 7）。
+//! goal 生命周期编排测试（Task 7 + 审查修复轮）。
 //!
 //! 覆盖计划 10 个场景：start_goal 首轮入队（snake_case input 键）、单轮预算取窄、
 //! 续跑 prompt 纯函数、完成轮续跑链、记账触顶 budget_limited 停链、连击置 blocked、
-//! 进展清零不误伤、两段式记账重放安全、审批停靠后 resume 续跑、取消轮记账不续跑。
+//! 进展清零不误伤、两段式记账重放安全、审批停靠后 resume 续跑、取消轮记账不续跑；
+//! 修复轮追加：记账 Err 回滚 finished 位重试不丢（测试 11）、token_budget ≤ 0
+//! 拒绝（测试 12）。
 //!
 //! 断言形态纪律：panic! 宏 / unwrap_or_default / is_ok，禁 unwrap/expect。
 //! 会话走 session-store 真实持久路径（DbSessionService + test_sqlite）——Task 6
@@ -22,7 +24,7 @@ use goal::worker::{GoalWorker, GoalWorkerConfig, RunContext, RunEnd, RunOutcomeS
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use util::AppResult;
+use util::{AppError, AppResult};
 use uuid::Uuid;
 use wire::dto::GoalSnapshot;
 
@@ -68,6 +70,8 @@ impl GoalEventSink for GoalRecorder {
 // ---------------------------------------------------------------------------
 
 struct Rig {
+    /// 业务库门面（raw SQL 注入出口：记账故障注入用，L2-1 测试）。
+    db: db_core::Database,
     runs: Arc<SqliteRunStore>,
     sessions: Arc<session_store::DbSessionService>,
     llm: Arc<ScriptedLlm>,
@@ -119,7 +123,7 @@ impl Rig {
             panic!("adk_runs 迁移失败：{} {}", e.code, e.message);
         }
         let runs = Arc::new(runs);
-        let goals = Arc::new(GoalStore::new(db));
+        let goals = Arc::new(GoalStore::new(db.clone()));
         let updates = Arc::new(GoalRecorder(Mutex::new(Vec::new())));
         let lifecycle = Arc::new(GoalLifecycle::new(
             goals.clone(),
@@ -129,6 +133,7 @@ impl Rig {
             lc_cfg(),
         ));
         Self {
+            db,
             runs,
             sessions,
             llm: Arc::new(ScriptedLlm::new("goal-lc-llm", responses)),
@@ -180,6 +185,23 @@ impl Rig {
             .into_iter()
             .filter(|r| r.state == want)
             .collect()
+    }
+
+    /// raw SQL 注入出口（绕过 CASE 状态机直改库——记账故障注入用）。
+    async fn raw_exec(&self, sql: &str, values: Vec<sea_orm::Value>) {
+        if self
+            .db
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                sql,
+                values,
+            ))
+            .await
+            .is_err()
+        {
+            panic!("注入 raw SQL 执行失败：{sql}");
+        }
     }
 }
 
@@ -847,6 +869,140 @@ async fn cancel_round_accounts_usage_no_reenqueue() {
     if rig.queue_runs().await.len() != 1 {
         panic!(
             "取消轮不应续跑，实际队列 {} 条",
+            rig.queue_runs().await.len()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 11：收尾记账 Err 回滚 finished 位（L2-1 修复）——account_usage 注入
+// 失败后重试路径重放 on_finished，usage 最终累计成功不丢；成功后同 usage
+// 重放仍被拦截（回滚不破坏既有重放安全语义）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn accounting_failure_rolls_back_finished_bit_for_retry() {
+    let rig = Rig::new(Vec::new()).await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "记账故障重试目标", None).await;
+    let goal_id = snap.goal_id.clone();
+    let c = ctx("run-acc-fail", &goal_id, &session.to_string());
+
+    if let Err(e) = rig.lifecycle.on_usage(&c, 70).await {
+        panic!("on_usage 失败：{e}");
+    }
+    // 注入 account_usage Err：BEFORE UPDATE 触发器 RAISE(ABORT) 让记账 UPDATE
+    // 语句级失败并原子回滚（与 DB 瞬时故障同走 Err 出口且无半落库），注入后拆除恢复
+    rig.raw_exec(
+        "CREATE TRIGGER goal_update_fail BEFORE UPDATE ON goals \
+         BEGIN SELECT RAISE(ABORT, 'injected accounting failure'); END",
+        Vec::new(),
+    )
+    .await;
+    if rig
+        .lifecycle
+        .on_finished(&c, &RunEnd::Completed(json!({ "text": "故障轮" })), 70)
+        .await
+        .is_ok()
+    {
+        panic!("注入记账故障后 on_finished 应返回 Err");
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.tokens_used != 0 {
+        panic!("记账失败时 usage 不应落库，实际 {}", goal.tokens_used);
+    }
+
+    // 拆除注入后重试（重试路径重放 on_finished）：回滚后的 finished 位
+    // 不拦截重入，delta 相对未推进基线重算 → usage 最终累计成功不丢
+    rig.raw_exec("DROP TRIGGER goal_update_fail", Vec::new())
+        .await;
+    if let Err(e) = rig
+        .lifecycle
+        .on_finished(&c, &RunEnd::Completed(json!({ "text": "故障轮" })), 70)
+        .await
+    {
+        panic!("重试路径 on_finished 不应报错：{e}");
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.tokens_used != 70 {
+        panic!(
+            "重试路径应补记本轮 usage=70（增量不丢），实际 {}",
+            goal.tokens_used
+        );
+    }
+    if goal.status != "active" {
+        panic!("重试记账未触顶应保持 active，实际 {}", goal.status);
+    }
+    // 重试完整走通续跑判定：首轮 + 重试轮续跑
+    if rig.queue_runs().await.len() != 2 {
+        panic!(
+            "重试收尾应完成续跑入队，实际队列 {} 条",
+            rig.queue_runs().await.len()
+        );
+    }
+
+    // 成功后同 usage 重放仍被拦截（回滚修复不破坏既有重放安全）
+    if let Err(e) = rig
+        .lifecycle
+        .on_finished(&c, &RunEnd::Completed(json!({ "text": "故障轮" })), 70)
+        .await
+    {
+        panic!("重放调用不应报错：{e}");
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.tokens_used != 70 {
+        panic!("重放不得双计，实际 {}", goal.tokens_used);
+    }
+    if rig.queue_runs().await.len() != 2 {
+        panic!(
+            "重放不得重复续跑，实际队列 {} 条",
+            rig.queue_runs().await.len()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 12：token_budget ≤ 0 拒绝（L3-2 修复）——create 与 start_goal 双入口
+// 一致 Invalid（零/负预算 goal 剩余预算恒 0，首轮即触顶 budget_limited 死链）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rejects_non_positive_token_budget() {
+    let rig = Rig::new(Vec::new()).await;
+    // store.create 入口：0 与负值均拒绝且报错指明字段
+    for bad in [0, -5] {
+        match rig
+            .goals
+            .create(rig.tenant, Uuid::now_v7(), "零预算目标", Some(bad))
+            .await
+        {
+            Err(AppError::Invalid(msg)) => {
+                if !msg.contains("token_budget") {
+                    panic!("报错应指明 token_budget 约束，实际 {msg}");
+                }
+            }
+            Ok(_) => panic!("token_budget={bad} 必须被拒绝"),
+            Err(e) => panic!("应返回 Invalid 错误，实际 {e:?}"),
+        }
+    }
+    // start_goal 入口：透传 create 校验；拒绝时不入队任何 run
+    let session = Uuid::now_v7();
+    match rig
+        .lifecycle
+        .start_goal(rig.tenant, USER, session, "零预算目标", Some(0))
+        .await
+    {
+        Err(AppError::Invalid(msg)) => {
+            if !msg.contains("token_budget") {
+                panic!("start_goal 报错应指明 token_budget 约束，实际 {msg}");
+            }
+        }
+        Ok(_) => panic!("start_goal token_budget=0 必须被拒绝"),
+        Err(e) => panic!("应返回 Invalid 错误，实际 {e:?}"),
+    }
+    if !rig.queue_runs().await.is_empty() {
+        panic!(
+            "被拒绝的 start_goal 不应入队任何 run，实际 {} 条",
             rig.queue_runs().await.len()
         );
     }

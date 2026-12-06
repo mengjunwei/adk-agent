@@ -148,7 +148,8 @@ impl GoalLifecycle {
 
     /// 建目标并启动首轮无人值守轮：get-or-create 会话 → `GoalStore::create`
     /// → 推送 active 快照 → 首轮 enqueue（prompt 由 [`continuation_prompt`]
-    /// 产出）。enqueue 失败透传（goal 已 active，`resume_goal` 可补跑）。
+    /// 产出）。enqueue 失败透传——goal 已 active 但无排队轮（恢复入口挂
+    /// Task 9 装配：resume 对 active 补 enqueue 或 force 语义，当前版本需人工介入）。
     ///
     /// # Errors
     ///
@@ -467,9 +468,12 @@ impl RunOutcomeSink for GoalLifecycle {
             book.finished = true;
         }
         // 两段式记账：delta = 终态 usage − 已落库基线；恢复轮 usage 重新从零
-        // 累计可能出现负 delta（缺口声明——store 钳 0 短路，不回退已落库值）
+        // 累计可能出现负 delta（缺口声明——store 钳 0 短路，不回退已落库值）。
+        // Err 出口回滚 finished 位：commit 基线未推进，重试/重放（框架 requeue
+        // 同 run 或收尾补偿调用）不被置位拦截重新记账——本轮 usage 增量不丢；
+        // 置位在记账 await 期间仍成立（并发重放等待窗口不变）。
         let delta = usage - self.peek_committed(goal_ctx.run_id.as_str());
-        let (snap, _) = self
+        let accounting = self
             .store
             .account_usage(
                 goal_uid,
@@ -477,7 +481,26 @@ impl RunOutcomeSink for GoalLifecycle {
                 crate::status::AccountingMode::ActiveOrStopped,
                 Some(goal_id),
             )
-            .await?;
+            .await;
+        let (snap, _) = match accounting {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(book) = self
+                    .books
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(goal_ctx.run_id.as_str())
+                {
+                    book.finished = false;
+                }
+                tracing::warn!(
+                    run_id = %goal_ctx.run_id,
+                    error = %error,
+                    "收尾记账失败，已回滚 finished 位等待重试/重放（基线未推进，增量不丢）"
+                );
+                return Err(error);
+            }
+        };
         // 写库成功才推进基线（重放时 delta 归零，零增量短路天然幂等）
         self.commit_usage(goal_ctx.run_id.as_str(), usage);
         let Some(snap) = snap else {
@@ -494,7 +517,9 @@ impl RunOutcomeSink for GoalLifecycle {
                     tracing::info!(goal_id, run_id, "完成轮续跑：下一轮已入队");
                 }
                 Err(error) => {
-                    // 记账已落库；续跑失败留 active goal（resume_goal 可补跑）
+                    // 记账已落库；续跑失败留 active goal 无排队轮（恢复入口挂
+                    // Task 9 装配：resume 对 active 补 enqueue 或 force 语义，
+                    // 当前版本需人工介入）
                     tracing::warn!(goal_id, error = %error, "续跑入队失败（goal 保持 active）");
                 }
             }

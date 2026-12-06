@@ -71,6 +71,15 @@ impl GoalStore {
         token_budget: Option<i64>,
     ) -> AppResult<GoalSnapshot> {
         let objective = validate_objective(objective)?;
+        // 零/负预算 goal 的剩余预算恒 0（round_budget 折算 max_total_tokens=0），
+        // 首轮即触顶 budget_limited 死链——入口直接拒绝（L3-2）
+        if let Some(budget) = token_budget
+            && budget <= 0
+        {
+            return Err(AppError::Invalid(format!(
+                "goal token_budget 必须为正整数，实际 {budget}"
+            )));
+        }
         let goal_id = util_id::new_id();
         let now = Utc::now();
         let params = [
