@@ -77,8 +77,8 @@ fn goal_snapshot_roundtrip() {
 
 #[test]
 fn protocol_version_bumped() {
-    // 计数 3（df87908 BoardMessageArrived 变体 bump v3 时漏改本断言——goal P2
-    // Task 2 全量三绿验收发现的既有红测试连带修复，登记偏差）
-    assert_eq!(wire::PROTOCOL_VERSION, 3u32, "加变体必须 bump 协议版本");
+    // 计数 4（subagent P3 Task 4 三变体 bump v4；v3 时 df87908 漏改本断言由
+    // goal P2 Task 2 连带修复——本轮再同步，形成"加变体必 bump"习惯锚点）
+    assert_eq!(wire::PROTOCOL_VERSION, 4u32, "加变体必须 bump 协议版本");
     assert_eq!(wire::CAPABILITY_GOAL, "goal", "capabilities 能力名常量");
 }

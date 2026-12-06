@@ -410,6 +410,12 @@ impl AgentService {
                 .push(adk_core::RuntimeToolset::new(Arc::new(reg)));
         }
 
+        // 子代理四工具注入（subagent P3 Task 4）：deps.subagent=Some 时经框架
+        // SubagentTools 注入 runtime_toolsets（governed path 自动——确认门可对
+        // start_subagent 要求审批，审计/预算 carve/from_tool_context 全自动；
+        // 无身份手工注入——四工具经 from_tool_context 自动取 scope/tracker/幂等键）
+        push_subagent_toolsets(&mut run_config, self.deps().subagent.clone());
+
         // user turn 组装（消息文本 + 附件归一化）
         let user_content = self.user_content(input).await?;
 
@@ -750,4 +756,26 @@ impl AgentDeps {
     ) -> AppResult<()> {
         self.transcript.append(session_id, &mut vec![row]).await
     }
+}
+
+/// 子代理四工具注入（subagent P3 Task 4）：框架 `SubagentTools::new(host).tools()`
+/// 四工具（start_subagent/subagent_status/message_subagent/cancel_subagent——名称
+/// 以框架常量为准）经独立 registry（with_name("subagent")）push 进
+/// runtime_toolsets。host=None = kill switch（零注入）。pub 供测试断言与装配侧
+/// 复用（goal 链走 LlmAgentBuilder `.tool()` 形态，见 server-core
+/// production_goal_runner_factory——同一 SubagentTools 源）。
+pub fn push_subagent_toolsets(
+    run_config: &mut adk_core::RunConfig,
+    host: Option<Arc<dyn adk_core::SubagentHost>>,
+) {
+    let Some(host) = host else {
+        return;
+    };
+    let mut reg = tools::ToolRegistry::new().with_name("subagent");
+    for t in adk_agent::subagents::SubagentTools::new(host).tools() {
+        reg.register(t);
+    }
+    run_config
+        .runtime_toolsets
+        .push(adk_core::RuntimeToolset::new(Arc::new(reg)));
 }

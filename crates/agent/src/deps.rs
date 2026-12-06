@@ -84,6 +84,11 @@ pub struct AgentDeps {
     /// 板域存储（二期 board P4）：Some 时 run 前 drain 板通知注入 user turn；
     /// None=board 域关闭（工具不注册、注入跳过）
     pub board: Option<Arc<board::BoardStore>>,
+    /// 子代理宿主（subagent P3 Task 4，board 同款注释形态）：Some 时 assemble 段
+    /// 经 `SubagentTools` 四工具注入 runtime_toolsets（governed path 自动——确认门
+    /// 可对 start_subagent 要求审批，审计/预算 carve/from_tool_context 全自动）；
+    /// None=子代理域关闭（kill switch——两链零注入）
+    pub subagent: Option<Arc<dyn adk_core::SubagentHost>>,
     /// 无人值守 run store（goal P1 Task 5）：attended 在线路径恒 None（语义不变）；
     /// 装配 Some 时 build_runner 挂 durable_run_store——Runner::interrupt 直通
     /// request_cancel 该会话未完结 durable runs（adk-runner runner.rs:3027），

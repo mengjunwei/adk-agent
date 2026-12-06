@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use util::ErrorEnvelope;
 
-use crate::dto::GoalSnapshot;
+use crate::dto::{GoalSnapshot, SubagentSnapshot};
 
 /// run 以挂起（等待审批确认）收尾时的 RunInterrupted.reason 稳定标记（C2 修复）：
 /// 框架确认事件（actions.tool_confirmation 携带）使 run 以挂起结束，终态复用
@@ -91,5 +91,20 @@ pub enum SseEvent {
         from_session: String,
         channel: String,
         preview: String,
+    },
+    /// 子代理已发起（协议 v4 新增变体，subagent P3 Task 4；GoalUpdated 同裁决
+    /// 形态：不落 session_events——launches+adk_runs 事实源，GET 回读兜底；
+    /// "未知 type 一律忽略"前端既有消费约定覆盖；capabilities 新能力名
+    /// "subagent"。三变体统一全快照字段——前端无推断）。
+    SubagentStarted {
+        subagent: SubagentSnapshot,
+    },
+    /// 子代理完成/失败/取消终态（同上裁决；result/error 预览已 1024B clip）。
+    SubagentFinished {
+        subagent: SubagentSnapshot,
+    },
+    /// 子代理审批停靠（同上裁决——子轮审批走无人值守档位语义）。
+    SubagentWaitingApproval {
+        subagent: SubagentSnapshot,
     },
 }
