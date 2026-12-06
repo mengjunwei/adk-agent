@@ -348,6 +348,7 @@ fn rig_cfg(wait_until_secs: Option<u64>) -> GoalWorkerConfig {
         run_budget: GoalRunBudget::default(),
         target: AGENT.into(),
         wait_until_secs,
+        activity_hook: None,
     }
 }
 

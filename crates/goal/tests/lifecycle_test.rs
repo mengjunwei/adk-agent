@@ -288,6 +288,7 @@ fn lc_cfg() -> GoalWorkerConfig {
         run_budget: GoalRunBudget::default(),
         target: AGENT.into(),
         wait_until_secs: None,
+        activity_hook: None,
     }
 }
 

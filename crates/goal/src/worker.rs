@@ -96,7 +96,7 @@ async fn notify(callback: &'static str, fut: impl std::future::Future<Output = A
 
 /// 单 worker 的运行参数（[`GoalWorkerConfig::from_section`] 换算产物；测试可用
 /// 字面量直构——from_section 的硬校验不适用于直构路径）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GoalWorkerConfig {
     /// DurableRunStore 队列名（claim 目标）。
     pub queue: String,
@@ -128,6 +128,10 @@ pub struct GoalWorkerConfig {
     /// 档位经 [`GoalWorkerConfig::from_section`] 按 `approval_mode` 换算
     /// （Task 8：两档共用框架同一停靠原语，差异仅在平台记录——goals 表）。
     pub wait_until_secs: Option<u64>,
+    /// run 活跃注册钩子（subagent P3 Task 3）：Some 时 execute_run ⑤ 注册/
+    /// 流终 RAII 注销（notice 投递链 Steered 臂依赖）；None = 零挂钩（既有
+    /// 行为不变）。直构路径默认 None。
+    pub activity_hook: Option<Arc<dyn RunActivityHook>>,
 }
 
 impl GoalWorkerConfig {
@@ -184,6 +188,8 @@ impl GoalWorkerConfig {
         Ok(Self {
             queue: section.queue.clone(),
             worker_id: format!("goal-worker-{}", util_id::new_id().simple()),
+            activity_hook: None, // from_section 换算面无钩子来源——装配侧
+            // with_activity_hook 后置注入（subagent P3 Task 3/5）
             lease_ttl,
             poll_interval,
             heartbeat_interval,
@@ -199,6 +205,13 @@ impl GoalWorkerConfig {
         })
     }
 
+    /// 覆写 run 活跃注册钩子（subagent P3 Task 3——notice 投递链装配入口）。
+    #[must_use]
+    pub fn with_activity_hook(mut self, hook: Arc<dyn RunActivityHook>) -> Self {
+        self.activity_hook = Some(hook);
+        self
+    }
+
     /// 覆写 worker 标识（多 worker 并发装配时区分租约持有者）。
     #[must_use]
     pub fn with_worker_id(mut self, worker_id: impl Into<String>) -> Self {
@@ -211,6 +224,27 @@ impl GoalWorkerConfig {
     pub fn with_target(mut self, target: impl Into<String>) -> Self {
         self.target = target.into();
         self
+    }
+}
+
+impl std::fmt::Debug for GoalWorkerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // activity_hook 不参与 Debug（函数对象无有意义形态）
+        f.debug_struct("GoalWorkerConfig")
+            .field("queue", &self.queue)
+            .field("worker_id", &self.worker_id)
+            .field("lease_ttl", &self.lease_ttl)
+            .field("poll_interval", &self.poll_interval)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("max_attempts", &self.max_attempts)
+            .field(
+                "empty_run_blocked_threshold",
+                &self.empty_run_blocked_threshold,
+            )
+            .field("run_budget", &self.run_budget)
+            .field("target", &self.target)
+            .field("wait_until_secs", &self.wait_until_secs)
+            .finish_non_exhaustive()
     }
 }
 
@@ -286,6 +320,54 @@ pub enum RunEnd {
     Abandoned,
 }
 
+/// run 活跃注册钩子（subagent P3 Task 3，goal crate 定义、subagent 域实现注入）：
+/// execute_run ⑤（RunConfig 构建后、run_with_config 前）注册、流终全路径 RAII
+/// Drop 统一注销——notice 投递链的 Steered 臂依赖此注册（活跃注册桥）。同步方法
+/// （registry Mutex 操作零 await）；钩子失败由实现方自吞，不中断 run 生命周期。
+pub trait RunActivityHook: Send + Sync {
+    /// run 认领进入执行（source 为 run input 的 `source` 判别串透传——notice run
+    /// 识别用）。
+    fn on_run_active(&self, session_id: &str, source: Option<&str>, runner: Arc<Runner>);
+    /// run 流终（全部 return 路径 RAII Drop 触发——七臂零遗漏）。
+    fn on_run_inactive(&self, session_id: &str);
+}
+
+/// [`RunActivityHook`] 的 RAII 守卫：构造即 on_run_active、Drop 即 on_run_inactive
+/// ——execute_run 的全部流终 return 路径（Abandoned/StaleAbandoned/
+/// ParkedForApproval/Cancelled/Failed/Completed/reject_run 七臂）由 Drop 统一
+/// 覆盖，注销零遗漏。
+struct RunActivityGuard {
+    hook: Option<Arc<dyn RunActivityHook>>,
+    session_id: String,
+    _runner: Arc<Runner>,
+}
+
+impl RunActivityGuard {
+    fn new(
+        hook: Option<Arc<dyn RunActivityHook>>,
+        session_id: &str,
+        source: Option<&str>,
+        runner: Arc<Runner>,
+    ) -> Self {
+        if let Some(h) = &hook {
+            h.on_run_active(session_id, source, runner.clone());
+        }
+        Self {
+            hook,
+            session_id: session_id.to_string(),
+            _runner: runner,
+        }
+    }
+}
+
+impl Drop for RunActivityGuard {
+    fn drop(&mut self) {
+        if let Some(h) = &self.hook {
+            h.on_run_inactive(&self.session_id);
+        }
+    }
+}
+
 /// 业务分派注入口（Task 7 实现消费；worker 本体只管 run 生命周期）。
 /// 回调为 async（Task 7 编排实现是持久化写：记账/连击/续跑入队——同步签名
 /// 无法承载，Task 6 的同步形态按 Task 7 消费面裁决改 async_trait，偏差已登记）。
@@ -328,8 +410,9 @@ enum RunStopReason {
 pub struct GoalWorker {
     store: Arc<dyn DurableRunStore>,
     sessions: Arc<dyn SessionService>,
-    /// 每 worker 独建的 Runner（不可克隆；工厂由装配层注入）。
-    runner: Runner,
+    /// 每 worker 独建的 Runner（不可克隆；工厂由装配层注入）。Arc 包装供
+    /// activity hook 持有（活跃注册桥需要 runner 句柄——Deref 透明零调用点改动）。
+    runner: Arc<Runner>,
     outcome: Arc<dyn RunOutcomeSink>,
     cfg: GoalWorkerConfig,
 }
@@ -347,7 +430,7 @@ impl GoalWorker {
         outcome: Arc<dyn RunOutcomeSink>,
         cfg: GoalWorkerConfig,
     ) -> AppResult<Self> {
-        let runner = runner_factory()?;
+        let runner = Arc::new(runner_factory()?);
         Ok(Self {
             store,
             sessions,
@@ -531,6 +614,16 @@ impl GoalWorker {
             config_builder = config_builder.budget(budget);
         }
         let run_config = config_builder.build();
+
+        // activity hook RAII（subagent P3 Task 3）：⑤ RunConfig 构建后注册、
+        // 流终全部 return 路径由 Drop 统一注销（七臂零遗漏——注销不依赖各臂
+        // 显式调用）。source 从 RunContext 透传（notice run 识别）。
+        let _activity = RunActivityGuard::new(
+            self.cfg.activity_hook.clone(),
+            ctx.session_id.as_deref().unwrap_or(""),
+            ctx.source.as_deref(),
+            self.runner.clone(),
+        );
 
         // ⑥ content：恢复轮（租约恢复/审批恢复）空 user turn 由框架从历史接续；
         // 首轮用 input 文本。

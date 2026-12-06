@@ -26,4 +26,6 @@ pub use accounting::RoundUsage;
 pub use lifecycle::{GoalLifecycle, continuation_prompt, round_budget};
 pub use status::{AccountingMode, GoalStatus};
 pub use store::{GoalEventSink, GoalStore};
-pub use worker::{GoalWorker, GoalWorkerConfig, RunContext, RunEnd, RunOutcomeSink};
+pub use worker::{
+    GoalWorker, GoalWorkerConfig, RunActivityHook, RunContext, RunEnd, RunOutcomeSink,
+};
