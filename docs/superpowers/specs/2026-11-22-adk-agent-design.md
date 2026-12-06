@@ -213,7 +213,7 @@ adk-agent/
 |---|---|---|
 | `agent`（不可关） | agent/llm/tools/builtin-tools/session-store/wire/session/transcript + adk-rust 框架依赖（adk-core/adk-model/adk-runner/adk-agent/adk-tool/adk-session，含 McpToolset 与压缩配置） | 对话核心（含会话服务与 MCP 客户端挂载），恒开 |
 | `auth`（不可关） | authn/authz/db-* | 认证与租户隔离基座，恒开 |
-| `mcp` | mcp | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；plugin/skill（二期，feature 图声明 `= ["mcp"]`）依赖此管理面 |
+| `mcp` | mcp | 无 MCP 管理 API/探测；agent 的 MCP 工具挂载仍在（adk-tool McpToolset 随 `agent` 恒开）；skill 域（已落地）依赖此管理面为**运行时工具供给**（mcp 动态工具不进 allowed-tools 快照，Permissive 兜底）而非 crate feature——adk-skill/adk-plugin 3.0.0 均无 mcp feature（mcp 在 adk-tool），原"feature 图声明 `= ["mcp"]`"表述与锁定源码不符，2026-12-06 偏差留痕更正 |
 | `attachments` | attachments/artifact | 无图片/文档归一化与出站产物服务；>64KB 事件外置路径仍在（storage 属基座） |
 | `audit` | audit | 审计 tower layer 无注册者，自动 no-op |
 | `sandbox-*` | approval/sandbox-{linux,windows,macos} | 无沙箱时 shell 执行默认拒绝（Deny-all），需显式审批策略开启 |

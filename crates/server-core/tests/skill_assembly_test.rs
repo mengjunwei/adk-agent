@@ -1,10 +1,11 @@
 //! skill 装配接线测试（二期 skill P2 Task 5）：kill switch 三断面（enabled=false
 //! 零装配——admin 服务不建/工具集不进 CombinedToolset/capabilities 不带）/
 //! enabled 三接线（admin 就绪 + reconcile 幂等 + capabilities 上报 + 工具集
-//! member）/ 物化根不可用 panic（配置级故障纪律，build_schedule_store 同款）/
-//! 空租户形态（零 skill 无 member 但 capabilities 仍上报——能力位表态"域开启"
-//! 非"有 skill"）/ install 后重装载路径（重建函数验证——热重建触发挂后续接线，
-//! deviations ⑥）。
+//! member）/ 物化根不可创建 panic + 对账写失败 panic（配置级故障纪律同一 panic
+//! 出口，build_schedule_store 同款）/ 空租户形态（零 skill 无 member 但
+//! capabilities 仍上报——能力位表态"域开启"非"有 skill"）/ install 后重装载
+//! 路径（重建函数验证——热重建触发挂后续接线，deviations ⑥）/ build Err 仍上报
+//! 能力位（T5 评审 I-2 裁决锁定——warn 忽略 member 不进而 caps_ready 不变）。
 //!
 //! 可达面裁定：CombinedToolset.members 与 DomainServices 均 pub(crate)（集成测试
 //! 不可见），工具集 member 追加与 capabilities 上报同点同源（build_domain_services
@@ -449,20 +450,68 @@ async fn enabled_section_wires_all_three() {
 }
 
 // ---------------------------------------------------------------------------
-// 用例 3：物化根不可用 → 装配 panic（kill switch 开启而对账失败是配置级故障）
+// 用例 3：物化根不可创建 → 装配 panic（kill switch 开启而物化目录不可用是
+// 配置级故障——T5 评审 I-1 口径修正：本用例实际触发的 panic 点是装配期
+// create_dir_all；对账中途写失败的直败场景由用例 3b 单独锁定）
 // ---------------------------------------------------------------------------
 
 /// Windows 目录只读属性不阻止在其中创建文件——"目录不可用"的跨平台模拟采用
-/// 文件占位：物化根路径预放同名普通文件，装配期 create_dir_all 必败 → panic。
+/// 文件占位：物化根路径预放同名普通文件，装配期 create_dir_all 必败 → panic
+///（"skill 物化根"出口——与 reconcile 写失败同路由至装配 panic，配置级故障
+/// 同一出口；reconcile 中途失败的独立触发面见用例 3b）。
 #[tokio::test]
 #[should_panic(expected = "skill 物化根")]
-async fn reconcile_failure_panics_when_enabled() {
+async fn materialize_root_uncreatable_panics() {
     let db = connect_db(&temp_dsn("panic")).await;
     let root = temp_root("panic");
     // 占位文件：物化根路径被普通文件占用（目录不可创建 = 不可写面）
     std::fs::write(&root, "occupied").unwrap_or_else(|e| panic!("占位文件写入失败: {e}"));
     let section = skill_enabled_section(&root);
     let _ = server_core::assemble_skill(&section, &db).await;
+}
+
+// ---------------------------------------------------------------------------
+// 用例 3b：对账中途写失败 → 装配 panic（reconcile 直败场景——T5 评审 I-1
+// 补充覆盖：启用行物化重写路径的 create_dir_all 失败，非用例 3 的装配期
+// create_dir_all）
+// ---------------------------------------------------------------------------
+
+/// 漂移注入：租户物化目录替换为同名普通文件 → reconcile 内容级对账判启用行
+/// drifted → write_file 的 create_dir_all 必败 → Err → 装配段 panic（"skill
+/// 启动对账失败"出口）。同库二次连接（重启语义）+ assemble_skill 直调。
+#[tokio::test]
+#[should_panic(expected = "skill 启动对账失败")]
+async fn reconcile_write_failure_panics_when_enabled() {
+    let dsn = temp_dsn("recon-panic");
+    let db = connect_db(&dsn).await;
+    let tenant = seed_tenant(&db).await;
+    let root = temp_root("recon-panic");
+    // 预置启用 skill 行（首次物化正常写入 root/{tenant}/{slug}.md）
+    let svc = SkillAdminService::new(
+        db.as_ref().clone(),
+        skill_enabled_section(&root),
+        root.clone(),
+    );
+    svc.create(
+        tenant,
+        SkillInput {
+            slug: "recon-demo".into(),
+            content: skill_with_tools("recon-demo", &[]),
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("预置 skill 失败: {e}"));
+    drop(svc);
+    drop(db);
+    // 租户目录 → 同名普通文件（write_file 的 create_dir_all 必败）
+    let tenant_dir = root.join(tenant.to_string());
+    std::fs::remove_dir_all(&tenant_dir).unwrap_or_else(|e| panic!("租户目录删除失败: {e}"));
+    std::fs::write(&tenant_dir, "occupied").unwrap_or_else(|e| panic!("占位文件写入失败: {e}"));
+    // 重启语义：同库重连 + 二次装配（reconcile 判 drifted → 重写失败 → panic）
+    let db2 = connect_db(&dsn).await;
+    let section = skill_enabled_section(&root);
+    let _ = server_core::assemble_skill(&section, &db2).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -583,5 +632,68 @@ async fn toolset_member_resolves_after_install() {
     assert!(
         rendered.contains(slug),
         "list_skills 应列出新装 skill（{slug}）：{rendered}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 6：build Err → member 不进但 capabilities 仍上报（T5 评审 I-2 裁决锁定）
+// ---------------------------------------------------------------------------
+
+/// 装配段裁定锁定：build_skill_toolset Err 时 warn 忽略 member 不进，但
+/// skill_caps_ready 取 (admin, true) 不变——capabilities 仍上报 "skill"
+///（能力位表态"域开启"非"有工具面"，board 同款；管理面可用与工具面独立，
+/// deviations ⑥ 补充登记）。Err 触发机制：租户物化路径被同名普通文件占据 →
+/// 框架 discover_convention_files 对非目录 root 报 InvalidSkillsRoot → 装载
+/// Err（函数级直断锚定，非静默 None）。装配期 reconcile 无启用行、目录扫描
+/// 跳过非目录项，不受占位影响。
+#[tokio::test]
+async fn build_err_caps_still_reported() {
+    set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    let dsn = temp_dsn("builderr-serve");
+    let db = connect_db(&dsn).await;
+    let tenant = seed_tenant(&db).await;
+    let root = temp_root("builderr-serve");
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("物化根创建失败: {e}"));
+    // 租户路径文件占位：serve 链装配的 default_tenant（tenants 首行）装载必 Err
+    std::fs::write(root.join(tenant.to_string()), "occupied")
+        .unwrap_or_else(|e| panic!("租户路径占位失败: {e}"));
+    drop(db);
+
+    let cfg = solo_cfg(dsn, skill_enabled_section(&root));
+    let shutdown = CancellationToken::new();
+    let handle = server_core::serve(cfg, shutdown.clone())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("build Err 场景 serve 失败"));
+    let (status, body) = http_get(handle.addr, "/api/health").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("\"skill\""),
+        "build Err 时 capabilities 仍上报 skill（域开启表态裁决）：{body}"
+    );
+    shutdown.cancel();
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        server_core::join(handle.addr),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false);
+    assert!(stopped, "join 必须在超时内完成");
+
+    // 函数级锚定 Err 触发机制（tenant_dir 非目录 → Err 非静默 None）——
+    // 占位与装载用同一租户 uuid（now_v7 两次调用不同值，须先固化）；
+    // build_skill_toolset 只扫文件系统，无需 db
+    let root2 = temp_root("builderr-fn");
+    let section2 = skill_enabled_section(&root2);
+    std::fs::create_dir_all(&root2).unwrap_or_else(|e| panic!("函数级物化根创建失败: {e}"));
+    let ghost = Uuid::now_v7();
+    std::fs::write(root2.join(ghost.to_string()), "occupied")
+        .unwrap_or_else(|e| panic!("函数级租户路径占位失败: {e}"));
+    let out = build_skill_toolset(&root2, ghost, snapshot_registry(), &section2).await;
+    assert!(
+        out.is_err(),
+        "tenant 路径被文件占据应 Err（非静默 None），实际：{:?}",
+        out.is_ok()
     );
 }

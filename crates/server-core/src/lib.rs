@@ -401,7 +401,11 @@ pub(crate) async fn build_domain_services(
                 Ok(Some(toolset)) => members.push(toolset),
                 // 空租户零 skill——零 member 不空挂三工具（能力位仍上报，见 push 区）
                 Ok(None) => {}
-                // 装载失败 warn 忽略 member 不进（mcp toolset 同槽同构纪律）
+                // 装载失败 warn 忽略 member 不进（mcp toolset 同槽同构纪律）；
+                // **capabilities 仍上报**——skill_caps_ready 取 (admin, true)，
+                // 能力位表态"域开启"非"有工具面"（board 同款；管理面可用与
+                // 工具面独立——deviations ⑥ 补充登记，测试锁定
+                // build_err_caps_still_reported）
                 Err(e) => tracing::warn!(error = %e, "skill 工具集装载失败，已忽略挂载"),
             }
             (Some(assembly.admin), true)

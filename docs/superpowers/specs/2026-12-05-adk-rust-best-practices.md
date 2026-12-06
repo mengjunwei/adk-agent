@@ -129,7 +129,7 @@ pub trait CompactionStrategy: Send + Sync {
 ## 5. Skill 体系（P2）
 
 - **内核积木现成**：开 `adk-agent` 的 `skills` + `skills-progressive-disclosure` feature → builder 获得 `with_skills` / `with_auto_skills` / `with_skills_from_root`（`SkillIndex` + `SelectionPolicy` + `max_skill_chars` 预算；渐进披露 = 正文按需拉取）。**SKILL.md + YAML frontmatter 格式与 Claude Code 生态同构**，社区现成 skill 大概率直接能吃。
-- **版本事实**：`adk-skill` crate 目前发布到 2.x（registry 无 3.0.0），3.0.0 系经 `dep:adk-skill` 引入——开 feature 会拉 2.x 进依赖树，在偏差登记记一笔。
+- **版本事实**（2026-12-06 更正）：`adk-skill` / `adk-plugin` 3.0.0 **均已发布到 registry**（crates.io 实际下载验证），adk-agent 3.0.0 直接声明依赖——开 feature 无 2.x 混入风险。原"registry 无 3.0.0、3.0.0 系经 `dep:` 引入会拉 2.x"的判断已过时作废；skill 域已按 adk-skill 3.0.0 锁定源码落地（`crates/skill`，2026-12-06 收官）。
 - **平台层自建**（参照 cortex `server/skill_install.rs` 形态，约 1400 行）：install/upload/delete API、uuidv7 身份 + 同名多版本、组织授权（我们已有 authz/双向闭包底座）、压缩包解包路径校验、内置 skill 保护。
 - **决策点**：内置注入位置由 adk-skill 决定；若要 cortex 式"catalog 进 stable 前缀 + read_skill 常驻 + @mention 走 user-role 第三条不持久化"的字节稳定三段式，需自建注入内核（约 1500 行）。**建议先用内置 feature 跑通，缓存命中率不达标再升级自建。**
 - slash commands：与内核无关，属 wire 协议 + 前端解析约定（`/xxx` → prompt 模板或工具调用），随前端做，量很小。
@@ -202,7 +202,7 @@ Claude Code 式"插件包"（plugin.json 清单 + 可安装分发）：**任何�
 2. 空轮 `empty_response_error`（`llm_agent.rs:5324-5333`）与超限 Err（`4471-4477`）**不走** `recover_model_error`——hook 兜不住这两类，必须 wrapper 层补收尾。
 3. `llm_agent.rs:5742-5746` 的 `all_calls_are_long_running` 是空注释块——"最后一轮标记"语义未实现，不要依赖。
 4. Guardrail 与 ResourceExhausted 类模型错误被排除在 `recover_model_error` 兜底外——预算超限要上层自己出解释性事件。
-5. `adk-skill` / `adk-plugin` 目前是 2.x（3.0.0 系经 `dep:` 引入）——开 feature 前核对依赖树，偏差登记。
+5. ~~`adk-skill` / `adk-plugin` 目前是 2.x（3.0.0 系经 `dep:` 引入）~~ **已消除（2026-12-06 更正）**：两者 3.0.0 均已发布，依赖树无 2.x 混入——skill 域（adk-skill 3.0.0）已落地实证，无核对负担。
 6. agent 级 approval policy 保持镜像默认 Never，避免与 PerTool 元组变体语义混淆（`builder.rs:49-50` 既有约定）。
 7. 版本口径红线：一切 API 以 crates.io 3.0.0 锁定源码为唯一权威（`~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/adk-*-3.0.0`），本地镜像 `D:\code\rust\adk-rust-mirror` 只是开发版参考。
 8. cortex 代码只作设计参照，**零旧代码/命名痕迹**入仓（既有仓库规则）。
@@ -297,7 +297,7 @@ Claude Code 式"插件包"（plugin.json 清单 + 可安装分发）：**任何�
 | 结构化输出 | `output_schema`/`output_type`/`output_key`（内置纠错重试 3 次） | `llm_agent.rs:5336-5381` | ⬜ 按需 |
 | 审批规则库 | `ToolConfirmationHandler`（RunConfig 同层） | `llm_agent.rs:5567-5592` | ⬜ P2 |
 | 后台摘要 | `IntraCompactionConfig.background: true` | `adk-core intra_compaction.rs:90-94` | ⬜ P0 配置 |
-| Skill 加载 | `skills` + `skills-progressive-disclosure` feature（adk-skill 2.x） | `adk-agent Cargo.toml:78,81` | ⬜ P2 |
+| Skill 加载 | ~~`skills` + `skills-progressive-disclosure` feature（adk-skill 2.x）~~ **已交付（2026-12-06，skill 域收官）**：adk-skill 3.0.0 `SkillToolset` 经平台装配直挂 CombinedToolset member（DB 单源 + 管理 API + 本地物化供给 + 启动对账；不经 adk-agent feature 注入面——`crates/skill` 平台版形态） | `crates/skill`（admin/registry/runtime） | ✅ P2 已交付 |
 | MCP 工具集 | `adk_tool::mcp::McpToolset`（rmcp） | `adk-tool mcp/` | ✅ 已接入 |
 | 声明式团队/编排 | ~~TeamSpec / workflow 六编排~~ **不适用**：通用场景平台拓扑不可预知，确定性管道价值低（2026-12-05 用户拍板） | `adk-agent team.rs`、`workflow/` | ❌ 移除 |
 | 动态子代理 | `SubagentHost` trait + `SubagentLaunch`（内建互斥/排序/独立子会话 `subagent-{id}`）+ **SubagentTools 四工具即插即用**——通用平台的唯一多 agent 路径，引擎 PlatformSubagentHost 自建、子 run 必须经 Runner | `adk-core subagent.rs:866-913` | ⬜ 二期 P3 |
