@@ -1,0 +1,514 @@
+//! skill 管理服务集成测试：解析校验/上限治理/物化写穿/启停联动/内置保护/启动对账。
+//! 夹具：临时文件 SQLite（内存库在 db-core 读写双池下每连接独立会拿空库——
+//! mcp_admin_test 同款口径）+ tempfile 物化目录 + db-migration 真迁移（skills 表就绪）。
+//! 风格约束：测试体内禁 unwrap()/expect()——错误一律 unwrap_or_else(|e| panic!("...: {e}"))
+//! 或 is_err()/matches! 形态透出。
+use sea_orm::ActiveModelTrait; // builtin 行直插（ActiveModel::insert）
+use skill::{SkillAdminService, SkillInput, SkillPatch, SkillSection};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+/// 合法 skill 内容样例（frontmatter 必含 name/description；tags 单元素）。
+fn skill_content(name: &str, description: &str) -> String {
+    format!(
+        "---\nname: {name}\ndescription: {description}\ntags:\n  - demo\n---\nBody of {name}.\n"
+    )
+}
+
+/// 默认输入（合法 slug + 合法 frontmatter + enabled=true）。
+fn input(slug: &str) -> SkillInput {
+    SkillInput {
+        slug: slug.into(),
+        content: skill_content(slug, "A demo skill for admin tests"),
+        enabled: true,
+    }
+}
+
+/// 物化文件路径（与实现布局 `{root}/{tenant_id}/{slug}.md` 对齐的测试侧镜像）。
+fn skill_file(root: &std::path::Path, tenant: Uuid, slug: &str) -> PathBuf {
+    root.join(tenant.to_string()).join(format!("{slug}.md"))
+}
+
+/// 临时文件 SQLite + 真迁移（skills 表 DDL 就绪，含 UNIQUE(tenant_id, slug)）。
+async fn connect_db() -> db_core::Database {
+    let file = std::env::temp_dir().join(format!("adk-skill-admin-{}.db", Uuid::now_v7().simple()));
+    // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
+    let dsn = format!(
+        "sqlite:///{path}?mode=rwc",
+        path = file.to_string_lossy().replace('\\', "/")
+    );
+    let db = db_core::Database::connect(&config::DatabaseSection {
+        backend: "sqlite".into(),
+        dsn,
+    })
+    .await
+    .unwrap_or_else(|e| panic!("连接失败: {e}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e}"));
+    db
+}
+
+/// 服务夹具：返回（服务，写连接句柄，物化根 TempDir，随机租户 id）。
+/// TempDir 由返回值持有保活（drop 即清理），句柄 clone 供 builtin 直插等场景。
+async fn setup_with(cfg: SkillSection) -> (SkillAdminService, db_core::Database, PathBuf, Uuid) {
+    let db = connect_db().await;
+    let root = tempfile::tempdir().unwrap_or_else(|e| panic!("物化临时目录创建失败: {e}"));
+    let root_path = root.path().to_path_buf();
+    let svc = SkillAdminService::new(db.clone(), cfg, root_path.clone());
+    (svc, db, root.keep(), Uuid::now_v7())
+}
+
+/// 默认 SkillSection 夹具。
+async fn setup() -> (SkillAdminService, db_core::Database, PathBuf, Uuid) {
+    setup_with(SkillSection::default()).await
+}
+
+/// 断言错误为 Invalid（校验类 422 面）。
+fn assert_invalid(err: util::AppError, what: &str) {
+    assert!(
+        matches!(err, util::AppError::Invalid(_)),
+        "{what} 应为校验拒绝（Invalid），实际：{err}"
+    );
+}
+
+#[tokio::test]
+async fn create_valid_skill_writes_row_and_file() {
+    let (svc, _db, root, tenant) = setup().await;
+    let content = "---\nname: repo-search\ndescription: Search the repo fast\nversion: \"1.2.0\"\ntags:\n  - demo\nallowed-tools:\n  - alpha\n  - beta\ntrigger: true\n---\nUse ripgrep first.\n";
+    let id = svc
+        .create(
+            tenant,
+            SkillInput {
+                slug: "repo-search".into(),
+                content: content.into(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("合法 create 失败: {e}"));
+
+    let list = svc
+        .list(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("list 失败: {e}"));
+    assert_eq!(list.len(), 1, "应恰好 1 行");
+    let s = &list[0];
+    assert_eq!(s.id, id.to_string(), "id 回传一致");
+    assert_eq!(s.slug, "repo-search");
+    assert_eq!(s.version.as_deref(), Some("1.2.0"), "version 冗余列正确");
+    assert_eq!(
+        s.description, "Search the repo fast",
+        "description 冗余列正确"
+    );
+    assert_eq!(s.tags, vec!["demo".to_string()], "tags 冗余列正确");
+    assert_eq!(
+        s.allowed_tools,
+        vec!["alpha".to_string(), "beta".to_string()],
+        "allowed_tools 冗余列正确"
+    );
+    assert!(s.trigger_only, "trigger 冗余列正确");
+    assert!(!s.builtin, "非内置");
+    assert!(s.enabled, "创建即启用");
+
+    let path = skill_file(&root, tenant, "repo-search");
+    assert!(path.exists(), "物化文件应存在：{}", path.display());
+    let on_disk = tokio::fs::read_to_string(&path)
+        .await
+        .unwrap_or_else(|e| panic!("读物化文件失败: {e}"));
+    assert_eq!(on_disk, content, "文件内容与 input.content 逐字节一致");
+}
+
+#[tokio::test]
+async fn create_rejects_bad_name_and_parse() {
+    let (svc, _db, _root, tenant) = setup().await;
+    // slug 大写（validate_skill_name 拒绝）
+    let err = svc.create(tenant, input("Repo-Search")).await;
+    let err = match err {
+        Err(e) => e,
+        Ok(_) => panic!("大写 slug 应被拒绝"),
+    };
+    assert_invalid(err, "大写 slug");
+    // slug 超长（65 字符 > 框架 MAX_NAME_LEN=64）
+    let long_slug = "a".repeat(65);
+    let err = match svc.create(tenant, input(&long_slug)).await {
+        Err(e) => e,
+        Ok(_) => panic!("超长 slug 应被拒绝"),
+    };
+    assert_invalid(err, "超长 slug");
+    // slug 含点（路径安全边界）
+    let err = match svc.create(tenant, input("has.dot")).await {
+        Err(e) => e,
+        Ok(_) => panic!("含点 slug 应被拒绝"),
+    };
+    assert_invalid(err, "含点 slug");
+    // content 无 frontmatter（解析失败）
+    let err = match svc
+        .create(
+            tenant,
+            SkillInput {
+                slug: "no-fm".into(),
+                content: "# 只有正文，无 frontmatter\n".into(),
+                enabled: true,
+            },
+        )
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("无 frontmatter 应被拒绝"),
+    };
+    assert_invalid(err, "无 frontmatter");
+    // frontmatter.name 与 slug 不一致（防双名漂移）
+    let err = match svc
+        .create(
+            tenant,
+            SkillInput {
+                slug: "slug-a".into(),
+                content: skill_content("slug-b", "不一致的双名"),
+                enabled: true,
+            },
+        )
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("name != slug 应被拒绝"),
+    };
+    assert_invalid(err, "双名漂移");
+}
+
+#[tokio::test]
+async fn create_rejects_oversize_description_or_version() {
+    let (svc, _db, _root, tenant) = setup().await;
+    // description 超 1024 字节（表列 VARCHAR(1024) 定宽——前置校验拒绝，不让 DB 裸错误浮出）
+    let long_desc = "描".repeat(513); // UTF-8 每字 3 字节 = 1539 > 1024
+    let err = match svc
+        .create(
+            tenant,
+            SkillInput {
+                slug: "long-desc".into(),
+                content: format!("---\nname: long-desc\ndescription: {long_desc}\n---\nbody\n"),
+                enabled: true,
+            },
+        )
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("超长 description 应被拒绝"),
+    };
+    assert_invalid(err, "超长 description");
+    // version 超 128 字符（表列 VARCHAR(128) 定宽）
+    let long_version = "v".repeat(129);
+    let err = match svc
+        .create(tenant, SkillInput {
+            slug: "long-version".into(),
+            content: format!(
+                "---\nname: long-version\ndescription: d\nversion: \"{long_version}\"\n---\nbody\n"
+            ),
+            enabled: true,
+        })
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("超长 version 应被拒绝"),
+    };
+    assert_invalid(err, "超长 version");
+}
+
+#[tokio::test]
+async fn create_enforces_content_and_tenant_limits() {
+    // 收紧上限：max_content_bytes=1024（config 校验允许的下限）/ max_per_tenant=1
+    let cfg = SkillSection {
+        enabled: true,
+        materialize_dir: None,
+        max_content_bytes: 1024,
+        max_per_tenant: 1,
+        max_active_skills: 8,
+    };
+    let (svc, _db, _root, tenant) = setup_with(cfg).await;
+    // 内容超字节上限（>1024 字节的 body 撑大全文）
+    let big_body = "x".repeat(2048);
+    let err = match svc
+        .create(
+            tenant,
+            SkillInput {
+                slug: "big".into(),
+                content: format!("---\nname: big\ndescription: d\n---\n{big_body}\n"),
+                enabled: true,
+            },
+        )
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("超 max_content_bytes 应被拒绝"),
+    };
+    assert_invalid(err, "超内容字节上限");
+    // 租户数超上限：第 1 个成功、第 2 个拒绝
+    svc.create(tenant, input("first"))
+        .await
+        .unwrap_or_else(|e| panic!("首个 skill 不应被上限拒绝: {e}"));
+    let err = match svc.create(tenant, input("second")).await {
+        Err(e) => e,
+        Ok(_) => panic!("第 2 个 skill 应被 max_per_tenant 拒绝"),
+    };
+    assert_invalid(err, "超租户数上限");
+}
+
+#[tokio::test]
+async fn update_refreshes_derived_columns_and_file() {
+    let (svc, _db, root, tenant) = setup().await;
+    let id = svc
+        .create(tenant, input("refresh"))
+        .await
+        .unwrap_or_else(|e| panic!("create 失败: {e}"));
+    // content 变更：description 随解析刷新 + 物化重写
+    let new_content = skill_content("refresh", "刷新后的描述文案");
+    svc.update(
+        tenant,
+        id,
+        SkillPatch {
+            content: Some(new_content.clone()),
+            enabled: None,
+            version: None,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("update content 失败: {e}"));
+    let list = svc
+        .list(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("list 失败: {e}"));
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        list[0].description, "刷新后的描述文案",
+        "description 冗余列应随解析刷新"
+    );
+    let on_disk = tokio::fs::read_to_string(skill_file(&root, tenant, "refresh"))
+        .await
+        .unwrap_or_else(|e| panic!("读物化文件失败: {e}"));
+    assert_eq!(on_disk, new_content, "物化文件应重写为新 content");
+    // 仅 version 变更：直接覆盖 version 列，content/文件不动
+    svc.update(
+        tenant,
+        id,
+        SkillPatch {
+            content: None,
+            enabled: None,
+            version: Some("9.9.9".into()),
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("update version 失败: {e}"));
+    let list = svc
+        .list(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("二次 list 失败: {e}"));
+    assert_eq!(
+        list[0].version.as_deref(),
+        Some("9.9.9"),
+        "version 列应被 patch 覆盖"
+    );
+    assert_eq!(
+        list[0].description, "刷新后的描述文案",
+        "description 不被 version patch 波及"
+    );
+}
+
+#[tokio::test]
+async fn set_enabled_toggles_materialized_file() {
+    let (svc, _db, root, tenant) = setup().await;
+    let id = svc
+        .create(tenant, input("toggle"))
+        .await
+        .unwrap_or_else(|e| panic!("create 失败: {e}"));
+    let path = skill_file(&root, tenant, "toggle");
+    assert!(path.exists(), "启用行的物化文件应存在");
+    // 禁用：文件消失、行保留
+    svc.set_enabled(tenant, id, false)
+        .await
+        .unwrap_or_else(|e| panic!("禁用失败: {e}"));
+    assert!(!path.exists(), "禁用后物化文件应删除");
+    let list = svc
+        .list(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("list 失败: {e}"));
+    assert_eq!(list.len(), 1, "禁用仅删文件，表行保留");
+    assert!(!list[0].enabled, "enabled 列应翻转");
+    // 重新启用：文件回来
+    svc.set_enabled(tenant, id, true)
+        .await
+        .unwrap_or_else(|e| panic!("重新启用失败: {e}"));
+    assert!(path.exists(), "重新启用后物化文件应恢复");
+}
+
+#[tokio::test]
+async fn builtin_protected_from_delete_and_disable() {
+    let (svc, db, root, tenant) = setup().await;
+    // create 面不暴露 builtin 字段（V1 无内置数据）——直插 builtin 行验证保护语义
+    let id = util_id::new_id();
+    let row = db_entities::skills::ActiveModel {
+        id: sea_orm::Set(id),
+        tenant_id: sea_orm::Set(tenant),
+        slug: sea_orm::Set("builtin-core".into()),
+        version: sea_orm::Set(None),
+        description: sea_orm::Set("内置核心技能".into()),
+        tags: sea_orm::Set(serde_json::json!([])),
+        allowed_tools: sea_orm::Set(serde_json::json!([])),
+        refs: sea_orm::Set(serde_json::json!([])),
+        trigger_only: sea_orm::Set(false),
+        content: sea_orm::Set(skill_content("builtin-core", "内置核心技能")),
+        builtin: sea_orm::Set(true),
+        enabled: sea_orm::Set(true),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+        updated_at: sea_orm::Set(chrono::Utc::now()),
+    };
+    row.insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("builtin 行直插失败: {e}"));
+    // 直插不经过服务写穿——手动落物化文件模拟内置 skill 已物化状态
+    tokio::fs::create_dir_all(
+        skill_file(&root, tenant, "builtin-core")
+            .parent()
+            .unwrap_or(std::path::Path::new(".")),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("物化目录创建失败: {e}"));
+    tokio::fs::write(
+        skill_file(&root, tenant, "builtin-core"),
+        skill_content("builtin-core", "内置核心技能"),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("手动物化文件失败: {e}"));
+    assert!(
+        skill_file(&root, tenant, "builtin-core").exists(),
+        "前置：物化文件就位"
+    );
+    // 拒删
+    let err = match svc.delete(tenant, id).await {
+        Err(e) => e,
+        Ok(_) => panic!("builtin 行应拒绝删除"),
+    };
+    assert_invalid(err, "builtin 拒删");
+    // 拒禁用
+    let err = match svc.set_enabled(tenant, id, false).await {
+        Err(e) => e,
+        Ok(_) => panic!("builtin 行应拒绝禁用"),
+    };
+    assert_invalid(err, "builtin 拒禁用");
+    // 行与文件均未被动过
+    let list = svc
+        .list(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("list 失败: {e}"));
+    assert_eq!(list.len(), 1, "行保留");
+    assert!(
+        list[0].builtin && list[0].enabled,
+        "builtin/enabled 状态未变"
+    );
+    assert!(
+        skill_file(&root, tenant, "builtin-core").exists(),
+        "物化文件保留"
+    );
+}
+
+#[tokio::test]
+async fn delete_removes_row_and_file() {
+    let (svc, _db, root, tenant) = setup().await;
+    let id = svc
+        .create(tenant, input("doomed"))
+        .await
+        .unwrap_or_else(|e| panic!("create 失败: {e}"));
+    let path = skill_file(&root, tenant, "doomed");
+    assert!(path.exists(), "前置：物化文件就位");
+    svc.delete(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("delete 失败: {e}"));
+    let list = svc
+        .list(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("list 失败: {e}"));
+    assert!(list.is_empty(), "删除后行消失");
+    assert!(!path.exists(), "删除后物化文件消失");
+    let content = svc.get_content(tenant, id).await;
+    assert!(
+        matches!(content, Err(util::AppError::NotFound)),
+        "get_content 应 NotFound，实际：{:?}",
+        content.err()
+    );
+}
+
+#[tokio::test]
+async fn reconcile_restores_missing_and_removes_orphan() {
+    let (svc, _db, root, tenant) = setup().await;
+    let content = skill_content("lost", "对账恢复样例");
+    svc.create(
+        tenant,
+        SkillInput {
+            slug: "lost".into(),
+            content: content.clone(),
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("create 失败: {e}"));
+    // 手删启用行文件（模拟另一节点写库本节点未物化 / 磁盘丢失）
+    let path = skill_file(&root, tenant, "lost");
+    tokio::fs::remove_file(&path)
+        .await
+        .unwrap_or_else(|e| panic!("手删物化文件失败: {e}"));
+    // 手放孤儿文件（无对应启用行）
+    let orphan = skill_file(&root, tenant, "orphan-guest");
+    tokio::fs::write(
+        &orphan,
+        "---\nname: orphan-guest\ndescription: 孤儿\n---\nbody\n",
+    )
+    .await
+    .unwrap_or_else(|e| panic!("手放孤儿文件失败: {e}"));
+    // 对账：DB 权威——缺失重写、多余清除
+    svc.reconcile()
+        .await
+        .unwrap_or_else(|e| panic!("reconcile 失败: {e}"));
+    assert!(path.exists(), "对账后缺失文件应恢复");
+    let restored = tokio::fs::read_to_string(&path)
+        .await
+        .unwrap_or_else(|e| panic!("读恢复文件失败: {e}"));
+    assert_eq!(restored, content, "恢复内容与 DB 行一致");
+    assert!(!orphan.exists(), "对账后孤儿文件应清除");
+}
+
+#[tokio::test]
+async fn list_excludes_content_get_content_roundtrip() {
+    let (svc, _db, _root, tenant) = setup().await;
+    let content = skill_content("roundtrip", "全文回读样例");
+    let id = svc
+        .create(
+            tenant,
+            SkillInput {
+                slug: "roundtrip".into(),
+                content: content.clone(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("create 失败: {e}"));
+    // list 投影无 content 字段（SkillSummary 类型层面无此字段——序列化键断言双保险）
+    let list = svc
+        .list(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("list 失败: {e}"));
+    assert_eq!(list.len(), 1);
+    let json = serde_json::to_value(&list[0]).unwrap_or_default();
+    let obj = match json {
+        serde_json::Value::Object(m) => m,
+        other => panic!("list 投影应为 JSON object，实际：{other}"),
+    };
+    assert!(
+        !obj.contains_key("content"),
+        "列表投影不得携带 content 全文"
+    );
+    // get_content 返回全文
+    let got = svc
+        .get_content(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("get_content 失败: {e}"));
+    assert_eq!(got, content, "全文往返一致");
+}

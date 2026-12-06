@@ -54,5 +54,12 @@
 //! 五件套 + 物化写穿 + reconcile 对账，T2）→ error.rs（SkillError → AppError 映射，
 //! T2）→ registry.rs（PlatformToolRegistry 装配期快照适配，T3）→ runtime.rs
 //!（tenant SkillIndex 装载 + build_skill_toolset 组装，T3）。
-//!
-//! **本文件（Task 1 骨架）零业务代码**——以上三表即后续所有批次的入口文档。
+
+mod admin;
+mod error;
+mod store;
+
+pub use admin::{SkillAdminService, SkillInput, SkillPatch, SkillSummary};
+/// 构造签名透传面（`SkillAdminService::new` 的 cfg 参数类型）——re-export 使
+/// 消费方（Task 4 http-api / Task 5 server-core）与装配签名自洽。
+pub use config::SkillSection;

@@ -1,0 +1,438 @@
+//! SkillAdminService 管理服务五件套（create/update/set_enabled/delete/list）+
+//! get_content 全文回读 + reconcile 启动对账 + 物化写穿。
+//!
+//! ============ 写穿原子性裁定（先文件后行 + 失败互补删除） ============
+//!
+//! 应用层补偿（非事务）。方向化裁定：
+//! - **期望文件出现**的操作（create 启用 / update content / set_enabled(true)）：
+//!   先写物化文件、后动 DB 行——文件写失败则行不变（无半态）；行操作失败则回滚
+//!   删除刚写的文件（互补删除）。
+//! - **期望文件消失**的操作（delete / set_enabled(false) / 禁用态 update）：
+//!   先动 DB 行、后删物化文件——删文件失败仅 warn 留痕不回滚（行状态已达成业务
+//!   语义，残留孤儿由启动对账收敛）。
+//!
+//! 极端崩溃残留（行文件互斥半态）一律由 `reconcile` 启动收敛兜底。
+//!
+//! ============ reconcile DB 权威语义 ============
+//!
+//! DB 是唯一事实源，物化文件只是运行时供给缓存：启用行的物化文件**缺失或内容
+//! 漂移** → 以 DB content 重写（内容级对账，非仅存在性——被篡改/半写的缓存文件
+//! 同属漂移）；物化目录中不对应任何启用行 slug 的 `.md` → 删除（禁用行/已删行
+//! 的残留同面收敛）。非 `.md` 文件与无法解析为租户 id 的目录一律保守跳过。
+use crate::error::{into_app_error, io_err};
+use crate::store;
+use config::SkillSection;
+use sea_orm::Set;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use util::{AppError, AppResult};
+use uuid::Uuid;
+
+/// create 输入（slug/全文/启用态；builtin 不暴露——内置数据 V1 无播种面）。
+#[derive(Debug, Clone)]
+pub struct SkillInput {
+    pub slug: String,
+    pub content: String,
+    pub enabled: bool,
+}
+
+/// update 补丁（content 变更走重解析刷新；slug 不可改——V1 裁剪，改名即删除重建）。
+#[derive(Debug, Clone, Default)]
+pub struct SkillPatch {
+    pub content: Option<String>,
+    pub enabled: Option<bool>,
+    pub version: Option<String>,
+}
+
+/// 管理列表投影（**crate 内中间形态**：字段同 wire::dto::SkillDto 形态；wire DTO
+/// 于 Task 4 落地后切换为 to_dto 映射，本结构随之收敛。无 content 全文——全文走
+/// get_content 专用回读）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSummary {
+    pub id: String,
+    pub slug: String,
+    pub version: Option<String>,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub allowed_tools: Vec<String>,
+    pub trigger_only: bool,
+    pub builtin: bool,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl SkillSummary {
+    fn from_row(m: db_entities::skills::Model) -> Self {
+        Self {
+            id: m.id.to_string(),
+            slug: m.slug,
+            version: m.version,
+            description: m.description,
+            tags: serde_json::from_value(m.tags).unwrap_or_default(),
+            allowed_tools: serde_json::from_value(m.allowed_tools).unwrap_or_default(),
+            trigger_only: m.trigger_only,
+            builtin: m.builtin,
+            enabled: m.enabled,
+            created_at: m.created_at.to_rfc3339(),
+            updated_at: m.updated_at.to_rfc3339(),
+        }
+    }
+}
+
+/// skill 管理服务：DB 单一事实源读写 + 本地物化目录写穿（框架 SkillToolset 文件
+/// 系供给面）。无 bus/key 依赖（无加密列、无运行时失效广播——工具集装配经启动
+/// 对账 + 重建函数收敛，见 Task 3/5）。
+pub struct SkillAdminService {
+    db: db_core::Database,
+    cfg: SkillSection,
+    materialize_root: PathBuf,
+}
+
+/// 列宽常量（skills 表 DDL 定宽列——前置校验拒绝，不让超长以 DB 裸错误浮出）。
+const DESCRIPTION_MAX_BYTES: usize = 1024;
+const VERSION_MAX_CHARS: usize = 128;
+
+impl SkillAdminService {
+    pub fn new(db: db_core::Database, cfg: SkillSection, materialize_root: PathBuf) -> Self {
+        Self {
+            db,
+            cfg,
+            materialize_root,
+        }
+    }
+
+    // ===== 物化路径唯一入口（布局如需调整——如 Task 3 契约复核要求挪入子目录
+    // ——只改以下两个函数 + reconcile 扫描，消费面零散点为零）=====
+
+    /// 租户物化目录：`{materialize_root}/{tenant_id}`。
+    pub fn tenant_dir(&self, tenant_id: Uuid) -> PathBuf {
+        self.materialize_root.join(tenant_id.to_string())
+    }
+
+    /// 物化文件路径：`{materialize_root}/{tenant_id}/{slug}.md`。
+    pub fn materialized_path(&self, tenant_id: Uuid, slug: &str) -> PathBuf {
+        self.tenant_dir(tenant_id).join(format!("{slug}.md"))
+    }
+
+    // ===== 校验链（create / update-content 共享）=====
+
+    /// 安装期校验链：框架名规则 → 框架解析 → 双名一致 → 全文字节上限 →
+    /// description 字节列宽 → version 字符列宽。全部 422 面（AppError::Invalid）。
+    fn validate_content(&self, slug: &str, content: &str) -> AppResult<adk_skill::ParsedSkill> {
+        // ① 框架名规则（[a-z0-9-]{1,64} 不以连字符首尾）——物化路径安全边界
+        adk_skill::validate_skill_name(slug).map_err(into_app_error)?;
+        // ② 框架解析（frontmatter 格式唯一权威）
+        let parsed =
+            adk_skill::parse_skill_markdown(Path::new(slug), content).map_err(into_app_error)?;
+        // ③ 双名一致（防 frontmatter.name 与路由 slug 漂移——框架按 name 索引，
+        //    漂移会让物化文件名与索引名错位）
+        if parsed.name != slug {
+            return Err(AppError::Invalid(format!(
+                "frontmatter name（{}）与 slug（{slug}）不一致——防双名漂移",
+                parsed.name
+            )));
+        }
+        // ④ 全文字节上限
+        if content.len() > self.cfg.max_content_bytes {
+            return Err(AppError::Invalid(format!(
+                "content {} 字节超上限 {}（max_content_bytes）",
+                content.len(),
+                self.cfg.max_content_bytes
+            )));
+        }
+        // ⑤ description 列宽（VARCHAR(1024)）
+        if parsed.description.len() > DESCRIPTION_MAX_BYTES {
+            return Err(AppError::Invalid(format!(
+                "description {} 字节超列宽上限 {DESCRIPTION_MAX_BYTES}",
+                parsed.description.len()
+            )));
+        }
+        // ⑥ version 列宽（VARCHAR(128)）
+        if let Some(v) = &parsed.version
+            && v.chars().count() > VERSION_MAX_CHARS
+        {
+            return Err(AppError::Invalid(format!(
+                "version {} 字符超列宽上限 {VERSION_MAX_CHARS}",
+                v.chars().count()
+            )));
+        }
+        Ok(parsed)
+    }
+
+    // ===== 五件套 =====
+
+    /// 创建：校验链 → 上限/唯一治理 → 写穿（先文件后行，插行失败删文件）→ id。
+    pub async fn create(&self, tenant_id: Uuid, input: SkillInput) -> AppResult<Uuid> {
+        let parsed = self.validate_content(&input.slug, &input.content)?;
+        // 租户数上限（计数 < max_per_tenant 才放行）
+        let count = store::count_tenant(&self.db, tenant_id).await?;
+        if usize::try_from(count).unwrap_or(usize::MAX) >= self.cfg.max_per_tenant {
+            return Err(AppError::Invalid(format!(
+                "租户 skill 数已达上限 {}（max_per_tenant）",
+                self.cfg.max_per_tenant
+            )));
+        }
+        // 同租户同 slug 唯一（UNIQUE 前置——裸约束冲突以 Database 错误浮出不贴管理面）
+        if store::find_by_slug(&self.db, tenant_id, &input.slug)
+            .await?
+            .is_some()
+        {
+            return Err(AppError::Conflict(format!(
+                "slug {} 在本租户已存在（单活跃版本）——更新请走 update，改名请删除重建",
+                input.slug
+            )));
+        }
+        // 写穿（期望文件出现方向）：先文件后行
+        if input.enabled {
+            self.write_file(tenant_id, &input.slug, &input.content)
+                .await?;
+        }
+        let mut am = db_entities::skills::ActiveModel {
+            id: Set(util_id::new_id()),
+            tenant_id: Set(tenant_id),
+            slug: Set(input.slug.clone()),
+            version: Set(None),
+            description: Set(String::new()),
+            tags: Set(serde_json::json!([])),
+            allowed_tools: Set(serde_json::json!([])),
+            refs: Set(serde_json::json!([])),
+            trigger_only: Set(false),
+            content: Set(input.content.clone()),
+            builtin: Set(false), // V1 无内置播种面，恒 false（保护语义测试面直插）
+            enabled: Set(input.enabled),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+        };
+        store::apply_parsed(&mut am, &parsed);
+        match store::insert(&self.db, am).await {
+            Ok(m) => Ok(m.id),
+            Err(e) => {
+                // 互补删除：插行失败回滚刚写的物化文件
+                if input.enabled {
+                    self.remove_file_quiet(tenant_id, &input.slug).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// 更新：content 变更 → 重解析校验 + 冗余列刷新 + 物化重写；version 显式
+    /// 覆盖；enabled 变更与 set_enabled 同语义（builtin 拒禁用 + 文件联动）。
+    pub async fn update(&self, tenant_id: Uuid, id: Uuid, patch: SkillPatch) -> AppResult<()> {
+        let m = store::find_by_id(&self.db, tenant_id, id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        if m.builtin && patch.enabled == Some(false) {
+            return Err(AppError::Invalid(
+                "内置 skill 禁止禁用（builtin 保护）".into(),
+            ));
+        }
+        // content 重解析（slug 不变——双名校验复用 validate_content）
+        let mut parsed_opt = None;
+        let new_content;
+        if let Some(c) = &patch.content {
+            parsed_opt = Some(self.validate_content(&m.slug, c)?);
+            new_content = c.clone();
+        } else {
+            new_content = m.content.clone();
+        }
+        let content_changed = parsed_opt.is_some();
+        let final_enabled = patch.enabled.unwrap_or(m.enabled);
+        // 写穿（期望文件出现方向）：先文件后行
+        if content_changed && final_enabled {
+            self.write_file(tenant_id, &m.slug, &new_content).await?;
+        }
+        let mut am = db_entities::skills::ActiveModel {
+            id: Set(m.id),
+            tenant_id: Set(m.tenant_id),
+            slug: Set(m.slug.clone()),
+            version: Set(m.version.clone()),
+            description: Set(m.description.clone()),
+            tags: Set(m.tags.clone()),
+            allowed_tools: Set(m.allowed_tools.clone()),
+            refs: Set(m.refs.clone()),
+            trigger_only: Set(m.trigger_only),
+            content: Set(m.content.clone()),
+            builtin: Set(m.builtin),
+            enabled: Set(final_enabled),
+            updated_at: Set(chrono::Utc::now()),
+            created_at: Set(m.created_at),
+        };
+        if let Some(p) = &parsed_opt {
+            store::apply_parsed(&mut am, p);
+        }
+        // 显式 version patch 优先于 frontmatter 透传（冗余列不变式让位显式意图）
+        if let Some(v) = &patch.version {
+            am.version = Set(Some(v.clone()));
+        }
+        if content_changed {
+            am.content = Set(new_content);
+        }
+        match store::update(&self.db, am).await {
+            Ok(_) => {}
+            Err(e) => {
+                // 互补删除：更行失败回滚刚写的物化文件
+                if content_changed && final_enabled {
+                    self.remove_file_quiet(tenant_id, &m.slug).await;
+                }
+                return Err(e);
+            }
+        }
+        // 期望文件消失方向：更行成功后删文件（失败已 quiet warn，对账收敛）
+        if !final_enabled {
+            self.remove_file_quiet(tenant_id, &m.slug).await;
+        }
+        Ok(())
+    }
+
+    /// 启停：启用 → 物化写文件；禁用 → 删物化文件（表保留——管理面历史不丢）；
+    /// builtin=true 拒禁用（内置保护——V1 无内置数据但语义先行）。
+    pub async fn set_enabled(&self, tenant_id: Uuid, id: Uuid, enabled: bool) -> AppResult<()> {
+        let m = store::find_by_id(&self.db, tenant_id, id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        if m.builtin && !enabled {
+            return Err(AppError::Invalid(
+                "内置 skill 禁止禁用（builtin 保护）".into(),
+            ));
+        }
+        if m.enabled == enabled {
+            return Ok(()); // 幂等早退：等值启停不重写文件不动行
+        }
+        // 先取字段（into_active_model 消费 owned Model）
+        let slug = m.slug.clone();
+        let content = m.content.clone();
+        if enabled {
+            // 期望文件出现方向：先文件后行
+            self.write_file(tenant_id, &slug, &content).await?;
+            let mut am = sea_orm::IntoActiveModel::into_active_model(m);
+            am.enabled = Set(true);
+            am.updated_at = Set(chrono::Utc::now());
+            if let Err(e) = store::update(&self.db, am).await {
+                self.remove_file_quiet(tenant_id, &slug).await;
+                return Err(e);
+            }
+        } else {
+            // 期望文件消失方向：先行后删
+            let mut am = sea_orm::IntoActiveModel::into_active_model(m);
+            am.enabled = Set(false);
+            am.updated_at = Set(chrono::Utc::now());
+            store::update(&self.db, am).await?;
+            self.remove_file_quiet(tenant_id, &slug).await;
+        }
+        Ok(())
+    }
+
+    /// 删除：builtin=true 拒删（内置保护）；删行 + 删物化文件。
+    pub async fn delete(&self, tenant_id: Uuid, id: Uuid) -> AppResult<()> {
+        let m = store::find_by_id(&self.db, tenant_id, id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        if m.builtin {
+            return Err(AppError::Invalid(
+                "内置 skill 禁止删除（builtin 保护）".into(),
+            ));
+        }
+        // 期望文件消失方向：先删行后删文件（失败 quiet warn，对账收敛）
+        store::delete_by_id(&self.db, tenant_id, id).await?;
+        self.remove_file_quiet(tenant_id, &m.slug).await;
+        Ok(())
+    }
+
+    /// 租户列表投影（无 content 全文——全文走 get_content 专用回读）。
+    pub async fn list(&self, tenant_id: Uuid) -> AppResult<Vec<SkillSummary>> {
+        let rows = store::list_tenant(&self.db, tenant_id).await?;
+        Ok(rows.into_iter().map(SkillSummary::from_row).collect())
+    }
+
+    /// 全文回读（管理面查看/编辑起点）。
+    pub async fn get_content(&self, tenant_id: Uuid, id: Uuid) -> AppResult<String> {
+        let m = store::find_by_id(&self.db, tenant_id, id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        Ok(m.content)
+    }
+
+    // ===== 物化写穿原语 =====
+
+    /// 写物化文件（父目录幂等创建；全文以 DB 行 content 为准逐字节落盘）。
+    async fn write_file(&self, tenant_id: Uuid, slug: &str, content: &str) -> AppResult<()> {
+        let dir = self.tenant_dir(tenant_id);
+        tokio::fs::create_dir_all(&dir).await.map_err(io_err)?;
+        tokio::fs::write(self.materialized_path(tenant_id, slug), content)
+            .await
+            .map_err(io_err)
+    }
+
+    /// 静默删物化文件：NotFound 视为已达成；其余失败 warn 留痕（残留孤儿由
+    /// reconcile 收敛——期望文件消失方向不因缓存清理失败回滚行状态）。
+    async fn remove_file_quiet(&self, tenant_id: Uuid, slug: &str) {
+        let path = self.materialized_path(tenant_id, slug);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => tracing::info!(tenant_id = %tenant_id, slug = %slug, "物化文件已删除"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(tenant_id = %tenant_id, slug = %slug, error = %e, "物化文件删除失败（启动对账将收敛）")
+            }
+        }
+    }
+
+    // ===== 启动对账 =====
+
+    /// 物化对账（DB 权威）：启用行文件缺失/内容漂移 → 重写；目录多余 `.md`
+    ///（无对应启用行）→ 删除。启动期同步调用（Task 5 装配段），失败即配置级
+    /// 故障语义（装配段裁定 panic）。
+    pub async fn reconcile(&self) -> AppResult<()> {
+        let rows = store::list_all(&self.db).await?;
+        // 1) 启用行 → 缺失/漂移重写（内容级对账）
+        for m in rows.iter().filter(|m| m.enabled) {
+            let path = self.materialized_path(m.tenant_id, &m.slug);
+            let drifted = match tokio::fs::read_to_string(&path).await {
+                Ok(cur) => cur != m.content,
+                Err(_) => true,
+            };
+            if drifted {
+                tracing::warn!(tenant_id = %m.tenant_id, slug = %m.slug, "物化文件缺失/漂移，对账重写");
+                self.write_file(m.tenant_id, &m.slug, &m.content).await?;
+            }
+        }
+        // 2) 目录扫描 → 非启用集合内的 `.md` 清除
+        let enabled_keys: HashSet<(Uuid, String)> = rows
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| (m.tenant_id, m.slug.clone()))
+            .collect();
+        let mut tenants = match tokio::fs::read_dir(&self.materialize_root).await {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()), // 根不存在 → 无孤儿面
+            Err(e) => return Err(io_err(e)),
+        };
+        while let Some(t_entry) = tenants.next_entry().await.map_err(io_err)?
+        // 租户子目录遍历
+        {
+            if !t_entry.file_type().await.map_err(io_err)?.is_dir() {
+                continue;
+            }
+            let Ok(tenant_id) = Uuid::parse_str(&t_entry.file_name().to_string_lossy()) else {
+                continue; // 非租户 id 目录名保守跳过（非本服务产物）
+            };
+            let mut files = tokio::fs::read_dir(t_entry.path()).await.map_err(io_err)?;
+            while let Some(f_entry) = files.next_entry().await.map_err(io_err)? {
+                let path = f_entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                    continue;
+                }
+                let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !enabled_keys.contains(&(tenant_id, slug.to_string())) {
+                    tracing::warn!(tenant_id = %tenant_id, slug = %slug, "孤儿物化文件，对账清除");
+                    tokio::fs::remove_file(&path).await.map_err(io_err)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -9,6 +9,32 @@ license.workspace = true
 [lints]
 workspace = true
 
-# 依赖随 Task 2/3 落盘（store/admin → db-entities/db-core/util/util-id/sea-orm/
-# adk-skill/serde_json/tracing；runtime → adk-core）。骨架期零依赖零业务代码
-#（workspace.dependencies 的 adk-skill/skill 两键已在根声明——path 未引用前不解析）。
+[features]
+# 后端门控透传（与 mcp-admin/db-core 惯例一致：db-core.connect 按编译期 feature 选择后端）
+default = ["sqlite"]
+sqlite = ["db-core/sqlite", "db-entities/sqlite"]
+mysql = ["db-core/mysql", "db-entities/mysql"]
+postgres = ["db-core/postgres", "db-entities/postgres"]
+
+[dependencies]
+util.workspace = true
+util-id.workspace = true          # 主键生成（UuidV7 应用层生成纪律）
+config.workspace = true           # SkillSection 构造签名透传面（server-core 装配消费）
+db-core.workspace = true
+db-entities.workspace = true
+adk-skill.workspace = true        # 内核格式校验/解析唯一权威（validate_skill_name/parse_skill_markdown）
+uuid.workspace = true
+sea-orm.workspace = true
+chrono.workspace = true           # created_at/updated_at 应用层 UTC 生成（board 先例）
+tokio.workspace = true            # 异步 fs 物化写穿
+tracing.workspace = true          # reconcile 对账逐条告警（只记 slug，不记全文）
+serde.workspace = true            # SkillSummary 投影序列化（Task 4 切 wire DTO 前的中间形态）
+serde_json.workspace = true       # 冗余 JSON 列 tags/allowed_tools/refs 编解码
+
+# runtime（Task 3）追加：adk-core。骨架期注释留痕照 mcp-admin 先例。
+
+[dev-dependencies]
+config.workspace = true           # 测试夹具 DatabaseSection 构造
+db-migration.workspace = true     # 测试夹具真迁移（skills 表就绪）
+tempfile.workspace = true         # 物化目录临时根
+chrono.workspace = true           # builtin 行直插时间戳
