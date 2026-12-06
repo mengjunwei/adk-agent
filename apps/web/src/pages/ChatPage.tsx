@@ -49,7 +49,7 @@ function ChatInner(props: { sessionId: string }) {
       .finally(() => setResumeBusy(false));
   };
 
-  const onApprovalDecision = (allow: boolean) => {
+  const onApprovalDecision = (allow: boolean, remember: boolean) => {
     if (!state.pendingApproval) return;
     // 审批寻址统一键（终审 F1）：approvalId 填 SSE functionCallId——与桥登记 pending
     // 同键寻址（后端双寻址：call_id 优先，查无回落 request_id）
@@ -57,8 +57,10 @@ function ChatInner(props: { sessionId: string }) {
     setApprovalBusy(true);
     void client
       .httpFetch(`/api/runs/${state.pendingApproval.runId}/approve`, {
-        // 对齐 wire::dto::ApprovalDecision{approvalId, approved}（camelCase）
-        json: { approvalId: callId, approved: allow },
+        // 对齐 wire::dto::ApprovalDecision{approvalId, approved, remember}（camelCase）
+        // remember（登记项 2）："记住该规则"勾选态——后端在 approve 成功后落 standing
+        // 常驻规则（下次同类命令免审批卡）；deny 路径后端忽略
+        json: { approvalId: callId, approved: allow, remember },
       })
       .then(() => {
         // 回填成功（允许/拒绝都一样）→ 立即发起 resume run：框架 RESUME HELD CALLS
