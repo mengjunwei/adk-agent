@@ -334,6 +334,22 @@ pub struct ModelBody {
     pub display_name: Option<String>,
     #[serde(default)]
     pub is_default: Option<bool>,
+    /// 能力四元组（流程测试实测修正：原实现 body 无此字段、create 恒 Set(None)
+    /// ——窗口/预算全零导致 compaction 空转）。落库走 snake 规范形（llm db_source
+    /// binding 读 "context_window" 键），GET 侧 parse_caps 双键容忍
+    #[serde(default)]
+    pub capabilities: Option<wire::dto::ModelCapabilities>,
+}
+
+/// 能力四元组 → 规范 JSON（snake 键：与 llm/src/db_source.rs binding 的读键一致；
+/// 前端面由 parse_caps 转换，存储面单一形态防两读漂移）
+fn caps_to_json(c: wire::dto::ModelCapabilities) -> serde_json::Value {
+    serde_json::json!({
+        "context_window": c.context_window,
+        "thinking": c.thinking,
+        "vision": c.vision,
+        "max_output": c.max_output,
+    })
 }
 
 pub async fn list_models(State(state): State<AppState>, Auth(p): Auth) -> Response {
@@ -361,16 +377,33 @@ pub async fn list_models(State(state): State<AppState>, Auth(p): Auth) -> Respon
     }
 }
 
-/// capabilities 列（无结构 JSON，规范 7）→ wire ModelCapabilities；缺省/形态漂移
-/// 回退零值默认（能力字段仅 UI 展示语义，不阻断列表）。
+/// capabilities 列（snake 规范 JSON，llm binding 读键同形）→ wire ModelCapabilities；
+/// 缺省/形态漂移（含历史 camelCase 行）双键容忍回退零值默认（能力字段 UI 展示
+/// 语义 + 推理窗口语义，不阻断列表）。
 fn parse_caps(v: Option<serde_json::Value>) -> wire::dto::ModelCapabilities {
-    v.and_then(|j| serde_json::from_value(j).ok())
-        .unwrap_or(wire::dto::ModelCapabilities {
+    let read_u64 = |j: &serde_json::Value, snake: &str, camel: &str| -> u64 {
+        j.get(snake)
+            .or_else(|| j.get(camel))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0)
+    };
+    let read_bool = |j: &serde_json::Value, key: &str| -> bool {
+        j.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
+    };
+    match v {
+        Some(j) => wire::dto::ModelCapabilities {
+            context_window: read_u64(&j, "context_window", "contextWindow"),
+            thinking: read_bool(&j, "thinking"),
+            vision: read_bool(&j, "vision"),
+            max_output: read_u64(&j, "max_output", "maxOutput"),
+        },
+        None => wire::dto::ModelCapabilities {
             context_window: 0,
             thinking: false,
             vision: false,
             max_output: 0,
-        })
+        },
+    }
 }
 
 pub async fn create_model(
@@ -417,7 +450,7 @@ pub async fn create_model(
         provider_id: Set(provider_id),
         model_key: Set(body.model_key.clone()),
         display_name: Set(body.display_name.unwrap_or(body.model_key)),
-        capabilities: Set(None),
+        capabilities: Set(body.capabilities.map(caps_to_json)),
         default_chat_model_id: Set(if body.is_default.unwrap_or(false) {
             Some(id)
         } else {
@@ -498,6 +531,10 @@ pub async fn patch_model(
     if let Some(def) = body.is_default {
         // 自引用：= 本行 id 或 NULL（§2.2）
         am.default_chat_model_id = Set(if def { Some(id) } else { None });
+    }
+    if let Some(caps) = body.capabilities {
+        // 能力补丁（流程测试修正配套）：snake 规范形落库（llm binding 读键同形）
+        am.capabilities = Set(Some(caps_to_json(caps)));
     }
     if body.is_default.unwrap_or(false) {
         // 审查 I4：唯一默认——事务内先清同租户其它行的 default_chat_model_id 再更新
