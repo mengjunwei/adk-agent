@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ApprovalCard } from '@/components/ApprovalCard';
@@ -39,5 +39,64 @@ describe('ApprovalCard', () => {
     await userEvent.click(screen.getByRole('checkbox', { name: /记住该规则/ }));
     await userEvent.click(screen.getByRole('button', { name: '拒绝' }));
     expect(onDecision).toHaveBeenCalledWith(false, true);
+  });
+});
+
+describe('ApprovalCard ask_user 模式（goal P2 文本回答通道）', () => {
+  const askApproval = {
+    runId: 'r-1',
+    callId: 'call-ask-1',
+    tool: 'ask_user',
+    preview: '{"question":"周三几点开会？"}',
+  };
+  it('ask 类卡片渲染多行回答输入与提交按钮，不渲染允许/拒绝/记住规则', () => {
+    render(
+      <ApprovalCard approval={askApproval} busy={false} onDecision={vi.fn()} onAnswer={vi.fn()} />,
+    );
+    expect(screen.getByRole('textbox', { name: '回答输入框' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '提交回答' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '允许' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /记住该规则/ })).not.toBeInTheDocument();
+  });
+  it('空白文本提交按钮禁用（后端停靠回填拒收空白串口径的前端对称拦截）', () => {
+    render(
+      <ApprovalCard approval={askApproval} busy={false} onDecision={vi.fn()} onAnswer={vi.fn()} />,
+    );
+    expect(screen.getByRole('button', { name: '提交回答' })).toBeDisabled();
+  });
+  it('提交以 trim 后文本回调 onAnswer，提交在途置灰防重入', async () => {
+    const onAnswer = vi.fn(() => new Promise<void>(() => undefined));
+    render(
+      <ApprovalCard approval={askApproval} busy={false} onDecision={vi.fn()} onAnswer={onAnswer} />,
+    );
+    await userEvent.type(screen.getByRole('textbox', { name: '回答输入框' }), '  下午三点  ');
+    await userEvent.click(screen.getByRole('button', { name: '提交回答' }));
+    expect(onAnswer).toHaveBeenCalledWith('下午三点');
+    expect(screen.getByRole('button', { name: '提交回答' })).toBeDisabled();
+    expect(screen.getByRole('textbox', { name: '回答输入框' })).toBeDisabled();
+  });
+  it('提交失败回退可编辑态并提示（错误不吞——网络类错误与 4101 幂等收卡分流）', async () => {
+    const onAnswer = vi.fn().mockRejectedValue(new Error('网络断开'));
+    render(
+      <ApprovalCard approval={askApproval} busy={false} onDecision={vi.fn()} onAnswer={onAnswer} />,
+    );
+    await userEvent.type(screen.getByRole('textbox', { name: '回答输入框' }), '下午三点');
+    await userEvent.click(screen.getByRole('button', { name: '提交回答' }));
+    await waitFor(() => expect(screen.getByText('提交失败，请重试')).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: '提交回答' })).toBeEnabled();
+    expect(screen.getByRole('textbox', { name: '回答输入框' })).toBeEnabled();
+  });
+  it('非 ask 类（shell）不渲染回答输入（模式分流回归锚点）', () => {
+    render(
+      <ApprovalCard
+        approval={{ runId: 'r-1', callId: 'call-1', tool: 'shell', preview: '危险命令' }}
+        busy={false}
+        onDecision={vi.fn()}
+        onAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('textbox', { name: '回答输入框' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '允许' })).toBeInTheDocument();
   });
 });

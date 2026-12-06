@@ -1,6 +1,6 @@
 // REST 统一信封 {code, message, data} 的解包器与 401 refresh 轮换重试。
 import { consumeSseStream, SseHttpError, type SseMessage } from '@/api/sse';
-import type { Envelope, ErrorEnvelope, SseEvent, TokenPair } from '@/api/types';
+import type { AskAnswerRequest, Envelope, ErrorEnvelope, SseEvent, TokenPair } from '@/api/types';
 import { tokenStore } from '@/auth/tokenStore';
 
 /** SSE 流式请求选项：onEvent 收到的是 wire 判别联合 SseEvent（event 行映射 type）。 */
@@ -173,6 +173,17 @@ export class ApiClient {
       if (err instanceof SseHttpError) throw new ApiError(err.envelope, err.status);
       throw err;
     }
+  }
+
+  /**
+   * ask_user 文本回答回填（goal P2）：POST /api/ask-answer——运行中文本通道优先
+   * （answer_tx oneshot）+ 停靠轮回填兜底；approvalId 双寻址（SSE functionCallId
+   * 优先，UUID request_id 回落）。run 已结束/条目已清场等场景后端落 200+4101
+   * 幂等回执，经 httpFetch 按 code!=0 归一 ApiError 抛出（调用方按幂等语义处理）。
+   */
+  async askAnswer(approvalId: string, answer: string): Promise<void> {
+    const body: AskAnswerRequest = { approvalId, answer };
+    await this.httpFetch('/api/ask-answer', { json: body });
   }
 
   private decodeSse(msg: SseMessage): SseEvent | null {

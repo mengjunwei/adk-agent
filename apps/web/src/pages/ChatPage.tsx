@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
+import { ApiError } from '@/api/client';
 import { useGoalSnapshot, useSession, useRunStream, useSubagentSnapshots } from '@/api/hooks';
 import {
   CAPABILITY_GOAL,
@@ -90,6 +91,27 @@ function ChatInner(props: { sessionId: string }) {
       });
   };
 
+  // ask_user 文本回答通道（goal P2）：askAnswer 以 callId 寻址（双寻址 call_id
+  // 优先）POST /api/ask-answer。成功即收卡（approval_done）；4101 幂等回执（run
+  // 已结束/条目已清场）同口径收卡防重复提交——对齐 approve 流；其余错误原样抛回
+  // ApprovalCard 回退可编辑态提示。run 恢复由服务端经 steering/回放经 SSE 自然
+  // 推进——前端只发不插（无本地 resume run 注入）。
+  const onAskAnswer = (answer: string): Promise<void> => {
+    if (!state.pendingApproval) return Promise.resolve();
+    return client.askAnswer(state.pendingApproval.callId, answer).then(
+      () => {
+        dispatch({ type: 'approval_done' });
+      },
+      (err: unknown) => {
+        if (err instanceof ApiError && err.envelope.code === 4101) {
+          dispatch({ type: 'approval_done' });
+          return;
+        }
+        throw err;
+      },
+    );
+  };
+
   return (
     <div className="flex h-screen flex-col bg-canvas">
       <header className="flex items-center justify-between border-b border-slate-200 bg-surface px-4 py-2">
@@ -131,6 +153,7 @@ function ChatInner(props: { sessionId: string }) {
           approval={state.pendingApproval}
           busy={approvalBusy}
           onDecision={onApprovalDecision}
+          onAnswer={onAskAnswer}
         />
       ) : null}
       <Composer

@@ -283,3 +283,32 @@ describe('ApiClient.sseFetch', () => {
     }
   });
 });
+
+describe('ApiClient.askAnswer（goal P2 ask_user 文本回答通道）', () => {
+  it('POST /api/ask-answer：请求体对齐 wire::dto::AskAnswerRequest{approvalId, answer}', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(envelope(0, {}));
+    const client = new ApiClient({ baseURL: 'http://api.test', fetchImpl });
+    await client.askAnswer('call-x1', '周三下午 3 点');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('http://api.test/api/ask-answer');
+    expect(init.method).toBe('POST');
+    expect(init.body).toBe(JSON.stringify({ approvalId: 'call-x1', answer: '周三下午 3 点' }));
+    const headers = init.headers as Record<string, string>;
+    expect(headers['Content-Type']).toBe('application/json');
+    expect(headers['Authorization']).toBe('Bearer access-1');
+  });
+
+  it('200+4101 幂等回执（code!=0）经 httpFetch 归一 ApiError 抛出', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response('{"code":4101,"message":"run 已结束，回答已幂等丢弃"}', { status: 200 }),
+    );
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    const err = await client.askAnswer('call-x1', '答').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    if (err instanceof ApiError) {
+      expect(err.envelope.code).toBe(4101);
+      expect(err.status).toBe(200);
+    }
+  });
+});
