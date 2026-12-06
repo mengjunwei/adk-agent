@@ -43,6 +43,10 @@ pub struct Inner {
     /// wire::CAPABILITY_GOAL 能力位（降级不上报——health 是能力探针，上报未装配
     /// 能力会误导前端），协议 v2 登记）
     pub goal: Option<crate::routes::goals::GoalRuntime>,
+    /// 子代理域运行时挂点（subagent P3 Task 5：server-core 装配直填；None =
+    /// SubagentSection.enabled=false 或装配降级——端点兜底 404，goal 同款裁决。
+    /// enabled **且装配成功**才上报 wire::CAPABILITY_SUBAGENT 能力位，协议 v4）。
+    pub subagents: Option<crate::routes::subagents::SubagentRuntime>,
     /// health 上报能力名清单（server-core 装配填；goal 无人值守经 wire::CAPABILITY_GOAL
     /// 常量追加，enabled 且装配成功（goal 挂点在）才上报——协议 v2 登记，装配接线
     /// 在 server-core assemble_http_state）
@@ -114,6 +118,19 @@ impl AppState {
         );
         if let Some(i) = exclusive {
             i.goal = Some(goal);
+        }
+    }
+
+    /// 置子代理域运行时挂点：仅装配期（Arc 独占）可写，与 set_goal 同款窗口
+    /// （server-core 装配段直填；测试夹具经同款入口注入 SubagentRuntime）。
+    pub fn set_subagents(&mut self, subagents: crate::routes::subagents::SubagentRuntime) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "set_subagents 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(i) = exclusive {
+            i.subagents = Some(subagents);
         }
     }
 }

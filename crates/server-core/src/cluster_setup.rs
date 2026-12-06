@@ -191,10 +191,23 @@ pub async fn serve_cluster(
         leases,
     )
     .await?;
+    // 子代理装配段（Task 5；与 serve_solo 同构调用 assemble_subagent_for_serve
+    // 防漂移）——先于 goal 装配（runs 共享连接 + hook/sink 经 wiring 注入）与
+    // http state 构造（Inner.subagents 挂点 + capabilities 能力位直填）；run store
+    // 经 cluster 分支走共享库 URL（PG）
+    let subagent_assembly =
+        crate::assemble_subagent_for_serve(&cfg, &db, &ds, shutdown.clone()).await?;
     // goal 无人值守装配段（Task 9；与 serve_solo 同构调用 assemble_goal_for_serve
     // 防漂移）——run store 经 cluster 分支走共享库 URL（PG，goal/postgres 已由
     // feature 链开启）
-    let goal_assembly = crate::assemble_goal_for_serve(&cfg, &db, &ds, shutdown.clone()).await?;
+    let goal_assembly = crate::assemble_goal_for_serve(
+        &cfg,
+        &db,
+        &ds,
+        subagent_assembly.as_ref(),
+        shutdown.clone(),
+    )
+    .await?;
     // 9) http 装配：build_router_with_cluster（公共域 state + 路由判定中间件置于
     //    audit_mw 内层，硬要求⑤）+ raft 内部端点 + 集群管理端点
     let state = crate::assemble_http_state(
@@ -203,6 +216,7 @@ pub async fn serve_cluster(
         Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
         &ds,
         goal_assembly.as_ref().map(|a| a.runtime.clone()),
+        subagent_assembly.as_ref().map(|a| a.runtime()),
     );
     let mut app = http_api::build_router_with_cluster(state.clone(), cluster_router);
     app = app
@@ -261,6 +275,16 @@ pub async fn serve_cluster(
         // 已随 shutdown 自退——放弃执行中 run 不 finish）
         if let Some(assembly) = goal_assembly {
             crate::join_goal_workers(assembly.workers).await;
+        }
+        // 孤儿 sweeper 收割（Task 5 关停协作）：与 serve_solo 同款限时 join
+        //（select shutdown 随取消自退——清理是幂等周期任务，中断无副作用）
+        if let Some(assembly) = subagent_assembly {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), assembly.sweeper)
+                .await
+                .is_err()
+            {
+                tracing::warn!("subagent 孤儿 sweeper join 超时（进程退出兜底）");
+            }
         }
     });
     if let Ok(mut m) = crate::tasks().lock() {

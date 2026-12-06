@@ -12,6 +12,7 @@ pub mod run;
 pub mod schedules;
 pub mod sessions;
 pub mod static_files;
+pub mod subagents;
 pub mod uploads;
 
 pub use run::RunRegistry;

@@ -147,6 +147,9 @@ async fn minimal_inner() -> (Inner, Uuid) {
         oidc: None,
         // goal 运行时挂点（Task 9）：夹具恒 None（goals_route_test 经 set_goal 注入）
         goal: None,
+        // 子代理域运行时挂点（Task 5）：夹具恒 None（subagents_route_test 经
+        // set_subagents 注入）
+        subagents: None,
         test_storage: Some(mk_storage()),
         capabilities: vec!["agent".into(), "auth".into()],
         static_dir: None,
@@ -235,8 +238,8 @@ pub fn mock_agent_echo(
         board: None,
         // 无人值守 run store（Task 5）：http-api 测试为 attended 路径，恒 None
         durable_runs: None,
-        // 子代理 host（P3）：http-api 测试为 attended 路径，恒 None
-        subagent: None,
+        // 子代理宿主装配槽（P3 Task 5）：http-api 测试为 attended 路径，槽恒空
+        subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
     }))
 }
 

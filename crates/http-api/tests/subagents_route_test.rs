@@ -1,0 +1,311 @@
+//! 子代理 REST 回读路由测试（subagent P3 Task 5）：GET
+//! `/api/sessions/{id}/subagents` 快照数组（launches+runs 派生，`subagent_snapshot`
+//! 映射契约）/ 空会话空数组（会话存在即空列表非 404）/ 跨租户 404 防探测 /
+//! 无 token 401（既有鉴权面回归）。
+//! 断言形态纪律：panic! 宏 / unwrap_or_default，禁 unwrap/expect。
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use adk_core::{
+    DurableRunStore, NewRun, OnConflict, SubagentLaunch, SubagentParent, SubagentRecord,
+};
+use adk_session::SqliteRunStore;
+use config::SubagentSection;
+use http_api::routes::subagents::SubagentRuntime;
+use subagent::{PlatformSubagentHost, SessionSteerer, SteerAttempt, SubagentEventSink};
+
+// ---------------------------------------------------------------------------
+// 夹具辅助（goals_route_test 同款形态）
+// ---------------------------------------------------------------------------
+
+/// 读响应体 JSON（无效体回退 Value::Null，由调用方断言失败呈现）。
+async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+    let body = axum::body::to_bytes(resp.into_body(), 256 * 1024)
+        .await
+        .unwrap_or_default();
+    serde_json::from_slice(&body).unwrap_or_default()
+}
+
+/// 以夹具同 secret（minimal_state 用 [3u8; 32]）签 access token。
+fn signed_access_token(user_id: Uuid) -> String {
+    let issuer = util_crypto::jwt::JwtIssuer::new(&[3u8; 32]);
+    let now = chrono::Utc::now().timestamp();
+    let claims = util_crypto::jwt::Claims {
+        sub: user_id.to_string(),
+        exp: now + 600,
+        iat: now - 60,
+        jti: Uuid::now_v7().to_string(),
+        token_type: "access".into(),
+    };
+    issuer
+        .issue(&claims)
+        .unwrap_or_else(|e| panic!("签发测试 token 失败: {e}"))
+}
+
+/// 造会话行（sessions FK：tenant/owner 父行由夹具提供）。
+async fn insert_session(conn: &sea_orm::DatabaseConnection, tenant: Uuid, owner: Uuid) -> Uuid {
+    let id = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    let row = db_entities::sessions::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(tenant),
+        owner_user_id: Set(owner),
+        title: Set(Some("subagent 路由测试会话".into())),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(now),
+        created_at: Set(now),
+        updated_at: Set(now),
+        archived_at: Set(None),
+    };
+    row.insert(conn)
+        .await
+        .unwrap_or_else(|e| panic!("造会话行失败: {e}"));
+    id
+}
+
+/// steering 假实现：恒 NoActiveRun（路由测试不消费树内通信）。
+struct RouteNoSteerer;
+
+#[async_trait::async_trait]
+impl SessionSteerer for RouteNoSteerer {
+    async fn steer_if_active(
+        &self,
+        _app_name: &str,
+        _user_id: &str,
+        _session_id: &str,
+        _message: &str,
+    ) -> SteerAttempt {
+        SteerAttempt::NoActiveRun
+    }
+}
+
+/// 事件 sink 假实现（REST 回读不消费 SSE 推送）。
+struct RouteNoopSink;
+
+impl SubagentEventSink for RouteNoopSink {
+    fn on_started(&self, _record: &SubagentRecord) {}
+    fn on_waiting(&self, _record: &SubagentRecord) {}
+    fn on_finished(&self, _record: &SubagentRecord) {}
+}
+
+/// 独立文件 SqliteRunStore（双池裁决：与业务库物理隔离）。
+async fn sqlite_runs() -> Arc<dyn DurableRunStore> {
+    let file = std::env::temp_dir().join(format!("sa-route-{}.db", Uuid::now_v7().simple()));
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        file.to_string_lossy().replace('\\', "/")
+    );
+    let store = SqliteRunStore::new(&url)
+        .await
+        .unwrap_or_else(|e| panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message));
+    store
+        .migrate()
+        .await
+        .unwrap_or_else(|e| panic!("adk_runs 迁移失败：{} {}", e.code, e.message));
+    Arc::new(store)
+}
+
+/// 带 subagent 运行时的 state（GET 前装配）：真 PlatformSubagentHost + 真
+/// LaunchStore（REST 回读走派生全链，不造假 host）。同一 runs 实例随句柄携出
+/// （seed 与 host.list 派生同源，双实例互不可见）。
+async fn state_with_subagents() -> (
+    http_api::state::AppState,
+    Uuid,
+    Uuid,
+    SubagentRuntime,
+    Arc<dyn DurableRunStore>,
+) {
+    let (mut state, tenant) = http_api::test_support::minimal_state().await;
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(state.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    let owner = tester.id;
+    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+        .unwrap_or_else(|e| panic!("测试存储构造失败: {e}"));
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        state.db.clone(),
+        transcript::TranscriptStore::new(state.db.clone(), storage),
+    ));
+    let runs = sqlite_runs().await;
+    let launches = Arc::new(subagent::LaunchStore::new(state.db.clone()));
+    let host = Arc::new(PlatformSubagentHost::new(
+        runs.clone(),
+        sessions,
+        launches.clone(),
+        SubagentSection::default(),
+        Arc::new(RouteNoSteerer),
+        Arc::new(RouteNoopSink),
+    ));
+    let rt = SubagentRuntime {
+        host,
+        launches: launches.clone(),
+    };
+    state.set_subagents(rt.clone());
+    (state, tenant, owner, rt, runs)
+}
+
+async fn list_subagents(
+    state: &http_api::state::AppState,
+    user: Uuid,
+    session: Uuid,
+) -> axum::response::Response {
+    let app = http_api::build_router(state.clone());
+    let req = Request::get(format!("/api/sessions/{session}/subagents"))
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(user)),
+        )
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    app.oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// 用例 1：本会话子代理列表（200 数组字段齐）+ 跨租户 404 防探测
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn list_session_subagents_scoped_by_access() {
+    let (state, tenant, owner, rt, runs) = state_with_subagents().await;
+    let session = insert_session(state.db.conn(), tenant, owner).await;
+    // launch 登记 + 首轮 run 入队（同一 runs 实例——host.list 派生可见）
+    let l = SubagentLaunch::new(
+        "sa-route-1",
+        "tri",
+        "root",
+        SubagentParent::new(
+            tenant.to_string(),
+            owner.to_string(),
+            session.to_string(),
+            "root",
+        ),
+        "路由面调研任务",
+    );
+    let row =
+        subagent::launch_to_row(&l, tenant).unwrap_or_else(|e| panic!("launch_to_row 失败：{e}"));
+    rt.launches
+        .insert(&row)
+        .await
+        .unwrap_or_else(|e| panic!("launch 入库失败：{e}"));
+    let launch_value = serde_json::to_value(&l).unwrap_or_default();
+    runs.enqueue(
+        NewRun::new(
+            "tasks",
+            tenant.to_string(),
+            owner.to_string(),
+            "root",
+            serde_json::json!({ "text": "路由面调研任务", "subagent": launch_value }),
+        )
+        .with_session_id(l.session_id().to_string())
+        .with_concurrency_key(l.concurrency_key(), OnConflict::Enqueue),
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| panic!("首轮入队失败"));
+
+    let resp = list_subagents(&state, owner, session).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "信封 200：{json}");
+    let arr = json["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data 应为数组：{json}"));
+    assert_eq!(arr.len(), 1, "本会话应恰 1 子代理：{json}");
+    let item = &arr[0];
+    assert_eq!(item["id"], "sa-route-1", "id 回读：{json}");
+    assert_eq!(item["status"], "queued", "首轮派生态：{json}");
+    assert_eq!(item["task"], "路由面调研任务", "task 回读：{json}");
+    assert_eq!(item["sessionId"], l.session_id(), "子会话形态：{json}");
+
+    // 跨租户：非属主的外租户用户 token 访问本会话 → 404（防探测口径）。
+    // 夹具用户 tester 为 admin（minimal_state）——ensure_access 的 admin 短路会放行，
+    // 故降级为普通用户后再断言跨会话不可见。
+    state.downgrade_to_normal_user().await;
+    let resp = list_subagents(&state, owner, session).await;
+    assert_eq!(resp.status(), StatusCode::OK, "降级属主仍可见本会话");
+    // 外租户用户行（FK 父行在位——token sub 指向它，tenant 不同即 ensure_access 不命中）
+    let foreign_tenant = Uuid::now_v7();
+    let foreign_user = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    db_entities::tenants::ActiveModel {
+        id: Set(foreign_tenant),
+        name: Set("sa-route-foreign".into()),
+        brand_ref: Set(None),
+        created_at: Set(now),
+    }
+    .insert(state.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造外租户失败: {e}"));
+    db_entities::users::ActiveModel {
+        id: Set(foreign_user),
+        tenant_id: Set(foreign_tenant),
+        username: Set(Some("sa-route-foreign-user".into())),
+        deleted_username: Set(None),
+        password_hash: Set("test-only".into()),
+        display_name: Set("外租户用户".into()),
+        is_admin: Set(false),
+        created_at: Set(now),
+        deleted_at: Set(None),
+    }
+    .insert(state.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造外租户用户失败: {e}"));
+    let resp = list_subagents(&state, foreign_user, session).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "跨租户会话不可见（404 防探测）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 2：无子代理 → 200 空数组（会话存在即空列表，非 404）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn empty_session_returns_empty_array() {
+    let (state, tenant, owner, _rt, _runs) = state_with_subagents().await;
+    let session = insert_session(state.db.conn(), tenant, owner).await;
+    let resp = list_subagents(&state, owner, session).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "信封 200：{json}");
+    let arr = json["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data 应为数组：{json}"));
+    assert!(arr.is_empty(), "无子代理应回空数组：{json}");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 3：无 token → 401（既有鉴权面回归）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn route_requires_auth() {
+    let (state, tenant, owner, _rt, _runs) = state_with_subagents().await;
+    let session = insert_session(state.db.conn(), tenant, owner).await;
+    let app = http_api::build_router(state.clone());
+    let req = Request::get(format!("/api/sessions/{session}/subagents"))
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "无 token 必须 401");
+}

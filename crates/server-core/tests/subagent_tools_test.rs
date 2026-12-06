@@ -132,11 +132,13 @@ fn record_from_runs() -> (SubagentLaunch, SubagentRecord) {
 }
 
 /// SubagentSnapshot 映射契约：字段一一对应 + result 1024B clip + 时间 RFC3339 +
-/// notifyParent/parentSessionId 取自 launch（SubagentRecord 无此二源）。
+/// notifyParent/parentSessionId 取自 launch（SubagentRecord 无此二源）。映射函数
+/// 单一源落 http-api routes::subagents（Task 5 移入——REST 回读与 BusSubagentSink
+/// 同源消费），server-core 经依赖方向合法引用。
 #[test]
 fn subagent_snapshot_maps_record_and_launch() {
     let (launch, record) = record_from_runs();
-    let snap = server_core::subagent_snapshot(&record, &launch);
+    let snap = http_api::routes::subagents::subagent_snapshot(&record, &launch);
     assert_eq!(snap.id, "sub-1");
     assert_eq!(snap.name, "researcher");
     assert_eq!(snap.agent, "goal", "agent 字段取 target 记录值");

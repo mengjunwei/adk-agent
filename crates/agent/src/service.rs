@@ -410,11 +410,11 @@ impl AgentService {
                 .push(adk_core::RuntimeToolset::new(Arc::new(reg)));
         }
 
-        // 子代理四工具注入（subagent P3 Task 4）：deps.subagent=Some 时经框架
+        // 子代理四工具注入（subagent P3 Task 4）：装配槽已注入宿主时经框架
         // SubagentTools 注入 runtime_toolsets（governed path 自动——确认门可对
         // start_subagent 要求审批，审计/预算 carve/from_tool_context 全自动；
         // 无身份手工注入——四工具经 from_tool_context 自动取 scope/tracker/幂等键）
-        push_subagent_toolsets(&mut run_config, self.deps().subagent.clone());
+        push_subagent_toolsets(&mut run_config, self.deps().subagent.get());
 
         // user turn 组装（消息文本 + 附件归一化）
         let user_content = self.user_content(input).await?;

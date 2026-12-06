@@ -114,15 +114,22 @@ async fn serve_solo(
         leases,
     )
     .await?;
+    // 子代理装配段（Task 5；两分支同构调用 assemble_subagent_for_serve 防漂移）
+    // ——先于 goal 装配（runs 共享连接 + hook/sink 经 wiring 注入）与 http state
+    // 构造（Inner.subagents 挂点 + capabilities 能力位直填）
+    let subagent_assembly = assemble_subagent_for_serve(&cfg, &db, &ds, shutdown.clone()).await?;
     // goal 无人值守装配段（Task 9；两分支同构调用 assemble_goal_for_serve 防漂移）
     // ——在 http state 构造前产出 Inner.goal 挂点与 capabilities 能力位
-    let goal_assembly = assemble_goal_for_serve(&cfg, &db, &ds, shutdown.clone()).await?;
+    let goal_assembly =
+        assemble_goal_for_serve(&cfg, &db, &ds, subagent_assembly.as_ref(), shutdown.clone())
+            .await?;
     let state = assemble_http_state(
         &cfg,
         Arc::clone(&db),
         cache,
         &ds,
         goal_assembly.as_ref().map(|a| a.runtime.clone()),
+        subagent_assembly.as_ref().map(|a| a.runtime()),
     );
 
     let app = http_api::build_router(state.clone());
@@ -187,6 +194,15 @@ async fn serve_solo(
         if let Some(assembly) = goal_assembly {
             join_goal_workers(assembly.workers).await;
         }
+        // 孤儿 sweeper 收割（Task 5 关停协作）：select shutdown 随取消自退，限时
+        // join 防悬挂（超时弃置随进程终止——清理是幂等周期任务，中断无副作用）
+        if let Some(assembly) = subagent_assembly
+            && tokio::time::timeout(std::time::Duration::from_secs(5), assembly.sweeper)
+                .await
+                .is_err()
+        {
+            tracing::warn!("subagent 孤儿 sweeper join 超时（进程退出兜底）");
+        }
     });
     if let Ok(mut m) = tasks().lock() {
         m.insert(addr, task);
@@ -227,6 +243,10 @@ pub(crate) struct DomainServices {
     pub resolver: Arc<llm::ModelResolver>,
     /// 动态窗口槽（goal 生产 runner 工厂 resolve 后写入，best-practices §3.6）
     pub window_slot: agent::SharedWindowSlot,
+    /// 子代理宿主装配槽（Task 5）：build_domain_services 构造空槽注入 AgentDeps
+    /// （attended 链 run 装配段读槽），assemble_subagent_for_serve 在 run store
+    /// 连接后一次性 set——kill switch（enabled=false）槽恒空 = 全链零注入。
+    pub subagent_slot: Arc<agent::SubagentSlot>,
     /// 审计写入实现（登记项 1 装配面，audit feature）：域装配段构造一次，三个消费方
     /// 共享同一实例（http 中间件 audit / audit_query 检索 / shell standing 放行审计
     /// ——单实例多消费，审查 M-2 口径）。具体类型（非 dyn）持有以支持双 trait coerce
@@ -289,6 +309,10 @@ pub(crate) async fn build_domain_services(
     let model_source: Arc<dyn llm::ModelSource> =
         Arc::new(llm::DbModelSource::new(db.as_ref().clone(), key.clone()));
     let resolver = Arc::new(llm::ModelResolver::new(model_source));
+    // 子代理宿主装配槽（Task 5）：空槽即构造（AgentDeps 注入——attended 链 run
+    // 装配段读槽）；真宿主由 assemble_subagent_for_serve 在 run store 连接后 set
+    //（host 依赖 runs，构造晚于 AgentService——一次性注入通道）
+    let subagent_slot = Arc::new(agent::SubagentSlot::empty());
     // 工具聚合（ledger ⑨）：builtin 注册表（shell 执行经沙箱桥）+ mcp toolsets，
     // 外层包审批过滤视图（只有 shell 类工具走三层裁决，ledger ①）
     // 动态窗口槽（best-practices §3.6）：assemble 写、get_context_remaining 读
@@ -380,9 +404,9 @@ pub(crate) async fn build_domain_services(
             .board
             .enabled
             .then(|| Arc::new(board::BoardStore::new(db.as_ref().clone()))),
-        // 子代理宿主（subagent P3 Task 4）：kill switch 占位 None——真 host 是
-        // Task 5 PlatformSubagentHost 装配（launches 表 + T2 落地后传真值）
-        subagent: None,
+        // 子代理宿主装配槽（subagent P3 Task 5）：装配槽注入——run 装配段读槽；
+        // kill switch（enabled=false）槽恒空 = 两链零注入
+        subagent: subagent_slot.clone(),
         // 无人值守 run store（goal P1 Task 5）：装配挂点就位，Task 9 接线
         // run_store_factory 传真值（solo 独立文件 adk-runs.db / cluster 共享库 URL）
         durable_runs: None,
@@ -445,6 +469,8 @@ pub(crate) async fn build_domain_services(
         tools: tools_set,
         resolver,
         window_slot,
+        // 子代理宿主装配槽（Task 5）：assemble_subagent_for_serve 一次性 set
+        subagent_slot,
         #[cfg(feature = "mcp")]
         mcp_svc,
         #[cfg(feature = "attachments")]
@@ -485,6 +511,7 @@ pub(crate) fn assemble_http_state(
     cache: Arc<dyn kv_core::Cache<String, String>>,
     ds: &DomainServices,
     goal: Option<http_api::routes::goals::GoalRuntime>,
+    subagents: Option<http_api::routes::subagents::SubagentRuntime>,
 ) -> http_api::AppState {
     // 审计装配直填（ledger ⑤）：实现于域装配段构造（登记项 1 上提——shell standing
     // 放行审计共享同一实例），此处取句柄双填——inventory 注册链是死路（trait 归属
@@ -517,16 +544,23 @@ pub(crate) fn assemble_http_state(
         oidc: None,
         // 测试支撑存储恒 None（生产装配；夹具形态见 http-api test_support，Task 13）
         test_storage: None,
-        // capabilities 先于 goal move 求值（goal 挂点在 → 能力位追加 wire::CAPABILITY_GOAL）
+        // capabilities 先于 goal/subagents move 求值（挂点在 → 能力位追加；
+        // subagent 能力位 goal 同款裁决：enabled **且装配成功**才上报——
+        // kill switch/降级零上报，health 是能力探针）
         capabilities: {
             let mut caps = ds.capabilities.clone();
             if goal.is_some() {
                 caps.push(wire::CAPABILITY_GOAL.to_string());
             }
+            if subagents.is_some() {
+                caps.push(wire::CAPABILITY_SUBAGENT.to_string());
+            }
             caps
         },
         // goal 无人值守运行时（Task 9 装配直填；None = enabled=false 或降级）
         goal,
+        // 子代理域运行时（Task 5 装配直填；None = enabled=false 或降级）
+        subagents,
         static_dir: ds.static_dir.clone(),
         embedded: cfg.server.listen.starts_with("127.0.0.1"),
         allowed_origins: resolve_allowed_origins(),
@@ -631,36 +665,403 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
     }
 }
 
-/// `SubagentRecord`+launch → wire 快照映射（subagent P3 Task 4；Task 5
-/// BusSubagentSink 消费）。notify_parent/parent_session_id 取自 launch
-/// （SubagentRecord 无此二源——计划签名按数据可达性微调并登记）；
-/// result/error 经 board envelope clip 1024B——SSE 不透原文；时间 RFC3339。
-pub fn subagent_snapshot(
-    record: &adk_core::SubagentRecord,
-    launch: &adk_core::SubagentLaunch,
-) -> wire::SubagentSnapshot {
-    wire::SubagentSnapshot {
-        id: record.id.clone(),
-        name: record.name.clone(),
-        agent: record.target.clone(),
-        status: record.status.as_str().to_string(),
-        session_id: record.session_id.clone(),
-        parent_session_id: launch.parent.session_id.clone(),
-        depth: record.depth,
-        runs: record.runs,
-        task: record.task.clone(),
-        result_preview: record
-            .result
-            .as_ref()
-            .map(|r| board::envelope::clip_preview(r)),
-        error_preview: record
-            .error
-            .as_ref()
-            .map(|e| board::envelope::clip_preview(e)),
-        notify_parent: launch.notify_parent,
-        created_at: record.created_at.to_rfc3339(),
-        updated_at: record.updated_at.to_rfc3339(),
+/// 子代理事件变体（BusSubagentSink 三回调共用发布路径的判别面）。
+enum SubagentVariant {
+    Started,
+    Waiting,
+    Finished,
+}
+
+/// bus 实现的 [`subagent::SubagentEventSink`]（Task 5 装配段唯一 sink 实现）：
+/// 三回调 → 快照映射（1024B clip）→ `publish_session_event`（**父会话**频道——
+/// record.parent.session_id）fire-and-forget，**不落 session_events**——launches+
+/// adk_runs 事实源，前端重进经 GET 回读（BusGoalSink 同款裁决；SSE 只走协议 v4
+/// 三变体）。trait 同步契约 × launches 查询异步：spawn 内补 launch 行
+/// （notify_parent/parent_session_id 快照源——SubagentRecord 无此二源）再发布
+/// （失败仅 warn——旁路推送不中断编排）。
+struct BusSubagentSink {
+    bus: bus::EventBus,
+    launches: Arc<subagent::LaunchStore>,
+}
+
+impl BusSubagentSink {
+    /// 统一发布路径：spawn → launch 行补源 → 快照映射 → 变体构造 → 父会话频道。
+    fn push(&self, record: &adk_core::SubagentRecord, variant: SubagentVariant) {
+        let bus = self.bus.clone();
+        let launches = self.launches.clone();
+        let record = record.clone();
+        tokio::spawn(async move {
+            let Ok(session) = uuid::Uuid::parse_str(&record.parent.session_id) else {
+                tracing::warn!(
+                    subagent = %record.id,
+                    parent = %record.parent.session_id,
+                    "子代理事件父会话 id 非业务 UUID，推送跳过"
+                );
+                return;
+            };
+            let Some(row) = launches.get(&record.id).await.ok().flatten() else {
+                tracing::warn!(subagent = %record.id, "launch 登记行缺失，子代理事件推送跳过");
+                return;
+            };
+            let Ok(launch) = subagent::row_to_launch(&row) else {
+                tracing::warn!(subagent = %record.id, "launch 行重建失败，子代理事件推送跳过");
+                return;
+            };
+            let snapshot = http_api::routes::subagents::subagent_snapshot(&record, &launch);
+            let event = match variant {
+                SubagentVariant::Started => wire::SseEvent::SubagentStarted { subagent: snapshot },
+                SubagentVariant::Waiting => {
+                    wire::SseEvent::SubagentWaitingApproval { subagent: snapshot }
+                }
+                SubagentVariant::Finished => {
+                    wire::SseEvent::SubagentFinished { subagent: snapshot }
+                }
+            };
+            if let Err(error) = bus.publish_session_event(session, event).await {
+                tracing::warn!(
+                    error = %error,
+                    subagent = %record.id,
+                    "子代理事件发布失败（旁路推送不中断编排）"
+                );
+            }
+        });
     }
+}
+
+impl subagent::SubagentEventSink for BusSubagentSink {
+    fn on_started(&self, record: &adk_core::SubagentRecord) {
+        self.push(record, SubagentVariant::Started);
+    }
+
+    fn on_waiting(&self, record: &adk_core::SubagentRecord) {
+        self.push(record, SubagentVariant::Waiting);
+    }
+
+    fn on_finished(&self, record: &adk_core::SubagentRecord) {
+        self.push(record, SubagentVariant::Finished);
+    }
+}
+
+/// steering 聚合实现（Task 5，[`subagent::SessionSteerer`] 的装配面）：臂 1 无人
+/// 值守活跃桥（[`subagent::SteerRegistry`]——goal worker RAII 注册的 Runner 直注）
+/// → 臂 2 attended 活跃轮（`AgentService::steer`；`RunNotActive`（4101）视为
+/// NoActiveRun）→ 均 miss 返回 NoActiveRun（host/notice 侧统一 Queued 兜底，
+/// deviations ⑦）。两臂作用域互斥（无人值守轮不占 attended runtime、反之亦然），
+/// 臂序仅影响可观测路径。身份三元组透传（launch.parent——app=租户 UUID 串）。
+pub struct CompositeSteerer {
+    registry: Arc<subagent::SteerRegistry>,
+    agent: Arc<agent::AgentService>,
+}
+
+impl CompositeSteerer {
+    /// 装配构造（registry 与 goal worker 活跃钩子共用同一实例——写读同桥）。
+    pub fn new(registry: Arc<subagent::SteerRegistry>, agent: Arc<agent::AgentService>) -> Self {
+        Self { registry, agent }
+    }
+}
+
+#[async_trait::async_trait]
+impl subagent::SessionSteerer for CompositeSteerer {
+    async fn steer_if_active(
+        &self,
+        app_name: &str,
+        user_id: &str,
+        session_id: &str,
+        message: &str,
+    ) -> subagent::SteerAttempt {
+        // 臂 1：无人值守活跃桥（Delivered/Rejected 透传——仅 NoActiveRun 落臂 2）
+        let bridged = self
+            .registry
+            .steer(app_name, user_id, session_id, message)
+            .await;
+        if !matches!(bridged, subagent::SteerAttempt::NoActiveRun) {
+            return bridged;
+        }
+        // 臂 2：attended 活跃轮（AgentService::steer——身份须为业务库 UUID 三元组，
+        // 非法串按 Rejected 留痕；RunNotActive 即无活跃 attended 轮）
+        let (Ok(tenant), Ok(owner), Ok(session)) = (
+            uuid::Uuid::parse_str(app_name),
+            uuid::Uuid::parse_str(user_id),
+            uuid::Uuid::parse_str(session_id),
+        ) else {
+            return subagent::SteerAttempt::Rejected(format!(
+                "steer 身份非业务 UUID 三元组：{app_name}/{user_id}/{session_id}"
+            ));
+        };
+        match self
+            .agent
+            .steer(tenant, owner, session, message.to_string())
+            .await
+        {
+            Ok(steer_id) => subagent::SteerAttempt::Delivered { steer_id },
+            Err(util::AppError::RunNotActive(_)) => subagent::SteerAttempt::NoActiveRun,
+            Err(error) => subagent::SteerAttempt::Rejected(error.to_string()),
+        }
+    }
+}
+
+/// goal worker 活跃钩子组合（Task 5 装配产物）：`on_run_active` 先注册
+/// [`subagent::SteerRegistry`]（Steered 桥——全部 run 注册，子轮/notice 轮/无人
+/// 值守 goal 轮同桥），再委派标注钩子（notice run 的 agent_path 一次性窗口——
+/// [`subagent::SubagentActivityHook`] 内部自判 source）；`on_run_inactive` 注销 +
+/// clear 对称收尾（RAII Drop 全路径零遗漏）。
+pub struct CompositeActivityHook {
+    registry: Arc<subagent::SteerRegistry>,
+    inner: Arc<subagent::SubagentActivityHook>,
+}
+
+impl CompositeActivityHook {
+    /// 装配构造（registry 与 CompositeSteerer 共用同一实例——写读同桥）。
+    pub fn new(
+        registry: Arc<subagent::SteerRegistry>,
+        inner: Arc<subagent::SubagentActivityHook>,
+    ) -> Self {
+        Self { registry, inner }
+    }
+}
+
+impl goal::RunActivityHook for CompositeActivityHook {
+    fn on_run_active(
+        &self,
+        session_id: &str,
+        source: Option<&str>,
+        runner: Arc<adk_runner::Runner>,
+    ) {
+        self.registry.register(session_id, runner.clone());
+        self.inner.on_run_active(session_id, source, runner);
+    }
+
+    fn on_run_inactive(&self, session_id: &str) {
+        self.registry.deregister(session_id);
+        self.inner.on_run_inactive(session_id);
+    }
+}
+
+/// 子代理装配产出句柄集（serve 填 http Inner.subagents 与 goal wiring；测试消费面）。
+pub struct SubagentAssembly {
+    /// 五方法宿主（attended/goal 双链 SubagentTools 与 REST 回读同源）。
+    pub host: Arc<subagent::PlatformSubagentHost>,
+    /// goal worker 活跃注册桥（CompositeActivityHook 写、CompositeSteerer 读）。
+    pub registry: Arc<subagent::SteerRegistry>,
+    /// launch 登记存储（REST 回读/装饰器派生/宿主 scope 查询共用）。
+    pub launches: Arc<subagent::LaunchStore>,
+    /// steering 聚合实现（host send 与 notice 投递共用）。
+    pub steerer: Arc<dyn subagent::SessionSteerer>,
+    /// 事件旁路 sink（BusSubagentSink——父会话频道 fire-and-forget）。
+    pub sink: Arc<dyn subagent::SubagentEventSink>,
+    /// goal worker 注入的活跃钩子（registry 注册 + notice 标注组合）。
+    pub activity_hook: Arc<dyn goal::RunActivityHook>,
+    /// 子 run 本体存储（goal 装配共享传入——assemble_goal_for_serve 复用同一实例，
+    /// 双池裁决防两套 adk_runs 连接）。
+    pub runs: Arc<dyn adk_core::DurableRunStore>,
+    /// notice report 截断上限（wiring 透传）。
+    pub notice_max_chars: usize,
+    /// notice 认领标注板（父会话 → 子代理 id；装配方构造后同时注入装饰器与
+    /// 标注钩子——两端共享同一板，认领即消费零残留）。
+    pub markers: subagent::SubagentMarkerBoard,
+    /// 孤儿清理任务句柄（select shutdown 退——serve 排空后限时收割）。
+    pub sweeper: tokio::task::JoinHandle<()>,
+}
+
+impl SubagentAssembly {
+    /// goal 装配接线切片（`GoalAssemblyInput.subagent`——worker hook + sink 装饰器
+    /// 注入面）。
+    #[must_use]
+    pub fn wiring(&self) -> SubagentWiring {
+        SubagentWiring {
+            activity_hook: self.activity_hook.clone(),
+            launches: self.launches.clone(),
+            steerer: self.steerer.clone(),
+            sink: self.sink.clone(),
+            notice_max_chars: self.notice_max_chars,
+            markers: self.markers.clone(),
+        }
+    }
+
+    /// http Inner.subagents 运行时挂点（REST 回读）。
+    pub fn runtime(&self) -> http_api::routes::subagents::SubagentRuntime {
+        http_api::routes::subagents::SubagentRuntime {
+            host: self.host.clone(),
+            launches: self.launches.clone(),
+        }
+    }
+}
+
+/// [`assemble_goal`] 的子代理接线切片（装配产物 → goal worker 注入面）：Some 时
+/// worker 构造带 activity hook 且 outcome sink 换 `SubagentOutcomeSink` 装饰器
+/// （Task 3 产物接线上场）；None = kill switch/未装配（goal 行为零变化）。
+#[derive(Clone)]
+pub struct SubagentWiring {
+    /// worker 活跃钩子（registry 注册 + notice 标注组合）。
+    pub activity_hook: Arc<dyn goal::RunActivityHook>,
+    /// launch 登记存储（装饰器派生 record）。
+    pub launches: Arc<subagent::LaunchStore>,
+    /// steering 聚合（notice 投递 Steered 臂）。
+    pub steerer: Arc<dyn subagent::SessionSteerer>,
+    /// 事件旁路 sink（装饰器 on_finished/on_approval_held 后置臂）。
+    pub sink: Arc<dyn subagent::SubagentEventSink>,
+    /// notice report 段截断上限。
+    pub notice_max_chars: usize,
+    /// notice 认领标注板（与标注钩子共享同一板——装配方同源注入）。
+    pub markers: subagent::SubagentMarkerBoard,
+}
+
+/// [`assemble_subagent`] 输入（字段全为 pub 类型：serve 两分支与测试同构消费）。
+pub struct SubagentAssemblyInput<'a> {
+    /// kill switch 总开关（`cfg.subagent`——false 全链零装配）。
+    pub section: &'a config::SubagentSection,
+    pub db: Arc<db_core::Database>,
+    /// 子 run 本体存储（与 goal 装配共享同一实例——调用方经
+    /// [`connect_run_store_for_profile`] 或测试自备构造）。
+    pub runs: Arc<dyn adk_core::DurableRunStore>,
+    /// 事件旁路总线（BusSubagentSink 消费——父会话频道 fire-and-forget）。
+    pub bus: bus::EventBus,
+    /// 子会话 get-or-create + 标注通道（DbSessionService 具体类型——标注钩子消费）。
+    pub sessions: Arc<session_store::DbSessionService>,
+    /// goal worker 活跃注册桥（CompositeActivityHook 写、CompositeSteerer 读）。
+    pub registry: Arc<subagent::SteerRegistry>,
+    /// steering 聚合实现（生产 = CompositeSteerer(registry, agent)；测试可注假件）。
+    pub steerer: Arc<dyn subagent::SessionSteerer>,
+}
+
+/// 子代理装配（SubagentSection.enabled 才启用；disabled 时全链零装配返回 None、
+/// capabilities 不带 subagent——kill switch 三断面：host 不建/槽空零工具注入/
+/// capabilities 不上报，sweeper 不 spawn）。
+///
+/// 装配链：validate（配置死路 fail-fast）→ LaunchStore → BusSubagentSink →
+/// PlatformSubagentHost → CompositeActivityHook（registry 注册 + notice 标注）→
+/// 孤儿清理 sweeper spawn。
+///
+/// # Errors
+///
+/// SubagentSection 校验失败（`max_depth > 1` 配置死路）透传。
+pub async fn assemble_subagent(
+    input: SubagentAssemblyInput<'_>,
+    shutdown: CancellationToken,
+) -> AppResult<Option<SubagentAssembly>> {
+    if !input.section.enabled {
+        tracing::info!(
+            "subagent 未启用（SubagentSection.enabled=false），全链零装配（kill switch）"
+        );
+        return Ok(None);
+    }
+    input.section.validate()?;
+    let launches = Arc::new(subagent::LaunchStore::new(input.db.as_ref().clone()));
+    let sink: Arc<dyn subagent::SubagentEventSink> = Arc::new(BusSubagentSink {
+        bus: input.bus,
+        launches: launches.clone(),
+    });
+    let host = Arc::new(subagent::PlatformSubagentHost::new(
+        input.runs.clone(),
+        input.sessions.clone() as Arc<dyn adk_session::SessionService>,
+        launches.clone(),
+        input.section.clone(),
+        input.steerer.clone(),
+        sink.clone(),
+    ));
+    // goal worker 活跃钩子组合（registry 注册 + notice 标注——Task 3 hook 转发；
+    // 标注板同源构造：sink 装饰器（assemble_goal 侧）与钩子共享同一板实例）
+    let markers: subagent::SubagentMarkerBoard =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let activity_hook: Arc<dyn goal::RunActivityHook> = Arc::new(CompositeActivityHook {
+        registry: input.registry.clone(),
+        inner: Arc::new(subagent::SubagentActivityHook::new(
+            input.sessions.clone(),
+            markers.clone(),
+        )),
+    });
+    // 孤儿清理 sweeper（周期任务：select shutdown 退；失败 log 退避不崩循环）
+    let sweeper = spawn_orphan_sweeper(
+        launches.clone(),
+        input.runs.clone(),
+        input.section.orphan_ttl_secs,
+        input.section.sweep_interval_secs,
+        shutdown,
+    );
+    tracing::info!(
+        queue = %input.section.queue,
+        max_running = input.section.max_running,
+        "subagent 装配完成"
+    );
+    Ok(Some(SubagentAssembly {
+        host,
+        registry: input.registry.clone(),
+        launches,
+        steerer: input.steerer.clone(),
+        sink,
+        activity_hook,
+        runs: input.runs.clone(),
+        notice_max_chars: input.section.notice_max_chars,
+        markers,
+        sweeper,
+    }))
+}
+
+/// 孤儿清理单轮（Task 5）：created_at 超 `ttl_secs` 的登记行逐行复核——runs 空
+/// （enqueue 前崩溃残条）→ delete 释放幂等键；runs 非空（含全终态）保留——runs 是
+/// 历史审计面，派生视图天然一致无状态漂移可清理（注释留痕）。返回清理条数。
+///
+/// # Errors
+///
+/// store 查询/删除失败透传（sweeper 循环侧 log 退避）。
+pub async fn sweep_orphan_launches(
+    launches: &subagent::LaunchStore,
+    runs: &dyn adk_core::DurableRunStore,
+    ttl_secs: u64,
+) -> AppResult<usize> {
+    let cutoff =
+        chrono::Utc::now() - chrono::Duration::seconds(i64::try_from(ttl_secs).unwrap_or(i64::MAX));
+    let rows = launches.list_older_than(cutoff).await?;
+    let mut swept = 0usize;
+    for row in rows {
+        let Ok(launch) = subagent::row_to_launch(&row) else {
+            tracing::warn!(id = %row.id, "launch 行重建失败，sweeper 跳过（不删——防误清）");
+            continue;
+        };
+        let child_runs = runs
+            .list(adk_core::RunFilter::default().session_id(launch.session_id()))
+            .await
+            .map_err(|error| util::AppError::Upstream(format!("sweeper runs 查询失败：{error}")))?;
+        if child_runs.is_empty() {
+            launches.delete(&row.id).await?;
+            swept += 1;
+        }
+    }
+    Ok(swept)
+}
+
+/// 孤儿清理周期任务（`sweep_interval_secs` 周期 + select shutdown 退；失败 log
+/// 退避不崩循环——清理是幂等任务，下轮重试）。
+fn spawn_orphan_sweeper(
+    launches: Arc<subagent::LaunchStore>,
+    runs: Arc<dyn adk_core::DurableRunStore>,
+    orphan_ttl_secs: u64,
+    sweep_interval_secs: u64,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(sweep_interval_secs.max(1)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => match sweep_orphan_launches(
+                    &launches,
+                    runs.as_ref(),
+                    orphan_ttl_secs,
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(swept = n, "孤儿 launch 登记清理完成"),
+                    Err(error) => {
+                        tracing::warn!(error = %error, "孤儿清理轮失败（退避重试不崩循环）");
+                    }
+                },
+            }
+        }
+    })
 }
 
 /// goal 装配产出句柄集（serve 填充 http Inner.goal 与后台收割；测试消费面）。
@@ -688,6 +1089,10 @@ pub struct GoalAssemblyInput<'a> {
     /// Runner 工厂（每 worker 独建；生产面经 [`production_goal_runner_factory`]，
     /// 测试注入 ScriptedLlm 替身）
     pub runner_factory: Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>,
+    /// 子代理装配接线（Task 5）：Some 时 worker 构造带 activity hook（registry
+    /// 注册 + notice 标注）且 outcome sink 换 `SubagentOutcomeSink` 装饰器（Task 3
+    /// 产物接线上场）；None = kill switch/未装配（goal 行为零变化）。
+    pub subagent: Option<SubagentWiring>,
 }
 
 /// goal 装配（GoalSection.enabled 才启用；disabled 时全链零装配返回 None、
@@ -726,6 +1131,12 @@ pub async fn assemble_goal(
         return Ok(None);
     };
     let worker_cfg = goal::GoalWorkerConfig::from_section(section)?;
+    // 子代理接线（Task 5）：worker 构造带活跃钩子（registry 注册 + notice 标注
+    // ——装饰器/宿主 Steered 臂依赖此注册桥）；None = 零挂钩（既有行为不变）
+    let worker_cfg = match input.subagent.as_ref() {
+        Some(w) => worker_cfg.with_activity_hook(w.activity_hook.clone()),
+        None => worker_cfg,
+    };
     let store = Arc::new(goal::GoalStore::new(input.db.as_ref().clone()));
     let sessions = Arc::new(session_store::DbSessionService::new(
         input.db.as_ref().clone(),
@@ -741,7 +1152,23 @@ pub async fn assemble_goal(
         sink,
         worker_cfg.clone(),
     ));
-    let outcome_sink: Arc<dyn goal::RunOutcomeSink> = lifecycle.clone();
+    // outcome sink：子代理接线时换 Task 3 装饰器上线（五回调先委派 lifecycle——
+    // goal 记账/连击语义零变化；on_finished/on_approval_held 后置 subagent 臂：
+    // SSE 三变体推送 + notice 投递）；None = 裸 lifecycle（既有形态）
+    let outcome_sink: Arc<dyn goal::RunOutcomeSink> = match input.subagent.as_ref() {
+        Some(w) => Arc::new(subagent::SubagentOutcomeSink::new(
+            lifecycle.clone(),
+            w.launches.clone(),
+            input.runs.clone(),
+            w.steerer.clone(),
+            w.sink.clone(),
+            sessions.clone(),
+            w.notice_max_chars,
+            worker_cfg.queue.clone(),
+            w.markers.clone(),
+        )),
+        None => lifecycle.clone(),
+    };
     // 登记项 5：无人值守轮 SSE 转发通道注入（bus adapter——工具过程/审批三类变体
     // 经 translate 翻译后推 session 通道，前端在同一 SSE 流看到无人值守轮执行过程；
     // lifecycle 侧 cfg 不带 forwarder——pump 只在 worker，运行参数不分派两份）
@@ -935,6 +1362,55 @@ pub(crate) async fn production_goal_runner_factory(
     }))
 }
 
+/// 子代理 serve 装配入口（serve_solo / serve_cluster 同构调用，防漂移）：
+/// enabled 判定（kill switch——false 零装配连 run store 都不连）→ run store 连接
+/// （SubagentAssembly.runs 携出，goal 装配共享传入）→ CompositeSteerer（registry
+/// 与 agent attended 臂聚合）→ [`assemble_subagent`] → 宿主槽回填（attended 链
+/// run 装配段读槽——首次 run 前生效）。
+///
+pub(crate) async fn assemble_subagent_for_serve(
+    cfg: &config::AppConfig,
+    db: &Arc<db_core::Database>,
+    ds: &DomainServices,
+    shutdown: CancellationToken,
+) -> AppResult<Option<SubagentAssembly>> {
+    if !cfg.subagent.enabled {
+        return Ok(None);
+    }
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        db.as_ref().clone(),
+        transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
+    ));
+    let registry = Arc::new(subagent::SteerRegistry::new());
+    let steerer: Arc<dyn subagent::SessionSteerer> =
+        Arc::new(CompositeSteerer::new(registry.clone(), ds.agent.clone()));
+    // run store：infra 缺口 fail-fast（缺口则子 run enqueue 死链——与 goal 装配
+    // 同口径；SubagentAssembly.runs 携出供 goal 装配共享）
+    let runs = connect_run_store_for_profile(cfg).await?;
+    let assembly = assemble_subagent(
+        SubagentAssemblyInput {
+            section: &cfg.subagent,
+            db: Arc::clone(db),
+            runs,
+            bus: ds.bus.clone(),
+            sessions,
+            registry,
+            steerer,
+        },
+        shutdown,
+    )
+    .await?;
+    let Some(assembly) = assembly else {
+        // enabled 已在上游判定——防御性兜底（validate 拒绝等不可达路径）
+        return Ok(None);
+    };
+    // 宿主槽回填（attended 链）：装配序列错误（重复注入）显式失败不带病运行
+    ds.subagent_slot
+        .set(assembly.host.clone())
+        .map_err(|_| util::AppError::Internal("子代理宿主重复注入（装配序列错误）".into()))?;
+    Ok(Some(assembly))
+}
+
 /// serve 装配入口（serve_solo / serve_cluster 同构调用，防漂移）：enabled 判定 →
 /// from_section（配置非法 fail-fast）→ run store 连接（infra 缺口 fail-fast）→
 /// 生产工厂（模型缺口降级：warn + 零装配——health 是能力探针，主服务不因能力域
@@ -944,6 +1420,7 @@ pub(crate) async fn assemble_goal_for_serve(
     cfg: &config::AppConfig,
     db: &Arc<db_core::Database>,
     ds: &DomainServices,
+    subagent_assembly: Option<&SubagentAssembly>,
     shutdown: CancellationToken,
 ) -> AppResult<Option<GoalAssembly>> {
     let Some(section) = cfg.goal.as_ref().filter(|g| g.enabled) else {
@@ -951,8 +1428,12 @@ pub(crate) async fn assemble_goal_for_serve(
     };
     // 配置非法 fail-fast（写错参数是人为错误，不带病运行）
     goal::GoalWorkerConfig::from_section(section)?;
-    // run store：infra 缺口 fail-fast（缺口则 enqueue 死链，见上）
-    let runs = connect_run_store_for_profile(cfg).await?;
+    // run store：infra 缺口 fail-fast（缺口则 enqueue 死链，见上）。子代理装配已连
+    // （Task 5 共享同一实例——双池裁决防两套 adk_runs 连接）则复用；goal 单开自连
+    let runs = match subagent_assembly {
+        Some(sa) => sa.runs.clone(),
+        None => connect_run_store_for_profile(cfg).await?,
+    };
     // 会话持久路径（worker ensure_session 与 lifecycle start_goal 共用同一实例）
     let sessions = Arc::new(session_store::DbSessionService::new(
         db.as_ref().clone(),
@@ -961,7 +1442,13 @@ pub(crate) async fn assemble_goal_for_serve(
     // 两段式记账回填数据源：InMemoryActionLedger 起步（生产 ActionLedger 暂无持久
     // 实现，登记 deviations；共享单实例——多 worker 的恢复轮回填互见）
     let ledger = Arc::new(adk_core::InMemoryActionLedger::new());
-    let factory = match production_goal_runner_factory(ds, &sessions, &runs, &ledger, None).await {
+    // 子代理宿主传真值（Task 5）：goal 链四工具注入（无人值守父轮可发起子代理）；
+    // kill switch（装配 None）传 None 零注入
+    let subagent_host: Option<Arc<dyn adk_core::SubagentHost>> =
+        subagent_assembly.map(|sa| Arc::clone(&sa.host) as Arc<dyn adk_core::SubagentHost>);
+    let factory = match production_goal_runner_factory(ds, &sessions, &runs, &ledger, subagent_host)
+        .await
+    {
         Ok(factory) => factory,
         Err(error) => {
             tracing::warn!(
@@ -983,6 +1470,8 @@ pub(crate) async fn assemble_goal_for_serve(
             bus: ds.bus.clone(),
             runs: runs.clone(),
             runner_factory: factory,
+            // 子代理接线（Task 5）：worker hook + outcome sink 装饰器注入面
+            subagent: subagent_assembly.map(|sa| sa.wiring()),
         },
         shutdown,
     )

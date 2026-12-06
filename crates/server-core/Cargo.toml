@@ -62,6 +62,7 @@ async-trait.workspace = true        # 本地 Toolset 聚合器 trait impl
 agent.workspace = true              # 契约 A/B（AgentService/AgentDeps/StoreSessionLease）
 llm.workspace = true                # 契约 E（DbModelSource/ModelResolver/ProviderFactory）
 goal.workspace = true               # goal 无人值守装配（Task 9：run store 工厂 + lifecycle + worker）
+subagent.workspace = true           # 子代理装配（Task 5：PlatformSubagentHost/SteerRegistry/notice 装饰器）
 adk-agent.workspace = true          # LlmAgentBuilder（goal 生产 runner 工厂，Task 9）
 adk-runner.workspace = true         # Runner 类型具名（GoalAssemblyInput 签名，Task 9）
 http-api.workspace = true
@@ -99,3 +100,5 @@ adk-agent.workspace = true
 adk-model.workspace = true
 session-store.workspace = true
 transcript.workspace = true
+# subagent_assembly_test（Task 5）：PlatformSubagentHost/SteerRegistry 直构面
+subagent.workspace = true

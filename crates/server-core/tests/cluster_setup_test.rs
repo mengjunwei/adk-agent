@@ -361,6 +361,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         bus,
         runs: runs.clone(),
         runner_factory: factory,
+        subagent: None,
     };
     let shutdown = CancellationToken::new();
     let assembly = server_core::assemble_goal(input, shutdown.clone())
