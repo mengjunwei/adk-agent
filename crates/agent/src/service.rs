@@ -630,10 +630,18 @@ impl AgentService {
         resolved: &llm::ResolvedModel,
         model: Arc<dyn adk_core::Llm>,
     ) -> AgentBuildContext {
+        // 子代理委托纪律 volatile 段（subagent P3 收官增补）：槽内 host 在位时
+        // 拼入（kill switch 面一致——四工具与 hint 同条件）；volatile 条件段
+        // 不碰 stable 前缀（prompt caching 纪律）。
+        let mut instruction = crate::prompts::BASE_INSTRUCTION.to_string();
+        if self.deps().subagent.get().is_some() {
+            instruction.push_str("\n\n");
+            instruction.push_str(crate::prompts::SUBAGENT_HINTS);
+        }
         AgentBuildContext {
             app_name: tenant_id.to_string(),
             agent_name: "root".into(),
-            instruction: crate::prompts::BASE_INSTRUCTION.into(),
+            instruction,
             model,
             tools: self.deps().tools.clone(),
             max_iterations: 8,
