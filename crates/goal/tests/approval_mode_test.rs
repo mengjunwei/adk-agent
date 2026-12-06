@@ -796,9 +796,11 @@ async fn approval_mode_from_section_maps_wait_until() {
 #[tokio::test]
 async fn from_section_rejects_wait_mode_with_zero_expiry() {
     // Wait 档零时限=无界成本循环（停靠即到期→每 poll 一轮恢复+LLM 调用）——装配期拒绝
-    let mut section = config::GoalSection::default();
-    section.approval_mode = config::GoalApprovalMode::Wait;
-    section.wait_expires_secs = 0;
+    let section = config::GoalSection {
+        approval_mode: config::GoalApprovalMode::Wait,
+        wait_expires_secs: 0,
+        ..config::GoalSection::default()
+    };
     let err = goal::GoalWorkerConfig::from_section(&section)
         .map(|_| ())
         .err();
