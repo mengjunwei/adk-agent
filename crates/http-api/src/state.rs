@@ -35,6 +35,10 @@ pub struct Inner {
     /// workspace --all-targets 会让 test-support 泄漏给所有 http-api 消费方——cfg
     /// 字段使 server-core 的 Inner 构造在无该 feature 时编译失败；生产装配恒 None）
     pub test_storage: Option<storage::ObjectStorage>,
+    /// goal 无人值守运行时挂点（Task 9：server-core 装配直填；None = goal 未启用
+    /// 或装配降级——端点走"未启用"兜底 404。GoalSection.enabled 时上报
+    /// wire::CAPABILITY_GOAL 能力位，协议 v2 登记）
+    pub goal: Option<crate::routes::goals::GoalRuntime>,
     /// health 上报能力名清单（server-core 装配填；goal 无人值守经 wire::CAPABILITY_GOAL
     /// 常量追加，`GoalSection.enabled` 时上报——协议 v2 登记，装配接线在 goal 计划 Task 9）
     pub capabilities: Vec<String>,
@@ -93,6 +97,19 @@ impl AppState {
     #[cfg(feature = "oidc")]
     pub fn oidc_provider(&self) -> Option<Arc<dyn authn::oidc::OidcProvider>> {
         self.oidc.clone()
+    }
+
+    /// 置 goal 运行时挂点：仅装配期（Arc 独占）可写，与 set_embedded 同款窗口
+    /// （server-core 装配段直填；测试夹具经同款入口注入 GoalRuntime）。
+    pub fn set_goal(&mut self, goal: crate::routes::goals::GoalRuntime) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "set_goal 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(i) = exclusive {
+            i.goal = Some(goal);
+        }
     }
 }
 

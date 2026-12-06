@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod audit_logs;
 pub mod auth;
+pub mod goals;
 pub mod health;
 pub mod mcp_servers;
 pub mod providers;

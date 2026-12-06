@@ -144,6 +144,8 @@ async fn minimal_inner() -> (Inner, Uuid) {
         // OIDC 挂点（feature "oidc"）：测试固定未配置（None）
         #[cfg(feature = "oidc")]
         oidc: None,
+        // goal 运行时挂点（Task 9）：夹具恒 None（goals_route_test 经 set_goal 注入）
+        goal: None,
         test_storage: Some(mk_storage()),
         capabilities: vec!["agent".into(), "auth".into()],
         static_dir: None,

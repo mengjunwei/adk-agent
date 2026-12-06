@@ -190,6 +190,10 @@ pub async fn serve_cluster(
         leases,
     )
     .await?;
+    // goal 无人值守装配段（Task 9；与 serve_solo 同构调用 assemble_goal_for_serve
+    // 防漂移）——run store 经 cluster 分支走共享库 URL（PG，goal/postgres 已由
+    // feature 链开启）
+    let goal_assembly = crate::assemble_goal_for_serve(&cfg, &db, &ds, shutdown.clone()).await?;
     // 9) http 装配：build_router_with_cluster（公共域 state + 路由判定中间件置于
     //    audit_mw 内层，硬要求⑤）+ raft 内部端点 + 集群管理端点
     let state = crate::assemble_http_state(
@@ -197,6 +201,7 @@ pub async fn serve_cluster(
         Arc::clone(&db),
         Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
         &ds,
+        goal_assembly.as_ref().map(|a| a.runtime.clone()),
     );
     let mut app = http_api::build_router_with_cluster(state.clone(), cluster_router);
     app = app
@@ -251,6 +256,11 @@ pub async fn serve_cluster(
             tracing::warn!(error = %e, "raft 关停失败（继续退网）");
         }
         discovery_for_stop.leave().await;
+        // goal worker 收割（Task 9 关停协作）：与 serve_solo 同款限时 join（run_loop
+        // 已随 shutdown 自退——放弃执行中 run 不 finish）
+        if let Some(assembly) = goal_assembly {
+            crate::join_goal_workers(assembly.workers).await;
+        }
     });
     if let Ok(mut m) = crate::tasks().lock() {
         m.insert(addr, task);

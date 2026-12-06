@@ -19,8 +19,10 @@ attachments = ["dep:artifact", "http-api/attachments"]
 audit = ["dep:audit"]
 oidc = ["authn/oidc", "http-api/oidc"]
 # 集群 kv 装配依赖 kv-redis；cluster 装配（cluster_setup.rs）依赖 cluster/consensus，
-# 并透传 http-api/cluster（routing 中间件与 build_router_with_cluster；Task 11）
-cluster = ["dep:kv-redis", "dep:cluster", "dep:consensus", "http-api/cluster"]
+# 并透传 http-api/cluster（routing 中间件与 build_router_with_cluster；Task 11）。
+# cluster 面透传 goal/postgres（PostgresRunStore 编译面；默认面零 sqlx-postgres 泄漏，
+# Task 9 goal 装配接线——solo 走 SqliteRunStore 独立文件）
+cluster = ["dep:kv-redis", "dep:cluster", "dep:consensus", "http-api/cluster", "goal/postgres"]
 # approval 依赖为非可选（等待表被 http-api approve/ask-answer 端点恒依赖，设计 §1.3
 # 审批域不可裁出编译面）；feature 仅控能力清单标记
 approval = []
@@ -58,6 +60,10 @@ util-redact.workspace = true        # OutputGovernor::new(max_chars, Redactor)
 async-trait.workspace = true        # 本地 Toolset 聚合器 trait impl
 agent.workspace = true              # 契约 A/B（AgentService/AgentDeps/StoreSessionLease）
 llm.workspace = true                # 契约 E（DbModelSource/ModelResolver/ProviderFactory）
+goal.workspace = true               # goal 无人值守装配（Task 9：run store 工厂 + lifecycle + worker）
+adk-session.workspace = true        # SessionService trait 具名（goal worker 装配参数，Task 9）
+adk-agent.workspace = true          # LlmAgentBuilder（goal 生产 runner 工厂，Task 9）
+adk-runner.workspace = true         # Runner 类型具名（GoalAssemblyInput 签名，Task 9）
 http-api.workspace = true
 approval.workspace = true           # 审批门（等待表 + 裁决接线，ledger ①②⑦；非可选见 features 注）
 sandbox = { workspace = true, optional = true }  # SandboxShellExecutor + gate 桥（ledger ⑥）
@@ -83,3 +89,10 @@ tracing.workspace = true
 # shell_rules/approval_rules 表）+ 迁移建全表
 db-core = { workspace = true, features = ["test-support"] }
 db-migration.workspace = true
+# goal_assembly_test（Task 9）：ScriptedLlm 工厂 + SqliteRunStore 测试面 + sessions
+# 持久路径装配
+adk-session.workspace = true
+adk-agent.workspace = true
+adk-model.workspace = true
+session-store.workspace = true
+transcript.workspace = true

@@ -49,6 +49,7 @@ async-trait.workspace = true      # BusSink impl agent::EventSink（Task 11）
 tools.workspace = true            # ApprovalDecision/ApprovalStore/ToolRegistry（AgentDeps.approvals，Task 11）
 lease.workspace = true            # LeaseStore（StoreSessionLease 装配，Task 11）
 approval.workspace = true         # 契约 C（ApprovalGateImpl——ask-answer 文本回填，Task 11 恒开接入）
+goal.workspace = true             # goal REST 回读/恢复端点（Task 9：GoalStore/GoalLifecycle 挂点）
 tokio-stream.workspace = true     # ReceiverStream（bus 订阅 → SSE 帧流，Task 11）
 tracing.workspace = true          # run 后台任务失败告警（Task 11）
 artifact.workspace = true
@@ -72,6 +73,9 @@ kv-redis = { workspace = true, optional = true }  # KvHealthProbe（总线降级
 [dev-dependencies]
 # 自引用开启 test-support：minimal_state 夹具仅测试期编译（db-core 同款惯例）
 http-api = { path = ".", features = ["test-support"] }
+# goals_route_test（Task 9）：GoalStore/GoalLifecycle 装配 + SqliteRunStore 测试面
+goal.workspace = true
+adk-session.workspace = true
 # routing_test 夹具（tests/common）：cluster/crates 恒在 dev 树（测试文件本体经
 # #![cfg(feature = "cluster")] 门控，solo profile 下整文件置空不引用）
 cluster.workspace = true

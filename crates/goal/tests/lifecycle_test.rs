@@ -877,6 +877,92 @@ async fn cancel_round_accounts_usage_no_reenqueue() {
 }
 
 // ---------------------------------------------------------------------------
+// 测试 13（Task 9 硬要求②）：resume 对 active 补 enqueue——死链恢复入口。
+// 场景：goal active 但队列无任何未完结 run（on_finished 续跑入队失败的残局），
+// resume_goal 必须补 enqueue 一轮；队列仍有在途 run 时 resume 不得双发。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn resume_active_dead_chain_reenqueues_run() {
+    let rig = Rig::new(Vec::new()).await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "死链恢复目标", None).await;
+    let goal_id = snap.goal_id.clone();
+
+    // 造死链：goal 保持 active，首轮 run 被 claim 后 finish(Completed) 模拟
+    // "已消费但续跑入队失败"的残局——队列无 Queued/Running/Waiting
+    //（finish 需 claim 后的有效 epoch，claim 空转 worker id 不影响断言）。
+    let claimed = match rig
+        .runs
+        .claim(QUEUE, "dead-chain-sim", Duration::from_secs(5))
+        .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => panic!("首轮 run 应可 claim"),
+        Err(e) => panic!("claim 失败：{} {}", e.code, e.message),
+    };
+    if let Err(e) = rig
+        .runs
+        .finish(
+            &claimed.record.run_id,
+            claimed.epoch,
+            adk_core::RunOutcome::Completed(json!({ "text": "dead" })),
+        )
+        .await
+    {
+        panic!("模拟首轮完成失败：{} {}", e.code, e.message);
+    }
+    let in_flight = rig.runs_in_state(RunState::Queued).await.len();
+    if in_flight != 0 {
+        panic!("死链前置：队列不应有 Queued run，实际 {in_flight} 条");
+    }
+
+    // resume_goal 对 active 死链补 enqueue
+    let resumed = match rig.lifecycle.resume_goal(uid(&goal_id)).await {
+        Ok(Some(s)) => s,
+        Ok(None) => panic!("resume_goal 应命中既有 goal"),
+        Err(e) => panic!("resume_goal 失败：{e}"),
+    };
+    if resumed.status != "active" {
+        panic!("死链恢复不改状态，实际 {}", resumed.status);
+    }
+    let queued = rig.runs_in_state(RunState::Queued).await;
+    if queued.len() != 1 {
+        panic!(
+            "active 死链 resume 必须补 enqueue 恰一轮，实际 Queued {} 条",
+            queued.len()
+        );
+    }
+    // 死链恢复轮：快照 run_seq 是补 enqueue 前的值（首轮=1），bump 后新轮幂等键 +1
+    let expected_seq = resumed.run_seq + 1;
+    let key = queued[0]
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| panic!("续跑轮幂等键应存在"));
+    if key != format!("goal:{goal_id}:{expected_seq}") {
+        panic!("死链恢复轮幂等键应为 goal:{{id}}:{expected_seq}，实际 {key}");
+    }
+
+    // 幂等回归：队列已有在途 run 时 resume 不得双发（重试安全的死链入口）
+    match rig.lifecycle.resume_goal(uid(&goal_id)).await {
+        Ok(Some(s)) => {
+            if s.status != "active" {
+                panic!("二次 resume 不改状态，实际 {}", s.status);
+            }
+        }
+        Ok(None) => panic!("二次 resume 应命中既有 goal"),
+        Err(e) => panic!("二次 resume 失败：{e}"),
+    }
+    let queued = rig.runs_in_state(RunState::Queued).await;
+    if queued.len() != 1 {
+        panic!(
+            "在途 run 存在时二次 resume 不得双发，实际 Queued {} 条",
+            queued.len()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 测试 11：收尾记账 Err 回滚 finished 位（L2-1 修复）——account_usage 注入
 // 失败后重试路径重放 on_finished，usage 最终累计成功不丢；成功后同 usage
 // 重放仍被拦截（回滚不破坏既有重放安全语义）

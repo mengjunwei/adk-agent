@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use adk_core::{DurableRunStore, Enqueued, NewRun, OnConflict, RunBudget};
+use adk_core::{DurableRunStore, Enqueued, NewRun, OnConflict, RunBudget, RunFilter, RunState};
 use adk_session::{CreateRequest, SessionService};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -184,8 +184,14 @@ impl GoalLifecycle {
 
     /// 恢复目标续跑：`update(status=active)` 成功且此前为 paused/blocked/
     /// budget_limited 解除场景 → enqueue 下一轮。预算仍在时由 update CASE 先
-    /// 回落判定兜底（快照回落 budget_limited 则不 enqueue）；active 无需解除、
-    /// complete 终态不动（均原样返回）。
+    /// 回落判定兜底（快照回落 budget_limited 则不 enqueue）；complete 终态不动
+    /// （均原样返回）。
+    ///
+    /// **active 分支是死链恢复入口**（Task 9 落实 Task 7 登记的 force 语义）：
+    /// goal active 但队列无任何未完结 run（`on_finished` 续跑入队失败 / 停靠轮
+    /// wake 后被外部 finish 等残局）→ 补 enqueue 一轮；仍有在途 run
+    /// （Queued/Running/Waiting）→ 原样返回不双发（幂等键 `goal:{id}:{seq}`
+    /// 兜底残余竞态）。resolve 失败透传（判定不可得时保守不 enqueue，防误发）。
     ///
     /// # Errors
     ///
@@ -198,10 +204,25 @@ impl GoalLifecycle {
         let status = GoalStatus::parse(&current.status).ok_or_else(|| {
             AppError::Database(format!("goal {} 状态非法：{}", goal_id, current.status))
         })?;
-        // active 无需解除；complete 终态冻结（仅 create 新目标可覆盖）
-        if status == GoalStatus::Active || status == GoalStatus::Complete {
+        // complete 终态冻结（仅 create 新目标可覆盖）
+        if status == GoalStatus::Complete {
             return Ok(Some(current));
         }
+        if status == GoalStatus::Active {
+            // active 仍有在途 run：无需恢复，原样返回不双发
+            if self.session_has_in_flight_run(&current.session_id).await? {
+                return Ok(Some(current));
+            }
+            // active 死链：无在途 run → 补 enqueue（run_seq 幂等键成分防重）
+            tracing::info!(
+                goal_id = %goal_id,
+                "active goal 无在途 run（死链），resume 补 enqueue 续跑轮"
+            );
+            let prompt = continuation_prompt(&current, None);
+            self.enqueue_round(&current, prompt).await?;
+            return Ok(Some(current));
+        }
+        // paused/blocked/budget_limited 解除路径
         let Some(resumed) = self
             .store
             .update(goal_id, None, Some(GoalStatus::Active), None, None)
@@ -216,6 +237,23 @@ impl GoalLifecycle {
             self.enqueue_round(&resumed, prompt).await?;
         }
         Ok(Some(resumed))
+    }
+
+    /// 死链判定：该会话在本 goal 队列上是否仍有未完结 run
+    /// （Queued/Running/Waiting；`concurrency_key = session:{id}` 是 enqueue
+    /// 侧写入的同会话串行键，恰好覆盖该会话全部 goal 轮）。store 失败透传——
+    /// 判定不可得时保守按"有在途"处理，不补 enqueue（防误发重轮）。
+    async fn session_has_in_flight_run(&self, session_id: &str) -> AppResult<bool> {
+        let filter = RunFilter::default()
+            .queue(self.cfg.queue.clone())
+            .concurrency_key(format!("session:{session_id}"))
+            .states(vec![RunState::Queued, RunState::Running, RunState::Waiting]);
+        let in_flight = self
+            .runs
+            .list(filter)
+            .await
+            .map_err(|error| upstream("list", error))?;
+        Ok(!in_flight.is_empty())
     }
 
     /// 审批停靠 wait 参数（档位→wait 参数；pause 默认档=None / wait 可配档=

@@ -3058,6 +3058,7 @@ name = "http-api"
 version = "0.1.0"
 dependencies = [
  "adk-core",
+ "adk-session",
  "agent",
  "approval",
  "artifact",
@@ -3074,6 +3075,7 @@ dependencies = [
  "db-entities",
  "db-migration",
  "futures",
+ "goal",
  "http-api",
  "kv-core",
  "kv-memory",
@@ -6362,7 +6364,11 @@ dependencies = [
 name = "server-core"
 version = "0.1.0"
 dependencies = [
+ "adk-agent",
  "adk-core",
+ "adk-model",
+ "adk-runner",
+ "adk-session",
  "agent",
  "approval",
  "artifact",
@@ -6382,6 +6388,7 @@ dependencies = [
  "db-entities",
  "db-migration",
  "futures",
+ "goal",
  "http-api",
  "kv-core",
  "kv-memory",

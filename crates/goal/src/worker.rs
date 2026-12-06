@@ -744,6 +744,7 @@ impl GoalWorker {
         // 流错误：finish(Failed{retryable:true, backoff})（store 侧 attempts 未尽时重排队）。
         if let Some(error) = stream_error {
             let end = RunEnd::Failed(error.clone());
+            tracing::warn!(run_id = %run_id, error = %error, "run 流错误，finish(Failed{{retryable}})");
             self.store
                 .finish(
                     &run_id,
@@ -756,7 +757,6 @@ impl GoalWorker {
                 )
                 .await
                 .map_err(|store_error| upstream("finish(Failed)", store_error))?;
-            tracing::warn!(run_id = %run_id, "run 流错误，finish(Failed{{retryable}})");
             notify(
                 "on_finished",
                 self.outcome.on_finished(&ctx, &end, usage_total),
