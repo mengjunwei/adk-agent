@@ -59,9 +59,13 @@ impl AgentBuildContext {
 /// agent 级 policy 保持镜像默认 Never，避免与 PerTool 元组变体的语义混淆）。
 pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
     // 证据：adk-agent/src/llm_agent.rs:1069-1816（builder 方法名）
+    // environment 层拼接（best-practices §10.1 environment 项）：基础指令 +
+    // OS/shell/runtime 探测（进程级 stable——OnceCell 探测一次不击穿缓存前缀）。
+    // builder 内部拼装，公开 API 不变（批次 4 协商边界）。
+    let instruction = crate::prompts::compose_instruction(&ctx.instruction).await;
     let mut builder = LlmAgentBuilder::new(ctx.agent_name.clone())
         .model(ctx.model.clone())
-        .instruction(ctx.instruction.clone())
+        .instruction(instruction)
         .toolset(ctx.tools.clone())
         .max_iterations(ctx.max_iterations)
         .tool_timeout(ctx.tool_timeout);

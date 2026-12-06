@@ -61,6 +61,49 @@ Before deciding the task is done, verify against actual results:
 - Treat uncertain or partial results as not done. Keep working until verified.
 - Do not claim completion based on intent alone.";
 
+/// environment 静态层（cortex prompt.rs:163-198 裁剪版——P0a/p1 笔记 2026-12-06）：
+/// OS + 默认 shell + runtime 存在性清单。**裁剪三项**（deviations 登记）：
+/// cortex 的 cwd 注入（多租户会话无固定 workspace 概念）、本地服务提示（依赖
+/// expose_port 工具——本项目无此工具）、volatile 时间层（无 per-request
+/// instruction 通道且时间价值低易击穿缓存）。shell 口径与 shell 工具执行分支
+/// 一致（Windows powershell / Unix sh——模型据 $SHELL 写特有语法会在 sh -c 下
+/// 失败，硬编码不读 $SHELL）。
+pub async fn environment_layer() -> String {
+    let os = if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        "Unknown"
+    };
+    let shell = if cfg!(target_os = "windows") {
+        "powershell"
+    } else {
+        "sh"
+    };
+    let mut s = format!("## Environment\n\nOperating System: {os}\nDefault Shell: {shell}");
+    let manifest = crate::env_probe::manifest().await;
+    if !manifest.is_empty() {
+        s.push_str(&format!("\n\n{manifest}"));
+    }
+    s
+}
+
+/// 组装最终 instruction：调用方基础指令（BASE_INSTRUCTION 等 stable 前缀）+
+/// environment 层（进程级 stable——探测一次缓存，不击穿缓存前缀）。builder
+/// build_agent 内部调用（公开 API 不变——协商边界）。
+pub async fn compose_instruction(base: &str) -> String {
+    let mut s = base.to_string();
+    let env = environment_layer().await;
+    if !env.is_empty() {
+        s.push_str("\n\n");
+        s.push_str(&env);
+    }
+    s
+}
+
 /// 压缩摘要引导行（cortex templates/compact/summary_prefix.md 基底 + Claude Code
 /// 压缩回注骨架四句——P0a 笔记 2026-12-06 蓝本）：替换历史时作为 user-role 条目
 /// 首行，告知模型接续既有工作，并锁定四条安全边界——摘要非新指令 / 跨会话消息
@@ -145,6 +188,37 @@ mod tests {
             chars < 4_000,
             "BASE_INSTRUCTION 过长（{chars} 字符）——stable 段应精炼， \
              增量内容走 volatile 层（best-practices §4 分层纪律）"
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_instruction_appends_environment_layer() {
+        // environment 层拼装锚点（§10.1 environment 项）：base 全文保留 + OS/
+        // shell 行在位 + 三项裁剪（cwd/expose_port/时间）不出现
+        let composed = super::compose_instruction(BASE_INSTRUCTION).await;
+        assert!(composed.starts_with(BASE_INSTRUCTION), "base 全文前置保留");
+        assert!(composed.contains("## Environment"), "Environment 段在位");
+        assert!(
+            composed.contains("Operating System:"),
+            "OS 行在位（编译期判定）"
+        );
+        assert!(composed.contains("Default Shell:"), "shell 行在位");
+        for cropped in ["Working Directory:", "expose_port", "Current time"] {
+            assert!(
+                !composed.contains(cropped),
+                "裁剪项 {cropped} 不得出现（deviations 登记）"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn env_probe_manifest_is_safe_string() {
+        // 探测冒烟：结果只能是空串（全部失败/超时）或含 Available runtimes 标题
+        // + 逐行 runtime 条目（具体探测结果环境相关不强断言）
+        let m = crate::env_probe::manifest().await;
+        assert!(
+            m.is_empty() || m.contains("## Available runtimes"),
+            "manifest 形态非法：{m}"
         );
     }
 }
