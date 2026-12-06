@@ -90,6 +90,8 @@ tracing.workspace = true
 # shell_rules/approval_rules 表）+ 迁移建全表
 db-core = { workspace = true, features = ["test-support"] }
 db-migration.workspace = true
+# standing 放行审计测试：approval_rules 行插入的 prefix_digest（sha256）计算
+sha2.workspace = true
 # goal_assembly_test（Task 9）：ScriptedLlm 工厂 + SqliteRunStore 测试面 + sessions
 # 持久路径装配
 adk-session.workspace = true

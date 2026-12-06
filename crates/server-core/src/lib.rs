@@ -227,6 +227,12 @@ pub(crate) struct DomainServices {
     pub resolver: Arc<llm::ModelResolver>,
     /// 动态窗口槽（goal 生产 runner 工厂 resolve 后写入，best-practices §3.6）
     pub window_slot: agent::SharedWindowSlot,
+    /// 审计写入实现（登记项 1 装配面，audit feature）：域装配段构造一次，三个消费方
+    /// 共享同一实例（http 中间件 audit / audit_query 检索 / shell standing 放行审计
+    /// ——单实例多消费，审查 M-2 口径）。具体类型（非 dyn）持有以支持双 trait coerce
+    /// （AuditRecorder / AuditQueryProvider）。
+    #[cfg(feature = "audit")]
+    pub audit: Arc<audit::AuditRecorderImpl>,
     #[cfg(feature = "mcp")]
     pub mcp_svc: Option<Arc<mcp_admin::McpAdminService>>,
     #[cfg(feature = "attachments")]
@@ -287,6 +293,12 @@ pub(crate) async fn build_domain_services(
     // 外层包审批过滤视图（只有 shell 类工具走三层裁决，ledger ①）
     // 动态窗口槽（best-practices §3.6）：assemble 写、get_context_remaining 读
     let window_slot = agent::new_window_slot();
+    // 审计实现单实例构造（登记项 1 装配面上提）：原 ⑧ 段 assemble_http_state 本地
+    // 构造移入域装配段——DomainServices.audit 携出，http state 双填（audit/
+    // audit_query）与 shell standing 放行审计共享同一实例（审查 M-2 口径）。
+    #[cfg(feature = "audit")]
+    let audit_impl: Arc<audit::AuditRecorderImpl> =
+        Arc::new(audit::AuditRecorderImpl::new(db.as_ref().clone()));
     let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
     members.push(Arc::new(ApprovalFilterToolset {
         name: "builtin",
@@ -296,6 +308,11 @@ pub(crate) async fn build_domain_services(
             Some(Arc::clone(&window_slot)),
         )),
         gate: approval_gate.clone(),
+        // audit feature 关闭时 None（standing 放行无审计通道，行为不降级——审计旁路）
+        #[cfg(feature = "audit")]
+        audit: Some(audit_impl.clone() as Arc<dyn http_api::audit::AuditRecorder>),
+        #[cfg(not(feature = "audit"))]
+        audit: None,
     }));
     // MCP 运行时挂载（mcp feature）：enabled 行 → 内核 build_toolset（命名
     // mcp__{slug}__{tool}）→ 并入聚合；失败行忽略 + 告警（§1.3 连带行为矩阵）
@@ -432,6 +449,8 @@ pub(crate) async fn build_domain_services(
         mcp_svc,
         #[cfg(feature = "attachments")]
         artifacts,
+        #[cfg(feature = "audit")]
+        audit: audit_impl,
     })
 }
 
@@ -467,12 +486,12 @@ pub(crate) fn assemble_http_state(
     ds: &DomainServices,
     goal: Option<http_api::routes::goals::GoalRuntime>,
 ) -> http_api::AppState {
-    // 审计装配直填（ledger ⑤）：server-core 直接依赖 audit crate 构造实现——
-    // inventory 注册链是死路（trait 归属例外 + gc-sections 丢弃面），直填即直接链接；
-    // 单实例双填（审查 M-2）：写入（audit）与检索（audit_query）指向同一份实现，
-    // 双份构造只是徒增实例与句柄开销
+    // 审计装配直填（ledger ⑤）：实现于域装配段构造（登记项 1 上提——shell standing
+    // 放行审计共享同一实例），此处取句柄双填——inventory 注册链是死路（trait 归属
+    // 例外 + gc-sections 丢弃面），直填即直接链接；单实例双填（审查 M-2）：写入
+    // （audit）与检索（audit_query）指向同一份实现
     #[cfg(feature = "audit")]
-    let audit_impl = Arc::new(audit::AuditRecorderImpl::new(db.as_ref().clone()));
+    let audit_impl = ds.audit.clone();
     let inner = http_api::state::Inner {
         cfg: cfg.clone(),
         db: db.as_ref().clone(),
@@ -1058,6 +1077,8 @@ struct ApprovalFilterToolset {
     name: &'static str,
     inner: Arc<dyn adk_core::Toolset>,
     gate: Arc<approval::ApprovalGateImpl>,
+    /// shell standing 放行审计透传（登记项 1，见 [`ApprovalShellTool::audit`]）。
+    audit: Option<Arc<dyn http_api::audit::AuditRecorder>>,
 }
 
 #[async_trait::async_trait]
@@ -1078,6 +1099,7 @@ impl adk_core::Toolset for ApprovalFilterToolset {
                     Arc::new(ApprovalShellTool {
                         inner: t,
                         gate: self.gate.clone(),
+                        audit: self.audit.clone(),
                     }) as Arc<dyn adk_core::Tool>
                 } else {
                     t
@@ -1131,6 +1153,11 @@ impl adk_core::Toolset for CombinedToolset {
 struct ApprovalShellTool {
     inner: Arc<dyn adk_core::Tool>,
     gate: Arc<approval::ApprovalGateImpl>,
+    /// 审计透传通道（登记项 1）：standing_allow 命中放行不经审批卡、无人工动作
+    /// 痕迹，直写审计补齐溯源。None = audit feature 关闭/测试未注入（放行不受影响，
+    /// 审计是旁路）。生产装配与 http 中间件/audit_query 同一 AuditRecorderImpl 实例
+    /// （单实例多消费，审查 M-2 口径不破）。
+    audit: Option<Arc<dyn http_api::audit::AuditRecorder>>,
 }
 
 #[async_trait::async_trait]
@@ -1162,7 +1189,9 @@ impl adk_core::Tool for ApprovalShellTool {
             (Ok(s), Ok(u)) => (s, u),
             _ => {
                 return Err(adk_tool_error(
-                    "会话/用户身份串非法，shell 审批裁决不可执行",
+                    // 模型可见文案（经错误回填进模型上下文）——英文简洁祈使句口径，
+                    // 与 tools::identity_from_ctx 同款（登记项 4：移交清单漏项补齐）
+                    "Invalid session or user identity; shell approval adjudication unavailable",
                 ));
             }
         };
@@ -1173,7 +1202,10 @@ impl adk_core::Tool for ApprovalShellTool {
         {
             Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
             Ok(approval::Verdict::Deny(reason)) => {
-                Err(adk_tool_error(&format!("shell 命令被规则拒绝：{reason}")))
+                // 模型可见拒绝文案英文化（登记项 4）
+                Err(adk_tool_error(&format!(
+                    "Shell command rejected by rule: {reason}"
+                )))
             }
             Ok(approval::Verdict::Ask) => {
                 // standing 规则短路（P2-4，best-practices §8）：'总是允许此类命令'
@@ -1191,6 +1223,33 @@ impl adk_core::Tool for ApprovalShellTool {
                         tool = %self.inner.name(),
                         "standing 规则命中，shell 命令直接放行（不经审批卡）"
                     );
+                    // audit 面透传（登记项 1）：standing 放行无审批卡人工动作痕迹，
+                    // 直写审计补齐溯源——operation=shell.standing_allowed（既有审计
+                    // 域.动作 点分式风格），resource=tool/会话，detail 载 tool+command
+                    //（经 recorder 内 Redactor 脱敏落库）。tenant 经 identity_from_ctx
+                    // 补解析（adk 身份 app_name 口径），解析失败跳过审计不阻断放行；
+                    // 落库失败仅 log（审计是旁路，不得挡已裁决的放行）。
+                    if let Some(recorder) = &self.audit
+                        && let Ok((tenant, _, _)) = tools::identity_from_ctx(ctx.as_ref())
+                    {
+                        let entry = http_api::audit::AuditEntry {
+                            tenant_id: Some(tenant),
+                            user_id: Some(user_id),
+                            operation: "shell.standing_allowed".to_string(),
+                            resource_type: "tool".to_string(),
+                            resource_id: Some(session_id),
+                            detail: Some(serde_json::json!({
+                                "tool": self.inner.name(),
+                                "command": cmd,
+                            })),
+                            ip: "unknown".to_string(),
+                            trace_id: http_api::error_map::new_trace_id(),
+                            timestamp: chrono::Utc::now(),
+                        };
+                        if let Err(e) = recorder.record(entry).await {
+                            tracing::warn!(error = ?e, "standing 放行审计落库失败（不阻断放行）");
+                        }
+                    }
                     return self.inner.execute(ctx, args).await;
                 }
                 // 审批通道存在性检查（assemble 段注入确认桥；通道缺席 = 审批未启用，
@@ -1201,7 +1260,10 @@ impl adk_core::Tool for ApprovalShellTool {
                     .run_config()
                     .and_then(|c| c.tool_confirmation_handler.clone())
                     .ok_or_else(|| {
-                        adk_tool_error("审批未启用，shell 命令需要人工确认而确认通道缺席")
+                        // 模型可见文案英文化（登记项 4）
+                        adk_tool_error(
+                            "Approval not enabled: shell command needs manual confirmation but no confirmation channel is wired",
+                        )
                     })?;
                 drop(handler);
                 let call_id = ctx.function_call_id().to_string();
@@ -1240,15 +1302,21 @@ impl adk_core::Tool for ApprovalShellTool {
                         self.inner.execute(ctx, args).await
                     }
                     Some(tools::ApprovalDecision::Deny { reason }) => {
-                        Err(adk_tool_error(&format!("shell 命令被人工拒绝：{reason}")))
+                        // 模型可见拒绝文案英文化（登记项 4）
+                        Err(adk_tool_error(&format!(
+                            "Shell command denied by operator: {reason}"
+                        )))
                     }
                     // 已挂起：确认事件 actions 已挂，框架置 Held 并以确认事件收尾 run
                     None => Ok(adk_core::confirmation_pending_response(format!(
-                        "Tool 'shell' 等待审批确认：{cmd}"
+                        // 模型可见挂起文案英文化（登记项 4）
+                        "Tool 'shell' awaiting approval: {cmd}"
                     ))),
                 }
             }
-            Err(e) => Err(adk_tool_error(&format!("shell 审批裁决失败：{e}"))),
+            Err(e) => Err(adk_tool_error(&format!(
+                "Shell approval adjudication failed: {e}"
+            ))),
         }
     }
 }
@@ -1406,6 +1474,11 @@ mod tests {
         Content, EventActions, Result as AdkResult, Tool, ToolConfirmationHandler,
         ToolConfirmationRequest, ToolContext,
     };
+    // standing 审计测试夹具：approval_rules / users 行插入（ActiveModelTrait.insert）
+    // + prefix_digest 计算（Digest trait）+ ctx 身份读取（ReadonlyContext trait）
+    use adk_core::ReadonlyContext;
+    use sea_orm::ActiveModelTrait;
+    use sha2::Digest;
 
     /// 内部工具观测桩：记录 execute 是否被真正调用（挂起态不得执行内部工具）。
     struct SpyTool {
@@ -1557,15 +1630,96 @@ mod tests {
 
     /// SQLite + 迁移夹具（空规则表 → 三层裁决落 Ask；sandbox gate 未注入恒 false）。
     /// gate 租户与工具侧 app_name（身份解析来源）同源——by_call 索引按
-    /// (tenant, call_id) 键寻址，两侧不一致即回填查无。
-    async fn ask_gate(tenant: uuid::Uuid) -> Arc<approval::ApprovalGateImpl> {
+    /// (tenant, call_id) 键寻址，两侧不一致即回填查无。db 句柄随出（standing 规则
+    /// 行插入等 DB 断言面）。
+    async fn ask_gate(tenant: uuid::Uuid) -> (Arc<approval::ApprovalGateImpl>, db_core::Database) {
         let db = db_core::Database::test_sqlite()
             .await
             .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
         db_migration::migrate(&db)
             .await
             .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-        Arc::new(approval::ApprovalGateImpl::new(db, tenant))
+        (
+            Arc::new(approval::ApprovalGateImpl::new(db.clone(), tenant)),
+            db,
+        )
+    }
+
+    /// AuditRecorder 观测桩（登记项 1）：收集 record 调用的条目——standing 放行
+    /// 审计断言面（真实现落库形态由 audit crate 测试覆盖，此处只验透传接线）。
+    struct AuditSpy {
+        entries: std::sync::Mutex<Vec<http_api::audit::AuditEntry>>,
+    }
+
+    impl AuditSpy {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entries: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        fn snapshot(&self) -> Vec<http_api::audit::AuditEntry> {
+            self.entries.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+    }
+
+    impl http_api::audit::AuditRecorder for AuditSpy {
+        fn record(
+            &self,
+            entry: http_api::audit::AuditEntry,
+        ) -> futures::future::BoxFuture<'static, Result<(), util::ErrorEnvelope>> {
+            if let Ok(mut g) = self.entries.lock() {
+                g.push(entry);
+            }
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// FK 父行 users 预置（approval_rules.user_id 引用；standing_test.rs 同款形态）。
+    async fn seed_user(db: &db_core::Database, tenant: uuid::Uuid, user: uuid::Uuid) {
+        db_entities::users::ActiveModel {
+            id: sea_orm::Set(user),
+            tenant_id: sea_orm::Set(tenant),
+            username: sea_orm::Set(Some(format!("tester-{}", uuid::Uuid::now_v7().simple()))),
+            deleted_username: sea_orm::Set(None),
+            password_hash: sea_orm::Set("test-only".into()),
+            display_name: sea_orm::Set("测试用户".into()),
+            is_admin: sea_orm::Set(false),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            deleted_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("seed users 失败"));
+    }
+
+    /// 插入 standing 规则行（fingerprint=None + prefix_digest=sha256(prefix)，scope=0
+    /// 常驻哨兵会话——approval::standing_allow 的命中事实源）。
+    async fn insert_standing_rule(
+        db: &db_core::Database,
+        tenant: uuid::Uuid,
+        user: uuid::Uuid,
+        prefix: &str,
+    ) {
+        let digest = sha2::Sha256::digest(prefix.as_bytes()).to_vec();
+        db_entities::approval_rules::ActiveModel {
+            id: sea_orm::Set(uuid::Uuid::now_v7()),
+            tenant_id: sea_orm::Set(tenant),
+            user_id: sea_orm::Set(user),
+            scope: sea_orm::Set(0),
+            session_id: sea_orm::Set(uuid::Uuid::nil()),
+            tool: sea_orm::Set(Some("shell".into())),
+            prefix: sea_orm::Set(Some(prefix.into())),
+            prefix_digest: sea_orm::Set(Some(digest)),
+            fingerprint: sea_orm::Set(None),
+            enabled: sea_orm::Set(true),
+            expires_at: sea_orm::Set(None),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+        }
+        .insert(db.conn())
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("standing 规则插入失败"));
     }
 
     /// Ask 无决定：挂确认事件 actions（function_call_id 同键）+ 登记等待表 +
@@ -1573,11 +1727,12 @@ mod tests {
     #[tokio::test]
     async fn shell_ask_holds_with_confirmation_actions_and_pending_entry() {
         let tenant = uuid::Uuid::now_v7();
-        let gate = ask_gate(tenant).await;
+        let (gate, _db) = ask_gate(tenant).await;
         let inner = SpyTool::new();
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
+            audit: None,
         };
         let session = uuid::Uuid::now_v7();
         let ctx = AskCtx::new(tenant, session, "call-hold-1");
@@ -1621,11 +1776,12 @@ mod tests {
     #[tokio::test]
     async fn shell_ask_consumes_early_decision_and_executes() {
         let tenant = uuid::Uuid::now_v7();
-        let gate = ask_gate(tenant).await;
+        let (gate, _db) = ask_gate(tenant).await;
         let inner = SpyTool::new();
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
+            audit: None,
         };
         let session = uuid::Uuid::now_v7();
         // 先登记一条 pending 再回填（resume 重入前用户已批准的真实形态）
@@ -1677,11 +1833,12 @@ mod tests {
     #[tokio::test]
     async fn shell_ask_consumes_deny_decision() {
         let tenant = uuid::Uuid::now_v7();
-        let gate = ask_gate(tenant).await;
+        let (gate, _db) = ask_gate(tenant).await;
         let inner = SpyTool::new();
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
+            audit: None,
         };
         let session = uuid::Uuid::now_v7();
         let ctx0 = AskCtx::new(tenant, session, "call-deny");
@@ -1722,7 +1879,121 @@ mod tests {
         let res = tool
             .execute(ctx, serde_json::json!({ "command": "rm -rf /" }))
             .await;
-        assert!(res.is_err(), "Deny 决定必须短路为工具错误");
+        // 模型可见拒绝文案英文化锁定（登记项 4）：错误经回填进模型上下文，
+        // 英文简洁祈使句口径防中文文案回潮
+        match res {
+            Err(e) => assert!(
+                e.message.contains("Shell command denied by operator"),
+                "拒绝文案应为英文祈使句口径，实际 {}",
+                e.message
+            ),
+            Ok(_) => panic!("Deny 决定必须短路为工具错误"),
+        }
         assert!(!inner.was_called(), "Deny 决定不得执行内部工具");
+    }
+
+    /// standing 规则命中放行的审计透传（登记项 1）：Ask 分支 standing_allow 命中
+    /// → 直接放行执行内部工具 + 写一条审计（operation=shell.standing_allowed，
+    /// tenant/user 归属 + detail 载 tool/command）。放行不经审批卡、无人工动作痕迹，
+    /// 审计是唯一机器可读的放行痕迹（tracing 之外的结构化落点）。
+    #[tokio::test]
+    async fn shell_standing_allow_writes_audit_entry() {
+        let tenant = uuid::Uuid::now_v7();
+        let (gate, db) = ask_gate(tenant).await;
+        let inner = SpyTool::new();
+        let session = uuid::Uuid::now_v7();
+        let ctx = AskCtx::new(tenant, session, "call-standing-audit");
+        // standing 规则行的 user 归属锁定 ctx 身份（AskCtx 的 user_id 随机生成，
+        // 规则须落在同一 user 才会被 standing_allow 命中）
+        let user = uuid::Uuid::parse_str(ctx.user_id())
+            .ok()
+            .unwrap_or_else(|| panic!("ctx user id 非 UUID"));
+        seed_user(&db, tenant, user).await;
+        insert_standing_rule(&db, tenant, user, "cargo test --workspace").await;
+        let spy = AuditSpy::new();
+        let tool = super::ApprovalShellTool {
+            inner: inner.clone() as Arc<dyn adk_core::Tool>,
+            gate: gate.clone(),
+            audit: Some(spy.clone() as Arc<dyn http_api::audit::AuditRecorder>),
+        };
+        // 词级前缀命中 standing 规则（'cargo test --workspace' 前缀覆盖完整命令）
+        let out = tool
+            .execute(
+                ctx.clone(),
+                serde_json::json!({ "command": "cargo test --workspace" }),
+            )
+            .await
+            .ok()
+            .unwrap_or_else(|| panic!("standing 放行路径应执行内部工具"));
+        assert!(
+            out.get("echo").is_some(),
+            "standing 命中直接放行内部工具执行，实际 {out}"
+        );
+        assert!(inner.was_called(), "standing 命中放行内部工具");
+        assert!(
+            ctx.held_confirmation().is_none(),
+            "standing 放行不经审批卡（无确认事件 actions）"
+        );
+        // 审计透传断言：恰好一条，operation/归属/资源/detail 与放行事实对齐
+        let entries = spy.snapshot();
+        if entries.len() != 1 {
+            panic!("standing 放行应恰好落一条审计，实际 {} 条", entries.len());
+        }
+        let entry = &entries[0];
+        assert_eq!(
+            entry.operation, "shell.standing_allowed",
+            "审计操作名（域.动作 点分式风格）"
+        );
+        assert_eq!(entry.tenant_id, Some(tenant), "审计归属本租户");
+        assert_eq!(entry.user_id, Some(user), "审计归属会话属主（adk 身份）");
+        assert_eq!(entry.resource_type, "tool", "资源类型为工具面");
+        assert_eq!(entry.resource_id, Some(session), "资源定位到本会话");
+        assert_eq!(
+            entry
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("tool"))
+                .and_then(|v| v.as_str()),
+            Some("shell"),
+            "detail 载工具名"
+        );
+        assert_eq!(
+            entry
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("command"))
+                .and_then(|v| v.as_str()),
+            Some("cargo test --workspace"),
+            "detail 载放行命令（溯源事实）"
+        );
+    }
+
+    /// standing 规则未命中（规则不匹配 → 落原 Ask 挂起路径）不写审计——审计只
+    /// 记 standing 放行事实，挂起路径有人工确认动作痕迹兜底。
+    #[tokio::test]
+    async fn shell_ask_without_standing_hit_writes_no_audit() {
+        let tenant = uuid::Uuid::now_v7();
+        let (gate, _db) = ask_gate(tenant).await;
+        let spy = AuditSpy::new();
+        let inner = SpyTool::new();
+        let tool = super::ApprovalShellTool {
+            inner: inner.clone() as Arc<dyn adk_core::Tool>,
+            gate: gate.clone(),
+            audit: Some(spy.clone() as Arc<dyn http_api::audit::AuditRecorder>),
+        };
+        let session = uuid::Uuid::now_v7();
+        let ctx = AskCtx::new(tenant, session, "call-no-standing");
+        let out = tool
+            .execute(ctx, serde_json::json!({ "command": "rm -rf /tmp/x" }))
+            .await
+            .ok()
+            .unwrap_or_else(|| panic!("无规则命中应落 Ask 挂起响应"));
+        assert_eq!(
+            out.get("status").and_then(|v| v.as_str()),
+            Some("confirmation_pending"),
+            "未命中 standing 落挂起路径"
+        );
+        assert!(spy.snapshot().is_empty(), "挂起路径不写 standing 放行审计");
+        assert!(!inner.was_called(), "挂起态不得执行内部工具");
     }
 }
