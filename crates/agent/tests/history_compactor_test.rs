@@ -272,6 +272,22 @@ async fn processor_replaces_with_summary_when_shorter() {
         })
         .collect::<String>();
     assert!(prompt.contains("aaaa"), "prompt 含渲染历史：{prompt}");
+    // Claude Code 压缩模板升级锚点（P0a 笔记 2026-12-06）：no-tools guard /
+    // keep_recent 范围声明 / 结构化骨架段名 / 安全约束 verbatim / 跨会话归属
+    for anchor in [
+        "Do NOT call any tools",
+        "must NOT be summarized",
+        "Primary Request and Intent",
+        "All User Messages",
+        "verbatim",
+        "other sessions are that session's words",
+        "Current Work and Next Step",
+    ] {
+        assert!(
+            prompt.contains(anchor),
+            "摘要模板缺锚点 {anchor}：{prompt}"
+        );
+    }
 }
 
 #[tokio::test]
