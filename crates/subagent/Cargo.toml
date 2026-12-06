@@ -26,6 +26,8 @@ adk-session.workspace = true
 adk-runner.workspace = true
 # 标注联动（Task 3）：SubagentActivityHook 的 set/clear 标注通道
 session-store.workspace = true
+# fork 复制引擎（fork 计划 Task 2）：TranscriptStore read/append 复制原语
+transcript.workspace = true
 # host 治理参数（SubagentSection）
 config.workspace = true
 # notice 投递链（Task 3）：RunOutcomeSink 装饰器 + RunActivityHook 实现（goal trait）
