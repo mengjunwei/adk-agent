@@ -95,16 +95,13 @@ pub async fn patch_goal(
     };
     // 定位当前行（单会话单 goal；归属性已在 ensure_access 校验，行不存在按
     // 不可见处理——与 GET 的 None 空信封不同，PATCH 是操作，目标缺失报 404）
-    let Some(current) = goal_rt
-        .store
-        .get_for_session(p.tenant_id, session_id)
-        .await
-        .unwrap_or_else(|e| {
+    let current = match goal_rt.store.get_for_session(p.tenant_id, session_id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(util::AppError::NotFound, &new_trace_id()),
+        Err(e) => {
             tracing::warn!(error = %e, "goal 定位失败");
-            None
-        })
-    else {
-        return error_response(util::AppError::NotFound, &new_trace_id());
+            return error_response(e, &new_trace_id());
+        }
     };
     let goal_uid = match Uuid::parse_str(&current.goal_id) {
         Ok(id) => id,
@@ -115,10 +112,9 @@ pub async fn patch_goal(
             );
         }
     };
-    let cur_status = goal::GoalStatus::parse(&current.status);
-    // 恢复分派：请求 active 且此前非 active → resume_goal（解除暂停/死链补队列）
-    if req_status == Some(goal::GoalStatus::Active) && cur_status != Some(goal::GoalStatus::Active)
-    {
+    // 恢复分派：请求 active 一律走 resume_goal——其 active+在途分支幂等原样返回，
+    // 使 active 死链（续跑入队失败的残局）单步恢复可达（Task 7 审查登记项）
+    if req_status == Some(goal::GoalStatus::Active) {
         return match goal_rt.lifecycle.resume_goal(goal_uid).await {
             Ok(Some(snap)) => ok_json(snap),
             Ok(None) => error_response(util::AppError::NotFound, &new_trace_id()),
