@@ -7,6 +7,7 @@ pub mod health;
 pub mod mcp_servers;
 pub mod providers;
 pub mod rules;
+pub mod schedules;
 pub mod run;
 pub mod sessions;
 pub mod static_files;

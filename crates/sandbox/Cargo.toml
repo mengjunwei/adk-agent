@@ -14,13 +14,13 @@ util.workspace = true
 builtin-tools.workspace = true     # ShellExecutor trait 定义方（接口反转实现侧，L3→L2）
 async-trait.workspace = true
 tokio.workspace = true
+# 执行层委托（P0 best-practices 附录 B 决议）：ProcessBackend（Unix sh -c + enforcer 包裹）
+# 与 WindowsEnforcer::spawn_contained（restricted-token + Job Object），策略层仍在本 crate
+adk-sandbox.workspace = true
 
-# 平台后端按目标 OS 选择性链接（cfg(target_os) 薄路由的依赖面）
-[target.'cfg(target_os = "linux")'.dependencies]
-sandbox-linux.workspace = true
+[dev-dependencies]
+tempfile.workspace = true        # executor 集成测试的 cwd 临时目录
 
-[target.'cfg(target_os = "windows")'.dependencies]
-sandbox-windows.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-sandbox-macos.workspace = true
+# 说明：sandbox-linux / sandbox-windows / sandbox-macos 三个平台后端 crate 已随执行层
+# 迁移退出依赖图（探测与包裹改走 adk-sandbox 的 get_enforcer / WindowsEnforcer），
+# path 声明暂留 workspace.dependencies 待后续清理。

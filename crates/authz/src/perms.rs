@@ -8,6 +8,7 @@ pub const TENANT_MANAGE: &str = "tenant:manage";
 pub const RULES_MANAGE: &str = "rules:manage";
 pub const PROVIDER_MANAGE: &str = "provider:manage";
 pub const MCP_MANAGE: &str = "mcp:manage";
+pub const SCHEDULER_MANAGE: &str = "scheduler:manage";
 
 /// V1 全量清单（恒定播种；feature 关闭时该码无对应端点，设计 §1.3 连带行为矩阵）。
 pub const ALL: &[&str] = &[
@@ -18,4 +19,5 @@ pub const ALL: &[&str] = &[
     RULES_MANAGE,
     PROVIDER_MANAGE,
     MCP_MANAGE,
+    SCHEDULER_MANAGE,
 ];

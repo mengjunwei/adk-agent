@@ -104,7 +104,15 @@ async fn serve_solo(
     let leases: Arc<dyn agent::SessionLease> =
         Arc::new(agent::StoreSessionLease::new(Arc::clone(&lease_store)));
     // ⑦⑧ 域服务装配段（两分支共用，Task 11 防漂移）
-    let ds = build_domain_services(Arc::clone(&db), cache.clone(), pubsub, storage, leases).await?;
+    let ds = build_domain_services(
+        &cfg,
+        Arc::clone(&db),
+        cache.clone(),
+        pubsub,
+        storage,
+        leases,
+    )
+    .await?;
     let state = assemble_http_state(&cfg, Arc::clone(&db), cache, &ds);
 
     let app = http_api::build_router(state.clone());
@@ -186,6 +194,9 @@ pub(crate) struct DomainServices {
     pub sessions: Arc<session::SessionService>,
     pub agent: Arc<agent::AgentService>,
     pub approval_gate: Arc<approval::ApprovalGateImpl>,
+    /// scheduler 触发层（二期 P2）：cfg.scheduler.enabled 时装配（独立文件
+    /// adk-runs.db——与 runs 表同库，migrate 表名空间独立）
+    pub schedules: Option<Arc<dyn adk_core::ScheduleStore>>,
     pub key: Arc<dyn util_crypto::KeyProvider>,
     pub storage: storage::ObjectStorage,
     pub capabilities: Vec<String>,
@@ -201,6 +212,7 @@ pub(crate) struct DomainServices {
 /// （owner=发起用户 UUID），cluster 传 NodeScopedSessionLease（owner=节点 UUID，
 /// 硬要求② owner 口径统一）并复用同一实例给 SessionRouter：同 key 同互斥出口）。
 pub(crate) async fn build_domain_services(
+    cfg: &config::AppConfig,
     db: Arc<db_core::Database>,
     cache: Arc<dyn kv_core::Cache<String, String>>,
     pubsub: Arc<dyn kv_core::PubSub>,
@@ -234,7 +246,8 @@ pub(crate) async fn build_domain_services(
         default_tenant,
     ));
     // 沙箱调度 gate（ledger ⑥：第三层管线的白名单直判桥——复合命令先验 + 白名单 +
-    // 后端真沙箱三重判定在 SandboxExecutor::allows_direct；Windows 占位后端不直放）
+    // 真沙箱探测三重判定在 SandboxExecutor::allows_direct；探测即真沙箱性，探测失败
+    // fail-closed 不直放）
     #[cfg(feature = "sandbox")]
     approval::set_sandbox_gate(Arc::new(SandboxGateBridge::new()))
         .map_err(|e| util::AppError::Internal(e.to_string()))?;
@@ -317,7 +330,34 @@ pub(crate) async fn build_domain_services(
         leases,
         approval_timeout: std::time::Duration::from_secs(120),
         window_slot: Some(window_slot),
+        // board 域（二期 P4）：cfg.board.enabled 总开关——开则板工具/run 前注入全启
+        //（pending 通道随 BoardStore 存在），关则整体缺席（deviations 登记）
+        board: cfg
+            .board
+            .enabled
+            .then(|| Arc::new(board::BoardStore::new(db.as_ref().clone()))),
     }));
+    // board pending 清理（二期 P4）：每小时清 7 天前已消费通知。幂等无害，
+    // 多实例并发安全（各实例独立跑，DELETE 幂等），不进 Leader singleton 清单
+    if cfg.board.enabled {
+        let purge_db = db.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let store = board::BoardStore::new(purge_db.as_ref().clone());
+                let purged = store
+                    .purge_consumed_pending_before(
+                        chrono::Utc::now() - chrono::Duration::hours(24 * 7),
+                    )
+                    .await;
+                if purged > 0 {
+                    tracing::info!(purged, "board pending 已消费通知清理完成");
+                }
+            }
+        });
+    }
     // 能力清单（⑧ 段前半，随 feature 收敛；agent/auth 恒在）
     let mut capabilities = vec!["agent".to_string(), "auth".to_string()];
     #[cfg(feature = "mcp")]
@@ -337,6 +377,9 @@ pub(crate) async fn build_domain_services(
         sessions,
         agent,
         approval_gate,
+        // scheduler 触发层（二期 P2）：cfg.scheduler.enabled 时装配 SqliteScheduleStore
+        //（独立文件 cfg.scheduler.dsn 挂数据目录，migrate 自理；None=域关闭）
+        schedules: build_schedule_store(cfg).await,
         key,
         storage,
         capabilities,
@@ -346,6 +389,24 @@ pub(crate) async fn build_domain_services(
         #[cfg(feature = "attachments")]
         artifacts,
     })
+}
+
+/// scheduler 触发层存储装配（cfg.scheduler.enabled 门控；独立 SQLite 文件
+/// cfg.scheduler.dsn 挂数据目录，migrate 自理）。
+async fn build_schedule_store(
+    cfg: &config::AppConfig,
+) -> Option<Arc<dyn adk_core::ScheduleStore>> {
+    if !cfg.scheduler.enabled {
+        return None;
+    }
+    let store = adk_session::SqliteScheduleStore::new(&cfg.scheduler.dsn)
+        .await
+        .unwrap_or_else(|e| panic!("schedule store 构造失败（{}）：{}", cfg.scheduler.dsn, e.message));
+    store
+        .migrate()
+        .await
+        .unwrap_or_else(|e| panic!("schedule store migrate 失败：{e}"));
+    Some(Arc::new(store) as Arc<dyn adk_core::ScheduleStore>)
 }
 
 /// ⑧ http state 构造（原 serve ⑧ 段原样移入）：Inner 全字段 + 审计直填。
@@ -381,6 +442,7 @@ pub(crate) fn assemble_http_state(
         #[cfg(feature = "audit")]
         audit_query: Some(audit_impl.clone() as _),
         audit: Some(audit_impl as _),
+        schedules: ds.schedules.clone(),
         #[cfg(feature = "oidc")]
         oidc: None,
         // 测试支撑存储恒 None（生产装配；夹具形态见 http-api test_support，Task 13）
@@ -739,9 +801,9 @@ impl SandboxGateBridge {
 #[cfg(feature = "sandbox")]
 impl approval::SandboxGate for SandboxGateBridge {
     fn can_sandbox(&self, _tool: &str, cmd: &str) -> bool {
-        // 三重判定收口在 allows_direct：复合命令先验 → 白名单 → 后端真沙箱
-        //（sandboxed=true）；Windows 占位后端恒 false——占位降级直执不得与白名单
-        // 直放同时放开（fail-closed 交 Ask 人工裁决）
+        // 三重判定收口在 allows_direct：复合命令先验 → 白名单 → 真沙箱探测
+        //（执行层委托 adk-sandbox 后探测即真沙箱性——Windows restricted-token probe /
+        // Unix enforcer probe；探测失败 fail-closed → false 交 Ask 人工裁决）
         self.exec.allows_direct(cmd)
     }
 }

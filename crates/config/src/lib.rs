@@ -108,6 +108,36 @@ impl Default for TelemetrySection {
     }
 }
 
+/// scheduler 域配置（二期 P2 触发层）：驱动循环装配参数。
+/// 消费侧（worker 消费 enqueue 的 run）归 goal 域 worker（主控 Task 6 产物，
+/// 队列名中性 "tasks" 双方对齐）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct SchedulerSection {
+    /// 总开关：false 时全链零装配（无驱动循环、health capabilities 不带 scheduler 位）
+    pub enabled: bool,
+    /// durable run enqueue 队列名（中性 "tasks"——goal/scheduler 共享同一 worker）
+    pub queue: String,
+    /// 驱动循环空闲轮询间隔（毫秒）
+    pub poll_interval_ms: u64,
+    /// MissedFirePolicy::CatchUp 的补跑上限
+    pub catch_up_limit: u32,
+    /// schedule store 独立 SQLite 文件 DSN（与业务库物理隔离，双池裁决沿用）
+    pub dsn: String,
+}
+
+impl Default for SchedulerSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queue: "tasks".into(),
+            poll_interval_ms: 1_000,
+            catch_up_limit: 3,
+            dsn: "sqlite://data/adk-schedules.db?mode=rwc".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct AppConfig {
@@ -118,6 +148,20 @@ pub struct AppConfig {
     pub kv: Option<KvSection>,
     pub cluster: Option<ClusterSection>,
     pub telemetry: TelemetrySection,
+    /// scheduler 域（二期 P2 触发层）：默认关闭——enabled=true 时装配驱动循环
+    pub scheduler: SchedulerSection,
+    /// board 域（二期 board P4）：默认关闭——enabled=true 时装配板工具/消费注入
+    pub board: BoardSection,
+}
+
+/// board 域配置（二期 board P4）：开关语义只控制板工具与消费注入
+///（pending 通道与板域整体缺席的粒度权衡，登记 deviations——cortex 为
+/// "pending 恒用"三粒度）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct BoardSection {
+    /// 板工具 + 消费注入总开关（默认关闭，cortex BoardConfig.enabled 默认 false 同款）
+    pub enabled: bool,
 }
 
 /// 装载分层配置：默认值 → TOML 文件 → `ADK_` 前缀 env 覆盖（`__` 分层）。

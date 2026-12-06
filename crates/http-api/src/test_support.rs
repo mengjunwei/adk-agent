@@ -140,6 +140,7 @@ async fn minimal_inner() -> (Inner, Uuid) {
         // record 走中间件 None 短路、检索 404 兜底（§1.3 连带行为矩阵）；audit 装配在
         // server-core 直填（ledger ⑤）。
         audit_query: None,
+        schedules: None,
         audit: None,
         // OIDC 挂点（feature "oidc"）：测试固定未配置（None）
         #[cfg(feature = "oidc")]
@@ -229,6 +230,7 @@ pub fn mock_agent_echo(
         leases,
         approval_timeout: std::time::Duration::from_secs(30),
         window_slot: None,
+        board: None,
     }))
 }
 

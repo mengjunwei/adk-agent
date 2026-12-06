@@ -279,3 +279,4 @@ Claude Code 式"插件包"（plugin.json 清单 + 可安装分发）：**任何�
 | goal 无人值守 / scheduler 定时 / board | `DurableRunStore` / `ScheduleStore` / 无对应物（纯自建）——任务编排面全套接入细纲见 §12 | `adk-core run_store.rs:738-826`、`schedule.rs:703-756` | ⬜ 二期 P1/P2/P4 |
 | 三层护栏 | `guardrails` feature（input/output/tool） | `adk-agent guardrails.rs` | ⬜ 按需 |
 | prompt cache | runner 内建（按 agent key 创建/轮换） | `adk-runner runner.rs:1534-1637` | ✅ 随 Runner |
+| **沙箱执行层** | `adk-sandbox` 3.0.0（ProcessBackend + 三平台 OS enforcer 同名 feature + WasmBackend 全隔离 + egress-proxy + workspace-docker/E2B）——**2026-12-06 用户拍板迁移**：自研 sandbox 四件（519 行"最小可用"，D8 转向前 11-22 设计的遗留）执行层委托 adk-sandbox；策略层（has_shell_metachar/can_sandbox 白名单 + shell_rules 三层裁决）保留 | `adk-sandbox lib.rs`/`process.rs:136-200`（with_sandbox + get_enforcer + SandboxPolicyBuilder） | ⬜ 迁移中（Windows run_confined 形态单独验证） |

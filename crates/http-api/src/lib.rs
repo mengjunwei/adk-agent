@@ -161,6 +161,17 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             "/api/approval-rules/{id}",
             axum::routing::delete(routes::rules::delete_approval),
         )
+        // scheduler 管理面（scheduler:manage 门控；store 缺席 = "未启用"错误响应）
+        .route(
+            "/api/schedules",
+            get(routes::schedules::list).post(routes::schedules::upsert),
+        )
+        .route(
+            "/api/schedules/{id}",
+            get(routes::schedules::get_one)
+                .patch(routes::schedules::set_paused)
+                .delete(routes::schedules::delete),
+        )
         // 审计检索（audit:read；查询挂点接通归 Task 13，当前 404 兜底）
         .route("/api/audit-logs", get(routes::audit_logs::list))
         // 管理面（org:manage / tenant:manage 门控）

@@ -261,6 +261,7 @@ async fn setup(
         )))),
         approval_timeout: Duration::from_secs(30),
         window_slot: None,
+        board: None,
     }
 }
 

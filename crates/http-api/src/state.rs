@@ -28,6 +28,9 @@ pub struct Inner {
     /// audit crate 实现并经 server-core 直填——http-api 不反向依赖 audit crate）
     pub audit_query: Option<Arc<dyn crate::audit::AuditQueryProvider>>,
     pub audit: Option<Arc<dyn crate::audit::AuditRecorder>>, // server-core 装配直填（ledger ⑤）
+    /// scheduler 触发层（二期 P2）：管理面四端点映射 ScheduleStore trait；
+    /// None = cfg.scheduler.enabled=false（端点统一"未启用"响应）
+    pub schedules: Option<Arc<dyn adk_core::ScheduleStore>>,
     /// OIDC 实现方挂点（feature "oidc"；server-core 装配注入，None = 未配置）
     #[cfg(feature = "oidc")]
     pub oidc: Option<Arc<dyn authn::oidc::OidcProvider>>,

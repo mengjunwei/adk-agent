@@ -22,38 +22,16 @@ fn can_sandbox_whitelist_and_denylist() {
 }
 
 #[test]
-fn executor_routes_to_platform_backend() {
+fn executor_routes_to_adk_sandbox_enforcer() {
+    // 执行层委托 adk-sandbox 后：探测成功 → 平台 enforcer 名；失败 → unavailable
+    //（旧三平台占位名 windows-restricted/bwrap/landlock/macos-seatbelt 形态已移除）
     let ex = SandboxExecutor::current();
     let name = ex.backend_name();
-    assert!(
-        matches!(
-            name,
-            "bwrap" | "landlock" | "windows-restricted" | "macos-seatbelt"
-        ),
-        "三平台薄路由必须命中已知后端：{name}"
-    );
-}
-
-#[test]
-fn wrapped_command_preserves_target() {
-    let ex = SandboxExecutor::current();
-    let args = vec!["status".to_string(), "--short".to_string()];
-    match ex.wrap_command("git", &args) {
-        Ok(w) => {
-            // 参数包可能前置平台包装参数，但原命令与参数必须完整保留
-            let joined = format!("{} {}", w.program, w.args.join(" "));
-            assert!(joined.contains("git"), "目标命令保留：{joined}");
-            assert!(joined.contains("status --short"), "目标参数保留：{joined}");
-        }
-        Err(e) => {
-            // 后端不可用（如无 bwrap 且未启用 landlock）必须显式错误而非 panic
-            assert!(!format!("{e}").is_empty());
-        }
+    assert_eq!(ex.available(), name != "unavailable", "探测与后端名必须一致");
+    if ex.available() {
+        assert!(
+            matches!(name, "bubblewrap" | "seatbelt" | "restricted-token"),
+            "可用后端必须是 adk-sandbox enforcer 名：{name}"
+        );
     }
-}
-
-#[test]
-fn wrap_unknown_target_is_rejected() {
-    let ex = SandboxExecutor::current();
-    assert!(ex.wrap_command("", &[]).is_err(), "空命令必须拒绝");
 }

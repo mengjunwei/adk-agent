@@ -167,6 +167,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "sqlx",
  "tracing",
  "uuid",
 ]
@@ -287,6 +288,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "attachments",
+ "board",
  "builtin-tools",
  "chrono",
  "config",
@@ -1122,6 +1124,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
 dependencies = [
  "objc2",
+]
+
+[[package]]
+name = "board"
+version = "0.1.0"
+dependencies = [
+ "adk-core",
+ "async-trait",
+ "chrono",
+ "config",
+ "db-core",
+ "db-entities",
+ "db-migration",
+ "futures",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "util",
+ "uuid",
 ]
 
 [[package]]
@@ -5782,11 +5805,10 @@ dependencies = [
 name = "sandbox"
 version = "0.1.0"
 dependencies = [
+ "adk-sandbox",
  "async-trait",
  "builtin-tools",
- "sandbox-linux",
- "sandbox-macos",
- "sandbox-windows",
+ "tempfile",
  "tokio",
  "util",
 ]
@@ -5819,6 +5841,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "scheduler"
+version = "0.1.0"
+dependencies = [
+ "adk-core",
+ "adk-session",
+ "chrono",
+ "config",
+ "futures",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "util",
+ "uuid",
 ]
 
 [[package]]
@@ -6331,6 +6370,7 @@ name = "server-core"
 version = "0.1.0"
 dependencies = [
  "adk-core",
+ "adk-session",
  "agent",
  "approval",
  "artifact",
@@ -6340,6 +6380,7 @@ dependencies = [
  "authn",
  "authz",
  "axum",
+ "board",
  "builtin-tools",
  "bus",
  "chrono",

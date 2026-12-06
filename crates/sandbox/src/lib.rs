@@ -1,15 +1,15 @@
-//! 执行沙箱：策略接口 + cfg(target_os) 薄路由。平台差异全部下沉到 sandbox-linux /
-//! sandbox-windows / sandbox-macos 三个后端 crate（V1 各自最小可用实现），本 crate 只做
-//! 统一入口与白名单判定——approval 第三层（沙箱调度）与工具执行层消费。
+//! 执行沙箱：策略接口 + adk-sandbox 执行层委托（P0 best-practices 附录 B 决议）。
+//! 平台差异（Seatbelt/bubblewrap/restricted-token enforcer）全部下沉 adk-sandbox
+//! 3.0.0，本 crate 保留统一入口、shell 元字符/白名单准入判定（"哪些命令可进沙箱"
+//! 的策略层，adk-sandbox 不管准入）与真沙箱探测——approval 第三层（沙箱调度）与
+//! 工具执行层消费。
 //!
-//! 依赖方向说明：后端 crate 只依赖 util（避免 sandbox ↔ 后端循环依赖），
-//! [`PlatformSandbox`] 契约由本 crate 尾部的 cfg 适配模块为各后端固有 API 落地，
-//! 公开 API（`sandbox::PlatformSandbox` / `sandbox::WrappedCommand`）不受影响。
+//! 说明：sandbox-linux / sandbox-windows / sandbox-macos 三个平台后端 crate 已随执行
+//! 层迁移退出依赖图（探测改走 adk-sandbox 的 get_enforcer / WindowsEnforcer probe），
+//! 目录暂留待后续清理。
 pub mod executor;
 
 pub use executor::SandboxShellExecutor;
-
-use util::{AppError, AppResult};
 
 /// shell 元字符检测（复合命令先验的事实源；与 approval 域 has_shell_metachar 同一
 /// 集合口径，两处互指防漂移）：`;` `|`（含 `||`）`&`（含 `&&`/后台执行）反引号
@@ -46,152 +46,82 @@ pub fn can_sandbox(cmd: &str) -> bool {
     }
 }
 
-/// 平台后端统一契约（三平台 crate 经本 crate 的 cfg 适配模块实现）。
-pub trait PlatformSandbox: Send + Sync {
-    fn name(&self) -> &'static str;
-    /// 后端在当前机器是否可用（如 bwrap 未安装、seatbelt 被禁用时 false）。
-    fn available(&self) -> bool;
-    /// 把目标命令包裹为沙箱执行形态（参数包或进程内限制标记）。
-    fn wrap(&self, cmd: &str, args: &[String]) -> AppResult<WrappedCommand>;
-}
-
-#[derive(Debug, Clone)]
-pub struct WrappedCommand {
-    pub program: String,
-    pub args: Vec<String>,
-    /// false=后端降级直执（V1 占位实现允许，执行层记录审计标记）
-    pub sandboxed: bool,
-}
-
-pub struct SandboxExecutor {
-    backend: Box<dyn PlatformSandbox>,
-}
+/// 平台探测/直判统一入口（server-core SandboxGateBridge 与执行层共用）。
+/// 执行层委托 adk-sandbox 后，本类型只剩"真沙箱探测 + 白名单直判"，不再产出包裹
+/// 参数包（WrappedCommand 形态随迁移移除——包裹由 adk-sandbox 的 enforcer 内部完成）。
+pub struct SandboxExecutor;
 
 impl SandboxExecutor {
-    /// cfg(target_os) 薄路由：按编译目标选择平台后端。
+    /// cfg(target_os) 薄路由：按编译目标选平台探测路径。
     pub fn current() -> Self {
-        #[cfg(target_os = "linux")]
-        let backend: Box<dyn PlatformSandbox> = Box::new(sandbox_linux::LinuxSandbox::new());
-        #[cfg(target_os = "windows")]
-        let backend: Box<dyn PlatformSandbox> = Box::new(sandbox_windows::WindowsSandbox::new());
-        #[cfg(target_os = "macos")]
-        let backend: Box<dyn PlatformSandbox> = Box::new(sandbox_macos::MacOsSandbox::new());
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         compile_error!("adk-agent V1 仅支持 linux/windows/macos 三平台沙箱后端");
-        Self { backend }
+        Self
     }
 
+    /// 后端名（探测成功时为 adk-sandbox enforcer 名，失败为 "unavailable"）。
     pub fn backend_name(&self) -> &'static str {
-        self.backend.name()
+        if !self.available() {
+            return "unavailable";
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "bubblewrap"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "seatbelt"
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "restricted-token"
+        }
     }
 
-    pub fn wrap_command(&self, cmd: &str, args: &[String]) -> AppResult<WrappedCommand> {
-        if cmd.is_empty() {
-            return Err(AppError::Invalid("沙箱目标命令为空".into()));
+    /// 后端在当前机器是否可用（真沙箱探测，结果每进程缓存一次）。
+    pub fn available(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            windows_probe()
         }
-        if !self.backend.available() {
-            // 后端不可用归沙箱域故障（错误码 9101 SANDBOX_FAILURE），非 9001 兜底
-            return Err(AppError::Sandbox(format!(
-                "沙箱后端不可用：{}",
-                self.backend.name()
-            )));
+        #[cfg(not(target_os = "windows"))]
+        {
+            unix_probe()
         }
-        self.backend.wrap(cmd, args)
     }
 
     /// 白名单直判准入（ledger ⑥：审批第三层沙箱调度装配桥的实现底座）——三重判定
     /// 全过才放行直判：
     /// ① 复合命令先验（元字符 → false）；
     /// ② 命令白名单命中；
-    /// ③ 后端真沙箱（wrap 产出 `sandboxed=true`；Windows 受限令牌占位后端恒
-    ///    `sandboxed=false` → false，"占位降级直执"不得与白名单直放同时放开）。
-    /// 任何 wrap/后端错误同样 false（fail-closed，交上层 Ask 人工裁决）。
+    /// ③ 真沙箱探测通过（迁移后由 adk-sandbox enforcer probe 承担：探测即真沙箱性，
+    ///    无降级直执形态；探测失败 fail-closed → false，交上层 Ask 人工裁决）。
     pub fn allows_direct(&self, cmd: &str) -> bool {
-        if !can_sandbox(cmd) {
-            return false;
-        }
-        let mut parts = cmd.split_whitespace();
-        let Some(head) = parts.next() else {
-            return false;
-        };
-        let args: Vec<String> = parts.map(str::to_string).collect();
-        self.backend.available() && self.backend.wrap(head, &args).is_ok_and(|w| w.sandboxed)
+        can_sandbox(cmd) && self.available()
     }
 }
 
-#[cfg(target_os = "linux")]
-mod backend_linux {
-    use super::{PlatformSandbox, WrappedCommand};
-    use util::AppResult;
-
-    impl PlatformSandbox for sandbox_linux::LinuxSandbox {
-        fn name(&self) -> &'static str {
-            sandbox_linux::LinuxSandbox::name(self)
-        }
-
-        fn available(&self) -> bool {
-            sandbox_linux::LinuxSandbox::available(self)
-        }
-
-        fn wrap(&self, cmd: &str, args: &[String]) -> AppResult<WrappedCommand> {
-            let w = sandbox_linux::LinuxSandbox::wrap(self, cmd, args)?;
-            Ok(WrappedCommand {
-                program: w.program,
-                args: w.args,
-                sandboxed: w.sandboxed,
-            })
-        }
-    }
+/// Unix 探测：`get_enforcer()` 内含 probe（Linux 起 bwrap 验命名空间可用、macOS 验
+/// seatbelt 在场），结果每进程缓存一次——probe 会 spawn 探测进程，不能每命令重跑。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unix_probe() -> bool {
+    use std::sync::OnceLock;
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    *PROBE.get_or_init(|| adk_sandbox::get_enforcer().is_ok())
 }
 
+/// Windows 探测：`WindowsEnforcer::probe_confined`（spawn 一条受限令牌 cmd /d /c
+/// exit 0 验证工作路径真的能 confinement），结果每进程缓存一次——probe 启动真实
+/// 进程，不能每命令重跑。
 #[cfg(target_os = "windows")]
-mod backend_windows {
-    use super::{PlatformSandbox, WrappedCommand};
-    use util::AppResult;
-
-    impl PlatformSandbox for sandbox_windows::WindowsSandbox {
-        fn name(&self) -> &'static str {
-            sandbox_windows::WindowsSandbox::name(self)
-        }
-
-        fn available(&self) -> bool {
-            sandbox_windows::WindowsSandbox::available(self)
-        }
-
-        fn wrap(&self, cmd: &str, args: &[String]) -> AppResult<WrappedCommand> {
-            let w = sandbox_windows::WindowsSandbox::wrap(self, cmd, args)?;
-            Ok(WrappedCommand {
-                program: w.program,
-                args: w.args,
-                sandboxed: w.sandboxed,
-            })
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod backend_macos {
-    use super::{PlatformSandbox, WrappedCommand};
-    use util::AppResult;
-
-    impl PlatformSandbox for sandbox_macos::MacOsSandbox {
-        fn name(&self) -> &'static str {
-            sandbox_macos::MacOsSandbox::name(self)
-        }
-
-        fn available(&self) -> bool {
-            sandbox_macos::MacOsSandbox::available(self)
-        }
-
-        fn wrap(&self, cmd: &str, args: &[String]) -> AppResult<WrappedCommand> {
-            let w = sandbox_macos::MacOsSandbox::wrap(self, cmd, args)?;
-            Ok(WrappedCommand {
-                program: w.program,
-                args: w.args,
-                sandboxed: w.sandboxed,
-            })
-        }
-    }
+fn windows_probe() -> bool {
+    use std::sync::OnceLock;
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    *PROBE.get_or_init(|| {
+        adk_sandbox::sandbox::windows::WindowsEnforcer::new()
+            .probe_confined()
+            .is_ok()
+    })
 }
 
 #[cfg(test)]
@@ -224,20 +154,35 @@ mod tests {
 
     #[test]
     fn allows_direct_requires_real_sandbox_backend() {
-        // ledger ⑥：Windows 受限令牌占位 wrap 恒 sandboxed=false → 白名单直判
-        // 不得放行（"占位降级直执"与"白名单直放"不得同时放开）；其余平台 wrap
-        // 失败（如 landlock fail-closed）同样 false——fail-closed 交上层 Ask。
+        // 迁移后三重判定：元字符先验 → 白名单 → 真沙箱探测（探测即真沙箱性，无
+        // 降级直执形态）；探测失败 fail-closed → false 交上层 Ask。
         let exec = SandboxExecutor::current();
-        // 白名单命令在占位后端（Windows）/真后端（bwrap/seatbelt）下的允许面：
-        // 占位后端必须 false
-        let allowed = exec.allows_direct("git status");
-        if exec.backend_name() == "windows-restricted" {
-            assert!(!allowed, "占位后端不得与白名单直放同时放开");
-        }
+        assert_eq!(
+            exec.allows_direct("git status"),
+            exec.available(),
+            "白名单命令直判必须与真沙箱探测一致"
+        );
         // 非白名单命令任何后端都不得直判
         assert!(!exec.allows_direct("rm -rf /"));
         assert!(!exec.allows_direct("ls; shutdown /r"));
         // 空命令
         assert!(!exec.allows_direct(""));
+    }
+
+    #[test]
+    fn backend_name_reflects_probe() {
+        // 探测成功 → adk-sandbox enforcer 名；失败 → unavailable（不再有占位名）
+        let exec = SandboxExecutor::current();
+        let name = exec.backend_name();
+        if exec.available() {
+            #[cfg(target_os = "linux")]
+            assert_eq!(name, "bubblewrap");
+            #[cfg(target_os = "macos")]
+            assert_eq!(name, "seatbelt");
+            #[cfg(target_os = "windows")]
+            assert_eq!(name, "restricted-token");
+        } else {
+            assert_eq!(name, "unavailable");
+        }
     }
 }

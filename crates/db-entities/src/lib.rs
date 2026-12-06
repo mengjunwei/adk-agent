@@ -8,6 +8,7 @@ pub mod api_tokens;
 pub mod approval_rules;
 pub mod attachments;
 pub mod audit_logs;
+pub mod board;
 pub mod grants;
 pub mod leases;
 pub mod llm_models;
