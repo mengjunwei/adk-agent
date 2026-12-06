@@ -71,6 +71,56 @@ pub struct BoardDispatcher {
     auto_consume: AutoConsumeMode,
 }
 
+/// [`board::PostDispatchHook`] 适配层（装配接线形态）：板投递同步回调 → 三态
+/// 分派 fire-and-forget（BusGoalSink 同款 spawn 形态——分派是加速器，pending
+/// 表事实源兜底恒在；失败仅 log 不影响投递结果）。
+pub struct DispatcherHook {
+    dispatcher: Arc<BoardDispatcher>,
+}
+
+impl DispatcherHook {
+    pub fn new(dispatcher: Arc<BoardDispatcher>) -> Self {
+        Self { dispatcher }
+    }
+}
+
+impl board::PostDispatchHook for DispatcherHook {
+    fn after_post(
+        &self,
+        target_session: &str,
+        from_session: &str,
+        channel: &str,
+        preview: &str,
+        chain_depth: u8,
+    ) {
+        let (Ok(target), Ok(from)) = (
+            Uuid::parse_str(target_session),
+            Uuid::parse_str(from_session),
+        ) else {
+            tracing::warn!(
+                target = %target_session,
+                "板投递目标身份非法 UUID（分派跳过，落板兜底）"
+            );
+            return;
+        };
+        let dispatcher = self.dispatcher.clone();
+        let channel = channel.to_string();
+        let preview = preview.to_string();
+        tokio::spawn(async move {
+            let action = dispatcher
+                .dispatch(BoardDispatchNotice {
+                    target_session: target,
+                    from_session: from,
+                    channel,
+                    preview,
+                    chain_depth,
+                })
+                .await;
+            tracing::debug!(target = %target, ?action, "板投递分派完成");
+        });
+    }
+}
+
 impl BoardDispatcher {
     pub fn new(
         runs: Arc<dyn DurableRunStore>,

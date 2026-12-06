@@ -400,6 +400,11 @@ pub(crate) async fn build_domain_services(
     capabilities.push("approval".into());
     #[cfg(feature = "sandbox")]
     capabilities.push("sandbox".into());
+    // board 域能力位（协议 v3）：板工具面在即上报（实时分派是增强——goal 未
+    // 装配时 hook 缺席降级纯落板，能力位不因此收缩）
+    if cfg.board.enabled {
+        capabilities.push(wire::CAPABILITY_BOARD.into());
+    }
     Ok(DomainServices {
         bus,
         auth,
@@ -851,18 +856,39 @@ pub(crate) async fn assemble_goal_for_serve(
             return Ok(None);
         }
     };
-    assemble_goal(
+    // B4-b 装配接线：goal lifecycle 在手 → board 投递接三态分派（board.enabled
+    // 且装配成功才接——hook 缺席 = 纯落板兜底形态，投递路径不受影响；goal 未
+    // 启用时无无人值守停靠轮，分派退化无副作用）。runs 在 move 进 assemble_goal
+    // 前 clone 一份供分派器判定源使用（同 store 双句柄——判定与消费同库一致）。
+    let assembly = assemble_goal(
         GoalAssemblyInput {
             cfg,
             db: Arc::clone(db),
             storage: ds.storage.clone(),
             bus: ds.bus.clone(),
-            runs,
+            runs: runs.clone(),
             runner_factory: factory,
         },
         shutdown,
     )
-    .await
+    .await?;
+    if let (Some(assembly), Some(board_store)) =
+        (assembly.as_ref(), ds.agent.deps().board.as_ref())
+    {
+        let dispatcher = Arc::new(
+            board_dispatch::BoardDispatcher::new(
+                runs,
+                ds.bus.clone(),
+                assembly.lifecycle.clone() as Arc<dyn board_dispatch::ParkedRunWaker>,
+                cfg.board.auto_consume,
+            ),
+        );
+        board_store.set_dispatch_hook(Arc::new(board_dispatch::DispatcherHook::new(
+            dispatcher,
+        )));
+        tracing::info!("board 实时分派已接线（wake 原语复用 goal lifecycle）");
+    }
+    Ok(assembly)
 }
 
 /// serve 排空后收割 goal worker 任务（关停协作收尾：run_loop 已随 shutdown 自退

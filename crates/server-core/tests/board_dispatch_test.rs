@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use adk_core::{DurableRunStore, NewRun, OnConflict};
 use adk_session::SqliteRunStore;
+use board::PostDispatchHook;
 use bus::EventBus;
 use config::AutoConsumeMode;
 use server_core::board_dispatch::{BoardDispatchNotice, BoardDispatcher, ParkedRunWaker};
@@ -247,4 +248,55 @@ async fn idle_auto_downgrades_to_notify_only() {
     );
     let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
     assert!(calls.is_empty(), "降级路径不得 wake");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 5：DispatcherHook 适配层（board::PostDispatchHook → 分派器 fire-and-forget，
+// 装配接线形态——server-core serve 段经此 hook 把板投递接到三态分派）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dispatcher_hook_routes_after_post_to_dispatch() {
+    let runs = sqlite_runs().await;
+    let waker = Arc::new(FakeWaker::default());
+    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let dispatcher = Arc::new(server_core::board_dispatch::BoardDispatcher::new(
+        runs.clone(),
+        EventBus::new(mem.clone()),
+        waker.clone(),
+        AutoConsumeMode::NotifyOnly,
+    ));
+    let hook = server_core::board_dispatch::DispatcherHook::new(dispatcher);
+
+    // 空闲会话 + NotifyOnly：after_post → 分派 publish（bus 可收）+ waker 零调用
+    let session = Uuid::now_v7();
+    let sub_bus = EventBus::new(mem);
+    let mut rx = sub_bus
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+
+    // PostDispatchHook 是同步 trait：fire-and-forget spawn——调用后轮询等待分派落地
+    hook.after_post(
+        &session.to_string(),
+        &Uuid::now_v7().to_string(),
+        "general",
+        "钩子预览",
+        0,
+    );
+    let mut notified = false;
+    for _ in 0..200 {
+        if tokio::time::timeout(Duration::from_millis(10), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            notified = true;
+            break;
+        }
+    }
+    assert!(notified, "hook 调用应触发分派 publish（2s 轮询窗口内可达）");
+    let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(calls.is_empty(), "空闲 NotifyOnly 场景 hook 不应触发 wake");
 }
