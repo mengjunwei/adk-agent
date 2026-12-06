@@ -14,6 +14,9 @@ pub const PROTOCOL_VERSION: u32 = 3;
 /// health capabilities 能力名常量：goal 无人值守（装配在 server-core Task 9 接线，
 /// `GoalSection.enabled` 时上报；disabled 时全链零装配、capabilities 不带 goal）。
 pub const CAPABILITY_GOAL: &str = "goal";
+/// board 域能力名（协议 v3，B4-b §9.4：cfg.board.enabled 时上报——板工具面在；
+/// 实时分派是增强，goal 未装配时 hook 缺席降级纯落板，能力位不因此收缩）。
+pub const CAPABILITY_BOARD: &str = "board";
 
 pub use dto::{
     ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, GoalSnapshot,

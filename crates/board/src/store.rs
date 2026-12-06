@@ -87,11 +87,23 @@ pub trait PostDispatchHook: Send + Sync {
 }
 
 /// 板存储句柄（db 连接 + 全部 SQL）。
-#[derive(Clone)]
 pub struct BoardStore {
     db: db_core::Database,
-    /// 投递分派钩子（None = 纯落板——B4-a 兼容形态；server-core 装配注入）。
-    dispatch_hook: Option<std::sync::Arc<dyn PostDispatchHook>>,
+    /// 投递分派钩子（None = 纯落板——B4-a 兼容形态）。RwLock 支持装配期后置
+    /// 注入（server-core serve 段 goal lifecycle 装配完成后 setter——构造顺序：
+    /// board store 先于 goal lifecycle，builder 形态无法覆盖该顺序）。
+    dispatch_hook: std::sync::RwLock<Option<std::sync::Arc<dyn PostDispatchHook>>>,
+}
+
+impl Clone for BoardStore {
+    /// 手动 Clone：hook 不随 clone 传递（clone 出的实例从纯落板起步，需要分派
+    /// 的实例自行 set——purge 后台任务的独立构造天然 None）。
+    fn clone(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            dispatch_hook: std::sync::RwLock::new(None),
+        }
+    }
 }
 
 impl std::fmt::Debug for BoardStore {
@@ -106,14 +118,35 @@ impl BoardStore {
     pub fn new(db: db_core::Database) -> Self {
         Self {
             db,
-            dispatch_hook: None,
+            dispatch_hook: std::sync::RwLock::new(None),
         }
     }
 
-    /// 注入投递分派钩子（B4-b：server-core 装配三态分派器实现本 trait）。
+    /// 注入投递分派钩子（builder 形态——测试直构场景；装配期后置注入用
+    /// [`Self::set_dispatch_hook`]）。
     pub fn with_dispatch_hook(mut self, hook: std::sync::Arc<dyn PostDispatchHook>) -> Self {
-        self.dispatch_hook = Some(hook);
+        *self
+            .dispatch_hook
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
         self
+    }
+
+    /// 装配期后置注入（server-core serve 段：goal lifecycle 装配完成、分派器
+    /// 句柄齐备后调用——此前的投递按纯落板兜底，注入后新投递即走分派）。
+    pub fn set_dispatch_hook(&self, hook: std::sync::Arc<dyn PostDispatchHook>) {
+        *self
+            .dispatch_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// 读取当前 hook（投递路径调用点；None = 纯落板）。
+    fn dispatch_hook(&self) -> Option<std::sync::Arc<dyn PostDispatchHook>> {
+        self.dispatch_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn conn(&self) -> &DatabaseConnection {
@@ -419,7 +452,7 @@ impl BoardStore {
                         .await
                     {
                         Ok(()) => {
-                            if let Some(hook) = &self.dispatch_hook {
+                            if let Some(hook) = self.dispatch_hook() {
                                 // depth=0：唤醒环链路计数只对自动消费链路累加（§9.2）
                                 hook.after_post(target, &author_session, &channel, &preview, 0);
                             }

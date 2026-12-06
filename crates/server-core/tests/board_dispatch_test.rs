@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use adk_core::{DurableRunStore, NewRun, OnConflict};
 use adk_session::SqliteRunStore;
+use board::PostDispatchHook;
 use bus::EventBus;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, Set};
 use config::AutoConsumeMode;
 use server_core::board_dispatch::{BoardDispatchNotice, BoardDispatcher, ParkedRunWaker};
 use uuid::Uuid;
@@ -53,7 +55,7 @@ fn dispatcher(
     waker: Arc<FakeWaker>,
     auto: AutoConsumeMode,
 ) -> BoardDispatcher {
-    BoardDispatcher::new(runs, EventBus::new(mem), waker, auto)
+    BoardDispatcher::new(runs, EventBus::new(mem), waker, auto, "tasks", None)
 }
 
 /// 通知样本（target/from/channel/preview/depth）。
@@ -230,7 +232,8 @@ async fn idle_notify_only_publishes_without_consume() {
     );
 }
 
-/// 用例 4：空闲 + Auto（consume run 未接线）→ 降级 NotifyOnly 行为 + publish。
+/// 用例 4：空闲 + Auto 但身份解析源未装配（db=None）→ 降级 NotifyOnly
+///（publish 保留、无 run 入队、无 wake）。
 #[tokio::test]
 async fn idle_auto_downgrades_to_notify_only() {
     let runs = sqlite_runs().await;
@@ -242,9 +245,251 @@ async fn idle_auto_downgrades_to_notify_only() {
     let action = dsp.dispatch(notice(session, Uuid::now_v7())).await;
     assert_eq!(
         action,
-        server_core::board_dispatch::DispatchAction::DowngradedAuto,
-        "Auto 档 consume run 未接线应显式降级（可观测）"
+        server_core::board_dispatch::DispatchAction::Notified,
+        "Auto 档身份解析源缺失应降级 NotifyOnly（可观测）"
     );
     let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
     assert!(calls.is_empty(), "降级路径不得 wake");
+    // 无 run 入队（RunFilter 全队列查）
+    let listed = runs
+        .list(adk_core::RunFilter::default())
+        .await
+        .unwrap_or_default();
+    assert!(listed.is_empty(), "降级路径不得 enqueue consume run");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 5：DispatcherHook 适配层（board::PostDispatchHook → 分派器 fire-and-forget，
+// 装配接线形态——server-core serve 段经此 hook 把板投递接到三态分派）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dispatcher_hook_routes_after_post_to_dispatch() {
+    let runs = sqlite_runs().await;
+    let waker = Arc::new(FakeWaker::default());
+    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let dispatcher = Arc::new(server_core::board_dispatch::BoardDispatcher::new(
+        runs.clone(),
+        EventBus::new(mem.clone()),
+        waker.clone(),
+        AutoConsumeMode::NotifyOnly,
+        "tasks",
+        None,
+    ));
+    let hook = server_core::board_dispatch::DispatcherHook::new(dispatcher);
+
+    // 空闲会话 + NotifyOnly：after_post → 分派 publish（bus 可收）+ waker 零调用
+    let session = Uuid::now_v7();
+    let sub_bus = EventBus::new(mem);
+    let mut rx = sub_bus
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+
+    // PostDispatchHook 是同步 trait：fire-and-forget spawn——调用后轮询等待分派落地
+    hook.after_post(
+        &session.to_string(),
+        &Uuid::now_v7().to_string(),
+        "general",
+        "钩子预览",
+        0,
+    );
+    let mut notified = false;
+    for _ in 0..200 {
+        if tokio::time::timeout(Duration::from_millis(10), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            notified = true;
+            break;
+        }
+    }
+    assert!(notified, "hook 调用应触发分派 publish（2s 轮询窗口内可达）");
+    let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(calls.is_empty(), "空闲 NotifyOnly 场景 hook 不应触发 wake");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 6/7：Auto 档 consume run（互审契约 2026-12-06 六条）+ 唤醒环上限（§9.2）。
+// ---------------------------------------------------------------------------
+
+/// 业务库夹具：test_sqlite + 全表迁移 + seed 租户/用户/会话（身份解析数据源）。
+async fn business_db_with_session() -> (db_core::Database, Uuid) {
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("test_sqlite 失败：{e:?}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+    let conn = db.conn();
+    let now = chrono::Utc::now();
+    let tenant = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    let tenant_row = db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set("board-dsp-t".into()),
+        brand_ref: Set(None),
+        created_at: Set(now),
+    };
+    tenant_row
+        .insert(conn)
+        .await
+        .unwrap_or_else(|e| panic!("造租户失败: {e}"));
+    let user_row = db_entities::users::ActiveModel {
+        id: Set(owner),
+        tenant_id: Set(tenant),
+        username: Set(Some("board-dsp-user".into())),
+        deleted_username: Set(None),
+        password_hash: Set("test-hash".into()),
+        display_name: Set("board-dsp-user".into()),
+        is_admin: Set(false),
+        created_at: Set(now),
+        deleted_at: Set(None),
+    };
+    user_row
+        .insert(conn)
+        .await
+        .unwrap_or_else(|e| panic!("造用户失败: {e}"));
+    let session = Uuid::now_v7();
+    let session_row = db_entities::sessions::ActiveModel {
+        id: Set(session),
+        tenant_id: Set(tenant),
+        owner_user_id: Set(owner),
+        title: Set(Some("board 分派测试会话".into())),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(now),
+        created_at: Set(now),
+        updated_at: Set(now),
+        archived_at: Set(None),
+    };
+    session_row
+        .insert(conn)
+        .await
+        .unwrap_or_else(|e| panic!("造会话失败: {e}"));
+    (db, session)
+}
+
+/// Auto 档分派器夹具（带业务库身份解析源 + 共享 tasks 队列）。
+fn auto_dispatcher(
+    runs: Arc<SqliteRunStore>,
+    mem: Arc<kv_memory::MemoryPubSub>,
+    waker: Arc<FakeWaker>,
+    db: db_core::Database,
+) -> BoardDispatcher {
+    BoardDispatcher::new(
+        runs,
+        EventBus::new(mem),
+        waker,
+        AutoConsumeMode::Auto,
+        "tasks",
+        Some(db),
+    )
+}
+
+/// 用例 6：空闲 + Auto → consume run 入队（互审契约断言：共享队列 tasks /
+/// 身份绑定 app_name=tenant+user_id=owner+session_id / concurrency_key 串行键 /
+/// input.source="board" / input.chain_depth 顶层内嵌 / target 仅记录值）。
+#[tokio::test]
+async fn idle_auto_enqueues_consume_run_with_identity_and_depth() {
+    let (db, session) = business_db_with_session().await;
+    let runs = sqlite_runs().await;
+    let waker = Arc::new(FakeWaker::default());
+    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let dsp = auto_dispatcher(runs.clone(), mem, waker.clone(), db);
+    let depth: u8 = 3;
+
+    let action = dsp
+        .dispatch(notice_with_depth(session, Uuid::now_v7(), depth))
+        .await;
+    assert_eq!(
+        action,
+        server_core::board_dispatch::DispatchAction::AutoConsumed,
+        "空闲 + Auto + 身份可得 → consume run 入队"
+    );
+
+    // run 断言（tasks 队列恰好 1 条，字段逐一对照互审契约）
+    let listed = runs
+        .list(adk_core::RunFilter::default().queue("tasks"))
+        .await
+        .unwrap_or_default();
+    assert_eq!(listed.len(), 1, "tasks 队列应恰 1 条 consume run");
+    let r = &listed[0];
+    assert_eq!(r.target, "board-consume", "target 仅记录值");
+    assert_eq!(r.session_id.as_deref(), Some(session.to_string()).as_deref());
+    assert_eq!(
+        r.concurrency_key.as_deref(),
+        Some(format!("session:{session}")).as_deref(),
+        "并发互斥键与 goal 轮同构"
+    );
+    assert_eq!(
+        r.input.get("source").and_then(serde_json::Value::as_str),
+        Some("board"),
+        "input.source 判别键"
+    );
+    assert_eq!(
+        r.input.get("chain_depth").and_then(serde_json::Value::as_u64),
+        Some(u64::from(depth)),
+        "chain_depth 顶层内嵌位（互审契约锁定）"
+    );
+    assert!(
+        r.input.get("text").and_then(serde_json::Value::as_str).is_some(),
+        "text 消费指令信封在位"
+    );
+    let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(calls.is_empty(), "空闲场景无停靠轮，waker 零调用");
+}
+
+/// 用例 7：唤醒环上限——depth 达 MAX_AUTO_WAKE_CHAIN(8) 转 ChainCapped（不
+/// enqueue 不 wake，publish 保留）；边界 depth=7 正常入队。
+#[tokio::test]
+async fn chain_depth_cap_blocks_auto_consume() {
+    let (db, session) = business_db_with_session().await;
+    let runs = sqlite_runs().await;
+    let waker = Arc::new(FakeWaker::default());
+    let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
+    let dsp = auto_dispatcher(runs.clone(), mem, waker.clone(), db);
+
+    // 边界内：depth=7 正常 AutoConsumed
+    let action = dsp
+        .dispatch(notice_with_depth(session, Uuid::now_v7(), 7))
+        .await;
+    assert_eq!(
+        action,
+        server_core::board_dispatch::DispatchAction::AutoConsumed,
+        "depth=7（<8）应正常入队"
+    );
+
+    // 达上限：depth=8 → ChainCapped（无第二条 run、无 wake）
+    let action = dsp
+        .dispatch(notice_with_depth(session, Uuid::now_v7(), 8))
+        .await;
+    assert_eq!(
+        action,
+        server_core::board_dispatch::DispatchAction::ChainCapped,
+        "depth=8（达 MAX_AUTO_WAKE_CHAIN）应转纯落板等人工"
+    );
+    let listed = runs
+        .list(adk_core::RunFilter::default().queue("tasks"))
+        .await
+        .unwrap_or_default();
+    assert_eq!(listed.len(), 1, "达上限不得新增 consume run");
+    let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(calls.is_empty(), "上限路径不得 wake");
+}
+
+/// 带深度样本（唤醒环链路计数——consume 轮回复投递时 +1 由调用侧传）。
+fn notice_with_depth(target: Uuid, from: Uuid, depth: u8) -> BoardDispatchNotice {
+    BoardDispatchNotice {
+        target_session: target,
+        from_session: from,
+        channel: "general".into(),
+        preview: "深度样本".into(),
+        chain_depth: depth,
+    }
 }

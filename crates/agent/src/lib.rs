@@ -4,6 +4,7 @@
 pub mod builder;
 pub mod compaction;
 pub mod deps;
+pub mod env_probe;
 pub mod history_compactor;
 pub mod hooks;
 pub mod identity;
