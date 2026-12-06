@@ -3,7 +3,7 @@
 //! unwrap/expect），杜绝假绿。
 use adk_core::{Content, Event, EventActions, LlmResponse};
 use adk_session::{CreateRequest, SessionService};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
 /// 组装 (svc, db, session_id)：seed FK 父行 → create 会话（append 的存在性前提）。
 async fn setup_with_session() -> (

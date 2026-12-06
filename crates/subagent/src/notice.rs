@@ -45,6 +45,9 @@ pub struct SubagentOutcomeSink {
     runs: Arc<dyn DurableRunStore>,
     steerer: Arc<dyn SessionSteerer>,
     sink: Arc<dyn SubagentEventSink>,
+    /// 预留：notice report 落会话历史通道（V1 未消费——Task 3 计划 §9.4 语义锁定，
+    /// 装配传入保持签名稳定；消费接线归后续 notice 持久化批次）。
+    #[allow(dead_code)]
     sessions: Arc<DbSessionService>,
     /// notice report 段截断上限（`SubagentSection.notice_max_chars`，默认 4000）。
     notice_max_chars: usize,

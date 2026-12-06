@@ -165,6 +165,7 @@ async fn goal_runtime(
         run_budget: config::GoalRunBudget::default(),
         target: "goal".into(),
         wait_until_secs: None,
+        activity_hook: None,
     };
     let store = std::sync::Arc::new(GoalStore::new(db.clone()));
     let lifecycle = std::sync::Arc::new(goal::GoalLifecycle::new(
