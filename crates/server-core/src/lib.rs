@@ -1455,8 +1455,9 @@ pub(crate) async fn production_goal_runner_factory(
         // instruction 组装（无人值守语义段）：基础指令 + 审批双档语义（approval
         // 档位告知模型停靠行为预期——pause 无时限等人工 / wait 控时自然恢复）
         // + 子代理委托纪律（host Some 时——与 attended 链同一 volatile 条件段，
-        // 不碰 stable 前缀缓存）
-        let mut instruction = String::from("你是助手");
+        // 不碰 stable 前缀缓存）。模型可见文本英文（fff7bf5 用户拍板——终审
+        // I-1：基座原中文串违反口径，本行英文化）
+        let mut instruction = String::from("You are a helpful assistant.");
         if let Some(hint) = approval_hint {
             instruction.push_str("\n\n");
             instruction.push_str(hint);

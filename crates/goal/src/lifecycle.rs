@@ -102,20 +102,23 @@ pub fn round_budget(goal: &GoalSnapshot, cfg: &GoalWorkerConfig) -> RunBudget {
 
 /// 续跑 prompt（纯函数）：objective + 状态/剩余预算提示 + 上一轮摘要。
 /// 首轮与续跑轮同构（无上一轮结果时省略摘要段）。
+/// 模型可见文本英文（fff7bf5 用户拍板——终审 I-1：原中文模板违反口径）。
 #[must_use]
 pub fn continuation_prompt(goal: &GoalSnapshot, last_result: Option<&str>) -> String {
     let mut prompt = format!(
-        "【无人值守续跑】请继续推进以下目标，直到目标完成或预算耗尽；不要虚构新任务。\n目标：{}\n进度：已消耗 {} token",
+        "[Unattended continuation] Continue pursuing the following objective until it is \
+         complete or the budget is exhausted; do not invent new tasks.\nObjective: {}\n\
+         Progress: {} tokens consumed",
         goal.objective, goal.tokens_used
     );
     if let Some(token_budget) = goal.token_budget {
         let remaining = (token_budget - goal.tokens_used).max(0);
-        prompt.push_str(&format!("；剩余预算 {remaining} token"));
+        prompt.push_str(&format!("; {remaining} tokens of budget remaining"));
     }
     if let Some(last) = last_result.filter(|s| !s.is_empty()) {
-        prompt.push_str(&format!("\n上一轮结果：{last}"));
+        prompt.push_str(&format!("\nPrevious round result: {last}"));
     }
-    prompt.push_str("\n请继续执行。");
+    prompt.push_str("\nContinue executing.");
     prompt
 }
 
