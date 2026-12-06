@@ -50,20 +50,11 @@ pub struct GoalPatch {
 }
 
 /// POST body：objective 必填（域层 4096 上限由 lifecycle/store 校验），tokenBudget 可选。
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GoalCreate {
     pub objective: String,
     pub token_budget: Option<i64>,
-}
-
-impl Default for GoalCreate {
-    fn default() -> Self {
-        Self {
-            objective: String::new(),
-            token_budget: None,
-        }
-    }
 }
 
 /// POST：建目标并启动首轮无人值守轮（`GoalLifecycle::start_goal`）。
