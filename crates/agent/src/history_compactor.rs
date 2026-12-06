@@ -177,10 +177,14 @@ async fn compact_history(
         return Ok(history);
     }
 
-    // ⑥ 替换 = 摘要 system notice + 保留段；preamble 前置。
+    // ⑥ 替换 = 摘要引导行（cortex COMPACT_SUMMARY_PREFIX 逐字，user-role）+ 保留段；
+    // preamble 前置。摘要语言由摘要 LLM 按会话语言自主（模板不限定）。
     let mut out = Vec::with_capacity(preamble.len() + 1 + kept.len());
     out.extend_from_slice(preamble);
-    out.push(compaction_summary(&text));
+    out.push(Content::new("user").with_text(format!(
+        "{}\n{text}",
+        crate::prompts::COMPACT_SUMMARY_PREFIX
+    )));
     out.extend_from_slice(kept);
     Ok(out)
 }

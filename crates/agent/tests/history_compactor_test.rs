@@ -160,8 +160,8 @@ async fn processor_preserves_system_preamble() {
         .await
         .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     assert!(
-        adk_core::history::is_system_notice(&out[0]) || out[0].role == "system",
-        "返回仍以原 system 条目开头：{:?}",
+        out[0].role == "system" && text_of(&out[0]) == "系统指令（永不压缩）",
+        "preamble 必须前置且原样保留，实际首条 role={}",
         out[0].role
     );
     assert!(
@@ -214,7 +214,7 @@ async fn processor_cuts_at_balanced_point() {
         );
     }
     assert!(
-        out.iter().any(adk_core::history::is_system_notice),
+        out.first().is_some_and(|c| c.role == "user" && text_of(c).starts_with("Another language model started")),
         "压缩段必须以 system notice 摘要开头"
     );
 }
@@ -231,7 +231,7 @@ async fn processor_replaces_with_summary_when_shorter() {
         .await
         .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     assert!(
-        out.len() >= 2 && adk_core::history::is_system_notice(&out[0]),
+        out.len() >= 2 && out[0].role == "user" && text_of(&out[0]).starts_with("Another language model started"),
         "首条为摘要 notice"
     );
     let summary_text = out[0]
@@ -329,7 +329,7 @@ async fn threshold_boundary_uses_chars_per_token() {
         .await
         .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     assert!(
-        adk_core::history::is_system_notice(&out[0]),
+        out[0].role == "user" && text_of(&out[0]).starts_with("Another language model started"),
         "超阈值触发压缩"
     );
 }

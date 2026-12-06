@@ -49,9 +49,18 @@ Before deciding the task is done, verify against actual results:
 - Treat uncertain or partial results as not done. Keep working until verified.
 - Do not claim completion based on intent alone.";
 
+/// 压缩摘要引导行（cortex templates/compact/summary_prefix.md 逐字）：替换历史时
+/// 作为 user-role 条目首行，告知模型接续既有工作。
+pub const COMPACT_SUMMARY_PREFIX: &str = "\
+Another language model started to solve this problem and produced a summary of its \
+thinking process. You also have access to the state of the tools that were used by that \
+language model. Use this to build on the work that has already been done and avoid \
+duplicating work. Here is the summary produced by the other language model, use the \
+information in this summary to assist with your own analysis:";
+
 #[cfg(test)]
 mod tests {
-    use super::BASE_INSTRUCTION;
+    use super::{BASE_INSTRUCTION, COMPACT_SUMMARY_PREFIX};
 
     #[test]
     fn base_instruction_covers_core_sections() {
@@ -76,6 +85,13 @@ mod tests {
             !BASE_INSTRUCTION.contains("ARTIFACT"),
             "marker 机制未实现，引用会产生幻觉行为"
         );
+    }
+
+    #[test]
+    fn compact_summary_prefix_verbatim() {
+        // cortex templates/compact/summary_prefix.md 逐字锚点
+        assert!(COMPACT_SUMMARY_PREFIX.starts_with("Another language model started"));
+        assert!(COMPACT_SUMMARY_PREFIX.ends_with("your own analysis:"));
     }
 
     #[test]
