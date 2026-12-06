@@ -174,7 +174,7 @@ Claude Code 式"插件包"（plugin.json 清单 + 可安装分发）：**任何�
 | MAX_STEPS_PROMPT（步数上限总结指令） | builder.rs:34-37（opencode 原文） | ✅ 已迁（soft_finish SOFT_FINISH_INSTRUCTION 句式对齐） | 薄适配层（已落） |
 | 板工具 11 description + 参数 description | tools/board Op::desc() | ✅ 已迁（board/tools.rs 逐字对齐，参数名适配） | board P4（已落） |
 | 板信封渲染 + digest 引导行 | board mod.rs:278-294/1570-1611 | ✅ 已迁（envelope.rs 英文形态 + digest 引导行） | board P4（已落） |
-| **environment 层**（启动探测 python/node 清单注入 stable 段，对齐 codex environment_context） | cortex prompt.rs:161-164 | ⬜ **待迁**（薄适配层近期任务——启动探测一次注入，best-effort） | 薄适配层 |
+| **environment 层**（OS/shell/runtime 清单注入 stable 段，对齐 codex environment_context） | cortex prompt.rs:161-164 | ✅ 已迁（092f96b：env_probe OnceCell 探测 + compose_instruction 拼装；裁剪三项 deviations——cwd 注入/expose_port 提示/volatile 时间层） | 薄适配层（已落） |
 | **permissions 层**（按 PermissionPolicy 选 sandbox/approval 模板，对齐 codex permissions context） | cortex prompt.rs:214-215 | ⬜ 待迁（依赖审批域档位语义定稿——standing approvals 后） | 审批域 |
 | **multi-agent hints**（EXPLICIT_REQUEST_ONLY/PROACTIVE 两模式 + root/subagent 身份段，codex multi_agents_v2 逐字） | cortex prompt.rs:242-322/mod.rs:51-53 | ⬜ 动态子代理域开工时迁（§12/§B4-b 关联——子代理树上线前必须落，防未授权 spawn） | 动态子代理域 |
 | **skills catalog header**（SKILLS_CATALOG_HEADER 渐进披露指令） | cortex templates/skills_catalog.md | ⬜ skill 域开工时迁 | skill 域 |
