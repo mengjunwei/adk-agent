@@ -20,6 +20,11 @@ fn adk_upstream(e: adk_core::AdkError) -> util::AppError {
 
 const SCHED_NOT_ENABLED: &str = "scheduler 未启用（config.scheduler.enabled）";
 
+/// 触发 run 的 target 记录值（board_dispatch::CONSUME_TARGET 同款契约：Runner
+/// 单 agent 不按 target 路由——仅记录字段，观测/审计面用）。ScheduleBody 不暴露
+/// agent target 字段：管理面不路由 agent，会话模型经绑定会话既有模型链解析。
+pub const SCHEDULE_TARGET: &str = "schedule-fire";
+
 fn not_enabled() -> Response {
     error_response(
         util::AppError::Invalid(SCHED_NOT_ENABLED.into()),
@@ -54,7 +59,7 @@ fn schedule_json(s: &adk_core::Schedule) -> serde_json::Value {
         "paused": s.paused,
         "next_fire_at": s.next_fire_at.map(|t| t.to_rfc3339()),
         "revision": s.revision,
-        "target_session": s.run.target,
+        "target_session": s.run.session_id.as_deref().unwrap_or_default(),
         "text": s.run.input.get("text").cloned().unwrap_or_default(),
     })
 }
@@ -161,9 +166,13 @@ fn parse_body(body: &ScheduleBody) -> Result<adk_core::Schedule, String> {
         // app_name/user_id 在 upsert 前由调用方覆盖目标会话归属（见下）
         String::new(),
         String::new(),
-        &body.target_session_id,
+        // target 位 = agent 记录值（SCHEDULE_TARGET，非会话 id）；无人值守消费
+        // 前提是 session 绑定（下方 with_session_id）——goal worker execute_run ①
+        // 对无绑定 run 直接 reject（finish Failed）
+        SCHEDULE_TARGET,
         serde_json::json!({ "text": body.text, "source": "scheduler" }),
-    );
+    )
+    .with_session_id(body.target_session_id.clone());
     let mut schedule = adk_core::Schedule::new(id, spec, run, missed);
     schedule.paused = paused;
     Ok(schedule)
@@ -241,5 +250,24 @@ pub async fn delete(
     match store.delete(&id).await {
         Ok(()) => ok_json(serde_json::json!({ "deleted": id })),
         Err(e) => error_response(adk_upstream(e), &new_trace_id()),
+    }
+}
+
+/// 测试注入口（feature test-support 门控，仅测试期编译）：经 AppState 装配期
+/// Arc 独占窗口直填 schedules 挂点——test_support 夹具恒 None 且不新增 state
+/// setter（state.rs 归属装配面），注入窗口约束与 set_goal 同款（共享后调用
+/// debug 断言失败）。
+#[cfg(feature = "test-support")]
+pub fn inject_schedule_store(
+    state: &mut crate::state::AppState,
+    store: std::sync::Arc<dyn adk_core::ScheduleStore>,
+) {
+    let exclusive = std::sync::Arc::get_mut(&mut state.inner);
+    debug_assert!(
+        exclusive.is_some(),
+        "inject_schedule_store 需在 AppState 共享（clone/构建 router）前调用"
+    );
+    if let Some(i) = exclusive {
+        i.schedules = Some(store);
     }
 }
