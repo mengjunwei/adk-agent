@@ -1,0 +1,858 @@
+//! PlatformSubagentHost：adk `SubagentHost` 五方法的平台实现（best-practices §12.4）。
+//!
+//! ============ 五方法分域语义（scope 校验走 launches 行归属双键） ============
+//!
+//! trait 契约（锁定源码 subagent.rs）：凡按 id 寻址的方法（get/send/cancel）只应答
+//! 本 scope（app/user/parent session 三元组）内登记的子代理——跨 scope id 一律
+//! `subagent.not_found`（get 是 None 语义，send/cancel 是错误语义）。
+//!
+//! 平台实现不信任调用方 scope 自洽：每方法按 launches 行的四键比对裁定归属——
+//! `tenant_id`（= scope.app_name，业务租户 UUID 串，identity_of 口径）+
+//! `parent_session_id`（= scope.session_id，业务会话 UUID）+ 行内 parent 明细的
+//! `app_name`/`user_id`（= scope 其余两元）。任一不匹配即视为异 scope 资产。
+//!
+//! 状态/result/预算零落库：每方法按 `SubagentRecord::from_runs(launch, runs)` 现算
+//! （lib.rs 存储裁定表）；runs 经 `RunFilter.session_id("subagent-{id}")` 取
+//! （oldest first），runs 空 = enqueue 前崩溃残条——get/list 不可见、send/cancel
+//! not_found，由 Task 5 孤儿 sweeper 清理登记行释放幂等键。
+//!
+//! ============ Steered / Queued 二分（树内通信，与 board 严格分域） ============
+//!
+//! `send` 先经 [`SessionSteerer`] 窄 trait 尝试活跃轮注入（Steered 桥——goal worker
+//! 活跃注册，Task 3 钩子写 [`SteerRegistry`]；attended 父轮由 Task 5 CompositeSteerer
+//! 聚合 `AgentService::steer`）；命中 Delivered → `FollowUp::Steered`（steer_id 来自
+//! 框架 receipt，run_id 取该子会话 latest run）；未命中（NoActiveRun/Rejected）统一
+//! 转 Queued 兜底——enqueue follow-up run（`concurrency_key = subagent:{id}` 保证前轮
+//! 结束才执行），语义兼容锁定源码 send 文档 "as its next run otherwise"（deviations
+//! ⑦：两臂均 miss 时 Queued 兜底；guardrail 直拒透出留装配层裁定）。
+//!
+//! 轮先结束消息退回（`SteerOutcome::Returned`）同样归 NoActiveRun——消息作为下一
+//! run 排队，不丢失。follow-up 无幂等键（模型重复调用是行为非重放，deviations ⑤）。
+//!
+//! ============ start 治理顺序 ============
+//!
+//! 校验（Fork 拒 / depth > max_depth 拒 / 未知 target 拒 / scope 事实源 UUID 解析，
+//! 全部 `subagent.refused`/`invalid_argument`）→ **start_key 幂等预检**（crash replay
+//! 重放在一切副作用之前短路回读——carve/子会话/登记均在预检未命中之后，同 start_key
+//! 串行重试零重复扣预算、零孤儿子会话）→ 每父会话活跃上限（`subagent.refused`）→
+//! 预算 carve（tracker Some → `BudgetTracker::carve` 透传 ResourceExhausted；
+//! None → ask or unlimited）→ 子会话 get-or-create → launch 登记（start_key
+//! UNIQUE 冲突回读既有 → 派生返回，兜底并发同 key 双发窗口——deviations 见
+//! 修复轮报告）→ 首轮 enqueue（input 内嵌 launch serde + runLimits{budget,
+//! allowedTools}；`idempotency_key = subagent-start:{start_key}`）→ sink.on_started
+//! → 派生返回。
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use adk_core::identity::{AppName, SessionId, UserId};
+use adk_core::subagent::{
+    FollowUp, SUBAGENT_FINISHED_CODE, SUBAGENT_REFUSED_CODE, SubagentHost, SubagentLaunch,
+    SubagentMode, SubagentParent, SubagentRecord, SubagentScope, SubagentStart, subagent_not_found,
+    subagent_refused,
+};
+use adk_core::{
+    AdkError, AdkIdentity, Content, DurableRunStore, ErrorCategory, ErrorComponent, NewRun,
+    OnConflict, RunBudget, RunFilter, RunLimits, RunRecord, RunState, STEER_NO_ACTIVE_RUN_CODE,
+    SteerOutcome,
+};
+use adk_runner::Runner;
+use adk_session::{CreateRequest, SessionService};
+use async_trait::async_trait;
+use config::SubagentSection;
+use serde_json::json;
+use util::AppError;
+use uuid::Uuid;
+
+use crate::store::{LaunchRow, LaunchStore, launch_to_row, row_to_launch};
+
+// ---------------------------------------------------------------------------
+// Steered 桥：SessionSteerer 窄 trait + SteerRegistry（ParkedRunWaker 接口反转形态）
+// ---------------------------------------------------------------------------
+
+/// steering 尝试结果（host 消费面三态）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerAttempt {
+    /// 已注入活跃轮 steering inbox（携带框架 steer_id——事件 `SteeringMarker` 回放 id）。
+    Delivered {
+        /// 框架 steering 消息 id。
+        steer_id: String,
+    },
+    /// steering 路径错误（guardrail 拒绝 / 身份非法等）。V1 host 侧转 Queued 兜底
+    /// （警告留痕），错误透出语义由装配层裁定。
+    Rejected(String),
+    /// 无活跃轮可接收（含"轮先结束消息退回"——host 统一走 Queued 臂）。
+    NoActiveRun,
+}
+
+/// 会话活跃轮注入窄 trait（接口反转——host 只消费 trait，装配层实现聚合
+/// goal worker registry 与 AgentService.steer，Task 5 接线）。
+#[async_trait]
+pub trait SessionSteerer: Send + Sync {
+    /// 尝试把 `message` 注入 `session_id` 的活跃轮；无活跃轮（或消息被退回）返回
+    /// [`SteerAttempt::NoActiveRun`]。
+    async fn steer_if_active(&self, session_id: &str, message: &str) -> SteerAttempt;
+}
+
+/// goal worker 活跃注册桥：worker 执行 run 期间把 Runner 挂到会话键下（Task 3
+/// RunActivityHook 写入；RAII 守卫 Drop 注销）。host 的无人值守 Steered 臂经此触达
+/// 正在跑的子轮 steering inbox。
+///
+/// Mutex 操作零 await（守卫先 clone 再释放——不跨 await 点，await_holding_lock 红线）；
+/// 同会话重复 register 以最新覆盖（"most recently started one receives the message"
+/// 同款语义）。
+#[derive(Default)]
+pub struct SteerRegistry {
+    active: Mutex<HashMap<String, Arc<Runner>>>,
+}
+
+impl SteerRegistry {
+    /// 空注册簿。
+    pub fn new() -> Self {
+        Self {
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 注册会话活跃 Runner（覆盖同会话旧条目）。
+    pub fn register(&self, session_id: impl Into<String>, runner: Arc<Runner>) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.into(), runner);
+    }
+
+    /// 注销会话活跃 Runner（流终 RAII Drop 调用点）。
+    pub fn deregister(&self, session_id: &str) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+    }
+
+    /// 经注册的 Runner 注入 `message`：identity 按 (app, user, session) 构造——app/user
+    /// 由调用方从 launch.parent 取（registry 只认会话键）。
+    ///
+    /// - Ok(receipt) → 等 outcome：Delivered → [`SteerAttempt::Delivered`]；
+    ///   Returned（轮先结束消息退回）→ [`SteerAttempt::NoActiveRun`]（host 转 Queued
+    ///   臂，消息不丢）；
+    /// - Err(`STEER_NO_ACTIVE_RUN_CODE`) → NoActiveRun（注册簿与 runner 内部状态的
+    ///   微小竞态——活跃 run 刚结束）；
+    /// - 其余 Err → [`SteerAttempt::Rejected`]。
+    pub async fn steer(
+        &self,
+        app_name: &str,
+        user_id: &str,
+        session_id: &str,
+        message: &str,
+    ) -> SteerAttempt {
+        // 守卫即刻释放：clone Arc 后不再持锁（不跨 await）
+        let runner = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .cloned();
+        let Some(runner) = runner else {
+            return SteerAttempt::NoActiveRun;
+        };
+        let identity = match (
+            AppName::new(app_name),
+            UserId::new(user_id),
+            SessionId::new(session_id),
+        ) {
+            (Ok(app), Ok(user), Ok(session)) => AdkIdentity::new(app, user, session),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                return SteerAttempt::Rejected(format!("steer identity 非法：{e}"));
+            }
+        };
+        match runner
+            .steer(
+                &identity,
+                Content::new("user").with_text(message.to_string()),
+            )
+            .await
+        {
+            Ok(receipt) => {
+                let steer_id = receipt.steer_id().to_string();
+                match receipt.outcome().await {
+                    Ok(SteerOutcome::Delivered { .. }) => SteerAttempt::Delivered { steer_id },
+                    // 轮先结束消息退回：按"作为下一 run 排队"语义归 NoActiveRun
+                    Ok(SteerOutcome::Returned(_)) => SteerAttempt::NoActiveRun,
+                    Err(error) => SteerAttempt::Rejected(error.message),
+                }
+            }
+            Err(error) if error.code == STEER_NO_ACTIVE_RUN_CODE => SteerAttempt::NoActiveRun,
+            Err(error) => SteerAttempt::Rejected(error.message),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SubagentEventSink：wire 三变体旁路推送的消费口（Task 4/5 接线，本任务定义 + 假实现）
+// ---------------------------------------------------------------------------
+
+/// 子代理生命周期事件旁路 sink（fire-and-forget——失败不中断 host 编排）。
+/// 事件频道 = 父会话（record.parent.session_id），Task 5 BusSubagentSink 实现落 wire。
+pub trait SubagentEventSink: Send + Sync {
+    /// start enqueue 后（返回前）发出。
+    fn on_started(&self, record: &SubagentRecord);
+    /// 子 run 停靠审批（Task 3 装饰器 on_approval_held 后置臂）。
+    fn on_waiting(&self, record: &SubagentRecord);
+    /// 子 run 终态（Task 3 装饰器 on_finished 后置臂）。
+    fn on_finished(&self, record: &SubagentRecord);
+}
+
+// ---------------------------------------------------------------------------
+// PlatformSubagentHost
+// ---------------------------------------------------------------------------
+
+/// adk `SubagentHost` 五方法平台实现：launches 登记存储（身份面）+ DurableRunStore
+/// （子 run 本体，共享 goal worker 队列）+ SessionService（子会话 get-or-create）+
+/// Steered 桥 + 事件旁路 sink。
+pub struct PlatformSubagentHost {
+    runs: Arc<dyn DurableRunStore>,
+    sessions: Arc<dyn SessionService>,
+    launches: Arc<LaunchStore>,
+    cfg: SubagentSection,
+    steerer: Arc<dyn SessionSteerer>,
+    sink: Arc<dyn SubagentEventSink>,
+}
+
+impl PlatformSubagentHost {
+    /// 全参装配（Task 5 assemble_subagent 的构造面）。
+    pub fn new(
+        runs: Arc<dyn DurableRunStore>,
+        sessions: Arc<dyn SessionService>,
+        launches: Arc<LaunchStore>,
+        cfg: SubagentSection,
+        steerer: Arc<dyn SessionSteerer>,
+        sink: Arc<dyn SubagentEventSink>,
+    ) -> Self {
+        Self {
+            runs,
+            sessions,
+            launches,
+            cfg,
+            steerer,
+            sink,
+        }
+    }
+
+    /// launch 的 runs 派生（Option——runs 空返回 None，残条不可见面）。
+    async fn derive(&self, launch: &SubagentLaunch) -> adk_core::Result<Option<SubagentRecord>> {
+        let runs = self
+            .runs
+            .list(RunFilter::default().session_id(launch.session_id()))
+            .await?;
+        Ok(SubagentRecord::from_runs(launch, &runs))
+    }
+
+    /// scope 寻址（send/cancel 共用）：行归属四键校验 + runs 非空，任一不满足即
+    /// `subagent.not_found`（trait 契约：跨 scope id 一律 not_found）。
+    async fn locate(
+        &self,
+        scope: &SubagentScope,
+        id: &str,
+    ) -> adk_core::Result<(SubagentLaunch, Vec<RunRecord>)> {
+        let row = self.launches.get(id).await.map_err(store_adk)?;
+        let Some(row) = row else {
+            return Err(subagent_not_found(id));
+        };
+        if !row_in_scope(&row, scope, scope_tenant(scope)) {
+            return Err(subagent_not_found(id));
+        }
+        let launch = row_to_launch(&row).map_err(store_adk)?;
+        let runs = self
+            .runs
+            .list(RunFilter::default().session_id(launch.session_id()))
+            .await?;
+        // enqueue 前崩溃残条（登记在、runs 空）——不可寻址，sweeper 清理对象
+        if runs.is_empty() {
+            return Err(subagent_not_found(id));
+        }
+        Ok((launch, runs))
+    }
+
+    /// 子会话 get-or-create（goal lifecycle ensure_session 同款：create +
+    /// `session.already_exists` 容忍——子会话冲突读回即既有会话）。
+    async fn ensure_session(
+        &self,
+        parent: &SubagentParent,
+        session_id: &str,
+    ) -> adk_core::Result<()> {
+        match self
+            .sessions
+            .create(CreateRequest {
+                app_name: parent.app_name.clone(),
+                user_id: parent.user_id.clone(),
+                session_id: Some(session_id.to_string()),
+                state: Default::default(),
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.code == "session.already_exists" => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 每父会话活跃子代理计数（from_runs 派生非终态——含 Queued/Running/Waiting 全部
+    /// 在途形态；残条 runs 空不计）。
+    async fn active_count(&self, parent_session: Uuid) -> adk_core::Result<u32> {
+        let rows = self
+            .launches
+            .list_by_parent(parent_session)
+            .await
+            .map_err(store_adk)?;
+        let mut count = 0u32;
+        for row in &rows {
+            let launch = row_to_launch(row).map_err(store_adk)?;
+            if let Some(record) = self.derive(&launch).await?
+                && !record.status.is_terminal()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// 首轮 `NewRun`：input = {text: task, subagent: launch serde, runLimits?}；
+    /// runLimits = budget slice（unlimited 省略）+ allowedTools 天花板（None 省略）；
+    /// 并发键 `subagent:{id}` + OnConflict::Enqueue；幂等键 `subagent-start:{start_key}`；
+    /// principal = 父 acting 的 child_acting 委派链（无 acting 不设）。
+    fn first_run_new_run(
+        &self,
+        launch: &SubagentLaunch,
+        task: &str,
+        slice: RunBudget,
+        allowed_tools: Option<Vec<String>>,
+    ) -> adk_core::Result<NewRun> {
+        let launch_value = serde_json::to_value(launch).map_err(|e| {
+            AdkError::new(
+                ErrorComponent::Agent,
+                ErrorCategory::Internal,
+                "internal_error",
+                format!("launch 序列化失败：{e}"),
+            )
+        })?;
+        let mut input = json!({ "text": task, "subagent": launch_value });
+        let mut limits = RunLimits::new();
+        if !slice.is_unlimited() {
+            limits = limits.with_budget(slice);
+        }
+        if let Some(tools) = allowed_tools {
+            limits = limits.with_allowed_tools(tools);
+        }
+        if limits != RunLimits::default() {
+            let limits_value = serde_json::to_value(&limits).map_err(|e| {
+                AdkError::new(
+                    ErrorComponent::Agent,
+                    ErrorCategory::Internal,
+                    "internal_error",
+                    format!("runLimits 序列化失败：{e}"),
+                )
+            })?;
+            input["runLimits"] = limits_value;
+        }
+        let mut run = NewRun::new(
+            self.cfg.queue.clone(),
+            launch.parent.app_name.clone(),
+            launch.parent.user_id.clone(),
+            launch.target.clone(),
+            input,
+        )
+        .with_session_id(launch.session_id())
+        .with_concurrency_key(launch.concurrency_key(), OnConflict::Enqueue)
+        .with_max_attempts(3);
+        if launch.parent.acting.is_some() {
+            run = run.with_principal(launch.parent.child_acting(&launch.target));
+        }
+        if let Some(key) = &launch.start_key {
+            run = run.with_idempotency_key(format!("subagent-start:{key}"));
+        }
+        Ok(run)
+    }
+
+    /// follow-up run（Queued 臂）：input 同首轮形态、text = message、runLimits 与首轮
+    /// 同量（budget slice + 工具天花板延续）；**无幂等键**（模型重复调用是行为非重放，
+    /// deviations ⑤）；并发键保证前轮结束才执行。
+    async fn enqueue_follow_up(
+        &self,
+        launch: &SubagentLaunch,
+        runs: &[RunRecord],
+        message: &str,
+    ) -> adk_core::Result<FollowUp> {
+        let first = runs.first().ok_or_else(|| subagent_not_found(&launch.id))?;
+        let limits = RunLimits::of_input(&first.input)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let launch_value = serde_json::to_value(launch).map_err(|e| {
+            AdkError::new(
+                ErrorComponent::Agent,
+                ErrorCategory::Internal,
+                "internal_error",
+                format!("launch 序列化失败：{e}"),
+            )
+        })?;
+        let mut input = json!({ "text": message, "subagent": launch_value });
+        if limits != RunLimits::default() {
+            let limits_value = serde_json::to_value(&limits).map_err(|e| {
+                AdkError::new(
+                    ErrorComponent::Agent,
+                    ErrorCategory::Internal,
+                    "internal_error",
+                    format!("runLimits 序列化失败：{e}"),
+                )
+            })?;
+            input["runLimits"] = limits_value;
+        }
+        let mut run = NewRun::new(
+            self.cfg.queue.clone(),
+            launch.parent.app_name.clone(),
+            launch.parent.user_id.clone(),
+            launch.target.clone(),
+            input,
+        )
+        .with_session_id(launch.session_id())
+        .with_concurrency_key(launch.concurrency_key(), OnConflict::Enqueue)
+        .with_max_attempts(3);
+        if launch.parent.acting.is_some() {
+            run = run.with_principal(launch.parent.child_acting(&launch.target));
+        }
+        match self.runs.enqueue(run).await? {
+            adk_core::Enqueued::Created(record) | adk_core::Enqueued::Existing(record) => {
+                Ok(FollowUp::Queued {
+                    run_id: record.run_id,
+                })
+            }
+            adk_core::Enqueued::Rejected { blocking_run_id } => Err(AdkError::new(
+                ErrorComponent::Agent,
+                ErrorCategory::Conflict,
+                "internal_error",
+                format!(
+                    "子代理 {} 的 follow-up 被并发策略拒绝（占用 run {blocking_run_id}）",
+                    launch.id
+                ),
+            )),
+        }
+    }
+}
+
+/// `SubagentHost` 五方法实现（targets() 不覆盖——V1 单默认 target root，trait 默认
+/// 空 vec 使 SubagentTools 的工具 description 走无 targets 分支，deviations ⑥）。
+#[async_trait]
+impl SubagentHost for PlatformSubagentHost {
+    /// 启动子代理：校验 → carve → 子会话 → 登记幂等 → 首轮 enqueue → on_started。
+    ///
+    /// # Errors
+    /// `subagent.refused`（Fork/depth/target/活跃上限/并发拒绝）、预算
+    /// ResourceExhausted（carve 透传）、`invalid_argument`（scope 事实源非 UUID——
+    /// 平台口径 parent 三元组须为业务库 UUID 串）、store 错误。
+    async fn start(&self, start: SubagentStart) -> adk_core::Result<SubagentRecord> {
+        let parent = start.parent;
+        let request = start.request;
+        // —— 校验段（brief 顺序；全部 subagent.refused 码面）——
+        if request.mode == SubagentMode::Fork {
+            return Err(subagent_refused(
+                "fork sessions are not supported yet; use fresh",
+            ));
+        }
+        // depth：父会话本身是子会话（subagent- 前缀）→ 嵌套请求（V1 默认 max_depth=1
+        // 直接拒绝多级树；顶层父 depth=1 恒允许）
+        let depth: u32 = if parent.session_id.starts_with("subagent-") {
+            2
+        } else {
+            1
+        };
+        if depth > self.cfg.max_depth {
+            return Err(subagent_refused(format!(
+                "nested sub-agents beyond depth {} are refused (asked depth {depth})",
+                self.cfg.max_depth
+            )));
+        }
+        // target：V1 单默认 root——非 None 且 != "root" 一律拒（deviations ⑥）
+        if let Some(target) = &request.target
+            && target != "root"
+        {
+            return Err(subagent_refused(format!(
+                "unknown target '{target}'; this host runs only its default target 'root'"
+            )));
+        }
+        // scope 事实源：parent.session_id 须为业务库会话 UUID（launches 表查询键）
+        let parent_session = Uuid::parse_str(&parent.session_id).map_err(|_| {
+            AdkError::new(
+                ErrorComponent::Agent,
+                ErrorCategory::InvalidInput,
+                "invalid_argument",
+                format!(
+                    "parent.session_id '{}' 非业务会话 UUID（平台 scope 事实源口径）",
+                    parent.session_id
+                ),
+            )
+        })?;
+        let tenant = Uuid::parse_str(&parent.app_name).map_err(|_| {
+            AdkError::new(
+                ErrorComponent::Agent,
+                ErrorCategory::InvalidInput,
+                "invalid_argument",
+                format!(
+                    "parent.app_name '{}' 非业务租户 UUID（平台 identity_of 口径）",
+                    parent.app_name
+                ),
+            )
+        })?;
+        // —— start_key 幂等预检（重放路径短路）：crash replay 的串行重试在一切
+        // 副作用（carve / 子会话 ensure_session / 登记 / enqueue）之前回读既有
+        // 登记派生返回。若无此预检，重放会走到下方 insert 冲突才检出——途中已
+        // (a) 重复扣父预算（tracker 在场时每次重试吞一份 slice）(b) 用新
+        // Uuid::now_v7() 建永不被引用的孤儿子会话行。derive None（首次尚未
+        // enqueue 的残条）→ not_found，与 insert 冲突兜底路径同语义（sweeper
+        // 清理残条释放幂等键）。并发同 key 双发窗口由 insert UNIQUE 冲突兜底
+        //（串行 crash replay 是主场景，双发时后到者仍会在 insert 前多 carve
+        // 一份——病态场景留痕，见修复轮报告 deviations）。
+        if let Some(key) = &start.idempotency_key {
+            let existing = self.launches.by_start_key(key).await.map_err(store_adk)?;
+            if let Some(row) = existing {
+                let launch = row_to_launch(&row).map_err(store_adk)?;
+                return self
+                    .derive(&launch)
+                    .await?
+                    .ok_or_else(|| subagent_not_found(&row.id));
+            }
+        }
+        // 每父会话活跃上限（登记序遍历派生，非终态计数）
+        let active = self.active_count(parent_session).await?;
+        if active >= self.cfg.max_running {
+            return Err(subagent_refused(format!(
+                "session already runs {active} sub-agents (limit {})",
+                self.cfg.max_running
+            )));
+        }
+        // —— carve 段：tracker Some → carve 透传 BudgetExceeded（ResourceExhausted）；
+        // None → ask or unlimited ——
+        let ask = request.budget.clone().unwrap_or_default();
+        let slice = match &start.tracker {
+            Some(tracker) => tracker.carve(&ask).map_err(AdkError::from)?,
+            None => ask,
+        };
+        // —— 子会话 get-or-create（subagent-{id}）——
+        let id = Uuid::now_v7().to_string();
+        let session_id = format!("subagent-{id}");
+        self.ensure_session(&parent, &session_id).await?;
+        // —— launch 构造（non_exhaustive：serde 通道注入 depth/notify_parent/start_key）
+        // + 登记幂等 ——
+        let name = request.name.clone().unwrap_or_else(|| id.clone());
+        let target = request.target.clone().unwrap_or_else(|| "root".to_string());
+        let base = SubagentLaunch::new(
+            id.clone(),
+            name,
+            target.clone(),
+            parent.clone(),
+            request.task.clone(),
+        );
+        let launch = with_launch_fields(
+            &base,
+            depth,
+            request.notify_parent,
+            start.idempotency_key.clone(),
+        )?;
+        let row = launch_to_row(&launch, tenant).map_err(store_adk)?;
+        let stored_id = self.launches.insert(&row).await.map_err(store_adk)?;
+        if stored_id != launch.id {
+            // start_key 冲突：crash replay——返回既有登记派生记录（不重复 enqueue、
+            // 不重复 on_started）
+            let existing = self.launches.get(&stored_id).await.map_err(store_adk)?;
+            let existing = existing.ok_or_else(|| subagent_not_found(&stored_id))?;
+            let existing_launch = row_to_launch(&existing).map_err(store_adk)?;
+            return self
+                .derive(&existing_launch)
+                .await?
+                .ok_or_else(|| subagent_not_found(&stored_id));
+        }
+        // —— 首轮 enqueue ——
+        let run = self.first_run_new_run(&launch, &request.task, slice, start.allowed_tools)?;
+        match self.runs.enqueue(run).await? {
+            adk_core::Enqueued::Created(_) | adk_core::Enqueued::Existing(_) => {}
+            adk_core::Enqueued::Rejected { blocking_run_id } => {
+                return Err(AdkError::new(
+                    ErrorComponent::Agent,
+                    ErrorCategory::Conflict,
+                    SUBAGENT_REFUSED_CODE,
+                    format!("子代理 {id} 首轮被并发策略拒绝（占用 run {blocking_run_id}）"),
+                ));
+            }
+        }
+        // —— 派生返回 + on_started（enqueue 后返回前）——
+        let record = self
+            .derive(&launch)
+            .await?
+            .ok_or_else(|| subagent_not_found(&id))?;
+        self.sink.on_started(&record);
+        Ok(record)
+    }
+
+    /// 子代理 `id`，或 `None`（含跨 scope——trait 契约 None 语义）。
+    ///
+    /// # Errors
+    /// store 错误。
+    async fn get(
+        &self,
+        scope: &SubagentScope,
+        id: &str,
+    ) -> adk_core::Result<Option<SubagentRecord>> {
+        let Some(row) = self.launches.get(id).await.map_err(store_adk)? else {
+            return Ok(None);
+        };
+        if !row_in_scope(&row, scope, scope_tenant(scope)) {
+            return Ok(None);
+        }
+        let launch = row_to_launch(&row).map_err(store_adk)?;
+        self.derive(&launch).await
+    }
+
+    /// scope 内全部子代理，登记序（created_at 升序——trait "oldest first" 语义）。
+    ///
+    /// # Errors
+    /// store 错误。
+    async fn list(&self, scope: &SubagentScope) -> adk_core::Result<Vec<SubagentRecord>> {
+        let parent_session = Uuid::parse_str(&scope.session_id).map_err(|_| {
+            AdkError::new(
+                ErrorComponent::Agent,
+                ErrorCategory::InvalidInput,
+                "invalid_argument",
+                format!("scope.session_id '{}' 非业务会话 UUID", scope.session_id),
+            )
+        })?;
+        let rows = self
+            .launches
+            .list_by_parent(parent_session)
+            .await
+            .map_err(store_adk)?;
+        let mut out = Vec::new();
+        let tenant = scope_tenant(scope);
+        for row in &rows {
+            if !row_in_scope(row, scope, tenant) {
+                continue;
+            }
+            let launch = row_to_launch(row).map_err(store_adk)?;
+            if let Some(record) = self.derive(&launch).await? {
+                out.push(record);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 发送消息：活跃轮 Steered 注入 / 否则 Queued follow-up（模块头注二分图）。
+    ///
+    /// # Errors
+    /// `subagent.not_found`（含跨 scope 与残条）、`subagent.finished`（cancelled 拒续）、
+    /// store 错误。
+    async fn send(
+        &self,
+        scope: &SubagentScope,
+        id: &str,
+        message: &str,
+    ) -> adk_core::Result<FollowUp> {
+        let (launch, runs) = self.locate(scope, id).await?;
+        let latest = runs.last().ok_or_else(|| subagent_not_found(id))?;
+        // cancelled 拒续（锁定源码 send 文档：finished 的错误面单列 cancelled——
+        // completed/failed 允许续会话）
+        if latest.state == RunState::Cancelled {
+            return Err(AdkError::new(
+                ErrorComponent::Agent,
+                ErrorCategory::Conflict,
+                SUBAGENT_FINISHED_CODE,
+                format!("sub-agent '{id}' was cancelled and takes no more messages"),
+            ));
+        }
+        match self
+            .steerer
+            .steer_if_active(&launch.session_id(), message)
+            .await
+        {
+            SteerAttempt::Delivered { steer_id } => Ok(FollowUp::Steered {
+                steer_id,
+                // run_id 取 locate 时点的 latest——错位窗口留痕：旧轮 Running 且新
+                // follow-up 已排队的间隙中 latest 可能指向排队新 run 而非实际注入
+                // 的活跃旧轮；事件回放的稳定键是 steer_id（框架 SteeringMarker），
+                // run_id 仅最佳努力指向，不作为回放依据。
+                run_id: latest.run_id.clone(),
+            }),
+            // NoActiveRun / Rejected 统一 Queued 兜底（deviations ⑦）；Rejected 警告留痕
+            other => {
+                if let SteerAttempt::Rejected(reason) = &other {
+                    tracing::warn!(
+                        subagent = id,
+                        reason = reason.as_str(),
+                        "steering 未命中，follow-up 转排队兜底"
+                    );
+                }
+                self.enqueue_follow_up(&launch, &runs, message).await
+            }
+        }
+    }
+
+    /// 取消：子会话全部未完结 runs 逐个 request_cancel（queued/waiting store 侧直接
+    /// 终态、running 打标由 worker 下一 checkpoint 收尾——DurableRunStore 既有语义）；
+    /// 重查派生返回。
+    ///
+    /// # Errors
+    /// `subagent.not_found`（含跨 scope 与残条）、store 错误。
+    async fn cancel(&self, scope: &SubagentScope, id: &str) -> adk_core::Result<SubagentRecord> {
+        let (launch, runs) = self.locate(scope, id).await?;
+        for run in &runs {
+            if matches!(
+                run.state,
+                RunState::Queued | RunState::Running | RunState::Waiting
+            ) {
+                self.runs.request_cancel(&run.run_id).await?;
+            }
+        }
+        let fresh = self
+            .runs
+            .list(RunFilter::default().session_id(launch.session_id()))
+            .await?;
+        SubagentRecord::from_runs(&launch, &fresh).ok_or_else(|| subagent_not_found(id))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 辅助
+// ---------------------------------------------------------------------------
+
+/// serde 通道注入 launch 非 builder 字段（`SubagentLaunch` non_exhaustive——depth/
+/// notifyParent/startKey 经 JSON 重组，字段名 camelCase 与锁定源码 serde 形态一致）。
+fn with_launch_fields(
+    base: &SubagentLaunch,
+    depth: u32,
+    notify_parent: bool,
+    start_key: Option<String>,
+) -> adk_core::Result<SubagentLaunch> {
+    let mut value = serde_json::to_value(base).map_err(|e| {
+        AdkError::new(
+            ErrorComponent::Agent,
+            ErrorCategory::Internal,
+            "internal_error",
+            format!("launch 序列化失败：{e}"),
+        )
+    })?;
+    value["depth"] = json!(depth);
+    value["notifyParent"] = json!(notify_parent);
+    if let Some(key) = start_key {
+        value["startKey"] = json!(key);
+    }
+    serde_json::from_value(value).map_err(|e| {
+        AdkError::new(
+            ErrorComponent::Agent,
+            ErrorCategory::Internal,
+            "internal_error",
+            format!("launch 字段注入失败：{e}"),
+        )
+    })
+}
+
+/// scope 租户 UUID 预解析（identity_of 口径；None = scope.app_name 非 UUID 串——
+/// 全部行均不命中）。get/locate 单行调用就地取用；list 在循环外解析一次传入，
+/// 避免逐行重复 parse。
+fn scope_tenant(scope: &SubagentScope) -> Option<Uuid> {
+    Uuid::parse_str(&scope.app_name).ok()
+}
+
+/// launches 行归属四键校验（模块头注"分域语义"表）：tenant + parent session +
+/// 行内 parent 明细 app/user 三元组比对 scope。`tenant` 为 [`scope_tenant`]
+/// 预解析结果。
+fn row_in_scope(row: &LaunchRow, scope: &SubagentScope, tenant: Option<Uuid>) -> bool {
+    row.parent.app_name == scope.app_name
+        && row.parent.user_id == scope.user_id
+        && row.parent_session_id.to_string() == scope.session_id
+        && tenant.is_some_and(|tenant| tenant == row.tenant_id)
+}
+
+/// LaunchStore（util AppError 出口）→ adk 错误收敛：Invalid → InvalidInput，
+/// 其余 → Internal。subagent 域协议码面只透 refused/not_found/finished 三码
+/// （Global Constraints：adk 错误经 upstream 同款映射收敛）。
+fn store_adk(error: AppError) -> AdkError {
+    match error {
+        AppError::Invalid(msg) => AdkError::new(
+            ErrorComponent::Agent,
+            ErrorCategory::InvalidInput,
+            "invalid_argument",
+            msg,
+        ),
+        other => AdkError::new(
+            ErrorComponent::Agent,
+            ErrorCategory::Internal,
+            "internal_error",
+            other.to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// row_in_scope 四键：同 scope 命中；任一键不同即不命中（tenant/session/app/user）。
+    #[test]
+    fn row_in_scope_checks_all_four_keys() {
+        let tenant = Uuid::now_v7();
+        let session = Uuid::now_v7();
+        let parent = SubagentParent::new(tenant.to_string(), "u-1", session.to_string(), "lead");
+        let row = LaunchRow {
+            id: "sa-1".into(),
+            tenant_id: tenant,
+            parent_session_id: session,
+            name: "n".into(),
+            target: "root".into(),
+            parent,
+            mode: SubagentMode::Fresh,
+            depth: 1,
+            notify_parent: true,
+            task: "t".into(),
+            start_key: None,
+            created_at: chrono::Utc::now(),
+        };
+        let scope = SubagentScope::new(tenant.to_string(), "u-1", session.to_string());
+        assert!(row_in_scope(&row, &scope, scope_tenant(&scope)));
+        // 跨 tenant 的 scope（app 非 UUID 串 / 不同 UUID）
+        assert!(!row_in_scope(
+            &row,
+            &SubagentScope::new("app", "u-1", session.to_string()),
+            Some(tenant)
+        ));
+        let other_tenant_scope =
+            SubagentScope::new(Uuid::now_v7().to_string(), "u-1", session.to_string());
+        assert!(!row_in_scope(
+            &row,
+            &other_tenant_scope,
+            scope_tenant(&other_tenant_scope)
+        ));
+        // 跨 user / 跨 session
+        assert!(!row_in_scope(
+            &row,
+            &SubagentScope::new(tenant.to_string(), "u-2", session.to_string()),
+            Some(tenant)
+        ));
+        let other_session_scope =
+            SubagentScope::new(tenant.to_string(), "u-1", Uuid::now_v7().to_string());
+        assert!(!row_in_scope(&row, &other_session_scope, Some(tenant)));
+    }
+
+    /// with_launch_fields：depth/notifyParent/startKey 注入后 serde 往返保真。
+    #[test]
+    fn launch_field_injection_roundtrip() {
+        let parent = SubagentParent::new("app", "u", "s", "lead");
+        let base = SubagentLaunch::new("sa-x", "n", "root", parent, "task");
+        let launch =
+            with_launch_fields(&base, 2, false, Some("key-1".into())).unwrap_or_else(|e| {
+                panic!("注入失败：{} {}", e.code, e.message);
+            });
+        assert_eq!(launch.depth, 2);
+        assert!(!launch.notify_parent);
+        assert_eq!(launch.start_key.as_deref(), Some("key-1"));
+        // base 不受影响（注入产新值）
+        assert_eq!(base.depth, 1);
+        assert!(base.notify_parent);
+    }
+}

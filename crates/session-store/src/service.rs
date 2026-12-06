@@ -29,6 +29,25 @@ pub const INITIAL_STATE_KEY: &str = "adk:state";
 /// 失败会 panic（sea-query-sqlx BigUnsigned 分支）；i64::MAX 语义等同"无上限"且三库安全。
 const ALL_EVENTS_LIMIT: u64 = i64::MAX as u64;
 
+/// 会话键解析：裸 UUID 直取；`subagent-{uuid}`（adk SubagentLaunch::session_id 的
+/// 独立子会话形态，D9 拍板）去前缀取业务库行键——子会话 sessions 行 / transcript
+/// 事件以 launch id（UUID）为存储键，adk 线面（runs 行、record、wire）保持
+/// `subagent-{id}` 全串（subagent P3 T3 的 RunContext 前缀判别依赖此形态）。
+/// 其余形态一律 Invalid（普通用户会话 id 恒为服务端生成的纯 UUID，无前缀碰撞面）。
+fn parse_session_key(value: &str) -> AppResult<Uuid> {
+    if let Ok(sid) = Uuid::parse_str(value) {
+        return Ok(sid);
+    }
+    if let Some(rest) = value.strip_prefix("subagent-")
+        && let Ok(sid) = Uuid::parse_str(rest)
+    {
+        return Ok(sid);
+    }
+    Err(AppError::Invalid(format!(
+        "session_id 必须是 UUID 或 subagent-{{uuid}} 形态：{value}"
+    )))
+}
+
 pub struct DbSessionService {
     db: db_core::Database,
     transcript: transcript::TranscriptStore,
@@ -64,8 +83,8 @@ impl DbSessionService {
             .map_err(|_| AppError::Invalid("app_name 必须是 tenant_id 的 UUID 字符串".into()))?;
         let owner = Uuid::parse_str(user_id)
             .map_err(|_| AppError::Invalid("user_id 必须是 owner_user_id 的 UUID 字符串".into()))?;
-        let sid = Uuid::parse_str(session_id)
-            .map_err(|_| AppError::Invalid("session_id 必须是 UUID 字符串".into()))?;
+        let sid = parse_session_key(session_id)
+            .map_err(|_| AppError::Invalid("session_id 必须是 UUID 或 subagent-{{uuid}}".into()))?;
         Ok((tenant, owner, sid))
     }
 
@@ -147,7 +166,7 @@ impl SessionService for DbSessionService {
         let owner =
             Uuid::parse_str(&req.user_id).map_err(|e| app_err(AppError::Invalid(e.to_string())))?;
         let sid = match &req.session_id {
-            Some(s) => Uuid::parse_str(s).map_err(|e| app_err(AppError::Invalid(e.to_string())))?,
+            Some(s) => parse_session_key(s).map_err(app_err)?,
             None => Uuid::now_v7(),
         };
         let settings = serde_json::json!({ INITIAL_STATE_KEY: req.state });
@@ -317,8 +336,7 @@ impl SessionService for DbSessionService {
     }
 
     async fn append_event(&self, session_id: &str, event: Event) -> adk_core::Result<()> {
-        let sid =
-            Uuid::parse_str(session_id).map_err(|e| app_err(AppError::Invalid(e.to_string())))?;
+        let sid = parse_session_key(session_id).map_err(app_err)?;
         let row = codec::event_to_row(&event, "");
         self.transcript
             .append(sid, &mut vec![row])

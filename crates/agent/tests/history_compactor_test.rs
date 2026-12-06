@@ -283,10 +283,7 @@ async fn processor_replaces_with_summary_when_shorter() {
         "other sessions are that session's words",
         "Current Work and Next Step",
     ] {
-        assert!(
-            prompt.contains(anchor),
-            "摘要模板缺锚点 {anchor}：{prompt}"
-        );
+        assert!(prompt.contains(anchor), "摘要模板缺锚点 {anchor}：{prompt}");
     }
 }
 

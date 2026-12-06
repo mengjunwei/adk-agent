@@ -8,8 +8,8 @@ use adk_core::{DurableRunStore, NewRun, OnConflict};
 use adk_session::SqliteRunStore;
 use board::PostDispatchHook;
 use bus::EventBus;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, Set};
 use config::AutoConsumeMode;
+use sea_orm::{ActiveModelTrait, Set};
 use server_core::board_dispatch::{BoardDispatchNotice, BoardDispatcher, ParkedRunWaker};
 use uuid::Uuid;
 use wire::SseEvent;
@@ -248,8 +248,11 @@ async fn idle_auto_downgrades_to_notify_only() {
         server_core::board_dispatch::DispatchAction::Notified,
         "Auto 档身份解析源缺失应降级 NotifyOnly（可观测）"
     );
-    let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(calls.is_empty(), "降级路径不得 wake");
+    // guard 作用域收窄（后续有 await——edition 2024 drop 分析下不得跨 await 持锁）
+    {
+        let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(calls.is_empty(), "降级路径不得 wake");
+    }
     // 无 run 入队（RunFilter 全队列查）
     let listed = runs
         .list(adk_core::RunFilter::default())
@@ -421,7 +424,10 @@ async fn idle_auto_enqueues_consume_run_with_identity_and_depth() {
     assert_eq!(listed.len(), 1, "tasks 队列应恰 1 条 consume run");
     let r = &listed[0];
     assert_eq!(r.target, "board-consume", "target 仅记录值");
-    assert_eq!(r.session_id.as_deref(), Some(session.to_string()).as_deref());
+    assert_eq!(
+        r.session_id.as_deref(),
+        Some(session.to_string()).as_deref()
+    );
     assert_eq!(
         r.concurrency_key.as_deref(),
         Some(format!("session:{session}")).as_deref(),
@@ -433,12 +439,17 @@ async fn idle_auto_enqueues_consume_run_with_identity_and_depth() {
         "input.source 判别键"
     );
     assert_eq!(
-        r.input.get("chain_depth").and_then(serde_json::Value::as_u64),
+        r.input
+            .get("chain_depth")
+            .and_then(serde_json::Value::as_u64),
         Some(u64::from(depth)),
         "chain_depth 顶层内嵌位（互审契约锁定）"
     );
     assert!(
-        r.input.get("text").and_then(serde_json::Value::as_str).is_some(),
+        r.input
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .is_some(),
         "text 消费指令信封在位"
     );
     let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());

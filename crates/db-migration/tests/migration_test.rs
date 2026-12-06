@@ -62,6 +62,7 @@ async fn up_creates_all_tables_on_sqlite() {
         "session_assignments",
         "leases",
         "goals",
+        "subagent_launches",
     ] {
         assert_eq!(
             table_count(db.conn(), t).await,
@@ -95,11 +96,12 @@ async fn applied_migration_version_recorded() {
         .await
         .map(|v| v.len())
         .unwrap_or(0);
-    // 计数 3（6614cfb board 域迁移追加 m20251206_000002_board 时漏改本断言——
-    // goal P2 Task 2 全量三绿验收发现的既有红测试连带修复，登记偏差）
+    // 计数 4（board 追加时漏改导致 3→既有红测试；goals P2 连带修复留痕；本任务
+    // 追加 m20261206_000003_subagent 同步更新为 4——登记偏差）
     assert_eq!(
-        applied, 3,
-        "恰好三个已应用版本（m20250101_000001_init + m20261206_000001_goals + m20251206_000002_board）"
+        applied, 4,
+        "恰好四个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
+         m20251206_000002_board + m20261206_000003_subagent）"
     );
 }
 

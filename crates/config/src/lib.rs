@@ -214,6 +214,62 @@ impl Default for SchedulerSection {
     }
 }
 
+/// `[subagent]` 段：子代理域装配参数（二期 subagent P3；host/sweeper 侧消费换算）。
+/// **无 default_budget 字段**——预算 carve 缺省 = 框架对半分
+///（`BudgetTracker::carve`），不另设默认。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct SubagentSection {
+    /// 总开关：false 时全链零装配（host 不建/四工具不注册/capabilities 不带/
+    /// sweeper 不 spawn）。
+    pub enabled: bool,
+    /// 子 run enqueue 队列名（中性 "tasks"——goal/scheduler/subagent 共享同一 worker）。
+    pub queue: String,
+    /// 树深度上限（V1 默认 1——禁嵌套子代理；超限 host 拒绝 subagent.refused）。
+    pub max_depth: u32,
+    /// 每父会话并发活跃子代理上限（超限 host 拒绝）。
+    pub max_running: u32,
+    /// notice 文本长度上限（字符）。
+    pub notice_max_chars: usize,
+    /// 孤儿登记清理窗口（秒）：无 runs 且超窗的 launch 残条删除（幂等键释放）。
+    pub orphan_ttl_secs: u64,
+    /// 孤儿清理 sweep 周期（秒）。
+    pub sweep_interval_secs: u64,
+}
+
+impl Default for SubagentSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,        // 未显式开启即禁用（kill switch 默认关）
+            queue: "tasks".into(), // 中性队列名：goal/scheduler/subagent 共享同一 worker
+            max_depth: 1,          // V1 禁嵌套（多级树留后续批次）
+            max_running: 8,
+            notice_max_chars: 4000,
+            orphan_ttl_secs: 600,
+            sweep_interval_secs: 60,
+        }
+    }
+}
+
+impl SubagentSection {
+    /// 装配校验：`max_depth` 仅允许 1。V1 host 的 depth 判定是 subagent- 前缀
+    /// 二值形态（顶层父 depth=1 / 嵌套请求 depth=2），不随代际累加——`max_depth`
+    /// 配 >1 无表达面（配置死路），启动即拒。多级树扩展留后续批次，届时 depth
+    /// 判定与本上限同步放开。
+    ///
+    /// # Errors
+    /// `max_depth > 1` 时 `AppError::Invalid`。
+    pub fn validate(&self) -> AppResult<()> {
+        if self.max_depth > 1 {
+            return Err(AppError::Invalid(format!(
+                "[subagent] max_depth 仅支持 1（V1 单层嵌套，禁多级树），实际 {}",
+                self.max_depth
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct AppConfig {
@@ -229,6 +285,9 @@ pub struct AppConfig {
     pub scheduler: SchedulerSection,
     /// board 域（二期 board P4）：默认关闭——enabled=true 时装配板工具/消费注入
     pub board: BoardSection,
+    /// subagent 域（二期 subagent P3）：默认关闭——enabled=true 时装配
+    /// host/四工具/sweeper（kill switch 三断面全零）
+    pub subagent: SubagentSection,
 }
 
 /// board 域配置（二期 board P4）：开关语义只控制板工具与消费注入
@@ -291,6 +350,8 @@ pub fn load<'a>(path: impl Into<Option<&'a str>>) -> AppResult<AppConfig> {
 impl AppConfig {
     /// profile × 段交叉校验：不匹配段的组合启动报错（不静默忽略）。
     pub fn validate(&self) -> AppResult<()> {
+        // subagent 段：max_depth ≤ 1（V1 单层嵌套——>1 为配置死路，随 profile 校验前置）
+        self.subagent.validate()?;
         match self.profile {
             Profile::Solo => {
                 if self.cluster.is_some() {

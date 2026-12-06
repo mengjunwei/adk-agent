@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 use adk_core::{DurableRunStore, RunFilter, RunState};
 use bus::EventBus;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use config::AutoConsumeMode;
 use goal::GoalLifecycle;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 use wire::SseEvent;
 
@@ -258,7 +258,10 @@ impl BoardDispatcher {
             }),
         )
         .with_session_id(n.target_session.to_string())
-        .with_concurrency_key(format!("session:{}", n.target_session), adk_core::OnConflict::Enqueue);
+        .with_concurrency_key(
+            format!("session:{}", n.target_session),
+            adk_core::OnConflict::Enqueue,
+        );
         match self.runs.enqueue(run).await {
             Ok(adk_core::Enqueued::Created(_)) | Ok(adk_core::Enqueued::Existing(_)) => {
                 tracing::info!(
@@ -317,10 +320,7 @@ pub const CONSUME_TARGET: &str = "board-consume";
 
 /// 会话身份解析（sessions 表：session → (tenant, owner)）——consume run 身份
 /// 绑定的事实源；查询失败/不存在返回 None（调用方降级 NotifyOnly）。
-async fn session_identity(
-    db: &db_core::Database,
-    session: Uuid,
-) -> Option<(Uuid, String)> {
+async fn session_identity(db: &db_core::Database, session: Uuid) -> Option<(Uuid, String)> {
     let row = db_entities::sessions::Entity::find()
         .filter(db_entities::sessions::Column::Id.eq(session))
         .one(db.conn())

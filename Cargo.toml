@@ -131,6 +131,10 @@ rusqlite = { version = "0.43", features = ["bundled"] } # bundled：免系统 SQ
 # 经 db-core 的 postgres feature 开启，不在根声明追加 sqlx-postgres。
 # —— 第 7 份计划（goal 无人值守）——
 goal = { path = "crates/goal" } # 目录 Task 4 落盘；postgres run store 经 goal/postgres 由 cluster 链透传，默认面零泄漏
+# —— 第 11 份计划（二期子代理 P3）——
+# 内部 crate（L2.5 subagent 域）：members 由 `crates/*` glob 覆盖，无需显式增列；
+# path 键照 board/goal 先例注册（Task 4/5 的 wire/server-core/agent 引用入口）
+subagent = { path = "crates/subagent" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

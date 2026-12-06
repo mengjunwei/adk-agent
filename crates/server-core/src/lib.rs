@@ -872,30 +872,25 @@ pub(crate) async fn assemble_goal_for_serve(
         shutdown,
     )
     .await?;
-    if let (Some(assembly), Some(board_store)) =
-        (assembly.as_ref(), ds.agent.deps().board.as_ref())
+    if let (Some(assembly), Some(board_store)) = (assembly.as_ref(), ds.agent.deps().board.as_ref())
     {
-        let dispatcher = Arc::new(
-            board_dispatch::BoardDispatcher::new(
-                runs,
-                ds.bus.clone(),
-                assembly.lifecycle.clone() as Arc<dyn board_dispatch::ParkedRunWaker>,
-                cfg.board.auto_consume,
-                // 队列名取 goal 装配同源（assembly 成功蕴含 goal.enabled 且
-                // from_section 已在上游 fail-fast 校验——此处兜底 "tasks" 仅防
-                // 不可达路径，不 panic）
-                cfg.goal
-                    .as_ref()
-                    .filter(|g| g.enabled)
-                    .and_then(|s| goal::GoalWorkerConfig::from_section(s).ok())
-                    .map(|c| c.queue)
-                    .unwrap_or_else(|| "tasks".to_string()),
-                Some(db.as_ref().clone()),
-            ),
-        );
-        board_store.set_dispatch_hook(Arc::new(board_dispatch::DispatcherHook::new(
-            dispatcher,
-        )));
+        let dispatcher = Arc::new(board_dispatch::BoardDispatcher::new(
+            runs,
+            ds.bus.clone(),
+            assembly.lifecycle.clone() as Arc<dyn board_dispatch::ParkedRunWaker>,
+            cfg.board.auto_consume,
+            // 队列名取 goal 装配同源（assembly 成功蕴含 goal.enabled 且
+            // from_section 已在上游 fail-fast 校验——此处兜底 "tasks" 仅防
+            // 不可达路径，不 panic）
+            cfg.goal
+                .as_ref()
+                .filter(|g| g.enabled)
+                .and_then(|s| goal::GoalWorkerConfig::from_section(s).ok())
+                .map(|c| c.queue)
+                .unwrap_or_else(|| "tasks".to_string()),
+            Some(db.as_ref().clone()),
+        ));
+        board_store.set_dispatch_hook(Arc::new(board_dispatch::DispatcherHook::new(dispatcher)));
         tracing::info!("board 实时分派已接线（wake 原语复用 goal lifecycle）");
     }
     Ok(assembly)
