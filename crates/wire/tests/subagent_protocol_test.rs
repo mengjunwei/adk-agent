@@ -1,0 +1,92 @@
+//! 子代理协议 v4 测试（subagent P3 Task 4）：版本常量/能力名/三变体 serde 形态/
+//! DTO 往返。断言形态纪律：panic! 宏 / unwrap_or_default，禁 unwrap/expect。
+use wire::{CAPABILITY_SUBAGENT, PROTOCOL_VERSION, SseEvent, SubagentSnapshot};
+
+/// 全字段快照样本（Option 一 Some 一 None——覆盖 skip 序列化两形态）。
+fn snapshot() -> SubagentSnapshot {
+    SubagentSnapshot {
+        id: "sub-1".into(),
+        name: "researcher".into(),
+        agent: "goal".into(),
+        status: "running".into(),
+        session_id: "subagent-sub-1".into(),
+        parent_session_id: "parent-s".into(),
+        depth: 1,
+        runs: 1,
+        task: "调研锁定源码契约".into(),
+        result_preview: Some("部分产出".into()),
+        error_preview: None,
+        notify_parent: true,
+        created_at: "2026-12-06T00:00:00Z".into(),
+        updated_at: "2026-12-06T00:01:00Z".into(),
+    }
+}
+
+#[test]
+fn protocol_version_is_four() {
+    assert_eq!(PROTOCOL_VERSION, 4, "子代理三变体随 v4 bump");
+}
+
+#[test]
+fn capability_subagent_name() {
+    assert_eq!(CAPABILITY_SUBAGENT, "subagent");
+}
+
+#[test]
+fn subagent_variants_serialize_snake_case_camel_fields() {
+    let cases = [
+        (
+            "subagent_started",
+            SseEvent::SubagentStarted {
+                subagent: snapshot(),
+            },
+        ),
+        (
+            "subagent_finished",
+            SseEvent::SubagentFinished {
+                subagent: snapshot(),
+            },
+        ),
+        (
+            "subagent_waiting_approval",
+            SseEvent::SubagentWaitingApproval {
+                subagent: snapshot(),
+            },
+        ),
+    ];
+    for (tag, ev) in cases {
+        let json = serde_json::to_string(&ev).unwrap_or_default();
+        assert!(
+            json.contains(&format!("\"type\":\"{tag}\"")),
+            "{tag} 序列化 type tag 缺失：{json}"
+        );
+        assert!(
+            json.contains("sessionId") && json.contains("resultPreview"),
+            "{tag} 字段应 camelCase（sessionId/resultPreview）：{json}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_dto_roundtrip() {
+    let s = snapshot();
+    let json = serde_json::to_string(&s).unwrap_or_default();
+    let back: SubagentSnapshot =
+        serde_json::from_str(&json).unwrap_or_else(|_| panic!("DTO 往返解析失败：{json}"));
+    assert_eq!(back.id, s.id);
+    assert_eq!(back.status, s.status);
+    assert_eq!(back.result_preview, s.result_preview);
+    assert_eq!(back.error_preview, s.error_preview);
+
+    // None 字段 skip 序列化（json 无该键；反序列化回 None）
+    let mut minimal = snapshot();
+    minimal.result_preview = None;
+    let json = serde_json::to_string(&minimal).unwrap_or_default();
+    assert!(
+        !json.contains("resultPreview"),
+        "None 字段应 skip 序列化：{json}"
+    );
+    let back: SubagentSnapshot =
+        serde_json::from_str(&json).unwrap_or_else(|_| panic!("None 形态解析失败：{json}"));
+    assert_eq!(back.result_preview, None, "None 往返保 None");
+}

@@ -363,6 +363,9 @@ pub(crate) async fn build_domain_services(
             .board
             .enabled
             .then(|| Arc::new(board::BoardStore::new(db.as_ref().clone()))),
+        // 子代理宿主（subagent P3 Task 4）：kill switch 占位 None——真 host 是
+        // Task 5 PlatformSubagentHost 装配（launches 表 + T2 落地后传真值）
+        subagent: None,
         // 无人值守 run store（goal P1 Task 5）：装配挂点就位，Task 9 接线
         // run_store_factory 传真值（solo 独立文件 adk-runs.db / cluster 共享库 URL）
         durable_runs: None,
@@ -567,6 +570,38 @@ impl goal::GoalEventSink for BusGoalSink {
     }
 }
 
+/// `SubagentRecord`+launch → wire 快照映射（subagent P3 Task 4；Task 5
+/// BusSubagentSink 消费）。notify_parent/parent_session_id 取自 launch
+/// （SubagentRecord 无此二源——计划签名按数据可达性微调并登记）；
+/// result/error 经 board envelope clip 1024B——SSE 不透原文；时间 RFC3339。
+pub fn subagent_snapshot(
+    record: &adk_core::SubagentRecord,
+    launch: &adk_core::SubagentLaunch,
+) -> wire::SubagentSnapshot {
+    wire::SubagentSnapshot {
+        id: record.id.clone(),
+        name: record.name.clone(),
+        agent: record.target.clone(),
+        status: record.status.as_str().to_string(),
+        session_id: record.session_id.clone(),
+        parent_session_id: launch.parent.session_id.clone(),
+        depth: record.depth,
+        runs: record.runs,
+        task: record.task.clone(),
+        result_preview: record
+            .result
+            .as_ref()
+            .map(|r| board::envelope::clip_preview(r)),
+        error_preview: record
+            .error
+            .as_ref()
+            .map(|e| board::envelope::clip_preview(e)),
+        notify_parent: launch.notify_parent,
+        created_at: record.created_at.to_rfc3339(),
+        updated_at: record.updated_at.to_rfc3339(),
+    }
+}
+
 /// goal 装配产出句柄集（serve 填充 http Inner.goal 与后台收割；测试消费面）。
 pub struct GoalAssembly {
     /// 生命周期编排门面（start_goal/resume_goal 入口 + RunOutcomeSink 分派落点）。
@@ -745,11 +780,12 @@ async fn connect_run_store_for_profile(
 /// # Errors
 ///
 /// 模型解析或 provider 构造失败（`AppError::Invalid`——调用方据此降级 goal 链）。
-async fn production_goal_runner_factory(
+pub(crate) async fn production_goal_runner_factory(
     ds: &DomainServices,
     sessions: &Arc<session_store::DbSessionService>,
     runs: &Arc<dyn adk_core::DurableRunStore>,
     ledger: &Arc<adk_core::InMemoryActionLedger>,
+    subagent: Option<Arc<dyn adk_core::SubagentHost>>,
 ) -> AppResult<Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>> {
     let resolved = ds
         .resolver
@@ -780,12 +816,21 @@ async fn production_goal_runner_factory(
                 model_id,
             },
         );
-        let agent = adk_agent::LlmAgentBuilder::new("root")
+        let mut builder = adk_agent::LlmAgentBuilder::new("root")
             .model(model.clone() as Arc<dyn adk_core::Llm>)
             .instruction("你是助手")
             .toolset(tools.clone())
             .max_iterations(8)
-            .tool_timeout(std::time::Duration::from_secs(60))
+            .tool_timeout(std::time::Duration::from_secs(60));
+        // 子代理四工具注入（subagent P3 Task 4，goal 链）：无人值守父轮同样可发起
+        // 子代理——树内嵌套仍受 max_depth=1 拒绝（V1 单层）；与 attended 链同一
+        // SubagentTools 源（框架 governed path 自动：审计/预算 carve/from_tool_context）
+        if let Some(host) = &subagent {
+            for t in adk_agent::subagents::SubagentTools::new(host.clone()).tools() {
+                builder = builder.tool(t);
+            }
+        }
+        let agent = builder
             // 请求级 FC/FR 配对归一化（best-practices §2.4，与 attended 同款）
             .before_model_callback(Box::new(|_ctx, mut request| {
                 Box::pin(async move {
@@ -846,7 +891,7 @@ pub(crate) async fn assemble_goal_for_serve(
     // 两段式记账回填数据源：InMemoryActionLedger 起步（生产 ActionLedger 暂无持久
     // 实现，登记 deviations；共享单实例——多 worker 的恢复轮回填互见）
     let ledger = Arc::new(adk_core::InMemoryActionLedger::new());
-    let factory = match production_goal_runner_factory(ds, &sessions, &runs, &ledger).await {
+    let factory = match production_goal_runner_factory(ds, &sessions, &runs, &ledger, None).await {
         Ok(factory) => factory,
         Err(error) => {
             tracing::warn!(
@@ -872,30 +917,25 @@ pub(crate) async fn assemble_goal_for_serve(
         shutdown,
     )
     .await?;
-    if let (Some(assembly), Some(board_store)) =
-        (assembly.as_ref(), ds.agent.deps().board.as_ref())
+    if let (Some(assembly), Some(board_store)) = (assembly.as_ref(), ds.agent.deps().board.as_ref())
     {
-        let dispatcher = Arc::new(
-            board_dispatch::BoardDispatcher::new(
-                runs,
-                ds.bus.clone(),
-                assembly.lifecycle.clone() as Arc<dyn board_dispatch::ParkedRunWaker>,
-                cfg.board.auto_consume,
-                // 队列名取 goal 装配同源（assembly 成功蕴含 goal.enabled 且
-                // from_section 已在上游 fail-fast 校验——此处兜底 "tasks" 仅防
-                // 不可达路径，不 panic）
-                cfg.goal
-                    .as_ref()
-                    .filter(|g| g.enabled)
-                    .and_then(|s| goal::GoalWorkerConfig::from_section(s).ok())
-                    .map(|c| c.queue)
-                    .unwrap_or_else(|| "tasks".to_string()),
-                Some(db.as_ref().clone()),
-            ),
-        );
-        board_store.set_dispatch_hook(Arc::new(board_dispatch::DispatcherHook::new(
-            dispatcher,
-        )));
+        let dispatcher = Arc::new(board_dispatch::BoardDispatcher::new(
+            runs,
+            ds.bus.clone(),
+            assembly.lifecycle.clone() as Arc<dyn board_dispatch::ParkedRunWaker>,
+            cfg.board.auto_consume,
+            // 队列名取 goal 装配同源（assembly 成功蕴含 goal.enabled 且
+            // from_section 已在上游 fail-fast 校验——此处兜底 "tasks" 仅防
+            // 不可达路径，不 panic）
+            cfg.goal
+                .as_ref()
+                .filter(|g| g.enabled)
+                .and_then(|s| goal::GoalWorkerConfig::from_section(s).ok())
+                .map(|c| c.queue)
+                .unwrap_or_else(|| "tasks".to_string()),
+            Some(db.as_ref().clone()),
+        ));
+        board_store.set_dispatch_hook(Arc::new(board_dispatch::DispatcherHook::new(dispatcher)));
         tracing::info!("board 实时分派已接线（wake 原语复用 goal lifecycle）");
     }
     Ok(assembly)

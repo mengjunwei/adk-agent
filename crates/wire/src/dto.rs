@@ -320,6 +320,44 @@ pub struct GoalSnapshot {
     pub updated_at: String,
 }
 
+/// 子代理状态快照（协议 v4，subagent P3 Task 4；GoalSnapshot 同款裁决——
+/// 不落 session_events，`subagent_launches`+`adk_runs` 事实源，前端重进经 GET
+/// 回读兜底；result/error 经 1024B clip 截断——SSE 不透原文）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SubagentSnapshot {
+    pub id: String,
+    /// 父会话认知的名字（start 时命名，跨轮稳定）
+    pub name: String,
+    /// 运行的 agent（target 记录值）
+    pub agent: String,
+    /// 七态 camelCase 串（框架 `SubagentStatus::as_str()`）："queued" | "running"
+    /// | "waitingForHuman" | "parked" | "completed" | "failed" | "cancelled"
+    pub status: String,
+    /// 子会话（`subagent-{id}` 隔离形态）
+    pub session_id: String,
+    /// 发起方父会话
+    pub parent_session_id: String,
+    /// 父链深度（V1 单层恒 1）
+    pub depth: u32,
+    /// 已执行轮数（首轮 + follow-up）
+    pub runs: u32,
+    /// 首轮任务文本
+    pub task: String,
+    /// 最近一轮最终答案预览（1024B clip；None = 未完成或无产出）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_preview: Option<String>,
+    /// 最近一轮失败/取消原因预览（1024B clip；None = 无失败）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_preview: Option<String>,
+    /// 是否回报父会话（start 时指定）
+    pub notify_parent: bool,
+    /// 时间一律 RFC3339 字符串（wire 既有口径）
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 // ---- 健康 ----
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
