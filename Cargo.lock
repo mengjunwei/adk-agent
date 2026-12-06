@@ -6535,6 +6535,7 @@ dependencies = [
  "mcp",
  "mcp-admin",
  "sandbox",
+ "scheduler",
  "sea-orm",
  "serde",
  "serde_json",
