@@ -169,8 +169,8 @@ Claude Code 式"插件包"（plugin.json 清单 + 可安装分发）：**任何�
 | 提示词 | cortex/codex 源 | 迁移状态 | 承接域/任务 |
 |---|---|---|---|
 | BASE_INSTRUCTION（默认 instruction） | templates/base_instruction.md | ✅ 已迁（裁剪版八段落，prompts.rs + 测试锚点；ARTIFACT marker 段裁剪——机制未实现） | 薄适配层（已落 a6bdf7d） |
-| COMPACT_PROMPT（压缩摘要指令） | templates/compact/prompt.md | ✅ 已迁（history_compactor DEFAULT_PROMPT 逐字） | 薄适配层（已落） |
-| COMPACT_SUMMARY_PREFIX（摘要引导行） | templates/compact/summary_prefix.md | ✅ 已迁（history_compactor 替换条目首行） | 薄适配层（已落） |
+| COMPACT_PROMPT（压缩摘要指令） | templates/compact/prompt.md | ✅ 已迁→**已升级**（f5cc077：cortex 基底 + Claude Code 压缩体系四层增强——no-tools guard/keep_recent 范围声明/6 段结构化骨架/防漂移三约束；蓝本 `_study_notes/p0a-压缩体系.md`） | 薄适配层（已落） |
+| COMPACT_SUMMARY_PREFIX（摘要引导行） | templates/compact/summary_prefix.md | ✅ 已迁→**已升级**（f5cc077：cortex 基底保留 + 回注骨架四句——摘要非新指令/跨会话消息非用户/一次性批准只覆盖原动作/占位符不可猜） | 薄适配层（已落） |
 | MAX_STEPS_PROMPT（步数上限总结指令） | builder.rs:34-37（opencode 原文） | ✅ 已迁（soft_finish SOFT_FINISH_INSTRUCTION 句式对齐） | 薄适配层（已落） |
 | 板工具 11 description + 参数 description | tools/board Op::desc() | ✅ 已迁（board/tools.rs 逐字对齐，参数名适配） | board P4（已落） |
 | 板信封渲染 + digest 引导行 | board mod.rs:278-294/1570-1611 | ✅ 已迁（envelope.rs 英文形态 + digest 引导行） | board P4（已落） |
@@ -181,6 +181,13 @@ Claude Code 式"插件包"（plugin.json 清单 + 可安装分发）：**任何�
 | **AGENTS.md 项目约定层**（对齐 codex agents_md） | cortex prompt.rs:30-32 | ⬜ project workspace 域开工时迁 | project 域 |
 
 纪律：各域 SDD 时本清单为强制检查项——对应提示词未迁移不得关闭该域任务；迁移形态=逐字平移 cortex 模板（include_str! 或常量），按本项目工具面裁剪适配并加测试锚点（参照 prompts.rs 的段落完整性+预算锚点双测试形态）。
+
+**Claude Code 提示词学习蓝本（2026-12-06 补充登记）**：单线程精读 Piebald-AI 提示词仓库 175 文件，6 份笔记落盘 `D:\code\claude-code-system-prompts\_study_notes\`（p0a 压缩/p0b 主提示行为段/p1 工具描述/p2 子代理/p3 reminder 注入形态/p4 演进脉络）。已消费：压缩三件套升级（上两行 f5cc077）。**未消费高价值要点**（各域开工时按笔记索引取用）：
+- **p0b**：积木化插桩架构（BASE_INSTRUCTION 骨架化候选——只重排文本层不动 builder API）；后果导向约束 + 判据枚举两大条款写作范式
+- **p1**：工具描述"一句功能定义 + Usage 清单 + 约束带原因"模板（板工具描述下次修订对照）
+- **p2**：动态子代理域开工时——"Never delegate understanding"/防再委托链/fresh 代理零上下文 brief 纪律/`result:`-`needs input:`-`failed:` 单行信号协议（board 状态机可用）
+- **p3**：digest/pending 注入形态对照；跨会话 peer 消息权威警告三代形态
+- **p4**：安全条款删了会恢复（A/B 试验）、提醒库随真实失败逐条增长——提示词变更台账的演进纪律参照
 
 | 优先级 | 事项 | 量级 |
 |---|---|---|
