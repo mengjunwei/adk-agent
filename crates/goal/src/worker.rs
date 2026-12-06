@@ -40,9 +40,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use adk_core::subagent::ToolCeiling;
 use adk_core::{
     AdkError, ClaimedRun, Content, DurableRunStore, Part, RunCheckpointRef, RunConfig, RunLimits,
-    RunOutcome, SessionId, ToolConfirmationRequest, UserId,
+    RunOutcome, SessionId, StrictestPolicy, ToolConfirmationRequest, ToolPolicy, UserId,
 };
 use adk_runner::Runner;
 use adk_session::SessionService;
@@ -639,6 +640,22 @@ impl GoalWorker {
         let mut config_builder = RunConfig::builder().durable_run_id(run_id.clone());
         if let Some(budget) = budget {
             config_builder = config_builder.budget(budget);
+        }
+        // 工具天花板（subagent P3 Task 6 e2e 暴露的装配面缺口）：input
+        // runLimits.allowedTools 携带时（子 run 首轮/follow-up 形态）以 ToolCeiling
+        // 层装进 run 级 policy——StrictestPolicy 叠 runner 既有 policy（锁定源码
+        // ToolCeiling 文档语义：deny is final，子 run 永不可调父工具集外的工具；
+        // ToolCeiling::POLICY_REF == "subagent-tool-ceiling" 进审计）
+        if let Some(allowed) = limits.as_ref().and_then(|l| l.allowed_tools.clone()) {
+            let mut layers: Vec<Arc<dyn ToolPolicy>> = self
+                .runner
+                .run_config()
+                .tool_policy
+                .clone()
+                .into_iter()
+                .collect();
+            layers.push(Arc::new(ToolCeiling::new(allowed)));
+            config_builder = config_builder.tool_policy(Arc::new(StrictestPolicy::new(layers)));
         }
         let run_config = config_builder.build();
 

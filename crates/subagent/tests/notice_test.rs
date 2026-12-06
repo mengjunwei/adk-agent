@@ -50,7 +50,13 @@ struct FakeSteerer {
 
 #[async_trait::async_trait]
 impl SessionSteerer for FakeSteerer {
-    async fn steer_if_active(&self, _session_id: &str, _message: &str) -> SteerAttempt {
+    async fn steer_if_active(
+        &self,
+        _app_name: &str,
+        _user_id: &str,
+        _session_id: &str,
+        _message: &str,
+    ) -> SteerAttempt {
         if self.delivered {
             SteerAttempt::Delivered {
                 steer_id: "st-1".into(),
@@ -224,6 +230,9 @@ fn make_sink(rig: &Rig, sessions: &Arc<DbSessionService>) -> SubagentOutcomeSink
         sessions.clone(),
         NOTICE_MAX_CHARS,
         QUEUE,
+        // 认领标注板（Task 6）：本文件不驱动 worker 认领窗口，板条目无人取走
+        //——空板共享即可（sink 写入面已由 Queued 臂入队断言覆盖）
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     )
 }
 

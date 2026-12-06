@@ -3,7 +3,7 @@
 //   → Streamdown 块级 memo（Task 7）→ TanStack Virtual 虚拟滚动（Task 7）。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ApiClient } from '@/api/client';
-import type { EventDto, GoalSnapshot, Page, SessionDto, SseEvent } from '@/api/types';
+import type { EventDto, GoalSnapshot, Page, SessionDto, SubagentSnapshot, SseEvent } from '@/api/types';
 import { replayToItems, useChatDispatch } from '@/state/chat';
 
 export function useSession(
@@ -66,6 +66,40 @@ export function useGoalSnapshot(client: ApiClient, sessionId: string, enabled: b
         dispatch({ type: 'goal_loaded', goal });
       } catch {
         // 回读失败不阻断会话页：状态卡降级为不显示，SSE 推送仍可补装载
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [client, sessionId, enabled, dispatch]);
+}
+
+/**
+ * 子代理列表回读装载（subagent P3 Task 6）：挂载/会话切换 GET 一次
+ * （launches+adk_runs 事实源——subagent 事件不落 session_events，重进经回读
+ * 重建；后续实时性由 SSE 三变体经 reducer subagent_* 分支承担）。enabled=false
+ * （health capabilities 无 subagent 能力位：kill switch 未启用或装配降级）不
+ * 请求——避免必然失败的噪音请求。空数组 hydrate 兼承担清空语义（会话无子代理）。
+ */
+export function useSubagentSnapshots(
+  client: ApiClient,
+  sessionId: string,
+  enabled: boolean,
+): void {
+  const dispatch = useChatDispatch();
+  useEffect(() => {
+    if (!enabled) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const list = await client.httpFetch<SubagentSnapshot[]>(
+          `/api/sessions/${sessionId}/subagents`,
+        );
+        if (!alive) return;
+        dispatch({ type: 'subagents_loaded', subagents: Array.isArray(list) ? list : [] });
+      } catch {
+        // 回读失败不阻断会话页：状态卡降级为不显示，SSE 推送仍可补装载
+        //（Task 5 端点合入前必然 404——静默兜底正是并行期的预期路径）
       }
     })();
     return () => {

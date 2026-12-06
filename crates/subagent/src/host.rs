@@ -85,12 +85,22 @@ pub enum SteerAttempt {
 }
 
 /// 会话活跃轮注入窄 trait（接口反转——host 只消费 trait，装配层实现聚合
-/// goal worker registry 与 AgentService.steer，Task 5 接线）。
+/// goal worker registry 与 AgentService.steer，Task 5 接线）。身份三元组入参：
+/// `SteerRegistry::steer`（Runner::steer 按 identity 全匹配定位）与
+/// `AgentService::steer`（tenant/owner/session）都消费完整三元组——host/notice
+/// 调用点天然持有 launch.parent 三元组透传（Task 5 装配对齐的最小 diff：原
+/// session_id 单参签名无法为两臂构造合法 identity，登记 deviations）。
 #[async_trait]
 pub trait SessionSteerer: Send + Sync {
-    /// 尝试把 `message` 注入 `session_id` 的活跃轮；无活跃轮（或消息被退回）返回
-    /// [`SteerAttempt::NoActiveRun`]。
-    async fn steer_if_active(&self, session_id: &str, message: &str) -> SteerAttempt;
+    /// 尝试把 `message` 注入 (`app_name`, `user_id`, `session_id`) 会话的活跃轮；
+    /// 无活跃轮（或消息被退回）返回 [`SteerAttempt::NoActiveRun`]。
+    async fn steer_if_active(
+        &self,
+        app_name: &str,
+        user_id: &str,
+        session_id: &str,
+        message: &str,
+    ) -> SteerAttempt;
 }
 
 /// goal worker 活跃注册桥：worker 执行 run 期间把 Runner 挂到会话键下（Task 3
@@ -668,7 +678,12 @@ impl SubagentHost for PlatformSubagentHost {
         }
         match self
             .steerer
-            .steer_if_active(&launch.session_id(), message)
+            .steer_if_active(
+                &launch.parent.app_name,
+                &launch.parent.user_id,
+                &launch.session_id(),
+                message,
+            )
             .await
         {
             SteerAttempt::Delivered { steer_id } => Ok(FollowUp::Steered {

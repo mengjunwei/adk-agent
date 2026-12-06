@@ -1,14 +1,20 @@
 import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
-import { useGoalSnapshot, useSession, useRunStream } from '@/api/hooks';
-import { CAPABILITY_GOAL, hasCapability, useCapabilities } from '@/capabilities';
+import { useGoalSnapshot, useSession, useRunStream, useSubagentSnapshots } from '@/api/hooks';
+import {
+  CAPABILITY_GOAL,
+  CAPABILITY_SUBAGENT,
+  hasCapability,
+  useCapabilities,
+} from '@/capabilities';
 import { ChatProvider, useChatState, useChatDispatch } from '@/state/chat';
 import { MessageList } from '@/components/MessageList';
 import { Composer } from '@/components/Composer';
 import { ApprovalCard } from '@/components/ApprovalCard';
 import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
+import { SubagentCard } from '@/components/SubagentCard';
 import { UsageBar } from '@/components/UsageBar';
 
 export function ChatPage() {
@@ -33,6 +39,9 @@ function ChatInner(props: { sessionId: string }) {
   // 不挂载不回读；装载走 GET 回读，实时刷新走 SSE GoalUpdated（reducer）
   const goalEnabled = hasCapability(useCapabilities(), CAPABILITY_GOAL);
   useGoalSnapshot(client, props.sessionId, goalEnabled);
+  // 子代理状态卡（subagent P3 Task 6）：同 goal 口径——能力位门控挂载与回读
+  const subagentsEnabled = hasCapability(useCapabilities(), CAPABILITY_SUBAGENT);
+  useSubagentSnapshots(client, props.sessionId, subagentsEnabled);
 
   const onResume = () => {
     setResumeBusy(true);
@@ -109,6 +118,14 @@ function ChatInner(props: { sessionId: string }) {
       {goalEnabled && state.goal ? (
         <GoalCard goal={state.goal} busy={resumeBusy} onResume={onResume} />
       ) : null}
+      {/* 子代理状态卡（subagent P3 Task 6）：capabilities 无 subagent 能力位
+          不挂载不回读；map 顺序按对象键序（回读 created_at 升序 / SSE upsert
+          就地更新），卡片挂消息流 map 渲染——树形聚合最小形态 */}
+      {subagentsEnabled
+        ? Object.values(state.subagents).map((snap) => (
+            <SubagentCard key={snap.id} subagent={snap} />
+          ))
+        : null}
       {state.pendingApproval ? (
         <ApprovalCard
           approval={state.pendingApproval}

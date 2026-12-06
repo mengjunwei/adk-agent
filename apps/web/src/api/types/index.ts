@@ -11,6 +11,7 @@ export type { Page } from './Page';
 export type { PairingCode } from './PairingCode';
 export type { SessionDto } from './SessionDto';
 export type { SessionSettings } from './SessionSettings';
+export type { SubagentSnapshot } from './SubagentSnapshot';
 export type { SseEvent } from './SseEvent';
 export type { TokenPair } from './TokenPair';
 export type { JsonValue } from './serde_json/JsonValue';

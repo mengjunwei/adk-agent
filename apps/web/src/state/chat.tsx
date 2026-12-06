@@ -1,7 +1,13 @@
 // 聊天 UI 状态机：SseEvent 分发（applySseEvent 纯函数）+ Context 装配。
 // 渲染链第一段（rAF 合帧）在 hooks.ts，本文件只做确定性归约。
 import { createContext, useContext, useReducer, type Dispatch, type ReactNode } from 'react';
-import type { ErrorEnvelope, EventDto, GoalSnapshot, SseEvent } from '@/api/types';
+import type {
+  ErrorEnvelope,
+  EventDto,
+  GoalSnapshot,
+  SubagentSnapshot,
+  SseEvent,
+} from '@/api/types';
 
 export interface MessageItem {
   kind: 'message';
@@ -57,6 +63,10 @@ export interface ChatState {
   // session_events——重进会话经 GET 回读重建，SSE 只承担增量推送
   goal: GoalSnapshot | null;
   boardNotice: BoardNotice | null;
+  // 子代理状态卡数据源（subagent P3 Task 6）：GET 回读装载（subagents_loaded）
+  // + SSE 三变体按 id upsert。launches+adk_runs 是唯一事实源，subagent 事件
+  // 不落 session_events——重进会话经 GET 回读重建，SSE 只承担增量推送
+  subagents: Record<string, SubagentSnapshot>;
 }
 
 export const initialChatState: ChatState = {
@@ -67,6 +77,7 @@ export const initialChatState: ChatState = {
   pendingApproval: null,
   goal: null,
   boardNotice: null,
+  subagents: {},
 };
 
 let seq = 0;
@@ -178,6 +189,16 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
           arrivedAt: new Date().toISOString(),
         },
       };
+    case 'subagent_started':
+    case 'subagent_waiting_approval':
+    case 'subagent_finished':
+      // 子代理状态卡增量刷新（协议 v4 三变体统一全快照字段——按 id upsert，
+      // 零消息流侵入；终态徽标由快照 status 承载，前端无推断）。同款裁决：
+      // launches+adk_runs 事实源，重进经 GET 回读（subagents_loaded）
+      return {
+        ...state,
+        subagents: { ...state.subagents, [event.subagent.id]: event.subagent },
+      };
     case 'context_compacted':
       return state; // 压缩提示由 UsageBar 显示，不产生消息项
     case 'artifact_created':
@@ -271,6 +292,9 @@ export type ChatAction =
   | { type: 'goal_loaded'; goal: GoalSnapshot | null }
   // board 通知条关闭（用户点 × 主动消账——通知信号不持久化，重进会话即消失）
   | { type: 'board_notice_dismiss' }
+  // 子代理列表回读装载（useSubagentSnapshots：GET 一次；空数组 = 会话无子代理，
+  // 同时承担重进会话时清空旧 map 的语义——goal_loaded 先例同款）
+  | { type: 'subagents_loaded'; subagents: SubagentSnapshot[] }
   | { type: 'noop' };
 
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
@@ -295,6 +319,15 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return { ...state, goal: action.goal };
     case 'board_notice_dismiss':
       return { ...state, boardNotice: null };
+    case 'subagents_loaded': {
+      // 列表转 map（id 键）整体替换：GET 回读是事实源投影，覆盖 SSE 可能残留
+      // 的过期条目（重进会话 / 会话切换兜底）
+      const subagents: Record<string, SubagentSnapshot> = {};
+      for (const snap of action.subagents) {
+        subagents[snap.id] = snap;
+      }
+      return { ...state, subagents };
+    }
     case 'noop':
       return state;
   }

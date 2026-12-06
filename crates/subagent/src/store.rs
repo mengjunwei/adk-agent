@@ -161,6 +161,25 @@ impl LaunchStore {
         rows.iter().map(row_from_query).collect()
     }
 
+    /// 列 created_at 早于 cutoff 的登记行（Task 5 孤儿 sweeper 清理窗口查询——
+    /// SQL 侧时间过滤替代全表遍历，登记行无界增长下避免拉全量；删前仍逐行 runs
+    /// 复核，runs 非空的行保留）。
+    pub async fn list_older_than(&self, cutoff: DateTime<Utc>) -> AppResult<Vec<LaunchRow>> {
+        let rows = self
+            .conn()
+            .query_all_raw(build_stmt(
+                self.backend(),
+                &format!(
+                    "SELECT {COLS} FROM subagent_launches WHERE created_at < {{0}} \
+                     ORDER BY created_at ASC, id ASC"
+                ),
+                &[Value::ChronoDateTimeUtc(Some(cutoff))],
+            ))
+            .await
+            .map_err(sql_err)?;
+        rows.iter().map(row_from_query).collect()
+    }
+
     /// 删除登记行（Task 5 孤儿 sweeper 清理半途残条、释放幂等键）。
     pub async fn delete(&self, id: &str) -> AppResult<()> {
         self.conn()

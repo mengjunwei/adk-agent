@@ -34,7 +34,11 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+# e2e（Task 6）：worker run_loop 的 shutdown 令牌（goal worker 同款）
+tokio-util.workspace = true
 db-migration.workspace = true
+# e2e 标注断言：session_events 行 agent_path 直查（annotation_test 同款口径）
+db-entities.workspace = true
 # 测试夹具（test_sqlite）仅测试期编译
 db-core = { workspace = true, features = ["test-support"] }
 # host_test：真 sqlite runs store（SqliteRunStore）+ 真 Runner（registry 活跃桥）

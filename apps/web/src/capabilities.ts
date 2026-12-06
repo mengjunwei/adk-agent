@@ -28,6 +28,11 @@ export function hasCapability(report: CapabilityReport | null, name: string): bo
 // 降级装配不上报，前端据此收敛请求面）
 export const CAPABILITY_GOAL = 'goal';
 
+// 子代理能力位（协议 v4，与 wire::CAPABILITY_SUBAGENT 同名对齐）：子代理状态卡
+// 挂载与 GET 回读的第一判定源（同 goal 口径——kill switch enabled=false 时
+// capabilities 零上报，前端不挂卡不回读）
+export const CAPABILITY_SUBAGENT = 'subagent';
+
 const capabilitiesContext = createContext<CapabilityReport | null>(null);
 
 export function CapabilitiesProvider(props: { client: ApiClient; children: ReactNode }) {

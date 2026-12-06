@@ -1,0 +1,68 @@
+// 子代理状态卡最小 UI 测试（subagent P3 Task 6）：七态徽标映射 + 长结果预览
+// 折叠展开两要素渲染。断言纪律与既有组件测试一致：中文文案、testid 寻址、中文注释。
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+import { SubagentCard } from '@/components/SubagentCard';
+import type { SubagentSnapshot } from '@/api/types';
+
+/** SubagentSnapshot 夹具（wire v4 生成物；与 chat.test.ts 同款口径）。 */
+function snap(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
+  return {
+    id: 'sa-1',
+    name: '调查员',
+    agent: 'root',
+    status: 'running',
+    sessionId: 'subagent-sa-1',
+    parentSessionId: 'p-1',
+    depth: 1,
+    runs: 1,
+    task: '调查依赖问题',
+    resultPreview: null,
+    errorPreview: null,
+    notifyParent: true,
+    createdAt: '2026-12-06T00:00:00Z',
+    updatedAt: '2026-12-06T00:00:00Z',
+    ...overrides,
+  };
+}
+
+describe('SubagentCard', () => {
+  it('renders_seven_status_badges：七态各渲染对应徽标文案（未知值兜灰）', () => {
+    // 七态 → 中文徽标文案映射（框架 SubagentStatus::as_str() camelCase 串）
+    const cases: Array<[string, string]> = [
+      ['queued', '排队中'],
+      ['running', '运行中'],
+      ['waitingForHuman', '等待人工'],
+      ['parked', '已停靠'],
+      ['completed', '已完成'],
+      ['failed', '失败'],
+      ['cancelled', '已取消'],
+    ];
+    for (const [status, label] of cases) {
+      const { unmount } = render(<SubagentCard subagent={snap({ status })} />);
+      expect(screen.getByTestId('subagent-status-label')).toHaveTextContent(label);
+      unmount();
+    }
+    // 未知 status 兜灰直显原串（协议前向兼容——新态旧客户端不炸）
+    render(<SubagentCard subagent={snap({ status: 'future_state' })} />);
+    expect(screen.getByTestId('subagent-status-label')).toHaveTextContent('future_state');
+  });
+
+  it('collapses_result_preview：长结果默认折叠，点击展开全文；error 红显', async () => {
+    const long = '根因分析结果'.repeat(60); // 超过截断窗的长结果
+    const { rerender } = render(<SubagentCard subagent={snap({ resultPreview: long })} />);
+    // 默认折叠：全文不直接可见（仅预览前段），展开按钮在
+    expect(screen.queryByText(long)).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '展开结果' }));
+    expect(screen.getByText(long)).toBeInTheDocument();
+    // 折回
+    await userEvent.click(screen.getByRole('button', { name: '收起' }));
+    expect(screen.queryByText(long)).toBeNull();
+    // error 红显：errorPreview 渲染为红色警示条
+    rerender(<SubagentCard subagent={snap({ errorPreview: '预算耗尽被中止' })} />);
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('预算耗尽被中止');
+    expect(alert.className).toContain('red');
+  });
+});

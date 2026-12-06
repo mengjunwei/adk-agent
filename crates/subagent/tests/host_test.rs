@@ -99,7 +99,13 @@ impl SpySteerer {
 
 #[async_trait::async_trait]
 impl SessionSteerer for SpySteerer {
-    async fn steer_if_active(&self, session_id: &str, _message: &str) -> SteerAttempt {
+    async fn steer_if_active(
+        &self,
+        _app_name: &str,
+        _user_id: &str,
+        session_id: &str,
+        _message: &str,
+    ) -> SteerAttempt {
         self.calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -6,7 +6,7 @@ import {
   replayToItems,
   type ChatState,
 } from '@/state/chat';
-import type { EventDto, SseEvent } from '@/api/types';
+import type { EventDto, SseEvent, SubagentSnapshot } from '@/api/types';
 
 const empty: ChatState = {
   items: [],
@@ -16,7 +16,29 @@ const empty: ChatState = {
   pendingApproval: null,
   goal: null,
   boardNotice: null,
+  subagents: {},
 };
+
+/** SubagentSnapshot 夹具（wire v4 生成物：七态 status 为 camelCase 串）。 */
+function snapSubagent(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
+  return {
+    id: 'sa-1',
+    name: '调查员',
+    agent: 'root',
+    status: 'running',
+    sessionId: 'subagent-sa-1',
+    parentSessionId: 'p-1',
+    depth: 1,
+    runs: 1,
+    task: '调查依赖问题',
+    resultPreview: null,
+    errorPreview: null,
+    notifyParent: true,
+    createdAt: '2026-12-06T00:00:00Z',
+    updatedAt: '2026-12-06T00:00:00Z',
+    ...overrides,
+  };
+}
 
 describe('applySseEvent', () => {
   it('run_started 记录 activeRunId，终态事件清空', () => {
@@ -344,5 +366,58 @@ describe('replayToItems', () => {
     const e2 = items[1];
     if (e1?.kind === 'run_error') expect(e1.envelope.message).toBe('上游服务超时');
     if (e2?.kind === 'run_error') expect(e2.envelope.message).toBe('未知错误');
+  });
+});
+
+describe('applySseEvent 子代理三变体（协议 v4，subagent P3 Task 6）', () => {
+  it('subagent_started_upserts_map：started 按 id upsert 状态卡 map', () => {
+    const s = applySseEvent(empty, {
+      type: 'subagent_started',
+      subagent: snapSubagent({ id: 'sa-9', status: 'queued' }),
+    });
+    const entry = s.subagents['sa-9'];
+    if (!entry) throw new Error('started 后 map 应有 sa-9 条目');
+    expect(entry.status).toBe('queued');
+    expect(entry.name).toBe('调查员');
+    expect(Object.keys(s.subagents).length).toBe(1);
+  });
+
+  it('subagent_finished_updates_entry：finished 叠加终态快照（整条替换同 id 条目）', () => {
+    let s = applySseEvent(empty, {
+      type: 'subagent_started',
+      subagent: snapSubagent({ id: 'sa-1', status: 'running', resultPreview: null }),
+    });
+    s = applySseEvent(s, {
+      type: 'subagent_finished',
+      subagent: snapSubagent({
+        id: 'sa-1',
+        status: 'completed',
+        resultPreview: '根因是版本漂移',
+        runs: 2,
+      }),
+    });
+    const entry = s.subagents['sa-1'];
+    if (!entry) throw new Error('finished 后 map 应仍有 sa-1 条目');
+    expect(entry.status).toBe('completed');
+    expect(entry.resultPreview).toBe('根因是版本漂移');
+    expect(entry.runs).toBe(2);
+    // 同 id 单条目：upsert 不追加
+    expect(Object.keys(s.subagents).length).toBe(1);
+  });
+
+  it('subagents_loaded_hydrates：GET 回读列表整体 hydrate map（goal_loaded 先例同款）', () => {
+    const s = chatReducer(empty, {
+      type: 'subagents_loaded',
+      subagents: [
+        snapSubagent({ id: 'sa-1', status: 'completed' }),
+        snapSubagent({ id: 'sa-2', status: 'failed', errorPreview: '超预算' }),
+      ],
+    });
+    expect(Object.keys(s.subagents).length).toBe(2);
+    expect(s.subagents['sa-1']?.status).toBe('completed');
+    expect(s.subagents['sa-2']?.errorPreview).toBe('超预算');
+    // 空列表 hydrate = 清空（会话无子代理语义）
+    const cleared = chatReducer(s, { type: 'subagents_loaded', subagents: [] });
+    expect(Object.keys(cleared.subagents).length).toBe(0);
   });
 });
