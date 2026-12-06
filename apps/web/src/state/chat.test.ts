@@ -11,9 +11,12 @@ import type { EventDto, SseEvent, SubagentSnapshot } from '@/api/types';
 const empty: ChatState = {
   items: [],
   running: false,
+  loaded: false,
+  loadFailed: false,
   activeRunId: null,
   usage: null,
   pendingApproval: null,
+  steerNote: null,
   goal: null,
   boardNotice: null,
   subagents: {},
@@ -178,11 +181,23 @@ describe('applySseEvent board 通知信号（登记项 3）', () => {
 });
 
 describe('applySseEvent 缺口事件', () => {
-  it('context_compacted 不产生消息项、不改运行状态', () => {
+  it('context_compacted 产生居中分隔条项（与回放 compacted 行同形态），不改运行状态', () => {
     let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
     const before = s;
     s = applySseEvent(s, { type: 'context_compacted', usedBefore: 100n, usedAfter: 60n });
-    expect(s).toBe(before);
+    expect(s.running).toBe(before.running);
+    expect(s.activeRunId).toBe(before.activeRunId);
+    const last = s.items[s.items.length - 1];
+    expect(last?.kind).toBe('divider');
+    if (last?.kind === 'divider') expect(last.variant).toBe('compacted');
+  });
+
+  it('steer_accepted 记录 steerNote（组件侧 3 秒消账），steer_note_dismiss 清空', () => {
+    let s = applySseEvent(empty, { type: 'steer_accepted', note: 'steer s1 已注入' });
+    expect(s.steerNote?.text).toBe('steer s1 已注入');
+    expect(s.steerNote?.id).toBeTruthy();
+    s = chatReducer(s, { type: 'steer_note_dismiss' });
+    expect(s.steerNote).toBeNull();
   });
 
   it('artifact_created 不产生消息项、不改运行状态', () => {
@@ -190,9 +205,14 @@ describe('applySseEvent 缺口事件', () => {
     expect(s).toBe(empty);
   });
 
-  it('steer_accepted 不产生消息项、不改运行状态', () => {
-    const s = applySseEvent(empty, { type: 'steer_accepted', note: 'steer s1 已注入' });
-    expect(s).toBe(empty);
+  it('steer_accepted 不产生消息项（只记 steerNote）、不改运行状态', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    const before = s;
+    s = applySseEvent(s, { type: 'steer_accepted', note: 'steer s1 已注入' });
+    expect(s.items).toBe(before.items);
+    expect(s.running).toBe(before.running);
+    expect(s.activeRunId).toBe(before.activeRunId);
+    expect(s.steerNote).not.toBeNull();
   });
 
   it('run_interrupted 收敛 running/streaming 并清除审批挂起', () => {
@@ -278,8 +298,42 @@ describe('replayToItems', () => {
     expect(items[2]?.kind).toBe('message');
   });
 
-  // 以下三条样例逐行对照 crates/agent/src/translate.rs 落库定稿形态
-  it('tool_call 行：工具名取 text 列，meta 仅 {callId, args}', () => {
+  // 以下两条样例逐行对照 crates/agent/src/translate.rs 落库定稿形态（业务行）
+  it('业务行 call+result 配对合并为一张卡（不产生双卡），result 回填终态', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'shell',
+        meta: { callId: 'c-9', args: { command: 'ls -la' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'shell',
+        meta: { callId: 'c-9', response: { out: 'a.txt' }, isError: false },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items.length).toBe(1);
+    const tool = items[0];
+    expect(tool?.kind).toBe('tool');
+    if (tool?.kind === 'tool') {
+      expect(tool.tool).toBe('shell');
+      expect(tool.callId).toBe('c-9');
+      expect(tool.status).toBe('ok');
+    }
+  });
+
+  it('业务行孤儿 tool_call（无配对 result）落定 unknown 终态——回放禁 running 转圈', () => {
     const events: EventDto[] = [
       {
         ordinal: 1n,
@@ -298,24 +352,14 @@ describe('replayToItems', () => {
     if (tool?.kind === 'tool') {
       expect(tool.tool).toBe('shell');
       expect(tool.callId).toBe('c-9');
-      expect(tool.status).toBe('running');
+      expect(tool.status).toBe('unknown');
     }
   });
 
-  it('tool_result 行：工具名取 text 列，isError 决定 ok/failed（SSE summary 不落库）', () => {
+  it('isError 决定 failed 且 summary 派生错误摘要（回放 summary 不再恒空）', () => {
     const events: EventDto[] = [
       {
         ordinal: 1n,
-        kind: 'tool_result',
-        role: 4,
-        text: 'shell',
-        meta: { callId: 'c-9', response: { out: 'a.txt' }, isError: false },
-        inputTokens: null,
-        outputTokens: null,
-        createdAt: '2026-01-01T00:00:00Z',
-      },
-      {
-        ordinal: 2n,
         kind: 'tool_result',
         role: 4,
         text: 'code_write',
@@ -326,17 +370,294 @@ describe('replayToItems', () => {
       },
     ];
     const items = replayToItems(events);
-    const ok = items[0];
-    const failed = items[1];
-    if (ok?.kind === 'tool') {
-      expect(ok.tool).toBe('shell');
-      expect(ok.status).toBe('ok');
-      expect(ok.summary).toBe('');
-    }
+    const failed = items[0];
     if (failed?.kind === 'tool') {
-      expect(failed.tool).toBe('code_write');
       expect(failed.status).toBe('failed');
+      expect(failed.summary).toBe('磁盘已满');
     }
+  });
+
+  // codec 行（Runner 落库，meta=RowMeta）：text 列是模型伴随正文，工具名在 parts
+  it('codec 行解析：FunctionCall parts 拆工具卡，伴随正文转 assistant 气泡', () => {
+    const rowMeta = {
+      id: 's:1',
+      timestamp: '2026-01-01T00:00:00Z',
+      invocation_id: 'inv-1',
+      branch: '',
+      author: 'model',
+      actions: {},
+      parts: [
+        { thinking: '先看看目录结构' },
+        { name: 'read_file', args: { path: 'src/main.rs' }, id: 'fc-1' },
+      ],
+      usage: null,
+      finish_reason: null,
+      partial: false,
+      turn_complete: true,
+      llm_request: null,
+      long_running_tool_ids: [],
+      provider_metadata: {},
+    };
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 2,
+        text: '先看看目录结构',
+        meta: rowMeta,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        // 配对 result（codec 形态：functionResponse 包裹，无 isError——由 error 键判）
+        ordinal: 2n,
+        kind: 'tool_result',
+        role: 4,
+        text: null,
+        meta: {
+          id: 's:2',
+          timestamp: '2026-01-01T00:00:01Z',
+          invocation_id: 'inv-1',
+          branch: '',
+          author: 'model',
+          actions: {},
+          parts: [{ functionResponse: { name: 'read_file', response: { text: '...' } }, id: 'fc-1' }],
+          usage: null,
+          finish_reason: null,
+          partial: false,
+          turn_complete: true,
+          llm_request: null,
+          long_running_tool_ids: [],
+          provider_metadata: {},
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    // 伴随正文一条 assistant 气泡 + 配对合并后的一张工具卡
+    expect(items.length).toBe(2);
+    const msg = items[0];
+    if (msg?.kind === 'message') expect(msg.text).toBe('先看看目录结构');
+    const tool = items[1];
+    if (tool?.kind === 'tool') {
+      expect(tool.tool).toBe('read_file');
+      expect(tool.callId).toBe('fc-1');
+      expect(tool.status).toBe('ok');
+      expect(tool.args).toContain('src/main.rs');
+    }
+  });
+
+  it('codec 行孤儿（异常中断 outcome_unknown）落定 unknown，工具名从 parts 派生', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 2,
+        text: null,
+        meta: {
+          id: 's:1',
+          timestamp: '2026-01-01T00:00:00Z',
+          invocation_id: 'inv-1',
+          branch: '',
+          author: 'model',
+          actions: {},
+          parts: [{ name: 'shell', args: { command: 'cargo build' } }],
+          usage: null,
+          finish_reason: null,
+          partial: false,
+          turn_complete: false,
+          llm_request: null,
+          long_running_tool_ids: [],
+          provider_metadata: {},
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items.length).toBe(1);
+    const tool = items[0];
+    if (tool?.kind === 'tool') {
+      // text 列 None → 工具名从 FunctionCall part 取（unknown 泛滥修复）
+      expect(tool.tool).toBe('shell');
+      expect(tool.status).toBe('unknown');
+    }
+  });
+
+  it('工具名与参数全空才回落 unknown 标签（从 args 派生命令/路径）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 4,
+        text: '',
+        meta: { callId: 'c-20', args: { path: 'src/lib.rs' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const tool = items[0];
+    if (tool?.kind === 'tool') {
+      expect(tool.tool).toContain('src/lib.rs');
+      expect(tool.tool).not.toBe('unknown');
+    }
+  });
+
+  it('thinking 行并入下一条 assistant 消息（codec parts 与业务 text 两种形态）', () => {
+    const codecThinkingMeta = {
+      id: 's:1',
+      timestamp: '2026-01-01T00:00:00Z',
+      invocation_id: 'inv-1',
+      branch: '',
+      author: 'model',
+      actions: {},
+      parts: [{ thinking: '分解任务：先查再改' }],
+      usage: null,
+      finish_reason: null,
+      partial: false,
+      turn_complete: true,
+      llm_request: null,
+      long_running_tool_ids: [],
+      provider_metadata: {},
+    };
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'thinking',
+        role: 2,
+        text: null,
+        meta: codecThinkingMeta,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'thinking',
+        role: 2,
+        text: '业务行思考正文',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        ordinal: 3n,
+        kind: 'message',
+        role: 2,
+        text: '结论如下',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items.length).toBe(1);
+    const msg = items[0];
+    if (msg?.kind === 'message') {
+      expect(msg.text).toBe('结论如下');
+      expect(msg.thinking).toContain('分解任务：先查再改');
+      expect(msg.thinking).toContain('业务行思考正文');
+    }
+  });
+
+  it('空 assistant 消息（text/thinking 全空）跳过不渲染（空气泡修复）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 2,
+        text: '',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'message',
+        role: 2,
+        text: '有内容的消息',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items.length).toBe(1);
+    if (items[0]?.kind === 'message') expect(items[0].text).toBe('有内容的消息');
+  });
+
+  it('compacted / model_switched 行渲染分隔条（回放补全）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'compacted',
+        role: 3,
+        text: 'compaction',
+        meta: {},
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'model_switched',
+        role: 3,
+        text: 'gpt-x -> claude-y',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items.length).toBe(2);
+    if (items[0]?.kind === 'divider') expect(items[0].variant).toBe('compacted');
+    if (items[1]?.kind === 'divider') {
+      expect(items[1].variant).toBe('model_switched');
+      expect(items[1].from).toBe('gpt-x');
+      expect(items[1].to).toBe('claude-y');
+    }
+  });
+
+  it('approval_requested 行渲染已结算静态审批行（tool + args 派生 preview）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'approval_requested',
+        role: 3,
+        text: 'shell',
+        meta: { functionCallId: 'fc-9', args: { command: 'rm -rf /tmp/x' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const row = items[0];
+    expect(row?.kind).toBe('approval_replay');
+    if (row?.kind === 'approval_replay') {
+      expect(row.tool).toBe('shell');
+      expect(row.preview).toContain('rm -rf /tmp/x');
+    }
+  });
+
+  it('run_started/run_finished/usage 等生命周期行不渲染', () => {
+    const events: EventDto[] = [
+      { ordinal: 1n, kind: 'run_started', role: 3, text: null, meta: { runId: 'r' }, inputTokens: null, outputTokens: null, createdAt: '2026-01-01T00:00:00Z' },
+      { ordinal: 2n, kind: 'usage', role: 3, text: null, meta: {}, inputTokens: 10n, outputTokens: 5n, createdAt: '2026-01-01T00:00:01Z' },
+      { ordinal: 3n, kind: 'run_finished', role: 3, text: null, meta: { runId: 'r' }, inputTokens: null, outputTokens: null, createdAt: '2026-01-01T00:00:02Z' },
+    ];
+    expect(replayToItems(events)).toHaveLength(0);
   });
 
   it('run_error 行：错误 message 取 text 列（meta 仅 {runId}）', () => {
@@ -367,6 +688,20 @@ describe('replayToItems', () => {
     const e2 = items[1];
     if (e1?.kind === 'run_error') expect(e1.envelope.message).toBe('上游服务超时');
     if (e2?.kind === 'run_error') expect(e2.envelope.message).toBe('未知错误');
+  });
+});
+
+describe('chatReducer 装载终态（骨架屏面）', () => {
+  it('reset 置位 loaded（骨架屏收敛），replay_failed 置位 loaded+loadFailed', () => {
+    const loaded = chatReducer(empty, { type: 'reset', items: [] });
+    expect(loaded.loaded).toBe(true);
+    expect(loaded.loadFailed).toBe(false);
+    const failed = chatReducer(empty, { type: 'replay_failed' });
+    expect(failed.loaded).toBe(true);
+    expect(failed.loadFailed).toBe(true);
+    // 成功终态覆盖失败标记（重试成功后横幅收敛）
+    const recovered = chatReducer(failed, { type: 'reset', items: [] });
+    expect(recovered.loadFailed).toBe(false);
   });
 });
 

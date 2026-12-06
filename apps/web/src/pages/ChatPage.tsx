@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
@@ -18,6 +18,27 @@ import { GoalCard } from '@/components/GoalCard';
 import { SubagentCard } from '@/components/SubagentCard';
 import { UsageBar } from '@/components/UsageBar';
 
+/**
+ * steer 注入轻提示：挂载 3 秒后自动消账（key=note id——同轮多次 steer 各自计时）。
+ * 提示文案固定（后端 note 为 "steer {id} 已注入" 内部形态，不直出）。
+ * onDone 须传稳定引用（dispatch 包装 useCallback），否则计时被重渲染反复重置。
+ */
+function SteerNotice(props: { onDone: () => void }) {
+  const { onDone } = props;
+  useEffect(() => {
+    const timer = setTimeout(onDone, 3000);
+    return () => clearTimeout(timer);
+  }, [onDone]);
+  return (
+    <div
+      className="mx-4 mb-1 rounded-md border border-slate-200 bg-surface px-3 py-1.5 text-xs text-slate-500"
+      data-testid="steer-notice"
+    >
+      已加入当前轮（steer）——模型将在本轮剩余推理中使用
+    </div>
+  );
+}
+
 export function ChatPage() {
   const { id } = useParams();
   const sessionId = id ?? '';
@@ -35,6 +56,8 @@ function ChatInner(props: { sessionId: string }) {
   const dispatch = useChatDispatch();
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [resumeBusy, setResumeBusy] = useState(false);
+  // steer 提示消账稳定引用（SteerNotice 计时器依赖）
+  const dismissSteerNote = useCallback(() => dispatch({ type: 'steer_note_dismiss' }), [dispatch]);
   const run = useRunStream(client, props.sessionId);
   // goal 状态卡（Task 10）：health capabilities 无 goal 能力位（未启用/装配降级）
   // 不挂载不回读；装载走 GET 回读，实时刷新走 SSE GoalUpdated（reducer）
@@ -136,7 +159,15 @@ function ChatInner(props: { sessionId: string }) {
           onDismiss={() => dispatch({ type: 'board_notice_dismiss' })}
         />
       ) : null}
-      <MessageList items={state.items} />
+      <MessageList items={state.items} loading={!state.loaded} loadFailed={state.loadFailed} />
+      {/* steer 注入内联提示（steer_accepted 消费）：3 秒自动消退（组件侧计时消账；
+          onDone 用 useCallback 稳定引用——内联箭头每次渲染新函数会重置计时器） */}
+      {state.steerNote ? (
+        <SteerNotice
+          key={state.steerNote.id}
+          onDone={dismissSteerNote}
+        />
+      ) : null}
       {goalEnabled && state.goal ? (
         <GoalCard goal={state.goal} busy={resumeBusy} onResume={onResume} />
       ) : null}

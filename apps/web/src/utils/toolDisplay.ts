@@ -1,0 +1,231 @@
+// 工具卡/折叠组展示语义纯函数（对齐 cortex 参考实现 utils/toolGroup.js、toolTitle.js）：
+// 分桶统计句、语义标题、活动行判定、失败计数、可分组判定、噪声过滤面。
+// 全部为纯函数——MessageList 分组派生与 ToolCallGroup/ToolCard 渲染共用，vitest 逐函数覆盖。
+
+/** 解析工具参数（JSON 字符串或已是对象）为对象；解析失败/非对象返回 null。 */
+export function parseToolArgs(args?: string | object | null): Record<string, unknown> | null {
+  if (args === null || args === undefined || args === '') return null;
+  let v: unknown = args;
+  if (typeof v === 'string') {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return null;
+    }
+  }
+  if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, unknown>;
+  return null;
+}
+
+/** 长文本中段截断（完整值走 title 悬浮提示）：中段省略号保留首尾辨识度。 */
+export function truncateMid(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const half = Math.floor((max - 1) / 2);
+  return `${s.slice(0, half)}…${s.slice(-half)}`;
+}
+
+function argText(args: Record<string, unknown> | null, keys: string[]): string {
+  for (const k of keys) {
+    const v = args?.[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+/** 工具分桶（对齐 cortex classifyTool 的 explore/run/change；对照我方 builtin 清单）。 */
+export type ToolBucket = 'explore' | 'run' | 'change' | 'other';
+
+// 我方 builtin 工具清单（crates/builtin-tools 注册名，只读对照勿改 crates）：
+//   read_file / write_file / edit_file / glob_files / grep_files / shell /
+//   screenshot / ask_user / get_context_remaining / env_probe
+const EXPLORE_NAMES = new Set(['read_file', 'glob_files', 'grep_files']);
+const RUN_NAMES = new Set(['shell']);
+const CHANGE_NAMES = new Set(['write_file', 'edit_file']);
+
+/** 工具分桶：查阅（读/搜索/查找）| 执行（shell）| 修改（写/编辑）| 其他。 */
+export function classifyTool(tool: string): ToolBucket {
+  const t = (tool ?? '').trim();
+  // 显示标签可能是回放派生标签（"shell · cmd" 形态）——按首个分隔段归一
+  const base = t.split(' · ')[0] ?? t;
+  if (EXPLORE_NAMES.has(base) || base === '读取文件' || base === '查找文件' || base === '搜索内容') {
+    return 'explore';
+  }
+  if (RUN_NAMES.has(base) || base === '执行命令') return 'run';
+  if (CHANGE_NAMES.has(base) || base === '写入文件' || base === '编辑文件') return 'change';
+  return 'other';
+}
+
+// ── 噪声过滤面（MessageList 渲染层统一过滤；对用户无信息量的内部工具）──
+// 清单（对照 crates/builtin-tools 注册面裁定，不随 MCP 工具扩散）：
+//   env_probe：环境自探（os/arch/cwd/rustc/pid）——模型启动自检，纯内部信号；
+//   get_context_remaining：模型自查剩余 token 预算——用量展示由 UsageBar 承担，
+//     聊天流渲染工具卡对用户零信息量（cortex 对 get_context_remaining 同款裁定）。
+const NOISE_TOOLS = new Set(['env_probe', 'get_context_remaining']);
+
+/** 是否噪声工具（渲染层直接不渲染该工具卡）。 */
+export function isNoiseTool(tool: string): boolean {
+  return NOISE_TOOLS.has((tool ?? '').trim());
+}
+
+/** 组内单条工具项的最小形态（ToolCallItem 结构子集）。 */
+export interface GroupableToolRef {
+  kind: 'tool';
+  tool: string;
+  status: 'running' | 'ok' | 'failed' | 'unknown';
+  args?: string;
+  summary?: string;
+}
+
+/**
+ * 是否可进折叠组。独立展示（不入组）的关键操作：
+ * - ask_user：提问卡必须可见（等待用户回答）
+ * - screenshot：截屏特化卡（结果即图片，折叠无意义）
+ * 未识别工具（MCP/未来扩展）默认入组——组头统计句回落"其他 N 项"兜底。
+ */
+export function isGroupableTool(item: UiToolLike): boolean {
+  if (!item || item.kind !== 'tool') return false;
+  const base = (item.tool ?? '').trim().split(' · ')[0] ?? '';
+  if (base === 'ask_user' || base === 'screenshot') return false;
+  return true;
+}
+
+/** MessageList 消费侧的工具项别名（避免循环依赖 state/chat）。 */
+export interface UiToolLike {
+  kind: 'tool';
+  id: string;
+  tool: string;
+  status: GroupableToolRef['status'];
+  args?: string;
+  summary?: string;
+}
+
+/**
+ * 工具语义标题（卡片主行 / 组头活动行共用）：
+ * shell 显示命令文本、文件类显示路径、搜索类显示 pattern，其余显示工具名。
+ */
+export function toolTitle(tool: string, args?: string | null): string {
+  const t = (tool ?? '').trim();
+  const a = parseToolArgs(args);
+  switch (classifyTool(t)) {
+    case 'run': {
+      const cmd = argText(a, ['command', 'cmd']);
+      return cmd ? `执行命令 · ${truncateMid(cmd, 64)}` : '执行命令';
+    }
+    case 'change': {
+      const p = argText(a, ['path', 'file_path', 'file']);
+      const label = t === 'write_file' || t === '写入文件' ? '写入文件' : '编辑文件';
+      return p ? `${label} · ${truncateMid(p, 64)}` : label;
+    }
+    case 'explore': {
+      const p = argText(a, ['path', 'file_path', 'pattern', 'glob', 'query']);
+      if (t === 'read_file' || t === '读取文件') {
+        return p ? `读取文件 · ${truncateMid(p, 64)}` : '读取文件';
+      }
+      if (t === 'glob_files' || t === '查找文件') {
+        return p ? `查找文件 · ${truncateMid(p, 64)}` : '查找文件';
+      }
+      if (t === 'grep_files' || t === '搜索内容') {
+        return p ? `搜索内容 · ${truncateMid(p, 64)}` : '搜索内容';
+      }
+      break;
+    }
+    case 'other':
+      break;
+  }
+  return t || '工具调用';
+}
+
+/** 运行中动词标签（对齐 cortex runningLabelOf：渐变流动文字承载运行态，无 spinner pill）。 */
+export function runningLabel(tool: string): string {
+  switch (classifyTool(tool)) {
+    case 'run':
+      return '正在执行命令';
+    case 'change':
+      return classifyTool(tool) === 'change' && (tool ?? '').trim().startsWith('write_file')
+        ? '正在写入文件'
+        : '正在编辑文件';
+    case 'explore':
+      return (tool ?? '').trim().startsWith('read_file') ? '正在读取文件' : '正在查阅';
+    case 'other':
+      return '执行中';
+  }
+}
+
+/**
+ * 组头语义统计句（对齐 cortex groupStatsText 双形态）：
+ *   进行中「查阅 N 项，执行 N 命令，修改 N 文件」；完成「已查阅 / 已执行 / 已修改」。
+ * 修改桶按 path 去重；全不可分类回落「N 个工具调用」。
+ */
+export function toolStatsText(items: GroupableToolRef[], completed: boolean): string {
+  let explore = 0;
+  let run = 0;
+  let other = 0;
+  let unresolved = 0;
+  const files = new Set<string>();
+  for (const it of items) {
+    const bucket = classifyTool(it.tool);
+    if (bucket === 'explore') {
+      explore += 1;
+    } else if (bucket === 'run') {
+      run += 1;
+    } else if (bucket === 'change') {
+      const a = parseToolArgs(it.args);
+      const p = argText(a, ['path', 'file_path', 'file']);
+      if (p) files.add(p);
+      else unresolved += 1;
+    } else {
+      other += 1;
+    }
+  }
+  const parts: string[] = [];
+  if (explore) parts.push(`${completed ? '已查阅' : '查阅'} ${explore} 项`);
+  if (run) parts.push(`${completed ? '已执行' : '执行'} ${run} 命令`);
+  if (files.size) parts.push(`${completed ? '已修改' : '修改'} ${files.size} 文件`);
+  if (unresolved) parts.push(`修改 ${unresolved} 次（路径未知）`);
+  // 「其他」桶只在已有可分类桶时补充（混合组）；全是未识别工具时返回空串，
+  // 由调用方回落「N 个工具调用」（比「其他 N 项」直白）
+  if (other && parts.length) parts.push(`其他 ${other} 项`);
+  return parts.join('，');
+}
+
+/** 组内当前活动项（对齐 cortex activeGroupItem：倒序找最后一个 running 项）。 */
+export function activeGroupItem<T extends { status: GroupableToolRef['status'] }>(
+  items: T[],
+): T | null {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it && it.status === 'running') return it;
+  }
+  return null;
+}
+
+/** 组内失败数（失败必须在组头 pill 可见——折叠也不许吞掉失败）。 */
+export function failedCount(items: GroupableToolRef[]): number {
+  return items.filter((it) => it.status === 'failed').length;
+}
+
+/** 组内是否全部落定（无 running）。 */
+export function allSettled(items: GroupableToolRef[]): boolean {
+  return items.every((it) => it.status !== 'running');
+}
+
+/**
+ * 修改组文件清单（对齐 cortex changeGroupFiles）：整组全是修改类且路径均可知时
+ * 返回去重路径数组，否则 null（组头收起态回落统计句）。
+ */
+export function changeGroupFiles(items: GroupableToolRef[]): string[] | null {
+  if (!items.length) return null;
+  const files: string[] = [];
+  const seen = new Set<string>();
+  for (const it of items) {
+    if (classifyTool(it.tool) !== 'change') return null;
+    const a = parseToolArgs(it.args);
+    const p = argText(a, ['path', 'file_path', 'file']);
+    if (!p) return null;
+    if (!seen.has(p)) {
+      seen.add(p);
+      files.push(p);
+    }
+  }
+  return files;
+}

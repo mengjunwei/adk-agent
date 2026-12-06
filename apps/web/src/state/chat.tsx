@@ -8,6 +8,17 @@ import type {
   SubagentSnapshot,
   SseEvent,
 } from '@/api/types';
+import {
+  businessCallIdOf,
+  codecCallsOf,
+  codecResultsOf,
+  codecThinkingOf,
+  deriveResultSummary,
+  deriveToolLabel,
+  isCodecRowMeta,
+  isErrorResponse,
+  modelSwitchOf,
+} from '@/utils/replayRows';
 
 export interface MessageItem {
   kind: 'message';
@@ -23,8 +34,30 @@ export interface ToolCallItem {
   id: string;
   callId: string;
   tool: string;
-  status: 'running' | 'ok' | 'failed';
+  // running：仅流式在途；ok/failed：终态；unknown：回放孤儿（call 行无配对
+  // result——模型 outcome_unknown/异常中断），恒已结束，禁出现转圈 spinner
+  status: 'running' | 'ok' | 'failed' | 'unknown';
   summary: string;
+  // 工具参数 JSON 文本（回放填充；SSE started 无参数不填）——卡片据此派生
+  // 语义标题（shell 命令 / 文件路径）
+  args?: string;
+}
+
+/** 分隔条项（compacted / model_switched——回放补全，流式 compacted 同形态）。 */
+export interface DividerItem {
+  kind: 'divider';
+  id: string;
+  variant: 'compacted' | 'model_switched';
+  from?: string;
+  to?: string;
+}
+
+/** 审批回放静态行：approval_requested 已结算落库形态（非交互，显示已处理语义）。 */
+export interface ApprovalReplayItem {
+  kind: 'approval_replay';
+  id: string;
+  tool: string;
+  preview: string;
 }
 
 export interface ErrorItem {
@@ -33,7 +66,12 @@ export interface ErrorItem {
   envelope: ErrorEnvelope;
 }
 
-export type UiItem = MessageItem | ToolCallItem | ErrorItem;
+export type UiItem =
+  | MessageItem
+  | ToolCallItem
+  | DividerItem
+  | ApprovalReplayItem
+  | ErrorItem;
 
 // board 通知信号（登记项 3）：最近一条 BoardMessageArrived 的摘要——board 定位
 // 是纯后台智能体协作调度（不做板 UI 与只读端点），前端仅消费"有板消息到达"的
@@ -49,6 +87,11 @@ export interface BoardNotice {
 export interface ChatState {
   items: UiItem[];
   running: boolean;
+  // 回放装载标记（骨架屏）：false=GET events 请求期（MessageList 渲染脉冲骨架）；
+  // true=装载终态（成功与失败都置位，失败面看 loadFailed）
+  loaded: boolean;
+  // 装载失败标记：true 且 items 空 → 错误横幅（对齐 run_error 横幅样式）
+  loadFailed: boolean;
   // 活跃 run 幂等键：审批等反向 REST（POST /runs/{id}/approve）的寻址来源
   activeRunId: string | null;
   // 归一点在 reducer：wire 生成物 context_usage 的 used/window 为 bigint，Number()
@@ -58,6 +101,8 @@ export interface ChatState {
   // pending；runId 仅作展示关联（终审 F1 修复——此前只能以 runId 寻址，后端查无
   // pending 落 4101 假回执，桥超时 Deny）
   pendingApproval: { runId: string; callId: string; tool: string; preview: string } | null;
+  // steer 内联提示（steer_accepted 消费）：3 秒自动消退，计时与消账在组件侧
+  steerNote: { id: string; text: string } | null;
   // goal 状态卡数据源（Task 10）：GET 回读装载（goal_loaded）+ SSE 实时刷新
   //（goal_updated 整体替换快照）。goals 表是唯一事实源，goal 事件不落
   // session_events——重进会话经 GET 回读重建，SSE 只承担增量推送
@@ -72,9 +117,12 @@ export interface ChatState {
 export const initialChatState: ChatState = {
   items: [],
   running: false,
+  loaded: false,
+  loadFailed: false,
   activeRunId: null,
   usage: null,
   pendingApproval: null,
+  steerNote: null,
   goal: null,
   boardNotice: null,
   subagents: {},
@@ -200,10 +248,23 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         subagents: { ...state.subagents, [event.subagent.id]: event.subagent },
       };
     case 'context_compacted':
-      return state; // 压缩提示由 UsageBar 显示，不产生消息项
+      // 上下文压缩：居中分隔条（回放 compacted 行同形态——不再只靠 UsageBar）
+      return {
+        ...state,
+        items: state.items.concat({
+          kind: 'divider',
+          id: nextId('d'),
+          variant: 'compacted',
+        }),
+      };
     case 'artifact_created':
+      return state; // artifact 走附件链接（Task 8 组件消费）
     case 'steer_accepted':
-      return state; // artifact 走附件链接（Task 8 组件消费）；steer 提示由 Composer 内联展示
+      // steer 注入确认：composer 上方轻量内联提示（3 秒自动消退，组件侧计时消账）
+      return {
+        ...state,
+        steerNote: { id: nextId('s'), text: event.note },
+      };
     case 'run_finished':
       return {
         ...state,
@@ -236,58 +297,237 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
   }
 }
 
-/** 历史回放：终态 session_events → UI 项（增量游标语义见 GET events?cursor=）。 */
+/** meta.args（业务行对象/字符串）归一为 JSON 文本（展示派生消费）。 */
+function argsToText(args: unknown): string {
+  if (typeof args === 'string') return args;
+  if (args !== null && args !== undefined && typeof args === 'object') {
+    try {
+      return JSON.stringify(args);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+/** 长文本截断（审批回放 preview 派生用）。 */
+function clipText(s: string, max: number): string {
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+/**
+ * 历史回放：终态 session_events → UI 项（增量游标语义见 GET events?cursor=）。
+ *
+ * 双形态行解析（utils/replayRows）：
+ * - 业务行（翻译层落库）：text=工具名，meta {callId, args}/{callId, response, isError}
+ * - codec 行（Runner 落库）：text=模型伴随正文（非工具名），工具名/参数在
+ *   meta.parts 的 FunctionCall/FunctionResponse part——codec 行的伴随正文转
+ *   assistant 气泡渲染，工具卡从 parts 取名（unknown 泛滥与思考文本装卡两大
+ *   真机问题的收口点）。
+ *
+ * 配对与终态：tool_call 先以 unknown 占位，tool_result 按 callId 回填 ok/failed
+ * （回放禁止出现 running spinner——孤儿 call（outcome_unknown/异常中断）落定
+ * unknown 中性终态）；无配对 call 的 result 直接落终态项。
+ * 其余：thinking 并入下一条 assistant（无宿主则丢弃）；compacted/model_switched
+ * 渲染分隔条；approval_requested 渲染已结算静态行；run_started/finished/
+ * interrupted/usage/checkpoint/steer/artifact 不渲染（状态条/附件链接承担）。
+ */
 export function replayToItems(events: EventDto[]): UiItem[] {
   const items: UiItem[] = [];
-  for (const ev of events) {
-    const meta = (ev.meta ?? {}) as Record<string, unknown>;
-    if (ev.kind === 'message' && (ev.role === 1 || ev.role === 2)) {
-      items.push({
-        kind: 'message',
-        id: `o-${ev.ordinal}`,
-        role: ev.role === 1 ? 'user' : 'assistant',
-        text: ev.text ?? '',
-      });
-    } else if (ev.kind === 'tool_call' || ev.kind === 'tool_result') {
-      // 落库形态（translate.rs row_json，行 140-144/162-165）：工具名在 text 列；
-      // meta 仅 {callId, args} / {callId, response, isError}——SSE 的 tool/summary
-      // 字段不落库，tool_result 状态由 isError 判定而非恒 ok
-      items.push({
-        kind: 'tool',
-        id: `o-${ev.ordinal}`,
-        callId: String(meta['callId'] ?? `unknown-${ev.ordinal}`),
-        tool: ev.text ?? 'unknown',
-        status:
-          ev.kind === 'tool_result' ? (meta['isError'] === true ? 'failed' : 'ok') : 'running',
-        summary: '',
-      });
-    } else if (ev.kind === 'run_error') {
-      // 落库形态（translate.rs row_lifecycle，行 30-41）：meta 仅 {runId}，
-      // 真实错误 message 在 text 列
-      items.push({
-        kind: 'run_error',
-        id: `o-${ev.ordinal}`,
-        // 现状对齐：ErrorEnvelope 必填 detail（JsonValue | null）
-        envelope: {
-          code: 9001,
-          message: ev.text ?? '未知错误',
-          detail: null,
-          traceId: '',
-        },
-      });
+  // callId → items 下标（result 回填寻址；回填后即删，同 id 二次 result 落新项）
+  const callIndex = new Map<string, number>();
+  // codec THINKING 行挂起正文（并入下一条 assistant 消息）
+  let pendingThinking = '';
+
+  const pushToolCall = (callId: string, rawName: string, argsText: string) => {
+    callIndex.set(callId, items.length);
+    items.push({
+      kind: 'tool',
+      id: `t-${items.length}-${callId}`,
+      callId,
+      tool: deriveToolLabel(rawName, argsText),
+      status: 'unknown', // 占位：待 result 回填；无配对则保持（回放无 running）
+      summary: '',
+      args: argsText || undefined,
+    });
+  };
+
+  const applyResult = (
+    callId: string,
+    rawName: string,
+    argsText: string,
+    isError: boolean,
+    summary: string,
+  ) => {
+    const idx = callIndex.get(callId);
+    if (idx !== undefined) {
+      callIndex.delete(callId);
+      const it = items[idx];
+      if (it && it.kind === 'tool') {
+        // call 行无名（codec 行缺 FunctionCall part）时用 result 侧工具名修正
+        items[idx] = {
+          ...it,
+          tool: it.tool === 'unknown' && rawName ? deriveToolLabel(rawName, argsText) : it.tool,
+          status: isError ? 'failed' : 'ok',
+          summary,
+        };
+        return;
+      }
     }
-    // thinking/usage/compacted/artifact/steer/run_started/run_finished/run_interrupted/approval_requested
-    // 在回放视图不单独成项（thinking 并入相邻 assistant 消息、usage 并入状态条、
-    // approval 回放时已不可交互）。
+    // 孤儿 result（call 行未落库）：直接落终态项
+    items.push({
+      kind: 'tool',
+      id: `t-${items.length}-${callId}`,
+      callId,
+      tool: deriveToolLabel(rawName, argsText),
+      status: isError ? 'failed' : 'ok',
+      summary,
+      args: argsText || undefined,
+    });
+  };
+
+  for (const ev of events) {
+    const meta = ev.meta ?? null;
+    switch (ev.kind) {
+      case 'message': {
+        if (ev.role === 1) {
+          // user 气泡前的挂起 thinking 无宿主（thinking 恒属于其后 assistant）——丢弃
+          pendingThinking = '';
+          items.push({
+            kind: 'message',
+            id: `o-${ev.ordinal}`,
+            role: 'user',
+            text: ev.text ?? '',
+          });
+        } else if (ev.role === 2) {
+          const text = ev.text ?? '';
+          if (!text && !pendingThinking) break; // 空气泡守卫：text/thinking 全空不渲染
+          items.push({
+            kind: 'message',
+            id: `o-${ev.ordinal}`,
+            role: 'assistant',
+            text,
+            thinking: pendingThinking || undefined,
+          });
+          pendingThinking = '';
+        }
+        break;
+      }
+      case 'tool_call': {
+        if (businessCallIdOf(meta) !== null) {
+          // 业务行：text=工具名，meta {callId, args}
+          const m = (meta ?? {}) as Record<string, unknown>;
+          const argsText = argsToText(m['args']);
+          pushToolCall(businessCallIdOf(meta)!, ev.text ?? '', argsText);
+        } else if (isCodecRowMeta(meta)) {
+          // codec 行：text=模型伴随正文（先转 assistant 气泡防丢内容），
+          // 每个 FunctionCall part 一张工具卡
+          const body = ev.text ?? '';
+          if (body.trim()) {
+            items.push({
+              kind: 'message',
+              id: `o-${ev.ordinal}`,
+              role: 'assistant',
+              text: body,
+            });
+          }
+          for (const call of codecCallsOf(meta)) {
+            pushToolCall(call.callId, call.name, call.argsText);
+          }
+        }
+        break;
+      }
+      case 'tool_result': {
+        if (businessCallIdOf(meta) !== null) {
+          const m = (meta ?? {}) as Record<string, unknown>;
+          const isError = m['isError'] === true;
+          const argsText = argsToText(m['args']);
+          applyResult(
+            businessCallIdOf(meta)!,
+            ev.text ?? '',
+            argsText,
+            isError,
+            deriveResultSummary(m['response'], isError),
+          );
+        } else if (isCodecRowMeta(meta)) {
+          for (const res of codecResultsOf(meta)) {
+            const isError = isErrorResponse(res.response);
+            applyResult(
+              res.callId,
+              res.name,
+              '',
+              isError,
+              deriveResultSummary(res.response, isError),
+            );
+          }
+        }
+        break;
+      }
+      case 'thinking': {
+        // THINKING 行正文：codec 行在 meta.parts（text 列为 None）；业务行在 text 列
+        const piece = isCodecRowMeta(meta) ? codecThinkingOf(meta) : (ev.text ?? '');
+        if (piece) pendingThinking = pendingThinking ? `${pendingThinking}\n${piece}` : piece;
+        break;
+      }
+      case 'compacted':
+        items.push({ kind: 'divider', id: `o-${ev.ordinal}`, variant: 'compacted' });
+        break;
+      case 'model_switched': {
+        const sw = modelSwitchOf(meta, ev.text);
+        items.push({
+          kind: 'divider',
+          id: `o-${ev.ordinal}`,
+          variant: 'model_switched',
+          ...(sw ?? {}),
+        });
+        break;
+      }
+      case 'approval_requested': {
+        // 已结算审批行：tool=text 列；preview 从 meta.args 派生（落库无 preview 字段）
+        const m = (meta ?? {}) as Record<string, unknown>;
+        const preview = argsToText(m['args']) || ev.text || '';
+        items.push({
+          kind: 'approval_replay',
+          id: `o-${ev.ordinal}`,
+          tool: ev.text ?? 'unknown',
+          preview: clipText(preview, 160),
+        });
+        break;
+      }
+      case 'run_error':
+        // 落库形态（translate.rs row_lifecycle）：meta 仅 {runId}，真实错误 message 在 text 列
+        items.push({
+          kind: 'run_error',
+          id: `o-${ev.ordinal}`,
+          // 现状对齐：ErrorEnvelope 必填 detail（JsonValue | null）
+          envelope: {
+            code: 9001,
+            message: ev.text ?? '未知错误',
+            detail: null,
+            traceId: '',
+          },
+        });
+        break;
+      default:
+        // run_started/run_finished/run_interrupted/usage/checkpoint/steer/artifact
+        // 不渲染（状态条/附件链接承担）
+        break;
+    }
   }
   return items;
 }
 
 export type ChatAction =
   | { type: 'apply'; event: SseEvent }
+  // reset 承担回放装载成功终态（loaded=true；loadFailed 清零）
   | { type: 'reset'; items: UiItem[] }
   | { type: 'optimistic_user'; text: string }
   | { type: 'approval_done' }
+  // 回放装载失败终态（loaded=true + loadFailed=true）：MessageList 渲染错误横幅
+  //（请求期骨架屏由 loaded=false 承载）
+  | { type: 'replay_failed' }
+  // steer 内联提示消账（组件侧 3 秒计时到期触发）
+  | { type: 'steer_note_dismiss' }
   // goal 快照回读装载（useGoalSnapshot：GET 一次；null = 会话未设置目标）
   | { type: 'goal_loaded'; goal: GoalSnapshot | null }
   // board 通知条关闭（用户点 × 主动消账——通知信号不持久化，重进会话即消失）
@@ -302,7 +542,9 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'apply':
       return applySseEvent(state, action.event);
     case 'reset':
-      return { ...initialChatState, items: action.items };
+      // 装载成功终态：initialChatState 重建（goal/subagents 由各自 loaded action
+      // 重新注入）+ loaded 置位（骨架屏收敛）
+      return { ...initialChatState, loaded: true, items: action.items };
     case 'optimistic_user':
       return {
         ...state,
@@ -315,6 +557,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       };
     case 'approval_done':
       return { ...state, pendingApproval: null };
+    case 'replay_failed':
+      return { ...state, loaded: true, loadFailed: true };
+    case 'steer_note_dismiss':
+      return { ...state, steerNote: null };
     case 'goal_loaded':
       return { ...state, goal: action.goal };
     case 'board_notice_dismiss':

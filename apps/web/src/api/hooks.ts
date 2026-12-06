@@ -31,7 +31,9 @@ export function useSession(
         setSession(dto);
         dispatch({ type: 'reset', items: replayToItems(page.items) });
       } catch {
-        // 加载失败交由页面层错误横幅（Task 7 实现捕获后 setLocalError）
+        // 装载失败终态：loaded 置位收骨架屏，MessageList 渲染错误横幅
+        //（失败明细随 GET 重试刷新——reload 入口见会话列表页）
+        if (alive) dispatch({ type: 'replay_failed' });
       }
     })();
     return () => {

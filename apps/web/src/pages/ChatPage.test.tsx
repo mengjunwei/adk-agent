@@ -116,6 +116,31 @@ describe('ChatPage', () => {
     );
   });
 
+  it('steer_accepted 弹出内联提示（3 秒自动消退）', async () => {
+    // shouldAdvanceTime：fake 时间自动随真实 tick 推进——userEvent 内部定时器不被饿死，
+    // 也不向后续用例泄漏饿死态（普通 useFakeTimers 会卡死异步链）
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { client, emit } = makeClient(
+        JSON.stringify({ code: 0, message: 'ok', data: { items: [], nextCursor: null } }),
+      );
+      renderChat(client);
+      const box = await screen.findByRole('textbox', { name: '消息输入框' });
+      await userEvent.type(box, '开始');
+      await userEvent.click(screen.getByRole('button', { name: '发送' }));
+      emit({ type: 'steer_accepted', note: 'steer s1 已注入' });
+      expect(await screen.findByTestId('steer-notice')).toBeInTheDocument();
+      expect(screen.getByText(/已加入当前轮/)).toBeInTheDocument();
+      // 3 秒计时到期自动消账（组件侧 dispatch steer_note_dismiss；act 外更新经 waitFor 收敛）
+      await vi.advanceTimersByTimeAsync(3100);
+      await waitFor(() =>
+        expect(screen.queryByTestId('steer-notice')).not.toBeInTheDocument(),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('运行中主按钮变“打断”并 POST cancel，steer 指示走独立提交', async () => {
     const { client, calls, emit } = makeClient(
       JSON.stringify({ code: 0, message: 'ok', data: { items: [], nextCursor: null } }),

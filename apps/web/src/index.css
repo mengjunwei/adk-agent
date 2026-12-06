@@ -28,3 +28,73 @@
   --color-surface: #ffffff;
   --color-canvas: #f8fafc;
 }
+
+/* ── 会话流渲染细节（对齐 cortex 参考实现）── */
+
+/* 消息进场：逐条淡入 + 轻微上浮（delay 由内联 style 按序给定，封顶 350ms
+   防超长会话拖尾）；prefers-reduced-motion 降级为瞬时呈现 */
+.msg-enter {
+  opacity: 0;
+  animation: msg-enter-in 0.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+@keyframes msg-enter-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .msg-enter {
+    animation-duration: 0.01s;
+  }
+}
+
+/* 渐变流动文字（运行中语义承载：工具活动行/思考旁注——无 spinner，状态完全
+   由文字渐变流动表达）；prefers-reduced-motion 降级为静态品牌色 */
+.gradient-flow-text {
+  background: linear-gradient(
+    90deg,
+    var(--color-brand-500),
+    #8b5cf6,
+    #ec4899,
+    var(--color-brand-500)
+  );
+  background-size: 200% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: gradient-flow 2.5s linear infinite;
+}
+@keyframes gradient-flow {
+  0% {
+    background-position: 0% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .gradient-flow-text {
+    animation: none;
+    background: none;
+    background-clip: initial;
+    -webkit-background-clip: initial;
+    color: var(--color-brand-500);
+  }
+}
+
+/* chevron hover 显现（折叠组组头/思考旁注：恒占位、hover/展开/聚焦才可见） */
+.chevron-quiet {
+  opacity: 0;
+  transition: transform 0.2s, opacity 0.15s;
+}
+.group-head:hover .chevron-quiet,
+.group-head:focus-visible .chevron-quiet,
+.thinking-note:hover .chevron-quiet,
+.chevron-quiet.expanded {
+  opacity: 1;
+}

@@ -1,0 +1,82 @@
+import { useState } from 'react';
+import type { ToolCallItem } from '@/state/chat';
+import {
+  activeGroupItem,
+  allSettled,
+  changeGroupFiles,
+  failedCount,
+  runningLabel,
+  toolStatsText,
+  type UiToolLike,
+} from '@/utils/toolDisplay';
+import { ToolCard } from '@/components/ToolCard';
+
+/**
+ * 工具调用折叠组（对齐 cortex ToolCallGroup）：无卡片盒，组头是一行安静文本
+ * （语义统计句），chevron hover 才显现；运行中且收起时组头嵌入当前活动行
+ * （渐变流动文字）；组内失败数 pill 恒显（失败不许被折叠吞掉）；全完成 ✓；
+ * 默认收起（运行中也不自动展开——进度由组头活动行传达），展开逐卡走左侧竖轨缩进。
+ */
+export function ToolCallGroup(props: { items: UiToolLike[] }) {
+  const { items } = props;
+  // 组恒收起：运行中也不自动展开，用户点开才看全部子卡
+  const [open, setOpen] = useState(false);
+  const settled = allSettled(items as ToolCallItem[]);
+  const fails = failedCount(items);
+  const active = activeGroupItem(items as ToolCallItem[]);
+  // 统计句：进行中「查阅/执行/修改」、完成「已查阅/已执行/已修改」；全不可分类回落
+  const stats = toolStatsText(items, settled) || `${items.length} 个工具调用`;
+  // 修改组收起态显示文件清单（单文件「已修改 a.ts」，多文件「已修改 a.ts、b.ts 等 N 个文件」）
+  const files = changeGroupFiles(items);
+  const collapsedText = files
+    ? `${settled ? '已修改' : '修改'} ${
+        files.length === 1 ? files[0] : `${files.slice(0, 2).join('、')} 等 ${files.length} 个文件`
+      }`
+    : stats;
+  const headText = open ? stats : collapsedText;
+  // 运行中且收起：组头嵌当前活动行（展开后让位统计句，活动状态看子卡）
+  const live = !open && !settled ? active : null;
+  // 运行中但无活动项（间隙态）：统计句上渐变
+  const runningNoActive = !settled && !active;
+
+  return (
+    <div className="my-1.5 max-w-[88%]">
+      <button
+        type="button"
+        className="group-head -ml-2 inline-flex max-w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
+        aria-expanded={open}
+        data-testid="tool-group-head"
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span
+          className={`min-w-0 truncate font-medium ${live || runningNoActive ? 'gradient-flow-text' : ''}`}
+          title={files && !open ? files.join('\n') : stats}
+        >
+          {live ? runningLabel(live.tool) : headText}
+        </span>
+        {/* 失败高调（折叠也不许吞掉失败）；成功静默对勾 */}
+        {fails > 0 ? (
+          <span
+            className="shrink-0 rounded-full border border-red-300 bg-red-100 px-2 py-px text-[11px] font-bold text-red-600"
+            data-testid="tool-group-fail-pill"
+          >
+            {fails} 失败
+          </span>
+        ) : (
+          settled && <span className="shrink-0 text-xs font-bold leading-none text-emerald-600">✓</span>
+        )}
+        <span className={`chevron-quiet text-[10px] ${open ? 'expanded rotate-90' : ''}`}>▸</span>
+      </button>
+      {open ? (
+        <div
+          className="ml-2 max-h-[520px] overflow-y-auto border-l border-slate-200 pl-3.5"
+          data-testid="tool-group-body"
+        >
+          {items.map((it, i) => (
+            <ToolCard key={`${it.id}-${i}`} item={it as ToolCallItem} />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
