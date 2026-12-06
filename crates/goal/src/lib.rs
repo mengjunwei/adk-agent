@@ -13,6 +13,8 @@
 pub mod run_store_factory;
 pub mod status;
 pub mod store;
+pub mod worker;
 
 pub use status::{AccountingMode, GoalStatus};
 pub use store::{GoalEventSink, GoalStore};
+pub use worker::{GoalWorker, GoalWorkerConfig, RunContext, RunEnd, RunOutcomeSink};
