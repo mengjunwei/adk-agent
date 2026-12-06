@@ -5,13 +5,12 @@ use std::sync::Arc;
 
 use adk_core::{DurableRunStore, NewRun, SubagentLaunch, SubagentParent, SubagentRecord};
 use goal::RunOutcomeSink;
-use sea_orm::{ConnectionTrait as _, Statement};
 use serde_json::json;
 use session_store::DbSessionService;
 use uuid::Uuid;
 
 use subagent::host::{SessionSteerer, SteerAttempt, SubagentEventSink};
-use subagent::notice::{SubagentActivityHook, SubagentOutcomeSink};
+use subagent::notice::SubagentOutcomeSink;
 use subagent::{LaunchStore, launch_to_row};
 
 const QUEUE: &str = "tasks";
@@ -133,7 +132,7 @@ async fn rig(delivered: bool) -> Rig {
 }
 
 fn launch(id: &str, parent_session: &str, notify: bool) -> SubagentLaunch {
-    let mut l = SubagentLaunch::new(
+    let l = SubagentLaunch::new(
         id,
         "tri",
         "goal",
@@ -169,8 +168,7 @@ async fn park_completed_child_run(rig: &Rig, session: &str, result_text: &str) {
         serde_json::json!({ "text": "首轮", "source": "subagent" }),
     )
     .with_session_id(session.to_string());
-    let enq = rig
-        .runs
+    rig.runs
         .enqueue(run)
         .await
         .unwrap_or_else(|e| panic!("子 run 入库失败：{} {}", e.code, e.message));
@@ -438,8 +436,7 @@ async fn park_waiting_child_run(rig: &Rig, session: &str) {
         serde_json::json!({ "text": "停靠轮", "source": "subagent" }),
     )
     .with_session_id(session.to_string());
-    let enq = rig
-        .runs
+    rig.runs
         .enqueue(run)
         .await
         .unwrap_or_else(|e| panic!("子 run 入库失败：{} {}", e.code, e.message));
@@ -478,8 +475,7 @@ async fn cancelled_run_notice_without_report() {
         serde_json::json!({ "text": "取消轮", "source": "subagent" }),
     )
     .with_session_id(l.session_id());
-    let enq = r
-        .runs
+    r.runs
         .enqueue(run)
         .await
         .unwrap_or_else(|e| panic!("子 run 入库失败：{} {}", e.code, e.message));

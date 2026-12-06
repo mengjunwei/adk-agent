@@ -99,7 +99,7 @@ async fn sessions_fixture() -> Arc<session_store::DbSessionService> {
         .await
         .unwrap_or_else(|e| panic!("迁移失败：{e}"));
     let root = std::env::temp_dir().join(format!("hook-wk-ss-{}", Uuid::now_v7().simple()));
-    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录创建失败"));
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录创建失败：{e:?}"));
     let store = storage::ObjectStorage::new(&config::StorageSection {
         backend: "local".into(),
         endpoint: root.display().to_string(),

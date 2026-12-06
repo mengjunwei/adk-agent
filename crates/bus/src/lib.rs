@@ -45,7 +45,9 @@ struct BusPayload {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 enum SsePayload {
-    Event(wire::SseEvent),
+    // Box 间接层（clippy::large_enum_variant，1.99 新 lint）：SseEvent 体量远超
+    // Keys 变体——装箱压缩枚举尺寸；serde 透传 Box 序列化，untagged 形态不变
+    Event(Box<wire::SseEvent>),
     Keys(Vec<String>),
 }
 
@@ -69,7 +71,7 @@ impl EventBus {
     ) -> AppResult<()> {
         let payload = BusPayload {
             traceparent: Some(traceparent::format(&new_traceparent())),
-            event: SsePayload::Event(event),
+            event: SsePayload::Event(Box::new(event)),
         };
         let bytes = encode(&payload)?;
         self.ps.publish(&session_topic(session_id), &bytes).await
@@ -92,7 +94,7 @@ impl EventBus {
                 else {
                     continue;
                 };
-                if tx.send(ev).await.is_err() {
+                if tx.send(*ev).await.is_err() {
                     break; // SSE 连接已断，退出转发
                 }
             }
