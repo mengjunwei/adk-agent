@@ -24,9 +24,11 @@
 //! 模块布局：store.rs（launches 登记存储，T1）→ host.rs（PlatformSubagentHost
 //! 五方法 + Steered 桥 + 事件 sink 口，T2）→ notice.rs（notice 投递链，T3）。
 pub mod host;
+pub mod notice;
 pub mod store;
 
 pub use host::{
     PlatformSubagentHost, SessionSteerer, SteerAttempt, SteerRegistry, SubagentEventSink,
 };
+pub use notice::{SubagentActivityHook, SubagentOutcomeSink};
 pub use store::{LaunchRow, LaunchStore, launch_to_row, row_to_launch};

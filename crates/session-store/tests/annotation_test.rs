@@ -6,9 +6,11 @@ use adk_session::{CreateRequest, SessionService};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
 /// 组装 (svc, db, session_id)：seed FK 父行 → create 会话（append 的存在性前提）。
-async fn setup_with_session()
-    -> (session_store::DbSessionService, db_core::Database, uuid::Uuid)
-{
+async fn setup_with_session() -> (
+    session_store::DbSessionService,
+    db_core::Database,
+    uuid::Uuid,
+) {
     let db = db_core::Database::test_sqlite()
         .await
         .unwrap_or_else(|e| panic!("前置步骤失败: {e:?}"));
@@ -62,8 +64,8 @@ async fn setup_with_session()
         })
         .await
         .unwrap_or_else(|e| panic!("造会话失败: {e}"));
-    let session = uuid::Uuid::parse_str(sess.id())
-        .unwrap_or_else(|e| panic!("会话 id 非法 UUID: {e}"));
+    let session =
+        uuid::Uuid::parse_str(sess.id()).unwrap_or_else(|e| panic!("会话 id 非法 UUID: {e}"));
     (svc, db, session)
 }
 
@@ -90,9 +92,7 @@ async fn last_agent_path(db: &db_core::Database, session_id: uuid::Uuid) -> Stri
         .all(db.conn())
         .await
         .unwrap_or_else(|e| panic!("查事件行失败: {e}"));
-    row.last()
-        .map(|r| r.agent_path.clone())
-        .unwrap_or_default()
+    row.last().map(|r| r.agent_path.clone()).unwrap_or_default()
 }
 
 /// 标注 → append_event：行 agent_path 落标注值（notice run 来源标注的消费语义）。
@@ -153,8 +153,8 @@ async fn annotation_is_session_scoped() {
         })
         .await
         .unwrap_or_else(|e| panic!("造 B 会话失败: {e}"));
-    let session_b = uuid::Uuid::parse_str(sess_b.id())
-        .unwrap_or_else(|e| panic!("B 会话 id 非法 UUID: {e}"));
+    let session_b =
+        uuid::Uuid::parse_str(sess_b.id()).unwrap_or_else(|e| panic!("B 会话 id 非法 UUID: {e}"));
 
     svc.set_event_annotation(session_a, "subagent:sa-a");
     svc.append_event(&session_b.to_string(), user_event("B 会话事件"))
