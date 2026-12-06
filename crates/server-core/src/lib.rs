@@ -123,6 +123,14 @@ async fn serve_solo(
     let goal_assembly =
         assemble_goal_for_serve(&cfg, &db, &ds, subagent_assembly.as_ref(), shutdown.clone())
             .await?;
+    // scheduler 驱动接线（流程测试 #6）：fire 生产者与 goal worker 同源 runs/
+    // 队列，enabled 才挂（kill switch 三断面一致性）
+    spawn_scheduler_driver(
+        &cfg,
+        ds.schedules.clone(),
+        goal_assembly.as_ref().map(|a| a.runs.clone()),
+        shutdown.clone(),
+    );
     let state = assemble_http_state(
         &cfg,
         Arc::clone(&db),
@@ -1166,6 +1174,9 @@ pub struct GoalAssembly {
     /// worker 任务句柄（`workers` 个；关停协作——run_loop 全路径 select shutdown
     /// 随 token 取消退出自退，serve 排空后经 [`join_goal_workers`] 限时收割）。
     pub workers: Vec<tokio::task::JoinHandle<()>>,
+    /// runs 事实源（scheduler 驱动 fire 生产者同实例——驱动接线消费，流程测试
+    /// 发现 #6 配套暴露）。
+    pub runs: Arc<dyn adk_core::DurableRunStore>,
 }
 
 /// [`assemble_goal`] 输入（字段全为 pub 类型：serve 两分支与测试同构消费）。
@@ -1300,7 +1311,44 @@ pub async fn assemble_goal(
         store: store.clone(),
         runtime: http_api::routes::goals::GoalRuntime { store, lifecycle },
         workers,
+        runs: input.runs.clone(),
     }))
+}
+
+/// scheduler 触发层驱动接线（流程测试发现 #6）：SchedulerDriver 实现完整但
+/// serve 从未 spawn——schedules 建得进、永不触发。goal/scheduler 共享中性队列
+/// "tasks"（同 worker 消费），driver 是该队列的 fire 生产者，runs 取 goal 装配
+/// 同实例（同源防漂移）。关停协作：run_loop select token 自退（sweeper 同款，
+/// 不设 join 句柄——tick 幂等 advance CAS，中断无副作用）。
+fn spawn_scheduler_driver(
+    cfg: &config::AppConfig,
+    schedules: Option<Arc<dyn adk_core::ScheduleStore>>,
+    runs: Option<Arc<dyn adk_core::DurableRunStore>>,
+    shutdown: CancellationToken,
+) {
+    let Some(schedules) = schedules.filter(|_| cfg.scheduler.enabled) else {
+        return;
+    };
+    let Some(runs) = runs else {
+        return;
+    };
+    let driver = scheduler::SchedulerDriver::new(
+        schedules,
+        runs,
+        scheduler::SchedulerDriverConfig::new(
+            cfg.scheduler.queue.clone(),
+            std::time::Duration::from_millis(cfg.scheduler.poll_interval_ms),
+            cfg.scheduler.catch_up_limit,
+        ),
+    );
+    tokio::spawn(async move {
+        driver.run_loop(shutdown).await;
+    });
+    tracing::info!(
+        queue = %cfg.scheduler.queue,
+        poll_interval_ms = cfg.scheduler.poll_interval_ms,
+        "scheduler 驱动循环已接线（fire 生产者）"
+    );
 }
 
 /// 按 profile 选择 run store 后端（Task 5 双池裁决）：

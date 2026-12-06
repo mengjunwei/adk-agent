@@ -208,6 +208,14 @@ pub async fn serve_cluster(
         shutdown.clone(),
     )
     .await?;
+    // scheduler 驱动接线（流程测试 #6；与 serve_solo 同构——fire 生产者与 goal
+    // worker 同源 runs/队列，enabled 才挂）
+    crate::spawn_scheduler_driver(
+        &cfg,
+        ds.schedules.clone(),
+        goal_assembly.as_ref().map(|a| a.runs.clone()),
+        shutdown.clone(),
+    );
     // 9) http 装配：build_router_with_cluster（公共域 state + 路由判定中间件置于
     //    audit_mw 内层，硬要求⑤）+ raft 内部端点 + 集群管理端点
     let state = crate::assemble_http_state(
