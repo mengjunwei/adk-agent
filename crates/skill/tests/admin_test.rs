@@ -512,3 +512,82 @@ async fn list_excludes_content_get_content_roundtrip() {
         .unwrap_or_else(|e| panic!("get_content 失败: {e}"));
     assert_eq!(got, content, "全文往返一致");
 }
+
+#[tokio::test]
+async fn update_enable_flip_writes_materialized_file() {
+    let (svc, _db, root, tenant) = setup().await;
+    let id = svc
+        .create(tenant, input("flip"))
+        .await
+        .unwrap_or_else(|e| panic!("create 失败: {e}"));
+    let path = skill_file(&root, tenant, "flip");
+    // 先禁用删文件
+    svc.set_enabled(tenant, id, false)
+        .await
+        .unwrap_or_else(|e| panic!("禁用失败: {e}"));
+    assert!(!path.exists(), "前置：禁用后物化文件应已删除");
+    // update 仅翻 enabled=true（不改 content）——与 set_enabled(true) 同语义，
+    // 文件须联动写回（维持"启用行必有物化文件"不变式）
+    svc.update(
+        tenant,
+        id,
+        SkillPatch {
+            content: None,
+            enabled: Some(true),
+            version: None,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("update 启用翻转失败: {e}"));
+    assert!(
+        path.exists(),
+        "update 启用翻转后物化文件应写回：{}",
+        path.display()
+    );
+    // 写回内容与 DB 行 content 逐字节一致
+    let on_disk = tokio::fs::read_to_string(&path)
+        .await
+        .unwrap_or_else(|e| panic!("读物化文件失败: {e}"));
+    let content = svc
+        .get_content(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("get_content 失败: {e}"));
+    assert_eq!(on_disk, content, "写回内容应与 DB 行 content 一致");
+}
+
+#[tokio::test]
+async fn patch_version_over_limit_rejected() {
+    let (svc, _db, _root, tenant) = setup().await;
+    let id = svc
+        .create(tenant, input("ver-limit"))
+        .await
+        .unwrap_or_else(|e| panic!("create 失败: {e}"));
+    // 显式 patch.version 129 字符超 VARCHAR(128) 列宽——前置 422 拒绝，
+    // 不让超长以 DB 裸错误浮出（与 frontmatter 透传路径同口径）
+    let long_version = "v".repeat(129);
+    let err = match svc
+        .update(
+            tenant,
+            id,
+            SkillPatch {
+                content: None,
+                enabled: None,
+                version: Some(long_version),
+            },
+        )
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("超长 patch.version 应被拒绝"),
+    };
+    assert_invalid(err, "超长 patch.version");
+    // 拒绝后行未动：version 列保持 create 时的原值（None）
+    let list = svc
+        .list(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("list 失败: {e}"));
+    assert!(
+        list[0].version.is_none(),
+        "超长 patch.version 拒绝后 version 列不应被写入"
+    );
+}

@@ -229,6 +229,17 @@ impl SkillAdminService {
                 "内置 skill 禁止禁用（builtin 保护）".into(),
             ));
         }
+        // patch.version 显式覆盖列宽前置校验（独立于 frontmatter 解析的写入路径，
+        // 与 validate_content ⑥ 同口径——防超长以 DB 裸错误浮出；置于写穿之前，
+        // 校验失败无任何文件/行副作用）
+        if let Some(v) = &patch.version
+            && v.chars().count() > VERSION_MAX_CHARS
+        {
+            return Err(AppError::Invalid(format!(
+                "version {} 字符超列宽上限 {VERSION_MAX_CHARS}",
+                v.chars().count()
+            )));
+        }
         // content 重解析（slug 不变——双名校验复用 validate_content）
         let mut parsed_opt = None;
         let new_content;
@@ -240,8 +251,10 @@ impl SkillAdminService {
         }
         let content_changed = parsed_opt.is_some();
         let final_enabled = patch.enabled.unwrap_or(m.enabled);
-        // 写穿（期望文件出现方向）：先文件后行
-        if content_changed && final_enabled {
+        // 写穿（期望文件出现方向）：先文件后行——content 变更须重写；禁用态翻
+        // 启用（无 content 变更）文件先前已被删除，须写回（与 set_enabled(true)
+        // 同语义，维持"启用行必有物化文件"不变式）
+        if final_enabled && (content_changed || !m.enabled) {
             self.write_file(tenant_id, &m.slug, &new_content).await?;
         }
         let mut am = db_entities::skills::ActiveModel {
@@ -273,8 +286,8 @@ impl SkillAdminService {
         match store::update(&self.db, am).await {
             Ok(_) => {}
             Err(e) => {
-                // 互补删除：更行失败回滚刚写的物化文件
-                if content_changed && final_enabled {
+                // 互补删除：更行失败回滚刚写的物化文件（条件与上方写穿一致）
+                if final_enabled && (content_changed || !m.enabled) {
                     self.remove_file_quiet(tenant_id, &m.slug).await;
                 }
                 return Err(e);
