@@ -44,10 +44,11 @@ fn missing_node_id_cfg() -> config::AppConfig {
         cluster: Some(config::ClusterSection::default()),
         goal: None,
         telemetry: Default::default(),
-        // scheduler/board 域（对方分支新增段）：默认关闭档——本夹具只穿 validate
-        // 到达目标失败步，域段缺席语义与装配面无关
+        // scheduler/board/subagent 域（二期新增段）：默认关闭档——本夹具只穿 validate
+        // 到达目标失败步，域段缺席语义与装配面无关（subagent enabled=false kill switch）
         scheduler: Default::default(),
         board: Default::default(),
+        subagent: config::SubagentSection::default(),
     }
 }
 

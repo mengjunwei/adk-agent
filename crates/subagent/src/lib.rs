@@ -21,8 +21,12 @@
 //! | 执行底座 | goal worker claim 循环（共享队列 tasks） | subagent 域**零 worker 新建**；子 run/notice run 与 goal 轮同队列同 worker；goal 域改动收敛为 RunActivityHook 钩子三处（Task 3） |
 //! | 定时触发 | scheduler 域（P2 已交付） | 无交集；孤儿 sweeper 是 subagent 域自有装配任务，不挂 scheduler store |
 //!
-//! 模块布局：store.rs（launches 登记存储，本任务）→ host.rs（PlatformSubagentHost
-//! 五方法，Task 2）→ notice.rs（notice 投递链，Task 3）。
+//! 模块布局：store.rs（launches 登记存储，T1）→ host.rs（PlatformSubagentHost
+//! 五方法 + Steered 桥 + 事件 sink 口，T2）→ notice.rs（notice 投递链，T3）。
+pub mod host;
 pub mod store;
 
+pub use host::{
+    PlatformSubagentHost, SessionSteerer, SteerAttempt, SteerRegistry, SubagentEventSink,
+};
 pub use store::{LaunchRow, LaunchStore, launch_to_row, row_to_launch};

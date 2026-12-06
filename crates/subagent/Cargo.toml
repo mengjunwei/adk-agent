@@ -20,9 +20,26 @@ uuid.workspace = true
 adk-core.workspace = true
 # parent 明细 JSON 列与 non_exhaustive 类型构造通道（row_to_launch 走 from_value）
 serde_json.workspace = true
+# host 面（Task 2）：SubagentHost trait async 方法 / SessionService 子会话 / Runner 活跃桥
+async-trait.workspace = true
+adk-session.workspace = true
+adk-runner.workspace = true
+# host 治理参数（SubagentSection）
+config.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
 db-migration.workspace = true
 # 测试夹具（test_sqlite）仅测试期编译
 db-core = { workspace = true, features = ["test-support"] }
+# host_test：真 sqlite runs store（SqliteRunStore）+ 真 Runner（registry 活跃桥）
+# + 持久会话路径（DbSessionService 需 transcript/objects 全表迁移夹具）
+adk-model.workspace = true
+adk-agent.workspace = true
+session-store.workspace = true
+storage.workspace = true
+transcript.workspace = true
+futures.workspace = true
+# SpySteerer 实现 SessionSteerer（async trait）
+async-trait.workspace = true

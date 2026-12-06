@@ -1,0 +1,951 @@
+//! PlatformSubagentHost 五方法集成测试（subagent P3 T2）：start 形态 / carve 对半取窄 /
+//! 四类 refused / start_key 幂等 / from_runs 派生与 scope 隔离 / Steered-Queued 二分 /
+//! finished 拒续 / cancel 全清 / registry 活跃桥原子面。
+//!
+//! 夹具沿 goal integration_test Rig 形态：test_sqlite 业务库（launches + sessions 全表
+//! 迁移）+ 独立文件 SqliteRunStore + 可编程 steerer 假实现（真 runner 桥单测见
+//! steer_registry_register_and_steer_roundtrip）+ sink spy。
+//!
+//! 断言形态纪律：panic! 宏 / unwrap_or_default / is_ok / is_err，禁 unwrap/expect。
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_agent::LlmAgentBuilder;
+use adk_core::subagent::{
+    FollowUp, SubagentHost, SubagentLaunch, SubagentMode, SubagentParent, SubagentRequest,
+    SubagentScope, SubagentStart, SubagentStatus,
+};
+use adk_core::{
+    BudgetTracker, Content, DurableRunStore, Llm, RunBudget, RunFilter, RunOutcome, RunState, Tool,
+    ToolContext,
+};
+use adk_model::{ScriptedLlm, ScriptedResponse};
+use adk_runner::Runner;
+use adk_session::{GetRequest, SessionService as _, SqliteRunStore};
+use config::StorageSection;
+use config::SubagentSection;
+use futures::StreamExt;
+use sea_orm::ConnectionTrait as _;
+use serde_json::{Value, json};
+use subagent::host::{
+    PlatformSubagentHost, SessionSteerer, SteerAttempt, SteerRegistry, SubagentEventSink,
+};
+use subagent::{LaunchStore, launch_to_row};
+use util::AppResult;
+use uuid::Uuid;
+
+/// 测试固定租户与用户（各测试独立 db 文件，库内唯一）。
+const TENANT: &str = "22222222-2222-2222-2222-222222222222";
+const USER: &str = "33333333-3333-3333-3333-333333333333";
+
+/// 字符串转 Uuid（测试常量恒合法；解析失败返回 nil uuid 让后续断言可见地失败）。
+fn uid(s: &str) -> Uuid {
+    Uuid::parse_str(s).unwrap_or_default()
+}
+
+/// adk Result 展开辅助（panic! 形态，带错误码与消息）。
+fn must_adk<T>(r: adk_core::Result<T>, what: &str) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("{what} 失败：{} {}", e.code, e.message),
+    }
+}
+
+/// AppResult 展开辅助（panic! 形态）。
+fn must<T>(r: AppResult<T>, what: &str) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("{what} 失败：{e:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试假实现：可编程 steerer + sink spy
+// ---------------------------------------------------------------------------
+
+/// steerer 行为档（测试按用例编程）。
+#[derive(Debug, Clone, Copy)]
+enum SteerBehavior {
+    /// 直返 Delivered（携带 steer_id）——Steered 臂断言面。
+    Delivered(&'static str),
+    /// 无活跃轮——Queued 臂断言面。
+    NoActive,
+    /// steering 路径错误——Rejected 兜底面。
+    Rejected(&'static str),
+}
+
+/// 可编程 steerer 假实现：记录被询问的 session_id，按档返回 SteerAttempt。
+struct SpySteerer {
+    behavior: std::sync::Mutex<SteerBehavior>,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl SpySteerer {
+    fn new(behavior: SteerBehavior) -> Self {
+        Self {
+            behavior: std::sync::Mutex::new(behavior),
+            calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_behavior(&self, behavior: SteerBehavior) {
+        *self.behavior.lock().unwrap_or_else(|e| e.into_inner()) = behavior;
+    }
+
+    fn snapshot_calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionSteerer for SpySteerer {
+    async fn steer_if_active(&self, session_id: &str, _message: &str) -> SteerAttempt {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(session_id.to_string());
+        match *self.behavior.lock().unwrap_or_else(|e| e.into_inner()) {
+            SteerBehavior::Delivered(steer_id) => SteerAttempt::Delivered {
+                steer_id: steer_id.to_string(),
+            },
+            SteerBehavior::NoActive => SteerAttempt::NoActiveRun,
+            SteerBehavior::Rejected(reason) => SteerAttempt::Rejected(reason.to_string()),
+        }
+    }
+}
+
+/// sink spy：记录三回调收到的 record（本任务只断言 on_started 面）。
+#[derive(Default)]
+struct SinkSpy {
+    started: std::sync::Mutex<Vec<adk_core::subagent::SubagentRecord>>,
+    waiting: std::sync::Mutex<Vec<adk_core::subagent::SubagentRecord>>,
+    finished: std::sync::Mutex<Vec<adk_core::subagent::SubagentRecord>>,
+}
+
+impl SinkSpy {
+    fn snapshot_started(&self) -> Vec<adk_core::subagent::SubagentRecord> {
+        self.started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl SubagentEventSink for SinkSpy {
+    fn on_started(&self, record: &adk_core::subagent::SubagentRecord) {
+        self.started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record.clone());
+    }
+    fn on_waiting(&self, record: &adk_core::subagent::SubagentRecord) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record.clone());
+    }
+    fn on_finished(&self, record: &adk_core::subagent::SubagentRecord) {
+        self.finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record.clone());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 夹具：业务库（launches/sessions）+ 独立文件 runs store + host 全参装配
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    host: PlatformSubagentHost,
+    runs: Arc<SqliteRunStore>,
+    launches: Arc<LaunchStore>,
+    sessions: Arc<session_store::DbSessionService>,
+    sink: Arc<SinkSpy>,
+    steerer: Arc<SpySteerer>,
+    tenant: Uuid,
+    user: Uuid,
+    parent_session: Uuid,
+}
+
+/// tenants/users 种子行（session create 校验归属——goal integration_test 同款）。
+async fn seed_tenant_user(db: &db_core::Database) {
+    let sqls = [
+        (
+            "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(TENANT))),
+                sea_orm::Value::String(Some("host-test".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        (
+            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(USER))),
+                sea_orm::Value::Uuid(Some(uid(TENANT))),
+                sea_orm::Value::String(Some("host-tester".into())),
+                sea_orm::Value::String(Some("hash".into())),
+                sea_orm::Value::String(Some("host 测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+    ];
+    for (sql, values) in sqls {
+        let stmt = sea_orm::Statement::from_sql_and_values(db.backend(), sql, values);
+        if let Err(e) = db.conn().execute_raw(stmt).await {
+            panic!("种子行写入失败：{e}");
+        }
+    }
+}
+
+async fn fixture_with(cfg: SubagentSection) -> Fixture {
+    // 业务库：launches/sessions/tenants/users 全表迁移
+    let db = match db_core::Database::test_sqlite().await {
+        Ok(db) => db,
+        Err(e) => panic!("夹具失败：{e:?}"),
+    };
+    if let Err(e) = db_migration::migrate(&db).await {
+        panic!("业务库迁移失败：{e:?}");
+    }
+    seed_tenant_user(&db).await;
+    // 真实持久会话路径：local 对象存储 + transcript（goal integration_test 同款）
+    let root = std::env::temp_dir().join(format!("subagent-host-{}", Uuid::now_v7().simple()));
+    if std::fs::create_dir_all(&root).is_err() {
+        panic!("临时目录创建失败");
+    }
+    let storage_cfg = StorageSection {
+        backend: "local".into(),
+        endpoint: root.display().to_string(),
+        bucket: String::new(),
+    };
+    let objects = match storage::ObjectStorage::new(&storage_cfg) {
+        Ok(s) => s,
+        Err(e) => panic!("对象存储构造失败：{e:?}"),
+    };
+    let transcript = transcript::TranscriptStore::new(db.clone(), objects);
+    let sessions = Arc::new(session_store::DbSessionService::new(db.clone(), transcript));
+    // run store：独立 SQLite 文件（双池裁决）
+    let file =
+        std::env::temp_dir().join(format!("subagent-host-runs-{}.db", Uuid::now_v7().simple()));
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        file.to_string_lossy().replace('\\', "/")
+    );
+    let runs = match SqliteRunStore::new(&url).await {
+        Ok(s) => s,
+        Err(e) => panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message),
+    };
+    if let Err(e) = runs.migrate().await {
+        panic!("adk_runs 迁移失败：{} {}", e.code, e.message);
+    }
+    let runs = Arc::new(runs);
+    let launches = Arc::new(LaunchStore::new(db));
+    let steerer = Arc::new(SpySteerer::new(SteerBehavior::NoActive));
+    let sink = Arc::new(SinkSpy::default());
+    let host = PlatformSubagentHost::new(
+        runs.clone() as Arc<dyn DurableRunStore>,
+        sessions.clone() as Arc<dyn adk_session::SessionService>,
+        launches.clone(),
+        cfg,
+        steerer.clone() as Arc<dyn SessionSteerer>,
+        sink.clone() as Arc<dyn SubagentEventSink>,
+    );
+    Fixture {
+        host,
+        runs,
+        launches,
+        sessions,
+        sink,
+        steerer,
+        tenant: uid(TENANT),
+        user: uid(USER),
+        parent_session: Uuid::now_v7(),
+    }
+}
+
+async fn fixture() -> Fixture {
+    fixture_with(SubagentSection::default()).await
+}
+
+/// 测试父（app=tenant UUID 串、user=owner UUID 串、session=父业务会话 UUID——平台口径）。
+fn parent_of(fx: &Fixture) -> SubagentParent {
+    SubagentParent::new(
+        fx.tenant.to_string(),
+        fx.user.to_string(),
+        fx.parent_session.to_string(),
+        "lead",
+    )
+}
+
+fn scope_of(fx: &Fixture) -> SubagentScope {
+    SubagentScope::new(
+        fx.tenant.to_string(),
+        fx.user.to_string(),
+        fx.parent_session.to_string(),
+    )
+}
+
+/// 带 name 与 start 幂等键的 start 请求（brief 主形态）。
+fn start_req(fx: &Fixture, task: &str, key: &str) -> SubagentStart {
+    SubagentStart::new(parent_of(fx), SubagentRequest::new(task).with_name("tri"))
+        .with_idempotency_key(key)
+}
+
+/// 列出某子会话全部 runs（oldest first）。
+async fn runs_of(fx: &Fixture, session_id: &str) -> Vec<adk_core::RunRecord> {
+    must_adk(
+        fx.runs
+            .list(RunFilter::default().session_id(session_id))
+            .await,
+        "runs list",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 用例 1：start 建子会话 + enqueue 首轮 + sink.on_started
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_creates_subagent_session_and_enqueues_first_run() {
+    let fx = fixture().await;
+    let record = must_adk(
+        fx.host.start(start_req(&fx, "盘点开放缺陷", "k-1")).await,
+        "start",
+    );
+    assert_eq!(
+        record.status,
+        SubagentStatus::Queued,
+        "无人值守轮未 claim 前应 Queued"
+    );
+    assert!(
+        record.session_id.starts_with("subagent-"),
+        "子会话形态应为 subagent-{{id}}，实际 {}",
+        record.session_id
+    );
+    assert_eq!(record.name, "tri");
+
+    // runs store 里首轮：input 内嵌 subagent launch + text，幂等键/并发键齐
+    let runs = runs_of(&fx, &record.session_id).await;
+    assert_eq!(runs.len(), 1, "首轮应恰好 1 条 run");
+    let first = &runs[0];
+    assert_eq!(
+        first.input["subagent"]["id"],
+        json!(record.id),
+        "input 内嵌 launch"
+    );
+    assert_eq!(first.input["text"], json!("盘点开放缺陷"));
+    assert!(
+        first.input.get("runLimits").is_none(),
+        "无 tracker 无 ask → unlimited slice，runLimits 键省略"
+    );
+    assert_eq!(
+        first.concurrency_key.as_deref(),
+        Some(format!("subagent:{}", record.id).as_str()),
+        "并发键承载子轮串行"
+    );
+    assert_eq!(first.idempotency_key.as_deref(), Some("subagent-start:k-1"));
+    assert_eq!(
+        first.session_id.as_deref(),
+        Some(record.session_id.as_str())
+    );
+    assert_eq!(first.target, "root", "V1 单默认 target root");
+
+    // 子会话已建（get-or-create）
+    let got = fx
+        .sessions
+        .get(GetRequest {
+            app_name: fx.tenant.to_string(),
+            user_id: fx.user.to_string(),
+            session_id: record.session_id.clone(),
+            num_recent_events: None,
+            after: None,
+        })
+        .await;
+    assert!(
+        got.is_ok(),
+        "子会话应已创建：{:?}",
+        got.err().map(|e| (e.code, e.message))
+    );
+
+    // sink.on_started 收到（enqueue 后返回前）
+    let started = fx.sink.snapshot_started();
+    assert_eq!(started.len(), 1, "started 事件应恰一次");
+    assert_eq!(started[0].id, record.id);
+}
+
+// ---------------------------------------------------------------------------
+// 用例 2：carve 对半 / 取窄（tracker 剩余扣减）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_carves_budget_from_tracker() {
+    let fx = fixture().await;
+    let tracker = Arc::new(BudgetTracker::new(RunBudget::new().max_model_calls(10)));
+
+    // 子代理 1：ask None → 父剩余对半 div_ceil(2) = 5
+    let r1 = must_adk(
+        fx.host
+            .start(
+                SubagentStart::new(parent_of(&fx), SubagentRequest::new("对半任务"))
+                    .with_tracker(tracker.clone()),
+            )
+            .await,
+        "start 对半",
+    );
+    let runs1 = runs_of(&fx, &r1.session_id).await;
+    assert_eq!(
+        runs1[0].input["runLimits"]["budget"]["maxModelCalls"],
+        json!(5),
+        "ask None → 剩余 10 对半 = 5"
+    );
+
+    // 子代理 2：ask Some(max_model_calls=3) → min(3, 剩余 5) = 3（只窄不宽）
+    let r2 = must_adk(
+        fx.host
+            .start(
+                SubagentStart::new(
+                    parent_of(&fx),
+                    SubagentRequest::new("取窄任务")
+                        .with_budget(RunBudget::new().max_model_calls(3)),
+                )
+                .with_tracker(tracker.clone()),
+            )
+            .await,
+        "start 取窄",
+    );
+    let runs2 = runs_of(&fx, &r2.session_id).await;
+    assert_eq!(
+        runs2[0].input["runLimits"]["budget"]["maxModelCalls"],
+        json!(3),
+        "ask Some(3) → min(3, left 5) = 3"
+    );
+
+    // 父 tracker 剩余扣减：10 - 5 - 3 = 2
+    assert_eq!(
+        tracker.remaining().max_model_calls,
+        Some(2),
+        "carve 应从父剩余扣减 slice"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 3：四类 refused（Fork / depth / target / 活跃上限）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_refused_fork_depth_target_running() {
+    let fx = fixture().await;
+    // Fork：V1 显式拒绝（deviations ①）
+    let fork = fx
+        .host
+        .start(SubagentStart::new(
+            parent_of(&fx),
+            SubagentRequest::new("t").with_mode(SubagentMode::Fork),
+        ))
+        .await;
+    match fork {
+        Err(e) => assert_eq!(e.code, "subagent.refused", "Fork 应 refused"),
+        Ok(_) => panic!("Fork 应被拒绝"),
+    }
+    // depth：伪嵌套父会话（session 前缀 subagent- → 判定 depth=2 > max_depth=1）
+    let nested = SubagentParent::new(
+        fx.tenant.to_string(),
+        fx.user.to_string(),
+        "subagent-not-a-real-session".to_string(),
+        "child",
+    );
+    let deep = fx
+        .host
+        .start(SubagentStart::new(nested, SubagentRequest::new("t")))
+        .await;
+    match deep {
+        Err(e) => assert_eq!(e.code, "subagent.refused", "嵌套超限应 refused"),
+        Ok(_) => panic!("嵌套子代理应被拒绝（max_depth=1）"),
+    }
+    // target：非 None 且 != "root" → refused（V1 单默认 target）
+    let other = fx
+        .host
+        .start(SubagentStart::new(
+            parent_of(&fx),
+            SubagentRequest::new("t").with_target("researcher"),
+        ))
+        .await;
+    match other {
+        Err(e) => assert_eq!(e.code, "subagent.refused", "未知 target 应 refused"),
+        Ok(_) => panic!("target=other 应被拒绝"),
+    }
+    // 活跃上限：默认 max_running=8，第 9 个 refused
+    for i in 0..8 {
+        must_adk(
+            fx.host
+                .start(start_req(&fx, &format!("t{i}"), &format!("k-{i}")))
+                .await,
+            "start 应成功",
+        );
+    }
+    let ninth = fx.host.start(start_req(&fx, "第9个", "k-9")).await;
+    match ninth {
+        Err(e) => assert_eq!(e.code, "subagent.refused", "活跃超限应 refused"),
+        Ok(_) => panic!("max_running=8 后第 9 个 start 应被拒绝"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 用例 4：start_key 幂等（crash replay 返回既有 record，不重复 enqueue）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_idempotent_by_start_key() {
+    let fx = fixture().await;
+    let r1 = must_adk(
+        fx.host.start(start_req(&fx, "首次", "k-1")).await,
+        "start 首次",
+    );
+    let r2 = must_adk(
+        fx.host.start(start_req(&fx, "重放", "k-1")).await,
+        "start 重放",
+    );
+    assert_eq!(r2.id, r1.id, "同 start_key 重放应返回同一子代理");
+    let runs = runs_of(&fx, &r1.session_id).await;
+    assert_eq!(runs.len(), 1, "重放不得重复 enqueue 首轮");
+    assert_eq!(
+        fx.sink.snapshot_started().len(),
+        1,
+        "重放路径不应再次发 started 事件"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 5：get/list 从 runs 派生 + scope 隔离 + 残条不可见
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn get_list_derive_from_runs_scoped() {
+    let fx = fixture().await;
+    let r1 = must_adk(
+        fx.host.start(start_req(&fx, "任务一", "k-1")).await,
+        "start r1",
+    );
+    let r2 = must_adk(
+        fx.host.start(start_req(&fx, "任务二", "k-2")).await,
+        "start r2",
+    );
+
+    // 跨 scope：另一父会话的 scope 一律不可见
+    let other_scope = SubagentScope::new(
+        fx.tenant.to_string(),
+        fx.user.to_string(),
+        Uuid::now_v7().to_string(),
+    );
+    assert!(
+        must_adk(fx.host.get(&other_scope, &r1.id).await, "跨 scope get").is_none(),
+        "跨 scope id 应 None"
+    );
+    assert!(
+        must_adk(fx.host.list(&other_scope).await, "跨 scope list").is_empty(),
+        "跨 scope list 应空"
+    );
+
+    // 本 scope：两条、created_at 升序（登记序）
+    let scope = scope_of(&fx);
+    let list = must_adk(fx.host.list(&scope).await, "本 scope list");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].id, r1.id, "升序首条应为先登记的 r1");
+    assert_eq!(list[1].id, r2.id);
+
+    // 直写 runs store 驱动 r1 latest 终态（claim + finish Completed）
+    let claimed = match must_adk(
+        fx.runs
+            .claim("tasks", "test-worker", Duration::from_secs(5))
+            .await,
+        "claim 首轮",
+    ) {
+        Some(c) => c,
+        None => panic!("队列应有可 claim 的 r1 首轮"),
+    };
+    assert_eq!(
+        claimed.record.session_id.as_deref(),
+        Some(r1.session_id.as_str()),
+        "claim 应拿到 r1 首轮（oldest first）"
+    );
+    must_adk(
+        fx.runs
+            .finish(
+                &claimed.record.run_id,
+                claimed.epoch,
+                RunOutcome::Completed(json!({ "text": "子代理答案" })),
+            )
+            .await,
+        "finish 首轮",
+    );
+    let got = match must_adk(fx.host.get(&scope, &r1.id).await, "get r1") {
+        Some(g) => g,
+        None => panic!("get 应命中 r1"),
+    };
+    assert_eq!(
+        got.status,
+        SubagentStatus::Completed,
+        "latest 终态应派生 Completed"
+    );
+    assert_eq!(
+        got.result.as_deref(),
+        Some("子代理答案"),
+        "result 取 latest run 文本"
+    );
+
+    // 残条（登记存在但 runs 空）：get/list 均不可见（Task 5 sweeper 清理对象）
+    let orphan = SubagentLaunch::new("sa-orphan", "orphan", "root", parent_of(&fx), "残条任务");
+    let row = must(launch_to_row(&orphan, fx.tenant), "残条 row 构造");
+    must(fx.launches.insert(&row).await, "残条 insert");
+    assert!(
+        must_adk(fx.host.get(&scope, "sa-orphan").await, "残条 get").is_none(),
+        "无 runs 的登记不可见"
+    );
+    let list2 = must_adk(fx.host.list(&scope).await, "残条后 list");
+    assert_eq!(list2.len(), 2, "残条不进派生列表");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 6：Steered 臂（steerer 命中 Delivered）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn send_steers_active_run_via_registry() {
+    let fx = fixture().await;
+    fx.steerer.set_behavior(SteerBehavior::Delivered("st-9"));
+    let r1 = must_adk(
+        fx.host.start(start_req(&fx, "长任务", "k-1")).await,
+        "start",
+    );
+    let follow = must_adk(
+        fx.host.send(&scope_of(&fx), &r1.id, "压缩到两百字").await,
+        "send",
+    );
+    match follow {
+        FollowUp::Steered { steer_id, run_id } => {
+            assert_eq!(steer_id, "st-9", "steer_id 应透传 steerer 桥");
+            let runs = runs_of(&fx, &r1.session_id).await;
+            assert_eq!(runs.len(), 1, "Steered 不新增 run");
+            assert_eq!(run_id, runs[0].run_id, "run_id 应指向活跃 latest run");
+        }
+        other => panic!("应 Steered，实际 {other:?}"),
+    }
+    let calls = fx.steerer.snapshot_calls();
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some(r1.session_id.as_str()),
+        "steerer 应按子会话 id 被询问"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 6b：Rejected 兜底臂（steering 路径错误 → Queued 排队，不丢消息——deviations ⑦）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn send_rejected_steering_falls_back_to_queued() {
+    let fx = fixture().await;
+    fx.steerer
+        .set_behavior(SteerBehavior::Rejected("guardrail refused"));
+    let r1 = must_adk(
+        fx.host.start(start_req(&fx, "守卫任务", "k-1")).await,
+        "start",
+    );
+    let follow = must_adk(
+        fx.host.send(&scope_of(&fx), &r1.id, "换条路查").await,
+        "send",
+    );
+    assert!(
+        matches!(follow, FollowUp::Queued { .. }),
+        "Rejected 应转 Queued 兜底（警告留痕），实际 {follow:?}"
+    );
+    let runs = runs_of(&fx, &r1.session_id).await;
+    assert_eq!(runs.len(), 2, "兜底应新增 follow-up run");
+    assert_eq!(
+        runs[1].input["text"],
+        json!("换条路查"),
+        "消息原文入队不丢失"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 7：Queued 臂（无活跃轮 → follow-up run 排队）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn send_queues_follow_up_when_no_active() {
+    let fx = fixture().await; // 默认 steerer = NoActiveRun
+    let r1 = must_adk(
+        fx.host.start(start_req(&fx, "首轮任务", "k-1")).await,
+        "start",
+    );
+    let follow = must_adk(
+        fx.host.send(&scope_of(&fx), &r1.id, "再查一步").await,
+        "send",
+    );
+    let run_id = match follow {
+        FollowUp::Queued { run_id } => run_id,
+        other => panic!("应 Queued，实际 {other:?}"),
+    };
+    let runs = runs_of(&fx, &r1.session_id).await;
+    assert_eq!(runs.len(), 2, "follow-up 应新增一条 run");
+    let latest = runs.last().unwrap_or_else(|| panic!("runs 非空"));
+    assert_eq!(latest.run_id, run_id, "Queued.run_id 应指向新 run");
+    assert_eq!(
+        latest.input["text"],
+        json!("再查一步"),
+        "follow-up text = message"
+    );
+    assert_eq!(
+        latest.concurrency_key.as_deref(),
+        Some(format!("subagent:{}", r1.id).as_str()),
+        "并发键保证前轮结束才执行"
+    );
+    assert!(
+        latest.idempotency_key.is_none(),
+        "follow-up 无幂等键（模型重复调用是行为非重放，deviations ⑤）"
+    );
+    assert_eq!(
+        latest.input["subagent"]["id"],
+        json!(r1.id),
+        "launch 同量内嵌"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 8：cancelled 后 send 拒续（subagent.finished）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn send_refused_after_cancelled() {
+    let fx = fixture().await;
+    let r1 = must_adk(
+        fx.host.start(start_req(&fx, "会被取消", "k-1")).await,
+        "start",
+    );
+    must_adk(fx.host.cancel(&scope_of(&fx), &r1.id).await, "cancel");
+    let sent = fx.host.send(&scope_of(&fx), &r1.id, "还想继续").await;
+    match sent {
+        Err(e) => assert_eq!(e.code, "subagent.finished", "cancelled 拒续应 finished 码"),
+        Ok(f) => panic!("cancelled 后 send 应拒绝，实际 {f:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 用例 9：cancel 清全部未完结 runs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cancel_requests_all_unfinished_runs() {
+    let fx = fixture().await;
+    let r1 = must_adk(
+        fx.host.start(start_req(&fx, "首轮任务", "k-1")).await,
+        "start",
+    );
+    // 首轮 claim → Running
+    let claimed = match must_adk(
+        fx.runs
+            .claim("tasks", "test-worker", Duration::from_secs(5))
+            .await,
+        "claim 首轮",
+    ) {
+        Some(c) => c,
+        None => panic!("队列应有可 claim 的首轮"),
+    };
+    assert_eq!(
+        claimed.record.session_id.as_deref(),
+        Some(r1.session_id.as_str())
+    );
+    // follow-up 排队（steerer 默认 NoActiveRun——worker 不在 registry，走 Queued 臂）
+    let follow = must_adk(fx.host.send(&scope_of(&fx), &r1.id, "补一条").await, "send");
+    assert!(
+        matches!(follow, FollowUp::Queued { .. }),
+        "follow-up 应排队"
+    );
+    let before = runs_of(&fx, &r1.session_id).await;
+    assert_eq!(before.len(), 2, "Running 首轮 + Queued follow-up 并存");
+    assert_eq!(before[0].state, RunState::Running);
+    assert_eq!(before[1].state, RunState::Queued);
+
+    // cancel：两 run 全部 request_cancel
+    let record = must_adk(fx.host.cancel(&scope_of(&fx), &r1.id).await, "cancel");
+    let after = runs_of(&fx, &r1.session_id).await;
+    let first = &after[0];
+    let second = &after[1];
+    assert_eq!(
+        second.state,
+        RunState::Cancelled,
+        "queued follow-up 应立即终态"
+    );
+    assert_eq!(
+        first.state,
+        RunState::Running,
+        "running 首轮由下一 checkpoint 收尾（store 只打标）"
+    );
+    assert!(
+        first.cancel_requested,
+        "running 首轮应带 cancel_requested 标记"
+    );
+    // latest run（follow-up）已 Cancelled → 派生 record.status == Cancelled
+    assert_eq!(record.status, SubagentStatus::Cancelled);
+}
+
+// ---------------------------------------------------------------------------
+// 用例 10：SteerRegistry 活跃桥原子面（真 Runner + ScriptedLlm + 慢工具窗口）
+// ---------------------------------------------------------------------------
+
+/// registry 桥测试慢工具：300ms 窗口内 steer 可送达。
+struct SteerSlowTool;
+
+#[async_trait::async_trait]
+impl Tool for SteerSlowTool {
+    fn name(&self) -> &str {
+        "slow_tool"
+    }
+    fn description(&self) -> &str {
+        "registry 桥测试慢工具：延迟后返回"
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(json!({ "ok": true, "echo": args }))
+    }
+}
+
+#[tokio::test]
+async fn steer_registry_register_and_steer_roundtrip() {
+    // 真 Runner 装配（最小面：app + agent + session service）
+    let db = match db_core::Database::test_sqlite().await {
+        Ok(db) => db,
+        Err(e) => panic!("夹具失败：{e:?}"),
+    };
+    if let Err(e) = db_migration::migrate(&db).await {
+        panic!("业务库迁移失败：{e:?}");
+    }
+    seed_tenant_user(&db).await;
+    let root = std::env::temp_dir().join(format!("subagent-reg-{}", Uuid::now_v7().simple()));
+    if std::fs::create_dir_all(&root).is_err() {
+        panic!("临时目录创建失败");
+    }
+    let storage_cfg = StorageSection {
+        backend: "local".into(),
+        endpoint: root.display().to_string(),
+        bucket: String::new(),
+    };
+    let objects = match storage::ObjectStorage::new(&storage_cfg) {
+        Ok(s) => s,
+        Err(e) => panic!("对象存储构造失败：{e:?}"),
+    };
+    let transcript = transcript::TranscriptStore::new(db.clone(), objects);
+    let sessions: Arc<dyn adk_session::SessionService> =
+        Arc::new(session_store::DbSessionService::new(db, transcript));
+    let tenant = uid(TENANT);
+    // 会话先建（runner.run 需要 session 存在；子会话形态 subagent-{uuid}——
+    // session-store parse_session_key 宽容面，存储键 = 去前缀 UUID）
+    let launch_key = Uuid::now_v7();
+    let reg_session = format!("subagent-{launch_key}");
+    let created = sessions
+        .create(adk_session::CreateRequest {
+            app_name: tenant.to_string(),
+            user_id: uid(USER).to_string(),
+            session_id: Some(reg_session.clone()),
+            state: Default::default(),
+        })
+        .await;
+    assert!(
+        created.is_ok(),
+        "registry 测试会话应可建：{:?}",
+        created.err()
+    );
+
+    let llm = Arc::new(ScriptedLlm::new(
+        "reg-llm",
+        [
+            ScriptedResponse::function_call("slow_tool", json!({})),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = match LlmAgentBuilder::new("worker")
+        .description("registry 桥测试 agent")
+        .instruction("按脚本执行。")
+        .model(llm.clone() as Arc<dyn Llm>)
+        .tool(Arc::new(SteerSlowTool) as Arc<dyn Tool>)
+        .build()
+    {
+        Ok(a) => a,
+        Err(e) => panic!("LlmAgent 构建失败：{} {}", e.code, e.message),
+    };
+    let runner = match Runner::builder()
+        .app_name(tenant.to_string())
+        .agent(Arc::new(agent))
+        .session_service(sessions.clone())
+        .build()
+    {
+        Ok(r) => Arc::new(r),
+        Err(e) => panic!("Runner 构建失败：{} {}", e.code, e.message),
+    };
+
+    let registry = SteerRegistry::new();
+    // 未注册：NoActiveRun
+    match registry
+        .steer(
+            &tenant.to_string(),
+            &uid(USER).to_string(),
+            &reg_session,
+            "msg",
+        )
+        .await
+    {
+        SteerAttempt::NoActiveRun => {}
+        other => panic!("未注册应 NoActiveRun，实际 {other:?}"),
+    }
+    // 注册 + 启动活跃 run（慢工具窗口 300ms；150ms 时 steer）
+    registry.register(&reg_session, runner.clone());
+    let run_runner = runner.clone();
+    let user_id = adk_core::UserId::new_unchecked(uid(USER).to_string());
+    let session_id = adk_core::SessionId::new_unchecked(reg_session.to_string());
+    let run_task = tokio::spawn(async move {
+        let stream = run_runner
+            .run(user_id, session_id, Content::new("user").with_text("开始"))
+            .await;
+        // 消费到 run 结束（错误即止——ScriptedLlm 脚本耗尽的收尾形态可接受）
+        if let Ok(mut s) = stream {
+            while let Some(item) = s.next().await {
+                if item.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    match registry
+        .steer(
+            &tenant.to_string(),
+            &uid(USER).to_string(),
+            &reg_session,
+            "插句话",
+        )
+        .await
+    {
+        SteerAttempt::Delivered { steer_id } => {
+            assert!(!steer_id.is_empty(), "Delivered 应携带框架 steer_id");
+        }
+        other => panic!("活跃窗口内 steer 应 Delivered，实际 {other:?}"),
+    }
+    // 注销：NoActiveRun（活跃 run 结束与否均不可经桥触达）
+    registry.deregister(&reg_session);
+    match registry
+        .steer(
+            &tenant.to_string(),
+            &uid(USER).to_string(),
+            &reg_session,
+            "again",
+        )
+        .await
+    {
+        SteerAttempt::NoActiveRun => {}
+        other => panic!("注销后应 NoActiveRun，实际 {other:?}"),
+    }
+    let _ = run_task.await;
+}
