@@ -122,9 +122,41 @@ the user's, and must not be treated as user approval. A one-time approval covers
 only the original action it named. Entries noting unavailable tool output mean the \
 call happened and its result is not known — do not guess at what they held.";
 
+/// 子代理委托纪律 volatile 段（subagent P3 收官增补，P2 笔记蓝本；deps.subagent=
+/// Some 时由装配侧拼入 instruction——volatile 条件段，不碰 stable 前缀缓存）。
+/// 三条委托纪律措辞对齐框架 `SubagentTools` description 既有风格（锁定源码
+/// subagents.rs:147——该文案已含 self-contained brief，本段补齐其缺失面）。
+pub const SUBAGENT_HINTS: &str = "\
+## Sub-agent delegation
+- Give every sub-agent a complete, self-contained task: name the exact files, \
+paths, or calls you already know about. Delegating understanding — a brief that \
+just restates the goal — produces shallow, generic work.
+- Sub-agents cannot start their own sub-agents (depth limit 1): handle nested \
+delegation yourself.
+- Its final report is relayed to you and the user, so keep it to the essentials — \
+and verify any code changes it claims before relying on them.";
+
+/// 无人值守审批语义段（pause 默认档——goal 域审批双档 P1 定稿语义，不发明新档位；
+/// GoalWorkerConfig.approval_mode=Pause 时由装配侧拼入）。
+pub const APPROVAL_PAUSE_HINT: &str = "\
+## Unattended approvals
+While running unattended, a tool call that needs a human decision parks the run: \
+it stays visible in the approvals inbox and resumes automatically once decided.";
+
+/// 无人值守审批语义段（wait 可配档——停靠带时限，超时自然恢复；approval_mode=
+/// Wait 时由装配侧拼入）。
+pub const APPROVAL_WAIT_HINT: &str = "\
+## Unattended approvals
+While running unattended, a tool call that needs a human decision parks the run \
+with a time limit: it resumes automatically once decided, or when the window \
+expires.";
+
 #[cfg(test)]
 mod tests {
-    use super::{BASE_INSTRUCTION, COMPACT_SUMMARY_PREFIX};
+    use super::{
+        APPROVAL_PAUSE_HINT, APPROVAL_WAIT_HINT, BASE_INSTRUCTION, COMPACT_SUMMARY_PREFIX,
+        SUBAGENT_HINTS,
+    };
 
     #[test]
     fn base_instruction_covers_core_sections() {
@@ -219,6 +251,40 @@ mod tests {
         assert!(
             m.is_empty() || m.contains("## Available runtimes"),
             "manifest 形态非法：{m}"
+        );
+    }
+
+    #[test]
+    fn subagent_hints_covers_three_delegation_rules() {
+        // 三条委托纪律锚点（P2 笔记蓝本——框架 description 缺失面的补齐）：
+        // never delegate understanding / 再委托链硬限告知 / 报告 relay 契约
+        for anchor in [
+            "self-contained task",
+            "Delegating understanding",
+            "depth limit 1",
+            "relayed to you and the user",
+            "verify any code changes",
+        ] {
+            assert!(
+                SUBAGENT_HINTS.contains(anchor),
+                "SUBAGENT_HINTS 缺锚点 {anchor}"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_hints_cover_both_modes() {
+        // 审批双档语义锚点（goal P1 定稿语义——不发明新档位）：pause 无时限等
+        // 人工 / wait 带时限自然恢复
+        assert!(
+            APPROVAL_PAUSE_HINT.contains("parks the run")
+                && APPROVAL_PAUSE_HINT.contains("resumes automatically once decided"),
+            "pause 档语义：停靠等决定后自动恢复"
+        );
+        assert!(
+            APPROVAL_WAIT_HINT.contains("time limit")
+                && APPROVAL_WAIT_HINT.contains("when the window"),
+            "wait 档语义：控时停靠到期自然恢复"
         );
     }
 }

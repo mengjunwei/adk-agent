@@ -1421,6 +1421,7 @@ pub(crate) async fn production_goal_runner_factory(
     runs: &Arc<dyn adk_core::DurableRunStore>,
     ledger: &Arc<adk_core::InMemoryActionLedger>,
     subagent: Option<Arc<dyn adk_core::SubagentHost>>,
+    approval_hint: Option<&'static str>,
 ) -> AppResult<Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>> {
     let resolved = ds
         .resolver
@@ -1451,9 +1452,22 @@ pub(crate) async fn production_goal_runner_factory(
                 model_id,
             },
         );
+        // instruction 组装（无人值守语义段）：基础指令 + 审批双档语义（approval
+        // 档位告知模型停靠行为预期——pause 无时限等人工 / wait 控时自然恢复）
+        // + 子代理委托纪律（host Some 时——与 attended 链同一 volatile 条件段，
+        // 不碰 stable 前缀缓存）
+        let mut instruction = String::from("你是助手");
+        if let Some(hint) = approval_hint {
+            instruction.push_str("\n\n");
+            instruction.push_str(hint);
+        }
+        if subagent.is_some() {
+            instruction.push_str("\n\n");
+            instruction.push_str(agent::prompts::SUBAGENT_HINTS);
+        }
         let mut builder = adk_agent::LlmAgentBuilder::new("root")
             .model(model.clone() as Arc<dyn adk_core::Llm>)
-            .instruction("你是助手")
+            .instruction(instruction)
             .toolset(tools.clone())
             .max_iterations(8)
             .tool_timeout(std::time::Duration::from_secs(60));
@@ -1585,8 +1599,21 @@ pub(crate) async fn assemble_goal_for_serve(
     // kill switch（装配 None）传 None 零注入
     let subagent_host: Option<Arc<dyn adk_core::SubagentHost>> =
         subagent_assembly.map(|sa| Arc::clone(&sa.host) as Arc<dyn adk_core::SubagentHost>);
-    let factory = match production_goal_runner_factory(ds, &sessions, &runs, &ledger, subagent_host)
-        .await
+    // 审批双档语义段（提示词 permissions 轻量版）：approval_mode → 档位告知段
+    //（pause 默认档 / wait 可配档——goal P1 定稿语义，不发明新档位）
+    let approval_hint = cfg.goal.as_ref().map(|g| match g.approval_mode {
+        config::GoalApprovalMode::Pause => agent::prompts::APPROVAL_PAUSE_HINT,
+        config::GoalApprovalMode::Wait => agent::prompts::APPROVAL_WAIT_HINT,
+    });
+    let factory = match production_goal_runner_factory(
+        ds,
+        &sessions,
+        &runs,
+        &ledger,
+        subagent_host,
+        approval_hint,
+    )
+    .await
     {
         Ok(factory) => factory,
         Err(error) => {
