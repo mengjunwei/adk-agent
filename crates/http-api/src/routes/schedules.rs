@@ -175,6 +175,15 @@ fn parse_body(body: &ScheduleBody) -> Result<adk_core::Schedule, String> {
     .with_session_id(body.target_session_id.clone());
     let mut schedule = adk_core::Schedule::new(id, spec, run, missed);
     schedule.paused = paused;
+    // 初始 next_fire_at（流程测试 #6 真根因）：驱动 due 查询按 next_fire_at 过滤，
+    // 创建链不落初始值（恒 NULL）则行永不进 due 集——schedules 建得进、永不触发。
+    // 初始期定式 = `spec.next_after(now)`（框架文档钦定：新 schedule 首个 fire 期；
+    // At 即时刻本身/未来时刻，cron/every 为 now 后首期）。None = 无后续发生（即刻
+    // 终态，等价手动暂停——不因算期失败拒绝创建）
+    schedule.next_fire_at = schedule
+        .spec
+        .next_after(chrono::Utc::now())
+        .unwrap_or(None);
     Ok(schedule)
 }
 
