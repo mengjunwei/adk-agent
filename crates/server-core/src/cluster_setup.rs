@@ -183,6 +183,7 @@ pub async fn serve_cluster(
         node_uuid: self_node_uuid,
     });
     let ds = crate::build_domain_services(
+        &cfg,
         Arc::clone(&db),
         Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
         Arc::new(kv.pubsub()),
@@ -412,6 +413,19 @@ async fn probe_kv(cache: &dyn kv_core::Cache<String, Vec<u8>>) -> bool {
 ///   不再被 takeover 遗留 guard（30s TTL）顶成 4002；
 /// - 进程重启遗留 guard（run 崩溃未释放）仍由 600s TTL 过期自愈（不判 owner——
 ///   同 owner 重入不计数是 LeaseStore 互斥语义，本装饰器不改）。
+///
+/// 【D9 双租约划界（goal P2 Task 6 锚点）】本装饰器只服务 **attended run** 的
+/// 会话租约域（经 `build_domain_services` 进 `AgentDeps.leases`，agent::service
+/// 执行期 acquire、收尾显式 release）。goal 无人值守轮**不走 AgentService、不
+/// acquire 会话租约**：其执行权由 `adk_runs` 行内 lease 管（claim 单赢家 +
+/// epoch fencing，跨节点任意 goal worker 可认领任意会话的无人值守轮，与会话
+/// assignment 无关）。因此：
+/// - 会话租约（leases/session_assignments）只回答"attended 会话在哪个节点"，
+///   goals 表不带任何租约列；
+/// - 同会话 attended run（持会话租约）与无人值守轮**可并存**——不同租约域互不
+///   阻塞；`concurrency_key` 串行只约束 run 层不并发双跑，不阻止跨域并存。
+///
+/// 回归锁：cluster_setup_test::goal_unattended_run_does_not_acquire_session_lease。
 struct NodeScopedSessionLease {
     store: Arc<lease::LeaseStore>,
     node_uuid: Uuid,

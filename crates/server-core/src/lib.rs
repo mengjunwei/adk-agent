@@ -597,6 +597,22 @@ pub struct GoalAssemblyInput<'a> {
 /// GoalWorker spawn。**硬要求③（Task 8 备查防漂移）**：worker 与 lifecycle 从
 /// 同一 `GoalWorkerConfig` 实例 clone 分发——两侧 cfg 永不分叉。
 ///
+/// 【cluster 节点归属语义（goal P2 Task 6；D9 双租约划界）】两分支（serve_solo /
+/// serve_cluster）经 [`assemble_goal_for_serve`] 同构调用本函数，goal 装配面与
+/// profile 无关——差异只在 run store 后端（solo 独立 SQLite 文件 / cluster 共享
+/// 库 PG，见 [`connect_run_store_for_profile`]）。集群形态下 goal worker 的节点
+/// 归属：
+/// - goal 无人值守轮不走 AgentService、不 acquire 会话租约（`AgentDeps.leases` /
+///   `NodeScopedSessionLease` 只服务 attended run，划界注释见 cluster_setup.rs）；
+///   执行权由 `adk_runs` 行内 lease 管跨节点 claim（单赢家 + epoch fencing）。
+/// - 任意节点的 goal worker 都可认领任意会话的无人值守轮，与会话 assignment
+///   无关；同会话 attended run（持会话租约）与无人值守轮可并存——不同租约域
+///   互不阻塞（`concurrency_key` 串行只约束 run 层不并发双跑）。
+/// - goals 表不带任何租约列；goal worker 与会话租约域零交集。
+///
+/// 回归锁：cluster_setup_test::goal_unattended_run_does_not_acquire_session_lease
+/// （cluster feature 面）。
+///
 /// # Errors
 ///
 /// GoalSection 非法（from_section 硬校验）或 worker 构造失败透传。

@@ -8,6 +8,19 @@
 //! 进展判定：worker pump 对文本/工具调用/响应的判定结果经
 //! [`RoundUsage::record_progress`] 暂存，供非终态回调（如审批停靠前）
 //! 与终态收尾消费同一份判定。
+//!
+//! 【SpendLedger V1 结论（goal P2 Task 6 归档；§12.2 三层分工收口）】
+//! adk `SpendLedger`（adk-core spend.rs：reserve/commit/release/spent，
+//! micro-USD）**不落骨架，继续登记延后**——挂二期计费面板批次（与生产
+//! ActionLedger 持久实现同评估窗）。记账三层分工维持现状：RunBudget 单轮
+//! 硬顶 / goals.tokens_used 跨轮累计（本模块承载）/ SpendLedger 管钱（缺位）。
+//! 延后理由三点：
+//! ① 数据源缺位——micro-USD 记账需 per-model 定价表，V1 无配置面承载；
+//! ② 无消费者——计费面板未排期，goals.tokens_used 已承载跨轮累计语义，
+//!    无人值守链路的用量可观测面已闭环；
+//! ③ 与 RunBudget 语义重叠——reserve/commit 的 hold 窗口需消费面定义
+//!    SpendKey 归属（租户/会话/轮的计费键粒度裁决），属设计工作量而非
+//!    装配工作量，强行接线只会产出无人消费的空转骨架。
 
 /// 单轮记账簿（per-run 一份；`on_started` 轮开始时重置）。
 #[derive(Debug, Clone, Default)]
