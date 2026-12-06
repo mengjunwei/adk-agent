@@ -53,6 +53,7 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
     }
 }
 
+pub mod board_dispatch;
 #[cfg(feature = "cluster")]
 pub mod cluster_setup;
 

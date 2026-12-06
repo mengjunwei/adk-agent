@@ -1,0 +1,157 @@
+//! board 实时通知三态分派器（board P4 B4-b §9.1，计划校准版 2026-12-06）。
+//!
+//! 投递方 post/append 落板 + enqueue_pending（board store 恒做）后，分派器按
+//! 接收方 durable run 状态分派（判定源 = `adk_runs` list by concurrency_key）：
+//! - **Running**：bus publish `BoardMessageArrived` 通知——接收 run 活跃，收尾/
+//!   适当点 drain（enqueue 已落板，pump 不被打断）；不 wake。
+//! - **Waiting（停靠轮）**：`ParkedRunWaker::wake_session_parked` 唤醒——审批
+//!   decide 钩子同款原语（approval 域与 board 域共用，GoalLifecycle 委托实现）；
+//!   pause 档 not_before=NULL 只能被 wake 唤醒，wait 档提前于自然到期。
+//! - **空闲**：按 `auto_consume` 档分派——NotifyOnly 只推通知；Auto 应 enqueue
+//!   board-consume 消费 run（身份绑定目标会话），**当前降级 NotifyOnly 行为**
+//!   （consume run 需 worker target→runner 路由就绪，第二批接线，deviations
+//!   登记）——publish 提示恒做，消费由用户发起下一 run 时 drain 兜底（§4 形态 1）。
+//!
+//! 分派是加速器不是事实源：任何失败仅 log，pending 表兜底恒在。
+use std::sync::Arc;
+
+use adk_core::{DurableRunStore, RunFilter, RunState};
+use bus::EventBus;
+use config::AutoConsumeMode;
+use goal::GoalLifecycle;
+use uuid::Uuid;
+use wire::SseEvent;
+
+/// 停靠轮唤醒原语（接口反转：分派器不绑死 goal 类型，测试可注入假实现；
+/// GoalLifecycle 委托实现见下方 impl——与审批 decide 钩子共用同一唤醒语义）。
+#[async_trait::async_trait]
+pub trait ParkedRunWaker: Send + Sync {
+    /// 按会话并发键唤醒 Waiting 停靠轮，返回成功 wake 的轮数（无停靠轮 = 0）。
+    async fn wake_session_parked(&self, session_id: &str) -> util::AppResult<usize>;
+}
+
+#[async_trait::async_trait]
+impl ParkedRunWaker for GoalLifecycle {
+    async fn wake_session_parked(&self, session_id: &str) -> util::AppResult<usize> {
+        GoalLifecycle::wake_session_parked(self, session_id).await
+    }
+}
+
+/// 一条待分派的板通知（board store 投递钩子逐目标构造）。
+#[derive(Debug, Clone)]
+pub struct BoardDispatchNotice {
+    /// 接收方会话（分派判定与 bus 频道键）。
+    pub target_session: Uuid,
+    /// 发帖方会话（SSE 事件字段）。
+    pub from_session: Uuid,
+    /// 频道名（SSE 事件字段）。
+    pub channel: String,
+    /// 预览（board store 已 clip——SSE 不透原文）。
+    pub preview: String,
+    /// 唤醒环链路深度（§9.2：自动消费链路累加；订阅投递恒 0）。
+    pub chain_depth: u8,
+}
+
+/// 分派结果（可观测性枚举——tracing/audit 消费）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchAction {
+    /// 接收 run 活跃或空闲：bus 通知已发布。
+    Notified,
+    /// 停靠轮已唤醒（wake 原语命中 ≥0 轮）。
+    Woken,
+    /// Auto 档 consume run 未接线，按 NotifyOnly 降级（第二批接线后移除）。
+    DowngradedAuto,
+}
+
+/// board 三态分派器（server-core 装配层构造——全句柄在手：bus/runs/waker）。
+pub struct BoardDispatcher {
+    runs: Arc<dyn DurableRunStore>,
+    bus: EventBus,
+    waker: Arc<dyn ParkedRunWaker>,
+    auto_consume: AutoConsumeMode,
+}
+
+impl BoardDispatcher {
+    pub fn new(
+        runs: Arc<dyn DurableRunStore>,
+        bus: EventBus,
+        waker: Arc<dyn ParkedRunWaker>,
+        auto_consume: AutoConsumeMode,
+    ) -> Self {
+        Self {
+            runs,
+            bus,
+            waker,
+            auto_consume,
+        }
+    }
+
+    /// 三态分派（§9.1）。判定源 = `adk_runs` list by 会话并发键——与 goal
+    /// enqueue_round 的 concurrency_key 同键（session:{id}）。
+    pub async fn dispatch(&self, n: BoardDispatchNotice) -> DispatchAction {
+        let filter = RunFilter::default().concurrency_key(format!("session:{}", n.target_session));
+        let active = self.runs.list(filter).await.unwrap_or_default();
+        let running = active.iter().any(|r| r.state == RunState::Running);
+        let parked = active.iter().any(|r| r.state == RunState::Waiting);
+
+        if running {
+            // run 活跃：bus only，pump 不被打断（enqueue 已落板，收尾 drain）
+            self.publish(&n).await;
+            return DispatchAction::Notified;
+        }
+        if parked {
+            // 停靠轮：wake 原语（Queued 本就可认领，wake 对其 no-op——同函数
+            // 语义覆盖计划原 Queued/Waiting 两态行）
+            match self
+                .waker
+                .wake_session_parked(&n.target_session.to_string())
+                .await
+            {
+                Ok(k) => {
+                    tracing::info!(
+                        target = %n.target_session,
+                        woken = k,
+                        depth = n.chain_depth,
+                        "board 通知唤醒停靠轮"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, target = %n.target_session, "停靠轮唤醒失败（落板兜底）");
+                }
+            }
+            return DispatchAction::Woken;
+        }
+
+        // 空闲：按 auto_consume 档分派
+        match self.auto_consume {
+            AutoConsumeMode::Auto => {
+                // consume run 需 worker target→runner 路由就绪（第二批接线）——
+                // 当前降级 NotifyOnly：publish 提示，消费等 drain 兜底
+                tracing::info!(
+                    target = %n.target_session,
+                    depth = n.chain_depth,
+                    "空闲会话 board 通知（consume run 未接线，按 NotifyOnly 降级）"
+                );
+                self.publish(&n).await;
+                DispatchAction::DowngradedAuto
+            }
+            AutoConsumeMode::NotifyOnly => {
+                self.publish(&n).await;
+                DispatchAction::Notified
+            }
+        }
+    }
+
+    /// 发布 BoardMessageArrived 到接收方会话频道（§9.4 SSE 变体；preview 已在
+    /// board store clip——SSE 不透板消息原文）。
+    async fn publish(&self, n: &BoardDispatchNotice) {
+        let event = SseEvent::BoardMessageArrived {
+            from_session: n.from_session.to_string(),
+            channel: n.channel.clone(),
+            preview: n.preview.clone(),
+        };
+        if let Err(e) = self.bus.publish_session_event(n.target_session, event).await {
+            tracing::warn!(error = %e, target = %n.target_session, "BoardMessageArrived 发布失败（落板兜底）");
+        }
+    }
+}

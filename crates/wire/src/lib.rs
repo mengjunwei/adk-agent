@@ -8,7 +8,8 @@ pub mod sse;
 /// 新能力名 + 前端"未知 type 一律忽略"消费约定兜底（SseEvent 未标 non_exhaustive，
 /// 加变体对前端穷举 match 是破坏性变更——workspace 内同步可控）。
 /// v2：SseEvent 新增 `goal_updated`（goal 无人值守状态推送）。
-pub const PROTOCOL_VERSION: u32 = 2;
+/// v3：SseEvent 新增 `board_message_arrived`（board 实时通知协商，B4-b §9.4）。
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// health capabilities 能力名常量：goal 无人值守（装配在 server-core Task 9 接线，
 /// `GoalSection.enabled` 时上报；disabled 时全链零装配、capabilities 不带 goal）。
