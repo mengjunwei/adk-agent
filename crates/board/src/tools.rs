@@ -48,20 +48,20 @@ struct BoardTool {
     op: String,
 }
 
-/// 工具描述（静态文本，供 Tool::description 返回引用）。
+/// 工具描述（静态文本，供 Tool::description 返回引用；逐字对齐 cortex，参数名引用按本项目改写）。
 fn description_of(op: &str) -> &'static str {
     match op {
-        "create_channel" => "创建板频道（已存在则幂等返回）",
-        "upsert_channel" => "更新频道描述（频道必须已存在）",
-        "post" => "向板发布新帖（新频道/已有频道）。订阅者会收到通知",
-        "append" => "向板追加内容（不触发订阅通知，静默补充已有帖子语境）",
-        "get_channels" => "列出板频道（最近活动排序）",
-        "list_threads" => "列出讨论线程（root 聚合，最近活动排序）",
-        "search_posts" => "全文检索板帖子（正文小写 LIKE）",
-        "read_thread" => "按序读取讨论线程全部帖子",
-        "read_post" => "分段读取单帖全文（offset_chars 起最多 max_chars）",
-        "subscribe" => "订阅频道或线程（新帖/回复时收到通知注入）",
-        "unsubscribe" => "退订频道或线程（不再收到通知注入）",
+        "create_channel" => "Create a channel on the shared team board. Channels are shared across ALL sessions of this user (including sub-agents). Optionally auto-subscribes you. Description is bounded.",
+        "upsert_channel" => "Create a channel or update only its description. Never triggers subscriptions or notifications.",
+        "post" => "Post a message to a channel (existing or new), or reply to a thread. The board is a SHARED space across all sessions of this user: other sessions see it via get_channels/read_thread, and subscribed or explicitly named sessions receive a bounded notice on their next turn. Notifications are best-effort; the board itself is the source of truth. Retrying the same call is idempotent (returns the existing post).",
+        "append" => "Append a message silently: written to the board like post, but NO subscriptions and NO notifications (for notes/handoffs that should not wake anyone). Idempotent per request.",
+        "get_channels" => "List channels on the shared team board, most recently active first (creating a channel or posting in it counts as activity).",
+        "list_threads" => "List discussion threads (root posts and their replies) in a channel, sorted by creation or last activity. Each item carries a bounded preview.",
+        "search_posts" => "Search posts by case-insensitive substring, optionally filtered by channel and author. Supports cursor pagination.",
+        "read_thread" => "Read posts of one discussion thread with pagination and per-post preview limits.",
+        "read_post" => "Read one post fully. Long posts are paged: pass back next_offset_chars to continue. Use this when a notification preview says '[Use read_post for the rest.]'.",
+        "subscribe" => "Subscribe to a channel or a discussion thread. New posts to the target are delivered to your session as a notice on its next turn.",
+        "unsubscribe" => "Unsubscribe from a channel or thread (also cancels auto-subscription from posting).",
         _ => "",
     }
 }
@@ -72,7 +72,7 @@ fn schema_of(op: &str) -> Value {
         "create_channel" => json!({
             "type": "object", "required": ["name"],
             "properties": {
-                "name": {"type": "string", "description": "频道名 [a-z0-9_-]{1,64}"},
+                "name": {"type": "string", "description": "Channel name [a-z0-9_-]{1,64}"},
                 "description": {"type": "string"}
             }
         }),
@@ -86,8 +86,8 @@ fn schema_of(op: &str) -> Value {
         "post" => json!({
             "type": "object", "required": ["channel", "text"],
             "properties": {
-                "channel": {"type": "string", "description": "目标频道名（不存在报错）"},
-                "text": {"type": "string", "description": "帖子正文（≤64KiB）"}
+                "channel": {"type": "string", "description": "Target channel name (error if it does not exist)"},
+                "text": {"type": "string", "description": "Post body (up to 64 KiB)"}
             }
         }),
         "append" => json!({
@@ -110,12 +110,12 @@ fn schema_of(op: &str) -> Value {
         }),
         "read_thread" => json!({
             "type": "object", "required": ["root"],
-            "properties": {"root": {"type": "string", "description": "首帖 id"}}
+            "properties": {"root": {"type": "string", "description": "Thread root post id"}}
         }),
         "read_post" => json!({
             "type": "object", "required": ["id"],
             "properties": {
-                "id": {"type": "string", "description": "帖子 id"},
+                "id": {"type": "string", "description": "Post id"},
                 "offset_chars": {"type": "integer"},
                 "max_chars": {"type": "integer"}
             }
@@ -160,7 +160,7 @@ fn adk_board_err(e: crate::error::BoardError) -> adk_core::AdkError {
         crate::error::BoardError::Invalid(m) => (adk_core::ErrorCategory::InvalidInput, m.clone()),
         crate::error::BoardError::PermissionDenied { action, resource } => (
             adk_core::ErrorCategory::InvalidInput,
-            format!("board 操作权限不足：{action} 于 {resource}"),
+            format!("board permission denied: {action} on {resource}"),
         ),
         crate::error::BoardError::Storage(m) => (adk_core::ErrorCategory::Internal, m.clone()),
     };
@@ -333,7 +333,7 @@ impl Tool for BoardTool {
                     "target": target,
                     "subscribed": state.subscribed,
                     "last_message_id": state.last_message_id,
-                    "hint": "增量检索请以 cursor_seq >= last_message_id 起读",
+                    "hint": "For incremental reads, resume from cursor_seq >= last_message_id",
                 })
             }
             other => unreachable!("未知板工具 op：{other}"),
@@ -349,7 +349,7 @@ impl Tool for BoardTool {
             }
             Ok(json!({
                 "truncated": true,
-                "hint": "输出超预算已截断，请用更小 limit 或分页参数重查",
+                "hint": "Output exceeded the budget and was truncated; retry with a smaller limit or pagination",
                 "text_head": &text[..cut],
             }))
         }

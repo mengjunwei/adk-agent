@@ -48,5 +48,5 @@ fn truncate(s: &str, max_chars: usize) -> String {
         return s.to_string();
     }
     let head: String = s.chars().take(max_chars).collect();
-    format!("{head}\n…[已截断]")
+    format!("{head}\n...[truncated]")
 }

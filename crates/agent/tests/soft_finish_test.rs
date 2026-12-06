@@ -238,7 +238,7 @@ async fn wrapper_identity_matches_inner() {
     let ctx = agent::AgentBuildContext {
         app_name: tenant.to_string(),
         agent_name: "root".into(),
-        instruction: "你是助手".into(),
+        instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),
         model: llm.clone(),
         tools: Arc::new(tools::ToolRegistry::new()),
         max_iterations: 8,

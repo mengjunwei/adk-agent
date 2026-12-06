@@ -118,7 +118,7 @@ impl BoardStore {
                     .filter(db_entities::board::boards::Column::UserId.eq(identity.user_id))
                     .one(self.conn())
                     .await?
-                    .ok_or_else(|| BoardError::Storage("板存在性读回失败".into()))?;
+                    .ok_or_else(|| BoardError::Storage("board existence read-back failed".into()))?;
                 Ok(found.board_id)
             }
             Ok(TryInsertResult::Inserted(_)) => Ok(board_id),
@@ -136,7 +136,7 @@ impl BoardStore {
     ) -> BoardResult<(Uuid, bool)> {
         if !is_valid_channel_name(name) {
             return Err(BoardError::Invalid(format!(
-                "频道名非法（须 [a-z0-9_-]{{1,64}}）：{name}"
+                "Invalid channel name (must match [a-z0-9_-]{{1,64}}): {name}"
             )));
         }
         let board_id = self.ensure_user_board(identity).await?;
@@ -192,7 +192,7 @@ impl BoardStore {
             .exec(self.conn())
             .await?;
         if res.rows_affected == 0 {
-            return Err(BoardError::Invalid(format!("频道不存在：{name}")));
+            return Err(BoardError::Invalid(format!("Channel does not exist: {name}")));
         }
         Ok(())
     }
@@ -211,15 +211,15 @@ impl BoardStore {
     async fn insert_post(&self, input: PostIn, is_append: bool) -> BoardResult<PostMeta> {
         if input.payload.len() > MAX_PAYLOAD_BYTES {
             return Err(BoardError::Invalid(format!(
-                "帖子负载超限：{} > {MAX_PAYLOAD_BYTES} 字节",
+                "Post payload exceeds limit: {} > {MAX_PAYLOAD_BYTES} bytes",
                 input.payload.len()
             )));
         }
         if input.request_id.is_empty() || input.request_id.len() > 512 {
-            return Err(BoardError::Invalid("request_id 须 1..=512 字符".into()));
+            return Err(BoardError::Invalid("request_id must be 1..=512 characters".into()));
         }
         if input.payload.trim().is_empty() {
-            return Err(BoardError::Invalid("帖子内容不能为空".into()));
+            return Err(BoardError::Invalid("Post body must not be empty".into()));
         }
         let board_id = self.ensure_user_board(&input.identity).await?;
         let author = input.identity.agent_id();
@@ -235,14 +235,14 @@ impl BoardStore {
                 .await?
                 .is_some();
                 if !exists {
-                    return Err(BoardError::Invalid(format!("频道不存在：{name}")));
+                    return Err(BoardError::Invalid(format!("Channel does not exist: {name}")));
                 }
                 (name.clone(), None, false)
             }
             PostDestination::NewChannel { name, description } => {
                 if !is_valid_channel_name(name) {
                     return Err(BoardError::Invalid(format!(
-                        "频道名非法（须 [a-z0-9_-]{{1,64}}）：{name}"
+                        "Invalid channel name (must match [a-z0-9_-]{{1,64}}): {name}"
                     )));
                 }
                 self.create_channel(&input.identity, name, description.as_deref(), false)
@@ -256,11 +256,13 @@ impl BoardStore {
                     .one(self.conn())
                     .await?
                     .ok_or_else(|| {
-                        BoardError::Invalid(format!("目标线程不存在：{root_post_id}"))
+                        BoardError::Invalid(format!(
+                            "Target thread does not exist: {root_post_id}"
+                        ))
                     })?;
                 if root_post.id != root_post.root {
                     return Err(BoardError::Invalid(format!(
-                        "目标 {root_post_id} 不是首帖（root={}），回复须以首帖为锚",
+                        "Target {root_post_id} is not a thread root (root={}); replies must anchor to the first post",
                         root_post.root
                     )));
                 }
@@ -319,7 +321,7 @@ impl BoardStore {
                     .filter(db_entities::board::board_posts::Column::RequestJson.eq(&fingerprint.2))
                     .one(self.conn())
                     .await?
-                    .ok_or_else(|| BoardError::Storage("发帖后读回失败".into()))?;
+                    .ok_or_else(|| BoardError::Storage("post-insert read-back failed".into()))?;
                 (row, false)
             }
             Ok(TryInsertResult::Conflicted) => {
@@ -330,7 +332,7 @@ impl BoardStore {
                     .filter(db_entities::board::board_posts::Column::RequestJson.eq(&fingerprint.2))
                     .one(self.conn())
                     .await?
-                    .ok_or_else(|| BoardError::Storage("指纹命中读回失败".into()))?;
+                    .ok_or_else(|| BoardError::Storage("fingerprint-hit read-back failed".into()))?;
                 (row, true)
             }
             Err(e) => return Err(e.into()),
@@ -814,10 +816,10 @@ impl BoardStore {
             .filter(db_entities::board::board_posts::Column::Id.eq(root))
             .one(self.conn())
             .await?
-            .ok_or_else(|| BoardError::Invalid(format!("线程不存在：{root}")))?;
+            .ok_or_else(|| BoardError::Invalid(format!("Thread does not exist: {root}")))?;
         if first.id != first.root {
             return Err(BoardError::Invalid(format!(
-                "{root} 不是首帖（root={}）",
+                "{root} is not a thread root (root={})",
                 first.root
             )));
         }
@@ -855,7 +857,7 @@ impl BoardStore {
             .filter(db_entities::board::board_posts::Column::Id.eq(post_id))
             .one(self.conn())
             .await?
-            .ok_or_else(|| BoardError::Invalid(format!("帖子不存在：{post_id}")))?;
+            .ok_or_else(|| BoardError::Invalid(format!("Post does not exist: {post_id}")))?;
         let chars: Vec<char> = post.payload.chars().collect();
         let start = offset_chars.min(chars.len());
         let end = (start + max_chars as usize).min(chars.len());
@@ -876,15 +878,9 @@ impl BoardStore {
             .unwrap_or(0);
         let unread = self.pending_count(session_id).await;
         if channels == 0 {
-            return Some(
-                "消息板已就绪（尚无频道）。可用 post 工具在频道发布消息供其他会话订阅，\
-                 或用 create_channel 建频道。"
-                    .to_string(),
-            );
+            return Some("The message board is ready (no channels yet). Use the post tool to publish messages in a channel for other sessions to subscribe to, or create one with create_channel.".to_string());
         }
-        Some(format!(
-            "消息板：{channels} 个频道，{unread} 条未读通知。可用 get_channels/list_threads 查看。"
-        ))
+        Some(format!("Message board: {channels} channels, {unread} unread notices. Use get_channels/list_threads to browse."))
     }
 
     /// 用户板 id（ensure 幂等；digest/检索组的收束点）。
@@ -894,7 +890,7 @@ impl BoardStore {
             .one(self.conn())
             .await?
             .map(|b| b.board_id)
-            .ok_or_else(|| BoardError::Invalid("用户板尚未创建（首次 post 时自动建）".into()))
+            .ok_or_else(|| BoardError::Invalid("User board not created yet (auto-created on first post)".into()))
     }
 
     /// 目标的当前最大 seq（订阅增量读起点；空目标返回 0）。
@@ -931,12 +927,14 @@ impl BoardStore {
                 .await?
                 .is_some();
                 if !exists {
-                    return Err(BoardError::Invalid(format!("订阅目标频道不存在：{target}")));
+                    return Err(BoardError::Invalid(format!(
+                        "Subscribe target channel does not exist: {target}"
+                    )));
                 }
             }
             1 => {
                 let id = Uuid::parse_str(target)
-                    .map_err(|_| BoardError::Invalid(format!("线程 root id 非法：{target}")))?;
+                    .map_err(|_| BoardError::Invalid(format!("Invalid thread root id: {target}")))?;
                 let post = db_entities::board::board_posts::Entity::find()
                     .filter(db_entities::board::board_posts::Column::BoardId.eq(board_id))
                     .filter(db_entities::board::board_posts::Column::Id.eq(id))
@@ -945,13 +943,13 @@ impl BoardStore {
                 let is_root = post.is_some_and(|p| p.id == p.root);
                 if !is_root {
                     return Err(BoardError::Invalid(format!(
-                        "订阅目标线程不存在或非首帖：{target}"
+                        "Subscribe target thread does not exist or is not a thread root: {target}"
                     )));
                 }
             }
             other => {
                 return Err(BoardError::Invalid(format!(
-                    "target_kind 非法：{other}（0=channel 1=thread）"
+                    "Invalid target_kind: {other} (0=channel 1=thread)"
                 )));
             }
         }

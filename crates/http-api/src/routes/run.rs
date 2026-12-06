@@ -360,7 +360,7 @@ pub async fn approve(
         tools::ApprovalDecision::Approve
     } else {
         tools::ApprovalDecision::Deny {
-            reason: body.note.clone().unwrap_or_else(|| "用户拒绝".into()),
+            reason: body.note.clone().unwrap_or_else(|| "User declined".into()),
         }
     };
     // 双寻址回填：① call_id 优先（事件与桥登记同键，命中即回执成功）；② 查无回落

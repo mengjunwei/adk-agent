@@ -591,7 +591,7 @@ async fn board_digest() {
     must(store.ensure_user_board(&id).await, "建板");
     let guide = store.board_digest(id.user_id, &session).await;
     let guide = guide.unwrap_or_else(|| panic!("0 频道应返回引导行"));
-    assert!(guide.contains("尚无频道"), "引导行应提示尚无频道：{guide}");
+    assert!(guide.contains("no channels yet"), "引导行应提示尚无频道：{guide}");
 
     // 建频道后：频道数 + 未读数
     must(
@@ -602,8 +602,8 @@ async fn board_digest() {
         .board_digest(id.user_id, &session)
         .await
         .unwrap_or_else(|| panic!("有频道应返回摘要"));
-    assert!(digest.contains("1 个频道"), "摘要应含频道数：{digest}");
-    assert!(digest.contains("0 条未读"), "摘要应含未读数：{digest}");
+    assert!(digest.contains("1 channel"), "摘要应含频道数：{digest}");
+    assert!(digest.contains("0 unread"), "摘要应含未读数：{digest}");
 
     // 未读 pending 计入摘要
     must(
@@ -616,7 +616,7 @@ async fn board_digest() {
         .board_digest(id.user_id, &session)
         .await
         .unwrap_or_else(|| panic!("有频道应返回摘要"));
-    assert!(digest2.contains("1 条未读"), "未读应计数：{digest2}");
+    assert!(digest2.contains("1 unread"), "未读应计数：{digest2}");
 
     // 无板用户 → None（失败姿态，不注入）
     let stranger = identity();

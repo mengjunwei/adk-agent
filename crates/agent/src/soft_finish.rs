@@ -15,10 +15,11 @@ use async_stream::stream;
 use futures::StreamExt;
 
 /// 收尾指令（finisher 无工具，模型只能以文本交代进展与结论）。
+/// 语言跟随用户：由模型按会话语言自行处理，指令本身统一英文。
 pub const SOFT_FINISH_INSTRUCTION: &str = "\
-你之前的处理因达到迭代上限或模型空响应而中断。请基于会话中已有的信息，\
-用一段简洁的纯文本向用户交代当前进展、已完成的步骤与后续建议；\
-不要尝试调用任何工具。";
+Your previous turn was interrupted by the iteration limit or an empty model response. \
+Based on the information already in this session, reply to the user with one concise plain-text message covering: current progress, completed steps, and recommended next steps. \
+Do not attempt to call any tools.";
 
 /// 两类软终局错误判定：空轮按 code 精确匹配；超限的 code 无区分度
 ///（agent.legacy，error.rs:429-431），按 message 两端形态识别。

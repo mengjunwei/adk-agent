@@ -36,7 +36,7 @@ pub fn shell_tool(
     Arc::new(
         FunctionTool::new(
             "shell",
-            "在沙箱内执行 shell 命令（需审批）",
+            "Execute a shell command inside the sandbox (requires approval).",
             move |_ctx: Arc<dyn ToolContext>, args: Value| {
                 let executor = executor.clone();
                 let governor = governor.clone();

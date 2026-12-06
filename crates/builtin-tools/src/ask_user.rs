@@ -36,7 +36,7 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "向用户提问并等待确认（触发审批回路）"
+        "Ask the user a question and wait for their confirmation (triggers the approval flow)."
     }
 
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
@@ -75,18 +75,18 @@ impl Tool for AskUserTool {
                 {
                     Some(tools::ApprovalDecision::Approve) => Ok(json!({
                         "status": "ok",
-                        "answer": "用户已确认",
+                        "answer": "The user has confirmed",
                         "question": question,
                     })),
                     Some(tools::ApprovalDecision::Deny { reason }) => Err(adk_core::AdkError::new(
                         adk_core::ErrorComponent::Tool,
                         adk_core::ErrorCategory::Unavailable,
                         "tool.ask_user.denied",
-                        format!("用户拒绝回答：{reason}"),
+                        format!("The user declined to answer: {reason}"),
                     )),
                     // 已挂起：框架持有调用等待决定，工具以 pending 响应收尾
                     None => Ok(adk_core::confirmation_pending_response(
-                        "Tool 'ask_user' 等待用户回复",
+                        "Tool 'ask_user' is waiting for the user's reply",
                     )),
                 }
             }

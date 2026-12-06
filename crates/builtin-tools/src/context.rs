@@ -21,12 +21,12 @@ const NEAR_LIMIT_DEN: u64 = 10;
 
 /// 近闸收尾指引文案（context_test 锁定存在性）。
 pub const NEAR_LIMIT_HINT: &str =
-    "上下文预算接近上限，请收敛并收尾当前任务，避免再产生大段输出或新增工具调用。";
+    "Context budget is nearly exhausted. Wrap up the current task now; avoid large outputs and new tool calls.";
 
 pub fn context_usage_tool(window_of: WindowProvider, chars_per_token: u32) -> Arc<dyn Tool> {
     Arc::new(FunctionTool::new(
         "get_context_remaining",
-        "查询当前会话剩余上下文预算（tokens）。近闸（near_limit=true）时应收敛收尾本轮任务",
+        "Check the remaining context budget (tokens) for this session. When near_limit=true, wrap up the current task.",
         move |ctx: Arc<dyn ToolContext>, _args: Value| {
             let window_of = Arc::clone(&window_of);
             async move {

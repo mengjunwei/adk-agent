@@ -341,7 +341,7 @@ async fn build_agent_wires_history_processor() {
     let ctx = agent::AgentBuildContext {
         app_name: "t".into(),
         agent_name: "root".into(),
-        instruction: "你是助手".into(),
+        instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),
         model: llm.clone(),
         tools: Arc::new(tools::ToolRegistry::new()),
         max_iterations: 8,

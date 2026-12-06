@@ -55,7 +55,7 @@ pub async fn execute_all(
                     adk_core::ErrorComponent::Tool,
                     adk_core::ErrorCategory::Internal,
                     "tool.execution.missing",
-                    "工具调用结果缺失",
+                    "Tool execution result is missing",
                 ))
             })
         })

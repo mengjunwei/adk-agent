@@ -23,7 +23,7 @@ pub fn screenshot_tool(capturer: Arc<dyn ScreenCapturer>) -> Arc<dyn Tool> {
     Arc::new(
         FunctionTool::new(
             "screenshot",
-            "截取当前屏幕（返回 base64 PNG）",
+            "Capture the current screen (returns a base64 PNG).",
             move |_ctx: Arc<dyn ToolContext>, _args: Value| {
                 let capturer = capturer.clone();
                 async move {
