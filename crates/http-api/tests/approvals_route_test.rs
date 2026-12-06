@@ -12,6 +12,7 @@ use adk_core::{ApprovalScope, ApprovalStore as AdkStore, ToolConfirmationRequest
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sha2::Digest;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -630,4 +631,180 @@ async fn list_session_approvals_scoped_by_access() {
         StatusCode::NOT_FOUND,
         "跨租户访问按不可见拒绝（404 防探测既有口径）"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 7（登记项 2）：approve remember=true 落 standing 常驻规则
+// ---------------------------------------------------------------------------
+
+/// shell 等待项样本（preview 带 command 字段——remember 规则的命令事实源形态）。
+fn shell_pending_req(tenant: Uuid, owner: Uuid, session: Uuid, call_id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: Uuid::now_v7(),
+        tenant_id: tenant,
+        owner_user_id: owner,
+        session_id: session,
+        run_id: "route-remember".into(),
+        function_call_id: call_id.into(),
+        tool: "shell".into(),
+        preview: r#"{"command":"cargo test --workspace"}"#.into(),
+        created_at: chrono::Utc::now(),
+    }
+}
+
+#[tokio::test]
+async fn approve_remember_persists_standing_rule() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    // 登记 shell 等待项（call_id 寻址键；owner=夹具 tester——规则的 user 归属事实源）
+    let req = shell_pending_req(tenant, user, session, "call-remember-1");
+    ApprovalStore::record_pending(gate.as_ref(), req)
+        .await
+        .unwrap_or_else(|e| panic!("登记 pending 失败：{e}"));
+
+    // POST approve（approved=true + remember=true）
+    let resp = post_approve(
+        &state,
+        user,
+        r#"{"approvalId":"call-remember-1","approved":true,"remember":true}"#.into(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "approve 回执 HTTP 200");
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "决定成功回执：{json}");
+
+    // 决定已回填（纯批准——remember 不占 note 通道）
+    let taken = ApprovalStore::take_decision(gate.as_ref(), "call-remember-1")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    match taken {
+        Some(ApprovalDecision::Approve { .. }) => {}
+        other => panic!("窄决定应为 Approve，实际 {other:?}"),
+    }
+
+    // standing 常驻规则行已落库（对照 standing approvals 既有行形态：
+    // fingerprint=NULL + prefix_digest=sha256(prefix)，scope=0 哨兵会话，user/tool 锁定）
+    let rows = db_entities::approval_rules::Entity::find()
+        .filter(db_entities::approval_rules::Column::TenantId.eq(tenant))
+        .all(state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("规则行查询失败: {e}"));
+    if rows.len() != 1 {
+        panic!("应恰好落 1 条常驻规则，实际 {} 条：{rows:?}", rows.len());
+    }
+    let row = &rows[0];
+    assert_eq!(row.user_id, user, "规则 user 归属锁定等待项属主");
+    assert_eq!(row.scope, 0, "scope=0 常驻（跨会话）");
+    assert_eq!(
+        row.session_id,
+        approval::ZERO_SESSION,
+        "哨兵会话（规范 12）"
+    );
+    assert_eq!(row.tool.as_deref(), Some("shell"), "tool 归属锁定");
+    assert_eq!(
+        row.prefix.as_deref(),
+        Some("cargo test --workspace"),
+        "prefix = 审批命令（等待项 preview 事实源）"
+    );
+    assert!(
+        row.fingerprint.is_none(),
+        "fingerprint=NULL（standing 行形态）"
+    );
+    let digest = sha2::Sha256::digest("cargo test --workspace".as_bytes()).to_vec();
+    assert_eq!(
+        row.prefix_digest.as_deref(),
+        Some(digest.as_slice()),
+        "prefix_digest=sha256(prefix)"
+    );
+    assert!(row.enabled, "默认启用");
+
+    // 语义闭环：落库后 standing_allow 对同前缀命令命中 Allow（下次免审批卡）
+    let hit = gate
+        .standing_allow(session, user, "shell", "cargo test --workspace")
+        .await
+        .unwrap_or_else(|e| panic!("standing_allow 失败: {e}"));
+    assert!(
+        matches!(hit, Some(approval::Verdict::Allow)),
+        "落库规则应被 standing 判定命中，实际 {hit:?}"
+    );
+}
+
+/// remember=false / 缺省（旧客户端）不落规则——附加物语义只随显式勾选生效。
+#[tokio::test]
+async fn approve_without_remember_persists_no_rule() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    let req = shell_pending_req(tenant, user, session, "call-remember-0");
+    ApprovalStore::record_pending(gate.as_ref(), req)
+        .await
+        .unwrap_or_else(|e| panic!("登记 pending 失败：{e}"));
+    // remember 缺省（旧客户端 body 形态）
+    let resp = post_approve(
+        &state,
+        user,
+        r#"{"approvalId":"call-remember-0","approved":true}"#.into(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "纯批准回执：{json}");
+    let rows = db_entities::approval_rules::Entity::find()
+        .filter(db_entities::approval_rules::Column::TenantId.eq(tenant))
+        .all(state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("规则行查询失败: {e}"));
+    assert!(
+        rows.is_empty(),
+        "remember 缺省不落规则，实际 {} 条",
+        rows.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 8（登记项 3）：ask-answer 停靠路径空白串拒绝回填（4101 对称兜底）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ask_answer_blank_text_receipts_4101() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    register_pending(&gate, tenant, user, session, "call-blank-ask").await;
+
+    // 空串答案：停靠路径拒绝回填（4101 幂等不落库不 wake——与 approve 空白 note
+    // 兜底对称：口径对称 / 垃圾轮次防护 / 防误触）
+    let resp = post_ask_answer(
+        &state,
+        user,
+        r#"{"approvalId":"call-blank-ask","answer":""}"#.into(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "幂等回执 HTTP 200 信封");
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 4101, "空白串拒绝回填（4101 幂等）：{json}");
+
+    // 纯空白串同口径（trim 兜底）
+    let resp = post_ask_answer(
+        &state,
+        user,
+        r#"{"approvalId":"call-blank-ask","answer":"   "}"#.into(),
+    )
+    .await;
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 4101, "纯空白串同口径拒绝：{json}");
+
+    // 决定面无残留：拒绝回填不落库（等待项仍可后续正常回填）
+    let taken = ApprovalStore::take_decision(gate.as_ref(), "call-blank-ask")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    assert!(taken.is_none(), "空白串不得落决定面，实际 {taken:?}");
+
+    // 等待项未被破坏：合法文本仍可正常回填（防误触不误伤后续真实回答）
+    let resp = post_ask_answer(
+        &state,
+        user,
+        r#"{"approvalId":"call-blank-ask","answer":"合法回答"}"#.into(),
+    )
+    .await;
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "后续合法回答照常回填：{json}");
 }

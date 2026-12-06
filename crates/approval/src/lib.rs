@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
 use util::{AppError, AppResult};
 use uuid::Uuid;
@@ -28,6 +28,10 @@ const ACTION_ALLOW: i16 = 2;
 const WAITING_TTL_SECS: i64 = 15 * 60;
 /// 等待表容量上限（全实例）：超过即拒绝新登记（Invalid）——无界等待表是内存放大面。
 const WAITING_CAP: usize = 512;
+
+/// scope=0（常驻/用户级）规则的 session 哨兵值（规范 12：NULL 免检会令唯一约束对
+/// scope=0 整体失效，用全零哨兵而非 NULL；http-api rules.rs ZERO_SESSION 同值）。
+pub const ZERO_SESSION: Uuid = uuid::uuid!("00000000-0000-0000-0000-000000000000");
 
 /// 三层管线裁决结果：Allow/Deny 由工具执行层短路，Ask 交 tools::AdkConfirmationBridge
 /// 登记 pending 并等待 REST 回填。
@@ -89,8 +93,16 @@ impl std::fmt::Debug for ApprovalGateImpl {
 }
 
 /// DbErr → AppError 统一映射（audit/transcript 域同款；db-core 未提供 From<DbErr>）。
+/// 文案英文口径（登记项 5）：record_pending 的 Err 经确认桥回填进模型上下文，模型可见。
 fn db_err(e: sea_orm::DbErr) -> AppError {
-    AppError::Database(format!("数据库错误（approval）：{e}"))
+    AppError::Database(format!("Database error (approval): {e}"))
+}
+
+/// 唯一索引冲突判定（remember 落库幂等面）：SQLite 报 "UNIQUE constraint failed"、
+/// Postgres 报 "duplicate key ... unique constraint"——双后端关键字包含即认定冲突。
+fn is_unique_violation(e: &sea_orm::DbErr) -> bool {
+    let s = e.to_string();
+    s.contains("UNIQUE") || s.contains("unique constraint") || s.contains("duplicate key")
 }
 
 /// 锁中毒 → 宽接口错误（Agent 组件 Internal，tools::approval store_err 同款形态）。
@@ -99,12 +111,13 @@ fn adk_lock_err() -> adk_core::AdkError {
         adk_core::ErrorComponent::Agent,
         adk_core::ErrorCategory::Internal,
         "approval.store.failed",
-        "等待表锁中毒".to_string(),
+        "Approval waiting-table lock poisoned".to_string(),
     )
 }
 
 fn lock_err() -> AppError {
-    AppError::Internal("等待表锁中毒".into())
+    // 模型可见文案英文口径（登记项 5，经工具错误回填进模型上下文）
+    AppError::Internal("Approval waiting-table lock poisoned".into())
 }
 
 /// shell 元字符检测：Allow 前缀规则命中后，对 pattern 之外的剩余命令段（尾巴）检查
@@ -281,6 +294,67 @@ impl ApprovalGateImpl {
         Ok(None)
     }
 
+    /// 等待项取回（approve remember 落规则的命令事实源，登记项 2）：以后端等待表
+    /// 记录为准、不信任前端回传——preview 是登记时的 args JSON（command 字段即
+    /// 审批命令）。双寻址对齐端点口径：call_id 优先（by_call 索引），UUID 形态回落
+    /// request_id 直取。decide 写 decided 不移除条目，回填成功后本方法仍可读。
+    pub async fn pending_by_address(
+        &self,
+        approval_id: &str,
+    ) -> AppResult<Option<ApprovalRequest>> {
+        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        let key = (self.inner.tenant_id, approval_id.to_string());
+        let req_id = t.by_call.get(&key).copied();
+        Ok(req_id
+            .and_then(|id| t.waiting.get(&id))
+            .or_else(|| {
+                Uuid::parse_str(approval_id)
+                    .ok()
+                    .and_then(|rid| t.waiting.get(&rid))
+            })
+            .map(|s| s.req.clone()))
+    }
+
+    /// remember 落库（approve 端点"记住该规则"，登记项 2 写侧）：以审批命令为前缀
+    /// 落 standing 常驻规则行——fingerprint=NULL + prefix_digest=sha256(prefix)，
+    /// scope=0 常驻（ZERO_SESSION 哨兵会话），tool/user 归属锁定（对照 standing
+    /// approvals 既有行形态）。词法关：含元字符/非 plain token 的命令不可安全前缀化
+    /// （前缀白名单不得连带放行规则作者未见过的命令段）→ 不落返回 false——单次
+    /// 批准已生效，"记住"仅对可安全前缀化的命令生效。唯一索引冲突（同前缀规则
+    /// 已存在）幂等返回 true。
+    pub async fn remember_standing_rule(
+        &self,
+        user_id: Uuid,
+        tool: &str,
+        cmd: &str,
+    ) -> AppResult<bool> {
+        let prefix = cmd.trim();
+        if prefix.is_empty() || plain_shell_words(prefix).is_none() {
+            return Ok(false);
+        }
+        let am = db_entities::approval_rules::ActiveModel {
+            id: Set(Uuid::now_v7()),
+            tenant_id: Set(self.inner.tenant_id),
+            user_id: Set(user_id),
+            scope: Set(0),
+            session_id: Set(ZERO_SESSION),
+            tool: Set(Some(tool.to_string())),
+            prefix: Set(Some(prefix.to_string())),
+            prefix_digest: Set(Some(Sha256::digest(prefix.as_bytes()).to_vec())),
+            fingerprint: Set(None),
+            enabled: Set(true),
+            expires_at: Set(None),
+            created_at: Set(chrono::Utc::now()),
+        };
+        match am.insert(self.inner.db.conn()).await {
+            Ok(_) => Ok(true),
+            // 幂等：UNIQUE(user_id, scope, session_id, tool, prefix_digest) 冲突 =
+            // 等价规则已存在（重复勾选/重复审批），视作已落成
+            Err(e) if is_unique_violation(&e) => Ok(true),
+            Err(e) => Err(db_err(e)),
+        }
+    }
+
     /// ask-answer 端点回填（文本不走 Decision 通道）；false=等待项已消失，幂等丢弃。
     pub async fn submit_ask_answer(&self, request_id: Uuid, answer: String) -> AppResult<bool> {
         let tx = {
@@ -307,7 +381,7 @@ impl ApprovalGateImpl {
             }
         };
         rx.await
-            .map_err(|_| AppError::Internal("ask 等待通道关闭".into()))
+            .map_err(|_| AppError::Internal("Ask answer channel closed".into()))
     }
 
     /// 第一层：shell_rules（priority 升序第一条命中即裁决）。Allow 命中附加元字符
@@ -329,7 +403,9 @@ impl ApprovalGateImpl {
             return Ok(Some(match r.action {
                 ACTION_ALLOW if has_shell_metachar(rest) => Verdict::Ask,
                 ACTION_ALLOW => Verdict::Allow,
-                ACTION_DENY => Verdict::Deny(format!("命中 shell 规则：{}", r.pattern)),
+                // 模型可见 Deny reason 英文口径（登记项 5）：reason 经工具层拒绝
+                // 文案格式化后回填进模型上下文
+                ACTION_DENY => Verdict::Deny(format!("Denied by shell rule: {}", r.pattern)),
                 ACTION_ASK => Verdict::Ask,
                 _ => Verdict::Ask,
             }));
@@ -390,8 +466,9 @@ impl ApprovalStore for ApprovalGateImpl {
         // cancel 与 run 收尾清场之外的第三道兜底），并拒绝超容量登记（防内存放大）。
         expire_stale(&mut t);
         if !t.waiting.contains_key(&req.request_id) && t.waiting.len() >= WAITING_CAP {
+            // 模型可见文案英文口径（登记项 5）：本 Err 经确认桥回填进模型上下文
             return Err(AppError::Invalid(format!(
-                "审批等待表已满（上限 {WAITING_CAP}），拒绝登记"
+                "Approval waiting table full (cap {WAITING_CAP}); registration rejected"
             )));
         }
         // 已决条目保留（C2③）：同 (tenant, call_id) 的旧条目已写 decided（用户已

@@ -355,6 +355,10 @@ pub async fn approve(
         // 归属过滤命中蕴含审批域已装配；保底分支维持幂等语义不泄露
         return receipt();
     };
+    // remember 语义（登记项 2）：approved=true 且 remember=true 时，回填成功后以
+    // 等待项 preview 的 command 落一条 standing 常驻规则（fingerprint=NULL +
+    // prefix_digest，对照 standing approvals 既有行形态）。deny 路径忽略。
+    let remember = body.approved && body.remember.unwrap_or(false);
     // wire ApprovalDecision{approval_id, approved, note} → tools::ApprovalDecision 映射
     // （goal P2 Task 2：note=Some(非空) 经 answer 文本载体落库——ask_user 语义 =
     // 答案文本，shell 等工具忽略文本等效纯批准；None/空白 = 纯批准既有占位语义
@@ -386,6 +390,7 @@ pub async fn approve(
         {
             wake_parked_after_decide(&state, session).await;
         }
+        remember_rule_after_approve(&gate, &body.approval_id, remember).await;
         return ok_json(serde_json::json!({}));
     }
     let Ok(request_id) = uuid::Uuid::parse_str(&body.approval_id) else {
@@ -398,10 +403,66 @@ pub async fn approve(
             {
                 wake_parked_after_decide(&state, session).await;
             }
+            remember_rule_after_approve(&gate, &body.approval_id, remember).await;
             ok_json(serde_json::json!({}))
         }
         Ok(false) => receipt(),
         Err(e) => error_response(e, &new_trace_id()),
+    }
+}
+
+/// remember 规则落库（登记项 2）：approve 回填成功后，以等待项 preview 的 command
+/// 落一条 standing 常驻规则（approval::remember_standing_rule——词法关内聚在域内）。
+/// 规则归属锁定等待项属主（owner：下次该属主同类命令经 standing 判定命中；principal
+/// 为 admin 代批时不得把规则记在 admin 名下）。等待项/preview/命令任一不可得（条目
+/// 已被 run 收尾清场、preview 非 JSON、缺 command 字段）静默跳过——"记住"是附加物，
+/// 单次批准已生效；落库失败仅 warn 不阻断审批回执（与 wake 钩子同款旁路形态）。
+async fn remember_rule_after_approve(
+    gate: &approval::ApprovalGateImpl,
+    approval_id: &str,
+    remember: bool,
+) {
+    if !remember {
+        return;
+    }
+    // owner 双寻址（call_id 优先 / request_id 回落）——规则 user 归属的事实源
+    let owner = match tools::ApprovalStore::ownership_by_call(gate, approval_id).await {
+        Ok(Some((_, owner, _))) => Some(owner),
+        _ => match uuid::Uuid::parse_str(approval_id) {
+            Ok(rid) => tools::ApprovalStore::ownership(gate, rid)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, owner, _)| owner),
+            Err(_) => None,
+        },
+    };
+    let Some(owner) = owner else {
+        tracing::warn!(approval_id = %approval_id, "remember 落规则跳过：等待项归属不可得（条目已清场）");
+        return;
+    };
+    let Some(req) = gate.pending_by_address(approval_id).await.ok().flatten() else {
+        tracing::warn!(approval_id = %approval_id, "remember 落规则跳过：等待项 preview 不可得");
+        return;
+    };
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(&req.preview) else {
+        tracing::warn!(approval_id = %approval_id, "remember 落规则跳过：preview 非 JSON 形态");
+        return;
+    };
+    let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+        tracing::warn!(approval_id = %approval_id, "remember 落规则跳过：preview 缺 command 字段");
+        return;
+    };
+    match gate.remember_standing_rule(owner, &req.tool, cmd).await {
+        Ok(true) => {
+            tracing::info!(approval_id = %approval_id, prefix = %cmd, "remember：standing 常驻规则已落库");
+        }
+        Ok(false) => {
+            tracing::info!(approval_id = %approval_id, "remember 跳过：命令不可安全前缀化（词法关失格）");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, approval_id = %approval_id, "remember 规则落库失败（不阻断审批回执）");
+        }
     }
 }
 
@@ -459,6 +520,13 @@ pub async fn ask_answer(
     // ② 停靠回填路径：窄决定 Approve{answer} 经 decide_by_call 双寻址写等待表
     // + wake 停靠轮。can_touch 已命中，此处查无 = 条目已被并发取走/清理 →
     // 4101 幂等回执同形（不泄露存在性）。
+    //
+    // 空白串口径（登记项 3）：停靠回填文本为空白 = 无有效回答，拒绝回填（4101
+    // 幂等不落库不 wake）——与 approve 端点空白 note 兜底（filter !trim().is_empty）
+    // 对称：口径对称 / 垃圾轮次防护 / 防误触。运行中通道（① 路径）原语义不动。
+    if body.answer.trim().is_empty() {
+        return receipt();
+    }
     let decision = tools::ApprovalDecision::Approve {
         answer: Some(body.answer.clone()),
     };

@@ -6,4 +6,11 @@ export type ApprovalDecision = {
  * approval_requested.functionCallId，桥登记 pending 同键），未命中回落
  * request_id（桥登记的 UUID 键，旧客户端兼容）。http-api 侧解析（run.rs approve）。
  */
-approvalId: string, approved: boolean, note: string | null, };
+approvalId: string, approved: boolean, note: string | null, 
+/**
+ * 审批卡"记住该规则"（登记项 2）：approved=true 且 remember=true 时，approve
+ * 端点以等待项 preview 的 command 落一条 standing 常驻规则（fingerprint=NULL +
+ * prefix_digest，对照 standing approvals 既有行形态）。缺省 None = 不落（旧
+ * 客户端兼容）；deny 路径忽略本字段。
+ */
+remember: boolean | null, };

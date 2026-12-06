@@ -120,6 +120,12 @@ pub struct ApprovalDecision {
     pub approval_id: String,
     pub approved: bool,
     pub note: Option<String>,
+    /// 审批卡"记住该规则"（登记项 2）：approved=true 且 remember=true 时，approve
+    /// 端点以等待项 preview 的 command 落一条 standing 常驻规则（fingerprint=NULL +
+    /// prefix_digest，对照 standing approvals 既有行形态）。缺省 None = 不落（旧
+    /// 客户端兼容）；deny 路径忽略本字段。
+    #[serde(default)]
+    pub remember: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
