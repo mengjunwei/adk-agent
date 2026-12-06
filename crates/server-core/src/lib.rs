@@ -881,9 +881,15 @@ pub(crate) async fn assemble_goal_for_serve(
                 ds.bus.clone(),
                 assembly.lifecycle.clone() as Arc<dyn board_dispatch::ParkedRunWaker>,
                 cfg.board.auto_consume,
-                goal::GoalWorkerConfig::from_section(cfg.goal.as_ref().filter(|g| g.enabled).expect("assembly 成功蕴含 goal.enabled"))
+                // 队列名取 goal 装配同源（assembly 成功蕴含 goal.enabled 且
+                // from_section 已在上游 fail-fast 校验——此处兜底 "tasks" 仅防
+                // 不可达路径，不 panic）
+                cfg.goal
+                    .as_ref()
+                    .filter(|g| g.enabled)
+                    .and_then(|s| goal::GoalWorkerConfig::from_section(s).ok())
                     .map(|c| c.queue)
-                    .unwrap_or_else(|_| "tasks".to_string()),
+                    .unwrap_or_else(|| "tasks".to_string()),
                 Some(db.as_ref().clone()),
             ),
         );

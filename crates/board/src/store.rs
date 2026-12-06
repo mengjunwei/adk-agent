@@ -128,7 +128,7 @@ impl BoardStore {
         *self
             .dispatch_hook
             .get_mut()
-            .expect("hook RwLock 未中毒（写仅发生在装配/测试构造期）") = Some(hook);
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
         self
     }
 
