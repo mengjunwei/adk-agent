@@ -7,6 +7,7 @@ import { ChatProvider, useChatState, useChatDispatch } from '@/state/chat';
 import { MessageList } from '@/components/MessageList';
 import { Composer } from '@/components/Composer';
 import { ApprovalCard } from '@/components/ApprovalCard';
+import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
 import { UsageBar } from '@/components/UsageBar';
 
@@ -96,6 +97,14 @@ function ChatInner(props: { sessionId: string }) {
           </Link>
         </div>
       </header>
+      {/* board 通知条（登记项 3）：BoardMessageArrived 提示信号的最小消费——
+          仅在有通知时挂载，× 关闭走 board_notice_dismiss 消账 */}
+      {state.boardNotice ? (
+        <BoardNoticeBar
+          notice={state.boardNotice}
+          onDismiss={() => dispatch({ type: 'board_notice_dismiss' })}
+        />
+      ) : null}
       <MessageList items={state.items} />
       {goalEnabled && state.goal ? (
         <GoalCard goal={state.goal} busy={resumeBusy} onResume={onResume} />

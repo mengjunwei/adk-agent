@@ -29,6 +29,17 @@ export interface ErrorItem {
 
 export type UiItem = MessageItem | ToolCallItem | ErrorItem;
 
+// board 通知信号（登记项 3）：最近一条 BoardMessageArrived 的摘要——board 定位
+// 是纯后台智能体协作调度（不做板 UI 与只读端点），前端仅消费"有板消息到达"的
+// 提示信号（新通知整体替换旧通知；preview 服务端已 1024B clip，SSE 不透原文）。
+// arrivedAt 为前端 reducer 收到时刻（wire 变体无时间字段）
+export interface BoardNotice {
+  fromSession: string;
+  channel: string;
+  preview: string;
+  arrivedAt: string;
+}
+
 export interface ChatState {
   items: UiItem[];
   running: boolean;
@@ -45,6 +56,7 @@ export interface ChatState {
   //（goal_updated 整体替换快照）。goals 表是唯一事实源，goal 事件不落
   // session_events——重进会话经 GET 回读重建，SSE 只承担增量推送
   goal: GoalSnapshot | null;
+  boardNotice: BoardNotice | null;
 }
 
 export const initialChatState: ChatState = {
@@ -54,6 +66,7 @@ export const initialChatState: ChatState = {
   usage: null,
   pendingApproval: null,
   goal: null,
+  boardNotice: null,
 };
 
 let seq = 0;
@@ -153,6 +166,18 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       // goal 状态卡实时刷新（无人值守轮状态机推送；快照整体替换——
       // tokensUsed/tokenBudget 的 bigint 归一由 GoalCard 消费侧承担）
       return { ...state, goal: event.goal };
+    case 'board_message_arrived':
+      // board 通知信号（登记项 3）：最近一条整体替换——提示条只展示最新一条；
+      // arrivedAt 为 reducer 收到时刻（wire 变体无时间字段，ISO 8601 供展示）
+      return {
+        ...state,
+        boardNotice: {
+          fromSession: event.fromSession,
+          channel: event.channel,
+          preview: event.preview,
+          arrivedAt: new Date().toISOString(),
+        },
+      };
     case 'context_compacted':
       return state; // 压缩提示由 UsageBar 显示，不产生消息项
     case 'artifact_created':
@@ -244,6 +269,8 @@ export type ChatAction =
   | { type: 'approval_done' }
   // goal 快照回读装载（useGoalSnapshot：GET 一次；null = 会话未设置目标）
   | { type: 'goal_loaded'; goal: GoalSnapshot | null }
+  // board 通知条关闭（用户点 × 主动消账——通知信号不持久化，重进会话即消失）
+  | { type: 'board_notice_dismiss' }
   | { type: 'noop' };
 
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
@@ -266,6 +293,8 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return { ...state, pendingApproval: null };
     case 'goal_loaded':
       return { ...state, goal: action.goal };
+    case 'board_notice_dismiss':
+      return { ...state, boardNotice: null };
     case 'noop':
       return state;
   }

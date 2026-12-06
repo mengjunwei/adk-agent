@@ -1,6 +1,11 @@
 // 聊天状态机 reducer 与历史回放映射的纯函数测试。
 import { describe, expect, it } from 'vitest';
-import { applySseEvent, replayToItems, type ChatState } from '@/state/chat';
+import {
+  applySseEvent,
+  chatReducer,
+  replayToItems,
+  type ChatState,
+} from '@/state/chat';
 import type { EventDto, SseEvent } from '@/api/types';
 
 const empty: ChatState = {
@@ -10,6 +15,7 @@ const empty: ChatState = {
   usage: null,
   pendingApproval: null,
   goal: null,
+  boardNotice: null,
 };
 
 describe('applySseEvent', () => {
@@ -98,6 +104,53 @@ describe('applySseEvent', () => {
     const last = s.items[s.items.length - 1];
     expect(last?.kind).toBe('run_error');
     expect(s.running).toBe(false);
+  });
+});
+
+describe('applySseEvent board 通知信号（登记项 3）', () => {
+  it('board_message_arrived 记录 boardNotice 摘要（含 reducer 侧到达时刻）', () => {
+    const s = applySseEvent(empty, {
+      type: 'board_message_arrived',
+      fromSession: 'aaaaaaaa-1234-5678',
+      channel: 'plan',
+      preview: '规划会话：已产出依赖整理草案',
+    });
+    expect(s.boardNotice).not.toBeNull();
+    expect(s.boardNotice?.fromSession).toBe('aaaaaaaa-1234-5678');
+    expect(s.boardNotice?.channel).toBe('plan');
+    expect(s.boardNotice?.preview).toBe('规划会话：已产出依赖整理草案');
+    // arrivedAt 由 reducer 生成（wire 变体无时间字段），断言 ISO 8601 形态
+    expect(s.boardNotice?.arrivedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  });
+
+  it('新板通知整体替换旧通知（提示条只保留最近一条）', () => {
+    let s = applySseEvent(empty, {
+      type: 'board_message_arrived',
+      fromSession: 'aaaaaaaa-old',
+      channel: 'plan',
+      preview: '第一条',
+    });
+    s = applySseEvent(s, {
+      type: 'board_message_arrived',
+      fromSession: 'bbbbbbbb-new',
+      channel: 'review',
+      preview: '第二条',
+    });
+    expect(s.boardNotice?.fromSession).toBe('bbbbbbbb-new');
+    expect(s.boardNotice?.channel).toBe('review');
+    expect(s.boardNotice?.preview).toBe('第二条');
+  });
+
+  it('board_notice_dismiss 清空通知（用户点 × 消账）', () => {
+    let s = applySseEvent(empty, {
+      type: 'board_message_arrived',
+      fromSession: 'aaaaaaaa-1234',
+      channel: 'plan',
+      preview: 'p',
+    });
+    expect(s.boardNotice).not.toBeNull();
+    s = chatReducer(s, { type: 'board_notice_dismiss' });
+    expect(s.boardNotice).toBeNull();
   });
 });
 
