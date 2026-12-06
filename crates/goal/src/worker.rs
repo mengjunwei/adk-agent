@@ -67,8 +67,10 @@ fn is_lease_lost(error: &AdkError) -> bool {
 /// `wait(epoch, Some(at))`——not_before 到期自然重新成为 claim 候选）。
 /// [`crate::lifecycle::GoalLifecycle::approval_until`] 与 worker 停靠分支同源消费。
 pub(crate) fn approval_expiry(wait_until_secs: Option<u64>) -> Option<DateTime<Utc>> {
-    wait_until_secs
-        .map(|secs| Utc::now() + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)))
+    // 毫秒换算钳制：i64::MAX 秒会让 chrono::Duration::seconds 溢出 panic——
+    // 上限钳到 100 年（u64 秒远超任何真实审批时限）
+    let secs = wait_until_secs?.min(100 * 365 * 24 * 3600);
+    Some(Utc::now() + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)))
 }
 
 /// sink 回调失败不中断 run 生命周期（记账/推送侧问题记 warn，由装配层感知）。
@@ -162,6 +164,15 @@ impl GoalWorkerConfig {
             return Err(AppError::Invalid(format!(
                 "goal.empty_run_blocked_threshold 必须 ≥ 1，实际 {}",
                 section.empty_run_blocked_threshold
+            )));
+        }
+        // Wait 档零时限会造成"停靠即到期→每 poll 一轮恢复+LLM 调用"的无界成本循环
+        //（waiting claim attempt 不增，max_attempts 兜底永不触顶），装配期即拒绝
+        if section.approval_mode == config::GoalApprovalMode::Wait && section.wait_expires_secs < 60
+        {
+            return Err(AppError::Invalid(format!(
+                "goal.wait_expires_secs（Wait 档）必须 ≥ 60，实际 {}",
+                section.wait_expires_secs
             )));
         }
         Ok(Self {
