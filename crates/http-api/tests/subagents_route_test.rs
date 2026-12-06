@@ -135,14 +135,16 @@ async fn state_with_subagents() -> (
     let owner = tester.id;
     let storage = storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储构造失败: {e}"));
+    // TranscriptStore 不可 Clone——sessions 内部实例与 host fork 复制实例独立构造
     let sessions = Arc::new(session_store::DbSessionService::new(
         state.db.clone(),
-        transcript::TranscriptStore::new(state.db.clone(), storage),
+        transcript::TranscriptStore::new(state.db.clone(), storage.clone()),
     ));
     let runs = sqlite_runs().await;
     let launches = Arc::new(subagent::LaunchStore::new(state.db.clone()));
     let host = Arc::new(PlatformSubagentHost::new(
         runs.clone(),
+        Arc::new(transcript::TranscriptStore::new(state.db.clone(), storage)),
         sessions,
         launches.clone(),
         SubagentSection::default(),

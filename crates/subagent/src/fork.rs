@@ -51,7 +51,7 @@ use transcript::{EventKind, NewSessionEvent, SessionEvent, TranscriptStore};
 use util::AppError;
 use uuid::Uuid;
 
-/// 复制结果统计（host 测试/e2e 断言面；Task 3 将扩 `src_ordinal` 登记游标）。
+/// 复制结果统计（host 测试/e2e 断言面）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForkCopyStats {
     /// 复制到子会话的 codec 行数。
@@ -60,6 +60,10 @@ pub struct ForkCopyStats {
     pub copied_text_bytes: usize,
     /// 尾部修剪掉的 codec 行数（未闭合 tool_call 段 / partial 行）。
     pub trimmed_tail: usize,
+    /// 复制点游标：父会话复制时刻的 max ordinal（read 升序全量末行——含业务行
+    /// 与被修剪尾部行，"as it stands" 快照上界）；host fork 臂登记
+    /// `subagent_launches.fork_src_ordinal`；父会话零事件取 0。
+    pub src_ordinal: i64,
 }
 
 /// kind 兜底跳过清单（数值与 transcript lib.rs EventKind 常量一致；跳过面 =
@@ -97,6 +101,9 @@ pub async fn copy_parent_prefix(
         .read(parent_session, 0, ALL_ROWS)
         .await
         .map_err(store_adk)?;
+    // 复制点游标：父会话 max ordinal（升序全量末行——含业务行与被修剪尾部行；
+    // 零事件取 0）
+    let src_ordinal = rows.last().map_or(0, |row| row.ordinal);
     // 步骤 2 筛：业务行跳过（meta 探测 + kind 兜底双防线）
     let candidates: Vec<&SessionEvent> = rows.iter().filter(|row| is_codec_row(row)).collect();
     // 步骤 3 修：尾部未闭合段修剪
@@ -130,6 +137,7 @@ pub async fn copy_parent_prefix(
         copied_events: events.len(),
         copied_text_bytes: text_bytes,
         trimmed_tail,
+        src_ordinal,
     })
 }
 

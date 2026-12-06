@@ -31,12 +31,19 @@
 //!
 //! ============ start 治理顺序 ============
 //!
-//! 校验（Fork 拒 / depth > max_depth 拒 / 未知 target 拒 / scope 事实源 UUID 解析，
-//! 全部 `subagent.refused`/`invalid_argument`）→ **start_key 幂等预检**（crash replay
-//! 重放在一切副作用之前短路回读——carve/子会话/登记均在预检未命中之后，同 start_key
-//! 串行重试零重复扣预算、零孤儿子会话）→ 每父会话活跃上限（`subagent.refused`）→
-//! 预算 carve（tracker Some → `BudgetTracker::carve` 透传 ResourceExhausted；
-//! None → ask or unlimited）→ 子会话 get-or-create → launch 登记（start_key
+//! 校验（depth > max_depth 拒 / 未知 target 拒 / scope 事实源 UUID 解析，全部
+//! `subagent.refused`/`invalid_argument`）→ **start_key 幂等预检**（crash replay
+//! 重放在一切副作用之前短路回读——carve/子会话/复制/登记均在预检未命中之后，
+//! 同 start_key 串行重试零重复扣预算、零孤儿子会话、零重复复制）→ 每父会话
+//! 活跃上限（`subagent.refused`）→ 预算 carve（tracker Some →
+//! `BudgetTracker::carve` 透传 ResourceExhausted；None → ask or unlimited）→
+//! 子会话 get-or-create → **fork 复制臂**（mode=Fork 时 [`copy_parent_prefix`]
+//! 父会话前缀物理复制到子会话——位置在 ensure_session 之后（append 需子会话
+//! 行存在）、launch 登记之前：复制失败（含大小超限 refused）全链中止——此刻
+//! 零登记零 enqueue，幂等键未消耗重放安全；残会话行无害（计划 deviations ④：
+//! 零可见零寻址，purge 随父）；复制点游标 `ForkCopyStats.src_ordinal` 登记
+//! `fork_src_ordinal` 列；fork 与 fresh 共走上方全部治理零豁免；父会话空/
+//! 全剪光 = fork 空会话合法，子代理只见 task）→ launch 登记（start_key
 //! UNIQUE 冲突回读既有 → 派生返回，兜底并发同 key 双发窗口——deviations 见
 //! 修复轮报告）→ 首轮 enqueue（input 内嵌 launch serde + runLimits{budget,
 //! allowedTools}；`idempotency_key = subagent-start:{start_key}`）→ sink.on_started
@@ -60,9 +67,11 @@ use adk_session::{CreateRequest, SessionService};
 use async_trait::async_trait;
 use config::SubagentSection;
 use serde_json::json;
+use transcript::TranscriptStore;
 use util::AppError;
 use uuid::Uuid;
 
+use crate::fork::copy_parent_prefix;
 use crate::store::{LaunchRow, LaunchStore, launch_to_row, row_to_launch};
 
 // ---------------------------------------------------------------------------
@@ -218,9 +227,10 @@ pub trait SubagentEventSink: Send + Sync {
 
 /// adk `SubagentHost` 五方法平台实现：launches 登记存储（身份面）+ DurableRunStore
 /// （子 run 本体，共享 goal worker 队列）+ SessionService（子会话 get-or-create）+
-/// Steered 桥 + 事件旁路 sink。
+/// TranscriptStore（fork 复制臂——父会话前缀物理复制）+ Steered 桥 + 事件旁路 sink。
 pub struct PlatformSubagentHost {
     runs: Arc<dyn DurableRunStore>,
+    transcript: Arc<TranscriptStore>,
     sessions: Arc<dyn SessionService>,
     launches: Arc<LaunchStore>,
     cfg: SubagentSection,
@@ -229,9 +239,12 @@ pub struct PlatformSubagentHost {
 }
 
 impl PlatformSubagentHost {
-    /// 全参装配（Task 5 assemble_subagent 的构造面）。
+    /// 全参装配（assemble_subagent 的构造面）。`transcript` 为 fork 复制臂专用
+    /// 实例（TranscriptStore 不可 Clone——装配处独立构造，与 sessions 内部实例
+    /// 分离）。
     pub fn new(
         runs: Arc<dyn DurableRunStore>,
+        transcript: Arc<TranscriptStore>,
         sessions: Arc<dyn SessionService>,
         launches: Arc<LaunchStore>,
         cfg: SubagentSection,
@@ -240,6 +253,7 @@ impl PlatformSubagentHost {
     ) -> Self {
         Self {
             runs,
+            transcript,
             sessions,
             launches,
             cfg,
@@ -453,21 +467,17 @@ impl PlatformSubagentHost {
 /// 空 vec 使 SubagentTools 的工具 description 走无 targets 分支，deviations ⑥）。
 #[async_trait]
 impl SubagentHost for PlatformSubagentHost {
-    /// 启动子代理：校验 → carve → 子会话 → 登记幂等 → 首轮 enqueue → on_started。
+    /// 启动子代理：校验 → 幂等预检 → carve → 子会话 → fork 复制臂 → 登记幂等
+    /// → 首轮 enqueue → on_started。
     ///
     /// # Errors
-    /// `subagent.refused`（Fork/depth/target/活跃上限/并发拒绝）、预算
+    /// `subagent.refused`（depth/target/活跃上限/并发拒绝/fork 大小超限）、预算
     /// ResourceExhausted（carve 透传）、`invalid_argument`（scope 事实源非 UUID——
     /// 平台口径 parent 三元组须为业务库 UUID 串）、store 错误。
     async fn start(&self, start: SubagentStart) -> adk_core::Result<SubagentRecord> {
         let parent = start.parent;
         let request = start.request;
-        // —— 校验段（brief 顺序；全部 subagent.refused 码面）——
-        if request.mode == SubagentMode::Fork {
-            return Err(subagent_refused(
-                "fork sessions are not supported yet; use fresh",
-            ));
-        }
+        // —— 校验段（fork 与 fresh 共走全部治理零豁免；全部 subagent.refused 码面）——
         // depth：父会话本身是子会话（subagent- 前缀）→ 嵌套请求（V1 默认 max_depth=1
         // 直接拒绝多级树；顶层父 depth=1 恒允许）
         let depth: u32 = if parent.session_id.starts_with("subagent-") {
@@ -547,7 +557,8 @@ impl SubagentHost for PlatformSubagentHost {
             None => ask,
         };
         // —— 子会话 get-or-create（subagent-{id}）——
-        let id = Uuid::now_v7().to_string();
+        let child = Uuid::now_v7();
+        let id = child.to_string();
         let session_id = format!("subagent-{id}");
         self.ensure_session(&parent, &session_id).await?;
         // —— launch 构造（non_exhaustive：serde 通道注入 depth/notify_parent/start_key）
@@ -563,11 +574,28 @@ impl SubagentHost for PlatformSubagentHost {
         );
         let launch = with_launch_fields(
             &base,
+            request.mode,
             depth,
             request.notify_parent,
             start.idempotency_key.clone(),
         )?;
-        let row = launch_to_row(&launch, tenant).map_err(store_adk)?;
+        // —— fork 复制臂（mode=Fork）：父会话前缀物理复制到子会话——位置在
+        // ensure_session 之后（append 需子会话行存在）、launch 登记之前：失败
+        // （含大小超限 refused）全链中止，此刻零登记零 enqueue——幂等键未消耗
+        // 重放安全；残会话行无害（计划 deviations ④：零可见零寻址，purge 随父）。
+        // 复制点游标经 ForkCopyStats.src_ordinal 回传登记 `fork_src_ordinal`。
+        // 父会话空/全剪光 → Ok 零统计——fork 空会话合法，子代理只见 task。
+        let mut row = launch_to_row(&launch, tenant).map_err(store_adk)?;
+        if request.mode == SubagentMode::Fork {
+            let stats = copy_parent_prefix(
+                &self.transcript,
+                parent_session,
+                child,
+                (self.cfg.fork_max_events, self.cfg.fork_max_text_bytes),
+            )
+            .await?;
+            row.fork_src_ordinal = Some(stats.src_ordinal);
+        }
         let stored_id = self.launches.insert(&row).await.map_err(store_adk)?;
         if stored_id != launch.id {
             // start_key 冲突：crash replay——返回既有登记派生记录（不重复 enqueue、
@@ -736,10 +764,12 @@ impl SubagentHost for PlatformSubagentHost {
 // 辅助
 // ---------------------------------------------------------------------------
 
-/// serde 通道注入 launch 非 builder 字段（`SubagentLaunch` non_exhaustive——depth/
-/// notifyParent/startKey 经 JSON 重组，字段名 camelCase 与锁定源码 serde 形态一致）。
+/// serde 通道注入 launch 非 builder 字段（`SubagentLaunch` non_exhaustive——mode/
+/// depth/notifyParent/startKey 经 JSON 重组，字段名 camelCase 与锁定源码 serde
+/// 形态一致）。mode 随 request 落 launch（登记行 mode 列 + wire 快照透出源）。
 fn with_launch_fields(
     base: &SubagentLaunch,
+    mode: SubagentMode,
     depth: u32,
     notify_parent: bool,
     start_key: Option<String>,
@@ -752,6 +782,7 @@ fn with_launch_fields(
             format!("launch 序列化失败：{e}"),
         )
     })?;
+    value["mode"] = json!(mode.as_str());
     value["depth"] = json!(depth);
     value["notifyParent"] = json!(notify_parent);
     if let Some(key) = start_key {
@@ -855,19 +886,21 @@ mod tests {
         assert!(!row_in_scope(&row, &other_session_scope, Some(tenant)));
     }
 
-    /// with_launch_fields：depth/notifyParent/startKey 注入后 serde 往返保真。
+    /// with_launch_fields：mode/depth/notifyParent/startKey 注入后 serde 往返保真。
     #[test]
     fn launch_field_injection_roundtrip() {
         let parent = SubagentParent::new("app", "u", "s", "lead");
         let base = SubagentLaunch::new("sa-x", "n", "root", parent, "task");
-        let launch =
-            with_launch_fields(&base, 2, false, Some("key-1".into())).unwrap_or_else(|e| {
+        let launch = with_launch_fields(&base, SubagentMode::Fork, 2, false, Some("key-1".into()))
+            .unwrap_or_else(|e| {
                 panic!("注入失败：{} {}", e.code, e.message);
             });
+        assert_eq!(launch.mode, SubagentMode::Fork, "mode 随注入落 launch");
         assert_eq!(launch.depth, 2);
         assert!(!launch.notify_parent);
         assert_eq!(launch.start_key.as_deref(), Some("key-1"));
         // base 不受影响（注入产新值）
+        assert_eq!(base.mode, SubagentMode::Fresh);
         assert_eq!(base.depth, 1);
         assert!(base.notify_parent);
     }

@@ -912,6 +912,9 @@ pub struct SubagentAssemblyInput<'a> {
     pub bus: bus::EventBus,
     /// 子会话 get-or-create + 标注通道（DbSessionService 具体类型——标注钩子消费）。
     pub sessions: Arc<session_store::DbSessionService>,
+    /// 对象存储（fork 复制臂 transcript 构造源——TranscriptStore 不可 Clone，
+    /// host 持独立实例，与 sessions 内部实例分离）。
+    pub storage: storage::ObjectStorage,
     /// goal worker 活跃注册桥（CompositeActivityHook 写、CompositeSteerer 读）。
     pub registry: Arc<subagent::SteerRegistry>,
     /// steering 聚合实现（生产 = CompositeSteerer(registry, agent)；测试可注假件）。
@@ -945,8 +948,15 @@ pub async fn assemble_subagent(
         bus: input.bus,
         launches: launches.clone(),
     });
+    // fork 复制臂 transcript（TranscriptStore 不可 Clone 惯例——host 独立实例，
+    // 与 sessions 内部实例分离；同一 db 句柄 + 同后端数据互见）
+    let transcript = Arc::new(transcript::TranscriptStore::new(
+        input.db.as_ref().clone(),
+        input.storage.clone(),
+    ));
     let host = Arc::new(subagent::PlatformSubagentHost::new(
         input.runs.clone(),
+        transcript,
         input.sessions.clone() as Arc<dyn adk_session::SessionService>,
         launches.clone(),
         input.section.clone(),
@@ -1381,6 +1391,7 @@ pub(crate) async fn assemble_subagent_for_serve(
             runs,
             bus: ds.bus.clone(),
             sessions,
+            storage: ds.storage.clone(),
             registry,
             steerer,
         },

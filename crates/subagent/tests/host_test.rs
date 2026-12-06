@@ -21,16 +21,18 @@ use adk_core::{
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
-use adk_session::{GetRequest, ListRequest, SessionService as _, SqliteRunStore};
+use adk_session::{CreateRequest, GetRequest, ListRequest, SessionService as _, SqliteRunStore};
 use config::StorageSection;
 use config::SubagentSection;
 use futures::StreamExt;
 use sea_orm::ConnectionTrait as _;
+use sea_orm::EntityTrait as _;
 use serde_json::{Value, json};
 use subagent::host::{
     PlatformSubagentHost, SessionSteerer, SteerAttempt, SteerRegistry, SubagentEventSink,
 };
 use subagent::{LaunchStore, launch_to_row};
+use transcript::{EventKind, EventRole, NewSessionEvent, SessionEvent, TranscriptStore};
 use util::AppResult;
 use uuid::Uuid;
 
@@ -167,6 +169,10 @@ struct Fixture {
     runs: Arc<SqliteRunStore>,
     launches: Arc<LaunchStore>,
     sessions: Arc<session_store::DbSessionService>,
+    /// fork 复制臂 transcript（host 同实例——子会话事件读取 / 父会话预置通道）。
+    transcript: Arc<TranscriptStore>,
+    /// 业务库句柄（fork 拒绝面直查 sessions 残行——LaunchStore 之外的裸 SQL 面）。
+    db: db_core::Database,
     sink: Arc<SinkSpy>,
     steerer: Arc<SpySteerer>,
     tenant: Uuid,
@@ -230,8 +236,16 @@ async fn fixture_with(cfg: SubagentSection) -> Fixture {
         Ok(s) => s,
         Err(e) => panic!("对象存储构造失败：{e:?}"),
     };
-    let transcript = transcript::TranscriptStore::new(db.clone(), objects);
-    let sessions = Arc::new(session_store::DbSessionService::new(db.clone(), transcript));
+    // TranscriptStore 不可 Clone（装配惯例：各消费方独立构造）——sessions 内部
+    // 实例与 host fork 复制实例分离，同一 db 句柄 + 同 root 后端数据互见
+    let transcript = Arc::new(transcript::TranscriptStore::new(
+        db.clone(),
+        objects.clone(),
+    ));
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), objects),
+    ));
     // run store：独立 SQLite 文件（双池裁决）
     let file =
         std::env::temp_dir().join(format!("subagent-host-runs-{}.db", Uuid::now_v7().simple()));
@@ -247,11 +261,12 @@ async fn fixture_with(cfg: SubagentSection) -> Fixture {
         panic!("adk_runs 迁移失败：{} {}", e.code, e.message);
     }
     let runs = Arc::new(runs);
-    let launches = Arc::new(LaunchStore::new(db));
+    let launches = Arc::new(LaunchStore::new(db.clone()));
     let steerer = Arc::new(SpySteerer::new(SteerBehavior::NoActive));
     let sink = Arc::new(SinkSpy::default());
     let host = PlatformSubagentHost::new(
         runs.clone() as Arc<dyn DurableRunStore>,
+        transcript.clone(),
         sessions.clone() as Arc<dyn adk_session::SessionService>,
         launches.clone(),
         cfg,
@@ -263,6 +278,8 @@ async fn fixture_with(cfg: SubagentSection) -> Fixture {
         runs,
         launches,
         sessions,
+        transcript,
+        db,
         sink,
         steerer,
         tenant: uid(TENANT),
@@ -324,6 +341,182 @@ async fn count_sessions(fx: &Fixture) -> usize {
         "sessions list",
     );
     sessions.len()
+}
+
+// ---------------------------------------------------------------------------
+// fork 复制臂测试辅助（codec 行形态沿 fork_test 夹具；断言全 panic! 形态）
+// ---------------------------------------------------------------------------
+
+/// 父会话行建立（transcript.append 需会话行存在——fork 预置前置）。
+async fn ensure_parent_session(fx: &Fixture) {
+    let created = fx
+        .sessions
+        .create(CreateRequest {
+            app_name: fx.tenant.to_string(),
+            user_id: fx.user.to_string(),
+            session_id: Some(fx.parent_session.to_string()),
+            state: Default::default(),
+        })
+        .await;
+    assert!(
+        created.is_ok(),
+        "父会话行建立失败：{:?}",
+        created.err().map(|e| (e.code, e.message))
+    );
+}
+
+/// codec 行 meta（RowMeta JSON 形态：serde 无 rename_all 且字段无 default——
+/// 键 snake_case 全字段齐备，row_to_event 反序列化可成功重建；fork_test
+/// codec_meta 同款形态补 usage/finish_reason/llm_request 三 Option 键）。
+fn fork_codec_meta(invocation: &str, author: &str, parts: Vec<Value>) -> Value {
+    json!({
+        "id": format!("parent:1:{invocation}"),
+        "timestamp": "2026-12-06T00:00:00Z",
+        "invocation_id": invocation,
+        "branch": "",
+        "author": author,
+        "actions": {
+            "state_delta": {},
+            "artifact_delta": {},
+            "skip_summarization": false,
+            "transfer_to_agent": null,
+            "escalate": false,
+        },
+        "parts": parts,
+        "usage": null,
+        "finish_reason": null,
+        "partial": false,
+        "turn_complete": true,
+        "llm_request": null,
+        "long_running_tool_ids": [],
+        "provider_metadata": {},
+    })
+}
+
+/// FunctionCall part（锁定源码 types.rs untagged 序列化形态——to_value 生成）。
+fn fork_call_part(id: &str) -> Value {
+    serde_json::to_value(adk_core::Part::FunctionCall {
+        name: "t".into(),
+        args: json!({}),
+        id: Some(id.into()),
+        thought_signature: None,
+    })
+    .unwrap_or_default()
+}
+
+/// FunctionResponse part（function_response 键 camelCase——to_value 生成）。
+fn fork_response_part(id: &str) -> Value {
+    serde_json::to_value(adk_core::Part::FunctionResponse {
+        function_response: adk_core::FunctionResponseData {
+            name: "t".into(),
+            response: json!({ "ok": true }),
+            inline_data: Vec::new(),
+            file_data: Vec::new(),
+        },
+        id: Some(id.into()),
+        annotations: None,
+    })
+    .unwrap_or_default()
+}
+
+/// codec 行构造（kind/role/text 直定，meta 用 fork_codec_meta）。
+fn fork_codec_row(
+    kind: i16,
+    role: Option<i16>,
+    text: &str,
+    invocation: &str,
+    author: &str,
+    parts: Vec<Value>,
+) -> NewSessionEvent {
+    NewSessionEvent {
+        kind,
+        role,
+        agent_path: String::new(),
+        text: Some(text.into()),
+        content_ref: None,
+        content_digest: None,
+        meta: Some(fork_codec_meta(invocation, author, parts)),
+        input_tokens: None,
+        output_tokens: None,
+    }
+}
+
+/// 父会话预置 codec 行（transcript.append 直写——host 同实例互见）。
+async fn seed_parent_codec_rows(fx: &Fixture, rows: Vec<NewSessionEvent>) {
+    let mut rows = rows;
+    if let Err(e) = fx.transcript.append(fx.parent_session, &mut rows).await {
+        panic!("父会话预置失败：{e:?}");
+    }
+}
+
+/// 完整配对 codec 行组（user msg + 配对 call/result——尾部闭合不被修剪）。
+fn paired_call_rows() -> Vec<NewSessionEvent> {
+    vec![
+        fork_codec_row(
+            EventKind::MESSAGE,
+            Some(EventRole::USER),
+            "你好",
+            "inv-1",
+            "user",
+            vec![],
+        ),
+        fork_codec_row(
+            EventKind::TOOL_CALL,
+            Some(EventRole::ASSISTANT),
+            "我来查",
+            "inv-2",
+            "model",
+            vec![fork_call_part("call-1")],
+        ),
+        fork_codec_row(
+            EventKind::TOOL_RESULT,
+            Some(EventRole::TOOL),
+            "查到了",
+            "inv-3",
+            "tool",
+            vec![fork_response_part("call-1")],
+        ),
+    ]
+}
+
+/// mode=Fork start 请求（带 name 与幂等键——主形态）。
+fn fork_start(fx: &Fixture, task: &str, key: &str) -> SubagentStart {
+    SubagentStart::new(
+        parent_of(fx),
+        SubagentRequest::new(task)
+            .with_mode(SubagentMode::Fork)
+            .with_name("tri"),
+    )
+    .with_idempotency_key(key)
+}
+
+/// 子会话行键（record.session_id 去 subagent- 前缀——复制目标与 sessions 行同键）。
+fn child_key(session_id: &str) -> Uuid {
+    Uuid::parse_str(session_id.strip_prefix("subagent-").unwrap_or(session_id)).unwrap_or_default()
+}
+
+/// 子会话回读（limit 用 i64::MAX 口径——sqlite 方言把 LIMIT 绑定为 i64，
+/// u64::MAX 溢出；fork 实证坑同款口径）。
+async fn read_child(fx: &Fixture, session_id: &str) -> Vec<SessionEvent> {
+    match fx
+        .transcript
+        .read(child_key(session_id), 0, i64::MAX as u64)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => panic!("子会话回读失败：{e:?}"),
+    }
+}
+
+/// 断言 invocation_id 带 fork- 前缀（期望值 = 前缀 + 原值）。
+fn assert_fork_prefix(row: &SessionEvent, orig: &str) {
+    let want = format!("fork-{orig}");
+    let got = row
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("invocation_id"))
+        .and_then(Value::as_str);
+    assert_eq!(got, Some(want.as_str()), "invocation_id 应为 {want}");
 }
 
 // ---------------------------------------------------------------------------
@@ -454,24 +647,13 @@ async fn start_carves_budget_from_tracker() {
 }
 
 // ---------------------------------------------------------------------------
-// 用例 3：四类 refused（Fork / depth / target / 活跃上限）
+// 用例 3：三类 refused（depth / target / 活跃上限）——fork 不再顶层拒绝
+// （fork 与 fresh 共走全部治理，fork 专属拒绝面 = 大小超限，见 F3）
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn start_refused_fork_depth_target_running() {
+async fn start_refused_depth_target_running() {
     let fx = fixture().await;
-    // Fork：V1 显式拒绝（deviations ①）
-    let fork = fx
-        .host
-        .start(SubagentStart::new(
-            parent_of(&fx),
-            SubagentRequest::new("t").with_mode(SubagentMode::Fork),
-        ))
-        .await;
-    match fork {
-        Err(e) => assert_eq!(e.code, "subagent.refused", "Fork 应 refused"),
-        Ok(_) => panic!("Fork 应被拒绝"),
-    }
     // depth：伪嵌套父会话（session 前缀 subagent- → 判定 depth=2 > max_depth=1）
     let nested = SubagentParent::new(
         fx.tenant.to_string(),
@@ -1021,4 +1203,274 @@ async fn steer_registry_register_and_steer_roundtrip() {
         other => panic!("注销后应 NoActiveRun，实际 {other:?}"),
     }
     let _ = run_task.await;
+}
+
+// ---------------------------------------------------------------------------
+// 用例 F1：fork 复制父历史入子会话 + fork_src_ordinal 登记列
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_fork_copies_parent_history_into_child_session() {
+    let fx = fixture().await;
+    ensure_parent_session(&fx).await;
+    seed_parent_codec_rows(&fx, paired_call_rows()).await;
+    let record = must_adk(
+        fx.host.start(fork_start(&fx, "fork 任务", "k-f1")).await,
+        "start fork",
+    );
+    assert_eq!(
+        record.status,
+        SubagentStatus::Queued,
+        "fork 首轮无人值守 Queued 形态与 fresh 一致"
+    );
+    // 子会话 transcript：父 codec 行全复制且带 fork- 前缀
+    let copied = read_child(&fx, &record.session_id).await;
+    assert_eq!(copied.len(), 3, "父 3 行全复制");
+    assert_fork_prefix(&copied[0], "inv-1");
+    assert_fork_prefix(&copied[1], "inv-2");
+    assert_fork_prefix(&copied[2], "inv-3");
+    // 登记列：fork_src_ordinal = 复制点父 max ordinal（3）
+    let row = match must(fx.launches.get(&record.id).await, "launch get") {
+        Some(r) => r,
+        None => panic!("launch 行应存在"),
+    };
+    assert_eq!(
+        row.fork_src_ordinal,
+        Some(3),
+        "登记列 = 复制点父 max ordinal"
+    );
+    assert_eq!(row.mode, SubagentMode::Fork, "登记行 mode 落 fork");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 F2：子会话上下文分层——历史复制 + task 由首轮 run 承载
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_fork_child_sees_parent_history_plus_task() {
+    let fx = fixture().await;
+    ensure_parent_session(&fx).await;
+    seed_parent_codec_rows(&fx, paired_call_rows()).await;
+    let record = must_adk(
+        fx.host.start(fork_start(&fx, "接着盘点", "k-f2")).await,
+        "start fork",
+    );
+    // task 不落会话历史——由首轮 run input.text 承载（run 执行时才落子会话）
+    let runs = runs_of(&fx, &record.session_id).await;
+    assert_eq!(runs.len(), 1, "首轮恰 1 条");
+    assert_eq!(
+        runs[0].input["text"],
+        json!("接着盘点"),
+        "task 在首轮 input"
+    );
+    // 子会话 load 语义（codec::row_to_event 重建）事件数 == 复制数——复制行
+    // 天然成为子代理首轮上下文（回放路径零改动即生效）
+    let copied = read_child(&fx, &record.session_id).await;
+    let mut rebuilt = 0usize;
+    for row in &copied {
+        match session_store::codec::row_to_event(row) {
+            Ok(Some(_)) => rebuilt += 1,
+            Ok(None) => panic!("复制行应可经 load 语义重建（codec 形态）"),
+            Err(e) => panic!("重建失败：{e:?}"),
+        }
+    }
+    assert_eq!(rebuilt, 3, "复制行全部可重建为子会话历史事件");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 F3：fork 大小超限拒绝零残条（先限后写——零登记零 enqueue）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_fork_refused_over_limit_zero_residue() {
+    let fx = fixture_with(SubagentSection {
+        fork_max_events: 1,
+        ..SubagentSection::default()
+    })
+    .await;
+    ensure_parent_session(&fx).await;
+    seed_parent_codec_rows(&fx, paired_call_rows()).await;
+    let result = fx.host.start(fork_start(&fx, "超限", "k-f3")).await;
+    match result {
+        Err(e) => assert_eq!(e.code, "subagent.refused", "fork 大小超限透 refused 协议码"),
+        Ok(_) => panic!("超限 fork 应被拒绝"),
+    }
+    // 零登记零 enqueue：launches 表零行——幂等键未消耗，重放安全
+    let rows = must(
+        fx.launches.list_by_parent(fx.parent_session).await,
+        "list_by_parent",
+    );
+    assert!(rows.is_empty(), "复制失败零登记（重放安全）");
+    // 残会话行存在但零事件：ensure_session 先行的既有顺序一致——孤儿空会话行
+    // 无害（零可见零寻址），不回滚 ensure_session（计划 deviations ④ 留痕）
+    let all = match db_entities::sessions::Entity::find()
+        .all(fx.db.conn())
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => panic!("sessions 直查失败：{e}"),
+    };
+    assert_eq!(all.len(), 2, "父 + 残子会话行（空行无害——purge 随父）");
+    let child = match all.iter().find(|s| s.id != fx.parent_session) {
+        Some(s) => s.id,
+        None => panic!("残子会话行应存在"),
+    };
+    let events = match fx.transcript.read(child, 0, i64::MAX as u64).await {
+        Ok(v) => v,
+        Err(e) => panic!("残子回读失败：{e:?}"),
+    };
+    assert!(events.is_empty(), "先限后写——残子会话零事件");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 F4：depth 与活跃上限对 fork 零豁免
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_fork_respects_max_depth_and_active_limit() {
+    // depth 臂：subagent- 前缀父（合法 UUID 形态——排除 scope UUID 臂误伤）
+    // + Fork → depth=2 > max_depth=1 拒（fork 不递归由既有约束覆盖）
+    let fx = fixture().await;
+    let nested = SubagentParent::new(
+        fx.tenant.to_string(),
+        fx.user.to_string(),
+        format!("subagent-{}", Uuid::now_v7()),
+        "child",
+    );
+    let deep = fx
+        .host
+        .start(SubagentStart::new(
+            nested,
+            SubagentRequest::new("t").with_mode(SubagentMode::Fork),
+        ))
+        .await;
+    match deep {
+        Err(e) => assert_eq!(e.code, "subagent.refused", "fork 不豁免 depth"),
+        Ok(_) => panic!("嵌套 fork 应被拒绝（max_depth=1）"),
+    }
+    // 活跃上限臂：max_running=1 满员后 fork refused（治理面无 fork 特例）
+    let fx1 = fixture_with(SubagentSection {
+        max_running: 1,
+        ..SubagentSection::default()
+    })
+    .await;
+    must_adk(
+        fx1.host.start(start_req(&fx1, "占位", "k-occ")).await,
+        "占位 start",
+    );
+    let second = fx1.host.start(fork_start(&fx1, "fork 超员", "k-f4")).await;
+    match second {
+        Err(e) => assert_eq!(e.code, "subagent.refused", "fork 不豁免活跃上限"),
+        Ok(_) => panic!("满员后 fork 应被拒绝（max_running=1）"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 用例 F5：start_key 幂等——复制不重跑（幂等预检在复制臂之前短路）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_fork_idempotent_by_start_key() {
+    let fx = fixture().await;
+    ensure_parent_session(&fx).await;
+    seed_parent_codec_rows(&fx, paired_call_rows()).await;
+    let r1 = must_adk(
+        fx.host.start(fork_start(&fx, "首次", "k-f5")).await,
+        "start 首次",
+    );
+    let r2 = must_adk(
+        fx.host.start(fork_start(&fx, "重放", "k-f5")).await,
+        "start 重放",
+    );
+    assert_eq!(r2.id, r1.id, "同 start_key 重放返回同一子代理");
+    let copied = read_child(&fx, &r1.session_id).await;
+    assert_eq!(copied.len(), 3, "复制不重跑——子会话事件不翻倍");
+    let runs = runs_of(&fx, &r1.session_id).await;
+    assert_eq!(runs.len(), 1, "重放不重复 enqueue 首轮");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 F6：fresh 零复制回归（fork 与 fresh 行为分叉锚定）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_fresh_zero_copy_regression() {
+    let fx = fixture().await;
+    ensure_parent_session(&fx).await;
+    seed_parent_codec_rows(&fx, paired_call_rows()).await;
+    let record = must_adk(
+        fx.host.start(start_req(&fx, "fresh 任务", "k-f6")).await,
+        "start fresh",
+    );
+    let copied = read_child(&fx, &record.session_id).await;
+    assert!(copied.is_empty(), "fresh 子会话零事件（零复制）");
+    let row = match must(fx.launches.get(&record.id).await, "launch get") {
+        Some(r) => r,
+        None => panic!("launch 行应存在"),
+    };
+    assert_eq!(row.fork_src_ordinal, None, "fresh 登记列 None");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 F7：fork 子 run 预算派生零 carryover——budget 只读 runLimits slice
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_fork_then_child_run_budget_zero_carryover() {
+    let fx = fixture().await;
+    ensure_parent_session(&fx).await;
+    seed_parent_codec_rows(&fx, paired_call_rows()).await;
+    let tracker = Arc::new(BudgetTracker::new(RunBudget::new().max_model_calls(10)));
+    let record = must_adk(
+        fx.host
+            .start(
+                SubagentStart::new(
+                    parent_of(&fx),
+                    SubagentRequest::new("fork 预算").with_mode(SubagentMode::Fork),
+                )
+                .with_idempotency_key("k-f7")
+                .with_tracker(tracker.clone()),
+            )
+            .await,
+        "start fork",
+    );
+    // carve 面：父剩余 10 对半 = 5（复制历史不参与 carve——carve 在复制臂之前）
+    let runs = runs_of(&fx, &record.session_id).await;
+    assert_eq!(
+        runs[0].input["runLimits"]["budget"]["maxModelCalls"],
+        json!(5),
+        "首轮 runLimits.budget = carve slice"
+    );
+    // 直写 runs store 模拟子 run 完成 → from_runs 派生
+    let claimed = match must_adk(
+        fx.runs
+            .claim("tasks", "test-worker", Duration::from_secs(5))
+            .await,
+        "claim 首轮",
+    ) {
+        Some(c) => c,
+        None => panic!("队列应有可 claim 的首轮"),
+    };
+    must_adk(
+        fx.runs
+            .finish(
+                &claimed.record.run_id,
+                claimed.epoch,
+                RunOutcome::Completed(json!({ "text": "fork 答案" })),
+            )
+            .await,
+        "finish 首轮",
+    );
+    let scope = scope_of(&fx);
+    let got = match must_adk(fx.host.get(&scope, &record.id).await, "get") {
+        Some(g) => g,
+        None => panic!("get 应命中 fork 子代理"),
+    };
+    assert_eq!(
+        got.budget.max_model_calls,
+        Some(5),
+        "派生 budget = input slice（复制历史零 carryover）"
+    );
+    assert_eq!(got.status, SubagentStatus::Completed);
+    assert_eq!(got.result.as_deref(), Some("fork 答案"));
 }

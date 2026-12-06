@@ -246,6 +246,7 @@ async fn fork_copies_complete_history_with_prefix() {
     let stats = must_copy(&ts, parent, child, FULL_LIMITS).await;
     assert_eq!(stats.copied_events, 3, "3 行全复制");
     assert_eq!(stats.trimmed_tail, 0, "配对完整无修剪");
+    assert_eq!(stats.src_ordinal, 3, "复制点游标 = 父 max ordinal");
     let copied = must_read(&ts, child).await;
     assert_eq!(copied.len(), 3);
     assert_eq!(copied[0].ordinal, 1, "子会话 ordinal 从 1 重排");
@@ -331,6 +332,10 @@ async fn fork_trims_unclosed_tool_call_tail() {
     let stats = must_copy(&ts, parent, child, FULL_LIMITS).await;
     assert_eq!(stats.trimmed_tail, 2, "未配对 call-2 起 2 行剪除");
     assert_eq!(stats.copied_events, 3, "只保留其前 3 行");
+    assert_eq!(
+        stats.src_ordinal, 5,
+        "游标 = 复制时刻父 max ordinal（含被剪尾部行——as it stands 快照上界）"
+    );
     let copied = must_read(&ts, child).await;
     assert_eq!(copied.len(), 3, "子会话不含未闭合段");
     assert_fork_prefix(&copied[2], "inv-3");
@@ -371,6 +376,7 @@ async fn fork_trims_partial_tail() {
     let stats = must_copy(&ts, parent, child, FULL_LIMITS).await;
     assert_eq!(stats.trimmed_tail, 1, "partial 尾行剪除");
     assert_eq!(stats.copied_events, 1);
+    assert_eq!(stats.src_ordinal, 2, "游标含被剪 partial 行");
     let copied = must_read(&ts, child).await;
     assert_eq!(copied.len(), 1);
     assert_fork_prefix(&copied[0], "inv-1");
@@ -412,6 +418,7 @@ async fn fork_skips_business_rows() {
     .await;
     let stats = must_copy(&ts, parent, child, FULL_LIMITS).await;
     assert_eq!(stats.copied_events, 1, "业务行两条全跳");
+    assert_eq!(stats.src_ordinal, 3, "游标含被跳业务行");
     let copied = must_read(&ts, child).await;
     assert_eq!(copied.len(), 1);
     assert_eq!(copied[0].kind, EventKind::MESSAGE);
@@ -456,7 +463,8 @@ async fn fork_preserves_state_delta_mid_history() {
         ],
     )
     .await;
-    must_copy(&ts, parent, child, FULL_LIMITS).await;
+    let stats = must_copy(&ts, parent, child, FULL_LIMITS).await;
+    assert_eq!(stats.src_ordinal, 3, "游标 = 父 max ordinal");
     let copied = must_read(&ts, child).await;
     assert_eq!(copied.len(), 3);
     let delta = copied[1]
@@ -555,6 +563,7 @@ async fn fork_empty_parent_ok() {
     assert_eq!(stats.copied_events, 0, "空父合法——零统计");
     assert_eq!(stats.copied_text_bytes, 0);
     assert_eq!(stats.trimmed_tail, 0);
+    assert_eq!(stats.src_ordinal, 0, "零事件游标 0");
     assert!(must_read(&ts, child).await.is_empty());
 }
 

@@ -145,12 +145,23 @@ async fn assembly_input<'a>(
     sessions: Arc<session_store::DbSessionService>,
     registry: Arc<SteerRegistry>,
 ) -> server_core::SubagentAssemblyInput<'a> {
+    // fork 复制臂 transcript 源（TranscriptStore 不可 Clone 惯例——独立构造 local
+    // 后端实例；装配测试不触发 fork 复制，blob root 隔离无影响）
+    let root = std::env::temp_dir().join(format!("sa-asm-host-obj-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let host_storage = storage::ObjectStorage::new(&config::StorageSection {
+        backend: "local".into(),
+        endpoint: root.display().to_string(),
+        bucket: String::new(),
+    })
+    .unwrap_or_else(|e| panic!("host 对象存储构造失败：{e}"));
     server_core::SubagentAssemblyInput {
         section,
         db: Arc::new(db.clone()),
         runs,
         bus: bus.clone(),
         sessions,
+        storage: host_storage,
         registry,
         steerer: Arc::new(NoSteerer),
     }

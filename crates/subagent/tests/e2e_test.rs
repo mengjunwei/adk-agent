@@ -200,7 +200,9 @@ impl Rig {
             Ok(s) => s,
             Err(e) => panic!("对象存储构造失败：{e}"),
         };
-        let transcript = transcript::TranscriptStore::new(db.clone(), objects);
+        // TranscriptStore 不可 Clone（装配惯例：各消费方独立构造）——sessions 内部
+        // 实例与 host fork 复制实例分离，同一 db 句柄 + 同 root 后端数据互见
+        let transcript = transcript::TranscriptStore::new(db.clone(), objects.clone());
         let sessions = Arc::new(session_store::DbSessionService::new(db.clone(), transcript));
         // run store：独立 SQLite 文件（双池裁决）
         let file =
@@ -227,6 +229,7 @@ impl Rig {
         };
         let host = Arc::new(PlatformSubagentHost::new(
             runs.clone() as Arc<dyn DurableRunStore>,
+            Arc::new(transcript::TranscriptStore::new(db.clone(), objects)),
             sessions.clone() as Arc<dyn adk_session::SessionService>,
             launches.clone(),
             cfg,
