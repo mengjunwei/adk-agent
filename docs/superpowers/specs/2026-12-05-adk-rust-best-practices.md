@@ -220,7 +220,7 @@ Claude Code 式"插件包"（plugin.json 清单 + 可安装分发）：**任何�
 1. **durable worker claim 循环**——唯一无参考实现的大风险项（adk-runner 只有取消/回填消费端 `runner.rs:2332-2450`，参考宿主 adk-server 3.0.0 系未发布）。**二期开工前必须先 spike**：claim→run_with_config→heartbeat→set_checkpoint→finish 全链路 + 崩溃恢复路径
 2. 业务状态机表（goals 等）
 3. SSE/回放映射
-4. MySQL 后端 DurableRunStore/ScheduleStore 手写（adk-session 六后端 sqlite/postgres/redis/mongodb/neo4j/firestore **无 MySQL**；`sql_run_store!`/`sql_schedule_store!` 宏无 `#[macro_export]` 不可复用，各约 300-400 行）——**cluster 以 PG 先行交付，MySQL 二期补齐**
+4. MySQL 后端：**用户拍板（2026-12-06）——不实现，与 adk-rust 框架保持一致**（框架六后端本就无 MySQL；cluster 与 goal/scheduler 的持久面以 PG 先行交付并长期保持；如有 MySQL 需求届时随框架后端演进再评估，不自建手写实现）
 
 ### 12.1 接入总表
 
