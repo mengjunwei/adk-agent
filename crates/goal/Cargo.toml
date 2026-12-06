@@ -51,6 +51,10 @@ tools.workspace = true
 adk-core.workspace = true
 adk-agent.workspace = true
 adk-model.workspace = true
+# Task 3 真路由端到端：决定面双视图（ApprovalGateImpl 生产同构单实例）+
+# ask_user 平台工具（窄 store 注入 + resume 文本注入消费）
+approval.workspace = true
+builtin-tools.workspace = true
 # lifecycle 测试（Task 7）：DbSessionService 装配（真实持久会话路径）
 storage.workspace = true
 transcript.workspace = true
