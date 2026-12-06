@@ -235,6 +235,13 @@ pub struct SubagentSection {
     pub orphan_ttl_secs: u64,
     /// 孤儿清理 sweep 周期（秒）。
     pub sweep_interval_secs: u64,
+    /// fork 复制 codec 行条数上限：mode=fork 时父会话历史复制到子会话的行数上界
+    /// （筛选+尾部修剪后计）——超限 host 拒绝 `subagent.refused`（语义完整性优先，
+    /// 不截断复制）。
+    pub fork_max_events: usize,
+    /// fork 复制 text 累计字节上限：复制行 text 全文逐行累计的上界——超限 host
+    /// 拒绝 `subagent.refused`。
+    pub fork_max_text_bytes: usize,
 }
 
 impl Default for SubagentSection {
@@ -247,6 +254,8 @@ impl Default for SubagentSection {
             notice_max_chars: 4000,
             orphan_ttl_secs: 600,
             sweep_interval_secs: 60,
+            fork_max_events: 2000, // fork 复制行数上限（防超大父会话复制失控）
+            fork_max_text_bytes: 4_194_304, // fork 复制 text 累计字节上限（4 MiB）
         }
     }
 }

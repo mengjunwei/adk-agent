@@ -85,6 +85,7 @@ fn row_at(
         task: "任务样本".into(),
         start_key: start_key.map(Into::into),
         created_at,
+        fork_src_ordinal: None,
     }
 }
 
@@ -194,4 +195,62 @@ async fn delete_launch_removes_row() {
         must(store.list_by_parent(parent_session).await, "list 删除后").is_empty(),
         "删除后父会话列表应为空"
     );
+}
+
+/// 用例 5：fork_src_ordinal roundtrip——带 Some(42) 的 fork 登记行 insert → get
+/// 回读 Some(42)（fork 复制点上界数据面）；fresh 行（launch_to_row 产出恒 None，
+/// host fork 分支后置赋值前的默认态）→ get 回读 None。
+#[tokio::test]
+async fn fork_src_ordinal_roundtrip() {
+    let store = setup().await;
+    let parent_session = Uuid::now_v7();
+    // fork 登记行：复制点上界 = 父会话 ordinal 口径（样本 42）
+    let mut forked = row_at("sa-fork", parent_session, at(5), None);
+    forked.fork_src_ordinal = Some(42);
+    must(store.insert(&forked).await, "insert fork 行");
+    let got = match must(store.get("sa-fork").await, "get fork 行") {
+        Some(r) => r,
+        None => panic!("fork 行 get 回读应命中"),
+    };
+    assert_eq!(
+        got.fork_src_ordinal,
+        Some(42),
+        "fork 复制点上界应回读 Some(42)"
+    );
+
+    // fresh 行：launch_to_row 产出行 fork_src_ordinal 恒 None（签名不变裁定）
+    let launch = sample_launch("sa-fresh", parent_session, "fresh 任务");
+    let fresh = must(launch_to_row(&launch, uid(TENANT)), "fresh 行构造");
+    assert_eq!(
+        fresh.fork_src_ordinal, None,
+        "launch_to_row 产出行应恒 None（host fork 分支后置赋值）"
+    );
+    must(store.insert(&fresh).await, "insert fresh 行");
+    let got_fresh = match must(store.get("sa-fresh").await, "get fresh 行") {
+        Some(r) => r,
+        None => panic!("fresh 行 get 回读应命中"),
+    };
+    assert_eq!(got_fresh.fork_src_ordinal, None, "fresh 行回读应为 None");
+}
+
+/// 用例 6：fresh 默认路径零回归——既有 12 列全字段 roundtrip 不受
+/// fork_src_ordinal 新列影响（INSERT 列扩位后 None 默认路径全绿）。
+#[tokio::test]
+async fn insert_cols_count_unchanged_for_fresh() {
+    let store = setup().await;
+    let parent_session = Uuid::now_v7();
+    let launch = sample_launch("sa-reg", parent_session, "回归任务");
+    let row = must(launch_to_row(&launch, uid(TENANT)), "launch_to_row");
+    let inserted = must(store.insert(&row).await, "insert");
+    assert_eq!(inserted, "sa-reg");
+    let got = match must(store.get("sa-reg").await, "get") {
+        Some(r) => r,
+        None => panic!("get 回读应命中"),
+    };
+    assert_eq!(got.fork_src_ordinal, None);
+    assert_eq!(got.mode, SubagentMode::Fresh);
+    assert_eq!(got.task, "回归任务");
+    assert_eq!(got.parent.run_id.as_deref(), Some("run-7"));
+    let back = must(row_to_launch(&got), "row_to_launch");
+    assert_eq!(back, launch, "fresh 路径全字段往返不受新列影响");
 }

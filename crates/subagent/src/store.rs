@@ -2,7 +2,12 @@
 //!
 //! 身份面唯一职责：launch 登记行（scope 三元组查询入口 + UNIQUE(start_key) start 幂等）。
 //! **无状态列、无 result 列、无租约列**（存储裁定红线——状态/结果/预算全由
-//! `SubagentRecord::from_runs(launch, runs)` 派生，见 lib.rs 头注）。
+//! `SubagentRecord::from_runs(launch, runs)` 派生，见 lib.rs 头注）。`fork_src_ordinal`
+//! 是登记属性非状态列（同 task/mode 列性质——登记时一次写入后不再变更）：
+//! fork 复制点上界（父会话 ordinal 口径），NULL = fresh 或复制前崩溃残条；
+//! 子会话 `sessions` 行不写 `fork_session_id`/`fork_ordinal` 引用列（物理拷贝
+//! 非前缀引用，写引用列触发 audit 归档 Restrict 联动卡住父会话 purge——fork
+//! 溯源改走本列）。
 //!
 //! 行 ↔ adk `SubagentLaunch` 互转：`launch_to_row`/`row_to_launch`。上游类型
 //! `#[non_exhaustive]` 且无 setter——crate 外唯一构造通道是 serde 反序列化，
@@ -26,11 +31,11 @@ use uuid::Uuid;
 
 /// SELECT 全列清单（行映射按列名读取，顺序无关）。
 const COLS: &str = "id, tenant_id, parent_session_id, name, target, parent, mode, depth, \
-     notify_parent, task, start_key, created_at";
+     notify_parent, task, start_key, created_at, fork_src_ordinal";
 /// INSERT 列清单与值占位符（两方言共用骨架）。
 const INSERT_COLS: &str = "id, tenant_id, parent_session_id, name, target, parent, mode, depth, \
-     notify_parent, task, start_key, created_at";
-const INSERT_VALS: &str = "{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11}";
+     notify_parent, task, start_key, created_at, fork_src_ordinal";
+const INSERT_VALS: &str = "{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11}, {12}";
 
 /// launch 登记行（字段与 `subagent_launches` DDL 一一对应；parent 为反序列化后的明细）。
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +64,11 @@ pub struct LaunchRow {
     pub start_key: Option<String>,
     /// 登记时间（launch_to_row 注入 Utc::now；排序/sweeper 清理窗口依据）。
     pub created_at: DateTime<Utc>,
+    /// fork 复制点上界（父会话 ordinal 口径；登记属性非状态列——登记时一次写入
+    /// 后不再变更）。None = fresh，或 fork 复制前崩溃残条；`launch_to_row` 产出行
+    /// 恒 None，由 host 在 fork 分支构造后置赋值（launch 结构 non_exhaustive 不
+    /// 承载平台登记属性，与 created_at 同款注入式）。
+    pub fork_src_ordinal: Option<i64>,
 }
 
 /// launch 登记存储（业务库写池门面；全裸 SQL，无实体 ORM 路径）。
@@ -99,6 +109,7 @@ impl LaunchStore {
             Value::String(Some(row.task.clone())),
             Value::String(row.start_key.clone()),
             Value::ChronoDateTimeUtc(Some(row.created_at)),
+            Value::BigInt(row.fork_src_ordinal),
         ];
         let tpl = match self.backend() {
             // MySQL：INSERT IGNORE 吞唯一键冲突（start_key UNIQUE；其余唯一键同被吞——
@@ -238,6 +249,9 @@ pub fn launch_to_row(launch: &SubagentLaunch, tenant_id: Uuid) -> AppResult<Laun
         task: launch.task.clone(),
         start_key: launch.start_key.clone(),
         created_at: Utc::now(),
+        // 恒 None：launch 结构 non_exhaustive 不承载平台登记属性——fork 分支由
+        // host 在本函数返回后置赋值（与 created_at 同款注入式，签名不变）
+        fork_src_ordinal: None,
     })
 }
 
@@ -326,6 +340,7 @@ fn row_from_query(row: &QueryResult) -> AppResult<LaunchRow> {
         task: col(row, "task")?,
         start_key: col(row, "start_key")?,
         created_at: col(row, "created_at")?,
+        fork_src_ordinal: col(row, "fork_src_ordinal")?,
     })
 }
 

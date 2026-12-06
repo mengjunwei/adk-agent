@@ -827,6 +827,7 @@ mod tests {
             task: "t".into(),
             start_key: None,
             created_at: chrono::Utc::now(),
+            fork_src_ordinal: None,
         };
         let scope = SubagentScope::new(tenant.to_string(), "u-1", session.to_string());
         assert!(row_in_scope(&row, &scope, scope_tenant(&scope)));

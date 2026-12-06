@@ -87,3 +87,36 @@ fn subagent_section_validate_limits_max_depth() {
         "显式 max_depth=1 应通过 validate"
     );
 }
+
+/// 用例 4：fork 大小上限默认档（复制 codec 行条数上限 2000 / text 累计字节上限
+/// 4 MiB——超限 host 拒绝 subagent.refused）。
+#[test]
+fn subagent_fork_limits_defaults() {
+    let cfg = load_str("fork-defaults", "");
+    let s = &cfg.subagent;
+    assert_eq!(
+        s.fork_max_events, 2000,
+        "fork 复制 codec 行条数上限默认 2000"
+    );
+    assert_eq!(
+        s.fork_max_text_bytes, 4_194_304,
+        "fork 复制 text 累计字节上限默认 4 MiB（4194304）"
+    );
+}
+
+/// 用例 5：fork 大小上限 TOML 覆盖生效（figment 分层回归）。
+#[test]
+fn subagent_fork_limits_overrides_from_toml() {
+    let cfg = load_str(
+        "fork-overrides",
+        "[subagent]\n\
+         fork_max_events = 100\n\
+         fork_max_text_bytes = 65536\n",
+    );
+    let s = &cfg.subagent;
+    assert_eq!(s.fork_max_events, 100, "TOML fork_max_events 覆盖应生效");
+    assert_eq!(
+        s.fork_max_text_bytes, 65_536,
+        "TOML fork_max_text_bytes 覆盖应生效"
+    );
+}
