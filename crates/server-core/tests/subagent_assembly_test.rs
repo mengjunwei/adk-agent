@@ -603,6 +603,9 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
     assert_eq!(finished_seen.id, sa_id);
     assert_eq!(finished_seen.status, "completed", "终态快照派生自 runs");
     assert_eq!(finished_seen.parent_session_id, parent_session.to_string());
+    // mode 透出断言（fork Task 5 转移项）：SubagentLaunch::new 默认 Fresh——
+    // 快照经 subagent_snapshot 单一映射源透出 launch.mode（fresh 直构形态）
+    assert_eq!(finished_seen.mode, "fresh", "终态快照应透出 launch.mode");
 
     // 关停协作：worker/sweeper 任务随取消限时退出
     goal_shutdown.cancel();
@@ -705,4 +708,7 @@ async fn bus_sink_publishes_started_event() {
     assert_eq!(snap.status, "queued", "首轮入队后派生态");
     assert_eq!(snap.parent_session_id, parent_session.to_string());
     assert_eq!(snap.task, "装配面调研任务");
+    // mode 透出断言（fork Task 5 转移项）：BusSubagentSink 与 REST GET 同一
+    // subagent_snapshot 单一映射源——started 快照同样携带 launch.mode
+    assert_eq!(snap.mode, "fresh", "started 快照应透出 launch.mode");
 }

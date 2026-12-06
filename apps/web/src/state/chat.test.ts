@@ -383,6 +383,26 @@ describe('applySseEvent 子代理三变体（协议 v4，subagent P3 Task 6）',
     expect(Object.keys(s.subagents).length).toBe(1);
   });
 
+  // mode 字段透传回归（fork Task 5）：reducer 整条替换 upsert 不做值改写——
+  // wire 快照携带的 mode 原样入 map（fork 徽标消费前提）
+  it('subagent mode 字段透传：fork/fresh 快照原样入 map', () => {
+    let s = applySseEvent(empty, {
+      type: 'subagent_started',
+      subagent: snapSubagent({ id: 'sa-fork', mode: 'fork' }),
+    });
+    expect(s.subagents['sa-fork']?.mode).toBe('fork');
+    s = applySseEvent(s, {
+      type: 'subagent_finished',
+      subagent: snapSubagent({ id: 'sa-fork', mode: 'fork', status: 'completed' }),
+    });
+    expect(s.subagents['sa-fork']?.mode).toBe('fork');
+    const s2 = applySseEvent(empty, {
+      type: 'subagent_started',
+      subagent: snapSubagent({ id: 'sa-fresh', mode: 'fresh' }),
+    });
+    expect(s2.subagents['sa-fresh']?.mode).toBe('fresh');
+  });
+
   it('subagent_finished_updates_entry：finished 叠加终态快照（整条替换同 id 条目）', () => {
     let s = applySseEvent(empty, {
       type: 'subagent_started',
