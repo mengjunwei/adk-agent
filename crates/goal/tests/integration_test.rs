@@ -205,6 +205,7 @@ impl Rig {
             run_budget: GoalRunBudget::default(),
             target: AGENT.into(),
             wait_until_secs,
+            activity_hook: None,
         };
         let lifecycle = Arc::new(GoalLifecycle::new(
             goals.clone(),

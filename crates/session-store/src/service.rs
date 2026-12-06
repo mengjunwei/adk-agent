@@ -51,6 +51,11 @@ fn parse_session_key(value: &str) -> AppResult<Uuid> {
 pub struct DbSessionService {
     db: db_core::Database,
     transcript: transcript::TranscriptStore,
+    /// 会话级 agent_path 标注（subagent P3 Task 3）：notice run 执行期间由
+    /// activity hook set、认领端 clear（一次性窗口语义）——标注期内 append_event
+    /// 的行 agent_path 落标注值，供回放按来源过滤。Mutex 锁窗口仅取值/写值，
+    /// 无跨 await。
+    annotations: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, String>>,
 }
 
 /// AppError → AdkError 服务面粗映射（Session 组件；NotFound 优先于 Forbidden，
@@ -70,7 +75,39 @@ fn app_err(e: AppError) -> AdkError {
 
 impl DbSessionService {
     pub fn new(db: db_core::Database, transcript: transcript::TranscriptStore) -> Self {
-        Self { db, transcript }
+        Self {
+            db,
+            transcript,
+            annotations: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// 设置会话级 agent_path 标注（subagent notice run 认领窗口——activity hook
+    /// on_run_active 调用；已有标注被覆盖）。
+    pub fn set_event_annotation(&self, session_id: uuid::Uuid, value: &str) {
+        self.annotations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id, value.to_string());
+    }
+
+    /// 清除会话级标注（notice run 收尾——on_run_inactive 调用；此后 append_event
+    /// 的 agent_path 恢复空串）。
+    pub fn clear_event_annotation(&self, session_id: uuid::Uuid) {
+        self.annotations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
+    }
+
+    /// 读取当前标注（append_event 消费点；None → 空串——agent_path 列既有口径）。
+    fn annotation_for(&self, session_id: &uuid::Uuid) -> String {
+        self.annotations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn split_identity<'a>(
@@ -337,7 +374,7 @@ impl SessionService for DbSessionService {
 
     async fn append_event(&self, session_id: &str, event: Event) -> adk_core::Result<()> {
         let sid = parse_session_key(session_id).map_err(app_err)?;
-        let row = codec::event_to_row(&event, "");
+        let row = codec::event_to_row(&event, &self.annotation_for(&sid));
         self.transcript
             .append(sid, &mut vec![row])
             .await

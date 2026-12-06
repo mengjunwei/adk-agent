@@ -297,6 +297,7 @@ fn fast_cfg(worker_id: &str) -> GoalWorkerConfig {
         run_budget: GoalRunBudget::default(),
         target: AGENT.into(),
         wait_until_secs: None,
+        activity_hook: None,
     }
 }
 
