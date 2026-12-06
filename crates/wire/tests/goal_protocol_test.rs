@@ -77,6 +77,8 @@ fn goal_snapshot_roundtrip() {
 
 #[test]
 fn protocol_version_bumped() {
-    assert_eq!(wire::PROTOCOL_VERSION, 2u32, "加变体必须 bump 协议版本");
+    // 计数 3（df87908 BoardMessageArrived 变体 bump v3 时漏改本断言——goal P2
+    // Task 2 全量三绿验收发现的既有红测试连带修复，登记偏差）
+    assert_eq!(wire::PROTOCOL_VERSION, 3u32, "加变体必须 bump 协议版本");
     assert_eq!(wire::CAPABILITY_GOAL, "goal", "capabilities 能力名常量");
 }

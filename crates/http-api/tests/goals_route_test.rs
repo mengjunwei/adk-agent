@@ -415,14 +415,21 @@ async fn park_run(runs: &std::sync::Arc<dyn adk_core::DurableRunStore>, session:
         adk_core::Enqueued::Rejected { .. } => panic!("停靠轮 enqueue 不应被并发拒绝"),
     };
     let claimed = runs
-        .claim("goals", "route-test-worker", std::time::Duration::from_secs(30))
+        .claim(
+            "goals",
+            "route-test-worker",
+            std::time::Duration::from_secs(30),
+        )
         .await
         .unwrap_or_else(|e| panic!("claim 失败：{} {}", e.code, e.message));
     let claimed = claimed.unwrap_or_else(|| panic!("停靠轮应可被 claim"));
     runs.wait(&claimed.record.run_id, claimed.epoch, None)
         .await
         .unwrap_or_else(|e| panic!("wait 停靠失败：{} {}", e.code, e.message));
-    assert_eq!(claimed.record.run_id, run_id, "单轮队列 claim 应命中刚入队轮");
+    assert_eq!(
+        claimed.record.run_id, run_id,
+        "单轮队列 claim 应命中刚入队轮"
+    );
     run_id
 }
 
@@ -475,15 +482,15 @@ async fn approve_success_wakes_parked_goal_run() {
     // HTTP approve（callId 寻址回填成功）
     let app = http_api::build_router(state.clone());
     let req = Request::post(format!("/api/runs/{}/approve", Uuid::now_v7()))
-    .header(
-        "authorization",
-        format!("Bearer {}", signed_access_token(user)),
-    )
-    .header("content-type", "application/json")
-    .body(Body::from(
-        r#"{"approvalId":"call-wake-approve","approved":true}"#,
-    ))
-    .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(user)),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"approvalId":"call-wake-approve","approved":true}"#,
+        ))
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
     let resp = app
         .oneshot(req)
         .await
@@ -504,13 +511,15 @@ async fn approve_success_wakes_parked_goal_run() {
     );
 }
 
+// 语义锁定【goal P2 Task 2 有意变更，56bdb75"无人值守恒 4101"锁定解除；互审知会点，
+// 原测试名 ask_answer_text_channel_is_running_run_only_no_wake 按新语义修订留痕】：
+// ask-answer 扩停靠轮路径——answer_tx 缺失（非运行中 run）且窄 pending 存在时，
+// 文本收敛为窄决定 Approve{answer} 写等待表（decide 双寻址）+ wake 停靠轮 + 200
+// 成功回执；运行中 run 原语义不变（answer_tx 命中原路径优先，http_flow_test /
+// approvals_route_test 回归锁）。全链镜像与 call_id 寻址形态见
+// approvals_route_test::ask_answer_parked_round_fills_text_and_wakes。
 #[tokio::test]
-async fn ask_answer_text_channel_is_running_run_only_no_wake() {
-    // 语义锁定：ask-answer 文本通道按 request_id 查 waiting 表的 answer_tx
-    // （oneshot，仅运行中 run 的工具真实 await 时存在）——无人值守停靠轮场景
-    // 只有 pending 登记（无 answer_tx）→ submit 落 false → 4101 幂等回执，
-    // 且不 wake 停靠轮（无人值守 ask 的回填走 approve 端点 Decision 通道：
-    // 恢复轮重入 take_decision 取决定；文本通道语义见 goal P2 排期）。
+async fn ask_answer_parked_round_fills_text_via_decision_channel_and_wakes() {
     let (mut state, tenant, user, _store, runs) = state_with_goal().await;
     let session = insert_session(state.db.conn(), tenant, user).await;
     let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone(), tenant));
@@ -534,18 +543,42 @@ async fn ask_answer_text_channel_is_running_run_only_no_wake() {
         .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
     let status = resp.status();
     let json = body_json(resp).await;
-    assert_eq!(status, StatusCode::OK, "ask-answer 回执 HTTP 200，实际 {json}");
     assert_eq!(
-        json["code"], 4101,
-        "无 answer_tx（非运行中 run）→ 幂等丢弃，实际 {json}"
+        status,
+        StatusCode::OK,
+        "ask-answer 回执 HTTP 200，实际 {json}"
+    );
+    assert_eq!(
+        json["code"], 0,
+        "停靠轮路径（answer_tx 缺失）经决定通道成功回执，实际 {json}"
     );
 
-    // 停靠轮不被打扰：仍 Waiting + not_before=NULL（等 approve 决定通道唤醒）
-    let parked = runs
+    // 窄决定 Approve{answer} 落库（request_id 回落 decide 双寻址；文本经决定通道）
+    let taken = tools::ApprovalStore::take_decision(gate.as_ref(), "call-wake-ask")
+        .await
+        .ok()
+        .flatten();
+    match taken {
+        Some(tools::ApprovalDecision::Approve { answer }) => {
+            assert_eq!(
+                answer.as_deref(),
+                Some("文本答案"),
+                "文本经决定通道落库，实际 {answer:?}"
+            );
+        }
+        other => panic!("窄决定应为 Approve{{answer}}，实际 {other:?}"),
+    }
+
+    // wake 生效：停靠轮 not_before 置 now（pause 档唯一自动恢复入口）
+    let woken = runs
         .get(&run_id)
         .await
-        .unwrap_or_else(|e| panic!("get 停靠轮失败：{} {}", e.code, e.message))
-        .unwrap_or_else(|| panic!("停靠轮应存在"));
-    assert_eq!(parked.state, adk_core::RunState::Waiting);
-    assert!(parked.not_before.is_none(), "4101 幂等丢弃不 wake 停靠轮");
+        .unwrap_or_else(|e| panic!("get 恢复轮失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("恢复轮应存在"));
+    assert_eq!(woken.state, adk_core::RunState::Waiting);
+    assert!(
+        woken.not_before.is_some(),
+        "停靠轮回填必须 wake（not_before NULL→now），实际 {:?}",
+        woken.not_before
+    );
 }
