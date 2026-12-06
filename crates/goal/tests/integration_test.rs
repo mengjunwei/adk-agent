@@ -8,11 +8,12 @@
 //! 本文件以「decide + wake 两步显式串联」的测试内等价路径先行（spike
 //! `approve_and_wake` 模式）；钩子合入后端到端改走真路由，断言语义不变。
 //!
-//! 契约对齐（Task 10 执行期核对）：无人值守轮的 run 事件流不转发
-//! transcript+bus（`RunOutcomeSink` 无事件通道——session_events 写入仅在 attended
-//! 链的 agent::service EventSink），计划测试稿 "ApprovalRequested 已入 transcript"
-//! 不可达——审批挂起的可视化承载 = 审批域等待表（pending）+ goal paused 推送，
-//! 本文件按此契约断言（偏差登记 .superpowers/sdd/progress.md）。
+//! 契约对齐（Task 10 执行期核对）：无人值守轮的审批/工具过程类 SSE 事件不转发
+//! transcript+bus（`RunOutcomeSink` 无事件通道；runner 自身仍按会话历史语义持久化
+//! user/model 事件到 session_events——transcript 回放完整），计划测试稿
+//! "ApprovalRequested 已入 transcript" 不可达——审批挂起的可视化承载 = 审批域等待表
+//! （pending）+ goal paused 推送，本文件按此契约断言（偏差登记
+//! .superpowers/sdd/progress.md）。
 //!
 //! 断言形态纪律：panic! 宏 / unwrap_or_default / is_ok，禁 unwrap/expect。
 use std::sync::Arc;
@@ -455,8 +456,8 @@ async fn e2e_pause_mode_full_loop() {
 
     // ② 工具 hold 停靠（pause 档）：goal paused + 原因 + run Waiting +
     //    checkpoint(expires_at=None 无时限等人工) + 审批 pending 恰一条
-    //   （无人值守轮不落 session_events——审批挂起的可视化承载即等待表 + paused
-    //    推送，模块头契约对齐说明）
+    //   （无人值守轮的审批过程事件不转发 SSE——审批挂起的可视化承载即等待表 +
+    //    paused 推送；runner 仍持久化 user/model 历史事件，模块头契约对齐说明）
     let paused = wait_goal_status(&rig, &snap.goal_id, "paused").await;
     if paused
         .pause_reason
