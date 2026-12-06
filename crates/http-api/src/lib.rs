@@ -115,9 +115,14 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             "/api/sessions/{id}/goal",
             get(routes::goals::get_goal).patch(routes::goals::patch_goal),
         )
-        // 审批回填（契约 A 唯一入口 AgentService::approve）与 ask 文本回填
+        // 审批回填（契约 A 唯一入口 AgentService::approve）、ask 文本回填与
+        // 等待表只读列举（goal P2 Task 2：无人值守轮审批卡寻址键的 REST 兜底）
         .route("/api/runs/{run_id}/approve", post(routes::run::approve))
         .route("/api/ask-answer", post(routes::run::ask_answer))
+        .route(
+            "/api/sessions/{id}/approvals",
+            get(routes::run::list_session_approvals),
+        )
         // 上传与归属校验代理读（放宽 axum 默认 2MB body limit 仅限本路由：
         // artifact::MAX_UPLOAD_BYTES=20MB + multipart 封装头部余量，超限判定由
         // artifacts.store 落 4501 + 413 改判——axum 层截断会绕过统一信封）

@@ -884,7 +884,7 @@ async fn wake_session_parked_wakes_parked_run_by_session_key() {
         .lifecycle
         .wake_session_parked(&session.to_string())
         .await
-        .expect("wake_session_parked 不应失败");
+        .unwrap_or_else(|e| panic!("wake_session_parked 不应失败: {e}"));
     if woken != 1 {
         panic!("session 停靠轮应恰 wake 1 个，实际 {woken}");
     }
@@ -916,7 +916,7 @@ async fn wake_session_parked_ignores_sessions_without_parked_runs() {
         .lifecycle
         .wake_session_parked(&empty_session.to_string())
         .await
-        .expect("无 run 会话不应失败");
+        .unwrap_or_else(|e| panic!("无 run 会话不应失败: {e}"));
     if woken != 0 {
         panic!("无停靠轮会话应返回 0，实际 {woken}");
     }
@@ -929,7 +929,7 @@ async fn wake_session_parked_ignores_sessions_without_parked_runs() {
         .lifecycle
         .wake_session_parked(&queued_session.to_string())
         .await
-        .expect("仅 Queued 轮会话不应失败");
+        .unwrap_or_else(|e| panic!("仅 Queued 轮会话不应失败: {e}"));
     if woken != 0 {
         panic!("Queued 轮不应被 wake（本就待认领），实际 {woken}");
     }

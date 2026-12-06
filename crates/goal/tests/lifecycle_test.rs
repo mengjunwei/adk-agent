@@ -1,10 +1,11 @@
-//! goal 生命周期编排测试（Task 7 + 审查修复轮）。
+//! goal 生命周期编排测试（Task 7 + 审查修复轮 + P2 Task 4）。
 //!
 //! 覆盖计划 10 个场景：start_goal 首轮入队（snake_case input 键）、单轮预算取窄、
 //! 续跑 prompt 纯函数、完成轮续跑链、记账触顶 budget_limited 停链、连击置 blocked、
 //! 进展清零不误伤、两段式记账重放安全、审批停靠后 resume 续跑、取消轮记账不续跑；
 //! 修复轮追加：记账 Err 回滚 finished 位重试不丢（测试 11）、token_budget ≤ 0
-//! 拒绝（测试 12）。
+//! 拒绝（测试 12）；P2 Task 4 追加：轮簿 TTL 清扫（测试 14，可拨动轮簿时钟）、
+//! blocked 解除续跑专项（测试 15，triage ②-8）。
 //!
 //! 断言形态纪律：panic! 宏 / unwrap_or_default / is_ok，禁 unwrap/expect。
 //! 会话走 session-store 真实持久路径（DbSessionService + test_sqlite）——Task 6
@@ -83,6 +84,22 @@ struct Rig {
 
 impl Rig {
     async fn new(responses: impl IntoIterator<Item = ScriptedResponse>) -> Self {
+        Self::assemble(responses, None).await
+    }
+
+    /// 可拨动轮簿时钟形态（books 清扫测试用；生产恒 `Instant::now`——清扫只在
+    /// 活跃 run 的 on_started 驱动，测试拨针替代真实等待 TTL）。
+    async fn new_with_book_clock(
+        responses: impl IntoIterator<Item = ScriptedResponse>,
+        book_clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
+    ) -> Self {
+        Self::assemble(responses, Some(book_clock)).await
+    }
+
+    async fn assemble(
+        responses: impl IntoIterator<Item = ScriptedResponse>,
+        book_clock: Option<Arc<dyn Fn() -> std::time::Instant + Send + Sync>>,
+    ) -> Self {
         // 业务库：goals/sessions/tenants/users 全表迁移
         let db = match db_core::Database::test_sqlite().await {
             Ok(db) => db,
@@ -125,13 +142,23 @@ impl Rig {
         let runs = Arc::new(runs);
         let goals = Arc::new(GoalStore::new(db.clone()));
         let updates = Arc::new(GoalRecorder(Mutex::new(Vec::new())));
-        let lifecycle = Arc::new(GoalLifecycle::new(
-            goals.clone(),
-            runs.clone() as Arc<dyn DurableRunStore>,
-            sessions.clone(),
-            updates.clone() as Arc<dyn GoalEventSink>,
-            lc_cfg(),
-        ));
+        let lifecycle = Arc::new(match book_clock {
+            Some(clock) => GoalLifecycle::new(
+                goals.clone(),
+                runs.clone() as Arc<dyn DurableRunStore>,
+                sessions.clone(),
+                updates.clone() as Arc<dyn GoalEventSink>,
+                lc_cfg(),
+            )
+            .with_book_clock(clock),
+            None => GoalLifecycle::new(
+                goals.clone(),
+                runs.clone() as Arc<dyn DurableRunStore>,
+                sessions.clone(),
+                updates.clone() as Arc<dyn GoalEventSink>,
+                lc_cfg(),
+            ),
+        });
         Self {
             db,
             runs,
@@ -313,6 +340,8 @@ fn ctx(run_id: &str, goal_id: &str, session: &str) -> RunContext {
         tenant_id: Some(TENANT.into()),
         user_id: USER.into(),
         session_id: Some(session.into()),
+        // goal 形态（lifecycle enqueue）不带 source 判别键——缺省 None 兼容
+        source: None,
     }
 }
 
@@ -1092,6 +1121,172 @@ async fn rejects_non_positive_token_budget() {
         panic!(
             "被拒绝的 start_goal 不应入队任何 run，实际 {} 条",
             rig.queue_runs().await.len()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 14（Task 4 轮簿清扫）：终态条目超 TTL 后由下一次 on_started 清扫移除
+// ——TTL 即重放保护窗口：窗口内 on_finished 重放仍被 finished 位拦截（既有
+// two_phase 语义回归）；窗口外迟到重放视为异常路径（旧条目已清，重新记账）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn books_sweep_after_ttl() {
+    // 可拨动轮簿时钟（base+毫秒偏移，只前进——与真实时间单调性一致）
+    let offset_ms = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let base = std::time::Instant::now();
+    let off = offset_ms.clone();
+    let clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync> = Arc::new(move || {
+        base + std::time::Duration::from_millis(
+            u64::try_from(off.load(std::sync::atomic::Ordering::SeqCst).max(0)).unwrap_or(0),
+        )
+    });
+    let rig = Rig::new_with_book_clock(Vec::new(), clock).await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "轮簿清扫目标", None).await;
+    let goal_id = snap.goal_id.clone();
+    let c = ctx("run-sweep", &goal_id, &session.to_string());
+
+    // 第一遍收尾：记账 100 + 续跑入队（finished 置位 + 基线 commit 推进）
+    if let Err(e) = rig.lifecycle.on_usage(&c, 100).await {
+        panic!("on_usage 失败：{e}");
+    }
+    if let Err(e) = rig
+        .lifecycle
+        .on_finished(&c, &RunEnd::Completed(json!({ "text": "完成" })), 100)
+        .await
+    {
+        panic!("on_finished 失败：{e}");
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.tokens_used != 100 {
+        panic!("首次收尾应记账 100，实际 {}", goal.tokens_used);
+    }
+    if rig.queue_runs().await.len() != 2 {
+        panic!(
+            "完成轮应续跑一条新 run，实际队列 {} 条",
+            rig.queue_runs().await.len()
+        );
+    }
+
+    // TTL 内重放拦截（清扫不得破坏重放保护——two_phase 语义回归）
+    if let Err(e) = rig
+        .lifecycle
+        .on_finished(&c, &RunEnd::Completed(json!({ "text": "完成" })), 100)
+        .await
+    {
+        panic!("TTL 内重放调用不应报错：{e}");
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.tokens_used != 100 {
+        panic!("TTL 内重放不得双计，实际 {}", goal.tokens_used);
+    }
+    if rig.queue_runs().await.len() != 2 {
+        panic!(
+            "TTL 内重放不得重复续跑，实际队列 {} 条",
+            rig.queue_runs().await.len()
+        );
+    }
+
+    // 拨针超 TTL（BOOK_TTL=10 分钟 → 拨 11 分钟）后下一次 on_started 触发清扫
+    //（框架 requeue 走新 attempt 的 on_started 重置路径——清扫的驱动点）
+    offset_ms.store(11 * 60 * 1000, std::sync::atomic::Ordering::SeqCst);
+    if let Err(e) = rig.lifecycle.on_started(&c).await {
+        panic!("on_started 失败：{e}");
+    }
+    // 清扫生效的可观察面：旧条目（finished 位）已移除，迟到重放不被拦截——
+    // 异常路径语义：重新记账（delta 相对零基线重算）
+    if let Err(e) = rig
+        .lifecycle
+        .on_finished(&c, &RunEnd::Completed(json!({ "text": "完成" })), 100)
+        .await
+    {
+        panic!("窗口外迟到重放调用不应报错：{e}");
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.tokens_used != 200 {
+        panic!(
+            "清扫后迟到重放应证明旧条目已移除（重新记账 → tokens_used=200），实际 {}",
+            goal.tokens_used
+        );
+    }
+    if rig.queue_runs().await.len() != 3 {
+        panic!(
+            "清扫后迟到重放应证明旧条目已移除（续跑再触发 → 队列 3 条），实际 {} 条",
+            rig.queue_runs().await.len()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 15（Task 4 / triage ②-8）：blocked 解除路径专项——连击置 blocked 后
+// resume_goal 解除（update active）+ 续跑轮入队（预算回落兜底复用 resume_goal
+// 既有断言形态：无预算 goal 解除后恒 active）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn resume_blocked_goal_reenqueues() {
+    let rig = Rig::new(Vec::new()).await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "连击解除目标", None).await;
+    let goal_id = snap.goal_id.clone();
+
+    // 连击置 blocked（threshold=3：三轮零进展，测试 6 同款手工驱动形态）
+    for round in 0..3 {
+        let c = ctx(&format!("run-blk-{round}"), &goal_id, &session.to_string());
+        if let Err(e) = rig.lifecycle.on_progress(&c, false).await {
+            panic!("on_progress 失败：{e}");
+        }
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.status != "blocked" {
+        panic!("连击达阈值应置 blocked，实际 {}", goal.status);
+    }
+    if rig.queue_runs().await.len() != 1 {
+        panic!(
+            "blocked 前置：队列应只有首轮 run，实际 {} 条",
+            rig.queue_runs().await.len()
+        );
+    }
+
+    // resume_goal 解除 blocked：update active + 续跑轮入队（triage ②-8 专项）
+    let resumed = match rig.lifecycle.resume_goal(uid(&goal_id)).await {
+        Ok(Some(s)) => s,
+        Ok(None) => panic!("resume_goal 应命中既有 goal"),
+        Err(e) => panic!("resume_goal 失败：{e}"),
+    };
+    if resumed.status != "active" {
+        panic!(
+            "resume 后应 active（blocked 解除），实际 {}",
+            resumed.status
+        );
+    }
+    if resumed.pause_reason.is_some() {
+        panic!(
+            "blocked 无 pause_reason，resume 后也不应出现，实际 {:?}",
+            resumed.pause_reason
+        );
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.status != "active" {
+        panic!("解除应落库 active，实际 {}", goal.status);
+    }
+    // 续跑轮：幂等键 goal:{{id}}:2（bump_run_seq 仅 active——解除后才可 bump）
+    let runs = rig.queue_runs().await;
+    let queued: Vec<_> = runs
+        .iter()
+        .filter(|r| {
+            r.state == RunState::Queued
+                && r.idempotency_key.as_deref() == Some(format!("goal:{goal_id}:2").as_str())
+        })
+        .collect();
+    if queued.len() != 1 {
+        panic!(
+            "blocked 解除应续跑恰一条新 run（幂等键 goal:{{id}}:2），实际队列 {:?}",
+            runs.iter()
+                .map(|r| (r.state, r.idempotency_key.clone()))
+                .collect::<Vec<_>>()
         );
     }
 }

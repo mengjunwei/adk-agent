@@ -2,7 +2,21 @@
 //! 全栈路径需要 PG + Redis + S3（CI cluster 矩阵容器；D9：集群共享 DB 以 PG 先行），
 //! 设 ADK_TEST_CLUSTER=1 才执行。仅 feature "cluster" 下编译（solo 整文件置空，
 //! `cargo test --workspace` 默认面不引用 cluster_setup）。
+//! goal P2 Task 6 追加：D9 双租约划界回归锁（SQLite 夹具，无外部容器依赖）。
 #![cfg(feature = "cluster")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_agent::LlmAgentBuilder;
+use adk_core::{DurableRunStore, Enqueued, Llm, NewRun, RunFilter, RunState};
+use adk_model::{ScriptedLlm, ScriptedResponse};
+use adk_runner::Runner;
+use adk_session::SqliteRunStore;
+use config::{GoalApprovalMode, GoalRunBudget, GoalSection};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 fn missing_node_id_cfg() -> config::AppConfig {
     // cluster 合法段组合（§5.5 交叉校验：cluster 必须 mysql/postgres + s3 + redis）——
@@ -30,6 +44,10 @@ fn missing_node_id_cfg() -> config::AppConfig {
         cluster: Some(config::ClusterSection::default()),
         goal: None,
         telemetry: Default::default(),
+        // scheduler/board 域（对方分支新增段）：默认关闭档——本夹具只穿 validate
+        // 到达目标失败步，域段缺席语义与装配面无关
+        scheduler: Default::default(),
+        board: Default::default(),
     }
 }
 
@@ -157,4 +175,306 @@ async fn cluster_stack_reaches_ready() {
         "优雅关停必须在超时内完成"
     );
     remove_env("ADK_NODE_ID");
+}
+
+// ---------------------------------------------------------------------------
+// 用例（goal P2 Task 6）：D9 双租约划界回归锁——goal 无人值守轮不占会话租约。
+//
+// cluster 装配形态的最小同构面（serve_cluster 第 5/8 步）：lease store 与 goal
+// 装配并存、共用同一业务库实例。断言两层语义：
+// ① goal worker claim 执行轮全程不 acquire 会话租约（leases 表 session:{id} 键
+//    只服务 attended run——agent::service 收尾显式 release；cluster 面经
+//    NodeScopedSessionLease 装饰器进 AgentDeps；goal 轮的执行权由 adk_runs lease
+//    管——claim 单赢家 + epoch fencing，与 leases/session_assignments 无关，
+//    goals 表不带任何租约列）；
+// ② 同会话 attended run 持约中，无人值守轮照常认领执行（不同租约域互不阻塞；
+//    concurrency_key 串行只约束 run 层不并发双跑），且 goal 侧不触碰他人租约。
+// SQLite 夹具，无外部容器依赖（-p 单跑纪律：`cargo test -p server-core
+// --features cluster --test cluster_setup_test`）。
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn goal_unattended_run_does_not_acquire_session_lease() {
+    const D9_QUEUE: &str = "goal-d9-q";
+    // 业务库（goals/sessions/tenants/users 全表迁移 + 父行造数；lease 行同库）
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("夹具失败：{e:?}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("业务库迁移失败：{e:?}"));
+    let tenant = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    for (sql, values) in [
+        (
+            "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("goal-d9".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        (
+            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(owner)),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("goal-d9-tester".into())),
+                sea_orm::Value::String(Some("hash".into())),
+                sea_orm::Value::String(Some("goal 双租约划界测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+    ] {
+        use sea_orm::ConnectionTrait;
+        if db
+            .conn()
+            .execute_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Sqlite,
+                sql,
+                values,
+            ))
+            .await
+            .is_err()
+        {
+            panic!("租户/属主父行造数失败");
+        }
+    }
+    let lease_store = Arc::new(lease::LeaseStore::new(db.clone()));
+    let session = Uuid::now_v7();
+    let session_key = agent::StoreSessionLease::key(session);
+
+    // is_held 活性自检（防恒 false 假通过）：acquire → held → release → 空
+    let probe = lease_store
+        .acquire(&session_key, "d9-probe", Duration::from_secs(60))
+        .await
+        .unwrap_or_else(|e| panic!("自检 acquire 失败：{e}"));
+    let guard = match probe {
+        Some(g) => g,
+        None => panic!("空库自检 acquire 必须成功持有"),
+    };
+    assert!(
+        lease_store.is_held(&session_key).await,
+        "自检：acquire 后 is_held 必须为 true"
+    );
+    lease_store
+        .release(&guard)
+        .await
+        .unwrap_or_else(|e| panic!("自检 release 失败：{e}"));
+    assert!(
+        !lease_store.is_held(&session_key).await,
+        "自检：release 后 is_held 必须为 false"
+    );
+
+    // goal 装配（ScriptedLlm 两轮各 usage=5、token_budget=10——两轮记账触顶
+    // budget_limited 停链，goal_assembly_test 用例 3 同款节奏）
+    let root = std::env::temp_dir().join(format!("goal-d9-obj-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let objects = storage::ObjectStorage::new(&config::StorageSection {
+        backend: "local".into(),
+        endpoint: root.display().to_string(),
+        bucket: String::new(),
+    })
+    .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), objects),
+    ));
+    let file = std::env::temp_dir().join(format!("goal-d9-runs-{}.db", Uuid::now_v7().simple()));
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        file.to_string_lossy().replace('\\', "/")
+    );
+    let store = SqliteRunStore::new(&url)
+        .await
+        .unwrap_or_else(|e| panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message));
+    store
+        .migrate()
+        .await
+        .unwrap_or_else(|e| panic!("adk_runs 迁移失败：{} {}", e.code, e.message));
+    let runs: Arc<dyn DurableRunStore> = Arc::new(store);
+    let llm = Arc::new(ScriptedLlm::new(
+        "goal-d9-llm",
+        [
+            // goal 两轮（各 usage=5，记账触顶 budget_limited 停链）
+            ScriptedResponse::text("划界首轮回答").with_usage(adk_core::UsageMetadata {
+                total_token_count: 5,
+                ..adk_core::UsageMetadata::default()
+            }),
+            ScriptedResponse::text("划界续跑回答").with_usage(adk_core::UsageMetadata {
+                total_token_count: 5,
+                ..adk_core::UsageMetadata::default()
+            }),
+            // 并存段 board 形态 run 消费（同会话同 worker 同模型——脚本余量防
+            // 恢复判定重试多耗；首轮成功即 Completed）
+            ScriptedResponse::text("drain done 1"),
+            ScriptedResponse::text("drain done 2"),
+            ScriptedResponse::text("drain done 3"),
+        ],
+    ));
+    let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
+        let runs = runs.clone();
+        let sessions = sessions.clone();
+        let llm = llm.clone();
+        let app_name = tenant.to_string();
+        Arc::new(move || {
+            let agent = LlmAgentBuilder::new("goal_d9_agent")
+                .instruction("按脚本回答。")
+                .model(llm.clone() as Arc<dyn Llm>)
+                .build()
+                .map_err(|e| util::AppError::Internal(format!("LlmAgent 构建失败：{e}")))?;
+            Runner::builder()
+                .app_name(app_name.clone())
+                .agent(Arc::new(agent))
+                .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
+                .durable_run_store(runs.clone())
+                .build()
+                .map_err(|e| {
+                    util::AppError::Internal(format!("Runner 构建失败：{} {}", e.code, e.message))
+                })
+        })
+    };
+    let section = GoalSection {
+        enabled: true,
+        queue: D9_QUEUE.into(),
+        workers: 1,
+        lease_ttl_secs: 5,
+        poll_interval_ms: 50,
+        heartbeat_interval_secs: 1,
+        max_attempts: 3,
+        approval_mode: GoalApprovalMode::Pause,
+        wait_expires_secs: 3600,
+        run_budget: GoalRunBudget::default(),
+        empty_run_blocked_threshold: 3,
+    };
+    let cfg = config::AppConfig {
+        goal: Some(section),
+        ..config::AppConfig::default()
+    };
+    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let input = server_core::GoalAssemblyInput {
+        cfg: &cfg,
+        db: Arc::new(db.clone()),
+        storage: storage::ObjectStorage::new(&config::StorageSection::default())
+            .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
+        bus,
+        runs: runs.clone(),
+        runner_factory: factory,
+    };
+    let shutdown = CancellationToken::new();
+    let assembly = server_core::assemble_goal(input, shutdown.clone())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("enabled 装配必须产出 GoalAssembly"));
+
+    // ① goal 轮排空：start_goal → 两轮记账触顶 budget_limited 停链
+    let snap = assembly
+        .lifecycle
+        .start_goal(tenant, &owner.to_string(), session, "划界目标", Some(10))
+        .await
+        .unwrap_or_else(|e| panic!("start_goal 失败：{e}"));
+    let goal_uid = Uuid::parse_str(&snap.goal_id).unwrap_or_default();
+    let drained = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let st = assembly
+                .store
+                .get(goal_uid)
+                .await
+                .ok()
+                .flatten()
+                .map(|g| g.status)
+                .unwrap_or_default();
+            if st != "active" {
+                return st;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    match drained {
+        Ok(st) if st == "budget_limited" => {}
+        other => panic!("15s 内应排空至 budget_limited 停链，实际 {other:?}"),
+    }
+    // run 正常完成（排空证据）：无运行态残留（收尾态不锁具体变体——两轮预算
+    // 收尾 Completed / Failed{retryable} requeue 均合规）
+    let all = runs
+        .list(RunFilter::default().queue(D9_QUEUE))
+        .await
+        .unwrap_or_else(|e| panic!("runs.list 失败：{} {}", e.code, e.message));
+    for record in &all {
+        if matches!(
+            record.state,
+            RunState::Queued | RunState::Running | RunState::Waiting
+        ) {
+            panic!(
+                "排空后不得有运行态残留：{} {:?}",
+                record.run_id, record.state
+            );
+        }
+    }
+    // D9 划界断言：goal 全程未占会话租约
+    assert!(
+        !lease_store.is_held(&session_key).await,
+        "无人值守轮不得占会话租约（leases 表 session 键全程无主）"
+    );
+
+    // ② 并存段：同会话 attended run 持约中（模拟 AgentService 执行期持有），
+    // 无人值守轮照常认领执行，且不触碰他人租约
+    let attended = lease_store
+        .acquire(&session_key, "attended-sim", Duration::from_secs(60))
+        .await
+        .unwrap_or_else(|e| panic!("模拟 attended acquire 失败：{e}"));
+    let attended_guard = match attended {
+        Some(g) => g,
+        None => panic!("模拟 attended 持约必须成功"),
+    };
+    let run = NewRun::new(
+        D9_QUEUE,
+        tenant.to_string(),
+        owner.to_string(),
+        "goal",
+        json!({ "source": "board", "text": "drain", "chain_depth": 1 }),
+    )
+    .with_session_id(session.to_string());
+    let board_run_id = match runs.enqueue(run).await {
+        Ok(Enqueued::Created(record)) | Ok(Enqueued::Existing(record)) => record.run_id,
+        other => panic!("enqueue 应 Created/Existing，实际 {other:?}"),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let states = runs
+            .list(RunFilter::default().queue(D9_QUEUE))
+            .await
+            .unwrap_or_else(|e| panic!("runs.list 失败：{} {}", e.code, e.message));
+        let board_state = states
+            .iter()
+            .find(|r| r.run_id == board_run_id)
+            .map(|r| r.state);
+        if board_state == Some(RunState::Completed) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("15s 内持约并存的无人值守轮未完成，实际 {board_state:?}（全部 {states:?}）");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        lease_store.is_held(&session_key).await,
+        "无人值守轮执行不得触碰 attended 持有的会话租约"
+    );
+    lease_store
+        .release(&attended_guard)
+        .await
+        .unwrap_or_else(|e| panic!("attended guard 释放失败：{e}"));
+
+    // 关停协作：cancel 后 worker 任务在限期内退出
+    shutdown.cancel();
+    for handle in assembly.workers {
+        let exited = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        assert!(exited, "worker 任务必须随 shutdown 限时退出");
+    }
 }

@@ -150,7 +150,11 @@ impl BoardDispatcher {
             channel: n.channel.clone(),
             preview: n.preview.clone(),
         };
-        if let Err(e) = self.bus.publish_session_event(n.target_session, event).await {
+        if let Err(e) = self
+            .bus
+            .publish_session_event(n.target_session, event)
+            .await
+        {
             tracing::warn!(error = %e, target = %n.target_session, "BoardMessageArrived 发布失败（落板兜底）");
         }
     }

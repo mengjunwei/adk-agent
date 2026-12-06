@@ -95,9 +95,11 @@ async fn applied_migration_version_recorded() {
         .await
         .map(|v| v.len())
         .unwrap_or(0);
+    // 计数 3（6614cfb board 域迁移追加 m20251206_000002_board 时漏改本断言——
+    // goal P2 Task 2 全量三绿验收发现的既有红测试连带修复，登记偏差）
     assert_eq!(
-        applied, 2,
-        "恰好两个已应用版本（m20250101_000001_init + m20261206_000001_goals）"
+        applied, 3,
+        "恰好三个已应用版本（m20250101_000001_init + m20261206_000001_goals + m20251206_000002_board）"
     );
 }
 

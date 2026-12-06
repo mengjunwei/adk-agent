@@ -1,17 +1,20 @@
 //! goal 装配接线测试（Task 9）：disabled 全链零装配（capabilities 无 goal）/
 //! enabled serve 上报能力位（生产工厂经 DB 模型行解析）/ enabled 函数级装配
-//! worker 排空入队轮 + GoalUpdated 经 bus 可订阅（等价路径断言）。
+//! worker 排空入队轮 + GoalUpdated 经 bus 可订阅（等价路径断言）/
+//! workers=2 多 worker 并行 claim 互斥（Task 5 装配级验证）。
 //! 断言形态纪律：panic! 宏 / unwrap_or_default / is_ok，禁 unwrap/expect。
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
-use adk_core::{DurableRunStore, Llm, RunFilter};
+use adk_core::{DurableRunStore, Enqueued, Llm, NewRun, RunFilter, RunState, Tool, ToolContext};
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
 use adk_session::SqliteRunStore;
 use config::{GoalRunBudget, GoalSection};
 use sea_orm::{ActiveModelTrait, Set};
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -489,6 +492,307 @@ async fn goal_enabled_worker_drains_enqueued_run() {
     );
 
     // 关停协作：cancel 后 worker 任务在限期内退出
+    shutdown.cancel();
+    for handle in assembly.workers {
+        let exited = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        assert!(exited, "worker 任务必须随 shutdown 限时退出");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 用例 4（P2 Task 5）：多 worker 装配验证——workers=2 装配 → 4 条 consume run
+// 并行 claim 互斥执行（无同 (run_id, epoch) 重复执行）+ 运行中租约 owner 两值
+// 区分（worker_id 后缀 -0/-1 唯一；终态记录 owner 清 NULL——运行态采样观测）。
+// ---------------------------------------------------------------------------
+
+/// 慢工具：拉长单 run 执行窗（300ms，远大于对方 poll 间隔 50ms 的两轮），保证
+/// 两 worker 执行期重叠、队列剩余 run 由空闲方认领——lease_owner 两值区分的
+/// 确定性来源。
+struct AsmSlowTool;
+
+#[async_trait::async_trait]
+impl Tool for AsmSlowTool {
+    fn name(&self) -> &str {
+        "slow_tool"
+    }
+    fn description(&self) -> &str {
+        "Test slow tool: delay before returning"
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(json!({ "ok": true, "echo": args }))
+    }
+}
+
+#[tokio::test]
+async fn two_workers_claim_concurrently_single_winner() {
+    const ASM_QUEUE: &str = "goal-asm-multi-q";
+    // 业务库（goals/sessions/tenants/users 全表迁移 + 父行造数）
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("夹具失败：{e:?}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("业务库迁移失败：{e:?}"));
+    let tenant = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    for (sql, values) in [
+        (
+            "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("goal-asm-multi".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        (
+            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(owner)),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("goal-asm-multi-tester".into())),
+                sea_orm::Value::String(Some("hash".into())),
+                sea_orm::Value::String(Some("goal 多 worker 测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+    ] {
+        use sea_orm::ConnectionTrait;
+        if db
+            .conn()
+            .execute_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Sqlite,
+                sql,
+                values,
+            ))
+            .await
+            .is_err()
+        {
+            panic!("租户/属主父行造数失败");
+        }
+    }
+    // 对象存储（local 临时目录）+ 真实持久会话路径
+    let root = std::env::temp_dir().join(format!("goal-asm-multi-obj-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let objects = storage::ObjectStorage::new(&config::StorageSection {
+        backend: "local".into(),
+        endpoint: root.display().to_string(),
+        bucket: String::new(),
+    })
+    .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), objects),
+    ));
+    // run store：独立 SQLite 文件（双池裁决）
+    let file = std::env::temp_dir().join(format!(
+        "goal-asm-multi-runs-{}.db",
+        Uuid::now_v7().simple()
+    ));
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        file.to_string_lossy().replace('\\', "/")
+    );
+    let store = SqliteRunStore::new(&url)
+        .await
+        .unwrap_or_else(|e| panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message));
+    store
+        .migrate()
+        .await
+        .unwrap_or_else(|e| panic!("adk_runs 迁移失败：{} {}", e.code, e.message));
+    let runs: Arc<dyn DurableRunStore> = Arc::new(store);
+    // ScriptedLlm：4 run × [fc(slow_tool) → text]，每 run 恰两次模型调用——
+    // 请求总数是「无重复执行」的次级观测面
+    let mut responses = Vec::new();
+    for i in 1..=4 {
+        responses.push(ScriptedResponse::function_call(
+            "slow_tool",
+            json!({ "n": i }),
+        ));
+        responses.push(ScriptedResponse::text(format!("consume done {i}")));
+    }
+    let llm = Arc::new(ScriptedLlm::new("goal-asm-multi-llm", responses));
+    // 工厂：挂慢工具（执行窗拉长的确定性来源）；每 worker 独建 Runner 共享 llm
+    let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
+        let runs = runs.clone();
+        let sessions = sessions.clone();
+        let llm = llm.clone();
+        let app_name = tenant.to_string();
+        Arc::new(move || {
+            let agent = LlmAgentBuilder::new("goal_asm_agent")
+                .instruction("按脚本回答。")
+                .model(llm.clone() as Arc<dyn Llm>)
+                .tool(Arc::new(AsmSlowTool) as Arc<dyn Tool>)
+                .build()
+                .map_err(|e| util::AppError::Internal(format!("LlmAgent 构建失败：{e}")))?;
+            Runner::builder()
+                .app_name(app_name.clone())
+                .agent(Arc::new(agent))
+                .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
+                .durable_run_store(runs.clone())
+                .build()
+                .map_err(|e| {
+                    util::AppError::Internal(format!("Runner 构建失败：{} {}", e.code, e.message))
+                })
+        })
+    };
+
+    // workers=2 装配
+    let mut section = goal_enabled_section();
+    section.queue = ASM_QUEUE.into();
+    section.workers = 2;
+    let cfg = config::AppConfig {
+        goal: Some(section),
+        ..config::AppConfig::default()
+    };
+    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    let input = server_core::GoalAssemblyInput {
+        cfg: &cfg,
+        db: Arc::new(db.clone()),
+        storage: storage::ObjectStorage::new(&config::StorageSection::default())
+            .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
+        bus,
+        runs: runs.clone(),
+        runner_factory: factory,
+    };
+    let shutdown = CancellationToken::new();
+    let assembly = server_core::assemble_goal(input, shutdown.clone())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("enabled 装配必须产出 GoalAssembly"));
+    if assembly.workers.len() != 2 {
+        panic!(
+            "workers=2 装配应产出两个 worker 任务，实际 {}",
+            assembly.workers.len()
+        );
+    }
+
+    // 运行中租约 owner 采样（FINISH 清空终态 owner——Running 态是唯一观测窗口）
+    let owners: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sampler = {
+        let owners = owners.clone();
+        let runs = runs.clone();
+        tokio::spawn(async move {
+            loop {
+                let running = runs
+                    .list(
+                        RunFilter::default()
+                            .queue(ASM_QUEUE)
+                            .states([RunState::Running]),
+                    )
+                    .await
+                    .unwrap_or_default();
+                {
+                    let mut held = owners.lock().unwrap_or_else(|e| e.into_inner());
+                    for record in running {
+                        if let Some(o) = record.lease_owner {
+                            held.push(o);
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+
+    // enqueue 4 条 consume run（board 形态 input；各自独立会话——无同会话串行干扰）
+    let mut run_ids = Vec::new();
+    for i in 1..=4 {
+        let run = NewRun::new(
+            ASM_QUEUE,
+            tenant.to_string(),
+            owner.to_string(),
+            "goal",
+            json!({ "source": "board", "text": format!("drain {i}"), "chain_depth": 1 }),
+        )
+        .with_session_id(Uuid::now_v7().to_string());
+        match runs.enqueue(run).await {
+            Ok(Enqueued::Created(record)) | Ok(Enqueued::Existing(record)) => {
+                run_ids.push(record.run_id);
+            }
+            other => panic!("enqueue 应 Created/Existing，实际 {other:?}"),
+        }
+    }
+    if run_ids.len() != 4 {
+        panic!("应入队 4 条 run，实际 {}", run_ids.len());
+    }
+
+    // 等 4 run 全部 Completed（15s；慢工具执行窗 ~300ms/run，两 worker 并行充裕）
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let all = runs
+            .list(RunFilter::default().queue(ASM_QUEUE))
+            .await
+            .unwrap_or_else(|e| panic!("runs.list 失败：{} {}", e.code, e.message));
+        let done = all
+            .iter()
+            .filter(|r| r.state == RunState::Completed)
+            .count();
+        if done == 4 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "15s 内 4 run 未全部完成，实际 {:?}",
+                all.iter()
+                    .map(|r| (r.run_id.clone(), r.state, r.attempt))
+                    .collect::<Vec<_>>()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sampler.abort();
+
+    // 无同 (run_id, epoch) 重复执行：每 run 恰一次 claim（fencing epoch=1）
+    let all = runs
+        .list(RunFilter::default().queue(ASM_QUEUE))
+        .await
+        .unwrap_or_else(|e| panic!("runs.list 失败：{} {}", e.code, e.message));
+    for record in &all {
+        if record.lease_epoch != 1 {
+            panic!(
+                "run {} 应恰 claim 一次（epoch=1），实际 {}",
+                record.run_id, record.lease_epoch
+            );
+        }
+    }
+    // 次级观测面：模型请求总数 = 4 run × 2 调用（重复执行会推高）
+    let calls = llm.requests().len();
+    if calls != 8 {
+        panic!("4 run × 2 调用应恰 8 次模型请求，实际 {calls}");
+    }
+
+    // 租约 owner 两值区分（worker_id 后缀 -0/-1 唯一、同一 base）
+    let held = owners.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let distinct: HashSet<String> = held.into_iter().collect();
+    if distinct.len() != 2 {
+        panic!("运行中 lease_owner 应恰两个 worker 标识，实际 {distinct:?}");
+    }
+    let mut bases: Vec<&str> = Vec::new();
+    let mut suffixes: Vec<&str> = Vec::new();
+    for owner_id in &distinct {
+        match owner_id.rsplit_once('-') {
+            Some((base, suffix @ ("0" | "1"))) => {
+                bases.push(base);
+                suffixes.push(suffix);
+            }
+            other => panic!("owner {owner_id} 应形如 base-0/-1，实际 {other:?}"),
+        }
+    }
+    if bases.len() != 2 || bases[0] != bases[1] {
+        panic!("两 owner 应为同一 base worker_id 的两实例，实际 {bases:?}");
+    }
+    let kinds: HashSet<&&str> = suffixes.iter().collect();
+    if kinds.len() != 2 {
+        panic!("worker_id 后缀应 -0/-1 各一，实际 {suffixes:?}");
+    }
+
+    // 关停协作：cancel 后两个 worker 任务在限期内退出
     shutdown.cancel();
     for handle in assembly.workers {
         let exited = tokio::time::timeout(Duration::from_secs(3), handle)

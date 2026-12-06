@@ -214,7 +214,9 @@ async fn processor_cuts_at_balanced_point() {
         );
     }
     assert!(
-        out.first().is_some_and(|c| c.role == "user" && text_of(c).starts_with("Another language model started")),
+        out.first().is_some_and(
+            |c| c.role == "user" && text_of(c).starts_with("Another language model started")
+        ),
         "压缩段必须以 system notice 摘要开头"
     );
 }
@@ -231,7 +233,9 @@ async fn processor_replaces_with_summary_when_shorter() {
         .await
         .unwrap_or_else(|e| panic!("不应 Err: {e}"));
     assert!(
-        out.len() >= 2 && out[0].role == "user" && text_of(&out[0]).starts_with("Another language model started"),
+        out.len() >= 2
+            && out[0].role == "user"
+            && text_of(&out[0]).starts_with("Another language model started"),
         "首条为摘要 notice"
     );
     let summary_text = out[0]

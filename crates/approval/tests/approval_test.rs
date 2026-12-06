@@ -293,14 +293,17 @@ async fn ask_registers_slot_then_decide_unblocks() {
         None
     });
     assert!(
-        gate.decide(req.request_id, ApprovalDecision::Approve)
+        gate.decide(req.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(false),
         "活跃等待项回填成功"
     );
     assert!(
-        matches!(poller.await.ok().flatten(), Some(ApprovalDecision::Approve)),
+        matches!(
+            poller.await.ok().flatten(),
+            Some(ApprovalDecision::Approve { answer: None })
+        ),
         "审批桥经 take_decision 取到回填"
     );
 }
@@ -338,7 +341,7 @@ async fn decide_unknown_id_is_idempotent_false() {
     let ghost = Uuid::now_v7();
     assert!(
         !gate
-            .decide(ghost, ApprovalDecision::Approve)
+            .decide(ghost, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(true),
@@ -373,7 +376,7 @@ async fn cancel_pending_clears_slot_and_is_idempotent() {
     // 清理后各通道全部落空：REST 迟到 decide 幂等丢弃、桥轮询 None、ask 文本 false、计数归零
     assert!(
         !gate
-            .decide(req.request_id, ApprovalDecision::Approve)
+            .decide(req.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(true)
@@ -400,7 +403,7 @@ async fn take_and_cancel_race_is_atomic() {
         .ok()
         .unwrap_or_else(|| panic!("登记失败"));
     assert!(
-        gate.decide(req.request_id, ApprovalDecision::Approve)
+        gate.decide(req.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(false)
@@ -440,14 +443,14 @@ async fn for_session_scopes_listing_and_decide() {
     assert_eq!(listed[0].function_call_id, "call-a");
     assert!(
         !view
-            .decide(req_b.request_id, ApprovalDecision::Approve)
+            .decide(req_b.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(true),
         "跨会话回填必须拒绝"
     );
     assert!(
-        view.decide(req_a.request_id, ApprovalDecision::Approve)
+        view.decide(req_a.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(false),
@@ -456,7 +459,7 @@ async fn for_session_scopes_listing_and_decide() {
     assert!(
         matches!(
             view.take_decision("call-a").await.ok().flatten(),
-            Some(ApprovalDecision::Approve)
+            Some(ApprovalDecision::Approve { answer: None })
         ),
         "视图与主实例共享等待表"
     );
@@ -713,7 +716,7 @@ async fn by_call_index_is_tenant_namespaced() {
         .ok()
         .unwrap_or_else(|| panic!("登记失败"));
     assert!(
-        gate.decide(req_a.request_id, ApprovalDecision::Approve)
+        gate.decide(req_a.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(false)
@@ -734,7 +737,7 @@ async fn by_call_index_is_tenant_namespaced() {
     assert!(
         matches!(
             gate.take_decision("shared-call").await.ok().flatten(),
-            Some(ApprovalDecision::Approve)
+            Some(ApprovalDecision::Approve { answer: None })
         ),
         "租户 A 取到 A 的决定"
     );
@@ -789,17 +792,20 @@ async fn record_pending_same_call_id_replaces_old_request() {
     );
     assert!(
         !gate
-            .decide(old.request_id, ApprovalDecision::Approve)
+            .decide(old.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(true),
         "旧 request_id 条目已被清"
     );
     assert!(
-        gate.decide(renewed.request_id, ApprovalDecision::Approve)
-            .await
-            .ok()
-            .unwrap_or(false),
+        gate.decide(
+            renewed.request_id,
+            ApprovalDecision::Approve { answer: None }
+        )
+        .await
+        .ok()
+        .unwrap_or(false),
         "新 request_id 条目活跃可回填"
     );
 }
@@ -913,7 +919,7 @@ async fn decide_by_call_writes_decision_and_bridge_takes_it() {
     // 查无 call_id 回填幂等 false
     assert!(
         !gate
-            .decide_by_call("call-ghost", ApprovalDecision::Approve)
+            .decide_by_call("call-ghost", ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(true),
@@ -921,7 +927,7 @@ async fn decide_by_call_writes_decision_and_bridge_takes_it() {
     );
     // 活跃项按 call 键写回 → take_decision 取走 → run 收尾清场后迟到回填幂等 false
     assert!(
-        gate.decide_by_call("call-f1", ApprovalDecision::Approve)
+        gate.decide_by_call("call-f1", ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(false),
@@ -930,7 +936,7 @@ async fn decide_by_call_writes_decision_and_bridge_takes_it() {
     assert!(
         matches!(
             gate.take_decision("call-f1").await.ok().flatten(),
-            Some(ApprovalDecision::Approve)
+            Some(ApprovalDecision::Approve { answer: None })
         ),
         "桥轮询取到按 call 键写回的决定"
     );
@@ -941,7 +947,7 @@ async fn decide_by_call_writes_decision_and_bridge_takes_it() {
     );
     assert!(
         !gate
-            .decide_by_call("call-f1", ApprovalDecision::Approve)
+            .decide_by_call("call-f1", ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(true),
@@ -965,14 +971,14 @@ async fn session_view_decide_by_call_rejects_cross_session() {
     let view = gate.for_session(session_a, Uuid::now_v7());
     assert!(
         !view
-            .decide_by_call("call-sb", ApprovalDecision::Approve)
+            .decide_by_call("call-sb", ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(true),
         "会话视图跨会话 call 回填必须拒绝"
     );
     assert!(
-        view.decide_by_call("call-sa", ApprovalDecision::Approve)
+        view.decide_by_call("call-sa", ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(false),
@@ -1034,7 +1040,7 @@ async fn expire_stale_reclaims_over_ttl_pending_and_call_index() {
     // 等待表回收：过期条目不可回填（迟到 decide 幂等丢弃）、计数只剩新鲜项
     assert!(
         !gate
-            .decide(stale.request_id, ApprovalDecision::Approve)
+            .decide(stale.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(true),
@@ -1056,7 +1062,7 @@ async fn expire_stale_reclaims_over_ttl_pending_and_call_index() {
     );
     // 新鲜项不受波及：正常回填成功
     assert!(
-        gate.decide(fresh.request_id, ApprovalDecision::Approve)
+        gate.decide(fresh.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(false),
@@ -1081,7 +1087,7 @@ async fn record_pending_keeps_decided_entry_on_same_call_re_register() {
         .unwrap_or_else(|| panic!("登记失败"));
     // 用户早到回填（REST approve 同款：decide_by_call 写 decided，未被消费）
     assert!(
-        gate.decide_by_call("call-hold", ApprovalDecision::Approve)
+        gate.decide_by_call("call-hold", ApprovalDecision::Approve { answer: None })
             .await
             .ok()
             .unwrap_or(false),
@@ -1100,7 +1106,7 @@ async fn record_pending_keeps_decided_entry_on_same_call_re_register() {
             .ok()
             .flatten()
             .unwrap_or_else(|| panic!("早到回填的决定必须存活")),
-        ApprovalDecision::Approve,
+        ApprovalDecision::Approve { answer: None },
         "resume 重登记不得清除已回填未消费的决定"
     );
     // 计数不增（新登记被放弃，无第二条）
@@ -1131,10 +1137,13 @@ async fn record_pending_undecided_entry_still_replaces() {
         "未决重登记不产生第二条"
     );
     assert!(
-        gate.decide(renewed.request_id, ApprovalDecision::Approve)
-            .await
-            .ok()
-            .unwrap_or(false),
+        gate.decide(
+            renewed.request_id,
+            ApprovalDecision::Approve { answer: None }
+        )
+        .await
+        .ok()
+        .unwrap_or(false),
         "新条目活跃可回填"
     );
 }

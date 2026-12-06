@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
 use adk_core::{
-    ActionLedger, ApprovalStore, DurableRunStore, Enqueued, InMemoryActionLedger, Llm, NewRun,
-    PolicyDecision, RunCheckpointRef, RunState, Tool, ToolContext, ToolPolicy, ToolPolicyRequest,
+    ActionLedger, ApprovalStore, Content, DurableRunStore, Enqueued, InMemoryActionLedger, Llm,
+    LlmResponse, NewRun, Part, PolicyDecision, RunCheckpointRef, RunState, Tool, ToolContext,
+    ToolPolicy, ToolPolicyRequest,
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
@@ -90,6 +91,12 @@ impl RecordSink {
     }
     fn snapshot_finished(&self) -> Vec<(String, RunEnd)> {
         self.finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    fn snapshot_progress(&self) -> Vec<(String, bool)> {
+        self.progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -1110,5 +1117,194 @@ async fn worker_config_rejects_heartbeat_ge_ttl() {
     }
     if cfg.queue != "goals" || cfg.worker_id.is_empty() {
         panic!("queue 应透传、worker_id 应默认生成，实际 {cfg:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 12（Task 4 L3-1 修正）：关停放弃轮不计连击——on_progress 发出点移至
+// 放弃臂之后，Abandoned 轮连击与记账同为空操作（熔断判定与记账同窗对称；
+// 修正前 on_progress 在所有分派臂之前统一发出——放弃轮已计连击，熔断偏保守）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn shutdown_round_does_not_count_combo() {
+    let rig = Rig::with(
+        [
+            ScriptedResponse::function_call("slow_tool", json!({ "op": "shutdown" })),
+            ScriptedResponse::text("关停后不应到达"),
+        ],
+        vec![Arc::new(SlowTool {
+            delay: Duration::from_secs(2),
+        }) as Arc<dyn Tool>],
+        None,
+        None,
+        false,
+    )
+    .await;
+    let session = format!("sess-{}", Uuid::now_v7().simple());
+    ensure_session(&rig, &session).await;
+    let run_id = enqueue_run(&rig, &session, "执行中关停").await;
+
+    let worker = Arc::new(make_worker(&rig, fast_cfg("worker-abandon")));
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = {
+        let worker = worker.clone();
+        let token = token.clone();
+        tokio::spawn(async move { worker.claim_once(&token).await })
+    };
+    // 进入工具执行窗口（function_call 已流出、慢工具执行中）后关停
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    token.cancel();
+    match tokio::time::timeout(Duration::from_secs(2), handle).await {
+        Ok(Ok(Ok(true))) => {}
+        Ok(Ok(Ok(false))) => panic!("应 claim 到 run 再关停放弃"),
+        Ok(Ok(Err(e))) => panic!("claim_once 失败：{e}"),
+        Ok(Err(e)) => panic!("任务 join 失败：{e}"),
+        Err(_) => panic!("关停后 2s 内未退出执行"),
+    }
+    // L3-1 断言：放弃轮 on_progress 未调用（连击与记账同窗空操作）
+    let progress = rig.sink.snapshot_progress();
+    if !progress.is_empty() {
+        panic!("关停放弃轮不应计连击（on_progress 未发出），实际 {progress:?}");
+    }
+    // 放弃轮同样无 on_finished（既有停笔纪律回归）
+    let finished = rig.sink.snapshot_finished();
+    if !finished.is_empty() {
+        panic!("放弃轮不应有终态回调，实际 {finished:?}");
+    }
+    // store：run 停留 Running（放弃轮不 finish——租约过期由他人接管的既有语义）
+    let record = match rig.store.get(&run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => panic!("run {run_id} 应存在"),
+        Err(e) => panic!("store.get 失败：{} {}", e.code, e.message),
+    };
+    if record.state != RunState::Running {
+        panic!("放弃轮不 finish 应停留 Running，实际 {:?}", record.state);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 13（Task 4 L3-1 修正）：租约失守放弃轮不计连击——StaleAbandoned 轮
+// on_progress 未发出（fencing 停笔与记账同窗；修正前已计连击）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stale_epoch_round_does_not_count_combo() {
+    let rig = Rig::with(
+        [
+            ScriptedResponse::function_call("slow_tool", json!({ "op": "stale-combo" })),
+            ScriptedResponse::text("本 worker 不应写出此答案"),
+        ],
+        vec![Arc::new(SlowTool {
+            delay: Duration::from_secs(3),
+        }) as Arc<dyn Tool>],
+        None,
+        None,
+        false,
+    )
+    .await;
+    let session = format!("sess-{}", Uuid::now_v7().simple());
+    ensure_session(&rig, &session).await;
+    let run_id = enqueue_run(&rig, &session, "租约失守").await;
+
+    // 手动 claim 拿到 ClaimedRun（模拟 worker A 的 claim，epoch=1）
+    let claimed = match rig
+        .store
+        .claim(QUEUE, "worker-a", Duration::from_secs(1))
+        .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => panic!("应 claim 到刚入队的 run"),
+        Err(e) => panic!("claim 失败：{} {}", e.code, e.message),
+    };
+
+    // 心跳 300ms + ttl 1s（测试 7 同款构造：直构绕过校验制造失守检测窗口）
+    let cfg = GoalWorkerConfig {
+        lease_ttl: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_millis(300),
+        ..fast_cfg("worker-a")
+    };
+    let worker = Arc::new(make_worker(&rig, cfg));
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = {
+        let worker = worker.clone();
+        let token = token.clone();
+        let claimed = claimed.clone();
+        tokio::spawn(async move { worker.execute_run(&claimed, &token).await })
+    };
+    // 进入工具执行窗口后制造 epoch 失守（同 epoch 手动 finish——测试 7 结论，
+    // 心跳下一 tick 必被拒 stale_epoch）
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if let Err(e) = rig
+        .store
+        .finish(&run_id, claimed.epoch, adk_core::RunOutcome::Cancelled)
+        .await
+    {
+        panic!("手动接管写入失败：{} {}", e.code, e.message);
+    }
+    let end = match tokio::time::timeout(Duration::from_secs(5), handle).await {
+        Ok(Ok(Ok(end))) => end,
+        Ok(Ok(Err(e))) => panic!("execute_run 失败：{e}"),
+        Ok(Err(e)) => panic!("任务 join 失败：{e}"),
+        Err(_) => panic!("5s 内未感知 epoch 失守（心跳停笔未生效）"),
+    };
+    if end != RunEnd::StaleAbandoned {
+        panic!("应 StaleAbandoned（停笔不 finish），实际 {end:?}");
+    }
+    // L3-1 断言：失守放弃轮 on_progress 未调用（连击与记账同窗空操作）
+    let progress = rig.sink.snapshot_progress();
+    if !progress.is_empty() {
+        panic!("租约失守放弃轮不应计连击（on_progress 未发出），实际 {progress:?}");
+    }
+    // fencing 停笔无终态回调（既有停笔纪律回归）
+    let finished = rig.sink.snapshot_finished();
+    if !finished.is_empty() {
+        panic!("fencing 停笔不应有终态回调，实际 {finished:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 14（Task 4 L3-1 回归）：正常零进展完成轮 on_progress(false) 照常发出
+// ——移位不得丢失正常轮的连击计数数据源（熔断功能面回归）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn normal_rounds_still_count_combo() {
+    // 零进展完成轮构造：InlineData part——框架侧算可回答内容（正常 finish(Completed)，
+    // 无「model.empty_response」断流），goal 侧 collect_event 不计进展
+    //（无文本无工具调用 → made_progress=false）。纯空响应构造不出该形态：
+    // 框架 empty_response 防线会把无回答轮判为流错误。
+    let zero_progress = LlmResponse::new(Content {
+        role: "model".into(),
+        parts: vec![Part::InlineData {
+            mime_type: "image/png".into(),
+            data: vec![1, 2, 3],
+            uri: None,
+            annotations: None,
+        }],
+    });
+    let rig = Rig::new([ScriptedResponse::response(zero_progress)]).await;
+    let session = format!("sess-{}", Uuid::now_v7().simple());
+    ensure_session(&rig, &session).await;
+    let run_id = enqueue_run(&rig, &session, "零进展轮").await;
+
+    let worker = make_worker(&rig, fast_cfg("worker-zero"));
+    match worker
+        .claim_once(&tokio_util::sync::CancellationToken::new())
+        .await
+    {
+        Ok(true) => {}
+        other => panic!("零进展轮应正常执行完成，实际 {other:?}"),
+    }
+    let record = match rig.store.get(&run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => panic!("run {run_id} 应存在"),
+        Err(e) => panic!("store.get 失败：{} {}", e.code, e.message),
+    };
+    assert_state(Some(record), &run_id, RunState::Completed);
+    // 回归断言：正常完成轮 on_progress(false) 照常发出（连击计数数据源）
+    let progress = rig.sink.snapshot_progress();
+    if progress != vec![(run_id.clone(), false)] {
+        panic!("正常零进展完成轮应发出 on_progress(false)，实际 {progress:?}（期望 run {run_id}）");
     }
 }

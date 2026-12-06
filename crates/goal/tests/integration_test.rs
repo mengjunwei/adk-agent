@@ -1,12 +1,20 @@
-//! goal 无人值守端到端集成测试（Task 10 计划收尾）：全本地零网络（ScriptedLlm +
-//! sqlite 双池独立文件 + DbSessionService 真实持久会话路径），Task 6-9 产出全链
-//! 组合（GoalLifecycle 编排 + GoalWorker 循环 + GoalStore 状态机）经后台 run_loop
-//! 驱动——非手动 claim_once 的可测单元，验证轮间自驱（续跑链/停靠唤醒/预算停链）。
+//! goal 无人值守端到端集成测试（Task 10 计划收尾 + P2 Task 3 真路由收口）：全本地
+//! 零网络（ScriptedLlm + sqlite 双池独立文件 + DbSessionService 真实持久会话路径），
+//! Task 6-9 产出全链组合（GoalLifecycle 编排 + GoalWorker 循环 + GoalStore 状态机）
+//! 经后台 run_loop 驱动——非手动 claim_once 的可测单元，验证轮间自驱（续跑链/停靠
+//! 唤醒/预算停链）。
 //!
-//! 前置任务节点声明（Task 8/9 同款执行口径）：http-api 路由层 decide 成功后补
-//! `DurableRunStore::wake` 的钩子尚未合入（Task 9 已核对 run.rs 无 wake）——
-//! 本文件以「decide + wake 两步显式串联」的测试内等价路径先行（spike
-//! `approve_and_wake` 模式）；钩子合入后端到端改走真路由，断言语义不变。
+//! 真路由形态（P2 Task 3，triage ②-2 收口）：56bdb75 decide wake 钩子已合 main，
+//! P1 的「decide + runs.wake 两步串联」测试内等价路径改为真路由语义——决定经
+//! approval 域决定面（ApprovalGateImpl 生产同构单实例：宽面挂 Runner 供恢复扫描/
+//! governed path，窄面挂 ask_user 工具与 decide_by_call 文本回填），wake 经
+//! `GoalLifecycle::wake_session_parked`（钩子的域内等价调用；HTTP 层端到端已由
+//! http-api tests/approvals_route_test 覆盖，集成层以域函数承接）。
+//!
+//! ask 文本回填全闭环（Task 3 核心交付）：start_goal → ask_user hold 停靠（goal
+//! paused）→ 真路由 decide_by_call(Approve{answer}) + wake_session_parked → 恢复
+//! 轮重派（attempt 不增）→ ask_user 重入注入用户文本（ScriptedLlm 请求断言）→
+//! 模型消费文本产出 → resume_goal 状态机续跑。
 //!
 //! 契约对齐（Task 10 执行期核对）：无人值守轮的审批/工具过程类 SSE 事件不转发
 //! transcript+bus（`RunOutcomeSink` 无事件通道；runner 自身仍按会话历史语义持久化
@@ -21,20 +29,26 @@ use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
 use adk_core::{
-    ActionLedger, ApprovalScope, ApprovalStore, DurableRunStore, InMemoryActionLedger,
-    InMemoryApprovalStore, Llm, RunCheckpointRef, RunFilter, RunRecord, RunState, Tool,
-    ToolContext, ToolPolicy, ToolPolicyRequest,
+    ActionLedger, ApprovalScope, ApprovalStore, DurableRunStore, Enqueued, InMemoryActionLedger,
+    Llm, NewRun, RunCheckpointRef, RunFilter, RunRecord, RunState, Tool, ToolContext, ToolPolicy,
+    ToolPolicyRequest,
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
 use adk_session::SqliteRunStore;
+use builtin_tools::ask_user_tool;
+use chrono::{DateTime, Utc};
 use config::GoalRunBudget;
 use goal::lifecycle::GoalLifecycle;
 use goal::store::{GoalEventSink, GoalStore};
-use goal::worker::{GoalWorker, GoalWorkerConfig, RunOutcomeSink};
+use goal::worker::{GoalWorker, GoalWorkerConfig, RunContext, RunEnd, RunOutcomeSink};
 use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+// 窄 trait 匿名导入（与 adk_core::ApprovalStore 同名冲突——gate 的窄面方法
+// decide_by_call/list_pending 经它可用；宽面 decide/pending/has_decision 经上方
+// 具名 adk_core::ApprovalStore）
+use tools::ApprovalStore as _;
 use uuid::Uuid;
 use wire::dto::GoalSnapshot;
 
@@ -109,8 +123,10 @@ impl GoalEventSink for GoalRecorder {
 
 // ---------------------------------------------------------------------------
 // Rig 装配：test_sqlite（真实 DbSessionService）+ 独立文件 SqliteRunStore +
-// ScriptedLlm + 审批链（InMemoryApprovalStore + RequireApproval 策略）；
-// pause 默认档（审批停靠等人工）为本文件唯一档位——预算停链不涉审批
+// ScriptedLlm + 审批链（approval 域 ApprovalGateImpl 决定面双视图单实例——生产
+// 同构：宽面挂 Runner 供恢复扫描/governed path，窄面挂 ask_user 工具与
+// decide_by_call 文本回填）+ RequireApproval 策略（policy hold 对照形态）；
+// 档位经 wait_until_secs 参数化（None=pause 默认档 / Some=wait 可配档）
 // ---------------------------------------------------------------------------
 
 struct Rig {
@@ -120,13 +136,19 @@ struct Rig {
     goals: Arc<GoalStore>,
     lifecycle: Arc<GoalLifecycle>,
     updates: Arc<GoalRecorder>,
-    approvals: Arc<InMemoryApprovalStore>,
+    /// 决定面（生产同构单实例）：窄 decide_by_call（文本载体）写等待表时镜像
+    /// adk 视图（Task 1 联动桥）；宽面经 Runner.approval_store 进恢复扫描。
+    gate: Arc<approval::ApprovalGateImpl>,
     cfg: GoalWorkerConfig,
     tenant: Uuid,
 }
 
 impl Rig {
-    async fn new(responses: impl IntoIterator<Item = ScriptedResponse>) -> Self {
+    /// `wait_until_secs`：None = pause 默认档 / Some(secs) = wait 可配档。
+    async fn with_mode(
+        responses: impl IntoIterator<Item = ScriptedResponse>,
+        wait_until_secs: Option<u64>,
+    ) -> Self {
         // 业务库：goals/sessions/tenants/users 全表迁移
         let db = match db_core::Database::test_sqlite().await {
             Ok(db) => db,
@@ -167,6 +189,9 @@ impl Rig {
             panic!("adk_runs 迁移失败：{} {}", e.code, e.message);
         }
         let runs = Arc::new(runs);
+        let tenant = uid(TENANT);
+        // 决定面：ApprovalGateImpl（等待表内存态，规则查询走 db——migrate 已建全表）
+        let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone(), tenant));
         let goals = Arc::new(GoalStore::new(db));
         let updates = Arc::new(GoalRecorder(std::sync::Mutex::new(Vec::new())));
         let cfg = GoalWorkerConfig {
@@ -179,7 +204,7 @@ impl Rig {
             empty_run_blocked_threshold: 3,
             run_budget: GoalRunBudget::default(),
             target: AGENT.into(),
-            wait_until_secs: None, // pause 默认档
+            wait_until_secs,
         };
         let lifecycle = Arc::new(GoalLifecycle::new(
             goals.clone(),
@@ -195,10 +220,15 @@ impl Rig {
             goals,
             lifecycle,
             updates,
-            approvals: Arc::new(InMemoryApprovalStore::new()),
+            gate,
             cfg,
-            tenant: uid(TENANT),
+            tenant,
         }
+    }
+
+    /// pause 默认档（审批停靠等人工）。
+    async fn new(responses: impl IntoIterator<Item = ScriptedResponse>) -> Self {
+        Self::with_mode(responses, None).await
     }
 
     /// start_goal 便捷封装（返回 goal 快照）。
@@ -301,21 +331,32 @@ async fn seed_tenant_user(db: &db_core::Database) {
     }
 }
 
-/// 经工厂构造 GoalWorker（Runner 挂真实 DbSessionService + 审批链 + ScriptedLlm）。
+/// 经工厂构造 GoalWorker（Runner 挂真实 DbSessionService + 审批链 + ScriptedLlm；
+/// 决定面单实例双面：宽面 approval_store 进恢复扫描，窄面进 ask_user 工具）。
 fn make_worker(rig: &Rig) -> GoalWorker {
+    make_worker_with_sink(rig, rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>)
+}
+
+/// make_worker 的 sink 参数化变体（consume run 容忍断言以 CtxRecorder 替换
+/// lifecycle 分派面——RunContext 判别字段可观测）。
+fn make_worker_with_sink(rig: &Rig, sink: Arc<dyn RunOutcomeSink>) -> GoalWorker {
     let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
         let runs = rig.runs.clone();
         let sessions = rig.sessions.clone();
         let llm = rig.llm.clone();
-        let approvals = rig.approvals.clone();
+        let gate = rig.gate.clone();
         let app_name = rig.tenant.to_string();
         Arc::new(move || {
             let ledger: Arc<dyn ActionLedger> = Arc::new(InMemoryActionLedger::new());
+            // ask_user 平台工具（窄 store 注入——同 gate 实例，生产装配同构；
+            // resume 重入经 hold_or_take_decision 取走决定注入文本）
+            let ask = ask_user_tool(Some(gate.clone() as Arc<dyn tools::ApprovalStore>));
             let agent = match LlmAgentBuilder::new(AGENT)
                 .description("e2e 测试 agent")
                 .instruction("按脚本回答。")
                 .model(llm.clone() as Arc<dyn Llm>)
                 .tool(Arc::new(SlowTool) as Arc<dyn Tool>)
+                .tool(ask)
                 .build()
             {
                 Ok(a) => a,
@@ -326,7 +367,7 @@ fn make_worker(rig: &Rig) -> GoalWorker {
                 .agent(Arc::new(agent))
                 .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
                 .durable_run_store(runs.clone() as Arc<dyn DurableRunStore>)
-                .approval_store(approvals.clone() as Arc<dyn ApprovalStore>)
+                .approval_store(gate.clone() as Arc<dyn ApprovalStore>)
                 .action_ledger(ledger)
                 .tool_policy(Arc::new(ApproveSlowTool) as Arc<dyn ToolPolicy>)
                 .build()
@@ -340,7 +381,7 @@ fn make_worker(rig: &Rig) -> GoalWorker {
         rig.runs.clone() as Arc<dyn DurableRunStore>,
         rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
         factory,
-        rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>,
+        sink,
         rig.cfg.clone(),
     ) {
         Ok(w) => w,
@@ -355,36 +396,83 @@ fn spawn_loop(worker: GoalWorker, shutdown: CancellationToken) {
     });
 }
 
-/// decide + wake 两步显式串联（spike `approve_and_wake` 等价路径；前置任务节点
-/// http-api wake 钩子合入前的测试先行形态）。
-async fn approve_and_wake(rig: &Rig, run_id: &str, fingerprint: &str, session: &Uuid) {
-    if let Err(e) = rig
-        .approvals
-        .decide(
-            &rig.scope(session),
-            fingerprint,
-            adk_core::ToolApproval::approve(),
-        )
-        .await
+/// 真路由决定 + 唤醒（policy hold 对照形态：决定经 approval 域宽视图按指纹写
+/// ——策略 hold 只登记 adk 视图（框架 record_held_call），窄视图无条目，
+/// decide_by_call 仅 ask_user 工具内 hold 形态可用）。
+async fn approve_and_wake(rig: &Rig, fingerprint: &str, session: &Uuid) {
+    let scope = rig.scope(session);
+    // 宽/窄 trait 同名方法（decide）按签名歧义——显式宽 trait 调用（adk 视图
+    // 指纹寻址；窄视图 decide_by_call 见 answer_and_wake）
+    if let Err(e) = ApprovalStore::decide(
+        rig.gate.as_ref(),
+        &scope,
+        fingerprint,
+        adk_core::ToolApproval::approve(),
+    )
+    .await
     {
         panic!("decide 失败：{} {}", e.code, e.message);
     }
-    if let Err(e) = rig.runs.wake(run_id).await {
-        panic!("wake 失败：{} {}", e.code, e.message);
+    // 对照断言（Task 1 缺口修复的直接观测面）：决定落库即恢复扫描门槛真阳性
+    // ——confirmation_decision_available 消费 has_decision，命中才重派 held call
+    let available = match rig.gate.has_decision(&scope, fingerprint).await {
+        Ok(v) => v,
+        Err(e) => panic!("has_decision 失败：{} {}", e.code, e.message),
+    };
+    if !available {
+        panic!("宽视图决定后恢复扫描门槛应真阳性（has_decision=true）");
+    }
+    // 56bdb75 钩子的域内等价调用（HTTP 层端到端已由 Task 2 approvals_route_test
+    // 覆盖，集成层以 GoalLifecycle 域函数承接；P1 的 runs.wake(run_id) 直呼退役）
+    let woken = rig
+        .lifecycle
+        .wake_session_parked(&session.to_string())
+        .await
+        .unwrap_or_else(|e| panic!("wake_session_parked 不应失败: {e}"));
+    if woken != 1 {
+        panic!("停靠轮应恰 wake 1 个，实际 {woken}");
     }
 }
 
-/// 断言停靠态：run Waiting + checkpoint=AwaitingApproval，返回指纹。
-fn assert_parked(record: &RunRecord, run_id: &str) -> Vec<String> {
+/// 真路由 ask 文本回填（ask_user 工具内 hold 形态）：窄 decide_by_call 写
+/// `Approve { answer }`（决定与文本同一原子写，经 Task 1 镜像桥联动 adk 视图）
+/// 并 wake_session_parked 唤醒停靠轮——REST ask-answer/approve 停靠路径的域内
+/// 等价调用（HTTP 层 Task 2 已覆盖）。
+async fn answer_and_wake(rig: &Rig, call_id: &str, answer: &str, session: &Uuid) {
+    let wrote = rig
+        .gate
+        .decide_by_call(
+            call_id,
+            tools::ApprovalDecision::Approve {
+                answer: Some(answer.to_string()),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("decide_by_call 不应失败: {e}"));
+    if !wrote {
+        panic!("窄等待表应命中该 call_id 并写回决定");
+    }
+    let woken = rig
+        .lifecycle
+        .wake_session_parked(&session.to_string())
+        .await
+        .unwrap_or_else(|e| panic!("wake_session_parked 不应失败: {e}"));
+    if woken != 1 {
+        panic!("停靠轮应恰 wake 1 个，实际 {woken}");
+    }
+}
+
+/// 断言停靠态：run Waiting + checkpoint=AwaitingApproval，返回（指纹，expires_at）。
+fn assert_parked(record: &RunRecord, run_id: &str) -> (Vec<String>, Option<DateTime<Utc>>) {
     if record.state != RunState::Waiting {
         panic!("run {run_id} 应停靠 Waiting，实际 {:?}", record.state);
     }
     match &record.checkpoint {
-        Some(RunCheckpointRef::AwaitingApproval { fingerprints, .. })
-            if !fingerprints.is_empty() =>
-        {
-            fingerprints.clone()
-        }
+        Some(RunCheckpointRef::AwaitingApproval {
+            fingerprints,
+            expires_at,
+            ..
+        }) if !fingerprints.is_empty() => (fingerprints.clone(), *expires_at),
         other => panic!("run {run_id} checkpoint 应为 AwaitingApproval 且指纹非空，实际 {other:?}"),
     }
 }
@@ -468,14 +556,14 @@ async fn e2e_pause_mode_full_loop() {
         panic!("paused 快照应携带触发原因");
     }
     let record = rig.run(&run_id).await;
-    let fingerprints = assert_parked(&record, &run_id);
+    let (fingerprints, _) = assert_parked(&record, &run_id);
     match &record.checkpoint {
         Some(RunCheckpointRef::AwaitingApproval {
             expires_at: None, ..
         }) => {}
         other => panic!("pause 档 checkpoint expires_at 应为 None，实际 {other:?}"),
     }
-    let pending = match rig.approvals.pending(&rig.scope(&session)).await {
+    let pending = match rig.gate.pending(&rig.scope(&session)).await {
         Ok(p) => p,
         Err(e) => panic!("pending 读取失败：{} {}", e.code, e.message),
     };
@@ -483,8 +571,8 @@ async fn e2e_pause_mode_full_loop() {
         panic!("停靠后应恰一条 pending 且指纹一致，实际 {pending:?}");
     }
 
-    // ③ decide+wake（等价路径）→ 恢复轮 claim：决定注入完成（attempt/epoch 语义）
-    approve_and_wake(&rig, &run_id, &fingerprints[0], &session).await;
+    // ③ 真路由 decide+wake → 恢复轮 claim：决定注入完成（attempt/epoch 语义）
+    approve_and_wake(&rig, &fingerprints[0], &session).await;
     let resumed = wait_run(&rig, |r| {
         r.run_id == run_id && r.state == RunState::Completed
     })
@@ -647,4 +735,563 @@ async fn e2e_budget_limited_stops_chain() {
     // 关停协作（队列已排空，run_loop 空轮随 token 自退）
     shutdown.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+// ---------------------------------------------------------------------------
+// 端到端 3（P2 Task 3）：ask_user 文本回填全闭环真路由——start_goal → ask_user
+// hold 停靠（goal paused）→ 真路由 decide_by_call(Approve{answer}) +
+// wake_session_parked → 恢复轮重派（attempt 不增）→ ask_user 重入注入用户文本
+// （ScriptedLlm 恢复轮请求断言）→ 模型消费文本产出 → resume_goal 状态机续跑。
+// 文本通道全链：REST 同款回填（域内等价调用）→ 窄决定 → 恢复轮 FunctionResponse
+// 注入——ask 回填与生命周期/审批档交汇的最终形态（triage ②-2 收口）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn e2e_ask_text_full_loop_real_route() {
+    // 三条脚本：[ask_user hold, 恢复轮产出（语义消费用户文本）, 续跑轮产出]
+    let rig = Rig::new([
+        ScriptedResponse::function_call("ask_user", json!({ "question": "周三几点开会？" })),
+        ScriptedResponse::text("周三 14:00 会议已确认"),
+        ScriptedResponse::text("续跑完成"),
+    ])
+    .await;
+    let session = Uuid::now_v7();
+    let shutdown = CancellationToken::new();
+    spawn_loop(make_worker(&rig), shutdown.clone());
+
+    // ① start_goal → ask_user hold 停靠（pause 档：goal paused + run Waiting +
+    //    checkpoint AwaitingApproval；工具新形态——自带窄等待表登记）
+    let snap = rig.start_goal(session, "ask 文本回填目标", None).await;
+    let run_id = rig.only_run_id().await;
+    let paused = wait_goal_status(&rig, &snap.goal_id, "paused").await;
+    if paused
+        .pause_reason
+        .as_deref()
+        .unwrap_or_default()
+        .is_empty()
+    {
+        panic!("paused 快照应携带触发原因");
+    }
+    let record = rig.run(&run_id).await;
+    let (_fingerprints, expires_at) = assert_parked(&record, &run_id);
+    if expires_at.is_some() {
+        panic!("pause 档 checkpoint expires_at 应为 None（等人工），实际 {expires_at:?}");
+    }
+
+    // ② 窄等待表恰一条：ask_user 工具内 hold 登记的 call_id 键（REST ask-answer/
+    //    approve 双寻址的事实源——无人值守轮 SSE 不转发，等待表即寻址兜底）
+    let pending = match rig.gate.list_pending(rig.tenant, Some(session)).await {
+        Ok(p) => p,
+        Err(e) => panic!("list_pending 失败：{e}"),
+    };
+    if pending.len() != 1 {
+        panic!("ask_user 停靠后窄等待表应恰一条，实际 {pending:?}");
+    }
+    let call_id = pending[0].function_call_id.clone();
+    if pending[0].tool != "ask_user" {
+        panic!("等待项应来自 ask_user 工具，实际 {pending:?}");
+    }
+
+    // ③ 真路由：窄 decide_by_call 写 Approve{answer: Some("周三 14:00")}（决定 +
+    //    文本同一原子写，经 Task 1 镜像桥联动 adk 视图）+ wake_session_parked
+    answer_and_wake(&rig, &call_id, "周三 14:00", &session).await;
+
+    // ④ 恢复轮重派（waiting claim attempt 不增）→ ask_user 重入注入文本 →
+    //    模型消费文本产出
+    let resumed = wait_run(&rig, |r| {
+        r.run_id == run_id && r.state == RunState::Completed
+    })
+    .await;
+    if resumed.attempt != 1 {
+        panic!("waiting claim 不增 attempt，实际 {}", resumed.attempt);
+    }
+    let text = resumed
+        .result
+        .as_ref()
+        .and_then(|v| v.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if text != "周三 14:00 会议已确认" {
+        panic!("恢复轮应产出消费用户文本后的回答，实际 {text:?}");
+    }
+
+    // ⑤ 文本注入直接证据：恢复轮模型请求（第二次调用）的 contents 含用户文本
+    //    ——ask_user FunctionResponse 携带 answer 原文（非占位），模型从历史接续
+    let requests = rig.llm.requests();
+    if requests.len() < 2 {
+        panic!("应有首轮 + 恢复轮两次模型调用，实际 {}", requests.len());
+    }
+    let resumed_request = serde_json::to_string(&requests[1].contents).unwrap_or_default();
+    if !resumed_request.contains("周三 14:00") {
+        panic!("恢复轮模型请求应携带用户文本（FunctionResponse 注入），实际 {resumed_request}");
+    }
+    // 注入是工具结果的 answer 字段（非模型自答回声）：恢复轮请求时模型尚未产出
+    if !resumed_request.contains("周三几点开会") {
+        panic!("恢复轮请求应含 ask_user 问题参数，实际 {resumed_request}");
+    }
+
+    // ⑥ goal 状态机续跑：paused 行 Completed 轮不自动续跑 → resume_goal 解除暂停
+    //    + goal:{id}:2 入队 → 续跑轮自驱完成
+    let resumed_goal = match rig.lifecycle.resume_goal(uid(&snap.goal_id)).await {
+        Ok(Some(s)) => s,
+        Ok(None) => panic!("resume_goal 应命中既有 goal"),
+        Err(e) => panic!("resume_goal 失败：{e}"),
+    };
+    if resumed_goal.status != "active" || resumed_goal.pause_reason.is_some() {
+        panic!(
+            "resume 后应 active 且原因清空，实际 {} {:?}",
+            resumed_goal.status, resumed_goal.pause_reason
+        );
+    }
+    let finished = wait_run(&rig, |r| {
+        r.idempotency_key.as_deref() == Some(format!("goal:{}:2", snap.goal_id).as_str())
+            && r.state == RunState::Completed
+    })
+    .await;
+    let text = finished
+        .result
+        .as_ref()
+        .and_then(|v| v.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if text != "续跑完成" {
+        panic!("续跑轮应产出文本，实际 {text:?}");
+    }
+
+    shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+// ---------------------------------------------------------------------------
+// 端到端 4（P2 Task 3）：wait 档 decide+wake 提前于自然到期恢复——56bdb75 钩子
+// 语义回归（P1 approval_mode_test 等价路径的真路由化收口）：wait 档停靠轮
+// not_before=自然到期时刻，decide+wake 后提前恢复（attempt 不增），goal 全程
+// active（wait 档不改状态）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wait_mode_wake_before_expiry_regression() {
+    const EXPIRES_SECS: u64 = 3600;
+    let rig = Rig::with_mode(
+        [
+            ScriptedResponse::function_call("ask_user", json!({ "question": "什么时候交付？" })),
+            ScriptedResponse::text("周四 10:00 交付已确认"),
+        ],
+        Some(EXPIRES_SECS),
+    )
+    .await;
+    let session = Uuid::now_v7();
+    let shutdown = CancellationToken::new();
+    spawn_loop(make_worker(&rig), shutdown.clone());
+
+    // ① start_goal → wait 档停靠：goal 保持 active（档位差异仅在平台记录）+
+    //    checkpoint expires_at≈now+3600 + run Waiting（not_before 同步自然到期）
+    let snap = rig.start_goal(session, "wait 档提前唤醒目标", None).await;
+    let run_id = rig.only_run_id().await;
+    let before = Utc::now();
+    wait_run(&rig, |r| r.run_id == run_id && r.state == RunState::Waiting).await;
+    let record = rig.run(&run_id).await;
+    let (_fingerprints, expires_at) = assert_parked(&record, &run_id);
+    let Some(at) = expires_at else {
+        panic!("wait 档 checkpoint 应携带 expires_at≈now+{EXPIRES_SECS}s，实际 None");
+    };
+    let lower = before + chrono::Duration::seconds(i64::try_from(EXPIRES_SECS).unwrap_or(0) - 5);
+    let upper =
+        Utc::now() + chrono::Duration::seconds(i64::try_from(EXPIRES_SECS).unwrap_or(0) + 5);
+    if at < lower || at > upper {
+        panic!("expires_at 应 ≈now+{EXPIRES_SECS}s（窗口 [{lower}, {upper}]），实际 {at}");
+    }
+    let goal = rig.goal(&snap.goal_id).await;
+    if goal.status != "active" {
+        panic!("wait 档停靠应保持 active，实际 {}", goal.status);
+    }
+
+    // ② 窄等待表恰一条 → 真路由提前唤醒（decide_by_call 文本载体 + wake，
+    //    远早于自然到期）。指纹（checkpoint 键面）与 call_id（等待表键面）不同型：
+    //    键面一致性由 ③ 的回填命中证明
+    let pending = match rig.gate.list_pending(rig.tenant, Some(session)).await {
+        Ok(p) => p,
+        Err(e) => panic!("list_pending 失败：{e}"),
+    };
+    if pending.len() != 1 || pending[0].tool != "ask_user" {
+        panic!("wait 档停靠后窄等待表应恰一条 ask_user 等待项，实际 {pending:?}");
+    }
+    answer_and_wake(&rig, &pending[0].function_call_id, "周四 10:00", &session).await;
+
+    // ③ wake 后立即成为 claim 候选：not_before 拉到 now（远早于自然到期 expires_at）
+    let woken_record = rig.run(&run_id).await;
+    if woken_record.state != RunState::Waiting {
+        panic!(
+            "wake 不改状态（仍 Waiting 等认领），实际 {:?}",
+            woken_record.state
+        );
+    }
+    match woken_record.not_before {
+        Some(nb) if nb < at => {}
+        other => panic!("wake 应把 not_before 拉到 now（提前于自然到期 {at}），实际 {other:?}"),
+    }
+
+    // ④ 恢复轮自驱完成（提前于自然到期）：attempt 不增 + 注入文本产出
+    let resumed = wait_run(&rig, |r| {
+        r.run_id == run_id && r.state == RunState::Completed
+    })
+    .await;
+    if resumed.attempt != 1 {
+        panic!("waiting claim 不增 attempt，实际 {}", resumed.attempt);
+    }
+    let finished_at = Utc::now();
+    let natural_deadline =
+        before + chrono::Duration::seconds(i64::try_from(EXPIRES_SECS).unwrap_or(0));
+    if finished_at > natural_deadline {
+        panic!(
+            "恢复应在自然到期前完成（提前唤醒），完成 {finished_at} 自然到期 {natural_deadline}"
+        );
+    }
+    let text = resumed
+        .result
+        .as_ref()
+        .and_then(|v| v.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if text != "周四 10:00 交付已确认" {
+        panic!("恢复轮应产出注入文本后的回答，实际 {text:?}");
+    }
+    // goal 全程 active（wait 档不改状态）
+    let goal = rig.goal(&snap.goal_id).await;
+    if goal.status != "active" {
+        panic!("wait 档全程应保持 active，实际 {}", goal.status);
+    }
+
+    shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+// ---------------------------------------------------------------------------
+// 端到端 5（P2 Task 5）：runLimits 全链断言（L3-4 收口）——enqueue 侧写入
+// （`round_budget` 产物）→ worker `of_input` 读取 → runner `narrowed` 预算
+// tracker 断流（超量轮 `Failed{retryable}` requeue → attempt 消耗）→ attempt
+// 耗尽判死 Failed。P1 Task 9 实测发现（progress.md：超剩余预算 →
+// resource_exhausted requeue——双端取窄设计一环非缺陷）产品化为套件断言。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn run_limits_full_chain_runner_enforces() {
+    // 三轮超限脚本：token_budget=5（enqueue 侧 round_budget 折算
+    // maxTotalTokens=5），每轮 usage=10 > 5 → budget tracker 断流
+    //（budget.total_tokens 流错误）。重试轮 budget tracker 每轮新建，逐轮超限。
+    let over_usage = adk_core::UsageMetadata {
+        total_token_count: 10,
+        ..adk_core::UsageMetadata::default()
+    };
+    let rig = Rig::new([
+        ScriptedResponse::text("超限一").with_usage(over_usage.clone()),
+        ScriptedResponse::text("超限二").with_usage(over_usage.clone()),
+        ScriptedResponse::text("超限三").with_usage(over_usage),
+    ])
+    .await;
+    let session = Uuid::now_v7();
+    let shutdown = CancellationToken::new();
+    spawn_loop(make_worker(&rig), shutdown.clone());
+
+    let snap = rig.start_goal(session, "runLimits 全链目标", Some(5)).await;
+    let run_id = rig.only_run_id().await;
+
+    // 链头断言：enqueue 侧写入 runLimits（round_budget 产物，camelCase 序列化）
+    let queued = rig.run(&run_id).await;
+    let max_tokens = queued
+        .input
+        .get("runLimits")
+        .and_then(|limits| limits.get("budget"))
+        .and_then(|budget| budget.get("maxTotalTokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
+    if max_tokens != 5 {
+        panic!("enqueue 侧 runLimits.budget.maxTotalTokens 应为剩余预算 5，实际 {max_tokens}");
+    }
+
+    // 全链中段：断流 → finish(Failed{retryable}) → requeue → attempt 2/3 恢复轮
+    // 再断流 → attempt 耗尽（3 不小于 max_attempts 3）判死 Failed 终态
+    let dead = wait_run(&rig, |r| r.run_id == run_id && r.state == RunState::Failed).await;
+    if dead.attempt != 3 {
+        panic!("attempt 应耗尽 3 次后判死，实际 {}", dead.attempt);
+    }
+    if dead.lease_epoch != 3 {
+        panic!(
+            "每次尝试恰一次 claim（fencing epoch 应随 attempt 同为 3），实际 {}",
+            dead.lease_epoch
+        );
+    }
+    let error = dead.error.as_deref().unwrap_or_default();
+    if !error.contains("budget exhausted") {
+        panic!("判死错误应携带预算断流原因（budget exhausted），实际 {error:?}");
+    }
+    if dead.result.is_some() {
+        panic!("超限断流轮不应产出 Completed 结果，实际 {:?}", dead.result);
+    }
+
+    // 记账累计：3 次尝试各消费 usage 10（恢复轮簿重置后从本轮实际用量重新
+    // 出发——每次尝试的模型调用都是真实消耗，跨轮累计 tokens_used=30 不重不漏）
+    let goal = rig.goal(&snap.goal_id).await;
+    if goal.tokens_used != 30 {
+        panic!(
+            "tokens_used 应为三次尝试的真实消耗累计 30，实际 {}",
+            goal.tokens_used
+        );
+    }
+    // 记账触顶终态与判死收敛一致：首轮记账 tokens_used=10 ≥ token_budget=5
+    // 即迁移 budget_limited（P1 既有语义——轮内超顶 Failed{retryable} requeue
+    // 与记账触顶 budget_limited 双路径同终点）；budget_limited 属 Stopped 段
+    // 仍记账，后续恢复轮消耗继续累计
+    if goal.status != "budget_limited" {
+        panic!("记账触顶应迁移 budget_limited 停链，实际 {}", goal.status);
+    }
+    // 每 attempt 恰一次模型调用（3 条脚本消费尽，无额外重入）
+    let calls = rig.llm.requests().len();
+    if calls != 3 {
+        panic!("三次尝试应恰三次模型调用，实际 {calls}");
+    }
+
+    shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+// ---------------------------------------------------------------------------
+// 端到端 6（P2 Task 5）：board consume run 容忍（互审对齐节的 goal worker 侧
+// 落地）——board 形态 input（source=board 判别键 + 消费指令 text + chain_depth
+// 内嵌，无 goal_id/tenant_id/runLimits）经同一 claim 队列正常执行
+// finish(Completed)，sink 五回调 goal_id=None 全跳过业务分派（无记账无续跑
+// 无推送）——两域同一消费语义的回归锁。
+// ---------------------------------------------------------------------------
+
+/// 记录五回调的 RunContext 快照（consume run 判别断言：goal_id=None /
+/// source=Some("board")；毒锁取回守卫，禁 unwrap）。
+#[derive(Default)]
+struct CtxRecorder {
+    started: std::sync::Mutex<Vec<RunContext>>,
+    usage: std::sync::Mutex<Vec<(RunContext, i64)>>,
+    progress: std::sync::Mutex<Vec<(RunContext, bool)>>,
+    approvals: std::sync::Mutex<Vec<(RunContext, Vec<String>)>>,
+    finished: std::sync::Mutex<Vec<(RunContext, RunEnd)>>,
+}
+
+impl CtxRecorder {
+    fn snapshot_started(&self) -> Vec<RunContext> {
+        self.started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    fn snapshot_usage(&self) -> Vec<(RunContext, i64)> {
+        self.usage.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn snapshot_progress(&self) -> Vec<(RunContext, bool)> {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    fn snapshot_approvals(&self) -> Vec<(RunContext, Vec<String>)> {
+        self.approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    fn snapshot_finished(&self) -> Vec<(RunContext, RunEnd)> {
+        self.finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl RunOutcomeSink for CtxRecorder {
+    async fn on_started(&self, goal_ctx: &RunContext) -> util::AppResult<()> {
+        self.started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(goal_ctx.clone());
+        Ok(())
+    }
+    async fn on_usage(&self, goal_ctx: &RunContext, total_tokens: i64) -> util::AppResult<()> {
+        self.usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((goal_ctx.clone(), total_tokens));
+        Ok(())
+    }
+    async fn on_progress(&self, goal_ctx: &RunContext, made_progress: bool) -> util::AppResult<()> {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((goal_ctx.clone(), made_progress));
+        Ok(())
+    }
+    async fn on_approval_held(
+        &self,
+        goal_ctx: &RunContext,
+        fingerprints: Vec<String>,
+    ) -> util::AppResult<()> {
+        self.approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((goal_ctx.clone(), fingerprints));
+        Ok(())
+    }
+    async fn on_finished(
+        &self,
+        goal_ctx: &RunContext,
+        end: &RunEnd,
+        _usage: i64,
+    ) -> util::AppResult<()> {
+        self.finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((goal_ctx.clone(), end.clone()));
+        Ok(())
+    }
+}
+
+/// 裸 enqueue board 形态 consume run（互审对齐节 envelope 契约：顶层 snake_case
+/// `source`/`text`/`chain_depth`；无 goal_id/tenant_id/runLimits——runner 级
+/// 预算兜底）。返回 run_id。
+async fn enqueue_consume_run(rig: &Rig, session: Uuid, text: &str) -> String {
+    let run = NewRun::new(
+        QUEUE,
+        TENANT,
+        USER,
+        AGENT,
+        json!({ "source": "board", "text": text, "chain_depth": 1 }),
+    )
+    .with_session_id(session.to_string());
+    match rig.runs.enqueue(run).await {
+        Ok(Enqueued::Created(record)) | Ok(Enqueued::Existing(record)) => record.run_id,
+        Ok(Enqueued::Rejected { blocking_run_id }) => {
+            panic!("裸 enqueue 不应被并发拒绝，实际 blocked by {blocking_run_id}")
+        }
+        Err(e) => panic!("裸 enqueue 失败：{} {}", e.code, e.message),
+    }
+}
+
+#[tokio::test]
+async fn board_consume_run_tolerated_without_goal_dispatch() {
+    // 两条脚本：consume run 两段各消费一条（段 1 CtxRecorder 判别面 /
+    // 段 2 lifecycle 生产同构面）
+    let rig = Rig::new([
+        ScriptedResponse::text("board 消费完成"),
+        ScriptedResponse::text("board 消费完成二"),
+    ])
+    .await;
+    let session = Uuid::now_v7();
+    let shutdown = CancellationToken::new();
+
+    // 段 1：CtxRecorder sink（RunContext 判别可观测）——claim_once 执行到终态
+    let recorder = Arc::new(CtxRecorder::default());
+    let worker = make_worker_with_sink(&rig, recorder.clone() as Arc<dyn RunOutcomeSink>);
+    let run_id = enqueue_consume_run(&rig, session, "drain").await;
+    let claimed = match worker.claim_once(&shutdown).await {
+        Ok(v) => v,
+        Err(e) => panic!("claim_once 失败：{e}"),
+    };
+    if !claimed {
+        panic!("队列应有 consume run 可认领");
+    }
+
+    // run 正常执行 finish(Completed)——与 goal 轮同一停靠/finish 原语，无 goal 特判
+    let record = rig.run(&run_id).await;
+    if record.state != RunState::Completed {
+        panic!("consume run 应正常完成，实际 {:?}", record.state);
+    }
+    let text = record
+        .result
+        .as_ref()
+        .and_then(|v| v.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if text != "board 消费完成" {
+        panic!("consume run 应产出脚本响应文本，实际 {text:?}");
+    }
+
+    // sink 五回调断言：on_started/on_finished 恰一次且 goal_id=None + source=board
+    let started = recorder.snapshot_started();
+    if started.len() != 1 {
+        panic!("on_started 应恰一次，实际 {}", started.len());
+    }
+    if started[0].goal_id.is_some() || started[0].source.as_deref() != Some("board") {
+        panic!(
+            "consume run ctx 应 goal_id=None + source=board，实际 goal_id={:?} source={:?}",
+            started[0].goal_id, started[0].source
+        );
+    }
+    let finished = recorder.snapshot_finished();
+    if finished.len() != 1 {
+        panic!("on_finished 应恰一次，实际 {}", finished.len());
+    }
+    if finished[0].0.goal_id.is_some() || finished[0].0.source.as_deref() != Some("board") {
+        panic!(
+            "on_finished ctx 应同构 goal_id=None + source=board，实际 goal_id={:?} source={:?}",
+            finished[0].0.goal_id, finished[0].0.source
+        );
+    }
+    match &finished[0].1 {
+        RunEnd::Completed(v) if v.get("text").and_then(Value::as_str) == Some("board 消费完成") =>
+            {}
+        other => panic!("on_finished 应为 Completed 且携带脚本文本，实际 {other:?}"),
+    }
+    // on_usage 零回调（text 响应无 usage）；on_progress 恰一次（text 计进展）；
+    // on_approval_held 零回调（无审批停靠）
+    if !recorder.snapshot_usage().is_empty() {
+        panic!(
+            "无 usage 响应不应回调 on_usage，实际 {:?}",
+            recorder.snapshot_usage()
+        );
+    }
+    let progress = recorder.snapshot_progress();
+    if progress.len() != 1 || !progress[0].1 {
+        panic!("on_progress 应恰一次且计进展，实际 {progress:?}");
+    }
+    if !recorder.snapshot_approvals().is_empty() {
+        panic!(
+            "consume run 不应触发审批停靠回调，实际 {:?}",
+            recorder.snapshot_approvals()
+        );
+    }
+
+    // 段 2：lifecycle sink（生产同构）——on_finished 的 goal_id=None 分支回归
+    //（无记账无推送无续跑）
+    let worker = make_worker(&rig);
+    let run_id2 = enqueue_consume_run(&rig, session, "drain-2").await;
+    let claimed = match worker.claim_once(&shutdown).await {
+        Ok(v) => v,
+        Err(e) => panic!("claim_once 失败：{e}"),
+    };
+    if !claimed {
+        panic!("队列应有第二条 consume run 可认领");
+    }
+    let record2 = rig.run(&run_id2).await;
+    if record2.state != RunState::Completed {
+        panic!(
+            "lifecycle 面 consume run 应正常完成，实际 {:?}",
+            record2.state
+        );
+    }
+    // 无推送：goal_id=None 分支跳过全部业务分派（updates 记录面恒空）
+    if !rig.updates.snapshot().is_empty() {
+        panic!(
+            "consume run 不得触发 GoalUpdated 推送，实际 {:?}",
+            rig.updates.snapshot()
+        );
+    }
+    // 无续跑无重排：队列恰两条 run 且全部 Completed
+    let all = rig.runs_in_queue().await;
+    if all.len() != 2 || all.iter().any(|r| r.state != RunState::Completed) {
+        panic!(
+            "consume run 后队列应恰两条 Completed（无续跑），实际 {:?}",
+            all.iter()
+                .map(|r| (r.run_id.clone(), r.state))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    shutdown.cancel();
 }

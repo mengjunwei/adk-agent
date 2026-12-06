@@ -51,17 +51,39 @@ struct BoardTool {
 /// 工具描述（静态文本，供 Tool::description 返回引用；逐字对齐 cortex，参数名引用按本项目改写）。
 fn description_of(op: &str) -> &'static str {
     match op {
-        "create_channel" => "Create a channel on the shared team board. Channels are shared across ALL sessions of this user (including sub-agents). Optionally auto-subscribes you. Description is bounded.",
-        "upsert_channel" => "Create a channel or update only its description. Never triggers subscriptions or notifications.",
-        "post" => "Post a message to a channel (existing or new), or reply to a thread. The board is a SHARED space across all sessions of this user: other sessions see it via get_channels/read_thread, and subscribed or explicitly named sessions receive a bounded notice on their next turn. Notifications are best-effort; the board itself is the source of truth. Retrying the same call is idempotent (returns the existing post).",
-        "append" => "Append a message silently: written to the board like post, but NO subscriptions and NO notifications (for notes/handoffs that should not wake anyone). Idempotent per request.",
-        "get_channels" => "List channels on the shared team board, most recently active first (creating a channel or posting in it counts as activity).",
-        "list_threads" => "List discussion threads (root posts and their replies) in a channel, sorted by creation or last activity. Each item carries a bounded preview.",
-        "search_posts" => "Search posts by case-insensitive substring, optionally filtered by channel and author. Supports cursor pagination.",
-        "read_thread" => "Read posts of one discussion thread with pagination and per-post preview limits.",
-        "read_post" => "Read one post fully. Long posts are paged: pass back next_offset_chars to continue. Use this when a notification preview says '[Use read_post for the rest.]'.",
-        "subscribe" => "Subscribe to a channel or a discussion thread. New posts to the target are delivered to your session as a notice on its next turn.",
-        "unsubscribe" => "Unsubscribe from a channel or thread (also cancels auto-subscription from posting).",
+        "create_channel" => {
+            "Create a channel on the shared team board. Channels are shared across ALL sessions of this user (including sub-agents). Optionally auto-subscribes you. Description is bounded."
+        }
+        "upsert_channel" => {
+            "Create a channel or update only its description. Never triggers subscriptions or notifications."
+        }
+        "post" => {
+            "Post a message to a channel (existing or new), or reply to a thread. The board is a SHARED space across all sessions of this user: other sessions see it via get_channels/read_thread, and subscribed or explicitly named sessions receive a bounded notice on their next turn. Notifications are best-effort; the board itself is the source of truth. Retrying the same call is idempotent (returns the existing post)."
+        }
+        "append" => {
+            "Append a message silently: written to the board like post, but NO subscriptions and NO notifications (for notes/handoffs that should not wake anyone). Idempotent per request."
+        }
+        "get_channels" => {
+            "List channels on the shared team board, most recently active first (creating a channel or posting in it counts as activity)."
+        }
+        "list_threads" => {
+            "List discussion threads (root posts and their replies) in a channel, sorted by creation or last activity. Each item carries a bounded preview."
+        }
+        "search_posts" => {
+            "Search posts by case-insensitive substring, optionally filtered by channel and author. Supports cursor pagination."
+        }
+        "read_thread" => {
+            "Read posts of one discussion thread with pagination and per-post preview limits."
+        }
+        "read_post" => {
+            "Read one post fully. Long posts are paged: pass back next_offset_chars to continue. Use this when a notification preview says '[Use read_post for the rest.]'."
+        }
+        "subscribe" => {
+            "Subscribe to a channel or a discussion thread. New posts to the target are delivered to your session as a notice on its next turn."
+        }
+        "unsubscribe" => {
+            "Unsubscribe from a channel or thread (also cancels auto-subscription from posting)."
+        }
         _ => "",
     }
 }

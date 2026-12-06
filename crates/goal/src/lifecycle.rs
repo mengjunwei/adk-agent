@@ -21,12 +21,21 @@
 //! 收尾与 `on_finished`，该轮暂存用量不补记——goals 累计以 usage 事件为准，缺口
 //! 下轮从新基线累计。恢复轮 `on_started` 重置轮簿，记账从恢复轮实际用量重新出发。
 //!
+//! **L3-1 连击不对称修正**（goal P2 Task 4）：放弃轮的连击计数与记账同为空操作
+//! ——worker 侧 `on_progress` 已移至放弃臂之后（worker.rs 分派注释），上表
+//! 「StaleAbandoned/Abandoned 不回调」现涵盖全部 sink 记账/熔断回调面。
+//!
+//! **轮簿终态清扫**（goal P2 Task 4，triage ②-7 收口）：`on_started` 顺带清扫
+//! 超 [`BOOK_TTL`] 的终态条目（`finished == true` 蕴含基线已 commit）——TTL 即
+//! `on_finished` 重放保护窗口，窗口内拦截语义不变，窗口外迟到重放视为异常路径
+//! 不计防护；清扫只在活跃 run 的 on_started 驱动，空闲期零增长零清扫。
+//!
 //! 会话走 session-store 真实持久路径（Task 6 InMemory 的计划内替换）：
 //! `NewRun.app_name` = tenant UUID 字符串、`user_id` = owner UUID 字符串——
 //! `DbSessionService` 的身份定位口径（start_goal 的入参即此语义）。
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adk_core::{DurableRunStore, Enqueued, NewRun, OnConflict, RunBudget, RunFilter, RunState};
 use adk_session::{CreateRequest, SessionService};
@@ -110,11 +119,21 @@ pub fn continuation_prompt(goal: &GoalSnapshot, last_result: Option<&str>) -> St
     prompt
 }
 
+/// per-run 轮簿终态条目停留时长上限（轮簿清扫 TTL，goal P2 Task 4）：同时是
+/// `on_finished` 重放保护窗口——窗口内重放被 finished 位拦截（L2-1 语义不变）；
+/// 窗口外迟到重放视为异常路径不计防护（框架 requeue 走新 attempt 的 on_started
+/// 重置，不经旧条目）。
+const BOOK_TTL: Duration = Duration::from_secs(10 * 60);
+
 /// per-run 轮簿：两段式记账状态 + 终态一次性标记（on_finished 重放拦截）。
+/// `finished_at` 在置位 `finished` 的同一锁窗口记录——轮簿清扫的时间锚点
+///（`finished == true` 蕴含基线已 commit：置位后记账 Err 会回滚 finished 位，
+/// 保留 true 的路径必然已走完 `commit_usage`）。
 #[derive(Debug, Default)]
 struct RunBook {
     usage: RoundUsage,
     finished: bool,
+    finished_at: Option<Instant>,
 }
 
 /// goal 生命周期编排门面：goal 域读写 + durable run 入队 + worker 业务分派。
@@ -124,9 +143,12 @@ pub struct GoalLifecycle {
     sessions: std::sync::Arc<session_store::DbSessionService>,
     sink: std::sync::Arc<dyn GoalEventSink>,
     cfg: GoalWorkerConfig,
-    /// per-run 轮簿（on_started 重置 / on_usage 暂存 / on_finished 与
-    /// on_approval_held 消费；Mutex 串行化多 worker 回调）。
+    /// per-run 轮簿（on_started 重置 + 终态条目清扫 / on_usage 暂存 /
+    /// on_finished 与 on_approval_held 消费；Mutex 串行化多 worker 回调）。
     books: Mutex<HashMap<String, RunBook>>,
+    /// 轮簿时钟源（清扫时刻判定；生产恒 [`Instant::now`]——`new` 默认，测试
+    /// 经 [`GoalLifecycle::with_book_clock`] 注入可拨动形态）。
+    book_clock: std::sync::Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl GoalLifecycle {
@@ -145,7 +167,19 @@ impl GoalLifecycle {
             sink,
             cfg,
             books: Mutex::new(HashMap::new()),
+            book_clock: std::sync::Arc::new(Instant::now),
         }
+    }
+
+    /// 覆写轮簿时钟源（测试拨针替代真实等待 [`BOOK_TTL`]；生产路径用 `new`
+    /// 默认的 [`Instant::now`]，单调性由 Instant 保证）。
+    #[must_use]
+    pub fn with_book_clock(
+        mut self,
+        clock: std::sync::Arc<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Self {
+        self.book_clock = clock;
+        self
     }
 
     /// 建目标并启动首轮无人值守轮：get-or-create 会话 → `GoalStore::create`
@@ -262,6 +296,7 @@ impl GoalLifecycle {
     /// - pause 默认档停靠轮 `not_before=NULL` 只能被 wake 唤醒（worker.rs:719 停靠
     ///   语义）——本钩子是该档审批决定后的唯一自动恢复入口；
     /// - wait 可配档提前于 `not_before` 自然到期恢复。
+    ///
     /// 只 wake Waiting：Queued 本就待认领；Running 由桥轮询通道消费决定（无需
     /// wake_pending 信号）；终态 wake 在 store 侧为 no-op 但不值得一次往返。
     /// 单轮 wake 失败（并发取消/清理的 `RUN_NOT_FOUND`）不中断其余轮——审批写回
@@ -424,13 +459,38 @@ impl GoalLifecycle {
 
 #[async_trait::async_trait]
 impl RunOutcomeSink for GoalLifecycle {
-    /// 轮开始：重置 per-run 轮簿（恢复轮 attempt>1 时同 run 再次进入——
-    /// 崩溃轮的暂存用量不结转，恢复轮从实际用量重新出发，缺口声明见模块注释）。
+    /// 轮开始：轮簿终态条目清扫（超 [`BOOK_TTL`] 的旧条目移除，增长有界化）+
+    /// 重置 per-run 轮簿（恢复轮 attempt>1 时同 run 再次进入——崩溃轮的暂存
+    /// 用量不结转，恢复轮从实际用量重新出发，缺口声明见模块注释）。
+    ///
+    /// 清扫语义（goal P2 Task 4）：只移除「终态已收尾」（`finished == true`，
+    /// 蕴含基线已 commit——置位后记账 Err 会回滚该位）且停留超 TTL 的条目；
+    /// TTL 即重放保护窗口，窗口内重放拦截语义不变，窗口外迟到重放视为异常路径
+    /// 不计防护。清扫只在活跃 run 的 `on_started` 驱动（同锁窗口内完成）——
+    /// 空闲期零增长零清扫；停靠轮（`finished == false`）不在此列，恢复时由
+    /// 本方法重置。
     async fn on_started(&self, goal_ctx: &RunContext) -> AppResult<()> {
-        self.books
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(goal_ctx.run_id.clone(), RunBook::default());
+        let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
+        let now = (self.book_clock)();
+        let before = books.len();
+        books.retain(|run_id, book| {
+            let expired = book.finished
+                && book
+                    .finished_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= BOOK_TTL);
+            if expired {
+                tracing::debug!(run_id = %run_id, "轮簿终态条目超 TTL，清扫移除");
+            }
+            !expired
+        });
+        if books.len() != before {
+            tracing::debug!(
+                swept = before - books.len(),
+                remaining = books.len(),
+                "轮簿清扫完成"
+            );
+        }
+        books.insert(goal_ctx.run_id.clone(), RunBook::default());
         Ok(())
     }
 
@@ -555,7 +615,8 @@ impl RunOutcomeSink for GoalLifecycle {
             return Ok(()); // 非 goal run（Task 6 裸 enqueue 场景）：无业务分派
         };
         let goal_uid = parse_uuid(goal_id, "goal_id")?;
-        // 每 run 终态一次性（同 usage 重放在此拦截——记账与续跑均不重复）
+        // 每 run 终态一次性（同 usage 重放在此拦截——记账与续跑均不重复）；
+        // 置位同时记清扫时间锚点（finished_at 与 finished 同一锁窗口写入）
         {
             let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
             let book = books.entry(goal_ctx.run_id.clone()).or_default();
@@ -567,6 +628,7 @@ impl RunOutcomeSink for GoalLifecycle {
                 return Ok(());
             }
             book.finished = true;
+            book.finished_at = Some((self.book_clock)());
         }
         // 两段式记账：delta = 终态 usage − 已落库基线；恢复轮 usage 重新从零
         // 累计可能出现负 delta（缺口声明——store 钳 0 短路，不回退已落库值）。
@@ -593,6 +655,7 @@ impl RunOutcomeSink for GoalLifecycle {
                     .get_mut(goal_ctx.run_id.as_str())
                 {
                     book.finished = false;
+                    book.finished_at = None;
                 }
                 tracing::warn!(
                     run_id = %goal_ctx.run_id,

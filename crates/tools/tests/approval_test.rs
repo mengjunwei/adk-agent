@@ -176,7 +176,7 @@ async fn ctx_injected_and_duplicate_call_id_upserted() {
             .decided
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert("call-1".into(), ApprovalDecision::Approve);
+            .insert("call-1".into(), ApprovalDecision::Approve { answer: None });
         let decision = bridge.decide(&req).await;
         assert!(
             matches!(decision, Ok(ToolConfirmationDecision::Approve)),
@@ -234,12 +234,12 @@ async fn decide_by_call_writes_and_bridge_takes_decision() {
     assert!(seen, "桥必须先按 call_id 登记 pending");
     // REST 侧按 call 键写回决定（查无的 call_id → false 幂等）
     let miss = store
-        .decide_by_call("call-ghost", ApprovalDecision::Approve)
+        .decide_by_call("call-ghost", ApprovalDecision::Approve { answer: None })
         .await
         .unwrap_or(true);
     assert!(!miss, "查无 call_id 回填落 false");
     let wrote = store
-        .decide_by_call("call-f1", ApprovalDecision::Approve)
+        .decide_by_call("call-f1", ApprovalDecision::Approve { answer: None })
         .await
         .unwrap_or(false);
     assert!(wrote, "按 call_id 写回决定成功");
@@ -257,14 +257,14 @@ async fn decide_by_call_writes_and_bridge_takes_decision() {
 async fn decision_mapping_is_bijective() {
     assert!(matches!(
         tools::adk_decision(ToolConfirmationDecision::Approve),
-        ApprovalDecision::Approve
+        ApprovalDecision::Approve { answer: None }
     ));
     assert!(matches!(
         tools::adk_decision(ToolConfirmationDecision::Deny),
         ApprovalDecision::Deny { .. }
     ));
     assert!(matches!(
-        tools::to_adk(ApprovalDecision::Approve),
+        tools::to_adk(ApprovalDecision::Approve { answer: None }),
         ToolConfirmationDecision::Approve
     ));
     assert!(matches!(

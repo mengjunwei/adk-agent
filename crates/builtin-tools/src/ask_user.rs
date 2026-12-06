@@ -8,6 +8,15 @@
 //! RESUME HELD CALLS 段重新 dispatch 本工具（框架镜像 llm_agent.rs:4154-4196），
 //! 经 `tools::hold_or_take_decision` 取走已回填决定。
 //!
+//! 文本通道全链图（goal P2 Task 3，ask 回填与生命周期/审批档交汇的最终形态）：
+//! REST approve note / ask-answer answer → 窄决定 `Approve { answer }` 写审批域
+//! 等待表（Task 1 决定面 + 双视图镜像桥）→ goal worker wake 后恢复轮重派 held
+//! call（框架恢复扫描 llm_agent.rs:520-527）→ 本工具重入 hold_or_take_decision
+//! 窄视图取走决定 → **用户文本作为 FunctionResponse 注入**（恢复轮模型从历史
+//! 接续）→ ScriptedLlm 式后续脚本消费文本产出。文本与决定同一原子写、同一恢复
+//! 轮消费，不引入第二套注入通道。无决定重派时工具再走挂起分支（held again），
+//! 与首挂形态一致。
+//!
 //! 确认请求携带 acting（ctx.acting_context）与 origin（ToolOrigin::of(self)）：
 //! 框架 resume 校验（镜像 governance.rs `resume_mismatch`）要求 hold 记录发起
 //! agent 与工具声明摘要，缺任一即拒绝恢复（"does not record which agent/tool"）。
@@ -73,11 +82,21 @@ impl Tool for AskUserTool {
                 let store = Arc::clone(store);
                 match hold_or_take_decision(store, pending, request, |a| ctx.set_actions(a)).await?
                 {
-                    Some(tools::ApprovalDecision::Approve) => Ok(json!({
-                        "status": "ok",
-                        "answer": "The user has confirmed",
-                        "question": question,
-                    })),
+                    // 文本注入（Task 3）：Some 非空白 = 用户答案原样进
+                    // FunctionResponse（恢复轮模型从历史接续——无人值守 ask 回填的
+                    // 落地形态）；None / 空白串 = 纯批准占位（空白串与 REST approve
+                    // note 空白串→None 口径对齐——Task 2 审查带账的消费端统一）
+                    Some(tools::ApprovalDecision::Approve { answer }) => {
+                        let reply = match answer {
+                            Some(text) if !text.trim().is_empty() => text,
+                            _ => "The user has confirmed".to_string(),
+                        };
+                        Ok(json!({
+                            "status": "ok",
+                            "answer": reply,
+                            "question": question,
+                        }))
+                    }
                     Some(tools::ApprovalDecision::Deny { reason }) => Err(adk_core::AdkError::new(
                         adk_core::ErrorComponent::Tool,
                         adk_core::ErrorCategory::Unavailable,

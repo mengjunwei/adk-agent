@@ -24,6 +24,12 @@
 //! ⑤ Runner 多实例：不可克隆，每 worker 经工厂独建、共享 store/sessions
 //!    （spike 风险 #4 实测无碍）。
 //!
+//! L3-1 连击不对称修正（goal P2 Task 4）：`on_progress` 从「所有分派臂之前
+//! 统一发出」移至 shutdown/lease-lost 放弃臂之后——放弃轮（`RunEnd::
+//! Abandoned` / `RunEnd::StaleAbandoned`）连击与记账同为空操作（两者本来
+//! 都不回调 `on_finished`），恢复「熔断判定与记账同窗」对称；P1 现状放弃轮
+//! 已计连击属熔断偏保守方向的无害偏差，本任务归正。
+//!
 //! 恢复判定三态规则（spike 报告 §3 定稿照抄）：
 //!
 //! | 判定 | 条件 | 恢复动作 |
@@ -230,6 +236,11 @@ pub struct RunContext {
     pub user_id: String,
     /// 绑定会话（无人值守 run 必绑）。
     pub session_id: Option<String>,
+    /// run 来源判别（consume run input 契约，goal P2 Task 5）：`input.source`
+    /// 解析——`None` = goal 既有形态（缺省兼容）；`Some("board")` = board
+    /// consume run。仅可观测与对齐节落地：业务分派按 `goal_id` 判别不变
+    /// （无 `goal_id` 的 run 全跳过业务分派），source 不参与路由。
+    pub source: Option<String>,
 }
 
 /// 从 run record 解析 goal 定位。
@@ -248,6 +259,11 @@ fn run_context(record: &adk_core::RunRecord) -> RunContext {
             .map(str::to_owned),
         user_id: record.user_id.clone(),
         session_id: record.session_id.clone(),
+        source: record
+            .input
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
 }
 
@@ -408,7 +424,9 @@ impl GoalWorker {
 
     /// 执行一个已 claim 的 run：三态恢复判定 → run_with_config（独立心跳）→
     /// pump 事件流 → 停靠（审批）或 finish（终态）。分派顺序：关停 → 租约失守 →
-    /// 审批停靠 → 取消 → 流错误 → 正常完成。
+    /// 审批停靠 → 取消 → 流错误 → 正常完成；进展判定回调（`on_progress`，连击
+    /// 计数数据源）在放弃轮两臂（关停/租约失守）之后统一发出——放弃轮不计连击
+    /// （L3-1 修正：连击与记账同窗对称）。
     ///
     /// # Errors
     ///
@@ -648,9 +666,6 @@ impl GoalWorker {
         stop_heartbeat.cancel();
         let _ = heartbeat_task.await;
 
-        // 进展判定回调（连击计数数据源；所有分派臂之前统一发出）。
-        notify("on_progress", self.outcome.on_progress(&ctx, made_progress)).await;
-
         // 流终分派：关停优先——放弃执行中 run 不 finish；若审批 hold 已发生，
         // 尽力记 AwaitingApproval checkpoint 让恢复走审批恢复路径（attempt 不增）。
         if shutdown_hit {
@@ -687,6 +702,13 @@ impl GoalWorker {
             tracing::warn!(run_id = %run_id, "租约失守：停笔放弃，不写 finish");
             return Ok(RunEnd::StaleAbandoned);
         }
+
+        // 进展判定回调（连击计数数据源）：置于放弃轮两臂（shutdown / lease-lost）
+        // 之后、审批停靠臂之前——L3-1 修正（P1 Task 7 审查遗留「登记不修」转「已修」）：
+        // 放弃轮（Abandoned/StaleAbandoned）连击与记账同为空操作，恢复「熔断判定
+        // 与记账同窗」对称（P1 现状放弃轮已计连击，熔断偏保守方向）；正常轮
+        // （停靠/取消/流错误/完成）连击照旧。
+        notify("on_progress", self.outcome.on_progress(&ctx, made_progress)).await;
 
         // 审批 hold：先记 checkpoint 再停靠（wait 与 shutdown 竞——关停打断时
         // run 已 Waiting+checkpoint，恢复走审批恢复路径，停靠本身是安全态）。

@@ -87,7 +87,7 @@ use crate::error_map::{error_response, new_trace_id};
 use crate::state::AppState;
 use crate::state::Auth;
 
-use super::sessions::ensure_access_owner;
+use super::sessions::{ensure_access, ensure_access_owner};
 
 /// run SSE：归属校验 → bus 订阅 → 原子登记单活跃 → 契约 A run 后台执行 → 帧流下发。
 pub async fn run(
@@ -356,8 +356,13 @@ pub async fn approve(
         return receipt();
     };
     // wire ApprovalDecision{approval_id, approved, note} → tools::ApprovalDecision 映射
+    // （goal P2 Task 2：note=Some(非空) 经 answer 文本载体落库——ask_user 语义 =
+    // 答案文本，shell 等工具忽略文本等效纯批准；None/空白 = 纯批准既有占位语义
+    // 不变。deny 路径 reason 口径不变）
     let decision = if body.approved {
-        tools::ApprovalDecision::Approve
+        tools::ApprovalDecision::Approve {
+            answer: body.note.clone().filter(|s| !s.trim().is_empty()),
+        }
     } else {
         tools::ApprovalDecision::Deny {
             reason: body.note.clone().unwrap_or_else(|| "User declined".into()),
@@ -400,45 +405,139 @@ pub async fn approve(
     }
 }
 
-/// ask 回填：文本答案走 approval 等待表的 answer 通道（契约 A/C 均无 ask 文本入口，
-/// 直调 approval 域的 submit_ask_answer——不走 Decision 通道）。
+/// ask 回填端点（goal P2 Task 2 双路径）：三个回填入口（approve / ask-answer /
+/// 等待表只读列表）分工——approve 走 Decision 通道（note 经 answer 文本载体）、
+/// ask-answer 走"运行中文本通道优先 + 停靠轮回填兜底"、列表只读供前端审批卡
+/// 寻址键兜底（无人值守轮 SSE 不转发审批事件，triage ②-8 的 REST 补位）。
+///
+/// 路径①运行中通道（56bdb75 原语义不变）：approvalId 为 UUID 时经
+/// `submit_ask_answer` 送 answer_tx oneshot（工具真实 await 的文本通道），文本
+/// 不落决定面。路径②停靠轮回填（**有意变更**，互审知会点：56bdb75"无人值守
+/// 恒 4101"语义锁定解除，对方防护测试按新语义同步修订）：answer_tx 缺失且窄
+/// pending 存在时，文本收敛为窄决定 `Approve { answer }` 经 decide_by_call 双寻址
+/// 写等待表（决定通道单面收敛——恢复轮重入经 take_decision 取决定消费，文本与
+/// 决定同一原子写）+ wake 停靠轮（双视图镜像使恢复扫描真正命中，Task 1 联动桥）。
+///
 /// 归属过滤（Task 13 ledger ②）：与 approve 同口径——等待项须属本租户且属主
-/// 本人（或 admin），否则 4101 幂等回执不泄露存在性。
+/// 本人（或 admin），否则 4101 幂等回执不泄露存在性；approvalId 非 UUID 是合法
+/// call_id 形态（前端只拿得到 SSE functionCallId），查无同落 4101（原"非 UUID
+/// 400"分支随 call_id 寻址合法化解除，防枚举口径不变）。
 pub async fn ask_answer(
     State(state): State<AppState>,
     Auth(p): Auth,
     axum::Json(body): axum::Json<wire::dto::AskAnswerRequest>,
 ) -> Response {
-    let Ok(approval_id) = uuid::Uuid::parse_str(&body.approval_id) else {
-        return error_response(
-            util::AppError::Invalid("approvalId 非法".into()),
-            &new_trace_id(),
-        );
-    };
-    // ask 文本通道按 request_id 键控（decision 通道才走 call_id 双寻址）；
-    // can_touch_pending 对 UUID 形态先查 call_id（无键即查无）再回落 request_id
+    let receipt = || run_not_active_receipt("run 已结束，回答已幂等丢弃");
+    // 归属过滤先行（先于键形态判定：查无/跨租户/非属主一律 4101 同形，防枚举探测）
     if !can_touch_pending(&state, &p, &body.approval_id).await {
-        return run_not_active_receipt("run 已结束，回答已幂等丢弃");
+        return receipt();
     }
     let Some(gate) = state.approval.clone() else {
-        return error_response(
-            util::AppError::Invalid("本节点未装配审批域".into()),
-            &new_trace_id(),
-        );
+        // 归属过滤命中蕴含审批域已装配；保底分支维持幂等语义不泄露
+        return receipt();
     };
-    match gate.submit_ask_answer(approval_id, body.answer).await {
-        Ok(true) => {
-            // decide wake 钩子（与 approve 同款）：answer 回填成功唤醒停靠轮
-            if let Ok(Some((_, _, session))) =
-                tools::ApprovalStore::ownership(gate.as_ref(), approval_id).await
-            {
-                wake_parked_after_decide(&state, session).await;
+    // ① 运行中通道优先（原语义）：UUID 形态送 answer_tx；Ok(false) = 通道缺失
+    //（非运行中 run / 停靠轮）→ 落停靠回填路径
+    if let Ok(request_id) = uuid::Uuid::parse_str(&body.approval_id) {
+        match gate
+            .submit_ask_answer(request_id, body.answer.clone())
+            .await
+        {
+            Ok(true) => {
+                // decide wake 钩子（与 approve 同款）：answer 回填成功唤醒停靠轮
+                if let Ok(Some((_, _, session))) =
+                    tools::ApprovalStore::ownership(gate.as_ref(), request_id).await
+                {
+                    wake_parked_after_decide(&state, session).await;
+                }
+                return ok_json(serde_json::json!({}));
             }
-            ok_json(serde_json::json!({}))
+            Ok(false) => {}
+            Err(e) => return error_response(e, &new_trace_id()),
         }
-        Ok(false) => run_not_active_receipt("run 已结束，回答已幂等丢弃"),
-        Err(e) => error_response(e, &new_trace_id()),
     }
+    // ② 停靠回填路径：窄决定 Approve{answer} 经 decide_by_call 双寻址写等待表
+    // + wake 停靠轮。can_touch 已命中，此处查无 = 条目已被并发取走/清理 →
+    // 4101 幂等回执同形（不泄露存在性）。
+    let decision = tools::ApprovalDecision::Approve {
+        answer: Some(body.answer.clone()),
+    };
+    let call_hit =
+        tools::ApprovalStore::decide_by_call(gate.as_ref(), &body.approval_id, decision.clone())
+            .await;
+    let call_hit = match call_hit {
+        Ok(v) => v,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if call_hit {
+        if let Ok(Some((_, _, session))) =
+            tools::ApprovalStore::ownership_by_call(gate.as_ref(), &body.approval_id).await
+        {
+            wake_parked_after_decide(&state, session).await;
+        }
+        return ok_json(serde_json::json!({}));
+    }
+    // UUID 回落（request_id 寻址——旧客户端/测试键形态）
+    if let Ok(request_id) = uuid::Uuid::parse_str(&body.approval_id) {
+        match tools::ApprovalStore::decide(gate.as_ref(), request_id, decision).await {
+            Ok(true) => {
+                if let Ok(Some((_, _, session))) =
+                    tools::ApprovalStore::ownership(gate.as_ref(), request_id).await
+                {
+                    wake_parked_after_decide(&state, session).await;
+                }
+                return ok_json(serde_json::json!({}));
+            }
+            Ok(false) => {}
+            Err(e) => return error_response(e, &new_trace_id()),
+        }
+    }
+    receipt()
+}
+
+/// 等待表只读端点（goal P2 Task 2）：本会话审批等待项列表。
+///
+/// 鉴权照既有会话路由模板（`ensure_access`：属主/管理员/session:manage_any/
+/// 授权读；跨租户资源不可见 → 404 防探测既有口径）。无人值守轮 SSE 不转发审批
+/// 事件（triage ②-8 登记延后，挂 board B4-b 实时层评估），前端审批卡寻址键经本
+/// 端点兜底获取；goal 未装配不影响——审批域独立挂点（agent/auth/approval 恒开）。
+/// 响应字段 camelCase（callId/tool/preview/createdAt/requestId）——寻址键与
+/// approve/ask-answer 的 approvalId 双寻址（call_id 优先/request_id 回落）对齐。
+pub async fn list_session_approvals(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(session_id): Path<Uuid>,
+) -> Response {
+    if let Err(e) = ensure_access(&state, &p, session_id).await {
+        return error_response(e, &new_trace_id());
+    }
+    let Some(gate) = state.approval.as_ref() else {
+        // 审批域缺席 = 无等待项（幂等空列表——能力缺席不落错误信封）
+        return ok_json(serde_json::json!({ "approvals": [] }));
+    };
+    let rows = match tools::ApprovalStore::list_pending(
+        gate.as_ref(),
+        p.tenant_id,
+        Some(session_id),
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "requestId": r.request_id,
+                "callId": r.function_call_id,
+                "tool": r.tool,
+                "preview": r.preview,
+                "createdAt": r.created_at,
+            })
+        })
+        .collect();
+    ok_json(serde_json::json!({ "approvals": items }))
 }
 
 /// decide wake 钩子（goal 无人值守停靠轮提前唤醒；lifecycle.rs:461 wait 档注释
@@ -449,7 +548,11 @@ async fn wake_parked_after_decide(state: &AppState, session_id: Uuid) {
     let Some(goal) = state.goal.as_ref() else {
         return;
     };
-    match goal.lifecycle.wake_session_parked(&session_id.to_string()).await {
+    match goal
+        .lifecycle
+        .wake_session_parked(&session_id.to_string())
+        .await
+    {
         Ok(n) if n > 0 => {
             tracing::info!(session = %session_id, woken = n, "审批决定后唤醒停靠轮");
         }

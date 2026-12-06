@@ -1010,7 +1010,10 @@ async fn cross_owner_file_proxy_read_denied() {
     assert_eq!(resp.status(), StatusCode::OK, "属主读自己的文件放行");
 }
 
-/// ask-answer 回填：未知等待项 → 200 + 4101 幂等丢弃回执；非法 approvalId → 400。
+/// ask-answer 回填：未知等待项（UUID 与 call_id 形态同形）→ 200 + 4101 幂等丢弃回执。
+/// 【goal P2 Task 2 连带修订留痕】原"非 UUID approvalId → 400"分支随 call_id 寻址
+/// 合法化解除（非 UUID 是合法 call_id 形态——前端只拿得到 SSE functionCallId），
+/// 查无统一落 4101（防枚举口径不变，与未知 UUID 同形不泄露键形态差异）。
 #[tokio::test]
 async fn ask_answer_receipts_for_missing_and_malformed() {
     let (app, _) = app().await;
@@ -1030,7 +1033,7 @@ async fn ask_answer_receipts_for_missing_and_malformed() {
     assert_eq!(resp.status(), StatusCode::OK, "回填丢弃也返回 200 信封");
     let json = body_json(resp, 65536).await;
     assert_eq!(json["code"], 4101, "RUN_NOT_ACTIVE 幂等丢弃回执");
-    // 非法 approvalId → 1001 参数段（400）
+    // 未知非 UUID（call_id 形态查无）→ 同形 4101（见上方修订留痕）
     let resp = send(
         &app,
         json_req(
@@ -1041,9 +1044,9 @@ async fn ask_answer_receipts_for_missing_and_malformed() {
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::OK, "查无回执 HTTP 200 信封");
     let json = body_json(resp, 65536).await;
-    assert_eq!(json["code"], util::ErrorCode::INVALID_PARAM);
+    assert_eq!(json["code"], 4101, "未知 call_id 同形幂等回执");
 }
 
 /// 同会话第二个 run → 409（4002 单活跃冲突）：注册表手工占坑制造可达冲突窗口

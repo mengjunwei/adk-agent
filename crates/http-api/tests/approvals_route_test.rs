@@ -1,0 +1,632 @@
+//! 审批/ask 回填 REST 路由测试（goal P2 Task 2）：无人值守停靠轮的 ask 文本回填
+//! 与等待表只读端点。
+//!
+//! 语义锁定（56bdb75"无人值守恒 4101"的有意变更，互审知会点）：ask-answer 端点
+//! 扩停靠轮路径——answer_tx 缺失（运行中文本通道未挂）且窄 pending 存在时，文本
+//! 经决定通道收敛为 `Approve { answer }` 写窄等待表 + 双视图镜像 + wake 停靠轮；
+//! 运行中 run 原语义不变（answer_tx 命中原路径优先）。等待表只读端点为无人值守轮
+//! 的寻址键来源兜底（triage ②-8 SSE 缺口的 REST 补位）。
+//!
+//! 断言形态纪律：panic! 宏 / unwrap_or_default / is_ok，禁 unwrap/expect。
+use adk_core::{ApprovalScope, ApprovalStore as AdkStore, ToolConfirmationRequest};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use goal::store::{GoalEventSink, GoalStore};
+use goal::worker::GoalWorkerConfig;
+use http_api::routes::goals::GoalRuntime;
+use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
+
+// ---------------------------------------------------------------------------
+// 夹具辅助（goals_route_test 同款形态）
+// ---------------------------------------------------------------------------
+
+/// 读响应体 JSON（无效体回退 Value::Null，由调用方断言失败呈现）。
+async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+    let body = axum::body::to_bytes(resp.into_body(), 256 * 1024)
+        .await
+        .unwrap_or_default();
+    serde_json::from_slice(&body).unwrap_or_default()
+}
+
+/// 以夹具同 secret（minimal_state 用 [3u8; 32]）签 access token。
+fn signed_access_token(user_id: Uuid) -> String {
+    let issuer = util_crypto::jwt::JwtIssuer::new(&[3u8; 32]);
+    let now = chrono::Utc::now().timestamp();
+    let claims = util_crypto::jwt::Claims {
+        sub: user_id.to_string(),
+        exp: now + 600,
+        iat: now - 60,
+        jti: Uuid::now_v7().to_string(),
+        token_type: "access".into(),
+    };
+    issuer
+        .issue(&claims)
+        .unwrap_or_else(|e| panic!("签发测试 token 失败: {e}"))
+}
+
+/// 夹具用户（tester）的 user_id（AuthPrincipal.tenant_id 的判定源头）。
+async fn tester_user_id(conn: &DatabaseConnection) -> Uuid {
+    let m = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(conn)
+        .await
+        .ok()
+        .flatten();
+    m.unwrap_or_else(|| panic!("夹具用户 tester 应存在")).id
+}
+
+/// 造会话行（sessions FK：tenant/owner 父行由夹具提供）。
+async fn insert_session(conn: &DatabaseConnection, tenant: Uuid, owner: Uuid) -> Uuid {
+    let id = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    let row = db_entities::sessions::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(tenant),
+        owner_user_id: Set(owner),
+        title: Set(Some("审批路由测试会话".into())),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(now),
+        created_at: Set(now),
+        updated_at: Set(now),
+        archived_at: Set(None),
+    };
+    row.insert(conn)
+        .await
+        .unwrap_or_else(|e| panic!("造会话行失败: {e}"));
+    id
+}
+
+/// 跨租户造行：独立租户 + 用户（token sub 指向它即得跨租户 principal）。
+async fn insert_foreign_tenant_user(conn: &DatabaseConnection) -> Uuid {
+    let tenant = Uuid::now_v7();
+    let user = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    let t = db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set("foreign-t".into()),
+        brand_ref: Set(None),
+        created_at: Set(now),
+    };
+    t.insert(conn)
+        .await
+        .unwrap_or_else(|e| panic!("造外租户失败: {e}"));
+    let u = db_entities::users::ActiveModel {
+        id: Set(user),
+        tenant_id: Set(tenant),
+        username: Set(Some("foreign-user".into())),
+        deleted_username: Set(None),
+        password_hash: Set(util_crypto::password::hash_password("pw123456").unwrap_or_default()),
+        display_name: Set("外租户用户".into()),
+        is_admin: Set(false),
+        created_at: Set(now),
+        deleted_at: Set(None),
+    };
+    u.insert(conn)
+        .await
+        .unwrap_or_else(|e| panic!("造外租户用户失败: {e}"));
+    user
+}
+
+/// no-op GoalEventSink（路由测试只锁 REST 面，推送序列由 server-core 装配测试覆盖）。
+struct NoopSink;
+
+impl GoalEventSink for NoopSink {
+    fn on_goal_updated(&self, _goal: &wire::dto::GoalSnapshot) -> util::AppResult<()> {
+        Ok(())
+    }
+}
+
+/// 独立文件 SqliteRunStore（双池裁决：与业务库物理隔离）。
+async fn sqlite_runs() -> std::sync::Arc<dyn adk_core::DurableRunStore> {
+    let file = std::env::temp_dir().join(format!("approval-route-{}.db", Uuid::now_v7().simple()));
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        file.to_string_lossy().replace('\\', "/")
+    );
+    let store = adk_session::SqliteRunStore::new(&url)
+        .await
+        .unwrap_or_else(|e| panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message));
+    store
+        .migrate()
+        .await
+        .unwrap_or_else(|e| panic!("adk_runs 迁移失败：{} {}", e.code, e.message));
+    std::sync::Arc::new(store)
+}
+
+/// 测试面 goal 运行时（lifecycle 供 wake_parked_after_decide 消费）。
+/// 返回 (GoalRuntime, runs)——runs 须与停靠轮造轮共享同一实例（wake_session_parked
+/// 扫描 lifecycle 持有的 store，双实例互不可见）。
+async fn goal_runtime(
+    db: db_core::Database,
+) -> (GoalRuntime, std::sync::Arc<dyn adk_core::DurableRunStore>) {
+    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+        .unwrap_or_else(|e| panic!("测试存储装配失败: {e}"));
+    let sessions = std::sync::Arc::new(session_store::DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), storage),
+    ));
+    let runs = sqlite_runs().await;
+    let cfg = GoalWorkerConfig {
+        queue: "goals".into(),
+        worker_id: "approval-route-worker".into(),
+        lease_ttl: std::time::Duration::from_secs(30),
+        poll_interval: std::time::Duration::from_millis(50),
+        heartbeat_interval: std::time::Duration::from_secs(10),
+        max_attempts: 3,
+        empty_run_blocked_threshold: 3,
+        run_budget: config::GoalRunBudget::default(),
+        target: "goal".into(),
+        wait_until_secs: None,
+    };
+    let store = std::sync::Arc::new(GoalStore::new(db.clone()));
+    let lifecycle = std::sync::Arc::new(goal::GoalLifecycle::new(
+        store.clone(),
+        runs.clone(),
+        sessions,
+        std::sync::Arc::new(NoopSink),
+        cfg,
+    ));
+    (GoalRuntime { store, lifecycle }, runs)
+}
+
+/// 带 goal 运行时 + 独立审批域 gate 的 state（gate 句柄另行返回供登记/断言）。
+/// 返回 (state, tenant, user, runs, gate)。
+async fn state_with_goal_and_gate() -> (
+    http_api::state::AppState,
+    Uuid,
+    Uuid,
+    std::sync::Arc<dyn adk_core::DurableRunStore>,
+    std::sync::Arc<approval::ApprovalGateImpl>,
+) {
+    let (mut state, tenant) = http_api::test_support::minimal_state().await;
+    let user = tester_user_id(state.db.conn()).await;
+    let (rt, runs) = goal_runtime(state.db.clone()).await;
+    state.set_goal(rt);
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone(), tenant));
+    state.inject_approval(gate.clone());
+    (state, tenant, user, runs, gate)
+}
+
+/// 造停靠轮（复刻 worker 停靠序列：enqueue → claim → wait(None)），返回 run_id。
+async fn park_run(runs: &std::sync::Arc<dyn adk_core::DurableRunStore>, session: Uuid) -> String {
+    let run = adk_core::NewRun::new(
+        "goals",
+        "route-test-tenant",
+        "route-test-user",
+        "goal",
+        serde_json::json!({ "text": "停靠轮" }),
+    )
+    .with_session_id(session.to_string())
+    .with_concurrency_key(format!("session:{session}"), adk_core::OnConflict::Enqueue);
+    let enqueued = runs
+        .enqueue(run)
+        .await
+        .unwrap_or_else(|e| panic!("enqueue 失败：{} {}", e.code, e.message));
+    let run_id = match &enqueued {
+        adk_core::Enqueued::Created(r) | adk_core::Enqueued::Existing(r) => r.run_id.clone(),
+        adk_core::Enqueued::Rejected { .. } => panic!("停靠轮 enqueue 不应被并发拒绝"),
+    };
+    let claimed = runs
+        .claim(
+            "goals",
+            "approval-route-worker",
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("claim 失败：{} {}", e.code, e.message));
+    let claimed = claimed.unwrap_or_else(|| panic!("停靠轮应可被 claim"));
+    runs.wait(&claimed.record.run_id, claimed.epoch, None)
+        .await
+        .unwrap_or_else(|e| panic!("wait 停靠失败：{} {}", e.code, e.message));
+    assert_eq!(
+        claimed.record.run_id, run_id,
+        "单轮队列 claim 应命中刚入队轮"
+    );
+    run_id
+}
+
+/// 窄等待项样本（call_id 寻址键；owner/session 归属本租户 tester）。
+fn pending_req(tenant: Uuid, owner: Uuid, session: Uuid, call_id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: Uuid::now_v7(),
+        tenant_id: tenant,
+        owner_user_id: owner,
+        session_id: session,
+        run_id: "route-parked".into(),
+        function_call_id: call_id.into(),
+        tool: "ask_user".into(),
+        preview: r#"{"question":"周三下午几点开会？"}"#.into(),
+        created_at: chrono::Utc::now(),
+    }
+}
+
+/// 登记窄 pending（call_id 寻址键），返回 request_id。
+async fn register_pending(
+    gate: &std::sync::Arc<approval::ApprovalGateImpl>,
+    tenant: Uuid,
+    owner: Uuid,
+    session: Uuid,
+    call_id: &str,
+) -> Uuid {
+    let req = pending_req(tenant, owner, session, call_id);
+    let request_id = req.request_id;
+    ApprovalStore::record_pending(gate.as_ref(), req)
+        .await
+        .unwrap_or_else(|e| panic!("登记 pending 失败：{e}"));
+    request_id
+}
+
+/// 登记窄 pending（直接给条目——跨租户用例需要 foreign tenant_id 原样入库）。
+async fn register_pending_raw(
+    gate: &std::sync::Arc<approval::ApprovalGateImpl>,
+    req: ApprovalRequest,
+) -> Uuid {
+    let request_id = req.request_id;
+    ApprovalStore::record_pending(gate.as_ref(), req)
+        .await
+        .unwrap_or_else(|e| panic!("登记 pending 失败：{e}"));
+    request_id
+}
+
+/// 双视图登记：adk pending（governed hold 形态——停靠轮恢复扫描的事实源），
+/// function_call_id 与窄登记同键（镜像桥反查锚点）。返回 (scope, fingerprint)。
+async fn seed_adk_pending(
+    gate: &std::sync::Arc<approval::ApprovalGateImpl>,
+    tenant: Uuid,
+    session: Uuid,
+    call_id: &str,
+) -> (ApprovalScope, String) {
+    let scope = ApprovalScope::new(tenant.to_string(), "route-test-user", session.to_string());
+    let call = ToolConfirmationRequest::new(
+        "ask_user",
+        serde_json::json!({ "question": "周三下午几点开会？" }),
+    )
+    .with_function_call_id(call_id);
+    let fingerprint = call.fingerprint();
+    AdkStore::record_pending(gate.as_ref(), &scope, &call)
+        .await
+        .unwrap_or_else(|e| panic!("adk pending 登记失败: {e}"));
+    (scope, fingerprint)
+}
+
+/// POST ask-answer（body 原样 JSON 字符串）。
+async fn post_ask_answer(
+    state: &http_api::state::AppState,
+    user: Uuid,
+    body: String,
+) -> axum::response::Response {
+    let app = http_api::build_router(state.clone());
+    let req = Request::post("/api/ask-answer")
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(user)),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    app.oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
+}
+
+/// POST approve（body 原样 JSON 字符串；路径 run_id 仅语义占位）。
+async fn post_approve(
+    state: &http_api::state::AppState,
+    user: Uuid,
+    body: String,
+) -> axum::response::Response {
+    let app = http_api::build_router(state.clone());
+    let req = Request::post(format!("/api/runs/{}/approve", Uuid::now_v7()))
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(user)),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    app.oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// 用例 1：停靠轮 ask-answer 文本回填（决定通道收敛 + 镜像 + wake）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ask_answer_parked_round_fills_text_and_wakes() {
+    let (state, tenant, user, runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    let run_id = park_run(&runs, session).await;
+    register_pending(&gate, tenant, user, session, "call-park-ask").await;
+    // adk 视图 pending（停靠轮 governed hold 登记形态）——镜像桥反查锚点
+    let (scope, fingerprint) = seed_adk_pending(&gate, tenant, session, "call-park-ask").await;
+
+    // 停靠态前置：Waiting + not_before=NULL（pause 档只能被 wake 唤醒）
+    let parked = runs
+        .get(&run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get 停靠轮失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("停靠轮应存在"));
+    assert_eq!(parked.state, adk_core::RunState::Waiting, "前置：停靠态");
+    assert!(parked.not_before.is_none(), "前置：not_before=NULL");
+
+    // POST ask-answer（callId 寻址 + 文本答案）
+    let resp = post_ask_answer(
+        &state,
+        user,
+        r#"{"approvalId":"call-park-ask","answer":"周三下午两点"}"#.into(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "回执 HTTP 200");
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "停靠轮路径成功回执：{json}");
+
+    // 窄决定 Approve{answer} 落库（take_decision 取走验证）
+    let taken = ApprovalStore::take_decision(gate.as_ref(), "call-park-ask")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    match taken {
+        Some(ApprovalDecision::Approve { answer }) => {
+            assert_eq!(
+                answer.as_deref(),
+                Some("周三下午两点"),
+                "文本经决定通道落库，实际 {answer:?}"
+            );
+        }
+        other => panic!("窄决定应为 Approve{{answer}}，实际 {other:?}"),
+    }
+
+    // adk 视图镜像命中：take_approval 回完整 ToolApproval（message 承载答案文本）
+    let approval = AdkStore::take_approval(gate.as_ref(), &scope, &fingerprint)
+        .await
+        .unwrap_or_else(|e| panic!("take_approval 失败: {e}"));
+    match approval {
+        Some(a) => {
+            assert_eq!(
+                a.decision,
+                adk_core::ToolConfirmationDecision::Approve,
+                "镜像决定方向"
+            );
+            assert_eq!(
+                a.message.as_deref(),
+                Some("周三下午两点"),
+                "答案文本经 ToolApproval.message 承载，实际 {:?}",
+                a.message
+            );
+        }
+        None => panic!("adk 视图镜像未命中（恢复扫描将永不重派）"),
+    }
+
+    // wake 生效：停靠轮 not_before 置 now（可认领）
+    let woken = runs
+        .get(&run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get 恢复轮失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("恢复轮应存在"));
+    assert_eq!(woken.state, adk_core::RunState::Waiting, "wake 不改状态");
+    assert!(
+        woken.not_before.is_some(),
+        "ask-answer 停靠轮路径必须 wake（not_before NULL→now），实际 {:?}",
+        woken.not_before
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 2：approve note 文本载体（note=Some(非空) → Approve{answer}）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn approve_note_carries_answer_text() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    register_pending(&gate, tenant, user, session, "call-note-approve").await;
+
+    // POST approve（approved=true + note=答案文本）
+    let resp = post_approve(
+        &state,
+        user,
+        r#"{"approvalId":"call-note-approve","approved":true,"note":"答案是 42"}"#.into(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "approve 回执 HTTP 200");
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "决定成功回执：{json}");
+
+    // 窄决定 Approve{answer: Some("答案是 42")} 落库
+    let taken = ApprovalStore::take_decision(gate.as_ref(), "call-note-approve")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    match taken {
+        Some(ApprovalDecision::Approve { answer }) => {
+            assert_eq!(
+                answer.as_deref(),
+                Some("答案是 42"),
+                "note 经 answer 文本载体落库，实际 {answer:?}"
+            );
+        }
+        other => panic!("窄决定应为 Approve{{answer}}，实际 {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 用例 3：运行中 run 原语义回归（answer_tx 通道优先，不写决定面）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ask_answer_running_round_keeps_answer_tx_semantics() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    let request_id = register_pending(&gate, tenant, user, session, "call-running-ask").await;
+
+    // 运行中形态：wait_answer 挂起 answer_tx（工具真实 await 的等价物）
+    let gate_for_wait = gate.clone();
+    let waiter = tokio::spawn(async move {
+        gate_for_wait
+            .wait_answer(request_id)
+            .await
+            .unwrap_or_else(|e| panic!("wait_answer 失败: {e}"))
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // 等通道挂上
+
+    // POST ask-answer（request_id UUID 寻址——旧路径兼容）
+    let body = format!(r#"{{"approvalId":"{request_id}","answer":"文本答案"}}"#);
+    let resp = post_ask_answer(&state, user, body).await;
+    assert_eq!(resp.status(), StatusCode::OK, "回执 HTTP 200");
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "运行中通道成功回执：{json}");
+
+    // 文本走 answer_tx（wait_answer 收到）——原语义回归
+    assert_eq!(
+        waiter.await.ok().as_deref(),
+        Some("文本答案"),
+        "ask 文本经等待通道送达"
+    );
+    // 决定面无残留：运行中通道不写 decided（通道与决定通道分立）
+    let taken = ApprovalStore::take_decision(gate.as_ref(), "call-running-ask")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    assert!(taken.is_none(), "运行中通道不走决定面，实际 {taken:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 4：等待项不存在 → 4101 幂等回执（不泄露存在性；UUID 与 call_id 形态同形）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ask_answer_missing_pending_receipts_4101() {
+    let (state, _tenant, user, _runs, _gate) = state_with_goal_and_gate().await;
+
+    // 未知 UUID（run 已结束/从未登记）
+    let ghost = Uuid::now_v7();
+    let resp = post_ask_answer(
+        &state,
+        user,
+        format!(r#"{{"approvalId":"{ghost}","answer":"x"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "幂等丢弃也返回 200 信封");
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 4101, "未知等待项幂等回执：{json}");
+
+    // 未知非 UUID（call_id 形态合法化后查无同形——防枚举口径不变）
+    let resp = post_ask_answer(
+        &state,
+        user,
+        r#"{"approvalId":"call-ghost","answer":"x"}"#.into(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 4101, "未知 call_id 同形幂等回执：{json}");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 5：跨租户等待项 → 4101（归属过滤回归）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ask_answer_cross_tenant_receipts_4101() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    // 外租户条目（tenant_id 原样入库——record_pending 不改写归属）
+    let foreign_tenant = Uuid::now_v7();
+    let req = ApprovalRequest {
+        request_id: Uuid::now_v7(),
+        tenant_id: foreign_tenant,
+        owner_user_id: Uuid::now_v7(),
+        session_id: Uuid::now_v7(),
+        run_id: "foreign-run".into(),
+        function_call_id: "call-foreign-ask".into(),
+        tool: "ask_user".into(),
+        preview: "{}".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let foreign_rid = register_pending_raw(&gate, req).await;
+
+    // 本租户 principal 回填外租户条目 → 4101
+    let body = format!(r#"{{"approvalId":"{foreign_rid}","answer":"x"}}"#);
+    let resp = post_ask_answer(&state, user, body).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 4101, "跨租户等待项 4101 幂等回执：{json}");
+    let _ = tenant;
+}
+
+// ---------------------------------------------------------------------------
+// 用例 6：等待表只读端点（本会话列举 + 跨租户 404 防探测）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn list_session_approvals_scoped_by_access() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    let _rid1 = register_pending(&gate, tenant, user, session, "call-list-1").await;
+    let _rid2 = register_pending(&gate, tenant, user, session, "call-list-2").await;
+
+    // 本会话列举：两条 pending，字段一致
+    let app = http_api::build_router(state.clone());
+    let req = Request::get(format!("/api/sessions/{session}/approvals"))
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(user)),
+        )
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "列举成功信封：{json}");
+    let items = json["data"]["approvals"].as_array().unwrap_or_else(|| {
+        panic!("data.approvals 应为数组：{json}");
+    });
+    if items.len() != 2 {
+        panic!("本会话应列举 2 条等待项，实际 {}：{json}", items.len());
+    }
+    for item in items {
+        let call_id = item["callId"].as_str().unwrap_or_default().to_string();
+        assert!(
+            call_id == "call-list-1" || call_id == "call-list-2",
+            "callId 寻址键回读：{item}"
+        );
+        assert_eq!(item["tool"], "ask_user", "tool 字段回读：{item}");
+        assert!(
+            item["preview"].as_str().is_some(),
+            "preview 字段回读：{item}"
+        );
+        assert!(
+            item["createdAt"].is_string(),
+            "createdAt 字段回读（camelCase）：{item}"
+        );
+    }
+
+    // 跨租户用户访问：404（ensure_access 既有口径——跨租户资源不可见防探测）
+    let foreign_user = insert_foreign_tenant_user(state.db.conn()).await;
+    let app = http_api::build_router(state.clone());
+    let req = Request::get(format!("/api/sessions/{session}/approvals"))
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(foreign_user)),
+        )
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "跨租户访问按不可见拒绝（404 防探测既有口径）"
+    );
+}

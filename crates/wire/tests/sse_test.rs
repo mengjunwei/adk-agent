@@ -172,5 +172,7 @@ fn util_id_for_test() -> String {
 
 #[test]
 fn protocol_version_is_two() {
-    assert_eq!(wire::PROTOCOL_VERSION, 2u32);
+    // 断言 3（df87908 BoardMessageArrived 变体 bump v3 时漏改本断言——goal P2
+    // Task 2 全量三绿验收发现的既有红测试连带修复，登记偏差；函数名保留历史）
+    assert_eq!(wire::PROTOCOL_VERSION, 3u32);
 }
