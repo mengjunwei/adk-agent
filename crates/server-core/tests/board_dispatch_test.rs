@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::{DurableRunStore, NewRun, OnConflict, RunState};
+use adk_core::{DurableRunStore, NewRun, OnConflict};
 use adk_session::SqliteRunStore;
 use bus::EventBus;
 use config::AutoConsumeMode;
@@ -94,7 +94,12 @@ async fn parked_run_dispatch_wakes_via_waker() {
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
     let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
-    let dsp = dispatcher(runs.clone(), mem, waker.clone(), AutoConsumeMode::NotifyOnly);
+    let dsp = dispatcher(
+        runs.clone(),
+        mem,
+        waker.clone(),
+        AutoConsumeMode::NotifyOnly,
+    );
     let session = Uuid::now_v7();
     let run_id = enqueue_run(&runs, session, "停靠轮").await;
 
@@ -128,7 +133,12 @@ async fn running_run_publishes_notice_without_wake() {
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
     let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
-    let dsp = dispatcher(runs.clone(), mem.clone(), waker.clone(), AutoConsumeMode::NotifyOnly);
+    let dsp = dispatcher(
+        runs.clone(),
+        mem.clone(),
+        waker.clone(),
+        AutoConsumeMode::NotifyOnly,
+    );
     let session = Uuid::now_v7();
     let run_id = enqueue_run(&runs, session, "运行中轮").await;
 
@@ -153,12 +163,14 @@ async fn running_run_publishes_notice_without_wake() {
         server_core::board_dispatch::DispatchAction::Notified,
         "Running 场景应走 bus 通知"
     );
-    let woken_calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(
-        woken_calls.is_empty(),
-        "Running 场景不得 wake（run 本身活跃），实际 {:?}",
-        woken_calls
-    );
+    {
+        let woken_calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            woken_calls.is_empty(),
+            "Running 场景不得 wake（run 本身活跃），实际 {:?}",
+            woken_calls
+        );
+    } // guard drop 后再 await（防 await_holding_lock）
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .unwrap_or_else(|_| panic!("2s 内应收到 bus 通知"))
@@ -183,7 +195,12 @@ async fn idle_notify_only_publishes_without_consume() {
     let runs = sqlite_runs().await;
     let waker = Arc::new(FakeWaker::default());
     let mem = Arc::new(kv_memory::MemoryPubSub::new(256));
-    let dsp = dispatcher(runs.clone(), mem.clone(), waker.clone(), AutoConsumeMode::NotifyOnly);
+    let dsp = dispatcher(
+        runs.clone(),
+        mem.clone(),
+        waker.clone(),
+        AutoConsumeMode::NotifyOnly,
+    );
     let session = Uuid::now_v7();
 
     // 先订阅（空闲场景通知也应可达——与分派器共享同一 mem 实例）
@@ -199,9 +216,10 @@ async fn idle_notify_only_publishes_without_consume() {
         server_core::board_dispatch::DispatchAction::Notified,
         "空闲 + NotifyOnly 应走 bus 通知"
     );
-    let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(calls.is_empty(), "空闲场景无停靠轮，waker 零调用");
-
+    {
+        let calls = waker.calls.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(calls.is_empty(), "空闲场景无停靠轮，waker 零调用");
+    } // guard drop 后再 await
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .unwrap_or_else(|_| panic!("2s 内应收到 bus 通知"))

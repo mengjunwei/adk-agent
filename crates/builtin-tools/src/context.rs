@@ -20,8 +20,7 @@ const NEAR_LIMIT_NUM: u64 = 9;
 const NEAR_LIMIT_DEN: u64 = 10;
 
 /// 近闸收尾指引文案（context_test 锁定存在性）。
-pub const NEAR_LIMIT_HINT: &str =
-    "Context budget is nearly exhausted. Wrap up the current task now; avoid large outputs and new tool calls.";
+pub const NEAR_LIMIT_HINT: &str = "Context budget is nearly exhausted. Wrap up the current task now; avoid large outputs and new tool calls.";
 
 pub fn context_usage_tool(window_of: WindowProvider, chars_per_token: u32) -> Arc<dyn Tool> {
     Arc::new(FunctionTool::new(

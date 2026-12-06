@@ -591,7 +591,10 @@ async fn board_digest() {
     must(store.ensure_user_board(&id).await, "建板");
     let guide = store.board_digest(id.user_id, &session).await;
     let guide = guide.unwrap_or_else(|| panic!("0 频道应返回引导行"));
-    assert!(guide.contains("no channels yet"), "引导行应提示尚无频道：{guide}");
+    assert!(
+        guide.contains("no channels yet"),
+        "引导行应提示尚无频道：{guide}"
+    );
 
     // 建频道后：频道数 + 未读数
     must(
@@ -694,13 +697,16 @@ impl board::PostDispatchHook for FakeHook {
         preview: &str,
         chain_depth: u8,
     ) {
-        self.calls.lock().unwrap_or_else(|e| e.into_inner()).push(HookCall {
-            target: target_session.to_string(),
-            from: from_session.to_string(),
-            channel: channel.to_string(),
-            preview: preview.to_string(),
-            depth: chain_depth,
-        });
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(HookCall {
+                target: target_session.to_string(),
+                from: from_session.to_string(),
+                channel: channel.to_string(),
+                preview: preview.to_string(),
+                depth: chain_depth,
+            });
     }
 }
 
@@ -708,14 +714,13 @@ impl board::PostDispatchHook for FakeHook {
 async fn setup_with_hook() -> (BoardStore, std::sync::Arc<FakeHook>, DatabaseConnection) {
     let (store, conn) = setup().await;
     let hook = std::sync::Arc::new(FakeHook::default());
-    let hooked = store.with_dispatch_hook(hook.clone() as std::sync::Arc<dyn board::PostDispatchHook>);
+    let hooked =
+        store.with_dispatch_hook(hook.clone() as std::sync::Arc<dyn board::PostDispatchHook>);
     (hooked, hook, conn)
 }
 
 /// A 建频道（自动订阅）+ B 订阅同频道（返回 A/B 身份与频道名）。
-async fn author_and_subscriber(
-    store: &BoardStore,
-) -> (BoardIdentity, BoardIdentity, String) {
+async fn author_and_subscriber(store: &BoardStore) -> (BoardIdentity, BoardIdentity, String) {
     let author = identity();
     let subscriber = identity();
     let name = format!("chan-{}", Uuid::now_v7().simple());
@@ -744,14 +749,17 @@ async fn post_delivers_pending_to_subscribers_excluding_author() {
     // A 在频道再发一帖 → 唯一订阅者 B 应收 1 条（A 是作者被排除）
     must(
         store
-            .post(post_in(&author, PostDestination::Channel(chan.clone()), "第二帖", "req-2"))
+            .post(post_in(
+                &author,
+                PostDestination::Channel(chan.clone()),
+                "第二帖",
+                "req-2",
+            ))
             .await,
         "第二帖",
     );
 
-    let author_pending = store
-        .pending_count(&author.session_id.to_string())
-        .await;
+    let author_pending = store.pending_count(&author.session_id.to_string()).await;
     assert_eq!(author_pending, 0, "作者不得自投（作者排除）");
     let sub_pending = store
         .drain_pending(&subscriber.session_id.to_string(), 8)
@@ -770,7 +778,10 @@ async fn post_delivers_pending_to_subscribers_excluding_author() {
     assert_eq!(calls[0].target, subscriber.session_id.to_string());
     assert_eq!(calls[0].from, author.session_id.to_string());
     assert_eq!(calls[0].channel, chan);
-    assert_eq!(calls[0].depth, 0, "订阅投递 depth=0（唤醒环计数只对自动消费链路累加）");
+    assert_eq!(
+        calls[0].depth, 0,
+        "订阅投递 depth=0（唤醒环计数只对自动消费链路累加）"
+    );
 }
 
 /// 用例 N2：opt_out 抵消——B 订阅后退订（opt_out 在场），post 后 B 无 pending、
@@ -791,7 +802,12 @@ async fn opt_out_subscriber_receives_no_pending() {
 
     must(
         store
-            .post(post_in(&author, PostDestination::Channel(chan.clone()), "退订后帖", "req-3"))
+            .post(post_in(
+                &author,
+                PostDestination::Channel(chan.clone()),
+                "退订后帖",
+                "req-3",
+            ))
             .await,
         "退订后帖",
     );
@@ -819,14 +835,14 @@ async fn append_is_silent_no_pending_no_hook() {
     let root_id = first[0].id;
     must(
         store
-            .append(
-                post_in(
-                    &author,
-                    PostDestination::Thread { root_post_id: root_id },
-                    "静默追加",
-                    "req-append",
-                ),
-            )
+            .append(post_in(
+                &author,
+                PostDestination::Thread {
+                    root_post_id: root_id,
+                },
+                "静默追加",
+                "req-append",
+            ))
             .await,
         "append",
     );

@@ -25,7 +25,10 @@ fn goal_section_defaults() {
         panic!("[goal] 段存在时必须解析出 GoalSection");
     };
     assert!(goal.enabled);
-    assert_eq!(goal.queue, "tasks", "队列名默认中性 tasks（goal/scheduler 对齐）");
+    assert_eq!(
+        goal.queue, "tasks",
+        "队列名默认中性 tasks（goal/scheduler 对齐）"
+    );
     assert_eq!(goal.workers, 1, "worker 数默认 1");
     assert_eq!(goal.lease_ttl_secs, 30, "租约时长默认 30s");
     assert_eq!(goal.poll_interval_ms, 500, "空队列轮询默认 500ms");

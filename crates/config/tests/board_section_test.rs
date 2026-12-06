@@ -19,7 +19,10 @@ fn board_section_defaults_auto_consume() {
     // 未声明 [board] 段 → Default（enabled=false 全关 + auto_consume=Auto；
     // board 段直接内嵌非 Option——无独立 runtime 挂点，开关语义只控制工具面）
     let empty = load_str("empty", "");
-    assert!(!empty.board.enabled, "未声明 [board] 段时 enabled 必须为 false");
+    assert!(
+        !empty.board.enabled,
+        "未声明 [board] 段时 enabled 必须为 false"
+    );
 
     // 仅 enabled=true，其余缺省 → auto_consume 默认 Auto（空闲+在线自动 enqueue 消费 run）
     let cfg = load_str("defaults", "[board]\nenabled = true\n");
@@ -56,6 +59,9 @@ fn board_section_notify_only_roundtrip() {
 #[test]
 fn board_section_default_is_disabled_auto() {
     let d = BoardSection::default();
-    assert!(!d.enabled, "Default.enabled 必须为 false（未显式开启即禁用）");
+    assert!(
+        !d.enabled,
+        "Default.enabled 必须为 false（未显式开启即禁用）"
+    );
     assert!(matches!(d.auto_consume, AutoConsumeMode::Auto));
 }

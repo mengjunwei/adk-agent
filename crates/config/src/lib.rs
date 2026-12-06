@@ -147,7 +147,7 @@ pub struct GoalSection {
 impl Default for GoalSection {
     fn default() -> Self {
         Self {
-            enabled: false, // 未显式开启即禁用（写段不等于开启）
+            enabled: false,        // 未显式开启即禁用（写段不等于开启）
             queue: "tasks".into(), // 中性队列名：goal/scheduler 共享同一 worker（2026-12-06 对齐裁定）
             workers: 1,
             lease_ttl_secs: 30,
@@ -245,7 +245,9 @@ pub struct BoardSection {
 }
 
 /// 实时通知自动消费档（B4-b §9.3；snake_case 线格式）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoConsumeMode {
     /// 空闲 + 在线：自动 enqueue board-consume 消费 run（默认档）

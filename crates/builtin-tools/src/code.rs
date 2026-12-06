@@ -43,14 +43,18 @@ fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     match joined.canonicalize() {
         Ok(canon) => {
             if !canon.starts_with(&canon_root) {
-                return Err("Path escapes the workspace: must stay inside the working directory".into());
+                return Err(
+                    "Path escapes the workspace: must stay inside the working directory".into(),
+                );
             }
             Ok(canon)
         }
         Err(_) => {
             // 不存在的路径：词法校验（供 write_file 新建文件）
             if lexical_escapes(&canon_root, &joined) || !joined.starts_with(root) {
-                return Err("Path escapes the workspace: must stay inside the working directory".into());
+                return Err(
+                    "Path escapes the workspace: must stay inside the working directory".into(),
+                );
             }
             Ok(joined)
         }
