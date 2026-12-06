@@ -135,6 +135,10 @@ goal = { path = "crates/goal" } # 目录 Task 4 落盘；postgres run store 经 
 # 内部 crate（L2.5 subagent 域）：members 由 `crates/*` glob 覆盖，无需显式增列；
 # path 键照 board/goal 先例注册（Task 4/5 的 wire/server-core/agent 引用入口）
 subagent = { path = "crates/subagent" }
+# —— 登记项 7（scheduler 消费侧测试）——
+# scheduler 触发层 crate：goal 集成测试消费 SchedulerDriver 驱动 due → enqueue
+# 端到端链路（生产装配层后续接手时无需再动本键）
+scheduler = { path = "crates/scheduler" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

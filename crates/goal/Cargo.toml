@@ -58,3 +58,6 @@ builtin-tools.workspace = true
 # lifecycle 测试（Task 7）：DbSessionService 装配（真实持久会话路径）
 storage.workspace = true
 transcript.workspace = true
+# 登记项 7（scheduler 消费侧端到端）：SchedulerDriver 驱动 due → enqueue
+# （中性 "tasks" 队列）→ worker claim 全链断言
+scheduler.workspace = true
