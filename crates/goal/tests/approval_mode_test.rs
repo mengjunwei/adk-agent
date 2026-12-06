@@ -349,6 +349,7 @@ fn rig_cfg(wait_until_secs: Option<u64>) -> GoalWorkerConfig {
         target: AGENT.into(),
         wait_until_secs,
         activity_hook: None,
+        event_forwarder: None,
     }
 }
 

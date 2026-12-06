@@ -16,12 +16,12 @@
 //! 轮重派（attempt 不增）→ ask_user 重入注入用户文本（ScriptedLlm 请求断言）→
 //! 模型消费文本产出 → resume_goal 状态机续跑。
 //!
-//! 契约对齐（Task 10 执行期核对）：无人值守轮的审批/工具过程类 SSE 事件不转发
-//! transcript+bus（`RunOutcomeSink` 无事件通道；runner 自身仍按会话历史语义持久化
-//! user/model 事件到 session_events——transcript 回放完整），计划测试稿
-//! "ApprovalRequested 已入 transcript" 不可达——审批挂起的可视化承载 = 审批域等待表
-//! （pending）+ goal paused 推送，本文件按此契约断言（偏差登记
-//! .superpowers/sdd/progress.md）。
+//! 契约对齐（Task 10 执行期核对；登记项 5 修订）：无人值守轮的审批/工具过程类
+//! SSE 转发原先缺失（`RunOutcomeSink` 无事件通道），登记项 5 已补
+//! `RunEventForwarder` 通道——cfg 带 forwarder 时 pump 逐事件旁路转发（装配侧
+//! server-core adapter 翻译成 SSE 推 session 通道；本文件 rig 直构 None = 不转发，
+//! 转发断言在 worker_test 与 server-core goal_assembly_test）。runner 自身仍按
+//! 会话历史语义持久化 user/model 事件到 session_events——transcript 回放完整。
 //!
 //! 断言形态纪律：panic! 宏 / unwrap_or_default / is_ok，禁 unwrap/expect。
 use std::sync::Arc;
@@ -30,18 +30,19 @@ use std::time::Duration;
 use adk_agent::LlmAgentBuilder;
 use adk_core::{
     ActionLedger, ApprovalScope, ApprovalStore, DurableRunStore, Enqueued, InMemoryActionLedger,
-    Llm, NewRun, RunCheckpointRef, RunFilter, RunRecord, RunState, Tool, ToolContext, ToolPolicy,
-    ToolPolicyRequest,
+    Llm, MissedFirePolicy, NewRun, RunCheckpointRef, RunFilter, RunRecord, RunState, Schedule,
+    ScheduleSpec, ScheduleStore, Tool, ToolContext, ToolPolicy, ToolPolicyRequest,
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
-use adk_session::SqliteRunStore;
+use adk_session::{SqliteRunStore, SqliteScheduleStore};
 use builtin_tools::ask_user_tool;
 use chrono::{DateTime, Utc};
 use config::GoalRunBudget;
 use goal::lifecycle::GoalLifecycle;
 use goal::store::{GoalEventSink, GoalStore};
 use goal::worker::{GoalWorker, GoalWorkerConfig, RunContext, RunEnd, RunOutcomeSink};
+use scheduler::{SchedulerDriver, SchedulerDriverConfig};
 use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -206,6 +207,7 @@ impl Rig {
             target: AGENT.into(),
             wait_until_secs,
             activity_hook: None,
+            event_forwarder: None,
         };
         let lifecycle = Arc::new(GoalLifecycle::new(
             goals.clone(),
@@ -332,8 +334,48 @@ async fn seed_tenant_user(db: &db_core::Database) {
     }
 }
 
-/// 经工厂构造 GoalWorker（Runner 挂真实 DbSessionService + 审批链 + ScriptedLlm；
-/// 决定面单实例双面：宽面 approval_store 进恢复扫描，窄面进 ask_user 工具）。
+/// make_worker 家族共用的 Runner 工厂（Runner 挂真实 DbSessionService + 审批链 +
+/// ScriptedLlm；决定面单实例双面：宽面 approval_store 进恢复扫描，窄面进
+/// ask_user 工具）。
+fn runner_factory(rig: &Rig) -> Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> {
+    let runs = rig.runs.clone();
+    let sessions = rig.sessions.clone();
+    let llm = rig.llm.clone();
+    let gate = rig.gate.clone();
+    let app_name = rig.tenant.to_string();
+    Arc::new(move || {
+        let ledger: Arc<dyn ActionLedger> = Arc::new(InMemoryActionLedger::new());
+        // ask_user 平台工具（窄 store 注入——同 gate 实例，生产装配同构；
+        // resume 重入经 hold_or_take_decision 取走决定注入文本）
+        let ask = ask_user_tool(Some(gate.clone() as Arc<dyn tools::ApprovalStore>));
+        let agent = match LlmAgentBuilder::new(AGENT)
+            .description("e2e 测试 agent")
+            .instruction("按脚本回答。")
+            .model(llm.clone() as Arc<dyn Llm>)
+            .tool(Arc::new(SlowTool) as Arc<dyn Tool>)
+            .tool(ask)
+            .build()
+        {
+            Ok(a) => a,
+            Err(e) => panic!("LlmAgent 构建失败：{} {}", e.code, e.message),
+        };
+        match Runner::builder()
+            .app_name(app_name.clone())
+            .agent(Arc::new(agent))
+            .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
+            .durable_run_store(runs.clone() as Arc<dyn DurableRunStore>)
+            .approval_store(gate.clone() as Arc<dyn ApprovalStore>)
+            .action_ledger(ledger)
+            .tool_policy(Arc::new(ApproveSlowTool) as Arc<dyn ToolPolicy>)
+            .build()
+        {
+            Ok(r) => Ok(r),
+            Err(e) => panic!("Runner 构建失败：{} {}", e.code, e.message),
+        }
+    })
+}
+
+/// 经工厂构造 GoalWorker（装配注释见 runner_factory）。
 fn make_worker(rig: &Rig) -> GoalWorker {
     make_worker_with_sink(rig, rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>)
 }
@@ -341,49 +383,20 @@ fn make_worker(rig: &Rig) -> GoalWorker {
 /// make_worker 的 sink 参数化变体（consume run 容忍断言以 CtxRecorder 替换
 /// lifecycle 分派面——RunContext 判别字段可观测）。
 fn make_worker_with_sink(rig: &Rig, sink: Arc<dyn RunOutcomeSink>) -> GoalWorker {
-    let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
-        let runs = rig.runs.clone();
-        let sessions = rig.sessions.clone();
-        let llm = rig.llm.clone();
-        let gate = rig.gate.clone();
-        let app_name = rig.tenant.to_string();
-        Arc::new(move || {
-            let ledger: Arc<dyn ActionLedger> = Arc::new(InMemoryActionLedger::new());
-            // ask_user 平台工具（窄 store 注入——同 gate 实例，生产装配同构；
-            // resume 重入经 hold_or_take_decision 取走决定注入文本）
-            let ask = ask_user_tool(Some(gate.clone() as Arc<dyn tools::ApprovalStore>));
-            let agent = match LlmAgentBuilder::new(AGENT)
-                .description("e2e 测试 agent")
-                .instruction("按脚本回答。")
-                .model(llm.clone() as Arc<dyn Llm>)
-                .tool(Arc::new(SlowTool) as Arc<dyn Tool>)
-                .tool(ask)
-                .build()
-            {
-                Ok(a) => a,
-                Err(e) => panic!("LlmAgent 构建失败：{} {}", e.code, e.message),
-            };
-            match Runner::builder()
-                .app_name(app_name.clone())
-                .agent(Arc::new(agent))
-                .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
-                .durable_run_store(runs.clone() as Arc<dyn DurableRunStore>)
-                .approval_store(gate.clone() as Arc<dyn ApprovalStore>)
-                .action_ledger(ledger)
-                .tool_policy(Arc::new(ApproveSlowTool) as Arc<dyn ToolPolicy>)
-                .build()
-            {
-                Ok(r) => Ok(r),
-                Err(e) => panic!("Runner 构建失败：{} {}", e.code, e.message),
-            }
-        })
-    };
+    make_worker_with_sink_on(rig, &rig.cfg.queue, sink)
+}
+
+/// make_worker_with_sink 的队列参数化变体（scheduler 消费侧：触发 run 落中性
+/// "tasks" 队列——装配同构仅 claim 队列名对齐 SchedulerDriverConfig.queue）。
+fn make_worker_with_sink_on(rig: &Rig, queue: &str, sink: Arc<dyn RunOutcomeSink>) -> GoalWorker {
+    let mut cfg = rig.cfg.clone();
+    cfg.queue = queue.into();
     match GoalWorker::new(
         rig.runs.clone() as Arc<dyn DurableRunStore>,
         rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
-        factory,
+        runner_factory(rig),
         sink,
-        rig.cfg.clone(),
+        cfg,
     ) {
         Ok(w) => w,
         Err(e) => panic!("GoalWorker 构造失败：{e}"),
@@ -1288,6 +1301,336 @@ async fn board_consume_run_tolerated_without_goal_dispatch() {
     if all.len() != 2 || all.iter().any(|r| r.state != RunState::Completed) {
         panic!(
             "consume run 后队列应恰两条 Completed（无续跑），实际 {:?}",
+            all.iter()
+                .map(|r| (r.run_id.clone(), r.state))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    shutdown.cancel();
+}
+
+// ---------------------------------------------------------------------------
+// 端到端 7（登记项 7）：scheduler 消费侧规范化——SqliteScheduleStore due →
+// SchedulerDriver 单轮 tick（plan_fires → enqueue 中性 "tasks" 队列 → advance
+// CAS）→ goal worker claim 同一队列 → source=Some("scheduler") 容忍
+//（goal_id=None 全跳过业务分派）→ finish(Completed) 全链闭环。board consume
+// run 之外的第二个触发源经同一消费原语的回归锁。
+// ---------------------------------------------------------------------------
+
+/// scheduler 触发 run 落的队列（SchedulerDriverConfig.queue 生产对齐值；中性
+/// "tasks"——goal worker 与 scheduler driver 的队列契约交汇点）。
+const SCHEDULER_QUEUE: &str = "tasks";
+
+/// 测试 schedule id（advance 断言寻址）。
+const SCHED_ID: &str = "s-goal-e2e";
+
+/// scheduler 侧 SqliteScheduleStore 夹具（独立 SQLite 文件——生产
+/// cfg.scheduler.dsn 挂数据目录同构；与 run store 双池独立文件）。
+async fn scheduler_store() -> Arc<SqliteScheduleStore> {
+    let file = std::env::temp_dir().join(format!("goal-e2e-sched-{}.db", Uuid::now_v7().simple()));
+    let dsn = format!(
+        "sqlite://{}?mode=rwc",
+        file.to_string_lossy().replace('\\', "/")
+    );
+    let store = match SqliteScheduleStore::new(&dsn).await {
+        Ok(s) => s,
+        Err(e) => panic!("SqliteScheduleStore 连接失败：{e}"),
+    };
+    if let Err(e) = store.migrate().await {
+        panic!("adk_schedules 迁移失败：{e}");
+    }
+    Arc::new(store)
+}
+
+/// 一条 due 的 interval schedule（run 模板与生产 http parse_body 同构：顶层
+/// `source=scheduler` 判别键 + 注入 text；session 绑定为无人值守消费前提——
+/// worker execute_run ① 无 session 即 reject，target 位形态亦对齐生产）。
+fn scheduler_schedule(session: &Uuid, next_fire_at: DateTime<Utc>) -> Schedule {
+    Schedule::new(
+        SCHED_ID,
+        ScheduleSpec::Every(Duration::from_secs(5)),
+        NewRun::new(
+            SCHEDULER_QUEUE,
+            TENANT,
+            USER,
+            session.to_string(),
+            json!({ "text": "定时巡检", "source": "scheduler" }),
+        )
+        .with_session_id(session.to_string()),
+        MissedFirePolicy::FireOnce,
+    )
+    .with_next_fire_at(next_fire_at)
+}
+
+#[tokio::test]
+async fn scheduler_consume_run_tolerated_without_goal_dispatch() {
+    // 两条脚本：scheduler run 两段各消费一条（段 1 CtxRecorder 判别面 /
+    // 段 2 lifecycle 生产同构面）；FireOnce 每 tick 追补最新一条（5s 周期
+    // 短于两轮 tick 间隔 11s，第二轮必再 due）
+    let rig = Rig::new([
+        ScriptedResponse::text("scheduler 消费完成"),
+        ScriptedResponse::text("scheduler 消费完成二"),
+    ])
+    .await;
+    let session = Uuid::now_v7();
+    let shutdown = CancellationToken::new();
+    let schedules = scheduler_store().await;
+
+    // schedule 造数：next_fire_at = 过去 → 首轮 tick 必 due
+    let now = Utc::now();
+    let stored = match schedules
+        .upsert(scheduler_schedule(
+            &session,
+            now - chrono::Duration::seconds(1),
+        ))
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => panic!("schedule upsert 失败：{e}"),
+    };
+    if stored.revision != 1 {
+        panic!("首插 schedule 应 revision=1，实际 {}", stored.revision);
+    }
+
+    // driver 单轮驱动：due → plan_fires → enqueue("tasks") → advance CAS
+    let drv = SchedulerDriver::new(
+        schedules.clone() as Arc<dyn ScheduleStore>,
+        rig.runs.clone() as Arc<dyn DurableRunStore>,
+        SchedulerDriverConfig::new(SCHEDULER_QUEUE, Duration::from_millis(50), 3),
+    );
+    let report = match drv.tick(now).await {
+        Ok(r) => r,
+        Err(e) => panic!("driver tick 失败：{e}"),
+    };
+    if report.due_count != 1 || report.enqueued < 1 {
+        panic!("单 schedule 首轮应 due=1 且 enqueue≥1，实际 {report:?}");
+    }
+    if report.advance_lost != 0 {
+        panic!("单副本 advance CAS 不应失守，实际 {report:?}");
+    }
+
+    // advance 生效：revision+1（1→2）+ next_fire_at 推进（离开过去时点）
+    let advanced = match schedules.get(SCHED_ID).await {
+        Ok(Some(s)) => s,
+        Ok(None) => panic!("schedule {SCHED_ID} 行应存在"),
+        Err(e) => panic!("schedules.get 失败：{e}"),
+    };
+    if advanced.revision != stored.revision + 1 {
+        panic!(
+            "advance 应 revision+1（{}→{}），实际 {}",
+            stored.revision,
+            stored.revision + 1,
+            advanced.revision
+        );
+    }
+    let moved = advanced
+        .next_fire_at
+        .map(|t| t > now - chrono::Duration::seconds(1))
+        .unwrap_or(false);
+    if !moved {
+        panic!(
+            "advance 应推进 next_fire_at 离开 due 点，实际 {:?}",
+            advanced.next_fire_at
+        );
+    }
+
+    // tasks 队列恰一条 scheduler run：source 透传 + 会话绑定 + 幂等键契约
+    let queued = match rig
+        .runs
+        .list(RunFilter::default().queue(SCHEDULER_QUEUE))
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => panic!("runs.list 失败：{} {}", e.code, e.message),
+    };
+    if queued.len() != 1 {
+        panic!("tasks 队列应恰一条 scheduler run，实际 {}", queued.len());
+    }
+    let run_id = queued[0].run_id.clone();
+    if queued[0].input.get("source").and_then(Value::as_str) != Some("scheduler") {
+        panic!(
+            "scheduler run input 顶层应透传 source=scheduler，实际 {:?}",
+            queued[0].input.get("source")
+        );
+    }
+    if queued[0].session_id.as_deref() != Some(session.to_string().as_str()) {
+        panic!(
+            "scheduler run 应绑定目标会话，实际 {:?}",
+            queued[0].session_id
+        );
+    }
+    let idem_ok = queued[0]
+        .idempotency_key
+        .as_deref()
+        .map(|k| k.starts_with(&format!("schedule:{SCHED_ID}:")))
+        .unwrap_or(false);
+    if !idem_ok {
+        panic!(
+            "scheduler run 应携带 firing 幂等键（schedule:{SCHED_ID}:<RFC3339>），实际 {:?}",
+            queued[0].idempotency_key
+        );
+    }
+
+    // 段 1：CtxRecorder sink（RunContext 判别可观测）——claim_once 执行到终态
+    let recorder = Arc::new(CtxRecorder::default());
+    let worker = make_worker_with_sink_on(
+        &rig,
+        SCHEDULER_QUEUE,
+        recorder.clone() as Arc<dyn RunOutcomeSink>,
+    );
+    let claimed = match worker.claim_once(&shutdown).await {
+        Ok(v) => v,
+        Err(e) => panic!("claim_once 失败：{e}"),
+    };
+    if !claimed {
+        panic!("tasks 队列应有 scheduler 触发 run 可认领");
+    }
+
+    // run 正常 finish(Completed)——scheduler 触发 run 与 goal 轮同一停靠/finish
+    // 原语，无 scheduler 特判
+    let record = rig.run(&run_id).await;
+    if record.state != RunState::Completed {
+        panic!("scheduler 触发 run 应正常完成，实际 {:?}", record.state);
+    }
+    let text = record
+        .result
+        .as_ref()
+        .and_then(|v| v.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if text != "scheduler 消费完成" {
+        panic!("scheduler run 应产出脚本响应文本，实际 {text:?}");
+    }
+
+    // sink 五回调断言：on_started/on_finished 恰一次且 goal_id=None +
+    // source=scheduler（source 容忍机制透传）
+    let started = recorder.snapshot_started();
+    if started.len() != 1 {
+        panic!("on_started 应恰一次，实际 {}", started.len());
+    }
+    if started[0].goal_id.is_some() || started[0].source.as_deref() != Some("scheduler") {
+        panic!(
+            "scheduler run ctx 应 goal_id=None + source=scheduler，实际 goal_id={:?} source={:?}",
+            started[0].goal_id, started[0].source
+        );
+    }
+    if started[0].session_id.as_deref() != Some(session.to_string().as_str()) {
+        panic!(
+            "scheduler run ctx 应携带目标会话，实际 {:?}",
+            started[0].session_id
+        );
+    }
+    let finished = recorder.snapshot_finished();
+    if finished.len() != 1 {
+        panic!("on_finished 应恰一次，实际 {}", finished.len());
+    }
+    if finished[0].0.goal_id.is_some() || finished[0].0.source.as_deref() != Some("scheduler") {
+        panic!(
+            "on_finished ctx 应同构 goal_id=None + source=scheduler，实际 goal_id={:?} source={:?}",
+            finished[0].0.goal_id, finished[0].0.source
+        );
+    }
+    match &finished[0].1 {
+        RunEnd::Completed(v)
+            if v.get("text").and_then(Value::as_str) == Some("scheduler 消费完成") => {}
+        other => panic!("on_finished 应为 Completed 且携带脚本文本，实际 {other:?}"),
+    }
+    // on_usage 零回调（text 响应无 usage）；on_progress 恰一次（text 计进展）；
+    // on_approval_held 零回调（无审批停靠）——五回调面即全跳过 goal 业务分派
+    if !recorder.snapshot_usage().is_empty() {
+        panic!(
+            "无 usage 响应不应回调 on_usage，实际 {:?}",
+            recorder.snapshot_usage()
+        );
+    }
+    let progress = recorder.snapshot_progress();
+    if progress.len() != 1 || !progress[0].1 {
+        panic!("on_progress 应恰一次且计进展，实际 {progress:?}");
+    }
+    if !recorder.snapshot_approvals().is_empty() {
+        panic!(
+            "scheduler run 不应触发审批停靠回调，实际 {:?}",
+            recorder.snapshot_approvals()
+        );
+    }
+
+    // 段 2：lifecycle 生产同构面——第二轮 tick（FireOnce 追补节奏）产出第二条
+    // scheduler run 经 lifecycle sink 消费：on_finished goal_id=None 分支
+    //（无记账无推送无续跑）回归
+    let now2 = now + chrono::Duration::seconds(10);
+    let report2 = match drv.tick(now2).await {
+        Ok(r) => r,
+        Err(e) => panic!("第二轮 driver tick 失败：{e}"),
+    };
+    if report2.enqueued < 1 {
+        panic!("第二轮 FireOnce 应追补一条（5s 周期短于 11s 轮距），实际 {report2:?}");
+    }
+    // advance 连续推进：revision 2→3（CAS 在多轮驱动下单调）
+    let advanced2 = match schedules.get(SCHED_ID).await {
+        Ok(Some(s)) => s,
+        Ok(None) => panic!("schedule {SCHED_ID} 行应存在（第二轮）"),
+        Err(e) => panic!("schedules.get 失败：{e}"),
+    };
+    if advanced2.revision != advanced.revision + 1 {
+        panic!(
+            "第二轮 advance 应 revision+1（{}→{}），实际 {}",
+            advanced.revision,
+            advanced.revision + 1,
+            advanced2.revision
+        );
+    }
+    let worker = make_worker_with_sink_on(
+        &rig,
+        SCHEDULER_QUEUE,
+        rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>,
+    );
+    let claimed = match worker.claim_once(&shutdown).await {
+        Ok(v) => v,
+        Err(e) => panic!("claim_once 失败：{e}"),
+    };
+    if !claimed {
+        panic!("tasks 队列应有第二条 scheduler run 可认领");
+    }
+    // 第二条 run id：队列中 state=Completed 之外唯一在飞的条目
+    let all = match rig
+        .runs
+        .list(RunFilter::default().queue(SCHEDULER_QUEUE))
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => panic!("runs.list 失败：{} {}", e.code, e.message),
+    };
+    let run_id2 = match all.iter().find(|r| r.run_id != run_id) {
+        Some(r) => r.run_id.clone(),
+        None => panic!("tasks 队列应能定位第二条 scheduler run"),
+    };
+    let record2 = rig.run(&run_id2).await;
+    if record2.state != RunState::Completed {
+        panic!(
+            "lifecycle 面 scheduler run 应正常完成，实际 {:?}",
+            record2.state
+        );
+    }
+    // 无推送：goal_id=None 分支跳过全部业务分派（updates 记录面恒空）
+    if !rig.updates.snapshot().is_empty() {
+        panic!(
+            "scheduler run 不得触发 GoalUpdated 推送，实际 {:?}",
+            rig.updates.snapshot()
+        );
+    }
+    // 无续跑无重排：队列恰两条 run 且全部 Completed
+    let all = match rig
+        .runs
+        .list(RunFilter::default().queue(SCHEDULER_QUEUE))
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => panic!("runs.list 失败：{} {}", e.code, e.message),
+    };
+    if all.len() != 2 || all.iter().any(|r| r.state != RunState::Completed) {
+        panic!(
+            "scheduler run 后队列应恰两条 Completed（无续跑），实际 {:?}",
             all.iter()
                 .map(|r| (r.run_id.clone(), r.state))
                 .collect::<Vec<_>>()

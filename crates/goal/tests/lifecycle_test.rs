@@ -289,6 +289,7 @@ fn lc_cfg() -> GoalWorkerConfig {
         target: AGENT.into(),
         wait_until_secs: None,
         activity_hook: None,
+        event_forwarder: None,
     }
 }
 

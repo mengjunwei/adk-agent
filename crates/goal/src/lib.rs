@@ -7,7 +7,8 @@
 //!   `GoalSnapshot`（goals 表唯一事实源，前端重进经 GET 回读）；
 //!   GoalEventSink 为状态推送出口 trait（装配层以 bus 实现，goal 域不依赖 bus）；
 //! - [`worker`]：claim 循环壳（三态恢复判定/心跳停笔/shutdown 协作），
-//!   业务分派经 RunOutcomeSink 注入；
+//!   业务分派经 RunOutcomeSink 注入；无人值守轮事件 SSE 转发经
+//!   RunEventForwarder 注入（登记项 5，None = 不转发兼容默认）；
 //! - [`accounting`]：两段式幂等记账状态机（peek → 写库 → commit 基线拦截重放）；
 //! - [`lifecycle`]：goal 生命周期编排门面（start_goal/resume_goal/enqueue_round
 //!   入口 + RunOutcomeSink 业务分派：单轮预算取窄/连击置 blocked/续跑判定）。
@@ -27,5 +28,6 @@ pub use lifecycle::{GoalLifecycle, continuation_prompt, round_budget};
 pub use status::{AccountingMode, GoalStatus};
 pub use store::{GoalEventSink, GoalStore};
 pub use worker::{
-    GoalWorker, GoalWorkerConfig, RunActivityHook, RunContext, RunEnd, RunOutcomeSink,
+    GoalWorker, GoalWorkerConfig, RunActivityHook, RunContext, RunEnd, RunEventForwarder,
+    RunOutcomeSink,
 };

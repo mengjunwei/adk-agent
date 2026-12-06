@@ -589,6 +589,48 @@ impl goal::GoalEventSink for BusGoalSink {
     }
 }
 
+/// 无人值守轮事件转发 adapter（登记项 5）：goal worker pump 的原始内核事件 →
+/// [`agent::translate::plan`] 翻译 → 只取工具过程/审批三类 SSE 变体
+/// （ToolCallStarted/ToolCallFinished/ApprovalRequested）→ bus session 通道发布
+/// ——与 attended 链 BusSink 同通道同事件形态，前端零改动。文本/用量/压缩类
+/// 变体不转发（无人值守轮正文可视化以 goal 卡为主；文本增量转发需 per-run
+/// 增量状态管理，后续按需扩展——登记 deviations）。plan 按事件独立调用（临时
+/// deltas）：工具/审批类是终态事件，增量 push 语义对其无影响，临时状态零泄漏。
+/// 转发失败错误上抛，由 goal worker notify 兜底（warn 不中断 run 生命周期）。
+struct BusRunEventForwarder {
+    bus: bus::EventBus,
+}
+
+#[async_trait::async_trait]
+impl goal::RunEventForwarder for BusRunEventForwarder {
+    async fn on_event(&self, ctx: &goal::RunContext, event: &adk_core::Event) -> AppResult<()> {
+        // 会话定位（无人值守 run 必绑会话；缺/非法 UUID 静默跳过——不可达路径防御）
+        let Some(session_id) = ctx
+            .session_id
+            .as_deref()
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        else {
+            return Ok(());
+        };
+        let mut deltas = adk_core::EventTextDeltas::default();
+        for outbound in agent::translate::plan(event, &ctx.run_id, &mut deltas, 0) {
+            let Some(sse) = outbound.sse else {
+                continue;
+            };
+            if !matches!(
+                sse,
+                wire::SseEvent::ToolCallStarted { .. }
+                    | wire::SseEvent::ToolCallFinished { .. }
+                    | wire::SseEvent::ApprovalRequested { .. }
+            ) {
+                continue;
+            }
+            self.bus.publish_session_event(session_id, sse).await?;
+        }
+        Ok(())
+    }
+}
+
 /// `SubagentRecord`+launch → wire 快照映射（subagent P3 Task 4；Task 5
 /// BusSubagentSink 消费）。notify_parent/parent_session_id 取自 launch
 /// （SubagentRecord 无此二源——计划签名按数据可达性微调并登记）；
@@ -689,7 +731,9 @@ pub async fn assemble_goal(
         input.db.as_ref().clone(),
         transcript::TranscriptStore::new(input.db.as_ref().clone(), input.storage.clone()),
     ));
-    let sink: Arc<dyn goal::GoalEventSink> = Arc::new(BusGoalSink { bus: input.bus });
+    let sink: Arc<dyn goal::GoalEventSink> = Arc::new(BusGoalSink {
+        bus: input.bus.clone(),
+    });
     let lifecycle = Arc::new(goal::GoalLifecycle::new(
         store.clone(),
         input.runs.clone(),
@@ -698,6 +742,13 @@ pub async fn assemble_goal(
         worker_cfg.clone(),
     ));
     let outcome_sink: Arc<dyn goal::RunOutcomeSink> = lifecycle.clone();
+    // 登记项 5：无人值守轮 SSE 转发通道注入（bus adapter——工具过程/审批三类变体
+    // 经 translate 翻译后推 session 通道，前端在同一 SSE 流看到无人值守轮执行过程；
+    // lifecycle 侧 cfg 不带 forwarder——pump 只在 worker，运行参数不分派两份）
+    let forwarder: Arc<dyn goal::RunEventForwarder> = Arc::new(BusRunEventForwarder {
+        bus: input.bus.clone(),
+    });
+    let worker_cfg = worker_cfg.with_event_forwarder(forwarder);
     let mut workers = Vec::with_capacity(usize::try_from(section.workers).unwrap_or(1));
     for i in 0..section.workers {
         // 多 worker 区分租约持有者（单 worker 保留 from_section 自动生成标识）

@@ -802,3 +802,242 @@ async fn two_workers_claim_concurrently_single_winner() {
         assert!(exited, "worker 任务必须随 shutdown 限时退出");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 用例 5（登记项 5）：无人值守轮事件 SSE 转发——装配注入 BusRunEventForwarder，
+// fc(slow_tool) → text 编排的工具过程事件经 bus session 通道可达
+// （ToolCallStarted/ToolCallFinished），文本增量类变体不过滤泄漏（TextDelta
+// 不出现——adapter 三类白名单语义）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn goal_unattended_run_forwards_tool_events_to_bus() {
+    // 业务库（goals/sessions/tenants/users 全表迁移 + 父行造数）——形态平移用例 3
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("夹具失败：{e:?}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("业务库迁移失败：{e:?}"));
+    let tenant = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    for (sql, values) in [
+        (
+            "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("goal-asm-fwd".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        (
+            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(owner)),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("goal-asm-fwd-tester".into())),
+                sea_orm::Value::String(Some("hash".into())),
+                sea_orm::Value::String(Some("goal 转发测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+    ] {
+        use sea_orm::ConnectionTrait;
+        if db
+            .conn()
+            .execute_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Sqlite,
+                sql,
+                values,
+            ))
+            .await
+            .is_err()
+        {
+            panic!("租户/属主父行造数失败");
+        }
+    }
+    // 对象存储（local 临时目录）+ 真实持久会话路径
+    let root = std::env::temp_dir().join(format!("goal-asm-fwd-obj-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let objects = storage::ObjectStorage::new(&config::StorageSection {
+        backend: "local".into(),
+        endpoint: root.display().to_string(),
+        bucket: String::new(),
+    })
+    .unwrap_or_else(|e| panic!("对象存储构造失败：{e}"));
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), objects),
+    ));
+    // run store：独立 SQLite 文件（双池裁决）
+    let file =
+        std::env::temp_dir().join(format!("goal-asm-fwd-runs-{}.db", Uuid::now_v7().simple()));
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        file.to_string_lossy().replace('\\', "/")
+    );
+    let store = SqliteRunStore::new(&url)
+        .await
+        .unwrap_or_else(|e| panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message));
+    store
+        .migrate()
+        .await
+        .unwrap_or_else(|e| panic!("adk_runs 迁移失败：{} {}", e.code, e.message));
+    let runs: Arc<dyn DurableRunStore> = Arc::new(store);
+    // ScriptedLlm：fc(slow_tool) → text，两轮各 usage=5；goal token_budget=10——
+    // 首轮工具编排后记账 5 < 10 续跑，续跑轮记账 10 ≥ 10 触顶 budget_limited 停链
+    // （用例 3 同款收敛设计）
+    let llm = Arc::new(ScriptedLlm::new(
+        "goal-asm-fwd-llm",
+        [
+            ScriptedResponse::function_call("slow_tool", json!({ "n": 1 })).with_usage(
+                adk_core::UsageMetadata {
+                    total_token_count: 5,
+                    ..adk_core::UsageMetadata::default()
+                },
+            ),
+            ScriptedResponse::text("转发面续跑回答").with_usage(adk_core::UsageMetadata {
+                total_token_count: 5,
+                ..adk_core::UsageMetadata::default()
+            }),
+        ],
+    ));
+    // 工厂：挂慢工具（复用用例 4 的 AsmSlowTool）——fc 后工具有执行窗，工具过程
+    // 事件在 pump 内实时转发
+    let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
+        let runs = runs.clone();
+        let sessions = sessions.clone();
+        let llm = llm.clone();
+        let app_name = tenant.to_string();
+        Arc::new(move || {
+            let agent = LlmAgentBuilder::new("goal_asm_agent")
+                .instruction("按脚本回答。")
+                .model(llm.clone() as Arc<dyn Llm>)
+                .tool(Arc::new(AsmSlowTool) as Arc<dyn Tool>)
+                .build()
+                .map_err(|e| util::AppError::Internal(format!("LlmAgent 构建失败：{e}")))?;
+            Runner::builder()
+                .app_name(app_name.clone())
+                .agent(Arc::new(agent))
+                .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
+                .durable_run_store(runs.clone())
+                .build()
+                .map_err(|e| {
+                    util::AppError::Internal(format!("Runner 构建失败：{} {}", e.code, e.message))
+                })
+        })
+    };
+
+    let cfg = config::AppConfig {
+        goal: Some(goal_enabled_section()),
+        ..config::AppConfig::default()
+    };
+    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    // 订阅先于装配（等价路径：断言无人值守轮的工具过程帧经 bus 可达）
+    let session = Uuid::now_v7();
+    let mut events = bus
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+
+    let input = server_core::GoalAssemblyInput {
+        cfg: &cfg,
+        db: Arc::new(db.clone()),
+        storage: storage::ObjectStorage::new(&config::StorageSection::default())
+            .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
+        bus: bus.clone(),
+        runs: runs.clone(),
+        runner_factory: factory,
+    };
+    let shutdown = CancellationToken::new();
+    let assembly = server_core::assemble_goal(input, shutdown.clone())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("enabled 装配必须产出 GoalAssembly"));
+
+    let snap = assembly
+        .lifecycle
+        .start_goal(tenant, &owner.to_string(), session, "转发面目标", Some(10))
+        .await
+        .unwrap_or_else(|e| panic!("start_goal 失败：{e}"));
+    let goal_uid = Uuid::parse_str(&snap.goal_id).unwrap_or_default();
+
+    // 等 goal 触顶停链（收敛条件——两轮脚本耗尽 + budget_limited；无审批策略
+    // 不会停靠，paused 不在合法收敛集）
+    let drained = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let st = assembly
+                .store
+                .get(goal_uid)
+                .await
+                .ok()
+                .flatten()
+                .map(|g| g.status)
+                .unwrap_or_default();
+            if st == "budget_limited" {
+                return st;
+            }
+            if st != "active" {
+                panic!("goal 应走 budget_limited 停链，实际 {st}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        panic!("15s 内 goal 未收敛到 budget_limited");
+    }
+
+    // 转发断言：工具过程两帧（ToolCallStarted/ToolCallFinished）经 bus 到达；
+    // 文本增量类变体不过滤泄漏（TextDelta 不出现——adapter 三类白名单语义）。
+    // 帧 spawn 顺序不保证——按帧匹配集齐即止。
+    let mut saw_call = false;
+    let mut saw_finish = false;
+    let mut saw_text_delta = false;
+    let collected = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_millis(800), events.recv()).await;
+            match frame {
+                Ok(Some(wire::SseEvent::ToolCallStarted { tool, .. })) if tool == "slow_tool" => {
+                    saw_call = true;
+                }
+                Ok(Some(wire::SseEvent::ToolCallFinished { tool, is_error, .. }))
+                    if tool == "slow_tool" =>
+                {
+                    if is_error {
+                        panic!("slow_tool 转发帧不应失败");
+                    }
+                    saw_finish = true;
+                }
+                Ok(Some(wire::SseEvent::TextDelta { .. })) => saw_text_delta = true,
+                Ok(Some(_)) => {}
+                _ => panic!("8s 内未集齐转发帧（call={saw_call} finish={saw_finish}）"),
+            }
+            if saw_call && saw_finish {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        collected,
+        "应收到 slow_tool 的 ToolCallStarted/ToolCallFinished 转发帧"
+    );
+    assert!(
+        !saw_text_delta,
+        "文本增量不应经无人值守转发通道泄漏（adapter 三类白名单）"
+    );
+
+    // 关停协作：cancel 后 worker 任务在限期内退出
+    shutdown.cancel();
+    for handle in assembly.workers {
+        let exited = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        assert!(exited, "worker 任务必须随 shutdown 限时退出");
+    }
+}

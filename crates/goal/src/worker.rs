@@ -132,6 +132,12 @@ pub struct GoalWorkerConfig {
     /// 流终 RAII 注销（notice 投递链 Steered 臂依赖）；None = 零挂钩（既有
     /// 行为不变）。直构路径默认 None。
     pub activity_hook: Option<Arc<dyn RunActivityHook>>,
+    /// 无人值守轮事件转发口（登记项 5）：Some 时 pump 每个内核事件旁路转发给
+    /// 实现方（装配侧 adapter 翻译成 SSE 推 session 通道——前端实时看到无人值守
+    /// 轮的工具过程/审批卡）；None = 不转发（既有行为兼容默认）。直构路径默认
+    /// None；from_section 换算面无转发来源，装配侧 [`Self::with_event_forwarder`]
+    /// 后置注入。
+    pub event_forwarder: Option<Arc<dyn RunEventForwarder>>,
 }
 
 impl GoalWorkerConfig {
@@ -190,6 +196,8 @@ impl GoalWorkerConfig {
             worker_id: format!("goal-worker-{}", util_id::new_id().simple()),
             activity_hook: None, // from_section 换算面无钩子来源——装配侧
             // with_activity_hook 后置注入（subagent P3 Task 3/5）
+            event_forwarder: None, // from_section 换算面无转发来源——装配侧
+            // with_event_forwarder 后置注入（登记项 5）
             lease_ttl,
             poll_interval,
             heartbeat_interval,
@@ -209,6 +217,13 @@ impl GoalWorkerConfig {
     #[must_use]
     pub fn with_activity_hook(mut self, hook: Arc<dyn RunActivityHook>) -> Self {
         self.activity_hook = Some(hook);
+        self
+    }
+
+    /// 覆写无人值守轮事件转发口（登记项 5——SSE 转发装配入口）。
+    #[must_use]
+    pub fn with_event_forwarder(mut self, forwarder: Arc<dyn RunEventForwarder>) -> Self {
+        self.event_forwarder = Some(forwarder);
         self
     }
 
@@ -388,6 +403,18 @@ pub trait RunOutcomeSink: Send + Sync {
     ) -> AppResult<()>;
     /// 终态分派后回调（`usage` 为本轮累计）。
     async fn on_finished(&self, goal_ctx: &RunContext, end: &RunEnd, usage: i64) -> AppResult<()>;
+}
+
+/// 无人值守轮事件转发口（登记项 5）：pump 事件流逐事件旁路转发，修补 SSE 实时
+/// 面缺口——此前无人值守轮只有 goal 五态推送，工具过程/审批卡前端不可见。
+/// goal 域不依赖翻译/bus：原始内核 [`adk_core::Event`] 全量（user/model、含
+/// partial 增量）交实现方自行筛选翻译（装配侧 server-core adapter 翻译成 SSE
+/// 推 session 通道）。与 [`RunOutcomeSink`] 同款纪律：转发失败不中断 run 生命
+/// 周期（worker 侧 notify warn 兜底）；`None`（默认）= 不转发，既有行为零变化。
+#[async_trait::async_trait]
+pub trait RunEventForwarder: Send + Sync {
+    /// pump 每个内核事件（含工具调用/响应/审批确认/文本/用量）交由实现方。
+    async fn on_event(&self, goal_ctx: &RunContext, event: &adk_core::Event) -> AppResult<()>;
 }
 
 // ---------------------------------------------------------------------------
@@ -714,11 +741,11 @@ impl GoalWorker {
         };
 
         // ⑧ pump 事件流：与 run_cancel、shutdown 三方 select。收集审批 hold 指纹、
-        // usage 累计、进展判定与最终文本。审批/工具过程类 SSE 事件的转发仅在
-        // attended 链 EventSink（无人值守轮不经 goal worker 转发；runner 自身仍按
-        // 会话历史语义持久化 user/model 事件到 session_events——transcript 回放
-        // 完整）。无人值守轮的可视化承载 = goals 表推送 + 审批域等待表，Task 10
-        // 端到端按此契约断言。
+        // usage 累计、进展判定与最终文本。无人值守轮 SSE 转发（登记项 5）：cfg 带
+        // event_forwarder 时每个内核事件旁路转发（装配侧 adapter 翻译工具过程/
+        // 审批类 SSE 推 session 通道）；None = 既有行为（可视化承载 = goals 表
+        // 推送 + 审批域等待表）。runner 自身仍按会话历史语义持久化 user/model
+        // 事件到 session_events——transcript 回放两种形态下都完整。
         let mut pending_confirmation: Option<ToolConfirmationRequest> = None;
         let mut final_text = String::new();
         let mut made_progress = false;
@@ -745,6 +772,12 @@ impl GoalWorker {
                     if let Some(usage) = &event.llm_response.usage_metadata {
                         usage_total += i64::from(usage.total_token_count);
                         notify("on_usage", self.outcome.on_usage(&ctx, usage_total)).await;
+                    }
+                    // 登记项 5：无人值守轮 SSE 转发——每个内核事件旁路交 forwarder
+                    // （实现方筛选翻译推 session 通道）；转发失败 notify warn 不中断
+                    // pump（与 RunOutcomeSink 回调同款旁路纪律）。
+                    if let Some(forwarder) = &self.cfg.event_forwarder {
+                        notify("on_event", forwarder.on_event(&ctx, &event)).await;
                     }
                 }
                 Some(Err(error)) => {

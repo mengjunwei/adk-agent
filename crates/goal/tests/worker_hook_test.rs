@@ -161,6 +161,7 @@ fn make_worker(
         target: "hook-agent".into(),
         wait_until_secs: None,
         activity_hook: Some(hook),
+        event_forwarder: None,
     };
     GoalWorker::new(
         runs.clone() as Arc<dyn DurableRunStore>,

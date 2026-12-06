@@ -298,6 +298,7 @@ fn fast_cfg(worker_id: &str) -> GoalWorkerConfig {
         target: AGENT.into(),
         wait_until_secs: None,
         activity_hook: None,
+        event_forwarder: None,
     }
 }
 
@@ -1307,5 +1308,127 @@ async fn normal_rounds_still_count_combo() {
     let progress = rig.sink.snapshot_progress();
     if progress != vec![(run_id.clone(), false)] {
         panic!("正常零进展完成轮应发出 on_progress(false)，实际 {progress:?}（期望 run {run_id}）");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 登记项 5：无人值守轮事件 SSE 转发——pump 逐事件旁路交 event_forwarder
+// （None 默认不转发 = 既有全部测试即回归面）
+// ---------------------------------------------------------------------------
+
+/// 单条转发记录：RunContext 定位 + 事件形态摘要（工具过程/文本）。
+#[derive(Clone, Debug)]
+struct ForwardedEvent {
+    run_id: String,
+    session_id: Option<String>,
+    tool_calls: usize,
+    tool_results: usize,
+    texts: Vec<String>,
+}
+
+/// 逐事件捕获的转发替身（登记项 5：pump 旁路转发契约验证）。
+#[derive(Default)]
+struct RecordingForwarder {
+    events: Mutex<Vec<ForwardedEvent>>,
+}
+
+#[async_trait::async_trait]
+impl goal::RunEventForwarder for RecordingForwarder {
+    async fn on_event(
+        &self,
+        goal_ctx: &goal::RunContext,
+        event: &adk_core::Event,
+    ) -> AppResult<()> {
+        let mut texts = Vec::new();
+        if let Some(content) = &event.llm_response.content {
+            for part in &content.parts {
+                if let Part::Text { text } = part {
+                    texts.push(text.clone());
+                }
+            }
+        }
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ForwardedEvent {
+                run_id: goal_ctx.run_id.clone(),
+                session_id: goal_ctx.session_id.clone(),
+                tool_calls: event.tool_calls().len(),
+                tool_results: event.tool_results().len(),
+                texts,
+            });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn worker_forwards_pump_events_to_event_forwarder() {
+    // fc(slow_tool) → text 编排：forwarder 应收到工具调用/响应/文本三类事件
+    // （user turn 文本事件也转发——全量交实现方筛选，白名单是装配侧 adapter 职责）
+    let forwarder = Arc::new(RecordingForwarder::default());
+    let rig = Rig::with(
+        [
+            ScriptedResponse::function_call("slow_tool", json!({ "op": "fwd" })),
+            ScriptedResponse::text("转发编排完成"),
+        ],
+        vec![Arc::new(SlowTool {
+            delay: Duration::from_millis(30),
+        }) as Arc<dyn Tool>],
+        None,
+        None,
+        false,
+    )
+    .await;
+    let session = format!("sess-{}", Uuid::now_v7().simple());
+    ensure_session(&rig, &session).await;
+    let run_id = enqueue_run(&rig, &session, "带转发的编排").await;
+
+    let cfg = GoalWorkerConfig {
+        event_forwarder: Some(forwarder.clone() as Arc<dyn goal::RunEventForwarder>),
+        ..fast_cfg("worker-fwd")
+    };
+    let worker = make_worker(&rig, cfg);
+    match worker
+        .claim_once(&tokio_util::sync::CancellationToken::new())
+        .await
+    {
+        Ok(true) => {}
+        other => panic!("claim_once 应执行一轮，实际 {other:?}"),
+    }
+    assert_state(
+        rig.store.get(&run_id).await.unwrap_or_default(),
+        &run_id,
+        RunState::Completed,
+    );
+
+    let captured = forwarder
+        .events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if captured.is_empty() {
+        panic!("cfg 带 event_forwarder 时 pump 事件应逐个转发，实际零捕获");
+    }
+    // ① 工具调用事件到达
+    if !captured.iter().any(|e| e.tool_calls > 0) {
+        panic!("forwarder 应收到带 function_call 的事件，实际 {captured:?}");
+    }
+    // ② 工具响应事件到达
+    if !captured.iter().any(|e| e.tool_results > 0) {
+        panic!("forwarder 应收到带 function_response 的事件，实际 {captured:?}");
+    }
+    // ③ 最终文本事件到达（模型输出全文）
+    if !captured
+        .iter()
+        .any(|e| e.texts.iter().any(|t| t.contains("转发编排完成")))
+    {
+        panic!("forwarder 应收到最终文本事件，实际 {captured:?}");
+    }
+    // ④ 全部转发携带 run_id/session_id 定位（装配侧寻址 session 通道的数据源）
+    let located = captured
+        .iter()
+        .all(|e| e.run_id == run_id && e.session_id.as_deref() == Some(session.as_str()));
+    if !located {
+        panic!("转发事件应携带 run_id/session_id 定位，实际 {captured:?}");
     }
 }
