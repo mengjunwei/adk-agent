@@ -11,6 +11,8 @@ pub mod sse;
 /// v3：SseEvent 新增 `board_message_arrived`（board 实时通知协商，B4-b §9.4）。
 /// v4：SseEvent 新增子代理三变体 `subagent_started`/`subagent_finished`/
 /// `subagent_waiting_approval`（subagent P3 Task 4，统一全快照字段——前端无推断）。
+/// skill 域（二期 skill P2）纯 REST 管理 API 无 SSE 变体——**不 bump**（skill
+/// DTO 只经 REST 回读，Task 4 `protocol_version_unchanged` 反向断言锁定）。
 pub const PROTOCOL_VERSION: u32 = 4;
 
 /// health capabilities 能力名常量：goal 无人值守（装配在 server-core Task 9 接线，
@@ -22,11 +24,15 @@ pub const CAPABILITY_BOARD: &str = "board";
 /// 子代理域能力名（协议 v4，subagent P3 Task 4：`SubagentSection.enabled` 时
 /// 上报——装配门控在 server-core Task 5，enabled=false 零上报）。
 pub const CAPABILITY_SUBAGENT: &str = "subagent";
+/// skill 域能力名（二期 skill P2 Task 4：`SkillSection.enabled` 且装配成功时
+/// 上报——常量本任务落，装配接线与 push 面在 server-core Task 5，kill switch
+/// 三断面全零不上报；本域纯 REST 无 SSE 变体，PROTOCOL_VERSION 不 bump）。
+pub const CAPABILITY_SKILL: &str = "skill";
 
 pub use dto::{
     ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, GoalSnapshot,
     LoginRequest, McpServerDto, McpServerUpsert, ModelCapabilities, ModelDto, ModelUpsert, Page,
     PairingCode, ProbeResult, ProviderDto, ProviderUpsert, RunMessage, RunRequest, SessionDto,
-    SessionPatch, SessionSettings, SteerRequest, SubagentSnapshot, TokenPair, UploadAck,
+    SessionPatch, SessionSettings, SkillDto, SteerRequest, SubagentSnapshot, TokenPair, UploadAck,
 };
 pub use sse::{RUN_HELD_REASON, SseEvent};

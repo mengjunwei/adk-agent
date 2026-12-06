@@ -61,7 +61,7 @@ mod registry;
 mod runtime;
 mod store;
 
-pub use admin::{SkillAdminService, SkillInput, SkillPatch, SkillSummary};
+pub use admin::{SkillAdminService, SkillInput, SkillPatch};
 /// 构造签名透传面（`SkillAdminService::new` 的 cfg 参数类型）——re-export 使
 /// 消费方（Task 4 http-api / Task 5 server-core）与装配签名自洽。
 pub use config::SkillSection;

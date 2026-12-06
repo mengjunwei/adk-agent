@@ -520,6 +520,7 @@ REST（统一信封 `{code, message, data}`；**除登录/refresh 外全部 Bear
 | 上传 | POST /api/uploads（≤20MB）、GET /api/files/{id} | 归属校验代理读 |
 | 模型 | GET/POST/PATCH/DELETE /api/providers、/api/models；POST /api/providers/{id}/probe | 探测模型列表 |
 | MCP | GET/POST/PATCH/DELETE /api/mcp-servers；POST .../probe | 管理 API（供 admin-cli 与二期页面，以 `mcp` feature 开启为前提）；**V1 前端无管理页**；初始配置经 admin-cli `mcp import`（JSON/TOML 文件导入，密钥现场加密直写 DB，不依赖服务在线）；桌面 solo 经首访向导可选步骤导入后调内嵌服务此 API；连通性探测 |
+| Skill | GET/POST /api/skills、PATCH/DELETE /api/skills/{id}、GET .../{id}/content | 管理 API（以 `skill` feature 开启为前提，权限码 `skill:manage`）；**V1 前端无管理页**（同 MCP 行先例——admin-cli/二期页面消费）；创建/更新即 frontmatter 解析校验（校验失败出参数段错误信封，无独立 probe）；列表 DTO 不带 content 全文（全文走 /content 专用回读） |
 | 规则 | GET/POST/DELETE /api/shell-rules、/api/approval-rules | 管理面 |
 | 审计 | GET /api/audit-logs | 分页（管理权限） |
 | 管理 | GET/POST… /api/org-units、/roles、/users、/tenants、/grants；GET /api/perm-tree（只读） | 管理面 CRUD；权限码见命名规范 |

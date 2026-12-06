@@ -368,6 +368,36 @@ pub struct SubagentSnapshot {
     pub updated_at: String,
 }
 
+// ---- skill 域（二期 skill P2 Task 4；纯 REST 无 SSE 变体——PROTOCOL_VERSION 不动） ----
+
+/// skill 管理列表投影（skills 表行的只读摘要）。**无 content 全文**——全文走
+/// GET `/api/skills/{id}/content` 专用回读；映射函数落 skill crate（admin.rs
+/// `to_dto`——wire 保持纯协议 crate，subagent P3 同款裁决）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SkillDto {
+    pub id: String,
+    /// frontmatter name（[a-z0-9-]{1,64}——框架校验即路径安全边界）
+    pub slug: String,
+    /// frontmatter version（可空）
+    pub version: Option<String>,
+    /// frontmatter 必填 description
+    pub description: String,
+    pub tags: Vec<String>,
+    /// 激活期 allowed-tools 解析声明（工具面动态，安装期仅警告不拒绝）
+    pub allowed_tools: Vec<String>,
+    /// true = 仅显式调用（frontmatter trigger 透传）
+    pub trigger_only: bool,
+    /// 内置保护（拒删/拒禁用——V1 无内置数据但语义先行）
+    pub builtin: bool,
+    /// 启停：禁用删物化文件、表行保留
+    pub enabled: bool,
+    /// 时间一律 RFC3339 字符串（wire 既有口径）
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 // ---- 健康 ----
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]

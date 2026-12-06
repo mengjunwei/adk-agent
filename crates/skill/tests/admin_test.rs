@@ -490,7 +490,7 @@ async fn list_excludes_content_get_content_roundtrip() {
         )
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
-    // list 投影无 content 字段（SkillSummary 类型层面无此字段——序列化键断言双保险）
+    // list 投影无 content 字段（wire SkillDto 类型层面无此字段——序列化键断言双保险）
     let list = svc
         .list(tenant)
         .await

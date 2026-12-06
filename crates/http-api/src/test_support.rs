@@ -92,10 +92,29 @@ async fn minimal_inner() -> (Inner, Uuid) {
     let db_for_approval = db.clone();
     let bus_for_mcp = bus.clone();
     let key_for_mcp = key.clone();
+    // skill 管理域装配前置（feature "skill"；cfg 随 Inner 构造 move——先取段）
+    #[cfg(feature = "skill")]
+    let skill_cfg = cfg.skill.clone();
+    #[cfg(feature = "skill")]
+    let skill_mat_root =
+        std::env::temp_dir().join(format!("adk-skill-mat-{}", Uuid::now_v7().simple()));
 
     // perm_items 种子（admin-cli bootstrap 的测试替身）：perm-tree 端点断言
-    // "种子即全部权限码"依赖本播种（authz::perms 为 Rust 侧唯一字面源）
+    // "种子即全部权限码"依赖本播种（authz::perms 为 Rust 侧唯一字面源）。
+    // 幂等形态（skill P2 起 skill:manage 由迁移种子同步播种——见
+    // m20261206_000004_skill：迁移与 bootstrap 双播种面共存，此处跳过已存在码
+    // 防撞 uq_perm_items_code 唯一键）
+    let seeded: std::collections::HashSet<String> = db_entities::perm_items::Entity::find()
+        .all(db.conn())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.code)
+        .collect();
     for code in authz::perms::ALL {
+        if seeded.contains(*code) {
+            continue; // 迁移已播（skill:manage 等）——幂等跳过
+        }
         db_entities::perm_items::ActiveModel {
             id: sea_orm::Set(Uuid::now_v7()),
             code: sea_orm::Set((*code).into()),
@@ -130,6 +149,15 @@ async fn minimal_inner() -> (Inner, Uuid) {
             None,
             bus_for_mcp.clone(),
             key_for_mcp,
+        ))),
+        #[cfg(feature = "skill")]
+        // skill 管理域装配（二期 skill P2 Task 4：端点面依赖；真服务 + 临时物化
+        // 根——路由测试走全链写穿；kill switch 不在夹具面（enabled 默认 false 只
+        // 影响 server-core 装配段，挂点表达"本节点是否已装配"与 mcp 同款）
+        skill: Some(Arc::new(skill::SkillAdminService::new(
+            db_for_approval.clone(),
+            skill_cfg,
+            skill_mat_root,
         ))),
         #[cfg(feature = "attachments")]
         artifacts: Some(Arc::new(artifact::ArtifactService::new(

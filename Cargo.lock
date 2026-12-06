@@ -3184,6 +3184,7 @@ dependencies = [
  "session",
  "session-store",
  "sha2 0.10.9",
+ "skill",
  "storage",
  "subagent",
  "tokio",
@@ -6722,7 +6723,6 @@ dependencies = [
  "db-entities",
  "db-migration",
  "sea-orm",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -6730,6 +6730,7 @@ dependencies = [
  "util",
  "util-id",
  "uuid",
+ "wire",
 ]
 
 [[package]]

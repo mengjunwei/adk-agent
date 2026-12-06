@@ -22,6 +22,12 @@ pub struct Inner {
     pub approval: Option<Arc<approval::ApprovalGateImpl>>,
     #[cfg(feature = "mcp")]
     pub mcp: Option<Arc<mcp_admin::McpAdminService>>,
+    /// skill 管理面挂点（二期 skill P2 Task 4：server-core 装配直填——装配接线
+    /// 在 Task 5；None = 本节点未装配或 kill switch（cfg.skill.enabled=false）关，
+    /// 端点统一 404 兜底（§1.3 连带行为矩阵）。enabled 且装配成功才上报
+    /// wire::CAPABILITY_SKILL 能力位）
+    #[cfg(feature = "skill")]
+    pub skill: Option<Arc<skill::SkillAdminService>>,
     #[cfg(feature = "attachments")]
     pub artifacts: Option<Arc<artifact::ArtifactService>>,
     /// 审计检索挂点（Task 13 解除死路：类型归本 crate trait 面 `AuditQueryProvider`，

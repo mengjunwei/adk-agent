@@ -11,6 +11,8 @@ pub mod rules;
 pub mod run;
 pub mod schedules;
 pub mod sessions;
+#[cfg(feature = "skill")]
+pub mod skills;
 pub mod static_files;
 pub mod subagents;
 pub mod uploads;

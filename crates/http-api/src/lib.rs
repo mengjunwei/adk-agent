@@ -243,6 +243,21 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
                 post(routes::mcp_servers::probe),
             );
     }
+    #[cfg(feature = "skill")]
+    {
+        // skill 管理面（二期 skill P2 Task 4：skill:manage 门控；svc 未装配 404
+        // 兜底——挂点语义见 routes::skills 模块注释）
+        router = router
+            .route(
+                "/api/skills",
+                get(routes::skills::list).post(routes::skills::create),
+            )
+            .route(
+                "/api/skills/{id}",
+                axum::routing::patch(routes::skills::patch).delete(routes::skills::delete),
+            )
+            .route("/api/skills/{id}/content", get(routes::skills::get_content));
+    }
     #[cfg(feature = "oidc")]
     {
         // OIDC 回调（feature 门控，§4.1 认证行）；V1 无默认实现方时端点返回错误信封

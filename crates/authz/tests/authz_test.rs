@@ -349,9 +349,10 @@ async fn has_perm_via_role_chain() {
 
 #[test]
 fn perms_catalog_complete_and_wellformed() {
-    // 计数 8（e526836 scheduler 管理面追加 SCHEDULER_MANAGE 时漏改本断言——
-    // goal P2 Task 2 全量三绿验收发现的既有红测试连带修复，登记偏差）
-    assert_eq!(authz::perms::ALL.len(), 8);
+    // 计数 9（skill P2 Task 4 追加 SKILL_MANAGE；前次 8——e526836 scheduler 管理面
+    // 追加 SCHEDULER_MANAGE 时漏改本断言，goal P2 Task 2 全量三绿验收发现的既有
+    // 红测试连带修复，登记偏差）
+    assert_eq!(authz::perms::ALL.len(), 9);
     for code in authz::perms::ALL {
         assert!(code.contains(':'), "权限码必须 域:动作 二段式：{code}");
         assert!(

@@ -29,8 +29,8 @@ sea-orm.workspace = true
 chrono.workspace = true           # created_at/updated_at 应用层 UTC 生成（board 先例）
 tokio.workspace = true            # 异步 fs 物化写穿
 tracing.workspace = true          # reconcile 对账逐条告警（只记 slug，不记全文）
-serde.workspace = true            # SkillSummary 投影序列化（Task 4 切 wire DTO 前的中间形态）
 serde_json.workspace = true       # 冗余 JSON 列 tags/allowed_tools/refs 编解码
+wire.workspace = true             # SkillDto 协议投影（Task 4：to_dto 映射落本 crate——wire 纯协议 crate）
 
 [dev-dependencies]
 async-trait.workspace = true      # 测试假 ctx（ReadonlyContext/ToolContext）trait impl 宏

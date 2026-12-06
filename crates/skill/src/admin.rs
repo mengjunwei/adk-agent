@@ -44,40 +44,22 @@ pub struct SkillPatch {
     pub version: Option<String>,
 }
 
-/// 管理列表投影（**crate 内中间形态**：字段同 wire::dto::SkillDto 形态；wire DTO
-/// 于 Task 4 落地后切换为 to_dto 映射，本结构随之收敛。无 content 全文——全文走
-/// get_content 专用回读）。
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SkillSummary {
-    pub id: String,
-    pub slug: String,
-    pub version: Option<String>,
-    pub description: String,
-    pub tags: Vec<String>,
-    pub allowed_tools: Vec<String>,
-    pub trigger_only: bool,
-    pub builtin: bool,
-    pub enabled: bool,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-impl SkillSummary {
-    fn from_row(m: db_entities::skills::Model) -> Self {
-        Self {
-            id: m.id.to_string(),
-            slug: m.slug,
-            version: m.version,
-            description: m.description,
-            tags: serde_json::from_value(m.tags).unwrap_or_default(),
-            allowed_tools: serde_json::from_value(m.allowed_tools).unwrap_or_default(),
-            trigger_only: m.trigger_only,
-            builtin: m.builtin,
-            enabled: m.enabled,
-            created_at: m.created_at.to_rfc3339(),
-            updated_at: m.updated_at.to_rfc3339(),
-        }
+/// 行 → wire 协议 DTO 映射（Task 4 裁定落 skill crate——wire 保持纯协议 crate，
+/// subagent P3 同款裁决）。**无 content 全文**——全文走 get_content 专用回读，
+/// 列表面不携带 `.md` 全文（传输面收窄）。
+fn to_dto(m: db_entities::skills::Model) -> wire::dto::SkillDto {
+    wire::dto::SkillDto {
+        id: m.id.to_string(),
+        slug: m.slug,
+        version: m.version,
+        description: m.description,
+        tags: serde_json::from_value(m.tags).unwrap_or_default(),
+        allowed_tools: serde_json::from_value(m.allowed_tools).unwrap_or_default(),
+        trigger_only: m.trigger_only,
+        builtin: m.builtin,
+        enabled: m.enabled,
+        created_at: m.created_at.to_rfc3339(),
+        updated_at: m.updated_at.to_rfc3339(),
     }
 }
 
@@ -354,10 +336,10 @@ impl SkillAdminService {
         Ok(())
     }
 
-    /// 租户列表投影（无 content 全文——全文走 get_content 专用回读）。
-    pub async fn list(&self, tenant_id: Uuid) -> AppResult<Vec<SkillSummary>> {
+    /// 租户列表投影（wire SkillDto——无 content 全文，全文走 get_content 专用回读）。
+    pub async fn list(&self, tenant_id: Uuid) -> AppResult<Vec<wire::dto::SkillDto>> {
         let rows = store::list_tenant(&self.db, tenant_id).await?;
-        Ok(rows.into_iter().map(SkillSummary::from_row).collect())
+        Ok(rows.into_iter().map(to_dto).collect())
     }
 
     /// 全文回读（管理面查看/编辑起点）。

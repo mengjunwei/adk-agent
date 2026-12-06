@@ -14,6 +14,12 @@ workspace = true
 default = ["mcp", "attachments"]
 mcp = ["dep:mcp-admin"]
 attachments = []
+# skill 管理面（二期 skill P2 Task 4：五端点 + state.skill 挂点）。**不进 default**
+# ——server-core 消费 http-api default 时 Inner 无本字段（禁触面零改动可编译）；
+# 生产开启由 server-core 同名 feature 透传 `http-api/skill`（Task 5 装配批次追加，
+# mcp 联动同款）——与 kill switch（cfg.skill.enabled 默认 false）默认关语义自洽。
+# 测试面经 dev-dependencies 自引用开启（test-support 既有形态）
+skill = ["dep:skill"]
 # 审计协议面（trait）恒在本 crate；audit crate 实现由 server-core 装配直填
 # Inner.audit/audit_query（Task 13 ledger ⑤：inventory 注册链为死路，已移除）
 # OIDC 接口预留：联动 authn/oidc（OidcProvider trait 所在模块本身被门控）
@@ -56,6 +62,7 @@ tokio-stream.workspace = true     # ReceiverStream（bus 订阅 → SSE 帧流�
 tracing.workspace = true          # run 后台任务失败告警（Task 11）
 artifact.workspace = true
 mcp-admin = { workspace = true, optional = true }
+skill = { workspace = true, optional = true } # skill 管理面（feature "skill"，Task 4）
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
@@ -73,8 +80,10 @@ cluster = { workspace = true, optional = true }  # routing.rs（feature "cluster
 kv-redis = { workspace = true, optional = true }  # KvHealthProbe（总线降级判定，随 cluster 开启）
 
 [dev-dependencies]
-# 自引用开启 test-support：minimal_state 夹具仅测试期编译（db-core 同款惯例）
-http-api = { path = ".", features = ["test-support"] }
+# 自引用开启 test-support：minimal_state 夹具仅测试期编译（db-core 同款惯例）；
+# 连带开启 skill：skills_route_test 与夹具 skill 装配随默认 `cargo test -p http-api`
+# 生效（feature unification——测试构建图合并 features）
+http-api = { path = ".", features = ["test-support", "skill"] }
 # goals_route_test（Task 9）：GoalStore/GoalLifecycle 装配 + SqliteRunStore 测试面
 goal.workspace = true
 adk-session.workspace = true

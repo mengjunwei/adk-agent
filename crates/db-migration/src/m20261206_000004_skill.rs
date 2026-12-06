@@ -10,9 +10,13 @@
 //!   （V1 无内置数据但语义先行——拒删/拒禁用）
 //! - 不建 FK：skills 不随其他业务行级联（租户删除走域层清理，mcp_servers 同款）；
 //!   恒建全表（feature 只裁服务实现不裁 schema，db-migration 头注既有纪律）
+//! - perm_items 种子：`skill:manage` 权限码登记于本迁移（设计 §4.1/§5.3——权限码
+//!   维护只经迁移；新库迁移即播、既有库升级同批生效；幂等播种与 admin-cli
+//!   bootstrap 全量播种双面共存）
 //! - 三库单一生成器通吃（同 goals 迁移形态）：uuid/timestamp_with_time_zone 列
 //!   由 sea_query 按后端渲染（MySQL binary(16)/timestamp、PG uuid/timestamptz、
 //!   SQLite text）
+use sea_orm::DatabaseBackend;
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]
@@ -25,14 +29,35 @@ impl MigrationTrait for Migration {
         // 普通索引单独建（SQLite 的 CREATE TABLE 不支持表内 INDEX 子句，goals 同款
         // 惯例；唯一键走表内 CONSTRAINT 形态，惯例同 init 的 users 表）
         manager.exec_stmt(build_indexes()).await?;
+        // 权限码种子（幂等——bootstrap/迁移双播种面共存，唯一键冲突静默跳过）
+        exec_raw(
+            manager,
+            seed_skill_manage_perm(manager.get_database_backend()),
+        )
+        .await?;
         Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // 种子行随迁移回滚移除（迁移引入即迁移移除；bootstrap 重跑幂等恢复）
+        exec_raw(
+            manager,
+            "DELETE FROM perm_items WHERE code = 'skill:manage'".to_string(),
+        )
+        .await?;
         manager
             .exec_stmt(Table::drop().table(Skills::Table).if_exists().to_owned())
             .await
     }
+}
+
+/// 裸 SQL 执行（种子/回滚原生语句；board 迁移 exec_raw 同款 helper）。
+async fn exec_raw(manager: &SchemaManager<'_>, sql: String) -> Result<(), DbErr> {
+    manager
+        .get_connection()
+        .execute_unprepared(&sql)
+        .await
+        .map(|_| ())
 }
 
 // ---------- Iden 定义（sea-orm-migration DeriveIden；变体 = 列名，枚举名 = 表名） ----------
@@ -125,4 +150,39 @@ fn build_indexes() -> IndexCreateStatement {
         .table(Skills::Table)
         .col(Skills::TenantId)
         .to_owned()
+}
+
+// ---------- perm_items 种子（skill:manage，设计 §4.1/§5.3） ----------
+
+/// 种子行固定 id（确定性字面量——业务键是 perm_items.code 唯一约束 `uq_perm_items_code`，
+/// id 非寻址键；固定值避开 UuidV7 应用层生成形态，与 bootstrap 动态生成行天然不撞 id）。
+/// SQLite uuid 列实为 BLOB(16)（sea-orm Uuid 二进制编解码——36 字符串字面量会让
+/// 实体读取解码失败），故三方言分别用 blob 字面量/uuid 字面量/UNHEX 形态。
+const SEED_PERM_ID_HEX: &str = "a5e1f0b2c3d44e5f8a9b0c1d2e3f4a5b";
+const SEED_PERM_ID: &str = "a5e1f0b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b";
+const SEED_PERM_CODE: &str = "skill:manage";
+
+/// `skill:manage` 种子 SQL（三方言幂等）：与 admin-cli bootstrap 全量播种/test
+/// 夹具播种双面共存——唯一键冲突静默跳过（SQLite OR IGNORE / PG ON CONFLICT DO
+/// NOTHING / MySQL INSERT IGNORE）。新库迁移即播；既有库升级本迁移批次同批生效。
+fn seed_skill_manage_perm(backend: DatabaseBackend) -> String {
+    match backend {
+        DatabaseBackend::Sqlite => format!(
+            "INSERT OR IGNORE INTO perm_items (id, code) VALUES (X'{SEED_PERM_ID_HEX}', '{SEED_PERM_CODE}')"
+        ),
+        DatabaseBackend::Postgres => format!(
+            "INSERT INTO perm_items (id, code) VALUES ('{SEED_PERM_ID}', '{SEED_PERM_CODE}') \
+             ON CONFLICT (code) DO NOTHING"
+        ),
+        DatabaseBackend::MySql => format!(
+            "INSERT IGNORE INTO perm_items (id, code) \
+             VALUES (UNHEX('{SEED_PERM_ID_HEX}'), '{SEED_PERM_CODE}')"
+        ),
+        // sea-orm 2.x TiDB 变体：MySQL 语法族同源（INSERT IGNORE 兼容；board 迁移
+        // 方言函数 `_` 兜底先例同款）
+        _ => format!(
+            "INSERT IGNORE INTO perm_items (id, code) \
+             VALUES (UNHEX('{SEED_PERM_ID_HEX}'), '{SEED_PERM_CODE}')"
+        ),
+    }
 }
