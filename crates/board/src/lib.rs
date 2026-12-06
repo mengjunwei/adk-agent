@@ -21,8 +21,8 @@ pub use identity::{
     BoardIdentity, is_valid_channel_name, normalize_max_chars, normalize_page_limit,
 };
 pub use store::{
-    BoardStore, DEFAULT_PAGE_LIMIT, MAX_PAYLOAD_BYTES, PostDestination, PostIn, PostMeta,
-    SubscriptionState,
+    BoardStore, DEFAULT_PAGE_LIMIT, MAX_PAYLOAD_BYTES, PostDestination, PostDispatchHook, PostIn,
+    PostMeta, SubscriptionState,
 };
 
 /// pending kind 单值：board_post（CHECK 留扩展位，D9 树内通信走 SubagentHost.send）
