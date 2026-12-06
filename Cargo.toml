@@ -95,6 +95,11 @@ adk-agent = { version = "3.0.0", default-features = false }
 adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
 adk-session = { version = "3.0.0", default-features = false, features = ["sqlite"] } # sqlite run store（DurableRunStore/ScheduleStore 后端）
 adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }
+# skill 内核积木（二期 skill P2；agentskills.io 规范全集：目录发现/frontmatter 解析/
+# 内容 hash 索引/加权选择/SkillToolset 渐进披露工具集；progressive-disclosure 提供
+# 工具集面；vertex-skill-registry 云绑定不开。adk-plugin 3.0.0 经其硬依赖传递进树，
+# 平台代码零直接依赖）
+adk-skill = { version = "3.0.0", default-features = false, features = ["progressive-disclosure"] }
 # 沙箱执行层委托（P0 best-practices 附录 B 决议）：process=ProcessBackend 子进程执行、
 # process-tree=Windows Job Object/Unix 进程组树收束、sandbox-native=三平台 OS enforcer
 # （Seatbelt/bubblewrap/restricted-token，按 target 只编译本平台分支，Windows 可编译）
@@ -139,6 +144,11 @@ subagent = { path = "crates/subagent" }
 # scheduler 触发层 crate：goal 集成测试消费 SchedulerDriver 驱动 due → enqueue
 # 端到端链路（生产装配层后续接手时无需再动本键）
 scheduler = { path = "crates/scheduler" }
+# —— 第 13 份计划（二期 skill P2）——
+# 内部 crate（L2.5 skill 域）：members 由 `crates/*` glob 覆盖，无需显式增列；
+# path 键照 board/goal/subagent 先例注册（Task 2 起的依赖引用入口；骨架期零引用
+# 不解析——path 未引用前不解析的既有纪律）
+skill = { path = "crates/skill" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

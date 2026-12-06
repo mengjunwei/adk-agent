@@ -25,6 +25,7 @@ pub mod session_assignments;
 pub mod session_events;
 pub mod sessions;
 pub mod shell_rules;
+pub mod skills;
 pub mod tenants;
 pub mod user_identities;
 pub mod user_roles;

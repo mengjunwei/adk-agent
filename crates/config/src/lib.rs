@@ -270,6 +270,67 @@ impl SubagentSection {
     }
 }
 
+/// `[skill]` 段：skill 域装配参数（二期 skill P2；admin 服务/装配侧消费）。
+/// kill switch 总开关语义：false 时全链零装配（管理服务不建/工具集不进
+/// CombinedToolset/capabilities 不带）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct SkillSection {
+    /// 总开关：false 时全链零装配（三断面全零）。
+    pub enabled: bool,
+    /// 本地物化目录（DB 单源 → 文件供给缓存；None → 装配期按 `{data}/skills`
+    /// 解析——skill `.md` 全文落盘供框架文件系索引/资源读取）。
+    pub materialize_dir: Option<String>,
+    /// 单 skill 内容字节上限（安装期校验，防超大文本治理失控）。
+    pub max_content_bytes: usize,
+    /// 每租户 skill 数上限（安装期校验）。
+    pub max_per_tenant: usize,
+    /// 同时激活 skill 数上限（透传框架 SkillToolsetConfig）。
+    pub max_active_skills: usize,
+}
+
+impl Default for SkillSection {
+    fn default() -> Self {
+        Self {
+            enabled: false, // 未显式开启即禁用（kill switch 默认关）
+            materialize_dir: None,
+            max_content_bytes: 262_144, // 256 KiB
+            max_per_tenant: 200,
+            max_active_skills: 8,
+        }
+    }
+}
+
+impl SkillSection {
+    /// 装配校验：上限档防配置死路（`max_content_bytes < 1024` 时任何合法 skill
+    /// 都装不进；`> 4 MiB` 超大文本治理失控；`max_per_tenant < 1` 装不进任何 skill）。
+    ///
+    /// # Errors
+    /// 上限越界时 `AppError::Invalid`。
+    pub fn validate(&self) -> AppResult<()> {
+        const FOUR_MIB: usize = 4 * 1024 * 1024;
+        if self.max_content_bytes < 1024 {
+            return Err(AppError::Invalid(format!(
+                "[skill] max_content_bytes 必须 ≥ 1024 字节，实际 {}",
+                self.max_content_bytes
+            )));
+        }
+        if self.max_content_bytes > FOUR_MIB {
+            return Err(AppError::Invalid(format!(
+                "[skill] max_content_bytes 必须 ≤ 4 MiB（4194304 字节），实际 {}",
+                self.max_content_bytes
+            )));
+        }
+        if self.max_per_tenant < 1 {
+            return Err(AppError::Invalid(format!(
+                "[skill] max_per_tenant 必须 ≥ 1，实际 {}",
+                self.max_per_tenant
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct AppConfig {
@@ -288,6 +349,9 @@ pub struct AppConfig {
     /// subagent 域（二期 subagent P3）：默认关闭——enabled=true 时装配
     /// host/四工具/sweeper（kill switch 三断面全零）
     pub subagent: SubagentSection,
+    /// skill 域（二期 skill P2）：默认关闭——enabled=true 时装配管理服务/
+    /// 工具集/能力位（kill switch 三断面全零）
+    pub skill: SkillSection,
 }
 
 /// board 域配置（二期 board P4）：开关语义只控制板工具与消费注入
@@ -352,6 +416,8 @@ impl AppConfig {
     pub fn validate(&self) -> AppResult<()> {
         // subagent 段：max_depth ≤ 1（V1 单层嵌套——>1 为配置死路，随 profile 校验前置）
         self.subagent.validate()?;
+        // skill 段：上限档防配置死路（内容字节区间 + 每租户数下限）
+        self.skill.validate()?;
         match self.profile {
             Profile::Solo => {
                 if self.cluster.is_some() {

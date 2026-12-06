@@ -63,6 +63,7 @@ async fn up_creates_all_tables_on_sqlite() {
         "leases",
         "goals",
         "subagent_launches",
+        "skills",
     ] {
         assert_eq!(
             table_count(db.conn(), t).await,
@@ -96,12 +97,12 @@ async fn applied_migration_version_recorded() {
         .await
         .map(|v| v.len())
         .unwrap_or(0);
-    // 计数 4（board 追加时漏改导致 3→既有红测试；goals P2 连带修复留痕；本任务
-    // 追加 m20261206_000003_subagent 同步更新为 4——登记偏差）
+    // 计数随迁移追加同步更新：board 追加时漏改导致 3→既有红测试（goals P2 连带
+    // 修复留痕）；subagent 追加更新为 4；本任务追加 m20261206_000004_skill 更新为 5
     assert_eq!(
-        applied, 4,
-        "恰好四个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
-         m20251206_000002_board + m20261206_000003_subagent）"
+        applied, 5,
+        "恰好五个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
+         m20251206_000002_board + m20261206_000003_subagent + m20261206_000004_skill）"
     );
 }
 

@@ -1,0 +1,14 @@
+[package]
+name = "skill"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# 依赖随 Task 2/3 落盘（store/admin → db-entities/db-core/util/util-id/sea-orm/
+# adk-skill/serde_json/tracing；runtime → adk-core）。骨架期零依赖零业务代码
+#（workspace.dependencies 的 adk-skill/skill 两键已在根声明——path 未引用前不解析）。
