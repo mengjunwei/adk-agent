@@ -102,7 +102,9 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         )
         .route(
             "/api/sessions/{id}",
-            axum::routing::patch(routes::sessions::patch).delete(routes::sessions::delete),
+            get(routes::sessions::get_one)
+                .patch(routes::sessions::patch)
+                .delete(routes::sessions::delete),
         )
         // run 生命周期（SSE 事件统一经 bus 回流下发）
         .route("/api/sessions/{id}/run", post(routes::run::run))

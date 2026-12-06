@@ -79,6 +79,23 @@ pub async fn create(
     }
 }
 
+/// GET 单查（流程测试发现：路由只注册了 patch/delete——前端聊天页挂载第一
+/// 请求 `GET /api/sessions/{id}`（hooks.ts useSessionMeta）恒 405，整页数据
+/// 加载失败即用户所见"回显不出来"主因之一。鉴权/回读形态对齐 patch 既有口径）。
+pub async fn get_one(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(e) = ensure_access(&state, &p, id).await {
+        return error_response(e, &new_trace_id());
+    }
+    match state.sessions.get(p.tenant_id, id).await {
+        Ok(dto) => ok_json(dto),
+        Err(e) => error_response(e, &new_trace_id()),
+    }
+}
+
 pub async fn patch(
     State(state): State<AppState>,
     Auth(p): Auth,
@@ -117,8 +134,26 @@ pub async fn delete(
     }
 }
 
+/// 事件游标查询串。cursor 契约为"空串=从头回放"（phase4 定稿，前端 hooks.ts
+/// 恒拼 `?cursor=`）——axum 默认对空串整数直接 400，真机流程测试实证每次打开
+/// 会话回放必失败（回显不出来主因）。自定义反序列化：空串归 None。
+fn empty_str_as_none_i64<'de, D>(de: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = <Option<String> as serde::Deserialize>::deserialize(de)?;
+    match s.as_deref() {
+        None | Some("") => Ok(None),
+        Some(v) => v
+            .parse::<i64>()
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(serde::Deserialize, Default)]
 pub struct EventsQuery {
+    #[serde(default, deserialize_with = "empty_str_as_none_i64")]
     pub cursor: Option<i64>,
     pub limit: Option<u64>,
 }
