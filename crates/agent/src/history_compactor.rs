@@ -12,8 +12,8 @@ use adk_core::intra_compaction::{estimate_content_tokens, render_part_for_summar
 use adk_core::{CallbackContext, Content, FinishReason, HistoryProcessor, Llm, LlmRequest, Part};
 use futures::StreamExt;
 
-/// 默认摘要 prompt 模板（须含 {conversation_history}；cortex COMPACT_PROMPT 基底
-/// + Claude Code 压缩体系升级——P0a 笔记 2026-12-06 蓝本）：no-tools guard（禁
+/// 默认摘要 prompt 模板（须含 {conversation_history}；cortex COMPACT_PROMPT 基底 +
+/// Claude Code 压缩体系升级——P0a 笔记 2026-12-06 蓝本）：no-tools guard（禁
 /// 工具 + 后果声明）+ keep_recent 范围声明（保留段不进 prompt、不得摘要）+
 /// 6 段结构化骨架（安全约束 verbatim 保留 / 跨会话归属护栏 / 试过无效单列 /
 /// 对用户承诺单列 / Next Step 引用原文防漂移）。
