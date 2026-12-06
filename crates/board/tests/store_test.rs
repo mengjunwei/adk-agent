@@ -591,7 +591,7 @@ async fn board_digest() {
     must(store.ensure_user_board(&id).await, "建板");
     let guide = store.board_digest(id.user_id, &session).await;
     let guide = guide.unwrap_or_else(|| panic!("0 频道应返回引导行"));
-    assert!(guide.contains("尚无频道"), "引导行应提示尚无频道：{guide}");
+    assert!(guide.contains("no channels yet"), "引导行应提示尚无频道：{guide}");
 
     // 建频道后：频道数 + 未读数
     must(
@@ -602,8 +602,8 @@ async fn board_digest() {
         .board_digest(id.user_id, &session)
         .await
         .unwrap_or_else(|| panic!("有频道应返回摘要"));
-    assert!(digest.contains("1 个频道"), "摘要应含频道数：{digest}");
-    assert!(digest.contains("0 条未读"), "摘要应含未读数：{digest}");
+    assert!(digest.contains("1 channel"), "摘要应含频道数：{digest}");
+    assert!(digest.contains("0 unread"), "摘要应含未读数：{digest}");
 
     // 未读 pending 计入摘要
     must(
@@ -616,7 +616,7 @@ async fn board_digest() {
         .board_digest(id.user_id, &session)
         .await
         .unwrap_or_else(|| panic!("有频道应返回摘要"));
-    assert!(digest2.contains("1 条未读"), "未读应计数：{digest2}");
+    assert!(digest2.contains("1 unread"), "未读应计数：{digest2}");
 
     // 无板用户 → None（失败姿态，不注入）
     let stranger = identity();
@@ -662,4 +662,179 @@ async fn purge_consumed_only() {
     let purged3 = store.purge_consumed_pending_before(cutoff).await;
     assert_eq!(purged3, 1, "新消费条目应被清理");
     assert_eq!(store.pending_count(&session).await, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 投递路径（B4-b）：post 落板后扫描订阅者 − opt_out − 作者 → enqueue_pending
+// per 目标 → 分派钩子逐目标回调；append 静默绕过订阅与通知（计划 §4 通知行）。
+// ---------------------------------------------------------------------------
+
+/// 分派钩子调用记录（target, from, channel, preview, depth）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HookCall {
+    target: String,
+    from: String,
+    channel: String,
+    preview: String,
+    depth: u8,
+}
+
+/// 测试钩子：记录全部调用（分派器在 server-core 侧，此处验证 board 侧回调契约）。
+#[derive(Default)]
+struct FakeHook {
+    calls: std::sync::Mutex<Vec<HookCall>>,
+}
+
+impl board::PostDispatchHook for FakeHook {
+    fn after_post(
+        &self,
+        target_session: &str,
+        from_session: &str,
+        channel: &str,
+        preview: &str,
+        chain_depth: u8,
+    ) {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).push(HookCall {
+            target: target_session.to_string(),
+            from: from_session.to_string(),
+            channel: channel.to_string(),
+            preview: preview.to_string(),
+            depth: chain_depth,
+        });
+    }
+}
+
+/// 带 hook 的 store 夹具（post/append 投递路径测试专用）。
+async fn setup_with_hook() -> (BoardStore, std::sync::Arc<FakeHook>, DatabaseConnection) {
+    let (store, conn) = setup().await;
+    let hook = std::sync::Arc::new(FakeHook::default());
+    let hooked = store.with_dispatch_hook(hook.clone() as std::sync::Arc<dyn board::PostDispatchHook>);
+    (hooked, hook, conn)
+}
+
+/// A 建频道（自动订阅）+ B 订阅同频道（返回 A/B 身份与频道名）。
+async fn author_and_subscriber(
+    store: &BoardStore,
+) -> (BoardIdentity, BoardIdentity, String) {
+    let author = identity();
+    let subscriber = identity();
+    let name = format!("chan-{}", Uuid::now_v7().simple());
+    must(
+        store
+            .post(post_in(&author, new_channel(&name), "首帖", "req-chan"))
+            .await,
+        "建频道首帖",
+    );
+    let board_id = must(store.ensure_user_board(&author).await, "作者板");
+    must(
+        store
+            .subscribe(&subscriber, board_id, 0, name.clone())
+            .await,
+        "B 订阅频道",
+    );
+    (author, subscriber, name)
+}
+
+/// 用例 N1：post 投递——订阅者 B 收 1 条 pending；作者 A 不自投；钩子逐目标回调。
+#[tokio::test]
+async fn post_delivers_pending_to_subscribers_excluding_author() {
+    let (store, hook, _conn) = setup_with_hook().await;
+    let (author, subscriber, chan) = author_and_subscriber(&store).await;
+
+    // A 在频道再发一帖 → 唯一订阅者 B 应收 1 条（A 是作者被排除）
+    must(
+        store
+            .post(post_in(&author, PostDestination::Channel(chan.clone()), "第二帖", "req-2"))
+            .await,
+        "第二帖",
+    );
+
+    let author_pending = store
+        .pending_count(&author.session_id.to_string())
+        .await;
+    assert_eq!(author_pending, 0, "作者不得自投（作者排除）");
+    let sub_pending = store
+        .drain_pending(&subscriber.session_id.to_string(), 8)
+        .await;
+    assert_eq!(sub_pending.len(), 1, "订阅者应收恰 1 条通知");
+    assert_eq!(sub_pending[0].0, PENDING_KIND_BOARD_POST);
+    assert!(
+        sub_pending[0].1.contains("第二帖") || sub_pending[0].1.contains(&chan),
+        "envelope 应携带频道/预览信息，实际 {}",
+        sub_pending[0].1
+    );
+
+    // 钩子回调：恰 1 次、目标=B、来源=A
+    let calls = hook.calls.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(calls.len(), 1, "钩子应逐目标回调恰 1 次，实际 {:?}", calls);
+    assert_eq!(calls[0].target, subscriber.session_id.to_string());
+    assert_eq!(calls[0].from, author.session_id.to_string());
+    assert_eq!(calls[0].channel, chan);
+    assert_eq!(calls[0].depth, 0, "订阅投递 depth=0（唤醒环计数只对自动消费链路累加）");
+}
+
+/// 用例 N2：opt_out 抵消——B 订阅后退订（opt_out 在场），post 后 B 无 pending、
+/// 钩子零回调。
+#[tokio::test]
+async fn opt_out_subscriber_receives_no_pending() {
+    let (store, hook, _conn) = setup_with_hook().await;
+    let (author, subscriber, chan) = author_and_subscriber(&store).await;
+    let board_id = must(store.ensure_user_board(&author).await, "作者板");
+
+    // B 退订（先写 opt_out 再删订阅——崩溃中间态无害）
+    must(
+        store
+            .unsubscribe(&subscriber, board_id, 0, chan.clone())
+            .await,
+        "B 退订",
+    );
+
+    must(
+        store
+            .post(post_in(&author, PostDestination::Channel(chan.clone()), "退订后帖", "req-3"))
+            .await,
+        "退订后帖",
+    );
+    let sub_pending = store
+        .pending_count(&subscriber.session_id.to_string())
+        .await;
+    assert_eq!(sub_pending, 0, "opt_out 订阅者不得收到通知");
+    let calls = hook.calls.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(calls.is_empty(), "无有效目标时钩子零回调，实际 {:?}", calls);
+}
+
+/// 用例 N3：append 静默——落板但不扫描订阅者（无 pending、无钩子回调）。
+#[tokio::test]
+async fn append_is_silent_no_pending_no_hook() {
+    let (store, hook, _conn) = setup_with_hook().await;
+    let (author, subscriber, chan) = author_and_subscriber(&store).await;
+
+    // 线程回复走 append（静默）：root=首帖 id
+    let first = must(
+        store
+            .search_posts(author.user_id, "首帖", Some(&chan), None, 20)
+            .await,
+        "检索首帖",
+    );
+    let root_id = first[0].id;
+    must(
+        store
+            .append(
+                post_in(
+                    &author,
+                    PostDestination::Thread { root_post_id: root_id },
+                    "静默追加",
+                    "req-append",
+                ),
+            )
+            .await,
+        "append",
+    );
+
+    let sub_pending = store
+        .pending_count(&subscriber.session_id.to_string())
+        .await;
+    assert_eq!(sub_pending, 0, "append 静默绕过通知");
+    let calls = hook.calls.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(calls.is_empty(), "append 不触发钩子，实际 {:?}", calls);
 }

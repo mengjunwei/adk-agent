@@ -7,9 +7,10 @@ fn truncate_then_redact() {
     let gov = OutputGovernor::new(16, Redactor::new());
     let out = gov.govern("token=sk-abcdef1234567890 以及更多更长的输出内容超过阈值");
     assert!(
-        out.chars().count() <= 16 + 8,
+        out.chars().count() <= 16 + 15, // head 16 + "\n...[truncated]" 15 字符
         "截断到阈值附近（含截断标记）"
     );
+    assert!(out.ends_with("...[truncated]"), "英文截断尾标");
     assert!(!out.contains("sk-abcdef1234567890"), "密钥被脱敏");
 }
 

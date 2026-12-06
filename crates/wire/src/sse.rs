@@ -83,4 +83,13 @@ pub enum SseEvent {
     GoalUpdated {
         goal: GoalSnapshot,
     },
+    /// board 实时通知协商（协议 v3 新增变体，board P4 B4-b §9.4：加变体 +
+    /// PROTOCOL_VERSION bump + capabilities 新能力名 "board"；§12.6 同款流程）。
+    /// preview 经 clip_preview 定长截断（复用 envelope clip 1024B 逻辑）——
+    /// SSE 不透板消息原文；"未知 type 一律忽略"的前端既有消费约定覆盖本变体。
+    BoardMessageArrived {
+        from_session: String,
+        channel: String,
+        preview: String,
+    },
 }

@@ -164,6 +164,24 @@ Claude Code 式"插件包"（plugin.json 清单 + 可安装分发）：**任何�
 
 ## 10. 落地路线图
 
+### 10.1 提示词迁移总清单（2026-12-06 用户拍板：模型可见提示词统一英文 + 尽量采用 codex/cortex 原文；各域开工时的强制检查项）
+
+| 提示词 | cortex/codex 源 | 迁移状态 | 承接域/任务 |
+|---|---|---|---|
+| BASE_INSTRUCTION（默认 instruction） | templates/base_instruction.md | ✅ 已迁（裁剪版八段落，prompts.rs + 测试锚点；ARTIFACT marker 段裁剪——机制未实现） | 薄适配层（已落 a6bdf7d） |
+| COMPACT_PROMPT（压缩摘要指令） | templates/compact/prompt.md | ✅ 已迁（history_compactor DEFAULT_PROMPT 逐字） | 薄适配层（已落） |
+| COMPACT_SUMMARY_PREFIX（摘要引导行） | templates/compact/summary_prefix.md | ✅ 已迁（history_compactor 替换条目首行） | 薄适配层（已落） |
+| MAX_STEPS_PROMPT（步数上限总结指令） | builder.rs:34-37（opencode 原文） | ✅ 已迁（soft_finish SOFT_FINISH_INSTRUCTION 句式对齐） | 薄适配层（已落） |
+| 板工具 11 description + 参数 description | tools/board Op::desc() | ✅ 已迁（board/tools.rs 逐字对齐，参数名适配） | board P4（已落） |
+| 板信封渲染 + digest 引导行 | board mod.rs:278-294/1570-1611 | ✅ 已迁（envelope.rs 英文形态 + digest 引导行） | board P4（已落） |
+| **environment 层**（启动探测 python/node 清单注入 stable 段，对齐 codex environment_context） | cortex prompt.rs:161-164 | ⬜ **待迁**（薄适配层近期任务——启动探测一次注入，best-effort） | 薄适配层 |
+| **permissions 层**（按 PermissionPolicy 选 sandbox/approval 模板，对齐 codex permissions context） | cortex prompt.rs:214-215 | ⬜ 待迁（依赖审批域档位语义定稿——standing approvals 后） | 审批域 |
+| **multi-agent hints**（EXPLICIT_REQUEST_ONLY/PROACTIVE 两模式 + root/subagent 身份段，codex multi_agents_v2 逐字） | cortex prompt.rs:242-322/mod.rs:51-53 | ⬜ 动态子代理域开工时迁（§12/§B4-b 关联——子代理树上线前必须落，防未授权 spawn） | 动态子代理域 |
+| **skills catalog header**（SKILLS_CATALOG_HEADER 渐进披露指令） | cortex templates/skills_catalog.md | ⬜ skill 域开工时迁 | skill 域 |
+| **AGENTS.md 项目约定层**（对齐 codex agents_md） | cortex prompt.rs:30-32 | ⬜ project workspace 域开工时迁 | project 域 |
+
+纪律：各域 SDD 时本清单为强制检查项——对应提示词未迁移不得关闭该域任务；迁移形态=逐字平移 cortex 模板（include_str! 或常量），按本项目工具面裁剪适配并加测试锚点（参照 prompts.rs 的段落完整性+预算锚点双测试形态）。
+
 | 优先级 | 事项 | 量级 |
 |---|---|---|
 | **P0 立即** | §3.2 压缩三配置（一个函数）；§2.3 注册 invocation_hooks；§4 提示词分层纪律 + 环境探测 | 半天级 |
@@ -279,4 +297,6 @@ Claude Code 式"插件包"（plugin.json 清单 + 可安装分发）：**任何�
 | goal 无人值守 / scheduler 定时 / board | `DurableRunStore` / `ScheduleStore` / 无对应物（纯自建）——任务编排面全套接入细纲见 §12 | `adk-core run_store.rs:738-826`、`schedule.rs:703-756` | ⬜ 二期 P1/P2/P4 |
 | 三层护栏 | `guardrails` feature（input/output/tool） | `adk-agent guardrails.rs` | ⬜ 按需 |
 | prompt cache | runner 内建（按 agent key 创建/轮换） | `adk-runner runner.rs:1534-1637` | ✅ 随 Runner |
+| **沙箱执行层** | `adk-sandbox` 3.0.0（ProcessBackend + 三平台 OS enforcer 同名 feature + WasmBackend 全隔离 + egress-proxy + workspace-docker/E2B）——**2026-12-06 用户拍板迁移**：自研 sandbox 四件（519 行"最小可用"，D8 转向前 11-22 设计的遗留）执行层委托 adk-sandbox；策略层（has_shell_metachar/can_sandbox 白名单 + shell_rules 三层裁决）保留 | `adk-sandbox lib.rs`/`process.rs:136-200`（with_sandbox + get_enforcer + SandboxPolicyBuilder） | ⬜ 迁移中（Windows run_confined 形态单独验证） |
+| **遥测基座** | `adk-telemetry` 3.0.0（init_telemetry + OTLP 导出 + AdkSpanExporter 进程内保留 + SQLite/GCP 导出 + **genai-semconv 默认开启**（OpenTelemetry GenAI 标准：LLM content capture/token 事件）+ JSON 日志；adk-agent 直接依赖）——2026-12-06 登记：tracing init 建议迁移 `adk_telemetry::init_telemetry`（薄适配，免费获得 OTLP/GenAI 全能力）；我们独有的 W3C traceparent 编解码（50 行，bus/error_map 3 消费点）保留 | `adk-telemetry lib.rs`（re-export 面）/`init.rs`/`semconv.rs` | ⬜ 待排期（与设计 §6.3 可观测性增强一起；75 行薄基座不阻塞） |
 | **沙箱执行层** | `adk-sandbox` 3.0.0（ProcessBackend + 三平台 OS enforcer 同名 feature + WasmBackend 全隔离 + egress-proxy + workspace-docker/E2B）——**2026-12-06 用户拍板迁移**：自研 sandbox 四件（519 行"最小可用"，D8 转向前 11-22 设计的遗留）执行层委托 adk-sandbox；策略层（has_shell_metachar/can_sandbox 白名单 + shell_rules 三层裁决）保留 | `adk-sandbox lib.rs`/`process.rs:136-200`（with_sandbox + get_enforcer + SandboxPolicyBuilder） | ⬜ 迁移中（Windows run_confined 形态单独验证） |

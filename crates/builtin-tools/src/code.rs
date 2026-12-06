@@ -36,21 +36,21 @@ fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
             Some(Component::Prefix(_) | Component::RootDir)
         );
     if absolute {
-        return Err("路径越界：拒绝绝对路径".into());
+        return Err("Path escapes the workspace: absolute paths are rejected".into());
     }
     let joined = root.join(rel);
     let canon_root = root.canonicalize().map_err(|e| e.to_string())?;
     match joined.canonicalize() {
         Ok(canon) => {
             if !canon.starts_with(&canon_root) {
-                return Err("路径越界：必须位于工作目录内".into());
+                return Err("Path escapes the workspace: must stay inside the working directory".into());
             }
             Ok(canon)
         }
         Err(_) => {
             // 不存在的路径：词法校验（供 write_file 新建文件）
             if lexical_escapes(&canon_root, &joined) || !joined.starts_with(root) {
-                return Err("路径越界：必须位于工作目录内".into());
+                return Err("Path escapes the workspace: must stay inside the working directory".into());
             }
             Ok(joined)
         }
@@ -118,7 +118,7 @@ pub fn code_tools(
         out.push(Arc::new(
             FunctionTool::new(
                 "read_file",
-                "读取工作目录内文件（可选行号区间）",
+                "Read a file inside the workspace (optional line range).",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let gov = gov.clone();
@@ -162,7 +162,7 @@ pub fn code_tools(
         out.push(Arc::new(
             FunctionTool::new(
                 "write_file",
-                "写入工作目录内文件（回显 unified diff）",
+                "Write a file inside the workspace (echoes a unified diff).",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let locks = locks.clone();
@@ -202,7 +202,7 @@ pub fn code_tools(
         out.push(Arc::new(
             FunctionTool::new(
                 "edit_file",
-                "替换文件中的目标串（回显 unified diff）",
+                "Replace a target string in a file (echoes a unified diff).",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let locks = locks.clone();
@@ -221,7 +221,7 @@ pub fn code_tools(
                         let hits = before.matches(old).count();
                         if hits != 1 {
                             return Err(crate::err::input_err(format!(
-                                "目标串命中 {hits} 次，必须恰好 1 次"
+                                "Target string matched {hits} times; exactly 1 match is required"
                             )));
                         }
                         let after = before.replace(old, new);
@@ -243,7 +243,7 @@ pub fn code_tools(
         out.push(Arc::new(
             FunctionTool::new(
                 "glob_files",
-                "按 glob 列出工作目录内文件",
+                "List files in the workspace matching a glob pattern.",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let gov = gov.clone();
@@ -286,7 +286,7 @@ pub fn code_tools(
         let root = root.clone();
         let gov = governor.clone();
         out.push(Arc::new(
-            FunctionTool::new("grep_files", "正则搜索工作目录内文件内容", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+            FunctionTool::new("grep_files", "Search file contents in the workspace with a regular expression.", move |_ctx: Arc<dyn ToolContext>, args: Value| {
                 let root = root.clone();
                 let gov = gov.clone();
                 async move {

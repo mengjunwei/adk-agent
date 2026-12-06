@@ -2,10 +2,10 @@
 //! cortex mod.rs:278-294 同款）。
 pub const ENVELOPE_PREVIEW_MAX_BYTES: usize = 1024;
 
-/// 频道帖信封：`[board/{channel}] {author} 帖子已发布：{preview}` 形态。
+/// 频道帖信封：`[board/{channel}] {author} posted a new message: {preview}` 形态。
 pub fn render_channel_post_envelope(channel: &str, author: &str, preview: &str) -> String {
     format!(
-        "[board/{channel}] {author} 在频道发布了新帖子：{}",
+        "[board/{channel}] {author} posted a new message: {}",
         clip_preview(preview)
     )
 }
@@ -13,7 +13,7 @@ pub fn render_channel_post_envelope(channel: &str, author: &str, preview: &str) 
 /// 线程回复信封。
 pub fn render_thread_reply_envelope(root: &str, author: &str, preview: &str) -> String {
     format!(
-        "[board/thread {root}] {author} 回复了线程：{}",
+        "[thread {root}] {author} replied: {}",
         clip_preview(preview)
     )
 }
@@ -35,7 +35,7 @@ pub fn clip_preview(preview: &str) -> String {
         end += 1;
     }
     format!(
-        "{}\n[... 内容过长已截断，Use read_post for the rest. ...]\n{}",
+        "{}\n[...truncated. Use read_post for the rest.]\n{}",
         &preview[..cut],
         &preview[end..]
     )

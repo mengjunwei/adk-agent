@@ -24,7 +24,7 @@ fn make_ctx(llm: Arc<dyn Llm>, summarizer: Arc<dyn BaseEventsSummarizer>) -> Age
     AgentBuildContext {
         app_name: "tenant".into(),
         agent_name: "root".into(),
-        instruction: "你是助手".into(),
+        instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),
         model: llm,
         tools: Arc::new(tools::ToolRegistry::new()),
         max_iterations: 8,

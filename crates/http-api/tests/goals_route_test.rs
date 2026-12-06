@@ -388,3 +388,164 @@ async fn goals_table_exists_after_migrate() {
         .is_ok();
     assert!(ok, "迁移后 goals 表必须存在（恒建全表）");
 }
+
+// ---------------------------------------------------------------------------
+// 用例 5：decide wake 钩子端到端（2026-12-06 主控移交任务）——approve /
+// ask-answer 决定成功后唤醒该会话停靠轮（pause 档 not_before=NULL 只能被
+// wake 唤醒，worker.rs:719 停靠语义）；goal 挂点缺省时端点不 wake 不报错。
+// ---------------------------------------------------------------------------
+
+/// 造停靠轮（复刻 worker 停靠序列 worker.rs:722-724：enqueue → claim → wait(None)）。
+async fn park_run(runs: &std::sync::Arc<dyn adk_core::DurableRunStore>, session: Uuid) -> String {
+    let run = adk_core::NewRun::new(
+        "goals",
+        "route-test-tenant",
+        "route-test-user",
+        "goal",
+        serde_json::json!({ "text": "停靠轮" }),
+    )
+    .with_session_id(session.to_string())
+    .with_concurrency_key(format!("session:{session}"), adk_core::OnConflict::Enqueue);
+    let enqueued = runs
+        .enqueue(run)
+        .await
+        .unwrap_or_else(|e| panic!("enqueue 失败：{} {}", e.code, e.message));
+    let run_id = match &enqueued {
+        adk_core::Enqueued::Created(r) | adk_core::Enqueued::Existing(r) => r.run_id.clone(),
+        adk_core::Enqueued::Rejected { .. } => panic!("停靠轮 enqueue 不应被并发拒绝"),
+    };
+    let claimed = runs
+        .claim("goals", "route-test-worker", std::time::Duration::from_secs(30))
+        .await
+        .unwrap_or_else(|e| panic!("claim 失败：{} {}", e.code, e.message));
+    let claimed = claimed.unwrap_or_else(|| panic!("停靠轮应可被 claim"));
+    runs.wait(&claimed.record.run_id, claimed.epoch, None)
+        .await
+        .unwrap_or_else(|e| panic!("wait 停靠失败：{} {}", e.code, e.message));
+    assert_eq!(claimed.record.run_id, run_id, "单轮队列 claim 应命中刚入队轮");
+    run_id
+}
+
+/// 登记审批等待项（call_id 寻址键；approve 端点 decide_by_call 的事实源）。
+/// 返回登记条目的 request_id（ask-answer 文本通道的寻址键——request_id UUID）。
+async fn register_pending(
+    gate: &std::sync::Arc<approval::ApprovalGateImpl>,
+    tenant: Uuid,
+    owner: Uuid,
+    session: Uuid,
+    call_id: &str,
+) -> Uuid {
+    let store = gate.for_session(session, owner);
+    let request_id = Uuid::now_v7();
+    store
+        .record_pending(tools::ApprovalRequest {
+            request_id,
+            tenant_id: tenant,
+            owner_user_id: owner,
+            session_id: session,
+            run_id: "route-parked".into(),
+            function_call_id: call_id.into(),
+            tool: "shell".into(),
+            preview: "{}".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("登记 pending 失败：{e}"));
+    request_id
+}
+
+#[tokio::test]
+async fn approve_success_wakes_parked_goal_run() {
+    let (mut state, tenant, user, _store, runs) = state_with_goal().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone(), tenant));
+    state.inject_approval(gate.clone());
+    let run_id = park_run(&runs, session).await;
+    register_pending(&gate, tenant, user, session, "call-wake-approve").await;
+
+    // 停靠态前置断言：Waiting + not_before=NULL（pause 档只能被 wake 唤醒）
+    let parked = runs
+        .get(&run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get 停靠轮失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("停靠轮应存在"));
+    assert_eq!(parked.state, adk_core::RunState::Waiting, "前置：停靠态");
+    assert!(parked.not_before.is_none(), "前置：not_before=NULL");
+
+    // HTTP approve（callId 寻址回填成功）
+    let app = http_api::build_router(state.clone());
+    let req = Request::post(format!("/api/runs/{}/approve", Uuid::now_v7()))
+    .header(
+        "authorization",
+        format!("Bearer {}", signed_access_token(user)),
+    )
+    .header("content-type", "application/json")
+    .body(Body::from(
+        r#"{"approvalId":"call-wake-approve","approved":true}"#,
+    ))
+    .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK, "approve 回执 HTTP 200");
+
+    // 决定成功补 wake：停靠轮 not_before 置 now（可认领）
+    let woken = runs
+        .get(&run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get 恢复轮失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("恢复轮应存在"));
+    assert_eq!(woken.state, adk_core::RunState::Waiting, "wake 不改状态");
+    assert!(
+        woken.not_before.is_some(),
+        "approve 成功必须唤醒停靠轮（not_before NULL→now），实际 {:?}",
+        woken.not_before
+    );
+}
+
+#[tokio::test]
+async fn ask_answer_text_channel_is_running_run_only_no_wake() {
+    // 语义锁定：ask-answer 文本通道按 request_id 查 waiting 表的 answer_tx
+    // （oneshot，仅运行中 run 的工具真实 await 时存在）——无人值守停靠轮场景
+    // 只有 pending 登记（无 answer_tx）→ submit 落 false → 4101 幂等回执，
+    // 且不 wake 停靠轮（无人值守 ask 的回填走 approve 端点 Decision 通道：
+    // 恢复轮重入 take_decision 取决定；文本通道语义见 goal P2 排期）。
+    let (mut state, tenant, user, _store, runs) = state_with_goal().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone(), tenant));
+    state.inject_approval(gate.clone());
+    let run_id = park_run(&runs, session).await;
+    let request_id = register_pending(&gate, tenant, user, session, "call-wake-ask").await;
+
+    let app = http_api::build_router(state.clone());
+    let body = format!(r#"{{"approvalId":"{request_id}","answer":"文本答案"}}"#);
+    let req = Request::post("/api/ask-answer")
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(user)),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    let status = resp.status();
+    let json = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "ask-answer 回执 HTTP 200，实际 {json}");
+    assert_eq!(
+        json["code"], 4101,
+        "无 answer_tx（非运行中 run）→ 幂等丢弃，实际 {json}"
+    );
+
+    // 停靠轮不被打扰：仍 Waiting + not_before=NULL（等 approve 决定通道唤醒）
+    let parked = runs
+        .get(&run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get 停靠轮失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("停靠轮应存在"));
+    assert_eq!(parked.state, adk_core::RunState::Waiting);
+    assert!(parked.not_before.is_none(), "4101 幂等丢弃不 wake 停靠轮");
+}

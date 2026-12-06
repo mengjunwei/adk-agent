@@ -627,7 +627,7 @@ impl AgentService {
         AgentBuildContext {
             app_name: tenant_id.to_string(),
             agent_name: "root".into(),
-            instruction: "你是助手".into(),
+            instruction: crate::prompts::BASE_INSTRUCTION.into(),
             model,
             tools: self.deps().tools.clone(),
             max_iterations: 8,

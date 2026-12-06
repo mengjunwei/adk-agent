@@ -71,10 +71,27 @@ pub struct NotifyTarget {
     pub session_id: Uuid,
 }
 
+/// 投递后实时分派钩子（B4-b §9.1 接口反转：三态分派落 server-core——board
+/// crate 不依赖 adk-runner/goal，hook 由装配层注入）。语义约束：**enqueue_pending
+/// 恒先于本调用**（pending 表是事实源，落板兜底恒在）；hook 实现自身失败不得
+/// 影响投递结果（分派是加速器）；逐目标回调（一次投递 N 目标 = N 次调用）。
+pub trait PostDispatchHook: Send + Sync {
+    fn after_post(
+        &self,
+        target_session: &str,
+        from_session: &str,
+        channel: &str,
+        preview: &str,
+        chain_depth: u8,
+    );
+}
+
 /// 板存储句柄（db 连接 + 全部 SQL）。
 #[derive(Clone)]
 pub struct BoardStore {
     db: db_core::Database,
+    /// 投递分派钩子（None = 纯落板——B4-a 兼容形态；server-core 装配注入）。
+    dispatch_hook: Option<std::sync::Arc<dyn PostDispatchHook>>,
 }
 
 impl std::fmt::Debug for BoardStore {
@@ -87,7 +104,16 @@ impl std::fmt::Debug for BoardStore {
 
 impl BoardStore {
     pub fn new(db: db_core::Database) -> Self {
-        Self { db }
+        Self {
+            db,
+            dispatch_hook: None,
+        }
+    }
+
+    /// 注入投递分派钩子（B4-b：server-core 装配三态分派器实现本 trait）。
+    pub fn with_dispatch_hook(mut self, hook: std::sync::Arc<dyn PostDispatchHook>) -> Self {
+        self.dispatch_hook = Some(hook);
+        self
     }
 
     fn conn(&self) -> &DatabaseConnection {
@@ -118,7 +144,7 @@ impl BoardStore {
                     .filter(db_entities::board::boards::Column::UserId.eq(identity.user_id))
                     .one(self.conn())
                     .await?
-                    .ok_or_else(|| BoardError::Storage("板存在性读回失败".into()))?;
+                    .ok_or_else(|| BoardError::Storage("board existence read-back failed".into()))?;
                 Ok(found.board_id)
             }
             Ok(TryInsertResult::Inserted(_)) => Ok(board_id),
@@ -136,7 +162,7 @@ impl BoardStore {
     ) -> BoardResult<(Uuid, bool)> {
         if !is_valid_channel_name(name) {
             return Err(BoardError::Invalid(format!(
-                "频道名非法（须 [a-z0-9_-]{{1,64}}）：{name}"
+                "Invalid channel name (must match [a-z0-9_-]{{1,64}}): {name}"
             )));
         }
         let board_id = self.ensure_user_board(identity).await?;
@@ -192,7 +218,7 @@ impl BoardStore {
             .exec(self.conn())
             .await?;
         if res.rows_affected == 0 {
-            return Err(BoardError::Invalid(format!("频道不存在：{name}")));
+            return Err(BoardError::Invalid(format!("Channel does not exist: {name}")));
         }
         Ok(())
     }
@@ -211,15 +237,15 @@ impl BoardStore {
     async fn insert_post(&self, input: PostIn, is_append: bool) -> BoardResult<PostMeta> {
         if input.payload.len() > MAX_PAYLOAD_BYTES {
             return Err(BoardError::Invalid(format!(
-                "帖子负载超限：{} > {MAX_PAYLOAD_BYTES} 字节",
+                "Post payload exceeds limit: {} > {MAX_PAYLOAD_BYTES} bytes",
                 input.payload.len()
             )));
         }
         if input.request_id.is_empty() || input.request_id.len() > 512 {
-            return Err(BoardError::Invalid("request_id 须 1..=512 字符".into()));
+            return Err(BoardError::Invalid("request_id must be 1..=512 characters".into()));
         }
         if input.payload.trim().is_empty() {
-            return Err(BoardError::Invalid("帖子内容不能为空".into()));
+            return Err(BoardError::Invalid("Post body must not be empty".into()));
         }
         let board_id = self.ensure_user_board(&input.identity).await?;
         let author = input.identity.agent_id();
@@ -235,14 +261,14 @@ impl BoardStore {
                 .await?
                 .is_some();
                 if !exists {
-                    return Err(BoardError::Invalid(format!("频道不存在：{name}")));
+                    return Err(BoardError::Invalid(format!("Channel does not exist: {name}")));
                 }
                 (name.clone(), None, false)
             }
             PostDestination::NewChannel { name, description } => {
                 if !is_valid_channel_name(name) {
                     return Err(BoardError::Invalid(format!(
-                        "频道名非法（须 [a-z0-9_-]{{1,64}}）：{name}"
+                        "Invalid channel name (must match [a-z0-9_-]{{1,64}}): {name}"
                     )));
                 }
                 self.create_channel(&input.identity, name, description.as_deref(), false)
@@ -256,11 +282,13 @@ impl BoardStore {
                     .one(self.conn())
                     .await?
                     .ok_or_else(|| {
-                        BoardError::Invalid(format!("目标线程不存在：{root_post_id}"))
+                        BoardError::Invalid(format!(
+                            "Target thread does not exist: {root_post_id}"
+                        ))
                     })?;
                 if root_post.id != root_post.root {
                     return Err(BoardError::Invalid(format!(
-                        "目标 {root_post_id} 不是首帖（root={}），回复须以首帖为锚",
+                        "Target {root_post_id} is not a thread root (root={}); replies must anchor to the first post",
                         root_post.root
                     )));
                 }
@@ -319,7 +347,7 @@ impl BoardStore {
                     .filter(db_entities::board::board_posts::Column::RequestJson.eq(&fingerprint.2))
                     .one(self.conn())
                     .await?
-                    .ok_or_else(|| BoardError::Storage("发帖后读回失败".into()))?;
+                    .ok_or_else(|| BoardError::Storage("post-insert read-back failed".into()))?;
                 (row, false)
             }
             Ok(TryInsertResult::Conflicted) => {
@@ -330,7 +358,7 @@ impl BoardStore {
                     .filter(db_entities::board::board_posts::Column::RequestJson.eq(&fingerprint.2))
                     .one(self.conn())
                     .await?
-                    .ok_or_else(|| BoardError::Storage("指纹命中读回失败".into()))?;
+                    .ok_or_else(|| BoardError::Storage("fingerprint-hit read-back failed".into()))?;
                 (row, true)
             }
             Err(e) => return Err(e.into()),
@@ -355,6 +383,53 @@ impl BoardStore {
             }
         }
 
+        // 投递（非 duplicated 非 append；计划 §4 通知行：订阅者 − opt_out − 作者
+        // + named 点名去重）——pending 表是事实源（恒先落），分派钩子随后逐目标
+        // 回调（B4-b 三态分派在 server-core 侧）。投递失败 warn 不回滚帖子：
+        // 板是协作协议事实源，通知 best-effort（cortex 同款）。
+        if !duplicated && !is_append {
+            let author_session = input.identity.session_id.to_string();
+            let targets = self
+                .notify_targets(
+                    board_id,
+                    &channel,
+                    root,
+                    &author_session,
+                    &input.named_targets,
+                )
+                .await;
+            if !targets.is_empty() {
+                let preview = crate::envelope::clip_preview(&input.payload);
+                let envelope = crate::envelope::render_channel_post_envelope(
+                    &channel,
+                    &author_session,
+                    &preview,
+                );
+                for target in &targets {
+                    match self
+                        .enqueue_pending(target, crate::PENDING_KIND_BOARD_POST, &envelope)
+                        .await
+                    {
+                        Ok(()) => {
+                            if let Some(hook) = &self.dispatch_hook {
+                                // depth=0：唤醒环链路计数只对自动消费链路累加（§9.2）
+                                hook.after_post(
+                                    target,
+                                    &author_session,
+                                    &channel,
+                                    &preview,
+                                    0,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, target, "投递 pending 失败（跳过该目标）")
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(PostMeta {
             seq: row.seq,
             id: row.id,
@@ -365,6 +440,99 @@ impl BoardStore {
             duplicated_request: duplicated,
             auto_subscribed,
         })
+    }
+
+    /// 通知目标解析（计划 §4 通知行）：频道订阅 + 线程订阅（root 帖）− opt_out
+    /// − 作者 + named 点名去重。**同用户校验保留**（点名目标经 sessions 表
+    /// 验证与作者同 owner——防跨用户点名注入，cortex resolve_notify_route 同款
+    /// 防线；校验不过静默跳过 + warn）。查询失败降级为空集（投递 best-effort）。
+    async fn notify_targets(
+        &self,
+        board_id: Uuid,
+        channel: &str,
+        root: Uuid,
+        author_session: &str,
+        named: &[Uuid],
+    ) -> Vec<String> {
+        use std::collections::HashSet;
+        // 频道订阅与线程订阅两次独立查询（kind/target 二元组合取）
+        let mut all_subs = db_entities::board::board_subscriptions::Entity::find()
+            .filter(db_entities::board::board_subscriptions::Column::BoardId.eq(board_id))
+            .filter(db_entities::board::board_subscriptions::Column::TargetKind.eq(0i16))
+            .filter(db_entities::board::board_subscriptions::Column::Target.eq(channel))
+            .all(self.conn())
+            .await
+            .unwrap_or_default();
+        let thread_subs = db_entities::board::board_subscriptions::Entity::find()
+            .filter(db_entities::board::board_subscriptions::Column::BoardId.eq(board_id))
+            .filter(db_entities::board::board_subscriptions::Column::TargetKind.eq(1i16))
+            .filter(db_entities::board::board_subscriptions::Column::Target.eq(root.to_string()))
+            .all(self.conn())
+            .await
+            .unwrap_or_default();
+        all_subs.extend(thread_subs);
+
+        let outs = db_entities::board::board_subscription_opt_outs::Entity::find()
+            .filter(db_entities::board::board_subscription_opt_outs::Column::BoardId.eq(board_id))
+            .all(self.conn())
+            .await
+            .unwrap_or_default();
+        let out_keys: HashSet<(i16, String, String)> = outs
+            .into_iter()
+            .map(|m| (m.target_kind, m.target, m.agent))
+            .collect();
+
+        let author = author_session.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut targets = Vec::new();
+        for m in all_subs {
+            let agent = m.agent;
+            if agent == author {
+                continue;
+            }
+            if out_keys.contains(&(m.target_kind, m.target, agent.clone())) {
+                continue;
+            }
+            if seen.insert(agent.clone()) {
+                targets.push(agent);
+            }
+        }
+        // named 点名去重 + 同用户校验（跨用户点名静默跳过——防线不中断主流程）
+        for n in named {
+            let named_session = n.to_string();
+            if named_session == author || !seen.insert(named_session.clone()) {
+                continue;
+            }
+            if !self.same_owner_as(board_id, n).await {
+                tracing::warn!(named = %named_session, "点名目标跨用户（同用户校验不过），静默跳过");
+                continue;
+            }
+            targets.push(named_session);
+        }
+        targets
+    }
+
+    /// 点名目标同用户校验：目标 session 的 owner 与该板 user 一致（sessions 表
+    /// JOIN 语义的 sea-orm 形态——boards.user_id 与 sessions.owner_user_id 比对）。
+    async fn same_owner_as(&self, board_id: Uuid, session: &Uuid) -> bool {
+        let target_session = *session;
+        let board_user = db_entities::board::boards::Entity::find_by_id(board_id)
+            .one(self.conn())
+            .await
+            .ok()
+            .flatten()
+            .map(|b| b.user_id);
+        let Some(board_user) = board_user else {
+            return false;
+        };
+        db_entities::sessions::Entity::find()
+            .filter(db_entities::sessions::Column::Id.eq(target_session))
+            .filter(db_entities::sessions::Column::OwnerUserId.eq(board_user))
+            .one(self.conn())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     // ---- pending 组（消费/投递） ----
@@ -814,10 +982,10 @@ impl BoardStore {
             .filter(db_entities::board::board_posts::Column::Id.eq(root))
             .one(self.conn())
             .await?
-            .ok_or_else(|| BoardError::Invalid(format!("线程不存在：{root}")))?;
+            .ok_or_else(|| BoardError::Invalid(format!("Thread does not exist: {root}")))?;
         if first.id != first.root {
             return Err(BoardError::Invalid(format!(
-                "{root} 不是首帖（root={}）",
+                "{root} is not a thread root (root={})",
                 first.root
             )));
         }
@@ -855,7 +1023,7 @@ impl BoardStore {
             .filter(db_entities::board::board_posts::Column::Id.eq(post_id))
             .one(self.conn())
             .await?
-            .ok_or_else(|| BoardError::Invalid(format!("帖子不存在：{post_id}")))?;
+            .ok_or_else(|| BoardError::Invalid(format!("Post does not exist: {post_id}")))?;
         let chars: Vec<char> = post.payload.chars().collect();
         let start = offset_chars.min(chars.len());
         let end = (start + max_chars as usize).min(chars.len());
@@ -876,15 +1044,9 @@ impl BoardStore {
             .unwrap_or(0);
         let unread = self.pending_count(session_id).await;
         if channels == 0 {
-            return Some(
-                "消息板已就绪（尚无频道）。可用 post 工具在频道发布消息供其他会话订阅，\
-                 或用 create_channel 建频道。"
-                    .to_string(),
-            );
+            return Some("The message board is ready (no channels yet). Use the post tool to publish messages in a channel for other sessions to subscribe to, or create one with create_channel.".to_string());
         }
-        Some(format!(
-            "消息板：{channels} 个频道，{unread} 条未读通知。可用 get_channels/list_threads 查看。"
-        ))
+        Some(format!("Message board: {channels} channels, {unread} unread notices. Use get_channels/list_threads to browse."))
     }
 
     /// 用户板 id（ensure 幂等；digest/检索组的收束点）。
@@ -894,7 +1056,7 @@ impl BoardStore {
             .one(self.conn())
             .await?
             .map(|b| b.board_id)
-            .ok_or_else(|| BoardError::Invalid("用户板尚未创建（首次 post 时自动建）".into()))
+            .ok_or_else(|| BoardError::Invalid("User board not created yet (auto-created on first post)".into()))
     }
 
     /// 目标的当前最大 seq（订阅增量读起点；空目标返回 0）。
@@ -931,12 +1093,14 @@ impl BoardStore {
                 .await?
                 .is_some();
                 if !exists {
-                    return Err(BoardError::Invalid(format!("订阅目标频道不存在：{target}")));
+                    return Err(BoardError::Invalid(format!(
+                        "Subscribe target channel does not exist: {target}"
+                    )));
                 }
             }
             1 => {
                 let id = Uuid::parse_str(target)
-                    .map_err(|_| BoardError::Invalid(format!("线程 root id 非法：{target}")))?;
+                    .map_err(|_| BoardError::Invalid(format!("Invalid thread root id: {target}")))?;
                 let post = db_entities::board::board_posts::Entity::find()
                     .filter(db_entities::board::board_posts::Column::BoardId.eq(board_id))
                     .filter(db_entities::board::board_posts::Column::Id.eq(id))
@@ -945,13 +1109,13 @@ impl BoardStore {
                 let is_root = post.is_some_and(|p| p.id == p.root);
                 if !is_root {
                     return Err(BoardError::Invalid(format!(
-                        "订阅目标线程不存在或非首帖：{target}"
+                        "Subscribe target thread does not exist or is not a thread root: {target}"
                     )));
                 }
             }
             other => {
                 return Err(BoardError::Invalid(format!(
-                    "target_kind 非法：{other}（0=channel 1=thread）"
+                    "Invalid target_kind: {other} (0=channel 1=thread)"
                 )));
             }
         }

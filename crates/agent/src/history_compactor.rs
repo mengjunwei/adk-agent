@@ -14,11 +14,20 @@ use adk_core::intra_compaction::{
 use adk_core::{CallbackContext, Content, FinishReason, HistoryProcessor, Llm, LlmRequest, Part};
 use futures::StreamExt;
 
-/// 默认摘要 prompt 模板（须含 {conversation_history}）。
+/// 默认摘要 prompt 模板（须含 {conversation_history}；逐字取自 cortex COMPACT_PROMPT）。
 const DEFAULT_PROMPT: &str = "\
-以下是此前对话的全部内容。请把它压缩为一份摘要，必须保留：任务目标与用户要求、\
-已完成的步骤及结果、未完成的步骤、关键决策与数据。用简洁中文输出，不要客套。\
-\n\n{conversation_history}";
+You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+
+Include:
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Pitfalls: anything tried that didn't work, so the next agent does not retry failed approaches
+- Any critical data, examples, or references needed to continue
+
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+
+{conversation_history}";
 
 pub struct SummarizingHistoryProcessor {
     summary_llm: Arc<dyn Llm>,
@@ -168,10 +177,14 @@ async fn compact_history(
         return Ok(history);
     }
 
-    // ⑥ 替换 = 摘要 system notice + 保留段；preamble 前置。
+    // ⑥ 替换 = 摘要引导行（cortex COMPACT_SUMMARY_PREFIX 逐字，user-role）+ 保留段；
+    // preamble 前置。摘要语言由摘要 LLM 按会话语言自主（模板不限定）。
     let mut out = Vec::with_capacity(preamble.len() + 1 + kept.len());
     out.extend_from_slice(preamble);
-    out.push(compaction_summary(&text));
+    out.push(Content::new("user").with_text(format!(
+        "{}\n{text}",
+        crate::prompts::COMPACT_SUMMARY_PREFIX
+    )));
     out.extend_from_slice(kept);
     Ok(out)
 }

@@ -19,9 +19,9 @@ impl From<BoardError> for AppError {
     fn from(e: BoardError) -> Self {
         match e {
             BoardError::Invalid(msg) => AppError::Invalid(msg),
-            BoardError::PermissionDenied { action, resource } => {
-                AppError::Invalid(format!("board 操作权限不足：{action} 于 {resource}"))
-            }
+            BoardError::PermissionDenied { action, resource } => AppError::Invalid(format!(
+                "board permission denied: {action} on {resource}"
+            )),
             BoardError::Storage(msg) => AppError::Database(msg),
         }
     }
@@ -38,11 +38,11 @@ pub type BoardResult<T> = Result<T, BoardError>;
 impl std::fmt::Display for BoardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BoardError::Invalid(m) => write!(f, "board 参数非法：{m}"),
+            BoardError::Invalid(m) => write!(f, "Invalid board argument: {m}"),
             BoardError::PermissionDenied { action, resource } => {
-                write!(f, "board 操作权限不足：{action} 于 {resource}")
+                write!(f, "board permission denied: {action} on {resource}")
             }
-            BoardError::Storage(m) => write!(f, "board 存储失败：{m}"),
+            BoardError::Storage(m) => write!(f, "board storage failure: {m}"),
         }
     }
 }

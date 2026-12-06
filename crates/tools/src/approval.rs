@@ -80,7 +80,7 @@ pub fn adk_decision(d: ToolConfirmationDecision) -> ApprovalDecision {
     match d {
         ToolConfirmationDecision::Approve => ApprovalDecision::Approve,
         ToolConfirmationDecision::Deny => ApprovalDecision::Deny {
-            reason: "拒绝".into(),
+            reason: "Denied".into(),
         },
     }
 }
@@ -131,7 +131,7 @@ pub fn identity_from_ctx(ctx: &dyn adk_core::ToolContext) -> adk_core::Result<(U
             adk_core::ErrorComponent::Tool,
             adk_core::ErrorCategory::InvalidInput,
             "tool.approval.identity",
-            "会话/用户身份串非法，审批登记不可执行".to_string(),
+            "Invalid session/user identity strings; approval registration rejected".to_string(),
         )),
     }
 }

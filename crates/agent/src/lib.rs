@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod identity;
 pub mod normalize;
 pub mod precompact;
+pub mod prompts;
 pub mod runtime;
 pub mod service;
 pub mod soft_finish;
