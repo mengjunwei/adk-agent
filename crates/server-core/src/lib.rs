@@ -856,9 +856,6 @@ pub struct SubagentAssembly {
     pub runs: Arc<dyn adk_core::DurableRunStore>,
     /// notice report 截断上限（wiring 透传）。
     pub notice_max_chars: usize,
-    /// notice 认领标注板（父会话 → 子代理 id；装配方构造后同时注入装饰器与
-    /// 标注钩子——两端共享同一板，认领即消费零残留）。
-    pub markers: subagent::SubagentMarkerBoard,
     /// 孤儿清理任务句柄（select shutdown 退——serve 排空后限时收割）。
     pub sweeper: tokio::task::JoinHandle<()>,
 }
@@ -874,7 +871,6 @@ impl SubagentAssembly {
             steerer: self.steerer.clone(),
             sink: self.sink.clone(),
             notice_max_chars: self.notice_max_chars,
-            markers: self.markers.clone(),
         }
     }
 
@@ -902,8 +898,6 @@ pub struct SubagentWiring {
     pub sink: Arc<dyn subagent::SubagentEventSink>,
     /// notice report 段截断上限。
     pub notice_max_chars: usize,
-    /// notice 认领标注板（与标注钩子共享同一板——装配方同源注入）。
-    pub markers: subagent::SubagentMarkerBoard,
 }
 
 /// [`assemble_subagent`] 输入（字段全为 pub 类型：serve 两分支与测试同构消费）。
@@ -960,15 +954,10 @@ pub async fn assemble_subagent(
         sink.clone(),
     ));
     // goal worker 活跃钩子组合（registry 注册 + notice 标注——Task 3 hook 转发；
-    // 标注板同源构造：sink 装饰器（assemble_goal 侧）与钩子共享同一板实例）
-    let markers: subagent::SubagentMarkerBoard =
-        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    // notice run 的子代理 id 经 run input source 内嵌串传递，无共享内存板）
     let activity_hook: Arc<dyn goal::RunActivityHook> = Arc::new(CompositeActivityHook {
         registry: input.registry.clone(),
-        inner: Arc::new(subagent::SubagentActivityHook::new(
-            input.sessions.clone(),
-            markers.clone(),
-        )),
+        inner: Arc::new(subagent::SubagentActivityHook::new(input.sessions.clone())),
     });
     // 孤儿清理 sweeper（周期任务：select shutdown 退；失败 log 退避不崩循环）
     let sweeper = spawn_orphan_sweeper(
@@ -992,7 +981,6 @@ pub async fn assemble_subagent(
         activity_hook,
         runs: input.runs.clone(),
         notice_max_chars: input.section.notice_max_chars,
-        markers,
         sweeper,
     }))
 }
@@ -1165,7 +1153,6 @@ pub async fn assemble_goal(
             sessions.clone(),
             w.notice_max_chars,
             worker_cfg.queue.clone(),
-            w.markers.clone(),
         )),
         None => lifecycle.clone(),
     };

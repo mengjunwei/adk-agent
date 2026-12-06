@@ -30,5 +30,5 @@ pub mod store;
 pub use host::{
     PlatformSubagentHost, SessionSteerer, SteerAttempt, SteerRegistry, SubagentEventSink,
 };
-pub use notice::{SubagentActivityHook, SubagentMarkerBoard, SubagentOutcomeSink};
+pub use notice::{SubagentActivityHook, SubagentOutcomeSink};
 pub use store::{LaunchRow, LaunchStore, launch_to_row, row_to_launch};

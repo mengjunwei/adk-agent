@@ -30,7 +30,7 @@ use goal::worker::{GoalWorker, GoalWorkerConfig, RunContext, RunEnd, RunOutcomeS
 use sea_orm::{ColumnTrait, ConnectionTrait as _, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
 use subagent::host::{PlatformSubagentHost, SessionSteerer, SteerAttempt, SubagentEventSink};
-use subagent::notice::{SubagentActivityHook, SubagentMarkerBoard, SubagentOutcomeSink};
+use subagent::notice::{SubagentActivityHook, SubagentOutcomeSink};
 use subagent::store::LaunchStore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -303,9 +303,6 @@ async fn seed_tenant_user(db: &db_core::Database) {
 /// 经工厂构造 GoalWorker（Runner 挂四工具 + EchoTool + ScriptedLlm；outcome
 /// 传 SubagentOutcomeSink 装饰器——Noop inner + 真 notice 投递链）。
 fn make_worker(rig: &Rig) -> GoalWorker {
-    // notice 认领标注板：sink 写入（deliver_notice）/ hook 取走（认领窗口）共享
-    let markers: SubagentMarkerBoard =
-        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
         let runs = rig.runs.clone();
         let sessions = rig.sessions.clone();
@@ -353,11 +350,8 @@ fn make_worker(rig: &Rig) -> GoalWorker {
         target: AGENT.into(),
         wait_until_secs: None,
         // 标注联动 hook（Task 3 产物上场）：notice run 认领窗口 agent_path 标注
-        //（markers 板与 sink 共享——装配方同源注入的生产同构形态）
-        activity_hook: Some(Arc::new(SubagentActivityHook::new(
-            rig.sessions.clone(),
-            markers.clone(),
-        ))),
+        //（子代理 id 经 run input source 内嵌串解析——无共享内存板）
+        activity_hook: Some(Arc::new(SubagentActivityHook::new(rig.sessions.clone()))),
         // 无人值守轮事件转发口（登记项 5）：本文件以 runs/会话事件事实源断言，
         // 不需要 SSE 旁路
         event_forwarder: None,
@@ -371,7 +365,6 @@ fn make_worker(rig: &Rig) -> GoalWorker {
         rig.sessions.clone(),
         4000,
         QUEUE,
-        markers,
     ));
     match GoalWorker::new(
         rig.runs.clone() as Arc<dyn DurableRunStore>,
@@ -512,10 +505,12 @@ async fn e2e_parent_launch_child_run_notice_back_full_loop() {
         );
     }
     // ⑤ notice 投递 Queued 臂：父会话 notice run 入队并被 claim 执行完
+    //（source 带 subagent-notice 前缀且内嵌子代理 id）
     let parent_str = parent.to_string();
+    let expected_source = format!("subagent-notice:{record_id}");
     wait_for("父会话 notice run 完结", || async {
         rig.runs_of_session(&parent_str).await.iter().any(|r| {
-            r.input.get("source").and_then(Value::as_str) == Some("subagent-notice")
+            r.input.get("source").and_then(Value::as_str) == Some(expected_source.as_str())
                 && r.state == RunState::Completed
         })
     })

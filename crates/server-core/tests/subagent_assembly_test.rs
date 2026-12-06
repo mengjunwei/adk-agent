@@ -550,10 +550,12 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
                 .list(RunFilter::default().session_id(parent_session.to_string()))
                 .await
                 .unwrap_or_default();
-            if let Some(notice) = found
-                .iter()
-                .find(|r| r.input.get("source").and_then(|s| s.as_str()) == Some("subagent-notice"))
-            {
+            if let Some(notice) = found.iter().find(|r| {
+                r.input
+                    .get("source")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s.starts_with("subagent-notice"))
+            }) {
                 return notice.clone();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

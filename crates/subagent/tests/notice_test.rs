@@ -1,17 +1,26 @@
 //! notice 投递链测试（subagent P3 Task 3）：Steered-Queued 二分 / notify_parent
-//! 门 / 非 subagent 轮穿透 / waiting 不 enqueue / cancelled 无 report 框。
+//! 门 / 非 subagent 轮穿透 / waiting 不 enqueue / cancelled 无 report 框 +
+//! 竞态回归锁（同父多子连续完成 source 各带 id；hook 内嵌 id 解析）。
 //! 断言形态纪律：panic! 宏 / unwrap_or_default，禁 unwrap/expect。
 use std::sync::Arc;
 
-use adk_core::{DurableRunStore, NewRun, SubagentLaunch, SubagentParent, SubagentRecord};
-use goal::RunOutcomeSink;
+use adk_agent::LlmAgentBuilder;
+use adk_core::{
+    Content, DurableRunStore, Event, EventActions, LlmResponse, NewRun, SubagentLaunch,
+    SubagentParent, SubagentRecord,
+};
+use adk_model::{ScriptedLlm, ScriptedResponse};
+use adk_runner::Runner;
+use adk_session::{CreateRequest, SessionService as _};
+use goal::{RunActivityHook as _, RunOutcomeSink};
+use sea_orm::{ActiveModelTrait, ColumnTrait as _, EntityTrait as _, QueryFilter as _, Set};
 use serde_json::json;
 use session_store::DbSessionService;
-use uuid::Uuid;
-
+use subagent::SubagentActivityHook;
 use subagent::host::{SessionSteerer, SteerAttempt, SubagentEventSink};
 use subagent::notice::SubagentOutcomeSink;
 use subagent::{LaunchStore, launch_to_row};
+use uuid::Uuid;
 
 const QUEUE: &str = "tasks";
 const NOTICE_MAX_CHARS: usize = 4000;
@@ -230,13 +239,10 @@ fn make_sink(rig: &Rig, sessions: &Arc<DbSessionService>) -> SubagentOutcomeSink
         sessions.clone(),
         NOTICE_MAX_CHARS,
         QUEUE,
-        // 认领标注板（Task 6）：本文件不驱动 worker 认领窗口，板条目无人取走
-        //——空板共享即可（sink 写入面已由 Queued 臂入队断言覆盖）
-        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     )
 }
 
-/// 父会话 notice run 计数（session_id=父 且 source=subagent-notice）。
+/// 父会话 notice run 计数（session_id=父 且 source 带 subagent-notice 前缀）。
 async fn notice_runs(rig: &Rig, parent_session: &str) -> usize {
     rig.runs
         .list(
@@ -248,9 +254,33 @@ async fn notice_runs(rig: &Rig, parent_session: &str) -> usize {
         .unwrap_or_default()
         .iter()
         .filter(|r| {
-            r.input.get("source").and_then(serde_json::Value::as_str) == Some("subagent-notice")
+            r.input
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.starts_with("subagent-notice"))
         })
         .count()
+}
+
+/// 父会话 notice run 的 source 串列表（入队顺序——多子连续完成的 id 归属断言面）。
+async fn notice_sources(rig: &Rig, parent_session: &str) -> Vec<String> {
+    rig.runs
+        .list(
+            adk_core::RunFilter::default()
+                .queue(QUEUE)
+                .session_id(parent_session),
+        )
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| {
+            r.input
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| s.starts_with("subagent-notice"))
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -533,5 +563,211 @@ async fn cancelled_run_notice_without_report() {
         notice_runs(&r, &parent).await,
         1,
         "cancelled 仍投递（无 report 框）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 竞态回归锁（评审 Important：SubagentMarkerBoard 单槽覆盖致标注错配）
+// ---------------------------------------------------------------------------
+
+/// 业务库 + DbSessionService 夹具（回归测试用；现有用例内联段同款构造）。
+async fn sessions_rig() -> (db_core::Database, Arc<DbSessionService>) {
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("test_sqlite 失败：{e:?}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+    let store = storage::ObjectStorage::new(&config::StorageSection::default())
+        .unwrap_or_else(|e| panic!("对象存储失败：{e}"));
+    let sessions = Arc::new(DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), store),
+    ));
+    (db, sessions)
+}
+
+/// 用例 7（竞态回归锁）：同父会话两个 notify_parent 子代理连续完成（入队序
+/// A,B）→ 两条 notice run 的 source 各自内嵌正确 id。旧共享内存板方案后入队者
+/// 覆盖板条目，先 claim 的 notice run 被标注成另一子的 id（错配）——source
+/// 内嵌方案 id 随 run input 原子落库，claim 顺序天然对齐。
+#[tokio::test]
+async fn two_children_same_parent_notice_sources_carry_own_id() {
+    let r = rig(false).await;
+    let parent = Uuid::now_v7().to_string();
+    let la = launch("sa-a", &parent, true);
+    let lb = launch("sa-b", &parent, true);
+    register_launch(&r, &la, Uuid::now_v7()).await;
+    register_launch(&r, &lb, Uuid::now_v7()).await;
+    park_completed_child_run(&r, &la.session_id(), "结论 A").await;
+    park_completed_child_run(&r, &lb.session_id(), "结论 B").await;
+
+    let (_db, sessions) = sessions_rig().await;
+    let sink = make_sink(&r, &sessions);
+    // 连续完成：A 先 B 后（竞态窗口的经典时序——写读倒错即在此暴露）
+    finish_child(
+        &sink,
+        &la.session_id(),
+        &goal::RunEnd::Completed(json!({ "text": "A" })),
+    )
+    .await;
+    finish_child(
+        &sink,
+        &lb.session_id(),
+        &goal::RunEnd::Completed(json!({ "text": "B" })),
+    )
+    .await;
+
+    let sources = notice_sources(&r, &parent).await;
+    assert_eq!(
+        sources,
+        vec![
+            "subagent-notice:sa-a".to_string(),
+            "subagent-notice:sa-b".to_string()
+        ],
+        "两条 notice run 的 source 应各内嵌自己的子代理 id（oldest first）"
+    );
+}
+
+/// hook 回归夹具：seed FK 父行 → DbSessionService → 真会话 + 轻量 Runner
+/// （hook 忽略 runner，仅满足 on_run_active 签名——host_test registry 桥同款）。
+async fn hook_rig() -> (Arc<DbSessionService>, db_core::Database, Uuid, Arc<Runner>) {
+    let (db, sessions) = sessions_rig().await;
+    let tenant = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set(format!("tenant-{tenant}")),
+        brand_ref: Set(None),
+        created_at: Set(now),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造租户失败：{e}"));
+    db_entities::users::ActiveModel {
+        id: Set(owner),
+        tenant_id: Set(tenant),
+        username: Set(Some(format!("user-{owner}"))),
+        deleted_username: Set(None),
+        password_hash: Set("test-hash".into()),
+        display_name: Set("hook 回归用户".into()),
+        is_admin: Set(false),
+        created_at: Set(now),
+        deleted_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造用户失败：{e}"));
+    let sess = sessions
+        .create(CreateRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: None,
+            state: Default::default(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("造会话失败：{} {}", e.code, e.message));
+    let session = Uuid::parse_str(sess.id()).unwrap_or_else(|e| panic!("会话 id 非法 UUID：{e}"));
+    let llm = Arc::new(ScriptedLlm::new("hook-llm", [ScriptedResponse::text("ok")]));
+    let agent = LlmAgentBuilder::new("hook-agent")
+        .description("hook 回归测试 agent")
+        .instruction("按脚本回答。")
+        .model(llm.clone() as Arc<dyn adk_core::Llm>)
+        .build()
+        .unwrap_or_else(|e| panic!("LlmAgent 构建失败：{} {}", e.code, e.message));
+    let runner = Runner::builder()
+        .app_name(tenant.to_string())
+        .agent(Arc::new(agent))
+        .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
+        .build()
+        .unwrap_or_else(|e| panic!("Runner 构建失败：{} {}", e.code, e.message));
+    (sessions, db, session, Arc::new(runner))
+}
+
+/// user 事件样本（append 标注消费面——annotation_test 同款口径）。
+fn user_event(text: &str) -> Event {
+    Event {
+        id: String::new(),
+        timestamp: chrono::Utc::now(),
+        invocation_id: "inv".into(),
+        branch: String::new(),
+        author: "user".into(),
+        llm_response: LlmResponse::new(Content::new("user").with_text(text)),
+        actions: EventActions::default(),
+        long_running_tool_ids: vec![],
+        llm_request: None,
+        provider_metadata: Default::default(),
+    }
+}
+
+/// 直查 session_events 末行 agent_path（标注消费的事实断言面）。
+async fn last_agent_path(db: &db_core::Database, session: Uuid) -> String {
+    let rows = db_entities::session_events::Entity::find()
+        .filter(db_entities::session_events::Column::SessionId.eq(session))
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查事件行失败：{e}"));
+    rows.last()
+        .map(|r| r.agent_path.clone())
+        .unwrap_or_default()
+}
+
+/// 用例 8（hook 解析回归锁）：source 内嵌 id → 标注 `subagent:{id}`；裸前缀
+/// （旧格式 run）保底标注 `subagent-notice`；非 notice source gate 不放行；
+/// inactive clear 恢复空。
+#[tokio::test]
+async fn activity_hook_parses_embedded_id_with_fallback() {
+    let (sessions, db, session, runner) = hook_rig().await;
+    let hook = SubagentActivityHook::new(sessions.clone());
+    let sid = session.to_string();
+
+    // 内嵌 id：标注 subagent:sa-a → 事件行 agent_path 落标注值
+    hook.on_run_active(&sid, Some("subagent-notice:sa-a"), runner.clone());
+    sessions
+        .append_event(&sid, user_event("内嵌 id 窗口事件"))
+        .await
+        .unwrap_or_else(|e| panic!("append 失败：{} {}", e.code, e.message));
+    assert_eq!(
+        last_agent_path(&db, session).await,
+        "subagent:sa-a",
+        "source 内嵌 id 应解析为 subagent:sa-a 标注"
+    );
+    hook.on_run_inactive(&sid);
+
+    // inactive clear：agent_path 恢复空串
+    sessions
+        .append_event(&sid, user_event("清除后事件"))
+        .await
+        .unwrap_or_else(|e| panic!("append 失败：{} {}", e.code, e.message));
+    assert_eq!(
+        last_agent_path(&db, session).await,
+        "",
+        "inactive 后 agent_path 应恢复空串"
+    );
+
+    // 裸前缀保底（解析失败）：来源可辨、id 降级
+    hook.on_run_active(&sid, Some("subagent-notice"), runner.clone());
+    sessions
+        .append_event(&sid, user_event("保底窗口事件"))
+        .await
+        .unwrap_or_else(|e| panic!("append 失败：{} {}", e.code, e.message));
+    assert_eq!(
+        last_agent_path(&db, session).await,
+        "subagent-notice",
+        "裸前缀 source 应保底标注 subagent-notice"
+    );
+    hook.on_run_inactive(&sid);
+
+    // 非 notice source：gate 不放行（零标注）
+    hook.on_run_active(&sid, Some("scheduler"), runner);
+    sessions
+        .append_event(&sid, user_event("非 notice 事件"))
+        .await
+        .unwrap_or_else(|e| panic!("append 失败：{} {}", e.code, e.message));
+    assert_eq!(
+        last_agent_path(&db, session).await,
+        "",
+        "非 notice source 不得触发标注"
     );
 }

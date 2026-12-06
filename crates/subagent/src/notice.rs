@@ -15,22 +15,23 @@
 //!   on_waiting），父轮由用户 decide 后自然恢复——回报轮无产出可读，入队只会
 //!   产生空转（计划裁定，注释留痕）。
 //!
-//! ============ 一次性标注窗口 ============
+//! ============ 标注窗口（source 内嵌 id）============
 //!
 //! notice run 被认领执行期间，其事件行的 agent_path 落 `"subagent:{id}"`（回放
 //! 按来源过滤）——由 [`SubagentActivityHook`] 实现：`on_run_active` 且
-//! `source=="subagent-notice"` 时 set、`on_run_inactive` 时 clear（session-store
-//! 标注通道，Task 3 第一段）。子代理 id 经 [`SubagentMarkerBoard`] 传递：
-//! deliver_notice 入队 notice run 前写入（父会话 → id），hook 认领窗口取走标注
-//! （认领即消费，条目零残留；内存态——crash replay 后板无条目，保底标注
-//! `"subagent-notice"` 来源可辨、id 缺失降级）。steering 臂注入的消息不标注
+//! `source` 以 `"subagent-notice"` 为前缀时 set、`on_run_inactive` 时 clear
+//! （session-store 标注通道，Task 3 第一段）。子代理 id 内嵌在 run input 的
+//! `source` 串（`"subagent-notice:{id}"`，deliver_notice 入队时写入）——id 随
+//! run input 原子落库，认领时 hook 从 source 解析，claim 顺序天然对齐：同一父
+//! 会话多子代理连续完成不再有共享内存板的单槽覆盖/写读倒错竞态（marker 板
+//! 方案已废弃）。解析失败（裸前缀/空 id，仅 crash replay 后旧格式 run 可能）
+//! 保底标注 `"subagent-notice"` 来源可辨、id 降级。steering 臂注入的消息不标注
 //! （notice_header 文本内嵌 `[sub-agent …]` 自描述兜底，回放过滤不覆盖 steer
 //! 行——deviations 登记）。
 //!
 //! 红线：**禁止写 board / pending_injections 通道**（D9 分域拍板）；notice 全文
 //! 来自框架 `adk_core::subagent::subagent_notice`（数据非指令的防注入框架，
 //! 零自写文案）。
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use adk_core::subagent::subagent_notice;
@@ -41,11 +42,14 @@ use session_store::DbSessionService;
 use crate::host::{SessionSteerer, SteerAttempt, SubagentEventSink};
 use crate::store::{LaunchRow, LaunchStore, row_to_launch};
 
-/// notice 认领标注板（父会话 → 子代理 id；Task 6 e2e 暴露的实现缺口补齐）：
-/// deliver_notice 写入、SubagentActivityHook 认领取走——hook 的 `on_run_active`
-/// 同步签名拿不到 run input，子代理 id 只能经此内存面传递（板由装配方构造后
-/// 同时注入 sink 与 hook，条目认领即消费零残留）。
-pub type SubagentMarkerBoard = Arc<std::sync::Mutex<HashMap<String, String>>>;
+/// notice run 的 source 前缀（gate 判别 + id 内嵌载体）。
+const NOTICE_SOURCE_PREFIX: &str = "subagent-notice";
+
+/// notice run 来源串：前缀内嵌子代理 id（`"subagent-notice:{id}"`）——id 随
+/// run input 原子落库，hook 认领时从 source 解析（多子连续完成零竞态）。
+fn notice_source(subagent_id: &str) -> String {
+    format!("{NOTICE_SOURCE_PREFIX}:{subagent_id}")
+}
 
 /// goal [`RunOutcomeSink`] 装饰器（subagent P3 Task 3）：五回调先委派 inner
 /// （goal 记账/连击语义零变化），`on_finished`/`on_approval_held` 后置 subagent
@@ -64,14 +68,10 @@ pub struct SubagentOutcomeSink {
     notice_max_chars: usize,
     /// notice run 入队队列（与 goal 轮共享——互审契约中性 "tasks"）。
     queue: String,
-    /// notice 认领标注板：Queued 臂入队前写入（父会话 → 子代理 id），hook 认领
-    /// 窗口取走（Task 6 e2e 暴露的实现缺口补齐——见 SubagentMarkerBoard 注释）。
-    markers: SubagentMarkerBoard,
 }
 
 impl SubagentOutcomeSink {
-    /// 装饰器构造（Task 5 装配消费；测试直构）。`markers` 由装配方构造后同时
-    /// 注入本 sink 与 [`SubagentActivityHook`]（两端共享同一板）。
+    /// 装饰器构造（Task 5 装配消费；测试直构）。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         inner: Arc<dyn RunOutcomeSink>,
@@ -82,7 +82,6 @@ impl SubagentOutcomeSink {
         sessions: Arc<DbSessionService>,
         notice_max_chars: usize,
         queue: impl Into<String>,
-        markers: SubagentMarkerBoard,
     ) -> Self {
         Self {
             inner,
@@ -93,7 +92,6 @@ impl SubagentOutcomeSink {
             sessions,
             notice_max_chars,
             queue: queue.into(),
-            markers,
         }
     }
 
@@ -146,7 +144,9 @@ impl SubagentOutcomeSink {
         }
         // Queued 臂：enqueue notice run 到父会话（共享队列 + 会话并发键串行；
         // 无 goal_id——worker 业务分派全跳过，纯对话轮；身份取 launch.parent——
-        // 回帖以父会话身份执行，审计记账归属正确）
+        // 回帖以父会话身份执行，审计记账归属正确）。source 内嵌子代理 id——
+        // id 随 run input 原子落库，hook 认领窗口从 source 解析（共享内存板的
+        // 单槽覆盖竞态已除：多子连续完成时各 run 标注各自 id，顺序天然对齐）
         let run = adk_core::NewRun::new(
             self.queue.clone(),
             launch_row.parent.app_name.clone(),
@@ -154,7 +154,7 @@ impl SubagentOutcomeSink {
             record.target.clone(),
             serde_json::json!({
                 "text": notice,
-                "source": "subagent-notice",
+                "source": notice_source(&record.id),
                 "subagent_id": record.id,
                 "parent_session": parent,
             }),
@@ -163,13 +163,6 @@ impl SubagentOutcomeSink {
         .with_concurrency_key(format!("session:{parent}"), adk_core::OnConflict::Enqueue);
         match self.runs.enqueue(run).await {
             Ok(_) => {
-                // 标注板预写（父会话 → 子代理 id）：hook 在 notice run 认领窗口
-                // 取走（认领即消费）。先于 enqueue 完成返回——replay 场景板条目
-                // 缺失走 hook 保底分支（Task 6 偏差登记）
-                self.markers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(parent.clone(), record.id.clone());
                 tracing::info!(
                     subagent = %record.id,
                     parent = %parent,
@@ -177,7 +170,7 @@ impl SubagentOutcomeSink {
                 );
             }
             Err(error) => {
-                tracing::warn!(error = %error, subagent = %record.id, "notice run 入队失败（落板兜底：子 run 终态已在事实源）");
+                tracing::warn!(error = %error, subagent = %record.id, "notice run 入队失败（子 run 终态已在事实源）");
             }
         }
     }
@@ -231,19 +224,18 @@ impl RunOutcomeSink for SubagentOutcomeSink {
 
 /// 标注联动 hook（subagent P3 Task 3：subagent 域给 goal worker 注入的
 /// `goal::RunActivityHook` 实现）——notice run 认领窗口的一次性标注：
-/// `on_run_active` 且 `source=="subagent-notice"` → set `"subagent:{id}"`（id 取
-/// 自标注板；notice run 落父会话，session_id 无子前缀可剥——Task 6 修正原
-/// "去前缀"推导，板缺失时保底标注 `"subagent-notice"` 来源可辨）；
-/// `on_run_inactive` → clear（session-store 标注通道，Task 3 第一段）。
+/// `on_run_active` 且 `source` 带 `"subagent-notice"` 前缀 → set `"subagent:{id}"`
+/// （id 从 source 内嵌段解析——notice run 落父会话，session_id 无子前缀可剥；
+/// 解析失败/空 id 保底标注 `"subagent-notice"` 来源可辨）；`on_run_inactive` →
+/// clear（session-store 标注通道，Task 3 第一段）。
 pub struct SubagentActivityHook {
     sessions: Arc<DbSessionService>,
-    markers: SubagentMarkerBoard,
 }
 
 impl SubagentActivityHook {
-    /// 构造（`markers` 与 [`SubagentOutcomeSink`] 共享同一板——装配方同源注入）。
-    pub fn new(sessions: Arc<DbSessionService>, markers: SubagentMarkerBoard) -> Self {
-        Self { sessions, markers }
+    /// 构造。
+    pub fn new(sessions: Arc<DbSessionService>) -> Self {
+        Self { sessions }
     }
 }
 
@@ -254,22 +246,20 @@ impl RunActivityHook for SubagentActivityHook {
         source: Option<&str>,
         _runner: Arc<adk_runner::Runner>,
     ) {
-        if source != Some("subagent-notice") {
+        let Some(source) = source.filter(|s| s.starts_with(NOTICE_SOURCE_PREFIX)) else {
             return;
-        }
+        };
         let Ok(session) = session_id.parse::<uuid::Uuid>() else {
             return;
         };
-        // 认领即消费：板条目（父会话 → 子代理 id）取走后无残留；notice run 投递
-        // 目标是父会话（无 "subagent-" 前缀可剥），id 只能来自板（crash replay
-        // 板为空 → 保底标注来源串，回放过滤仍可辨来源、id 缺失降级）
-        let marker = self
-            .markers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id)
+        // id 取自 source 内嵌段（claim 顺序天然对齐——无共享内存板）；裸前缀/
+        // 空 id（旧格式 run）→ 保底标注来源串，回放过滤仍可辨来源、id 降级
+        let marker = source
+            .strip_prefix(NOTICE_SOURCE_PREFIX)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .filter(|id| !id.is_empty())
             .map_or_else(
-                || "subagent-notice".to_string(),
+                || NOTICE_SOURCE_PREFIX.to_string(),
                 |id| format!("subagent:{id}"),
             );
         self.sessions.set_event_annotation(session, &marker);
