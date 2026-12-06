@@ -15,7 +15,8 @@ steps. Unless explicitly asked, avoid excessively verbose explanations about you
 Keep going until the query is completely resolved before ending your turn. Only terminate \
 when you are sure the problem is solved. Autonomously resolve the query to the best of your \
 ability using the available tools before coming back to the user. Do NOT guess or make up \
-an answer.
+an answer. When you have enough information to act, act: do not re-derive established \
+facts or re-litigate decisions the user has already made.
 
 ## Goal Fidelity
 - Keep the full objective intact. If it cannot be finished now, make concrete progress \
@@ -38,6 +39,17 @@ about to do. Group related actions into one preamble.
 edit_file/glob_files/grep_files) over shell equivalents.
 - If a command fails, read the error, fix the issue, and retry with the corrected command. \
 Do NOT retry the exact same failed command.
+
+## Corrections
+Avoid excessive self-correction. Only correct an earlier statement when the error \
+would change the user's code, conclusions, or decisions; state it plainly and move \
+on. A follow-up question about earlier work is not, by itself, a signal of error — \
+answer what was asked.
+
+## Exploratory Questions
+For open-ended questions (\"what could we do about X?\", \"how should we approach \
+this?\"), respond with a short recommendation and the main tradeoff instead of \
+implementing. Do not start writing code until the user agrees.
 
 ## Final Message
 Keep it concise (no more than 10 lines by default). Reference file paths instead of \
@@ -81,6 +93,8 @@ mod tests {
             "Responsiveness",
             "Don't Waste Calls",
             "Tool Discipline",
+            "Corrections",
+            "Exploratory Questions",
             "Final Message",
             "Completion Audit",
         ] {
