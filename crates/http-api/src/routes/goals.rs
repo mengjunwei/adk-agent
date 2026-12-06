@@ -1,5 +1,9 @@
-//! goal 端点（Task 9）：goals 表唯一事实源的只读回读与恢复操作。
+//! goal 端点（Task 9）：goals 表唯一事实源的创建、只读回读与恢复操作。
 //!
+//! - `POST /api/sessions/{session_id}/goal`（body：objective 必填 / tokenBudget
+//!   可选）→ `GoalLifecycle::start_goal` 建目标并启动首轮无人值守轮（真机流程
+//!   测试发现 #5：原版只有 GET/PATCH——start_goal 全套机制在但无生产入口，
+//!   goal 无法创建即无人值守域不可用，本端点补齐创建面）；
 //! - `GET /api/sessions/{session_id}/goal` → `GoalSnapshot`；无 goal 时以空信封
 //!   data 承载"未设置"语义（goals 表是唯一事实源，前端重进经 GET 回读——goal
 //!   事件不落 session_events，SSE `GoalUpdated` 只是实时推送）；
@@ -43,6 +47,58 @@ pub struct GoalPatch {
     pub status: Option<String>,
     pub token_budget: Option<i64>,
     pub expected_goal_id: Option<String>,
+}
+
+/// POST body：objective 必填（域层 4096 上限由 lifecycle/store 校验），tokenBudget 可选。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GoalCreate {
+    pub objective: String,
+    pub token_budget: Option<i64>,
+}
+
+impl Default for GoalCreate {
+    fn default() -> Self {
+        Self {
+            objective: String::new(),
+            token_budget: None,
+        }
+    }
+}
+
+/// POST：建目标并启动首轮无人值守轮（`GoalLifecycle::start_goal`）。
+pub async fn create_goal(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(session_id): Path<Uuid>,
+    axum::Json(body): axum::Json<GoalCreate>,
+) -> Response {
+    let Some(goal_rt) = state.goal.clone() else {
+        return goal_disabled_fallback();
+    };
+    if let Err(e) = crate::routes::sessions::ensure_access(&state, &p, session_id).await {
+        return error_response(e, &new_trace_id());
+    }
+    if body.objective.trim().is_empty() {
+        return error_response(
+            util::AppError::Invalid("objective 必填".into()),
+            &new_trace_id(),
+        );
+    }
+    match goal_rt
+        .lifecycle
+        .start_goal(
+            p.tenant_id,
+            &p.user_id.to_string(),
+            session_id,
+            &body.objective,
+            body.token_budget,
+        )
+        .await
+    {
+        Ok(snap) => ok_json(snap),
+        Err(e) => error_response(e, &new_trace_id()),
+    }
 }
 
 /// GET：当前会话的 goal 快照回读。

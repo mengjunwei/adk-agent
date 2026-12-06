@@ -113,7 +113,9 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         // goal 未装配时端点兜底 404，见 routes::goals 模块注释）
         .route(
             "/api/sessions/{id}/goal",
-            get(routes::goals::get_goal).patch(routes::goals::patch_goal),
+            post(routes::goals::create_goal)
+                .get(routes::goals::get_goal)
+                .patch(routes::goals::patch_goal),
         )
         // 子代理回读（subagent P3 Task 5：launches+adk_runs 事实源派生快照数组；
         // 域未装配时端点兜底 404，见 routes::subagents 模块注释）
