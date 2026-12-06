@@ -57,9 +57,15 @@
 
 mod admin;
 mod error;
+mod registry;
+mod runtime;
 mod store;
 
 pub use admin::{SkillAdminService, SkillInput, SkillPatch, SkillSummary};
 /// 构造签名透传面（`SkillAdminService::new` 的 cfg 参数类型）——re-export 使
 /// 消费方（Task 4 http-api / Task 5 server-core）与装配签名自洽。
 pub use config::SkillSection;
+/// 平台静态工具面快照注册表（装配期快照形态裁定见模块头注）。
+pub use registry::PlatformToolRegistry;
+/// tenant 索引装载 + 渐进披露工具集组装（Task 5 装配段入口）。
+pub use runtime::build_skill_toolset;

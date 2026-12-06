@@ -23,6 +23,7 @@ config.workspace = true           # SkillSection 构造签名透传面（server-
 db-core.workspace = true
 db-entities.workspace = true
 adk-skill.workspace = true        # 内核格式校验/解析唯一权威（validate_skill_name/parse_skill_markdown）
+adk-core.workspace = true         # ToolRegistry/Toolset/Tool trait 面（PlatformToolRegistry 实现 + SkillToolset 挂载）
 uuid.workspace = true
 sea-orm.workspace = true
 chrono.workspace = true           # created_at/updated_at 应用层 UTC 生成（board 先例）
@@ -31,9 +32,8 @@ tracing.workspace = true          # reconcile 对账逐条告警（只记 slug�
 serde.workspace = true            # SkillSummary 投影序列化（Task 4 切 wire DTO 前的中间形态）
 serde_json.workspace = true       # 冗余 JSON 列 tags/allowed_tools/refs 编解码
 
-# runtime（Task 3）追加：adk-core。骨架期注释留痕照 mcp-admin 先例。
-
 [dev-dependencies]
+async-trait.workspace = true      # 测试假 ctx（ReadonlyContext/ToolContext）trait impl 宏
 config.workspace = true           # 测试夹具 DatabaseSection 构造
 db-migration.workspace = true     # 测试夹具真迁移（skills 表就绪）
 tempfile.workspace = true         # 物化目录临时根
