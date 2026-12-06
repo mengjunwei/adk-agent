@@ -1,7 +1,7 @@
 // 聊天 UI 状态机：SseEvent 分发（applySseEvent 纯函数）+ Context 装配。
 // 渲染链第一段（rAF 合帧）在 hooks.ts，本文件只做确定性归约。
 import { createContext, useContext, useReducer, type Dispatch, type ReactNode } from 'react';
-import type { ErrorEnvelope, EventDto, SseEvent } from '@/api/types';
+import type { ErrorEnvelope, EventDto, GoalSnapshot, SseEvent } from '@/api/types';
 
 export interface MessageItem {
   kind: 'message';
@@ -41,6 +41,10 @@ export interface ChatState {
   // pending；runId 仅作展示关联（终审 F1 修复——此前只能以 runId 寻址，后端查无
   // pending 落 4101 假回执，桥超时 Deny）
   pendingApproval: { runId: string; callId: string; tool: string; preview: string } | null;
+  // goal 状态卡数据源（Task 10）：GET 回读装载（goal_loaded）+ SSE 实时刷新
+  //（goal_updated 整体替换快照）。goals 表是唯一事实源，goal 事件不落
+  // session_events——重进会话经 GET 回读重建，SSE 只承担增量推送
+  goal: GoalSnapshot | null;
 }
 
 export const initialChatState: ChatState = {
@@ -49,6 +53,7 @@ export const initialChatState: ChatState = {
   activeRunId: null,
   usage: null,
   pendingApproval: null,
+  goal: null,
 };
 
 let seq = 0;
@@ -144,6 +149,10 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         ...state,
         usage: { used: Number(event.used), window: Number(event.window) },
       };
+    case 'goal_updated':
+      // goal 状态卡实时刷新（无人值守轮状态机推送；快照整体替换——
+      // tokensUsed/tokenBudget 的 bigint 归一由 GoalCard 消费侧承担）
+      return { ...state, goal: event.goal };
     case 'context_compacted':
       return state; // 压缩提示由 UsageBar 显示，不产生消息项
     case 'artifact_created':
@@ -174,8 +183,7 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         // 挂起等待审批的收尾（reason=RUN_HELD_REASON，wire RUN_HELD_REASON 对齐）
         // 不清卡：审批卡存活到回填后的 resume run；真实中断（用户取消/上游中断）
         // 仍然清卡（后端已随非挂起收尾清空等待表，留卡只会 4101）
-        pendingApproval:
-          event.reason === RUN_HELD_REASON ? state.pendingApproval : null,
+        pendingApproval: event.reason === RUN_HELD_REASON ? state.pendingApproval : null,
       };
     default:
       return state;
@@ -234,6 +242,8 @@ export type ChatAction =
   | { type: 'reset'; items: UiItem[] }
   | { type: 'optimistic_user'; text: string }
   | { type: 'approval_done' }
+  // goal 快照回读装载（useGoalSnapshot：GET 一次；null = 会话未设置目标）
+  | { type: 'goal_loaded'; goal: GoalSnapshot | null }
   | { type: 'noop' };
 
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
@@ -254,6 +264,8 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       };
     case 'approval_done':
       return { ...state, pendingApproval: null };
+    case 'goal_loaded':
+      return { ...state, goal: action.goal };
     case 'noop':
       return state;
   }

@@ -23,6 +23,11 @@ export function hasCapability(report: CapabilityReport | null, name: string): bo
   return report?.capabilities.includes(name) ?? false;
 }
 
+// goal 无人值守能力位（协议 v2，与 wire::CAPABILITY_GOAL 同名对齐）：goal 状态卡
+// 挂载与 GET 回读的第一判定源（health 是能力探针——enabled 且装配成功才上报，
+// 降级装配不上报，前端据此收敛请求面）
+export const CAPABILITY_GOAL = 'goal';
+
 const capabilitiesContext = createContext<CapabilityReport | null>(null);
 
 export function CapabilitiesProvider(props: { client: ApiClient; children: ReactNode }) {

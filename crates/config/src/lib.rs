@@ -86,6 +86,82 @@ pub struct ClusterSection {
     pub seeds: Vec<String>,
 }
 
+/// goal 无人值守审批档（差异仅在平台记录；框架共用同一停靠原语）。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalApprovalMode {
+    /// 暂停档（默认）：无人值守轮遇审批即置 paused 等人工，用户在场恢复重试。
+    #[default]
+    Pause,
+    /// 等待档：goal 保持 active，停靠 `wait_expires_secs` 时限，超时自然恢复重跑。
+    Wait,
+}
+
+/// goal 单轮硬顶默认档（随 run input 的 runLimits 走；worker 侧只窄不宽）。
+/// 三字段全 None = 不设单轮硬顶（仅受 goal 累计 token_budget 约束）。
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(default, rename_all = "lowercase")]
+pub struct GoalRunBudget {
+    /// 单轮最大模型调用次数。
+    pub max_model_calls: Option<u64>,
+    /// 单轮最大 token 总量（输入+输出合计）。
+    pub max_total_tokens: Option<u64>,
+    /// 单轮最大墙钟时长（秒）。
+    pub max_wall_time_secs: Option<u64>,
+}
+
+/// `[goal]` 段：无人值守 goal 编排装配参数（唯一来源；worker 侧经
+/// `GoalWorkerConfig::from_section` 消费换算）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct GoalSection {
+    /// 总开关：false 时全链零装配（无 worker、health capabilities 不带 goal 能力位）。
+    pub enabled: bool,
+    /// DurableRunStore 队列名（worker claim 目标）。
+    pub queue: String,
+    /// worker 并发数（单进程；集群每节点同构 spawn）。
+    pub workers: u32,
+    /// 租约时长（秒）：认领后心跳续租窗口，过期即视为执行者失联、他人可接管。
+    pub lease_ttl_secs: u64,
+    /// 空队列轮询间隔（毫秒）。
+    pub poll_interval_ms: u64,
+    /// 心跳间隔（秒）：必须显著小于 `lease_ttl_secs`（建议 ttl/3）——否则租约会在
+    /// 两次心跳之间过期、被误判失联（from_section 做硬校验）。
+    pub heartbeat_interval_secs: u64,
+    /// 最大尝试次数（租约恢复计入；达上限判死防循环）。
+    pub max_attempts: u32,
+    /// 审批无人值守档（默认 Pause）。
+    pub approval_mode: GoalApprovalMode,
+    /// Wait 档停靠时限（秒）：超时 not_before 到期自然恢复重跑。
+    pub wait_expires_secs: u64,
+    /// 单轮硬顶默认档。
+    pub run_budget: GoalRunBudget,
+    /// 连续零进展轮数阈值：达阈值置 blocked 并停止续跑。
+    pub empty_run_blocked_threshold: u32,
+}
+
+impl Default for GoalSection {
+    fn default() -> Self {
+        Self {
+            enabled: false, // 未显式开启即禁用（写段不等于开启）
+            queue: "goals".into(),
+            workers: 1,
+            lease_ttl_secs: 30,
+            poll_interval_ms: 500,
+            heartbeat_interval_secs: 10, // = lease_ttl/3
+            max_attempts: 3,
+            approval_mode: GoalApprovalMode::Pause,
+            wait_expires_secs: 3600,
+            run_budget: GoalRunBudget::default(),
+            empty_run_blocked_threshold: 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct TelemetrySection {
@@ -147,6 +223,7 @@ pub struct AppConfig {
     pub storage: Option<StorageSection>,
     pub kv: Option<KvSection>,
     pub cluster: Option<ClusterSection>,
+    pub goal: Option<GoalSection>,
     pub telemetry: TelemetrySection,
     /// scheduler 域（二期 P2 触发层）：默认关闭——enabled=true 时装配驱动循环
     pub scheduler: SchedulerSection,

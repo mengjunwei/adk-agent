@@ -3,6 +3,7 @@
 //! feature 只裁服务实现不裁 schema，任意组合库结构一致，后续开启即用）。
 pub mod m20250101_000001_init;
 pub mod m20251206_000002_board;
+pub mod m20261206_000001_goals;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -14,6 +15,7 @@ impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
         vec![
             Box::new(m20250101_000001_init::Migration),
+            Box::new(m20261206_000001_goals::Migration),
             Box::new(m20251206_000002_board::Migration),
         ]
     }

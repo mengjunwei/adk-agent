@@ -4,6 +4,7 @@ export type { CapabilityReport } from './CapabilityReport';
 export type { Envelope } from './Envelope';
 export type { ErrorEnvelope } from './ErrorEnvelope';
 export type { EventDto } from './EventDto';
+export type { GoalSnapshot } from './GoalSnapshot';
 export type { ModelCapabilities } from './ModelCapabilities';
 export type { ModelDto } from './ModelDto';
 export type { Page } from './Page';

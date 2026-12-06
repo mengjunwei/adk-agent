@@ -218,10 +218,7 @@ impl AgentService {
                     .parts
                     .push(adk_core::Part::Text { text: digest });
             }
-            for (_, envelope) in board
-                .drain_pending(&sid, board::DRAIN_LIMIT_PER_RUN)
-                .await
-            {
+            for (_, envelope) in board.drain_pending(&sid, board::DRAIN_LIMIT_PER_RUN).await {
                 user_content
                     .parts
                     .push(adk_core::Part::Text { text: envelope });
@@ -644,6 +641,8 @@ impl AgentService {
             // 主动压缩 processor：serve 默认不启用（runner 0.8×窗口兜底）；
             // 显式接入点留给会话配置域（阈值需低于 runner 阈值，best-practices §3.7）
             summarizing_history_compactor: None,
+            // 无人值守 run store 透传（goal P1 Task 5）：attended 路径恒 None
+            durable_runs: self.deps().durable_runs.clone(),
         }
     }
 

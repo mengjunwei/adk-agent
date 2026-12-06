@@ -4,19 +4,16 @@
 use std::sync::Arc;
 
 use adk_core::{Tool, ToolContext};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::identity::{normalize_max_chars, normalize_page_limit, BoardIdentity};
+use crate::identity::{BoardIdentity, normalize_max_chars, normalize_page_limit};
 use crate::store::{BoardStore, PostDestination};
 
 const OUTPUT_BUDGET_BYTES: usize = 8 * 1024;
 
 /// 板工具集构造（per-session 身份；serve 侧经 RunConfig.runtime_toolsets 注入）。
-pub fn create_board_tools(
-    store: Arc<BoardStore>,
-    identity: BoardIdentity,
-) -> Vec<Arc<dyn Tool>> {
+pub fn create_board_tools(store: Arc<BoardStore>, identity: BoardIdentity) -> Vec<Arc<dyn Tool>> {
     let ops = [
         "create_channel",
         "upsert_channel",
@@ -34,7 +31,11 @@ pub fn create_board_tools(
         .map(|op| {
             let store = Arc::clone(&store);
             let identity = identity.clone();
-            let tool = BoardTool { store, identity, op: op.to_string() };
+            let tool = BoardTool {
+                store,
+                identity,
+                op: op.to_string(),
+            };
             Arc::new(tool) as Arc<dyn Tool>
         })
         .collect()
@@ -156,16 +157,12 @@ fn target_kind(s: &str) -> Option<i16> {
 /// BoardError → adk 工具错误（Tool 组件；权限归 InvalidInput 语义上抛）。
 fn adk_board_err(e: crate::error::BoardError) -> adk_core::AdkError {
     let (category, message) = match &e {
-        crate::error::BoardError::Invalid(m) => {
-            (adk_core::ErrorCategory::InvalidInput, m.clone())
-        }
+        crate::error::BoardError::Invalid(m) => (adk_core::ErrorCategory::InvalidInput, m.clone()),
         crate::error::BoardError::PermissionDenied { action, resource } => (
             adk_core::ErrorCategory::InvalidInput,
             format!("board 操作权限不足：{action} 于 {resource}"),
         ),
-        crate::error::BoardError::Storage(m) => {
-            (adk_core::ErrorCategory::Internal, m.clone())
-        }
+        crate::error::BoardError::Storage(m) => (adk_core::ErrorCategory::Internal, m.clone()),
     };
     adk_core::AdkError::new(
         adk_core::ErrorComponent::Tool,
@@ -196,11 +193,7 @@ impl Tool for BoardTool {
         )
     }
 
-    async fn execute(
-        &self,
-        ctx: Arc<dyn ToolContext>,
-        args: Value,
-    ) -> adk_core::Result<Value> {
+    async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
         let store = &self.store;
         let id = &self.identity;
         let out: Value = match self.op.as_str() {
@@ -227,8 +220,7 @@ impl Tool for BoardTool {
             "post" | "append" => {
                 let channel = arg_str(&args, "channel").unwrap_or_default();
                 let text = arg_str(&args, "text").unwrap_or_default();
-                let request_id =
-                    ctx.function_call_id().to_string();
+                let request_id = ctx.function_call_id().to_string();
                 let input = crate::store::PostIn {
                     identity: id.clone(),
                     destination: PostDestination::Channel(channel),
@@ -283,9 +275,7 @@ impl Tool for BoardTool {
             "search_posts" => {
                 let query = arg_str(&args, "query").unwrap_or_default();
                 let channel = arg_str(&args, "channel");
-                let cursor = args
-                    .get("cursor_seq")
-                    .and_then(|v| v.as_i64());
+                let cursor = args.get("cursor_seq").and_then(|v| v.as_i64());
                 let limit = normalize_page_limit(arg_u32(&args, "limit"));
                 let rows = store
                     .search_posts(id.user_id, &query, channel.as_deref(), cursor, limit)
@@ -349,8 +339,7 @@ impl Tool for BoardTool {
             other => unreachable!("未知板工具 op：{other}"),
         };
         // 输出预算守卫：超 8KB 截断 JSON 文本（按字符边界安全切，保 cursor 字段在尾部）
-        let text = serde_json::to_string(&out)
-            .unwrap_or_else(|_| "{}".into());
+        let text = serde_json::to_string(&out).unwrap_or_else(|_| "{}".into());
         if text.len() <= OUTPUT_BUDGET_BYTES {
             Ok(out)
         } else {

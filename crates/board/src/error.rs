@@ -19,9 +19,9 @@ impl From<BoardError> for AppError {
     fn from(e: BoardError) -> Self {
         match e {
             BoardError::Invalid(msg) => AppError::Invalid(msg),
-            BoardError::PermissionDenied { action, resource } => AppError::Invalid(format!(
-                "board 操作权限不足：{action} 于 {resource}"
-            )),
+            BoardError::PermissionDenied { action, resource } => {
+                AppError::Invalid(format!("board 操作权限不足：{action} 于 {resource}"))
+            }
             BoardError::Storage(msg) => AppError::Database(msg),
         }
     }

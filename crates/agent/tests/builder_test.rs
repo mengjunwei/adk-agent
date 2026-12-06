@@ -33,6 +33,7 @@ fn make_ctx(llm: Arc<dyn Llm>, summarizer: Arc<dyn BaseEventsSummarizer>) -> Age
         events_compaction: Some(agent::compaction::build_events(20, 5, summarizer)),
         context_compaction: Some(agent::compaction::build_context(60_000, 3)),
         summarizing_history_compactor: None,
+        durable_runs: None,
     }
 }
 

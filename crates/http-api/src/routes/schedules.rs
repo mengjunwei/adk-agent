@@ -21,7 +21,10 @@ fn adk_upstream(e: adk_core::AdkError) -> util::AppError {
 const SCHED_NOT_ENABLED: &str = "scheduler 未启用（config.scheduler.enabled）";
 
 fn not_enabled() -> Response {
-    error_response(util::AppError::Invalid(SCHED_NOT_ENABLED.into()), &new_trace_id())
+    error_response(
+        util::AppError::Invalid(SCHED_NOT_ENABLED.into()),
+        &new_trace_id(),
+    )
 }
 
 /// Schedule → JSON（spec 展开 + 派生字段，前端卡片直用）。
@@ -137,9 +140,7 @@ fn parse_body(body: &ScheduleBody) -> Result<adk_core::Schedule, String> {
                 .unwrap_or_else(Utc::now),
         ),
         other => {
-            return Err(format!(
-                "spec.kind 非法：{other:?}（支持 cron/every/at）"
-            ));
+            return Err(format!("spec.kind 非法：{other:?}（支持 cron/every/at）"));
         }
     };
     let missed = match body.missed_policy.as_ref() {
@@ -149,7 +150,10 @@ fn parse_body(body: &ScheduleBody) -> Result<adk_core::Schedule, String> {
         Some(v) if v.as_str() == Some("fire_once") => adk_core::MissedFirePolicy::FireOnce,
         _ => adk_core::MissedFirePolicy::Skip,
     };
-    let id = body.id.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+    let id = body
+        .id
+        .clone()
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
     let paused = body.paused.unwrap_or(false);
     let run = adk_core::run_store::NewRun::new(
         // 队列名由服务端统一（SchedulerSection.queue 对齐 "tasks"——管理面不暴露）
@@ -239,4 +243,3 @@ pub async fn delete(
         Err(e) => error_response(adk_upstream(e), &new_trace_id()),
     }
 }
-

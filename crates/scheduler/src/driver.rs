@@ -2,11 +2,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::schedule::{plan_fires, DEFAULT_MISFIRE_GRACE};
-use adk_core::{
-    DurableRunStore, MissedFirePolicy, ScheduleStore, ScheduleSpec,
-};
-use chrono::Utc;
+use adk_core::schedule::{DEFAULT_MISFIRE_GRACE, plan_fires};
+use adk_core::{DurableRunStore, MissedFirePolicy, ScheduleSpec, ScheduleStore};
 use tokio_util::sync::CancellationToken;
 use util::{AppError, AppResult};
 
@@ -23,7 +20,11 @@ pub struct SchedulerDriverConfig {
 
 impl SchedulerDriverConfig {
     pub fn new(queue: impl Into<String>, poll_interval: Duration, catch_up_limit: u32) -> Self {
-        Self { queue: queue.into(), poll_interval, catch_up_limit }
+        Self {
+            queue: queue.into(),
+            poll_interval,
+            catch_up_limit,
+        }
     }
 }
 
@@ -50,7 +51,11 @@ impl SchedulerDriver {
         runs: Arc<dyn DurableRunStore>,
         cfg: SchedulerDriverConfig,
     ) -> Self {
-        Self { schedules, runs, cfg }
+        Self {
+            schedules,
+            runs,
+            cfg,
+        }
     }
 
     /// 单轮驱动（可测单元）：due → 逐 schedule plan_fires → enqueue → advance。
@@ -67,24 +72,17 @@ impl SchedulerDriver {
 
         for s in &due {
             let due_at = s.next_fire_at.unwrap_or(now);
-            let plan = plan_fires(
-                &s.spec,
-                s.missed,
-                due_at,
-                now,
-                DEFAULT_MISFIRE_GRACE,
-            )
-            .map_err(|e| AppError::Upstream(format!("schedule 计划失败：{}", e.message)))?;
+            let plan = plan_fires(&s.spec, s.missed, due_at, now, DEFAULT_MISFIRE_GRACE)
+                .map_err(|e| AppError::Upstream(format!("schedule 计划失败：{}", e.message)))?;
 
             for fire in &plan.fire_times {
                 // run_for 产出 service 主体与幂等键（schedule:{id}:{RFC3339}）；
                 // 队列覆盖为配置队列（中性 "tasks"）
                 let mut run = s.run_for(*fire);
                 run.queue = self.cfg.queue.clone();
-                self.runs
-                    .enqueue(run)
-                    .await
-                    .map_err(|e| AppError::Upstream(format!("scheduler enqueue 失败：{}", e.message)))?;
+                self.runs.enqueue(run).await.map_err(|e| {
+                    AppError::Upstream(format!("scheduler enqueue 失败：{}", e.message))
+                })?;
                 report.enqueued += 1;
             }
 
@@ -93,7 +91,9 @@ impl SchedulerDriver {
                 .schedules
                 .advance(&s.id, s.revision, plan.next_fire_at)
                 .await
-                .map_err(|e| AppError::Upstream(format!("scheduler advance 失败：{}", e.message)))?;
+                .map_err(|e| {
+                    AppError::Upstream(format!("scheduler advance 失败：{}", e.message))
+                })?;
             if !advanced {
                 report.advance_lost += 1;
             }
@@ -134,4 +134,3 @@ impl SchedulerDriver {
         ScheduleSpec::Every(period)
     }
 }
-

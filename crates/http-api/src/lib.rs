@@ -109,6 +109,12 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         .route("/api/sessions/{id}/steer", post(routes::run::steer))
         .route("/api/sessions/{id}/cancel", post(routes::run::cancel))
         .route("/api/sessions/{id}/events", get(routes::sessions::events))
+        // goal 回读与恢复（Task 9：goals 表唯一事实源 GET 回读 + PATCH 恢复续跑；
+        // goal 未装配时端点兜底 404，见 routes::goals 模块注释）
+        .route(
+            "/api/sessions/{id}/goal",
+            get(routes::goals::get_goal).patch(routes::goals::patch_goal),
+        )
         // 审批回填（契约 A 唯一入口 AgentService::approve）与 ask 文本回填
         .route("/api/runs/{run_id}/approve", post(routes::run::approve))
         .route("/api/ask-answer", post(routes::run::ask_answer))

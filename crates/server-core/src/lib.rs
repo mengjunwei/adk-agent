@@ -113,7 +113,16 @@ async fn serve_solo(
         leases,
     )
     .await?;
-    let state = assemble_http_state(&cfg, Arc::clone(&db), cache, &ds);
+    // goal 无人值守装配段（Task 9；两分支同构调用 assemble_goal_for_serve 防漂移）
+    // ——在 http state 构造前产出 Inner.goal 挂点与 capabilities 能力位
+    let goal_assembly = assemble_goal_for_serve(&cfg, &db, &ds, shutdown.clone()).await?;
+    let state = assemble_http_state(
+        &cfg,
+        Arc::clone(&db),
+        cache,
+        &ds,
+        goal_assembly.as_ref().map(|a| a.runtime.clone()),
+    );
 
     let app = http_api::build_router(state.clone());
     // ⑨ 监听（127.0.0.1:0 = 随机端口，桌面内嵌模式）
@@ -171,6 +180,12 @@ async fn serve_solo(
         if let Err(e) = result {
             tracing::error!(error = %e, "服务循环异常退出");
         }
+        // goal worker 收割（Task 9 关停协作）：run_loop 已随 shutdown 自退
+        // （放弃执行中 run 不 finish——租约过期由他人接管，无需 drain），此处
+        // 限时 join 防悬挂
+        if let Some(assembly) = goal_assembly {
+            join_goal_workers(assembly.workers).await;
+        }
     });
     if let Ok(mut m) = tasks().lock() {
         m.insert(addr, task);
@@ -201,6 +216,16 @@ pub(crate) struct DomainServices {
     pub storage: storage::ObjectStorage,
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
+    // —— goal 无人值守装配消费面（Task 9；goal.enabled 时经 assemble_goal 取用）——
+    /// 缺省租户（tenants 首行；goal 生产 runner 工厂的解析租户与 Runner app_name 口径
+    /// ——lifecycle enqueue 的 NewRun.app_name = tenant UUID，两者必须同源）
+    pub default_tenant: uuid::Uuid,
+    /// 工具聚合（与 AgentDeps.tools 同一实例——无人值守轮与在线轮同工具面）
+    pub tools: Arc<dyn adk_core::Toolset>,
+    /// 模型三级解析器（goal 生产 runner 工厂的模型解析出口）
+    pub resolver: Arc<llm::ModelResolver>,
+    /// 动态窗口槽（goal 生产 runner 工厂 resolve 后写入，best-practices §3.6）
+    pub window_slot: agent::SharedWindowSlot,
     #[cfg(feature = "mcp")]
     pub mcp_svc: Option<Arc<mcp_admin::McpAdminService>>,
     #[cfg(feature = "attachments")]
@@ -317,8 +342,8 @@ pub(crate) async fn build_domain_services(
             db.as_ref().clone(),
             transcript::TranscriptStore::new(db.as_ref().clone(), storage.clone()),
         )),
-        resolver,
-        tools: tools_set,
+        resolver: resolver.clone(),
+        tools: tools_set.clone(),
         attachments: Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -329,13 +354,17 @@ pub(crate) async fn build_domain_services(
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
         leases,
         approval_timeout: std::time::Duration::from_secs(120),
-        window_slot: Some(window_slot),
+        // 动态窗口槽 clone 共享（goal 生产 runner 工厂经 DomainServices 同槽写入）
+        window_slot: Some(window_slot.clone()),
         // board 域（二期 P4）：cfg.board.enabled 总开关——开则板工具/run 前注入全启
         //（pending 通道随 BoardStore 存在），关则整体缺席（deviations 登记）
         board: cfg
             .board
             .enabled
             .then(|| Arc::new(board::BoardStore::new(db.as_ref().clone()))),
+        // 无人值守 run store（goal P1 Task 5）：装配挂点就位，Task 9 接线
+        // run_store_factory 传真值（solo 独立文件 adk-runs.db / cluster 共享库 URL）
+        durable_runs: None,
     }));
     // board pending 清理（二期 P4）：每小时清 7 天前已消费通知。幂等无害，
     // 多实例并发安全（各实例独立跑，DELETE 幂等），不进 Leader singleton 清单
@@ -384,6 +413,12 @@ pub(crate) async fn build_domain_services(
         storage,
         capabilities,
         static_dir: resolve_static_dir(),
+        // goal 装配消费面（Task 9）：与 attended 同源的工具面/解析器/窗口槽/
+        // 缺省租户——无人值守轮与在线轮的运行时口径一致
+        default_tenant,
+        tools: tools_set,
+        resolver,
+        window_slot,
         #[cfg(feature = "mcp")]
         mcp_svc,
         #[cfg(feature = "attachments")]
@@ -393,15 +428,18 @@ pub(crate) async fn build_domain_services(
 
 /// scheduler 触发层存储装配（cfg.scheduler.enabled 门控；独立 SQLite 文件
 /// cfg.scheduler.dsn 挂数据目录，migrate 自理）。
-async fn build_schedule_store(
-    cfg: &config::AppConfig,
-) -> Option<Arc<dyn adk_core::ScheduleStore>> {
+async fn build_schedule_store(cfg: &config::AppConfig) -> Option<Arc<dyn adk_core::ScheduleStore>> {
     if !cfg.scheduler.enabled {
         return None;
     }
     let store = adk_session::SqliteScheduleStore::new(&cfg.scheduler.dsn)
         .await
-        .unwrap_or_else(|e| panic!("schedule store 构造失败（{}）：{}", cfg.scheduler.dsn, e.message));
+        .unwrap_or_else(|e| {
+            panic!(
+                "schedule store 构造失败（{}）：{}",
+                cfg.scheduler.dsn, e.message
+            )
+        });
     store
         .migrate()
         .await
@@ -410,11 +448,15 @@ async fn build_schedule_store(
 }
 
 /// ⑧ http state 构造（原 serve ⑧ 段原样移入）：Inner 全字段 + 审计直填。
+/// `goal` 参数为 goal 无人值守运行时挂点（Task 9；None = 未启用/装配降级）——
+/// Inner.goal 直填 + capabilities 追加 `wire::CAPABILITY_GOAL`（协议 v2 能力位，
+/// enabled 且装配成功才上报；装配降级不上报，health 是能力探针）。
 pub(crate) fn assemble_http_state(
     cfg: &config::AppConfig,
     db: Arc<db_core::Database>,
     cache: Arc<dyn kv_core::Cache<String, String>>,
     ds: &DomainServices,
+    goal: Option<http_api::routes::goals::GoalRuntime>,
 ) -> http_api::AppState {
     // 审计装配直填（ledger ⑤）：server-core 直接依赖 audit crate 构造实现——
     // inventory 注册链是死路（trait 归属例外 + gc-sections 丢弃面），直填即直接链接；
@@ -447,7 +489,16 @@ pub(crate) fn assemble_http_state(
         oidc: None,
         // 测试支撑存储恒 None（生产装配；夹具形态见 http-api test_support，Task 13）
         test_storage: None,
-        capabilities: ds.capabilities.clone(),
+        // capabilities 先于 goal move 求值（goal 挂点在 → 能力位追加 wire::CAPABILITY_GOAL）
+        capabilities: {
+            let mut caps = ds.capabilities.clone();
+            if goal.is_some() {
+                caps.push(wire::CAPABILITY_GOAL.to_string());
+            }
+            caps
+        },
+        // goal 无人值守运行时（Task 9 装配直填；None = enabled=false 或降级）
+        goal,
         static_dir: ds.static_dir.clone(),
         embedded: cfg.server.listen.starts_with("127.0.0.1"),
         allowed_origins: resolve_allowed_origins(),
@@ -473,6 +524,341 @@ pub(crate) async fn cancel_active_sessions(
         n += 1;
     }
     n
+}
+
+// ---------------------------------------------------------------------------
+// goal 无人值守装配段（Task 9）：run store 工厂 + GoalLifecycle + worker spawn +
+// GoalEventSink bus 实现 + REST 回读挂点。serve_solo / serve_cluster 同构调用
+// [`assemble_goal_for_serve`]（防漂移），差异仅在 run store 后端选择。
+// ---------------------------------------------------------------------------
+
+/// bus 实现的 [`goal::GoalEventSink`]（装配段唯一 sink 实现）：`GoalUpdated` 单一
+/// 变体经既有 session 通道转发（publish_session_event），**不落 session_events**——
+/// goals 表是唯一事实源，前端重进经 GET 回读（goal 事件不进 session_events 的
+/// 计划裁决；SSE 只走 GoalUpdated 变体，协议 v2）。
+/// 同步 trait 契约 × bus 异步发布：spawn fire-and-forget（推送是旁路，失败仅 warn
+/// 不中断编排；跨帧顺序不保证，最终一致以 goals 表 GET 回读为准）。
+struct BusGoalSink {
+    bus: bus::EventBus,
+}
+
+impl goal::GoalEventSink for BusGoalSink {
+    fn on_goal_updated(&self, goal: &wire::dto::GoalSnapshot) -> AppResult<()> {
+        let Ok(session_id) = uuid::Uuid::parse_str(&goal.session_id) else {
+            return Err(util::AppError::Invalid(format!(
+                "goal.session_id 非法 UUID：{}",
+                goal.session_id
+            )));
+        };
+        let bus = self.bus.clone();
+        let event = wire::SseEvent::GoalUpdated { goal: goal.clone() };
+        tokio::spawn(async move {
+            if let Err(error) = bus.publish_session_event(session_id, event).await {
+                tracing::warn!(error = %error, "GoalUpdated 发布失败（旁路推送不中断编排）");
+            }
+        });
+        Ok(())
+    }
+}
+
+/// goal 装配产出句柄集（serve 填充 http Inner.goal 与后台收割；测试消费面）。
+pub struct GoalAssembly {
+    /// 生命周期编排门面（start_goal/resume_goal 入口 + RunOutcomeSink 分派落点）。
+    pub lifecycle: Arc<goal::GoalLifecycle>,
+    /// goals 表读写门面（REST 回读 + 测试断言）。
+    pub store: Arc<goal::GoalStore>,
+    /// http Inner.goal 运行时挂点（store+lifecycle 组合）。
+    pub runtime: http_api::routes::goals::GoalRuntime,
+    /// worker 任务句柄（`workers` 个；关停协作——run_loop 全路径 select shutdown
+    /// 随 token 取消退出自退，serve 排空后经 [`join_goal_workers`] 限时收割）。
+    pub workers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// [`assemble_goal`] 输入（字段全为 pub 类型：serve 两分支与测试同构消费）。
+pub struct GoalAssemblyInput<'a> {
+    pub cfg: &'a config::AppConfig,
+    pub db: Arc<db_core::Database>,
+    pub storage: storage::ObjectStorage,
+    pub bus: bus::EventBus,
+    /// DurableRunStore（solo 独立文件 / cluster 共享库——调用方经
+    /// [`connect_run_store_for_profile`] 或测试自备构造）
+    pub runs: Arc<dyn adk_core::DurableRunStore>,
+    /// Runner 工厂（每 worker 独建；生产面经 [`production_goal_runner_factory`]，
+    /// 测试注入 ScriptedLlm 替身）
+    pub runner_factory: Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>,
+}
+
+/// goal 装配（GoalSection.enabled 才启用；disabled 时全链零装配返回 None、
+/// capabilities 不带 goal）。
+///
+/// 装配链：from_section 换算（配置非法 fail-fast——人为错误显式失败）→
+/// GoalStore/DbSessionService → BusGoalSink → GoalLifecycle → workers 个
+/// GoalWorker spawn。**硬要求③（Task 8 备查防漂移）**：worker 与 lifecycle 从
+/// 同一 `GoalWorkerConfig` 实例 clone 分发——两侧 cfg 永不分叉。
+///
+/// # Errors
+///
+/// GoalSection 非法（from_section 硬校验）或 worker 构造失败透传。
+pub async fn assemble_goal(
+    input: GoalAssemblyInput<'_>,
+    shutdown: CancellationToken,
+) -> AppResult<Option<GoalAssembly>> {
+    let Some(section) = input.cfg.goal.as_ref().filter(|g| g.enabled) else {
+        tracing::info!("goal 未启用（GoalSection.enabled=false），全链零装配");
+        return Ok(None);
+    };
+    let worker_cfg = goal::GoalWorkerConfig::from_section(section)?;
+    let store = Arc::new(goal::GoalStore::new(input.db.as_ref().clone()));
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        input.db.as_ref().clone(),
+        transcript::TranscriptStore::new(input.db.as_ref().clone(), input.storage.clone()),
+    ));
+    let sink: Arc<dyn goal::GoalEventSink> = Arc::new(BusGoalSink { bus: input.bus });
+    let lifecycle = Arc::new(goal::GoalLifecycle::new(
+        store.clone(),
+        input.runs.clone(),
+        sessions.clone(),
+        sink,
+        worker_cfg.clone(),
+    ));
+    let outcome_sink: Arc<dyn goal::RunOutcomeSink> = lifecycle.clone();
+    let mut workers = Vec::with_capacity(usize::try_from(section.workers).unwrap_or(1));
+    for i in 0..section.workers {
+        // 多 worker 区分租约持有者（单 worker 保留 from_section 自动生成标识）
+        let cfg = if section.workers > 1 {
+            worker_cfg
+                .clone()
+                .with_worker_id(format!("{}-{i}", worker_cfg.worker_id))
+        } else {
+            worker_cfg.clone()
+        };
+        let worker = goal::GoalWorker::new(
+            input.runs.clone(),
+            sessions.clone() as Arc<dyn adk_session::SessionService>,
+            input.runner_factory.clone(),
+            outcome_sink.clone(),
+            cfg,
+        )?;
+        let token = shutdown.clone();
+        workers.push(tokio::spawn(async move {
+            if let Err(error) = worker.run_loop(token).await {
+                tracing::warn!(error = %error, "goal worker 循环异常退出");
+            }
+        }));
+    }
+    tracing::info!(
+        workers = workers.len(),
+        queue = %worker_cfg.queue,
+        "goal 无人值守装配完成"
+    );
+    Ok(Some(GoalAssembly {
+        lifecycle: lifecycle.clone(),
+        store: store.clone(),
+        runtime: http_api::routes::goals::GoalRuntime { store, lifecycle },
+        workers,
+    }))
+}
+
+/// 按 profile 选择 run store 后端（Task 5 双池裁决）：
+/// - solo：数据目录独立 SQLite 文件 `adk-runs.db`（sea_orm 池与 sqlx 池物理隔离，
+///   零共池串行化开销）；数据目录解析与 cluster_setup 同口径（ADK_DATA_DIR / ./data）。
+/// - cluster：共享库 URL（PG，MVCC 多写并发；`goal/postgres` feature 由 cluster
+///   链透传开启）。
+///
+/// infra 缺口 fail-fast（连接/迁移失败透传——run store 缺席则 goal 全链不可用，
+/// 静默降级会造成 enqueue 成功但永无人认领的死链）。
+async fn connect_run_store_for_profile(
+    cfg: &config::AppConfig,
+) -> AppResult<Arc<dyn adk_core::DurableRunStore>> {
+    match cfg.profile {
+        config::Profile::Solo => {
+            let dir = std::env::var("ADK_DATA_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("./data"));
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| util::AppError::Internal(format!("数据目录创建失败：{e}")))?;
+            let url = format!(
+                "sqlite://{}/adk-runs.db?mode=rwc",
+                dir.display().to_string().replace('\\', "/")
+            );
+            goal::run_store_factory::connect_run_store(
+                &url,
+                goal::run_store_factory::RunStoreKind::Sqlite,
+            )
+            .await
+        }
+        config::Profile::Cluster => {
+            let dsn = cfg
+                .database
+                .as_ref()
+                .map(|d| d.dsn.clone())
+                .ok_or_else(|| {
+                    util::AppError::Invalid(
+                        "cluster 配置缺 [database]，run store 无共享库 URL".into(),
+                    )
+                })?;
+            goal::run_store_factory::connect_run_store(
+                &dsn,
+                goal::run_store_factory::RunStoreKind::Postgres,
+            )
+            .await
+        }
+    }
+}
+
+/// 生产 goal Runner 工厂（每 worker 独建 Runner；模型装配期解析一次——goal worker
+/// 常驻同一模型，模型变更需重启生效，已知限制登记 deviations）。
+///
+/// 对齐点（与 agent::builder 的 attended 装配同构；因 build_agent 为 async 签名而
+/// 工厂闭包是同步 Fn，此处复刻装配形态而非调用）：
+/// - LlmAgent：agent_name "root" / instruction 与 AgentService 同款 / 同一工具面 /
+///   max_iterations 8 / tool_timeout 60s / FC-FR 归一化回调 / SoftFinishAgent 软收尾；
+/// - Runner：app_name = default_tenant（与 lifecycle enqueue 的 NewRun.app_name
+///   同源——多租户 B/S 形态下 per-tenant runner 工厂属二期，V1 桌面单租户语义）/
+///   PlatformHooks / intra+context 压缩档 / durable_run_store（Runner::interrupt
+///   直通 request_cancel 的前提）/ approval_store（无人值守轮审批 hold 通道）/
+///   **action_ledger（恢复轮回填悬空工具调用的数据源——ledger 缺失恢复轮不回填，
+///   生产 InMemory 起步，重启丢失回填能力降级为 outcome_unknown 摘要，登记 deviations）**。
+///
+/// # Errors
+///
+/// 模型解析或 provider 构造失败（`AppError::Invalid`——调用方据此降级 goal 链）。
+async fn production_goal_runner_factory(
+    ds: &DomainServices,
+    sessions: &Arc<session_store::DbSessionService>,
+    runs: &Arc<dyn adk_core::DurableRunStore>,
+    ledger: &Arc<adk_core::InMemoryActionLedger>,
+) -> AppResult<Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>> {
+    let resolved = ds
+        .resolver
+        .resolve(ds.default_tenant, None, uuid::Uuid::nil())
+        .await
+        .map_err(|error| {
+            util::AppError::Invalid(format!(
+                "goal 生产 runner 工厂模型解析失败（goal.enabled 需先配置租户默认模型）：{error}"
+            ))
+        })?;
+    let model = llm::ProviderFactory::build(&resolved)
+        .map_err(|_| util::AppError::Invalid("goal 模型 provider 构造失败".into()))?;
+    let window = resolved.context_window;
+    let model_id = resolved.model_id;
+    let tools = ds.tools.clone();
+    let window_slot = ds.window_slot.clone();
+    let app_name = ds.default_tenant.to_string();
+    let sessions = sessions.clone();
+    let runs = runs.clone();
+    let ledger: Arc<dyn adk_core::ActionLedger> = ledger.clone();
+    let approval_gate: Arc<dyn adk_core::ApprovalStore> = ds.approval_gate.clone();
+    Ok(Arc::new(move || {
+        // 动态窗口槽写入（best-practices §3.6，与 AgentService::assemble 同款）
+        agent::write_window_slot(
+            &window_slot,
+            agent::WindowSeed {
+                context_window: window,
+                model_id,
+            },
+        );
+        let agent = adk_agent::LlmAgentBuilder::new("root")
+            .model(model.clone() as Arc<dyn adk_core::Llm>)
+            .instruction("你是助手")
+            .toolset(tools.clone())
+            .max_iterations(8)
+            .tool_timeout(std::time::Duration::from_secs(60))
+            // 请求级 FC/FR 配对归一化（best-practices §2.4，与 attended 同款）
+            .before_model_callback(Box::new(|_ctx, mut request| {
+                Box::pin(async move {
+                    agent::normalize_function_pairs(&mut request.contents);
+                    Ok(adk_core::callbacks::BeforeModelResult::Continue(request))
+                })
+            }))
+            .build()
+            .map_err(|e| util::AppError::Internal(format!("LlmAgent 构造失败：{}", e.message)))?;
+        // 软收尾 wrapper（best-practices §2.2）：超限/空轮体面终答保上下文价值
+        let agent: Arc<dyn adk_core::Agent> =
+            agent::SoftFinishAgent::wrap(Arc::new(agent), model.clone() as Arc<dyn adk_core::Llm>)?;
+        let run_config = adk_core::RunConfig {
+            invocation_hooks: vec![Arc::new(agent::PlatformHooks::new())],
+            ..adk_core::RunConfig::default()
+        };
+        adk_runner::Runner::builder()
+            .app_name(app_name.clone())
+            .agent(agent)
+            .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
+            .run_config(run_config)
+            .intra_compaction_config(agent::compaction::build_intra(10, 3))
+            .context_compaction(agent::compaction::build_context(
+                usize::try_from(window.saturating_mul(9) / 10).unwrap_or(usize::MAX),
+                3,
+            ))
+            .durable_run_store(runs.clone())
+            .approval_store(approval_gate.clone())
+            .action_ledger(ledger.clone())
+            .build()
+            .map_err(|e| util::AppError::Internal(format!("Runner 构造失败：{}", e.message)))
+    }))
+}
+
+/// serve 装配入口（serve_solo / serve_cluster 同构调用，防漂移）：enabled 判定 →
+/// from_section（配置非法 fail-fast）→ run store 连接（infra 缺口 fail-fast）→
+/// 生产工厂（模型缺口降级：warn + 零装配——health 是能力探针，主服务不因能力域
+/// 模型缺口不可用；与静态目录缺失/mcp 配置解密失败的降级惯例一致）→
+/// [`assemble_goal`]。
+pub(crate) async fn assemble_goal_for_serve(
+    cfg: &config::AppConfig,
+    db: &Arc<db_core::Database>,
+    ds: &DomainServices,
+    shutdown: CancellationToken,
+) -> AppResult<Option<GoalAssembly>> {
+    let Some(section) = cfg.goal.as_ref().filter(|g| g.enabled) else {
+        return Ok(None);
+    };
+    // 配置非法 fail-fast（写错参数是人为错误，不带病运行）
+    goal::GoalWorkerConfig::from_section(section)?;
+    // run store：infra 缺口 fail-fast（缺口则 enqueue 死链，见上）
+    let runs = connect_run_store_for_profile(cfg).await?;
+    // 会话持久路径（worker ensure_session 与 lifecycle start_goal 共用同一实例）
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        db.as_ref().clone(),
+        transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
+    ));
+    // 两段式记账回填数据源：InMemoryActionLedger 起步（生产 ActionLedger 暂无持久
+    // 实现，登记 deviations；共享单实例——多 worker 的恢复轮回填互见）
+    let ledger = Arc::new(adk_core::InMemoryActionLedger::new());
+    let factory = match production_goal_runner_factory(ds, &sessions, &runs, &ledger).await {
+        Ok(factory) => factory,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "goal.enabled 但生产 runner 工厂构造失败，goal 链降级（零装配、capabilities 不带 goal）"
+            );
+            return Ok(None);
+        }
+    };
+    assemble_goal(
+        GoalAssemblyInput {
+            cfg,
+            db: Arc::clone(db),
+            storage: ds.storage.clone(),
+            bus: ds.bus.clone(),
+            runs,
+            runner_factory: factory,
+        },
+        shutdown,
+    )
+    .await
+}
+
+/// serve 排空后收割 goal worker 任务（关停协作收尾：run_loop 已随 shutdown 自退
+/// ——全路径 select；此处仅限时 join 防悬挂，超时弃置随进程终止）。
+pub(crate) async fn join_goal_workers(workers: Vec<tokio::task::JoinHandle<()>>) {
+    for handle in workers {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!("goal worker join 超时（进程退出兜底）");
+        }
+    }
 }
 
 /// 静态目录解析：环境变量 ADK_WEB_DIST 覆盖，默认 apps/web/dist（相对 cwd）；

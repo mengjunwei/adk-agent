@@ -9,6 +9,7 @@ const empty: ChatState = {
   activeRunId: null,
   usage: null,
   pendingApproval: null,
+  goal: null,
 };
 
 describe('applySseEvent', () => {

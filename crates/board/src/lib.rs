@@ -13,14 +13,16 @@ pub mod store;
 pub mod tools;
 
 pub use envelope::{
-    clip_preview, render_channel_post_envelope, render_thread_reply_envelope,
-    ENVELOPE_PREVIEW_MAX_BYTES,
+    ENVELOPE_PREVIEW_MAX_BYTES, clip_preview, render_channel_post_envelope,
+    render_thread_reply_envelope,
 };
 pub use error::{BoardError, BoardResult};
-pub use identity::{is_valid_channel_name, normalize_max_chars, normalize_page_limit, BoardIdentity};
+pub use identity::{
+    BoardIdentity, is_valid_channel_name, normalize_max_chars, normalize_page_limit,
+};
 pub use store::{
-    BoardStore, PostDestination, PostIn, PostMeta, SubscriptionState, DEFAULT_PAGE_LIMIT,
-    MAX_PAYLOAD_BYTES,
+    BoardStore, DEFAULT_PAGE_LIMIT, MAX_PAYLOAD_BYTES, PostDestination, PostIn, PostMeta,
+    SubscriptionState,
 };
 
 /// pending kind 单值：board_post（CHECK 留扩展位，D9 树内通信走 SubagentHost.send）

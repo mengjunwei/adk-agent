@@ -4,12 +4,20 @@ pub mod export;
 pub mod sse;
 
 /// wire 协议版本（N-1 滚动升级协商用，设计 §4.2）。
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 协议流程（best-practices §12.6）：加变体 = PROTOCOL_VERSION bump + capabilities
+/// 新能力名 + 前端"未知 type 一律忽略"消费约定兜底（SseEvent 未标 non_exhaustive，
+/// 加变体对前端穷举 match 是破坏性变更——workspace 内同步可控）。
+/// v2：SseEvent 新增 `goal_updated`（goal 无人值守状态推送）。
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// health capabilities 能力名常量：goal 无人值守（装配在 server-core Task 9 接线，
+/// `GoalSection.enabled` 时上报；disabled 时全链零装配、capabilities 不带 goal）。
+pub const CAPABILITY_GOAL: &str = "goal";
 
 pub use dto::{
-    ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, LoginRequest,
-    McpServerDto, McpServerUpsert, ModelCapabilities, ModelDto, ModelUpsert, Page, PairingCode,
-    ProbeResult, ProviderDto, ProviderUpsert, RunMessage, RunRequest, SessionDto, SessionPatch,
-    SessionSettings, SteerRequest, TokenPair, UploadAck,
+    ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, GoalSnapshot,
+    LoginRequest, McpServerDto, McpServerUpsert, ModelCapabilities, ModelDto, ModelUpsert, Page,
+    PairingCode, ProbeResult, ProviderDto, ProviderUpsert, RunMessage, RunRequest, SessionDto,
+    SessionPatch, SessionSettings, SteerRequest, TokenPair, UploadAck,
 };
 pub use sse::{RUN_HELD_REASON, SseEvent};

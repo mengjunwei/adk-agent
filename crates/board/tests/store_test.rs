@@ -2,7 +2,7 @@
 //! at-most-once 投递/窥视不消费/目标校验词边界/检索与分页/摘要/已消费清理。
 //! 夹具沿 approval_test.rs 惯例：临时文件 SQLite DSN（UUID 命名防并行互踩）+ 全表迁移。
 
-use board::{BoardIdentity, BoardStore, PostDestination, PostIn, PENDING_KIND_BOARD_POST};
+use board::{BoardIdentity, BoardStore, PENDING_KIND_BOARD_POST, PostDestination, PostIn};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
@@ -178,14 +178,12 @@ async fn auto_subscribe_and_opt_out_cancellation() {
     // 既有频道新根帖：订阅线程（kind=1）
     let root2_meta = must(
         store
-            .post(
-                post_in(
-                    &id,
-                    PostDestination::Channel("dev".into()),
-                    "根帖乙",
-                    "req-3b",
-                ),
-            )
+            .post(post_in(
+                &id,
+                PostDestination::Channel("dev".into()),
+                "根帖乙",
+                "req-3b",
+            ))
             .await,
         "发根帖乙",
     );
@@ -199,9 +197,7 @@ async fn auto_subscribe_and_opt_out_cancellation() {
 
     // 退订线程：写 opt_out + 删订阅
     must(
-        store
-            .unsubscribe(&id, board_id, 1, root2.to_string())
-            .await,
+        store.unsubscribe(&id, board_id, 1, root2.to_string()).await,
         "退订线程",
     );
     let subs = subscriptions_of(&db, board_id, &agent).await;
@@ -210,14 +206,14 @@ async fn auto_subscribe_and_opt_out_cancellation() {
     // 回复同线程：自动订阅被 opt_out 抵消，不再回订
     let reply_meta = must(
         store
-            .post(
-                post_in(
-                    &id,
-                    PostDestination::Thread { root_post_id: root2 },
-                    "回复",
-                    "req-3c",
-                ),
-            )
+            .post(post_in(
+                &id,
+                PostDestination::Thread {
+                    root_post_id: root2,
+                },
+                "回复",
+                "req-3c",
+            ))
             .await,
         "回复线程",
     );
@@ -251,14 +247,12 @@ async fn thread_reply_root_validation() {
     let root = root_meta.root;
     let reply_meta = must(
         store
-            .post(
-                post_in(
-                    &id,
-                    PostDestination::Thread { root_post_id: root },
-                    "合法回复",
-                    "req-4b",
-                ),
-            )
+            .post(post_in(
+                &id,
+                PostDestination::Thread { root_post_id: root },
+                "合法回复",
+                "req-4b",
+            ))
             .await,
         "首帖锚回复",
     );
@@ -267,14 +261,14 @@ async fn thread_reply_root_validation() {
     // 以回复帖为锚（非首帖）→ Invalid
     must_invalid(
         store
-            .post(
-                post_in(
-                    &id,
-                    PostDestination::Thread { root_post_id: reply_meta.id },
-                    "非法回复",
-                    "req-4c",
-                ),
-            )
+            .post(post_in(
+                &id,
+                PostDestination::Thread {
+                    root_post_id: reply_meta.id,
+                },
+                "非法回复",
+                "req-4c",
+            ))
             .await,
         "非首帖锚回复",
     );
@@ -282,14 +276,14 @@ async fn thread_reply_root_validation() {
     // 不存在的 root 也报 Invalid
     must_invalid(
         store
-            .post(
-                post_in(
-                    &id,
-                    PostDestination::Thread { root_post_id: Uuid::now_v7() },
-                    "幽灵回复",
-                    "req-4d",
-                ),
-            )
+            .post(post_in(
+                &id,
+                PostDestination::Thread {
+                    root_post_id: Uuid::now_v7(),
+                },
+                "幽灵回复",
+                "req-4d",
+            ))
             .await,
         "不存在线程锚回复",
     );
@@ -308,7 +302,11 @@ async fn drain_pending_at_most_once() {
             "enqueue",
         );
     }
-    assert_eq!(store.pending_count(&session).await, 3, "入队后应 3 条未消费");
+    assert_eq!(
+        store.pending_count(&session).await,
+        3,
+        "入队后应 3 条未消费"
+    );
 
     let drained = store.drain_pending(&session, 8).await;
     assert_eq!(drained.len(), 3, "drain(8) 应一次取走全部 3 条");
@@ -390,14 +388,14 @@ async fn subscribe_target_validation() {
     );
     let reply_meta = must(
         store
-            .post(
-                post_in(
-                    &id,
-                    PostDestination::Thread { root_post_id: root_meta.root },
-                    "回复",
-                    "req-7b",
-                ),
-            )
+            .post(post_in(
+                &id,
+                PostDestination::Thread {
+                    root_post_id: root_meta.root,
+                },
+                "回复",
+                "req-7b",
+            ))
             .await,
         "回复",
     );
@@ -435,13 +433,23 @@ async fn search_read_thread_read_post() {
     let _ = ch;
     let root_meta = must(
         store
-            .post(post_in(&id, PostDestination::Channel("dev".into()), "Hello World", "req-8a"))
+            .post(post_in(
+                &id,
+                PostDestination::Channel("dev".into()),
+                "Hello World",
+                "req-8a",
+            ))
             .await,
         "发帖甲",
     );
     must(
         store
-            .post(post_in(&id, PostDestination::Channel("dev".into()), "Rust code", "req-8b"))
+            .post(post_in(
+                &id,
+                PostDestination::Channel("dev".into()),
+                "Rust code",
+                "req-8b",
+            ))
             .await,
         "发帖乙",
     );
@@ -466,7 +474,12 @@ async fn search_read_thread_read_post() {
     );
     must(
         store
-            .post(post_in(&id, PostDestination::Channel("misc".into()), "hello misc", "req-8c"))
+            .post(post_in(
+                &id,
+                PostDestination::Channel("misc".into()),
+                "hello misc",
+                "req-8c",
+            ))
             .await,
         "发帖丙",
     );
@@ -510,14 +523,12 @@ async fn search_read_thread_read_post() {
     // read_thread：root 升序全量
     let reply_meta = must(
         store
-            .post(
-                post_in(
-                    &id,
-                    PostDestination::Thread { root_post_id: root },
-                    "线程回复",
-                    "req-8d",
-                ),
-            )
+            .post(post_in(
+                &id,
+                PostDestination::Thread { root_post_id: root },
+                "线程回复",
+                "req-8d",
+            ))
             .await,
         "回复线程",
     );
@@ -536,7 +547,12 @@ async fn search_read_thread_read_post() {
     let long = "abcdefghijklmnopqrst";
     let long_meta = must(
         store
-            .post(post_in(&id, PostDestination::Channel("dev".into()), long, "req-8e"))
+            .post(post_in(
+                &id,
+                PostDestination::Channel("dev".into()),
+                long,
+                "req-8e",
+            ))
             .await,
         "发长帖",
     );
@@ -605,7 +621,10 @@ async fn board_digest() {
     // 无板用户 → None（失败姿态，不注入）
     let stranger = identity();
     assert!(
-        store.board_digest(stranger.user_id, &session).await.is_none(),
+        store
+            .board_digest(stranger.user_id, &session)
+            .await
+            .is_none(),
         "无板用户 digest 应为 None"
     );
 }
@@ -630,11 +649,7 @@ async fn purge_consumed_only() {
     let cutoff = chrono::Utc::now() + chrono::Duration::seconds(1);
     let purged = store.purge_consumed_pending_before(cutoff).await;
     assert_eq!(purged, 1, "只应删除 1 条已消费");
-    assert_eq!(
-        store.pending_count(&session).await,
-        1,
-        "未消费条目必须保留"
-    );
+    assert_eq!(store.pending_count(&session).await, 1, "未消费条目必须保留");
 
     // 再 purge：无新增已消费，删 0
     let purged2 = store.purge_consumed_pending_before(cutoff).await;

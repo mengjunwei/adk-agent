@@ -11,11 +11,11 @@ use sea_orm::{
 use uuid::Uuid;
 
 use db_entities::{
-    board::board_subscriptions, board::board_subscription_opt_outs, board::pending_injections,
+    board::board_subscription_opt_outs, board::board_subscriptions, board::pending_injections,
 };
 
 use crate::error::{BoardError, BoardResult};
-use crate::identity::{is_valid_channel_name, BoardIdentity};
+use crate::identity::{BoardIdentity, is_valid_channel_name};
 
 /// 分页默认/上限（cortex mod.rs:44-47）
 pub const DEFAULT_PAGE_LIMIT: u32 = 20;
@@ -30,7 +30,10 @@ pub enum PostDestination {
     /// 已存在频道（不存在报 Invalid）
     Channel(String),
     /// 新频道（顺带创建，无描述无通知）
-    NewChannel { name: String, description: Option<String> },
+    NewChannel {
+        name: String,
+        description: Option<String>,
+    },
     /// 回复既有线程（root 帖 id，必须存在且为首帖）
     Thread { root_post_id: Uuid },
 }
@@ -137,13 +140,11 @@ impl BoardStore {
             )));
         }
         let board_id = self.ensure_user_board(identity).await?;
-        let already = db_entities::board::board_channels::Entity::find_by_id((
-            board_id,
-            name.to_string(),
-        ))
-        .one(self.conn())
-        .await?
-        .is_some();
+        let already =
+            db_entities::board::board_channels::Entity::find_by_id((board_id, name.to_string()))
+                .one(self.conn())
+                .await?
+                .is_some();
         let model = db_entities::board::board_channels::ActiveModel {
             board_id: Set(board_id),
             name: Set(name.to_string()),
@@ -167,9 +168,9 @@ impl BoardStore {
             && let Err(e) = self
                 .subscribe(identity, board_id, 0, name.to_string())
                 .await
-            {
-                tracing::warn!(error = %e, "作者订阅频道失败（不阻断）");
-            }
+        {
+            tracing::warn!(error = %e, "作者订阅频道失败（不阻断）");
+        }
         Ok((board_id, !already))
     }
 
@@ -370,11 +371,7 @@ impl BoardStore {
 
     /// at-most-once 取走未消费通知（按后端分派：PG SKIP LOCKED 单语句；SQLite/MySQL
     /// 事务内两步）。失败 warn + 空 Vec 不 Err。
-    pub async fn drain_pending(
-        &self,
-        session_id: &str,
-        limit: u32,
-    ) -> Vec<(i16, String)> {
+    pub async fn drain_pending(&self, session_id: &str, limit: u32) -> Vec<(i16, String)> {
         let backend = self.backend();
         let limit_i64 = i64::from(limit.max(1));
         match backend {
@@ -388,8 +385,7 @@ impl BoardStore {
                     sql,
                     [session_id.into(), limit_i64.into()],
                 );
-                match self.conn().query_all_raw(stmt).await
-                {
+                match self.conn().query_all_raw(stmt).await {
                     Ok(rows) => {
                         let mut out: Vec<(i64, i16, String)> = rows
                             .iter()
@@ -468,7 +464,8 @@ impl BoardStore {
             .count(self.conn())
             .await
             .unwrap_or(0)
-    }    /// 投递一条 pending 通知（enqueue；纯 INSERT）。
+    }
+    /// 投递一条 pending 通知（enqueue；纯 INSERT）。
     pub async fn enqueue_pending(
         &self,
         session_id: &str,
@@ -546,7 +543,10 @@ impl BoardStore {
             .await?;
         // last_message_id = 该目标的当前最大 seq（订阅后增量读起点，codex 一手形态）
         let last_message_id = self.max_seq_of(board_id, target_kind, &target).await;
-        Ok(SubscriptionState { subscribed: true, last_message_id })
+        Ok(SubscriptionState {
+            subscribed: true,
+            last_message_id,
+        })
     }
 
     /// 自动订阅（post 新根帖/新频道路径）：opt_out 在场静默跳过（退订抵消），
@@ -648,7 +648,10 @@ impl BoardStore {
             .exec(self.conn())
             .await?;
         let _ = del;
-        Ok(SubscriptionState { subscribed: false, last_message_id })
+        Ok(SubscriptionState {
+            subscribed: false,
+            last_message_id,
+        })
     }
 
     // ---- 检索组（V1 必要集；聚合查询用原生语句 JsonValue 行） ----
@@ -664,32 +667,40 @@ impl BoardStore {
         let limit = i64::from(limit.max(1));
         // 原生聚合：频道 + 最新帖时间（回退频道创建时间）
         let sql = match self.backend() {
-            sea_orm::DatabaseBackend::MySql => {
-                "SELECT c.name, c.description, \
+            sea_orm::DatabaseBackend::MySql => "SELECT c.name, c.description, \
                         COALESCE(MAX(p.created_at), c.created_at) AS last_activity \
                  FROM board_channels c \
                  LEFT JOIN board_posts p ON p.board_id = c.board_id AND p.channel = c.name \
                  WHERE c.board_id = ? \
                  GROUP BY c.name, c.description, c.created_at \
-                 ORDER BY last_activity DESC, c.name DESC LIMIT ?".to_string()
-            }
-            _ => {
-                "SELECT c.name, c.description, \
+                 ORDER BY last_activity DESC, c.name DESC LIMIT ?"
+                .to_string(),
+            _ => "SELECT c.name, c.description, \
                         COALESCE(MAX(p.created_at), c.created_at) AS last_activity \
                  FROM board_channels c \
                  LEFT JOIN board_posts p ON p.board_id = c.board_id AND p.channel = c.name \
                  WHERE c.board_id = $1 \
                  GROUP BY c.name, c.description, c.created_at \
-                 ORDER BY last_activity DESC, c.name DESC LIMIT $2".to_string()
-            }
+                 ORDER BY last_activity DESC, c.name DESC LIMIT $2"
+                .to_string(),
         };
         let stmt = match self.backend() {
-            sea_orm::DatabaseBackend::MySql => {
-                Statement::from_sql_and_values(self.backend(), &sql, [board_id.into(), limit.into()])
-            }
-            _ => Statement::from_sql_and_values(self.backend(), &sql, [board_id.into(), limit.into()]),
+            sea_orm::DatabaseBackend::MySql => Statement::from_sql_and_values(
+                self.backend(),
+                &sql,
+                [board_id.into(), limit.into()],
+            ),
+            _ => Statement::from_sql_and_values(
+                self.backend(),
+                &sql,
+                [board_id.into(), limit.into()],
+            ),
         };
-        let rows = self.conn().query_all_raw(stmt).await.map_err(BoardError::from)?;
+        let rows = self
+            .conn()
+            .query_all_raw(stmt)
+            .await
+            .map_err(BoardError::from)?;
         let mut out: Vec<ChannelSummary> = rows
             .iter()
             .filter_map(|r| {
@@ -703,9 +714,7 @@ impl BoardStore {
             })
             .collect();
         if let Some((cb, cn)) = cursor_before {
-            out.retain(|c| {
-                c.last_activity < cb || (c.last_activity == cb && c.name < cn)
-            });
+            out.retain(|c| c.last_activity < cb || (c.last_activity == cb && c.name < cn));
         }
         Ok(out.into_iter().take(limit as usize).collect())
     }
@@ -722,11 +731,7 @@ impl BoardStore {
     }
 
     /// 线程列表（按 root 聚合：首帖 preview + 回复数 + 活动排序）。
-    pub async fn list_threads(
-        &self,
-        user_id: Uuid,
-        limit: u32,
-    ) -> BoardResult<Vec<ThreadSummary>> {
+    pub async fn list_threads(&self, user_id: Uuid, limit: u32) -> BoardResult<Vec<ThreadSummary>> {
         let board_id = self.board_id_of(user_id).await?;
         let posts = db_entities::board::board_posts::Entity::find()
             .filter(db_entities::board::board_posts::Column::BoardId.eq(board_id))
@@ -737,16 +742,14 @@ impl BoardStore {
         use std::collections::BTreeMap;
         let mut threads: BTreeMap<Uuid, ThreadSummary> = BTreeMap::new();
         for p in &posts {
-            let e = threads
-                .entry(p.root)
-                .or_insert_with(|| ThreadSummary {
-                    root: p.root,
-                    channel: p.channel.clone(),
-                    preview: p.payload.chars().take(200).collect(),
-                    author: p.author.clone(),
-                    reply_count: 0,
-                    last_activity: p.created_at,
-                });
+            let e = threads.entry(p.root).or_insert_with(|| ThreadSummary {
+                root: p.root,
+                channel: p.channel.clone(),
+                preview: p.payload.chars().take(200).collect(),
+                author: p.author.clone(),
+                reply_count: 0,
+                last_activity: p.created_at,
+            });
             if p.id != p.root {
                 e.reply_count += 1;
             }
@@ -769,10 +772,7 @@ impl BoardStore {
         limit: u32,
     ) -> BoardResult<Vec<board_posts_row::PostRow>> {
         let board_id = self.board_id_of(user_id).await?;
-        let like = format!(
-            "%{}%",
-            crate::identity::escape_like(&query.to_lowercase())
-        );
+        let like = format!("%{}%", crate::identity::escape_like(&query.to_lowercase()));
         let mut q = db_entities::board::board_posts::Entity::find()
             .filter(db_entities::board::board_posts::Column::BoardId.eq(board_id))
             .filter(db_entities::board::board_posts::Column::BodySearch.like(&like));
@@ -802,7 +802,11 @@ impl BoardStore {
     }
 
     /// 读线程（root 校验 + seq 升序全量；分页由调用方切片）。
-    pub async fn read_thread(&self, user_id: Uuid, root: Uuid) -> BoardResult<Vec<board_posts_row::PostRow>> {
+    pub async fn read_thread(
+        &self,
+        user_id: Uuid,
+        root: Uuid,
+    ) -> BoardResult<Vec<board_posts_row::PostRow>> {
         let board_id = self.board_id_of(user_id).await?;
         // PK 是 seq（自增），按 id 列查（UNIQUE(board_id,id)）
         let first = db_entities::board::board_posts::Entity::find()
@@ -872,10 +876,15 @@ impl BoardStore {
             .unwrap_or(0);
         let unread = self.pending_count(session_id).await;
         if channels == 0 {
-            return Some("消息板已就绪（尚无频道）。可用 post 工具在频道发布消息供其他会话订阅，\
-                 或用 create_channel 建频道。".to_string());
+            return Some(
+                "消息板已就绪（尚无频道）。可用 post 工具在频道发布消息供其他会话订阅，\
+                 或用 create_channel 建频道。"
+                    .to_string(),
+            );
         }
-        Some(format!("消息板：{channels} 个频道，{unread} 条未读通知。可用 get_channels/list_threads 查看。"))
+        Some(format!(
+            "消息板：{channels} 个频道，{unread} 条未读通知。可用 get_channels/list_threads 查看。"
+        ))
     }
 
     /// 用户板 id（ensure 幂等；digest/检索组的收束点）。
@@ -914,11 +923,13 @@ impl BoardStore {
     ) -> BoardResult<()> {
         match target_kind {
             0 => {
-                let exists =
-                    db_entities::board::board_channels::Entity::find_by_id((board_id, target.to_string()))
-                        .one(self.conn())
-                        .await?
-                        .is_some();
+                let exists = db_entities::board::board_channels::Entity::find_by_id((
+                    board_id,
+                    target.to_string(),
+                ))
+                .one(self.conn())
+                .await?
+                .is_some();
                 if !exists {
                     return Err(BoardError::Invalid(format!("订阅目标频道不存在：{target}")));
                 }

@@ -1,0 +1,844 @@
+//! goal worker claim 循环（Task 6，spike 原型产品化）。
+//!
+//! 全链：claim（单赢家，store 侧 epoch fencing）→ 恢复判定三态 → run_with_config
+//! （携带 `durable_run_id` 与 narrowed 预算）→ 独立心跳任务（续租 + 感知取消 +
+//! 租约失守即停笔）→ pump 事件流 → 停靠（审批 hold）或 finish（终态）。
+//! 业务分派经 [`RunOutcomeSink`] 注入（Task 7 实现消费；worker 本体只管 run 生命周期）。
+//!
+//! 审批无人值守档（Task 8）：两档共用框架同一停靠原语（set_checkpoint
+//! (AwaitingApproval) + wait），差异仅在 wait 参数与 checkpoint `expires_at`——
+//! pause 默认档（[`GoalWorkerConfig::wait_until_secs`] = None）无时限等人工
+//! wake；wait 可配档（Some(secs)）控时，超时 `not_before` 到期自然恢复。
+//! 恢复链前提：decide 成功后须 `wake(run_id)`——前置任务节点（http-api 路由层
+//! decide 补 wake）合入前，测试以 decide+wake 等价路径先行（spike
+//! `approve_and_wake` 模式）。
+//!
+//! spike → 产品化差异点落地：
+//! ① 错误出口 `AppError`/`AppResult`；stale_epoch 以 `RUN_STALE_EPOCH_CODE` 显式
+//!    分类后本轮放弃（不写 finish——fencing 语义）；
+//! ② 参数经 `config::GoalSection` 换算与硬校验（[`GoalWorkerConfig::from_section`]）；
+//! ③ `CancellationToken` 全路径 select（poll / 心跳 / pump / 停靠 wait）；关停放弃
+//!    执行中 run 不 finish——租约 30s 内过期由他人接管，这正是租约语义的设计意图
+//!    （无需 drain）；
+//! ④ 可观测：claim 成功 / 三态判定 / 停靠 / finish / stale 停笔关键路径 tracing；
+//! ⑤ Runner 多实例：不可克隆，每 worker 经工厂独建、共享 store/sessions
+//!    （spike 风险 #4 实测无碍）。
+//!
+//! 恢复判定三态规则（spike 报告 §3 定稿照抄）：
+//!
+//! | 判定 | 条件 | 恢复动作 |
+//! |---|---|---|
+//! | approval_resume | checkpoint 是 `AwaitingApproval` | 空 user turn 重跑，attempt 不增 |
+//! | lease_recovered | `attempt > 1` | 空 user turn 重跑 + 回填悬空工具调用 |
+//! | 首轮 | 其余 | 以 run input 文本开跑，先记 `Session` 续跑点 |
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use adk_core::{
+    AdkError, ClaimedRun, Content, DurableRunStore, Part, RunCheckpointRef, RunConfig, RunLimits,
+    RunOutcome, SessionId, ToolConfirmationRequest, UserId,
+};
+use adk_runner::Runner;
+use adk_session::SessionService;
+use chrono::{DateTime, Utc};
+use config::GoalSection;
+use futures::StreamExt;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use util::{AppError, AppResult};
+
+/// adk 错误 → `AppError` 出口映射（run store / runner 上游错误统一 Upstream 段；
+/// worker 与 lifecycle 编排共用）。
+pub(crate) fn upstream(op: &'static str, error: AdkError) -> AppError {
+    AppError::Upstream(format!("{op} 失败：{} {}", error.code, error.message))
+}
+
+/// 心跳错误是否为租约失守（fencing：本 worker 已失去该 run 的持有权）。
+/// `run_store.stale_epoch` 为显式分类；其余 store 错误同视为持有状态不可信，
+/// 一律停笔不写结果（原型测试 2 结论防泄漏）。
+fn is_lease_lost(error: &AdkError) -> bool {
+    error.code == adk_core::run_store::RUN_STALE_EPOCH_CODE
+}
+
+/// 审批停靠到期时间换算（档位→wait 参数，Task 8 两档共用单一换算点）：
+/// `None` = pause 默认档（checkpoint `expires_at=None` + `wait(epoch, None)`——
+/// not_before 恒 NULL，claim 的 waiting 候选永不命中，仅 decide 后 wake 置
+/// not_before=now 唤醒）；`Some(at)` = wait 可配档（checkpoint 携带到期时间 +
+/// `wait(epoch, Some(at))`——not_before 到期自然重新成为 claim 候选）。
+/// [`crate::lifecycle::GoalLifecycle::approval_until`] 与 worker 停靠分支同源消费。
+pub(crate) fn approval_expiry(wait_until_secs: Option<u64>) -> Option<DateTime<Utc>> {
+    // 毫秒换算钳制：i64::MAX 秒会让 chrono::Duration::seconds 溢出 panic——
+    // 上限钳到 100 年（u64 秒远超任何真实审批时限）
+    let secs = wait_until_secs?.min(100 * 365 * 24 * 3600);
+    Some(Utc::now() + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)))
+}
+
+/// sink 回调失败不中断 run 生命周期（记账/推送侧问题记 warn，由装配层感知）。
+async fn notify(callback: &'static str, fut: impl std::future::Future<Output = AppResult<()>>) {
+    if let Err(error) = fut.await {
+        tracing::warn!(
+            callback,
+            error = %error,
+            "RunOutcomeSink 回调失败（不影响 run 生命周期）"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 配置换算（差异点②：config::GoalSection 是装配参数唯一来源）
+// ---------------------------------------------------------------------------
+
+/// 单 worker 的运行参数（[`GoalWorkerConfig::from_section`] 换算产物；测试可用
+/// 字面量直构——from_section 的硬校验不适用于直构路径）。
+#[derive(Debug, Clone)]
+pub struct GoalWorkerConfig {
+    /// DurableRunStore 队列名（claim 目标）。
+    pub queue: String,
+    /// worker 标识（租约 owner 字段；默认自动生成，可用 [`Self::with_worker_id`] 覆写）。
+    pub worker_id: String,
+    /// 租约时长：认领后心跳续租窗口，过期即视为失联、他人可接管。
+    pub lease_ttl: Duration,
+    /// 空队列轮询间隔。
+    pub poll_interval: Duration,
+    /// 心跳周期：必须小于 `lease_ttl`（建议 ttl/3），否则租约会在两次心跳之间
+    /// 过期被误判失联。
+    pub heartbeat_interval: Duration,
+    /// run 最大尝试次数（租约恢复计入；达上限 store 侧判死）——enqueue 侧
+    /// `NewRun::with_max_attempts` 数据源（Task 7 编排消费）。
+    pub max_attempts: u32,
+    /// 连续零进展轮阈值（达阈值置 blocked 停链）——Task 7 `on_progress` 判定
+    /// 数据源。
+    pub empty_run_blocked_threshold: u32,
+    /// 单轮硬顶默认档（三字段全 None = 不设单轮硬顶）——Task 7
+    /// `round_budget` 与 goal 剩余预算取窄后随 runLimits 走。
+    pub run_budget: config::GoalRunBudget,
+    /// enqueue 的 `NewRun.target`（agent 名；Runner 单 agent 不按 target 路由，
+    /// 仅 `adk_runs.target` 记录字段——装配层可用 [`Self::with_target`] 覆写，
+    /// from_section 默认 [`DEFAULT_TARGET`]）。
+    pub target: String,
+    /// 审批停靠时限（秒）：`None` = pause 默认档（`wait(epoch, None)` 无时限，
+    /// 仅 decide 后 wake 唤醒——等人工）；`Some(secs)` = wait 可配档
+    /// （`wait(epoch, Some(now+secs))` 控时，超时 not_before 到期自然恢复）。
+    /// 档位经 [`GoalWorkerConfig::from_section`] 按 `approval_mode` 换算
+    /// （Task 8：两档共用框架同一停靠原语，差异仅在平台记录——goals 表）。
+    pub wait_until_secs: Option<u64>,
+}
+
+impl GoalWorkerConfig {
+    /// 从 `[goal]` 配置段换算（硬校验：`heartbeat_interval < lease_ttl`、
+    /// `workers ≥ 1`、`poll ≥ 50ms`、`max_attempts ≥ 1`）。
+    ///
+    /// # Errors
+    ///
+    /// 任一约束不满足返回 [`AppError::Invalid`]（装配期即失败，不带病运行）。
+    pub fn from_section(section: &GoalSection) -> AppResult<Self> {
+        if section.workers < 1 {
+            return Err(AppError::Invalid(format!(
+                "goal.workers 必须 ≥ 1，实际 {}",
+                section.workers
+            )));
+        }
+        let poll_interval = Duration::from_millis(section.poll_interval_ms);
+        if poll_interval < Duration::from_millis(50) {
+            return Err(AppError::Invalid(format!(
+                "goal.poll_interval_ms 必须 ≥ 50，实际 {}",
+                section.poll_interval_ms
+            )));
+        }
+        let lease_ttl = Duration::from_secs(section.lease_ttl_secs);
+        let heartbeat_interval = Duration::from_secs(section.heartbeat_interval_secs);
+        if heartbeat_interval >= lease_ttl {
+            return Err(AppError::Invalid(format!(
+                "goal.heartbeat_interval_secs({}) 必须小于 goal.lease_ttl_secs({})，\
+                 否则租约会在两次心跳之间过期被误判失联",
+                section.heartbeat_interval_secs, section.lease_ttl_secs
+            )));
+        }
+        if section.max_attempts < 1 {
+            return Err(AppError::Invalid(format!(
+                "goal.max_attempts 必须 ≥ 1，实际 {}",
+                section.max_attempts
+            )));
+        }
+        if section.empty_run_blocked_threshold < 1 {
+            return Err(AppError::Invalid(format!(
+                "goal.empty_run_blocked_threshold 必须 ≥ 1，实际 {}",
+                section.empty_run_blocked_threshold
+            )));
+        }
+        // Wait 档零时限会造成"停靠即到期→每 poll 一轮恢复+LLM 调用"的无界成本循环
+        //（waiting claim attempt 不增，max_attempts 兜底永不触顶），装配期即拒绝
+        if section.approval_mode == config::GoalApprovalMode::Wait && section.wait_expires_secs < 60
+        {
+            return Err(AppError::Invalid(format!(
+                "goal.wait_expires_secs（Wait 档）必须 ≥ 60，实际 {}",
+                section.wait_expires_secs
+            )));
+        }
+        Ok(Self {
+            queue: section.queue.clone(),
+            worker_id: format!("goal-worker-{}", util_id::new_id().simple()),
+            lease_ttl,
+            poll_interval,
+            heartbeat_interval,
+            max_attempts: section.max_attempts,
+            empty_run_blocked_threshold: section.empty_run_blocked_threshold,
+            run_budget: section.run_budget,
+            target: DEFAULT_TARGET.to_string(),
+            // 审批档位换算（Task 8）：Pause→None（无时限等人工）/ Wait→Some
+            wait_until_secs: match section.approval_mode {
+                config::GoalApprovalMode::Pause => None,
+                config::GoalApprovalMode::Wait => Some(section.wait_expires_secs),
+            },
+        })
+    }
+
+    /// 覆写 worker 标识（多 worker 并发装配时区分租约持有者）。
+    #[must_use]
+    pub fn with_worker_id(mut self, worker_id: impl Into<String>) -> Self {
+        self.worker_id = worker_id.into();
+        self
+    }
+
+    /// 覆写 enqueue 的 `NewRun.target`（装配层的 agent 名）。
+    #[must_use]
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = target.into();
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 业务分派注入口（Task 7 实现）
+// ---------------------------------------------------------------------------
+
+/// enqueue 默认 target（Runner 单 agent 不按 target 路由，仅 `adk_runs.target`
+/// 记录字段——装配层经 [`GoalWorkerConfig::with_target`] 覆写为真实 agent 名）。
+pub(crate) const DEFAULT_TARGET: &str = "goal";
+
+/// run 的 goal 定位（Task 7 enqueue 侧把 `goal_id`/`tenant_id` 写入 run.input；
+/// `session_id` 取 record）。
+#[derive(Debug, Clone)]
+pub struct RunContext {
+    /// store 分配的 run 标识。
+    pub run_id: String,
+    /// 归属 goal（enqueue 侧写入 input；本任务测试不写即为 None）。
+    pub goal_id: Option<String>,
+    /// 归属租户（enqueue 侧写入 input）。
+    pub tenant_id: Option<String>,
+    /// run 属主用户。
+    pub user_id: String,
+    /// 绑定会话（无人值守 run 必绑）。
+    pub session_id: Option<String>,
+}
+
+/// 从 run record 解析 goal 定位。
+fn run_context(record: &adk_core::RunRecord) -> RunContext {
+    RunContext {
+        run_id: record.run_id.clone(),
+        goal_id: record
+            .input
+            .get("goal_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        tenant_id: record
+            .input
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        user_id: record.user_id.clone(),
+        session_id: record.session_id.clone(),
+    }
+}
+
+/// 一轮执行结束的方式（分派判定与测试断言用）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunEnd {
+    /// finish(Completed)，携带最终文本结果。
+    Completed(Value),
+    /// set_checkpoint(AwaitingApproval) + wait 停靠，携带 held calls 指纹。
+    ParkedForApproval(Vec<String>),
+    /// finish(Failed)——坏 runLimits 不可重试；流错误可重试带退避。
+    Failed(String),
+    /// finish(Cancelled)：心跳感知 request_cancel。
+    Cancelled,
+    /// 心跳被拒（stale_epoch 等 fencing 失守）：停笔放弃，不写 finish。
+    StaleAbandoned,
+    /// 关停放弃执行中 run（不 finish，租约过期由他人接管——无需 drain）。
+    /// 计划枚举五变体之外的显式关停形态：节点关停与 fencing 停笔是不同事实，
+    /// 混用会让 Task 7 记账侧无法区分「租约竞争」与「节点关停」。
+    Abandoned,
+}
+
+/// 业务分派注入口（Task 7 实现消费；worker 本体只管 run 生命周期）。
+/// 回调为 async（Task 7 编排实现是持久化写：记账/连击/续跑入队——同步签名
+/// 无法承载，Task 6 的同步形态按 Task 7 消费面裁决改 async_trait，偏差已登记）。
+/// 回调失败不中断 run 生命周期（worker 侧 warn 不崩）。
+#[async_trait::async_trait]
+pub trait RunOutcomeSink: Send + Sync {
+    /// 一轮执行开始（claim 后、三态判定后）。
+    async fn on_started(&self, goal_ctx: &RunContext) -> AppResult<()>;
+    /// 事件流 usage 累计更新（`total_tokens` 为本轮至今累计，记账数据源）。
+    async fn on_usage(&self, goal_ctx: &RunContext, total_tokens: i64) -> AppResult<()>;
+    /// 流终前的进展判定（连击计数数据源，Task 7 消费）。
+    async fn on_progress(&self, goal_ctx: &RunContext, made_progress: bool) -> AppResult<()>;
+    /// 审批 hold 停靠前回调（held calls 指纹）。
+    async fn on_approval_held(
+        &self,
+        goal_ctx: &RunContext,
+        fingerprints: Vec<String>,
+    ) -> AppResult<()>;
+    /// 终态分派后回调（`usage` 为本轮累计）。
+    async fn on_finished(&self, goal_ctx: &RunContext, end: &RunEnd, usage: i64) -> AppResult<()>;
+}
+
+// ---------------------------------------------------------------------------
+// worker 本体
+// ---------------------------------------------------------------------------
+
+/// 心跳停笔原因（pump 退出后的分派依据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RunStopReason {
+    /// 流自然结束或流错误（未受 run_cancel 影响）。
+    #[default]
+    None,
+    /// 有人 request_cancel（心跳 Ok(true)）。
+    CancelRequested,
+    /// 心跳被拒——租约持有状态失守，必须停笔不写结果。
+    LeaseLost,
+}
+
+/// goal worker：单队列 claim 消费循环。
+pub struct GoalWorker {
+    store: Arc<dyn DurableRunStore>,
+    sessions: Arc<dyn SessionService>,
+    /// 每 worker 独建的 Runner（不可克隆；工厂由装配层注入）。
+    runner: Runner,
+    outcome: Arc<dyn RunOutcomeSink>,
+    cfg: GoalWorkerConfig,
+}
+
+impl GoalWorker {
+    /// 构造 worker（立即调用工厂独建 Runner——每 worker 一个实例）。
+    ///
+    /// # Errors
+    ///
+    /// 工厂构造 Runner 失败原样透出。
+    pub fn new(
+        store: Arc<dyn DurableRunStore>,
+        sessions: Arc<dyn SessionService>,
+        runner_factory: Arc<dyn Fn() -> AppResult<Runner> + Send + Sync>,
+        outcome: Arc<dyn RunOutcomeSink>,
+        cfg: GoalWorkerConfig,
+    ) -> AppResult<Self> {
+        let runner = runner_factory()?;
+        Ok(Self {
+            store,
+            sessions,
+            runner,
+            outcome,
+            cfg,
+        })
+    }
+
+    /// 循环主体：select shutdown 即退；claim 成功连续吞吐；空轮 sleep(poll) 与
+    /// shutdown 竞；Err 退避 warn 不崩循环。
+    ///
+    /// # Errors
+    ///
+    /// 正常关停返回 `Ok(())`；循环内错误只退避重试，不向外传播。
+    pub async fn run_loop(&self, shutdown: CancellationToken) -> AppResult<()> {
+        tracing::info!(
+            worker = %self.cfg.worker_id,
+            queue = %self.cfg.queue,
+            "goal worker 循环启动"
+        );
+        loop {
+            match self.claim_once(&shutdown).await {
+                Ok(true) => {} // 吞吐成功，立即下一轮 claim（连续吞吐）
+                Ok(false) => {
+                    // 空队列：sleep(poll) 与 shutdown 竞
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(self.cfg.poll_interval) => {}
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        worker = %self.cfg.worker_id,
+                        error = %error,
+                        "claim 循环错误，退避重试"
+                    );
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(self.cfg.poll_interval) => {}
+                    }
+                }
+            }
+        }
+        tracing::info!(worker = %self.cfg.worker_id, "goal worker 循环退出");
+        Ok(())
+    }
+
+    /// claim 一次并执行到终态或停靠（可测单元）。
+    ///
+    /// # Errors
+    ///
+    /// claim 或执行失败透出（[`AppError::Upstream`]）；空队列返回 `Ok(false)`。
+    pub async fn claim_once(&self, shutdown: &CancellationToken) -> AppResult<bool> {
+        let claimed = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(false),
+            claimed = self.store.claim(&self.cfg.queue, &self.cfg.worker_id, self.cfg.lease_ttl) => {
+                claimed.map_err(|error| upstream("claim", error))?
+            }
+        };
+        let Some(claimed) = claimed else {
+            return Ok(false);
+        };
+        tracing::info!(
+            worker = %self.cfg.worker_id,
+            run_id = %claimed.record.run_id,
+            epoch = claimed.epoch,
+            attempt = claimed.record.attempt,
+            "claim 成功"
+        );
+        self.execute_run(&claimed, shutdown).await?;
+        Ok(true)
+    }
+
+    /// 执行一个已 claim 的 run：三态恢复判定 → run_with_config（独立心跳）→
+    /// pump 事件流 → 停靠（审批）或 finish（终态）。分派顺序：关停 → 租约失守 →
+    /// 审批停靠 → 取消 → 流错误 → 正常完成。
+    ///
+    /// # Errors
+    ///
+    /// store 写回失败（非停笔路径）透出；停笔路径（失守/关停）不写 store。
+    pub async fn execute_run(
+        &self,
+        claimed: &ClaimedRun,
+        shutdown: &CancellationToken,
+    ) -> AppResult<RunEnd> {
+        let record = &claimed.record;
+        let run_id = record.run_id.clone();
+        let epoch = claimed.epoch;
+        let ctx = run_context(record);
+
+        // ① 会话定位：无人值守 run 必绑会话（enqueue 侧预建并写入 NewRun）。
+        let Some(session_id) = record.session_id.clone() else {
+            return self
+                .reject_run(
+                    &run_id,
+                    epoch,
+                    &ctx,
+                    "run 未绑定会话（无人值守 run 必须携带 session_id）",
+                )
+                .await;
+        };
+
+        // ② 恢复判定三态（spike §3 规则照抄）。
+        let approval_resume = matches!(
+            &record.checkpoint,
+            Some(RunCheckpointRef::AwaitingApproval { .. })
+        );
+        let lease_recovered = record.attempt > 1;
+        tracing::info!(
+            run_id = %run_id,
+            epoch,
+            attempt = record.attempt,
+            approval_resume,
+            lease_recovered,
+            "三态恢复判定"
+        );
+
+        // 确保会话存在（enqueue 侧已建则冲突复用；真失败才放弃本轮）。
+        crate::lifecycle::ensure_session(
+            self.sessions.as_ref(),
+            &record.app_name,
+            &record.user_id,
+            &session_id,
+        )
+        .await?;
+
+        // 首轮记录续跑点（checkpoint 是恢复轮的执行上下文指针）。
+        if !lease_recovered && !approval_resume {
+            self.store
+                .set_checkpoint(
+                    &run_id,
+                    epoch,
+                    RunCheckpointRef::Session {
+                        session_id: session_id.clone(),
+                        invocation_id: None,
+                    },
+                )
+                .await
+                .map_err(|error| upstream("set_checkpoint", error))?;
+        }
+
+        // ③ 坏 runLimits 防线：拒跑不裸跑（不可重试——input 是持久事实）。
+        let limits = match RunLimits::of_input(&record.input) {
+            Ok(limits) => limits,
+            Err(desc) => {
+                let msg = format!("runLimits 无法读取，拒绝执行：{desc}");
+                return self.reject_run(&run_id, epoch, &ctx, &msg).await;
+            }
+        };
+
+        // ④ 租约恢复轮先回填悬空工具调用（attempt>1；ledger 由 Runner 装配侧保证，
+        // 缺失则 runner 跳过不回填）。
+        if lease_recovered {
+            match self
+                .runner
+                .recover_unanswered_calls(&record.user_id, &session_id)
+                .await
+            {
+                Ok(recovered) => {
+                    tracing::info!(run_id = %run_id, recovered, "恢复轮回填悬空工具调用");
+                }
+                Err(error) => return Err(upstream("recover_unanswered_calls", error)),
+            }
+        }
+
+        // ⑤ RunConfig：durable_run_id + 预算（runner 预算 narrowed(input 携带)，
+        // 只窄不宽；任一侧 None 即用另一侧）。
+        let runner_budget = self.runner.run_config().budget.clone();
+        let budget = match limits.as_ref().and_then(|l| l.budget.clone()) {
+            Some(run_budget) => Some(match runner_budget {
+                Some(base) => base.narrowed(&run_budget),
+                None => run_budget,
+            }),
+            None => runner_budget,
+        };
+        let mut config_builder = RunConfig::builder().durable_run_id(run_id.clone());
+        if let Some(budget) = budget {
+            config_builder = config_builder.budget(budget);
+        }
+        let run_config = config_builder.build();
+
+        // ⑥ content：恢复轮（租约恢复/审批恢复）空 user turn 由框架从历史接续；
+        // 首轮用 input 文本。
+        let content = if lease_recovered || approval_resume {
+            Content::new("user")
+        } else {
+            let text = record
+                .input
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("(空输入)")
+                .to_string();
+            Content::new("user").with_text(text)
+        };
+
+        notify("on_started", self.outcome.on_started(&ctx)).await;
+
+        let user_id = match UserId::try_from(record.user_id.as_str()) {
+            Ok(id) => id,
+            Err(error) => {
+                return Err(AppError::Invalid(format!("run user_id 非法：{error}")));
+            }
+        };
+        let session = match SessionId::try_from(session_id.as_str()) {
+            Ok(id) => id,
+            Err(error) => {
+                return Err(AppError::Invalid(format!("run session_id 非法：{error}")));
+            }
+        };
+        let mut stream = match self
+            .runner
+            .run_with_config(user_id, session, content, Some(run_config))
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => return Err(upstream("run_with_config", error)),
+        };
+
+        // ⑦ 独立心跳任务：续租 + 感知取消 + 租约失守停笔；与 stop/shutdown select。
+        let stop_heartbeat = CancellationToken::new();
+        let run_cancel = CancellationToken::new();
+        let stop_reason = Arc::new(Mutex::new(RunStopReason::None));
+        let heartbeat_task = {
+            let store = self.store.clone();
+            let run_cancel = run_cancel.clone();
+            let stop_reason = stop_reason.clone();
+            let stop = stop_heartbeat.clone();
+            let shutdown = shutdown.clone();
+            let run_id = run_id.clone();
+            let ttl = self.cfg.lease_ttl;
+            let interval = self.cfg.heartbeat_interval;
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(interval);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            match store.heartbeat(&run_id, epoch, ttl).await {
+                                // 返回值 = 是否有人 request_cancel
+                                Ok(false) => {}
+                                Ok(true) => {
+                                    tracing::info!(run_id = %run_id, "心跳发现取消请求，停止 run");
+                                    *stop_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        RunStopReason::CancelRequested;
+                                    run_cancel.cancel();
+                                }
+                                // stale_epoch 及其他错误：租约持有状态失守，必须停笔
+                                Err(error) => {
+                                    let kind = if is_lease_lost(&error) { "stale_epoch" } else { "store_error" };
+                                    tracing::warn!(
+                                        run_id = %run_id,
+                                        kind,
+                                        code = error.code,
+                                        "心跳被拒（租约失守），停笔放弃本轮"
+                                    );
+                                    *stop_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        RunStopReason::LeaseLost;
+                                    run_cancel.cancel();
+                                    break;
+                                }
+                            }
+                        }
+                        _ = stop.cancelled() => break,
+                        _ = shutdown.cancelled() => break,
+                    }
+                }
+            })
+        };
+
+        // ⑧ pump 事件流：与 run_cancel、shutdown 三方 select。收集审批 hold 指纹、
+        // usage 累计、进展判定与最终文本。审批/工具过程类 SSE 事件的转发仅在
+        // attended 链 EventSink（无人值守轮不经 goal worker 转发；runner 自身仍按
+        // 会话历史语义持久化 user/model 事件到 session_events——transcript 回放
+        // 完整）。无人值守轮的可视化承载 = goals 表推送 + 审批域等待表，Task 10
+        // 端到端按此契约断言。
+        let mut pending_confirmation: Option<ToolConfirmationRequest> = None;
+        let mut final_text = String::new();
+        let mut made_progress = false;
+        let mut usage_total: i64 = 0;
+        let mut stream_error: Option<String> = None;
+        let mut shutdown_hit = false;
+        loop {
+            let next = tokio::select! {
+                item = stream.next() => item,
+                _ = run_cancel.cancelled() => break,
+                _ = shutdown.cancelled() => {
+                    shutdown_hit = true;
+                    break;
+                }
+            };
+            match next {
+                Some(Ok(event)) => {
+                    collect_event(
+                        &event,
+                        &mut final_text,
+                        &mut pending_confirmation,
+                        &mut made_progress,
+                    );
+                    if let Some(usage) = &event.llm_response.usage_metadata {
+                        usage_total += i64::from(usage.total_token_count);
+                        notify("on_usage", self.outcome.on_usage(&ctx, usage_total)).await;
+                    }
+                }
+                Some(Err(error)) => {
+                    stream_error = Some(format!("{error}"));
+                    break;
+                }
+                None => break,
+            }
+        }
+
+        // 停心跳并收割任务（关停时任务经 shutdown 臂自退）。
+        stop_heartbeat.cancel();
+        let _ = heartbeat_task.await;
+
+        // 进展判定回调（连击计数数据源；所有分派臂之前统一发出）。
+        notify("on_progress", self.outcome.on_progress(&ctx, made_progress)).await;
+
+        // 流终分派：关停优先——放弃执行中 run 不 finish；若审批 hold 已发生，
+        // 尽力记 AwaitingApproval checkpoint 让恢复走审批恢复路径（attempt 不增）。
+        if shutdown_hit {
+            if let Some(request) = pending_confirmation {
+                let fingerprints = vec![request.fingerprint()];
+                let checkpoint = RunCheckpointRef::AwaitingApproval {
+                    session_id: session_id.clone(),
+                    invocation_id: None,
+                    fingerprints: fingerprints.clone(),
+                    expires_at: None,
+                };
+                if let Err(error) = self.store.set_checkpoint(&run_id, epoch, checkpoint).await {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        code = error.code,
+                        "关停路径记审批 checkpoint 失败（恢复轮将走租约恢复）"
+                    );
+                }
+                notify(
+                    "on_approval_held",
+                    self.outcome.on_approval_held(&ctx, fingerprints.clone()),
+                )
+                .await;
+            }
+            tracing::info!(
+                run_id = %run_id,
+                "关停：放弃执行中 run（不 finish，租约过期由他人接管）"
+            );
+            return Ok(RunEnd::Abandoned);
+        }
+
+        // 租约失守优先于停靠：接管方已在跑，本 worker 的任何写都必须放弃（fencing）。
+        if *stop_reason.lock().unwrap_or_else(|e| e.into_inner()) == RunStopReason::LeaseLost {
+            tracing::warn!(run_id = %run_id, "租约失守：停笔放弃，不写 finish");
+            return Ok(RunEnd::StaleAbandoned);
+        }
+
+        // 审批 hold：先记 checkpoint 再停靠（wait 与 shutdown 竞——关停打断时
+        // run 已 Waiting+checkpoint，恢复走审批恢复路径，停靠本身是安全态）。
+        // 档位差异（Task 8）：pause 默认档 expires_at=None + wait(None) 无时限等
+        // 人工 wake；wait 可配档 expires_at=now+secs + wait(Some) 控时自然恢复。
+        if let Some(request) = pending_confirmation {
+            let fingerprints = vec![request.fingerprint()];
+            let expires_at = approval_expiry(self.cfg.wait_until_secs);
+            let checkpoint = RunCheckpointRef::AwaitingApproval {
+                session_id: session_id.clone(),
+                invocation_id: None,
+                fingerprints: fingerprints.clone(),
+                expires_at,
+            };
+            self.store
+                .set_checkpoint(&run_id, epoch, checkpoint)
+                .await
+                .map_err(|error| upstream("set_checkpoint(AwaitingApproval)", error))?;
+            notify(
+                "on_approval_held",
+                self.outcome.on_approval_held(&ctx, fingerprints.clone()),
+            )
+            .await;
+            tracing::info!(
+                run_id = %run_id,
+                fingerprints = fingerprints.len(),
+                wait_until_secs = ?self.cfg.wait_until_secs,
+                "审批 hold：停靠等待决定"
+            );
+            // wait 是非阻塞单条 UPDATE（置 waiting + not_before=until）：pause 档
+            // not_before 恒 NULL 只能被 wake 唤醒；wait 档到期自然恢复。select 仅
+            // 防御关停打断的写窗口。
+            tokio::select! {
+                waited = self.store.wait(&run_id, epoch, expires_at) => {
+                    waited.map_err(|error| upstream("wait", error))?;
+                }
+                _ = shutdown.cancelled() => {}
+            }
+            return Ok(RunEnd::ParkedForApproval(fingerprints));
+        }
+
+        // 取消：finish(Cancelled)。
+        if *stop_reason.lock().unwrap_or_else(|e| e.into_inner()) == RunStopReason::CancelRequested
+        {
+            self.store
+                .finish(&run_id, epoch, RunOutcome::Cancelled)
+                .await
+                .map_err(|error| upstream("finish(Cancelled)", error))?;
+            tracing::info!(run_id = %run_id, "run 已取消，finish(Cancelled)");
+            notify(
+                "on_finished",
+                self.outcome
+                    .on_finished(&ctx, &RunEnd::Cancelled, usage_total),
+            )
+            .await;
+            return Ok(RunEnd::Cancelled);
+        }
+
+        // 流错误：finish(Failed{retryable:true, backoff})（store 侧 attempts 未尽时重排队）。
+        if let Some(error) = stream_error {
+            let end = RunEnd::Failed(error.clone());
+            tracing::warn!(run_id = %run_id, error = %error, "run 流错误，finish(Failed{{retryable}})");
+            self.store
+                .finish(
+                    &run_id,
+                    epoch,
+                    RunOutcome::Failed {
+                        error,
+                        retryable: true,
+                        backoff: Some(Duration::from_secs(1)),
+                    },
+                )
+                .await
+                .map_err(|store_error| upstream("finish(Failed)", store_error))?;
+            notify(
+                "on_finished",
+                self.outcome.on_finished(&ctx, &end, usage_total),
+            )
+            .await;
+            return Ok(end);
+        }
+
+        // 正常完成：finish(Completed)。
+        let result = json!({ "text": final_text });
+        self.store
+            .finish(&run_id, epoch, RunOutcome::Completed(result.clone()))
+            .await
+            .map_err(|error| upstream("finish(Completed)", error))?;
+        tracing::info!(run_id = %run_id, "run 完成，finish(Completed)");
+        let end = RunEnd::Completed(result);
+        notify(
+            "on_finished",
+            self.outcome.on_finished(&ctx, &end, usage_total),
+        )
+        .await;
+        Ok(end)
+    }
+
+    /// 拒跑不裸跑：finish(Failed{retryable:false})（input 侧持久缺陷，重试无意义）。
+    async fn reject_run(
+        &self,
+        run_id: &str,
+        epoch: u64,
+        ctx: &RunContext,
+        reason: &str,
+    ) -> AppResult<RunEnd> {
+        tracing::warn!(run_id = %run_id, reason, "拒跑：finish(Failed{{retryable:false}})");
+        self.store
+            .finish(
+                run_id,
+                epoch,
+                RunOutcome::Failed {
+                    error: reason.to_string(),
+                    retryable: false,
+                    backoff: None,
+                },
+            )
+            .await
+            .map_err(|error| upstream("finish(reject)", error))?;
+        let end = RunEnd::Failed(reason.to_string());
+        notify("on_finished", self.outcome.on_finished(ctx, &end, 0)).await;
+        Ok(end)
+    }
+}
+
+/// 从事件中收集：审批确认请求（hold 唯一信号）、最终文本与进展判定。
+fn collect_event(
+    event: &adk_core::Event,
+    final_text: &mut String,
+    pending: &mut Option<ToolConfirmationRequest>,
+    made_progress: &mut bool,
+) {
+    // confirmation_event：run 因审批 hold 而结束的唯一信号。
+    if let Some(request) = event.actions.tool_confirmation.clone() {
+        *pending = Some(request);
+    }
+    if let Some(content) = &event.llm_response.content {
+        for part in &content.parts {
+            match part {
+                // confirmation_event 也带提示文本，跳过不计进展与最终文本。
+                Part::Text { text } => {
+                    if !text.starts_with("Tool confirmation required") {
+                        final_text.push_str(text);
+                        *made_progress = true;
+                    }
+                }
+                // 工具调用/响应都算进展（连击计数以「零进展轮」为准）。
+                Part::FunctionCall { .. } | Part::FunctionResponse { .. } => {
+                    *made_progress = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}

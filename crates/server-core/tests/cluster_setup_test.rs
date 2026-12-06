@@ -28,6 +28,7 @@ fn missing_node_id_cfg() -> config::AppConfig {
             addrs: vec!["127.0.0.1:1".into()],
         }),
         cluster: Some(config::ClusterSection::default()),
+        goal: None,
         telemetry: Default::default(),
     }
 }

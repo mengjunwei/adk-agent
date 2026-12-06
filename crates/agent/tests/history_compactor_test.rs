@@ -350,6 +350,7 @@ async fn build_agent_wires_history_processor() {
         events_compaction: None,
         context_compaction: None,
         summarizing_history_compactor: Some(SummarizingHistoryProcessor::new(llm.clone())),
+        durable_runs: None,
     };
     let built = agent::build_agent(ctx).await;
     assert!(

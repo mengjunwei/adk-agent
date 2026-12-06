@@ -2,16 +2,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::{ScheduleStore, DurableRunStore};
 use adk_core::run_store::{InMemoryRunStore, NewRun};
+use adk_core::{DurableRunStore, ScheduleStore};
 use adk_core::{MissedFirePolicy, ScheduleSpec};
 use chrono::Utc;
 use scheduler::{SchedulerDriver, SchedulerDriverConfig};
 
 /// 夹具：临时文件 SqliteScheduleStore + InMemoryRunStore。
 async fn fixture() -> (Arc<dyn ScheduleStore>, Arc<dyn DurableRunStore>, String) {
-    let file =
-        std::env::temp_dir().join(format!("adk-sched-{}.db", uuid::Uuid::now_v7().simple()));
+    let file = std::env::temp_dir().join(format!("adk-sched-{}.db", uuid::Uuid::now_v7().simple()));
     let dsn = format!(
         "sqlite:///{path}?mode=rwc",
         path = file.to_string_lossy().replace('\\', "/")
@@ -28,10 +27,7 @@ async fn fixture() -> (Arc<dyn ScheduleStore>, Arc<dyn DurableRunStore>, String)
     (schedules, Arc::new(InMemoryRunStore::new()), dsn)
 }
 
-fn driver(
-    schedules: Arc<dyn ScheduleStore>,
-    runs: Arc<dyn DurableRunStore>,
-) -> SchedulerDriver {
+fn driver(schedules: Arc<dyn ScheduleStore>, runs: Arc<dyn DurableRunStore>) -> SchedulerDriver {
     SchedulerDriver::new(
         schedules,
         runs,
@@ -48,7 +44,13 @@ fn every_schedule(
     adk_core::Schedule::new(
         id,
         ScheduleSpec::Every(Duration::from_millis(period_ms)),
-        NewRun::new("tasks", "app", "user", "目标会话", serde_json::json!({"k": "v"})),
+        NewRun::new(
+            "tasks",
+            "app",
+            "user",
+            "目标会话",
+            serde_json::json!({"k": "v"}),
+        ),
         MissedFirePolicy::FireOnce,
     )
     .with_next_fire_at(next_fire_at)
@@ -60,7 +62,11 @@ async fn interval_due_enqueues_once_with_idempotency() {
     let drv = driver(schedules.clone(), runs.clone());
     let now = Utc::now();
     schedules
-        .upsert(every_schedule("s-every", 50, now - chrono::Duration::seconds(1)))
+        .upsert(every_schedule(
+            "s-every",
+            50,
+            now - chrono::Duration::seconds(1),
+        ))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
 
@@ -88,7 +94,11 @@ async fn queue_overridden_to_configured_tasks() {
     let drv = driver(schedules.clone(), runs.clone());
     let now = Utc::now();
     schedules
-        .upsert(every_schedule("s-q", 50, now - chrono::Duration::seconds(1)))
+        .upsert(every_schedule(
+            "s-q",
+            50,
+            now - chrono::Duration::seconds(1),
+        ))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     drv.tick(now)
@@ -155,7 +165,10 @@ async fn skip_policy_expires_grace() {
         .tick(Utc::now())
         .await
         .unwrap_or_else(|e| panic!("tick 失败: {e}"));
-    assert_eq!(report.enqueued, 0, "Skip 策略过期超 grace 不补跑：{report:?}");
+    assert_eq!(
+        report.enqueued, 0,
+        "Skip 策略过期超 grace 不补跑：{report:?}"
+    );
 }
 
 #[tokio::test]
@@ -189,7 +202,11 @@ async fn concurrent_ticks_no_duplicate_enqueue() {
     let (schedules, runs, _dsn) = fixture().await;
     let now = Utc::now();
     schedules
-        .upsert(every_schedule("s-conc", 600_000, now - chrono::Duration::seconds(1)))
+        .upsert(every_schedule(
+            "s-conc",
+            600_000,
+            now - chrono::Duration::seconds(1),
+        ))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let drv_a = driver(schedules.clone(), runs.clone());

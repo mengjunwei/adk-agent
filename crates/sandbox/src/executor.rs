@@ -153,7 +153,11 @@ mod windows_exec {
         let policy = builder.build();
 
         let enforcer = WindowsEnforcer::new();
-        let args = [OsString::from("/D"), OsString::from("/C"), OsString::from(command)];
+        let args = [
+            OsString::from("/D"),
+            OsString::from("/C"),
+            OsString::from(command),
+        ];
         let mut child = enforcer
             .spawn_contained(&policy, program.as_os_str(), &args, &work_dir)
             .map_err(|e| AppError::Sandbox(format!("受限令牌进程启动失败：{e}")))?;
@@ -170,7 +174,10 @@ mod windows_exec {
         // 正常退出与超时都收树（对齐 adk-sandbox run_confined 的 end_tree 语义）：
         // 后台子孙持管道写端会拖住 EOF，terminate_and_wait 等全树退出后再收输出；
         // 超时时 Job Object 终止整棵树（替代既有 taskkill /T /F 手工杀树）
-        let _ = child.job.terminate_and_wait_async(JobObject::TERMINATION_WAIT).await;
+        let _ = child
+            .job
+            .terminate_and_wait_async(JobObject::TERMINATION_WAIT)
+            .await;
         let stdout = out_f.await.unwrap_or_default();
         let stderr = err_f.await.unwrap_or_default();
         match outcome {
@@ -308,7 +315,10 @@ mod tests {
     #[test]
     fn resolve_cwd_rejects_missing_path() {
         let missing = std::env::temp_dir().join("adk-sandbox-missing-dir-xyz");
-        assert!(matches!(resolve_cwd(missing.to_string_lossy().as_ref()), Err(AppError::Invalid(_))));
+        assert!(matches!(
+            resolve_cwd(missing.to_string_lossy().as_ref()),
+            Err(AppError::Invalid(_))
+        ));
     }
 
     #[test]
@@ -316,7 +326,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("临时目录创建失败: {e}"));
         let resolved = resolve_cwd(dir.path().to_string_lossy().as_ref())
             .unwrap_or_else(|e| panic!("存在的目录必须解析成功: {e}"));
-        assert_eq!(resolved, dir.path().canonicalize().unwrap_or_else(|e| panic!("canonicalize 失败: {e}")));
+        assert_eq!(
+            resolved,
+            dir.path()
+                .canonicalize()
+                .unwrap_or_else(|e| panic!("canonicalize 失败: {e}"))
+        );
     }
 
     #[test]
@@ -324,9 +339,16 @@ mod tests {
         let env = minimal_env();
         // PATH 是跨平台必需；其余键存在与否取决于宿主（env 缺失时跳过而非报错）
         if std::env::var_os("PATH").is_some() {
-            assert!(env.contains_key("PATH"), "宿主有 PATH 时最小子环境必须带 PATH");
+            assert!(
+                env.contains_key("PATH"),
+                "宿主有 PATH 时最小子环境必须带 PATH"
+            );
         }
-        assert!(env.len() <= 4, "最小子环境不得超过白名单键集: {:?}", env.keys());
+        assert!(
+            env.len() <= 4,
+            "最小子环境不得超过白名单键集: {:?}",
+            env.keys()
+        );
         let _ = PIPE_READ_CAP; // 常量在执行路径消费，此处仅保证模块引用完整
     }
 
@@ -342,6 +364,9 @@ mod tests {
             .block_on(ex.exec("   ", None, Duration::from_secs(1)))
             .err()
             .unwrap_or_else(|| panic!("空命令必须拒绝"));
-        assert!(matches!(err, AppError::Invalid(_)), "空命令归 Invalid: {err:?}");
+        assert!(
+            matches!(err, AppError::Invalid(_)),
+            "空命令归 Invalid: {err:?}"
+        );
     }
 }

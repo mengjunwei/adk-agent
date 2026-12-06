@@ -145,6 +145,8 @@ async fn minimal_inner() -> (Inner, Uuid) {
         // OIDC 挂点（feature "oidc"）：测试固定未配置（None）
         #[cfg(feature = "oidc")]
         oidc: None,
+        // goal 运行时挂点（Task 9）：夹具恒 None（goals_route_test 经 set_goal 注入）
+        goal: None,
         test_storage: Some(mk_storage()),
         capabilities: vec!["agent".into(), "auth".into()],
         static_dir: None,
@@ -231,6 +233,8 @@ pub fn mock_agent_echo(
         approval_timeout: std::time::Duration::from_secs(30),
         window_slot: None,
         board: None,
+        // 无人值守 run store（Task 5）：http-api 测试为 attended 路径，恒 None
+        durable_runs: None,
     }))
 }
 

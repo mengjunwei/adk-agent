@@ -209,26 +209,20 @@ fn board_indexes(backend: DatabaseBackend) -> Vec<String> {
         // board_posts 检索索引（频道/时间/root 三轴）
         stmt(
             backend,
-            &format!(
-                "CREATE INDEX board_posts_board_channel ON board_posts (board_id, channel, seq)"
-            ),
+            "CREATE INDEX board_posts_board_channel ON board_posts (board_id, channel, seq)",
         ),
         stmt(
             backend,
-            &format!(
-                "CREATE INDEX board_posts_board_created ON board_posts (board_id, created_at, seq)"
-            ),
+            "CREATE INDEX board_posts_board_created ON board_posts (board_id, created_at, seq)",
         ),
         stmt(
             backend,
-            &format!("CREATE INDEX board_posts_board_root ON board_posts (board_id, root, seq)"),
+            "CREATE INDEX board_posts_board_root ON board_posts (board_id, root, seq)",
         ),
         // pending_injections drain 主索引
         stmt(
             backend,
-            &format!(
-                "CREATE INDEX pending_injections_session_pending ON pending_injections (session_id, consumed_at, seq)"
-            ),
+            "CREATE INDEX pending_injections_session_pending ON pending_injections (session_id, consumed_at, seq)",
         ),
     ];
     // partial 索引：PG/SQLite 支持 WHERE；MySQL 用普通索引替代（purge 扫描面小，可接受）
@@ -236,8 +230,10 @@ fn board_indexes(backend: DatabaseBackend) -> Vec<String> {
         DatabaseBackend::MySql => {
             "CREATE INDEX pending_injections_consumed ON pending_injections (consumed_at)"
         }
-        _ => "CREATE INDEX pending_injections_consumed ON pending_injections (consumed_at) \
-              WHERE consumed_at IS NOT NULL",
+        _ => {
+            "CREATE INDEX pending_injections_consumed ON pending_injections (consumed_at) \
+              WHERE consumed_at IS NOT NULL"
+        }
     };
     idx.push(stmt(backend, consumed_idx));
     let _ = id;

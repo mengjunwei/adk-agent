@@ -1,0 +1,595 @@
+//! goal 生命周期编排（Task 7）：enqueue 入口 / 单轮预算 / 两段式记账与连击置
+//! blocked 的业务分派落点（[`RunOutcomeSink`] 实现），Task 9 server-core 装配门面。
+//!
+//! 编排链：`start_goal`（建 goal + 预建会话 + 首轮 enqueue）→ worker claim 执行 →
+//! sink 回调（`on_usage` 轮内暂存 / `on_progress` 连击计数达阈值置 blocked /
+//! `on_approval_held` 审批档位分派（Task 8：pause 默认档置 paused 等人工 /
+//! wait 可配档保持 active 控时停靠）/ `on_finished` 两段式收尾记账 + 续跑判定）→
+//! 续跑 enqueue（单轮预算取窄随 runLimits 走 + `concurrency_key` 同会话串行）。
+//!
+//! 续跑判定表（计划 Step 3 口径）：
+//!
+//! | 轮终态 | goal 状态 | 动作 |
+//! |---|---|---|
+//! | Completed | active | 记账 + enqueue 下一轮 |
+//! | Completed | budget_limited/blocked/paused/complete | 记账 + 停 |
+//! | Failed | 任意 | 记账 + 停（retryable 由框架 requeue，attempt 计数判死兜底；不另 enqueue） |
+//! | Cancelled | 任意 | 记账 + 停跑 |
+//! | StaleAbandoned/Abandoned | —— | 不回调（worker 停笔/关停纪律，Task 6 偏差补录） |
+//!
+//! **优雅关停记账缺口声明**（§12.2 既判）：abort 路径（关停/租约失守）跳过 pump
+//! 收尾与 `on_finished`，该轮暂存用量不补记——goals 累计以 usage 事件为准，缺口
+//! 下轮从新基线累计。恢复轮 `on_started` 重置轮簿，记账从恢复轮实际用量重新出发。
+//!
+//! 会话走 session-store 真实持久路径（Task 6 InMemory 的计划内替换）：
+//! `NewRun.app_name` = tenant UUID 字符串、`user_id` = owner UUID 字符串——
+//! `DbSessionService` 的身份定位口径（start_goal 的入参即此语义）。
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use adk_core::{DurableRunStore, Enqueued, NewRun, OnConflict, RunBudget, RunFilter, RunState};
+use adk_session::{CreateRequest, SessionService};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use util::{AppError, AppResult};
+use wire::dto::GoalSnapshot;
+
+use crate::accounting::RoundUsage;
+use crate::status::GoalStatus;
+use crate::store::GoalEventSink;
+use crate::store::GoalStore;
+use crate::worker::{GoalWorkerConfig, RunContext, RunEnd, RunOutcomeSink, upstream};
+
+/// 确保 adk 会话存在（get-or-create：已存在则复用——审批卡 UI 与 scope 定位
+/// 依赖 record.session_id，spike 测试 3 语义回归）。worker 执行侧与 start_goal
+/// 入口共用。
+pub(crate) async fn ensure_session(
+    sessions: &dyn SessionService,
+    app_name: &str,
+    user_id: &str,
+    session_id: &str,
+) -> AppResult<()> {
+    match sessions
+        .create(CreateRequest {
+            app_name: app_name.to_string(),
+            user_id: user_id.to_string(),
+            session_id: Some(session_id.to_string()),
+            state: Default::default(),
+        })
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.code == "session.already_exists" => Ok(()),
+        Err(error) => Err(upstream("session create", error)),
+    }
+}
+
+/// 单轮硬顶换算：`cfg.run_budget` 配置档 → `RunBudget`；goal 剩余预算
+/// （`token_budget - tokens_used`，负值钳 0）折算 `max_total_tokens` 与配置档
+/// **取窄**（enqueue 侧算好放 runLimits；worker 侧 `narrowed` 兜底只窄不宽——
+/// 双端一致）。三字段全无且 goal 无预算 → unlimited（runLimits 键省略）。
+#[must_use]
+pub fn round_budget(goal: &GoalSnapshot, cfg: &GoalWorkerConfig) -> RunBudget {
+    let mut config_budget = RunBudget::new();
+    if let Some(calls) = cfg.run_budget.max_model_calls {
+        config_budget = config_budget.max_model_calls(calls);
+    }
+    if let Some(tokens) = cfg.run_budget.max_total_tokens {
+        config_budget = config_budget.max_total_tokens(tokens);
+    }
+    if let Some(secs) = cfg.run_budget.max_wall_time_secs {
+        config_budget = config_budget.max_wall_time(Duration::from_secs(secs));
+    }
+    let Some(token_budget) = goal.token_budget else {
+        return config_budget;
+    };
+    // 剩余预算（钳 0：超用后剩余为负时本轮不再给 token 余额）
+    let remaining =
+        u64::try_from(token_budget.saturating_sub(goal.tokens_used)).unwrap_or_default();
+    let goal_budget = RunBudget::new().max_total_tokens(remaining);
+    config_budget.narrowed(&goal_budget)
+}
+
+/// 续跑 prompt（纯函数）：objective + 状态/剩余预算提示 + 上一轮摘要。
+/// 首轮与续跑轮同构（无上一轮结果时省略摘要段）。
+#[must_use]
+pub fn continuation_prompt(goal: &GoalSnapshot, last_result: Option<&str>) -> String {
+    let mut prompt = format!(
+        "【无人值守续跑】请继续推进以下目标，直到目标完成或预算耗尽；不要虚构新任务。\n目标：{}\n进度：已消耗 {} token",
+        goal.objective, goal.tokens_used
+    );
+    if let Some(token_budget) = goal.token_budget {
+        let remaining = (token_budget - goal.tokens_used).max(0);
+        prompt.push_str(&format!("；剩余预算 {remaining} token"));
+    }
+    if let Some(last) = last_result.filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!("\n上一轮结果：{last}"));
+    }
+    prompt.push_str("\n请继续执行。");
+    prompt
+}
+
+/// per-run 轮簿：两段式记账状态 + 终态一次性标记（on_finished 重放拦截）。
+#[derive(Debug, Default)]
+struct RunBook {
+    usage: RoundUsage,
+    finished: bool,
+}
+
+/// goal 生命周期编排门面：goal 域读写 + durable run 入队 + worker 业务分派。
+pub struct GoalLifecycle {
+    store: std::sync::Arc<GoalStore>,
+    runs: std::sync::Arc<dyn DurableRunStore>,
+    sessions: std::sync::Arc<session_store::DbSessionService>,
+    sink: std::sync::Arc<dyn GoalEventSink>,
+    cfg: GoalWorkerConfig,
+    /// per-run 轮簿（on_started 重置 / on_usage 暂存 / on_finished 与
+    /// on_approval_held 消费；Mutex 串行化多 worker 回调）。
+    books: Mutex<HashMap<String, RunBook>>,
+}
+
+impl GoalLifecycle {
+    /// 装配编排门面（Task 9 server-core 调用；测试直构）。
+    pub fn new(
+        store: std::sync::Arc<GoalStore>,
+        runs: std::sync::Arc<dyn DurableRunStore>,
+        sessions: std::sync::Arc<session_store::DbSessionService>,
+        sink: std::sync::Arc<dyn GoalEventSink>,
+        cfg: GoalWorkerConfig,
+    ) -> Self {
+        Self {
+            store,
+            runs,
+            sessions,
+            sink,
+            cfg,
+            books: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 建目标并启动首轮无人值守轮：get-or-create 会话 → `GoalStore::create`
+    /// → 推送 active 快照 → 首轮 enqueue（prompt 由 [`continuation_prompt`]
+    /// 产出）。enqueue 失败透传——goal 已 active 但无排队轮（恢复入口挂
+    /// Task 9 装配：resume 对 active 补 enqueue 或 force 语义，当前版本需人工介入）。
+    ///
+    /// # Errors
+    ///
+    /// 会话定位失败 / 会话已有未完成 goal（`Conflict`）/ enqueue 失败。
+    pub async fn start_goal(
+        &self,
+        tenant_id: uuid::Uuid,
+        user_id: &str,
+        session_id: uuid::Uuid,
+        objective: &str,
+        token_budget: Option<i64>,
+    ) -> AppResult<GoalSnapshot> {
+        // enqueue 前确保会话存在（单会话单 goal 的定位锚点）
+        ensure_session(
+            self.sessions.as_ref(),
+            &tenant_id.to_string(),
+            user_id,
+            &session_id.to_string(),
+        )
+        .await?;
+        let snapshot = self
+            .store
+            .create(tenant_id, session_id, objective, token_budget)
+            .await?;
+        self.emit(&snapshot);
+        let prompt = continuation_prompt(&snapshot, None);
+        self.enqueue_round(&snapshot, prompt).await?;
+        Ok(snapshot)
+    }
+
+    /// 恢复目标续跑：`update(status=active)` 成功且此前为 paused/blocked/
+    /// budget_limited 解除场景 → enqueue 下一轮。预算仍在时由 update CASE 先
+    /// 回落判定兜底（快照回落 budget_limited 则不 enqueue）；complete 终态不动
+    /// （均原样返回）。
+    ///
+    /// **active 分支是死链恢复入口**（Task 9 落实 Task 7 登记的 force 语义）：
+    /// goal active 但队列无任何未完结 run（`on_finished` 续跑入队失败 / 停靠轮
+    /// wake 后被外部 finish 等残局）→ 补 enqueue 一轮；仍有在途 run
+    /// （Queued/Running/Waiting）→ 原样返回不双发（幂等键 `goal:{id}:{seq}`
+    /// 兜底残余竞态）。resolve 失败透传（判定不可得时保守不 enqueue，防误发）。
+    ///
+    /// # Errors
+    ///
+    /// goal 行不存在返回 `Ok(None)`；解除成功但续跑入队失败透传（恢复已生效，
+    /// 调用方感知续跑未成）。
+    pub async fn resume_goal(&self, goal_id: uuid::Uuid) -> AppResult<Option<GoalSnapshot>> {
+        let Some(current) = self.store.get(goal_id).await? else {
+            return Ok(None);
+        };
+        let status = GoalStatus::parse(&current.status).ok_or_else(|| {
+            AppError::Database(format!("goal {} 状态非法：{}", goal_id, current.status))
+        })?;
+        // complete 终态冻结（仅 create 新目标可覆盖）
+        if status == GoalStatus::Complete {
+            return Ok(Some(current));
+        }
+        if status == GoalStatus::Active {
+            // active 仍有在途 run：无需恢复，原样返回不双发
+            if self.session_has_in_flight_run(&current.session_id).await? {
+                return Ok(Some(current));
+            }
+            // active 死链：无在途 run → 补 enqueue（run_seq 幂等键成分防重）
+            tracing::info!(
+                goal_id = %goal_id,
+                "active goal 无在途 run（死链），resume 补 enqueue 续跑轮"
+            );
+            let prompt = continuation_prompt(&current, None);
+            self.enqueue_round(&current, prompt).await?;
+            return Ok(Some(current));
+        }
+        // paused/blocked/budget_limited 解除路径
+        let Some(resumed) = self
+            .store
+            .update(goal_id, None, Some(GoalStatus::Active), None, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.emit(&resumed);
+        // CASE ① 回落兜底：预算仍在时请求 active 会立即回落 budget_limited——停链
+        if GoalStatus::parse(&resumed.status) == Some(GoalStatus::Active) {
+            let prompt = continuation_prompt(&resumed, None);
+            self.enqueue_round(&resumed, prompt).await?;
+        }
+        Ok(Some(resumed))
+    }
+
+    /// 死链判定：该会话在本 goal 队列上是否仍有未完结 run
+    /// （Queued/Running/Waiting；`concurrency_key = session:{id}` 是 enqueue
+    /// 侧写入的同会话串行键，恰好覆盖该会话全部 goal 轮）。store 失败透传——
+    /// 判定不可得时保守按"有在途"处理，不补 enqueue（防误发重轮）。
+    async fn session_has_in_flight_run(&self, session_id: &str) -> AppResult<bool> {
+        let filter = RunFilter::default()
+            .queue(self.cfg.queue.clone())
+            .concurrency_key(format!("session:{session_id}"))
+            .states(vec![RunState::Queued, RunState::Running, RunState::Waiting]);
+        let in_flight = self
+            .runs
+            .list(filter)
+            .await
+            .map_err(|error| upstream("list", error))?;
+        Ok(!in_flight.is_empty())
+    }
+
+    /// 审批停靠 wait 参数（档位→wait 参数；pause 默认档=None / wait 可配档=
+    /// Some(now+expires)）。与 worker 停靠分支同源消费
+    /// [`crate::worker::approval_expiry`] 单一换算点；测试与装配侧断言用。
+    #[must_use]
+    pub fn approval_until(&self) -> Option<DateTime<Utc>> {
+        crate::worker::approval_expiry(self.cfg.wait_until_secs)
+    }
+
+    /// 入队一轮续跑 run：run_seq 递增（幂等键成分，仅 active 可 bump）→
+    /// 单轮预算取窄 → `NewRun`（input 携带 snake_case `goal_id`/`tenant_id`/
+    /// `text` 与 runLimits；`concurrency_key` 同会话串行）。返回 run_id。
+    ///
+    /// # Errors
+    ///
+    /// goal 非 active（`Conflict`）/ 行已被新目标覆盖（`Conflict`）/ store 写失败。
+    pub async fn enqueue_round(&self, goal: &GoalSnapshot, prompt: String) -> AppResult<String> {
+        let goal_uid = parse_uuid(&goal.goal_id, "goal_id")?;
+        // 归属解析（GoalSnapshot 不携带 tenant/owner 列——goals JOIN sessions）
+        let Some((tenant_id, owner_id)) = self.store.ownership(goal_uid).await? else {
+            return Err(AppError::Conflict(format!(
+                "goal {} 行不存在（可能已被新目标覆盖），无法入队续跑轮",
+                goal.goal_id
+            )));
+        };
+        let Some(run_seq) = self.store.bump_run_seq(goal_uid).await? else {
+            return Err(AppError::Conflict(format!(
+                "goal {} 非 active，不能入队续跑轮",
+                goal.goal_id
+            )));
+        };
+        let mut input = json!({
+            "text": prompt,
+            "goal_id": goal.goal_id,
+            "tenant_id": tenant_id.to_string(),
+        });
+        // 单轮硬顶随 runLimits 走（RunBudget serde camelCase——RunLimits::of_input
+        // 的读取口径）；unlimited 时省略键
+        let budget = round_budget(goal, &self.cfg);
+        if !budget.is_unlimited() {
+            input["runLimits"] = json!({ "budget": budget });
+        }
+        let run = NewRun::new(
+            self.cfg.queue.clone(),
+            tenant_id.to_string(),
+            owner_id.to_string(),
+            self.cfg.target.clone(),
+            input,
+        )
+        .with_session_id(goal.session_id.clone())
+        .with_idempotency_key(format!("goal:{}:{}", goal.goal_id, run_seq))
+        // 同会话轮串行：前序 run 未完结时后续排队（store 侧串行化）
+        .with_concurrency_key(format!("session:{}", goal.session_id), OnConflict::Enqueue)
+        .with_max_attempts(self.cfg.max_attempts);
+        match self
+            .runs
+            .enqueue(run)
+            .await
+            .map_err(|error| upstream("enqueue", error))?
+        {
+            Enqueued::Created(record) | Enqueued::Existing(record) => Ok(record.run_id),
+            Enqueued::Rejected { blocking_run_id } => Err(AppError::Conflict(format!(
+                "同会话 run {blocking_run_id} 未完成且并发策略拒绝，续跑轮未入队"
+            ))),
+        }
+    }
+}
+
+/// 解析 UUID 入参（`AppError::Invalid` 出口）。
+fn parse_uuid(value: &str, field: &str) -> AppResult<uuid::Uuid> {
+    uuid::Uuid::parse_str(value).map_err(|e| AppError::Invalid(format!("{field} 非法 UUID：{e}")))
+}
+
+impl GoalLifecycle {
+    /// 轮内净增量读取（on_usage 暂存相对已落库基线；停靠前记账用）。
+    fn peek_delta(&self, run_id: &str) -> i64 {
+        self.books
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+            .map(|book| book.usage.peek())
+            .unwrap_or_default()
+    }
+
+    /// 已落库基线读取（on_finished 的 delta 计算用）。
+    fn peek_committed(&self, run_id: &str) -> i64 {
+        self.books
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+            .map(|book| book.usage.peek_committed())
+            .unwrap_or_default()
+    }
+
+    /// 轮簿基线推进（两段式第二段：记账写库成功后调用；终态收尾以
+    /// `on_finished` 的 usage 参数为准）。
+    fn commit_usage(&self, run_id: &str, committed: i64) {
+        if let Some(book) = self
+            .books
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(run_id)
+        {
+            book.usage.commit_to(committed);
+        }
+    }
+
+    /// 停靠前记账的基线推进（推进到当前暂存累计——`RoundUsage::commit` 语义）。
+    fn commit_peeked(&self, run_id: &str) {
+        if let Some(book) = self
+            .books
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(run_id)
+        {
+            book.usage.commit();
+        }
+    }
+
+    /// 推送 goal 快照（失败 warn 不中断编排——推送是旁路）。
+    fn emit(&self, goal: &GoalSnapshot) {
+        if let Err(error) = self.sink.on_goal_updated(goal) {
+            tracing::warn!(error = %error, "GoalEventSink 推送失败（旁路）");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RunOutcomeSink 业务分派（worker 流终回调落点）
+// ---------------------------------------------------------------------------
+
+#[async_trait::async_trait]
+impl RunOutcomeSink for GoalLifecycle {
+    /// 轮开始：重置 per-run 轮簿（恢复轮 attempt>1 时同 run 再次进入——
+    /// 崩溃轮的暂存用量不结转，恢复轮从实际用量重新出发，缺口声明见模块注释）。
+    async fn on_started(&self, goal_ctx: &RunContext) -> AppResult<()> {
+        self.books
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(goal_ctx.run_id.clone(), RunBook::default());
+        Ok(())
+    }
+
+    /// 轮内 usage 累计暂存（RoundUsage；收尾/停靠回调消费，不落库）。
+    async fn on_usage(&self, goal_ctx: &RunContext, total_tokens: i64) -> AppResult<()> {
+        self.books
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(goal_ctx.run_id.clone())
+            .or_default()
+            .usage
+            .record(total_tokens);
+        Ok(())
+    }
+
+    /// 连击计数：`record_run_outcome`（CASE ④ 单语句）→ 达
+    /// `empty_run_blocked_threshold` 且仍 active → update(Blocked) + 推送
+    /// （**连击置 blocked**；判定后重读快照再置，幂等收敛——Task 4 审查备查②）。
+    async fn on_progress(&self, goal_ctx: &RunContext, made_progress: bool) -> AppResult<()> {
+        let Some(goal_id) = goal_ctx.goal_id.as_deref() else {
+            return Ok(());
+        };
+        let goal_uid = parse_uuid(goal_id, "goal_id")?;
+        let Some(snap) = self
+            .store
+            .record_run_outcome(goal_uid, made_progress)
+            .await?
+        else {
+            return Ok(());
+        };
+        if GoalStatus::parse(&snap.status) != Some(GoalStatus::Active) {
+            return Ok(()); // 非 active 行计数不动（CASE ④），不判 blocked
+        }
+        // threshold ≥1 由 from_section 校验；直构 0 视为「首轮即 blocked」语义边界
+        let used = i32::from(snap.consecutive_empty_runs);
+        let threshold = i32::try_from(self.cfg.empty_run_blocked_threshold).unwrap_or(i32::MAX);
+        if used < threshold {
+            return Ok(());
+        }
+        if let Some(blocked) = self
+            .store
+            .update(goal_uid, None, Some(GoalStatus::Blocked), None, None)
+            .await?
+        {
+            tracing::warn!(
+                goal_id,
+                consecutive_empty_runs = used,
+                "连击达阈值，goal 置 blocked 停链"
+            );
+            self.emit(&blocked);
+        }
+        Ok(())
+    }
+
+    /// 审批 hold 停靠回调（Task 8 档位分派）：框架侧共用同一停靠原语
+    /// （set_checkpoint(AwaitingApproval) + wait 由 worker 完成——差异仅在
+    /// 平台记录，即 goals 表）。停靠前先记账（on_usage 暂存消费点：停靠轮不发
+    /// `on_finished`，恢复轮从 commit 基线续计不重不漏）——两档一致。
+    ///
+    /// - **pause 默认档**（`wait_until_secs=None`）：`pause_for_approval`
+    ///   （reason = 触发命令文本，取目标描述保证审批卡可读）+ 推送 paused——
+    ///   「等人工」零资源形态，用户在场恢复重试时审批卡真正可见可批；
+    /// - **wait 可配档**（`Some(secs)`）：goals 保持 active 不 pause，只推当前
+    ///   快照——到期 `not_before` 自然恢复（框架语义）；decide 后 wake 提前
+    ///   唤醒（前置任务节点：http-api 路由层 decide 成功补 wake，合入前测试以
+    ///   decide+wake 等价路径先行，合入后 Task 10 端到端走真路由）。
+    async fn on_approval_held(
+        &self,
+        goal_ctx: &RunContext,
+        _fingerprints: Vec<String>,
+    ) -> AppResult<()> {
+        let Some(goal_id) = goal_ctx.goal_id.as_deref() else {
+            return Ok(());
+        };
+        let goal_uid = parse_uuid(goal_id, "goal_id")?;
+        // 停靠前记账（两段式：写库成功才 commit 基线；零增量不写）
+        let delta = self.peek_delta(goal_ctx.run_id.as_str());
+        if delta > 0 {
+            let (_, changed) = self
+                .store
+                .account_usage(
+                    goal_uid,
+                    delta,
+                    crate::status::AccountingMode::ActiveOrStopped,
+                    Some(goal_id),
+                )
+                .await?;
+            if changed {
+                self.commit_peeked(goal_ctx.run_id.as_str());
+            }
+        }
+        // wait 可配档：不改 goals 状态，只推当前快照（审批卡照常经既有事件
+        // 泵可见——ApprovalRequested SSE 入 session 通道）
+        if self.cfg.wait_until_secs.is_some() {
+            if let Some(active) = self.store.get(goal_uid).await? {
+                tracing::info!(goal_id, "审批 hold：wait 档保持 active 控时停靠");
+                self.emit(&active);
+            }
+            return Ok(());
+        }
+        // pause 默认档：仅 active 才写（CASE ② b：重复触发/已暂停/已终态 no-op 返回 None）
+        let Some(goal) = self.store.get(goal_uid).await? else {
+            return Ok(());
+        };
+        if let Some(paused) = self
+            .store
+            .pause_for_approval(goal_uid, &format!("无人值守轮等待审批：{}", goal.objective))
+            .await?
+        {
+            tracing::info!(goal_id, "审批 hold：goal 置 paused 等人工（pause 默认档）");
+            self.emit(&paused);
+        }
+        Ok(())
+    }
+
+    /// 终态收尾：两段式记账（`AccountingMode::ActiveOrStopped` 覆盖
+    /// active/budget_limited/paused/blocked 行收尾——连击置 blocked 先于本回调
+    /// 发生，blocked 行记账仍命中；complete 冻结行不补记）→ 续跑判定 → 推送。
+    /// 每 run 恰处理一次（重放被 finished 位拦截：不双计、不重复续跑）。
+    async fn on_finished(&self, goal_ctx: &RunContext, end: &RunEnd, usage: i64) -> AppResult<()> {
+        let Some(goal_id) = goal_ctx.goal_id.as_deref() else {
+            return Ok(()); // 非 goal run（Task 6 裸 enqueue 场景）：无业务分派
+        };
+        let goal_uid = parse_uuid(goal_id, "goal_id")?;
+        // 每 run 终态一次性（同 usage 重放在此拦截——记账与续跑均不重复）
+        {
+            let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
+            let book = books.entry(goal_ctx.run_id.clone()).or_default();
+            if book.finished {
+                tracing::warn!(
+                    run_id = %goal_ctx.run_id,
+                    "on_finished 重放拦截（已收尾），记账与续跑不重复"
+                );
+                return Ok(());
+            }
+            book.finished = true;
+        }
+        // 两段式记账：delta = 终态 usage − 已落库基线；恢复轮 usage 重新从零
+        // 累计可能出现负 delta（缺口声明——store 钳 0 短路，不回退已落库值）。
+        // Err 出口回滚 finished 位：commit 基线未推进，重试/重放（框架 requeue
+        // 同 run 或收尾补偿调用）不被置位拦截重新记账——本轮 usage 增量不丢；
+        // 置位在记账 await 期间仍成立（并发重放等待窗口不变）。
+        let delta = usage - self.peek_committed(goal_ctx.run_id.as_str());
+        let accounting = self
+            .store
+            .account_usage(
+                goal_uid,
+                delta,
+                crate::status::AccountingMode::ActiveOrStopped,
+                Some(goal_id),
+            )
+            .await;
+        let (snap, _) = match accounting {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(book) = self
+                    .books
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(goal_ctx.run_id.as_str())
+                {
+                    book.finished = false;
+                }
+                tracing::warn!(
+                    run_id = %goal_ctx.run_id,
+                    error = %error,
+                    "收尾记账失败，已回滚 finished 位等待重试/重放（基线未推进，增量不丢）"
+                );
+                return Err(error);
+            }
+        };
+        // 写库成功才推进基线（重放时 delta 归零，零增量短路天然幂等）
+        self.commit_usage(goal_ctx.run_id.as_str(), usage);
+        let Some(snap) = snap else {
+            return Ok(()); // goal 行已被新目标覆盖（create 覆盖 complete）：停链
+        };
+        // 续跑判定：Completed 且 active → enqueue 下一轮；其余终态停
+        if let RunEnd::Completed(result) = end
+            && GoalStatus::parse(&snap.status) == Some(GoalStatus::Active)
+        {
+            let last = result.get("text").and_then(Value::as_str);
+            let prompt = continuation_prompt(&snap, last);
+            match self.enqueue_round(&snap, prompt).await {
+                Ok(run_id) => {
+                    tracing::info!(goal_id, run_id, "完成轮续跑：下一轮已入队");
+                }
+                Err(error) => {
+                    // 记账已落库；续跑失败留 active goal 无排队轮（恢复入口挂
+                    // Task 9 装配：resume 对 active 补 enqueue 或 force 语义，
+                    // 当前版本需人工介入）
+                    tracing::warn!(goal_id, error = %error, "续跑入队失败（goal 保持 active）");
+                }
+            }
+        }
+        self.emit(&snap);
+        Ok(())
+    }
+}

@@ -3,7 +3,7 @@
 //   → Streamdown 块级 memo（Task 7）→ TanStack Virtual 虚拟滚动（Task 7）。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ApiClient } from '@/api/client';
-import type { EventDto, Page, SessionDto, SseEvent } from '@/api/types';
+import type { EventDto, GoalSnapshot, Page, SessionDto, SseEvent } from '@/api/types';
 import { replayToItems, useChatDispatch } from '@/state/chat';
 
 export function useSession(
@@ -39,6 +39,39 @@ export function useSession(
     };
   }, [client, sessionId, dispatch, tick]);
   return { session, reload };
+}
+
+/**
+ * goal 快照回读装载（Task 10）：挂载/会话切换 GET 一次（goals 表唯一事实源——
+ * goal 事件不落 session_events，重进经回读重建；后续实时性由 SSE GoalUpdated
+ * 经 reducer goal_updated 分支承担）。enabled=false（health capabilities 无 goal
+ * 能力位：未启用或装配降级）不请求——端点兜底 404，避免必然失败的噪音请求。
+ * 无 goal 时服务端以空信封 data={} 承载"未设置"语义 → 归一 null。
+ */
+export function useGoalSnapshot(client: ApiClient, sessionId: string, enabled: boolean): void {
+  const dispatch = useChatDispatch();
+  useEffect(() => {
+    if (!enabled) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const data = await client.httpFetch<GoalSnapshot | Record<string, never>>(
+          `/api/sessions/${sessionId}/goal`,
+        );
+        if (!alive) return;
+        const goal =
+          data !== null && typeof data === 'object' && 'goalId' in data
+            ? (data as GoalSnapshot)
+            : null;
+        dispatch({ type: 'goal_loaded', goal });
+      } catch {
+        // 回读失败不阻断会话页：状态卡降级为不显示，SSE 推送仍可补装载
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [client, sessionId, enabled, dispatch]);
 }
 
 export interface UseRunStreamResult {

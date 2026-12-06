@@ -27,7 +27,11 @@ fn executor_routes_to_adk_sandbox_enforcer() {
     //（旧三平台占位名 windows-restricted/bwrap/landlock/macos-seatbelt 形态已移除）
     let ex = SandboxExecutor::current();
     let name = ex.backend_name();
-    assert_eq!(ex.available(), name != "unavailable", "探测与后端名必须一致");
+    assert_eq!(
+        ex.available(),
+        name != "unavailable",
+        "探测与后端名必须一致"
+    );
     if ex.available() {
         assert!(
             matches!(name, "bubblewrap" | "seatbelt" | "restricted-token"),

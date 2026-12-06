@@ -13,3 +13,5 @@ apps/desktop/src-tauri/gen/
 
 # solo 零配置 SQLite 默认落盘（本机冒烟产物，不入库）
 /adk-agent.db*
+# goal run store 默认数据目录（ADK_DATA_DIR 未设时的运行/冒烟产物，不入库）
+/data/

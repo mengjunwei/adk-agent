@@ -43,5 +43,7 @@ pub fn normalize_max_chars(n: Option<u32>) -> u32 {
 
 /// LIKE 转义（ESCAPE '\\'）。
 pub fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
