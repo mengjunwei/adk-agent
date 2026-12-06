@@ -340,6 +340,8 @@ fn ctx(run_id: &str, goal_id: &str, session: &str) -> RunContext {
         tenant_id: Some(TENANT.into()),
         user_id: USER.into(),
         session_id: Some(session.into()),
+        // goal 形态（lifecycle enqueue）不带 source 判别键——缺省 None 兼容
+        source: None,
     }
 }
 

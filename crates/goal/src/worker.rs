@@ -236,6 +236,11 @@ pub struct RunContext {
     pub user_id: String,
     /// 绑定会话（无人值守 run 必绑）。
     pub session_id: Option<String>,
+    /// run 来源判别（consume run input 契约，goal P2 Task 5）：`input.source`
+    /// 解析——`None` = goal 既有形态（缺省兼容）；`Some("board")` = board
+    /// consume run。仅可观测与对齐节落地：业务分派按 `goal_id` 判别不变
+    /// （无 `goal_id` 的 run 全跳过业务分派），source 不参与路由。
+    pub source: Option<String>,
 }
 
 /// 从 run record 解析 goal 定位。
@@ -254,6 +259,11 @@ fn run_context(record: &adk_core::RunRecord) -> RunContext {
             .map(str::to_owned),
         user_id: record.user_id.clone(),
         session_id: record.session_id.clone(),
+        source: record
+            .input
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
 }
 
