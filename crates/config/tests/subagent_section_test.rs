@@ -35,7 +35,9 @@ fn subagent_section_defaults() {
     assert_eq!(s.sweep_interval_secs, 60, "sweep 周期默认 60 秒");
 }
 
-/// 用例 2：TOML 覆盖全部字段生效（figment 分层回归）。
+/// 用例 2：TOML 覆盖全部字段生效（figment 分层回归）。max_depth = 2 仅验证
+/// **解析面**（load 接受任意值）——启动校验面 `AppConfig::validate` 对 >1 拒绝，
+/// 见下方用例 3（解析/校验分层，与既有分层语义一致）。
 #[test]
 fn subagent_section_overrides_from_toml() {
     let cfg = load_str(
@@ -57,4 +59,31 @@ fn subagent_section_overrides_from_toml() {
     assert_eq!(s.notice_max_chars, 800);
     assert_eq!(s.orphan_ttl_secs, 300);
     assert_eq!(s.sweep_interval_secs, 30);
+}
+
+/// 用例 3：validate 启动校验——max_depth > 1 拒（V1 单层嵌套：host depth 判定是
+/// subagent- 前缀二值形态，>1 无表达面属配置死路）；默认档与显式 1 均通过。
+#[test]
+fn subagent_section_validate_limits_max_depth() {
+    // >1：启动报 Invalid，错误消息点名 max_depth
+    let bad = load_str("validate-depth2", "[subagent]\nmax_depth = 2\n");
+    let err = match bad.validate() {
+        Err(e) => e,
+        Ok(_) => panic!("max_depth=2 应被 validate 拒绝（V1 单层嵌套）"),
+    };
+    assert!(
+        err.to_string().contains("max_depth"),
+        "错误消息应点名 max_depth，实际 {err}"
+    );
+    // 默认档（无段）与显式 1：通过
+    let ok_default = load_str("validate-default", "");
+    assert!(
+        ok_default.validate().is_ok(),
+        "默认 max_depth=1 应通过 validate"
+    );
+    let ok_one = load_str("validate-depth1", "[subagent]\nmax_depth = 1\n");
+    assert!(
+        ok_one.validate().is_ok(),
+        "显式 max_depth=1 应通过 validate"
+    );
 }

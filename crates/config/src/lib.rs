@@ -251,6 +251,25 @@ impl Default for SubagentSection {
     }
 }
 
+impl SubagentSection {
+    /// 装配校验：`max_depth` 仅允许 1。V1 host 的 depth 判定是 subagent- 前缀
+    /// 二值形态（顶层父 depth=1 / 嵌套请求 depth=2），不随代际累加——`max_depth`
+    /// 配 >1 无表达面（配置死路），启动即拒。多级树扩展留后续批次，届时 depth
+    /// 判定与本上限同步放开。
+    ///
+    /// # Errors
+    /// `max_depth > 1` 时 `AppError::Invalid`。
+    pub fn validate(&self) -> AppResult<()> {
+        if self.max_depth > 1 {
+            return Err(AppError::Invalid(format!(
+                "[subagent] max_depth 仅支持 1（V1 单层嵌套，禁多级树），实际 {}",
+                self.max_depth
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct AppConfig {
@@ -331,6 +350,8 @@ pub fn load<'a>(path: impl Into<Option<&'a str>>) -> AppResult<AppConfig> {
 impl AppConfig {
     /// profile × 段交叉校验：不匹配段的组合启动报错（不静默忽略）。
     pub fn validate(&self) -> AppResult<()> {
+        // subagent 段：max_depth ≤ 1（V1 单层嵌套——>1 为配置死路，随 profile 校验前置）
+        self.subagent.validate()?;
         match self.profile {
             Profile::Solo => {
                 if self.cluster.is_some() {

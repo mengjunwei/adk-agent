@@ -21,7 +21,7 @@ use adk_core::{
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
-use adk_session::{GetRequest, SessionService as _, SqliteRunStore};
+use adk_session::{GetRequest, ListRequest, SessionService as _, SqliteRunStore};
 use config::StorageSection;
 use config::SubagentSection;
 use futures::StreamExt;
@@ -303,6 +303,23 @@ async fn runs_of(fx: &Fixture, session_id: &str) -> Vec<adk_core::RunRecord> {
     )
 }
 
+/// 数 (tenant, user) 名下未归档会话数（session-store list 过滤口径）——夹具不建
+/// 父会话，计数即子会话数（重放孤儿子会话检测面）。
+async fn count_sessions(fx: &Fixture) -> usize {
+    let sessions = must_adk(
+        fx.sessions
+            .list(ListRequest {
+                app_name: fx.tenant.to_string(),
+                user_id: fx.user.to_string(),
+                limit: None,
+                offset: None,
+            })
+            .await,
+        "sessions list",
+    );
+    sessions.len()
+}
+
 // ---------------------------------------------------------------------------
 // 用例 1：start 建子会话 + enqueue 首轮 + sink.on_started
 // ---------------------------------------------------------------------------
@@ -515,6 +532,56 @@ async fn start_idempotent_by_start_key() {
         1,
         "重放路径不应再次发 started 事件"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 用例 4b：重放在副作用之前短路（tracker 不重复 carve、无孤儿子会话）——
+// start_key 预检修复面（审查 M1）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_replay_does_not_recarve_or_orphan_session() {
+    let fx = fixture().await;
+    let tracker = Arc::new(BudgetTracker::new(RunBudget::new().max_model_calls(10)));
+    let r1 = must_adk(
+        fx.host
+            .start(
+                SubagentStart::new(parent_of(&fx), SubagentRequest::new("首启"))
+                    .with_idempotency_key("k-re")
+                    .with_tracker(tracker.clone()),
+            )
+            .await,
+        "start 首启",
+    );
+    let budget_before = tracker.remaining().max_model_calls;
+    let sessions_before = count_sessions(&fx).await;
+    assert_eq!(budget_before, Some(5), "首启 carve 对半后父剩余 5");
+    assert_eq!(sessions_before, 1, "首启只建 1 个子会话");
+
+    // 同 start_key 重放（crash replay 形态）
+    let r2 = must_adk(
+        fx.host
+            .start(
+                SubagentStart::new(parent_of(&fx), SubagentRequest::new("重放"))
+                    .with_idempotency_key("k-re")
+                    .with_tracker(tracker.clone()),
+            )
+            .await,
+        "start 重放",
+    );
+    assert_eq!(r2.id, r1.id, "重放应返回同一子代理");
+    assert_eq!(
+        tracker.remaining().max_model_calls,
+        budget_before,
+        "重放不得重复 carve（预检在副作用前短路）"
+    );
+    assert_eq!(
+        count_sessions(&fx).await,
+        sessions_before,
+        "重放不得新建孤儿子会话"
+    );
+    let runs = runs_of(&fx, &r1.session_id).await;
+    assert_eq!(runs.len(), 1, "重放不得重复 enqueue 首轮");
 }
 
 // ---------------------------------------------------------------------------

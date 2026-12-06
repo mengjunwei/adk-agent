@@ -31,12 +31,16 @@
 //!
 //! ============ start 治理顺序 ============
 //!
-//! 校验（Fork 拒 / depth > max_depth 拒 / 未知 target 拒 / 每父会话活跃数 ≥
-//! max_running 拒，全部 `subagent.refused`）→ 预算 carve（tracker Some →
-//! `BudgetTracker::carve` 透传 ResourceExhausted；None → ask or unlimited）→ 子会话
-//! get-or-create → launch 登记（start_key UNIQUE 冲突回读既有 → 派生返回，幂等）→
-//! 首轮 enqueue（input 内嵌 launch serde + runLimits{budget, allowedTools}；
-//! `idempotency_key = subagent-start:{start_key}`）→ sink.on_started → 派生返回。
+//! 校验（Fork 拒 / depth > max_depth 拒 / 未知 target 拒 / scope 事实源 UUID 解析，
+//! 全部 `subagent.refused`/`invalid_argument`）→ **start_key 幂等预检**（crash replay
+//! 重放在一切副作用之前短路回读——carve/子会话/登记均在预检未命中之后，同 start_key
+//! 串行重试零重复扣预算、零孤儿子会话）→ 每父会话活跃上限（`subagent.refused`）→
+//! 预算 carve（tracker Some → `BudgetTracker::carve` 透传 ResourceExhausted；
+//! None → ask or unlimited）→ 子会话 get-or-create → launch 登记（start_key
+//! UNIQUE 冲突回读既有 → 派生返回，兜底并发同 key 双发窗口——deviations 见
+//! 修复轮报告）→ 首轮 enqueue（input 内嵌 launch serde + runLimits{budget,
+//! allowedTools}；`idempotency_key = subagent-start:{start_key}`）→ sink.on_started
+//! → 派生返回。
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -254,7 +258,7 @@ impl PlatformSubagentHost {
         let Some(row) = row else {
             return Err(subagent_not_found(id));
         };
-        if !row_in_scope(&row, scope) {
+        if !row_in_scope(&row, scope, scope_tenant(scope)) {
             return Err(subagent_not_found(id));
         }
         let launch = row_to_launch(&row).map_err(store_adk)?;
@@ -498,6 +502,25 @@ impl SubagentHost for PlatformSubagentHost {
                 ),
             )
         })?;
+        // —— start_key 幂等预检（重放路径短路）：crash replay 的串行重试在一切
+        // 副作用（carve / 子会话 ensure_session / 登记 / enqueue）之前回读既有
+        // 登记派生返回。若无此预检，重放会走到下方 insert 冲突才检出——途中已
+        // (a) 重复扣父预算（tracker 在场时每次重试吞一份 slice）(b) 用新
+        // Uuid::now_v7() 建永不被引用的孤儿子会话行。derive None（首次尚未
+        // enqueue 的残条）→ not_found，与 insert 冲突兜底路径同语义（sweeper
+        // 清理残条释放幂等键）。并发同 key 双发窗口由 insert UNIQUE 冲突兜底
+        //（串行 crash replay 是主场景，双发时后到者仍会在 insert 前多 carve
+        // 一份——病态场景留痕，见修复轮报告 deviations）。
+        if let Some(key) = &start.idempotency_key {
+            let existing = self.launches.by_start_key(key).await.map_err(store_adk)?;
+            if let Some(row) = existing {
+                let launch = row_to_launch(&row).map_err(store_adk)?;
+                return self
+                    .derive(&launch)
+                    .await?
+                    .ok_or_else(|| subagent_not_found(&row.id));
+            }
+        }
         // 每父会话活跃上限（登记序遍历派生，非终态计数）
         let active = self.active_count(parent_session).await?;
         if active >= self.cfg.max_running {
@@ -581,7 +604,7 @@ impl SubagentHost for PlatformSubagentHost {
         let Some(row) = self.launches.get(id).await.map_err(store_adk)? else {
             return Ok(None);
         };
-        if !row_in_scope(&row, scope) {
+        if !row_in_scope(&row, scope, scope_tenant(scope)) {
             return Ok(None);
         }
         let launch = row_to_launch(&row).map_err(store_adk)?;
@@ -607,8 +630,9 @@ impl SubagentHost for PlatformSubagentHost {
             .await
             .map_err(store_adk)?;
         let mut out = Vec::new();
+        let tenant = scope_tenant(scope);
         for row in &rows {
-            if !row_in_scope(row, scope) {
+            if !row_in_scope(row, scope, tenant) {
                 continue;
             }
             let launch = row_to_launch(row).map_err(store_adk)?;
@@ -649,6 +673,10 @@ impl SubagentHost for PlatformSubagentHost {
         {
             SteerAttempt::Delivered { steer_id } => Ok(FollowUp::Steered {
                 steer_id,
+                // run_id 取 locate 时点的 latest——错位窗口留痕：旧轮 Running 且新
+                // follow-up 已排队的间隙中 latest 可能指向排队新 run 而非实际注入
+                // 的活跃旧轮；事件回放的稳定键是 steer_id（框架 SteeringMarker），
+                // run_id 仅最佳努力指向，不作为回放依据。
                 run_id: latest.run_id.clone(),
             }),
             // NoActiveRun / Rejected 统一 Queued 兜底（deviations ⑦）；Rejected 警告留痕
@@ -724,14 +752,21 @@ fn with_launch_fields(
     })
 }
 
+/// scope 租户 UUID 预解析（identity_of 口径；None = scope.app_name 非 UUID 串——
+/// 全部行均不命中）。get/locate 单行调用就地取用；list 在循环外解析一次传入，
+/// 避免逐行重复 parse。
+fn scope_tenant(scope: &SubagentScope) -> Option<Uuid> {
+    Uuid::parse_str(&scope.app_name).ok()
+}
+
 /// launches 行归属四键校验（模块头注"分域语义"表）：tenant + parent session +
-/// 行内 parent 明细 app/user 三元组比对 scope。
-fn row_in_scope(row: &LaunchRow, scope: &SubagentScope) -> bool {
+/// 行内 parent 明细 app/user 三元组比对 scope。`tenant` 为 [`scope_tenant`]
+/// 预解析结果。
+fn row_in_scope(row: &LaunchRow, scope: &SubagentScope, tenant: Option<Uuid>) -> bool {
     row.parent.app_name == scope.app_name
         && row.parent.user_id == scope.user_id
         && row.parent_session_id.to_string() == scope.session_id
-        // tenant 双键：scope.app_name 即业务租户 UUID 串（identity_of 平台口径）
-        && Uuid::parse_str(&scope.app_name).is_ok_and(|tenant| tenant == row.tenant_id)
+        && tenant.is_some_and(|tenant| tenant == row.tenant_id)
 }
 
 /// LaunchStore（util AppError 出口）→ adk 错误收敛：Invalid → InvalidInput，
@@ -779,25 +814,29 @@ mod tests {
             created_at: chrono::Utc::now(),
         };
         let scope = SubagentScope::new(tenant.to_string(), "u-1", session.to_string());
-        assert!(row_in_scope(&row, &scope));
+        assert!(row_in_scope(&row, &scope, scope_tenant(&scope)));
         // 跨 tenant 的 scope（app 非 UUID 串 / 不同 UUID）
         assert!(!row_in_scope(
             &row,
-            &SubagentScope::new("app", "u-1", session.to_string())
+            &SubagentScope::new("app", "u-1", session.to_string()),
+            Some(tenant)
         ));
+        let other_tenant_scope =
+            SubagentScope::new(Uuid::now_v7().to_string(), "u-1", session.to_string());
         assert!(!row_in_scope(
             &row,
-            &SubagentScope::new(Uuid::now_v7().to_string(), "u-1", session.to_string())
+            &other_tenant_scope,
+            scope_tenant(&other_tenant_scope)
         ));
         // 跨 user / 跨 session
         assert!(!row_in_scope(
             &row,
-            &SubagentScope::new(tenant.to_string(), "u-2", session.to_string())
+            &SubagentScope::new(tenant.to_string(), "u-2", session.to_string()),
+            Some(tenant)
         ));
-        assert!(!row_in_scope(
-            &row,
-            &SubagentScope::new(tenant.to_string(), "u-1", Uuid::now_v7().to_string())
-        ));
+        let other_session_scope =
+            SubagentScope::new(tenant.to_string(), "u-1", Uuid::now_v7().to_string());
+        assert!(!row_in_scope(&row, &other_session_scope, Some(tenant)));
     }
 
     /// with_launch_fields：depth/notifyParent/startKey 注入后 serde 往返保真。

@@ -174,8 +174,9 @@ impl LaunchStore {
             .map(|_| ())
     }
 
-    /// 按 start_key 读登记行（insert 冲突回读内部路径）。
-    async fn by_start_key(&self, start_key: &str) -> AppResult<Option<LaunchRow>> {
+    /// 按 start_key 读登记行（host start 幂等预检路径 + insert 冲突回读内部路径——
+    /// 预检在 carve/子会话副作用之前短路 crash replay 重放）。
+    pub async fn by_start_key(&self, start_key: &str) -> AppResult<Option<LaunchRow>> {
         self.select_one(
             format!("SELECT {COLS} FROM subagent_launches WHERE start_key = {{0}} LIMIT 1"),
             &[Value::String(Some(start_key.to_string()))],
