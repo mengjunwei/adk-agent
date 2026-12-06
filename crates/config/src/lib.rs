@@ -148,7 +148,7 @@ impl Default for GoalSection {
     fn default() -> Self {
         Self {
             enabled: false, // 未显式开启即禁用（写段不等于开启）
-            queue: "goals".into(),
+            queue: "tasks".into(), // 中性队列名：goal/scheduler 共享同一 worker（2026-12-06 对齐裁定）
             workers: 1,
             lease_ttl_secs: 30,
             poll_interval_ms: 500,
