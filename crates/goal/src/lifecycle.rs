@@ -3,7 +3,8 @@
 //!
 //! 编排链：`start_goal`（建 goal + 预建会话 + 首轮 enqueue）→ worker claim 执行 →
 //! sink 回调（`on_usage` 轮内暂存 / `on_progress` 连击计数达阈值置 blocked /
-//! `on_approval_held` pause 档停靠 / `on_finished` 两段式收尾记账 + 续跑判定）→
+//! `on_approval_held` 审批档位分派（Task 8：pause 默认档置 paused 等人工 /
+//! wait 可配档保持 active 控时停靠）/ `on_finished` 两段式收尾记账 + 续跑判定）→
 //! 续跑 enqueue（单轮预算取窄随 runLimits 走 + `concurrency_key` 同会话串行）。
 //!
 //! 续跑判定表（计划 Step 3 口径）：
@@ -29,6 +30,7 @@ use std::time::Duration;
 
 use adk_core::{DurableRunStore, Enqueued, NewRun, OnConflict, RunBudget};
 use adk_session::{CreateRequest, SessionService};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use util::{AppError, AppResult};
 use wire::dto::GoalSnapshot;
@@ -216,6 +218,14 @@ impl GoalLifecycle {
         Ok(Some(resumed))
     }
 
+    /// 审批停靠 wait 参数（档位→wait 参数；pause 默认档=None / wait 可配档=
+    /// Some(now+expires)）。与 worker 停靠分支同源消费
+    /// [`crate::worker::approval_expiry`] 单一换算点；测试与装配侧断言用。
+    #[must_use]
+    pub fn approval_until(&self) -> Option<DateTime<Utc>> {
+        crate::worker::approval_expiry(self.cfg.wait_until_secs)
+    }
+
     /// 入队一轮续跑 run：run_seq 递增（幂等键成分，仅 active 可 bump）→
     /// 单轮预算取窄 → `NewRun`（input 携带 snake_case `goal_id`/`tenant_id`/
     /// `text` 与 runLimits；`concurrency_key` 同会话串行）。返回 run_id。
@@ -401,10 +411,18 @@ impl RunOutcomeSink for GoalLifecycle {
         Ok(())
     }
 
-    /// 审批 hold 停靠：pause 默认档（本任务形态；wait 档分派 Task 8 接管）——
-    /// 停靠前先记账（on_usage 暂存消费点：停靠轮不发 on_finished，恢复轮从
-    /// commit 基线续计不重不漏），再 `pause_for_approval`（reason = 触发命令
-    /// 文本，取目标描述保证审批卡可读）+ 推送。
+    /// 审批 hold 停靠回调（Task 8 档位分派）：框架侧共用同一停靠原语
+    /// （set_checkpoint(AwaitingApproval) + wait 由 worker 完成——差异仅在
+    /// 平台记录，即 goals 表）。停靠前先记账（on_usage 暂存消费点：停靠轮不发
+    /// `on_finished`，恢复轮从 commit 基线续计不重不漏）——两档一致。
+    ///
+    /// - **pause 默认档**（`wait_until_secs=None`）：`pause_for_approval`
+    ///   （reason = 触发命令文本，取目标描述保证审批卡可读）+ 推送 paused——
+    ///   「等人工」零资源形态，用户在场恢复重试时审批卡真正可见可批；
+    /// - **wait 可配档**（`Some(secs)`）：goals 保持 active 不 pause，只推当前
+    ///   快照——到期 `not_before` 自然恢复（框架语义）；decide 后 wake 提前
+    ///   唤醒（前置任务节点：http-api 路由层 decide 成功补 wake，合入前测试以
+    ///   decide+wake 等价路径先行，合入后 Task 10 端到端走真路由）。
     async fn on_approval_held(
         &self,
         goal_ctx: &RunContext,
@@ -430,10 +448,19 @@ impl RunOutcomeSink for GoalLifecycle {
                 self.commit_peeked(goal_ctx.run_id.as_str());
             }
         }
+        // wait 可配档：不改 goals 状态，只推当前快照（审批卡照常经既有事件
+        // 泵可见——ApprovalRequested SSE 入 session 通道）
+        if self.cfg.wait_until_secs.is_some() {
+            if let Some(active) = self.store.get(goal_uid).await? {
+                tracing::info!(goal_id, "审批 hold：wait 档保持 active 控时停靠");
+                self.emit(&active);
+            }
+            return Ok(());
+        }
+        // pause 默认档：仅 active 才写（CASE ② b：重复触发/已暂停/已终态 no-op 返回 None）
         let Some(goal) = self.store.get(goal_uid).await? else {
             return Ok(());
         };
-        // 仅 active 才写（CASE ② b：重复触发/已暂停/已终态 no-op 返回 None）
         if let Some(paused) = self
             .store
             .pause_for_approval(goal_uid, &format!("无人值守轮等待审批：{}", goal.objective))

@@ -247,7 +247,8 @@ async fn seed_tenant_user(db: &db_core::Database) {
     }
 }
 
-/// 生命周期测试配置（threshold=3 锁连击置 blocked 断言；target 装配覆写）。
+/// 生命周期测试配置（threshold=3 锁连击置 blocked 断言；target 装配覆写；
+/// wait_until_secs=None = pause 默认档——Task 8 档位分派的基线形态）。
 fn lc_cfg() -> GoalWorkerConfig {
     GoalWorkerConfig {
         queue: QUEUE.into(),
@@ -259,6 +260,7 @@ fn lc_cfg() -> GoalWorkerConfig {
         empty_run_blocked_threshold: 3,
         run_budget: GoalRunBudget::default(),
         target: AGENT.into(),
+        wait_until_secs: None,
     }
 }
 

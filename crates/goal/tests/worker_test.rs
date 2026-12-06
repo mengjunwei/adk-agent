@@ -276,7 +276,8 @@ fn make_worker(rig: &Rig, cfg: GoalWorkerConfig) -> GoalWorker {
     }
 }
 
-/// 常规测试配置（heartbeat < ttl 满足；poll 极短加速空闲轮；编排字段取默认档）。
+/// 常规测试配置（heartbeat < ttl 满足；poll 极短加速空闲轮；编排字段取默认档；
+/// wait_until_secs=None = pause 默认档——Task 8 档位分派的基线形态）。
 fn fast_cfg(worker_id: &str) -> GoalWorkerConfig {
     GoalWorkerConfig {
         queue: QUEUE.into(),
@@ -288,6 +289,7 @@ fn fast_cfg(worker_id: &str) -> GoalWorkerConfig {
         empty_run_blocked_threshold: 3,
         run_budget: GoalRunBudget::default(),
         target: AGENT.into(),
+        wait_until_secs: None,
     }
 }
 

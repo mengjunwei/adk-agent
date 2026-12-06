@@ -5,6 +5,14 @@
 //! 租约失守即停笔）→ pump 事件流 → 停靠（审批 hold）或 finish（终态）。
 //! 业务分派经 [`RunOutcomeSink`] 注入（Task 7 实现消费；worker 本体只管 run 生命周期）。
 //!
+//! 审批无人值守档（Task 8）：两档共用框架同一停靠原语（set_checkpoint
+//! (AwaitingApproval) + wait），差异仅在 wait 参数与 checkpoint `expires_at`——
+//! pause 默认档（[`GoalWorkerConfig::wait_until_secs`] = None）无时限等人工
+//! wake；wait 可配档（Some(secs)）控时，超时 `not_before` 到期自然恢复。
+//! 恢复链前提：decide 成功后须 `wake(run_id)`——前置任务节点（http-api 路由层
+//! decide 补 wake）合入前，测试以 decide+wake 等价路径先行（spike
+//! `approve_and_wake` 模式）。
+//!
 //! spike → 产品化差异点落地：
 //! ① 错误出口 `AppError`/`AppResult`；stale_epoch 以 `RUN_STALE_EPOCH_CODE` 显式
 //!    分类后本轮放弃（不写 finish——fencing 语义）；
@@ -32,6 +40,7 @@ use adk_core::{
 };
 use adk_runner::Runner;
 use adk_session::SessionService;
+use chrono::{DateTime, Utc};
 use config::GoalSection;
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -49,6 +58,17 @@ pub(crate) fn upstream(op: &'static str, error: AdkError) -> AppError {
 /// 一律停笔不写结果（原型测试 2 结论防泄漏）。
 fn is_lease_lost(error: &AdkError) -> bool {
     error.code == adk_core::run_store::RUN_STALE_EPOCH_CODE
+}
+
+/// 审批停靠到期时间换算（档位→wait 参数，Task 8 两档共用单一换算点）：
+/// `None` = pause 默认档（checkpoint `expires_at=None` + `wait(epoch, None)`——
+/// not_before 恒 NULL，claim 的 waiting 候选永不命中，仅 decide 后 wake 置
+/// not_before=now 唤醒）；`Some(at)` = wait 可配档（checkpoint 携带到期时间 +
+/// `wait(epoch, Some(at))`——not_before 到期自然重新成为 claim 候选）。
+/// [`crate::lifecycle::GoalLifecycle::approval_until`] 与 worker 停靠分支同源消费。
+pub(crate) fn approval_expiry(wait_until_secs: Option<u64>) -> Option<DateTime<Utc>> {
+    wait_until_secs
+        .map(|secs| Utc::now() + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)))
 }
 
 /// sink 回调失败不中断 run 生命周期（记账/推送侧问题记 warn，由装配层感知）。
@@ -94,6 +114,12 @@ pub struct GoalWorkerConfig {
     /// 仅 `adk_runs.target` 记录字段——装配层可用 [`Self::with_target`] 覆写，
     /// from_section 默认 [`DEFAULT_TARGET`]）。
     pub target: String,
+    /// 审批停靠时限（秒）：`None` = pause 默认档（`wait(epoch, None)` 无时限，
+    /// 仅 decide 后 wake 唤醒——等人工）；`Some(secs)` = wait 可配档
+    /// （`wait(epoch, Some(now+secs))` 控时，超时 not_before 到期自然恢复）。
+    /// 档位经 [`GoalWorkerConfig::from_section`] 按 `approval_mode` 换算
+    /// （Task 8：两档共用框架同一停靠原语，差异仅在平台记录——goals 表）。
+    pub wait_until_secs: Option<u64>,
 }
 
 impl GoalWorkerConfig {
@@ -148,6 +174,11 @@ impl GoalWorkerConfig {
             empty_run_blocked_threshold: section.empty_run_blocked_threshold,
             run_budget: section.run_budget,
             target: DEFAULT_TARGET.to_string(),
+            // 审批档位换算（Task 8）：Pause→None（无时限等人工）/ Wait→Some
+            wait_until_secs: match section.approval_mode {
+                config::GoalApprovalMode::Pause => None,
+                config::GoalApprovalMode::Wait => Some(section.wait_expires_secs),
+            },
         })
     }
 
@@ -644,13 +675,16 @@ impl GoalWorker {
 
         // 审批 hold：先记 checkpoint 再停靠（wait 与 shutdown 竞——关停打断时
         // run 已 Waiting+checkpoint，恢复走审批恢复路径，停靠本身是安全态）。
+        // 档位差异（Task 8）：pause 默认档 expires_at=None + wait(None) 无时限等
+        // 人工 wake；wait 可配档 expires_at=now+secs + wait(Some) 控时自然恢复。
         if let Some(request) = pending_confirmation {
             let fingerprints = vec![request.fingerprint()];
+            let expires_at = approval_expiry(self.cfg.wait_until_secs);
             let checkpoint = RunCheckpointRef::AwaitingApproval {
                 session_id: session_id.clone(),
                 invocation_id: None,
                 fingerprints: fingerprints.clone(),
-                expires_at: None,
+                expires_at,
             };
             self.store
                 .set_checkpoint(&run_id, epoch, checkpoint)
@@ -664,10 +698,14 @@ impl GoalWorker {
             tracing::info!(
                 run_id = %run_id,
                 fingerprints = fingerprints.len(),
+                wait_until_secs = ?self.cfg.wait_until_secs,
                 "审批 hold：停靠等待决定"
             );
+            // wait 是非阻塞单条 UPDATE（置 waiting + not_before=until）：pause 档
+            // not_before 恒 NULL 只能被 wake 唤醒；wait 档到期自然恢复。select 仅
+            // 防御关停打断的写窗口。
             tokio::select! {
-                waited = self.store.wait(&run_id, epoch, None) => {
+                waited = self.store.wait(&run_id, epoch, expires_at) => {
                     waited.map_err(|error| upstream("wait", error))?;
                 }
                 _ = shutdown.cancelled() => {}
