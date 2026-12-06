@@ -73,7 +73,9 @@ impl Tool for AskUserTool {
                 let store = Arc::clone(store);
                 match hold_or_take_decision(store, pending, request, |a| ctx.set_actions(a)).await?
                 {
-                    Some(tools::ApprovalDecision::Approve) => Ok(json!({
+                    // answer 文本消费归 goal P2 Task 3（恢复轮重入注入工具结果）；
+                    // 本形态当前占位语义不变（answer=None 纯批准与 Some 等效占位）
+                    Some(tools::ApprovalDecision::Approve { .. }) => Ok(json!({
                         "status": "ok",
                         "answer": "The user has confirmed",
                         "question": question,

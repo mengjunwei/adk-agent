@@ -1142,7 +1142,11 @@ impl adk_core::Tool for ApprovalShellTool {
                 match tools::hold_or_take_decision(store, pending, request, |a| ctx.set_actions(a))
                     .await?
                 {
-                    Some(tools::ApprovalDecision::Approve) => self.inner.execute(ctx, args).await,
+                    // shell 忽略 answer 文本（answer=None 纯批准与 Some 等效——文本
+                    // 载体只服务 ask_user，goal P2 Task 1 决定面扩形态的编译同步点）
+                    Some(tools::ApprovalDecision::Approve { .. }) => {
+                        self.inner.execute(ctx, args).await
+                    }
                     Some(tools::ApprovalDecision::Deny { reason }) => {
                         Err(adk_tool_error(&format!("shell 命令被人工拒绝：{reason}")))
                     }
@@ -1556,7 +1560,7 @@ mod tests {
         .unwrap_or_else(|| panic!("预登记失败"));
         assert!(
             tools::ApprovalStore::decide_by_call(gate.as_ref(), "call-early", {
-                tools::ApprovalDecision::Approve
+                tools::ApprovalDecision::Approve { answer: None }
             })
             .await
             .ok()

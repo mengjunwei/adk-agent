@@ -262,6 +262,7 @@ impl GoalLifecycle {
     /// - pause 默认档停靠轮 `not_before=NULL` 只能被 wake 唤醒（worker.rs:719 停靠
     ///   语义）——本钩子是该档审批决定后的唯一自动恢复入口；
     /// - wait 可配档提前于 `not_before` 自然到期恢复。
+    ///
     /// 只 wake Waiting：Queued 本就待认领；Running 由桥轮询通道消费决定（无需
     /// wake_pending 信号）；终态 wake 在 store 侧为 no-op 但不值得一次往返。
     /// 单轮 wake 失败（并发取消/清理的 `RUN_NOT_FOUND`）不中断其余轮——审批写回

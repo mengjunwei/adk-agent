@@ -356,8 +356,9 @@ pub async fn approve(
         return receipt();
     };
     // wire ApprovalDecision{approval_id, approved, note} → tools::ApprovalDecision 映射
+    // （note→answer 文本映射归 goal P2 Task 2；本形态 answer=None 纯批准语义不变）
     let decision = if body.approved {
-        tools::ApprovalDecision::Approve
+        tools::ApprovalDecision::Approve { answer: None }
     } else {
         tools::ApprovalDecision::Deny {
             reason: body.note.clone().unwrap_or_else(|| "User declined".into()),
@@ -449,7 +450,11 @@ async fn wake_parked_after_decide(state: &AppState, session_id: Uuid) {
     let Some(goal) = state.goal.as_ref() else {
         return;
     };
-    match goal.lifecycle.wake_session_parked(&session_id.to_string()).await {
+    match goal
+        .lifecycle
+        .wake_session_parked(&session_id.to_string())
+        .await
+    {
         Ok(n) if n > 0 => {
             tracing::info!(session = %session_id, woken = n, "审批决定后唤醒停靠轮");
         }

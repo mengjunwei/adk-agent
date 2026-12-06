@@ -558,7 +558,10 @@ async fn approval_bridge_polls_store_and_resolves_decision() {
     let request_id = request_id.unwrap_or_else(|| panic!("桥必须先把确认登记为 pending"));
     // REST approve 回填 → 桥轮询取到 → 返回 Approve
     let ok = store
-        .decide(request_id, tools::ApprovalDecision::Approve)
+        .decide(
+            request_id,
+            tools::ApprovalDecision::Approve { answer: None },
+        )
         .await
         .unwrap_or_else(|e| panic!("decide 失败：{e}"));
     assert!(ok, "存在的 request_id 回填应成功");
@@ -612,13 +615,16 @@ async fn approval_bridge_resolves_decision_via_call_id() {
     assert!(seen, "桥必须先按 call_id 登记 pending");
     // 查无的 call_id 回填落 false（4101 幂等语义）
     let miss = store
-        .decide_by_call("call-ghost", tools::ApprovalDecision::Approve)
+        .decide_by_call(
+            "call-ghost",
+            tools::ApprovalDecision::Approve { answer: None },
+        )
         .await
         .unwrap_or(true);
     assert!(!miss, "查无 call_id 回填应失败");
     // REST approve 按 call 键写回 → 桥轮询取到 → 放行
     let wrote = store
-        .decide_by_call("call-f1", tools::ApprovalDecision::Approve)
+        .decide_by_call("call-f1", tools::ApprovalDecision::Approve { answer: None })
         .await
         .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
     assert!(wrote, "按 call_id 写回决定应成功");
@@ -1325,7 +1331,10 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
 
     // —— REST approve 端点同款回填（前端审批卡真实调用形态）——
     let wrote = store
-        .decide_by_call("call-hold-1", tools::ApprovalDecision::Approve)
+        .decide_by_call(
+            "call-hold-1",
+            tools::ApprovalDecision::Approve { answer: None },
+        )
         .await
         .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
     assert!(wrote, "按 SSE functionCallId 回填决定应成功");
@@ -1361,7 +1370,10 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
     );
     // 决定已被工具消费（take-or-consume）：再次回填落 false（幂等语义）
     let replay = store
-        .decide_by_call("call-hold-1", tools::ApprovalDecision::Approve)
+        .decide_by_call(
+            "call-hold-1",
+            tools::ApprovalDecision::Approve { answer: None },
+        )
         .await
         .unwrap_or_else(|e| panic!("二次回填失败：{e}"));
     assert!(

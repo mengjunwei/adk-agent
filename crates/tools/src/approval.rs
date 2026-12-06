@@ -12,10 +12,21 @@ use util::AppResult;
 use uuid::Uuid;
 
 /// 审批决定（窄侧；`Deny` 携带原因，adk 侧 `ToolConfirmationDecision::Deny` 无原因字段）。
+///
+/// `Approve` 的 `answer` 是文本载体（goal P2 Task 1）：`None` = 纯批准（shell 等
+/// 工具忽略文本，占位语义不变）；`Some` = ask_user 的答案文本——无人值守 ask 回填
+/// 的决定通道单面收敛形态（REST approve note / ask-answer answer 都收敛为本变体，
+/// 文本与决定同一原子写、同一恢复轮消费）。文本只经窄视图与 `ToolApproval.message`
+/// 承载（adk 侧 `ToolConfirmationDecision` 无文本字段，`to_adk` 忽略 answer）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ApprovalDecision {
-    Approve,
-    Deny { reason: String },
+    Approve {
+        /// ask_user 的答案文本；None = 纯批准
+        answer: Option<String>,
+    },
+    Deny {
+        reason: String,
+    },
 }
 
 /// 待审批记录（wire::ApprovalDecision 的服务端内核形态）。
@@ -75,20 +86,22 @@ pub trait ApprovalStore: Send + Sync {
     ) -> AppResult<Option<(Uuid, Uuid, Uuid)>>;
 }
 
-/// adk → 窄侧决定映射。
+/// adk → 窄侧决定映射（adk 侧无文本维度，Approve 一律 `answer: None` 纯批准）。
 pub fn adk_decision(d: ToolConfirmationDecision) -> ApprovalDecision {
     match d {
-        ToolConfirmationDecision::Approve => ApprovalDecision::Approve,
+        ToolConfirmationDecision::Approve => ApprovalDecision::Approve { answer: None },
         ToolConfirmationDecision::Deny => ApprovalDecision::Deny {
             reason: "Denied".into(),
         },
     }
 }
 
-/// 窄侧 → adk 决定映射（reason 只留窄侧/审计，adk 侧丢弃）。
+/// 窄侧 → adk 决定映射（reason/answer 文本只留窄侧与 `ToolApproval.message` 承载，
+/// adk 侧 `ToolConfirmationDecision` 无文本字段——answer 由决定面镜像桥写入
+/// `ToolApproval.message`，不经本映射）。
 pub fn to_adk(d: ApprovalDecision) -> ToolConfirmationDecision {
     match d {
-        ApprovalDecision::Approve => ToolConfirmationDecision::Approve,
+        ApprovalDecision::Approve { .. } => ToolConfirmationDecision::Approve,
         ApprovalDecision::Deny { .. } => ToolConfirmationDecision::Deny,
     }
 }

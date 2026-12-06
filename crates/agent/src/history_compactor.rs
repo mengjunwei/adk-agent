@@ -8,9 +8,7 @@
 //! 返回原历史）。签名无 model（callbacks.rs:106），摘要 LLM 从构造注入。
 use std::sync::Arc;
 
-use adk_core::intra_compaction::{
-    compaction_summary, estimate_content_tokens, render_part_for_summary,
-};
+use adk_core::intra_compaction::{estimate_content_tokens, render_part_for_summary};
 use adk_core::{CallbackContext, Content, FinishReason, HistoryProcessor, Llm, LlmRequest, Part};
 use futures::StreamExt;
 
