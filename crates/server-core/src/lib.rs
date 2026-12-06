@@ -515,7 +515,6 @@ pub struct GoalAssemblyInput<'a> {
     pub db: Arc<db_core::Database>,
     pub storage: storage::ObjectStorage,
     pub bus: bus::EventBus,
-    pub approval_gate: Arc<approval::ApprovalGateImpl>,
     /// DurableRunStore（solo 独立文件 / cluster 共享库——调用方经
     /// [`connect_run_store_for_profile`] 或测试自备构造）
     pub runs: Arc<dyn adk_core::DurableRunStore>,
@@ -776,7 +775,6 @@ pub(crate) async fn assemble_goal_for_serve(
             db: Arc::clone(db),
             storage: ds.storage.clone(),
             bus: ds.bus.clone(),
-            approval_gate: ds.approval_gate.clone(),
             runs,
             runner_factory: factory,
         },

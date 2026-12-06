@@ -88,6 +88,39 @@ impl ToolPolicy for ApproveSlowTool {
     }
 }
 
+/// 可拨动测试时钟（带账①消解：真实睡眠换 clock 注入——`SqliteRunStore::
+/// with_clock` 官方注入点）。claim 的 waiting 候选判定
+/// `not_before_us <= now_us` 全走此 clock，拨针即等价时间推进，零真实等待。
+#[derive(Debug)]
+struct OffsetClock {
+    /// 相对墙钟的毫秒偏移（Atomic 支持测试中段拨针；只前进——与真实时间单调性一致）。
+    offset_ms: std::sync::atomic::AtomicI64,
+}
+
+impl OffsetClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            offset_ms: std::sync::atomic::AtomicI64::new(0),
+        })
+    }
+    /// 拨针前进 secs 秒。
+    fn advance_secs(&self, secs: i64) {
+        self.offset_ms.fetch_add(
+            secs.saturating_mul(1000),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
+impl adk_core::Clock for OffsetClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+            + chrono::Duration::milliseconds(
+                self.offset_ms.load(std::sync::atomic::Ordering::SeqCst),
+            )
+    }
+}
+
 /// 记录 GoalUpdated 推送序列（断言状态链）。
 struct GoalRecorder(std::sync::Mutex<Vec<GoalSnapshot>>);
 
@@ -123,6 +156,8 @@ struct Rig {
     approvals: Arc<InMemoryApprovalStore>,
     cfg: GoalWorkerConfig,
     tenant: Uuid,
+    /// run store 注入的可拨动时钟（测试 4 拨针替代 not_before 到期真实睡眠）。
+    clock: Arc<OffsetClock>,
 }
 
 impl Rig {
@@ -156,15 +191,16 @@ impl Rig {
         };
         let transcript = transcript::TranscriptStore::new(db.clone(), objects);
         let sessions = Arc::new(session_store::DbSessionService::new(db.clone(), transcript));
-        // run store：独立 SQLite 文件（双池裁决，Task 5）
+        // run store：独立 SQLite 文件（双池裁决，Task 5）；clock 注入（带账①）
         let file =
             std::env::temp_dir().join(format!("goal-am-runs-{}.db", Uuid::now_v7().simple()));
         let url = format!(
             "sqlite://{}?mode=rwc",
             file.to_string_lossy().replace('\\', "/")
         );
+        let clock = OffsetClock::new();
         let runs = match SqliteRunStore::new(&url).await {
-            Ok(s) => s,
+            Ok(s) => s.with_clock(clock.clone()),
             Err(e) => panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message),
         };
         if let Err(e) = runs.migrate().await {
@@ -191,6 +227,7 @@ impl Rig {
             approvals: Arc::new(InMemoryApprovalStore::new()),
             cfg,
             tenant: uid(TENANT),
+            clock,
         }
     }
 
@@ -663,8 +700,9 @@ async fn wait_mode_expires_then_recovers() {
     }
     let requested_at = pending[0].requested_at;
 
-    // 不 decide：等 not_before 到期（1s 档，保守等 1.5s）
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // 不 decide：clock 拨 +2s 使 not_before（1s 档）立即到期（带账①消解——
+    // SqliteRunStore::with_clock 注入点，等价时间推进替代 1.5s 真实睡眠）
+    rig.clock.advance_secs(2);
 
     // 恢复轮 claim（approval_resume）→ 未决审批重复 hold → 停靠#2
     match worker.claim_once(&CancellationToken::new()).await {

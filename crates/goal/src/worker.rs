@@ -603,7 +603,10 @@ impl GoalWorker {
         };
 
         // ⑧ pump 事件流：与 run_cancel、shutdown 三方 select。收集审批 hold 指纹、
-        // usage 累计、进展判定与最终文本（事件转发 transcript+bus 由 Task 7 sink 组合）。
+        // usage 累计、进展判定与最终文本。无人值守轮事件不转发 transcript+bus
+        //（RunOutcomeSink 无事件通道——session_events 写入仅在 attended 链的
+        // agent::service EventSink；无人值守轮的可视化承载 = goals 表推送 +
+        // 审批域等待表，Task 10 端到端按此契约断言）。
         let mut pending_confirmation: Option<ToolConfirmationRequest> = None;
         let mut final_text = String::new();
         let mut made_progress = false;

@@ -36,11 +36,13 @@ pub struct Inner {
     /// 字段使 server-core 的 Inner 构造在无该 feature 时编译失败；生产装配恒 None）
     pub test_storage: Option<storage::ObjectStorage>,
     /// goal 无人值守运行时挂点（Task 9：server-core 装配直填；None = goal 未启用
-    /// 或装配降级——端点走"未启用"兜底 404。GoalSection.enabled 时上报
-    /// wire::CAPABILITY_GOAL 能力位，协议 v2 登记）
+    /// 或装配降级——端点走"未启用"兜底 404。enabled **且装配成功**才上报
+    /// wire::CAPABILITY_GOAL 能力位（降级不上报——health 是能力探针，上报未装配
+    /// 能力会误导前端），协议 v2 登记）
     pub goal: Option<crate::routes::goals::GoalRuntime>,
     /// health 上报能力名清单（server-core 装配填；goal 无人值守经 wire::CAPABILITY_GOAL
-    /// 常量追加，`GoalSection.enabled` 时上报——协议 v2 登记，装配接线在 goal 计划 Task 9）
+    /// 常量追加，enabled 且装配成功（goal 挂点在）才上报——协议 v2 登记，装配接线
+    /// 在 server-core assemble_http_state）
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
     /// 桌面内嵌：仅 127.0.0.1，默认禁 CORS（§4.3）

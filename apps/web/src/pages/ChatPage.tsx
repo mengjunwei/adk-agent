@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
-import { useSession, useRunStream } from '@/api/hooks';
+import { useGoalSnapshot, useSession, useRunStream } from '@/api/hooks';
+import { CAPABILITY_GOAL, hasCapability, useCapabilities } from '@/capabilities';
 import { ChatProvider, useChatState, useChatDispatch } from '@/state/chat';
 import { MessageList } from '@/components/MessageList';
 import { Composer } from '@/components/Composer';
 import { ApprovalCard } from '@/components/ApprovalCard';
+import { GoalCard } from '@/components/GoalCard';
 import { UsageBar } from '@/components/UsageBar';
 
 export function ChatPage() {
@@ -24,7 +26,28 @@ function ChatInner(props: { sessionId: string }) {
   const state = useChatState();
   const dispatch = useChatDispatch();
   const [approvalBusy, setApprovalBusy] = useState(false);
+  const [resumeBusy, setResumeBusy] = useState(false);
   const run = useRunStream(client, props.sessionId);
+  // goal 状态卡（Task 10）：health capabilities 无 goal 能力位（未启用/装配降级）
+  // 不挂载不回读；装载走 GET 回读，实时刷新走 SSE GoalUpdated（reducer）
+  const goalEnabled = hasCapability(useCapabilities(), CAPABILITY_GOAL);
+  useGoalSnapshot(client, props.sessionId, goalEnabled);
+
+  const onResume = () => {
+    setResumeBusy(true);
+    void client
+      .httpFetch(`/api/sessions/${props.sessionId}/goal`, {
+        method: 'PATCH',
+        // 恢复入口（仅 paused/budget_limited 卡上可见）：status=active 走服务端
+        // resume_goal（解除暂停 + 续跑入队；active 死链经同入口补 enqueue）。
+        // 快照刷新不本地回写——装配层 BusGoalSink 的 GoalUpdated 推送为准，防双写
+        json: { status: 'active' },
+      })
+      .catch(() => {
+        // 恢复失败静默：busy 复位后按钮恢复可点（服务端状态为准，GET/SSE 兜底）
+      })
+      .finally(() => setResumeBusy(false));
+  };
 
   const onApprovalDecision = (allow: boolean) => {
     if (!state.pendingApproval) return;
@@ -72,6 +95,9 @@ function ChatInner(props: { sessionId: string }) {
         </div>
       </header>
       <MessageList items={state.items} />
+      {goalEnabled && state.goal ? (
+        <GoalCard goal={state.goal} busy={resumeBusy} onResume={onResume} />
+      ) : null}
       {state.pendingApproval ? (
         <ApprovalCard
           approval={state.pendingApproval}

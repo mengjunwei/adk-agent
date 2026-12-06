@@ -360,7 +360,6 @@ async fn goal_enabled_worker_drains_enqueued_run() {
         goal: Some(goal_enabled_section()),
         ..config::AppConfig::default()
     };
-    let approval_gate = Arc::new(approval::ApprovalGateImpl::new(db.clone(), tenant));
     let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
 
     // 订阅先于 start_goal（等价路径：断言收到 goal_updated 事件）
@@ -376,7 +375,6 @@ async fn goal_enabled_worker_drains_enqueued_run() {
         storage: storage::ObjectStorage::new(&config::StorageSection::default())
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
         bus: bus.clone(),
-        approval_gate,
         runs: runs.clone(),
         runner_factory: factory,
     };
