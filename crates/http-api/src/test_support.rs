@@ -235,6 +235,8 @@ pub fn mock_agent_echo(
         board: None,
         // 无人值守 run store（Task 5）：http-api 测试为 attended 路径，恒 None
         durable_runs: None,
+        // 子代理 host（P3）：http-api 测试为 attended 路径，恒 None
+        subagent: None,
     }))
 }
 
