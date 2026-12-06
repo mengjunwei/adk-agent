@@ -844,3 +844,103 @@ async fn from_section_rejects_wait_mode_with_zero_expiry() {
         .err();
     assert!(err.is_some(), "Wait 档零时限必须被拒绝");
 }
+
+// ---------------------------------------------------------------------------
+// 测试 5：wake_session_parked 钩子（http-api decide 成功补 wake 的 lifecycle
+// 公有入口，2026-12-06 主控会话移交任务）——session 并发键寻址停靠轮：
+// pause 档停靠轮 wake 后可认领（not_before NULL→now）、返回 wake 数 1；
+// 无停靠轮会话/仅 Queued 轮返回 0 不误伤。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wake_session_parked_wakes_parked_run_by_session_key() {
+    let rig = Rig::new([
+        ScriptedResponse::function_call("slow_tool", json!({ "amount": 42 })),
+        ScriptedResponse::text("审批后回答"),
+    ])
+    .await;
+    let session = Uuid::now_v7();
+    let _snap = rig.start_goal(session, "session 键唤醒目标", None).await;
+    let run_id = rig.only_run_id().await;
+    let worker = make_worker(&rig);
+
+    // 停靠轮：hold → checkpoint + wait(None)（pause 档 not_before=NULL）
+    match worker.claim_once(&CancellationToken::new()).await {
+        Ok(true) => {}
+        Ok(false) => panic!("首轮 run 应被 claim 执行"),
+        Err(e) => panic!("claim_once(停靠轮) 失败：{e}"),
+    }
+    let parked = rig.run(&run_id).await;
+    assert_parked(&parked, &run_id);
+    if parked.not_before.is_some() {
+        panic!(
+            "pause 档停靠轮 not_before 应为 NULL（只能被 wake 唤醒），实际 {:?}",
+            parked.not_before
+        );
+    }
+
+    // lifecycle 钩子按 session 键唤醒（http-api 侧 decide 成功后的调用形态）
+    let woken = rig
+        .lifecycle
+        .wake_session_parked(&session.to_string())
+        .await
+        .expect("wake_session_parked 不应失败");
+    if woken != 1 {
+        panic!("session 停靠轮应恰 wake 1 个，实际 {woken}");
+    }
+
+    // wake 后可认领：not_before 置 now（<= 可拨时钟当前值，claim 候选命中）
+    let woken_record = rig.run(&run_id).await;
+    if woken_record.state != RunState::Waiting {
+        panic!(
+            "wake 不改状态（仍 Waiting 等认领），实际 {:?}",
+            woken_record.state
+        );
+    }
+    if woken_record.not_before.is_none() {
+        panic!("wake 后 not_before 应非空（claim 候选命中前提）");
+    }
+}
+
+#[tokio::test]
+async fn wake_session_parked_ignores_sessions_without_parked_runs() {
+    let rig = Rig::new([
+        ScriptedResponse::function_call("slow_tool", json!({ "amount": 42 })),
+        ScriptedResponse::text("审批后回答"),
+    ])
+    .await;
+
+    // ① 无任何 run 的会话：返回 0（交互域会话天然形态）
+    let empty_session = Uuid::now_v7();
+    let woken = rig
+        .lifecycle
+        .wake_session_parked(&empty_session.to_string())
+        .await
+        .expect("无 run 会话不应失败");
+    if woken != 0 {
+        panic!("无停靠轮会话应返回 0，实际 {woken}");
+    }
+
+    // ② 仅 Queued 轮的会话（start_goal 后不 claim）：不 wake、run 原样 Queued
+    let queued_session = Uuid::now_v7();
+    let _snap = rig.start_goal(queued_session, "排队中目标", None).await;
+    let run_id = rig.only_run_id().await;
+    let woken = rig
+        .lifecycle
+        .wake_session_parked(&queued_session.to_string())
+        .await
+        .expect("仅 Queued 轮会话不应失败");
+    if woken != 0 {
+        panic!("Queued 轮不应被 wake（本就待认领），实际 {woken}");
+    }
+    let record = rig.run(&run_id).await;
+    if record.state != RunState::Queued {
+        panic!("Queued 轮应原样保持，实际 {:?}", record.state);
+    }
+    if record.not_before.is_some() {
+        panic!(
+            "Queued 轮不应被 wake 写 not_before，实际 {:?}",
+            record.not_before
+        );
+    }
+}

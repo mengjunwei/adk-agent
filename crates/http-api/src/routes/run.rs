@@ -374,13 +374,27 @@ pub async fn approve(
         Err(e) => return error_response(e, &new_trace_id()),
     };
     if call_hit {
+        // decide wake 钩子（goal 无人值守停靠轮提前唤醒；pause 档唯一自动恢复
+        // 入口）：回填成功后按 call 键归属查会话，唤醒其 Waiting 停靠轮
+        if let Ok(Some((_, _, session))) =
+            tools::ApprovalStore::ownership_by_call(gate.as_ref(), &body.approval_id).await
+        {
+            wake_parked_after_decide(&state, session).await;
+        }
         return ok_json(serde_json::json!({}));
     }
     let Ok(request_id) = uuid::Uuid::parse_str(&body.approval_id) else {
         return receipt();
     };
     match tools::ApprovalStore::decide(gate.as_ref(), request_id, decision).await {
-        Ok(true) => ok_json(serde_json::json!({})),
+        Ok(true) => {
+            if let Ok(Some((_, _, session))) =
+                tools::ApprovalStore::ownership(gate.as_ref(), request_id).await
+            {
+                wake_parked_after_decide(&state, session).await;
+            }
+            ok_json(serde_json::json!({}))
+        }
         Ok(false) => receipt(),
         Err(e) => error_response(e, &new_trace_id()),
     }
@@ -413,9 +427,36 @@ pub async fn ask_answer(
         );
     };
     match gate.submit_ask_answer(approval_id, body.answer).await {
-        Ok(true) => ok_json(serde_json::json!({})),
+        Ok(true) => {
+            // decide wake 钩子（与 approve 同款）：answer 回填成功唤醒停靠轮
+            if let Ok(Some((_, _, session))) =
+                tools::ApprovalStore::ownership(gate.as_ref(), approval_id).await
+            {
+                wake_parked_after_decide(&state, session).await;
+            }
+            ok_json(serde_json::json!({}))
+        }
         Ok(false) => run_not_active_receipt("run 已结束，回答已幂等丢弃"),
         Err(e) => error_response(e, &new_trace_id()),
+    }
+}
+
+/// decide wake 钩子（goal 无人值守停靠轮提前唤醒；lifecycle.rs:461 wait 档注释
+/// 预留的前置任务节点）：goal 挂点缺省（交互域会话/未启用 goal）no-op；按会话
+/// 并发键唤醒 Waiting 停靠轮。失败仅 log 不阻断审批回执——审批写回已成功，
+/// wake 仅是加速器（停靠轮另有 wait 档自然到期兜底）。
+async fn wake_parked_after_decide(state: &AppState, session_id: Uuid) {
+    let Some(goal) = state.goal.as_ref() else {
+        return;
+    };
+    match goal.lifecycle.wake_session_parked(&session_id.to_string()).await {
+        Ok(n) if n > 0 => {
+            tracing::info!(session = %session_id, woken = n, "审批决定后唤醒停靠轮");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(session = %session_id, error = %e, "审批决定后唤醒停靠轮失败（不阻断回执）");
+        }
     }
 }
 

@@ -256,6 +256,42 @@ impl GoalLifecycle {
         Ok(!in_flight.is_empty())
     }
 
+    /// 审批决定回填后的停靠轮唤醒钩子（前置任务节点：http-api routes/run.rs
+    /// approve/ask-answer decide 成功补 wake；lifecycle.rs:461 wait 档注释预留）。
+    /// 按会话并发键列出 Waiting 停靠轮逐个 wake：
+    /// - pause 默认档停靠轮 `not_before=NULL` 只能被 wake 唤醒（worker.rs:719 停靠
+    ///   语义）——本钩子是该档审批决定后的唯一自动恢复入口；
+    /// - wait 可配档提前于 `not_before` 自然到期恢复。
+    /// 只 wake Waiting：Queued 本就待认领；Running 由桥轮询通道消费决定（无需
+    /// wake_pending 信号）；终态 wake 在 store 侧为 no-op 但不值得一次往返。
+    /// 单轮 wake 失败（并发取消/清理的 `RUN_NOT_FOUND`）不中断其余轮——审批写回
+    /// 已成功，wake 仅是加速器；返回成功 wake 的轮数（无停靠轮 = 0，交互域
+    /// 会话/未启用 goal 场景天然为 0，调用方 no-op 即可）。
+    ///
+    /// # Errors
+    ///
+    /// 列表查询失败透传（唤醒规模不可知时保守报错，调用方 log 不阻断回执）。
+    pub async fn wake_session_parked(&self, session_id: &str) -> AppResult<usize> {
+        let filter = RunFilter::default()
+            .queue(self.cfg.queue.clone())
+            .concurrency_key(format!("session:{session_id}"))
+            .states(vec![RunState::Waiting]);
+        let parked = self
+            .runs
+            .list(filter)
+            .await
+            .map_err(|error| upstream("list", error))?;
+        let mut woken = 0;
+        for record in parked {
+            if self.runs.wake(&record.run_id).await.is_ok() {
+                woken += 1;
+            } else {
+                tracing::warn!(run_id = %record.run_id, "停靠轮 wake 失败（可能已被并发收尾），跳过");
+            }
+        }
+        Ok(woken)
+    }
+
     /// 审批停靠 wait 参数（档位→wait 参数；pause 默认档=None / wait 可配档=
     /// Some(now+expires)）。与 worker 停靠分支同源消费
     /// [`crate::worker::approval_expiry`] 单一换算点；测试与装配侧断言用。
