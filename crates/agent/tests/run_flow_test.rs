@@ -14,6 +14,7 @@ use agent::{AgentDeps, AgentService, EventSink, RunInput, StoreSessionLease};
 use llm::{DbModelSource, ModelResolver};
 use sea_orm::ActiveModelTrait;
 use sea_orm::ActiveValue::Set;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use transcript::EventKind;
 use wire::SseEvent;
 
@@ -1259,6 +1260,7 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
     let mut registry = tools::ToolRegistry::new();
     registry.register(builtin_tools::ask_user_tool(Some(store.clone())));
     let deps = setup(registry, Some(store.clone())).await;
+    let probe_db = deps.db.clone();
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
@@ -1380,6 +1382,37 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
     assert!(
         !replay,
         "决定已被 resume 消费，迟到回填落 false（MockApprovalStore 的 take 消费语义）"
+    );
+
+    // —— transcript 平台面：恢复轮产出必须追加落库（真机断链"恢复轮不落平台面"
+    //    的锁定断言）——挂起轮 RUN_INTERRUPTED 行之后的行全部属于 resume run，
+    //    必含 run_started/tool_result/message/run_finished 且无二次审批事件。
+    let rows = db_entities::session_events::Entity::find()
+        .filter(db_entities::session_events::Column::SessionId.eq(session))
+        .order_by_asc(db_entities::session_events::Column::Ordinal)
+        .all(probe_db.read_conn())
+        .await
+        .unwrap_or_else(|e| panic!("transcript 查询失败：{e}"));
+    let held_end = rows
+        .iter()
+        .position(|r| r.kind == EventKind::RUN_INTERRUPTED)
+        .unwrap_or_else(|| panic!("挂起轮必须以 RUN_INTERRUPTED 行收尾"));
+    let recovery = &rows[held_end + 1..];
+    let kinds: Vec<i16> = recovery.iter().map(|r| r.kind).collect();
+    for kind in [
+        EventKind::RUN_STARTED,
+        EventKind::TOOL_RESULT,
+        EventKind::MESSAGE,
+        EventKind::RUN_FINISHED,
+    ] {
+        assert!(
+            recovery.iter().any(|r| r.kind == kind),
+            "恢复轮 transcript 必须追加 kind={kind} 行（产出落平台面），实际 {kinds:?}"
+        );
+    }
+    assert!(
+        !recovery.iter().any(|r| r.kind == EventKind::APPROVAL_REQUESTED),
+        "恢复轮消费决定后不得二次停靠（二次 approval_requested = 决定未消费回归），实际 {kinds:?}"
     );
     llm::test_support::reset_default();
 }

@@ -414,9 +414,20 @@ pub(crate) async fn build_domain_services(
             )
             .await
             {
-                Ok(Some(toolset)) => members.push(toolset),
+                Ok(Some(toolset)) => {
+                    tracing::info!(
+                        root = %assembly.materialize_root.display(),
+                        tenant = %default_tenant,
+                        "skill 工具集装载成功（三工具 member 已挂）"
+                    );
+                    members.push(toolset);
+                }
                 // 空租户零 skill——零 member 不空挂三工具（能力位仍上报，见 push 区）
-                Ok(None) => {}
+                Ok(None) => tracing::info!(
+                    root = %assembly.materialize_root.display(),
+                    tenant = %default_tenant,
+                    "skill 索引为空——零 member（无 skill 或发现语义未命中物化布局）"
+                ),
                 // 装载失败 warn 忽略 member 不进（mcp toolset 同槽同构纪律）；
                 // **capabilities 仍上报**——skill_caps_ready 取 (admin, true)，
                 // 能力位表态"域开启"非"有工具面"（board 同款；管理面可用与
@@ -2189,6 +2200,8 @@ mod kv_memory_shim {
 #[cfg(test)]
 mod tests {
     use super::cancel_active_sessions;
+    use adk_session::SessionService as _;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
     /// 注册表占坑两个会话 → 直调 cancel_active_sessions（观测面收集触达会话）→
     /// 断言每个占坑会话都进入取消窗口。原实现把取消排在 serve_task.await 之后，
@@ -2763,5 +2776,317 @@ mod tests {
         );
         assert!(spy.snapshot().is_empty(), "挂起路径不写 standing 放行审计");
         assert!(!inner.was_called(), "挂起态不得执行内部工具");
+    }
+
+    // -------------------------------------------------------------------------
+    // 审批恢复轮全链回归（真机流程测试缺陷"恢复轮平台事件断链"的锁定面）：
+    // shell Ask 挂起 → decide_by_call 回填 → resume run 消费决定 → 恢复轮产出
+    // （tool_result/模型回复/run_finished）落 transcript 平台面。生产装配同构
+    // （ApprovalFilterToolset + AgentService），SSE 与 transcript 双面断言——
+    // 防线目标：恢复轮重派不得二次停靠（决定未消费形态），产出不得缺落库。
+    // -------------------------------------------------------------------------
+
+    static RESUME_MOCK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// resume run 的 SSE 收集器（run 同步执行完再断言，无时序窗口）。
+    #[derive(Clone, Default)]
+    struct ResumeSink(Arc<std::sync::Mutex<Vec<wire::SseEvent>>>);
+
+    #[async_trait::async_trait]
+    impl agent::EventSink for ResumeSink {
+        async fn send(&mut self, ev: wire::SseEvent) -> util::AppResult<()> {
+            if let Ok(mut g) = self.0.lock() {
+                g.push(ev);
+            }
+            Ok(())
+        }
+    }
+
+    /// 全链回归：ApprovalFilterToolset 包装的 shell（SpyTool 内部工具）经 AgentService
+    /// 跑挂起 → 回填 → 恢复两轮。断言恢复轮消费决定（tool_call_finished + run_finished
+    /// + 内部工具真实执行）且 transcript 追加恢复轮事件（真机断链形态：重派后二次
+    /// 停靠/产出不落平台面——任一回归即在此暴露）。
+    #[tokio::test]
+    async fn shell_approve_resume_appends_recovery_transcript() {
+        let _mock_guard = RESUME_MOCK_LOCK.lock().await;
+        let tenant = uuid::Uuid::now_v7();
+        let owner = uuid::Uuid::now_v7();
+        let session = uuid::Uuid::now_v7();
+        let (gate, db) = ask_gate(tenant).await;
+        // MockLlm：run1 = shell("cd") 调用；run2 = 最终回复（恢复轮模型接续）
+        let resp2 = adk_core::LlmResponse::new(
+            adk_core::Content::new("model").with_text("目录已切换"),
+        );
+        let mut resp2 = resp2;
+        resp2.turn_complete = true;
+        llm::test_support::install_default(Arc::new(llm::test_support::MockLlm::new(
+            "mock-shell",
+            vec![
+                vec![adk_core::LlmResponse {
+                    content: Some(adk_core::Content {
+                        role: "model".into(),
+                        parts: vec![adk_core::Part::FunctionCall {
+                            name: "shell".into(),
+                            args: serde_json::json!({ "command": "cd" }),
+                            id: Some("call-resume-1".into()),
+                            thought_signature: None,
+                        }],
+                    }),
+                    turn_complete: false,
+                    ..adk_core::LlmResponse::default()
+                }],
+                vec![resp2],
+            ],
+        )));
+
+        // seed：transcript.append 与 runner 身份定位依赖租户/用户/会话/模型行
+        db_entities::tenants::ActiveModel {
+            id: sea_orm::Set(tenant),
+            name: sea_orm::Set("探针租户".into()),
+            brand_ref: sea_orm::Set(None),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed tenants 失败：{e}"));
+        db_entities::users::ActiveModel {
+            id: sea_orm::Set(owner),
+            tenant_id: sea_orm::Set(tenant),
+            username: sea_orm::Set(Some("probe".into())),
+            deleted_username: sea_orm::Set(None),
+            password_hash: sea_orm::Set("test-only".into()),
+            display_name: sea_orm::Set("探针".into()),
+            is_admin: sea_orm::Set(true),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            deleted_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed users 失败：{e}"));
+
+        let root =
+            std::env::temp_dir().join(format!("adk-resume-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败：{e}"));
+        let storage_cfg = config::StorageSection {
+            backend: "local".into(),
+            endpoint: root.display().to_string(),
+            bucket: String::new(),
+        };
+        let mk_store = || {
+            storage::ObjectStorage::new(&storage_cfg)
+                .unwrap_or_else(|e| panic!("对象存储失败：{e}"))
+        };
+        let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), mk_store()));
+        let sessions = Arc::new(session_store::DbSessionService::new(
+            db.clone(),
+            transcript::TranscriptStore::new(db.clone(), mk_store()),
+        ));
+        sessions
+            .create(adk_session::CreateRequest {
+                app_name: tenant.to_string(),
+                user_id: owner.to_string(),
+                session_id: Some(session.to_string()),
+                state: Default::default(),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("session 创建失败：{e}"));
+
+        // 模型解析面：test-support 覆盖点优先返回已装 MockLlm——Resolver 需要一条
+        // 可解析的模型行（DbModelSource 全租户三级解析，seed 默认模型即可）
+        let provider_id = uuid::Uuid::now_v7();
+        let model_id = uuid::Uuid::now_v7();
+        let sealed = util_crypto::envelope::seal(
+            &[7u8; 32],
+            b"sk-probe",
+            &llm::api_key_aad(tenant, provider_id),
+        )
+        .unwrap_or_else(|e| panic!("api_key 信封加密失败：{e}"));
+        db_entities::llm_providers::ActiveModel {
+            id: sea_orm::Set(provider_id),
+            tenant_id: sea_orm::Set(tenant),
+            name: sea_orm::Set("probe-provider".into()),
+            protocol: sea_orm::Set(1),
+            base_url: sea_orm::Set("http://127.0.0.1:1".into()),
+            api_key_enc: sea_orm::Set(Some(sealed)),
+            key_suffix: sea_orm::Set(None),
+            enabled: sea_orm::Set(true),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed llm_providers 失败：{e}"));
+        db_entities::llm_models::ActiveModel {
+            id: sea_orm::Set(model_id),
+            tenant_id: sea_orm::Set(tenant),
+            provider_id: sea_orm::Set(provider_id),
+            model_key: sea_orm::Set("probe-model".into()),
+            display_name: sea_orm::Set("探针模型".into()),
+            capabilities: sea_orm::Set(Some(serde_json::json!({
+                "context_window": 128_000u64,
+                "thinking": false,
+                "vision": false,
+                "max_output": 4096u64,
+            }))),
+            default_chat_model_id: sea_orm::Set(Some(model_id)),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed llm_models 失败：{e}"));
+
+        // 工具集：SpyTool(name=shell) 经 ApprovalFilterToolset 包装（生产装配同构）
+        let inner = SpyTool::new();
+        let mut registry = tools::ToolRegistry::new();
+        registry.register(inner.clone() as Arc<dyn adk_core::Tool>);
+        let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
+        let approvals_for_ask = approvals.clone();
+        // SpyTool 响应形态无 ask_user 语义，本探针只走 shell；等待表桥接面由
+        // AgentDeps.approvals 装配（生产同构）
+        let _ = approvals_for_ask;
+        let toolset = super::ApprovalFilterToolset {
+            name: "probe-builtin",
+            inner: Arc::new(registry),
+            gate: gate.clone(),
+            audit: None,
+        };
+
+        let deps = agent::AgentDeps {
+            db: db.clone(),
+            transcript,
+            sessions,
+            resolver: Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
+                db.clone(),
+                Arc::new(FixedProbeKey),
+            )))),
+            tools: Arc::new(toolset) as Arc<dyn adk_core::Toolset>,
+            attachments: Arc::new(attachments::AttachmentNormalizer::new(
+                attachments::NormalizeConfig::default(),
+            )),
+            governor: Arc::new(tools::OutputGovernor::new(
+                64 * 1024,
+                util_redact::Redactor::new(),
+            )),
+            approvals: Some(approvals.clone()),
+            leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
+                lease::LeaseStore::new(db.clone()),
+            ))),
+            approval_timeout: std::time::Duration::from_secs(30),
+            window_slot: None,
+            board: None,
+            durable_runs: None,
+            subagent: Arc::new(agent::SubagentSlot::empty()),
+        };
+        let svc = Arc::new(agent::AgentService::new(deps));
+
+        let run_input = |run_id: &str, text: &str| agent::RunInput {
+            run_id: run_id.into(),
+            trace_id: format!("trace-{run_id}"),
+            messages: vec![wire::dto::RunMessage {
+                role: "user".into(),
+                text: text.into(),
+            }],
+            attachments: vec![],
+            model_override: None,
+            thinking: false,
+        };
+
+        // —— run1：shell("cd") → Ask 挂起 ——
+        let mut sink1 = ResumeSink::default();
+        svc.run(
+            tenant,
+            owner,
+            session,
+            run_input("run-hold", "执行 cd"),
+            &mut sink1,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("挂起 run 应正常收尾：{e}"));
+        let evs1 = sink1.0.lock().map(|g| g.clone()).unwrap_or_default();
+        assert!(
+            evs1.iter().any(|ev| matches!(
+                ev,
+                wire::SseEvent::ApprovalRequested { function_call_id, .. }
+                    if function_call_id == "call-resume-1"
+            )),
+            "run1 必须发 approval_requested，实际 {evs1:?}"
+        );
+        assert!(
+            evs1.iter().any(|ev| matches!(
+                ev,
+                wire::SseEvent::RunInterrupted { reason, .. } if reason == wire::RUN_HELD_REASON
+            )),
+            "run1 以挂起终态收尾，实际 {evs1:?}"
+        );
+        assert!(!inner.was_called(), "挂起态不得执行内部工具");
+
+        // —— REST approve 同款回填 ——
+        let wrote = tools::ApprovalStore::decide_by_call(
+            approvals.as_ref(),
+            "call-resume-1",
+            tools::ApprovalDecision::Approve { answer: None },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
+        assert!(wrote, "按 call_id 回填决定应命中");
+
+        // —— run2：空文本 resume ——
+        let mut sink2 = ResumeSink::default();
+        svc.run(
+            tenant,
+            owner,
+            session,
+            run_input("run-resume", ""),
+            &mut sink2,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("resume run 应正常收尾：{e}"));
+        let evs2 = sink2.0.lock().map(|g| g.clone()).unwrap_or_default();
+        let resumed = evs2.iter().any(|ev| matches!(
+            ev,
+            wire::SseEvent::ToolCallFinished { call_id, is_error, .. }
+                if call_id == "call-resume-1" && !*is_error
+        )) && evs2
+            .iter()
+            .any(|ev| matches!(ev, wire::SseEvent::RunFinished { .. }));
+        if !resumed {
+            panic!(
+                "恢复轮未消费决定（真机断链形态：重派后二次停靠）——SSE 序列 {evs2:?}"
+            );
+        }
+        assert!(inner.was_called(), "恢复轮应真正执行内部工具");
+
+        // —— transcript 平台面：恢复轮产出必须追加落库（真机断链的对账面）——
+        let rows = db_entities::session_events::Entity::find()
+            .filter(db_entities::session_events::Column::SessionId.eq(session))
+            .order_by_asc(db_entities::session_events::Column::Ordinal)
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("transcript 查询失败：{e}"));
+        // 挂起轮终态行（ordinal 锚点）：其后的行全部属于恢复轮
+        let held_end = rows
+            .iter()
+            .position(|r| r.kind == transcript::EventKind::RUN_INTERRUPTED)
+            .unwrap_or_else(|| panic!("挂起轮必须以 RUN_INTERRUPTED 行收尾"));
+        let recovery = &rows[held_end + 1..];
+        let kinds: Vec<i16> = recovery.iter().map(|r| r.kind).collect();
+        assert!(
+            recovery.iter().any(|r| r.kind == transcript::EventKind::RUN_STARTED)
+                && recovery.iter().any(|r| r.kind == transcript::EventKind::TOOL_RESULT)
+                && recovery.iter().any(|r| r.kind == transcript::EventKind::MESSAGE)
+                && recovery.iter().any(|r| r.kind == transcript::EventKind::RUN_FINISHED),
+            "恢复轮 transcript 必须含 run_started/tool_result/message/run_finished 行，实际 {kinds:?}"
+        );
+        assert!(
+            !recovery.iter().any(|r| r.kind == transcript::EventKind::APPROVAL_REQUESTED),
+            "恢复轮消费决定后不得再次停靠（二次 approval_requested = 决定未消费回归），实际 {kinds:?}"
+        );
+        llm::test_support::reset_default();
+    }
+
+    /// 回归夹具的固定主密钥桩（信封加密 api_key 行）。
+    struct FixedProbeKey;
+
+    impl util_crypto::KeyProvider for FixedProbeKey {
+        fn master_key(&self) -> util::AppResult<[u8; 32]> {
+            Ok([7u8; 32])
+        }
     }
 }

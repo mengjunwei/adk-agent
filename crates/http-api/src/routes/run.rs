@@ -383,6 +383,11 @@ pub async fn approve(
         Err(e) => return error_response(e, &new_trace_id()),
     };
     if call_hit {
+        tracing::info!(
+            approval_id = %body.approval_id,
+            approved = body.approved,
+            "审批回填成功（call_id 寻址）——等待表决定已写，恢复轮经 resume run 消费"
+        );
         // decide wake 钩子（goal 无人值守停靠轮提前唤醒；pause 档唯一自动恢复
         // 入口）：回填成功后按 call 键归属查会话，唤醒其 Waiting 停靠轮
         if let Ok(Some((_, _, session))) =
@@ -394,10 +399,19 @@ pub async fn approve(
         return ok_json(serde_json::json!({}));
     }
     let Ok(request_id) = uuid::Uuid::parse_str(&body.approval_id) else {
+        tracing::warn!(
+            approval_id = %body.approval_id,
+            "审批回填丢弃（4101）：approvalId 非 UUID 且 call_id 查无——寻址键已失效"
+        );
         return receipt();
     };
     match tools::ApprovalStore::decide(gate.as_ref(), request_id, decision).await {
         Ok(true) => {
+            tracing::info!(
+                approval_id = %body.approval_id,
+                approved = body.approved,
+                "审批回填成功（request_id 寻址）——等待表决定已写，恢复轮经 resume run 消费"
+            );
             if let Ok(Some((_, _, session))) =
                 tools::ApprovalStore::ownership(gate.as_ref(), request_id).await
             {
@@ -406,7 +420,15 @@ pub async fn approve(
             remember_rule_after_approve(&gate, &body.approval_id, remember).await;
             ok_json(serde_json::json!({}))
         }
-        Ok(false) => receipt(),
+        Ok(false) => {
+            // 4101 幂等回执（HTTP 200 包装）——真机排障敏感面：回执形态与成功同码，
+            // 无日志即无从判断决定面写入成败（真机流程测试误判回填成功的直接成因）
+            tracing::warn!(
+                approval_id = %body.approval_id,
+                "审批回填丢弃（4101）：双寻址均查无（run 已结束/条目已清/决定已被消费）"
+            );
+            receipt()
+        }
         Err(e) => error_response(e, &new_trace_id()),
     }
 }

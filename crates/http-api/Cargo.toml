@@ -87,6 +87,8 @@ http-api = { path = ".", features = ["test-support", "skill"] }
 # goals_route_test（Task 9）：GoalStore/GoalLifecycle 装配 + SqliteRunStore 测试面
 goal.workspace = true
 adk-session.workspace = true
+# 审批恢复链 e2e（approval resume）：ask_user 工具注入 mock agent（工具内挂起形态）
+builtin-tools.workspace = true
 # routing_test 夹具（tests/common）：cluster/crates 恒在 dev 树（测试文件本体经
 # #![cfg(feature = "cluster")] 门控，solo profile 下整文件置空不引用）
 cluster.workspace = true

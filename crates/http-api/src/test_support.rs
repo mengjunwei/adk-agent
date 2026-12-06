@@ -275,6 +275,52 @@ pub fn mock_agent_echo(
 /// 覆盖点优先返回已注册 MockLlm，binding 只需给出协议合法的 ResolvedModel）。
 struct MockModelSource;
 
+/// 带工具注册的 mock agent 构造（审批恢复链 e2e 用）：`customize` 在空注册表上
+/// 注册工具（如 builtin ask_user），其余装配与 [`mock_agent_echo`] 同构——
+/// 审批域注入（None = 无审批模式）与 MockLlm 脚本回放（install_default 由调用方负责）。
+pub fn mock_agent_with_tools(
+    db: db_core::Database,
+    storage: storage::ObjectStorage,
+    approval: Option<Arc<approval::ApprovalGateImpl>>,
+    customize: impl FnOnce(&mut tools::ToolRegistry),
+) -> Arc<agent::AgentService> {
+    let mut registry = tools::ToolRegistry::new();
+    customize(&mut registry);
+    let leases = Arc::new(agent::StoreSessionLease::new(Arc::new(
+        lease::LeaseStore::new(db.clone()),
+    )));
+    let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), storage));
+    let sessions = Arc::new(session_store::DbSessionService::new(
+        db.clone(),
+        transcript::TranscriptStore::new(db.clone(), mk_storage()),
+    ));
+    std::sync::Arc::new(agent::AgentService::new(agent::AgentDeps {
+        db,
+        transcript,
+        sessions,
+        resolver: std::sync::Arc::new(llm::ModelResolver::new(std::sync::Arc::new(
+            MockModelSource,
+        ))),
+        tools: std::sync::Arc::new(registry),
+        attachments: std::sync::Arc::new(attachments::AttachmentNormalizer::new(
+            attachments::NormalizeConfig::default(),
+        )),
+        governor: std::sync::Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util_redact::Redactor::new(),
+        )),
+        approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
+        leases,
+        approval_timeout: std::time::Duration::from_secs(30),
+        window_slot: None,
+        board: None,
+        // 无人值守 run store：http-api 测试为 attended 路径，恒 None
+        durable_runs: None,
+        // 子代理宿主装配槽：http-api 测试为 attended 路径，槽恒空
+        subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
+    }))
+}
+
 #[async_trait::async_trait]
 impl llm::ModelSource for MockModelSource {
     async fn session_model(

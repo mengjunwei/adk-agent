@@ -3161,6 +3161,7 @@ dependencies = [
  "authz",
  "axum",
  "board",
+ "builtin-tools",
  "bus",
  "chrono",
  "cluster",

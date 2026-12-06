@@ -107,3 +107,5 @@ session-store.workspace = true
 transcript.workspace = true
 # subagent_assembly_test（Task 5）：PlatformSubagentHost/SteerRegistry 直构面
 subagent.workspace = true
+# 审批恢复链全链探针：MockLlm 脚本回放（install_default 覆盖 ProviderFactory）
+llm = { workspace = true, features = ["test-support"] }
