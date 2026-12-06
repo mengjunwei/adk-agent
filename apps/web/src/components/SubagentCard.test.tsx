@@ -13,6 +13,7 @@ function snap(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
     name: '调查员',
     agent: 'root',
     status: 'running',
+    mode: 'fresh',
     sessionId: 'subagent-sa-1',
     parentSessionId: 'p-1',
     depth: 1,
@@ -64,5 +65,15 @@ describe('SubagentCard', () => {
     const alert = screen.getByRole('alert');
     expect(alert).toHaveTextContent('预算耗尽被中止');
     expect(alert.className).toContain('red');
+  });
+
+  it('renders_fork_badge_only_for_fork_mode：mode=fork 显示 Fork 徽标，fresh 无徽标', () => {
+    // fork 徽标可见（fork Task 4 最小消费——纯展示，不影响七态徽标）
+    const { unmount } = render(<SubagentCard subagent={snap({ mode: 'fork' })} />);
+    expect(screen.getByTestId('subagent-mode-badge')).toHaveTextContent('Fork');
+    unmount();
+    // fresh（缺省态）不渲染徽标——视觉零噪音
+    render(<SubagentCard subagent={snap({ mode: 'fresh' })} />);
+    expect(screen.queryByTestId('subagent-mode-badge')).toBeNull();
   });
 });

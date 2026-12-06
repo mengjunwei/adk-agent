@@ -26,6 +26,7 @@ function snapSubagent(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
     name: '调查员',
     agent: 'root',
     status: 'running',
+    mode: 'fresh',
     sessionId: 'subagent-sa-1',
     parentSessionId: 'p-1',
     depth: 1,

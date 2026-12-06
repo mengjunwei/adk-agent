@@ -9,6 +9,7 @@ fn snapshot() -> SubagentSnapshot {
         name: "researcher".into(),
         agent: "goal".into(),
         status: "running".into(),
+        mode: "fresh".into(),
         session_id: "subagent-sub-1".into(),
         parent_session_id: "parent-s".into(),
         depth: 1,
@@ -89,4 +90,43 @@ fn snapshot_dto_roundtrip() {
     let back: SubagentSnapshot =
         serde_json::from_str(&json).unwrap_or_else(|_| panic!("None 形态解析失败：{json}"));
     assert_eq!(back.result_preview, None, "None 往返保 None");
+}
+
+/// mode 字段透出（fork Task 4）：DTO 往返两取值 + SSE 三变体序列化携带 mode。
+/// 加字段非破坏——恒写入无 `#[serde(default)]`，旧客户端未知字段忽略。
+#[test]
+fn snapshot_mode_field_roundtrip() {
+    // DTO 往返："fresh" 与 "fork" 两取值各自保真
+    for mode in ["fresh", "fork"] {
+        let mut s = snapshot();
+        s.mode = mode.into();
+        let json = serde_json::to_string(&s).unwrap_or_default();
+        assert!(
+            json.contains(&format!("\"mode\":\"{mode}\"")),
+            "mode 字段应恒写入（camelCase 自同形）：{json}"
+        );
+        let back: SubagentSnapshot =
+            serde_json::from_str(&json).unwrap_or_else(|_| panic!("mode 往返解析失败：{json}"));
+        assert_eq!(back.mode, mode, "mode 往返保真：{mode}");
+    }
+
+    // SSE 三变体序列化自动携带 mode 字段（快照字段扩展透传）
+    let cases = [
+        SseEvent::SubagentStarted {
+            subagent: snapshot(),
+        },
+        SseEvent::SubagentFinished {
+            subagent: snapshot(),
+        },
+        SseEvent::SubagentWaitingApproval {
+            subagent: snapshot(),
+        },
+    ];
+    for ev in cases {
+        let json = serde_json::to_string(&ev).unwrap_or_default();
+        assert!(
+            json.contains("\"mode\":\"fresh\""),
+            "SSE 变体应携带 mode 字段：{json}"
+        );
+    }
 }

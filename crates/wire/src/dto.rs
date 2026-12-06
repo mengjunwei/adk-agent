@@ -341,6 +341,10 @@ pub struct SubagentSnapshot {
     /// 七态 camelCase 串（框架 `SubagentStatus::as_str()`）："queued" | "running"
     /// | "waitingForHuman" | "parked" | "completed" | "failed" | "cancelled"
     pub status: String,
+    /// 会话启动方式（框架 `SubagentMode::as_str()`）："fresh" | "fork"——fork =
+    /// 父会话历史复制（fork Task 4）。加字段非破坏：v4 内扩展恒写入、不 bump
+    /// PROTOCOL_VERSION，旧客户端未知字段忽略；不加 `#[serde(default)]`。
+    pub mode: String,
     /// 子会话（`subagent-{id}` 隔离形态）
     pub session_id: String,
     /// 发起方父会话

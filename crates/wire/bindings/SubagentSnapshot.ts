@@ -20,6 +20,12 @@ agent: string,
  */
 status: string, 
 /**
+ * 会话启动方式（框架 `SubagentMode::as_str()`）："fresh" | "fork"——fork =
+ * 父会话历史复制（fork Task 4）。加字段非破坏：v4 内扩展恒写入、不 bump
+ * PROTOCOL_VERSION，旧客户端未知字段忽略；不加 `#[serde(default)]`。
+ */
+mode: string, 
+/**
  * 子会话（`subagent-{id}` 隔离形态）
  */
 sessionId: string, 

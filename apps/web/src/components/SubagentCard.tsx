@@ -50,6 +50,17 @@ export function SubagentCard(props: SubagentCardProps) {
         >
           {meta.label}
         </span>
+        {/* mode 徽标（fork Task 4 最小消费）：fork = 父会话历史复制；fresh
+         * （缺省态）不渲染——视觉零噪音。未知值同 fresh 兜底不显。 */}
+        {subagent.mode === 'fork' ? (
+          <span
+            data-testid="subagent-mode-badge"
+            className="rounded border border-violet-500 px-1.5 py-0.5 text-xs font-medium text-violet-600"
+            title="fork：复制父会话历史启动"
+          >
+            Fork
+          </span>
+        ) : null}
         <span className="text-xs tabular-nums text-slate-500" title={`子会话 ${subagent.sessionId}`}>
           #{subagent.id} · {subagent.runs} 轮
         </span>

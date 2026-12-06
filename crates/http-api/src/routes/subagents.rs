@@ -91,6 +91,9 @@ pub fn subagent_snapshot(
         name: record.name.clone(),
         agent: record.target.clone(),
         status: record.status.as_str().to_string(),
+        // 启动方式透出（fork Task 4）："fresh" | "fork"——BusSubagentSink 与
+        // REST GET 两消费方经本单一映射源自动生效
+        mode: launch.mode.as_str().to_string(),
         session_id: record.session_id.clone(),
         parent_session_id: launch.parent.session_id.clone(),
         depth: record.depth,
