@@ -40,7 +40,9 @@ interface AskDraft {
 
 const askDrafts = new Map<string, AskDraft>();
 
-/** 清空 ask 草稿记忆（测试隔离——模块级状态跨用例残留会互相污染）。 */
+/** 清空 ask 草稿记忆（生产入口：ChatPage 会话切换/卸载时调用——评审 M-2 收口
+ * Map 增长，pending 期卸载且永不落定的条目随会话切换清空；测试隔离同用此口——
+ * 模块级状态跨用例残留会互相污染）。 */
 export function resetAskInteractionMemo(): void {
   askDrafts.clear();
 }

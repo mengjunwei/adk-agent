@@ -25,6 +25,7 @@ import { GoalCard } from '@/components/GoalCard';
 import { SubagentCard } from '@/components/SubagentCard';
 import { UsageBar } from '@/components/UsageBar';
 import { withInteractionPending } from '@/utils/interaction';
+import { resetAskInteractionMemo } from '@/components/InteractionCard';
 
 /**
  * steer 注入轻提示：挂载 3 秒后自动消账（key=note id——同轮多次 steer 各自计时）。
@@ -71,6 +72,10 @@ function ChatInner(props: { sessionId: string }) {
   // steer 提示消账稳定引用（SteerNotice 计时器依赖）
   const dismissSteerNote = useCallback(() => dispatch({ type: 'steer_note_dismiss' }), [dispatch]);
   const run = useRunStream(client, props.sessionId);
+  // ask 草稿记忆生产清空入口（评审 M-2：模块级 Map 增长收口）——cleanup 承载
+  // 会话切换（sessionId 变更先卸后挂）与页面卸载两时机；pending 期卸载且永不
+  // 落定的草稿条目不再跨会话累积（StrictMode 双挂载清空空 Map 无副作用）
+  useEffect(() => () => resetAskInteractionMemo(), [props.sessionId]);
   // goal 状态卡（Task 10）：health capabilities 无 goal 能力位（未启用/装配降级）
   // 不挂载不回读；装载走 GET 回读，实时刷新走 SSE GoalUpdated（reducer）
   const goalEnabled = hasCapability(useCapabilities(), CAPABILITY_GOAL);
