@@ -62,6 +62,13 @@ impl RunRegistry {
             .unwrap_or_default()
     }
 
+    /// 会话活跃 run 查询（GET run 运行态端点数据源）：Some(run_id) = 该会话有
+    /// 进行中的 run。锁中毒落 None（与 active_sessions/is_empty 同款降级口径——
+    /// 运行态查询是只读探针，中毒不该把它放大成 500）。
+    pub fn active_run(&self, session_id: Uuid) -> Option<Uuid> {
+        self.books.lock().ok()?.by_session.get(&session_id).copied()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.books.lock().map(|b| b.runs.is_empty()).unwrap_or(true)
     }
@@ -176,6 +183,78 @@ pub async fn run(
 /// agent 挂点：agent 恒开，None = 本节点未装配（测试最小态），handler 落幂等/明确错误。
 fn available_agent(state: &AppState) -> Option<Arc<agent::AgentService>> {
     state.agent.clone()
+}
+
+/// 运行态查询（活跃 run 刷新恢复订阅 · 端点 1）：GET /api/sessions/{id}/run →
+/// `{running: bool, runId?: string}`。前端刷新/重进后据此决定是否挂 GET run/stream
+/// 恢复订阅并恢复"运行中"UI 态（Composer 打断/插入指示）。数据源 = RunRegistry
+/// 簿记（单会话单活跃），鉴权走 ensure_access（只读探针，不取属主身份）。
+pub async fn run_status(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(e) = ensure_access(&state, &p, id).await {
+        return error_response(e, &new_trace_id());
+    }
+    match state.runs.active_run(id) {
+        Some(run_id) => {
+            ok_json(serde_json::json!({ "running": true, "runId": run_id.to_string() }))
+        }
+        None => ok_json(serde_json::json!({ "running": false })),
+    }
+}
+
+/// 活跃 run 恢复订阅（活跃 run 刷新恢复订阅 · 端点 2）：GET /api/sessions/{id}/run/stream
+/// （SSE）。刷新后重挂的增量通道——订阅该会话 bus 频道（与 POST /run 同一回流通道），
+/// 活跃 run 的新事件实时下发；无活跃 run 时空流立即 EOF（前端 consumeSseStream 对
+/// 204 无 body 会落信封错误，故统一 200 + 空体，前端零特判走正常流结束路径）。
+///
+/// 时序关键：**订阅先于注册表查询**——查询见活跃 ⇒ 订阅已就位 ⇒ 其后事件（含终态）
+/// 零丢失；反向顺序会在"查询活跃 → 挂流前 run 结束"的窗口把终态帧漏掉（流挂死）。
+/// 终态帧（RunFinished/RunError/RunInterrupted）下发后关流并清理注册表、客户端断连
+/// 经桥接 tx.send 失败退出——清理链与 POST /run 同款（async_stream_sse 复用）。
+///
+/// 设计稿 `?afterOrdinal=` 服务端去重不落地（登记）：SseEvent 无序号字段，bus 即时
+/// pubsub 不重放历史——挂流时刻起的新事件与已回放终态行天然不重叠，无去重需求；
+/// 防重复由前端"回放装载完成后才挂流"的时序保证（useRunRestore enabled=loaded）。
+pub async fn run_stream(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(e) = ensure_access(&state, &p, id).await {
+        return error_response(e, &new_trace_id());
+    }
+    let bus_rx = match state.bus.subscribe_session(id).await {
+        Ok(rx) => rx,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    let Some(run_id) = state.runs.active_run(id) else {
+        // 无活跃 run：空流立即 EOF（rx 随 handler 返回 drop——bus 转发任务在下一次
+        // publish 时因 send 失败退出，与 subscribe_session 既有事件驱动退出形态一致）
+        drop(bus_rx);
+        let mut resp =
+            Sse::new(futures::stream::empty::<Result<SseFrame, Infallible>>()).into_response();
+        resp.headers_mut().insert(
+            "cache-control",
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+        return resp;
+    };
+    let stream = async_stream_sse(&state, run_id, bus_rx);
+    let mut resp = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response();
+    resp.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    resp
 }
 
 /// EventSink 实现（契约 A）：内核事件 → bus topic（SSE 消费者全部从 bus 收；

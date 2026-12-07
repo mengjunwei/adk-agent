@@ -106,8 +106,16 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
                 .patch(routes::sessions::patch)
                 .delete(routes::sessions::delete),
         )
-        // run 生命周期（SSE 事件统一经 bus 回流下发）
-        .route("/api/sessions/{id}/run", post(routes::run::run))
+        // run 生命周期（SSE 事件统一经 bus 回流下发；GET run = 运行态查询 +
+        // GET run/stream = 活跃 run 刷新恢复订阅，脱管终结双端点）
+        .route(
+            "/api/sessions/{id}/run",
+            post(routes::run::run).get(routes::run::run_status),
+        )
+        .route(
+            "/api/sessions/{id}/run/stream",
+            get(routes::run::run_stream),
+        )
         .route("/api/sessions/{id}/steer", post(routes::run::steer))
         .route("/api/sessions/{id}/cancel", post(routes::run::cancel))
         .route("/api/sessions/{id}/events", get(routes::sessions::events))

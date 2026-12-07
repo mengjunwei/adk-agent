@@ -50,14 +50,20 @@ fn extract_session_id_parses_and_rejects() {
         extract_session_id(&format!("/api/sessions/{sid}/steer")),
         Some(sid)
     );
-    // 拦截面收窄（ledger Task 11 硬要求⑥）：只有会话执行面四端点（run/steer/
-    // cancel/events）触发 assign 落行——读改/未知子资源路径不判定
+    // 拦截面收窄（ledger Task 11 硬要求⑥）：只有会话执行面端点（run/run/stream/
+    // steer/cancel/events）触发 assign 落行——读改/未知子资源路径不判定
     assert_eq!(
         extract_session_id(&format!("/api/sessions/{sid}/cancel")),
         Some(sid)
     );
     assert_eq!(
         extract_session_id(&format!("/api/sessions/{sid}/events")),
+        Some(sid)
+    );
+    // run/stream 同入拦截面：终态判定读本节点 RunRegistry，远端注册表恒空会误判
+    // "无活跃 run"立即 EOF——必须随 run 同 307 到执行节点
+    assert_eq!(
+        extract_session_id(&format!("/api/sessions/{sid}/run/stream")),
         Some(sid)
     );
     // 会话本体读改（GET/PATCH/DELETE /api/sessions/{id}）不得触发 assign 落行

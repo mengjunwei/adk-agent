@@ -54,14 +54,16 @@ impl ClusterRouter {
     }
 }
 
-/// 从 `/api/sessions/{id}/(run|steer|cancel|events)` 提取会话 id；其余路径返回 None
-/// （中间件放行）。拦截面收窄（ledger Task 11 硬要求⑥）：只有会话执行面四端点触发
-/// assign 落行——会话本体读改（GET/PATCH/DELETE /api/sessions/{id}）与未知子资源
-/// 不判定，未认证读不触发 assignment 行写入。
+/// 从 `/api/sessions/{id}/(run|run/stream|steer|cancel|events)` 提取会话 id；其余
+/// 路径返回 None（中间件放行）。拦截面收窄（ledger Task 11 硬要求⑥）：只有会话执行
+/// 面端点触发 assign 落行——会话本体读改（GET/PATCH/DELETE /api/sessions/{id}）与
+/// 未知子资源不判定，未认证读不触发 assignment 行写入。run/stream 同入拦截面：其
+/// 终态判定读本节点 RunRegistry——远端节点注册表恒空会把活跃 run 误判"无活跃"立即
+/// EOF，必须随 run 同 307 到执行节点。
 pub fn extract_session_id(path: &str) -> Option<Uuid> {
     let rest = path.strip_prefix("/api/sessions/")?;
     let (id, action) = rest.split_once('/')?;
-    if !matches!(action, "run" | "steer" | "cancel" | "events") {
+    if !matches!(action, "run" | "run/stream" | "steer" | "cancel" | "events") {
         return None;
     }
     Uuid::parse_str(id).ok()
