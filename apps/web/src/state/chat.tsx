@@ -15,13 +15,21 @@ import {
   codecThinkingOf,
   deriveResultSummary,
   deriveToolLabel,
-  extractAskQuestion,
   isCodecRowMeta,
-  isConfirmationPendingResponse,
   isErrorResponse,
   isPlaceholderConfirmation,
   modelSwitchOf,
 } from '@/utils/replayRows';
+import {
+  decisionOfResponse,
+  deniedByText,
+  extractPrompt,
+  interactionTypeOf,
+  isConfirmationPendingSummary,
+  parseSummaryResponse,
+  type InteractionDecision,
+  type InteractionItem,
+} from '@/utils/interaction';
 
 /**
  * 用户消息附件元数据（当轮实时链路）：run 请求携带 UploadAck.id，气泡附件区按
@@ -79,16 +87,13 @@ export interface DividerItem {
   to?: string;
 }
 
-/** 审批回放静态行：approval_requested 已结算落库形态（非交互，显示已处理语义）。
- * callId（落库行 meta.functionCallId——与 SSE 事件/等待表同键）：该等待项仍在
- * 等待表（刷新态恢复链）时灰条隐藏、由底部恢复交互卡承载，防同 callId 双渲染。 */
-export interface ApprovalReplayItem {
-  kind: 'approval_replay';
-  id: string;
-  callId?: string;
-  tool: string;
-  preview: string;
-}
+/**
+ * 交互生命周期卡（utils/interaction.InteractionItem 再导出为 UiItem 成员）：
+ * ask_user 提问 / shell 审批的单一生命周期卡——tool_call 业务卡、tool_result 回填、
+ * approval_requested 审批行三处证据按 callId 聚合（三件套散落终结），pending 交互
+ * 态由渲染层经等待表/实时挂起标注（withInteractionPending）。
+ */
+export type { InteractionItem };
 
 export interface ErrorItem {
   kind: 'run_error';
@@ -100,7 +105,7 @@ export type UiItem =
   | MessageItem
   | ToolCallItem
   | DividerItem
-  | ApprovalReplayItem
+  | InteractionItem
   | ErrorItem;
 
 // board 通知信号（登记项 3）：最近一条 BoardMessageArrived 的摘要——board 定位
@@ -170,6 +175,112 @@ function nextId(prefix: string): string {
 // 中断（用户取消/上游中断）才清卡。
 export const RUN_HELD_REASON = '等待审批确认';
 
+/**
+ * approval_requested → 交互生命周期卡 upsert（实时单卡化核心）：
+ * - 命中既有 tool 卡（started 先于审批到达的正常序）→ 原位转换为 interaction
+ *   held 卡（保留 id/args/工具名——卡片位置与身份稳定，不产生第二张卡）；
+ * - 命中既有 interaction 卡 → 补齐 prompt 证据（新鲜 preview），已乐观落定的
+ *   settled 决定保留（决定已送出不可回退），未决的回退 held 等待态（resume
+ *   未决重派再次挂起的回环）；
+ * - 无任何卡（重启后恢复流/事件缺失）→ 追加 held 卡（等待表标注后呈交互态）。
+ */
+function upsertInteractionItem(items: UiItem[], event: Extract<SseEvent, { type: 'approval_requested' }>): UiItem[] {
+  const idx = items.findIndex(
+    (it) => (it.kind === 'tool' || it.kind === 'interaction') && it.callId === event.functionCallId,
+  );
+  const prompt = extractPrompt(event.tool, event.preview);
+  if (idx === -1) {
+    return items.concat({
+      kind: 'interaction',
+      id: nextId('ix'),
+      callId: event.functionCallId,
+      tool: event.tool,
+      type: interactionTypeOf(event.tool),
+      phase: 'held',
+      question: prompt.question,
+      command: prompt.command,
+      decision: null,
+      answer: '',
+      resultSummary: '',
+      resultIsError: false,
+      args: event.preview,
+    });
+  }
+  const target = items[idx];
+  if (!target || (target.kind !== 'interaction' && target.kind !== 'tool')) return items;
+  const next: InteractionItem =
+    target.kind === 'interaction'
+      ? {
+          ...target,
+          question: target.question || prompt.question,
+          command: target.command || prompt.command,
+          phase: target.decision ? target.phase : 'held',
+        }
+      : {
+          kind: 'interaction',
+          id: target.id,
+          callId: target.callId,
+          tool: target.tool,
+          type: interactionTypeOf(event.tool),
+          phase: 'held',
+          question: prompt.question,
+          command: prompt.command,
+          decision: null,
+          answer: '',
+          resultSummary: '',
+          resultIsError: false,
+          args: target.args ?? event.preview,
+        };
+  const out = items.slice();
+  out[idx] = next;
+  return out;
+}
+
+/**
+ * tool_call_finished → 交互卡终局落定（实时侧与回放 decisionOfResponse 同源）：
+ * summary 可解析为响应对象 → 结构化判定（回放同口径）；截断解析失败 → 挂起子串
+ * 与拒绝标记文本兜底；都未命中 → 保留已乐观落定的决定，仅补结果摘要（SSE
+ * summarize 是 200 字符截断串——回答正文以提交时的乐观回显为准）。
+ */
+function settleInteractionFromSummary(
+  item: InteractionItem,
+  event: Extract<SseEvent, { type: 'tool_call_finished' }>,
+): InteractionItem {
+  const parsed = parseSummaryResponse(event.summary);
+  if (parsed !== null) {
+    const d = decisionOfResponse(item.tool, parsed);
+    if (!d.pending) {
+      return {
+        ...item,
+        phase: 'settled',
+        decision: d.decision,
+        answer: d.answer || item.answer,
+        resultSummary: d.resultSummary,
+        resultIsError: d.resultIsError,
+      };
+    }
+    // 挂起响应（resume 未决重派再停靠）——已乐观落定保留，未决回退等待态
+    return { ...item, phase: item.decision ? item.phase : 'held' };
+  }
+  if (isConfirmationPendingSummary(event.summary)) {
+    return { ...item, phase: item.decision ? item.phase : 'held' };
+  }
+  if (deniedByText(event.summary)) {
+    return {
+      ...item,
+      phase: 'settled',
+      decision: 'denied',
+      resultSummary: event.summary,
+      resultIsError: true,
+    };
+  }
+  return {
+    ...item,
+    resultSummary: item.resultSummary || event.summary,
+    resultIsError: event.isError || item.resultIsError,
+  };
+}
+
 function endStreaming(items: UiItem[]): UiItem[] {
   return items.map((it) => {
     if (it.kind === 'message' && it.streaming) {
@@ -224,7 +335,10 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
     }
     case 'tool_call_started': {
       // 按 callId upsert：恢复轮 RESUME HELD CALLS 重派挂起调用时，先落定的
-      // held/unknown 卡重激活回 running（否则重派产生重复卡/死卡）
+      // held/unknown 卡重激活回 running（否则重派产生重复卡/死卡）。
+      // 交互生命周期卡（interaction）不回退 running 工具卡：重派是同一调用的
+      // 消费轮——卡保持当前生命周期形态（pending 交互/held 等待/已乐观落定的
+      // settled），终局由随后的 tool_call_finished 承载
       const idx = state.items.findIndex(
         (it): it is Extract<UiItem, { kind: 'tool' }> =>
           it.kind === 'tool' && it.callId === event.callId,
@@ -234,6 +348,11 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         const items = state.items.slice();
         items[idx] = { ...target, status: 'running', summary: '' };
         return { ...state, items };
+      }
+      if (
+        state.items.some((it) => it.kind === 'interaction' && it.callId === event.callId)
+      ) {
+        return state;
       }
       const items = state.items.concat({
         kind: 'tool',
@@ -246,23 +365,32 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       return { ...state, items };
     }
     case 'tool_call_finished': {
-      const items = state.items.map((it) =>
-        it.kind === 'tool' && it.callId === event.callId
-          ? {
-              ...it,
-              status: event.isError ? ('failed' as const) : ('ok' as const),
-              summary: event.summary,
-            }
-          : it,
-      );
+      const items = state.items.map((it) => {
+        if (it.kind !== 'tool' && it.kind !== 'interaction') return it;
+        if (it.callId !== event.callId) return it;
+        if (it.kind === 'tool') {
+          // 确认挂起响应（实时 held 判定，回放 isConfirmationPendingResponse 同口径）：
+          // 等待用户决定语义而非工具失败/成功——落 held 中性态（审批等待期不呈
+          // 假活动；决定经 approval_requested 转换为交互生命周期卡）
+          const status = isConfirmationPendingSummary(event.summary)
+            ? ('held' as const)
+            : event.isError
+              ? ('failed' as const)
+              : ('ok' as const);
+          return { ...it, status, summary: event.summary };
+        }
+        return settleInteractionFromSummary(it, event);
+      });
       return { ...state, items };
     }
-    case 'approval_requested':
+    case 'approval_requested': {
       // 停靠落定（真机"同时转圈"根因）：审批等待期任何 in-flight 工具卡都不是
-      // 运行态——落 held 中性态（恢复轮 RESUME HELD CALLS 重派时经 started
-      // upsert 重激活回 running），与审批条并存不再呈假活动
+      // 运行态——交互生命周期卡承载等待（恢复轮 RESUME HELD CALLS 重派时经
+      // started upsert 保持形态，终局由 finished 落定）
+      const items = upsertInteractionItem(state.items, event);
       return {
         ...state,
+        items,
         pendingApproval: {
           runId: event.runId,
           callId: event.functionCallId,
@@ -270,6 +398,7 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
           preview: event.preview,
         },
       };
+    }
     case 'context_usage':
       return {
         ...state,
@@ -364,9 +493,62 @@ function argsToText(args: unknown): string {
   return '';
 }
 
-/** 长文本截断（审批回放 preview 派生用）。 */
-function clipText(s: string, max: number): string {
-  return s.length > max ? `${s.slice(0, max)}…` : s;
+/**
+ * 单条交互调用的生命周期证据（callId 键聚合；回放期间从 tool_call / tool_result /
+ * approval_requested 三类行累积，收尾时把命中证据的 tool 卡转换为单一生命周期卡）。
+ */
+interface CallEvidence {
+  tool: string;
+  argsText: string;
+  approvalSeen: boolean;
+  pendingSeen: boolean;
+  settled: boolean;
+  decision: InteractionDecision | null;
+  answer: string;
+  resultSummary: string;
+  resultIsError: boolean;
+  question: string;
+  command: string;
+}
+
+function emptyEvidence(): CallEvidence {
+  return {
+    tool: '',
+    argsText: '',
+    approvalSeen: false,
+    pendingSeen: false,
+    settled: false,
+    decision: null,
+    answer: '',
+    resultSummary: '',
+    resultIsError: false,
+    question: '',
+    command: '',
+  };
+}
+
+/**
+ * 证据 → 生命周期卡构造（回放收尾转换；实时侧 upsertInteractionItem/settle 同源
+ * 共用 utils/interaction 的判定函数）。phase：终局 result 已见 → settled；仅挂起
+ * result → held（等待表标注后升级 pending 交互态）。
+ */
+function interactionFromToolItem(item: Extract<UiItem, { kind: 'tool' }>, ev: CallEvidence): InteractionItem {
+  const prompt = extractPrompt(item.tool, ev.argsText);
+  return {
+    kind: 'interaction',
+    id: item.id,
+    callId: item.callId,
+    tool: item.tool,
+    type: interactionTypeOf(item.tool),
+    phase: ev.settled ? 'settled' : 'held',
+    question: ev.question || prompt.question,
+    command: ev.command || prompt.command,
+    decision: ev.decision,
+    answer: ev.answer,
+    resultSummary: ev.resultSummary,
+    resultIsError: ev.resultIsError,
+    args: item.args ?? (ev.argsText || undefined),
+  };
 }
 
 /**
@@ -385,10 +567,13 @@ function clipText(s: string, max: number): string {
  * 重复 result（双形态行并存 / resume 重放）跳过不落卡。
  * 历史行过滤：占位句（"Tool confirmation required ..."）与空 user 行（resume
  * 落库空行）跳过。
+ * 交互生命周期聚合（三件套散落终结）：ask_user/审批调用按 callId 聚合证据
+ * （挂起 result / 终局 result / approval 行），收尾统一转换为单一 InteractionItem
+ * ——原"红失败卡 + 灰已处理条 + held 卡"散落由一张生命周期卡吸收。
  * 其余：thinking 并入下一条 assistant（无宿主则丢弃）；codec tool_call 行伴随
  * 叙述与紧随 message 行同文本去重（真机 01a24dcf 行 3/4、10/11）；compacted/
- * model_switched 渲染分隔条；approval_requested 业务行渲染已结算静态行；
- * run_started/finished/interrupted/usage/checkpoint/steer/artifact 不渲染。
+ * model_switched 渲染分隔条；run_started/finished/interrupted/usage/checkpoint/
+ * steer/artifact 不渲染。
  */
 export function replayToItems(events: EventDto[]): UiItem[] {
   const items: UiItem[] = [];
@@ -397,6 +582,16 @@ export function replayToItems(events: EventDto[]): UiItem[] {
   // 已结算 callId（双形态去重：同一次调用的 codec result 行 + 业务 result 行并存
   // ——先到者回填，后到者跳过；resume 重放的同 callId result 行同口径）
   const settledCalls = new Set<string>();
+  // 交互生命周期证据（callId 键；收尾转换的输入）
+  const evidence = new Map<string, CallEvidence>();
+  const evidenceOf = (callId: string): CallEvidence => {
+    let ev = evidence.get(callId);
+    if (!ev) {
+      ev = emptyEvidence();
+      evidence.set(callId, ev);
+    }
+    return ev;
+  };
   // codec THINKING 行挂起正文（并入下一条 assistant 消息）
   let pendingThinking = '';
   // codec tool_call 行挂起叙述（text=模型伴随正文——与紧随 message 行同文本去重：
@@ -415,6 +610,13 @@ export function replayToItems(events: EventDto[]): UiItem[] {
   };
 
   const pushToolCall = (callId: string, rawName: string, argsText: string) => {
+    const ev = evidenceOf(callId);
+    if (rawName) ev.tool = rawName;
+    if (argsText) ev.argsText = argsText;
+    // 双形态 call 行去重（同 callId 的 codec 行与业务行并存——真机 01a250b8 证据）：
+    // 只落先到的一张卡，后到行仅补证据（与 result 侧 settledCalls 去重对称——
+    // 原实现 call 行漏去重会双卡：先到卡 unknown 滞留 + 后到卡回填）
+    if (callIndex.has(callId) || settledCalls.has(callId)) return;
     callIndex.set(callId, items.length);
     items.push({
       kind: 'tool',
@@ -435,6 +637,21 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     response: unknown,
     summary: string,
   ) => {
+    // 生命周期证据先累积（挂在 settledCalls 去重之前——重复挂起 result/双形态行
+    // 同口径，已终局的决定不被后续行覆盖）
+    const ev = evidenceOf(callId);
+    if (rawName && !ev.tool) ev.tool = rawName;
+    if (argsText && !ev.argsText) ev.argsText = argsText;
+    const d = decisionOfResponse(rawName, response);
+    if (d.pending) {
+      ev.pendingSeen = true;
+    } else if (!ev.settled) {
+      ev.settled = true;
+      ev.decision = d.decision;
+      ev.answer = d.answer;
+      ev.resultSummary = d.resultSummary;
+      ev.resultIsError = d.resultIsError;
+    }
     // 双形态/result 重放去重：同 callId 已结算直接跳过（不产生第二张卡）
     if (settledCalls.has(callId)) return;
     const idx = callIndex.get(callId);
@@ -442,8 +659,9 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     // 确认挂起中间态（response status=confirmation_pending，adk-core 同口径）：
     // 等待用户决定语义而非工具失败——统一落 held 中性态（"等待用户回答"）。
     // 覆盖两类旧行据：业务行 C2 修复前 isError=true 落库、codec 行无 isError
-    // 字段仅 error 键误判——原实现均渲染红色失败卡（用户实测死锁链一环）
-    const status = isConfirmationPendingResponse(response)
+    // 字段仅 error 键误判——原实现均渲染红色失败卡（用户实测死锁链一环）。
+    // 该态的证据已在上方聚合，收尾统一转换为交互生命周期卡
+    const status = d.pending
       ? ('held' as const)
       : isError
         ? ('failed' as const)
@@ -596,18 +814,40 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           m['args'] && typeof m['args'] === 'object' && !Array.isArray(m['args'])
             ? (m['args'] as Record<string, unknown>)
             : null;
-        const question = extractAskQuestion(argsObj);
-        const preview = question || argsToText(m['args']) || ev.text || '';
-        // 落库行 meta.functionCallId（与 SSE 事件/等待表同键）：恢复链去重锚——
-        // 该 callId 仍在等待表时灰条隐藏、由底部恢复交互卡承载（防双渲染）
+        // 审批行证据聚合（不再落独立灰条）：callId（落库行 meta.functionCallId——
+        // 与 SSE 事件/等待表同键）命中既有 tool 卡则只记证据（收尾统一转换为
+        // 单一生命周期卡）；无任何卡的工具行缺失场景 → 就地落 unknown 相位卡
+        // （灰色"审批已处理"语义，等待表标注后升级 pending 交互态）
         const callId = m['functionCallId'];
-        items.push({
-          kind: 'approval_replay',
-          id: `o-${ev.ordinal}`,
-          callId: typeof callId === 'string' && callId ? callId : undefined,
-          tool: ev.text ?? 'unknown',
-          preview: clipText(preview, 160),
-        });
+        if (typeof callId !== 'string' || !callId) break;
+        const ce = evidenceOf(callId);
+        ce.approvalSeen = true;
+        if (!ce.tool) ce.tool = ev.text ?? '';
+        const argsText = argsObj ? argsToText(argsObj) : '';
+        if (argsText && !ce.argsText) ce.argsText = argsText;
+        const prompt = extractPrompt(ev.text || '', argsText);
+        if (prompt.question && !ce.question) ce.question = prompt.question;
+        if (prompt.command && !ce.command) ce.command = prompt.command;
+        const hasItem = items.some(
+          (it) => (it.kind === 'tool' || it.kind === 'interaction') && it.callId === callId,
+        );
+        if (!hasItem) {
+          items.push({
+            kind: 'interaction',
+            id: `o-${ev.ordinal}`,
+            callId,
+            tool: deriveToolLabel(ev.text ?? '', argsText),
+            type: interactionTypeOf(ev.text ?? ''),
+            phase: 'unknown',
+            question: ce.question,
+            command: ce.command,
+            decision: null,
+            answer: '',
+            resultSummary: '',
+            resultIsError: false,
+            args: argsText || undefined,
+          });
+        }
         break;
       }
       case 'run_error':
@@ -633,6 +873,15 @@ export function replayToItems(events: EventDto[]): UiItem[] {
   }
   // 收尾：未消费的 codec 挂起叙述独立成气泡（无紧随 message 行场景防丢内容）
   flushNarration();
+  // 交互生命周期转换（三件套散落终结）：命中证据（审批行/挂起 result）的 tool 卡
+  // 原位转换为单一生命周期卡——位置停在调用发起行，审批行/回执不再另落条目
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || it.kind !== 'tool') continue;
+    const ce = evidence.get(it.callId);
+    if (!ce || (!ce.approvalSeen && !ce.pendingSeen)) continue;
+    items[i] = interactionFromToolItem(it, ce);
+  }
   return items;
 }
 
@@ -644,6 +893,18 @@ export type ChatAction =
   // 空数组归一 undefined 保持无附件项形态与历史一致）
   | { type: 'optimistic_user'; text: string; attachments?: MessageAttachment[] }
   | { type: 'approval_done' }
+  // 交互生命周期卡乐观落定（决定/回答提交时立即回显——cortex 同款"决定落卡面"）：
+  // exec 决策点击即落（与原 decided 禁用态 parity）；ask 回答提交成功后落（失败
+  // 回退可编辑态重试）。终局 tool_call_finished 随后以真实结果覆写（结果摘要/失败）。
+  // origin（恢复链合成卡的持久化证据）：等待表条目无消息流证据时恢复卡是 restored
+  // 投影（removeRestored 即消失）——落定态经 origin 落入 items 持久承载（回显不丢）
+  | {
+      type: 'interaction_settled';
+      callId: string;
+      decision: InteractionDecision;
+      answer?: string;
+      origin?: { tool: string; preview: string };
+    }
   // 回放装载失败终态（loaded=true + loadFailed=true）：MessageList 渲染错误横幅
   //（请求期骨架屏由 loaded=false 承载）
   | { type: 'replay_failed' }
@@ -679,6 +940,47 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       };
     case 'approval_done':
       return { ...state, pendingApproval: null };
+    case 'interaction_settled': {
+      const exists = state.items.some(
+        (it) => it.kind === 'interaction' && it.callId === action.callId,
+      );
+      if (!exists && action.origin) {
+        // 恢复链合成卡持久化：等待表投影随 removeRestored 消失——落定卡以 origin
+        // 证据落入 items（问题/命令保留，终局结果摘要由 resume finished 覆写）
+        const prompt = extractPrompt(action.origin.tool, action.origin.preview);
+        return {
+          ...state,
+          items: state.items.concat({
+            kind: 'interaction',
+            id: nextId('ix'),
+            callId: action.callId,
+            tool: action.origin.tool,
+            type: interactionTypeOf(action.origin.tool),
+            phase: 'settled',
+            question: prompt.question,
+            command: prompt.command,
+            decision: action.decision,
+            answer: action.answer ?? '',
+            resultSummary: '',
+            resultIsError: false,
+            args: action.origin.preview,
+          }),
+        };
+      }
+      return {
+        ...state,
+        items: state.items.map((it) =>
+          it.kind === 'interaction' && it.callId === action.callId
+            ? {
+                ...it,
+                phase: 'settled',
+                decision: action.decision,
+                answer: action.answer ?? it.answer,
+              }
+            : it,
+        ),
+      };
+    }
     case 'replay_failed':
       return { ...state, loaded: true, loadFailed: true };
     case 'steer_note_dismiss':

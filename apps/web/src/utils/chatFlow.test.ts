@@ -53,14 +53,51 @@ describe('deriveRenderItems 分组派生', () => {
     if (out[0]?.kind === 'toolGroup') expect(out[0].items.map((i) => i.id)).toEqual(['t2', 't4']);
   });
 
-  it('分隔条/审批回放/错误项按单项透传', () => {
+  it('分隔条/交互生命周期卡/错误项按单项透传', () => {
     const items: UiItem[] = [
       { kind: 'divider', id: 'd1', variant: 'compacted' },
-      { kind: 'approval_replay', id: 'a1', tool: 'shell', preview: 'x' },
+      {
+        kind: 'interaction',
+        id: 'ix1',
+        callId: 'c-1',
+        tool: 'shell',
+        type: 'exec',
+        phase: 'settled',
+        question: '',
+        command: 'ls',
+        decision: 'allowed',
+        answer: '',
+        resultSummary: '',
+        resultIsError: false,
+      },
       { kind: 'run_error', id: 'e1', envelope: { code: 9001, message: 'm', detail: null, traceId: '' } },
     ];
     const out = deriveRenderItems(items);
     expect(out).toHaveLength(3);
+    expect(out.every((r) => r.kind === 'single')).toBe(true);
+  });
+
+  it('交互生命周期卡不进折叠组（对齐 cortex ask-pill 独立——两侧相邻工具不合并）', () => {
+    const items: UiItem[] = [
+      tool('t1', 'read_file'),
+      {
+        kind: 'interaction',
+        id: 'ix1',
+        callId: 'c-1',
+        tool: 'shell',
+        type: 'exec',
+        phase: 'pending',
+        question: '',
+        command: 'cd',
+        decision: null,
+        answer: '',
+        resultSummary: '',
+        resultIsError: false,
+      },
+      tool('t2', 'grep_files'),
+    ];
+    const out = deriveRenderItems(items);
+    // 交互卡断开分组边界：两侧工具各自独立（不合并跨卡组）
     expect(out.every((r) => r.kind === 'single')).toBe(true);
   });
 });

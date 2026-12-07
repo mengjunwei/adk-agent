@@ -80,8 +80,8 @@ function emitAskRequested(emit: (e: SseEvent) => void) {
   } as SseEvent);
 }
 
-describe('ChatPage ask_user 文本回答集成（goal P2）', () => {
-  it('ask 类审批卡渲染文本输入，提交以 callId 寻址 POST /api/ask-answer 并收卡（不走 approve）', async () => {
+describe('ChatPage ask_user 文本回答集成（goal P2，交互生命周期单卡）', () => {
+  it('ask 类交互卡渲染文本输入，提交以 callId 寻址 POST /api/ask-answer 并乐观落定答案回显（不走 approve）', async () => {
     const { client, calls, emit, sseFetch } = makeClient();
     renderChat(client);
     await startRun();
@@ -101,10 +101,14 @@ describe('ChatPage ask_user 文本回答集成（goal P2）', () => {
     // resume run（RESUME HELD CALLS 重派挂起调用）——run 流 = startRun 一次 +
     // resume 一次（恢复轮无订阅者会静默脱管：回答后模型回复永不实时显示）
     expect(sseFetch).toHaveBeenCalledTimes(2);
-    await waitFor(() => expect(screen.queryByText(/周三几点开会/)).not.toBeInTheDocument());
+    // 乐观落定（答案回显）：输入框与提交按钮消失，卡面切「提问 → 回答」摘要
+    await waitFor(() => expect(screen.getByTestId('interaction-answer')).toHaveTextContent('下午三点'));
+    expect(screen.queryByRole('textbox', { name: '回答输入框' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '提交回答' })).not.toBeInTheDocument();
+    expect(screen.getByText(/周三几点开会/)).toBeInTheDocument();
   });
 
-  it('4101 幂等回执仍收卡防重复提交（对齐 approve 流幂等 UI 口径）', async () => {
+  it('4101 幂等回执仍乐观落定防重复提交（对齐 approve 流幂等 UI 口径）', async () => {
     const { client, calls, emit } = makeClient({ askIdempotent: true });
     renderChat(client);
     await startRun();
@@ -113,10 +117,13 @@ describe('ChatPage ask_user 文本回答集成（goal P2）', () => {
     await userEvent.type(screen.getByRole('textbox', { name: '回答输入框' }), '下午三点');
     await userEvent.click(screen.getByRole('button', { name: '提交回答' }));
     expect(calls.find((c) => c.path === '/api/ask-answer')).toBeDefined();
-    await waitFor(() => expect(screen.queryByText(/周三几点开会/)).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByTestId('interaction-answer')).toHaveTextContent('下午三点'),
+    );
+    expect(screen.queryByRole('button', { name: '提交回答' })).not.toBeInTheDocument();
   });
 
-  it('网络类错误回退可编辑态并提示（卡片不收起，可重试）', async () => {
+  it('网络类错误回退可编辑态并提示（卡片不落定，可重试）', async () => {
     const { client, emit } = makeClient({ askFail: true });
     renderChat(client);
     await startRun();

@@ -99,8 +99,131 @@ describe('applySseEvent', () => {
     expect(s.pendingApproval?.runId).toBe('r-1');
     expect(s.pendingApproval?.callId).toBe('call-9');
     expect(s.pendingApproval?.preview).toBe('rm -rf /tmp/x 需确认');
+    // 生命周期单卡化：事件同步落 held 相位卡（plain text preview 非命令段——command 空）
+    const card = s.items[s.items.length - 1];
+    expect(card?.kind).toBe('interaction');
+    if (card?.kind === 'interaction') {
+      expect(card.phase).toBe('held');
+      expect(card.command).toBe('');
+      expect(card.args).toBe('rm -rf /tmp/x 需确认');
+    }
     s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' });
     expect(s.pendingApproval).toBeNull();
+  });
+
+  it('shell 实时生命周期：started→挂起 finished held→approval 转换交互卡→决策乐观落定→终局覆写', () => {
+    let s = applySseEvent(empty, {
+      type: 'tool_call_started',
+      callId: 'call-x1',
+      tool: 'shell',
+    } as SseEvent);
+    // 挂起响应 finished：held 中性态（非 ok 非 failed——审批等待期不呈假活动）
+    s = applySseEvent(s, {
+      type: 'tool_call_finished',
+      callId: 'call-x1',
+      tool: 'shell',
+      isError: false,
+      summary: '{"error":"Tool \'shell\' awaiting approval: ","status":"confirmation_pending"}',
+    } as SseEvent);
+    expect(s.items[0]?.kind).toBe('tool');
+    if (s.items[0]?.kind === 'tool') expect(s.items[0].status).toBe('held');
+    // approval_requested：tool 卡原位转换为交互生命周期卡（无第二张卡）
+    s = applySseEvent(s, {
+      type: 'approval_requested',
+      runId: 'r-9',
+      functionCallId: 'call-x1',
+      tool: 'shell',
+      preview: '{"command":"rm -rf /tmp/x"}',
+    } as SseEvent);
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0]?.kind).toBe('interaction');
+    if (s.items[0]?.kind === 'interaction') {
+      expect(s.items[0].phase).toBe('held');
+      expect(s.items[0].command).toBe('rm -rf /tmp/x');
+    }
+    // 决策乐观落定（interaction_settled）→ 已允许摘要即时回显
+    s = chatReducer(s, { type: 'interaction_settled', callId: 'call-x1', decision: 'allowed' });
+    if (s.items[0]?.kind === 'interaction') {
+      expect(s.items[0].phase).toBe('settled');
+      expect(s.items[0].decision).toBe('allowed');
+    }
+    // resume 终局 finished（真实结果覆写摘要；乐观决定保留）
+    s = applySseEvent(s, {
+      type: 'tool_call_finished',
+      callId: 'call-x1',
+      tool: 'shell',
+      isError: false,
+      summary: '{"output":"done"}',
+    } as SseEvent);
+    if (s.items[0]?.kind === 'interaction') {
+      expect(s.items[0].phase).toBe('settled');
+      expect(s.items[0].decision).toBe('allowed');
+      expect(s.items[0].resultSummary).toContain('done');
+    }
+  });
+
+  it('ask_user 实时生命周期（无先行 tool 卡）：审批事件直落交互卡，回答乐观落定回显答案', () => {
+    let s = applySseEvent(empty, {
+      type: 'approval_requested',
+      runId: 'r-9',
+      functionCallId: 'call-ask-1',
+      tool: 'ask_user',
+      preview: '{"question":"周三几点开会？"}',
+    } as SseEvent);
+    expect(s.items).toHaveLength(1);
+    const card = s.items[0];
+    expect(card?.kind).toBe('interaction');
+    if (card?.kind === 'interaction') {
+      expect(card.phase).toBe('held');
+      expect(card.type).toBe('ask');
+      expect(card.question).toBe('周三几点开会？');
+    }
+    // 回答提交成功 → interaction_settled（答案回显卡面，问题保留）
+    s = chatReducer(s, {
+      type: 'interaction_settled',
+      callId: 'call-ask-1',
+      decision: 'answered',
+      answer: '下午三点',
+    });
+    if (s.items[0]?.kind === 'interaction') {
+      expect(s.items[0].phase).toBe('settled');
+      expect(s.items[0].decision).toBe('answered');
+      expect(s.items[0].answer).toBe('下午三点');
+    }
+    // resume 终局 finished（截断 JSON 解析失败 → 乐观决定与答案保留）
+    s = applySseEvent(s, {
+      type: 'tool_call_finished',
+      callId: 'call-ask-1',
+      tool: 'ask_user',
+      isError: false,
+      summary: '{"answer":"下午三点","question":"周三几点开会',
+    } as SseEvent);
+    if (s.items[0]?.kind === 'interaction') {
+      expect(s.items[0].phase).toBe('settled');
+      expect(s.items[0].answer).toBe('下午三点');
+    }
+  });
+
+  it('resume 未决重派再停靠：started 不回退交互卡，挂起 finished 保持等待态', () => {
+    let s = applySseEvent(empty, {
+      type: 'approval_requested',
+      runId: 'r-1',
+      functionCallId: 'call-h',
+      tool: 'shell',
+      preview: '{"command":"cd"}',
+    } as SseEvent);
+    // RESUME HELD CALLS 重派（未决定的其他挂起调用再停靠）
+    s = applySseEvent(s, { type: 'tool_call_started', callId: 'call-h', tool: 'shell' } as SseEvent);
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0]?.kind).toBe('interaction');
+    s = applySseEvent(s, {
+      type: 'tool_call_finished',
+      callId: 'call-h',
+      tool: 'shell',
+      isError: false,
+      summary: '{"error":"Tool \'shell\' awaiting approval: ","status":"confirmation_pending"}',
+    } as SseEvent);
+    if (s.items[0]?.kind === 'interaction') expect(s.items[0].phase).toBe('held');
   });
 
   it('工具卡 started→finished 状态迁移与 run_error 项', () => {
@@ -377,9 +500,10 @@ describe('replayToItems', () => {
     }
   });
 
-  it('确认挂起响应（status=confirmation_pending）落 held 中性态而非 failed（业务行旧 isError=true 形态）', () => {
+  it('确认挂起响应（status=confirmation_pending）转换为交互生命周期卡 held 相位而非 failed（业务行旧 isError=true 形态）', () => {
     // 用户实测死锁链一环：ask_user 挂起时工具以 pending 响应收尾——C2 修复前
-    // 落库行 isError=true，回放渲染红色失败卡；等待语义按 adk-core 同口径豁免
+    // 落库行 isError=true，回放渲染红色失败卡；等待语义按 adk-core 同口径豁免，
+    // 且聚合为单一生命周期卡（held 相位，等待表标注后升级 pending 交互态）
     const events: EventDto[] = [
       {
         ordinal: 1n,
@@ -398,13 +522,15 @@ describe('replayToItems', () => {
     ];
     const items = replayToItems(events);
     const held = items[0];
-    if (held?.kind === 'tool') {
-      expect(held.status).toBe('held');
-      expect(held.summary).toContain("waiting for the user's reply");
+    expect(held?.kind).toBe('interaction');
+    if (held?.kind === 'interaction') {
+      expect(held.phase).toBe('held');
+      expect(held.type).toBe('ask');
+      expect(held.decision).toBeNull();
     }
   });
 
-  it('确认挂起响应 codec 行（error 键误判无 isError 字段）同样落 held', () => {
+  it('确认挂起响应 codec 行（error 键误判无 isError 字段）同样聚合为 held 生命周期卡', () => {
     // codec 行 result 无 isError 字段、由 response error 键判 failed——挂起响应
     // 带 error 键（等待原因），不豁免即误判红卡
     const codecResultMeta = {
@@ -445,8 +571,9 @@ describe('replayToItems', () => {
     ];
     const items = replayToItems(events);
     const held = items[0];
-    if (held?.kind === 'tool') {
-      expect(held.status).toBe('held');
+    expect(held?.kind).toBe('interaction');
+    if (held?.kind === 'interaction') {
+      expect(held.phase).toBe('held');
     }
   });
 
@@ -702,7 +829,7 @@ describe('replayToItems', () => {
     }
   });
 
-  it('approval_requested 行渲染已结算静态审批行（tool + args 派生 preview）', () => {
+  it('approval_requested 孤儿行（无 tool 行证据）落 unknown 相位生命周期卡（灰色已处理语义）', () => {
     const events: EventDto[] = [
       {
         ordinal: 1n,
@@ -717,10 +844,11 @@ describe('replayToItems', () => {
     ];
     const items = replayToItems(events);
     const row = items[0];
-    expect(row?.kind).toBe('approval_replay');
-    if (row?.kind === 'approval_replay') {
+    expect(row?.kind).toBe('interaction');
+    if (row?.kind === 'interaction') {
       expect(row.tool).toBe('shell');
-      expect(row.preview).toContain('rm -rf /tmp/x');
+      expect(row.phase).toBe('unknown');
+      expect(row.command).toBe('rm -rf /tmp/x');
       // 恢复链去重锚：落库行 meta.functionCallId 提取（与等待表/SSE 同键）
       expect(row.callId).toBe('fc-9');
     }
@@ -847,6 +975,99 @@ describe('replayToItems', () => {
     }
   });
 
+  it('双形态 call 行去重：codec 行与业务行同 callId 并存只落一张卡（真机 01a250b8 证据）', () => {
+    // codec tool_call 行（parts 含 FunctionCall）与业务 tool_call 行同 callId 先后落库
+    // ——原实现双卡（先到 unknown 滞留 + 后到回填），修复后先到卡吸收后到行
+    const codecCallMeta = {
+      timestamp: '2026-01-01T00:00:00Z',
+      invocation_id: 'inv-1',
+      branch: '',
+      author: 'root',
+      actions: {},
+      parts: [
+        { thinking: '用户想让我提问' },
+        { name: 'ask_user', args: { question: '你更偏好哪种研究输出形式？' }, id: 'call_a574' },
+      ],
+      usage: null,
+      finish_reason: null,
+      partial: false,
+      turn_complete: true,
+      llm_request: null,
+      long_running_tool_ids: [],
+      provider_metadata: {},
+    };
+    const events: EventDto[] = [
+      {
+        ordinal: 3n,
+        kind: 'tool_call',
+        role: 2,
+        text: null,
+        meta: codecCallMeta,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 5n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'ask_user',
+        meta: { callId: 'call_a574', args: { question: '你更偏好哪种研究输出形式？' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        ordinal: 8n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'ask_user',
+        meta: {
+          callId: 'call_a574',
+          isError: false,
+          response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+      {
+        ordinal: 10n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'ask_user',
+        meta: { functionCallId: 'call_a574', args: { question: '你更偏好哪种研究输出形式？' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:03Z',
+      },
+      {
+        ordinal: 16n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'ask_user',
+        meta: {
+          callId: 'call_a574',
+          isError: false,
+          response: { status: 'ok', answer: '深度调研报告', question: '你更偏好哪种研究输出形式？' },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:04Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const cards = items.filter((it) => it.kind === 'interaction');
+    // 全生命周期证据聚合为唯一一张卡（无重复/无 unknown 滞留卡）
+    expect(cards).toHaveLength(1);
+    const only = cards[0];
+    if (only?.kind === 'interaction') {
+      expect(only.phase).toBe('settled');
+      expect(only.decision).toBe('answered');
+      expect(only.answer).toBe('深度调研报告');
+    }
+  });
+
   it('双形态 result 行去重：codec 回填后同 callId 业务 result 不再落第二张卡', () => {
     // 真机行 8（codec tool_result，parts.functionResponse）与行 9（业务行同 callId）并存
     const codecResultMeta = {
@@ -938,7 +1159,7 @@ describe('replayToItems', () => {
     ];
     const items = replayToItems(events);
     expect(items).toHaveLength(1);
-    expect(items[0]?.kind).toBe('approval_replay');
+    expect(items[0]?.kind).toBe('interaction');
   });
 
   it('空 user 行过滤（resume 落库空行——真机 ordinal 30）', () => {
@@ -969,7 +1190,7 @@ describe('replayToItems', () => {
     if (items[0]?.kind === 'message') expect(items[0].text).toBe('正常用户输入');
   });
 
-  it('审批回放 preview 双键提取：questions JSON 串数组取首项 question', () => {
+  it('审批行双键提取：questions JSON 串数组取首项 question（unknown 相位卡 question 字段）', () => {
     const events: EventDto[] = [
       {
         ordinal: 13n,
@@ -989,8 +1210,337 @@ describe('replayToItems', () => {
       },
     ];
     const items = replayToItems(events);
-    if (items[0]?.kind === 'approval_replay') {
-      expect(items[0].preview).toBe('这次调研的重点方向是什么?');
+    if (items[0]?.kind === 'interaction') {
+      expect(items[0].question).toBe('这次调研的重点方向是什么?');
+    }
+  });
+
+  // ── 交互生命周期聚合（三件套散落终结：真机会话 01a24f54 证据形态）──
+
+  it('ask_user 全生命周期聚合：call 行+挂起 result+审批行+回答 result → 单一 settled 卡（含问题与回答）', () => {
+    // 真机形态：业务 tool_call（行 24）→ 挂起 result（行 27）→ 审批行（行 29）→
+    // 二轮挂起（行 35/37 重放）→ 终局回答 result（行 42 response.answer）
+    const events: EventDto[] = [
+      {
+        ordinal: 24n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'ask_user',
+        meta: { callId: 'call_53f7', args: { question: '你关注 AI 的哪个方向？' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 27n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'ask_user',
+        meta: {
+          callId: 'call_53f7',
+          isError: false,
+          response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        ordinal: 29n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'ask_user',
+        meta: { functionCallId: 'call_53f7', args: { question: '你关注 AI 的哪个方向？' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+      {
+        ordinal: 35n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'ask_user',
+        meta: {
+          callId: 'call_53f7',
+          isError: false,
+          response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:03Z',
+      },
+      {
+        ordinal: 42n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'ask_user',
+        meta: {
+          callId: 'call_53f7',
+          isError: false,
+          response: { status: 'ok', answer: 'agent 技术', question: '你关注 AI 的哪个方向？' },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:04Z',
+      },
+    ];
+    const items = replayToItems(events);
+    // 三处证据聚合为一张卡（无独立审批行/无 held 第二卡），重复挂起 result 不落卡
+    expect(items).toHaveLength(1);
+    const card = items[0];
+    expect(card?.kind).toBe('interaction');
+    if (card?.kind === 'interaction') {
+      expect(card.phase).toBe('settled');
+      expect(card.type).toBe('ask');
+      expect(card.decision).toBe('answered');
+      expect(card.question).toBe('你关注 AI 的哪个方向？');
+      expect(card.answer).toBe('agent 技术');
+    }
+  });
+
+  it('ask_user 回答占位机器文本（The user has confirmed）视同无文本——answer 空串', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'ask_user',
+        meta: { callId: 'c-a1', args: { question: '继续吗？' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'ask_user',
+        meta: {
+          callId: 'c-a1',
+          isError: false,
+          response: { status: 'ok', answer: 'The user has confirmed', question: '继续吗？' },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    if (items[0]?.kind === 'interaction') {
+      expect(items[0].phase).toBe('settled');
+      expect(items[0].decision).toBe('answered');
+      expect(items[0].answer).toBe('');
+    }
+  });
+
+  it('shell 审批后允许执行（真失败）：call+挂起+审批+终局 error → settled 已允许 + 失败详情红显', () => {
+    // 真机形态：空参 shell（行 7）→ 挂起（行 12）→ 审批（行 14）→ resume 后
+    // invalid_input 真失败（行 20）——已允许但执行失败，生命周期卡如实呈现
+    const events: EventDto[] = [
+      {
+        ordinal: 7n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'shell',
+        meta: { callId: 'call_8e43', args: {} },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 12n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'shell',
+        meta: {
+          callId: 'call_8e43',
+          isError: false,
+          response: { error: "Tool 'shell' awaiting approval: ", status: 'confirmation_pending' },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        ordinal: 14n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'shell',
+        meta: { functionCallId: 'call_8e43', args: {} },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+      {
+        ordinal: 20n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'shell',
+        meta: {
+          callId: 'call_8e43',
+          isError: true,
+          response: {
+            error:
+              "tool.invalid_input: invalid arguments for 'shell': arguments: \"command\" is a required property.",
+          },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:03Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    const card = items[0];
+    expect(card?.kind).toBe('interaction');
+    if (card?.kind === 'interaction') {
+      expect(card.phase).toBe('settled');
+      expect(card.type).toBe('exec');
+      expect(card.decision).toBe('allowed');
+      expect(card.resultIsError).toBe(true);
+      expect(card.resultSummary).toContain('invalid_input');
+    }
+  });
+
+  it('shell 拒绝决定证据（denied by operator 文案）→ settled 已拒绝', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'shell',
+        meta: { callId: 'c-deny', args: { command: 'rm -rf /tmp/x' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'shell',
+        meta: {
+          callId: 'c-deny',
+          isError: true,
+          response: {
+            error: 'tool.shell.denied: Shell command denied by operator: 危险操作',
+          },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        ordinal: 3n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'shell',
+        meta: { functionCallId: 'c-deny', args: { command: 'rm -rf /tmp/x' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    if (items[0]?.kind === 'interaction') {
+      expect(items[0].phase).toBe('settled');
+      expect(items[0].decision).toBe('denied');
+      expect(items[0].resultSummary).toContain('危险操作');
+    }
+  });
+
+  it('白名单 shell（无挂起/审批证据）保持普通工具卡（生命周期转换不误伤）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'shell',
+        meta: { callId: 'c-ok', args: { command: 'ls' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'shell',
+        meta: { callId: 'c-ok', isError: false, response: { output: 'a.txt' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.kind).toBe('tool');
+  });
+
+  it('codec 挂起 result + 业务审批行跨形态聚合（同 callId 双形态证据合并单卡）', () => {
+    // 真机形态：挂起 result 走 codec 行（无 isError 字段），审批行走业务行
+    const codecResultMeta = {
+      timestamp: '2026-01-01T00:00:01Z',
+      invocation_id: 'inv-1',
+      branch: '',
+      author: 'root',
+      actions: {},
+      parts: [
+        {
+          functionResponse: {
+            name: 'ask_user',
+            response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+          },
+          id: 'call_x9',
+        },
+      ],
+      usage: null,
+      finish_reason: null,
+      partial: false,
+      turn_complete: true,
+      llm_request: null,
+      long_running_tool_ids: [],
+      provider_metadata: {},
+    };
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'ask_user',
+        meta: { callId: 'call_x9', args: { question: '几点开会？' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'tool_result',
+        role: 2,
+        text: '',
+        meta: codecResultMeta,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        ordinal: 3n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'ask_user',
+        meta: { functionCallId: 'call_x9', args: { question: '几点开会？' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+    ];
+    const items = replayToItems(events);
+    // call 卡（吸收挂起 result 与审批行）+ 无第二卡
+    expect(items).toHaveLength(1);
+    if (items[0]?.kind === 'interaction') {
+      expect(items[0].phase).toBe('held');
+      expect(items[0].question).toBe('几点开会？');
     }
   });
 });

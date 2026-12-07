@@ -1,7 +1,7 @@
 // MessageList 编排组件测试：分组渲染/折叠交互/失败 pill/分隔条/审批回放行/
 // 噪声过滤/骨架屏/空态/滚动贴底行为关键用例。
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageList } from '@/components/MessageList';
 import type { UiItem } from '@/state/chat';
 
@@ -97,7 +97,7 @@ describe('MessageList 工具折叠组', () => {
   });
 });
 
-describe('MessageList 分隔条与审批回放', () => {
+describe('MessageList 分隔条', () => {
   it('compacted 分隔条居中渲染提示文案', () => {
     const items: UiItem[] = [{ kind: 'divider', id: 'd1', variant: 'compacted' }];
     render(<MessageList items={items} />);
@@ -111,16 +111,109 @@ describe('MessageList 分隔条与审批回放', () => {
     render(<MessageList items={items} />);
     expect(screen.getByText('🔄 模型已切换 gpt-x → claude-y')).toBeInTheDocument();
   });
+});
 
-  it('审批回放行渲染已处理语义（非交互静态卡）', () => {
-    const items: UiItem[] = [
-      { kind: 'approval_replay', id: 'a1', tool: 'shell', preview: 'rm -rf /tmp/x' },
-    ];
-    render(<MessageList items={items} />);
-    expect(screen.getByTestId('approval-replay-row')).toBeInTheDocument();
+describe('MessageList 交互生命周期卡', () => {
+  /** 交互生命周期卡夹具（utils/interaction.InteractionItem 形态）。 */
+  function interaction(overrides: Partial<Extract<UiItem, { kind: 'interaction' }>>): UiItem {
+    return {
+      kind: 'interaction',
+      id: 'ix1',
+      callId: 'c-ix',
+      tool: 'shell',
+      type: 'exec',
+      phase: 'settled',
+      question: '',
+      command: 'ls',
+      decision: 'allowed',
+      answer: '',
+      resultSummary: '',
+      resultIsError: false,
+      ...overrides,
+    };
+  }
+
+  it('settled exec 卡渲染命令与已允许药丸（单卡全生命周期，无允许/拒绝按钮）', () => {
+    render(
+      <MessageList
+        items={[interaction({ phase: 'settled', decision: 'allowed', command: 'cargo build' })]}
+      />,
+    );
+    const card = screen.getByTestId('interaction-card');
+    expect(card).toHaveAttribute('data-phase', 'settled');
+    expect(screen.getByText('已允许')).toBeInTheDocument();
+    expect(screen.getByText('cargo build')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '允许执行' })).not.toBeInTheDocument();
+  });
+
+  it('settled ask 卡渲染提问→回答双段（答案回显；无文本落"已回答"）', () => {
+    render(
+      <MessageList
+        items={[
+          interaction({
+            type: 'ask',
+            tool: 'ask_user',
+            phase: 'settled',
+            decision: 'answered',
+            question: '几点开会？',
+            answer: '下午三点',
+          }),
+          interaction({
+            id: 'ix2',
+            callId: 'c-ix2',
+            type: 'ask',
+            tool: 'ask_user',
+            phase: 'settled',
+            decision: 'answered',
+            question: '继续吗？',
+            answer: '',
+          }),
+        ]}
+      />,
+    );
+    expect(screen.getByText('下午三点')).toBeInTheDocument();
+    // 双卡回答段：有文本回显答案；无文本落"已回答"（transcript 无文本口径）
+    const answers = screen.getAllByTestId('interaction-answer');
+    expect(answers).toHaveLength(2);
+    expect(answers[0]).toHaveTextContent('下午三点');
+    expect(answers[1]).toHaveTextContent('已回答');
+  });
+
+  it('pending ask 卡渲染回答输入框与提交按钮（交互态）', () => {
+    render(
+      <MessageList
+        items={[
+          interaction({ type: 'ask', tool: 'ask_user', phase: 'pending', question: '几点开会？' }),
+        ]}
+        onInteractionAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('textbox', { name: '回答输入框' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '提交回答' })).toBeInTheDocument();
+  });
+
+  it('pending exec 卡渲染拒绝/允许按钮与记住勾选（busy 期置灰）', () => {
+    render(
+      <MessageList
+        items={[interaction({ phase: 'pending', command: 'rm -rf /tmp/x' })]}
+        interactionBusy
+        onInteractionDecision={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: '允许执行' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '拒绝' })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: /记住该规则/ })).toBeDisabled();
+  });
+
+  it('held 孤儿等待态渲染中性药丸（等待用户回答，非交互）', () => {
+    render(<MessageList items={[interaction({ phase: 'held', decision: null })]} />);
+    expect(screen.getByText('等待用户回答')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /允许/ })).not.toBeInTheDocument();
+  });
+
+  it('unknown 审批行孤儿态渲染灰色已处理语义（非交互）', () => {
+    render(<MessageList items={[interaction({ phase: 'unknown', decision: null })]} />);
     expect(screen.getByText('审批已处理')).toBeInTheDocument();
-    expect(screen.getByText(/rm -rf \/tmp\/x/)).toBeInTheDocument();
-    // 回放审批不可交互（无允许/拒绝按钮）
     expect(screen.queryByRole('button', { name: /允许/ })).not.toBeInTheDocument();
   });
 });

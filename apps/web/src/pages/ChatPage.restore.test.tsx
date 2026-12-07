@@ -1,8 +1,10 @@
 // 审批等待态服务端恢复链（架构级断点修复）集成测试：
 // 用户实测死锁链：ask_user 提问 → 刷新页面 → pendingApproval（SSE 内存态）丢失
 // → 问题渲染成灰色"审批已处理"回放条 + 红色"失败"工具卡 → 无输入框 → 死锁。
-// 修复面：GET /api/sessions/{id}/approvals 等待表重建交互卡（ask 可答 / shell 可
-// 决）、与回放灰条去重、与 SSE 实时卡不双渲染、交互后从恢复列表移除。
+// 修复面（交互生命周期单卡化后口径）：GET /api/sessions/{id}/approvals 等待表
+// 标注 pending 交互态（ask 可答 / shell 可决）——回放 held/unknown 相位卡命中
+// 等待 callId 即升级交互形态；无证据条目合成恢复卡；与 SSE 实时卡同 callId 单
+// 卡渲染；交互后乐观落定（答案/决定回显卡面，防重复提交）。
 import { render, screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -72,7 +74,7 @@ async function startRun() {
 }
 
 describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
-  it('刷新态 ask_user 恢复卡可答：等待表项渲染输入框，提交走 ask-answer + 空文本 resume run，交互后收卡', async () => {
+  it('刷新态 ask_user 恢复卡可答：等待表项渲染输入框，提交走 ask-answer + 空文本 resume run，成功后答案回显', async () => {
     const { client, calls, sseFetch } = makeClient({
       approvals: [
         { callId: 'call-ask-9', tool: 'ask_user', preview: '{"question":"几点开会？"}' },
@@ -92,12 +94,14 @@ describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
     });
     // 回答成功 → 空文本 resume run（RESUME HELD CALLS 消费回填，与实时卡同链路）
     await waitFor(() => expect(sseFetch).toHaveBeenCalledTimes(1));
-    // 交互后从恢复列表移除：卡片收起（问题文本与输入框消失）
-    await waitFor(() => expect(screen.queryByText(/几点开会/)).not.toBeInTheDocument());
+    // 乐观落定（答案回显）：输入框消失、卡面切「提问 → 回答」摘要（问题保留）
+    await waitFor(() =>
+      expect(screen.getByTestId('interaction-answer')).toHaveTextContent('下午三点'),
+    );
     expect(screen.queryByRole('textbox', { name: '回答输入框' })).not.toBeInTheDocument();
   });
 
-  it('刷新态 shell 恢复卡可决：允许走 approve（零 UUID 占位 runId + callId 寻址）并收卡', async () => {
+  it('刷新态 shell 恢复卡可决：允许走 approve（零 UUID 占位 runId + callId 寻址）并落定已允许', async () => {
     const { client, calls } = makeClient({
       approvals: [
         { callId: 'call-sh-7', tool: 'shell', preview: '{"command":"rm -rf /tmp/x"}' },
@@ -115,17 +119,17 @@ describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
       // body.approvalId = 等待表 callId；remember 默认 false
       expect(approve?.json).toEqual({ approvalId: 'call-sh-7', approved: true, remember: false });
     });
-    // 决策后从恢复列表移除（命令与按钮消失）
-    await waitFor(() => expect(screen.queryByText('rm -rf /tmp/x')).not.toBeInTheDocument());
+    // 乐观落定（决定回显）：按钮消失、卡面切已允许摘要（命令保留）
+    await waitFor(() => expect(screen.getByText('已允许')).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: '允许执行' })).not.toBeInTheDocument();
   });
 
-  it('与回放条去重：同 callId 灰条隐藏、由恢复交互卡承载（不同 callId 灰条保留）', async () => {
+  it('与回放证据去重：同 callId 回放卡升级恢复交互卡（不同 callId 的已处理卡保留）', async () => {
     const { client } = makeClient({
       approvals: [{ callId: 'call-ask-9', tool: 'ask_user', preview: '{"question":"几点开会？"}' }],
       events: [
-        // 已落库的 approval_requested 历史行（灰条来源）：一条与等待表同 callId、
-        // 一条已结算无关项（灰条正常显示的对照组）
+        // 已落库的 approval_requested 历史行（unknown 相位卡来源）：一条与等待表同
+        // callId、一条已结算无关项（已处理语义正常显示的对照组）
         {
           ordinal: 1n,
           kind: 'approval_requested',
@@ -149,14 +153,17 @@ describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
       ],
     });
     renderChat(client);
-    // 同 callId 灰条升级为可交互卡：等待表项挂载后灰条隐藏 + 输入框出现
+    // 同 callId 回放卡升级为可交互卡：等待表项挂载后输入框出现（单卡升级非双渲染）
     await screen.findByRole('textbox', { name: '回答输入框' });
     await waitFor(() => {
-      const rows = screen.getAllByTestId('approval-replay-row');
-      // call-ask-9 灰条已隐藏（仅剩无关已结算项）；"审批已处理"语义不误伤
-      expect(rows).toHaveLength(1);
-      expect(rows[0]).toHaveTextContent('ls /tmp');
+      const cards = screen.getAllByTestId('interaction-card');
+      // 两张生命周期卡：call-ask-9（升级 pending 交互态）+ fc-settled（已处理对照组）
+      expect(cards).toHaveLength(2);
+      expect(cards[0]).toHaveAttribute('data-phase', 'pending');
+      expect(cards[1]).toHaveAttribute('data-phase', 'unknown');
     });
+    expect(screen.getByText('ls /tmp')).toBeInTheDocument();
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
   });
 
   it('与 SSE 实时卡不双渲染：同 callId 实时卡优先（新鲜 preview 与真实 runId 寻址）', async () => {
@@ -176,17 +183,19 @@ describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
       preview: '{"command":"echo live"}',
     } as SseEvent);
     await waitFor(() => expect(screen.getByText('echo live')).toBeInTheDocument());
-    // 同一 callId 双通道数据并存：合并裁决只渲染一张交互卡（实时卡优先——
-    // 恢复项被剔除，等待表 preview 不露出）
+    // 同一 callId 双通道数据并存：单卡升级只渲染一张交互卡（实时 preview 优先——
+    // 等待表 preview 不露出、不产生第二张卡）
     expect(screen.queryByText('echo stale')).not.toBeInTheDocument();
     expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getAllByTestId('interaction-card')).toHaveLength(1);
     await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
     await waitFor(() => {
       const approve = calls.find((c) => c.path === '/api/runs/r-9/approve');
       // 实时卡带真实 runId（恢复卡才用零 UUID 占位）
       expect(approve?.json).toEqual({ approvalId: 'call-live-1', approved: true, remember: false });
     });
-    await waitFor(() => expect(screen.queryByText('echo live')).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('已允许')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '允许执行' })).not.toBeInTheDocument();
   });
 
   it('拉取时机：挂载拉一次；run 结束（run_finished）后补拉等待表（浮现新挂起项）', async () => {

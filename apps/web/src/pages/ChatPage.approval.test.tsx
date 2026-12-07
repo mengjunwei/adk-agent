@@ -62,8 +62,8 @@ async function startRun() {
   await userEvent.click(screen.getByRole('button', { name: '发送' }));
 }
 
-describe('ChatPage 审批集成', () => {
-  it('approval_requested 出现审批卡，允许后以 callId 寻址 POST approve 并收起', async () => {
+describe('ChatPage 审批集成（交互生命周期单卡）', () => {
+  it('approval_requested 落交互卡（pending 形态），允许后以 callId 寻址 POST approve 并乐观落定已允许', async () => {
     const { client, calls, emit } = makeClient();
     renderChat(client);
     await startRun();
@@ -84,7 +84,9 @@ describe('ChatPage 审批集成', () => {
       // remember 默认 false（"记住该规则"默认不勾，登记项 2）
       expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: true, remember: false });
     });
-    await waitFor(() => expect(screen.queryByText(/危险命令/)).not.toBeInTheDocument());
+    // 乐观落定（决定回显）：按钮消失、卡面切已允许摘要（同卡生命周期——不再收起丢上下文）
+    await waitFor(() => expect(screen.getByText('已允许')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '允许执行' })).not.toBeInTheDocument();
   });
 
   it('勾选"记住该规则"后允许：approve 请求附 remember=true', async () => {
@@ -107,10 +109,10 @@ describe('ChatPage 审批集成', () => {
       // remember=true → 后端落 standing 常驻规则（下次同类命令免审批卡）
       expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: true, remember: true });
     });
-    await waitFor(() => expect(screen.queryByText(/危险命令/)).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('已允许')).toBeInTheDocument());
   });
 
-  it('拒绝决策发送 approved:false；4101 幂等回执仍收起卡片防重复审批', async () => {
+  it('拒绝决策发送 approved:false；4101 幂等回执仍保持已拒绝摘要（防重复审批）', async () => {
     const { client, calls, emit } = makeClient({ approveReject: true });
     renderChat(client);
     await startRun();
@@ -129,8 +131,9 @@ describe('ChatPage 审批集成', () => {
       // remember 随勾选态透传（默认 false）；deny 方向后端忽略本字段
       expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: false, remember: false });
     });
-    // 4101 幂等语义 UI 反馈：决策已送出即收起，不因回执恢复卡片（防重复审批）
-    await waitFor(() => expect(screen.queryByText(/危险命令/)).not.toBeInTheDocument());
+    // 4101 幂等语义 UI 反馈：决策已送出即落定已拒绝摘要，按钮不恢复（防重复审批）
+    await waitFor(() => expect(screen.getByText('已拒绝')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument();
   });
 
   it('context_usage 更新 header 用量条', async () => {

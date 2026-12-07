@@ -5,12 +5,29 @@ import { deriveRenderItems } from '@/utils/chatFlow';
 import { MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
-import { formatPreview } from '@/components/ApprovalCard';
+import { InteractionCard } from '@/components/InteractionCard';
 
-function Row(props: { item: UiItem; hiddenApprovalCallIds?: ReadonlySet<string> }) {
+function Row(props: {
+  item: UiItem;
+  busy?: boolean;
+  onDecision?(allow: boolean, remember: boolean): void;
+  onAnswer?(answer: string): Promise<void>;
+}) {
   const { item } = props;
   if (item.kind === 'message') return <MessageBubble item={item} />;
   if (item.kind === 'tool') return <ToolCard item={item} />;
+  if (item.kind === 'interaction') {
+    // 交互生命周期卡（ask_user 提问 / shell 审批单卡全生命周期）：pending 交互态
+    // 回调贯通提交链路；settled/held/unknown 摘要态纯展示
+    return (
+      <InteractionCard
+        item={item}
+        busy={props.busy}
+        onDecision={props.onDecision}
+        onAnswer={props.onAnswer}
+      />
+    );
+  }
   if (item.kind === 'divider') {
     // 居中分隔条（compacted / model_switched——横线 + 文字 + 横线居中）
     const text =
@@ -22,27 +39,6 @@ function Row(props: { item: UiItem; hiddenApprovalCallIds?: ReadonlySet<string> 
         <span className="h-px flex-1 bg-[var(--border)]" />
         <span className="whitespace-nowrap text-xs text-[var(--text)]">{text}</span>
         <span className="h-px flex-1 bg-[var(--border)]" />
-      </div>
-    );
-  }
-  if (item.kind === 'approval_replay') {
-    // 恢复链去重（灰条升级）：该 callId 仍在等待表（SSE 实时卡或恢复交互卡承载
-    // 交互）——灰条隐藏防同 callId 双渲染；不在等待表才是真已结算，保持灰条语义
-    if (item.callId && props.hiddenApprovalCallIds?.has(item.callId)) return null;
-    // 已结算审批回放行：非交互静态条（决定落历史回执的低调语义——弱底色 + 工具名 + 预览）
-    return (
-      <div
-        className="my-1.5 rounded-[var(--radius-sm)] bg-[var(--tool-inset-bg)] px-3.5 py-2 text-sm"
-        data-testid="approval-replay-row"
-      >
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-[var(--muted)]"><span className="text-[var(--done)]">✓</span> 审批已处理</span>
-          <span className="font-mono text-xs text-[var(--muted-light)]">{item.tool}</span>
-        </div>
-        <pre className="mt-1 overflow-hidden text-ellipsis whitespace-pre-wrap break-all font-mono text-xs text-[var(--muted)]">
-          {/* 友好化（对齐 ApprovalCard）：JSON 入参提取语义行，防原始串直显 */}
-          {formatPreview(item.tool, item.preview)}
-        </pre>
       </div>
     );
   }
@@ -113,8 +109,12 @@ export function MessageList(props: {
   items: UiItem[];
   loading?: boolean;
   loadFailed?: boolean;
-  /** 仍在等待表的审批 callId 集（恢复链去重锚）：命中灰条隐藏，交互由底部卡承载 */
-  hiddenApprovalCallIds?: ReadonlySet<string>;
+  /** 交互提交在途（按钮统一置灰防重复提交——提交链路 busy 透传） */
+  interactionBusy?: boolean;
+  /** exec 决策回调（callId 寻址 approve 链路由 ChatPage 装配） */
+  onInteractionDecision?(callId: string, allow: boolean, remember: boolean): void;
+  /** ask 文本回答回调（callId 寻址 ask-answer 链路由 ChatPage 装配） */
+  onInteractionAnswer?(callId: string, answer: string): Promise<void>;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   // 贴底粘滞（升级清单 8）：仅当用户处于底部附近时新内容才自动滚到底——
@@ -212,6 +212,11 @@ export function MessageList(props: {
         {virtualizer.getVirtualItems().map((vi) => {
           const row = renderItems[vi.index];
           if (!row) return null;
+          // 交互卡回调装配（callId 寻址键——仅交互项挂提交链路回调）
+          const item = row.kind === 'single' ? row.item : null;
+          const callId = item && item.kind === 'interaction' ? item.callId : null;
+          const decisionCb = props.onInteractionDecision;
+          const answerCb = props.onInteractionAnswer;
           // 错峰进场：delay 按序封顶 350ms（prefers-reduced-motion 由 CSS 降级）
           const animate = vi.index >= enterBaseline;
           const delay = Math.min(vi.index * 35, 350);
@@ -232,7 +237,20 @@ export function MessageList(props: {
                 {row.kind === 'toolGroup' ? (
                   <ToolCallGroup items={row.items} />
                 ) : (
-                  <Row item={row.item} hiddenApprovalCallIds={props.hiddenApprovalCallIds} />
+                  <Row
+                    item={item as UiItem}
+                    busy={props.interactionBusy}
+                    onDecision={
+                      callId && decisionCb
+                        ? (allow, remember) => decisionCb(callId, allow, remember)
+                        : undefined
+                    }
+                    onAnswer={
+                      callId && answerCb
+                        ? (answer) => answerCb(callId, answer)
+                        : undefined
+                    }
+                  />
                 )}
               </EnterGate>
             </div>
