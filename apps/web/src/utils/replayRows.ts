@@ -217,6 +217,19 @@ export function isErrorResponse(response: unknown): boolean {
 }
 
 /**
+ * 确认挂起响应判定（对齐 adk-core CONFIRMATION_PENDING_STATUS 口径——translate.rs
+ * 流式侧 C2 修复的同款豁免，回放侧补齐）：`{"error": "...", "status":
+ * "confirmation_pending"}` 是审批回路的等待中间态而非工具失败。两处消费：
+ * - 业务行：C2 修复前落库的 isError=true 旧行按此豁免（response 实体仍带挂起标记）
+ * - codec 行：isErrorResponse 只查 error 键，codec 落库行无 isError 字段——挂起
+ *   响应带 error 键会被误判 failed 红卡（用户实测死锁链的一环）
+ */
+export function isConfirmationPendingResponse(response: unknown): boolean {
+  const o = asObject(response);
+  return o?.['status'] === 'confirmation_pending';
+}
+
+/**
  * model_switched 事件的 from/to 解析（该 kind 现无写入方，防御性支持）：
  * meta {from,to} 优先；text "A -> B" / "A → B" 形态兜底；均无返回 null（仅显示"模型已切换"）。
  */

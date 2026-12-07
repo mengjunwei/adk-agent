@@ -62,6 +62,20 @@ describe('ToolCard 语义化', () => {
     expect(screen.getByText('命令返回非零')).toBeInTheDocument();
   });
 
+  it('held 确认挂起态：中性"等待用户回答"，不渲染失败红标', () => {
+    // ask_user 挂起等待语义（response status=confirmation_pending）非失败——
+    // 红色失败卡与等待回答事实自相矛盾（用户实测死锁链一环）
+    render(
+      <ToolCard
+        item={item({ status: 'held', summary: "Tool 'ask_user' is waiting for the user's reply" })}
+      />,
+    );
+    expect(screen.getByText('等待用户回答')).toBeInTheDocument();
+    expect(screen.queryByText('失败')).not.toBeInTheDocument();
+    // 等待原因以中性 summary 预览可见（非红块）
+    expect(screen.getByText(/waiting for the user's reply/)).toBeInTheDocument();
+  });
+
   it('unknown 孤儿终态：中性灰"结果未记录"，不渲染 running 标记', () => {
     // 回放层已把空名派生为可辨识标签（"文件操作 · a.rs"）——ToolCard 直接收派生标签
     render(

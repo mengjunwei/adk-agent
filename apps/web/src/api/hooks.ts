@@ -116,6 +116,77 @@ export interface UseRunStreamResult {
   cancel(): void;
 }
 
+/** 等待表恢复项（GET /api/sessions/{id}/approvals 只读投影的最小消费面——
+ * runFinished/ask-answer/approve 回填后由调用方 remove 消账）。 */
+export interface PendingApprovalRow {
+  callId: string;
+  tool: string;
+  preview: string;
+}
+
+/**
+ * 审批等待态服务端恢复 hook（架构级断点修复）：pendingApproval 是 SSE 内存态，
+ * 刷新页面即丢——ask_user 提问后刷新，输入框消失、问题永远无法回答（死锁链）。
+ * 恢复源 = 服务端等待表（GET /api/sessions/{id}/approvals → {approvals:
+ * [{requestId, callId, tool, preview, createdAt}]}，callId 与 SSE functionCallId /
+ * 审批回填双寻址同键）。
+ *
+ * 拉取时机（runEnded = !state.running）：挂载/会话切换必拉（刷新态重建交互卡）；
+ * run 结束（run_finished/run_interrupted/run_error，runEnded false→true）补拉一次
+ * （resume 消费决定后等待表可能浮现新挂起项）；run 开始（true→false）与其余同值
+ * 重跑不拉。请求失败静默——恢复链是兜底通道，不打断会话页主流程。
+ */
+export function usePendingApprovals(
+  client: ApiClient,
+  sessionId: string,
+  runEnded: boolean,
+): { pending: PendingApprovalRow[]; remove: (callId: string) => void } {
+  const [pending, setPending] = useState<PendingApprovalRow[]>([]);
+  const remove = useCallback((callId: string) => {
+    setPending((list) => list.filter((a) => a.callId !== callId));
+  }, []);
+  // 拉取时机裁决基线：null=挂载首跑；{sessionId, runEnded}=上次 effect 运行面
+  const prevRef = useRef<{ sessionId: string; runEnded: boolean } | null>(null);
+  useEffect(() => {
+    const prev = prevRef.current;
+    prevRef.current = { sessionId, runEnded };
+    const mountOrSwitch = prev === null || prev.sessionId !== sessionId;
+    const runEnd = prev !== null && prev.sessionId === sessionId && !prev.runEnded && runEnded;
+    if (!mountOrSwitch && !runEnd) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const data = await client.httpFetch<{ approvals?: unknown }>(
+          `/api/sessions/${sessionId}/approvals`,
+        );
+        if (!alive) return;
+        const rows = Array.isArray(data?.approvals) ? data.approvals : [];
+        setPending(
+          rows.flatMap((raw): PendingApprovalRow[] => {
+            if (!raw || typeof raw !== 'object') return [];
+            const o = raw as Record<string, unknown>;
+            const callId = typeof o['callId'] === 'string' ? o['callId'] : '';
+            if (!callId) return [];
+            return [
+              {
+                callId,
+                tool: typeof o['tool'] === 'string' ? o['tool'] : 'unknown',
+                preview: typeof o['preview'] === 'string' ? o['preview'] : '',
+              },
+            ];
+          }),
+        );
+      } catch {
+        // 恢复链失败静默（不阻断会话页；下次拉取时机自动重试）
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [client, sessionId, runEnded]);
+  return { pending, remove };
+}
+
 /** rAF 合帧调度：测试环境无 rAF 时退化为定时器批次。 */
 function scheduleFlush(flush: () => void): () => void {
   if (typeof requestAnimationFrame === 'function') {

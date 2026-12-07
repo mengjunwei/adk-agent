@@ -17,6 +17,7 @@ import {
   deriveToolLabel,
   extractAskQuestion,
   isCodecRowMeta,
+  isConfirmationPendingResponse,
   isErrorResponse,
   isPlaceholderConfirmation,
   modelSwitchOf,
@@ -37,8 +38,10 @@ export interface ToolCallItem {
   callId: string;
   tool: string;
   // running：仅流式在途；ok/failed：终态；unknown：回放孤儿（call 行无配对
-  // result——模型 outcome_unknown/异常中断），恒已结束，禁出现转圈 spinner
-  status: 'running' | 'ok' | 'failed' | 'unknown';
+  // result——模型 outcome_unknown/异常中断），恒已结束，禁出现转圈 spinner；
+  // held：确认挂起中间态（response status=confirmation_pending——审批回路等待
+  // 用户决定，非工具失败；回放侧渲染中性"等待用户回答"，与 C2 流式豁免同源）
+  status: 'running' | 'ok' | 'failed' | 'unknown' | 'held';
   summary: string;
   // 工具参数 JSON 文本（回放填充；SSE started 无参数不填）——卡片据此派生
   // 语义标题（shell 命令 / 文件路径）
@@ -54,10 +57,13 @@ export interface DividerItem {
   to?: string;
 }
 
-/** 审批回放静态行：approval_requested 已结算落库形态（非交互，显示已处理语义）。 */
+/** 审批回放静态行：approval_requested 已结算落库形态（非交互，显示已处理语义）。
+ * callId（落库行 meta.functionCallId——与 SSE 事件/等待表同键）：该等待项仍在
+ * 等待表（刷新态恢复链）时灰条隐藏、由底部恢复交互卡承载，防同 callId 双渲染。 */
 export interface ApprovalReplayItem {
   kind: 'approval_replay';
   id: string;
+  callId?: string;
   tool: string;
   preview: string;
 }
@@ -380,12 +386,22 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     rawName: string,
     argsText: string,
     isError: boolean,
+    response: unknown,
     summary: string,
   ) => {
     // 双形态/result 重放去重：同 callId 已结算直接跳过（不产生第二张卡）
     if (settledCalls.has(callId)) return;
     const idx = callIndex.get(callId);
     settledCalls.add(callId);
+    // 确认挂起中间态（response status=confirmation_pending，adk-core 同口径）：
+    // 等待用户决定语义而非工具失败——统一落 held 中性态（"等待用户回答"）。
+    // 覆盖两类旧行据：业务行 C2 修复前 isError=true 落库、codec 行无 isError
+    // 字段仅 error 键误判——原实现均渲染红色失败卡（用户实测死锁链一环）
+    const status = isConfirmationPendingResponse(response)
+      ? ('held' as const)
+      : isError
+        ? ('failed' as const)
+        : ('ok' as const);
     if (idx !== undefined) {
       callIndex.delete(callId);
       const it = items[idx];
@@ -394,7 +410,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         items[idx] = {
           ...it,
           tool: it.tool === 'unknown' && rawName ? deriveToolLabel(rawName, argsText) : it.tool,
-          status: isError ? 'failed' : 'ok',
+          status,
           summary,
         };
         return;
@@ -406,7 +422,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
       id: `t-${items.length}-${callId}`,
       callId,
       tool: deriveToolLabel(rawName, argsText),
-      status: isError ? 'failed' : 'ok',
+      status,
       summary,
       args: argsText || undefined,
     });
@@ -477,12 +493,14 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           const m = (meta ?? {}) as Record<string, unknown>;
           const isError = m['isError'] === true;
           const argsText = argsToText(m['args']);
+          const response = m['response'];
           applyResult(
             businessCallIdOf(meta)!,
             ev.text ?? '',
             argsText,
             isError,
-            deriveResultSummary(m['response']),
+            response,
+            deriveResultSummary(response),
           );
         } else if (isCodecRowMeta(meta)) {
           // codec tool_result 行（role2，text 空）：不渲染叙述/卡，parts 仅用于配对回填
@@ -492,6 +510,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
               res.name,
               '',
               isErrorResponse(res.response),
+              res.response,
               deriveResultSummary(res.response),
             );
           }
@@ -533,9 +552,13 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             : null;
         const question = extractAskQuestion(argsObj);
         const preview = question || argsToText(m['args']) || ev.text || '';
+        // 落库行 meta.functionCallId（与 SSE 事件/等待表同键）：恢复链去重锚——
+        // 该 callId 仍在等待表时灰条隐藏、由底部恢复交互卡承载（防双渲染）
+        const callId = m['functionCallId'];
         items.push({
           kind: 'approval_replay',
           id: `o-${ev.ordinal}`,
+          callId: typeof callId === 'string' && callId ? callId : undefined,
           tool: ev.text ?? 'unknown',
           preview: clipText(preview, 160),
         });

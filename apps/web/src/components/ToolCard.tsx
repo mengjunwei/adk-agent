@@ -126,6 +126,11 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
         {!inGroup && item.status === 'ok' ? (
           <span className="ml-auto shrink-0 text-xs font-bold leading-none text-[var(--done)]">✓</span>
         ) : null}
+        {!inGroup && item.status === 'held' ? (
+          <span className="ml-auto inline-flex shrink-0 items-center rounded-full border border-[var(--border)] bg-[var(--tool-inset-bg)] px-2.5 py-px text-[11px] font-bold leading-none text-[var(--muted)]">
+            等待用户回答
+          </span>
+        ) : null}
         {!inGroup && item.status === 'failed' ? (
           <span className="ml-auto inline-flex shrink-0 items-center rounded-full border border-[rgba(239,68,68,0.3)] bg-[rgba(239,68,68,0.14)] px-2.5 py-px text-[11px] font-bold leading-none text-[var(--error)]">
             失败
