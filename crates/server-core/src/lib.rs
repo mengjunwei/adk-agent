@@ -1492,7 +1492,7 @@ pub(crate) async fn production_goal_runner_factory(
                 })
             }))
             .build()
-            .map_err(|e| util::AppError::Internal(format!("LlmAgent 构造失败：{}", e.message)))?;
+            .map_err(|e| util::AppError::Internal(format!("LlmAgent 构造失败：{} {}", e.code, e.message)))?;
         // 软收尾 wrapper（best-practices §2.2）：超限/空轮体面终答保上下文价值
         let agent: Arc<dyn adk_core::Agent> =
             agent::SoftFinishAgent::wrap(Arc::new(agent), model.clone() as Arc<dyn adk_core::Llm>)?;
@@ -1514,7 +1514,7 @@ pub(crate) async fn production_goal_runner_factory(
             .approval_store(approval_gate.clone())
             .action_ledger(ledger.clone())
             .build()
-            .map_err(|e| util::AppError::Internal(format!("Runner 构造失败：{}", e.message)))
+            .map_err(|e| util::AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message)))
     }))
 }
 

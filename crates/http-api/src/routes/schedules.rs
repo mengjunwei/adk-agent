@@ -215,7 +215,9 @@ pub async fn upsert(
     match store.upsert(owned).await {
         Ok(s) => ok_json(schedule_json(&s)),
         Err(e) => error_response(
-            util::AppError::Invalid(format!("schedule 保存失败：{}", e.message)),
+            // 类别失真修正（可观测性批评审 I1）：存储内部错曾被 Invalid 包装成
+            // 400 返回——改 Database（500 类，用户面脱敏、日志带细节）+code 对齐
+            util::AppError::Database(format!("schedule 保存失败：{} {}", e.code, e.message)),
             &new_trace_id(),
         ),
     }
