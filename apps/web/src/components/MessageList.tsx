@@ -5,6 +5,7 @@ import { deriveRenderItems } from '@/utils/chatFlow';
 import { MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
+import { formatPreview } from '@/components/ApprovalCard';
 
 function Row(props: { item: UiItem }) {
   const { item } = props;
@@ -38,7 +39,8 @@ function Row(props: { item: UiItem }) {
           <span className="font-mono text-xs text-slate-600">{item.tool}</span>
         </div>
         <pre className="mt-1 overflow-hidden text-ellipsis whitespace-pre-wrap break-all font-mono text-xs text-slate-500">
-          {item.preview}
+          {/* 友好化（对齐 ApprovalCard）：JSON 入参提取语义行，防原始串直显 */}
+          {formatPreview(item.tool, item.preview)}
         </pre>
       </div>
     );
