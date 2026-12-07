@@ -43,7 +43,7 @@ function Row(props: {
     );
   }
   return (
-    <div className="my-1.5 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
+    <div className="my-1.5 max-w-[88%] rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
       出错了：{item.envelope.message}（码 {item.envelope.code}）
     </div>
   );
@@ -163,13 +163,12 @@ export function MessageList(props: {
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   };
 
-  // 装载请求期：骨架屏（items 空白是请求中而非空会话）
+  // 装载请求期：骨架屏（items 空白是请求中而非空会话）——全宽区渲染（无居中列，
+  // 对齐 cortex 消息区全宽 padding 语言）
   if (props.loading) {
     return (
       <div className="flex-1 overflow-y-auto bg-[var(--bg)] p-5" data-testid="message-list">
-        <div className="mx-auto w-full max-w-3xl">
-          <ListSkeleton />
-        </div>
+        <ListSkeleton />
       </div>
     );
   }
@@ -177,10 +176,8 @@ export function MessageList(props: {
   if (props.loadFailed && itemsEmpty) {
     return (
       <div className="flex-1 overflow-y-auto bg-[var(--bg)] p-5" data-testid="message-list">
-        <div className="mx-auto w-full max-w-3xl">
-          <div className="my-2 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
-            会话历史装载失败，请稍后重试
-          </div>
+        <div className="my-2 max-w-[88%] rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
+          会话历史装载失败，请稍后重试
         </div>
       </div>
     );
@@ -215,13 +212,12 @@ export function MessageList(props: {
       data-testid="message-list"
       onScroll={onScroll}
     >
-      {/* 居中列（对齐 cortex 骨架比例）：消息与 composer 同列宽——max-w-3xl
-          （768px，同源参考实现 scheduled-banner 的 760px 列语言），虚拟化行
-          width:100% 跟随列宽，无需改动量测逻辑 */}
-      <div className="mx-auto w-full max-w-3xl">
-        <div
-          style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
-        >
+      {/* 全宽消息区（对齐 cortex：无居中列，padding 20px 缩进 + 各卡片自身
+          max-width 约束——交互卡/工具卡/助手气泡 88%、用户气泡 75%）；虚拟化行
+          width:100% 跟随容器内容区宽，measureElement 尺寸变化自动重测 */}
+      <div
+        style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
+      >
         {virtualizer.getVirtualItems().map((vi) => {
           const row = renderItems[vi.index];
           if (!row) return null;
@@ -269,7 +265,6 @@ export function MessageList(props: {
             </div>
           );
         })}
-        </div>
       </div>
     </div>
   );

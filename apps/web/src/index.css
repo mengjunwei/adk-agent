@@ -499,6 +499,36 @@ html[data-theme='light'] .md-content :not(pre) > code {
   cursor: not-allowed;
 }
 
+/* ask 选项单选圆点（自绘 radio）：原生 radio 选中圈与选中行高亮框并存构成
+   "双框"观感（用户实测差评）——弱化为圆点指示器后，选项行框是唯一强调源。
+   checked 态外圈 accent + 内部 accent 填充 + inset 镂空成中心小点（经典 radio
+   圆点语义），深浅主题经 --bg 镂空色自适应。 */
+.ask-radio {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid var(--border-hover);
+  border-radius: 9999px;
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.ask-radio:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.ask-radio:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: inset 0 0 0 3px var(--bg);
+}
+.ask-radio:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 /* ════════════ 全局环境层（body 环境光 + 噪点 / 选区 / 焦点 / 滚动条） ════════════ */
 
 html {

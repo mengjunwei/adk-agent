@@ -294,7 +294,10 @@ export function InteractionCard(props: InteractionCardProps) {
                         <input
                           type="radio"
                           name={`ask-${item.callId}`}
-                          className="mt-0.5 shrink-0 accent-[var(--accent)]"
+                          // 自绘圆点（.ask-radio）：原生 radio 选中圈与选中行高亮框
+                          // 并存构成"双框"观感（用户实测差评）——圆点指示器弱化后
+                          // 行框是唯一强调源
+                          className="ask-radio mt-1 shrink-0"
                           checked={pick === oi}
                           disabled={props.busy || answerBusy}
                           onChange={() => setPick(oi)}
