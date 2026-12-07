@@ -558,6 +558,12 @@ select:focus-visible {
   border-radius: var(--radius-sm);
 }
 
+/* composer textarea 豁免全局焦点描边（真机用户反馈双框）：容器 focus-within
+   accent 描边是唯一焦点指示——textarea 自身 outline 会叠出双框 */
+.composer-textarea:focus-visible {
+  outline: none;
+}
+
 /* 通用等宽微标签（仪器面板语言） */
 .micro-label {
   font-family: var(--font-mono);
