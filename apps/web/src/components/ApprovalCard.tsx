@@ -4,6 +4,30 @@ import { useState } from 'react';
  * approval_requested.tool 与等待表 tool 字段均携带该名）。 */
 export const ASK_USER_TOOL = 'ask_user';
 
+/** preview 友好化（流程测试用户反馈：原始 JSON 串直显 `{"question":""}` 不可读）。
+ * 契约：preview 是工具入参的 JSON 串（桥登记面）——按已知键提取语义行；解析失败
+ * 原样透传（plain text 契约兼容）；未知对象键格式化缩进（多行可读）。 */
+export function formatPreview(tool: string, preview: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(preview);
+  } catch {
+    return preview;
+  }
+  if (!parsed || typeof parsed !== 'object') return String(parsed);
+  const o = parsed as Record<string, unknown>;
+  if (tool === ASK_USER_TOOL) {
+    const q = o['question'];
+    return typeof q === 'string' && q.trim()
+      ? q
+      : '（模型未附带问题文本——可直接输入你的指示）';
+  }
+  if (typeof o['command'] === 'string') return `命令：${o['command']}`;
+  if (typeof o['path'] === 'string') return `路径：${o['path']}`;
+  if (typeof o['file_path'] === 'string') return `文件：${o['file_path']}`;
+  return JSON.stringify(o, null, 2);
+}
+
 export interface ApprovalCardProps {
   approval: { runId: string; callId: string; tool: string; preview: string };
   busy: boolean;
@@ -55,8 +79,10 @@ export function ApprovalCard(props: ApprovalCardProps) {
   if (isAsk) {
     return (
       <div className="border-t border-amber-200 bg-amber-50 px-4 py-3" role="alert">
-        <p className="text-sm font-medium text-amber-900">智能体提问：{props.approval.tool}</p>
-        <p className="mt-1 text-sm text-amber-800">{props.approval.preview}</p>
+        <p className="text-sm font-medium text-amber-900">智能体提问</p>
+        <p className="mt-1 whitespace-pre-wrap text-sm text-amber-800">
+          {formatPreview(props.approval.tool, props.approval.preview)}
+        </p>
         <textarea
           aria-label="回答输入框"
           rows={3}
@@ -83,8 +109,10 @@ export function ApprovalCard(props: ApprovalCardProps) {
   }
   return (
     <div className="border-t border-amber-200 bg-amber-50 px-4 py-3" role="alert">
-      <p className="text-sm font-medium text-amber-900">审批请求：{props.approval.tool}</p>
-      <p className="mt-1 text-sm text-amber-800">{props.approval.preview}</p>
+      <p className="text-sm font-medium text-amber-900">审批请求 · {props.approval.tool}</p>
+      <p className="mt-1 whitespace-pre-wrap text-sm text-amber-800">
+        {formatPreview(props.approval.tool, props.approval.preview)}
+      </p>
       {/* 勾选随决策按钮一起禁用（决策后规则选择已定，防决策后改勾造成语义歧义） */}
       <label className="mt-2 flex items-center gap-2 text-sm text-amber-900">
         <input

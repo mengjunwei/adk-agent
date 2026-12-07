@@ -100,3 +100,50 @@ describe('ApprovalCard ask_user 模式（goal P2 文本回答通道）', () => {
     expect(screen.getByRole('button', { name: '允许' })).toBeInTheDocument();
   });
 });
+
+describe('preview 友好化（流程测试用户反馈：原始 JSON 直显不可读）', () => {
+  const askJson = {
+    runId: 'r-1',
+    callId: 'call-ask-1',
+    tool: 'ask_user',
+    preview: '{"question":"周三几点开会？"}',
+  };
+  it('ask 卡提取 question 文本展示（不直显原始 JSON）', () => {
+    render(
+      <ApprovalCard approval={askJson} busy={false} onDecision={vi.fn()} onAnswer={vi.fn()} />,
+    );
+    expect(screen.getByText('周三几点开会？')).toBeInTheDocument();
+    expect(screen.queryByText('{"question":"周三几点开会？"}')).not.toBeInTheDocument();
+  });
+  it('ask 卡空 question 落兜底文案（模型未附带问题文本也可回答）', () => {
+    render(
+      <ApprovalCard
+        approval={{ runId: 'r-1', callId: 'c', tool: 'ask_user', preview: '{"question":""}' }}
+        busy={false}
+        onDecision={vi.fn()}
+        onAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/模型未附带问题文本/)).toBeInTheDocument();
+  });
+  it('shell 卡命令提取展示（命令：前缀）', () => {
+    render(
+      <ApprovalCard
+        approval={{ runId: 'r-1', callId: 'c', tool: 'shell', preview: '{"command":"cd"}' }}
+        busy={false}
+        onDecision={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('命令：cd')).toBeInTheDocument();
+  });
+  it('非 JSON 原样透传（plain text preview 兼容）', () => {
+    render(
+      <ApprovalCard
+        approval={{ runId: 'r-1', callId: 'c', tool: 'shell', preview: '危险命令' }}
+        busy={false}
+        onDecision={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('危险命令')).toBeInTheDocument();
+  });
+});
