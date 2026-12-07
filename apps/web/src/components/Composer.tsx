@@ -117,7 +117,10 @@ export function Composer(props: ComposerProps) {
   );
 
   return (
+    /* 输入区外层全宽（渐变底/发丝顶边随视口），内容列与消息列表同宽居中
+       （max-w-3xl，对齐 cortex composer 与消息列同栏的骨架语言） */
     <div className="input-area">
+      <div className="mx-auto w-full max-w-3xl">
       {/* 待发送图片预览条（64px 方块 + 右上圆形删除钮） */}
       {drafts.some((d) => d.previewUrl) ? (
         <div className="flex flex-wrap gap-2" data-testid="attachment-chips">
@@ -281,6 +284,7 @@ export function Composer(props: ComposerProps) {
           </div>
         </div>
       </form>
+      </div>
     </div>
   );
 }

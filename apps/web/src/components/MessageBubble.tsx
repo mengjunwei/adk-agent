@@ -21,15 +21,16 @@ import { formatSize, isImageAttachment } from '@/utils/attachments';
  */
 
 /** 完成态思考折叠行（对齐思考卡 r-head/r-body 形态：一行可点击头 + mono 展开体；
- * chevron 旋转与去 marker 由 .thinking-details 样式承担）。 */
+ * 头行字重与 hover 提亮同源 r-label，展开体内边距放宽给呼吸感）。
+ * chevron 旋转与去 marker 由 .thinking-details 样式承担。 */
 function ThinkingDetails(props: { text: string }) {
   return (
     <details className="thinking-details mb-2">
-      <summary className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-[var(--muted)]">
+      <summary className="flex w-fit cursor-pointer select-none items-center gap-1.5 rounded-[var(--radius-sm)] px-1 py-0.5 text-xs font-medium text-[var(--muted)] transition-colors duration-150 hover:text-[var(--text)]">
         <span className="td-chevron inline-block text-[10px]">▾</span>
         思考过程
       </summary>
-      <pre className="mt-1 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-inset-bg)] px-3 py-2 font-mono text-xs leading-relaxed text-[var(--muted)]">
+      <pre className="mt-1.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-inset-bg)] px-3.5 py-2.5 font-mono text-xs leading-relaxed text-[var(--muted)]">
         {props.text}
       </pre>
     </details>
@@ -56,7 +57,8 @@ function AttachmentLightbox(props: { att: MessageAttachment; onClose(): void }) 
   );
 }
 
-/** 消息复制按钮（hover/键盘聚焦才显现——copy-btn 语言：低调文本钮 + accent 淡底 hover）。
+/** 消息复制按钮（hover/键盘聚焦才显现——copy-btn 语言：低调文本钮 + accent 淡底 hover；
+ * 绝对定位锚在气泡壳（group relative）内右上，不再飘到整页右缘）。
  * navigator.clipboard 不可用时静默失败（按钮文案短暂变化由「已复制」反馈承担）。 */
 function MessageCopyButton(props: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -76,7 +78,7 @@ function MessageCopyButton(props: { text: string }) {
     <button
       type="button"
       aria-label="复制消息"
-      className="absolute -top-2 right-2 z-10 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-2 py-px text-[11px] font-medium text-[var(--muted)] opacity-0 shadow-[var(--shadow-sm)] transition-all duration-150 group-hover:opacity-100 hover:!border-[var(--accent)] hover:!bg-[var(--accent-dim)] hover:!text-[var(--accent)] focus-visible:opacity-100"
+      className="absolute top-1.5 right-1.5 z-10 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-2 py-px text-[11px] font-medium text-[var(--muted)] opacity-0 shadow-[var(--shadow-sm)] transition-all duration-150 group-hover:opacity-100 hover:!border-[var(--accent)] hover:!bg-[var(--accent-dim)] hover:!text-[var(--accent)] focus-visible:opacity-100"
       data-testid="message-copy-btn"
       onClick={onCopy}
     >
@@ -130,9 +132,9 @@ export function MessageBubble(props: { item: MessageItem }) {
     const notice = parseSubagentNotice(item.text);
     if (notice) return <SubagentNoticeCard notice={notice} />;
     return (
-      <div className="group relative flex justify-end py-2">
-        <MessageCopyButton text={item.text} />
-        <div className="w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
+      <div className="flex justify-end py-2">
+        <div className="group relative w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
+          <MessageCopyButton text={item.text} />
           {item.attachments?.length ? <AttachmentArea attachments={item.attachments} /> : null}
           <div className="md-content md-user whitespace-pre-wrap">
             <Streamdown>{item.text}</Streamdown>
@@ -152,9 +154,9 @@ export function MessageBubble(props: { item: MessageItem }) {
   // 空气泡守卫：非流式且无正文（有 thinking 走下方 details 卡，全空不渲染）
   if (!item.streaming && !item.text && !item.thinking) return null;
   return (
-    <div className="group relative flex justify-start py-2">
-      <MessageCopyButton text={item.text} />
-      <div className="w-fit max-w-[88%] rounded-[var(--radius)] border border-[var(--assistant-border)] bg-[var(--assistant-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--text)] [border-bottom-left-radius:4px] [box-shadow:var(--shadow-sm),var(--edge-hi)] [word-break:break-word]">
+    <div className="flex justify-start py-2">
+      <div className="group relative w-fit max-w-[88%] rounded-[var(--radius)] border border-[var(--assistant-border)] bg-[var(--assistant-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--text)] [border-bottom-left-radius:4px] [box-shadow:var(--shadow-sm),var(--edge-hi)] [word-break:break-word]">
+        <MessageCopyButton text={item.text} />
         {item.streaming && item.thinking ? (
           <div className="mb-2">
             <ThinkingNote text={item.thinking} />

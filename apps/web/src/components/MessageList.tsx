@@ -162,7 +162,9 @@ export function MessageList(props: {
   if (props.loading) {
     return (
       <div className="flex-1 overflow-y-auto bg-[var(--bg)] p-5" data-testid="message-list">
-        <ListSkeleton />
+        <div className="mx-auto w-full max-w-3xl">
+          <ListSkeleton />
+        </div>
       </div>
     );
   }
@@ -170,8 +172,10 @@ export function MessageList(props: {
   if (props.loadFailed && itemsEmpty) {
     return (
       <div className="flex-1 overflow-y-auto bg-[var(--bg)] p-5" data-testid="message-list">
-        <div className="my-2 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
-          会话历史装载失败，请稍后重试
+        <div className="mx-auto w-full max-w-3xl">
+          <div className="my-2 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
+            会话历史装载失败，请稍后重试
+          </div>
         </div>
       </div>
     );
@@ -206,9 +210,13 @@ export function MessageList(props: {
       data-testid="message-list"
       onScroll={onScroll}
     >
-      <div
-        style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
-      >
+      {/* 居中列（对齐 cortex 骨架比例）：消息与 composer 同列宽——max-w-3xl
+          （768px，同源参考实现 scheduled-banner 的 760px 列语言），虚拟化行
+          width:100% 跟随列宽，无需改动量测逻辑 */}
+      <div className="mx-auto w-full max-w-3xl">
+        <div
+          style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
+        >
         {virtualizer.getVirtualItems().map((vi) => {
           const row = renderItems[vi.index];
           if (!row) return null;
@@ -256,6 +264,7 @@ export function MessageList(props: {
             </div>
           );
         })}
+        </div>
       </div>
     </div>
   );
