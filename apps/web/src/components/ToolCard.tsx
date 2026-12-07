@@ -293,10 +293,11 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
         </div>
       ) : null}
       {/* 失败红块：收起态高调错误摘要（展开态隐藏——输出块已同文呈现，防两显）+
-          hover 复制入口（收起态输出可达性——错误详情常需复制检索） */}
+          hover 复制入口（收起态输出可达性——错误详情常需复制检索）。
+          pr-16 给右上 hover 复制钮留常驻位——文本不再钻到钮下叠字（预览行同款） */}
       {item.status === 'failed' && item.summary && !open ? (
         <div
-          className="relative mx-3.5 mb-2 line-clamp-2 whitespace-pre-wrap break-words rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-2 py-1 text-xs text-[var(--error)]"
+          className="relative mx-3.5 mb-2 line-clamp-2 whitespace-pre-wrap break-words rounded-[var(--radius-sm)] bg-[var(--error-dim)] py-1 pl-2 pr-16 text-xs text-[var(--error)]"
           title={item.summary}
         >
           {item.summary}
@@ -309,7 +310,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
           才「未记录」 */}
       {!open && item.status !== 'failed' && item.summary ? (
         <div
-          className="relative mx-3.5 mb-2 line-clamp-3 whitespace-pre-wrap break-words rounded bg-[var(--tool-inset-bg)] px-2 py-1 font-mono text-[11px] leading-relaxed text-[var(--muted)]"
+          className="relative mx-3.5 mb-2 line-clamp-3 whitespace-pre-wrap break-words rounded bg-[var(--tool-inset-bg)] py-1 pl-2 pr-16 font-mono text-[11px] leading-relaxed text-[var(--muted)]"
           title={item.summary}
         >
           {item.summary}
