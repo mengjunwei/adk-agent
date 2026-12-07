@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { Streamdown } from 'streamdown';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
 import { ThinkingNote } from '@/components/ThinkingNote';
+import { SubagentNoticeCard } from '@/components/SubagentNoticeCard';
+import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { formatSize, isImageAttachment } from '@/utils/attachments';
 
 /**
@@ -121,7 +123,12 @@ function AttachmentArea(props: { attachments: MessageAttachment[] }) {
 
 export function MessageBubble(props: { item: MessageItem }) {
   const { item } = props;
+  // 子代理通知行识别（回放 user 行与实时 SSE user 消息同源收口——本组件是全
+  // 部 message 行的唯一渲染路径）：匹配 `[sub-agent ...]` 前缀的生命周期通知
+  // 渲染左侧专用状态卡，绝不进右侧用户气泡（对齐 cortex 的智能体间信封过滤）
   if (item.role === 'user') {
+    const notice = parseSubagentNotice(item.text);
+    if (notice) return <SubagentNoticeCard notice={notice} />;
     return (
       <div className="group relative flex justify-end py-2">
         <MessageCopyButton text={item.text} />

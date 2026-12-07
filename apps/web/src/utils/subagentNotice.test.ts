@@ -1,0 +1,88 @@
+// 子代理通知识别单测：真机前缀四态解析 / 非匹配返回 null / 畸形守卫。
+import { describe, expect, it } from 'vitest';
+import { parseSubagentNotice } from '@/utils/subagentNotice';
+
+const STARTED =
+  '[sub-agent agent-tech (01a250e0-0e86-7004-b077-38d9061ab86b) started · run caba4995-9223-4807-abff-b194dea4f574] 后续内容...';
+const COMPLETED =
+  '[sub-agent agent-market (01a250e0-0e98-772e-9beb-57de1b16e038) completed · run 8150e2e0-b938-444f-98d8-d2ae82472ada]\nA sub-agent you started finished.\ntask: 调研\nreport:\n<<<subagent-report\n全文';
+const FAILED =
+  '[sub-agent agent-risk (01a250e0-0eab-72e1-a405-6b2558748dd6) failed · run 73f0776a-cc95-49ba-8c64-c34aef8b7cf4]\n预算耗尽';
+const QUEUED =
+  '[sub-agent agent-tech (01a250e0-0e86-7004-b077-38d9061ab86b) queued · run caba4995-9223-4807-abff-b194dea4f574]\n排队中';
+
+describe('parseSubagentNotice 真机四态', () => {
+  it('started：前缀元数据齐全，同行情报正文保留', () => {
+    const n = parseSubagentNotice(STARTED);
+    expect(n).toEqual({
+      name: 'agent-tech',
+      agentId: '01a250e0-0e86-7004-b077-38d9061ab86b',
+      status: 'started',
+      runId: 'caba4995-9223-4807-abff-b194dea4f574',
+      body: '后续内容...',
+    });
+  });
+
+  it('completed：多行报告全文进 body（去单个前导换行）', () => {
+    const n = parseSubagentNotice(COMPLETED);
+    expect(n?.status).toBe('completed');
+    expect(n?.name).toBe('agent-market');
+    expect(n?.body).toBe(
+      'A sub-agent you started finished.\ntask: 调研\nreport:\n<<<subagent-report\n全文',
+    );
+  });
+
+  it('failed：失败态透传（渲染侧红标）', () => {
+    const n = parseSubagentNotice(FAILED);
+    expect(n?.status).toBe('failed');
+    expect(n?.body).toBe('预算耗尽');
+  });
+
+  it('queued：真机 ordinal 78 的排队态同样识别', () => {
+    expect(parseSubagentNotice(QUEUED)?.status).toBe('queued');
+  });
+});
+
+describe('parseSubagentNotice 非匹配返回 null', () => {
+  it('普通用户消息', () => {
+    expect(parseSubagentNotice('你好，帮我调研一下')).toBeNull();
+  });
+  it('前缀出现在中部（非行首）不匹配', () => {
+    expect(parseSubagentNotice(`看这个\n${STARTED}`)).toBeNull();
+  });
+  it('非字符串 / 空串安全', () => {
+    expect(parseSubagentNotice(null)).toBeNull();
+    expect(parseSubagentNotice(undefined)).toBeNull();
+    expect(parseSubagentNotice(42)).toBeNull();
+    expect(parseSubagentNotice('')).toBeNull();
+  });
+});
+
+describe('parseSubagentNotice 畸形守卫', () => {
+  it('缺状态段', () => {
+    expect(
+      parseSubagentNotice('[sub-agent agent-tech (01a250e0)  · run abc] 正文'),
+    ).toBeNull();
+  });
+  it('缺 run 段', () => {
+    expect(
+      parseSubagentNotice('[sub-agent agent-tech (01a250e0) started] 正文'),
+    ).toBeNull();
+  });
+  it('缺 agentId 括号（空括号畸形）', () => {
+    expect(parseSubagentNotice('[sub-agent agent-tech () started · run abc] 正文')).toBeNull();
+  });
+  it('缺闭括号 / 缺中点分隔', () => {
+    expect(
+      parseSubagentNotice('[sub-agent agent-tech (01a250e0) started run abc] 正文'),
+    ).toBeNull();
+    expect(
+      parseSubagentNotice('[sub-agent agent-tech (01a250e0) started · 正文'),
+    ).toBeNull();
+  });
+  it('状态含空格（"stat us"）不匹配', () => {
+    expect(
+      parseSubagentNotice('[sub-agent agent-tech (01a250e0) stat us · run abc] 正文'),
+    ).toBeNull();
+  });
+});
