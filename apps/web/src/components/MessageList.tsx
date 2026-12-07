@@ -7,6 +7,12 @@ import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
 import { InteractionCard } from '@/components/InteractionCard';
 
+/** 轮次跳转指令（seq 递增去重——连续点击同一轮次也能重新触发定位+高亮） */
+export interface TurnJump {
+  msgId: string;
+  seq: number;
+}
+
 function Row(props: {
   item: UiItem;
   busy?: boolean;
@@ -111,6 +117,10 @@ export function MessageList(props: {
   loadFailed?: boolean;
   /** 交互提交在途（按钮统一置灰防重复提交——提交链路 busy 透传） */
   interactionBusy?: boolean;
+  /** 轮次导航跳转指令（msgId 寻址 → 虚拟行 scrollToIndex 定位 + turn-flash 高亮） */
+  turnJump?: TurnJump | null;
+  /** 当前轮次上报（滚动跟随：轨道 active 高亮由宿主页承接） */
+  onActiveTurnChange?(msgId: string | null): void;
   /** exec 决策回调（callId 寻址 approve 链路由 ChatPage 装配） */
   onInteractionDecision?(callId: string, allow: boolean, remember: boolean): void;
   /** ask 回答回调（callId 寻址 ask-answer 链路由 ChatPage 装配）；opts.declined=
@@ -129,8 +139,33 @@ export function MessageList(props: {
   // 初始装载全部行错峰淡入；此后仅追加行（index >= 基线）播动画
   //（虚拟化滚动回看旧行不重播——防反复挂载的动画噪音）
   const [enterBaseline, setEnterBaseline] = useState(0);
+  // turn-flash 高亮行（row.key 寻址）：轮次跳转定位后短暂呼吸高亮即退
+  const [flashRow, setFlashRow] = useState<string | null>(null);
+  // active 轮次上报 rAF 合帧句柄
+  const activeRafRef = useRef(0);
+  // flash 计时器句柄（连跳时清理上一轮的清除定时）
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const renderItems = useMemo(() => deriveRenderItems(props.items), [props.items]);
+
+  // 消息 id → items 数组下标（origIdx 语义）：msg-{origIdx} 锚的映射来源
+  const origIdxMap = useMemo(
+    () => new Map(props.items.map((it, i) => [it.id, i])),
+    [props.items],
+  );
+
+  // 用户轮次在渲染流中的行（renderIndex 升序）：active 追踪与跳转定位的数据源
+  const turnRows = useMemo(() => {
+    const rows: { renderIndex: number; msgId: string; origIdx: number }[] = [];
+    renderItems.forEach((r, i) => {
+      if (r.kind !== 'single') return;
+      const it = r.item;
+      if (it.kind === 'message' && it.role === 'user') {
+        rows.push({ renderIndex: i, msgId: it.id, origIdx: origIdxMap.get(it.id) ?? 0 });
+      }
+    });
+    return rows;
+  }, [renderItems, origIdxMap]);
 
   // react-hooks v7 将 @tanstack/react-virtual 列入已知不兼容库清单（保守规则、无版本判定）；
   // virtual-core 3.19 起虚拟项已是 stable lazy view，此处按 brief 钦定库使用，禁用该警告
@@ -157,11 +192,70 @@ export function MessageList(props: {
     el.scrollTop = el.scrollHeight;
   }, [props.items]);
 
+  // 轮次跳转：msgId → 渲染行 index → scrollToIndex 顶到容器上沿 + turn-flash 1.4s
+  //（JS 侧 1.5s 清 class，对齐参考实现时序）；跳转即离开贴底，粘滞关闭防拉回
+  useEffect(() => {
+    const jump = props.turnJump;
+    if (!jump) return;
+    const ri = renderItems.findIndex((r) => r.kind === 'single' && r.item.id === jump.msgId);
+    if (ri < 0) return;
+    const row = renderItems[ri];
+    if (!row) return;
+    stickRef.current = false;
+    virtualizer.scrollToIndex(ri, { align: 'start' });
+    setFlashRow(row.key);
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = setTimeout(() => setFlashRow(null), 1500);
+    return () => {
+      if (flashTimerRef.current) {
+        clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = null;
+      }
+    };
+    // 仅按 jump 指令触发：renderItems/virtualizer 引用变化不重触发
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.turnJump?.seq]);
+
+  // active 轮次追踪（滚动跟随，rAF 合帧）：滚到底取末轮；否则取视口顶行往前
+  // 最近的用户轮（对齐参考实现「阅读线」语义——虚拟化下用可见首行代替几何计算）
+  const updateActiveTurn = () => {
+    const report = props.onActiveTurnChange;
+    if (!report) return;
+    const vis = virtualizer.getVirtualItems();
+    if (!vis.length) return;
+    if (stickRef.current && turnRows.length > 0) {
+      report(turnRows[turnRows.length - 1]?.msgId ?? null);
+      return;
+    }
+    const firstIndex = vis[0]?.index ?? 0;
+    let active: (typeof turnRows)[number] | null = null;
+    for (const row of turnRows) {
+      if (row.renderIndex <= firstIndex) active = row;
+      else break;
+    }
+    report(active ? active.msgId : (turnRows[0]?.msgId ?? null));
+  };
+
   const onScroll = () => {
     const el = parentRef.current;
     if (!el) return;
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (!activeRafRef.current) {
+      activeRafRef.current = requestAnimationFrame(() => {
+        activeRafRef.current = 0;
+        updateActiveTurn();
+      });
+    }
   };
+
+  // 卸载清理：rAF 合帧句柄 + flash 计时器
+  useEffect(
+    () => () => {
+      if (activeRafRef.current) cancelAnimationFrame(activeRafRef.current);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    },
+    [],
+  );
 
   // 装载请求期：骨架屏（items 空白是请求中而非空会话）——全宽区渲染（无居中列，
   // 与消息区同套全宽 padding 语言）
@@ -229,10 +323,17 @@ export function MessageList(props: {
           // 错峰进场：delay 按序封顶 350ms（prefers-reduced-motion 由 CSS 降级）
           const animate = vi.index >= enterBaseline;
           const delay = Math.min(vi.index * 35, 350);
+          // msg-{origIdx} DOM 锚（items 下标语义，对齐参考实现）：仅单行消息项挂载
+          const anchorId =
+            row.kind === 'single' && row.item.kind === 'message'
+              ? `msg-${origIdxMap.get(row.item.id) ?? 0}`
+              : undefined;
           return (
             <div
               key={row.key}
               data-index={vi.index}
+              id={anchorId}
+              className={row.key === flashRow ? 'turn-flash' : undefined}
               ref={virtualizer.measureElement}
               style={{
                 position: 'absolute',

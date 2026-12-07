@@ -57,10 +57,10 @@ export function SessionSettingsPage() {
   };
 
   if (settings === null && error === null)
-    return <div className="min-h-screen bg-[var(--bg)] px-6 py-5 text-sm text-[var(--muted)]">加载中…</div>;
+    return <div className="h-full bg-[var(--bg)] px-6 py-5 text-sm text-[var(--muted)]">加载中…</div>;
 
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex h-full flex-col">
       {/* 页面顶栏（main-header 语言） */}
       <header className="main-header">
         <div className="flex flex-1 items-center gap-2.5">

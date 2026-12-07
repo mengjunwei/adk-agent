@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
@@ -17,9 +17,9 @@ import {
   useCapabilities,
 } from '@/capabilities';
 import { ChatProvider, useChatState, useChatDispatch } from '@/state/chat';
-import { MessageList } from '@/components/MessageList';
+import { MessageList, type TurnJump } from '@/components/MessageList';
 import { Composer } from '@/components/Composer';
-import { useTheme } from '@/theme';
+import { TurnNav, type TurnEntry } from '@/components/TurnNav';
 import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
 import { SubagentCard } from '@/components/SubagentCard';
@@ -63,8 +63,7 @@ export function ChatPage() {
 
 function ChatInner(props: { sessionId: string }) {
   const client = useApi();
-  const { theme, toggle: toggleTheme } = useTheme();
-  useSession(client, props.sessionId);
+  const { session } = useSession(client, props.sessionId);
   const state = useChatState();
   const dispatch = useChatDispatch();
   const [approvalBusy, setApprovalBusy] = useState(false);
@@ -103,6 +102,30 @@ function ChatInner(props: { sessionId: string }) {
     () => withInteractionPending(state.items, pendingCallIds, restoredApprovals),
     [state.items, pendingCallIds, restoredApprovals],
   );
+
+  // ── 轮次导航（会话内用户轮次跳转）──
+  // 用户轮次派生：role=user 的消息项；idx=items 数组下标（msg-{origIdx} 锚语义，
+  // MessageList 侧映射到虚拟行定位），preview 对齐参考实现保留 120 字符
+  const userTurns = useMemo<TurnEntry[]>(() => {
+    const out: TurnEntry[] = [];
+    viewItems.forEach((it, idx) => {
+      if (it.kind === 'message' && it.role === 'user') {
+        out.push({
+          idx,
+          msgId: it.id,
+          preview: it.text.replace(/\s+/g, ' ').trim().slice(0, 120),
+        });
+      }
+    });
+    return out;
+  }, [viewItems]);
+  // 当前轮（MessageList 滚动跟随上报）+ 跳转指令（seq 递增——连跳同轮次也重触发）
+  const [activeTurnMsgId, setActiveTurnMsgId] = useState<string | null>(null);
+  const [turnJump, setTurnJump] = useState<TurnJump | null>(null);
+  const jumpSeq = useRef(0);
+  const jumpToTurn = useCallback((msgId: string) => {
+    setTurnJump({ msgId, seq: ++jumpSeq.current });
+  }, []);
   // 审批 runId 寻址：实时卡（本会话流）带真实 runId；恢复卡带零 UUID 占位
   //（路径参数服务端忽略，寻址键是 body.approvalId=callId，见 RESTORE_RUN_PLACEHOLDER）
   const resolveRunId = (callId: string): string =>
@@ -207,28 +230,20 @@ function ChatInner(props: { sessionId: string }) {
   };
 
   return (
-    <div className="flex h-screen flex-col bg-[var(--bg)] text-[var(--text)]">
-      {/* 顶部栏（chat-header 语言：fade-top 渐变底 + 发丝底边，左返回/中标题/右操作） */}
-      <header className="flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[linear-gradient(180deg,var(--fade-top-color)_0%,transparent_100%)] px-5 py-2.5">
+    <div className="chat-page-root flex h-full flex-col bg-[var(--bg)] text-[var(--text)]">
+      {/* 顶部栏（chat-header 语言：fade-top 渐变底 + 发丝底边，左返回/中标题/右操作；
+          窄视口为浮动汉堡钮让位——chat-header-top 由断点 CSS 补 padding） */}
+      <header className="chat-header-top flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[linear-gradient(180deg,var(--fade-top-color)_0%,transparent_100%)] px-5 py-2.5">
         <div className="flex shrink-0 items-center gap-2">
           <Link to="/" className="header-link text-xs">
             ← 返回列表
           </Link>
         </div>
         <div className="min-w-0 flex-1 truncate text-center text-[13px] font-medium text-[var(--text)]">
-          会话 {props.sessionId.slice(0, 8)}
+          {session?.title && session.title.length > 0 ? session.title : `会话 ${props.sessionId.slice(0, 8)}`}
         </div>
         <div className="header-right">
           <UsageBar usage={state.usage} />
-          <button
-            type="button"
-            aria-label="切换主题"
-            title={theme === 'dark' ? '切换到浅色' : '切换到深色'}
-            onClick={toggleTheme}
-            className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2 text-xs text-[var(--muted-light)] transition-colors duration-150 hover:bg-[rgba(56,189,248,0.08)] hover:text-[var(--accent)]"
-          >
-            {theme === 'dark' ? '☀ 浅色' : '☾ 深色'}
-          </button>
           <Link to={`/sessions/${props.sessionId}/settings`} className="header-link text-xs">
             会话设置
           </Link>
@@ -242,14 +257,20 @@ function ChatInner(props: { sessionId: string }) {
           onDismiss={() => dispatch({ type: 'board_notice_dismiss' })}
         />
       ) : null}
-      <MessageList
-        items={viewItems}
-        loading={!state.loaded}
-        loadFailed={state.loadFailed}
-        interactionBusy={approvalBusy}
-        onInteractionDecision={onInteractionDecision}
-        onInteractionAnswer={onInteractionAnswer}
-      />
+      {/* 消息区行：左侧轮次导航轨道 + 消息列表（TurnNav 无轮次时自渲染 null） */}
+      <div className="flex min-h-0 flex-1 flex-row">
+        <TurnNav turns={userTurns} activeMsgId={activeTurnMsgId} onJump={jumpToTurn} />
+        <MessageList
+          items={viewItems}
+          loading={!state.loaded}
+          loadFailed={state.loadFailed}
+          interactionBusy={approvalBusy}
+          turnJump={turnJump}
+          onActiveTurnChange={setActiveTurnMsgId}
+          onInteractionDecision={onInteractionDecision}
+          onInteractionAnswer={onInteractionAnswer}
+        />
+      </div>
       {/* steer 注入内联提示（steer_accepted 消费）：3 秒自动消退（组件侧计时消账；
           onDone 用 useCallback 稳定引用——内联箭头每次渲染新函数会重置计时器） */}
       {state.steerNote ? (

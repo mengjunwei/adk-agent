@@ -13,6 +13,9 @@ import type { SseEvent } from '@/api/types';
 beforeAll(() => {
   Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 600 });
   Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, value: 800 });
+  // jsdom 未实现滚动语义（Element.scrollTo 会打 Not implemented 错误）：
+  // 轮次跳转定位侧 noop 化——断言走 flash class 与 msg-{origIdx} 锚
+  HTMLElement.prototype.scrollTo = () => {};
 });
 
 type SseHandler = (event: SseEvent) => void;
@@ -169,5 +172,62 @@ describe('ChatPage', () => {
     await waitFor(() =>
       expect(calls.find((c) => c.path === '/api/sessions/s-1/cancel')).toBeDefined(),
     );
+  });
+
+  it('轮次导航：用户轮轨道渲染 + 点击跳转定位 turn-flash 高亮', async () => {
+    // 两轮完整问答：items 下标 0/2 为用户轮（msg-{origIdx} 锚语义）
+    const { client } = makeClient(
+      JSON.stringify({
+        code: 0,
+        message: 'ok',
+        data: {
+          items: [
+            { ordinal: 1, kind: 'message', role: 1, text: '第一轮提问', createdAt: '2026-11-22T08:00:00Z' },
+            { ordinal: 2, kind: 'message', role: 2, text: '第一轮回答', createdAt: '2026-11-22T08:00:05Z' },
+            { ordinal: 3, kind: 'message', role: 1, text: '第二轮提问', createdAt: '2026-11-22T08:01:00Z' },
+            { ordinal: 4, kind: 'message', role: 2, text: '第二轮回答', createdAt: '2026-11-22T08:01:05Z' },
+          ],
+          nextCursor: null,
+        },
+      }),
+    );
+    renderChat(client);
+    await waitFor(() => expect(screen.getByText('第二轮提问')).toBeInTheDocument());
+    // 轨道渲染：2 用户轮 → 2 短横线（title 序号 + 预览）
+    const dashes = document.querySelectorAll('.rail-dash');
+    expect(dashes.length).toBe(2);
+    expect(dashes[1]?.getAttribute('title')).toContain('#2 · 第二轮提问');
+    // msg-{origIdx} DOM 锚（items 下标语义映射到虚拟行）
+    expect(document.getElementById('msg-0')).not.toBeNull();
+    expect(document.getElementById('msg-2')).not.toBeNull();
+    // 点击第二轮短横线 → 虚拟行 scrollToIndex 定位 + turn-flash 短暂高亮
+    const second = dashes[1];
+    if (!second) throw new Error('轮次短横线未渲染');
+    await userEvent.click(second);
+    await waitFor(() =>
+      expect(document.getElementById('msg-2')?.className).toContain('turn-flash'),
+    );
+    // 顶/底箭头（跳首/末轮）不抛错即可（定位行为同上链路）
+    await userEvent.click(screen.getByTitle('跳转至会话开头'));
+    await userEvent.click(screen.getByTitle('跳转至会话结尾'));
+  });
+
+  it('无用户轮次时不渲染轮次轨道', async () => {
+    // 仅 assistant 消息（无用户提问轮）：轨道整体退场
+    const { client } = makeClient(
+      JSON.stringify({
+        code: 0,
+        message: 'ok',
+        data: {
+          items: [
+            { ordinal: 1, kind: 'message', role: 2, text: '只有回答', createdAt: '2026-11-22T08:00:05Z' },
+          ],
+          nextCursor: null,
+        },
+      }),
+    );
+    renderChat(client);
+    await waitFor(() => expect(screen.getByText('只有回答')).toBeInTheDocument());
+    expect(screen.queryByTestId('turn-nav')).toBeNull();
   });
 });
