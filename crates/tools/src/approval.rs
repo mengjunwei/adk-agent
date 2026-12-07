@@ -107,6 +107,8 @@ pub fn to_adk(d: ApprovalDecision) -> ToolConfirmationDecision {
 }
 
 /// store 访问失败 → adk 错误（Agent 组件 Internal）。
+/// 错误链保全律：message 保持 `to_string()`（用户面不变），原错误经 `with_source`
+/// 挂链——细节可从 source 链/Debug 形态取回（session-store `app_err` 同款口径）。
 fn store_err(e: util::AppError) -> adk_core::AdkError {
     adk_core::AdkError::new(
         adk_core::ErrorComponent::Agent,
@@ -114,6 +116,7 @@ fn store_err(e: util::AppError) -> adk_core::AdkError {
         "approval.store.failed",
         e.to_string(),
     )
+    .with_source(e)
 }
 
 /// 审批上下文：桥构造时注入（record_pending/list_pending 的租户归属来源；

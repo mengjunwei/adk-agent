@@ -55,7 +55,10 @@ pub async fn list_session_subagents(
         Err(error) => {
             // adk 错误经 upstream 同款映射收敛（AppError 出口——Global Constraints）
             return error_response(
-                util::AppError::Upstream(format!("subagent list 失败：{}", error.message)),
+                util::AppError::Upstream(format!(
+                    "subagent list 失败：{} {}",
+                    error.code, error.message
+                )),
                 &new_trace_id(),
             );
         }

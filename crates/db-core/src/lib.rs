@@ -134,22 +134,32 @@ async fn connect_pool(
         (DatabaseBackend::Sqlite, PoolRole::Read) => 8,
         _ => 8,
     };
+    SeaDatabase::connect(pool_options(dsn, max))
+        .await
+        .map_err(|e| AppError::Database(format!("数据库连接失败（{backend:?}）：{e}")))
+}
+
+/// 池连接参数构造（`connect_pool` 的纯函数化拆分——sqlx 慢查询可观测配置面）：
+/// - 普通语句日志静音（`sqlx_logging(true)` + level=Off——sqlx 0.9 语句日志直连
+///   tracing，true 才不触发 `disable_statement_logging` 连锁关停慢语句通道）；
+/// - 慢语句 >500ms 以 WARN 落日志（sqlx stmt_slow——比常规 1s 档更灵敏，池批裁定），
+///   与池慢获取告警（sqlx 池 acquire 超时 warn）互补定位长持连接的持有者；
+/// - acquire_timeout 10s（排队即故障信号，快速失败交上层）。
+///
+/// 配置面守卫测试（本文件 `pool_options_keep_slow_query_observability`）断言产物，
+/// 防后续改动静默关停可观测通道。
+fn pool_options(dsn: &str, max: u32) -> ConnectOptions {
     let mut opts = ConnectOptions::new(dsn.to_string());
     opts.max_connections(max)
         .min_connections(1)
         .acquire_timeout(std::time::Duration::from_secs(10))
-        // 语句可观测（排障保留）：普通语句日志静音（INFO 刷屏），>500ms 慢语句以
-        // WARN 落日志（sqlx stmt_slow）——与池慢获取告警（acquired_after_secs）
-        // 互补定位长持连接的持有者
         .sqlx_logging(true)
         .sqlx_logging_level(log::LevelFilter::Off)
         .sqlx_slow_statements_logging_settings(
             log::LevelFilter::Warn,
             std::time::Duration::from_millis(500),
         );
-    SeaDatabase::connect(opts)
-        .await
-        .map_err(|e| AppError::Database(format!("数据库连接失败（{backend:?}）：{e}")))
+    opts
 }
 
 impl Database {
@@ -225,5 +235,40 @@ impl Drop for PoolProbe {
         if ms >= 200 {
             tracing::info!(op = self.op, elapsed_ms = ms, "db 消费点慢窗口");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 池可观测配置面守卫（防漂移）：sqlx 慢语句 WARN 通道（>500ms）与快速失败
+    /// acquire_timeout（10s）不得被后续改动静默关停——池饥饿事故复盘（2026-12-07）
+    /// 的排障仪器面。sqlx 0.9 语句日志直连 tracing（logger.rs `private_tracing_
+    /// dynamic_event!`），`sqlx_logging(true)` 是慢语句通道的前置开关（false 会连
+    /// 锁 `disable_statement_logging`），普通语句 level=Off 防 INFO 刷屏。
+    #[test]
+    fn pool_options_keep_slow_query_observability() {
+        let opts = pool_options("sqlite://guard.db?mode=rwc", 4);
+        assert_eq!(opts.get_max_connections(), Some(4), "写池容量（池批裁定）");
+        assert_eq!(opts.get_min_connections(), Some(1));
+        assert_eq!(
+            opts.get_acquire_timeout(),
+            Some(std::time::Duration::from_secs(10)),
+            "acquire_timeout 10s 快速失败档"
+        );
+        assert!(opts.get_sqlx_logging(), "false 会连锁关停慢语句通道");
+        assert_eq!(
+            opts.get_sqlx_logging_level(),
+            log::LevelFilter::Off,
+            "普通语句日志静音"
+        );
+        let (level, threshold) = opts.get_sqlx_slow_statements_logging_settings();
+        assert_eq!(level, log::LevelFilter::Warn, "慢语句 WARN 档");
+        assert_eq!(
+            threshold,
+            std::time::Duration::from_millis(500),
+            "慢语句阈值 500ms（比 1s 常规档更灵敏）"
+        );
     }
 }

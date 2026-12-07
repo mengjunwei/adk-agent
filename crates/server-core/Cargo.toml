@@ -110,3 +110,5 @@ transcript.workspace = true
 subagent.workspace = true
 # 审批恢复链全链探针：MockLlm 脚本回放（install_default 覆盖 ProviderFactory）
 llm = { workspace = true, features = ["test-support"] }
+# 黑盒冒烟（blackbox_boot_test）：真进程临时目录/配置隔离
+tempfile.workspace = true

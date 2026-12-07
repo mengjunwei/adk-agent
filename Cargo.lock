@@ -6548,6 +6548,7 @@ dependencies = [
  "storage",
  "subagent",
  "telemetry",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tools",

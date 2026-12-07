@@ -32,7 +32,33 @@ pub fn new_trace_id() -> String {
     d.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
+/// 错误链保全律出口日志（真机排障唯一细节出口）：信封对用户面脱敏（Database/
+/// Internal 等的 Display 不含内层细节——设计定稿不可动），转换前以 `?err` Debug
+/// 形态（AppError derive Debug 含内层细节原文）落日志并关联 trace_id——日志侧
+/// 可按 trace_id 把信封与真实失败原因（PoolTimedOut/SQLITE_BUSY/上游报文等）对上。
+/// 分级：脱敏变体 WARN（细节有排障价值）；用户输入类（Invalid/NotFound 等，Display
+/// 本无敏感细节且被扫描时高频）DEBUG，防噪音刷屏。
+fn log_error_detail(err: &AppError, trace_id: &str) {
+    let redacted = matches!(
+        err,
+        AppError::Database(_)
+            | AppError::Internal(_)
+            | AppError::Upstream(_)
+            | AppError::Timeout
+            | AppError::Sandbox(_)
+            | AppError::ObjectStore(_)
+            | AppError::ModelUnavailable(_)
+            | AppError::RunNotActive(_)
+    );
+    if redacted {
+        tracing::warn!(error = ?err, trace_id, "请求失败（脱敏变体，细节见 error 字段）");
+    } else {
+        tracing::debug!(error = ?err, trace_id, "请求失败");
+    }
+}
+
 pub fn error_response(err: AppError, trace_id: &str) -> Response {
+    log_error_detail(&err, trace_id);
     let mut env = ErrorEnvelope::from(err);
     env.trace_id = trace_id.to_string();
     let status = status_of(env.code);
@@ -41,12 +67,14 @@ pub fn error_response(err: AppError, trace_id: &str) -> Response {
 
 /// 认证端点包装：登录/refresh 路径的失败统一 2003 BAD_CREDENTIAL（防探测，§2.5）。
 pub fn auth_error_response(err: AppError) -> Response {
+    let trace_id = new_trace_id();
+    log_error_detail(&err, &trace_id);
     let mut env = ErrorEnvelope::from(err);
     if matches!(env.code, 1001..=1999) {
         env.code = util::ErrorCode::BAD_CREDENTIAL;
         env.message = "用户名或密码错误".into();
     }
-    env.trace_id = new_trace_id();
+    env.trace_id = trace_id;
     (
         status_of(env.code),
         [("cache-control", "no-store")],
@@ -63,6 +91,8 @@ pub fn auth_error_response(err: AppError) -> Response {
 /// storage.put 的真实存储故障（同为 9102 但前缀不同）保持 500，防误报"文件过大"。
 pub fn upload_error_response(err: AppError) -> Response {
     const OVERSIZE_PREFIX: &str = "上传超过 20MB 上限";
+    let trace_id = new_trace_id();
+    log_error_detail(&err, &trace_id);
     let oversize_message = match &err {
         AppError::ObjectStore(m) if m.starts_with(OVERSIZE_PREFIX) => Some(m.clone()),
         _ => None,
@@ -76,7 +106,7 @@ pub fn upload_error_response(err: AppError) -> Response {
             trace_id: String::new(),
         },
     );
-    env.trace_id = new_trace_id();
+    env.trace_id = trace_id;
     let status = if env.code == util::ErrorCode::ARTIFACT_TOO_LARGE {
         StatusCode::PAYLOAD_TOO_LARGE
     } else {

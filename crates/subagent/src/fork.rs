@@ -45,10 +45,9 @@
 use std::collections::HashSet;
 
 use adk_core::subagent::{FORK_INVOCATION_PREFIX, subagent_refused};
-use adk_core::{AdkError, ErrorCategory, ErrorComponent, Part, Result};
+use adk_core::{Part, Result};
 use serde_json::Value;
 use transcript::{EventKind, NewSessionEvent, SessionEvent, TranscriptStore};
-use util::AppError;
 use uuid::Uuid;
 
 /// 复制结果统计（host 测试/e2e 断言面）。
@@ -238,22 +237,8 @@ fn retag_invocation(row: &SessionEvent) -> NewSessionEvent {
     }
 }
 
-/// TranscriptStore（util AppError 出口）→ adk 错误收敛：与 host.rs `store_adk`
-/// 同款映射（Invalid → InvalidInput，其余 → Internal）；fork 拒绝面只透
-/// `subagent_refused` 协议码。
-fn store_adk(error: AppError) -> AdkError {
-    match error {
-        AppError::Invalid(msg) => AdkError::new(
-            ErrorComponent::Agent,
-            ErrorCategory::InvalidInput,
-            "invalid_argument",
-            msg,
-        ),
-        other => AdkError::new(
-            ErrorComponent::Agent,
-            ErrorCategory::Internal,
-            "internal_error",
-            other.to_string(),
-        ),
-    }
-}
+/// TranscriptStore（util AppError 出口）→ adk 错误收敛：直接复用 [`crate::host::store_adk`]
+/// （Invalid → InvalidInput，其余 → Internal，with_source 挂细节链——错误链保全律）；
+/// fork 拒绝面只透 `subagent_refused` 协议码。两处原为同款重复实现，合并单点后
+/// source 链守卫测试（host.rs）天然覆盖 fork 路径。
+use crate::host::store_adk;

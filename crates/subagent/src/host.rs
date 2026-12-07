@@ -818,21 +818,21 @@ fn row_in_scope(row: &LaunchRow, scope: &SubagentScope, tenant: Option<Uuid>) ->
 /// LaunchStore（util AppError 出口）→ adk 错误收敛：Invalid → InvalidInput，
 /// 其余 → Internal。subagent 域协议码面只透 refused/not_found/finished 三码
 /// （Global Constraints：adk 错误经 upstream 同款映射收敛）。
-fn store_adk(error: AppError) -> AdkError {
-    match error {
-        AppError::Invalid(msg) => AdkError::new(
-            ErrorComponent::Agent,
-            ErrorCategory::InvalidInput,
-            "invalid_argument",
-            msg,
-        ),
-        other => AdkError::new(
-            ErrorComponent::Agent,
-            ErrorCategory::Internal,
-            "internal_error",
-            other.to_string(),
-        ),
-    }
+///
+/// 错误链保全律：message 保持 `to_string()`（Database/Internal 类 Display 脱敏，
+/// 用户面不变），完整错误经 `with_source` 挂 source 链——`err.source()` 下钻或
+/// `{:?}` Debug 形态（日志/内部排障）可读出 PoolTimedOut/SQLITE_BUSY 等真实细节
+/// （与 session-store `app_err` 同款口径，池批先例）。
+pub(crate) fn store_adk(error: AppError) -> AdkError {
+    let (category, code) = match &error {
+        AppError::Invalid(_) => (ErrorCategory::InvalidInput, "invalid_argument"),
+        _ => (ErrorCategory::Internal, "internal_error"),
+    };
+    let message = match &error {
+        AppError::Invalid(msg) => msg.clone(),
+        other => other.to_string(),
+    };
+    AdkError::new(ErrorComponent::Agent, category, code, message).with_source(error)
 }
 
 #[cfg(test)]
@@ -903,5 +903,31 @@ mod tests {
         assert_eq!(base.mode, SubagentMode::Fresh);
         assert_eq!(base.depth, 1);
         assert!(base.notify_parent);
+    }
+
+    /// 错误链保全律守卫（防回归）：AppError::Database 的细节（如 "sqlite locked at X"）
+    /// 经 store_adk 映射后——用户面（Display/message）保持脱敏不变，但可从 source 链
+    /// 下钻取回完整细节。若回归为裸 `to_string()` 映射（Display 脱敏后细节蒸发），
+    /// 此测试必须失败（真机排障"法医取证"的历史不允许重演）。
+    #[test]
+    fn store_adk_preserves_detail_in_source_chain() {
+        use std::error::Error as _;
+        let err = store_adk(AppError::Database("sqlite locked at 03:42, PoolTimedOut".into()));
+        // 用户面不变：Display 与 message 均为脱敏文案，不含内层细节
+        assert_eq!(err.message, "数据库错误");
+        assert_eq!(err.to_string(), "agent.internal: 数据库错误");
+        // 细节可从错误链取回：source() 的 Debug 形态（AppError derive Debug）含原文
+        let source = err
+            .source()
+            .map(|s| format!("{s:?}"))
+            .unwrap_or_else(|| panic!("source 链缺失——映射断链回归"));
+        assert!(
+            source.contains("sqlite locked at 03:42, PoolTimedOut"),
+            "source 链必须可读出内层细节，实际：{source}"
+        );
+        // Invalid 分支语义保持：message 原文透出（用户输入类 Display 本就不脱敏）
+        let invalid = store_adk(AppError::Invalid("bad session key".into()));
+        assert_eq!(invalid.message, "bad session key");
+        assert_eq!(invalid.code, "invalid_argument");
     }
 }

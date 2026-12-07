@@ -700,7 +700,7 @@ impl AgentService {
         let receipt = runner
             .steer(&identity, Content::new("user").with_text(text.clone()))
             .await
-            .map_err(|e| AppError::Internal(format!("steer 失败：{}", e.message)))?;
+            .map_err(|e| AppError::Internal(format!("steer 失败：{} {}", e.code, e.message)))?;
         Ok(receipt.steer_id().to_string())
     }
 

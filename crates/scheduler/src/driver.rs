@@ -67,13 +67,13 @@ impl SchedulerDriver {
             .schedules
             .due(now, DUE_LIMIT)
             .await
-            .map_err(|e| AppError::Upstream(format!("scheduler due 失败：{}", e.message)))?;
+            .map_err(|e| AppError::Upstream(format!("scheduler due 失败：{} {}", e.code, e.message)))?;
         report.due_count = due.len();
 
         for s in &due {
             let due_at = s.next_fire_at.unwrap_or(now);
             let plan = plan_fires(&s.spec, s.missed, due_at, now, DEFAULT_MISFIRE_GRACE)
-                .map_err(|e| AppError::Upstream(format!("schedule 计划失败：{}", e.message)))?;
+                .map_err(|e| AppError::Upstream(format!("schedule 计划失败：{} {}", e.code, e.message)))?;
 
             for fire in &plan.fire_times {
                 // run_for 产出 service 主体与幂等键（schedule:{id}:{RFC3339}）；
@@ -81,7 +81,7 @@ impl SchedulerDriver {
                 let mut run = s.run_for(*fire);
                 run.queue = self.cfg.queue.clone();
                 self.runs.enqueue(run).await.map_err(|e| {
-                    AppError::Upstream(format!("scheduler enqueue 失败：{}", e.message))
+                    AppError::Upstream(format!("scheduler enqueue 失败：{} {}", e.code, e.message))
                 })?;
                 report.enqueued += 1;
             }
@@ -92,7 +92,7 @@ impl SchedulerDriver {
                 .advance(&s.id, s.revision, plan.next_fire_at)
                 .await
                 .map_err(|e| {
-                    AppError::Upstream(format!("scheduler advance 失败：{}", e.message))
+                    AppError::Upstream(format!("scheduler advance 失败：{} {}", e.code, e.message))
                 })?;
             if !advanced {
                 report.advance_lost += 1;
