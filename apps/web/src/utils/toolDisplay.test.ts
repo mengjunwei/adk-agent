@@ -6,9 +6,15 @@ import {
   changeGroupFiles,
   classifyTool,
   failedCount,
+  fileContentOf,
+  filePathOf,
   isGroupableTool,
   isNoiseTool,
+  needsCommandClamp,
+  remainingArgsJson,
   runningLabel,
+  shellCommand,
+  toolBodyKind,
   toolStatsText,
   toolTitle,
   truncateMid,
@@ -159,5 +165,75 @@ describe('changeGroupFiles 修改组文件清单', () => {
     ).toBeNull();
     expect(changeGroupFiles([tool('1', 'edit_file', 'ok')])).toBeNull();
     expect(changeGroupFiles([])).toBeNull();
+  });
+});
+
+// ── 卡体展开派生（ToolCard 展开体消费）──
+
+describe('toolBodyKind 展开体形态分类', () => {
+  it('shell 走命令块，写/读文件走文件块，其余走参数段', () => {
+    expect(toolBodyKind('shell')).toBe('shell');
+    expect(toolBodyKind('write_file')).toBe('file');
+    expect(toolBodyKind('edit_file')).toBe('file');
+    expect(toolBodyKind('read_file')).toBe('file');
+    expect(toolBodyKind('glob_files')).toBe('params');
+    expect(toolBodyKind('grep_files')).toBe('params');
+    expect(toolBodyKind('ask_user')).toBe('params');
+    expect(toolBodyKind('mcp_unknown_tool')).toBe('params');
+  });
+  it('回放派生标签（「shell · cmd」形态）按首段归一', () => {
+    expect(toolBodyKind('shell · cargo build')).toBe('shell');
+    expect(toolBodyKind('读取文件 · a.rs')).toBe('file');
+    expect(toolBodyKind('搜索 · TODO')).toBe('params');
+  });
+});
+
+describe('shellCommand / filePathOf / fileContentOf 参数派生', () => {
+  it('shell 取 command/cmd；文件取 path；write 内容取 content', () => {
+    expect(shellCommand(JSON.stringify({ command: 'cargo build' }))).toBe('cargo build');
+    expect(shellCommand(JSON.stringify({ cmd: 'ls' }))).toBe('ls');
+    expect(shellCommand(JSON.stringify({ other: 1 }))).toBe('');
+    expect(shellCommand(undefined)).toBe('');
+    expect(filePathOf(JSON.stringify({ path: 'src/main.rs' }))).toBe('src/main.rs');
+    expect(filePathOf(JSON.stringify({ file_path: 'a.txt' }))).toBe('a.txt');
+    expect(fileContentOf(JSON.stringify({ path: 'a.txt', content: 'hello\nworld' }))).toBe(
+      'hello\nworld',
+    );
+    // read_file 无 content 键（读取正文在结果侧不在参数侧）
+    expect(fileContentOf(JSON.stringify({ path: 'a.rs' }))).toBe('');
+  });
+  it('非法 JSON 参数安全回落空串', () => {
+    expect(shellCommand('{broken')).toBe('');
+    expect(filePathOf('"plain-string"')).toBe('');
+  });
+});
+
+describe('remainingArgsJson 剔除专段键后的参数段', () => {
+  it('剔除已展示键，剩余键 JSON null,2 格式化', () => {
+    const args = JSON.stringify({ path: 'a.txt', content: 'x', encoding: 'utf8' });
+    expect(remainingArgsJson(args, ['path', 'content'])).toBe(
+      '{\n  "encoding": "utf8"\n}',
+    );
+  });
+  it('无剩余键返回空串（参数段不渲染）；无 args 返回空串', () => {
+    expect(remainingArgsJson(JSON.stringify({ path: 'a.txt' }), ['path'])).toBe('');
+    expect(remainingArgsJson(undefined)).toBe('');
+    expect(remainingArgsJson('{}')).toBe('');
+  });
+  it('edit_file 的 old/new 留在参数段', () => {
+    const args = JSON.stringify({ path: 'a.rs', old: 'foo', new: 'bar' });
+    expect(remainingArgsJson(args, ['path'])).toContain('"old": "foo"');
+    expect(remainingArgsJson(args, ['path'])).toContain('"new": "bar"');
+  });
+});
+
+describe('needsCommandClamp 命令钳制判定', () => {
+  it('超 2 行或单行超长需要「展开全部」，短命令不需要', () => {
+    expect(needsCommandClamp('ls')).toBe(false);
+    expect(needsCommandClamp('echo a\necho b')).toBe(false);
+    expect(needsCommandClamp('echo a\necho b\necho c')).toBe(true);
+    expect(needsCommandClamp('x'.repeat(161))).toBe(true);
+    expect(needsCommandClamp('x'.repeat(160))).toBe(false);
+    expect(needsCommandClamp('')).toBe(false);
   });
 });

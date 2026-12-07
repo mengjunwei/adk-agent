@@ -229,3 +229,69 @@ export function changeGroupFiles(items: GroupableToolRef[]): string[] | null {
   }
   return files;
 }
+
+// ── 卡体展开派生（ToolCard 展开体消费；键名对照 crates/builtin-tools 只读口径）──
+//   shell=command；read_file=path(+start_line/end_line)；write_file=path+content；
+//   edit_file=path+old+new；glob/grep=pattern
+
+/** 展开体形态：shell（命令块+输出）| file（路径+内容）| params（参数 JSON 段）。 */
+export type ToolBodyKind = 'shell' | 'file' | 'params';
+
+/**
+ * 展开体形态分类：shell 工具走命令块；写/读文件走文件块（路径+content 内容）；
+ * 其余（glob/grep/ask_user/MCP 未识别）走参数段。
+ */
+export function toolBodyKind(tool: string): ToolBodyKind {
+  if (classifyTool(tool) === 'run') return 'shell';
+  const base = (tool ?? '').trim().split(' · ')[0] ?? '';
+  if (classifyTool(tool) === 'change') return 'file';
+  if (base === 'read_file' || base === '读取文件') return 'file';
+  return 'params';
+}
+
+/** shell 命令派生（command/cmd 首个非空字符串键）。 */
+export function shellCommand(args?: string | null): string {
+  return argText(parseToolArgs(args), ['command', 'cmd']);
+}
+
+/** 文件路径派生（path/file_path/file）。 */
+export function filePathOf(args?: string | null): string {
+  return argText(parseToolArgs(args), ['path', 'file_path', 'file']);
+}
+
+/** 文件内容派生（content——write_file 写入正文；read_file 无此键）。 */
+export function fileContentOf(args?: string | null): string {
+  return argText(parseToolArgs(args), ['content']);
+}
+
+/**
+ * 展开体「参数」段 JSON（剔除已在专段展示的键后 JSON.stringify(obj, null, 2)）；
+ * 无剩余键返回空串（参数段不渲染，避免空壳段）。
+ */
+export function remainingArgsJson(
+  args?: string | null,
+  shownKeys: readonly string[] = [],
+): string {
+  const a = parseToolArgs(args);
+  if (!a) return '';
+  const shown = new Set(shownKeys);
+  const rest: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(a)) {
+    if (!shown.has(k)) rest[k] = v;
+  }
+  if (!Object.keys(rest).length) return '';
+  try {
+    return JSON.stringify(rest, null, 2);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 命令块是否需要「展开全部」钳制钮（默认 line-clamp-2）：>2 行（换行 ≥2）
+ * 或单行超长（>160 字符——jsdom 无布局无法量测 scrollHeight，纯字符派生可单测）。
+ */
+export function needsCommandClamp(cmd: string): boolean {
+  if (!cmd) return false;
+  return cmd.split('\n').length > 2 || cmd.length > 160;
+}

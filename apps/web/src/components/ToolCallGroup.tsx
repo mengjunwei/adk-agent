@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ToolCallItem } from '@/state/chat';
 import {
   activeGroupItem,
@@ -15,7 +15,9 @@ import { ToolCard } from '@/components/ToolCard';
  * 工具调用折叠组（对齐 cortex ToolCallGroup）：无卡片盒，组头是一行安静文本
  * （语义统计句），chevron hover 才显现；运行中且收起时组头嵌入当前活动行
  * （渐变流动文字）；组内失败数 pill 恒显（失败不许被折叠吞掉）；全完成 ✓；
- * 默认收起（运行中也不自动展开——进度由组头活动行传达），展开逐卡走左侧竖轨缩进。
+ * 默认收起（运行中也不自动展开——进度由组头活动行传达），展开逐卡走左侧竖轨缩进；
+ * 内容真溢出时上下边缘 scroll-mask 渐隐（JS 溢出检测驱动加类——静态 mask 会
+ * 误伤不溢出的内容）；组内子卡隐藏图标与状态标记（inGroup——组头已承载）。
  */
 export function ToolCallGroup(props: { items: UiToolLike[] }) {
   const { items } = props;
@@ -38,6 +40,21 @@ export function ToolCallGroup(props: { items: UiToolLike[] }) {
   const live = !open && !settled ? active : null;
   // 运行中但无活动项（间隙态）：统计句上渐变
   const runningNoActive = !settled && !active;
+  // scroll-mask 仅在内容真溢出时启用（jsdom 无布局 scrollHeight 恒 0 → 恒不启用）。
+  // 测量必须等展开后的真实布局——放 rAF 帧回调（setState 不落 effect body 同步路径）
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [scrollable, setScrollable] = useState(false);
+  useEffect(() => {
+    if (!open) {
+      const id = requestAnimationFrame(() => setScrollable(false));
+      return () => cancelAnimationFrame(id);
+    }
+    const id = requestAnimationFrame(() => {
+      const el = bodyRef.current;
+      setScrollable(!!el && el.scrollHeight > el.clientHeight + 2);
+    });
+    return () => cancelAnimationFrame(id);
+  }, [open, items.length]);
 
   return (
     <div className="my-1.5 max-w-[88%]">
@@ -69,11 +86,14 @@ export function ToolCallGroup(props: { items: UiToolLike[] }) {
       </button>
       {open ? (
         <div
-          className="ml-2 max-h-[520px] overflow-y-auto border-l border-slate-200 pl-3.5"
+          ref={bodyRef}
+          className={`ml-2 max-h-[520px] overflow-y-auto border-l border-slate-200 pl-3.5 ${
+            scrollable ? 'tool-scroll-mask' : ''
+          }`}
           data-testid="tool-group-body"
         >
           {items.map((it, i) => (
-            <ToolCard key={`${it.id}-${i}`} item={it as ToolCallItem} />
+            <ToolCard key={`${it.id}-${i}`} item={it as ToolCallItem} inGroup />
           ))}
         </div>
       ) : null}

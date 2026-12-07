@@ -98,3 +98,23 @@
 .chevron-quiet.expanded {
   opacity: 1;
 }
+
+/* 工具折叠组体 scroll-mask（对齐 cortex/ZCode data-scroll-mask）：上下边缘 20px
+   渐隐，暗示还有更多内容可滚。由 JS 溢出检测驱动加类（scrollHeight > clientHeight）——
+   静态 mask 会把不溢出内容的边缘也渐隐掉（误伤），故恒以类开关 */
+.tool-scroll-mask {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 20px,
+    #000 calc(100% - 20px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 20px,
+    #000 calc(100% - 20px),
+    transparent 100%
+  );
+}
