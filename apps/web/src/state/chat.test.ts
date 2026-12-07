@@ -1362,6 +1362,44 @@ describe('replayToItems', () => {
     }
   });
 
+  it('前端拒绝固定文案回执的回放：ok+固定文案落 denied 灰显（刷新不漂移为已回答+文案回显）', () => {
+    // 前端拒绝按钮 → 固定文案走 /api/ask-answer → 后端 approve 通道原样回执落库
+    // （无 deny 语义标记）——回放侧凭文案识别，与实时乐观落定同灰显口径
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'ask_user',
+        meta: { callId: 'c-deny', args: { question: '继续吗？' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'ask_user',
+        meta: {
+          callId: 'c-deny',
+          isError: false,
+          response: { status: 'ok', answer: '（用户选择不回答此问题）', question: '继续吗？' },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    if (items[0]?.kind === 'interaction') {
+      expect(items[0].phase).toBe('settled');
+      expect(items[0].decision).toBe('denied');
+      // 固定文案不回显为回答（灰显「已拒绝回答」——拒绝语义不被伪装成普通回答）
+      expect(items[0].answer).toBe('');
+    }
+  });
+
   it('shell 审批后允许执行（真失败）：call+挂起+审批+终局 error → settled 已允许 + 失败详情红显', () => {
     // 真机形态：空参 shell（行 7）→ 挂起（行 12）→ 审批（行 14）→ resume 后
     // invalid_input 真失败（行 20）——已允许但执行失败，生命周期卡如实呈现

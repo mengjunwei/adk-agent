@@ -11,6 +11,7 @@
 // - settled：终局 result 已落库——decision 承载已回答/已允许/已拒绝；
 // - unknown：仅有审批行证据（tool 行缺失）——灰色"审批已处理"（原灰条语义）。
 import type { UiItem } from '@/state/chat';
+import { ASK_DECLINED_ANSWER } from '@/utils/askCard';
 import {
   deriveResultSummary,
   extractAskQuestion,
@@ -28,12 +29,15 @@ export const CONFIRMED_PLACEHOLDER = 'The user has confirmed';
 
 /** 拒绝决定证据标记（模型可见拒绝文案英文化后的稳定子串——server-core shell
  * "denied by operator" / builtin-tools ask_user "declined to answer"；错误码
- * 前缀形态 tool.shell.denied / tool.ask_user.denied 一并覆盖）。 */
+ * 前缀形态 tool.shell.denied / tool.ask_user.denied 一并覆盖；另含前端拒绝
+ * 按钮固定文案——它走后端 approve 通道原样回执落库，无 deny 语义标记，仅凭
+ * 文案本身识别，刷新回放与实时落定才不漂移为「已回答+固定文案回显」）。 */
 const DENY_MARKERS = [
   'denied by operator',
   'declined to answer',
   'tool.shell.denied',
   'tool.ask_user.denied',
+  ASK_DECLINED_ANSWER,
 ];
 
 /** 交互卡类型：ask=提问回答（输入框形态）；exec=命令/操作审批（按钮组形态）。 */
@@ -93,7 +97,8 @@ export function extractPrompt(
 /**
  * 终局响应 → 决定派生（回放与实时同源的判定核心）：
  * - confirmation_pending → 挂起（未终局）；
- * - 拒绝标记命中 → denied（原因留在 resultSummary 红显）；
+ * - 拒绝标记命中 → denied（原因留在 resultSummary 红显；含前端拒绝固定文案——
+ *   其走 approve 通道 ok 回执，仅凭文案识别，两源灰显一致）；
  * - ask_user 回答键 → answered（占位机器文本视同无文本——展示"已回答"）；
  * - 其余 → exec 允许（执行输出/失败详情可见）或 ask 已回答（无文本）。
  */
@@ -117,7 +122,9 @@ export function decisionOfResponse(
   const rawAnswer = typeof o?.['answer'] === 'string' ? o['answer'].trim() : '';
   const answer = rawAnswer && rawAnswer !== CONFIRMED_PLACEHOLDER ? rawAnswer : '';
   const errText = typeof o?.['error'] === 'string' ? o['error'] : '';
-  const denied = DENY_MARKERS.some((m) => errText.includes(m));
+  // 拒绝标记同时查 error 键（后端 deny 通道）与 answer 键（前端拒绝固定文案走
+  // approve 通道原样回执落库——文案本身即唯一证据），刷新回放与实时落定同源
+  const denied = DENY_MARKERS.some((m) => errText.includes(m) || rawAnswer.includes(m));
   const decision: InteractionDecision = denied
     ? 'denied'
     : interactionTypeOf(tool) === 'ask'

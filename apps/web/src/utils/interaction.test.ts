@@ -10,6 +10,7 @@ import {
   parseSummaryResponse,
   withInteractionPending,
 } from '@/utils/interaction';
+import { ASK_DECLINED_ANSWER } from '@/utils/askCard';
 import type { UiItem } from '@/state/chat';
 
 /** 生命周期卡夹具（缺省 settled 已允许 exec 形态）。 */
@@ -91,6 +92,17 @@ describe('decisionOfResponse（回放与实时同源判定核心）', () => {
     ).toBe('denied');
   });
 
+  it('前端拒绝固定文案 ok 回执 → denied 灰显（approve 通道无 deny 标记——刷新回放不漂移为已回答）', () => {
+    const d = decisionOfResponse('ask_user', {
+      status: 'ok',
+      answer: ASK_DECLINED_ANSWER,
+      question: '继续吗？',
+    });
+    expect(d.pending).toBe(false);
+    expect(d.decision).toBe('denied');
+    expect(d.answer).toBe('');
+  });
+
   it('其余终局 → exec allowed / ask answered 无文本；失败响应携带 resultIsError 与摘要', () => {
     const ok = decisionOfResponse('shell', { output: 'a.txt' });
     expect(ok.decision).toBe('allowed');
@@ -119,6 +131,8 @@ describe('isConfirmationPendingSummary / parseSummaryResponse（SSE summary 通�
   it('deniedByText 拒绝标记子串判定（截断 JSON 兜底）', () => {
     expect(deniedByText('tool.shell.denied: Shell command denied by operator: 危险操作')).toBe(true);
     expect(deniedByText('执行输出 a.txt')).toBe(false);
+    // 前端拒绝固定文案（approve 通道回执——summary 截断只含文案也识别为拒绝）
+    expect(deniedByText('{"status":"ok","answer":"（用户选择不回答此问题）"}')).toBe(true);
   });
 });
 
