@@ -142,11 +142,18 @@ mod windows_exec {
         // Unenforceable 拒绝，Open 与既有直执继承宿主网络同口径；spawn 放开（cmd /C
         // 链式启动 git 等子进程）；最小子环境（SystemRoot 由 enforcer 自动补）
         let temp = std::env::temp_dir();
+        // 命令原文经环境变量原样传递（真机流程测试根治修复）：框架 quote_arg 按
+        // CRT 规则对含空格/引号的整条命令重引号（\" 转义），而 cmd.exe 不认反斜杠
+        // 转义——命令行双重解析把引号打碎，`node -e "code"` 实收代码支离破碎
+        // （实测 exit 0 空 stdout）。环境块传值零解析，命令行仅写展开占位符，
+        // cmd 展开后按原生 shell 语义执行——引号行为与真实终端一致
+        const CMD_ENV_KEY: &str = "ADK_AGENT_SHELL_CMD";
         let mut builder = SandboxPolicyBuilder::new()
             .allow_read_write(&work_dir)
             .allow_read_write(&temp)
             .allow_network()
-            .allow_process_spawn();
+            .allow_process_spawn()
+            .env(CMD_ENV_KEY, command);
         for (key, value) in minimal_env() {
             builder = builder.env(key, value);
         }
@@ -156,7 +163,7 @@ mod windows_exec {
         let args = [
             OsString::from("/D"),
             OsString::from("/C"),
-            OsString::from(command),
+            OsString::from(format!("%{CMD_ENV_KEY}%")),
         ];
         let mut child = enforcer
             .spawn_contained(&policy, program.as_os_str(), &args, &work_dir)
@@ -311,6 +318,29 @@ mod tests {
     use builtin_tools::ShellExecutor as _;
     use std::time::Duration;
     use util::AppError;
+
+    /// 引号参数完整性（真机流程测试根治回归锁）：命令经环境变量原样传递——
+    /// `node -e "带空格/引号的代码"` 必须完整到达解释器（此前命令行 CRT 重引号 ×
+    /// cmd 双重解析把引号打碎，node 实收代码残缺、exit 0 空 stdout）。
+    #[tokio::test]
+    async fn exec_confined_preserves_quoted_interpreter_args() {
+        let exec = SandboxShellExecutor::new();
+        let out = exec
+            .exec(
+                "node -e \"console.log('QUOTED-ARG-OK', 1 + 2, 'a b c')\"",
+                None,
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("沙箱执行失败: {e}"));
+        assert!(
+            out.stdout.contains("QUOTED-ARG-OK 3 a b c"),
+            "引号参数必须完整到达解释器，实收 stdout: {:?} stderr: {:?} exit: {}",
+            out.stdout,
+            out.stderr,
+            out.exit_code
+        );
+    }
 
     #[test]
     fn resolve_cwd_rejects_missing_path() {

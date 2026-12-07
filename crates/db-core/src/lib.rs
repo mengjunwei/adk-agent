@@ -39,6 +39,9 @@ impl Database {
         let read = connect_pool(backend, &dsn, PoolRole::Read).await?;
         if backend == DatabaseBackend::Sqlite {
             apply_sqlite_pragmas(&write).await?;
+            // 读池同刷（流程测试修正）：busy_timeout/foreign_keys 是连接级参数——
+            // 读池连接此前无 busy_timeout 兜底，checkpoint 等窗口期读竞争直接报锁
+            apply_sqlite_pragmas(&read).await?;
         }
         Ok(Self { write, read })
     }

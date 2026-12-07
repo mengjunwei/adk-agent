@@ -151,7 +151,9 @@ pub async fn run(
             .run(p.tenant_id, owner_user_id, id, input, &mut sink)
             .await
         {
-            tracing::warn!(error = %e, "run 执行失败");
+            // Debug 形态携带内层细节（AppError Display 对 Database/Internal 脱敏——
+            // 真机流程测试实证 DB 类错误日志无细节不可排障；日志面不该同盲）
+            tracing::warn!(error = ?e, "run 执行失败");
         }
         // 兜底摘除（SSE 客户端提前断连时，流侧终态清理不可达）；remove 幂等
         spawn_state.runs.remove(run_id);
