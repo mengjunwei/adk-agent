@@ -93,6 +93,23 @@ async fn write_read_edit_roundtrip_with_diff() {
         )
         .await;
     assert!(out.is_ok(), "写入成功：{:?}", out.err());
+    // CJK 长文形态（真机 05:47 tool.internal 复现面：中文 markdown 报告）
+    let long_md = format!("# AI 调研报告
+
+{}
+
+## 结论
+- 模型能力持续提升", "人工智能领域近期进展显著。".repeat(200));
+    let out2 = w
+        .execute(
+            Arc::new(StubCtx::new()) as Arc<dyn ToolContext>,
+            serde_json::json!({"path": "live-cjk.md", "content": long_md}),
+        )
+        .await;
+    if let Err(e) = out2 {
+        panic!("CJK 长文写入失败: {:?} | {}", e.code, e.message);
+    }
+
 
     let r = match find(&tools, "read_file") {
         Some(t) => t.clone(),
@@ -268,5 +285,103 @@ async fn glob_and_grep_find_content() {
         .await
         .unwrap_or(serde_json::json!([]));
     assert!(out.to_string().contains("TODO"), "grep 命中：{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 真机回归（流程测试 05:47 write_file tool.internal 复现锁）：对真实
+/// %TEMP%\adk-agent-workspace（短路径名形态）执行与线上一致的写入调用。
+#[tokio::test]
+async fn write_file_against_real_workspace_root() {
+    let root = std::env::temp_dir().join("adk-agent-workspace");
+    std::fs::create_dir_all(&root).ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx::new());
+    let w = match find(&tools, "write_file") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    let out = w
+        .execute(ctx, serde_json::json!({"path": "live-verify.md", "content": "LIVE-OK"}))
+        .await;
+    match out {
+        Ok(v) => assert!(v.to_string().contains("LIVE-OK") || v.to_string().len() > 0, "成功返回: {v}"),
+        Err(e) => panic!("真机形态写入失败: {:?} | {}", e.code, e.message),
+    }
+}
+
+/// 参数 schema 下发锁（真机 tool.internal 根治）：模型侧工具声明必须带参数定义——
+/// FunctionTool::parameters_schema 默认 None 时模型无从得知参数名，实测 GLM 经
+/// cc-switch 发起空参数调用（DB meta args={}），write_file 空 path 写工作区根目录
+/// 落 os error 5 → tool.internal。五件套声明面全部补齐（with_parameters_schema）。
+#[test]
+fn code_tools_declare_parameters_schema() {
+    let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let tools = tools_under(&root);
+    for name in ["read_file", "write_file", "edit_file", "glob_files", "grep_files"] {
+        let t = find(&tools, name).unwrap_or_else(|| panic!("缺少工具 {name}"));
+        let schema = t
+            .parameters_schema()
+            .unwrap_or_else(|| panic!("{name} 缺参数 schema（模型将发空调用）"));
+        let obj = schema.as_object().expect("schema 是对象");
+        assert_eq!(obj.get("type").and_then(|v| v.as_str()), Some("object"), "{name}");
+        assert!(obj.contains_key("properties"), "{name} 缺 properties");
+    }
+    // write_file 必填面：path/content 都在 required（ArgumentCheck 据此拒绝空调用）
+    let w = find(&tools, "write_file").unwrap();
+    let required = w
+        .parameters_schema()
+        .unwrap()
+        .get("required")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert!(required.contains(&serde_json::json!("path")), "path 必填：{required:?}");
+    assert!(required.contains(&serde_json::json!("content")), "content 必填：{required:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 空参数调用拒绝锁（真机 GLM 空参形态回归）：ArgumentCheck 对缺 required 字段
+/// 的调用返回 tool.invalid_arguments（violations 明细回给模型纠正）——工具闭包
+/// 不再执行，写根目录炸弹在执行前拆掉。
+#[tokio::test]
+async fn write_file_rejects_empty_arguments_with_invalid_input() {
+    let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).ok();
+    let tools = tools_under(&root);
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx::new());
+    let w = match find(&tools, "write_file") {
+        Some(t) => t.clone(),
+        None => panic!("缺少工具"),
+    };
+    // 真机形态：模型空调用（meta args={}）
+    let err = w
+        .execute(ctx.clone(), serde_json::json!({}))
+        .await
+        .expect_err("空参数必须被 ArgumentCheck 拒绝");
+    assert_eq!(err.code, "tool.invalid_arguments", "拒绝码：{}", err.code);
+    assert!(
+        err.message.contains("path"),
+        "violations 应点名缺失的 path：{}",
+        err.message
+    );
+    // 闭包内兜底：绕过 schema（手工构造）直接以空 path 命中闭包也不得写根目录
+    let mut bad = serde_json::json!({ "path": "" });
+    if let Some(obj) = bad.as_object_mut() {
+        obj.insert("content".into(), serde_json::json!("x"));
+    }
+    // ArgumentCheck 已在严格模式拒空 path（required 判非缺失字符串不拒空串）——
+    // 空串 path 由闭包内防御拦截
+    let err2 = w
+        .execute(ctx, bad)
+        .await
+        .expect_err("空串 path 必须被闭包防御拒绝");
+    assert_eq!(
+        err2.code, "tool.invalid_arguments",
+        "空串 path 走闭包防御（input_err）：{} ({})",
+        err2.code, err2.message
+    );
+    // 工作区根目录不得被写入为文件（os error 5 根治面：根仍是目录）
+    assert!(root.is_dir(), "工作区根必须仍是目录");
     let _ = std::fs::remove_dir_all(&root);
 }

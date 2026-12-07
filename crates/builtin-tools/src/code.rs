@@ -108,6 +108,73 @@ pub fn unified_diff(before: &str, after: &str) -> String {
     diff.unified_diff().context_radius(2).to_string()
 }
 
+// ---------------------------------------------------------------------------
+// 工具参数 schema（真机 write_file tool.internal 根治）：
+// FunctionTool::new 的 parameters_schema 默认 None——模型侧工具声明没有
+// parameters 字段，模型无从得知参数名，实测（真机 GLM/cc-switch）会发起
+// 空参数调用（DB meta args={}）。write_file 空 path 时 resolve("") 得到
+// 工作区根本身，fs::write(目录) 落 os error 5 → tool.internal（message 被脱敏，
+// 模型只见 code 无法纠正）。with_parameters_schema 双效：① 声明下发参数定义，
+// ② ArgumentCheck 执行前严格校验（required 缺失/未声明键 → tool.invalid_arguments
+// 带 violations 明细回给模型纠正），框架 #[tool] 宏生成工具的同款语义。
+// ---------------------------------------------------------------------------
+
+/// read_file 参数（start/end_line 缺省 = 全文）。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct ReadFileArgs {
+    /// Workspace-relative path of the file to read.
+    pub path: String,
+    /// 1-based first line to read (default: from the first line).
+    #[serde(default)]
+    pub start_line: Option<u64>,
+    /// 1-based last line to read, inclusive (default: to the last line).
+    #[serde(default)]
+    pub end_line: Option<u64>,
+}
+
+/// write_file 参数（path/content 均必填——空 path 是写根目录炸弹的引信）。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct WriteFileArgs {
+    /// Workspace-relative path of the file to write (created or overwritten).
+    pub path: String,
+    /// Full text content to write to the file.
+    pub content: String,
+}
+
+/// edit_file 参数（old 必须恰命中一次）。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct EditFileArgs {
+    /// Workspace-relative path of the file to edit.
+    pub path: String,
+    /// Exact target string to replace (must match exactly once).
+    pub old: String,
+    /// Replacement string.
+    pub new: String,
+}
+
+/// glob_files 参数（limit 缺省 200）。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct GlobFilesArgs {
+    /// Glob pattern relative to the workspace (e.g. "src/**/*.rs").
+    pub pattern: String,
+    /// Maximum number of matches to return (default: 200).
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+/// grep_files 参数（glob 缺省 "**/*"、limit 缺省 100）。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct GrepFilesArgs {
+    /// Regular expression to search for.
+    pub pattern: String,
+    /// Glob pattern limiting which files are searched (default: "**/*").
+    #[serde(default)]
+    pub glob: Option<String>,
+    /// Maximum number of matches to return (default: 100).
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
 pub fn code_tools(
     root: PathBuf,
     locks: Arc<FileLocks>,
@@ -154,7 +221,8 @@ pub fn code_tools(
             )
             .with_read_only(true)
             .with_concurrency_safe(true)
-            .with_effect(ToolEffect::ReadOnly),
+            .with_effect(ToolEffect::ReadOnly)
+            .with_parameters_schema::<ReadFileArgs>(),
         ));
     }
 
@@ -176,6 +244,14 @@ pub fn code_tools(
                             .get("path")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
+                        // 空 path 防御（双保险，schema required 之外的闭包内兜底）：
+                        // resolve("") 会返回工作区根本身，fs::write(目录) 落系统级
+                        // os error（Windows error 5）——与真机 tool.internal 现场同源
+                        if rel.is_empty() {
+                            return Err(crate::err::input_err(
+                                "'path' is required: supply a workspace-relative file path",
+                            ));
+                        }
                         let content = args
                             .get("content")
                             .and_then(|v| v.as_str())
@@ -184,17 +260,22 @@ pub fn code_tools(
                         let _guard = locks.lock(&path).await;
                         let before = std::fs::read_to_string(&path).unwrap_or_default();
                         if let Some(parent) = path.parent() {
-                            std::fs::create_dir_all(parent)
-                                .map_err(|e| crate::err::internal_err(e.to_string()))?;
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                tracing::warn!(parent = %parent.display(), io = %e, "write_file mkdir 失败");
+                                crate::err::internal_err(e.to_string())
+                            })?;
                         }
-                        std::fs::write(&path, content)
-                            .map_err(|e| crate::err::internal_err(e.to_string()))?;
+                        std::fs::write(&path, content).map_err(|e| {
+                            tracing::warn!(path = %path.display(), io = %e, "write_file 写入失败");
+                            crate::err::internal_err(e.to_string())
+                        })?;
                         let diff = unified_diff(&before, content);
                         Ok(json!({ "diff": gov.govern(&diff), "bytes": content.len() }))
                     }
                 },
             )
-            .with_effect(ToolEffect::NonIdempotent),
+            .with_effect(ToolEffect::NonIdempotent)
+            .with_parameters_schema::<WriteFileArgs>(),
         ));
     }
 
@@ -236,7 +317,8 @@ pub fn code_tools(
                     }
                 },
             )
-            .with_effect(ToolEffect::NonIdempotent),
+            .with_effect(ToolEffect::NonIdempotent)
+            .with_parameters_schema::<EditFileArgs>(),
         ));
     }
 
@@ -281,7 +363,8 @@ pub fn code_tools(
             )
             .with_read_only(true)
             .with_concurrency_safe(true)
-            .with_effect(ToolEffect::ReadOnly),
+            .with_effect(ToolEffect::ReadOnly)
+            .with_parameters_schema::<GlobFilesArgs>(),
         ));
     }
 
@@ -326,7 +409,8 @@ pub fn code_tools(
             })
             .with_read_only(true)
             .with_concurrency_safe(true)
-            .with_effect(ToolEffect::ReadOnly),
+            .with_effect(ToolEffect::ReadOnly)
+            .with_parameters_schema::<GrepFilesArgs>(),
         ));
     }
 

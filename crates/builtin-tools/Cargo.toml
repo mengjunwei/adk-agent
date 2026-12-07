@@ -15,6 +15,12 @@ test-support = []
 screenshot = ["dep:base64"]
 
 [dependencies]
+tracing.workspace = true # write_file 诊断日志（真机 os error 排查）
+# 工具参数 schema 用 1.x（workspace 统一 0.8 的例外）：adk-tool FunctionTool::
+# with_parameters_schema 的 JsonSchema trait 边界是 adk-tool 的 schemars 1.x，
+# 且 1.x derive 展开硬编码 `schemars::` 路径，不能 rename（真机空参数调用根治，
+# 见 code.rs 参数 schema 段注）
+schemars = "1"
 adk-core.workspace = true
 adk-tool.workspace = true
 tools.workspace = true
@@ -26,6 +32,7 @@ regex.workspace = true
 dashmap.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+serde.workspace = true # 工具参数类型 Serialize derive（schema 下发面）
 serde_json.workspace = true
 chrono.workspace = true                # ApprovalRequest.created_at（审批等待表登记时间戳）
 async-trait.workspace = true

@@ -29,6 +29,20 @@ pub trait ShellExecutor: Send + Sync {
     ) -> AppResult<ShellOutput>;
 }
 
+/// shell 工具参数（command 必填——schema 缺席时模型发空调用，空命令直达
+/// 三层裁决 Ask 挂起，与 write_file 空 path 炸弹同源，见 code.rs 参数 schema 段注）。
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct ShellArgs {
+    /// Shell command to execute inside the sandbox.
+    pub command: String,
+    /// Working directory for the command (default: the workspace root).
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Per-call timeout in seconds (default: 60).
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
 pub fn shell_tool(
     executor: Arc<dyn ShellExecutor>,
     governor: Arc<OutputGovernor>,
@@ -74,6 +88,7 @@ pub fn shell_tool(
                 }
             },
         )
-        .with_effect(ToolEffect::NonIdempotent),
+        .with_effect(ToolEffect::NonIdempotent)
+        .with_parameters_schema::<ShellArgs>(),
     )
 }

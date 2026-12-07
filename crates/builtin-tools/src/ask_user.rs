@@ -48,6 +48,23 @@ impl Tool for AskUserTool {
         "Ask the user a question and wait for their confirmation (triggers the approval flow)."
     }
 
+    /// 参数声明（schema 缺席时模型发空调用——question 落空串挂起无意义审批卡，
+    /// 与 code.rs 参数 schema 段注同源同修；自定义 Tool 手写 schema，等价
+    /// FunctionTool::with_parameters_schema 的声明面，不挂 ArgumentCheck——
+    /// 挂起语义下空 question 仍以占位形态放行）。
+    fn parameters_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "The question to ask the user.",
+                },
+            },
+            "required": ["question"],
+        }))
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
         let question = args
             .get("question")

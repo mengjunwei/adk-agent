@@ -1869,7 +1869,13 @@ fn resolve_allowed_origins() -> Vec<String> {
 /// 工作目录，而工具执行层当前无会话上下文，需要 AgentDeps → 工具层的会话贯通改造
 /// （第 6 份/集群计划的前置债务）；本轮只登记，不改结构。
 fn tool_workspace_root() -> std::path::PathBuf {
-    std::env::temp_dir().join("adk-agent-workspace")
+    // 数据目录而非 %TEMP%（真机流程测试根因修复）：沙箱 exec_confined 的授权
+    // 路径会以受限令牌 ACL 重写 %TEMP% 授权树（实测 RESTRICTED/CodexSandboxUsers
+    // 授权集替换原 DACL，工具进程 os error 5 拒绝访问）——文件工作区必须位于
+    // 沙箱授权树之外。数据目录与 schedules/skills 同口径（ADK_DATA_DIR / ./data），
+    // 兼得服务生命周期对齐与 TEMP 清扫免疫
+    let data = std::env::var("ADK_DATA_DIR").unwrap_or_else(|_| "./data".into());
+    std::path::Path::new(&data).join("workspace")
 }
 
 /// 内置工具装配：builtin build_registry（code 五件套/shell/ask_user/env_probe），
