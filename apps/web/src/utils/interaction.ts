@@ -30,8 +30,10 @@ export const CONFIRMED_PLACEHOLDER = 'The user has confirmed';
 /** 拒绝决定证据标记（模型可见拒绝文案英文化后的稳定子串——server-core shell
  * "denied by operator" / builtin-tools ask_user "declined to answer"；错误码
  * 前缀形态 tool.shell.denied / tool.ask_user.denied 一并覆盖；另含前端拒绝
- * 按钮固定文案——它走后端 approve 通道原样回执落库，无 deny 语义标记，仅凭
- * 文案本身识别，刷新回放与实时落定才不漂移为「已回答+固定文案回显」）。 */
+ * 固定文案——它走后端 approve 通道原样回执落库，无 deny 语义标记。消费口径
+ * 分键：标记在 error 键（后端 deny 通道受控文案）按子串命中；固定文案在
+ * answer 键（用户自由文本同键）仅全文相等命中——decisionOfResponse 内，
+ * 截断 JSON 兜底（deniedByText）仍走子串（机器序列化串非自由文本）。 */
 const DENY_MARKERS = [
   'denied by operator',
   'declined to answer',
@@ -97,8 +99,8 @@ export function extractPrompt(
 /**
  * 终局响应 → 决定派生（回放与实时同源的判定核心）：
  * - confirmation_pending → 挂起（未终局）；
- * - 拒绝标记命中 → denied（原因留在 resultSummary 红显；含前端拒绝固定文案——
- *   其走 approve 通道 ok 回执，仅凭文案识别，两源灰显一致）；
+ * - 拒绝标记命中 → denied（error 键子串 / answer 键固定文案全文相等——分键口径
+ *   见 DENY_MARKERS 注；原因留在 resultSummary 红显，两源灰显一致）；
  * - ask_user 回答键 → answered（占位机器文本视同无文本——展示"已回答"）；
  * - 其余 → exec 允许（执行输出/失败详情可见）或 ask 已回答（无文本）。
  */
@@ -122,9 +124,15 @@ export function decisionOfResponse(
   const rawAnswer = typeof o?.['answer'] === 'string' ? o['answer'].trim() : '';
   const answer = rawAnswer && rawAnswer !== CONFIRMED_PLACEHOLDER ? rawAnswer : '';
   const errText = typeof o?.['error'] === 'string' ? o['error'] : '';
-  // 拒绝标记同时查 error 键（后端 deny 通道）与 answer 键（前端拒绝固定文案走
-  // approve 通道原样回执落库——文案本身即唯一证据），刷新回放与实时落定同源
-  const denied = DENY_MARKERS.some((m) => errText.includes(m) || rawAnswer.includes(m));
+  // 拒绝判定分键口径：
+  // - error 键（后端 deny 通道）：后端受控文案，子串命中（错误码前缀/英文标记
+  //   内嵌于更长错误文本——子串口径保留）；
+  // - answer 键（前端拒绝固定文案走 approve 通道原样回执落库）：仅全文相等命中
+  //   ——子串口径会误判含该文案子串的用户自由文本（评审 M-1：引用该文案提问的
+  //   回答被误判 declined）；answer 键无后端 deny 标记（deny 文案走 error 键），
+  //   精确匹配不漏真实拒绝，刷新回放与实时落定同源
+  const denied =
+    DENY_MARKERS.some((m) => errText.includes(m)) || rawAnswer === ASK_DECLINED_ANSWER;
   const decision: InteractionDecision = denied
     ? 'denied'
     : interactionTypeOf(tool) === 'ask'

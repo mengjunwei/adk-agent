@@ -103,6 +103,22 @@ describe('decisionOfResponse（回放与实时同源判定核心）', () => {
     expect(d.answer).toBe('');
   });
 
+  it('answer 键精确匹配边界：含固定文案子串的自由文本不误判 denied（评审 M-1）', () => {
+    // 用户引用该文案提问（自由文本含子串）——answer 键仅全文相等命中
+    const quoted = decisionOfResponse('ask_user', {
+      status: 'ok',
+      answer: `「${ASK_DECLINED_ANSWER}」这句话是什么意思？`,
+    });
+    expect(quoted.decision).toBe('answered');
+    expect(quoted.answer).not.toBe('');
+    // 后端 deny 英文标记在 answer 键同为自由文本——deny 文案走 error 键，不误判
+    const echoed = decisionOfResponse('ask_user', {
+      status: 'ok',
+      answer: '请解释 denied by operator 的语义',
+    });
+    expect(echoed.decision).toBe('answered');
+  });
+
   it('其余终局 → exec allowed / ask answered 无文本；失败响应携带 resultIsError 与摘要', () => {
     const ok = decisionOfResponse('shell', { output: 'a.txt' });
     expect(ok.decision).toBe('allowed');
