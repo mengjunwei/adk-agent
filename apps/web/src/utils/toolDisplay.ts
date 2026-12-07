@@ -328,7 +328,7 @@ export function parseUnifiedDiff(text: string): DiffRow[] | null {
   // meta 头（--- a/x / +++ b/x）只出现在首个 @@ hunk 头之前；hunk 体内以 --- / +++
   // 开头的行是被增删的内容行（文件内容本身含 ---/+++ 很常见，如删除 SQL 注释
   // `-- note` 生成 diff 行 `--- note`），必须按首字符归 del/add，不能按前缀误判
-  // meta 丢红绿语义。算法 port 自 cortex toolResult.getDiffResult 的 metaZone
+  // meta 丢红绿语义。算法 port 自成熟 diff 渲染实现的 metaZone
   // 分类（首个 @@ 行索引为 meta/内容分界）。无任何 @@ 的退化输入维持全 meta
   // 口径，由 hasChange 兜底返回 null。
   const firstHunkLine = allLines.findIndex((l) => l.startsWith('@@'));
