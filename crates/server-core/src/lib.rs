@@ -1887,8 +1887,17 @@ fn build_builtin_toolset(
         util_redact::Redactor::new(),
     ));
     let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
+    // 工作区根目录实体化（真机流程测试根因修复）：builtin-tools 的 resolve()
+    // 首行 root.canonicalize()——根目录不存在时每个文件工具调用直接报
+    // "系统找不到指定的文件 (os error 2)"（write_file 的 create_dir_all(parent)
+    // 在 resolve 之后永远走不到）。装配期建目录；失败仅 warn（文件工具逐调用
+    // 自带清晰报错，不因临时目录问题拒启服务）
+    let workspace_root = tool_workspace_root();
+    if let Err(e) = std::fs::create_dir_all(&workspace_root) {
+        tracing::warn!(root = %workspace_root.display(), error = %e, "工具工作区目录创建失败（文件类工具将逐调用报错）");
+    }
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
-        root: tool_workspace_root(),
+        root: workspace_root,
         governor,
         // 动态窗口接线（best-practices §3.6）：闭包读共享槽（assemble 每次解析刷新）
         context_window_of: window_slot.map(|slot| {

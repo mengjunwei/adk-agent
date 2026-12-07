@@ -26,6 +26,8 @@ export function formatPreview(tool: string, preview: string): string {
   if (typeof o['command'] === 'string') return `命令：${o['command']}`;
   if (typeof o['path'] === 'string') return `路径：${o['path']}`;
   if (typeof o['file_path'] === 'string') return `文件：${o['file_path']}`;
+  // 空对象（模型侧参数缺失发出的空命令——真机常见）：给人话不给 {}
+  if (Object.keys(o).length === 0) return '（命令为空——模型侧参数缺失，可直接拒绝）';
   return JSON.stringify(o, null, 2);
 }
 
