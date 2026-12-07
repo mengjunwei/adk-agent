@@ -95,6 +95,10 @@ describe('toolTitle 语义标题', () => {
     expect(truncateMid('abcdef', 5)).toBe('ab…ef');
     expect(truncateMid('abc', 5)).toBe('abc');
   });
+  it('长命令标题不中段截断（全文交 CSS 单行省略——中段省略号会切烂 URL/路径）', () => {
+    const long = 'Get-Date -Format s; node -e "fetch(https://api.example.com/newest?q=AI&limit=10)"';
+    expect(toolTitle('shell', JSON.stringify({ command: long }))).toBe(`执行命令 · ${long}`);
+  });
 });
 
 describe('runningLabel 运行中动词', () => {

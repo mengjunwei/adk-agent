@@ -109,23 +109,23 @@ export function toolTitle(tool: string, args?: string | null): string {
   switch (classifyTool(t)) {
     case 'run': {
       const cmd = argText(a, ['command', 'cmd']);
-      return cmd ? `执行命令 · ${truncateMid(cmd, 64)}` : '执行命令';
+      return cmd ? `执行命令 · ${cmd}` : '执行命令';
     }
     case 'change': {
       const p = argText(a, ['path', 'file_path', 'file']);
       const label = t === 'write_file' || t === '写入文件' ? '写入文件' : '编辑文件';
-      return p ? `${label} · ${truncateMid(p, 64)}` : label;
+      return p ? `${label} · ${p}` : label;
     }
     case 'explore': {
       const p = argText(a, ['path', 'file_path', 'pattern', 'glob', 'query']);
       if (t === 'read_file' || t === '读取文件') {
-        return p ? `读取文件 · ${truncateMid(p, 64)}` : '读取文件';
+        return p ? `读取文件 · ${p}` : '读取文件';
       }
       if (t === 'glob_files' || t === '查找文件') {
-        return p ? `查找文件 · ${truncateMid(p, 64)}` : '查找文件';
+        return p ? `查找文件 · ${p}` : '查找文件';
       }
       if (t === 'grep_files' || t === '搜索内容') {
-        return p ? `搜索内容 · ${truncateMid(p, 64)}` : '搜索内容';
+        return p ? `搜索内容 · ${p}` : '搜索内容';
       }
       break;
     }
