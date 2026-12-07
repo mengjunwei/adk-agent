@@ -11,6 +11,7 @@ import {
   isGroupableTool,
   isNoiseTool,
   needsCommandClamp,
+  parseUnifiedDiff,
   remainingArgsJson,
   runningLabel,
   shellCommand,
@@ -239,5 +240,58 @@ describe('needsCommandClamp 命令钳制判定', () => {
     expect(needsCommandClamp('x'.repeat(161))).toBe(true);
     expect(needsCommandClamp('x'.repeat(160))).toBe(false);
     expect(needsCommandClamp('')).toBe(false);
+  });
+});
+
+describe('parseUnifiedDiff metaZone 分类', () => {
+  it('hunk 体内 --- / +++ 开头行按增删内容归红绿，不再误判 meta', () => {
+    // 文件内容本身含 ---/+++ 很常见（如删除 SQL 注释 `-- note` 生成 diff 行 `--- note`）
+    const rows = parseUnifiedDiff(
+      [
+        '--- a/config.sql',
+        '+++ b/config.sql',
+        '@@ -1,3 +1,3 @@',
+        ' ctx line',
+        '--- 删除的内容行',
+        '+++ 新增的内容行',
+        ' unchanged',
+      ].join('\n'),
+    );
+    expect(rows).toEqual([
+      { type: 'meta', text: '--- a/config.sql' },
+      { type: 'meta', text: '+++ b/config.sql' },
+      { type: 'hunk', text: '@@ -1,3 +1,3 @@' },
+      { type: 'ctx', text: 'ctx line' },
+      { type: 'del', text: '-- 删除的内容行' },
+      { type: 'add', text: '++ 新增的内容行' },
+      { type: 'ctx', text: 'unchanged' },
+    ]);
+  });
+  it('真 meta 头（--- a/file / +++ b/file）在首个 @@ 之前仍判 meta；第二个 hunk 体内同样生效', () => {
+    const rows = parseUnifiedDiff(
+      [
+        '--- a/file.txt',
+        '+++ b/file.txt',
+        '@@ -1 +1 @@',
+        '-old',
+        '+new',
+        '@@ -5 +5 @@',
+        '--- hunk2 体内内容',
+        '+++ hunk2 体内内容',
+      ].join('\n'),
+    );
+    expect(rows).toEqual([
+      { type: 'meta', text: '--- a/file.txt' },
+      { type: 'meta', text: '+++ b/file.txt' },
+      { type: 'hunk', text: '@@ -1 +1 @@' },
+      { type: 'del', text: 'old' },
+      { type: 'add', text: 'new' },
+      { type: 'hunk', text: '@@ -5 +5 @@' },
+      { type: 'del', text: '-- hunk2 体内内容' },
+      { type: 'add', text: '++ hunk2 体内内容' },
+    ]);
+  });
+  it('无 @@ 的退化输入维持全 meta 口径，无增删行返回 null', () => {
+    expect(parseUnifiedDiff('--- a/f\n+++ b/f')).toBeNull();
   });
 });

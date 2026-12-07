@@ -318,26 +318,33 @@ export interface DiffRow {
 }
 
 /**
- * unified diff 文本 → 红绿行数组（解析规则：
- * `---`/`+++` 头 → meta、`@@` → hunk、`+` → add、`-` → del、其余 → ctx）。
+ * unified diff 文本 → 红绿行数组（解析规则：首个 `@@` hunk 头**之前**的
+ * `---`/`+++` 行 → meta、`@@` → hunk、`+` → add、`-` → del、其余 → ctx）。
  * 非 unified diff 形态（无 +/- 行）返回 null。
  */
 export function parseUnifiedDiff(text: string): DiffRow[] | null {
   if (!text.trim()) return null;
-  const rows: DiffRow[] = [];
-  for (const line of text.split('\n')) {
-    if (line.startsWith('--- ') || line.startsWith('+++ ')) {
-      rows.push({ type: 'meta', text: line });
+  const allLines = text.split('\n');
+  // meta 头（--- a/x / +++ b/x）只出现在首个 @@ hunk 头之前；hunk 体内以 --- / +++
+  // 开头的行是被增删的内容行（文件内容本身含 ---/+++ 很常见，如删除 SQL 注释
+  // `-- note` 生成 diff 行 `--- note`），必须按首字符归 del/add，不能按前缀误判
+  // meta 丢红绿语义。算法 port 自 cortex toolResult.getDiffResult 的 metaZone
+  // 分类（首个 @@ 行索引为 meta/内容分界）。无任何 @@ 的退化输入维持全 meta
+  // 口径，由 hasChange 兜底返回 null。
+  const firstHunkLine = allLines.findIndex((l) => l.startsWith('@@'));
+  const metaZone = firstHunkLine === -1 ? allLines.length : firstHunkLine;
+  const rows: DiffRow[] = allLines.map((line, i) => {
+    if (i < metaZone && (line.startsWith('--- ') || line.startsWith('+++ '))) {
+      return { type: 'meta' as const, text: line };
     } else if (line.startsWith('@@')) {
-      rows.push({ type: 'hunk', text: line });
+      return { type: 'hunk' as const, text: line };
     } else if (line.startsWith('+')) {
-      rows.push({ type: 'add', text: line.slice(1) });
+      return { type: 'add' as const, text: line.slice(1) };
     } else if (line.startsWith('-')) {
-      rows.push({ type: 'del', text: line.slice(1) });
-    } else {
-      rows.push({ type: 'ctx', text: line.replace(/^ /, '') });
+      return { type: 'del' as const, text: line.slice(1) };
     }
-  }
+    return { type: 'ctx' as const, text: line.replace(/^ /, '') };
+  });
   const hasChange = rows.some((r) => r.type === 'add' || r.type === 'del');
   return hasChange ? rows : null;
 }
