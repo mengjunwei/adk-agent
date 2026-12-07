@@ -113,24 +113,75 @@ fn normalize_dsn(backend: DatabaseBackend, dsn: &str) -> AppResult<String> {
     }
 }
 
-/// 按角色建池。SQLite 写池=1；其余后端写池 8 / 读池 8（可按部署调参，写此为 V1 基线）。
+/// 按角色建池。SQLite WAL 标准多连接形态（写 4 / 读 8）；其余后端写 8 / 读 8。
+///
+/// SQLite 池参数依据（池饥饿事故复盘，2026-12-07）：
+/// - 原写池 max=1（"WAL 单写者"过度保守）是单点放大器——唯一连接被任何慢事件
+///   （磁盘忙/checkpoint/借出挂起）占住时，全库写冻结，acquire 排队 5~27s 直至
+///   30s 超时以 session.backend_error 击落 run（server.log 00:45/00:51/02:09 三例）。
+///   WAL 本身允许多写连接，写写竞争由 busy_timeout 串行化兜底；ordinal 续号的
+///   同会话并发由租约挡（transcript.append 并发约定），跨会话写互不冲突。
+/// - 读池 4→8：回放/列表/SSE 消费的并发余量。
+/// - acquire_timeout 显式 10s（sqlx 默认 30s）：排队即故障信号，快速失败交上层
+///   报错重试，不把用户 run 拖满 30s。
 async fn connect_pool(
     backend: DatabaseBackend,
     dsn: &str,
     role: PoolRole,
 ) -> AppResult<DatabaseConnection> {
     let max = match (backend, role) {
-        (DatabaseBackend::Sqlite, PoolRole::Write) => 1, // WAL 单写者：写池=1（设计风险表）
-        (DatabaseBackend::Sqlite, PoolRole::Read) => 4,
+        (DatabaseBackend::Sqlite, PoolRole::Write) => 4,
+        (DatabaseBackend::Sqlite, PoolRole::Read) => 8,
         _ => 8,
     };
     let mut opts = ConnectOptions::new(dsn.to_string());
     opts.max_connections(max)
         .min_connections(1)
-        .sqlx_logging(false);
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        // 语句可观测（排障保留）：普通语句日志静音（INFO 刷屏），>500ms 慢语句以
+        // WARN 落日志（sqlx stmt_slow）——与池慢获取告警（acquired_after_secs）
+        // 互补定位长持连接的持有者
+        .sqlx_logging(true)
+        .sqlx_logging_level(log::LevelFilter::Off)
+        .sqlx_slow_statements_logging_settings(
+            log::LevelFilter::Warn,
+            std::time::Duration::from_millis(500),
+        );
     SeaDatabase::connect(opts)
         .await
         .map_err(|e| AppError::Database(format!("数据库连接失败（{backend:?}）：{e}")))
+}
+
+impl Database {
+    /// 池健康哨兵（排障仪器，装配层启动）：每 60s 双池各执行一条轻查询并计时——
+    /// 超 2s 打 WARN 带池名。池慢获取告警（sqlx）不带池标识，本哨兵在下次故障
+    /// 发生时直接指认哪个池在饿，持有者线索与 [`PoolProbe`] 互相印证。
+    pub fn spawn_pool_sentinels(&self) {
+        for (role, conn) in [("write", &self.write), ("read", &self.read)] {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await; // 首个 tick 立即到，跳过
+                loop {
+                    tick.tick().await;
+                    let started = std::time::Instant::now();
+                    let stmt = Statement::from_string(conn.get_database_backend(), "SELECT 1");
+                    let probe = conn.query_one_raw(stmt).await;
+                    let ms = started.elapsed().as_millis() as u64;
+                    match probe {
+                        Ok(_) if ms > 2000 => {
+                            tracing::warn!(pool = role, elapsed_ms = ms, "db 池哨兵探针慢（连接获取/执行超 2s）");
+                        }
+                        Err(e) => {
+                            tracing::warn!(pool = role, error = %e, "db 池哨兵探针失败");
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    }
 }
 
 /// 显式落实 SQLite 关键 PRAGMA（sqlx 默认已较保守，此处双保险并文档化）：
@@ -149,4 +200,30 @@ async fn apply_sqlite_pragmas(write: &DatabaseConnection) -> AppResult<()> {
             .map_err(|e| AppError::Database(format!("PRAGMA 执行失败（{sql}）：{e}")))?;
     }
     Ok(())
+}
+
+/// 连接池消费点计时探针（排障仪器）：构造即计时、Drop 落 info 日志——
+/// 函数内任意提前返回（`?`）均会触发 Drop，天然覆盖全部出口。
+/// 池慢获取（acquired_after_secs）发生时，时间窗内活跃的探针即持有者。
+pub struct PoolProbe {
+    op: &'static str,
+    started: std::time::Instant,
+}
+
+impl PoolProbe {
+    pub fn new(op: &'static str) -> Self {
+        Self {
+            op,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for PoolProbe {
+    fn drop(&mut self) {
+        let ms = self.started.elapsed().as_millis() as u64;
+        if ms >= 200 {
+            tracing::info!(op = self.op, elapsed_ms = ms, "db 消费点慢窗口");
+        }
+    }
 }

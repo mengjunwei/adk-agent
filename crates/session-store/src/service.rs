@@ -60,6 +60,10 @@ pub struct DbSessionService {
 
 /// AppError → AdkError 服务面粗映射（Session 组件；NotFound 优先于 Forbidden，
 /// 与镜像"backend failure 不得报成 not-found"的约束一致：仅 AppError::NotFound 归 NotFound）。
+///
+/// 细节可观测（池饥饿事故复盘）：message 保持 `e.to_string()`（Database 类 Display
+/// 脱敏为"数据库错误"，用户面不变），完整错误经 `with_source` 挂 source 链——
+/// Debug 形态（日志/内部排障）可读出 PoolTimedOut/SQLITE_BUSY 等真实细节。
 fn app_err(e: AppError) -> AdkError {
     let (category, code) = match &e {
         AppError::NotFound => (ErrorCategory::NotFound, "session.not_found"),
@@ -70,7 +74,7 @@ fn app_err(e: AppError) -> AdkError {
         AppError::Forbidden => (ErrorCategory::Forbidden, "session.forbidden"),
         _ => (ErrorCategory::Internal, "session.backend_error"),
     };
-    AdkError::new(ErrorComponent::Session, category, code, e.to_string())
+    AdkError::new(ErrorComponent::Session, category, code, e.to_string()).with_source(e)
 }
 
 impl DbSessionService {
@@ -127,6 +131,7 @@ impl DbSessionService {
 
     /// sessions 行 + transcript 事件 → Box<dyn Session>（state 重放）。
     async fn load(&self, tenant: Uuid, owner: Uuid, sid: Uuid) -> AppResult<Box<dyn Session>> {
+        let _probe = db_core::PoolProbe::new("session-store.load");
         let row = db_entities::sessions::Entity::find_by_id(sid)
             .one(self.db.read_conn())
             .await
@@ -373,6 +378,7 @@ impl SessionService for DbSessionService {
     }
 
     async fn append_event(&self, session_id: &str, event: Event) -> adk_core::Result<()> {
+        let _probe = db_core::PoolProbe::new("session-store.append_event");
         let sid = parse_session_key(session_id).map_err(app_err)?;
         let row = codec::event_to_row(&event, &self.annotation_for(&sid));
         self.transcript

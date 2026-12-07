@@ -595,7 +595,7 @@ impl AgentService {
         {
             tracing::warn!(
                 session_id = %session_id,
-                error = %e,
+                error = ?e,
                 "transcript 落库失败（不阻断 SSE 下发）"
             );
         }
@@ -616,7 +616,7 @@ impl AgentService {
         if let Err(e) = self.deps().transcript_append(session_id, row).await {
             tracing::warn!(
                 session_id = %session_id,
-                error = %e,
+                error = ?e,
                 "生命周期行落库失败（不阻断 SSE 下发）"
             );
         }

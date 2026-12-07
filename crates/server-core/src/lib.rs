@@ -79,6 +79,9 @@ async fn serve_solo(
         .ok_or_else(|| util::AppError::Invalid("配置缺 [database] 段".into()))?;
     let db = Arc::new(db_core::Database::connect(&db_section).await?);
     db_migration::migrate(db.as_ref()).await?;
+    // 池健康哨兵（db-core §连接工厂）：每 60s 双池探针计时——池慢获取告警无池
+    // 标识，哨兵在饥饿发生时直接指认 write/read 哪个池在饿（持有者定位仪器）
+    db.spawn_pool_sentinels();
     // ④ kv（solo=memory；cluster=redis——fail-open 降级语义在 kv 层，§5.6）
     let (cache, pubsub): (
         Arc<dyn kv_core::Cache<String, String>>,

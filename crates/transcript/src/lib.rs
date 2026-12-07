@@ -111,6 +111,7 @@ impl TranscriptStore {
         session_id: Uuid,
         events: &mut Vec<NewSessionEvent>,
     ) -> AppResult<()> {
+        let _probe = db_core::PoolProbe::new("transcript.append");
         if events.is_empty() {
             return Ok(());
         }
@@ -135,8 +136,22 @@ impl TranscriptStore {
             }
         }
 
-        // ② DB 事务：MAX(ordinal) 续号 + 逐行插入（时间应用层生成，规范 6）
-        let txn = self.db.conn().begin().await.map_err(db_err)?;
+        // ② DB 事务：MAX(ordinal) 续号 + 逐行插入（时间应用层生成，规范 6）。
+        // BEGIN IMMEDIATE（池饥饿事故复盘，2026-12-07）：deferred 事务在 MAX 读与
+        // INSERT 之间存在"读改写升级"窗口——并发写事务提交令 WAL 尾前移后，升级
+        // 报 SQLITE_BUSY_SNAPSHOT（code 5 database is locked，busy_timeout 不适用）
+        // → AppError::Database → run 以 session.backend_error 击落（真机 03:42/03:45
+        // 两例实证）。IMMEDIATE 在 BEGIN 即取写锁：并发事务在开始处按 busy_timeout
+        // 串行等待，MAX 续号读到的是持锁后的最新值，快照永不过时。
+        let txn = self
+            .db
+            .conn()
+            .begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await
+            .map_err(db_err)?;
         // select_only：仅保留 MAX 表达式列（否则 into_tuple 按列 0 解码会撞上 BLOB 的 session_id）
         let max_ordinal: Option<Option<i64>> = db_entities::session_events::Entity::find()
             .select_only()
@@ -185,6 +200,7 @@ impl TranscriptStore {
         after_ordinal: i64,
         limit: u64,
     ) -> AppResult<Vec<SessionEvent>> {
+        let _probe = db_core::PoolProbe::new("transcript.read");
         let rows = db_entities::session_events::Entity::find()
             .filter(db_entities::session_events::Column::SessionId.eq(session_id))
             .filter(db_entities::session_events::Column::Ordinal.gt(after_ordinal))

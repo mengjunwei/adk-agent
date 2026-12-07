@@ -911,9 +911,10 @@ impl GoalWorker {
         }
 
         // 流错误：finish(Failed{retryable:true, backoff})（store 侧 attempts 未尽时重排队）。
+        // Debug 形态携带内层细节（AdkError Display 只见 code——日志面可读 source 链）
         if let Some(error) = stream_error {
             let end = RunEnd::Failed(error.clone());
-            tracing::warn!(run_id = %run_id, error = %error, "run 流错误，finish(Failed{{retryable}})");
+            tracing::warn!(run_id = %run_id, error = ?error, "run 流错误，finish(Failed{{retryable}})");
             self.store
                 .finish(
                     &run_id,

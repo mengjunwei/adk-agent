@@ -64,6 +64,7 @@ jsonwebtoken = "9"
 base64 = "0.22"
 figment = { version = "0.10", features = ["toml", "env"] }
 tracing = "0.1"
+log = "0.4"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "signal"] }
 hex = "0.4"

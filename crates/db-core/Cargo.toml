@@ -22,6 +22,9 @@ config.workspace = true
 sea-orm.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+log.workspace = true
+# 池健康哨兵任务（spawn_pool_sentinels：定时探针）——rt+time 足够，多线程由宿主提供
+tokio = { workspace = true }
 
 [dev-dependencies]
 # 自引用开启 test-support：集成测试夹具（test_sqlite）仅测试期编译
@@ -32,3 +35,4 @@ tokio.workspace = true
 util.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+futures.workspace = true

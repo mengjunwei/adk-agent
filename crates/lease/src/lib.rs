@@ -53,6 +53,7 @@ impl LeaseStore {
         owner: &str,
         ttl: Duration,
     ) -> AppResult<Option<LeaseGuard>> {
+        let _probe = db_core::PoolProbe::new("lease.acquire");
         for _round in 0..2 {
             let existing = db_entities::leases::Entity::find_by_id(key)
                 .one(self.db.conn())

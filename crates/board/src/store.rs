@@ -610,8 +610,14 @@ impl BoardStore {
                 }
             }
             _ => {
-                // SQLite/MySQL：事务内两步（先标后读）——单写池/BEGIN 排队保证原子
-                let txn = match self.conn().begin().await {
+                // SQLite/MySQL：事务内两步（先读后标）。SQLite 用 BEGIN IMMEDIATE
+                // （池饥饿事故复盘）：deferred 下读后升级写锁遇并发提交报
+                // SQLITE_BUSY_SNAPSHOT（busy_timeout 不适用）；IMMEDIATE 在 BEGIN
+                // 即取写锁，并发 drain/写按 busy_timeout 串行等待
+                let txn = match self.conn().begin_with_options(sea_orm::TransactionOptions {
+                    sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
+                    ..Default::default()
+                }).await {
                     Ok(t) => t,
                     Err(e) => {
                         tracing::warn!(error = %e, "drain_pending 开事务失败（返回空集）");
