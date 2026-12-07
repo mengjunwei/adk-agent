@@ -67,9 +67,15 @@ pub fn plan(
     let pushed = deltas.push(event);
     let effective: &Event = &pushed;
     let is_model_output = event.author != "user";
+    // 停靠占位事件文本抑制（真机 UI 测试实证）：tool_confirmation 事件的 text 是
+    // 框架生成的停靠占位句（"Tool confirmation required..."——goal worker 同款
+    // 前缀过滤的结构化形态），经 TextDelta/MESSAGE 行下发会以助手消息气泡呈现
+    // （审批卡下方出现占位句）。审批卡面已由 SSE approval_requested 帧承担——
+    // 该事件文本整体抑制（delta 不发、正文行不落）
+    let is_hold_placeholder = event.actions.tool_confirmation.is_some();
     let mut text_chunks: Vec<String> = Vec::new();
     let mut think_chunks: Vec<String> = Vec::new();
-    if is_partial && is_model_output {
+    if is_partial && is_model_output && !is_hold_placeholder {
         // partial 事件 push 返回 Borrowed 自身，parts 即增量
         collect_text(effective, &mut text_chunks, &mut think_chunks);
         for t in text_chunks {
@@ -84,7 +90,7 @@ pub fn plan(
                 row: None,
             });
         }
-    } else if is_model_output {
+    } else if is_model_output && !is_hold_placeholder {
         // 终态：正文用原始事件全文落库（历史完整性）；SSE 用 push 换算出的 effective
         // 补发——非流式模型（无 partial 前置）effective 即全文，流式为未发后缀，后缀
         // 已发完（空）则不补发（审查 I1：客户端拼接正文 == 落库全文）

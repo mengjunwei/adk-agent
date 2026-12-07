@@ -115,20 +115,27 @@ function ChatInner(props: { sessionId: string }) {
   };
 
   // ask_user 文本回答通道（goal P2）：askAnswer 以 callId 寻址（双寻址 call_id
-  // 优先）POST /api/ask-answer。成功即收卡（approval_done）；4101 幂等回执（run
-  // 已结束/条目已清场）同口径收卡防重复提交——对齐 approve 流；其余错误原样抛回
-  // ApprovalCard 回退可编辑态提示。run 恢复由服务端经 steering/回放经 SSE 自然
-  // 推进——前端只发不插（无本地 resume run 注入）。
+  // 优先）POST /api/ask-answer。回填成功与 4101 幂等回执（run 已结束/条目已清
+  // 场）同口径收卡防重复提交——对齐 approve 流；其余错误原样抛回 ApprovalCard
+  // 回退可编辑态提示。**恢复 run 与 approve 分支对称**（流程测试修正：原实现
+  // "前端只发不插"漏发空文本 resume run——恢复轮无 SSE 订阅者即静默脱管，回答
+  // 后模型回复永不实时显示）：RESUME HELD CALLS 重派挂起调用并消费回填答案。
   const onAskAnswer = (answer: string): Promise<void> => {
     if (!state.pendingApproval) return Promise.resolve();
     return client.askAnswer(state.pendingApproval.callId, answer).then(
       () => {
         dispatch({ type: 'approval_done' });
+        // 恢复 run 与 approve 分支对称（流程测试修正）：空文本 resume run 重派
+        // 挂起调用并消费回填答案——恢复轮无订阅者即静默脱管，回答后模型回复
+        // 永不实时显示。resume SSE 错误兜底吞掉不阻断 UI（对齐 approve）
+        return run.start('').catch(() => {});
       },
       (err: unknown) => {
+        // 4101 幂等回执（run 已结束/条目已清场）同口径收卡+恢复；其余错误抛回
+        // 卡面回退可编辑态（不收卡，可重试）
         if (err instanceof ApiError && err.envelope.code === 4101) {
           dispatch({ type: 'approval_done' });
-          return;
+          return run.start('').catch(() => {});
         }
         throw err;
       },

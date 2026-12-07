@@ -97,9 +97,10 @@ describe('ChatPage ask_user 文本回答集成（goal P2）', () => {
     });
     // ask 类 pending 不走 approve 路径（approve/deny 通道仅 shell 类审批）
     expect(calls.find((c) => c.path === '/api/runs/r-9/approve')).toBeUndefined();
-    // 前端只发不插：提交回答不本地注入 resume run——run 流仅 startRun 建立的那一次
-    // SSE 连接（恢复由服务端经 SSE 自然推进，无本地二次 POST /run）
-    expect(sseFetch).toHaveBeenCalledTimes(1);
+    // 恢复 run 与 approve 分支对称（流程测试修正）：提交回答成功即发空文本
+    // resume run（RESUME HELD CALLS 重派挂起调用）——run 流 = startRun 一次 +
+    // resume 一次（恢复轮无订阅者会静默脱管：回答后模型回复永不实时显示）
+    expect(sseFetch).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(screen.queryByText(/周三几点开会/)).not.toBeInTheDocument());
   });
 
