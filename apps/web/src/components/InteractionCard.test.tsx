@@ -3,10 +3,15 @@
 // 中性态、preview 友好化（原 ApprovalCard 契约全保留 + cortex 结构化形态对齐）。
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { InteractionCard, formatPreview } from '@/components/InteractionCard';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { InteractionCard, formatPreview, resetAskInteractionMemo } from '@/components/InteractionCard';
 import { ASK_DECLINED_ANSWER } from '@/utils/askCard';
 import type { InteractionItem } from '@/utils/interaction';
+
+// ask 草稿是模块级状态（跨重挂记忆）——用例间清空防互相污染
+beforeEach(() => {
+  resetAskInteractionMemo();
+});
 
 /** 生命周期卡夹具（缺省 pending exec 形态）。 */
 function card(overrides: Partial<InteractionItem>): InteractionItem {
@@ -205,6 +210,49 @@ describe('InteractionCard pending ask 结构化表单（对齐 cortex ask_user �
     const spy = Element.prototype.scrollIntoView as ReturnType<typeof vi.fn>;
     render(<InteractionCard item={structuredCard} onAnswer={vi.fn()} />);
     expect(spy).toHaveBeenCalledWith({ block: 'center', behavior: 'smooth' });
+  });
+
+  it('滚离重挂不重播：同 callId 卸载再挂不二次 scrollIntoView（虚拟化 overscan 卸载重挂滚动劫持终结）', () => {
+    const spy = Element.prototype.scrollIntoView as ReturnType<typeof vi.fn>;
+    const { unmount } = render(<InteractionCard item={structuredCard} onAnswer={vi.fn()} />);
+    expect(spy).toHaveBeenCalledTimes(1);
+    unmount();
+    // 虚拟化重挂 = 全新组件实例（实例 ref 失忆）——滚动判定靠模块级 scrolled 标记
+    render(<InteractionCard item={structuredCard} onAnswer={vi.fn()} />);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('重挂输入保留：radio 选择与补充说明跨卸载恢复（模块级草稿按 callId 记忆）', async () => {
+    const { unmount } = render(<InteractionCard item={structuredCard} onAnswer={vi.fn()} />);
+    await userEvent.click(screen.getByRole('radio', { name: /市场调研/ }));
+    await userEvent.type(screen.getByRole('textbox', { name: '回答输入框' }), '补充：偏内核');
+    unmount();
+    render(<InteractionCard item={structuredCard} onAnswer={vi.fn()} />);
+    expect(screen.getByRole('radio', { name: /市场调研/ })).toBeChecked();
+    expect(
+      (screen.getByRole('textbox', { name: '回答输入框' }) as HTMLTextAreaElement).value,
+    ).toBe('补充：偏内核');
+  });
+
+  it('落定清理：settled 删草稿——同 callId 再挂 pending 表单为空（已完成提问不复活旧输入）', async () => {
+    const onAnswer = vi.fn(() => Promise.resolve());
+    const { rerender, unmount } = render(
+      <InteractionCard item={structuredCard} onAnswer={onAnswer} />,
+    );
+    await userEvent.click(screen.getByRole('radio', { name: /技术调研/ }));
+    await userEvent.click(screen.getByRole('button', { name: '提交回答' }));
+    rerender(
+      <InteractionCard
+        item={{ ...structuredCard, phase: 'settled', decision: 'answered', answer: '技术调研' }}
+        onAnswer={onAnswer}
+      />,
+    );
+    unmount();
+    render(<InteractionCard item={structuredCard} onAnswer={vi.fn()} />);
+    expect(screen.getByRole('radio', { name: /技术调研/ })).not.toBeChecked();
+    expect(
+      (screen.getByRole('textbox', { name: '回答输入框' }) as HTMLTextAreaElement).value,
+    ).toBe('');
   });
 
   it('提交点击即锁卡（表单摘除防重挂双表单——cortex _askLocked 同语义）', async () => {

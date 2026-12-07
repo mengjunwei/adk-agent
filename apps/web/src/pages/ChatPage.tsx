@@ -175,7 +175,7 @@ function ChatInner(props: { sessionId: string }) {
   // 消费回填答案（RESUME HELD CALLS）——恢复轮无订阅者即静默脱管，回答后模型
   // 回复永不实时显示。opts.declined=拒绝回答方向：固定文案走同一 ask-answer
   // 通道（后端 approve 语义注入模型），本地按 denied 落定灰显（卡面「已拒绝
-  // 回答」；终局 ok+同文案回执不翻转，见 chat.tsx declinedEcho）。
+  // 回答」；终局 ok+同文案回执经 decisionOfResponse 判 denied 不翻转）。
   const onInteractionAnswer = (
     callId: string,
     answer: string,

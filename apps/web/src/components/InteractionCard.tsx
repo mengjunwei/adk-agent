@@ -21,6 +21,30 @@ function askQuestionsText(args: Record<string, unknown> | null): string {
   return qs.map((q, i) => (qs.length > 1 ? `${i + 1}. ${q.question}` : q.question)).join('\n');
 }
 
+/**
+ * ask 表单草稿（模块级 Map 按 callId 记忆——跨组件实例存活）：
+ * 消息列表虚拟化（overscan 10）会把滚离渲染窗口的 pending ask 卡卸载、滚回时
+ * 重挂为新实例——组件内 useState 归零、实例 ref 失忆，靠它们两件事都会坏：
+ * - 输入丢失：补充说明/已选 radio 随重挂清空（提问待答期滚去看一眼历史即丢稿）；
+ * - 滚动重播：「滚入视口同 callId 只滚一次」的守卫失效——反复被平滑拉回卡中心，
+ *   劫持用户浏览。
+ * 草稿条目承载三件事：pick（选项序号）/ note（补充说明）/ scrolled（已滚过标记，
+ * 滚入视口只对首见 callId 触发一次）。卡离开 pending（提交/拒绝落定、失联）即删
+ * 条目——已完成提问不复活旧输入。
+ */
+interface AskDraft {
+  pick: number | null;
+  note: string;
+  scrolled: boolean;
+}
+
+const askDrafts = new Map<string, AskDraft>();
+
+/** 清空 ask 草稿记忆（测试隔离——模块级状态跨用例残留会互相污染）。 */
+export function resetAskInteractionMemo(): void {
+  askDrafts.clear();
+}
+
 /** preview 友好化（流程测试用户反馈：原始 JSON 串直显 `{"question":""}` 不可读）。
  * 契约：preview 是工具入参的 JSON 串（桥登记面）——按已知键提取语义行；ask_user
  * 走双键提取（`{"questions": "[{question:...}]"}` JSON 串数组多问顺序渲染 /
@@ -143,14 +167,27 @@ export function InteractionCard(props: InteractionCardProps) {
   // 层分流，hook 顺序保持稳定
   const [answerBusy, setAnswerBusy] = useState(false);
   const [answerError, setAnswerError] = useState<string | null>(null);
-  const [pick, setPick] = useState<number | null>(null);
-  const [note, setNote] = useState('');
+  // ask 模式受控输入从模块级草稿初始化（重挂恢复——虚拟化卸载不清稿）；写回见
+  // updatePick/updateNote
+  const [pick, setPick] = useState<number | null>(() => askDrafts.get(item.callId)?.pick ?? null);
+  const [note, setNote] = useState<string>(() => askDrafts.get(item.callId)?.note ?? '');
   const [locked, setLocked] = useState(false);
+  // 输入写回草稿 Map（setState 只存活于本实例——跨重挂恢复靠模块级条目；条目在
+  // 首见 effect 登记，缺位时防御式补建且不碰 scrolled 标记）
+  const updatePick = (v: number | null) => {
+    setPick(v);
+    const draft = askDrafts.get(item.callId);
+    if (draft) draft.pick = v;
+    else askDrafts.set(item.callId, { pick: v, note: '', scrolled: false });
+  };
+  const updateNote = (v: string) => {
+    setNote(v);
+    const draft = askDrafts.get(item.callId);
+    if (draft) draft.note = v;
+    else askDrafts.set(item.callId, { pick: null, note: v, scrolled: false });
+  };
   // ask 表单容器 ref（滚入视口锚——含问题+选项+输入的整段卡体）
   const askBodyRef = useRef<HTMLDivElement | null>(null);
-  // 已重置过的 pending ask callId（新题挂卡判定锚——失败回退解锁不重置，用户
-  // 输入保留可重试）
-  const resetAskRef = useRef<string | null>(null);
   const failAsk = () => {
     setAnswerBusy(false);
     setLocked(false);
@@ -185,21 +222,28 @@ export function InteractionCard(props: InteractionCardProps) {
   };
   // 拒绝回答：固定文案走既有 /api/ask-answer 链（后端 approve 通道注入模型语义）
   const declineAsk = () => sendAnswer(ASK_DECLINED_ANSWER, { declined: true });
-  // 新提问挂上卡（callId 首次进入 pending）：重置选择/输入 + 滚入视口——提问
-  // 事件可能在卡落地后才挂上（回放先行/等待表恢复），或用户已滚到别处；不滚一下
-  // 就是「模型在等回答，用户却在看别处」的静默卡死（等 30 分钟超时）。锁卡期与
-  // 失败回退解锁不重跑（同 callId 只处理一次——重试保留原输入）。block:center：
-  // 整张表单（问题+选项+输入）落视口中间而非只露顶边；jsdom 无布局，测试 stub
-  // 断言调用
+  // 新提问挂上卡（callId 首见）：滚入视口——提问事件可能在卡落地后才挂上（回放
+  // 先行/等待表恢复），或用户已滚到别处；不滚一下就是「模型在等回答，用户却在看
+  // 别处」的静默卡死（等 30 分钟超时）。首见登记草稿（空输入）+ 标记已滚——重挂
+  // 见 scrolled 即不重播（虚拟化 overscan 卸载重挂的滚动劫持终结）；锁卡期与失败
+  // 回退解锁重跑同样命中 scrolled（重试保留原输入）。block:center：整张表单（问题
+  // +选项+输入）落视口中间而非只露顶边；jsdom 无布局，测试 stub 断言调用
   const askPending = item.phase === 'pending' && item.type === 'ask';
   useEffect(() => {
     if (!askPending || locked) return;
-    if (resetAskRef.current === item.callId) return;
-    resetAskRef.current = item.callId;
-    setPick(null);
-    setNote('');
+    const draft = askDrafts.get(item.callId);
+    if (draft?.scrolled) return;
+    askDrafts.set(
+      item.callId,
+      draft ? { ...draft, scrolled: true } : { pick, note, scrolled: true },
+    );
     askBodyRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
-  }, [askPending, item.callId, locked]);
+  }, [askPending, item.callId, locked, pick, note]);
+  // 落定清理：卡离开 pending（提交/拒绝成功落 settled、失联转 held/unknown）删
+  // 草稿——已完成提问再挂不复活旧输入
+  useEffect(() => {
+    if (item.phase !== 'pending') askDrafts.delete(item.callId);
+  }, [item.phase, item.callId]);
 
   // 展示 prompt 兜底链（ask：结构化多问顺序文本 → 单问字段 → preview 友好化 → 占位；
   // item.question 只存首问——多问队列全量以 args 结构化解析为准）
@@ -300,7 +344,7 @@ export function InteractionCard(props: InteractionCardProps) {
                           className="ask-radio mt-1 shrink-0"
                           checked={pick === oi}
                           disabled={props.busy || answerBusy}
-                          onChange={() => setPick(oi)}
+                          onChange={() => updatePick(oi)}
                         />
                         <span className="min-w-0">
                           <span className="block break-words text-[var(--text)]">{opt.label}</span>
@@ -328,7 +372,7 @@ export function InteractionCard(props: InteractionCardProps) {
                         : '输入你的回答…'
                   }
                   disabled={props.busy || answerBusy}
-                  onChange={(e) => setNote(e.target.value)}
+                  onChange={(e) => updateNote(e.target.value)}
                   className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
                 />
                 {/* 提交中/成功落定前置灰防重复提交；两者皆空禁用（选了选项或写了
