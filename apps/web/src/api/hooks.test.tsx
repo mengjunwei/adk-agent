@@ -2,7 +2,7 @@
 import { act, render, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ChatProvider, useChatDispatch, useChatState } from '@/state/chat';
-import { useRunStream } from '@/api/hooks';
+import { useRunRestore, useRunStream } from '@/api/hooks';
 import { ApiClient } from '@/api/client';
 
 /** 直接驱动 SSE 回调的假 ApiClient：记录请求（含 signal）并回调 onEvent。 */
@@ -72,6 +72,31 @@ describe('useRunStream', () => {
     });
     await waitFor(() => expect(calls[0]?.path).toBe('/api/sessions/s-1/run'));
     expect(calls[0]?.json).toEqual({ messages: [{ role: 'user', text: '你好' }] });
+  });
+
+  it('start 携带附件：请求体 attachments 为 UploadAck.id 列表，optimistic 气泡落元数据', async () => {
+    const { client, calls } = makeClient(() => undefined);
+    const ready = vi.fn();
+    const { container } = render(
+      <ChatProvider>
+        <Harness client={client} onReady={ready} />
+      </ChatProvider>,
+    );
+    const run = ready.mock.calls[0]?.[0];
+    await act(async () => {
+      await run?.start('看图', [
+        { id: 'u-1', name: '截图.png', mime: 'image/png', size: 12, kind: 1, url: 'blob:m' },
+      ]);
+    });
+    await waitFor(() => expect(calls[0]?.path).toBe('/api/sessions/s-1/run'));
+    expect(calls[0]?.json).toEqual({
+      messages: [{ role: 'user', text: '看图' }],
+      attachments: ['u-1'],
+    });
+    const items = JSON.parse(
+      container.querySelector('[data-testid="items"]')?.textContent ?? '[]',
+    ) as Array<{ kind: string; attachments?: Array<{ id: string }> }>;
+    expect(items[0]?.attachments?.[0]?.id).toBe('u-1');
   });
 
   it('非增量事件打断合帧后，后续 delta 仍会被重新调度合帧（stale cancel 修复）', async () => {
@@ -211,5 +236,102 @@ describe('useChatState 装配', () => {
       btn?.click();
     });
     expect(getByTestId('running').textContent).toBe('true');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// useRunRestore（活跃 run 刷新恢复订阅）：运行态查询 → 挂 GET run/stream 续流 →
+// 事件按既有 reducer 分发 → 终态回 idle（脱管终结面）
+// ---------------------------------------------------------------------------
+function RestoreHarness(props: { client: ApiClient; enabled: boolean }) {
+  const state = useChatState();
+  useRunRestore(props.client, 's-1', props.enabled);
+  return (
+    <div>
+      <span data-testid="running">{String(state.running)}</span>
+      <span data-testid="items">{JSON.stringify(state.items)}</span>
+    </div>
+  );
+}
+
+function makeRestoreClient(opts: {
+  status?: { running: boolean; runId?: string };
+  onEmit?: (emit: (e: Record<string, unknown>) => void) => void;
+} = {}): { client: ApiClient; httpFetch: ReturnType<typeof vi.fn>; sseFetch: ReturnType<typeof vi.fn> } {
+  const httpFetch = vi.fn((path: string) => {
+    if (path === '/api/sessions/s-1/run') return Promise.resolve(opts.status ?? { running: false });
+    return Promise.resolve(null);
+  });
+  const sseFetch = vi.fn(
+    (_path: string, o: { onEvent: (e: unknown) => void }) => {
+      opts.onEmit?.((e) => o.onEvent(e));
+      return Promise.resolve();
+    },
+  );
+  return { client: { httpFetch, sseFetch } as unknown as ApiClient, httpFetch, sseFetch };
+}
+
+describe('useRunRestore', () => {
+  it('回放未装载（enabled=false）不查运行态不挂流', async () => {
+    const { client, httpFetch, sseFetch } = makeRestoreClient();
+    render(
+      <ChatProvider>
+        <RestoreHarness client={client} enabled={false} />
+      </ChatProvider>,
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(httpFetch).not.toHaveBeenCalled();
+    expect(sseFetch).not.toHaveBeenCalled();
+  });
+
+  it('无活跃 run（running=false）只查运行态，不挂恢复流', async () => {
+    const { client, httpFetch, sseFetch } = makeRestoreClient({ status: { running: false } });
+    render(
+      <ChatProvider>
+        <RestoreHarness client={client} enabled={true} />
+      </ChatProvider>,
+    );
+    await waitFor(() => expect(httpFetch).toHaveBeenCalledWith('/api/sessions/s-1/run'));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(sseFetch).not.toHaveBeenCalled();
+  });
+
+  it('running=true：dispatch run_started 恢复运行态 + 挂 GET run/stream（无请求体）+ 事件按既有 reducer 分发 + 终态回 idle', async () => {
+    let emitRef: ((e: Record<string, unknown>) => void) | null = null;
+    const { client, sseFetch } = makeRestoreClient({
+      status: { running: true, runId: 'r-7' },
+      onEmit: (emit) => {
+        emitRef = emit;
+      },
+    });
+    const { container } = render(
+      <ChatProvider>
+        <RestoreHarness client={client} enabled={true} />
+      </ChatProvider>,
+    );
+    // 挂流前 run_started 已 dispatch：running 态恢复（Composer 打断按钮的输入面）
+    await waitFor(() => expect(container.querySelector('[data-testid="running"]')?.textContent).toBe('true'));
+    // 恢复流挂载：GET 版（无 json 请求体），路径为 /run/stream
+    await waitFor(() => expect(sseFetch).toHaveBeenCalledTimes(1));
+    const call = sseFetch.mock.calls[0] as unknown as [string, { json?: unknown }];
+    expect(call[0]).toBe('/api/sessions/s-1/run/stream');
+    expect(call[1].json).toBeUndefined();
+    // 增量续流：delta 经合帧进入既有 reducer 消息流；终态回 idle
+    await act(async () => {
+      emitRef?.({ type: 'text_delta', delta: '刷新后续流' });
+      emitRef?.({ type: 'run_finished', runId: 'r-7' });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await waitFor(() =>
+      expect(container.querySelector('[data-testid="running"]')?.textContent).toBe('false'),
+    );
+    const items = JSON.parse(
+      container.querySelector('[data-testid="items"]')?.textContent ?? '[]',
+    ) as Array<{ kind: string; text?: string }>;
+    expect(items.some((it) => it.kind === 'message' && it.text === '刷新后续流')).toBe(true);
   });
 });

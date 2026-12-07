@@ -1,10 +1,10 @@
 // 会话加载与 run 流消费 hooks。
 // 渲染链（设计 §4.2）：token → rAF 合帧（本文件 buffer）→ reducer setState
 //   → Streamdown 块级 memo（Task 7）→ TanStack Virtual 虚拟滚动（Task 7）。
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type Dispatch } from 'react';
 import type { ApiClient } from '@/api/client';
 import type { EventDto, GoalSnapshot, Page, SessionDto, SubagentSnapshot, SseEvent } from '@/api/types';
-import { replayToItems, useChatDispatch } from '@/state/chat';
+import { replayToItems, useChatDispatch, type ChatAction, type MessageAttachment } from '@/state/chat';
 
 export function useSession(
   client: ApiClient,
@@ -111,7 +111,8 @@ export function useSubagentSnapshots(
 }
 
 export interface UseRunStreamResult {
-  start(prompt: string): Promise<void>;
+  /** 发起 run：attachments 为已上传附件元数据（UploadAck 回执），空缺省兼容纯文本 run。 */
+  start(prompt: string, attachments?: MessageAttachment[]): Promise<void>;
   steer(text: string): Promise<void>;
   cancel(): void;
 }
@@ -199,6 +200,53 @@ function scheduleFlush(flush: () => void): () => void {
   return () => clearTimeout(id);
 }
 
+/** 增量缓冲与合帧取消句柄（主流与恢复流各自持有，跨流隔离防残留拼接）。 */
+interface RunEventDeps {
+  buffer: { text: string; thinking: string };
+  cancelFlushRef: { current: (() => void) | null };
+  flush: () => void;
+  onFinished?: () => void;
+}
+
+/**
+ * run 流事件处理（POST /run 主流与 GET run/stream 恢复流共用）：增量事件入缓冲等
+ * rAF 合帧；非增量事件先冲刷缓冲保证顺序再直接派发；终态事件回调 onFinished。
+ */
+function handleRunEvent(
+  dispatch: Dispatch<ChatAction>,
+  event: SseEvent,
+  deps: RunEventDeps,
+): void {
+  if (event.type === 'text_delta') {
+    deps.buffer.text += event.delta;
+  } else if (event.type === 'thinking_delta') {
+    deps.buffer.thinking += event.delta;
+  } else {
+    // 非增量事件先冲刷缓冲保证顺序，再直接派发；cancel 后必须把引用置回
+    // null，否则后续 `!cancelFlushRef.current` 恒 false，delta 不再被合帧调度
+    if (deps.cancelFlushRef.current) {
+      deps.cancelFlushRef.current();
+      deps.cancelFlushRef.current = null;
+    }
+    deps.flush();
+    dispatch({ type: 'apply', event });
+    if (
+      event.type === 'run_finished' ||
+      event.type === 'run_error' ||
+      event.type === 'run_interrupted'
+    ) {
+      deps.onFinished?.();
+    }
+    return;
+  }
+  if (!deps.cancelFlushRef.current) {
+    deps.cancelFlushRef.current = scheduleFlush(() => {
+      deps.cancelFlushRef.current = null;
+      deps.flush();
+    });
+  }
+}
+
 export function useRunStream(
   client: ApiClient,
   sessionId: string,
@@ -221,28 +269,24 @@ export function useRunStream(
     };
   }, []);
 
-  const flush = useCallback(
-    (controller: AbortController) => {
-      const buf = bufferRef.current;
-      if (buf.text.length === 0 && buf.thinking.length === 0) return;
-      if (buf.text.length > 0) {
-        dispatch({ type: 'apply', event: { type: 'text_delta', delta: buf.text } as SseEvent });
-        buf.text = '';
-      }
-      if (buf.thinking.length > 0) {
-        dispatch({
-          type: 'apply',
-          event: { type: 'thinking_delta', delta: buf.thinking } as SseEvent,
-        });
-        buf.thinking = '';
-      }
-      void controller; // 保留参数位以便未来按流身份丢弃过期帧
-    },
-    [dispatch],
-  );
+  const flush = useCallback(() => {
+    const buf = bufferRef.current;
+    if (buf.text.length === 0 && buf.thinking.length === 0) return;
+    if (buf.text.length > 0) {
+      dispatch({ type: 'apply', event: { type: 'text_delta', delta: buf.text } as SseEvent });
+      buf.text = '';
+    }
+    if (buf.thinking.length > 0) {
+      dispatch({
+        type: 'apply',
+        event: { type: 'thinking_delta', delta: buf.thinking } as SseEvent,
+      });
+      buf.thinking = '';
+    }
+  }, [dispatch]);
 
   const start = useCallback(
-    async (prompt: string) => {
+    async (prompt: string, attachments?: MessageAttachment[]) => {
       // 跨 run 隔离：清零上一 run 可能残留的增量缓冲，并取消其挂起的合帧帧
       //（流异常中断时 buffer 不经 flush，直接复用会把残留拼进本次 run 的消息）
       if (cancelFlushRef.current) {
@@ -256,41 +300,31 @@ export function useRunStream(
       // 空文本 run = 审批回填后的 resume（框架 RESUME HELD CALLS 语义：空 user turn
       // 不入历史、恢复已决的挂起调用）——不产 optimistic 气泡，避免 UI 出现空消息
       if (prompt.length > 0) {
-        dispatch({ type: 'optimistic_user', text: prompt });
+        dispatch({
+          type: 'optimistic_user',
+          text: prompt,
+          attachments: attachments?.length ? attachments : undefined,
+        });
       }
+      // 附件 id 列表（UploadAck.id 引用，对齐 wire::dto::RunRequest.attachments）：
+      // 无附件时省略 attachments 键——serde(default) 兼容缺省，且请求体与无附件
+      // 历史形态完全一致（装配测试逐字段断言不破）
+      const attachmentIds = (attachments ?? []).map((a) => a.id);
+      const json =
+        attachmentIds.length > 0
+          ? { messages: [{ role: 'user', text: prompt }], attachments: attachmentIds }
+          : { messages: [{ role: 'user', text: prompt }] };
       await client.sseFetch(`/api/sessions/${sessionId}/run`, {
         // 请求体对齐 wire::dto::RunRequest：messages 数组（RunMessage{role,text}），无 prompt 字段
-        json: { messages: [{ role: 'user', text: prompt }] },
+        json,
         signal: controller.signal,
         onEvent: (event: SseEvent) => {
-          if (event.type === 'text_delta') {
-            bufferRef.current.text += event.delta;
-          } else if (event.type === 'thinking_delta') {
-            bufferRef.current.thinking += event.delta;
-          } else {
-            // 非增量事件先冲刷缓冲保证顺序，再直接派发；cancel 后必须把引用置回
-            // null，否则后续 `!cancelFlushRef.current` 恒 false，delta 不再被合帧调度
-            if (cancelFlushRef.current) {
-              cancelFlushRef.current();
-              cancelFlushRef.current = null;
-            }
-            flush(controller);
-            dispatch({ type: 'apply', event });
-            if (
-              event.type === 'run_finished' ||
-              event.type === 'run_error' ||
-              event.type === 'run_interrupted'
-            ) {
-              opts.onFinished?.();
-            }
-            return;
-          }
-          if (!cancelFlushRef.current) {
-            cancelFlushRef.current = scheduleFlush(() => {
-              cancelFlushRef.current = null;
-              flush(controller);
-            });
-          }
+          handleRunEvent(dispatch, event, {
+            buffer: bufferRef.current,
+            cancelFlushRef,
+            flush,
+            onFinished: opts.onFinished,
+          });
         },
       });
     },
@@ -312,4 +346,87 @@ export function useRunStream(
   }, [client, sessionId]);
 
   return { start, steer, cancel };
+}
+
+/**
+ * 活跃 run 刷新恢复订阅（脱管终结）：POST /run 的 SSE 流是唯一增量源，run 执行中
+ * 刷新页面即流中断——text_delta 等增量永久丢失，模型回复只在下一轮回放才可见。
+ * 恢复链：回放装载完成（enabled = state.loaded，防 reset 清掉恢复态/流事件）→
+ * GET /api/sessions/{id}/run 查运行态 → running 时 dispatch run_started 恢复
+ * "运行中"UI（Composer 打断/插入指示）+ 挂 GET /api/sessions/{id}/run/stream
+ * （与 POST /run 同一 bus 回流通道，GET 版 Authorization 头）→ 事件按既有 reducer
+ * 分发（handleRunEvent 与主流共用）→ 终态帧关流回 idle。
+ *
+ * 边界登记：bus 即时通道不缓存历史——刷新前已损失的 text_delta 不追溯（增量从挂流
+ * 时刻起续），轮末整轮 message 行落库回放兜底（下次重进看到完整文本）。
+ * enabled=loaded 的时序保证回放 reset 先于流事件（防 reset 清流增量）；查询与挂流
+ * 之间 run 结束的竞态窗由服务端兜底（stream 端点订阅后复查注册表，无活跃 run 立即
+ * EOF）。查询/挂流失败静默——恢复链是增量通道，回放兜底不阻断会话页。
+ */
+export function useRunRestore(client: ApiClient, sessionId: string, enabled: boolean): void {
+  const dispatch = useChatDispatch();
+  const bufferRef = useRef<{ text: string; thinking: string }>({ text: '', thinking: '' });
+  const cancelFlushRef = useRef<(() => void) | null>(null);
+
+  const flush = useCallback(() => {
+    const buf = bufferRef.current;
+    if (buf.text.length === 0 && buf.thinking.length === 0) return;
+    if (buf.text.length > 0) {
+      dispatch({ type: 'apply', event: { type: 'text_delta', delta: buf.text } as SseEvent });
+      buf.text = '';
+    }
+    if (buf.thinking.length > 0) {
+      dispatch({
+        type: 'apply',
+        event: { type: 'thinking_delta', delta: buf.thinking } as SseEvent,
+      });
+      buf.thinking = '';
+    }
+  }, [dispatch]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    let alive = true;
+    void (async () => {
+      let status: { running: boolean; runId?: string };
+      try {
+        status = await client.httpFetch<{ running: boolean; runId?: string }>(
+          `/api/sessions/${sessionId}/run`,
+        );
+      } catch {
+        return; // 运行态查询失败静默（不挂流，回放兜底）
+      }
+      if (!alive || !status?.running) return;
+      // 恢复"运行中"UI 态：run_started 不再由服务端重发（bus 不重放历史），本地补
+      // 状态机——runId 缺失时置空串（activeRunId 仅作展示关联，审批寻址走 callId）
+      dispatch({
+        type: 'apply',
+        event: { type: 'run_started', runId: status.runId ?? '' } as SseEvent,
+      });
+      try {
+        await client.sseFetch(`/api/sessions/${sessionId}/run/stream`, {
+          signal: controller.signal,
+          onEvent: (event: SseEvent) => {
+            handleRunEvent(dispatch, event, {
+              buffer: bufferRef.current,
+              cancelFlushRef,
+              flush,
+            });
+          },
+        });
+      } catch {
+        // 恢复流失败静默：竞态 EOF 走正常结束路径不抛错，网络故障靠回放兜底
+      }
+    })();
+    return () => {
+      alive = false;
+      controller.abort();
+      // 取消挂起的合帧帧（帧回调在 effect 生命周期外不应再触发 dispatch）
+      if (cancelFlushRef.current) {
+        cancelFlushRef.current();
+        cancelFlushRef.current = null;
+      }
+    };
+  }, [client, sessionId, enabled, dispatch, flush]);
 }

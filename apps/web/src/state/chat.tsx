@@ -23,6 +23,26 @@ import {
   modelSwitchOf,
 } from '@/utils/replayRows';
 
+/**
+ * 用户消息附件元数据（当轮实时链路）：run 请求携带 UploadAck.id，气泡附件区按
+ * kind/mime 分流缩略图或文件胶囊。回放不含此元数据（登记限制）：附件落库仅以
+ * codec 行 meta.parts 的 InlineData 重载荷形态存在（无 id/filename 轻量引用），
+ * 附件显示仅当轮有效，刷新回放后只剩正文。
+ */
+export interface MessageAttachment {
+  /** UploadAck.id（run 请求 attachments 引用键） */
+  id: string;
+  /** 原始文件名（UploadAck 无 name 字段——composer 从本地 File 快照） */
+  name: string;
+  mime: string;
+  size: number;
+  /** wire UploadAck.kind：1 图片 / 2 文档 / 3 文件 */
+  kind: number;
+  /** 图片本地预览 objectURL（composer 选文件时直读 File 生成，仅当轮有效；
+   * 不指向 /api/files/{id}——该端点需 Bearer 头，img src 无法携带） */
+  url?: string;
+}
+
 export interface MessageItem {
   kind: 'message';
   id: string;
@@ -30,6 +50,8 @@ export interface MessageItem {
   text: string;
   thinking?: string;
   streaming?: boolean;
+  /** 用户消息附件（仅当轮实时显示；回放路径不携带，见 MessageAttachment 注释） */
+  attachments?: MessageAttachment[];
 }
 
 export interface ToolCallItem {
@@ -594,7 +616,9 @@ export type ChatAction =
   | { type: 'apply'; event: SseEvent }
   // reset 承担回放装载成功终态（loaded=true；loadFailed 清零）
   | { type: 'reset'; items: UiItem[] }
-  | { type: 'optimistic_user'; text: string }
+  // attachments（可选）：已上传附件元数据随 optimistic 气泡落位（当轮实时显示；
+  // 空数组归一 undefined 保持无附件项形态与历史一致）
+  | { type: 'optimistic_user'; text: string; attachments?: MessageAttachment[] }
   | { type: 'approval_done' }
   // 回放装载失败终态（loaded=true + loadFailed=true）：MessageList 渲染错误横幅
   //（请求期骨架屏由 loaded=false 承载）
@@ -626,6 +650,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           id: nextId('m'),
           role: 'user',
           text: action.text,
+          attachments: action.attachments?.length ? action.attachments : undefined,
         }),
       };
     case 'approval_done':

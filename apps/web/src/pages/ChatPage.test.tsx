@@ -110,7 +110,13 @@ describe('ChatPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '发送' }));
     expect(screen.getByText('第一句')).toBeInTheDocument();
     await waitFor(() =>
-      expect(calls.find((c) => c.path === '/api/sessions/s-1/run')?.json).toEqual({
+      expect(
+        // useRunRestore 挂载期先查 GET run（无请求体 json=undefined，同路径落
+        // calls）——POST 体取该路径下带 json 的最后一条记录，绕开恢复链查询噪音
+        [...calls]
+          .reverse()
+          .find((c) => c.path === '/api/sessions/s-1/run' && c.json !== undefined)?.json,
+      ).toEqual({
         messages: [{ role: 'user', text: '第一句' }],
       }),
     );

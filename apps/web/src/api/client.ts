@@ -1,6 +1,6 @@
 // REST 统一信封 {code, message, data} 的解包器与 401 refresh 轮换重试。
 import { consumeSseStream, SseHttpError, type SseMessage } from '@/api/sse';
-import type { AskAnswerRequest, Envelope, ErrorEnvelope, SseEvent, TokenPair } from '@/api/types';
+import type { AskAnswerRequest, Envelope, ErrorEnvelope, SseEvent, TokenPair, UploadAck } from '@/api/types';
 import { tokenStore } from '@/auth/tokenStore';
 
 /** SSE 流式请求选项：onEvent 收到的是 wire 判别联合 SseEvent（event 行映射 type）。 */
@@ -184,6 +184,19 @@ export class ApiClient {
   async askAnswer(approvalId: string, answer: string): Promise<void> {
     const body: AskAnswerRequest = { approvalId, answer };
     await this.httpFetch('/api/ask-answer', { json: body });
+  }
+
+  /**
+   * 附件上传（multipart）：POST /api/uploads——字段名固定 file（服务端 uploads.rs
+   * 只认 name=file 字段），Bearer 走 httpFetch 统一链（401 refresh 单飞复用）。
+   * FormData 不可手动设 Content-Type（boundary 由浏览器生成），doFetch 仅在
+   * init.json 存在时补 JSON 头，此处天然不冲突。返回 wire::dto::UploadAck
+   * {id, kind(1图/2文档/3文件), mime, size, digest}，id 供 run 请求 attachments 引用。
+   */
+  async upload(file: File): Promise<UploadAck> {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    return this.httpFetch<UploadAck>('/api/uploads', { method: 'POST', body: form });
   }
 
   private decodeSse(msg: SseMessage): SseEvent | null {

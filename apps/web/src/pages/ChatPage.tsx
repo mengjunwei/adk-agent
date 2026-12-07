@@ -5,6 +5,7 @@ import { ApiError } from '@/api/client';
 import {
   useGoalSnapshot,
   usePendingApprovals,
+  useRunRestore,
   useRunStream,
   useSession,
   useSubagentSnapshots,
@@ -87,6 +88,10 @@ function ChatInner(props: { sessionId: string }) {
     pending: restoredApprovals,
     remove: removeRestored,
   } = usePendingApprovals(client, props.sessionId, !state.running);
+  // 活跃 run 刷新恢复订阅（脱管终结）：回放装载完成后查运行态——运行中则挂 GET
+  // run/stream 续流（text_delta 等增量从挂流时刻起续；刷新前已损失的增量不追溯，
+  // 轮末整轮 message 行落库回放兜底——下次重进完整）
+  useRunRestore(client, props.sessionId, state.loaded);
 
   // 合并裁决（同一时间最多一张交互卡）：SSE 实时卡优先（新鲜——本会话流内），
   // 恢复列表兜底（刷新态——等待表首项）；恢复列表剔除与实时卡同 callId 项防双渲染
@@ -249,7 +254,10 @@ function ChatInner(props: { sessionId: string }) {
       ) : null}
       <Composer
         running={state.running}
-        onSend={(text) => void run.start(text)}
+        upload={(file) => client.upload(file)}
+        // attachments 元数据经 run.start 透传：id 随 run 请求携带（模型可读），
+        // 元数据随 optimistic 气泡落位（当轮附件区渲染）
+        onSend={(text, attachments) => void run.start(text, attachments)}
         onSteer={(text) => void run.steer(text)}
         onCancel={run.cancel}
       />

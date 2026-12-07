@@ -15,4 +15,5 @@ export type { SessionSettings } from './SessionSettings';
 export type { SubagentSnapshot } from './SubagentSnapshot';
 export type { SseEvent } from './SseEvent';
 export type { TokenPair } from './TokenPair';
+export type { UploadAck } from './UploadAck';
 export type { JsonValue } from './serde_json/JsonValue';
