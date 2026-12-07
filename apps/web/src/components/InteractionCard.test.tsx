@@ -1,10 +1,11 @@
-// 交互生命周期卡渲染测试：pending 交互态（ask 输入框 / exec 按钮组+记住勾选）、
-// settled 摘要态（ask 双段回显 / exec 已允许已拒绝 + 结果红显）、held/unknown 中性
-// 态、preview 友好化（原 ApprovalCard 契约全保留）。
+// 交互生命周期卡渲染测试：pending 交互态（ask 结构化表单 / exec 按钮组+记住勾选）、
+// settled 摘要态（ask 双段回显 + 拒绝灰显 / exec 已允许已拒绝 + 结果红显）、held/unknown
+// 中性态、preview 友好化（原 ApprovalCard 契约全保留 + cortex 结构化形态对齐）。
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { InteractionCard, formatPreview } from '@/components/InteractionCard';
+import { ASK_DECLINED_ANSWER } from '@/utils/askCard';
 import type { InteractionItem } from '@/utils/interaction';
 
 /** 生命周期卡夹具（缺省 pending exec 形态）。 */
@@ -99,15 +100,18 @@ describe('InteractionCard pending ask（原 ApprovalCard ask 形态）', () => {
     expect(screen.queryByRole('checkbox', { name: /记住该规则/ })).not.toBeInTheDocument();
   });
 
-  it('空白文本提交禁用；提交以 trim 后文本回调 onAnswer 且在途置灰', async () => {
+  it('空白文本提交禁用；提交以 trim 后文本回调 onAnswer 且点击即锁卡（原在途置灰升级）', async () => {
     const onAnswer = vi.fn(() => new Promise<void>(() => undefined));
     render(<InteractionCard item={askCard} busy={false} onAnswer={onAnswer} />);
     expect(screen.getByRole('button', { name: '提交回答' })).toBeDisabled();
     await userEvent.type(screen.getByRole('textbox', { name: '回答输入框' }), '  下午三点  ');
     await userEvent.click(screen.getByRole('button', { name: '提交回答' }));
-    expect(onAnswer).toHaveBeenCalledWith('下午三点');
-    expect(screen.getByRole('button', { name: '提交回答' })).toBeDisabled();
-    expect(screen.getByRole('textbox', { name: '回答输入框' })).toBeDisabled();
+    // 组装规则（utils/askCard）：仅补充说明 → trim 后文本；opts 未走 declined 方向
+    expect(onAnswer).toHaveBeenCalledWith('下午三点', undefined);
+    // 提交点击即锁卡：settled 未落期间表单摘除防重挂（cortex _askLocked 同语义）
+    expect(screen.getByTestId('ask-locked')).toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: '回答输入框' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '提交回答' })).not.toBeInTheDocument();
   });
 
   it('提交失败回退可编辑态并提示（错误不吞——网络类错误与 4101 幂等落定分流）', async () => {
@@ -127,8 +131,159 @@ describe('InteractionCard pending ask（原 ApprovalCard ask 形态）', () => {
   });
 });
 
-describe('InteractionCard settled 摘要态（生命周期回显）', () => {
-  it('ask settled：问题 → 回答双段卡（答案回显）', () => {
+// 滚入视口断言锚：jsdom 未实现 scrollIntoView——整卡 stub（pending ask 挂卡触发）
+beforeAll(() => {
+  Element.prototype.scrollIntoView = vi.fn();
+});
+
+describe('InteractionCard pending ask 结构化表单（对齐 cortex ask_user 卡）', () => {
+  // 真机 DB 形态①：questions JSON 串数组（question/header/options[{label,description}]/allow_free_text）
+  const structuredArgs =
+    '{"questions":"[{\\"question\\": \\"这次调研的重点方向是什么?\\", \\"header\\": \\"调研方向\\", \\"options\\": [{\\"label\\": \\"技术调研\\", \\"description\\": \\"偏底层实现\\"}, {\\"label\\": \\"市场调研\\", \\"description\\": \\"偏用户访谈\\"}], \\"allow_free_text\\": true}]"}';
+  const structuredCard = card({
+    type: 'ask',
+    tool: 'ask_user',
+    question: '这次调研的重点方向是什么?',
+    args: structuredArgs,
+    command: '',
+  });
+
+  it('选项 radio 组渲染：label 正文 + description 副文本 + header 标题（真机 DB 形态①）', () => {
+    render(<InteractionCard item={structuredCard} onAnswer={vi.fn()} />);
+    expect(screen.getByText('调研方向')).toBeInTheDocument();
+    expect(screen.getByRole('radiogroup', { name: '问题选项' })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /技术调研/ })).toBeInTheDocument();
+    expect(screen.getByText('偏底层实现')).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /市场调研/ })).toBeInTheDocument();
+  });
+
+  it('radio name 按 callId 区分（防跨卡互斥——cortex 按 question_id 同语义）', () => {
+    const { unmount } = render(
+      <InteractionCard item={structuredCard} onAnswer={vi.fn()} />,
+    );
+    const nameOf = () =>
+      (screen.getByRole('radio', { name: /技术调研/ }) as HTMLInputElement).name;
+    expect(nameOf()).toBe('ask-c-1');
+    unmount();
+    render(
+      <InteractionCard item={card({ ...structuredCard, id: 'ix-2', callId: 'c-2' })} onAnswer={vi.fn()} />,
+    );
+    expect(nameOf()).toBe('ask-c-2');
+  });
+
+  it('两者皆空禁用提交；选了选项即启用——单选互斥 + 组合文本「label；说明」回调', async () => {
+    const onAnswer = vi.fn(() => new Promise<void>(() => undefined));
+    render(<InteractionCard item={structuredCard} onAnswer={onAnswer} />);
+    const submit = screen.getByRole('button', { name: '提交回答' });
+    expect(submit).toBeDisabled();
+    await userEvent.click(screen.getByRole('radio', { name: /技术调研/ }));
+    expect(submit).toBeEnabled();
+    expect(screen.getByRole('radio', { name: /市场调研/ })).not.toBeChecked();
+    await userEvent.type(screen.getByRole('textbox', { name: '回答输入框' }), '补充：偏内核');
+    await userEvent.click(submit);
+    expect(onAnswer).toHaveBeenCalledWith('技术调研；补充：偏内核', undefined);
+  });
+
+  it('补充说明优先于所选选项（仅填说明不选也能提交——提交文本为说明本身）', async () => {
+    const onAnswer = vi.fn(() => new Promise<void>(() => undefined));
+    render(<InteractionCard item={structuredCard} onAnswer={onAnswer} />);
+    expect(screen.getByRole('button', { name: '提交回答' })).toBeDisabled();
+    await userEvent.type(screen.getByRole('textbox', { name: '回答输入框' }), '都不是，用方案 C');
+    expect(screen.getByRole('button', { name: '提交回答' })).toBeEnabled();
+    await userEvent.click(screen.getByRole('button', { name: '提交回答' }));
+    expect(onAnswer).toHaveBeenCalledWith('都不是，用方案 C', undefined);
+  });
+
+  it('拒绝回答按钮：固定文案走 ask-answer 通道（declined 标记——调用方 denied 落定）', async () => {
+    const onAnswer = vi.fn(() => new Promise<void>(() => undefined));
+    render(<InteractionCard item={structuredCard} onAnswer={onAnswer} />);
+    await userEvent.click(screen.getByRole('button', { name: '拒绝回答' }));
+    expect(onAnswer).toHaveBeenCalledWith(ASK_DECLINED_ANSWER, { declined: true });
+  });
+
+  it('新提问挂卡滚入视口（block:center smooth——「模型在等回答，用户却在看别处」静默卡死终结）', () => {
+    const spy = Element.prototype.scrollIntoView as ReturnType<typeof vi.fn>;
+    render(<InteractionCard item={structuredCard} onAnswer={vi.fn()} />);
+    expect(spy).toHaveBeenCalledWith({ block: 'center', behavior: 'smooth' });
+  });
+
+  it('提交点击即锁卡（表单摘除防重挂双表单——cortex _askLocked 同语义）', async () => {
+    const onAnswer = vi.fn(() => new Promise<void>(() => undefined));
+    render(<InteractionCard item={structuredCard} onAnswer={onAnswer} />);
+    await userEvent.click(screen.getByRole('radio', { name: /技术调研/ }));
+    await userEvent.click(screen.getByRole('button', { name: '提交回答' }));
+    expect(screen.getByTestId('ask-locked')).toHaveTextContent('已提交，等待模型继续…');
+    expect(screen.queryByRole('radio', { name: /技术调研/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: '回答输入框' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /提交回答|拒绝回答/ })).not.toBeInTheDocument();
+  });
+
+  it('提交失败回退可编辑态：锁卡解除 + 用户输入保留（重试不丢原文）', async () => {
+    const onAnswer = vi.fn().mockRejectedValue(new Error('网络断开'));
+    render(<InteractionCard item={structuredCard} onAnswer={onAnswer} />);
+    await userEvent.click(screen.getByRole('radio', { name: /市场调研/ }));
+    await userEvent.type(screen.getByRole('textbox', { name: '回答输入框' }), '补充：偏内核');
+    await userEvent.click(screen.getByRole('button', { name: '提交回答' }));
+    await waitFor(() => expect(screen.getByText('提交失败，请重试')).toBeInTheDocument());
+    expect(screen.queryByTestId('ask-locked')).not.toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /市场调研/ })).toBeChecked();
+    expect(
+      (screen.getByRole('textbox', { name: '回答输入框' }) as HTMLTextAreaElement).value,
+    ).toBe('补充：偏内核');
+    expect(screen.getByRole('button', { name: '提交回答' })).toBeEnabled();
+  });
+
+  it('placeholder 双文案：allow_free_text=false → 补充说明；true+选项 → 回答优先措辞', () => {
+    const noFree = card({
+      type: 'ask',
+      tool: 'ask_user',
+      question: '只许选',
+      args:
+        '{"questions":"[{\\"question\\": \\"只许选\\", \\"options\\": [\\"甲\\", \\"乙\\"], \\"allow_free_text\\": false}]"}',
+      command: '',
+    });
+    const { rerender } = render(<InteractionCard item={noFree} onAnswer={vi.fn()} />);
+    expect(
+      screen.getByRole('textbox', { name: '回答输入框' }).getAttribute('placeholder'),
+    ).toContain('补充说明（可选，填写则优先于所选选项）');
+    rerender(<InteractionCard item={structuredCard} onAnswer={vi.fn()} />);
+    expect(
+      screen.getByRole('textbox', { name: '回答输入框' }).getAttribute('placeholder'),
+    ).toContain('输入你的回答（优先于所选选项）');
+  });
+
+  it('无选项卡（实时 preview 单问形态）：纯回答框无 radio 组；placeholder 去选项措辞', () => {
+    render(
+      <InteractionCard
+        item={card({ type: 'ask', tool: 'ask_user', question: '周三几点开会？', args: '{"question":"周三几点开会？"}', command: '' })}
+        onAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('radiogroup', { name: '问题选项' })).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('textbox', { name: '回答输入框' }).getAttribute('placeholder'),
+    ).toBe('输入你的回答…');
+  });
+
+  it('多问队列顺序渲染（一次调用多问——每问序号行）', () => {
+    render(
+      <InteractionCard
+        item={card({
+          type: 'ask',
+          tool: 'ask_user',
+          question: '第一问',
+          args: '{"questions":"[{\\"question\\": \\"第一问\\"},{\\"question\\": \\"第二问\\"}]"}',
+          command: '',
+        })}
+        onAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('1. 第一问')).toBeInTheDocument();
+    expect(screen.getByText('2. 第二问')).toBeInTheDocument();
+  });
+});
+
+describe('InteractionCard settled 摘要态（生命周期回显）', () => {  it('ask settled：问题 → 回答双段卡（答案回显）', () => {
     render(
       <InteractionCard
         item={card({
@@ -163,6 +318,26 @@ describe('InteractionCard settled 摘要态（生命周期回显）', () => {
       />,
     );
     expect(screen.getByTestId('interaction-answer')).toHaveTextContent('已回答');
+  });
+
+  it('ask settled denied：拒绝灰显「已拒绝回答」（label 未回答 + muted——回放 DENY 标记与前端拒绝同口径）', () => {
+    render(
+      <InteractionCard
+        item={card({
+          type: 'ask',
+          tool: 'ask_user',
+          phase: 'settled',
+          decision: 'denied',
+          question: '继续吗？',
+          answer: '',
+          command: '',
+        })}
+      />,
+    );
+    const answer = screen.getByTestId('interaction-answer');
+    expect(answer).toHaveTextContent('已拒绝回答');
+    expect(answer.className).toContain('text-[var(--muted)]');
+    expect(screen.getByText('未回答')).toBeInTheDocument();
   });
 
   it('exec settled allowed：命令单行 + 已允许药丸 + 输出摘要（中性色）', () => {
@@ -244,6 +419,14 @@ describe('preview 友好化（原 ApprovalCard 契约保留，流程测试用户
         '{"questions":"[{\\"question\\": \\"这次调研的重点方向是什么?\\", \\"header\\": \\"调研方向\\"}]"}',
       ),
     ).toBe('这次调研的重点方向是什么?');
+  });
+  it('ask questions 多问队列顺序渲染（每问序号行——单问不挂序号）', () => {
+    expect(
+      formatPreview(
+        'ask_user',
+        '{"questions":"[{\\"question\\": \\"第一问\\"},{\\"question\\": \\"第二问\\"}]"}',
+      ),
+    ).toBe('1. 第一问\n2. 第二问');
   });
   it('shell 提取命令原文（命令：前缀）与非 JSON 原样透传（plain text preview 兼容）', () => {
     expect(formatPreview('shell', '{"command":"cd"}')).toBe('命令：cd');

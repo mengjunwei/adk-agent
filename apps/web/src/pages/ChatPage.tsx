@@ -167,20 +167,26 @@ function ChatInner(props: { sessionId: string }) {
       });
   };
 
-  // ask_user 文本回答通道（goal P2；SSE 实时卡与恢复卡共用）：askAnswer 以
+  // ask_user 回答通道（goal P2；SSE 实时卡与恢复卡共用）：askAnswer 以
   // callId 寻址（双寻址 call_id 优先）POST /api/ask-answer。回填成功与 4101
   // 幂等回执（run 已结束/条目已清场）同口径乐观落定（答案回显卡面）防重复
   // 提交；其余错误原样抛回 InteractionCard 回退可编辑态提示。**恢复 run 与
   // approve 分支对称**（d8d20eb 对称修复）：空文本 resume run 重派挂起调用并
   // 消费回填答案（RESUME HELD CALLS）——恢复轮无订阅者即静默脱管，回答后模型
-  // 回复永不实时显示。
-  const onInteractionAnswer = (callId: string, answer: string): Promise<void> => {
+  // 回复永不实时显示。opts.declined=拒绝回答方向：固定文案走同一 ask-answer
+  // 通道（后端 approve 语义注入模型），本地按 denied 落定灰显（卡面「已拒绝
+  // 回答」；终局 ok+同文案回执不翻转，见 chat.tsx declinedEcho）。
+  const onInteractionAnswer = (
+    callId: string,
+    answer: string,
+    opts?: { declined?: boolean },
+  ): Promise<void> => {
     const settle = () => {
       dispatch({
         type: 'interaction_settled',
         callId,
-        decision: 'answered',
-        answer,
+        decision: opts?.declined ? 'denied' : 'answered',
+        answer: opts?.declined ? '' : answer,
         origin: interactionOrigin(callId),
       });
       dispatch({ type: 'approval_done' });

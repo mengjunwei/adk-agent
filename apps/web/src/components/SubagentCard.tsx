@@ -30,7 +30,10 @@ export function SubagentCard(props: SubagentCardProps) {
   const { subagent } = props;
   const [expanded, setExpanded] = useState(false);
   const meta = STATUS_META[subagent.status] ?? { label: subagent.status, badge: 'bg-[var(--muted)]' };
-  const result = subagent.resultPreview;
+  // 归一 undefined→null（wire skip_serializing_if 省略 None 字段时运行时为
+   // undefined——`!== null` 守卫放行导致 .length 崩，真机会话 01a250dc 实证）
+  const result: string | null = subagent.resultPreview ?? null;
+  const errorPreview: string | null = subagent.errorPreview ?? null;
   const foldable = result !== null && result.length > PREVIEW_FOLD;
   return (
     <div
@@ -98,9 +101,9 @@ export function SubagentCard(props: SubagentCardProps) {
         )
       ) : null}
       {/* 失败/取消原因红条（errorPreview——1024B clip 预览） */}
-      {subagent.errorPreview ? (
+      {errorPreview ? (
         <p className="mt-1 text-xs text-red-600" role="alert">
-          {subagent.errorPreview}
+          {errorPreview}
         </p>
       ) : null}
     </div>

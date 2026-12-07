@@ -30,6 +30,7 @@ import {
   type InteractionDecision,
   type InteractionItem,
 } from '@/utils/interaction';
+import { ASK_DECLINED_ANSWER } from '@/utils/askCard';
 
 /**
  * 用户消息附件元数据（当轮实时链路）：run 请求携带 UploadAck.id，气泡附件区按
@@ -250,11 +251,19 @@ function settleInteractionFromSummary(
   if (parsed !== null) {
     const d = decisionOfResponse(item.tool, parsed);
     if (!d.pending) {
+      // 拒绝回答的前端语义保持：declined 固定文案走的是后端 approve 通道（无
+      // deny 语义），终局以 ok+同文案回执——乐观落定的 denied 不被翻转为
+      // answered（回放侧 DENY_MARKERS 证据同灰显口径，摘要恒「已拒绝回答」）
+      const declinedEcho =
+        item.decision === 'denied' &&
+        item.type === 'ask' &&
+        d.decision === 'answered' &&
+        d.answer === ASK_DECLINED_ANSWER;
       return {
         ...item,
         phase: 'settled',
-        decision: d.decision,
-        answer: d.answer || item.answer,
+        decision: declinedEcho ? 'denied' : d.decision,
+        answer: declinedEcho ? '' : d.answer || item.answer,
         resultSummary: d.resultSummary,
         resultIsError: d.resultIsError,
       };

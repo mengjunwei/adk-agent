@@ -204,6 +204,35 @@ describe('applySseEvent', () => {
     }
   });
 
+  it('拒绝回答 declinedEcho：denied 乐观落定不被 ok+固定文案终局翻转（后端 approve 通道回执）', () => {
+    let s = applySseEvent(empty, {
+      type: 'approval_requested',
+      runId: 'r-9',
+      functionCallId: 'call-ask-2',
+      tool: 'ask_user',
+      preview: '{"question":"继续吗？"}',
+    } as SseEvent);
+    // 拒绝方向落定（ChatPage declined 标记 → denied + 固定文案不回显）
+    s = chatReducer(s, { type: 'interaction_settled', callId: 'call-ask-2', decision: 'denied' });
+    if (s.items[0]?.kind === 'interaction') {
+      expect(s.items[0].phase).toBe('settled');
+      expect(s.items[0].decision).toBe('denied');
+      expect(s.items[0].answer).toBe('');
+    }
+    // 终局 finished：后端按 approve 通道回执 ok + 同款固定文案——保持 denied 灰显
+    s = applySseEvent(s, {
+      type: 'tool_call_finished',
+      callId: 'call-ask-2',
+      tool: 'ask_user',
+      isError: false,
+      summary: '{"status":"ok","answer":"（用户选择不回答此问题）","question":"继续吗？"}',
+    } as SseEvent);
+    if (s.items[0]?.kind === 'interaction') {
+      expect(s.items[0].decision).toBe('denied');
+      expect(s.items[0].answer).toBe('');
+    }
+  });
+
   it('resume 未决重派再停靠：started 不回退交互卡，挂起 finished 保持等待态', () => {
     let s = applySseEvent(empty, {
       type: 'approval_requested',
