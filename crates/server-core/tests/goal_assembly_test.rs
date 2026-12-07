@@ -380,6 +380,7 @@ async fn goal_enabled_worker_drains_enqueued_run() {
         bus: bus.clone(),
         runs: runs.clone(),
         runner_factory: factory,
+        approval_service: None,
         subagent: None,
     };
     let shutdown = CancellationToken::new();
@@ -659,6 +660,7 @@ async fn two_workers_claim_concurrently_single_winner() {
         bus,
         runs: runs.clone(),
         runner_factory: factory,
+        approval_service: None,
         subagent: None,
     };
     let shutdown = CancellationToken::new();
@@ -951,6 +953,7 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
         bus: bus.clone(),
         runs: runs.clone(),
         runner_factory: factory,
+        approval_service: None,
         subagent: None,
     };
     let shutdown = CancellationToken::new();

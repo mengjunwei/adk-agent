@@ -391,6 +391,15 @@ impl AgentService {
                 self.deps().approval_timeout,
             );
             run_config.tool_confirmation_handler = Some(Arc::new(bridge));
+            // 原生审批服务接入（审批链原生化对齐）：RunConfigBuilder::approval_service
+            // 语义（store 一并装）——governed 停靠自动 submit_call 进收件箱、恢复扫描
+            // has_decision 命中原生决策面。attended 非持久 run 无 durable_run_id，决策
+            // apply 的 run 唤醒面对其无对象（停靠唤醒经前端 resume run 补丁承载，登记
+            // 后续清理评估）；未装配（服务 None）时跳过，行为不变。
+            if let Some(service) = store.native_service() {
+                run_config.approval_store = service.approval_store();
+                run_config.approval_service = Some(service);
+            }
         }
         // board 板工具注入（二期 board P4）：deps.board=Some 时以 per-session 身份
         // 构造板工具集经 runtime_toolsets 注入（RunConfig 一等公民，context.rs:1645

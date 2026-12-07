@@ -9,6 +9,15 @@
 //! "REST 窄决定只写窄视图 → 恢复扫描 has_decision 对残留 pending 恒 false →
 //! 恢复轮永不重派"的无人值守停靠卡死缺口；反查未命中（纯桥接登记形态）只写
 //! 窄视图不误镜像。adk take_approval override 回完整 ToolApproval（含 message）。
+//!
+//! 原生收件箱对齐（approval 域原生化批）：本实例经 [`ApprovalGateImpl::init_approval_service`]
+//! 组装 adk-core 原生 [`StoreApprovalService`]（本实例即其 ApprovalStore——宽接口
+//! 全必需方法已实现）；工具内确认停靠（hold_or_take_decision）经窄接口的
+//! `submit_inbox` 把停靠调用提交进原生收件箱；REST approve / ask-answer 主路径改走
+//! [`ApprovalGateImpl::decide_native`]（原生 decide → 决策落宽视图 store + apply 自动
+//! 唤醒停靠的 durable run）；GET approvals 改读 [`ApprovalGateImpl::inbox_by_session`]。
+//! 窄等待表保留为 attended 运行中快通道（桥轮询/answer_tx 文本通道）与原生路径的
+//! 联动写面（工具恢复轮经窄 take_decision 消费决定与答案文本）。
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,6 +49,35 @@ pub enum Verdict {
     Allow,
     Deny(String),
     Ask,
+}
+
+/// 原生收件箱决策动作（REST approve / ask-answer 主路径 → decide_native 入参）。
+///
+/// Respond 与窄 Approve{answer} 的分工：原生 Respond 的 outcome 是 deny+message
+/// （"the approver responded instead: {text}"——代替调用结果的回应，模型可读文本），
+/// 是 ask 文本的收件箱侧正确语义；窄视图联动仍写 Approve{answer}（工具恢复轮
+/// take_decision 消费的文本通道），两视图各按各的语义闭环。
+#[derive(Debug, Clone)]
+pub enum NativeAction {
+    /// 放行执行。
+    Approve,
+    /// 拒绝（reason 上报模型）。
+    Reject { reason: String },
+    /// 以文本回应代替执行（ask 答案）。
+    Respond { text: String },
+}
+
+/// 原生收件箱会话视图条目（GET approvals 数据源；字段与前端 DTO 一一对应）。
+#[derive(Debug, Clone)]
+pub struct InboxItem {
+    /// 原生请求 id（`apr_` 前缀）或窄 request_id（兜底形态 UUID 字符串）。
+    pub request_id: String,
+    /// function_call_id（前端审批卡寻址键；无停靠调用条目的纯请求形态为空串）。
+    pub call_id: String,
+    pub tool: String,
+    /// 工具参数 JSON（停靠调用原始 args / 原生脱敏 args_redacted / 窄 preview）。
+    pub preview: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// 等待项：req 为契约 C 请求体（request_id 即 wire 侧 approval_id）；decided 供审批桥
@@ -82,6 +120,11 @@ struct Inner {
     db: db_core::Database,
     tenant_id: Uuid,
     tables: Mutex<Tables>,
+    /// 原生 ApprovalService（装配期一次性注入，见 [`ApprovalGateImpl::init_approval_service`]）。
+    /// 持有链 Inner.service → StoreApprovalService → store(Arc<本实例 clone> → Arc<Inner>)
+    /// 构成引用环——进程级单例与 SANDBOX_GATE 同口径（不回收即不泄漏，登记
+    /// deviations：V1 审批门单实例生命周期 = 进程）。
+    service: OnceLock<Arc<dyn adk_core::ApprovalService>>,
 }
 
 /// 宽接口要求 `Debug`（governance.rs:1040 trait 约束）；DB 句柄不可注入观察面，
@@ -190,6 +233,7 @@ impl ApprovalGateImpl {
                 db,
                 tenant_id,
                 tables: Mutex::new(Tables::default()),
+                service: OnceLock::new(),
             }),
         }
     }
@@ -197,6 +241,233 @@ impl ApprovalGateImpl {
     /// 测试可达 DB（规则插入辅助）。
     pub fn db_for_test(&self) -> &db_core::Database {
         &self.inner.db
+    }
+
+    /// 组装原生 ApprovalService（StoreApprovalService over 本实例）。
+    ///
+    /// 路由策略：单用户会话口径——停靠调用的 scope.user_id（会话属主）即审批人，
+    /// 且是 submit_call 默认登记的 requester；原生 forbid_self_approval 默认开，
+    /// 属主批自己的停靠会被 is_self 拒绝（approval.self_approval 死锁）——必须
+    /// allow_self_approval。run_store 有则决策 apply 自动唤醒停靠的 durable run
+    /// （请求挂名的 run + 同会话 Waiting 且 checkpoint AwaitingApproval 指纹命中的
+    /// 全部 run——goal 停靠轮原生覆盖面）。
+    fn build_service(
+        gate: Self,
+        runs: Option<Arc<dyn adk_core::DurableRunStore>>,
+    ) -> Arc<dyn adk_core::ApprovalService> {
+        let mut service = adk_core::StoreApprovalService::new(Arc::new(gate)
+            as Arc<dyn adk_core::ApprovalStore>)
+        .with_router(|call: &adk_core::ApprovalCall| {
+            Some(adk_core::ApprovalRoute::new(
+                adk_core::ApprovalPolicy::new([adk_core::ApproverSelector::human(
+                    call.scope.user_id.clone(),
+                )])
+                .allow_self_approval(),
+            ))
+        });
+        if let Some(runs) = runs {
+            service = service.with_run_store(runs);
+        }
+        Arc::new(service)
+    }
+
+    /// 原生收件箱服务装配（serve 流程一次性注入）：goal/subagent run store 在手时
+    /// 传 Some（决策自动唤醒停靠轮），否则 None（无 durable run 可唤醒，收件箱与
+    /// 决策闭环照常）。幂等：首个注入胜出（goal 装配段先注入带 run store 版，
+    /// serve 尾部兜底注入 None 被忽略）。
+    pub fn init_approval_service(
+        &self,
+        runs: Option<Arc<dyn adk_core::DurableRunStore>>,
+    ) -> AppResult<()> {
+        let service = Self::build_service(self.clone(), runs);
+        let _ = self.inner.service.set(service);
+        Ok(())
+    }
+
+    /// 原生服务视图（未装配返回 None——调用方走窄兜底路径）。
+    pub fn approval_service(&self) -> Option<Arc<dyn adk_core::ApprovalService>> {
+        self.inner.service.get().cloned()
+    }
+
+    /// 原生面归属查询（can_touch_pending 的第三寻址）：窄等待项被 run 收尾清场后
+    /// （attended clear_pending_approvals / 桥超时 cancel_pending），收件箱 open
+    /// 请求仍在——批准主路径的归属过滤必须覆盖原生面，否则停靠项被 4101 拒批。
+    /// address 为请求 id（`apr_` 前缀）或停靠调用的 function_call_id；三元组按
+    /// scope 的 identity 口径回解析（app_name=tenant、user_id=owner、session_id=
+    /// session——任一非法形态返回 None 不泄露存在性）。
+    pub async fn native_ownership(&self, address: &str) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
+        let parse_scope = |scope: &adk_core::ApprovalScope| -> Option<(Uuid, Uuid, Uuid)> {
+            Some((
+                Uuid::parse_str(&scope.app_name).ok()?,
+                Uuid::parse_str(&scope.user_id).ok()?,
+                Uuid::parse_str(&scope.session_id).ok()?,
+            ))
+        };
+        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        if let Some(request) = t.requests.get(address) {
+            return Ok(parse_scope(&request.scope));
+        }
+        if let Some(((scope, _), _)) = t
+            .adk_pending
+            .iter()
+            .find(|(_, slot)| slot.request.function_call_id.as_deref() == Some(address))
+        {
+            return Ok(parse_scope(scope));
+        }
+        Ok(None)
+    }
+
+    /// 原生收件箱决策入口（REST approve / ask-answer 主路径）。
+    ///
+    /// 寻址双形态与窄面同口径：优先按请求 id 直取（`apr_` 前缀原生 id），未命中按
+    /// function_call_id 反查 adk_pending 得 (scope, fingerprint) 再在 requests 里找
+    /// open 请求（is_open：Pending，或已决但 outcome 未落 store 的窗口）。
+    ///
+    /// 决定者口径：以请求 scope 的会话属主为 approver（原生 policy 的唯一审批人——
+    /// admin 代批记属主名，V1 无委托认证面，登记 deviations）。version_conflict 重读
+    /// 重试一次；already_resolved / 重读后已终态按幂等成功返回当前请求。
+    ///
+    /// 返回 None = 原生面未命中（无服务装配 / 无 open 请求——桥轮询窗内早到决定等
+    /// 纯窄形态），调用方回落窄 decide_by_call 路径。
+    pub async fn decide_native(
+        &self,
+        address: &str,
+        action: NativeAction,
+    ) -> adk_core::Result<Option<adk_core::ApprovalRequest>> {
+        let Some(service) = self.approval_service() else {
+            return Ok(None);
+        };
+        // 寻址：请求 id 直取 → call_id 反查
+        let found = match service.get(address).await? {
+            Some(request) if request.is_open() => Some(request),
+            _ => {
+                // 两次短锁（Tables 单锁不可重入——service 内部另行加锁，嵌套持锁
+                // 调用 service 会死锁；锁作用域均收在语句内）
+                let pending = {
+                    let t = self.inner.tables.lock().map_err(|_| adk_lock_err())?;
+                    t.adk_pending
+                        .iter()
+                        .find(|(_, slot)| {
+                            slot.request.function_call_id.as_deref() == Some(address)
+                        })
+                        .map(|((scope, fp), _)| (scope.clone(), fp.clone()))
+                };
+                let Some((scope, fingerprint)) = pending else {
+                    return Ok(None);
+                };
+                let t = self.inner.tables.lock().map_err(|_| adk_lock_err())?;
+                t.requests
+                    .values()
+                    .find(|r| r.is_open() && r.scope == scope && r.fingerprint == fingerprint)
+                    .cloned()
+            }
+        };
+        let mut current = match found {
+            Some(request) => request,
+            None => return Ok(None),
+        };
+        for _ in 0..2 {
+            let approver = adk_core::principal::SubjectRef::human(
+                current.scope.user_id.clone(),
+            );
+            let decision = match &action {
+                NativeAction::Approve => adk_core::ApprovalDecision::approve(approver),
+                NativeAction::Reject { reason } => {
+                    adk_core::ApprovalDecision::reject(approver, reason.clone())
+                }
+                NativeAction::Respond { text } => {
+                    adk_core::ApprovalDecision::respond(approver, text.clone())
+                }
+            };
+            match service
+                .decide(&current.id, current.version, decision)
+                .await
+            {
+                Ok(resolved) => return Ok(Some(resolved)),
+                Err(e) if e.code == "approval.version_conflict" => {
+                    // 并发变更（部分法定人数/升级步进）：重读重试一次
+                    current = match service.get(&current.id).await? {
+                        Some(request) if request.is_open() => request,
+                        // 已被他方决策落定：幂等成功返回当前形态
+                        Some(resolved) => return Ok(Some(resolved)),
+                        None => return Err(e),
+                    };
+                }
+                Err(e) if e.code == "approval.already_resolved" => {
+                    // 已决幂等：返回当前请求（调用方按窄联动/回执处理）
+                    return Ok(service.get(&current.id).await?.or(Some(current)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // 两次 version_conflict 均未落定（并发决策风暴）——透出最后一次冲突语义
+        Err(adk_core::AdkError::new(
+            adk_core::ErrorComponent::Agent,
+            adk_core::ErrorCategory::Conflict,
+            "approval.version_conflict",
+            format!("approval request '{}' kept changing; retry the decision", current.id),
+        ))
+    }
+
+    /// 原生收件箱会话视图（GET /api/sessions/{id}/approvals 数据源）。
+    ///
+    /// 语义对齐 InboxQuery 会话过滤（会话 UUID 全局唯一，直接按 scope.session_id
+    /// 匹配等价于 app+user+session 三元）：宽 requests 的 open 请求为主面（call_id
+    /// 经 fingerprint 从 adk_pending 反查——原生 ApprovalRequest 不携带 call id），
+    /// 窄等待表中未被宽面覆盖的条目并入（submit 失败/未装配服务的兜底形态——
+    /// 前端审批卡不因原生面缺席而消失）。created_at 升序。
+    pub async fn inbox_by_session(&self, session_id: Uuid) -> AppResult<Vec<InboxItem>> {
+        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        let session_key = session_id.to_string();
+        let mut items: Vec<InboxItem> = Vec::new();
+        let mut covered_calls: std::collections::HashSet<String> = Default::default();
+        for request in t.requests.values() {
+            if !request.is_open() || request.scope.session_id != session_key {
+                continue;
+            }
+            // 同 (scope, fingerprint) 反查停靠调用拿 call_id 与原始参数
+            let pending = t
+                .adk_pending
+                .get(&(request.scope.clone(), request.fingerprint.clone()));
+            let (call_id, preview) = match pending {
+                Some(slot) => (
+                    slot.request.function_call_id.clone().unwrap_or_default(),
+                    serde_json::to_string(&slot.request.args).unwrap_or_default(),
+                ),
+                // 无 pending 条目（已决待 apply 窗口/纯请求形态）：原生自带脱敏参数
+                None => (
+                    String::new(),
+                    serde_json::to_string(&request.args_redacted).unwrap_or_default(),
+                ),
+            };
+            if !call_id.is_empty() {
+                covered_calls.insert(call_id.clone());
+            }
+            items.push(InboxItem {
+                request_id: request.id.clone(),
+                call_id,
+                tool: request.tool_name.clone(),
+                preview,
+                created_at: request.created_at,
+            });
+        }
+        // 窄等待表兜底并入（宽面未覆盖的停靠——submit 失败/服务未装配）
+        for slot in t.waiting.values() {
+            if slot.req.session_id == session_id
+                && !slot.req.function_call_id.is_empty()
+                && !covered_calls.contains(&slot.req.function_call_id)
+            {
+                items.push(InboxItem {
+                    request_id: slot.req.request_id.to_string(),
+                    call_id: slot.req.function_call_id.clone(),
+                    tool: slot.req.tool.clone(),
+                    preview: slot.req.preview.clone(),
+                    created_at: slot.req.created_at,
+                });
+            }
+        }
+        items.sort_by_key(|item| item.created_at);
+        Ok(items)
     }
 
     /// 计划 4 契约快照点：绑定会话/用户上下文的窄接口视图（与主实例共享等待表），
@@ -654,6 +925,26 @@ impl ApprovalStore for ApprovalGateImpl {
             .and_then(|id| t.waiting.get(id))
             .map(|s| (s.req.tenant_id, s.req.owner_user_id, s.req.session_id)))
     }
+
+    /// 原生收件箱提交（工具内确认停靠 → ApprovalService.submit_call）：服务装配
+    /// 时停靠调用进收件箱（REST decide 走原生决策入口、决策落宽视图 store、apply
+    /// 自动唤醒停靠的 durable run）；未装配返回 false（调用方照常走窄面，行为
+    /// 与原生化之前一致）。
+    async fn submit_inbox(&self, call: adk_core::ApprovalCall) -> AppResult<bool> {
+        let Some(service) = self.approval_service() else {
+            return Ok(false);
+        };
+        service
+            .submit_call(call)
+            .await
+            .map(|_| true)
+            .map_err(|e| AppError::Internal(format!("native approval submit failed: {e}")))
+    }
+
+    /// 原生服务视图（attended RunConfig 装配面）。
+    fn native_service(&self) -> Option<Arc<dyn adk_core::ApprovalService>> {
+        self.approval_service()
+    }
 }
 
 /// 等待表 TTL 惰性回收：created_at 超过 WAITING_TTL_SECS 的条目连同 by_call 索引
@@ -837,6 +1128,14 @@ impl ApprovalStore for SessionScopedStore {
         };
         gate.ownership_by_call(function_call_id).await
     }
+
+    /// 原生收件箱提交（主实现薄转发——视图与主实例共享 service 与收件箱）。
+    async fn submit_inbox(&self, call: adk_core::ApprovalCall) -> AppResult<bool> {
+        let gate = ApprovalGateImpl {
+            inner: Arc::clone(&self.inner),
+        };
+        tools::ApprovalStore::submit_inbox(&gate, call).await
+    }
 }
 
 /// 宽接口 adk_core::ApprovalStore（governance.rs:1040，11 个必需方法 + 3 个默认方法）
@@ -919,6 +1218,14 @@ impl adk_core::ApprovalStore for ApprovalGateImpl {
 
     /// 取走 live 决定的裸形态（消费语义）；过期决定丢弃报 None。基于 take_approval
     /// 取完整条目后只回 decision（单源取回，不重复实现 is_live 过滤）。
+    ///
+    /// has_decision 沿 trait 默认实现（指纹不在 pending 即报有决定）——框架注释
+    /// "Override it when the store can answer exactly"：本 store 的窄面单轨形态
+    /// （工具内确认停靠在服务未装配时不写宽 pending，决定只落窄等待表）无法从宽
+    /// 视图精确回答，精确 override 会让恢复扫描（confirmation_decision_available）
+    /// 对纯窄形态恒 false → 恢复轮永不重派（goal 集成测试实证）。默认推断在原生
+    /// 主链同样正确：原生 decide 清 pending 写 decisions → true；未决 pending 在
+    /// → false。过期决定残留的误报（重派取空再停靠一轮）自愈，与原生化前一致。
     async fn take_decision(
         &self,
         scope: &adk_core::ApprovalScope,

@@ -191,8 +191,13 @@ impl Rig {
         }
         let runs = Arc::new(runs);
         let tenant = uid(TENANT);
-        // 决定面：ApprovalGateImpl（等待表内存态，规则查询走 db——migrate 已建全表）
+        // 决定面：ApprovalGateImpl（等待表内存态，规则查询走 db——migrate 已建全表）。
+        // 原生审批服务同构装配（审批链原生化批，serve 流程同款）：gate init（带 run
+        // store——决策 apply 自动唤醒停靠轮）→ worker cfg 接入（每轮 RunConfig 经
+        // RunConfigBuilder::approval_service 一并装 store）
         let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone(), tenant));
+        gate.init_approval_service(Some(runs.clone() as Arc<dyn DurableRunStore>))
+            .unwrap_or_else(|e| panic!("原生审批服务组装失败：{e}"));
         let goals = Arc::new(GoalStore::new(db));
         let updates = Arc::new(GoalRecorder(std::sync::Mutex::new(Vec::new())));
         let cfg = GoalWorkerConfig {
@@ -208,6 +213,7 @@ impl Rig {
             wait_until_secs,
             activity_hook: None,
             event_forwarder: None,
+            approval_service: gate.approval_service(),
         };
         let lifecycle = Arc::new(GoalLifecycle::new(
             goals.clone(),
@@ -974,6 +980,102 @@ async fn wait_mode_wake_before_expiry_regression() {
     let goal = rig.goal(&snap.goal_id).await;
     if goal.status != "active" {
         panic!("wait 档全程应保持 active，实际 {}", goal.status);
+    }
+
+    shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+// ---------------------------------------------------------------------------
+// 端到端 4b（审批链原生化对齐）：原生收件箱决策自动唤醒——decide_native(Respond)
+// 主路径（REST ask-answer 生产同构），**零显式 wake 调用**：停靠轮的唤醒由原生
+// apply（决策落 store + run_store.wake）承担——wake_session_parked 钩子在原生
+// 主路径退役的等价性证据（goal durable 路径端到端）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn native_decide_wakes_parked_run_without_wake_hook() {
+    let rig = Rig::new([
+        ScriptedResponse::function_call("ask_user", json!({ "question": "原生路径确认一下？" })),
+        ScriptedResponse::text("原生路径已完成"),
+    ])
+    .await;
+    let session = Uuid::now_v7();
+    let shutdown = CancellationToken::new();
+    spawn_loop(make_worker(&rig), shutdown.clone());
+
+    // ① start_goal → ask_user hold 停靠（pause 档：goal paused + run Waiting）
+    let snap = rig.start_goal(session, "原生唤醒目标", None).await;
+    let run_id = rig.only_run_id().await;
+    wait_goal_status(&rig, &snap.goal_id, "paused").await;
+    let record = rig.run(&run_id).await;
+    let (_fingerprints, expires_at) = assert_parked(&record, &run_id);
+    if expires_at.is_some() {
+        panic!("pause 档 checkpoint expires_at 应为 None，实际 {expires_at:?}");
+    }
+
+    // ② 原生决策（decide_native Respond——REST ask-answer 生产同构路径），零 wake
+    let pending = match rig.gate.list_pending(rig.tenant, Some(session)).await {
+        Ok(p) => p,
+        Err(e) => panic!("list_pending 失败：{e}"),
+    };
+    if pending.len() != 1 {
+        panic!("停靠后窄等待表应恰一条（hold ②登记），实际 {pending:?}");
+    }
+    let call_id = pending[0].function_call_id.clone();
+    let resolved = rig
+        .gate
+        .decide_native(
+            &call_id,
+            approval::NativeAction::Respond {
+                text: "原生回复文本".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("decide_native 失败：{e}"))
+        .unwrap_or_else(|| panic!("原生收件箱应有 open 请求（hold ②b 已入箱）"));
+    if resolved.state != adk_core::ApprovalState::Responded {
+        panic!("Respond 决策应转 Responded，实际 {:?}", resolved.state);
+    }
+    // REST ask-answer 同构窄联动（恢复轮工具 take_decision 消费的文本通道——
+    // decide_native 自身只落宽视图，联动是 REST 端点的职责）
+    let linked = rig
+        .gate
+        .decide_by_call(
+            &call_id,
+            tools::ApprovalDecision::Approve {
+                answer: Some("原生回复文本".into()),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("窄联动失败：{e}"));
+    if !linked {
+        panic!("窄联动必须命中等待表（恢复轮文本注入的事实源）");
+    }
+
+    // ③ 零显式 wake：原生 apply 已把停靠轮 not_before 拉到 now（可认领）
+    let woken_record = rig.run(&run_id).await;
+    match woken_record.not_before {
+        Some(_) => {}
+        other => panic!("原生 apply 必须唤醒停靠轮（not_before NULL→now），实际 {other:?}"),
+    }
+
+    // ④ 恢复轮自驱完成：attempt 不增 + 注入文本产出
+    let resumed = wait_run(&rig, |r| {
+        r.run_id == run_id && r.state == RunState::Completed
+    })
+    .await;
+    if resumed.attempt != 1 {
+        panic!("waiting claim 不增 attempt，实际 {}", resumed.attempt);
+    }
+    let text = resumed
+        .result
+        .as_ref()
+        .and_then(|v| v.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if text != "原生路径已完成" {
+        panic!("恢复轮应产出注入文本后的回答，实际 {text:?}");
     }
 
     shutdown.cancel();

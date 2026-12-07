@@ -107,7 +107,7 @@ fn write_script() -> Vec<Vec<LlmResponse>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn write_file_survives_attended_assembly_with_bridge() {
     let root = std::env::temp_dir().join(format!("adk-wf-repro-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&root).expect("工作区根建目录");
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("工作区根建目录: {e}"));
     let target = root.join("verify.md");
 
     let llm: Arc<dyn Llm> = Arc::new(MockLlm::new("mock", write_script()));
@@ -130,7 +130,7 @@ async fn write_file_survives_attended_assembly_with_bridge() {
         .max_iterations(8)
         .tool_timeout(Duration::from_secs(60))
         .build()
-        .expect("LlmAgent 构造");
+        .unwrap_or_else(|e| panic!("LlmAgent 构造: {} {}", e.code, e.message));
 
     // attended 同款 RunConfig：仅注确认桥（service.rs:393 形态）
     let store: Arc<dyn ApprovalStore> = Arc::new(InMemStore::default());
@@ -158,7 +158,7 @@ async fn write_file_survives_attended_assembly_with_bridge() {
             state: Default::default(),
         })
         .await
-        .expect("建会话");
+        .unwrap_or_else(|e| panic!("建会话: {e}"));
 
     let runner = Runner::builder()
         .app_name(APP)
@@ -166,10 +166,10 @@ async fn write_file_survives_attended_assembly_with_bridge() {
         .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
         .run_config(run_config)
         .build()
-        .expect("Runner 构造");
+        .unwrap_or_else(|e| panic!("Runner 构造: {} {}", e.code, e.message));
 
-    let uid = UserId::try_from(USER).expect("UserId");
-    let sid = SessionId::try_from(SESSION).expect("SessionId");
+    let uid = UserId::try_from(USER).unwrap_or_else(|e| panic!("UserId: {e}"));
+    let sid = SessionId::try_from(SESSION).unwrap_or_else(|e| panic!("SessionId: {e}"));
     let stream = runner
         .run(
             uid,
@@ -177,7 +177,7 @@ async fn write_file_survives_attended_assembly_with_bridge() {
             Content::new("user").with_text("用 write_file 建 verify.md 内容 VERIFY-OK"),
         )
         .await
-        .expect("run 发起");
+        .unwrap_or_else(|e| panic!("run 发起: {e}"));
 
     let mut errors: Vec<String> = Vec::new();
     let mut finished_summary = String::new();
@@ -206,7 +206,7 @@ async fn write_file_survives_attended_assembly_with_bridge() {
         target.exists(),
         "write_file 闭包应已执行（文件落盘）；工具错误面：{errors:?}"
     );
-    let body = std::fs::read_to_string(&target).expect("读回");
+    let body = std::fs::read_to_string(&target).unwrap_or_else(|e| panic!("读回: {e}"));
     assert_eq!(body, "VERIFY-OK 内容验证", "写入内容一致");
     let internal: Vec<&String> = errors.iter().filter(|e| e.contains("tool.internal")).collect();
     assert!(internal.is_empty(), "不应出现 tool.internal：{internal:?}");

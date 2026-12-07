@@ -350,6 +350,7 @@ fn rig_cfg(wait_until_secs: Option<u64>) -> GoalWorkerConfig {
         wait_until_secs,
         activity_hook: None,
         event_forwarder: None,
+        approval_service: None,
     }
 }
 

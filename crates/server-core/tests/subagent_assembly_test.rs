@@ -545,6 +545,7 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
             bus: bus.clone(),
             runs: assembly.runs.clone(),
             runner_factory: factory,
+            approval_service: None,
             subagent: Some(assembly.wiring()),
         },
         goal_shutdown.clone(),

@@ -168,6 +168,7 @@ async fn goal_runtime(
         wait_until_secs: None,
         activity_hook: None,
         event_forwarder: None,
+        approval_service: None,
     };
     let store = std::sync::Arc::new(GoalStore::new(db.clone()));
     let lifecycle = std::sync::Arc::new(goal::GoalLifecycle::new(
@@ -199,11 +200,18 @@ async fn state_with_goal_and_gate() -> (
 }
 
 /// 造停靠轮（复刻 worker 停靠序列：enqueue → claim → wait(None)），返回 run_id。
-async fn park_run(runs: &std::sync::Arc<dyn adk_core::DurableRunStore>, session: Uuid) -> String {
+/// app/user 按 identity 装配口径（tenant/owner UUID 字符串——原生 apply 的
+/// RunFilter 会话三元过滤据此命中停靠轮）。
+async fn park_run(
+    runs: &std::sync::Arc<dyn adk_core::DurableRunStore>,
+    tenant: Uuid,
+    user: Uuid,
+    session: Uuid,
+) -> String {
     let run = adk_core::NewRun::new(
         "goals",
-        "route-test-tenant",
-        "route-test-user",
+        tenant.to_string(),
+        user.to_string(),
         "goal",
         serde_json::json!({ "text": "停靠轮" }),
     )
@@ -348,7 +356,7 @@ async fn post_approve(
 async fn ask_answer_parked_round_fills_text_and_wakes() {
     let (state, tenant, user, runs, gate) = state_with_goal_and_gate().await;
     let session = insert_session(state.db.conn(), tenant, user).await;
-    let run_id = park_run(&runs, session).await;
+    let run_id = park_run(&runs, tenant, user, session).await;
     register_pending(&gate, tenant, user, session, "call-park-ask").await;
     // adk 视图 pending（停靠轮 governed hold 登记形态）——镜像桥反查锚点
     let (scope, fingerprint) = seed_adk_pending(&gate, tenant, session, "call-park-ask").await;
@@ -808,4 +816,164 @@ async fn ask_answer_blank_text_receipts_4101() {
     .await;
     let json = body_json(resp).await;
     assert_eq!(json["code"], 0, "后续合法回答照常回填：{json}");
+}
+
+// ---------------------------------------------------------------------------
+// 用例 N（审批链原生化对齐）：原生收件箱主路径——submit_inbox 入箱 → GET 列出
+// （原生请求卡片形态）→ POST approve 走原生 decide → 决策落宽视图 store + 停靠轮
+// 由原生 apply 唤醒（wake 钩子在原生路径退役）+ 窄联动写等待表。
+// ---------------------------------------------------------------------------
+
+/// 停靠调用样本（hold_or_take_decision ②b 构造的同款 ApprovalCall 形态）。
+fn held_call(tenant: Uuid, owner: Uuid, session: Uuid, call_id: &str) -> adk_core::ApprovalCall {
+    adk_core::ApprovalCall {
+        scope: adk_core::ApprovalScope::new(
+            tenant.to_string(),
+            owner.to_string(),
+            session.to_string(),
+        ),
+        request: ToolConfirmationRequest::new(
+            "ask_user",
+            serde_json::json!({ "question": "原生路径几点开会？" }),
+        )
+        .with_function_call_id(call_id),
+        reason: "Tool 'ask_user' requires user approval".into(),
+        agent_name: "root".into(),
+        invocation_id: "inv-native".into(),
+        run_id: None,
+        acting: None,
+    }
+}
+
+#[tokio::test]
+async fn native_inbox_approve_decision_wakes_parked_run() {
+    let (state, tenant, user, runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+
+    // 造停靠轮（worker.rs 停靠序列严格同款：enqueue → claim → set_checkpoint
+    // (AwaitingApproval 指纹) → wait——原生 apply 的会话扫描按 checkpoint 指纹
+    // 过滤命中；wait 先于 checkpoint 会令 epoch 失效，序不可换）
+    let fingerprint = held_call(tenant, user, session, "call-native-1").request.fingerprint();
+    let new = adk_core::NewRun::new(
+        "goals",
+        tenant.to_string(),
+        user.to_string(),
+        "goal",
+        serde_json::json!({ "text": "停靠轮" }),
+    )
+    .with_session_id(session.to_string())
+    .with_concurrency_key(format!("session:{session}"), adk_core::OnConflict::Enqueue);
+    let run_id = match runs.enqueue(new).await.unwrap_or_else(|e| panic!("enqueue 失败：{} {}", e.code, e.message)) {
+        adk_core::Enqueued::Created(r) | adk_core::Enqueued::Existing(r) => r.run_id.clone(),
+        adk_core::Enqueued::Rejected { .. } => panic!("停靠轮 enqueue 不应被并发拒绝"),
+    };
+    let claimed = runs
+        .claim("goals", "approval-route-worker", std::time::Duration::from_secs(30))
+        .await
+        .unwrap_or_else(|e| panic!("claim 失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("停靠轮应可被 claim"));
+    runs.set_checkpoint(
+        &run_id,
+        claimed.epoch,
+        adk_core::RunCheckpointRef::AwaitingApproval {
+            session_id: session.to_string(),
+            invocation_id: None,
+            fingerprints: vec![fingerprint],
+            expires_at: None,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("set_checkpoint 失败：{} {}", e.code, e.message));
+    runs.wait(&run_id, claimed.epoch, None)
+        .await
+        .unwrap_or_else(|e| panic!("wait 停靠失败：{} {}", e.code, e.message));
+
+    // 原生服务装配（生产 serve 流程同构——goal 装配段带 run store 注入）
+    gate.init_approval_service(Some(runs.clone()))
+        .unwrap_or_else(|e| panic!("init_approval_service 失败：{e}"));
+
+    // 停靠提交（submit_inbox——工具内确认 ②b 面）：收件箱产生请求卡片
+    let submitted = ApprovalStore::submit_inbox(gate.as_ref(), held_call(tenant, user, session, "call-native-1"))
+        .await
+        .unwrap_or_else(|e| panic!("submit_inbox 失败：{e}"));
+    assert!(submitted, "服务已装配，提交必须走原生面");
+
+    // GET approvals：原生请求卡片可见（callId 经停靠调用反查；preview 为原始 args）
+    let app = http_api::build_router(state.clone());
+    let req = Request::get(format!("/api/sessions/{session}/approvals"))
+        .header("authorization", format!("Bearer {}", signed_access_token(user)))
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK, "GET approvals 回执 200");
+    let json = body_json(resp).await;
+    let items = json["data"]["approvals"].as_array().unwrap_or_else(|| panic!("data.approvals 应为数组：{json}"));
+    assert_eq!(items.len(), 1, "原生收件箱恰一条：{json}");
+    assert_eq!(items[0]["callId"], "call-native-1", "callId 反查自停靠调用：{json}");
+    assert_eq!(items[0]["tool"], "ask_user");
+    assert!(
+        items[0]["requestId"].as_str().unwrap_or_default().starts_with("apr_"),
+        "原生请求 id 形态（apr_ 前缀）：{json}"
+    );
+
+    // POST approve（callId 寻址）——原生 decide 主路径
+    let resp = post_approve(
+        &state,
+        user,
+        r#"{"approvalId":"call-native-1","approved":true}"#.into(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "approve 回执 200");
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "原生决策路径成功回执：{json}");
+
+    // 宽视图：决定落 store（恢复轮 take_approval 闭环的事实源）+ 收件箱转终态
+    let scope = ApprovalScope::new(tenant.to_string(), user.to_string(), session.to_string());
+    let fingerprint = held_call(tenant, user, session, "call-native-1").request.fingerprint();
+    let approval = AdkStore::take_approval(gate.as_ref(), &scope, &fingerprint)
+        .await
+        .unwrap_or_else(|e| panic!("take_approval 失败: {e}"))
+        .unwrap_or_else(|| panic!("原生决策必须落宽视图 store"));
+    assert_eq!(approval.decision, adk_core::ToolConfirmationDecision::Approve);
+
+    // GET approvals：open 请求已终态 + applied，不再列出
+    let app = http_api::build_router(state.clone());
+    let req = Request::get(format!("/api/sessions/{session}/approvals"))
+        .header("authorization", format!("Bearer {}", signed_access_token(user)))
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    let json = body_json(resp).await;
+    assert_eq!(
+        json["data"]["approvals"].as_array().map(|a| a.len()),
+        Some(0),
+        "决策后收件箱本会话不再有待批项：{json}"
+    );
+
+    // 窄面清场形态：本用例不登记窄等待项（模拟 attended clear_pending_approvals /
+    // 桥超时 cancel_pending 之后的收件箱独存形态）——can_touch 靠原生兜底寻址
+    // （native_ownership）命中，窄联动写回自然 miss（无害）
+    let taken = ApprovalStore::take_decision(gate.as_ref(), "call-native-1")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    assert!(taken.is_none(), "窄面单轨清场形态下无窄决定，实际 {taken:?}");
+
+    // 原生 apply 唤醒停靠轮（wake 钩子退役的等价性证据——REST 主路径零 wake 调用）
+    let woken = runs
+        .get(&run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get 恢复轮失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("恢复轮应存在"));
+    assert_eq!(woken.state, adk_core::RunState::Waiting, "wake 不改状态");
+    assert!(
+        woken.not_before.is_some(),
+        "原生 apply 必须唤醒指纹命中的停靠轮（not_before NULL→now），实际 {:?}",
+        woken.not_before
+    );
 }

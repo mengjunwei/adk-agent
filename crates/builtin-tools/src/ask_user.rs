@@ -97,7 +97,14 @@ impl Tool for AskUserTool {
                     created_at: chrono::Utc::now(),
                 };
                 let store = Arc::clone(store);
-                match hold_or_take_decision(store, pending, request, |a| ctx.set_actions(a)).await?
+                match hold_or_take_decision(
+                    store,
+                    ctx.as_ref(),
+                    pending,
+                    request,
+                    |a| ctx.set_actions(a),
+                )
+                .await?
                 {
                     // 文本注入（Task 3）：Some 非空白 = 用户答案原样进
                     // FunctionResponse（恢复轮模型从历史接续——无人值守 ask 回填的

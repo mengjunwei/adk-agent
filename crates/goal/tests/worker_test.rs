@@ -299,6 +299,7 @@ fn fast_cfg(worker_id: &str) -> GoalWorkerConfig {
         wait_until_secs: None,
         activity_hook: None,
         event_forwarder: None,
+        approval_service: None,
     }
 }
 

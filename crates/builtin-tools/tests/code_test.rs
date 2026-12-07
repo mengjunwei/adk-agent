@@ -304,7 +304,7 @@ async fn write_file_against_real_workspace_root() {
         .execute(ctx, serde_json::json!({"path": "live-verify.md", "content": "LIVE-OK"}))
         .await;
     match out {
-        Ok(v) => assert!(v.to_string().contains("LIVE-OK") || v.to_string().len() > 0, "成功返回: {v}"),
+        Ok(v) => assert!(v.to_string().contains("LIVE-OK") || !v.to_string().is_empty(), "成功返回: {v}"),
         Err(e) => panic!("真机形态写入失败: {:?} | {}", e.code, e.message),
     }
 }
@@ -323,15 +323,17 @@ fn code_tools_declare_parameters_schema() {
         let schema = t
             .parameters_schema()
             .unwrap_or_else(|| panic!("{name} 缺参数 schema（模型将发空调用）"));
-        let obj = schema.as_object().expect("schema 是对象");
+        let obj = schema
+            .as_object()
+            .unwrap_or_else(|| panic!("schema 是对象"));
         assert_eq!(obj.get("type").and_then(|v| v.as_str()), Some("object"), "{name}");
         assert!(obj.contains_key("properties"), "{name} 缺 properties");
     }
     // write_file 必填面：path/content 都在 required（ArgumentCheck 据此拒绝空调用）
-    let w = find(&tools, "write_file").unwrap();
+    let w = find(&tools, "write_file").unwrap_or_else(|| panic!("缺少工具 write_file"));
     let required = w
         .parameters_schema()
-        .unwrap()
+        .unwrap_or_else(|| panic!("write_file 缺参数 schema"))
         .get("required")
         .and_then(|v| v.as_array())
         .cloned()
@@ -355,10 +357,10 @@ async fn write_file_rejects_empty_arguments_with_invalid_input() {
         None => panic!("缺少工具"),
     };
     // 真机形态：模型空调用（meta args={}）
-    let err = w
-        .execute(ctx.clone(), serde_json::json!({}))
-        .await
-        .expect_err("空参数必须被 ArgumentCheck 拒绝");
+    let err = match w.execute(ctx.clone(), serde_json::json!({})).await {
+        Err(e) => e,
+        Ok(_) => panic!("空参数必须被 ArgumentCheck 拒绝"),
+    };
     assert_eq!(err.code, "tool.invalid_arguments", "拒绝码：{}", err.code);
     assert!(
         err.message.contains("path"),
@@ -372,10 +374,10 @@ async fn write_file_rejects_empty_arguments_with_invalid_input() {
     }
     // ArgumentCheck 已在严格模式拒空 path（required 判非缺失字符串不拒空串）——
     // 空串 path 由闭包内防御拦截
-    let err2 = w
-        .execute(ctx, bad)
-        .await
-        .expect_err("空串 path 必须被闭包防御拒绝");
+    let err2 = match w.execute(ctx, bad).await {
+        Err(e) => e,
+        Ok(_) => panic!("空串 path 必须被闭包防御拒绝"),
+    };
     assert_eq!(
         err2.code, "tool.invalid_arguments",
         "空串 path 走闭包防御（input_err）：{} ({})",

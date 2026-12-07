@@ -374,7 +374,50 @@ pub async fn approve(
             reason: body.note.clone().unwrap_or_else(|| "User declined".into()),
         }
     };
-    // 双寻址回填：① call_id 优先（事件与桥登记同键，命中即回执成功）；② 查无回落
+    // 双寻址回填（审批链原生化对齐——原生收件箱主路径 + 窄面兜底）：
+    // ① gate.decide_native（原生 ApprovalService.decide）：决策落宽视图 store
+    //    （apply 自动唤醒 goal 停靠轮——wake 钩子在该路径退役）+ 收件箱请求转
+    //    终态；成功后窄联动写等待表（桥轮询通道/工具恢复轮 take_decision 消费）；
+    // ② 原生未命中（桥轮询窗内早到决定等纯窄形态——收件箱无 open 请求）回落
+    //    现状窄路径：decide_by_call（call_id 优先）→ decide(request_id)，含
+    //    mirror 双视图联动与 wake 兜底（收件箱缺席时停靠轮无原生唤醒面）。
+    let native_action = if body.approved {
+        approval::NativeAction::Approve
+    } else {
+        approval::NativeAction::Reject {
+            reason: body.note.clone().unwrap_or_else(|| "User declined".into()),
+        }
+    };
+    match gate.decide_native(&body.approval_id, native_action).await {
+        Ok(Some(_)) => {
+            tracing::info!(
+                approval_id = %body.approval_id,
+                approved = body.approved,
+                "审批回填成功（原生收件箱路径）——决策已落 store，停靠轮由原生 apply 唤醒"
+            );
+            // 窄联动（桥轮询通道——attended run 本体在 handler future 上等待时经
+            // take_decision 拾取即闭环）：失败=条目已清场（run 结束），幂等无害
+            let _ = tools::ApprovalStore::decide_by_call(
+                gate.as_ref(),
+                &body.approval_id,
+                decision.clone(),
+            )
+            .await;
+            remember_rule_after_approve(&gate, &body.approval_id, remember).await;
+            return ok_json(serde_json::json!({}));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            // 原生决策失败（store 故障/版本冲突风暴）——回落窄面：窄写成功仍可
+            // 闭环（mirror 桥 + wake 兜底），warn 留痕
+            tracing::warn!(
+                approval_id = %body.approval_id,
+                error = %e,
+                "原生收件箱决策失败，回落窄面路径"
+            );
+        }
+    }
+    // 窄面路径：① call_id 优先（事件与桥登记同键，命中即回执成功）；② 查无回落
     // request_id（UUID 形态旧路径）；非 UUID 且 call_id 查无 = 寻址键已失效（run 已
     // 结束/条目已清），同落 4101 幂等回执不泄露存在性
     let call_hit =
@@ -390,8 +433,9 @@ pub async fn approve(
             approved = body.approved,
             "审批回填成功（call_id 寻址）——等待表决定已写，恢复轮经 resume run 消费"
         );
-        // decide wake 钩子（goal 无人值守停靠轮提前唤醒；pause 档唯一自动恢复
-        // 入口）：回填成功后按 call 键归属查会话，唤醒其 Waiting 停靠轮
+        // decide wake 钩子（窄兜底路径保留——原生路径的唤醒由 service.apply 承担，
+        // 此处只覆盖收件箱缺席的窄形态停靠轮）：回填成功后按 call 键归属查会话，
+        // 唤醒其 Waiting 停靠轮
         if let Ok(Some((_, _, session))) =
             tools::ApprovalStore::ownership_by_call(gate.as_ref(), &body.approval_id).await
         {
@@ -541,9 +585,11 @@ pub async fn ask_answer(
             Err(e) => return error_response(e, &new_trace_id()),
         }
     }
-    // ② 停靠回填路径：窄决定 Approve{answer} 经 decide_by_call 双寻址写等待表
-    // + wake 停靠轮。can_touch 已命中，此处查无 = 条目已被并发取走/清理 →
-    // 4101 幂等回执同形（不泄露存在性）。
+    // ② 停靠回填路径（审批链原生化对齐——原生主路径 + 窄面兜底）：文本经原生
+    // Respond 动作落收件箱（outcome=deny+message，模型可读文本——ask 语义的
+    // 收件箱侧正确形态）+ 窄联动写 Approve{answer}（工具恢复轮 take_decision
+    // 消费的文本通道）；can_touch 已命中，原生/窄双未命中 = 条目已被并发取走/
+    // 清理 → 4101 幂等回执同形（不泄露存在性）。
     //
     // 空白串口径（登记项 3）：停靠回填文本为空白 = 无有效回答，拒绝回填（4101
     // 幂等不落库不 wake）——与 approve 端点空白 note 兜底（filter !trim().is_empty）
@@ -554,6 +600,40 @@ pub async fn ask_answer(
     let decision = tools::ApprovalDecision::Approve {
         answer: Some(body.answer.clone()),
     };
+    // 原生主路径：Respond 决策（apply 自动唤醒 goal 停靠轮）+ 窄联动
+    match gate
+        .decide_native(
+            &body.approval_id,
+            approval::NativeAction::Respond {
+                text: body.answer.clone(),
+            },
+        )
+        .await
+    {
+        Ok(Some(_)) => {
+            tracing::info!(
+                approval_id = %body.approval_id,
+                "ask 回填成功（原生收件箱路径）——Respond 决策已落 store，停靠轮由原生 apply 唤醒"
+            );
+            let _ = tools::ApprovalStore::decide_by_call(
+                gate.as_ref(),
+                &body.approval_id,
+                decision.clone(),
+            )
+            .await;
+            return ok_json(serde_json::json!({}));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                approval_id = %body.approval_id,
+                error = %e,
+                "原生收件箱 Respond 失败，回落窄面路径"
+            );
+        }
+    }
+    // 窄面兜底：窄决定 Approve{answer} 经 decide_by_call 双寻址写等待表
+    // + wake 停靠轮（收件箱缺席时的唤醒兜底）。
     let call_hit =
         tools::ApprovalStore::decide_by_call(gate.as_ref(), &body.approval_id, decision.clone())
             .await;
@@ -587,14 +667,19 @@ pub async fn ask_answer(
     receipt()
 }
 
-/// 等待表只读端点（goal P2 Task 2）：本会话审批等待项列表。
+/// 等待表只读端点（goal P2 Task 2；审批链原生化对齐后改读原生收件箱视图）：
+/// 本会话审批等待项列表。
 ///
-/// 鉴权照既有会话路由模板（`ensure_access`：属主/管理员/session:manage_any/
-/// 授权读；跨租户资源不可见 → 404 防探测既有口径）。无人值守轮 SSE 不转发审批
-/// 事件（triage ②-8 登记延后，挂 board B4-b 实时层评估），前端审批卡寻址键经本
-/// 端点兜底获取；goal 未装配不影响——审批域独立挂点（agent/auth/approval 恒开）。
-/// 响应字段 camelCase（callId/tool/preview/createdAt/requestId）——寻址键与
-/// approve/ask-answer 的 approvalId 双寻址（call_id 优先/request_id 回落）对齐。
+/// 数据源：`approval::ApprovalGateImpl::inbox_by_session`——宽 requests 的 open
+/// 请求（原生收件箱主面，call_id 经 fingerprint 从停靠调用反查）+ 窄等待表未被
+/// 覆盖条目并入（submit 失败/服务未装配的兜底形态），语义对齐框架 InboxQuery
+/// 会话过滤。鉴权照既有会话路由模板（`ensure_access`：属主/管理员/
+/// session:manage_any/授权读；跨租户资源不可见 → 404 防探测既有口径）。无人值守
+/// 轮 SSE 不转发审批事件（triage ②-8 登记延后，挂 board B4-b 实时层评估），前端
+/// 审批卡寻址键经本端点兜底获取；goal 未装配不影响——审批域独立挂点
+///（agent/auth/approval 恒开）。响应字段 camelCase（callId/tool/preview/createdAt/
+/// requestId）——寻址键与 approve/ask-answer 的 approvalId 双寻址（call_id 优先/
+/// request_id 回落——原生 apr_ 请求 id 与窄 UUID 形态都命中）对齐，前端 DTO 零感知。
 pub async fn list_session_approvals(
     State(state): State<AppState>,
     Auth(p): Auth,
@@ -607,13 +692,7 @@ pub async fn list_session_approvals(
         // 审批域缺席 = 无等待项（幂等空列表——能力缺席不落错误信封）
         return ok_json(serde_json::json!({ "approvals": [] }));
     };
-    let rows = match tools::ApprovalStore::list_pending(
-        gate.as_ref(),
-        p.tenant_id,
-        Some(session_id),
-    )
-    .await
-    {
+    let rows = match gate.inbox_by_session(session_id).await {
         Ok(rows) => rows,
         Err(e) => return error_response(e, &new_trace_id()),
     };
@@ -622,7 +701,7 @@ pub async fn list_session_approvals(
         .map(|r| {
             serde_json::json!({
                 "requestId": r.request_id,
-                "callId": r.function_call_id,
+                "callId": r.call_id,
                 "tool": r.tool,
                 "preview": r.preview,
                 "createdAt": r.created_at,
@@ -632,10 +711,13 @@ pub async fn list_session_approvals(
     ok_json(serde_json::json!({ "approvals": items }))
 }
 
-/// decide wake 钩子（goal 无人值守停靠轮提前唤醒；lifecycle.rs:461 wait 档注释
-/// 预留的前置任务节点）：goal 挂点缺省（交互域会话/未启用 goal）no-op；按会话
-/// 并发键唤醒 Waiting 停靠轮。失败仅 log 不阻断审批回执——审批写回已成功，
-/// wake 仅是加速器（停靠轮另有 wait 档自然到期兜底）。
+/// decide wake 钩子（窄兜底路径专用——审批链原生化对齐后降级）：goal 停靠轮的
+/// 主唤醒面已由原生 ApprovalService.apply 承担（decide → run_store.wake，请求
+/// 挂名 run + 同会话 Waiting 且 checkpoint AwaitingApproval 指纹命中的全部轮）；
+/// 本钩子只覆盖收件箱缺席的窄形态（原生 decide 未命中、纯窄 decide_by_call 兜底
+/// 写决定的停靠轮——submit 失败/服务未装配场景）。goal 挂点缺省（交互域会话/
+/// 未启用 goal）no-op；按会话并发键唤醒 Waiting 停靠轮。失败仅 log 不阻断审批
+/// 回执——审批写回已成功，wake 仅是加速器（停靠轮另有 wait 档自然到期兜底）。
 async fn wake_parked_after_decide(state: &AppState, session_id: Uuid) {
     let Some(goal) = state.goal.as_ref() else {
         return;
@@ -681,6 +763,12 @@ async fn can_touch_pending(state: &AppState, p: &authn::AuthPrincipal, approval_
         && let Ok(triple) = tools::ApprovalStore::ownership(gate.as_ref(), request_id).await
     {
         return allowed(triple);
+    }
+    // ③ 原生收件箱兜底（审批链原生化对齐）：窄等待项被 run 收尾清场后
+    // （attended clear_pending_approvals / 桥超时 cancel_pending），收件箱 open
+    // 请求仍在——缺失本寻址会让原生停靠项被 4101 拒批（批准主路径不可达）
+    if let Ok(Some(triple)) = gate.native_ownership(approval_id).await {
+        return allowed(Some(triple));
     }
     false
 }

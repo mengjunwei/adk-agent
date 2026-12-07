@@ -290,6 +290,7 @@ fn lc_cfg() -> GoalWorkerConfig {
         wait_until_secs: None,
         activity_hook: None,
         event_forwarder: None,
+        approval_service: None,
     }
 }
 

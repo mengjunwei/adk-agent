@@ -84,6 +84,19 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         function_call_id: &str,
     ) -> AppResult<Option<(Uuid, Uuid, Uuid)>>;
+    /// 停靠收件箱提交（原生 ApprovalService 对齐）：工具内确认登记窄 pending 后，
+    /// 把停靠调用提交进 adk 原生收件箱（`ApprovalService::submit_call`）——REST
+    /// decide 主路径走原生决策入口，决策落宽视图 store 且 apply 自动唤醒停靠的
+    /// durable run。返回 false = 服务未装配（L3 未 init——调用方照常走窄面，行为
+    /// 与原生化之前一致）。默认 false（测试替身/未实现方零改动）。
+    async fn submit_inbox(&self, _call: adk_core::ApprovalCall) -> AppResult<bool> {
+        Ok(false)
+    }
+    /// 原生服务视图（attended RunConfig 装配面用——`RunConfigBuilder::approval_service`
+    /// 一并装 store，governed 停靠自动 submit_call 进收件箱）。默认 None（未装配）。
+    fn native_service(&self) -> Option<Arc<dyn adk_core::ApprovalService>> {
+        None
+    }
 }
 
 /// adk → 窄侧决定映射（adk 侧无文本维度，Approve 一律 `answer: None` 纯批准）。
@@ -163,10 +176,18 @@ pub fn identity_from_ctx(ctx: &dyn adk_core::ToolContext) -> adk_core::Result<(U
 ///    框架把调用置 Held、发确认事件并以挂起结束 run（SSE `approval_requested`
 ///    由翻译层在确认事件上产生），返回 `None` 表调用方应以 pending 响应收尾。
 ///
+/// 原生收件箱对齐（②b）：登记窄 pending 后把停靠调用提交进 adk 原生收件箱
+/// （`submit_inbox` → ApprovalService::submit_call）——收件箱是 REST 决策主路径的
+/// 寻址面与 durable run 决策唤醒的事实源；服务未装配（返回 false）时行为与
+/// 原生化之前完全一致（窄面单轨）。run_id 不携带（工具层拿不到 durable run id）：
+/// 决策 apply 经会话内 Waiting 停靠轮的 checkpoint 指纹扫描兜底唤醒，与原生
+/// "a later run parked on the call" 语义同款。
+///
 /// 红线：本函数不阻塞等待决定（决定轮询由框架 resume 重入承担——新一轮 run 的
 /// RESUME HELD CALLS 段重新 dispatch 同一 call，工具再次进入本函数取决定）。
 pub async fn hold_or_take_decision(
     store: Arc<dyn ApprovalStore>,
+    ctx: &dyn adk_core::ToolContext,
     pending: ApprovalRequest,
     request: ToolConfirmationRequest,
     set_actions: impl FnOnce(EventActions),
@@ -177,7 +198,40 @@ pub async fn hold_or_take_decision(
         return Ok(Some(decision));
     }
     // ② 登记 pending（upsert 幂等；同 call_id 已决条目由 store 保留语义兜底）
-    store.record_pending(pending).await.map_err(store_err)?;
+    store.record_pending(pending.clone()).await.map_err(store_err)?;
+    // ②b 原生收件箱提交（submit_call：宽 pending 登记 + 收件箱请求卡片）——
+    // 失败不阻断窄面停靠（收件箱缺席只降级 REST 决策路径，窄面照常闭环）
+    let inbox_call = adk_core::ApprovalCall {
+        // scope 口径 = identity 装配（app_name=tenant、user_id=会话属主、
+        // session_id=会话 UUID）——与 governed path 的 gate.scope 同源
+        scope: adk_core::ApprovalScope::new(
+            pending.tenant_id.to_string(),
+            pending.owner_user_id.to_string(),
+            pending.session_id.to_string(),
+        ),
+        request: request.clone(),
+        reason: format!("Tool '{}' requires user approval", pending.tool),
+        agent_name: ctx.agent_name().to_string(),
+        invocation_id: ctx.invocation_id().to_string(),
+        run_id: None,
+        acting: request.acting.clone().map(|acting| *acting),
+    };
+    match store.submit_inbox(inbox_call).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(
+                tool.name = %pending.tool,
+                "原生审批服务未装配，停靠走窄面单轨"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                tool.name = %pending.tool,
+                error = %e,
+                "原生收件箱提交失败（不阻断窄面停靠）"
+            );
+        }
+    }
     // ③ 挂确认事件 actions：框架据此 Held + 发确认事件 + 挂起收尾（原始请求原样
     //    上屏——function_call_id/args/acting/evidence 全保留，翻译层 SSE 与 resume
     //    扫描同键）

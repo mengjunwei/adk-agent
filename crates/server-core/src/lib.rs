@@ -126,6 +126,12 @@ async fn serve_solo(
     let goal_assembly =
         assemble_goal_for_serve(&cfg, &db, &ds, subagent_assembly.as_ref(), shutdown.clone())
             .await?;
+    // 原生审批服务兜底组装（审批链原生化对齐）：goal 未启用时 REST 决策主路径
+    // 仍需收件箱/原生 decide（无 durable run 可唤醒——传 None）。goal 装配段已
+    // 注入带 run store 版时本调用被幂等忽略（首个注入胜出）。
+    if let Err(e) = ds.approval_gate.init_approval_service(None) {
+        tracing::warn!(error = %e, "原生审批服务兜底组装失败（REST 决策回落窄面路径）");
+    }
     // scheduler 驱动接线（流程测试 #6）：fire 生产者与 goal worker 同源 runs/
     // 队列，enabled 才挂（kill switch 三断面一致性）
     spawn_scheduler_driver(
@@ -1194,6 +1200,10 @@ pub struct GoalAssemblyInput<'a> {
     /// Runner 工厂（每 worker 独建；生产面经 [`production_goal_runner_factory`]，
     /// 测试注入 ScriptedLlm 替身）
     pub runner_factory: Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>,
+    /// 原生审批服务（审批链原生化对齐）：Some 时 worker 每轮 RunConfig 接入
+    /// （`with_approval_service`）。装配侧从 approval gate 取（init 后视图）；
+    /// None = 测试直构等未装配形态（worker 走 runner 级 store 单轨）。
+    pub approval_service: Option<Arc<dyn adk_core::ApprovalService>>,
     /// 子代理装配接线（Task 5）：Some 时 worker 构造带 activity hook（registry
     /// 注册 + notice 标注）且 outcome sink 换 `SubagentOutcomeSink` 装饰器（Task 3
     /// 产物接线上场）；None = kill switch/未装配（goal 行为零变化）。
@@ -1236,6 +1246,12 @@ pub async fn assemble_goal(
         return Ok(None);
     };
     let worker_cfg = goal::GoalWorkerConfig::from_section(section)?;
+    // 原生审批服务注入（审批链原生化对齐）：worker 每轮 RunConfig 接入——
+    // governed 停靠自动入箱 + 恢复扫描命中原生决策面
+    let worker_cfg = match input.approval_service.clone() {
+        Some(service) => worker_cfg.with_approval_service(service),
+        None => worker_cfg,
+    };
     // 子代理接线（Task 5）：worker 构造带活跃钩子（registry 注册 + notice 标注
     // ——装饰器/宿主 Steered 臂依赖此注册桥）；None = 零挂钩（既有行为不变）
     let worker_cfg = match input.subagent.as_ref() {
@@ -1591,6 +1607,14 @@ pub(crate) async fn assemble_goal_for_serve(
         Some(sa) => sa.runs.clone(),
         None => connect_run_store_for_profile(cfg).await?,
     };
+    // 原生审批服务组装（审批链原生化对齐）：runs 在手即注入——REST decide 原生
+    // 决策路径的 apply 自动唤醒停靠轮（请求挂名 run + 同会话 Waiting 且 checkpoint
+    // AwaitingApproval 指纹命中），goal 停靠轮恢复由此覆盖（wake_session_parked
+    // 钩子退役）。装配幂等：首个注入胜出（serve 尾部 None 兜底被忽略）。
+    if let Err(e) = ds.approval_gate.init_approval_service(Some(runs.clone())) {
+        tracing::warn!(error = %e, "原生审批服务组装失败（REST 决策回落窄面路径）");
+    }
+    let approval_service = ds.approval_gate.approval_service();
     // 会话持久路径（worker ensure_session 与 lifecycle start_goal 共用同一实例）
     let sessions = Arc::new(session_store::DbSessionService::new(
         db.as_ref().clone(),
@@ -1640,6 +1664,8 @@ pub(crate) async fn assemble_goal_for_serve(
             bus: ds.bus.clone(),
             runs: runs.clone(),
             runner_factory: factory,
+            // 原生审批服务（审批链原生化对齐——worker 每轮 RunConfig 接入）
+            approval_service,
             // 子代理接线（Task 5）：worker hook + outcome sink 装饰器注入面
             subagent: subagent_assembly.map(|sa| sa.wiring()),
         },
@@ -2166,8 +2192,14 @@ impl adk_core::Tool for ApprovalShellTool {
                     created_at: chrono::Utc::now(),
                 };
                 let store: Arc<dyn tools::ApprovalStore> = self.gate.clone();
-                match tools::hold_or_take_decision(store, pending, request, |a| ctx.set_actions(a))
-                    .await?
+                match tools::hold_or_take_decision(
+                    store,
+                    ctx.as_ref(),
+                    pending,
+                    request,
+                    |a| ctx.set_actions(a),
+                )
+                .await?
                 {
                     // shell 忽略 answer 文本（answer=None 纯批准与 Some 等效——文本
                     // 载体只服务 ask_user，goal P2 Task 1 决定面扩形态的编译同步点）

@@ -211,6 +211,12 @@ pub async fn serve_cluster(
         shutdown.clone(),
     )
     .await?;
+    // 原生审批服务兜底组装（审批链原生化对齐；与 serve_solo 同构）：goal 未启用
+    // 时 REST 决策主路径仍需收件箱/原生 decide。goal 装配段已注入带 run store 版
+    // 时本调用被幂等忽略（首个注入胜出）。
+    if let Err(e) = ds.approval_gate.init_approval_service(None) {
+        tracing::warn!(error = %e, "原生审批服务兜底组装失败（REST 决策回落窄面路径）");
+    }
     // scheduler 驱动接线（流程测试 #6；与 serve_solo 同构——fire 生产者与 goal
     // worker 同源 runs/队列，enabled 才挂）
     crate::spawn_scheduler_driver(

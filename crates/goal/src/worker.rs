@@ -139,6 +139,12 @@ pub struct GoalWorkerConfig {
     /// None；from_section 换算面无转发来源，装配侧 [`Self::with_event_forwarder`]
     /// 后置注入。
     pub event_forwarder: Option<Arc<dyn RunEventForwarder>>,
+    /// 原生审批服务（审批链原生化对齐）：Some 时每轮 RunConfig 经
+    /// `RunConfigBuilder::approval_service` 接入（service 自带的 store 一并装——
+    /// governed 停靠自动 submit_call 进收件箱、恢复扫描 has_decision 命中原生
+    /// 决策面）。None = 既有形态（runner 级 approval_store 单轨）。直构路径默认
+    /// None；装配侧 [`Self::with_approval_service`] 后置注入。
+    pub approval_service: Option<Arc<dyn adk_core::ApprovalService>>,
 }
 
 impl GoalWorkerConfig {
@@ -211,7 +217,20 @@ impl GoalWorkerConfig {
                 config::GoalApprovalMode::Pause => None,
                 config::GoalApprovalMode::Wait => Some(section.wait_expires_secs),
             },
+            // 原生服务无配置来源——装配侧 with_approval_service 注入（审批链
+            // 原生化对齐）
+            approval_service: None,
         })
+    }
+
+    /// 覆写原生审批服务（审批链原生化对齐——装配侧注入面）。
+    #[must_use]
+    pub fn with_approval_service(
+        mut self,
+        service: Arc<dyn adk_core::ApprovalService>,
+    ) -> Self {
+        self.approval_service = Some(service);
+        self
     }
 
     /// 覆写 run 活跃注册钩子（subagent P3 Task 3——notice 投递链装配入口）。
@@ -656,6 +675,14 @@ impl GoalWorker {
                 .collect();
             layers.push(Arc::new(ToolCeiling::new(allowed)));
             config_builder = config_builder.tool_policy(Arc::new(StrictestPolicy::new(layers)));
+        }
+        // 原生审批服务接入（审批链原生化对齐）：RunConfigBuilder::approval_service
+        // 一并装 store（service 自带）——governed 停靠自动 submit_call 进收件箱、
+        // 恢复扫描 has_decision 命中原生决策面（取代窄视图镜像桥的等价覆盖）。
+        // 注意 runner 级 approval_store 只在 run_config 缺 store 时兜底（runner.rs
+        // start_with_config 补丁列表不含 approval_service）——本处显式装配优先。
+        if let Some(service) = &self.cfg.approval_service {
+            config_builder = config_builder.approval_service(service.clone());
         }
         let run_config = config_builder.build();
 

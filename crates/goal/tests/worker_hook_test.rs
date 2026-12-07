@@ -162,6 +162,7 @@ fn make_worker(
         wait_until_secs: None,
         activity_hook: Some(hook),
         event_forwarder: None,
+        approval_service: None,
     };
     GoalWorker::new(
         runs.clone() as Arc<dyn DurableRunStore>,
