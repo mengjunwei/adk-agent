@@ -377,6 +377,79 @@ describe('replayToItems', () => {
     }
   });
 
+  it('确认挂起响应（status=confirmation_pending）落 held 中性态而非 failed（业务行旧 isError=true 形态）', () => {
+    // 用户实测死锁链一环：ask_user 挂起时工具以 pending 响应收尾——C2 修复前
+    // 落库行 isError=true，回放渲染红色失败卡；等待语义按 adk-core 同口径豁免
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'ask_user',
+        meta: {
+          callId: 'c-hold',
+          response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+          isError: true,
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const held = items[0];
+    if (held?.kind === 'tool') {
+      expect(held.status).toBe('held');
+      expect(held.summary).toContain("waiting for the user's reply");
+    }
+  });
+
+  it('确认挂起响应 codec 行（error 键误判无 isError 字段）同样落 held', () => {
+    // codec 行 result 无 isError 字段、由 response error 键判 failed——挂起响应
+    // 带 error 键（等待原因），不豁免即误判红卡
+    const codecResultMeta = {
+      id: 's:2',
+      timestamp: '2026-01-01T00:00:01Z',
+      invocation_id: 'inv-1',
+      branch: '',
+      author: 'model',
+      actions: {},
+      parts: [
+        {
+          functionResponse: {
+            name: 'ask_user',
+            response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+          },
+          id: 'fc-hold',
+        },
+      ],
+      usage: null,
+      finish_reason: null,
+      partial: false,
+      turn_complete: true,
+      llm_request: null,
+      long_running_tool_ids: [],
+      provider_metadata: {},
+    };
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_result',
+        role: 2,
+        text: null,
+        meta: codecResultMeta,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const held = items[0];
+    if (held?.kind === 'tool') {
+      expect(held.status).toBe('held');
+    }
+  });
+
   // codec 行（Runner 落库，meta=RowMeta）：text 列是模型伴随正文，工具名在 parts
   it('codec 行解析：FunctionCall parts 拆工具卡，伴随正文转 assistant 气泡', () => {
     const rowMeta = {
@@ -648,6 +721,8 @@ describe('replayToItems', () => {
     if (row?.kind === 'approval_replay') {
       expect(row.tool).toBe('shell');
       expect(row.preview).toContain('rm -rf /tmp/x');
+      // 恢复链去重锚：落库行 meta.functionCallId 提取（与等待表/SSE 同键）
+      expect(row.callId).toBe('fc-9');
     }
   });
 

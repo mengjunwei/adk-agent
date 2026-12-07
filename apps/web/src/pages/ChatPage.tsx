@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
-import { useGoalSnapshot, useSession, useRunStream, useSubagentSnapshots } from '@/api/hooks';
+import {
+  useGoalSnapshot,
+  usePendingApprovals,
+  useRunStream,
+  useSession,
+  useSubagentSnapshots,
+} from '@/api/hooks';
 import {
   CAPABILITY_GOAL,
   CAPABILITY_SUBAGENT,
@@ -37,6 +43,16 @@ function SteerNotice(props: { onDone: () => void }) {
   );
 }
 
+/** 审批卡统一形状（SSE 实时与等待表恢复共用 ApprovalCard 渲染）。 */
+type ActiveApproval = { runId: string; callId: string; tool: string; preview: string };
+
+/**
+ * 恢复卡 approve 寻址的 runId 占位（零 UUID）：等待表行不带 run_id，而
+ * POST /api/runs/{run_id}/approve 的路径参数仅语义占位（服务端 `let _ = run_id`
+ * 忽略——真实寻址键是 body.approvalId 双寻址），只需路径形态合法（Path<Uuid>）。
+ */
+const RESTORE_RUN_PLACEHOLDER = '00000000-0000-0000-0000-000000000000';
+
 export function ChatPage() {
   const { id } = useParams();
   const sessionId = id ?? '';
@@ -65,6 +81,31 @@ function ChatInner(props: { sessionId: string }) {
   // 子代理状态卡（subagent P3 Task 6）：同 goal 口径——能力位门控挂载与回读
   const subagentsEnabled = hasCapability(useCapabilities(), CAPABILITY_SUBAGENT);
   useSubagentSnapshots(client, props.sessionId, subagentsEnabled);
+  // 审批等待态服务端恢复（架构断点修复）：pendingApproval 是 SSE 内存态，刷新即丢
+  // ——等待表 GET 重建交互卡（挂载/会话切换/run 结束后拉取，见 hook 注释）
+  const {
+    pending: restoredApprovals,
+    remove: removeRestored,
+  } = usePendingApprovals(client, props.sessionId, !state.running);
+
+  // 合并裁决（同一时间最多一张交互卡）：SSE 实时卡优先（新鲜——本会话流内），
+  // 恢复列表兜底（刷新态——等待表首项）；恢复列表剔除与实时卡同 callId 项防双渲染
+  const liveCallId = state.pendingApproval?.callId ?? null;
+  const restoredQueue = useMemo(
+    () => restoredApprovals.filter((a) => a.callId !== liveCallId),
+    [restoredApprovals, liveCallId],
+  );
+  const activeApproval: ActiveApproval | null = state.pendingApproval
+    ?? (restoredQueue[0]
+      ? { runId: RESTORE_RUN_PLACEHOLDER, ...restoredQueue[0] }
+      : null);
+  // 灰条去重锚：仍在等待表的全部 callId（恢复列表 + SSE 实时卡）——命中灰条隐藏，
+  // 交互由底部卡承载（回放行"审批已处理"语义与待决交互互斥）
+  const hiddenApprovalCallIds = useMemo(() => {
+    const ids = new Set<string>(restoredApprovals.map((a) => a.callId));
+    if (liveCallId) ids.add(liveCallId);
+    return ids;
+  }, [restoredApprovals, liveCallId]);
 
   const onResume = () => {
     setResumeBusy(true);
@@ -82,18 +123,16 @@ function ChatInner(props: { sessionId: string }) {
       .finally(() => setResumeBusy(false));
   };
 
-  const onApprovalDecision = (allow: boolean, remember: boolean) => {
-    if (!state.pendingApproval) return;
-    // 审批寻址统一键（终审 F1）：approvalId 填 SSE functionCallId——与桥登记 pending
-    // 同键寻址（后端双寻址：call_id 优先，查无回落 request_id）
-    const callId = state.pendingApproval.callId;
+  // 审批决策（SSE 实时卡与恢复卡共用链路）：目标 approval 由渲染层注入（实时卡
+  // 带真实 runId，恢复卡带零 UUID 占位——路径参数服务端忽略，见 RESTORE_RUN_PLACEHOLDER）。
+  const onApprovalDecision = (target: ActiveApproval, allow: boolean, remember: boolean) => {
     setApprovalBusy(true);
     void client
-      .httpFetch(`/api/runs/${state.pendingApproval.runId}/approve`, {
+      .httpFetch(`/api/runs/${target.runId}/approve`, {
         // 对齐 wire::dto::ApprovalDecision{approvalId, approved, remember}（camelCase）
         // remember（登记项 2）："记住该规则"勾选态——后端在 approve 成功后落 standing
         // 常驻规则（下次同类命令免审批卡）；deny 路径后端忽略
-        json: { approvalId: callId, approved: allow, remember },
+        json: { approvalId: target.callId, approved: allow, remember },
       })
       .then(() => {
         // 回填成功（允许/拒绝都一样）→ 立即发起 resume run：框架 RESUME HELD CALLS
@@ -110,32 +149,30 @@ function ChatInner(props: { sessionId: string }) {
       .finally(() => {
         setApprovalBusy(false);
         dispatch({ type: 'approval_done' });
+        removeRestored(target.callId);
       });
   };
 
-  // ask_user 文本回答通道（goal P2）：askAnswer 以 callId 寻址（双寻址 call_id
-  // 优先）POST /api/ask-answer。回填成功与 4101 幂等回执（run 已结束/条目已清
-  // 场）同口径收卡防重复提交——对齐 approve 流；其余错误原样抛回 ApprovalCard
-  // 回退可编辑态提示。**恢复 run 与 approve 分支对称**（流程测试修正：原实现
-  // "前端只发不插"漏发空文本 resume run——恢复轮无 SSE 订阅者即静默脱管，回答
-  // 后模型回复永不实时显示）：RESUME HELD CALLS 重派挂起调用并消费回填答案。
-  const onAskAnswer = (answer: string): Promise<void> => {
-    if (!state.pendingApproval) return Promise.resolve();
-    return client.askAnswer(state.pendingApproval.callId, answer).then(
-      () => {
-        dispatch({ type: 'approval_done' });
-        // 恢复 run 与 approve 分支对称（流程测试修正）：空文本 resume run 重派
-        // 挂起调用并消费回填答案——恢复轮无订阅者即静默脱管，回答后模型回复
-        // 永不实时显示。resume SSE 错误兜底吞掉不阻断 UI（对齐 approve）
-        return run.start('').catch(() => {});
-      },
+  // ask_user 文本回答通道（goal P2；SSE 实时卡与恢复卡共用）：askAnswer 以
+  // callId 寻址（双寻址 call_id 优先）POST /api/ask-answer。回填成功与 4101
+  // 幂等回执（run 已结束/条目已清场）同口径收卡防重复提交；其余错误原样抛回
+  // ApprovalCard 回退可编辑态提示。**恢复 run 与 approve 分支对称**（d8d20eb
+  // 对称修复）：空文本 resume run 重派挂起调用并消费回填答案（RESUME HELD
+  // CALLS）——恢复轮无订阅者即静默脱管，回答后模型回复永不实时显示。
+  const onAskAnswer = (target: ActiveApproval, answer: string): Promise<void> => {
+    const settle = () => {
+      dispatch({ type: 'approval_done' });
+      removeRestored(target.callId);
+      // 恢复 run 与 approve 分支对称：空文本 resume run 重派挂起调用并消费回填
+      // 答案；resume SSE 错误兜底吞掉不阻断 UI（对齐 approve）
+      return run.start('').catch(() => {});
+    };
+    return client.askAnswer(target.callId, answer).then(
+      () => settle(),
       (err: unknown) => {
         // 4101 幂等回执（run 已结束/条目已清场）同口径收卡+恢复；其余错误抛回
         // 卡面回退可编辑态（不收卡，可重试）
-        if (err instanceof ApiError && err.envelope.code === 4101) {
-          dispatch({ type: 'approval_done' });
-          return run.start('').catch(() => {});
-        }
+        if (err instanceof ApiError && err.envelope.code === 4101) return settle();
         throw err;
       },
     );
@@ -174,7 +211,12 @@ function ChatInner(props: { sessionId: string }) {
           onDismiss={() => dispatch({ type: 'board_notice_dismiss' })}
         />
       ) : null}
-      <MessageList items={state.items} loading={!state.loaded} loadFailed={state.loadFailed} />
+      <MessageList
+        items={state.items}
+        loading={!state.loaded}
+        loadFailed={state.loadFailed}
+        hiddenApprovalCallIds={hiddenApprovalCallIds}
+      />
       {/* steer 注入内联提示（steer_accepted 消费）：3 秒自动消退（组件侧计时消账；
           onDone 用 useCallback 稳定引用——内联箭头每次渲染新函数会重置计时器） */}
       {state.steerNote ? (
@@ -194,12 +236,14 @@ function ChatInner(props: { sessionId: string }) {
             <SubagentCard key={snap.id} subagent={snap} />
           ))
         : null}
-      {state.pendingApproval ? (
+      {/* 审批交互卡（SSE 实时优先/恢复兜底合并——同一时间最多一张；ask_user 输入
+          回答 / shell 允许拒绝+记住勾选，交互组件与链路全共用） */}
+      {activeApproval ? (
         <ApprovalCard
-          approval={state.pendingApproval}
+          approval={activeApproval}
           busy={approvalBusy}
-          onDecision={onApprovalDecision}
-          onAnswer={onAskAnswer}
+          onDecision={(allow, remember) => onApprovalDecision(activeApproval, allow, remember)}
+          onAnswer={(answer) => onAskAnswer(activeApproval, answer)}
         />
       ) : null}
       <Composer

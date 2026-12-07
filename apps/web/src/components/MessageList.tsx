@@ -7,7 +7,7 @@ import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
 import { formatPreview } from '@/components/ApprovalCard';
 
-function Row(props: { item: UiItem }) {
+function Row(props: { item: UiItem; hiddenApprovalCallIds?: ReadonlySet<string> }) {
   const { item } = props;
   if (item.kind === 'message') return <MessageBubble item={item} />;
   if (item.kind === 'tool') return <ToolCard item={item} />;
@@ -26,6 +26,9 @@ function Row(props: { item: UiItem }) {
     );
   }
   if (item.kind === 'approval_replay') {
+    // 恢复链去重（灰条升级）：该 callId 仍在等待表（SSE 实时卡或恢复交互卡承载
+    // 交互）——灰条隐藏防同 callId 双渲染；不在等待表才是真已结算，保持灰条语义
+    if (item.callId && props.hiddenApprovalCallIds?.has(item.callId)) return null;
     // 已结算审批回放行：非交互静态条（决定落历史回执的低调语义——弱底色 + 工具名 + 预览）
     return (
       <div
@@ -82,7 +85,13 @@ function EnterGate(props: { animate: boolean; delay: number; children: ReactNode
   );
 }
 
-export function MessageList(props: { items: UiItem[]; loading?: boolean; loadFailed?: boolean }) {
+export function MessageList(props: {
+  items: UiItem[];
+  loading?: boolean;
+  loadFailed?: boolean;
+  /** 仍在等待表的审批 callId 集（恢复链去重锚）：命中灰条隐藏，交互由底部卡承载 */
+  hiddenApprovalCallIds?: ReadonlySet<string>;
+}) {
   const parentRef = useRef<HTMLDivElement>(null);
   // 贴底粘滞（升级清单 8）：仅当用户处于底部附近时新内容才自动滚到底——
   // 读历史时不劫持滚动条。jsdom 无布局（scrollHeight 恒 0）→ 距离恒 0 → 默认贴底
@@ -191,7 +200,7 @@ export function MessageList(props: { items: UiItem[]; loading?: boolean; loadFai
                 {row.kind === 'toolGroup' ? (
                   <ToolCallGroup items={row.items} />
                 ) : (
-                  <Row item={row.item} />
+                  <Row item={row.item} hiddenApprovalCallIds={props.hiddenApprovalCallIds} />
                 )}
               </EnterGate>
             </div>

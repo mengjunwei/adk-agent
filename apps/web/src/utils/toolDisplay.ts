@@ -67,11 +67,11 @@ export function isNoiseTool(tool: string): boolean {
   return NOISE_TOOLS.has((tool ?? '').trim());
 }
 
-/** 组内单条工具项的最小形态（ToolCallItem 结构子集）。 */
+/** 组内单条工具项的最小形态（ToolCallItem 结构子集；held = 确认挂起等待态）。 */
 export interface GroupableToolRef {
   kind: 'tool';
   tool: string;
-  status: 'running' | 'ok' | 'failed' | 'unknown';
+  status: 'running' | 'ok' | 'failed' | 'unknown' | 'held';
   args?: string;
   summary?: string;
 }
