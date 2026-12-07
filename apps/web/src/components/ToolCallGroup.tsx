@@ -82,7 +82,15 @@ export function ToolCallGroup(props: { items: UiToolLike[] }) {
             {fails} 失败
           </span>
         ) : (
-          settled && <span className="shrink-0 text-xs font-bold leading-none text-[var(--done)]">✓</span>
+          settled && (
+            // title：✓/组头统计按调用类型计数，非真实写入效果核验（悬浮自释）
+            <span
+              className="shrink-0 text-xs font-bold leading-none text-[var(--done)]"
+              title="已完成统计按调用类型计数，非写入效果核验"
+            >
+              ✓
+            </span>
+          )
         )}
         <span className={`chevron-quiet text-[10px] ${open ? 'expanded rotate-90' : ''}`}>▸</span>
       </button>

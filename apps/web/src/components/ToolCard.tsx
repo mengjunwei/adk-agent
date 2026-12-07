@@ -247,7 +247,8 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
         </div>
       ) : null}
       {!open && item.status === 'unknown' && !item.summary ? (
-        <div className="mx-3.5 mb-2 text-[11px] text-[var(--muted)]">结果未记录</div>
+        // --muted-light：回放孤儿提示是弱文字里需可读的一档（对齐 SubagentCard 等同类用法）
+        <div className="mx-3.5 mb-2 text-[11px] text-[var(--muted-light)]">结果未记录</div>
       ) : null}
     </div>
   );
