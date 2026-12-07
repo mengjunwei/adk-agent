@@ -19,15 +19,15 @@ export function ThinkingNote(props: { text: string }) {
   }, []);
   return (
     <div className="thinking-note max-w-[88%] cursor-pointer select-none" onClick={() => setExpanded((v) => !v)}>
-      <div className="flex items-center gap-1.5 text-xs text-slate-500">
+      <div className="flex items-center gap-1.5 text-xs text-[var(--muted)]">
         <span className={`text-[10px] ${expanded ? 'rotate-0' : '-rotate-90'} chevron-quiet ${expanded ? 'expanded' : ''} inline-block transition-transform`}>
           ▾
         </span>
-        <span className="gradient-flow-text font-semibold">正在思考</span>
+        <span className="gradient-text font-semibold">正在思考</span>
         {elapsed >= 1 ? <span className="text-[11px] opacity-75">{elapsed}s</span> : null}
       </div>
       {expanded && text ? (
-        <pre className="mt-1 max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs leading-relaxed text-slate-500">
+        <pre className="mt-1 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-inset-bg)] px-3 py-2 font-mono text-xs leading-relaxed text-[var(--muted)]">
           {text}
         </pre>
       ) : null}

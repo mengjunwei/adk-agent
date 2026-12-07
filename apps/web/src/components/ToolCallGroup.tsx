@@ -60,13 +60,15 @@ export function ToolCallGroup(props: { items: UiToolLike[] }) {
     <div className="my-1.5 max-w-[88%]">
       <button
         type="button"
-        className="group-head -ml-2 inline-flex max-w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
+        className="group-head -ml-2 inline-flex max-w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2 py-[3px] text-xs text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--tool-head-hover)] hover:text-[var(--text-h)]"
         aria-expanded={open}
         data-testid="tool-group-head"
         onClick={() => setOpen((v) => !v)}
       >
         <span
-          className={`min-w-0 truncate font-medium ${live || runningNoActive ? 'gradient-flow-text' : ''}`}
+          className={`min-w-0 truncate font-medium transition-colors duration-150 ${
+            live || runningNoActive ? 'gradient-text' : ''
+          }`}
           title={files && !open ? files.join('\n') : stats}
         >
           {live ? runningLabel(live.tool) : headText}
@@ -74,20 +76,20 @@ export function ToolCallGroup(props: { items: UiToolLike[] }) {
         {/* 失败高调（折叠也不许吞掉失败）；成功静默对勾 */}
         {fails > 0 ? (
           <span
-            className="shrink-0 rounded-full border border-red-300 bg-red-100 px-2 py-px text-[11px] font-bold text-red-600"
+            className="shrink-0 rounded-full border border-[rgba(239,68,68,0.3)] bg-[rgba(239,68,68,0.14)] px-2 py-px text-[11px] font-bold text-[var(--error)]"
             data-testid="tool-group-fail-pill"
           >
             {fails} 失败
           </span>
         ) : (
-          settled && <span className="shrink-0 text-xs font-bold leading-none text-emerald-600">✓</span>
+          settled && <span className="shrink-0 text-xs font-bold leading-none text-[var(--done)]">✓</span>
         )}
         <span className={`chevron-quiet text-[10px] ${open ? 'expanded rotate-90' : ''}`}>▸</span>
       </button>
       {open ? (
         <div
           ref={bodyRef}
-          className={`ml-2 max-h-[520px] overflow-y-auto border-l border-slate-200 pl-3.5 ${
+          className={`mx-0 my-1.5 ml-2 flex max-h-[520px] flex-col gap-2 overflow-y-auto border-l border-[var(--border)] pl-3.5 ${
             scrollable ? 'tool-scroll-mask' : ''
           }`}
           data-testid="tool-group-body"

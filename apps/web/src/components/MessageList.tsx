@@ -12,33 +12,31 @@ function Row(props: { item: UiItem }) {
   if (item.kind === 'message') return <MessageBubble item={item} />;
   if (item.kind === 'tool') return <ToolCard item={item} />;
   if (item.kind === 'divider') {
-    // 居中分隔条（compacted / model_switched，对齐 cortex compact-divider）
+    // 居中分隔条（compacted / model_switched——横线 + 文字 + 横线居中）
     const text =
       item.variant === 'compacted'
         ? '💡 对话较长，已自动精简早期内容'
         : `🔄 模型已切换${item.from || item.to ? ` ${item.from ?? '?'} → ${item.to ?? '?'}` : ''}`;
     return (
-      <div className="my-2 flex w-full select-none items-center gap-2.5">
-        <span className="h-px flex-1 bg-slate-200" />
-        <span className="whitespace-nowrap text-xs text-slate-500">{text}</span>
-        <span className="h-px flex-1 bg-slate-200" />
+      <div className="my-1.5 flex w-full select-none items-center gap-2.5">
+        <span className="h-px flex-1 bg-[var(--border)]" />
+        <span className="whitespace-nowrap text-xs text-[var(--text)]">{text}</span>
+        <span className="h-px flex-1 bg-[var(--border)]" />
       </div>
     );
   }
   if (item.kind === 'approval_replay') {
-    // 已结算审批回放行：非交互静态卡（tool + preview + 已处理语义）
+    // 已结算审批回放行：非交互静态条（决定落历史回执的低调语义——弱底色 + 工具名 + 预览）
     return (
       <div
-        className="my-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm"
+        className="my-1.5 rounded-[var(--radius-sm)] bg-[var(--tool-inset-bg)] px-3.5 py-2 text-sm"
         data-testid="approval-replay-row"
       >
         <div className="flex items-center gap-2">
-          <span className="rounded-full border border-amber-300 bg-amber-100 px-2 py-px text-[11px] font-semibold text-amber-700">
-            审批已处理
-          </span>
-          <span className="font-mono text-xs text-slate-600">{item.tool}</span>
+          <span className="text-xs text-[var(--muted)]"><span className="text-[var(--done)]">✓</span> 审批已处理</span>
+          <span className="font-mono text-xs text-[var(--muted-light)]">{item.tool}</span>
         </div>
-        <pre className="mt-1 overflow-hidden text-ellipsis whitespace-pre-wrap break-all font-mono text-xs text-slate-500">
+        <pre className="mt-1 overflow-hidden text-ellipsis whitespace-pre-wrap break-all font-mono text-xs text-[var(--muted)]">
           {/* 友好化（对齐 ApprovalCard）：JSON 入参提取语义行，防原始串直显 */}
           {formatPreview(item.tool, item.preview)}
         </pre>
@@ -46,20 +44,20 @@ function Row(props: { item: UiItem }) {
     );
   }
   return (
-    <div className="my-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700">
+    <div className="my-1.5 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
       出错了：{item.envelope.message}（码 {item.envelope.code}）
     </div>
   );
 }
 
-/** 回放装载骨架屏（对齐 cortex SessionSkeleton 语义）：4 行脉冲占位。 */
+/** 回放装载骨架屏：4 行脉冲占位。 */
 function ListSkeleton() {
   return (
     <div className="space-y-4 px-4 py-6" data-testid="message-list-skeleton" aria-hidden>
       {[64, 96, 72, 88].map((h, i) => (
         <div key={i} className={`flex ${i % 2 === 0 ? 'justify-start' : 'justify-end'}`}>
           <div
-            className="animate-pulse rounded-2xl bg-slate-200/70"
+            className="animate-pulse rounded-[var(--radius)] bg-[var(--tool-inset-bg)]"
             style={{ height: `${h}px`, width: `${Math.min(h * 4, 420)}px` }}
           />
         </div>
@@ -130,7 +128,7 @@ export function MessageList(props: { items: UiItem[]; loading?: boolean; loadFai
   // 装载请求期：骨架屏（items 空白是请求中而非空会话）
   if (props.loading) {
     return (
-      <div className="flex-1 overflow-y-auto bg-canvas px-4" data-testid="message-list">
+      <div className="flex-1 overflow-y-auto bg-[var(--bg)] px-5" data-testid="message-list">
         <ListSkeleton />
       </div>
     );
@@ -138,8 +136,8 @@ export function MessageList(props: { items: UiItem[]; loading?: boolean; loadFai
   // 装载失败且无可渲染内容：错误横幅（对齐 run_error 横幅样式）
   if (props.loadFailed && itemsEmpty) {
     return (
-      <div className="flex-1 overflow-y-auto bg-canvas px-4" data-testid="message-list">
-        <div className="my-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700">
+      <div className="flex-1 overflow-y-auto bg-[var(--bg)] px-5" data-testid="message-list">
+        <div className="my-2 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
           会话历史装载失败，请稍后重试
         </div>
       </div>
@@ -148,13 +146,13 @@ export function MessageList(props: { items: UiItem[]; loading?: boolean; loadFai
   // 空会话空态：新会话只有裸 composer 太生硬——居中轻提示引导
   if (itemsEmpty) {
     return (
-      <div className="flex-1 overflow-y-auto bg-canvas px-4" data-testid="message-list">
+      <div className="flex-1 overflow-y-auto bg-[var(--bg)] px-5" data-testid="message-list">
         <div
           className="flex h-full flex-col items-center justify-center gap-2 text-center"
           data-testid="message-list-empty"
         >
-          <div className="text-sm text-slate-400">发送第一条消息开始对话</div>
-          <div className="text-xs text-slate-300">支持工具调用、审批确认与历史回放</div>
+          <div className="text-sm text-[var(--muted)]">发送第一条消息开始对话</div>
+          <div className="text-xs text-[var(--muted)] opacity-70">支持工具调用、审批确认与历史回放</div>
         </div>
       </div>
     );
@@ -163,7 +161,7 @@ export function MessageList(props: { items: UiItem[]; loading?: boolean; loadFai
   return (
     <div
       ref={parentRef}
-      className="flex-1 overflow-y-auto bg-canvas px-4"
+      className="flex-1 overflow-y-auto bg-[var(--bg)] px-5"
       data-testid="message-list"
       onScroll={onScroll}
     >

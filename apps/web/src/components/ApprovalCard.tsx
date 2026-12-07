@@ -29,6 +29,34 @@ export function formatPreview(tool: string, preview: string): string {
   return JSON.stringify(o, null, 2);
 }
 
+/** 提取入参命令原文（内联条 mono 命令段展示；非命令类审批返回空串）。 */
+function commandOf(preview: string): string {
+  const text = formatPreview('shell', preview);
+  return text.startsWith('命令：') ? text.slice(3) : '';
+}
+
+/** 警示三角（内联条 hint 前缀图标，13px stroke 线性——无新依赖的内联 SVG）。 */
+function AlertTriangle() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+      <path d="M12 9v4" />
+      <path d="M12 17h.01" />
+    </svg>
+  );
+}
+
 export interface ApprovalCardProps {
   approval: { runId: string; callId: string; tool: string; preview: string };
   busy: boolean;
@@ -40,10 +68,11 @@ export interface ApprovalCardProps {
   onAnswer?(answer: string): Promise<void>;
 }
 
-/** 审批卡：允许/拒绝双按钮 + "记住该规则"勾选（默认不勾）；决策后进入已处理态防重复点击（幂等语义的 UI 反馈）。
- * ask_user 类待审批项（tool === 'ask_user'）走文本回答模式：多行输入 + 提交回答，
- * 答案经 POST /api/ask-answer 回填（运行中文本通道优先 + 停靠轮回填兜底），run
- * 恢复由服务端经 SSE 自然推进——前端只发不插。 */
+/** 内联审批条（会话流内联形态——命令行展示 + 紧凑按钮组 + 记住勾选，非悬浮大卡）：
+ * 单行 hint（警示三角 + doing 色提示语）+ mono 命令段 + 右侧按钮组（拒绝/允许）；
+ * 决策后进入已处理态防重复点击（幂等语义的 UI 反馈）。
+ * ask_user 类待审批项走提问条形态（淡蓝底 + 文本输入 + 提交回答），答案经
+ * POST /api/ask-answer 回填（运行中文本通道优先 + 停靠轮回填兜底）。 */
 export function ApprovalCard(props: ApprovalCardProps) {
   const [decided, setDecided] = useState<null | boolean>(null);
   // "记住该规则"（登记项 2）：勾选后允许请求附 remember=true，后端落 standing
@@ -79,43 +108,63 @@ export function ApprovalCard(props: ApprovalCardProps) {
   const isAsk = props.approval.tool === ASK_USER_TOOL;
   if (isAsk) {
     return (
-      <div className="border-t border-amber-200 bg-amber-50 px-4 py-3" role="alert">
-        <p className="text-sm font-medium text-amber-900">智能体提问</p>
-        <p className="mt-1 whitespace-pre-wrap text-sm text-amber-800">
-          {formatPreview(props.approval.tool, props.approval.preview)}
-        </p>
+      <div
+        className="flex flex-col gap-2 border-t border-[var(--border)] bg-[rgba(59,130,246,0.06)] px-[14px] py-[10px]"
+        role="alert"
+      >
+        <div className="flex items-start gap-1.5 text-[13px] font-semibold leading-[1.5] text-[var(--text)]">
+          <AlertTriangle />
+          <span className="whitespace-pre-wrap">{formatPreview(props.approval.tool, props.approval.preview)}</span>
+        </div>
         <textarea
           aria-label="回答输入框"
-          rows={3}
+          rows={2}
           value={answer}
           placeholder="输入你的回答…"
           disabled={props.busy || answerBusy}
           onChange={(e) => setAnswer(e.target.value)}
-          className="mt-2 w-full rounded-md border border-amber-300 px-3 py-2 text-sm text-amber-900 focus:outline-none focus:ring-1 focus:ring-brand-500 disabled:opacity-50"
+          className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
         />
         {/* 提交中/成功收卡前置灰防重复提交；空白文本禁用（与后端拒收口径对称） */}
-        <div className="mt-2 flex gap-2">
+        <div className="flex justify-end gap-2">
           <button
             type="button"
+            className="apv-btn allow"
             disabled={props.busy || answerBusy || !answer.trim()}
-            className="rounded-md bg-brand-500 px-4 py-1.5 text-sm text-white disabled:opacity-50"
             onClick={submitAnswer}
           >
             提交回答
           </button>
         </div>
-        {answerError ? <p className="mt-2 text-xs text-red-700">{answerError}</p> : null}
+        {answerError ? (
+          <p className="text-xs text-[var(--error)]">{answerError}</p>
+        ) : null}
       </div>
     );
   }
+  const cmd = commandOf(props.approval.preview);
   return (
-    <div className="border-t border-amber-200 bg-amber-50 px-4 py-3" role="alert">
-      <p className="text-sm font-medium text-amber-900">审批请求 · {props.approval.tool}</p>
-      <p className="mt-1 whitespace-pre-wrap text-sm text-amber-800">
-        {formatPreview(props.approval.tool, props.approval.preview)}
-      </p>
+    <div
+      className="flex flex-wrap items-center gap-2.5 border-t border-[var(--border)] bg-[rgba(245,158,11,0.06)] px-[14px] py-[10px]"
+      role="alert"
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-semibold text-[var(--doing)]">
+        <AlertTriangle />
+        <span className="shrink-0">该命令不在安全白名单，需审批后执行</span>
+      </div>
+      {/* 命令段：$ 提示符 + 等宽原文（换行可读，非命令类审批回落 preview 全文） */}
+      {cmd ? (
+        <code className="min-w-0 flex-1 basis-full break-all px-1 py-0.5 font-mono text-xs leading-relaxed text-[var(--text)]">
+          <span className="mr-1.5 font-bold text-[var(--done)]">$</span>
+          {cmd}
+        </code>
+      ) : (
+        <p className="min-w-0 flex-1 basis-full whitespace-pre-wrap break-words px-1 font-mono text-xs leading-relaxed text-[var(--text)]">
+          {formatPreview(props.approval.tool, props.approval.preview)}
+        </p>
+      )}
       {/* 勾选随决策按钮一起禁用（决策后规则选择已定，防决策后改勾造成语义歧义） */}
-      <label className="mt-2 flex items-center gap-2 text-sm text-amber-900">
+      <label className="flex items-center gap-1.5 text-xs text-[var(--muted-light)]">
         <input
           type="checkbox"
           checked={remember}
@@ -125,26 +174,28 @@ export function ApprovalCard(props: ApprovalCardProps) {
         记住该规则（总是允许此类命令）
       </label>
       {/* 决策后双按钮保持渲染但禁用（防重复点击），并叠加已处理文案反馈 */}
-      <div className="mt-2 flex gap-2">
+      <div className="ml-auto flex gap-2">
         <button
           type="button"
+          className="apv-btn deny"
           disabled={props.busy || decided !== null}
-          className="rounded-md bg-brand-500 px-4 py-1.5 text-sm text-white disabled:opacity-50"
-          onClick={() => decide(true)}
-        >
-          允许
-        </button>
-        <button
-          type="button"
-          disabled={props.busy || decided !== null}
-          className="rounded-md border border-red-300 px-4 py-1.5 text-sm text-red-700 disabled:opacity-50"
           onClick={() => decide(false)}
         >
           拒绝
         </button>
+        <button
+          type="button"
+          className="apv-btn allow"
+          disabled={props.busy || decided !== null}
+          onClick={() => decide(true)}
+        >
+          允许执行
+        </button>
       </div>
       {decided !== null ? (
-        <p className="mt-2 text-xs text-amber-700">已{decided ? '允许' : '拒绝'}，等待执行继续…</p>
+        <p className="basis-full px-1 text-xs text-[var(--muted)]">
+          已{decided ? '允许' : '拒绝'}，等待执行继续…
+        </p>
       ) : null}
     </div>
   );

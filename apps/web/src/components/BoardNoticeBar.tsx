@@ -21,7 +21,7 @@ export function BoardNoticeBar(props: BoardNoticeBarProps) {
   const time = new Date(notice.arrivedAt).toLocaleTimeString();
   return (
     <div
-      className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-sm text-amber-800"
+      className="border-b border-[var(--border)] bg-[var(--doing-dim)] px-4 py-1.5 text-sm text-[var(--doing)]"
       data-testid="board-notice-bar"
     >
       <div className="flex items-center gap-2">
@@ -40,7 +40,7 @@ export function BoardNoticeBar(props: BoardNoticeBarProps) {
         <button
           type="button"
           aria-label="关闭板通知"
-          className="rounded px-1 text-amber-600 hover:text-amber-800"
+          className="rounded px-1 text-[var(--muted-light)] hover:text-[var(--text)]"
           onClick={props.onDismiss}
         >
           ×
@@ -49,7 +49,7 @@ export function BoardNoticeBar(props: BoardNoticeBarProps) {
       {/* preview 为服务端 clip_preview 截断摘要（≤1024B），仅展开时可见 */}
       {open ? (
         <p
-          className="mt-1 whitespace-pre-wrap text-xs text-amber-700"
+          className="mt-1 whitespace-pre-wrap text-xs text-[var(--muted-light)]"
           data-testid="board-notice-preview"
           role="note"
         >

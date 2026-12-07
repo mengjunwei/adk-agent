@@ -5,11 +5,11 @@ import type { GoalSnapshot } from '@/api/types';
 
 /** 五态徽标元数据（中文文案 + 色彩区分；ts-rs status 为 string——未知值兜灰）。 */
 const STATUS_META: Record<string, { label: string; badge: string }> = {
-  active: { label: '进行中', badge: 'bg-brand-500' },
-  paused: { label: '已暂停', badge: 'bg-amber-500' },
-  blocked: { label: '已阻塞', badge: 'bg-red-500' },
-  budget_limited: { label: '预算耗尽', badge: 'bg-orange-500' },
-  complete: { label: '已完成', badge: 'bg-emerald-500' },
+  active: { label: '进行中', badge: 'bg-[var(--accent)]' },
+  paused: { label: '已暂停', badge: 'bg-[var(--doing)]' },
+  blocked: { label: '已阻塞', badge: 'bg-[var(--error)]' },
+  budget_limited: { label: '预算耗尽', badge: 'bg-[var(--warn)]' },
+  complete: { label: '已完成', badge: 'bg-[var(--done)]' },
 };
 
 export interface GoalCardProps {
@@ -24,7 +24,7 @@ export interface GoalCardProps {
  * 恢复按钮（仅 paused/budget_limited 可见）。 */
 export function GoalCard(props: GoalCardProps) {
   const { goal } = props;
-  const meta = STATUS_META[goal.status] ?? { label: goal.status, badge: 'bg-slate-400' };
+  const meta = STATUS_META[goal.status] ?? { label: goal.status, badge: 'bg-[var(--muted)]' };
   // bigint（ts-rs 对 i64 的映射）归一 number：运行时 JSON.parse 实为 number，
   // Number() 兜底 bigint 场景（与 reducer 的 context_usage 归一惯例一致）
   const used = Number(goal.tokensUsed);
@@ -34,7 +34,7 @@ export function GoalCard(props: GoalCardProps) {
   // 恢复入口语义：仅暂停态（审批等人工）与预算触顶态可单步恢复
   const resumable = goal.status === 'paused' || goal.status === 'budget_limited';
   return (
-    <div className="border-b border-slate-200 bg-surface px-4 py-2" data-testid="goal-card">
+    <div className="border-b border-[var(--border)] bg-[var(--card)] px-4 py-2" data-testid="goal-card">
       <div className="flex items-center gap-2">
         <span
           data-testid="goal-status-dot"
@@ -51,14 +51,14 @@ export function GoalCard(props: GoalCardProps) {
               aria-valuenow={percent}
               aria-valuemin={0}
               aria-valuemax={100}
-              className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-200"
+              className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--tool-inset-bg)]"
             >
               <div
-                className={percent > 90 ? 'h-full bg-red-500' : 'h-full bg-brand-500'}
+                className={percent > 90 ? 'h-full bg-[var(--error)]' : 'h-full bg-[var(--accent)]'}
                 style={{ width: `${percent}%` }}
               />
             </div>
-            <span className="text-xs tabular-nums text-slate-500">
+            <span className="font-mono text-xs tabular-nums text-[var(--muted)]">
               {used.toLocaleString()} / {budget.toLocaleString()}
             </span>
           </div>
@@ -67,7 +67,7 @@ export function GoalCard(props: GoalCardProps) {
           <button
             type="button"
             disabled={props.busy}
-            className="rounded-md bg-brand-500 px-3 py-1 text-xs text-white disabled:opacity-50"
+            className="cursor-pointer rounded-[var(--radius-sm)] border border-[rgba(2,99,159,0.8)] [background-image:linear-gradient(180deg,#0a8fd0_0%,#02639f_100%)] px-3 py-1 text-xs font-medium text-white disabled:opacity-50"
             onClick={() => props.onResume?.()}
           >
             恢复执行
@@ -76,7 +76,7 @@ export function GoalCard(props: GoalCardProps) {
       </div>
       {/* pause_reason 提示条（置 paused 原因——审批触发命令/等人工语义；resume 后清空） */}
       {goal.pauseReason ? (
-        <p className="mt-1 text-xs text-amber-700" role="note">
+        <p className="mt-1 text-xs text-[var(--doing)]" role="note">
           {goal.pauseReason}
         </p>
       ) : null}

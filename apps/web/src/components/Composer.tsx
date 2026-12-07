@@ -18,7 +18,7 @@ export function Composer(props: ComposerProps) {
   };
   return (
     <form
-      className="border-t border-slate-200 bg-surface p-3"
+      className="flex shrink-0 flex-col gap-2.5 border-t border-[var(--border)] bg-[image:var(--input-area-bg)] px-5 py-3.5"
       onSubmit={(e) => {
         e.preventDefault();
         submit(props.running ? 'steer' : 'send');
@@ -27,7 +27,7 @@ export function Composer(props: ComposerProps) {
       <div className="flex items-end gap-2">
         <textarea
           aria-label="消息输入框"
-          className="max-h-40 min-h-[44px] flex-1 resize-y rounded-md border border-slate-300 px-3 py-2"
+          className="max-h-40 min-h-[44px] flex-1 resize-y rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-sm text-[var(--text)] outline-none transition-[border-color] focus:border-[var(--accent)]"
           rows={2}
           value={text}
           onChange={(e) => setText(e.target.value)}
@@ -46,7 +46,7 @@ export function Composer(props: ComposerProps) {
           <>
             <button
               type="button"
-              className="rounded-md bg-red-500 px-4 py-2 text-white"
+              className="cursor-pointer rounded-[var(--radius-sm)] border border-[rgba(248,113,113,0.35)] bg-[rgba(248,113,113,0.08)] px-4 py-2 text-sm font-medium text-[var(--error)] transition-colors hover:border-[var(--error)] hover:bg-[rgba(248,113,113,0.14)]"
               onClick={props.onCancel}
             >
               打断
@@ -54,7 +54,7 @@ export function Composer(props: ComposerProps) {
             <button
               type="submit"
               disabled={props.disabled || text.trim().length === 0}
-              className="rounded-md border border-brand-500 px-4 py-2 text-brand-700 disabled:opacity-50"
+              className="cursor-pointer rounded-[var(--radius-sm)] border border-[rgba(56,189,248,0.35)] bg-[rgba(56,189,248,0.08)] px-4 py-2 text-sm font-medium text-[var(--accent)] transition-colors hover:border-[var(--accent)] hover:bg-[rgba(56,189,248,0.14)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               插入指示
             </button>
@@ -63,7 +63,7 @@ export function Composer(props: ComposerProps) {
           <button
             type="submit"
             disabled={props.disabled || text.trim().length === 0}
-            className="rounded-md bg-brand-500 px-6 py-2 text-white disabled:opacity-50"
+            className="cursor-pointer rounded-[var(--radius-sm)] border border-[rgba(2,99,159,0.8)] [background-image:linear-gradient(180deg,#0a8fd0_0%,#02639f_100%)] px-6 py-2 text-sm font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_3px_rgba(2,6,12,0.5)] transition-all hover:[background-image:linear-gradient(180deg,#12a3e8_0%,#0374bd_100%)] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.26),0_2px_12px_rgba(2,6,12,0.55)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             发送
           </button>

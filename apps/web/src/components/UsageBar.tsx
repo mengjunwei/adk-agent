@@ -10,14 +10,14 @@ export function UsageBar(props: { usage: { used: number; window: number } | null
         aria-valuenow={percent}
         aria-valuemin={0}
         aria-valuemax={100}
-        className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-200"
+        className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--tool-inset-bg)]"
       >
         <div
-          className={percent > 90 ? 'h-full bg-red-500' : 'h-full bg-brand-500'}
+          className={percent > 90 ? 'h-full bg-[var(--error)]' : 'h-full bg-[var(--accent)]'}
           style={{ width: `${percent}%` }}
         />
       </div>
-      <span className="text-xs tabular-nums text-slate-500">
+      <span className="font-mono text-xs tabular-nums text-[var(--muted)]">
         {used.toLocaleString()} / {window.toLocaleString()}
       </span>
     </div>

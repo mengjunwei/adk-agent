@@ -58,7 +58,7 @@ describe('ToolCard 语义化', () => {
 
   it('failed 态红显错误摘要（回放 summary 派生非空）', () => {
     render(<ToolCard item={item({ status: 'failed', summary: '命令返回非零' })} />);
-    expect(screen.getByText('✕')).toBeInTheDocument();
+    expect(screen.getByText('失败')).toBeInTheDocument();
     expect(screen.getByText('命令返回非零')).toBeInTheDocument();
   });
 
@@ -92,7 +92,7 @@ describe('ToolCard 可展开卡体', () => {
     expect(screen.getByTestId('tool-card-output')).toHaveTextContent('编译完成');
   });
 
-  it('短命令不渲染「展开全部」钳制钮，超长命令点击展开/收起切换', async () => {
+  it('短命令不渲染「展开命令」钳制钮，超长命令点击展开/收起切换', async () => {
     const user = userEvent.setup();
     const { rerender } = render(
       <ToolCard item={item({ args: '{"command":"ls -la"}' })} />,
@@ -101,11 +101,11 @@ describe('ToolCard 可展开卡体', () => {
     expect(screen.queryByTestId('tool-card-cmd-toggle')).not.toBeInTheDocument();
     rerender(<ToolCard item={item({ args: `{"command":"${'x'.repeat(200)}"}` })} />);
     const toggle = screen.getByTestId('tool-card-cmd-toggle');
-    expect(toggle).toHaveTextContent('展开全部');
+    expect(toggle).toHaveTextContent('展开命令');
     await user.click(toggle);
     expect(screen.getByTestId('tool-card-cmd-toggle')).toHaveTextContent('收起');
     await user.click(screen.getByTestId('tool-card-cmd-toggle'));
-    expect(screen.getByTestId('tool-card-cmd-toggle')).toHaveTextContent('展开全部');
+    expect(screen.getByTestId('tool-card-cmd-toggle')).toHaveTextContent('展开命令');
   });
 
   it('复制按钮：写入剪贴板并显示「已复制」反馈', async () => {

@@ -30,10 +30,7 @@ function SteerNotice(props: { onDone: () => void }) {
     return () => clearTimeout(timer);
   }, [onDone]);
   return (
-    <div
-      className="mx-4 mb-1 rounded-md border border-slate-200 bg-surface px-3 py-1.5 text-xs text-slate-500"
-      data-testid="steer-notice"
-    >
+    <div className="mx-4 mb-1 rounded-[var(--radius-sm)] bg-[var(--accent-dim)] px-3 py-1.5 text-xs text-[var(--accent-secondary)]" data-testid="steer-notice">
       已加入当前轮（steer）——模型将在本轮剩余推理中使用
     </div>
   );
@@ -143,17 +140,17 @@ function ChatInner(props: { sessionId: string }) {
   };
 
   return (
-    <div className="flex h-screen flex-col bg-canvas">
-      <header className="flex items-center justify-between border-b border-slate-200 bg-surface px-4 py-2">
+    <div className="flex h-screen flex-col bg-[var(--bg)] text-[var(--text)]">
+      <header className="flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[linear-gradient(180deg,var(--fade-top-color)_0%,transparent_100%)] px-5 py-2.5">
         <div className="flex items-center gap-3">
-          <Link to="/" className="text-sm text-brand-700">
+          <Link to="/" className="text-sm text-[var(--accent)]">
             ← 返回
           </Link>
-          <h1 className="text-sm font-semibold">会话 {props.sessionId.slice(0, 8)}</h1>
+          <h1 className="text-sm font-semibold text-[var(--text-h)]">会话 {props.sessionId.slice(0, 8)}</h1>
         </div>
         <div className="flex items-center gap-4">
           <UsageBar usage={state.usage} />
-          <Link to={`/sessions/${props.sessionId}/settings`} className="text-sm text-brand-700">
+          <Link to={`/sessions/${props.sessionId}/settings`} className="text-sm text-[var(--accent)]">
             会话设置
           </Link>
         </div>

@@ -14,7 +14,7 @@ describe('ApprovalCard', () => {
     const onDecision = vi.fn();
     render(<ApprovalCard approval={approval} busy={false} onDecision={onDecision} />);
     expect(screen.getByText(/rm -rf build 需确认/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: '允许' }));
+    await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
     expect(onDecision).toHaveBeenCalledWith(true, false);
   });
   it('点击拒绝回调 false 且决策后按钮禁用', async () => {
@@ -22,7 +22,7 @@ describe('ApprovalCard', () => {
     render(<ApprovalCard approval={approval} busy={false} onDecision={onDecision} />);
     await userEvent.click(screen.getByRole('button', { name: '拒绝' }));
     expect(onDecision).toHaveBeenCalledWith(false, false);
-    expect(screen.getByRole('button', { name: '允许' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '允许执行' })).toBeDisabled();
   });
   it('"记住该规则"默认不勾；勾选后允许回调 remember=true', async () => {
     const onDecision = vi.fn();
@@ -30,7 +30,7 @@ describe('ApprovalCard', () => {
     const box = screen.getByRole('checkbox', { name: /记住该规则/ });
     expect(box).not.toBeChecked();
     await userEvent.click(box);
-    await userEvent.click(screen.getByRole('button', { name: '允许' }));
+    await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
     expect(onDecision).toHaveBeenCalledWith(true, true);
   });
   it('拒绝方向同样携带勾选态（后端忽略，形态透传）', async () => {
@@ -55,7 +55,7 @@ describe('ApprovalCard ask_user 模式（goal P2 文本回答通道）', () => {
     );
     expect(screen.getByRole('textbox', { name: '回答输入框' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '提交回答' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '允许' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '允许执行' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument();
     expect(screen.queryByRole('checkbox', { name: /记住该规则/ })).not.toBeInTheDocument();
   });
@@ -97,7 +97,7 @@ describe('ApprovalCard ask_user 模式（goal P2 文本回答通道）', () => {
       />,
     );
     expect(screen.queryByRole('textbox', { name: '回答输入框' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '允许' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '允许执行' })).toBeInTheDocument();
   });
 });
 
@@ -143,7 +143,7 @@ describe('preview 友好化（流程测试用户反馈：原始 JSON 直显不�
     );
     expect(screen.getByText('这次调研的重点方向是什么?')).toBeInTheDocument();
   });
-  it('shell 卡命令提取展示（命令：前缀）', () => {
+  it('shell 卡命令原文展示（$ 前缀等宽段）', () => {
     render(
       <ApprovalCard
         approval={{ runId: 'r-1', callId: 'c', tool: 'shell', preview: '{"command":"cd"}' }}
@@ -151,7 +151,7 @@ describe('preview 友好化（流程测试用户反馈：原始 JSON 直显不�
         onDecision={vi.fn()}
       />,
     );
-    expect(screen.getByText('命令：cd')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('cd');
   });
   it('非 JSON 原样透传（plain text preview 兼容）', () => {
     render(

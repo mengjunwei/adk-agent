@@ -9,13 +9,13 @@ import type { SubagentSnapshot } from '@/api/types';
 /** 七态徽标元数据（框架 SubagentStatus::as_str() camelCase 串 → 中文文案 + 色彩
  * 区分；ts-rs status 为 string——未知值兜灰，协议前向兼容）。 */
 const STATUS_META: Record<string, { label: string; badge: string }> = {
-  queued: { label: '排队中', badge: 'bg-slate-400' },
-  running: { label: '运行中', badge: 'bg-brand-500' },
-  waitingForHuman: { label: '等待人工', badge: 'bg-amber-500' },
-  parked: { label: '已停靠', badge: 'bg-orange-500' },
-  completed: { label: '已完成', badge: 'bg-emerald-500' },
-  failed: { label: '失败', badge: 'bg-red-500' },
-  cancelled: { label: '已取消', badge: 'bg-slate-500' },
+  queued: { label: '排队中', badge: 'bg-[var(--muted)]' },
+  running: { label: '运行中', badge: 'bg-[var(--accent)]' },
+  waitingForHuman: { label: '等待人工', badge: 'bg-[var(--doing)]' },
+  parked: { label: '已停靠', badge: 'bg-[var(--warn)]' },
+  completed: { label: '已完成', badge: 'bg-[var(--done)]' },
+  failed: { label: '失败', badge: 'bg-[var(--error)]' },
+  cancelled: { label: '已取消', badge: 'bg-[var(--muted)]' },
 };
 
 /** 结果预览折叠窗长度：超过即默认折叠（展开看全文）。 */
@@ -29,12 +29,12 @@ export interface SubagentCardProps {
 export function SubagentCard(props: SubagentCardProps) {
   const { subagent } = props;
   const [expanded, setExpanded] = useState(false);
-  const meta = STATUS_META[subagent.status] ?? { label: subagent.status, badge: 'bg-slate-400' };
+  const meta = STATUS_META[subagent.status] ?? { label: subagent.status, badge: 'bg-[var(--muted)]' };
   const result = subagent.resultPreview;
   const foldable = result !== null && result.length > PREVIEW_FOLD;
   return (
     <div
-      className="border-b border-slate-200 bg-surface px-4 py-2"
+      className="border-b border-[var(--border)] bg-[var(--card)] px-4 py-2"
       data-testid="subagent-card"
     >
       <div className="flex items-center gap-2">
@@ -61,22 +61,22 @@ export function SubagentCard(props: SubagentCardProps) {
             Fork
           </span>
         ) : null}
-        <span className="text-xs tabular-nums text-slate-500" title={`子会话 ${subagent.sessionId}`}>
+        <span className="font-mono text-xs tabular-nums text-[var(--muted)]" title={`子会话 ${subagent.sessionId}`}>
           #{subagent.id} · {subagent.runs} 轮
         </span>
       </div>
       {/* 任务摘要（首轮 task 文本，单行截断——全文走子会话消息流） */}
-      <p className="mt-1 truncate text-xs text-slate-600" title={subagent.task}>
+      <p className="mt-1 truncate text-xs text-[var(--muted-light)]" title={subagent.task}>
         {subagent.task}
       </p>
       {/* 结果预览折叠（最近一轮最终答案——服务端已 1024B clip）：长结果默认折叠 */}
       {result ? (
         foldable && !expanded ? (
           <div className="mt-1 flex items-center gap-2">
-            <p className="flex-1 truncate text-xs text-slate-600">{result.slice(0, PREVIEW_FOLD)}</p>
+            <p className="flex-1 truncate text-xs text-[var(--muted-light)]">{result.slice(0, PREVIEW_FOLD)}</p>
             <button
               type="button"
-              className="shrink-0 text-xs text-brand-700"
+              className="shrink-0 text-xs text-[var(--accent)]"
               onClick={() => setExpanded(true)}
             >
               展开结果
@@ -84,11 +84,11 @@ export function SubagentCard(props: SubagentCardProps) {
           </div>
         ) : (
           <>
-            <p className="mt-1 whitespace-pre-wrap text-xs text-slate-600">{result}</p>
+            <p className="mt-1 whitespace-pre-wrap text-xs text-[var(--muted-light)]">{result}</p>
             {foldable ? (
               <button
                 type="button"
-                className="mt-1 text-xs text-brand-700"
+                className="mt-1 text-xs text-[var(--accent)]"
                 onClick={() => setExpanded(false)}
               >
                 收起

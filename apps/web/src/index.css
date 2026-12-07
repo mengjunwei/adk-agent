@@ -4,32 +4,301 @@
 @import 'streamdown/styles.css';
 @source '../node_modules/streamdown/dist/*.js';
 
-/* streamdown 组件依赖 shadcn/ui 设计 token（README §CSS Custom Properties），
-   未引入 shadcn 时需补最小集，否则缺背景/边框/圆角 */
+/* ══════════════════════════════════════════════════════════════════
+   设计令牌（会话界面视觉系统）：变量名与取值整套同源移植参考实现，
+   浅色（晨雾白 × 冰蓝）为默认，深色（石墨 × 冰蓝）挂 html[data-theme='dark']。
+   层级靠色阶不靠描线；字重三档 400/500/700；数字时间戳一律等宽。
+   ══════════════════════════════════════════════════════════════════ */
+:root {
+  /* 背景层级（由深到浅） */
+  --bg: #f4f6fa;
+  --bg-elevated: #eef1f7;
+  --bg-overlay: #ffffff;
+  --card: #ffffff;
+  --card-hover: #f2f5fa;
+
+  /* 边框（弱存在感发丝线） */
+  --border: #d8dfe9;
+  --border-hover: #b9c6d6;
+  --border-glow: rgba(2, 132, 199, 0.15);
+
+  /* 文字 */
+  --text: #1e2a38;
+  --text-h: #0d1725;
+  --muted: #5d6d84;
+  --muted-light: #3e4f66;
+
+  /* 强调色（冰蓝族） */
+  --accent: #0284c7;
+  --accent-secondary: #0369a1;
+  --accent-hover: #0ea5e9;
+  --accent-dim: rgba(2, 132, 199, 0.08);
+  --accent-glow: rgba(2, 132, 199, 0.2);
+
+  /* 状态色 */
+  --done: #059669;
+  --done-dim: rgba(5, 150, 105, 0.1);
+  --doing: #b45309;
+  --doing-dim: rgba(180, 83, 9, 0.1);
+  --error: #dc2626;
+  --error-dim: rgba(220, 38, 38, 0.08);
+  --warn: #ea580c;
+
+  /* 消息气泡（用户侧为冰蓝染色玻璃） */
+  --user-bg: linear-gradient(135deg, rgba(2, 132, 199, 0.12) 0%, rgba(14, 165, 233, 0.08) 100%);
+  --user-border: rgba(2, 132, 199, 0.32);
+  --user-text: #0c4a6e;
+  --user-chip-bg: rgba(2, 132, 199, 0.1);
+  --user-chip-bg-hover: rgba(2, 132, 199, 0.18);
+  --user-chip-border: rgba(2, 132, 199, 0.28);
+  --assistant-bg: #ffffff;
+  --assistant-border: #e2e8f0;
+
+  /* 代码块 */
+  --code-bg: #eef1f7;
+  --code-text: #1e2a38;
+
+  /* 圆角（单一基准 + 倍数派生） */
+  --radius: 12px;
+  --radius-sm: calc(var(--radius) * 0.5); /* 6px */
+  --radius-md: var(--radius); /* 12px */
+  --radius-lg: calc(var(--radius) * 1.33); /* 16px */
+
+  /* 等宽字体（命令/输出/数字面板） */
+  --font-mono: 'JetBrains Mono', Consolas, Monaco, 'Courier New', monospace;
+
+  /* 阴影（克制：只做层级投影） */
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --shadow: 0 4px 16px rgba(15, 23, 42, 0.1);
+  --shadow-lg: 0 12px 36px rgba(15, 23, 42, 0.14);
+  --glow-accent: 0 0 0 1px rgba(2, 132, 199, 0.35), 0 0 14px rgba(2, 132, 199, 0.12);
+
+  /* 浅色做平：无车削边缘高光 / 玻璃内嵌阴影 */
+  --edge-hi: none;
+  --glass-inset: none;
+
+  /* 消息区顶部渐隐遮罩 / 输入区底色 */
+  --fade-top-color: rgba(244, 246, 250, 0.85);
+  --input-area-bg: linear-gradient(0deg, rgba(255, 255, 255, 0.92) 0%, rgba(244, 246, 250, 0.82) 100%);
+
+  /* 工具卡 / 折叠组表面（深色为半透明浮层让环境光透出，浅色翻实白） */
+  --tool-bg: #ffffff;
+  --tool-head-hover: rgba(15, 23, 42, 0.04);
+  --tool-inset-bg: rgba(15, 23, 42, 0.03);
+
+  /* 运行中渐变流动文字（strong→soft→strong 扫过） */
+  --gradient-text-strong: #0d1725;
+  --gradient-text-soft: rgba(13, 23, 37, 0.22);
+}
+
+/* ── 深色主题（石墨蓝黑 × 冰蓝）：同一套变量名，仅换值 ── */
+html[data-theme='dark'] {
+  --bg: #0a0d12;
+  --bg-elevated: #0d1117;
+  --bg-overlay: #12171f;
+  --card: #10151d;
+  --card-hover: #151b26;
+
+  --border: #1e2733;
+  --border-hover: #2e3a4a;
+  --border-glow: rgba(56, 189, 248, 0.12);
+
+  --text: #d9e2ec;
+  --text-h: #f0f5fa;
+  --muted: #71829c;
+  --muted-light: #9db0c6;
+
+  --accent: #38bdf8;
+  --accent-secondary: #0ea5e9;
+  --accent-hover: #7dd3fc;
+  --accent-dim: rgba(56, 189, 248, 0.1);
+  --accent-glow: rgba(56, 189, 248, 0.22);
+
+  --done: #34d399;
+  --done-dim: rgba(52, 211, 153, 0.12);
+  --doing: #fbbf24;
+  --doing-dim: rgba(251, 191, 36, 0.12);
+  --error: #f87171;
+  --error-dim: rgba(248, 113, 113, 0.12);
+  --warn: #fb923c;
+
+  --user-bg: linear-gradient(135deg, rgba(56, 189, 248, 0.2) 0%, rgba(14, 165, 233, 0.12) 100%);
+  --user-border: rgba(125, 211, 252, 0.35);
+  --user-text: #e3f0fb;
+  --user-chip-bg: rgba(255, 255, 255, 0.12);
+  --user-chip-bg-hover: rgba(255, 255, 255, 0.22);
+  --user-chip-border: rgba(255, 255, 255, 0.35);
+  --assistant-bg: #131923;
+  --assistant-border: #1f2937;
+
+  --code-bg: #0c1016;
+  --code-text: #c9d4e3;
+
+  --shadow-sm: 0 1px 2px rgba(2, 6, 12, 0.5);
+  --shadow: 0 4px 16px rgba(2, 6, 12, 0.5);
+  --shadow-lg: 0 12px 36px rgba(2, 6, 12, 0.6);
+  --glow-accent: 0 0 0 1px rgba(56, 189, 248, 0.35), 0 0 14px rgba(56, 189, 248, 0.12);
+
+  /* 深色 UI 技法：卡片顶部车削边缘高光 */
+  --edge-hi: inset 0 1px 0 rgba(198, 222, 248, 0.08);
+  --glass-inset: inset 0 1px 0 rgba(217, 226, 236, 0.03), inset 0 -1px 0 rgba(2, 6, 12, 0.35);
+
+  --fade-top-color: rgba(10, 13, 18, 0.8);
+  --input-area-bg: linear-gradient(0deg, rgba(10, 13, 18, 0.95) 0%, rgba(10, 13, 18, 0.8) 100%);
+
+  --tool-bg: rgba(13, 17, 23, 0.6);
+  --tool-head-hover: rgba(255, 255, 255, 0.025);
+  --tool-inset-bg: rgba(255, 255, 255, 0.02);
+
+  --gradient-text-strong: #f0f5fa;
+  --gradient-text-soft: rgba(240, 245, 250, 0.25);
+}
+
+/* streamdown 组件的 shadcn 兼容令牌（2.8.1 样式层仅引 --sd-* 自前缀，
+   此处保留不冲突的底色集；--muted/--border/--radius 已由上方设计令牌承载） */
 :root {
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
   --card-foreground: oklch(0.145 0 0);
-  --muted: oklch(0.97 0 0);
   --muted-foreground: oklch(0.556 0 0);
-  --border: oklch(0.922 0 0);
   --input: oklch(0.922 0 0);
   --primary: oklch(0.205 0 0);
   --primary-foreground: oklch(0.985 0 0);
-  --radius: 0.625rem;
 }
 
-/* Tailwind 4 零配置主题变量：品牌色与界面底色在此定义 */
+/* Tailwind 4 零配置主题变量：品牌色与界面底色在此定义（非会话页沿用）；
+   等宽栈与设计令牌同源（font-mono 类全站跟随） */
 @theme {
   --color-brand-50: #f0f7ff;
   --color-brand-500: #3b82f6;
   --color-brand-700: #1d4ed8;
   --color-surface: #ffffff;
   --color-canvas: #f8fafc;
+  --font-mono: 'JetBrains Mono', Consolas, Monaco, 'Courier New', monospace;
 }
 
-/* ── 会话流渲染细节（对齐 cortex 参考实现）── */
+/* ════════════ Markdown 排版流（.md-content：助手/用户消息正文） ════════════ */
+.md-content h1,
+.md-content h2,
+.md-content h3 {
+  margin: 16px 0 8px;
+  color: var(--text-h);
+  font-weight: 700;
+}
+.md-content h1 {
+  font-size: 20px;
+}
+.md-content h2 {
+  font-size: 17px;
+}
+.md-content h3 {
+  font-size: 15px;
+}
+.md-content p {
+  margin: 6px 0;
+  line-height: 1.8;
+}
+.md-content ul,
+.md-content ol {
+  padding-left: 22px;
+}
+.md-content li {
+  margin: 4px 0;
+  line-height: 1.7;
+}
+.md-content a {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+}
+.md-content a:hover {
+  text-decoration: underline;
+}
+.md-content img {
+  max-width: 100%;
+  max-height: 400px;
+  border-radius: var(--radius-sm);
+  margin: 6px 0;
+}
+.md-content pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin: 12px 0;
+  overflow: hidden;
+}
+.md-content code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+.md-content pre > code {
+  display: block;
+  padding: 14px 16px;
+  overflow-x: auto;
+  line-height: 1.7;
+  background: transparent;
+  color: var(--code-text);
+}
+.md-content :not(pre) > code {
+  background: var(--accent-dim);
+  color: var(--accent-secondary);
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid var(--border-glow);
+}
+.md-content table {
+  border-collapse: collapse;
+  margin: 10px 0;
+  width: 100%;
+}
+.md-content table th,
+.md-content table td {
+  border: 1px solid var(--border);
+  padding: 8px 12px;
+  text-align: left;
+}
+.md-content table th {
+  background: var(--card);
+  font-weight: 600;
+}
+.md-content table tr:hover {
+  background: var(--accent-dim);
+}
+.md-content blockquote {
+  border-left: 2px solid var(--accent);
+  padding: 6px 14px;
+  margin: 8px 0;
+  color: var(--muted-light);
+  background: var(--accent-dim);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+
+/* 用户气泡为染色玻璃底，行内 code 跟随 --user-text 保证可读 */
+.md-content .md-user:not(pre) > code {
+  background: var(--user-chip-bg-hover);
+  color: var(--user-text);
+  border-color: var(--user-chip-border);
+}
+
+/* ════════════ 通用等宽预览（工具参数/结果/命令输出） ════════════ */
+.tool-code {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 16px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  color: var(--code-text);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
+  line-height: 1.7;
+}
+
+/* ════════════ 会话流渲染细节 ════════════ */
 
 /* 消息进场：逐条淡入 + 轻微上浮（delay 由内联 style 按序给定，封顶 350ms
    防超长会话拖尾）；prefers-reduced-motion 降级为瞬时呈现 */
@@ -53,37 +322,87 @@
   }
 }
 
-/* 渐变流动文字（运行中语义承载：工具活动行/思考旁注——无 spinner，状态完全
-   由文字渐变流动表达）；prefers-reduced-motion 降级为静态品牌色 */
-.gradient-flow-text {
+/* 运行中渐变流动文字（状态完全由文字承载，无 spinner）：strong→soft→strong
+   三色标 300% 宽背景 4s 扫过 + GPU 加速提示；hover 变实心正文色并暂停；
+   prefers-reduced-motion 降级为静态弱文字色 */
+.gradient-text {
   background: linear-gradient(
     90deg,
-    var(--color-brand-500),
-    #8b5cf6,
-    #ec4899,
-    var(--color-brand-500)
+    var(--gradient-text-strong) 0%,
+    var(--gradient-text-strong) 34%,
+    var(--gradient-text-soft) 50%,
+    var(--gradient-text-strong) 66%,
+    var(--gradient-text-strong) 100%
   );
-  background-size: 200% 100%;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
   background-clip: text;
   -webkit-background-clip: text;
-  color: transparent;
-  animation: gradient-flow 2.5s linear infinite;
+  background-size: 300% 100%;
+  animation: gradient-flow 4s linear infinite;
+  display: inline-block;
+  will-change: background-position;
+  backface-visibility: hidden;
+  transform: translateZ(0);
 }
 @keyframes gradient-flow {
   0% {
-    background-position: 0% 0;
+    background-position: 100% 0;
+  }
+  50% {
+    background-position: 0 0;
   }
   100% {
-    background-position: 200% 0;
+    background-position: 0 0;
   }
 }
+/* hover 时渐变文字变实心正文色（text-fill-color 优先级高于 color，不设无效） */
+.group-head:hover .gradient-text,
+.thinking-note:hover .gradient-text {
+  -webkit-text-fill-color: var(--text-h);
+  animation-play-state: paused;
+}
 @media (prefers-reduced-motion: reduce) {
-  .gradient-flow-text {
+  .gradient-text {
     animation: none;
-    background: none;
-    background-clip: initial;
-    -webkit-background-clip: initial;
-    color: var(--color-brand-500);
+    color: var(--muted);
+    -webkit-text-fill-color: var(--muted);
+  }
+}
+
+/* 完成态思考折叠行（details/summary 原生折叠：去 marker + chevron 收起态左转） */
+.thinking-details summary {
+  list-style: none;
+}
+.thinking-details summary::-webkit-details-marker {
+  display: none;
+}
+.thinking-details .td-chevron {
+  transition: transform 0.2s ease;
+  transform: rotate(-90deg);
+}
+.thinking-details[open] .td-chevron {
+  transform: rotate(0deg);
+}
+
+/* 打字光标（流式正文末尾）：accent 色块光标 blink 1s */.typing {
+  display: inline-block;
+  width: 6px;
+  height: 14px;
+  background: var(--accent);
+  border-radius: 1px;
+  animation: blink 1s infinite;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+}
+@keyframes blink {
+  0%,
+  80%,
+  100% {
+    opacity: 0;
+  }
+  40% {
+    opacity: 1;
   }
 }
 
@@ -99,9 +418,9 @@
   opacity: 1;
 }
 
-/* 工具折叠组体 scroll-mask（对齐 cortex/ZCode data-scroll-mask）：上下边缘 20px
-   渐隐，暗示还有更多内容可滚。由 JS 溢出检测驱动加类（scrollHeight > clientHeight）——
-   静态 mask 会把不溢出内容的边缘也渐隐掉（误伤），故恒以类开关 */
+/* 工具折叠组体 scroll-mask：上下边缘 20px 渐隐，暗示还有更多内容可滚。
+   由 JS 溢出检测驱动加类（scrollHeight > clientHeight）——静态 mask 会把
+   不溢出内容的边缘也渐隐掉（误伤），故恒以类开关 */
 .tool-scroll-mask {
   mask-image: linear-gradient(
     to bottom,
@@ -117,4 +436,34 @@
     #000 calc(100% - 20px),
     transparent 100%
   );
+}
+
+/* 审批条按钮（内联审批条 / 提问条共用：拒绝=红淡底、允许=绿淡底、600 加粗小钮） */
+.apv-btn {
+  padding: 4px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.apv-btn.deny {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  color: #f87171;
+}
+.apv-btn.deny:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.2);
+}
+.apv-btn.allow {
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  color: var(--done);
+}
+.apv-btn.allow:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.22);
+}
+.apv-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }

@@ -76,7 +76,7 @@ describe('ChatPage 审批集成', () => {
       preview: '危险命令',
     } as SseEvent);
     await waitFor(() => expect(screen.getByText(/危险命令/)).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '允许' }));
+    await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
     await waitFor(() => {
       const approve = calls.find((c) => c.path === '/api/runs/r-9/approve');
       // 终审 F1：approvalId 填 SSE functionCallId（审批寻址统一键，与桥登记 pending
@@ -101,7 +101,7 @@ describe('ChatPage 审批集成', () => {
     } as SseEvent);
     await waitFor(() => expect(screen.getByText(/危险命令/)).toBeInTheDocument());
     await userEvent.click(screen.getByRole('checkbox', { name: /记住该规则/ }));
-    await userEvent.click(screen.getByRole('button', { name: '允许' }));
+    await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
     await waitFor(() => {
       const approve = calls.find((c) => c.path === '/api/runs/r-9/approve');
       // remember=true → 后端落 standing 常驻规则（下次同类命令免审批卡）
