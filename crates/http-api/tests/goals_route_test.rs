@@ -165,6 +165,7 @@ async fn goal_runtime(
         activity_hook: None,
         event_forwarder: None,
         approval_service: None,
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
     };
     let store = std::sync::Arc::new(GoalStore::new(db.clone()));
     let lifecycle = std::sync::Arc::new(goal::GoalLifecycle::new(

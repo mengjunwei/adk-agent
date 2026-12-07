@@ -381,6 +381,7 @@ async fn goal_enabled_worker_drains_enqueued_run() {
         runs: runs.clone(),
         runner_factory: factory,
         approval_service: None,
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         subagent: None,
     };
     let shutdown = CancellationToken::new();
@@ -661,6 +662,7 @@ async fn two_workers_claim_concurrently_single_winner() {
         runs: runs.clone(),
         runner_factory: factory,
         approval_service: None,
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         subagent: None,
     };
     let shutdown = CancellationToken::new();
@@ -954,6 +956,7 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
         runs: runs.clone(),
         runner_factory: factory,
         approval_service: None,
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         subagent: None,
     };
     let shutdown = CancellationToken::new();

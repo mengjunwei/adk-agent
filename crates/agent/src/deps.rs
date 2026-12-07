@@ -124,6 +124,11 @@ pub struct AgentDeps {
     /// request_cancel 该会话未完结 durable runs（adk-runner runner.rs:3027），
     /// 在线用户 cancel 即可打断无人值守轮。Task 9 server-core 装配传真值。
     pub durable_runs: Option<Arc<dyn adk_core::DurableRunStore>>,
+    /// 治理审计挂点（对账裁定项二）：Some 时每轮 RunConfig.audit 接入——框架
+    /// governed path 自动记录每次工具决定（Allowed/Denied/ApprovalRequired）与
+    /// 审批决定（Approved/Rejected），经审计适配器落 audit_logs 表。None = 审计
+    /// 旁路（audit feature 关闭/测试形态，行为不降级）。
+    pub audit: Option<adk_core::audit_log::AuditTrail>,
 }
 
 /// 一次 run 的输入（wire::RunRequest 的内核侧形态）。

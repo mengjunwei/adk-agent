@@ -31,6 +31,9 @@ futures.workspace = true          # BoxFuture（trait 目标签名 dyn 兼容）
 tracing.workspace = true          # 归档逐会话容错 warn（I-3）
 serde.workspace = true
 serde_json.workspace = true
+adk-core.workspace = true         # AuditRecorder trait（框架 RunConfig.audit 挂点适配）
+async-trait.workspace = true      # adk_core AuditRecorder 为 async_trait trait
+sha2.workspace = true             # digest（框架 args_digest 的 sha256 口径）
 
 [dev-dependencies]
 config.workspace = true

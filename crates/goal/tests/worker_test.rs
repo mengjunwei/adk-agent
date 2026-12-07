@@ -300,6 +300,7 @@ fn fast_cfg(worker_id: &str) -> GoalWorkerConfig {
         activity_hook: None,
         event_forwarder: None,
         approval_service: None,
+            audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
     }
 }
 

@@ -286,6 +286,12 @@ pub(crate) struct DomainServices {
     /// （AuditRecorder / AuditQueryProvider）。
     #[cfg(feature = "audit")]
     pub audit: Arc<audit::AuditRecorderImpl>,
+    /// 治理审计挂点（对账裁定项二，audit feature）：框架 AuditTrail（AdkAuditBridge
+    /// 后端 = 上 audit 实例）——attended（AgentDeps）已直填，goal 装配经
+    /// assemble_goal_for_serve 从此携出注入 GoalAssemblyInput。feature 关闭时无此
+    /// 字段（AgentDeps.audit=None 旁路）。
+    #[cfg(feature = "audit")]
+    pub audit_trail: adk_core::audit_log::AuditTrail,
     #[cfg(feature = "mcp")]
     pub mcp_svc: Option<Arc<mcp_admin::McpAdminService>>,
     #[cfg(feature = "attachments")]
@@ -357,10 +363,20 @@ pub(crate) async fn build_domain_services(
     let window_slot = agent::new_window_slot();
     // 审计实现单实例构造（登记项 1 装配面上提）：原 ⑧ 段 assemble_http_state 本地
     // 构造移入域装配段——DomainServices.audit 携出，http state 双填（audit/
-    // audit_query）与 shell standing 放行审计共享同一实例（审查 M-2 口径）。
+    // audit_query）与框架治理审计（AuditTrail 适配器）共享同一实例（审查 M-2 口径）。
     #[cfg(feature = "audit")]
     let audit_impl: Arc<audit::AuditRecorderImpl> =
         Arc::new(audit::AuditRecorderImpl::new(db.as_ref().clone()));
+    // 治理审计接线（对账裁定项二）：框架 adk_core::AuditTrail 挂点——AdkAuditBridge
+    // 以同一 AuditRecorderImpl 实例为后端（写路径复用：脱敏 + trace_id 并入），
+    // attended（AgentDeps.audit）与 goal worker（GoalWorkerConfig.audit）两路径
+    // RunConfig.audit 注入后，governed path 自动记录工具/审批决定落 audit_logs 表
+    // （standing 手工直写随之退役——ApprovalShellTool 改走本 trail）。
+    // feature 关闭时 None（审计旁路，行为不降级）。
+    #[cfg(feature = "audit")]
+    let adk_audit_trail = adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(
+        audit::AdkAuditBridge::new(audit_impl.clone(), default_tenant),
+    ));
     let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
     let builtin_registry = build_builtin_toolset(
         storage.clone(),
@@ -376,11 +392,6 @@ pub(crate) async fn build_domain_services(
         name: "builtin",
         inner: Arc::new(builtin_registry),
         gate: approval_gate.clone(),
-        // audit feature 关闭时 None（standing 放行无审计通道，行为不降级——审计旁路）
-        #[cfg(feature = "audit")]
-        audit: Some(audit_impl.clone() as Arc<dyn http_api::audit::AuditRecorder>),
-        #[cfg(not(feature = "audit"))]
-        audit: None,
     }));
     // MCP 运行时挂载（mcp feature）：enabled 行 → 内核 build_toolset（命名
     // mcp__{slug}__{tool}）→ 并入聚合；失败行忽略 + 告警（§1.3 连带行为矩阵）
@@ -506,6 +517,13 @@ pub(crate) async fn build_domain_services(
         // 无人值守 run store（goal P1 Task 5）：装配挂点就位，Task 9 接线
         // run_store_factory 传真值（solo 独立文件 adk-runs.db / cluster 共享库 URL）
         durable_runs: None,
+        // 治理审计挂点（对账裁定项二）：attended 每轮 RunConfig.audit 接入框架
+        // AuditTrail——governed path 自动记录工具/审批决定落 audit_logs 表；
+        // feature 关闭时 None（审计旁路）
+        #[cfg(feature = "audit")]
+        audit: Some(adk_audit_trail.clone()),
+        #[cfg(not(feature = "audit"))]
+        audit: None,
     }));
     // board pending 清理（二期 P4）：每小时清 7 天前已消费通知。幂等无害，
     // 多实例并发安全（各实例独立跑，DELETE 幂等），不进 Leader singleton 清单
@@ -583,6 +601,8 @@ pub(crate) async fn build_domain_services(
         skill_svc,
         #[cfg(feature = "audit")]
         audit: audit_impl,
+        #[cfg(feature = "audit")]
+        audit_trail: adk_audit_trail,
     })
 }
 
@@ -1204,6 +1224,10 @@ pub struct GoalAssemblyInput<'a> {
     /// （`with_approval_service`）。装配侧从 approval gate 取（init 后视图）；
     /// None = 测试直构等未装配形态（worker 走 runner 级 store 单轨）。
     pub approval_service: Option<Arc<dyn adk_core::ApprovalService>>,
+    /// 治理审计挂点（对账裁定项二）：Some 时 worker 每轮 RunConfig.audit 接入
+    /// （`with_audit`）——无人值守轮 governed path 自动记录工具/审批决定落
+    /// audit_logs 表。None = 测试直构等未装配形态（审计旁路）。
+    pub audit: Option<adk_core::audit_log::AuditTrail>,
     /// 子代理装配接线（Task 5）：Some 时 worker 构造带 activity hook（registry
     /// 注册 + notice 标注）且 outcome sink 换 `SubagentOutcomeSink` 装饰器（Task 3
     /// 产物接线上场）；None = kill switch/未装配（goal 行为零变化）。
@@ -1250,6 +1274,12 @@ pub async fn assemble_goal(
     // governed 停靠自动入箱 + 恢复扫描命中原生决策面
     let worker_cfg = match input.approval_service.clone() {
         Some(service) => worker_cfg.with_approval_service(service),
+        None => worker_cfg,
+    };
+    // 治理审计注入（对账裁定项二）：worker 每轮 RunConfig.audit 接入——无人值守
+    // 轮工具/审批决定自动落 audit_logs 表
+    let worker_cfg = match input.audit.clone() {
+        Some(trail) => worker_cfg.with_audit(trail),
         None => worker_cfg,
     };
     // 子代理接线（Task 5）：worker 构造带活跃钩子（registry 注册 + notice 标注
@@ -1666,6 +1696,12 @@ pub(crate) async fn assemble_goal_for_serve(
             runner_factory: factory,
             // 原生审批服务（审批链原生化对齐——worker 每轮 RunConfig 接入）
             approval_service,
+            // 治理审计挂点（对账裁定项二——worker 每轮 RunConfig.audit 接入）；
+            // feature 关闭时 None（审计旁路）
+            #[cfg(feature = "audit")]
+            audit: Some(ds.audit_trail.clone()),
+            #[cfg(not(feature = "audit"))]
+            audit: None,
             // 子代理接线（Task 5）：worker hook + outcome sink 装饰器注入面
             subagent: subagent_assembly.map(|sa| sa.wiring()),
         },
@@ -1976,8 +2012,6 @@ struct ApprovalFilterToolset {
     name: &'static str,
     inner: Arc<dyn adk_core::Toolset>,
     gate: Arc<approval::ApprovalGateImpl>,
-    /// shell standing 放行审计透传（登记项 1，见 [`ApprovalShellTool::audit`]）。
-    audit: Option<Arc<dyn http_api::audit::AuditRecorder>>,
 }
 
 #[async_trait::async_trait]
@@ -1998,7 +2032,6 @@ impl adk_core::Toolset for ApprovalFilterToolset {
                     Arc::new(ApprovalShellTool {
                         inner: t,
                         gate: self.gate.clone(),
-                        audit: self.audit.clone(),
                     }) as Arc<dyn adk_core::Tool>
                 } else {
                     t
@@ -2052,11 +2085,40 @@ impl adk_core::Toolset for CombinedToolset {
 struct ApprovalShellTool {
     inner: Arc<dyn adk_core::Tool>,
     gate: Arc<approval::ApprovalGateImpl>,
-    /// 审计透传通道（登记项 1）：standing_allow 命中放行不经审批卡、无人工动作
-    /// 痕迹，直写审计补齐溯源。None = audit feature 关闭/测试未注入（放行不受影响，
-    /// 审计是旁路）。生产装配与 http 中间件/audit_query 同一 AuditRecorderImpl 实例
-    /// （单实例多消费，审查 M-2 口径不破）。
-    audit: Option<Arc<dyn http_api::audit::AuditRecorder>>,
+}
+
+/// 三层裁决事实的审计记录（对账裁定项二——standing 手工直写退役后的接替形态）：
+/// standing 命中放行、deny 规则拒绝、审批决定应用都是我方工具内部语义（框架
+/// governed path 只见"工具被允许执行/执行报错"——我方审批链不经框架确认流程，
+/// 审批决定框架不可见），经本轮 RunConfig.audit（框架 AuditTrail → audit crate
+/// 适配器）落 audit_logs 表——非手工直写（不走 http 中间件通道），trail 缺席
+/// （audit feature 关闭/测试）跳过不阻断裁决放行。
+async fn audit_shell_verdict(
+    ctx: &dyn adk_core::ToolContext,
+    kind: adk_core::audit_log::AuditRecordKind,
+    action: &'static str,
+    decision: adk_core::audit_log::AuditDecision,
+    policy_ref: &'static str,
+    tool: &str,
+    command: &str,
+) {
+    let Some(trail) = ctx.run_config().and_then(|c| c.audit.clone()) else {
+        return;
+    };
+    let draft = adk_core::audit_log::AuditRecordDraft::new(kind, action)
+        .actor(adk_core::audit_log::AuditActor::for_context(ctx))
+        .args_digest(trail.digest(&serde_json::json!({ "command": command })))
+        .decision(decision)
+        .policy_ref(policy_ref)
+        .ext("tool", serde_json::Value::String(tool.to_string()))
+        .ext("command", serde_json::Value::String(command.to_string()))
+        .ext("functionCallId", serde_json::Value::String(ctx.function_call_id().to_string()))
+        // 框架 gate 对每条记录追加 sessionId——本 helper 自补同键（resource_id 检索口径）
+        .ext("sessionId", serde_json::Value::String(ctx.session_id().to_string()));
+    // 落库失败仅 log（审计是旁路，不得挡已裁决的放行/拒绝）
+    if let Err(e) = trail.record(draft).await {
+        tracing::warn!(error = %e, action, "shell 裁决审计记录失败（不阻断裁决）");
+    }
 }
 
 #[async_trait::async_trait]
@@ -2101,6 +2163,18 @@ impl adk_core::Tool for ApprovalShellTool {
         {
             Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
             Ok(approval::Verdict::Deny(reason)) => {
+                // 规则级拒绝事实审计（对账裁定项二：拒绝有记录——框架 governed path
+                // 只见工具报错，deny 规则事实经本轮 trail 落 audit_logs 表）
+                audit_shell_verdict(
+                    ctx.as_ref(),
+                    adk_core::audit_log::AuditRecordKind::ToolCall,
+                    "shell.denied",
+                    adk_core::audit_log::AuditDecision::Denied,
+                    "rule",
+                    self.inner.name(),
+                    &cmd,
+                )
+                .await;
                 // 模型可见拒绝文案英文化（登记项 4）
                 Err(adk_tool_error(&format!(
                     "Shell command rejected by rule: {reason}"
@@ -2122,33 +2196,21 @@ impl adk_core::Tool for ApprovalShellTool {
                         tool = %self.inner.name(),
                         "standing 规则命中，shell 命令直接放行（不经审批卡）"
                     );
-                    // audit 面透传（登记项 1）：standing 放行无审批卡人工动作痕迹，
-                    // 直写审计补齐溯源——operation=shell.standing_allowed（既有审计
-                    // 域.动作 点分式风格），resource=tool/会话，detail 载 tool+command
-                    //（经 recorder 内 Redactor 脱敏落库）。tenant 经 identity_from_ctx
-                    // 补解析（adk 身份 app_name 口径），解析失败跳过审计不阻断放行；
-                    // 落库失败仅 log（审计是旁路，不得挡已裁决的放行）。
-                    if let Some(recorder) = &self.audit
-                        && let Ok((tenant, _, _)) = tools::identity_from_ctx(ctx.as_ref())
-                    {
-                        let entry = http_api::audit::AuditEntry {
-                            tenant_id: Some(tenant),
-                            user_id: Some(user_id),
-                            operation: "shell.standing_allowed".to_string(),
-                            resource_type: "tool".to_string(),
-                            resource_id: Some(session_id),
-                            detail: Some(serde_json::json!({
-                                "tool": self.inner.name(),
-                                "command": cmd,
-                            })),
-                            ip: "unknown".to_string(),
-                            trace_id: http_api::error_map::new_trace_id(),
-                            timestamp: chrono::Utc::now(),
-                        };
-                        if let Err(e) = recorder.record(entry).await {
-                            tracing::warn!(error = ?e, "standing 放行审计落库失败（不阻断放行）");
-                        }
-                    }
+                    // standing 命中审计（对账裁定项二——手工直写退役）：原 http
+                    // 中间件通道直写（operation=shell.standing_allowed 的 AuditEntry）
+                    // 改走本轮 RunConfig.audit 框架 AuditTrail——事件语义（放行 +
+                    // policy_ref=standing + command 经适配器脱敏落表）不弱化，通道
+                    // 原生化（trail 缺席跳过不阻断放行）
+                    audit_shell_verdict(
+                        ctx.as_ref(),
+                        adk_core::audit_log::AuditRecordKind::ToolCall,
+                        "shell.standing_allowed",
+                        adk_core::audit_log::AuditDecision::Allowed,
+                        "standing",
+                        self.inner.name(),
+                        &cmd,
+                    )
+                    .await;
                     return self.inner.execute(ctx, args).await;
                 }
                 // 审批通道存在性检查（assemble 段注入确认桥；通道缺席 = 审批未启用，
@@ -2204,9 +2266,34 @@ impl adk_core::Tool for ApprovalShellTool {
                     // shell 忽略 answer 文本（answer=None 纯批准与 Some 等效——文本
                     // 载体只服务 ask_user，goal P2 Task 1 决定面扩形态的编译同步点）
                     Some(tools::ApprovalDecision::Approve { .. }) => {
+                        // 审批决定应用审计（对账裁定项二：审批决定有记录——决定在
+                        // 我方工具内消费、不经框架确认流程，框架 approval kind 记不到；
+                        // Approval kind + decision=approved 对齐框架决定语义）
+                        audit_shell_verdict(
+                            ctx.as_ref(),
+                            adk_core::audit_log::AuditRecordKind::Approval,
+                            "shell",
+                            adk_core::audit_log::AuditDecision::Approved,
+                            "confirmation",
+                            self.inner.name(),
+                            &cmd,
+                        )
+                        .await;
                         self.inner.execute(ctx, args).await
                     }
                     Some(tools::ApprovalDecision::Deny { reason }) => {
+                        // 审批拒绝决定审计（同上——决定语义对齐框架 Rejected 口径；
+                        // reason 为人工自由文本，经适配器脱敏落 detail.ext）
+                        audit_shell_verdict(
+                            ctx.as_ref(),
+                            adk_core::audit_log::AuditRecordKind::Approval,
+                            "shell",
+                            adk_core::audit_log::AuditDecision::Rejected,
+                            "confirmation",
+                            self.inner.name(),
+                            &format!("denied by operator: {reason}"),
+                        )
+                        .await;
                         // 模型可见拒绝文案英文化（登记项 4）
                         Err(adk_tool_error(&format!(
                             "Shell command denied by operator: {reason}"
@@ -2552,33 +2639,25 @@ mod tests {
         )
     }
 
-    /// AuditRecorder 观测桩（登记项 1）：收集 record 调用的条目——standing 放行
-    /// 审计断言面（真实现落库形态由 audit crate 测试覆盖，此处只验透传接线）。
-    struct AuditSpy {
-        entries: std::sync::Mutex<Vec<http_api::audit::AuditEntry>>,
+    /// 治理审计测试挂点（对账裁定项二）：AdkAuditBridge 直包 ask_gate 的真库——
+    /// standing/deny 裁决与框架 governed path 事件落 audit_logs 表的闭环断言面
+    /// （原 AuditSpy 只验透传接线；现经适配器直落表，断言升级为真库行）。
+    fn adk_audit_trail_of(
+        db: &db_core::Database,
+        default_tenant: uuid::Uuid,
+    ) -> adk_core::audit_log::AuditTrail {
+        adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(audit::AdkAuditBridge::new(
+            std::sync::Arc::new(audit::AuditRecorderImpl::new(db.clone())),
+            default_tenant,
+        )))
     }
 
-    impl AuditSpy {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                entries: std::sync::Mutex::new(Vec::new()),
-            })
-        }
-        fn snapshot(&self) -> Vec<http_api::audit::AuditEntry> {
-            self.entries.lock().map(|g| g.clone()).unwrap_or_default()
-        }
-    }
-
-    impl http_api::audit::AuditRecorder for AuditSpy {
-        fn record(
-            &self,
-            entry: http_api::audit::AuditEntry,
-        ) -> futures::future::BoxFuture<'static, Result<(), util::ErrorEnvelope>> {
-            if let Ok(mut g) = self.entries.lock() {
-                g.push(entry);
-            }
-            Box::pin(async { Ok(()) })
-        }
+    /// 查 audit_logs 全行（测试库单租户小数据量，无过滤直接枚举）。
+    async fn audit_rows(db: &db_core::Database) -> Vec<db_entities::audit_logs::Model> {
+        db_entities::audit_logs::Entity::find()
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("audit_logs 查询失败：{e}"))
     }
 
     /// FK 父行 users 预置（approval_rules.user_id 引用；standing_test.rs 同款形态）。
@@ -2639,7 +2718,6 @@ mod tests {
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
-            audit: None,
         };
         let session = uuid::Uuid::now_v7();
         let ctx = AskCtx::new(tenant, session, "call-hold-1");
@@ -2688,7 +2766,6 @@ mod tests {
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
-            audit: None,
         };
         let session = uuid::Uuid::now_v7();
         // 先登记一条 pending 再回填（resume 重入前用户已批准的真实形态）
@@ -2745,7 +2822,6 @@ mod tests {
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
-            audit: None,
         };
         let session = uuid::Uuid::now_v7();
         let ctx0 = AskCtx::new(tenant, session, "call-deny");
@@ -2799,17 +2875,18 @@ mod tests {
         assert!(!inner.was_called(), "Deny 决定不得执行内部工具");
     }
 
-    /// standing 规则命中放行的审计透传（登记项 1）：Ask 分支 standing_allow 命中
-    /// → 直接放行执行内部工具 + 写一条审计（operation=shell.standing_allowed，
-    /// tenant/user 归属 + detail 载 tool/command）。放行不经审批卡、无人工动作痕迹，
-    /// 审计是唯一机器可读的放行痕迹（tracing 之外的结构化落点）。
+    /// standing 规则命中放行的审计（对账裁定项二——手工直写退役后的接替断言）：
+    /// Ask 分支 standing_allow 命中 → 直接放行执行内部工具 + 经本轮 RunConfig.audit
+    /// （AdkAuditBridge → 真 audit_logs 表）落一条审计（operation=shell.standing_allowed，
+    /// tenant/user 归属 + detail 载 decision/policy_ref/tool/command）。放行不经审批
+    /// 卡、无人工动作痕迹，审计是唯一机器可读的放行痕迹（tracing 之外的结构化落点）。
     #[tokio::test]
     async fn shell_standing_allow_writes_audit_entry() {
         let tenant = uuid::Uuid::now_v7();
         let (gate, db) = ask_gate(tenant).await;
         let inner = SpyTool::new();
         let session = uuid::Uuid::now_v7();
-        let ctx = AskCtx::new(tenant, session, "call-standing-audit");
+        let mut ctx = AskCtx::new(tenant, session, "call-standing-audit");
         // standing 规则行的 user 归属锁定 ctx 身份（AskCtx 的 user_id 随机生成，
         // 规则须落在同一 user 才会被 standing_allow 命中）
         let user = uuid::Uuid::parse_str(ctx.user_id())
@@ -2817,11 +2894,14 @@ mod tests {
             .unwrap_or_else(|| panic!("ctx user id 非 UUID"));
         seed_user(&db, tenant, user).await;
         insert_standing_rule(&db, tenant, user, "cargo test --workspace").await;
-        let spy = AuditSpy::new();
+        // 治理审计挂点（AdkAuditBridge 直包真库——落表闭环断言）：本轮 RunConfig
+        // 携 trail，工具内 audit_shell_verdict 经其落 audit_logs 表
+        if let Some(inner) = Arc::get_mut(&mut ctx) {
+            inner.run_config.audit = Some(adk_audit_trail_of(&db, tenant));
+        }
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
-            audit: Some(spy.clone() as Arc<dyn http_api::audit::AuditRecorder>),
         };
         // 词级前缀命中 standing 规则（'cargo test --workspace' 前缀覆盖完整命令）
         let out = tool
@@ -2841,37 +2921,46 @@ mod tests {
             ctx.held_confirmation().is_none(),
             "standing 放行不经审批卡（无确认事件 actions）"
         );
-        // 审计透传断言：恰好一条，operation/归属/资源/detail 与放行事实对齐
-        let entries = spy.snapshot();
-        if entries.len() != 1 {
-            panic!("standing 放行应恰好落一条审计，实际 {} 条", entries.len());
+        // 落表断言：恰好一条，operation/归属/资源/detail 与放行事实对齐
+        let rows = audit_rows(&db).await;
+        if rows.len() != 1 {
+            panic!("standing 放行应恰好落一条审计，实际 {} 条", rows.len());
         }
-        let entry = &entries[0];
+        let row = &rows[0];
         assert_eq!(
-            entry.operation, "shell.standing_allowed",
+            row.operation, "shell.standing_allowed",
             "审计操作名（域.动作 点分式风格）"
         );
-        assert_eq!(entry.tenant_id, Some(tenant), "审计归属本租户");
-        assert_eq!(entry.user_id, Some(user), "审计归属会话属主（adk 身份）");
-        assert_eq!(entry.resource_type, "tool", "资源类型为工具面");
-        assert_eq!(entry.resource_id, Some(session), "资源定位到本会话");
+        assert_eq!(row.tenant_id, tenant, "审计归属本租户（actor.tenant 缺省兜底 default_tenant）");
+        assert_eq!(row.user_id, Some(user), "审计归属会话属主（adk 身份 subject id 即 user UUID）");
+        assert_eq!(row.resource_type, "tool_call", "资源类型为框架 kind（tool_call）");
+        assert_eq!(row.resource_id, Some(session), "资源定位到本会话（ext.sessionId）");
+        let detail = row.detail.as_ref().unwrap_or_else(|| panic!("detail 必须有值"));
         assert_eq!(
-            entry
-                .detail
-                .as_ref()
+            detail.get("policy_ref").and_then(|v| v.as_str()),
+            Some("standing"),
+            "detail 载决定来源（standing 规则命中）"
+        );
+        assert_eq!(
+            detail.get("decision").and_then(|v| v.as_str()),
+            Some("allowed"),
+            "detail 载放行决定"
+        );
+        assert_eq!(
+            detail
+                .get("ext")
                 .and_then(|d| d.get("tool"))
                 .and_then(|v| v.as_str()),
             Some("shell"),
-            "detail 载工具名"
+            "detail.ext 载工具名"
         );
         assert_eq!(
-            entry
-                .detail
-                .as_ref()
+            detail
+                .get("ext")
                 .and_then(|d| d.get("command"))
                 .and_then(|v| v.as_str()),
             Some("cargo test --workspace"),
-            "detail 载放行命令（溯源事实）"
+            "detail.ext 载放行命令（溯源事实）"
         );
     }
 
@@ -2880,16 +2969,17 @@ mod tests {
     #[tokio::test]
     async fn shell_ask_without_standing_hit_writes_no_audit() {
         let tenant = uuid::Uuid::now_v7();
-        let (gate, _db) = ask_gate(tenant).await;
-        let spy = AuditSpy::new();
+        let (gate, db) = ask_gate(tenant).await;
         let inner = SpyTool::new();
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
-            audit: Some(spy.clone() as Arc<dyn http_api::audit::AuditRecorder>),
         };
         let session = uuid::Uuid::now_v7();
-        let ctx = AskCtx::new(tenant, session, "call-no-standing");
+        let mut ctx = AskCtx::new(tenant, session, "call-no-standing");
+        if let Some(inner) = Arc::get_mut(&mut ctx) {
+            inner.run_config.audit = Some(adk_audit_trail_of(&db, tenant));
+        }
         let out = tool
             .execute(ctx, serde_json::json!({ "command": "rm -rf /tmp/x" }))
             .await
@@ -2900,7 +2990,7 @@ mod tests {
             Some("confirmation_pending"),
             "未命中 standing 落挂起路径"
         );
-        assert!(spy.snapshot().is_empty(), "挂起路径不写 standing 放行审计");
+        assert!(audit_rows(&db).await.is_empty(), "挂起路径不写 standing 放行审计");
         assert!(!inner.was_called(), "挂起态不得执行内部工具");
     }
 
@@ -3071,7 +3161,6 @@ mod tests {
             name: "probe-builtin",
             inner: Arc::new(registry),
             gate: gate.clone(),
-            audit: None,
         };
 
         let deps = agent::AgentDeps {
@@ -3099,6 +3188,9 @@ mod tests {
             board: None,
             durable_runs: None,
             subagent: Arc::new(agent::SubagentSlot::empty()),
+            // 治理审计挂点（对账裁定项二）：AdkAuditBridge 直包真库——attend 两轮
+            // 的框架 governed path 事件（工具/审批决定）落 audit_logs 表的端到端面
+            audit: Some(adk_audit_trail_of(&db, tenant)),
         };
         let svc = Arc::new(agent::AgentService::new(deps));
 
@@ -3204,6 +3296,52 @@ mod tests {
             !recovery.iter().any(|r| r.kind == transcript::EventKind::APPROVAL_REQUESTED),
             "恢复轮消费决定后不得再次停靠（二次 approval_requested = 决定未消费回归），实际 {kinds:?}"
         );
+
+        // —— 治理审计端到端（对账裁定项二）：attend 两轮的框架 governed path 事件
+        // 落 audit_logs 表——工具调用决定（tool_call/allowed）与审批决定
+        // （approval/approved）至少各一条，归属/资源与本次会话对齐。
+        let audits = audit_rows(&db).await;
+        let tool_decision = audits.iter().find(|r| {
+            r.resource_type == "tool_call"
+                && r.operation == "shell"
+                && r.detail.as_ref().and_then(|d| d.get("decision")).and_then(|v| v.as_str())
+                    == Some("allowed")
+        });
+        assert!(
+            tool_decision.is_some(),
+            "attend 轮必须落工具调用决定审计（tool_call/allowed），实际 {}",
+            audits.len()
+        );
+        let approval_decision = audits.iter().find(|r| {
+            r.resource_type == "approval"
+                && r.detail.as_ref().and_then(|d| d.get("decision")).and_then(|v| v.as_str())
+                    == Some("approved")
+        });
+        if approval_decision.is_none() {
+            let dump: Vec<String> = audits
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}/{} detail={}",
+                        r.operation,
+                        r.resource_type,
+                        r.detail.as_ref().map(|d| d.to_string()).unwrap_or_default()
+                    )
+                })
+                .collect();
+            panic!(
+                "恢复轮必须落审批决定审计（approval/approved），实际 {}\n{}",
+                audits.len(),
+                dump.join("\n")
+            );
+        }
+        for r in &audits {
+            assert_eq!(r.tenant_id, tenant, "治理审计归属本租户");
+            assert_eq!(
+                r.resource_id, Some(session),
+                "治理审计资源定位到本会话（ext.sessionId）"
+            );
+        }
         llm::test_support::reset_default();
     }
 

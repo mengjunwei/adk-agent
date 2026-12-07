@@ -363,6 +363,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         runs: runs.clone(),
         runner_factory: factory,
         subagent: None,
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
     };
     let shutdown = CancellationToken::new();
     let assembly = server_core::assemble_goal(input, shutdown.clone())

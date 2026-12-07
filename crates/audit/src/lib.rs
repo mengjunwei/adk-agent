@@ -251,8 +251,7 @@ impl AuditRecorder for AuditRecorderImpl {
 /// 审计检索协议实现（Task 13 ledger ⑤）：server-core 装配以本实现直填
 /// `Inner.audit_query`（trait 归 http-api；inventory 注册链已移除——装配直填即直接
 /// 链接，天然免疫 gc-sections 丢弃）。
-impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
-    fn query(
+impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {    fn query(
         &self,
         tenant_id: Uuid,
         filter: http_api::audit::AuditQueryFilter,
@@ -284,5 +283,122 @@ impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
                 })
                 .collect())
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 治理审计接线（对账裁定项二）：框架 adk_core::audit_log::AuditTrail 的
+// AuditRecorder 适配器——RunConfig::audit 挂点事件（工具决定/审批决定/governance
+// 冻结）经本适配器映射到我方 audit_logs 表。写路径复用 AuditRecorderImpl（Redactor
+// 脱敏 + trace_id 并入逻辑同源），语义映射：
+// operation     ← draft.action（框架动作名：工具名 / governance.freeze 等点分式）
+// resource_type ← draft.kind（tool_call/approval/governance/...）
+// resource_id   ← ext.sessionId（session 维度检索口径）
+// detail        ← decision/outcome/policy_ref/args_digest/actor/ext 全量结构化
+// tenant_id     ← actor.tenant（adk 身份 app_name=tenant 口径）解析 Uuid，缺省
+//                 兜底 default_tenant（框架默认 derived principal 无 tenant 字段）
+// user_id       ← actor.on_behalf_of.id 解析 Uuid（我方 subject id 即 user UUID）
+// ip            ← "unknown"（框架事件无网络面信息）
+// digest        ← "sha256:<hex>"（canonical JSON——serde_json Map 键序确定性）
+// ---------------------------------------------------------------------------
+
+/// 框架审计事件到我方 audit 表的适配器（AuditTrail 的后端）。
+///
+/// server-core 装配一次（与 [`AuditRecorderImpl`] 同 db 句柄），包成
+/// `adk_core::AuditTrail` 注入 attended（AgentDeps.audit）与 goal worker
+/// （GoalWorkerConfig.audit）两路径的 RunConfig.audit。
+pub struct AdkAuditBridge {
+    inner: std::sync::Arc<AuditRecorderImpl>,
+    default_tenant: Uuid,
+}
+
+impl AdkAuditBridge {
+    /// 以既有审计实现为后端构造（同实例多消费：http 中间件/检索/框架事件共用，
+    /// 审查 M-2 口径不破）。`default_tenant` 为 actor.tenant 缺省时的兜底租户。
+    pub fn new(inner: std::sync::Arc<AuditRecorderImpl>, default_tenant: Uuid) -> Self {
+        Self { inner, default_tenant }
+    }
+}
+
+/// AppError → adk_core::AdkError 映射（AuditTrail 按 failure_mode 处理——Block
+/// 拒绝动作 / Warn 放行并告警；错误归 Auth 组件与框架审计错误同面）。
+fn adk_audit_error(message: String) -> adk_core::AdkError {
+    adk_core::AdkError::new(
+        adk_core::ErrorComponent::Auth,
+        adk_core::ErrorCategory::Internal,
+        "audit.bridge.write_failed",
+        message,
+    )
+}
+
+#[async_trait::async_trait]
+impl adk_core::audit_log::AuditRecorder for AdkAuditBridge {
+    fn digest(&self, value: &serde_json::Value) -> String {
+        use sha2::{Digest as _, Sha256};
+        use std::fmt::Write as _;
+        // serde_json 默认 Map 键序确定（BTreeMap）——to_string 即 canonical 紧凑形
+        let canonical = serde_json::to_string(value).unwrap_or_default();
+        let mut out = String::with_capacity(7 + 64);
+        out.push_str("sha256:");
+        for byte in Sha256::digest(canonical.as_bytes()) {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    async fn record(&self, draft: adk_core::audit_log::AuditRecordDraft) -> adk_core::Result<()> {
+        // tenant：actor.tenant（adk 身份 app_name=tenant 口径）优先，缺省兜
+        // default_tenant（audit_logs 租户列 NOT NULL，框架 derived principal 不带）
+        let tenant = draft
+            .actor
+            .tenant
+            .as_deref()
+            .and_then(|t| Uuid::parse_str(t).ok())
+            .unwrap_or(self.default_tenant);
+        // user：subject id 即我方 user UUID；非 UUID subject（外部身份系统）不落
+        let user = draft
+            .actor
+            .on_behalf_of
+            .as_ref()
+            .and_then(|s| Uuid::parse_str(&s.id).ok());
+        // session：框架 gate 对每条记录追加 ext.sessionId；取不到不落 resource_id
+        let session = draft
+            .ext
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        // detail 全量结构化（decision/outcome/policy_ref 治理三要素 + actor 溯源 +
+        // ext 原样透传）；Redactor 脱敏在 write 内统一做（ext.command 等明文经此收敛）
+        let actor_json = serde_json::json!({
+            "agent": draft.actor.agent.as_ref().map(|a| a.as_str()),
+            "tenant": draft.actor.tenant,
+            "onBehalfOf": draft.actor.on_behalf_of.as_ref().map(|s| (s.kind, s.id.clone())),
+            "invocationId": draft.actor.invocation_id,
+        });
+        let detail = serde_json::json!({
+            "kind": draft.kind.as_str(),
+            "decision": draft.decision.as_ref().map(serde_json::to_value).transpose().unwrap_or(None),
+            "outcome": draft.outcome.as_ref().map(serde_json::to_value).transpose().unwrap_or(None),
+            "policy_ref": draft.policy_ref,
+            "args_digest": draft.args_digest,
+            "payload_ref": draft.payload_ref,
+            "actor": actor_json,
+            "ext": draft.ext,
+        });
+        let entry = http_api::audit::AuditEntry {
+            tenant_id: Some(tenant),
+            user_id: user,
+            operation: draft.action,
+            resource_type: draft.kind.as_str().to_string(),
+            resource_id: session,
+            detail: Some(detail),
+            ip: "unknown".to_string(),
+            trace_id: http_api::error_map::new_trace_id(),
+            timestamp: chrono::Utc::now(),
+        };
+        self.inner
+            .write(entry)
+            .await
+            .map_err(|e| adk_audit_error(e.to_string()))
     }
 }

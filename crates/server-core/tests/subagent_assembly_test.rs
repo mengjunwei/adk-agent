@@ -546,6 +546,7 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
             runs: assembly.runs.clone(),
             runner_factory: factory,
             approval_service: None,
+            audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
             subagent: Some(assembly.wiring()),
         },
         goal_shutdown.clone(),

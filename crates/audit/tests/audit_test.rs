@@ -434,3 +434,123 @@ async fn archive_extreme_retention_days_does_not_panic() {
         .unwrap_or_else(|e| panic!("极值 retention_days 不得报错: {e}"));
     assert_eq!(n, 0, "饱和 cutoff 下无过期会话");
 }
+
+// ---------------------------------------------------------------------------
+// 治理审计接线（对账裁定项二）：AdkAuditBridge——框架 AuditTrail 事件到我方
+// audit_logs 表的语义映射面（tenant 兜底 / subject 解析 / kind-action 映射 /
+// detail 三要素 / digest 口径）。
+// ---------------------------------------------------------------------------
+
+use audit::AdkAuditBridge;
+// 框架 AuditRecorder trait（bridge.record）——与 http-api 同名 trait 区分，显式引入
+use adk_core::audit_log::AuditRecorder as _;
+
+/// 框架 draft 样例（tool_call 决定形态：actor + decision + policy_ref + ext）。
+fn draft_with_ext(session: Uuid) -> adk_core::audit_log::AuditRecordDraft {
+    adk_core::audit_log::AuditRecordDraft::new(
+        adk_core::audit_log::AuditRecordKind::ToolCall,
+        "shell",
+    )
+    .actor(adk_core::audit_log::AuditActor::for_invocation(
+        "tenant-app",
+        "root",
+        "owner-id",
+        "inv-1",
+    ))
+    .args_digest("sha256:abc")
+    .decision(adk_core::audit_log::AuditDecision::Allowed)
+    .policy_ref("standing")
+    .ext("sessionId", serde_json::Value::String(session.to_string()))
+    .ext("command", serde_json::Value::String("cargo test".into()))
+}
+
+/// kind→resource_type / action→operation / ext.sessionId→resource_id / detail
+/// 三要素全量映射断言（actor.tenant 非 UUID → 兜底 default_tenant；subject id
+/// 非 UUID → user 不落）。
+#[tokio::test]
+async fn bridge_maps_draft_to_audit_row() {
+    let (_rec, db, default_tenant) = setup().await;
+    let bridge = AdkAuditBridge::new(std::sync::Arc::new(AuditRecorderImpl::new(db.clone())), default_tenant);
+    let session = Uuid::now_v7();
+    bridge
+        .record(draft_with_ext(session))
+        .await
+        .unwrap_or_else(|e| panic!("bridge 写入失败: {e}"));
+    let rows = db_entities::audit_logs::Entity::find()
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查询失败: {e}"));
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.operation, "shell", "operation ← 框架 action");
+    assert_eq!(row.resource_type, "tool_call", "resource_type ← 框架 kind");
+    assert_eq!(row.resource_id, Some(session), "resource_id ← ext.sessionId");
+    assert_eq!(row.tenant_id, default_tenant, "actor.tenant 非 UUID 兜底 default_tenant");
+    assert_eq!(row.user_id, None, "subject id 非 UUID 不落 user");
+    assert_eq!(row.ip, Some("unknown".into()), "框架事件无网络面信息");
+    let detail = row.detail.as_ref().unwrap_or_else(|| panic!("detail 必须有值"));
+    assert_eq!(detail.get("decision").and_then(|v| v.as_str()), Some("allowed"));
+    assert_eq!(detail.get("policy_ref").and_then(|v| v.as_str()), Some("standing"));
+    assert_eq!(detail.get("args_digest").and_then(|v| v.as_str()), Some("sha256:abc"));
+    assert_eq!(
+        detail.pointer("/ext/command").and_then(|v| v.as_str()),
+        Some("cargo test"),
+        "ext 原样透传（脱敏在 write 内统一做）"
+    );
+    assert!(
+        detail.get("actor").is_some(),
+        "actor 溯源落 detail"
+    );
+}
+
+/// digest 口径：同值稳定（键序无关）、不同值不同、"sha256:" + 64 hex。
+#[tokio::test]
+async fn bridge_digest_is_stable_sha256() {
+    let (_rec, db, tenant) = setup().await;
+    let bridge = AdkAuditBridge::new(std::sync::Arc::new(AuditRecorderImpl::new(db)), tenant);
+    let a = bridge.digest(&serde_json::json!({"b": 1, "a": [1, 2]}));
+    let b = bridge.digest(&serde_json::json!({"a": [1, 2], "b": 1}));
+    assert_eq!(a, b, "同值同摘要（键序无关）");
+    assert!(a.starts_with("sha256:") && a.len() == 7 + 64, "{a}");
+    assert_ne!(a, bridge.digest(&serde_json::json!({"a": 1})), "异值异摘要");
+}
+
+/// actor.tenant 为合法 UUID 时直落该租户（非兜底）；Approval kind 同构映射。
+#[tokio::test]
+async fn bridge_honors_actor_tenant_uuid() {
+    let (_rec, db, _default_tenant) = setup().await;
+    let actor_tenant = Uuid::now_v7();
+    let bridge = AdkAuditBridge::new(
+        std::sync::Arc::new(AuditRecorderImpl::new(db.clone())),
+        Uuid::now_v7(),
+    );
+    let draft = adk_core::audit_log::AuditRecordDraft::new(
+        adk_core::audit_log::AuditRecordKind::Approval,
+        "shell",
+    )
+    .actor(adk_core::audit_log::AuditActor {
+        agent: None,
+        tenant: Some(actor_tenant.to_string()),
+        instance: None,
+        on_behalf_of: Some(adk_core::principal::SubjectRef::human(Uuid::now_v7().to_string())),
+        delegation_chain: Vec::new(),
+        invocation_id: Some("inv-2".into()),
+    })
+    .decision(adk_core::audit_log::AuditDecision::Approved);
+    bridge
+        .record(draft)
+        .await
+        .unwrap_or_else(|e| panic!("bridge 写入失败: {e}"));
+    let rows = db_entities::audit_logs::Entity::find()
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查询失败: {e}"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].tenant_id, actor_tenant, "actor.tenant 合法 UUID 直落");
+    assert_eq!(rows[0].resource_type, "approval", "approval kind 同构映射");
+    assert_eq!(
+        rows[0].detail.as_ref().and_then(|d| d.get("decision")).and_then(|v| v.as_str()),
+        Some("approved")
+    );
+    assert!(rows[0].user_id.is_some(), "合法 UUID subject id 落 user");
+}

@@ -376,7 +376,14 @@ impl AgentService {
         });
 
         // 审批桥（REST approve 回填的轮询通道；未启用时工具确认走超时拒绝）
-        let mut run_config = adk_core::RunConfig::default();
+        // 治理审计接线（对账裁定项二）：RunConfig.audit 挂框架 AuditTrail——
+        // governed path 自动记录每次工具决定（Allowed/Denied/ApprovalRequired）
+        // 与审批决定（Approved/Rejected），经审计适配器落 audit_logs 表。
+        // None（deps 未注入）= 审计旁路，行为不变。
+        let mut run_config = adk_core::RunConfig {
+            audit: self.deps().audit.clone(),
+            ..adk_core::RunConfig::default()
+        };
         if let Some(store) = &self.deps().approvals {
             let bridge = AdkConfirmationBridge::new(
                 store.clone(),

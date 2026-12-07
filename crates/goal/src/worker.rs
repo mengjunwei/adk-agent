@@ -145,6 +145,12 @@ pub struct GoalWorkerConfig {
     /// 决策面）。None = 既有形态（runner 级 approval_store 单轨）。直构路径默认
     /// None；装配侧 [`Self::with_approval_service`] 后置注入。
     pub approval_service: Option<Arc<dyn adk_core::ApprovalService>>,
+    /// 治理审计挂点（对账裁定项二）：Some 时每轮 RunConfig 经
+    /// `RunConfigBuilder::audit` 接入——框架 governed path 自动记录无人值守轮的
+    /// 工具决定（Allowed/Denied/ApprovalRequired）与审批决定（Approved/Rejected），
+    /// 经审计适配器落 audit_logs 表。None = 审计旁路（audit feature 关闭/测试
+    /// 形态）。直构路径默认 None；装配侧 [`Self::with_audit`] 后置注入。
+    pub audit: Option<adk_core::audit_log::AuditTrail>,
 }
 
 impl GoalWorkerConfig {
@@ -220,6 +226,8 @@ impl GoalWorkerConfig {
             // 原生服务无配置来源——装配侧 with_approval_service 注入（审批链
             // 原生化对齐）
             approval_service: None,
+            // 治理审计无配置来源——装配侧 with_audit 注入（对账裁定项二）
+            audit: None,
         })
     }
 
@@ -230,6 +238,13 @@ impl GoalWorkerConfig {
         service: Arc<dyn adk_core::ApprovalService>,
     ) -> Self {
         self.approval_service = Some(service);
+        self
+    }
+
+    /// 覆写治理审计挂点（对账裁定项二——装配侧注入面）。
+    #[must_use]
+    pub fn with_audit(mut self, trail: adk_core::audit_log::AuditTrail) -> Self {
+        self.audit = Some(trail);
         self
     }
 
@@ -683,6 +698,11 @@ impl GoalWorker {
         // start_with_config 补丁列表不含 approval_service）——本处显式装配优先。
         if let Some(service) = &self.cfg.approval_service {
             config_builder = config_builder.approval_service(service.clone());
+        }
+        // 治理审计接线（对账裁定项二）：RunConfigBuilder::audit 挂框架 AuditTrail
+        // ——governed path 自动记录工具/审批决定，经适配器落 audit_logs 表。
+        if let Some(trail) = &self.cfg.audit {
+            config_builder = config_builder.audit(trail.clone());
         }
         let run_config = config_builder.build();
 
