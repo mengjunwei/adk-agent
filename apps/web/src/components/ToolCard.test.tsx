@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToolCard } from '@/components/ToolCard';
@@ -62,18 +62,27 @@ describe('ToolCard 语义化', () => {
     expect(screen.getByText('命令返回非零')).toBeInTheDocument();
   });
 
-  it('held 确认挂起态：中性"等待用户回答"，不渲染失败红标', () => {
+  it('held 确认挂起态：ask 显示"等待用户回答"、shell 显示"等待审批"，不渲染失败红标', () => {
     // ask_user 挂起等待语义（response status=confirmation_pending）非失败——
     // 红色失败卡与等待回答事实自相矛盾（用户实测死锁链一环）
     render(
       <ToolCard
-        item={item({ status: 'held', summary: "Tool 'ask_user' is waiting for the user's reply" })}
+        item={item({
+          tool: 'ask_user',
+          status: 'held',
+          summary: "Tool 'ask_user' is waiting for the user's reply",
+        })}
       />,
     );
     expect(screen.getByText('等待用户回答')).toBeInTheDocument();
     expect(screen.queryByText('失败')).not.toBeInTheDocument();
     // 等待原因以中性 summary 预览可见（非红块）
     expect(screen.getByText(/waiting for the user's reply/)).toBeInTheDocument();
+    // 卸载 ask 卡后再验 shell 分流文案（同屏双卡会互相命中对方药丸文本）
+    cleanup();
+    render(<ToolCard item={item({ status: 'held', summary: 'Command requires approval: rm -rf /tmp' })} />);
+    expect(screen.getByText('等待审批')).toBeInTheDocument();
+    expect(screen.queryByText('等待用户回答')).not.toBeInTheDocument();
   });
 
   it('unknown 孤儿终态：中性灰"结果未记录"，不渲染 running 标记', () => {

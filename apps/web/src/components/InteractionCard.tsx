@@ -482,7 +482,12 @@ export function InteractionCard(props: InteractionCardProps) {
   // ── 终态/等待态：摘要卡（头部状态药丸 + 有信息量的体段）──
   const pill =
     item.phase === 'held'
-      ? { text: '等待用户回答', tone: 'muted' as const }
+      ? {
+          // held 文案分流：孤儿挂起按交互形态分语义——ask=等用户回答 /
+          // exec=等审批（原 ask 专用措辞不再套 shell 场景）
+          text: item.type === 'ask' ? '等待用户回答' : '等待审批',
+          tone: 'muted' as const,
+        }
       : item.phase === 'unknown'
         ? { text: '审批已处理', tone: 'muted' as const }
         : item.decision === 'allowed'

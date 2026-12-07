@@ -433,10 +433,20 @@ describe('InteractionCard settled 摘要态（生命周期回显）', () => {  i
 });
 
 describe('InteractionCard held / unknown 中性态', () => {
-  it('held 孤儿等待态：中性"等待用户回答"药丸（非交互）', () => {
-    render(<InteractionCard item={card({ phase: 'held', decision: null })} />);
-    expect(screen.getByTestId('interaction-pill')).toHaveTextContent('等待用户回答');
+  it('held 孤儿等待态：中性药丸按形态分流（exec=等待审批 / ask=等待用户回答）', () => {
+    const { rerender } = render(
+      <InteractionCard item={card({ phase: 'held', decision: null })} />,
+    );
+    // 默认 exec（shell）——等待审批
+    expect(screen.getByTestId('interaction-pill')).toHaveTextContent('等待审批');
     expect(screen.queryByRole('button', { name: /允许|拒绝/ })).not.toBeInTheDocument();
+    // ask——等待用户回答（原措辞保留在 ask 形态）
+    rerender(
+      <InteractionCard
+        item={card({ phase: 'held', decision: null, type: 'ask', tool: 'ask_user' })}
+      />,
+    );
+    expect(screen.getByTestId('interaction-pill')).toHaveTextContent('等待用户回答');
   });
 
   it('unknown 审批行孤儿态：灰色"审批已处理"药丸（非交互）', () => {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ToolCallItem } from '@/state/chat';
+import { interactionTypeOf } from '@/utils/interaction';
 import {
   diffRowsOf,
   fileContentOf,
@@ -166,7 +167,9 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
         ) : null}
         {!inGroup && item.status === 'held' ? (
           <span className="ml-auto inline-flex shrink-0 items-center rounded-full border border-[var(--border)] bg-[var(--tool-inset-bg)] px-2.5 py-px text-[11px] font-bold leading-none text-[var(--muted)]">
-            等待用户回答
+            {/* held 文案分流：ask=等用户回答 / 其余审批类=等审批（ask 专用措辞
+                不再套 shell 场景——与 InteractionCard held 口径同源） */}
+            {interactionTypeOf(item.tool) === 'ask' ? '等待用户回答' : '等待审批'}
           </span>
         ) : null}
         {!inGroup && item.status === 'failed' && exitCode !== null ? (
