@@ -72,6 +72,9 @@ pub async fn serve_cluster(
         .ok_or_else(|| AppError::Invalid("cluster 必须配置 [database]".into()))?;
     let db = Arc::new(db_core::Database::connect(&db_cfg).await?);
     db_migration::migrate(db.as_ref()).await?;
+    // 池健康哨兵（评审 I1 补齐：与 serve_solo 对齐——漏接则 cluster 形态池饥饿
+    // 回到无池标识的盲排障状态）
+    db.spawn_pool_sentinels();
 
     // 2) kv-redis + 能力探测 + 健康探针（fail-open 降级矩阵）
     let kv_cfg = cfg
