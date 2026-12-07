@@ -46,7 +46,7 @@ describe('parseAskQuestions 双形态解析', () => {
     ).toEqual(['直挂数组']);
   });
 
-  it('纯字符串选项归一 {label, description:""}（cortex 运行态 string[] 形态）', () => {
+  it('纯字符串选项归一 {label, description:""}（string[] 简形态）', () => {
     const args = { questions: '[{"question": "选哪个?", "options": ["甲", "乙"]}]' };
     expect(parseAskQuestions(args)[0]?.options).toEqual([
       { label: '甲', description: '' },

@@ -3,7 +3,7 @@
 // 回放（replayToItems）与实时（applySseEvent）共用本模块的判定与构造：
 // 一条交互调用（callId 键）在消息流里只落一张生命周期卡（InteractionItem），
 // 吸收原本散落的三件套——业务 tool_call 卡 + 灰色"审批已处理"回放条 + held 卡。
-// 阶段语义（对齐 cortex ToolCallCard 的 ask-pill 与 ShellApprovalBar 内嵌审批条）：
+// 阶段语义（原 ask-pill 药丸与内嵌审批条统一进单卡的四态）：
 // - pending：等待表（GET approvals）或实时 approval_requested 命中该 callId——
 //   交互形态（ask=输入框 / shell=按钮组，即原 ApprovalCard 能力），由渲染层标注；
 // - held：transcript 有挂起证据（confirmation_pending result）但不在等待表——

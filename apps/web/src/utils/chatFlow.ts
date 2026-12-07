@@ -1,4 +1,4 @@
-// 会话流渲染编排纯函数（对齐 cortex MessageList.vue 的 grouped computed）：
+// 会话流渲染编排纯函数（分组派生）：
 // 噪声过滤 → 相邻可分组工具调用合并折叠组。分组在虚拟化之前派生——
 // 分组后的数组直接喂 virtualizer（measureElement 动态测高支持组展开变高）。
 import type { UiItem } from '@/state/chat';

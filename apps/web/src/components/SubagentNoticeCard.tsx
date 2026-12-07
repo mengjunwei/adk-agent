@@ -1,4 +1,4 @@
-// 子代理通知卡（对齐 cortex ChildAgentCard 形态：名称 + 状态徽标 + 正文区）：
+// 子代理通知卡（名称 + 状态徽标 + 正文区）：
 // notice run 以 user 角色落库的生命周期通知行（前缀见 utils/subagentNotice），
 // 识别后改渲染为左侧专用状态卡——绝不进右侧用户气泡（用户实测截图批评的
 // "子代理的渲染在右边"根治）。色彩全走主题令牌（--doing/--done/--error/--muted），

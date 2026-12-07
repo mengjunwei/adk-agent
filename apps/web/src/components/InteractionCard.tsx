@@ -144,11 +144,10 @@ export interface InteractionCardProps {
 }
 
 /**
- * 交互生命周期卡（一次 ask_user 提问 / shell 审批调用的单卡全生命周期，对齐
- * cortex "同一调用一张卡"）：
+ * 交互生命周期卡（一次 ask_user 提问 / shell 审批调用的单卡全生命周期——
+ * 同一调用只落一张卡）：
  * - pending 交互态：ask=结构化提问表单（问题标题/正文多问顺序 + 选项 radio 单选
- *   name 按 callId 防跨卡互斥 + 恒有补充说明框 + 拒绝回答——对齐 cortex ask_user
- *   卡；淡蓝底）；exec=审批 hint + $ 命令段 + 记住勾选 + 拒绝/允许按钮组（原
+ *   name 按 callId 防跨卡互斥 + 恒有补充说明框 + 拒绝回答；淡蓝底）；exec=审批 hint + $ 命令段 + 记住勾选 + 拒绝/允许按钮组（原
  *   ApprovalCard 形态，淡黄底）——role=alert 保留可及性语义；
  * - settled 摘要态：ask=「提问 → 回答」双段卡（回答文本结构性取得时回显，无文本
  *   落"已回答"）；exec=命令单行 + 已允许/已拒绝药丸（结果摘要/拒绝原因随附）；
@@ -162,8 +161,8 @@ export function InteractionCard(props: InteractionCardProps) {
   // 常驻规则（下次同类命令免审批卡）；默认不勾——常驻放行必须显式授权
   const [remember, setRemember] = useState(false);
   // ask 模式状态：受控输入（补充说明）+ 选项单选序号 + 提交在途置灰 + 失败回退
-  // 提示 + 锁卡（提交/拒绝点击即锁——settled 未落期间防表单重挂重入，cortex
-  // _askLocked 同语义）；hooks 全部顶部无条件调用——ask 与其余相位只在 JSX 渲染
+  // 提示 + 锁卡（提交/拒绝点击即锁——settled 未落期间防表单重挂重入）；
+  // hooks 全部顶部无条件调用——ask 与其余相位只在 JSX 渲染
   // 层分流，hook 顺序保持稳定
   const [answerBusy, setAnswerBusy] = useState(false);
   const [answerError, setAnswerError] = useState<string | null>(null);
@@ -316,14 +315,14 @@ export function InteractionCard(props: InteractionCardProps) {
             )}
             {locked ? (
               // 锁卡态（提交/拒绝已点击、settled 未落）：表单摘除防重挂重入
-              // （cortex _askLocked 同语义），占位文案与药丸共同承载在途感
+              // 占位文案与药丸共同承载在途感
               <p className="text-xs text-[var(--muted)]" data-testid="ask-locked">
                 已提交，等待模型继续…
               </p>
             ) : (
               <>
-                {/* 选项 radio 单选（name 按 callId 区分防跨卡互斥——cortex 按
-                    question_id 同语义）；label+description 双行 */}
+                {/* 选项 radio 单选（name 按 callId 区分防跨卡互斥）；
+                    label+description 双行 */}
                 {askOptions.length ? (
                   <div className="flex flex-col gap-1" role="radiogroup" aria-label="问题选项">
                     {askOptions.map((opt, oi) => (
@@ -358,7 +357,7 @@ export function InteractionCard(props: InteractionCardProps) {
                     ))}
                   </div>
                 ) : null}
-                {/* 恒有补充说明框（cortex 同款）：placeholder 按 allow_free_text 分
+                {/* 恒有补充说明框：placeholder 按 allow_free_text 分
                     双文案——无选项卡（实时 preview 形态）语境去「所选选项」措辞 */}
                 <textarea
                   aria-label="回答输入框"
@@ -493,7 +492,7 @@ export function InteractionCard(props: InteractionCardProps) {
               : { text: '已处理', tone: 'muted' as const };
   const showCommand = item.type === 'exec' && Boolean(execBody);
   // 结果段仅 exec 渲染（拒绝原因/执行输出/失败详情）——ask 的 resultSummary 是
-  // {answer,question} 回显 JSON，与双段正文同文两显（cortex ask-done 同口径省略）
+  // {answer,question} 回显 JSON，与双段正文同文两显（结果段省略）
   const showResult = item.type === 'exec' && item.phase === 'settled' && Boolean(item.resultSummary);
   const showAskBody = item.type === 'ask' && Boolean(promptText);
   return (
@@ -521,7 +520,7 @@ export function InteractionCard(props: InteractionCardProps) {
         <StatusPill text={pill.text} tone={pill.tone} />
       </div>
       {/* ask settled/held/unknown：问题段（多问队列顺序文本；settled 追加回答段——
-          提交后答案回显 / 拒绝灰显「已拒绝回答」，cortex ask-done 摘要同口径） */}
+          提交后答案回显 / 拒绝灰显「已拒绝回答」——摘要态同口径） */}
       {showAskBody ? (
         <div className="space-y-2.5 border-t border-[var(--border)] px-3.5 py-2.5">
           <div>

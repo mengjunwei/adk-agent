@@ -21,7 +21,7 @@ describe('MessageBubble 空气泡守卫', () => {
   });
 });
 
-describe('MessageBubble 思考旁注双形态（cortex 语义）', () => {
+describe('MessageBubble 思考旁注双形态', () => {
   it('纯思考流式期：独立轻量旁注行（正在思考渐变 + 默认收起），无气泡壳', () => {
     const { container } = render(
       <MessageBubble item={msg({ thinking: '推理中文本', streaming: true })} />,
@@ -97,7 +97,7 @@ describe('MessageBubble 用户气泡附件区', () => {
   });
 });
 
-// ---- 子代理通知行：左侧状态卡（对齐 cortex ChildAgentCard） ----
+// ---- 子代理通知行：左侧状态卡 ----
 
 const NOTICE_COMPLETED =
   '[sub-agent agent-market (01a250e0-0e98-772e-9beb-57de1b16e038) completed · run 8150e2e0-b938-444f-98d8-d2ae82472ada]\n报告全文第一行\nreport: ok';

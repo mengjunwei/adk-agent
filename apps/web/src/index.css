@@ -1541,7 +1541,7 @@ html[data-theme='light'] .tool-btn.send-btn:disabled {
   color: var(--muted);
 }
 
-/* ════════════ 文件写入 diff 视图（红绿行——对齐 cortex diff-section 逐值） ════════════ */
+/* ════════════ 文件写入 diff 视图（红绿行 + 26px gutter） ════════════ */
 .diff-section {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -1583,7 +1583,7 @@ html[data-theme='light'] .tool-btn.send-btn:disabled {
 .diff-line.meta .diff-gutter { visibility: hidden; }
 .diff-line.ctx { color: var(--text); }
 
-/* ════════════ shell exit 码徽标（对齐 cortex pf-badge fail / exit-quiet） ════════════ */
+/* ════════════ shell exit 码徽标（fail 红徽标 / 成功安静行内码） ════════════ */
 .exit-badge {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1603,7 +1603,7 @@ html[data-theme='light'] .tool-btn.send-btn:disabled {
   white-space: nowrap;
 }
 
-/* ════════════ 截图结果卡（对齐 cortex screenshot-img） ════════════ */
+/* ════════════ 截图结果卡 ════════════ */
 .shot-img {
   max-width: 100%;
   border-radius: var(--radius-sm);

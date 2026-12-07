@@ -1,4 +1,4 @@
-// 子代理通知行识别（对齐 cortex MessageList.vue 的 isInterAgentEnvelope 过滤思想）：
+// 子代理通知行识别（智能体间信封过滤）：
 // notice run 的用户轮把子代理生命周期通知以 user 角色 message 行落库，文本带固定前缀
 // `[sub-agent {name} ({agentId}) {status} · run {runId}]`（真机证据 data/250dc-events.json
 // ordinal 78/87/92/97——queued/started/completed/failed 四态）。该行是模型间通信而非

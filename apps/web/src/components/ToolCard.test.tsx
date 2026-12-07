@@ -281,7 +281,7 @@ describe('ToolCard 输出区（默认收起，点击展开——需求变更）'
     expect(pre!.className).toContain('max-h-[calc(8.5em+24px)]');
     expect(pre!.className).toContain('overflow-auto');
     expect(pre!.className).toContain('tool-code');
-    // 复制钮容器：cortex shell-copy 同位（absolute right/top 8px、z-1）
+    // 复制钮容器：absolute right/top 8px、z-1 同位
     const slot = screen.getByTestId('tool-card-output').querySelector('.absolute');
     expect(slot).not.toBeNull();
     expect(slot!.className).toContain('right-2');

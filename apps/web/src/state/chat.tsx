@@ -901,7 +901,7 @@ export type ChatAction =
   // 空数组归一 undefined 保持无附件项形态与历史一致）
   | { type: 'optimistic_user'; text: string; attachments?: MessageAttachment[] }
   | { type: 'approval_done' }
-  // 交互生命周期卡乐观落定（决定/回答提交时立即回显——cortex 同款"决定落卡面"）：
+  // 交互生命周期卡乐观落定（决定/回答提交时立即回显——"决定落卡面"）：
   // exec 决策点击即落（与原 decided 禁用态 parity）；ask 回答提交成功后落（失败
   // 回退可编辑态重试）。终局 tool_call_finished 随后以真实结果覆写（结果摘要/失败）。
   // origin（恢复链合成卡的持久化证据）：等待表条目无消息流证据时恢复卡是 restored

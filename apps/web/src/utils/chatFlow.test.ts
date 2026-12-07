@@ -77,7 +77,7 @@ describe('deriveRenderItems 分组派生', () => {
     expect(out.every((r) => r.kind === 'single')).toBe(true);
   });
 
-  it('交互生命周期卡不进折叠组（对齐 cortex ask-pill 独立——两侧相邻工具不合并）', () => {
+  it('交互生命周期卡不进折叠组（独立单卡——两侧相邻工具不合并）', () => {
     const items: UiItem[] = [
       tool('t1', 'read_file'),
       {

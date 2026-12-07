@@ -1,4 +1,4 @@
-// 工具卡/折叠组展示语义纯函数（对齐 cortex 参考实现 utils/toolGroup.js、toolTitle.js）：
+// 工具卡/折叠组展示语义纯函数（分桶统计句、语义标题、分组与噪声过滤面）：
 // 分桶统计句、语义标题、活动行判定、失败计数、可分组判定、噪声过滤面。
 // 全部为纯函数——MessageList 分组派生与 ToolCallGroup/ToolCard 渲染共用，vitest 逐函数覆盖。
 
@@ -34,7 +34,7 @@ function argText(args: Record<string, unknown> | null, keys: string[]): string {
   return '';
 }
 
-/** 工具分桶（对齐 cortex classifyTool 的 explore/run/change；对照我方 builtin 清单）。 */
+/** 工具分桶（explore/run/change 三桶；对照 builtin 清单）。 */
 export type ToolBucket = 'explore' | 'run' | 'change' | 'other';
 
 // 我方 builtin 工具清单（crates/builtin-tools 注册名，只读对照勿改 crates）：
@@ -61,7 +61,7 @@ export function classifyTool(tool: string): ToolBucket {
 // 清单（对照 crates/builtin-tools 注册面裁定，不随 MCP 工具扩散）：
 //   env_probe：环境自探（os/arch/cwd/rustc/pid）——模型启动自检，纯内部信号；
 //   get_context_remaining：模型自查剩余 token 预算——用量展示由 UsageBar 承担，
-//     聊天流渲染工具卡对用户零信息量（cortex 对 get_context_remaining 同款裁定）。
+//     聊天流渲染工具卡对用户零信息量（零信息量裁定同样适用于该工具）。
 const NOISE_TOOLS = new Set(['env_probe', 'get_context_remaining']);
 
 /** 是否噪声工具（渲染层直接不渲染该工具卡）。 */
@@ -139,7 +139,7 @@ export function toolTitle(tool: string, args?: string | null): string {
   return t || '工具调用';
 }
 
-/** 运行中动词标签（对齐 cortex runningLabelOf：渐变流动文字承载运行态，无 spinner pill）。 */
+/** 运行中动词标签（渐变流动文字承载运行态，无 spinner pill）。 */
 export function runningLabel(tool: string): string {
   switch (classifyTool(tool)) {
     case 'run':
@@ -156,7 +156,7 @@ export function runningLabel(tool: string): string {
 }
 
 /**
- * 组头语义统计句（对齐 cortex groupStatsText 双形态）：
+ * 组头语义统计句（进行中/完成双形态）：
  *   进行中「查阅 N 项，执行 N 命令，修改 N 文件」；完成「已查阅 / 已执行 / 已修改」。
  * 修改桶按 path 去重；全不可分类回落「N 个工具调用」。
  */
@@ -192,7 +192,7 @@ export function toolStatsText(items: GroupableToolRef[], completed: boolean): st
   return parts.join('，');
 }
 
-/** 组内当前活动项（对齐 cortex activeGroupItem：倒序找最后一个 running 项）。 */
+/** 组内当前活动项（倒序找最后一个 running 项）。 */
 export function activeGroupItem<T extends { status: GroupableToolRef['status'] }>(
   items: T[],
 ): T | null {
@@ -214,7 +214,7 @@ export function allSettled(items: GroupableToolRef[]): boolean {
 }
 
 /**
- * 修改组文件清单（对齐 cortex changeGroupFiles）：整组全是修改类且路径均可知时
+ * 修改组文件清单：整组全是修改类且路径均可知时
  * 返回去重路径数组，否则 null（组头收起态回落统计句）。
  */
 export function changeGroupFiles(items: GroupableToolRef[]): string[] | null {
@@ -311,14 +311,14 @@ export function shellExitCode(response?: unknown): number | null {
   return typeof code === 'number' && Number.isFinite(code) ? code : null;
 }
 
-/** diff 视图行（对齐 cortex diff-line 分类：add/del/hunk/meta/ctx）。 */
+/** diff 视图行（五类分类：add/del/hunk/meta/ctx）。 */
 export interface DiffRow {
   type: 'add' | 'del' | 'hunk' | 'meta' | 'ctx';
   text: string;
 }
 
 /**
- * unified diff 文本 → 红绿行数组（cortex getDiffResult 同源解析：
+ * unified diff 文本 → 红绿行数组（解析规则：
  * `---`/`+++` 头 → meta、`@@` → hunk、`+` → add、`-` → del、其余 → ctx）。
  * 非 unified diff 形态（无 +/- 行）返回 null。
  */
@@ -344,7 +344,7 @@ export function parseUnifiedDiff(text: string): DiffRow[] | null {
 
 /**
  * 文件写入类 diff 视图派生：response.diff（unified diff——后端 write_file/
- * edit_file 响应原生字段，cortex getDiffResult 同源）优先；无 response（流式期
+ * edit_file 响应原生字段）优先；无 response（流式期
  * 截断 summary 不可解析）回落 args 构造——edit_file old→del/new→add、
  * write_file content→全 add（新文件无 before 的全量形态）。均无返回 null。
  */
@@ -374,7 +374,7 @@ export function diffRowsOf(response: unknown, args?: string | null): DiffRow[] |
 
 /**
  * screenshot 截图 data URL 派生（response {mimeType, base64}——screen.rs 原生
- * 响应；cortex getScreenshotImageUrl 的 data: 分支同构）。缺任一键返回 null。
+ * 响应的 data: URL 形态）。缺任一键返回 null。
  */
 export function screenshotImageOf(response?: unknown): string | null {
   const o = parseToolArgs(response);

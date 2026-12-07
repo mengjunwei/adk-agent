@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 
 /**
- * 思考旁注流式形态（对齐 cortex ThinkingCard）：一行"正在思考"渐变流动文字 +
+ * 思考旁注流式形态：一行"正在思考"渐变流动文字 +
  * 实时秒数，默认收起、点击展开；刻意低视觉重量（思考是可忽略的旁注，不抢正文）。
  * 仅流式期存活——完成后 thinking 并入 assistant 消息 details（MessageBubble）。
  */

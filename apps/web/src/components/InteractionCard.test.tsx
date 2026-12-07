@@ -1,6 +1,6 @@
 // 交互生命周期卡渲染测试：pending 交互态（ask 结构化表单 / exec 按钮组+记住勾选）、
 // settled 摘要态（ask 双段回显 + 拒绝灰显 / exec 已允许已拒绝 + 结果红显）、held/unknown
-// 中性态、preview 友好化（原 ApprovalCard 契约全保留 + cortex 结构化形态对齐）。
+// 中性态、preview 友好化（原 ApprovalCard 契约全保留 + 结构化表单形态）。
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -113,7 +113,7 @@ describe('InteractionCard pending ask（原 ApprovalCard ask 形态）', () => {
     await userEvent.click(screen.getByRole('button', { name: '提交回答' }));
     // 组装规则（utils/askCard）：仅补充说明 → trim 后文本；opts 未走 declined 方向
     expect(onAnswer).toHaveBeenCalledWith('下午三点', undefined);
-    // 提交点击即锁卡：settled 未落期间表单摘除防重挂（cortex _askLocked 同语义）
+    // 提交点击即锁卡：settled 未落期间表单摘除防重挂双表单
     expect(screen.getByTestId('ask-locked')).toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: '回答输入框' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '提交回答' })).not.toBeInTheDocument();
@@ -141,7 +141,7 @@ beforeAll(() => {
   Element.prototype.scrollIntoView = vi.fn();
 });
 
-describe('InteractionCard pending ask 结构化表单（对齐 cortex ask_user 卡）', () => {
+describe('InteractionCard pending ask 结构化表单', () => {
   // 真机 DB 形态①：questions JSON 串数组（question/header/options[{label,description}]/allow_free_text）
   const structuredArgs =
     '{"questions":"[{\\"question\\": \\"这次调研的重点方向是什么?\\", \\"header\\": \\"调研方向\\", \\"options\\": [{\\"label\\": \\"技术调研\\", \\"description\\": \\"偏底层实现\\"}, {\\"label\\": \\"市场调研\\", \\"description\\": \\"偏用户访谈\\"}], \\"allow_free_text\\": true}]"}';
@@ -162,7 +162,7 @@ describe('InteractionCard pending ask 结构化表单（对齐 cortex ask_user �
     expect(screen.getByRole('radio', { name: /市场调研/ })).toBeInTheDocument();
   });
 
-  it('radio name 按 callId 区分（防跨卡互斥——cortex 按 question_id 同语义）', () => {
+  it('radio name 按 callId 区分（防跨卡互斥——同一次提问内单选互斥）', () => {
     const { unmount } = render(
       <InteractionCard item={structuredCard} onAnswer={vi.fn()} />,
     );
@@ -255,7 +255,7 @@ describe('InteractionCard pending ask 结构化表单（对齐 cortex ask_user �
     ).toBe('');
   });
 
-  it('提交点击即锁卡（表单摘除防重挂双表单——cortex _askLocked 同语义）', async () => {
+  it('提交点击即锁卡（表单摘除防重挂双表单）', async () => {
     const onAnswer = vi.fn(() => new Promise<void>(() => undefined));
     render(<InteractionCard item={structuredCard} onAnswer={onAnswer} />);
     await userEvent.click(screen.getByRole('radio', { name: /技术调研/ }));

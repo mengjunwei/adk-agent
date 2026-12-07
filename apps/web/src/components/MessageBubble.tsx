@@ -87,7 +87,7 @@ function MessageCopyButton(props: { text: string }) {
   );
 }
 
-/** 用户气泡附件区（对齐 cortex UserBubble）：图片 120px 缩略图（点击放大），
+/** 用户气泡附件区：图片 120px 缩略图（点击放大），
  * 文档/文件胶囊（图标+文件名+大小）；无预览 url 的图片降级胶囊渲染。 */
 function AttachmentArea(props: { attachments: MessageAttachment[] }) {
   const [zoomed, setZoomed] = useState<MessageAttachment | null>(null);
@@ -127,7 +127,7 @@ export function MessageBubble(props: { item: MessageItem }) {
   const { item } = props;
   // 子代理通知行识别（回放 user 行与实时 SSE user 消息同源收口——本组件是全
   // 部 message 行的唯一渲染路径）：匹配 `[sub-agent ...]` 前缀的生命周期通知
-  // 渲染左侧专用状态卡，绝不进右侧用户气泡（对齐 cortex 的智能体间信封过滤）
+  // 渲染左侧专用状态卡，绝不进右侧用户气泡（智能体间信封过滤）
   if (item.role === 'user') {
     const notice = parseSubagentNotice(item.text);
     if (notice) return <SubagentNoticeCard notice={notice} />;

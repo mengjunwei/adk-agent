@@ -164,7 +164,7 @@ export function MessageList(props: {
   };
 
   // 装载请求期：骨架屏（items 空白是请求中而非空会话）——全宽区渲染（无居中列，
-  // 对齐 cortex 消息区全宽 padding 语言）
+  // 与消息区同套全宽 padding 语言）
   if (props.loading) {
     return (
       <div className="flex-1 overflow-y-auto bg-[var(--bg)] p-5" data-testid="message-list">
@@ -212,7 +212,7 @@ export function MessageList(props: {
       data-testid="message-list"
       onScroll={onScroll}
     >
-      {/* 全宽消息区（对齐 cortex：无居中列，padding 20px 缩进 + 各卡片自身
+      {/* 全宽消息区（无居中列，padding 20px 缩进 + 各卡片自身
           max-width 约束——交互卡/工具卡/助手气泡 88%、用户气泡 75%）；虚拟化行
           width:100% 跟随容器内容区宽，measureElement 尺寸变化自动重测 */}
       <div

@@ -54,7 +54,7 @@ function SectionLabel(props: { text: string }) {
   );
 }
 
-/** 输出块复制钮容器（对齐 cortex shell-copy：absolute right/top 8px、z-index 1）。 */
+/** 输出块复制钮容器（absolute right/top 8px、z-index 1）。 */
 function OutputCopySlot(props: { text: string }) {
   return (
     <div className="absolute right-2 top-2 z-[1]">
@@ -77,11 +77,10 @@ function shownKeysOf(kind: 'shell' | 'file' | 'params'): string[] {
  * 路径，700 字重截断、title 悬浮看全文）+ 右侧状态标记 + chevron；点击主行展开
  * 卡体——shell 命令块（$ 前缀 + 钳制 + 展开全部）、文件路径/内容块、其余工具
  * 参数段、输出块与复制按钮（tool-code 等宽块）。
- * 输出默认收起（需求变更——用户点击卡头才展开查看全文；对齐 cortex
- * shell-output 形态）：收起态由 summary 预览行（3 行钳制 inset 块 + hover 复制
+ * 输出默认收起（需求变更——用户点击卡头才展开查看全文）：收起态由 summary 预览行（3 行钳制 inset 块 + hover 复制
  * 入口）承载输出可达性；展开态输出块 = 等宽 pre 5 行钳制内部滚动（max-height
  * calc(8.5em + 24px)——8.5em=5 行×1.7 行高，+24px 补 tool-code 垂直 padding，
- * border-box 下 max-height 含 padding）+ 右上角复制钮（cortex shell-copy 同位：
+ * border-box 下 max-height 含 padding）+ 右上角复制钮（同位：
  * absolute right/top 8px、hover 显现）。
  * 卡面形态：令牌底色 + 发丝边 + radius 圆角 + 阴影/车削高光；失败/运行中给
  * 3px 状态色左边框（成功不上色——成功静默）。
@@ -101,14 +100,14 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
   const cmd = kind === 'shell' ? shellCommand(item.args) : '';
   const path = kind === 'file' ? filePathOf(item.args) : '';
   // 文件写入类 diff 视图：response.diff（unified diff 原生字段）优先、args 构造兜底
-  // （cortex diffView 同语义——命中时 content 块隐藏，同一写入不显示两遍）
+  // （命中时 content 块隐藏——同一写入不显示两遍）
   const diffRows = kind === 'file' ? diffRowsOf(item.response, item.args) : null;
   const content = kind === 'file' && !diffRows ? fileContentOf(item.args) : '';
   const paramsJson = remainingArgsJson(item.args, shownKeysOf(kind));
-  // shell exit 码（response.exitCode——cortex pf-badge/exit-quiet 数据同源；
+  // shell exit 码（response.exitCode 原生字段；
   // 流式期无 response 缺席，回放路径恒可得）
   const exitCode = kind === 'shell' ? shellExitCode(item.response) : null;
-  // screenshot 截图（response {mimeType, base64} → data URL——cortex ApiImage 分支同构）
+  // screenshot 截图（response {mimeType, base64} → data URL）
   const shotUrl = screenshotImageOf(item.response);
   // 输出块：summary=tool_call_finished 结果文本（两条数据面，均截断——前端有多少
   // 显示多少）：流式=后端 translate.rs summarize（响应 JSON 序列化前 200 字符）；
@@ -159,7 +158,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
           )}
         </span>
         {!inGroup && item.status === 'ok' && exitCode !== null ? (
-          // shell 成功：安静行内 exit 码（cortex exit-quiet——codex ✓ 风格不做药丸）
+          // shell 成功：安静行内 exit 码（✓ 风格不做药丸）
           <span className="exit-quiet ml-auto shrink-0">✓ exit {exitCode}</span>
         ) : null}
         {!inGroup && item.status === 'ok' && exitCode === null ? (
@@ -171,7 +170,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
           </span>
         ) : null}
         {!inGroup && item.status === 'failed' && exitCode !== null ? (
-          // shell 失败：exit 码红徽标（cortex pf-badge fail——exit N 语义强于笼统「失败」）
+          // shell 失败：exit 码红徽标（exit N 语义强于笼统「失败」）
           <span className="exit-badge exit fail ml-auto shrink-0">exit {exitCode}</span>
         ) : null}
         {!inGroup && item.status === 'failed' && exitCode === null ? (
@@ -238,7 +237,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
               <CopyButton text={path} />
             </div>
           ) : null}
-          {/* 文件写入 diff 视图（对齐 cortex diff-section：红绿行 + 26px gutter 着色，
+          {/* 文件写入 diff 视图（红绿行 + 26px gutter 着色，
               320px 钳制内滚动；response.diff unified 解析 / args 构造兜底） */}
           {diffRows ? (
             <div className="diff-section" data-testid="tool-card-diff">
@@ -272,7 +271,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
               </div>
             </div>
           ) : null}
-          {/* 输出块（对齐 cortex shell-output-wrap 形态，默认展开——用户裁定）：
+          {/* 输出块（默认展开——用户裁定）：
               等宽 pre 5 行钳制内部滚动（max-h calc(8.5em+24px) 覆盖 tool-code 的
               border/radius），复制钮 absolute 右上（shell-copy 同位 8px/z-1） */}
           {output ? (
@@ -287,7 +286,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
         </div>
       ) : null}
       {/* 截图结果卡（screenshot 工具 response {mimeType, base64} → data URL 常显——
-          cortex screenshot-img 同构：结果即图片，折叠无意义，不进展开体） */}
+          结果即图片，折叠无意义，不进展开体） */}
       {shotUrl ? (
         <div className="mx-3.5 mb-2" data-testid="tool-card-shot">
           <img src={shotUrl} alt="截图" className="shot-img" />
@@ -306,7 +305,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
       ) : null}
       {/* 真实输出预览（ok/unknown 中性 inset 底——收起态即可见，直击"展开后空卡"痛点；
           展开态隐藏防与卡体「输出」段同文两显；failed 走上方红块）+ hover 复制入口
-          （收起态输出可达性——对齐 cortex 结果区 label 行复制钮）；unknown 且无输出
+          （收起态输出可达性——结果区 label 行同位复制钮）；unknown 且无输出
           才「未记录」 */}
       {!open && item.status !== 'failed' && item.summary ? (
         <div

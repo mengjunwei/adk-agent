@@ -1,5 +1,5 @@
-// ask_user 提问卡结构化解析纯函数（对齐 cortex utils/askUserCard.js 的解析与
-// 提交组装面，供 InteractionCard ask 模式渲染 + vitest 逐函数覆盖）。
+// ask_user 提问卡结构化解析纯函数（解析与提交组装面，
+// 供 InteractionCard ask 模式渲染 + vitest 逐函数覆盖）。
 //
 // 工具 args 实测两种形态（真机 DB 实证，勿混淆）：
 // 1. `{"questions": "<JSON 字符串化的数组>"}`——数组元素含 question/header/
@@ -44,8 +44,8 @@ function askQuestionOf(raw: unknown): AskQuestion | null {
   if (!o) return null;
   const question = str(o['question']);
   if (!question) return null;
-  // 选项：{label,description} 与纯字符串双形态归一（cortex 运行态 options 是
-  // string[]，真机 DB 形态是 [{label,description}]——解析层统一为对象数组）
+  // 选项：{label,description} 与纯字符串双形态归一（运行态 options 有
+  // string[] 简形态，真机 DB 形态是 [{label,description}]——解析层统一为对象数组）
   const rawOptions = Array.isArray(o['options']) ? o['options'] : [];
   const options: AskOption[] = [];
   for (const opt of rawOptions) {
@@ -109,7 +109,7 @@ export function composeAskAnswer(selected: AskOption | null, note: string): stri
   return null;
 }
 
-/** 提交就绪判定（选了选项或写了补充说明即可提交；两者皆空禁用——对齐 cortex）。 */
+/** 提交就绪判定（选了选项或写了补充说明即可提交；两者皆空禁用）。 */
 export function askSubmitReady(selected: AskOption | null, note: string): boolean {
   return selected !== null || (note ?? '').trim() !== '';
 }
