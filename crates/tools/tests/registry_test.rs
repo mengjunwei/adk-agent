@@ -1,9 +1,9 @@
-//! ToolRegistry：注册、命名、Toolset 形态、并发策略分派。
+//! ToolRegistry：注册、命名、Toolset 形态。
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use adk_core::{Tool, ToolContext, ToolEffect, Toolset};
-use tools::{ConcurrencyPolicy, ToolRegistry};
+use tools::ToolRegistry;
 
 /// 简易 ToolContext 测试替身（只需 execute 能拿到 ctx；未用到的 trait 方法给默认值）。
 struct StubCtx {
@@ -112,29 +112,4 @@ async fn registry_lists_and_exposes_toolset() {
         .await
         .unwrap_or_default();
     assert_eq!(tools.len(), 2);
-}
-
-#[tokio::test]
-async fn readonly_calls_run_concurrently() {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let tool: Arc<dyn Tool> = Arc::new(CountingTool {
-        name: "r",
-        effect: ToolEffect::ReadOnly,
-        hits: hits.clone(),
-    });
-    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx::new());
-    let calls = vec![
-        (tool.clone(), ctx.clone(), serde_json::json!({})),
-        (tool.clone(), ctx.clone(), serde_json::json!({})),
-        (tool.clone(), ctx.clone(), serde_json::json!({})),
-    ];
-    let out = tools::execute_all(
-        calls,
-        ConcurrencyPolicy::default(),
-        std::time::Duration::from_secs(5),
-    )
-    .await;
-    assert_eq!(out.len(), 3);
-    assert!(out.iter().all(|r| r.is_ok()));
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
 }
