@@ -1,12 +1,15 @@
 import { useState } from 'react';
+import { extractAskQuestion } from '@/utils/replayRows';
 
 /** ask_user 待审批项的 tool 名判定键（与 builtin-tools ask_user 工具名同源——SSE
  * approval_requested.tool 与等待表 tool 字段均携带该名）。 */
 export const ASK_USER_TOOL = 'ask_user';
 
 /** preview 友好化（流程测试用户反馈：原始 JSON 串直显 `{"question":""}` 不可读）。
- * 契约：preview 是工具入参的 JSON 串（桥登记面）——按已知键提取语义行；解析失败
- * 原样透传（plain text 契约兼容）；未知对象键格式化缩进（多行可读）。 */
+ * 契约：preview 是工具入参的 JSON 串（桥登记面）——按已知键提取语义行；ask_user
+ * 走双键提取（`{"questions": "[{question:...}]"}` JSON 串数组取首项 / `{"question":""}`
+ * 直挂——真机 01a24dcf 行 13/19 两形态并存）；解析失败原样透传（plain text 契约
+ * 兼容）；未知对象键格式化缩进（多行可读）。 */
 export function formatPreview(tool: string, preview: string): string {
   let parsed: unknown;
   try {
@@ -17,10 +20,8 @@ export function formatPreview(tool: string, preview: string): string {
   if (!parsed || typeof parsed !== 'object') return String(parsed);
   const o = parsed as Record<string, unknown>;
   if (tool === ASK_USER_TOOL) {
-    const q = o['question'];
-    return typeof q === 'string' && q.trim()
-      ? q
-      : '（模型未附带问题文本——可直接输入你的指示）';
+    const q = extractAskQuestion(o);
+    return q || '（模型未附带问题文本——可直接输入你的指示）';
   }
   if (typeof o['command'] === 'string') return `命令：${o['command']}`;
   if (typeof o['path'] === 'string') return `路径：${o['path']}`;

@@ -126,6 +126,23 @@ describe('preview 友好化（流程测试用户反馈：原始 JSON 直显不�
     );
     expect(screen.getByText(/模型未附带问题文本/)).toBeInTheDocument();
   });
+  it('ask 卡 questions JSON 串数组形态取首项 question（真机 01a24dcf 行 13 形态）', () => {
+    render(
+      <ApprovalCard
+        approval={{
+          runId: 'r-1',
+          callId: 'c',
+          tool: 'ask_user',
+          preview:
+            '{"questions":"[{\\"question\\": \\"这次调研的重点方向是什么?\\", \\"header\\": \\"调研方向\\"}]"}',
+        }}
+        busy={false}
+        onDecision={vi.fn()}
+        onAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('这次调研的重点方向是什么?')).toBeInTheDocument();
+  });
   it('shell 卡命令提取展示（命令：前缀）', () => {
     render(
       <ApprovalCard

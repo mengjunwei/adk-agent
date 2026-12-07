@@ -689,6 +689,235 @@ describe('replayToItems', () => {
     if (e1?.kind === 'run_error') expect(e1.envelope.message).toBe('上游服务超时');
     if (e2?.kind === 'run_error') expect(e2.envelope.message).toBe('未知错误');
   });
+
+  // ── 真机证据回放语义（会话 01a24dcf 行号对照，data/target-summary.txt）──
+
+  it('codec 叙述行与紧随 message 行去重（真机行 3/4、10/11 同文本）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 3n,
+        kind: 'tool_call',
+        role: 2,
+        text: '我先快速看一下工作区里有没有相关背景资料，再确定调研方向。',
+        meta: { actions: {}, parts: [{ name: 'glob_files', args: { pattern: '**/*' }, id: 'c1' }] },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 4n,
+        kind: 'message',
+        role: 2,
+        text: '我先快速看一下工作区里有没有相关背景资料，再确定调研方向。',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    // 叙述去重后：一条 assistant 气泡（message 行）+ 一张 glob_files 工具卡
+    expect(items).toHaveLength(2);
+    if (items[0]?.kind === 'message') expect(items[0].text).toContain('我先快速看一下');
+    if (items[1]?.kind === 'tool') expect(items[1].tool).toBe('glob_files');
+  });
+
+  it('codec 叙述无紧随重复时独立成气泡（不丢内容）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 3n,
+        kind: 'tool_call',
+        role: 2,
+        text: '独立叙述文本',
+        meta: { actions: {}, parts: [{ name: 'shell', args: { command: 'ls' } }] },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(2);
+    if (items[0]?.kind === 'message') expect(items[0].text).toBe('独立叙述文本');
+  });
+
+  it('真实输出提取：业务 result response 格式化为 summary（{"matches":[]} 可见）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 6n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'glob_files',
+        meta: { callId: 'call_e79', args: { pattern: '**/*' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 9n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'glob_files',
+        meta: { callId: 'call_e79', isError: false, response: { matches: [] } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    if (items[0]?.kind === 'tool') {
+      expect(items[0].status).toBe('ok');
+      // 真实输出可见（JSON pretty）——不再恒空
+      expect(items[0].summary).toContain('matches');
+    }
+  });
+
+  it('双形态 result 行去重：codec 回填后同 callId 业务 result 不再落第二张卡', () => {
+    // 真机行 8（codec tool_result，parts.functionResponse）与行 9（业务行同 callId）并存
+    const codecResultMeta = {
+      timestamp: '2026-01-01T00:00:01Z',
+      invocation_id: 'inv-1',
+      branch: '',
+      author: 'root',
+      actions: {},
+      parts: [{ functionResponse: { name: 'glob_files', response: { matches: [] } }, id: 'call_e79' }],
+      usage: null,
+      finish_reason: null,
+      partial: false,
+      turn_complete: true,
+      llm_request: null,
+      long_running_tool_ids: [],
+      provider_metadata: {},
+    };
+    const events: EventDto[] = [
+      {
+        ordinal: 6n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'glob_files',
+        meta: { callId: 'call_e79', args: { pattern: '**/*' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 8n,
+        kind: 'tool_result',
+        role: 2,
+        text: '',
+        meta: codecResultMeta,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        ordinal: 9n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'glob_files',
+        meta: { callId: 'call_e79', isError: false, response: { matches: [] } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+    ];
+    const items = replayToItems(events);
+    // call 卡 1 张（回填一次），业务 result 重复行被 settledCalls 去重
+    expect(items).toHaveLength(1);
+    if (items[0]?.kind === 'tool') expect(items[0].status).toBe('ok');
+  });
+
+  it('占位句历史行过滤：message / approval_requested 的 "Tool confirmation required" 行跳过', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 17n,
+        kind: 'approval_requested',
+        role: 2,
+        text: "Tool confirmation required for 'ask_user'. Provide approve/deny.",
+        meta: { actions: { tool_confirmation: {} } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 18n,
+        kind: 'message',
+        role: 2,
+        text: "Tool confirmation required for 'ask_user'. Provide approve/deny.",
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        // 业务审批行（role4）保留
+        ordinal: 19n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'ask_user',
+        meta: { args: { question: '' }, functionCallId: 'call_1255' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:02Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.kind).toBe('approval_replay');
+  });
+
+  it('空 user 行过滤（resume 落库空行——真机 ordinal 30）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 30n,
+        kind: 'message',
+        role: 1,
+        text: '',
+        meta: { actions: {} },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 31n,
+        kind: 'message',
+        role: 1,
+        text: '正常用户输入',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    if (items[0]?.kind === 'message') expect(items[0].text).toBe('正常用户输入');
+  });
+
+  it('审批回放 preview 双键提取：questions JSON 串数组取首项 question', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 13n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'ask_user',
+        meta: {
+          functionCallId: 'call_1255',
+          args: {
+            questions:
+              '[{"question": "这次调研的重点方向是什么?", "header": "调研方向", "options": []}]',
+          },
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    if (items[0]?.kind === 'approval_replay') {
+      expect(items[0].preview).toBe('这次调研的重点方向是什么?');
+    }
+  });
 });
 
 describe('chatReducer 装载终态（骨架屏面）', () => {

@@ -10,14 +10,16 @@
 // 真机截图"unknown 工具卡泛滥 / 思考文本装进工具卡"即 codec 行被按业务行口径
 // 解读所致——本模块按形态分流，前端兜底（只读对照 crates，禁改 crates/**）。
 
-/** codec RowMeta 形态识别：meta 为对象且带数组型 parts 键（业务行 meta 无 parts）。 */
+/**
+ * codec RowMeta 形态识别（真机证据口径）：meta 为对象且带 actions 对象键
+ * （session-store RowMeta 恒有 actions；业务行 meta 窄对象无该键）。
+ * 证据会话 01a24dcf：codec 行（role2，meta.actions 存在）与业务行（role4 或
+ * meta 无 actions）并存——分流渲染的判定锚。
+ */
 export function isCodecRowMeta(meta: unknown): boolean {
-  return (
-    typeof meta === 'object' &&
-    meta !== null &&
-    !Array.isArray(meta) &&
-    Array.isArray((meta as Record<string, unknown>)['parts'])
-  );
+  if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) return false;
+  const actions = (meta as Record<string, unknown>)['actions'];
+  return typeof actions === 'object' && actions !== null;
 }
 
 function asObject(v: unknown): Record<string, unknown> | null {
@@ -157,34 +159,54 @@ export function deriveToolLabel(tool: string, argsText?: string): string {
 }
 
 /**
- * 工具结果摘要派生（回放 summary 不再恒空）：
- * 失败（response 带 error 键或显式 isError）→ error 文本截断（无文本给 JSON 摘要）；
- * 成功 → 空串（卡片标题已承载语义，成功静默）。
+ * 工具结果摘要派生（回放 summary 不再恒空——真机证据口径）：
+ * response 带 error 键 → error 文本截断；对象 → JSON pretty 截断（真实输出可见）；
+ * 标量 → String 截断；无内容 → 空串（unknown 卡回落「结果未记录」）。
+ * 红显判定由展示侧按 item.status 承担（failed 红、其余中性）。
  */
-export function deriveResultSummary(
-  response: unknown,
-  isError: boolean,
-): string {
-  if (!isError) return '';
+export function deriveResultSummary(response: unknown): string {
   const o = asObject(response);
-  const err = o?.['error'];
-  if (typeof err === 'string' && err.trim()) return truncateMid(err.trim(), 120);
-  if (err !== undefined && err !== null && err !== false) {
-    try {
-      return truncateMid(JSON.stringify(err), 120);
-    } catch {
-      /* fallthrough */
-    }
-  }
   if (o) {
+    const err = o['error'];
+    if (typeof err === 'string' && err.trim()) return truncateMid(err.trim(), 160);
     try {
-      return truncateMid(JSON.stringify(o), 120);
+      const pretty = JSON.stringify(o, null, 2);
+      return pretty ? truncateMid(pretty, 300) : '';
     } catch {
-      /* fallthrough */
+      return '';
     }
   }
-  if (typeof response === 'string' && response.trim()) return truncateMid(response.trim(), 120);
-  return '工具执行失败';
+  if (response === null || response === undefined) return '';
+  if (typeof response === 'string') return truncateMid(response, 160);
+  if (typeof response === 'number' || typeof response === 'boolean') return String(response);
+  return '';
+}
+
+/** ask_user 入参问题文本提取（真机双键形态兼容）：
+ * `{"questions": "[{\"question\": ...}]"}`（JSON 串数组——取首项 question）与
+ * `{"question": ""}`（直挂字符串，可能空串）。无有效问题文本返回空串。 */
+export function extractAskQuestion(args: Record<string, unknown> | null): string {
+  if (!args) return '';
+  const direct = args['question'];
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const raw = args['questions'];
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const first = asObject(parsed[0]);
+      const q = first ? first['question'] : null;
+      if (typeof q === 'string' && q.trim()) return q.trim();
+    }
+  } catch {
+    /* 非法 JSON 串——回落空串 */
+  }
+  return '';
+}
+
+/** 历史占位句判定（后端抑制只管新增，回放兼容存量行）：审批占位正文开头标记。 */
+export function isPlaceholderConfirmation(text: string | null): boolean {
+  return (text ?? '').startsWith('Tool confirmation required');
 }
 
 /** isError 判定（对齐 translate.rs：response 带 error 键视为失败，codec 行无 isError 字段）。 */

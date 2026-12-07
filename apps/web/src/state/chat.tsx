@@ -15,8 +15,10 @@ import {
   codecThinkingOf,
   deriveResultSummary,
   deriveToolLabel,
+  extractAskQuestion,
   isCodecRowMeta,
   isErrorResponse,
+  isPlaceholderConfirmation,
   modelSwitchOf,
 } from '@/utils/replayRows';
 
@@ -327,17 +329,38 @@ function clipText(s: string, max: number): string {
  *
  * 配对与终态：tool_call 先以 unknown 占位，tool_result 按 callId 回填 ok/failed
  * （回放禁止出现 running spinner——孤儿 call（outcome_unknown/异常中断）落定
- * unknown 中性终态）；无配对 call 的 result 直接落终态项。
- * 其余：thinking 并入下一条 assistant（无宿主则丢弃）；compacted/model_switched
- * 渲染分隔条；approval_requested 渲染已结算静态行；run_started/finished/
- * interrupted/usage/checkpoint/steer/artifact 不渲染（状态条/附件链接承担）。
+ * unknown 中性终态）；无配对 call 的 result 直接落终态项；同 callId 已结算的
+ * 重复 result（双形态行并存 / resume 重放）跳过不落卡。
+ * 历史行过滤：占位句（"Tool confirmation required ..."）与空 user 行（resume
+ * 落库空行）跳过。
+ * 其余：thinking 并入下一条 assistant（无宿主则丢弃）；codec tool_call 行伴随
+ * 叙述与紧随 message 行同文本去重（真机 01a24dcf 行 3/4、10/11）；compacted/
+ * model_switched 渲染分隔条；approval_requested 业务行渲染已结算静态行；
+ * run_started/finished/interrupted/usage/checkpoint/steer/artifact 不渲染。
  */
 export function replayToItems(events: EventDto[]): UiItem[] {
   const items: UiItem[] = [];
-  // callId → items 下标（result 回填寻址；回填后即删，同 id 二次 result 落新项）
+  // callId → items 下标（result 回填寻址）
   const callIndex = new Map<string, number>();
+  // 已结算 callId（双形态去重：同一次调用的 codec result 行 + 业务 result 行并存
+  // ——先到者回填，后到者跳过；resume 重放的同 callId result 行同口径）
+  const settledCalls = new Set<string>();
   // codec THINKING 行挂起正文（并入下一条 assistant 消息）
   let pendingThinking = '';
+  // codec tool_call 行挂起叙述（text=模型伴随正文——与紧随 message 行同文本去重：
+  // 相同则丢叙述保留 message 行，不同/无紧随则叙述独立成气泡。真机 01a24dcf 行 3/4、10/11）
+  let pendingNarration = '';
+
+  const flushNarration = () => {
+    if (!pendingNarration) return;
+    items.push({
+      kind: 'message',
+      id: `n-${items.length}`,
+      role: 'assistant',
+      text: pendingNarration,
+    });
+    pendingNarration = '';
+  };
 
   const pushToolCall = (callId: string, rawName: string, argsText: string) => {
     callIndex.set(callId, items.length);
@@ -359,7 +382,10 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     isError: boolean,
     summary: string,
   ) => {
+    // 双形态/result 重放去重：同 callId 已结算直接跳过（不产生第二张卡）
+    if (settledCalls.has(callId)) return;
     const idx = callIndex.get(callId);
+    settledCalls.add(callId);
     if (idx !== undefined) {
       callIndex.delete(callId);
       const it = items[idx];
@@ -391,8 +417,12 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     switch (ev.kind) {
       case 'message': {
         if (ev.role === 1) {
-          // user 气泡前的挂起 thinking 无宿主（thinking 恒属于其后 assistant）——丢弃
+          // 空 user 行过滤（resume 落库的空行——真机 ordinal 30）：不渲染不冲刷挂起面
+          if (!(ev.text ?? '').trim()) break;
+          // user 气泡前的挂起 thinking 无宿主（thinking 恒属于其后 assistant）——丢弃；
+          // 挂起叙述（codec 行伴随正文）在 user 行前仍 flush 渲染（防丢内容）
           pendingThinking = '';
+          flushNarration();
           items.push({
             kind: 'message',
             id: `o-${ev.ordinal}`,
@@ -401,6 +431,17 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           });
         } else if (ev.role === 2) {
           const text = ev.text ?? '';
+          // 占位句历史行过滤（"Tool confirmation required for ..."——后端抑制只管新增）
+          if (isPlaceholderConfirmation(text)) break;
+          // codec 行叙述去重：紧随 message 行同文本 → 丢叙述保留 message 行；
+          // 不同文本 → 叙述先行（flush）再渲染 message 行
+          if (pendingNarration) {
+            if (pendingNarration === text) {
+              pendingNarration = '';
+            } else {
+              flushNarration();
+            }
+          }
           if (!text && !pendingThinking) break; // 空气泡守卫：text/thinking 全空不渲染
           items.push({
             kind: 'message',
@@ -415,22 +456,16 @@ export function replayToItems(events: EventDto[]): UiItem[] {
       }
       case 'tool_call': {
         if (businessCallIdOf(meta) !== null) {
-          // 业务行：text=工具名，meta {callId, args}
+          // 业务行（role4，meta {callId, args}）：text=工具名——挂起叙述先 flush
+          flushNarration();
           const m = (meta ?? {}) as Record<string, unknown>;
           const argsText = argsToText(m['args']);
           pushToolCall(businessCallIdOf(meta)!, ev.text ?? '', argsText);
         } else if (isCodecRowMeta(meta)) {
-          // codec 行：text=模型伴随正文（先转 assistant 气泡防丢内容），
-          // 每个 FunctionCall part 一张工具卡
-          const body = ev.text ?? '';
-          if (body.trim()) {
-            items.push({
-              kind: 'message',
-              id: `o-${ev.ordinal}`,
-              role: 'assistant',
-              text: body,
-            });
-          }
+          // codec 行（role2，meta.actions 存在）：text=模型伴随正文挂起（与紧随
+          // message 行去重），每个 FunctionCall part 一张工具卡
+          if (pendingNarration) flushNarration();
+          pendingNarration = (ev.text ?? '').trim();
           for (const call of codecCallsOf(meta)) {
             pushToolCall(call.callId, call.name, call.argsText);
           }
@@ -447,17 +482,17 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             ev.text ?? '',
             argsText,
             isError,
-            deriveResultSummary(m['response'], isError),
+            deriveResultSummary(m['response']),
           );
         } else if (isCodecRowMeta(meta)) {
+          // codec tool_result 行（role2，text 空）：不渲染叙述/卡，parts 仅用于配对回填
           for (const res of codecResultsOf(meta)) {
-            const isError = isErrorResponse(res.response);
             applyResult(
               res.callId,
               res.name,
               '',
-              isError,
-              deriveResultSummary(res.response, isError),
+              isErrorResponse(res.response),
+              deriveResultSummary(res.response),
             );
           }
         }
@@ -470,9 +505,11 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         break;
       }
       case 'compacted':
+        flushNarration();
         items.push({ kind: 'divider', id: `o-${ev.ordinal}`, variant: 'compacted' });
         break;
       case 'model_switched': {
+        flushNarration();
         const sw = modelSwitchOf(meta, ev.text);
         items.push({
           kind: 'divider',
@@ -483,9 +520,19 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         break;
       }
       case 'approval_requested': {
-        // 已结算审批行：tool=text 列；preview 从 meta.args 派生（落库无 preview 字段）
+        // 占位句过滤（codec role2 行 "Tool confirmation required for ..."——真机
+        // 行 17/26；后端抑制只管新增，回放兼容存量）；业务行（role4，meta 无 actions）
+        // 才是已结算审批行。ask 入参双键提取问题文本（questions JSON 串数组取首项
+        // / question 直挂——真机行 13/19 两形态并存）。
         const m = (meta ?? {}) as Record<string, unknown>;
-        const preview = argsToText(m['args']) || ev.text || '';
+        if (isPlaceholderConfirmation(ev.text) || isCodecRowMeta(meta)) break;
+        flushNarration();
+        const argsObj =
+          m['args'] && typeof m['args'] === 'object' && !Array.isArray(m['args'])
+            ? (m['args'] as Record<string, unknown>)
+            : null;
+        const question = extractAskQuestion(argsObj);
+        const preview = question || argsToText(m['args']) || ev.text || '';
         items.push({
           kind: 'approval_replay',
           id: `o-${ev.ordinal}`,
@@ -496,6 +543,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
       }
       case 'run_error':
         // 落库形态（translate.rs row_lifecycle）：meta 仅 {runId}，真实错误 message 在 text 列
+        flushNarration();
         items.push({
           kind: 'run_error',
           id: `o-${ev.ordinal}`,
@@ -514,6 +562,8 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         break;
     }
   }
+  // 收尾：未消费的 codec 挂起叙述独立成气泡（无紧随 message 行场景防丢内容）
+  flushNarration();
   return items;
 }
 
