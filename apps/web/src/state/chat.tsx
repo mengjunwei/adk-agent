@@ -171,9 +171,18 @@ function nextId(prefix: string): string {
 export const RUN_HELD_REASON = '等待审批确认';
 
 function endStreaming(items: UiItem[]): UiItem[] {
-  return items.map((it) =>
-    it.kind === 'message' && it.streaming ? { ...it, streaming: false } : it,
-  );
+  return items.map((it) => {
+    if (it.kind === 'message' && it.streaming) {
+      return { ...it, streaming: false };
+    }
+    // 停靠/中断落定（真机"同时转圈"根因）：run 收尾时 in-flight 工具卡不得保持
+    // running 渐变（与审批条/思考旁注并存呈假活动）——落 held 中性态；恢复轮
+    // RESUME HELD CALLS 重派时经 tool_call_started 按 callId upsert 重激活
+    if (it.kind === 'tool' && it.status === 'running') {
+      return { ...it, status: 'held' as const };
+    }
+    return it;
+  });
 }
 
 export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
@@ -214,6 +223,18 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       return { ...state, items };
     }
     case 'tool_call_started': {
+      // 按 callId upsert：恢复轮 RESUME HELD CALLS 重派挂起调用时，先落定的
+      // held/unknown 卡重激活回 running（否则重派产生重复卡/死卡）
+      const idx = state.items.findIndex(
+        (it): it is Extract<UiItem, { kind: 'tool' }> =>
+          it.kind === 'tool' && it.callId === event.callId,
+      );
+      const target = idx !== -1 ? state.items[idx] : undefined;
+      if (target !== undefined && target.kind === 'tool') {
+        const items = state.items.slice();
+        items[idx] = { ...target, status: 'running', summary: '' };
+        return { ...state, items };
+      }
       const items = state.items.concat({
         kind: 'tool',
         id: nextId('t'),
@@ -237,6 +258,9 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       return { ...state, items };
     }
     case 'approval_requested':
+      // 停靠落定（真机"同时转圈"根因）：审批等待期任何 in-flight 工具卡都不是
+      // 运行态——落 held 中性态（恢复轮 RESUME HELD CALLS 重派时经 started
+      // upsert 重激活回 running），与审批条并存不再呈假活动
       return {
         ...state,
         pendingApproval: {
