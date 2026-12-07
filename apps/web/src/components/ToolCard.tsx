@@ -33,7 +33,7 @@ function CopyButton(props: { text: string }) {
   return (
     <button
       type="button"
-      className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] bg-transparent px-2.5 py-px text-[11px] font-medium text-[var(--muted)] transition-all duration-150 hover:border-[var(--accent)] hover:bg-[var(--accent-dim)] hover:text-[var(--accent)]"
+      className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] bg-transparent px-2.5 py-[2px] text-[11px] font-medium text-[var(--muted)] opacity-0 transition-all duration-150 hover:border-[var(--accent)] hover:bg-[var(--accent-dim)] hover:text-[var(--accent)] focus-visible:opacity-100 group-hover/ta:opacity-100"
       data-testid="copy-btn"
       onClick={onCopy}
     >
@@ -89,7 +89,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
 
   return (
     <div
-      className={`my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)] transition-[border-color,box-shadow] duration-200 ${
+      className={`group/ta my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)] transition-[border-color,box-shadow] duration-200 ${
         item.status === 'failed'
           ? 'border-[var(--border)] border-l-[3px] border-l-[var(--error)]'
           : item.status === 'running'

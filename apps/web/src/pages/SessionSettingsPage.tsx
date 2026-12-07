@@ -5,6 +5,8 @@ import type { ModelDto, Page, SessionDto, SessionSettings } from '@/api/types';
 
 const THINKING_LEVELS = ['off', 'low', 'medium', 'high'] as const;
 const APPROVAL_POLICIES = ['always', 'if_needed', 'auto'] as const;
+const THINKING_LABELS: Record<string, string> = { off: '关闭', low: '低', medium: '中', high: '高' };
+const APPROVAL_LABELS: Record<string, string> = { always: '总是确认', if_needed: '按需确认', auto: '自动批准' };
 
 // wire SessionSettings 全字段为 string | null（None=null 回落全局默认）；
 // 会话 settings 字段为 null（从未配置过）时以此空值形态作为编辑底稿。
@@ -29,10 +31,11 @@ export function SessionSettingsPage() {
     void (async () => {
       try {
         const detail = await client.httpFetch<SessionDto>(`/api/sessions/${sessionId}`);
-        const page = await client.httpFetch<Page<ModelDto>>('/api/models');
+        // /api/models 返回裸数组（非 Page 信封）：双形态兼容——数组直取，信封取 items
+        const page = await client.httpFetch<Page<ModelDto> | ModelDto[]>('/api/models');
         if (!alive) return;
         setSettings(detail.settings ?? EMPTY_SETTINGS);
-        setModels(page.items);
+        setModels(Array.isArray(page) ? page : (page.items ?? []));
       } catch {
         if (alive) setError('设置加载失败，请刷新重试');
       }
@@ -54,89 +57,104 @@ export function SessionSettingsPage() {
   };
 
   if (settings === null && error === null)
-    return <div className="p-6 text-sm text-slate-500">加载中…</div>;
+    return <div className="min-h-screen bg-[var(--bg)] px-6 py-5 text-sm text-[var(--muted)]">加载中…</div>;
 
   return (
-    <div className="min-h-screen bg-canvas">
-      <header className="border-b border-slate-200 bg-surface px-4 py-2">
-        <Link to={`/sessions/${sessionId}`} className="text-sm text-brand-700">
-          ← 返回会话
-        </Link>
+    <div className="flex min-h-screen flex-col">
+      {/* 页面顶栏（main-header 语言） */}
+      <header className="main-header">
+        <div className="flex flex-1 items-center gap-2.5">
+          <span className="title-accent" aria-hidden="true" />
+          <h2>会话设置</h2>
+        </div>
+        <div className="header-right">
+          <Link to={`/sessions/${sessionId}`} className="header-link">
+            ← 返回会话
+          </Link>
+        </div>
       </header>
-      <main className="mx-auto max-w-xl space-y-6 p-6">
-        <h1 className="text-lg font-semibold">会话设置</h1>
-        {error ? <p className="text-sm text-red-600">{error}</p> : null}
-        <label className="block text-sm" htmlFor="model">
-          模型
-        </label>
-        <select
-          id="model"
-          aria-label="模型"
-          className="w-full rounded-md border border-slate-300 px-3 py-2"
-          value={settings?.modelId ?? ''}
-          onChange={(e) =>
-            setSettings((s) => ({
-              ...(s ?? EMPTY_SETTINGS),
-              modelId: e.target.value.length > 0 ? e.target.value : null,
-            }))
-          }
-        >
-          <option value="">跟随默认</option>
-          {models.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.displayName}
-            </option>
-          ))}
-        </select>
-        <label className="block text-sm" htmlFor="thinking">
-          思考级别
-        </label>
-        <select
-          id="thinking"
-          aria-label="思考级别"
-          className="w-full rounded-md border border-slate-300 px-3 py-2"
-          value={settings?.thinkingLevel ?? 'off'}
-          onChange={(e) =>
-            setSettings((s) => ({
-              ...(s ?? EMPTY_SETTINGS),
-              thinkingLevel: e.target.value as SessionSettings['thinkingLevel'],
-            }))
-          }
-        >
-          {THINKING_LEVELS.map((lv) => (
-            <option key={lv} value={lv}>
-              {lv}
-            </option>
-          ))}
-        </select>
-        <label className="block text-sm" htmlFor="approval">
-          审批策略
-        </label>
-        <select
-          id="approval"
-          aria-label="审批策略"
-          className="w-full rounded-md border border-slate-300 px-3 py-2"
-          value={settings?.approvalPolicy ?? 'if_needed'}
-          onChange={(e) =>
-            setSettings((s) => ({
-              ...(s ?? EMPTY_SETTINGS),
-              approvalPolicy: e.target.value as SessionSettings['approvalPolicy'],
-            }))
-          }
-        >
-          {APPROVAL_POLICIES.map((p) => (
-            <option key={p} value={p}>
-              {p}
-            </option>
-          ))}
-        </select>
-        <button
-          className="rounded-md bg-brand-500 px-4 py-2 text-white"
-          onClick={() => void save()}
-        >
-          保存设置
-        </button>
-        {saved ? <p className="text-sm text-green-600">已保存</p> : null}
+
+      {/* 内容区：窄栏设置卡 */}
+      <main className="flex-1 px-6 py-5">
+        <div className="mx-auto max-w-xl space-y-5">
+          {error ? (
+            <div className="rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
+              {error}
+            </div>
+          ) : null}
+          <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--card)] p-6 [box-shadow:var(--shadow-sm),var(--edge-hi)]">
+            <label className="field-label" htmlFor="model">
+              模型
+            </label>
+            <select
+              id="model"
+              aria-label="模型"
+              className="form-control"
+              value={settings?.modelId ?? ''}
+              onChange={(e) =>
+                setSettings((s) => ({
+                  ...(s ?? EMPTY_SETTINGS),
+                  modelId: e.target.value.length > 0 ? e.target.value : null,
+                }))
+              }
+            >
+              <option value="">跟随默认</option>
+              {models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.displayName}
+                </option>
+              ))}
+            </select>
+            <label className="field-label mt-4" htmlFor="thinking">
+              思考级别
+            </label>
+            <select
+              id="thinking"
+              aria-label="思考级别"
+              className="form-control"
+              value={settings?.thinkingLevel ?? 'off'}
+              onChange={(e) =>
+                setSettings((s) => ({
+                  ...(s ?? EMPTY_SETTINGS),
+                  thinkingLevel: e.target.value as SessionSettings['thinkingLevel'],
+                }))
+              }
+            >
+              {THINKING_LEVELS.map((lv) => (
+                <option key={lv} value={lv}>
+                  {THINKING_LABELS[lv] ?? lv}
+                </option>
+              ))}
+            </select>
+            <label className="field-label mt-4" htmlFor="approval">
+              审批策略
+            </label>
+            <select
+              id="approval"
+              aria-label="审批策略"
+              className="form-control"
+              value={settings?.approvalPolicy ?? 'if_needed'}
+              onChange={(e) =>
+                setSettings((s) => ({
+                  ...(s ?? EMPTY_SETTINGS),
+                  approvalPolicy: e.target.value as SessionSettings['approvalPolicy'],
+                }))
+              }
+            >
+              {APPROVAL_POLICIES.map((p) => (
+                <option key={p} value={p}>
+                  {APPROVAL_LABELS[p] ?? p}
+                </option>
+              ))}
+            </select>
+            <div className="flex items-center gap-3 pt-5">
+              <button type="button" className="btn-primary" onClick={() => void save()}>
+                保存设置
+              </button>
+              {saved ? <p className="text-sm text-[var(--done)]">已保存</p> : null}
+            </div>
+          </div>
+        </div>
       </main>
     </div>
   );

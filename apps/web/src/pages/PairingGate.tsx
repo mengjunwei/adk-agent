@@ -52,19 +52,42 @@ export function PairingGate(props: { onPaired(): void }) {
   }, [error]);
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-6 bg-canvas">
-      <h1 className="text-lg font-semibold">首次使用配对</h1>
-      {error ? (
-        <p className="text-sm text-red-600">{error}</p>
-      ) : (
-        <>
-          <p className="text-sm text-slate-600">本机配对码（5 分钟内有效）</p>
-          <p className="font-mono text-5xl tracking-[0.4em] tabular-nums">
-            {pairing?.code ?? '······'}
+    <div className="login-page">
+      <div className="bg-layer" aria-hidden="true" />
+      <div className="login-card">
+        {/* 品牌区：四方格母题 + 标题 */}
+        <div className="brand">
+          <div className="logo-icon">
+            <svg width="40" height="40" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+              <rect x="2" y="2" width="10" height="10" rx="2.5" fill="#7dd3fc" />
+              <rect x="16" y="2" width="10" height="10" rx="2.5" fill="#38bdf8" opacity="0.72" />
+              <rect x="2" y="16" width="10" height="10" rx="2.5" fill="#0ea5e9" opacity="0.5" />
+              <rect x="16" y="16" width="10" height="10" rx="2.5" fill="#0ea5e9" opacity="0.28" />
+            </svg>
+          </div>
+          <h1>首次使用配对</h1>
+        </div>
+        {error ? (
+          <p className="form-error mb-3 text-center" role="alert">
+            {error}
           </p>
-          <p className="text-xs text-slate-400">正在自动完成本机绑定…</p>
-        </>
-      )}
+        ) : (
+          <>
+            <p className="mb-4 text-center text-[13px] text-[var(--muted)]">
+              本机配对码（5 分钟内有效）
+            </p>
+            <p className="mb-2 text-center font-mono text-5xl tracking-[0.4em] tabular-nums text-[var(--text-h)]">
+              {pairing?.code ?? '······'}
+            </p>
+            <p className="text-center text-xs text-[var(--muted)]">
+              正在自动完成本机绑定…
+            </p>
+          </>
+        )}
+        <div className="login-footer">
+          <span className="foot-label">设备配对</span>
+        </div>
+      </div>
     </div>
   );
 }

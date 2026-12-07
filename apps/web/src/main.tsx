@@ -8,10 +8,13 @@ import { resolveBaseURL } from '@/api/baseUrl';
 import { ApiClientProvider } from '@/api/context';
 import { CapabilitiesProvider } from '@/capabilities';
 import { setDesktopMode } from '@/env';
+import { initTheme } from '@/theme';
 import { AppRouter } from '@/router';
 import '@/index.css';
 
 setDesktopMode(isTauri());
+// 全局主题早于挂载：SPA 任意直达页（列表/设置/登录）data-theme 即时就位
+initTheme();
 
 // 启动装配：baseURL 运行时发现 → ApiClient → 能力探测 → 路由。
 // unconfigured 时渲染配置引导（远程地址输入），配置后 reload 重试。

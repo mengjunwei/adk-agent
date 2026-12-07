@@ -99,7 +99,8 @@ describe('Composer 附件上传链', () => {
     pickFile('截图.png', 'image/png');
     await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
     const chip = screen.getByTestId('attachment-chips');
-    expect(chip.textContent).toContain('截图.png');
+    // 图片 chip 走 64px 缩略图形态：文件名在 img alt 上，状态注记覆盖 chip 下沿
+    expect(screen.getByAltText('截图.png')).toBeInTheDocument();
     expect(chip.textContent).toContain('上传中');
     // 在途：发送禁用，Enter 不触发
     expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(true);
@@ -156,5 +157,31 @@ describe('Composer 附件上传链', () => {
     renderWithUpload(undefined);
     expect(screen.queryByRole('button', { name: '添加附件' })).not.toBeInTheDocument();
     expect(screen.queryByTestId('attachment-input')).not.toBeInTheDocument();
+  });
+});
+
+// ---- 形态细节（UI 细节对齐批） ----
+
+describe('Composer composer 形态', () => {
+  it('textarea 自动增高：输入后高度被脚本设置（min 40px，封顶内部滚动）', async () => {
+    const onSend = vi.fn();
+    render(<Composer running={false} onSend={onSend} onSteer={vi.fn()} onCancel={vi.fn()} />);
+    const box = screen.getByRole('textbox', { name: '消息输入框' }) as HTMLTextAreaElement;
+    // jsdom 无布局（scrollHeight 恒 0）→ 回落 min 高度 40px；关键断言是
+    // 输入变化触发高度重算（style.height 由 effect 写入，而非依赖 rows 固定值）
+    expect(box.style.minHeight).toBe('');
+    await userEvent.type(box, '多行输入\n第二行');
+    expect(box.style.height).not.toBe('');
+    expect(Number.parseFloat(box.style.height)).toBeGreaterThanOrEqual(40);
+  });
+
+  it('运行中渲染打断（stop-btn）+ 插入指示（pill-btn），空闲渲染发送（send-btn）', () => {
+    const { rerender } = render(
+      <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
+    );
+    expect(screen.getByRole('button', { name: '打断' }).className).toContain('stop-btn');
+    expect(screen.getByRole('button', { name: '插入指示' }).className).toContain('pill-btn');
+    rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.getByRole('button', { name: '发送' }).className).toContain('send-btn');
   });
 });

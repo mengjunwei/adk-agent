@@ -19,15 +19,23 @@ function systemTheme(): Theme {
     : 'light';
 }
 
+function savedTheme(): Theme {
+  const saved = localStorage.getItem(THEME_KEY);
+  return saved === 'dark' || saved === 'light' ? saved : systemTheme();
+}
+
 function applyTheme(t: Theme) {
   document.documentElement.dataset.theme = t;
 }
 
+/** 应用启动时全局应用一次主题（早于任何页面挂载——主题此前只在 ChatPage
+ * 挂载时落到 <html>，SPA 直达列表/设置/登录页时 data-theme 缺失恒浅色）。 */
+export function initTheme(): void {
+  applyTheme(savedTheme());
+}
+
 export function useTheme(): { theme: Theme; toggle: () => void } {
-  const [theme, setTheme] = useState<Theme>(() => {
-    const saved = localStorage.getItem(THEME_KEY);
-    return saved === 'dark' || saved === 'light' ? saved : systemTheme();
-  });
+  const [theme, setTheme] = useState<Theme>(savedTheme);
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);

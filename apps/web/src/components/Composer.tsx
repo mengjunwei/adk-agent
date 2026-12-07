@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { UploadAck } from '@/api/types';
 import type { MessageAttachment } from '@/state/chat';
 import { formatSize } from '@/utils/attachments';
@@ -25,14 +25,32 @@ interface DraftAttachment {
   previewUrl?: string;
 }
 
+/** 自动增高常量（对齐参考实现 autosize minRows 1 / maxRows 8）：
+ * 单行高 ≈ 14px × 1.6 行高 + 上下 padding 12px+6px = 40px；上限 8 行。 */
+const TA_MIN_HEIGHT = 40;
+const TA_MAX_HEIGHT = 8 * 22 + 18; // 8 行 × 行高 22 + 18 padding ≈ 194px
+
 export function Composer(props: ComposerProps) {
   const [text, setText] = useState('');
   const [drafts, setDrafts] = useState<DraftAttachment[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // 草稿键序列（ref 持有——组件重渲染不得重置，防多次选文件的 key 冲突）
   const draftSeqRef = useRef(0);
 
   const uploading = drafts.some((d) => !d.ack && !d.failed);
+
+  // textarea 自动增高：输入时高度自适应内容（min 1 行 / max 8 行封顶内部滚动）。
+  // 高度先清零再量 scrollHeight（换行收缩场景需要）；jsdom 无布局 scrollHeight 恒 0 →
+  // 回落 min 高度，不影响断言。
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const h = Math.min(Math.max(el.scrollHeight, TA_MIN_HEIGHT), TA_MAX_HEIGHT);
+    el.style.height = `${h}px`;
+    el.style.overflowY = el.scrollHeight > TA_MAX_HEIGHT ? 'auto' : 'hidden';
+  }, [text]);
 
   const removeDraft = (key: number) => {
     setDrafts((prev) => {
@@ -87,117 +105,182 @@ export function Composer(props: ComposerProps) {
     }
   };
 
+  const onTextarea = useCallback((el: HTMLTextAreaElement | null) => {
+    textareaRef.current = el;
+  }, []);
+
+  const plusIcon = (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M5 12h14" />
+      <path d="M12 5v14" />
+    </svg>
+  );
+
   return (
-    <form
-      className="flex shrink-0 flex-col gap-2.5 border-t border-[var(--border)] bg-[image:var(--input-area-bg)] px-5 py-3.5"
-      onSubmit={(e) => {
-        e.preventDefault();
-        submit(props.running ? 'steer' : 'send');
-      }}
-    >
-      {drafts.length > 0 ? (
+    <div className="input-area">
+      {/* 待发送图片预览条（64px 方块 + 右上圆形删除钮） */}
+      {drafts.some((d) => d.previewUrl) ? (
         <div className="flex flex-wrap gap-2" data-testid="attachment-chips">
-          {drafts.map((d) => (
-            <span
-              key={d.key}
-              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
-                d.failed
-                  ? 'border-[rgba(248,113,113,0.35)] bg-[rgba(248,113,113,0.08)] text-[var(--error)]'
-                  : 'border-[var(--border)] bg-[var(--card)] text-[var(--text)]'
-              }`}
-            >
-              {d.file.type.toLowerCase().startsWith('image/') ? '🖼' : '📄'} {d.file.name}{' '}
-              {formatSize(d.file.size)}
-              {d.ack !== null ? (
-                <span className="text-[var(--done)]">✓</span>
-              ) : d.failed ? (
-                <span>上传失败</span>
-              ) : (
-                <span className="text-[var(--muted)]">上传中…</span>
-              )}
-              <button
-                type="button"
-                aria-label={`移除附件 ${d.file.name}`}
-                className="cursor-pointer text-[var(--muted)] hover:text-[var(--text)]"
-                onClick={() => removeDraft(d.key)}
-              >
-                ×
-              </button>
-            </span>
-          ))}
+          {drafts
+            .filter((d) => d.previewUrl)
+            .map((d) => (
+              <div key={d.key} className="pending-img-chip">
+                <img src={d.previewUrl} alt={d.file.name} />
+                <button
+                  type="button"
+                  aria-label={`移除附件 ${d.file.name}`}
+                  className="pending-img-remove"
+                  onClick={() => removeDraft(d.key)}
+                >
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
+                    <path d="M18 6 6 18" />
+                    <path d="m6 6 12 12" />
+                  </svg>
+                </button>
+                {d.ack !== null ? (
+                  <span className="pending-chip-note text-[var(--done)]">✓</span>
+                ) : d.failed ? (
+                  <span className="pending-chip-note text-[var(--error)]">上传失败</span>
+                ) : (
+                  <span className="pending-chip-note text-white/85">上传中…</span>
+                )}
+              </div>
+            ))}
         </div>
       ) : null}
-      <div className="flex items-end gap-2">
-        {/* 附件入口：隐藏 file input 多选，📎 触发；steer 通道纯文本故 running 期隐藏 */}
-        {!props.running && props.upload ? (
-          <>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              aria-hidden
-              data-testid="attachment-input"
-              onChange={(e) => pickFiles(e.target.files)}
-            />
-            <button
-              type="button"
-              aria-label="添加附件"
-              title="添加附件"
-              className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-sm text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              📎
-            </button>
-          </>
-        ) : null}
-        <textarea
-          aria-label="消息输入框"
-          className="max-h-40 min-h-[44px] flex-1 resize-y rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-sm text-[var(--text)] outline-none transition-[border-color] focus:border-[var(--accent)]"
-          rows={2}
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            // Enter 发送、Shift+Enter 换行；IME 组合期 Enter 是候选词确认，不触发
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              submit(props.running ? 'steer' : 'send');
+      {/* 待发送文档胶囊条 / 在途与失败的非图片 chip */}
+      {drafts.some((d) => !d.previewUrl) ? (
+        <div className="flex flex-wrap gap-2" data-testid={drafts.some((d) => d.previewUrl) ? undefined : 'attachment-chips'}>
+          {drafts
+            .filter((d) => !d.previewUrl)
+            .map((d) => (
+              <span
+                key={d.key}
+                className={`pending-doc-chip ${d.failed ? 'is-failed' : ''}`}
+              >
+                <svg className="pending-doc-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+                  <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+                </svg>
+                <span className="pending-doc-name" title={d.file.name}>
+                  {d.file.name} {formatSize(d.file.size)}
+                </span>
+                {d.ack !== null ? (
+                  <span className="text-[var(--done)]">✓</span>
+                ) : d.failed ? (
+                  <span className="text-[var(--error)]">上传失败</span>
+                ) : (
+                  <span className="text-[var(--muted)]">上传中…</span>
+                )}
+                <button
+                  type="button"
+                  aria-label={`移除附件 ${d.file.name}`}
+                  className="pending-doc-remove"
+                  onClick={() => removeDraft(d.key)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+        </div>
+      ) : null}
+
+      {/* composer 容器：textarea 上、工具行下（focus-within accent 描边） */}
+      <form
+        className="composer"
+        data-testid="composer"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit(props.running ? 'steer' : 'send');
+        }}
+      >
+        <div className="composer-main">
+          <textarea
+            ref={onTextarea}
+            aria-label="消息输入框"
+            className="composer-textarea"
+            rows={1}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              // Enter 发送、Shift+Enter 换行；IME 组合期 Enter 是候选词确认，不触发
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                submit(props.running ? 'steer' : 'send');
+              }
+            }}
+            placeholder={
+              props.running
+                ? '运行中：可输入指示调整方向，或点击打断'
+                : '输入消息… (Enter 发送，Shift+Enter 换行)'
             }
-          }}
-          placeholder={
-            props.running
-              ? '运行中：可输入指示调整方向，或点击打断'
-              : '输入消息，Enter 发送'
-          }
-        />
-        {props.running ? (
-          <>
-            <button
-              type="button"
-              className="cursor-pointer rounded-[var(--radius-sm)] border border-[rgba(248,113,113,0.35)] bg-[rgba(248,113,113,0.08)] px-4 py-2 text-sm font-medium text-[var(--error)] transition-colors hover:border-[var(--error)] hover:bg-[rgba(248,113,113,0.14)]"
-              onClick={props.onCancel}
-            >
-              打断
-            </button>
-            <button
-              type="submit"
-              disabled={props.disabled || text.trim().length === 0}
-              className="cursor-pointer rounded-[var(--radius-sm)] border border-[rgba(56,189,248,0.35)] bg-[rgba(56,189,248,0.08)] px-4 py-2 text-sm font-medium text-[var(--accent)] transition-colors hover:border-[var(--accent)] hover:bg-[rgba(56,189,248,0.14)] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              插入指示
-            </button>
-          </>
-        ) : (
-          <button
-            type="submit"
-            disabled={props.disabled || text.trim().length === 0 || uploading}
-            title={uploading ? '附件上传中，落定后可发送' : undefined}
-            className="cursor-pointer rounded-[var(--radius-sm)] border border-[rgba(2,99,159,0.8)] [background-image:linear-gradient(180deg,#0a8fd0_0%,#02639f_100%)] px-6 py-2 text-sm font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_3px_rgba(2,6,12,0.5)] transition-all hover:[background-image:linear-gradient(180deg,#12a3e8_0%,#0374bd_100%)] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.26),0_2px_12px_rgba(2,6,12,0.55)] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            发送
-          </button>
-        )}
-      </div>
-    </form>
+          />
+        </div>
+        <div className="composer-tools">
+          <div className="composer-tools-left">
+            {/* 附件入口：隐藏 file input 多选；steer 通道纯文本故 running 期隐藏 */}
+            {!props.running && props.upload ? (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  aria-hidden
+                  data-testid="attachment-input"
+                  onChange={(e) => pickFiles(e.target.files)}
+                />
+                <button
+                  type="button"
+                  aria-label="添加附件"
+                  title="添加附件"
+                  className="tool-btn"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {plusIcon}
+                </button>
+              </>
+            ) : null}
+          </div>
+          <div className="composer-tools-right">
+            {props.running ? (
+              <>
+                {/* 打断：danger 描边钮（stop-btn 语言） */}
+                <button
+                  type="button"
+                  className="tool-btn stop-btn"
+                  onClick={props.onCancel}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="6" width="12" height="12" rx="1.5" />
+                  </svg>
+                  打断
+                </button>
+                {/* steer 发送：描边 pill（pill-btn 语言） */}
+                <button
+                  type="submit"
+                  disabled={props.disabled || text.trim().length === 0}
+                  className="tool-btn pill-btn"
+                >
+                  插入指示
+                </button>
+              </>
+            ) : (
+              <button
+                type="submit"
+                disabled={props.disabled || text.trim().length === 0 || uploading}
+                title={uploading ? '附件上传中，落定后可发送' : '发送 (Enter)'}
+                className="tool-btn send-btn"
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3 11l18-8-8 18-2.5-7.5z" />
+                </svg>
+                发送
+              </button>
+            )}
+          </div>
+        </div>
+      </form>
+    </div>
   );
 }

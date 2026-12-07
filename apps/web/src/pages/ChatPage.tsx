@@ -185,25 +185,28 @@ function ChatInner(props: { sessionId: string }) {
 
   return (
     <div className="flex h-screen flex-col bg-[var(--bg)] text-[var(--text)]">
+      {/* 顶部栏（chat-header 语言：fade-top 渐变底 + 发丝底边，左返回/中标题/右操作） */}
       <header className="flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[linear-gradient(180deg,var(--fade-top-color)_0%,transparent_100%)] px-5 py-2.5">
-        <div className="flex items-center gap-3">
-          <Link to="/" className="text-sm text-[var(--accent)]">
-            ← 返回
+        <div className="flex shrink-0 items-center gap-2">
+          <Link to="/" className="header-link text-xs">
+            ← 返回列表
           </Link>
-          <h1 className="text-sm font-semibold text-[var(--text-h)]">会话 {props.sessionId.slice(0, 8)}</h1>
         </div>
-        <div className="flex items-center gap-4">
+        <div className="min-w-0 flex-1 truncate text-center text-[13px] font-medium text-[var(--text)]">
+          会话 {props.sessionId.slice(0, 8)}
+        </div>
+        <div className="header-right">
           <UsageBar usage={state.usage} />
           <button
             type="button"
             aria-label="切换主题"
             title={theme === 'dark' ? '切换到浅色' : '切换到深色'}
             onClick={toggleTheme}
-            className="text-sm text-[var(--accent)]"
+            className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2 text-xs text-[var(--muted-light)] transition-colors duration-150 hover:bg-[rgba(56,189,248,0.08)] hover:text-[var(--accent)]"
           >
             {theme === 'dark' ? '☀ 浅色' : '☾ 深色'}
           </button>
-          <Link to={`/sessions/${props.sessionId}/settings`} className="text-sm text-[var(--accent)]">
+          <Link to={`/sessions/${props.sessionId}/settings`} className="header-link text-xs">
             会话设置
           </Link>
         </div>

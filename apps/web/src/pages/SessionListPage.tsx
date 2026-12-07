@@ -5,9 +5,31 @@ import type { Page, SessionDto } from '@/api/types';
 
 const PAGE_SIZE = 20;
 
+/** 时间格式（对齐参考实现 fmtTime：YYYY-MM-DD HH:mm，mono 表达） */
 function formatWhen(iso: string): string {
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+  if (Number.isNaN(d.getTime())) return '--';
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 会话空态图标（MessageSquare 线性 SVG，30px stroke 1.5） */
+function MessageSquareIcon() {
+  return (
+    <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}
+
+/** 新建 / 搜索图标（线性 SVG，无新依赖） */
+function PlusIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M5 12h14" />
+      <path d="M12 5v14" />
+    </svg>
+  );
 }
 
 export function SessionListPage() {
@@ -52,48 +74,80 @@ export function SessionListPage() {
   };
 
   return (
-    <div className="min-h-screen bg-canvas">
-      <header className="flex items-center justify-between border-b border-slate-200 bg-surface px-6 py-3">
-        <h1 className="text-lg font-semibold">会话</h1>
-        <Link to="/account" className="text-sm text-brand-700">
-          个人设置
-        </Link>
+    <div className="flex min-h-screen flex-col">
+      {/* 页面顶栏（main-header 语言：方块刻度 + 发丝线 + 玻璃底） */}
+      <header className="main-header">
+        <div className="flex flex-1 items-center gap-2.5">
+          <span className="title-accent" aria-hidden="true" />
+          <h2>会话</h2>
+        </div>
+        <div className="header-right">
+          <Link to="/account" className="header-link">
+            个人设置
+          </Link>
+        </div>
       </header>
-      <main className="mx-auto max-w-3xl p-6">
-        <button
-          className="mb-4 rounded-md bg-brand-500 px-4 py-2 text-white"
-          onClick={() => void createSession()}
-        >
-          新建会话
-        </button>
-        {loadError ? <p className="mb-4 text-sm text-red-600">{loadError}</p> : null}
-        {page && page.items.length === 0 ? (
-          <p className="rounded-lg border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500">
-            还没有会话，点击“新建会话”开始
-          </p>
+
+      {/* 内容区（page-content bare-mode：padding 20px 24px） */}
+      <main className="flex-1 px-6 py-5">
+        {/* 工具栏：左侧标题计数区，右侧主操作（btn-primary-action 位） */}
+        <div className="page-toolbar">
+          <div className="page-toolbar-left">
+            {page ? (
+              <span className="micro-label">
+                会话 · {page.items.length}
+                {page.nextCursor != null ? '+' : ''}
+              </span>
+            ) : null}
+          </div>
+          <div className="page-toolbar-right">
+            <button type="button" className="btn-primary" onClick={() => void createSession()}>
+              <PlusIcon /> 新建会话
+            </button>
+          </div>
+        </div>
+
+        {loadError ? (
+          <div className="mb-3.5 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
+            {loadError}
+          </div>
         ) : null}
-        <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-surface">
-          {(page?.items ?? []).map((s) => (
-            <li key={s.id}>
-              <Link
-                to={`/sessions/${s.id}`}
-                className="flex items-center justify-between px-4 py-3 hover:bg-brand-50"
-              >
-                <span className="truncate">{s.title.length > 0 ? s.title : '未命名会话'}</span>
-                <time className="ml-4 shrink-0 text-xs text-slate-500">
+
+        {/* 列表容器（data-list-wrapper 语言：card 底 + 发丝边 + 车削阴影） */}
+        {page && page.items.length === 0 ? (
+          <div className="data-list-wrapper">
+            <div className="app-empty">
+              <div className="app-empty-icon">
+                <MessageSquareIcon />
+              </div>
+              <div className="app-empty-title">暂无会话</div>
+              <div className="app-empty-hint">点击「新建会话」开始对话</div>
+            </div>
+          </div>
+        ) : (
+          <div className="data-list-wrapper">
+            {(page?.items ?? []).map((s) => (
+              <Link key={s.id} to={`/sessions/${s.id}`} className="list-row">
+                <span className="cell-title">{s.title.length > 0 ? s.title : '未命名会话'}</span>
+                <time className="cell-muted" dateTime={s.lastActiveAt}>
                   {formatWhen(s.lastActiveAt)}
                 </time>
               </Link>
-            </li>
-          ))}
-        </ul>
+            ))}
+          </div>
+        )}
+
+        {/* 加载更多（游标分页：还有下一页时展示，朴素钮居中） */}
         {page?.nextCursor != null ? (
-          <button
-            className="mt-4 w-full rounded-md border border-slate-300 py-2 text-sm"
-            onClick={() => setCursor(page.nextCursor ?? '')}
-          >
-            下一页
-          </button>
+          <div className="mt-3.5 flex justify-center">
+            <button
+              type="button"
+              className="btn-plain"
+              onClick={() => setCursor(page.nextCursor ?? '')}
+            >
+              加载更多
+            </button>
+          </div>
         ) : null}
       </main>
     </div>

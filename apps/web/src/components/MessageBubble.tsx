@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Streamdown } from 'streamdown';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
@@ -54,6 +54,35 @@ function AttachmentLightbox(props: { att: MessageAttachment; onClose(): void }) 
   );
 }
 
+/** 消息复制按钮（hover/键盘聚焦才显现——copy-btn 语言：低调文本钮 + accent 淡底 hover）。
+ * navigator.clipboard 不可用时静默失败（按钮文案短暂变化由「已复制」反馈承担）。 */
+function MessageCopyButton(props: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const onCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(props.text);
+      setCopied(true);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setCopied(false), 1000);
+    } catch {
+      /* 剪贴板权限不可用：静默（按钮文案不变） */
+    }
+  };
+  return (
+    <button
+      type="button"
+      aria-label="复制消息"
+      className="absolute -top-2 right-2 z-10 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-2 py-px text-[11px] font-medium text-[var(--muted)] opacity-0 shadow-[var(--shadow-sm)] transition-all duration-150 group-hover:opacity-100 hover:!border-[var(--accent)] hover:!bg-[var(--accent-dim)] hover:!text-[var(--accent)] focus-visible:opacity-100"
+      data-testid="message-copy-btn"
+      onClick={onCopy}
+    >
+      {copied ? '已复制' : '复制'}
+    </button>
+  );
+}
+
 /** 用户气泡附件区（对齐 cortex UserBubble）：图片 120px 缩略图（点击放大），
  * 文档/文件胶囊（图标+文件名+大小）；无预览 url 的图片降级胶囊渲染。 */
 function AttachmentArea(props: { attachments: MessageAttachment[] }) {
@@ -94,7 +123,8 @@ export function MessageBubble(props: { item: MessageItem }) {
   const { item } = props;
   if (item.role === 'user') {
     return (
-      <div className="flex justify-end py-2">
+      <div className="group relative flex justify-end py-2">
+        <MessageCopyButton text={item.text} />
         <div className="w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
           {item.attachments?.length ? <AttachmentArea attachments={item.attachments} /> : null}
           <div className="md-content md-user whitespace-pre-wrap">
@@ -115,7 +145,8 @@ export function MessageBubble(props: { item: MessageItem }) {
   // 空气泡守卫：非流式且无正文（有 thinking 走下方 details 卡，全空不渲染）
   if (!item.streaming && !item.text && !item.thinking) return null;
   return (
-    <div className="flex justify-start py-2">
+    <div className="group relative flex justify-start py-2">
+      <MessageCopyButton text={item.text} />
       <div className="w-fit max-w-[88%] rounded-[var(--radius)] border border-[var(--assistant-border)] bg-[var(--assistant-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--text)] [border-bottom-left-radius:4px] [box-shadow:var(--shadow-sm),var(--edge-hi)] [word-break:break-word]">
         {item.streaming && item.thinking ? (
           <div className="mb-2">

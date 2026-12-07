@@ -53,18 +53,42 @@ function Row(props: { item: UiItem; hiddenApprovalCallIds?: ReadonlySet<string> 
   );
 }
 
-/** 回放装载骨架屏：4 行脉冲占位。 */
+/** 回放装载骨架屏（对齐 SessionSkeleton：顶部流光进度条 + 气泡占位条 +
+ * 扫光 + 底部三点提示，错落延迟淡入上浮）。 */
 function ListSkeleton() {
+  const rows: { side: 'user' | 'assistant'; width: string; tail: string; delay: number }[] = [
+    { side: 'user', width: '46%', tail: '60%', delay: 0 },
+    { side: 'assistant', width: '72%', tail: '78%', delay: 120 },
+    { side: 'user', width: '38%', tail: '55%', delay: 240 },
+    { side: 'assistant', width: '66%', tail: '70%', delay: 360 },
+    { side: 'assistant', width: '52%', tail: '48%', delay: 480 },
+  ];
   return (
-    <div className="space-y-4 px-4 py-6" data-testid="message-list-skeleton" aria-hidden>
-      {[64, 96, 72, 88].map((h, i) => (
-        <div key={i} className={`flex ${i % 2 === 0 ? 'justify-start' : 'justify-end'}`}>
+    <div className="session-skeleton" data-testid="message-list-skeleton" aria-hidden>
+      {/* 顶部细进度条：霓虹流光 */}
+      <div className="sk-progress">
+        <span className="sk-progress-bar" />
+      </div>
+      <div className="sk-body">
+        {rows.map((row) => (
           <div
-            className="animate-pulse rounded-[var(--radius)] bg-[var(--tool-inset-bg)]"
-            style={{ height: `${h}px`, width: `${Math.min(h * 4, 420)}px` }}
-          />
-        </div>
-      ))}
+            key={`${row.side}-${row.width}`}
+            className={`sk-row ${row.side}`}
+            style={{ animationDelay: `${row.delay}ms` }}
+          >
+            <div className="sk-bubble" style={{ width: row.width }}>
+              <span className="sk-line" style={{ width: '100%' }} />
+              <span className="sk-line" style={{ width: row.tail }} />
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="sk-hint">
+        <span className="sk-dot" />
+        <span className="sk-dot" />
+        <span className="sk-dot" />
+        正在恢复会话记录…
+      </div>
     </div>
   );
 }
@@ -137,7 +161,7 @@ export function MessageList(props: {
   // 装载请求期：骨架屏（items 空白是请求中而非空会话）
   if (props.loading) {
     return (
-      <div className="flex-1 overflow-y-auto bg-[var(--bg)] px-5" data-testid="message-list">
+      <div className="flex-1 overflow-y-auto bg-[var(--bg)] p-5" data-testid="message-list">
         <ListSkeleton />
       </div>
     );
@@ -145,23 +169,31 @@ export function MessageList(props: {
   // 装载失败且无可渲染内容：错误横幅（对齐 run_error 横幅样式）
   if (props.loadFailed && itemsEmpty) {
     return (
-      <div className="flex-1 overflow-y-auto bg-[var(--bg)] px-5" data-testid="message-list">
+      <div className="flex-1 overflow-y-auto bg-[var(--bg)] p-5" data-testid="message-list">
         <div className="my-2 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
           会话历史装载失败，请稍后重试
         </div>
       </div>
     );
   }
-  // 空会话空态：新会话只有裸 composer 太生硬——居中轻提示引导
+  // 空会话空态：品牌时刻——四方格母题置于光晕框中（empty-state 数值同源参考实现）
   if (itemsEmpty) {
     return (
-      <div className="flex-1 overflow-y-auto bg-[var(--bg)] px-5" data-testid="message-list">
+      <div className="flex-1 overflow-y-auto bg-[var(--bg)] p-5" data-testid="message-list">
         <div
-          className="flex h-full flex-col items-center justify-center gap-2 text-center"
+          className="flex h-full flex-col items-center justify-center gap-3.5 text-center"
           data-testid="message-list-empty"
         >
-          <div className="text-sm text-[var(--muted)]">发送第一条消息开始对话</div>
-          <div className="text-xs text-[var(--muted)] opacity-70">支持工具调用、审批确认与历史回放</div>
+          <div className="empty-ornament" aria-hidden="true">
+            <svg width="44" height="44" viewBox="0 0 28 28" fill="none">
+              <rect x="2" y="2" width="10" height="10" rx="2.5" fill="#7dd3fc" />
+              <rect x="16" y="2" width="10" height="10" rx="2.5" fill="#38bdf8" opacity="0.72" />
+              <rect x="2" y="16" width="10" height="10" rx="2.5" fill="#0ea5e9" opacity="0.5" />
+              <rect x="16" y="16" width="10" height="10" rx="2.5" fill="#0ea5e9" opacity="0.28" />
+            </svg>
+          </div>
+          <div className="empty-title">开始对话</div>
+          <div className="empty-desc">发送第一条消息开始交流</div>
         </div>
       </div>
     );
@@ -170,7 +202,7 @@ export function MessageList(props: {
   return (
     <div
       ref={parentRef}
-      className="flex-1 overflow-y-auto bg-[var(--bg)] px-5"
+      className="flex-1 overflow-y-auto bg-[var(--bg)] p-5"
       data-testid="message-list"
       onScroll={onScroll}
     >

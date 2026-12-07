@@ -24,6 +24,20 @@ describe('ApprovalCard', () => {
     expect(onDecision).toHaveBeenCalledWith(false, false);
     expect(screen.getByRole('button', { name: '允许执行' })).toBeDisabled();
   });
+  it('决策后进入已处理态反馈文案，按钮组挂 apv-btn 状态类（deny/allow）', async () => {
+    const onDecision = vi.fn();
+    render(<ApprovalCard approval={approval} busy={false} onDecision={onDecision} />);
+    expect(screen.getByRole('button', { name: '拒绝' }).className).toContain('apv-btn deny');
+    expect(screen.getByRole('button', { name: '允许执行' }).className).toContain('apv-btn allow');
+    await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
+    expect(screen.getByText('已允许，等待执行继续…')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '拒绝' })).toBeDisabled();
+  });
+  it('busy 期双按钮置灰（提交中防重复提交）', () => {
+    render(<ApprovalCard approval={approval} busy onDecision={vi.fn()} />);
+    expect(screen.getByRole('button', { name: '拒绝' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '允许执行' })).toBeDisabled();
+  });
   it('"记住该规则"默认不勾；勾选后允许回调 remember=true', async () => {
     const onDecision = vi.fn();
     render(<ApprovalCard approval={approval} busy={false} onDecision={onDecision} />);

@@ -147,7 +147,7 @@ describe('MessageList 骨架屏与空态', () => {
 
   it('空会话渲染空态引导（非骨架非横幅）', () => {
     render(<MessageList items={[]} />);
-    expect(screen.getByText('发送第一条消息开始对话')).toBeInTheDocument();
+    expect(screen.getByText('开始对话')).toBeInTheDocument();
     expect(screen.queryByTestId('message-list-skeleton')).not.toBeInTheDocument();
   });
 });

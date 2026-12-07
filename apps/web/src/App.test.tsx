@@ -15,6 +15,6 @@ describe('App 路由骨架', () => {
         </MemoryRouter>
       </ApiClientProvider>,
     );
-    expect(screen.getByText('登录 adk-agent')).toBeInTheDocument();
+    expect(screen.getByText('adk-agent')).toBeInTheDocument();
   });
 });

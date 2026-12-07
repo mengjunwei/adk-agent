@@ -44,14 +44,18 @@ describe('SessionListPage', () => {
     await waitFor(() => expect(screen.getByText('重构认证模块')).toBeInTheDocument());
     expect(screen.getByText('写部署文档')).toBeInTheDocument();
     expect(fetchImpl).toHaveBeenCalledWith('/api/sessions?before=&limit=20', expect.anything());
+    // 列表行形态：cell-title/cell-muted 排版 + hover 淡蓝底（list-row 语言）
+    const row = screen.getByText('重构认证模块').closest('a');
+    expect(row?.className).toContain('list-row');
+    expect(row?.querySelector('.cell-muted')).not.toBeNull();
   });
 
   it('空列表显示引导文案', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(pageOf([], null));
     renderList(fetchImpl);
-    await waitFor(() =>
-      expect(screen.getByText('还没有会话，点击“新建会话”开始')).toBeInTheDocument(),
-    );
+    await waitFor(() => expect(screen.getByText('暂无会话')).toBeInTheDocument());
+    // 引导副文案指向新建入口
+    expect(screen.getByText('点击「新建会话」开始对话')).toBeInTheDocument();
   });
 
   it('新建会话 POST 后跳转聊天页', async () => {
@@ -91,7 +95,7 @@ describe('SessionListPage', () => {
       );
     renderList(fetchImpl);
     await waitFor(() => expect(screen.getByText('第一页')).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '下一页' }));
+    await userEvent.click(screen.getByRole('button', { name: '加载更多' }));
     await waitFor(() => expect(screen.getByText('第二页')).toBeInTheDocument());
     expect(fetchImpl).toHaveBeenLastCalledWith(
       '/api/sessions?before=1&limit=20',
