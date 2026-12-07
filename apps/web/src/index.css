@@ -1540,3 +1540,72 @@ html[data-theme='light'] .tool-btn.send-btn:disabled {
   font-size: 14px;
   color: var(--muted);
 }
+
+/* ════════════ 文件写入 diff 视图（红绿行——对齐 cortex diff-section 逐值） ════════════ */
+.diff-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  overflow-y: auto;
+  max-height: 320px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.diff-line {
+  display: flex;
+  align-items: baseline;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.diff-gutter {
+  flex: 0 0 26px;
+  text-align: center;
+  color: var(--muted);
+  user-select: none;
+  background: rgba(128, 128, 128, 0.06);
+}
+.diff-text { flex: 1; padding-right: 8px; }
+.diff-line.add { background: rgba(46, 160, 67, 0.13); }
+.diff-line.add .diff-gutter { color: #3fb950; }
+.diff-line.del { background: rgba(248, 81, 73, 0.13); }
+.diff-line.del .diff-gutter { color: #f85149; }
+.diff-line.hunk {
+  color: #7aa2f7;
+  background: rgba(122, 162, 247, 0.08);
+  padding: 1px 8px 1px 0;
+}
+.diff-line.hunk .diff-gutter { visibility: hidden; }
+.diff-line.meta {
+  color: var(--muted);
+  padding: 1px 8px 1px 0;
+}
+.diff-line.meta .diff-gutter { visibility: hidden; }
+.diff-line.ctx { color: var(--text); }
+
+/* ════════════ shell exit 码徽标（对齐 cortex pf-badge fail / exit-quiet） ════════════ */
+.exit-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 10px;
+  border-radius: 10px;
+}
+.exit-badge.fail {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--error);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+}
+.exit-quiet {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--done);
+  white-space: nowrap;
+}
+
+/* ════════════ 截图结果卡（对齐 cortex screenshot-img） ════════════ */
+.shot-img {
+  max-width: 100%;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+}

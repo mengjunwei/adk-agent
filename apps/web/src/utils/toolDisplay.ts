@@ -2,8 +2,10 @@
 // 分桶统计句、语义标题、活动行判定、失败计数、可分组判定、噪声过滤面。
 // 全部为纯函数——MessageList 分组派生与 ToolCallGroup/ToolCard 渲染共用，vitest 逐函数覆盖。
 
-/** 解析工具参数（JSON 字符串或已是对象）为对象；解析失败/非对象返回 null。 */
-export function parseToolArgs(args?: string | object | null): Record<string, unknown> | null {
+/** 解析工具参数（JSON 字符串或已是对象）为对象；解析失败/非对象返回 null。
+ * 收 unknown：response 结构化派生（shellExitCode/diffRowsOf/screenshotImageOf）
+ * 的入参是 meta.response 原值 unknown。 */
+export function parseToolArgs(args?: unknown): Record<string, unknown> | null {
   if (args === null || args === undefined || args === '') return null;
   let v: unknown = args;
   if (typeof v === 'string') {
@@ -74,6 +76,7 @@ export interface GroupableToolRef {
   status: 'running' | 'ok' | 'failed' | 'unknown' | 'held';
   args?: string;
   summary?: string;
+  response?: unknown;
 }
 
 /**
@@ -97,6 +100,7 @@ export interface UiToolLike {
   status: GroupableToolRef['status'];
   args?: string;
   summary?: string;
+  response?: unknown;
 }
 
 /**
@@ -294,4 +298,90 @@ export function remainingArgsJson(
 export function needsCommandClamp(cmd: string): boolean {
   if (!cmd) return false;
   return cmd.split('\n').length > 2 || cmd.length > 160;
+}
+
+// ── 响应结构化派生（response 数据面：回放 meta.response 原值，键名对照
+//    crates/builtin-tools 只读口径：shell={stdout,stderr,exitCode,timedOut}；
+//    write_file={diff,bytes}；edit_file={diff}；screenshot={mimeType,width,height,base64}）──
+
+/** shell 退出码派生（response.exitCode number；非 shell/缺失返回 null）。 */
+export function shellExitCode(response?: unknown): number | null {
+  const o = parseToolArgs(response);
+  const code = o?.['exitCode'];
+  return typeof code === 'number' && Number.isFinite(code) ? code : null;
+}
+
+/** diff 视图行（对齐 cortex diff-line 分类：add/del/hunk/meta/ctx）。 */
+export interface DiffRow {
+  type: 'add' | 'del' | 'hunk' | 'meta' | 'ctx';
+  text: string;
+}
+
+/**
+ * unified diff 文本 → 红绿行数组（cortex getDiffResult 同源解析：
+ * `---`/`+++` 头 → meta、`@@` → hunk、`+` → add、`-` → del、其余 → ctx）。
+ * 非 unified diff 形态（无 +/- 行）返回 null。
+ */
+export function parseUnifiedDiff(text: string): DiffRow[] | null {
+  if (!text.trim()) return null;
+  const rows: DiffRow[] = [];
+  for (const line of text.split('\n')) {
+    if (line.startsWith('--- ') || line.startsWith('+++ ')) {
+      rows.push({ type: 'meta', text: line });
+    } else if (line.startsWith('@@')) {
+      rows.push({ type: 'hunk', text: line });
+    } else if (line.startsWith('+')) {
+      rows.push({ type: 'add', text: line.slice(1) });
+    } else if (line.startsWith('-')) {
+      rows.push({ type: 'del', text: line.slice(1) });
+    } else {
+      rows.push({ type: 'ctx', text: line.replace(/^ /, '') });
+    }
+  }
+  const hasChange = rows.some((r) => r.type === 'add' || r.type === 'del');
+  return hasChange ? rows : null;
+}
+
+/**
+ * 文件写入类 diff 视图派生：response.diff（unified diff——后端 write_file/
+ * edit_file 响应原生字段，cortex getDiffResult 同源）优先；无 response（流式期
+ * 截断 summary 不可解析）回落 args 构造——edit_file old→del/new→add、
+ * write_file content→全 add（新文件无 before 的全量形态）。均无返回 null。
+ */
+export function diffRowsOf(response: unknown, args?: string | null): DiffRow[] | null {
+  const o = parseToolArgs(response);
+  const diffText = o?.['diff'];
+  if (typeof diffText === 'string' && diffText.trim()) {
+    const rows = parseUnifiedDiff(diffText);
+    if (rows) return rows;
+  }
+  const a = parseToolArgs(args);
+  if (!a) return null;
+  const old = a['old'];
+  const neu = a['new'];
+  if (typeof old === 'string' && typeof neu === 'string' && (old || neu)) {
+    return [
+      ...old.split('\n').map((s) => ({ type: 'del' as const, text: s })),
+      ...neu.split('\n').map((s) => ({ type: 'add' as const, text: s })),
+    ];
+  }
+  const content = a['content'];
+  if (typeof content === 'string' && content) {
+    return content.split('\n').map((s) => ({ type: 'add' as const, text: s }));
+  }
+  return null;
+}
+
+/**
+ * screenshot 截图 data URL 派生（response {mimeType, base64}——screen.rs 原生
+ * 响应；cortex getScreenshotImageUrl 的 data: 分支同构）。缺任一键返回 null。
+ */
+export function screenshotImageOf(response?: unknown): string | null {
+  const o = parseToolArgs(response);
+  const b64 = o?.['base64'];
+  const mime = o?.['mimeType'];
+  if (typeof b64 === 'string' && b64.length > 100 && typeof mime === 'string' && mime.startsWith('image/')) {
+    return `data:${mime};base64,${b64}`;
+  }
+  return null;
 }

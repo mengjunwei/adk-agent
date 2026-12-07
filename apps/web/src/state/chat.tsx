@@ -77,6 +77,10 @@ export interface ToolCallItem {
   // 工具参数 JSON 文本（回放填充；SSE started 无参数不填）——卡片据此派生
   // 语义标题（shell 命令 / 文件路径）
   args?: string;
+  // 工具响应对象（回放填充——meta.response 原值；SSE tool_call_finished 只带
+  // 200 字符截断 summary 不填）：卡片据此派生 shell exit 码徽标、write/edit_file
+  // unified diff 视图、screenshot base64 图片（结构化能力面的唯一数据源）
+  response?: unknown;
 }
 
 /** 分隔条项（compacted / model_switched——回放补全，流式 compacted 同形态）。 */
@@ -685,6 +689,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           tool: it.tool === 'unknown' && rawName ? deriveToolLabel(rawName, argsText) : it.tool,
           status,
           summary,
+          response,
         };
         return;
       }
@@ -698,6 +703,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
       status,
       summary,
       args: argsText || undefined,
+      response,
     });
   };
 

@@ -133,7 +133,7 @@ describe('ToolCard 可展开卡体', () => {
     // 反馈 1s 后自动恢复「复制」由 setTimeout 承担（时间推进恢复行为不另测）
   });
 
-  it('write_file：展开体含路径行与内容块；edit_file 的 old/new 进参数段', async () => {
+  it('write_file：展开体含路径行与红绿 diff 视图（content 全 add）；edit_file old/new 进 diff', async () => {
     const user = userEvent.setup();
     const { rerender } = render(
       <ToolCard
@@ -145,10 +145,12 @@ describe('ToolCard 可展开卡体', () => {
     );
     await user.click(screen.getByTestId('tool-card-head'));
     expect(screen.getByTestId('tool-card-path')).toHaveTextContent('a/b.txt');
-    expect(screen.getByTestId('tool-card-content')).toHaveTextContent('hello');
+    // diff 视图承载写入正文（content 块隐藏——同一写入不显示两遍）
+    const diffEl = screen.getByTestId('tool-card-diff');
+    expect(diffEl.querySelectorAll('.diff-line.add').length).toBe(2);
+    expect(screen.queryByTestId('tool-card-content')).not.toBeInTheDocument();
     expect(screen.queryByTestId('tool-card-params')).not.toBeInTheDocument();
-    // rerender 到 edit_file（展开态保持，单实例无双卡）：无 content 键 → 内容块消失；
-    // old/new 不属专段键 → 落「参数」段
+    // rerender 到 edit_file（展开态保持，单实例无双卡）：old/new 构造 del/add diff
     rerender(
       <ToolCard
         item={item({
@@ -159,9 +161,8 @@ describe('ToolCard 可展开卡体', () => {
     );
     expect(screen.getByTestId('tool-card-path')).toHaveTextContent('a.rs');
     expect(screen.queryByTestId('tool-card-content')).not.toBeInTheDocument();
-    const params = screen.getByTestId('tool-card-params');
-    expect(params).toHaveTextContent('"old": "foo"');
-    expect(params).toHaveTextContent('"new": "bar"');
+    expect(screen.getByTestId('tool-card-diff')).toHaveTextContent('foo');
+    expect(screen.getByTestId('tool-card-diff')).toHaveTextContent('bar');
   });
 
   it('其余工具（grep_files）：参数段 JSON 格式化展示 pattern', async () => {
@@ -195,7 +196,7 @@ describe('ToolCard 可展开卡体', () => {
     expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
   });
 
-  it('inGroup（组内子卡）：隐藏状态标记与工具图标，展开体保留', async () => {
+  it('inGroup（组内子卡）：隐藏状态标记与工具图标，点击展开体保留', async () => {
     const user = userEvent.setup();
     render(
       <ToolCard
@@ -205,8 +206,193 @@ describe('ToolCard 可展开卡体', () => {
     );
     expect(screen.queryByText('✓')).not.toBeInTheDocument();
     expect(screen.queryByTestId('tool-icon')).not.toBeInTheDocument();
+    // 输出默认收起（需求变更）：收起态 summary 预览行可达
+    expect(screen.getByText('ok-out')).toBeInTheDocument();
     await user.click(screen.getByTestId('tool-card-head'));
     expect(screen.getByTestId('tool-card-cmd')).toBeInTheDocument();
     expect(screen.getByTestId('tool-card-output')).toHaveTextContent('ok-out');
+  });
+});
+
+describe('ToolCard 输出区（默认收起，点击展开——需求变更）', () => {
+  it('finished 卡挂载即带 summary：默认收起（卡头点击展开输出块）', async () => {
+    const user = userEvent.setup();
+    render(<ToolCard item={item({ args: '{"command":"ls -la"}', summary: 'total 0' })} />);
+    // 默认收起：无卡体；收起态由 summary 预览行承载摘要
+    expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
+    expect(screen.getByText('total 0')).toBeInTheDocument();
+    // 点击卡头展开：输出块全文可见（预览行隐藏——防同文两显）
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.getByTestId('tool-card-output')).toHaveTextContent('total 0');
+    expect(screen.getAllByText('total 0').length).toBe(1);
+  });
+
+  it('流式 running→finished：summary 到达保持收起（预览行承接），点击才展开全文', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ToolCard item={item({ args: '{"command":"cargo build"}', status: 'running', summary: '' })} />,
+    );
+    expect(screen.queryByTestId('tool-card-output')).not.toBeInTheDocument();
+    // finished：summary 到达仍收起（需求变更——不自动展开），预览行承接摘要
+    rerender(
+      <ToolCard item={item({ args: '{"command":"cargo build"}', summary: '编译完成' })} />,
+    );
+    expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
+    expect(screen.getByText('编译完成')).toBeInTheDocument();
+    // 点击展开看全文
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.getByTestId('tool-card-output')).toHaveTextContent('编译完成');
+  });
+
+  it('failed 卡收起态红块高调 + 复制入口；展开态输出块承载详情（红块隐藏防两显）', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ToolCard item={item({ status: 'failed', summary: '命令返回非零' })} />,
+    );
+    // 收起态：红块显示错误摘要 + 复制钮可达（hover 显现形态恒挂载）
+    expect(screen.getByText('命令返回非零')).toBeInTheDocument();
+    const collapseCopy = screen.getAllByTestId('copy-btn').length;
+    expect(collapseCopy).toBeGreaterThanOrEqual(1);
+    // 展开态：输出块承载错误详情，红块隐藏（同文两显防护）
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.getByTestId('tool-card-output')).toHaveTextContent('命令返回非零');
+    expect(screen.getAllByText('命令返回非零').length).toBe(1);
+    // 再收起：红块高调回归
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
+    rerender(<ToolCard item={item({ status: 'failed', summary: '命令返回非零' })} />);
+    expect(screen.getAllByText('命令返回非零').length).toBe(1);
+  });
+
+  it('收起态预览行复制入口：点击写入剪贴板并反馈「已复制」', async () => {
+    const user = userEvent.setup({ writeToClipboard: true });
+    render(<ToolCard item={item({ summary: 'shell 输出文本' })} />);
+    expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
+    await user.click(screen.getAllByTestId('copy-btn')[0] as Element);
+    await waitFor(() => expect(screen.getByText('已复制')).toBeInTheDocument());
+  });
+
+  it('输出块形态（展开后）：5 行钳制内部滚动（shell-output 数值），复制钮右上角', async () => {
+    const user = userEvent.setup();
+    render(<ToolCard item={item({ summary: 'line1' })} />);
+    await user.click(screen.getByTestId('tool-card-head'));
+    const pre = screen.getByTestId('tool-card-output').querySelector('pre');
+    expect(pre).not.toBeNull();
+    expect(pre!.className).toContain('max-h-[calc(8.5em+24px)]');
+    expect(pre!.className).toContain('overflow-auto');
+    expect(pre!.className).toContain('tool-code');
+    // 复制钮容器：cortex shell-copy 同位（absolute right/top 8px、z-1）
+    const slot = screen.getByTestId('tool-card-output').querySelector('.absolute');
+    expect(slot).not.toBeNull();
+    expect(slot!.className).toContain('right-2');
+    expect(slot!.className).toContain('top-2');
+    expect(slot!.className).toContain('z-[1]');
+  });
+
+  it('held 等待态不呈输出块（等待回答语义非结果）', () => {
+    render(
+      <ToolCard
+        item={item({ status: 'held', summary: "Tool 'ask_user' is waiting" })}
+      />,
+    );
+    expect(screen.queryByTestId('tool-card-output')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
+  });
+});
+
+describe('ToolCard 响应结构化能力（shell exit 码 / diff 视图 / 截图）', () => {
+  it('shell ok 带 response.exitCode：头部「✓ exit N」安静行内（无退出码回落纯 ✓）', () => {
+    const { rerender } = render(
+      <ToolCard item={item({ response: { stdout: 'ok', stderr: '', exitCode: 0, timedOut: false } })} />,
+    );
+    expect(screen.getByText('✓ exit 0')).toBeInTheDocument();
+    rerender(<ToolCard item={item({})} />);
+    expect(screen.getByText('✓')).toBeInTheDocument();
+    expect(screen.queryByText('✓ exit 0')).not.toBeInTheDocument();
+  });
+
+  it('shell failed 带 exitCode：红徽标「exit N」替代「失败」pill', () => {
+    const first = render(
+      <ToolCard
+        item={{
+          ...item({ status: 'failed', summary: '非零退出' }),
+          response: { stdout: '', stderr: 'boom', exitCode: 101, timedOut: false },
+        }}
+      />,
+    );
+    expect(screen.getByText('exit 101')).toBeInTheDocument();
+    expect(screen.queryByText('失败')).not.toBeInTheDocument();
+    first.unmount();
+    // 无 response（流式期）：回落「失败」pill
+    render(<ToolCard item={item({ status: 'failed', summary: '非零退出' })} />);
+    expect(screen.getByText('失败')).toBeInTheDocument();
+  });
+
+  it('write_file response.diff：展开体红绿 diff 行（add/del gutter 分类）且 content 块隐藏', async () => {
+    const user = userEvent.setup();
+    const diff = '--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n fn main() {\n-    let a = 1;\n+    let a = 2;\n }';
+    render(
+      <ToolCard
+        item={{
+          ...item({
+            tool: 'edit_file',
+            args: JSON.stringify({ path: 'x.rs', old: 'let a = 1;', new: 'let a = 2;' }),
+            summary: '{"diff": "..."}',
+          }),
+          response: { diff },
+        }}
+      />,
+    );
+    await user.click(screen.getByTestId('tool-card-head'));
+    const diffEl = screen.getByTestId('tool-card-diff');
+    expect(diffEl).toBeInTheDocument();
+    expect(diffEl.querySelector('.diff-line.del .diff-text')).toHaveTextContent('let a = 1;');
+    expect(diffEl.querySelector('.diff-line.add .diff-text')).toHaveTextContent('let a = 2;');
+    expect(diffEl.querySelector('.diff-line.hunk')).not.toBeNull();
+    expect(diffEl.querySelector('.diff-line.meta')).not.toBeNull();
+    // diff 命中 → content 块隐藏（同一写入不显示两遍）
+    expect(screen.queryByTestId('tool-card-content')).not.toBeInTheDocument();
+  });
+
+  it('无 response 时 args 构造兜底：edit_file old/new → del/add，write_file content → 全 add', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ToolCard
+        item={item({ tool: 'edit_file', args: JSON.stringify({ path: 'x.rs', old: 'foo', new: 'bar' }) })}
+      />,
+    );
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.getByTestId('tool-card-diff')).toHaveTextContent('foo');
+    expect(screen.getByTestId('tool-card-diff')).toHaveTextContent('bar');
+    rerender(
+      <ToolCard
+        item={item({
+          tool: 'write_file',
+          args: JSON.stringify({ path: 'new.rs', content: 'line1\nline2' }),
+        })}
+      />,
+    );
+    const diffEl = screen.getByTestId('tool-card-diff');
+    expect(diffEl.querySelectorAll('.diff-line.add').length).toBe(2);
+    // args 无 content/old/new（read_file）：无 diff
+    rerender(<ToolCard item={item({ tool: 'read_file', args: '{"path":"a.rs"}' })} />);
+    expect(screen.queryByTestId('tool-card-diff')).not.toBeInTheDocument();
+  });
+
+  it('screenshot response {mimeType, base64}：图片常显（不进展开体）', () => {
+    render(
+      <ToolCard
+        item={{
+          ...item({ tool: 'screenshot' }),
+          response: { mimeType: 'image/png', width: 8, height: 8, base64: 'A'.repeat(200) },
+        }}
+      />,
+    );
+    const shot = screen.getByTestId('tool-card-shot');
+    const img = shot.querySelector('img');
+    expect(img).not.toBeNull();
+    expect(img!.getAttribute('src')).toContain('data:image/png;base64,');
+    // 图片常显：无需展开卡体
+    expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
   });
 });
