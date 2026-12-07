@@ -12,6 +12,7 @@ import {
 import { ChatProvider, useChatState, useChatDispatch } from '@/state/chat';
 import { MessageList } from '@/components/MessageList';
 import { Composer } from '@/components/Composer';
+import { useTheme } from '@/theme';
 import { ApprovalCard } from '@/components/ApprovalCard';
 import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
@@ -48,6 +49,7 @@ export function ChatPage() {
 
 function ChatInner(props: { sessionId: string }) {
   const client = useApi();
+  const { theme, toggle: toggleTheme } = useTheme();
   useSession(client, props.sessionId);
   const state = useChatState();
   const dispatch = useChatDispatch();
@@ -150,6 +152,15 @@ function ChatInner(props: { sessionId: string }) {
         </div>
         <div className="flex items-center gap-4">
           <UsageBar usage={state.usage} />
+          <button
+            type="button"
+            aria-label="切换主题"
+            title={theme === 'dark' ? '切换到浅色' : '切换到深色'}
+            onClick={toggleTheme}
+            className="text-sm text-[var(--accent)]"
+          >
+            {theme === 'dark' ? '☀ 浅色' : '☾ 深色'}
+          </button>
           <Link to={`/sessions/${props.sessionId}/settings`} className="text-sm text-[var(--accent)]">
             会话设置
           </Link>
