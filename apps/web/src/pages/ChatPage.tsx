@@ -240,6 +240,7 @@ function ChatInner(props: { sessionId: string }) {
           回答 / shell 允许拒绝+记住勾选，交互组件与链路全共用） */}
       {activeApproval ? (
         <ApprovalCard
+          key={activeApproval.callId}
           approval={activeApproval}
           busy={approvalBusy}
           onDecision={(allow, remember) => onApprovalDecision(activeApproval, allow, remember)}

@@ -154,6 +154,8 @@ export function usePendingApprovals(
     const runEnd = prev !== null && prev.sessionId === sessionId && !prev.runEnded && runEnded;
     if (!mountOrSwitch && !runEnd) return;
     let alive = true;
+    // StrictMode 双跑修正（评审 I1）：cleanup 回滚基线——首跑结果被 alive 丢弃后
+    // 第二跑以同一基线重放（否则挂载首拉永久丢失，恢复卡 dev 下永不出现）
     void (async () => {
       try {
         const data = await client.httpFetch<{ approvals?: unknown }>(
