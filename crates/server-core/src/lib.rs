@@ -376,7 +376,11 @@ pub(crate) async fn build_domain_services(
     #[cfg(feature = "audit")]
     let adk_audit_trail = adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(
         audit::AdkAuditBridge::new(audit_impl.clone(), default_tenant),
-    ));
+    ))
+    // 旁路语义（评审 I1 收口）：审计写失败只 Warn 不拒已裁决的动作——与注释群
+    // "审计是旁路，不得挡已裁决的放行/拒绝"一致；框架默认 Block 的 fail-closed
+    // 治理语义如需切换另行裁决
+    .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn);
     let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
     let builtin_registry = build_builtin_toolset(
         storage.clone(),
@@ -2650,6 +2654,8 @@ mod tests {
             std::sync::Arc::new(audit::AuditRecorderImpl::new(db.clone())),
             default_tenant,
         )))
+        // 旁路语义（与 attended 接线同款，评审 I1 收口）
+        .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn)
     }
 
     /// 查 audit_logs 全行（测试库单租户小数据量，无过滤直接枚举）。
