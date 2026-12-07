@@ -271,7 +271,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
               </div>
             </div>
           ) : null}
-          {/* 输出块（默认展开——用户裁定）：
+          {/* 输出块（默认收起——用户裁定变更，见上方 open 注释）：
               等宽 pre 5 行钳制内部滚动（max-h calc(8.5em+24px) 覆盖 tool-code 的
               border/radius），复制钮 absolute 右上（shell-copy 同位 8px/z-1） */}
           {output ? (
