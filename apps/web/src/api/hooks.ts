@@ -185,6 +185,10 @@ export function usePendingApprovals(
     })();
     return () => {
       alive = false;
+      // StrictMode 双跑修正（评审 I1，补实现）：回滚基线——首跑结果被 alive 丢弃
+      // 后第二跑以同一基线重放（否则挂载首拉永久丢失，恢复卡 dev 下永不出现；
+      // prod 单跑 cleanup 仅卸载时执行，回滚无副作用）
+      prevRef.current = prev;
     };
   }, [client, sessionId, runEnded]);
   return { pending, remove };

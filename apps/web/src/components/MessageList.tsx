@@ -11,7 +11,7 @@ function Row(props: {
   item: UiItem;
   busy?: boolean;
   onDecision?(allow: boolean, remember: boolean): void;
-  onAnswer?(answer: string): Promise<void>;
+  onAnswer?(answer: string, opts?: { declined?: boolean }): Promise<void>;
 }) {
   const { item } = props;
   if (item.kind === 'message') return <MessageBubble item={item} />;
@@ -113,8 +113,13 @@ export function MessageList(props: {
   interactionBusy?: boolean;
   /** exec 决策回调（callId 寻址 approve 链路由 ChatPage 装配） */
   onInteractionDecision?(callId: string, allow: boolean, remember: boolean): void;
-  /** ask 文本回答回调（callId 寻址 ask-answer 链路由 ChatPage 装配） */
-  onInteractionAnswer?(callId: string, answer: string): Promise<void>;
+  /** ask 回答回调（callId 寻址 ask-answer 链路由 ChatPage 装配）；opts.declined=
+   *  拒绝回答方向（固定文案通道，denied 落定灰显） */
+  onInteractionAnswer?(
+    callId: string,
+    answer: string,
+    opts?: { declined?: boolean },
+  ): Promise<void>;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   // 贴底粘滞（升级清单 8）：仅当用户处于底部附近时新内容才自动滚到底——
@@ -247,7 +252,7 @@ export function MessageList(props: {
                     }
                     onAnswer={
                       callId && answerCb
-                        ? (answer) => answerCb(callId, answer)
+                        ? (answer, opts) => answerCb(callId, answer, opts)
                         : undefined
                     }
                   />

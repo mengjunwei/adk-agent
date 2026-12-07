@@ -1,18 +1,31 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { InteractionItem } from '@/utils/interaction';
-import { extractAskQuestion } from '@/utils/replayRows';
-import { toolTitle } from '@/utils/toolDisplay';
+import {
+  ASK_DECLINED_ANSWER,
+  askSubmitReady,
+  composeAskAnswer,
+  parseAskQuestions,
+} from '@/utils/askCard';
+import { toolTitle, parseToolArgs } from '@/utils/toolDisplay';
 import { ToolIcon } from '@/utils/toolIcon';
 
 /** ask_user 待审批项的 tool 名判定键（与 builtin-tools ask_user 工具名同源——SSE
  * approval_requested.tool 与等待表 tool 字段均携带该名）。 */
 export const ASK_USER_TOOL = 'ask_user';
 
+/** ask 问题文本派生（多问队列顺序渲染——每问一行带序号；单问原样不挂序号）。
+ * 无有效问题返回空串（调用方落兜底文案）。 */
+function askQuestionsText(args: Record<string, unknown> | null): string {
+  const qs = parseAskQuestions(args);
+  if (!qs.length) return '';
+  return qs.map((q, i) => (qs.length > 1 ? `${i + 1}. ${q.question}` : q.question)).join('\n');
+}
+
 /** preview 友好化（流程测试用户反馈：原始 JSON 串直显 `{"question":""}` 不可读）。
  * 契约：preview 是工具入参的 JSON 串（桥登记面）——按已知键提取语义行；ask_user
- * 走双键提取（`{"questions": "[{question:...}]"}` JSON 串数组取首项 / `{"question":""}`
- * 直挂——真机 01a24dcf 行 13/19 两形态并存）；解析失败原样透传（plain text 契约
- * 兼容）；未知对象键格式化缩进（多行可读）。 */
+ * 走双键提取（`{"questions": "[{question:...}]"}` JSON 串数组多问顺序渲染 /
+ * `{"question":""}` 直挂——真机 01a24dcf 行 13/19 两形态并存）；解析失败原样透传
+ * （plain text 契约兼容）；未知对象键格式化缩进（多行可读）。 */
 export function formatPreview(tool: string, preview: string): string {
   let parsed: unknown;
   try {
@@ -23,8 +36,7 @@ export function formatPreview(tool: string, preview: string): string {
   if (!parsed || typeof parsed !== 'object') return String(parsed);
   const o = parsed as Record<string, unknown>;
   if (tool === ASK_USER_TOOL) {
-    const q = extractAskQuestion(o);
-    return q || '（模型未附带问题文本——可直接输入你的指示）';
+    return askQuestionsText(o) || '（模型未附带问题文本——可直接输入你的指示）';
   }
   if (typeof o['command'] === 'string') return `命令：${o['command']}`;
   if (typeof o['path'] === 'string') return `路径：${o['path']}`;
@@ -100,18 +112,20 @@ export interface InteractionCardProps {
   /** 决策回调（exec pending 态渲染按钮组时挂）：allow 方向 + remember（"记住该
    * 规则"勾选态——仅允许方向由后端消费）。 */
   onDecision?(allow: boolean, remember: boolean): void;
-  /** ask_user 文本回答回调（pending ask 态渲染输入框时挂）：返回 Promise 供组件
-   * 感知提交结果——reject 时回退可编辑态并提示（4101 幂等回执已在调用方按成功
-   * 落定，不走到本回调的 reject）。 */
-  onAnswer?(answer: string): Promise<void>;
+  /** ask_user 回答回调（pending ask 态渲染表单时挂）：返回 Promise 供组件感知
+   * 提交结果——reject 时回退可编辑态并提示（4101 幂等回执已在调用方按成功落定，
+   * 不走到本回调的 reject）。opts.declined=拒绝回答方向（固定文案走 ask-answer
+   * 通道，调用方按 denied 落定灰显）。 */
+  onAnswer?(answer: string, opts?: { declined?: boolean }): Promise<void>;
 }
 
 /**
  * 交互生命周期卡（一次 ask_user 提问 / shell 审批调用的单卡全生命周期，对齐
  * cortex "同一调用一张卡"）：
- * - pending 交互态：ask=问题 + 回答输入框（原 ApprovalCard ask 形态，淡蓝底）；
- *   exec=审批 hint + $ 命令段 + 记住勾选 + 拒绝/允许按钮组（原 ApprovalCard 形态，
- *   淡黄底）——role=alert 保留可及性语义；
+ * - pending 交互态：ask=结构化提问表单（问题标题/正文多问顺序 + 选项 radio 单选
+ *   name 按 callId 防跨卡互斥 + 恒有补充说明框 + 拒绝回答——对齐 cortex ask_user
+ *   卡；淡蓝底）；exec=审批 hint + $ 命令段 + 记住勾选 + 拒绝/允许按钮组（原
+ *   ApprovalCard 形态，淡黄底）——role=alert 保留可及性语义；
  * - settled 摘要态：ask=「提问 → 回答」双段卡（回答文本结构性取得时回显，无文本
  *   落"已回答"）；exec=命令单行 + 已允许/已拒绝药丸（结果摘要/拒绝原因随附）；
  * - held 孤儿等待态：中性"等待用户回答"（挂起证据在、等待表无——渲染层标注后
@@ -123,33 +137,78 @@ export function InteractionCard(props: InteractionCardProps) {
   // "记住该规则"（登记项 2）：勾选后允许请求附 remember=true，后端落 standing
   // 常驻规则（下次同类命令免审批卡）；默认不勾——常驻放行必须显式授权
   const [remember, setRemember] = useState(false);
-  // ask 模式状态：受控输入 + 提交在途置灰 + 失败回退提示（hooks 全部顶部无条件
-  // 调用——ask 与其余相位只在 JSX 渲染层分流，hook 顺序保持稳定）
-  const [answer, setAnswer] = useState('');
+  // ask 模式状态：受控输入（补充说明）+ 选项单选序号 + 提交在途置灰 + 失败回退
+  // 提示 + 锁卡（提交/拒绝点击即锁——settled 未落期间防表单重挂重入，cortex
+  // _askLocked 同语义）；hooks 全部顶部无条件调用——ask 与其余相位只在 JSX 渲染
+  // 层分流，hook 顺序保持稳定
   const [answerBusy, setAnswerBusy] = useState(false);
   const [answerError, setAnswerError] = useState<string | null>(null);
-  const submitAnswer = () => {
-    const text = answer.trim();
-    // 空白串不提交（后端停靠回填口径：空白 = 无有效回答，4101 拒收——前端提前拦）
-    if (!props.onAnswer || !text || answerBusy) return;
+  const [pick, setPick] = useState<number | null>(null);
+  const [note, setNote] = useState('');
+  const [locked, setLocked] = useState(false);
+  // ask 表单容器 ref（滚入视口锚——含问题+选项+输入的整段卡体）
+  const askBodyRef = useRef<HTMLDivElement | null>(null);
+  // 已重置过的 pending ask callId（新题挂卡判定锚——失败回退解锁不重置，用户
+  // 输入保留可重试）
+  const resetAskRef = useRef<string | null>(null);
+  const failAsk = () => {
+    setAnswerBusy(false);
+    setLocked(false);
+    setAnswerError('提交失败，请重试');
+  };
+  const sendAnswer = (text: string, opts?: { declined?: boolean }) => {
+    if (!props.onAnswer || answerBusy || locked) return;
+    setLocked(true);
     setAnswerBusy(true);
     setAnswerError(null);
     props
-      .onAnswer(text)
+      .onAnswer(text, opts)
       .then(() => {
         // 成功后调用方随即乐观落定（interaction_settled）；置灰兜底防卸载前重入
         setAnswerBusy(false);
       })
-      .catch(() => {
-        setAnswerBusy(false);
-        setAnswerError('提交失败，请重试');
-      });
+      .catch(failAsk);
   };
+  // ask 结构化解析（纯函数，每次渲染重算——args 小串开销可忽略）：回放行 args 带
+  // 完整 questions JSON 可得选项/标题/自由文本位；实时 preview 单问形态回落纯文本
+  // 表单（解析层已兼容，不把结构化渲染当必经路径）
+  const askQuestions = item.type === 'ask' ? parseAskQuestions(parseToolArgs(item.args)) : [];
+  const askQ = askQuestions[0] ?? null;
+  const askOptions = askQ?.options ?? [];
+  const askFree = askQ?.allowFreeText ?? true;
+  // 提交组装（utils/askCard 组合规则）：选项+补充说明 → 「label；说明」单串；
+  // 两者皆空 null——按钮 disabled 前置拦截（与后端空白 4101 拒收口径对称）
+  const submitAsk = () => {
+    const selected = pick !== null ? (askOptions[pick] ?? null) : null;
+    const text = composeAskAnswer(selected, note);
+    if (text !== null) sendAnswer(text);
+  };
+  // 拒绝回答：固定文案走既有 /api/ask-answer 链（后端 approve 通道注入模型语义）
+  const declineAsk = () => sendAnswer(ASK_DECLINED_ANSWER, { declined: true });
+  // 新提问挂上卡（callId 首次进入 pending）：重置选择/输入 + 滚入视口——提问
+  // 事件可能在卡落地后才挂上（回放先行/等待表恢复），或用户已滚到别处；不滚一下
+  // 就是「模型在等回答，用户却在看别处」的静默卡死（等 30 分钟超时）。锁卡期与
+  // 失败回退解锁不重跑（同 callId 只处理一次——重试保留原输入）。block:center：
+  // 整张表单（问题+选项+输入）落视口中间而非只露顶边；jsdom 无布局，测试 stub
+  // 断言调用
+  const askPending = item.phase === 'pending' && item.type === 'ask';
+  useEffect(() => {
+    if (!askPending || locked) return;
+    if (resetAskRef.current === item.callId) return;
+    resetAskRef.current = item.callId;
+    setPick(null);
+    setNote('');
+    askBodyRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+  }, [askPending, item.callId, locked]);
 
-  // 展示 prompt 兜底链：结构化字段 → 参数/preview 友好化 → 占位文案
+  // 展示 prompt 兜底链（ask：结构化多问顺序文本 → 单问字段 → preview 友好化 → 占位；
+  // item.question 只存首问——多问队列全量以 args 结构化解析为准）
   const promptText =
     item.type === 'ask'
-      ? item.question || formatPreview(item.tool, item.args ?? '') || '（模型未附带问题文本）'
+      ? askQuestionsText(parseToolArgs(item.args)) ||
+        item.question ||
+        formatPreview(item.tool, item.args ?? '') ||
+        '（模型未附带问题文本）'
       : item.command || formatPreview(item.tool, item.args ?? '');
   // exec 头部语义标题（命令可知时带命令；体段命令块承载原文，头部不重复）
   const execTitle = item.command ? toolTitle(item.tool, item.args) : item.tool || '工具调用';
@@ -182,34 +241,120 @@ export function InteractionCard(props: InteractionCardProps) {
             <StatusPill text="等待你的回答" tone="ask" />
           </div>
           <div
+            ref={askBodyRef}
             className="flex flex-col gap-2 border-t border-[var(--border)] bg-[rgba(59,130,246,0.06)] px-[14px] py-[10px]"
             role="alert"
           >
-            <div className="flex items-start gap-1.5 text-[13px] font-semibold leading-[1.5] text-[var(--text)]">
-              <AlertTriangle />
-              <span className="whitespace-pre-wrap">{promptText}</span>
-            </div>
-            <textarea
-              aria-label="回答输入框"
-              rows={2}
-              value={answer}
-              placeholder="输入你的回答…"
-              disabled={props.busy || answerBusy}
-              onChange={(e) => setAnswer(e.target.value)}
-              className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
-            />
-            {/* 提交中/成功落定前置灰防重复提交；空白文本禁用（与后端拒收口径对称） */}
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                className="apv-btn allow"
-                disabled={props.busy || answerBusy || !answer.trim()}
-                onClick={submitAnswer}
-              >
-                提交回答
-              </button>
-            </div>
-            {answerError ? <p className="text-xs text-[var(--error)]">{answerError}</p> : null}
+            {/* 问题正文：结构化多问顺序渲染（header 粗体行 + 正文；多问带序号——
+                一次调用多问队列的顺序呈现）；无结构化数据回落 promptText（含
+                formatPreview 多问顺序化与占位兜底） */}
+            {askQuestions.length ? (
+              askQuestions.map((q, qi) => (
+                <div key={qi} className={qi > 0 ? 'mt-1' : undefined}>
+                  {q.header ? (
+                    <div className="mb-0.5 text-xs font-bold text-[var(--accent-secondary)]">
+                      {q.header}
+                    </div>
+                  ) : null}
+                  <div className="flex items-start gap-1.5 text-[13px] font-semibold leading-[1.5] text-[var(--text)]">
+                    <AlertTriangle />
+                    <span className="whitespace-pre-wrap">
+                      {askQuestions.length > 1 ? `${qi + 1}. ${q.question}` : q.question}
+                    </span>
+                  </div>
+                </div>
+              ))
+            ) : (
+              <div className="flex items-start gap-1.5 text-[13px] font-semibold leading-[1.5] text-[var(--text)]">
+                <AlertTriangle />
+                <span className="whitespace-pre-wrap">{promptText}</span>
+              </div>
+            )}
+            {locked ? (
+              // 锁卡态（提交/拒绝已点击、settled 未落）：表单摘除防重挂重入
+              // （cortex _askLocked 同语义），占位文案与药丸共同承载在途感
+              <p className="text-xs text-[var(--muted)]" data-testid="ask-locked">
+                已提交，等待模型继续…
+              </p>
+            ) : (
+              <>
+                {/* 选项 radio 单选（name 按 callId 区分防跨卡互斥——cortex 按
+                    question_id 同语义）；label+description 双行 */}
+                {askOptions.length ? (
+                  <div className="flex flex-col gap-1" role="radiogroup" aria-label="问题选项">
+                    {askOptions.map((opt, oi) => (
+                      <label
+                        key={oi}
+                        className={`flex cursor-pointer items-start gap-2 rounded-[var(--radius-sm)] border px-2.5 py-1.5 text-xs leading-[1.5] transition-colors duration-150 ${
+                          pick === oi
+                            ? 'border-[var(--accent)] bg-[rgba(59,130,246,0.1)] font-semibold'
+                            : 'border-[var(--border)] hover:border-[var(--accent)]'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name={`ask-${item.callId}`}
+                          className="mt-0.5 shrink-0 accent-[var(--accent)]"
+                          checked={pick === oi}
+                          disabled={props.busy || answerBusy}
+                          onChange={() => setPick(oi)}
+                        />
+                        <span className="min-w-0">
+                          <span className="block break-words text-[var(--text)]">{opt.label}</span>
+                          {opt.description ? (
+                            <small className="mt-0.5 block break-words font-normal text-[var(--muted)]">
+                              {opt.description}
+                            </small>
+                          ) : null}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                ) : null}
+                {/* 恒有补充说明框（cortex 同款）：placeholder 按 allow_free_text 分
+                    双文案——无选项卡（实时 preview 形态）语境去「所选选项」措辞 */}
+                <textarea
+                  aria-label="回答输入框"
+                  rows={2}
+                  value={note}
+                  placeholder={
+                    !askFree
+                      ? '补充说明（可选，填写则优先于所选选项）…'
+                      : askOptions.length
+                        ? '输入你的回答（优先于所选选项）…'
+                        : '输入你的回答…'
+                  }
+                  disabled={props.busy || answerBusy}
+                  onChange={(e) => setNote(e.target.value)}
+                  className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
+                />
+                {/* 提交中/成功落定前置灰防重复提交；两者皆空禁用（选了选项或写了
+                    补充说明才可提交——对齐后端空白拒收口径） */}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    className="apv-btn deny"
+                    disabled={props.busy || answerBusy}
+                    onClick={declineAsk}
+                  >
+                    拒绝回答
+                  </button>
+                  <button
+                    type="button"
+                    className="apv-btn allow"
+                    disabled={
+                      props.busy ||
+                      answerBusy ||
+                      !askSubmitReady(pick !== null ? (askOptions[pick] ?? null) : null, note)
+                    }
+                    onClick={submitAsk}
+                  >
+                    提交回答
+                  </button>
+                </div>
+                {answerError ? <p className="text-xs text-[var(--error)]">{answerError}</p> : null}
+              </>
+            )}
           </div>
         </div>
       );
@@ -328,26 +473,32 @@ export function InteractionCard(props: InteractionCardProps) {
         </span>
         <StatusPill text={pill.text} tone={pill.tone} />
       </div>
-      {/* ask settled/held/unknown：问题段（settled 追加回答段——提交后答案回显，原三处
-          散落不回显的终结；其余相位只显示问题） */}
+      {/* ask settled/held/unknown：问题段（多问队列顺序文本；settled 追加回答段——
+          提交后答案回显 / 拒绝灰显「已拒绝回答」，cortex ask-done 摘要同口径） */}
       {showAskBody ? (
         <div className="space-y-2.5 border-t border-[var(--border)] px-3.5 py-2.5">
           <div>
             <SectionLabel text="提问" />
-            <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[var(--text)]">
+            <p
+              className={`whitespace-pre-wrap break-words text-[13px] leading-relaxed ${
+                item.decision === 'denied' ? 'text-[var(--muted)]' : 'text-[var(--text)]'
+              }`}
+            >
               {promptText}
             </p>
           </div>
           {item.phase === 'settled' ? (
             <div>
-              <SectionLabel text="回答" />
+              <SectionLabel text={item.decision === 'denied' ? '未回答' : '回答'} />
               <p
                 className={`whitespace-pre-wrap break-words text-[13px] leading-relaxed ${
-                  item.answer ? 'text-[var(--text-h)]' : 'text-[var(--muted)]'
+                  item.decision === 'denied' || !item.answer
+                    ? 'text-[var(--muted)]'
+                    : 'text-[var(--text-h)]'
                 }`}
                 data-testid="interaction-answer"
               >
-                {item.answer || '已回答'}
+                {item.decision === 'denied' ? '已拒绝回答' : item.answer || '已回答'}
               </p>
             </div>
           ) : null}

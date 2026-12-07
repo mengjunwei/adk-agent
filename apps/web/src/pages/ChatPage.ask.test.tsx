@@ -135,4 +135,27 @@ describe('ChatPage ask_user 文本回答集成（goal P2，交互生命周期单
     expect(screen.getByText(/周三几点开会/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '提交回答' })).toBeEnabled();
   });
+
+  it('拒绝回答：固定文案走 /api/ask-answer（declined 标记 denied 落定——卡面「已拒绝回答」灰显）', async () => {
+    const { client, calls, emit, sseFetch } = makeClient();
+    renderChat(client);
+    await startRun();
+    emitAskRequested(emit);
+    await waitFor(() => expect(screen.getByText(/周三几点开会/)).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '拒绝回答' }));
+    await waitFor(() => {
+      const ask = calls.find((c) => c.path === '/api/ask-answer');
+      // 拒绝方向同通道同键（approvalId=callId），answer 为固定文案（后端 approve
+      // 语义注入模型——模型语义可接受）
+      expect(ask?.json).toEqual({
+        approvalId: 'call-ask-1',
+        answer: '（用户选择不回答此问题）',
+      });
+    });
+    // denied 落定灰显摘要（固定文案不回显——卡面出「已拒绝回答」）
+    await waitFor(() => expect(screen.getByTestId('interaction-answer')).toHaveTextContent('已拒绝回答'));
+    expect(screen.queryByRole('button', { name: /提交回答|拒绝回答/ })).not.toBeInTheDocument();
+    // 恢复 run 对称（空文本 resume 消费回填）
+    expect(sseFetch).toHaveBeenCalledTimes(2);
+  });
 });
