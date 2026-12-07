@@ -1496,6 +1496,11 @@ pub(crate) async fn production_goal_runner_factory(
     let runs = runs.clone();
     let ledger: Arc<dyn adk_core::ActionLedger> = ledger.clone();
     let approval_gate: Arc<dyn adk_core::ApprovalStore> = ds.approval_gate.clone();
+    // 统一提示词框架预组装（异步区一次成型——compose 含 env 探测 await，同步闭包
+    // 不能调用；进程级 stable 一次组装全体 Runner 复用）
+    let goal_base_instruction =
+        agent::prompts::compose_instruction(agent::prompts::BASE_INSTRUCTION).await;
+    let approval_gate: Arc<dyn adk_core::ApprovalStore> = approval_gate.clone();
     Ok(Arc::new(move || {
         // 动态窗口槽写入（best-practices §3.6，与 AgentService::assemble 同款）
         agent::write_window_slot(
@@ -1510,7 +1515,9 @@ pub(crate) async fn production_goal_runner_factory(
         // + 子代理委托纪律（host Some 时——与 attended 链同一 volatile 条件段，
         // 不碰 stable 前缀缓存）。模型可见文本英文（fff7bf5 用户拍板——终审
         // I-1：基座原中文串违反口径，本行英文化）
-        let mut instruction = String::from("You are a helpful assistant.");
+        // 统一提示词框架（真机修正：此前硬编码基座串脱离 prompts.rs——基座+
+        // 环境层+工具呈现约束工厂体一次成型，闭包捕获成品）
+        let mut instruction = goal_base_instruction.clone();
         if let Some(hint) = approval_hint {
             instruction.push_str("\n\n");
             instruction.push_str(hint);

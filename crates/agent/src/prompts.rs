@@ -96,6 +96,11 @@ pub async fn environment_layer() -> String {
 /// build_agent 内部调用（公开 API 不变——协商边界）。
 pub async fn compose_instruction(base: &str) -> String {
     let mut s = base.to_string();
+    // 工具结果呈现约束（平台工具面常驻行为——两类组装调用方全覆盖）
+    s.push_str("
+
+");
+    s.push_str(TOOL_RESULT_PRESENTATION);
     let env = environment_layer().await;
     if !env.is_empty() {
         s.push_str("\n\n");
@@ -126,6 +131,10 @@ call happened and its result is not known — do not guess at what they held.";
 /// Some 时由装配侧拼入 instruction——volatile 条件段，不碰 stable 前缀缓存）。
 /// 三条委托纪律措辞对齐框架 `SubagentTools` description 既有风格（锁定源码
 /// subagents.rs:147——该文案已含 self-contained brief，本段补齐其缺失面）。
+/// 工具结果呈现约束（真机流程测试：GLM 将工具输出 JSON 倒灌进正文造成嵌套框
+/// 乱象——工具结果由系统在专用工具卡内向用户展示，模型正文只总结关键结论）。
+pub const TOOL_RESULT_PRESENTATION: &str = "Tool results are displayed to the user by the system inside dedicated tool cards. Never paste raw tool outputs (JSON payloads, full file contents, command dumps) into your replies — summarize the key findings in one or two sentences instead, and let the tool cards carry the details.";
+
 pub const SUBAGENT_HINTS: &str = "\
 ## Sub-agent delegation
 - Give every sub-agent a complete, self-contained task: name the exact files, \
