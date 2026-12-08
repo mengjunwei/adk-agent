@@ -978,3 +978,134 @@ async fn native_inbox_approve_decision_wakes_parked_run() {
         woken.not_before
     );
 }
+
+// ---------------------------------------------------------------------------
+// 用例 8（后端联动批 1）：approve 结构化粒度——tokens 前缀 + scope 两档落库
+// （offered-only 复核 / 会话级规则对 standing_allow 的会话过滤生效）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn approve_remember_scoped_tokens_and_session_scope() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    // shell 等待项（preview 命令 cargo test --workspace——建议候选 cargo/cargo test）
+    let req = shell_pending_req(tenant, user, session, "call-remember-s1");
+    ApprovalStore::record_pending(gate.as_ref(), req)
+        .await
+        .unwrap_or_else(|e| panic!("登记 pending 失败：{e}"));
+
+    // 结构化粒度：tokens=["cargo"] + scope="session"（仅本会话）
+    let resp = post_approve(
+        &state,
+        user,
+        r#"{"approvalId":"call-remember-s1","approved":true,"rememberTokens":["cargo"],"rememberScope":"session"}"#
+            .into(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "结构化粒度决定成功：{json}");
+
+    let rows = db_entities::approval_rules::Entity::find()
+        .filter(db_entities::approval_rules::Column::TenantId.eq(tenant))
+        .all(state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("规则行查询失败: {e}"));
+    if rows.len() != 1 {
+        panic!("结构化粒度应恰好落 1 条规则，实际 {} 条：{rows:?}", rows.len());
+    }
+    let row = &rows[0];
+    assert_eq!(row.scope, 1, "scope=1 会话级（rememberScope=session）");
+    assert_eq!(row.session_id, session, "会话级规则挂真实会话（非哨兵）");
+    assert_eq!(row.prefix.as_deref(), Some("cargo"), "前缀 = 复核命中的 tokens join");
+
+    // standing_allow 会话过滤生效：本会话命中 / 其他会话不命中
+    let hit = gate
+        .standing_allow(session, user, "shell", "cargo test --workspace")
+        .await
+        .unwrap_or_else(|e| panic!("standing_allow 失败：{e}"));
+    assert!(matches!(hit, Some(approval::Verdict::Allow)), "本会话应命中会话级规则");
+    let other_session = insert_session(state.db.conn(), tenant, user).await;
+    let miss = gate
+        .standing_allow(other_session, user, "shell", "cargo test --workspace")
+        .await
+        .unwrap_or_else(|e| panic!("standing_allow 失败：{e}"));
+    assert!(miss.is_none(), "其他会话不应命中会话级规则");
+}
+
+#[tokio::test]
+async fn approve_remember_tokens_offered_only_rejected() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    let req = shell_pending_req(tenant, user, session, "call-remember-s2");
+    ApprovalStore::record_pending(gate.as_ref(), req)
+        .await
+        .unwrap_or_else(|e| panic!("登记 pending 失败：{e}"));
+
+    // offered-only 复核拦截：伪造宽 token（非命令词前缀）
+    let resp = post_approve(
+        &state,
+        user,
+        r#"{"approvalId":"call-remember-s2","approved":true,"rememberTokens":["*"],"rememberScope":"user"}"#
+            .into(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "审批决定本身成功");
+    assert_eq!(body_json(resp).await["code"], 0);
+
+    // 审批决定已回填但规则零落库（复核失格静默拒绝——单次批准已生效）
+    let taken = ApprovalStore::take_decision(gate.as_ref(), "call-remember-s2")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    assert!(taken.is_some(), "决定应已回填");
+    let rows = db_entities::approval_rules::Entity::find()
+        .filter(db_entities::approval_rules::Column::TenantId.eq(tenant))
+        .all(state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("规则行查询失败: {e}"));
+    assert!(
+        rows.is_empty(),
+        "伪造宽 token 应被 offered-only 复核拒绝零落库，实际 {} 条：{rows:?}",
+        rows.len()
+    );
+}
+
+#[tokio::test]
+async fn approve_remember_user_scope_standing_rule() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    let req = shell_pending_req(tenant, user, session, "call-remember-s3");
+    ApprovalStore::record_pending(gate.as_ref(), req)
+        .await
+        .unwrap_or_else(|e| panic!("登记 pending 失败：{e}"));
+
+    // 结构化粒度：tokens=["cargo","test"] + scope="user"（长期跨会话）
+    let resp = post_approve(
+        &state,
+        user,
+        r#"{"approvalId":"call-remember-s3","approved":true,"rememberTokens":["cargo","test"],"rememberScope":"user"}"#
+            .into(),
+    )
+    .await;
+    assert_eq!(body_json(resp).await["code"], 0);
+
+    let rows = db_entities::approval_rules::Entity::find()
+        .filter(db_entities::approval_rules::Column::TenantId.eq(tenant))
+        .all(state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("规则行查询失败: {e}"));
+    if rows.len() != 1 {
+        panic!("应恰好落 1 条规则，实际 {} 条：{rows:?}", rows.len());
+    }
+    let row = &rows[0];
+    assert_eq!(row.scope, 0, "scope=0 长期（rememberScope=user）");
+    assert_eq!(row.session_id, approval::ZERO_SESSION, "长期规则挂哨兵会话");
+    assert_eq!(row.prefix.as_deref(), Some("cargo test"), "两词前缀复核命中落库");
+    // 跨会话命中（长期语义——与用例 8 的会话级 miss 形成对照）
+    let other_session = insert_session(state.db.conn(), tenant, user).await;
+    let hit = gate
+        .standing_allow(other_session, user, "shell", "cargo test --workspace")
+        .await
+        .unwrap_or_else(|e| panic!("standing_allow 失败：{e}"));
+    assert!(matches!(hit, Some(approval::Verdict::Allow)), "长期规则跨会话命中");
+}

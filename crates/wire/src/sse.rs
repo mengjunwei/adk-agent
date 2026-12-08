@@ -60,11 +60,16 @@ pub enum SseEvent {
     /// shell 审批与确认合并（设计 §4.1）。function_call_id 是审批寻址统一键：
     /// 桥登记 pending / 决定轮询 / SSE 事件 / REST approve 回填四处同键（终审 F1
     /// 修复——此前事件不带寻址键，前端只能以 runId 回填导致放行链路断裂）。
+    /// suggestions（后端联动批 1）：shell 审批的「总是允许」前缀候选（offered-only
+    /// 下发——仅系统建议过的前缀可被记住；非 shell 工具/词法失格/denylist 恒空
+    /// 数组）。加字段非破坏不 bump PROTOCOL_VERSION（旧客户端未知字段忽略）。
     ApprovalRequested {
         run_id: String,
         function_call_id: String,
         tool: String,
         preview: String,
+        #[serde(default)]
+        suggestions: Vec<crate::dto::ApprovalSuggestion>,
     },
     /// 用量：used/window 是 provider usage 的 token 占用口径；breakdown 是
     /// 请求前本地测量的七桶字符分解（容量面板分项彩色占比行数据源）——

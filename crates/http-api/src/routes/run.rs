@@ -436,10 +436,15 @@ pub async fn approve(
         // 归属过滤命中蕴含审批域已装配；保底分支维持幂等语义不泄露
         return receipt();
     };
-    // remember 语义（登记项 2）：approved=true 且 remember=true 时，回填成功后以
-    // 等待项 preview 的 command 落一条 standing 常驻规则（fingerprint=NULL +
-    // prefix_digest，对照 standing approvals 既有行形态）。deny 路径忽略。
-    let remember = body.approved && body.remember.unwrap_or(false);
+    // remember 语义（登记项 2 + 后端联动批 1 粒度扩展）：approved=true 且 remember
+    // 结构化选择存在时，回填成功后按粒度落规则——tokens+scope 结构化（cortex 对齐
+    // 面板：前缀单选 + user/session 两档，offered-only 复核后落作用域规则）优先，
+    // 布尔 true（旧客户端）回落整条命令 scope=0 常驻既有语义。deny 路径忽略。
+    let remember = if body.approved && (body.remember.unwrap_or(false) || body.remember_tokens.is_some()) {
+        Some((body.remember_tokens.clone(), body.remember_scope.clone()))
+    } else {
+        None
+    };
     // wire ApprovalDecision{approval_id, approved, note} → tools::ApprovalDecision 映射
     // （goal P2 Task 2：note=Some(非空) 经 answer 文本载体落库——ask_user 语义 =
     // 答案文本，shell 等工具忽略文本等效纯批准；None/空白 = 纯批准既有占位语义
@@ -558,8 +563,19 @@ pub async fn approve(
     }
 }
 
-/// remember 规则落库（登记项 2）：approve 回填成功后，以等待项 preview 的 command
-/// 落一条 standing 常驻规则（approval::remember_standing_rule——词法关内聚在域内）。
+/// remember 规则落库（登记项 2 + 后端联动批 1 粒度扩展）：approve 回填成功后按
+/// 粒度选择落规则（approval::remember_standing_rule[_scoped]——词法关/offered-only
+/// 复核内聚在域与 tools::suggestion）。
+///
+/// 粒度分派：`Some((Some(tokens), scope))` 结构化路径——tokens 经
+/// `tools::suggestion::validate_remember_prefix` offered-only 复核（恰为等待项
+/// 命令的词前缀、N∈{1,2}、首词非 denylist），命中的前缀串落
+/// `remember_standing_rule_scoped`（scope="user"→scope=0 长期 / "session"→scope=1
+/// 仅本会话——session_id 取等待项行，跨会话防串台）；复核失格/非法 scope 静默
+/// 跳过（拒绝落规则——伪造 `["*"]` 宽规则与命令运行器 denylist 在此拦死）。
+/// `Some((None, _))` 布尔兼容路径——整条命令为前缀 scope=0 常驻（登记项 2 既有
+/// 语义）。`None` = 未勾选不落。
+///
 /// 规则归属锁定等待项属主（owner：下次该属主同类命令经 standing 判定命中；principal
 /// 为 admin 代批时不得把规则记在 admin 名下）。等待项/preview/命令任一不可得（条目
 /// 已被 run 收尾清场、preview 非 JSON、缺 command 字段）静默跳过——"记住"是附加物，
@@ -567,11 +583,11 @@ pub async fn approve(
 async fn remember_rule_after_approve(
     gate: &approval::ApprovalGateImpl,
     approval_id: &str,
-    remember: bool,
+    remember: Option<(Option<Vec<String>>, Option<String>)>,
 ) {
-    if !remember {
+    let Some((tokens, scope)) = remember else {
         return;
-    }
+    };
     // owner 双寻址（call_id 优先 / request_id 回落）——规则 user 归属的事实源
     let owner = match tools::ApprovalStore::ownership_by_call(gate, approval_id).await {
         Ok(Some((_, owner, _))) => Some(owner),
@@ -600,9 +616,38 @@ async fn remember_rule_after_approve(
         tracing::warn!(approval_id = %approval_id, "remember 落规则跳过：preview 缺 command 字段");
         return;
     };
-    match gate.remember_standing_rule(owner, &req.tool, cmd).await {
+    // 粒度分派（后端联动批 1）：结构化 tokens+scope 优先，布尔回落整条命令常驻
+    let remember_result = match tokens {
+        Some(tokens) => {
+            // offered-only 复核：建议过且恰为命令词前缀的前缀才可落（伪造宽规则拦截）
+            let Some(prefix) = tools::suggestion::validate_remember_prefix(cmd, &tokens) else {
+                tracing::warn!(
+                    approval_id = %approval_id,
+                    tokens = ?tokens,
+                    "remember 落规则跳过：tokens 未通过 offered-only 复核（非建议前缀/含元字符/denylist）"
+                );
+                return;
+            };
+            let scope_code = match scope.as_deref() {
+                Some("user") | None => 0i16,
+                Some("session") => 1i16,
+                Some(other) => {
+                    tracing::warn!(
+                        approval_id = %approval_id,
+                        scope = %other,
+                        "remember 落规则跳过：scope 非法（合法 user/session）"
+                    );
+                    return;
+                }
+            };
+            gate.remember_standing_rule_scoped(owner, req.session_id, &req.tool, &prefix, scope_code)
+                .await
+        }
+        None => gate.remember_standing_rule(owner, &req.tool, cmd).await,
+    };
+    match remember_result {
         Ok(true) => {
-            tracing::info!(approval_id = %approval_id, prefix = %cmd, "remember：standing 常驻规则已落库");
+            tracing::info!(approval_id = %approval_id, prefix = %cmd, "remember：standing 规则已落库");
         }
         Ok(false) => {
             tracing::info!(approval_id = %approval_id, "remember 跳过：命令不可安全前缀化（词法关失格）");

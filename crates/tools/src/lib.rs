@@ -6,6 +6,7 @@ pub mod approval;
 pub mod ask_user;
 pub mod govern;
 pub mod registry;
+pub mod suggestion;
 
 pub use approval::{
     AdkConfirmationBridge, ApprovalCtx, ApprovalDecision, ApprovalRequest, ApprovalStore,

@@ -648,12 +648,38 @@ impl ApprovalGateImpl {
         if prefix.is_empty() || plain_shell_words(prefix).is_none() {
             return Ok(false);
         }
+        self.remember_standing_rule_scoped(user_id, ZERO_SESSION, tool, prefix, 0)
+            .await
+    }
+
+    /// remember 落库·作用域版（后端联动批 1，cortex 对齐面板——tokens 前缀 +
+    /// 作用域两档）：`scope=0` 长期规则（session 传 ZERO_SESSION 哨兵，跨会话
+    /// 生效）与 `scope=1` 会话级规则（session 传真实会话 id，仅本会话生效）——
+    /// approval_rules 既有 scope/session_id 列与 [`Self::standing_allow`] 的
+    /// 查询过滤（scope 0 或 1+session）同源，零迁移零查询面改动。词法关与唯一
+    /// 索引幂等语义同 [`Self::remember_standing_rule`]（后者即本方法 scope=0
+    /// 薄包装——布尔兼容路径与结构化粒度路径同一落库出口）。
+    pub async fn remember_standing_rule_scoped(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+        tool: &str,
+        prefix: &str,
+        scope: i16,
+    ) -> AppResult<bool> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() || plain_shell_words(prefix).is_none() {
+            return Ok(false);
+        }
+        // 会话级规则的 session 归属防串台：scope=1 时 session_id 必须是真实会话
+        //（调用方从等待项行取），scope=0 强制哨兵（跨会话行不挂具体会话）
+        let session_id = if scope == 0 { ZERO_SESSION } else { session_id };
         let am = db_entities::approval_rules::ActiveModel {
             id: Set(Uuid::now_v7()),
             tenant_id: Set(self.inner.tenant_id),
             user_id: Set(user_id),
-            scope: Set(0),
-            session_id: Set(ZERO_SESSION),
+            scope: Set(scope),
+            session_id: Set(session_id),
             tool: Set(Some(tool.to_string())),
             prefix: Set(Some(prefix.to_string())),
             prefix_digest: Set(Some(Sha256::digest(prefix.as_bytes()).to_vec())),

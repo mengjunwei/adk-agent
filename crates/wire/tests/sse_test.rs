@@ -54,6 +54,7 @@ fn all_fourteen_variants_use_snake_case_tag() {
             function_call_id: "call-1".into(),
             tool: "shell".into(),
             preview: "rm -rf /tmp/x".into(),
+            suggestions: Vec::new(),
         },
         SseEvent::ContextUsage {
             used: 100,
@@ -153,6 +154,7 @@ fn approval_requested_carries_function_call_id() {
         function_call_id: "call_abc".into(),
         tool: "shell".into(),
         preview: "ls".into(),
+        suggestions: Vec::new(),
     };
     let j = serde_json::to_value(&e).unwrap_or_default();
     assert_eq!(j["type"], "approval_requested");

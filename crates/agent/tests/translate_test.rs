@@ -562,3 +562,70 @@ fn outbound_option_semantics_hold() {
         "partial 增量下发 SSE"
     );
 }
+
+#[test]
+fn approval_requested_carries_shell_suggestions() {
+    // 后端联动批 1（offered-only 下发面）：shell 审批事件携带前缀建议（前 2 词/
+    // 前 1 词两档 + runs_scripts 警示标志）；ask_user 恒空数组（前缀规则是 shell
+    // 专属语义）；非 plain 命令词法失格恒空。
+    let mk_actions = |tool: &str, command: &str| EventActions {
+        tool_confirmation: Some(adk_core::ToolConfirmationRequest {
+            tool_name: tool.into(),
+            function_call_id: Some("call-sug".into()),
+            args: serde_json::json!({ "command": command }),
+            acting: None,
+            origin: None,
+            evidence: vec![],
+        }),
+        ..EventActions::default()
+    };
+    let mut deltas = EventTextDeltas::default();
+    // shell + plain 命令：两档建议，cargo test 带 runs_scripts 警示
+    let ev = event(Content::new("model").with_text(""), mk_actions("shell", "cargo test --workspace"));
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
+    let sug = outs.iter().find_map(|o| match o.sse.as_ref() {
+        Some(SseEvent::ApprovalRequested { suggestions, .. }) => Some(suggestions.clone()),
+        _ => None,
+    });
+    let sug = sug.unwrap_or_else(|| panic!("shell 审批事件应携带 suggestions"));
+    assert_eq!(sug.len(), 2, "前 2 词 + 前 1 词两档：{sug:?}");
+    assert_eq!(sug[0].tokens, vec!["cargo", "test"]);
+    assert_eq!(sug[1].tokens, vec!["cargo"]);
+    assert!(sug[0].runs_scripts, "cargo test 是执行类（警示标志）");
+
+    // ask_user：恒空数组
+    let mut deltas2 = EventTextDeltas::default();
+    let ev2 = event(
+        Content::new("model").with_text(""),
+        EventActions {
+            tool_confirmation: Some(adk_core::ToolConfirmationRequest {
+                tool_name: "ask_user".into(),
+                function_call_id: Some("call-sug".into()),
+                args: serde_json::json!({ "question": "几点开会？" }),
+                acting: None,
+                origin: None,
+                evidence: vec![],
+            }),
+            ..EventActions::default()
+        },
+    );
+    let outs2 = plan(&ev2, "run-1", &mut deltas2, 128_000, None);
+    let sug2 = outs2.iter().find_map(|o| match o.sse.as_ref() {
+        Some(SseEvent::ApprovalRequested { suggestions, .. }) => Some(suggestions.clone()),
+        _ => None,
+    });
+    assert!(
+        sug2.is_some_and(|s| s.is_empty()),
+        "ask_user 审批建议恒空数组"
+    );
+
+    // shell + 非 plain 命令（含引号/元字符）：词法失格恒空（不可安全前缀化）
+    let mut deltas3 = EventTextDeltas::default();
+    let ev3 = event(Content::new("model").with_text(""), mk_actions("shell", "echo \"hi\" && ls"));
+    let outs3 = plan(&ev3, "run-1", &mut deltas3, 128_000, None);
+    let sug3 = outs3.iter().find_map(|o| match o.sse.as_ref() {
+        Some(SseEvent::ApprovalRequested { suggestions, .. }) => Some(suggestions.clone()),
+        _ => None,
+    });
+    assert!(sug3.is_some_and(|s| s.is_empty()), "非 plain 命令建议恒空");
+}

@@ -196,12 +196,32 @@ pub fn plan(
             .function_call_id
             .clone()
             .unwrap_or_else(|| format!("anon-{}", uuid::Uuid::now_v7()));
+        // 「总是允许」前缀建议（后端联动批 1，offered-only 下发面）：shell 审批从
+        // args.command 现算（词级前 2 词/前 1 词两档 + runs_scripts 警示标志）；
+        // 其余工具恒空数组（前缀规则是 shell 专属语义）。生成与 approve 落库复核
+        // 同源 tools::suggestion（前端建议面板只呈现不下裁决）。
+        let suggestions: Vec<wire::dto::ApprovalSuggestion> = if req.tool_name == "shell" {
+            tools::suggestion::suggest_rules(
+                req.args.get("command").and_then(|v| v.as_str()).unwrap_or_default(),
+            )
+            .into_iter()
+            // tools::RuleSuggestion → wire DTO 字段同形映射（wire 纯协议 crate
+            // 不反向依赖 tools——两 struct 同 tokens/runs_scripts 字段，转换零损耗）
+            .map(|s| wire::dto::ApprovalSuggestion {
+                tokens: s.tokens,
+                runs_scripts: s.runs_scripts,
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
         out.push(Outbound {
             sse: Some(SseEvent::ApprovalRequested {
                 run_id: run_id.to_string(),
                 function_call_id: call_id.clone(),
                 tool: req.tool_name.clone(),
                 preview,
+                suggestions,
             }),
             row: Some(row_json(
                 EventKind::APPROVAL_REQUESTED,

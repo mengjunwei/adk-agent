@@ -126,6 +126,19 @@ pub struct ApprovalDecision {
     /// 客户端兼容）；deny 路径忽略本字段。
     #[serde(default)]
     pub remember: Option<bool>,
+    /// 记住规则的粒度选择（后端联动批 1：cortex 对齐面板——tokens 前缀单选 +
+    /// 作用域两档）。与 `remember_tokens` 成对出现：Some 时覆盖 `remember` 布尔
+    /// 语义（整条命令前缀）为**结构化粒度**——tokens 必须是等待项命令的词前缀
+    /// 且经 offered-only 复核（tools::suggestion::validate_remember_prefix），
+    /// 失格即拒绝落规则（单次批准已生效）。缺省 None = 旧客户端布尔路径兼容。
+    #[serde(default)]
+    pub remember_tokens: Option<Vec<String>>,
+    /// 记住规则的作用域（后端联动批 1）：`"user"` = 长期（所有会话，scope=0 +
+    /// ZERO_SESSION 哨兵）/ `"session"` = 仅本会话（scope=1 + 真实 session_id——
+    /// approval_rules 既有列与 standing_allow 查询过滤同源）。缺省 None = 跟随
+    /// 布尔路径的常驻语义（scope=0）；deny 路径忽略。
+    #[serde(default)]
+    pub remember_scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -134,6 +147,21 @@ pub struct ApprovalDecision {
 pub struct AskAnswerRequest {
     pub approval_id: String, // 与审批共用幂等键语义
     pub answer: String,
+}
+
+/// shell 审批「总是允许」前缀建议（后端联动批 1：cortex 对齐面板——offered-only
+/// 下发面）。`ApprovalRequested.suggestions` 元素：tokens 为词级前缀候选（前 2 词
+/// / 前 1 词两档），runs_scripts 标志前缀会执行项目脚本（UI 警示行）。生成与
+/// 落库复核同源 tools::suggestion（单一权威——前端建议面板只呈现不下裁决，
+/// approve 回传 tokens 经服务端复核）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ApprovalSuggestion {
+    /// 前缀 token 序列（词级，防 `cargo testx` 伪造匹配）
+    pub tokens: Vec<String>,
+    /// 前缀会执行项目脚本（脚本内容变化不在规则覆盖内——UI 警示行）
+    pub runs_scripts: bool,
 }
 
 // ---- 认证域 ----
