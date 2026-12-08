@@ -280,8 +280,6 @@ export function Composer(props: ComposerProps) {
         </div>
         <div className="composer-tools">
           <div className="composer-tools-left">
-            {/* 上下文容量圆环（参照实现 Zed 式位置：composer 工具行左端；悬停显面板） */}
-            <UsageIndicator usage={props.usage ?? null} />
             {/* 附件入口：隐藏 file input 多选；steer 通道纯文本故 running 期隐藏 */}
             {!props.running && props.upload ? (
               <>
@@ -307,6 +305,8 @@ export function Composer(props: ComposerProps) {
             ) : null}
           </div>
           <div className="composer-tools-right">
+            {/* 上下文容量圆环（参照实现 Zed 式位置：composer 工具行右端、发送钮旁；悬停显面板） */}
+            <UsageIndicator usage={props.usage ?? null} />
             {props.running ? (
               <>
                 {/* 打断：danger 描边钮（stop-btn 语言） */}
