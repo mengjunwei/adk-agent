@@ -315,13 +315,12 @@ pub async fn serve_cluster(
         }
         // 孤儿 sweeper 收割（Task 5 关停协作）：与 serve_solo 同款限时 join
         //（select shutdown 随取消自退——清理是幂等周期任务，中断无副作用）
-        if let Some(assembly) = subagent_assembly {
-            if tokio::time::timeout(std::time::Duration::from_secs(5), assembly.sweeper)
+        if let Some(assembly) = subagent_assembly
+            && tokio::time::timeout(std::time::Duration::from_secs(5), assembly.sweeper)
                 .await
                 .is_err()
-            {
-                tracing::warn!("subagent 孤儿 sweeper join 超时（进程退出兜底）");
-            }
+        {
+            tracing::warn!("subagent 孤儿 sweeper join 超时（进程退出兜底）");
         }
     });
     if let Ok(mut m) = crate::tasks().lock() {
@@ -451,6 +450,7 @@ fn data_dir() -> PathBuf {
 ///   的实现边界在装配点报精确错误并引导改 postgres）；
 /// - 其余（sqlite://…）→ 框架 SqliteLeaseStore：主库同文件独立 sqlx 池（测试/
 ///   本地形态）。
+///
 /// 两后端 migrate() 幂等自建 `adk_leases` 表（框架注册表 `_adk_lease_migrations`）；
 /// 租约是瞬态数据（重启即过期），无存量迁移诉求。
 async fn build_lease_store(dsn: &str) -> AppResult<Arc<dyn adk_core::LeaseStore>> {

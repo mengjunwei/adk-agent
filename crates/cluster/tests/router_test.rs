@@ -5,7 +5,6 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::LeaseStore;
 use agent::SessionLease;
 use common::FakeView;
 use transcript::EventKind;
@@ -555,7 +554,7 @@ async fn assign_back_to_self_does_not_clobber_live_run_guard() {
         .await
         .ok()
         .flatten()
-        .expect("活 run 的租约行必须仍在（未 released/未过期）");
+        .unwrap_or_else(|| panic!("活 run 的租约行必须仍在（未 released/未过期）"));
     assert_eq!(
         cur.epoch as i64,
         run_guard.generation,
@@ -625,7 +624,7 @@ async fn same_node_takeover_does_not_hang_live_run_lease() {
         .await
         .ok()
         .flatten()
-        .expect("takeover 放弃后活 run 的租约不得被尾部 release 挂断");
+        .unwrap_or_else(|| panic!("takeover 放弃后活 run 的租约不得被尾部 release 挂断"));
     assert_eq!(
         cur.epoch as i64,
         run_guard.generation,
