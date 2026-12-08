@@ -145,18 +145,18 @@ function ChatInner(props: { sessionId: string }) {
   const resolveRunId = (callId: string): string =>
     state.pendingApproval?.callId === callId ? state.pendingApproval.runId : RESTORE_RUN_PLACEHOLDER;
 
-  const onResume = () => {
+  const onGoalPatch = (status: string) => {
     setResumeBusy(true);
     void client
       .httpFetch(`/api/sessions/${props.sessionId}/goal`, {
         method: 'PATCH',
-        // 恢复入口（仅 paused/budget_limited 卡上可见）：status=active 走服务端
-        // resume_goal（解除暂停 + 续跑入队；active 死链经同入口补 enqueue）。
-        // 快照刷新不本地回写——装配层 BusGoalSink 的 GoalUpdated 推送为准，防双写
-        json: { status: 'active' },
+        // 状态变更（恢复 active 走服务端 resume_goal 续跑；paused 暂停 / complete
+        // 标记完成——终态冻结不可逆）。快照刷新不本地回写——装配层 BusGoalSink
+        // 的 GoalUpdated 推送为准，防双写
+        json: { status },
       })
       .catch(() => {
-        // 恢复失败静默：busy 复位后按钮恢复可点（服务端状态为准，GET/SSE 兜底）
+        // 失败静默：busy 复位后按钮恢复可点（服务端状态为准，GET/SSE 兜底）
       })
       .finally(() => setResumeBusy(false));
   };
@@ -294,7 +294,7 @@ function ChatInner(props: { sessionId: string }) {
         />
       ) : null}
       {goalEnabled && state.goal ? (
-        <GoalCard goal={state.goal} busy={resumeBusy} onResume={onResume} />
+        <GoalCard goal={state.goal} busy={resumeBusy} onResume={() => onGoalPatch('active')} onPatch={onGoalPatch} />
       ) : null}
       {/* 子代理状态卡（subagent P3 Task 6）：capabilities 无 subagent 能力位
           不挂载不回读；map 顺序按对象键序（回读 created_at 升序 / SSE upsert

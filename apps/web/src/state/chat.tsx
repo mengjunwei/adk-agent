@@ -1059,9 +1059,20 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'apply':
       return applySseEvent(state, action.event);
     case 'reset':
-      // 装载成功终态：initialChatState 重建（goal/subagents 由各自 loaded action
-      // 重新注入）+ loaded 置位（骨架屏收敛）
-      return { ...initialChatState, loaded: true, items: action.items };
+      // 装载成功终态：initialChatState 重建 + loaded 置位（骨架屏收敛）。
+      // goal/subagents 保留现值——回放装载时序回归修正（真机实证）：GET goal/
+      // subagents 快照回包快于 events 全量回放（单行 vs 全量），goal_loaded/
+      // subagents_loaded 先落、reset 后到会把它冲回 null，而各自 hook 的 effect
+      // 不因 reset 重跑（deps 不含装载时机），卡面从此空缺（goal/子代理卡真机
+      // 不渲染的根因）。归零语义由 session_switching 承担（切换即清，回包后
+      // loaded action 注入的是新会话快照——保留现值不会残留上一会话数据）
+      return {
+        ...initialChatState,
+        loaded: true,
+        items: action.items,
+        goal: state.goal,
+        subagents: state.subagents,
+      };
     case 'usage_restore':
       // 回放恢复用量（审计 P2"重进会话用量不恢复"根修）：最后一条 USAGE 行的
       // meta.total/window → state.usage（圆环/面板回放可见；行缺席不动=旧会话

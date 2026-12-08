@@ -1928,6 +1928,33 @@ describe('chatReducer 会话切换过渡（P1 审计 #4）', () => {
     expect(s.items[0]?.kind === 'message' && s.items[0]?.text).toBe('新会话内容');
     expect(s.loaded).toBe(true);
   });
+  it('goal_loaded 先于 reset 到达时快照不被冲掉（回放装载时序回归——真机 goal 卡空缺根因）', () => {
+    // GET goal 快照回包快于 events 全量回放：goal_loaded 先落、reset 后到——
+    // reset 保留 goal 现值（装载 effect 不因 reset 重跑，冲掉即永久空缺）
+    const s = chatReducer(empty, { type: 'goal_loaded', goal: null });
+    const withGoal = applySseEvent(s, {
+      type: 'goal_updated',
+      goal: {
+        goalId: 'g-1',
+        sessionId: 's-1',
+        objective: '时序回归目标',
+        status: 'active',
+        pauseReason: null,
+        tokenBudget: null,
+        tokensUsed: 0n,
+        runSeq: 1n,
+        consecutiveEmptyRuns: 0,
+        createdAt: '2026-12-08T00:00:00Z',
+        updatedAt: '2026-12-08T00:00:00Z',
+      },
+    });
+    const reset = chatReducer(withGoal, {
+      type: 'reset',
+      items: [{ kind: 'message', id: 'o-1', role: 'user', text: '内容' }],
+    });
+    expect(reset.loaded).toBe(true);
+    expect(reset.goal?.objective).toBe('时序回归目标');
+  });
 });
 
 describe('chatReducer usage_restore 回放用量恢复（审计 P2 销账）', () => {
