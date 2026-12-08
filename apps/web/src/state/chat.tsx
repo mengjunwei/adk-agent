@@ -987,6 +987,7 @@ export type ChatAction =
   | { type: 'apply'; event: SseEvent }
   // reset 承担回放装载成功终态（loaded=true；loadFailed 清零）
   | { type: 'reset'; items: UiItem[] }
+  | { type: 'usage_restore'; used: number; window: number }
   // attachments（可选）：已上传附件元数据随 optimistic 气泡落位（当轮实时显示；
   // 空数组归一 undefined 保持无附件项形态与历史一致）
   | { type: 'optimistic_user'; text: string; attachments?: MessageAttachment[] }
@@ -1035,6 +1036,11 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       // 装载成功终态：initialChatState 重建（goal/subagents 由各自 loaded action
       // 重新注入）+ loaded 置位（骨架屏收敛）
       return { ...initialChatState, loaded: true, items: action.items };
+    case 'usage_restore':
+      // 回放恢复用量（审计 P2"重进会话用量不恢复"根修）：最后一条 USAGE 行的
+      // meta.total/window → state.usage（圆环/面板回放可见；行缺席不动=旧会话
+      // 无计量数据时保持 null 圆环隐藏）
+      return { ...state, usage: { used: action.used, window: action.window, breakdown: [] } };
     case 'optimistic_user':
       return {
         ...state,

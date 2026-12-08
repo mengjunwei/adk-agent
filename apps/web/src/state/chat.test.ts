@@ -1848,6 +1848,20 @@ describe('chatReducer 会话切换过渡（P1 审计 #4）', () => {
   });
 });
 
+describe('chatReducer usage_restore 回放用量恢复（审计 P2 销账）', () => {
+  it('回放提取的最后一条 USAGE 行注入 state.usage（圆环重进会话可见）', () => {
+    const s = chatReducer(empty, { type: 'usage_restore', used: 62000, window: 200000 });
+    expect(s.usage).toEqual({ used: 62000, window: 200000, breakdown: [] });
+  });
+
+  it('已有 usage 时 restore 覆写（重进会话以持久化快照为准）', () => {
+    const s = chatReducer(empty, { type: 'usage_restore', used: 1000, window: 50000 });
+    const restored = chatReducer(s, { type: 'usage_restore', used: 62000, window: 200000 });
+    expect(restored.usage?.used).toBe(62000);
+    expect(restored.usage?.window).toBe(200000);
+  });
+});
+
 describe('chatReducer steer 可见队列（P1 审计 #1）', () => {
   it('steer_enqueue 乐观入队（多条保序）、steer_remove 按 id 摘除', () => {
     let s = chatReducer(empty, { type: 'steer_enqueue', id: 'q-1', text: '第一条' });
