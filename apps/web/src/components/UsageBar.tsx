@@ -87,6 +87,10 @@ function UsagePanelBody(props: {
         <span className="text-xs font-semibold text-[var(--text)]">上下文容量</span>
         <span className="font-mono text-xs tabular-nums text-[var(--muted)]">{nums}</span>
       </div>
+      {/* 描述行（逆向 ZCode i18n chat.contextUsageDescription 同文案） */}
+      <p className="text-[10px] leading-relaxed text-[var(--muted-light)]">
+        提示词、工具调用和回复都会共享上下文窗口。
+      </p>
       {rows.length > 0 && (
         <div
           className="flex h-1.5 w-full overflow-hidden rounded-full"
