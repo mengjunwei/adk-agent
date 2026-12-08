@@ -425,6 +425,9 @@ function ChatInner(props: { sessionId: string }) {
           onActiveTurnChange={setActiveTurnMsgId}
           onInteractionDecision={onInteractionDecision}
           onInteractionAnswer={onInteractionAnswer}
+          // 错误条重试（对齐参照实现 Z8）：语义 = resume run（空文本恢复——与审批
+          // 回填恢复链同款）；resume SSE 错误兜底吞掉不阻断 UI
+          onErrorRetry={() => void run.start('').catch(() => {})}
         />
       </div>
       {/* steer 注入内联提示（steer_accepted 消费）：3 秒自动消退（组件侧计时消账；

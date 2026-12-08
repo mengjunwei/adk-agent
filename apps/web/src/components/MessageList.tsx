@@ -14,11 +14,56 @@ export interface TurnJump {
   seq: number;
 }
 
+/** 错误条操作钮（对齐参照实现 Z8 复制/重试子集）：复制写「message（码 code）」
+ * 打勾反馈 1.2s；重试 = resume run（空文本恢复——与审批回填恢复链同语义），
+ * run 在途置灰防重复。detail 全文展开需 wire 扩展（登记不跟）。 */
+function ErrorActions(props: { message: string; code: number; running?: boolean; onRetry?: () => void }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copy = () => {
+    void navigator.clipboard
+      ?.writeText(`${props.message}（码 ${props.code}）`)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => setCopied(false), 1200);
+      });
+  };
+  return (
+    <span className="ml-auto flex shrink-0 items-center gap-1.5">
+      <button
+        type="button"
+        aria-label="复制错误信息"
+        data-testid="error-copy-btn"
+        data-copied={copied ? 'true' : undefined}
+        onClick={copy}
+        className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--muted)] transition-colors hover:text-[var(--text-h)]"
+      >
+        {copied ? '已复制' : '复制'}
+      </button>
+      {props.onRetry ? (
+        <button
+          type="button"
+          aria-label="重试"
+          data-testid="error-retry-btn"
+          disabled={props.running}
+          onClick={props.onRetry}
+          className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--accent-secondary)] transition-colors hover:bg-[var(--accent-dim)] disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          重试
+        </button>
+      ) : null}
+    </span>
+  );
+}
+
 function Row(props: {
   item: UiItem;
   busy?: boolean;
+  running?: boolean;
   onDecision?(allow: boolean, remember?: RememberRequest): void;
   onAnswer?(answer: string, opts?: { declined?: boolean }): Promise<void>;
+  onErrorRetry?: () => void;
 }) {
   const { item } = props;
   if (item.kind === 'message') return <MessageBubble item={item} />;
@@ -51,8 +96,14 @@ function Row(props: {
     );
   }
   return (
-    <div className="my-1.5 max-w-[88%] rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
-      出错了：{item.envelope.message}（码 {item.envelope.code}）
+    <div className="my-1.5 flex w-full max-w-[88%] flex-wrap items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
+      <span className="min-w-0 flex-1">出错了：{item.envelope.message}（码 {item.envelope.code}）</span>
+      <ErrorActions
+        message={item.envelope.message}
+        code={item.envelope.code}
+        running={props.running}
+        onRetry={props.onErrorRetry}
+      />
     </div>
   );
 }
@@ -138,6 +189,9 @@ export function MessageList(props: {
     answer: string,
     opts?: { declined?: boolean },
   ): Promise<void>;
+  /** run_error 行重试回调（对齐参照实现 Z8：语义=resume run 空文本恢复，与审批
+   * 回填恢复链同款；缺省不渲染重试钮——纯历史浏览无运行通道时不误导） */
+  onErrorRetry?: () => void;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   // 贴底粘滞（升级清单 8）：仅当用户处于底部附近时新内容才自动滚到底——
@@ -383,6 +437,7 @@ export function MessageList(props: {
                   <Row
                     item={item as UiItem}
                     busy={props.interactionBusy}
+                    running={props.running}
                     onDecision={
                       callId && decisionCb
                         ? (allow, remember) => decisionCb(callId, allow, remember)
@@ -393,6 +448,7 @@ export function MessageList(props: {
                         ? (answer, opts) => answerCb(callId, answer, opts)
                         : undefined
                     }
+                    onErrorRetry={props.onErrorRetry}
                   />
                 )}
               </EnterGate>

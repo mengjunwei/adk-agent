@@ -1,6 +1,6 @@
 // MessageList 编排组件测试：分组渲染/折叠交互/失败 pill/分隔条/审批回放行/
 // 噪声过滤/骨架屏/空态/滚动贴底行为关键用例。
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageList } from '@/components/MessageList';
 import type { UiItem } from '@/state/chat';
@@ -388,6 +388,42 @@ describe('MessageList 回放孤儿与空气泡', () => {
     const items: UiItem[] = [{ kind: 'message', id: 'm1', role: 'assistant', text: '有内容' }];
     render(<MessageList items={items} />);
     expect(screen.getByText('有内容')).toBeInTheDocument();
+  });
+});
+
+describe('MessageList 错误条复制/重试（Z8 对齐参照实现）', () => {
+  function errorItem(): UiItem {
+    return {
+      kind: 'run_error',
+      id: 'e1',
+      envelope: { code: 500, message: '模型调用失败', detail: null, traceId: '' },
+    };
+  }
+
+  it('错误条渲染复制钮：点击写「message（码 code）」并呈已复制态', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    render(<MessageList items={[errorItem()]} />);
+    fireEvent.click(screen.getByTestId('error-copy-btn'));
+    await act(async () => {});
+    expect(writeText).toHaveBeenCalledWith('模型调用失败（码 500）');
+    expect(screen.getByTestId('error-copy-btn')).toHaveAttribute('data-copied', 'true');
+    expect(screen.getByText('已复制')).toBeInTheDocument();
+  });
+
+  it('挂 onErrorRetry 时渲染重试钮：点击回调触发', () => {
+    const onRetry = vi.fn();
+    render(<MessageList items={[errorItem()]} onErrorRetry={onRetry} />);
+    fireEvent.click(screen.getByTestId('error-retry-btn'));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('run 在途重试钮置灰（防重复恢复），无回调时不渲染重试钮', () => {
+    const first = render(<MessageList items={[errorItem()]} running onErrorRetry={vi.fn()} />);
+    expect(screen.getByTestId('error-retry-btn')).toBeDisabled();
+    first.unmount();
+    render(<MessageList items={[errorItem()]} />);
+    expect(screen.queryByTestId('error-retry-btn')).not.toBeInTheDocument();
   });
 });
 
