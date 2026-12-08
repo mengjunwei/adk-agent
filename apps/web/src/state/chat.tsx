@@ -29,6 +29,7 @@ import {
   interactionTypeOf,
   isConfirmationPendingSummary,
   parseSummaryResponse,
+  suggestRememberPrefixes,
   type InteractionDecision,
   type InteractionItem,
 } from '@/utils/interaction';
@@ -254,6 +255,9 @@ function upsertInteractionItem(items: UiItem[], event: Extract<SseEvent, { type:
       resultSummary: '',
       resultIsError: false,
       args: event.preview,
+      // 「总是允许」前缀建议（后端联动批 1）：SSE 事件下发透传（offered-only
+      // 单一权威；空数组 = 词法失格/denylist/非 shell——记住入口不渲染）
+      suggestions: event.suggestions ?? [],
     });
   }
   const target = items[idx];
@@ -280,6 +284,7 @@ function upsertInteractionItem(items: UiItem[], event: Extract<SseEvent, { type:
           resultSummary: '',
           resultIsError: false,
           args: target.args ?? event.preview,
+          suggestions: event.suggestions ?? [],
         };
   const out = items.slice();
   out[idx] = next;
@@ -704,6 +709,12 @@ function interactionFromToolItem(item: Extract<UiItem, { kind: 'tool' }>, ev: Ca
     resultSummary: ev.resultSummary,
     resultIsError: ev.resultIsError,
     args: item.args ?? (ev.argsText || undefined),
+    // 回放恢复卡建议兜底（后端联动批 1）：落库行无 suggestions 通道——exec 且
+    // 命令可得时前端现算（后端 approve 复核兜安全边界）
+    suggestions:
+      interactionTypeOf(item.tool) === 'exec' && (ev.command || prompt.command)
+        ? suggestRememberPrefixes(ev.command || prompt.command)
+        : [],
   };
 }
 
@@ -1013,6 +1024,12 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             resultSummary: '',
             resultIsError: false,
             args: argsText || undefined,
+            // 回放无 suggestions 通道（落库行 meta 不带）——exec 且命令可得时
+            // 前端现算兜底（后端 approve 复核兜安全，offered-only 边界不前移）
+            suggestions:
+              interactionTypeOf(ev.text ?? '') === 'exec' && ce.command
+                ? suggestRememberPrefixes(ce.command)
+                : [],
           });
         }
         break;

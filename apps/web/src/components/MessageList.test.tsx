@@ -192,17 +192,24 @@ describe('MessageList 交互生命周期卡', () => {
     expect(screen.getByRole('button', { name: '提交回答' })).toBeInTheDocument();
   });
 
-  it('pending exec 卡渲染拒绝/允许按钮与记住勾选（busy 期置灰）', () => {
+  it('pending exec 卡渲染拒绝/允许按钮与记住入口（busy 期置灰）', () => {
     render(
       <MessageList
-        items={[interaction({ phase: 'pending', command: 'rm -rf /tmp/x' })]}
+        items={[
+          interaction({
+            phase: 'pending',
+            command: 'rm -rf /tmp/x',
+            suggestions: [{ tokens: ['rm'], runsScripts: false }],
+          }),
+        ]}
         interactionBusy
         onInteractionDecision={vi.fn()}
       />,
     );
     expect(screen.getByRole('button', { name: '允许执行' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '拒绝' })).toBeDisabled();
-    expect(screen.getByRole('checkbox', { name: /记住该规则/ })).toBeDisabled();
+    // 后端联动批 1：记住入口 = 「总是允许」ghost 钮（面板 toggle，busy 置灰）
+    expect(screen.getByTestId('remember-toggle')).toBeDisabled();
   });
 
   it('held 孤儿等待态渲染中性药丸（exec=等待审批，非交互）', () => {

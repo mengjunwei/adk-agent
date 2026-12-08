@@ -49,6 +49,42 @@ export type InteractionType = 'ask' | 'exec';
 /** 终局决定：已回答（ask）/ 已允许 / 已拒绝。 */
 export type InteractionDecision = 'answered' | 'allowed' | 'denied';
 
+/** 「总是允许」前缀建议（后端联动批 1：ApprovalRequested.suggestions 元素同形——
+ * wire ApprovalSuggestion camelCase）。tokens 为词级前缀候选，runsScripts 警示
+ * 前缀会执行项目脚本。 */
+export interface RememberSuggestion {
+  tokens: string[];
+  runsScripts: boolean;
+}
+
+/**
+ * 前缀建议现算（恢复链兜底）：实时卡用 SSE 事件下发的后端建议（单一权威）；
+ * 刷新恢复链的恢复卡只有等待表 preview（命令文本）——按与后端
+ * tools::suggestion 同语义现算候选（词级前 2 词/前 1 词两档 + runsScripts 表）。
+ * offered-only 的安全边界在后端 approve 复核（validate_remember_prefix），
+ * 前端候选只是呈现面——伪造候选落库会被服务端拦死。
+ */
+export function suggestRememberPrefixes(command: string): RememberSuggestion[] {
+  const words = (command ?? '').trim().split(/\s+/).filter(Boolean);
+  const plain = words.length > 0
+    && words.every((w, i) =>
+      /^[A-Za-z0-9+\-_.:=,+@%/]+$/.test(w) && !(i === 0 && w.includes('=')),
+    );
+  if (!plain) return [];
+  const DENYLIST = ['sh', 'bash', 'env', 'xargs', 'eval', 'exec', 'sudo', 'nohup', 'pwsh', 'powershell', 'cmd'];
+  if (DENYLIST.includes(words[0] ?? '')) return [];
+  const second = words[1] ?? '';
+  const runsScripts = ['make', 'just', 'gradle', './gradlew', 'mvn', 'rake', 'tox', 'nox'].includes(words[0] ?? '')
+    || (words[0] === 'cargo' && !['fmt', 'metadata', 'tree', '--version', 'search'].includes(second))
+    || (['npm', 'pnpm', 'yarn', 'bun'].includes(words[0] ?? '') && ['test', 'run', 'start', 'install', 'ci', 'exec', 'build'].includes(second))
+    || ['npx', 'bunx', 'node', 'deno', 'python', 'python3', 'ruby', 'perl', 'go'].includes(words[0] ?? '')
+    || (words[0] ?? '').includes('/');
+  const out: RememberSuggestion[] = [];
+  if (words.length >= 2) out.push({ tokens: words.slice(0, 2), runsScripts });
+  out.push({ tokens: words.slice(0, 1), runsScripts });
+  return out;
+}
+
 /**
  * 交互生命周期卡（单一 UiItem 承载一次 ask_user/审批调用的全生命周期）：
  * tool_call 业务卡、tool_result 回填、approval_requested 审批行三处证据按
@@ -77,6 +113,10 @@ export interface InteractionItem {
   resultIsError: boolean;
   /** 原始参数/preview JSON 文本（展示兜底与 title） */
   args?: string;
+  /** 「总是允许」前缀建议（后端联动批 1）：实时卡 = SSE 事件下发（后端单一
+   * 权威）；恢复卡 = 从命令文本现算（suggestRememberPrefixes 兜底）。空数组/
+   * 缺席 = 无建议（词法失格/denylist/非 shell——记住入口不渲染）。 */
+  suggestions?: RememberSuggestion[];
 }
 
 /** 工具名 → 交互类型（ask_user 提问；其余 governed 工具按命令/操作审批呈现）。 */
@@ -223,6 +263,11 @@ export function withInteractionPending(
       resultSummary: '',
       resultIsError: false,
       args: row.preview,
+      // 恢复卡建议兜底：等待表无 suggestions 通道——从命令现算（后端复核兜安全）
+      suggestions:
+        prompt.command && interactionTypeOf(row.tool) === 'exec'
+          ? suggestRememberPrefixes(prompt.command)
+          : [],
     });
   }
   return out;

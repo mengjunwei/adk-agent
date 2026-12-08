@@ -28,6 +28,11 @@ function card(overrides: Partial<InteractionItem>): InteractionItem {
     answer: '',
     resultSummary: '',
     resultIsError: false,
+    // 后端联动批 1：pending exec 缺省带两档建议（offered-only 呈现面）
+    suggestions: [
+      { tokens: ['cargo', 'test'], runsScripts: true },
+      { tokens: ['cargo'], runsScripts: true },
+    ],
     ...overrides,
   };
 }
@@ -39,7 +44,8 @@ describe('InteractionCard pending exec（原 ApprovalCard 能力面）', () => {
     expect(screen.getByText('rm -rf /tmp/x')).toBeInTheDocument();
     expect(screen.getByTestId('interaction-card')).toHaveAttribute('data-phase', 'pending');
     await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
-    expect(onDecision).toHaveBeenCalledWith(true, false);
+    // 直点允许不展开面板 = 不记（undefined——本次放行）
+    expect(onDecision).toHaveBeenCalledWith(true, undefined);
   });
 
   it('拒绝回调 false；busy 期双按钮与勾选置灰（防重复提交）', async () => {
@@ -48,36 +54,57 @@ describe('InteractionCard pending exec（原 ApprovalCard 能力面）', () => {
       <InteractionCard item={card({})} busy={false} onDecision={onDecision} />,
     );
     await userEvent.click(screen.getByRole('button', { name: '拒绝' }));
-    expect(onDecision).toHaveBeenCalledWith(false, false);
+    expect(onDecision).toHaveBeenCalledWith(false);
     rerender(<InteractionCard item={card({})} busy onDecision={onDecision} />);
     expect(screen.getByRole('button', { name: '拒绝' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '允许执行' })).toBeDisabled();
-    expect(screen.getByRole('checkbox', { name: /记住该规则/ })).toBeDisabled();
+    expect(screen.getByTestId('remember-toggle')).toBeDisabled();
   });
 
-  it('"记住该规则"默认不勾；勾选后允许回调 remember=true；拒绝方向同透传', async () => {
+  it('面板展开默认选中首条建议；选档+作用域后允许回调携带粒度请求', async () => {
     const onDecision = vi.fn();
-    const { rerender } = render(
-      <InteractionCard item={card({})} busy={false} onDecision={onDecision} />,
-    );
-    const box = screen.getByRole('checkbox', { name: /记住该规则/ });
-    expect(box).not.toBeChecked();
-    await userEvent.click(box);
+    render(<InteractionCard item={card({})} busy={false} onDecision={onDecision} />);
+    // 面板收起态不渲染
+    expect(screen.queryByTestId('remember-panel')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByTestId('remember-toggle'));
+    const panel = screen.getByTestId('remember-panel');
+    expect(panel).toHaveTextContent('以后自动放行这类命令');
+    // 两档建议（词级前缀 + runs_scripts 警示行）
+    expect(panel).toHaveTextContent(/cargo test 开头的命令/);
+    expect(panel).toHaveTextContent(/cargo 开头的命令/);
+    expect(panel).toHaveTextContent(/会执行项目脚本/);
+    // 作用域两档（缺省长期）
+    expect(panel).toHaveTextContent('长期有效（所有会话）');
+    expect(panel).toHaveTextContent('仅本会话');
+    // 选第二档（cargo）+ 切会话级 → 允许回调携带 { tokens:['cargo'], scope:'session' }
+    const radios = panel.querySelectorAll('input[type="radio"]');
+    await userEvent.click(radios[1] ?? panel);
+    const scopeRadios = panel.querySelectorAll('input[type="radio"][name^="rs-"]');
+    await userEvent.click(scopeRadios[1] ?? panel);
     await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
-    expect(onDecision).toHaveBeenCalledWith(true, true);
-    // 拒绝方向同样携带勾选态（后端忽略，形态透传）——独立实例（key 换挂强制
-    // 重挂：勾选是组件内部态，同位 rerender 会残留）
-    rerender(
+    expect(onDecision).toHaveBeenCalledWith(true, { tokens: ['cargo'], scope: 'session' });
+  });
+
+  it('无建议档（词法失格/denylist/非 shell）不渲染记住入口（offered-only）', () => {
+    render(
       <InteractionCard
-        key="second"
-        item={card({ id: 'ix-2', callId: 'c-2' })}
+        item={card({ suggestions: [] })}
         busy={false}
-        onDecision={onDecision}
+        onDecision={vi.fn()}
       />,
     );
-    await userEvent.click(screen.getByRole('checkbox', { name: /记住该规则/ }));
+    expect(screen.queryByTestId('remember-toggle')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('remember-panel')).not.toBeInTheDocument();
+    // 允许/拒绝照常可用
+    expect(screen.getByRole('button', { name: '允许执行' })).toBeEnabled();
+  });
+
+  it('拒绝方向不携带粒度请求（不记规则）', async () => {
+    const onDecision = vi.fn();
+    render(<InteractionCard item={card({})} busy={false} onDecision={onDecision} />);
+    await userEvent.click(screen.getByTestId('remember-toggle'));
     await userEvent.click(screen.getByRole('button', { name: '拒绝' }));
-    expect(onDecision).toHaveBeenCalledWith(false, true);
+    expect(onDecision).toHaveBeenCalledWith(false);
   });
 
   it('按钮挂 apv-btn deny/allow 状态类（样式契约锚点）', () => {
@@ -86,20 +113,7 @@ describe('InteractionCard pending exec（原 ApprovalCard 能力面）', () => {
     expect(screen.getByRole('button', { name: '允许执行' }).className).toContain('apv-btn allow');
   });
 
-  it('勾选"记住该规则"展开粒度提示面板（前缀口径/作用域/元字符限制），取消勾选收起', async () => {
-    render(<InteractionCard item={card({})} busy={false} onDecision={vi.fn()} />);
-    // 未勾选：面板不渲染
-    expect(screen.queryByTestId('remember-panel')).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('checkbox', { name: /记住该规则/ }));
-    const panel = screen.getByTestId('remember-panel');
-    // 粒度口径如实（后端 remember_standing_rule：整条命令前缀 + scope=0 常驻）
-    expect(panel).toHaveTextContent(/整条命令/);
-    expect(panel).toHaveTextContent(/所有会话/);
-    // 元字符限制提示（不可安全前缀化的命令"记住"不落库——仅本次放行）
-    expect(panel).toHaveTextContent(/元字符/);
-    await userEvent.click(screen.getByRole('checkbox', { name: /记住该规则/ }));
-    expect(screen.queryByTestId('remember-panel')).not.toBeInTheDocument();
-  });
+
 });
 
 describe('InteractionCard pending ask（原 ApprovalCard ask 形态）', () => {

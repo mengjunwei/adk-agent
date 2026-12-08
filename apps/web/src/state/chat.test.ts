@@ -485,6 +485,7 @@ describe('applySseEvent 缺口事件', () => {
       functionCallId: 'call-i',
       tool: 'shell',
       preview: 'x',
+      suggestions: [],
     });
     s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: 'user_cancel' });
     expect(s.running).toBe(false);
@@ -501,6 +502,7 @@ describe('applySseEvent 缺口事件', () => {
       functionCallId: 'call-hold',
       tool: 'shell',
       preview: 'rm -rf /tmp/x',
+      suggestions: [],
     });
     // 挂起终态复用 run_interrupted，reason 携带 wire RUN_HELD_REASON 稳定标记
     s = applySseEvent(s, {
@@ -2134,5 +2136,81 @@ describe('无人值守续跑指令剥离（追加批 B）', () => {
       },
     ];
     expect(replayToItems(events)).toHaveLength(0);
+  });
+});
+
+describe('approve 契约粒度扩展（后端联动批 1）：suggestions 透传与现算兜底', () => {
+  it('approval_requested 事件 suggestions 透传进交互卡', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, {
+      type: 'approval_requested',
+      runId: 'r-1',
+      functionCallId: 'call-sug',
+      tool: 'shell',
+      preview: '{"command":"cargo test --workspace"}',
+      suggestions: [
+        { tokens: ['cargo', 'test'], runsScripts: true },
+        { tokens: ['cargo'], runsScripts: true },
+      ],
+    });
+    const card = s.items[0];
+    expect(card?.kind).toBe('interaction');
+    if (card?.kind === 'interaction') {
+      expect(card.suggestions).toHaveLength(2);
+      expect(card.suggestions?.[0]?.tokens).toEqual(['cargo', 'test']);
+      expect(card.suggestions?.[0]?.runsScripts).toBe(true);
+    }
+  });
+
+  it('回放侧恢复卡无 suggestions 通道时从命令现算兜底（offered-only 呈现面）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'shell',
+        meta: { callId: 'call-rp', args: { command: 'cargo test --workspace' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'shell',
+        meta: { functionCallId: 'call-rp', args: { command: 'cargo test --workspace' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    // 有 tool_call 卡时审批行只补证据（收尾转换生命周期卡）——恢复卡仅在无卡时落
+    const card = items.find((it) => it.kind === 'interaction');
+    if (card?.kind === 'interaction') {
+      expect(card.suggestions?.length).toBeGreaterThan(0);
+    }
+    // 纯审批行（无 tool 卡）：恢复卡 + 现算建议
+    const events2: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'shell',
+        meta: { functionCallId: 'call-rp2', args: { command: 'git status' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:00:01Z',
+      },
+    ];
+    const items2 = replayToItems(events2);
+    const card2 = items2[0];
+    expect(card2?.kind).toBe('interaction');
+    if (card2?.kind === 'interaction') {
+      expect(card2.suggestions?.length).toBe(2);
+      expect(card2.suggestions?.[0]?.tokens).toEqual(['git', 'status']);
+      expect(card2.suggestions?.[0]?.runsScripts).toBe(false);
+    }
   });
 });

@@ -117,7 +117,7 @@ describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
       );
       // 恢复卡无 runId：approve 路径 run_id 仅语义占位（服务端忽略），寻址键是
       // body.approvalId = 等待表 callId；remember 默认 false
-      expect(approve?.json).toEqual({ approvalId: 'call-sh-7', approved: true, remember: false });
+      expect(approve?.json).toEqual({ approvalId: 'call-sh-7', approved: true });
     });
     // 乐观落定（决定回显）：按钮消失、卡面切已允许摘要（命令保留）
     await waitFor(() => expect(screen.getByText('已允许')).toBeInTheDocument());
@@ -192,7 +192,7 @@ describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
     await waitFor(() => {
       const approve = calls.find((c) => c.path === '/api/runs/r-9/approve');
       // 实时卡带真实 runId（恢复卡才用零 UUID 占位）
-      expect(approve?.json).toEqual({ approvalId: 'call-live-1', approved: true, remember: false });
+      expect(approve?.json).toEqual({ approvalId: 'call-live-1', approved: true });
     });
     await waitFor(() => expect(screen.getByText('已允许')).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: '允许执行' })).not.toBeInTheDocument();

@@ -25,7 +25,11 @@ import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
 import { SubagentCard } from '@/components/SubagentCard';
 import { withInteractionPending } from '@/utils/interaction';
-import { ASK_USER_TOOL, resetAskInteractionMemo } from '@/components/InteractionCard';
+import {
+  ASK_USER_TOOL,
+  resetAskInteractionMemo,
+  type RememberRequest,
+} from '@/components/InteractionCard';
 import { resetToolExpandMemo } from '@/components/ToolCard';
 import { resetToolGroupExpandMemo } from '@/components/ToolCallGroup';
 import { SessionTitle } from '@/components/SessionTitle';
@@ -231,7 +235,11 @@ function ChatInner(props: { sessionId: string }) {
     const row = restoredApprovals.find((a) => a.callId === callId);
     return row ? { tool: row.tool, preview: row.preview } : undefined;
   };
-  const onInteractionDecision = (callId: string, allow: boolean, remember: boolean) => {
+  const onInteractionDecision = (
+    callId: string,
+    allow: boolean,
+    remember?: RememberRequest,
+  ) => {
     dispatch({
       type: 'interaction_settled',
       callId,
@@ -241,10 +249,19 @@ function ChatInner(props: { sessionId: string }) {
     setApprovalBusy(true);
     void client
       .httpFetch(`/api/runs/${resolveRunId(callId)}/approve`, {
-        // 对齐 wire::dto::ApprovalDecision{approvalId, approved, remember}（camelCase）
-        // remember（登记项 2）："记住该规则"勾选态——后端在 approve 成功后落 standing
-        // 常驻规则（下次同类命令免审批卡）；deny 路径后端忽略
-        json: { approvalId: callId, approved: allow, remember },
+        // 对齐 wire::dto::ApprovalDecision{approvalId, approved, ...}（camelCase）。
+        // remember（后端联动批 1 粒度扩展）：面板展开且有选中建议时走结构化粒度
+        // （rememberTokens 词级前缀 + rememberScope user/session 两档——offered-only
+        // 服务端复核后落作用域规则）；未展开/未选 = 不记（本次放行）；
+        // deny 路径后端忽略
+        json: remember
+          ? {
+              approvalId: callId,
+              approved: allow,
+              rememberTokens: remember.tokens,
+              rememberScope: remember.scope,
+            }
+          : { approvalId: callId, approved: allow },
       })
       .then(() => {
         // 回填成功（允许/拒绝都一样）→ 立即发起 resume run：框架 RESUME HELD CALLS

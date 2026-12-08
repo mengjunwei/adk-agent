@@ -158,14 +158,22 @@ function StatusPill(props: { text: string; tone: 'doing' | 'done' | 'error' | 'm
 export interface InteractionCardProps {
   item: InteractionItem;
   busy?: boolean;
-  /** 决策回调（exec pending 态渲染按钮组时挂）：allow 方向 + remember（"记住该
-   * 规则"勾选态——仅允许方向由后端消费）。 */
-  onDecision?(allow: boolean, remember: boolean): void;
+  /** 决策回调（exec pending 态渲染按钮组时挂）：allow 方向。remember 携带
+   * 「总是允许」粒度选择（后端联动批 1：tokens 前缀单选 + scope 两档——
+   * 结构化路径走 rememberTokens/rememberScope 契约；undefined = 不记）。 */
+  onDecision?(allow: boolean, remember?: RememberRequest): void;
   /** ask_user 回答回调（pending ask 态渲染表单时挂）：返回 Promise 供组件感知
    * 提交结果——reject 时回退可编辑态并提示（4101 幂等回执已在调用方按成功落定，
    * 不走到本回调的 reject）。opts.declined=拒绝回答方向（固定文案走 ask-answer
    * 通道，调用方按 denied 落定灰显）。 */
   onAnswer?(answer: string, opts?: { declined?: boolean }): Promise<void>;
+}
+
+/** 「总是允许」粒度请求（后端联动批 1 契约面）：tokens = 选中的建议前缀（词级），
+ * scope = 作用域两档（user=长期所有会话 / session=仅本会话）。 */
+export interface RememberRequest {
+  tokens: string[];
+  scope: 'user' | 'session';
 }
 
 /**
@@ -182,9 +190,25 @@ export interface InteractionCardProps {
  */
 export function InteractionCard(props: InteractionCardProps) {
   const { item } = props;
-  // "记住该规则"（登记项 2）：勾选后允许请求附 remember=true，后端落 standing
-  // 常驻规则（下次同类命令免审批卡）；默认不勾——常驻放行必须显式授权
-  const [remember, setRemember] = useState(false);
+  // 「总是允许」面板态（后端联动批 1：checkbox 升级为展开面板——cortex 对齐）：
+  // 面板展开时 tokens 前缀单选（建议档缺省选首项）+ 作用域 radio（缺省长期）
+  const [rememberOpen, setRememberOpen] = useState(false);
+  const [rememberPickRaw, setRememberPick] = useState<number | null>(null);
+  const [rememberScope, setRememberScope] = useState<'user' | 'session'>('user');
+  // 建议档（offered-only：后端下发优先，恢复/回放链前端现算兜底已在上游装配）
+  const suggestions = item.suggestions ?? [];
+  // 面板缺省选中首条建议（参照实现 rememberPick 同款）——渲染期派生而非 effect
+  // 置位（effect 同步 setState 违规）：显式选择前 effectivePick 恒取首档，选中
+  // 后以用户选择为准
+  const effectivePick =
+    rememberPickRaw === null && suggestions.length > 0 ? 0 : rememberPickRaw;
+  // 粒度请求组装（允许+记住路径）：未展开/无选择 = undefined 不记
+  const rememberRequest = (): RememberRequest | undefined => {
+    if (!rememberOpen) return undefined;
+    const picked = effectivePick !== null ? (suggestions[effectivePick] ?? null) : null;
+    if (!picked) return undefined;
+    return { tokens: picked.tokens, scope: rememberScope };
+  };
   // ask 模式状态：受控输入（补充说明）+ 选项单选序号 + 提交在途置灰 + 失败回退
   // 提示 + 锁卡（提交/拒绝点击即锁——settled 未落期间防表单重挂重入）；
   // hooks 全部顶部无条件调用——ask 与其余相位只在 JSX 渲染
@@ -469,22 +493,27 @@ export function InteractionCard(props: InteractionCardProps) {
               {formatPreview(item.tool, item.args ?? '')}
             </p>
           )}
-          {/* 勾选随决策按钮一起禁用（决策后规则选择已定，防决策后改勾造成语义歧义） */}
-          <label className="flex items-center gap-1.5 text-xs text-[var(--muted-light)]">
-            <input
-              type="checkbox"
-              checked={remember}
+          {/* 「总是允许」ghost 钮（后端联动批 1：cortex 对齐面板——有建议档才
+              渲染，offered-only：词法失格/denylist/非 shell 命令不可安全记忆，
+              无入口 + 无面板；caret 指示展开） */}
+          {suggestions.length > 0 ? (
+            <button
+              type="button"
+              className="cursor-pointer rounded-[var(--radius-sm)] border border-dashed border-[rgba(16,185,129,0.45)] px-2.5 py-1 text-xs text-[var(--done)] transition-colors hover:bg-[rgba(16,185,129,0.1)] disabled:opacity-50"
+              data-testid="remember-toggle"
+              aria-expanded={rememberOpen}
               disabled={props.busy}
-              onChange={(e) => setRemember(e.target.checked)}
-            />
-            记住该规则（总是允许此类命令）
-          </label>
+              onClick={() => setRememberOpen((v) => !v)}
+            >
+              总是允许 <span className="ml-0.5 inline-block text-[10px] transition-transform" style={{ transform: rememberOpen ? 'rotate(180deg)' : 'none' }}>▾</span>
+            </button>
+          ) : null}
           <div className="ml-auto flex gap-2">
             <button
               type="button"
               className="apv-btn deny"
               disabled={props.busy}
-              onClick={() => props.onDecision?.(false, remember)}
+              onClick={() => props.onDecision?.(false)}
             >
               拒绝
             </button>
@@ -492,23 +521,83 @@ export function InteractionCard(props: InteractionCardProps) {
               type="button"
               className="apv-btn allow"
               disabled={props.busy}
-              onClick={() => props.onDecision?.(true, remember)}
+              onClick={() => props.onDecision?.(true, rememberRequest())}
             >
               允许执行
             </button>
           </div>
-          {/* 记住规则粒度提示面板（审计 P2：勾选即展开——规则口径如实呈现）：
-              后端 remember_standing_rule 语义 = 整条审批命令为前缀 + scope=0 常驻
-              （所有会话生效）+ 含元字符命令不可安全前缀化则不落（仅本次放行）。
-              tokens 前缀单选/作用域选择需后端 approve 契约扩展（suggestions 下发
-              + remember 结构化），另行排期 */}
-          {remember ? (
+          {/* 记住规则粒度面板（后端联动批 1，cortex 对齐展开态）：tokens 前缀
+              单选（offered-only 建议档 + runs_scripts 警示行）+ 作用域两档
+              （user=长期所有会话 / session=仅本会话）。「允许执行」直点不展开
+              = 不记（本次放行）；「记住」走允许按钮同链路的粒度请求 */}
+          {rememberOpen && suggestions.length > 0 ? (
             <div
-              className="basis-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-inset-bg)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--muted)]"
+              className="flex basis-full flex-col gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-inset-bg)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--muted)]"
               data-testid="remember-panel"
             >
-              <p>记住后：<span className="font-semibold text-[var(--text)]">整条命令</span>将作为放行前缀，在<span className="font-semibold text-[var(--text)]">所有会话</span>中自动放行相同前缀的命令。</p>
-              <p>含 <code className="font-mono">; | &amp;</code> 等元字符的命令无法安全记忆——仅本次放行，不会生成规则。</p>
+              <p className="font-semibold text-[var(--text-h)]">以后自动放行这类命令</p>
+              <div className="flex flex-col gap-1.5" role="radiogroup" aria-label="放行前缀选择">
+                {suggestions.map((sug, si) => (
+                  <label
+                    key={si}
+                    className={`flex cursor-pointer items-start gap-2 rounded-[var(--radius-sm)] border px-2.5 py-1.5 transition-colors ${
+                      effectivePick === si
+                        ? 'border-[rgba(16,185,129,0.55)] bg-[rgba(16,185,129,0.07)]'
+                        : 'border-[var(--border)] hover:border-[rgba(16,185,129,0.35)]'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name={`rp-${item.callId}`}
+                      className="mt-0.5 shrink-0 accent-[var(--done)]"
+                      checked={effectivePick === si}
+                      onChange={() => setRememberPick(si)}
+                    />
+                    <span className="flex min-w-0 flex-col gap-0.5">
+                      <span className="break-all text-[var(--text)]">
+                        <code className="rounded bg-[var(--bg)] px-1 font-mono">{sug.tokens.join(' ')}</code> 开头的命令
+                      </span>
+                      {sug.runsScripts ? (
+                        <span className="text-[var(--doing)]">会执行项目脚本，脚本内容变化不在规则覆盖内</span>
+                      ) : null}
+                    </span>
+                  </label>
+                ))}
+              </div>
+              <div className="flex gap-1.5" role="radiogroup" aria-label="规则作用域">
+                <label
+                  className={`flex flex-1 cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border px-2 py-1.5 transition-colors ${
+                    rememberScope === 'user'
+                      ? 'border-[rgba(16,185,129,0.55)] bg-[rgba(16,185,129,0.07)]'
+                      : 'border-[var(--border)]'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name={`rs-${item.callId}`}
+                    className="accent-[var(--done)]"
+                    checked={rememberScope === 'user'}
+                    onChange={() => setRememberScope('user')}
+                  />
+                  长期有效（所有会话）
+                </label>
+                <label
+                  className={`flex flex-1 cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border px-2 py-1.5 transition-colors ${
+                    rememberScope === 'session'
+                      ? 'border-[rgba(16,185,129,0.55)] bg-[rgba(16,185,129,0.07)]'
+                      : 'border-[var(--border)]'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name={`rs-${item.callId}`}
+                    className="accent-[var(--done)]"
+                    checked={rememberScope === 'session'}
+                    onChange={() => setRememberScope('session')}
+                  />
+                  仅本会话
+                </label>
+              </div>
             </div>
           ) : null}
         </div>

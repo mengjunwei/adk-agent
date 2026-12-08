@@ -74,6 +74,10 @@ describe('ChatPage 审批集成（交互生命周期单卡）', () => {
       functionCallId: 'call-x1',
       tool: 'shell',
       preview: '危险命令',
+      suggestions: [
+        { tokens: ['danger'], runsScripts: false },
+        { tokens: ['danger', 'cmd'], runsScripts: false },
+      ],
     } as SseEvent);
     await waitFor(() => expect(screen.getByText(/危险命令/)).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
@@ -81,8 +85,8 @@ describe('ChatPage 审批集成（交互生命周期单卡）', () => {
       const approve = calls.find((c) => c.path === '/api/runs/r-9/approve');
       // 终审 F1：approvalId 填 SSE functionCallId（审批寻址统一键，与桥登记 pending
       // 同键；修复前以 runId 寻址 → 后端查无 pending → 4101 假回执 → 桥超时 Deny）。
-      // remember 默认 false（"记住该规则"默认不勾，登记项 2）
-      expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: true, remember: false });
+      // 直点允许未展开记住面板 = 不记（无 remember 键——后端联动批 1 结构化粒度）
+      expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: true });
     });
     // 乐观落定（决定回显）：按钮消失、卡面切已允许摘要（同卡生命周期——不再收起丢上下文）
     await waitFor(() => expect(screen.getByText('已允许')).toBeInTheDocument());
@@ -100,14 +104,28 @@ describe('ChatPage 审批集成（交互生命周期单卡）', () => {
       functionCallId: 'call-x1',
       tool: 'shell',
       preview: '危险命令',
+      suggestions: [
+        { tokens: ['danger'], runsScripts: false },
+        { tokens: ['danger', 'cmd'], runsScripts: false },
+      ],
     } as SseEvent);
     await waitFor(() => expect(screen.getByText(/危险命令/)).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('checkbox', { name: /记住该规则/ }));
+    // 后端联动批 1 粒度面板：展开 → 缺省首档建议 → 切会话级 → 允许携带粒度请求
+    await userEvent.click(screen.getByTestId('remember-toggle'));
+    const panel = screen.getByTestId('remember-panel');
+    const scopeRadios = panel.querySelectorAll('input[type="radio"][name^="rs-"]');
+    await userEvent.click(scopeRadios[1] ?? panel);
     await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
     await waitFor(() => {
       const approve = calls.find((c) => c.path === '/api/runs/r-9/approve');
-      // remember=true → 后端落 standing 常驻规则（下次同类命令免审批卡）
-      expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: true, remember: true });
+      // 结构化粒度（rememberTokens/rememberScope）→ 后端 offered-only 复核后落
+      // 作用域规则（下次同类前缀命令免审批卡）
+      expect(approve?.json).toEqual({
+        approvalId: 'call-x1',
+        approved: true,
+        rememberTokens: ['danger'],
+        rememberScope: 'session',
+      });
     });
     await waitFor(() => expect(screen.getByText('已允许')).toBeInTheDocument());
   });
@@ -123,13 +141,14 @@ describe('ChatPage 审批集成（交互生命周期单卡）', () => {
       functionCallId: 'call-x1',
       tool: 'shell',
       preview: '危险命令',
+      suggestions: [],
     } as SseEvent);
     await waitFor(() => expect(screen.getByText(/危险命令/)).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '拒绝' }));
     await waitFor(() => {
       const approve = calls.find((c) => c.path === '/api/runs/r-9/approve');
-      // remember 随勾选态透传（默认 false）；deny 方向后端忽略本字段
-      expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: false, remember: false });
+      // deny 方向不携带粒度请求；remember 字段后端忽略
+      expect(approve?.json).toEqual({ approvalId: 'call-x1', approved: false });
     });
     // 4101 幂等语义 UI 反馈：决策已送出即落定已拒绝摘要，按钮不恢复（防重复审批）
     await waitFor(() => expect(screen.getByText('已拒绝')).toBeInTheDocument());

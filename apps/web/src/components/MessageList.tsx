@@ -5,7 +5,7 @@ import { deriveRenderItems } from '@/utils/chatFlow';
 import { MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
-import { InteractionCard } from '@/components/InteractionCard';
+import { InteractionCard, type RememberRequest } from '@/components/InteractionCard';
 import { ArtifactCard } from '@/components/ArtifactCard';
 
 /** 轮次跳转指令（seq 递增去重——连续点击同一轮次也能重新触发定位+高亮） */
@@ -17,7 +17,7 @@ export interface TurnJump {
 function Row(props: {
   item: UiItem;
   busy?: boolean;
-  onDecision?(allow: boolean, remember: boolean): void;
+  onDecision?(allow: boolean, remember?: RememberRequest): void;
   onAnswer?(answer: string, opts?: { declined?: boolean }): Promise<void>;
 }) {
   const { item } = props;
@@ -126,7 +126,11 @@ export function MessageList(props: {
   /** 当前轮次上报（滚动跟随：轨道 active 高亮由宿主页承接） */
   onActiveTurnChange?(msgId: string | null): void;
   /** exec 决策回调（callId 寻址 approve 链路由 ChatPage 装配） */
-  onInteractionDecision?(callId: string, allow: boolean, remember: boolean): void;
+  onInteractionDecision?(
+    callId: string,
+    allow: boolean,
+    remember?: RememberRequest,
+  ): void;
   /** ask 回答回调（callId 寻址 ask-answer 链路由 ChatPage 装配）；opts.declined=
    *  拒绝回答方向（固定文案通道，denied 落定灰显） */
   onInteractionAnswer?(
