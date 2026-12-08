@@ -1,8 +1,10 @@
-// 子代理状态卡最小 UI（subagent P3 Task 6）：launches+adk_runs 事实源的只读投影
-// 渲染。数据流：GET 回读装载（useSubagentSnapshots → subagents_loaded）+ SSE 三
-// 变体实时 upsert（reducer subagent_started/waiting_approval/finished 分支）——
-// 组件零内部状态（折叠态除外），快照驱动纯展示。树形聚合最小形态 = 卡片挂父会话
-// 消息流 map 渲染，不建独立树视图页（计划裁定）。
+// 子代理状态卡（subagent P3 Task 6 + 后端联动批 5 三字段 + 追加批 D 紧凑化）：
+// launches+adk_runs 事实源的只读投影渲染。数据流：GET 回读装载（useSubagentSnapshots
+// → subagents_loaded）+ SSE 三变体实时 upsert（reducer subagent_* 分支）——组件
+// 零内部状态（折叠态除外），快照驱动纯展示。
+// 追加批 D 头部行对齐参照 ChildAgentCard：状态点 + 名称 + 七态徽标 + 「· N 工具 /
+// 当前: xxx」（批 5 快照三字段数据源）+ 右侧 diffStats「N 个文件 +x −y」（灰/绿/
+// 红数字等宽）——任务摘要行与结果折叠窗保持，工具流入口语义内嵌。
 import { useState } from 'react';
 import { Link } from 'react-router';
 import type { SubagentSnapshot } from '@/api/types';
@@ -26,7 +28,8 @@ export interface SubagentCardProps {
   subagent: SubagentSnapshot;
 }
 
-/** 子代理状态卡：七态徽标 + 任务摘要 + 结果预览折叠 + error 红条（纯展示）。 */
+/** 子代理状态卡：七态徽标 + 任务摘要 + 结果预览折叠 + error 红条（纯展示）+
+ * 批 5 三字段（· N 工具 / 当前: xxx / N 个文件 +x −y——快照缺席不渲染）。 */
 export function SubagentCard(props: SubagentCardProps) {
   const { subagent } = props;
   const [expanded, setExpanded] = useState(false);
@@ -36,6 +39,10 @@ export function SubagentCard(props: SubagentCardProps) {
   const result: string | null = subagent.resultPreview ?? null;
   const errorPreview: string | null = subagent.errorPreview ?? null;
   const foldable = result !== null && result.length > PREVIEW_FOLD;
+  // 批 5 三字段（快照可选——统计面查询缺席/无事件时不渲染，视觉零噪音）
+  const toolCount = subagent.toolCount ?? null;
+  const currentTool: string | null = subagent.currentTool ?? null;
+  const diff = subagent.diffStats ?? null;
   return (
     <div
       className="my-1.5 max-w-[88%] rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-4 py-2 transition-colors duration-150 hover:border-[var(--border-hover)]"
@@ -68,16 +75,50 @@ export function SubagentCard(props: SubagentCardProps) {
         <span className="font-mono text-xs tabular-nums text-[var(--muted)]" title={`子会话 ${subagent.sessionId}`}>
           #{subagent.id} · {subagent.runs} 轮
         </span>
-        {/* 子会话工具流入口（审计 P2）：subagent-{id} 隔离会话的消息流承载子代理
-         * 的完整工具调用流（工具卡/diff 视图同款渲染）——参照 ChildAgentCard 展开体
-         * 工具流的现成通道（子代理工具事件不落快照，内嵌展开体需后端联动另行排期） */}
+        {/* 批 5：工具数 + 当前工具（参照 ChildAgentCard 头部「· N 工具 / 当前: xxx」
+            同位形态——在途可见进度） */}
+        {toolCount !== null && toolCount > 0 ? (
+          <span
+            data-testid="subagent-tool-count"
+            className="shrink-0 font-mono text-xs tabular-nums text-[var(--muted)]"
+            title="子代理已执行工具调用数"
+          >
+            · {toolCount} 工具
+          </span>
+        ) : null}
+        {currentTool ? (
+          <span
+            data-testid="subagent-current-tool"
+            className="min-w-0 truncate text-xs font-semibold text-[var(--doing)]"
+            title={currentTool}
+          >
+            当前: {currentTool}
+          </span>
+        ) : null}
+        {/* 批 5 diffStats（参照 live diffstat 同款：文件数灰/+绿/−红数字等宽）；
+            有统计时右侧替代状态文字位 */}
+        {diff && (diff.files > 0 || diff.additions > 0 || diff.deletions > 0) ? (
+          <span
+            data-testid="subagent-diffstats"
+            className="ml-auto flex shrink-0 items-center gap-1.5 font-mono text-xs font-semibold tabular-nums"
+            title="写文件变更统计"
+          >
+            <span className="text-[var(--muted)]">{diff.files} 个文件</span>
+            <span className="text-[var(--done)]">+{diff.additions}</span>
+            <span className="text-[var(--error)]">−{diff.deletions}</span>
+          </span>
+        ) : (
+          <span className="flex-1" />
+        )}
+        {/* 工具流入口（追加批 D 语义内嵌）：子会话隔离会话的消息流承载完整工具
+         * 调用流（工具卡/diff 视图同款渲染） */}
         <Link
           to={`/sessions/${subagent.sessionId}`}
-          className="ml-auto shrink-0 rounded-[var(--radius-sm)] border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          className="shrink-0 rounded-[var(--radius-sm)] border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
           data-testid="subagent-session-link"
-          title={`打开子会话 ${subagent.sessionId} 查看工具调用流`}
+          title={`打开子会话 ${subagent.sessionId} 查看完整工具调用流`}
         >
-          工具流
+          工具流 →
         </Link>
       </div>
       {/* 任务摘要（首轮 task 文本，单行截断——全文走子会话消息流） */}

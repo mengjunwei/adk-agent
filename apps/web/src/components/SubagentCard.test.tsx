@@ -31,6 +31,9 @@ function snap(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
     task: '调查依赖问题',
     resultPreview: null,
     errorPreview: null,
+    toolCount: null,
+    currentTool: null,
+    diffStats: null,
     notifyParent: true,
     createdAt: '2026-12-06T00:00:00Z',
     updatedAt: '2026-12-06T00:00:00Z',
@@ -103,6 +106,33 @@ describe('SubagentCard', () => {
     renderCard(snap({ sessionId: 'subagent-sa-9' }));
     const link = screen.getByTestId('subagent-session-link');
     expect(link).toHaveAttribute('href', '/sessions/subagent-sa-9');
-    expect(link).toHaveAttribute('title', '打开子会话 subagent-sa-9 查看工具调用流');
+    expect(link).toHaveAttribute('title', '打开子会话 subagent-sa-9 查看完整工具调用流');
+    expect(link).toHaveTextContent('工具流 →');
+  });
+
+  it('批 5 三字段：toolCount/currentTool/diffStats 渲染（缺席不渲染零噪音）', () => {
+    const { rerender } = renderCard(
+      snap({
+        status: 'running',
+        toolCount: 6n,
+        currentTool: 'shell: cargo test --workspace…',
+        diffStats: { files: 2n, additions: 12n, deletions: 3n },
+      }),
+    );
+    expect(screen.getByTestId('subagent-tool-count')).toHaveTextContent('· 6 工具');
+    expect(screen.getByTestId('subagent-current-tool')).toHaveTextContent(
+      '当前: shell: cargo test --workspace…',
+    );
+    const diff = screen.getByTestId('subagent-diffstats');
+    expect(diff).toHaveTextContent('2 个文件');
+    expect(diff).toHaveTextContent('+12');
+    expect(diff).toHaveTextContent('−3');
+    // 缺席（统计面查询降级 None）不渲染
+    rerender(
+      <MemoryRouter><SubagentCard subagent={snap({ status: 'queued' })} /></MemoryRouter>,
+    );
+    expect(screen.queryByTestId('subagent-tool-count')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('subagent-current-tool')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('subagent-diffstats')).not.toBeInTheDocument();
   });
 });
