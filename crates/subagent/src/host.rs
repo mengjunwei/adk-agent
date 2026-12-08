@@ -551,7 +551,18 @@ impl SubagentHost for PlatformSubagentHost {
         }
         // —— carve 段：tracker Some → carve 透传 BudgetExceeded（ResourceExhausted）；
         // None → ask or unlimited ——
-        let ask = request.budget.clone().unwrap_or_default();
+        let mut ask = request.budget.clone().unwrap_or_default();
+        // 无定价模型兜底（真机 01a25504 实证）：模型按 start_subagent schema 可传
+        // maxCostUsd——carve 后子预算带 cost cap，而框架 PricingCatalog（编译期内置
+        // standard 表）无 glm/zhipu 条目 → cost unknown + cap 硬拒
+        // （agent.resource_exhausted，子代理 spawn 即败、模型 v2 自愈但用户不可懂）。
+        // 本部署主力模型 glm-5.3-flash 免费开放——成本上限语义无实际损失，剥
+        // max_cost + 开 unpriced（调用数/工具数/token 上限全部保留，预算仍有约束）；
+        // PricingCatalog 外部注入面若后续可用，此兜底可改为补价。登记：行为取舍。
+        if ask.max_cost_micro_usd.is_some() {
+            ask.max_cost_micro_usd = None;
+            ask.allow_unpriced_models = true;
+        }
         let slice = match &start.tracker {
             Some(tracker) => tracker.carve(&ask).map_err(AdkError::from)?,
             None => ask,

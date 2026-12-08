@@ -1475,3 +1475,45 @@ async fn start_fork_then_child_run_budget_zero_carryover() {
     assert_eq!(got.status, SubagentStatus::Completed);
     assert_eq!(got.result.as_deref(), Some("fork 答案"));
 }
+
+/// 无定价模型兜底（真机 01a25504 实证）：模型按 schema 传 maxCostUsd → carve 后
+/// 子预算带 cost cap，框架 PricingCatalog 无 glm 条目 → cost unknown 硬拒
+/// （agent.resource_exhausted，spawn 即败）。host 兜底剥 max_cost + 开 unpriced
+/// （调用数上限保留），子 run 不再被成本核算拒绝。
+#[tokio::test]
+async fn start_strips_cost_cap_for_unpriced_models() {
+    let fx = fixture().await;
+    let tracker = Arc::new(BudgetTracker::new(
+        RunBudget::new().max_model_calls(10).max_cost_usd(2.0),
+    ));
+
+    // ask = maxModelCalls 5 + maxCostUsd 2.0（模型按 schema 传入的形态）
+    let r = must_adk(
+        fx.host
+            .start(
+                SubagentStart::new(
+                    parent_of(&fx),
+                    SubagentRequest::new("带成本上限任务")
+                        .with_name("cost-cap-probe")
+                        .with_budget(
+                            RunBudget::new()
+                                .max_model_calls(5)
+                                .max_cost_usd(2.0),
+                        ),
+                )
+                .with_tracker(tracker.clone()),
+            )
+            .await,
+        "start 带成本上限",
+    );
+    let runs = runs_of(&fx, &r.session_id).await;
+    let budget = &runs[0].input["runLimits"]["budget"];
+    assert!(
+        budget.get("maxCostUsd").is_none() && budget.get("max_cost_usd").is_none(),
+        "cost cap 必须被剥除（无定价模型 cost unknown 硬拒根修）：{budget}"
+    );
+    assert_eq!(
+        budget["maxModelCalls"], json!(5),
+        "调用数上限保留（预算仍有非成本约束）"
+    );
+}
