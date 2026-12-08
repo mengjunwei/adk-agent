@@ -100,6 +100,29 @@ function AlertTriangle() {
   );
 }
 
+/** 问号圆（ask 问题行前缀图标，13px stroke 线性 + 主题色——提问语义，警示三角
+ * 只留给审批 hint；对齐参照实现 ask-question-title 的 HelpCircle 形态）。 */
+function HelpCircle() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="mt-0.5 shrink-0 text-[var(--accent)]"
+    >
+      <circle cx="12" cy="12" r="10" />
+      <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+      <path d="M12 17h.01" />
+    </svg>
+  );
+}
+
 /** 卡体段标签（提问/回答/参数——section-label 同语义：10px 粗体大写字距微标签）。 */
 function SectionLabel(props: { text: string }) {
   return (
@@ -302,7 +325,7 @@ export function InteractionCard(props: InteractionCardProps) {
                     </div>
                   ) : null}
                   <div className="flex items-start gap-1.5 text-[13px] font-semibold leading-[1.5] text-[var(--text)]">
-                    <AlertTriangle />
+                    <HelpCircle />
                     <span className="whitespace-pre-wrap">
                       {askQuestions.length > 1 ? `${qi + 1}. ${q.question}` : q.question}
                     </span>
@@ -311,7 +334,7 @@ export function InteractionCard(props: InteractionCardProps) {
               ))
             ) : (
               <div className="flex items-start gap-1.5 text-[13px] font-semibold leading-[1.5] text-[var(--text)]">
-                <AlertTriangle />
+                <HelpCircle />
                 <span className="whitespace-pre-wrap">{promptText}</span>
               </div>
             )}
@@ -374,7 +397,7 @@ export function InteractionCard(props: InteractionCardProps) {
                   }
                   disabled={props.busy || answerBusy}
                   onChange={(e) => updateNote(e.target.value)}
-                  className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
+                  className="min-h-[40px] w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
                 />
                 {/* 提交中/成功落定前置灰防重复提交；两者皆空禁用（选了选项或写了
                     补充说明才可提交——对齐后端空白拒收口径） */}
