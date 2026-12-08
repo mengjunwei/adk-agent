@@ -189,3 +189,130 @@ impl ArtifactService {
         Ok(())
     }
 }
+
+impl ArtifactService {
+    /// 工具工作区产物抄送（后端联动批 4，产物桥挂点）：write_file/edit_file 成功
+    /// 响应的 `path`（工作区相对路径）→ root 拼接读文件 → 走 [`ArtifactService::store`]
+    /// 全链（20MB 上限/magic sniff/sanitize/attachments 行 + digest）。返回
+    /// `UploadAck`（fileId 供前端直连 `/api/files/{id}` 读取端点）。
+    ///
+    /// 失败语义交调用方：路径越界（`..` 逃逸/绝对路径——产物抄送不得成为工作区外
+    /// 的任意文件读通道）/文件不可读 → Err（旁路 warn 不阻断工具执行——抄送是
+    /// 附加物，工具卡 diff/输出仍承载内容）；超 [`MAX_UPLOAD_BYTES`] 同上限错误。
+    pub async fn capture_workspace_file(
+        &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Option<Uuid>,
+        workspace_root: &std::path::Path,
+        rel_path: &str,
+    ) -> AppResult<wire::dto::UploadAck> {
+        let rel = std::path::Path::new(rel_path);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(AppError::Invalid(format!(
+                "artifact capture: path escapes workspace root: {rel_path}"
+            )));
+        }
+        let full = workspace_root.join(rel);
+        let bytes = tokio::fs::read(&full).await.map_err(|e| {
+            AppError::Invalid(format!(
+                "artifact capture: read {} failed: {e}",
+                full.display()
+            ))
+        })?;
+        // 文件名取路径末段（uploads key 的 sanitize 段；空名由 store 兜底 "file"）
+        let filename = rel
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        self.store(tenant_id, owner_user_id, session_id, &filename, bytes)
+            .await
+    }
+}
+
+/// 产物桥上下文（后端联动批 4，[`ArtifactService::bridge_tool_response`] 入参
+/// 聚合——两装配点构造同一形态，签名收敛参数计数）。
+#[derive(Debug, Clone)]
+pub struct ToolArtifactCtx {
+    pub tenant_id: Uuid,
+    pub owner_user_id: Uuid,
+    /// 产物归属会话（attachments.session_id 可空——无会话语境 None）
+    pub session_id: Option<Uuid>,
+    pub workspace_root: std::path::PathBuf,
+}
+
+impl ArtifactService {
+    /// 工具响应产物桥（后端联动批 4，两装配点共享单一逻辑——attended 链 BusSink
+    /// 与无人值守轮 forwarder 同源防漂移）：判定 write_file/edit_file 的成功响应
+    /// （带 path 字段——工具响应批 4 扩展）→ [`ArtifactService::capture_workspace_file`]
+    /// 抄送 → 产出（SSE `ArtifactCreated` 事件 + transcript `artifact` 落库行）。
+    /// None = 非写文件工具 / 失败响应 / 无 path / 抄送失败（旁路 warn 由调用方记）。
+    pub async fn bridge_tool_response(
+        &self,
+        ctx: &ToolArtifactCtx,
+        tool: &str,
+        is_error: bool,
+        response: &serde_json::Value,
+    ) -> Option<(wire::SseEvent, transcript::NewSessionEvent)> {
+        if is_error || !matches!(tool, "write_file" | "edit_file") {
+            return None;
+        }
+        let rel = response.get("path").and_then(|v| v.as_str())?;
+        if rel.is_empty() {
+            return None;
+        }
+        let ack = match self
+            .capture_workspace_file(
+                ctx.tenant_id,
+                ctx.owner_user_id,
+                ctx.session_id,
+                ctx.workspace_root.as_path(),
+                rel,
+            )
+            .await
+        {
+            Ok(ack) => ack,
+            Err(error) => {
+                tracing::warn!(error = %error, path = %rel, "产物抄送失败（旁路——工具卡 diff/输出仍承载内容）");
+                return None;
+            }
+        };
+        tracing::info!(file_id = %ack.id, path = %rel, "产物已抄送对象存储");
+        let event = wire::SseEvent::ArtifactCreated {
+            object_key: String::new(),
+            digest: ack.digest.clone(),
+            filename: filename_of(rel).to_string(),
+            mime: ack.mime.clone(),
+            size: u64::try_from(ack.size).unwrap_or_default(),
+            file_id: ack.id.clone(),
+        };
+        let row = transcript::NewSessionEvent {
+            kind: transcript::EventKind::ARTIFACT,
+            role: Some(transcript::EventRole::SYSTEM),
+            agent_path: String::new(),
+            text: Some(filename_of(rel).to_string()),
+            content_ref: None,
+            content_digest: None,
+            meta: Some(serde_json::json!({
+                "fileId": ack.id,
+                "digest": ack.digest,
+                "mime": ack.mime,
+                "size": ack.size,
+                "path": rel,
+            })),
+            input_tokens: None,
+            output_tokens: None,
+        };
+        Some((event, row))
+    }
+}
+
+/// 路径末段文件名（sanitize 前的展示名——路径分隔统一 '/' 处理；空回落 "file"）。
+fn filename_of(rel: &str) -> &str {
+    let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+    if name.is_empty() { "file" } else { name }
+}

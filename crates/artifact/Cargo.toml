@@ -27,7 +27,10 @@ sea-orm.workspace = true
 tokio.workspace = true
 sha2.workspace = true
 chrono.workspace = true        # now_utc()（session 域同款惯例）
-hex.workspace = true           # UploadAck.digest sha256 hex（transcript 域同款惯例）
+hex.workspace = true
+tracing.workspace = true
+serde_json.workspace = true           # UploadAck.digest sha256 hex（transcript 域同款惯例）
+transcript.workspace = true    # 产物落库行 NewSessionEvent（批 4 产物桥）           # UploadAck.digest sha256 hex（transcript 域同款惯例）
 
 [dev-dependencies]
 config.workspace = true

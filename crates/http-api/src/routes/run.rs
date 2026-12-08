@@ -147,9 +147,25 @@ pub async fn run(
     // 契约 A：AgentService::run(tenant_id, owner_user_id, session_id, RunInput,
     // &mut dyn EventSink)——事件（含落库）全部经 BusSink 下发；审批经
     // tools::AdkConfirmationBridge 登记 pending 并等待 REST approve 回填。
+    // 产物桥材料（后端联动批 4）：artifacts + workspace root 双在才挂（缺席 =
+    // 桥旁路——能力缺席不降级主事件流）。
+    let bridge = match (state.artifacts.clone(), state.tool_workspace_root.clone()) {
+        (Some(artifacts), Some(root)) => Some(ArtifactBridgeCtx {
+            transcript: state.transcript.clone(),
+            tool_ctx: artifact::ToolArtifactCtx {
+                tenant_id: p.tenant_id,
+                owner_user_id,
+                session_id: Some(id),
+                workspace_root: root,
+            },
+            artifacts,
+        }),
+        _ => None,
+    };
     let mut sink = BusSink {
         bus: state.bus.clone(),
         session_id: id,
+        bridge,
     };
     let run_agent = agent;
     let spawn_state = state.clone();
@@ -259,15 +275,74 @@ pub async fn run_stream(
 
 /// EventSink 实现（契约 A）：内核事件 → bus topic（SSE 消费者全部从 bus 收；
 /// 单节点 memory pubsub 即时、跨节点同一代码路径，§3.1 sticky 转发）。
+/// 产物桥（后端联动批 4）：write_file/edit_file 成功响应抄送对象存储并追加
+/// 下发 `ArtifactCreated`（bridge 挂点在——root/artifacts 缺席 None = 桥旁路）。
 struct BusSink {
     bus: bus::EventBus,
     session_id: Uuid,
+    /// 产物抄送桥上下文（后端联动批 4）：None = 未装配（root/artifacts 缺席）。
+    bridge: Option<ArtifactBridgeCtx>,
+}
+
+/// 产物桥上下文（run handler 构造时从 AppState 取材料——transcript 落库行 +
+/// bus 追加发布同通道；抄送面聚合 artifact::ToolArtifactCtx）。
+struct ArtifactBridgeCtx {
+    artifacts: Arc<artifact::ArtifactService>,
+    transcript: transcript::TranscriptStore,
+    tool_ctx: artifact::ToolArtifactCtx,
 }
 
 #[async_trait::async_trait]
 impl agent::EventSink for BusSink {
     async fn send(&mut self, ev: wire::SseEvent) -> util::AppResult<()> {
-        self.bus.publish_session_event(self.session_id, ev).await
+        // 产物桥摘取（后端联动批 4）：写文件工具的成功响应（clone 解耦借用——
+        // 主事件 move 发布在前，抄送 spawn 在后；ArtifactCreated 经抄送完成后
+        // 追加发布，总线序天然在工具完成事件之后——产物卡时序正确）
+        let bridge_input = match (&self.bridge, &ev) {
+            (
+                Some(_),
+                wire::SseEvent::ToolCallFinished {
+                    tool,
+                    is_error,
+                    response,
+                    ..
+                },
+            ) if matches!(tool.as_str(), "write_file" | "edit_file") => {
+                Some((tool.clone(), *is_error, response.clone()))
+            }
+            _ => None,
+        };
+        let published = self.bus.publish_session_event(self.session_id, ev).await;
+        if let (Some(bridge), Some((tool, is_error, response))) =
+            (self.bridge.as_ref(), bridge_input)
+        {
+            let ctx = (
+                bridge.artifacts.clone(),
+                bridge.transcript.clone(),
+                bridge.tool_ctx.clone(),
+            );
+            let bus = self.bus.clone();
+            let session_id = self.session_id;
+            // 抄送 fire-and-forget（产物是旁路——失败仅 warn 不影响主事件流）
+            tokio::spawn(async move {
+                let (artifacts, transcript, mut tool_ctx) = ctx;
+                // 抄送面会话归属（attended run 必绑会话）
+                tool_ctx.session_id = Some(session_id);
+                if let Some((artifact_ev, row)) = artifacts
+                    .bridge_tool_response(&tool_ctx, &tool, is_error, &response)
+                    .await
+                {
+                    let mut rows = vec![row];
+                    if let Err(error) = transcript.append(session_id, &mut rows).await {
+                        tracing::warn!(error = %error, "产物落库行写入失败（回放兜底缺席）");
+                    }
+                    if let Err(error) = bus.publish_session_event(session_id, artifact_ev).await {
+                        tracing::warn!(error = %error, "ArtifactCreated 发布失败（旁路）");
+                    }
+                }
+            });
+        }
+        published
     }
 }
 

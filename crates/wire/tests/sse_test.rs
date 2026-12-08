@@ -68,6 +68,10 @@ fn all_fourteen_variants_use_snake_case_tag() {
         SseEvent::ArtifactCreated {
             object_key: "k".into(),
             digest: "d".into(),
+            filename: "k".into(),
+            mime: "application/octet-stream".into(),
+            size: 1,
+            file_id: "f".into(),
         },
         SseEvent::SteerAccepted {
             note: "已加入下一轮".into(),

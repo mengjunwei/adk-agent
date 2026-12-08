@@ -290,7 +290,13 @@ pub fn code_tools(
                             crate::err::internal_err(e.to_string())
                         })?;
                         let diff = unified_diff(&before, content);
-                        Ok(json!({ "diff": gov.govern(&diff), "bytes": content.len() }))
+                        // path（后端联动批 4）：工作区相对路径随响应回显——产物桥
+                        // 据此定位文件抄送对象存储；前端工具卡同享语义标题锚
+                        Ok(json!({
+                            "diff": gov.govern(&diff),
+                            "bytes": content.len(),
+                            "path": rel,
+                        }))
                     }
                 },
             )
@@ -333,7 +339,11 @@ pub fn code_tools(
                         std::fs::write(&path, &after)
                             .map_err(|e| crate::err::internal_err(e.to_string()))?;
                         let diff = unified_diff(&before, &after);
-                        Ok(json!({ "diff": gov.govern(&diff) }))
+                        // path（后端联动批 4）：同 write_file——产物桥读文件锚
+                        Ok(json!({
+                            "diff": gov.govern(&diff),
+                            "path": rel,
+                        }))
                     }
                 },
             )

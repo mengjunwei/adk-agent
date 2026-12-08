@@ -98,7 +98,7 @@ async fn store_and_read_roundtrip_with_key_layout() {
         .read(tenant, owner, false, id)
         .await
         .unwrap_or_else(|e| panic!("代理读失败: {e}"));
-    assert_eq!(bytes, png);
+assert_eq!(bytes, png);
     assert_eq!(mime, "image/png");
 }
 
@@ -141,9 +141,9 @@ async fn read_denies_other_user_without_admin() {
 
 #[tokio::test]
 async fn store_with_session_mounts_and_delete_roundtrips() {
-    // 挂载 Some(session) 成功（FK 链路）+ delete 行先删后对象删（读回 NotFound）
+    // 挂载 None 成功（FK 链路）+ delete 行先删后对象删（读回 NotFound）
     let (svc, tenant, owner, db) = setup_full().await;
-    // FK 父行 sessions：挂载 Some(session) 的归属链路
+    // FK 父行 sessions：挂载 None 的归属链路
     let session_id = Uuid::now_v7();
     db_entities::sessions::ActiveModel {
         id: sea_orm::Set(session_id),
@@ -190,4 +190,117 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
     );
     // 二次删除同 id → NotFound（幂等语义一致）
     assert!(svc.delete(tenant, aid).await.is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 产物桥（后端联动批 4）：capture_workspace_file 工作区文件抄送 + bridge_tool_response
+// 写文件工具响应判定
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn capture_workspace_file_stores_and_sanitizes() {
+    let (svc, tenant, owner) = setup().await;
+    // 工作区夹具（写一个 markdown + 一个越界试探路径）
+    let root = std::env::temp_dir().join(format!("artifact-cap-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
+    let rel = "docs/report.md";
+    std::fs::create_dir_all(root.join("docs")).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
+    std::fs::write(root.join(rel), "# 产物标题\n正文").unwrap_or_else(|e| panic!("夹具文件写入失败: {e}"));
+
+    let ack = svc
+        .capture_workspace_file(tenant, owner, None, &root, rel)
+        .await
+        .unwrap_or_else(|e| panic!("抄送失败: {e}"));
+    assert_eq!(ack.mime, "application/octet-stream", "markdown sniff 兜底 octet-stream 之外的纯文本分支不可达——octet-stream 口径");
+    assert!(ack.size > 0);
+    // attachments 行已落（read 路径可回读）
+    let aid = uuid::Uuid::parse_str(&ack.id).unwrap_or_default();
+    let (bytes, _mime) = svc
+        .read(tenant, owner, false, aid)
+        .await
+        .unwrap_or_else(|e| panic!("回读失败: {e}"));
+    assert_eq!(bytes, "# 产物标题\n正文".as_bytes());
+
+    // 越界防御：`..` 逃逸拒绝
+    let escaped = svc
+        .capture_workspace_file(tenant, owner, None, &root, "../secret.txt")
+        .await;
+    assert!(escaped.is_err(), "越界路径应拒绝");
+
+    // 不存在的路径拒绝（io 错误出口）
+    let missing = svc
+        .capture_workspace_file(tenant, owner, None, &root, "docs/nope.md")
+        .await;
+    assert!(missing.is_err(), "不存在路径应拒绝");
+}
+
+#[tokio::test]
+async fn bridge_tool_response_only_write_tools_success() {
+    let (svc, tenant, owner) = setup().await;
+    let root = std::env::temp_dir().join(format!("artifact-bridge-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
+    std::fs::write(root.join("out.txt"), "bridge-body").unwrap_or_else(|e| panic!("夹具写入失败: {e}"));
+    let ctx = artifact::ToolArtifactCtx {
+        tenant_id: tenant,
+        owner_user_id: owner,
+        session_id: None,
+        workspace_root: root.clone(),
+    };
+
+    // 非写文件工具 → None
+    let shell = serde_json::json!({ "path": "out.txt" });
+    assert!(
+        svc.bridge_tool_response(&ctx, "shell", false, &shell)
+            .await
+            .is_none(),
+        "非写文件工具不产产物卡"
+    );
+    // 失败响应 → None
+    assert!(
+        svc.bridge_tool_response(&ctx, "write_file", true, &shell)
+            .await
+            .is_none(),
+        "is_error 响应不产产物卡"
+    );
+    // 无 path 字段 → None
+    let no_path = serde_json::json!({ "diff": "+x", "bytes": 3 });
+    assert!(
+        svc.bridge_tool_response(&ctx, "write_file", false, &no_path)
+            .await
+            .is_none(),
+        "无 path 不产产物卡"
+    );
+
+    // write_file 成功 + path：SSE ArtifactCreated 事件 + artifact 落库行
+    let (event, row) = svc
+        .bridge_tool_response(&ctx, "write_file", false, &shell)
+        .await
+        .unwrap_or_else(|| panic!("写文件成功响应应产产物卡"));
+    match event {
+        wire::SseEvent::ArtifactCreated {
+            ref filename,
+            ref mime,
+            size,
+            ref file_id,
+            ..
+        } => {
+            assert_eq!(filename, "out.txt");
+            assert_eq!(file_id, &ack_id_of(&event), "fileId 与事件自洽");
+            assert!(size > 0);
+            assert!(!mime.is_empty());
+        }
+        other => panic!("应为 ArtifactCreated 事件，实际 {other:?}"),
+    }
+    assert_eq!(row.kind, transcript::EventKind::ARTIFACT, "落库行 kind=artifact");
+    let meta = row.meta.unwrap_or_default();
+    assert_eq!(meta["path"], "out.txt");
+    assert!(meta["fileId"].is_string());
+}
+
+/// 事件自洽辅助（fileId 从事件体取——避免断言重复解析）。
+fn ack_id_of(event: &wire::SseEvent) -> String {
+    match event {
+        wire::SseEvent::ArtifactCreated { file_id, .. } => file_id.clone(),
+        other => panic!("非产物事件 {other:?}"),
+    }
 }

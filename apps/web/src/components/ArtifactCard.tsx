@@ -1,36 +1,147 @@
+import { useEffect, useState } from 'react';
 import type { ArtifactItem } from '@/state/chat';
 
 /**
- * 产物卡（审计 P2）：artifact_created 事件的流式呈现——图标 + 文件名（objectKey
- * 末段派生：uploads/{tenant}/{user}/name 形态的安全化产物名）+ 摘要短哈希 +
- * 「产物已生成」语义行。参照 ArtifactCard 形态（图标 + 文件名 + meta + 操作钮），
- * 下载/在线打开钮待后端 objectKey 读取端点（现 /api/files/{id} 是 UUID 归址，
- * 与存储 key 不同空间）接入后补——登记后端联动排期。
+ * 产物卡（审计 P2 + 后端联动批 4 完整形态）：图标 + 文件名 + mime/大小元信息 +
+ * 图片内联预览（fetch blob objectURL——`/api/files/{id}` 需 Bearer 头，img/a
+ * 标签带不了）+ 下载链接（blob `<a download>`——当轮 objectURL 有效；回放路径
+ * 同样可经 fileId fetch 重建）。下载/预览通道 = fileId 寻址（wire 事件扩展）；
+ * 缺席（旧事件形态）回落纯展示卡。参照 ArtifactCard 形态（图片预览点击放大）。
  */
+
+/** mime → 图标（文件语义分流：图片/代码/文本/PDF/zip/兜底附件盒）。 */
+function ArtifactIcon({ mime }: { mime?: string }) {
+  const m = mime ?? '';
+  const common = {
+    width: 14,
+    height: 14,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 2,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+  };
+  if (m.startsWith('image/')) {
+    // 图片：山与太阳框
+    return (
+      <svg {...common}>
+        <rect x="3" y="3" width="18" height="18" rx="2" />
+        <circle cx="8.5" cy="8.5" r="1.5" />
+        <path d="m21 15-5-5L5 21" />
+      </svg>
+    );
+  }
+  if (m.includes('pdf') || m.includes('sheet') || m === 'application/zip') {
+    // 文档：文件折角 + 行
+    return (
+      <svg {...common}>
+        <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+        <path d="M14 2v6h6" />
+        <path d="M9 13h6" />
+        <path d="M9 17h6" />
+      </svg>
+    );
+  }
+  // 代码/文本/兜底：代码括号文件
+  return (
+    <svg {...common}>
+      <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+      <path d="M14 2v6h6" />
+      <path d="m10 12-2 2 2 2" />
+      <path d="m14 12 2 2-2 2" />
+    </svg>
+  );
+}
+
+/** 字节数友好化（参照同款三档：B/KB/MB）。 */
+function sizeText(size?: number): string | null {
+  const s = Number(size ?? 0);
+  if (!s) return null;
+  if (s > 1048576) return `${(s / 1048576).toFixed(1)} MB`;
+  if (s > 1024) return `${(s / 1024).toFixed(1)} KB`;
+  return `${s} B`;
+}
+
 export function ArtifactCard(props: { item: ArtifactItem }) {
   const { item } = props;
-  const filename = item.objectKey.split('/').filter(Boolean).pop() || item.objectKey;
+  const filename = item.filename || item.objectKey.split('/').filter(Boolean).pop() || item.objectKey;
   const shortDigest = item.digest.slice(0, 12);
+  const isImage = (item.mime ?? '').startsWith('image/');
+  const hasFile = Boolean(item.fileId);
+  // 图片预览 objectURL（Bearer fetch → blob——img 标签带不了 Authorization 头；
+  // 组件卸载 revoke 防泄漏）。下载链接同 objectURL（当轮有效）
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!hasFile) return; // 无 fileId（旧事件形态）无下载/预览通道
+    let alive = true;
+    void (async () => {
+      try {
+        const { tokenStore } = await import('@/auth/tokenStore');
+        const token = tokenStore.accessToken;
+        const res = await fetch(`/api/files/${item.fileId}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!res.ok || !alive) return;
+        const blob = await res.blob();
+        if (alive) setUrl(URL.createObjectURL(blob));
+      } catch {
+        // 预览/下载通道失败静默——卡面回落纯展示（digest 锚仍在）
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [hasFile, item.fileId]);
+  useEffect(
+    () => () => {
+      if (url) URL.revokeObjectURL(url);
+    },
+    [url],
+  );
   return (
     <div
-      className="my-1.5 flex max-w-[88%] items-center gap-2.5 rounded-[var(--radius)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent)] bg-[var(--tool-bg)] px-3.5 py-2 text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)]"
+      className="my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent)] bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)]"
       data-testid="artifact-card"
     >
-      {/* 产物图标（淡 accent 底——盒装文件语义） */}
-      <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-[var(--accent-dim)] text-[var(--accent)]">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M21 8v13H3V8" />
-          <path d="M1 3h22v5H1z" />
-          <path d="M10 12h4" />
-        </svg>
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-xs font-bold text-[var(--text-h)]" title={item.objectKey}>
-          {filename}
+      {/* 图片产物内联预览（点击新标签页放大——blob URL 指向原字节） */}
+      {isImage && url ? (
+        <a href={url} target="_blank" rel="noreferrer" className="block border-b border-[var(--border)]">
+          <img
+            src={url}
+            alt={filename}
+            className="max-h-[320px] w-full cursor-zoom-in object-contain"
+            data-testid="artifact-preview"
+          />
+        </a>
+      ) : null}
+      <div className="flex items-center gap-2.5 px-3.5 py-2">
+        {/* 产物图标（mime 分流） */}
+        <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-[var(--accent-dim)] text-[var(--accent)]">
+          <ArtifactIcon mime={item.mime} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-xs font-bold text-[var(--text-h)]" title={filename}>
+            {filename}
+          </div>
+          <div className="text-[11px] text-[var(--muted)]" title={`摘要 ${item.digest}`}>
+            产物已生成{sizeText(item.size) ? ` · ${sizeText(item.size)}` : ''} · 摘要 {shortDigest}…
+          </div>
         </div>
-        <div className="text-[11px] text-[var(--muted)]" title={`摘要 ${item.digest}`}>
-          产物已生成 · 摘要 {shortDigest}…
-        </div>
+        {/* 下载钮（fileId 通道——blob objectURL 就绪后挂 <a download>；未就绪/无
+            fileId 不渲染不误导。当轮 objectURL 有效；回放路径 fetch 重建） */}
+        {hasFile && url ? (
+          <a
+            href={url}
+            download={filename}
+            className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2 py-0.5 text-[11px] text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            data-testid="artifact-download"
+            title="下载产物"
+          >
+            下载
+          </a>
+        ) : null}
       </div>
     </div>
   );

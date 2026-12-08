@@ -127,6 +127,15 @@ export interface ArtifactItem {
   objectKey: string;
   /** 内容摘要（SHA-256 hex——完整性标识） */
   digest: string;
+  /** 安全化文件名（后端联动批 4：wire 事件扩展——filename/mime/size/fileId）*/
+  filename?: string;
+  /** magic sniff mime（image/* 前端内联预览分流） */
+  mime?: string;
+  /** 字节数 */
+  size?: number;
+  /** attachments 行 UUID（/api/files/{id} 读取端点寻址键——Bearer fetch blob
+   * 预览/下载；缺席 = 旧事件形态无下载通道） */
+  fileId?: string;
 }
 
 export type UiItem =
@@ -604,9 +613,9 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         }),
       };
     case 'artifact_created':
-      // 产物卡落卡（审计 P2：此前 return state 注释"Task 8 组件消费"未落地）。
-      // wire 事件 {objectKey, digest} 前向消费——后端发送方未装配（事件恒不到，
-      // 卡面零侵入），前端就绪待产物生成链路接入
+      // 产物卡落卡（审计 P2 + 后端联动批 4 元信息扩展）：发送方已装配（写文件
+      // 工具成功响应产物桥抄送下发）——filename/mime/size/fileId 承载卡片渲染
+      // 与下载通道（objectKey 保留存储坐标锚）
       return {
         ...state,
         items: state.items.concat({
@@ -614,6 +623,10 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
           id: nextId('a'),
           objectKey: event.objectKey,
           digest: event.digest,
+          filename: event.filename,
+          mime: event.mime,
+          size: Number(event.size ?? 0),
+          fileId: event.fileId,
         }),
       };
     case 'steer_accepted':
@@ -1097,6 +1110,26 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             }
           }
         }
+        break;
+      }
+      case 'artifact': {
+        // 产物落库行回放（后端联动批 4：kind=artifact——实时/回放同源产物卡）
+        const m = (meta ?? {}) as Record<string, unknown>;
+        flushNarration();
+        const relPath = typeof m['path'] === 'string' ? (m['path'] as string) : '';
+        const name = relPath.split('/').filter(Boolean).pop() || undefined;
+        items.push({
+          kind: 'artifact',
+          id: `o-${ev.ordinal}`,
+          // 回放行的存储坐标缺席（meta 只带工作区相对 path）——objectKey 空、
+          // filename 由 path 末段派生（卡片渲染 filename 优先）
+          objectKey: '',
+          digest: typeof m['digest'] === 'string' ? (m['digest'] as string) : '',
+          filename: name,
+          mime: typeof m['mime'] === 'string' ? (m['mime'] as string) : undefined,
+          size: typeof m['size'] === 'number' ? m['size'] : undefined,
+          fileId: typeof m['fileId'] === 'string' ? (m['fileId'] as string) : undefined,
+        });
         break;
       }
       case 'run_error':

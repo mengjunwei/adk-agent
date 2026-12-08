@@ -30,6 +30,10 @@ pub struct Inner {
     pub skill: Option<Arc<skill::SkillAdminService>>,
     #[cfg(feature = "attachments")]
     pub artifacts: Option<Arc<artifact::ArtifactService>>,
+    /// 工具工作区根目录（后端联动批 4：产物抄送桥的读文件锚——write_file/
+    /// edit_file 响应的 path 是工作区相对路径；server-core 装配经
+    /// `tool_workspace_root()` 同源直填。None = 未装配产物桥抄送跳过）
+    pub tool_workspace_root: Option<std::path::PathBuf>,
     /// 审计检索挂点（Task 13 解除死路：类型归本 crate trait 面 `AuditQueryProvider`，
     /// audit crate 实现并经 server-core 直填——http-api 不反向依赖 audit crate）
     pub audit_query: Option<Arc<dyn crate::audit::AuditQueryProvider>>,

@@ -89,6 +89,7 @@ pub struct SessionEventRecord {
 /// read 返回类型的正式别名（接口契约名）。
 pub type SessionEvent = SessionEventRecord;
 
+#[derive(Clone)]
 pub struct TranscriptStore {
     db: db_core::Database,
     storage: storage::ObjectStorage,

@@ -84,9 +84,27 @@ pub enum SseEvent {
         used_before: u64,
         used_after: u64,
     },
+    /// 产物已生成（后端联动批 4 扩展：发送方装配 + 元信息字段）——write_file/
+    /// edit_file 成功后产物抄送对象存储随事件下发（装配层产物桥追加，非翻译层
+    /// 产物）。fileId 是 attachments 行 UUID——前端经既有 `/api/files/{id}` 读取
+    /// 端点（Bearer fetch → blob）预览/下载；objectKey 保留为存储坐标（排障锚）。
+    /// 事件同步落 session_events（kind=artifact）——回放侧产物卡同源。加字段非
+    /// 破坏不 bump PROTOCOL_VERSION（旧客户端未知字段忽略）。
     ArtifactCreated {
         object_key: String,
         digest: String,
+        /// 安全化文件名（路径末段——sanitize 后形态）
+        #[serde(default)]
+        filename: String,
+        /// magic sniff mime（image/* 供前端内联预览分流）
+        #[serde(default)]
+        mime: String,
+        /// 字节数
+        #[serde(default)]
+        size: u64,
+        /// attachments 行 UUID（`/api/files/{id}` 读取端点寻址键）
+        #[serde(default)]
+        file_id: String,
     },
     SteerAccepted {
         note: String,

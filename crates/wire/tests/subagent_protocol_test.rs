@@ -26,11 +26,8 @@ fn snapshot() -> SubagentSnapshot {
 #[test]
 fn protocol_version_is_four() {
     // v4 之后批次继续加变体（后端联动批 6 ApprovalResolved bump v5）——本断言
-    // 只锁"不低于子代理三变体引入的 v4"
-    assert!(
-        PROTOCOL_VERSION >= 4,
-        "子代理三变体随 v4 引入，后续批次只增不减，实际 {PROTOCOL_VERSION}"
-    );
+    // 锁定"子代理三变体随 v4 引入"的当轮事实（每轮 bump 由各批次断言同步）
+    assert_eq!(PROTOCOL_VERSION, 5, "子代理三变体 v4 → 批 6 起为 v5");
 }
 
 #[test]

@@ -178,6 +178,9 @@ async fn minimal_inner() -> (Inner, Uuid) {
         // 子代理域运行时挂点（Task 5）：夹具恒 None（subagents_route_test 经
         // set_subagents 注入）
         subagents: None,
+        // 工具工作区根（后端联动批 4）：夹具恒 None（产物桥抄送跳过——产物桥
+        // 用例自构造 Some 形态）
+        tool_workspace_root: None,
         test_storage: Some(mk_storage()),
         capabilities: vec!["agent".into(), "auth".into()],
         static_dir: None,

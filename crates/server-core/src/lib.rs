@@ -725,6 +725,9 @@ pub(crate) fn assemble_http_state(
         skill: ds.skill_svc.clone(),
         #[cfg(feature = "attachments")]
         artifacts: ds.artifacts.clone(),
+        // 工具工作区根（后端联动批 4：产物抄送桥读文件锚——tool_workspace_root
+        // 同源调用，attended 链 BusSink 产物桥与无人值守 forwarder 同锚防漂移）
+        tool_workspace_root: Some(tool_workspace_root()),
         #[cfg(feature = "audit")]
         audit_query: Some(audit_impl.clone() as _),
         audit: Some(audit_impl as _),
@@ -873,6 +876,9 @@ enum SubagentVariant {
 struct BusSubagentSink {
     bus: bus::EventBus,
     launches: Arc<subagent::LaunchStore>,
+    /// 子会话事件读取面（后端联动批 5：快照 toolCount/currentTool/diffStats
+    /// 统计派生——Arc 化共享跨 spawn）
+    transcript: Arc<transcript::TranscriptStore>,
 }
 
 impl BusSubagentSink {
@@ -880,6 +886,7 @@ impl BusSubagentSink {
     fn push(&self, record: &adk_core::SubagentRecord, variant: SubagentVariant) {
         let bus = self.bus.clone();
         let launches = self.launches.clone();
+        let transcript = self.transcript.clone();
         let record = record.clone();
         tokio::spawn(async move {
             let Ok(session) = uuid::Uuid::parse_str(&record.parent.session_id) else {
@@ -898,7 +905,11 @@ impl BusSubagentSink {
                 tracing::warn!(subagent = %record.id, "launch 行重建失败，子代理事件推送跳过");
                 return;
             };
-            let snapshot = http_api::routes::subagents::subagent_snapshot(&record, &launch);
+            // 子会话工具统计（后端联动批 5）：查询失败降级 None（快照其余字段
+            // 不受影响——与 REST 回读同一派生函数）
+            let stats = http_api::routes::subagents::subagent_tool_stats(&transcript, &record).await;
+            let snapshot =
+                http_api::routes::subagents::subagent_snapshot(&record, &launch, stats);
             let event = match variant {
                 SubagentVariant::Started => wire::SseEvent::SubagentStarted { subagent: snapshot },
                 SubagentVariant::Waiting => {
@@ -1040,6 +1051,8 @@ pub struct SubagentAssembly {
     pub steerer: Arc<dyn subagent::SessionSteerer>,
     /// 事件旁路 sink（BusSubagentSink——父会话频道 fire-and-forget）。
     pub sink: Arc<dyn subagent::SubagentEventSink>,
+    /// 子会话事件读取面（后端联动批 5：快照工具统计派生——Arc 共享跨消费方）。
+    pub transcript: Arc<transcript::TranscriptStore>,
     /// goal worker 注入的活跃钩子（registry 注册 + notice 标注组合）。
     pub activity_hook: Arc<dyn goal::RunActivityHook>,
     /// 子 run 本体存储（goal 装配共享传入——assemble_goal_for_serve 复用同一实例，
@@ -1070,6 +1083,8 @@ impl SubagentAssembly {
         http_api::routes::subagents::SubagentRuntime {
             host: self.host.clone(),
             launches: self.launches.clone(),
+            // 快照统计面（后端联动批 5：REST 回读与 SSE 推送同一派生函数）
+            transcript: Some(self.transcript.clone()),
         }
     }
 }
@@ -1135,9 +1150,16 @@ pub async fn assemble_subagent(
     }
     input.section.validate()?;
     let launches = Arc::new(subagent::LaunchStore::new(input.db.as_ref().clone()));
+    // 快照统计面 transcript（后端联动批 5：独立实例惯例——同 db/storage 句柄
+    // 数据互见）
+    let stats_transcript = Arc::new(transcript::TranscriptStore::new(
+        input.db.as_ref().clone(),
+        input.storage.clone(),
+    ));
     let sink: Arc<dyn subagent::SubagentEventSink> = Arc::new(BusSubagentSink {
         bus: input.bus,
         launches: launches.clone(),
+        transcript: stats_transcript.clone(),
     });
     // fork 复制臂 transcript（TranscriptStore 不可 Clone 惯例——host 独立实例，
     // 与 sessions 内部实例分离；同一 db 句柄 + 同后端数据互见）
@@ -1179,6 +1201,7 @@ pub async fn assemble_subagent(
         launches,
         steerer: input.steerer.clone(),
         sink,
+        transcript: stats_transcript.clone(),
         activity_hook,
         runs: input.runs.clone(),
         notice_max_chars: input.section.notice_max_chars,

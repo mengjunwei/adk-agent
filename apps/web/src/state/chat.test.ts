@@ -39,6 +39,9 @@ function snapSubagent(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
     task: '调查依赖问题',
     resultPreview: null,
     errorPreview: null,
+    toolCount: null,
+    currentTool: null,
+    diffStats: null,
     notifyParent: true,
     createdAt: '2026-12-06T00:00:00Z',
     updatedAt: '2026-12-06T00:00:00Z',
@@ -460,7 +463,7 @@ describe('applySseEvent 缺口事件', () => {
   });
 
   it('artifact_created 落产物卡、不改运行状态（审计 P2：原 return state 未消费已落地）', () => {
-    const s = applySseEvent(empty, { type: 'artifact_created', objectKey: 'k', digest: 'd' });
+    const s = applySseEvent(empty, { type: 'artifact_created', objectKey: 'k', digest: 'd', filename: 'k', mime: 'text/plain', size: 1n, fileId: 'f' } as SseEvent);
     expect(s.items).toHaveLength(1);
     expect(s.items[0]?.kind).toBe('artifact');
     expect(s.running).toBe(false);
@@ -1969,18 +1972,43 @@ describe('chatReducer artifact_created 产物卡（审计 P2）', () => {
       type: 'artifact_created',
       objectKey: 'uploads/t1/u1/report-final.png',
       digest: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
-    });
+      filename: 'report-final.png',
+      mime: 'image/png',
+      size: 2048n,
+      fileId: 'file-9',
+    } as SseEvent);
     const a = s.items[0];
     expect(a?.kind).toBe('artifact');
     if (a?.kind === 'artifact') {
       expect(a.objectKey).toBe('uploads/t1/u1/report-final.png');
       expect(a.digest).toBe('a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90');
+      // 后端联动批 4：元信息扩展承载（filename/mime/size/fileId——渲染与下载通道）
+      expect(a.filename).toBe('report-final.png');
+      expect(a.mime).toBe('image/png');
+      expect(a.size).toBe(2048);
+      expect(a.fileId).toBe('file-9');
     }
   });
 
   it('多次 artifact 事件落多卡（幂等无去重语义——每事件一产物）', () => {
-    let s = applySseEvent(empty, { type: 'artifact_created', objectKey: 'u/a.png', digest: 'aa' });
-    s = applySseEvent(s, { type: 'artifact_created', objectKey: 'u/b.txt', digest: 'bb' });
+    let s = applySseEvent(empty, {
+      type: 'artifact_created',
+      objectKey: 'u/a.png',
+      digest: 'aa',
+      filename: 'a.png',
+      mime: 'image/png',
+      size: 1n,
+      fileId: 'f-a',
+    } as SseEvent);
+    s = applySseEvent(s, {
+      type: 'artifact_created',
+      objectKey: 'u/b.txt',
+      digest: 'bb',
+      filename: 'b.txt',
+      mime: 'text/plain',
+      size: 2n,
+      fileId: 'f-b',
+    } as SseEvent);
     expect(s.items.filter((it) => it.kind === 'artifact')).toHaveLength(2);
   });
 });
@@ -2295,6 +2323,39 @@ describe('审批超时终态推送（后端联动批 6）：approval_resolved �
       expect(card.phase).toBe('settled');
       expect(card.decision).toBe('denied');
       expect(card.resultSummary).toContain('审批超时');
+    }
+  });
+});
+
+describe('产物卡回放（后端联动批 4）：artifact 落库行同源', () => {
+  it('artifact 落库行回放产物卡（path 末段派生 filename + fileId/mime/size 承载）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'artifact',
+        role: 3,
+        text: 'report.md',
+        meta: {
+          fileId: 'file-rp',
+          digest: 'dd001122',
+          mime: 'text/markdown',
+          size: 256,
+          path: 'docs/report.md',
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:00:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const card = items[0];
+    expect(card?.kind).toBe('artifact');
+    if (card?.kind === 'artifact') {
+      expect(card.filename).toBe('report.md');
+      expect(card.fileId).toBe('file-rp');
+      expect(card.mime).toBe('text/markdown');
+      expect(card.size).toBe(256);
+      expect(card.digest).toBe('dd001122');
     }
   });
 });

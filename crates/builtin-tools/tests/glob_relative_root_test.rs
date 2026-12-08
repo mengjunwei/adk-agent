@@ -10,13 +10,13 @@
 //! root 形态若被改回相对，或 relativize 兜底被移除，此处翻红。
 #![cfg(windows)]
 
-use std::sync::{Arc, Mutex};
-
-static CWD_LOCK: Mutex<()> = Mutex::new(());
+use std::sync::Arc;
 
 #[tokio::test]
 async fn glob_and_grep_survive_relative_root() {
-    let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // （clippy await-holding 修正：原 CWD_LOCK std MutexGuard 跨 await——本测试
+    // 是独立测试文件的单 tokio 任务（cwd 全程独占），std 锁防不住 async 竞争
+    // 且再无并发消费方——移除，cwd 互斥语义由测试进程独立性承担）
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
     let prev = std::env::current_dir().unwrap_or_else(|e| panic!("cwd: {e}"));
     std::env::set_current_dir(dir.path()).unwrap_or_else(|e| panic!("chdir: {e}"));
@@ -35,7 +35,7 @@ async fn glob_and_grep_survive_relative_root() {
         )),
     );
     let ctx: Arc<dyn adk_core::ToolContext> =
-        Arc::new(StubCtx::default());
+        Arc::new(StubCtx {});
 
     let glob = tools
         .iter()
