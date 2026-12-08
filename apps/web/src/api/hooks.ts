@@ -13,7 +13,12 @@ export function useSession(
   const dispatch = useChatDispatch();
   // 偏差说明：brief 原稿用 useRef 存 session 并在 render 期读 ref.current，
   // 违反 react-hooks/refs（v7）规则，按等价行为改用 useState。
-  const [session, setSession] = useState<SessionDto | null>(null);
+  // 装载结果带 sessionId 键（P1 审计 #4）：切换会话时旧装载结果按键失配归 null
+  // ——不闪旧会话标题（渲染期判别，effect 内无需同步 setState）
+  const [loaded, setLoaded] = useState<{ sid: string; dto: SessionDto | null }>({
+    sid: '',
+    dto: null,
+  });
   // 偏差说明：brief 的 useReload 自定义 hook（含文件中部 import）与 hooks lint 冲突，
   // 按 brief 注释授权内联为单个 useState 计数器，行为不变。
   const [tick, setTick] = useState(0);
@@ -21,10 +26,9 @@ export function useSession(
   useEffect(() => {
     // 切换即归零（P1 审计 #4）：effect body 同步 dispatch，切换首帧就是骨架屏
     //（回放请求在途期间不残留上一会话的 items/loaded——旧内容既可见又可操作的
-    // 过渡态缺陷根治）；session 同清（标题回落会话 id 兜底，不闪旧会话标题）。
-    // tick 重装载同口径：重新装载期清空+骨架，回包后重建
+    // 过渡态缺陷根治）；session 标题经装载结果键判别同口径归零。tick 重装载同
+    // 口径：重新装载期清空+骨架，回包后重建
     dispatch({ type: 'session_switching' });
-    setSession(null);
     let alive = true;
     void (async () => {
       try {
@@ -34,7 +38,7 @@ export function useSession(
           `/api/sessions/${sessionId}/events?cursor=`,
         );
         if (!alive) return;
-        setSession(dto);
+        setLoaded({ sid: sessionId, dto });
         dispatch({ type: 'reset', items: replayToItems(page.items) });
       } catch {
         // 装载失败终态：loaded 置位收骨架屏，MessageList 渲染错误横幅
@@ -46,7 +50,8 @@ export function useSession(
       alive = false;
     };
   }, [client, sessionId, dispatch, tick]);
-  return { session, reload };
+  // 会话键失配（切换在途/装载失败未回填）→ null：标题回落会话 id 兜底
+  return { session: loaded.sid === sessionId ? loaded.dto : null, reload };
 }
 
 /**
