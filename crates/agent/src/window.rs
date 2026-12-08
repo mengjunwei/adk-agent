@@ -5,7 +5,7 @@
 //!   多会话并发 run 时为"最近一次 assemble 的窗口"，best-effort，登记于工具文档）。
 //! - `USAGE_SEED_KEY`：pump 出口把 provider 上报的 token 占用持久化到 session
 //!   state（append_event 携带 state_delta → codec 行落库 → 下次 load 重放），
-//!   下个 run 的预压缩器读它——跨进程/重启存活（优于 cortex 进程内 SharedWindowState）。
+//!   下个 run 的预压缩器读它——跨进程/重启存活（优于参照实现进程内 SharedWindowState）。
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 

@@ -1,5 +1,5 @@
 //! board_subscriptions：订阅关系（PK 四列；target_kind SMALLINT+CHECK 迁移建；
-//! 无 FK——高频写清路径不做引用完整性，cortex 同款）。
+//! 无 FK——高频写清路径不做引用完整性，参照实现同款）。
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]

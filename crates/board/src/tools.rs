@@ -48,7 +48,7 @@ struct BoardTool {
     op: String,
 }
 
-/// 工具描述（静态文本，供 Tool::description 返回引用；逐字对齐 cortex，参数名引用按本项目改写）。
+/// 工具描述（静态文本，供 Tool::description 返回引用；逐字对齐参照实现，参数名引用按本项目改写）。
 fn description_of(op: &str) -> &'static str {
     match op {
         "create_channel" => {

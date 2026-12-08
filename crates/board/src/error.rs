@@ -1,4 +1,4 @@
-//! board 域错误（cortex BoardError 同款三态）。
+//! board 域错误（参照实现 BoardError 同款三态）。
 use util::AppError;
 
 #[derive(Debug)]

@@ -1,5 +1,5 @@
 //! 信封渲染：CHANNEL_POST 通知文本（preview 超 1024B 头尾保留 + read_post 提示，
-//! cortex mod.rs:278-294 同款）。
+//! 参照实现 mod.rs:278-294 同款）。
 pub const ENVELOPE_PREVIEW_MAX_BYTES: usize = 1024;
 
 /// 频道帖信封：`[board/{channel}] {author} posted a new message: {preview}` 形态。

@@ -1,4 +1,4 @@
-//! BoardStore：board 域全部 SQL（cortex mod.rs 平移，sea-orm + 原生语句分派）。
+//! BoardStore：board 域全部 SQL（参照实现 mod.rs 平移，sea-orm + 原生语句分派）。
 //!
 //! 投递 at-most-once 按后端分派（评审必修项）：PG 单语句 SKIP LOCKED RETURNING；
 //! SQLite/MySQL 事务内两步（先标后读，单写池/BEGIN 排队保证原子）。失败姿态统一
@@ -17,14 +17,14 @@ use db_entities::{
 use crate::error::{BoardError, BoardResult};
 use crate::identity::{BoardIdentity, is_valid_channel_name};
 
-/// 分页默认/上限（cortex mod.rs:44-47）
+/// 分页默认/上限（参照实现 mod.rs:44-47）
 pub const DEFAULT_PAGE_LIMIT: u32 = 20;
 /// 帖子负载上限 64KiB（应用层校验）
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 /// pending 每轮注入上限
 pub const DRAIN_LIMIT_DEFAULT: u32 = 8;
 
-/// 发帖目的地三态（cortex PostDestination 同款）。
+/// 发帖目的地三态（参照实现 PostDestination 同款）。
 #[derive(Debug, Clone)]
 pub enum PostDestination {
     /// 已存在频道（不存在报 Invalid）
@@ -157,7 +157,7 @@ impl BoardStore {
         self.db.backend()
     }
 
-    /// 幂等取/建用户板（INSERT ON CONFLICT DO NOTHING + SELECT 读回，cortex :593-614）。
+    /// 幂等取/建用户板（INSERT ON CONFLICT DO NOTHING + SELECT 读回，参照实现 :593-614）。
     pub async fn ensure_user_board(&self, identity: &BoardIdentity) -> BoardResult<Uuid> {
         let board_id = Uuid::now_v7();
         let model = db_entities::board::boards::ActiveModel {
@@ -270,7 +270,7 @@ impl BoardStore {
         self.insert_post(input, true).await
     }
 
-    /// 发帖核心（cortex insert_post :1138-1316 平移）。
+    /// 发帖核心（参照实现 insert_post :1138-1316 平移）。
     async fn insert_post(&self, input: PostIn, is_append: bool) -> BoardResult<PostMeta> {
         if input.payload.len() > MAX_PAYLOAD_BYTES {
             return Err(BoardError::Invalid(format!(
@@ -335,7 +335,7 @@ impl BoardStore {
             }
         };
 
-        // 指纹 JSON（append 加前缀；cortex mod.rs:370-379 同字段集）
+        // 指纹 JSON（append 加前缀；参照实现 mod.rs:370-379 同字段集）
         let tag = if is_append { "append:" } else { "" };
         let request_json = serde_json::json!({
             "destination": tag.to_string() + &match &input.destination {
@@ -427,7 +427,7 @@ impl BoardStore {
         // 投递（非 duplicated 非 append；计划 §4 通知行：订阅者 − opt_out − 作者
         // + named 点名去重）——pending 表是事实源（恒先落），分派钩子随后逐目标
         // 回调（B4-b 三态分派在 server-core 侧）。投递失败 warn 不回滚帖子：
-        // 板是协作协议事实源，通知 best-effort（cortex 同款）。
+        // 板是协作协议事实源，通知 best-effort（参照实现同款）。
         if !duplicated && !is_append {
             let author_session = input.identity.session_id.to_string();
             let targets = self
@@ -479,7 +479,7 @@ impl BoardStore {
 
     /// 通知目标解析（计划 §4 通知行）：频道订阅 + 线程订阅（root 帖）− opt_out
     /// − 作者 + named 点名去重。**同用户校验保留**（点名目标经 sessions 表
-    /// 验证与作者同 owner——防跨用户点名注入，cortex resolve_notify_route 同款
+    /// 验证与作者同 owner——防跨用户点名注入，参照实现 resolve_notify_route 同款
     /// 防线；校验不过静默跳过 + warn）。查询失败降级为空集（投递 best-effort）。
     async fn notify_targets(
         &self,

@@ -1,5 +1,5 @@
 //! board 域迁移（二期 board P4，best-practices §12.5）：6 表 + 2 序列。
-//! 表结构平移 cortex board（跨会话用户消息板，订阅制 + opt_out + at-most-once 投递），
+//! 表结构平移参照实现 board（跨会话用户消息板，订阅制 + opt_out + at-most-once 投递），
 //! 剥离项：agent 身份值语义退化为 session_id 单段、pending kind 收敛单值（CHECK 留扩展位）。
 //! 三库分支点：seq 自增形态（PG IDENTITY / MySQL AUTO_INCREMENT / SQLite AUTOINCREMENT）
 //! 与 partial 索引（PG/SQLite 支持 WHERE，MySQL 用普通索引替代）。
@@ -143,7 +143,7 @@ fn create_board_subscription_opt_outs(backend: DatabaseBackend) -> String {
     subscription_table(backend, "board_subscription_opt_outs")
 }
 
-/// board_subscriptions：订阅关系（无 FK——高频写清路径不做引用完整性，cortex 同款）。
+/// board_subscriptions：订阅关系（无 FK——高频写清路径不做引用完整性，参照实现同款）。
 fn create_board_subscriptions(backend: DatabaseBackend) -> String {
     subscription_table(backend, "board_subscriptions")
 }

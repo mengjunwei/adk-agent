@@ -1,5 +1,5 @@
 //! FC/FR 配对归一化（best-practices §2.4，P1-2）：请求级 before_model 清理，
-//! 规则移植自 cortex mod.rs:213-301 并适配 adk Part 字段（FR 的 name 在
+//! 规则移植自参照实现 mod.rs:213-301 并适配 adk Part 字段（FR 的 name 在
 //! function_response 内层）。产物不持久化（Continue 仅替换本次请求）。
 use adk_core::types::FunctionResponseData;
 use adk_core::{Content, Part};

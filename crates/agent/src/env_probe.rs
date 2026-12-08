@@ -1,4 +1,4 @@
-//! 启动探测 runtime 存在性（environment 层数据源，cortex env_probe 裁剪版）：
+//! 启动探测 runtime 存在性（environment 层数据源，参照实现 env_probe 裁剪版）：
 //! python/node/git --version 各 2s 超时、失败跳过；进程级 OnceCell 缓存——探测
 //! 一次，结果在进程生命周期内 stable（不击穿 instruction 缓存前缀）。刻意只报
 //! 「有哪些 runtime + 版本」，不枚举具体能力（pip 包/库可否 import）——对齐

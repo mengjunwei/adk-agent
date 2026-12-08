@@ -364,12 +364,12 @@ pub struct AppConfig {
 }
 
 /// board 域配置（二期 board P4）：开关语义只控制板工具与消费注入
-///（pending 通道与板域整体缺席的粒度权衡，登记 deviations——cortex 为
+///（pending 通道与板域整体缺席的粒度权衡，登记 deviations——参照实现为
 /// "pending 恒用"三粒度）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct BoardSection {
-    /// 板工具 + 消费注入总开关（默认关闭，cortex BoardConfig.enabled 默认 false 同款）
+    /// 板工具 + 消费注入总开关（默认关闭，参照实现 BoardConfig.enabled 默认 false 同款）
     pub enabled: bool,
     /// 实时通知自动消费档（B4-b §9.3）：Auto=空闲+在线自动 enqueue 消费 run；
     /// NotifyOnly=只推 BoardMessageArrived 提示，消费由用户发起下一 run 时 drain

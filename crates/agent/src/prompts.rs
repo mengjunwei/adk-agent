@@ -1,4 +1,4 @@
-//! 默认基础指令（BASE_INSTRUCTION，裁剪版——对齐 cortex base_instruction.md，
+//! 默认基础指令（BASE_INSTRUCTION，裁剪版——对齐参照实现 base_instruction.md，
 //! 按本项目工具面适配：File Downloads 的 ARTIFACT marker 机制未实现故裁剪、
 //! Shell Commands 建议改写为专用工具指引）。落位 static_instruction 语义层
 //!（永不模板化，命中厂商缓存后边际成本≈0）。
@@ -61,9 +61,9 @@ Before deciding the task is done, verify against actual results:
 - Treat uncertain or partial results as not done. Keep working until verified.
 - Do not claim completion based on intent alone.";
 
-/// environment 静态层（cortex prompt.rs:163-198 裁剪版——P0a/p1 笔记 2026-12-06）：
+/// environment 静态层（参照实现 prompt.rs:163-198 裁剪版——P0a/p1 笔记 2026-12-06）：
 /// OS + 默认 shell + 工作区根锚点 + runtime 存在性清单。**裁剪两项**（deviations
-/// 登记）：cortex 的本地服务提示（依赖 expose_port 工具——本项目无此工具）、
+/// 登记）：参照实现的本地服务提示（依赖 expose_port 工具——本项目无此工具）、
 /// volatile 时间层（无 per-request instruction 通道且时间价值低易击穿缓存）。
 /// cwd 行**补回**（O-2 真机误判根治）：当初裁剪理由「多租户会话无固定 workspace」
 /// 已随 tool_workspace_root（dadfa8）落地失效——工作区根是文件/命令工具可见世界
@@ -131,7 +131,7 @@ pub async fn compose_instruction(base: &str) -> String {
     s
 }
 
-/// 压缩摘要引导行（cortex templates/compact/summary_prefix.md 基底 + Claude Code
+/// 压缩摘要引导行（参照项目 templates/compact/summary_prefix.md 基底 + Claude Code
 /// 压缩回注骨架四句——P0a 笔记 2026-12-06 蓝本）：替换历史时作为 user-role 条目
 /// 首行，告知模型接续既有工作，并锁定四条安全边界——摘要非新指令 / 跨会话消息
 /// 非用户本人（board 投递场景防越权放大）/ 一次性批准只覆盖原动作 / 占位符
@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn compact_summary_prefix_verbatim() {
-        // cortex 基底锚点（开头不变——history_compactor_test 的 starts_with 断言依赖）
+        // 参照实现基底锚点（开头不变——history_compactor_test 的 starts_with 断言依赖）
         assert!(COMPACT_SUMMARY_PREFIX.starts_with("Another language model started"));
         assert!(COMPACT_SUMMARY_PREFIX.contains("your own analysis:"));
         // Claude Code 压缩回注骨架四句锚点（P0a 笔记 2026-12-06）：

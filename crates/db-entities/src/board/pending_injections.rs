@@ -1,5 +1,5 @@
 //! pending_injections：待注入通知队列（at-most-once 投递核心；无 FK——高频写清
-//! 路径不做引用完整性，cortex 同款）。kind 收敛单值 1（board_post；CHECK 留扩展位，
+//! 路径不做引用完整性，参照实现同款）。kind 收敛单值 1（board_post；CHECK 留扩展位，
 //! 二期子代理树区分 kind 时改 CHECK 零迁移）。consumed_at NULL=未消费。
 use sea_orm::entity::prelude::*;
 

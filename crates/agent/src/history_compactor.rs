@@ -12,7 +12,7 @@ use adk_core::intra_compaction::{estimate_content_tokens, render_part_for_summar
 use adk_core::{CallbackContext, Content, FinishReason, HistoryProcessor, Llm, LlmRequest, Part};
 use futures::StreamExt;
 
-/// 默认摘要 prompt 模板（须含 {conversation_history}；cortex COMPACT_PROMPT 基底 +
+/// 默认摘要 prompt 模板（须含 {conversation_history}；参照实现 COMPACT_PROMPT 基底 +
 /// Claude Code 压缩体系升级——P0a 笔记 2026-12-06 蓝本）：no-tools guard（禁
 /// 工具 + 后果声明）+ keep_recent 范围声明（保留段不进 prompt、不得摘要）+
 /// 6 段结构化骨架（安全约束 verbatim 保留 / 跨会话归属护栏 / 试过无效单列 /
@@ -194,7 +194,7 @@ async fn compact_history(
         return Ok(history);
     }
 
-    // ⑥ 替换 = 摘要引导行（cortex COMPACT_SUMMARY_PREFIX 逐字，user-role）+ 保留段；
+    // ⑥ 替换 = 摘要引导行（参照实现 COMPACT_SUMMARY_PREFIX 逐字，user-role）+ 保留段；
     // preamble 前置。摘要语言由摘要 LLM 按会话语言自主（模板不限定）。
     let mut out = Vec::with_capacity(preamble.len() + 1 + kept.len());
     out.extend_from_slice(preamble);

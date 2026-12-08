@@ -22,7 +22,7 @@
 //! | adk-skill `vertex-skill-registry` feature | **不开**——Google Vertex 云绑定只读客户端 | 与平台多租户自托管形态不符 |
 //! | `ContextCoordinator` 三段管线 | **V1 不接**——SkillToolset 已覆盖选择+校验+绑定闭环 | 同构能力，避免双入口 |
 //! | slash commands | **不做**——wire + 前端解析约定，随前端批次 | best-practices §5 明确切割 |
-//! | cortex skills_catalog.md 三段式注入 | **不做**——catalog 常驻前缀方案挂账（缓存命中率需求出现再评估） | best-practices 决策点 + §180 |
+//! | 参照实现 skills_catalog.md 三段式注入 | **不做**——catalog 常驻前缀方案挂账（缓存命中率需求出现再评估） | best-practices 决策点 + §180 |
 //! | 前端管理页 | **不做**——管理 API 保留（D6 同款） | 设计文档 §4.1 MCP 行先例 |
 //!
 //! ============ 存储裁定 ============

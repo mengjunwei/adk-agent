@@ -1,5 +1,5 @@
 //! board_channels：板内频道（PK (board_id,name)；name_search 小写列应用层维护）。
-//! created_by = 发帖者 session_id（cortex 的 {thread_id}::{agent_path} 剥离为单段）。
+//! created_by = 发帖者 session_id（参照实现的 {thread_id}::{agent_path} 剥离为单段）。
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]

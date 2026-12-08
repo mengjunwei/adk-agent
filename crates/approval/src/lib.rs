@@ -205,7 +205,7 @@ pub fn fingerprint_of(cmd: &str) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// plain 词法（cortex plain_shell_words 同款口径）：全部 token 仅含
+/// plain 词法（参照实现 plain_shell_words 同款口径）：全部 token 仅含
 /// ASCII 字母数字与 `+-_./:=,+@%` 且首词不含 `=` 才返回 Some(words)；
 /// 任一 token 含引号/管道/元字符/非 ASCII 即整体失格（None）——词级前缀
 /// 匹配的前置防线，`git status; curl evil | sh` 类命令在此直接出局。

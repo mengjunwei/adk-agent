@@ -71,7 +71,7 @@ pub async fn precompact_if_needed(
         .and_then(|v| v.get("total").and_then(|t| t.as_i64()));
     let seed_est = seed_total.map(|t| t.max(0) as u64).unwrap_or(0);
 
-    // ④ 窗口失配检测（cortex setup.rs 等价）：种子记的窗口 != 本次窗口 → warn，
+    // ④ 窗口失配检测（参照实现 setup.rs 等价）：种子记的窗口 != 本次窗口 → warn，
     //    仍取 max（新窗口可能已超阈值，压缩立即触发是正确行为）
     let seed_window = sess
         .state()

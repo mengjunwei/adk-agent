@@ -8,7 +8,7 @@
 //! 3. 为孤立 FC 补占位 FR（`{"error":"[aborted: ...]"}`），空 id 先回写合成 id
 //!    `call_s{nonce}_{n}`（防 wire 层 `call_{name}` 兜底撞名）。
 //!
-//! 规则移植自 cortex mod.rs:213-301，adk 适配差异：FR 的工具名在
+//! 规则移植自参照实现 mod.rs:213-301，adk 适配差异：FR 的工具名在
 //! `function_response.name`（part 顶层无 name 字段）。
 use adk_core::types::FunctionResponseData;
 use adk_core::{Content, Part};
@@ -20,7 +20,7 @@ fn nonce_prefix() -> String {
     uuid::Uuid::now_v7().simple().to_string()[..8].to_string()
 }
 
-/// 合成工具调用 id：`call_s{nonce}_{n}`（对标 cortex llm/mod.rs:31-45；
+/// 合成工具调用 id：`call_s{nonce}_{n}`（对标参照实现 llm/mod.rs:31-45；
 /// 前缀 call_s 与供应商 call_xxx/toolu_xxx 区分，便于日志辨认合成占位）。
 fn next_synthetic_call_id(nonce: &str, n: usize) -> String {
     format!("call_s{nonce}_{n}")

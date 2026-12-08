@@ -1,4 +1,4 @@
-//! 板身份（D9 剥离版）：cortex 的 `{thread_id}::{agent_path}` 两段身份退化为
+//! 板身份（D9 剥离版）：参照实现的 `{thread_id}::{agent_path}` 两段身份退化为
 //! `session_id` 单段——板的一切读写收束到构建期绑定的身份，工具无法伪造。
 use uuid::Uuid;
 
@@ -6,7 +6,7 @@ use uuid::Uuid;
 pub struct BoardIdentity {
     pub user_id: Uuid,
     pub tenant_id: Uuid,
-    /// 发帖/订阅者会话（cortex 的 thread_id + agent_path 剥离合并）
+    /// 发帖/订阅者会话（参照实现的 thread_id + agent_path 剥离合并）
     pub session_id: Uuid,
 }
 
@@ -17,7 +17,7 @@ impl BoardIdentity {
     }
 }
 
-/// 频道名合法性：`[a-z0-9_-]{1,64}`（cortex mod.rs:61-67 同款）。
+/// 频道名合法性：`[a-z0-9_-]{1,64}`（参照实现 mod.rs:61-67 同款）。
 pub fn is_valid_channel_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name

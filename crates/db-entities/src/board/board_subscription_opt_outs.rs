@@ -1,5 +1,5 @@
 //! board_subscription_opt_outs：退订记录（抵消 post 自动订阅；结构与订阅表同构；
-//! 无 FK——cortex 同款）。
+//! 无 FK——参照实现同款）。
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
