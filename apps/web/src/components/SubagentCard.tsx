@@ -37,7 +37,7 @@ export function SubagentCard(props: SubagentCardProps) {
   const foldable = result !== null && result.length > PREVIEW_FOLD;
   return (
     <div
-      className="border-b border-[var(--border)] bg-[var(--card)] px-4 py-2"
+      className="my-1.5 max-w-[88%] rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-4 py-2 transition-colors duration-150 hover:border-[var(--border-hover)]"
       data-testid="subagent-card"
     >
       <div className="flex items-center gap-2">
