@@ -1415,3 +1415,62 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
     );
     llm::test_support::reset_default();
 }
+
+/// 评审 I-3（直替验收补锁）："租约 acquire → None → 4002 Conflict"连接段（service.rs
+/// run ①）。夹具先经同一桥接为会话占坑（模拟首 run 持有中），再以另一发起用户发起
+/// 第二 run：桥接 current 门返回 None，调用方必须精确归 4002 会话冲突
+/// （ErrorCode::SESSION_CONFLICT）；且失败 run 不得触碰持有者 guard（第三者仍被挡
+/// ——若失败路径误释放，第三者会放行进装配段归 4301 模型不可用，断言即分叉探针）。
+#[tokio::test]
+async fn run_with_held_session_lease_returns_conflict_4002() {
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let tenant = uuid::Uuid::now_v7();
+    let holder = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    seed_tenant_and_user(&deps.db, tenant, holder).await;
+    create_session(&deps.sessions, tenant, holder, session).await;
+    // 占坑：同桥接先取 guard（600s 与生产 LEASE_TTL 同量级——持有者身份即首 run 发起用户）
+    deps.leases
+        .acquire(session, holder, Duration::from_secs(600))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("空闲会话占坑必须成功"));
+    let svc = AgentService::new(deps);
+    let mut sink = SharedSink::default();
+    let res = svc
+        .run(
+            tenant,
+            uuid::Uuid::now_v7(), // 第二 run 发起用户（会话已被占用）
+            session,
+            run_input("run-4002", "你好"),
+            &mut sink,
+        )
+        .await;
+    let err = res.err().unwrap_or_else(|| panic!("会话被占用时 run 必须失败"));
+    let env: util::ErrorEnvelope = (&err).into();
+    assert_eq!(
+        env.code,
+        util::ErrorCode::SESSION_CONFLICT,
+        "租约 acquire None 必须精确归 4002 会话冲突"
+    );
+    // 失败 run 不误伤：持有者 guard 未被释放，第三者再试仍 4002
+    let res2 = svc
+        .run(
+            tenant,
+            uuid::Uuid::now_v7(),
+            session,
+            run_input("run-4002b", "你好"),
+            &mut sink,
+        )
+        .await;
+    let err2 = res2
+        .err()
+        .unwrap_or_else(|| panic!("持有未释放时第三者 run 必须仍冲突"));
+    let env2: util::ErrorEnvelope = (&err2).into();
+    assert_eq!(
+        env2.code,
+        util::ErrorCode::SESSION_CONFLICT,
+        "第三者 run 仍 4002（失败路径未误释放持有者 guard）"
+    );
+}
