@@ -6,6 +6,7 @@ import {
   replayToItems,
   RUN_HELD_REASON,
   stripContinuationDirective,
+  stripGoalCompletePrefix,
   type ChatState,
 } from '@/state/chat';
 import type { EventDto, SseEvent, SubagentSnapshot } from '@/api/types';
@@ -2188,6 +2189,19 @@ describe('无人值守续跑指令剥离（追加批 B）', () => {
     expect(stripContinuationDirective('')).toBe('');
   });
 
+  it('多行 objective 跨行捕获（评审 M-2 顺手修）：目标全文呈现非首行截断', () => {
+    const multiline = [
+      '[Unattended continuation] Continue pursuing the following objective until it is complete or the budget is exhausted; do not invent new tasks.',
+      'Objective: 第一行目标：修复构建',
+      '第二行目标：回归全量测试',
+      'Progress: 320 tokens consumed; 680 tokens of budget remaining',
+      'Continue executing.',
+    ].join('\n');
+    expect(stripContinuationDirective(multiline)).toBe(
+      '第一行目标：修复构建\n第二行目标：回归全量测试',
+    );
+  });
+
   it('指令行缺 Objective 段（格式漂移防御）→ 空串整行不渲染，机制文本零泄漏', () => {
     const stripped = stripContinuationDirective(
       '[Unattended continuation] Continue pursuing the following objective.',
@@ -2206,6 +2220,102 @@ describe('无人值守续跑指令剥离（追加批 B）', () => {
       },
     ];
     expect(replayToItems(events)).toHaveLength(0);
+  });
+});
+
+describe('GOAL_COMPLETE 协议前缀剥离（评审 I-4：assistant 气泡双通道）', () => {
+  const announce = 'GOAL_COMPLETE: 目标已达成，无待办事项';
+
+  it('剥前缀显一句话摘要；非前缀/空串原样（协议字面量保留字零误伤）', () => {
+    expect(stripGoalCompletePrefix(announce)).toBe('目标已达成，无待办事项');
+    expect(stripGoalCompletePrefix('普通回复正文')).toBe('普通回复正文');
+    expect(stripGoalCompletePrefix('GOAL_COMPLETE:')).toBe('');
+    expect(stripGoalCompletePrefix('')).toBe('');
+    // 前缀非开头的正文提及不剥（避免误吞正文）
+    expect(stripGoalCompletePrefix('结论：GOAL_COMPLETE: 不是正文开头')).toBe(
+      '结论：GOAL_COMPLETE: 不是正文开头',
+    );
+  });
+
+  it('回放通道：宣告轮 assistant 行剥前缀显摘要，机器协议文本零泄漏', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 2,
+        text: announce,
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    const msg = items[0];
+    expect(msg?.kind).toBe('message');
+    if (msg?.kind === 'message') {
+      expect(msg.text).toBe('目标已达成，无待办事项');
+      expect(msg.text).not.toContain('GOAL_COMPLETE');
+    }
+  });
+
+  it('回放通道：纯前缀行（剥后空）不渲染（空气泡守卫）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 2,
+        text: 'GOAL_COMPLETE:',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:00Z',
+      },
+    ];
+    expect(replayToItems(events)).toHaveLength(0);
+  });
+
+  it('流式通道：前缀逐帧成形期间不闪现协议字符，完整命中后剥前缀显摘要', () => {
+    // 逐字符 delta 注入宣告轮（前缀跨帧到达——真实流式形态）
+    const pieces = ['GOA', 'L_COM', 'PLETE', ': 目', '标已达成'];
+    let s = empty;
+    for (const piece of pieces) {
+      s = applySseEvent(s, { type: 'text_delta', delta: piece });
+      const last = s.items[s.items.length - 1];
+      // 每一帧都不出现不完整协议字符（待定期隐藏，无 GOA/G 前缀闪现）
+      if (last?.kind === 'message') {
+        expect(last.text.startsWith('G')).toBe(false);
+        expect(last.text).not.toContain('GOAL_');
+      }
+    }
+    const last = s.items[s.items.length - 1];
+    expect(last?.kind).toBe('message');
+    if (last?.kind === 'message') {
+      expect(last.text).toBe(' 目标已达成'.trimStart());
+      expect(last.text).not.toContain('GOAL_COMPLETE');
+    }
+  });
+
+  it('流式通道：普通文本逐帧原样聚合（前缀判定失配零影响）', () => {
+    let s = empty;
+    for (const piece of ['你', '好', '，世', '界']) {
+      s = applySseEvent(s, { type: 'text_delta', delta: piece });
+    }
+    const last = s.items[s.items.length - 1];
+    expect(last?.kind).toBe('message');
+    if (last?.kind === 'message') {
+      expect(last.text).toBe('你好，世界');
+    }
+  });
+
+  it('流式通道：首帧即完整前缀+摘要（单帧宣告形态）剥前缀显摘要', () => {
+    const s = applySseEvent(empty, { type: 'text_delta', delta: announce });
+    const last = s.items[s.items.length - 1];
+    expect(last?.kind).toBe('message');
+    if (last?.kind === 'message') {
+      expect(last.text).toBe('目标已达成，无待办事项');
+    }
   });
 });
 

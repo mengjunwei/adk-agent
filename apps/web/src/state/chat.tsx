@@ -63,6 +63,11 @@ export interface MessageItem {
   text: string;
   thinking?: string;
   streaming?: boolean;
+  /** GOAL_COMPLETE 前缀待定期的原始累积（评审 I-4 流式专用内部态）：text_delta
+   * 逐帧到达期间 text 显示剥离/隐藏后的结果，本字段保留原始拼接串供后续帧继续
+   * 判定——不用 text 充当累积源（隐藏帧 text='' 会丢前缀信息）。前缀判定完成
+   * （失配或完整命中剥离）即清空；run 收尾 endStreaming 兜底清理。 */
+  prefixHold?: string;
   /** 用户消息附件（仅当轮实时显示；回放路径不携带，见 MessageAttachment 注释） */
   attachments?: MessageAttachment[];
   /** 发送时刻 ISO 8601（审计 P3 #22：实时=optimistic_user 落位时刻；回放=
@@ -251,8 +256,39 @@ export const RUN_HELD_REASON = '等待审批确认';
  */
 export function stripContinuationDirective(text: string): string {
   if (!text.startsWith('[Unattended continuation]')) return text;
-  const m = text.match(/^Objective: (.+)$/m);
+  // Objective 段捕获（评审 M-2 顺手修）：objective 直插不转义换行（continuation
+  // prompt 侧事实），多行目标此前被单行 `.+` 截断为首行。改跨行捕获至下一机制段
+  // 头（Progress/Previous round result/If the objective——continuation_prompt 的
+  // 段落锚白名单）或文本尾，trim 收尾去段落间空白。
+  const m = text.match(
+    /^Objective: ([\s\S]+?)(?=\n(?:Progress:|Previous round result:|If the objective)|(?![\s\S]))/m,
+  );
   return m?.[1]?.trim() ?? '';
+}
+
+/** 模型显式完成协议前缀（goal 无人值守轮）——与后端 goal crate lifecycle 的
+ * GOAL_COMPLETE_PREFIX 常量同源字面量（前端无共享通道，注释锚定）。 */
+export const GOAL_COMPLETE_PREFIX = 'GOAL_COMPLETE:';
+
+/**
+ * GOAL_COMPLETE 协议前缀剥离（评审 I-4）：goal 无人值守轮模型宣告文本以
+ * "GOAL_COMPLETE: " 开头（continuation_prompt 的 MUST 指令），经 Runner 落库
+ * assistant 行（回放）与 text_delta 实时流式双通道原样呈现给用户——机器协议
+ * 文本泄漏。剥前缀后的剩余文本即一句话摘要（宣告语义保留）；非前缀文本原样
+ * 返回（协议前缀是保留字面量，普通 assistant 内容零影响）。
+ */
+export function stripGoalCompletePrefix(text: string): string {
+  if (!text.startsWith(GOAL_COMPLETE_PREFIX)) return text;
+  return text.slice(GOAL_COMPLETE_PREFIX.length).trimStart();
+}
+
+/**
+ * 流式期前缀待定判定：累积文本是完整前缀的真前缀（含前缀本身）→ true——协议
+ * 字符仍在逐帧成形，显示为空串防逐字符闪现；一旦超出（失配或带摘要）按
+ * stripGoalCompletePrefix 剥离/原样显示。
+ */
+function isPendingGoalCompletePrefix(text: string): boolean {
+  return GOAL_COMPLETE_PREFIX.startsWith(text);
 }
 
 /**
@@ -402,7 +438,11 @@ function endStreaming(items: UiItem[], opts?: { markAborted?: boolean }): UiItem
   }
   return merged.map((it) => {
     if (it.kind === 'message' && it.streaming) {
-      return { ...it, streaming: false };
+      // prefixHold 兜底清理（评审 I-4）：流终仍停前缀待定期（断流边缘）时以原始
+      // 累积落定显示——未成形前缀无从可靠剥离，原文诚实呈现劣于空气泡；常态
+      // （判定完成）hold 已清空，text 即最终文本
+      const { prefixHold, ...rest } = it;
+      return { ...rest, text: prefixHold ?? rest.text, streaming: false };
     }
     // 停靠/中断落定（真机"同时转圈"根因）：run 收尾时 in-flight 工具卡不得保持
     // running 渐变（与审批条/思考旁注并存呈假活动）——落 held 中性态；恢复轮
@@ -454,18 +494,42 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       // 回复拆成 N 个碎片气泡（真机 01a25484 实时四碎片段证，回放却聚合——实时
       // 与回放不一致用户差评）。渲染层已撤思考标签（MessageBubble 不再挂
       // ThinkingNote/ThinkingDetails），"thinking 侵入正文 item"的原始危害已
-      // 不存在——数据聚合优先，实时与回放同形
+      // 不存在——数据聚合优先，实时与回放同形。
+      // GOAL_COMPLETE 前缀处理（评审 I-4）：原始累积存 prefixHold（text 在隐藏
+      // 帧会被清空不能当累积源），待定期显示空串（协议字符不逐帧闪现），完整
+      // 前缀命中即剥前缀显摘要；失配清 hold 原样显示
       if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
-        const items = state.items.slice(0, -1).concat({ ...last, text: last.text + event.delta });
+        const raw = (last.prefixHold ?? last.text) + event.delta;
+        if (isPendingGoalCompletePrefix(raw)) {
+          // 仍在待定期（真前缀/完整前缀刚成形）：隐藏显示，原始累积入 hold
+          const items = state.items.slice(0, -1).concat({ ...last, text: '', prefixHold: raw });
+          return { ...state, items };
+        }
+        // 判定完成（失配原样 / 完整命中剥离）：清 hold，text 即最终显示文本
+        const items = state.items
+          .slice(0, -1)
+          .concat({ ...last, text: stripGoalCompletePrefix(raw), prefixHold: undefined });
         return { ...state, items };
       }
-      const items = state.items.concat({
-        kind: 'message',
-        id: nextId('m'),
-        role: 'assistant',
-        text: event.delta,
-        streaming: true,
-      });
+      const raw = event.delta;
+      const items = state.items.concat(
+        isPendingGoalCompletePrefix(raw)
+          ? {
+              kind: 'message',
+              id: nextId('m'),
+              role: 'assistant',
+              text: '',
+              streaming: true,
+              prefixHold: raw,
+            }
+          : {
+              kind: 'message',
+              id: nextId('m'),
+              role: 'assistant',
+              text: stripGoalCompletePrefix(raw),
+              streaming: true,
+            },
+      );
       return { ...state, items };
     }
     case 'thinking_delta': {
@@ -1036,7 +1100,10 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             timestamp: ev.createdAt,
           });
         } else if (ev.role === 2) {
-          const text = ev.text ?? '';
+          // GOAL_COMPLETE 协议前缀剥离（评审 I-4 回放通道）：goal 宣告轮 assistant
+          // 落库行剥前缀显一句话摘要（与流式 text_delta 同函数同口径）；剥后空
+          // （纯前缀行）与占位句一律不渲染
+          const text = stripGoalCompletePrefix(ev.text ?? '');
           // 占位句历史行过滤（"Tool confirmation required for ..."——后端抑制只管新增）
           if (isPlaceholderConfirmation(text)) break;
           // codec 行叙述去重：紧随 message 行同文本 → 丢叙述保留 message 行；
