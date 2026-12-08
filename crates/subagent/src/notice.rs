@@ -52,8 +52,9 @@ fn notice_source(subagent_id: &str) -> String {
 }
 
 /// goal [`RunOutcomeSink`] 装饰器（subagent P3 Task 3）：五回调先委派 inner
-/// （goal 记账/连击语义零变化），`on_finished`/`on_approval_held` 后置 subagent
-/// 臂（`ctx.session_id` 以 `subagent-` 前缀判别——非子代理轮零额外动作）。
+/// （goal 记账/连击语义零变化），`on_started`/`on_finished`/`on_approval_held`
+/// 后置 subagent 臂（`ctx.session_id` 以 `subagent-` 前缀判别——非子代理轮零
+/// 额外动作）。
 pub struct SubagentOutcomeSink {
     inner: Arc<dyn RunOutcomeSink>,
     launches: Arc<LaunchStore>,
@@ -179,7 +180,16 @@ impl SubagentOutcomeSink {
 #[async_trait::async_trait]
 impl RunOutcomeSink for SubagentOutcomeSink {
     async fn on_started(&self, goal_ctx: &RunContext) -> util::AppResult<()> {
-        self.inner.on_started(goal_ctx).await
+        self.inner.on_started(goal_ctx).await?;
+        // subagent 臂：子 run 被 claim 开始执行（goal worker on_started 回调点
+        // = run state Queued→Running store 转换之后）→ SSE running 转换事件
+        // （协议 v6）——排队卡跳"运行中"（父会话 goal/notice 轮 session 无
+        // subagent- 前缀不命中，零误发）。恢复轮（租约/审批恢复）同为合法
+        // 转换：waiting 卡被拉回 running。
+        if let Some(record) = self.derive_sub_record(goal_ctx).await {
+            self.sink.on_running(&record);
+        }
+        Ok(())
     }
 
     async fn on_usage(&self, goal_ctx: &RunContext, total_tokens: i64) -> util::AppResult<()> {

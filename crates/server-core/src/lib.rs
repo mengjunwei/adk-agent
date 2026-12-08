@@ -859,18 +859,19 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
     }
 }
 
-/// 子代理事件变体（BusSubagentSink 三回调共用发布路径的判别面）。
+/// 子代理事件变体（BusSubagentSink 四回调共用发布路径的判别面）。
 enum SubagentVariant {
     Started,
+    Running,
     Waiting,
     Finished,
 }
 
 /// bus 实现的 [`subagent::SubagentEventSink`]（Task 5 装配段唯一 sink 实现）：
-/// 三回调 → 快照映射（1024B clip）→ `publish_session_event`（**父会话**频道——
+/// 四回调 → 快照映射（1024B clip）→ `publish_session_event`（**父会话**频道——
 /// record.parent.session_id）fire-and-forget，**不落 session_events**——launches+
-/// adk_runs 事实源，前端重进经 GET 回读（BusGoalSink 同款裁决；SSE 只走协议 v4
-/// 三变体）。trait 同步契约 × launches 查询异步：spawn 内补 launch 行
+/// adk_runs 事实源，前端重进经 GET 回读（BusGoalSink 同款裁决；SSE 只走协议
+/// v4/v6 变体族）。trait 同步契约 × launches 查询异步：spawn 内补 launch 行
 /// （notify_parent/parent_session_id 快照源——SubagentRecord 无此二源）再发布
 /// （失败仅 warn——旁路推送不中断编排）。
 struct BusSubagentSink {
@@ -912,6 +913,7 @@ impl BusSubagentSink {
                 http_api::routes::subagents::subagent_snapshot(&record, &launch, stats);
             let event = match variant {
                 SubagentVariant::Started => wire::SseEvent::SubagentStarted { subagent: snapshot },
+                SubagentVariant::Running => wire::SseEvent::SubagentRunning { subagent: snapshot },
                 SubagentVariant::Waiting => {
                     wire::SseEvent::SubagentWaitingApproval { subagent: snapshot }
                 }
@@ -933,6 +935,10 @@ impl BusSubagentSink {
 impl subagent::SubagentEventSink for BusSubagentSink {
     fn on_started(&self, record: &adk_core::SubagentRecord) {
         self.push(record, SubagentVariant::Started);
+    }
+
+    fn on_running(&self, record: &adk_core::SubagentRecord) {
+        self.push(record, SubagentVariant::Running);
     }
 
     fn on_waiting(&self, record: &adk_core::SubagentRecord) {

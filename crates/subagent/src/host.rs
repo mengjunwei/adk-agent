@@ -215,6 +215,11 @@ impl SteerRegistry {
 pub trait SubagentEventSink: Send + Sync {
     /// start enqueue 后（返回前）发出。
     fn on_started(&self, record: &SubagentRecord);
+    /// 子 run 从队列取出开始执行（goal worker claim——run state Queued→Running
+    /// store 转换点）发出：排队卡跳"运行中"的转换事件（running 状态链）。
+    /// 协议 v6 `subagent_running` 变体；恢复轮（租约/审批）重复发出同为合法
+    /// 转换（快照幂等 upsert）。
+    fn on_running(&self, record: &SubagentRecord);
     /// 子 run 停靠审批（Task 3 装饰器 on_approval_held 后置臂）。
     fn on_waiting(&self, record: &SubagentRecord);
     /// 子 run 终态（Task 3 装饰器 on_finished 后置臂）。

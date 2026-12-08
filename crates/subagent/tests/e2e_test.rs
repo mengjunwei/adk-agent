@@ -84,10 +84,11 @@ impl SessionSteerer for NoopSteerer {
     }
 }
 
-/// sink spy：记录三回调收到的 record（started/finished 全链断言面）。
+/// sink spy：记录四回调收到的 record（started/running/finished 全链断言面）。
 #[derive(Default)]
 struct SinkSpy {
     started: std::sync::Mutex<Vec<adk_core::subagent::SubagentRecord>>,
+    running: std::sync::Mutex<Vec<adk_core::subagent::SubagentRecord>>,
     waiting: std::sync::Mutex<Vec<adk_core::subagent::SubagentRecord>>,
     finished: std::sync::Mutex<Vec<adk_core::subagent::SubagentRecord>>,
 }
@@ -95,6 +96,12 @@ struct SinkSpy {
 impl SinkSpy {
     fn snapshot_started(&self) -> Vec<adk_core::subagent::SubagentRecord> {
         self.started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    fn snapshot_running(&self) -> Vec<adk_core::subagent::SubagentRecord> {
+        self.running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -110,6 +117,12 @@ impl SinkSpy {
 impl SubagentEventSink for SinkSpy {
     fn on_started(&self, record: &adk_core::subagent::SubagentRecord) {
         self.started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record.clone());
+    }
+    fn on_running(&self, record: &adk_core::subagent::SubagentRecord) {
+        self.running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(record.clone());
@@ -470,6 +483,16 @@ async fn e2e_parent_launch_child_run_notice_back_full_loop() {
     if started[0].status != SubagentStatus::Queued {
         panic!("start 返回应 Queued，实际 {:?}", started[0].status);
     }
+    // ②½ running 转换（协议 v6 状态链）：子 run 被共享队列 worker claim 开始
+    // 执行 → 装饰器 on_started 后置臂 → sink.on_running（Queued→Running 转换
+    // 事件——此前 started 与 finished 之间无任何事件，卡片恒"排队中"）
+    let spy = rig.spy.clone();
+    wait_for("sink.on_running 到达", || async {
+        spy.snapshot_running()
+            .iter()
+            .any(|r| r.id == record_id && r.status == SubagentStatus::Running)
+    })
+    .await;
     // ③④ 子 run 独立子会话执行 → finish → spy.on_finished 派生 Completed
     let spy = rig.spy.clone();
     wait_for("sink.on_finished 到达且 Completed", || async {

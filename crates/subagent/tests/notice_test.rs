@@ -39,6 +39,7 @@ impl SubagentEventSink for RecordingSink {
     fn on_started(&self, record: &SubagentRecord) {
         let _ = record; // start 面不在本测试范围
     }
+    fn on_running(&self, _record: &SubagentRecord) {}
     fn on_waiting(&self, record: &SubagentRecord) {
         self.waiting
             .lock()

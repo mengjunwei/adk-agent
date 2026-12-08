@@ -147,6 +147,7 @@ impl SubagentEventSink for SinkSpy {
             .unwrap_or_else(|e| e.into_inner())
             .push(record.clone());
     }
+    fn on_running(&self, _record: &adk_core::subagent::SubagentRecord) {}
     fn on_waiting(&self, record: &adk_core::subagent::SubagentRecord) {
         self.waiting
             .lock()

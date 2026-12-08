@@ -93,6 +93,7 @@ struct RouteNoopSink;
 
 impl SubagentEventSink for RouteNoopSink {
     fn on_started(&self, _record: &SubagentRecord) {}
+    fn on_running(&self, _record: &SubagentRecord) {}
     fn on_waiting(&self, _record: &SubagentRecord) {}
     fn on_finished(&self, _record: &SubagentRecord) {}
 }

@@ -585,6 +585,29 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
         "notice run 携带 subagent_id 来源"
     );
 
+    // bus 先收 SubagentRunning（协议 v6 状态链：worker claim 子 run → 装饰器
+    // on_started 后置臂 → running 转换事件——排队卡跳"运行中"的转换断言，
+    // 时序必然先于 finished：on_started 在流开跑前、on_finished 在流终）
+    let running_seen = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_millis(800), events.recv()).await;
+            let ev = match frame {
+                Ok(Some(ev)) => ev,
+                _ => panic!("5s 内未收到任何父会话事件帧（SubagentRunning 未发布）"),
+            };
+            if let wire::SseEvent::SubagentRunning { subagent } = ev {
+                return subagent;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("SubagentRunning 等待超时");
+    });
+    assert_eq!(running_seen.id, sa_id);
+    assert_eq!(running_seen.status, "running", "claim 后快照派生自 runs Running 态");
+    assert_eq!(running_seen.parent_session_id, parent_session.to_string());
+
     // bus 收 SubagentFinished（父会话频道——快照字段断言）
     let finished_seen = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
