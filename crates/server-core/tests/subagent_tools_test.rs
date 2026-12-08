@@ -138,7 +138,7 @@ fn record_from_runs() -> (SubagentLaunch, SubagentRecord) {
 #[test]
 fn subagent_snapshot_maps_record_and_launch() {
     let (launch, record) = record_from_runs();
-    let snap = http_api::routes::subagents::subagent_snapshot(&record, &launch);
+    let snap = http_api::routes::subagents::subagent_snapshot(&record, &launch, None);
     assert_eq!(snap.id, "sub-1");
     assert_eq!(snap.name, "researcher");
     assert_eq!(snap.agent, "goal", "agent 字段取 target 记录值");
