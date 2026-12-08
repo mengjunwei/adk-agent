@@ -136,8 +136,8 @@ pub fn subagent_snapshot(
 }
 
 /// 子会话工具统计（后端联动批 5，参照实现 ChildAgentCard 头部三字段的数据源）：
-/// `subagent-{id}` 剥前缀取业务会话 UUID → session_events 增量读（limit 1000
-/// ——长任务统计面上限，与前端回放读取粒度一致）→ 双形态行统计：
+/// `subagent-{id}` 剥前缀取业务会话 UUID → session_events 游标循环拉全 → 双形态
+/// 行统计：
 /// - 业务行（TOOL_CALL meta 带 callId / TOOL_RESULT meta 带 callId）；
 /// - codec 行（meta 带 actions——FunctionCall/FunctionResponse parts 逐个计数，
 ///   与前端 replayRows 同口径）。
@@ -148,7 +148,26 @@ pub async fn subagent_tool_stats(
     // 子会话业务会话 id（adk 形态 subagent-{uuid} 剥前缀——session-store 解析同口径）
     let uuid = record.session_id.strip_prefix("subagent-")?;
     let session = Uuid::parse_str(uuid).ok()?;
-    let events = t.read(session, 0, 1000).await.ok()?;
+    // 游标循环拉全（评审 I-2）：read 语义为「ordinal > after 升序 limit」——原固定
+    // after=0、limit=1000 的头部取窗，长任务事件总数超窗后截断在头部，尾部事件的
+    // 在途工具配对态不可见 → currentTool 恒 None、toolCount/diffStats 低计。统计
+    // 语义（计数+call/result 配对）必须全量；子会话行数量级可控（工具密集任务至
+    // 多数千行），逐页累计成本可接受。单页 1000（REST 回放同粒度），页数上限
+    // 1000 页（百万行）纯防御游标异常死循环——现实子会话远不可达。
+    const PAGE: u64 = 1000;
+    let mut events = Vec::new();
+    let mut cursor: i64 = 0;
+    for _ in 0..1000 {
+        let rows = t.read(session, cursor, PAGE).await.ok()?;
+        let reached_end = rows.len() < usize::try_from(PAGE).unwrap_or(usize::MAX);
+        if let Some(last) = rows.last() {
+            cursor = last.ordinal;
+        }
+        events.extend(rows);
+        if reached_end {
+            break;
+        }
+    }
     Some(derive_subagent_tool_stats(&events))
 }
 

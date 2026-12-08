@@ -49,7 +49,17 @@ fn signed_access_token(user_id: Uuid) -> String {
 
 /// 造会话行（sessions FK：tenant/owner 父行由夹具提供）。
 async fn insert_session(conn: &sea_orm::DatabaseConnection, tenant: Uuid, owner: Uuid) -> Uuid {
-    let id = Uuid::now_v7();
+    insert_session_row(conn, tenant, owner, Uuid::now_v7()).await
+}
+
+/// 造指定 id 会话行（子会话 = launch id 同一 UUID——host get-or-create 同键，
+/// stats 剥前缀寻址的实体）。
+async fn insert_session_row(
+    conn: &sea_orm::DatabaseConnection,
+    tenant: Uuid,
+    owner: Uuid,
+    id: Uuid,
+) -> Uuid {
     let now = chrono::Utc::now();
     let row = db_entities::sessions::ActiveModel {
         id: Set(id),
@@ -429,6 +439,128 @@ fn derive_stats_current_tool_is_last_unsettled_call() {
         stats.current_tool.as_deref(),
         Some("shell: second-cmd --flag…"),
         "currentTool 取最后未配对 call + command 摘要：{:?}",
+        stats.current_tool
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 超窗全量统计（评审 I-2）：read 头部取窗（after=0, limit=1000）下，事件总数超窗
+// 后截断在头部——尾部在途 call 不可见 → currentTool 恒 None、toolCount 低计（500）。
+// 游标循环拉全后尾部证据必达（501 + tail-cmd）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn subagent_tool_stats_covers_events_beyond_first_window() {
+    let (state, tenant) = http_api::test_support::minimal_state().await;
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(state.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+        .unwrap_or_else(|e| panic!("测试存储构造失败: {e}"));
+    let transcript = transcript::TranscriptStore::new(state.db.clone(), storage);
+    // 子会话行 = launch id 同一 UUID（生产 host get-or-create 同键——stats 剥
+    // `subagent-` 前缀寻址的实体）
+    let launch_uuid = Uuid::now_v7();
+    let child = insert_session_row(state.db.conn(), tenant, tester.id, launch_uuid).await;
+    // 造数：恰 1000 行已配对事件（500 组 call/result——单页窗边界形态）+ 尾部 1 条
+    // 在途 call（固定 1000 窗截断在外——currentTool 判定的证据行）
+    let mut events: Vec<transcript::NewSessionEvent> = Vec::with_capacity(1001);
+    for i in 0..500 {
+        for (kind, meta) in [
+            (
+                transcript::EventKind::TOOL_CALL,
+                serde_json::json!({
+                    "callId": format!("c-{i}"), "args": { "command": format!("cmd-{i}") }
+                }),
+            ),
+            (
+                transcript::EventKind::TOOL_RESULT,
+                serde_json::json!({ "callId": format!("c-{i}"), "response": {} }),
+            ),
+        ] {
+            events.push(transcript::NewSessionEvent {
+                kind,
+                role: Some(transcript::EventRole::TOOL),
+                agent_path: String::new(),
+                text: Some("shell".into()),
+                content_ref: None,
+                content_digest: None,
+                meta: Some(meta),
+                input_tokens: None,
+                output_tokens: None,
+            });
+        }
+    }
+    events.push(transcript::NewSessionEvent {
+        kind: transcript::EventKind::TOOL_CALL,
+        role: Some(transcript::EventRole::TOOL),
+        agent_path: String::new(),
+        text: Some("shell".into()),
+        content_ref: None,
+        content_digest: None,
+        meta: Some(serde_json::json!({
+            "callId": "inflight", "args": { "command": "tail-cmd --flag" }
+        })),
+        input_tokens: None,
+        output_tokens: None,
+    });
+    let mut events = events;
+    transcript
+        .append(child, &mut events)
+        .await
+        .unwrap_or_else(|e| panic!("子会话事件造数失败: {e}"));
+
+    // record 派生（launch id 与子会话行同一 UUID——stats 剥前缀寻址同键）；
+    // child.runs 派生与生产 host 同源
+    let runs = sqlite_runs().await;
+    let launch_id = launch_uuid.to_string();
+    let launch = SubagentLaunch::new(
+        &launch_id,
+        "tri",
+        "root",
+        SubagentParent::new(
+            tenant.to_string(),
+            tester.id.to_string(),
+            child.to_string(),
+            "root",
+        ),
+        "超窗统计任务",
+    );
+    runs.enqueue(
+        NewRun::new(
+            "tasks",
+            tenant.to_string(),
+            tester.id.to_string(),
+            "root",
+            serde_json::json!({ "text": "超窗统计任务" }),
+        )
+        .with_session_id(launch.session_id().to_string()),
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| panic!("子 run 入队失败"));
+    let child_runs = runs
+        .list(adk_core::RunFilter::default().session_id(launch.session_id()))
+        .await
+        .unwrap_or_default();
+    let record = SubagentRecord::from_runs(&launch, &child_runs)
+        .unwrap_or_else(|| panic!("record 应派生"));
+
+    let stats = http_api::routes::subagents::subagent_tool_stats(&transcript, &record)
+        .await
+        .unwrap_or_else(|| panic!("统计应可得"));
+    assert_eq!(
+        stats.tool_count, 501,
+        "全量计数：单页窗内 500 + 窗外尾部在途 1"
+    );
+    assert_eq!(
+        stats.current_tool.as_deref(),
+        Some("shell: tail-cmd --flag…"),
+        "currentTool 取窗外尾部在途 call（头部 1000 窗下必为 None）：{:?}",
         stats.current_tool
     );
 }
