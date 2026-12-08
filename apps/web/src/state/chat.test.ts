@@ -17,6 +17,7 @@ const empty: ChatState = {
   usage: null,
   pendingApproval: null,
   steerNote: null,
+  steerQueue: [],
   goal: null,
   boardNotice: null,
   subagents: {},
@@ -1844,5 +1845,52 @@ describe('chatReducer 会话切换过渡（P1 审计 #4）', () => {
     expect(s.items).toHaveLength(1);
     expect(s.items[0]?.kind === 'message' && s.items[0]?.text).toBe('新会话内容');
     expect(s.loaded).toBe(true);
+  });
+});
+
+describe('chatReducer steer 可见队列（P1 审计 #1）', () => {
+  it('steer_enqueue 乐观入队（多条保序）、steer_remove 按 id 摘除', () => {
+    let s = chatReducer(empty, { type: 'steer_enqueue', id: 'q-1', text: '第一条' });
+    s = chatReducer(s, { type: 'steer_enqueue', id: 'q-2', text: '第二条' });
+    expect(s.steerQueue).toEqual([
+      { id: 'q-1', text: '第一条' },
+      { id: 'q-2', text: '第二条' },
+    ]);
+    s = chatReducer(s, { type: 'steer_remove', id: 'q-1' });
+    expect(s.steerQueue).toEqual([{ id: 'q-2', text: '第二条' }]);
+    // 不存在的 id 幂等
+    s = chatReducer(s, { type: 'steer_remove', id: 'q-9' });
+    expect(s.steerQueue).toEqual([{ id: 'q-2', text: '第二条' }]);
+  });
+
+  it('run 三终态清空队列（服务端消费完成/错误/中断——条目不跨轮滞留）', () => {
+    const enqueue = (s: ChatState): ChatState =>
+      chatReducer(s, { type: 'steer_enqueue', id: 'q-1', text: '待消费指示' });
+    let s = applySseEvent(enqueue(empty), { type: 'run_started', runId: 'r-1' });
+    expect(s.steerQueue).toHaveLength(1);
+    s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' });
+    expect(s.steerQueue).toEqual([]);
+    s = applySseEvent(enqueue(s), { type: 'run_started', runId: 'r-2' });
+    s = applySseEvent(s, {
+      type: 'run_error',
+      envelope: { code: 9001, message: '上游超时', detail: null, traceId: '' },
+    });
+    expect(s.steerQueue).toEqual([]);
+    s = applySseEvent(enqueue(s), { type: 'run_started', runId: 'r-3' });
+    s = applySseEvent(s, { type: 'run_interrupted', reason: '用户取消' });
+    expect(s.steerQueue).toEqual([]);
+  });
+
+  it('steer_accepted 只落 steerNote 不动队列（条目保留到 run 终态）', () => {
+    let s = chatReducer(empty, { type: 'steer_enqueue', id: 'q-1', text: '待消费指示' });
+    s = applySseEvent(s, { type: 'steer_accepted', note: 'steer s1 已注入' });
+    expect(s.steerQueue).toEqual([{ id: 'q-1', text: '待消费指示' }]);
+    expect(s.steerNote?.text).toBe('steer s1 已注入');
+  });
+
+  it('session_switching 归零清队列（切换会话不残留旧队列条目）', () => {
+    let s = chatReducer(empty, { type: 'steer_enqueue', id: 'q-1', text: '旧会话指示' });
+    s = chatReducer(s, { type: 'session_switching' });
+    expect(s.steerQueue).toEqual([]);
   });
 });

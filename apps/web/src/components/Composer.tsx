@@ -12,6 +12,11 @@ export interface ComposerProps {
   onCancel(): void;
   /** 附件上传通道（ChatPage 注入 client.upload）；缺省时附件按钮隐藏 */
   upload?: (file: File) => Promise<UploadAck>;
+  /** steer 可见队列（P1 审计 #1）：运行中发送的持久承载——条目在输入区上方
+   * 可见可删（发送即入队不等 SSE 回执；随 run 终态清空=已消费） */
+  steerQueue?: { id: string; text: string }[];
+  /** 队列条目删除（用户点 × 从队列摘除不发送） */
+  onRemoveSteer?(id: string): void;
 }
 
 /** 附件草稿（chips 数据源）：ack=null 为上传在途，failed=true 为上传失败
@@ -121,6 +126,36 @@ export function Composer(props: ComposerProps) {
        全宽（与消息区共享同套 padding 节奏——全宽减视口留白，左缘天然对齐；
        窄视口即 calc(100vw - 40px) 的等效留白） */
     <div className="input-area">
+      {/* steer 可见队列（P1 审计 #1）：运行中发送的持久承载——条目在此可见可删，
+          未消费的消息不进聊天气泡（队列是唯一持久可见处；3 秒 SteerNotice 只承担
+          即时反馈）。条目随 run 终态清空（已消费进本轮）或用户手动删除 */}
+      {props.steerQueue && props.steerQueue.length > 0 ? (
+        <div
+          className="mx-1 mb-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-inset-bg)] px-3 py-1.5"
+          data-testid="steer-queue"
+        >
+          <div className="mb-1 text-[11px] font-bold text-[var(--muted)]" data-testid="steer-queue-count">
+            待处理 {props.steerQueue.length} 条（下轮自动处理）
+          </div>
+          {props.steerQueue.map((q) => (
+            <div key={q.id} className="flex items-center gap-2 py-0.5" data-testid="steer-queue-item">
+              <span className="min-w-0 flex-1 truncate text-xs text-[var(--text)]" title={q.text}>
+                {q.text}
+              </span>
+              <button
+                type="button"
+                aria-label={`移除待处理 ${q.text}`}
+                title="从队列删除（不发送）"
+                className="shrink-0 cursor-pointer px-1 text-base leading-none text-[var(--muted)] transition-colors hover:text-[var(--text-h)]"
+                data-testid="steer-queue-remove"
+                onClick={() => props.onRemoveSteer?.(q.id)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
       {/* 待发送图片预览条（64px 方块 + 右上圆形删除钮） */}
       {drafts.some((d) => d.previewUrl) ? (
         <div className="flex flex-wrap gap-2" data-testid="attachment-chips">

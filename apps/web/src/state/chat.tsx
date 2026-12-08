@@ -144,6 +144,12 @@ export interface ChatState {
   pendingApproval: { runId: string; callId: string; tool: string; preview: string } | null;
   // steer 内联提示（steer_accepted 消费）：3 秒自动消退，计时与消账在组件侧
   steerNote: { id: string; text: string } | null;
+  // steer 可见队列（P1 审计 #1）：运行中发送的持久承载——发送即乐观入队（不依
+  // 赖 SSE 回执：steer_accepted 的 note 是固定文案不含用户文本），条目在 Composer
+  // 上方队列条渲染（待处理 N 条 + 逐条删除），run 终态清空（服务端消费完成/
+  // 中断/错误三路径——条目滞留会让用户误以为未送达而重发）。SteerNotice 只承担
+  // 即时反馈（3 秒即逝），队列才是持久可见处
+  steerQueue: { id: string; text: string }[];
   // goal 状态卡数据源（Task 10）：GET 回读装载（goal_loaded）+ SSE 实时刷新
   //（goal_updated 整体替换快照）。goals 表是唯一事实源，goal 事件不落
   // session_events——重进会话经 GET 回读重建，SSE 只承担增量推送
@@ -164,6 +170,7 @@ export const initialChatState: ChatState = {
   usage: null,
   pendingApproval: null,
   steerNote: null,
+  steerQueue: [],
   goal: null,
   boardNotice: null,
   subagents: {},
@@ -533,6 +540,8 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         activeRunId: null,
         items: endStreaming(state.items),
         pendingApproval: null,
+        // steer 队列已随本轮消费（服务端 run 收尾）——队列条收敛
+        steerQueue: [],
       };
     case 'run_error': {
       const items = endStreaming(state.items).concat({
@@ -540,7 +549,14 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         id: nextId('e'),
         envelope: event.envelope,
       });
-      return { ...state, running: false, activeRunId: null, items, pendingApproval: null };
+      return {
+        ...state,
+        running: false,
+        activeRunId: null,
+        items,
+        pendingApproval: null,
+        steerQueue: [],
+      };
     }
     case 'run_interrupted':
       return {
@@ -552,6 +568,8 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         // 不清卡：审批卡存活到回填后的 resume run；真实中断（用户取消/上游中断）
         // 仍然清卡（后端已随非挂起收尾清空等待表，留卡只会 4101）
         pendingApproval: event.reason === RUN_HELD_REASON ? state.pendingApproval : null,
+        // 中断即未消费：队列条目不跨轮滞留（对齐参照实现"run 结束清可见队列"）
+        steerQueue: [],
       };
     default:
       return state;
@@ -995,6 +1013,11 @@ export type ChatAction =
   | { type: 'session_switching' }
   // steer 内联提示消账（组件侧 3 秒计时到期触发）
   | { type: 'steer_note_dismiss' }
+  // steer 可见队列乐观入队（Composer onSteer 发起即入队——P1 审计 #1）：
+  // id 调用方生成（POST /steer 失败回滚出队的寻址键）
+  | { type: 'steer_enqueue'; id: string; text: string }
+  // steer 队列条目移除（用户点 × 从队列摘除不发送 / POST 失败回滚）
+  | { type: 'steer_remove'; id: string }
   // goal 快照回读装载（useGoalSnapshot：GET 一次；null = 会话未设置目标）
   | { type: 'goal_loaded'; goal: GoalSnapshot | null }
   // board 通知条关闭（用户点 × 主动消账——通知信号不持久化，重进会话即消失）
@@ -1074,6 +1097,14 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return { ...initialChatState };
     case 'steer_note_dismiss':
       return { ...state, steerNote: null };
+    case 'steer_enqueue':
+      // 乐观入队（发送即可见——不等 SSE 回执；条目随 run 终态收敛）
+      return {
+        ...state,
+        steerQueue: [...state.steerQueue, { id: action.id, text: action.text }],
+      };
+    case 'steer_remove':
+      return { ...state, steerQueue: state.steerQueue.filter((q) => q.id !== action.id) };
     case 'goal_loaded':
       return { ...state, goal: action.goal };
     case 'board_notice_dismiss':

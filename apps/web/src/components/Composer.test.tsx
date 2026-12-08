@@ -185,3 +185,46 @@ describe('Composer composer 形态', () => {
     expect(screen.getByRole('button', { name: '发送' }).className).toContain('send-btn');
   });
 });
+
+// ---- steer 可见队列（P1 审计 #1：运行中发送的持久承载） ----
+
+const QUEUE = [
+  { id: 'q-1', text: '换个思路重试' },
+  { id: 'q-2', text: '再看一下日志尾部' },
+];
+
+describe('Composer steer 可见队列', () => {
+  it('队列条渲染待处理 N 条与逐条文本（发送后消息不再无承载消失）', () => {
+    render(
+      <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} steerQueue={QUEUE} />,
+    );
+    expect(screen.getByTestId('steer-queue-count').textContent).toContain('待处理 2 条');
+    const items = screen.getAllByTestId('steer-queue-item');
+    expect(items).toHaveLength(2);
+    expect(items[0]?.textContent).toContain('换个思路重试');
+    expect(items[1]?.textContent).toContain('再看一下日志尾部');
+  });
+
+  it('无队列不渲染队列条（缺省 prop 同口径）', () => {
+    render(<Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} steerQueue={[]} />);
+    expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument();
+    render(<Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument();
+  });
+
+  it('删除钮回调携带条目 id（从队列摘除不发送）', () => {
+    const onRemoveSteer = vi.fn();
+    render(
+      <Composer
+        running
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        steerQueue={QUEUE}
+        onRemoveSteer={onRemoveSteer}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '移除待处理 换个思路重试' }));
+    expect(onRemoveSteer).toHaveBeenCalledWith('q-1');
+  });
+});

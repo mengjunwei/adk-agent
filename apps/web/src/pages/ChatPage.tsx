@@ -304,8 +304,18 @@ function ChatInner(props: { sessionId: string }) {
         // attachments 元数据经 run.start 透传：id 随 run 请求携带（模型可读），
         // 元数据随 optimistic 气泡落位（当轮附件区渲染）
         onSend={(text, attachments) => void run.start(text, attachments)}
-        onSteer={(text) => void run.steer(text)}
+        // steer 乐观入队（P1 审计 #1）：发送即入可见队列（Composer 上方条目承载，
+        // 不等 SSE 回执——steer_accepted 的 note 是固定文案不含用户文本，无法还原
+        // 条目内容）；POST /steer 失败出队回滚；成功后条目保留到 run 终态（服务端
+        // 消费完成清空——reducer 三终态清 steerQueue）
+        onSteer={(text) => {
+          const steerId = `sq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          dispatch({ type: 'steer_enqueue', id: steerId, text });
+          run.steer(text).catch(() => dispatch({ type: 'steer_remove', id: steerId }));
+        }}
         onCancel={run.cancel}
+        steerQueue={state.steerQueue}
+        onRemoveSteer={(id) => dispatch({ type: 'steer_remove', id })}
       />
     </div>
   );
