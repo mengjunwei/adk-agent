@@ -133,6 +133,17 @@ pub enum SseEvent {
     SubagentStarted {
         subagent: SubagentSnapshot,
     },
+    /// 子代理开始执行（协议 v6 新增变体，running 状态链补齐）：goal worker
+    /// claim（run state Queued→Running store 转换点）后由 `SubagentOutcomeSink`
+    /// 后置臂发出——排队卡跳"运行中"的转换事件（此前 started(queued) 与
+    /// finished 之间无任何事件，正文已在跑而卡片恒"排队中"，真机 01a25615
+    /// 实证）。同上裁决：不落 session_events、全快照字段、 ApprovalResolved
+    /// 同款协议流程（加变体 + PROTOCOL_VERSION bump；"未知 type 一律忽略"
+    /// 前端既有消费约定覆盖）。跨 spawn 发布乱序窗口与 started 共享既有
+    /// "最终一致以 GET 回读兜底"裁决（快照 status 幂等 upsert，无单调依赖）。
+    SubagentRunning {
+        subagent: SubagentSnapshot,
+    },
     /// 子代理完成/失败/取消终态（同上裁决；result/error 预览已 1024B clip）。
     SubagentFinished {
         subagent: SubagentSnapshot,

@@ -229,9 +229,9 @@ fn util_id_for_test() -> String {
 
 #[test]
 fn protocol_version_is_current() {
-    // 断言随协议 bump 同步（v4→v5 后端联动批 6 ApprovalResolved——历史漏改两次，
+    // 断言随协议 bump 同步（v5→v6 running 状态链 subagent_running——历史漏改两次，
     // 更名 protocol_version_is_current 防止下次 bump 再漏改函数名）
-    assert_eq!(wire::PROTOCOL_VERSION, 5u32);
+    assert_eq!(wire::PROTOCOL_VERSION, 6u32);
 }
 
 #[test]

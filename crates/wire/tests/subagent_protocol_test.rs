@@ -27,10 +27,10 @@ fn snapshot() -> SubagentSnapshot {
 }
 
 #[test]
-fn protocol_version_is_four() {
-    // v4 之后批次继续加变体（后端联动批 6 ApprovalResolved bump v5）——本断言
-    // 锁定"子代理三变体随 v4 引入"的当轮事实（每轮 bump 由各批次断言同步）
-    assert_eq!(PROTOCOL_VERSION, 5, "子代理三变体 v4 → 批 6 起为 v5");
+fn protocol_version_tracks_variant_batches() {
+    // 每轮加变体 bump 由各批次断言同步（v4 子代理三变体 → v5 ApprovalResolved
+    // → v6 running 状态链 subagent_running）
+    assert_eq!(PROTOCOL_VERSION, 6, "running 状态链（subagent_running）起为 v6");
 }
 
 #[test]
@@ -44,6 +44,12 @@ fn subagent_variants_serialize_snake_case_camel_fields() {
         (
             "subagent_started",
             SseEvent::SubagentStarted {
+                subagent: snapshot(),
+            },
+        ),
+        (
+            "subagent_running",
+            SseEvent::SubagentRunning {
                 subagent: snapshot(),
             },
         ),
@@ -115,9 +121,12 @@ fn snapshot_mode_field_roundtrip() {
         assert_eq!(back.mode, mode, "mode 往返保真：{mode}");
     }
 
-    // SSE 三变体序列化自动携带 mode 字段（快照字段扩展透传）
+    // SSE 子代理变体序列化自动携带 mode 字段（快照字段扩展透传）
     let cases = [
         SseEvent::SubagentStarted {
+            subagent: snapshot(),
+        },
+        SseEvent::SubagentRunning {
             subagent: snapshot(),
         },
         SseEvent::SubagentFinished {

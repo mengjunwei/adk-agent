@@ -15,7 +15,10 @@ pub mod sse;
 /// DTO 只经 REST 回读，Task 4 `protocol_version_unchanged` 反向断言锁定）。
 /// v5（后端联动批 6）：新增 ApprovalResolved 变体（审批/ask 等待表 TTL 超时
 /// 终态推送——超时自动拒绝 + 回放落库行 kind=approval_resolved）。
-pub const PROTOCOL_VERSION: u32 = 5;
+/// v6（running 状态链）：新增 `subagent_running` 变体（子代理开始执行——goal
+/// worker claim 后发出，排队卡跳"运行中"的转换事件；域能力名沿用 v4 既有
+/// "subagent" 不新增，ApprovalResolved 同款裁决：加变体只 bump 不加能力位）。
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// health capabilities 能力名常量：goal 无人值守（装配在 server-core Task 9 接线，
 /// `GoalSection.enabled` 时上报；disabled 时全链零装配、capabilities 不带 goal）。
