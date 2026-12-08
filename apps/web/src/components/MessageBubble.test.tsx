@@ -15,9 +15,10 @@ describe('MessageBubble 空气泡守卫', () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('text 空但 thinking 有值仍渲染（details 卡承载）', () => {
-    render(<MessageBubble item={msg({ thinking: '独白' })} />);
-    expect(screen.getByText('思考过程')).toBeInTheDocument();
+  it('text 空但 thinking 有值且非流式：不渲染（历史思考卡撤除——参照实现"思考只在流式期存活"）', () => {
+    const { container } = render(<MessageBubble item={msg({ thinking: '独白' })} />);
+    // 思考数据保留在 item 上但完成后即消失（多轮循环重复标签噪声终结——用户实测差评）
+    expect(container).toBeEmptyDOMElement();
   });
 });
 
@@ -42,9 +43,9 @@ describe('MessageBubble 思考旁注双形态', () => {
     expect(screen.getByText('正文答案')).toBeInTheDocument();
   });
 
-  it('完成态 thinking 走 details（现状保留），流式旁注不存活', () => {
+  it('完成态不渲染思考折叠行（历史思考卡全面撤除），正文照常', () => {
     render(<MessageBubble item={msg({ thinking: '推理', text: '答案' })} />);
-    expect(screen.getByText('思考过程')).toBeInTheDocument();
+    expect(screen.queryByText('思考过程')).not.toBeInTheDocument();
     expect(screen.queryByText('正在思考')).not.toBeInTheDocument();
     expect(screen.getByText('答案')).toBeInTheDocument();
   });

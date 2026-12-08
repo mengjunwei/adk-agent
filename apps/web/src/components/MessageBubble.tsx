@@ -16,27 +16,12 @@ import { formatSize, isImageAttachment } from '@/utils/attachments';
  * - 助手：弱表面盒（令牌底色/发丝边 + 左下 4px 小圆角，深色下与背景近乎融合、
  *   视觉近裸排版），w-fit + max-w 88%，正文 .md-content 全套排版；
  * - 流式：正文末尾 accent 色块打字光标（.typing）；
- * - thinking 双形态：流式期独立轻量旁注（"正在思考"渐变 + 实时秒数，ThinkingNote）；
- *   完成后并入 assistant 折叠行（chevron + 静态弱文字头 + mono 展开体，r-head/r-body 形态）。
- * 空气泡守卫：text/thinking 全空且非流式不渲染；纯思考流式期只渲染旁注行（无气泡壳）。
+ * - thinking 单形态（对齐参照实现"思考只在流式期存活"）：流式期独立轻量旁注
+ *   （"正在思考"渐变 + 实时秒数，ThinkingNote），完成后即消失不进历史——
+ *   多轮工具循环每轮都带思考折叠行拆成 N 张卡是视觉噪声（用户实测差评）。
+ *   思考数据保留在 item.thinking（数据层资产，展示层按需恢复）。
+ * 空气泡守卫：非流式无正文不渲染；纯思考流式期只渲染旁注行（无气泡壳）。
  */
-
-/** 完成态思考折叠行（对齐思考卡 r-head/r-body 形态：一行可点击头 + mono 展开体；
- * 头行字重与 hover 提亮同源 r-label，展开体内边距放宽给呼吸感）。
- * chevron 旋转与去 marker 由 .thinking-details 样式承担。 */
-function ThinkingDetails(props: { text: string }) {
-  return (
-    <details className="thinking-details mb-2">
-      <summary className="flex w-fit cursor-pointer select-none items-center gap-1.5 rounded-[var(--radius-sm)] px-1 py-0.5 text-xs font-medium text-[var(--muted)] transition-colors duration-150 hover:text-[var(--text)]">
-        <span className="td-chevron inline-block text-[10px]">▾</span>
-        思考过程
-      </summary>
-      <pre className="mt-1.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-inset-bg)] px-3.5 py-2.5 font-mono text-xs leading-relaxed text-[var(--muted)]">
-        {props.text}
-      </pre>
-    </details>
-  );
-}
 
 /** 图片放大查看（轻量模态）：portal 到 body——虚拟滚动行容器带 transform，
  * 行内 fixed 会被该 transform 劫持为定位上下文，必须逃逸出列表层。点击遮罩关闭。 */
@@ -177,17 +162,18 @@ export function MessageBubble(props: { item: MessageItem }) {
       </div>
     );
   }
-  // 空气泡守卫：非流式且无正文（有 thinking 走下方 details 卡，全空不渲染）
-  if (!item.streaming && !item.text && !item.thinking) return null;
+  // 空气泡守卫：无正文不渲染（思考数据保留在 item 上但不再渲染历史思考卡——
+  // 对齐参照实现"思考只在流式期存活"形态：多轮工具循环里每轮都带思考折叠行
+  // 拆成 N 张卡是视觉噪声（用户实测差评），完成后思考即消失，历史流只有正文）
+  if (!item.streaming && !item.text) return null;
   return (
     <div className="flex justify-start py-2">
       <div className="group relative w-fit max-w-[88%] rounded-[var(--radius)] border border-[var(--assistant-border)] bg-[var(--assistant-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--text)] [border-bottom-left-radius:4px] [box-shadow:var(--shadow-sm),var(--edge-hi)] [word-break:break-word]">
         <MessageCopyButton text={item.text} />
-        {/* 正文已出不再挂「正在思考」标签（thinking_delta 已改为正文后思考新建
-            独立旁注——本态只剩 text_delta 追加进纯思考 item 的短暂窗口）：正文
-            在出即思考已结束，气泡挂走秒标签呈"正文已出还在思考"假活动（真机
-            01a2535a 用户实测差评）；思考内容非流式态由 ThinkingDetails 承载 */}
-        {!item.streaming && item.thinking ? <ThinkingDetails text={item.thinking} /> : null}
+        {/* 历史思考卡全面撤除（对齐参照实现"思考只在流式期存活"——流式期
+            ThinkingNote 旁注已承载思考呈现，完成后即消失；带正文的轮次同样
+            不再挂折叠行，N 轮循环的重复标签噪声终结）。思考数据保留在
+            item.thinking（回放/导出可用的数据层资产，展示层按需恢复） */}
         {item.text ? (
           <div className="md-content">
             <Streamdown>{item.text}</Streamdown>

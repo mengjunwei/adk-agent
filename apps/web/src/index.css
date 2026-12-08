@@ -401,21 +401,6 @@ html[data-theme='light'] .md-content :not(pre) > code {
   }
 }
 
-/* 完成态思考折叠行（details/summary 原生折叠：去 marker + chevron 收起态左转） */
-.thinking-details summary {
-  list-style: none;
-}
-.thinking-details summary::-webkit-details-marker {
-  display: none;
-}
-.thinking-details .td-chevron {
-  transition: transform 0.2s ease;
-  transform: rotate(-90deg);
-}
-.thinking-details[open] .td-chevron {
-  transform: rotate(0deg);
-}
-
 /* 打字光标（流式正文末尾）：accent 色块光标 blink 1s */.typing {
   display: inline-block;
   width: 6px;
