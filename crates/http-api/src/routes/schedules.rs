@@ -55,11 +55,14 @@ fn schedule_json(s: &adk_core::Schedule) -> serde_json::Value {
     serde_json::json!({
         "id": s.id,
         "spec": spec,
-        "missed_policy": missed,
+        // camelCase 对齐 wire 全域约定（"nextFireAt 回显恒空"真相：响应面 snake_case
+        // 与前端/wire camel 期望失配——值一直都在，字段名不对；管理面当前前端零消费，
+        // 统一无破坏）
+        "missedPolicy": missed,
         "paused": s.paused,
-        "next_fire_at": s.next_fire_at.map(|t| t.to_rfc3339()),
+        "nextFireAt": s.next_fire_at.map(|t| t.to_rfc3339()),
         "revision": s.revision,
-        "target_session": s.run.session_id.as_deref().unwrap_or_default(),
+        "targetSession": s.run.session_id.as_deref().unwrap_or_default(),
         "text": s.run.input.get("text").cloned().unwrap_or_default(),
     })
 }

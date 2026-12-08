@@ -199,9 +199,9 @@ async fn get_reads_back_target_session_from_binding() {
     let json = body_json(resp).await;
     assert_eq!(json["code"], 0, "成功信封：{json}");
     assert_eq!(
-        json["data"]["target_session"],
+        json["data"]["targetSession"],
         session.to_string(),
-        "target_session 回读 = 会话绑定（不得漂移为 agent 记录值）：{json}"
+        "targetSession 回读 = 会话绑定（不得漂移为 agent 记录值；camelCase 对齐 wire 全域约定）：{json}"
     );
     assert_eq!(
         json["data"]["text"], "定时巡检",
