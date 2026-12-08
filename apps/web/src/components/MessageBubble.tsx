@@ -64,7 +64,7 @@ function MessageCopyButton(props: { text: string }) {
     <button
       type="button"
       aria-label="复制消息"
-      className="absolute top-1.5 right-1.5 z-10 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-2 py-px text-[11px] font-medium text-[var(--muted)] opacity-0 shadow-[var(--shadow-sm)] transition-all duration-150 group-hover:opacity-100 hover:!border-[var(--accent)] hover:!bg-[var(--accent-dim)] hover:!text-[var(--accent)] focus-visible:opacity-100"
+      className="absolute -top-2.5 -right-2.5 z-10 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-2 py-px text-[11px] font-medium text-[var(--muted)] opacity-0 shadow-[var(--shadow-sm)] transition-all duration-150 group-hover:opacity-100 hover:!border-[var(--accent)] hover:!bg-[var(--accent-dim)] hover:!text-[var(--accent)] focus-visible:opacity-100"
       data-testid="message-copy-btn"
       onClick={onCopy}
     >
