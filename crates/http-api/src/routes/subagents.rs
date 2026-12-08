@@ -29,6 +29,9 @@ pub struct SubagentRuntime {
     /// launch 登记存储（快照映射的 notify_parent/parent_session_id 补源——
     /// SubagentRecord 无此二源）。
     pub launches: Arc<LaunchStore>,
+    /// transcript 读取面（后端联动批 5：子会话工具事件统计派生——toolCount/
+    /// currentTool/diffStats 数据源；None = 快照统计降级为 None）。
+    pub transcript: Option<Arc<transcript::TranscriptStore>>,
 }
 
 /// GET：当前会话的全部子代理快照（登记序 created_at 升序——host.list 语义）。
@@ -77,7 +80,13 @@ pub async fn list_session_subagents(
             tracing::warn!(subagent = %record.id, "launch 行重建失败，回读单条跳过");
             continue;
         };
-        out.push(subagent_snapshot(record, &launch));
+        // 子会话工具事件统计（后端联动批 5）：query 缺席降级 None——快照其余
+        // 字段不受影响
+        let stats = match rt.transcript.as_ref() {
+            Some(t) => subagent_tool_stats(t, record).await,
+            None => None,
+        };
+        out.push(subagent_snapshot(record, &launch, stats));
     }
     ok_json(out)
 }
@@ -88,6 +97,7 @@ pub async fn list_session_subagents(
 pub fn subagent_snapshot(
     record: &adk_core::SubagentRecord,
     launch: &adk_core::SubagentLaunch,
+    stats: Option<SubagentToolStats>,
 ) -> wire::SubagentSnapshot {
     wire::SubagentSnapshot {
         id: record.id.clone(),
@@ -110,9 +120,187 @@ pub fn subagent_snapshot(
             .error
             .as_ref()
             .map(|e| board::envelope::clip_preview(e)),
+        // 子会话工具统计（后端联动批 5：None = 查询缺席/无事件——卡片三字段
+        // 缺席渲染）
+        tool_count: stats.as_ref().map(|s| s.tool_count),
+        current_tool: stats.as_ref().and_then(|s| s.current_tool.clone()),
+        diff_stats: stats.as_ref().map(|s| wire::SubagentDiffStats {
+            files: s.diff_files,
+            additions: s.diff_additions,
+            deletions: s.diff_deletions,
+        }),
         notify_parent: launch.notify_parent,
         created_at: record.created_at.to_rfc3339(),
         updated_at: record.updated_at.to_rfc3339(),
+    }
+}
+
+/// 子会话工具统计（后端联动批 5，参照实现 ChildAgentCard 头部三字段的数据源）：
+/// `subagent-{id}` 剥前缀取业务会话 UUID → session_events 增量读（limit 1000
+/// ——长任务统计面上限，与前端回放读取粒度一致）→ 双形态行统计：
+/// - 业务行（TOOL_CALL meta 带 callId / TOOL_RESULT meta 带 callId）；
+/// - codec 行（meta 带 actions——FunctionCall/FunctionResponse parts 逐个计数，
+///   与前端 replayRows 同口径）。
+pub async fn subagent_tool_stats(
+    t: &transcript::TranscriptStore,
+    record: &adk_core::SubagentRecord,
+) -> Option<SubagentToolStats> {
+    // 子会话业务会话 id（adk 形态 subagent-{uuid} 剥前缀——session-store 解析同口径）
+    let uuid = record.session_id.strip_prefix("subagent-")?;
+    let session = Uuid::parse_str(uuid).ok()?;
+    let events = t.read(session, 0, 1000).await.ok()?;
+    Some(derive_subagent_tool_stats(&events))
+}
+
+/// 事件行 → 工具统计（纯函数，测试直构锁定口径）。
+#[must_use]
+pub fn derive_subagent_tool_stats(
+    events: &[transcript::SessionEvent],
+) -> SubagentToolStats {
+    let mut stats = SubagentToolStats::default();
+    // (callId, (工具名, args 摘要)) 按事件序（currentTool 取「最后一个未配对」
+    // ——HashMap 无序不能用）；settled 是已配对完成集
+    let mut calls: Vec<(String, (String, String))> = Vec::new();
+    let mut settled = std::collections::HashSet::new();
+    // 写文件工具 path 集（diffStats 文件数去重）
+    let mut files = std::collections::HashSet::new();
+
+    for ev in events {
+        let meta = match ev.meta.as_ref() {
+            Some(m @ serde_json::Value::Object(_)) => m,
+            _ => continue,
+        };
+        let is_codec = meta.get("actions").is_some();
+        match ev.kind {
+            transcript::EventKind::TOOL_CALL => {
+                if is_codec {
+                    // codec 行：meta.parts 的 FunctionCall part 逐个计数
+                    if let Some(parts) = meta.get("parts").and_then(|v| v.as_array()) {
+                        for p in parts {
+                            let Some(name) = p.get("name").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let call_id = p
+                                .get("callId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let args = p
+                                .get("argsText")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            stats.tool_count += 1;
+                            calls.push((call_id, (name.to_string(), args)));
+                        }
+                    }
+                } else if let Some(call_id) = meta.get("callId").and_then(|v| v.as_str()) {
+                    // 业务行：text=工具名，meta.args 摘要
+                    stats.tool_count += 1;
+                    let args = match meta.get("args") {
+                        Some(serde_json::Value::String(t)) => t.clone(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    calls.push((
+                        call_id.to_string(),
+                        (ev.text.clone().unwrap_or_default(), args),
+                    ));
+                }
+            }
+            transcript::EventKind::TOOL_RESULT => {
+                if is_codec {
+                    if let Some(parts) = meta.get("parts").and_then(|v| v.as_array()) {
+                        for p in parts {
+                            if let Some(call_id) = p.get("callId").and_then(|v| v.as_str()) {
+                                settled.insert(call_id.to_string());
+                                // 写文件工具完成 → diff 统计（response.diff 文本）
+                                if let Some(resp) = p.get("response") {
+                                    accumulate_diff(resp, &mut stats, &mut files);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(call_id) = meta.get("callId").and_then(|v| v.as_str()) {
+                    settled.insert(call_id.to_string());
+                    if let Some(resp) = meta.get("response") {
+                        accumulate_diff(resp, &mut stats, &mut files);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // currentTool：倒序找最后一个未配对 call（在途工具——"name: 参数摘要"）
+    stats.current_tool = calls
+        .iter()
+        .rev()
+        .find(|(id, _)| !settled.contains(id))
+        .map(|(_, (name, args))| current_tool_label(name, args));
+    if stats.current_tool.as_deref().is_some_and(str::is_empty) {
+        stats.current_tool = None;
+    }
+    stats.diff_files = u64::try_from(files.len()).unwrap_or(u64::MAX);
+    if stats.diff_files == 0 && stats.diff_additions == 0 && stats.diff_deletions == 0 {
+        // 无写文件产出：diffStats 三元组保持零（前端 None 判定走 map 源）
+    }
+    stats
+}
+
+/// 子会话工具统计派生产物（tool_count/current_tool/diff 三元组的中间形态）。
+#[derive(Debug, Default, Clone)]
+pub struct SubagentToolStats {
+    pub tool_count: u64,
+    pub current_tool: Option<String>,
+    pub diff_files: u64,
+    pub diff_additions: u64,
+    pub diff_deletions: u64,
+}
+
+/// currentTool 呈现（参照实现同款："name: 参数前 40 字…"——args 的 command/path
+/// 键优先，其余 JSON 串截断；空 args 只回工具名）。
+fn current_tool_label(name: &str, args: &str) -> String {
+    let detail = serde_json::from_str::<serde_json::Value>(args)
+        .ok()
+        .and_then(|v| {
+            for key in ["command", "path", "file_path", "question"] {
+                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                    return Some(s.to_string());
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| args.to_string());
+    if detail.is_empty() {
+        return name.to_string();
+    }
+    let clip: String = detail.chars().take(40).collect();
+    format!("{name}: {clip}…")
+}
+
+/// 写文件工具响应的 diff 统计累计（'+'/'-' 行计数排除 meta 行；path 去重集）。
+fn accumulate_diff(
+    response: &serde_json::Value,
+    stats: &mut SubagentToolStats,
+    files: &mut std::collections::HashSet<String>,
+) {
+    let Some(diff) = response.get("diff").and_then(|v| v.as_str()) else {
+        return;
+    };
+    // 文件 path：response.path（批 4 扩展字段）优先，缺省不误计
+    if let Some(path) = response.get("path").and_then(|v| v.as_str()) {
+        files.insert(path.to_string());
+    }
+    for line in diff.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            stats.diff_additions += 1;
+        } else if line.starts_with('-') {
+            stats.diff_deletions += 1;
+        }
     }
 }
 

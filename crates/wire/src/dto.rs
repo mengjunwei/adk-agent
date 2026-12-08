@@ -393,11 +393,37 @@ pub struct SubagentSnapshot {
     /// 最近一轮失败/取消原因预览（1024B clip；None = 无失败）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_preview: Option<String>,
+    /// 子会话工具调用数（后端联动批 5：子会话 session_events 统计派生——业务行
+    /// TOOL_CALL/TOOL_RESULT 与 codec 行 FunctionCall/FunctionResponse 双形态同
+    /// 口径；None = 子会话事件查询缺席（回读面降级）。加字段非破坏）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u64>,
+    /// 当前执行的工具（最近一个未配对 result 的 call——"name: 参数摘要"形态；
+    /// None = 无在途工具。参照实现 ChildAgentCard「当前: xxx」同语义）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_tool: Option<String>,
+    /// 写文件工具变更统计（diffStats：唯一文件数/加行/删行——参照实现 live
+    /// diffstat 同形态；None = 无写文件产出或查询缺席）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<SubagentDiffStats>,
     /// 是否回报父会话（start 时指定）
     pub notify_parent: bool,
     /// 时间一律 RFC3339 字符串（wire 既有口径）
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// 子代理变更统计（后端联动批 5：写文件工具 diff 的 live diffstat 三元组）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct SubagentDiffStats {
+    /// 唯一变更文件数（写文件工具的 path 去重）
+    pub files: u64,
+    /// 加行累计（diff 文本 '+' 行数，排除 '+++' meta 行）
+    pub additions: u64,
+    /// 删行累计（diff 文本 '-' 行数，排除 '---' meta 行）
+    pub deletions: u64,
 }
 
 // ---- skill 域（二期 skill P2 Task 4；纯 REST 无 SSE 变体——PROTOCOL_VERSION 不动） ----

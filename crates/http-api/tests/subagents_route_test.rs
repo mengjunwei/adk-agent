@@ -154,6 +154,8 @@ async fn state_with_subagents() -> (
     let rt = SubagentRuntime {
         host,
         launches: launches.clone(),
+        // 快照统计面（批 5）：夹具无子会话事件行——None 降级（三字段缺席）
+        transcript: None,
     };
     state.set_subagents(rt.clone());
     (state, tenant, owner, rt, runs)
@@ -310,4 +312,122 @@ async fn route_requires_auth() {
         .await
         .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "无 token 必须 401");
+}
+
+// ---------------------------------------------------------------------------
+// 子会话工具统计派生（后端联动批 5）：derive_subagent_tool_stats 双形态行口径
+// （业务行 + codec 行）/ currentTool 未配对判定 / diffStats 汇总
+// ---------------------------------------------------------------------------
+
+#[test]
+fn derive_stats_counts_both_row_shapes_and_current_tool() {
+    let session = Uuid::now_v7();
+    let mk = |ordinal: i64, kind: i16, role: Option<i16>, text: &str, meta: serde_json::Value| {
+        transcript::SessionEvent {
+            session_id: session,
+            ordinal,
+            kind,
+            role,
+            agent_path: String::new(),
+            text: Some(text.into()),
+            content_ref: None,
+            content_digest: None,
+            meta: Some(meta),
+            input_tokens: None,
+            output_tokens: None,
+            created_at: chrono::Utc::now(),
+        }
+    };
+    let events = vec![
+        // 业务行 tool_call（meta {callId, args}）
+        mk(
+            1,
+            transcript::EventKind::TOOL_CALL,
+            Some(transcript::EventRole::TOOL),
+            "shell",
+            serde_json::json!({ "callId": "c-1", "args": { "command": "cargo test --workspace" } }),
+        ),
+        // codec 行 tool_call（meta 带 actions + parts FunctionCall）
+        mk(
+            2,
+            transcript::EventKind::TOOL_CALL,
+            Some(transcript::EventRole::ASSISTANT),
+            "",
+            serde_json::json!({ "actions": {}, "parts": [
+                { "callId": "c-2", "name": "write_file", "argsText": "{\"path\":\"docs/x.md\",\"content\":\"a\nb\"}" }
+            ] }),
+        ),
+        // 业务行 tool_result（c-1 完成）
+        mk(
+            3,
+            transcript::EventKind::TOOL_RESULT,
+            Some(transcript::EventRole::TOOL),
+            "shell",
+            serde_json::json!({ "callId": "c-1", "response": { "exit": 0 } }),
+        ),
+        // codec 行 tool_result（c-2 完成——write_file 带 diff 与 path）
+        mk(
+            4,
+            transcript::EventKind::TOOL_RESULT,
+            Some(transcript::EventRole::ASSISTANT),
+            "",
+            serde_json::json!({ "actions": {}, "parts": [
+                { "callId": "c-2", "response": { "path": "docs/x.md", "diff": "+++ a\n+++ b\n+one\n-two\n+three" } }
+            ] }),
+        ),
+    ];
+    let stats = http_api::routes::subagents::derive_subagent_tool_stats(&events);
+    // 双形态行计数：业务 1 + codec 1 = 2
+    assert_eq!(stats.tool_count, 2, "双形态行计数：{}", stats.tool_count);
+    // currentTool：无未配对 call → None（c-1/c-2 都已配对）
+    assert!(stats.current_tool.is_none(), "全部配对应无当前工具");
+    // diffStats：唯一 path 1、加 2、删 1（'+++' meta 行不计）
+    assert_eq!(stats.diff_files, 1, "唯一 path 去重：{}", stats.diff_files);
+    assert_eq!(stats.diff_additions, 2, "加行计数：{}", stats.diff_additions);
+    assert_eq!(stats.diff_deletions, 1, "删行计数：{}", stats.diff_deletions);
+}
+
+#[test]
+fn derive_stats_current_tool_is_last_unsettled_call() {
+    let session = Uuid::now_v7();
+    let mk = |ordinal: i64, kind: i16, meta: serde_json::Value| transcript::SessionEvent {
+        session_id: session,
+        ordinal,
+        kind,
+        role: Some(transcript::EventRole::TOOL),
+        agent_path: String::new(),
+        text: Some("shell".into()),
+        content_ref: None,
+        content_digest: None,
+        meta: Some(meta),
+        input_tokens: None,
+        output_tokens: None,
+        created_at: chrono::Utc::now(),
+    };
+    let events = vec![
+        mk(
+            1,
+            transcript::EventKind::TOOL_CALL,
+            serde_json::json!({ "callId": "a", "args": { "command": "first-cmd" } }),
+        ),
+        mk(
+            2,
+            transcript::EventKind::TOOL_CALL,
+            serde_json::json!({ "callId": "b", "args": { "command": "second-cmd --flag" } }),
+        ),
+        // 只回填 a——b 是在途（当前工具）
+        mk(
+            3,
+            transcript::EventKind::TOOL_RESULT,
+            serde_json::json!({ "callId": "a", "response": {} }),
+        ),
+    ];
+    let stats = http_api::routes::subagents::derive_subagent_tool_stats(&events);
+    assert_eq!(stats.tool_count, 2);
+    assert_eq!(
+        stats.current_tool.as_deref(),
+        Some("shell: second-cmd --flag…"),
+        "currentTool 取最后未配对 call + command 摘要：{:?}",
+        stats.current_tool
+    );
 }

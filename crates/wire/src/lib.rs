@@ -35,6 +35,7 @@ pub use dto::{
     ApprovalDecision, AskAnswerRequest, CapabilityReport, Envelope, EventDto, GoalSnapshot,
     LoginRequest, McpServerDto, McpServerUpsert, ModelCapabilities, ModelDto, ModelUpsert, Page,
     PairingCode, ProbeResult, ProviderDto, ProviderUpsert, RunMessage, RunRequest, SessionDto,
-    SessionPatch, SessionSettings, SkillDto, SteerRequest, SubagentSnapshot, TokenPair, UploadAck,
+    SessionPatch, SessionSettings, SkillDto, SteerRequest, SubagentDiffStats,
+    SubagentSnapshot, TokenPair, UploadAck,
 };
 pub use sse::{RUN_HELD_REASON, SseEvent};
