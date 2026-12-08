@@ -1144,8 +1144,11 @@ pub async fn sweep_orphan_launches(
     runs: &dyn adk_core::DurableRunStore,
     ttl_secs: u64,
 ) -> AppResult<usize> {
-    let cutoff =
-        chrono::Utc::now() - chrono::Duration::seconds(i64::try_from(ttl_secs).unwrap_or(i64::MAX));
+    // ttl 防御回退不得越过 chrono Duration 自身界：原写法 u64→i64 失败回退
+    // i64::MAX 秒，回退值本身触发 Duration::seconds 越界 panic（防御值炸防御）。
+    // 钳到远超任何现实 ttl 的大值（≈2.9 万年，语义=永不清理）
+    let secs = i64::try_from(ttl_secs).unwrap_or(i64::MAX / 10_000);
+    let cutoff = chrono::Utc::now() - chrono::Duration::seconds(secs);
     let rows = launches.list_older_than(cutoff).await?;
     let mut swept = 0usize;
     for row in rows {
