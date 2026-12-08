@@ -1963,7 +1963,14 @@ fn tool_workspace_root() -> std::path::PathBuf {
     // 沙箱授权树之外。数据目录与 schedules/skills 同口径（ADK_DATA_DIR / ./data），
     // 兼得服务生命周期对齐与 TEMP 清扫免疫
     let data = std::env::var("ADK_DATA_DIR").unwrap_or_else(|_| "./data".into());
-    std::path::Path::new(&data).join("workspace")
+    let root = std::path::Path::new(&data).join("workspace");
+    // 绝对化（O-2 次生缺陷根治，glob 相对 root 复现测试锁定）：相对形态（./ 前缀）
+    // 在 Windows 下 Path::components 带 CurDir 组件，glob crate 返回的遍历路径不带
+    // ——strip_prefix 逐组件比对失配，glob_files/grep_files 全部命中被静默丢弃
+    // （真机复现 glob_count=2 stripped=0，模型误判「工作区是空的」）。canonicalize
+    // 需目录已存在——装配期 create_dir_all 先行；失败回落原值（文件工具逐调用
+    // 报错的既有兜底不变）。
+    std::fs::canonicalize(&root).unwrap_or(root)
 }
 
 /// 内置工具装配：builtin build_registry（code 五件套/shell/ask_user/env_probe），

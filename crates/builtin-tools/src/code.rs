@@ -21,6 +21,26 @@ fn glob_pattern(root: &Path, sub: &str) -> String {
     )
 }
 
+/// 遍历条目 → 工作区相对路径（glob 相对 root 复现测试锁定）：root 词法形态
+/// strip_prefix 优先，canonical 形态兜底——glob crate 返回的路径可能剥离 `./`
+/// 前缀（Windows 下 root components 开头带 CurDir 而遍历路径不带，词法逐组件
+/// 比对失配），失配时全部命中被静默丢弃（真机 glob_count=2 stripped=0 实证，
+/// 模型误判「工作区是空的」）。
+fn relativize(root: &Path, entry: &Path, canon_root: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Ok(rel) = entry.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    let cr = canon_root?;
+    // 相对 entry × 绝对 canon_root 失配形态（glob 相对 root 复现第二形态）：
+    // entry 已存在的权威对齐——canonicalize 后再剥前缀
+    if let Ok(abs) = entry.canonicalize() {
+        if let Ok(rel) = abs.strip_prefix(cr) {
+            return Some(rel.to_path_buf());
+        }
+    }
+    entry.strip_prefix(cr).ok().map(Path::to_path_buf)
+}
+
 /// root 外路径一律拒绝（防目录穿越）。
 ///
 /// 两层防御：
@@ -350,11 +370,14 @@ pub fn code_tools(
                             if !within_root(&root, &p, canon_root.as_deref()) {
                                 continue;
                             }
-                            if let Ok(rel) = p.strip_prefix(&root) {
-                                hits.push(gov.govern(rel.to_string_lossy().as_ref()));
-                                if hits.len() >= limit {
-                                    break;
-                                }
+                            // relativize 双形态（词法失配走 canonical 兜底——glob 相对
+                            // root 复现测试锁定）：失配条目显式跳过不再静默吞掉
+                            let Some(rel) = relativize(&root, &p, canon_root.as_deref()) else {
+                                continue;
+                            };
+                            hits.push(gov.govern(rel.to_string_lossy().as_ref()));
+                            if hits.len() >= limit {
+                                break;
                             }
                         }
                         Ok(json!({ "matches": hits }))
@@ -395,7 +418,10 @@ pub fn code_tools(
                                 let governed = gov.govern(line);
                                 hits.push(json!({
                                     "path": gov.govern(
-                                        p.strip_prefix(&root).map(|x| x.to_string_lossy().to_string()).unwrap_or_default().as_str(),
+                                        relativize(&root, &p, canon_root.as_deref())
+                                            .map(|rel| rel.to_string_lossy().to_string())
+                                            .unwrap_or_default()
+                                            .as_str(),
                                     ),
                                     "line": i + 1,
                                     "text": governed.chars().take(200).collect::<String>(),

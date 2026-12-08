@@ -46,3 +46,5 @@ serde_json.workspace = true
 tools.workspace = true
 util.workspace = true
 util-redact.workspace = true
+glob.workspace = true
+tempfile.workspace = true
