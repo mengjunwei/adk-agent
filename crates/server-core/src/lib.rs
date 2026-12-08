@@ -908,6 +908,15 @@ struct BusRunEventForwarder {
     bus: bus::EventBus,
     /// 子 run 运行期快照推送面（评审 I-5）——None = subagent 未装配零行为变化。
     progress: Option<SubagentProgressPush>,
+    /// 产物抄送桥（F3 无人值守轮产物桥，登记项 F3）：Some 时 write/edit_file 成功
+    /// 响应经 `bridge_tool_response` 抄送对象存储 → transcript 落 artifact 行 +
+    /// `ArtifactCreated` 发布同通道（attended 链 BusSink 同款单一逻辑，同源防漂移）；
+    /// None = 桥旁路（能力缺席不降级主事件流）。
+    artifacts: Option<Arc<artifact::ArtifactService>>,
+    /// 产物落库行写入面（抄送成功后 transcript `artifact` 行——回放侧产物卡同源）。
+    transcript: transcript::TranscriptStore,
+    /// 工具工作区根（抄送读文件锚——与 attended 链装配同源 [`tool_workspace_root`]）。
+    workspace_root: std::path::PathBuf,
 }
 
 #[async_trait::async_trait]
@@ -939,7 +948,64 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
             ) {
                 continue;
             }
+            // 产物桥摘取（F3）：write/edit_file 的成功响应（与 attended 链 BusSink
+            // 同款判定——主事件先发布，抄送 spawn 在后；ArtifactCreated 经抄送完成
+            // 后追加发布，总线序天然在工具完成事件之后——产物卡时序正确）
+            let bridge_input = match (&self.artifacts, &sse) {
+                (
+                    Some(_),
+                    wire::SseEvent::ToolCallFinished {
+                        tool,
+                        is_error,
+                        response,
+                        ..
+                    },
+                ) if matches!(tool.as_str(), "write_file" | "edit_file") => {
+                    Some((tool.clone(), *is_error, response.clone()))
+                }
+                _ => None,
+            };
             self.bus.publish_session_event(session_id, sse).await?;
+            if let (Some(artifacts), Some((tool, is_error, response))) =
+                (self.artifacts.as_ref(), bridge_input)
+            {
+                // 抄送归属（无人值守轮 input 恒带 tenant_id/owner——enqueue 侧
+                // 写入；解析失败 = 契约外 run，桥旁路跳过）
+                let Ok(tenant_id) = uuid::Uuid::parse_str(
+                    ctx.tenant_id.as_deref().unwrap_or_default(),
+                ) else {
+                    continue;
+                };
+                let Ok(owner_user_id) = uuid::Uuid::parse_str(&ctx.user_id) else {
+                    continue;
+                };
+                let tool_ctx = artifact::ToolArtifactCtx {
+                    tenant_id,
+                    owner_user_id,
+                    session_id: Some(session_id),
+                    workspace_root: self.workspace_root.clone(),
+                };
+                let artifacts = artifacts.clone();
+                let transcript = self.transcript.clone();
+                let bus = self.bus.clone();
+                // 抄送 fire-and-forget（产物是旁路——失败仅 warn 不影响 pump 与
+                // 主事件流；阻塞等待会让事件泵串行吃文件读+对象写的时延）
+                tokio::spawn(async move {
+                    if let Some((artifact_ev, row)) = artifacts
+                        .bridge_tool_response(&tool_ctx, &tool, is_error, &response)
+                        .await
+                    {
+                        let mut rows = vec![row];
+                        if let Err(error) = transcript.append(session_id, &mut rows).await {
+                            tracing::warn!(error = %error, "产物落库行写入失败（回放兜底缺席）");
+                        }
+                        if let Err(error) = bus.publish_session_event(session_id, artifact_ev).await
+                        {
+                            tracing::warn!(error = %error, "ArtifactCreated 发布失败（旁路）");
+                        }
+                    }
+                });
+            }
         }
         Ok(())
     }
@@ -1414,6 +1480,11 @@ pub struct GoalAssemblyInput<'a> {
     /// 注册 + notice 标注）且 outcome sink 换 `SubagentOutcomeSink` 装饰器（Task 3
     /// 产物接线上场）；None = kill switch/未装配（goal 行为零变化）。
     pub subagent: Option<SubagentWiring>,
+    /// 产物抄送桥材料（F3 无人值守轮产物桥）：Some 时 forwarder 对 write/edit_file
+    /// 成功响应抄送对象存储并下发 `ArtifactCreated`（与 attended 链 BusSink 同款
+    /// `bridge_tool_response` 单一逻辑）；None = 桥旁路（既有行为——能力缺席不
+    /// 降级主事件流）。
+    pub artifacts: Option<Arc<artifact::ArtifactService>>,
 }
 
 /// goal 装配（GoalSection.enabled 才启用；disabled 时全链零装配返回 None、
@@ -1506,6 +1577,8 @@ pub async fn assemble_goal(
     // lifecycle 侧 cfg 不带 forwarder——pump 只在 worker，运行参数不分派两份）。
     // 评审 I-5：subagent 已装配时挂运行期快照节流推送面（子会话轮工具事件 →
     // SubagentRunning 快照——currentTool 运行期 live 更新）
+    // F3：产物抄送桥挂无人值守轮 forwarder（artifacts 装配面带——attended 链
+    // BusSink 同款 bridge_tool_response 单一逻辑；缺席 None = 桥旁路）
     let forwarder: Arc<dyn goal::RunEventForwarder> = Arc::new(BusRunEventForwarder {
         bus: input.bus.clone(),
         progress: input.subagent.as_ref().map(|w| SubagentProgressPush {
@@ -1515,6 +1588,9 @@ pub async fn assemble_goal(
             min_interval: std::time::Duration::from_secs(1),
             last_push: std::sync::Mutex::new(std::collections::HashMap::new()),
         }),
+        artifacts: input.artifacts.clone(),
+        transcript: transcript::TranscriptStore::new(input.db.as_ref().clone(), input.storage.clone()),
+        workspace_root: tool_workspace_root(),
     });
     let worker_cfg = worker_cfg.with_event_forwarder(forwarder);
     let mut workers = Vec::with_capacity(usize::try_from(section.workers).unwrap_or(1));
@@ -2006,6 +2082,9 @@ pub(crate) async fn assemble_goal_for_serve(
             audit: None,
             // 子代理接线（Task 5）：worker hook + outcome sink 装饰器注入面
             subagent: subagent_assembly.map(|sa| sa.wiring()),
+            // F3：产物抄送桥材料（DomainServices.artifacts 装配面直取——与
+            // attended 链 http state 同一实例；None = 桥旁路既有行为）
+            artifacts: ds.artifacts.clone(),
         },
         shutdown,
     )
@@ -2736,8 +2815,9 @@ mod kv_memory_shim {
 
 #[cfg(test)]
 mod tests {
-    use super::{BusSubagentSink, SubagentProgressPush, cancel_active_sessions};
+    use super::{BusRunEventForwarder, BusSubagentSink, SubagentProgressPush, cancel_active_sessions};
     use adk_session::SessionService as _;
+    use goal::RunEventForwarder as _;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
     /// 注册表占坑两个会话 → 直调 cancel_active_sessions（观测面收集触达会话）→
@@ -3826,7 +3906,7 @@ mod tests {
         let (push, bus, launches, runs, transcript, db, tenant, owner) = progress_push_rig().await;
         let launch_uuid = uuid::Uuid::now_v7();
         let launch = adk_core::SubagentLaunch::new(
-            &launch_uuid.to_string(),
+            launch_uuid.to_string(),
             "tri",
             "root",
             adk_core::SubagentParent::new(
@@ -3933,7 +4013,7 @@ mod tests {
         let (push, bus, launches, runs, _transcript, _db, tenant, owner) = progress_push_rig().await;
         let launch_uuid = uuid::Uuid::now_v7();
         let launch = adk_core::SubagentLaunch::new(
-            &launch_uuid.to_string(),
+            launch_uuid.to_string(),
             "tri",
             "root",
             adk_core::SubagentParent::new(
@@ -3989,6 +4069,230 @@ mod tests {
         assert!(
             drained.is_err(),
             "节流窗内重复工具事件不应再推送，实际收到 {:?}",
+            drained.ok().flatten()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 无人值守轮产物桥（F3）：forwarder 对 write/edit_file 成功响应抄送对象存储
+    // → ArtifactCreated 发布 + transcript artifact 行（attended 链 BusSink 同款
+    // bridge_tool_response 单一逻辑）。正例（抄送三面齐）+ 负例（shell 不触发）
+    // 同锁
+    // -------------------------------------------------------------------------
+
+    /// 产物桥夹具：业务库（transcript/sessions 父行）+ artifacts + 临时工作区
+    /// （out.txt 预置——抄送读文件锚）。会话行在夹具内插好（transcript.append FK）。
+    async fn artifact_bridge_rig()
+    -> (
+        BusRunEventForwarder,
+        bus::EventBus,
+        transcript::TranscriptStore,
+        uuid::Uuid,
+        uuid::Uuid,
+        uuid::Uuid,
+    ) {
+        let db = db_core::Database::test_sqlite()
+            .await
+            .unwrap_or_else(|e| panic!("夹具失败：{e:?}"));
+        db_migration::migrate(&db)
+            .await
+            .unwrap_or_else(|e| panic!("业务库迁移失败：{e:?}"));
+        let tenant = uuid::Uuid::now_v7();
+        let owner = uuid::Uuid::now_v7();
+        let session = uuid::Uuid::now_v7();
+        use sea_orm::ConnectionTrait;
+        let now = "2026-12-09T00:00:00Z".to_string();
+        for (sql, values) in [
+            (
+                "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("artifact-bridge-tenant".into())),
+                    sea_orm::Value::String(Some(now.clone())),
+                ],
+            ),
+            (
+                "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("artifact-bridge-tester".into())),
+                    sea_orm::Value::String(Some("hash".into())),
+                    sea_orm::Value::String(Some("产物桥测试用户".into())),
+                    sea_orm::Value::String(Some(now.clone())),
+                ],
+            ),
+            (
+                "INSERT INTO sessions (id, tenant_id, owner_user_id, title, model_id, settings, \
+                 source, fork_session_id, fork_ordinal, last_active_at, created_at, updated_at, \
+                 archived_at) VALUES (?, ?, ?, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                vec![
+                    sea_orm::Value::Uuid(Some(session)),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now)),
+                ],
+            ),
+        ] {
+            db.conn()
+                .execute_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    sql,
+                    values,
+                ))
+                .await
+                .unwrap_or_else(|e| panic!("父行造数失败：{e}"));
+        }
+        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+            .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
+        let artifacts =
+            std::sync::Arc::new(artifact::ArtifactService::new(storage.clone(), db.clone()));
+        let transcript = transcript::TranscriptStore::new(db.clone(), storage);
+        // 临时工作区 + 产物文件预置（抄送读文件锚——workspace_root.join(rel_path)）
+        let workspace = std::env::temp_dir().join(format!("adk-goal-bridge-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&workspace).unwrap_or_else(|e| panic!("工作区创建失败：{e}"));
+        std::fs::write(workspace.join("out.txt"), "goal worker 写文件产物")
+            .unwrap_or_else(|e| panic!("产物文件预置失败：{e}"));
+        let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+        let forwarder = BusRunEventForwarder {
+            bus: bus.clone(),
+            progress: None,
+            artifacts: Some(artifacts),
+            transcript: transcript.clone(),
+            workspace_root: workspace,
+        };
+        (forwarder, bus, transcript, tenant, owner, session)
+    }
+
+    /// write_file 成功响应的内核事件（FunctionResponse part——translate 产
+    /// ToolCallFinished 的触发形态）。
+    fn write_file_event(call_id: &str) -> adk_core::Event {
+        let mut ev = adk_core::Event::new("goal-round-write");
+        let mut content = adk_core::Content::new("function");
+        content.parts.push(adk_core::Part::FunctionResponse {
+            function_response: adk_core::FunctionResponseData::new(
+                "write_file",
+                serde_json::json!({ "path": "out.txt", "ok": true }),
+            ),
+            id: Some(call_id.into()),
+            annotations: None,
+        });
+        ev.llm_response = adk_core::LlmResponse::new(content);
+        ev
+    }
+
+    #[tokio::test]
+    async fn forwarder_bridges_write_file_to_artifact_created() {
+        let (forwarder, bus, transcript, tenant, owner, session) = artifact_bridge_rig().await;
+        let mut rx = bus
+            .subscribe_session(session)
+            .await
+            .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+        let ctx = goal::RunContext {
+            run_id: "goal-round-write".into(),
+            goal_id: None,
+            tenant_id: Some(tenant.to_string()),
+            user_id: owner.to_string(),
+            session_id: Some(session.to_string()),
+            source: None,
+        };
+        forwarder
+            .on_event(&ctx, &write_file_event("call-w1"))
+            .await
+            .unwrap_or_else(|e| panic!("on_event 失败：{e}"));
+        // 帧序：ToolCallFinished（主事件）先于 ArtifactCreated（抄送完成后追加发布）
+        let frame = wait_frame(&mut rx, 5).await;
+        let wire::SseEvent::ToolCallFinished { tool, is_error, .. } = frame else {
+            panic!("首帧应为 ToolCallFinished，实际 {frame:?}");
+        };
+        assert_eq!(tool, "write_file");
+        assert!(!is_error);
+        let frame = wait_frame(&mut rx, 5).await;
+        let wire::SseEvent::ArtifactCreated { filename, file_id, .. } = frame else {
+            panic!("次帧应为 ArtifactCreated，实际 {frame:?}");
+        };
+        assert_eq!(filename, "out.txt", "文件名取路径末段");
+        assert!(!file_id.is_empty(), "fileId 是 attachments 行 UUID");
+        // transcript artifact 行（回放侧产物卡同源）
+        let rows = transcript
+            .read(session, 0, i64::MAX as u64)
+            .await
+            .unwrap_or_else(|e| panic!("transcript 读失败：{e}"));
+        assert!(
+            rows.iter().any(|r| r.kind == transcript::EventKind::ARTIFACT),
+            "抄送成功须落 artifact 行，实际 kinds：{:?}",
+            rows.iter().map(|r| r.kind).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarder_skips_non_file_tools_and_error_responses() {
+        let (forwarder, bus, _transcript, tenant, owner, session) = artifact_bridge_rig().await;
+        let mut rx = bus
+            .subscribe_session(session)
+            .await
+            .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+        let ctx = goal::RunContext {
+            run_id: "goal-round-shell".into(),
+            goal_id: None,
+            tenant_id: Some(tenant.to_string()),
+            user_id: owner.to_string(),
+            session_id: Some(session.to_string()),
+            source: None,
+        };
+        // 负例 1：shell 工具响应（非 write/edit_file）——只发 ToolCallFinished，
+        // 不产 ArtifactCreated
+        let mut ev = adk_core::Event::new("goal-round-shell");
+        let mut content = adk_core::Content::new("function");
+        content.parts.push(adk_core::Part::FunctionResponse {
+            function_response: adk_core::FunctionResponseData::new(
+                "shell",
+                serde_json::json!({ "output": "done", "exit": 0 }),
+            ),
+            id: Some("call-s1".into()),
+            annotations: None,
+        });
+        ev.llm_response = adk_core::LlmResponse::new(content);
+        forwarder
+            .on_event(&ctx, &ev)
+            .await
+            .unwrap_or_else(|e| panic!("on_event 失败：{e}"));
+        let frame = wait_frame(&mut rx, 5).await;
+        assert!(
+            matches!(frame, wire::SseEvent::ToolCallFinished { .. }),
+            "shell 响应仍发 ToolCallFinished，实际 {frame:?}"
+        );
+        // 负例 2：write_file 失败响应（带 error 键——is_error=true）不触发抄送
+        //（观察窗内零新帧——主帧已被上一段消费，此后到达即违例）
+        let mut ev = adk_core::Event::new("goal-round-write-fail");
+        let mut content = adk_core::Content::new("function");
+        content.parts.push(adk_core::Part::FunctionResponse {
+            function_response: adk_core::FunctionResponseData::new(
+                "write_file",
+                serde_json::json!({ "error": "path escapes workspace" }),
+            ),
+            id: Some("call-w2".into()),
+            annotations: None,
+        });
+        ev.llm_response = adk_core::LlmResponse::new(content);
+        forwarder
+            .on_event(&ctx, &ev)
+            .await
+            .unwrap_or_else(|e| panic!("on_event 失败：{e}"));
+        // 失败响应的 ToolCallFinished 主帧照发
+        let frame = wait_frame(&mut rx, 5).await;
+        assert!(
+            matches!(frame, wire::SseEvent::ToolCallFinished { .. }),
+            "失败响应主帧照发，实际 {frame:?}"
+        );
+        // 无 ArtifactCreated（限短观察窗零新帧）
+        let drained = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await;
+        assert!(
+            drained.is_err(),
+            "失败响应不应产 ArtifactCreated，实际收到 {:?}",
             drained.ok().flatten()
         );
     }

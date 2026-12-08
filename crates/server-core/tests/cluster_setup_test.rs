@@ -361,6 +361,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         runs: runs.clone(),
         runner_factory: factory,
         subagent: None,
+        artifacts: None, // 产物抄送桥（F3）——测试形态旁路
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         approval_service: None, // 审批服务注入（对账裁定项二）——测试形态旁路
     };
