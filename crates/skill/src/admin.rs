@@ -86,7 +86,8 @@ impl SkillAdminService {
     }
 
     // ===== 物化路径唯一入口（布局如需调整——如 Task 3 契约复核要求挪入子目录
-    // ——只改以下两个函数 + reconcile 扫描，消费面零散点为零）=====
+    // ——只改以下两个函数 + reconcile 扫描 + runtime.rs build_skill_toolset 的
+    // 同构消费点（其 tenant_dir join 与此互认，见该处注释），消费面零散点为零）=====
 
     /// 租户物化目录：`{materialize_root}/{tenant_id}`。
     pub fn tenant_dir(&self, tenant_id: Uuid) -> PathBuf {
