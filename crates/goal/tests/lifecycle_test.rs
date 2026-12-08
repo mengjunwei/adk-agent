@@ -291,7 +291,7 @@ fn lc_cfg() -> GoalWorkerConfig {
         activity_hook: None,
         event_forwarder: None,
         approval_service: None,
-            audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
     }
 }
 
@@ -441,6 +441,10 @@ async fn start_goal_enqueues_first_round_with_session() {
     if !text.contains("清理仓库 issue") {
         panic!("首轮 prompt 应携带 objective 文本，实际 {text}");
     }
+    // 模板段英文锚（fff7bf5 口径 / 0a6f902 落地——防中文模板回归）
+    if !text.contains("Objective:") {
+        panic!("首轮 prompt 应以 Objective: 前缀携带目标段，实际 {text}");
+    }
     // 推送面：start_goal 推一次 active 快照
     let updates = rig.updates.snapshot();
     match updates.first() {
@@ -510,21 +514,34 @@ async fn round_budget_narrows_by_remaining_tokens() {
 #[tokio::test]
 async fn continuation_prompt_carries_objective_and_state() {
     let goal = snap_of(Some(100), 40);
-    let with_last = continuation_prompt(&goal, Some("上一轮已完成 3 个 issue"));
-    if !with_last.contains("把仓库 issue 清理完") {
-        panic!("续跑 prompt 应携带 objective，实际 {with_last}");
+    // last_result 为系统组装进续跑 prompt 的模型可见摘要——英文锚对齐
+    // 模型可见文本英文口径（fff7bf5 拍板 / 0a6f902 goal 链落地）
+    let with_last = continuation_prompt(&goal, Some("Finished 3 issues in the previous round"));
+    // 模板指令段（英文口径锚——防中文模板回归）
+    if !with_last.contains("Unattended continuation") {
+        panic!("续跑 prompt 应以无人值守续跑指令开头，实际 {with_last}");
     }
-    if !with_last.contains("60") {
+    if !with_last.contains("do not invent new tasks") {
+        panic!("续跑 prompt 应携带不新增任务约束，实际 {with_last}");
+    }
+    // objective 是用户输入数据（语言跟随用户）——模板段英文、数据原样
+    if !with_last.contains("Objective: 把仓库 issue 清理完") {
+        panic!("续跑 prompt 应以 Objective: 前缀携带 objective，实际 {with_last}");
+    }
+    if !with_last.contains("60 tokens of budget remaining") {
         panic!("续跑 prompt 应携带剩余预算提示（60），实际 {with_last}");
     }
-    if !with_last.contains("上一轮已完成 3 个 issue") {
-        panic!("续跑 prompt 应携带上一轮摘要，实际 {with_last}");
+    if !with_last.contains("Previous round result: Finished 3 issues in the previous round") {
+        panic!("续跑 prompt 应携带上一轮摘要段，实际 {with_last}");
+    }
+    if !with_last.contains("Continue executing.") {
+        panic!("续跑 prompt 应以继续执行指令收尾，实际 {with_last}");
     }
     let without_last = continuation_prompt(&goal, None);
-    if !without_last.contains("把仓库 issue 清理完") {
+    if !without_last.contains("Objective: 把仓库 issue 清理完") {
         panic!("首轮 prompt 也应携带 objective，实际 {without_last}");
     }
-    if without_last.contains("上一轮") {
+    if without_last.contains("Previous round result") {
         panic!("无上一轮结果时不应出现摘要段，实际 {without_last}");
     }
 }
@@ -537,7 +554,7 @@ async fn continuation_prompt_carries_objective_and_state() {
 #[tokio::test]
 async fn finish_completes_then_enqueues_next_round() {
     let rig = Rig::new([
-        ScriptedResponse::text("第一轮结果").with_usage(UsageMetadata {
+        ScriptedResponse::text("First round result").with_usage(UsageMetadata {
             total_token_count: 50,
             ..UsageMetadata::default()
         }),
@@ -576,8 +593,12 @@ async fn finish_completes_then_enqueues_next_round() {
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !text.contains("多轮推进的目标") || !text.contains("第一轮结果") {
-        panic!("续跑 prompt 应携带 objective 与上一轮摘要，实际 {text}");
+    // 续跑 prompt：objective（用户数据）+ 英文摘要段（系统组装面锚）
+    if !text.contains("多轮推进的目标") {
+        panic!("续跑 prompt 应携带 objective，实际 {text}");
+    }
+    if !text.contains("Previous round result: First round result") {
+        panic!("续跑 prompt 应以 Previous round result: 摘要段携带上一轮结果，实际 {text}");
     }
     // 推送面：记账后快照推送
     let updates = rig.updates.snapshot();
