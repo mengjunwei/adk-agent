@@ -124,7 +124,12 @@ impl SkillAdminService {
                 self.cfg.max_content_bytes
             )));
         }
-        // ⑤ description 列宽（VARCHAR(1024)）
+        // ⑤ description 列宽（VARCHAR(1024)）——字节口径（len()）：description 是
+        //    模型可读语义字段，DB VARCHAR 按字节截断风险面按字节挡最保守；
+        // ⑥ version 列宽（VARCHAR(128)）——字符口径（chars().count()）：version 是
+        //    纯展示串（无语义消费面），字符数即用户感知长度。
+        // 两口径并置系评审裁定保留（终审 T2 M-1）：description 字节 ≥ 字符（多字节
+        // UTF-8 下更严），保守侧偏差不构成漏洞——统一口径属行为变更，不动。
         if parsed.description.len() > DESCRIPTION_MAX_BYTES {
             return Err(AppError::Invalid(format!(
                 "description {} 字节超列宽上限 {DESCRIPTION_MAX_BYTES}",
@@ -268,7 +273,12 @@ impl SkillAdminService {
         match store::update(&self.db, am).await {
             Ok(_) => {}
             Err(e) => {
-                // 互补删除：更行失败回滚刚写的物化文件（条件与上方写穿一致）
+                // 互补删除：更行失败回滚刚写的物化文件（条件与上方写穿一致）。
+                // 次生效应（终审 T2 M-2 登记）：启用行原文件已被 write_file 覆盖，
+                // 此处 quiet 删除后 DB 行仍是旧 content + enabled=true——出现
+                // 「启用行暂无物化文件」窗口，文件内容不可逆（旧文件已被覆盖）。
+                // 兜底：启动对账 reconcile（DB 权威）按行重写物化，重启自愈；
+                // tmp+rename 原子写属行为变更，留后续批次评估
                 if final_enabled && (content_changed || !m.enabled) {
                     self.remove_file_quiet(tenant_id, &m.slug).await;
                 }

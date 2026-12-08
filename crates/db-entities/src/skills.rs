@@ -4,7 +4,10 @@
 //! UNIQUE(tenant_id, slug) 单活跃版本（框架 SkillIndex 按 name 去重，更新即覆盖）；
 //! **无 hash 列**——运行时内容 hash 由框架按内容现算（内容寻址 id），行更新后
 //! 物化文件重写 hash 自然更新，零漂移面。soft_delete=None：启停由 enabled 布尔
-//! 管理（mcp_servers 同款）。
+//! soft_delete=None：启停由 enabled 布尔
+//! 管理（mcp_servers 同款）。id/tenant_id 为 sea-orm `Uuid` 强类型——SQLite 无
+//! 原生 UUID 存储以 TEXT 落库（sea-orm 转换层归一），Rust 侧强类型与库内 TEXT
+//! 两层口径并存属框架惯例（查询过滤/写入均经 sea-orm，业务面无裸字符串操作）。
 use db_core::TenantScoped;
 use sea_orm::entity::prelude::*;
 
