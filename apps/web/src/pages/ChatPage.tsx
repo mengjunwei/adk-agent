@@ -277,6 +277,7 @@ function ChatInner(props: { sessionId: string }) {
           items={viewItems}
           loading={!state.loaded}
           loadFailed={state.loadFailed}
+          running={state.running}
           interactionBusy={approvalBusy}
           turnJump={turnJump}
           onActiveTurnChange={setActiveTurnMsgId}

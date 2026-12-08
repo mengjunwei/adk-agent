@@ -322,3 +322,54 @@ describe('MessageList 进场动画', () => {
   });
 });
 
+describe('MessageList 首字节 typing 占位（审计 P2）', () => {
+  const userMsg = (id: string): UiItem => ({ kind: 'message', id, role: 'user', text: '帮我看看' });
+
+  it('running 且末项为用户气泡：渲染 typing 占位行（首字节等待态）', () => {
+    render(<MessageList items={[userMsg('m1')]} running />);
+    expect(screen.getByTestId('typing-placeholder')).toBeInTheDocument();
+  });
+
+  it('末项为流式 assistant（正文在途）：不渲染占位（气泡+打字光标已承载）', () => {
+    const items: UiItem[] = [
+      userMsg('m1'),
+      { kind: 'message', id: 'm2', role: 'assistant', text: '正在回', streaming: true },
+    ];
+    render(<MessageList items={items} running />);
+    expect(screen.queryByTestId('typing-placeholder')).not.toBeInTheDocument();
+  });
+
+  it('末项为 running 工具卡：不渲染占位（工具卡自带运行反馈，不重复铺活动指示）', () => {
+    const items: UiItem[] = [userMsg('m1'), tool('t1', 'shell', 'running')];
+    render(<MessageList items={items} running />);
+    expect(screen.queryByTestId('typing-placeholder')).not.toBeInTheDocument();
+  });
+
+  it('末项为交互卡（审批等待）：不渲染占位', () => {
+    const items: UiItem[] = [
+      userMsg('m1'),
+      {
+        kind: 'interaction',
+        id: 'ix-1',
+        callId: 'c-1',
+        tool: 'shell',
+        type: 'exec',
+        phase: 'held',
+        question: '',
+        command: 'ls',
+        decision: null,
+        answer: '',
+        resultSummary: '',
+        resultIsError: false,
+      },
+    ];
+    render(<MessageList items={items} running />);
+    expect(screen.queryByTestId('typing-placeholder')).not.toBeInTheDocument();
+  });
+
+  it('非 running 不渲染占位', () => {
+    render(<MessageList items={[userMsg('m1')]} />);
+    expect(screen.queryByTestId('typing-placeholder')).not.toBeInTheDocument();
+  });
+});
+

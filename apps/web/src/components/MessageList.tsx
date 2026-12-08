@@ -115,6 +115,8 @@ export function MessageList(props: {
   items: UiItem[];
   loading?: boolean;
   loadFailed?: boolean;
+  /** run 在途（首字节占位的判定源——ChatPage 装配 state.running） */
+  running?: boolean;
   /** 交互提交在途（按钮统一置灰防重复提交——提交链路 busy 透传） */
   interactionBusy?: boolean;
   /** 轮次导航跳转指令（msgId 寻址 → 虚拟行 scrollToIndex 定位 + turn-flash 高亮） */
@@ -179,6 +181,16 @@ export function MessageList(props: {
   });
 
   const itemsEmpty = props.items.length === 0;
+
+  // 首字节 typing 占位（审计 P2：run 开始后无文本/思考/工具活动时的等待呈现——
+  // 发送后到首 delta 前页面静默的窗口补弱表面空壳气泡 + 打字光标，参照"等待中
+  // 的流式占位"同形态）。流式气泡/思考旁注/工具卡活动行各自已承载运行反馈——
+  // 末项为流式消息、工具卡、交互卡时不重复铺占位
+  const lastItem = props.items[props.items.length - 1];
+  const showTypingPlaceholder =
+    !!props.running &&
+    !(lastItem && (lastItem.kind === 'tool' || lastItem.kind === 'interaction')) &&
+    !(lastItem && lastItem.kind === 'message' && lastItem.streaming);
 
   // 装载完成后的基线更新（渲染后跑，幂等 max；同值 setState 被 React 收敛不重渲染）
   useEffect(() => {
@@ -367,6 +379,14 @@ export function MessageList(props: {
           );
         })}
       </div>
+      {/* 首字节占位行（虚拟化容器外——单行固定不进流；弱表面空壳 + typing 光标） */}
+      {showTypingPlaceholder ? (
+        <div className="flex justify-start py-2" data-testid="typing-placeholder">
+          <div className="w-fit max-w-[88%] rounded-[var(--radius)] border border-[var(--assistant-border)] bg-[var(--assistant-bg)] px-[18px] py-[14px] text-sm [border-bottom-left-radius:4px] [box-shadow:var(--shadow-sm),var(--edge-hi)]">
+            <span className="typing" />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
