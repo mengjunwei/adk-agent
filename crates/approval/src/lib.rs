@@ -979,6 +979,9 @@ fn expire_stale(t: &mut Tables) {
 ///
 /// 原子性：Tables 单 Mutex——镜像与窄写在同一锁窗口内完成，无跨锁一致性窗口。
 /// 锁内调用（decide/decide_by_call 持锁期）。
+///
+/// 前提：`function_call_id` 在 `adk_pending` 内唯一（UUID 键——一次调用一挂起，
+/// 反查取首项 `find` 即准；重复同键挂起形态不存在，框架 call_id 生成即唯一）。
 fn mirror_to_adk_view(t: &mut Tables, function_call_id: &str, decision: &ApprovalDecision) {
     let found = t
         .adk_pending
