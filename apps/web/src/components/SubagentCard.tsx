@@ -45,7 +45,7 @@ export function SubagentCard(props: SubagentCardProps) {
   const diff = subagent.diffStats ?? null;
   return (
     <div
-      className="my-1.5 max-w-[88%] rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-4 py-2 transition-colors duration-150 hover:border-[var(--border-hover)]"
+      className="my-1.5 w-fit max-w-[88%] min-w-64 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--card)] px-4 py-2 transition-colors duration-150 hover:border-[var(--border-hover)]"
       data-testid="subagent-card"
     >
       <div className="flex items-center gap-2">
@@ -112,14 +112,19 @@ export function SubagentCard(props: SubagentCardProps) {
         )}
         {/* 工具流入口（追加批 D 语义内嵌）：子会话隔离会话的消息流承载完整工具
          * 调用流（工具卡/diff 视图同款渲染） */}
-        <Link
-          to={`/sessions/${subagent.sessionId}`}
+        {/* 子会话页寻址用剥前缀的 child UUID（http-api 会话域 Path<Uuid> 不识别
+            subagent- 前缀——带前缀跳转装载 404 实证）；新标签打开（父会话上下文
+            不丢失，同页跳转被用户裁定不佳） */}
+        <a
+          href={`#/sessions/${subagent.sessionId.replace(/^subagent-/, '')}`}
+          target="_blank"
+          rel="noreferrer"
           className="shrink-0 rounded-[var(--radius-sm)] border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
           data-testid="subagent-session-link"
           title={`打开子会话 ${subagent.sessionId} 查看完整工具调用流`}
         >
           工具流 →
-        </Link>
+        </a>
       </div>
       {/* 任务摘要（首轮 task 文本，单行截断——全文走子会话消息流） */}
       <p className="mt-1 truncate text-xs text-[var(--muted-light)]" title={subagent.task}>

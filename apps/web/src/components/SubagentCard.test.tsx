@@ -105,9 +105,10 @@ describe('SubagentCard', () => {
   it('renders_session_link：子会话工具流入口链接（隔离会话消息流 = 工具流通道）', () => {
     renderCard(snap({ sessionId: 'subagent-sa-9' }));
     const link = screen.getByTestId('subagent-session-link');
-    expect(link).toHaveAttribute('href', '/sessions/subagent-sa-9');
+    expect(link).toHaveAttribute('href', '#/sessions/sa-9');
     expect(link).toHaveAttribute('title', '打开子会话 subagent-sa-9 查看完整工具调用流');
     expect(link).toHaveTextContent('工具流 →');
+    expect(link).toHaveAttribute('target', '_blank');
   });
 
   it('批 5 三字段：toolCount/currentTool/diffStats 渲染（缺席不渲染零噪音）', () => {
