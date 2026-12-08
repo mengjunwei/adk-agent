@@ -75,50 +75,52 @@ describe('applySseEvent', () => {
     if (first?.kind === 'message') expect(first.thinking).toBe('思考中');
   });
 
-  it('字段对称隔离：thinking 只写无正文项、text 只写有正文项——流式期思考与正文恒为相邻独立项（真机 01a2535a 双卡走秒根修）', () => {
+  it('text/thinking 交替聚合同一流式 item（GLM 交错思考实时=回放同形——真机 01a25484 碎片气泡根修）', () => {
     let s = applySseEvent(empty, { type: 'thinking_delta', delta: '一轮思考' } as SseEvent);
     s = applySseEvent(s, { type: 'text_delta', delta: '正文' } as SseEvent);
-    // 正文不再合并进纯思考 item（字段对称隔离）——思考 A / 正文 B 为相邻独立项
+    // 交错聚合：思考与正文归同一 item（渲染层思考标签已撤——聚合无危害）
     s = applySseEvent(s, { type: 'text_delta', delta: '续写' } as SseEvent);
-    // 后续 text 合并进已带正文的 B（打字机）
-    s = applySseEvent(s, { type: 'thinking_delta', delta: '新一轮思考' } as SseEvent);
-    // 带正文的 B 上再来的 thinking 属新一轮——新建独立旁注 C，绝不侵入 B
+    s = applySseEvent(s, { type: 'thinking_delta', delta: '交错思考' } as SseEvent);
+    expect(s.items.length).toBe(1);
+    const only = s.items[0];
+    if (only?.kind === 'message') {
+      // 流式 delta 同轮连拼（增量语义无分隔——回放跨轮才 \n 拼接）
+      expect(only.thinking).toBe('一轮思考交错思考');
+      expect(only.text).toBe('正文续写');
+    }
+  });
+
+  it('tool_call_started 落定带正文 item 后，下一轮 thinking 新建独立 item（轮次边界）', () => {
+    let s = applySseEvent(empty, { type: 'text_delta', delta: '首轮正文' } as SseEvent);
+    s = applySseEvent(s, {
+      type: 'tool_call_started',
+      callId: 'c-1',
+      tool: 'get_context_remaining',
+    } as SseEvent);
+    s = applySseEvent(s, { type: 'thinking_delta', delta: '次轮思考' } as SseEvent);
+    // 工具隔断轮次：首轮 item 已落定（streaming=false），次轮思考新建独立旁注项
     expect(s.items.length).toBe(3);
-    const a = s.items[0];
-    const b = s.items[1];
-    const c = s.items[2];
-    if (a?.kind === 'message') {
-      expect(a.thinking).toBe('一轮思考');
-      expect(a.text).toBe('');
-    }
-    if (b?.kind === 'message') {
-      expect(b.text).toBe('正文续写');
-      expect(b.thinking).toBeUndefined();
-    }
-    if (c?.kind === 'message') {
-      expect(c.thinking).toBe('新一轮思考');
-      expect(c.text).toBe('');
+    const first = s.items[0];
+    const third = s.items[2];
+    if (first?.kind === 'message') expect(first.streaming).toBe(false);
+    if (third?.kind === 'message') {
+      expect(third.thinking).toBe('次轮思考');
+      expect(third.streaming).toBe(true);
     }
   });
 
   it('run_finished 落定收口：纯思考项并入其后正文项（多段拼接），无后继独立保留', () => {
-    let s = applySseEvent(empty, { type: 'thinking_delta', delta: '首轮思考' } as SseEvent);
+    let s = applySseEvent(empty, { type: 'tool_call_started', callId: 'c-0', tool: 'shell' } as SseEvent);
+    s = applySseEvent(s, { type: 'thinking_delta', delta: '轮末思考' } as SseEvent);
     s = applySseEvent(s, { type: 'text_delta', delta: '正文' } as SseEvent);
-    s = applySseEvent(s, { type: 'thinking_delta', delta: '末轮思考' } as SseEvent);
     s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' } as SseEvent);
-    // 首轮思考并入正文项；末轮思考无后继正文，独立保留（思考卡）
+    // 工具隔断后的思考项（流式期独立旁注）在收尾并入其后正文项
     expect(s.items.length).toBe(2);
     const merged = s.items[0];
-    const orphan = s.items[1];
     if (merged?.kind === 'message') {
       expect(merged.text).toBe('正文');
-      expect(merged.thinking).toBe('首轮思考');
+      expect(merged.thinking).toBe('轮末思考');
       expect(merged.streaming).toBe(false);
-    }
-    if (orphan?.kind === 'message') {
-      expect(orphan.text).toBe('');
-      expect(orphan.thinking).toBe('末轮思考');
-      expect(orphan.streaming).toBe(false);
     }
   });
 

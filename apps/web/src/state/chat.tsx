@@ -339,17 +339,13 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       return { ...state, running: true, activeRunId: event.runId };
     case 'text_delta': {
       const last = state.items[state.items.length - 1];
-      // 字段对称隔离（与 thinking_delta 镜像）：text 只合并进**已有正文**的流式
-      // item（打字机效果）；last 是纯思考 item（思考先到的同轮流）时正文新建
-      // 独立项——思考与正文流式期恒为相邻两项，text/thinking 字段互不侵入
-      //（隔离靠数据形状而非调用方条件；真机 01a2535a 正文+思考标签同卡实证）
-      if (
-        last &&
-        last.kind === 'message' &&
-        last.role === 'assistant' &&
-        last.streaming &&
-        last.text
-      ) {
+      // 无条件聚合进 last 流式 assistant（同响应轮的 text/thinking 归同一 item）：
+      // GLM 交错思考（text→thinking→text 交替）下按"有无正文"拆 item 会把一次
+      // 回复拆成 N 个碎片气泡（真机 01a25484 实时四碎片段证，回放却聚合——实时
+      // 与回放不一致用户差评）。渲染层已撤思考标签（MessageBubble 不再挂
+      // ThinkingNote/ThinkingDetails），"thinking 侵入正文 item"的原始危害已
+      // 不存在——数据聚合优先，实时与回放同形
+      if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
         const items = state.items.slice(0, -1).concat({ ...last, text: last.text + event.delta });
         return { ...state, items };
       }
@@ -364,16 +360,11 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
     }
     case 'thinking_delta': {
       const last = state.items[state.items.length - 1];
-      // 仅纯思考流式期追加（item 无正文）：正文已出的 streaming message 上再来的
-      // thinking 属新一轮思考——新建独立旁注而非追加，否则正文气泡挂"正在思考"
-      // 长走秒（真机 01a2535a：正文已出 114s 后第二卡 109s 双卡并存同时计时）
-      if (
-        last &&
-        last.kind === 'message' &&
-        last.role === 'assistant' &&
-        last.streaming &&
-        !last.text
-      ) {
+      // 无条件聚合进 last 流式 assistant（与 text_delta 同理——交错思考归同一
+      // item，实时与回放同形）。"正文气泡挂思考标签"的原始危害已随渲染层思考
+      // 标签全面撤除而不存在；纯思考态（text 空）的旁注由 MessageBubble 流式
+      // 分支承载（ThinkingNote），正文到达后合并显示正文
+      if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
         const items = state.items
           .slice(0, -1)
           .concat({ ...last, thinking: (last.thinking ?? '') + event.delta });
