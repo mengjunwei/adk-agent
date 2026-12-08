@@ -141,12 +141,55 @@ describe('applySseEvent', () => {
   // Task 8 起归一点在 reducer——Number() 转 number 后入 UI 状态，UsageBar 直接消费
   it('context_usage 记录 usage（bigint 归一 number），run_finished 收敛流式标记与 running', () => {
     let s = applySseEvent(empty, { type: 'text_delta', delta: '答' } as SseEvent);
-    s = applySseEvent(s, { type: 'context_usage', used: 120n, window: 200000n });
-    expect(s.usage).toEqual({ used: 120, window: 200000 });
+    s = applySseEvent(s, { type: 'context_usage', used: 120n, window: 200000n, breakdown: [] });
+    expect(s.usage).toEqual({ used: 120, window: 200000, breakdown: [] });
     s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' });
     expect(s.running).toBe(false);
     const first = s.items[0];
     if (first?.kind === 'message') expect(first.streaming).toBe(false);
+  });
+
+  it('context_usage 七桶分解归一入状态（bigint→number），breakdown 缺席恒为数组', () => {
+    // 容量面板分项行数据源：chars bigint 归一、空数组 = 未测量（只显总量条）
+    const withBd = [
+      { source: 'messages', chars: 42000n },
+      { source: 'system_prompt', chars: 6800n },
+    ];
+    let s = applySseEvent(empty, {
+      type: 'context_usage',
+      used: 120n,
+      window: 200000n,
+      breakdown: withBd,
+    });
+    expect(s.usage?.breakdown).toEqual([
+      { source: 'messages', chars: 42000 },
+      { source: 'system_prompt', chars: 6800 },
+    ]);
+    // 未测量形态：breakdown 空数组恒存（组件据此降级总量条）
+    s = applySseEvent(s, { type: 'context_usage', used: 200n, window: 200000n, breakdown: [] });
+    expect(s.usage?.breakdown).toEqual([]);
+  });
+
+  it('tool_call_finished response 原值入 tool item（实时态结构化渲染——diff/exit 码数据源）', () => {
+    let s = applySseEvent(empty, {
+      type: 'tool_call_started',
+      callId: 'call-r1',
+      tool: 'write_file',
+    } as SseEvent);
+    s = applySseEvent(s, {
+      type: 'tool_call_finished',
+      callId: 'call-r1',
+      tool: 'write_file',
+      isError: false,
+      summary: '{"bytes":1289,"diff":"@@ -0,0 +1,38 @@"}',
+      response: { bytes: 1289, diff: '@@ -0,0 +1,38 @@' },
+    } as SseEvent);
+    const tool = s.items[0];
+    expect(tool?.kind).toBe('tool');
+    if (tool?.kind === 'tool') {
+      expect(tool.status).toBe('ok');
+      expect(tool.response).toEqual({ bytes: 1289, diff: '@@ -0,0 +1,38 @@' });
+    }
   });
 
   it('approval_requested 挂起审批卡（存 callId 寻址键），审批完成后清除', () => {

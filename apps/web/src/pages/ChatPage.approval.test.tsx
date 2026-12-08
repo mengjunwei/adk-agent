@@ -141,7 +141,8 @@ describe('ChatPage 审批集成（交互生命周期单卡）', () => {
     renderChat(client);
     await startRun();
     // wire 生成物 context_usage 为 bigint；reducer 内 Number() 归一后 UsageBar 消费
-    emit({ type: 'context_usage', used: 1000n, window: 4000n });
-    await waitFor(() => expect(screen.getByText('1,000 / 4,000')).toBeInTheDocument());
+    emit({ type: 'context_usage', used: 1000n, window: 4000n, breakdown: [] });
+    // 容量面板 k 缩写形态（用户裁定："1k/4k（25%）"）
+    await waitFor(() => expect(screen.getByText('1k/4k（25%）')).toBeInTheDocument());
   });
 });

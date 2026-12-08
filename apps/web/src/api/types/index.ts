@@ -2,6 +2,7 @@
 // 业务代码统一从 '@/api/types' 导入 wire 类型。
 export type { AskAnswerRequest } from './AskAnswerRequest';
 export type { CapabilityReport } from './CapabilityReport';
+export type { ContextBreakdownItem } from './ContextBreakdownItem';
 export type { Envelope } from './Envelope';
 export type { ErrorEnvelope } from './ErrorEnvelope';
 export type { EventDto } from './EventDto';

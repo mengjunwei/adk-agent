@@ -398,6 +398,23 @@ pub struct SkillDto {
     pub updated_at: String,
 }
 
+// ---- 上下文容量面板（SSE context_usage 内嵌 breakdown；加字段非破坏不 bump） ----
+
+/// 七桶分解条目（随 SSE `context_usage` 下发）：source 为后端稳定 key（前端按
+/// source 映射中文文案与配色），chars 为请求前本地测量的字符数——**占比按字符数**
+/// 与 token 占用（used/window，provider usage）是两套并存口径。
+/// 加字段非破坏：旧客户端未知字段忽略（SubagentSnapshot 同款裁决）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ContextBreakdownItem {
+    /// 桶 key："system_prompt" | "meta_user_context" | "skills" | "tool_prompt"
+    /// | "system_tool_schemas" | "mcp_tool_schemas" | "messages"（前后端同源对齐）
+    pub source: String,
+    /// 该桶字符数（0 = 桶在但无内容）
+    pub chars: u64,
+}
+
 // ---- 健康 ----
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]

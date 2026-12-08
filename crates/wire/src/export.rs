@@ -50,6 +50,7 @@ pub fn export_all_ts(dir: &str) -> AppResult<usize> {
     export_type!(dir, &mut failures, EventDto);
     export_type!(dir, &mut failures, CapabilityReport);
     export_type!(dir, &mut failures, GoalSnapshot);
+    export_type!(dir, &mut failures, ContextBreakdownItem);
     // SSE 与错误信封
     export_type!(dir, &mut failures, SseEvent);
     export_type!(dir, &mut failures, util::ErrorEnvelope);

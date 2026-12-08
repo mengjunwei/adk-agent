@@ -36,6 +36,11 @@ pub struct BuiltinConfig {
     /// 当前默认模型窗口提供者：Some 时注册 get_context_remaining 自查工具
     ///（serve 侧随模型解析更新；None=不注册，工具查询层不报错只缺席）。
     pub context_window_of: Option<WindowProvider>,
+    /// usage 种子键（get_context_remaining measured 口径数据源）：装配侧传
+    /// agent crate `window.rs USAGE_SEED_KEY`——本 crate 不依赖 agent，键值
+    /// 经参数单一事实源传递（session state 键，pump 出口持久化 provider
+    /// token 总量；种子缺席时工具自动退字符估算并标注 source=estimated）。
+    pub usage_seed_key: &'static str,
     #[cfg(feature = "screenshot")]
     pub capturer: Option<Arc<dyn ScreenCapturer>>,
     /// 审批等待表挂点（C2 修复）：ask_user 挂确认事件时自行登记等待表——REST
@@ -59,7 +64,7 @@ pub fn build_registry(cfg: BuiltinConfig) -> ToolRegistry {
     }
     // chars_per_token=3 与压缩推荐档一致（best-practices §3.2）
     if let Some(window_of) = cfg.context_window_of {
-        reg.register(context_usage_tool(window_of, 3));
+        reg.register(context_usage_tool(window_of, 3, cfg.usage_seed_key));
     }
     reg.register(ask_user_tool(cfg.approvals));
     reg.register(env_probe_tool());

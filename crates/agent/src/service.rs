@@ -224,6 +224,11 @@ impl AgentService {
                     .push(adk_core::Part::Text { text: envelope });
             }
         }
+        // 容量面板七桶分解测量（请求前本地测量，fail-open——恒返回七桶，桶内
+        // 失败记 0，绝不影响 run；展示数据与 provider usage 两套口径并存）。
+        // 会话快照一次装载（state 视图供工具面按激活态枚举 + 事件历史投影），
+        // 读取失败按空会话继续（新会话首轮同形态）。
+        let breakdown = self.measure_breakdown(&identity, &user_content).await;
         let outcome = self
             .pump(
                 &identity,
@@ -233,6 +238,7 @@ impl AgentService {
                 window,
                 runner,
                 run_config,
+                breakdown,
                 sink,
             )
             .await;
@@ -484,6 +490,7 @@ impl AgentService {
         window: u64,
         runner: Arc<adk_runner::Runner>,
         run_config: adk_core::RunConfig,
+        breakdown: Vec<wire::dto::ContextBreakdownItem>,
         sink: &mut dyn EventSink,
     ) -> PumpOutcome {
         let mut stream = match runner
@@ -542,7 +549,13 @@ impl AgentService {
             if let Some(u) = &ev.llm_response.usage_metadata {
                 last_usage = Some(u.clone());
             }
-            let outs = plan(&ev, &input.run_id, &mut deltas, window);
+            let outs = plan(
+                &ev,
+                &input.run_id,
+                &mut deltas,
+                window,
+                Some(&breakdown),
+            );
             for o in outs {
                 if let Err(e) = self.deliver(session_id, sink, o).await {
                     return PumpOutcome::Failed {
@@ -599,6 +612,38 @@ impl AgentService {
         }
     }
 
+    /// 容量面板七桶分解测量（run_locked pump 前调用，fail-open）。会话快照一次
+    /// 装载：state 视图供工具面按 skill 激活态枚举 + 事件历史投影 messages 桶；
+    /// 读取失败按空会话继续（新会话首轮同形态，breakdown 缺历史只少 messages）。
+    async fn measure_breakdown(
+        &self,
+        identity: &adk_core::AdkIdentity,
+        user_turn: &adk_core::Content,
+    ) -> Vec<wire::dto::ContextBreakdownItem> {
+        let snapshot = self.deps().sessions.get_for_identity(identity).await.ok();
+        let state_view = snapshot
+            .as_ref()
+            .map(|s| adk_session::State::all(s.state()));
+        let history_events = snapshot
+            .as_ref()
+            .map(|s| s.events().all())
+            .unwrap_or_default();
+        crate::context_breakdown::measure(crate::context_breakdown::BreakdownInputs {
+            base_instruction: crate::prompts::assemble_base_instruction(
+                self.deps().subagent.get().is_some(),
+            ),
+            skill_prompt_chars: self.deps().skill_prompt_chars,
+            tools: self.deps().tools.clone(),
+            app_name: identity.app_name.as_ref().to_string(),
+            user_id: identity.user_id.as_ref().to_string(),
+            session_id: identity.session_id.as_ref().to_string(),
+            state_view,
+            history_events,
+            user_turn: user_turn.clone(),
+        })
+        .await
+    }
+
     /// 翻译产出的投递：行落库（失败仅告警不阻断 SSE）+ SSE 下发（失败上抛终止 run）。
     async fn deliver(
         &self,
@@ -646,14 +691,9 @@ impl AgentService {
         resolved: &llm::ResolvedModel,
         model: Arc<dyn adk_core::Llm>,
     ) -> AgentBuildContext {
-        // 子代理委托纪律 volatile 段（subagent P3 收官增补）：槽内 host 在位时
-        // 拼入（kill switch 面一致——四工具与 hint 同条件）；volatile 条件段
-        // 不碰 stable 前缀（prompt caching 纪律）。
-        let mut instruction = crate::prompts::BASE_INSTRUCTION.to_string();
-        if self.deps().subagent.get().is_some() {
-            instruction.push_str("\n\n");
-            instruction.push_str(crate::prompts::SUBAGENT_HINTS);
-        }
+        // 基础指令与分解测量同源（prompts::assemble_base_instruction——防漂移）
+        let instruction =
+            crate::prompts::assemble_base_instruction(self.deps().subagent.get().is_some());
         AgentBuildContext {
             app_name: tenant_id.to_string(),
             agent_name: "root".into(),

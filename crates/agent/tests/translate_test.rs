@@ -31,7 +31,7 @@ fn partial_text_becomes_delta_without_row() {
         ..event(Content::new("model").with_text(""), EventActions::default())
     };
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     assert!(
         outs.iter()
             .any(|o| matches!(o.sse, Some(SseEvent::TextDelta { .. })))
@@ -48,7 +48,7 @@ fn final_text_supplements_delta_and_keeps_full_row() {
         EventActions::default(),
     );
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     assert!(
         outs.iter().any(|o| o
             .row
@@ -96,8 +96,8 @@ fn streamed_final_supplements_only_suffix() {
         ..event(Content::new("model").with_text(""), EventActions::default())
     };
     let mut deltas = EventTextDeltas::default();
-    let mut outs = plan(&ev_partial, "run-1", &mut deltas, 128_000);
-    outs.extend(plan(&ev_final, "run-1", &mut deltas, 128_000));
+    let mut outs = plan(&ev_partial, "run-1", &mut deltas, 128_000, None);
+    outs.extend(plan(&ev_final, "run-1", &mut deltas, 128_000, None));
     let joined: String = outs
         .iter()
         .filter_map(|o| match o.sse.as_ref() {
@@ -138,8 +138,8 @@ fn final_delta_empty_when_suffix_fully_emitted() {
         ..event(Content::new("model").with_text(""), EventActions::default())
     };
     let mut deltas = EventTextDeltas::default();
-    let mut outs = plan(&ev_partial, "run-1", &mut deltas, 128_000);
-    outs.extend(plan(&ev_final, "run-1", &mut deltas, 128_000));
+    let mut outs = plan(&ev_partial, "run-1", &mut deltas, 128_000, None);
+    outs.extend(plan(&ev_final, "run-1", &mut deltas, 128_000, None));
     let final_deltas = outs[1..]
         .iter()
         .filter(|o| {
@@ -175,7 +175,7 @@ fn thinking_delta_and_final_thinking_row() {
         ..event(Content::new("model").with_text(""), EventActions::default())
     };
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     assert!(
         outs.iter()
             .any(|o| matches!(o.sse, Some(SseEvent::ThinkingDelta { .. })))
@@ -193,7 +193,7 @@ fn thinking_delta_and_final_thinking_row() {
         },
         EventActions::default(),
     );
-    let outs = plan(&ev_final, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev_final, "run-1", &mut deltas, 128_000, None);
     assert!(
         outs.iter().any(|o| o
             .row
@@ -239,7 +239,7 @@ fn tool_call_maps_to_started_and_row() {
         ..event(Content::new("model").with_text(""), EventActions::default())
     };
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     let started = outs.iter().any(|o| match o.sse.as_ref() {
         Some(SseEvent::ToolCallStarted { call_id, .. }) => call_id.as_str() == "call-1",
         _ => false,
@@ -270,7 +270,7 @@ fn tool_result_maps_to_finished_with_error_flag() {
         ..event(Content::new("model").with_text(""), EventActions::default())
     };
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     let finished = outs.iter().any(|o| match o.sse.as_ref() {
         Some(SseEvent::ToolCallFinished {
             call_id, is_error, ..
@@ -278,6 +278,14 @@ fn tool_result_maps_to_finished_with_error_flag() {
         _ => false,
     });
     assert!(finished, "工具结果下发 ToolCallFinished 且 is_error=true");
+    // response 原值随事件下发（实时态工具卡结构化渲染——与落库 meta.response 同源）
+    let response_hit = outs.iter().any(|o| match o.sse.as_ref() {
+        Some(SseEvent::ToolCallFinished { response, .. }) => {
+            response["error"] == "exit 1" && response["stdout"] == ""
+        }
+        _ => false,
+    });
+    assert!(response_hit, "ToolCallFinished 必须携带 response 原值");
     assert!(outs.iter().any(|o| {
         o.row
             .as_ref()
@@ -306,7 +314,7 @@ fn confirmation_pending_result_is_not_an_error() {
         ..event(Content::new("model").with_text(""), EventActions::default())
     };
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     let finished = outs.iter().any(|o| match o.sse.as_ref() {
         Some(SseEvent::ToolCallFinished {
             call_id, is_error, ..
@@ -332,7 +340,7 @@ fn tool_confirmation_maps_to_approval_requested() {
     };
     let ev = event(Content::new("model").with_text(""), actions);
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     // 终审 F1：事件携带审批寻址统一键 functionCallId（与桥登记/REST 回填同键）
     let carried = outs.iter().any(|o| match o.sse.as_ref() {
         Some(SseEvent::ApprovalRequested {
@@ -386,7 +394,7 @@ fn tool_confirmation_without_call_id_falls_back_to_anon() {
     };
     let ev = event(Content::new("model").with_text(""), actions);
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     let call_id = outs.iter().find_map(|o| match o.sse.as_ref() {
         Some(SseEvent::ApprovalRequested {
             function_call_id, ..
@@ -413,7 +421,7 @@ fn compaction_and_usage_map_to_sse_and_rows() {
     };
     let ev = event(Content::new("model").with_text(""), actions);
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     assert!(
         outs.iter()
             .any(|o| matches!(o.sse, Some(SseEvent::ContextCompacted { .. })))
@@ -437,9 +445,10 @@ fn compaction_and_usage_map_to_sse_and_rows() {
         llm_response: resp,
         ..event(Content::new("model").with_text(""), EventActions::default())
     };
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     let usage_hit = outs.iter().any(|o| match o.sse.as_ref() {
-        Some(SseEvent::ContextUsage { used, window }) => *used == 15 && *window == 128_000,
+        Some(SseEvent::ContextUsage { used, window, breakdown }) =>
+            *used == 15 && *window == 128_000 && breakdown.is_empty(),
         _ => false,
     });
     assert!(usage_hit, "usage 翻译为 ContextUsage 15/128000");
@@ -453,6 +462,20 @@ fn compaction_and_usage_map_to_sse_and_rows() {
         .unwrap_or_else(|| panic!("USAGE 行必产"));
     assert_eq!(usage_row.input_tokens, Some(10));
     assert_eq!(usage_row.output_tokens, Some(5));
+
+    // breakdown 传递（容量面板）：Some 时事件携带七桶快照；None 时事件恒带空数组
+    let with_bd = vec![wire::dto::ContextBreakdownItem {
+        source: "messages".into(),
+        chars: 420,
+    }];
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, Some(&with_bd));
+    let bd_hit = outs.iter().any(|o| match o.sse.as_ref() {
+        Some(SseEvent::ContextUsage { breakdown, .. }) => {
+            breakdown.len() == 1 && breakdown[0].source == "messages" && breakdown[0].chars == 420
+        }
+        _ => false,
+    });
+    assert!(bd_hit, "breakdown 随 context_usage 帧下发");
 }
 
 #[test]
@@ -467,7 +490,7 @@ fn steering_action_maps_to_steer_accepted() {
     };
     let ev = event(Content::new("model").with_text(""), actions);
     let mut deltas = EventTextDeltas::default();
-    let outs = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs = plan(&ev, "run-1", &mut deltas, 128_000, None);
     assert!(
         outs.iter()
             .any(|o| matches!(o.sse, Some(SseEvent::SteerAccepted { .. })))
@@ -531,7 +554,7 @@ fn outbound_option_semantics_hold() {
         ..event(Content::new("model").with_text(""), EventActions::default())
     };
     let mut deltas = EventTextDeltas::default();
-    let outs: Vec<Outbound> = plan(&ev, "run-1", &mut deltas, 128_000);
+    let outs: Vec<Outbound> = plan(&ev, "run-1", &mut deltas, 128_000, None);
     assert!(outs.iter().all(|o| o.row.is_none()), "partial 增量不落库");
     assert!(
         outs.iter()

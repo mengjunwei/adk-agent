@@ -65,6 +65,11 @@ pub use admin::{SkillAdminService, SkillInput, SkillPatch};
 /// 构造签名透传面（`SkillAdminService::new` 的 cfg 参数类型）——re-export 使
 /// 消费方（Task 4 http-api / Task 5 server-core）与装配签名自洽。
 pub use config::SkillSection;
+/// skill 渐进披露指令块构造（容量面板 skills 桶测量面）：装配段以
+/// `SkillToolset::process_llm_request` 同参调用测得注入文本字符数，经
+/// AgentDeps.skill_prompt_chars 传入 agent 分解测量——agent crate 不依赖
+/// adk-skill，本 re-export 是唯一透传通道。
+pub use adk_skill::build_skill_system_instruction;
 /// 平台静态工具面快照注册表（装配期快照形态裁定见模块头注）。
 pub use registry::PlatformToolRegistry;
 /// tenant 索引装载 + 渐进披露工具集组装（Task 5 装配段入口）。

@@ -131,6 +131,18 @@ pub async fn compose_instruction(base: &str) -> String {
     s
 }
 
+/// 装配层基础指令（BASE_INSTRUCTION + 子代理委托纪律条件段）——`build_context`
+/// 与 `context_breakdown` 分解测量共用本函数（同源防漂移：两处独立拼接会在
+/// subagent 开关变化时给出与实际 instruction 不一致的测量）。
+pub fn assemble_base_instruction(subagent_on: bool) -> String {
+    let mut instruction = BASE_INSTRUCTION.to_string();
+    if subagent_on {
+        instruction.push_str("\n\n");
+        instruction.push_str(SUBAGENT_HINTS);
+    }
+    instruction
+}
+
 /// 压缩摘要引导行（参照项目 templates/compact/summary_prefix.md 基底 + Claude Code
 /// 压缩回注骨架四句——P0a 笔记 2026-12-06 蓝本）：替换历史时作为 user-role 条目
 /// 首行，告知模型接续既有工作，并锁定四条安全边界——摘要非新指令 / 跨会话消息

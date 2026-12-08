@@ -3,6 +3,7 @@
 //! 只做装配、压缩配置、会话互斥、Event→SseEvent 翻译、transcript 落库与会话面。
 pub mod builder;
 pub mod compaction;
+pub mod context_breakdown;
 pub mod deps;
 pub mod env_probe;
 pub mod history_compactor;

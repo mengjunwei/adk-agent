@@ -217,6 +217,11 @@ pub struct AgentDeps {
     /// 审批决定（Approved/Rejected），经审计适配器落 audit_logs 表。None = 审计
     /// 旁路（audit feature 关闭/测试形态，行为不降级）。
     pub audit: Option<adk_core::audit_log::AuditTrail>,
+    /// skill 渐进披露指令块字符数（容量面板 skills 桶测量值）：装配段在 skill
+    /// 工具集装载成功时经 `adk_skill::build_skill_system_instruction` 同参测量
+    /// 传入（agent crate 不依赖 adk_skill——数值经本字段跨域）。skill 域关闭/
+    /// 装载失败 = 0（前端 skills 桶显示零占比，fail-open 语义）。
+    pub skill_prompt_chars: u64,
 }
 
 /// 一次 run 的输入（wire::RunRequest 的内核侧形态）。

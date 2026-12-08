@@ -47,6 +47,7 @@ fn all_fourteen_variants_use_snake_case_tag() {
             tool: "read_file".into(),
             is_error: false,
             summary: "ok".into(),
+            response: serde_json::json!({ "bytes": 1289 }),
         },
         SseEvent::ApprovalRequested {
             run_id: "r".into(),
@@ -57,6 +58,7 @@ fn all_fourteen_variants_use_snake_case_tag() {
         SseEvent::ContextUsage {
             used: 100,
             window: 1000,
+            breakdown: Vec::new(),
         },
         SseEvent::ContextCompacted {
             used_before: 950,
@@ -103,15 +105,42 @@ fn context_usage_serializes_camel_case_fields() {
     let e = SseEvent::ContextUsage {
         used: 950,
         window: 1000,
+        breakdown: vec![
+            wire::dto::ContextBreakdownItem {
+                source: "messages".into(),
+                chars: 42_000,
+            },
+            wire::dto::ContextBreakdownItem {
+                source: "system_prompt".into(),
+                chars: 6_800,
+            },
+        ],
     };
     let j = serde_json::to_value(&e).unwrap_or_default();
     assert_eq!(j["type"], "context_usage");
     assert_eq!(j["used"], 950);
     assert_eq!(j["window"], 1000);
+    // breakdown 条目形状 {source, chars}（前端容量面板分项行数据源）
+    assert_eq!(j["breakdown"][0]["source"], "messages");
+    assert_eq!(j["breakdown"][0]["chars"], 42_000);
     let back: SseEvent = serde_json::from_value(j).unwrap_or(SseEvent::TextDelta {
         delta: String::new(),
     });
     assert!(matches!(back, SseEvent::ContextUsage { .. }));
+}
+
+#[test]
+fn context_usage_empty_breakdown_means_unmeasured() {
+    // 空 breakdown = 本 run 未测量（测量缺席/失败 fail-open；旧会话回放）——
+    // 前端据此只显总量条；序列化恒为数组（无 null 歧义）
+    let e = SseEvent::ContextUsage {
+        used: 10,
+        window: 1000,
+        breakdown: Vec::new(),
+    };
+    let j = serde_json::to_value(&e).unwrap_or_default();
+    assert!(j["breakdown"].is_array(), "breakdown 恒为数组");
+    assert_eq!(j["breakdown"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]
@@ -132,6 +161,27 @@ fn approval_requested_carries_function_call_id() {
         delta: String::new(),
     });
     assert!(matches!(back, SseEvent::ApprovalRequested { .. }));
+}
+
+#[test]
+fn tool_call_finished_carries_response_payload() {
+    // 追加任务（实时态工具卡结构化渲染）：response 原值随事件下发——与落库
+    // meta.response 同源；camelCase 字段名（rename_all_fields）序列化形态锁定
+    let e = SseEvent::ToolCallFinished {
+        call_id: "c-2".into(),
+        tool: "write_file".into(),
+        is_error: false,
+        summary: r#"{"bytes":1289,"diff":"@@ -0,0 +1,38 @@..."}"#.into(),
+        response: serde_json::json!({ "bytes": 1289, "diff": "@@ -0,0 +1,38 @@" }),
+    };
+    let j = serde_json::to_value(&e).unwrap_or_default();
+    assert_eq!(j["type"], "tool_call_finished");
+    assert_eq!(j["response"]["bytes"], 1289);
+    assert_eq!(j["response"]["diff"], "@@ -0,0 +1,38 @@");
+    let back: SseEvent = serde_json::from_value(j).unwrap_or(SseEvent::TextDelta {
+        delta: String::new(),
+    });
+    assert!(matches!(back, SseEvent::ToolCallFinished { .. }));
 }
 
 #[test]

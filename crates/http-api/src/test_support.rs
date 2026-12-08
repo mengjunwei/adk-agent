@@ -267,6 +267,7 @@ pub fn mock_agent_echo(
         // 无人值守 run store（Task 5）：http-api 测试为 attended 路径，恒 None
         durable_runs: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+        skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
         // 子代理宿主装配槽（P3 Task 5）：http-api 测试为 attended 路径，槽恒空
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
     }))
@@ -318,6 +319,7 @@ pub fn mock_agent_with_tools(
         // 无人值守 run store：http-api 测试为 attended 路径，恒 None
         durable_runs: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+        skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
         // 子代理宿主装配槽：http-api 测试为 attended 路径，槽恒空
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
     }))

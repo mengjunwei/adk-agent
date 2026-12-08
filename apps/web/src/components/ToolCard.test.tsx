@@ -361,6 +361,9 @@ describe('ToolCard 响应结构化能力（shell exit 码 / diff 视图 / 截图
     expect(diffEl.querySelector('.diff-line.meta')).not.toBeNull();
     // diff 命中 → content 块隐藏（同一写入不显示两遍）
     expect(screen.queryByTestId('tool-card-content')).not.toBeInTheDocument();
+    // diff 命中 → 输出块跳过（summary 转义 JSON 不与 diff 视图同文两显——
+    // 参照实现口径：diff 视图已渲染的写入类工具跳过结果 JSON）
+    expect(screen.queryByTestId('tool-card-output')).not.toBeInTheDocument();
   });
 
   it('无 response 时 args 构造兜底：edit_file old/new → del/add，write_file content → 全 add', async () => {

@@ -51,11 +51,16 @@ pub fn sse_of_error(err: &adk_core::AdkError, run_id: &str, trace_id: &str) -> S
 }
 
 /// 单事件翻译：返回零或多条 SSE + 落库行。
+///
+/// `breakdown`：容量面板七桶分解（run 前请求前测量，整个 run 恒定快照——
+/// 逐帧随 context_usage 重复携带同一快照，前端幂等覆盖；None = 未测量形态，
+/// 事件只带空数组）。展示数据不落库（USAGE 行 meta 仍只有 token 三分项）。
 pub fn plan(
     event: &Event,
     run_id: &str,
     deltas: &mut EventTextDeltas,
     window: u64,
+    breakdown: Option<&[wire::dto::ContextBreakdownItem]>,
 ) -> Vec<Outbound> {
     let mut out = Vec::new();
     let is_partial = event.llm_response.partial;
@@ -168,6 +173,9 @@ pub fn plan(
                 tool: res.name.to_string(),
                 is_error,
                 summary: summarize(res.response),
+                // response 原值随事件下发（实时态工具卡结构化渲染——diff 视图/
+                // exit 码/screenshot；与落库 meta.response 同源原值）
+                response: res.response.clone(),
             }),
             row: Some(row_json(
                 EventKind::TOOL_RESULT,
@@ -237,6 +245,7 @@ pub fn plan(
             sse: Some(SseEvent::ContextUsage {
                 used: u.total_token_count.max(0) as u64,
                 window,
+                breakdown: breakdown.unwrap_or(&[]).to_vec(),
             }),
             row: Some(NewSessionEvent {
                 kind: EventKind::USAGE,

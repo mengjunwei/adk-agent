@@ -455,10 +455,15 @@ pub(crate) async fn build_domain_services(
     // allowed-tools 解析快照只含平台静态工具面（board/subagent/mcp 动态工具不进
     // 快照——Permissive 兜底，边界见 skill 装配段模块注释）。
     #[cfg(feature = "skill")]
-    let (skill_svc, skill_caps_ready) = match assemble_skill(&cfg.skill, &db).await {
+    let (skill_svc, skill_caps_ready, skill_prompt_chars) = match assemble_skill(&cfg.skill, &db).await {
         Ok(Some(assembly)) => {
             let registry = Arc::new(skill::PlatformToolRegistry::new(builtin_snapshot));
-            match skill::build_skill_toolset(
+            // skills 桶测量（容量面板七桶分解）：工具集在位时以 SkillToolset
+            // process_llm_request 同参构造注入指令块（progressive.rs——prefix=
+            // None、三核心工具全可用、无脚本执行），与实际注入文本一致；正文
+            // 按需 load_skill 进对话后自然计入 messages 桶。装载失败/空租户 = 0
+            // （fail-open，面板 skills 桶零占比）。
+            let measured = match skill::build_skill_toolset(
                 &assembly.materialize_root,
                 default_tenant,
                 registry,
@@ -473,32 +478,47 @@ pub(crate) async fn build_domain_services(
                         "skill 工具集装载成功（三工具 member 已挂）"
                     );
                     members.push(toolset);
+                    skill::build_skill_system_instruction(
+                        None,
+                        Some(&["list_skills", "load_skill", "load_skill_resource"]),
+                        None,
+                        false,
+                    )
+                    .len() as u64
                 }
                 // 空租户零 skill——零 member 不空挂三工具（能力位仍上报，见 push 区）
-                Ok(None) => tracing::info!(
-                    root = %assembly.materialize_root.display(),
-                    tenant = %default_tenant,
-                    "skill 索引为空——零 member（无 skill 或发现语义未命中物化布局）"
-                ),
+                Ok(None) => {
+                    tracing::info!(
+                        root = %assembly.materialize_root.display(),
+                        tenant = %default_tenant,
+                        "skill 索引为空——零 member（无 skill 或发现语义未命中物化布局）"
+                    );
+                    0
+                }
                 // 装载失败 warn 忽略 member 不进（mcp toolset 同槽同构纪律）；
                 // **capabilities 仍上报**——skill_caps_ready 取 (admin, true)，
                 // 能力位表态"域开启"非"有工具面"（board 同款；管理面可用与
                 // 工具面独立——deviations ⑥ 补充登记，测试锁定
                 // build_err_caps_still_reported）
-                Err(e) => tracing::warn!(error = %e, "skill 工具集装载失败，已忽略挂载"),
-            }
-            (Some(assembly.admin), true)
+                Err(e) => {
+                    tracing::warn!(error = %e, "skill 工具集装载失败，已忽略挂载");
+                    0
+                }
+            };
+            (Some(assembly.admin), true, measured)
         }
         // kill switch 关——三断面全零
-        Ok(None) => (None, false),
+        Ok(None) => (None, false, 0),
         // 模块门兜底（非死分支断言）：配置级故障在 assemble_skill 内已 panic，
         // 本臂属防御形态——装配失败零装配零上报不带病运行（签名对齐
         // goal/subagent 装配函数族所需，语义见 assemble_skill # Errors）
         Err(e) => {
             tracing::warn!(error = %e, "skill 装配失败，零装配零上报");
-            (None, false)
+            (None, false, 0)
         }
     };
+    #[cfg(not(feature = "skill"))]
+    let skill_prompt_chars: u64 = 0;
     let tools_set: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
     #[cfg(feature = "attachments")]
     let artifacts = Some(Arc::new(artifact::ArtifactService::new(
@@ -526,6 +546,9 @@ pub(crate) async fn build_domain_services(
             util_redact::Redactor::new(),
         )),
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
+        // skills 桶测量值（容量面板七桶分解，context_breakdown 消费）——skill
+        // 装配段以 process_llm_request 同参测得；域关闭/装载失败 = 0（fail-open）
+        skill_prompt_chars,
         leases,
         approval_timeout: std::time::Duration::from_secs(120),
         // 动态窗口槽 clone 共享（goal 生产 runner 工厂经 DomainServices 同槽写入）
@@ -804,7 +827,7 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
             return Ok(());
         };
         let mut deltas = adk_core::EventTextDeltas::default();
-        for outbound in agent::translate::plan(event, &ctx.run_id, &mut deltas, 0) {
+        for outbound in agent::translate::plan(event, &ctx.run_id, &mut deltas, 0, None) {
             let Some(sse) = outbound.sse else {
                 continue;
             };
@@ -2031,6 +2054,8 @@ fn build_builtin_toolset(
             Arc::new(move || agent::read_window_slot(&slot).map(|w| w.context_window))
                 as builtin_tools::WindowProvider
         }),
+        // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
+        usage_seed_key: agent::USAGE_SEED_KEY,
         shell: Some(Arc::new(sandbox::SandboxShellExecutor::new())),
         approvals: Some(approvals),
     });
@@ -2063,6 +2088,8 @@ fn build_builtin_toolset(
             Arc::new(move || agent::read_window_slot(&slot).map(|w| w.context_window))
                 as builtin_tools::WindowProvider
         }),
+        // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
+        usage_seed_key: agent::USAGE_SEED_KEY,
         shell: None,
         approvals: Some(approvals),
     });
@@ -3257,6 +3284,7 @@ mod tests {
             // 治理审计挂点（对账裁定项二）：AdkAuditBridge 直包真库——attend 两轮
             // 的框架 governed path 事件（工具/审批决定）落 audit_logs 表的端到端面
             audit: Some(adk_audit_trail_of(&db, tenant)),
+            skill_prompt_chars: 0, // 容量面板 skills 桶测量（探针形态 skill 域关闭）
         };
         let svc = Arc::new(agent::AgentService::new(deps));
 

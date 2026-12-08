@@ -116,7 +116,8 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
   // held 等待中间态不呈输出（等待回答语义，非结果）
   const output = item.status === 'held' ? '' : item.summary;
   const clampCmd = needsCommandClamp(cmd);
-  const canExpand = Boolean(cmd || path || content || paramsJson || output);
+  // diffRows 纳入展开理由（输出块在 diff 命中时跳过——展开体仍需可达）
+  const canExpand = Boolean(cmd || path || content || paramsJson || output || diffRows);
   // 输出默认收起（用户裁定"默认都关闭"对齐参照实现收起形态）：收起态=纯标题行
   //（失败红块除外——错误摘要独立可达性）；点开卡头才见输出/参数全文
   const [open, setOpen] = useState(false);
@@ -276,8 +277,11 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
           ) : null}
           {/* 输出块（默认收起——用户裁定变更，见上方 open 注释）：
               等宽 pre 5 行钳制内部滚动（max-h calc(8.5em+24px) 覆盖 tool-code 的
-              border/radius），复制钮 absolute 右上（shell-copy 同位 8px/z-1） */}
-          {output ? (
+              border/radius），复制钮 absolute 右上（shell-copy 同位 8px/z-1）。
+              diff 视图已渲染的写入类工具跳过结果 JSON（防同文两显——diff 已是
+              response.diff 的结构化呈现，转义串再显一次纯噪音；失败无 diff 时
+              diffRows 为 null 不受影响，错误详情仍走输出块/红块） */}
+          {output && !diffRows ? (
             <div className="relative" data-testid="tool-card-output">
               <SectionLabel text="输出" />
               <pre className="tool-code max-h-[calc(8.5em+24px)] overflow-auto rounded-none border-none">

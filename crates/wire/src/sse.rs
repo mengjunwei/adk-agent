@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use util::ErrorEnvelope;
 
-use crate::dto::{GoalSnapshot, SubagentSnapshot};
+use crate::dto::{ContextBreakdownItem, GoalSnapshot, SubagentSnapshot};
 
 /// run 以挂起（等待审批确认）收尾时的 RunInterrupted.reason 稳定标记（C2 修复）：
 /// 框架确认事件（actions.tool_confirmation 携带）使 run 以挂起结束，终态复用
@@ -50,6 +50,12 @@ pub enum SseEvent {
         tool: String,
         is_error: bool,
         summary: String,
+        /// 工具响应原值（与落库 meta.response 同源——上游 governor 脱敏已在
+        /// response 进事件前完成，无新增暴露面；SSE 内存流不落盘无容量问题）。
+        /// 实时态工具卡结构化渲染数据源（write/edit_file diff 红绿视图、shell
+        /// exit 码徽标、screenshot 图片——此前只在回放路径可得）。加字段非破坏
+        /// 不 bump PROTOCOL_VERSION（旧客户端未知字段忽略）。
+        response: serde_json::Value,
     },
     /// shell 审批与确认合并（设计 §4.1）。function_call_id 是审批寻址统一键：
     /// 桥登记 pending / 决定轮询 / SSE 事件 / REST approve 回填四处同键（终审 F1
@@ -60,9 +66,14 @@ pub enum SseEvent {
         tool: String,
         preview: String,
     },
+    /// 用量：used/window 是 provider usage 的 token 占用口径；breakdown 是
+    /// 请求前本地测量的七桶字符分解（容量面板分项彩色占比行数据源）——
+    /// 两套口径并存。空 breakdown = 本 run 未测量（测量缺席/失败 fail-open，
+    /// 旧会话回放）——前端只显总量条。加字段非破坏不 bump PROTOCOL_VERSION。
     ContextUsage {
         used: u64,
         window: u64,
+        breakdown: Vec<ContextBreakdownItem>,
     },
     ContextCompacted {
         used_before: u64,

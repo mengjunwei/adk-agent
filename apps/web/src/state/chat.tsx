@@ -8,6 +8,7 @@ import type {
   SubagentSnapshot,
   SseEvent,
 } from '@/api/types';
+import type { UsageBreakdownItem } from '@/components/UsageBar';
 import {
   businessCallIdOf,
   codecCallsOf,
@@ -134,8 +135,9 @@ export interface ChatState {
   // 活跃 run 幂等键：审批等反向 REST（POST /runs/{id}/approve）的寻址来源
   activeRunId: string | null;
   // 归一点在 reducer：wire 生成物 context_usage 的 used/window 为 bigint，Number()
-  // 转 number 后入 UI 状态，UsageBar 直接消费
-  usage: { used: number; window: number } | null;
+  // 转 number 后入 UI 状态，UsageBar 直接消费。breakdown 为七桶字符分解（容量面板
+  // 分项彩色占比行数据源）；空数组 = 本 run 未测量（旧会话/测量缺席）→ 只显总量条
+  usage: { used: number; window: number; breakdown: UsageBreakdownItem[] } | null;
   // callId = SSE functionCallId（审批寻址统一键）：approve 回填以此寻址桥登记的
   // pending；runId 仅作展示关联（终审 F1 修复——此前只能以 runId 寻址，后端查无
   // pending 落 4101 假回执，桥超时 Deny）
@@ -306,7 +308,8 @@ function endStreaming(items: UiItem[]): UiItem[] {
     if (thinkPos !== -1 && it.kind === 'message' && it.role === 'assistant' && it.text) {
       // 后继正文项：思考并入其 thinking 字段（多段拼接），纯思考项被替换
       const th = merged[thinkPos];
-      const prev = th.kind === 'message' ? (th.thinking ?? '') : '';
+      // th 可能 undefined（noUncheckedIndexedAccess；既有 tsc 错误顺手修复）
+      const prev = th?.kind === 'message' ? (th.thinking ?? '') : '';
       const joined = [prev, it.thinking]
         .map((s) => s?.trim())
         .filter(Boolean)
@@ -436,7 +439,15 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
             : event.isError
               ? ('failed' as const)
               : ('ok' as const);
-          return { ...it, status, summary: event.summary };
+          return {
+            ...it,
+            status,
+            summary: event.summary,
+            // response 原值实时可得（SSE 事件扩展——实时态工具卡结构化渲染：
+            // write/edit_file diff 红绿视图、shell exit 码徽标、screenshot 图片，
+            // 与回放 meta.response 同源同值）
+            response: event.response,
+          };
         }
         return settleInteractionFromSummary(it, event);
       });
@@ -459,9 +470,17 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       };
     }
     case 'context_usage':
+      // 七桶分解整体替换（run 内每帧携带同一测量快照——幂等覆盖）；bigint 归一
       return {
         ...state,
-        usage: { used: Number(event.used), window: Number(event.window) },
+        usage: {
+          used: Number(event.used),
+          window: Number(event.window),
+          breakdown: (event.breakdown ?? []).map((b) => ({
+            source: b.source,
+            chars: Number(b.chars),
+          })),
+        },
       };
     case 'goal_updated':
       // goal 状态卡实时刷新（无人值守轮状态机推送；快照整体替换——
