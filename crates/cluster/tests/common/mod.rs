@@ -65,12 +65,19 @@ impl adk_core::Clock for TestClock {
     }
 }
 
-/// 框架租约 store 夹具（进程内 InMemory + 可控时钟）：返回 (装箱 store, 时钟)。
-/// 多 router 并发互斥测试共用同一返回实例（内存锁互斥，语义对齐原跨实例同库 CAS）。
-pub fn lease_store() -> (Arc<dyn adk_core::LeaseStore>, Arc<TestClock>) {
+/// 租约夹具（进程内 InMemory + 可控时钟 + 单桥接实例，评审 I-2 后与生产装配同构）：
+/// 返回 (桥接实例, 装箱底层 store, 时钟)——SessionRouter 与"run 侧 acquire"共用同一
+/// 桥接实例（门闩互斥，语义对齐跨节点共享协调库）；current/epoch 断言走底层 store
+/// 直读（桥接不暴露观测面）。
+pub fn lease_fixture() -> (
+    agent::StoreSessionLease,
+    Arc<dyn adk_core::LeaseStore>,
+    Arc<TestClock>,
+) {
     let clock = TestClock::start();
-    let store = adk_core::InMemoryLeaseStore::new().with_clock(clock.clone());
-    (Arc::new(store), clock)
+    let store: Arc<dyn adk_core::LeaseStore> =
+        Arc::new(adk_core::InMemoryLeaseStore::new().with_clock(clock.clone()));
+    (agent::StoreSessionLease::new(Arc::clone(&store)), store, clock)
 }
 
 /// 故障注入：推进时钟使 guard 过 TTL（接管 acquire 仲裁测试的时间快进，模拟

@@ -23,10 +23,12 @@ sea-orm.workspace = true
 uuid.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
-adk-core.workspace = true              # 框架 LeaseStore（路由租约仲裁）
+agent.workspace = true                 # SessionLease 桥接单实例（路由面与 run 侧防重入同源——评审 I-2）
 transcript.workspace = true
 
 [dev-dependencies]
+# 租约测试夹具（InMemoryLeaseStore + 可控时钟）；src 已不直用框架 store（经 agent 桥接）
+adk-core.workspace = true
 # 自引用开启 test-support：test_sqlite 夹具仅测试期编译（计划 2 定稿入口）
 db-core = { workspace = true, features = ["test-support"] }
 db-migration.workspace = true

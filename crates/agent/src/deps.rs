@@ -82,6 +82,10 @@ pub struct StoreSessionLease {
 }
 
 impl StoreSessionLease {
+    /// 装配约束（评审 M-1）：同一底层 store 必须恰好一个桥接实例——防重入门闩是
+    /// 实例字段，两实例共享同一底层 store 时门闩互不可见，并发同 owner 双胜窗口
+    /// 重现。生产装配恒单实例且各租约面共用（solo 单实例；cluster 同一实例供
+    /// SessionRouter 路由面与 NodeScopedSessionLease 执行面，见 cluster_setup）。
     pub fn new(store: Arc<dyn adk_core::LeaseStore>) -> Self {
         Self {
             store,

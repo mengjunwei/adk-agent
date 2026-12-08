@@ -3,7 +3,10 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use adk_core::LeaseStore;
+use agent::SessionLease;
 use common::FakeView;
 use transcript::EventKind;
 
@@ -21,7 +24,7 @@ async fn new_router(
     let db = common::setup_db().await?;
     let view = Arc::new(FakeView::with(nodes));
     let transcript = common::transcript_for(&db).await?;
-    let (lease, _clock) = common::lease_store();
+    let (lease, _store, _clock) = common::lease_fixture();
     let router = Arc::new(SessionRouter::new(
         db.clone(),
         view,
@@ -128,7 +131,7 @@ async fn takeover_writes_run_interrupted_and_reassigns() {
     let Some(transcript) = transcript else {
         return;
     };
-    let (lease, clock) = common::lease_store();
+    let (lease, _store, clock) = common::lease_fixture();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
@@ -186,7 +189,7 @@ async fn takeover_of_finished_run_does_not_write_interrupted() {
     let Some(transcript) = transcript else {
         return;
     };
-    let (lease, clock) = common::lease_store();
+    let (lease, _store, clock) = common::lease_fixture();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
@@ -235,7 +238,7 @@ async fn expired_but_node_alive_takeover() {
     let Some(transcript) = transcript else {
         return;
     };
-    let (lease, clock) = common::lease_store();
+    let (lease, _store, clock) = common::lease_fixture();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
@@ -297,7 +300,7 @@ async fn takeover_aborts_while_guard_held() {
     let Some(transcript) = transcript else {
         return;
     };
-    let (lease, _clock) = common::lease_store();
+    let (lease, _store, _clock) = common::lease_fixture();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
@@ -361,11 +364,11 @@ async fn concurrent_takeovers_single_winner() {
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let b_uuid = uuid::Uuid::parse_str(UUID_B).ok().unwrap_or_default();
     let shared_view: Arc<dyn MembershipView> = view.clone();
-    let (shared_lease, clock) = common::lease_store();
+    let (shared_lease, _store, clock) = common::lease_fixture();
     let r1 = Arc::new(SessionRouter::new(
         Arc::clone(&db),
         Arc::clone(&shared_view),
-        Arc::clone(&shared_lease),
+        shared_lease.clone(),
         Arc::new(tr1),
         "http://10.0.0.9:8080",
         self_uuid,
@@ -444,12 +447,12 @@ async fn takeover_releases_guard_for_immediate_run_acquire() {
     let Some(transcript) = common::transcript_for(&db).await else {
         return;
     };
-    let (lease, clock) = common::lease_store();
+    let (lease, _store, clock) = common::lease_fixture();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
         view.clone() as Arc<dyn MembershipView>,
-        Arc::clone(&lease),
+        lease.clone(),
         Arc::new(transcript),
         "http://10.0.0.9:8080",
         self_uuid,
@@ -472,15 +475,11 @@ async fn takeover_releases_guard_for_immediate_run_acquire() {
         panic!("节点失联后必须触发接管");
     };
     assert_eq!(report.new_node, self_uuid, "接管成功（行指向本节点）");
-    // 释放通道断言：本节点（owner = 节点 UUID，与 run 侧装饰器统一口径）acquire
-    // 立即可抢占过期行——若 takeover 未尾部释放 guard，此处被 30s TTL 挡成 None
-    //（上层归 4002 会话冲突）
+    // 释放通道断言：本节点（owner = 节点 UUID，与 run 侧装饰器统一口径）经同一桥接
+    // （与生产 run 路径同构——agent 桥接防重入语义）acquire 立即可抢占过期行——若
+    // takeover 未尾部释放 guard，此处被 30s TTL 挡成 None（上层归 4002 会话冲突）
     let run_guard = lease
-        .acquire(
-            &format!("session:{sid}"),
-            &self_uuid.to_string(),
-            std::time::Duration::from_secs(600),
-        )
+        .acquire(sid, self_uuid, Duration::from_secs(600))
         .await
         .ok()
         .flatten();
@@ -488,8 +487,162 @@ async fn takeover_releases_guard_for_immediate_run_acquire() {
         panic!("takeover 后首个 run acquire 必须立即可达（遗留 guard 已尾部释放）");
     };
     assert_eq!(
-        run_guard.owner,
-        self_uuid.to_string(),
+        run_guard.owner, self_uuid,
         "run guard owner 是节点 UUID（owner 口径统一后的消费形态）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 评审 I-2 锁定：SessionRouter 租约路径经桥接防重入（与 run 侧同源单实例）——
+// 同 owner（本节点）未过期重入必须被拒，不重授予/不挂断活 run 租约。
+// ---------------------------------------------------------------------------
+
+/// I-2 锁定 A（assign 指回本节点不顶租约）：本节点 run 持 600s guard + assignment
+/// 行心跳停摆的异常态下，assign 重指派回本节点——桥接防重入必须拒绝同 owner 重授予
+/// （自建版语义：None、行不动），不得把活 run 的 600s 租约顶成 30s（否则他节点
+/// takeover 门① 提前放行，双主窗口）。
+#[tokio::test]
+async fn assign_back_to_self_does_not_clobber_live_run_guard() {
+    let Some(db) = common::setup_db().await else {
+        return;
+    };
+    // 仅本节点存活：重指派目标必然是本节点
+    let view = Arc::new(FakeView::with(vec![(
+        "http://10.0.0.9:8080".into(),
+        UUID_SELF.into(),
+        0,
+    )]));
+    let Some(transcript) = common::transcript_for(&db).await else {
+        return;
+    };
+    let (lease, store, clock) = common::lease_fixture();
+    let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
+    let router = Arc::new(SessionRouter::new(
+        Arc::clone(&db),
+        view,
+        lease.clone(),
+        Arc::new(transcript),
+        "http://10.0.0.9:8080",
+        self_uuid,
+    ));
+    let sid = uuid::Uuid::new_v4();
+    let first = router.assign(sid).await.ok();
+    let Some(first) = first else {
+        return;
+    };
+    assert_eq!(first, self_uuid, "前置：会话路由到本节点（唯一存活节点）");
+    // 注入"run 活跃"：assign 的 30s guard 过期后，执行路径（agent 桥接同 owner）
+    // 持有 600s run guard——与生产 run 进行中时序同构
+    common::expire_guard(&clock);
+    let run_guard = lease
+        .acquire(sid, self_uuid, Duration::from_secs(600))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("guard 过期后 run acquire 必须成功"));
+    // 故障注入：assignment 行心跳停摆（触发 assign 走重指派分支，目标仍 = 本节点）
+    common::expire_assignment(&db, sid).await;
+    let retargeted = router.assign(sid).await.ok();
+    assert_eq!(
+        retargeted,
+        Some(self_uuid),
+        "重指派仍返回本节点（路由语义不变）"
+    );
+    // 不顶租约断言：run guard 的 epoch 与 600s 窗口原样保留（重授予会 epoch+1 且
+    // TTL 顶成 30s——两者任一发生即失败）
+    let cur = store
+        .current(&format!("session:{sid}"))
+        .await
+        .ok()
+        .flatten()
+        .expect("活 run 的租约行必须仍在（未 released/未过期）");
+    assert_eq!(
+        cur.epoch as i64,
+        run_guard.generation,
+        "assign 同 owner 重入不得重授予（epoch 必须保持 run guard 的授予值）"
+    );
+    assert!(
+        cur.expires_at > chrono::Utc::now() + chrono::Duration::seconds(500),
+        "run guard 的 600s 窗口不得被顶成 30s（他节点 takeover 门提前放行 = 双主窗口）"
+    );
+}
+
+/// I-2 锁定 B（同节点 takeover 不挂断活 run 租约）：assignment 行停摆而本节点 run
+/// 仍持有效 guard 时，同节点 takeover 的门① acquire 必须被防重入挡下（放弃接管）——
+/// 不得重授予 → 落行 → 尾部 release 把活 run 的租约挂断（released=TRUE 后他节点
+/// takeover 门① 立即可抢 = 双主窗口）。
+#[tokio::test]
+async fn same_node_takeover_does_not_hang_live_run_lease() {
+    let Some(db) = common::setup_db().await else {
+        return;
+    };
+    let view = Arc::new(FakeView::with(vec![(
+        "http://10.0.0.9:8080".into(),
+        UUID_SELF.into(),
+        0,
+    )]));
+    let Some(transcript) = common::transcript_for(&db).await else {
+        return;
+    };
+    let (lease, store, clock) = common::lease_fixture();
+    let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
+    let router = Arc::new(SessionRouter::new(
+        Arc::clone(&db),
+        view,
+        lease.clone(),
+        Arc::new(transcript),
+        "http://10.0.0.9:8080",
+        self_uuid,
+    ));
+    let sid = uuid::Uuid::new_v4();
+    let first = router.assign(sid).await.ok();
+    let Some(first) = first else {
+        return;
+    };
+    assert_eq!(first, self_uuid, "前置：会话路由到本节点");
+    let before = common::assignment_row(&db, sid).await;
+    let Some(before) = before else {
+        panic!("assign 后 assignment 行必须存在");
+    };
+    // 注入"run 活跃"（同锁定 A 时序）：assign guard 过期后执行路径持 600s run guard
+    common::expire_guard(&clock);
+    let run_guard = lease
+        .acquire(sid, self_uuid, Duration::from_secs(600))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("guard 过期后 run acquire 必须成功"));
+    // 故障注入：assignment 行心跳停摆（takeover 的 expired 前提成立，但 run 活着）
+    common::expire_assignment(&db, sid).await;
+    let report = router.takeover(sid).await.ok().flatten();
+    assert!(
+        report.is_none(),
+        "同节点 run 持有效 guard 时 takeover 必须放弃（防重入门① 拒绝同 owner 重授予）"
+    );
+    // 不挂断断言：run guard 仍有效持有（未 released、epoch/600s 窗口原样）
+    let cur = store
+        .current(&format!("session:{sid}"))
+        .await
+        .ok()
+        .flatten()
+        .expect("takeover 放弃后活 run 的租约不得被尾部 release 挂断");
+    assert_eq!(
+        cur.epoch as i64,
+        run_guard.generation,
+        "run guard epoch 不得被 takeover 的重授予覆盖"
+    );
+    assert!(
+        cur.expires_at > chrono::Utc::now() + chrono::Duration::seconds(500),
+        "run guard 的 600s 窗口保持（挂断后他节点立即可抢 = 双主窗口）"
+    );
+    // 行未被 takeover 改写（门② CAS 未发生）
+    let after = common::assignment_row(&db, sid).await;
+    let Some(after) = after else {
+        panic!("放弃接管不得删除 assignment 行");
+    };
+    assert_eq!(after.node_id, self_uuid, "行属主不变（本节点）");
+    assert_eq!(
+        after.generation, before.generation,
+        "放弃接管不得递增 generation（行 CAS 未发生）"
     );
 }

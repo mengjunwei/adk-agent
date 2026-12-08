@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent::{SessionLease, StoreSessionLease};
 use async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -43,25 +44,27 @@ pub struct TakeoverReport {
 pub struct SessionRouter {
     db: Arc<db_core::Database>,
     view: Arc<dyn MembershipView>,
-    lease: Arc<dyn adk_core::LeaseStore>,
+    /// 会话租约出口（agent 桥接实例，装配层与 run 侧装饰器共用同一实例——防重入
+    /// 门闩对路由面与执行面同时生效）。直调框架 store 会绕过防重入守卫：框架
+    /// acquire 对同 owner 未过期重入会重授予（epoch+1、TTL 重置），assign 指回本
+    /// 节点会把活 run 的 600s 租约顶成 30s、同节点 takeover 尾部 release 会挂断活
+    /// run 租约形成双主窗口（评审 I-2）。
+    lease: StoreSessionLease,
     transcript: Arc<transcript::TranscriptStore>,
     self_node_addr: String,
     self_node_uuid: Uuid,
     ttl: Duration,
 }
 
-/// 框架 AdkError → AppError（路由仲裁面的租约存储错误统一 Internal，消息带 code）。
-fn lease_err(e: adk_core::AdkError) -> AppError {
-    AppError::Internal(format!("租约存储错误：{}（{}）", e.message, e.code))
-}
-
 impl SessionRouter {
     /// 生产构造（租约 TTL 默认 30s：接管检测窗口 = TTL + 心跳间隔）。
     /// self 节点以 (addr, uuid) 二元组标识——uuid 是协调库行与租约 owner 的键（头部身份映射）。
+    /// `lease` 必须传入与 run 侧装饰器（NodeScopedSessionLease）共用的同一桥接实例
+    /// （cluster_setup 装配单实例），不得另行 new——防重入门闩是实例字段（评审 M-1）。
     pub fn new(
         db: Arc<db_core::Database>,
         view: Arc<dyn MembershipView>,
-        lease: Arc<dyn adk_core::LeaseStore>,
+        lease: StoreSessionLease,
         transcript: Arc<transcript::TranscriptStore>,
         self_node_addr: impl Into<String>,
         self_node_uuid: Uuid,
@@ -75,10 +78,6 @@ impl SessionRouter {
             self_node_uuid,
             ttl: Duration::from_secs(30),
         }
-    }
-
-    fn lease_key(session_id: Uuid) -> String {
-        format!("session:{session_id}")
     }
 
     async fn row(
@@ -125,21 +124,16 @@ impl SessionRouter {
         for _round in 0..2 {
             if self.write_assignment(session_id, target).await? {
                 // 租约兜底仲裁（assignment 行为主事实；owner 是目标节点 UUID 字符串）。
-                // None = 他人持有效 guard（如旧节点仍活着续约——分区残留）：路由事实已
-                // 落行（assign 是显式的会话转移意图），该残留不阻塞路由，由执行路径在
-                // 该会话首次 run 前的 lease 仲裁兜底（agent::StoreSessionLease，同 key
-                // 同 owner 口径）——此处仅登记，不丢弃为无声失败。
-                if self
-                    .lease
-                    .acquire(&Self::lease_key(session_id), &target.to_string(), self.ttl)
-                    .await
-                    .map_err(lease_err)?
-                    .is_none()
-                {
+                // None = 桥接防重入拒绝（他人持有效 guard 的分区残留，或目标即本节点
+                // 且本节点 run 持 600s guard——评审 I-2：同 owner 重入不得重授予，否则
+                // 会把活 run 的租约 TTL 顶成 30s）：路由事实已落行（assign 是显式的
+                // 会话转移意图），该残留不阻塞路由，由执行路径在该会话首次 run 前的
+                // lease 仲裁兜底——此处仅登记，不丢弃为无声失败。
+                if self.lease.acquire(session_id, target, self.ttl).await?.is_none() {
                     tracing::warn!(
                         session = %session_id,
                         node = %target,
-                        "assign 落行成功但会话租约 guard 仍被他人持有：路由已转移，首次 run 前由执行路径 lease 仲裁"
+                        "assign 落行成功但会话租约 guard 仍被有效持有（他人未释放/目标节点 run 持有）：路由已转移，首次 run 前由执行路径 lease 仲裁"
                     );
                 }
                 return Ok(target);
@@ -210,20 +204,18 @@ impl SessionRouter {
         // 接管互斥门①（acquire 仲裁）：他人持有效 guard（未过期）即放弃——分区场景
         // 旧节点可能仍在跑，此刻写行接管 = 双主。代价：接管检测窗口 =
         // max(assignment TTL, lease guard TTL) + 检测周期（两者 TTL 同源同值，保守正确）。
+        // 经桥接防重入语义：本节点 run 持有效 600s guard 的同 owner 重入同样被拒
+        // （评审 I-2——直调框架 store 会被重授予放行，随后尾部 release 挂断活 run
+        // 租约形成双主窗口；自建版"同 owner 重入不计数"语义经桥接保持）。
         let Some(guard) = self
             .lease
-            .acquire(
-                &Self::lease_key(session_id),
-                &self.self_node_uuid.to_string(),
-                self.ttl,
-            )
-            .await
-            .map_err(lease_err)?
+            .acquire(session_id, self.self_node_uuid, self.ttl)
+            .await?
         else {
             tracing::warn!(
                 session = %session_id,
                 previous = %m.node_id,
-                "接管放弃：会话租约 guard 仍被他人有效持有（分区/迟续场景），待其过期后重试"
+                "接管放弃：会话租约 guard 仍被有效持有（他节点未释放/本节点 run 持有——分区/迟续场景），待其过期后重试"
             );
             return Ok(None);
         };
@@ -235,7 +227,7 @@ impl SessionRouter {
             .write_assignment(session_id, self.self_node_uuid)
             .await?
         {
-            let _ = self.lease.release(&guard).await;
+            let _ = self.lease.release(guard).await;
             tracing::warn!(
                 session = %session_id,
                 previous = %m.node_id,
@@ -276,7 +268,9 @@ impl SessionRouter {
         // 已翻 false 不再补写），行 CAS + fencing generation 保单调正确（V1 无周期
         // takeover 调用方，实际漂移面不触发；注释语义备二期接线）。release 失败仅
         // 把本节点首个 run 的可达性推迟一个 TTL（guard 30s 过期自愈），无正确性影响。
-        let _ = self.lease.release(&guard).await;
+        // 同节点活 run 前提由门① 桥接防重入排除（本节点 run 持 guard 时 takeover 已
+        // 放弃、走不到尾部——评审 I-2）：此处释放的只可能是接管来的过期域 guard。
+        let _ = self.lease.release(guard).await;
         Ok(Some(TakeoverReport {
             interrupted,
             new_node: self.self_node_uuid,

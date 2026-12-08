@@ -108,8 +108,9 @@ pub async fn serve_cluster(
     let raft = Arc::new(consensus::RaftNode::open(node_id, &data_dir.join("raft.db")).await?);
 
     // 5) 会话路由 + 集群路由判定（对象存储先行构造：TranscriptStore 与 audit 归档共用）
-    //    会话互斥唯一出口：lease_store 由 SessionRouter（assign/takeover 仲裁）与
-    //    run 侧装饰器（NodeScopedSessionLease）共用同一实例（同 key 同互斥出口）
+    //    会话互斥唯一出口：同一框架 store + 单桥接实例（lease_bridge）由
+    //    SessionRouter（assign/takeover 仲裁）与 run 侧装饰器（NodeScopedSessionLease）
+    //    共用——同 key 同互斥出口，防重入门闩覆盖两面（评审 I-2）
     let storage_cfg = cfg
         .storage
         .clone()
@@ -120,10 +121,14 @@ pub async fn serve_cluster(
         storage.clone(),
     ));
     let lease_store = build_lease_store(&db_cfg.dsn).await?;
+    // 桥接单实例（评审 M-1 装配约束 + I-2 修复面）：SessionRouter（路由面）与
+    // NodeScopedSessionLease（执行面）共用同一 StoreSessionLease——防重入门闩对
+    // 两面同时生效，同 owner（节点 UUID）混合调用不再绕过守卫
+    let lease_bridge = agent::StoreSessionLease::new(lease_store);
     let session_router = Arc::new(cluster::SessionRouter::new(
         Arc::clone(&db),
         Arc::clone(&discovery) as Arc<dyn cluster::MembershipView>,
-        Arc::clone(&lease_store),
+        lease_bridge.clone(),
         transcript,
         self_addr.clone(),
         self_node_uuid,
@@ -178,11 +183,11 @@ pub async fn serve_cluster(
     });
 
     // 8) 域服务装配段（两分支共用——与 serve_solo 同源不增删）：run 租约 owner 口径
-    //    统一为节点 UUID（硬要求②，NodeScopedSessionLease 装饰器；lease_store 与
-    //    SessionRouter 共用同一实例，见第 5 步）；kv 段差异：cache/pubsub 经 KvRedis
+    //    统一为节点 UUID（硬要求②，NodeScopedSessionLease 装饰器；桥接实例与
+    //    SessionRouter 共用，见第 5 步）；kv 段差异：cache/pubsub 经 KvRedis
     //    派生（cache 值域适配 Vec<u8> → String，见文件尾部 shim）
     let leases: Arc<dyn agent::SessionLease> = Arc::new(NodeScopedSessionLease {
-        store: agent::StoreSessionLease::new(Arc::clone(&lease_store)),
+        store: lease_bridge,
         node_uuid: self_node_uuid,
     });
     let ds = crate::build_domain_services(

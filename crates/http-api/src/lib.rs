@@ -358,7 +358,8 @@ mod cluster_layer_tests {
         let router = Arc::new(cluster::SessionRouter::new(
             Arc::new(db.clone()),
             Arc::new(view) as Arc<dyn cluster::MembershipView>,
-            Arc::new(adk_core::InMemoryLeaseStore::new()),
+            // 桥接实例（评审 I-2 后 SessionRouter 收 agent 桥接——防重入同源）
+            agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new())),
             Arc::new(transcript),
             "http://10.0.0.9:8080",
             self_uuid,

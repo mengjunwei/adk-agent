@@ -1556,6 +1556,7 @@ name = "cluster"
 version = "0.1.0"
 dependencies = [
  "adk-core",
+ "agent",
  "async-trait",
  "chitchat",
  "chrono",
