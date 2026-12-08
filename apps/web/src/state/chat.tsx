@@ -110,12 +110,26 @@ export interface ErrorItem {
   envelope: ErrorEnvelope;
 }
 
+/** 产物卡项（审计 P2）：artifact_created SSE 事件的流式承载。wire 事件现仅
+ * {objectKey, digest}——文件名从 objectKey 末段派生、digest 短哈希展示；下载/
+ * 预览端点（objectKey→UUID 归址）后端未提供，登记后端联动另行排期。事件不落
+ * session_events（translate 无此行映射）——仅流式实时可见，回放缺席（登记限制）。 */
+export interface ArtifactItem {
+  kind: 'artifact';
+  id: string;
+  /** 对象存储 key（uploads/{tenant}/{user}/... 末段为安全化文件名） */
+  objectKey: string;
+  /** 内容摘要（SHA-256 hex——完整性标识） */
+  digest: string;
+}
+
 export type UiItem =
   | MessageItem
   | ToolCallItem
   | DividerItem
   | InteractionItem
-  | ErrorItem;
+  | ErrorItem
+  | ArtifactItem;
 
 // board 通知信号（登记项 3）：最近一条 BoardMessageArrived 的摘要——board 定位
 // 是纯后台智能体协作调度（不做板 UI 与只读端点），前端仅消费"有板消息到达"的
@@ -538,7 +552,18 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         }),
       };
     case 'artifact_created':
-      return state; // artifact 走附件链接（Task 8 组件消费）
+      // 产物卡落卡（审计 P2：此前 return state 注释"Task 8 组件消费"未落地）。
+      // wire 事件 {objectKey, digest} 前向消费——后端发送方未装配（事件恒不到，
+      // 卡面零侵入），前端就绪待产物生成链路接入
+      return {
+        ...state,
+        items: state.items.concat({
+          kind: 'artifact',
+          id: nextId('a'),
+          objectKey: event.objectKey,
+          digest: event.digest,
+        }),
+      };
     case 'steer_accepted':
       // steer 注入确认：composer 上方轻量内联提示（3 秒自动消退，组件侧计时消账）
       return {

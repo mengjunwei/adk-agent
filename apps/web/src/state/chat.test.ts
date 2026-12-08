@@ -458,9 +458,11 @@ describe('applySseEvent 缺口事件', () => {
     expect(s.steerNote).toBeNull();
   });
 
-  it('artifact_created 不产生消息项、不改运行状态', () => {
+  it('artifact_created 落产物卡、不改运行状态（审计 P2：原 return state 未消费已落地）', () => {
     const s = applySseEvent(empty, { type: 'artifact_created', objectKey: 'k', digest: 'd' });
-    expect(s).toBe(empty);
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0]?.kind).toBe('artifact');
+    expect(s.running).toBe(false);
   });
 
   it('steer_accepted 不产生消息项（只记 steerNote）、不改运行状态', () => {
@@ -1954,6 +1956,28 @@ describe('chatReducer 会话切换过渡（P1 审计 #4）', () => {
     });
     expect(reset.loaded).toBe(true);
     expect(reset.goal?.objective).toBe('时序回归目标');
+  });
+});
+
+describe('chatReducer artifact_created 产物卡（审计 P2）', () => {
+  it('artifact_created 落产物卡项（objectKey/digest 承载）', () => {
+    const s = applySseEvent(empty, {
+      type: 'artifact_created',
+      objectKey: 'uploads/t1/u1/report-final.png',
+      digest: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    });
+    const a = s.items[0];
+    expect(a?.kind).toBe('artifact');
+    if (a?.kind === 'artifact') {
+      expect(a.objectKey).toBe('uploads/t1/u1/report-final.png');
+      expect(a.digest).toBe('a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90');
+    }
+  });
+
+  it('多次 artifact 事件落多卡（幂等无去重语义——每事件一产物）', () => {
+    let s = applySseEvent(empty, { type: 'artifact_created', objectKey: 'u/a.png', digest: 'aa' });
+    s = applySseEvent(s, { type: 'artifact_created', objectKey: 'u/b.txt', digest: 'bb' });
+    expect(s.items.filter((it) => it.kind === 'artifact')).toHaveLength(2);
   });
 });
 

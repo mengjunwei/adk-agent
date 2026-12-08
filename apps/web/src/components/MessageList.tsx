@@ -6,6 +6,7 @@ import { MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
 import { InteractionCard } from '@/components/InteractionCard';
+import { ArtifactCard } from '@/components/ArtifactCard';
 
 /** 轮次跳转指令（seq 递增去重——连续点击同一轮次也能重新触发定位+高亮） */
 export interface TurnJump {
@@ -22,6 +23,7 @@ function Row(props: {
   const { item } = props;
   if (item.kind === 'message') return <MessageBubble item={item} />;
   if (item.kind === 'tool') return <ToolCard item={item} />;
+  if (item.kind === 'artifact') return <ArtifactCard item={item} />;
   if (item.kind === 'interaction') {
     // 交互生命周期卡（ask_user 提问 / shell 审批单卡全生命周期）：pending 交互态
     // 回调贯通提交链路；settled/held/unknown 摘要态纯展示
