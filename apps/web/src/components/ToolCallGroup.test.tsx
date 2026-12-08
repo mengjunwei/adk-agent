@@ -1,7 +1,7 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ToolCallGroup } from '@/components/ToolCallGroup';
+import { resetToolGroupExpandMemo, ToolCallGroup } from '@/components/ToolCallGroup';
 import type { UiToolLike } from '@/utils/toolDisplay';
 
 function item(overrides: Partial<UiToolLike>): UiToolLike {
@@ -39,6 +39,8 @@ afterEach(() => {
     savedSizes = null;
   }
   vi.restoreAllMocks();
+  // 模块级展开态记忆跨用例清空防污染（同组键复用——残留会让"点击展开"断言翻车）
+  resetToolGroupExpandMemo();
 });
 
 describe('ToolCallGroup 组体增强', () => {
@@ -96,5 +98,44 @@ describe('ToolCallGroup 组体增强', () => {
     await waitFor(() =>
       expect(screen.getByTestId('tool-group-body')).not.toHaveClass('tool-scroll-mask'),
     );
+  });
+});
+
+describe('ToolCallGroup 展开态记忆（P1 审计 #3：虚拟化卸载重挂不归零）', () => {
+  const GROUP = [
+    { kind: 'tool', id: 'ga', tool: 'shell', status: 'ok', summary: '', args: '{"command":"ls"}' },
+    { kind: 'tool', id: 'gb', tool: 'read_file', status: 'ok', summary: '', args: '{"path":"a.rs"}' },
+  ] as UiToolLike[];
+
+  it('展开→卸载→重挂：组展开态保持（组键=组首项 id 跨实例存活）', async () => {
+    const user = userEvent.setup();
+    const first = render(<ToolCallGroup items={GROUP} />);
+    await user.click(screen.getByTestId('tool-group-head'));
+    expect(screen.getByTestId('tool-group-body')).toBeInTheDocument();
+    first.unmount();
+    // 模拟虚拟化滚回重挂：全新组件实例、同组键——useState 归零被记忆兜住
+    render(<ToolCallGroup items={GROUP} />);
+    expect(screen.getByTestId('tool-group-body')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-group-head')).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('收起写回：展开→收起→重挂保持收起（toggle 双向同步 Set）', async () => {
+    const user = userEvent.setup();
+    const first = render(<ToolCallGroup items={GROUP} />);
+    await user.click(screen.getByTestId('tool-group-head'));
+    await user.click(screen.getByTestId('tool-group-head'));
+    first.unmount();
+    render(<ToolCallGroup items={GROUP} />);
+    expect(screen.queryByTestId('tool-group-body')).not.toBeInTheDocument();
+  });
+
+  it('resetToolGroupExpandMemo 清空记忆：重挂回落默认收起（会话切换收口）', async () => {
+    const user = userEvent.setup();
+    const first = render(<ToolCallGroup items={GROUP} />);
+    await user.click(screen.getByTestId('tool-group-head'));
+    first.unmount();
+    resetToolGroupExpandMemo();
+    render(<ToolCallGroup items={GROUP} />);
+    expect(screen.queryByTestId('tool-group-body')).not.toBeInTheDocument();
   });
 });

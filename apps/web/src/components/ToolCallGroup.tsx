@@ -12,6 +12,19 @@ import {
 import { ToolCard } from '@/components/ToolCard';
 
 /**
+ * 折叠组展开态记忆（模块级 Set 按组键——P1 审计 #3）：虚拟化卸载重挂后
+ * useState 归零，"展开→滚动→滚回"组重新收起。组键=组首项 id（chatFlow
+ * deriveRenderItems 的 bufKey 同源——组聚合稳定则键稳定）；会话切换由
+ * ChatPage resetToolGroupExpandMemo 清空（ToolCard expandedCards 同款收口）。
+ */
+const expandedGroups = new Set<string>();
+
+/** 清空折叠组展开态记忆（ChatPage 会话切换/卸载 cleanup 调用；测试隔离同用）。 */
+export function resetToolGroupExpandMemo(): void {
+  expandedGroups.clear();
+}
+
+/**
  * 工具调用折叠组：无卡片盒，组头是一行安静文本
  * （语义统计句），chevron hover 才显现；运行中且收起时组头嵌入当前活动行
  * （渐变流动文字）；组内失败数 pill 恒显（失败不许被折叠吞掉）；全完成 ✓；
@@ -21,8 +34,19 @@ import { ToolCard } from '@/components/ToolCard';
  */
 export function ToolCallGroup(props: { items: UiToolLike[] }) {
   const { items } = props;
-  // 组恒收起：运行中也不自动展开，用户点开才看全部子卡
-  const [open, setOpen] = useState(false);
+  // 组恒收起：运行中也不自动展开，用户点开才看全部子卡。展开态经模块级
+  // expandedGroups 记忆（P1 审计 #3）：初始化读取 + toggle 写回，虚拟化卸载
+  // 重挂不再归零（组键=组首项 id——空数组不可达，deriveRenderItems 只在有
+  // 内容时落组）
+  const groupKey = items[0]?.id ?? '';
+  const [open, setOpen] = useState(() => expandedGroups.has(groupKey));
+  const toggleOpen = () => {
+    setOpen((v) => {
+      if (v) expandedGroups.delete(groupKey);
+      else expandedGroups.add(groupKey);
+      return !v;
+    });
+  };
   const settled = allSettled(items as ToolCallItem[]);
   const fails = failedCount(items);
   const active = activeGroupItem(items as ToolCallItem[]);
@@ -63,7 +87,7 @@ export function ToolCallGroup(props: { items: UiToolLike[] }) {
         className="group-head -ml-2 inline-flex max-w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2 py-[3px] text-xs text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--tool-head-hover)] hover:text-[var(--text-h)]"
         aria-expanded={open}
         data-testid="tool-group-head"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => toggleOpen()}
       >
         <span
           className={`min-w-0 truncate font-medium transition-colors duration-150 ${

@@ -1,7 +1,7 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ToolCard } from '@/components/ToolCard';
+import { resetToolExpandMemo, ToolCard } from '@/components/ToolCard';
 import type { ToolCallItem } from '@/state/chat';
 
 function item(overrides: Partial<ToolCallItem>): ToolCallItem {
@@ -27,6 +27,9 @@ beforeEach(() => {
 afterEach(() => {
   writeText.mockClear();
   vi.useRealTimers();
+  // 模块级展开态记忆是跨用例共享状态：每用例后清空防污染（"展开不收起"用例的
+  // 残留会让后续"默认收起"断言翻车——同 item.id 复用）
+  resetToolExpandMemo();
 });
 
 describe('ToolCard 语义化', () => {
@@ -405,6 +408,44 @@ describe('ToolCard 响应结构化能力（shell exit 码 / diff 视图 / 截图
     expect(img).not.toBeNull();
     expect(img!.getAttribute('src')).toContain('data:image/png;base64,');
     // 图片常显：无需展开卡体
+    expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
+  });
+});
+
+describe('ToolCard 展开态记忆（P1 审计 #3：虚拟化卸载重挂不归零）', () => {
+  const CARD = () =>
+    item({ id: 'memo-1', args: '{"command":"cargo build"}', summary: '编译完成' });
+
+  it('展开→卸载→重挂：展开态保持（模块级 Set 跨实例存活）', async () => {
+    const user = userEvent.setup();
+    const first = render(<ToolCard item={CARD()} />);
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.getByTestId('tool-card-body')).toBeInTheDocument();
+    first.unmount();
+    // 模拟虚拟化滚回重挂：全新组件实例、同 item.id——useState 归零被记忆兜住
+    render(<ToolCard item={CARD()} />);
+    expect(screen.getByTestId('tool-card-body')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-card-head')).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('收起写回：展开→收起→重挂保持收起（toggle 双向同步 Set）', async () => {
+    const user = userEvent.setup();
+    const first = render(<ToolCard item={CARD()} />);
+    await user.click(screen.getByTestId('tool-card-head'));
+    await user.click(screen.getByTestId('tool-card-head'));
+    first.unmount();
+    render(<ToolCard item={CARD()} />);
+    expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
+    expect(screen.getByTestId('tool-card-head')).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('resetToolExpandMemo 清空记忆：重挂回落默认收起（会话切换收口）', async () => {
+    const user = userEvent.setup();
+    const first = render(<ToolCard item={CARD()} />);
+    await user.click(screen.getByTestId('tool-card-head'));
+    first.unmount();
+    resetToolExpandMemo();
+    render(<ToolCard item={CARD()} />);
     expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
   });
 });

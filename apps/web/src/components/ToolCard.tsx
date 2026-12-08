@@ -55,6 +55,21 @@ function SectionLabel(props: { text: string }) {
   );
 }
 
+/**
+ * 工具卡展开态记忆（模块级 Set 按 item.id——P1 审计 #3）：消息列表虚拟化
+ * （overscan 10）会把滚离渲染窗口的工具卡卸载、滚回时重挂为新实例——组件内
+ * useState 归零，"展开→滚动→滚回"卡重新收起。item.id 会话内稳定（实时 nextId
+ * / 回放 ordinal 键），模块级承载跨实例存活；会话切换由 ChatPage
+ * resetToolExpandMemo 清空（askDrafts 同款收口——跨会话不残留旧展开态）。
+ */
+const expandedCards = new Set<string>();
+
+/** 清空工具卡展开态记忆（ChatPage 会话切换/卸载 cleanup 调用；测试隔离同用）。
+ * 折叠组侧记忆在 ToolCallGroup 的 resetToolGroupExpandMemo（同款机制组键不同）。 */
+export function resetToolExpandMemo(): void {
+  expandedCards.clear();
+}
+
 /** 输出块复制钮容器（absolute right/top 8px、z-index 1）。 */
 function OutputCopySlot(props: { text: string }) {
   return (
@@ -119,9 +134,18 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
   // diffRows 纳入展开理由（输出块在 diff 命中时跳过——展开体仍需可达）
   const canExpand = Boolean(cmd || path || content || paramsJson || output || diffRows);
   // 输出默认收起（用户裁定"默认都关闭"对齐参照实现收起形态）：收起态=纯标题行
-  //（失败红块除外——错误摘要独立可达性）；点开卡头才见输出/参数全文
-  const [open, setOpen] = useState(false);
+  //（失败红块除外——错误摘要独立可达性）；点开卡头才见输出/参数全文。
+  // 展开态经模块级 expandedCards 记忆（P1 审计 #3）：初始化读取 + toggle 写回，
+  // 虚拟化卸载重挂不再归零
+  const [open, setOpen] = useState(() => expandedCards.has(item.id));
   const [cmdFull, setCmdFull] = useState(false);
+  const toggleOpen = () => {
+    setOpen((v) => {
+      if (v) expandedCards.delete(item.id);
+      else expandedCards.add(item.id);
+      return !v;
+    });
+  };
 
   return (
     <div
@@ -140,7 +164,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
         className="flex w-full cursor-pointer items-center gap-2.5 rounded px-3.5 py-2 text-left text-xs transition-colors hover:bg-[var(--tool-head-hover)]"
         aria-expanded={canExpand ? open : undefined}
         data-testid="tool-card-head"
-        onClick={() => canExpand && setOpen((v) => !v)}
+        onClick={() => canExpand && toggleOpen()}
       >
         {!inGroup ? (
           <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-[var(--accent-dim)] text-[var(--accent)]">
