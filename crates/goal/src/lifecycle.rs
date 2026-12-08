@@ -759,6 +759,11 @@ impl RunOutcomeSink for GoalLifecycle {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
+            // 置 complete 三分（评审 I-3）：成功 emit 停链；CAS 未命中（行已被
+            // 覆盖/已非 active）停链——旧 snap 续跑会错发轮次；store Err **不停链**
+            // ——fall through 到下方续跑入队（下轮模型可再次宣告重试置 complete），
+            // 与「下轮续跑判定照常」语义对齐，store 瞬时故障不产生 active 无排队
+            // 轮死链
             match self
                 .store
                 .update(goal_uid, None, Some(GoalStatus::Complete), None, Some(goal_id))
@@ -771,15 +776,24 @@ impl RunOutcomeSink for GoalLifecycle {
                         "模型宣告完成（GOAL_COMPLETE 协议）：goal 置 complete 停链"
                     );
                     self.emit(&completed);
+                    return Ok(());
                 }
                 Ok(None) => {
-                    tracing::warn!(goal_id, "GOAL_COMPLETE 置 complete 未命中（行已被覆盖/CAS 失配）");
+                    tracing::warn!(
+                        goal_id,
+                        "GOAL_COMPLETE 置 complete 未命中（行已被覆盖/CAS 失配）：停链不续跑"
+                    );
+                    return Ok(());
                 }
                 Err(error) => {
-                    tracing::warn!(goal_id, error = %error, "GOAL_COMPLETE 置 complete 失败（下轮续跑判定照常）");
+                    tracing::warn!(
+                        goal_id,
+                        error = %error,
+                        "GOAL_COMPLETE 置 complete 失败：本轮按未完成续跑入队（下轮再宣告重试置 complete）"
+                    );
+                    // 不 return——fall through 续跑判定（评审 I-3：Err 停链死链修复）
                 }
             }
-            return Ok(());
         }
         if let RunEnd::Completed(result) = end
             && GoalStatus::parse(&snap.status) == Some(GoalStatus::Active)

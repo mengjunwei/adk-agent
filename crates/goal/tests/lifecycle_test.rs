@@ -1479,3 +1479,132 @@ async fn clear_goal_deletes_row_and_cancels_in_flight_runs() {
         other => panic!("重复清除应幂等 None，实际 {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// 测试 18（评审 I-3）：GOAL_COMPLETE 置 complete 的 store Err 分支不停链——
+// fall through 续跑入队（下轮模型再宣告重试置 complete），store 瞬时故障不产生
+// active 无排队轮死链。Err 注入：BEFORE UPDATE OF objective 触发器 RAISE(ABORT)
+// ——SQLite UPDATE OF 语义按 SET 列表命中：update 语句恒 SET objective → Err；
+// account_usage/bump_run_seq/record_run_outcome 的 SET 不含该列 → 全链其余写
+// 正常（精准只断 update 一环；DROP COLUMN 不可用——RETURNING {COLS} 全列投影
+// 会连带打断 account_usage）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn goal_complete_store_error_falls_through_to_continuation() {
+    let rig = Rig::new(Vec::new()).await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "Err 注入下的完成宣告目标", None).await;
+    let goal_id = snap.goal_id.clone();
+    let c = ctx("run-err-complete", &goal_id, &session.to_string());
+
+    // 精准故障注入：仅 update 一环 Err（其 SET 列表含 objective）。
+    // execute_unprepared 直发 DDL（execute_raw 的 prepare 路径对触发器体内分号
+    // 不落库——sqlite_master 诊断实证）
+    if rig
+        .db
+        .conn()
+        .execute_unprepared(
+            "CREATE TRIGGER goal_update_err_inject BEFORE UPDATE OF objective ON goals \
+             BEGIN SELECT RAISE(ABORT, 'inject: update err'); END;",
+        )
+        .await
+        .is_err()
+    {
+        panic!("注入触发器创建失败");
+    }
+    // 注入自检：触发器在位 + SET objective 形态必 Err、记账形态必通过
+    let trig: Option<Option<String>> = rig
+        .db
+        .conn()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'goal_update_err_inject'",
+        ))
+        .await
+        .ok()
+        .and_then(|r| r.and_then(|row| row.try_get("", "name").ok()));
+    if trig.flatten().is_none() {
+        panic!("注入触发器不在位（sqlite_master 无 goal_update_err_inject）");
+    }
+    let probe_update = rig
+        .db
+        .conn()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "UPDATE goals SET objective = objective WHERE goal_id = ?",
+            vec![sea_orm::Value::Uuid(Some(uid(&goal_id)))],
+        ))
+        .await;
+    if probe_update.is_ok() {
+        panic!("注入触发器未生效：SET objective 形态语句应 Err");
+    }
+    let probe_accounting = rig
+        .db
+        .conn()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "UPDATE goals SET tokens_used = tokens_used, updated_at = updated_at \
+             WHERE goal_id = ?",
+            vec![sea_orm::Value::Uuid(Some(uid(&goal_id)))],
+        ))
+        .await;
+    if probe_accounting.is_err() {
+        panic!("注入越界：记账形态语句不应 Err");
+    }
+
+    // 模型宣告完成：on_finished 内 account_usage 成功 → update Err → fall through
+    if let Err(e) = rig.lifecycle.on_usage(&c, 30).await {
+        panic!("on_usage 失败：{e}");
+    }
+    if let Err(e) = rig
+        .lifecycle
+        .on_finished(&c, &RunEnd::Completed(json!({ "text": "GOAL_COMPLETE: 已完成（首次宣告遇 store 故障）" })), 30)
+        .await
+    {
+        panic!("on_finished 失败：{e}");
+    }
+
+    // 核心：Err 不停链——续跑轮已入队（幂等键 goal:{id}:2），active 无排队轮死链
+    // 不复现
+    let runs = rig.queue_runs().await;
+    let next: Vec<_> = runs
+        .iter()
+        .filter(|r| {
+            r.state == RunState::Queued
+                && r.idempotency_key.as_deref() == Some(format!("goal:{goal_id}:2").as_str())
+        })
+        .collect();
+    if next.len() != 1 {
+        panic!(
+            "update Err 后应 fall through 续跑恰入队 goal:{{id}}:2 一条，实际 {:?}",
+            runs.iter()
+                .map(|r| (r.state, r.idempotency_key.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+    // goal 未被置 complete（update 已 Err）——仍 active（raw SQL 直读：get 投影
+    // 列清单含被 drop 列，改走列名直查）
+    let row = rig
+        .db
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT status FROM goals WHERE goal_id = ?",
+            vec![sea_orm::Value::Uuid(Some(uid(&goal_id)))],
+        ))
+        .await;
+    let status: Option<i16> = match row {
+        Ok(Some(r)) => r.try_get("", "status").unwrap_or_default(),
+        _ => None,
+    };
+    if status != Some(1) {
+        panic!("update Err 后 goal 应保持 active（未置 complete），实际 {status:?}");
+    }
+    // 推送面：无 complete 快照（置 complete 未成功）；fall-through 尾部 emit 的
+    // 是 active 快照（续跑进行时语义）
+    let updates = rig.updates.snapshot();
+    if updates.iter().any(|g| g.status == "complete") {
+        panic!("update Err 后不应推送 complete 快照");
+    }
+}
