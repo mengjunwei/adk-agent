@@ -212,7 +212,17 @@ impl SessionService for DbSessionService {
             Some(s) => parse_session_key(s).map_err(app_err)?,
             None => Uuid::now_v7(),
         };
-        let settings = serde_json::json!({ INITIAL_STATE_KEY: req.state });
+        // 子代理子会话标记（列表过滤键，随行持久稳态）：spawn 产生的内部会话
+        // （session_id 带 subagent- 前缀）不进用户会话列表——origin 写进 settings
+        // （json_extract 过滤，零 migration）
+        let mut settings = serde_json::json!({ INITIAL_STATE_KEY: req.state });
+        if req
+            .session_id
+            .as_deref()
+            .is_some_and(|s| s.starts_with("subagent-"))
+        {
+            settings["ctx_origin"] = serde_json::json!("subagent");
+        }
         db_entities::sessions::ActiveModel {
             id: sea_orm::ActiveValue::Set(sid),
             tenant_id: sea_orm::ActiveValue::Set(tenant),
@@ -282,18 +292,13 @@ impl SessionService for DbSessionService {
             .filter(db_entities::sessions::Column::TenantId.eq(tenant))
             .filter(db_entities::sessions::Column::OwnerUserId.eq(owner))
             .filter(db_entities::sessions::Column::ArchivedAt.is_null())
-            // 子代理子会话不出用户列表（用户反馈：spawn 产生的内部会话泄漏进
-            // 会话页）——子会话行 = launch.id（parse_session_key 剥 subagent-
-            // 前缀同源，无独立标记列），NOT IN launch 登记即精确排除。唯一
-            // 消费方是 http-api 会话列表（goal/子代理按 id 直取不走 list）。
-            // 列/表名为常量字面量（无注入面）；CAST 双侧 TEXT：sessions.id 是
-            // sea_orm Uuid（SQLite 下 BLOB 16B）而 launch.id 是 VARCHAR TEXT——
-            // 裸 NOT IN 跨存储类比较恒失配（typeof 诊断实证），CAST 后新旧行
-            // 一致生效。
+            // 子代理子会话不出用户列表（spawn 产生的内部会话泄漏进会话页——
+            // 用户反馈）：create 时对 subagent- 前缀 session_id 注入 settings
+            // .ctx_origin 标记（随行持久稳态），此处 json_extract 过滤。
+            // 唯一消费方是 http-api 会话列表（goal/子代理按 id 直取不走 list）。
+            // 存量行（标记引入前创建）由一次性运维 UPDATE 补标。
             .filter(Expr::cust(
-                // hex(sessions.id BLOB)=大写 32 字符 ≡ launch TEXT 去连字符转大写
-                // （诊断 hex 对比实证：两表 id 同 UUID 的 BLOB/TEXT 两种存储形态）
-                "hex(id) NOT IN (SELECT UPPER(REPLACE(CAST(id AS TEXT), '-', ''))                  FROM subagent_launches)",
+                "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
             ))
             .order_by_desc(db_entities::sessions::Column::LastActiveAt);
         if let Some(o) = req.offset {

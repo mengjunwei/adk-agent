@@ -404,20 +404,15 @@ async fn delete_all_sessions_clears_user_scope() {
 }
 
 /// 子代理子会话不出用户列表（用户反馈：spawn 产生的内部会话泄漏进会话页）：
-/// list 过滤 `id NOT IN (SELECT id FROM subagent_launches)`——spawn 同款
-/// subagent-{uuid} 前缀 create + launch 登记行后，list 只返回普通会话。
+/// create 对 subagent- 前缀 session_id 注入 settings.ctx_origin 标记（随行持久），
+/// list 按 json_extract 过滤——spawn 同款前缀 create 后 list 只返回普通会话。
 #[tokio::test]
 async fn list_excludes_subagent_child_sessions() {
-    let (db, store) = setup()
-        .await
-        .unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
     let tenant = Uuid::now_v7();
     let owner = Uuid::now_v7();
-    seed_tenant_user(&db, tenant, owner).await;
-    let transcript = transcript::TranscriptStore::new(db.clone(), store);
-    let svc = session_store::DbSessionService::new(db.clone(), transcript);
+    let svc = setup_svc(tenant, owner).await;
 
-    // 普通会话 + 子代理子会话（spawn 同款前缀 create）
+    // 普通会话 + 子代理子会话（spawn 同款前缀 create——create 内部自动打标）
     let normal = svc
         .create(create_req(&tenant, &owner))
         .await
@@ -431,83 +426,6 @@ async fn list_excludes_subagent_child_sessions() {
     .await
     .unwrap_or_else(|e| panic!("子会话创建失败: {e}"));
 
-    // launch 登记行（raw insert——launch 存储是 raw SQL 面；列对齐 store.rs INSERT_COLS）
-    use sea_orm::{ConnectionTrait, Statement, Value};
-    let stmt = Statement::from_sql_and_values(
-        db.backend(),
-        "INSERT INTO subagent_launches (id, tenant_id, parent_session_id, name, target, parent, mode, depth, notify_parent, task, start_key, created_at, fork_src_ordinal) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [
-            Value::String(Some(child_uuid.to_string().into())),
-            Value::Uuid(Some(tenant)),
-            Value::Uuid(Some(Uuid::now_v7())),
-            Value::String(Some("snmp-research".into())),
-            Value::String(Some(String::new())),
-            Value::String(Some(Uuid::now_v7().to_string())),
-            Value::String(Some("fresh".into())),
-            Value::BigInt(Some(1)),
-            Value::Bool(Some(true)),
-            Value::String(Some("测试任务".into())),
-            Value::String(Some(format!("subagent-start-{child_uuid}"))),
-            Value::ChronoDateTimeUtc(Some(chrono::Utc::now().into())),
-            Value::BigInt(None),
-        ],
-    );
-    db.conn()
-        .execute_raw(stmt)
-        .await
-        .unwrap_or_else(|e| panic!("launch 行插入失败: {e}"));
-
-    // ── 诊断段（一次性事实采集）：launch 行计数 / 子会话行存在 / 直连 SQL 过滤语义 ──
-    use sea_orm::QueryTrait;
-    let cnt = db
-        .conn()
-        .query_one_raw(Statement::from_string(
-            db.backend(),
-            "SELECT COUNT(*) AS c FROM subagent_launches",
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("launch 计数失败: {e}"));
-    let launch_cnt = cnt
-        .as_ref()
-        .and_then(|r| r.try_get::<i64>("", "c").ok())
-        .unwrap_or(-1);
-    let sess_cnt = db
-        .conn()
-        .query_one_raw(Statement::from_string(
-            db.backend(),
-            "SELECT COUNT(*) AS c FROM sessions",
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("sessions 计数失败: {e}"));
-    let sess_cnt_v = sess_cnt
-        .as_ref()
-        .and_then(|r| r.try_get::<i64>("", "c").ok())
-        .unwrap_or(-1);
-    // 直连 SQL 验证过滤语义（绕过 sea_orm 派生——判定过滤条件本身是否成立）
-    let filtered = db
-        .conn()
-        .query_all_raw(Statement::from_string(
-            db.backend(),
-            "SELECT id FROM sessions WHERE hex(id) NOT IN (SELECT UPPER(REPLACE(CAST(id AS TEXT), '-', '')) FROM subagent_launches)",
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("直连过滤查询失败: {e}"));
-    // 类型诊断：两表 id 的存储形态（typeof + 值）——NOT IN 失配根因
-    let diag_types = db
-        .conn()
-        .query_all_raw(Statement::from_string(
-            db.backend(),
-            "SELECT 'sessions' AS tbl, hex(id) AS tp, '' AS v FROM sessions              UNION ALL SELECT 'launch', hex(id), '' FROM subagent_launches",
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("类型诊断失败: {e}"));
-    let mut diag_rows = Vec::new();
-    for r in &diag_types {
-        let tp = r.try_get::<String>("", "tp").unwrap_or_default();
-        let v = r.try_get::<String>("", "v").unwrap_or_default();
-        diag_rows.push(format!("{tp}:{v}"));
-    }
-    // ── list（sea_orm 派生路径）──
     let listed = svc
         .list(ListRequest {
             app_name: tenant.to_string(),
@@ -517,20 +435,7 @@ async fn list_excludes_subagent_child_sessions() {
         })
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
-    let mut ids: Vec<String> = Vec::new();
-    for sess in &listed {
-        ids.push(sess.id().to_string());
-    }
-    let diag = format!(
-        "launch_cnt={launch_cnt} sessions_cnt={sess_cnt_v} 直连过滤后={} sea_orm_list={ids:?} child={child_uuid} normal={} 类型={diag_rows:?}",
-        filtered.len(),
-        normal.id()
-    );
-    // 事实断言：launch 行已插入 / 两行会话都在
-    assert_eq!(launch_cnt, 1, "launch 行应在位：{diag}");
-    assert_eq!(sess_cnt_v, 2, "两行会话都应存在：{diag}");
-    // 直连 SQL 过滤语义必须成立（1 条）——若这里就不是 1，问题在数据（launch.id ≠ 子会话 id）
-    assert_eq!(filtered.len(), 1, "直连 SQL 过滤语义失效：{diag}");
-    // sea_orm 派生路径过滤生效（1 条）——若直连 1 而 sea_orm 2，问题在派生 SQL 拼接
-    assert_eq!(listed.len(), 1, "sea_orm 过滤未生效：{diag}");
+    let ids: Vec<String> = listed.iter().map(|s| s.id().to_string()).collect();
+    assert_eq!(listed.len(), 1, "子会话必须被过滤：{ids:?}");
+    assert_eq!(ids[0], normal.id().to_string(), "保留的是普通会话");
 }
