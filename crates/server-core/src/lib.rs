@@ -1386,9 +1386,18 @@ fn spawn_scheduler_driver(
     shutdown: CancellationToken,
 ) {
     let Some(schedules) = schedules.filter(|_| cfg.scheduler.enabled) else {
+        // 静默 return 补 warn（终审 M1 登记）：store 缺席或 kill switch 关时
+        // schedules 建得进但永不 fire——排障「为何不触发」有据可查
+        tracing::warn!(
+            enabled = cfg.scheduler.enabled,
+            "scheduler driver 未 spawn：schedules store 缺席或 scheduler.enabled=false"
+        );
         return;
     };
     let Some(runs) = runs else {
+        // 静默 return 补 warn（终审 M1 登记）：goal 未启用/装配降级时 fire 进
+        // 无人消费队列的静默死链面收口
+        tracing::warn!("scheduler driver 未 spawn：goal runs 缺席（goal 未启用或装配降级）");
         return;
     };
     let driver = scheduler::SchedulerDriver::new(
