@@ -23,7 +23,6 @@ import { TurnNav, type TurnEntry } from '@/components/TurnNav';
 import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
 import { SubagentCard } from '@/components/SubagentCard';
-import { UsageBar } from '@/components/UsageBar';
 import { withInteractionPending } from '@/utils/interaction';
 import { resetAskInteractionMemo } from '@/components/InteractionCard';
 import { resetToolExpandMemo } from '@/components/ToolCard';
@@ -257,7 +256,6 @@ function ChatInner(props: { sessionId: string }) {
           {session?.title && session.title.length > 0 ? session.title : `会话 ${props.sessionId.slice(0, 8)}`}
         </div>
         <div className="header-right">
-          <UsageBar usage={state.usage} />
           <Link to={`/sessions/${props.sessionId}/settings`} className="header-link text-xs">
             会话设置
           </Link>
@@ -325,6 +323,8 @@ function ChatInner(props: { sessionId: string }) {
         onCancel={run.cancel}
         steerQueue={state.steerQueue}
         onRemoveSteer={(id) => dispatch({ type: 'steer_remove', id })}
+        // 上下文容量圆环（参照实现 Zed 式位置：composer 工具行左端；悬停显面板）
+        usage={state.usage}
       />
     </div>
   );

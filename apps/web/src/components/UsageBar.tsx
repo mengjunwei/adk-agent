@@ -41,58 +41,121 @@ export function UsageBar(props: {
   usage: { used: number; window: number; breakdown?: UsageBreakdownItem[] } | null;
 }) {
   if (!props.usage) return null;
-  const { used, window, breakdown } = props.usage;
-  const percent = window > 0 ? Math.min(100, Math.round((used / window) * 100)) : 0;
-  // 分项行：非零桶按占比渲染（字符占比，分母 = 七桶合计）；空数组/缺席 → 只显总量条
+  return <UsagePanelBody usage={props.usage} inline />;
+}
+
+/** 分解派生（面板体/圆环面板共用）：非零桶按字符占比渲染；空数组/缺席 → 空数组。 */
+function deriveRows(breakdown?: UsageBreakdownItem[]) {
   const items = (breakdown ?? []).filter((b) => b.chars > 0);
   const totalChars = items.reduce((sum, b) => sum + b.chars, 0);
-  const rows =
-    totalChars > 0
-      ? items.map((b) => {
-          const meta = BUCKET_META[b.source] ?? OTHER_META;
-          return { ...meta, share: Math.round((b.chars / totalChars) * 100) };
-        })
-      : [];
-  return (
-    <div className="flex w-56 flex-col gap-1" title="上下文容量（token 用量 + 字符分解）">
-      <div className="flex items-center gap-2">
-        <div
-          role="progressbar"
-          aria-valuenow={percent}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--tool-inset-bg)]"
-        >
-          <div
-            className={percent > 90 ? 'h-full bg-[var(--error)]' : 'h-full bg-[var(--accent)]'}
-            style={{ width: `${percent}%` }}
-          />
-        </div>
-        <span className="font-mono text-xs tabular-nums text-[var(--muted)]">
-          {fmtCompact(used)}/{fmtCompact(window)}（{percent}%）
-        </span>
+  return totalChars > 0
+    ? items.map((b) => {
+        const meta = BUCKET_META[b.source] ?? OTHER_META;
+        return { ...meta, source: b.source, share: Math.round((b.chars / totalChars) * 100) };
+      })
+    : [];
+}
+
+/** 面板体（标题行 + 分解进度条 + 来源明细行；参照实现 ctx-panel 形态）。
+ * inline=true 时为顶栏内联形态（无面板壳），false 为悬浮面板壳。 */
+function UsagePanelBody(props: {
+  usage: { used: number; window: number; breakdown?: UsageBreakdownItem[] };
+  inline: boolean;
+}) {
+  const { used, window, breakdown } = props.usage;
+  const rows = deriveRows(breakdown);
+  const percent = window > 0 ? Math.min(100, Math.round((used / window) * 100)) : 0;
+  const nums = `${fmtCompact(used)}/${fmtCompact(window)}（${percent}%）`;
+  const body = (
+    <>
+      <div
+        className="flex items-center justify-between gap-3"
+        role="progressbar"
+        aria-valuenow={percent}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-label="上下文容量"
+      >
+        <span className="text-xs font-semibold text-[var(--text)]">上下文容量</span>
+        <span className="font-mono text-xs tabular-nums text-[var(--muted)]">{nums}</span>
       </div>
       {rows.length > 0 && (
         <div
-          className="flex flex-wrap items-center gap-x-2 gap-y-0.5"
-          data-testid="usage-breakdown"
+          className="flex h-1.5 w-full overflow-hidden rounded-full"
+          data-testid="usage-breakdown-bar"
         >
           {rows.map((r) => (
-            <span
-              key={r.label}
-              className="flex items-center gap-1 text-[10px] leading-none text-[var(--muted)]"
-            >
-              <span
-                aria-hidden
-                className="inline-block h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: r.color }}
-              />
-              {r.label}
-              <span className="font-mono tabular-nums">{r.share}%</span>
-            </span>
+            <span key={r.source} className="h-full" style={{ width: `${r.share}%`, backgroundColor: r.color }} />
           ))}
         </div>
       )}
+      {rows.length > 0 && (
+        <div className="flex flex-col gap-1" data-testid="usage-breakdown">
+          {rows.map((r) => (
+            <div key={r.source} className="flex items-center gap-1.5 text-[10px] leading-none text-[var(--muted)]">
+              <span aria-hidden className="inline-block h-1.5 w-1.5 rounded-full" style={{ backgroundColor: r.color }} />
+              {r.label}
+              <span className="ml-auto font-mono tabular-nums">{r.share}%</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+  if (props.inline) {
+    return (
+      <div className="flex w-56 flex-col gap-1" title="上下文容量（token 用量 + 字符分解）">
+        {body}
+      </div>
+    );
+  }
+  return (
+    <div
+      data-testid="usage-panel"
+      className="flex w-64 flex-col gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--card)] p-3 shadow-[var(--shadow-md,0_4px_12px_rgba(0,0,0,0.15))]"
+    >
+      {body}
+    </div>
+  );
+}
+
+/** composer 圆环指示器（参照实现 Zed 式形态）：16px SVG 弧长≈已用量比例，
+ * 接近阈值（>90%）转警示色；悬停弹出「上下文容量」面板（总量 + 分解进度条 +
+ * 来源明细）。挂 composer 工具行左侧（与参照实现同位置）。 */
+export function UsageIndicator(props: {
+  usage: { used: number; window: number; breakdown?: UsageBreakdownItem[] } | null;
+}) {
+  if (!props.usage) return null;
+  const { used, window: win } = props.usage;
+  const percent = win > 0 ? Math.min(100, (used / win) * 100) : 0;
+  const near = percent > 90;
+  const circumference = 2 * Math.PI * 15;
+  const dash = (percent / 100) * circumference;
+  return (
+    <div className="group/usage relative flex items-center" data-testid="usage-indicator">
+      <span
+        className={near ? 'text-[var(--doing)]' : 'text-[var(--accent)]'}
+        title="上下文容量"
+      >
+        <svg width="16" height="16" viewBox="0 0 36 36" aria-hidden="true">
+          <circle cx="18" cy="18" r="15" fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="5" />
+          <circle
+            cx="18"
+            cy="18"
+            r="15"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="5"
+            strokeLinecap="round"
+            strokeDasharray={`${dash} ${circumference - dash}`}
+            transform="rotate(-90 18 18)"
+          />
+        </svg>
+      </span>
+      {/* 悬停面板：composer 内向上弹（bottom-full）、右对齐贴工具行；hidden→group-hover 显示 */}
+      <div className="pointer-events-none absolute bottom-full right-0 z-30 mb-2 hidden group-hover/usage:block">
+        <UsagePanelBody usage={props.usage} inline={false} />
+      </div>
     </div>
   );
 }

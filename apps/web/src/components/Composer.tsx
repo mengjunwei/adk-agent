@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from 'r
 import type { UploadAck } from '@/api/types';
 import type { MessageAttachment } from '@/state/chat';
 import { formatSize } from '@/utils/attachments';
+import { UsageIndicator, type UsageBreakdownItem } from '@/components/UsageBar';
 
 export interface ComposerProps {
   running: boolean;
@@ -17,6 +18,8 @@ export interface ComposerProps {
   steerQueue?: { id: string; text: string }[];
   /** 队列条目删除（用户点 × 从队列摘除不发送） */
   onRemoveSteer?(id: string): void;
+  /** 上下文容量圆环数据源（ChatPage 透传 state.usage）；null 时圆环隐藏 */
+  usage?: { used: number; window: number; breakdown?: UsageBreakdownItem[] } | null;
 }
 
 /** 附件草稿（chips 数据源）：ack=null 为上传在途，failed=true 为上传失败
@@ -277,6 +280,8 @@ export function Composer(props: ComposerProps) {
         </div>
         <div className="composer-tools">
           <div className="composer-tools-left">
+            {/* 上下文容量圆环（参照实现 Zed 式位置：composer 工具行左端；悬停显面板） */}
+            <UsageIndicator usage={props.usage ?? null} />
             {/* 附件入口：隐藏 file input 多选；steer 通道纯文本故 running 期隐藏 */}
             {!props.running && props.upload ? (
               <>
