@@ -164,7 +164,7 @@ expires.";
 mod tests {
     use super::{
         APPROVAL_PAUSE_HINT, APPROVAL_WAIT_HINT, BASE_INSTRUCTION, COMPACT_SUMMARY_PREFIX,
-        SUBAGENT_HINTS,
+        SUBAGENT_HINTS, TOOL_RESULT_PRESENTATION,
     };
 
     #[test]
@@ -232,12 +232,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tool_result_presentation_covers_card_contract() {
+        // 工具结果呈现约束锚点（真机流程测试：GLM 正文倒灌 JSON 嵌套框乱象）：
+        // 卡片承载细节 / 禁止原文倒灌 / 正文只做总结三句契约在位
+        for anchor in [
+            "dedicated tool cards",
+            "Never paste raw tool outputs",
+            "summarize the key findings",
+        ] {
+            assert!(
+                TOOL_RESULT_PRESENTATION.contains(anchor),
+                "TOOL_RESULT_PRESENTATION 缺锚点 {anchor}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn compose_instruction_appends_environment_layer() {
         // environment 层拼装锚点（§10.1 environment 项）：base 全文保留 + OS/
         // shell 行在位 + 三项裁剪（cwd/expose_port/时间）不出现
         let composed = super::compose_instruction(BASE_INSTRUCTION).await;
         assert!(composed.starts_with(BASE_INSTRUCTION), "base 全文前置保留");
+        // 工具结果呈现约束追加锚点（fd4451e 统一框架组装——两类调用方全覆盖，
+        // 回归防后续组装路径遗漏该段）
+        assert!(
+            composed.contains(TOOL_RESULT_PRESENTATION),
+            "compose 须追加 TOOL_RESULT_PRESENTATION（attended/goal 全覆盖）"
+        );
         assert!(composed.contains("## Environment"), "Environment 段在位");
         assert!(
             composed.contains("Operating System:"),
