@@ -41,6 +41,7 @@ const ACTION_ALLOW: i16 = 2;
 /// 等待表 TTL：超过此时长的 pending 在下一次写入时惰性回收（防幽灵条目长期滞留——
 /// 桥超时自带 cancel_pending 与 run 收尾清场之外的第三道兜底，ledger ⑦）。落库形态
 /// 为写入期惰性删行（approval_pending.created_at 查询过滤 + DELETE）。
+/// 与桥轮询超时的双层互补语义集中说明见 `docs/approval-timeout-semantics.md`。
 const WAITING_TTL_SECS: i64 = 15 * 60;
 /// 等待表容量上限（全实例租户面）：超过即拒绝新登记（Invalid）——无界等待表是
 /// 内存放大面。落库形态为 COUNT 过滤（approval_pending 表，租户维度）。

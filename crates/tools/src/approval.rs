@@ -245,6 +245,8 @@ pub async fn hold_or_take_decision(
 /// APPROVAL_REQUESTED + SSE `approval_requested` → REST approve 写回 store →
 /// 桥在 timeout 内轮询 `take_decision` → 决定注入下一轮 `RunConfig::tool_confirmation_decisions`；
 /// 超时 Deny 后 `cancel_pending` 清理，防止脏 pending 滞留。
+/// 桥轮询超时（L1）与等待表 TTL 扫描（L2）的双层互补语义集中说明见
+/// `docs/approval-timeout-semantics.md`。
 pub struct AdkConfirmationBridge {
     store: Arc<dyn ApprovalStore>,
     ctx: ApprovalCtx,
