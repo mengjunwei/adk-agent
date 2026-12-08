@@ -309,37 +309,44 @@ export function Composer(props: ComposerProps) {
             <UsageIndicator usage={props.usage ?? null} />
             {props.running ? (
               <>
-                {/* 打断：danger 描边钮（stop-btn 语言） */}
+                {/* 打断：纯图标钮（审计 P3 #18 对齐参考实现图标钮形态——Square
+                    方块 16px；可访问名经 aria-label 保留，title 悬浮提示语义） */}
                 <button
                   type="button"
                   className="tool-btn stop-btn"
+                  aria-label="打断"
+                  title="打断"
                   onClick={props.onCancel}
                 >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                     <rect x="6" y="6" width="12" height="12" rx="1.5" />
                   </svg>
-                  打断
                 </button>
-                {/* steer 发送：描边 pill（pill-btn 语言） */}
+                {/* steer 发送：纯图标钮（SendHorizonal 纸飞机，与空闲发送同形——
+                    running 期发送即 steer 通道，参照实现同语义同形） */}
                 <button
                   type="submit"
                   disabled={props.disabled || text.trim().length === 0}
+                  aria-label="插入指示"
+                  title="插入指示（运行中追加，本轮剩余推理中使用）"
                   className="tool-btn pill-btn"
                 >
-                  插入指示
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M3 11l18-8-8 18-2.5-7.5z" />
+                  </svg>
                 </button>
               </>
             ) : (
               <button
                 type="submit"
                 disabled={props.disabled || text.trim().length === 0 || uploading}
+                aria-label="发送"
                 title={uploading ? '附件上传中，落定后可发送' : '发送 (Enter)'}
                 className="tool-btn send-btn"
               >
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M3 11l18-8-8 18-2.5-7.5z" />
                 </svg>
-                发送
               </button>
             )}
           </div>

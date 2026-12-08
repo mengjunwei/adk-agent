@@ -184,6 +184,24 @@ describe('Composer composer 形态', () => {
     rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByRole('button', { name: '发送' }).className).toContain('send-btn');
   });
+
+  it('发送/打断为纯图标钮（审计 P3 #18 对齐参考实现）：无文字内容、可访问名经 aria-label', () => {
+    const { rerender } = render(
+      <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
+    );
+    // running：打断（Square 方块 svg）与插入指示（纸飞机 svg）都无文字子节点
+    const stop = screen.getByRole('button', { name: '打断' });
+    expect(stop.querySelector('svg')).not.toBeNull();
+    expect(stop.textContent).toBe('');
+    const steer = screen.getByRole('button', { name: '插入指示' });
+    expect(steer.querySelector('svg')).not.toBeNull();
+    expect(steer.textContent).toBe('');
+    rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
+    const send = screen.getByRole('button', { name: '发送' });
+    expect(send.querySelector('svg')).not.toBeNull();
+    expect(send.textContent).toBe('');
+    expect(send.getAttribute('title')).toContain('发送');
+  });
 });
 
 // ---- steer 可见队列（P1 审计 #1：运行中发送的持久承载） ----
