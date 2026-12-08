@@ -1,6 +1,7 @@
-// 子代理状态卡最小 UI 测试（subagent P3 Task 6）：七态徽标映射 + 长结果预览
-// 折叠展开两要素渲染。断言纪律与既有组件测试一致：中文文案、testid 寻址、中文注释。
-import { render, screen } from '@testing-library/react';
+// 子代理状态卡最小 UI 测试（subagent P3 Task 6 + 样式对齐批）：七态徽标映射 +
+// 头部点击 toggle 展开/收起 + 状态图标语义。断言纪律与既有组件测试一致：中文
+// 文案、testid 寻址、中文注释。
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it } from 'vitest';
@@ -63,25 +64,61 @@ describe('SubagentCard', () => {
     expect(screen.getByTestId('subagent-status-label')).toHaveTextContent('future_state');
   });
 
-  it('collapses_result_preview：长结果默认折叠，点击展开全文；error 红显', async () => {
+  it('renders_status_glyph：状态图标语义映射（运行中旋转环/完成✓/失败圆叉/其余圆点）', () => {
+    // 对齐参照头部图标锚：running=loader 圆环（motion-safe 旋转动画）、
+    // completed=check 对勾、failed=error 圆叉、queued=灰圆点
+    const glyphOf = (status: string) => {
+      const { unmount } = renderCard(snap({ status }));
+      const el = screen.getByTestId('subagent-status-icon');
+      const glyph = el.getAttribute('data-glyph');
+      // SVG 元素 className 是 SVGAnimatedString——取 class 属性断言
+      const cls = el.getAttribute('class') ?? '';
+      unmount();
+      return { glyph, cls };
+    };
+    expect(glyphOf('running').glyph).toBe('loader');
+    expect(glyphOf('running').cls).toContain('animate-spin');
+    expect(glyphOf('completed').glyph).toBe('check');
+    expect(glyphOf('completed').cls).toContain('text-[var(--done)]');
+    expect(glyphOf('failed').glyph).toBe('error');
+    expect(glyphOf('failed').cls).toContain('text-[var(--error)]');
+    expect(glyphOf('queued').glyph).toBe('dot');
+    // 未知态兜圆点（与徽标兜灰同口径）
+    expect(glyphOf('future_state').glyph).toBe('dot');
+  });
+
+  it('toggles_expand_via_head_click：头部点击展开全文（任务+结果+error），再点收起', async () => {
     const long = '根因分析结果'.repeat(60); // 超过截断窗的长结果
-    const { rerender } = renderCard(snap({ resultPreview: long }));
-    // 默认折叠：全文不直接可见（仅预览前段），展开按钮在
+    const task = '多行任务说明\n第二行细节';
+    renderCard(snap({ task, resultPreview: long, errorPreview: '预算耗尽被中止' }));
+    const head = screen.getByTestId('subagent-head');
+    // 默认收起：全文不直接可见（仅预览前段单行截断），aria-expanded=false
+    expect(head).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByText(long)).toBeNull();
-    await userEvent.click(screen.getByRole('button', { name: '展开结果' }));
-    expect(screen.getByText(long)).toBeInTheDocument();
-    // 折回
-    await userEvent.click(screen.getByRole('button', { name: '收起' }));
-    expect(screen.queryByText(long)).toBeNull();
-    // error 红显：errorPreview 渲染为红色警示条
-    rerender(
-      <MemoryRouter>
-        <SubagentCard subagent={snap({ errorPreview: '预算耗尽被中止' })} />
-      </MemoryRouter>,
-    );
+    expect(screen.queryByTestId('subagent-body')).toBeNull();
+    // error 红显（收起态单行截断仍有 alert 语义）
     const alert = screen.getByRole('alert');
     expect(alert).toHaveTextContent('预算耗尽被中止');
     expect(alert.className).toContain('red');
+    // 点击头部展开：任务全文（多行保留——\s 正则容 whitespace 归一）+ 结果全文
+    await userEvent.click(head);
+    expect(head).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('subagent-body')).toBeInTheDocument();
+    expect(screen.getByText(long)).toBeInTheDocument();
+    expect(screen.getByTestId('subagent-body')).toHaveTextContent(/多行任务说明\s+第二行细节/);
+    // 键盘可达：聚焦后 Enter 收起
+    head.focus();
+    await userEvent.keyboard('{Enter}');
+    expect(head).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText(long)).toBeNull();
+  });
+
+  it('head_click_does_not_fire_on_link：点击工具流链接不误触头部 toggle', () => {
+    renderCard(snap({ resultPreview: '短结果' }));
+    const head = screen.getByTestId('subagent-head');
+    // 点击链接（stopPropagation）：不触发 toggle，保持收起
+    fireEvent.click(screen.getByTestId('subagent-session-link'));
+    expect(head).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('renders_fork_badge_only_for_fork_mode：mode=fork 显示 Fork 徽标，fresh 无徽标', () => {
