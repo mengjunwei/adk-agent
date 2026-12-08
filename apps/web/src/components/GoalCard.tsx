@@ -24,6 +24,24 @@ function formatDuration(sec: number): string {
   return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
+/**
+ * goal 已用秒数（后端联动批 2 精确计量）：timeUsedSeconds = 服务端活跃段累计
+ * （结账段 + 在途段）——active 态在快照时点后继续增长，本地补算 now - updatedAt
+ * 的增量；非 active 态时长冻结直接用。timeUsedSeconds 为 0（存量行无计量数据）
+ * 回落 createdAt 起算近似（暂停期一并计入的旧口径——旧会话不倒退）。
+ */
+function goalElapsedSeconds(goal: GoalSnapshot): number {
+  const measured = Number(goal.timeUsedSeconds ?? 0);
+  if (measured <= 0) {
+    return (Date.now() - Date.parse(goal.createdAt)) / 1000;
+  }
+  if (goal.status !== 'active') return measured;
+  // active 在途段：快照 updated_at 后的增量本地补算（30s tick 刷新）
+  const since = Date.parse(goal.updatedAt);
+  const drift = Number.isFinite(since) ? Math.max(0, (Date.now() - since) / 1000) : 0;
+  return measured + drift;
+}
+
 export interface GoalCardProps {
   goal: GoalSnapshot;
   /** 恢复请求在途（PATCH 未返回期间按钮禁用防重复点击）。 */
@@ -50,17 +68,19 @@ export function GoalCard(props: GoalCardProps) {
   // 恢复入口语义：仅暂停态（审批等人工）与预算触顶态可单步恢复
   const resumable = goal.status === 'paused' || goal.status === 'budget_limited';
   const terminal = goal.status === 'complete';
-  // 已用时长（createdAt 起算——参照 timeUsedSeconds 语义的前端近似：暂停期
-  // 一并计入，活跃时长精确计量字段登记后端另行排期）；30s tick 刷新显示
+  // 已用时长（后端联动批 2 精确计量）：goal.timeUsedSeconds 是服务端活跃段结账
+  // 累计（active_seconds + 在途段）——active 态在途段继续增长，本地 tick 按
+  // SSE/GET 快照时点递增显示；>0 缺失（存量行无计量数据）回落 createdAt 起算
+  // 近似（旧会话不倒退）。30s tick 刷新显示
   const [elapsed, setElapsed] = useState(() =>
-    formatDuration((Date.now() - Date.parse(goal.createdAt)) / 1000),
+    formatDuration(goalElapsedSeconds(goal)),
   );
   useEffect(() => {
-    const tick = () => setElapsed(formatDuration((Date.now() - Date.parse(goal.createdAt)) / 1000));
+    const tick = () => setElapsed(formatDuration(goalElapsedSeconds(goal)));
     tick();
     const timer = setInterval(tick, 30_000);
     return () => clearInterval(timer);
-  }, [goal.createdAt]);
+  }, [goal]);
   // 标记完成行内确认态（complete 冻结不可逆——二次确认防误触；3s 无操作自动回退）
   const [confirming, setConfirming] = useState(false);
   useEffect(() => {
@@ -90,7 +110,7 @@ export function GoalCard(props: GoalCardProps) {
         <span
           data-testid="goal-elapsed"
           className="shrink-0 font-mono text-xs tabular-nums text-[var(--muted)]"
-          title="目标已用时长（自创建起算）"
+          title="目标活跃时长（执行中累计——暂停/阻塞期不计入）"
         >
           {elapsed}
         </span>

@@ -95,6 +95,7 @@ fn goal_fixture(status: &str) -> wire::dto::GoalSnapshot {
         tokens_used: 0,
         run_seq: 0,
         consecutive_empty_runs: 0,
+        time_used_seconds: 0,
         created_at: "2026-12-06T00:00:00Z".into(),
         updated_at: "2026-12-06T00:00:00Z".into(),
     }

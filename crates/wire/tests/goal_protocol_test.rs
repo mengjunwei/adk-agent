@@ -20,6 +20,7 @@ fn goal_snapshot_fixture(status: &str) -> GoalSnapshot {
         tokens_used: 320,
         run_seq: 2,
         consecutive_empty_runs: 0,
+        time_used_seconds: 600,
         created_at: "2026-12-06T00:00:00Z".into(),
         updated_at: "2026-12-06T00:10:00Z".into(),
     }

@@ -31,6 +31,10 @@ pub struct Model {
     pub run_seq: i64,
     /// 连续空转计数（达阈值置 blocked）
     pub consecutive_empty_runs: i16,
+    /// 累计活跃秒数（离开 active 的结账写入；快照 time_used_seconds 的基段）
+    pub active_seconds: i64,
+    /// 当前活跃段起点（进入 active 记 now、离开清空；NULL = 无在途活跃段）
+    pub active_since: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

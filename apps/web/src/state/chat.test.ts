@@ -1946,6 +1946,7 @@ describe('chatReducer 会话切换过渡（P1 审计 #4）', () => {
         tokensUsed: 0n,
         runSeq: 1n,
         consecutiveEmptyRuns: 0,
+        timeUsedSeconds: 0n,
         createdAt: '2026-12-08T00:00:00Z',
         updatedAt: '2026-12-08T00:00:00Z',
       },

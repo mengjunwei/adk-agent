@@ -34,7 +34,8 @@ const MAX_PAUSE_REASON_CHARS: usize = 2048;
 
 /// SELECT 全列清单（行映射顺序无关，列名读取）。
 const COLS: &str = "goal_id, tenant_id, session_id, objective, status, pause_reason, \
-     token_budget, tokens_used, run_seq, consecutive_empty_runs, created_at, updated_at";
+     token_budget, tokens_used, run_seq, consecutive_empty_runs, active_seconds, \
+     active_since, created_at, updated_at";
 
 /// goal 状态推送出口（依赖倒置：goal 域不依赖 bus，装配层以 bus 实现注入）。
 pub trait GoalEventSink: Send + Sync {
@@ -90,11 +91,12 @@ impl GoalStore {
             Value::BigInt(token_budget),
             Value::ChronoDateTimeUtc(Some(now)),
         ];
-        // INSERT 骨架（两方言共用）；覆盖时重置全部业务字段——tokens_used/
-        // run_seq/连击计数归零、pause_reason 清空
+        // INSERT 骨架（两方言共用）；active_since = now——新目标活跃段开跑（追加批 2
+        // 活跃时长计量：进入 active 即起段）；覆盖时重置全部业务字段——tokens_used/
+        // run_seq/连击计数/active_seconds 归零、pause_reason 清空、活跃段重新起段
         let insert = "INSERT INTO goals (goal_id, tenant_id, session_id, objective, status, \
-             pause_reason, token_budget, created_at, updated_at) \
-             VALUES ({0}, {1}, {2}, {3}, 1, NULL, {4}, {5}, {5})";
+             pause_reason, token_budget, active_seconds, active_since, created_at, updated_at) \
+             VALUES ({0}, {1}, {2}, {3}, 1, NULL, {4}, 0, {5}, {5}, {5})";
         match self.backend() {
             // MySQL 无条件 upsert 语法：先查未完成 goal（唯一键保证至多一行），
             // 未完成则 Conflict；否则无条件覆盖（竞态窗口接受，MySQL 非本计划测试矩阵）
@@ -110,6 +112,7 @@ impl GoalStore {
                      objective = VALUES(objective), status = VALUES(status), \
                      pause_reason = NULL, token_budget = VALUES(token_budget), \
                      tokens_used = 0, run_seq = 0, consecutive_empty_runs = 0, \
+                     active_seconds = 0, active_since = VALUES(active_since), \
                      created_at = VALUES(created_at), updated_at = VALUES(updated_at)"
                 );
                 self.conn()
@@ -129,7 +132,9 @@ impl GoalStore {
                      goal_id = EXCLUDED.goal_id, objective = EXCLUDED.objective, \
                      status = EXCLUDED.status, pause_reason = NULL, \
                      token_budget = EXCLUDED.token_budget, tokens_used = 0, run_seq = 0, \
-                     consecutive_empty_runs = 0, created_at = EXCLUDED.created_at, \
+                     consecutive_empty_runs = 0, active_seconds = 0, \
+                     active_since = EXCLUDED.active_since, \
+                     created_at = EXCLUDED.created_at, \
                      updated_at = EXCLUDED.updated_at \
                      WHERE goals.status = 5 RETURNING {COLS}"
                 );
@@ -209,6 +214,9 @@ impl GoalStore {
     /// - `expected_goal_id` 非空时做 CAS（防并发误改）。
     ///
     /// CASE ① 语义见模块注释；行不存在时返回 `None`（complete 终态冻结返回原快照）。
+    ///
+    /// 活跃段结账（追加批 2）：写前读活跃段守卫 → 业务 UPDATE → 跨 active 边界
+    /// 结账（[`Self::settle_active_time`]）→ 返回结账后的最终快照。
     pub async fn update(
         &self,
         goal_id: uuid::Uuid,
@@ -220,6 +228,7 @@ impl GoalStore {
         if let Some(objective) = objective {
             validate_objective(objective)?;
         }
+        let guard = self.active_guard(goal_id).await?;
         let cas = parse_cas(expected_goal_id)?;
         let params = [
             Value::Uuid(Some(goal_id)),
@@ -246,45 +255,63 @@ impl GoalStore {
                  ELSE NULL END, \
              updated_at = {4} \
              WHERE goal_id = {0} AND ({5} IS NULL OR goal_id = {5})";
-        self.exec_update(tpl, &params).await
+        match self.exec_update(tpl, &params).await? {
+            // settle None = 无跨段结账（冻结行 no-op 等）——沿用业务 UPDATE 快照
+            Some(snap) => Ok(self.settle_active_time(goal_id, guard, &snap).await?.or(Some(snap))),
+            None => Ok(None),
+        }
     }
 
     /// 用户停止 = 暂停目标：仅 `active` 才写（CASE ② a），不覆盖
     /// complete/paused/blocked/budget_limited；无匹配行返回 `None`。
+    /// 活跃段结账同 [`Self::update`]（active → paused 离开段结账）。
     pub async fn pause_if_active(&self, goal_id: uuid::Uuid) -> AppResult<Option<GoalSnapshot>> {
+        let guard = self.active_guard(goal_id).await?;
         let tpl = "UPDATE goals SET status = 2, updated_at = {1} \
              WHERE goal_id = {0} AND status = 1";
-        self.exec_update(
-            tpl,
-            &[
-                Value::Uuid(Some(goal_id)),
-                Value::ChronoDateTimeUtc(Some(Utc::now())),
-            ],
-        )
-        .await
+        match self
+            .exec_update(
+                tpl,
+                &[
+                    Value::Uuid(Some(goal_id)),
+                    Value::ChronoDateTimeUtc(Some(Utc::now())),
+                ],
+            )
+            .await?
+        {
+            Some(snap) => Ok(self.settle_active_time(goal_id, guard, &snap).await?.or(Some(snap))),
+            None => Ok(None),
+        }
     }
 
     /// 无人值守轮遇需审批命令：置 paused 并记录原因（命令文本，CASE ② b）。
     ///
     /// 仅 `active` 才写（重复触发/已暂停/已终态均为 no-op）；恢复时 `update`
     /// 的 CASE 清空原因。超长 reason 截断至列宽（不阻塞审批链路）。
+    /// 活跃段结账同 [`Self::update`]（active → paused 离开段结账）。
     pub async fn pause_for_approval(
         &self,
         goal_id: uuid::Uuid,
         reason: &str,
     ) -> AppResult<Option<GoalSnapshot>> {
         let reason: String = reason.chars().take(MAX_PAUSE_REASON_CHARS).collect();
+        let guard = self.active_guard(goal_id).await?;
         let tpl = "UPDATE goals SET status = 2, pause_reason = {2}, updated_at = {1} \
              WHERE goal_id = {0} AND status = 1";
-        self.exec_update(
-            tpl,
-            &[
-                Value::Uuid(Some(goal_id)),
-                Value::ChronoDateTimeUtc(Some(Utc::now())),
-                Value::String(Some(reason)),
-            ],
-        )
-        .await
+        match self
+            .exec_update(
+                tpl,
+                &[
+                    Value::Uuid(Some(goal_id)),
+                    Value::ChronoDateTimeUtc(Some(Utc::now())),
+                    Value::String(Some(reason)),
+                ],
+            )
+            .await?
+        {
+            Some(snap) => Ok(self.settle_active_time(goal_id, guard, &snap).await?.or(Some(snap))),
+            None => Ok(None),
+        }
     }
 
     /// 记账：累加 tokens_used，并在**单条 UPDATE 内**原子切换 `budget_limited`
@@ -293,6 +320,7 @@ impl GoalStore {
     ///
     /// token 口径：`total_token_count` 净增量（框架 usage 已含输入+输出，计总量
     /// 不做缓存扣减）；负增量钳制为 0（只增不减），零增量不写。
+    /// 活跃段结账同 [`Self::update`]（记账触顶 active → budget_limited 离开段结账）。
     pub async fn account_usage(
         &self,
         goal_id: uuid::Uuid,
@@ -304,6 +332,7 @@ impl GoalStore {
         if delta == 0 {
             return Ok((self.get(goal_id).await?, false));
         }
+        let guard = self.active_guard(goal_id).await?;
         let cas = parse_cas(expected_goal_id)?;
         let params = [
             Value::Uuid(Some(goal_id)),
@@ -323,7 +352,10 @@ impl GoalStore {
             mode.status_filter(),
         );
         match self.exec_update(&tpl, &params).await? {
-            Some(snap) => Ok((Some(snap), true)),
+            Some(snap) => {
+                let settled = self.settle_active_time(goal_id, guard, &snap).await?;
+                Ok((settled.or(Some(snap)), true))
+            }
             None => Ok((self.get(goal_id).await?, false)),
         }
     }
@@ -371,6 +403,109 @@ impl GoalStore {
     }
 
     // ---------- 内部：统一语句执行与行映射 ----------
+
+    /// 活跃段守卫（结账判定的读旧面）：status 是否 active + 在途活跃段起点。
+    /// 行不存在返回 None（结账按 no-op 处理——无行可结）。
+    async fn active_guard(
+        &self,
+        goal_id: uuid::Uuid,
+    ) -> AppResult<Option<(bool, Option<DateTime<Utc>>)>> {
+        let row = self
+            .conn()
+            .query_one_raw(build_stmt(
+                self.backend(),
+                "SELECT status, active_since FROM goals WHERE goal_id = {0} LIMIT 1",
+                &[Value::Uuid(Some(goal_id))],
+            ))
+            .await
+            .map_err(sql_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        fn col<T: TryGetable>(row: &QueryResult, name: &'static str) -> AppResult<T> {
+            row.try_get("", name)
+                .map_err(|e| AppError::Database(format!("goals 守卫读取失败（{name}）：{e}")))
+        }
+        let status: i16 = col(&row, "status")?;
+        Ok(Some((
+            status == GoalStatus::Active.as_code(),
+            col(&row, "active_since")?,
+        )))
+    }
+
+    /// 活跃段结账（追加批 2，GoalBar 已用时长精确计量）：业务 UPDATE 的后置
+    /// 旁路写——跨 active 边界时维护 `active_seconds`（累计段）与 `active_since`
+    /// （在途段起点）。
+    /// - 旧 active → 新非 active（pause/blocked/budget_limited/complete）：结账
+    ///   `active_seconds += now - active_since`、清 `active_since`；
+    /// - 旧非 active → 新 active（resume 解除）：起段 `active_since = now`；
+    /// - 同侧（active→active 连续段 / 非活跃→非活跃）：no-op 不写库。
+    ///
+    /// 秒差在 Rust 侧计算（整数参数进 SQL——免三方言日期差表达式分支）；竞态
+    /// 窗口（守卫读与结账写之间行被并发改）由 WHERE 的 `active_since IS [NOT]
+    /// NULL` 条件守门——miss 即 no-op（goal 低频写面 + 同会话 worker 串行，
+    /// 展示计量非计费口径，短暂误差无害）。结账写成功返回重读后的最终快照
+    /// （快照的 time_used_seconds 含结账结果）；no-op 返回 None（调用方沿用
+    /// 业务 UPDATE 快照）。
+    async fn settle_active_time(
+        &self,
+        goal_id: uuid::Uuid,
+        guard: Option<(bool, Option<DateTime<Utc>>)>,
+        next: &GoalSnapshot,
+    ) -> AppResult<Option<GoalSnapshot>> {
+        let Some((was_active, active_since)) = guard else {
+            return Ok(None); // 行不存在：业务 UPDATE 已 no-op，无账可结
+        };
+        let now_active = GoalStatus::parse(&next.status).is_some_and(|s| s == GoalStatus::Active);
+        let now = Utc::now();
+        let touched = if was_active && !now_active {
+            // 离开 active：结账在途段（起点缺失按 0 秒结——防御异常行）
+            let delta = active_since
+                .map(|since| (now - since).num_seconds().max(0))
+                .unwrap_or(0);
+            let res = self
+                .conn()
+                .execute_raw(build_stmt(
+                    self.backend(),
+                    "UPDATE goals SET active_seconds = active_seconds + {1}, \
+                     active_since = NULL, updated_at = {2} \
+                     WHERE goal_id = {0} AND active_since IS NOT NULL",
+                    &[
+                        Value::Uuid(Some(goal_id)),
+                        Value::BigInt(Some(delta)),
+                        Value::ChronoDateTimeUtc(Some(now)),
+                    ],
+                ))
+                .await
+                .map_err(sql_err)?;
+            res.rows_affected() > 0
+        } else if !was_active && now_active {
+            // 进入 active：起段（活跃段已在途则不动——连续段语义）
+            let res = self
+                .conn()
+                .execute_raw(build_stmt(
+                    self.backend(),
+                    "UPDATE goals SET active_since = {1}, updated_at = {1} \
+                     WHERE goal_id = {0} AND active_since IS NULL",
+                    &[
+                        Value::Uuid(Some(goal_id)),
+                        Value::ChronoDateTimeUtc(Some(now)),
+                    ],
+                ))
+                .await
+                .map_err(sql_err)?;
+            res.rows_affected() > 0
+        } else {
+            false
+        };
+        if touched {
+            // 结账/起段已落库——重读快照对齐派生口径（time_used_seconds 含结账
+            // 结果；在途段随清段归零、随起段从 0 起算）
+            Ok(self.get(goal_id).await?)
+        } else {
+            Ok(None)
+        }
+    }
 
     /// 单行 SELECT（QueryResult → GoalSnapshot）。
     async fn select_one(&self, sql: String, params: &[Value]) -> AppResult<Option<GoalSnapshot>> {
@@ -495,6 +630,16 @@ fn row_to_snapshot(row: &QueryResult) -> AppResult<GoalSnapshot> {
     let updated_at: DateTime<Utc> = col(row, "updated_at")?;
     let goal_id: uuid::Uuid = col(row, "goal_id")?;
     let session_id: uuid::Uuid = col(row, "session_id")?;
+    // 活跃时长派生（追加批 2）：累计段 + 在途段（active_since 非空时加算
+    // now - 起点，钳 0 防时钟回拨负数）——GoalBar 精确计量数据源
+    let active_seconds: i64 = col(row, "active_seconds")?;
+    let active_since: Option<DateTime<Utc>> = col(row, "active_since")?;
+    let time_used_seconds = match active_since {
+        Some(since) => {
+            active_seconds.saturating_add((Utc::now() - since).num_seconds().max(0))
+        }
+        None => active_seconds,
+    };
     Ok(GoalSnapshot {
         goal_id: goal_id.to_string(),
         session_id: session_id.to_string(),
@@ -505,6 +650,7 @@ fn row_to_snapshot(row: &QueryResult) -> AppResult<GoalSnapshot> {
         tokens_used: col(row, "tokens_used")?,
         run_seq: col(row, "run_seq")?,
         consecutive_empty_runs: col(row, "consecutive_empty_runs")?,
+        time_used_seconds,
         created_at: created_at.to_rfc3339(),
         updated_at: updated_at.to_rfc3339(),
     })

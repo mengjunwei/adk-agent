@@ -21,6 +21,7 @@ function snap(overrides: Partial<GoalSnapshot>): GoalSnapshot {
     tokensUsed: 300n,
     runSeq: 1n,
     consecutiveEmptyRuns: 0,
+    timeUsedSeconds: 0n,
     createdAt: '2026-12-06T00:00:00Z',
     updatedAt: '2026-12-06T00:00:00Z',
     ...overrides,
@@ -95,6 +96,31 @@ describe('GoalCard 目标文本/时长/操作钮（审计 P2）', () => {
     const createdAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
     render(<GoalCard goal={snap({ createdAt })} busy={false} />);
     expect(screen.getByTestId('goal-elapsed')).toHaveTextContent(/2h 0m/);
+  });
+
+  it('活跃时长精确计量（后端联动批 2）：timeUsedSeconds 优先于 createdAt 近似', () => {
+    // 服务端活跃段累计 45m（暂停结账产物）——不再从 createdAt（旧口径会显 2h+）
+    // 起算；paused 态时长冻结（无在途段补算）
+    const createdAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    render(
+      <GoalCard
+        goal={snap({ createdAt, status: 'paused', timeUsedSeconds: 2700n })}
+        busy={false}
+      />,
+    );
+    expect(screen.getByTestId('goal-elapsed')).toHaveTextContent(/45m/);
+    expect(screen.getByTestId('goal-elapsed')).not.toHaveTextContent(/2h/);
+  });
+
+  it('活跃时长精确计量：active 态在途段按 updatedAt 增量本地补算', () => {
+    // 服务端快照 30m（updated_at 10 分钟前）——active 在途段补算 ≈ 40m（±时钟
+    // 抖动放 35m 下限），且远大于快照值（补算生效）
+    const updatedAt = new Date(Date.now() - 600_000).toISOString();
+    render(
+      <GoalCard goal={snap({ status: 'active', timeUsedSeconds: 1800n, updatedAt })} busy={false} />,
+    );
+    const text = screen.getByTestId('goal-elapsed').textContent ?? '';
+    expect(text).toMatch(/40m|39m/);
   });
 
   it('active 态操作钮组：暂停钮点击回调 onPatch("paused")', async () => {

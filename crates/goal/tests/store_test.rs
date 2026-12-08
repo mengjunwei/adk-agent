@@ -709,3 +709,151 @@ async fn get_missing_returns_none() {
         other => panic!("无 goal 的会话必须 None：{other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// 活跃段结账（追加批 2：GoalBar 已用时长精确计量）
+// ---------------------------------------------------------------------------
+
+/// create 即起段：快照 time_used_seconds ≥ 0、pause 结账后 active_since 清空、
+/// 真实等待 1.1s 后暂停结账累计 ≥ 1 秒（活跃段精确计量 vs createdAt 近似的
+/// 分界——暂停期不再增长）。
+#[tokio::test]
+async fn active_time_settles_on_pause_and_restarts_on_resume() {
+    let (store, session) = setup("goal-time-settle").await;
+    let snap = match store.create(uid(TENANT), session, "时长计量目标", None).await {
+        Ok(s) => s,
+        Err(e) => panic!("create 失败：{e:?}"),
+    };
+    let goal_id = uid(&snap.goal_id);
+    // 新目标活跃段开跑：time_used_seconds 从 0 起算（在途段 <1s）
+    if snap.time_used_seconds > 1 {
+        panic!("新建目标活跃段应接近 0，实际 {}", snap.time_used_seconds);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // 暂停 → 结账（累计段 ≥1s）+ 清在途段
+    let paused = match store.pause_if_active(goal_id).await {
+        Ok(Some(s)) => s,
+        other => panic!("pause_if_active 应命中，实际 {other:?}"),
+    };
+    if paused.time_used_seconds < 1 {
+        panic!(
+            "暂停结账应累计 ≥1s 活跃段，实际 {}",
+            paused.time_used_seconds
+        );
+    }
+    // 暂停期时长冻结（在途段已清）：读回快照稳定
+    let frozen = match store.get(goal_id).await {
+        Ok(Some(s)) => s,
+        other => panic!("get 应命中，实际 {other:?}"),
+    };
+    if frozen.time_used_seconds != paused.time_used_seconds {
+        panic!(
+            "暂停期时长应冻结（{} != {}）",
+            frozen.time_used_seconds, paused.time_used_seconds
+        );
+    }
+    // resume → 重新起段（从累计段续显）
+    let resumed = match store
+        .update(goal_id, None, Some(GoalStatus::Active), None, None)
+        .await
+    {
+        Ok(Some(s)) => s,
+        other => panic!("resume 应命中，实际 {other:?}"),
+    };
+    if resumed.time_used_seconds < paused.time_used_seconds {
+        panic!(
+            "resume 后时长应保持累计段不回退（{} < {}）",
+            resumed.time_used_seconds, paused.time_used_seconds
+        );
+    }
+    // 再次暂停：累计段续加 ≥1s
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let paused2 = match store.pause_if_active(goal_id).await {
+        Ok(Some(s)) => s,
+        other => panic!("二次 pause 应命中，实际 {other:?}"),
+    };
+    if paused2.time_used_seconds < resumed.time_used_seconds + 1 {
+        panic!(
+            "二次结账应累计续段（{} < {} + 1）",
+            paused2.time_used_seconds, resumed.time_used_seconds
+        );
+    }
+}
+
+/// complete 冻结路径的结账：active → complete（update status=complete）结账
+/// 在途段且不再增长（终态冻结语义覆盖时长面）。
+#[tokio::test]
+async fn active_time_settles_on_complete() {
+    let (store, session) = setup("goal-time-complete").await;
+    let snap = match store.create(uid(TENANT), session, "完成即结账目标", None).await {
+        Ok(s) => s,
+        Err(e) => panic!("create 失败：{e:?}"),
+    };
+    let goal_id = uid(&snap.goal_id);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let completed = match store
+        .update(goal_id, None, Some(GoalStatus::Complete), None, None)
+        .await
+    {
+        Ok(Some(s)) => s,
+        other => panic!("complete 应命中，实际 {other:?}"),
+    };
+    if completed.status != "complete" {
+        panic!("应落 complete，实际 {}", completed.status);
+    }
+    if completed.time_used_seconds < 1 {
+        panic!(
+            "complete 结账应累计 ≥1s，实际 {}",
+            completed.time_used_seconds
+        );
+    }
+    // 终态读回稳定（无在途段）
+    let frozen = match store.get(goal_id).await {
+        Ok(Some(s)) => s,
+        other => panic!("get 应命中，实际 {other:?}"),
+    };
+    if frozen.time_used_seconds != completed.time_used_seconds {
+        panic!(
+            "终态时长应冻结（{} != {}）",
+            frozen.time_used_seconds, completed.time_used_seconds
+        );
+    }
+}
+
+/// 记账触顶 budget_limited 的结账：active → budget_limited 同样离开活跃段。
+#[tokio::test]
+async fn active_time_settles_on_budget_limited() {
+    let (store, session) = setup("goal-time-budget").await;
+    let snap = match store
+        .create(uid(TENANT), session, "预算触顶结账目标", Some(50))
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => panic!("create 失败：{e:?}"),
+    };
+    let goal_id = uid(&snap.goal_id);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (_, changed) = match store
+        .account_usage(goal_id, 80, AccountingMode::ActiveOnly, None)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => panic!("account_usage 失败：{e:?}"),
+    };
+    if !changed {
+        panic!("记账触顶应有写入");
+    }
+    let limited = match store.get(goal_id).await {
+        Ok(Some(s)) => s,
+        other => panic!("get 应命中，实际 {other:?}"),
+    };
+    if limited.status != "budget_limited" {
+        panic!("应落 budget_limited，实际 {}", limited.status);
+    }
+    if limited.time_used_seconds < 1 {
+        panic!(
+            "预算触顶结账应累计 ≥1s，实际 {}",
+            limited.time_used_seconds
+        );
+    }
+}

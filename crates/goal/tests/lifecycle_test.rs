@@ -361,6 +361,7 @@ fn snap_of(token_budget: Option<i64>, tokens_used: i64) -> GoalSnapshot {
         tokens_used,
         run_seq: 0,
         consecutive_empty_runs: 0,
+        time_used_seconds: 0,
         created_at: TS.into(),
         updated_at: TS.into(),
     }

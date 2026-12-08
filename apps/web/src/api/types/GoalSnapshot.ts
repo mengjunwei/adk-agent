@@ -34,6 +34,12 @@ runSeq: bigint,
  */
 consecutiveEmptyRuns: number, 
 /**
+ * 累计活跃秒数（active 段精确计量 = 结账累计段 + 在途段；暂停/阻塞/预算
+ * 耗尽/完成期不计入——GoalBar 已用时长数据源。加字段非破坏：旧客户端
+ * 未知字段忽略，不 bump PROTOCOL_VERSION。0 = 存量行无计量数据）
+ */
+timeUsedSeconds: bigint, 
+/**
  * 时间一律 RFC3339 字符串（wire 既有口径）
  */
 createdAt: string, updatedAt: string, };

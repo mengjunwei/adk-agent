@@ -100,12 +100,14 @@ async fn applied_migration_version_recorded() {
     // 计数随迁移追加同步更新：board 追加时漏改导致 3→既有红测试（goals P2 连带
     // 修复留痕）；subagent 追加更新为 4；skill 追加 m20261206_000004_skill 更新为 5；
     // fork 追加 m20261206_000005_subagent_fork 更新为 6；
-    // 等待表落库追加 m20261208_000001_approval_pending 更新为 7
+    // 等待表落库追加 m20261208_000001_approval_pending 更新为 7；
+    // goal 活跃时长计量追加 m20261208_000002_goal_time 更新为 8
     assert_eq!(
-        applied, 7,
-        "恰好七个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
+        applied, 8,
+        "恰好八个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
          m20251206_000002_board + m20261206_000003_subagent + m20261206_000004_skill + \
-         m20261206_000005_subagent_fork + m20261208_000001_approval_pending）"
+         m20261206_000005_subagent_fork + m20261208_000001_approval_pending + \
+         m20261208_000002_goal_time）"
     );
 }
 
