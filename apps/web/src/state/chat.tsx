@@ -138,13 +138,32 @@ export interface ArtifactItem {
   fileId?: string;
 }
 
+/**
+ * 轮次头（对齐参照实现 Z3）：run 段落的可见性边界行——每轮 run 一个头
+ * （border-b 分隔线 + 状态文案），中断轮与正常轮从此视觉可辨（run 边界不再
+ * 不可见）。状态机：running=工作中 / done+durationMs=已工作 {duration} /
+ * interrupted=已停止（真实中断与错误收尾）/ plain=已处理（无时长可计）。
+ * startedAt 为实时侧内部计量字段（Date.now() 起点——durationMs 在终态落定时
+ * 一次性计算，不逐秒重渲染整列表）。
+ */
+export interface TurnHeadItem {
+  kind: 'turn_head';
+  id: string;
+  state: 'running' | 'done' | 'interrupted' | 'plain';
+  /** 已工作时长（ms）：回放 = run 起止行 createdAt 差；实时 = 终态时 startedAt 差 */
+  durationMs?: number;
+  /** 实时侧计量起点（reducer 内部字段——渲染不消费） */
+  startedAt?: number;
+}
+
 export type UiItem =
   | MessageItem
   | ToolCallItem
   | DividerItem
   | InteractionItem
   | ErrorItem
-  | ArtifactItem;
+  | ArtifactItem
+  | TurnHeadItem;
 
 // board 通知信号（登记项 3）：最近一条 BoardMessageArrived 的摘要——board 定位
 // 是纯后台智能体协作调度（不做板 UI 与只读端点），前端仅消费"有板消息到达"的
@@ -398,10 +417,36 @@ function endStreaming(items: UiItem[], opts?: { markAborted?: boolean }): UiItem
   });
 }
 
+/**
+ * 最后一个未终结轮次头的下标（实时侧轮次头收敛寻址）：从流末向前找最近一个
+ * turn_head——running 即未终结（返回下标），否则 -1（最后一段已终结，新 run
+ * 开新头）。轮次头只开在流末（run_started 时 push），不存在中间开头的悬挂态。
+ */
+function lastOpenTurnHeadIdx(items: UiItem[]): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it?.kind === 'turn_head') return it.state === 'running' ? i : -1;
+  }
+  return -1;
+}
+
 export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
   switch (event.type) {
-    case 'run_started':
-      return { ...state, running: true, activeRunId: event.runId };
+    case 'run_started': {
+      // 轮次头（对齐参照实现 Z3）：新 run 开轮即插头；最后一段头仍 running
+      // （审批挂起续跑的 resume run）则复用不重插——一轮一头
+      const openIdx = lastOpenTurnHeadIdx(state.items);
+      const items =
+        openIdx !== -1
+          ? state.items
+          : state.items.concat({
+              kind: 'turn_head',
+              id: nextId('th'),
+              state: 'running' as const,
+              startedAt: Date.now(),
+            });
+      return { ...state, running: true, activeRunId: event.runId, items };
+    }
     case 'text_delta': {
       const last = state.items[state.items.length - 1];
       // 无条件聚合进 last 流式 assistant（同响应轮的 text/thinking 归同一 item）：
@@ -635,18 +680,42 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         ...state,
         steerNote: { id: nextId('s'), text: event.note },
       };
-    case 'run_finished':
+    case 'run_finished': {
+      // 轮次头落终态：done + 已工作时长（startedAt 一次性结算——不逐秒重渲染）
+      const openIdx = lastOpenTurnHeadIdx(state.items);
+      const settled =
+        openIdx !== -1
+          ? state.items.map((it, i) =>
+              i === openIdx && it.kind === 'turn_head'
+                ? {
+                    ...it,
+                    state: 'done' as const,
+                    durationMs: Math.max(0, Date.now() - (it.startedAt ?? Date.now())),
+                  }
+                : it,
+            )
+          : state.items;
       return {
         ...state,
         running: false,
         activeRunId: null,
-        items: endStreaming(state.items),
+        items: endStreaming(settled),
         pendingApproval: null,
         // steer 队列已随本轮消费（服务端 run 收尾）——队列条收敛
         steerQueue: [],
       };
+    }
     case 'run_error': {
-      const items = endStreaming(state.items).concat({
+      // 轮次头随错误收尾落 interrupted（已停止——与真实中断同档，对齐参照实现
+      // 终态文案「已停止」）
+      const openIdx = lastOpenTurnHeadIdx(state.items);
+      const base =
+        openIdx !== -1
+          ? state.items.map((it, i) =>
+              i === openIdx && it.kind === 'turn_head' ? { ...it, state: 'interrupted' as const } : it,
+            )
+          : state.items;
+      const items = endStreaming(base).concat({
         kind: 'run_error',
         id: nextId('e'),
         envelope: event.envelope,
@@ -660,15 +729,25 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         steerQueue: [],
       };
     }
-    case 'run_interrupted':
+    case 'run_interrupted': {
+      // 轮次头：真实中断（reason 非审批挂起标记）落 interrupted；挂起收尾不终结
+      // （resume run 的 run_started 复用——同轮延续）
+      const realAbort = event.reason !== RUN_HELD_REASON;
+      const openIdx = lastOpenTurnHeadIdx(state.items);
+      const base =
+        realAbort && openIdx !== -1
+          ? state.items.map((it, i) =>
+              i === openIdx && it.kind === 'turn_head' ? { ...it, state: 'interrupted' as const } : it,
+            )
+          : state.items;
       return {
         ...state,
         running: false,
         activeRunId: null,
         // 真实中断（reason 非审批挂起标记）in-flight 工具卡落 aborted 终态；
         // 挂起收尾（reason=RUN_HELD_REASON，wire RUN_HELD_REASON 对齐）保持 held
-        items: endStreaming(state.items, {
-          markAborted: event.reason !== RUN_HELD_REASON,
+        items: endStreaming(base, {
+          markAborted: realAbort,
         }),
         // 挂起等待审批的收尾（reason=RUN_HELD_REASON，wire RUN_HELD_REASON 对齐）
         // 不清卡：审批卡存活到回填后的 resume run；真实中断（用户取消/上游中断）
@@ -677,6 +756,7 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         // 中断即未消费：队列条目不跨轮滞留（对齐参照实现"run 结束清可见队列"）
         steerQueue: [],
       };
+    }
     default:
       return state;
   }
@@ -780,8 +860,9 @@ function interactionFromToolItem(item: Extract<UiItem, { kind: 'tool' }>, ev: Ca
  * ——原"红失败卡 + 灰已处理条 + held 卡"散落由一张生命周期卡吸收。
  * 其余：thinking 并入下一条 assistant（无宿主则丢弃）；codec tool_call 行伴随
  * 叙述与紧随 message 行同文本去重（真机 01a24dcf 行 3/4、10/11）；compacted/
- * model_switched 渲染分隔条；run_started/finished/interrupted/usage/checkpoint/
- * steer/artifact 不渲染。
+ * model_switched 渲染分隔条；run_started/finished/interrupted 收敛为轮次头
+ * （对齐参照实现 Z3——一轮一头 + 时长/中断标注）；usage/checkpoint/steer
+ * 不渲染。
  */
 export function replayToItems(events: EventDto[]): UiItem[] {
   const items: UiItem[] = [];
@@ -805,6 +886,29 @@ export function replayToItems(events: EventDto[]): UiItem[] {
   // codec tool_call 行挂起叙述（text=模型伴随正文——与紧随 message 行同文本去重：
   // 相同则丢叙述保留 message 行，不同/无紧随则叙述独立成气泡。真机 01a24dcf 行 3/4、10/11）
   let pendingNarration = '';
+  // 轮次头回放状态（对齐参照实现 Z3）：run 起止行收集——头插在 run_started 落位处，
+  // 终态行落时长/中断标注；挂起收尾（held reason）不终结轮次头（resume 的
+  // run_started 复用——一轮一头）。无 run 行的旧会话不插头（零破坏）
+  let runStartAt: string | null = null;
+  let openTurnHeadIdx: number | null = null;
+  const diffMs = (from: string | null, to: string): number => {
+    if (!from) return 0;
+    const ms = Date.parse(to) - Date.parse(from);
+    return Number.isFinite(ms) ? Math.max(0, ms) : 0;
+  };
+  /** 关闭未终结轮次头（终态行/错误行落位时）。 */
+  const closeTurnHead = (state: 'done' | 'interrupted', at: string | null, until: string) => {
+    if (openTurnHeadIdx === null) return;
+    const head = items[openTurnHeadIdx];
+    if (head?.kind === 'turn_head') {
+      items[openTurnHeadIdx] =
+        state === 'done'
+          ? { ...head, state, durationMs: diffMs(at, until) }
+          : { ...head, state };
+    }
+    openTurnHeadIdx = null;
+    runStartAt = null;
+  };
 
   const flushNarration = () => {
     if (!pendingNarration) return;
@@ -1132,9 +1236,31 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         });
         break;
       }
+      case 'run_started': {
+        // 轮次头（对齐参照实现 Z3）：run 开轮插头（用户消息行之后——落库时序）；
+        // 已开着（挂起续跑的 resume run）复用不重插，但刷新时长起点（挂起等待段
+        // 不计入已工作时长）
+        runStartAt = ev.createdAt;
+        if (openTurnHeadIdx !== null) break;
+        flushNarration();
+        items.push({ kind: 'turn_head', id: `o-${ev.ordinal}-th`, state: 'running' });
+        openTurnHeadIdx = items.length - 1;
+        break;
+      }
+      case 'run_finished':
+        // 轮次头落 done + 已工作时长（本段 run 起止行时间差——挂起等待不计）
+        closeTurnHead('done', runStartAt, ev.createdAt);
+        break;
+      case 'run_interrupted':
+        // 真实中断落 interrupted（已停止）；挂起收尾（held reason，wire 同源）
+        // 不终结——resume 的 run_started 复用同头
+        if ((ev.text ?? '') === RUN_HELD_REASON) break;
+        closeTurnHead('interrupted', null, ev.createdAt);
+        break;
       case 'run_error':
         // 落库形态（translate.rs row_lifecycle）：meta 仅 {runId}，真实错误 message 在 text 列
         flushNarration();
+        closeTurnHead('interrupted', null, ev.createdAt);
         items.push({
           kind: 'run_error',
           id: `o-${ev.ordinal}`,
@@ -1148,8 +1274,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         });
         break;
       default:
-        // run_started/run_finished/run_interrupted/usage/checkpoint/steer/artifact
-        // 不渲染（状态条/附件链接承担）
+        // usage/checkpoint/steer 不渲染（状态条/附件链接承担）
         break;
     }
   }
@@ -1326,17 +1451,26 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       }
       return { ...state, subagents };
     }
-    case 'cancel_local':
+    case 'cancel_local': {
       // 本地打断兜底：in-flight 工具卡立即落 aborted（真实中断语义——用户主动
-      // 打断非审批挂起），其余收尾与 run_interrupted 真实中断分支同口径
+      // 打断非审批挂起），轮次头同步落 interrupted（run_interrupted SSE 可能
+      // 因流断开丢失——头不再悬挂 running 假活动），其余收尾与真实中断分支同口径
+      const openIdx = lastOpenTurnHeadIdx(state.items);
+      const items =
+        openIdx !== -1
+          ? state.items.map((it, i) =>
+              i === openIdx && it.kind === 'turn_head' ? { ...it, state: 'interrupted' as const } : it,
+            )
+          : state.items;
       return {
         ...state,
         running: false,
         activeRunId: null,
-        items: endStreaming(state.items, { markAborted: true }),
+        items: endStreaming(items, { markAborted: true }),
         pendingApproval: null,
         steerQueue: [],
       };
+    }
     case 'noop':
       return state;
   }

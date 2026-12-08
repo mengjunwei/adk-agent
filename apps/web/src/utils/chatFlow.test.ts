@@ -1,6 +1,6 @@
 // 会话流渲染编排纯函数测试：噪声过滤 + 相邻折叠分组边界。
 import { describe, expect, it } from 'vitest';
-import { deriveRenderItems } from '@/utils/chatFlow';
+import { deriveRenderItems, formatWorkDuration } from '@/utils/chatFlow';
 import type { UiItem } from '@/state/chat';
 
 function tool(
@@ -99,5 +99,17 @@ describe('deriveRenderItems 分组派生', () => {
     const out = deriveRenderItems(items);
     // 交互卡断开分组边界：两侧工具各自独立（不合并跨卡组）
     expect(out.every((r) => r.kind === 'single')).toBe(true);
+  });
+});
+
+
+describe('formatWorkDuration（Z3 轮次头时长）', () => {
+  it('秒/分/时分段中文单位（高位段优先、秒仅末位段带）', () => {
+    expect(formatWorkDuration(450)).toBe('1 秒内');
+    expect(formatWorkDuration(45_000)).toBe('45 秒');
+    expect(formatWorkDuration(185_000)).toBe('3 分 5 秒');
+    expect(formatWorkDuration(3_600_000)).toBe('1 时');
+    expect(formatWorkDuration(3_725_000)).toBe('1 时 2 分');
+    expect(formatWorkDuration(Number.NaN)).toBe('1 秒内');
   });
 });

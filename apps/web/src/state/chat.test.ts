@@ -4,6 +4,7 @@ import {
   applySseEvent,
   chatReducer,
   replayToItems,
+  RUN_HELD_REASON,
   stripContinuationDirective,
   type ChatState,
 } from '@/state/chat';
@@ -62,8 +63,10 @@ describe('applySseEvent', () => {
     s = applySseEvent(s, { type: 'run_started', runId: 'r-1' });
     s = applySseEvent(s, { type: 'text_delta', delta: '你' } as SseEvent);
     s = applySseEvent(s, { type: 'text_delta', delta: '好' } as SseEvent);
-    expect(s.items.length).toBe(1);
-    const first = s.items[0];
+    // run_started 开轮次头（Z3）+ 聚合 message
+    expect(s.items.length).toBe(2);
+    expect(s.items[0]?.kind).toBe('turn_head');
+    const first = s.items[1];
     expect(first?.kind).toBe('message');
     if (first?.kind === 'message') {
       expect(first.role).toBe('assistant');
@@ -281,7 +284,7 @@ describe('applySseEvent', () => {
       preview: '{"question":"周三几点开会？"}',
     } as SseEvent);
     expect(s.items).toHaveLength(1);
-    const card = s.items[0];
+    const card = s.items.find((it) => it.kind === 'interaction');
     expect(card?.kind).toBe('interaction');
     if (card?.kind === 'interaction') {
       expect(card.phase).toBe('held');
@@ -522,10 +525,10 @@ describe('applySseEvent 缺口事件', () => {
   it('真实中断时 in-flight 工具卡落 aborted 终态（不误标"等待审批"——审计 P2）', () => {
     let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
     s = applySseEvent(s, { type: 'tool_call_started', callId: 'c-1', tool: 'shell' });
-    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('running');
+    expect(s.items.find((it) => it.kind === 'tool')?.status).toBe('running');
     // 用户点打断：reason 非 RUN_HELD_REASON → running 卡落 aborted 中性终态
     s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: '用户取消' });
-    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+    expect(s.items.find((it) => it.kind === 'tool')?.status).toBe('aborted');
   });
 
   it('挂起收尾（等待审批确认）in-flight 工具卡仍落 held（审批等待语义保留）', () => {
@@ -533,7 +536,7 @@ describe('applySseEvent 缺口事件', () => {
     s = applySseEvent(s, { type: 'tool_call_started', callId: 'c-1', tool: 'shell' });
     // 审批挂起复用 run_interrupted：reason=RUN_HELD_REASON → held（等待审批措辞正确）
     s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: '等待审批确认' });
-    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('held');
+    expect(s.items.find((it) => it.kind === 'tool')?.status).toBe('held');
   });
 
   it('中断补发回执（response.status=outcome_unknown）落 aborted——不打成功对勾', () => {
@@ -549,10 +552,10 @@ describe('applySseEvent 缺口事件', () => {
       summary: '{"status":"outcome_unknown","detail":"the run was cancelled while \'shell\' was in flight"}',
       response: { status: 'outcome_unknown', detail: 'the run was cancelled' },
     });
-    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+    expect(s.items.find((it) => it.kind === 'tool')?.status).toBe('aborted');
     // 后续 run_interrupted 到达时卡已终态，不再改写
     s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: '用户取消' });
-    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+    expect(s.items.find((it) => it.kind === 'tool')?.status).toBe('aborted');
   });
 
   it('cancel_local 本地兜底：running 卡立即落 aborted（abort 后补发回执丢失场景）', () => {
@@ -566,13 +569,13 @@ describe('applySseEvent 缺口事件', () => {
     expect(s.activeRunId).toBeNull();
     expect(s.pendingApproval).toBeNull();
     expect(s.steerQueue).toEqual([]);
-    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+    expect(s.items.find((it) => it.kind === 'tool')?.status).toBe('aborted');
     // streaming 气泡同帧落定（不再"仍在打字"假活动）
     const msg = s.items.find((it) => it.kind === 'message');
     if (msg?.kind === 'message') expect(msg.streaming).toBe(false);
     // 幂等：此后 run_interrupted 真实到达不重写终态
     s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: '用户取消' });
-    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+    expect(s.items.find((it) => it.kind === 'tool')?.status).toBe('aborted');
   });
 });
 
@@ -1079,13 +1082,20 @@ describe('replayToItems', () => {
     }
   });
 
-  it('run_started/run_finished/usage 等生命周期行不渲染', () => {
+  it('run 起止行收敛为轮次头（Z3：一轮一头 + 时长标注）；usage 行不渲染', () => {
     const events: EventDto[] = [
       { ordinal: 1n, kind: 'run_started', role: 3, text: null, meta: { runId: 'r' }, inputTokens: null, outputTokens: null, createdAt: '2026-01-01T00:00:00Z' },
       { ordinal: 2n, kind: 'usage', role: 3, text: null, meta: {}, inputTokens: 10n, outputTokens: 5n, createdAt: '2026-01-01T00:00:01Z' },
       { ordinal: 3n, kind: 'run_finished', role: 3, text: null, meta: { runId: 'r' }, inputTokens: null, outputTokens: null, createdAt: '2026-01-01T00:00:02Z' },
     ];
-    expect(replayToItems(events)).toHaveLength(0);
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    const head = items[0];
+    expect(head?.kind).toBe('turn_head');
+    if (head?.kind === 'turn_head') {
+      expect(head.state).toBe('done');
+      expect(head.durationMs).toBe(2000);
+    }
   });
 
   it('run_error 行：错误 message 取 text 列（meta 仅 {runId}）', () => {
@@ -1904,7 +1914,7 @@ describe('chatReducer 会话切换过渡（P1 审计 #4）', () => {
     });
     s = applySseEvent(s, { type: 'run_started', runId: 'r-1' });
     s = applySseEvent(s, { type: 'context_usage', used: 1000n, window: 200000n, breakdown: [] });
-    expect(s.items.length).toBe(1);
+    expect(s.items.length).toBe(2); // 旧会话内容 + run_started 轮次头
     expect(s.loaded).toBe(true);
     expect(s.running).toBe(true);
     // 切换瞬间归零：items 空 + loaded=false（骨架屏）+ 运行态/内存态一并清
@@ -2181,7 +2191,7 @@ describe('approve 契约粒度扩展（后端联动批 1）：suggestions 透传
         { tokens: ['cargo'], runsScripts: true },
       ],
     });
-    const card = s.items[0];
+    const card = s.items.find((it) => it.kind === 'interaction');
     expect(card?.kind).toBe('interaction');
     if (card?.kind === 'interaction') {
       expect(card.suggestions).toHaveLength(2);
@@ -2261,7 +2271,7 @@ describe('审批超时终态推送（后端联动批 6）：approval_resolved �
       tool: 'shell',
       outcome: 'timeout',
     });
-    const card = s.items[0];
+    const card = s.items.find((it) => it.kind === 'interaction');
     expect(card?.kind).toBe('interaction');
     if (card?.kind === 'interaction') {
       expect(card.phase).toBe('settled');
@@ -2357,5 +2367,77 @@ describe('产物卡回放（后端联动批 4）：artifact 落库行同源', ()
       expect(card.size).toBe(256);
       expect(card.digest).toBe('dd001122');
     }
+  });
+});
+
+describe('轮次头（Z3 对齐参照实现：run 边界可见性）', () => {
+  const ev = (ordinal, kind, text, createdAt) => ({
+    ordinal: BigInt(ordinal), kind, role: 3, text, meta: { runId: 'r' },
+    inputTokens: null, outputTokens: null, createdAt,
+  });
+
+  it('回放挂起续跑：interrupted(held) 不终结轮次头，resume run_started 复用——一轮一头 done', () => {
+    const events: EventDto[] = [
+      ev(1, 'run_started', null, '2026-01-01T00:00:00Z'),
+      ev(2, 'run_interrupted', '等待审批确认', '2026-01-01T00:00:10Z'),
+      ev(3, 'run_started', null, '2026-01-01T00:01:00Z'),
+      ev(4, 'run_finished', null, '2026-01-01T00:01:20Z'),
+    ];
+    const items = replayToItems(events);
+    const heads = items.filter((it) => it.kind === 'turn_head');
+    expect(heads).toHaveLength(1);
+    const head = heads[0];
+    if (head?.kind === 'turn_head') {
+      expect(head.state).toBe('done');
+      // 挂起等待段（00:00:10→00:01:00）不计——时长取 resume 段 20s
+      expect(head.durationMs).toBe(20_000);
+    }
+  });
+
+  it('回放真实中断：轮次头落 interrupted（run 边界可见——中断轮不再与正常轮无别）', () => {
+    const events: EventDto[] = [
+      ev(1, 'run_started', null, '2026-01-01T00:00:00Z'),
+      ev(2, 'run_interrupted', '用户取消', '2026-01-01T00:00:30Z'),
+    ];
+    const items = replayToItems(events);
+    const head = items.find((it) => it.kind === 'turn_head');
+    if (head?.kind === 'turn_head') expect(head.state).toBe('interrupted');
+  });
+
+  it('回放 run_error：轮次头落 interrupted（已停止档）', () => {
+    const events: EventDto[] = [
+      ev(1, 'run_started', null, '2026-01-01T00:00:00Z'),
+      { ordinal: 2n, kind: 'run_error', role: 3, text: '上游超时', meta: { runId: 'r' }, inputTokens: null, outputTokens: null, createdAt: '2026-01-01T00:00:05Z' },
+    ];
+    const items = replayToItems(events);
+    const head = items.find((it) => it.kind === 'turn_head');
+    if (head?.kind === 'turn_head') expect(head.state).toBe('interrupted');
+    expect(items.some((it) => it.kind === 'run_error')).toBe(true);
+  });
+
+  it('实时挂起续跑：resume run_started 复用 running 头（不重插），run_finished 落 done 时长', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: RUN_HELD_REASON });
+    expect(s.items[0]?.kind).toBe('turn_head');
+    s = applySseEvent(s, { type: 'run_started', runId: 'r-2' });
+    expect(s.items.filter((it) => it.kind === 'turn_head')).toHaveLength(1);
+    s = applySseEvent(s, { type: 'run_finished', runId: 'r-2' });
+    const head = s.items.find((it) => it.kind === 'turn_head');
+    if (head?.kind === 'turn_head') {
+      expect(head.state).toBe('done');
+      expect(head.durationMs).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it('实时真实中断与 cancel_local 兜底：轮次头落 interrupted（不悬挂 running 假活动）', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: '用户取消' });
+    const head = s.items.find((it) => it.kind === 'turn_head');
+    if (head?.kind === 'turn_head') expect(head.state).toBe('interrupted');
+    // cancel_local：run_interrupted SSE 丢失场景头同样收敛
+    let s2 = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s2 = chatReducer(s2, { type: 'cancel_local' });
+    const head2 = s2.items.find((it) => it.kind === 'turn_head');
+    if (head2?.kind === 'turn_head') expect(head2.state).toBe('interrupted');
   });
 });

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { UiItem } from '@/state/chat';
-import { deriveRenderItems } from '@/utils/chatFlow';
+import { deriveRenderItems, formatWorkDuration } from '@/utils/chatFlow';
 import { MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
@@ -69,6 +69,27 @@ function Row(props: {
   if (item.kind === 'message') return <MessageBubble item={item} />;
   if (item.kind === 'tool') return <ToolCard item={item} />;
   if (item.kind === 'artifact') return <ArtifactCard item={item} />;
+  if (item.kind === 'turn_head') {
+    // 轮次头（对齐参照实现 Z3）：run 段落边界行——border-b 分隔 + 状态文案
+    // （工作中/已工作 {duration}/已停止/已处理），暗淡小字弱于正文行
+    const label =
+      item.state === 'interrupted'
+        ? '已停止'
+        : item.state === 'running'
+          ? '工作中'
+          : item.state === 'done' && item.durationMs
+            ? `已工作 ${formatWorkDuration(item.durationMs)}`
+            : '已处理';
+    return (
+      <div
+        className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-1.5 pt-1"
+        data-testid="turn-head"
+        data-state={item.state}
+      >
+        <span className="truncate text-xs text-[var(--muted)]">{label}</span>
+      </div>
+    );
+  }
   if (item.kind === 'interaction') {
     // 交互生命周期卡（ask_user 提问 / shell 审批单卡全生命周期）：pending 交互态
     // 回调贯通提交链路；settled/held/unknown 摘要态纯展示

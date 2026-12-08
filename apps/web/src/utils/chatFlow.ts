@@ -45,3 +45,19 @@ export function deriveRenderItems(items: UiItem[]): RenderItem[] {
   flush();
   return out;
 }
+
+/** 轮次头已工作时长格式化（对齐参照实现 chat.history.duration 令牌——时/分/秒
+ * 中文单位、高位段优先、秒仅末位段带）：45 → "45 秒"、185 → "3 分 5 秒"、
+ * 3725 → "1 时 2 分"。不足 1 秒计 "1 秒内"。 */
+export function formatWorkDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 1000) return '1 秒内';
+  const totalSec = Math.round(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const parts: string[] = [];
+  if (h > 0) parts.push(`${h} 时`);
+  if (m > 0) parts.push(`${m} 分`);
+  if (s > 0 && h === 0) parts.push(`${s} 秒`);
+  return parts.join(' ') || '1 秒内';
+}

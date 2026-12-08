@@ -113,6 +113,32 @@ describe('MessageList 分隔条', () => {
   });
 });
 
+describe('MessageList 轮次头（Z3 对齐参照实现）', () => {
+  it('状态机四档文案：工作中 / 已工作 {duration} / 已停止 / 已处理', () => {
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th1', state: 'running' },
+      { kind: 'turn_head', id: 'th2', state: 'done', durationMs: 185_000 },
+      { kind: 'turn_head', id: 'th3', state: 'interrupted' },
+      { kind: 'turn_head', id: 'th4', state: 'plain' },
+    ];
+    render(<MessageList items={items} />);
+    const heads = screen.getAllByTestId('turn-head');
+    expect(heads).toHaveLength(4);
+    expect(heads[0]).toHaveTextContent('工作中');
+    expect(heads[1]).toHaveTextContent('已工作 3 分 5 秒');
+    expect(heads[2]).toHaveTextContent('已停止');
+    expect(heads[3]).toHaveTextContent('已处理');
+  });
+
+  it('轮次头行带 border-b 分隔（run 边界可见）+ 暗淡小字弱于正文', () => {
+    const items: UiItem[] = [{ kind: 'turn_head', id: 'th1', state: 'running' }];
+    const { container } = render(<MessageList items={items} />);
+    const head = container.querySelector('[data-testid="turn-head"]') as HTMLElement;
+    expect(head.className).toContain('border-b');
+    expect(head.querySelector('span')?.className).toContain('text-[var(--muted)]');
+  });
+});
+
 describe('MessageList 交互生命周期卡', () => {
   /** 交互生命周期卡夹具（utils/interaction.InteractionItem 形态）。 */
   function interaction(overrides: Partial<Extract<UiItem, { kind: 'interaction' }>>): UiItem {
