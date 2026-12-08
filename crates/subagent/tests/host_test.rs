@@ -1,6 +1,7 @@
 //! PlatformSubagentHost 五方法集成测试（subagent P3 T2）：start 形态 / carve 对半取窄 /
-//! 四类 refused / start_key 幂等 / from_runs 派生与 scope 隔离 / Steered-Queued 二分 /
-//! finished 拒续 / cancel 全清 / registry 活跃桥原子面。
+//! refused 群（start 三类 depth/target/活跃上限；fork 分支不豁免同臂——终审 T3
+//! 「四类」旧文案勘正）/ start_key 幂等 / from_runs 派生与 scope 隔离 /
+//! Steered-Queued 二分 / finished 拒续 / cancel 全清 / registry 活跃桥原子面。
 //!
 //! 夹具沿 goal integration_test Rig 形态：test_sqlite 业务库（launches + sessions 全表
 //! 迁移）+ 独立文件 SqliteRunStore + 可编程 steerer 假实现（真 runner 桥单测见
