@@ -48,8 +48,9 @@ export interface MessageAttachment {
   size: number;
   /** wire UploadAck.kind：1 图片 / 2 文档 / 3 文件 */
   kind: number;
-  /** 图片本地预览 objectURL（composer 选文件时直读 File 生成，仅当轮有效；
-   * 不指向 /api/files/{id}——该端点需 Bearer 头，img src 无法携带） */
+  /** 本地 objectURL（composer 选文件时直读 File 生成，全部文件类型创建——图片
+   * 预览缩略图 + 文档下载链接 <a download>；仅当轮有效，不指向 /api/files/{id}
+   * ——该端点需 Bearer 头，img/a 无法携带；回放路径不携带） */
   url?: string;
 }
 

@@ -23,14 +23,17 @@ export interface ComposerProps {
 }
 
 /** 附件草稿（chips 数据源）：ack=null 为上传在途，failed=true 为上传失败
- * （失败项不阻塞发送，仅成功项随 run 请求携带）。previewUrl 为图片本地预览
- * objectURL——发送后由 optimistic 气泡续用（不 revoke），移除未发送的 chip 才回收。 */
+ * （失败项不阻塞发送，仅成功项随 run 请求携带）。previewUrl 为本地 objectURL
+ * （全部文件类型创建——图片当预览缩略图、文档当下载链接随气泡续用；不 revoke，
+ * 移除未发送的 chip 才回收；发送后气泡续用同图片口径）。isImage 承载 chips 分流
+ * （previewUrl 不再是图片判据——审计 P3 #23 文档胶囊下载链接改造）。 */
 interface DraftAttachment {
   key: number;
   file: File;
   ack: UploadAck | null;
   failed: boolean;
   previewUrl?: string;
+  isImage: boolean;
 }
 
 /** 自动增高常量（对齐参考实现 autosize minRows 1 / maxRows 8）：
@@ -72,10 +75,11 @@ export function Composer(props: ComposerProps) {
     if (!files || !props.upload) return;
     for (const file of Array.from(files)) {
       const key = ++draftSeqRef.current;
-      const previewUrl = file.type.toLowerCase().startsWith('image/')
-        ? URL.createObjectURL(file)
-        : undefined;
-      setDrafts((prev) => prev.concat({ key, file, ack: null, failed: false, previewUrl }));
+      const isImage = file.type.toLowerCase().startsWith('image/');
+      // 全文件类型建 objectURL（审计 P3 #23）：图片预览 + 文档下载链接（blob URL
+      // 指向本地文件原字节——气泡胶囊 <a download> 可取回原文件）
+      const previewUrl = URL.createObjectURL(file);
+      setDrafts((prev) => prev.concat({ key, file, ack: null, failed: false, previewUrl, isImage }));
       // 上传回执按 key 回填（chip 已被移除则映射落空，自然丢弃）
       props.upload(file).then(
         (ack) => setDrafts((prev) => prev.map((d) => (d.key === key ? { ...d, ack } : d))),
@@ -179,11 +183,11 @@ export function Composer(props: ComposerProps) {
           ))}
         </div>
       ) : null}
-      {/* 待发送图片预览条（64px 方块 + 右上圆形删除钮） */}
-      {drafts.some((d) => d.previewUrl) ? (
+      {/* 待发送图片预览条（64px 方块 + 右上圆形删除钮）——isImage 承载分流 */}
+      {drafts.some((d) => d.isImage) ? (
         <div className="flex flex-wrap gap-2" data-testid="attachment-chips">
           {drafts
-            .filter((d) => d.previewUrl)
+            .filter((d) => d.isImage)
             .map((d) => (
               <div key={d.key} className="pending-img-chip">
                 <img src={d.previewUrl} alt={d.file.name} />
@@ -210,10 +214,10 @@ export function Composer(props: ComposerProps) {
         </div>
       ) : null}
       {/* 待发送文档胶囊条 / 在途与失败的非图片 chip */}
-      {drafts.some((d) => !d.previewUrl) ? (
-        <div className="flex flex-wrap gap-2" data-testid={drafts.some((d) => d.previewUrl) ? undefined : 'attachment-chips'}>
+      {drafts.some((d) => !d.isImage) ? (
+        <div className="flex flex-wrap gap-2" data-testid={drafts.some((d) => d.isImage) ? undefined : 'attachment-chips'}>
           {drafts
-            .filter((d) => !d.previewUrl)
+            .filter((d) => !d.isImage)
             .map((d) => (
               <span
                 key={d.key}

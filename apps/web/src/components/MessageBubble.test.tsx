@@ -62,6 +62,7 @@ const IMG: MessageAttachment = {
   url: 'blob:mock-1',
 };
 const DOC: MessageAttachment = { id: 'u-2', name: '报告.pdf', mime: 'application/pdf', size: 1048576, kind: 2 };
+const DOC_URL: MessageAttachment = { ...DOC, id: 'u-3', url: 'blob:mock-doc' };
 
 describe('MessageBubble 用户气泡附件区', () => {
   it('无附件项不渲染附件区（历史回放/纯文本消息形态不变）', () => {
@@ -96,6 +97,28 @@ describe('MessageBubble 用户气泡附件区', () => {
     );
     expect(screen.getByRole('button', { name: '放大查看 截图.png' })).toBeInTheDocument();
     expect(screen.getByTestId('attachment-capsule')).toBeInTheDocument();
+  });
+
+  it('图片缩略图 hover 微放大（审计 P3 #23 对齐参考实现 scale(1.03)）', () => {
+    render(<MessageBubble item={msg({ role: 'user', text: '看图', attachments: [IMG] })} />);
+    const img = screen.getByRole('button', { name: '放大查看 截图.png' }).querySelector('img');
+    expect(img?.className).toContain('hover:scale-[1.03]');
+    expect(img?.className).toContain('transition-transform');
+  });
+
+  it('文档胶囊当轮有 url：包 <a download> 可取回原文件（审计 P3 #23）', () => {
+    render(<MessageBubble item={msg({ role: 'user', text: '见附件', attachments: [DOC_URL] })} />);
+    const capsule = screen.getByTestId('attachment-capsule');
+    expect(capsule.tagName).toBe('A');
+    expect(capsule).toHaveAttribute('href', 'blob:mock-doc');
+    expect(capsule).toHaveAttribute('download', '报告.pdf');
+  });
+
+  it('文档胶囊无 url（回放路径）：维持纯展示 span 不可点（登记限制）', () => {
+    render(<MessageBubble item={msg({ role: 'user', text: '见附件', attachments: [DOC] })} />);
+    const capsule = screen.getByTestId('attachment-capsule');
+    expect(capsule.tagName).toBe('SPAN');
+    expect(capsule.textContent).toContain('报告.pdf');
   });
 });
 

@@ -44,8 +44,9 @@ function AttachmentLightbox(props: { att: MessageAttachment; onClose(): void }) 
   );
 }
 
-/** 用户气泡附件区：图片 120px 缩略图（点击放大），
- * 文档/文件胶囊（图标+文件名+大小）；无预览 url 的图片降级胶囊渲染。 */
+/** 用户气泡附件区：图片 120px 缩略图（hover 微放大 + 点击放大），
+ * 文档/文件胶囊（图标+文件名+大小；当轮有本地 objectURL 时包 <a download>
+ * 可取回原文件——审计 P3 #23 对齐参考实现；回放无 url 维持纯展示，登记限制）。 */
 function AttachmentArea(props: { attachments: MessageAttachment[] }) {
   const [zoomed, setZoomed] = useState<MessageAttachment | null>(null);
   return (
@@ -62,9 +63,20 @@ function AttachmentArea(props: { attachments: MessageAttachment[] }) {
             <img
               src={att.url}
               alt={att.name}
-              className="block h-[120px] w-[120px] object-cover"
+              className="block h-[120px] w-[120px] object-cover transition-transform duration-200 hover:scale-[1.03]"
             />
           </button>
+        ) : att.url ? (
+          <a
+            key={att.id}
+            href={att.url}
+            download={att.name}
+            className="flex items-center gap-1.5 rounded-full border border-[var(--user-border)] bg-[rgba(255,255,255,0.12)] px-2.5 py-1 text-xs transition-colors hover:bg-[rgba(255,255,255,0.2)]"
+            data-testid="attachment-capsule"
+            title={`下载 ${att.name}`}
+          >
+            📄 {att.name} {formatSize(att.size)}
+          </a>
         ) : (
           <span
             key={att.id}
