@@ -638,11 +638,14 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         },
       };
     case 'subagent_started':
+    case 'subagent_running':
     case 'subagent_waiting_approval':
     case 'subagent_finished':
-      // 子代理状态卡增量刷新（协议 v4 三变体统一全快照字段——按 id upsert，
-      // 零消息流侵入；终态徽标由快照 status 承载，前端无推断）。同款裁决：
-      // launches+adk_runs 事实源，重进经 GET 回读（subagents_loaded）
+      // 子代理状态卡增量刷新（协议 v4 三变体 + v6 running 转换——按 id upsert，
+      // 零消息流侵入；终态徽标由快照 status 承载，前端无推断）。running 转换
+      // （后端 worker claim 时点）补齐排队卡跳"运行中"的链路：started(queued)
+      // 与 finished 之间不再空窗——快照 status 幂等 upsert，无单调依赖。同款
+      // 裁决：launches+adk_runs 事实源，重进经 GET 回读（subagents_loaded）
       return {
         ...state,
         subagents: { ...state.subagents, [event.subagent.id]: event.subagent },

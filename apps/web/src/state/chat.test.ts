@@ -1888,6 +1888,38 @@ describe('applySseEvent 子代理三变体（协议 v4，subagent P3 Task 6）',
     expect(Object.keys(s.subagents).length).toBe(1);
   });
 
+  // running 转换（协议 v6 状态链）：排队卡跳"运行中"的转换事件——started(queued)
+  // 后 run 开跑（后端 worker claim 时点）推 running，徽标不再空窗到 finished。
+  // 快照整条替换 upsert 同款（无单调依赖——恢复轮 waiting→running 同通道合法）
+  it('subagent_running_transitions_entry：running 转换把 queued 条目拉成运行中', () => {
+    let s = applySseEvent(empty, {
+      type: 'subagent_started',
+      subagent: snapSubagent({ id: 'sa-2', status: 'queued', runs: 0 }),
+    });
+    expect(s.subagents['sa-2']?.status).toBe('queued');
+    s = applySseEvent(s, {
+      type: 'subagent_running',
+      subagent: snapSubagent({ id: 'sa-2', status: 'running', runs: 1, toolCount: 0n }),
+    });
+    const entry = s.subagents['sa-2'];
+    if (!entry) throw new Error('running 后 map 应仍有 sa-2 条目');
+    expect(entry.status).toBe('running');
+    expect(entry.runs).toBe(1);
+    // 同 id 单条目：转换 upsert 不追加
+    expect(Object.keys(s.subagents).length).toBe(1);
+    // waiting→running 恢复轮同通道（审批 decide 后重跑——状态被拉回运行中）
+    s = applySseEvent(s, {
+      type: 'subagent_waiting_approval',
+      subagent: snapSubagent({ id: 'sa-2', status: 'waitingForHuman' }),
+    });
+    expect(s.subagents['sa-2']?.status).toBe('waitingForHuman');
+    s = applySseEvent(s, {
+      type: 'subagent_running',
+      subagent: snapSubagent({ id: 'sa-2', status: 'running' }),
+    });
+    expect(s.subagents['sa-2']?.status).toBe('running');
+  });
+
   it('subagents_loaded_hydrates：GET 回读列表整体 hydrate map（goal_loaded 先例同款）', () => {
     const s = chatReducer(empty, {
       type: 'subagents_loaded',
