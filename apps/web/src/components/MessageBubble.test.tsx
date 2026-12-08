@@ -166,3 +166,34 @@ describe('MessageBubble 子代理通知卡（不冒充用户气泡）', () => {
     expect(screen.getByText(/sub-agent agent-market/)).toBeInTheDocument();
   });
 });
+
+// ---- 留言板摘要信封剥离（终验 D-2：digest 以用户口吻气泡展示的修正） ----
+
+describe('MessageBubble 留言板摘要信封（不冒充用户气泡）', () => {
+  it('纯摘要行：中性系统旁注行（board-digest-note），无右侧用户气泡', () => {
+    render(
+      <MessageBubble
+        item={msg({
+          role: 'user',
+          text: 'Message board: 1 channels, 0 unread notices. Use get_channels/list_threads to browse.',
+        })}
+      />,
+    );
+    expect(screen.getByTestId('board-digest-note')).toBeInTheDocument();
+    expect(document.querySelector('.md-user')).not.toBeInTheDocument();
+  });
+
+  it('尾部拼接形态：摘要剥离为旁注行，用户原文照常渲染右侧气泡', () => {
+    render(
+      <MessageBubble
+        item={msg({
+          role: 'user',
+          text: '帮我写调研报告Message board: 2 channels, 1 unread notices. Use get_channels/list_threads to browse.',
+        })}
+      />,
+    );
+    expect(screen.getByTestId('board-digest-note')).toBeInTheDocument();
+    expect(document.querySelector('.md-user')?.textContent).toContain('帮我写调研报告');
+    expect(document.querySelector('.md-user')?.textContent).not.toContain('Message board:');
+  });
+});

@@ -5,6 +5,7 @@ import type { MessageAttachment, MessageItem } from '@/state/chat';
 import { ThinkingNote } from '@/components/ThinkingNote';
 import { SubagentNoticeCard } from '@/components/SubagentNoticeCard';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
+import { splitBoardDigest } from '@/utils/boardDigest';
 import { formatSize, isImageAttachment } from '@/utils/attachments';
 
 /**
@@ -131,6 +132,31 @@ export function MessageBubble(props: { item: MessageItem }) {
   if (item.role === 'user') {
     const notice = parseSubagentNotice(item.text);
     if (notice) return <SubagentNoticeCard notice={notice} />;
+    // 留言板摘要信封剥离（终验 D-2）：digest 是系统给模型的引导信息（resume 轮
+    // board 消费端注入，落库与用户文本无分隔拼接）——照常渲染会以用户口吻气泡
+    // 展示且与用户真实消息混排。摘要段渲染为中性系统旁注行，用户原文（剥离后
+    // 非空时）照常走右侧气泡
+    const { userText, digest } = splitBoardDigest(item.text);
+    if (digest) {
+      return (
+        <div className="flex flex-col items-start gap-1 py-1.5" data-testid="board-digest-note">
+          <div className="flex max-w-[88%] items-start gap-1.5 text-xs leading-relaxed text-[var(--muted)]">
+            <span aria-hidden="true">📋</span>
+            <span className="break-words">{digest}</span>
+          </div>
+          {userText ? (
+            <div className="flex w-full justify-end">
+              <div className="group relative w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
+                <MessageCopyButton text={userText} />
+                <div className="md-content md-user whitespace-pre-wrap">
+                  <Streamdown>{userText}</Streamdown>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      );
+    }
     return (
       <div className="flex justify-end py-2">
         <div className="group relative w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
