@@ -297,6 +297,82 @@ describe('MessageList 滚动行为', () => {
   });
 });
 
+describe('MessageList 滚动到底钮（Z1 对齐参照实现）', () => {
+  /** jsdom 无布局：显式 mock 滚动几何 + 可写 scrollTop。 */
+  function mockScrollGeometry(el: HTMLElement, scrollHeight: number, clientHeight: number) {
+    let scrollTop = 0;
+    Object.defineProperty(el, 'scrollHeight', { get: () => scrollHeight, configurable: true });
+    Object.defineProperty(el, 'clientHeight', { get: () => clientHeight, configurable: true });
+    Object.defineProperty(el, 'scrollTop', {
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = v;
+      },
+      configurable: true,
+    });
+  }
+  function msgOf(id: string): UiItem {
+    return { kind: 'message', id, role: 'assistant', text: '内容' };
+  }
+  function baseItems(): UiItem[] {
+    return [msgOf('m1'), tool('t1', 'shell', 'ok', { command: 'ls' })];
+  }
+
+  it('贴底时不渲染滚动到底钮', () => {
+    const { container } = render(<MessageList items={baseItems()} />);
+    expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+    expect(container.querySelector('[data-testid="message-list"]')).toBeInTheDocument();
+  });
+
+  it('读历史（非贴底）滚动后渲染毛玻璃圆钮', () => {
+    const { container } = render(<MessageList items={baseItems()} />);
+    const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+    mockScrollGeometry(el, 1000, 500);
+    el.scrollTop = 100;
+    fireEvent.scroll(el);
+    const btn = screen.getByTestId('scroll-to-bottom');
+    expect(btn).toBeInTheDocument();
+    // 毛玻璃形态锚：圆角 + 模糊
+    expect(btn.className).toContain('rounded-full');
+    expect(btn.className).toContain('backdrop-blur');
+  });
+
+  it('点击回底钮：scrollTop 到流末、贴底粘滞恢复、钮隐没', () => {
+    const { container } = render(<MessageList items={baseItems()} />);
+    const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+    mockScrollGeometry(el, 1000, 500);
+    el.scrollTop = 100;
+    fireEvent.scroll(el);
+    fireEvent.click(screen.getByTestId('scroll-to-bottom'));
+    expect(el.scrollTop).toBe(1000);
+    expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument();
+    // 回底后新内容自动贴底（stickRef 恢复）：追加项不劫持
+    el.scrollTop = 1000;
+    fireEvent.scroll(el);
+    expect(el.scrollTop).toBe(1000);
+  });
+
+  it('run 在途时圆钮挂 conic 旋转描边类（motion-safe 降级内联）', () => {
+    const { container } = render(<MessageList items={baseItems()} running />);
+    const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+    mockScrollGeometry(el, 1000, 500);
+    el.scrollTop = 100;
+    fireEvent.scroll(el);
+    const btn = screen.getByTestId('scroll-to-bottom');
+    expect(btn).toHaveAttribute('data-running', 'true');
+    expect(btn.className).toContain('conic-gradient');
+  });
+
+  it('空闲 run 无 conic 描边类', () => {
+    const { container } = render(<MessageList items={baseItems()} />);
+    const el = container.querySelector('[data-testid="message-list"]') as HTMLElement;
+    mockScrollGeometry(el, 1000, 500);
+    el.scrollTop = 100;
+    fireEvent.scroll(el);
+    expect(screen.getByTestId('scroll-to-bottom').className).not.toContain('conic-gradient');
+  });
+});
+
 describe('MessageList 回放孤儿与空气泡', () => {
   it('unknown 孤儿工具卡渲染中性终态（不出现 running spinner 文案）', () => {
     // 回放孤儿（无配对 result）→ replayToItems 落定 unknown；派生标签同回放产物

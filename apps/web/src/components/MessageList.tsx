@@ -143,6 +143,9 @@ export function MessageList(props: {
   // 贴底粘滞（升级清单 8）：仅当用户处于底部附近时新内容才自动滚到底——
   // 读历史时不劫持滚动条。jsdom 无布局（scrollHeight 恒 0）→ 距离恒 0 → 默认贴底
   const stickRef = useRef(true);
+  // 贴底状态镜像（state）：滚动到底钮的显示依据（ref 变更不触发重渲染——按钮
+  // 显隐必须走 state；同值 setAtBottom 被 React 收敛，滚动高频触发零额外渲染）
+  const [atBottom, setAtBottom] = useState(true);
   // 进场动画基线（state 而非 ref：render 期读 ref.current 违反 react-hooks v7 规则）——
   // 初始装载全部行错峰淡入；此后仅追加行（index >= 基线）播动画
   //（虚拟化滚动回看旧行不重播——防反复挂载的动画噪音）
@@ -257,13 +260,24 @@ export function MessageList(props: {
   const onScroll = () => {
     const el = parentRef.current;
     if (!el) return;
-    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    stickRef.current = near;
+    setAtBottom(near);
     if (!activeRafRef.current) {
       activeRafRef.current = requestAnimationFrame(() => {
         activeRafRef.current = 0;
         updateActiveTurn();
       });
     }
+  };
+
+  // 回底（滚动到底钮点击）：滚到流末 + 恢复贴底粘滞 + 钮随 atBottom 收敛隐没
+  const scrollToBottom = () => {
+    const el = parentRef.current;
+    if (!el) return;
+    stickRef.current = true;
+    setAtBottom(true);
+    el.scrollTop = el.scrollHeight;
   };
 
   // 卸载清理：rAF 合帧句柄 + flash 计时器
@@ -318,12 +332,13 @@ export function MessageList(props: {
   }
 
   return (
-    <div
-      ref={parentRef}
-      className="flex-1 overflow-y-auto bg-[var(--bg)] p-5"
-      data-testid="message-list"
-      onScroll={onScroll}
-    >
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={parentRef}
+        className="flex-1 overflow-y-auto bg-[var(--bg)] p-5"
+        data-testid="message-list"
+        onScroll={onScroll}
+      >
       {/* 全宽消息区（无居中列，padding 20px 缩进 + 各卡片自身
           max-width 约束——交互卡/工具卡/助手气泡 88%、用户气泡 75%）；虚拟化行
           width:100% 跟随容器内容区宽，measureElement 尺寸变化自动重测 */}
@@ -392,6 +407,32 @@ export function MessageList(props: {
             <span className="typing" />
           </div>
         </div>
+      ) : null}
+      </div>
+      {/* 滚动到底钮（读历史时快速回底）：毛玻璃圆钮悬浮消息区底部中央（滚动容器外
+          ——absolute 相对 wrapper 定位，不随内容滚动）；run 在途挂 conic 旋转描边
+          （motion-safe 动画 / motion-reduce 静态描边）。形态对齐参照实现 composer
+          dock 上方圆钮（rounded-full + border 0.5px + backdrop-blur + soft shadow +
+          下箭头 size-4） */}
+      {!atBottom ? (
+        <button
+          type="button"
+          aria-label="滚动到底部"
+          title="滚动到底部"
+          data-testid="scroll-to-bottom"
+          data-running={props.running ? 'true' : undefined}
+          onClick={scrollToBottom}
+          className={`absolute bottom-3 left-1/2 z-10 flex size-9 -translate-x-1/2 cursor-pointer items-center justify-center rounded-full border-[0.5px] border-[var(--border)] bg-[var(--tool-inset-bg)]/85 text-[var(--muted)] shadow-[var(--shadow-sm)] backdrop-blur-md transition-colors hover:text-[var(--text-h)] ${
+            props.running
+              ? "after:pointer-events-none after:absolute after:-inset-[0.75px] after:rounded-full after:p-px after:content-[''] after:bg-[conic-gradient(transparent_0deg,transparent_90deg,var(--accent)_360deg)] after:[mask-image:linear-gradient(#fff_0_0),linear-gradient(#fff_0_0)] after:[mask-clip:content-box,border-box] after:[mask-composite:exclude] motion-safe:after:animate-[spin_1s_linear_infinite] motion-reduce:after:bg-[var(--accent)]"
+              : ''
+          }`}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 5v14" />
+            <path d="m19 12-7 7-7-7" />
+          </svg>
+        </button>
       ) : null}
     </div>
   );
