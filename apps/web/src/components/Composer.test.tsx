@@ -446,3 +446,70 @@ describe('Composer 拖拽文件注入（Z2 对齐参照实现）', () => {
     expect(upload.mock.calls[1]?.[0]?.name).toBe('批2.txt');
   });
 });
+
+describe('Composer 附件失败重试与数量上限（Z9 对齐参照实现）', () => {
+  it('失败 chip 带「重试」钮：点击重跑 upload 通道并回 uploading 态 → 落定 ✓', async () => {
+    let call = 0;
+    let failNow!: () => void;
+    let okNow!: () => void;
+    const upload = vi.fn(
+      (file: File) =>
+        new Promise<UploadAck>((res, rej) => {
+          call += 1;
+          if (call === 1) {
+            failNow = () => rej(new Error('网络断'));
+          } else {
+            okNow = () => res({ ...ACK, id: `u-${file.name}` });
+          }
+        }),
+    );
+    renderWithUpload(upload);
+    pickFile('报告.pdf', 'application/pdf');
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    failNow();
+    await waitFor(() => expect(screen.getByText('上传失败')).toBeInTheDocument());
+    // 重试：回到上传中，第二次落定 ✓
+    fireEvent.click(screen.getByTestId('attachment-retry'));
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId('attachment-chips').textContent).toContain('上传中');
+    okNow();
+    await waitFor(() => {
+      expect(screen.getByTestId('attachment-chips').textContent).toContain('✓');
+    });
+    expect(screen.queryByTestId('attachment-retry')).not.toBeInTheDocument();
+  });
+
+  it('上限 8：已满 8 个再选即拦截（不新增上传）+ 提示行', async () => {
+    const upload = vi.fn((file: File) =>
+      Promise.resolve({ ...ACK, id: `u-${file.name}`, size: BigInt(file.size) }),
+    );
+    renderWithUpload(upload);
+    const input = screen.getByTestId('attachment-input') as HTMLInputElement;
+    const batch = Array.from({ length: 8 }, (_, i) => new File(['x'], `f${i}.txt`, { type: 'text/plain' }));
+    fireEvent.change(input, { target: { files: batch } });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(8));
+    // 第 9 个：全量拦截
+    fireEvent.change(input, { target: { files: [new File(['y'], 'f9.txt', { type: 'text/plain' })] } });
+    expect(upload).toHaveBeenCalledTimes(8);
+    expect(screen.getByTestId('attachment-limit-notice')).toBeInTheDocument();
+    expect(screen.getByText('最多只能添加 8 个附件')).toBeInTheDocument();
+  });
+
+  it('上限 8：未满时超量截断（能放几个放几个）+ 提示行', async () => {
+    const upload = vi.fn((file: File) =>
+      Promise.resolve({ ...ACK, id: `u-${file.name}`, size: BigInt(file.size) }),
+    );
+    renderWithUpload(upload);
+    const input = screen.getByTestId('attachment-input') as HTMLInputElement;
+    const batch = Array.from({ length: 10 }, (_, i) => new File(['x'], `g${i}.txt`, { type: 'text/plain' }));
+    fireEvent.change(input, { target: { files: batch } });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(8));
+    // 前 8 个收（文档胶囊文件名承载），后 2 个截断
+    expect(screen.getByTestId('attachment-limit-notice')).toBeInTheDocument();
+    const chips = screen.getByTestId('attachment-chips').textContent ?? '';
+    expect(chips).toContain('g0.txt');
+    expect(chips).toContain('g7.txt');
+    expect(chips).not.toContain('g8.txt');
+    expect(chips).not.toContain('g9.txt');
+  });
+});

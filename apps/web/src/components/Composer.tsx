@@ -49,13 +49,26 @@ interface DraftAttachment {
 const TA_MIN_HEIGHT = 40;
 const TA_MAX_HEIGHT = 8 * 22 + 18; // 8 行 × 行高 22 + 18 padding ≈ 194px
 
+/** 附件数量上限（对齐参照实现 Z9 maxFiles 8）：超限截断 + 提示行。 */
+const MAX_ATTACHMENTS = 8;
+
 export function Composer(props: ComposerProps) {
   const [text, setText] = useState('');
   const [drafts, setDrafts] = useState<DraftAttachment[]>([]);
+  // 附件上限提示（对齐参照实现 Z9 toast 语义——无 toast 体系，chips 区内联提示行
+  // 3 秒自动消退；同批连续触发重置计时）
+  const [limitNotice, setLimitNotice] = useState(false);
+  const limitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // 草稿键序列（ref 持有——组件重渲染不得重置，防多次选文件的 key 冲突）
   const draftSeqRef = useRef(0);
+  // 草稿数量镜像（上限计算读数——state 闭包值在同类回调里恒为当批快照，ref 同步
+  // 后跨批准确；effect 时点同步，同一事件批次内的连批 pick 极罕见不追）
+  const draftCountRef = useRef(0);
+  useEffect(() => {
+    draftCountRef.current = drafts.length;
+  }, [drafts]);
 
   const uploading = drafts.some((d) => !d.ack && !d.failed);
 
@@ -81,7 +94,15 @@ export function Composer(props: ComposerProps) {
 
   const pickFiles = (files: FileList | File[] | null) => {
     if (!files || !props.upload) return;
-    for (const file of Array.from(files)) {
+    // 数量上限（对齐参照实现 Z9 maxFiles 8）：能放几个放几个，超出截断 + 提示行
+    const room = Math.max(0, MAX_ATTACHMENTS - draftCountRef.current);
+    const incoming = Array.from(files).slice(0, room);
+    if (incoming.length < Array.from(files).length) {
+      setLimitNotice(true);
+      if (limitTimerRef.current) clearTimeout(limitTimerRef.current);
+      limitTimerRef.current = setTimeout(() => setLimitNotice(false), 3000);
+    }
+    for (const file of incoming) {
       const key = ++draftSeqRef.current;
       const isImage = file.type.toLowerCase().startsWith('image/');
       // vision 门控（审计 P3 #24）：无 VL 模型拒收图片（文档照常上传）；提示行
@@ -99,6 +120,20 @@ export function Composer(props: ComposerProps) {
     }
     // 复位 input 允许重复选择同一文件
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  // 失败重试（对齐参照实现 Z9 retryUpload）：failed chip 重跑 upload 通道（file
+  // 引用在草稿上——原字节仍在）；重试期回 uploading 态，回执/失败按原 key 回填
+  const retryDraft = (key: number) => {
+    const target = drafts.find((d) => d.key === key);
+    if (!target || !props.upload || uploading) return;
+    setDrafts((prev) =>
+      prev.map((d) => (d.key === key ? { ...d, failed: false, ack: null } : d)),
+    );
+    props.upload(target.file).then(
+      (ack) => setDrafts((prev) => prev.map((d) => (d.key === key ? { ...d, ack } : d))),
+      () => setDrafts((prev) => prev.map((d) => (d.key === key ? { ...d, failed: true } : d))),
+    );
   };
 
   // 拖拽文件注入（对齐参照实现 Z2）：宿主页全窗 drop → seq 递增触发——
@@ -211,6 +246,12 @@ export function Composer(props: ComposerProps) {
           ))}
         </div>
       ) : null}
+      {/* 附件上限提示（Z9）：超限截断时 3 秒内联提示（无 toast 体系的等价形态） */}
+      {limitNotice ? (
+        <div className="text-xs text-[var(--error)]" data-testid="attachment-limit-notice">
+          最多只能添加 8 个附件
+        </div>
+      ) : null}
       {/* 待发送图片预览条（64px 方块 + 右上圆形删除钮）——isImage 承载分流 */}
       {drafts.some((d) => d.isImage) ? (
         <div className="flex flex-wrap gap-2" data-testid="attachment-chips">
@@ -233,7 +274,18 @@ export function Composer(props: ComposerProps) {
                 {d.ack !== null ? (
                   <span className="pending-chip-note text-[var(--done)]">✓</span>
                 ) : d.failed ? (
-                  <span className="pending-chip-note text-[var(--error)]">上传失败</span>
+                  <span className="pending-chip-note flex items-center justify-center gap-1 text-[var(--error)]">
+                    上传失败
+                    <button
+                      type="button"
+                      aria-label={`重试上传 ${d.file.name}`}
+                      data-testid="attachment-retry"
+                      className="cursor-pointer underline underline-offset-2"
+                      onClick={() => retryDraft(d.key)}
+                    >
+                      重试
+                    </button>
+                  </span>
                 ) : (
                   <span className="pending-chip-note text-white/85">上传中…</span>
                 )}
@@ -261,7 +313,18 @@ export function Composer(props: ComposerProps) {
                 {d.ack !== null ? (
                   <span className="text-[var(--done)]">✓</span>
                 ) : d.failed ? (
-                  <span className="text-[var(--error)]">上传失败</span>
+                  <span className="flex items-center gap-1 whitespace-nowrap text-[var(--error)]">
+                    上传失败
+                    <button
+                      type="button"
+                      aria-label={`重试上传 ${d.file.name}`}
+                      data-testid="attachment-retry"
+                      className="cursor-pointer underline underline-offset-2"
+                      onClick={() => retryDraft(d.key)}
+                    >
+                      重试
+                    </button>
+                  </span>
                 ) : (
                   <span className="text-[var(--muted)]">上传中…</span>
                 )}
