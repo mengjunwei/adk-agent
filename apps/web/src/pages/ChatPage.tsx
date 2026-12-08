@@ -78,6 +78,44 @@ function ChatInner(props: { sessionId: string }) {
   const [resumeBusy, setResumeBusy] = useState(false);
   // steer 提示消账稳定引用（SteerNotice 计时器依赖）
   const dismissSteerNote = useCallback(() => dispatch({ type: 'steer_note_dismiss' }), [dispatch]);
+  // ── 拖拽文件入会话（对齐参照实现 Z2）──
+  // dragover 持续刷新 300ms 兜底定时（拖拽停顿/离开窗口即自动收遮罩，子元素间
+  // 穿越 dragleave 抖动免疫）；drop/dragend 立即落文件入 composer 草稿链路。
+  const [dragActive, setDragActive] = useState(false);
+  const [dropPayload, setDropPayload] = useState<{ files: File[]; seq: number } | null>(null);
+  const dragTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dropSeqRef = useRef(0);
+  const clearDragTimer = useCallback(() => {
+    if (dragTimerRef.current) {
+      clearTimeout(dragTimerRef.current);
+      dragTimerRef.current = null;
+    }
+  }, []);
+  const armDragFallback = useCallback(() => {
+    clearDragTimer();
+    dragTimerRef.current = setTimeout(() => setDragActive(false), 300);
+  }, [clearDragTimer]);
+  useEffect(
+    () => () => {
+      if (dragTimerRef.current) clearTimeout(dragTimerRef.current);
+    },
+    [],
+  );
+  const onDragOver = (e: React.DragEvent) => {
+    if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+    e.preventDefault();
+    setDragActive(true);
+    armDragFallback();
+  };
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    clearDragTimer();
+    setDragActive(false);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length === 0) return;
+    dropSeqRef.current += 1;
+    setDropPayload({ files, seq: dropSeqRef.current });
+  };
   const run = useRunStream(client, props.sessionId);
   // ask 草稿记忆生产清空入口（评审 M-2：模块级 Map 增长收口）——cleanup 承载
   // 会话切换（sessionId 变更先卸后挂）与页面卸载两时机；pending 期卸载且永不
@@ -322,7 +360,33 @@ function ChatInner(props: { sessionId: string }) {
   };
 
   return (
-    <div className="chat-page-root flex h-full flex-col bg-[var(--bg)] text-[var(--text)]">
+    <div
+      className="chat-page-root relative flex h-full flex-col bg-[var(--bg)] text-[var(--text)]"
+      onDragOver={onDragOver}
+      onDrop={onDrop}
+      onDragEnd={() => {
+        clearDragTimer();
+        setDragActive(false);
+      }}
+    >
+      {/* 拖拽文件全窗遮罩（对齐参照实现 Z2）：Files 拖拽悬停即覆盖（accent 半透明
+          + 模糊），药丸提示「松开以添加附件」；pointer-events-none 让 drop 落到
+          根容器自身——遮罩不截断投放事件 */}
+      {dragActive ? (
+        <div
+          className="pointer-events-none absolute inset-0 z-50 flex items-center justify-center bg-[color-mix(in_srgb,var(--accent)_55%,transparent)] backdrop-blur-sm"
+          data-testid="drag-overlay"
+        >
+          <div className="flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--accent)] px-4 py-2 text-sm text-[var(--text)] shadow-sm">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <path d="m7 10 5 5 5-5" />
+              <path d="M12 15V3" />
+            </svg>
+            <span>松开以添加附件</span>
+          </div>
+        </div>
+      ) : null}
       {/* 顶部栏（chat-header 语言：fade-top 渐变底 + 发丝底边，左返回/中标题/右操作；
           窄视口为浮动汉堡钮让位——chat-header-top 由断点 CSS 补 padding） */}
       <header className="chat-header-top flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[linear-gradient(180deg,var(--fade-top-color)_0%,transparent_100%)] px-5 py-2.5">
@@ -400,6 +464,10 @@ function ChatInner(props: { sessionId: string }) {
         // attachments 元数据经 run.start 透传：id 随 run 请求携带（模型可读），
         // 元数据随 optimistic 气泡落位（当轮附件区渲染）
         onSend={(text, attachments) => void run.start(text, attachments)}
+        // 拖拽文件入会话（对齐参照实现 Z2）：全窗 drop 的文件经 seq 触发注入
+        // composer 附件草稿（pickFiles 同链路——上传/预览/chips 与「+」共用），
+        // 运行中拖入也收（草稿保留待下轮发送语义）
+        dropFiles={dropPayload}
         // steer 乐观入队（P1 审计 #1）：发送即入可见队列（Composer 上方条目承载，
         // 不等 SSE 回执——steer_accepted 的 note 是固定文案不含用户文本，无法还原
         // 条目内容）；POST /steer 失败出队回滚；成功后条目保留到 run 终态（服务端

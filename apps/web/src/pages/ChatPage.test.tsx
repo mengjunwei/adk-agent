@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
@@ -49,6 +49,14 @@ function makeClient(
       sseHandlers.push(opts.onEvent);
       return Promise.resolve();
     }),
+    // 附件上传通道（拖拽文件入会话 Z2 / 「+」链路共用）：固定回执
+    upload: vi.fn(async (file: File) => ({
+      id: `u-${file.name}`,
+      kind: 1,
+      mime: file.type,
+      size: BigInt(file.size),
+      digest: 'd',
+    })),
   } as unknown as ApiClient;
   return { client, calls, emit: (e: SseEvent) => sseHandlers.forEach((h) => h(e)) };
 }
@@ -291,5 +299,68 @@ describe('ChatPage', () => {
     await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
     // httpFetch reject → catch 静默 → visionEnabled 缺省 true，无提示行
     expect(screen.queryByTestId('vision-hint')).not.toBeInTheDocument();
+  });
+});
+
+describe('ChatPage 拖拽文件入会话（Z2 对齐参照实现）', () => {
+  /** jsdom DragEvent 无构造器：fireEvent 以普通事件派发并挂 dataTransfer。 */
+  function dragPayload(types: string[], files: File[] = []) {
+    return {
+      dataTransfer: {
+        types,
+        files: {
+          length: files.length,
+          [Symbol.iterator]: Array.prototype[Symbol.iterator],
+          ...Object.fromEntries(files.map((f, i) => [i, f])),
+        },
+      },
+    };
+  }
+
+  it('Files 拖拽悬停渲染全窗遮罩药丸（松开以添加附件）', async () => {
+    const { client } = makeClient(EMPTY_EVENTS);
+    const { container } = renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    const root = container.querySelector('.chat-page-root') as HTMLElement;
+    fireEvent.dragOver(root, dragPayload(['Files']));
+    expect(screen.getByTestId('drag-overlay')).toBeInTheDocument();
+    expect(screen.getByText('松开以添加附件')).toBeInTheDocument();
+  });
+
+  it('非 Files 拖拽（纯文本）不显遮罩', async () => {
+    const { client } = makeClient(EMPTY_EVENTS);
+    const { container } = renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    const root = container.querySelector('.chat-page-root') as HTMLElement;
+    fireEvent.dragOver(root, dragPayload(['text/plain']));
+    expect(screen.queryByTestId('drag-overlay')).not.toBeInTheDocument();
+  });
+
+  it('drop 落文件走 upload 链路 + 遮罩收场 + chip 呈现', async () => {
+    const { client } = makeClient(EMPTY_EVENTS);
+    const { container } = renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    const root = container.querySelector('.chat-page-root') as HTMLElement;
+    const file = new File(['x'], '拖拽.png', { type: 'image/png' });
+    fireEvent.dragOver(root, dragPayload(['Files']));
+    expect(screen.getByTestId('drag-overlay')).toBeInTheDocument();
+    fireEvent.drop(root, dragPayload(['Files'], [file]));
+    // 遮罩收场
+    expect(screen.queryByTestId('drag-overlay')).not.toBeInTheDocument();
+    // upload 通道被调用（client.upload——Composer pickFiles 同链路）
+    await waitFor(() => expect(client.upload).toHaveBeenCalledWith(file));
+    // chip 呈现（图片 chip alt=文件名）
+    expect(screen.getByAltText('拖拽.png')).toBeInTheDocument();
+  });
+
+  it('drop 无文件（悬停后被清除）不注入、遮罩收场', async () => {
+    const { client } = makeClient(EMPTY_EVENTS);
+    const { container } = renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    const root = container.querySelector('.chat-page-root') as HTMLElement;
+    fireEvent.dragOver(root, dragPayload(['Files']));
+    fireEvent.drop(root, dragPayload(['Files'], []));
+    expect(screen.queryByTestId('drag-overlay')).not.toBeInTheDocument();
+    expect(client.upload).not.toHaveBeenCalled();
   });
 });

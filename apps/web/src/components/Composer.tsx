@@ -24,6 +24,10 @@ export interface ComposerProps {
    * 拒收（文档照常）+ 提示行；粘贴图片拦截（文件字节不走文本通道防乱码）。
    * 缺省 true 不门控（能力未知收走功能是误伤） */
   visionEnabled?: boolean;
+  /** 拖拽文件入会话（对齐参照实现 Z2）：宿主页全窗 drop 的文件载荷（seq 递增
+   * 触发）——effect 消费后走 pickFiles 既有链路（上传/预览/chips 与「+」同源）；
+   * null/缺席 = 无拖入 */
+  dropFiles?: { files: File[]; seq: number } | null;
 }
 
 /** 附件草稿（chips 数据源）：ack=null 为上传在途，failed=true 为上传失败
@@ -96,6 +100,18 @@ export function Composer(props: ComposerProps) {
     // 复位 input 允许重复选择同一文件
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
+
+  // 拖拽文件注入（对齐参照实现 Z2）：宿主页全窗 drop → seq 递增触发——
+  // pickFiles 与「+」/粘贴同链路（vision 门控/上限拦截/chips 全部同一套）
+  const dropSeqRef = useRef(0);
+  useEffect(() => {
+    const payload = props.dropFiles;
+    if (!payload || payload.seq === dropSeqRef.current) return;
+    dropSeqRef.current = payload.seq;
+    pickFiles(payload.files);
+    // 仅按 seq 触发：pickFiles 引用不稳定（每次渲染重建）不入依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.dropFiles?.seq]);
 
   // 粘贴附件（P1 审计 #2）：剪贴板含文件（截图 Ctrl+V / 复制的图片或文件）时
   // 拦截为附件上传，复用「+」按钮同链路（预览/上传/chips 同一套）；纯文本粘贴

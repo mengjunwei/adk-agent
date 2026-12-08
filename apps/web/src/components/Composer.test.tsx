@@ -375,3 +375,74 @@ describe('Composer vision 门控', () => {
     expect(screen.getByAltText('剪贴板.png')).toBeInTheDocument();
   });
 });
+
+describe('Composer 拖拽文件注入（Z2 对齐参照实现）', () => {
+  it('dropFiles 载荷（seq 触发）走 pickFiles 同链路：upload + chip', async () => {
+    const upload = vi.fn((file: File) => Promise.resolve({ ...ACK, id: `u-${file.name}` }));
+    const onSend = vi.fn();
+    const { rerender } = render(
+      <Composer
+        running={false}
+        onSend={onSend}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        upload={upload}
+        dropFiles={{ files: [new File(['x'], '拖入.txt', { type: 'text/plain' })], seq: 1 }}
+      />,
+    );
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(upload.mock.calls[0]?.[0]?.name).toBe('拖入.txt');
+    expect(screen.getByTestId('attachment-chips')).toBeInTheDocument();
+    // 同 seq 不重放（重渲染幂等）
+    rerender(
+      <Composer
+        running={false}
+        onSend={onSend}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        upload={upload}
+        dropFiles={{ files: [new File(['x'], '拖入.txt', { type: 'text/plain' })], seq: 1 }}
+      />,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
+  it('seq 递增的后续拖入继续注入（多次拖拽逐批上传）', async () => {
+    const upload = vi.fn((file: File) => Promise.resolve({ ...ACK, id: `u-${file.name}` }));
+    const onSend = vi.fn();
+    const { rerender } = render(
+      <Composer
+        running={false}
+        onSend={onSend}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        upload={upload}
+        dropFiles={null}
+      />,
+    );
+    rerender(
+      <Composer
+        running={false}
+        onSend={onSend}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        upload={upload}
+        dropFiles={{ files: [new File(['x'], '批1.txt', { type: 'text/plain' })], seq: 1 }}
+      />,
+    );
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    rerender(
+      <Composer
+        running={false}
+        onSend={onSend}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        upload={upload}
+        dropFiles={{ files: [new File(['x'], '批2.txt', { type: 'text/plain' })], seq: 2 }}
+      />,
+    );
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+    expect(upload.mock.calls[1]?.[0]?.name).toBe('批2.txt');
+  });
+});
