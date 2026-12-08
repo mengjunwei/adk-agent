@@ -75,6 +75,66 @@ describe('applySseEvent', () => {
     if (first?.kind === 'message') expect(first.thinking).toBe('思考中');
   });
 
+  it('字段对称隔离：thinking 只写无正文项、text 只写有正文项——流式期思考与正文恒为相邻独立项（真机 01a2535a 双卡走秒根修）', () => {
+    let s = applySseEvent(empty, { type: 'thinking_delta', delta: '一轮思考' } as SseEvent);
+    s = applySseEvent(s, { type: 'text_delta', delta: '正文' } as SseEvent);
+    // 正文不再合并进纯思考 item（字段对称隔离）——思考 A / 正文 B 为相邻独立项
+    s = applySseEvent(s, { type: 'text_delta', delta: '续写' } as SseEvent);
+    // 后续 text 合并进已带正文的 B（打字机）
+    s = applySseEvent(s, { type: 'thinking_delta', delta: '新一轮思考' } as SseEvent);
+    // 带正文的 B 上再来的 thinking 属新一轮——新建独立旁注 C，绝不侵入 B
+    expect(s.items.length).toBe(3);
+    const a = s.items[0];
+    const b = s.items[1];
+    const c = s.items[2];
+    if (a?.kind === 'message') {
+      expect(a.thinking).toBe('一轮思考');
+      expect(a.text).toBe('');
+    }
+    if (b?.kind === 'message') {
+      expect(b.text).toBe('正文续写');
+      expect(b.thinking).toBeUndefined();
+    }
+    if (c?.kind === 'message') {
+      expect(c.thinking).toBe('新一轮思考');
+      expect(c.text).toBe('');
+    }
+  });
+
+  it('run_finished 落定收口：纯思考项并入其后正文项（多段拼接），无后继独立保留', () => {
+    let s = applySseEvent(empty, { type: 'thinking_delta', delta: '首轮思考' } as SseEvent);
+    s = applySseEvent(s, { type: 'text_delta', delta: '正文' } as SseEvent);
+    s = applySseEvent(s, { type: 'thinking_delta', delta: '末轮思考' } as SseEvent);
+    s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' } as SseEvent);
+    // 首轮思考并入正文项；末轮思考无后继正文，独立保留（思考卡）
+    expect(s.items.length).toBe(2);
+    const merged = s.items[0];
+    const orphan = s.items[1];
+    if (merged?.kind === 'message') {
+      expect(merged.text).toBe('正文');
+      expect(merged.thinking).toBe('首轮思考');
+      expect(merged.streaming).toBe(false);
+    }
+    if (orphan?.kind === 'message') {
+      expect(orphan.text).toBe('');
+      expect(orphan.thinking).toBe('末轮思考');
+      expect(orphan.streaming).toBe(false);
+    }
+  });
+
+  it('tool_call_started 落定已带正文的 streaming message（正文流结束工具接管——typing 假活动终结）', () => {
+    let s = applySseEvent(empty, { type: 'text_delta', delta: '方案正文' } as SseEvent);
+    s = applySseEvent(s, {
+      type: 'tool_call_started',
+      callId: 'c-1',
+      tool: 'read_thread',
+    } as SseEvent);
+    const msgItem = s.items[0];
+    if (msgItem?.kind === 'message') expect(msgItem.streaming).toBe(false);
+    const toolItem = s.items[1];
+    expect(toolItem?.kind).toBe('tool');
+  });
+
   // 现状对齐：wire 生成物 context_usage 的 used/window 为 bigint（非 brief 假定的 number）；
   // Task 8 起归一点在 reducer——Number() 转 number 后入 UI 状态，UsageBar 直接消费
   it('context_usage 记录 usage（bigint 归一 number），run_finished 收敛流式标记与 running', () => {

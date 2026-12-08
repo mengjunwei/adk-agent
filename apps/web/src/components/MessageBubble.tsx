@@ -157,11 +157,10 @@ export function MessageBubble(props: { item: MessageItem }) {
     <div className="flex justify-start py-2">
       <div className="group relative w-fit max-w-[88%] rounded-[var(--radius)] border border-[var(--assistant-border)] bg-[var(--assistant-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--text)] [border-bottom-left-radius:4px] [box-shadow:var(--shadow-sm),var(--edge-hi)] [word-break:break-word]">
         <MessageCopyButton text={item.text} />
-        {item.streaming && item.thinking ? (
-          <div className="mb-2">
-            <ThinkingNote text={item.thinking} />
-          </div>
-        ) : null}
+        {/* 正文已出不再挂「正在思考」标签（thinking_delta 已改为正文后思考新建
+            独立旁注——本态只剩 text_delta 追加进纯思考 item 的短暂窗口）：正文
+            在出即思考已结束，气泡挂走秒标签呈"正文已出还在思考"假活动（真机
+            01a2535a 用户实测差评）；思考内容非流式态由 ThinkingDetails 承载 */}
         {!item.streaming && item.thinking ? <ThinkingDetails text={item.thinking} /> : null}
         {item.text ? (
           <div className="md-content">

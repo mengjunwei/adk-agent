@@ -288,7 +288,38 @@ function settleInteractionFromSummary(
 }
 
 function endStreaming(items: UiItem[]): UiItem[] {
-  return items.map((it) => {
+  // 落定收口合并（对齐回放架构"思考并入其后 assistant 消息"规则，回放路径
+  // pendingThinking 同语义）：流式期思考与正文是相邻独立项（字段对称隔离），
+  // 收尾时纯思考项并入其后最近的正文项；被工具卡隔断或无后继则保留独立
+  //（信息不丢，渲染为独立思考卡）。合并在单点函数而非散落每个事件——刷新后
+  // 回放形态与流式终态一致。
+  const merged: UiItem[] = [];
+  let thinkPos = -1; // merged 中待合并纯思考项下标（-1 = 无）
+  for (const it of items) {
+    const pureThink = it.kind === 'message' && it.streaming && !it.text && !!it.thinking;
+    if (pureThink) {
+      // 纯思考流式项：登记待合并（前一个待合并项已在 merged 原位保留）
+      thinkPos = merged.length;
+      merged.push(it);
+      continue;
+    }
+    if (thinkPos !== -1 && it.kind === 'message' && it.role === 'assistant' && it.text) {
+      // 后继正文项：思考并入其 thinking 字段（多段拼接），纯思考项被替换
+      const th = merged[thinkPos];
+      const prev = th.kind === 'message' ? (th.thinking ?? '') : '';
+      const joined = [prev, it.thinking]
+        .map((s) => s?.trim())
+        .filter(Boolean)
+        .join('\n');
+      merged[thinkPos] = { ...it, thinking: joined || undefined };
+      thinkPos = -1;
+      continue;
+    }
+    // 非正文项（工具卡等）隔断：待合并思考项就地保留，不再等后继
+    thinkPos = -1;
+    merged.push(it);
+  }
+  return merged.map((it) => {
     if (it.kind === 'message' && it.streaming) {
       return { ...it, streaming: false };
     }
@@ -308,7 +339,17 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       return { ...state, running: true, activeRunId: event.runId };
     case 'text_delta': {
       const last = state.items[state.items.length - 1];
-      if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
+      // 字段对称隔离（与 thinking_delta 镜像）：text 只合并进**已有正文**的流式
+      // item（打字机效果）；last 是纯思考 item（思考先到的同轮流）时正文新建
+      // 独立项——思考与正文流式期恒为相邻两项，text/thinking 字段互不侵入
+      //（隔离靠数据形状而非调用方条件；真机 01a2535a 正文+思考标签同卡实证）
+      if (
+        last &&
+        last.kind === 'message' &&
+        last.role === 'assistant' &&
+        last.streaming &&
+        last.text
+      ) {
         const items = state.items.slice(0, -1).concat({ ...last, text: last.text + event.delta });
         return { ...state, items };
       }
@@ -323,7 +364,16 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
     }
     case 'thinking_delta': {
       const last = state.items[state.items.length - 1];
-      if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
+      // 仅纯思考流式期追加（item 无正文）：正文已出的 streaming message 上再来的
+      // thinking 属新一轮思考——新建独立旁注而非追加，否则正文气泡挂"正在思考"
+      // 长走秒（真机 01a2535a：正文已出 114s 后第二卡 109s 双卡并存同时计时）
+      if (
+        last &&
+        last.kind === 'message' &&
+        last.role === 'assistant' &&
+        last.streaming &&
+        !last.text
+      ) {
         const items = state.items
           .slice(0, -1)
           .concat({ ...last, thinking: (last.thinking ?? '') + event.delta });
@@ -340,35 +390,47 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       return { ...state, items };
     }
     case 'tool_call_started': {
+      // 已有正文的 streaming message 落定：正文流结束、工具接管——正文气泡的
+      // typing 光标与 streaming 态随正文终结（否则前轮正文穿过工具执行期与下一
+      // 轮思考期停留 streaming，呈"仍在打字"假活动；纯思考 item 不在此列——其
+      // 生命周期由 thinking 续接或 run 收尾 endStreaming 承载）
+      const baseItems = state.items.some(
+        (it) => it.kind === 'message' && it.streaming && it.text,
+      )
+        ? state.items.map((it) =>
+            it.kind === 'message' && it.streaming && it.text ? { ...it, streaming: false } : it,
+          )
+        : state.items;
+      const base = { ...state, items: baseItems };
       // 按 callId upsert：恢复轮 RESUME HELD CALLS 重派挂起调用时，先落定的
       // held/unknown 卡重激活回 running（否则重派产生重复卡/死卡）。
       // 交互生命周期卡（interaction）不回退 running 工具卡：重派是同一调用的
       // 消费轮——卡保持当前生命周期形态（pending 交互/held 等待/已乐观落定的
       // settled），终局由随后的 tool_call_finished 承载
-      const idx = state.items.findIndex(
+      const idx = baseItems.findIndex(
         (it): it is Extract<UiItem, { kind: 'tool' }> =>
           it.kind === 'tool' && it.callId === event.callId,
       );
-      const target = idx !== -1 ? state.items[idx] : undefined;
+      const target = idx !== -1 ? baseItems[idx] : undefined;
       if (target !== undefined && target.kind === 'tool') {
-        const items = state.items.slice();
+        const items = baseItems.slice();
         items[idx] = { ...target, status: 'running', summary: '' };
-        return { ...state, items };
+        return { ...base, items };
       }
-      if (
-        state.items.some((it) => it.kind === 'interaction' && it.callId === event.callId)
-      ) {
-        return state;
+      if (baseItems.some((it) => it.kind === 'interaction' && it.callId === event.callId)) {
+        return base;
       }
-      const items = state.items.concat({
-        kind: 'tool',
-        id: nextId('t'),
-        callId: event.callId,
-        tool: event.tool,
-        status: 'running',
-        summary: '',
-      });
-      return { ...state, items };
+      return {
+        ...base,
+        items: baseItems.concat({
+          kind: 'tool',
+          id: nextId('t'),
+          callId: event.callId,
+          tool: event.tool,
+          status: 'running',
+          summary: '',
+        }),
+      };
     }
     case 'tool_call_finished': {
       const items = state.items.map((it) => {

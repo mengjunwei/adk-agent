@@ -33,11 +33,12 @@ describe('MessageBubble 思考旁注双形态', () => {
     expect(container.querySelector('.rounded-2xl.border')).not.toBeInTheDocument();
   });
 
-  it('流式期有 thinking 有 text：旁注 + 正文同屏（旁注在正文上方）', () => {
+  it('流式期有 thinking 有 text：正文气泡不挂旁注（正文在出即思考已结束——真机 01a2535a 双卡走秒修复）', () => {
     render(
       <MessageBubble item={msg({ thinking: '推理', text: '正文答案', streaming: true })} />,
     );
-    expect(screen.getByText('正在思考')).toBeInTheDocument();
+    // 正文已出不再显示「正在思考」走秒标签（正文+标签同卡呈假活动，用户实测差评）
+    expect(screen.queryByText('正在思考')).not.toBeInTheDocument();
     expect(screen.getByText('正文答案')).toBeInTheDocument();
   });
 
