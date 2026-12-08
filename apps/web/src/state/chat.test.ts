@@ -4,6 +4,7 @@ import {
   applySseEvent,
   chatReducer,
   replayToItems,
+  stripContinuationDirective,
   type ChatState,
 } from '@/state/chat';
 import type { EventDto, SseEvent, SubagentSnapshot } from '@/api/types';
@@ -2074,5 +2075,64 @@ describe('用户消息 timestamp（审计 P3 #22：轮次导航 title 时间段�
     const msg = items[0];
     expect(msg?.kind).toBe('message');
     if (msg?.kind === 'message') expect(msg.timestamp).toBe('2026-01-01T08:30:00Z');
+  });
+});
+
+describe('无人值守续跑指令剥离（追加批 B）', () => {
+  const directive = [
+    '[Unattended continuation] Continue pursuing the following objective until it is complete or the budget is exhausted; do not invent new tasks.',
+    'Objective: 测试目标文本',
+    'Progress: 320 tokens consumed; 680 tokens of budget remaining',
+    'If the objective is already achieved, or you have confirmed it cannot be advanced further with the available tools, you MUST start your final answer with "GOAL_COMPLETE:" followed by a one-sentence summary instead of continuing.',
+    'Continue executing.',
+  ].join('\n');
+
+  it('指令行剥离出 Objective 目标文本（user 气泡呈现目标而非机制文本）', () => {
+    expect(stripContinuationDirective(directive)).toBe('测试目标文本');
+    // 回放侧整链：指令行落库 → user 气泡只显目标文本（机制段不外显）
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 1,
+        text: directive,
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const msg = items[0];
+    expect(msg?.kind).toBe('message');
+    if (msg?.kind === 'message') {
+      expect(msg.text).toBe('测试目标文本');
+      expect(msg.text).not.toContain('Unattended continuation');
+    }
+  });
+
+  it('非指令行原样返回（普通用户输入零影响）', () => {
+    expect(stripContinuationDirective('帮我改代码')).toBe('帮我改代码');
+    expect(stripContinuationDirective('')).toBe('');
+  });
+
+  it('指令行缺 Objective 段（格式漂移防御）→ 空串整行不渲染，机制文本零泄漏', () => {
+    const stripped = stripContinuationDirective(
+      '[Unattended continuation] Continue pursuing the following objective.',
+    );
+    expect(stripped).toBe('');
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 1,
+        text: '[Unattended continuation] Continue pursuing the following objective.',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:00Z',
+      },
+    ];
+    expect(replayToItems(events)).toHaveLength(0);
   });
 });

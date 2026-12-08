@@ -54,6 +54,10 @@ export interface GoalCardProps {
   /** 清除回调（后端联动批 3：DELETE /api/sessions/{id}/goal——行删除 + 在途轮
    * 取消；回包后 ChatPage 本地归零卡面）。 */
   onClear?(): void;
+  /** ask 挂起判定（追加批 C）：goal paused 且本会话有 ask_user 等待表挂起——
+   * 呈"等待回答"语义（与审批卡"等待你的回答"一致；"已暂停+恢复执行"的矛盾
+   * 消除），恢复钮不出现（回答/审批决定后的 resume 才是恢复路径）。 */
+  waitingAsk?: boolean;
 }
 
 /** goal 状态卡：五态徽标 + 目标全文 + 已用时长 + 预算进度（无预算隐藏）+
@@ -61,7 +65,12 @@ export interface GoalCardProps {
  * 可见；标记完成行内二次确认，complete 冻结不可逆）。 */
 export function GoalCard(props: GoalCardProps) {
   const { goal } = props;
-  const meta = STATUS_META[goal.status] ?? { label: goal.status, badge: 'bg-[var(--muted)]' };
+  // ask 挂起态（追加批 C）：paused + ask_user 等待 → 徽标覆盖为"等待回答"
+  //（蓝系 accent-secondary——ask 卡面同族语义色），恢复钮隐藏
+  const waitingAsk = props.waitingAsk === true && goal.status === 'paused';
+  const meta = waitingAsk
+    ? { label: '等待回答', badge: 'bg-[var(--accent-secondary)]' }
+    : (STATUS_META[goal.status] ?? { label: goal.status, badge: 'bg-[var(--muted)]' });
   // bigint（ts-rs 对 i64 的映射）归一 number：运行时 JSON.parse 实为 number，
   // Number() 兜底 bigint 场景（与 reducer 的 context_usage 归一惯例一致）
   const used = Number(goal.tokensUsed);
@@ -240,7 +249,7 @@ export function GoalCard(props: GoalCardProps) {
             清除
           </button>
         )}
-        {resumable ? (
+        {resumable && !waitingAsk ? (
           <button
             type="button"
             disabled={props.busy}

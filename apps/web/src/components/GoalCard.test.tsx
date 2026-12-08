@@ -140,6 +140,33 @@ describe('GoalCard 目标文本/时长/操作钮（审计 P2）', () => {
     expect(onPatch).toHaveBeenCalledWith('complete');
   });
 
+  it('ask 挂起对齐（追加批 C）：waitingAsk + paused → 等待回答徽标，恢复钮不出现', () => {
+    render(
+      <GoalCard
+        goal={snap({ status: 'paused', pauseReason: '无人值守轮等待审批：目标' })}
+        busy={false}
+        onResume={vi.fn()}
+        waitingAsk
+      />,
+    );
+    expect(screen.getByTestId('goal-status-label')).toHaveTextContent('等待回答');
+    expect(screen.queryByRole('button', { name: '恢复执行' })).not.toBeInTheDocument();
+    // pause_reason 提示条保留（触发语境可见）
+    expect(screen.getByText(/无人值守轮等待审批/)).toBeInTheDocument();
+  });
+
+  it('ask 挂起对齐：waitingAsk 仅 paused 生效（active 态不受影响），exec 挂起不算', () => {
+    const { rerender } = render(
+      <GoalCard goal={snap({ status: 'active' })} busy={false} waitingAsk />,
+    );
+    expect(screen.getByTestId('goal-status-label')).toHaveTextContent('进行中');
+    rerender(
+      <GoalCard goal={snap({ status: 'paused' })} busy={false} waitingAsk={false} />,
+    );
+    expect(screen.getByTestId('goal-status-label')).toHaveTextContent('已暂停');
+    expect(screen.getByRole('button', { name: '恢复执行' })).toBeInTheDocument();
+  });
+
   it('清除目标（后端联动批 3）：清除钮 → 行内确认 → 确认回调 onClear', async () => {
     const onClear = vi.fn();
     render(<GoalCard goal={snap({})} busy={false} onClear={onClear} />);

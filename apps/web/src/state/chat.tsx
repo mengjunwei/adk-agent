@@ -211,6 +211,21 @@ function nextId(prefix: string): string {
 export const RUN_HELD_REASON = '等待审批确认';
 
 /**
+ * 无人值守续跑指令行剥离（追加批 B）：goal worker 每轮续跑的 user turn 是内部
+ * 机制文本（"[Unattended continuation] Continue pursuing..." 续跑指令 + token
+ * 记账 + 完成协议说明），直出会以 user 气泡泄漏内部机制（真机受影响会话
+ * 01a25550 等三例）。识别前缀取 `Objective: ` 行的目标文本呈现——"这轮在追
+ * 什么目标"的可见性保留；进度/协议等机制段不外显。返回空串 = 无可呈现内容
+ * （指令行缺 Objective 段的格式漂移防御——机制行整行不渲染，绝不泄漏原文）。
+ * 非指令行原样返回（普通用户输入零影响）。
+ */
+export function stripContinuationDirective(text: string): string {
+  if (!text.startsWith('[Unattended continuation]')) return text;
+  const m = text.match(/^Objective: (.+)$/m);
+  return m?.[1]?.trim() ?? '';
+}
+
+/**
  * approval_requested → 交互生命周期卡 upsert（实时单卡化核心）：
  * - 命中既有 tool 卡（started 先于审批到达的正常序）→ 原位转换为 interaction
  *   held 卡（保留 id/args/工具名——卡片位置与身份稳定，不产生第二张卡）；
@@ -845,8 +860,10 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     switch (ev.kind) {
       case 'message': {
         if (ev.role === 1) {
-          // 空 user 行过滤（resume 落库的空行——真机 ordinal 30）：不渲染不冲刷挂起面
-          if (!(ev.text ?? '').trim()) break;
+          // 无人值守续跑指令剥离（追加批 B）：goal worker 续跑 user turn 的内部
+          // 机制文本 → 目标文本单行呈现；无可呈现内容（含空行）不渲染不冲刷挂起面
+          const userText = stripContinuationDirective(ev.text ?? '');
+          if (!userText.trim()) break;
           // user 气泡前的挂起 thinking 无宿主（thinking 恒属于其后 assistant）——丢弃；
           // 挂起叙述（codec 行伴随正文）在 user 行前仍 flush 渲染（防丢内容）
           pendingThinking = '';
@@ -855,7 +872,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             kind: 'message',
             id: `o-${ev.ordinal}`,
             role: 'user',
-            text: ev.text ?? '',
+            text: userText,
             // 落库行 createdAt 原值（审计 P3 #22）：轮次导航 title 时间段数据源
             timestamp: ev.createdAt,
           });

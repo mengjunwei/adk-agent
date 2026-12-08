@@ -25,7 +25,7 @@ import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
 import { SubagentCard } from '@/components/SubagentCard';
 import { withInteractionPending } from '@/utils/interaction';
-import { resetAskInteractionMemo } from '@/components/InteractionCard';
+import { ASK_USER_TOOL, resetAskInteractionMemo } from '@/components/InteractionCard';
 import { resetToolExpandMemo } from '@/components/ToolCard';
 import { resetToolGroupExpandMemo } from '@/components/ToolCallGroup';
 import { SessionTitle } from '@/components/SessionTitle';
@@ -144,6 +144,19 @@ function ChatInner(props: { sessionId: string }) {
     () => withInteractionPending(state.items, pendingCallIds, restoredApprovals),
     [state.items, pendingCallIds, restoredApprovals],
   );
+
+  // goal ask 挂起判定（追加批 C）：goal paused 且等待表/实时审批卡存在 ask_user
+  // 挂起——GoalCard 呈"等待回答"而非"已暂停"（与 ask 卡"等待你的回答"同语义，
+  // 恢复执行钮不出现；ask 回答后的服务端 resume 才是恢复路径）。exec 审批挂起
+  // 不算（那是"等待审批"——pause_reason 提示条已承载）。
+  const goalWaitingAsk = useMemo(() => {
+    if (state.goal?.status !== 'paused') return false;
+    const tools = [
+      ...restoredApprovals.map((a) => a.tool),
+      ...(state.pendingApproval ? [state.pendingApproval.tool] : []),
+    ];
+    return tools.includes(ASK_USER_TOOL);
+  }, [state.goal, restoredApprovals, state.pendingApproval]);
 
   // ── 轮次导航（会话内用户轮次跳转）──
   // 用户轮次派生：role=user 的消息项；idx=items 数组下标（msg-{origIdx} 锚语义，
@@ -348,6 +361,7 @@ function ChatInner(props: { sessionId: string }) {
           onResume={() => onGoalPatch('active')}
           onPatch={onGoalPatch}
           onClear={onGoalClear}
+          waitingAsk={goalWaitingAsk}
         />
       ) : null}
       {/* 子代理状态卡（subagent P3 Task 6）：capabilities 无 subagent 能力位
