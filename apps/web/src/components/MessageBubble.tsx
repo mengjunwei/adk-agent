@@ -7,6 +7,7 @@ import { SubagentNoticeCard } from '@/components/SubagentNoticeCard';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { splitBoardDigest } from '@/utils/boardDigest';
 import { formatSize, isImageAttachment } from '@/utils/attachments';
+import { normalizeStreamingNewlines } from '@/utils/markdown';
 
 /**
  * 消息气泡（视觉令牌体系，形态对齐参考实现）：
@@ -141,9 +142,13 @@ export function MessageBubble(props: { item: MessageItem }) {
             ThinkingNote 旁注已承载思考呈现，完成后即消失；带正文的轮次同样
             不再挂折叠行，N 轮循环的重复标签噪声终结）。思考数据保留在
             item.thinking（回放/导出可用的数据层资产，展示层按需恢复） */}
+        {/* 助手正文统一过流式换行规整（审计 P2）：模型 token 间夹带的 \n 会
+            逐字断行——连续普通正文行合并（CJK 直连/英文补空格），Markdown 结构
+            保留。流式与回放同口径（落库整轮文本含流式期夹带的 \n，历史不规整
+            会同款断行）；用户气泡正文不过（用户自己敲的换行是真实意图） */}
         {item.text ? (
           <div className="md-content">
-            <Streamdown>{item.text}</Streamdown>
+            <Streamdown>{normalizeStreamingNewlines(item.text)}</Streamdown>
           </div>
         ) : null}
         {item.streaming ? <span className="typing" /> : null}
