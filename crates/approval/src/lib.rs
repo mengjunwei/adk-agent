@@ -804,6 +804,9 @@ impl ApprovalGateImpl {
         db_entities::approval_pending::Entity::delete_many()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_pending::Column::CreatedAt.lt(cutoff))
+            // 已决保护（评审 I1）：TTL 回收不得物理删除已回填未消费的行（C2③
+            // "早到回填不丢"在 TTL 形态同样成立——删行即丢决定）
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
             .exec(self.inner.db.conn())
             .await
             .map_err(db_err)?;
@@ -890,6 +893,10 @@ impl ApprovalStore for ApprovalGateImpl {
                     db_entities::approval_pending::Column::Id
                         .is_in(replaced.iter().map(|r| r.id)),
                 )
+                // 已决保护（评审 I1，C2③ 并发形态）：SELECT replaced 与 DELETE 之间
+                // 的窗口内并发 decide 可将行置已决——DELETE 前再验未决（条件 DELETE
+                // 失败即撞唯一约束 → 重试 → C2③ 放弃分支），已决行不被物理删除
+                .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
                 .exec(conn)
                 .await
                 .map_err(db_err)?;

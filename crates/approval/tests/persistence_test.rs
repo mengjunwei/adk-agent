@@ -428,3 +428,40 @@ async fn live_answer_channel_semantics_unchanged() {
         .unwrap_or_default();
     assert_eq!(answer, "确认继续", "询问型工具取到文本答案");
 }
+
+/// 评审 I1：replaced-DELETE 的已决保护——同 call_id 已决行在重登记的 replaced
+/// 清理中不被物理删除（C2③ 并发形态：SELECT replaced 与 DELETE 之间的窗口内
+/// 并发 decide 置已决，条件 DELETE 拒删；修复前已决行被物理删除即丢决定）。
+#[tokio::test]
+async fn replaced_delete_spares_decided_row() {
+    let fx = setup().await;
+    let call = "call-i1-replaced";
+    // 首登记（request A）
+    fx.gate
+        .record_pending(pending_req(fx.tenant, fx.session, call))
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("首登记失败"));
+    // 并发 decide 置已决（窗口内交错——I1 场景）
+    let hit = ApprovalStore::decide_by_call(&fx.gate, call, ApprovalDecision::Approve { answer: None })
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("回填失败"));
+    assert!(hit, "回填命中");
+    // 重登记（request B 同 call_id）——触发 replaced 清理路径
+    fx.gate
+        .record_pending(pending_req(fx.tenant, fx.session, call))
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("重登记失败"));
+    // 已决行存活：早到决定仍可取走（未被 replaced-DELETE 物理删除）
+    let taken = ApprovalStore::take_decision(&fx.gate, call)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("已决行必须存活（I1 修复：条件 DELETE 拒删已决行）"));
+    assert_eq!(taken, ApprovalDecision::Approve { answer: None });
+    // 计数=1：重登记 request B 撞唯一约束重试后经 C2③ 放弃（不产生第二条）
+    let count = fx.gate.pending_count(fx.tenant).await.ok().unwrap_or(2);
+    assert_eq!(count, 1, "已决保留语义下重登记不产生第二条");
+}
