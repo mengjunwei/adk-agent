@@ -1423,3 +1423,59 @@ async fn ordinary_completion_text_does_not_stop_chain() {
         panic!("无协议前缀应照常续跑恰一条（goal:{{id}}:2），实际 {}", next);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 测试 18（后端联动批 3）：clear_goal 清除目标——行删除（含 complete 终态）
+// + 在途轮 request_cancel（GoalBar 清除按钮后端）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn clear_goal_deletes_row_and_cancels_in_flight_runs() {
+    let rig = Rig::new(Vec::new()).await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "待清除目标", None).await;
+    let goal_id = snap.goal_id.clone();
+
+    // 首轮 Queued 在途：清除后行消亡 + 在途轮带 cancel_requested
+    let deleted = match rig
+        .lifecycle
+        .clear_goal(rig.tenant, session)
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => panic!("clear_goal 失败：{e}"),
+    };
+    let deleted = deleted.unwrap_or_else(|| panic!("clear_goal 应返回被删快照"));
+    if deleted.goal_id != goal_id {
+        panic!("被删快照应同 goal，实际 {}", deleted.goal_id);
+    }
+    // 行消亡（GET 归空——前端"未设置"语义）
+    let gone = rig.goals.get(uid(&goal_id)).await.unwrap_or_default();
+    if gone.is_some() {
+        panic!("清除后 goal 行应消亡");
+    }
+    // 在途轮取消收敛（store 语义：Queued/Waiting 直接置 cancelled 终态——claim
+    // 短路；Running 置 cancel_requested 由心跳感知 → finish(Cancelled) 记账收尾）
+    let runs = rig.queue_runs().await;
+    if runs.is_empty() {
+        panic!("首轮 run 应仍在（取消非删除——终态记账面保留）");
+    }
+    let pending = runs
+        .iter()
+        .filter(|r| r.state == RunState::Queued || r.state == RunState::Waiting)
+        .count();
+    if pending != 0 {
+        panic!(
+            "在途轮应全部取消收敛（cancelled 终态或 cancel_requested 标记），实际 {:?}",
+            runs.iter()
+                .map(|r| (r.state, r.cancel_requested))
+                .collect::<Vec<_>>()
+        );
+    }
+    // 幂等：重复清除 Ok(None)
+    let again = rig.lifecycle.clear_goal(rig.tenant, session).await;
+    match again {
+        Ok(None) => {}
+        other => panic!("重复清除应幂等 None，实际 {other:?}"),
+    }
+}

@@ -51,6 +51,9 @@ export interface GoalCardProps {
   /** 状态变更回调（暂停/标记完成共用 PATCH 通道；ChatPage 装配，快照刷新
    * 同样走 SSE 推送不本地回写——onResume 防双写原则同源）。 */
   onPatch?(status: string): void;
+  /** 清除回调（后端联动批 3：DELETE /api/sessions/{id}/goal——行删除 + 在途轮
+   * 取消；回包后 ChatPage 本地归零卡面）。 */
+  onClear?(): void;
 }
 
 /** goal 状态卡：五态徽标 + 目标全文 + 已用时长 + 预算进度（无预算隐藏）+
@@ -88,6 +91,15 @@ export function GoalCard(props: GoalCardProps) {
     const timer = setTimeout(() => setConfirming(false), 3000);
     return () => clearTimeout(timer);
   }, [confirming]);
+  // 清除行内确认态（后端联动批 3：清除是显式销毁——goal 行删除 + 在途轮取消
+  // 不可逆，danger 语言 + 二次确认防误触；与完成确认互斥——进入清除确认即退出
+  // 完成确认。3s 无操作自动回退同款）
+  const [clearConfirming, setClearConfirming] = useState(false);
+  useEffect(() => {
+    if (!clearConfirming) return;
+    const timer = setTimeout(() => setClearConfirming(false), 3000);
+    return () => clearTimeout(timer);
+  }, [clearConfirming]);
   return (
     <div className="border-b border-[var(--border)] bg-[var(--card)] px-4 py-2" data-testid="goal-card">
       <div className="flex items-center gap-2">
@@ -134,9 +146,32 @@ export function GoalCard(props: GoalCardProps) {
           </div>
         ) : null}
         {/* 操作钮组（参照 goal-actions）：非终态可用——暂停（active）/标记完成
-            （行内确认）；恢复（resumable 态）沿既有主钮；清除需后端 DELETE 端点，
-            登记另行排期 */}
-        {!terminal ? (
+            （行内确认）；恢复（resumable 态）沿既有主钮；清除恒显（含 complete
+            终态——新目标覆盖之外的换目标通道）danger 行内确认 */}
+        {clearConfirming ? (
+          <div className="flex shrink-0 items-center gap-1.5" data-testid="goal-clear-confirm">
+            <span className="text-xs text-[var(--error)]">清除目标及在途轮？</span>
+            <button
+              type="button"
+              disabled={props.busy}
+              data-testid="goal-confirm-clear"
+              className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--error)] px-2.5 py-1 text-xs font-medium text-[var(--error)] disabled:opacity-50"
+              onClick={() => {
+                setClearConfirming(false);
+                props.onClear?.();
+              }}
+            >
+              确认清除
+            </button>
+            <button
+              type="button"
+              className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--muted)]"
+              onClick={() => setClearConfirming(false)}
+            >
+              取消
+            </button>
+          </div>
+        ) : !terminal ? (
           <div className="flex shrink-0 items-center gap-1.5">
             {confirming ? (
               <>
@@ -180,10 +215,31 @@ export function GoalCard(props: GoalCardProps) {
                 >
                   标记完成
                 </button>
+                <button
+                  type="button"
+                  disabled={props.busy}
+                  data-testid="goal-clear"
+                  className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--muted)] transition-colors hover:border-[var(--error)] hover:text-[var(--error)] disabled:opacity-50"
+                  onClick={() => setClearConfirming(true)}
+                >
+                  清除
+                </button>
               </>
             )}
           </div>
-        ) : null}
+        ) : (
+          // complete 终态：常规操作钮组隐藏（CASE ① 冻结），清除保持可达——
+          // 新目标覆盖之外的显式换目标通道（参照 goal-actions 无终态限制同口径）
+          <button
+            type="button"
+            disabled={props.busy}
+            data-testid="goal-clear"
+            className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--muted)] transition-colors hover:border-[var(--error)] hover:text-[var(--error)] disabled:opacity-50"
+            onClick={() => setClearConfirming(true)}
+          >
+            清除
+          </button>
+        )}
         {resumable ? (
           <button
             type="button"

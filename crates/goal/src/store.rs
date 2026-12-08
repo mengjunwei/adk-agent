@@ -175,6 +175,51 @@ impl GoalStore {
         .await
     }
 
+    /// 清除目标（后端联动批 3，GoalBar 清除按钮落点）：删除单会话 goal 行，
+    /// 返回被删快照（None = 本会话无 goal）。**complete 冻结不豁免**——清除是
+    /// 用户显式销毁动作（区别于字段更新的 CASE ① 冻结语义），终态行同样可删。
+    /// 归属（tenant+session）过滤进 DELETE WHERE——跨租户/跨会话不可删。
+    /// 在途轮的取消由编排层（[`crate::lifecycle::GoalLifecycle::clear_goal`]）
+    /// 承担（store 只管 goals 行面）。
+    pub async fn delete_for_session(
+        &self,
+        tenant_id: uuid::Uuid,
+        session_id: uuid::Uuid,
+    ) -> AppResult<Option<GoalSnapshot>> {
+        let tpl =
+            format!("DELETE FROM goals WHERE tenant_id = {{0}} AND session_id = {{1}} RETURNING {COLS}");
+        match self.backend() {
+            DatabaseBackend::MySql => {
+                // MySQL DELETE 无 RETURNING：先读后删（两步窗口内并发覆盖的残差
+                // 接受——goal 低频写面，覆盖即新目标行，删除语义不受影响）
+                let Some(snap) = self.get_for_session(tenant_id, session_id).await? else {
+                    return Ok(None);
+                };
+                let res = self
+                    .conn()
+                    .execute_raw(build_stmt(
+                        self.backend(),
+                        "DELETE FROM goals WHERE tenant_id = {0} AND session_id = {1}",
+                        &[Value::Uuid(Some(tenant_id)), Value::Uuid(Some(session_id))],
+                    ))
+                    .await
+                    .map_err(sql_err)?;
+                Ok((res.rows_affected() > 0).then_some(snap))
+            }
+            _ => {
+                let row = self
+                    .conn()
+                    .query_one_raw(build_stmt(self.backend(), &tpl, &[
+                        Value::Uuid(Some(tenant_id)),
+                        Value::Uuid(Some(session_id)),
+                    ]))
+                    .await
+                    .map_err(sql_err)?;
+                row.map(|r| row_to_snapshot(&r)).transpose()
+            }
+        }
+    }
+
     /// goal 归属解析（`tenant_id` 直取 + `owner_user_id` 经 sessions JOIN）——
     /// 续跑 enqueue 的 `NewRun.user_id` 与 `input.tenant_id` 数据源（GoalSnapshot
     /// 不携带归属列；行不存在返回 None）。

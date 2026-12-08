@@ -140,6 +140,33 @@ describe('GoalCard 目标文本/时长/操作钮（审计 P2）', () => {
     expect(onPatch).toHaveBeenCalledWith('complete');
   });
 
+  it('清除目标（后端联动批 3）：清除钮 → 行内确认 → 确认回调 onClear', async () => {
+    const onClear = vi.fn();
+    render(<GoalCard goal={snap({})} busy={false} onClear={onClear} />);
+    // 首点进确认态（危险动作二次确认——goal 行删除 + 在途轮取消不可逆）
+    await userEvent.click(screen.getByTestId('goal-clear'));
+    expect(screen.getByTestId('goal-clear-confirm')).toHaveTextContent('清除目标及在途轮？');
+    await userEvent.click(screen.getByTestId('goal-confirm-clear'));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    // 确认后退出确认态
+    expect(screen.queryByTestId('goal-clear-confirm')).not.toBeInTheDocument();
+  });
+
+  it('清除取消路径：确认态点取消不触发回调', async () => {
+    const onClear = vi.fn();
+    render(<GoalCard goal={snap({})} busy={false} onClear={onClear} />);
+    await userEvent.click(screen.getByTestId('goal-clear'));
+    await userEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(onClear).not.toHaveBeenCalled();
+  });
+
+  it('complete 终态清除保持可达：常规钮组隐藏但清除钮在（显式换目标通道）', () => {
+    render(<GoalCard goal={snap({ status: 'complete' })} busy={false} />);
+    expect(screen.queryByRole('button', { name: '标记完成' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '暂停' })).not.toBeInTheDocument();
+    expect(screen.getByTestId('goal-clear')).toBeInTheDocument();
+  });
+
   it('complete 终态：暂停/标记完成钮均不渲染（CASE ① 冻结语义）', () => {
     render(<GoalCard goal={snap({ status: 'complete' })} busy={false} onPatch={vi.fn()} />);
     expect(screen.queryByRole('button', { name: '暂停' })).toBeNull();

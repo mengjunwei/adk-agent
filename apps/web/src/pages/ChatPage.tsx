@@ -193,6 +193,22 @@ function ChatInner(props: { sessionId: string }) {
       .finally(() => setResumeBusy(false));
   };
 
+  // 清除目标（后端联动批 3）：DELETE /goal——服务端行删除 + 在途轮取消；
+  // goal 事件不落 session_events 且删除无快照可推（BusGoalSink 停推语义），
+  // 回包成功后本地归零卡面是唯一收敛路径（goal_loaded null = "未设置"语义复用）
+  const onGoalClear = () => {
+    setResumeBusy(true);
+    void client
+      .httpFetch<GoalSnapshot | Record<string, never>>(`/api/sessions/${props.sessionId}/goal`, {
+        method: 'DELETE',
+      })
+      .then(() => dispatch({ type: 'goal_loaded', goal: null }))
+      .catch(() => {
+        // 失败静默：卡面保持（服务端事实源为准，确认态 3s 自动回退可重试）
+      })
+      .finally(() => setResumeBusy(false));
+  };
+
   // 审批决策（SSE 实时卡与恢复卡共用链路，callId 寻址）：决策点击即乐观落定
   // （interaction_settled——卡面立即切"已允许/已拒绝"摘要，与原 decided 禁用态
   // parity）；随后 resume run 消费决定，真实结果经 tool_call_finished 覆写摘要。
@@ -326,7 +342,13 @@ function ChatInner(props: { sessionId: string }) {
         />
       ) : null}
       {goalEnabled && state.goal ? (
-        <GoalCard goal={state.goal} busy={resumeBusy} onResume={() => onGoalPatch('active')} onPatch={onGoalPatch} />
+        <GoalCard
+          goal={state.goal}
+          busy={resumeBusy}
+          onResume={() => onGoalPatch('active')}
+          onPatch={onGoalPatch}
+          onClear={onGoalClear}
+        />
       ) : null}
       {/* 子代理状态卡（subagent P3 Task 6）：capabilities 无 subagent 能力位
           不挂载不回读；map 顺序按对象键序（回读 created_at 升序 / SSE upsert

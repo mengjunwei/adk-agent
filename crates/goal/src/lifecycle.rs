@@ -289,6 +289,61 @@ impl GoalLifecycle {
         Ok(Some(resumed))
     }
 
+    /// 清除目标（后端联动批 3，GoalBar 清除按钮后端）：goal 行删除（含 complete
+    /// 终态——清除是显式销毁动作）+ 该会话在途轮取消 + 清除后停推（goals 行已
+    /// 消亡，无快照可推——前端以 DELETE 回包/GET 归空承载收敛）。
+    ///
+    /// 在途轮清理语义（目标与产出清理）：Queued/Running/Waiting 三态逐个
+    /// `request_cancel`——Running 经心跳感知取消（worker 心跳 Ok(true) →
+    /// run_cancel → finish(Cancelled) 记账停链）；Queued 由 store claim 侧
+    /// cancel_requested 短路；Waiting 停靠轮取消后不再被 wake 恢复。单轮取消
+    /// 失败（并发收尾 RUN_NOT_FOUND）不中断其余轮——goal 行已删，续跑链天然
+    /// 停止（`on_finished` 的续跑判定要求 active，行消亡即停链），取消只是
+    /// 加速器（等待其自然跑完的残轮以 finish(Cancelled) 收尾记账，不丢账）。
+    ///
+    /// 行不存在返回 Ok(None)（幂等——重复清除/未设置目标同为已清除语义）。
+    ///
+    /// # Errors
+    ///
+    /// goal 行删除 / 在途轮列举失败透传。
+    pub async fn clear_goal(
+        &self,
+        tenant_id: uuid::Uuid,
+        session_id: uuid::Uuid,
+    ) -> AppResult<Option<GoalSnapshot>> {
+        // 先取消在途轮再删行（先删后取消的窗口内续跑 enqueue 可能以新 run_seq
+        // 挂上孤儿轮——update CASE ① 的续跑判定要求行存在，行先删则 enqueue_round
+        // 在 ownership 解析处 Conflict 短路；但先取消更收敛）
+        let filter = RunFilter::default()
+            .queue(self.cfg.queue.clone())
+            .concurrency_key(format!("session:{session_id}"))
+            .states(vec![RunState::Queued, RunState::Running, RunState::Waiting]);
+        let in_flight = self
+            .runs
+            .list(filter)
+            .await
+            .map_err(|error| upstream("list", error))?;
+        for record in in_flight {
+            if let Err(error) = self.runs.request_cancel(&record.run_id).await {
+                tracing::warn!(
+                    run_id = %record.run_id,
+                    code = error.code,
+                    "清除目标：在途轮取消失败（可能已被并发收尾），跳过"
+                );
+            }
+        }
+        let deleted = self.store.delete_for_session(tenant_id, session_id).await?;
+        if let Some(snap) = &deleted {
+            tracing::info!(
+                goal_id = %snap.goal_id,
+                session = %session_id,
+                status = %snap.status,
+                "goal 已清除（含在途轮取消）"
+            );
+        }
+        Ok(deleted)
+    }
+
     /// 死链判定：该会话在本 goal 队列上是否仍有未完结 run
     /// （Queued/Running/Waiting；`concurrency_key = session:{id}` 是 enqueue
     /// 侧写入的同会话串行键，恰好覆盖该会话全部 goal 轮）。store 失败透传——

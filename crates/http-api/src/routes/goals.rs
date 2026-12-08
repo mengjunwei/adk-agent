@@ -191,3 +191,28 @@ pub async fn patch_goal(
 fn goal_disabled_fallback() -> Response {
     error_response(util::AppError::NotFound, &new_trace_id())
 }
+
+/// DELETE（后端联动批 3，GoalBar 清除按钮后端）：清除目标 = 行删除（含 complete
+/// 终态——显式销毁动作不受 CASE ① 冻结约束）+ 在途轮取消（`GoalLifecycle::
+/// clear_goal`：Running 心跳感知取消 / Queued claim 短路 / Waiting 停靠不再恢复
+/// ——目标与产出的清理语义）。返回被删快照；无 goal 幂等 200 空对象（重复清除
+/// 与"未设置"同为已清除语义，不 404 防探测无意义面——归属已在 ensure_access
+/// 收口，前端以回包判空收敛卡面）。回包后前端本地归零（goal_loaded null）——
+/// goal 事件不落 session_events，删除无快照可推 SSE（BusGoalSink 停推语义）。
+pub async fn delete_goal(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(session_id): Path<Uuid>,
+) -> Response {
+    let Some(goal_rt) = state.goal.clone() else {
+        return goal_disabled_fallback();
+    };
+    if let Err(e) = crate::routes::sessions::ensure_access(&state, &p, session_id).await {
+        return error_response(e, &new_trace_id());
+    }
+    match goal_rt.lifecycle.clear_goal(p.tenant_id, session_id).await {
+        Ok(Some(snap)) => ok_json(snap),
+        Ok(None) => ok_json(serde_json::json!({})),
+        Err(e) => error_response(e, &new_trace_id()),
+    }
+}
