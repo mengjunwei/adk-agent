@@ -159,7 +159,9 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
     <div
       className={`group/ta my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)] transition-[border-color,box-shadow] duration-200 ${
         item.status === 'failed'
-          ? 'border-[var(--border)] border-l-[3px] border-l-[var(--error)]'
+          ? // 失败红边分支同样补 hover 提边（审计 P3：参照全状态卡 hover 均有
+            // border-hover + 阴影加深——此前仅 running/其余分支有，failed 拖后腿）
+            'border-[var(--border)] border-l-[3px] border-l-[var(--error)] hover:border-[var(--border-hover)]'
           : item.status === 'running'
             ? 'border-[var(--border)] border-l-[3px] border-l-[var(--doing)] hover:border-[var(--border-hover)]'
             : 'border-[var(--border)] hover:border-[var(--border-hover)]'

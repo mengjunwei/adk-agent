@@ -96,6 +96,16 @@ describe('ToolCard 语义化', () => {
     expect(screen.getByText('结果未记录')).toBeInTheDocument();
     expect(screen.getByText('文件操作 · a.rs')).toBeInTheDocument();
   });
+
+  it('全状态卡 hover 提边统一（审计 P3：failed 红边分支不再缺席 hover:border）', () => {
+    // 参照实现全状态卡 hover 均有 border-hover——此前三元只给 running/其余分支
+    const { rerender } = render(<ToolCard item={item({ status: 'failed', summary: 'boom' })} />);
+    expect(screen.getByTestId('tool-card').className).toContain('hover:border-[var(--border-hover)]');
+    rerender(<ToolCard item={item({ status: 'ok' })} />);
+    expect(screen.getByTestId('tool-card').className).toContain('hover:border-[var(--border-hover)]');
+    rerender(<ToolCard item={item({ status: 'running' })} />);
+    expect(screen.getByTestId('tool-card').className).toContain('hover:border-[var(--border-hover)]');
+  });
 });
 
 describe('ToolCard 运行中提示行与已中止终态（审计 P2 #5/#6）', () => {
