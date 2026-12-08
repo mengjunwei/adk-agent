@@ -1,7 +1,7 @@
 // 交互生命周期卡渲染测试：pending 交互态（ask 结构化表单 / exec 按钮组+记住勾选）、
 // settled 摘要态（ask 双段回显 + 拒绝灰显 / exec 已允许已拒绝 + 结果红显）、held/unknown
 // 中性态、preview 友好化（原 ApprovalCard 契约全保留 + 结构化表单形态）。
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InteractionCard, formatPreview, resetAskInteractionMemo } from '@/components/InteractionCard';
@@ -520,5 +520,96 @@ describe('preview 友好化（原 ApprovalCard 契约保留，流程测试用户
     expect(formatPreview('shell', '危险命令')).toBe('危险命令');
     // 空对象（模型侧参数缺失）：给人话不给 {}
     expect(formatPreview('shell', '{}')).toContain('命令为空');
+  });
+});
+
+
+describe('InteractionCard 审批键盘导航（Z7 对齐参照实现）', () => {
+  it('数字键 1 拒绝 / 2 允许执行（直选即提交），提示行常驻', async () => {
+    const onDecision = vi.fn();
+    render(<InteractionCard item={card({})} busy={false} onDecision={onDecision} />);
+    // 提示行常驻（键盘图标 + 文案）
+    expect(screen.getByTestId('kbd-hint')).toHaveTextContent(
+      '数字键 1 拒绝 · 2 允许执行 · Enter 确认允许',
+    );
+    const root = screen.getByTestId('interaction-card');
+    fireEvent.keyDown(root, { key: '1' });
+    expect(onDecision).toHaveBeenCalledWith(false, undefined);
+    fireEvent.keyDown(root, { key: '2' });
+    expect(onDecision).toHaveBeenLastCalledWith(true, undefined);
+  });
+
+  it('Enter 确认允许；busy 期数字/Enter 不触发', () => {
+    const onDecision = vi.fn();
+    const { rerender } = render(
+      <InteractionCard item={card({})} busy onDecision={onDecision} />,
+    );
+    const root = screen.getByTestId('interaction-card');
+    fireEvent.keyDown(root, { key: '2' });
+    fireEvent.keyDown(root, { key: 'Enter' });
+    expect(onDecision).not.toHaveBeenCalled();
+    rerender(<InteractionCard item={card({})} busy={false} onDecision={onDecision} />);
+    fireEvent.keyDown(root, { key: 'Enter' });
+    expect(onDecision).toHaveBeenCalledWith(true, undefined);
+  });
+
+  it('按钮聚焦时键事件交还原生语义（数字直选/Enter 不劫持防双发）；方向键移焦', () => {
+    const onDecision = vi.fn();
+    render(<InteractionCard item={card({})} busy={false} onDecision={onDecision} />);
+    const root = screen.getByTestId('interaction-card');
+    // 焦点落在允许按钮上（target=button）：容器 handler 跳过
+    fireEvent.keyDown(screen.getByRole('button', { name: '允许执行' }), { key: '2' });
+    expect(onDecision).not.toHaveBeenCalled();
+    // 方向键移焦（容器级）：ArrowRight → 允许钮获得焦点；ArrowLeft → 拒绝钮
+    fireEvent.keyDown(root, { key: 'ArrowRight' });
+    expect(screen.getByRole('button', { name: '允许执行' })).toHaveFocus();
+    fireEvent.keyDown(root, { key: 'ArrowLeft' });
+    expect(screen.getByRole('button', { name: '拒绝' })).toHaveFocus();
+  });
+
+  it('ask 卡数字直选选项（radio 置位不提交）+ Enter 提交所选', async () => {
+    resetAskInteractionMemo();
+    const onAnswer = vi.fn(async () => {});
+    render(
+      <InteractionCard
+        item={card({
+          tool: 'ask_user',
+          type: 'ask',
+          args: '{"questions":"[{\\"question\\": \\"继续吗?\\", \\"options\\": [{\\"label\\": \\"继续\\"},{\\"label\\": \\"停止\\"}]}]"}',
+        })}
+        busy={false}
+        onAnswer={onAnswer}
+      />,
+    );
+    expect(screen.getByTestId('kbd-hint')).toHaveTextContent('数字键 1-2 选选项 · Enter 提交回答');
+    const root = screen.getByTestId('interaction-card');
+    // 数字 2 直选「停止」（radio 置位，不提交——可继续补充说明）
+    fireEvent.keyDown(root, { key: '2' });
+    const radios = root.querySelectorAll('input[type="radio"]');
+    expect((radios[1] as HTMLInputElement).checked).toBe(true);
+    expect(onAnswer).not.toHaveBeenCalled();
+    // Enter 提交所选（提交按钮此前 disabled——置位后启用，Enter 走 submitAsk）
+    fireEvent.keyDown(root, { key: 'Enter' });
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledWith('停止', undefined));
+  });
+
+  it('ask 卡 textarea 聚焦输入中：键事件不劫持（回答输入自由）', async () => {
+    resetAskInteractionMemo();
+    const onAnswer = vi.fn(async () => {});
+    render(
+      <InteractionCard
+        item={card({
+          tool: 'ask_user',
+          type: 'ask',
+          args: '{"questions":"[{\\"question\\": \\"继续吗?\\"}]"}',
+        })}
+        busy={false}
+        onAnswer={onAnswer}
+      />,
+    );
+    const box = screen.getByRole('textbox', { name: '回答输入框' });
+    fireEvent.keyDown(box, { key: '1' });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(onAnswer).not.toHaveBeenCalled();
   });
 });

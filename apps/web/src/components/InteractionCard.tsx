@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { InteractionItem } from '@/utils/interaction';
 import {
   ASK_DECLINED_ANSWER,
@@ -129,6 +129,36 @@ function SectionLabel(props: { text: string }) {
     <div className="mb-1 text-[10px] font-bold tracking-[0.8px] text-[var(--muted)] uppercase">
       {props.text}
     </div>
+  );
+}
+
+/** 键盘图标（审批/提问键盘导航提示行前缀，13px stroke 线性——对齐参照实现
+ * keyboardHint 行 KeyboardIcon size-4 形态）。 */
+function KeyboardIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <rect width="20" height="16" x="2" y="4" rx="2" />
+      <path d="M6 8h.01" />
+      <path d="M10 8h.01" />
+      <path d="M14 8h.01" />
+      <path d="M18 8h.01" />
+      <path d="M6 12h.01" />
+      <path d="M10 12h.01" />
+      <path d="M14 12h.01" />
+      <path d="M18 12h.01" />
+      <path d="M8 16h8" />
+    </svg>
   );
 }
 
@@ -270,6 +300,75 @@ export function InteractionCard(props: InteractionCardProps) {
   };
   // 拒绝回答：固定文案走既有 /api/ask-answer 链（后端 approve 通道注入模型语义）
   const declineAsk = () => sendAnswer(ASK_DECLINED_ANSWER, { declined: true });
+
+  // ── 键盘导航（对齐参照实现 Z7：数字键直选 + Enter 确认 + 方向键移焦 + 底部
+  // 提示行常驻）──
+  // exec 审批卡：数字 1=拒绝 / 2=允许执行（直选即提交，对齐数字键直选语义）；
+  // Enter=确认允许（常见路径——两钮的默认确认向）；方向键在两钮间移焦（焦点环
+  // 由原生 focus 承载）；IME 组合期不响应。表单控件（radio/textarea/按钮）聚焦
+  // 时键事件交还原生语义（数字直选/Enter 提交只在卡体焦点下生效——按钮聚焦时
+  // Enter 本就触发该按钮，劫持会双发）
+  const denyBtnRef = useRef<HTMLButtonElement | null>(null);
+  const allowBtnRef = useRef<HTMLButtonElement | null>(null);
+  const onExecKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    const target = e.target as HTMLElement;
+    const inFormControl =
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLButtonElement;
+    if (inFormControl) return;
+    const decision = (allow: boolean) => {
+      e.preventDefault();
+      if (!props.busy) props.onDecision?.(allow, allow ? rememberRequest() : undefined);
+    };
+    switch (e.key) {
+      case '1':
+        decision(false);
+        break;
+      case '2':
+        decision(true);
+        break;
+      case 'Enter':
+        decision(true);
+        break;
+      case 'ArrowLeft':
+      case 'ArrowUp':
+        e.preventDefault();
+        denyBtnRef.current?.focus();
+        break;
+      case 'ArrowRight':
+      case 'ArrowDown':
+        e.preventDefault();
+        allowBtnRef.current?.focus();
+        break;
+      default:
+        break;
+    }
+  };
+  // ask 提问卡：数字 1..n 直选选项（radio 单选置位，不提交——回答可继续补充说明）；
+  // Enter=提交回答（submitAsk 内置空白拦截）；textarea 聚焦（输入回答中）不劫持
+  const onAskKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    const target = e.target as HTMLElement;
+    if (
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLButtonElement
+    ) {
+      return;
+    }
+    const n = Number(e.key);
+    if (Number.isInteger(n) && n >= 1 && n <= askOptions.length) {
+      e.preventDefault();
+      updatePick(n - 1);
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!props.busy && !answerBusy && !locked) submitAsk();
+    }
+  };
   // 新提问挂上卡（callId 首见）：滚入视口——提问事件可能在卡落地后才挂上（回放
   // 先行/等待表恢复），或用户已滚到别处；不滚一下就是「模型在等回答，用户却在看
   // 别处」的静默卡死（等 30 分钟超时）。首见登记草稿（空输入）+ 标记已滚——重挂
@@ -315,10 +414,12 @@ export function InteractionCard(props: InteractionCardProps) {
     if (item.type === 'ask') {
       return (
         <div
-          className="group/ta my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent)] bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)]"
+          className="group/ta my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border border-[var(--border)] border-l-[3px] border-l-[var(--accent)] bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)] outline-none"
           data-testid="interaction-card"
           data-phase="pending"
           data-type="ask"
+          tabIndex={0}
+          onKeyDown={onAskKeyDown}
         >
           <div
             className="flex items-center gap-2.5 px-3.5 py-2 text-xs"
@@ -424,8 +525,18 @@ export function InteractionCard(props: InteractionCardProps) {
                   className="min-h-[40px] w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
                 />
                 {/* 提交中/成功落定前置灰防重复提交；两者皆空禁用（选了选项或写了
-                    补充说明才可提交——对齐后端空白拒收口径） */}
-                <div className="flex justify-end gap-2">
+                    补充说明才可提交——对齐后端空白拒收口径）。行左端常驻键盘提示
+                    （数字直选 + Enter 提交——Z7 提示行形态） */}
+                <div className="flex items-center justify-end gap-2">
+                  <p
+                    className="mr-auto flex items-center gap-1.5 text-[11px] text-[var(--muted)]"
+                    data-testid="kbd-hint"
+                  >
+                    <KeyboardIcon />
+                    {askOptions.length
+                      ? `数字键 1-${askOptions.length} 选选项 · Enter 提交回答`
+                      : 'Enter 提交回答'}
+                  </p>
                   <button
                     type="button"
                     className="apv-btn deny"
@@ -457,10 +568,12 @@ export function InteractionCard(props: InteractionCardProps) {
     const cmd = item.command || commandOf(item.args ?? '');
     return (
       <div
-        className="group/ta my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border border-[var(--border)] border-l-[3px] border-l-[var(--doing)] bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)]"
+        className="group/ta my-1.5 max-w-[88%] overflow-hidden rounded-[var(--radius)] border border-[var(--border)] border-l-[3px] border-l-[var(--doing)] bg-[var(--tool-bg)] text-sm [box-shadow:var(--shadow-sm),var(--edge-hi)] outline-none"
         data-testid="interaction-card"
         data-phase="pending"
         data-type="exec"
+        tabIndex={0}
+        onKeyDown={onExecKeyDown}
       >
         <div
           className="flex items-center gap-2.5 px-3.5 py-2 text-xs"
@@ -508,23 +621,36 @@ export function InteractionCard(props: InteractionCardProps) {
               总是允许 <span className="ml-0.5 inline-block text-[10px] transition-transform" style={{ transform: rememberOpen ? 'rotate(180deg)' : 'none' }}>▾</span>
             </button>
           ) : null}
-          <div className="ml-auto flex gap-2">
-            <button
-              type="button"
-              className="apv-btn deny"
-              disabled={props.busy}
-              onClick={() => props.onDecision?.(false)}
+          {/* 按钮 + 键盘提示行（Z7：底部常驻提示 + 确认钮同行形态——提示在左、
+              按钮组在右） */}
+          <div className="flex basis-full items-center justify-between gap-2 px-1">
+            <p
+              className="flex items-center gap-1.5 text-[11px] text-[var(--muted)]"
+              data-testid="kbd-hint"
             >
-              拒绝
-            </button>
-            <button
-              type="button"
-              className="apv-btn allow"
-              disabled={props.busy}
-              onClick={() => props.onDecision?.(true, rememberRequest())}
-            >
-              允许执行
-            </button>
+              <KeyboardIcon />
+              数字键 1 拒绝 · 2 允许执行 · Enter 确认允许
+            </p>
+            <div className="ml-auto flex gap-2">
+              <button
+                type="button"
+                ref={denyBtnRef}
+                className="apv-btn deny"
+                disabled={props.busy}
+                onClick={() => props.onDecision?.(false)}
+              >
+                拒绝
+              </button>
+              <button
+                type="button"
+                ref={allowBtnRef}
+                className="apv-btn allow"
+                disabled={props.busy}
+                onClick={() => props.onDecision?.(true, rememberRequest())}
+              >
+                允许执行
+              </button>
+            </div>
           </div>
           {/* 记住规则粒度面板（后端联动批 1，cortex 对齐展开态）：tokens 前缀
               单选（offered-only 建议档 + runs_scripts 警示行）+ 作用域两档
