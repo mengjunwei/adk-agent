@@ -251,7 +251,8 @@ impl AuditRecorder for AuditRecorderImpl {
 /// 审计检索协议实现（Task 13 ledger ⑤）：server-core 装配以本实现直填
 /// `Inner.audit_query`（trait 归 http-api；inventory 注册链已移除——装配直填即直接
 /// 链接，天然免疫 gc-sections 丢弃）。
-impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {    fn query(
+impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
+    fn query(
         &self,
         tenant_id: Uuid,
         filter: http_api::audit::AuditQueryFilter,
@@ -316,7 +317,10 @@ impl AdkAuditBridge {
     /// 以既有审计实现为后端构造（同实例多消费：http 中间件/检索/框架事件共用，
     /// 审查 M-2 口径不破）。`default_tenant` 为 actor.tenant 缺省时的兜底租户。
     pub fn new(inner: std::sync::Arc<AuditRecorderImpl>, default_tenant: Uuid) -> Self {
-        Self { inner, default_tenant }
+        Self {
+            inner,
+            default_tenant,
+        }
     }
 }
 

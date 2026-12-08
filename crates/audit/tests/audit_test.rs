@@ -470,7 +470,10 @@ fn draft_with_ext(session: Uuid) -> adk_core::audit_log::AuditRecordDraft {
 #[tokio::test]
 async fn bridge_maps_draft_to_audit_row() {
     let (_rec, db, default_tenant) = setup().await;
-    let bridge = AdkAuditBridge::new(std::sync::Arc::new(AuditRecorderImpl::new(db.clone())), default_tenant);
+    let bridge = AdkAuditBridge::new(
+        std::sync::Arc::new(AuditRecorderImpl::new(db.clone())),
+        default_tenant,
+    );
     let session = Uuid::now_v7();
     bridge
         .record(draft_with_ext(session))
@@ -484,23 +487,39 @@ async fn bridge_maps_draft_to_audit_row() {
     let row = &rows[0];
     assert_eq!(row.operation, "shell", "operation ← 框架 action");
     assert_eq!(row.resource_type, "tool_call", "resource_type ← 框架 kind");
-    assert_eq!(row.resource_id, Some(session), "resource_id ← ext.sessionId");
-    assert_eq!(row.tenant_id, default_tenant, "actor.tenant 非 UUID 兜底 default_tenant");
+    assert_eq!(
+        row.resource_id,
+        Some(session),
+        "resource_id ← ext.sessionId"
+    );
+    assert_eq!(
+        row.tenant_id, default_tenant,
+        "actor.tenant 非 UUID 兜底 default_tenant"
+    );
     assert_eq!(row.user_id, None, "subject id 非 UUID 不落 user");
     assert_eq!(row.ip, Some("unknown".into()), "框架事件无网络面信息");
-    let detail = row.detail.as_ref().unwrap_or_else(|| panic!("detail 必须有值"));
-    assert_eq!(detail.get("decision").and_then(|v| v.as_str()), Some("allowed"));
-    assert_eq!(detail.get("policy_ref").and_then(|v| v.as_str()), Some("standing"));
-    assert_eq!(detail.get("args_digest").and_then(|v| v.as_str()), Some("sha256:abc"));
+    let detail = row
+        .detail
+        .as_ref()
+        .unwrap_or_else(|| panic!("detail 必须有值"));
+    assert_eq!(
+        detail.get("decision").and_then(|v| v.as_str()),
+        Some("allowed")
+    );
+    assert_eq!(
+        detail.get("policy_ref").and_then(|v| v.as_str()),
+        Some("standing")
+    );
+    assert_eq!(
+        detail.get("args_digest").and_then(|v| v.as_str()),
+        Some("sha256:abc")
+    );
     assert_eq!(
         detail.pointer("/ext/command").and_then(|v| v.as_str()),
         Some("cargo test"),
         "ext 原样透传（脱敏在 write 内统一做）"
     );
-    assert!(
-        detail.get("actor").is_some(),
-        "actor 溯源落 detail"
-    );
+    assert!(detail.get("actor").is_some(), "actor 溯源落 detail");
 }
 
 /// digest 口径：同值稳定（键序无关）、不同值不同、"sha256:" + 64 hex。
@@ -532,7 +551,9 @@ async fn bridge_honors_actor_tenant_uuid() {
         agent: None,
         tenant: Some(actor_tenant.to_string()),
         instance: None,
-        on_behalf_of: Some(adk_core::principal::SubjectRef::human(Uuid::now_v7().to_string())),
+        on_behalf_of: Some(adk_core::principal::SubjectRef::human(
+            Uuid::now_v7().to_string(),
+        )),
         delegation_chain: Vec::new(),
         invocation_id: Some("inv-2".into()),
     })
@@ -546,10 +567,17 @@ async fn bridge_honors_actor_tenant_uuid() {
         .await
         .unwrap_or_else(|e| panic!("查询失败: {e}"));
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].tenant_id, actor_tenant, "actor.tenant 合法 UUID 直落");
+    assert_eq!(
+        rows[0].tenant_id, actor_tenant,
+        "actor.tenant 合法 UUID 直落"
+    );
     assert_eq!(rows[0].resource_type, "approval", "approval kind 同构映射");
     assert_eq!(
-        rows[0].detail.as_ref().and_then(|d| d.get("decision")).and_then(|v| v.as_str()),
+        rows[0]
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("decision"))
+            .and_then(|v| v.as_str()),
         Some("approved")
     );
     assert!(rows[0].user_id.is_some(), "合法 UUID subject id 落 user");
