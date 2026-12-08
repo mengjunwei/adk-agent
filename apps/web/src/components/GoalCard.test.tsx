@@ -273,6 +273,17 @@ describe('GoalCard 面板操作（单态主钮 + 次要/danger 分区）', () =>
     expect(screen.getByTestId('goal-status-label')).toHaveTextContent('已暂停');
     expect(screen.getByRole('button', { name: '恢复执行' })).toBeInTheDocument();
   });
+
+  it('panel_height_clamp（评审 M-5 顺手修）：面板容器钳 60vh + 纵向滚动，超长 objective 不溢出视口', () => {
+    render(<GoalCard goal={snap({ objective: '超'.repeat(2000) })} busy={false} />);
+    openPanel();
+    const panel = screen.getByTestId('goal-panel');
+    const box = panel.firstElementChild;
+    expect(box).not.toBeNull();
+    // max-h-[60vh] overflow-auto（jsdom 无布局引擎——锁类名契约即锁视觉钳制）
+    expect(box?.className).toContain('max-h-[60vh]');
+    expect(box?.className).toContain('overflow-auto');
+  });
 });
 
 describe('GoalCard reducer 约定回归', () => {

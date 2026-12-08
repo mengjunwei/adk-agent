@@ -207,7 +207,9 @@ export function GoalCard(props: GoalCardProps) {
               onMouseEnter={() => window.clearTimeout(closeTimer.current)}
               onMouseLeave={hideDelayed}
             >
-              <div className="flex w-72 flex-col gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--card)] p-3 shadow-[var(--shadow-md,0_4px_12px_rgba(0,0,0,0.15))]">
+              {/* 高度钳制（评审 M-5 顺手修）：超长 objective 向上弹出可溢出视口
+                  顶部——max-h 60vh + 纵向滚动兜底 */}
+              <div className="flex max-h-[60vh] w-72 flex-col gap-2 overflow-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--card)] p-3 shadow-[var(--shadow-md,0_4px_12px_rgba(0,0,0,0.15))]">
                 {/* 状态行：徽标 + 标签 + 活跃时长（面板承载计量——主视图零密度） */}
                 <div className="flex items-center gap-2">
                   <span
