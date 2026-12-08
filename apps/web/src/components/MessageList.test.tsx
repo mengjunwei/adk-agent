@@ -205,9 +205,11 @@ describe('MessageList 交互生命周期卡', () => {
     expect(screen.getByRole('checkbox', { name: /记住该规则/ })).toBeDisabled();
   });
 
-  it('held 孤儿等待态渲染中性药丸（等待用户回答，非交互）', () => {
+  it('held 孤儿等待态渲染中性药丸（exec=等待审批，非交互）', () => {
     render(<MessageList items={[interaction({ phase: 'held', decision: null })]} />);
-    expect(screen.getByText('等待用户回答')).toBeInTheDocument();
+    // held 文案按交互形态分流：默认 exec 卡=等待审批（ask 形态=等待用户回答，
+    // InteractionCard 测试覆盖）
+    expect(screen.getByText('等待审批')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /允许/ })).not.toBeInTheDocument();
   });
 
