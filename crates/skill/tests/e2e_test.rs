@@ -26,7 +26,6 @@ use skill::{
     PlatformToolRegistry, SkillAdminService, SkillInput, SkillSection, build_skill_toolset,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -161,8 +160,11 @@ impl ToolContext for FakeCtx {
 // ============ 夹具 ============
 
 /// 临时文件 SQLite + 真迁移（skills 表 DDL 就绪）。
-async fn connect_db() -> db_core::Database {
-    let file = std::env::temp_dir().join(format!("adk-skill-e2e-{}.db", Uuid::now_v7().simple()));
+/// DB 文件落 `parent`（夹具 TempDir 根）内随 guard drop 自动清理——测试进程
+/// 退出时若连接池句柄仍占用（Windows unlink 语义），该单文件由 tempfile
+/// 静默放弃删除，其余物化树不受影响。
+async fn connect_db(parent: &std::path::Path) -> db_core::Database {
+    let file = parent.join("adk-skill-e2e.db");
     // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
     let dsn = format!(
         "sqlite:///{path}?mode=rwc",
@@ -180,16 +182,24 @@ async fn connect_db() -> db_core::Database {
     db
 }
 
-/// 基础夹具：真 sqlite + 真迁移 + tempfile 物化根（keep 保活）+ 空管理服务。
-/// 返回（db 句柄——链三重启语义重建服务实例复用，服务，物化根路径，租户 id）。
-async fn base_setup() -> (db_core::Database, SkillAdminService, PathBuf, Uuid) {
-    let db = connect_db().await;
+/// 基础夹具：真 sqlite + 真迁移 + tempfile 物化根（guard 保活）+ 空管理服务。
+/// 返回（db 句柄——链三重启语义重建服务实例复用，服务，物化根 TempDir——
+/// drop 即清理整棵物化树与夹具 DB 文件，租户 id）。
+async fn base_setup() -> (
+    db_core::Database,
+    SkillAdminService,
+    tempfile::TempDir,
+    Uuid,
+) {
     let root = tempfile::tempdir().unwrap_or_else(|e| panic!("物化临时目录创建失败: {e}"));
-    // keep 消费 TempDir：目录保留至进程退出，返回值即物化根路径（兼保活句柄）
-    let root_path = root.keep();
+    let db = connect_db(root.path()).await;
     let tenant = Uuid::now_v7();
-    let svc = SkillAdminService::new(db.clone(), SkillSection::default(), root_path.clone());
-    (db, svc, root_path, tenant)
+    let svc = SkillAdminService::new(
+        db.clone(),
+        SkillSection::default(),
+        root.path().to_path_buf(),
+    );
+    (db, svc, root, tenant)
 }
 
 /// 平台静态工具面快照（alpha/beta 两工具）。
@@ -263,9 +273,14 @@ async fn e2e_install_activate_load_resource_guard() {
     assert!(path.exists(), "启用后物化文件应存在：{}", path.display());
 
     // ③ build_skill_toolset（Task 5 装配形态）→ 三核心工具
-    let out = build_skill_toolset(&root, tenant, snapshot_registry(), &SkillSection::default())
-        .await
-        .unwrap_or_else(|e| panic!("装载失败: {e}"));
+    let out = build_skill_toolset(
+        root.path(),
+        tenant,
+        snapshot_registry(),
+        &SkillSection::default(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("装载失败: {e}"));
     let toolset = out.unwrap_or_else(|| panic!("非空租户应返回 Some(toolset)"));
     let ctx1 = Arc::new(FakeCtx::new());
     let tools = toolset
@@ -370,9 +385,14 @@ async fn e2e_disable_removes_surface() {
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
 
     // 前置确认：装配面在（三核心工具）
-    let out = build_skill_toolset(&root, tenant, snapshot_registry(), &SkillSection::default())
-        .await
-        .unwrap_or_else(|e| panic!("装载失败: {e}"));
+    let out = build_skill_toolset(
+        root.path(),
+        tenant,
+        snapshot_registry(),
+        &SkillSection::default(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("装载失败: {e}"));
     assert!(out.is_some(), "启用态重建应有工具面");
     let ctx = Arc::new(FakeCtx::new());
     let tools = out
@@ -403,9 +423,14 @@ async fn e2e_disable_removes_surface() {
         .unwrap_or_else(|e| panic!("reconcile 不应报错: {e}"));
 
     // 重建 toolset：空索引 None 路径——三工具随面消失（零 skill 零工具面，不空挂）
-    let rebuilt = build_skill_toolset(&root, tenant, snapshot_registry(), &SkillSection::default())
-        .await
-        .unwrap_or_else(|e| panic!("重建装载不应报错: {e}"));
+    let rebuilt = build_skill_toolset(
+        root.path(),
+        tenant,
+        snapshot_registry(),
+        &SkillSection::default(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("重建装载不应报错: {e}"));
     assert!(
         rebuilt.is_none(),
         "禁用后重建应走空索引 None 路径（工具面收空）"
@@ -436,7 +461,7 @@ async fn e2e_reconcile_converges_across_restart() {
     assert!(!path.exists(), "前置：手删后文件应不存在");
 
     // 重启语义：重建服务实例（同 db 同物化根——重启后新服务）→ 启动对账
-    let restarted = SkillAdminService::new(db, SkillSection::default(), root.clone());
+    let restarted = SkillAdminService::new(db, SkillSection::default(), root.path().to_path_buf());
     restarted
         .reconcile()
         .await
@@ -449,9 +474,14 @@ async fn e2e_reconcile_converges_across_restart() {
     assert_eq!(restored, content, "对账重写应逐字节等值 DB content");
 
     // toolset 恢复完整：Some + 三核心工具 + list_skills 列出（cluster 多节点收敛语义实证）
-    let out = build_skill_toolset(&root, tenant, snapshot_registry(), &SkillSection::default())
-        .await
-        .unwrap_or_else(|e| panic!("重建装载不应报错: {e}"));
+    let out = build_skill_toolset(
+        root.path(),
+        tenant,
+        snapshot_registry(),
+        &SkillSection::default(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("重建装载不应报错: {e}"));
     let toolset = out.unwrap_or_else(|| panic!("对账后 toolset 应恢复完整"));
     let ctx = Arc::new(FakeCtx::new());
     let tools = toolset

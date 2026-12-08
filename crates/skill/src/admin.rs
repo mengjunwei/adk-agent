@@ -277,9 +277,10 @@ impl SkillAdminService {
                 // 互补删除：更行失败回滚刚写的物化文件（条件与上方写穿一致）。
                 // 次生效应（终审 T2 M-2 登记）：启用行原文件已被 write_file 覆盖，
                 // 此处 quiet 删除后 DB 行仍是旧 content + enabled=true——出现
-                // 「启用行暂无物化文件」窗口，文件内容不可逆（旧文件已被覆盖）。
-                // 兜底：启动对账 reconcile（DB 权威）按行重写物化，重启自愈；
-                // tmp+rename 原子写属行为变更，留后续批次评估
+                // 「启用行暂无物化文件」窗口（write_file 成功后更行失败才走到）。
+                // 兜底：启动对账 reconcile（DB 权威）按行重写物化，重启自愈。
+                // 原子写已落地（tmp+rename）：write_file 内部失败不会破坏旧目标，
+                // 窗口仅剩「覆盖成功后更行失败」一态，半截内容可见面已消除。
                 if final_enabled && (content_changed || !m.enabled) {
                     self.remove_file_quiet(tenant_id, &m.slug).await;
                 }
@@ -364,12 +365,31 @@ impl SkillAdminService {
     // ===== 物化写穿原语 =====
 
     /// 写物化文件（父目录幂等创建；全文以 DB 行 content 为准逐字节落盘）。
+    ///
+    /// 原子写（终审 T2 M-2 落地）：同目录临时文件写全 → `persist` 原子改名落位
+    /// ——读侧（runtime 装载 / reconcile 比对）不会观察到半截内容窗口。
+    /// Windows 语义：`NamedTempFile::persist` 以 MOVEFILE_REPLACE_EXISTING 落位，
+    /// 覆盖已存在目标与 POSIX rename 等价；persist 失败时临时文件随 drop 清理，
+    /// 目标保持旧内容（失败路径不破坏既有物化面）。临时文件带 `.skill-tmp-`
+    /// 前缀，异常残留可辨识（正常路径 persist/drop 双向消费不残留）。
     async fn write_file(&self, tenant_id: Uuid, slug: &str, content: &str) -> AppResult<()> {
         let dir = self.tenant_dir(tenant_id);
         tokio::fs::create_dir_all(&dir).await.map_err(io_err)?;
-        tokio::fs::write(self.materialized_path(tenant_id, slug), content)
-            .await
-            .map_err(io_err)
+        // 临时文件与目标同目录（同卷 rename 才原子）；内容 KB 级，同步写即可
+        let tmp = tempfile::Builder::new()
+            .prefix(".skill-tmp-")
+            .tempfile_in(&dir)
+            .map_err(io_err)?;
+        {
+            use std::io::Write as _;
+            let mut f = tmp.as_file();
+            f.write_all(content.as_bytes()).map_err(io_err)?;
+            f.flush().map_err(io_err)?;
+            f.sync_all().map_err(io_err)?;
+        }
+        tmp.persist(self.materialized_path(tenant_id, slug))
+            .map(|_| ())
+            .map_err(|e| io_err(e.error))
     }
 
     /// 静默删物化文件：NotFound 视为已达成；其余失败 warn 留痕（残留孤儿由

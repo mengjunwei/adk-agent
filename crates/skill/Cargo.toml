@@ -31,6 +31,7 @@ tokio.workspace = true            # 异步 fs 物化写穿
 tracing.workspace = true          # reconcile 对账逐条告警（只记 slug，不记全文）
 serde_json.workspace = true       # 冗余 JSON 列 tags/allowed_tools/refs 编解码
 wire.workspace = true             # SkillDto 协议投影（Task 4：to_dto 映射落本 crate——wire 纯协议 crate）
+tempfile.workspace = true         # 物化写穿原子落盘（tmp+rename：NamedTempFile::persist，终审 T2 M-2）
 
 [dev-dependencies]
 async-trait.workspace = true      # 测试假 ctx（ReadonlyContext/ToolContext）trait impl 宏
