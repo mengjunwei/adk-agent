@@ -1,4 +1,5 @@
 //! 会话域：配置合并 / 两段式删除（archive→purge，事件级联在应用层）/ fork 前缀零复制。
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
     QuerySelect, Set, TransactionTrait,
@@ -92,6 +93,14 @@ impl SessionService {
         let mut q = db_entities::sessions::Entity::find()
             .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
             .filter(db_entities::sessions::Column::ArchivedAt.is_null())
+            // 子代理子会话不出用户列表（spawn 内部会话泄漏——用户反馈）：spawn 链
+            // create 时对 subagent- 前缀 session_id 注入 settings.ctx_origin 标记
+            // （session-store create 稳态落库），此处 json_extract 过滤。唯一消费方
+            // 是本会话列表（goal/子代理按 id 直取不走 list）；存量行由一次性运维
+            // UPDATE 补标。
+            .filter(Expr::cust(
+                "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+            ))
             .order_by_desc(db_entities::sessions::Column::LastActiveAt)
             .limit(limit);
         if let Some(owner) = owner {
