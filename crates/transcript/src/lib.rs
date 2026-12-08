@@ -38,6 +38,9 @@ impl EventKind {
     pub const RUN_ERROR: i16 = 13;
     pub const RUN_INTERRUPTED: i16 = 14;
     pub const APPROVAL_REQUESTED: i16 = 15;
+    /// 审批/ask 等待项终态（后端联动批 6：TTL 超时自动拒绝落库行——回放侧
+    /// 交互卡终态同源；meta {functionCallId, tool, outcome}）
+    pub const APPROVAL_RESOLVED: i16 = 16;
 }
 
 /// 角色（设计 §2.2 session_events.role）。

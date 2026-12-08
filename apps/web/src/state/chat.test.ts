@@ -2214,3 +2214,87 @@ describe('approve 契约粒度扩展（后端联动批 1）：suggestions 透传
     }
   });
 });
+
+describe('审批超时终态推送（后端联动批 6）：approval_resolved 消费', () => {
+  it('exec 超时：交互卡落「审批超时，已自动拒绝」denied 终态 + pendingApproval 清理', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, {
+      type: 'approval_requested',
+      runId: 'r-1',
+      functionCallId: 'call-to',
+      tool: 'shell',
+      preview: '{"command":"cargo test"}',
+      suggestions: [],
+    });
+    expect(s.pendingApproval?.callId).toBe('call-to');
+    s = applySseEvent(s, {
+      type: 'approval_resolved',
+      functionCallId: 'call-to',
+      tool: 'shell',
+      outcome: 'timeout',
+    });
+    const card = s.items[0];
+    expect(card?.kind).toBe('interaction');
+    if (card?.kind === 'interaction') {
+      expect(card.phase).toBe('settled');
+      expect(card.decision).toBe('denied');
+      expect(card.resultSummary).toBe('审批超时，已自动拒绝');
+    }
+    expect(s.pendingApproval).toBeNull();
+  });
+
+  it('ask 超时：文案分流「等待回答超时，已自动继续」', () => {
+    let s = applySseEvent(empty, {
+      type: 'approval_requested',
+      runId: 'r-1',
+      functionCallId: 'call-ask',
+      tool: 'ask_user',
+      preview: '{"question":"几点开会？"}',
+      suggestions: [],
+    });
+    s = applySseEvent(s, {
+      type: 'approval_resolved',
+      functionCallId: 'call-ask',
+      tool: 'ask_user',
+      outcome: 'timeout',
+    });
+    const card = s.items[0];
+    if (card?.kind === 'interaction') {
+      expect(card.decision).toBe('denied');
+      expect(card.resultSummary).toBe('等待回答超时，已自动继续');
+    }
+  });
+
+  it('回放侧 approval_resolved 落库行：恢复卡落 denied 终态（刷新后不回退等待态）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'approval_requested',
+        role: 4,
+        text: 'shell',
+        meta: { functionCallId: 'call-rp', args: { command: 'cargo test' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'approval_resolved',
+        role: 3,
+        text: '审批超时，已自动拒绝（timeout auto-deny）',
+        meta: { functionCallId: 'call-rp', tool: 'shell', outcome: 'timeout' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:16:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const card = items[0];
+    expect(card?.kind).toBe('interaction');
+    if (card?.kind === 'interaction') {
+      expect(card.phase).toBe('settled');
+      expect(card.decision).toBe('denied');
+      expect(card.resultSummary).toContain('审批超时');
+    }
+  });
+});

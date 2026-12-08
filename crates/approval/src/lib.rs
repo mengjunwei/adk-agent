@@ -807,11 +807,11 @@ impl ApprovalGateImpl {
         Ok(None)
     }
 
-    /// 等待表 TTL 惰性回收（库形态，ledger ⑦）：created_at 超过 WAITING_TTL_SECS 的
-    /// 行连同 ask 文本通道一并移除（sender drop → wait_answer 收 Closed）。写入期
-    /// 调用（record_pending 首步）；两步 SELECT/DELETE 之间的窗口只影响通道关闭时点。
-    async fn expire_stale_rows(&self) -> AppResult<()> {
-        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(WAITING_TTL_SECS);
+
+/// 等待表 TTL 惰性回收（库形态，ledger ⑦）：created_at 超过 WAITING_TTL_SECS 的
+/// 行连同 ask 文本通道一并移除（sender drop → wait_answer 收 Closed）。写入期
+/// 调用（record_pending 首步）；两步 SELECT/DELETE 之间的窗口只影响通道关闭时点。
+async fn expire_stale_rows(&self) -> AppResult<()> {        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(WAITING_TTL_SECS);
         let stale = db_entities::approval_pending::Entity::find()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_pending::Column::CreatedAt.lt(cutoff))
@@ -849,6 +849,80 @@ impl ApprovalGateImpl {
 /// 重入对重启前登记的 pending 仍生效）。回填/取走均为单行条件 UPDATE（CAS）：
 /// 写决定 `WHERE decision_json IS NULL`（已决幂等 false）、取决定
 /// `WHERE decision_json IS NOT NULL`（二次 None 幂等）——行级原子防重复消费。
+/// 超时终态扫描结果（后端联动批 6）：TTL 到期未决行的送达面——域层写 Deny 决定
+/// （超时自动拒绝，模型侧自动继续），装配层拿行发 SSE 超时事件 + 落 transcript 行
+/// + wake 停靠轮。
+#[derive(Debug, Clone)]
+pub struct ExpiredApproval {
+    pub session_id: Uuid,
+    /// function_call_id（SSE 事件与前端交互卡寻址统一键）
+    pub function_call_id: String,
+    pub tool: String,
+    /// 超时自动拒绝语义文案（模型可见 reason——与事件 outcome=timeout 同源）
+    pub reason: String,
+}
+
+impl ApprovalGateImpl {
+    /// 超时终态扫描（后端联动批 6，装配层周期任务消费）：TTL 到期的**未决**行
+    /// 逐个写 Deny 决定（`decide_by_call` CAS——"审批超时，已自动拒绝"语义：
+    /// 桥轮询窗内的工具/ask 等待者经 take_decision 取走自动继续；停靠轮经恢复
+    /// 轮消费）。**行保留**（decision_json 非 NULL——等待者取走的决定面），
+    /// 已决行与未到期行不动；行终局清理归既有面（cancel_pending / run 收尾 /
+    /// 写入期惰性回收的已决保护）。
+    ///
+    /// 与 [`Self::expire_stale_rows`]（写入期惰性回收，已决保护保留）互补：
+    /// 本方法把"静默删行"升级为"超时决定 + 事件面送达"；两者条件重叠无害
+    /// （本方法先行的行已删、写过的行已决——惰性回收天然跳过）。
+    ///
+    /// 单行决定失败（并发取走/清理——CAS false）跳过不删不报（行归既有清理面）；
+    /// 查询失败透传（装配层任务 warn 兜底）。
+    pub async fn expire_due_rows(&self) -> AppResult<Vec<ExpiredApproval>> {
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(WAITING_TTL_SECS);
+        let stale = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(db_entities::approval_pending::Column::CreatedAt.lt(cutoff))
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
+            .all(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        let mut expired = Vec::new();
+        for row in stale {
+            let reason = if row.tool == "ask_user" {
+                "等待回答超时，已自动继续（timeout auto-continue）".to_string()
+            } else {
+                "审批超时，已自动拒绝（timeout auto-deny）".to_string()
+            };
+            let decision = ApprovalDecision::Deny { reason: reason.clone() };
+            match ApprovalStore::decide_by_call(self, &row.function_call_id, decision).await {
+                Ok(true) => {
+                    // 决定已送达（CAS 命中）→ **行保留**（decision_json 非 NULL）：
+                    // 桥轮询窗内的等待者经 take_decision 取走消费（take 清决定位，
+                    // 行回未决后由既有清场面——cancel_pending/run 收尾/惰性回收——
+                    // 收口）；ask 文本通道关闭（sender drop → wait_answer 收 Closed
+                    // ——ask 超时的等待者同步解除挂起）
+                    {
+                        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+                        t.answer_channels.remove(&row.id);
+                    }
+                    expired.push(ExpiredApproval {
+                        session_id: row.session_id,
+                        function_call_id: row.function_call_id,
+                        tool: row.tool,
+                        reason,
+                    });
+                }
+                Ok(false) => {
+                    // 并发取走/已清场：跳过（行归既有清理面——写入期惰性回收/取消）
+                }
+                Err(e) => {
+                    tracing::warn!(call_id = %row.function_call_id, error = %e, "超时 Deny 写入失败（本行跳过，下轮重扫）");
+                }
+            }
+        }
+        Ok(expired)
+    }
+}
+
 #[async_trait::async_trait]
 impl ApprovalStore for ApprovalGateImpl {
     async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()> {

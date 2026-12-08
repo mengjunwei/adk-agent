@@ -123,4 +123,17 @@ pub enum SseEvent {
     SubagentWaitingApproval {
         subagent: SubagentSnapshot,
     },
+    /// 审批/ask 等待项终态推送（后端联动批 6）：等待表 TTL 到期的超时终态——
+    /// outcome 恒 "timeout"（超时自动拒绝 = 模型侧收到 Deny 自动继续；参照实现
+    /// SHELL_APPROVAL_RESOLVED timeout 同语义「因审批超时已被拒绝」）。approved/
+    /// denied 走既有通道（tool_call_finished 落定）不产本变体。事件同步落
+    /// session_events（kind=approval_resolved）——回放侧交互卡终态同源。加变体
+    /// 协议流程：PROTOCOL_VERSION bump + 未知 type 一律忽略的前端约定覆盖。
+    ApprovalResolved {
+        function_call_id: String,
+        tool: String,
+        /// 终态类别：本批恒 "timeout"（枚举串前向兼容——后续 approved/denied
+        /// 显式终态扩展时旧客户端未知值忽略）
+        outcome: String,
+    },
 }

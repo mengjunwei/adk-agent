@@ -6,6 +6,7 @@
 //! 夹具沿 audit_test.rs 惯例：临时文件 SQLite DSN（db-core 读写双池，内存库不可用）、
 //! 迁移建全表、内存等待表。
 use approval::{ApprovalGateImpl, Verdict};
+use sea_orm::{ConnectionTrait, Statement, Value};
 use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
 use uuid::Uuid;
 
@@ -1156,4 +1157,87 @@ async fn record_pending_undecided_entry_still_replaces() {
         .unwrap_or(false),
         "新条目活跃可回填"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 超时终态扫描（后端联动批 6）：expire_due_rows——TTL 到期未决行写 Deny 决定
+// + 删行 + 返回送达面；未到期行与已决行不动
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn expire_due_rows_denies_and_removes_stale_pending() {
+    let (gate, tenant, session) = setup().await;
+    // 三行先登记（record_pending 首步的写入期惰性回收会删"登记时刻即过期"的行
+    // ——过期态在全部登记完成后再注入，绕开惰性回收）
+    for call in ["call-expired", "call-fresh", "call-decided"] {
+        ApprovalStore::record_pending(&gate, pending_req(tenant, session, call))
+            .await
+            .unwrap_or_else(|e| panic!("登记失败: {e}"));
+    }
+    // 已决行：写决定（Approve——已决保护，扫描不动）
+    ApprovalStore::decide_by_call(
+        &gate,
+        "call-decided",
+        ApprovalDecision::Approve { answer: None },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("decide 失败: {e}"));
+    // 过期态注入：expired/decided 两行拨旧至 16 分钟前（参数绑定形态——与查询侧
+    // 绑定同形，字符串比较才可比）；fresh 行保持现在
+    for call in ["call-expired", "call-decided"] {
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(16 * 60);
+        let stmt = Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Sqlite,
+            "UPDATE approval_pending SET created_at = ?1 WHERE function_call_id = ?2",
+            [
+                Value::ChronoDateTimeUtc(Some(cutoff)),
+                Value::String(Some(call.into())),
+            ],
+        );
+        gate.db_for_test()
+            .conn()
+            .execute_raw(stmt)
+            .await
+            .unwrap_or_else(|e| panic!("拨旧失败: {e}"));
+    }
+
+    let expired = gate
+        .expire_due_rows()
+        .await
+        .unwrap_or_else(|e| panic!("expire_due_rows 失败: {e}"));
+
+    // 送达面恰一条（过期未决行）
+    assert_eq!(expired.len(), 1, "恰送达过期未决行一条：{expired:?}");
+    let hit = &expired[0];
+    assert_eq!(hit.function_call_id, "call-expired");
+    assert_eq!(hit.session_id, session);
+    assert!(hit.reason.contains("timeout"), "reason 携带超时语义：{}", hit.reason);
+
+    // Deny 决定已写（决定面送达——工具/ask 等待者可消费自动继续）
+    let taken = ApprovalStore::take_decision(&gate, "call-expired")
+        .await
+        .unwrap_or_else(|e| panic!("take 失败: {e}"));
+    match taken {
+        Some(ApprovalDecision::Deny { reason }) => {
+            assert!(reason.contains("timeout"), "Deny reason 语义：{reason}");
+        }
+        other => panic!("应为 Deny 决定，实际 {other:?}"),
+    }
+
+    // 行面收敛：三行全保留（写决定不删行——决定面是等待者的取走面；行终局
+    // 清理归 cancel_pending/run 收尾/惰性回收既有面）
+    let listed = ApprovalStore::list_pending(&gate, tenant, Some(session))
+        .await
+        .unwrap_or_else(|e| panic!("list 失败: {e}"));
+    let call_ids: Vec<_> = listed.iter().map(|r| r.function_call_id.as_str()).collect();
+    assert_eq!(call_ids.len(), 3, "三行全保留：{call_ids:?}");
+
+    // 重复扫描：expired 行 take 后决定位已清（回未决 + 过期）→ 再次 Deny 写入
+    // 送达；已决行（decided）与活跃行不重复送达——每轮只对"过期且未决"行行动
+    let again = gate
+        .expire_due_rows()
+        .await
+        .unwrap_or_else(|e| panic!("expire_due_rows 失败: {e}"));
+    assert_eq!(again.len(), 1, "重复扫描只送达到期未决行：{again:?}");
+    assert_eq!(again[0].function_call_id, "call-expired");
 }

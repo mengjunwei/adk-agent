@@ -22,7 +22,7 @@ use adk_core::{
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
-use adk_session::{CreateRequest, GetRequest, ListRequest, SessionService as _, SqliteRunStore};
+use adk_session::{CreateRequest, GetRequest, SessionService as _, SqliteRunStore};
 use config::StorageSection;
 use config::SubagentSection;
 use futures::StreamExt;
@@ -330,18 +330,24 @@ async fn runs_of(fx: &Fixture, session_id: &str) -> Vec<adk_core::RunRecord> {
 /// 数 (tenant, user) 名下未归档会话数（session-store list 过滤口径）——夹具不建
 /// 父会话，计数即子会话数（重放孤儿子会话检测面）。
 async fn count_sessions(fx: &Fixture) -> usize {
-    let sessions = must_adk(
-        fx.sessions
-            .list(ListRequest {
-                app_name: fx.tenant.to_string(),
-                user_id: fx.user.to_string(),
-                limit: None,
-                offset: None,
-            })
-            .await,
-        "sessions list",
-    );
-    sessions.len()
+    // 直查 sessions 表行数（tenant+owner 过滤）——afa131c 起子代理子会话经
+    // ctx_origin 标记被 sessions.list 用户列表过滤排除（产品语义：spawn 内部
+    // 会话不泄漏用户列表），断言"子会话行存在/不重复 carve"须绕过列表过滤面
+    use sea_orm::{ConnectionTrait, Statement, Value};
+    let rows = fx
+        .db
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT id FROM sessions WHERE tenant_id = ?1 AND owner_user_id = ?2",
+            [
+                Value::Uuid(Some(fx.tenant)),
+                Value::Uuid(Some(fx.user)),
+            ],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("sessions 行数查询失败: {e}"));
+    rows.len()
 }
 
 // ---------------------------------------------------------------------------

@@ -14,4 +14,9 @@ export type SseEvent = { "type": "run_started", runId: string, } | { "type": "ru
  * exit 码徽标、screenshot 图片——此前只在回放路径可得）。加字段非破坏
  * 不 bump PROTOCOL_VERSION（旧客户端未知字段忽略）。
  */
-response: JsonValue, } | { "type": "approval_requested", runId: string, functionCallId: string, tool: string, preview: string, suggestions: Array<ApprovalSuggestion>, } | { "type": "context_usage", used: bigint, window: bigint, breakdown: Array<ContextBreakdownItem>, } | { "type": "context_compacted", usedBefore: bigint, usedAfter: bigint, } | { "type": "artifact_created", objectKey: string, digest: string, } | { "type": "steer_accepted", note: string, } | { "type": "goal_updated", goal: GoalSnapshot, } | { "type": "board_message_arrived", fromSession: string, channel: string, preview: string, } | { "type": "subagent_started", subagent: SubagentSnapshot, } | { "type": "subagent_finished", subagent: SubagentSnapshot, } | { "type": "subagent_waiting_approval", subagent: SubagentSnapshot, };
+response: JsonValue, } | { "type": "approval_requested", runId: string, functionCallId: string, tool: string, preview: string, suggestions: Array<ApprovalSuggestion>, } | { "type": "context_usage", used: bigint, window: bigint, breakdown: Array<ContextBreakdownItem>, } | { "type": "context_compacted", usedBefore: bigint, usedAfter: bigint, } | { "type": "artifact_created", objectKey: string, digest: string, } | { "type": "steer_accepted", note: string, } | { "type": "goal_updated", goal: GoalSnapshot, } | { "type": "board_message_arrived", fromSession: string, channel: string, preview: string, } | { "type": "subagent_started", subagent: SubagentSnapshot, } | { "type": "subagent_finished", subagent: SubagentSnapshot, } | { "type": "subagent_waiting_approval", subagent: SubagentSnapshot, } | { "type": "approval_resolved", functionCallId: string, tool: string, 
+/**
+ * 终态类别：本批恒 "timeout"（枚举串前向兼容——后续 approved/denied
+ * 显式终态扩展时旧客户端未知值忽略）
+ */
+outcome: string, };

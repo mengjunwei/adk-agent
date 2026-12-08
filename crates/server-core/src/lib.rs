@@ -160,6 +160,17 @@ async fn serve_solo(
         goal_assembly.as_ref().map(|a| a.runs.clone()),
         shutdown.clone(),
     );
+    // 审批超时终态扫描任务（后端联动批 6）：等待表 TTL 到期的未决行写 Deny 决定
+    // （超时自动拒绝/自动继续）+ SSE 超时事件 + transcript 落库行 + wake 停靠轮。
+    // goal 装配产物可给出 wake 面（lifecycle）——停靠轮决定后自动恢复。
+    spawn_approval_expiry_scan(
+        ds.approval_gate.clone(),
+        ds.bus.clone(),
+        db.as_ref().clone(),
+        ds.storage.clone(),
+        goal_assembly.as_ref().map(|a| a.lifecycle.clone()),
+        shutdown.clone(),
+    );
     let state = assemble_http_state(
         &cfg,
         Arc::clone(&db),
@@ -1507,6 +1518,101 @@ async fn connect_run_store_for_profile(
             .await
         }
     }
+}
+
+/// 审批超时终态扫描任务（后端联动批 6）：等待表 TTL 到期的未决行周期扫描——
+/// 域层 [`approval::ApprovalGateImpl::expire_due_rows`] 写 Deny 决定（超时自动
+/// 拒绝/ask 自动继续）后，装配层对每行三路送达：
+/// ① SSE `ApprovalResolved{outcome:"timeout"}` 推 session 通道（前端交互卡落
+///    「审批超时，已自动拒绝」/「等待回答超时」终态）；
+/// ② transcript 落 `approval_resolved` 行（kind=APPROVAL_RESOLVED——回放侧交互
+///    卡终态同源，刷新后不回退"等待审批"误导态）；
+/// ③ goal 停靠轮 wake（lifecycle 可用时——决定已写，恢复轮自动消费 Deny 继续，
+///    对齐参照实现"未回答，已自动继续"语义）。
+///
+/// 扫描周期 60s（TTL 15 分钟的巡检粒度——最坏延迟 TTL+60s，审批等待面可接受）。
+/// 任务失败（域扫描 Err）退避不崩循环；SSE/落库/wake 单路失败仅 warn（决定面
+/// 已写——事件面是通知旁路，下次重进经 GET/回放收敛）。solo profile 挂载；
+/// approval gate 恒在（agent/auth/approval 恒开）。
+fn spawn_approval_expiry_scan(
+    gate: std::sync::Arc<approval::ApprovalGateImpl>,
+    bus: bus::EventBus,
+    db: db_core::Database,
+    storage: storage::ObjectStorage,
+    lifecycle: Option<std::sync::Arc<goal::GoalLifecycle>>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let transcript = transcript::TranscriptStore::new(db, storage);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tick.tick() => {
+                    let expired = match gate.expire_due_rows().await {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            tracing::warn!(error = %error, "审批超时扫描失败（退避重试）");
+                            continue;
+                        }
+                    };
+                    for row in expired {
+                        let session = match uuid::Uuid::parse_str(&row.session_id.to_string()) {
+                            Ok(sid) => sid,
+                            Err(_) => continue,
+                        };
+                        // ① SSE 超时事件（publish_session_event 同 BusGoalSink 旁路形态）
+                        let event = wire::SseEvent::ApprovalResolved {
+                            function_call_id: row.function_call_id.clone(),
+                            tool: row.tool.clone(),
+                            outcome: "timeout".into(),
+                        };
+                        if let Err(error) = bus.publish_session_event(session, event).await {
+                            tracing::warn!(error = %error, call_id = %row.function_call_id, "超时事件发布失败（决定面已写，旁路）");
+                        }
+                        // ② transcript 落库行（回放同源）
+                        let mut events = vec![transcript::NewSessionEvent {
+                            kind: transcript::EventKind::APPROVAL_RESOLVED,
+                            role: Some(transcript::EventRole::SYSTEM),
+                            agent_path: String::new(),
+                            text: Some(row.reason.clone()),
+                            content_ref: None,
+                            content_digest: None,
+                            meta: Some(serde_json::json!({
+                                "functionCallId": row.function_call_id,
+                                "tool": row.tool,
+                                "outcome": "timeout",
+                            })),
+                            input_tokens: None,
+                            output_tokens: None,
+                        }];
+                        if let Err(error) = transcript.append(session, &mut events).await {
+                            tracing::warn!(error = %error, call_id = %row.function_call_id, "超时落库行写入失败（回放兜底缺席）");
+                        }
+                        // ③ goal 停靠轮 wake（决定已写，恢复轮消费 Deny 自动继续）
+                        if let Some(lifecycle) = &lifecycle {
+                            match lifecycle.wake_session_parked(&session.to_string()).await {
+                                Ok(n) if n > 0 => {
+                                    tracing::info!(session = %session, woken = n, "审批超时决定后唤醒停靠轮");
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    tracing::warn!(error = %error, session = %session, "审批超时后唤醒停靠轮失败（wait 档自然恢复兜底）");
+                                }
+                            }
+                        }
+                        tracing::info!(
+                            session = %session,
+                            call_id = %row.function_call_id,
+                            tool = %row.tool,
+                            "审批等待项 TTL 超时：Deny 已写 + 事件已送达"
+                        );
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// 生产 goal Runner 工厂（每 worker 独建 Runner；模型装配期解析一次——goal worker

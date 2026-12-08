@@ -13,7 +13,9 @@ pub mod sse;
 /// `subagent_waiting_approval`（subagent P3 Task 4，统一全快照字段——前端无推断）。
 /// skill 域（二期 skill P2）纯 REST 管理 API 无 SSE 变体——**不 bump**（skill
 /// DTO 只经 REST 回读，Task 4 `protocol_version_unchanged` 反向断言锁定）。
-pub const PROTOCOL_VERSION: u32 = 4;
+/// v5（后端联动批 6）：新增 ApprovalResolved 变体（审批/ask 等待表 TTL 超时
+/// 终态推送——超时自动拒绝 + 回放落库行 kind=approval_resolved）。
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// health capabilities 能力名常量：goal 无人值守（装配在 server-core Task 9 接线，
 /// `GoalSection.enabled` 时上报；disabled 时全链零装配、capabilities 不带 goal）。

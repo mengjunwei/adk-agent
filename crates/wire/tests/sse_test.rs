@@ -225,7 +225,29 @@ fn util_id_for_test() -> String {
 
 #[test]
 fn protocol_version_is_current() {
-    // 断言随协议 bump 同步（v2→v3 df87908→v4 239fb30 子代理三变体——历史漏改两次，
+    // 断言随协议 bump 同步（v4→v5 后端联动批 6 ApprovalResolved——历史漏改两次，
     // 更名 protocol_version_is_current 防止下次 bump 再漏改函数名）
-    assert_eq!(wire::PROTOCOL_VERSION, 4u32);
+    assert_eq!(wire::PROTOCOL_VERSION, 5u32);
+}
+
+#[test]
+fn approval_resolved_serializes_camel_case() {
+    // 后端联动批 6：审批/ask 等待项超时终态变体（协议 v5）
+    let e = SseEvent::ApprovalResolved {
+        function_call_id: "call-1".into(),
+        tool: "shell".into(),
+        outcome: "timeout".into(),
+    };
+    let j = serde_json::to_value(&e).unwrap_or_default();
+    assert_eq!(j["type"], "approval_resolved");
+    assert_eq!(j["functionCallId"], "call-1", "字段 camelCase");
+    assert_eq!(j["outcome"], "timeout");
+    // 前端消费面：反序列化回读同型
+    let back: SseEvent = serde_json::from_value(j).unwrap_or(SseEvent::TextDelta {
+        delta: String::new(),
+    });
+    assert!(
+        matches!(back, SseEvent::ApprovalResolved { ref outcome, .. } if outcome == "timeout"),
+        "回读同型：{back:?}"
+    );
 }

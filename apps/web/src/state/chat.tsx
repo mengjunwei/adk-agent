@@ -23,6 +23,7 @@ import {
   modelSwitchOf,
 } from '@/utils/replayRows';
 import {
+  ASK_USER_TOOL,
   decisionOfResponse,
   deniedByText,
   extractPrompt,
@@ -526,6 +527,33 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         },
       };
     }
+    case 'approval_resolved': {
+      // 审批/ask 等待项超时终态（后端联动批 6）：等待表 TTL 到期——服务端已写
+      // Deny 决定（超时自动拒绝，模型侧自动继续），交互卡按 tool 分文案落
+      // denied 终态（不再回退 held 误导态）；pendingApproval 同步清理（等待表
+      // 行已删，恢复拉取自然归空——本地即时清防重复寻址）
+      const timeoutSummary =
+        event.tool === ASK_USER_TOOL ? '等待回答超时，已自动继续' : '审批超时，已自动拒绝';
+      const items = state.items.map((it) =>
+        it.kind === 'interaction' &&
+        it.callId === event.functionCallId &&
+        (it.phase === 'pending' || it.phase === 'held')
+          ? {
+              ...it,
+              phase: 'settled' as const,
+              decision: 'denied' as const,
+              resultSummary: timeoutSummary,
+              resultIsError: true,
+            }
+          : it,
+      );
+      return {
+        ...state,
+        items,
+        pendingApproval:
+          state.pendingApproval?.callId === event.functionCallId ? null : state.pendingApproval,
+      };
+    }
     case 'context_usage':
       // 七桶分解整体替换（run 内每帧携带同一测量快照——幂等覆盖）；bigint 归一
       return {
@@ -1016,13 +1044,15 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             callId,
             tool: deriveToolLabel(ev.text ?? '', argsText),
             type: interactionTypeOf(ev.text ?? ''),
-            phase: 'unknown',
+            // 证据已含终局（approval_resolved 超时行先行——后端联动批 6）落
+            // settled denied；否则 unknown 灰态（等待表标注后升级 pending 交互态）
+            phase: ce.settled ? 'settled' : 'unknown',
             question: ce.question,
             command: ce.command,
-            decision: null,
+            decision: ce.settled ? ce.decision : null,
             answer: '',
-            resultSummary: '',
-            resultIsError: false,
+            resultSummary: ce.resultSummary,
+            resultIsError: ce.resultIsError,
             args: argsText || undefined,
             // 回放无 suggestions 通道（落库行 meta 不带）——exec 且命令可得时
             // 前端现算兜底（后端 approve 复核兜安全，offered-only 边界不前移）
@@ -1031,6 +1061,41 @@ export function replayToItems(events: EventDto[]): UiItem[] {
                 ? suggestRememberPrefixes(ce.command)
                 : [],
           });
+        }
+        break;
+      }
+      case 'approval_resolved': {
+        // 超时终态落库行（后端联动批 6）：审批证据 + denied 决定标记（超时自动
+        // 拒绝——tool_result 终局行随后的 denied 判定同向收敛，先到为准不翻转）。
+        // 已落卡就地更新（行序晚于 approval_requested——恢复卡已以 unknown 落位）
+        const m = (meta ?? {}) as Record<string, unknown>;
+        if (isPlaceholderConfirmation(ev.text) || isCodecRowMeta(meta)) break;
+        const callId = typeof m['functionCallId'] === 'string' ? m['functionCallId'] : '';
+        if (!callId) break;
+        const ce = evidenceOf(callId);
+        ce.approvalSeen = true;
+        if (!ce.tool) ce.tool = typeof m['tool'] === 'string' ? m['tool'] : '';
+        if (!ce.settled) {
+          ce.settled = true;
+          ce.decision = 'denied';
+          ce.resultSummary = ev.text ?? '审批超时，已自动拒绝';
+          ce.resultIsError = true;
+          // 已落 interaction 卡就地落终态（unknown/held → settled denied）
+          const idx = items.findIndex(
+            (it) => it.kind === 'interaction' && it.callId === callId,
+          );
+          if (idx !== -1) {
+            const target = items[idx];
+            if (target?.kind === 'interaction') {
+              items[idx] = {
+                ...target,
+                phase: 'settled',
+                decision: 'denied',
+                resultSummary: ce.resultSummary,
+                resultIsError: true,
+              };
+            }
+          }
         }
         break;
       }

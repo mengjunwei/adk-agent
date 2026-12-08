@@ -57,11 +57,12 @@ fn capability_skill_name() {
     assert_eq!(CAPABILITY_SKILL, "skill");
 }
 
-/// 反向断言（防误 bump）：skill 域纯 REST 无 SSE 变体，PROTOCOL_VERSION 必须停在 4。
+/// 反向断言（防误 bump）：skill 域纯 REST 无 SSE 变体，本域自身不驱动版本号
+/// ——版本随全协议变体面走（后端联动批 6 ApprovalResolved bump 至 5）。
 #[test]
 fn protocol_version_unchanged() {
     assert_eq!(
-        PROTOCOL_VERSION, 4,
-        "skill 域无 SSE 变体不得 bump 协议版本（加变体才 bump）"
+        PROTOCOL_VERSION, 5,
+        "版本由加变体面统一驱动（skill 域自身无变体不单独 bump）"
     );
 }

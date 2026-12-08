@@ -17,6 +17,7 @@ mysql = ["db-core/mysql", "db-entities/mysql"]
 postgres = ["db-core/postgres", "db-entities/postgres"]
 
 [dependencies]
+tracing.workspace = true
 util.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
