@@ -471,8 +471,9 @@ pub(crate) async fn build_domain_services(
         }
         // kill switch 关——三断面全零
         Ok(None) => (None, false),
-        // 配置级故障已在 assemble_skill 内 panic（build_schedule_store 同款纪律）；
-        // 此臂为不可达兜底——防御性零装配零上报不带病运行
+        // 模块门兜底（非死分支断言）：配置级故障在 assemble_skill 内已 panic，
+        // 本臂属防御形态——装配失败零装配零上报不带病运行（签名对齐
+        // goal/subagent 装配函数族所需，语义见 assemble_skill # Errors）
         Err(e) => {
             tracing::warn!(error = %e, "skill 装配失败，零装配零上报");
             (None, false)
