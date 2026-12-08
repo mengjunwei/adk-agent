@@ -817,6 +817,85 @@ impl goal::GoalEventSink for BusGoalSink {
     }
 }
 
+/// 子 run 运行期快照节流推送面（评审 I-5）：goal worker pump 的工具事件（含
+/// FunctionCall/FunctionResponse parts 的内核事件）挂 `SubagentRunning` 变体
+/// 推送——claim 时点的 running 快照里子会话尚无工具事件（currentTool 必 None），
+/// 整个运行期原无任何后续推送，卡片「当前: xxx」/「N 工具」/diffStats 静止到
+/// waiting/finished 或 GET 回读。同子代理节流窗内只推一次（codec 行一轮多 parts
+/// 折叠为一次快照）；统计面（toolCount/currentTool/diffStats）由 BusSubagentSink
+/// 统一派生（与 REST 回读同源，I-2 全量循环拉全生效）。
+struct SubagentProgressPush {
+    launches: Arc<subagent::LaunchStore>,
+    runs: Arc<dyn adk_core::DurableRunStore>,
+    sink: Arc<dyn subagent::SubagentEventSink>,
+    /// 同子代理两次推送最小间隔（工具事件粒度本身不高——1s 折叠足够 live 感）。
+    min_interval: std::time::Duration,
+    /// 每子代理上次推送时刻（进程内节流态——重启归零无害，推送面尽力而为）。
+    last_push: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl SubagentProgressPush {
+    /// 子会话轮工具事件 → 运行期快照节流推送（fire-and-forget——旁路推送不中断
+    /// pump，BusSubagentSink 同款纪律）。
+    fn push_if_due(&self, ctx: &goal::RunContext, event: &adk_core::Event) {
+        // 子会话轮判别：session_id 带 `subagent-` 前缀（goal/notice 轮零命中）
+        let Some(id) = ctx
+            .session_id
+            .as_deref()
+            .and_then(|s| s.strip_prefix("subagent-"))
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        // 工具事件判别：FunctionCall/FunctionResponse parts 任一存在（文本/思考
+        // /用量类事件不触发——推送面只挂工具链）
+        let is_tool_event = event.llm_response.content.as_ref().is_some_and(|c| {
+            c.parts.iter().any(|p| {
+                matches!(
+                    p,
+                    adk_core::Part::FunctionCall { .. } | adk_core::Part::FunctionResponse { .. }
+                )
+            })
+        });
+        if !is_tool_event {
+            return;
+        }
+        // 节流：窗内直接跳过（spawn 前判定——不发无效任务）
+        {
+            let mut last = self.last_push.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            if let Some(t) = last.get(id) && now.duration_since(*t) < self.min_interval {
+                return;
+            }
+            last.insert(id.to_string(), now);
+        }
+        // 派生 record（launches+runs 事实源——BusSubagentSink::push 同款前置）再
+        // 推 running 变体；快照统计在 sink 实现内统一派生
+        let launches = self.launches.clone();
+        let runs = self.runs.clone();
+        let sink = self.sink.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let Some(row) = launches.get(&id).await.ok().flatten() else {
+                tracing::warn!(subagent = %id, "launch 登记行缺失，运行期快照推送跳过");
+                return;
+            };
+            let Ok(launch) = subagent::row_to_launch(&row) else {
+                tracing::warn!(subagent = %id, "launch 行重建失败，运行期快照推送跳过");
+                return;
+            };
+            let runs_list = runs
+                .list(adk_core::RunFilter::default().session_id(launch.session_id()))
+                .await
+                .unwrap_or_default();
+            let Some(record) = adk_core::SubagentRecord::from_runs(&launch, &runs_list) else {
+                return;
+            };
+            sink.on_running(&record);
+        });
+    }
+}
+
 /// 无人值守轮事件转发 adapter（登记项 5）：goal worker pump 的原始内核事件 →
 /// [`agent::translate::plan`] 翻译 → 只取工具过程/审批三类 SSE 变体
 /// （ToolCallStarted/ToolCallFinished/ApprovalRequested）→ bus session 通道发布
@@ -827,11 +906,18 @@ impl goal::GoalEventSink for BusGoalSink {
 /// 转发失败错误上抛，由 goal worker notify 兜底（warn 不中断 run 生命周期）。
 struct BusRunEventForwarder {
     bus: bus::EventBus,
+    /// 子 run 运行期快照推送面（评审 I-5）——None = subagent 未装配零行为变化。
+    progress: Option<SubagentProgressPush>,
 }
 
 #[async_trait::async_trait]
 impl goal::RunEventForwarder for BusRunEventForwarder {
     async fn on_event(&self, ctx: &goal::RunContext, event: &adk_core::Event) -> AppResult<()> {
+        // 子 run 运行期快照节流推送（评审 I-5）——先于既有转发：子会话轮
+        // session_id 带 `subagent-` 前缀，下方业务 UUID 解析本就静默早退
+        if let Some(progress) = &self.progress {
+            progress.push_if_due(ctx, event);
+        }
         // 会话定位（无人值守 run 必绑会话；缺/非法 UUID 静默跳过——不可达路径防御）
         let Some(session_id) = ctx
             .session_id
@@ -1078,6 +1164,7 @@ impl SubagentAssembly {
         SubagentWiring {
             activity_hook: self.activity_hook.clone(),
             launches: self.launches.clone(),
+            runs: self.runs.clone(),
             steerer: self.steerer.clone(),
             sink: self.sink.clone(),
             notice_max_chars: self.notice_max_chars,
@@ -1104,6 +1191,8 @@ pub struct SubagentWiring {
     pub activity_hook: Arc<dyn goal::RunActivityHook>,
     /// launch 登记存储（装饰器派生 record）。
     pub launches: Arc<subagent::LaunchStore>,
+    /// 子 run 本体存储（运行期快照推送的 record 派生源——评审 I-5）。
+    pub runs: Arc<dyn adk_core::DurableRunStore>,
     /// steering 聚合（notice 投递 Steered 臂）。
     pub steerer: Arc<dyn subagent::SessionSteerer>,
     /// 事件旁路 sink（装饰器 on_finished/on_approval_held 后置臂）。
@@ -1414,9 +1503,18 @@ pub async fn assemble_goal(
     };
     // 登记项 5：无人值守轮 SSE 转发通道注入（bus adapter——工具过程/审批三类变体
     // 经 translate 翻译后推 session 通道，前端在同一 SSE 流看到无人值守轮执行过程；
-    // lifecycle 侧 cfg 不带 forwarder——pump 只在 worker，运行参数不分派两份）
+    // lifecycle 侧 cfg 不带 forwarder——pump 只在 worker，运行参数不分派两份）。
+    // 评审 I-5：subagent 已装配时挂运行期快照节流推送面（子会话轮工具事件 →
+    // SubagentRunning 快照——currentTool 运行期 live 更新）
     let forwarder: Arc<dyn goal::RunEventForwarder> = Arc::new(BusRunEventForwarder {
         bus: input.bus.clone(),
+        progress: input.subagent.as_ref().map(|w| SubagentProgressPush {
+            launches: w.launches.clone(),
+            runs: w.runs.clone(),
+            sink: w.sink.clone(),
+            min_interval: std::time::Duration::from_secs(1),
+            last_push: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }),
     });
     let worker_cfg = worker_cfg.with_event_forwarder(forwarder);
     let mut workers = Vec::with_capacity(usize::try_from(section.workers).unwrap_or(1));
@@ -2638,7 +2736,7 @@ mod kv_memory_shim {
 
 #[cfg(test)]
 mod tests {
-    use super::cancel_active_sessions;
+    use super::{BusSubagentSink, SubagentProgressPush, cancel_active_sessions};
     use adk_session::SessionService as _;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
@@ -3581,5 +3679,317 @@ mod tests {
         fn master_key(&self) -> util::AppResult<[u8; 32]> {
             Ok([7u8; 32])
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 运行期快照节流推送（评审 I-5）：子会话轮工具事件挂 SubagentRunning 快照
+    // ——claim 后整个运行期原零推送（四变体时点间隙），卡片 currentTool/工具
+    // 计数静止。BusSubagentSink 真实现消费（统计面同源派生——toolCount/
+    // currentTool 帧内断言），节流窗 + 负例（文本事件/非子会话轮）同锁
+    // -------------------------------------------------------------------------
+
+    /// 夹具：业务库（launches/transcript）+ 独立 runs 库 + 父行造数；launch
+    /// 单实例共享（登记与推送同源）。
+    async fn progress_push_rig()
+    -> (
+        SubagentProgressPush,
+        bus::EventBus,
+        std::sync::Arc<subagent::LaunchStore>,
+        std::sync::Arc<dyn adk_core::DurableRunStore>,
+        transcript::TranscriptStore,
+        db_core::Database,
+        uuid::Uuid,
+        uuid::Uuid,
+    ) {
+        let db = db_core::Database::test_sqlite()
+            .await
+            .unwrap_or_else(|e| panic!("夹具失败：{e:?}"));
+        db_migration::migrate(&db)
+            .await
+            .unwrap_or_else(|e| panic!("业务库迁移失败：{e:?}"));
+        let tenant = uuid::Uuid::now_v7();
+        let owner = uuid::Uuid::now_v7();
+        use sea_orm::ConnectionTrait;
+        for (sql, values) in [
+            (
+                "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("progress-push-tenant".into())),
+                    sea_orm::Value::String(Some("2026-12-09T00:00:00Z".into())),
+                ],
+            ),
+            (
+                "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("progress-push-tester".into())),
+                    sea_orm::Value::String(Some("hash".into())),
+                    sea_orm::Value::String(Some("运行期推送测试用户".into())),
+                    sea_orm::Value::String(Some("2026-12-09T00:00:00Z".into())),
+                ],
+            ),
+        ] {
+            db.conn()
+                .execute_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    sql,
+                    values,
+                ))
+                .await
+                .unwrap_or_else(|e| panic!("租户/属主父行造数失败：{e}"));
+        }
+        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+            .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
+        let transcript = transcript::TranscriptStore::new(db.clone(), storage);
+        let launches = std::sync::Arc::new(subagent::LaunchStore::new(db.clone()));
+        // 独立文件 runs 库（双池裁决）
+        let file = std::env::temp_dir()
+            .join(format!("progress-push-runs-{}.db", uuid::Uuid::now_v7().simple()));
+        let url = format!("sqlite://{}?mode=rwc", file.to_string_lossy().replace('\\', "/"));
+        let runs = adk_session::SqliteRunStore::new(&url)
+            .await
+            .unwrap_or_else(|e| panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message));
+        runs.migrate()
+            .await
+            .unwrap_or_else(|e| panic!("adk_runs 迁移失败：{} {}", e.code, e.message));
+        let runs: std::sync::Arc<dyn adk_core::DurableRunStore> = std::sync::Arc::new(runs);
+        let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+        let sink: std::sync::Arc<dyn subagent::SubagentEventSink> =
+            std::sync::Arc::new(BusSubagentSink {
+                bus: bus.clone(),
+                launches: launches.clone(),
+                transcript: std::sync::Arc::new(transcript.clone()),
+            });
+        let push = SubagentProgressPush {
+            launches: launches.clone(),
+            runs: runs.clone(),
+            sink,
+            min_interval: std::time::Duration::from_millis(200),
+            last_push: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        (push, bus, launches, runs, transcript, db, tenant, owner)
+    }
+
+    /// 子 run 入队（running 态 record 派生源——from_runs 需非空 runs）。
+    async fn enqueue_child_run(
+        runs: &std::sync::Arc<dyn adk_core::DurableRunStore>,
+        tenant: uuid::Uuid,
+        owner: uuid::Uuid,
+        session_id: &str,
+    ) {
+        runs.enqueue(
+            adk_core::NewRun::new(
+                "tasks",
+                tenant.to_string(),
+                owner.to_string(),
+                "root",
+                serde_json::json!({ "text": "运行期推送任务" }),
+            )
+            .with_session_id(session_id.to_string()),
+        )
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("子 run 入队失败"));
+    }
+
+    /// 工具调用内核事件（FunctionCall part——pump 侧工具链事件形态）。
+    fn tool_call_event() -> adk_core::Event {
+        let mut ev = adk_core::Event::new("child-run-progress");
+        let mut content = adk_core::Content::new("model");
+        content.parts.push(adk_core::Part::FunctionCall {
+            name: "shell".into(),
+            args: serde_json::json!({ "command": "cargo test -j 2" }),
+            id: Some("call-progress-1".into()),
+            thought_signature: None,
+        });
+        ev.llm_response = adk_core::LlmResponse::new(content);
+        ev
+    }
+
+    /// 限时等待 bus 帧到达（双层 spawn fire-and-forget——轮询收敛）。
+    async fn wait_frame(
+        rx: &mut tokio::sync::mpsc::Receiver<wire::SseEvent>,
+        secs: u64,
+    ) -> wire::SseEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(secs), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("限内未收到 SSE 帧"))
+    }
+
+    #[tokio::test]
+    async fn progress_push_pushes_running_snapshot_on_tool_event() {
+        let (push, bus, launches, runs, transcript, db, tenant, owner) = progress_push_rig().await;
+        let launch_uuid = uuid::Uuid::now_v7();
+        let launch = adk_core::SubagentLaunch::new(
+            &launch_uuid.to_string(),
+            "tri",
+            "root",
+            adk_core::SubagentParent::new(
+                tenant.to_string(),
+                owner.to_string(),
+                uuid::Uuid::now_v7().to_string(),
+                "root",
+            ),
+            "运行期推送任务",
+        );
+        let parent =
+            uuid::Uuid::parse_str(&launch.parent.session_id).unwrap_or_else(|e| panic!("父会话 UUID 失败：{e}"));
+        let row = subagent::launch_to_row(&launch, tenant)
+            .unwrap_or_else(|e| panic!("launch_to_row 失败：{e}"));
+        launches
+            .insert(&row)
+            .await
+            .unwrap_or_else(|e| panic!("launch 入库失败：{e}"));
+        enqueue_child_run(&runs, tenant, owner, launch.session_id().as_ref()).await;
+        // 子会话行（transcript.append FK——业务会话 = launch id 同一 UUID）
+        use sea_orm::ConnectionTrait;
+        let now = "2026-12-09T00:00:00Z".to_string();
+        for (sql, values) in [
+            (
+                "INSERT INTO sessions (id, tenant_id, owner_user_id, title, model_id, settings, \
+                 source, fork_session_id, fork_ordinal, last_active_at, created_at, updated_at, \
+                 archived_at) VALUES (?, ?, ?, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                vec![
+                    sea_orm::Value::Uuid(Some(launch_uuid)),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now)),
+                ],
+            ),
+        ] {
+            db
+                .conn()
+                .execute_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    sql,
+                    values,
+                ))
+                .await
+                .unwrap_or_else(|e| panic!("子会话行造数失败：{e}"));
+        }
+        // 子会话 transcript 已有工具行（事件落库先于 pump——快照统计的计数源）
+        let mut events = vec![transcript::NewSessionEvent {
+            kind: transcript::EventKind::TOOL_CALL,
+            role: Some(transcript::EventRole::TOOL),
+            agent_path: String::new(),
+            text: Some("shell".into()),
+            content_ref: None,
+            content_digest: None,
+            meta: Some(serde_json::json!({
+                "callId": "call-progress-1",
+                "args": { "command": "cargo test -j 2" }
+            })),
+            input_tokens: None,
+            output_tokens: None,
+        }];
+        transcript
+            .append(launch_uuid, &mut events)
+            .await
+            .unwrap_or_else(|e| panic!("子会话工具行造数失败：{e}"));
+
+        let mut rx = bus
+            .subscribe_session(parent)
+            .await
+            .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+        // 子会话轮 + 工具事件 → 运行期快照推送（SubagentRunning 变体）
+        let ctx = goal::RunContext {
+            run_id: "child-run-progress".into(),
+            goal_id: None,
+            tenant_id: None,
+            user_id: owner.to_string(),
+            session_id: Some(launch.session_id().to_string()),
+            source: None,
+        };
+        push.push_if_due(&ctx, &tool_call_event());
+        let frame = wait_frame(&mut rx, 5).await;
+        let wire::SseEvent::SubagentRunning { subagent } = frame else {
+            panic!("应推送 SubagentRunning 帧，实际 {frame:?}");
+        };
+        assert_eq!(subagent.id, launch.id, "快照归属本子代理");
+        assert_eq!(
+            subagent.tool_count,
+            Some(1),
+            "统计面联动：transcript 工具行计数（BusSubagentSink 同源派生）"
+        );
+        assert!(
+            subagent
+                .current_tool
+                .as_deref()
+                .is_some_and(|t| t.contains("cargo test")),
+            "currentTool 运行期可达（非恒 None）：{:?}",
+            subagent.current_tool
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_push_throttles_within_window_and_skips_non_tool() {
+        let (push, bus, launches, runs, _transcript, _db, tenant, owner) = progress_push_rig().await;
+        let launch_uuid = uuid::Uuid::now_v7();
+        let launch = adk_core::SubagentLaunch::new(
+            &launch_uuid.to_string(),
+            "tri",
+            "root",
+            adk_core::SubagentParent::new(
+                tenant.to_string(),
+                owner.to_string(),
+                uuid::Uuid::now_v7().to_string(),
+                "root",
+            ),
+            "节流任务",
+        );
+        let parent =
+            uuid::Uuid::parse_str(&launch.parent.session_id).unwrap_or_else(|e| panic!("父会话 UUID 失败：{e}"));
+        let row = subagent::launch_to_row(&launch, tenant)
+            .unwrap_or_else(|e| panic!("launch_to_row 失败：{e}"));
+        launches
+            .insert(&row)
+            .await
+            .unwrap_or_else(|e| panic!("launch 入库失败：{e}"));
+        enqueue_child_run(&runs, tenant, owner, launch.session_id().as_ref()).await;
+        let mut rx = bus
+            .subscribe_session(parent)
+            .await
+            .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+
+        let ctx = goal::RunContext {
+            run_id: "child-run-throttle".into(),
+            goal_id: None,
+            tenant_id: None,
+            user_id: owner.to_string(),
+            session_id: Some(launch.session_id().to_string()),
+            source: None,
+        };
+        // 负例 1：纯文本事件不触发（推送面只挂工具链）
+        let mut text_ev = adk_core::Event::new("child-run-throttle");
+        text_ev.llm_response = adk_core::LlmResponse::new(
+            adk_core::Content::new("model").with_text("正文增量——非工具事件"),
+        );
+        push.push_if_due(&ctx, &text_ev);
+        // 负例 2：goal 轮（session_id 无 subagent- 前缀）不触发
+        let mut goal_ctx = ctx.clone();
+        goal_ctx.session_id = Some(uuid::Uuid::now_v7().to_string());
+        push.push_if_due(&goal_ctx, &tool_call_event());
+        // 首个工具事件触发推送（节流窗起点）
+        push.push_if_due(&ctx, &tool_call_event());
+        let frame = wait_frame(&mut rx, 5).await;
+        assert!(
+            matches!(frame, wire::SseEvent::SubagentRunning { .. }),
+            "首个工具事件应推送，实际 {frame:?}"
+        );
+        // 节流窗内第二个工具事件：静默跳过（限短观察窗零新帧）
+        push.push_if_due(&ctx, &tool_call_event());
+        let drained = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await;
+        assert!(
+            drained.is_err(),
+            "节流窗内重复工具事件不应再推送，实际收到 {:?}",
+            drained.ok().flatten()
+        );
     }
 }
