@@ -205,6 +205,19 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
             {interactionTypeOf(item.tool) === 'ask' ? '等待用户回答' : '等待审批'}
           </span>
         ) : null}
+        {!inGroup && item.status === 'aborted' ? (
+          // 真实中断终态（审计 P2）：中性灰「已中止」pill（参照 abort-pill 形态——
+          // Square 方块图标；用户打断后卡面不再误标"等待审批"）
+          <span
+            className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--tool-inset-bg)] px-2.5 py-px text-[11px] font-bold leading-none text-[var(--muted)]"
+            data-testid="tool-abort-pill"
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="5" y="5" width="14" height="14" rx="2" />
+            </svg>
+            已中止
+          </span>
+        ) : null}
         {!inGroup && item.status === 'failed' && exitCode !== null ? (
           // shell 失败：exit 码红徽标（exit N 语义强于笼统「失败」）
           <span className="exit-badge exit fail ml-auto shrink-0">exit {exitCode}</span>

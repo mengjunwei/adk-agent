@@ -363,8 +363,12 @@ export function useRunStream(
   const cancel = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    // 本地打断兜底（审计 P2）：abort 后后端补发的 outcome_unknown 回执/
+    // run_interrupted 因流断开丢失——本地立即落 aborted 终态（running 卡不再
+    // 假活动到刷新；参照 cancelRun 同款兜底）
+    dispatch({ type: 'cancel_local' });
     void client.httpFetch(`/api/sessions/${sessionId}/cancel`, { json: {} });
-  }, [client, sessionId]);
+  }, [client, sessionId, dispatch]);
 
   return { start, steer, cancel };
 }

@@ -510,6 +510,62 @@ describe('applySseEvent 缺口事件', () => {
     expect(s.pendingApproval).not.toBeNull();
     expect(s.pendingApproval?.callId).toBe('call-hold');
   });
+
+  it('真实中断时 in-flight 工具卡落 aborted 终态（不误标"等待审批"——审计 P2）', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, { type: 'tool_call_started', callId: 'c-1', tool: 'shell' });
+    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('running');
+    // 用户点打断：reason 非 RUN_HELD_REASON → running 卡落 aborted 中性终态
+    s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: '用户取消' });
+    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+  });
+
+  it('挂起收尾（等待审批确认）in-flight 工具卡仍落 held（审批等待语义保留）', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, { type: 'tool_call_started', callId: 'c-1', tool: 'shell' });
+    // 审批挂起复用 run_interrupted：reason=RUN_HELD_REASON → held（等待审批措辞正确）
+    s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: '等待审批确认' });
+    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('held');
+  });
+
+  it('中断补发回执（response.status=outcome_unknown）落 aborted——不打成功对勾', () => {
+    // adk-runner answer_interrupted：run 被取消时 in-flight 调用先收到
+    // outcome_unknown_response 补发回执（isError=false），随后才是 run_interrupted
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, { type: 'tool_call_started', callId: 'c-1', tool: 'shell' });
+    s = applySseEvent(s, {
+      type: 'tool_call_finished',
+      callId: 'c-1',
+      tool: 'shell',
+      isError: false,
+      summary: '{"status":"outcome_unknown","detail":"the run was cancelled while \'shell\' was in flight"}',
+      response: { status: 'outcome_unknown', detail: 'the run was cancelled' },
+    });
+    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+    // 后续 run_interrupted 到达时卡已终态，不再改写
+    s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: '用户取消' });
+    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+  });
+
+  it('cancel_local 本地兜底：running 卡立即落 aborted（abort 后补发回执丢失场景）', () => {
+    let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, { type: 'tool_call_started', callId: 'c-1', tool: 'shell' });
+    s = applySseEvent(s, { type: 'text_delta', delta: '半截' });
+    s = chatReducer(s, { type: 'steer_enqueue', id: 'q-1', text: '排队指示' });
+    // abort SSE 即本地兜底：流断后 outcome_unknown/run_interrupted 不再到达
+    s = chatReducer(s, { type: 'cancel_local' });
+    expect(s.running).toBe(false);
+    expect(s.activeRunId).toBeNull();
+    expect(s.pendingApproval).toBeNull();
+    expect(s.steerQueue).toEqual([]);
+    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+    // streaming 气泡同帧落定（不再"仍在打字"假活动）
+    const msg = s.items.find((it) => it.kind === 'message');
+    if (msg?.kind === 'message') expect(msg.streaming).toBe(false);
+    // 幂等：此后 run_interrupted 真实到达不重写终态
+    s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-1', reason: '用户取消' });
+    expect(s.items[0]?.kind === 'tool' && s.items[0].status).toBe('aborted');
+  });
 });
 
 describe('replayToItems', () => {
@@ -633,6 +689,32 @@ describe('replayToItems', () => {
       expect(failed.status).toBe('failed');
       expect(failed.summary).toBe('磁盘已满');
     }
+  });
+
+  it('中断补发回执（response.status=outcome_unknown）回放落 aborted 中性终态', () => {
+    // 被打断 run 的 in-flight 回执落库行（adk-runner answer_interrupted）：
+    // isError=false——原实现回放呈 ✓ 成功对勾 + cancelled 文本（成功暗示误导）；
+    // 结构化判定落 aborted（实时 tool_call_finished 同口径）
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'tool_result',
+        role: 4,
+        text: 'shell',
+        meta: {
+          callId: 'c-cancel',
+          response: { status: 'outcome_unknown', detail: "the run was cancelled while 'shell' was in flight" },
+          isError: false,
+        },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const t = items[0];
+    expect(t?.kind).toBe('tool');
+    if (t?.kind === 'tool') expect(t.status).toBe('aborted');
   });
 
   it('确认挂起响应（status=confirmation_pending）转换为交互生命周期卡 held 相位而非 failed（业务行旧 isError=true 形态）', () => {

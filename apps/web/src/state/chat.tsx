@@ -18,6 +18,7 @@ import {
   deriveToolLabel,
   isCodecRowMeta,
   isErrorResponse,
+  isOutcomeUnknownResponse,
   isPlaceholderConfirmation,
   modelSwitchOf,
 } from '@/utils/replayRows';
@@ -71,8 +72,11 @@ export interface ToolCallItem {
   // running：仅流式在途；ok/failed：终态；unknown：回放孤儿（call 行无配对
   // result——模型 outcome_unknown/异常中断），恒已结束，禁出现转圈 spinner；
   // held：确认挂起中间态（response status=confirmation_pending——审批回路等待
-  // 用户决定，非工具失败；回放侧渲染中性"等待用户回答"，与 C2 流式豁免同源）
-  status: 'running' | 'ok' | 'failed' | 'unknown' | 'held';
+  // 用户决定，非工具失败；回放侧渲染中性"等待用户回答"，与 C2 流式豁免同源）；
+  // aborted：真实中断终态（用户点打断/上游中断时收尾的 in-flight 调用——审计
+  // P2 语义修正：此前一律落 held 呈"等待审批"，用户主动打断后卡面却写等待
+  // 审批是误导；aborted 渲染中性灰"已中止"，held 仅保留给真审批挂起）
+  status: 'running' | 'ok' | 'failed' | 'unknown' | 'held' | 'aborted';
   summary: string;
   // 工具参数 JSON 文本（回放填充；SSE started 无参数不填）——卡片据此派生
   // 语义标题（shell 命令 / 文件路径）
@@ -296,7 +300,7 @@ function settleInteractionFromSummary(
   };
 }
 
-function endStreaming(items: UiItem[]): UiItem[] {
+function endStreaming(items: UiItem[], opts?: { markAborted?: boolean }): UiItem[] {
   // 落定收口合并（对齐回放架构"思考并入其后 assistant 消息"规则，回放路径
   // pendingThinking 同语义）：流式期思考与正文是相邻独立项（字段对称隔离），
   // 收尾时纯思考项并入其后最近的正文项；被工具卡隔断或无后继则保留独立
@@ -335,9 +339,12 @@ function endStreaming(items: UiItem[]): UiItem[] {
     }
     // 停靠/中断落定（真机"同时转圈"根因）：run 收尾时 in-flight 工具卡不得保持
     // running 渐变（与审批条/思考旁注并存呈假活动）——落 held 中性态；恢复轮
-    // RESUME HELD CALLS 重派时经 tool_call_started 按 callId upsert 重激活
+    // RESUME HELD CALLS 重派时经 tool_call_started 按 callId upsert 重激活。
+    // 真实中断（markAborted——run_interrupted 且 reason 非审批挂起标记）落
+    // aborted 终态：用户主动打断后卡面写"等待审批"是语义误导（审计 P2），
+    // held 仅保留给真审批挂起（挂起收尾复用 run_interrupted 的 C2 通道）
     if (it.kind === 'tool' && it.status === 'running') {
-      return { ...it, status: 'held' as const };
+      return { ...it, status: opts?.markAborted ? ('aborted' as const) : ('held' as const) };
     }
     return it;
   });
@@ -441,11 +448,16 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
           // 确认挂起响应（实时 held 判定，回放 isConfirmationPendingResponse 同口径）：
           // 等待用户决定语义而非工具失败/成功——落 held 中性态（审批等待期不呈
           // 假活动；决定经 approval_requested 转换为交互生命周期卡）
+          // 中断未知响应（response.status=outcome_unknown，adk-runner
+          // answer_interrupted 口径）：run 被取消时 in-flight 调用的补发回执——
+          // 落 aborted 中性终态（审计 P2：不打 ✓ 成功暗示，"已中止"pill）
           const status = isConfirmationPendingSummary(event.summary)
             ? ('held' as const)
-            : event.isError
-              ? ('failed' as const)
-              : ('ok' as const);
+            : isOutcomeUnknownResponse(event.response)
+              ? ('aborted' as const)
+              : event.isError
+                ? ('failed' as const)
+                : ('ok' as const);
           return {
             ...it,
             status,
@@ -563,7 +575,11 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         ...state,
         running: false,
         activeRunId: null,
-        items: endStreaming(state.items),
+        // 真实中断（reason 非审批挂起标记）in-flight 工具卡落 aborted 终态；
+        // 挂起收尾（reason=RUN_HELD_REASON，wire RUN_HELD_REASON 对齐）保持 held
+        items: endStreaming(state.items, {
+          markAborted: event.reason !== RUN_HELD_REASON,
+        }),
         // 挂起等待审批的收尾（reason=RUN_HELD_REASON，wire RUN_HELD_REASON 对齐）
         // 不清卡：审批卡存活到回填后的 resume run；真实中断（用户取消/上游中断）
         // 仍然清卡（后端已随非挂起收尾清空等待表，留卡只会 4101）
@@ -756,12 +772,17 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     // 等待用户决定语义而非工具失败——统一落 held 中性态（"等待用户回答"）。
     // 覆盖两类旧行据：业务行 C2 修复前 isError=true 落库、codec 行无 isError
     // 字段仅 error 键误判——原实现均渲染红色失败卡（用户实测死锁链一环）。
-    // 该态的证据已在上方聚合，收尾统一转换为交互生命周期卡
+    // 该态的证据已在上方聚合，收尾统一转换为交互生命周期卡。
+    // 中断未知响应（response.status=outcome_unknown，adk-runner
+    // answer_interrupted 口径）：被打断 run 的 in-flight 回执落库行——回放侧同
+    // 口径落 aborted 中性终态（审计 P2：不打 ✓ 成功暗示）
     const status = d.pending
       ? ('held' as const)
-      : isError
-        ? ('failed' as const)
-        : ('ok' as const);
+      : isOutcomeUnknownResponse(response)
+        ? ('aborted' as const)
+        : isError
+          ? ('failed' as const)
+          : ('ok' as const);
     if (idx !== undefined) {
       callIndex.delete(callId);
       const it = items[idx];
@@ -1019,6 +1040,11 @@ export type ChatAction =
   | { type: 'steer_enqueue'; id: string; text: string }
   // steer 队列条目移除（用户点 × 从队列摘除不发送 / POST 失败回滚）
   | { type: 'steer_remove'; id: string }
+  // 本地打断兜底（审计 P2，对齐参照 cancelRun）：cancel() abort SSE 后，后端补发
+  // 的 outcome_unknown 回执与 run_interrupted 因流断开丢失——in-flight 工具卡保持
+  // running 假活动直到刷新。本地立即落 aborted 终态（与回放 outcome_unknown 判定
+  // 同口径；后续 run_interrupted 经恢复流到达时卡已终态，幂等不受影响）
+  | { type: 'cancel_local' }
   // goal 快照回读装载（useGoalSnapshot：GET 一次；null = 会话未设置目标）
   | { type: 'goal_loaded'; goal: GoalSnapshot | null }
   // board 通知条关闭（用户点 × 主动消账——通知信号不持久化，重进会话即消失）
@@ -1124,6 +1150,17 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       }
       return { ...state, subagents };
     }
+    case 'cancel_local':
+      // 本地打断兜底：in-flight 工具卡立即落 aborted（真实中断语义——用户主动
+      // 打断非审批挂起），其余收尾与 run_interrupted 真实中断分支同口径
+      return {
+        ...state,
+        running: false,
+        activeRunId: null,
+        items: endStreaming(state.items, { markAborted: true }),
+        pendingApproval: null,
+        steerQueue: [],
+      };
     case 'noop':
       return state;
   }

@@ -208,6 +208,19 @@ export function isConfirmationPendingResponse(response: unknown): boolean {
 }
 
 /**
+ * 中断未知响应判定（adk-core OUTCOME_UNKNOWN_STATUS 口径——adk-runner
+ * answer_interrupted 在 run 被取消/异常收尾时给 in-flight 调用补发
+ * `outcome_unknown_response`，固定形态 `{ status: "outcome_unknown", detail:
+ * "the run was cancelled while ..." }`）：结构化判定不打 ✓ 成功暗示、不落
+ * "等待审批"误导措辞——工具卡落 aborted 中性终态渲染"已中止"（审计 P2）。
+ * 实时 tool_call_finished 与回放 applyResult 两处同源共用。
+ */
+export function isOutcomeUnknownResponse(response: unknown): boolean {
+  const o = asObject(response);
+  return o?.['status'] === 'outcome_unknown';
+}
+
+/**
  * model_switched 事件的 from/to 解析（该 kind 现无写入方，防御性支持）：
  * meta {from,to} 优先；text "A -> B" / "A → B" 形态兜底；均无返回 null（仅显示"模型已切换"）。
  */

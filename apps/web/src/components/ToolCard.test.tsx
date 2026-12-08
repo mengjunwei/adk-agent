@@ -119,6 +119,14 @@ describe('ToolCard 运行中提示行与已中止终态（审计 P2 #5/#6）', (
     rerender(<ToolCard item={item({ status: 'failed', summary: 'boom' })} />);
     expect(screen.queryByTestId('tool-card-running')).not.toBeInTheDocument();
   });
+
+  it('aborted 终态：中性灰「已中止」pill（不再套"等待审批"误导措辞）', () => {
+    render(<ToolCard item={item({ status: 'aborted' })} />);
+    expect(screen.getByTestId('tool-abort-pill')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-abort-pill')).toHaveTextContent('已中止');
+    expect(screen.queryByText('等待审批')).not.toBeInTheDocument();
+    expect(screen.queryByText('等待用户回答')).not.toBeInTheDocument();
+  });
 });
 
 describe('ToolCard 可展开卡体', () => {

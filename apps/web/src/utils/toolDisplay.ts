@@ -69,11 +69,12 @@ export function isNoiseTool(tool: string): boolean {
   return NOISE_TOOLS.has((tool ?? '').trim());
 }
 
-/** 组内单条工具项的最小形态（ToolCallItem 结构子集；held = 确认挂起等待态）。 */
+/** 组内单条工具项的最小形态（ToolCallItem 结构子集；held = 确认挂起等待态，
+ * aborted = 真实中断终态——用户打断收尾，中性"已中止"非审批等待）。 */
 export interface GroupableToolRef {
   kind: 'tool';
   tool: string;
-  status: 'running' | 'ok' | 'failed' | 'unknown' | 'held';
+  status: 'running' | 'ok' | 'failed' | 'unknown' | 'held' | 'aborted';
   args?: string;
   summary?: string;
   response?: unknown;
