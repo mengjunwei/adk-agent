@@ -440,6 +440,10 @@ fn data_dir() -> PathBuf {
 /// - `postgres://…` → 框架 PostgresLeaseStore：集群租约必须落共享协调库（跨节点
 ///   互斥/接管仲裁的前提是租约行在共享面——本地文件会破互斥），adk-session
 ///   postgres feature 由 server-core cluster feature 透传开启；
+/// - `mysql://…` → 显式 Invalid 拒绝（框架 adk-session 租约面仅 postgres/sqlite
+///   两实现，无 mysql——评审 I-1：静默落 SqliteLeaseStore 会以误导性"lease store
+///   连接失败"启动崩溃；validate 的 cluster 矩阵描述的是业务库合法域，lease 面
+///   的实现边界在装配点报精确错误并引导改 postgres）；
 /// - 其余（sqlite://…）→ 框架 SqliteLeaseStore：主库同文件独立 sqlx 池（测试/
 ///   本地形态）。
 /// 两后端 migrate() 幂等自建 `adk_leases` 表（框架注册表 `_adk_lease_migrations`）；
@@ -447,6 +451,13 @@ fn data_dir() -> PathBuf {
 async fn build_lease_store(dsn: &str) -> AppResult<Arc<dyn adk_core::LeaseStore>> {
     const CONNECT: &str = "lease store 连接失败";
     const MIGRATE: &str = "lease store 迁移失败";
+    if dsn.starts_with("mysql") {
+        return Err(AppError::Invalid(
+            "框架租约层（lease）不支持 mysql 后端（仅支持 postgres/sqlite）：\
+             cluster 的会话互斥依赖共享租约面，请将 [database] backend 与 dsn 改为 postgres"
+                .into(),
+        ));
+    }
     if dsn.starts_with("postgres") {
         let store = adk_session::PostgresLeaseStore::new(dsn)
             .await
@@ -582,6 +593,28 @@ mod tests {
 
     fn lease_bridge() -> agent::StoreSessionLease {
         agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new()))
+    }
+
+    /// 评审 I-1 锁定：cluster+mysql 形态（validate 合法放行）在 lease 装配点必须
+    /// 显式归 Invalid 且文案指明框架租约面仅支持 postgres/sqlite、引导改 postgres
+    /// ——不得静默落 SqliteLeaseStore 报误导性"lease store 连接失败"。
+    /// （mysql 前缀检查先于连接建立，本测试零网络依赖。）
+    #[tokio::test]
+    async fn build_lease_store_rejects_mysql_dsn_with_actionable_error() {
+        let res = super::build_lease_store("mysql://root:pass@127.0.0.1:3306/adk").await;
+        let err = match res {
+            Err(e) => e,
+            Ok(_) => panic!("mysql dsn 必须在 lease 装配点显式拒绝"),
+        };
+        match err {
+            util::AppError::Invalid(msg) => {
+                assert!(
+                    msg.contains("mysql") && msg.contains("postgres"),
+                    "错误文案必须指明 mysql 不支持并引导 postgres，实际：{msg}"
+                );
+            }
+            other => panic!("mysql dsn 必须归 Invalid（参数错误），实际：{other:?}"),
+        }
     }
 
     /// owner 口径统一：acquire 的发起用户参数被节点 UUID 覆盖——leases 表行 owner
