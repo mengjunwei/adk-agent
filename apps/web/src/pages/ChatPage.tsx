@@ -27,6 +27,7 @@ import { withInteractionPending } from '@/utils/interaction';
 import { resetAskInteractionMemo } from '@/components/InteractionCard';
 import { resetToolExpandMemo } from '@/components/ToolCard';
 import { resetToolGroupExpandMemo } from '@/components/ToolCallGroup';
+import { SessionTitle } from '@/components/SessionTitle';
 
 /**
  * steer 注入轻提示：挂载 3 秒后自动消账（key=note id——同轮多次 steer 各自计时）。
@@ -253,7 +254,7 @@ function ChatInner(props: { sessionId: string }) {
           </Link>
         </div>
         <div className="min-w-0 flex-1 truncate text-center text-[13px] font-medium text-[var(--text)]">
-          {session?.title && session.title.length > 0 ? session.title : `会话 ${props.sessionId.slice(0, 8)}`}
+          <SessionTitle sessionId={props.sessionId} title={session?.title ?? null} />
         </div>
         <div className="header-right">
           <Link to={`/sessions/${props.sessionId}/settings`} className="header-link text-xs">
