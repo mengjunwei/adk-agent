@@ -90,4 +90,9 @@ describe('fmtCompact', () => {
     expect(fmtCompact(1_000)).toBe('1k');
     expect(fmtCompact(999)).toBe('999');
   });
+  it('一位小数进位守卫：999_950 级输入按已进位口径显 "1m"（不出现 "1000.0k"）', () => {
+    expect(fmtCompact(999_949)).toBe('999.9k');
+    expect(fmtCompact(999_950)).toBe('1m');
+    expect(fmtCompact(999_999)).toBe('1m');
+  });
 });
