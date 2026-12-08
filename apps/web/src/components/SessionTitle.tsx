@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useApi } from '@/api/context';
 import type { SessionDto } from '@/api/types';
 
@@ -12,13 +12,21 @@ import type { SessionDto } from '@/api/types';
 export function SessionTitle(props: { sessionId: string; title: string | null }) {
   const client = useApi();
   const fallback = `会话 ${props.sessionId.slice(0, 8)}`;
-  // 本地覆盖（PATCH 成功回显——hook 内 session state 不经 reload 即时反映新名）；
-  // 会话切换/重装载复位（props.title 变为装载结果，覆盖值作废）
-  const [override, setOverride] = useState<string | null>(null);
-  useEffect(() => {
-    setOverride(null);
-  }, [props.sessionId, props.title]);
-  const display = override ?? (props.title && props.title.length > 0 ? props.title : fallback);
+  // 本地覆盖（PATCH 成功回显——hook 内 session state 不经 reload 即时反映新名）。
+  // 键控判别自动失效（useSession 装载结果同款模式，无 effect 同步 setState）：
+  // override 携带 {sid, baseTitle} 键——会话切换（sid 失配）或重装载（props.title
+  // 变化与 baseTitle 失配，回放结果为准）时回落 props.title/fallback
+  const [override, setOverride] = useState<{
+    sid: string;
+    baseTitle: string | null;
+    name: string;
+  } | null>(null);
+  const display =
+    override && override.sid === props.sessionId && override.baseTitle === props.title
+      ? override.name
+      : props.title && props.title.length > 0
+        ? props.title
+        : fallback;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -36,7 +44,9 @@ export function SessionTitle(props: { sessionId: string; title: string | null })
         method: 'PATCH',
         json: { title: trimmed, modelId: null, settings: null },
       })
-      .then((dto) => setOverride(dto.title ?? trimmed))
+      .then((dto) =>
+        setOverride({ sid: props.sessionId, baseTitle: props.title, name: dto.title ?? trimmed }),
+      )
       .catch(() => {
         // 改名失败静默：回显不变（服务端标题为准，重进会话即恢复）
       });
