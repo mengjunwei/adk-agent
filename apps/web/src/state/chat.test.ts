@@ -1813,7 +1813,7 @@ describe('chatReducer 会话切换过渡（P1 审计 #4）', () => {
       items: [{ kind: 'message', id: 'o-1', role: 'user', text: '旧会话内容' }],
     });
     s = applySseEvent(s, { type: 'run_started', runId: 'r-1' });
-    s = applySseEvent(s, { type: 'context_usage', used: 1000n, window: 200000n });
+    s = applySseEvent(s, { type: 'context_usage', used: 1000n, window: 200000n, breakdown: [] });
     expect(s.items.length).toBe(1);
     expect(s.loaded).toBe(true);
     expect(s.running).toBe(true);
@@ -1873,11 +1873,12 @@ describe('chatReducer steer 可见队列（P1 审计 #1）', () => {
     s = applySseEvent(enqueue(s), { type: 'run_started', runId: 'r-2' });
     s = applySseEvent(s, {
       type: 'run_error',
+      runId: 'r-2',
       envelope: { code: 9001, message: '上游超时', detail: null, traceId: '' },
     });
     expect(s.steerQueue).toEqual([]);
     s = applySseEvent(enqueue(s), { type: 'run_started', runId: 'r-3' });
-    s = applySseEvent(s, { type: 'run_interrupted', reason: '用户取消' });
+    s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-3', reason: '用户取消' });
     expect(s.steerQueue).toEqual([]);
   });
 
