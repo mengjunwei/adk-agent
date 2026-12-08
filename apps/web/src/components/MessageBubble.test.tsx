@@ -1,7 +1,7 @@
 // MessageBubble 渲染形态测试：空气泡守卫 / 流式思考旁注 / 完成 details 双形态 / 附件区 /
 // 子代理通知行左侧卡分流（绝不冒充用户气泡）。
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import { MessageBubble } from '@/components/MessageBubble';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
 
@@ -19,6 +19,46 @@ describe('MessageBubble 空气泡守卫', () => {
     const { container } = render(<MessageBubble item={msg({ thinking: '独白' })} />);
     // 思考数据保留在 item 上但完成后即消失（多轮循环重复标签噪声终结——用户实测差评）
     expect(container).toBeEmptyDOMElement();
+  });
+});
+
+describe('MessageBubble hover 复制钮（Z4 对齐参照实现）', () => {
+  it('助手完成态气泡挂复制钮：点击写剪贴板正文并打勾反馈，1.2s 后复位', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    vi.useFakeTimers();
+    render(<MessageBubble item={msg({ text: '正文答案' })} />);
+    const btn = screen.getByTestId('msg-copy-btn');
+    expect(btn).toBeInTheDocument();
+    // hover 显形锚：opacity-0 起始 + group-hover 显形（jsdom 不跑 CSS，断言类名）
+    expect(btn.className).toContain('opacity-0');
+    expect(btn.className).toContain('group-hover:opacity-100');
+    fireEvent.click(btn);
+    // act flush 微任务：writeText resolve → setCopied(true) → re-render
+    await act(async () => {});
+    expect(writeText).toHaveBeenCalledWith('正文答案');
+    expect(btn).toHaveAttribute('data-copied', 'true');
+    expect(screen.getByText('✓')).toBeInTheDocument();
+    // 1.2s 后打勾复位
+    act(() => {
+      vi.advanceTimersByTime(1300);
+    });
+    expect(btn).not.toHaveAttribute('data-copied');
+    vi.useRealTimers();
+  });
+
+  it('流式在途不挂复制钮（正文未定不提供半截复制）', () => {
+    render(<MessageBubble item={msg({ text: '正在回', streaming: true })} />);
+    expect(screen.queryByTestId('msg-copy-btn')).not.toBeInTheDocument();
+  });
+
+  it('用户气泡挂复制钮：复制用户原文', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    render(<MessageBubble item={msg({ role: 'user', text: '帮我修这个 bug' })} />);
+    fireEvent.click(screen.getByTestId('msg-copy-btn'));
+    await act(async () => {});
+    expect(writeText).toHaveBeenCalledWith('帮我修这个 bug');
   });
 });
 

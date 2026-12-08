@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Streamdown } from 'streamdown';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
@@ -92,6 +92,43 @@ function AttachmentArea(props: { attachments: MessageAttachment[] }) {
   );
 }
 
+/** 消息 hover 复制钮（对齐参照实现 Z4 复制子集）：行 hover 显操作条——气泡右上
+ * 角小钮（opacity-0 → group-hover/focus-within 显形），点击写剪贴板正文 +
+ * 打勾反馈 1.2s。流式在途不挂（正文未定不提供半截复制）。 */
+function CopyButton(props: { text: string; align?: 'end' | 'start' }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copy = () => {
+    void navigator.clipboard?.writeText(props.text).then(() => {
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1200);
+    });
+  };
+  return (
+    <button
+      type="button"
+      aria-label="复制消息"
+      title="复制"
+      data-testid="msg-copy-btn"
+      data-copied={copied ? 'true' : undefined}
+      onClick={copy}
+      className={`absolute top-1.5 z-10 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] bg-[var(--bg)]/90 text-[11px] leading-none text-[var(--muted)] opacity-0 shadow-[var(--shadow-sm)] transition-opacity duration-150 hover:text-[var(--text-h)] focus-visible:opacity-100 group-hover:opacity-100 ${
+        props.align === 'start' ? 'left-1.5' : 'right-1.5'
+      }`}
+    >
+      {copied ? (
+        <span className="text-[var(--done)]">✓</span>
+      ) : (
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect width="14" height="14" x="8" y="8" rx="2" />
+          <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+        </svg>
+      )}
+    </button>
+  );
+}
+
 export function MessageBubble(props: { item: MessageItem }) {
   const { item } = props;
   // 子代理通知行识别（回放 user 行与实时 SSE user 消息同源收口——本组件是全
@@ -115,6 +152,7 @@ export function MessageBubble(props: { item: MessageItem }) {
           {userText ? (
             <div className="flex w-full justify-end">
               <div className="group relative w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
+                <CopyButton text={userText} />
                 <div className="md-content md-user whitespace-pre-wrap">
                   <Streamdown>{userText}</Streamdown>
                 </div>
@@ -127,6 +165,7 @@ export function MessageBubble(props: { item: MessageItem }) {
     return (
       <div className="flex justify-end py-2">
         <div className="group relative w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
+            {!item.streaming ? <CopyButton text={item.text} /> : null}
             {item.attachments?.length ? <AttachmentArea attachments={item.attachments} /> : null}
           <div className="md-content md-user whitespace-pre-wrap">
             <Streamdown>{item.text}</Streamdown>
@@ -163,6 +202,8 @@ export function MessageBubble(props: { item: MessageItem }) {
             <Streamdown>{normalizeStreamingNewlines(item.text)}</Streamdown>
           </div>
         ) : null}
+        {/* hover 复制钮（Z4 复制子集）：完成态才挂——流式在途正文未定不提供半截复制 */}
+        {!item.streaming && item.text ? <CopyButton text={item.text} /> : null}
         {item.streaming ? <span className="typing" /> : null}
       </div>
     </div>
