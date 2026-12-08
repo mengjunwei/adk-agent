@@ -7,6 +7,7 @@ pub mod m20261206_000001_goals;
 pub mod m20261206_000003_subagent;
 pub mod m20261206_000004_skill;
 pub mod m20261206_000005_subagent_fork;
+pub mod m20261208_000001_approval_pending;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -23,6 +24,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000003_subagent::Migration),
             Box::new(m20261206_000004_skill::Migration),
             Box::new(m20261206_000005_subagent_fork::Migration),
+            Box::new(m20261208_000001_approval_pending::Migration),
         ]
     }
 }

@@ -16,13 +16,19 @@
 //! `submit_inbox` 把停靠调用提交进原生收件箱；REST approve / ask-answer 主路径改走
 //! [`ApprovalGateImpl::decide_native`]（原生 decide → 决策落宽视图 store + apply 自动
 //! 唤醒停靠的 durable run）；GET approvals 改读 [`ApprovalGateImpl::inbox_by_session`]。
-//! 窄等待表保留为 attended 运行中快通道（桥轮询/answer_tx 文本通道）与原生路径的
-//! 联动写面（工具恢复轮经窄 take_decision 消费决定与答案文本）。
+//! 窄等待表（桥轮询/answer_tx 文本通道与工具恢复轮 take_decision 的联动写面）已
+//! 落库持久化（等待表持久化批：`approval_pending` 表，三方言 migration 追加）——
+//! server 重启后挂起审批仍可经 REST 回填（decide/decide_by_call CAS 写库）、工具
+//! 重入经窄 take_decision 库路径取走决定；宽接口三视图（adk_pending/adk_decisions/
+//! requests）留内存（重启丢失由恢复扫描重派 + 窄面库路径兜底闭环，登记 deviations）。
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+};
+use sea_orm::sea_query::Expr;
 use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
 use util::{AppError, AppResult};
 use uuid::Uuid;
@@ -33,9 +39,11 @@ const ACTION_ASK: i16 = 1;
 const ACTION_ALLOW: i16 = 2;
 
 /// 等待表 TTL：超过此时长的 pending 在下一次写入时惰性回收（防幽灵条目长期滞留——
-/// 桥超时自带 cancel_pending 与 run 收尾清场之外的第三道兜底，ledger ⑦）。
+/// 桥超时自带 cancel_pending 与 run 收尾清场之外的第三道兜底，ledger ⑦）。落库形态
+/// 为写入期惰性删行（approval_pending.created_at 查询过滤 + DELETE）。
 const WAITING_TTL_SECS: i64 = 15 * 60;
-/// 等待表容量上限（全实例）：超过即拒绝新登记（Invalid）——无界等待表是内存放大面。
+/// 等待表容量上限（全实例租户面）：超过即拒绝新登记（Invalid）——无界等待表是
+/// 内存放大面。落库形态为 COUNT 过滤（approval_pending 表，租户维度）。
 const WAITING_CAP: usize = 512;
 
 /// scope=0（常驻/用户级）规则的 session 哨兵值（规范 12：NULL 免检会令唯一约束对
@@ -80,29 +88,24 @@ pub struct InboxItem {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// 等待项：req 为契约 C 请求体（request_id 即 wire 侧 approval_id）；decided 供审批桥
-/// 轮询 take_decision 取走；answer_tx 承载 ask_user 文本答案。
-struct WaitSlot {
-    req: ApprovalRequest,
-    decided: Option<ApprovalDecision>,
-    answer_tx: Option<tokio::sync::oneshot::Sender<String>>,
-}
-
 /// 宽接口（adk 侧）pending 条目：fingerprint 键控，重复登记保留原 requested_at。
 struct AdkSlot {
     request: adk_core::ToolConfirmationRequest,
     requested_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// 全部进程内等待表（单锁原子化：take_decision / cancel_pending / decide 三方竞态在
-/// 同一把锁内收口——计划 3 Task 4 复审遗留项"take-or-cancel 原子"在内存表上的落地形态）。
+/// 进程内宽视图与 ask 文本通道（单锁原子化：宽视图 decide/take/replace 的竞态在
+/// 同一把锁内收口）。窄接口等待表已落库（等待表持久化批：`approval_pending` 表——
+/// 重启后挂起审批仍可经 REST 回填、工具重入经库路径取决定），waiting/by_call 迁出
+/// 内存；本结构只留不可持久化的 oneshot 通道与宽接口三视图（adk_pending/
+/// adk_decisions/requests——重启丢失由恢复扫描误报重派 + 窄面库路径兜底闭环，
+/// 宽视图跨进程化留待真实多节点诉求，框架侧本有 SqliteApprovalStore 可选装配面）。
 #[derive(Default)]
 struct Tables {
-    /// 窄接口等待表：request_id → 等待项（V1 内存表不跨节点，登记 deviations）。
-    waiting: HashMap<Uuid, WaitSlot>,
-    /// (tenant_id, function_call_id) → request_id（审批桥轮询索引）——call_id 来自
-    /// 模型输出非 UUID，无租户命名空间会跨租户串台。
-    by_call: HashMap<(Uuid, String), Uuid>,
+    /// ask 文本通道（request_id → sender；wait_answer 挂、submit_ask_answer 消费）——
+    /// oneshot 通道不可持久化；重启后通道失联由 ask-answer 端点回落 decide_by_call
+    /// 库路径承载（文本经 Approve{answer} 落库，工具重入取走）。
+    answer_channels: HashMap<Uuid, tokio::sync::oneshot::Sender<String>>,
     /// 宽接口 pending：(scope, fingerprint) → 条目。
     adk_pending: HashMap<(adk_core::ApprovalScope, String), AdkSlot>,
     /// 宽接口已决不取走的决定（decide 写入、take_decision 消费；expired 取走时丢弃）。
@@ -417,52 +420,60 @@ impl ApprovalGateImpl {
     /// 窄等待表中未被宽面覆盖的条目并入（submit 失败/未装配服务的兜底形态——
     /// 前端审批卡不因原生面缺席而消失）。created_at 升序。
     pub async fn inbox_by_session(&self, session_id: Uuid) -> AppResult<Vec<InboxItem>> {
-        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
         let session_key = session_id.to_string();
         let mut items: Vec<InboxItem> = Vec::new();
         let mut covered_calls: std::collections::HashSet<String> = Default::default();
-        for request in t.requests.values() {
-            if !request.is_open() || request.scope.session_id != session_key {
-                continue;
-            }
-            // 同 (scope, fingerprint) 反查停靠调用拿 call_id 与原始参数
-            let pending = t
-                .adk_pending
-                .get(&(request.scope.clone(), request.fingerprint.clone()));
-            let (call_id, preview) = match pending {
-                Some(slot) => (
-                    slot.request.function_call_id.clone().unwrap_or_default(),
-                    serde_json::to_string(&slot.request.args).unwrap_or_default(),
-                ),
-                // 无 pending 条目（已决待 apply 窗口/纯请求形态）：原生自带脱敏参数
-                None => (
-                    String::new(),
-                    serde_json::to_string(&request.args_redacted).unwrap_or_default(),
-                ),
-            };
-            if !call_id.is_empty() {
-                covered_calls.insert(call_id.clone());
-            }
-            items.push(InboxItem {
-                request_id: request.id.clone(),
-                call_id,
-                tool: request.tool_name.clone(),
-                preview,
-                created_at: request.created_at,
-            });
-        }
-        // 窄等待表兜底并入（宽面未覆盖的停靠——submit 失败/服务未装配）
-        for slot in t.waiting.values() {
-            if slot.req.session_id == session_id
-                && !slot.req.function_call_id.is_empty()
-                && !covered_calls.contains(&slot.req.function_call_id)
-            {
+        // 宽面段（单锁）：open 请求主面（call_id 经 fingerprint 从停靠调用反查——
+        // 原生 ApprovalRequest 不携带 call id）。锁不跨 await：窄段查库在锁外。
+        {
+            let t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            for request in t.requests.values() {
+                if !request.is_open() || request.scope.session_id != session_key {
+                    continue;
+                }
+                // 同 (scope, fingerprint) 反查停靠调用拿 call_id 与原始参数
+                let pending = t
+                    .adk_pending
+                    .get(&(request.scope.clone(), request.fingerprint.clone()));
+                let (call_id, preview) = match pending {
+                    Some(slot) => (
+                        slot.request.function_call_id.clone().unwrap_or_default(),
+                        serde_json::to_string(&slot.request.args).unwrap_or_default(),
+                    ),
+                    // 无 pending 条目（已决待 apply 窗口/纯请求形态）：原生自带脱敏参数
+                    None => (
+                        String::new(),
+                        serde_json::to_string(&request.args_redacted).unwrap_or_default(),
+                    ),
+                };
+                if !call_id.is_empty() {
+                    covered_calls.insert(call_id.clone());
+                }
                 items.push(InboxItem {
-                    request_id: slot.req.request_id.to_string(),
-                    call_id: slot.req.function_call_id.clone(),
-                    tool: slot.req.tool.clone(),
-                    preview: slot.req.preview.clone(),
-                    created_at: slot.req.created_at,
+                    request_id: request.id.clone(),
+                    call_id,
+                    tool: request.tool_name.clone(),
+                    preview,
+                    created_at: request.created_at,
+                });
+            }
+        }
+        // 窄等待表兜底并入（库读——submit 失败/服务未装配的兜底形态，以及宽面
+        // 重启丢失后挂起审批的前端卡兜底；covered_calls 仍为宽面覆盖标记）
+        let rows = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(db_entities::approval_pending::Column::SessionId.eq(session_id))
+            .all(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        for m in rows {
+            if !m.function_call_id.is_empty() && !covered_calls.contains(&m.function_call_id) {
+                items.push(InboxItem {
+                    request_id: m.id.to_string(),
+                    call_id: m.function_call_id.clone(),
+                    tool: m.tool,
+                    preview: m.preview,
+                    created_at: m.created_at,
                 });
             }
         }
@@ -592,23 +603,32 @@ impl ApprovalGateImpl {
 
     /// 等待项取回（approve remember 落规则的命令事实源，登记项 2）：以后端等待表
     /// 记录为准、不信任前端回传——preview 是登记时的 args JSON（command 字段即
-    /// 审批命令）。双寻址对齐端点口径：call_id 优先（by_call 索引），UUID 形态回落
-    /// request_id 直取。decide 写 decided 不移除条目，回填成功后本方法仍可读。
+    /// 审批命令）。双寻址对齐端点口径：call_id 优先（by_call 唯一约束），UUID 形态
+    /// 回落 request_id 直取。decide 写 decided 不移除行，回填成功后本方法仍可读。
     pub async fn pending_by_address(
         &self,
         approval_id: &str,
     ) -> AppResult<Option<ApprovalRequest>> {
-        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        let key = (self.inner.tenant_id, approval_id.to_string());
-        let req_id = t.by_call.get(&key).copied();
-        Ok(req_id
-            .and_then(|id| t.waiting.get(&id))
-            .or_else(|| {
-                Uuid::parse_str(approval_id)
-                    .ok()
-                    .and_then(|rid| t.waiting.get(&rid))
-            })
-            .map(|s| s.req.clone()))
+        let conn = self.inner.db.conn();
+        let row = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(
+                db_entities::approval_pending::Column::FunctionCallId.eq(approval_id),
+            )
+            .one(conn)
+            .await
+            .map_err(db_err)?;
+        let row = match row {
+            Some(r) => Some(r),
+            None => match Uuid::parse_str(approval_id) {
+                Ok(rid) => db_entities::approval_pending::Entity::find_by_id(rid)
+                    .one(conn)
+                    .await
+                    .map_err(db_err)?,
+                Err(_) => None,
+            },
+        };
+        Ok(row.map(pending_request_of))
     }
 
     /// remember 落库（approve 端点"记住该规则"，登记项 2 写侧）：以审批命令为前缀
@@ -651,29 +671,41 @@ impl ApprovalGateImpl {
         }
     }
 
-    /// ask-answer 端点回填（文本不走 Decision 通道）；false=等待项已消失，幂等丢弃。
+    /// ask-answer 端点回填（文本不走 Decision 通道）；false=通道缺失（非运行中
+    /// run / 停靠轮 / 重启后通道失联），调用方回落 decide_by_call 库路径把文本经
+    /// `Approve { answer }` 落库（等待表持久化批：通道不可持久化，落库闭环）。
     pub async fn submit_ask_answer(&self, request_id: Uuid, answer: String) -> AppResult<bool> {
-        let tx = {
-            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-            t.waiting
-                .get_mut(&request_id)
-                .and_then(|s| s.answer_tx.take())
-        };
+        let tx = self
+            .inner
+            .tables
+            .lock()
+            .map_err(|_| lock_err())?
+            .answer_channels
+            .remove(&request_id);
         Ok(tx.and_then(|tx| tx.send(answer).ok()).is_some())
     }
 
-    /// 询问型工具的文本等待：对已登记 pending 挂 answer_tx 并 await（ask 端点侧
-    /// submit_ask_answer 回填）。guard 不跨 await（先取通道再挂起）。
+    /// 询问型工具的文本等待：对已登记 pending 挂 answer 通道并 await（ask 端点侧
+    /// submit_ask_answer 回填）。行存在性走库（落库形态）；通道挂内存（guard 不跨
+    /// await——先取通道再挂起）；已挂 waiter 拒绝二挂。
     pub async fn wait_answer(&self, request_id: Uuid) -> AppResult<String> {
+        let exists = db_entities::approval_pending::Entity::find_by_id(request_id)
+            .one(self.inner.db.conn())
+            .await
+            .map_err(db_err)?
+            .is_some();
+        if !exists {
+            return Err(AppError::NotFound);
+        }
         let rx = {
             let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-            match t.waiting.get_mut(&request_id) {
-                Some(slot) if slot.answer_tx.is_none() => {
+            match t.answer_channels.get(&request_id) {
+                Some(_) => return Err(AppError::NotFound),
+                None => {
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    slot.answer_tx = Some(tx);
+                    t.answer_channels.insert(request_id, tx);
                     rx
                 }
-                _ => return Err(AppError::NotFound),
             }
         };
         rx.await
@@ -748,60 +780,144 @@ impl ApprovalGateImpl {
         }
         Ok(None)
     }
+
+    /// 等待表 TTL 惰性回收（库形态，ledger ⑦）：created_at 超过 WAITING_TTL_SECS 的
+    /// 行连同 ask 文本通道一并移除（sender drop → wait_answer 收 Closed）。写入期
+    /// 调用（record_pending 首步）；两步 SELECT/DELETE 之间的窗口只影响通道关闭时点。
+    async fn expire_stale_rows(&self) -> AppResult<()> {
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(WAITING_TTL_SECS);
+        let stale = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(db_entities::approval_pending::Column::CreatedAt.lt(cutoff))
+            .all(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        if stale.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            for row in &stale {
+                t.answer_channels.remove(&row.id);
+            }
+        }
+        db_entities::approval_pending::Entity::delete_many()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(db_entities::approval_pending::Column::CreatedAt.lt(cutoff))
+            .exec(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
 }
 
-/// 契约 C 窄接口：record_pending 登记（等待表 + function_call_id 索引，upsert 幂等）、
-/// list_pending 列举、take_decision 审批桥轮询取回填、decide REST 回填、pending_count
-/// 计数、cancel_pending run 结束/桥超时清理（供 tools::AdkConfirmationBridge 消费，
-/// 装进 AgentDeps.approvals）。
+/// 契约 C 窄接口：record_pending 登记（等待表落库 + function_call_id 唯一约束，
+/// upsert 幂等）、list_pending 列举、take_decision 审批桥轮询取回填、decide REST
+/// 回填、pending_count 计数、cancel_pending run 结束/桥超时清理（供
+/// tools::AdkConfirmationBridge 消费，装进 AgentDeps.approvals）。
+///
+/// 等待表持久化批：全方法走 `approval_pending` 表（重启恢复面——REST 回填与工具
+/// 重入对重启前登记的 pending 仍生效）。回填/取走均为单行条件 UPDATE（CAS）：
+/// 写决定 `WHERE decision_json IS NULL`（已决幂等 false）、取决定
+/// `WHERE decision_json IS NOT NULL`（二次 None 幂等）——行级原子防重复消费。
 #[async_trait::async_trait]
 impl ApprovalStore for ApprovalGateImpl {
     async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()> {
-        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        // TTL/上限惰性回收（ledger ⑦）：写入期统一清理过期幽灵条目（桥超时自带
-        // cancel 与 run 收尾清场之外的第三道兜底），并拒绝超容量登记（防内存放大）。
-        expire_stale(&mut t);
-        if !t.waiting.contains_key(&req.request_id) && t.waiting.len() >= WAITING_CAP {
-            // 模型可见文案英文口径（登记项 5）：本 Err 经确认桥回填进模型上下文
-            return Err(AppError::Invalid(format!(
-                "Approval waiting table full (cap {WAITING_CAP}); registration rejected"
-            )));
+        // TTL 惰性回收（ledger ⑦）：写入期统一清理过期行（桥超时自带 cancel 与
+        // run 收尾清场之外的第三道兜底）
+        self.expire_stale_rows().await?;
+        let conn = self.inner.db.conn();
+        let existing = db_entities::approval_pending::Entity::find_by_id(req.request_id)
+            .one(conn)
+            .await
+            .map_err(db_err)?;
+        if existing.is_none() {
+            // 容量上限（租户面 COUNT，超容拒绝——防无界等待表）；同 request_id
+            // 重登记不占新容量（替换语义）
+            let count = db_entities::approval_pending::Entity::find()
+                .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+                .count(conn)
+                .await
+                .map_err(db_err)?;
+            if count >= WAITING_CAP as u64 {
+                // 模型可见文案英文口径（登记项 5）：本 Err 经确认桥回填进模型上下文
+                return Err(AppError::Invalid(format!(
+                    "Approval waiting table full (cap {WAITING_CAP}); registration rejected"
+                )));
+            }
         }
-        // 已决条目保留（C2③）：同 (tenant, call_id) 的旧条目已写 decided（用户已
-        // 回填、桥/工具尚未 take 走）时，同 call_id 的新登记直接放弃——resume 重入
-        // /桥重试场景的 upsert 不得物理删除已回填未消费的决定（早到回填丢失缺陷）
-        let key = (req.tenant_id, req.function_call_id.clone());
-        if let Some(old_id) = t.by_call.get(&key)
-            && t.waiting
-                .get(old_id)
-                .is_some_and(|slot| slot.decided.is_some())
-        {
+        // 已决条目保留（C2③）：同 (tenant, call_id) 的行已写决定（用户已回填、桥/
+        // 工具尚未 take 走）时，同 call_id 的新登记直接放弃——resume 重入/桥重试
+        // 场景的 upsert 不得物理删除已回填未消费的决定（早到回填丢失缺陷）
+        let decided = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(req.tenant_id))
+            .filter(
+                db_entities::approval_pending::Column::FunctionCallId
+                    .eq(req.function_call_id.as_str()),
+            )
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_not_null())
+            .one(conn)
+            .await
+            .map_err(db_err)?;
+        if decided.is_some() {
             return Ok(());
         }
-        // upsert 幂等：同 (tenant_id, call_id) 重登记先清旧索引（request_id 变化时旧
-        // 条目被新条目取代，桥重试/恢复场景不产生第二条；已决旧条目已被上方保留分支
-        // 拦截，此处清掉的只剩未决条目）
-        if let Some(old) = t
-            .by_call
-            .insert(
-                (req.tenant_id, req.function_call_id.clone()),
-                req.request_id,
+        // upsert 幂等：同 (tenant_id, call_id) 重登记先清旧行（request_id 变化时旧
+        // 行被新行取代，桥重试/恢复场景不产生第二条；已决旧行已被上方保留分支拦截，
+        // 此处清掉的只剩未决行）。同 call_id 旧行的 ask 文本通道随行清场（sender
+        // drop → waiter 收 Closed）。清理与写行为两条独立语句（删后写前的崩溃窗口
+        // 只丢单条挂起项，量级同进程重启面，前端 4101 幂等兜底——不加事务的简单
+        // 正确优先，审批低频路径）。
+        let replaced = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(req.tenant_id))
+            .filter(
+                db_entities::approval_pending::Column::FunctionCallId
+                    .eq(req.function_call_id.as_str()),
             )
-            .filter(|old| *old != req.request_id)
-        {
-            t.waiting.remove(&old);
+            .filter(db_entities::approval_pending::Column::Id.ne(req.request_id))
+            .all(conn)
+            .await
+            .map_err(db_err)?;
+        if !replaced.is_empty() {
+            {
+                let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+                for row in &replaced {
+                    t.answer_channels.remove(&row.id);
+                }
+            }
+            db_entities::approval_pending::Entity::delete_many()
+                .filter(
+                    db_entities::approval_pending::Column::Id
+                        .is_in(replaced.iter().map(|r| r.id)),
+                )
+                .exec(conn)
+                .await
+                .map_err(db_err)?;
         }
-        t.waiting
-            .entry(req.request_id)
-            .and_modify(|slot| {
-                slot.req = req.clone();
-                slot.decided = None;
-            })
-            .or_insert_with(|| WaitSlot {
-                req,
-                decided: None,
-                answer_tx: None,
-            });
+        let am = db_entities::approval_pending::ActiveModel {
+            id: Set(req.request_id),
+            tenant_id: Set(req.tenant_id),
+            session_id: Set(req.session_id),
+            owner_user_id: Set(req.owner_user_id),
+            run_id: Set(req.run_id),
+            function_call_id: Set(req.function_call_id),
+            tool: Set(req.tool),
+            preview: Set(req.preview),
+            created_at: Set(req.created_at),
+            // 新登记未决（同 request_id 重登记重置决定——内存版 and_modify 同款）
+            decision_json: Set(None),
+            decided_at: Set(None),
+        };
+        match existing {
+            // 同 request_id 重登记：更新行（ask 文本通道保留——waiter 挂着继续有效，
+            // 内存版 and_modify 不动 answer_tx 同款）
+            Some(_) => {
+                am.update(conn).await.map_err(db_err)?;
+            }
+            None => {
+                am.insert(conn).await.map_err(db_err)?;
+            }
+        }
         Ok(())
     }
 
@@ -810,107 +926,181 @@ impl ApprovalStore for ApprovalGateImpl {
         tenant_id: Uuid,
         session_id: Option<Uuid>,
     ) -> AppResult<Vec<ApprovalRequest>> {
-        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        Ok(t.waiting
-            .values()
-            .map(|s| &s.req)
-            .filter(|r| {
-                r.tenant_id == tenant_id && session_id.is_none_or(|sid| r.session_id == sid)
-            })
-            .cloned()
-            .collect())
+        let mut query = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(tenant_id));
+        if let Some(sid) = session_id {
+            query = query.filter(db_entities::approval_pending::Column::SessionId.eq(sid));
+        }
+        let rows = query.all(self.inner.db.conn()).await.map_err(db_err)?;
+        Ok(rows.into_iter().map(pending_request_of).collect())
     }
 
     async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>> {
-        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        // trait 签名只带 call_id，按实例租户组键取（与登记侧 req.tenant_id 一致：
-        // 实例单租户构造，for_session 视图 record_pending 亦强制归属同一租户）
-        let key = (self.inner.tenant_id, function_call_id.to_string());
-        let req_id = t.by_call.get(&key).copied();
-        Ok(req_id
-            .and_then(|id| t.waiting.get_mut(&id))
-            .and_then(|s| s.decided.take()))
-    }
-
-    /// REST 回填：写 decided（不立即移除——审批桥轮询 take_decision 取走后等待项仍在，
-    /// run 结束随 cancel_pending/等待表清理）；false=等待项已消失（run 已结束）或决定
-    /// 已被取走，调用方落 4101 幂等丢弃（§4.1 竞态处理）。写成功时经双视图联动桥
-    /// 镜像 adk 视图（同锁窗口原子——恢复扫描命中的修复点，见 mirror_to_adk_view）。
-    async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool> {
-        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        let hit_call_id = match t.waiting.get_mut(&request_id) {
-            Some(slot) if slot.decided.is_none() => {
-                slot.decided = Some(decision.clone());
-                Some(slot.req.function_call_id.clone())
-            }
-            _ => None,
+        // trait 签名只带 call_id，按实例租户过滤（与登记侧 req.tenant_id 一致：
+        // 实例单租户构造，for_session 视图 record_pending 亦强制归属同一租户）。
+        // CAS 取走：决定行内 Some → NULL 单行条件 UPDATE，受影响 0 行（并发已取走）
+        // → None 幂等；行保留为未决（TTL/cancel 清理）——取走幂等（二次 None）。
+        let conn = self.inner.db.conn();
+        let row = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(
+                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
+            )
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_not_null())
+            .one(conn)
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
         };
-        Ok(match hit_call_id {
-            // 写成功才镜像（同锁窗口；call_id 反查 adk_pending，未命中只写窄视图）
-            Some(call_id) => {
-                mirror_to_adk_view(&mut t, &call_id, &decision);
-                true
-            }
-            None => false,
-        })
+        let decision: ApprovalDecision = serde_json::from_str(
+            row.decision_json.as_deref().unwrap_or_default(),
+        )
+        .map_err(|e| AppError::Internal(format!("Approval decision corrupted: {e}")))?;
+        let res = db_entities::approval_pending::Entity::update_many()
+            .col_expr(
+                db_entities::approval_pending::Column::DecisionJson,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(
+                db_entities::approval_pending::Column::DecidedAt,
+                Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+            )
+            .filter(db_entities::approval_pending::Column::Id.eq(row.id))
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_not_null())
+            .exec(conn)
+            .await
+            .map_err(db_err)?;
+        if res.rows_affected == 0 {
+            return Ok(None); // 并发已被取走（多实例/同实例竞态）：二次 None 幂等
+        }
+        Ok(Some(decision))
     }
 
-    /// 按 call_id 写回决定（终审 F1：前端以 SSE functionCallId 寻址的真实放行入口）——
-    /// by_call 索引查 pending → 写 decided，单锁内原子（与 take_decision/cancel_pending/
-    /// decide 同锁，三方竞态收口）；false=查无（run 已结束）或已决（决定已被取走）。
-    /// 写成功时经双视图联动桥镜像 adk 视图（同锁窗口原子——无人值守恢复轮重派的
-    /// 修复点，见 mirror_to_adk_view）。
+    /// REST 回填：CAS 写 decided（不立即删行——审批桥轮询 take_decision 取走后等待
+    /// 行仍在，run 结束随 cancel_pending/TTL 清理）；受影响 0 行（行已消失/决定已被
+    /// 取走/已决）→ false，调用方落 4101 幂等丢弃（§4.1 竞态处理）。写成功时经双
+    /// 视图联动桥镜像 adk 视图（内存宽视图，同实例 adk_pending 命中才写）。
+    async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool> {
+        let payload = decision_payload(&decision)?;
+        let res = db_entities::approval_pending::Entity::update_many()
+            .col_expr(
+                db_entities::approval_pending::Column::DecisionJson,
+                Expr::value(payload),
+            )
+            .col_expr(
+                db_entities::approval_pending::Column::DecidedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(db_entities::approval_pending::Column::Id.eq(request_id))
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
+            .exec(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        if res.rows_affected == 0 {
+            return Ok(false);
+        }
+        // 镜像（call_id 从行反查；宽视图写不涉及库行）
+        let call_id = db_entities::approval_pending::Entity::find_by_id(request_id)
+            .one(self.inner.db.conn())
+            .await
+            .map_err(db_err)?
+            .map(|m| m.function_call_id);
+        if let Some(call_id) = call_id {
+            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            mirror_to_adk_view(&mut t, &call_id, &decision);
+        }
+        Ok(true)
+    }
+
+    /// 按 call_id 写回决定（终审 F1：前端以 SSE functionCallId 寻址的真实放行入口）
+    /// ——by_call 唯一约束寻址 → CAS 写 decided（查无/已决 → false，4101 幂等）。
+    /// 写成功时经双视图联动桥镜像 adk 视图（无人值守恢复轮重派的修复点）。
     async fn decide_by_call(
         &self,
         function_call_id: &str,
         decision: ApprovalDecision,
     ) -> AppResult<bool> {
-        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        // 与 take_decision 同款租户组键（实例单租户构造，登记侧强制归属同一租户）
-        let key = (self.inner.tenant_id, function_call_id.to_string());
-        let req_id = t.by_call.get(&key).copied();
-        let hit = req_id
-            .and_then(|id| t.waiting.get_mut(&id))
-            .filter(|s| s.decided.is_none())
-            .map(|s| {
-                s.decided = Some(decision.clone());
-                true
-            })
-            .unwrap_or(false);
-        if hit {
-            mirror_to_adk_view(&mut t, function_call_id, &decision);
+        let conn = self.inner.db.conn();
+        let row = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(
+                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
+            )
+            .one(conn)
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let payload = decision_payload(&decision)?;
+        let res = db_entities::approval_pending::Entity::update_many()
+            .col_expr(
+                db_entities::approval_pending::Column::DecisionJson,
+                Expr::value(payload),
+            )
+            .col_expr(
+                db_entities::approval_pending::Column::DecidedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(db_entities::approval_pending::Column::Id.eq(row.id))
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
+            .exec(conn)
+            .await
+            .map_err(db_err)?;
+        if res.rows_affected == 0 {
+            return Ok(false);
         }
-        Ok(hit)
+        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        mirror_to_adk_view(&mut t, function_call_id, &decision);
+        Ok(true)
     }
 
     async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64> {
-        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        Ok(t.waiting
-            .values()
-            .filter(|s| s.req.tenant_id == tenant_id)
-            .count() as u64)
+        db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(tenant_id))
+            .count(self.inner.db.conn())
+            .await
+            .map_err(db_err)
     }
 
-    /// run 结束/桥超时后清理 pending（防脏数据滞留）；与 take_decision 同锁原子——
-    /// cancel 生效后桥必取不到已清理项的决定（迟到 decide 落 false 幂等回执）。
+    /// run 结束/桥超时后清理 pending（防脏数据滞留）；行删除 + ask 文本通道关闭
+    /// （sender drop → wait_answer 收 Closed）——take 与 cancel 的竞态在行级
+    /// DELETE 原子性下收口：cancel 生效后桥必取不到已清理项的决定（迟到 decide
+    /// 落 false 幂等回执）。重复清理查无 → false 幂等。
     async fn cancel_pending(&self, function_call_id: &str) -> AppResult<bool> {
-        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        // 与 take_decision 同款租户组键（trait 签名只带 call_id）
-        let key = (self.inner.tenant_id, function_call_id.to_string());
-        let Some(req_id) = t.by_call.remove(&key) else {
+        let conn = self.inner.db.conn();
+        let row = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(
+                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
+            )
+            .one(conn)
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
             return Ok(false);
         };
-        // 关闭 ask 文本通道（drop sender → wait_answer 收 Closed）
-        let removed = t.waiting.remove(&req_id).is_some();
-        Ok(removed)
+        db_entities::approval_pending::Entity::delete_by_id(row.id)
+            .exec(conn)
+            .await
+            .map_err(db_err)?;
+        self.inner
+            .tables
+            .lock()
+            .map_err(|_| lock_err())?
+            .answer_channels
+            .remove(&row.id);
+        Ok(true)
     }
 
     /// 等待项归属查询（Task 13 端点过滤事实源）：登记时已强制归属本实例租户。
     async fn ownership(&self, request_id: Uuid) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
-        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        Ok(t.waiting
-            .get(&request_id)
-            .map(|s| (s.req.tenant_id, s.req.owner_user_id, s.req.session_id)))
+        let row = db_entities::approval_pending::Entity::find_by_id(request_id)
+            .one(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(|m| (m.tenant_id, m.owner_user_id, m.session_id)))
     }
 
     /// 归属查询的 call 键形态（终审 F1：approve 双寻址过滤先走此路）。
@@ -918,12 +1108,15 @@ impl ApprovalStore for ApprovalGateImpl {
         &self,
         function_call_id: &str,
     ) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
-        let t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        let key = (self.inner.tenant_id, function_call_id.to_string());
-        Ok(t.by_call
-            .get(&key)
-            .and_then(|id| t.waiting.get(id))
-            .map(|s| (s.req.tenant_id, s.req.owner_user_id, s.req.session_id)))
+        let row = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(
+                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
+            )
+            .one(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(|m| (m.tenant_id, m.owner_user_id, m.session_id)))
     }
 
     /// 原生收件箱提交（工具内确认停靠 → ApprovalService.submit_call）：服务装配
@@ -947,20 +1140,25 @@ impl ApprovalStore for ApprovalGateImpl {
     }
 }
 
-/// 等待表 TTL 惰性回收：created_at 超过 WAITING_TTL_SECS 的条目连同 by_call 索引
-/// 一并移除（ask 文本通道随 sender drop 关闭）。锁内调用（record_pending 持锁期）。
-fn expire_stale(t: &mut Tables) {
-    let now = chrono::Utc::now().timestamp();
-    let stale: Vec<Uuid> = t
-        .waiting
-        .iter()
-        .filter(|(_, s)| now - s.req.created_at.timestamp() > WAITING_TTL_SECS)
-        .map(|(id, _)| *id)
-        .collect();
-    for id in stale {
-        t.waiting.remove(&id);
+/// 行 → 契约 C 请求体（等待表库行重建 wire 内核形态）。
+fn pending_request_of(m: db_entities::approval_pending::Model) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: m.id,
+        tenant_id: m.tenant_id,
+        session_id: m.session_id,
+        owner_user_id: m.owner_user_id,
+        run_id: m.run_id,
+        function_call_id: m.function_call_id,
+        tool: m.tool,
+        preview: m.preview,
+        created_at: m.created_at,
     }
-    t.by_call.retain(|_, id| t.waiting.contains_key(id));
+}
+
+/// 决定 → JSON 载荷（decision_json 列；反序列化侧 take_decision 同构往返）。
+fn decision_payload(decision: &ApprovalDecision) -> AppResult<String> {
+    serde_json::to_string(decision)
+        .map_err(|e| AppError::Internal(format!("Approval decision serialize failed: {e}")))
 }
 
 /// 双视图联动桥（goal P2 Task 1）：窄决定镜像到 adk 视图。
@@ -1052,49 +1250,81 @@ impl ApprovalStore for SessionScopedStore {
     }
 
     async fn decide(&self, request_id: Uuid, decision: ApprovalDecision) -> AppResult<bool> {
-        // 跨会话回填拒绝与写 decided 收在同一把锁内——两段锁之间条目可能被 cancel/
-        // 重登记改属（TOCTOU），单锁原子判定；false → 4101 幂等丢弃。
-        // 写成功时经双视图联动桥镜像 adk 视图（同锁窗口，见 mirror_to_adk_view）
-        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        let hit_call_id = match t.waiting.get_mut(&request_id) {
-            Some(slot) if slot.decided.is_none() && slot.req.session_id == self.session_id => {
-                slot.decided = Some(decision.clone());
-                Some(slot.req.function_call_id.clone())
-            }
-            _ => None,
-        };
-        Ok(match hit_call_id {
-            Some(call_id) => {
-                mirror_to_adk_view(&mut t, &call_id, &decision);
-                true
-            }
-            None => false,
-        })
+        // 跨会话回填拒绝与写 decided 收在同一条件 UPDATE（session 过滤进 CAS WHERE
+        // ——TOCTOU 免除）；false → 4101 幂等丢弃。写成功时经双视图联动桥镜像
+        // adk 视图（内存宽视图）。
+        let payload = decision_payload(&decision)?;
+        let res = db_entities::approval_pending::Entity::update_many()
+            .col_expr(
+                db_entities::approval_pending::Column::DecisionJson,
+                Expr::value(payload),
+            )
+            .col_expr(
+                db_entities::approval_pending::Column::DecidedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(db_entities::approval_pending::Column::Id.eq(request_id))
+            .filter(db_entities::approval_pending::Column::SessionId.eq(self.session_id))
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
+            .exec(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        if res.rows_affected == 0 {
+            return Ok(false);
+        }
+        let call_id = db_entities::approval_pending::Entity::find_by_id(request_id)
+            .one(self.inner.db.conn())
+            .await
+            .map_err(db_err)?
+            .map(|m| m.function_call_id);
+        if let Some(call_id) = call_id {
+            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            mirror_to_adk_view(&mut t, &call_id, &decision);
+        }
+        Ok(true)
     }
 
-    /// 会话视图的 call 键回填（终审 F1）：与上方 decide 同款单锁原子形态——
-    /// by_call 索引寻址 + 跨会话拒绝收在同一把锁内。写成功时经双视图联动桥
-    /// 镜像 adk 视图（同锁窗口，见 mirror_to_adk_view）。
+    /// 会话视图的 call 键回填（终审 F1）：by_call 唯一约束寻址 + 跨会话拒绝收在
+    /// 同一 CAS 条件（session 进 WHERE）。写成功时经双视图联动桥镜像 adk 视图。
     async fn decide_by_call(
         &self,
         function_call_id: &str,
         decision: ApprovalDecision,
     ) -> AppResult<bool> {
-        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        let key = (self.inner.tenant_id, function_call_id.to_string());
-        let req_id = t.by_call.get(&key).copied();
-        let hit = req_id
-            .and_then(|id| t.waiting.get_mut(&id))
-            .filter(|s| s.decided.is_none() && s.req.session_id == self.session_id)
-            .map(|s| {
-                s.decided = Some(decision.clone());
-                true
-            })
-            .unwrap_or(false);
-        if hit {
-            mirror_to_adk_view(&mut t, function_call_id, &decision);
+        let conn = self.inner.db.conn();
+        let row = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(
+                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
+            )
+            .one(conn)
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let payload = decision_payload(&decision)?;
+        let res = db_entities::approval_pending::Entity::update_many()
+            .col_expr(
+                db_entities::approval_pending::Column::DecisionJson,
+                Expr::value(payload),
+            )
+            .col_expr(
+                db_entities::approval_pending::Column::DecidedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(db_entities::approval_pending::Column::Id.eq(row.id))
+            .filter(db_entities::approval_pending::Column::SessionId.eq(self.session_id))
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
+            .exec(conn)
+            .await
+            .map_err(db_err)?;
+        if res.rows_affected == 0 {
+            return Ok(false);
         }
-        Ok(hit)
+        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+        mirror_to_adk_view(&mut t, function_call_id, &decision);
+        Ok(true)
     }
 
     async fn pending_count(&self, tenant_id: Uuid) -> AppResult<u64> {

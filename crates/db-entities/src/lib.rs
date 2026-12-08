@@ -5,6 +5,7 @@
 //! 9 回放增量游标｜10 分区（session_events 按 session_id、audit_logs 按月）｜
 //! 11 迁移三库矩阵｜12 nullable-unique 三库通吃｜13 租户内唯一以 tenant_id 前导。
 pub mod api_tokens;
+pub mod approval_pending;
 pub mod approval_rules;
 pub mod attachments;
 pub mod audit_logs;

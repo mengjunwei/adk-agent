@@ -319,14 +319,24 @@ async fn ask_answer_roundtrip() {
     let gate2 = gate.clone();
     let id = req.request_id;
     let waiter = tokio::spawn(async move { gate2.wait_answer(id).await });
-    // current_thread 运行时：让 waiter 先挂上 answer_tx 再回填
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    assert!(
-        gate.submit_ask_answer(req.request_id, "确认继续".into())
+    // 轮询等待通道挂上（等待表落库批：wait_answer 挂通道前置一次行存在性库查询，
+    // 固定 sleep 在机器负载下不够——submit 幂等 false 不消费，通道挂上后必 true）
+    let mut delivered = false;
+    for _ in 0..200 {
+        if gate
+            .submit_ask_answer(req.request_id, "确认继续".into())
             .await
             .ok()
-            .unwrap_or(false),
-        "活跃等待项文本回填成功"
+            .unwrap_or(false)
+        {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        delivered,
+        "活跃等待项文本回填成功（通道挂上后送达）"
     );
     assert_eq!(
         waiter.await.ok().and_then(|r| r.ok()).unwrap_or_default(),

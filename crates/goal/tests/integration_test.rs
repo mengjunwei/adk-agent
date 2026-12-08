@@ -793,7 +793,13 @@ async fn e2e_ask_text_full_loop_real_route() {
     {
         panic!("paused 快照应携带触发原因");
     }
-    let record = rig.run(&run_id).await;
+    // run Waiting 轮询到位（等待表落库批注：工具挂起路径经库登记后 goal paused 与
+    // run Waiting 的写入窗口拉开——直取记录的既有形态在机器负载下偶见非 Waiting
+    // 快照，改 wait_run 轮询等 Waiting 再断言 checkpoint，语义等价消时序脆弱）
+    let record = wait_run(&rig, |r| {
+        r.run_id == run_id && r.state == RunState::Waiting
+    })
+    .await;
     let (_fingerprints, expires_at) = assert_parked(&record, &run_id);
     if expires_at.is_some() {
         panic!("pause 档 checkpoint expires_at 应为 None（等人工），实际 {expires_at:?}");
