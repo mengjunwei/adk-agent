@@ -438,16 +438,9 @@ function ChatInner(props: { sessionId: string }) {
           onDone={dismissSteerNote}
         />
       ) : null}
-      {goalEnabled && state.goal ? (
-        <GoalCard
-          goal={state.goal}
-          busy={resumeBusy}
-          onResume={() => onGoalPatch('active')}
-          onPatch={onGoalPatch}
-          onClear={onGoalClear}
-          waitingAsk={goalWaitingAsk}
-        />
-      ) : null}
+      {/* goal 胶囊化（用户裁定：底部全宽通栏撤除——对齐参照实现形态）：装配
+          移 Composer 工具行插槽（容量圆环左邻同区域）；能力位门控 + 判空逻辑
+          原样，仅换挂载位 */}
       {/* 子代理状态卡（subagent P3 Task 6）：capabilities 无 subagent 能力位
           不挂载不回读；map 顺序按对象键序（回读 created_at 升序 / SSE upsert
           就地更新），卡片挂消息流 map 渲染——树形聚合最小形态 */}
@@ -483,6 +476,20 @@ function ChatInner(props: { sessionId: string }) {
         onCancel={run.cancel}
         steerQueue={state.steerQueue}
         onRemoveSteer={(id) => dispatch({ type: 'steer_remove', id })}
+        // goal 胶囊（用户裁定胶囊化）：composer 工具行右区渲染（容量圆环左邻）
+        //——五回调/判定装配原样，仅挂载位从底部通栏迁移
+        goalIndicator={
+          goalEnabled && state.goal ? (
+            <GoalCard
+              goal={state.goal}
+              busy={resumeBusy}
+              onResume={() => onGoalPatch('active')}
+              onPatch={onGoalPatch}
+              onClear={onGoalClear}
+              waitingAsk={goalWaitingAsk}
+            />
+          ) : undefined
+        }
         // 上下文容量圆环（参照实现 Zed 式位置：composer 工具行左端；悬停显面板）
         usage={state.usage}
       />

@@ -6,7 +6,6 @@
 // 当前: xxx」（批 5 快照三字段数据源）+ 右侧 diffStats「N 个文件 +x −y」（灰/绿/
 // 红数字等宽）——任务摘要行与结果折叠窗保持，工具流入口语义内嵌。
 import { useState } from 'react';
-import { Link } from 'react-router';
 import type { SubagentSnapshot } from '@/api/types';
 
 /** 七态徽标元数据（框架 SubagentStatus::as_str() camelCase 串 → 中文文案 + 色彩
