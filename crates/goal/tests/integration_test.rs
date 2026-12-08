@@ -1015,7 +1015,9 @@ async fn native_decide_wakes_parked_run_without_wake_hook() {
     let snap = rig.start_goal(session, "原生唤醒目标", None).await;
     let run_id = rig.only_run_id().await;
     wait_goal_status(&rig, &snap.goal_id, "paused").await;
-    let record = rig.run(&run_id).await;
+    // 停靠态断言走 wait_run 轮询（并行负载下毫秒级库往返的瞬态抖动容错——
+    // 等待表批评审 R7/R8 同款手法；直取单点读在合成跑批时观测到瞬态 Running）
+    let record = wait_run(&rig, |r| r.state == RunState::Waiting).await;
     let (_fingerprints, expires_at) = assert_parked(&record, &run_id);
     if expires_at.is_some() {
         panic!("pause 档 checkpoint expires_at 应为 None，实际 {expires_at:?}");
