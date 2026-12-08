@@ -3,13 +3,35 @@
 // 主行左侧承载工具身份；组内隐藏（左竖轨已提供组结构感，逐卡图标是噪音）。
 
 /** 图标名集合：terminal=执行命令 / eye=读取 / search=查找搜索 / pen=写入编辑 /
- *  image=截图 / bubble=提问 / wrench=兜底。 */
-export type ToolIconName = 'terminal' | 'eye' | 'search' | 'pen' | 'image' | 'bubble' | 'wrench';
+ *  image=截图 / bubble=提问 / plug=MCP 外接工具 / wrench=兜底。 */
+export type ToolIconName =
+  | 'terminal'
+  | 'eye'
+  | 'search'
+  | 'pen'
+  | 'image'
+  | 'bubble'
+  | 'plug'
+  | 'wrench';
+
+/**
+ * MCP 工具来源解析（审计 P3 #20）：MCP 工具名带 slug 命名空间前缀
+ * （crates/mcp NamedToolset 形态 `mcp__{slug}__{tool}`，naming_test 同源）——
+ * 前缀本身携带 server 来源信息，无需后端 wire 扩展即可渲染来源徽标。
+ * 命中返回 slug（`mcp__fs__read_file` → `fs`），非 MCP 工具返回 null。
+ */
+export function mcpSourceOf(tool: string): string | null {
+  const m = /^mcp__([A-Za-z0-9_-]+)__/.exec((tool ?? '').trim());
+  return m?.[1] ?? null;
+}
 
 /** 工具名 → 图标名（与 toolTitle 同款归一口径：派生标签按首个「 · 」分段取原名；
  *  deriveToolLabel 的中文派生段「搜索 / 文件操作」一并覆盖）。 */
 export function toolIconName(tool: string): ToolIconName {
   const base = (tool ?? '').trim().split(' · ')[0] ?? '';
+  // MCP 外接工具族专用图标（plug）——区分于内置工具与未知兜底 wrench；
+  // 前缀判定优先于名称语义（mcp__fs__read_file 是外接工具非内置 read_file）
+  if (mcpSourceOf(base) !== null) return 'plug';
   if (base === 'shell' || base === '执行命令') return 'terminal';
   if (base === 'read_file' || base === '读取文件') return 'eye';
   if (base === 'glob_files' || base === '查找文件') return 'search';
@@ -56,6 +78,15 @@ const PATHS: Record<ToolIconName, React.ReactNode> = {
     </>
   ),
   bubble: <path d="M4 5h16v11H9l-5 4V5z" />,
+  // MCP 外接工具（lucide plug 风格手绘：插头 + 引脚）
+  plug: (
+    <>
+      <path d="M12 22v-5" />
+      <path d="M9 8V2" />
+      <path d="M15 8V2" />
+      <path d="M18 8v5a6 6 0 0 1-12 0V8Z" />
+    </>
+  ),
   wrench: (
     <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
   ),

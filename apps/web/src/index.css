@@ -1587,6 +1587,17 @@ html[data-theme='light'] .tool-btn.send-btn:disabled {
   color: var(--done);
   white-space: nowrap;
 }
+/* MCP 工具来源徽标（审计 P3 #20）：标题后小字胶囊（对齐参考实现 tool-source
+   形态——server 名 muted 字 + accent-dim 底；数据源是 mcp__{slug}__ 前缀解析） */
+.tool-source {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 1px 7px;
+  border-radius: 8px;
+  background: var(--accent-dim);
+  white-space: nowrap;
+}
 
 /* ════════════ 截图结果卡 ════════════ */
 .shot-img {

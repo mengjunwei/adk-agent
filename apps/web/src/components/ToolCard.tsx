@@ -15,7 +15,7 @@ import {
   toolBodyKind,
   toolTitle,
 } from '@/utils/toolDisplay';
-import { ToolIcon } from '@/utils/toolIcon';
+import { ToolIcon, mcpSourceOf } from '@/utils/toolIcon';
 
 /**
  * 复制按钮：navigator.clipboard.writeText + 「已复制」反馈 1s（低调文本钮，
@@ -115,6 +115,9 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
   const { item, inGroup } = props;
   const title = toolTitle(item.tool, item.args);
   const kind = toolBodyKind(item.tool);
+  // MCP 来源徽标（审计 P3 #20）：`mcp__{slug}__{tool}` 前缀解析 server slug——
+  // 参照 serverName 小徽标同位（标题后、状态标记前）；组内子卡随图标一并隐藏
+  const mcpSource = inGroup ? null : mcpSourceOf(item.tool);
   const cmd = kind === 'shell' ? shellCommand(item.args) : '';
   const path = kind === 'file' ? filePathOf(item.args) : '';
   // 文件写入类 diff 视图：response.diff（unified diff 原生字段）优先、args 构造
@@ -193,6 +196,12 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
             title
           )}
         </span>
+        {/* MCP 来源徽标（参照 tool-source 小字胶囊：accent-dim 底 + muted 字） */}
+        {mcpSource ? (
+          <span className="tool-source shrink-0" data-testid="tool-source" title={`MCP · ${mcpSource}`}>
+            {mcpSource}
+          </span>
+        ) : null}
         {!inGroup && item.status === 'ok' && exitCode !== null ? (
           // shell 成功：安静行内 exit 码（✓ 风格不做药丸）
           <span className="exit-quiet ml-auto shrink-0">✓ exit {exitCode}</span>

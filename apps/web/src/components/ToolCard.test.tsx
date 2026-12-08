@@ -106,6 +106,20 @@ describe('ToolCard 语义化', () => {
     rerender(<ToolCard item={item({ status: 'running' })} />);
     expect(screen.getByTestId('tool-card').className).toContain('hover:border-[var(--border-hover)]');
   });
+
+  it('MCP 工具来源徽标（审计 P3 #20）：标题后小字胶囊渲染 slug，非 MCP 工具不渲染', () => {
+    // mcp__{slug}__{tool} 前缀即来源信息（crates/mcp 命名形态）——无需后端 wire 扩展
+    const { rerender } = render(
+      <ToolCard item={item({ tool: 'mcp__fs__read_file', status: 'ok' })} />,
+    );
+    expect(screen.getByTestId('tool-source')).toHaveTextContent('fs');
+    expect(screen.getByTestId('tool-source').className).toContain('tool-source');
+    rerender(<ToolCard item={item({ tool: 'shell', status: 'ok' })} />);
+    expect(screen.queryByTestId('tool-source')).not.toBeInTheDocument();
+    // 组内子卡隐藏（随图标/状态标记同口径——组头已承载身份）
+    render(<ToolCard item={item({ tool: 'mcp__fs__list', status: 'ok' })} inGroup />);
+    expect(screen.queryByTestId('tool-source')).not.toBeInTheDocument();
+  });
 });
 
 describe('ToolCard 运行中提示行与已中止终态（审计 P2 #5/#6）', () => {

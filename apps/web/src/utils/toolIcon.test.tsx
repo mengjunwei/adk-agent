@@ -1,7 +1,7 @@
 // 工具图标映射测试（toolIconName 纯派生 + ToolIcon 渲染 data-icon 断言）。
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { ToolIcon, toolIconName } from '@/utils/toolIcon';
+import { ToolIcon, mcpSourceOf, toolIconName } from '@/utils/toolIcon';
 
 describe('toolIconName 语义映射', () => {
   it('我方 builtin 清单对号入座', () => {
@@ -15,6 +15,19 @@ describe('toolIconName 语义映射', () => {
     expect(toolIconName('ask_user')).toBe('bubble');
     expect(toolIconName('mcp_unknown_tool')).toBe('wrench');
     expect(toolIconName('')).toBe('wrench');
+  });
+  it('MCP 外接工具族：plug 专用图标 + 来源 slug 解析（审计 P3 #20）', () => {
+    // crates/mcp NamedToolset 命名形态 mcp__{slug}__{tool}（naming_test 同源）
+    expect(toolIconName('mcp__fs__read_file')).toBe('plug');
+    expect(toolIconName('mcp__browser-01__list')).toBe('plug');
+    // 前缀判定优先于名称语义（外接 read_file 非内置 read_file 的 eye）
+    expect(mcpSourceOf('mcp__fs__read_file')).toBe('fs');
+    expect(mcpSourceOf('mcp__browser-01__list')).toBe('browser-01');
+    // 派生标签形态与边界：非 mcp__ 前缀不误判
+    expect(toolIconName('mcp__fs__read_file · a.rs')).toBe('plug');
+    expect(mcpSourceOf('shell')).toBeNull();
+    expect(mcpSourceOf('mcp__nosuffix')).toBeNull();
+    expect(mcpSourceOf('')).toBeNull();
   });
   it('回放派生标签（「shell · cmd」形态）按首段归一', () => {
     expect(toolIconName('shell · cargo build')).toBe('terminal');
