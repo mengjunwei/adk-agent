@@ -129,6 +129,8 @@ function ChatInner(props: { sessionId: string }) {
           idx,
           msgId: it.id,
           preview: it.text.replace(/\s+/g, ' ').trim().slice(0, 120),
+          // 发送时刻（审计 P3 #22）：实时 optimistic / 回放 createdAt 双源
+          time: it.timestamp,
         });
       }
     });

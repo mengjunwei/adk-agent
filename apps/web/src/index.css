@@ -2150,6 +2150,24 @@ html[data-theme='light'] .tool-btn.send-btn:disabled {
   border-radius: 10px;
   box-shadow: var(--shadow), 0 8px 24px rgba(0, 0, 0, 0.18);
   overflow: hidden;
+  /* 进场动画（审计 P3 #22 对齐参考实现 rail-fly 过渡：左侧淡入平移 0.15s；
+     条件渲染即进场帧播放，离场省略——hover 离开即卸载） */
+  animation: rail-fly-in 0.15s ease;
+}
+@keyframes rail-fly-in {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rail-flyout {
+    animation: none;
+  }
 }
 .rail-flyout-scroll {
   flex: 1;

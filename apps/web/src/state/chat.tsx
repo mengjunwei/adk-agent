@@ -62,6 +62,9 @@ export interface MessageItem {
   streaming?: boolean;
   /** 用户消息附件（仅当轮实时显示；回放路径不携带，见 MessageAttachment 注释） */
   attachments?: MessageAttachment[];
+  /** 发送时刻 ISO 8601（审计 P3 #22：实时=optimistic_user 落位时刻；回放=
+   * 落库行 createdAt 原值）——轮次导航浮层 title 的时间段数据源 */
+  timestamp?: string;
 }
 
 export interface ToolCallItem {
@@ -852,6 +855,8 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             id: `o-${ev.ordinal}`,
             role: 'user',
             text: ev.text ?? '',
+            // 落库行 createdAt 原值（审计 P3 #22）：轮次导航 title 时间段数据源
+            timestamp: ev.createdAt,
           });
         } else if (ev.role === 2) {
           const text = ev.text ?? '';
@@ -1112,6 +1117,8 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           role: 'user',
           text: action.text,
           attachments: action.attachments?.length ? action.attachments : undefined,
+          // 发送时刻（审计 P3 #22）：轮次导航 title 时间段数据源
+          timestamp: new Date().toISOString(),
         }),
       };
     case 'approval_done':

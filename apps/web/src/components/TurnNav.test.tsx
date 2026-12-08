@@ -5,8 +5,8 @@ import { TurnNav, type TurnEntry } from '@/components/TurnNav';
 
 const TURNS: TurnEntry[] = [
   { idx: 0, msgId: 'm-1', preview: '第一个问题' },
-  { idx: 4, msgId: 'm-2', preview: '第二个问题' },
-  { idx: 9, msgId: 'm-3', preview: '第三个问题' },
+  { idx: 4, msgId: 'm-2', preview: '第二个问题', time: '2026-01-01T08:30:00Z' },
+  { idx: 9, msgId: 'm-3', preview: '第三个问题', time: 'bad-ts' },
 ];
 
 describe('TurnNav（轮次导航轨道）', () => {
@@ -23,6 +23,19 @@ describe('TurnNav（轮次导航轨道）', () => {
     expect(dashes[2]?.getAttribute('title')).toContain('#3 · 第三个问题');
     // msg-{origIdx} 锚语义映射：data-turn-idx = items 下标
     expect(dashes[1]?.getAttribute('data-turn-idx')).toBe('4');
+  });
+
+  it('title 时间段（审计 P3 #22 对齐参考实现「#N · HH:MM · 预览」）：有效时刻插入 HH:MM，缺席/无效省略', () => {
+    render(<TurnNav turns={TURNS} activeMsgId={null} onJump={() => {}} />);
+    const dashes = document.querySelectorAll('.rail-dash');
+    // 本地时区格式化期望（jsdom Date 跟宿主机时区——硬编码 HH:MM 会跨时区翻车）
+    const d = new Date('2026-01-01T08:30:00Z');
+    const pad = (x: number) => String(x).padStart(2, '0');
+    const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    expect(dashes[1]?.getAttribute('title')).toBe(`#2 · ${hhmm} · 第二个问题`);
+    // 缺席 time / 无效时刻：回落纯序号+预览（无空时间段）
+    expect(dashes[0]?.getAttribute('title')).toBe('#1 · 第一个问题');
+    expect(dashes[2]?.getAttribute('title')).toBe('#3 · 第三个问题');
   });
 
   it('点击短横线跳转对应轮次（msgId 寻址）', async () => {

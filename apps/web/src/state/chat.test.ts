@@ -2042,3 +2042,36 @@ describe('chatReducer steer 可见队列（P1 审计 #1）', () => {
     expect(s.steerQueue).toEqual([]);
   });
 });
+
+describe('用户消息 timestamp（审计 P3 #22：轮次导航 title 时间段数据源）', () => {
+  it('optimistic_user 落位携带发送时刻 ISO 8601', () => {
+    const s = chatReducer(empty, { type: 'optimistic_user', text: '帮我改代码' });
+    const msg = s.items[0];
+    expect(msg?.kind).toBe('message');
+    if (msg?.kind === 'message') {
+      expect(typeof msg.timestamp).toBe('string');
+      expect(msg.timestamp).not.toBe('');
+      // 合法 ISO 时刻（new Date 解析不回 NaN）
+      expect(Number.isNaN(new Date(msg.timestamp ?? '').getTime())).toBe(false);
+    }
+  });
+
+  it('回放 user 行携带落库 createdAt 原值（重进会话轮次时间不丢）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 1,
+        text: '回放轮次',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    const msg = items[0];
+    expect(msg?.kind).toBe('message');
+    if (msg?.kind === 'message') expect(msg.timestamp).toBe('2026-01-01T08:30:00Z');
+  });
+});

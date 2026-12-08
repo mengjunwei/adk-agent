@@ -1,11 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 
 /** 轮次条目（用户提问轮）：idx=items 数组下标（msg-{origIdx} 锚语义）、
- * msgId=虚拟行寻址键（消息 id 稳定）、preview=问题预览文本。 */
+ * msgId=虚拟行寻址键（消息 id 稳定）、preview=问题预览文本、time=发送时刻
+ * ISO 8601（可选——title 时间段数据源，审计 P3 #22；缺席时 title 省略时间段）。 */
 export interface TurnEntry {
   idx: number;
   msgId: string;
   preview: string;
+  time?: string;
+}
+
+/** 发送时刻 → HH:MM（对齐参考实现 formatTurnTime；无效时刻返回空串省略时间段）。 */
+function formatTurnTime(ts: string | undefined): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (x: number) => String(x).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function ArrowUpIcon() {
@@ -91,16 +102,21 @@ export function TurnNav(props: {
         <ArrowUpIcon />
       </button>
       <div className="turn-list" ref={listRef}>
-        {turns.map((t, i) => (
-          <button
-            key={t.msgId}
-            type="button"
-            data-turn-idx={t.idx}
-            className={`rail-dash${t.msgId === activeMsgId ? ' active' : ''}`}
-            title={`#${i + 1} · ${t.preview}`}
-            onClick={() => onJump(t.msgId)}
-          />
-        ))}
+        {turns.map((t, i) => {
+          // title 时间段（审计 P3 #22 对齐参考实现「#N · HH:MM · 预览」形态；
+          // timestamp 缺席/无效时回落纯序号+预览）
+          const time = formatTurnTime(t.time);
+          return (
+            <button
+              key={t.msgId}
+              type="button"
+              data-turn-idx={t.idx}
+              className={`rail-dash${t.msgId === activeMsgId ? ' active' : ''}`}
+              title={`#${i + 1}${time ? ` · ${time}` : ''} · ${t.preview}`}
+              onClick={() => onJump(t.msgId)}
+            />
+          );
+        })}
       </div>
       <button
         type="button"
