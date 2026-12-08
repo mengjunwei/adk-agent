@@ -1990,6 +1990,12 @@ fn build_builtin_toolset(
     if let Err(e) = std::fs::create_dir_all(&workspace_root) {
         tracing::warn!(root = %workspace_root.display(), error = %e, "工具工作区目录创建失败（文件类工具将逐调用报错）");
     }
+    // env_probe 工作区根锚点（O-2 真机误判根治）：提示词 environment 层 Working
+    // directory 行数据源——canonicalize 绝对路径（相对路径会被模型按服务 cwd 二次
+    // 解读）。OnceLock 幂等，两条装配路径（sandbox/not）各自调用安全
+    if let Ok(abs) = std::fs::canonicalize(&workspace_root) {
+        agent::env_probe::set_workspace_root(abs.display().to_string());
+    }
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
         root: workspace_root,
         governor,
@@ -2017,8 +2023,13 @@ fn build_builtin_toolset(
         util_redact::Redactor::new(),
     ));
     let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
+    // env_probe 工作区根锚点（O-2）——无沙箱装配路径同接线（OnceLock 幂等）
+    let ws = tool_workspace_root();
+    if let Ok(abs) = std::fs::canonicalize(&ws) {
+        agent::env_probe::set_workspace_root(abs.display().to_string());
+    }
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
-        root: tool_workspace_root(),
+        root: ws,
         governor,
         // 动态窗口接线（best-practices §3.6）：闭包读共享槽（assemble 每次解析刷新）
         context_window_of: window_slot.map(|slot| {

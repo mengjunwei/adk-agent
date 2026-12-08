@@ -7,6 +7,24 @@ use std::time::Duration;
 
 static MANIFEST: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
 
+/// 工具工作区根（进程级 stable——装配期 server-core 设定一次，canonicalize 绝对
+/// 路径；environment 层 Working directory 行数据源。None = 未设定（单测环境/
+/// 极端装配失败）——environment 层省略该行）。O-2 真机误判根治的锚点：文件/
+/// 命令工具可见世界 = 此根，提示词此前不报 cwd（多租户裁剪理由已随
+/// tool_workspace_root 落地失效），模型按对话语境猜相对路径根（读 crates/**
+/// 得出「工作区是空的」——终验场景 5 实证）。
+static WORKSPACE_ROOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 装配期设定工作区根（幂等——OnceLock 首设生效；重复调用静默忽略）。
+pub fn set_workspace_root(root: String) {
+    let _ = WORKSPACE_ROOT.set(root);
+}
+
+/// 装配期锚点读取（None = 未设定）。
+pub fn workspace_root() -> Option<&'static str> {
+    WORKSPACE_ROOT.get().map(|s| s.as_str())
+}
+
 /// 探测 runtime 清单（多行 markdown；探测全失败/全部超时返回空串——调用方跳过）。
 pub async fn manifest() -> String {
     MANIFEST

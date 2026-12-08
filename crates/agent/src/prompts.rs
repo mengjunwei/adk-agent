@@ -62,12 +62,14 @@ Before deciding the task is done, verify against actual results:
 - Do not claim completion based on intent alone.";
 
 /// environment 静态层（cortex prompt.rs:163-198 裁剪版——P0a/p1 笔记 2026-12-06）：
-/// OS + 默认 shell + runtime 存在性清单。**裁剪三项**（deviations 登记）：
-/// cortex 的 cwd 注入（多租户会话无固定 workspace 概念）、本地服务提示（依赖
-/// expose_port 工具——本项目无此工具）、volatile 时间层（无 per-request
-/// instruction 通道且时间价值低易击穿缓存）。shell 口径与 shell 工具执行分支
-/// 一致（Windows powershell / Unix sh——模型据 $SHELL 写特有语法会在 sh -c 下
-/// 失败，硬编码不读 $SHELL）。
+/// OS + 默认 shell + 工作区根锚点 + runtime 存在性清单。**裁剪两项**（deviations
+/// 登记）：cortex 的本地服务提示（依赖 expose_port 工具——本项目无此工具）、
+/// volatile 时间层（无 per-request instruction 通道且时间价值低易击穿缓存）。
+/// cwd 行**补回**（O-2 真机误判根治）：当初裁剪理由「多租户会话无固定 workspace」
+/// 已随 tool_workspace_root（dadfa8）落地失效——工作区根是文件/命令工具可见世界
+/// 的唯一锚点，不报则模型按对话语境猜根（终验场景 5 读 crates/** 误判实证）。
+/// shell 口径与 shell 工具执行分支一致（Windows powershell / Unix sh——模型据
+/// $SHELL 写特有语法会在 sh -c 下失败，硬编码不读 $SHELL）。
 pub async fn environment_layer() -> String {
     let os = if cfg!(target_os = "windows") {
         "Windows"
@@ -83,8 +85,28 @@ pub async fn environment_layer() -> String {
     } else {
         "sh"
     };
+    format_environment(
+        os,
+        shell,
+        crate::env_probe::workspace_root(),
+        &crate::env_probe::manifest().await,
+    )
+}
+
+/// environment 段拼装（纯函数——working directory 行随锚点有无两态，单测锁定）。
+fn format_environment(
+    os: &str,
+    shell: &str,
+    workspace_root: Option<&str>,
+    manifest: &str,
+) -> String {
     let mut s = format!("## Environment\n\nOperating System: {os}\nDefault Shell: {shell}");
-    let manifest = crate::env_probe::manifest().await;
+    if let Some(root) = workspace_root {
+        s.push_str(&format!(
+            "\nWorking directory: {root} (root for the file and shell tools; \
+             relative paths resolve against it — files outside it are not accessible)"
+        ));
+    }
     if !manifest.is_empty() {
         s.push_str(&format!("\n\n{manifest}"));
     }
@@ -266,12 +288,40 @@ mod tests {
             "OS 行在位（编译期判定）"
         );
         assert!(composed.contains("Default Shell:"), "shell 行在位");
-        for cropped in ["Working Directory:", "expose_port", "Current time"] {
+        for cropped in ["expose_port", "Current time"] {
             assert!(
                 !composed.contains(cropped),
                 "裁剪项 {cropped} 不得出现（deviations 登记）"
             );
         }
+    }
+
+    #[test]
+    fn format_environment_working_directory_two_states() {
+        // working directory 行两态锁定（O-2 真机误判根治——纯函数测试不依赖
+        // 进程级 OnceLock 全局态）：
+        // 锚点在位 → Working directory 行 + 可见范围声明（模型不再猜相对路径根）
+        let with_root = super::format_environment(
+            "Windows",
+            "powershell",
+            Some("D:\\data\\workspace"),
+            "",
+        );
+        assert!(
+            with_root.contains("Working directory: D:\\data\\workspace"),
+            "锚点在位须有 Working directory 行，实际 {with_root}"
+        );
+        assert!(
+            with_root.contains("files outside it are not accessible"),
+            "可见范围声明在位（防模型读工作区外路径误判）"
+        );
+        // 锚点缺席（未设定）→ 无该行（OS/shell 照常）
+        let without = super::format_environment("Windows", "powershell", None, "");
+        assert!(
+            !without.contains("Working directory:"),
+            "锚点缺席不得出现 Working directory 行"
+        );
+        assert!(without.contains("Operating System:"), "OS 行不受影响");
     }
 
     #[tokio::test]
