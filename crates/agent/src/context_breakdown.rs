@@ -23,7 +23,9 @@
 //!   字节，按 `mcp__` 前缀分流（命名契约 mcp crate naming.rs 锚定）。
 //!   请求前无 invocation ctx——用测量替身上下文（带会话 state 视图）枚举，
 //!   与框架逐请求工具面同源（skill 激活态业务工具可正确解析）
-//! - `messages`：会话事件历史投影字符 + 本轮 user turn（board 注入后）
+//! - `messages`：会话事件历史**请求投影**字符（压缩边界前旧原文/tool_confirmation
+//!   挂起提示/分支进度事件剔除、压缩摘要计入——对齐框架请求投影，见
+//!   `projected_history_chars`）+ 本轮 user turn（board 注入后）
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -98,6 +100,59 @@ fn event_chars(e: &Event) -> usize {
         .as_ref()
         .map(content_chars)
         .unwrap_or(0)
+}
+
+/// messages 桶的历史投影字符（口径对齐框架请求投影——adk-runner context.rs
+/// :146-262 的剔除逻辑在测量侧复刻；全量求和会把压缩边界前旧原文/挂起提示/
+/// 分支进度事件计入，已不占请求上下文，压缩过的长会话恒高估且随压缩次数放大）：
+/// 1. 压缩事件本身不计（其 `compacted_content` 摘要才是请求历史的开头——单独
+///    计入，见下）；
+/// 2. 流式 partial 事件不计（终态事件承载完整响应，持久化会话本无 partial——防御）；
+/// 3. tool_confirmation 挂起提示不计（给调用方的通知，非模型轮）；
+/// 4. 压缩边界前事件不计（`timestamp <= 最近 compaction.end_timestamp`——旧原文
+///    物理保留但已被摘要替代）；
+/// 5. 非本分支事件不计（`event_belongs_to_branch`——测量视角是根 run branch=""，
+///    空分支匹配一切，调用保留与框架同形）；
+/// 6. tool-branch 进度事件不计（fork 工具在其分支发布的中间态——调用方拿到的是
+///    响应本体）。
+///
+/// 残留（登记不修）：压缩边界后保留事件里的 thinking part 未按框架投影剔除
+/// （context.rs compacted_at 分支）——影响窗口极窄（边界与摘要事件之间），
+/// 字符量级可忽略。
+fn projected_history_chars(events: &[Event]) -> usize {
+    // 倒序取最近一次压缩：边界 + 摘要字符（框架 context.rs:154-187 同款扫描——
+    // 摘要以 compacted_content 开头进请求历史，是占上下文的）
+    let latest = events.iter().rev().find_map(|e| e.actions.compaction.as_ref());
+    let boundary = latest.map(|c| c.end_timestamp);
+    let summary_chars = latest
+        .map(|c| content_chars(&c.compacted_content))
+        .unwrap_or(0);
+    let call_ids = adk_core::history::function_call_ids(events);
+    let kept: usize = events
+        .iter()
+        .filter(|e| {
+            if e.actions.compaction.is_some()
+                || e.llm_response.partial
+                || e.actions.tool_confirmation.is_some()
+            {
+                return false;
+            }
+            if let Some(b) = boundary
+                && e.timestamp <= b
+            {
+                return false;
+            }
+            if !adk_core::event_belongs_to_branch("", &e.branch) {
+                return false;
+            }
+            if adk_core::history::is_tool_branch_event("", &e.branch, &call_ids) {
+                return false;
+            }
+            true
+        })
+        .map(event_chars)
+        .sum();
+    summary_chars + kept
 }
 
 /// 会话 state 只读视图（测量替身用：一次 get 装载的快照）。
@@ -206,8 +261,9 @@ pub(crate) async fn measure(inp: BreakdownInputs) -> Vec<ContextBreakdownItem> {
             }
         }
     }
-    // ── messages：历史投影 + 本轮 user turn ──
-    let history_chars: usize = inp.history_events.iter().map(event_chars).sum();
+    // ── messages：历史投影（压缩边界/分支/确认剔除——口径对齐框架请求投影）
+    //    + 本轮 user turn ──
+    let history_chars = projected_history_chars(&inp.history_events);
     let turn_chars = content_chars(&inp.user_turn);
 
     vec![
@@ -360,6 +416,87 @@ mod tests {
             + serde_json::json!({"cmd": "ls"}).to_string().len()
             + "xy".len();
         assert_eq!(get(SRC_MESSAGES), expected);
+    }
+
+    #[tokio::test]
+    async fn messages_projection_excludes_compacted_and_branch_events() {
+        // 投影口径（对齐框架请求投影）：压缩边界前旧原文不计（已不占上下文）、
+        // 摘要 compacted_content 计入（请求历史开头）、tool_confirmation 挂起
+        // 提示与 tool-branch 进度事件不计、边界后事件正常计入。
+        let t0 = chrono::Utc::now();
+        let t1 = t0 + chrono::Duration::milliseconds(10);
+        let t2 = t0 + chrono::Duration::milliseconds(20);
+        // 压缩边界前旧轮次（user 提问 + model 回答——压缩后不再占上下文）
+        let mut old1 = Event::new("old1");
+        old1.timestamp = t0;
+        old1.llm_response.content = Some(Content::new("user").with_text("old-ask"));
+        let mut old2 = Event::new("old2");
+        old2.timestamp = t1;
+        old2.llm_response.content = Some(Content::new("model").with_text("old-reply"));
+        // 压缩摘要事件（span 覆盖 [t0, t1]——旧原文全部被替代；content=None）
+        let mut comp = Event::new("comp");
+        comp.timestamp = t2;
+        comp.actions.compaction = Some(adk_core::EventCompaction {
+            start_timestamp: t0,
+            end_timestamp: t1,
+            compacted_content: Content::new("model").with_text("the-summary"),
+        });
+        // 边界后新轮次（保留）+ tool_confirmation 挂起提示（剔除）
+        let mut fresh = Event::new("fresh");
+        fresh.timestamp = t2 + chrono::Duration::milliseconds(1);
+        fresh.llm_response.content = Some(Content::new("model").with_text("fresh-turn"));
+        let mut confirm = Event::new("confirm");
+        confirm.timestamp = fresh.timestamp;
+        // 带内容——若未按投影剔除，字符会混入 messages 桶（断言才有效力）
+        confirm.llm_response.content = Some(Content::new("user").with_text("held-note"));
+        confirm.actions.tool_confirmation = Some(
+            serde_json::from_value(serde_json::json!({
+                "toolName": "shell",
+                "args": {}
+            }))
+            .unwrap_or_else(|e| panic!("ToolConfirmationRequest 反序列化: {e}")),
+        );
+        // fork 工具分支进度事件（branch=tool@call-id 且 call-id 在历史 call ids
+        // 内——调用方拿到的是响应本体，进度事件不计）
+        let mut fork_call = Event::new("fork-call");
+        fork_call.timestamp = fresh.timestamp;
+        fork_call.llm_response.content = Some(Content {
+            role: "model".into(),
+            parts: vec![Part::FunctionCall {
+                name: "subagent".into(),
+                args: serde_json::json!({}),
+                id: Some("call-9".into()),
+                thought_signature: None,
+            }],
+        });
+        let mut progress = Event::new("progress");
+        progress.timestamp = fresh.timestamp;
+        progress.branch = "subagent@call-9".into();
+        progress.llm_response.content = Some(Content::new("model").with_text("progress-note"));
+        let inp = BreakdownInputs {
+            base_instruction: crate::prompts::BASE_INSTRUCTION.into(),
+            skill_prompt_chars: 0,
+            tools: Arc::new(FakeToolset { names: vec![] }),
+            app_name: "a".into(),
+            user_id: "u".into(),
+            session_id: "s".into(),
+            state_view: None,
+            history_events: vec![old1, old2, comp, fresh, confirm, fork_call, progress],
+            user_turn: Content::new("user").with_text("now"),
+        };
+        let out = measure(inp).await;
+        let get = |s: &str| {
+            out.iter()
+                .find(|i| i.source == s)
+                .unwrap_or_else(|| panic!("缺桶 {s}"))
+                .chars as usize
+        };
+        let expected = "the-summary".len()
+            + "fresh-turn".len()
+            + "subagent".len()
+            + serde_json::json!({}).to_string().len()
+            + "now".len();
+        assert_eq!(get(SRC_MESSAGES), expected, "压缩前旧原文/挂起提示/进度事件不计，摘要+边界后事件+本轮计入");
     }
 
     #[tokio::test]
