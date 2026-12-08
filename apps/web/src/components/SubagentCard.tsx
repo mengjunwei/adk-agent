@@ -30,6 +30,10 @@ const PREVIEW_FOLD = 120;
 
 export interface SubagentCardProps {
   subagent: SubagentSnapshot;
+  /** 分屏触发回调（分屏交互批）：点击工具流入口上报整卡快照——宿主页（ChatPage）
+   * 以 sessionId 写 URL query 开右侧子会话面板、以 name/status 填面板头。可选依赖：
+   * 缺省时入口恒显，点击无副作用（未来非会话页复用不炸）。 */
+  onOpenTools?: (subagent: SubagentSnapshot) => void;
 }
 
 /** 头部状态图标（lucide 风格内联 SVG 手绘三形态 + 圆点兜底）：loader=
@@ -82,7 +86,7 @@ function StatusGlyphIcon(props: { glyph: Glyph; badge: string }) {
 /** 子代理状态卡：状态图标 + 七态徽标 + 头部点击 toggle 展开（任务/结果/error
  * 全文）+ 批 5 三字段（· N 工具 / 当前: xxx / N 个文件 +x −y——快照缺席不渲染）。 */
 export function SubagentCard(props: SubagentCardProps) {
-  const { subagent } = props;
+  const { subagent, onOpenTools } = props;
   const [expanded, setExpanded] = useState(false);
   const meta = STATUS_META[subagent.status] ?? {
     label: subagent.status,
@@ -97,8 +101,8 @@ export function SubagentCard(props: SubagentCardProps) {
   const toolCount = subagent.toolCount ?? null;
   const currentTool: string | null = subagent.currentTool ?? null;
   const diff = subagent.diffStats ?? null;
-  // 头部 toggle（对齐参照：点击头部行切换展开——非独立按钮）。工具流链接
-  // stopPropagation 保自身导航语义（点链接不误触 toggle）。
+  // 头部 toggle（对齐参照：点击头部行切换展开——非独立按钮）。工具流入口
+  // stopPropagation 保自身点击语义（点入口不误触 toggle，分屏回调独立）。
   const toggleExpanded = () => setExpanded((v) => !v);
   return (
     <div
@@ -176,22 +180,24 @@ export function SubagentCard(props: SubagentCardProps) {
         ) : (
           <span className="flex-1" />
         )}
-        {/* 工具流入口（语义内嵌头部行）：子会话隔离会话的消息流承载完整工具
-         * 调用流（工具卡/diff 视图同款渲染）；stopPropagation 保导航不触发 toggle */}
-        {/* 子会话页寻址用剥前缀的 child UUID（http-api 会话域 Path<Uuid> 不识别
-            subagent- 前缀——带前缀跳转装载 404 实证）；新标签打开（父会话上下文
-            不丢失，同页跳转被用户裁定不佳） */}
-        <a
-          href={`#/sessions/${subagent.sessionId.replace(/^subagent-/, '')}`}
-          target="_blank"
-          rel="noreferrer"
-          onClick={(e) => e.stopPropagation()}
-          className="shrink-0 rounded-[var(--radius-sm)] border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+        {/* 工具流入口（语义内嵌头部行）：点击回调宿主开右侧子会话分屏面板
+         *（完整工具调用流——工具卡/diff 视图同款渲染）；stopPropagation 保入口
+         * 点击不误触头部 toggle */}
+        {/* 分屏交互批（用户裁定：对齐参照实现分屏形态——撤跳页/新标签）：原
+            <a target=_blank> 跳子会话页（c125be1）改按钮回调，URL 同步与面板
+            装配由宿主 ChatPage 承担（?child=<快照 sessionId> 刷新保持） */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenTools?.(subagent);
+          }}
+          className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
           data-testid="subagent-session-link"
-          title={`打开子会话 ${subagent.sessionId} 查看完整工具调用流`}
+          title={`分屏查看子会话 ${subagent.sessionId} 的完整工具调用流`}
         >
           工具流 →
-        </a>
+        </button>
       </div>
       {expanded ? (
         // 展开体：任务全文 + 结果全文 + error 详情（头部再点击收起）

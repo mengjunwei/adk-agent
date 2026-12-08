@@ -8,11 +8,12 @@ import { describe, expect, it } from 'vitest';
 import { SubagentCard } from '@/components/SubagentCard';
 import type { SubagentSnapshot } from '@/api/types';
 
-/** Router 包裹渲染（头部挂子会话 Link——路由上下文必需）。 */
-function renderCard(subagent: SubagentSnapshot) {
+/** Router 包裹渲染（头部挂子会话 Link——路由上下文必需）。opts.onOpenTools：
+ * 分屏触发回调（分屏交互批——点击即回调，宿主页承载 URL 同步）。 */
+function renderCard(subagent: SubagentSnapshot, opts?: { onOpenTools?: (s: SubagentSnapshot) => void }) {
   return render(
     <MemoryRouter>
-      <SubagentCard subagent={subagent} />
+      <SubagentCard subagent={subagent} onOpenTools={opts?.onOpenTools} />
     </MemoryRouter>,
   );
 }
@@ -113,14 +114,6 @@ describe('SubagentCard', () => {
     expect(screen.queryByText(long)).toBeNull();
   });
 
-  it('head_click_does_not_fire_on_link：点击工具流链接不误触头部 toggle', () => {
-    renderCard(snap({ resultPreview: '短结果' }));
-    const head = screen.getByTestId('subagent-head');
-    // 点击链接（stopPropagation）：不触发 toggle，保持收起
-    fireEvent.click(screen.getByTestId('subagent-session-link'));
-    expect(head).toHaveAttribute('aria-expanded', 'false');
-  });
-
   it('renders_fork_badge_only_for_fork_mode：mode=fork 显示 Fork 徽标，fresh 无徽标', () => {
     // fork 徽标可见（fork Task 4 最小消费——纯展示，不影响七态徽标）
     const { unmount } = render(
@@ -139,13 +132,40 @@ describe('SubagentCard', () => {
     expect(screen.queryByTestId('subagent-mode-badge')).toBeNull();
   });
 
-  it('renders_session_link：子会话工具流入口链接（隔离会话消息流 = 工具流通道）', () => {
-    renderCard(snap({ sessionId: 'subagent-sa-9' }));
-    const link = screen.getByTestId('subagent-session-link');
-    expect(link).toHaveAttribute('href', '#/sessions/sa-9');
-    expect(link).toHaveAttribute('title', '打开子会话 subagent-sa-9 查看完整工具调用流');
-    expect(link).toHaveTextContent('工具流 →');
-    expect(link).toHaveAttribute('target', '_blank');
+  it('opens_split_via_callback：工具流入口改分屏触发（回调上报整卡快照，不跳页不开新标签）', () => {
+    // 分屏交互批（用户裁定：对齐参照实现的分屏形态——撤跳页/新标签）：入口从
+    // <a target=_blank> 改为按钮，点击回调上报快照（URL 同步由宿主 ChatPage 承担）
+    const seen: SubagentSnapshot[] = [];
+    const fixture = snap({ sessionId: 'subagent-sa-9' });
+    renderCard(fixture, { onOpenTools: (s) => seen.push(s) });
+    const entry = screen.getByTestId('subagent-session-link');
+    // 按钮语义：无 href / 无 target（撤跳页与 _blank）
+    expect(entry.tagName).toBe('BUTTON');
+    expect(entry).not.toHaveAttribute('href');
+    expect(entry).not.toHaveAttribute('target');
+    expect(entry).toHaveTextContent('工具流 →');
+    expect(entry).toHaveAttribute('title', '分屏查看子会话 subagent-sa-9 的完整工具调用流');
+    // 点击回调上报整卡快照（宿主页用 sessionId 写 URL、name/status 填面板头）
+    fireEvent.click(entry);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(fixture);
+  });
+
+  it('callback_click_does_not_toggle：点击工具流入口不误触头部 toggle（stopPropagation 保留）', () => {
+    renderCard(snap({ resultPreview: '短结果' }), { onOpenTools: () => {} });
+    const head = screen.getByTestId('subagent-head');
+    // 点击入口（stopPropagation）：不触发 toggle，保持收起
+    fireEvent.click(screen.getByTestId('subagent-session-link'));
+    expect(head).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('entry_without_callback：无 onOpenTools 时入口渲染但点击无副作用（可选依赖）', () => {
+    // 回调缺省（未来非会话页复用）不炸：入口恒显，点击仅吞掉
+    renderCard(snap({}));
+    const entry = screen.getByTestId('subagent-session-link');
+    expect(entry.tagName).toBe('BUTTON');
+    expect(() => fireEvent.click(entry)).not.toThrow();
+    expect(screen.getByTestId('subagent-head')).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('批 5 三字段：toolCount/currentTool/diffStats 渲染（缺席不渲染零噪音）', () => {
