@@ -15,6 +15,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, TransactionTrait,
 };
+use sea_orm::sea_query::Expr;
 use util::{AppError, AppResult};
 use uuid::Uuid;
 
@@ -281,6 +282,19 @@ impl SessionService for DbSessionService {
             .filter(db_entities::sessions::Column::TenantId.eq(tenant))
             .filter(db_entities::sessions::Column::OwnerUserId.eq(owner))
             .filter(db_entities::sessions::Column::ArchivedAt.is_null())
+            // 子代理子会话不出用户列表（用户反馈：spawn 产生的内部会话泄漏进
+            // 会话页）——子会话行 = launch.id（parse_session_key 剥 subagent-
+            // 前缀同源，无独立标记列），NOT IN launch 登记即精确排除。唯一
+            // 消费方是 http-api 会话列表（goal/子代理按 id 直取不走 list）。
+            // 列/表名为常量字面量（无注入面）；CAST 双侧 TEXT：sessions.id 是
+            // sea_orm Uuid（SQLite 下 BLOB 16B）而 launch.id 是 VARCHAR TEXT——
+            // 裸 NOT IN 跨存储类比较恒失配（typeof 诊断实证），CAST 后新旧行
+            // 一致生效。
+            .filter(Expr::cust(
+                // hex(sessions.id BLOB)=大写 32 字符 ≡ launch TEXT 去连字符转大写
+                // （诊断 hex 对比实证：两表 id 同 UUID 的 BLOB/TEXT 两种存储形态）
+                "hex(id) NOT IN (SELECT UPPER(REPLACE(CAST(id AS TEXT), '-', ''))                  FROM subagent_launches)",
+            ))
             .order_by_desc(db_entities::sessions::Column::LastActiveAt);
         if let Some(o) = req.offset {
             q = q.offset(o as u64);
