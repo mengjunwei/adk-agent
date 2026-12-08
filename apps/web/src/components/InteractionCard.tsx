@@ -497,6 +497,20 @@ export function InteractionCard(props: InteractionCardProps) {
               允许执行
             </button>
           </div>
+          {/* 记住规则粒度提示面板（审计 P2：勾选即展开——规则口径如实呈现）：
+              后端 remember_standing_rule 语义 = 整条审批命令为前缀 + scope=0 常驻
+              （所有会话生效）+ 含元字符命令不可安全前缀化则不落（仅本次放行）。
+              tokens 前缀单选/作用域选择需后端 approve 契约扩展（suggestions 下发
+              + remember 结构化），另行排期 */}
+          {remember ? (
+            <div
+              className="basis-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-inset-bg)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--muted)]"
+              data-testid="remember-panel"
+            >
+              <p>记住后：<span className="font-semibold text-[var(--text)]">整条命令</span>将作为放行前缀，在<span className="font-semibold text-[var(--text)]">所有会话</span>中自动放行相同前缀的命令。</p>
+              <p>含 <code className="font-mono">; | &amp;</code> 等元字符的命令无法安全记忆——仅本次放行，不会生成规则。</p>
+            </div>
+          ) : null}
         </div>
       </div>
     );

@@ -85,6 +85,21 @@ describe('InteractionCard pending exec（原 ApprovalCard 能力面）', () => {
     expect(screen.getByRole('button', { name: '拒绝' }).className).toContain('apv-btn deny');
     expect(screen.getByRole('button', { name: '允许执行' }).className).toContain('apv-btn allow');
   });
+
+  it('勾选"记住该规则"展开粒度提示面板（前缀口径/作用域/元字符限制），取消勾选收起', async () => {
+    render(<InteractionCard item={card({})} busy={false} onDecision={vi.fn()} />);
+    // 未勾选：面板不渲染
+    expect(screen.queryByTestId('remember-panel')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('checkbox', { name: /记住该规则/ }));
+    const panel = screen.getByTestId('remember-panel');
+    // 粒度口径如实（后端 remember_standing_rule：整条命令前缀 + scope=0 常驻）
+    expect(panel).toHaveTextContent(/整条命令/);
+    expect(panel).toHaveTextContent(/所有会话/);
+    // 元字符限制提示（不可安全前缀化的命令"记住"不落库——仅本次放行）
+    expect(panel).toHaveTextContent(/元字符/);
+    await userEvent.click(screen.getByRole('checkbox', { name: /记住该规则/ }));
+    expect(screen.queryByTestId('remember-panel')).not.toBeInTheDocument();
+  });
 });
 
 describe('InteractionCard pending ask（原 ApprovalCard ask 形态）', () => {
