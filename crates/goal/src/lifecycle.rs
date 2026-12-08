@@ -100,6 +100,14 @@ pub fn round_budget(goal: &GoalSnapshot, cfg: &GoalWorkerConfig) -> RunBudget {
     config_budget.narrowed(&goal_budget)
 }
 
+/// 模型显式完成协议前缀（goal 空转根治，追加批 A）：无完成判据的目标（如
+/// "测试目标文本"）模型每轮回答"Complete — no action needed"类空转文本，worker
+/// 的进展判定（有工具/正文即进展）判不出完成 → 每轮续跑烧 token 到预算耗尽。
+/// 协议：continuation_prompt 要求模型在目标已完成或确认无法推进时，以
+/// `GOAL_COMPLETE:` 开头收尾；`on_finished` 检测该前缀 → 置
+/// [`GoalStatus::Complete`] 停链（模型可宣告完成的单一出口）。
+pub const GOAL_COMPLETE_PREFIX: &str = "GOAL_COMPLETE:";
+
 /// 续跑 prompt（纯函数）：objective + 状态/剩余预算提示 + 上一轮摘要。
 /// 首轮与续跑轮同构（无上一轮结果时省略摘要段）。
 /// 模型可见文本英文（fff7bf5 用户拍板——终审 I-1：原中文模板违反口径）。
@@ -118,7 +126,12 @@ pub fn continuation_prompt(goal: &GoalSnapshot, last_result: Option<&str>) -> St
     if let Some(last) = last_result.filter(|s| !s.is_empty()) {
         prompt.push_str(&format!("\nPrevious round result: {last}"));
     }
-    prompt.push_str("\nContinue executing.");
+    prompt.push_str(
+        "\nIf the objective is already achieved, or you have confirmed it cannot be \
+         advanced further with the available tools, you MUST start your final answer \
+         with \"GOAL_COMPLETE:\" followed by a one-sentence summary instead of \
+         continuing.\nContinue executing.",
+    );
     prompt
 }
 
@@ -673,7 +686,46 @@ impl RunOutcomeSink for GoalLifecycle {
         let Some(snap) = snap else {
             return Ok(()); // goal 行已被新目标覆盖（create 覆盖 complete）：停链
         };
-        // 续跑判定：Completed 且 active → enqueue 下一轮；其余终态停
+        // 续跑判定：Completed 且 active → enqueue 下一轮；其余终态停。
+        // 显式完成协议（追加批 A）优先于续跑：模型以 GOAL_COMPLETE: 开头宣告
+        // 完成（无完成判据目标的空转循环根治）→ 置 complete 停链并推送，不再
+        // enqueue。CAS 以 goal_id 锚定（并发覆盖防线与续跑入队同款）。
+        let final_text = match end {
+            RunEnd::Completed(result) => result.get("text").and_then(Value::as_str),
+            _ => None,
+        };
+        if GoalStatus::parse(&snap.status) == Some(GoalStatus::Active)
+            && final_text.is_some_and(|t| t.trim_start().starts_with(GOAL_COMPLETE_PREFIX))
+        {
+            let summary = final_text
+                .unwrap_or_default()
+                .trim_start()
+                .strip_prefix(GOAL_COMPLETE_PREFIX)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            match self
+                .store
+                .update(goal_uid, None, Some(GoalStatus::Complete), None, Some(goal_id))
+                .await
+            {
+                Ok(Some(completed)) => {
+                    tracing::info!(
+                        goal_id,
+                        summary,
+                        "模型宣告完成（GOAL_COMPLETE 协议）：goal 置 complete 停链"
+                    );
+                    self.emit(&completed);
+                }
+                Ok(None) => {
+                    tracing::warn!(goal_id, "GOAL_COMPLETE 置 complete 未命中（行已被覆盖/CAS 失配）");
+                }
+                Err(error) => {
+                    tracing::warn!(goal_id, error = %error, "GOAL_COMPLETE 置 complete 失败（下轮续跑判定照常）");
+                }
+            }
+            return Ok(());
+        }
         if let RunEnd::Completed(result) = end
             && GoalStatus::parse(&snap.status) == Some(GoalStatus::Active)
         {

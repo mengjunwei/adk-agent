@@ -1315,3 +1315,110 @@ async fn resume_blocked_goal_reenqueues() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 测试 16（追加批 A）：GOAL_COMPLETE 显式完成协议——模型宣告完成置 complete
+// 停链（无完成判据目标的空转循环根治：此前模型每轮回答"Complete — no action
+// needed"类文本判不出完成 → 每轮续跑烧 token 到预算耗尽）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn goal_complete_prefix_stops_chain() {
+    let rig = Rig::new(Vec::new()).await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "测试目标文本", None).await;
+    let goal_id = snap.goal_id.clone();
+    let c = ctx("run-done", &goal_id, &session.to_string());
+
+    // 正常完成收尾：final text 以 GOAL_COMPLETE: 开头（模型宣告完成）
+    if let Err(e) = rig.lifecycle.on_usage(&c, 30).await {
+        panic!("on_usage 失败：{e}");
+    }
+    if let Err(e) = rig
+        .lifecycle
+        .on_finished(&c, &RunEnd::Completed(json!({ "text": "GOAL_COMPLETE: 目标已达成，无待办事项" })), 30)
+        .await
+    {
+        panic!("on_finished 失败：{e}");
+    }
+
+    // goal 落 complete（终态冻结）+ 不再续跑入队（首轮 run 未 claim 仍在队列——
+    // 手工回调形态无 worker，断言只锚定无新入队）
+    let goal = rig.goal(&goal_id).await;
+    if goal.status != "complete" {
+        panic!("GOAL_COMPLETE 宣告后应落 complete，实际 {}", goal.status);
+    }
+    let queued = rig.runs_in_state(RunState::Queued).await;
+    let extra = queued
+        .iter()
+        .filter(|r| r.idempotency_key.as_deref() != Some(format!("goal:{goal_id}:1").as_str()))
+        .count();
+    if extra != 0 {
+        panic!(
+            "GOAL_COMPLETE 宣告后不应续跑入队，实际 {} 条新 run",
+            extra
+        );
+    }
+    // 推送面：complete 快照推送（GoalBar 收敛红条之外的正常终态）
+    let updates = rig.updates.snapshot();
+    if !updates.iter().any(|g| g.status == "complete") {
+        panic!(
+            "GOAL_COMPLETE 收尾应推送 complete 快照，实际 {:?}",
+            updates.iter().map(|g| g.status.clone()).collect::<Vec<_>>()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 17（追加批 A）：GOAL_COMPLETE 协议句进续跑 prompt（纯函数锚）+
+// 普通完成文本不触发停链（前缀判定收敛——只有协议前缀才置 complete）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn continuation_prompt_carries_complete_protocol() {
+    let goal = snap_of(Some(100), 40);
+    let prompt = continuation_prompt(&goal, None);
+    if !prompt.contains("GOAL_COMPLETE:") {
+        panic!("续跑 prompt 应携带 GOAL_COMPLETE 显式完成协议，实际 {prompt}");
+    }
+    // 普通文本提及 complete 不含前缀协议的原文锚（协议句以引号包裹前缀出现）
+    if !prompt.contains("\"GOAL_COMPLETE:\"") {
+        panic!("协议前缀应以引号原文形式出现，实际 {prompt}");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_completion_text_does_not_stop_chain() {
+    let rig = Rig::new(Vec::new()).await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "持续推进的目标", None).await;
+    let goal_id = snap.goal_id.clone();
+    let c = ctx("run-normal", &goal_id, &session.to_string());
+
+    // 模型回答含 "complete" 字样但无 GOAL_COMPLETE: 前缀——照常续跑
+    if let Err(e) = rig.lifecycle.on_usage(&c, 10).await {
+        panic!("on_usage 失败：{e}");
+    }
+    if let Err(e) = rig
+        .lifecycle
+        .on_finished(&c, &RunEnd::Completed(json!({ "text": "All tasks complete — no action needed." })), 10)
+        .await
+    {
+        panic!("on_finished 失败：{e}");
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.status != "active" {
+        panic!(
+            "无协议前缀的完成文本不应停链，实际 {}",
+            goal.status
+        );
+    }
+    let queued = rig.runs_in_state(RunState::Queued).await;
+    let next = queued
+        .iter()
+        .filter(|r| r.idempotency_key.as_deref() == Some(format!("goal:{goal_id}:2").as_str()))
+        .count();
+    if next != 1 {
+        panic!("无协议前缀应照常续跑恰一条（goal:{{id}}:2），实际 {}", next);
+    }
+}
