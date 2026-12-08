@@ -340,8 +340,16 @@ impl adk_core::audit_log::AuditRecorder for AdkAuditBridge {
     fn digest(&self, value: &serde_json::Value) -> String {
         use sha2::{Digest as _, Sha256};
         use std::fmt::Write as _;
-        // serde_json 默认 Map 键序确定（BTreeMap）——to_string 即 canonical 紧凑形
-        let canonical = serde_json::to_string(value).unwrap_or_default();
+        // serde_json 默认 Map 键序确定（BTreeMap）——to_string 即 canonical 紧凑形；
+        // 序列化失败退化 sha256("")（空串哈希）原语义保留，warn 留痕不再静默
+        // （可观测性登记：退化本身无害——不同失败值同摘要的碰撞面仅审计检索侧）
+        let canonical = match serde_json::to_string(value) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "audit digest 序列化失败，退化 sha256(\"\")");
+                String::new()
+            }
+        };
         let mut out = String::with_capacity(7 + 64);
         out.push_str("sha256:");
         for byte in Sha256::digest(canonical.as_bytes()) {
