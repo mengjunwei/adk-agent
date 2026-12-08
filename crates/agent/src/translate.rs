@@ -258,6 +258,9 @@ pub fn plan(
                     "prompt": u.prompt_token_count,
                     "candidates": u.candidates_token_count,
                     "total": u.total_token_count,
+                    // 窗口随行持久化（容量面板回放恢复——审计 P2"重进会话用量不恢复"
+                    // 根因之一：前端回放只读 USAGE 行 meta，window 缺失则圆环无处可算）
+                    "window": window,
                 })),
                 input_tokens: Some(u.prompt_token_count),
                 output_tokens: Some(u.candidates_token_count),

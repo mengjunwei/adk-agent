@@ -30,6 +30,11 @@ export function fmtCompact(n: number): string {
     const m = n / 1_000_000;
     return `${Number.isInteger(m) ? m : m.toFixed(1)}m`;
   }
+  if (n >= 999_950) {
+    // 一位小数 round 进位守卫：999_950 级输入按 k 口径必然量化成 "1000.0k"
+    //（进位后带尾零的丑形态）——按已进位口径显 "1m"（整数阈值比较无浮点边界）
+    return '1m';
+  }
   if (n >= 1_000) {
     const k = n / 1_000;
     return `${Number.isInteger(k) ? k : k.toFixed(1)}k`;

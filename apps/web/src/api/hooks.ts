@@ -40,6 +40,12 @@ export function useSession(
         if (!alive) return;
         setLoaded({ sid: sessionId, dto });
         dispatch({ type: 'reset', items: replayToItems(page.items) });
+        // 回放恢复用量（审计 P2）：最后一条 USAGE 行 meta.total/window → 圆环数据源
+        const lastUsage = [...page.items].reverse().find((e) => e.kind === 'usage');
+        const meta = lastUsage?.meta as { total?: number; window?: number } | undefined;
+        if (meta && typeof meta.total === 'number' && typeof meta.window === 'number' && meta.window > 0) {
+          dispatch({ type: 'usage_restore', used: meta.total, window: meta.window });
+        }
       } catch {
         // 装载失败终态：loaded 置位收骨架屏，MessageList 渲染错误横幅
         //（失败明细随 GET 重试刷新——reload 入口见会话列表页）
