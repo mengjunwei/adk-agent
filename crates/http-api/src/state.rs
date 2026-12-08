@@ -37,7 +37,8 @@ pub struct Inner {
     /// scheduler 触发层（二期 P2）：管理面四端点映射 ScheduleStore trait；
     /// None = cfg.scheduler.enabled=false（端点统一"未启用"响应）
     pub schedules: Option<Arc<dyn adk_core::ScheduleStore>>,
-    /// OIDC 实现方挂点（feature "oidc"；server-core 装配注入，None = 未配置）
+    /// OIDC 实现方挂点（feature "oidc" 保字段编译；server-core 装配**恒 None**
+    /// ——注入链未接线，挂点预留。None = 未配置，oidc_provider 恒 None 走未配置臂）
     #[cfg(feature = "oidc")]
     pub oidc: Option<Arc<dyn authn::oidc::OidcProvider>>,
     /// 测试支撑夹具存储（Task 13 从 cfg 字段改恒有 Option：feature unification 下

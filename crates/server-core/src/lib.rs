@@ -674,6 +674,8 @@ pub(crate) fn assemble_http_state(
         audit_query: Some(audit_impl.clone() as _),
         audit: Some(audit_impl as _),
         schedules: ds.schedules.clone(),
+        // oidc 注入链未接线（feature 门仅保字段编译；挂点预留恒 None——
+        // 生产装配不注入实现方，None = 未配置。state.rs 同步口径）
         #[cfg(feature = "oidc")]
         oidc: None,
         // 测试支撑存储恒 None（生产装配；夹具形态见 http-api test_support，Task 13）
