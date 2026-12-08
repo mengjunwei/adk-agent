@@ -45,13 +45,15 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "Ask the user a question and wait for their confirmation (triggers the approval flow)."
+        "Ask the user a question and wait for their confirmation (triggers the approval flow). For a question with preset choices, pass `questions`: a JSON array string of {\"question\", \"header?\", \"options\": [{\"label\", \"description?\"}], \"allow_free_text?\"} objects — the UI renders radio options plus a free-text note."
     }
 
     /// 参数声明（schema 缺席时模型发空调用——question 落空串挂起无意义审批卡，
     /// 与 code.rs 参数 schema 段注同源同修；自定义 Tool 手写 schema，等价
     /// FunctionTool::with_parameters_schema 的声明面，不挂 ArgumentCheck——
-    /// 挂起语义下空 question 仍以占位形态放行）。
+    /// 挂起语义下空 question 仍以占位形态放行）。questions 入口（终验 D-1）：
+    /// 前端 radio 结构化选项卡的唯一数据源——schema 未声明则模型按 schema 传参
+    /// 只会给 question，结构化选项卡结构性不可达。
     fn parameters_schema(&self) -> Option<Value> {
         Some(json!({
             "type": "object",
@@ -59,6 +61,10 @@ impl Tool for AskUserTool {
                 "question": {
                     "type": "string",
                     "description": "The question to ask the user.",
+                },
+                "questions": {
+                    "type": "string",
+                    "description": "Optional. JSON array string of question objects for structured choices: [{\"question\": \"...\", \"header\": \"...\", \"options\": [{\"label\": \"...\", \"description\": \"...\"}], \"allow_free_text\": true}]. Provide this when the user should pick from preset options.",
                 },
             },
             "required": ["question"],
@@ -71,10 +77,17 @@ impl Tool for AskUserTool {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
+        // questions 结构化入参透传（终验 D-1）：schema 声明+execute 转发缺一则
+        // 选项卡数据结构性不可达——preview/确认 args 原样携带，前端 askCard
+        // 双形态解析消费（questions JSON 串数组优先，单 question 回落）
+        let mut payload = json!({ "question": question });
+        if let Some(q) = args.get("questions") {
+            payload["questions"] = q.clone();
+        }
         let request = ToolConfirmationRequest {
             tool_name: self.name().to_string(),
             function_call_id: Some(ctx.function_call_id().to_string()),
-            args: json!({ "question": question }),
+            args: payload.clone(),
             // resume 校验（governance.rs resume_mismatch）的发起 agent 记录
             acting: Some(Box::new(ctx.acting_context().clone())),
             // resume 校验的工具发布者 + 声明摘要（本工具声明固定，跨 run 确定性）
@@ -93,7 +106,7 @@ impl Tool for AskUserTool {
                     run_id: ctx.invocation_id().to_string(),
                     function_call_id: ctx.function_call_id().to_string(),
                     tool: self.name().to_string(),
-                    preview: json!({ "question": question }).to_string(),
+                    preview: payload.to_string(),
                     created_at: chrono::Utc::now(),
                 };
                 let store = Arc::clone(store);

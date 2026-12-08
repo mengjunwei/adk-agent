@@ -259,3 +259,115 @@ async fn deny_reason_error_unchanged() {
         panic!("拒绝消费不应挂确认 actions");
     }
 }
+
+/// questions 结构化入参透传（终验 D-1）：schema 声明+execute 转发缺一则前端
+/// radio 选项卡结构性不可达。挂起分支捕获 record_pending 的 preview，断言
+/// questions 原样携带（SSE/等待表/落库三面同源于 request.args 序列化）。
+struct CapturingStore {
+    seen: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl ApprovalStore for CapturingStore {
+    async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()> {
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(req.preview);
+        Ok(())
+    }
+
+    async fn list_pending(
+        &self,
+        _tenant_id: Uuid,
+        _session_id: Option<Uuid>,
+    ) -> AppResult<Vec<ApprovalRequest>> {
+        Ok(vec![])
+    }
+
+    async fn take_decision(&self, _function_call_id: &str) -> AppResult<Option<ApprovalDecision>> {
+        // 无预置决定 → 挂起分支（record_pending 已捕获 preview）
+        Ok(None)
+    }
+
+    async fn decide(&self, _request_id: Uuid, _decision: ApprovalDecision) -> AppResult<bool> {
+        Ok(false)
+    }
+
+    async fn decide_by_call(
+        &self,
+        _function_call_id: &str,
+        _decision: ApprovalDecision,
+    ) -> AppResult<bool> {
+        Ok(false)
+    }
+
+    async fn pending_count(&self, _tenant_id: Uuid) -> AppResult<u64> {
+        Ok(0)
+    }
+
+    async fn cancel_pending(&self, _function_call_id: &str) -> AppResult<bool> {
+        Ok(false)
+    }
+
+    async fn ownership(&self, _request_id: Uuid) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
+        Ok(None)
+    }
+
+    async fn ownership_by_call(
+        &self,
+        _function_call_id: &str,
+    ) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn questions_payload_forwarded_into_preview() {
+    // schema 声明面：questions 入口在位（模型按 schema 传参的可达性前提）
+    let tool = ask_user_tool(None);
+    let schema = tool
+        .parameters_schema()
+        .unwrap_or_else(|| panic!("schema 应在位"));
+    if schema
+        .get("properties")
+        .and_then(|p| p.get("questions"))
+        .is_none()
+    {
+        panic!("schema 应声明 questions 入口（D-1：缺声明则模型只传 question）");
+    }
+    // 透传面：questions JSON 串原样进 preview（前端 askCard 双形态解析数据源）
+    let store = Arc::new(CapturingStore {
+        seen: Mutex::new(None),
+    });
+    let questions = r#"[{"question":"篇幅偏好？","options":[{"label":"标准版","description":"12-15 页"}],"allow_free_text":true}]"#;
+    let tool = ask_user_tool(Some(store.clone() as Arc<dyn ApprovalStore>));
+    let ctx = Arc::new(ResumeCtx::new());
+    let out = tool
+        .execute(
+            ctx,
+            serde_json::json!({ "question": "篇幅偏好？", "questions": questions }),
+        )
+        .await;
+    match out {
+        Ok(v) => {
+            // 挂起形态 = confirmation_pending_response（error 文案 + status 标记）
+            if v.get("status").and_then(|s| s.as_str()) != Some("confirmation_pending") {
+                panic!("无决定应挂起 confirmation_pending，实际 {v}");
+            }
+        }
+        Err(e) => panic!("挂起分支不应报错：{} {}", e.code, e.message),
+    }
+    let seen = store
+        .seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let preview = match seen {
+        Some(p) => p,
+        None => panic!("挂起分支应登记等待表（preview 可捕获）"),
+    };
+    // 语义比较（preview 是 JSON 串——questions 值的引号经序列化转义，子串匹配不适用）
+    let parsed: serde_json::Value = serde_json::from_str(&preview)
+        .unwrap_or_else(|e| panic!("preview 应为合法 JSON：{e}，实际 {preview}"));
+    if parsed.get("questions").and_then(|q| q.as_str()) != Some(questions) {
+        panic!("preview 应携带 questions 原值，实际 {parsed}");
+    }
+}
