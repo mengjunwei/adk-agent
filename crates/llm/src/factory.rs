@@ -28,13 +28,23 @@ impl ProviderFactory {
                 Ok(Arc::new(client))
             }
             ProviderProtocol::Anthropic => {
-                // 证据：adk-model/src/anthropic/config.rs:244（new(api_key, model)）、:280（with_base_url）、
-                //       adk-model/src/anthropic/client.rs:137（AnthropicClient::new）、:717（impl Llm）
-                let cfg = adk_model::anthropic::AnthropicConfig::new(
+                // 证据：adk-model/src/anthropic/config.rs:244（new(api_key, model)）、:249（with_max_tokens）、:280（with_base_url）、
+                //       adk-model/src/anthropic/client.rs:137（AnthropicClient::new）、:163-165（max_tokens 兜底）、:717（impl Llm）
+                let mut cfg = adk_model::anthropic::AnthropicConfig::new(
                     m.api_key.clone(),
                     m.model_key.clone(),
                 )
                 .with_base_url(m.base_url.clone());
+                // 输出预算显式下发（DB 能力面 ResolvedModel.max_output，对齐 codex
+                // 的显式 max_output_tokens 请求面）：思考计入同一上限（client.rs:718
+                // "thinking included"），框架兜底只认 Claude 目录（catalog.rs:530）——
+                // 未识别模型名（glm-* 等第三方）落 4096，思考类模型轻易烧光预算致
+                // 正文零输出（finish reason MaxTokens 空响应，真机 01a2535a 实证；
+                // soft_finish 收尾轮复用同一 model 同受此兜底累加失败）。缺省 0 保持
+                // 框架默认不动。
+                if m.max_output > 0 {
+                    cfg = cfg.with_max_tokens(m.max_output);
+                }
                 let client = adk_model::AnthropicClient::new(cfg).map_err(map_adk)?;
                 Ok(Arc::new(client))
             }
