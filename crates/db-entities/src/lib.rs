@@ -11,7 +11,6 @@ pub mod audit_logs;
 pub mod board;
 pub mod goals;
 pub mod grants;
-pub mod leases;
 pub mod llm_models;
 pub mod llm_providers;
 pub mod mcp_servers;

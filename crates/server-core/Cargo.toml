@@ -26,7 +26,8 @@ oidc = ["authn/oidc", "http-api/oidc"]
 # 并透传 http-api/cluster（routing 中间件与 build_router_with_cluster；Task 11）。
 # cluster 面透传 goal/postgres（PostgresRunStore 编译面；默认面零 sqlx-postgres 泄漏，
 # Task 9 goal 装配接线——solo 走 SqliteRunStore 独立文件）
-cluster = ["dep:kv-redis", "dep:cluster", "dep:consensus", "http-api/cluster", "goal/postgres"]
+cluster = ["dep:kv-redis", "dep:cluster", "dep:consensus", "http-api/cluster", "goal/postgres",
+    "adk-session/postgres"] # postgres 透传：框架 PostgresLeaseStore（集群租约落共享库）
 # approval 依赖为非可选（等待表被 http-api approve/ask-answer 端点恒依赖，设计 §1.3
 # 审批域不可裁出编译面）；feature 仅控能力清单标记
 approval = []
@@ -46,7 +47,6 @@ db-migration.workspace = true
 db-entities.workspace = true
 transcript.workspace = true
 storage.workspace = true
-lease.workspace = true              # StoreSessionLease 底层（契约 D）
 kv-core.workspace = true
 kv-memory.workspace = true          # solo kv 后端（Cache/PubSub 双实现聚合 shim）
 bus.workspace = true

@@ -43,6 +43,42 @@ impl FakeView {
     }
 }
 
+/// 可控时钟（框架 LeaseStore 过期判定注入——"时间快进"制造 guard 过期的测试面）。
+#[derive(Debug)]
+pub struct TestClock(std::sync::Mutex<chrono::DateTime<chrono::Utc>>);
+
+impl TestClock {
+    pub fn start() -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(chrono::Utc::now())))
+    }
+
+    /// 时间快进（秒）：仅影响框架租约的过期判定；assignment 行的新鲜度判定走
+    /// 路由内部 chrono::now（表操作 expire_assignment 独立注入），两时间轴不交叠。
+    pub fn advance_seconds(&self, secs: i64) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) += chrono::Duration::seconds(secs);
+    }
+}
+
+impl adk_core::Clock for TestClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// 框架租约 store 夹具（进程内 InMemory + 可控时钟）：返回 (装箱 store, 时钟)。
+/// 多 router 并发互斥测试共用同一返回实例（内存锁互斥，语义对齐原跨实例同库 CAS）。
+pub fn lease_store() -> (Arc<dyn adk_core::LeaseStore>, Arc<TestClock>) {
+    let clock = TestClock::start();
+    let store = adk_core::InMemoryLeaseStore::new().with_clock(clock.clone());
+    (Arc::new(store), clock)
+}
+
+/// 故障注入：推进时钟使 guard 过 TTL（接管 acquire 仲裁测试的时间快进，模拟
+/// "宕机节点 guard 已过 TTL"）。guard TTL 30s，快进 120s 保守覆盖。
+pub fn expire_guard(clock: &Arc<TestClock>) {
+    clock.advance_seconds(120);
+}
+
 /// 建测试库（临时文件 SQLite，读写双池）+ 迁移建全表。
 /// migrate 失败 panic 化（P3-5）：schema 漂移/迁移损坏必须显式失败，不得经 `?`
 /// 静默跳过造成"环境不可用"假绿通道（test_sqlite 失败仍按环境不可用跳过惯例）。
@@ -164,23 +200,6 @@ pub async fn expire_assignment(db: &Arc<db_core::Database>, session_id: uuid::Uu
         .unwrap_or_else(|e| panic!("夹具过期 assignment 失败: {e}"));
     if res.rows_affected != 1 {
         panic!("夹具过期 assignment 未命中行（应先 assign 建行）");
-    }
-}
-
-/// 故障注入：把 leases 表会话租约的 expires_at 置为过去（接管 acquire 仲裁测试的
-/// 时间快进，模拟"宕机节点 guard 已过 TTL"）。lease 行必须已存在（assign 内部 acquire 建立）。
-pub async fn expire_lease(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
-    let res = db_entities::leases::Entity::update_many()
-        .col_expr(
-            db_entities::leases::Column::ExpiresAt,
-            Expr::val(chrono::Utc::now() - chrono::Duration::seconds(60)),
-        )
-        .filter(db_entities::leases::Column::Key.eq(format!("session:{session_id}")))
-        .exec(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("夹具过期会话租约失败: {e}"));
-    if res.rows_affected != 1 {
-        panic!("夹具过期会话租约未命中行（assign 内部 acquire 应已建 lease 行）");
     }
 }
 

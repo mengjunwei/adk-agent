@@ -16,7 +16,7 @@ pub struct SessionRuntime {
     pub run_token: Option<String>,
     /// 本轮 run 是否被 cancel() 触发过（adk 取消检查点静默收流，run 侧据此发 RunInterrupted）。
     pub cancelled: bool,
-    pub lease: Option<lease::LeaseGuard>,
+    pub lease: Option<crate::deps::SessionLeaseGuard>,
 }
 
 impl SessionRuntime {
@@ -25,7 +25,7 @@ impl SessionRuntime {
     }
 }
 
-/// 进程内会话视图（DashMap；跨进程由 lease::LeaseStore 兜底）。
+/// 进程内会话视图（DashMap；跨进程由框架 LeaseStore 桥接兜底）。
 #[derive(Default)]
 pub struct SessionTable {
     map: DashMap<Uuid, SessionRuntime>,

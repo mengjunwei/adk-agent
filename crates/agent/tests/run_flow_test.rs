@@ -241,8 +241,6 @@ async fn setup(
     ));
     let source = DbModelSource::new(db.clone(), Arc::new(FixedKeyProvider([7u8; 32])));
     let resolver = Arc::new(ModelResolver::new(Arc::new(source)));
-    // db 字段 move 进 AgentDeps 前先给 LeaseStore 留一份
-    let deps_db_for_lease = db.clone();
     AgentDeps {
         db,
         transcript,
@@ -257,9 +255,9 @@ async fn setup(
             util_redact::Redactor::new(),
         )),
         approvals,
-        leases: Arc::new(StoreSessionLease::new(Arc::new(lease::LeaseStore::new(
-            deps_db_for_lease,
-        )))),
+        leases: Arc::new(StoreSessionLease::new(Arc::new(
+            adk_core::InMemoryLeaseStore::new(),
+        ))),
         approval_timeout: Duration::from_secs(30),
         window_slot: None,
         board: None,

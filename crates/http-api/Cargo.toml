@@ -53,7 +53,6 @@ util-redact.workspace = true      # OutputGovernor::new(max_chars, Redactor)（T
 adk-core.workspace = true         # Arc<dyn Toolset> 等 adk 类型具名（AgentDeps 字段，Task 11）
 async-trait.workspace = true      # BusSink impl agent::EventSink（Task 11）
 tools.workspace = true            # ApprovalDecision/ApprovalStore/ToolRegistry（AgentDeps.approvals，Task 11）
-lease.workspace = true            # LeaseStore（StoreSessionLease 装配，Task 11）
 approval.workspace = true         # 契约 C（ApprovalGateImpl——ask-answer 文本回填，Task 11 恒开接入）
 goal.workspace = true             # goal REST 回读/恢复端点（Task 9：GoalStore/GoalLifecycle 挂点）
 subagent.workspace = true         # 子代理 REST 回读（Task 5：LaunchStore/PlatformSubagentHost 挂点）

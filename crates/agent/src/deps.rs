@@ -3,12 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use attachments::{AttachmentInput, AttachmentNormalizer};
-use lease::{LeaseGuard, LeaseStore};
 use llm::ModelResolver;
 use session_store::DbSessionService;
 use tools::{ApprovalStore, OutputGovernor};
 use transcript::TranscriptStore;
-use util::AppResult;
+use util::{AppError, AppResult};
 use uuid::Uuid;
 
 /// 子代理宿主装配槽（subagent P3 Task 5）：内部 `Arc<OnceLock>` 的单向一次性注入
@@ -39,33 +38,66 @@ impl SubagentSlot {
     }
 }
 
-/// 会话互斥窄接口（进程内 DashMap 视图 + lease；L4 可换分布式实现）。
+/// 会话租约凭据（agent 窄类型，解耦框架 `adk_core::lease::Lease`）：
+/// `generation` 语义对齐框架 epoch（fencing token——旧持有者凭据在易主/释放后
+/// 必然失配；框架 `Lease.epoch` 为 u64，此处 i64 镜像，来源即 u64 授予值恒非负）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLeaseGuard {
+    pub session_id: Uuid,
+    pub owner: Uuid,
+    pub generation: i64,
+}
+
+/// 会话互斥窄接口（框架 `adk_core::LeaseStore` 桥接；L4 可换分布式实现）。
 #[async_trait::async_trait]
 pub trait SessionLease: Send + Sync {
-    /// 取得会话租约；已被占用返回 None（调用方归 4002 会话冲突）。
+    /// 取得会话租约；已被占用（含同 owner 未过期重入）返回 None（调用方归 4002
+    /// 会话冲突）。
     async fn acquire(
         &self,
         session_id: Uuid,
         owner: Uuid,
         ttl: Duration,
-    ) -> AppResult<Option<LeaseGuard>>;
-    async fn release(&self, guard: LeaseGuard) -> AppResult<()>;
-    /// 是否被持有（lease::LeaseStore::is_held 为异步读池，trait 同步化为 async）。
+    ) -> AppResult<Option<SessionLeaseGuard>>;
+    async fn release(&self, guard: SessionLeaseGuard) -> AppResult<()>;
+    /// 是否被持有（框架 LeaseStore::current 为异步读，trait 同步化为 async）。
     async fn is_held(&self, session_id: Uuid) -> bool;
 }
 
-/// lease::LeaseStore 的默认实现（key = "session:{session_id}"）。
+/// 框架 `adk_core::LeaseStore` 的桥接实现（key = "session:{session_id}"）。
+///
+/// 可注入框架任一后端：`adk_session::SqliteLeaseStore`（solo：同文件独立 sqlx
+/// 池，SQLite 单写者串行化互斥）、`adk_session::PostgresLeaseStore`（cluster：
+/// 共享协调库，跨节点互斥）、`adk_core::InMemoryLeaseStore`（进程内测试形态）。
+#[derive(Clone)]
 pub struct StoreSessionLease {
-    store: Arc<LeaseStore>,
+    store: Arc<dyn adk_core::LeaseStore>,
+    /// acquire 串行门闩（进程内）：防重入是"current 门 → 框架 acquire →
+    /// double-check"三段组合，无锁时同 owner 并发双 acquire 存在双胜窗口
+    ///（双方各自的 double-check 都可能读到自己的授予仍为最新）。门闩把三段
+    /// 收成临界区——同 owner 并发重入必在 current 门被挡。临界区只有三次
+    /// DB 往返（毫秒级），run 本身秒级，全局串行无感知；集群跨节点互斥不
+    /// 经此锁（框架 SQL 原子仲裁，owner 口径为节点 UUID 时同节点仅一进程）。
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl StoreSessionLease {
-    pub fn new(store: Arc<LeaseStore>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<dyn adk_core::LeaseStore>) -> Self {
+        Self {
+            store,
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+        }
     }
 
     pub fn key(session_id: Uuid) -> String {
         format!("session:{session_id}")
+    }
+
+    /// 框架 AdkError → AppError 归一：租约存储面错误统一 Internal，消息携带
+    /// 框架 code 便于定位（`lease.invalid_ttl` 等入参错误与存储错误不细分——
+    /// 本桥 TTL 恒为调用方常量，错误只可能是存储/连接面）。
+    fn lease_err(e: adk_core::AdkError) -> AppError {
+        AppError::Internal(format!("租约存储错误：{}（{}）", e.message, e.code))
     }
 }
 
@@ -76,18 +108,70 @@ impl SessionLease for StoreSessionLease {
         session_id: Uuid,
         owner: Uuid,
         ttl: Duration,
-    ) -> AppResult<Option<LeaseGuard>> {
-        self.store
-            .acquire(&Self::key(session_id), &owner.to_string(), ttl)
+    ) -> AppResult<Option<SessionLeaseGuard>> {
+        // 串行门闩：三段防重入组合的临界区（语义见字段注释）
+        let _gate = self.gate.lock().await;
+        let key = Self::key(session_id);
+        // 防重入守卫（直替语义保持的核心）：框架 acquire 对同 owner 未过期重入会
+        // 重新授予（SQL `owner = excluded.owner` 分支，框架设计为幂等重取）——本
+        // 域语义同 owner 未过期重入即并发异常（同会话双 run），保守拒绝。先查
+        // current：命中未过期租约一律返回 None（无论 owner 是否自己）。
+        if self
+            .store
+            .current(&key)
             .await
+            .map_err(Self::lease_err)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let Some(lease) = self
+            .store
+            .acquire(&key, &owner.to_string(), ttl)
+            .await
+            .map_err(Self::lease_err)?
+        else {
+            return Ok(None);
+        };
+        // double-check（防重入门与框架 acquire 之间的竞态窗口）：另一同 owner
+        // acquire 在两步之间提交时，框架对双方都授予（epoch 递增）——current 的
+        // epoch 已不是自己的授予即被并发重入覆盖，保守拒绝（双方恰好一胜一拒）。
+        // epoch 单调保证同 epoch 唯一授予者，无需再比 owner。
+        let current_epoch = self
+            .store
+            .current(&key)
+            .await
+            .map_err(Self::lease_err)?
+            .map(|c| c.epoch as i64);
+        if current_epoch != Some(lease.epoch as i64) {
+            return Ok(None);
+        }
+        Ok(Some(SessionLeaseGuard {
+            session_id,
+            owner,
+            generation: lease.epoch as i64,
+        }))
     }
 
-    async fn release(&self, guard: LeaseGuard) -> AppResult<()> {
-        self.store.release(&guard).await
+    async fn release(&self, guard: SessionLeaseGuard) -> AppResult<()> {
+        // 凭据三元组（resource/owner/epoch）拼框架 Lease——框架 release 的 WHERE
+        // 只用此三元组，expires_at 不参与判定（旧凭据释放恒 no-op，不误伤新持有者）。
+        let lease = adk_core::lease::Lease {
+            resource: Self::key(guard.session_id),
+            owner: guard.owner.to_string(),
+            epoch: u64::try_from(guard.generation).unwrap_or(u64::MAX),
+            expires_at: chrono::Utc::now(),
+        };
+        self.store.release(&lease).await.map_err(Self::lease_err)
     }
 
     async fn is_held(&self, session_id: Uuid) -> bool {
-        self.store.is_held(&Self::key(session_id)).await
+        self.store
+            .current(&Self::key(session_id))
+            .await
+            .map(|c| c.is_some())
+            // 查询失败保守按未持有（原实现同语义；run 互斥侧另有进程内二次确认）
+            .unwrap_or(false)
     }
 }
 

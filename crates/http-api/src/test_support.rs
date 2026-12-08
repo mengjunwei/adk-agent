@@ -237,8 +237,8 @@ pub fn mock_agent_echo(
         vec![vec![resp]],
     )));
     let leases = Arc::new(agent::StoreSessionLease::new(Arc::new(
-        lease::LeaseStore::new(db.clone()),
-    ))); // 契约 D 默认实现（SQLite 测试库直用，不另写 NoopLease）
+        adk_core::InMemoryLeaseStore::new(),
+    ))); // 契约 D 框架桥接（进程内 InMemory store——测试形态零 DB 依赖）
     let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), storage));
     let sessions = Arc::new(session_store::DbSessionService::new(
         db.clone(),
@@ -288,7 +288,7 @@ pub fn mock_agent_with_tools(
     let mut registry = tools::ToolRegistry::new();
     customize(&mut registry);
     let leases = Arc::new(agent::StoreSessionLease::new(Arc::new(
-        lease::LeaseStore::new(db.clone()),
+        adk_core::InMemoryLeaseStore::new(),
     )));
     let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), storage));
     let sessions = Arc::new(session_store::DbSessionService::new(

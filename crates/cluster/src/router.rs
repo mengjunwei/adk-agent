@@ -43,11 +43,16 @@ pub struct TakeoverReport {
 pub struct SessionRouter {
     db: Arc<db_core::Database>,
     view: Arc<dyn MembershipView>,
-    lease: Arc<lease::LeaseStore>,
+    lease: Arc<dyn adk_core::LeaseStore>,
     transcript: Arc<transcript::TranscriptStore>,
     self_node_addr: String,
     self_node_uuid: Uuid,
     ttl: Duration,
+}
+
+/// 框架 AdkError → AppError（路由仲裁面的租约存储错误统一 Internal，消息带 code）。
+fn lease_err(e: adk_core::AdkError) -> AppError {
+    AppError::Internal(format!("租约存储错误：{}（{}）", e.message, e.code))
 }
 
 impl SessionRouter {
@@ -56,7 +61,7 @@ impl SessionRouter {
     pub fn new(
         db: Arc<db_core::Database>,
         view: Arc<dyn MembershipView>,
-        lease: Arc<lease::LeaseStore>,
+        lease: Arc<dyn adk_core::LeaseStore>,
         transcript: Arc<transcript::TranscriptStore>,
         self_node_addr: impl Into<String>,
         self_node_uuid: Uuid,
@@ -127,7 +132,8 @@ impl SessionRouter {
                 if self
                     .lease
                     .acquire(&Self::lease_key(session_id), &target.to_string(), self.ttl)
-                    .await?
+                    .await
+                    .map_err(lease_err)?
                     .is_none()
                 {
                     tracing::warn!(
@@ -211,7 +217,8 @@ impl SessionRouter {
                 &self.self_node_uuid.to_string(),
                 self.ttl,
             )
-            .await?
+            .await
+            .map_err(lease_err)?
         else {
             tracing::warn!(
                 session = %session_id,
@@ -382,7 +389,7 @@ impl SessionRouter {
     }
 }
 
-/// 唯一冲突判别（lease crate 同款三库文案匹配；本 crate 仅 assignment 首插竞态一处使用）。
+/// 唯一冲突判别（自建租约层同款三库文案匹配；本 crate 仅 assignment 首插竞态一处使用）。
 fn is_unique_violation(e: &sea_orm::DbErr) -> bool {
     let s = e.to_string().to_lowercase();
     s.contains("unique") || s.contains("duplicate")

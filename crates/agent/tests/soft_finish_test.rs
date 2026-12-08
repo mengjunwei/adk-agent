@@ -71,7 +71,6 @@ async fn setup() -> AgentDeps {
     ));
     let source = llm::DbModelSource::new(db.clone(), Arc::new(FixedKeyProvider([7u8; 32])));
     let resolver = Arc::new(llm::ModelResolver::new(Arc::new(source)));
-    let deps_db_for_lease = db.clone();
     AgentDeps {
         db,
         transcript,
@@ -86,9 +85,9 @@ async fn setup() -> AgentDeps {
             util_redact::Redactor::new(),
         )),
         approvals: None,
-        leases: Arc::new(StoreSessionLease::new(Arc::new(lease::LeaseStore::new(
-            deps_db_for_lease,
-        )))),
+        leases: Arc::new(StoreSessionLease::new(Arc::new(
+            adk_core::InMemoryLeaseStore::new(),
+        ))),
         approval_timeout: Duration::from_secs(30),
         window_slot: None,
         board: None,

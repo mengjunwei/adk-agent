@@ -25,7 +25,6 @@ storage = { path = "crates/storage" }
 transcript = { path = "crates/transcript" }
 kv-core = { path = "crates/kv-core" }
 kv-memory = { path = "crates/kv-memory" }
-lease = { path = "crates/lease" }
 # 内部 crate（L2 内核层，计划 3 —— D8 后形态）
 wire = { path = "crates/wire" }
 llm = { path = "crates/llm" }

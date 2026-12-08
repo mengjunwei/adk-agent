@@ -100,13 +100,33 @@ async fn serve_solo(
     };
     // ⑤ storage（solo=LocalFileSystem fsync=true；cluster=S3）
     let storage = storage::ObjectStorage::new(&cfg.storage.clone().unwrap_or_default())?;
-    // ⑥ lease（全系统互斥唯一出口；solo 落同一 SQLite 同样成立）
+    // ⑥ lease（全系统互斥唯一出口；框架 SqliteLeaseStore 直替——主库同文件独立
+    //    sqlx 池双池并发（sea_orm 主池 + sqlx lease 池），SQLite 单写者串行化互斥；
+    //    adk_leases 表由 store.migrate() 自建，瞬态数据无存量迁移诉求）
     //    run 租约 owner 口径（Task 11 硬要求②）：solo 单进程无集群身份，owner 仍为
     //    发起用户 UUID（agent::StoreSessionLease 原样）；cluster 分支注入
     //    NodeScopedSessionLease（owner 统一为节点 UUID，见 cluster_setup.rs）
-    let lease_store = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
-    let leases: Arc<dyn agent::SessionLease> =
-        Arc::new(agent::StoreSessionLease::new(Arc::clone(&lease_store)));
+    let lease_store = match adk_session::SqliteLeaseStore::new(&db_section.dsn).await {
+        Ok(s) => s,
+        // AppError::Internal 的 Display 不带细节（防透出面），落地前显式记录细节供排障
+        Err(e) => {
+            tracing::error!(dsn = %db_section.dsn, detail = %e.message, "lease store 连接失败");
+            return Err(util::AppError::Internal(format!(
+                "lease store 连接失败：{}",
+                e.message
+            )));
+        }
+    };
+    if let Err(e) = lease_store.migrate().await {
+        tracing::error!(detail = %e.message, "lease store 迁移失败");
+        return Err(util::AppError::Internal(format!(
+            "lease store 迁移失败：{}",
+            e.message
+        )));
+    }
+    let leases: Arc<dyn agent::SessionLease> = Arc::new(agent::StoreSessionLease::new(Arc::new(
+        lease_store,
+    )));
     // ⑦⑧ 域服务装配段（两分支共用，Task 11 防漂移）
     let ds = build_domain_services(
         &cfg,
@@ -3227,7 +3247,7 @@ mod tests {
             )),
             approvals: Some(approvals.clone()),
             leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
-                lease::LeaseStore::new(db.clone()),
+                adk_core::InMemoryLeaseStore::new(),
             ))),
             approval_timeout: std::time::Duration::from_secs(30),
             window_slot: None,

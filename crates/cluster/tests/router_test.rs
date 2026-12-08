@@ -21,7 +21,7 @@ async fn new_router(
     let db = common::setup_db().await?;
     let view = Arc::new(FakeView::with(nodes));
     let transcript = common::transcript_for(&db).await?;
-    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let (lease, _clock) = common::lease_store();
     let router = Arc::new(SessionRouter::new(
         db.clone(),
         view,
@@ -128,7 +128,7 @@ async fn takeover_writes_run_interrupted_and_reassigns() {
     let Some(transcript) = transcript else {
         return;
     };
-    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let (lease, clock) = common::lease_store();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
@@ -153,7 +153,7 @@ async fn takeover_writes_run_interrupted_and_reassigns() {
     }
     // 时间快进：宕机节点的 lease guard 已过 TTL——接管互斥门①要求 guard 过期才可接管
     // （防止分区场景旧节点仍在跑时抢行造成双主）
-    common::expire_lease(&db, sid).await;
+    common::expire_guard(&clock);
     let report = router.takeover(sid).await.ok().flatten();
     let Some(report) = report else {
         panic!("节点失联后必须触发接管");
@@ -186,7 +186,7 @@ async fn takeover_of_finished_run_does_not_write_interrupted() {
     let Some(transcript) = transcript else {
         return;
     };
-    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let (lease, clock) = common::lease_store();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
@@ -209,7 +209,7 @@ async fn takeover_of_finished_run_does_not_write_interrupted() {
         nodes.retain(|v| v.uuid != first.to_string());
     }
     // 时间快进：宕机节点的 lease guard 已过 TTL（互斥门①前提，同上）
-    common::expire_lease(&db, sid).await;
+    common::expire_guard(&clock);
     let report = router.takeover(sid).await.ok().flatten();
     let Some(report) = report else {
         panic!("失联节点仍需接管 assignment");
@@ -235,7 +235,7 @@ async fn expired_but_node_alive_takeover() {
     let Some(transcript) = transcript else {
         return;
     };
-    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let (lease, clock) = common::lease_store();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
@@ -260,7 +260,7 @@ async fn expired_but_node_alive_takeover() {
     // 故障注入：节点 A 仍在存活视图，但 assignment 行与 lease guard 均已过 TTL（心跳与
     // 执行路径双双停摆——典型网络分区）
     common::expire_assignment(&db, sid).await;
-    common::expire_lease(&db, sid).await;
+    common::expire_guard(&clock);
     let report = router.takeover(sid).await.ok().flatten();
     let Some(report) = report else {
         panic!("行过期且 guard 过期必须触发接管（节点存活与否不影响 expired 判定）");
@@ -297,7 +297,7 @@ async fn takeover_aborts_while_guard_held() {
     let Some(transcript) = transcript else {
         return;
     };
-    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let (lease, _clock) = common::lease_store();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
@@ -361,10 +361,11 @@ async fn concurrent_takeovers_single_winner() {
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let b_uuid = uuid::Uuid::parse_str(UUID_B).ok().unwrap_or_default();
     let shared_view: Arc<dyn MembershipView> = view.clone();
+    let (shared_lease, clock) = common::lease_store();
     let r1 = Arc::new(SessionRouter::new(
         Arc::clone(&db),
         Arc::clone(&shared_view),
-        Arc::new(lease::LeaseStore::new(db.as_ref().clone())),
+        Arc::clone(&shared_lease),
         Arc::new(tr1),
         "http://10.0.0.9:8080",
         self_uuid,
@@ -372,7 +373,7 @@ async fn concurrent_takeovers_single_winner() {
     let r2 = Arc::new(SessionRouter::new(
         Arc::clone(&db),
         shared_view,
-        Arc::new(lease::LeaseStore::new(db.as_ref().clone())),
+        shared_lease,
         Arc::new(tr2),
         "http://10.0.0.2:8080",
         b_uuid,
@@ -395,7 +396,7 @@ async fn concurrent_takeovers_single_winner() {
         nodes.retain(|v| v.uuid != first.to_string());
     }
     common::expire_assignment(&db, sid).await;
-    common::expire_lease(&db, sid).await;
+    common::expire_guard(&clock);
     let (ra, rb) = tokio::join!(r1.takeover(sid), r2.takeover(sid));
     let winner_a = ra.ok().flatten();
     let winner_b = rb.ok().flatten();
@@ -443,7 +444,7 @@ async fn takeover_releases_guard_for_immediate_run_acquire() {
     let Some(transcript) = common::transcript_for(&db).await else {
         return;
     };
-    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let (lease, clock) = common::lease_store();
     let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
@@ -465,7 +466,7 @@ async fn takeover_releases_guard_for_immediate_run_acquire() {
         let mut nodes = view.nodes.lock().await;
         nodes.retain(|v| v.uuid != first.to_string());
     }
-    common::expire_lease(&db, sid).await;
+    common::expire_guard(&clock);
     let report = router.takeover(sid).await.ok().flatten();
     let Some(report) = report else {
         panic!("节点失联后必须触发接管");

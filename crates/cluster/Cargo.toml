@@ -23,7 +23,7 @@ sea-orm.workspace = true
 uuid.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
-lease.workspace = true
+adk-core.workspace = true              # 框架 LeaseStore（路由租约仲裁）
 transcript.workspace = true
 
 [dev-dependencies]

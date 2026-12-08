@@ -20,7 +20,6 @@ session-store.workspace = true
 tools.workspace = true
 attachments.workspace = true
 transcript.workspace = true
-lease.workspace = true
 db-core.workspace = true
 async-stream.workspace = true
 board.workspace = true

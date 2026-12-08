@@ -11,7 +11,7 @@
 //! 文件并复用（协调库行/租约 owner 的键）。
 //!
 //! 【部署约束文档化（ledger Task 11 硬要求③——NTP）】
-//! lease 互斥（[`lease::LeaseStore`]）与 assignment 行新鲜度的判定基准是
+//! lease 互斥（框架 `adk_core::LeaseStore`，经 `build_lease_store` 装配）与 assignment 行新鲜度的判定基准是
 //! `expires_at vs 查询方 Utc::now()` 的跨节点时钟比较：节点间时钟偏差必须远小于
 //! 租约 TTL（assignment 行 TTL 30s）——偏差逼近 TTL 时，持约节点的"未过期"与新
 //! 节点的"已过期"判定不一致，互斥窗口失真（过早接管 = 双主风险窗口）。
@@ -119,7 +119,7 @@ pub async fn serve_cluster(
         db.as_ref().clone(),
         storage.clone(),
     ));
-    let lease_store = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let lease_store = build_lease_store(&db_cfg.dsn).await?;
     let session_router = Arc::new(cluster::SessionRouter::new(
         Arc::clone(&db),
         Arc::clone(&discovery) as Arc<dyn cluster::MembershipView>,
@@ -182,7 +182,7 @@ pub async fn serve_cluster(
     //    SessionRouter 共用同一实例，见第 5 步）；kv 段差异：cache/pubsub 经 KvRedis
     //    派生（cache 值域适配 Vec<u8> → String，见文件尾部 shim）
     let leases: Arc<dyn agent::SessionLease> = Arc::new(NodeScopedSessionLease {
-        store: lease_store,
+        store: agent::StoreSessionLease::new(Arc::clone(&lease_store)),
         node_uuid: self_node_uuid,
     });
     let ds = crate::build_domain_services(
@@ -436,6 +436,38 @@ fn data_dir() -> PathBuf {
         .join(format!("node-{}", node_id_or_zero()))
 }
 
+/// 框架租约 store 装配（dsn 后端分派，Task 11 两分支共用）：
+/// - `postgres://…` → 框架 PostgresLeaseStore：集群租约必须落共享协调库（跨节点
+///   互斥/接管仲裁的前提是租约行在共享面——本地文件会破互斥），adk-session
+///   postgres feature 由 server-core cluster feature 透传开启；
+/// - 其余（sqlite://…）→ 框架 SqliteLeaseStore：主库同文件独立 sqlx 池（测试/
+///   本地形态）。
+/// 两后端 migrate() 幂等自建 `adk_leases` 表（框架注册表 `_adk_lease_migrations`）；
+/// 租约是瞬态数据（重启即过期），无存量迁移诉求。
+async fn build_lease_store(dsn: &str) -> AppResult<Arc<dyn adk_core::LeaseStore>> {
+    const CONNECT: &str = "lease store 连接失败";
+    const MIGRATE: &str = "lease store 迁移失败";
+    if dsn.starts_with("postgres") {
+        let store = adk_session::PostgresLeaseStore::new(dsn)
+            .await
+            .map_err(|e| AppError::Internal(format!("{CONNECT}：{}", e.message)))?;
+        store
+            .migrate()
+            .await
+            .map_err(|e| AppError::Internal(format!("{MIGRATE}：{}", e.message)))?;
+        Ok(Arc::new(store))
+    } else {
+        let store = adk_session::SqliteLeaseStore::new(dsn)
+            .await
+            .map_err(|e| AppError::Internal(format!("{CONNECT}：{}", e.message)))?;
+        store
+            .migrate()
+            .await
+            .map_err(|e| AppError::Internal(format!("{MIGRATE}：{}", e.message)))?;
+        Ok(Arc::new(store))
+    }
+}
+
 fn node_id_or_zero() -> u64 {
     std::env::var("ADK_NODE_ID")
         .ok()
@@ -483,7 +515,9 @@ async fn probe_kv(cache: &dyn kv_core::Cache<String, Vec<u8>>) -> bool {
 ///
 /// 回归锁：cluster_setup_test::goal_unattended_run_does_not_acquire_session_lease。
 struct NodeScopedSessionLease {
-    store: Arc<lease::LeaseStore>,
+    /// agent 桥接实例（内含防重入守卫——同 owner 未过期重入保守拒绝，语义与
+    /// solo 路径一致）；owner 覆盖在装饰层完成，桥接层不感知集群身份
+    store: agent::StoreSessionLease,
     node_uuid: Uuid,
 }
 
@@ -494,25 +528,17 @@ impl agent::SessionLease for NodeScopedSessionLease {
         session_id: Uuid,
         _owner: Uuid,
         ttl: Duration,
-    ) -> AppResult<Option<lease::LeaseGuard>> {
+    ) -> AppResult<Option<agent::SessionLeaseGuard>> {
         // owner 参数（发起用户）被节点身份覆盖——集群互斥的持有者主体是节点
-        self.store
-            .acquire(
-                &agent::StoreSessionLease::key(session_id),
-                &self.node_uuid.to_string(),
-                ttl,
-            )
-            .await
+        self.store.acquire(session_id, self.node_uuid, ttl).await
     }
 
-    async fn release(&self, guard: lease::LeaseGuard) -> AppResult<()> {
-        self.store.release(&guard).await
+    async fn release(&self, guard: agent::SessionLeaseGuard) -> AppResult<()> {
+        self.store.release(guard).await
     }
 
     async fn is_held(&self, session_id: Uuid) -> bool {
-        self.store
-            .is_held(&agent::StoreSessionLease::key(session_id))
-            .await
+        self.store.is_held(session_id).await
     }
 }
 
@@ -554,24 +580,18 @@ mod tests {
     use std::time::Duration;
     use uuid::Uuid;
 
-    async fn lease_store() -> Arc<lease::LeaseStore> {
-        let db = db_core::Database::test_sqlite()
-            .await
-            .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
-        db_migration::migrate(&db)
-            .await
-            .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-        Arc::new(lease::LeaseStore::new(db))
+    fn lease_bridge() -> agent::StoreSessionLease {
+        agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new()))
     }
 
     /// owner 口径统一：acquire 的发起用户参数被节点 UUID 覆盖——leases 表行 owner
     /// 必须是节点 UUID 字符串（与 SessionRouter::assign/takeover 同域）。
     #[tokio::test]
     async fn acquire_owners_lease_by_node_uuid() {
-        let store = lease_store().await;
+        let store = lease_bridge();
         let node_uuid = Uuid::now_v7();
         let lease = NodeScopedSessionLease {
-            store: Arc::clone(&store),
+            store: store.clone(),
             node_uuid,
         };
         let session = Uuid::now_v7();
@@ -584,7 +604,7 @@ mod tests {
             .unwrap_or_else(|| panic!("空闲会话 acquire 必须成功"));
         assert_eq!(
             guard.owner,
-            node_uuid.to_string(),
+            node_uuid,
             "guard owner 必须是节点 UUID（硬要求② owner 口径统一——行写入值即 guard.owner）"
         );
     }
@@ -593,15 +613,15 @@ mod tests {
     /// release 软释放后另一节点立即可抢占（takeover 遗留 guard 释放通道的消费面）。
     #[tokio::test]
     async fn cross_node_acquire_conflicts_then_release_opens_takeover() {
-        let store = lease_store().await;
+        let store = lease_bridge();
         let node_a = Uuid::now_v7();
         let node_b = Uuid::now_v7();
         let a = NodeScopedSessionLease {
-            store: Arc::clone(&store),
+            store: store.clone(),
             node_uuid: node_a,
         };
         let b = NodeScopedSessionLease {
-            store: Arc::clone(&store),
+            store: store.clone(),
             node_uuid: node_b,
         };
         let session = Uuid::now_v7();
@@ -631,7 +651,7 @@ mod tests {
             .unwrap_or_else(|| panic!("释放后 B 节点 acquire 必须立即可抢占（释放通道语义）"));
         assert_eq!(
             g2.owner,
-            node_b.to_string(),
+            node_b,
             "抢占后 guard owner 是新持有节点 B"
         );
         assert!(
@@ -643,9 +663,9 @@ mod tests {
     /// is_held 透传（会话键前缀一致——与 agent::StoreSessionLease 同 key 形态）。
     #[tokio::test]
     async fn is_held_reads_same_key_shape() {
-        let store = lease_store().await;
+        let store = lease_bridge();
         let lease = NodeScopedSessionLease {
-            store: Arc::clone(&store),
+            store: store.clone(),
             node_uuid: Uuid::now_v7(),
         };
         let session = Uuid::now_v7();

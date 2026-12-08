@@ -1,7 +1,7 @@
 //! AgentService 会话面：run/steer/cancel/approve + EventSink（设计 §5 生命周期）。
 //!
 //! 红线（Task 8 审查）：
-//! 1. `lease::LeaseGuard` 无 Drop——租约凭据以 `Option<LeaseGuard>` 外置于 `run`、
+//! 1. `SessionLeaseGuard` 无 Drop——租约凭据以 `Option<SessionLeaseGuard>` 外置于 `run`、
 //!    `run_locked` 借用（runtime 登记时 take）；装配期任何 `?` 提前返回租约仍在
 //!    Option 里，收尾统一显式 `SessionLease::release`。panic 路径无法 async 释放，
 //!    依赖 TTL（600s）过期自愈。
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use adk_core::{Content, Event, EventTextDeltas};
 use futures::StreamExt;
-use lease::LeaseGuard;
+use crate::deps::SessionLeaseGuard;
 use tools::{AdkConfirmationBridge, ApprovalCtx, ApprovalDecision};
 use transcript::EventKind;
 use util::{AppError, AppResult, ErrorEnvelope};
@@ -127,7 +127,7 @@ impl AgentService {
         owner_user_id: Uuid,
         session_id: Uuid,
         input: RunInput,
-        guard: &mut Option<LeaseGuard>,
+        guard: &mut Option<SessionLeaseGuard>,
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
         // ⓪ run 前预压缩（best-practices §3.5，尽力而为不阻断）：读 usage 种子 +
@@ -324,7 +324,7 @@ impl AgentService {
         owner_user_id: Uuid,
         session_id: Uuid,
         input: &RunInput,
-        guard: &mut Option<LeaseGuard>,
+        guard: &mut Option<SessionLeaseGuard>,
     ) -> AppResult<Assembled> {
         // 模型三级解析（请求级 → 会话级 → 全局默认；全链路租户维度）
         // 失败归 4301 MODEL_UNAVAILABLE（审查 I4-1：契约要求模型解析失败精确归位）

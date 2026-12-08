@@ -18,7 +18,7 @@ pub mod translate;
 pub mod window;
 
 pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
-pub use deps::{AgentDeps, RunInput, SessionLease, StoreSessionLease, SubagentSlot};
+pub use deps::{AgentDeps, RunInput, SessionLease, SessionLeaseGuard, StoreSessionLease, SubagentSlot};
 pub use history_compactor::SummarizingHistoryProcessor;
 pub use hooks::PlatformHooks;
 pub use identity::identity_of;

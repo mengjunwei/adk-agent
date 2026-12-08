@@ -358,7 +358,7 @@ mod cluster_layer_tests {
         let router = Arc::new(cluster::SessionRouter::new(
             Arc::new(db.clone()),
             Arc::new(view) as Arc<dyn cluster::MembershipView>,
-            Arc::new(lease::LeaseStore::new(db)),
+            Arc::new(adk_core::InMemoryLeaseStore::new()),
             Arc::new(transcript),
             "http://10.0.0.9:8080",
             self_uuid,

@@ -242,29 +242,27 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
             panic!("租户/属主父行造数失败");
         }
     }
-    let lease_store = Arc::new(lease::LeaseStore::new(db.clone()));
+    let lease_store: Arc<dyn agent::SessionLease> = Arc::new(agent::StoreSessionLease::new(
+        Arc::new(adk_core::InMemoryLeaseStore::new()),
+    ));
     let session = Uuid::now_v7();
-    let session_key = agent::StoreSessionLease::key(session);
 
     // is_held 活性自检（防恒 false 假通过）：acquire → held → release → 空
-    let probe = lease_store
-        .acquire(&session_key, "d9-probe", Duration::from_secs(60))
+    let guard = lease_store
+        .acquire(session, Uuid::now_v7(), Duration::from_secs(60))
         .await
-        .unwrap_or_else(|e| panic!("自检 acquire 失败：{e}"));
-    let guard = match probe {
-        Some(g) => g,
-        None => panic!("空库自检 acquire 必须成功持有"),
-    };
+        .unwrap_or_else(|e| panic!("自检 acquire 失败：{e}"))
+        .unwrap_or_else(|| panic!("空库自检 acquire 必须成功持有"));
     assert!(
-        lease_store.is_held(&session_key).await,
+        lease_store.is_held(session).await,
         "自检：acquire 后 is_held 必须为 true"
     );
     lease_store
-        .release(&guard)
+        .release(guard)
         .await
         .unwrap_or_else(|e| panic!("自检 release 失败：{e}"));
     assert!(
-        !lease_store.is_held(&session_key).await,
+        !lease_store.is_held(session).await,
         "自检：release 后 is_held 必须为 false"
     );
 
@@ -364,6 +362,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         runner_factory: factory,
         subagent: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+        approval_service: None, // 审批服务注入（对账裁定项二）——测试形态旁路
     };
     let shutdown = CancellationToken::new();
     let assembly = server_core::assemble_goal(input, shutdown.clone())
@@ -419,20 +418,17 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
     }
     // D9 划界断言：goal 全程未占会话租约
     assert!(
-        !lease_store.is_held(&session_key).await,
-        "无人值守轮不得占会话租约（leases 表 session 键全程无主）"
+        !lease_store.is_held(session).await,
+        "无人值守轮不得占会话租约（会话租约全程无主）"
     );
 
     // ② 并存段：同会话 attended run 持约中（模拟 AgentService 执行期持有），
     // 无人值守轮照常认领执行，且不触碰他人租约
-    let attended = lease_store
-        .acquire(&session_key, "attended-sim", Duration::from_secs(60))
+    let attended_guard = lease_store
+        .acquire(session, Uuid::now_v7(), Duration::from_secs(60))
         .await
-        .unwrap_or_else(|e| panic!("模拟 attended acquire 失败：{e}"));
-    let attended_guard = match attended {
-        Some(g) => g,
-        None => panic!("模拟 attended 持约必须成功"),
-    };
+        .unwrap_or_else(|e| panic!("模拟 attended acquire 失败：{e}"))
+        .unwrap_or_else(|| panic!("模拟 attended 持约必须成功"));
     let run = NewRun::new(
         D9_QUEUE,
         tenant.to_string(),
@@ -464,11 +460,11 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        lease_store.is_held(&session_key).await,
+        lease_store.is_held(session).await,
         "无人值守轮执行不得触碰 attended 持有的会话租约"
     );
     lease_store
-        .release(&attended_guard)
+        .release(attended_guard)
         .await
         .unwrap_or_else(|e| panic!("attended guard 释放失败：{e}"));
 

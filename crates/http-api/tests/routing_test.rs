@@ -16,7 +16,7 @@ async fn new_router(
     let db = common::setup_db().await?;
     let view = Arc::new(FakeView::with(nodes));
     let transcript = common::transcript_for(&db).await?;
-    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let lease = Arc::new(adk_core::InMemoryLeaseStore::new());
     let router = Arc::new(cluster::SessionRouter::new(
         db,
         view.clone() as Arc<dyn cluster::MembershipView>,
@@ -243,7 +243,7 @@ async fn missing_live_addr_executes_instead_of_self_redirect() {
     let Some(transcript) = common::transcript_for(&db).await else {
         return;
     };
-    let lease = Arc::new(lease::LeaseStore::new(db.as_ref().clone()));
+    let lease = Arc::new(adk_core::InMemoryLeaseStore::new());
     let Some(self_uuid) = uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000009").ok() else {
         return;
     };
