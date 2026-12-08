@@ -590,6 +590,29 @@ async fn e2e_parent_launch_child_run_notice_back_full_loop() {
     if !read.result.as_deref().is_some_and(|t| t.contains("根因")) {
         panic!("回读 result 应含结论，实际 {:?}", read.result);
     }
+    // ⑨ 子会话 assistant 报告行（终答落库——用户实测"subagent 没有记录返回内容"
+    // 修复面）：子 run Completed 后子会话 session_events 应有 role=ASSISTANT/kind=
+    // MESSAGE/text=终答全文的报告行（Runner 文本增量帧 partial=true 不落库、
+    // RunRecord.result 只存 adk_runs 库无读取端点的缺口，由终态回写链补齐）
+    let child_rows = db_entities::session_events::Entity::find()
+        .filter(db_entities::session_events::Column::SessionId.eq(uid(&record_id)))
+        .all(rig.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查子会话事件行失败: {e}"));
+    if !child_rows.iter().any(|r| {
+        r.role == Some(transcript::EventRole::ASSISTANT)
+            && r.kind == transcript::EventKind::MESSAGE
+            && r.text.as_deref().is_some_and(|t| t.contains("根因"))
+    }) {
+        panic!(
+            "子会话应含 assistant 报告行（终答落库），实际 {} 行：{:?}",
+            child_rows.len(),
+            child_rows
+                .iter()
+                .map(|r| (r.kind, r.role, r.text.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
     shutdown.cancel();
 }
 

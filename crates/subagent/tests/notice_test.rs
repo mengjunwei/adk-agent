@@ -772,3 +772,244 @@ async fn activity_hook_parses_embedded_id_with_fallback() {
         "非 notice source 不得触发标注"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 终答落子会话（终态回写链 assistant 报告行）——用户实测"subagent 没有记录
+// 返回内容"修复面：Completed 全文 / Failed 全文 / Cancelled 终态说明以 assistant
+// 消息行（role=ASSISTANT/kind=MESSAGE）落子会话；重放/恢复轮查询先行判重零重复。
+// ---------------------------------------------------------------------------
+
+/// 终答落库夹具：launch 行（tenant/owner 真实 UUID——判重 get 的身份键与子会话
+/// 行对齐）+ seed FK 父行 + 子会话行预建（session-store parse_session_key 的
+/// 子会话键解析要求 launch id 为 UUID）+ 子 run 置 Completed（derive 数据面）。
+struct ReportFixture {
+    db: db_core::Database,
+    sessions: Arc<DbSessionService>,
+    rig: Rig,
+    launch: SubagentLaunch,
+}
+
+async fn report_rig(final_text: &str) -> ReportFixture {
+    let r = rig(false).await;
+    let parent = Uuid::now_v7().to_string();
+    let tenant = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    let id = Uuid::now_v7().to_string();
+    // parent 身份取真实 UUID（生产 host scope 口径——与子会话行 tenant/owner
+    // 对齐；launch() 帮手的 "app"/"user-1" 形态不满足 session-store 身份解析）
+    let l = SubagentLaunch::new(
+        id,
+        "tri",
+        "root",
+        SubagentParent::new(tenant.to_string(), owner.to_string(), parent, "root"),
+        "调研",
+    );
+    register_launch(&r, &l, tenant).await;
+    park_completed_child_run(&r, &l.session_id(), final_text).await;
+
+    let (db, sessions) = sessions_rig().await;
+    let now = chrono::Utc::now();
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set(format!("tenant-{tenant}")),
+        brand_ref: Set(None),
+        created_at: Set(now),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造租户失败：{e}"));
+    db_entities::users::ActiveModel {
+        id: Set(owner),
+        tenant_id: Set(tenant),
+        username: Set(Some(format!("user-{owner}"))),
+        deleted_username: Set(None),
+        password_hash: Set("test-hash".into()),
+        display_name: Set("终答落库用户".into()),
+        is_admin: Set(false),
+        created_at: Set(now),
+        deleted_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造用户失败：{e}"));
+    sessions
+        .create(CreateRequest {
+            app_name: tenant.to_string(),
+            user_id: owner.to_string(),
+            session_id: Some(l.session_id()),
+            state: Default::default(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("子会话行预建失败：{} {}", e.code, e.message));
+    ReportFixture {
+        db,
+        sessions,
+        rig: r,
+        launch: l,
+    }
+}
+
+/// 直查会话 assistant 消息行的 (text, invocation_id)（终答落库断言面——
+/// role=ASSISTANT + kind=MESSAGE 过滤；invocation 从 meta RowMeta 读）。
+async fn assistant_message_rows(
+    db: &db_core::Database,
+    session: Uuid,
+) -> Vec<(Option<String>, String)> {
+    let rows = db_entities::session_events::Entity::find()
+        .filter(db_entities::session_events::Column::SessionId.eq(session))
+        .filter(db_entities::session_events::Column::Role.eq(transcript::EventRole::ASSISTANT))
+        .filter(db_entities::session_events::Column::Kind.eq(transcript::EventKind::MESSAGE))
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 assistant 行失败：{e}"));
+    rows.into_iter()
+        .map(|r| {
+            let invocation = r
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("invocation_id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            (r.text.clone(), invocation)
+        })
+        .collect()
+}
+
+/// 指定 run_id 的 on_finished 便捷调用（终答行 invocation_id 判重键的变体面）。
+async fn finish_child_run(
+    sink: &SubagentOutcomeSink,
+    session: &str,
+    run_id: &str,
+    end: &goal::RunEnd,
+) {
+    let mut ctx = sink_ctx(session);
+    ctx.run_id = run_id.into();
+    sink.on_finished(&ctx, end, 0)
+        .await
+        .unwrap_or_else(|e| panic!("on_finished 失败: {e}"));
+}
+
+/// 子会话键（launch 行 UUID——session_events 存储键）。
+fn child_key(fx: &ReportFixture) -> Uuid {
+    Uuid::parse_str(&fx.launch.id).unwrap_or_else(|e| panic!("launch id 非法 UUID：{e}"))
+}
+
+/// 用例 8：Completed 子 run → 子会话出现 assistant 报告行（终答全文 +
+/// invocation_id=run_id）——缺陷修复主断言。
+#[tokio::test]
+async fn completed_final_answer_lands_as_assistant_event() {
+    let fx = report_rig("终答全文样本：根因是依赖版本漂移。").await;
+    let sink = make_sink(&fx.rig, &fx.sessions);
+    finish_child(
+        &sink,
+        &fx.launch.session_id(),
+        &goal::RunEnd::Completed(json!({ "text": "终答全文样本：根因是依赖版本漂移。" })),
+    )
+    .await;
+
+    let child = child_key(&fx);
+    let rows = assistant_message_rows(&fx.db, child).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "子会话应恰 1 条 assistant 报告行，实际 {rows:?}"
+    );
+    assert_eq!(
+        rows[0].0.as_deref(),
+        Some("终答全文样本：根因是依赖版本漂移。"),
+        "报告行应携带终答全文"
+    );
+    assert_eq!(
+        rows[0].1, "parent-run-1",
+        "报告行 invocation_id 应为 run_id（幂等判重键载体）"
+    );
+}
+
+/// 用例 9：幂等——同 run 重放零重复；恢复轮同内容不同 run 零重复；follow-up
+/// 新轮新内容照落新行。
+#[tokio::test]
+async fn final_answer_persist_is_idempotent() {
+    let fx = report_rig("终答全文样本").await;
+    let sink = make_sink(&fx.rig, &fx.sessions);
+    let sid = fx.launch.session_id();
+    let child = child_key(&fx);
+    finish_child(
+        &sink,
+        &sid,
+        &goal::RunEnd::Completed(json!({ "text": "终答全文样本" })),
+    )
+    .await;
+    // 重放（crash replay 面）：同 run_id 同终答再回调 → invocation_id 键判重跳过
+    finish_child(
+        &sink,
+        &sid,
+        &goal::RunEnd::Completed(json!({ "text": "终答全文样本" })),
+    )
+    .await;
+    assert_eq!(
+        assistant_message_rows(&fx.db, child).await.len(),
+        1,
+        "同 run 重放零重复"
+    );
+    // 恢复轮（重跑产同文）：不同 run_id 同内容 → 同内容键判重跳过
+    finish_child_run(
+        &sink,
+        &sid,
+        "run-recovery",
+        &goal::RunEnd::Completed(json!({ "text": "终答全文样本" })),
+    )
+    .await;
+    assert_eq!(
+        assistant_message_rows(&fx.db, child).await.len(),
+        1,
+        "同内容判重零重复"
+    );
+    // follow-up 新轮新内容 → 新行照落
+    finish_child_run(
+        &sink,
+        &sid,
+        "run-followup",
+        &goal::RunEnd::Completed(json!({ "text": "第二轮结论" })),
+    )
+    .await;
+    let rows = assistant_message_rows(&fx.db, child).await;
+    assert_eq!(rows.len(), 2, "新 run 新内容应落新行");
+    assert_eq!(rows[1].1, "run-followup", "新行 invocation_id 应为新 run_id");
+}
+
+/// 用例 10：失败/取消轮终态同理落（错误全文随行——通知卡 errorPreview 只有
+/// 摘要）；停靠轮无产出不落；取消说明重放判重。
+#[tokio::test]
+async fn failed_and_cancelled_terminal_states_land_their_text() {
+    let fx = report_rig("unused").await;
+    let sink = make_sink(&fx.rig, &fx.sessions);
+    let sid = fx.launch.session_id();
+    let child = child_key(&fx);
+    // 停靠轮无产出不落（审批卡面承担——notice 同款裁定）
+    finish_child(
+        &sink,
+        &sid,
+        &goal::RunEnd::ParkedForApproval(vec!["fp".into()]),
+    )
+    .await;
+    assert!(
+        assistant_message_rows(&fx.db, child).await.is_empty(),
+        "停靠轮无产出不落行"
+    );
+    // 失败轮：错误全文随行
+    let detail = "模型流中断：上游 502 于第 3 次工具调用后（全文细节超出卡片摘要）";
+    finish_child(&sink, &sid, &goal::RunEnd::Failed(detail.to_string())).await;
+    let rows = assistant_message_rows(&fx.db, child).await;
+    assert_eq!(rows.len(), 1, "失败轮应落 1 行");
+    assert_eq!(rows[0].0.as_deref(), Some(detail), "失败轮应落错误全文");
+    // 取消轮：终态说明行；重放零重复
+    finish_child(&sink, &sid, &goal::RunEnd::Cancelled).await;
+    finish_child(&sink, &sid, &goal::RunEnd::Cancelled).await;
+    let rows = assistant_message_rows(&fx.db, child).await;
+    assert_eq!(rows.len(), 2, "取消说明应恰一行（重放判重）");
+    assert!(
+        rows[1].0.as_deref().is_some_and(|t| t.contains("取消")),
+        "取消行应带终态说明"
+    );
+}

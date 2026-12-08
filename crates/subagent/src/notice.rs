@@ -5,7 +5,9 @@
 //!
 //! 子 run 流终（`SubagentOutcomeSink::on_finished`）→ launches.get + from_runs
 //! 派生 record → `SubagentEventSink::on_finished`（SSE 推送面，Task 5
-//! BusSubagentSink 实现落 wire）→ `launch.notify_parent` 才投递：
+//! BusSubagentSink 实现落 wire）→ **终答落子会话**（persist_final_answer：
+//! RunRecord.result 全文作 assistant 报告行落 session_events——查询先行判重
+//! 幂等，失败/取消轮终态全文同理落）→ `launch.notify_parent` 才投递：
 //! - **Steered 臂**：父会话有活跃轮（`SessionSteerer::steer_if_active` 命中
 //!   `SteerAttempt::Delivered`）→ notice 直接注入活跃轮 steering inbox，即止；
 //! - **Queued 臂**：无活跃轮/steering 拒绝 → enqueue notice run 到父会话
@@ -35,7 +37,8 @@
 use std::sync::Arc;
 
 use adk_core::subagent::subagent_notice;
-use adk_core::{DurableRunStore, RunFilter, SubagentRecord};
+use adk_core::{Content, DurableRunStore, LlmResponse, RunFilter, SubagentRecord};
+use adk_session::{GetRequest, SessionService as _};
 use goal::{RunActivityHook, RunContext, RunEnd, RunOutcomeSink};
 use session_store::DbSessionService;
 
@@ -175,6 +178,105 @@ impl SubagentOutcomeSink {
             }
         }
     }
+
+    /// 子 run 终答落子会话（终态回写链 assistant 报告行）：RunRecord.result 终答
+    /// 全文以 assistant 角色消息事件落子会话 session_events——子会话页由此渲染
+    /// 报告正文（修复用户实测缺陷"subagent 没有记录返回内容"：Runner 事件流的
+    /// 文本增量帧 partial=true 不落库、RunRecord.result 只存 adk_runs 库且无读取
+    /// 端点，子代理报告对用户不可见）。
+    ///
+    /// 幂等：查询先行判重——子会话已有同内容 assistant 行（author=target 且
+    /// 文本精确相同）即跳过（重启恢复轮/重放零重复；同内容键兼防上游框架未来
+    /// 补落 final 帧的双行）。不用 invocation_id 独立判重：同一 run 可重试换终态
+    /// （失败行→重跑成功行），同 run 不同终态各落各的才是真实历史。判重查询
+    /// 失败（会话行缺失等）按不可判处理、宁缺毋重跳过落库。失败仅 warn 不传播
+    /// ——落库是旁路，子 run 终态已由 launches+runs 事实源承载（deliver_notice
+    /// 同款纪律）。
+    async fn persist_final_answer(&self, row: &LaunchRow, ctx: &RunContext, end: &RunEnd) {
+        let Some(text) = final_answer_text(end) else {
+            return;
+        };
+        let session_id = format!("subagent-{}", row.id);
+        // 判重先行（身份取 launch 行——ctx.tenant_id 子 run input 不携带恒 None）
+        let already = self
+            .sessions
+            .get(GetRequest {
+                app_name: row.tenant_id.to_string(),
+                user_id: row.parent.user_id.clone(),
+                session_id: session_id.clone(),
+                num_recent_events: None,
+                after: None,
+            })
+            .await
+            .map(|session| {
+                session
+                    .events()
+                    .all()
+                    .iter()
+                    .any(|e| e.author == row.target && event_text_of(e) == text)
+            });
+        match already {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(subagent = %row.id, error = %error, "终答判重查询失败，跳过落库（宁缺毋重）");
+                return;
+            }
+        }
+        // assistant 报告行：author=target（Runner agent 名——历史投影当自己说的
+        // 行，follow-up 轮上下文正确；非 agent 名会被包装 other-agent 前缀回灌）；
+        // role=content.role("model")→ASSISTANT，kind=MESSAGE——前端 EventDto
+        // 通用渲染面（role=2）零改动可渲染
+        let mut ev = adk_core::Event::new(&ctx.run_id);
+        ev.author = row.target.clone();
+        ev.llm_response = LlmResponse::new(Content::new("model").with_text(text));
+        if let Err(error) = self.sessions.append_event(&session_id, ev).await {
+            tracing::warn!(subagent = %row.id, error = %error, "终答落子会话失败（旁路不中断）");
+        } else {
+            tracing::info!(
+                subagent = %row.id,
+                run = %ctx.run_id,
+                "子 run 终答已落子会话（assistant 报告行）"
+            );
+        }
+    }
+}
+
+/// 终答行正文提取（终态 → assistant 报告全文；None = 无产出不落）：Completed
+/// 取 result.text 全文（worker 侧 `json!({"text": final_text})` 产出口径）；Failed
+/// 落错误全文（通知卡 errorPreview 1024B 摘要，全文随行落库）；Cancelled 落取消
+/// 终态说明；ParkedForApproval 无产出（审批卡面承担，notice 同款裁定）；放弃两臂
+/// （StaleAbandoned/Abandoned）worker 不回调 on_finished，防御分支同样不落。
+fn final_answer_text(end: &RunEnd) -> Option<String> {
+    match end {
+        RunEnd::Completed(result) => result
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned),
+        RunEnd::Failed(error) => Some(error.clone()).filter(|t| !t.is_empty()),
+        RunEnd::Cancelled => Some("子任务已取消，本轮未产出最终结果。".to_string()),
+        _ => None,
+    }
+}
+
+/// 事件正文（Text parts 拼接——codec 行投影回读形态，与落库时 with_text 单
+/// Text part 对称）。
+fn event_text_of(e: &adk_core::Event) -> String {
+    e.llm_response
+        .content
+        .as_ref()
+        .map(|c| {
+            c.parts
+                .iter()
+                .filter_map(|p| match p {
+                    adk_core::Part::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
 }
 
 #[async_trait::async_trait]
@@ -221,10 +323,12 @@ impl RunOutcomeSink for SubagentOutcomeSink {
         usage: i64,
     ) -> util::AppResult<()> {
         self.inner.on_finished(goal_ctx, end, usage).await?;
-        // subagent 臂：派生 record → SSE 推送 → notify_parent 时 notice 投递
+        // subagent 臂：派生 record → SSE 推送 → 终答落子会话 → notify_parent 时
+        // notice 投递
         if let Some(record) = self.derive_sub_record(goal_ctx).await {
             self.sink.on_finished(&record);
             if let Some(row) = self.launches.get(&record.id).await.ok().flatten() {
+                self.persist_final_answer(&row, goal_ctx, end).await;
                 self.deliver_notice(&row, &record).await;
             }
         }
