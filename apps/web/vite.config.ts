@@ -14,6 +14,9 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
+    // 全接口监听：vite v8 默认 localhost 解析为 IPv6 ::1（浏览器访问 127.0.0.1
+    // IPv4 直连失败——dev server 重启后实测踩坑），显式放开双栈。
+    host: true,
     // dev /api 代理：转发到本地后端（服务器模式示例端口 8080；ADK_DEV_API_TARGET 可覆盖）。
     // 无代理时 vite SPA fallback 会把 /api/* 以 200 HTML 兜底，sameOriginHealthy 探测
     // 会被误判为同源后端可达，发现链错误归 same-origin。
