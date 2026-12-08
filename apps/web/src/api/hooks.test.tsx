@@ -1,8 +1,8 @@
 // useRunStream / useChatState 装配测试：假 ApiClient 直接驱动 SSE 回调。
-import { act, render, waitFor } from '@testing-library/react';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ChatProvider, useChatDispatch, useChatState } from '@/state/chat';
-import { useRunRestore, useRunStream, useSession } from '@/api/hooks';
+import { useRunRestore, useRunStream, useSession, useSubagentEvents } from '@/api/hooks';
 import { ApiClient } from '@/api/client';
 
 /** 直接驱动 SSE 回调的假 ApiClient：记录请求（含 signal）并回调 onEvent。 */
@@ -387,5 +387,90 @@ describe('useSession 会话切换过渡（P1 审计 #4）', () => {
     );
     expect(getByTestId('items').textContent).toBe('[]');
     expect(getByTestId('loaded').textContent).toBe('false');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// useSubagentEvents 游标循环拉全（评审 I-1）：单页 200 窗截断尾部（148b576 落库
+// 的子会话 assistant 报告行位于事件尾部）→ nextCursor 透传逐页续拉至空页，
+// 尾部报告行必达；空页/游标回显同值即终止（防御服务端游标异常死循环）
+// ---------------------------------------------------------------------------
+
+/** 分页假 client：按请求 URL 的 cursor= 值查页表，记录请求序列。 */
+function pagedClient(pages: Map<string, { items: unknown[]; nextCursor: string | null }>): {
+  client: ApiClient;
+  calls: string[];
+} {
+  const calls: string[] = [];
+  const client = {
+    httpFetch: vi.fn((path: string) => {
+      calls.push(path);
+      const cursor = path.match(/cursor=([^&]*)/)?.[1] ?? '';
+      return Promise.resolve(pages.get(cursor) ?? { items: [], nextCursor: null });
+    }),
+  } as unknown as ApiClient;
+  return { client, calls };
+}
+
+describe('useSubagentEvents 游标循环拉全（评审 I-1：尾部报告行必达）', () => {
+  it('单页窗截断场景逐页续拉：游标透传、尾部 assistant 报告行到达 items', async () => {
+    const mk = (ordinal: bigint, text: string) => ({
+      ordinal,
+      kind: 'message',
+      role: 2,
+      text,
+      meta: null,
+      inputTokens: null,
+      outputTokens: null,
+      createdAt: '2026-12-09T00:00:00Z',
+    });
+    const childUuid = '33333333-3333-3333-3333-333333333333';
+    // 三页形态：前两页各 200 条（满窗——服务端单页上限形态），尾页 1 条承载
+    // 子会话报告行（不足页即止）
+    const head = (base: bigint) =>
+      Array.from({ length: 200 }, (_, i) => mk(base + BigInt(i), `工具流 ${base + BigInt(i)}`));
+    const { client, calls } = pagedClient(
+      new Map([
+        ['', { items: head(1n), nextCursor: '200' }],
+        ['200', { items: head(201n), nextCursor: '400' }],
+        ['400', { items: [mk(401n, '调研完成：结论 A/B/C（子会话尾部报告行）')], nextCursor: '401' }],
+      ]),
+    );
+    const { result } = renderHook(() => useSubagentEvents(client, `subagent-${childUuid}`));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.failed).toBe(false);
+    // 游标透传序列：limit=200 首页满窗 → '200' 满窗 → '400' 尾页不足页即止
+    //（剥前缀寻址 + 三页拉全）
+    expect(calls).toEqual([
+      `/api/sessions/${childUuid}/events?cursor=&limit=200`,
+      `/api/sessions/${childUuid}/events?cursor=200&limit=200`,
+      `/api/sessions/${childUuid}/events?cursor=400&limit=200`,
+    ]);
+    // 尾部报告行必达（I-1 核心）：items 含报告全文
+    const texts = result.current.items.map((it) => (it.kind === 'message' ? it.text : ''));
+    expect(texts.some((t) => t?.includes('子会话尾部报告行'))).toBe(true);
+  });
+
+  it('不足页即止：单页拉完（items < limit）不再续拉，恒一次请求', async () => {
+    const mk = (ordinal: bigint, text: string) => ({
+      ordinal,
+      kind: 'message',
+      role: 1,
+      text,
+      meta: null,
+      inputTokens: null,
+      outputTokens: null,
+      createdAt: '2026-12-09T00:00:00Z',
+    });
+    const childUuid = '44444444-4444-4444-4444-444444444444';
+    // 单页拉完（items=1 < limit=200，服务端空窗回显请求游标形态）——恒一次请求
+    const { client, calls } = pagedClient(
+      new Map([['', { items: [mk(1n, '唯一一行')], nextCursor: '1' }]]),
+    );
+    const { result } = renderHook(() => useSubagentEvents(client, `subagent-${childUuid}`));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(calls).toEqual([`/api/sessions/${childUuid}/events?cursor=&limit=200`]);
+    expect(result.current.items).toHaveLength(1);
+    expect(result.current.failed).toBe(false);
   });
 });

@@ -136,9 +136,10 @@ export function useSubagentSnapshots(
  *
  * 装载结果带 childSessionId 键（useSession 装载键判别同款口径）：切换/首拉未回包
  * 时渲染期判失配 → 空内容 + loading（旧面板内容不闪现，effect 内无同步 setState
- * ——react-hooks/set-state-in-effect 纪律）。装载为一次性快照（最小实现）：子代理
- * 运行中打开面板不实时增流，刷新/重开面板重拉兜底；SSE run/stream 增量订阅为
- * 增强项另行排期（登记）。
+ * ——react-hooks/set-state-in-effect 纪律）。装载为游标循环拉全快照（评审 I-1：
+ * 单页 200 窗截断尾部报告行——148b576 落库的 assistant 报告行必达）：nextCursor
+ * 透传续拉至空页。子代理运行中打开面板不实时增流，刷新/重开面板重拉兜底；SSE
+ * run/stream 增量订阅为增强项另行排期（登记）。
  */
 export function useSubagentEvents(
   client: ApiClient,
@@ -157,11 +158,25 @@ export function useSubagentEvents(
     let alive = true;
     void (async () => {
       try {
-        const page = await client.httpFetch<Page<EventDto>>(
-          `/api/sessions/${childUuid}/events?cursor=`,
-        );
+        // 游标循环拉全（评审 I-1）：单页默认 200 条窗，子会话中长任务的工具流行
+        // 轻松超窗——148b576 落库的 assistant 报告行位于事件尾部，单页快照看不到
+        // 报告全文。显式 limit=200 + nextCursor 透传续拉（phase4 定稿游标链路）：
+        // 尾页判定 = items.length < 200（不足页即到尾，免空页探测请求）；页数上限
+        // 100（已远超子会话行数量级，纯防御服务端游标异常的死循环）。
+        const PAGE_LIMIT = 200;
+        const all: EventDto[] = [];
+        let cursor = '';
+        for (let page = 0; page < 100; page += 1) {
+          const res = await client.httpFetch<Page<EventDto>>(
+            `/api/sessions/${childUuid}/events?cursor=${cursor}&limit=${PAGE_LIMIT}`,
+          );
+          all.push(...res.items);
+          const next = res.nextCursor ?? '';
+          if (res.items.length < PAGE_LIMIT || next === '' || next === cursor) break;
+          cursor = next;
+        }
         if (!alive) return;
-        setLoaded({ sid: childSessionId, items: replayToItems(page.items), failed: false, loading: false });
+        setLoaded({ sid: childSessionId, items: replayToItems(all), failed: false, loading: false });
       } catch {
         if (!alive) return;
         setLoaded({ sid: childSessionId, items: [], failed: true, loading: false });
