@@ -33,10 +33,10 @@ fn relativize(root: &Path, entry: &Path, canon_root: Option<&Path>) -> Option<st
     let cr = canon_root?;
     // 相对 entry × 绝对 canon_root 失配形态（glob 相对 root 复现第二形态）：
     // entry 已存在的权威对齐——canonicalize 后再剥前缀
-    if let Ok(abs) = entry.canonicalize() {
-        if let Ok(rel) = abs.strip_prefix(cr) {
-            return Some(rel.to_path_buf());
-        }
+    if let Ok(abs) = entry.canonicalize()
+        && let Ok(rel) = abs.strip_prefix(cr)
+    {
+        return Some(rel.to_path_buf());
     }
     entry.strip_prefix(cr).ok().map(Path::to_path_buf)
 }
