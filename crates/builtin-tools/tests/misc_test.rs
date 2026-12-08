@@ -161,6 +161,28 @@ async fn shell_passes_cwd_and_timeout_to_executor() {
 }
 
 #[tokio::test]
+async fn shell_rejects_empty_command_with_invalid_arguments() {
+    // 空命令=输入缺失非服务不可用：错误码对齐 err.rs 口径 tool.invalid_arguments
+    // （原直达执行层报 tool.shell.failed + Unavailable 语义失真——登记项收口）
+    let tool = shell_tool(
+        Arc::new(FakeShell),
+        Arc::new(OutputGovernor::new(64, Redactor::new())),
+    );
+    let ctx: Arc<dyn ToolContext> = Arc::new(CaptureCtx::new());
+    for args in [
+        serde_json::json!({}),                 // 模型空调用（真机 meta args={} 形态）
+        serde_json::json!({"command": ""}),    // 空串
+        serde_json::json!({"command": "   "}), // 纯空白
+    ] {
+        let err = match tool.execute(ctx.clone(), args).await {
+            Err(e) => e,
+            Ok(v) => panic!("空命令必须被拒绝，实际成功：{v}"),
+        };
+        assert_eq!(err.code, "tool.invalid_arguments", "拒绝码：{}", err.code);
+    }
+}
+
+#[tokio::test]
 async fn ask_user_sets_tool_confirmation_action() {
     // None = 审批域缺席的降级形态：仍挂 tool_confirmation（框架挂起流照走），
     // 无等待表登记（审批域装配侧覆盖完整闭环，run_flow_test C2 端到端）

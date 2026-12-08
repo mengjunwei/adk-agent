@@ -59,6 +59,13 @@ pub fn shell_tool(
                         .get("command")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
+                    // 空命令输入缺失提前拦（登记项：原直达执行层报 tool.shell.failed
+                    // + Unavailable——"服务不可用"语义失真）。对齐 err.rs 口径：
+                    // tool.invalid_arguments + InvalidInput，模型可自纠重发；
+                    // executor 侧同款守卫保留（防御纵深，非本错误码唯一承载点）
+                    if command.trim().is_empty() {
+                        return Err(crate::err::input_err("shell 命令为空（模型侧参数缺失）"));
+                    }
                     let cwd = args
                         .get("cwd")
                         .and_then(|v| v.as_str())
