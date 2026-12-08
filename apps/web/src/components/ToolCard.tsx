@@ -331,6 +331,19 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
           <img src={shotUrl} alt="截图" className="shot-img" />
         </div>
       ) : null}
+      {/* shell 运行中提示行（审计 P2：参照 tool-running 横条形态——琥珀淡底 +
+          spinner +「正在沙箱中执行…」）：默认收起裁定下运行反馈原只剩标题渐变
+          动词，展开体近似空壳；提示行卡底常显补强运行中感知。仅 shell 特化
+          （标题渐变动词已承载其余工具的运行反馈） */}
+      {item.status === 'running' && kind === 'shell' ? (
+        <div
+          className="mx-3.5 mb-2 flex items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--doing-dim)] bg-[var(--doing-dim)] px-2.5 py-1.5 text-xs font-semibold text-[var(--doing)]"
+          data-testid="tool-card-running"
+        >
+          <span className="spinner small shrink-0 border-[var(--doing-dim)] border-t-[var(--doing)]" aria-hidden="true" />
+          正在沙箱中执行…
+        </div>
+      ) : null}
       {/* 失败红块：收起态高调错误摘要（展开态隐藏——输出块已同文呈现，防两显）+
           hover 复制入口（收起态输出可达性——错误详情常需复制检索）。
           pr-16 给右上 hover 复制钮留常驻位——文本不再钻到钮下叠字（预览行同款） */}

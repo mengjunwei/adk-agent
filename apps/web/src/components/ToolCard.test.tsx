@@ -98,6 +98,29 @@ describe('ToolCard 语义化', () => {
   });
 });
 
+describe('ToolCard 运行中提示行与已中止终态（审计 P2 #5/#6）', () => {
+  it('shell running 卡渲染琥珀执行提示行（参照 tool-running 横条形态）', () => {
+    render(<ToolCard item={item({ status: 'running' })} />);
+    expect(screen.getByTestId('tool-card-running')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-card-running')).toHaveTextContent('正在沙箱中执行');
+    // 渐变执行动词标题仍在（双通道：标题动词 + 卡底提示行）
+    expect(screen.getByText('正在执行命令')).toBeInTheDocument();
+  });
+
+  it('非 shell running 卡不渲染沙箱提示行（渐变动词标题已承载运行反馈）', () => {
+    render(<ToolCard item={item({ status: 'running', tool: 'read_file' })} />);
+    expect(screen.queryByTestId('tool-card-running')).not.toBeInTheDocument();
+    expect(screen.getByText('正在读取文件')).toBeInTheDocument();
+  });
+
+  it('终态卡不渲染执行提示行', () => {
+    const { rerender } = render(<ToolCard item={item({ status: 'ok' })} />);
+    expect(screen.queryByTestId('tool-card-running')).not.toBeInTheDocument();
+    rerender(<ToolCard item={item({ status: 'failed', summary: 'boom' })} />);
+    expect(screen.queryByTestId('tool-card-running')).not.toBeInTheDocument();
+  });
+});
+
 describe('ToolCard 可展开卡体', () => {
   it('shell ok 卡：主行点击展开命令块（$ 提示符 + 命令文本 + 复制）与输出块（summary）', async () => {
     const user = userEvent.setup();
