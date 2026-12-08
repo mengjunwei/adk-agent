@@ -4,6 +4,7 @@
 // 组件零内部状态（折叠态除外），快照驱动纯展示。树形聚合最小形态 = 卡片挂父会话
 // 消息流 map 渲染，不建独立树视图页（计划裁定）。
 import { useState } from 'react';
+import { Link } from 'react-router';
 import type { SubagentSnapshot } from '@/api/types';
 
 /** 七态徽标元数据（框架 SubagentStatus::as_str() camelCase 串 → 中文文案 + 色彩
@@ -67,6 +68,17 @@ export function SubagentCard(props: SubagentCardProps) {
         <span className="font-mono text-xs tabular-nums text-[var(--muted)]" title={`子会话 ${subagent.sessionId}`}>
           #{subagent.id} · {subagent.runs} 轮
         </span>
+        {/* 子会话工具流入口（审计 P2）：subagent-{id} 隔离会话的消息流承载子代理
+         * 的完整工具调用流（工具卡/diff 视图同款渲染）——参照 ChildAgentCard 展开体
+         * 工具流的现成通道（子代理工具事件不落快照，内嵌展开体需后端联动另行排期） */}
+        <Link
+          to={`/sessions/${subagent.sessionId}`}
+          className="ml-auto shrink-0 rounded-[var(--radius-sm)] border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          data-testid="subagent-session-link"
+          title={`打开子会话 ${subagent.sessionId} 查看工具调用流`}
+        >
+          工具流
+        </Link>
       </div>
       {/* 任务摘要（首轮 task 文本，单行截断——全文走子会话消息流） */}
       <p className="mt-1 truncate text-xs text-[var(--muted-light)]" title={subagent.task}>
