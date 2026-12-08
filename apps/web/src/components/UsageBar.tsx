@@ -6,6 +6,9 @@
  * breakdown 是请求前本地测量的字符占比（后端 context_breakdown 模块）。breakdown
  * 缺席（空数组/undefined——旧会话回放、测量缺席）时只显总量条（降级不空转）。
  */
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+
 export interface UsageBreakdownItem {
   /** 后端稳定桶 key（wire ContextBreakdownItem.source 同源） */
   source: string;
@@ -125,11 +128,31 @@ function UsagePanelBody(props: {
 }
 
 /** composer 圆环指示器（参照实现 Zed 式形态）：16px SVG 弧长≈已用量比例，
- * 接近阈值（>90%）转警示色；悬停弹出「上下文容量」面板（总量 + 分解进度条 +
- * 来源明细）。挂 composer 工具行左侧（与参照实现同位置）。 */
+ * 接近阈值（>90%）转警示色；悬停弹出「上下文容量」面板。挂 composer 工具行
+ * 左侧（与参照实现同位置）。
+ * 面板定位：参照实现用 tooltip popper（挂 body 层由定位引擎计算）——CSS
+ * absolute 在 composer 嵌套容器里基准失控（面板飞出界面外，真机乱飘实证），
+ * 等价方案 = createPortal 到 body + fixed 按圆环 rect 实测定位（面板右缘贴
+ * 圆环右缘、底缘贴圆环顶缘上方 8px），hover 受控显隐（150ms 延迟关防间隙
+ * 闪烁，面板内悬停保持）。 */
 export function UsageIndicator(props: {
   usage: { used: number; window: number; breakdown?: UsageBreakdownItem[] } | null;
 }) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+  const closeTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+  const show = () => {
+    window.clearTimeout(closeTimer.current);
+    const rect = anchorRef.current?.getBoundingClientRect();
+    if (rect) setPos({ left: Math.max(8, rect.right - 256), top: rect.top - 8 });
+    setOpen(true);
+  };
+  const hideDelayed = () => {
+    window.clearTimeout(closeTimer.current);
+    closeTimer.current = window.setTimeout(() => setOpen(false), 150);
+  };
   if (!props.usage) return null;
   const { used, window: win } = props.usage;
   const percent = win > 0 ? Math.min(100, (used / win) * 100) : 0;
@@ -137,12 +160,21 @@ export function UsageIndicator(props: {
   const circumference = 2 * Math.PI * 15;
   const dash = (percent / 100) * circumference;
   return (
-    <div className="group/usage relative flex items-center" data-testid="usage-indicator">
+    <>
       <span
-        className={near ? 'text-[var(--doing)]' : 'text-[var(--accent)]'}
-        title="上下文容量"
+        ref={anchorRef}
+        data-testid="usage-indicator"
+        className="flex cursor-default items-center"
+        onMouseEnter={show}
+        onMouseLeave={hideDelayed}
       >
-        <svg width="16" height="16" viewBox="0 0 36 36" aria-hidden="true">
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 36 36"
+          aria-hidden="true"
+          className={near ? 'text-[var(--doing)]' : 'text-[var(--accent)]'}
+        >
           <circle cx="18" cy="18" r="15" fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="5" />
           <circle
             cx="18"
@@ -157,10 +189,20 @@ export function UsageIndicator(props: {
           />
         </svg>
       </span>
-      {/* 悬停面板：composer 内向上弹（bottom-full）、右对齐贴工具行；hidden→group-hover 显示 */}
-      <div className="pointer-events-none absolute bottom-full right-0 z-30 mb-2 hidden group-hover/usage:block">
-        <UsagePanelBody usage={props.usage} inline={false} />
-      </div>
-    </div>
+      {open && pos
+        ? createPortal(
+            <div
+              data-testid="usage-panel"
+              className="fixed z-50"
+              style={{ left: pos.left, top: pos.top, transform: 'translateY(-100%)' }}
+              onMouseEnter={() => window.clearTimeout(closeTimer.current)}
+              onMouseLeave={hideDelayed}
+            >
+              <UsagePanelBody usage={props.usage} inline={false} />
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
   );
 }
