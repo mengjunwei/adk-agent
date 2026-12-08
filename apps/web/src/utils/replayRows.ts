@@ -182,28 +182,6 @@ export function deriveResultSummary(response: unknown): string {
   return '';
 }
 
-/** ask_user 入参问题文本提取（真机双键形态兼容）：
- * `{"questions": "[{\"question\": ...}]"}`（JSON 串数组——取首项 question）与
- * `{"question": ""}`（直挂字符串，可能空串）。无有效问题文本返回空串。 */
-export function extractAskQuestion(args: Record<string, unknown> | null): string {
-  if (!args) return '';
-  const direct = args['question'];
-  if (typeof direct === 'string' && direct.trim()) return direct.trim();
-  const raw = args['questions'];
-  if (typeof raw !== 'string' || !raw.trim()) return '';
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      const first = asObject(parsed[0]);
-      const q = first ? first['question'] : null;
-      if (typeof q === 'string' && q.trim()) return q.trim();
-    }
-  } catch {
-    /* 非法 JSON 串——回落空串 */
-  }
-  return '';
-}
-
 /** 历史占位句判定（后端抑制只管新增，回放兼容存量行）：审批占位正文开头标记。 */
 export function isPlaceholderConfirmation(text: string | null): boolean {
   return (text ?? '').startsWith('Tool confirmation required');

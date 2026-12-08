@@ -7,7 +7,6 @@ import {
   codecThinkingOf,
   deriveResultSummary,
   deriveToolLabel,
-  extractAskQuestion,
   isCodecRowMeta,
   isErrorResponse,
   isPlaceholderConfirmation,
@@ -131,26 +130,8 @@ describe('deriveResultSummary / isErrorResponse', () => {
   });
 });
 
-describe('extractAskQuestion ask 入参双键提取', () => {
-  it('questions JSON 串数组取首项 question（真机行 13 形态）', () => {
-    const args = {
-      questions:
-        '[{"question": "这次调研的重点方向是什么?", "header": "调研方向", "options": []}]',
-    };
-    expect(extractAskQuestion(args)).toBe('这次调研的重点方向是什么?');
-  });
-  it('question 直挂字符串（真机行 19 形态）；空串/缺失回落空', () => {
-    expect(extractAskQuestion({ question: '直接问题' })).toBe('直接问题');
-    expect(extractAskQuestion({ question: '' })).toBe('');
-    expect(extractAskQuestion({})).toBe('');
-    expect(extractAskQuestion(null)).toBe('');
-  });
-  it('questions 非法 JSON/空数组回落空串', () => {
-    expect(extractAskQuestion({ questions: 'not-json' })).toBe('');
-    expect(extractAskQuestion({ questions: '[]' })).toBe('');
-    expect(extractAskQuestion({ questions: '[{"header": "无问题键"}]' })).toBe('');
-  });
-});
+// extractAskQuestion 用例随双解析收敛移除（askCard.test.ts parseAskQuestions
+// 全量覆盖同形态——ask 双键解析单点收敛，评审登记项）
 
 describe('isPlaceholderConfirmation 占位句判定', () => {
   it('"Tool confirmation required" 开头命中，业务行不误伤', () => {

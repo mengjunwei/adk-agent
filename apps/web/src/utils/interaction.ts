@@ -11,10 +11,11 @@
 // - settled：终局 result 已落库——decision 承载已回答/已允许/已拒绝；
 // - unknown：仅有审批行证据（tool 行缺失）——灰色"审批已处理"（原灰条语义）。
 import type { UiItem } from '@/state/chat';
-import { ASK_DECLINED_ANSWER } from '@/utils/askCard';
+// ask 双键解析单点在 askCard.parseAskQuestions（评审收敛：与 InteractionCard
+// 结构化渲染共用同一实现——两处独立实现曾存在键优先级漂移风险）
+import { ASK_DECLINED_ANSWER, parseAskQuestions } from '@/utils/askCard';
 import {
   deriveResultSummary,
-  extractAskQuestion,
   isConfirmationPendingResponse,
   isErrorResponse,
 } from '@/utils/replayRows';
@@ -91,7 +92,12 @@ export function extractPrompt(
 ): { question: string; command: string } {
   const type = interactionTypeOf(tool);
   if (type === 'ask') {
-    return { question: extractAskQuestion(parseToolArgs(argsText)), command: '' };
+    // askCard 单点解析取首问（多问队列 questions JSON 串 / 单问直挂——
+    // 语义优先级与 InteractionCard 结构化渲染一致，不再两处各判）
+    return {
+      question: parseAskQuestions(parseToolArgs(argsText))[0]?.question ?? '',
+      command: '',
+    };
   }
   return { question: '', command: shellCommand(argsText) };
 }
