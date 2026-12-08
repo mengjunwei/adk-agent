@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from 'react';
 import type { UploadAck } from '@/api/types';
 import type { MessageAttachment } from '@/state/chat';
 import { formatSize } from '@/utils/attachments';
@@ -65,7 +65,7 @@ export function Composer(props: ComposerProps) {
     });
   };
 
-  const pickFiles = (files: FileList | null) => {
+  const pickFiles = (files: FileList | File[] | null) => {
     if (!files || !props.upload) return;
     for (const file of Array.from(files)) {
       const key = ++draftSeqRef.current;
@@ -81,6 +81,26 @@ export function Composer(props: ComposerProps) {
     }
     // 复位 input 允许重复选择同一文件
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  // 粘贴附件（P1 审计 #2）：剪贴板含文件（截图 Ctrl+V / 复制的图片或文件）时
+  // 拦截为附件上传，复用「+」按钮同链路（预览/上传/chips 同一套）；纯文本粘贴
+  // 不含 file item 放行默认行为。文件内容不走文本粘贴通道（截图 png 会粘出空串
+  // /乱码字符——preventDefault 在确认有文件后才执行）。vision 门控（无 VL 模型
+  // 提示）随能力位基建另行（审计 P3 #24），本链路先通上传
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!props.upload) return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind !== 'file') continue;
+      const f = item.getAsFile();
+      if (f) files.push(f);
+    }
+    if (files.length === 0) return;
+    e.preventDefault();
+    pickFiles(files);
   };
 
   const submit = (mode: 'send' | 'steer') => {
@@ -240,6 +260,7 @@ export function Composer(props: ComposerProps) {
             rows={1}
             value={text}
             onChange={(e) => setText(e.target.value)}
+            onPaste={onPaste}
             onKeyDown={(e) => {
               // Enter 发送、Shift+Enter 换行；IME 组合期 Enter 是候选词确认，不触发
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {

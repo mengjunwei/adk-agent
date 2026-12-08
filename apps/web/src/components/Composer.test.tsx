@@ -228,3 +228,70 @@ describe('Composer steer 可见队列', () => {
     expect(onRemoveSteer).toHaveBeenCalledWith('q-1');
   });
 });
+
+// ---- 粘贴附件上传（P1 审计 #2：截图 Ctrl+V 走「+」同链路） ----
+
+/** 构造带文件项的 paste 事件（jsdom 无剪贴板——clipboardData 手工挂载）。 */
+function pasteFiles(box: HTMLElement, files: File[]) {
+  fireEvent.paste(box, {
+    clipboardData: {
+      items: files.map((f) => ({ kind: 'file', type: f.type, getAsFile: () => f })),
+    },
+  });
+}
+
+describe('Composer 粘贴上传', () => {
+  it('粘贴图片文件触发上传并出现图片 chip（复用「+」同链路），落定后随发送携带', async () => {
+    const { upload, resolveAck } = deferredUpload();
+    const { onSend } = renderWithUpload(upload);
+    const box = screen.getByRole('textbox', { name: '消息输入框' });
+    pasteFiles(box, [new File(['png'], '剪贴板.png', { type: 'image/png' })]);
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(screen.getByAltText('剪贴板.png')).toBeInTheDocument();
+    resolveAck();
+    await waitFor(() => expect(screen.getByTestId('attachment-chips').textContent).toContain('✓'));
+    await userEvent.type(box, '看这张截图{Enter}');
+    expect(onSend).toHaveBeenCalledTimes(1);
+    const atts = onSend.mock.calls[0]?.[1] as MessageAttachment[];
+    expect(atts[0]).toMatchObject({ id: 'u-1', name: '剪贴板.png' });
+  });
+
+  it('粘贴文档文件走文档胶囊 chip 链路（非图片分流）', async () => {
+    const { upload, resolveAck } = deferredUpload();
+    renderWithUpload(upload);
+    const box = screen.getByRole('textbox', { name: '消息输入框' });
+    pasteFiles(box, [new File(['pdf'], '报告.pdf', { type: 'application/pdf' })]);
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    resolveAck();
+    await waitFor(() => expect(screen.getByTestId('attachment-chips').textContent).toContain('✓'));
+    expect(screen.getByTestId('attachment-chips').textContent).toContain('报告.pdf');
+  });
+
+  it('纯文本粘贴不拦截（无 file item——upload 不触发、无 chip）', () => {
+    const { upload } = deferredUpload();
+    renderWithUpload(upload);
+    const box = screen.getByRole('textbox', { name: '消息输入框' });
+    fireEvent.paste(box, { clipboardData: { items: [{ kind: 'string', type: 'text/plain', getAsFile: () => null }] } });
+    expect(upload).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+  });
+
+  it('多文件混合粘贴逐个上传（图片+文档同批分流）', async () => {
+    // 多文件逐个独立回执（deferred 单句柄只落定最后一笔——此处用同步 resolve 通道）
+    const upload = vi.fn((file: File) => Promise.resolve({ ...ACK, id: `u-${file.name}` }));
+    renderWithUpload(upload);
+    const box = screen.getByRole('textbox', { name: '消息输入框' });
+    pasteFiles(box, [
+      new File(['png'], 'a.png', { type: 'image/png' }),
+      new File(['txt'], 'b.txt', { type: 'text/plain' }),
+    ]);
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+    await waitFor(() => {
+      // 图片条容器挂 testid；文档条在图片在途时无 testid（Composer 既有条件
+      // testid 逻辑）——全文档断言 + 逐元素断言双口径
+      expect(screen.getByAltText('a.png')).toBeInTheDocument();
+      expect(screen.getByText(/b\.txt/)).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain('上传中');
+    });
+  });
+});
