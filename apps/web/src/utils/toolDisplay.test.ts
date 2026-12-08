@@ -5,9 +5,11 @@ import {
   allSettled,
   changeGroupFiles,
   classifyTool,
+  diffRowsOf,
   failedCount,
   fileContentOf,
   filePathOf,
+  isErrorResponse,
   isGroupableTool,
   isNoiseTool,
   needsCommandClamp,
@@ -293,5 +295,32 @@ describe('parseUnifiedDiff metaZone 分类', () => {
   });
   it('无 @@ 的退化输入维持全 meta 口径，无增删行返回 null', () => {
     expect(parseUnifiedDiff('--- a/f\n+++ b/f')).toBeNull();
+  });
+});
+
+describe('isErrorResponse 失败形态判定', () => {
+  it('带非 null "error" 键即失败（translate 失败口径同款）；无 error 键非失败', () => {
+    expect(isErrorResponse({ error: 'permission denied' })).toBe(true);
+    expect(isErrorResponse({ error: null })).toBe(false);
+    expect(isErrorResponse({ bytes: 128, diff: '@@ -0,0 +1 @@' })).toBe(false);
+    expect(isErrorResponse(undefined)).toBe(false);
+  });
+});
+
+describe('diffRowsOf args 构造兜底开关', () => {
+  const args = JSON.stringify({ path: 'x.rs', content: 'hello' });
+  it('默认放行兜底（成功态既有行为不变）：write_file content → 全 add', () => {
+    expect(diffRowsOf(undefined, args)?.every((r) => r.type === 'add')).toBe(true);
+  });
+  it('兜底关闭（失败态口径）：无 response.diff 时返回 null；原生 diff 字段路径不受影响', () => {
+    expect(diffRowsOf(undefined, args, false)).toBeNull();
+    const diff = '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b';
+    expect(diffRowsOf({ diff }, args, false)?.map((r) => r.type)).toEqual([
+      'meta',
+      'meta',
+      'hunk',
+      'del',
+      'add',
+    ]);
   });
 });

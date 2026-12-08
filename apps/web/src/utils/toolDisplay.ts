@@ -350,18 +350,39 @@ export function parseUnifiedDiff(text: string): DiffRow[] | null {
 }
 
 /**
+ * 响应是否失败形态（isError 判定——后端 translate 失败口径同款：带非 null
+ * "error" 键即失败；挂起中间态响应（confirmation_pending 同带 error 键）由
+ * status 派生层先分流为 held，不会以 failed/ok 形态进入此判定）。
+ */
+export function isErrorResponse(response?: unknown): boolean {
+  const o = parseToolArgs(response);
+  const e = o?.['error'];
+  return e !== null && e !== undefined;
+}
+
+/**
  * 文件写入类 diff 视图派生：response.diff（unified diff——后端 write_file/
  * edit_file 响应原生字段）优先；无 response（流式期
  * 截断 summary 不可解析）回落 args 构造——edit_file old→del/new→add、
  * write_file content→全 add（新文件无 before 的全量形态）。均无返回 null。
+ *
+ * `allowArgsFallback`（默认 true）：args 构造兜底开关。失败的工具调用 args
+ * 照常含写入字段——兜底会给失败的 write_file/edit_file 渲染红绿"伪成功 diff"
+ * 并把错误详情输出块挤出展开体，故调用方须只在成功态放行（ToolCard：status
+ * ok/unknown 且响应非 error）。
  */
-export function diffRowsOf(response: unknown, args?: string | null): DiffRow[] | null {
+export function diffRowsOf(
+  response: unknown,
+  args?: string | null,
+  allowArgsFallback = true,
+): DiffRow[] | null {
   const o = parseToolArgs(response);
   const diffText = o?.['diff'];
   if (typeof diffText === 'string' && diffText.trim()) {
     const rows = parseUnifiedDiff(diffText);
     if (rows) return rows;
   }
+  if (!allowArgsFallback) return null;
   const a = parseToolArgs(args);
   if (!a) return null;
   const old = a['old'];

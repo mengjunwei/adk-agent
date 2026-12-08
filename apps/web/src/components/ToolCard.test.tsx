@@ -394,6 +394,45 @@ describe('ToolCard 响应结构化能力（shell exit 码 / diff 视图 / 截图
     expect(screen.queryByTestId('tool-card-diff')).not.toBeInTheDocument();
   });
 
+  it('失败写入卡：不渲染 args 兜底伪成功 diff，错误详情输出块展开可见', async () => {
+    // 失败的 write_file args 照常含写入字段——兜底曾渲染红绿 diff（成功暗示）
+    // 并把错误详情挤出展开体（评审 CP-I2：错误详情展开态不可达）
+    const user = userEvent.setup();
+    render(
+      <ToolCard
+        item={{
+          ...item({
+            tool: 'write_file',
+            status: 'failed',
+            args: JSON.stringify({ path: 'x.rs', content: 'hello\nworld' }),
+            summary: '{"error":"permission denied"}',
+          }),
+          response: { error: 'permission denied' },
+        }}
+      />,
+    );
+    await user.click(screen.getByTestId('tool-card-head'));
+    // 断言一：失败态不渲染 diff（红绿=成功暗示）
+    expect(screen.queryByTestId('tool-card-diff')).not.toBeInTheDocument();
+    // 断言二：错误详情输出块恢复可达（此前被 diff 命中跳过条件挤出）
+    expect(screen.getByTestId('tool-card-output')).toHaveTextContent('permission denied');
+    // 成功态对照：同 args 走兜底渲染 diff（行为未回退；独立 id 隔离——
+    // 同 id 会命中模块级展开态记忆，挂载即展开再点击反而收起）
+    cleanup();
+    render(
+      <ToolCard
+        item={item({
+          id: 't2-ok',
+          tool: 'write_file',
+          status: 'ok',
+          args: JSON.stringify({ path: 'x.rs', content: 'hello\nworld' }),
+        })}
+      />,
+    );
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.getByTestId('tool-card-diff')).toBeInTheDocument();
+  });
+
   it('screenshot response {mimeType, base64}：图片常显（不进展开体）', () => {
     render(
       <ToolCard

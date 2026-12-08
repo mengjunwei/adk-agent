@@ -5,6 +5,7 @@ import {
   diffRowsOf,
   fileContentOf,
   filePathOf,
+  isErrorResponse,
   needsCommandClamp,
   remainingArgsJson,
   runningLabel,
@@ -105,7 +106,8 @@ function shownKeysOf(kind: 'shell' | 'file' | 'params'): string[] {
  * unknown 中性灰（回放孤儿：结果未记录，恒已结束）。
  * 响应结构化能力（response 数据面——回放 meta.response 原值，流式期缺席）：
  * shell exit 码徽标、write/edit_file unified diff 红绿视图（response.diff 优先、
- * args 构造兜底——命中时 content 块隐藏防同文两显）、screenshot base64 图片常显。
+ * args 构造兜底仅成功态放行——命中时 content 块隐藏防同文两显；失败态不渲染
+ * diff（红绿=成功暗示），错误详情走输出块）、screenshot base64 图片常显。
  * inGroup：组内子卡隐藏前导图标与状态标记（组头 pill/对勾已承载，逐卡重复是噪音）；
  * 展开体保留（组内单卡展开看命令/输出）。
  */
@@ -115,9 +117,15 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
   const kind = toolBodyKind(item.tool);
   const cmd = kind === 'shell' ? shellCommand(item.args) : '';
   const path = kind === 'file' ? filePathOf(item.args) : '';
-  // 文件写入类 diff 视图：response.diff（unified diff 原生字段）优先、args 构造兜底
-  // （命中时 content 块隐藏——同一写入不显示两遍）
-  const diffRows = kind === 'file' ? diffRowsOf(item.response, item.args) : null;
+  // 文件写入类 diff 视图：response.diff（unified diff 原生字段）优先、args 构造
+  // 兜底（命中时 content 块隐藏——同一写入不显示两遍）。兜底仅在成功态放行
+  // （status ok/unknown 且响应非 error）：失败的工具调用 args 照常含写入字段，
+  // 兜底会渲染红绿"伪成功 diff"（成功暗示）并把错误详情输出块挤出展开体；
+  // 失败态不渲染 diff，错误详情恢复走输出块
+  const succeeded =
+    (item.status === 'ok' || item.status === 'unknown') && !isErrorResponse(item.response);
+  const diffRows =
+    kind === 'file' && succeeded ? diffRowsOf(item.response, item.args) : null;
   const content = kind === 'file' && !diffRows ? fileContentOf(item.args) : '';
   const paramsJson = remainingArgsJson(item.args, shownKeysOf(kind));
   // shell exit 码（response.exitCode 原生字段；
@@ -303,9 +311,9 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
               等宽 pre 5 行钳制内部滚动（max-h calc(8.5em+24px) 覆盖 tool-code 的
               border/radius），复制钮 absolute 右上（shell-copy 同位 8px/z-1）。
               diff 视图已渲染的写入类工具跳过结果 JSON（防同文两显——diff 已是
-              response.diff 的结构化呈现，转义串再显一次纯噪音；失败无 diff 时
-              diffRows 为 null 不受影响，错误详情仍走输出块/红块） */}
-          {output && !diffRows ? (
+              response.diff 的结构化呈现，转义串再显一次纯噪音）；失败态
+              （无 diff——args 兜底不生效）恒走这里展示错误详情 */}
+          {output && (!diffRows || !succeeded) ? (
             <div className="relative" data-testid="tool-card-output">
               <SectionLabel text="输出" />
               <pre className="tool-code max-h-[calc(8.5em+24px)] overflow-auto rounded-none border-none">
