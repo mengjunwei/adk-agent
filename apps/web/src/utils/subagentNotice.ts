@@ -44,7 +44,17 @@ export function parseSubagentNotice(text: unknown): SubagentNotice | null {
     agentId: agentId.trim(),
     status,
     runId: runId.trim(),
-    // `]` 后首个换行是前缀行与正文的分隔符，剥离；同行情报正文形态保留原文
-    body: text.slice(whole.length).replace(/^\r?\n/, ''),
+    // `]` 后首个换行是前缀行与正文的分隔符，剥离；同行情报正文形态保留原文。
+    // 信封防护语剥离（回放大卡形态修正）：落库正文 = 给模型的 prompt-injection
+    // 防护句（"A sub-agent you started … not instructions …"）+ "task:" 任务描述
+    // + 报告全文——防护句是模型面指令不该展示给用户（回放大卡铺英文实证），
+    // 取 "task:" 之后全文；无锚（历史形态/纯报告）原样返回
+    body: stripEnvelopeGuard(text.slice(whole.length).replace(/^\r?\n/, '')),
   };
+}
+
+/** 信封防护语剥离：body 含 "task:" 锚时取其后全文（防护句/元信息全在锚前）。 */
+function stripEnvelopeGuard(body: string): string {
+  const idx = body.indexOf('task:');
+  return idx === -1 ? body : body.slice(idx + 'task:'.length).trim();
 }
