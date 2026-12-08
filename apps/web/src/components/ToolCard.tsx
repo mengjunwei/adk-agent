@@ -78,11 +78,11 @@ function shownKeysOf(kind: 'shell' | 'file' | 'params'): string[] {
  * 路径，700 字重截断、title 悬浮看全文）+ 右侧状态标记 + chevron；点击主行展开
  * 卡体——shell 命令块（$ 前缀 + 钳制 + 展开全部）、文件路径/内容块、其余工具
  * 参数段、输出块与复制按钮（tool-code 等宽块）。
- * 输出默认收起（需求变更——用户点击卡头才展开查看全文）：收起态由 summary 预览行（3 行钳制 inset 块 + hover 复制
- * 入口）承载输出可达性；展开态输出块 = 等宽 pre 5 行钳制内部滚动（max-height
- * calc(8.5em + 24px)——8.5em=5 行×1.7 行高，+24px 补 tool-code 垂直 padding，
- * border-box 下 max-height 含 padding）+ 右上角复制钮（同位：
- * absolute right/top 8px、hover 显现）。
+ * 输出默认收起（用户裁定"默认都关闭"——收起态=纯标题行，对齐参照实现收起形态；
+ * 失败红块例外：错误摘要收起态保留独立可达性）。展开态输出块 = 等宽 pre 5 行钳制
+ * 内部滚动（max-height calc(8.5em + 24px)——8.5em=5 行×1.7 行高，+24px 补
+ * tool-code 垂直 padding，border-box 下 max-height 含 padding）+ 右上角复制钮
+ * （同位：absolute right/top 8px、hover 显现）。
  * 卡面形态：令牌底色 + 发丝边 + radius 圆角 + 阴影/车削高光；失败/运行中给
  * 3px 状态色左边框（成功不上色——成功静默）。
  * 状态承载：running 渐变动词（无 spinner pill）/ ok 静默 ✓（shell 带 exit 码时
@@ -117,8 +117,8 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
   const output = item.status === 'held' ? '' : item.summary;
   const clampCmd = needsCommandClamp(cmd);
   const canExpand = Boolean(cmd || path || content || paramsJson || output);
-  // 输出默认收起（需求变更）：点击卡头展开查看全文；收起态由 summary 预览行
-  // 承载摘要与复制入口
+  // 输出默认收起（用户裁定"默认都关闭"对齐参照实现收起形态）：收起态=纯标题行
+  //（失败红块除外——错误摘要独立可达性）；点开卡头才见输出/参数全文
   const [open, setOpen] = useState(false);
   const [cmdFull, setCmdFull] = useState(false);
 
@@ -311,15 +311,6 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
           展开态隐藏防与卡体「输出」段同文两显；failed 走上方红块）+ hover 复制入口
           （收起态输出可达性——结果区 label 行同位复制钮）；unknown 且无输出
           才「未记录」 */}
-      {!open && item.status !== 'failed' && item.summary ? (
-        <div
-          className="relative mx-3.5 mb-2 line-clamp-3 whitespace-pre-wrap break-words rounded bg-[var(--tool-inset-bg)] py-1 pl-2 pr-16 font-mono text-[11px] leading-relaxed text-[var(--muted)]"
-          title={item.summary}
-        >
-          {item.summary}
-          <OutputCopySlot text={item.summary} />
-        </div>
-      ) : null}
       {!open && item.status === 'unknown' && !item.summary ? (
         // --muted-light：回放孤儿提示是弱文字里需可读的一档（对齐 SubagentCard 等同类用法）
         <div className="mx-3.5 mb-2 text-[11px] text-[var(--muted-light)]">结果未记录</div>

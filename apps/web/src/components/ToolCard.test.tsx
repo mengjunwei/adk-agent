@@ -76,8 +76,8 @@ describe('ToolCard 语义化', () => {
     );
     expect(screen.getByText('等待用户回答')).toBeInTheDocument();
     expect(screen.queryByText('失败')).not.toBeInTheDocument();
-    // 等待原因以中性 summary 预览可见（非红块）
-    expect(screen.getByText(/waiting for the user's reply/)).toBeInTheDocument();
+    // 收起态纯标题行（用户裁定"默认都关闭"——等待态摘要不外显，非红块）
+    expect(screen.queryByText(/waiting for the user's reply/)).not.toBeInTheDocument();
     // 卸载 ask 卡后再验 shell 分流文案（同屏双卡会互相命中对方药丸文本）
     cleanup();
     render(<ToolCard item={item({ status: 'held', summary: 'Command requires approval: rm -rf /tmp' })} />);
@@ -215,39 +215,39 @@ describe('ToolCard 可展开卡体', () => {
     );
     expect(screen.queryByText('✓')).not.toBeInTheDocument();
     expect(screen.queryByTestId('tool-icon')).not.toBeInTheDocument();
-    // 输出默认收起（需求变更）：收起态 summary 预览行可达
-    expect(screen.getByText('ok-out')).toBeInTheDocument();
+    // 收起态纯标题行（默认关闭——无预览行）
+    expect(screen.queryByText('ok-out')).not.toBeInTheDocument();
     await user.click(screen.getByTestId('tool-card-head'));
     expect(screen.getByTestId('tool-card-cmd')).toBeInTheDocument();
     expect(screen.getByTestId('tool-card-output')).toHaveTextContent('ok-out');
   });
 });
 
-describe('ToolCard 输出区（默认收起，点击展开——需求变更）', () => {
-  it('finished 卡挂载即带 summary：默认收起（卡头点击展开输出块）', async () => {
+describe('ToolCard 输出区（默认收起纯标题行——用户裁定"默认都关闭"）', () => {
+  it('finished 卡挂载即带 summary：默认收起纯标题行（卡头点击展开输出块）', async () => {
     const user = userEvent.setup();
     render(<ToolCard item={item({ args: '{"command":"ls -la"}', summary: 'total 0' })} />);
-    // 默认收起：无卡体；收起态由 summary 预览行承载摘要
+    // 默认收起：无卡体、无预览行（收起态=纯标题行）
     expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
-    expect(screen.getByText('total 0')).toBeInTheDocument();
-    // 点击卡头展开：输出块全文可见（预览行隐藏——防同文两显）
+    expect(screen.queryByText('total 0')).not.toBeInTheDocument();
+    // 点击卡头展开：输出块全文可见
     await user.click(screen.getByTestId('tool-card-head'));
     expect(screen.getByTestId('tool-card-output')).toHaveTextContent('total 0');
     expect(screen.getAllByText('total 0').length).toBe(1);
   });
 
-  it('流式 running→finished：summary 到达保持收起（预览行承接），点击才展开全文', async () => {
+  it('流式 running→finished：summary 到达保持收起（纯标题行），点击才展开全文', async () => {
     const user = userEvent.setup();
     const { rerender } = render(
       <ToolCard item={item({ args: '{"command":"cargo build"}', status: 'running', summary: '' })} />,
     );
     expect(screen.queryByTestId('tool-card-output')).not.toBeInTheDocument();
-    // finished：summary 到达仍收起（需求变更——不自动展开），预览行承接摘要
+    // finished：summary 到达仍收起（默认关闭——不自动展开、无预览行）
     rerender(
       <ToolCard item={item({ args: '{"command":"cargo build"}', summary: '编译完成' })} />,
     );
     expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
-    expect(screen.getByText('编译完成')).toBeInTheDocument();
+    expect(screen.queryByText('编译完成')).not.toBeInTheDocument();
     // 点击展开看全文
     await user.click(screen.getByTestId('tool-card-head'));
     expect(screen.getByTestId('tool-card-output')).toHaveTextContent('编译完成');
@@ -273,12 +273,12 @@ describe('ToolCard 输出区（默认收起，点击展开——需求变更）'
     expect(screen.getAllByText('命令返回非零').length).toBe(1);
   });
 
-  it('收起态预览行复制入口：点击写入剪贴板并反馈「已复制」', async () => {
-    const user = userEvent.setup({ writeToClipboard: true });
+  it('收起态纯标题行：无预览无复制入口（展开态输出块才有复制）', () => {
     render(<ToolCard item={item({ summary: 'shell 输出文本' })} />);
     expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
-    await user.click(screen.getAllByTestId('copy-btn')[0] as Element);
-    await waitFor(() => expect(screen.getByText('已复制')).toBeInTheDocument());
+    // 收起态无摘要文本、无复制钮（复制入口随预览行一并撤除——对齐参照实现收起形态）
+    expect(screen.queryByText('shell 输出文本')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('copy-btn')).not.toBeInTheDocument();
   });
 
   it('输出块形态（展开后）：5 行钳制内部滚动（shell-output 数值），复制钮右上角', async () => {
