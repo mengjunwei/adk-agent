@@ -80,3 +80,50 @@ describe('GoalCard', () => {
     expect(s.items.length).toBe(0);
   });
 });
+
+describe('GoalCard 目标文本/时长/操作钮（审计 P2）', () => {
+  it('objective 目标文本渲染（title 悬浮全文）', () => {
+    render(
+      <GoalCard goal={snap({ objective: '整理仓库依赖并升级补丁版本' })} busy={false} />,
+    );
+    const obj = screen.getByTestId('goal-objective');
+    expect(obj).toHaveTextContent('整理仓库依赖并升级补丁版本');
+    expect(obj).toHaveAttribute('title', '整理仓库依赖并升级补丁版本');
+  });
+
+  it('已用时长显示（createdAt 起算——2h 前创建显示 2h 0m）', () => {
+    const createdAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    render(<GoalCard goal={snap({ createdAt })} busy={false} />);
+    expect(screen.getByTestId('goal-elapsed')).toHaveTextContent(/2h 0m/);
+  });
+
+  it('active 态操作钮组：暂停钮点击回调 onPatch("paused")', async () => {
+    const onPatch = vi.fn();
+    render(<GoalCard goal={snap({ status: 'active' })} busy={false} onPatch={onPatch} />);
+    await userEvent.click(screen.getByRole('button', { name: '暂停' }));
+    expect(onPatch).toHaveBeenCalledWith('paused');
+  });
+
+  it('标记完成行内二次确认：首点进确认态，再点回调 onPatch("complete")', async () => {
+    const onPatch = vi.fn();
+    render(<GoalCard goal={snap({ status: 'active' })} busy={false} onPatch={onPatch} />);
+    await userEvent.click(screen.getByRole('button', { name: '标记完成' }));
+    // 确认态（complete 冻结不可逆——二次确认防误触），未回调
+    expect(onPatch).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: '确认完成' }));
+    expect(onPatch).toHaveBeenCalledWith('complete');
+  });
+
+  it('complete 终态：暂停/标记完成钮均不渲染（CASE ① 冻结语义）', () => {
+    render(<GoalCard goal={snap({ status: 'complete' })} busy={false} onPatch={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: '暂停' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '标记完成' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '确认完成' })).toBeNull();
+  });
+
+  it('paused 态：标记完成仍可达（终态化出口），恢复钮并存', () => {
+    render(<GoalCard goal={snap({ status: 'paused' })} busy={false} onPatch={vi.fn()} onResume={vi.fn()} />);
+    expect(screen.getByRole('button', { name: '标记完成' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '恢复执行' })).toBeInTheDocument();
+  });
+});

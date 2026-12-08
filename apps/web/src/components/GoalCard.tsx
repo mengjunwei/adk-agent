@@ -1,6 +1,9 @@
-// goal 状态卡最小 UI（Task 10）：goals 表唯一事实源的只读投影渲染。
+// goal 状态卡（Task 10 最小 UI + 审计 P2 补全）：goals 表唯一事实源的投影渲染。
 // 数据流：GET 回读装载（useGoalSnapshot）+ SSE GoalUpdated 实时刷新（reducer
-// goal_updated 分支整体替换快照）——组件零内部状态，快照驱动纯展示。
+// goal_updated 分支整体替换快照）。审计 P2 对齐参照 GoalBar：objective 全文行
+// （截断 + title 悬浮）、已用时长（createdAt 起算）、操作钮组（暂停/标记完成，
+// 恢复钮既有；清除需后端 DELETE 端点——登记另行排期）。
+import { useEffect, useState } from 'react';
 import type { GoalSnapshot } from '@/api/types';
 
 /** 五态徽标元数据（中文文案 + 色彩区分；ts-rs status 为 string——未知值兜灰）。 */
@@ -12,16 +15,29 @@ const STATUS_META: Record<string, { label: string; badge: string }> = {
   complete: { label: '已完成', badge: 'bg-[var(--done)]' },
 };
 
+/** 秒 → 紧凑时长（s<60 → "Xs"；<60m → "Xm Ys"；否则 "Xh Ym"——参照 GoalBar 同款）。 */
+function formatDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
 export interface GoalCardProps {
   goal: GoalSnapshot;
   /** 恢复请求在途（PATCH 未返回期间按钮禁用防重复点击）。 */
   busy: boolean;
   /** 恢复回调（PATCH status=active——服务端 resume_goal 续跑；快照刷新走 SSE 推送）。 */
   onResume?(): void;
+  /** 状态变更回调（暂停/标记完成共用 PATCH 通道；ChatPage 装配，快照刷新
+   * 同样走 SSE 推送不本地回写——onResume 防双写原则同源）。 */
+  onPatch?(status: string): void;
 }
 
-/** goal 状态卡：五态徽标 + 预算进度（无预算隐藏）+ pause_reason 提示条 +
- * 恢复按钮（仅 paused/budget_limited 可见）。 */
+/** goal 状态卡：五态徽标 + 目标全文 + 已用时长 + 预算进度（无预算隐藏）+
+ * pause_reason 提示条 + 操作钮组（暂停/标记完成/恢复——恢复仅 paused/budget_limited
+ * 可见；标记完成行内二次确认，complete 冻结不可逆）。 */
 export function GoalCard(props: GoalCardProps) {
   const { goal } = props;
   const meta = STATUS_META[goal.status] ?? { label: goal.status, badge: 'bg-[var(--muted)]' };
@@ -33,6 +49,25 @@ export function GoalCard(props: GoalCardProps) {
     budget !== null && budget > 0 ? Math.min(100, Math.round((used / budget) * 100)) : 0;
   // 恢复入口语义：仅暂停态（审批等人工）与预算触顶态可单步恢复
   const resumable = goal.status === 'paused' || goal.status === 'budget_limited';
+  const terminal = goal.status === 'complete';
+  // 已用时长（createdAt 起算——参照 timeUsedSeconds 语义的前端近似：暂停期
+  // 一并计入，活跃时长精确计量字段登记后端另行排期）；30s tick 刷新显示
+  const [elapsed, setElapsed] = useState(() =>
+    formatDuration((Date.now() - Date.parse(goal.createdAt)) / 1000),
+  );
+  useEffect(() => {
+    const tick = () => setElapsed(formatDuration((Date.now() - Date.parse(goal.createdAt)) / 1000));
+    tick();
+    const timer = setInterval(tick, 30_000);
+    return () => clearInterval(timer);
+  }, [goal.createdAt]);
+  // 标记完成行内确认态（complete 冻结不可逆——二次确认防误触；3s 无操作自动回退）
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    if (!confirming) return;
+    const timer = setTimeout(() => setConfirming(false), 3000);
+    return () => clearTimeout(timer);
+  }, [confirming]);
   return (
     <div className="border-b border-[var(--border)] bg-[var(--card)] px-4 py-2" data-testid="goal-card">
       <div className="flex items-center gap-2">
@@ -41,11 +76,26 @@ export function GoalCard(props: GoalCardProps) {
           className={`inline-block h-2 w-2 shrink-0 rounded-full ${meta.badge}`}
           aria-hidden="true"
         />
-        <span data-testid="goal-status-label" className="text-sm font-medium">
+        <span data-testid="goal-status-label" className="shrink-0 text-sm font-medium">
           {meta.label}
         </span>
+        {/* 目标全文（flex-1 弹性截断 + title 悬浮——参照 goal-objective 同形态） */}
+        <span
+          data-testid="goal-objective"
+          className="min-w-0 flex-1 truncate text-sm text-[var(--text-h)]"
+          title={goal.objective}
+        >
+          {goal.objective}
+        </span>
+        <span
+          data-testid="goal-elapsed"
+          className="shrink-0 font-mono text-xs tabular-nums text-[var(--muted)]"
+          title="目标已用时长（自创建起算）"
+        >
+          {elapsed}
+        </span>
         {budget !== null ? (
-          <div className="flex flex-1 items-center gap-2" title="目标 token 预算用量">
+          <div className="flex w-40 shrink-0 items-center gap-2" title="目标 token 预算用量">
             <div
               role="progressbar"
               aria-valuenow={percent}
@@ -63,11 +113,62 @@ export function GoalCard(props: GoalCardProps) {
             </span>
           </div>
         ) : null}
+        {/* 操作钮组（参照 goal-actions）：非终态可用——暂停（active）/标记完成
+            （行内确认）；恢复（resumable 态）沿既有主钮；清除需后端 DELETE 端点，
+            登记另行排期 */}
+        {!terminal ? (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {confirming ? (
+              <>
+                <button
+                  type="button"
+                  disabled={props.busy}
+                  data-testid="goal-confirm-complete"
+                  className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--done)] px-2.5 py-1 text-xs font-medium text-[var(--done)] disabled:opacity-50"
+                  onClick={() => {
+                    setConfirming(false);
+                    props.onPatch?.('complete');
+                  }}
+                >
+                  确认完成
+                </button>
+                <button
+                  type="button"
+                  className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--muted)]"
+                  onClick={() => setConfirming(false)}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <>
+                {goal.status === 'active' ? (
+                  <button
+                    type="button"
+                    disabled={props.busy}
+                    className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--muted)] transition-colors hover:border-[var(--doing)] hover:text-[var(--doing)] disabled:opacity-50"
+                    onClick={() => props.onPatch?.('paused')}
+                  >
+                    暂停
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={props.busy}
+                  className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--muted)] transition-colors hover:border-[var(--done)] hover:text-[var(--done)] disabled:opacity-50"
+                  onClick={() => setConfirming(true)}
+                >
+                  标记完成
+                </button>
+              </>
+            )}
+          </div>
+        ) : null}
         {resumable ? (
           <button
             type="button"
             disabled={props.busy}
-            className="cursor-pointer rounded-[var(--radius-sm)] border border-[rgba(2,99,159,0.8)] [background-image:linear-gradient(180deg,#0a8fd0_0%,#02639f_100%)] px-3 py-1 text-xs font-medium text-white disabled:opacity-50"
+            className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] border border-[rgba(2,99,159,0.8)] [background-image:linear-gradient(180deg,#0a8fd0_0%,#02639f_100%)] px-3 py-1 text-xs font-medium text-white disabled:opacity-50"
             onClick={() => props.onResume?.()}
           >
             恢复执行

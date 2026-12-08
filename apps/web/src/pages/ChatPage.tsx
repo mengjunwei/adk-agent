@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
+import type { GoalSnapshot } from '@/api/types';
 import {
   useGoalSnapshot,
   usePendingApprovals,
@@ -148,13 +149,15 @@ function ChatInner(props: { sessionId: string }) {
   const onGoalPatch = (status: string) => {
     setResumeBusy(true);
     void client
-      .httpFetch(`/api/sessions/${props.sessionId}/goal`, {
+      .httpFetch<GoalSnapshot>(`/api/sessions/${props.sessionId}/goal`, {
         method: 'PATCH',
         // 状态变更（恢复 active 走服务端 resume_goal 续跑；paused 暂停 / complete
-        // 标记完成——终态冻结不可逆）。快照刷新不本地回写——装配层 BusGoalSink
-        // 的 GoalUpdated 推送为准，防双写
+        // 标记完成——终态冻结不可逆）。回包快照即刷新源：空闲会话页无 SSE 通道
+        //（GoalUpdated 只在 run 期推送），PATCH 回包（服务端事实快照）回写是
+        // 唯一即时刷新路径——run 期与 SSE 推送同值幂等，非本地猜测回写
         json: { status },
       })
+      .then((snap) => dispatch({ type: 'goal_loaded', goal: snap }))
       .catch(() => {
         // 失败静默：busy 复位后按钮恢复可点（服务端状态为准，GET/SSE 兜底）
       })
