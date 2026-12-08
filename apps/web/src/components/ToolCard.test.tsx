@@ -342,6 +342,15 @@ describe('ToolCard 输出区（默认收起纯标题行——用户裁定"默认
     expect(slot!.className).toContain('z-[1]');
   });
 
+  it('输出块字数提示行（审计 P3 #19）：展开后「… 共 N 字」标注可得内容总量', async () => {
+    const user = userEvent.setup();
+    render(<ToolCard item={item({ summary: '编译完成' })} />);
+    // 收起态不渲染提示行
+    expect(screen.queryByTestId('tool-output-size')).not.toBeInTheDocument();
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.getByTestId('tool-output-size')).toHaveTextContent('… 共 4 字');
+  });
+
   it('held 等待态不呈输出块（等待回答语义非结果）', () => {
     render(
       <ToolCard

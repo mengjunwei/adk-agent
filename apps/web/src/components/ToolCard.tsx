@@ -334,6 +334,16 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
               <pre className="tool-code max-h-[calc(8.5em+24px)] overflow-auto rounded-none border-none">
                 {output}
               </pre>
+              {/* 字数提示行（审计 P3 #19：参照「… +N 行 · 共 X KB」more-btn 的可行
+                  子集——summary 是后端截断产物（流式 200 字符/回放 300 字符），
+                  前端无全文本可展开，只标注可得内容总量；全文展开需后端 finished
+                  事件带全量/回放 response 面支撑，登记限制） */}
+              <div
+                className="mt-1 text-right text-[10px] text-[var(--muted)]"
+                data-testid="tool-output-size"
+              >
+                … 共 {output.length} 字
+              </div>
               <OutputCopySlot text={output} />
             </div>
           ) : null}
