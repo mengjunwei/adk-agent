@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
-import type { GoalSnapshot } from '@/api/types';
+import type { GoalSnapshot, ModelDto, Page } from '@/api/types';
 import {
   useGoalSnapshot,
   usePendingApprovals,
@@ -103,6 +103,33 @@ function ChatInner(props: { sessionId: string }) {
   // run/stream 续流（text_delta 等增量从挂流时刻起续；刷新前已损失的增量不追溯，
   // 轮末整轮 message 行落库回放兜底——下次重进完整）
   useRunRestore(client, props.sessionId, state.loaded);
+
+  // ── 附件 vision 门控（审计 P3 #24）──
+  // 当前模型 vision 能力解析：会话 modelId（null=跟随默认 → isDefault 模型）在
+  // GET /api/models 列表里查 capabilities.vision。拉取失败/模型未注册/字段缺席
+  // 缺省 true 不门控——能力未知不该收走功能（防误伤）
+  const sessionModelId = session?.modelId ?? null;
+  const [visionEnabled, setVisionEnabled] = useState(true);
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        // /api/models 返回裸数组（非 Page 信封）：双形态兼容（SessionSettingsPage 同款）
+        const page = await client.httpFetch<Page<ModelDto> | ModelDto[]>('/api/models');
+        if (!alive || !page) return;
+        const models = Array.isArray(page) ? page : (page.items ?? []);
+        const model =
+          (sessionModelId ? models.find((m) => m.id === sessionModelId) : undefined) ??
+          models.find((m) => m.isDefault);
+        if (model && alive) setVisionEnabled(model.capabilities?.vision ?? true);
+      } catch {
+        // 拉取失败不门控（能力未知收走功能是误伤；下次装载自动重试）
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [client, sessionModelId]);
 
   // 等待 callId 集（pending 交互态标注锚）：恢复列表（刷新态等待表）+ SSE 实时卡
   // ——命中交互生命周期卡（held/unknown 相位）升级 pending 交互态（回放与实时
@@ -315,6 +342,8 @@ function ChatInner(props: { sessionId: string }) {
       <Composer
         running={state.running}
         upload={(file) => client.upload(file)}
+        // 附件 vision 门控（审计 P3 #24）：无 VL 模型拒收图片项 + 提示行
+        visionEnabled={visionEnabled}
         // attachments 元数据经 run.start 透传：id 随 run 请求携带（模型可读），
         // 元数据随 optimistic 气泡落位（当轮附件区渲染）
         onSend={(text, attachments) => void run.start(text, attachments)}

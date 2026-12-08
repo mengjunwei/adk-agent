@@ -78,10 +78,17 @@ function deferredUpload() {
   };
 }
 
-function renderWithUpload(upload?: (file: File) => Promise<UploadAck>) {
+function renderWithUpload(upload?: (file: File) => Promise<UploadAck>, visionEnabled?: boolean) {
   const onSend = vi.fn();
   render(
-    <Composer running={false} onSend={onSend} onSteer={vi.fn()} onCancel={vi.fn()} upload={upload} />,
+    <Composer
+      running={false}
+      onSend={onSend}
+      onSteer={vi.fn()}
+      onCancel={vi.fn()}
+      upload={upload}
+      visionEnabled={visionEnabled}
+    />,
   );
   return { onSend };
 }
@@ -311,5 +318,60 @@ describe('Composer 粘贴上传', () => {
       expect(screen.getByText(/b\.txt/)).toBeInTheDocument();
       expect(document.body.textContent).not.toContain('上传中');
     });
+  });
+});
+
+// ---- 附件 vision 门控（审计 P3 #24：无 VL 模型拒收图片 + 提示行） ----
+
+describe('Composer vision 门控', () => {
+  it('visionEnabled=false：选图被拒收（upload 不触发、无 chip）、文档照常上传，提示行渲染', async () => {
+    const { upload } = deferredUpload();
+    renderWithUpload(upload, false);
+    expect(screen.getByTestId('vision-hint')).toHaveTextContent('当前模型不支持图片输入');
+    const input = screen.getByTestId('attachment-input') as HTMLInputElement;
+    fireEvent.change(input, {
+      target: { files: [new File(['png'], '截图.png', { type: 'image/png' })] },
+    });
+    expect(upload).not.toHaveBeenCalled();
+    expect(screen.queryByAltText('截图.png')).not.toBeInTheDocument();
+    // 文档不受门控
+    fireEvent.change(input, {
+      target: { files: [new File(['pdf'], '报告.pdf', { type: 'application/pdf' })] },
+    });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(screen.getByText(/报告\.pdf/)).toBeInTheDocument();
+  });
+
+  it('visionEnabled=false：粘贴纯图片被拦截（preventDefault 不上传、字节不进 textarea）', () => {
+    const { upload } = deferredUpload();
+    renderWithUpload(upload, false);
+    const box = screen.getByRole('textbox', { name: '消息输入框' });
+    pasteFiles(box, [new File(['png'], '剪贴板.png', { type: 'image/png' })]);
+    expect(upload).not.toHaveBeenCalled();
+    expect(box.textContent).toBe('');
+  });
+
+  it('visionEnabled=false：混合粘贴图片滤除、文档照常走上传', async () => {
+    const upload = vi.fn((file: File) => Promise.resolve({ ...ACK, id: `u-${file.name}` }));
+    renderWithUpload(upload, false);
+    const box = screen.getByRole('textbox', { name: '消息输入框' });
+    pasteFiles(box, [
+      new File(['png'], 'a.png', { type: 'image/png' }),
+      new File(['txt'], 'b.txt', { type: 'text/plain' }),
+    ]);
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(upload.mock.calls[0]?.[0]?.name).toBe('b.txt');
+  });
+
+  it('visionEnabled 缺省/true：图片照常上传、无提示行（能力未知不门控）', async () => {
+    const { upload } = deferredUpload();
+    renderWithUpload(upload);
+    expect(screen.queryByTestId('vision-hint')).not.toBeInTheDocument();
+    pasteFiles(
+      screen.getByRole('textbox', { name: '消息输入框' }),
+      [new File(['png'], '剪贴板.png', { type: 'image/png' })],
+    );
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(screen.getByAltText('剪贴板.png')).toBeInTheDocument();
   });
 });

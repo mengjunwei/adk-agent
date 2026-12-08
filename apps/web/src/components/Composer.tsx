@@ -20,6 +20,10 @@ export interface ComposerProps {
   onRemoveSteer?(id: string): void;
   /** 上下文容量圆环数据源（ChatPage 透传 state.usage）；null 时圆环隐藏 */
   usage?: { used: number; window: number; breakdown?: UsageBreakdownItem[] } | null;
+  /** 附件 vision 门控（审计 P3 #24）：false=当前模型无图片理解能力——图片文件
+   * 拒收（文档照常）+ 提示行；粘贴图片拦截（文件字节不走文本通道防乱码）。
+   * 缺省 true 不门控（能力未知收走功能是误伤） */
+  visionEnabled?: boolean;
 }
 
 /** 附件草稿（chips 数据源）：ack=null 为上传在途，failed=true 为上传失败
@@ -76,6 +80,9 @@ export function Composer(props: ComposerProps) {
     for (const file of Array.from(files)) {
       const key = ++draftSeqRef.current;
       const isImage = file.type.toLowerCase().startsWith('image/');
+      // vision 门控（审计 P3 #24）：无 VL 模型拒收图片（文档照常上传）；提示行
+      // （vision-hint）在场解释图片去向——参照 plus-menu 同款门控语义
+      if (isImage && props.visionEnabled === false) continue;
       // 全文件类型建 objectURL（审计 P3 #23）：图片预览 + 文档下载链接（blob URL
       // 指向本地文件原字节——气泡胶囊 <a download> 可取回原文件）
       const previewUrl = URL.createObjectURL(file);
@@ -93,8 +100,9 @@ export function Composer(props: ComposerProps) {
   // 粘贴附件（P1 审计 #2）：剪贴板含文件（截图 Ctrl+V / 复制的图片或文件）时
   // 拦截为附件上传，复用「+」按钮同链路（预览/上传/chips 同一套）；纯文本粘贴
   // 不含 file item 放行默认行为。文件内容不走文本粘贴通道（截图 png 会粘出空串
-  // /乱码字符——preventDefault 在确认有文件后才执行）。vision 门控（无 VL 模型
-  // 提示）随能力位基建另行（审计 P3 #24），本链路先通上传
+  // /乱码字符——preventDefault 在确认有文件后才执行）。
+  // vision 门控（审计 P3 #24）：无 VL 模型粘了也读不了图——图片滤除（与「+」
+  // 同款门控），文档照常上传；纯图片粘贴 preventDefault 防字节进 textarea 乱码
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!props.upload) return;
     const items = e.clipboardData?.items;
@@ -106,8 +114,12 @@ export function Composer(props: ComposerProps) {
       if (f) files.push(f);
     }
     if (files.length === 0) return;
+    const accepted =
+      props.visionEnabled === false
+        ? files.filter((f) => !f.type.toLowerCase().startsWith('image/'))
+        : files;
     e.preventDefault();
-    pickFiles(files);
+    if (accepted.length > 0) pickFiles(accepted);
   };
 
   const submit = (mode: 'send' | 'steer') => {
@@ -305,6 +317,16 @@ export function Composer(props: ComposerProps) {
                 >
                   {plusIcon}
                 </button>
+                {/* vision 门控提示（审计 P3 #24 对齐参考实现 plus-menu-hint 文案）：
+                    无 VL 模型时「+」旁常显——图片被拒收的在场解释 */}
+                {props.visionEnabled === false ? (
+                  <span
+                    className="text-[11px] text-[var(--muted)]"
+                    data-testid="vision-hint"
+                  >
+                    当前模型不支持图片输入
+                  </span>
+                ) : null}
               </>
             ) : null}
           </div>

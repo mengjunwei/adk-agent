@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
@@ -20,18 +20,27 @@ beforeAll(() => {
 
 type SseHandler = (event: SseEvent) => void;
 
-/** 路由化 mock：直接在 ApiClient 层短路（GET 会话/事件返回历史，run 流捕获回调句柄）。 */
-function makeClient(events: string) {
+/** 路由化 mock：直接在 ApiClient 层短路（GET 会话/事件返回历史，run 流捕获回调句柄）。
+ * opts.session/models：会话 DTO 与模型列表自定义（vision 门控链路用）。 */
+function makeClient(
+  events: string,
+  opts?: { session?: Record<string, unknown>; models?: unknown },
+) {
   const sseHandlers: SseHandler[] = [];
   const calls: Array<{ path: string; json: unknown }> = [];
   const client = {
     httpFetch: vi.fn(async (path: string, init?: { json?: unknown }) => {
       calls.push({ path, json: init?.json });
       if (path.endsWith('/api/sessions/s-1')) {
-        return { id: 's-1', title: '测试会话' };
+        return opts?.session ?? { id: 's-1', title: '测试会话' };
       }
       if (path.includes('/events')) {
         return JSON.parse(events).data;
+      }
+      if (path.endsWith('/api/models')) {
+        const m = opts?.models;
+        if (m instanceof Error) throw m;
+        return m ?? [];
       }
       return null;
     }),
@@ -193,10 +202,15 @@ describe('ChatPage', () => {
     );
     renderChat(client);
     await waitFor(() => expect(screen.getByText('第二轮提问')).toBeInTheDocument());
-    // 轨道渲染：2 用户轮 → 2 短横线（title 序号 + 预览）
+    // 轨道渲染：2 用户轮 → 2 短横线（title 序号 + 时间段 + 预览——审计 P3 #22
+    // 回放行 createdAt 进 title；本地时区动态期望防跨时区翻车）
     const dashes = document.querySelectorAll('.rail-dash');
     expect(dashes.length).toBe(2);
-    expect(dashes[1]?.getAttribute('title')).toContain('#2 · 第二轮提问');
+    const d2 = new Date('2026-11-22T08:01:00Z');
+    const pad2 = (x: number) => String(x).padStart(2, '0');
+    expect(dashes[1]?.getAttribute('title')).toBe(
+      `#2 · ${pad2(d2.getHours())}:${pad2(d2.getMinutes())} · 第二轮提问`,
+    );
     // msg-{origIdx} DOM 锚（items 下标语义映射到虚拟行）
     expect(document.getElementById('msg-0')).not.toBeNull();
     expect(document.getElementById('msg-2')).not.toBeNull();
@@ -229,5 +243,53 @@ describe('ChatPage', () => {
     renderChat(client);
     await waitFor(() => expect(screen.getByText('只有回答')).toBeInTheDocument());
     expect(screen.queryByTestId('turn-nav')).toBeNull();
+  });
+
+  it('vision 门控（审计 P3 #24）：无 VL 会话模型显示提示行，VL/默认模型不显示', async () => {
+    // 会话绑定无 vision 模型 → capabilities.vision=false → 提示行 + 门控
+    const noVision = makeClient(EMPTY_EVENTS, {
+      session: { id: 's-1', title: '测试会话', modelId: 'm-text-only' },
+      models: [
+        {
+          id: 'm-text-only',
+          providerId: 'p-1',
+          modelKey: 'text-only',
+          displayName: '纯文本模型',
+          capabilities: { contextWindow: 200000, thinking: true, vision: false, maxOutput: 8192 },
+          isDefault: false,
+        },
+      ],
+    });
+    renderChat(noVision.client);
+    expect(await screen.findByTestId('vision-hint')).toHaveTextContent('当前模型不支持图片输入');
+    // 对照：默认模型有 vision（modelId 缺失 → isDefault 命中）→ 无提示行
+    cleanup();
+    const withVision = makeClient(EMPTY_EVENTS, {
+      models: [
+        {
+          id: 'm-vl',
+          providerId: 'p-1',
+          modelKey: 'vl',
+          displayName: '视觉模型',
+          capabilities: { contextWindow: 200000, thinking: true, vision: true, maxOutput: 8192 },
+          isDefault: true,
+        },
+      ],
+    });
+    renderChat(withVision.client);
+    await waitFor(() =>
+      expect(screen.queryByTestId('vision-hint')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('models 拉取失败不门控（能力未知收走功能是误伤——静默回落缺省放行）', async () => {
+    const { client } = makeClient(EMPTY_EVENTS, {
+      session: { id: 's-1', title: '测试会话', modelId: 'm-x' },
+      models: new Error('boom'),
+    });
+    renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    // httpFetch reject → catch 静默 → visionEnabled 缺省 true，无提示行
+    expect(screen.queryByTestId('vision-hint')).not.toBeInTheDocument();
   });
 });
