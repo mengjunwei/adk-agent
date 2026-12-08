@@ -372,11 +372,21 @@ impl adk_core::audit_log::AuditRecorder for AdkAuditBridge {
             .and_then(|v| v.as_str())
             .and_then(|s| Uuid::parse_str(s).ok());
         // detail 全量结构化（decision/outcome/policy_ref 治理三要素 + actor 溯源 +
-        // ext 原样透传）；Redactor 脱敏在 write 内统一做（ext.command 等明文经此收敛）
+        // ext 原样透传）；Redactor 脱敏在 write 内统一做（ext.command 等明文经此收敛）。
+        // actor_json 对齐框架 AuditActor 全字段（adk-core audit_log.rs：agent/tenant/
+        // instance/on_behalf_of/delegation_chain/invocation_id）——instance（部署/副本）
+        // 与 delegationChain（委派链，最外层在前）两字段补齐，子代理链路审计可溯
         let actor_json = serde_json::json!({
             "agent": draft.actor.agent.as_ref().map(|a| a.as_str()),
             "tenant": draft.actor.tenant,
+            "instance": draft.actor.instance,
             "onBehalfOf": draft.actor.on_behalf_of.as_ref().map(|s| (s.kind, s.id.clone())),
+            "delegationChain": draft
+                .actor
+                .delegation_chain
+                .iter()
+                .map(|s| (s.kind, s.id.clone()))
+                .collect::<Vec<_>>(),
             "invocationId": draft.actor.invocation_id,
         });
         let detail = serde_json::json!({

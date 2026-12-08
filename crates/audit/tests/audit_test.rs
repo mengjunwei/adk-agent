@@ -520,6 +520,48 @@ async fn bridge_maps_draft_to_audit_row() {
         "ext 原样透传（脱敏在 write 内统一做）"
     );
     assert!(detail.get("actor").is_some(), "actor 溯源落 detail");
+
+    // actor 全字段对齐框架 AuditActor：instance（部署/副本）与 delegationChain
+    // （委派链，最外层在前）补齐落 detail——子代理链路审计可溯
+    let delegating = adk_core::audit_log::AuditRecordDraft::new(
+        adk_core::audit_log::AuditRecordKind::ToolCall,
+        "shell",
+    )
+    .actor(adk_core::audit_log::AuditActor {
+        agent: None,
+        tenant: None,
+        instance: Some("replica-a".into()),
+        on_behalf_of: None,
+        delegation_chain: vec![adk_core::principal::SubjectRef::human("parent-agent")],
+        invocation_id: Some("inv-3".into()),
+    })
+    .decision(adk_core::audit_log::AuditDecision::Allowed);
+    bridge
+        .record(delegating)
+        .await
+        .unwrap_or_else(|e| panic!("bridge 写入失败: {e}"));
+    let rows = db_entities::audit_logs::Entity::find()
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查询失败: {e}"));
+    let actor_detail = rows[1]
+        .detail
+        .as_ref()
+        .unwrap_or_else(|| panic!("detail 必须有值"));
+    assert_eq!(
+        actor_detail
+            .pointer("/actor/instance")
+            .and_then(|v| v.as_str()),
+        Some("replica-a"),
+        "instance（部署/副本）落 actor"
+    );
+    assert_eq!(
+        actor_detail
+            .pointer("/actor/delegationChain/0")
+            .map(|v| v.to_string()),
+        Some(r#"["human","parent-agent"]"#.to_string()),
+        "delegationChain 落 actor（SubjectRef [kind,id] 数组形态）"
+    );
 }
 
 /// digest 口径：同值稳定（键序无关）、不同值不同、"sha256:" + 64 hex。
