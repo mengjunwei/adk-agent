@@ -13,4 +13,19 @@ approvalId: string, approved: boolean, note: string | null,
  * prefix_digest，对照 standing approvals 既有行形态）。缺省 None = 不落（旧
  * 客户端兼容）；deny 路径忽略本字段。
  */
-remember: boolean | null, };
+remember: boolean | null, 
+/**
+ * 记住规则的粒度选择（后端联动批 1：cortex 对齐面板——tokens 前缀单选 +
+ * 作用域两档）。与 `remember_tokens` 成对出现：Some 时覆盖 `remember` 布尔
+ * 语义（整条命令前缀）为**结构化粒度**——tokens 必须是等待项命令的词前缀
+ * 且经 offered-only 复核（tools::suggestion::validate_remember_prefix），
+ * 失格即拒绝落规则（单次批准已生效）。缺省 None = 旧客户端布尔路径兼容。
+ */
+rememberTokens: Array<string> | null, 
+/**
+ * 记住规则的作用域（后端联动批 1）：`"user"` = 长期（所有会话，scope=0 +
+ * ZERO_SESSION 哨兵）/ `"session"` = 仅本会话（scope=1 + 真实 session_id——
+ * approval_rules 既有列与 standing_allow 查询过滤同源）。缺省 None = 跟随
+ * 布尔路径的常驻语义（scope=0）；deny 路径忽略。
+ */
+rememberScope: string | null, };
