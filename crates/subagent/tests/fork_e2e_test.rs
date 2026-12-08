@@ -394,6 +394,10 @@ fn make_worker(rig: &Rig) -> GoalWorker {
         // 原样工作——零回归面的一部分）
         activity_hook: Some(Arc::new(SubagentActivityHook::new(rig.sessions.clone()))),
         event_forwarder: None,
+        // 治理两挂点 None（终审 fork T3「夹具形态漂移」收口：80a1c34 加字段本
+        // 夹具未随批——fork e2e 不走审批停靠/治理审计面，None 即本测语境）
+        approval_service: None,
+        audit: None,
     };
     let sink: Arc<dyn RunOutcomeSink> = Arc::new(SubagentOutcomeSink::new(
         Arc::new(NoopSink),

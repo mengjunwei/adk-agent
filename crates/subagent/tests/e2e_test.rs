@@ -358,6 +358,10 @@ fn make_worker(rig: &Rig) -> GoalWorker {
         // 无人值守轮事件转发口（登记项 5）：本文件以 runs/会话事件事实源断言，
         // 不需要 SSE 旁路
         event_forwarder: None,
+        // 治理两挂点 None（夹具形态漂移同款收口：80a1c34 加字段本夹具未随批——
+        // e2e 以 runs/会话事实源断言，审批停靠与治理审计非本测面）
+        approval_service: None,
+        audit: None,
     };
     let sink: Arc<dyn RunOutcomeSink> = Arc::new(SubagentOutcomeSink::new(
         Arc::new(NoopSink),
