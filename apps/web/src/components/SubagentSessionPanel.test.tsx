@@ -1,0 +1,159 @@
+// 子会话分屏面板测试（分屏交互批）：头部（名称/七态徽标/关闭钮）+ 子会话事件
+// 装载渲染（剥前缀寻址 + replayToItems 同管线派生——消息/工具卡同形态）+ 失败
+// 横幅 + 关闭回调。断言纪律与既有组件测试一致：中文文案、testid 寻址、中文注释。
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { SubagentSessionPanel } from '@/components/SubagentSessionPanel';
+import { ApiClientProvider } from '@/api/context';
+import { ApiClient } from '@/api/client';
+import type { SubagentSnapshot } from '@/api/types';
+
+// jsdom 无布局引擎：MessageList 虚拟化首测会把视口裁成 0 高 → 无可见虚拟行。
+// stub 出非零视口（ChatPage.test 同款手法；仅本文件生效）
+beforeAll(() => {
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 600 });
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, value: 800 });
+  HTMLElement.prototype.scrollTo = () => {};
+});
+
+afterEach(cleanup);
+
+/** 子会话事件夹具（envelope data 面——httpFetch 解包后形态）：user 提问 +
+ * assistant 报告全文 + 业务行工具调用/结果（replayToItems 双形态解析的业务侧）。 */
+const CHILD_EVENTS = {
+  items: [
+    { ordinal: 1, kind: 'message', role: 1, text: '调查依赖问题', meta: null, createdAt: '2026-12-08T00:00:00Z' },
+    {
+      ordinal: 2,
+      kind: 'tool_call',
+      role: 4,
+      text: 'shell',
+      meta: { callId: 'c-1', args: '"cargo tree"' },
+      createdAt: '2026-12-08T00:00:05Z',
+    },
+    {
+      ordinal: 3,
+      kind: 'tool_result',
+      role: 4,
+      text: 'shell',
+      meta: { callId: 'c-1', response: { output: 'ok' }, isError: false },
+      createdAt: '2026-12-08T00:00:06Z',
+    },
+    { ordinal: 4, kind: 'message', role: 2, text: '根因是版本冲突，已修复并复测通过。', meta: null, createdAt: '2026-12-08T00:00:10Z' },
+  ],
+  nextCursor: null,
+};
+
+/** 快照夹具（SubagentCard.test 同款口径）。 */
+function snap(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
+  return {
+    id: 'sa-1',
+    name: '调查员',
+    agent: 'root',
+    status: 'completed',
+    mode: 'fresh',
+    sessionId: 'subagent-01a2-31a8',
+    parentSessionId: 'p-1',
+    depth: 1,
+    runs: 1,
+    task: '调查依赖问题',
+    resultPreview: null,
+    errorPreview: null,
+    toolCount: null,
+    currentTool: null,
+    diffStats: null,
+    notifyParent: true,
+    createdAt: '2026-12-08T00:00:00Z',
+    updatedAt: '2026-12-08T00:00:00Z',
+    ...overrides,
+  };
+}
+
+/** mock client：events 按路径返回（或抛错）。 */
+function makeClient(opts?: { events?: unknown; failEvents?: boolean }) {
+  const paths: string[] = [];
+  const client = {
+    httpFetch: vi.fn(async (path: string) => {
+      paths.push(path);
+      if (path.includes('/events')) {
+        if (opts?.failEvents) throw new Error('net down');
+        return opts?.events ?? CHILD_EVENTS;
+      }
+      return null;
+    }),
+  } as unknown as ApiClient;
+  return { client, paths };
+}
+
+function renderPanel(client: ApiClient, snapshot: SubagentSnapshot | null, onClose = () => {}) {
+  return render(
+    <ApiClientProvider client={client}>
+      <SubagentSessionPanel
+        childSessionId="subagent-01a2-31a8"
+        snapshot={snapshot}
+        onClose={onClose}
+      />
+    </ApiClientProvider>,
+  );
+}
+
+describe('SubagentSessionPanel', () => {
+  it('renders_head：头部渲染状态图标+名称+七态徽标+关闭钮（快照驱动）', () => {
+    const { client } = makeClient({ events: { items: [], nextCursor: null } });
+    renderPanel(client, snap({ status: 'running' }));
+    expect(screen.getByTestId('subagent-panel')).toBeInTheDocument();
+    // 状态图标语义（SubagentCard 单源导出）：running=loader 旋转环
+    expect(screen.getByTestId('subagent-status-icon')).toHaveAttribute('data-glyph', 'loader');
+    expect(screen.getByTestId('subagent-panel-name')).toHaveTextContent('调查员');
+    expect(screen.getByTestId('subagent-panel-status')).toHaveTextContent('运行中');
+    expect(screen.getByRole('button', { name: '关闭子会话面板' })).toBeInTheDocument();
+  });
+
+  it('head_fallback_without_snapshot：刷新态快照未装载时头部兜底名（剥前缀 id）+ 徽标兜灰', () => {
+    const { client } = makeClient({ events: { items: [], nextCursor: null } });
+    renderPanel(client, null);
+    expect(screen.getByTestId('subagent-panel-name')).toHaveTextContent('01a2-31a8');
+    expect(screen.getByTestId('subagent-panel-status')).toHaveTextContent('unknown');
+  });
+
+  it('fetches_stripped_uuid：请求剥 subagent- 前缀寻址（带前缀 404 实证规避）', async () => {
+    const { client, paths } = makeClient({ events: { items: [], nextCursor: null } });
+    renderPanel(client, snap({}));
+    await waitFor(() => expect(paths.some((p) => p.includes('/events'))).toBe(true));
+    expect(paths.find((p) => p.includes('/events'))).toBe('/api/sessions/01a2-31a8/events?cursor=');
+  });
+
+  it('renders_child_stream：子会话事件经 replayToItems 派生——消息+工具卡+报告全文同形态', async () => {
+    const { client } = makeClient({});
+    renderPanel(client, snap({}));
+    // user 任务气泡 + 工具卡（业务行派生，tool 名 + 完成 ✓）+ assistant 报告全文
+    await waitFor(() => expect(screen.getByText('调查依赖问题')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId('tool-card')).toBeInTheDocument());
+    expect(screen.getByText('根因是版本冲突，已修复并复测通过。')).toBeInTheDocument();
+    // 骨架屏已收（装载终态）
+    expect(screen.queryByTestId('message-list-skeleton')).not.toBeInTheDocument();
+  });
+
+  it('shows_skeleton_while_loading：装载期渲染骨架屏', () => {
+    // 永不回包的 client：骨架屏持续（异步断言只在 resolve 后收敛）
+    const client = {
+      httpFetch: vi.fn(() => new Promise(() => {})),
+    } as unknown as ApiClient;
+    renderPanel(client, snap({}));
+    expect(screen.getByTestId('message-list-skeleton')).toBeInTheDocument();
+  });
+
+  it('shows_error_banner_on_failure：装载失败渲染错误横幅（面板内失败，不炸宿主页）', async () => {
+    const { client } = makeClient({ failEvents: true });
+    renderPanel(client, snap({}));
+    await waitFor(() => expect(screen.getByText('会话历史装载失败，请稍后重试')).toBeInTheDocument());
+  });
+
+  it('close_button_fires_onClose：关闭钮触发宿主回调（撤 ?child= 回单栏）', () => {
+    const { client } = makeClient({ events: { items: [], nextCursor: null } });
+    const onClose = vi.fn();
+    renderPanel(client, snap({}), onClose);
+    fireEvent.click(screen.getByTestId('subagent-panel-close'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

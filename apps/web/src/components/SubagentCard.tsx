@@ -14,7 +14,8 @@ import type { SubagentSnapshot } from '@/api/types';
 type Glyph = 'loader' | 'check' | 'error' | 'dot';
 
 /** 七态徽标元数据（框架 SubagentStatus::as_str() camelCase 串 → 中文文案 +
- * 色彩 + 图标形态；ts-rs status 为 string——未知值兜灰，协议前向兼容）。 */
+ * 色彩 + 图标形态；ts-rs status 为 string——未知值兜灰，协议前向兼容）。
+ * 导出供 SubagentSessionPanel 头部单源复用（分屏交互批——双源漂移禁绝）。 */
 const STATUS_META: Record<string, { label: string; badge: string; glyph: Glyph }> = {
   queued: { label: '排队中', badge: 'bg-[var(--muted)]', glyph: 'dot' },
   running: { label: '运行中', badge: 'bg-[var(--accent)]', glyph: 'loader' },
@@ -24,6 +25,11 @@ const STATUS_META: Record<string, { label: string; badge: string; glyph: Glyph }
   failed: { label: '失败', badge: 'bg-[var(--error)]', glyph: 'error' },
   cancelled: { label: '已取消', badge: 'bg-[var(--muted)]', glyph: 'dot' },
 };
+
+/** 状态元数据查阅（未知值兜灰直显原串——协议前向兼容）。 */
+export function subagentStatusMeta(status: string): { label: string; badge: string; glyph: Glyph } {
+  return STATUS_META[status] ?? { label: status, badge: 'bg-[var(--muted)]', glyph: 'dot' as Glyph };
+}
 
 /** 结果预览折叠窗长度：超过即默认折叠（点击头部展开看全文）。 */
 const PREVIEW_FOLD = 120;
@@ -38,8 +44,9 @@ export interface SubagentCardProps {
 
 /** 头部状态图标（lucide 风格内联 SVG 手绘三形态 + 圆点兜底）：loader=
  * LoaderCircle 开口圆环旋转（motion-safe 门控动画）/ check=对勾 / error=
- * 圆叉；dot 态回落状态色圆点。data-glyph 供测试断言图标语义。 */
-function StatusGlyphIcon(props: { glyph: Glyph; badge: string }) {
+ * 圆叉；dot 态回落状态色圆点。data-glyph 供测试断言图标语义。导出供
+ * SubagentSessionPanel 头部单源复用（分屏交互批）。 */
+export function StatusGlyphIcon(props: { glyph: Glyph; badge: string }) {
   const { glyph, badge } = props;
   if (glyph === 'dot') {
     return (
@@ -88,11 +95,7 @@ function StatusGlyphIcon(props: { glyph: Glyph; badge: string }) {
 export function SubagentCard(props: SubagentCardProps) {
   const { subagent, onOpenTools } = props;
   const [expanded, setExpanded] = useState(false);
-  const meta = STATUS_META[subagent.status] ?? {
-    label: subagent.status,
-    badge: 'bg-[var(--muted)]',
-    glyph: 'dot' as Glyph,
-  };
+  const meta = subagentStatusMeta(subagent.status);
   // 归一 undefined→null（wire skip_serializing_if 省略 None 字段时运行时为
    // undefined——`!== null` 守卫放行导致 .length 崩，真机会话 01a250dc 实证）
   const result: string | null = subagent.resultPreview ?? null;

@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch } from 'react';
 import type { ApiClient } from '@/api/client';
 import type { EventDto, GoalSnapshot, Page, SessionDto, SubagentSnapshot, SseEvent } from '@/api/types';
-import { replayToItems, useChatDispatch, type ChatAction, type MessageAttachment } from '@/state/chat';
+import { replayToItems, useChatDispatch, type ChatAction, type MessageAttachment, type UiItem } from '@/state/chat';
 
 export function useSession(
   client: ApiClient,
@@ -125,6 +125,57 @@ export function useSubagentSnapshots(
       alive = false;
     };
   }, [client, sessionId, enabled, dispatch]);
+}
+
+/**
+ * 子会话事件装载 hook（分屏交互批）：右侧子会话面板的数据源。挂载/childSessionId
+ * 变更 GET `/api/sessions/{childUuid}/events?cursor=` 一次（childUuid = 快照
+ * sessionId 剥 `subagent-` 前缀——http-api 会话域 Path<Uuid> 不识别前缀，c125be1
+ * 链接批实证），行经 replayToItems 派生为 UI 项（与父会话回放同一管线——工具卡/
+ * 报告全文同形态渲染）。childSessionId=null（面板关闭）不请求。
+ *
+ * 装载结果带 childSessionId 键（useSession 装载键判别同款口径）：切换/首拉未回包
+ * 时渲染期判失配 → 空内容 + loading（旧面板内容不闪现，effect 内无同步 setState
+ * ——react-hooks/set-state-in-effect 纪律）。装载为一次性快照（最小实现）：子代理
+ * 运行中打开面板不实时增流，刷新/重开面板重拉兜底；SSE run/stream 增量订阅为
+ * 增强项另行排期（登记）。
+ */
+export function useSubagentEvents(
+  client: ApiClient,
+  childSessionId: string | null,
+): { items: UiItem[]; loading: boolean; failed: boolean } {
+  const [loaded, setLoaded] = useState<{
+    sid: string;
+    items: UiItem[];
+    failed: boolean;
+    loading: boolean;
+  }>({ sid: '', items: [], failed: false, loading: false });
+  useEffect(() => {
+    if (!childSessionId) return;
+    // 剥前缀寻址（subagent-{uuid} → {uuid}）：带前缀装载 404 实证
+    const childUuid = childSessionId.replace(/^subagent-/, '');
+    let alive = true;
+    void (async () => {
+      try {
+        const page = await client.httpFetch<Page<EventDto>>(
+          `/api/sessions/${childUuid}/events?cursor=`,
+        );
+        if (!alive) return;
+        setLoaded({ sid: childSessionId, items: replayToItems(page.items), failed: false, loading: false });
+      } catch {
+        if (!alive) return;
+        setLoaded({ sid: childSessionId, items: [], failed: true, loading: false });
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [client, childSessionId]);
+  // 面板关闭态：零请求零内容
+  if (!childSessionId) return { items: [], loading: false, failed: false };
+  // 键失配（首拉/切换在途——装载结果属于别的子会话）：空内容 + loading 骨架
+  if (loaded.sid !== childSessionId) return { items: [], loading: true, failed: false };
+  return { items: loaded.items, loading: loaded.loading, failed: loaded.failed };
 }
 
 export interface UseRunStreamResult {
