@@ -2371,7 +2371,7 @@ describe('产物卡回放（后端联动批 4）：artifact 落库行同源', ()
 });
 
 describe('轮次头（Z3 对齐参照实现：run 边界可见性）', () => {
-  const ev = (ordinal, kind, text, createdAt) => ({
+  const ev = (ordinal: number, kind: string, text: string | null, createdAt: string) => ({
     ordinal: BigInt(ordinal), kind, role: 3, text, meta: { runId: 'r' },
     inputTokens: null, outputTokens: null, createdAt,
   });
