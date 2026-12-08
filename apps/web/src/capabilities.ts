@@ -20,7 +20,9 @@ export async function fetchCapabilityReport(client: ApiClient): Promise<Capabili
 }
 
 export function hasCapability(report: CapabilityReport | null, name: string): boolean {
-  return report?.capabilities.includes(name) ?? false;
+  // capabilities 数组也要可选链：health 响应缺字段/非 JSON 时 report.capabilities
+  // 为 undefined，可选链只保护到 report 一层（真机白屏实证——缺字段即整树崩）
+  return report?.capabilities?.includes(name) ?? false;
 }
 
 // goal 无人值守能力位（协议 v2，与 wire::CAPABILITY_GOAL 同名对齐）：goal 状态卡
