@@ -969,6 +969,11 @@ export type ChatAction =
   // 回放装载失败终态（loaded=true + loadFailed=true）：MessageList 渲染错误横幅
   //（请求期骨架屏由 loaded=false 承载）
   | { type: 'replay_failed' }
+  // 会话切换过渡（P1 审计 #4）：sessionId 变化/重装载时回放请求在途，state 若
+  // 残留上一会话的 items 且 loaded=true，切换瞬间旧会话内容既可见又可操作，
+  // 直到回包才被 reset 顶掉（闪旧）。切换即归零（空 items + loaded=false 回骨
+  // 架屏），对齐参照实现"装载中骨架屏全遮罩"的过渡形态
+  | { type: 'session_switching' }
   // steer 内联提示消账（组件侧 3 秒计时到期触发）
   | { type: 'steer_note_dismiss' }
   // goal 快照回读装载（useGoalSnapshot：GET 一次；null = 会话未设置目标）
@@ -1044,6 +1049,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     }
     case 'replay_failed':
       return { ...state, loaded: true, loadFailed: true };
+    case 'session_switching':
+      // 切换即归零（P1 审计 #4）：goal/subagents 由各自 loaded action 重新注入，
+      // usage/steer 等内存态随 initialChatState 一并清空——骨架屏遮罩到回包
+      return { ...initialChatState };
     case 'steer_note_dismiss':
       return { ...state, steerNote: null };
     case 'goal_loaded':

@@ -2,7 +2,7 @@
 import { act, render, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ChatProvider, useChatDispatch, useChatState } from '@/state/chat';
-import { useRunRestore, useRunStream } from '@/api/hooks';
+import { useRunRestore, useRunStream, useSession } from '@/api/hooks';
 import { ApiClient } from '@/api/client';
 
 /** 直接驱动 SSE 回调的假 ApiClient：记录请求（含 signal）并回调 onEvent。 */
@@ -333,5 +333,59 @@ describe('useRunRestore', () => {
       container.querySelector('[data-testid="items"]')?.textContent ?? '[]',
     ) as Array<{ kind: string; text?: string }>;
     expect(items.some((it) => it.kind === 'message' && it.text === '刷新后续流')).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// useSession 会话切换过渡（P1 审计 #4）：sessionId 变化即同步归零
+// （session_switching），回放请求在途期间旧会话 items 不可见（骨架屏），
+// 回包才重建——根治"切换瞬间闪旧会话内容"过渡态缺陷
+// ---------------------------------------------------------------------------
+function SessionHarness(props: { client: ApiClient; sessionId: string }) {
+  useSession(props.client, props.sessionId);
+  const state = useChatState();
+  return (
+    <div>
+      <span data-testid="loaded">{String(state.loaded)}</span>
+      <span data-testid="items">{JSON.stringify(state.items)}</span>
+    </div>
+  );
+}
+
+describe('useSession 会话切换过渡（P1 审计 #4）', () => {
+  it('sessionId 变化即清空旧 items 回骨架屏，回放挂起期不闪旧会话内容', async () => {
+    // 第一会话正常回包（带一条旧 items）；第二会话回放请求挂起（模拟慢网/大回放
+    // ——切换瞬间旧 items 仍可见的竞态窗正是本用例锁死的行为面）
+    const httpFetch = vi.fn((path: string) => {
+      if (path.includes('/events')) {
+        if (path.includes('s-1')) {
+          return Promise.resolve({
+            items: [
+              { kind: 'message', ordinal: 1n, role: 1, text: '旧会话内容', meta: null },
+            ],
+          });
+        }
+        return new Promise(() => {}); // s-2 挂起：永不 resolve
+      }
+      return Promise.resolve({ id: path.includes('s-1') ? 's-1' : 's-2', title: '标题' });
+    });
+    const client = { httpFetch } as unknown as ApiClient;
+    const { getByTestId, rerender } = render(
+      <ChatProvider>
+        <SessionHarness client={client} sessionId="s-1" />
+      </ChatProvider>,
+    );
+    // 第一会话装载完成：loaded + 旧 items
+    await waitFor(() => expect(getByTestId('loaded').textContent).toBe('true'));
+    expect(getByTestId('items').textContent).toContain('旧会话内容');
+    // 切到第二会话：同步归零——items 立即清空、骨架屏（loaded=false），
+    // 不等回包（挂起的 s-2 回放不阻断断言）
+    rerender(
+      <ChatProvider>
+        <SessionHarness client={client} sessionId="s-2" />
+      </ChatProvider>,
+    );
+    expect(getByTestId('items').textContent).toBe('[]');
+    expect(getByTestId('loaded').textContent).toBe('false');
   });
 });

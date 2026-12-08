@@ -19,6 +19,12 @@ export function useSession(
   const [tick, setTick] = useState(0);
   const reload = useCallback(async () => setTick((v) => v + 1), []);
   useEffect(() => {
+    // 切换即归零（P1 审计 #4）：effect body 同步 dispatch，切换首帧就是骨架屏
+    //（回放请求在途期间不残留上一会话的 items/loaded——旧内容既可见又可操作的
+    // 过渡态缺陷根治）；session 同清（标题回落会话 id 兜底，不闪旧会话标题）。
+    // tick 重装载同口径：重新装载期清空+骨架，回包后重建
+    dispatch({ type: 'session_switching' });
+    setSession(null);
     let alive = true;
     void (async () => {
       try {

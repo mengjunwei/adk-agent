@@ -1760,3 +1760,46 @@ describe('applySseEvent 子代理三变体（协议 v4，subagent P3 Task 6）',
     expect(Object.keys(cleared.subagents).length).toBe(0);
   });
 });
+
+describe('chatReducer 会话切换过渡（P1 审计 #4）', () => {
+  it('session_switching 归零全态：有 items/loaded 的旧会话态切换后回骨架屏', () => {
+    // 旧会话满载态：items + loaded（回放装载完成）+ running + usage
+    let s = chatReducer(empty, {
+      type: 'reset',
+      items: [{ kind: 'message', id: 'o-1', role: 'user', text: '旧会话内容' }],
+    });
+    s = applySseEvent(s, { type: 'run_started', runId: 'r-1' });
+    s = applySseEvent(s, { type: 'context_usage', used: 1000n, window: 200000n });
+    expect(s.items.length).toBe(1);
+    expect(s.loaded).toBe(true);
+    expect(s.running).toBe(true);
+    // 切换瞬间归零：items 空 + loaded=false（骨架屏）+ 运行态/内存态一并清
+    const switched = chatReducer(s, { type: 'session_switching' });
+    expect(switched.items).toHaveLength(0);
+    expect(switched.loaded).toBe(false);
+    expect(switched.loadFailed).toBe(false);
+    expect(switched.running).toBe(false);
+    expect(switched.usage).toBeNull();
+    expect(switched.steerNote).toBeNull();
+    expect(switched.pendingApproval).toBeNull();
+  });
+
+  it('session_switching 后回包 reset 重建新会话（loaded 收敛骨架屏）', () => {
+    let s = chatReducer(empty, {
+      type: 'reset',
+      items: [{ kind: 'message', id: 'o-1', role: 'user', text: '旧会话内容' }],
+    });
+    s = chatReducer(s, { type: 'session_switching' });
+    // 请求在途：骨架屏期（空 items + loaded=false——MessageList 渲染脉冲骨架）
+    expect(s.items).toHaveLength(0);
+    expect(s.loaded).toBe(false);
+    // 新会话回包：装载终态重建
+    s = chatReducer(s, {
+      type: 'reset',
+      items: [{ kind: 'message', id: 'o-2', role: 'user', text: '新会话内容' }],
+    });
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0]?.kind === 'message' && s.items[0]?.text).toBe('新会话内容');
+    expect(s.loaded).toBe(true);
+  });
+});
