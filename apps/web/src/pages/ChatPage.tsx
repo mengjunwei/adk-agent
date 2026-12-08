@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router';
+import { Link, useParams, useSearchParams } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
-import type { GoalSnapshot, ModelDto, Page } from '@/api/types';
+import type { GoalSnapshot, ModelDto, Page, SubagentSnapshot } from '@/api/types';
 import {
   useGoalSnapshot,
   usePendingApprovals,
@@ -24,6 +24,7 @@ import { TurnNav, type TurnEntry } from '@/components/TurnNav';
 import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
 import { SubagentCard } from '@/components/SubagentCard';
+import { SubagentSessionPanel } from '@/components/SubagentSessionPanel';
 import { withInteractionPending } from '@/utils/interaction';
 import {
   ASK_USER_TOOL,
@@ -135,6 +136,42 @@ function ChatInner(props: { sessionId: string }) {
   // 子代理状态卡（subagent P3 Task 6）：同 goal 口径——能力位门控挂载与回读
   const subagentsEnabled = hasCapability(useCapabilities(), CAPABILITY_SUBAGENT);
   useSubagentSnapshots(client, props.sessionId, subagentsEnabled);
+
+  // ── 子代理分屏态（分屏交互批，用户裁定：对齐参照实现分屏形态——撤跳页/新标签）──
+  // URL query 承载分屏态（?child=<快照 sessionId>）：刷新保持、关闭移除、多子代理
+  // 切换即换面板（useSearchParams 函数式更新保留其它 param）。
+  const [searchParams, setSearchParams] = useSearchParams();
+  const childSessionId = searchParams.get('child');
+  // 点工具流入口 → 写 ?child=（快照 sessionId 原样入 URL——subagent- 前缀由面板
+  // hook 内剥除寻址 http-api）
+  const openSubagentPanel = useCallback(
+    (snap: SubagentSnapshot) => {
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.set('child', snap.sessionId);
+        return next;
+      });
+    },
+    [setSearchParams],
+  );
+  // 面板关闭钮 → 移除 ?child= 回单栏（左栏 flex-1 自动回满宽）
+  const closeSubagentPanel = useCallback(() => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete('child');
+      return next;
+    });
+  }, [setSearchParams]);
+  // 面板头快照：GET 回读/SSE upsert 的快照表按 sessionId 查（刷新态回读未完成时
+  // null——面板头兜底名，快照装载后名称/状态/图标自动就位）
+  const childSnapshot = useMemo<SubagentSnapshot | null>(
+    () =>
+      childSessionId
+        ? (Object.values(state.subagents).find((s) => s.sessionId === childSessionId) ?? null)
+        : null,
+    [childSessionId, state.subagents],
+  );
+
   // 审批等待态服务端恢复（架构断点修复）：pendingApproval 是 SSE 内存态，刷新即丢
   // ——等待表 GET 重建交互卡（挂载/会话切换/run 结束后拉取，见 hook 注释）
   const {
@@ -412,7 +449,8 @@ function ChatInner(props: { sessionId: string }) {
           onDismiss={() => dispatch({ type: 'board_notice_dismiss' })}
         />
       ) : null}
-      {/* 消息区行：左侧轮次导航轨道 + 消息列表（TurnNav 无轮次时自渲染 null） */}
+      {/* 消息区行：左侧轮次导航轨道 + 消息列表（TurnNav 无轮次时自渲染 null）+
+          右侧子会话分屏面板（?child= 承载，分屏交互批——左栏 flex-1 自适应收窄） */}
       <div className="flex min-h-0 flex-1 flex-row">
         <TurnNav turns={userTurns} activeMsgId={activeTurnMsgId} onJump={jumpToTurn} />
         <MessageList
@@ -429,6 +467,13 @@ function ChatInner(props: { sessionId: string }) {
           // 回填恢复链同款）；resume SSE 错误兜底吞掉不阻断 UI
           onErrorRetry={() => void run.start('').catch(() => {})}
         />
+        {childSessionId ? (
+          <SubagentSessionPanel
+            childSessionId={childSessionId}
+            snapshot={childSnapshot}
+            onClose={closeSubagentPanel}
+          />
+        ) : null}
       </div>
       {/* steer 注入内联提示（steer_accepted 消费）：3 秒自动消退（组件侧计时消账；
           onDone 用 useCallback 稳定引用——内联箭头每次渲染新函数会重置计时器） */}
@@ -446,7 +491,7 @@ function ChatInner(props: { sessionId: string }) {
           就地更新），卡片挂消息流 map 渲染——树形聚合最小形态 */}
       {subagentsEnabled
         ? Object.values(state.subagents).map((snap) => (
-            <SubagentCard key={snap.id} subagent={snap} />
+            <SubagentCard key={snap.id} subagent={snap} onOpenTools={openSubagentPanel} />
           ))
         : null}
       {/* 交互生命周期卡在消息流内呈现（MessageList → InteractionCard）：pending
