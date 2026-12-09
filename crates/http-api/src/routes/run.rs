@@ -346,6 +346,56 @@ impl agent::EventSink for BusSink {
     }
 }
 
+/// 会话事件流订阅（F2 分屏面板增流）：GET /api/sessions/{id}/events/stream ——
+/// bus 会话频道**直通 SSE**（纯增量：订阅时刻起的新事件实时下发）。与
+/// [`run_stream`] 的差异：无 RunRegistry 活跃判定（子会话频道没有 attended run
+/// 簿记——子 run 不注册 registry，活跃判定只会立即 EOF）、无终态关流（子会话
+/// 频道没有 run 终态帧——客户端断连经桥接发送失败退出，与
+/// run_stream 无活跃 run 分支同款通道生命周期）。归属校验同 run_stream
+/// （ensure_access 只读探针）；数据源 = run handler 发布面 + goal worker
+/// forwarder 子会话轮工具事件转发（server-core BusRunEventForwarder）。
+/// 帧名同全局 SSE 协议（serde tag="type"——变体族零扩展）。
+pub async fn events_stream(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(e) = ensure_access(&state, &p, id).await {
+        return error_response(e, &new_trace_id());
+    }
+    let bus_rx = match state.bus.subscribe_session(id).await {
+        Ok(rx) => rx,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    // 直通桥接（无终态判定/清理——订阅通道随 rx drop 而自退）
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<wire::SseEvent>(64);
+    tokio::spawn(async move {
+        let mut rx = bus_rx;
+        while let Some(ev) = rx.recv().await {
+            if tx.send(ev).await.is_err() {
+                break; // SSE 客户端断连（响应体提前 drop）
+            }
+        }
+    });
+    let stream = ReceiverStream::new(out_rx).map(|ev| {
+        let value = serde_json::to_value(&ev).unwrap_or_default();
+        let name = value["type"].as_str().unwrap_or("message").to_string();
+        Ok::<_, Infallible>(SseFrame::default().event(name).data(value.to_string()))
+    });
+    let mut resp = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response();
+    resp.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    resp
+}
+
 /// bus 接收器 → SSE 帧流。终态事件（RunFinished/RunError/RunInterrupted）下发后主动
 /// 关流并清理注册表——bus 订阅通道常开（broadcast 语义），不主动关流消费端将永不
 /// EOF；终态帧本身仍下发（桥接任务 break 前完成 send）。事件名取 serde tag="type"

@@ -119,6 +119,12 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         .route("/api/sessions/{id}/steer", post(routes::run::steer))
         .route("/api/sessions/{id}/cancel", post(routes::run::cancel))
         .route("/api/sessions/{id}/events", get(routes::sessions::events))
+        // 会话事件流订阅（F2 分屏面板增流）：bus 频道直通 SSE——无 RunRegistry
+        // 活跃判定/终态关流（子会话频道没有 run 终态帧），客户端断连自退
+        .route(
+            "/api/sessions/{id}/events/stream",
+            get(routes::run::events_stream),
+        )
         // goal 回读与恢复（Task 9：goals 表唯一事实源 GET 回读 + PATCH 恢复续跑；
         // goal 未装配时端点兜底 404，见 routes::goals 模块注释）
         .route(

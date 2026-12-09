@@ -922,18 +922,29 @@ struct BusRunEventForwarder {
 #[async_trait::async_trait]
 impl goal::RunEventForwarder for BusRunEventForwarder {
     async fn on_event(&self, ctx: &goal::RunContext, event: &adk_core::Event) -> AppResult<()> {
-        // 子 run 运行期快照节流推送（评审 I-5）——先于既有转发：子会话轮
-        // session_id 带 `subagent-` 前缀，下方业务 UUID 解析本就静默早退
+        // 子 run 运行期快照节流推送（评审 I-5）——先于既有转发
         if let Some(progress) = &self.progress {
             progress.push_if_due(ctx, event);
         }
-        // 会话定位（无人值守 run 必绑会话；缺/非法 UUID 静默跳过——不可达路径防御）
-        let Some(session_id) = ctx
-            .session_id
-            .as_deref()
-            .and_then(|s| uuid::Uuid::parse_str(s).ok())
-        else {
-            return Ok(());
+        // 会话定位（F2 分屏增流）：两类形态——
+        // · 普通无人值守轮：session_id 为业务 UUID，三类变体发布到本会话频道；
+        // · 子会话轮（`subagent-{uuid}` 前缀）：工具事件（ToolCallStarted/
+        //   ToolCallFinished）发布到剥前缀后的**子会话频道**——分屏面板
+        //   events/stream 订阅源（协议零扩展：变体族复用，寻址换频道）。文本/
+        //   审批类不转发（无人值守轮正文可视化以 goal 卡为主、子会话审批经父
+        //   频道 SubagentWaitingApproval 卡承载——面板只读不挂交互）。
+        // · 两者皆非（缺/非法）：静默跳过（不可达路径防御）。
+        let raw_session = ctx.session_id.as_deref().unwrap_or_default();
+        let session_id = uuid::Uuid::parse_str(raw_session).ok();
+        // 业务 UUID 解析失败才试子会话前缀形态（两类互斥——`subagent-{uuid}`）
+        let Some(session_id) = session_id else {
+            let Some(child) = raw_session
+                .strip_prefix("subagent-")
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+            else {
+                return Ok(());
+            };
+            return self.forward_child_tools(child, ctx, event).await;
         };
         let mut deltas = adk_core::EventTextDeltas::default();
         for outbound in agent::translate::plan(event, &ctx.run_id, &mut deltas, 0, None) {
@@ -1006,6 +1017,34 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
                     }
                 });
             }
+        }
+        Ok(())
+    }
+}
+
+impl BusRunEventForwarder {
+    /// 子会话轮工具事件转发（F2 分屏增流）：翻译后只取 ToolCallStarted/
+    /// ToolCallFinished，发布到子会话频道（child）——分屏面板经 events/stream
+    /// 订阅增量 upsert。与普通轮同款翻译调用（plan 按事件独立，临时状态零
+    /// 泄漏）；发布失败上抛由 goal worker notify 兜底（warn 不中断 run）。
+    async fn forward_child_tools(
+        &self,
+        child: uuid::Uuid,
+        ctx: &goal::RunContext,
+        event: &adk_core::Event,
+    ) -> AppResult<()> {
+        let mut deltas = adk_core::EventTextDeltas::default();
+        for outbound in agent::translate::plan(event, &ctx.run_id, &mut deltas, 0, None) {
+            let Some(sse) = outbound.sse else {
+                continue;
+            };
+            if !matches!(
+                sse,
+                wire::SseEvent::ToolCallStarted { .. } | wire::SseEvent::ToolCallFinished { .. }
+            ) {
+                continue;
+            }
+            self.bus.publish_session_event(child, sse).await?;
         }
         Ok(())
     }
@@ -4293,6 +4332,92 @@ mod tests {
         assert!(
             drained.is_err(),
             "失败响应不应产 ArtifactCreated，实际收到 {:?}",
+            drained.ok().flatten()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 子会话轮工具事件转发（F2 分屏增流）：session_id 带 `subagent-` 前缀 →
+    // 工具事件发布到剥前缀后的子会话频道（events/stream 订阅源）；普通轮行为
+    // 不变（发布到本会话频道——产物桥测试已锁）
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn forwarder_publishes_child_tools_to_child_channel() {
+        let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
+        let child = uuid::Uuid::now_v7();
+        let forwarder = BusRunEventForwarder {
+            bus: bus.clone(),
+            progress: None,
+            artifacts: None, // 桥旁路——子会话轮产物不挂（F3 裁量，本测面只锁转发）
+            transcript: transcript::TranscriptStore::new(
+                db_core::Database::test_sqlite()
+                    .await
+                    .unwrap_or_else(|e| panic!("夹具失败：{e:?}")),
+                storage::ObjectStorage::new(&config::StorageSection::default())
+                    .unwrap_or_else(|e| panic!("存储构造失败：{e}")),
+            ),
+            workspace_root: std::env::temp_dir(),
+        };
+        // 子会话频道订阅（面板视角）+ 潜在父频道（负例观察——父 UUID 与 child 不同）
+        let mut rx = bus
+            .subscribe_session(child)
+            .await
+            .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+        let parent = uuid::Uuid::now_v7();
+        let mut parent_rx = bus
+            .subscribe_session(parent)
+            .await
+            .unwrap_or_else(|e| panic!("订阅失败：{e}"));
+        let ctx = goal::RunContext {
+            run_id: "child-run-f2".into(),
+            goal_id: None,
+            tenant_id: None,
+            user_id: uuid::Uuid::now_v7().to_string(),
+            session_id: Some(format!("subagent-{child}")),
+            source: None,
+        };
+        // 两个工具事件（call + result 两 parts 各一事件）
+        forwarder
+            .on_event(&ctx, &tool_call_event())
+            .await
+            .unwrap_or_else(|e| panic!("on_event 失败：{e}"));
+        let frame = wait_frame(&mut rx, 5).await;
+        assert!(
+            matches!(frame, wire::SseEvent::ToolCallStarted { .. }),
+            "子会话频道应收 ToolCallStarted，实际 {frame:?}"
+        );
+        forwarder
+            .on_event(&ctx, &write_file_event("call-f2"))
+            .await
+            .unwrap_or_else(|e| panic!("on_event 失败：{e}"));
+        let frame = wait_frame(&mut rx, 5).await;
+        assert!(
+            matches!(frame, wire::SseEvent::ToolCallFinished { .. }),
+            "子会话频道应收 ToolCallFinished，实际 {frame:?}"
+        );
+        // 文本事件不转发（面板只取工具链——无人值守轮正文可视化以 goal 卡为主）
+        let mut text_ev = adk_core::Event::new("child-run-f2");
+        text_ev.llm_response = adk_core::LlmResponse::new(
+            adk_core::Content::new("model").with_text("子会话正文——不转发"),
+        );
+        forwarder
+            .on_event(&ctx, &text_ev)
+            .await
+            .unwrap_or_else(|e| panic!("on_event 失败：{e}"));
+        // 审批类不转发（子会话审批经父频道 SubagentWaitingApproval 卡承载）
+        let drained = tokio::time::timeout(std::time::Duration::from_millis(400), rx.recv()).await;
+        assert!(
+            drained.is_err(),
+            "文本/审批类不应转发子会话频道，实际收到 {:?}",
+            drained.ok().flatten()
+        );
+        // 父频道零收（子会话轮不污染父频道——SubagentRunning 快照面另行承担）
+        let drained =
+            tokio::time::timeout(std::time::Duration::from_millis(400), parent_rx.recv()).await;
+        assert!(
+            drained.is_err(),
+            "子会话轮工具事件不应发布父频道，实际收到 {:?}",
             drained.ok().flatten()
         );
     }

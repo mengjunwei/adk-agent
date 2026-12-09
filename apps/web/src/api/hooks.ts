@@ -148,18 +148,29 @@ function closeDanglingRunningTurnHead(items: UiItem[]): UiItem[] {
 }
 
 /**
- * 子会话事件装载 hook（分屏交互批）：右侧子会话面板的数据源。挂载/childSessionId
- * 变更 GET `/api/sessions/{childUuid}/events?cursor=` 一次（childUuid = 快照
- * sessionId 剥 `subagent-` 前缀——http-api 会话域 Path<Uuid> 不识别前缀，c125be1
- * 链接批实证），行经 replayToItems 派生为 UI 项（与父会话回放同一管线——工具卡/
- * 报告全文同形态渲染）。childSessionId=null（面板关闭）不请求。
+ * 子会话事件装载 + 实时增流 hook（F2 分屏面板 SSE 增流）：右侧子会话面板的
+ * 数据源。挂载/childSessionId 变更 GET `/api/sessions/{childUuid}/events?cursor=`
+ * 游标循环拉全快照（childUuid = 快照 sessionId 剥 `subagent-` 前缀——http-api
+ * 会话域 Path<Uuid> 不识别前缀，c125be1 链接批实证），行经 replayToItems 派生
+ * 为 UI 项（与父会话回放同一管线——工具卡/报告全文同形态渲染）。
+ * childSessionId=null（面板关闭）不请求不订阅。
  *
- * 装载结果带 childSessionId 键（useSession 装载键判别同款口径）：切换/首拉未回包
- * 时渲染期判失配 → 空内容 + loading（旧面板内容不闪现，effect 内无同步 setState
- * ——react-hooks/set-state-in-effect 纪律）。装载为游标循环拉全快照（评审 I-1：
- * 单页 200 窗截断尾部报告行——148b576 落库的 assistant 报告行必达）：nextCursor
- * 透传续拉至空页。子代理运行中打开面板不实时增流，刷新/重开面板重拉兜底；SSE
- * run/stream 增量订阅为增强项另行排期（登记）。
+ * **实时增流（F2，登记项落地）**：GET /api/sessions/{childUuid}/events/stream
+ * 订阅子会话频道（bus 直通 SSE——后端 forwarder 子会话轮工具事件转发面），
+ * tool_call_started/finished 事件增量 upsert 进 items（MessageList 复用渲染零
+ * 改动）。时序裁决「订阅先于装载」：订阅先挂（事件先缓冲），快照装载完成后
+ * 缓冲一次性 flush——装载 GET 与订阅建立之间的事件零丢失（run_stream 恢复链
+ * 同款反向时序论证）；装载终态（成功/失败）后转 live 模式直达。装载失败时
+ * 缓冲增量仍可见（有总比无好）。
+ * 子会话审批/文本不进面板（面板只读——审批经父频道 SubagentWaitingApproval 卡
+ * 承载）；面板头状态 live 由父会话 SSE（subagent_running v6 变体经父 reducer
+ * upsert）承担——本 hook 不重复处理快照类变体。
+ *
+ * 装载结果带 childSessionId 键（useSession 装载键判别同款口径）：切换/首拉未
+ * 回包时渲染期判失配 → 空内容 + loading（旧面板内容不闪现，effect 内无同步
+ * setState——react-hooks/set-state-in-effect 纪律）。装载为游标循环拉全快照
+ * （评审 I-1：单页 200 窗截断尾部报告行——148b576 落库的 assistant 报告行
+ * 必达）：nextCursor 透传续拉至空页。
  */
 export function useSubagentEvents(
   client: ApiClient,
@@ -176,6 +187,42 @@ export function useSubagentEvents(
     // 剥前缀寻址（subagent-{uuid} → {uuid}）：带前缀装载 404 实证
     const childUuid = childSessionId.replace(/^subagent-/, '');
     let alive = true;
+    const controller = new AbortController();
+    // ① 增量订阅（先于装载 GET——窗口期事件先缓冲，装载终态后 flush）
+    const buffer: SseEvent[] = [];
+    let hydrated = false;
+    const applyIncrement = (ev: SseEvent) => {
+      setLoaded((prev) => {
+        // 键失配（切换在途）丢弃——旧订阅的迟到事件不进新面板
+        if (prev.sid !== childSessionId) return prev;
+        const items = upsertToolEvent(prev.items, ev);
+        return items === prev.items ? prev : { ...prev, items };
+      });
+    };
+    const bufferToUi = (): UiItem[] => {
+      let items: UiItem[] = [];
+      for (const ev of buffer.splice(0)) items = upsertToolEvent(items, ev);
+      return items;
+    };
+    void (async () => {
+      try {
+        await client.sseFetch(`/api/sessions/${childUuid}/events/stream`, {
+          signal: controller.signal,
+          onEvent: (ev) => {
+            // 面板只取工具链（文本/审批/快照类变体不进面板——见 hook 注释裁决）
+            if (ev.type !== 'tool_call_started' && ev.type !== 'tool_call_finished') return;
+            if (!hydrated) {
+              buffer.push(ev);
+            } else {
+              applyIncrement(ev);
+            }
+          },
+        });
+      } catch {
+        // 订阅失败静默：快照兜底（断连后刷新/重开面板重拉；恢复链不阻断面板）
+      }
+    })();
+    // ② 快照装载（游标循环拉全）→ 终态后缓冲 flush + live 模式
     void (async () => {
       try {
         // 游标循环拉全（评审 I-1）：单页默认 200 条窗，子会话中长任务的工具流行
@@ -196,19 +243,26 @@ export function useSubagentEvents(
           cursor = next;
         }
         if (!alive) return;
+        // 缓冲 flush（订阅先行的窗口期增量）+ 悬挂 running 头收尾（Q4）——
+        // 增量工具卡排在回放项之后（时序即到达序）
+        const buffered = bufferToUi();
+        hydrated = true;
         setLoaded({
           sid: childSessionId,
-          items: closeDanglingRunningTurnHead(replayToItems(all)),
+          items: closeDanglingRunningTurnHead([...replayToItems(all), ...buffered]),
           failed: false,
           loading: false,
         });
       } catch {
         if (!alive) return;
-        setLoaded({ sid: childSessionId, items: [], failed: true, loading: false });
+        const buffered = bufferToUi();
+        hydrated = true;
+        setLoaded({ sid: childSessionId, items: buffered, failed: true, loading: false });
       }
     })();
     return () => {
       alive = false;
+      controller.abort();
     };
   }, [client, childSessionId]);
   // 面板关闭态：零请求零内容
@@ -216,6 +270,54 @@ export function useSubagentEvents(
   // 键失配（首拉/切换在途——装载结果属于别的子会话）：空内容 + loading 骨架
   if (loaded.sid !== childSessionId) return { items: [], loading: true, failed: false };
   return { items: loaded.items, loading: loaded.loading, failed: loaded.failed };
+}
+
+/**
+ * 子会话面板工具事件增量 upsert（F2）：tool_call_started 建运行卡（同 callId
+ * 已有卡——回放快照已含该调用——跳过防双卡）；tool_call_finished 按 callId
+ * 更新终态（无 started 卡则直接建终态卡——快照装载期只落了 result 行的旧会话
+ * 形态）。返回原数组 = 无变化（引用相等短路 setState）。id 用 `sub-{callId}`
+ * 前缀命名空间隔离回放卡（`t-{idx}-{callId}`）——React key 面唯一。
+ */
+function upsertToolEvent(items: UiItem[], ev: SseEvent): UiItem[] {
+  if (ev.type === 'tool_call_started') {
+    if (items.some((it) => it.kind === 'tool' && it.callId === ev.callId)) return items;
+    return [
+      ...items,
+      {
+        kind: 'tool',
+        id: `sub-${ev.callId}`,
+        callId: ev.callId,
+        tool: ev.tool,
+        status: 'running',
+        summary: '',
+      },
+    ];
+  }
+  if (ev.type === 'tool_call_finished') {
+    const status = ev.isError ? ('failed' as const) : ('ok' as const);
+    const exists = items.some((it) => it.kind === 'tool' && it.callId === ev.callId);
+    if (!exists) {
+      return [
+        ...items,
+        {
+          kind: 'tool',
+          id: `sub-${ev.callId}`,
+          callId: ev.callId,
+          tool: ev.tool,
+          status,
+          summary: ev.summary,
+          response: ev.response,
+        },
+      ];
+    }
+    return items.map((it) =>
+      it.kind === 'tool' && it.callId === ev.callId
+        ? { ...it, status, summary: ev.summary, response: ev.response }
+        : it,
+    );
+  }
+  return items;
 }
 
 export interface UseRunStreamResult {
