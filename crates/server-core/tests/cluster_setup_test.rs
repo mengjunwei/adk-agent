@@ -346,6 +346,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         wait_expires_secs: 3600,
         run_budget: GoalRunBudget::default(),
         empty_run_blocked_threshold: 3,
+        verify_every_rounds: 5,
     };
     let cfg = config::AppConfig {
         goal: Some(section),

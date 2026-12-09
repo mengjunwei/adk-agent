@@ -56,6 +56,7 @@ fn goal_enabled_section() -> GoalSection {
         wait_expires_secs: 3600,
         run_budget: GoalRunBudget::default(),
         empty_run_blocked_threshold: 3,
+        verify_every_rounds: 5,
     }
 }
 

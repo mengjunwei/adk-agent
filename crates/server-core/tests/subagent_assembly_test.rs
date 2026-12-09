@@ -518,6 +518,7 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
         wait_expires_secs: 3600,
         run_budget: config::GoalRunBudget::default(),
         empty_run_blocked_threshold: 3,
+        verify_every_rounds: 5,
     };
     let cfg = config::AppConfig {
         goal: Some(goal_section),
