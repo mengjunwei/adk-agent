@@ -47,16 +47,30 @@ function AttachmentLightbox(props: { att: MessageAttachment; onClose(): void }) 
 /** 子代理行式条目（参照实现形态——正文流内嵌独立行）：状态图标（终态✓/失败错误/
  * 运行旋转/排队灰点）+ 子代理名（着色）+ 任务描述（灰字 truncate，title 悬浮全文）。
  * 无气泡壳无 border——直接排消息流（参照实现形态：icon + 名称 + 灰描述）。 */
-function SubagentEntryRow(props: { notice: SubagentNotice }) {
+function SubagentEntryRow(props: {
+  notice: SubagentNotice;
+  onOpenSubagentEntry?(notice: SubagentNotice): void;
+}) {
   const { notice } = props;
   const meta =
     SUBAGENT_STATUS_META[notice.status] ?? { icon: null as React.ReactNode | null, cls: 'text-[var(--muted)]' };
   const desc = notice.body.trim().split(/\r?\n/)[0] || notice.name;
+  const clickable = Boolean(props.onOpenSubagentEntry);
   return (
     <div
-      className="my-0.5 flex min-w-0 items-center gap-2 py-0.5"
+      className={`my-0.5 flex min-w-0 items-center gap-2 py-0.5${clickable ? ' cursor-pointer rounded-[var(--radius-sm)] px-1 py-1 hover:bg-[var(--hover-bg,rgba(0,0,0,0.03))]' : ''}`}
       data-testid="subagent-entry-row"
       title={notice.body.trim()}
+      onClick={clickable ? () => props.onOpenSubagentEntry?.(notice) : undefined}
+      role={clickable ? 'button' : undefined}
+      tabIndex={clickable ? 0 : undefined}
+      onKeyDown={
+        clickable
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') props.onOpenSubagentEntry?.(notice);
+            }
+          : undefined
+      }
     >
       {meta.icon ? (
         <span className={`flex shrink-0 items-center ${meta.cls}`}>{meta.icon}</span>
@@ -197,7 +211,12 @@ function CopyButton(props: { text: string; align?: 'end' | 'start' }) {
   );
 }
 
-export function MessageBubble(props: { item: MessageItem }) {
+export function MessageBubble(props: {
+  item: MessageItem;
+  /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
+   *  缺省只读 */
+  onOpenSubagentEntry?(notice: SubagentNotice): void;
+}) {
   const { item } = props;
   // 子代理通知行（回放 user 行与实时 SSE user 消息同源收口——本组件是全部
   // message 行的唯一渲染路径）：胶囊组重构批裁定——通知行不再出独立卡（
@@ -209,7 +228,7 @@ export function MessageBubble(props: { item: MessageItem }) {
     // 无气泡壳——用户裁定对齐；胶囊批曾整行归隐，回归为轻量行式）
     const subNotice = parseSubagentNotice(item.text);
     if (subNotice) {
-      return <SubagentEntryRow notice={subNotice} />;
+      return <SubagentEntryRow notice={subNotice} onOpenSubagentEntry={props.onOpenSubagentEntry} />;
     }
     // 留言板摘要信封剥离（终验 D-2）：digest 是系统给模型的引导信息（resume 轮
     // board 消费端注入，落库与用户文本无分隔拼接）——照常渲染会以用户口吻气泡

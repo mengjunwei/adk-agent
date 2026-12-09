@@ -55,7 +55,7 @@ export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
   const running = props.snapshot?.status === 'running';
   return (
     <aside
-      className="flex w-[42%] min-w-[320px] max-w-[620px] shrink-0 flex-col border-l-2 border-[var(--border)] bg-[var(--tool-inset-bg)] shadow-[-6px_0_16px_rgba(0,0,0,0.06)]"
+      className="flex w-[42%] min-w-[320px] max-w-[620px] shrink-0 flex-col border-l-[3px] border-[var(--border-hover)] bg-[var(--tool-inset-bg)] shadow-[-8px_0_20px_rgba(0,0,0,0.08)]"
       data-testid="subagent-panel"
       data-status={props.snapshot?.status ?? 'unknown'}
       aria-label="子会话工具流面板"

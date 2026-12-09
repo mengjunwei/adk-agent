@@ -527,6 +527,15 @@ function ChatInner(props: { sessionId: string }) {
           // 错误条重试（对齐参照实现 Z8）：语义 = resume run（空文本恢复——与审批
           // 回填恢复链同款）；resume SSE 错误兜底吞掉不阻断 UI
           onErrorRetry={() => void run.start('').catch(() => {})}
+          // 行式条目点击 → 匹配快照开分屏（notice.runId ↔ 快照 sessionId 后缀
+          // 同源——notice 无 sessionId 字段，runId 与快照 sessionId 由 launch
+          // 关联）；未匹配（快照表空/历史回放）静默忽略
+          onOpenSubagentEntry={(notice) => {
+            const snap = subagentList.find(
+              (s) => s.sessionId.endsWith(notice.runId) || notice.runId.endsWith(s.sessionId.replace('subagent-', '')),
+            );
+            if (snap) openSubagentPanel(snap);
+          }}
         />
         {childSessionId ? (
           <SubagentSessionPanel

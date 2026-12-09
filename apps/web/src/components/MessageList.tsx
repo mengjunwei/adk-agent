@@ -64,9 +64,18 @@ function Row(props: {
   onDecision?(allow: boolean, remember?: RememberRequest): void;
   onAnswer?(answer: string, opts?: { declined?: boolean }): Promise<void>;
   onErrorRetry?: () => void;
+  /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
+   *  缺省行只读不可点 */
+  onOpenSubagentEntry?(notice: import('@/utils/subagentNotice').SubagentNotice): void;
 }) {
   const { item } = props;
-  if (item.kind === 'message') return <MessageBubble item={item} />;
+  if (item.kind === 'message')
+    return (
+      <MessageBubble
+        item={item}
+        onOpenSubagentEntry={props.onOpenSubagentEntry}
+      />
+    );
   if (item.kind === 'tool') return <ToolCard item={item} />;
   if (item.kind === 'artifact') return <ArtifactCard item={item} />;
   if (item.kind === 'turn_head') {
@@ -213,6 +222,9 @@ export function MessageList(props: {
   /** run_error 行重试回调（对齐参照实现 Z8：语义=resume run 空文本恢复，与审批
    * 回填恢复链同款；缺省不渲染重试钮——纯历史浏览无运行通道时不误导） */
   onErrorRetry?: () => void;
+  /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
+   *  缺省行只读不可点 */
+  onOpenSubagentEntry?(notice: import('@/utils/subagentNotice').SubagentNotice): void;
   /** 流尾插槽（分屏面板渲染适配批）：渲染在虚拟化消息流末尾、随流滚动——
    * 宿主页（ChatPage）挂活跃聚合胶囊与子代理来源标注条目（"挂消息流尾部"
    * 的字面落位——此前挂在页面根 flex-col 直下，数千字条目把消息区行挤塌
@@ -475,6 +487,7 @@ export function MessageList(props: {
                         : undefined
                     }
                     onErrorRetry={props.onErrorRetry}
+                    onOpenSubagentEntry={props.onOpenSubagentEntry}
                   />
                 )}
               </EnterGate>
