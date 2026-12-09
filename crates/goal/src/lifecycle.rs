@@ -108,6 +108,132 @@ pub fn round_budget(goal: &GoalSnapshot, cfg: &GoalWorkerConfig) -> RunBudget {
 /// [`GoalStatus::Complete`] 停链（模型可宣告完成的单一出口）。
 pub const GOAL_COMPLETE_PREFIX: &str = "GOAL_COMPLETE:";
 
+/// GOAL_COMPLETE 前缀检测 + 摘要提取（Q4 放宽）：剥前导空白与 markdown 加粗
+/// 包裹（**GOAL_COMPLETE:** 变体——开闭两侧）后大小写不敏感匹配前缀，返回剥
+/// 前缀后的摘要文本；非宣告文本 None。保守方向不变——仍锚定文本开头，不做
+/// 全文搜索（前缀是保留字面量，正文提及不触发）。字节层比较的 UTF-8 边界
+/// 安全同 [`goal_verdict`]：前缀全 ASCII，逐字节相等时切片恰在字符边界。
+#[must_use]
+pub fn goal_complete_summary(final_text: &str) -> Option<&str> {
+    let head = final_text.trim_start();
+    let head = head.strip_prefix("**").map_or(head, str::trim_start);
+    let bytes = head.as_bytes();
+    let prefix = GOAL_COMPLETE_PREFIX.as_bytes();
+    if bytes.len() < prefix.len() || !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = &head[prefix.len()..];
+    // 闭合加粗（**GOAL_COMPLETE:** 摘要——前缀后紧跟 **）
+    let rest = rest.strip_prefix("**").unwrap_or(rest);
+    Some(rest.trim())
+}
+
+/// 校验轮判定协议前缀（F1 goal 校验轮）：校验轮（独立判定步骤，非执行轮）的
+/// prompt 要求模型复核目标达成与否并以 `GOAL_VERDICT: complete` /
+/// `GOAL_VERDICT: incomplete` 开头输出结构化判定。与 GOAL_COMPLETE 显式协议
+/// 互补：协议是模型自宣告短路（模型主动说完成），校验轮是判定层（模型没说
+/// 完成但目标实际已达成/已不可推进——防"非空输出原地打转"的空转漏网：
+/// 连击保护只计零进展轮，非空文本轮判不出完成）。
+pub const GOAL_VERDICT_PREFIX: &str = "GOAL_VERDICT:";
+
+/// 校验轮判定解析（F1，鲁棒口径）：final_text 剥 markdown 包裹（``` 代码栅栏/
+/// 粗体星号）与首尾空白后大小写不敏感匹配 `GOAL_VERDICT:` 前缀，取后继首个
+/// token 判 complete（true）/ incomplete（false）；非校验轮文本 / 前缀缺席 /
+/// 判定词不可识别（如 "unknown"）一律 None——调用方保守按未完成续跑（解析
+/// 失败不停链，下轮可再校验）。GOAL_VERDICT 之外的判定表达（"是的完成了"）
+/// 不识别——协议面收敛单出口，与 GOAL_COMPLETE 检测同风格。
+///
+/// 与 GOAL_COMPLETE 检测的差异（Q4 登记的保守方向不外扩）：GOAL_COMPLETE 是
+/// 已上线协议（检测保持现状不动）；本解析为新增面，直接做大小写/markdown
+/// 容错——校验轮是程序发起的判定调用，模型输出形态可控性更高，容错零歧义。
+#[must_use]
+pub fn goal_verdict(final_text: &str) -> Option<bool> {
+    // 剥 markdown 包裹：代码栅栏 ```（前导/尾随）、粗体 **、首尾空白
+    let cleaned = final_text
+        .trim()
+        .trim_matches('`')
+        .trim()
+        .trim_start_matches("**")
+        .trim_end_matches("**")
+        .trim();
+    // 大小写不敏感剥前缀（字节层面比较——UTF-8 切片边界安全：前缀全 ASCII，
+    // 逐字节相等时 head 长度恰在字符边界）
+    let bytes = cleaned.as_bytes();
+    let head = GOAL_VERDICT_PREFIX.as_bytes();
+    if bytes.len() < head.len() || !bytes[..head.len()].eq_ignore_ascii_case(head) {
+        return None;
+    }
+    let rest = &cleaned[head.len()..];
+    // 前缀后继首个词（冒号后可带空白/标点）判定
+    let verdict = rest
+        .trim_start_matches([':', ' ', '\t'])
+        .trim()
+        .split([' ', '\n', ',', '。', '.', ';'])
+        .find(|w| !w.is_empty())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match verdict.as_str() {
+        "complete" | "completed" => Some(true),
+        "incomplete" | "not_complete" | "not_completed" => Some(false),
+        _ => None,
+    }
+}
+
+/// 校验轮 prompt（纯函数，F1）：objective + 预算态 + 上一轮摘要 → 独立复核
+/// 判定指令。校验轮是判定步骤不是执行轮——明确要求模型**不做新任务**、只复核
+/// 目标达成与否，输出结构化判定。模型可见文本英文（continuation_prompt 同
+/// 口径——fff7bf5 用户拍板）。
+#[must_use]
+pub fn verification_prompt(goal: &GoalSnapshot, last_result: Option<&str>) -> String {
+    let mut prompt = format!(
+        "[Unattended verification round] Independently review whether the following \
+         objective has been achieved. Do NOT execute any new tasks or tool calls; \
+         only inspect the session context and the previous round result.\nObjective: {}\n\
+         Progress: {} tokens consumed",
+        goal.objective, goal.tokens_used
+    );
+    if let Some(token_budget) = goal.token_budget {
+        let remaining = (token_budget - goal.tokens_used).max(0);
+        prompt.push_str(&format!("; {remaining} tokens of budget remaining"));
+    }
+    if let Some(last) = last_result.filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!("\nPrevious round result: {last}"));
+    }
+    prompt.push_str(
+        "\nYou MUST start your final answer with either \"GOAL_VERDICT: complete\" \
+         (the objective is achieved, or it is confirmed impossible to advance \
+         further with the available tools) or \"GOAL_VERDICT: incomplete\" (the \
+         objective is not yet achieved and can still be advanced), followed by a \
+         one-sentence justification.",
+    );
+    prompt
+}
+
+/// 校验轮触发判定（F1，编排侧续跑入队前）：`verify_every_rounds = 0` 恒 false
+/// （禁用）；否则两条件任一命中——① 轮次：下一轮序号（`run_seq + 1`，bump 前
+/// 的快照口径）恰为 N 的倍数；② 预算水位：有 token_budget 且剩余 ≤25%（预算
+/// 快耗尽时先校验再续跑——校验轮是轻调用，避免预算烧完仍在打转）。
+#[must_use]
+pub fn should_verify(goal: &GoalSnapshot, verify_every_rounds: u32) -> bool {
+    if verify_every_rounds == 0 {
+        return false;
+    }
+    let n = i64::from(verify_every_rounds);
+    let next_seq = goal.run_seq + 1;
+    if next_seq % n == 0 {
+        return true;
+    }
+    if let Some(token_budget) = goal.token_budget
+        && token_budget > 0
+    {
+        let remaining = (token_budget - goal.tokens_used).max(0);
+        // 剩余 ≤ 预算的 25%（i64 全程无溢出：used ≤ budget 时差值 ≤ budget；
+        // used 超预算时 remaining=0 恒命中——预算已尽，校验轮收口合理）
+        return remaining * 4 <= token_budget;
+    }
+    false
+}
+
 /// 续跑 prompt（纯函数）：objective + 状态/剩余预算提示 + 上一轮摘要。
 /// 首轮与续跑轮同构（无上一轮结果时省略摘要段）。
 /// 模型可见文本英文（fff7bf5 用户拍板——终审 I-1：原中文模板违反口径）。
@@ -406,14 +532,33 @@ impl GoalLifecycle {
         crate::worker::approval_expiry(self.cfg.wait_until_secs)
     }
 
-    /// 入队一轮续跑 run：run_seq 递增（幂等键成分，仅 active 可 bump）→
-    /// 单轮预算取窄 → `NewRun`（input 携带 snake_case `goal_id`/`tenant_id`/
-    /// `text` 与 runLimits；`concurrency_key` 同会话串行）。返回 run_id。
+    /// 入队一轮常规续跑 run（校验标记恒 false——F1 校验轮经
+    /// [`Self::enqueue_round_with`] 显式换装）。返回 run_id。
     ///
     /// # Errors
     ///
     /// goal 非 active（`Conflict`）/ 行已被新目标覆盖（`Conflict`）/ store 写失败。
     pub async fn enqueue_round(&self, goal: &GoalSnapshot, prompt: String) -> AppResult<String> {
+        self.enqueue_round_with(goal, prompt, false).await
+    }
+
+    /// 入队一轮续跑 run（带校验标记，F1）：`verify=true` 时 input 携带
+    /// `verify` 布尔——worker pump 终态经 finish result 回传，on_finished 据此
+    /// 判定校验轮分支（verdict 分派）。run_seq 递增（幂等键成分，仅 active 可
+    /// bump）→ 单轮预算取窄 → `NewRun`（input 携带 snake_case `goal_id`/
+    /// `tenant_id`/`text` 与 runLimits；`concurrency_key` 同会话串行）。
+    /// 校验轮同受单轮预算取窄与 goal 累计记账约束（消耗计入 goal 预算——
+    /// 校验轮是普通 run，非旁路调用）。
+    ///
+    /// # Errors
+    ///
+    /// goal 非 active（`Conflict`）/ 行已被新目标覆盖（`Conflict`）/ store 写失败。
+    pub async fn enqueue_round_with(
+        &self,
+        goal: &GoalSnapshot,
+        prompt: String,
+        verify: bool,
+    ) -> AppResult<String> {
         let goal_uid = parse_uuid(&goal.goal_id, "goal_id")?;
         // 归属解析（GoalSnapshot 不携带 tenant/owner 列——goals JOIN sessions）
         let Some((tenant_id, owner_id)) = self.store.ownership(goal_uid).await? else {
@@ -432,6 +577,7 @@ impl GoalLifecycle {
             "text": prompt,
             "goal_id": goal.goal_id,
             "tenant_id": tenant_id.to_string(),
+            "verify": verify,
         });
         // 单轮硬顶随 runLimits 走（RunBudget serde camelCase——RunLimits::of_input
         // 的读取口径）；unlimited 时省略键
@@ -520,6 +666,46 @@ impl GoalLifecycle {
     fn emit(&self, goal: &GoalSnapshot) {
         if let Err(error) = self.sink.on_goal_updated(goal) {
             tracing::warn!(error = %error, "GoalEventSink 推送失败（旁路）");
+        }
+    }
+
+    /// 置 complete 三分（评审 I-3 语义收口，GOAL_COMPLETE 显式协议与 F1 校验轮
+    /// 判定共用单一实现）：成功 emit 停链返回 true；CAS 未命中（行已被覆盖/
+    /// 已非 active）停链返回 true——旧 snap 续跑会错发轮次；store Err 不停链
+    /// 返回 false——调用方 fall through 到续跑判定（下轮可重试置 complete），
+    /// 与「下轮续跑判定照常」语义对齐，store 瞬时故障不产生 active 无排队轮死链。
+    async fn try_complete_goal(
+        &self,
+        goal_uid: uuid::Uuid,
+        goal_id: &str,
+        origin: &str,
+        summary: &str,
+    ) -> AppResult<bool> {
+        match self
+            .store
+            .update(goal_uid, None, Some(GoalStatus::Complete), None, Some(goal_id))
+            .await
+        {
+            Ok(Some(completed)) => {
+                tracing::info!(goal_id, summary, "{origin}：goal 置 complete 停链");
+                self.emit(&completed);
+                Ok(true)
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    goal_id,
+                    "{origin}：置 complete 未命中（行已被覆盖/CAS 失配）：停链不续跑"
+                );
+                Ok(true)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    goal_id,
+                    error = %error,
+                    "{origin}：置 complete 失败：本轮按未完成续跑入队（下轮重试置 complete）"
+                );
+                Ok(false)
+            }
         }
     }
 }
@@ -742,67 +928,85 @@ impl RunOutcomeSink for GoalLifecycle {
             return Ok(()); // goal 行已被新目标覆盖（create 覆盖 complete）：停链
         };
         // 续跑判定：Completed 且 active → enqueue 下一轮；其余终态停。
-        // 显式完成协议（追加批 A）优先于续跑：模型以 GOAL_COMPLETE: 开头宣告
-        // 完成（无完成判据目标的空转循环根治）→ 置 complete 停链并推送，不再
-        // enqueue。CAS 以 goal_id 锚定（并发覆盖防线与续跑入队同款）。
+        // 优先级：显式完成协议（追加批 A，模型自宣告）> 校验轮判定（F1，独立
+        // 复核）> 常规续跑。两完成通道 CAS 都以 goal_id 锚定（并发覆盖防线）。
         let final_text = match end {
             RunEnd::Completed(result) => result.get("text").and_then(Value::as_str),
             _ => None,
         };
-        if GoalStatus::parse(&snap.status) == Some(GoalStatus::Active)
-            && final_text.is_some_and(|t| t.trim_start().starts_with(GOAL_COMPLETE_PREFIX))
-        {
-            let summary = final_text
-                .unwrap_or_default()
-                .trim_start()
-                .strip_prefix(GOAL_COMPLETE_PREFIX)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            // 置 complete 三分（评审 I-3）：成功 emit 停链；CAS 未命中（行已被
-            // 覆盖/已非 active）停链——旧 snap 续跑会错发轮次；store Err **不停链**
-            // ——fall through 到下方续跑入队（下轮模型可再次宣告重试置 complete），
-            // 与「下轮续跑判定照常」语义对齐，store 瞬时故障不产生 active 无排队
-            // 轮死链
-            match self
-                .store
-                .update(goal_uid, None, Some(GoalStatus::Complete), None, Some(goal_id))
-                .await
+        let is_active = GoalStatus::parse(&snap.status) == Some(GoalStatus::Active);
+        // a. 显式完成协议：模型以 GOAL_COMPLETE: 开头宣告完成（无完成判据目标的
+        //    空转循环根治）→ 置 complete 停链并推送，不再 enqueue。
+        //    检测放宽（Q4）：大小写变体/markdown 加粗包裹（**GOAL_COMPLETE:**）
+        //    同口径识别——保守方向不变（仍锚定文本开头，不做全文搜索）。
+        if is_active && let Some(summary) = final_text.and_then(goal_complete_summary) {
+            let summary = summary.to_string();
+            if self
+                .try_complete_goal(
+                    goal_uid,
+                    goal_id,
+                    "模型宣告完成（GOAL_COMPLETE 协议）",
+                    &summary,
+                )
+                .await?
             {
-                Ok(Some(completed)) => {
-                    tracing::info!(
-                        goal_id,
-                        summary,
-                        "模型宣告完成（GOAL_COMPLETE 协议）：goal 置 complete 停链"
-                    );
-                    self.emit(&completed);
-                    return Ok(());
+                return Ok(());
+            }
+        }
+        // b. 校验轮判定（F1）：verify 标记轮（enqueue 侧 should_verify 插入的
+        //    独立复核轮，标记经 worker finish result 回传）→ 结构化 verdict 分派：
+        //    complete → 置 complete 停链；incomplete/解析失败 → 保守续跑（失败
+        //    不停链，下轮按触发判定可再校验——判定层单轮误判零死锁）。
+        if is_active
+            && let RunEnd::Completed(result) = end
+            && result.get("verify").and_then(Value::as_bool).unwrap_or(false)
+        {
+            let summary = final_text.unwrap_or_default().chars().take(200).collect::<String>();
+            match final_text.and_then(goal_verdict) {
+                Some(true) => {
+                    if self
+                        .try_complete_goal(
+                            goal_uid,
+                            goal_id,
+                            "校验轮判定完成（goal 校验轮）",
+                            &summary,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
                 }
-                Ok(None) => {
+                Some(false) => {
+                    tracing::info!(goal_id, "校验轮判定未完成：按常规续跑（summary: {summary})");
+                }
+                None => {
                     tracing::warn!(
                         goal_id,
-                        "GOAL_COMPLETE 置 complete 未命中（行已被覆盖/CAS 失配）：停链不续跑"
+                        "校验轮判定解析失败（GOAL_VERDICT 前缀/判定词未命中，保守按未完成续跑）"
                     );
-                    return Ok(());
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        goal_id,
-                        error = %error,
-                        "GOAL_COMPLETE 置 complete 失败：本轮按未完成续跑入队（下轮再宣告重试置 complete）"
-                    );
-                    // 不 return——fall through 续跑判定（评审 I-3：Err 停链死链修复）
                 }
             }
         }
+        // c. 常规续跑判定：Completed 且 active → enqueue 下一轮；should_verify
+        //    命中（每 N 轮/预算水位）插入校验轮（prompt 与 verify 标记换装）。
         if let RunEnd::Completed(result) = end
             && GoalStatus::parse(&snap.status) == Some(GoalStatus::Active)
         {
             let last = result.get("text").and_then(Value::as_str);
-            let prompt = continuation_prompt(&snap, last);
-            match self.enqueue_round(&snap, prompt).await {
+            let verify = should_verify(&snap, self.cfg.verify_every_rounds);
+            let prompt = if verify {
+                tracing::info!(
+                    goal_id,
+                    next_seq = snap.run_seq + 1,
+                    "校验轮触发：下一轮插独立校验轮（每 N 轮/预算水位）"
+                );
+                verification_prompt(&snap, last)
+            } else {
+                continuation_prompt(&snap, last)
+            };
+            match self.enqueue_round_with(&snap, prompt, verify).await {
                 Ok(run_id) => {
-                    tracing::info!(goal_id, run_id, "完成轮续跑：下一轮已入队");
+                    tracing::info!(goal_id, run_id, verify, "完成轮续跑：下一轮已入队");
                 }
                 Err(error) => {
                     // 记账已落库；续跑失败留 active goal 无排队轮（恢复入口挂

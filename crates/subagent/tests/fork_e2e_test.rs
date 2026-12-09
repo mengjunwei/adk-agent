@@ -399,6 +399,7 @@ fn make_worker(rig: &Rig) -> GoalWorker {
         // 夹具未随批——fork e2e 不走审批停靠/治理审计面，None 即本测语境）
         approval_service: None,
         audit: None,
+        verify_every_rounds: 0,
     };
     let sink: Arc<dyn RunOutcomeSink> = Arc::new(SubagentOutcomeSink::new(
         Arc::new(NoopSink),

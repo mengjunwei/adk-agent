@@ -214,7 +214,8 @@ impl Rig {
             activity_hook: None,
             event_forwarder: None,
             approval_service: gate.approval_service(),
-            audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+            audit: None,
+            verify_every_rounds: 0, // F1 goal 校验轮（0 = 禁用——测试既有行为）
         };
         let lifecycle = Arc::new(GoalLifecycle::new(
             goals.clone(),

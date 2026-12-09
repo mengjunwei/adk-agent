@@ -142,6 +142,13 @@ pub struct GoalSection {
     pub run_budget: GoalRunBudget,
     /// 连续零进展轮数阈值：达阈值置 blocked 并停止续跑。
     pub empty_run_blocked_threshold: u32,
+    /// goal 校验轮间隔（F1 goal 校验轮）：每 N 轮续跑插入一次独立校验轮（校验
+    /// prompt 要求模型输出 `GOAL_VERDICT: complete|incomplete` 结构化判定，
+    /// complete 置 complete 停链 / incomplete 续跑）——防"非空输出原地打转"的
+    /// 空转漏网（连击保护只计零进展轮，非空文本轮判不出完成）。0 = 禁用校验轮
+    /// （既有行为）。另有预算水位触发：token_budget 剩余 ≤25% 时无论轮次先校验
+    /// （见 lifecycle::should_verify——两条件任一命中即插校验轮）。
+    pub verify_every_rounds: u32,
 }
 
 impl Default for GoalSection {
@@ -158,6 +165,7 @@ impl Default for GoalSection {
             wait_expires_secs: 3600,
             run_budget: GoalRunBudget::default(),
             empty_run_blocked_threshold: 3,
+            verify_every_rounds: 5,
         }
     }
 }

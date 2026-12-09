@@ -163,7 +163,8 @@ fn make_worker(
         activity_hook: Some(hook),
         event_forwarder: None,
         approval_service: None,
-            audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+            audit: None,
+            verify_every_rounds: 0, // F1 goal 校验轮（0 = 禁用——测试既有行为）
     };
     GoalWorker::new(
         runs.clone() as Arc<dyn DurableRunStore>,

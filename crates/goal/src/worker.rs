@@ -151,6 +151,10 @@ pub struct GoalWorkerConfig {
     /// 经审计适配器落 audit_logs 表。None = 审计旁路（audit feature 关闭/测试
     /// 形态）。直构路径默认 None；装配侧 [`Self::with_audit`] 后置注入。
     pub audit: Option<adk_core::audit_log::AuditTrail>,
+    /// goal 校验轮间隔（F1，lifecycle 编排消费——worker 本体不判轮次）：每 N 轮
+    /// 续跑插入独立校验轮；0 = 禁用。直构路径默认 0（既有行为）；from_section
+    /// 按 `GoalSection::verify_every_rounds` 换算。
+    pub verify_every_rounds: u32,
 }
 
 impl GoalWorkerConfig {
@@ -228,6 +232,8 @@ impl GoalWorkerConfig {
             approval_service: None,
             // 治理审计无配置来源——装配侧 with_audit 注入（对账裁定项二）
             audit: None,
+            // 校验轮间隔换算（F1）：0 = 禁用（配置显式关闭）
+            verify_every_rounds: section.verify_every_rounds,
         })
     }
 
@@ -982,8 +988,15 @@ impl GoalWorker {
             return Ok(end);
         }
 
-        // 正常完成：finish(Completed)。
-        let result = json!({ "text": final_text });
+        // 正常完成：finish(Completed)。verify 标记透传（F1 校验轮）：input 携带的
+        // verify=true 经 result 传 on_finished 编排侧判定校验轮分支（RunContext
+        // 不扩字段——标记只在 Completed 结果面有意义，单面收敛）。
+        let is_verify_round = record
+            .input
+            .get("verify")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let result = json!({ "text": final_text, "verify": is_verify_round });
         self.store
             .finish(&run_id, epoch, RunOutcome::Completed(result.clone()))
             .await

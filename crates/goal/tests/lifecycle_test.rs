@@ -291,7 +291,8 @@ fn lc_cfg() -> GoalWorkerConfig {
         activity_hook: None,
         event_forwarder: None,
         approval_service: None,
-        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+        audit: None,
+        verify_every_rounds: 0, // F1 goal 校验轮（0 = 禁用——测试既有行为）
     }
 }
 
@@ -1366,6 +1367,80 @@ async fn goal_complete_prefix_stops_chain() {
         panic!(
             "GOAL_COMPLETE 收尾应推送 complete 快照，实际 {:?}",
             updates.iter().map(|g| g.status.clone()).collect::<Vec<_>>()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试 16b（Q4 放宽）：GOAL_COMPLETE 检测的大小写/markdown 加粗变体——
+// 纯函数锚（goal_complete_summary）+ 链路锚（**goal_complete:** 宣告置 complete）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn goal_complete_summary_detects_lenient_variants() {
+    use goal::lifecycle::goal_complete_summary;
+    // 标准形态
+    assert_eq!(
+        goal_complete_summary("GOAL_COMPLETE: 目标已达成"),
+        Some("目标已达成")
+    );
+    // 纯前缀（无摘要）
+    assert_eq!(goal_complete_summary("GOAL_COMPLETE:"), Some(""));
+    // 小写变体
+    assert_eq!(
+        goal_complete_summary("goal_complete: 目标完成"),
+        Some("目标完成")
+    );
+    // 加粗包裹（**GOAL_COMPLETE:** 开闭两侧）
+    assert_eq!(
+        goal_complete_summary("**GOAL_COMPLETE:** 目标已达成"),
+        Some("目标已达成")
+    );
+    // 加粗 + 小写 + 前导空白组合
+    assert_eq!(
+        goal_complete_summary("  **goal_complete:** 完成"),
+        Some("完成")
+    );
+    // 保守边界：非开头的提及不触发（正文锚定不外扩）
+    assert_eq!(
+        goal_complete_summary("结论：**GOAL_COMPLETE:** 非开头"),
+        None
+    );
+    // 普通加粗正文（非协议）不误判
+    assert_eq!(goal_complete_summary("**重要通知**：内容"), None);
+    // 空文本/无关文本
+    assert_eq!(goal_complete_summary(""), None);
+    assert_eq!(goal_complete_summary("普通完成回答"), None);
+}
+
+#[tokio::test]
+async fn goal_complete_bold_lowercase_variant_stops_chain() {
+    let rig = Rig::new(Vec::new()).await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "放宽变体宣告目标", None).await;
+    let goal_id = snap.goal_id.clone();
+    let c = ctx("run-done-variant", &goal_id, &session.to_string());
+
+    if let Err(e) = rig.lifecycle.on_usage(&c, 10).await {
+        panic!("on_usage 失败：{e}");
+    }
+    // 模型不守指令形态：加粗 + 小写前缀（Q4 放宽识别面）
+    if let Err(e) = rig
+        .lifecycle
+        .on_finished(
+            &c,
+            &RunEnd::Completed(json!({ "text": "**goal_complete:** 变体宣告完成" })),
+            10,
+        )
+        .await
+    {
+        panic!("on_finished 失败：{e}");
+    }
+    let goal = rig.goal(&goal_id).await;
+    if goal.status != "complete" {
+        panic!(
+            "加粗小写变体宣告后应落 complete，实际 {}",
+            goal.status
         );
     }
 }

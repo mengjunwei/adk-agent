@@ -375,6 +375,7 @@ fn make_worker(rig: &Rig) -> GoalWorker {
         // e2e 以 runs/会话事实源断言，审批停靠与治理审计非本测面）
         approval_service: None,
         audit: None,
+        verify_every_rounds: 0,
     };
     let sink: Arc<dyn RunOutcomeSink> = Arc::new(SubagentOutcomeSink::new(
         Arc::new(NoopSink),
