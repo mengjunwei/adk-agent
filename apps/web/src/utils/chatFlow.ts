@@ -130,25 +130,39 @@ export function deriveRenderItems(items: UiItem[], opts?: DeriveOptions): Render
       wrap: { segKey: seg.key, first: true, last: seg.rows.length === 0 },
     });
     // 段内容钳制（对齐参照实现展开钮形态——用户裁定"默认有高度，点击展开"）：
-    // 超高段（行数 > SEG_CLAMP_ROWS）默认只渲染前 SEG_CLAMP_ROWS 行 + 一枚
-    // "expand-segment" 展开行（底部中央向下箭头圆钮，ZCode 同款）；展开态由
-    // MessageList 模块级 expandedSegs Map 承载（setExpandedSeg 提供给渲染层
-    // 点击写回，虚拟化重挂不丢——同 askDrafts 先例）。展开后全行渲染。
+    // 按**视觉权重**计（正文气泡/工具卡渲染高 ~80px 权重 2，exchange 胶囊/轻行
+    // 权重 1——exchange 聚合把多卡折一行会压低行数口径，纯行数判不钳制是
+    // 真机 01a2589e 未出展开钮根因）超过 SEG_CLAMP_WEIGHT 默认只保留前段行+
+    // 展开行（底部中央向下箭头圆钮，ZCode 同款）；展开态由 MessageList 模块级
+    // expandedSegs Map 承载（点击写回，虚拟化重挂不丢）。展开后全行渲染。
     // running 段不钳制（活动进行中要求全程可见——贴底跟随依赖）。
     const runningSeg = seg.head.state === 'running';
     const expanded =
       runningSeg || (opts?.expandedSegs ? opts.expandedSegs.has(seg.key) : false);
-    const rows =
-      !runningSeg && !expanded && seg.rows.length > SEG_CLAMP_ROWS
-        ? seg.rows.slice(0, SEG_CLAMP_ROWS)
-        : seg.rows;
+    // 视觉权重计（前缀累积到阈值即截断——保留前段完整行不切半）
+    const weightOf = (it: UiItem): number =>
+      it.kind === 'tool' || it.kind === 'interaction' ? 2 : 2;
+    let acc = 0;
+    let cutAt = -1;
+    if (!runningSeg && !expanded) {
+      for (let i = 0; i < seg.rows.length; i++) {
+        const row = seg.rows[i];
+        if (!row) continue;
+        acc += weightOf(row);
+        if (acc >= SEG_CLAMP_WEIGHT && i < seg.rows.length - 1) {
+          cutAt = i + 1;
+          break;
+        }
+      }
+    }
+    const rows = cutAt === -1 ? seg.rows : seg.rows.slice(0, cutAt);
     out.push(...flowRows(rows, seg.key, opts));
-    if (rows.length !== seg.rows.length) {
+    if (cutAt !== -1) {
       // 展开行（段容器成员——wrap last，钳制截断处 last=true 竖线收口）
       out.push({
         kind: 'expand_segment',
         segKey: seg.key,
-        hiddenCount: seg.rows.length - SEG_CLAMP_ROWS,
+        hiddenCount: seg.rows.length - cutAt,
         key: `${seg.key}-expand`,
         wrap: { segKey: seg.key, first: false, last: true },
       });
@@ -159,7 +173,9 @@ export function deriveRenderItems(items: UiItem[], opts?: DeriveOptions): Render
 
 /** 段内容钳制行数（对齐参照实现展开钮形态——首屏几行+展开钮；超出部分点击
  * 展开行全量渲染）。running 段豁免（活动进行中全程可见）。 */
-export const SEG_CLAMP_ROWS = 6;
+/** 段内容钳制视觉权重阈值（权重 2/行≈正文气泡或工具卡渲染高——阈值 6≈3 行
+ * 高内容即钳制；exchange 聚合折行不压低口径）。 */
+export const SEG_CLAMP_WEIGHT = 6;
 
 /** 轮次头已工作时长格式化（对齐参照实现 chat.history.duration 令牌——时/分/秒
  * 中文单位、高位段优先、秒仅末位段带）：45 → "45 秒"、185 → "3 分 5 秒"、

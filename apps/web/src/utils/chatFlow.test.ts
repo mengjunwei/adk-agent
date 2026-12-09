@@ -208,7 +208,10 @@ describe('deriveRenderItems 父子链聚合派生（轮次段聚合批）', () =
       exCard('c2', 'subagent_status', 'sa-1'),
       exCard('c3', 'subagent_status', 'sa-1'),
     ];
-    const out = deriveRenderItems(items);
+    // 默认钳制开（权重 4 行超阈值 6→截 2+展开钮）——传 expandedSegs 展开
+    // 全行验证聚合形态本体（钳制行为另有专测）
+    const expanded = new Set(['th1']);
+    const out = deriveRenderItems(items, { expandedSegs: expanded });
     const kinds = out.map((r) => r.kind);
     expect(kinds).toEqual(['single', 'exchange', 'single']);
     // 段头、链胶囊（3 卡）、正文——散落三卡收成一行
