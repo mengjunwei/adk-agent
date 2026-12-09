@@ -34,6 +34,7 @@ import {
 } from '@/components/InteractionCard';
 import { resetToolExpandMemo } from '@/components/ToolCard';
 import { resetToolGroupExpandMemo } from '@/components/ToolCallGroup';
+import { resetExchangeExpandMemo } from '@/components/SubagentExchangeCard';
 import { SessionTitle } from '@/components/SessionTitle';
 
 /**
@@ -128,6 +129,7 @@ function ChatInner(props: { sessionId: string }) {
       resetAskInteractionMemo();
       resetToolExpandMemo();
       resetToolGroupExpandMemo();
+      resetExchangeExpandMemo();
     };
   }, [props.sessionId]);
   // goal 状态卡（Task 10）：health capabilities 无 goal 能力位（未启用/装配降级）
@@ -297,6 +299,14 @@ function ChatInner(props: { sessionId: string }) {
   // 快照域未装配（GET 404）/快照空而通知行落库的历史会话兜底"已结束 N · 失败 P"
   //（快照在场时快照事实源优先，不混入）
   const noticeStats = useMemo(() => noticeStatsOf(viewItems), [viewItems]);
+
+  // 子代理实例 id → 显示名投影（轮次段聚合批）：父子链胶囊名字派生的兜底源
+  // （链内 response.name 缺席时查表——message_subagent 回执无 name 只有 id，
+  // 快照表 name 是唯一可读名；空表 = 快照未装配，胶囊文案回落不硬造）
+  const subagentNames = useMemo(
+    () => Object.fromEntries(subagentList.map((s) => [s.id, s.name])),
+    [subagentList],
+  );
 
   const onGoalPatch = (status: string) => {
     setResumeBusy(true);
@@ -536,6 +546,9 @@ function ChatInner(props: { sessionId: string }) {
             );
             if (snap) openSubagentPanel(snap);
           }}
+          // 子代理名投影（轮次段聚合批）：父子链胶囊"与子代理 {name} 交互"
+          // 的名字兜底源（response.name 缺席时查表）
+          subagentNames={subagentNames}
         />
         {childSessionId ? (
           <SubagentSessionPanel

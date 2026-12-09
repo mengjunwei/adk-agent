@@ -5,7 +5,11 @@
 // 落地点（轮次段聚合呈现批：切段纯函数在 utils/turnSegments）。
 import type { UiItem } from '@/state/chat';
 import { isGroupableTool, isNoiseTool, type UiToolLike } from '@/utils/toolDisplay';
-import { splitTurnSegments } from '@/utils/turnSegments';
+import {
+  extractExchangeAnchors,
+  splitTurnSegments,
+  type ExchangeGroup,
+} from '@/utils/turnSegments';
 
 /** 段包装信息（轮次段容器）：segKey=段头 id；first/last=段内可视首末行（竖线
  * 圆角收口的渲染依据）。无段（lead 区/旧会话）缺席——平铺形态零破坏。 */
@@ -17,30 +21,48 @@ export interface SegWrap {
 
 export type RenderItem =
   | { kind: 'single'; item: UiItem; key: string; wrap?: SegWrap }
-  | { kind: 'toolGroup'; items: UiToolLike[]; key: string; wrap?: SegWrap };
+  | { kind: 'toolGroup'; items: UiToolLike[]; key: string; wrap?: SegWrap }
+  // 父子交互链胶囊（段内特化）：同对象 id 的 message_subagent/subagent_status
+  // 轮询卡序列折叠为一行，点击展开逐卡
+  | { kind: 'exchange'; group: ExchangeGroup; key: string; wrap?: SegWrap };
 
 /** 同一工具项的全局序号 key（分组/单项都以组首项 id 锚定，重渲染稳定）。 */
 function keyOf(item: UiItem): string {
   return item.id;
 }
 
+/** 派生选项：subagentNames=子代理实例 id → 显示名投影（ChatPage 从快照表
+ * 注入——链胶囊名字派生的兜底源；缺席时链名只走 response.name）。 */
+export interface DeriveOptions {
+  subagentNames?: Record<string, string>;
+}
+
 /**
- * 单一渲染流管线（lead 区与段内共用）：噪声过滤 → 相邻折叠组。first/last 以
- * 噪声过滤后的可视行序判定（wrap 的段内首末语义）；segKey 缺席（lead 区）
- * 不产 wrap——平铺形态。
+ * 单一渲染流管线（lead 区与段内共用）：噪声过滤 → 父子链聚合 → 相邻折叠组。
+ * first/last 以噪声过滤后的可视行序判定（wrap 的段内首末语义）；segKey 缺席
+ * （lead 区）不产 wrap——平铺形态。链聚合先于折叠组——族内卡先摘除，剩余
+ * 普通工具卡照常相邻折叠（两聚合器互不干扰：族外卡不进链、链内卡不进组）。
  */
-function flowRows(rows: UiItem[], segKey: string | undefined): RenderItem[] {
+function flowRows(
+  rows: UiItem[],
+  segKey: string | undefined,
+  opts: DeriveOptions | undefined,
+): RenderItem[] {
   const wrapFor = (firstIdx: number, lastIdx: number, total: number): SegWrap | undefined =>
     segKey
       ? { segKey, first: firstIdx === 0, last: lastIdx === total - 1 }
       : undefined;
   const out: RenderItem[] = [];
-  // 噪声过滤先行（内部工具对用户零信息量——组也不吞噪声）
+  // 噪声过滤先行（链/组都不吞噪声——内部工具对用户零信息量）
   const visible: UiItem[] = [];
   for (const item of rows) {
     if (item.kind === 'tool' && isNoiseTool(item.tool)) continue;
     visible.push(item);
   }
+  // 父子交互链聚合（族内卡摘除，锚位落胶囊——下标是 visible 的下标）
+  const anchors = extractExchangeAnchors(visible, opts?.subagentNames);
+  const chained = new Set<string>();
+  for (const g of anchors.values()) for (const c of g.cards) chained.add(c.id);
   let buf: UiToolLike[] = [];
   let bufKey = '';
   let bufIdx = 0; // 组首行下标（wrap 的 first 判定锚）
@@ -55,6 +77,20 @@ function flowRows(rows: UiItem[], segKey: string | undefined): RenderItem[] {
   };
   for (let i = 0; i < visible.length; i++) {
     const item = visible[i] as UiItem;
+    // 链锚位：整链折叠为胶囊行（wrap 随锚行——胶囊是段容器成员）
+    const group = anchors.get(i);
+    if (group) {
+      flush(i - 1);
+      out.push({
+        kind: 'exchange',
+        group,
+        key: group.cards[0]?.id ?? keyOf(item),
+        wrap: wrapFor(i, i, visible.length),
+      });
+      continue;
+    }
+    // 链内非锚卡（已并入锚位胶囊）——跳过不落主流
+    if (item.kind === 'tool' && chained.has(item.id)) continue;
     if (item.kind === 'tool' && isGroupableTool(item)) {
       if (!buf.length) {
         bufKey = keyOf(item);
@@ -76,11 +112,12 @@ function flowRows(rows: UiItem[], segKey: string | undefined): RenderItem[] {
  *    turnSegments.splitTurnSegments——参照 gvt 分段形态；无头旧会话全落 lead
  *    零破坏）；
  * 2. 段头 = turn_head 单行（first wrap）；段内行走 flowRows（wrap 标注首末）；
- * 3. 行内：噪声过滤 → 相邻可分组工具折叠（ask_user/screenshot 断组边界）。
+ * 3. 每段内部：噪声过滤 → 父子链聚合（extractExchangeAnchors）→ 相邻可分组
+ *    工具折叠（ask_user/screenshot 断组边界）。
  */
-export function deriveRenderItems(items: UiItem[]): RenderItem[] {
+export function deriveRenderItems(items: UiItem[], opts?: DeriveOptions): RenderItem[] {
   const { lead, segs } = splitTurnSegments(items);
-  const out: RenderItem[] = flowRows(lead, undefined);
+  const out: RenderItem[] = flowRows(lead, undefined, opts);
   for (const seg of segs) {
     // 段头行（turn_head 本体——first wrap，段容器竖线的起点；空段即 last）
     out.push({
@@ -89,7 +126,7 @@ export function deriveRenderItems(items: UiItem[]): RenderItem[] {
       key: seg.key,
       wrap: { segKey: seg.key, first: true, last: seg.rows.length === 0 },
     });
-    out.push(...flowRows(seg.rows, seg.key));
+    out.push(...flowRows(seg.rows, seg.key, opts));
   }
   return out;
 }

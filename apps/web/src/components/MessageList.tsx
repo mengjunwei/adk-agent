@@ -5,6 +5,7 @@ import { deriveRenderItems, formatWorkDuration, type SegWrap } from '@/utils/cha
 import { MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
+import { SubagentExchangeCard } from '@/components/SubagentExchangeCard';
 import { InteractionCard, type RememberRequest } from '@/components/InteractionCard';
 import { ArtifactCard } from '@/components/ArtifactCard';
 
@@ -299,6 +300,9 @@ export function MessageList(props: {
   /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
    *  缺省行只读不可点 */
   onOpenSubagentEntry?(notice: import('@/utils/subagentNotice').SubagentNotice): void;
+  /** 子代理实例 id → 显示名投影（轮次段聚合批：父子链胶囊名字派生的兜底源
+   * ——response.name 缺席时查表；ChatPage 从快照表注入，面板不传走 response 名） */
+  subagentNames?: Record<string, string>;
   /** 流尾插槽（分屏面板渲染适配批）：渲染在虚拟化消息流末尾、随流滚动——
    * 宿主页（ChatPage）挂活跃聚合胶囊与子代理来源标注条目（"挂消息流尾部"
    * 的字面落位——此前挂在页面根 flex-col 直下，数千字条目把消息区行挤塌
@@ -323,7 +327,10 @@ export function MessageList(props: {
   // flash 计时器句柄（连跳时清理上一轮的清除定时）
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const renderItems = useMemo(() => deriveRenderItems(props.items), [props.items]);
+  const renderItems = useMemo(
+    () => deriveRenderItems(props.items, { subagentNames: props.subagentNames }),
+    [props.items, props.subagentNames],
+  );
 
   // 消息 id → items 数组下标（origIdx 语义）：msg-{origIdx} 锚的映射来源
   const origIdxMap = useMemo(
@@ -546,6 +553,11 @@ export function MessageList(props: {
                 {row.kind === 'toolGroup' ? (
                   <SegBox wrap={row.wrap}>
                     <ToolCallGroup items={row.items} />
+                  </SegBox>
+                ) : row.kind === 'exchange' ? (
+                  // 父子交互链胶囊（轮次段聚合批）：段内同对象轮询卡序列折叠行
+                  <SegBox wrap={row.wrap}>
+                    <SubagentExchangeCard group={row.group} />
                   </SegBox>
                 ) : (
                   <SegBox wrap={row.wrap}>

@@ -166,6 +166,56 @@ describe('MessageList 轮次头（Z3 对齐参照实现）', () => {
   });
 });
 
+describe('MessageList 父子交互链胶囊（轮次段聚合批）', () => {
+  /** message_subagent / subagent_status 族卡（真机 01a2589e…9a8e 形态）。 */
+  function exCard(
+    id: string,
+    name: 'message_subagent' | 'subagent_status',
+    objId: string,
+    status: 'running' | 'ok' = 'ok',
+  ): UiItem {
+    return {
+      kind: 'tool',
+      id,
+      callId: `call-${id}`,
+      tool: name,
+      status,
+      summary: '',
+      args: JSON.stringify({ id: objId }),
+      response: { id: objId },
+    };
+  }
+
+  it('段内同对象轮询卡折叠为胶囊行（"与子代理 X 交互 · N 次"），点击展开逐卡', () => {
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th1', state: 'running' },
+      exCard('c1', 'message_subagent', 'sa-1'),
+      { kind: 'message', id: 'a1', role: 'assistant', text: '轮询中' },
+      exCard('c2', 'subagent_status', 'sa-1'),
+      exCard('c3', 'subagent_status', 'sa-1'),
+    ];
+    render(<MessageList items={items} subagentNames={{ 'sa-1': 'file-header-check-2' }} />);
+    // 胶囊行：名字走 subagentNames 表、计数 3
+    expect(screen.getByTestId('subagent-exchange-head')).toHaveTextContent('与子代理 file-header-check-2 交互 · 3 次');
+    // 散落三卡不再逐张平铺（主流只有 1 枚胶囊 + 正文）
+    expect(screen.queryByTestId('tool-card')).toBeNull();
+    // 点击展开逐卡
+    fireEvent.click(screen.getByTestId('subagent-exchange-head'));
+    expect(screen.getByTestId('subagent-exchange-body')).toBeInTheDocument();
+    expect(screen.getAllByTestId('tool-card')).toHaveLength(3);
+  });
+
+  it('running 链胶囊挂活动指示；无名字表回落无名字文案', () => {
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th1', state: 'running' },
+      exCard('c1', 'subagent_status', 'sa-9', 'running'),
+    ];
+    render(<MessageList items={items} />);
+    expect(screen.getByTestId('subagent-exchange-head')).toHaveTextContent('与子代理交互 · 1 次');
+    expect(screen.getByTestId('subagent-exchange-live')).toBeInTheDocument();
+  });
+});
+
 describe('MessageList 交互生命周期卡', () => {
   /** 交互生命周期卡夹具（utils/interaction.InteractionItem 形态）。 */
   function interaction(overrides: Partial<Extract<UiItem, { kind: 'interaction' }>>): UiItem {

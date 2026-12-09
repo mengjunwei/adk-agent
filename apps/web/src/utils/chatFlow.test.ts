@@ -176,3 +176,80 @@ describe('deriveRenderItems 轮次段切分派生（轮次段聚合呈现批）'
     expect(out[1]?.wrap).toEqual({ segKey: 'th2', first: true, last: false });
   });
 });
+
+describe('deriveRenderItems 父子链聚合派生（轮次段聚合批）', () => {
+  function head(id: string, state: 'running' | 'done' = 'done'): UiItem {
+    return { kind: 'turn_head', id, state, ...(state === 'done' ? { durationMs: 45_000 } : {}) };
+  }
+  /** 子代理交互族卡（同对象 id 的轮询序列）。 */
+  function exCard(
+    id: string,
+    name: 'message_subagent' | 'subagent_status',
+    objId: string,
+    status: 'running' | 'ok' = 'ok',
+  ): UiItem {
+    return {
+      kind: 'tool',
+      id,
+      callId: `call-${id}`,
+      tool: name,
+      status,
+      summary: '',
+      args: JSON.stringify({ id: objId }),
+      response: { id: objId },
+    };
+  }
+
+  it('段内链卡折叠为 exchange 胶囊（锚在首卡位置，非锚卡摘除主流）', () => {
+    const items = [
+      head('th1'),
+      exCard('c1', 'message_subagent', 'sa-1'),
+      msg('a1', 'assistant', '轮询中'),
+      exCard('c2', 'subagent_status', 'sa-1'),
+      exCard('c3', 'subagent_status', 'sa-1'),
+    ];
+    const out = deriveRenderItems(items);
+    const kinds = out.map((r) => r.kind);
+    expect(kinds).toEqual(['single', 'exchange', 'single']);
+    // 段头、链胶囊（3 卡）、正文——散落三卡收成一行
+    const ex = out[1];
+    if (ex?.kind !== 'exchange') return expect.unreachable();
+    expect(ex.group.cards.map((c) => c.id)).toEqual(['c1', 'c2', 'c3']);
+    expect(ex.key).toBe('c1');
+    expect(ex.wrap?.segKey).toBe('th1');
+  });
+
+  it('链名走 response.name，缺 response 名时查 subagentNames 快照表', () => {
+    const items = [head('th1'), exCard('c1', 'subagent_status', 'sa-7')];
+    const bare = deriveRenderItems(items);
+    if (bare[1]?.kind !== 'exchange') return expect.unreachable();
+    expect(bare[1].group.name).toBeNull();
+    const withTable = deriveRenderItems(items, { subagentNames: { 'sa-7': 'file-header-check-2' } });
+    const ex = withTable[1];
+    if (ex?.kind !== 'exchange') return expect.unreachable();
+    expect(ex.group.name).toBe('file-header-check-2');
+  });
+
+  it('running 链标注 running（胶囊活动指示）——流式增量追加同函数重算（同形铁律）', () => {
+    const replay = [head('th1'), exCard('c1', 'message_subagent', 'sa-1'), exCard('c2', 'subagent_status', 'sa-1')];
+    const closed = deriveRenderItems(replay);
+    if (closed[1]?.kind !== 'exchange') return expect.unreachable();
+    expect(closed[1].group.running).toBe(false);
+    // 流式：同 UiItem 形态追加在途卡 → 派生重算链 N 增长 + running 置位
+    const live = deriveRenderItems([
+      ...replay,
+      exCard('c3', 'subagent_status', 'sa-1', 'running'),
+    ]);
+    if (live[1]?.kind !== 'exchange') return expect.unreachable();
+    expect(live[1].group.cards.map((c) => c.id)).toEqual(['c1', 'c2', 'c3']);
+    expect(live[1].group.running).toBe(true);
+  });
+
+  it('lead 区（无段头）链照常聚合但无 wrap；族外卡不受影响', () => {
+    const items = [exCard('c1', 'subagent_status', 'sa-1'), tool('x1', 'shell')];
+    const out = deriveRenderItems(items);
+    expect(out[0]?.kind).toBe('exchange');
+    expect(out[0]?.wrap).toBeUndefined();
+    expect(out[1]?.kind).toBe('single');
+  });
+});
