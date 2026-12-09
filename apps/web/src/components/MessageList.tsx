@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { UiItem } from '@/state/chat';
-import { deriveRenderItems, formatWorkDuration, type SegWrap } from '@/utils/chatFlow';
+import { deriveRenderItems, formatWorkDuration, type RenderItem, type SegWrap } from '@/utils/chatFlow';
 import { MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
@@ -58,6 +58,11 @@ function ErrorActions(props: { message: string; code: number; running?: boolean;
   );
 }
 
+/** 段展开态注册（段内容钳制批——对齐参照实现展开钮形态）：segKey→已展开。
+ * 模块级 Map（虚拟化逐行重挂不丢——同 SubagentCard askDrafts 先例）；
+ * setExpandedSeg 供展开行点击写回。 */
+const expandedSegs = new Map<string, true>();
+
 /** 轮次段容器包装（轮次段聚合呈现批）：段内行统一套左边框竖线 + 缩进——
  * 轻量分组感（对齐参照 section 形态，不做重卡片）。虚拟化逐行渲染下每行
  * 各画 border-l（同色同位）视觉连成一条竖线；first 行 pt、last 行 pb 收口。
@@ -77,7 +82,7 @@ function SegBox(props: { wrap?: SegWrap; children: ReactNode }) {
 }
 
 function Row(props: {
-  item: UiItem;
+  item: UiItem | Extract<RenderItem, { kind: 'expand_segment' }>;
   busy?: boolean;
   running?: boolean;
   onDecision?(allow: boolean, remember?: RememberRequest): void;
@@ -86,8 +91,31 @@ function Row(props: {
   /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
    *  缺省行只读不可点 */
   onOpenSubagentEntry?(notice: import('@/utils/subagentNotice').SubagentNotice): void;
+  /** 段钳制展开回调（expand_segment 行点击——宿主写 expandedSegs+bump） */
+  onExpandSeg?(segKey: string): void;
 }) {
   const { item } = props;
+  if (item.kind === 'expand_segment') {
+    // 段内容钳制展开钮（对齐参照实现展开钮形态——底部中央向下箭头圆钮）：
+    // 点击通知宿主展开（onExpandSeg 回调写模块级 Map + bump tick）
+    return (
+      <div className="relative my-1 flex h-8 items-center justify-center" data-testid="seg-expand-row">
+        <div className="absolute inset-x-4 top-0 h-px bg-[var(--border)]" />
+        <button
+          type="button"
+          data-testid="seg-expand-btn"
+          aria-label={`展开段（还有 ${item.hiddenCount} 行）`}
+          title={`展开段（还有 ${item.hiddenCount} 行）`}
+          className="relative z-[1] flex size-7 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--muted)] shadow-[var(--shadow-sm)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          onClick={() => props.onExpandSeg?.(item.segKey)}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
+      </div>
+    );
+  }
   if (item.kind === 'message')
     return (
       <MessageBubble
@@ -316,6 +344,14 @@ export function MessageList(props: {
   // 贴底状态镜像（state）：滚动到底钮的显示依据（ref 变更不触发重渲染——按钮
   // 显隐必须走 state；同值 setAtBottom 被 React 收敛，滚动高频触发零额外渲染）
   const [atBottom, setAtBottom] = useState(true);
+  // 段展开态写回触发器（expandedSegs Map 是模块级非响应式——点击展开行后 bump
+  // 促使派生 memo 重算输出全行；Map 跨重挂存活所以展开态不因虚拟化丢）
+  const [expandedTick, setExpandedTick] = useState(0);
+  // 段展开写回（expand_segment 行点击——Map 登记+bump 触发派生重算输出全行）
+  const onExpandSeg = useCallback((segKey: string) => {
+    expandedSegs.set(segKey, true);
+    setExpandedTick((v) => v + 1);
+  }, []);
   // 进场动画基线（state 而非 ref：render 期读 ref.current 违反 react-hooks v7 规则）——
   // 初始装载全部行错峰淡入；此后仅追加行（index >= 基线）播动画
   //（虚拟化滚动回看旧行不重播——防反复挂载的动画噪音）
@@ -328,8 +364,13 @@ export function MessageList(props: {
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const renderItems = useMemo(
-    () => deriveRenderItems(props.items, { subagentNames: props.subagentNames }),
-    [props.items, props.subagentNames],
+    () =>
+      deriveRenderItems(props.items, {
+        subagentNames: props.subagentNames,
+        expandedSegs: new Set(expandedSegs.keys()),
+      }),
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- expandedTick 是展开态写回的重算触发器
+    [props.items, props.subagentNames, expandedTick],
   );
 
   // 消息 id → items 数组下标（origIdx 语义）：msg-{origIdx} 锚的映射来源
@@ -562,7 +603,7 @@ export function MessageList(props: {
                 ) : (
                   <SegBox wrap={row.wrap}>
                     <Row
-                      item={row.item}
+                      item={row.kind === 'expand_segment' ? row : (row.item as UiItem)}
                       busy={props.interactionBusy}
                       running={props.running}
                       onDecision={
@@ -577,6 +618,7 @@ export function MessageList(props: {
                       }
                       onErrorRetry={props.onErrorRetry}
                       onOpenSubagentEntry={props.onOpenSubagentEntry}
+                      onExpandSeg={onExpandSeg}
                     />
                   </SegBox>
                 )}

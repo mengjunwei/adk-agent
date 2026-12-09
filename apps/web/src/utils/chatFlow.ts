@@ -24,7 +24,8 @@ export type RenderItem =
   | { kind: 'toolGroup'; items: UiToolLike[]; key: string; wrap?: SegWrap }
   // 父子交互链胶囊（段内特化）：同对象 id 的 message_subagent/subagent_status
   // 轮询卡序列折叠为一行，点击展开逐卡
-  | { kind: 'exchange'; group: ExchangeGroup; key: string; wrap?: SegWrap };
+  | { kind: 'exchange'; group: ExchangeGroup; key: string; wrap?: SegWrap }
+  | { kind: 'expand_segment'; segKey: string; hiddenCount: number; key: string; wrap?: SegWrap };
 
 /** 同一工具项的全局序号 key（分组/单项都以组首项 id 锚定，重渲染稳定）。 */
 function keyOf(item: UiItem): string {
@@ -35,6 +36,8 @@ function keyOf(item: UiItem): string {
  * 注入——链胶囊名字派生的兜底源；缺席时链名只走 response.name）。 */
 export interface DeriveOptions {
   subagentNames?: Record<string, string>;
+  /** 展开态段 key 集合（MessageList 模块级 Map 派生——点击展开行写回） */
+  expandedSegs?: Set<string>;
 }
 
 /**
@@ -126,10 +129,37 @@ export function deriveRenderItems(items: UiItem[], opts?: DeriveOptions): Render
       key: seg.key,
       wrap: { segKey: seg.key, first: true, last: seg.rows.length === 0 },
     });
-    out.push(...flowRows(seg.rows, seg.key, opts));
+    // 段内容钳制（对齐参照实现展开钮形态——用户裁定"默认有高度，点击展开"）：
+    // 超高段（行数 > SEG_CLAMP_ROWS）默认只渲染前 SEG_CLAMP_ROWS 行 + 一枚
+    // "expand-segment" 展开行（底部中央向下箭头圆钮，ZCode 同款）；展开态由
+    // MessageList 模块级 expandedSegs Map 承载（setExpandedSeg 提供给渲染层
+    // 点击写回，虚拟化重挂不丢——同 askDrafts 先例）。展开后全行渲染。
+    // running 段不钳制（活动进行中要求全程可见——贴底跟随依赖）。
+    const runningSeg = seg.head.state === 'running';
+    const expanded =
+      runningSeg || (opts?.expandedSegs ? opts.expandedSegs.has(seg.key) : false);
+    const rows =
+      !runningSeg && !expanded && seg.rows.length > SEG_CLAMP_ROWS
+        ? seg.rows.slice(0, SEG_CLAMP_ROWS)
+        : seg.rows;
+    out.push(...flowRows(rows, seg.key, opts));
+    if (rows.length !== seg.rows.length) {
+      // 展开行（段容器成员——wrap last，钳制截断处 last=true 竖线收口）
+      out.push({
+        kind: 'expand_segment',
+        segKey: seg.key,
+        hiddenCount: seg.rows.length - SEG_CLAMP_ROWS,
+        key: `${seg.key}-expand`,
+        wrap: { segKey: seg.key, first: false, last: true },
+      });
+    }
   }
   return out;
 }
+
+/** 段内容钳制行数（对齐参照实现展开钮形态——首屏几行+展开钮；超出部分点击
+ * 展开行全量渲染）。running 段豁免（活动进行中全程可见）。 */
+export const SEG_CLAMP_ROWS = 6;
 
 /** 轮次头已工作时长格式化（对齐参照实现 chat.history.duration 令牌——时/分/秒
  * 中文单位、高位段优先、秒仅末位段带）：45 → "45 秒"、185 → "3 分 5 秒"、
