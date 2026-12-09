@@ -37,6 +37,28 @@ import { resetToolGroupExpandMemo } from '@/components/ToolCallGroup';
 import { resetExchangeExpandMemo } from '@/components/SubagentExchangeCard';
 import { SessionTitle } from '@/components/SessionTitle';
 
+// 分屏面板宽度钳制（分隔带可拖拽调宽批）：右栏占比 30%~60%——下限保父会话
+// 消息流可用（分屏是辅助视角），上限保左栏可读
+const SPLIT_RATIO_MIN = 30;
+const SPLIT_RATIO_MAX = 60;
+const SPLIT_RATIO_DEFAULT = 42;
+const SPLIT_RATIO_KEY = 'adk-split-ratio';
+
+function clampSplitRatio(v: number): number {
+  if (!Number.isFinite(v)) return SPLIT_RATIO_DEFAULT;
+  return Math.min(SPLIT_RATIO_MAX, Math.max(SPLIT_RATIO_MIN, Math.round(v)));
+}
+
+function readSplitRatio(): number {
+  try {
+    const raw = localStorage.getItem(SPLIT_RATIO_KEY);
+    if (!raw) return SPLIT_RATIO_DEFAULT;
+    return clampSplitRatio(Number(raw));
+  } catch {
+    return SPLIT_RATIO_DEFAULT;
+  }
+}
+
 /**
  * steer 注入轻提示：挂载 3 秒后自动消账（key=note id——同轮多次 steer 各自计时）。
  * 提示文案固定（后端 note 为 "steer {id} 已注入" 内部形态，不直出）。
@@ -174,6 +196,41 @@ function ChatInner(props: { sessionId: string }) {
         : null,
     [childSessionId, state.subagents],
   );
+
+  // ── 分屏分隔带可拖拽调宽（追加批）：右栏占比 state（localStorage 持久化——
+  // 刷新保持），分隔带手柄 pointer 拖拽实时改比、松手落盘。pointer capture 挂
+  // 手柄元素（拖出手柄范围事件持续派发）；宽度比例钳制 30%~60%（clampSplitRatio）。
+  // 触屏不覆盖（pointer events 桌面鼠标为主——登记即可）
+  const [splitRatio, setSplitRatio] = useState<number>(() => readSplitRatio());
+  const [resizing, setResizing] = useState(false);
+  const splitWrapRef = useRef<HTMLDivElement>(null);
+  const onResizeStart = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    // 可选链调用（jsdom 无 setPointerCapture——真机浏览器恒有；缺捕获时事件
+    // 处理器仍挂手柄本身，小范围拖拽可用，不阻断 resizing 置位）
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    setResizing(true);
+  }, []);
+  const onResizeMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!resizing) return;
+      const rect = splitWrapRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      // 手柄 x → 右栏占比：容器右缘到手柄的水平距离 / 容器宽
+      setSplitRatio(clampSplitRatio(((rect.right - e.clientX) / rect.width) * 100));
+    },
+    [resizing],
+  );
+  const onResizeEnd = useCallback(() => {
+    setResizing(false);
+    // 松手落盘：闭包 splitRatio 经依赖链保持最新（move 中 setSplitRatio 触发
+    // 重渲染 → onResizeEnd 重建 → 松手时刻的 ratio 已在闭包内）
+    try {
+      localStorage.setItem(SPLIT_RATIO_KEY, String(splitRatio));
+    } catch {
+      // 持久化失败静默（隐私模式等——比例仅本会话生效，功能不受损）
+    }
+  }, [splitRatio]);
 
   // ── 子代理快照全集（胶囊组重构批）：快照表值集投影（GET 回读 + SSE 四变体
   // 实时 upsert）——activity 胶囊统计与行列表数据源；活跃集派生（cancel 链
@@ -521,8 +578,14 @@ function ChatInner(props: { sessionId: string }) {
         />
       ) : null}
       {/* 消息区行：左侧轮次导航轨道 + 消息列表（TurnNav 无轮次时自渲染 null）+
-          右侧子会话分屏面板（?child= 承载，分屏交互批——左栏 flex-1 自适应收窄） */}
-      <div className="flex min-h-0 flex-1 flex-row">
+          拖拽手柄（分屏态）+ 右侧子会话分屏面板（?child= 承载，分屏交互批——
+          左栏 flex-1 自适应收窄；宽度比 30%~60% 手柄拖拽可调、localStorage
+          刷新保持）。拖拽中容器 select-none 防父流文本误选 */}
+      <div
+        ref={splitWrapRef}
+        className={`flex min-h-0 flex-1 flex-row ${resizing ? 'select-none' : ''}`}
+        data-testid="chat-split-wrap"
+      >
         <TurnNav turns={userTurns} activeMsgId={activeTurnMsgId} onJump={jumpToTurn} />
         <MessageList
           items={viewItems}
@@ -551,11 +614,31 @@ function ChatInner(props: { sessionId: string }) {
           subagentNames={subagentNames}
         />
         {childSessionId ? (
-          <SubagentSessionPanel
-            childSessionId={childSessionId}
-            snapshot={childSnapshot}
-            onClose={closeSubagentPanel}
-          />
+          <>
+            {/* 分隔带拖拽手柄（追加批）：细条常驻（可拖暗示），hover/拖拽中显宽
+                高亮（doing 色）；pointer capture 拖拽实时改右栏占比、松手落盘
+                localStorage。手柄接管原面板 border-l 分隔语义 */}
+            <div
+              data-testid="split-resize-handle"
+              data-resizing={resizing ? 'true' : undefined}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖动调整分屏宽度"
+              onPointerDown={onResizeStart}
+              onPointerMove={onResizeMove}
+              onPointerUp={onResizeEnd}
+              onPointerCancel={onResizeEnd}
+              className={`relative w-[3px] shrink-0 cursor-col-resize bg-[var(--border-hover)] transition-[width,background-color] duration-150 hover:w-[6px] hover:bg-[var(--doing)] ${
+                resizing ? 'w-[6px] bg-[var(--doing)]' : ''
+              }`}
+            />
+            <SubagentSessionPanel
+              childSessionId={childSessionId}
+              snapshot={childSnapshot}
+              widthPct={splitRatio}
+              onClose={closeSubagentPanel}
+            />
+          </>
         ) : null}
       </div>
       {/* steer 注入内联提示（steer_accepted 消费）：3 秒自动消退（组件侧计时消账；

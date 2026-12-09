@@ -33,6 +33,11 @@ export interface SubagentSessionPanelProps {
   snapshot: SubagentSnapshot | null;
   /** 关闭回调（宿主移除 ?child= query 回单栏） */
   onClose(): void;
+  /** 面板宽度百分比（分屏分隔带可拖拽调宽批：宿主按容器宽比例注入，
+   * 30%~60% 由宿主钳制；缺席兜 42% 默认——面板独立挂载/旧调用零破坏。
+   * 固定 max-w 620px 撤除——比例上限取代绝对像素上限，1366+ 宽屏拖到 60%
+   * 不被 620px 悄悄压回；min-w 320px 保留（窄屏可用性下限优先于比例）） */
+  widthPct?: number;
 }
 
 export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
@@ -55,7 +60,8 @@ export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
   const running = props.snapshot?.status === 'running';
   return (
     <aside
-      className="flex w-[42%] min-w-[320px] max-w-[620px] shrink-0 flex-col border-l-[3px] border-[var(--border-hover)] bg-[var(--tool-inset-bg)] shadow-[-8px_0_20px_rgba(0,0,0,0.08)]"
+      className="flex min-w-[320px] shrink-0 flex-col bg-[var(--tool-inset-bg)] shadow-[-8px_0_20px_rgba(0,0,0,0.08)]"
+      style={{ width: props.widthPct !== undefined ? `${props.widthPct}%` : '42%' }}
       data-testid="subagent-panel"
       data-status={props.snapshot?.status ?? 'unknown'}
       aria-label="子会话工具流面板"

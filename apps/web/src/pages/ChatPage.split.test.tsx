@@ -185,3 +185,85 @@ describe('ChatPage 子代理分屏', () => {
     expect(panel.getByTestId('subagent-status-icon')).toHaveAttribute('data-glyph', 'loader');
   });
 });
+
+describe('ChatPage 分屏分隔带拖拽调宽（追加批）', () => {
+  const LS_KEY = 'adk-split-ratio';
+
+  /** 容器几何 mock（jsdom 无布局——getBoundingClientRect 恒 0，拖拽算比不可用）：
+   * 消息区 flex 容器 1000px 宽、左缘 0（手柄 x=400 → 右栏占比 60%）。 */
+  function mockWrapRect(width = 1000): void {
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      // 手柄/面板等其余元素回默认 0 矩形（只有 chat-split-wrap 参与算比）
+      const el = this as HTMLElement;
+      if (el.getAttribute('data-testid') === 'chat-split-wrap') {
+        return {
+          x: 0, y: 0, top: 0, left: 0, right: width, bottom: 600,
+          width, height: 600, toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0,
+        width: 0, height: 0, toJSON: () => ({}),
+      } as DOMRect;
+    };
+  }
+
+  afterEach(() => {
+    localStorage.removeItem(LS_KEY);
+    // 还原几何 mock（split 用例污染原型——后续测试文件恢复 jsdom 默认）
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      return {
+        x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0,
+        width: 0, height: 0, toJSON: () => ({}),
+      } as DOMRect;
+    };
+  });
+
+  function panelWidth(): string {
+    return (screen.getByTestId('subagent-panel') as HTMLElement).style.width;
+  }
+
+  function dragTo(clientX: number): void {
+    const handle = screen.getByTestId('split-resize-handle');
+    fireEvent.pointerDown(handle, { pointerId: 1, clientX: 420 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX });
+    fireEvent.pointerUp(handle, { pointerId: 1, clientX });
+  }
+
+  it('resize_updates_width_and_persists：拖拽手柄实时改右栏占比，松手落 localStorage', async () => {
+    mockWrapRect(1000);
+    const { client } = makeClient();
+    renderChat(client, '/sessions/s-1?child=subagent-c1');
+    await waitFor(() => expect(screen.getByTestId('subagent-panel')).toBeInTheDocument());
+    // 默认 42%
+    expect(panelWidth()).toBe('42%');
+    // 拖到 clientX=400（容器 1000 宽、右缘 1000）→ 占比 60%
+    dragTo(400);
+    expect(panelWidth()).toBe('60%');
+    expect(localStorage.getItem(LS_KEY)).toBe('60');
+  });
+
+  it('resize_clamps_ratio：超出 30%~60% 钳制', async () => {
+    mockWrapRect(1000);
+    const { client } = makeClient();
+    renderChat(client, '/sessions/s-1?child=subagent-c1');
+    await waitFor(() => expect(screen.getByTestId('subagent-panel')).toBeInTheDocument());
+    // 拖到手柄 x=900 → 算比 10% → 钳到 30%
+    dragTo(900);
+    expect(panelWidth()).toBe('30%');
+    expect(localStorage.getItem(LS_KEY)).toBe('30');
+    // 拖到手柄 x=-200 → 算比 120% → 钳到 60%
+    dragTo(-200);
+    expect(panelWidth()).toBe('60%');
+    expect(localStorage.getItem(LS_KEY)).toBe('60');
+  });
+
+  it('ratio_persists_across_reload：刷新保持（localStorage 预置 → 挂载读预置值）', async () => {
+    localStorage.setItem(LS_KEY, '55');
+    mockWrapRect(1000);
+    const { client } = makeClient();
+    renderChat(client, '/sessions/s-1?child=subagent-c1');
+    await waitFor(() => expect(screen.getByTestId('subagent-panel')).toBeInTheDocument());
+    expect(panelWidth()).toBe('55%');
+  });
+});
