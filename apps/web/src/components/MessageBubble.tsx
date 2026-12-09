@@ -146,6 +146,9 @@ function ClampedText(props: {
   text: string;
   streaming?: boolean;
   testId?: string;
+  /** 实例区分键（参照实现 rowId 语义——行/内容切换强制重测+收起展开态，
+   *  防分屏面板复用组件实例时旧测量/旧展开态残留叠压） */
+  rowId?: string;
   /** 排版变体（assistant 默认排版流 / user 浅蓝气泡排版流——正文类串由调用方
    *  传入，钳制容器只管高度与遮罩） */
   contentClass?: string;
@@ -179,7 +182,12 @@ function ClampedText(props: {
       window.removeEventListener('resize', measure);
       if (rafRef.current !== null && rafRef.current >= 0) window.cancelAnimationFrame(rafRef.current);
     };
-  }, [props.text, props.streaming]);
+  }, [props.text, props.streaming, props.rowId]);
+  // 文本/实例切换强制收回展开态（参照实现 GOt：useEffect(()=>{d(!1)},[t,n])——
+  // 防行切换残留展开态叠压）
+  useEffect(() => {
+    setExpanded(false);
+  }, [props.text, props.rowId]);
   const label = expanded ? '收起' : '展开';
   // 流式在途：全文直出不钳制（打字机连续性优先）；矮内容（overflow false）
   // 也全文直出不出钮
@@ -380,6 +388,7 @@ export function MessageBubble(props: {
           <ClampedText
             text={item.text}
             streaming={item.streaming}
+            rowId={item.id}
             contentClass="md-content md-user whitespace-pre-wrap"
           />
         </div>
@@ -413,7 +422,7 @@ export function MessageBubble(props: {
             流式且实测超高（>121px）时钳 120px+渐隐遮罩+居中展开钮；流式期
             全文直出（打字机连续性优先） */}
         {item.text ? (
-          <ClampedText text={item.text} streaming={item.streaming} testId="assistant-body" />
+          <ClampedText text={item.text} streaming={item.streaming} rowId={item.id} testId="assistant-body" />
         ) : null}
         {/* hover 复制钮（Z4 复制子集）：完成态才挂——流式在途正文未定不提供半截复制 */}
         {!item.streaming && item.text ? <CopyButton text={item.text} /> : null}
