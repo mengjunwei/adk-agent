@@ -144,6 +144,9 @@ function ClampedText(props: {
   text: string;
   streaming?: boolean;
   testId?: string;
+  /** 排版变体（assistant 默认排版流 / user 浅蓝气泡排版流——正文类串由调用方
+   *  传入，钳制容器只管高度与遮罩） */
+  contentClass?: string;
 }) {
   const contentRef = useRef<HTMLDivElement | null>(null);
   const [measured, setMeasured] = useState(0);
@@ -182,7 +185,7 @@ function ClampedText(props: {
   // 也全文直出不出钮
   if (props.streaming || !overflow) {
     return (
-      <div className="md-content" ref={contentRef} data-testid={props.testId}>
+      <div className={props.contentClass ?? 'md-content'} ref={contentRef} data-testid={props.testId}>
         <Streamdown>{normalizeStreamingNewlines(props.text)}</Streamdown>
       </div>
     );
@@ -199,7 +202,9 @@ function ClampedText(props: {
             : ''
         }`}
       >
-        <Streamdown>{normalizeStreamingNewlines(props.text)}</Streamdown>
+        <div className={props.contentClass ?? 'md-content'}>
+          <Streamdown>{normalizeStreamingNewlines(props.text)}</Streamdown>
+        </div>
       </div>
       {/* 展开钮：收起态居中悬浮底部；展开态移至下方全宽（文案「收起」）——
           参照实现 GOt 同位同交互 */}
@@ -370,9 +375,13 @@ export function MessageBubble(props: {
         <div className="group relative w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
             {!item.streaming ? <CopyButton text={item.text} /> : null}
             {item.attachments?.length ? <AttachmentArea attachments={item.attachments} /> : null}
-          <div className="md-content md-user whitespace-pre-wrap">
-            <Streamdown>{item.text}</Streamdown>
-          </div>
+          {/* 超长正文钳制（用户裁定：默认几行+展开看全部——子代理 task 数千字
+              刷屏实证；短文本实测不足不出展开钮，零破坏） */}
+          <ClampedText
+            text={item.text}
+            streaming={item.streaming}
+            contentClass="md-content md-user whitespace-pre-wrap"
+          />
         </div>
       </div>
     );
