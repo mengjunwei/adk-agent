@@ -549,7 +549,7 @@ export function MessageList(props: {
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={parentRef}
-        className="flex-1 overflow-y-auto bg-[var(--bg)] p-5"
+        className="flex-1 overflow-y-auto overflow-x-hidden bg-[var(--bg)] p-5"
         data-testid="message-list"
         onScroll={onScroll}
       >

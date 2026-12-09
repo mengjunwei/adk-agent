@@ -60,7 +60,7 @@ export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
   const running = props.snapshot?.status === 'running';
   return (
     <aside
-      className="flex min-w-[320px] shrink-0 flex-col bg-[var(--tool-inset-bg)] shadow-[-8px_0_20px_rgba(0,0,0,0.08)]"
+      className="flex min-w-[320px] shrink-0 flex-col overflow-hidden bg-[var(--tool-inset-bg)] shadow-[-8px_0_20px_rgba(0,0,0,0.08)]"
       style={{ width: props.widthPct !== undefined ? `${props.widthPct}%` : '42%' }}
       data-testid="subagent-panel"
       data-status={props.snapshot?.status ?? 'unknown'}
@@ -118,7 +118,7 @@ export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
       {/* 消息流主体：MessageList 纯展示复用（不传交互/run 回调——子会话只读，
           装载骨架/失败横幅/贴底滚全继承；loading 由 hook 承载；items 走收尾
           派生 displayItems——R2-I2 快照态前提） */}
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <MessageList items={displayItems} loading={loading} loadFailed={failed} />
       </div>
       {/* 底部状态条（规格 4 参照）：快照 running 时「工作中 N 分 N 秒」1s tick
