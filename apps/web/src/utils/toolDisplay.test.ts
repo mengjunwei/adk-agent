@@ -5,8 +5,10 @@ import {
   allSettled,
   changeGroupFiles,
   classifyTool,
+  diffCountsOf,
   diffRowsOf,
   failedCount,
+  fileNameOf,
   fileContentOf,
   filePathOf,
   isErrorResponse,
@@ -18,7 +20,9 @@ import {
   runningLabel,
   shellCommand,
   toolBodyKind,
+  toolKindLabel,
   toolStatsText,
+  toolSummaryText,
   toolTitle,
   truncateMid,
 } from '@/utils/toolDisplay';
@@ -322,5 +326,100 @@ describe('diffRowsOf args 构造兜底开关', () => {
       'del',
       'add',
     ]);
+  });
+});
+
+describe('toolKindLabel 工具动作标签（参照 kindLabel：五族两态动词）', () => {
+  it('shell 执行 / read 读取 / search 搜索 / write 写入 / edit 编辑', () => {
+    expect([toolKindLabel('shell', true), toolKindLabel('shell', false)]).toEqual([
+      '正在执行',
+      '已执行',
+    ]);
+    expect([toolKindLabel('read_file', true), toolKindLabel('read_file', false)]).toEqual([
+      '正在读取',
+      '已读取',
+    ]);
+    expect([toolKindLabel('grep_files', true), toolKindLabel('glob_files', false)]).toEqual([
+      '正在搜索',
+      '已搜索',
+    ]);
+    expect([toolKindLabel('write_file', true), toolKindLabel('write_file', false)]).toEqual([
+      '正在写入',
+      '已写入',
+    ]);
+    expect([toolKindLabel('edit_file', true), toolKindLabel('edit_file', false)]).toEqual([
+      '正在编辑',
+      '已编辑',
+    ]);
+  });
+  it('回放派生标签取分类段；MCP 恒 MCP；未识别回落原名；空名回落「工具调用」', () => {
+    expect(toolKindLabel('执行命令 · ls', false)).toBe('已执行');
+    expect(toolKindLabel('读取文件', true)).toBe('正在读取');
+    // 「文件操作」是回放派生标签（工具名缺席时按 path 兜底）——读写改不分，
+    // 动作名原样出（不猜「已编辑」）
+    expect(toolKindLabel('文件操作 · a.rs', false)).toBe('文件操作');
+    expect(toolKindLabel('文件操作 · a.rs', true)).toBe('文件操作');
+    expect(toolKindLabel('mcp__filesystem__read_file', true)).toBe('MCP');
+    expect(toolKindLabel('message_subagent', false)).toBe('message_subagent');
+    expect(toolKindLabel('', false)).toBe('工具调用');
+  });
+});
+
+describe('toolSummaryText 工具行摘要主文本（参照 primaryText / secondaryText）', () => {
+  it('shell 取命令（command / cmd 键）；读改文件取路径；搜索类取「查找 {pattern}」', () => {
+    expect(toolSummaryText('shell', JSON.stringify({ command: 'ls -la' }))).toEqual({
+      text: 'ls -la',
+      kind: 'command',
+    });
+    expect(toolSummaryText('shell', JSON.stringify({ cmd: 'pwd' }))).toEqual({
+      text: 'pwd',
+      kind: 'command',
+    });
+    expect(toolSummaryText('read_file', JSON.stringify({ path: '/tmp/a.rs' }))).toEqual({
+      text: '/tmp/a.rs',
+      kind: 'path',
+    });
+    expect(toolSummaryText('edit_file', JSON.stringify({ file_path: 'b.rs', old: 'x', new: 'y' }))).toEqual({
+      text: 'b.rs',
+      kind: 'path',
+    });
+    expect(toolSummaryText('grep_files', JSON.stringify({ pattern: 'TODO' }))).toEqual({
+      text: '查找 TODO',
+      kind: 'query',
+    });
+    expect(toolSummaryText('glob_files', JSON.stringify({ glob: '**/*.md' }))).toEqual({
+      text: '查找 **/*.md',
+      kind: 'query',
+    });
+  });
+  it('无主文本：缺参数 / 非本族键 / 未识别工具 → 空串（由动作标签承担）', () => {
+    expect(toolSummaryText('shell')).toEqual({ text: '', kind: '' });
+    expect(toolSummaryText('shell', 'not json')).toEqual({ text: '', kind: '' });
+    expect(toolSummaryText('read_file', JSON.stringify({ pattern: 'x' }))).toEqual({
+      text: '',
+      kind: '',
+    });
+    expect(toolSummaryText('message_subagent', JSON.stringify({ task: '去调研' }))).toEqual({
+      text: '',
+      kind: '',
+    });
+  });
+});
+
+describe('fileNameOf 路径取文件名', () => {
+  it('正反斜杠分隔取末段；无分隔符原样', () => {
+    expect(fileNameOf('D:\\code\\rust\\a.rs')).toBe('a.rs');
+    expect(fileNameOf('/tmp/调研报告.md')).toBe('调研报告.md');
+    expect(fileNameOf('README')).toBe('README');
+  });
+});
+
+describe('diffCountsOf diff 增删计数（diffCount「+N / −N」数据源）', () => {
+  it('统计 add / del 行；无增删行或无 diff 返回 null', () => {
+    const rows = diffRowsOf({ diff: '--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-旧一\n-旧二\n ctx\n+新一' });
+    expect(diffCountsOf(rows)).toEqual({ add: 1, del: 2 });
+    expect(diffCountsOf([{ type: 'ctx', text: 'a' }, { type: 'hunk', text: '@@' }])).toBeNull();
+    expect(diffCountsOf([])).toBeNull();
+    expect(diffCountsOf(null)).toBeNull();
   });
 });

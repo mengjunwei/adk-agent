@@ -4,6 +4,15 @@ import type { MessageAttachment } from '@/state/chat';
 import { formatSize } from '@/utils/attachments';
 import { UsageIndicator, type UsageBreakdownItem } from '@/components/UsageBar';
 import { StatusCapsuleGroup } from '@/components/StatusCapsule';
+import {
+  Icon,
+  ICON_ARROW_UP,
+  ICON_CLOSE,
+  ICON_FILE_TEXT,
+  ICON_INFO,
+  ICON_PLUS,
+  ICON_SQUARE_FILL,
+} from '@/components/icons';
 
 export interface ComposerProps {
   running: boolean;
@@ -15,26 +24,29 @@ export interface ComposerProps {
   /** 附件上传通道（ChatPage 注入 client.upload）；缺省时附件按钮隐藏 */
   upload?: (file: File) => Promise<UploadAck>;
   /** steer 可见队列（P1 审计 #1）：运行中发送的持久承载——条目在输入区上方
-   * 可见可删（发送即入队不等 SSE 回执；随 run 终态清空=已消费） */
+   *  可见可删（发送即入队不等 SSE 回执；随 run 终态清空=已消费） */
   steerQueue?: { id: string; text: string }[];
   /** 队列条目删除（用户点 × 从队列摘除不发送） */
   onRemoveSteer?(id: string): void;
   /** 上下文容量圆环数据源（ChatPage 透传 state.usage）；null 时圆环隐藏 */
   usage?: { used: number; window: number; breakdown?: UsageBreakdownItem[] } | null;
   /** 附件 vision 门控（审计 P3 #24）：false=当前模型无图片理解能力——图片文件
-   * 拒收（文档照常）+ 提示行；粘贴图片拦截（文件字节不走文本通道防乱码）。
-   * 缺省 true 不门控（能力未知收走功能是误伤） */
+   *  拒收（文档照常）+ 提示行；粘贴图片拦截（文件字节不走文本通道防乱码）。
+   *  缺省 true 不门控（能力未知收走功能是误伤） */
   visionEnabled?: boolean;
   /** 拖拽文件入会话（对齐参照实现 Z2）：宿主页全窗 drop 的文件载荷（seq 递增
-   * 触发）——effect 消费后走 pickFiles 既有链路（上传/预览/chips 与「+」同源）；
-   * null/缺席 = 无拖入 */
+   *  触发）——effect 消费后走 pickFiles 既有链路（上传/预览/chips 与「+」同源）；
+   *  null/缺席 = 无拖入 */
   dropFiles?: { files: File[]; seq: number } | null;
   /** composer 上沿状态胶囊组插槽（胶囊组重构批）：ChatPage 装配 goal/activity
-   * 胶囊传入——StatusCapsuleGroup 容器（互斥单开 context + 并排布局）在
-   * Composer 侧承担，children 为胶囊实例（goal 五回调/判定全在 ChatPage，
-   * Composer 只当布局容器——原 goalIndicator 工具行插槽退役：胶囊组并排位
-   * 对齐参照 composer-status-row 形态）；undefined/空不渲染 */
+   *  胶囊传入——StatusCapsuleGroup 容器（互斥单开 context + 并排布局）在
+   *  Composer 侧承担，children 为胶囊实例（goal 五回调/判定全在 ChatPage，
+   *  Composer 只当布局容器——原 goalIndicator 工具行插槽退役：胶囊组并排位
+   *  对齐参照 composer-status-row 形态）；undefined/空不渲染 */
   statusCapsules?: ReactNode;
+  /** 会话已有消息（占位文案分流——参照 chat.placeholder：新任务「向 … 提问」、
+   *  有历史的后续轮「提出后续修改要求」）；缺省按新任务 */
+  hasHistory?: boolean;
 }
 
 /** 附件草稿（chips 数据源）：ack=null 为上传在途，failed=true 为上传失败
@@ -51,18 +63,22 @@ interface DraftAttachment {
   isImage: boolean;
 }
 
-/** 自动增高常量（对齐参考实现 autosize minRows 1 / maxRows 8）：
- * 单行高 ≈ 14px × 1.6 行高 + 上下 padding 12px+6px = 40px；上限 8 行。 */
+/** 自动增高（对齐参照实现 Lexical 输入 min-h-10 / max-h-40）：单行 40px，上限
+ * 160px（8 行 × 20px）后内部滚动。 */
 const TA_MIN_HEIGHT = 40;
-const TA_MAX_HEIGHT = 8 * 22 + 18; // 8 行 × 行高 22 + 18 padding ≈ 194px
+const TA_MAX_HEIGHT = 160;
 
 /** 附件数量上限（对齐参照实现 Z9 maxFiles 8）：超限截断 + 提示行。 */
 const MAX_ATTACHMENTS = 8;
 
+/** 粘贴超长纯文本阈值（参照实现粘贴插件：≥ 15360 字符的纯文本转文本附件，
+ * 不直接灌进输入框）。 */
+const LONG_TEXT_PASTE = 15_360;
+
 export function Composer(props: ComposerProps) {
   const [text, setText] = useState('');
   const [drafts, setDrafts] = useState<DraftAttachment[]>([]);
-  // 附件上限提示（对齐参照实现 Z9 toast 语义——无 toast 体系，chips 区内联提示行
+  // 附件上限提示（对齐参照实现 Z9 toast 语义——无 toast 体系，框下内联提示行
   // 3 秒自动消退；同批连续触发重置计时）
   const [limitNotice, setLimitNotice] = useState(false);
   const limitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -155,29 +171,47 @@ export function Composer(props: ComposerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.dropFiles?.seq]);
 
-  // 粘贴附件（P1 审计 #2）：剪贴板含文件（截图 Ctrl+V / 复制的图片或文件）时
-  // 拦截为附件上传，复用「+」按钮同链路（预览/上传/chips 同一套）；纯文本粘贴
-  // 不含 file item 放行默认行为。文件内容不走文本粘贴通道（截图 png 会粘出空串
-  // /乱码字符——preventDefault 在确认有文件后才执行）。
+  // 粘贴（对齐参照实现粘贴插件的判定次序）：
+  // ① 剪贴板含文件（截图 Ctrl+V / 复制的图片或文件）且非表格形态 → 拦截为附件
+  //    上传，复用「+」按钮同链路（文件内容不走文本粘贴通道——截图 png 会粘出
+  //    空串/乱码字符；preventDefault 在确认有文件后才执行）；表格形态（文本含
+  //    制表符，或 HTML 是 Excel / <table>）保持默认粘贴为文本；
+  // ② 无文件的纯文本 ≥ 15360 字符 → 转文本附件（upload 通道在场时）；
+  // ③ 其余默认粘贴。
   // vision 门控（审计 P3 #24）：无 VL 模型粘了也读不了图——图片滤除（与「+」
   // 同款门控），文档照常上传；纯图片粘贴 preventDefault 防字节进 textarea 乱码
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    if (!props.upload) return;
-    const items = e.clipboardData?.items;
-    if (!items) return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const plain = typeof dt.getData === 'function' ? dt.getData('text/plain') : '';
+    const html = typeof dt.getData === 'function' ? dt.getData('text/html') : '';
+    const spreadsheetLike =
+      plain.includes('\t') ||
+      /<table[\s>]/i.test(html) ||
+      /urn:schemas-microsoft-com:office:excel/i.test(html);
+    const items = dt.items;
     const files: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind !== 'file') continue;
-      const f = item.getAsFile();
-      if (f) files.push(f);
+    if (items) {
+      for (const item of Array.from(items)) {
+        if (item.kind !== 'file') continue;
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
     }
-    if (files.length === 0) return;
-    const accepted =
-      props.visionEnabled === false
-        ? files.filter((f) => !f.type.toLowerCase().startsWith('image/'))
-        : files;
-    e.preventDefault();
-    if (accepted.length > 0) pickFiles(accepted);
+    if (!spreadsheetLike && files.length > 0) {
+      if (!props.upload) return;
+      const accepted =
+        props.visionEnabled === false
+          ? files.filter((f) => !f.type.toLowerCase().startsWith('image/'))
+          : files;
+      e.preventDefault();
+      if (accepted.length > 0) pickFiles(accepted);
+      return;
+    }
+    if (props.upload && plain.length >= LONG_TEXT_PASTE) {
+      e.preventDefault();
+      pickFiles([new File([plain], '粘贴文本.txt', { type: 'text/plain' })]);
+    }
   };
 
   const submit = (mode: 'send' | 'steer') => {
@@ -211,150 +245,60 @@ export function Composer(props: ComposerProps) {
     textareaRef.current = el;
   }, []);
 
-  const plusIcon = (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M5 12h14" />
-      <path d="M12 5v14" />
-    </svg>
-  );
+  // 占位文案（参照 chat.placeholder 三态）：任务处理中「继续输入以排队后续修改」；
+  // 空闲时按有无历史分「向 … 提问」/「提出后续修改要求」（本项目无 @ 上下文与
+  // / 斜杠命令，新任务文案不带这两段）
+  const placeholder = props.running
+    ? '继续输入以排队后续修改'
+    : props.hasHistory
+      ? '提出后续修改要求'
+      : '向 adk-agent 提问';
+
+  const images = drafts.filter((d) => d.isImage);
+  const docs = drafts.filter((d) => !d.isImage);
 
   return (
-    /* 输入区外层全宽（渐变底/发丝顶边随视口），内容跟随 input-area padding 20px
-       全宽（与消息区共享同套 padding 节奏——全宽减视口留白，左缘天然对齐；
-       窄视口即 calc(100vw - 40px) 的等效留白） */
+    /* 输入区外层全宽（左右 16px 与消息列同缘；底 16px——参照 dock 的 pb-4）：
+       无分隔线无底色，消息列不滚入其下 */
     <div className="input-area">
       {/* steer 可见队列（P1 审计 #1）：运行中发送的持久承载——条目在此可见可删，
           未消费的消息不进聊天气泡（队列是唯一持久可见处；3 秒 SteerNotice 只承担
           即时反馈）。条目随 run 终态清空（已消费进本轮）或用户手动删除 */}
       {props.steerQueue && props.steerQueue.length > 0 ? (
         <div
-          className="mx-1 mb-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--tool-inset-bg)] px-3 py-1.5"
+          className="composer-queue"
           data-testid="steer-queue"
         >
-          <div className="mb-1 text-[11px] font-bold text-[var(--muted)]" data-testid="steer-queue-count">
+          <div className="composer-queue-count" data-testid="steer-queue-count">
             待处理 {props.steerQueue.length} 条（下轮自动处理）
           </div>
           {props.steerQueue.map((q) => (
-            <div key={q.id} className="flex items-center gap-2 py-0.5" data-testid="steer-queue-item">
-              <span className="min-w-0 flex-1 truncate text-xs text-[var(--text)]" title={q.text}>
+            <div key={q.id} className="composer-queue-item" data-testid="steer-queue-item">
+              <span className="composer-queue-text" title={q.text}>
                 {q.text}
               </span>
               <button
                 type="button"
                 aria-label={`移除待处理 ${q.text}`}
                 title="从队列删除（不发送）"
-                className="shrink-0 cursor-pointer px-1 text-base leading-none text-[var(--muted)] transition-colors hover:text-[var(--text-h)]"
+                className="composer-queue-remove"
                 data-testid="steer-queue-remove"
                 onClick={() => props.onRemoveSteer?.(q.id)}
               >
-                ×
+                <Icon size={12}>{ICON_CLOSE}</Icon>
               </button>
             </div>
           ))}
         </div>
       ) : null}
-      {/* 附件上限提示（Z9）：超限截断时 3 秒内联提示（无 toast 体系的等价形态） */}
-      {limitNotice ? (
-        <div className="text-xs text-[var(--error)]" data-testid="attachment-limit-notice">
-          最多只能添加 8 个附件
-        </div>
-      ) : null}
-      {/* 待发送图片预览条（64px 方块 + 右上圆形删除钮）——isImage 承载分流 */}
-      {drafts.some((d) => d.isImage) ? (
-        <div className="flex flex-wrap gap-2" data-testid="attachment-chips">
-          {drafts
-            .filter((d) => d.isImage)
-            .map((d) => (
-              <div key={d.key} className="pending-img-chip">
-                <img src={d.previewUrl} alt={d.file.name} />
-                <button
-                  type="button"
-                  aria-label={`移除附件 ${d.file.name}`}
-                  className="pending-img-remove"
-                  onClick={() => removeDraft(d.key)}
-                >
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
-                    <path d="M18 6 6 18" />
-                    <path d="m6 6 12 12" />
-                  </svg>
-                </button>
-                {d.ack !== null ? (
-                  <span className="pending-chip-note text-[var(--done)]">✓</span>
-                ) : d.failed ? (
-                  <span className="pending-chip-note flex items-center justify-center gap-1 text-[var(--error)]">
-                    上传失败
-                    <button
-                      type="button"
-                      aria-label={`重试上传 ${d.file.name}`}
-                      data-testid="attachment-retry"
-                      className="cursor-pointer underline underline-offset-2"
-                      onClick={() => retryDraft(d.key)}
-                    >
-                      重试
-                    </button>
-                  </span>
-                ) : (
-                  <span className="pending-chip-note text-white/85">上传中…</span>
-                )}
-              </div>
-            ))}
-        </div>
-      ) : null}
-      {/* 待发送文档胶囊条 / 在途与失败的非图片 chip */}
-      {drafts.some((d) => !d.isImage) ? (
-        <div className="flex flex-wrap gap-2" data-testid={drafts.some((d) => d.isImage) ? undefined : 'attachment-chips'}>
-          {drafts
-            .filter((d) => !d.isImage)
-            .map((d) => (
-              <span
-                key={d.key}
-                className={`pending-doc-chip ${d.failed ? 'is-failed' : ''}`}
-              >
-                <svg className="pending-doc-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
-                  <path d="M14 2v4a2 2 0 0 0 2 2h4" />
-                </svg>
-                <span className="pending-doc-name" title={d.file.name}>
-                  {d.file.name} {formatSize(d.file.size)}
-                </span>
-                {d.ack !== null ? (
-                  <span className="text-[var(--done)]">✓</span>
-                ) : d.failed ? (
-                  <span className="flex items-center gap-1 whitespace-nowrap text-[var(--error)]">
-                    上传失败
-                    <button
-                      type="button"
-                      aria-label={`重试上传 ${d.file.name}`}
-                      data-testid="attachment-retry"
-                      className="cursor-pointer underline underline-offset-2"
-                      onClick={() => retryDraft(d.key)}
-                    >
-                      重试
-                    </button>
-                  </span>
-                ) : (
-                  <span className="text-[var(--muted)]">上传中…</span>
-                )}
-                <button
-                  type="button"
-                  aria-label={`移除附件 ${d.file.name}`}
-                  className="pending-doc-remove"
-                  onClick={() => removeDraft(d.key)}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-        </div>
-      ) : null}
-
       {/* composer 上沿状态胶囊组（胶囊组重构批）：goal+activity 并排（组内
           互斥单开）；空组不渲染（无胶囊零占位） */}
       {props.statusCapsules != null ? (
         <StatusCapsuleGroup>{props.statusCapsules}</StatusCapsuleGroup>
       ) : null}
 
-      {/* composer 容器：textarea 上、工具行下（focus-within accent 描边） */}
+      {/* composer 容器（参照 data-composer-layout=stacked：圆角 16px、0.5px 描边、
+          p-3、列向 gap-3——附件区在上、输入居中、工具行在下） */}
       <form
         className="composer"
         data-testid="composer"
@@ -363,29 +307,121 @@ export function Composer(props: ComposerProps) {
           submit(props.running ? 'steer' : 'send');
         }}
       >
-        <div className="composer-main">
-          <textarea
-            ref={onTextarea}
-            aria-label="消息输入框"
-            className="composer-textarea"
-            rows={1}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onPaste={onPaste}
-            onKeyDown={(e) => {
-              // Enter 发送、Shift+Enter 换行；IME 组合期 Enter 是候选词确认，不触发
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                submit(props.running ? 'steer' : 'send');
-              }
-            }}
-            placeholder={
-              props.running
-                ? '运行中：可输入指示调整方向，或点击打断'
-                : '输入消息… (Enter 发送，Shift+Enter 换行)'
+        {/* 待发送附件区（框内上沿——参照 div.contents > flex-col items-start gap-2）：
+            图片 48px 缩略图 + 文档胶囊，同一 testid 壳承载 */}
+        {drafts.length > 0 ? (
+          <div className="composer-attachments" data-testid="attachment-chips">
+            {images.length > 0 ? (
+              <div className="flex max-w-full flex-wrap items-center gap-2">
+                {images.map((d) => (
+                  <div
+                    key={d.key}
+                    className="pending-img-chip"
+                    data-upload-status={d.ack !== null ? 'ready' : d.failed ? 'failed' : 'uploading'}
+                  >
+                    <img src={d.previewUrl} alt={d.file.name} />
+                    {d.ack !== null ? (
+                      <span className="pending-chip-ready" title="上传完成">
+                        ✓
+                      </span>
+                    ) : d.failed ? (
+                      <span className="pending-chip-overlay" role="alert">
+                        <span className="text-[var(--error)]">上传失败</span>
+                        <button
+                          type="button"
+                          aria-label={`重试上传 ${d.file.name}`}
+                          data-testid="attachment-retry"
+                          className="cursor-pointer text-[var(--error)] underline underline-offset-2"
+                          onClick={() => retryDraft(d.key)}
+                        >
+                          重试
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="pending-chip-overlay" role="status">
+                        上传中…
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`移除附件 ${d.file.name}`}
+                      className="pending-img-remove"
+                      onClick={() => removeDraft(d.key)}
+                    >
+                      <Icon size={10}>{ICON_CLOSE}</Icon>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {docs.length > 0 ? (
+              <div className="flex max-w-full flex-wrap items-center gap-2">
+                {docs.map((d) => (
+                  <span
+                    key={d.key}
+                    className="pending-doc-chip"
+                    data-upload-status={d.ack !== null ? 'ready' : d.failed ? 'failed' : 'uploading'}
+                  >
+                    <span className="pending-doc-icon">
+                      <Icon size={16}>{ICON_FILE_TEXT}</Icon>
+                    </span>
+                    <span className="min-w-0 max-w-40 flex-1">
+                      <span className="pending-doc-name" title={`${d.file.name} · ${formatSize(d.file.size)}`}>
+                        {d.file.name}
+                      </span>
+                      <span className="pending-doc-type">{fileTypeOf(d.file.name)}</span>
+                    </span>
+                    {d.ack !== null ? (
+                      <span className="shrink-0 text-xs text-[var(--muted)]">✓</span>
+                    ) : d.failed ? (
+                      <span className="flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-[var(--error)]">
+                        上传失败
+                        <button
+                          type="button"
+                          aria-label={`重试上传 ${d.file.name}`}
+                          data-testid="attachment-retry"
+                          className="cursor-pointer underline underline-offset-2"
+                          onClick={() => retryDraft(d.key)}
+                        >
+                          重试
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="shrink-0 text-xs text-[var(--muted)]">上传中…</span>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`移除附件 ${d.file.name}`}
+                      className="pending-doc-remove"
+                      onClick={() => removeDraft(d.key)}
+                    >
+                      <Icon size={10}>{ICON_CLOSE}</Icon>
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        <textarea
+          ref={onTextarea}
+          aria-label="消息输入框"
+          className="composer-textarea"
+          rows={1}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onPaste={onPaste}
+          onKeyDown={(e) => {
+            // Enter 发送、Shift+Enter 换行；IME 组合期 Enter 是候选词确认，不触发
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              submit(props.running ? 'steer' : 'send');
             }
-          />
-        </div>
+          }}
+          placeholder={placeholder}
+        />
+        {/* 工具行（参照 group/toolbar flex items-end gap-3）：左「+」附件，右圆环 +
+            发送 / 打断（同一枚圆形钮位——参照 STOP 替换 SEND 的单钮语义） */}
         <div className="composer-tools">
           <div className="composer-tools-left">
             {/* 附件入口：隐藏 file input 多选；steer 通道纯文本故 running 期隐藏 */}
@@ -405,9 +441,10 @@ export function Composer(props: ComposerProps) {
                   aria-label="添加附件"
                   title="添加附件"
                   className="tool-btn"
+                  data-testid="attachment-button"
                   onClick={() => fileInputRef.current?.click()}
                 >
-                  {plusIcon}
+                  <Icon size={16}>{ICON_PLUS}</Icon>
                 </button>
                 {/* vision 门控提示（审计 P3 #24 对齐参考实现 plus-menu-hint 文案）：
                     无 VL 模型时「+」旁常显——图片被拒收的在场解释 */}
@@ -423,12 +460,13 @@ export function Composer(props: ComposerProps) {
             ) : null}
           </div>
           <div className="composer-tools-right">
-            {/* 上下文容量圆环（参照实现 Zed 式位置：composer 工具行右端、发送钮旁；悬停显面板） */}
+            {/* 上下文容量圆环（参照 chat-context-usage-trigger：幽灵图标钮位、
+                悬停显面板） */}
             <UsageIndicator usage={props.usage ?? null} />
             {props.running ? (
               /* 运行中单钮两态（参照实现语义：一钮随输入切换——空文本=打断
-                 红方块；有文本=发送即 steer 纸飞机追加指示。两钮并排语义冗余
-                 且打断/发送误触风险，用户实测裁定撤并） */
+                 方块；有文本=发送即 steer（参照「加入队列」同发送钮形态）。两钮
+                 并排语义冗余且打断/发送误触风险，用户实测裁定撤并） */
               text.trim().length > 0 ? (
                 <button
                   type="submit"
@@ -437,9 +475,7 @@ export function Composer(props: ComposerProps) {
                   title="插入指示（运行中追加，本轮剩余推理中使用）"
                   className="tool-btn pill-btn"
                 >
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M3 11l18-8-8 18-2.5-7.5z" />
-                  </svg>
+                  <Icon size={16}>{ICON_ARROW_UP}</Icon>
                 </button>
               ) : (
                 <button
@@ -447,11 +483,10 @@ export function Composer(props: ComposerProps) {
                   className="tool-btn stop-btn"
                   aria-label="打断"
                   title="打断"
+                  data-testid="composer-stop"
                   onClick={props.onCancel}
                 >
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <rect x="6" y="6" width="12" height="12" rx="1.5" />
-                  </svg>
+                  <Icon size={16}>{ICON_SQUARE_FILL}</Icon>
                 </button>
               )
             ) : (
@@ -461,15 +496,29 @@ export function Composer(props: ComposerProps) {
                 aria-label="发送"
                 title={uploading ? '附件上传中，落定后可发送' : '发送 (Enter)'}
                 className="tool-btn send-btn"
+                data-testid="composer-send"
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M3 11l18-8-8 18-2.5-7.5z" />
-                </svg>
+                <Icon size={16}>{ICON_ARROW_UP}</Icon>
               </button>
             )}
           </div>
         </div>
       </form>
+      {/* 附件数量上限提示（参照 attachment error 行：框下警示文字，3 秒消退） */}
+      {limitNotice ? (
+        <p className="composer-notice" data-testid="attachment-limit-notice">
+          <Icon size={16} className="mt-0.5 shrink-0">
+            {ICON_INFO}
+          </Icon>
+          最多只能添加 8 个附件
+        </p>
+      ) : null}
     </div>
   );
+}
+
+/** 文件名 → 类型标签（扩展名大写；无扩展名回落「文件」）——文档胶囊副标题。 */
+function fileTypeOf(name: string): string {
+  const ext = /\.([A-Za-z0-9]{1,8})$/.exec(name)?.[1];
+  return ext ? ext.toUpperCase() : '文件';
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import type { UiItem } from '@/state/chat';
-import { deriveRenderItems, formatWorkDuration, type RenderItem, type SegWrap } from '@/utils/chatFlow';
+import type { TurnHeadItem, UiItem } from '@/state/chat';
+import { deriveRenderItems, formatWorkDuration, type SegWrap } from '@/utils/chatFlow';
 import { MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
@@ -18,17 +18,20 @@ export interface TurnJump {
 /** 错误条操作钮（对齐参照实现 Z8 复制/重试子集）：复制写「message（码 code）」
  * 打勾反馈 1.2s；重试 = resume run（空文本恢复——与审批回填恢复链同语义），
  * run 在途置灰防重复。detail 全文展开需 wire 扩展（登记不跟）。 */
-function ErrorActions(props: { message: string; code: number; running?: boolean; onRetry?: () => void }) {
+function ErrorActions(props: {
+  message: string;
+  code: number;
+  running?: boolean;
+  onRetry?: () => void;
+}) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copy = () => {
-    void navigator.clipboard
-      ?.writeText(`${props.message}（码 ${props.code}）`)
-      .then(() => {
-        setCopied(true);
-        if (timerRef.current) clearTimeout(timerRef.current);
-        timerRef.current = setTimeout(() => setCopied(false), 1200);
-      });
+    void navigator.clipboard?.writeText(`${props.message}（码 ${props.code}）`).then(() => {
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1200);
+    });
   };
   return (
     <span className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -58,32 +61,149 @@ function ErrorActions(props: { message: string; code: number; running?: boolean;
   );
 }
 
-/** 段展开态注册（段内容钳制批——对齐参照实现展开钮形态）：segKey→已展开。
- * 模块级 Map（虚拟化逐行重挂不丢——同 SubagentCard askDrafts 先例）；
- * setExpandedSeg 供展开行点击写回。 */
+/** 轮次历史展开态注册：segKey（= 轮次头 id）→ 已展开。模块级 Map（虚拟化逐行
+ * 重挂不丢）；默认收起——完成的轮次只留状态头 + 最新正文（对齐参照实现
+ * v4 轮次单元：中间过程折进「已工作 N 秒 ›」后面）。setExpanded 写回由
+ * MessageList 的 onToggleHistory 承担。 */
 const expandedSegs = new Map<string, true>();
 
-/** 轮次段容器包装（轮次段聚合呈现批）：段内行统一套左边框竖线 + 缩进——
- * 轻量分组感（对齐参照 section 形态，不做重卡片）。虚拟化逐行渲染下每行
- * 各画 border-l（同色同位）视觉连成一条竖线；first 行 pt、last 行 pb 收口。
- * wrap 缺席（lead 区/无头旧会话）原样透传——平铺形态零破坏。 */
-function SegBox(props: { wrap?: SegWrap; children: ReactNode }) {
-  if (!props.wrap) return <>{props.children}</>;
-  const { first, last } = props.wrap;
+/** 轮次行外壳（对齐参照实现 TAn section / yAn 段的行距口径）：行距由落位信息
+ * 施加——轮次首行 pt-14（section 上沿留白）、末行 pb-5、段内兄弟行 pt-5
+ * （工作行相邻收紧 pt-3）。无落位（lead 区/无头旧会话）原样透传——平铺形态
+ * 零破坏。旧 SegBox 的逐行假竖线撤除（参照实现轮次内没有竖线分组）。 */
+function TurnRow(props: { wrap?: SegWrap; children: ReactNode }) {
+  const w = props.wrap;
+  if (!w) return <>{props.children}</>;
+  const gap = w.gap === 'none' ? 'pt-14' : w.gap === 'work' ? 'pt-3' : 'pt-5';
   return (
     <div
-      data-testid="turn-seg-row"
-      data-segkey={props.wrap.segKey}
-      className={`ml-3 border-l-2 border-[var(--border)] pl-3 ${first ? 'pt-0.5' : ''} ${last ? 'pb-1' : ''}`}
+      data-testid="turn-row"
+      data-segkey={w.segKey}
+      data-role={w.role}
+      className={`${gap}${w.last ? ' pb-5' : ''}`}
     >
       {props.children}
     </div>
   );
 }
 
+/** 实时已工作时长文案（渲染期现算——tick 计数器 state 驱动每秒重渲染；同
+ *  SubagentActivityPill.useElapsedText 的口径，formatWorkDuration 单位复用）。 */
+function liveWorkDuration(startedAt: number): string {
+  return formatWorkDuration(Date.now() - startedAt);
+}
+
+/** 轮次状态头（对齐参照实现 _An）：细线分隔的状态行「已工作 N 秒 ›」——
+ * 仅轮次完成后渲染（运行中不出状态头，在途时长由流尾 WorkingRow 承载）；
+ * 可折叠的头点击展开/收起折叠历史（chevron 右向、展开态 rotate-90 朝下）；
+ * 默认展开的段不可点且不出箭头（参照 onOpenChange 缺席的头）。 */
+function TurnHeadRow(props: {
+  item: TurnHeadItem;
+  collapsible: boolean;
+  open: boolean;
+  onToggle?(): void;
+}) {
+  const { item } = props;
+  const label =
+    item.state === 'interrupted'
+      ? '已停止'
+      : item.state === 'running'
+        ? '工作中'
+        : item.state === 'done' && item.durationMs
+          ? `已工作 ${formatWorkDuration(item.durationMs)}`
+          : '已处理';
+  const body = (
+    <>
+      <span className="truncate">{label}</span>
+      {props.collapsible ? (
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          data-testid="turn-head-chevron"
+          className={`size-4 shrink-0 opacity-70 transition-transform duration-200 motion-reduce:transition-none ${
+            props.open ? 'rotate-90' : ''
+          }`}
+        >
+          <path d="m9 18 6-6-6-6" />
+        </svg>
+      ) : null}
+    </>
+  );
+  return (
+    <div
+      className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-[var(--border)]/50 pb-2"
+      data-testid="turn-head"
+      data-state={item.state}
+      data-history-open={props.collapsible ? String(props.open) : undefined}
+    >
+      {props.collapsible ? (
+        <button
+          type="button"
+          aria-expanded={props.open}
+          aria-label={props.open ? '收起本轮工作过程' : '展开本轮工作过程'}
+          onClick={props.onToggle}
+          className="inline-flex max-w-full cursor-pointer items-center gap-2 text-left text-sm text-[var(--muted)] transition-colors hover:text-[var(--text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+        >
+          {body}
+        </button>
+      ) : (
+        <span className="inline-flex max-w-full items-center gap-2 text-left text-sm text-[var(--muted)]">
+          {body}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** 流尾工作状态行（对齐参照实现 loading slot 行：运行中轮次末尾的
+ *  「工作中 N 秒」——旋转小环 + 1s tick 实时时长；主栏与分屏面板同形态。
+ * tick 走计数器 state——渲染期现算文案，无 effect 内同步 setState）。 */
+function WorkingRow(props: { startedAt?: number }) {
+  const [, setTick] = useState(0);
+  const live = props.startedAt !== undefined;
+  useEffect(() => {
+    if (!live) return;
+    const timer = setInterval(() => setTick((t) => (t + 1) % Number.MAX_SAFE_INTEGER), 1000);
+    return () => clearInterval(timer);
+  }, [live]);
+  const elapsed = live ? liveWorkDuration(props.startedAt as number) : '';
+  return (
+    <div className="flex items-center gap-2 text-sm text-[var(--muted)]" data-testid="turn-working">
+      <svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="shrink-0 motion-safe:animate-spin"
+        aria-hidden="true"
+      >
+        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+      </svg>
+      <span className="tabular-nums" data-testid="turn-working-label">
+        工作中{elapsed ? ` ${elapsed === '1 秒内' ? '1 秒' : elapsed}` : ''}
+      </span>
+    </div>
+  );
+}
+
 function Row(props: {
-  item: UiItem | Extract<RenderItem, { kind: 'expand_segment' }>;
+  item: UiItem;
   busy?: boolean;
+  /** 轮次落位（段内行序/行距——TurnRow 消费；状态头读 collapsible） */
+  wrap?: SegWrap;
+  /** 本轮折叠历史是否展开（状态头 aria-expanded / chevron 朝向） */
+  historyOpen?: boolean;
   running?: boolean;
   onDecision?(allow: boolean, remember?: RememberRequest): void;
   onAnswer?(answer: string, opts?: { declined?: boolean }): Promise<void>;
@@ -91,117 +211,23 @@ function Row(props: {
   /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
    *  缺省行只读不可点 */
   onOpenSubagentEntry?(notice: import('@/utils/subagentNotice').SubagentNotice): void;
-  /** 段钳制展开回调（expand_segment 行点击——宿主写 expandedSegs+bump） */
-  onExpandSeg?(segKey: string): void;
+  /** 折叠历史开合回调（状态头点击——宿主写 expandedSegs+bump） */
+  onToggleHistory?(segKey: string): void;
 }) {
   const { item } = props;
-  if (item.kind === 'expand_segment') {
-    // 段内容钳制展开钮（对齐参照实现展开钮形态——底部中央向下箭头圆钮）：
-    // 点击通知宿主展开（onExpandSeg 回调写模块级 Map + bump tick）
-    return (
-      <div className="relative my-1 flex h-8 items-center justify-center" data-testid="seg-expand-row">
-        <div className="absolute inset-x-4 top-0 h-px bg-[var(--border)]" />
-        <button
-          type="button"
-          data-testid="seg-expand-btn"
-          aria-label={`展开段（还有 ${item.hiddenCount} 行）`}
-          title={`展开段（还有 ${item.hiddenCount} 行）`}
-          className="relative z-[1] flex size-7 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--muted)] shadow-[var(--shadow-sm)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-          onClick={() => props.onExpandSeg?.(item.segKey)}
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="m6 9 6 6 6-6" />
-          </svg>
-        </button>
-      </div>
-    );
-  }
   if (item.kind === 'message')
-    return (
-      <MessageBubble
-        item={item}
-        onOpenSubagentEntry={props.onOpenSubagentEntry}
-      />
-    );
+    return <MessageBubble item={item} onOpenSubagentEntry={props.onOpenSubagentEntry} />;
   if (item.kind === 'tool') return <ToolCard item={item} />;
   if (item.kind === 'artifact') return <ArtifactCard item={item} />;
-  if (item.kind === 'turn_head') {
-    // 轮次头（对齐参照实现 Z3 + 轮次段聚合批段头增强）：段容器开启行——状态
-    // 图标（running 旋转环 / done ✓ / interrupted 停止方块 / plain 无）+
-    // 状态文案（工作中/已工作 {duration}/已停止/已处理），border-b 分隔，
-    // 暗淡小字弱于正文行
-    const label =
-      item.state === 'interrupted'
-        ? '已停止'
-        : item.state === 'running'
-          ? '工作中'
-          : item.state === 'done' && item.durationMs
-            ? `已工作 ${formatWorkDuration(item.durationMs)}`
-            : '已处理';
+  if (item.kind === 'turn_head')
     return (
-      <div
-        className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-1.5 pt-1"
-        data-testid="turn-head"
-        data-state={item.state}
-      >
-        <span className="flex min-w-0 items-center gap-1.5 text-xs text-[var(--muted)]">
-          {/* 段状态图标（motion-safe 门控动画；plain 无图标——"已处理"弱呈现） */}
-          {item.state === 'running' ? (
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              className="shrink-0 text-[var(--doing)] motion-safe:animate-spin"
-              aria-hidden="true"
-              data-testid="turn-head-glyph"
-              data-glyph="running"
-            >
-              <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-            </svg>
-          ) : item.state === 'done' ? (
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="shrink-0 text-[var(--done)]"
-              aria-hidden="true"
-              data-testid="turn-head-glyph"
-              data-glyph="done"
-            >
-              <path d="M20 6 9 17l-5-5" />
-            </svg>
-          ) : item.state === 'interrupted' ? (
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="shrink-0"
-              aria-hidden="true"
-              data-testid="turn-head-glyph"
-              data-glyph="interrupted"
-            >
-              <rect x="6" y="6" width="12" height="12" rx="1.5" />
-            </svg>
-          ) : null}
-          {label}
-        </span>
-      </div>
+      <TurnHeadRow
+        item={item}
+        collapsible={!!props.wrap?.collapsible}
+        open={!!props.historyOpen}
+        onToggle={props.onToggleHistory ? () => props.onToggleHistory?.(item.id) : undefined}
+      />
     );
-  }
   if (item.kind === 'interaction') {
     // 交互生命周期卡（ask_user 提问 / shell 审批单卡全生命周期）：pending 交互态
     // 回调贯通提交链路；settled/held/unknown 摘要态纯展示
@@ -230,7 +256,9 @@ function Row(props: {
   }
   return (
     <div className="my-1.5 flex w-full max-w-[88%] flex-wrap items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
-      <span className="min-w-0 flex-1">出错了：{item.envelope.message}（码 {item.envelope.code}）</span>
+      <span className="min-w-0 flex-1">
+        出错了：{item.envelope.message}（码 {item.envelope.code}）
+      </span>
       <ErrorActions
         message={item.envelope.message}
         code={item.envelope.code}
@@ -281,40 +309,22 @@ function ListSkeleton() {
   );
 }
 
-/** 进场动画壳（无 ref——react-hooks/refs 对带 ref 回调的元素整体按 ref 渲染上下文
- * 判定，动画壳内联会连坐）：动画判定首值定格（useState 初始值）——基线 effect 更新后
- * 外层重渲染不回收首载行的动画类（class 移除会中断进行中的 CSS 动画）；卸载重挂
- * （虚拟化滚动回看旧行）时新实例按当前基线判定，旧行不再重播。 */
-function EnterGate(props: { animate: boolean; delay: number; children: ReactNode }) {
-  const [everAnimated] = useState(props.animate);
-  return (
-    <div
-      className={everAnimated ? 'msg-enter' : undefined}
-      style={everAnimated ? { animationDelay: `${props.delay}ms` } : undefined}
-    >
-      {props.children}
-    </div>
-  );
-}
-
 export function MessageList(props: {
   items: UiItem[];
   loading?: boolean;
   loadFailed?: boolean;
-  /** run 在途（首字节占位的判定源——ChatPage 装配 state.running） */
+  /** run 在途（末轮运行态——无显式轮次头的流的隐式头推断源；ChatPage 装配
+   *  state.running，分屏面板按子代理快照状态） */
   running?: boolean;
-  /** 交互提交在途（按钮统一置灰防重复提交——提交链路 busy 透传） */
+  /** 在途起点（ms）：流尾工作状态行的实时计时兜底源（轮次头无 startedAt 时） */
+  runningSince?: number;
   interactionBusy?: boolean;
   /** 轮次导航跳转指令（msgId 寻址 → 虚拟行 scrollToIndex 定位 + turn-flash 高亮） */
   turnJump?: TurnJump | null;
   /** 当前轮次上报（滚动跟随：轨道 active 高亮由宿主页承接） */
   onActiveTurnChange?(msgId: string | null): void;
   /** exec 决策回调（callId 寻址 approve 链路由 ChatPage 装配） */
-  onInteractionDecision?(
-    callId: string,
-    allow: boolean,
-    remember?: RememberRequest,
-  ): void;
+  onInteractionDecision?(callId: string, allow: boolean, remember?: RememberRequest): void;
   /** ask 回答回调（callId 寻址 ask-answer 链路由 ChatPage 装配）；opts.declined=
    *  拒绝回答方向（固定文案通道，denied 落定灰显） */
   onInteractionAnswer?(
@@ -344,18 +354,18 @@ export function MessageList(props: {
   // 贴底状态镜像（state）：滚动到底钮的显示依据（ref 变更不触发重渲染——按钮
   // 显隐必须走 state；同值 setAtBottom 被 React 收敛，滚动高频触发零额外渲染）
   const [atBottom, setAtBottom] = useState(true);
-  // 段展开态写回触发器（expandedSegs Map 是模块级非响应式——点击展开行后 bump
+  // 历史展开态写回触发器（expandedSegs Map 是模块级非响应式——点击状态头后 bump
   // 促使派生 memo 重算输出全行；Map 跨重挂存活所以展开态不因虚拟化丢）
   const [expandedTick, setExpandedTick] = useState(0);
-  // 段展开写回（expand_segment 行点击——Map 登记+bump 触发派生重算输出全行）
-  const onExpandSeg = useCallback((segKey: string) => {
-    expandedSegs.set(segKey, true);
+  // 展开态集合快照（派生入参 + 状态头朝向的同源读数）
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- expandedTick 是展开态写回的重算触发器
+  const expandedSet = useMemo(() => new Set(expandedSegs.keys()), [expandedTick]);
+  // 折叠历史开合（状态头点击——Map 增删+bump 触发派生重算输出全行）
+  const onToggleHistory = useCallback((segKey: string) => {
+    if (expandedSegs.has(segKey)) expandedSegs.delete(segKey);
+    else expandedSegs.set(segKey, true);
     setExpandedTick((v) => v + 1);
   }, []);
-  // 进场动画基线（state 而非 ref：render 期读 ref.current 违反 react-hooks v7 规则）——
-  // 初始装载全部行错峰淡入；此后仅追加行（index >= 基线）播动画
-  //（虚拟化滚动回看旧行不重播——防反复挂载的动画噪音）
-  const [enterBaseline, setEnterBaseline] = useState(0);
   // turn-flash 高亮行（row.key 寻址）：轮次跳转定位后短暂呼吸高亮即退
   const [flashRow, setFlashRow] = useState<string | null>(null);
   // active 轮次上报 rAF 合帧句柄
@@ -367,17 +377,15 @@ export function MessageList(props: {
     () =>
       deriveRenderItems(props.items, {
         subagentNames: props.subagentNames,
-        expandedSegs: new Set(expandedSegs.keys()),
+        expandedSegs: expandedSet,
+        lastTurnRunning: props.running,
+        runningSince: props.runningSince,
       }),
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- expandedTick 是展开态写回的重算触发器
-    [props.items, props.subagentNames, expandedTick],
+    [props.items, props.subagentNames, expandedSet, props.running, props.runningSince],
   );
 
   // 消息 id → items 数组下标（origIdx 语义）：msg-{origIdx} 锚的映射来源
-  const origIdxMap = useMemo(
-    () => new Map(props.items.map((it, i) => [it.id, i])),
-    [props.items],
-  );
+  const origIdxMap = useMemo(() => new Map(props.items.map((it, i) => [it.id, i])), [props.items]);
 
   // 用户轮次在渲染流中的行（renderIndex 升序）：active 追踪与跳转定位的数据源
   const turnRows = useMemo(() => {
@@ -398,34 +406,63 @@ export function MessageList(props: {
   const virtualizer = useVirtualizer({
     count: renderItems.length,
     getScrollElement: () => parentRef.current,
+    // 行高缓存按行 key 存——缺省按下标存：展开/收起折叠历史、实时流插行会让下标
+    // 整体错位，已挂载的行节点不重挂（React key 复用、ref 回调不重触发）→ 旧下标的
+    // 高度套到新行上，行持久重叠（分屏面板展开历史真机实证：3 处错位不自愈）
+    getItemKey: (index) => renderItems[index]?.key ?? index,
     estimateSize: () => 96,
     overscan: 10,
     initialRect: { width: 800, height: 600 }, // jsdom/SSR 下 scrollElement 未量测时的初始视口
   });
 
-  const itemsEmpty = props.items.length === 0;
+  // 空态判定：在途时不算空——流尾工作状态行（整流无轮次的兜底行）仍要渲染
+  // （分屏面板刚打开、子会话事件未到：呈「工作中 N 秒」而非空态引导）
+  const itemsEmpty = props.items.length === 0 && !props.running;
 
-  // 首字节 typing 占位（审计 P2：run 开始后无文本/思考/工具活动时的等待呈现——
-  // 发送后到首 delta 前页面静默的窗口补弱表面空壳气泡 + 打字光标，参照"等待中
-  // 的流式占位"同形态）。流式气泡/思考旁注/工具卡活动行各自已承载运行反馈——
-  // 末项为流式消息、工具卡、交互卡时不重复铺占位
-  const lastItem = props.items[props.items.length - 1];
-  const showTypingPlaceholder =
-    !!props.running &&
-    !(lastItem && (lastItem.kind === 'tool' || lastItem.kind === 'interaction')) &&
-    !(lastItem && lastItem.kind === 'message' && lastItem.streaming);
-
-  // 装载完成后的基线更新（渲染后跑，幂等 max；同值 setState 被 React 收敛不重渲染）
+  // 滚动槽宽上报（composer 同缘对齐——参照实现 composer 与会话列同列同内缩）：
+  // 滚动容器开了 scrollbar-gutter: stable both-edges，消息正文两侧各留一条槽；
+  // composer 在容器外读不到这个宽度——量出单侧槽宽写到页面根的 --msg-gutter，
+  // 输入区左右内缩 = 16px + 槽宽（overlay 滚动条环境槽宽为 0）。量测走 rAF
+  // （渲染提交后）；容器在装载/空态分支后才挂载，按挂载态重跑
+  const listMounted = !props.loading && !itemsEmpty;
   useEffect(() => {
-    setEnterBaseline((b) => Math.max(b, props.items.length));
-  }, [props.items]);
+    if (!listMounted) return;
+    const el = parentRef.current;
+    const root = el?.closest<HTMLElement>('.chat-page-root');
+    if (!el || !root || typeof requestAnimationFrame !== 'function') return;
+    let raf = 0;
+    const measure = () => {
+      raf = 0;
+      root.style.setProperty('--msg-gutter', `${Math.max(0, (el.offsetWidth - el.clientWidth) / 2)}px`);
+    };
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(measure);
+    };
+    schedule();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(schedule);
+      ro.observe(el);
+    }
+    window.addEventListener('resize', schedule);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener('resize', schedule);
+      root.style.removeProperty('--msg-gutter');
+    };
+  }, [listMounted]);
 
-  // 贴底自动滚：items 引用变化（rAF 合帧后的每次提交）即检查——用户读历史（非贴底）不劫持
+  // 贴底自动滚（对齐参照实现 v4 时间线的 following 跟随：内容尺寸变化即回底
+  // ——following && ot()!=='awayFromBottom' && wt()）：items 引用变化（rAF 合帧后
+  // 的每次提交）与流总高变化（图片后加载/钳制过渡/卡展开等不改 items 的变高）
+  // 都检查；读历史（非贴底）不劫持
+  const totalSize = virtualizer.getTotalSize();
   useEffect(() => {
     const el = parentRef.current;
     if (!el || !stickRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [props.items]);
+  }, [props.items, totalSize]);
 
   // 轮次跳转：msgId → 渲染行 index → scrollToIndex 顶到容器上沿 + turn-flash 1.4s
   //（JS 侧 1.5s 清 class，对齐参考实现时序）；跳转即离开贴底，粘滞关闭防拉回
@@ -509,6 +546,7 @@ export function MessageList(props: {
     return (
       <div className="flex-1 overflow-y-auto bg-[var(--bg)] p-5" data-testid="message-list">
         <ListSkeleton />
+        {props.footer ? <div data-testid="message-list-footer">{props.footer}</div> : null}
       </div>
     );
   }
@@ -541,69 +579,68 @@ export function MessageList(props: {
           <div className="empty-title">开始对话</div>
           <div className="empty-desc">发送第一条消息开始交流</div>
         </div>
+        {props.footer ? <div data-testid="message-list-footer">{props.footer}</div> : null}
       </div>
     );
   }
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      {/* 会话列（对齐参照实现 v4 时间线：滚动元素 data-v4-timeline-scroll 带
+          [scrollbar-gutter:stable_both-edges]——滚动条出现前后内容宽度不跳、
+          列居中不偏；桌面端内容左右内缩 16px（v4-conversation-inset，section
+          自身 px 归零——参考帧实测：气泡右沿距窗 15px、状态头细线跨满列宽）。
+          列宽撑满主栏（用户裁定「主面板默认撑满」——参照列类名的 max-w-6xl
+          上限不取）。滚动元素即命名容器（用户气泡 max-w-xl 的容器查询基准
+          ——参照 @min-[624px]/conversation） */}
       <div
         ref={parentRef}
-        className="flex-1 overflow-y-auto overflow-x-hidden bg-[var(--bg)] p-5"
+        className="@container/conversation flex-1 overflow-y-auto overflow-x-hidden bg-[var(--bg)] [scrollbar-gutter:stable_both-edges]"
         data-testid="message-list"
         onScroll={onScroll}
       >
-      {/* 全宽消息区（无居中列，padding 20px 缩进 + 各卡片自身
-          max-width 约束——交互卡/工具卡/助手气泡 88%、用户气泡 75%）；虚拟化行
-          width:100% 跟随容器内容区宽，measureElement 尺寸变化自动重测 */}
-      <div
-        style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
-      >
-        {virtualizer.getVirtualItems().map((vi) => {
-          const row = renderItems[vi.index];
-          if (!row) return null;
-          // 交互卡回调装配（callId 寻址键——仅交互项挂提交链路回调）
-          const item = row.kind === 'single' ? row.item : null;
-          const callId = item && item.kind === 'interaction' ? item.callId : null;
-          const decisionCb = props.onInteractionDecision;
-          const answerCb = props.onInteractionAnswer;
-          // 错峰进场：delay 按序封顶 350ms（prefers-reduced-motion 由 CSS 降级）
-          const animate = vi.index >= enterBaseline;
-          const delay = Math.min(vi.index * 35, 350);
-          // msg-{origIdx} DOM 锚（items 下标语义，对齐参考实现）：仅单行消息项挂载
-          const anchorId =
-            row.kind === 'single' && row.item.kind === 'message'
-              ? `msg-${origIdxMap.get(row.item.id) ?? 0}`
-              : undefined;
-          return (
-            <div
-              key={row.key}
-              data-index={vi.index}
-              id={anchorId}
-              className={row.key === flashRow ? 'turn-flash' : undefined}
-              ref={virtualizer.measureElement}
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width: '100%',
-                transform: `translateY(${vi.start}px)`,
-              }}
-            >
-              <EnterGate animate={animate} delay={delay}>
-                {row.kind === 'toolGroup' ? (
-                  <SegBox wrap={row.wrap}>
+        <div className="w-full" style={{ height: `${totalSize}px`, position: 'relative' }}>
+          {virtualizer.getVirtualItems().map((vi) => {
+            const row = renderItems[vi.index];
+            if (!row) return null;
+            // 交互卡回调装配（callId 寻址键——仅交互项挂提交链路回调）
+            const item = row.kind === 'single' ? row.item : null;
+            const callId = item && item.kind === 'interaction' ? item.callId : null;
+            const decisionCb = props.onInteractionDecision;
+            const answerCb = props.onInteractionAnswer;
+            // msg-{origIdx} DOM 锚（items 下标语义，对齐参考实现）：仅单行消息项挂载
+            const anchorId =
+              row.kind === 'single' && row.item.kind === 'message'
+                ? `msg-${origIdxMap.get(row.item.id) ?? 0}`
+                : undefined;
+            return (
+              <div
+                key={row.key}
+                data-index={vi.index}
+                id={anchorId}
+                className={`px-4${row.key === flashRow ? ' turn-flash' : ''}`}
+                ref={virtualizer.measureElement}
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  width: '100%',
+                  transform: `translateY(${vi.start}px)`,
+                }}
+              >
+                <TurnRow wrap={row.wrap}>
+                  {row.kind === 'working' ? (
+                    <WorkingRow startedAt={row.startedAt} />
+                  ) : row.kind === 'toolGroup' ? (
                     <ToolCallGroup items={row.items} />
-                  </SegBox>
-                ) : row.kind === 'exchange' ? (
-                  // 父子交互链胶囊（轮次段聚合批）：段内同对象轮询卡序列折叠行
-                  <SegBox wrap={row.wrap}>
+                  ) : row.kind === 'exchange' ? (
+                    // 父子交互链胶囊：段内同对象轮询卡序列折叠行
                     <SubagentExchangeCard group={row.group} />
-                  </SegBox>
-                ) : (
-                  <SegBox wrap={row.wrap}>
+                  ) : (
                     <Row
-                      item={row.kind === 'expand_segment' ? row : (row.item as UiItem)}
+                      item={row.item}
+                      wrap={row.wrap}
+                      historyOpen={row.wrap ? expandedSet.has(row.wrap.segKey) : undefined}
                       busy={props.interactionBusy}
                       running={props.running}
                       onDecision={
@@ -618,28 +655,19 @@ export function MessageList(props: {
                       }
                       onErrorRetry={props.onErrorRetry}
                       onOpenSubagentEntry={props.onOpenSubagentEntry}
-                      onExpandSeg={onExpandSeg}
+                      onToggleHistory={onToggleHistory}
                     />
-                  </SegBox>
-                )}
-              </EnterGate>
-            </div>
-          );
-        })}
-      </div>
-      {/* 首字节占位行（虚拟化容器外——单行固定不进流；弱表面空壳 + typing 光标） */}
-      {showTypingPlaceholder ? (
-        <div className="flex justify-start py-2" data-testid="typing-placeholder">
-          <div className="w-fit max-w-[88%] rounded-[var(--radius)] border border-[var(--assistant-border)] bg-[var(--assistant-bg)] px-[18px] py-[14px] text-sm [border-bottom-left-radius:4px] [box-shadow:var(--shadow-sm),var(--edge-hi)]">
-            <span className="typing" />
-          </div>
+                  )}
+                </TurnRow>
+              </div>
+            );
+          })}
         </div>
-      ) : null}
-      {/* 流尾插槽（宿主页子代理区挂载点）：虚拟化流末尾随流滚动——贴底自动滚
-          （scrollTop=scrollHeight）天然覆盖插槽高度 */}
-      {props.footer ? (
-        <div data-testid="message-list-footer">{props.footer}</div>
-      ) : null}
+        <div className="w-full px-4">
+          {/* 流尾插槽（宿主页子代理区挂载点）：虚拟化流末尾随流滚动——贴底自动滚
+            （scrollTop=scrollHeight）天然覆盖插槽高度 */}
+          {props.footer ? <div data-testid="message-list-footer">{props.footer}</div> : null}
+        </div>
       </div>
       {/* 滚动到底钮（读历史时快速回底）：毛玻璃圆钮悬浮消息区底部中央（滚动容器外
           ——absolute 相对 wrapper 定位，不随内容滚动）；run 在途挂 conic 旋转描边
@@ -660,7 +688,17 @@ export function MessageList(props: {
               : ''
           }`}
         >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
             <path d="M12 5v14" />
             <path d="m19 12-7 7-7-7" />
           </svg>

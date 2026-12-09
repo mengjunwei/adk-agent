@@ -4,11 +4,14 @@ import {
   activeGroupItem,
   allSettled,
   changeGroupFiles,
+  classifyTool,
   failedCount,
-  runningLabel,
   toolStatsText,
+  toolSummaryText,
   type UiToolLike,
 } from '@/utils/toolDisplay';
+import { ToolIcon } from '@/utils/toolIcon';
+import { Icon, ICON_CHEVRON_RIGHT } from '@/components/icons';
 import { ToolCard } from '@/components/ToolCard';
 
 /**
@@ -24,13 +27,22 @@ export function resetToolGroupExpandMemo(): void {
   expandedGroups.clear();
 }
 
+/** 组头代表图标（参照实现：修改 > 执行 > 查阅优先级取代表性工具图标）。 */
+function representativeTool(items: UiToolLike[]): string {
+  const firstOf = (bucket: 'change' | 'run' | 'explore') =>
+    items.find((it) => classifyTool(it.tool) === bucket)?.tool;
+  return firstOf('change') ?? firstOf('run') ?? firstOf('explore') ?? items[0]?.tool ?? '';
+}
+
 /**
- * 工具调用折叠组：无卡片盒，组头是一行安静文本
- * （语义统计句），chevron hover 才显现；运行中且收起时组头嵌入当前活动行
- * （渐变流动文字）；组内失败数 pill 恒显（失败不许被折叠吞掉）；全完成 ✓；
- * 默认收起（运行中也不自动展开——进度由组头活动行传达），展开逐卡走左侧竖轨缩进；
+ * 工具调用折叠组（对齐参照实现 l2e/uAn 摘要组——连续 ≥2 条同类工作行折成一行）：
+ * 组头 = `代表性图标 + 统计句（「已查阅 2 项，已执行 3 命令」）+ chevron`；
+ * 运行中且收起时组头追加当前活动行的摘要文本（渐变流动文字——参照 ST 活动行）；
+ * 无活动项的间隙态由统计句自身渐变；组内失败数徽标恒显（失败不许被折叠吞掉）；
+ * 成功静默无对勾；默认收起，展开体 = 左侧竖线的缩进列表（16 行高限内滚动），
+ * 子行为普通工具行（隐藏前导图标——组头图标已承载）。
  * 内容真溢出时上下边缘 scroll-mask 渐隐（JS 溢出检测驱动加类——静态 mask 会
- * 误伤不溢出的内容）；组内子卡隐藏图标与状态标记（inGroup——组头已承载）。
+ * 误伤不溢出的内容）。
  */
 export function ToolCallGroup(props: { items: UiToolLike[] }) {
   const { items } = props;
@@ -60,8 +72,14 @@ export function ToolCallGroup(props: { items: UiToolLike[] }) {
       }`
     : stats;
   const headText = open ? stats : collapsedText;
-  // 运行中且收起：组头嵌当前活动行（展开后让位统计句，活动状态看子卡）
+  // 运行中且收起：组头嵌当前活动行的摘要文本（命令 / 文件名 / 查找 pattern——
+  // 无摘要文本回落工具名），展开后让位统计句
   const live = !open && !settled ? active : null;
+  const liveText = live
+    ? toolSummaryText(live.tool, live.args).text ||
+      ((live.tool ?? '').trim().split(' · ')[0] ?? '') ||
+      '执行中'
+    : '';
   // 运行中但无活动项（间隙态）：统计句上渐变
   const runningNoActive = !settled && !active;
   // scroll-mask 仅在内容真溢出时启用（jsdom 无布局 scrollHeight 恒 0 → 恒不启用）。
@@ -81,54 +99,81 @@ export function ToolCallGroup(props: { items: UiToolLike[] }) {
   }, [open, items.length]);
 
   return (
-    <div className="my-1.5 max-w-[88%]">
-      <button
-        type="button"
-        className="group-head -ml-2 inline-flex max-w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2 py-[3px] text-xs text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--tool-head-hover)] hover:text-[var(--text-h)]"
+    <div
+      className="min-w-0"
+      data-testid="tool-group"
+      data-group-running={settled ? undefined : 'true'}
+    >
+      <div
+        role="button"
+        tabIndex={0}
         aria-expanded={open}
+        aria-label={stats}
         data-testid="tool-group-head"
         onClick={() => toggleOpen()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            toggleOpen();
+          }
+        }}
+        className="group-head group/tool-summary summary-hover-text flex w-fit max-w-full min-w-0 cursor-pointer items-center gap-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
       >
         <span
-          className={`min-w-0 truncate font-medium transition-colors duration-150 ${
-            live || runningNoActive ? 'gradient-text' : ''
-          }`}
-          title={files && !open ? files.join('\n') : stats}
+          data-summary-group-icon=""
+          className="flex size-4 shrink-0 items-center justify-center text-[var(--muted)] transition-colors group-hover/tool-summary:text-[var(--text)]"
         >
-          {live ? runningLabel(live.tool) : headText}
+          <ToolIcon tool={representativeTool(items)} size={16} />
         </span>
-        {/* 失败高调（折叠也不许吞掉失败）；成功静默对勾 */}
+        <span
+          data-testid="tool-group-stats"
+          title={files && !open ? files.join('\n') : stats}
+          className={`min-w-0 truncate text-[var(--muted)] transition-colors duration-150 ${
+            runningNoActive ? 'gradient-text' : ''
+          }`}
+        >
+          {headText}
+        </span>
+        {live ? (
+          <span
+            className="pointer-events-none flex min-w-0 items-center"
+            data-testid="tool-group-live"
+          >
+            <span className="gradient-text min-w-0 truncate">{liveText}</span>
+          </span>
+        ) : null}
+        {/* 失败高调（折叠也不许吞掉失败）；成功静默无标记 */}
         {fails > 0 ? (
           <span
-            className="shrink-0 rounded-full border border-[rgba(239,68,68,0.3)] bg-[rgba(239,68,68,0.14)] px-2 py-px text-[11px] font-bold text-[var(--error)]"
             data-testid="tool-group-fail-pill"
+            data-summary-preserve-color=""
+            className="shrink-0 rounded border border-[var(--border)] bg-[var(--error-dim)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--error)]"
           >
             {fails} 失败
           </span>
-        ) : (
-          settled && (
-            // title：✓/组头统计按调用类型计数，非真实写入效果核验（悬浮自释）
-            <span
-              className="shrink-0 text-xs font-bold leading-none text-[var(--done)]"
-              title="已完成统计按调用类型计数，非写入效果核验"
-            >
-              ✓
-            </span>
-          )
-        )}
-        <span className={`chevron-quiet text-[10px] ${open ? 'expanded rotate-90' : ''}`}>▸</span>
-      </button>
-      {open ? (
-        <div
-          ref={bodyRef}
-          className={`mx-0 my-1.5 ml-2 flex max-h-[520px] flex-col gap-2 overflow-y-auto border-l border-[var(--border)] pl-3.5 ${
-            scrollable ? 'tool-scroll-mask' : ''
+        ) : null}
+        <Icon
+          testId="tool-group-chevron"
+          className={`size-4 shrink-0 text-[var(--muted)] opacity-0 transition-transform transition-opacity duration-200 ease-out will-change-transform group-hover/tool-summary:opacity-100 group-focus-visible/tool-summary:opacity-100${
+            open ? ' rotate-90' : ' rotate-0'
           }`}
-          data-testid="tool-group-body"
         >
-          {items.map((it, i) => (
-            <ToolCard key={`${it.id}-${i}`} item={it as ToolCallItem} inGroup />
-          ))}
+          {ICON_CHEVRON_RIGHT}
+        </Icon>
+      </div>
+      {open ? (
+        <div className="mt-2 max-h-[calc(16lh+120px)] overflow-y-auto text-sm leading-5">
+          <div
+            ref={bodyRef}
+            className={`relative ml-2 flex flex-col gap-2 pl-4 before:absolute before:inset-y-0 before:left-0 before:border-l before:border-[var(--border)] ${
+              scrollable ? 'tool-scroll-mask' : ''
+            }`}
+            data-testid="tool-group-body"
+          >
+            {items.map((it, i) => (
+              <ToolCard key={`${it.id}-${i}`} item={it as ToolCallItem} inGroup />
+            ))}
+          </div>
         </div>
       ) : null}
     </div>

@@ -36,6 +36,7 @@ import { resetToolExpandMemo } from '@/components/ToolCard';
 import { resetToolGroupExpandMemo } from '@/components/ToolCallGroup';
 import { resetExchangeExpandMemo } from '@/components/SubagentExchangeCard';
 import { SessionTitle } from '@/components/SessionTitle';
+import { Icon, ICON_HAND } from '@/components/icons';
 
 // 分屏面板宽度钳制（分隔带可拖拽调宽批）：右栏占比 30%~60%——下限保父会话
 // 消息流可用（分屏是辅助视角），上限保左栏可读
@@ -543,11 +544,9 @@ function ChatInner(props: { sessionId: string }) {
           data-testid="drag-overlay"
         >
           <div className="flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--accent)] px-4 py-2 text-sm text-[var(--text)] shadow-sm">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <path d="m7 10 5 5 5-5" />
-              <path d="M12 15V3" />
-            </svg>
+            <Icon size={16}>
+              {ICON_HAND}
+            </Icon>
             <span>松开以添加附件</span>
           </div>
         </div>
@@ -577,42 +576,111 @@ function ChatInner(props: { sessionId: string }) {
           onDismiss={() => dispatch({ type: 'board_notice_dismiss' })}
         />
       ) : null}
-      {/* 消息区行：左侧轮次导航轨道 + 消息列表（TurnNav 无轮次时自渲染 null）+
-          拖拽手柄（分屏态）+ 右侧子会话分屏面板（?child= 承载，分屏交互批——
-          左栏 flex-1 自适应收窄；宽度比 30%~60% 手柄拖拽可调、localStorage
-          刷新保持）。拖拽中容器 select-none 防父流文本误选 */}
+      {/* 分屏行：左栏（轮次导航轨道 + 消息列表（TurnNav 无轮次时自渲染 null）+
+          底部 steer 提示 + composer）+ 拖拽手柄（分屏态）+ 右侧子会话分屏面板
+          （?child= 承载，分屏交互批——左栏 flex-1 自适应收窄、composer 随左栏；
+          右栏通高；宽度比 30%~60% 手柄拖拽可调、localStorage 刷新保持）。拖拽中
+          容器 select-none 防父流文本误选 */}
       <div
         ref={splitWrapRef}
         className={`flex min-h-0 flex-1 flex-row ${resizing ? 'select-none' : ''}`}
         data-testid="chat-split-wrap"
       >
-        <TurnNav turns={userTurns} activeMsgId={activeTurnMsgId} onJump={jumpToTurn} />
-        <MessageList
-          items={viewItems}
-          loading={!state.loaded}
-          loadFailed={state.loadFailed}
-          running={state.running}
-          interactionBusy={approvalBusy}
-          turnJump={turnJump}
-          onActiveTurnChange={setActiveTurnMsgId}
-          onInteractionDecision={onInteractionDecision}
-          onInteractionAnswer={onInteractionAnswer}
-          // 错误条重试（对齐参照实现 Z8）：语义 = resume run（空文本恢复——与审批
-          // 回填恢复链同款）；resume SSE 错误兜底吞掉不阻断 UI
-          onErrorRetry={() => void run.start('').catch(() => {})}
-          // 行式条目点击 → 匹配快照开分屏（notice.runId ↔ 快照 sessionId 后缀
-          // 同源——notice 无 sessionId 字段，runId 与快照 sessionId 由 launch
-          // 关联）；未匹配（快照表空/历史回放）静默忽略
-          onOpenSubagentEntry={(notice) => {
-            const snap = subagentList.find(
-              (s) => s.sessionId.endsWith(notice.runId) || notice.runId.endsWith(s.sessionId.replace('subagent-', '')),
-            );
-            if (snap) openSubagentPanel(snap);
-          }}
-          // 子代理名投影（轮次段聚合批）：父子链胶囊"与子代理 {name} 交互"
-          // 的名字兜底源（response.name 缺席时查表）
-          subagentNames={subagentNames}
-        />
+        {/* 左栏（会话列）：消息区 + steer 提示 + composer——分屏时 composer 归
+            左栏（参照实现：输入框属于会话列、右侧面板通高），非分屏形态不变 */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="chat-main-col">
+          <div className="flex min-h-0 flex-1 flex-row">
+            <TurnNav turns={userTurns} activeMsgId={activeTurnMsgId} onJump={jumpToTurn} />
+            <MessageList
+              items={viewItems}
+              loading={!state.loaded}
+              loadFailed={state.loadFailed}
+              running={state.running}
+              interactionBusy={approvalBusy}
+              turnJump={turnJump}
+              onActiveTurnChange={setActiveTurnMsgId}
+              onInteractionDecision={onInteractionDecision}
+              onInteractionAnswer={onInteractionAnswer}
+              // 错误条重试（对齐参照实现 Z8）：语义 = resume run（空文本恢复——与审批
+              // 回填恢复链同款）；resume SSE 错误兜底吞掉不阻断 UI
+              onErrorRetry={() => void run.start('').catch(() => {})}
+              // 行式条目点击 → 匹配快照开分屏（notice.runId ↔ 快照 sessionId 后缀
+              // 同源——notice 无 sessionId 字段，runId 与快照 sessionId 由 launch
+              // 关联）；未匹配（快照表空/历史回放）静默忽略
+              onOpenSubagentEntry={(notice) => {
+                const snap = subagentList.find(
+                  (s) => s.sessionId.endsWith(notice.runId) || notice.runId.endsWith(s.sessionId.replace('subagent-', '')),
+                );
+                if (snap) openSubagentPanel(snap);
+              }}
+              // 子代理名投影（轮次段聚合批）：父子链胶囊"与子代理 {name} 交互"
+              // 的名字兜底源（response.name 缺席时查表）
+              subagentNames={subagentNames}
+            />
+          </div>
+          {/* steer 注入内联提示（steer_accepted 消费）：3 秒自动消退（组件侧计时消账；
+              onDone 用 useCallback 稳定引用——内联箭头每次渲染新函数会重置计时器） */}
+          {state.steerNote ? (
+            <SteerNotice
+              key={state.steerNote.id}
+              onDone={dismissSteerNote}
+            />
+          ) : null}
+          {/* 子代理消息流呈现收口（胶囊组重构批）：独立卡/活跃胶囊 footer 位退役
+              ——消息流内子代理呈现 = 纯胶囊组（composer 上沿） */}
+          {/* 交互生命周期卡在消息流内呈现（MessageList → InteractionCard）：pending
+              交互态（ask 输入回答 / shell 审批单卡全生命周期）与 settled/held 摘要态
+              同卡贯通，底部不再另挂审批卡 */}
+          {/* 底部行：composer 左缘与消息正文同缘——轮次导航轨道在流内占位时
+              留出同宽占位（右缘由 --msg-gutter 槽宽对齐）；steer 提示随框同缩进 */}
+          <div className="flex flex-row" data-testid="chat-bottom-row">
+            {userTurns.length > 0 ? (
+              <div className="turn-nav-space" aria-hidden="true" />
+            ) : null}
+            <div className="flex min-w-0 flex-1 flex-col">
+              <Composer
+                running={state.running}
+                upload={(file) => client.upload(file)}
+                // 附件 vision 门控（审计 P3 #24）：无 VL 模型拒收图片项 + 提示行
+                visionEnabled={visionEnabled}
+                // attachments 元数据经 run.start 透传：id 随 run 请求携带（模型可读），
+                // 元数据随 optimistic 气泡落位（当轮附件区渲染）
+                onSend={(text, attachments) => void run.start(text, attachments)}
+                // 拖拽文件入会话（对齐参照实现 Z2）：全窗 drop 的文件经 seq 触发注入
+                // composer 附件草稿（pickFiles 同链路——上传/预览/chips 与「+」共用），
+                // 运行中拖入也收（草稿保留待下轮发送语义）
+                dropFiles={dropPayload}
+                // steer 乐观入队（P1 审计 #1）：发送即入可见队列（Composer 上方条目承载，
+                // 不等 SSE 回执——steer_accepted 的 note 是固定文案不含用户文本，无法还原
+                // 条目内容）；POST /steer 失败出队回滚；成功后条目保留到 run 终态（服务端
+                // 消费完成清空——reducer 三终态清 steerQueue）
+                onSteer={(text) => {
+                  const steerId = `sq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+                  dispatch({ type: 'steer_enqueue', id: steerId, text });
+                  run.steer(text).catch(() => dispatch({ type: 'steer_remove', id: steerId }));
+                }}
+                onCancel={run.cancel}
+                steerQueue={state.steerQueue}
+                onRemoveSteer={(id) => dispatch({ type: 'steer_remove', id })}
+                // composer 上沿状态胶囊组（胶囊组重构批）：goal+activity 并排互斥单开
+                //（StatusCapsuleGroup 容器在 Composer 侧；goal 五回调/判定装配原样）
+                statusCapsules={
+                  statusCapsules || activityCapsule || noticeCapsule ? (
+                    <>
+                      {statusCapsules}
+                      {activityCapsule}
+                      {noticeCapsule}
+                    </>
+                  ) : undefined
+                }
+                // 上下文容量圆环（参照实现 Zed 式位置：composer 工具行左端；悬停显面板）
+                usage={state.usage}
+                // 占位文案分流（参照 chat.placeholder）：有历史走「提出后续修改要求」
+                hasHistory={state.items.length > 0}
+              />
+            </div>
+          </div>
+        </div>
         {childSessionId ? (
           <>
             {/* 分隔带拖拽手柄（追加批）：细条常驻（可拖暗示），hover/拖拽中显宽
@@ -641,57 +709,6 @@ function ChatInner(props: { sessionId: string }) {
           </>
         ) : null}
       </div>
-      {/* steer 注入内联提示（steer_accepted 消费）：3 秒自动消退（组件侧计时消账；
-          onDone 用 useCallback 稳定引用——内联箭头每次渲染新函数会重置计时器） */}
-      {state.steerNote ? (
-        <SteerNotice
-          key={state.steerNote.id}
-          onDone={dismissSteerNote}
-        />
-      ) : null}
-      {/* 子代理消息流呈现收口（胶囊组重构批）：独立卡/活跃胶囊 footer 位退役
-          ——消息流内子代理呈现 = 纯胶囊组（composer 上沿） */}
-      {/* 交互生命周期卡在消息流内呈现（MessageList → InteractionCard）：pending
-          交互态（ask 输入回答 / shell 审批单卡全生命周期）与 settled/held 摘要态
-          同卡贯通，底部不再另挂审批卡 */}
-      <Composer
-        running={state.running}
-        upload={(file) => client.upload(file)}
-        // 附件 vision 门控（审计 P3 #24）：无 VL 模型拒收图片项 + 提示行
-        visionEnabled={visionEnabled}
-        // attachments 元数据经 run.start 透传：id 随 run 请求携带（模型可读），
-        // 元数据随 optimistic 气泡落位（当轮附件区渲染）
-        onSend={(text, attachments) => void run.start(text, attachments)}
-        // 拖拽文件入会话（对齐参照实现 Z2）：全窗 drop 的文件经 seq 触发注入
-        // composer 附件草稿（pickFiles 同链路——上传/预览/chips 与「+」共用），
-        // 运行中拖入也收（草稿保留待下轮发送语义）
-        dropFiles={dropPayload}
-        // steer 乐观入队（P1 审计 #1）：发送即入可见队列（Composer 上方条目承载，
-        // 不等 SSE 回执——steer_accepted 的 note 是固定文案不含用户文本，无法还原
-        // 条目内容）；POST /steer 失败出队回滚；成功后条目保留到 run 终态（服务端
-        // 消费完成清空——reducer 三终态清 steerQueue）
-        onSteer={(text) => {
-          const steerId = `sq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-          dispatch({ type: 'steer_enqueue', id: steerId, text });
-          run.steer(text).catch(() => dispatch({ type: 'steer_remove', id: steerId }));
-        }}
-        onCancel={run.cancel}
-        steerQueue={state.steerQueue}
-        onRemoveSteer={(id) => dispatch({ type: 'steer_remove', id })}
-        // composer 上沿状态胶囊组（胶囊组重构批）：goal+activity 并排互斥单开
-        //（StatusCapsuleGroup 容器在 Composer 侧；goal 五回调/判定装配原样）
-        statusCapsules={
-          statusCapsules || activityCapsule || noticeCapsule ? (
-            <>
-              {statusCapsules}
-              {activityCapsule}
-              {noticeCapsule}
-            </>
-          ) : undefined
-        }
-        // 上下文容量圆环（参照实现 Zed 式位置：composer 工具行左端；悬停显面板）
-        usage={state.usage}
-      />
     </div>
   );
 }

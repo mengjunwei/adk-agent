@@ -131,9 +131,10 @@ function UsagePanelBody(props: {
   );
 }
 
-/** composer 圆环指示器（参照实现 Zed 式形态）：16px SVG 弧长≈已用量比例，
- * 接近阈值（>90%）转警示色；悬停弹出「上下文容量」面板。挂 composer 工具行
- * 左侧（与参照实现同位置）。
+/** composer 圆环指示器（参照实现 chat-context-usage-trigger：28px 幽灵图标钮内
+ * 14px 圆环——底环 25% 透明、已用弧 70% 透明，弧长≈已用量比例），接近阈值
+ * （>90%）转警示色；悬停弹出「上下文容量」面板。挂 composer 工具行右组（发送钮
+ * 左侧，与参照实现同位）。
  * 面板定位：参照实现用 tooltip popper（挂 body 层由定位引擎计算）——CSS
  * absolute 在 composer 嵌套容器里基准失控（面板飞出界面外，真机乱飘实证），
  * 等价方案 = createPortal 到 body + fixed 按圆环 rect 实测定位（面板右缘贴
@@ -144,7 +145,7 @@ export function UsageIndicator(props: {
 }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-  const anchorRef = useRef<HTMLSpanElement | null>(null);
+  const anchorRef = useRef<HTMLButtonElement | null>(null);
   const closeTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(closeTimer.current), []);
   const show = () => {
@@ -161,38 +162,38 @@ export function UsageIndicator(props: {
   const { used, window: win } = props.usage;
   const percent = win > 0 ? Math.min(100, (used / win) * 100) : 0;
   const near = percent > 90;
-  const circumference = 2 * Math.PI * 15;
-  const dash = (percent / 100) * circumference;
   return (
     <>
-      <span
+      <button
+        type="button"
         ref={anchorRef}
         data-testid="usage-indicator"
-        className="flex cursor-default items-center"
+        aria-label={`上下文已用 ${fmtCompact(used)} / 总量 ${fmtCompact(win)}`}
+        title="上下文已用"
+        className={`inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover)] [&_svg]:size-3.5 ${
+          near ? 'text-[var(--doing)]' : 'text-[var(--muted)]'
+        }`}
         onMouseEnter={show}
         onMouseLeave={hideDelayed}
       >
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 36 36"
-          aria-hidden="true"
-          className={near ? 'text-[var(--doing)]' : 'text-[var(--accent)]'}
-        >
-          <circle cx="18" cy="18" r="15" fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="5" />
+        {/* 参照实现圆环：底环 25% 透明 + 已用弧 70% 透明（r=10 / 描边 4） */}
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" strokeOpacity="0.25" strokeWidth="4" />
           <circle
-            cx="18"
-            cy="18"
-            r="15"
+            cx="12"
+            cy="12"
+            r="10"
             fill="none"
             stroke="currentColor"
-            strokeWidth="5"
+            strokeOpacity="0.7"
+            strokeWidth="4"
             strokeLinecap="round"
-            strokeDasharray={`${dash} ${circumference - dash}`}
-            transform="rotate(-90 18 18)"
+            strokeDasharray="62.83 62.83"
+            strokeDashoffset={`${62.83 * (1 - percent / 100)}`}
+            style={{ transform: 'rotate(-90deg)', transformOrigin: 'center' }}
           />
         </svg>
-      </span>
+      </button>
       {open && pos
         ? createPortal(
             <div

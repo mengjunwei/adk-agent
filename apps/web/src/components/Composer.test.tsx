@@ -1,7 +1,7 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { Composer } from '@/components/Composer';
+import { Composer, type ComposerProps } from '@/components/Composer';
 import type { UploadAck } from '@/api/types';
 import type { MessageAttachment } from '@/state/chat';
 
@@ -520,5 +520,115 @@ describe('Composer 附件失败重试与数量上限（Z9 对齐参照实现）'
     expect(chips).toContain('g7.txt');
     expect(chips).not.toContain('g8.txt');
     expect(chips).not.toContain('g9.txt');
+  });
+});
+
+// ---- 占位文案三态（参照 chat.placeholder）----
+
+describe('Composer 占位文案三态', () => {
+  function placeholderOf(props: Partial<ComposerProps>) {
+    const view = render(
+      <Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} {...props} />,
+    );
+    const ph = view.getByRole('textbox', { name: '消息输入框' }).getAttribute('placeholder');
+    view.unmount();
+    return ph;
+  }
+  it('新任务「向 adk-agent 提问」/ 有历史「提出后续修改要求」/ 运行中「继续输入以排队后续修改」', () => {
+    expect(placeholderOf({})).toBe('向 adk-agent 提问');
+    expect(placeholderOf({ hasHistory: true })).toBe('提出后续修改要求');
+    expect(placeholderOf({ running: true, hasHistory: true })).toBe('继续输入以排队后续修改');
+  });
+});
+
+// ---- 粘贴判定（参照粘贴插件：文件转附件 / 表格形态豁免 / 超长纯文本转文本附件）----
+
+describe('Composer 粘贴判定', () => {
+  /** 返回 paste 事件是否被拦截（preventDefault）。 */
+  function paste(
+    data: { plain?: string; html?: string; files?: File[] },
+    upload?: (file: File) => Promise<UploadAck>,
+  ) {
+    renderWithUpload(upload);
+    const box = screen.getByRole('textbox', { name: '消息输入框' });
+    const files = data.files ?? [];
+    return fireEvent.paste(box, {
+      clipboardData: {
+        getData: (type: string) => (type === 'text/html' ? (data.html ?? '') : (data.plain ?? '')),
+        items: files.map((f) => ({ kind: 'file', type: f.type, getAsFile: () => f })),
+      },
+    });
+  }
+
+  it('含文件的普通粘贴拦截为附件上传（默认粘贴被阻止）', () => {
+    const { upload } = deferredUpload();
+    const notCanceled = paste({ files: [new File(['png'], 'a.png', { type: 'image/png' })] }, upload);
+    expect(notCanceled).toBe(false);
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
+  it('表格形态豁免：文本含制表符 → 文件不转附件，保持默认粘贴', () => {
+    const { upload } = deferredUpload();
+    const notCanceled = paste(
+      { plain: '甲\t乙', files: [new File(['png'], 'a.png', { type: 'image/png' })] },
+      upload,
+    );
+    expect(notCanceled).toBe(true);
+    expect(upload).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+  });
+
+  it('表格形态豁免：HTML 是 <table> → 保持默认粘贴', () => {
+    const tablePaste = paste(
+      { plain: '1', html: '<table><tr><td>1</td></tr></table>', files: [new File(['x'], 'a.bin')] },
+      deferredUpload().upload,
+    );
+    expect(tablePaste).toBe(true);
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+  });
+
+  it('表格形态豁免：HTML 带 Excel 命名空间 → 保持默认粘贴', () => {
+    const excelPaste = paste(
+      { plain: '2', html: '<b>2</b><!-- urn:schemas-microsoft-com:office:excel -->' },
+      deferredUpload().upload,
+    );
+    expect(excelPaste).toBe(true);
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+  });
+
+  it('纯文本 ≥ 15360 字符 → 转文本附件「粘贴文本.txt」（不灌进输入框）', async () => {
+    const upload = vi.fn((file: File) => Promise.resolve({ ...ACK, id: `u-${file.name}` }));
+    const notCanceled = paste({ plain: '长'.repeat(15_360) }, upload);
+    expect(notCanceled).toBe(false);
+    expect(upload).toHaveBeenCalledTimes(1);
+    const file = upload.mock.calls[0]?.[0] as File;
+    expect(file.name).toBe('粘贴文本.txt');
+    expect(file.type).toBe('text/plain');
+    let content = '';
+    await act(async () => {
+      content = await file.text();
+    });
+    expect(content).toBe('长'.repeat(15_360));
+    await waitFor(() => expect(screen.getByTestId('attachment-chips').textContent).toContain('粘贴文本.txt'));
+  });
+
+  it('阈值以下纯文本照常粘贴（15359 字符不转附件）', () => {
+    const { upload } = deferredUpload();
+    expect(paste({ plain: '短'.repeat(15_359) }, upload)).toBe(true);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('无 upload 通道时超长纯文本不拦截（回落默认粘贴）', () => {
+    const { onSend } = setup();
+    const box = screen.getByRole('textbox', { name: '消息输入框' });
+    const notCanceled = fireEvent.paste(box, {
+      clipboardData: {
+        getData: (type: string) => (type === 'text/plain' ? '长'.repeat(20_000) : ''),
+        items: [],
+      },
+    });
+    expect(notCanceled).toBe(true);
+    expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
+    expect(onSend).not.toHaveBeenCalled();
   });
 });

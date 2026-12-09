@@ -156,6 +156,79 @@ export function runningLabel(tool: string): string {
   }
 }
 
+/** 工具原名（派生标签「分类 · 细节」形态取首段；MCP 全名保留）。 */
+function baseToolName(tool: string): string {
+  return (tool ?? '').trim().split(' · ')[0] ?? '';
+}
+
+/**
+ * 工具动作标签（对齐参照实现 kindLabel）：按工具族给出运行中 / 完成两态动词——
+ * shell「正在执行 / 已执行」、读取「正在读取 / 已读取」、搜索「正在搜索 / 已搜索」、
+ * 写入「正在写入 / 已写入」、编辑「正在编辑 / 已编辑」。MCP 工具恒「MCP」；
+ * 回放派生标签（「文件操作 · a.rs」）取分类段；未识别工具回落原名。
+ */
+export function toolKindLabel(tool: string, running: boolean): string {
+  const base = baseToolName(tool);
+  const bucket = classifyTool(tool);
+  if (bucket === 'run') return running ? '正在执行' : '已执行';
+  if (base === 'read_file' || base === '读取文件') return running ? '正在读取' : '已读取';
+  if (bucket === 'explore') return running ? '正在搜索' : '已搜索';
+  if (base === 'write_file' || base === '写入文件') return running ? '正在写入' : '已写入';
+  if (bucket === 'change') return running ? '正在编辑' : '已编辑';
+  if (base === 'screenshot') return running ? '正在截图' : '已截图';
+  if (base === 'ask_user' || base === '提问') return '提问';
+  if (/^mcp__/.test(base)) return 'MCP';
+  return base || '工具调用';
+}
+
+/** 摘要主文本形态（对齐参照实现 primaryText / secondaryText）。 */
+export interface ToolSummary {
+  /** 展示文本（命令 / 文件路径 / 「查找 {pattern}」；空串 = 无主文本） */
+  text: string;
+  kind: 'command' | 'path' | 'query' | '';
+}
+
+/**
+ * 工具行摘要主文本（对齐参照实现：shell 取命令、文件读写取路径、搜索类取
+ * 「查找 {pattern}」；其余工具无主文本——由动作标签承担）。只做文本派生，
+ * 文件名截取见 fileNameOf。
+ */
+export function toolSummaryText(tool: string, args?: string | null): ToolSummary {
+  const base = baseToolName(tool);
+  const bucket = classifyTool(tool);
+  if (bucket === 'run') {
+    const cmd = shellCommand(args);
+    return cmd ? { text: cmd, kind: 'command' } : { text: '', kind: '' };
+  }
+  if (base === 'read_file' || base === '读取文件' || bucket === 'change') {
+    const p = filePathOf(args);
+    return p ? { text: p, kind: 'path' } : { text: '', kind: '' };
+  }
+  if (bucket === 'explore') {
+    const q = argText(parseToolArgs(args), ['pattern', 'query', 'glob']);
+    return q ? { text: `查找 ${q}`, kind: 'query' } : { text: '', kind: '' };
+  }
+  return { text: '', kind: '' };
+}
+
+/** 路径 → 文件名（两侧斜杠分隔取末段；无分隔符原样返回）。 */
+export function fileNameOf(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+/** diff 行增删计数（diffCount「+N / −N」的数据源；无增删行返回 null）。 */
+export function diffCountsOf(rows: DiffRow[] | null): { add: number; del: number } | null {
+  if (!rows) return null;
+  let add = 0;
+  let del = 0;
+  for (const r of rows) {
+    if (r.type === 'add') add += 1;
+    else if (r.type === 'del') del += 1;
+  }
+  return add || del ? { add, del } : null;
+}
+
 /**
  * 组头语义统计句（进行中/完成双形态）：
  *   进行中「查阅 N 项，执行 N 命令，修改 N 文件」；完成「已查阅 / 已执行 / 已修改」。

@@ -22,7 +22,14 @@ afterEach(cleanup);
  * assistant 报告全文 + 业务行工具调用/结果（replayToItems 双形态解析的业务侧）。 */
 const CHILD_EVENTS = {
   items: [
-    { ordinal: 1, kind: 'message', role: 1, text: '调查依赖问题', meta: null, createdAt: '2026-12-08T00:00:00Z' },
+    {
+      ordinal: 1,
+      kind: 'message',
+      role: 1,
+      text: '调查依赖问题',
+      meta: null,
+      createdAt: '2026-12-08T00:00:00Z',
+    },
     {
       ordinal: 2,
       kind: 'tool_call',
@@ -39,7 +46,14 @@ const CHILD_EVENTS = {
       meta: { callId: 'c-1', response: { output: 'ok' }, isError: false },
       createdAt: '2026-12-08T00:00:06Z',
     },
-    { ordinal: 4, kind: 'message', role: 2, text: '根因是版本冲突，已修复并复测通过。', meta: null, createdAt: '2026-12-08T00:00:10Z' },
+    {
+      ordinal: 4,
+      kind: 'message',
+      role: 2,
+      text: '根因是版本冲突，已修复并复测通过。',
+      meta: null,
+      createdAt: '2026-12-08T00:00:10Z',
+    },
   ],
   nextCursor: null,
 };
@@ -120,16 +134,26 @@ describe('SubagentSessionPanel', () => {
     const { client, paths } = makeClient({ events: { items: [], nextCursor: null } });
     renderPanel(client, snap({}));
     await waitFor(() => expect(paths.some((p) => p.includes('/events'))).toBe(true));
-    expect(paths.find((p) => p.includes('/events'))).toBe('/api/sessions/01a2-31a8/events?cursor=&limit=200');
+    expect(paths.find((p) => p.includes('/events'))).toBe(
+      '/api/sessions/01a2-31a8/events?cursor=&limit=200',
+    );
   });
 
   it('renders_child_stream：子会话事件经 replayToItems 派生——消息+工具卡+报告全文同形态', async () => {
     const { client } = makeClient({});
     renderPanel(client, snap({}));
-    // user 任务气泡 + 工具卡（业务行派生，tool 名 + 完成 ✓）+ assistant 报告全文
+    // user 任务气泡 + 状态头 + assistant 报告全文（轮次模型——对齐参照实现：
+    // 子会话事件无 run 起止行，派生层按用户输入补隐式轮次头；完成轮次默认
+    // 只留「气泡 → 状态头 → 最新正文」，工具卡折进历史）
     await waitFor(() => expect(screen.getByText('调查依赖问题')).toBeInTheDocument());
-    await waitFor(() => expect(screen.getByTestId('tool-card')).toBeInTheDocument());
-    expect(screen.getByText('根因是版本冲突，已修复并复测通过。')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByText('根因是版本冲突，已修复并复测通过。')).toBeInTheDocument(),
+    );
+    expect(screen.getByTestId('turn-head')).toBeInTheDocument();
+    expect(screen.queryByTestId('tool-card')).not.toBeInTheDocument();
+    // 点状态头展开折叠历史 → 工具卡（业务行派生）落位
+    fireEvent.click(screen.getByTestId('turn-head').querySelector('button') as HTMLElement);
+    expect(await screen.findByTestId('tool-card')).toBeInTheDocument();
     // 骨架屏已收（装载终态）
     expect(screen.queryByTestId('message-list-skeleton')).not.toBeInTheDocument();
   });
@@ -140,8 +164,22 @@ describe('SubagentSessionPanel', () => {
     const { client } = makeClient({
       events: {
         items: [
-          { ordinal: 1, kind: 'run_started', role: 3, text: null, meta: { runId: 'r-9' }, createdAt: '2026-12-08T00:00:00Z' },
-          { ordinal: 2, kind: 'message', role: 1, text: '中断前的任务', meta: null, createdAt: '2026-12-08T00:00:01Z' },
+          {
+            ordinal: 1,
+            kind: 'run_started',
+            role: 3,
+            text: null,
+            meta: { runId: 'r-9' },
+            createdAt: '2026-12-08T00:00:00Z',
+          },
+          {
+            ordinal: 2,
+            kind: 'message',
+            role: 1,
+            text: '中断前的任务',
+            meta: null,
+            createdAt: '2026-12-08T00:00:01Z',
+          },
         ],
         nextCursor: null,
       },
@@ -153,43 +191,73 @@ describe('SubagentSessionPanel', () => {
     expect(screen.queryByText('工作中')).not.toBeInTheDocument();
   });
 
-  it('running_snapshot_keeps_turn_head：运行中打开面板（R2-I2）——快照 running 时轮次头不误标已停止', async () => {
+  it('running_snapshot_keeps_running：运行中打开面板（R2-I2）——快照 running 时不误标已停止', async () => {
     // F2 核心场景：子代理运行中打开分屏面板——回放尾部 run_started 无终态行
-    // （run 仍在途），轮次头保持 running；面板头同样显示"运行中"——同屏一致
+    // （run 仍在途），流尾工作状态行保持「工作中」；面板头同样显示"运行中"——同屏一致
     // （快照即事实源：在途轮是真实活动，不是 Q4 的悬挂态）
     const { client } = makeClient({
       events: {
         items: [
-          { ordinal: 1, kind: 'run_started', role: 3, text: null, meta: { runId: 'r-9' }, createdAt: '2026-12-08T00:00:00Z' },
-          { ordinal: 2, kind: 'message', role: 1, text: '在途任务', meta: null, createdAt: '2026-12-08T00:00:01Z' },
+          {
+            ordinal: 1,
+            kind: 'run_started',
+            role: 3,
+            text: null,
+            meta: { runId: 'r-9' },
+            createdAt: '2026-12-08T00:00:00Z',
+          },
+          {
+            ordinal: 2,
+            kind: 'message',
+            role: 1,
+            text: '在途任务',
+            meta: null,
+            createdAt: '2026-12-08T00:00:01Z',
+          },
         ],
         nextCursor: null,
       },
     });
     renderPanel(client, snap({ status: 'running' }));
     await waitFor(() => expect(screen.getByText('在途任务')).toBeInTheDocument());
-    // 轮次头保持 running（工作中）——不被收尾误标"已停止"
-    expect(screen.getByText('工作中')).toBeInTheDocument();
+    // 运行中不出状态头——流尾工作状态行「工作中 N…」承载在途态（不被收尾误标"已停止"）
+    expect(screen.queryByTestId('turn-head')).toBeNull();
+    expect(screen.getByTestId('turn-working-label')).toHaveTextContent(/^工作中 .+/);
     expect(screen.queryByText('已停止')).not.toBeInTheDocument();
     // 面板头与轮次头同屏一致（运行中）
     expect(screen.getByTestId('subagent-panel-status')).toHaveTextContent('运行中');
   });
 
-  it('running_to_terminal_converges_turn_head：快照 running→failed 后轮次头收敛已停止（收尾派生响应快照态）', async () => {
+  it('running_to_terminal_converges_turn_head：快照 running→failed 后状态行收起、轮次头收敛已停止（收尾派生响应快照态）', async () => {
     // 子会话频道只转发工具事件（无 run_finished 帧）——头部收敛依赖收尾派生
     // 挂快照状态：父频道 SSE 推终态快照（props.snapshot 更新）即重算收尾
     const { client } = makeClient({
       events: {
         items: [
-          { ordinal: 1, kind: 'run_started', role: 3, text: null, meta: { runId: 'r-9' }, createdAt: '2026-12-08T00:00:00Z' },
-          { ordinal: 2, kind: 'message', role: 1, text: '在途任务', meta: null, createdAt: '2026-12-08T00:00:01Z' },
+          {
+            ordinal: 1,
+            kind: 'run_started',
+            role: 3,
+            text: null,
+            meta: { runId: 'r-9' },
+            createdAt: '2026-12-08T00:00:00Z',
+          },
+          {
+            ordinal: 2,
+            kind: 'message',
+            role: 1,
+            text: '在途任务',
+            meta: null,
+            createdAt: '2026-12-08T00:00:01Z',
+          },
         ],
         nextCursor: null,
       },
     });
     const view = renderPanel(client, snap({ status: 'running' }));
-    await waitFor(() => expect(screen.getByText('工作中')).toBeInTheDocument());
-    // 终态快照到达（failed）：轮次头收敛"已停止"，无需重开面板/重拉事件
+    await waitFor(() => expect(screen.getByTestId('turn-working')).toBeInTheDocument());
+    expect(screen.queryByText('已停止')).not.toBeInTheDocument();
+    // 终态快照到达（failed）：流尾状态行收起 + 轮次头收敛"已停止"，无需重开面板/重拉事件
     view.rerender(
       <ApiClientProvider client={client}>
         <SubagentSessionPanel
@@ -200,7 +268,7 @@ describe('SubagentSessionPanel', () => {
       </ApiClientProvider>,
     );
     await waitFor(() => expect(screen.getByText('已停止')).toBeInTheDocument());
-    expect(screen.queryByText('工作中')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('turn-working')).not.toBeInTheDocument();
   });
 
   it('shows_skeleton_while_loading：装载期渲染骨架屏', () => {
@@ -215,7 +283,9 @@ describe('SubagentSessionPanel', () => {
   it('shows_error_banner_on_failure：装载失败渲染错误横幅（面板内失败，不炸宿主页）', async () => {
     const { client } = makeClient({ failEvents: true });
     renderPanel(client, snap({}));
-    await waitFor(() => expect(screen.getByText('会话历史装载失败，请稍后重试')).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText('会话历史装载失败，请稍后重试')).toBeInTheDocument(),
+    );
   });
 
   it('close_button_fires_onClose：关闭钮触发宿主回调（撤 ?child= 回单栏）', () => {
@@ -239,14 +309,17 @@ describe('SubagentSessionPanel', () => {
     expect(tab.contains(screen.getByTestId('subagent-panel-close'))).toBe(true);
   });
 
-  it('statusbar_running_tick_and_terminal_absent：底部状态条 running 挂载实时计时，终态/快照缺席不挂载', async () => {
-    // 形态重构批（规格 4）：快照 running 时底部「工作中 N 分 N 秒」实时计时
-    // （useElapsedText 单源复用活跃胶囊 hook）；终态与快照缺席零噪音
+  it('working_row_running_tick_and_terminal_absent：运行中流尾工作状态行实时计时，终态/快照缺席不挂载', async () => {
+    // 对齐参照实现：在途状态不落面板底部固定条，而是消息流末尾的 loading slot 行
+    // 「工作中 N…」（起算点 = 子代理快照 createdAt）；终态与快照缺席零噪音
     const { client } = makeClient({ events: { items: [], nextCursor: null } });
     const view = renderPanel(client, snap({ status: 'running' }));
-    expect(screen.getByTestId('subagent-panel-statusbar')).toBeInTheDocument();
-    expect(screen.getByTestId('subagent-panel-elapsed')).toHaveTextContent(/工作中 .+/);
-    // 终态（completed）：状态条撤除（渲染层派生随快照态收敛）
+    // 事件装载完成后状态行落流尾（装载期走骨架屏）
+    expect(await screen.findByTestId('turn-working')).toBeInTheDocument();
+    expect(screen.getByTestId('turn-working-label')).toHaveTextContent(/^工作中 .+/);
+    // 旧底部固定状态条撤除
+    expect(screen.queryByTestId('subagent-panel-statusbar')).not.toBeInTheDocument();
+    // 终态（completed）：状态行撤除（渲染层派生随快照态收敛）
     view.rerender(
       <ApiClientProvider client={client}>
         <SubagentSessionPanel
@@ -256,7 +329,7 @@ describe('SubagentSessionPanel', () => {
         />
       </ApiClientProvider>,
     );
-    expect(screen.queryByTestId('subagent-panel-statusbar')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('turn-working')).not.toBeInTheDocument();
     // 快照缺席（刷新态回读未完成）：同样不挂载
     view.rerender(
       <ApiClientProvider client={client}>
@@ -267,6 +340,6 @@ describe('SubagentSessionPanel', () => {
         />
       </ApiClientProvider>,
     );
-    expect(screen.queryByTestId('subagent-panel-statusbar')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('turn-working')).not.toBeInTheDocument();
   });
 });

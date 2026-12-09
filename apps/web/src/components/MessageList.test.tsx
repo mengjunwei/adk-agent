@@ -1,7 +1,7 @@
 // MessageList 编排组件测试：分组渲染/折叠交互/失败 pill/分隔条/审批回放行/
 // 噪声过滤/骨架屏/空态/滚动贴底行为关键用例。
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageList } from '@/components/MessageList';
 import type { UiItem } from '@/state/chat';
 
@@ -52,7 +52,10 @@ describe('MessageList 工具折叠组', () => {
   });
 
   it('点击组头展开逐卡（竖轨容器挂载）', async () => {
-    const items = [tool('t1', 'shell', 'ok', { command: 'ls' }), tool('t2', 'shell', 'ok', { command: 'pwd' })];
+    const items = [
+      tool('t1', 'shell', 'ok', { command: 'ls' }),
+      tool('t2', 'shell', 'ok', { command: 'pwd' }),
+    ];
     render(<MessageList items={items} />);
     fireEvent.click(screen.getByTestId('tool-group-head'));
     const body = screen.getByTestId('tool-group-body');
@@ -73,18 +76,34 @@ describe('MessageList 工具折叠组', () => {
     expect(screen.queryByText('✓')).not.toBeInTheDocument();
   });
 
-  it('全部完成组头显示对勾', () => {
-    render(<MessageList items={[tool('t1', 'shell', 'ok', { command: 'ls' })]} />);
-    expect(screen.getByText('✓')).toBeInTheDocument();
+  it('全部完成组头成功静默：无对勾、无失败徽标（参照实现摘要组头 = 图标 + 统计句）', () => {
+    render(
+      <MessageList
+        items={[
+          tool('s1', 'shell', 'ok', { command: 'ls' }),
+          tool('s2', 'shell', 'ok', { command: 'pwd' }),
+        ]}
+      />,
+    );
+    const head = screen.getByTestId('tool-group-head');
+    expect(head.querySelector('[data-testid="tool-icon"]')).not.toBeNull();
+    expect(screen.getByTestId('tool-group-stats')).toHaveTextContent('已执行 2 命令');
+    expect(screen.queryByText('✓')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tool-group-fail-pill')).not.toBeInTheDocument();
   });
 
-  it('运行中组头嵌渐变活动行（执行动词，非统计句）', () => {
+  it('运行中组头：统计句 + 活动行摘要渐变（非纯动词）', () => {
+    // 独立 id：组展开态记忆是模块级（前序用例点开过 t1 组，复用会让本组默认展开）
     const items = [
-      tool('t1', 'shell', 'ok', { command: 'ls' }),
-      tool('t2', 'shell', 'running', { command: 'cargo build' }),
+      tool('r1', 'shell', 'ok', { command: 'ls' }),
+      tool('r2', 'shell', 'running', { command: 'cargo build' }),
     ];
     render(<MessageList items={items} />);
-    expect(screen.getByText('正在执行命令')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-group-stats')).toHaveTextContent('执行 2 命令');
+    expect(screen.getByTestId('tool-group-live')).toHaveTextContent('cargo build');
+    expect(screen.getByTestId('tool-group-live').firstElementChild?.className).toContain(
+      'gradient-text',
+    );
   });
 
   it('独立工具（ask_user）不入组、单独渲染工具卡', () => {
@@ -114,7 +133,7 @@ describe('MessageList 分隔条', () => {
 });
 
 describe('MessageList 轮次头（Z3 对齐参照实现）', () => {
-  it('状态机四档文案：工作中 / 已工作 {duration} / 已停止 / 已处理', () => {
+  it('状态机三档文案：已工作 {duration} / 已停止 / 已处理（运行中不出状态头）', () => {
     const items: UiItem[] = [
       { kind: 'turn_head', id: 'th1', state: 'running' },
       { kind: 'turn_head', id: 'th2', state: 'done', durationMs: 185_000 },
@@ -123,46 +142,96 @@ describe('MessageList 轮次头（Z3 对齐参照实现）', () => {
     ];
     render(<MessageList items={items} />);
     const heads = screen.getAllByTestId('turn-head');
-    expect(heads).toHaveLength(4);
-    expect(heads[0]).toHaveTextContent('工作中');
-    expect(heads[1]).toHaveTextContent('已工作 3 分 5 秒');
-    expect(heads[2]).toHaveTextContent('已停止');
-    expect(heads[3]).toHaveTextContent('已处理');
+    expect(heads).toHaveLength(3);
+    expect(heads[0]).toHaveTextContent('已工作 3 分 5 秒');
+    expect(heads[1]).toHaveTextContent('已停止');
+    expect(heads[2]).toHaveTextContent('已处理');
+    // 运行中的 th1 无状态头——在途状态由流尾工作状态行承载
+    expect(screen.getAllByTestId('turn-working')).toHaveLength(1);
+    expect(screen.getByTestId('turn-working')).toHaveTextContent('工作中');
   });
 
   it('轮次头行带 border-b 分隔（run 边界可见）+ 暗淡小字弱于正文', () => {
-    const items: UiItem[] = [{ kind: 'turn_head', id: 'th1', state: 'running' }];
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th1', state: 'done', durationMs: 45_000 },
+    ];
     const { container } = render(<MessageList items={items} />);
     const head = container.querySelector('[data-testid="turn-head"]') as HTMLElement;
     expect(head.className).toContain('border-b');
     expect(head.querySelector('span')?.className).toContain('text-[var(--muted)]');
   });
 
-  it('段头状态图标（轮次段聚合批段头增强）：running 旋转环 / done ✓ / interrupted 停止方块 / plain 无图标', () => {
+  it('轮次头无状态图标（参照 _An：纯文字状态行——旧 ✓/旋转环图标撤除）', () => {
     const items: UiItem[] = [
       { kind: 'turn_head', id: 'th1', state: 'running' },
       { kind: 'turn_head', id: 'th2', state: 'done', durationMs: 45_000 },
-      { kind: 'turn_head', id: 'th3', state: 'interrupted' },
-      { kind: 'turn_head', id: 'th4', state: 'plain' },
     ];
     render(<MessageList items={items} />);
-    const glyphs = screen.getAllByTestId('turn-head-glyph');
-    expect(glyphs).toHaveLength(3); // plain 无图标（弱呈现）
-    expect(glyphs[0]).toHaveAttribute('data-glyph', 'running');
-    expect(glyphs[1]).toHaveAttribute('data-glyph', 'done');
-    expect(glyphs[2]).toHaveAttribute('data-glyph', 'interrupted');
+    expect(screen.queryAllByTestId('turn-head-glyph')).toHaveLength(0);
   });
 
-  it('段容器包装（轮次段聚合批）：段头行落 turn-seg-row 容器（左边框竖线 + 缩进）', () => {
+  it('轮次行外壳：段内行落 turn-row（data-segkey/role），无逐行假竖线', () => {
     const items: UiItem[] = [
       { kind: 'turn_head', id: 'th1', state: 'running' },
+      { kind: 'message', id: 'u1', role: 'user', text: '问' },
       { kind: 'tool', id: 't1', callId: 'c1', tool: 'shell', status: 'ok', summary: '' },
     ];
     const { container } = render(<MessageList items={items} />);
-    const boxes = container.querySelectorAll('[data-testid="turn-seg-row"]');
-    expect(boxes).toHaveLength(2); // 段头行 + 段内工具卡同容器竖线
-    expect(boxes[0]?.getAttribute('data-segkey')).toBe('th1');
-    expect(boxes[1]?.getAttribute('data-segkey')).toBe('th1');
+    const rows = [...container.querySelectorAll('[data-testid="turn-row"]')];
+    // 运行中：无状态头——user → 工具卡（历史全量可见）→ 流尾工作状态行
+    expect(rows.map((r) => r.getAttribute('data-role'))).toEqual(['user', 'history', 'final']);
+    expect(rows[2]?.getAttribute('data-testid')).toBe('turn-row');
+    expect(rows[2]?.querySelector('[data-testid="turn-working"]')).not.toBeNull();
+    expect(rows.every((r) => r.getAttribute('data-segkey') === 'th1')).toBe(true);
+    expect(container.querySelector('[data-testid="turn-seg-row"]')).toBeNull();
+    // 轮次首行 pt-14、末行 pb-5
+    expect(rows[0]?.className).toContain('pt-14');
+    expect(rows[2]?.className).toContain('pb-5');
+  });
+
+  it('状态头折叠历史：完成轮次默认只留最新正文，点击展开/收起（chevron 朝向）', () => {
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th-z', state: 'done', durationMs: 9000 },
+      { kind: 'message', id: 'u9', role: 'user', text: '问' },
+      { kind: 'tool', id: 't9', callId: 'c9', tool: 'shell', status: 'ok', summary: '' },
+      { kind: 'message', id: 'a9', role: 'assistant', text: '最终答复' },
+    ];
+    render(<MessageList items={items} />);
+    const head = screen.getByTestId('turn-head');
+    const trigger = head.querySelector('button');
+    expect(trigger).not.toBeNull();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveTextContent('已工作 9 秒');
+    // 收起态：工具卡（历史）不在文档，最新正文在
+    expect(screen.queryByTestId('tool-card')).not.toBeInTheDocument();
+    expect(screen.getByText('最终答复')).toBeInTheDocument();
+    fireEvent.click(trigger as HTMLElement);
+    expect(screen.getByTestId('turn-head').querySelector('button')).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+    expect(screen.getByTestId('tool-card')).toBeInTheDocument();
+    expect(screen.getByTestId('turn-head-chevron').getAttribute('class')).toContain('rotate-90');
+    fireEvent.click(screen.getByTestId('turn-head').querySelector('button') as HTMLElement);
+    expect(screen.queryByTestId('tool-card')).not.toBeInTheDocument();
+    expect(screen.getByTestId('turn-head')).toHaveAttribute('data-history-open', 'false');
+  });
+
+  it('运行中轮次不出状态头（参照 _An 仅完成后渲染）：历史全量可见 + 流尾工作状态行实时计时', () => {
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th-r', state: 'running', startedAt: Date.now() - 62_000 },
+      { kind: 'message', id: 'a1', role: 'assistant', text: '在途' },
+      { kind: 'tool', id: 't1', callId: 'c1', tool: 'shell', status: 'running', summary: '' },
+    ];
+    render(<MessageList items={items} />);
+    expect(screen.queryByTestId('turn-head')).toBeNull();
+    expect(screen.queryByTestId('turn-head-chevron')).toBeNull();
+    expect(screen.getByText('在途')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-card')).toBeInTheDocument();
+    // 流尾工作状态行：旋转环 + 「工作中 N 秒」（轮次起点 62s 前）
+    expect(screen.getAllByTestId('turn-working')).toHaveLength(1);
+    expect(screen.getByTestId('turn-working-label')).toHaveTextContent(/工作中 1 分 [23] 秒/);
+    expect(screen.getByTestId('turn-working').querySelector('[class*="animate-spin"]')).not.toBeNull();
   });
 });
 
@@ -196,7 +265,9 @@ describe('MessageList 父子交互链胶囊（轮次段聚合批）', () => {
     ];
     render(<MessageList items={items} subagentNames={{ 'sa-1': 'file-header-check-2' }} />);
     // 胶囊行：名字走 subagentNames 表、计数 3
-    expect(screen.getByTestId('subagent-exchange-head')).toHaveTextContent('与子代理 file-header-check-2 交互 · 3 次');
+    expect(screen.getByTestId('subagent-exchange-head')).toHaveTextContent(
+      '与子代理 file-header-check-2 交互 · 3 次',
+    );
     // 散落三卡不再逐张平铺（主流只有 1 枚胶囊 + 正文）
     expect(screen.queryByTestId('tool-card')).toBeNull();
     // 点击展开逐卡
@@ -556,26 +627,41 @@ describe('MessageList 错误条复制/重试（Z8 对齐参照实现）', () => 
   });
 });
 
-describe('MessageList 进场动画', () => {
-  it('渲染行携带错峰进场动画类（delay 内联封顶）', () => {
-    const items = [tool('t1', 'shell', 'ok', { command: 'ls' }), tool('t2', 'shell', 'ok', { command: 'pwd' })];
+describe('MessageList 行进场', () => {
+  it('会话行无进场动画（参照实现会话行直接呈现——旧错峰淡入撤除）', () => {
+    const items = [
+      tool('t1', 'shell', 'ok', { command: 'ls' }),
+      tool('t2', 'shell', 'ok', { command: 'pwd' }),
+    ];
     const { container } = render(<MessageList items={items} />);
-    const rows = container.querySelectorAll('.msg-enter');
-    expect(rows.length).toBeGreaterThan(0);
-    // delay 封顶 350ms
-    for (const row of rows) {
-      const delay = Number((row as HTMLElement).style.animationDelay.replace('ms', ''));
-      expect(delay).toBeLessThanOrEqual(350);
-    }
+    expect(container.querySelectorAll('.msg-enter')).toHaveLength(0);
   });
 });
 
-describe('MessageList 首字节 typing 占位（审计 P2）', () => {
+describe('MessageList 流尾工作状态行（参照实现 loading slot——运行中轮次末尾「工作中 N 秒」）', () => {
   const userMsg = (id: string): UiItem => ({ kind: 'message', id, role: 'user', text: '帮我看看' });
 
-  it('running 且末项为用户气泡：渲染 typing 占位行（首字节等待态）', () => {
+  it('running 且末项为用户气泡：流尾渲染工作状态行（首字节等待态同形态——旧 typing 占位撤除）', () => {
     render(<MessageList items={[userMsg('m1')]} running />);
-    expect(screen.getByTestId('typing-placeholder')).toBeInTheDocument();
+    expect(screen.getByTestId('turn-working')).toHaveTextContent('工作中');
+    expect(screen.queryByTestId('typing-placeholder')).not.toBeInTheDocument();
+    // 状态行在用户气泡之后（流尾）
+    const bubble = screen.getByTestId('user-bubble');
+    const working = screen.getByTestId('turn-working');
+    expect(
+      bubble.compareDocumentPosition(working) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('空流在途：不出空态引导，状态行兜底渲染（分屏面板刚打开、子会话事件未到）', () => {
+    render(<MessageList items={[]} running runningSince={Date.now() - 3_000} />);
+    expect(screen.queryByTestId('message-list-empty')).not.toBeInTheDocument();
+    expect(screen.getByTestId('turn-working')).toHaveTextContent(/工作中 [34] 秒/);
+  });
+
+  it('runningSince 注入：状态行实时计时（面板按子代理快照 createdAt 注入起点）', () => {
+    render(<MessageList items={[userMsg('m1')]} running runningSince={Date.now() - 125_000} />);
+    expect(screen.getByTestId('turn-working-label')).toHaveTextContent(/工作中 2 分 [56] 秒/);
   });
 
   it('末项为流式 assistant（正文在途）：不渲染占位（气泡+打字光标已承载）', () => {
@@ -584,16 +670,17 @@ describe('MessageList 首字节 typing 占位（审计 P2）', () => {
       { kind: 'message', id: 'm2', role: 'assistant', text: '正在回', streaming: true },
     ];
     render(<MessageList items={items} running />);
-    expect(screen.queryByTestId('typing-placeholder')).not.toBeInTheDocument();
+    // 正文打字光标与流尾状态行并存（参照运行中轮次恒挂 loading slot）
+    expect(screen.getAllByTestId('turn-working')).toHaveLength(1);
   });
 
-  it('末项为 running 工具卡：不渲染占位（工具卡自带运行反馈，不重复铺活动指示）', () => {
+  it('末项为 running 工具卡：流尾单一状态行（工具卡自带运行反馈，状态行仅一条不重复）', () => {
     const items: UiItem[] = [userMsg('m1'), tool('t1', 'shell', 'running')];
     render(<MessageList items={items} running />);
-    expect(screen.queryByTestId('typing-placeholder')).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('turn-working')).toHaveLength(1);
   });
 
-  it('末项为交互卡（审批等待）：不渲染占位', () => {
+  it('末项为交互卡（审批等待）：状态行在流尾', () => {
     const items: UiItem[] = [
       userMsg('m1'),
       {
@@ -612,12 +699,116 @@ describe('MessageList 首字节 typing 占位（审计 P2）', () => {
       },
     ];
     render(<MessageList items={items} running />);
-    expect(screen.queryByTestId('typing-placeholder')).not.toBeInTheDocument();
+    expect(screen.getByTestId('turn-working')).toBeInTheDocument();
   });
 
-  it('非 running 不渲染占位', () => {
+  it('非 running 不渲染状态行（空闲流零噪音）', () => {
     render(<MessageList items={[userMsg('m1')]} />);
-    expect(screen.queryByTestId('typing-placeholder')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('turn-working')).not.toBeInTheDocument();
   });
 });
 
+describe('MessageList 行高缓存按行 key（展开历史插行回归锁）', () => {
+  // 行高按内容分流（jsdom 无布局）：虚拟器量测读 offsetHeight——缺省按「下标」存
+  // 行高时，前方插行后已挂载行的下标整体后移，会套到旧下标的高度上（分屏面板
+  // 展开历史真机实证：行持久重叠不自愈）
+  let original: PropertyDescriptor | undefined;
+  const rowHeight = (el: HTMLElement): number => {
+    if (el.querySelector('[data-testid="turn-head"]')) return 40;
+    if (el.querySelector('[data-testid="user-bubble"]')) return 80;
+    if (el.querySelector('[data-testid="tool-group-head"]')) return 300;
+    if (el.querySelector('[data-testid="assistant-body"]')) return 120;
+    return 60;
+  };
+  beforeEach(() => {
+    original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.hasAttribute('data-index')
+          ? rowHeight(this)
+          : (original?.get?.call(this) ?? 0);
+      },
+    });
+  });
+  afterEach(() => {
+    if (original) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', original);
+  });
+
+  /** 按下标序取各行的落位（translateY） */
+  function positions(container: HTMLElement) {
+    return [...container.querySelectorAll<HTMLElement>('[data-index]')]
+      .sort((a, b) => Number(a.dataset.index) - Number(b.dataset.index))
+      .map((el) => ({
+        index: Number(el.dataset.index),
+        top: Number(/translateY\(([-\d.]+)px\)/.exec(el.style.transform)?.[1]),
+        msgId: el.id,
+      }));
+  }
+
+  it('展开折叠历史在前方插入行：其后各行的落位按自身高度累计（不沿用旧下标的高度）', () => {
+    const items: UiItem[] = [
+      { kind: 'message', id: 'u1', role: 'user', text: '问一' },
+      { kind: 'turn_head', id: 'th-k1', state: 'done', durationMs: 9000 },
+      tool('k1', 'shell', 'ok', { command: 'ls' }),
+      tool('k2', 'shell', 'ok', { command: 'pwd' }),
+      tool('k3', 'shell', 'ok', { command: 'whoami' }),
+      { kind: 'message', id: 'a1', role: 'assistant', text: '答一' },
+      { kind: 'message', id: 'u2', role: 'user', text: '问二' },
+      { kind: 'turn_head', id: 'th-k2', state: 'done', durationMs: 4000 },
+      { kind: 'message', id: 'a2', role: 'assistant', text: '答二' },
+    ];
+    const { container } = render(<MessageList items={items} />);
+    // 收起态：问一 80 + 状态头 40 + 答一 120 + 问二 80 + 状态头 40 + 答二 120
+    const before = positions(container);
+    expect(before.map((r) => r.top)).toEqual([0, 80, 120, 240, 320, 360]);
+    expect(before.map((r) => r.msgId)).toEqual(['msg-0', '', 'msg-5', 'msg-6', '', 'msg-8']);
+    fireEvent.click(screen.getAllByTestId('turn-head')[0]?.querySelector('button') as HTMLElement);
+    // 展开后下标 2 插入工具组行（300）：其后四行整体后移 300——落位与自身高度一致
+    const after = positions(container);
+    //   问一 80 / 状态头 40 / 工具组 300 / 答一 120 / 问二 80 / 状态头 40 / 答二 120
+    expect(after.map((r) => r.top)).toEqual([0, 80, 120, 420, 540, 620, 660]);
+    expect(after.map((r) => r.msgId)).toEqual([
+      'msg-0',
+      '',
+      '',
+      'msg-5',
+      'msg-6',
+      '',
+      'msg-8',
+    ]);
+  });
+});
+
+describe('MessageList 滚动槽宽上报（composer 与消息正文同缘）', () => {
+  let original: PropertyDescriptor | undefined;
+  beforeEach(() => {
+    original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+      configurable: true,
+      get: () => 812,
+    });
+  });
+  afterEach(() => {
+    if (original) Object.defineProperty(HTMLElement.prototype, 'offsetWidth', original);
+  });
+
+  it('量出单侧槽宽写到页面根 --msg-gutter（offsetWidth − clientWidth 的一半）；卸载清掉', async () => {
+    // 文件级 beforeEach 把 clientWidth 定在 800 → 两侧槽共 12px → 单侧 6px
+    const { unmount } = render(
+      <div className="chat-page-root">
+        <MessageList items={[{ kind: 'message', id: 'm1', role: 'user', text: '问' }]} />
+      </div>,
+    );
+    const root = document.querySelector<HTMLElement>('.chat-page-root');
+    await waitFor(() => expect(root?.style.getPropertyValue('--msg-gutter')).toBe('6px'));
+    unmount();
+    expect(root?.style.getPropertyValue('--msg-gutter')).toBe('');
+  });
+
+  it('页面根不在场（分屏子面板等宿主）不上报', async () => {
+    render(<MessageList items={[{ kind: 'message', id: 'm1', role: 'user', text: '问' }]} />);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(document.querySelector('[style*="--msg-gutter"]')).toBeNull();
+  });
+});

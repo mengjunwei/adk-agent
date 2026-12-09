@@ -1,6 +1,7 @@
 // 每工具小图标（按工具名语义映射，手写内联 SVG 极简集——
 // 不引入图标库依赖：12-14px 单色线性描边，currentColor 跟随文字色）。
-// 主行左侧承载工具身份；组内隐藏（左竖轨已提供组结构感，逐卡图标是噪音）。
+// 主行左侧承载工具身份（16px）；组内隐藏（组头图标已承载——参照实现组内
+// 隐藏 data-summary-leading-icon）。
 
 /** 图标名集合：terminal=执行命令 / eye=读取 / search=查找搜索 / pen=写入编辑 /
  *  image=截图 / bubble=提问 / plug=MCP 外接工具 / wrench=兜底。 */
@@ -33,7 +34,8 @@ export function toolIconName(tool: string): ToolIconName {
   // 前缀判定优先于名称语义（mcp__fs__read_file 是外接工具非内置 read_file）
   if (mcpSourceOf(base) !== null) return 'plug';
   if (base === 'shell' || base === '执行命令') return 'terminal';
-  if (base === 'read_file' || base === '读取文件') return 'eye';
+  // 读取行用放大镜（参照实现 file-read 行图标即 lucide search）
+  if (base === 'read_file' || base === '读取文件') return 'search';
   if (base === 'glob_files' || base === '查找文件') return 'search';
   if (base === 'grep_files' || base === '搜索内容' || base === '搜索') return 'search';
   if (base === 'write_file' || base === '写入文件') return 'pen';

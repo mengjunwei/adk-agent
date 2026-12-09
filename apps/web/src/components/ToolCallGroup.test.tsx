@@ -44,7 +44,7 @@ afterEach(() => {
 });
 
 describe('ToolCallGroup 组体增强', () => {
-  it('展开后子卡隐藏状态标记与工具图标（组头对勾/失败 pill 已承载——✓ 仅组头 1 处）', async () => {
+  it('展开后子卡隐藏前导图标（组头图标已承载）；全 ok 组无对勾无失败徽标', async () => {
     const user = userEvent.setup();
     render(
       <ToolCallGroup
@@ -54,16 +54,37 @@ describe('ToolCallGroup 组体增强', () => {
         ]}
       />,
     );
-    await user.click(screen.getByTestId('tool-group-head'));
-    // 组内子卡：无工具图标、无子卡级 ✓（全 ok 组：组头对勾恰 1 处）
-    expect(screen.queryAllByTestId('tool-icon')).toHaveLength(0);
-    const checks = screen.getAllByText('✓');
-    expect(checks).toHaveLength(1);
+    // 组头：代表图标 + 统计句（参照 l2e 摘要组头形态）
+    const head = screen.getByTestId('tool-group-head');
+    expect(head.querySelector('[data-testid="tool-icon"]')).not.toBeNull();
+    expect(screen.getByTestId('tool-group-stats')).toHaveTextContent('已查阅 1 项，已执行 1 命令');
+    await user.click(head);
+    // 组内子卡：无工具图标；参照实现成功静默——全文档无 ✓
+    const body = screen.getByTestId('tool-group-body');
+    expect(body.querySelectorAll('[data-testid="tool-icon"]')).toHaveLength(0);
+    expect(screen.queryByText('✓')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tool-group-fail-pill')).not.toBeInTheDocument();
+    // 展开体：左侧竖线缩进列表（before:border-l）
+    expect(body.getAttribute('class')).toContain('before:border-l');
     // 组内子卡展开体保留（点子卡主行可看命令）
     await user.click(screen.getAllByTestId('tool-card-head')[0] as Element);
     expect(screen.getByTestId('tool-card-cmd')).toHaveTextContent('ls');
   });
 
+  it('运行中组头：统计句 + 活动行摘要渐变（参照 ST 活动行）', () => {
+    render(
+      <ToolCallGroup
+        items={[
+          item({ id: 'a', tool: 'shell', status: 'ok', args: '{"command":"ls"}' }),
+          item({ id: 'b', tool: 'shell', status: 'running', args: '{"command":"cargo build"}' }),
+        ]}
+      />,
+    );
+    expect(screen.getByTestId('tool-group-stats')).toHaveTextContent('执行 2 命令');
+    const live = screen.getByTestId('tool-group-live');
+    expect(live).toHaveTextContent('cargo build');
+    expect(live.firstElementChild?.className).toContain('gradient-text');
+  });
   it('内容不溢出：组体无 scroll-mask 渐隐类（jsdom scrollHeight 恒 0）', async () => {
     const user = userEvent.setup();
     render(<ToolCallGroup items={[item({ id: 'a' })]} />);
