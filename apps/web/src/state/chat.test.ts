@@ -2068,6 +2068,18 @@ describe('chatReducer usage_restore 回放用量恢复（审计 P2 销账）', (
     expect(restored.usage?.used).toBe(62000);
     expect(restored.usage?.window).toBe(200000);
   });
+
+  it('window 损坏种子（0/负值）不恢复——保持现值（兜底分支 Q2）', () => {
+    // 空态：损坏种子保持 null（圆环隐藏——不落 0 窗口的废形态）
+    const zero = chatReducer(empty, { type: 'usage_restore', used: 62000, window: 0 });
+    expect(zero.usage).toBeNull();
+    const negative = chatReducer(empty, { type: 'usage_restore', used: 62000, window: -1 });
+    expect(negative.usage).toBeNull();
+    // 已有好数据：损坏种子不顶掉（回放序列中损坏行在有效行之后到达的形态）
+    const good = chatReducer(empty, { type: 'usage_restore', used: 62000, window: 200000 });
+    const poisoned = chatReducer(good, { type: 'usage_restore', used: 99999, window: 0 });
+    expect(poisoned.usage).toEqual({ used: 62000, window: 200000, breakdown: [] });
+  });
 });
 
 describe('chatReducer steer 可见队列（P1 审计 #1）', () => {

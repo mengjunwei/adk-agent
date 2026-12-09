@@ -1434,7 +1434,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'usage_restore':
       // 回放恢复用量（审计 P2"重进会话用量不恢复"根修）：最后一条 USAGE 行的
       // meta.total/window → state.usage（圆环/面板回放可见；行缺席不动=旧会话
-      // 无计量数据时保持 null 圆环隐藏）
+      // 无计量数据时保持 null 圆环隐藏）。window<=0 兜底（种子行损坏/旧后端零值
+      // ——除零防护与 UsageBar percent 同口径）：不恢复，保持现值（null 或既有
+      // 实时计量——损坏种子不顶掉好数据）
+      if (action.window <= 0) return state;
       return { ...state, usage: { used: action.used, window: action.window, breakdown: [] } };
     case 'optimistic_user':
       return {

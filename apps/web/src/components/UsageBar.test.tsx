@@ -80,6 +80,49 @@ describe('UsageBar', () => {
     expect(row.textContent).toContain('其他');
     expect(row.textContent).toContain('10%');
   });
+
+  it('两个未知 source 同兜底文案"其他"互不挤占（key=source 稳定——label 相同行共存）', () => {
+    render(
+      <UsageBar
+        usage={{
+          used: 1_000,
+          window: 200_000,
+          breakdown: [
+            { source: 'future_bucket_a', chars: 500 },
+            { source: 'future_bucket_b', chars: 500 },
+          ],
+        }}
+      />,
+    );
+    const row = screen.getByTestId('usage-breakdown');
+    // 分项行 key 取后端稳定 source（非 label）：两个未知桶同文案"其他"各占一行
+    // ——同 label 不同 source 不互踩（React key 唯一性由 source 承载）
+    expect(row.children.length).toBe(2);
+    expect(row.textContent).toContain('其他');
+    expect(row.textContent).toContain('50%');
+  });
+
+  it('占比 round 各自取整、总和可不为 100%（现行为锁定：3 等分桶 33+33+33=99）', () => {
+    render(
+      <UsageBar
+        usage={{
+          used: 3_000,
+          window: 200_000,
+          breakdown: [
+            { source: 'messages', chars: 1_000 },
+            { source: 'skills', chars: 1_000 },
+            { source: 'system_prompt', chars: 1_000 },
+          ],
+        }}
+      />,
+    );
+    const row = screen.getByTestId('usage-breakdown');
+    // 登记口径：Math.round((chars/total)*100) 逐桶取整，和可为 99/101——不为
+    // 补齐 100 引入最大余数法（视觉占比条以 % 宽渲染，99 与 100 无感差异）
+    expect(row.textContent).toContain('33%');
+    const shares = row.textContent?.match(/33%/g) ?? [];
+    expect(shares.length).toBe(3);
+  });
 });
 
 describe('fmtCompact', () => {
