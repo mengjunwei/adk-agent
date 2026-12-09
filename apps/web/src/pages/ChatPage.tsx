@@ -198,6 +198,29 @@ function ChatInner(props: { sessionId: string }) {
     [client, props.sessionId, dispatch],
   );
 
+  // ── 子代理状态卡流尾插槽（分屏面板渲染适配批）：capabilities 无 subagent 能力位
+  // 不挂载不回读；活跃聚合胶囊（queued+running 派生实时——点击弹列表面板逐个
+  // 停止）+ 来源标注条目列表（map 按对象键序）收 MessageList footer——"挂消息流
+  // 尾部"的字面落位。此前挂在页面根 flex-col 直下（消息区行之外），数千字的
+  // task/result 条目参与根级 flex 高度分配把消息区行挤塌（真机 01a2589e 实证
+  // 行高 117px：面板内容区只剩 69px 空壳）——移入滚动流后根级三段布局
+  // （header/消息区行/composer）高度分配不受子代理条目体量影响
+  const subagentFooter =
+    subagentsEnabled && Object.keys(state.subagents).length > 0 ? (
+      <>
+        {activeSubagents.length > 0 ? (
+          <SubagentActivityPill
+            active={activeSubagents}
+            onOpenTools={openSubagentPanel}
+            onCancel={onCancelSubagent}
+          />
+        ) : null}
+        {Object.values(state.subagents).map((snap) => (
+          <SubagentCard key={snap.id} subagent={snap} onOpenTools={openSubagentPanel} />
+        ))}
+      </>
+    ) : null;
+
   // 审批等待态服务端恢复（架构断点修复）：pendingApproval 是 SSE 内存态，刷新即丢
   // ——等待表 GET 重建交互卡（挂载/会话切换/run 结束后拉取，见 hook 注释）
   const {
@@ -492,6 +515,8 @@ function ChatInner(props: { sessionId: string }) {
           // 错误条重试（对齐参照实现 Z8）：语义 = resume run（空文本恢复——与审批
           // 回填恢复链同款）；resume SSE 错误兜底吞掉不阻断 UI
           onErrorRetry={() => void run.start('').catch(() => {})}
+          // 子代理状态卡流尾插槽（分屏面板渲染适配批——挂消息流尾部滚动流内）
+          footer={subagentFooter}
         />
         {childSessionId ? (
           <SubagentSessionPanel
@@ -512,24 +537,10 @@ function ChatInner(props: { sessionId: string }) {
       {/* goal 胶囊化（用户裁定：底部全宽通栏撤除——对齐参照实现形态）：装配
           移 Composer 工具行插槽（容量圆环左邻同区域）；能力位门控 + 判空逻辑
           原样，仅换挂载位 */}
-      {/* 子代理状态卡（subagent P3 Task 6 + 形态重构批）：capabilities 无
-          subagent 能力位不挂载不回读；活跃聚合胶囊（queued+running 派生实时
-          ——点击弹列表面板逐个停止）+ 来源标注条目列表（map 按对象键序）挂
-          消息流尾部——树形聚合最小形态 */}
-      {subagentsEnabled && activeSubagents.length > 0 ? (
-        <SubagentActivityPill
-          active={activeSubagents}
-          onOpenTools={openSubagentPanel}
-          onCancel={onCancelSubagent}
-        />
-      ) : null}
-      {subagentsEnabled
-        ? Object.values(state.subagents).map((snap) => (
-            <SubagentCard key={snap.id} subagent={snap} onOpenTools={openSubagentPanel} />
-          ))
-        : null}
+      {/* 子代理状态卡改挂 MessageList footer（分屏面板渲染适配批——见上方
+          subagentFooter 装配点；根 flex-col 直下挂载会把消息区行挤塌） */}
       {/* 交互生命周期卡在消息流内呈现（MessageList → InteractionCard）：pending
-          交互态（ask 输入回答 / shell 允许拒绝+记住勾选）与 settled/held 摘要态
+          交互态（ask 输入回答 / shell 审批单卡全生命周期）与 settled/held 摘要态
           同卡贯通，底部不再另挂审批卡 */}
       <Composer
         running={state.running}

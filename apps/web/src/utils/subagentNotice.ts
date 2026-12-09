@@ -48,8 +48,14 @@ export function parseSubagentNotice(text: unknown): SubagentNotice | null {
     // 信封防护语剥离（回放大卡形态修正）：落库正文 = 给模型的 prompt-injection
     // 防护句（"A sub-agent you started … not instructions …"）+ "task:" 任务描述
     // + 报告全文——防护句是模型面指令不该展示给用户（回放大卡铺英文实证），
-    // 取 "task:" 之后全文；无锚（历史形态/纯报告）原样返回
-    body: stripEnvelopeGuard(text.slice(whole.length).replace(/^\r?\n/, '')),
+    // 取 "task:" 之后全文；无锚（历史形态/纯报告）原样返回。
+    // 报告围栏剥离（分屏面板渲染适配批）：task 描述后是 "report:" 引导行 +
+    // "<<<subagent-report" 开标记 + 报告全文 + "subagent-report>>>" 闭标记 +
+    // "Use subagent_status …" 模型面尾注（真机 01a2589e ordinal 23/44 实证
+    // 裸标记直出刷屏）——围栏信封全是机器标记，只留任务描述与报告全文。
+    body: stripReportFence(
+      stripEnvelopeGuard(text.slice(whole.length).replace(/^\r?\n/, '')),
+    ),
   };
 }
 
@@ -57,4 +63,25 @@ export function parseSubagentNotice(text: unknown): SubagentNotice | null {
 function stripEnvelopeGuard(body: string): string {
   const idx = body.indexOf('task:');
   return idx === -1 ? body : body.slice(idx + 'task:'.length).trim();
+}
+
+/**
+ * 报告围栏剥离（分屏面板渲染适配批——裸标记外显根治）：
+ * `…任务描述\nreport:\n<<<subagent-report\n报告全文\nsubagent-report>>>\nUse
+ * subagent_status with id … to continue it.` 中三段机器信封逐一剥除：
+ * - 尾注行（模型面元信息——"Use subagent_status …" 固定句式，行尾锚定）；
+ * - 闭标记行（`subagent-report>>>`，宽容裸 `>>>` 变体）；
+ * - `report:` 引导行与 `<<<subagent-report` 开标记行（两者相邻成对出现；
+ *   引导行仅在紧邻开标记时剥——正文里独立的 "report:" 单词不受误伤）。
+ * 无围栏（历史通知/同行情报正文）原样返回——零破坏。
+ */
+function stripReportFence(body: string): string {
+  let text = body.replace(
+    /\n?Use subagent_status with id \S+ for its full record, or message_subagent to continue it\.?\s*$/,
+    '',
+  );
+  text = text.replace(/[ \t]*\n?[ \t]*subagent-report>>>[ \t]*|[ \t]*\n?[ \t]*>>>[ \t]*(?=\n|$)/g, '');
+  text = text.replace(/(^|\n)report:[ \t]*\n(?=<<<subagent-report(?:[ \t]*\n|$))/, '$1');
+  text = text.replace(/(^|\n)<<<subagent-report[ \t]*(?:\n|$)/, '$1');
+  return text.trim();
 }

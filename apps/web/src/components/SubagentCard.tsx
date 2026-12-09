@@ -1,14 +1,20 @@
 // 子代理来源标注条目（形态重构批 + 组件代码级规格修正——对齐参照实现正文流
 // 形态）：assistant 正文之后每个子代理 = 来源标注整行 + 正文的轻量条目，直接
 // 嵌消息流——卡片壳/徽标/卡片头全部撤除（不加大壳）。标注行形态锚（参照组件
-// 实证类串）：block w-full 整行、whitespace-normal 可换行、[overflow-wrap:
-// anywhere] 任意点断行、subtle 灰字；title 三态「来自子智能体：{agent} · {task}」。
+// 实证类串）：block w-full 整行、subtle 灰字；title 三态「来自子智能体：{agent}
+// · {task}」。
 // 数据流不变：launches+adk_runs 事实源的只读投影渲染，GET 回读装载
 // （useSubagentSnapshots → subagents_loaded）+ SSE 四变体实时 upsert（reducer
-// subagent_* 分支）——组件零内部状态，快照驱动纯展示。
-// 行点击 = 开子会话分屏（规格 4 参照交互：点条目 → 右侧分栏；无展开折叠——
-// 结果/error 正文直接在场）。批 5 进度元信息（状态灰字/· N 工具/当前: xxx/
-// diffStats）收标注行下元信息行（小字弱化——在途可见）。
+// subagent_* 分支）。
+// 行点击 = 开子会话分屏（规格 4 参照交互：点条目 → 右侧分栏）。批 5 进度元信息
+// （状态灰字/· N 工具/当前: xxx/diffStats）收标注行下元信息行（小字弱化——在途可见）。
+// 分屏面板渲染适配批两处体量收口（真机 01a2589e 实证数千字直出刷屏 + 根级
+// flex 挤压连带面板塌缩）：
+// - task 标注行两行截断（line-clamp）——标注行是"来自子智能体"摘要行不是正文
+//   墙，task 全文 hover title 在场可查；
+// - result 预览正文折叠（展开/收起）——completed 报告常数千字（SubagentNoticeCard
+//   BODY_FOLD 同款手法同阈值），默认收起防刷屏。
+import { useState } from 'react';
 import type { SubagentSnapshot } from '@/api/types';
 
 /** 头部状态图标形态：loader=旋转加载环（运行中）/ check=✓（完成）/
@@ -93,13 +99,23 @@ export function StatusGlyphIcon(props: { glyph: Glyph; badge: string }) {
 /** 子代理来源标注条目：标注整行（状态图标 + 「来自子智能体：{name} · {task}」
  * subtle 灰字可换行）+ 元信息行（状态灰字/Fork/·N 工具/当前: xxx/diffStats 小字）
  * + 正文（result 预览可直接在场）+ error 红字。整行点击开子会话分屏。 */
+/** result 预览折叠阈值：completed 报告常为数千字全文投影（真机 01a2589e 实证
+ * 2374-3200 字直出刷屏），超长默认收起——SubagentNoticeCard BODY_FOLD 同款手法
+ * 同阈值（两处折叠口径一致）。 */
+const RESULT_FOLD = 400;
+
 export function SubagentCard(props: SubagentCardProps) {
   const { subagent, onOpenTools } = props;
   const meta = subagentStatusMeta(subagent.status);
+  // result 预览折叠态（长文默认收起——展开后全文在场）
+  const [expanded, setExpanded] = useState(false);
   // 归一 undefined→null（wire skip_serializing_if 省略 None 字段时运行时为
    // undefined——`!== null` 守卫放行导致 .length 崩，真机会话 01a250dc 实证）
   const result: string | null = subagent.resultPreview ?? null;
   const errorPreview: string | null = subagent.errorPreview ?? null;
+  const resultText = result?.trim() ?? '';
+  const foldable = resultText.length > RESULT_FOLD;
+  const shownResult = foldable && !expanded ? resultText.slice(0, RESULT_FOLD) : resultText;
   // 批 5 三字段（快照可选——统计面查询缺席/无事件时不渲染，视觉零噪音）
   const toolCount = subagent.toolCount ?? null;
   const currentTool: string | null = subagent.currentTool ?? null;
@@ -126,8 +142,13 @@ export function SubagentCard(props: SubagentCardProps) {
       >
         <StatusGlyphIcon glyph={meta.glyph} badge={meta.badge} />
         <div className="min-w-0 flex-1">
-          {/* 标注行主体（subtle 整行可换行——task 摘要任意点断行不截断） */}
-          <span className="block w-full min-w-0 basis-full whitespace-normal [overflow-wrap:anywhere] text-sm font-normal text-[var(--muted-light)]">
+          {/* 标注行主体（subtle 整行摘要——task 两行截断：标注行是「来自子智能体」
+              摘要行不是正文墙，数千字 task 全文直出刷屏实证差评；全文 hover title
+              在场可查。display 交给 line-clamp 自带 -webkit-box——显式 block 类
+              会覆盖 clamp 的盒模型致截断失效） */}
+          <span
+            className="w-full min-w-0 basis-full [overflow-wrap:anywhere] line-clamp-2 text-sm font-normal text-[var(--muted-light)]"
+          >
             来自子智能体：{subagent.name} · {subagent.task}
           </span>
           {/* 元信息行（小字弱化：状态灰字 + Fork 徽标 + 批 5 进度三字段——
@@ -173,11 +194,28 @@ export function SubagentCard(props: SubagentCardProps) {
               </span>
             ) : null}
           </span>
-          {/* 正文（子代理最近一轮最终答案预览——参照「标注行 + 正文」结构的
-              正文位；whitespace-normal + anywhere 断行，不折叠直接在场） */}
-          {result ? (
+          {/* 正文（子代理最近一轮最终答案预览——「标注行 + 元信息行 + 正文」
+              分区形态；whitespace-normal + anywhere 断行；超长折叠展开/收起
+              ——数千字报告全文直出刷屏实证差评，BODY_FOLD 同款手法） */}
+          {shownResult ? (
             <span className="mt-1 block whitespace-normal [overflow-wrap:anywhere] text-xs text-[var(--muted-light)]">
-              {result}
+              {shownResult}
+              {foldable && !expanded ? '…' : null}
+              {foldable ? (
+                <button
+                  type="button"
+                  data-testid="subagent-result-toggle"
+                  className="mt-1 block text-xs text-[var(--accent)]"
+                  onClick={(e) => {
+                    // 折叠钮不触发行点击（行点击 = 开分屏——钮是文本操作语义）
+                    e.stopPropagation();
+                    setExpanded(!expanded);
+                  }}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
+                  {expanded ? '收起' : `展开全文（${resultText.length} 字）`}
+                </button>
+              ) : null}
             </span>
           ) : null}
           {/* 失败/取消原因红条（errorPreview——1024B clip 预览，alert 语义） */}

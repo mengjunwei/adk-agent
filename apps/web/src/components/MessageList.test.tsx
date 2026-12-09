@@ -262,6 +262,32 @@ describe('MessageList 噪声过滤', () => {
   });
 });
 
+describe('MessageList 流尾插槽（分屏面板渲染适配批）', () => {
+  const msg = (id: string, text: string): UiItem => ({
+    kind: 'message',
+    id,
+    role: 'user' as const,
+    text,
+  });
+
+  it('renders_footer_in_scroll_flow：footer 渲染在滚动流内（宿主页子代理区挂载点）', () => {
+    render(
+      <MessageList
+        items={[msg('m1', '父会话消息')]}
+        footer={<div data-testid="footer-probe">子代理条目区</div>}
+      />,
+    );
+    expect(screen.getByTestId('footer-probe')).toBeInTheDocument();
+    expect(screen.getByTestId('message-list-footer')).toBeInTheDocument();
+    expect(screen.getByText('父会话消息')).toBeInTheDocument();
+  });
+
+  it('omits_footer_when_absent：不传 footer 不渲染插槽壳（子会话面板复用零噪音）', () => {
+    render(<MessageList items={[msg('m1', '父会话消息')]} />);
+    expect(screen.queryByTestId('message-list-footer')).not.toBeInTheDocument();
+  });
+});
+
 describe('MessageList 骨架屏与空态', () => {
   it('装载请求期渲染脉冲骨架屏', () => {
     render(<MessageList items={[]} loading />);

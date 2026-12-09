@@ -65,12 +65,11 @@ describe('SubagentCard', () => {
     expect(screen.getByTestId('subagent-status-label')).toHaveTextContent('future_state');
   });
 
-  it('renders_source_annotation_row：来源标注整行形态——「来自子智能体：{name} · {task}」+ title 三态 + 正文/error 直接在场（无展开折叠）', () => {
-    // 组件代码级规格修正锚：标注行 = w-full 整行可换行 subtle 灰字（非徽标非
-    // 卡片头不加大壳）；title =「来自子智能体：{agent} · {task}」；正文与
-    // error 不折叠直接在场（无展开体语义）
-    const long = '根因分析结果'.repeat(60);
-    renderCard(snap({ task: '调查依赖问题', resultPreview: long, errorPreview: '预算耗尽被中止' }));
+  it('renders_source_annotation_row：来源标注整行形态——「来自子智能体：{name} · {task}」+ title 三态 + error 在场', () => {
+    // 组件代码级规格修正锚：标注行 = w-full 整行摘要 subtle 灰字（非徽标非
+    // 卡片头不加大壳）；title =「来自子智能体：{agent} · {task}」；error 红条
+    // alert 语义直接在场
+    renderCard(snap({ task: '调查依赖问题', resultPreview: '短结果', errorPreview: '预算耗尽被中止' }));
     // 标注行文本（名称 + 任务描述）
     expect(screen.getByTestId('subagent-session-link')).toHaveTextContent(
       '来自子智能体：调查员 · 调查依赖问题',
@@ -80,13 +79,52 @@ describe('SubagentCard', () => {
       'title',
       '来自子智能体：root · 调查依赖问题',
     );
-    // 正文（长结果全文在场——whitespace-normal anywhere 断行不折叠）
-    expect(screen.getByText(long)).toBeInTheDocument();
+    // 正文（短结果直接在场——不达折叠阈值）
+    expect(screen.getByText('短结果')).toBeInTheDocument();
     // error 红条 alert 语义在场
     expect(screen.getByRole('alert')).toHaveTextContent('预算耗尽被中止');
-    // 无展开体（aria-expanded/折叠语义撤除——条目即全部信息）
-    expect(screen.queryByTestId('subagent-body')).toBeNull();
-    expect(screen.getByTestId('subagent-session-link')).not.toHaveAttribute('aria-expanded');
+  });
+
+  it('task_annotation_clamped：标注行两行截断（数千字 task 不刷屏——全文 hover title 在场）', () => {
+    // 分屏面板渲染适配批：task 全文直出的标注行是正文墙（真机 01a2589e 数千字
+    // prompt 实证）——line-clamp-2 收口为摘要行
+    const longTask = '调研任务描述'.repeat(200);
+    renderCard(snap({ task: longTask }));
+    const annotation = screen.getByTestId('subagent-session-link');
+    // 截断形态类在场（line-clamp-2）
+    expect(annotation.textContent).toContain('来自子智能体：调查员');
+    const clampEl = annotation.querySelector('.line-clamp-2');
+    expect(clampEl).not.toBeNull();
+    // 全文 hover title 在场（agent + task 原文）
+    expect(annotation).toHaveAttribute('title', `来自子智能体：root · ${longTask}`);
+  });
+
+  it('result_long_text_folded：长 result 默认折叠（400 字预览 + 展开全文钮——BODY_FOLD 同款）', () => {
+    // 数千字报告全文直出刷屏实证差评（真机 01a2589e 2374-3200 字）——默认收起
+    const full = '记忆机制调研结论'.repeat(80); // 1280 字 > 阈值 400
+    renderCard(snap({ resultPreview: full }));
+    // 折叠态：仅 400 字前缀预览在场（全文不直出）
+    const preview = full.slice(0, 400);
+    expect(screen.getByText((_, el) => !!el?.textContent?.startsWith(preview))).toBeTruthy();
+    expect(screen.queryByText(full)).toBeNull();
+    // 展开钮（字数标注）→ 点击后全文在场 + 收起钮
+    fireEvent.click(screen.getByTestId('subagent-result-toggle'));
+    expect(screen.getByText(full)).toBeInTheDocument();
+    expect(screen.getByTestId('subagent-result-toggle')).toHaveTextContent('收起');
+    // 收起回 400 字预览
+    fireEvent.click(screen.getByTestId('subagent-result-toggle'));
+    expect(screen.queryByText(full)).toBeNull();
+  });
+
+  it('result_toggle_no_bubble：折叠钮点击不触发行点击（钮是文本操作语义——不开分屏）', () => {
+    const full = '结论段'.repeat(300); // 900 字 > 阈值
+    const seen: SubagentSnapshot[] = [];
+    renderCard(snap({ resultPreview: full }), { onOpenTools: (s) => seen.push(s) });
+    fireEvent.click(screen.getByTestId('subagent-result-toggle'));
+    expect(seen).toHaveLength(0);
+    // 展开态下行点击仍开分屏
+    fireEvent.click(screen.getByTestId('subagent-session-link'));
+    expect(seen).toHaveLength(1);
   });
 
   it('renders_status_glyph：状态图标语义映射（运行中旋转环/完成✓/失败圆叉/其余圆点）', () => {

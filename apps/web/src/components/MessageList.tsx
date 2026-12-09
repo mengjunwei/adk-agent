@@ -213,6 +213,11 @@ export function MessageList(props: {
   /** run_error 行重试回调（对齐参照实现 Z8：语义=resume run 空文本恢复，与审批
    * 回填恢复链同款；缺省不渲染重试钮——纯历史浏览无运行通道时不误导） */
   onErrorRetry?: () => void;
+  /** 流尾插槽（分屏面板渲染适配批）：渲染在虚拟化消息流末尾、随流滚动——
+   * 宿主页（ChatPage）挂活跃聚合胶囊与子代理来源标注条目（"挂消息流尾部"
+   * 的字面落位——此前挂在页面根 flex-col 直下，数千字条目把消息区行挤塌
+   * 导致分屏面板高度塌缩，真机 01a2589e 实证）。子会话面板实例不传。 */
+  footer?: ReactNode;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   // 贴底粘滞（升级清单 8）：仅当用户处于底部附近时新内容才自动滚到底——
@@ -484,6 +489,11 @@ export function MessageList(props: {
             <span className="typing" />
           </div>
         </div>
+      ) : null}
+      {/* 流尾插槽（宿主页子代理区挂载点）：虚拟化流末尾随流滚动——贴底自动滚
+          （scrollTop=scrollHeight）天然覆盖插槽高度 */}
+      {props.footer ? (
+        <div data-testid="message-list-footer">{props.footer}</div>
       ) : null}
       </div>
       {/* 滚动到底钮（读历史时快速回底）：毛玻璃圆钮悬浮消息区底部中央（滚动容器外
