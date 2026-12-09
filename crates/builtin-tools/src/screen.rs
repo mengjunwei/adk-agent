@@ -1,4 +1,10 @@
 //! screenshot 工具：截屏能力接口反转（L3 desktop 宿主实现）。
+//!
+//! 输出治理登记（backlog Q4 确认）：base64 图像载荷不经 OutputGovernor——
+//! governor 的 64KB 上界治理语义是**文本输出**的容量/脱敏防线，二进制图像的
+//! base64 视图是该语义之外的数据通道（截屏 PNG 尺寸由屏幕分辨率决定，截断
+//! base64 只会产出不可解码的废图）。维持登记不修；若未来出现超大屏截屏的
+//! 内存压力，治理点应在 CaptureOutput.bytes 的源头（宿主实现限尺寸），非此处。
 use std::sync::Arc;
 
 use adk_core::{Tool, ToolContext, ToolEffect};

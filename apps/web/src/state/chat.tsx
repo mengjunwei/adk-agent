@@ -270,25 +270,33 @@ export function stripContinuationDirective(text: string): string {
  * GOAL_COMPLETE_PREFIX 常量同源字面量（前端无共享通道，注释锚定）。 */
 export const GOAL_COMPLETE_PREFIX = 'GOAL_COMPLETE:';
 
+/** 协议前缀检测规范化（Q4 放宽）：trim 前导空白 + 剥 markdown 加粗包裹
+ * （**GOAL_COMPLETE:** 变体——开闭两侧 **）+ 大小写不敏感（goal_complete:）。
+ * 保守方向不变——仍锚定文本开头，不做全文搜索。 */
+const GOAL_COMPLETE_DETECT = /^\s*\*{0,2}\s*goal_complete:\s*\*{0,2}\s*/i;
+
 /**
- * GOAL_COMPLETE 协议前缀剥离（评审 I-4）：goal 无人值守轮模型宣告文本以
- * "GOAL_COMPLETE: " 开头（continuation_prompt 的 MUST 指令），经 Runner 落库
- * assistant 行（回放）与 text_delta 实时流式双通道原样呈现给用户——机器协议
- * 文本泄漏。剥前缀后的剩余文本即一句话摘要（宣告语义保留）；非前缀文本原样
- * 返回（协议前缀是保留字面量，普通 assistant 内容零影响）。
+ * GOAL_COMPLETE 协议前缀剥离（评审 I-4；Q4 检测放宽）：goal 无人值守轮模型
+ * 宣告文本以 "GOAL_COMPLETE: " 开头（continuation_prompt 的 MUST 指令），经
+ * Runner 落库 assistant 行（回放）与 text_delta 实时流式双通道原样呈现给用户
+ * ——机器协议文本泄漏。剥前缀后的剩余文本即一句话摘要（宣告语义保留）；非前缀
+ * 文本原样返回（协议前缀是保留字面量，普通 assistant 内容零影响）。放宽面：
+ * 大小写变体与 ** 加粗包裹（模型偶发不守指令形态）同口径剥。
  */
 export function stripGoalCompletePrefix(text: string): string {
-  if (!text.startsWith(GOAL_COMPLETE_PREFIX)) return text;
-  return text.slice(GOAL_COMPLETE_PREFIX.length).trimStart();
+  const m = text.match(GOAL_COMPLETE_DETECT);
+  if (!m) return text;
+  return text.slice(m[0].length).trimStart();
 }
 
 /**
- * 流式期前缀待定判定：累积文本是完整前缀的真前缀（含前缀本身）→ true——协议
- * 字符仍在逐帧成形，显示为空串防逐字符闪现；一旦超出（失配或带摘要）按
- * stripGoalCompletePrefix 剥离/原样显示。
+ * 流式期前缀待定判定：累积文本规范化（剥前导空白/**、小写）后是完整前缀的真
+ * 前缀（含前缀本身）→ true——协议字符仍在逐帧成形，显示为空串防逐字符闪现；
+ * 一旦超出（失配或带摘要）按 stripGoalCompletePrefix 剥离/原样显示。
  */
 function isPendingGoalCompletePrefix(text: string): boolean {
-  return GOAL_COMPLETE_PREFIX.startsWith(text);
+  const norm = text.replace(/^\s*\*{0,2}\s*/, '').toLowerCase();
+  return GOAL_COMPLETE_PREFIX.toLowerCase().startsWith(norm);
 }
 
 /**

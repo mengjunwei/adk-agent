@@ -120,7 +120,7 @@ describe('SubagentSessionPanel', () => {
     const { client, paths } = makeClient({ events: { items: [], nextCursor: null } });
     renderPanel(client, snap({}));
     await waitFor(() => expect(paths.some((p) => p.includes('/events'))).toBe(true));
-    expect(paths.find((p) => p.includes('/events'))).toBe('/api/sessions/01a2-31a8/events?cursor=');
+    expect(paths.find((p) => p.includes('/events'))).toBe('/api/sessions/01a2-31a8/events?cursor=&limit=200');
   });
 
   it('renders_child_stream：子会话事件经 replayToItems 派生——消息+工具卡+报告全文同形态', async () => {
@@ -132,6 +132,25 @@ describe('SubagentSessionPanel', () => {
     expect(screen.getByText('根因是版本冲突，已修复并复测通过。')).toBeInTheDocument();
     // 骨架屏已收（装载终态）
     expect(screen.queryByTestId('message-list-skeleton')).not.toBeInTheDocument();
+  });
+
+  it('crashed_run_tail_closes_running_turn_head：尾部悬挂 running 轮次头收尾为已停止（Q4）', async () => {
+    // 崩溃轮回放形态：run_started 之后无终态行（run_finished/interrupted 缺席）
+    // ——快照装载下不可能有在途轮，running 头是悬挂态
+    const { client } = makeClient({
+      events: {
+        items: [
+          { ordinal: 1, kind: 'run_started', role: 3, text: null, meta: { runId: 'r-9' }, createdAt: '2026-12-08T00:00:00Z' },
+          { ordinal: 2, kind: 'message', role: 1, text: '中断前的任务', meta: null, createdAt: '2026-12-08T00:00:01Z' },
+        ],
+        nextCursor: null,
+      },
+    });
+    renderPanel(client, snap({ status: 'failed' }));
+    await waitFor(() => expect(screen.getByText('中断前的任务')).toBeInTheDocument());
+    // 尾部 running 轮次头落 interrupted（已停止）——不呈"工作中"假活动
+    expect(screen.getByText('已停止')).toBeInTheDocument();
+    expect(screen.queryByText('工作中')).not.toBeInTheDocument();
   });
 
   it('shows_skeleton_while_loading：装载期渲染骨架屏', () => {

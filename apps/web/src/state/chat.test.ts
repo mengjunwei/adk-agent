@@ -2249,6 +2249,23 @@ describe('GOAL_COMPLETE 协议前缀剥离（评审 I-4：assistant 气泡双通
     );
   });
 
+  it('协议前缀放宽变体（Q4）：大小写/加粗包裹/前导空白同口径剥，正文提及仍不剥', () => {
+    // 小写变体
+    expect(stripGoalCompletePrefix('goal_complete: 目标完成')).toBe('目标完成');
+    // 大小写混合
+    expect(stripGoalCompletePrefix('Goal_Complete: 摘要句')).toBe('摘要句');
+    // markdown 加粗包裹（**GOAL_COMPLETE:** 模型不守指令的常见形态）
+    expect(stripGoalCompletePrefix('**GOAL_COMPLETE:** 目标已达成')).toBe('目标已达成');
+    // 加粗 + 小写 + 前导空白组合
+    expect(stripGoalCompletePrefix('  **goal_complete:** 完成')).toBe('完成');
+    // 保守边界不变：非开头的变体提及不剥（仍锚定开头，不做全文搜索）
+    expect(stripGoalCompletePrefix('结论：**goal_complete:** 非开头')).toBe(
+      '结论：**goal_complete:** 非开头',
+    );
+    // 普通加粗正文不受 pending 误吞影响（失配原样，含前导 **）
+    expect(stripGoalCompletePrefix('**重要通知**：内容')).toBe('**重要通知**：内容');
+  });
+
   it('回放通道：宣告轮 assistant 行剥前缀显摘要，机器协议文本零泄漏', () => {
     const events: EventDto[] = [
       {

@@ -55,6 +55,12 @@ pub enum SseEvent {
         /// 实时态工具卡结构化渲染数据源（write/edit_file diff 红绿视图、shell
         /// exit 码徽标、screenshot 图片——此前只在回放路径可得）。加字段非破坏
         /// 不 bump PROTOCOL_VERSION（旧客户端未知字段忽略）。
+        ///
+        /// 类型面登记（backlog Q4 确认，评审 context-panel M7）：ts-rs 生成 TS
+        /// 端本字段必填，滚动升级窗口（新前端 + 旧后端）的事件缺席该字段时
+        /// 运行时 undefined——前端消费处已兜（`??` 系防御），类型层谎报是加字段
+        /// 演进的标准代价（Option 化需波及全部构造处，收益仅类型精确），维持
+        /// 登记不改。
         response: serde_json::Value,
     },
     /// shell 审批与确认合并（设计 §4.1）。function_call_id 是审批寻址统一键：

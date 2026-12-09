@@ -56,6 +56,15 @@ function goalElapsedSeconds(goal: GoalSnapshot): number {
   return measured + drift;
 }
 
+/** 时长 title 口径（Q4 对齐）：存量行无计量数据回落 createdAt 起算近似时，
+ * title 与实际口径一致——不再谎称"暂停/阻塞期不计入"（近似值含全时段）。 */
+function elapsedTitle(goal: GoalSnapshot): string {
+  const approx = Number(goal.timeUsedSeconds ?? 0) <= 0;
+  return approx
+    ? '目标时长（近似——存量行无精确计量，自创建起算含暂停期）'
+    : '目标活跃时长（执行中累计——暂停/阻塞期不计入）';
+}
+
 export interface GoalCardProps {
   goal: GoalSnapshot;
   /** 恢复请求在途（PATCH 未返回期间按钮禁用防重复点击）。 */
@@ -222,7 +231,7 @@ export function GoalCard(props: GoalCardProps) {
                   <span
                     data-testid="goal-elapsed"
                     className="ml-auto shrink-0 font-mono text-xs tabular-nums text-[var(--muted)]"
-                    title="目标活跃时长（执行中累计——暂停/阻塞期不计入）"
+                    title={elapsedTitle(goal)}
                   >
                     {elapsed}
                   </span>

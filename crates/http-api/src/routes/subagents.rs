@@ -260,10 +260,8 @@ pub fn derive_subagent_tool_stats(
     if stats.current_tool.as_deref().is_some_and(str::is_empty) {
         stats.current_tool = None;
     }
+    // 无写文件产出时 diff 三元组保持 Default 零值（前端 None 判定走 map 源）
     stats.diff_files = u64::try_from(files.len()).unwrap_or(u64::MAX);
-    if stats.diff_files == 0 && stats.diff_additions == 0 && stats.diff_deletions == 0 {
-        // 无写文件产出：diffStats 三元组保持零（前端 None 判定走 map 源）
-    }
     stats
 }
 

@@ -128,6 +128,26 @@ export function useSubagentSnapshots(
 }
 
 /**
+ * 尾部悬挂 running 轮次头收尾（Q4）：面板回放是无实时流的一次性快照装载
+ * （SSE 增流为 F2 排期项），末段 run_started 之后无终态行时轮次头停留在
+ * running——崩溃/中断轮的悬挂态，面板呈"仍在工作"假活动。末段头落
+ * interrupted（已停止）收尾；已完成段（done/interrupted/plain）不动，
+ * 中间态由事件序自然闭合。
+ */
+function closeDanglingRunningTurnHead(items: UiItem[]): UiItem[] {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const it = items[i];
+    if (it?.kind === 'turn_head') {
+      if (it.state !== 'running') return items;
+      const next = items.slice();
+      next[i] = { ...it, state: 'interrupted' as const };
+      return next;
+    }
+  }
+  return items;
+}
+
+/**
  * 子会话事件装载 hook（分屏交互批）：右侧子会话面板的数据源。挂载/childSessionId
  * 变更 GET `/api/sessions/{childUuid}/events?cursor=` 一次（childUuid = 快照
  * sessionId 剥 `subagent-` 前缀——http-api 会话域 Path<Uuid> 不识别前缀，c125be1
@@ -176,7 +196,12 @@ export function useSubagentEvents(
           cursor = next;
         }
         if (!alive) return;
-        setLoaded({ sid: childSessionId, items: replayToItems(all), failed: false, loading: false });
+        setLoaded({
+          sid: childSessionId,
+          items: closeDanglingRunningTurnHead(replayToItems(all)),
+          failed: false,
+          loading: false,
+        });
       } catch {
         if (!alive) return;
         setLoaded({ sid: childSessionId, items: [], failed: true, loading: false });

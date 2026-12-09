@@ -1013,3 +1013,32 @@ async fn failed_and_cancelled_terminal_states_land_their_text() {
         "取消行应带终态说明"
     );
 }
+
+/// 用例 10b（Q4 行为锁定）：两次独立取消（不同 run，Cancelled 固定文案相同）
+/// ——终答判重按内容精确匹配，第二条不落行。两次取消的语义完全相同（同一段
+/// "子任务已取消"说明），单行承载不丢信息；边界已在 backlog Q4 登记（内容
+/// 精确匹配对固定文案的合并是刻意行为，非缺陷——与 Completed 恢复轮同内容
+/// 判重同口径）。
+#[tokio::test]
+async fn second_distinct_cancel_run_collapses_into_single_row() {
+    let fx = report_rig("unused").await;
+    let sink = make_sink(&fx.rig, &fx.sessions);
+    let sid = fx.launch.session_id();
+    let child = child_key(&fx);
+    finish_child_run(&sink, &sid, "run-cancel-a", &goal::RunEnd::Cancelled).await;
+    finish_child_run(&sink, &sid, "run-cancel-b", &goal::RunEnd::Cancelled).await;
+    let rows = assistant_message_rows(&fx.db, child).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "两次独立取消（同固定文案）应合并为单行——内容精确匹配判重"
+    );
+    assert!(
+        rows[0].0.as_deref().is_some_and(|t| t.contains("取消")),
+        "取消行应带终态说明"
+    );
+    assert_eq!(
+        rows[0].1, "run-cancel-a",
+        "保留行是先到的取消（invocation_id=首个 run）"
+    );
+}
