@@ -137,8 +137,10 @@ const CLAMP_TOLERANCE_PX = 1;
 function isClampWorthy(h: number): boolean {
   return h > CLAMP_BASE_PX + CLAMP_TOLERANCE_PX;
 }
-function clampHeight(expanded: boolean, measured: number): string {
-  return `${expanded ? Math.max(measured, CLAMP_BASE_PX) : CLAMP_BASE_PX}px`;
+function clampHeight(expanded: boolean): string {
+  // 展开态不限高（max-height none 语义）——实测值随容器宽度变化过期
+  //（换行增多后旧测量压不住实际高，相邻内容叠压真机实证），展开即完全展开。
+  return expanded ? 'none' : `${CLAMP_BASE_PX}px`;
 }
 function ClampedText(props: {
   text: string;
@@ -149,7 +151,6 @@ function ClampedText(props: {
   contentClass?: string;
 }) {
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const [measured, setMeasured] = useState(0);
   const [overflow, setOverflow] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const rafRef = useRef<number | null>(null);
@@ -162,7 +163,6 @@ function ClampedText(props: {
       const raf = window.requestAnimationFrame(() => {
         rafRef.current = null;
         const h = el.scrollHeight;
-        setMeasured(h);
         setOverflow(isClampWorthy(h));
       });
       rafRef.current = raf;
@@ -195,7 +195,7 @@ function ClampedText(props: {
       {/* 钳制内容：收起态 maxHeight 120px + 渐隐遮罩；展开态实测全高 */}
       <div
         ref={contentRef}
-        style={{ maxHeight: clampHeight(expanded, measured) }}
+        style={{ maxHeight: clampHeight(expanded) }}
         className={`min-w-0 overflow-hidden whitespace-pre-wrap break-words transition-[max-height] duration-300 ease-out motion-reduce:transition-none ${
           !expanded
             ? '[mask-image:linear-gradient(to_bottom,black_0%,black_70%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,black_0%,black_70%,transparent_100%)]'
