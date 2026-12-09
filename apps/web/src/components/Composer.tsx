@@ -426,9 +426,22 @@ export function Composer(props: ComposerProps) {
             {/* 上下文容量圆环（参照实现 Zed 式位置：composer 工具行右端、发送钮旁；悬停显面板） */}
             <UsageIndicator usage={props.usage ?? null} />
             {props.running ? (
-              <>
-                {/* 打断：纯图标钮（审计 P3 #18 对齐参考实现图标钮形态——Square
-                    方块 16px；可访问名经 aria-label 保留，title 悬浮提示语义） */}
+              /* 运行中单钮两态（参照实现语义：一钮随输入切换——空文本=打断
+                 红方块；有文本=发送即 steer 纸飞机追加指示。两钮并排语义冗余
+                 且打断/发送误触风险，用户实测裁定撤并） */
+              text.trim().length > 0 ? (
+                <button
+                  type="submit"
+                  disabled={props.disabled}
+                  aria-label="插入指示"
+                  title="插入指示（运行中追加，本轮剩余推理中使用）"
+                  className="tool-btn pill-btn"
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M3 11l18-8-8 18-2.5-7.5z" />
+                  </svg>
+                </button>
+              ) : (
                 <button
                   type="button"
                   className="tool-btn stop-btn"
@@ -440,20 +453,7 @@ export function Composer(props: ComposerProps) {
                     <rect x="6" y="6" width="12" height="12" rx="1.5" />
                   </svg>
                 </button>
-                {/* steer 发送：纯图标钮（SendHorizonal 纸飞机，与空闲发送同形——
-                    running 期发送即 steer 通道，参照实现同语义同形） */}
-                <button
-                  type="submit"
-                  disabled={props.disabled || text.trim().length === 0}
-                  aria-label="插入指示"
-                  title="插入指示（运行中追加，本轮剩余推理中使用）"
-                  className="tool-btn pill-btn"
-                >
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M3 11l18-8-8 18-2.5-7.5z" />
-                  </svg>
-                </button>
-              </>
+              )
             ) : (
               <button
                 type="submit"

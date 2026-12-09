@@ -182,24 +182,33 @@ describe('Composer composer 形态', () => {
     expect(Number.parseFloat(box.style.height)).toBeGreaterThanOrEqual(40);
   });
 
-  it('运行中渲染打断（stop-btn）+ 插入指示（pill-btn），空闲渲染发送（send-btn）', () => {
+  it('运行中单钮两态：空文本=打断（stop-btn），输入文本=插入指示（pill-btn）；空闲渲染发送（send-btn）', async () => {
+    const user = userEvent.setup();
     const { rerender } = render(
       <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
     );
+    // 空文本：打断钮（红方块）
     expect(screen.getByRole('button', { name: '打断' }).className).toContain('stop-btn');
+    expect(screen.queryByRole('button', { name: '插入指示' })).not.toBeInTheDocument();
+    // 输入文本：钮切换为插入指示（纸飞机）——打断钮消失
+    await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '调整方向');
     expect(screen.getByRole('button', { name: '插入指示' }).className).toContain('pill-btn');
+    expect(screen.queryByRole('button', { name: '打断' })).not.toBeInTheDocument();
     rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByRole('button', { name: '发送' }).className).toContain('send-btn');
   });
 
-  it('发送/打断为纯图标钮（审计 P3 #18 对齐参考实现）：无文字内容、可访问名经 aria-label', () => {
+  it('发送/打断为纯图标钮（审计 P3 #18 对齐参考实现）：无文字内容、可访问名经 aria-label', async () => {
+    const user = userEvent.setup();
     const { rerender } = render(
       <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
     );
-    // running：打断（Square 方块 svg）与插入指示（纸飞机 svg）都无文字子节点
+    // running 空文本：打断（Square 方块 svg）无文字子节点
     const stop = screen.getByRole('button', { name: '打断' });
     expect(stop.querySelector('svg')).not.toBeNull();
     expect(stop.textContent).toBe('');
+    // 输入文本后钮切换：插入指示（纸飞机 svg）无文字子节点
+    await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '调整方向');
     const steer = screen.getByRole('button', { name: '插入指示' });
     expect(steer.querySelector('svg')).not.toBeNull();
     expect(steer.textContent).toBe('');
