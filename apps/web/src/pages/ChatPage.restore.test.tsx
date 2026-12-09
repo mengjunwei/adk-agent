@@ -255,9 +255,9 @@ describe('ChatPage 活跃 run 刷新恢复订阅', () => {
     // 恢复流挂载：GET /run/stream（无请求体 = GET 版 Authorization 头通道）
     await waitFor(() => expect(sseFetch).toHaveBeenCalledTimes(1));
     expect((sseFetch.mock.calls[0] as unknown[])[0]).toBe('/api/sessions/s-1/run/stream');
-    // 运行中 UI 态恢复（run_started 本地补状态机）：打断/插入指示替代发送
+    // 运行中 UI 态恢复（run_started 本地补状态机）：单钮两态（空文本=打断——
+    // 输入文本后切换插入指示，用户裁定两钮并排撤并）
     expect(await screen.findByRole('button', { name: '打断' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '插入指示' })).toBeInTheDocument();
     // 增量续流：挂流后 delta 进入消息流（合帧后渲染）
     await act(async () => {
       handlers.forEach((h) => h({ type: 'text_delta', delta: '刷新后的增量' } as SseEvent));
