@@ -3,6 +3,7 @@ import type { UploadAck } from '@/api/types';
 import type { MessageAttachment } from '@/state/chat';
 import { formatSize } from '@/utils/attachments';
 import { UsageIndicator, type UsageBreakdownItem } from '@/components/UsageBar';
+import { StatusCapsuleGroup } from '@/components/StatusCapsule';
 
 export interface ComposerProps {
   running: boolean;
@@ -28,11 +29,12 @@ export interface ComposerProps {
    * 触发）——effect 消费后走 pickFiles 既有链路（上传/预览/chips 与「+」同源）；
    * null/缺席 = 无拖入 */
   dropFiles?: { files: File[]; seq: number } | null;
-  /** goal 胶囊插槽（用户裁定：goal 状态条胶囊化对齐参照实现）：ChatPage 装配
-   * GoalCard 传入（能力位门控 + state.goal 判空在其侧完成）——composer 工具行
-   * 右区渲染（容量圆环左邻，与参照同区域）；undefined 不挂载。插槽化而非
-   * 结构化 props：goal 五个回调/判定全在 ChatPage，Composer 只当布局容器 */
-  goalIndicator?: ReactNode;
+  /** composer 上沿状态胶囊组插槽（胶囊组重构批）：ChatPage 装配 goal/activity
+   * 胶囊传入——StatusCapsuleGroup 容器（互斥单开 context + 并排布局）在
+   * Composer 侧承担，children 为胶囊实例（goal 五回调/判定全在 ChatPage，
+   * Composer 只当布局容器——原 goalIndicator 工具行插槽退役：胶囊组并排位
+   * 对齐参照 composer-status-row 形态）；undefined/空不渲染 */
+  statusCapsules?: ReactNode;
 }
 
 /** 附件草稿（chips 数据源）：ack=null 为上传在途，failed=true 为上传失败
@@ -346,6 +348,12 @@ export function Composer(props: ComposerProps) {
         </div>
       ) : null}
 
+      {/* composer 上沿状态胶囊组（胶囊组重构批）：goal+activity 并排（组内
+          互斥单开）；空组不渲染（无胶囊零占位） */}
+      {props.statusCapsules != null ? (
+        <StatusCapsuleGroup>{props.statusCapsules}</StatusCapsuleGroup>
+      ) : null}
+
       {/* composer 容器：textarea 上、工具行下（focus-within accent 描边） */}
       <form
         className="composer"
@@ -415,10 +423,6 @@ export function Composer(props: ComposerProps) {
             ) : null}
           </div>
           <div className="composer-tools-right">
-            {/* goal 胶囊（用户裁定：底部通栏撤除，胶囊化挂 composer 工具行右区、
-                容量圆环左邻——与参照实现同区域同交互模式）；详情面板 Portal 到
-                body + fixed 实测定位（GoalCard 内实现，UsageIndicator 同款） */}
-            {props.goalIndicator}
             {/* 上下文容量圆环（参照实现 Zed 式位置：composer 工具行右端、发送钮旁；悬停显面板） */}
             <UsageIndicator usage={props.usage ?? null} />
             {props.running ? (

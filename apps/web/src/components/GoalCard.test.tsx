@@ -1,9 +1,10 @@
-// goal 胶囊 + 详情面板测试（用户裁定：底部通栏撤除，胶囊化对齐参照实现）：
-// 胶囊主视图（状态点/摘要/默认收起）、面板显隐（悬停延迟/点击钉住/Esc）、
-// 面板四要素（五态徽标/目标全文/已用时长/预算进度）与四操作（暂停/恢复/
-// 标记完成/清除）+ reducer 未知 SSE type 忽略约定回归（brief 三测试）。
+// goal 胶囊 + 详情面板测试（胶囊组重构批——胶囊壳统一 StatusCapsule：id='goal'
+// 点击开合 / Esc / 外点关闭，与 activity 胶囊互斥单开）：胶囊主视图（状态点/
+// 摘要/次级段/默认收起）、面板显隐（点击开合/Esc）、面板四要素（五态徽标/
+// 目标全文/已用时长/预算进度）与四操作（暂停/恢复/标记完成/清除）+ reducer
+// 未知 SSE type 忽略约定回归（brief 三测试）。
 // 断言纪律与既有组件测试一致：中文文案、role 寻址、中文注释。
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { GoalCard } from '@/components/GoalCard';
@@ -30,20 +31,21 @@ function snap(overrides: Partial<GoalSnapshot>): GoalSnapshot {
   };
 }
 
-/** 开面板 helper（点击钉住路径）：主视图默认收起，面板内要素/操作断言均先经
- * 此展开。用 click 而非 hover——钉住态稳定（不依赖合成 mouseleave 序列，
- * fireEvent.mouseLeave 裸事件不触发 React onMouseLeave——需 userEvent 完整
- * pointer 序列，见显隐专用用例）。 */
+/** 开面板 helper：主视图默认收起，面板内要素/操作断言均先经此展开（点击
+ * 开合——StatusCapsule 统一交互，钉住语义即开启态）。 */
 function openPanel() {
   fireEvent.click(screen.getByTestId('goal-capsule'));
 }
 
 describe('GoalCard 胶囊主视图', () => {
-  it('capsule_collapsed_by_default：胶囊渲染状态点+摘要，面板不渲染', () => {
+  it('capsule_collapsed_by_default：胶囊渲染状态点+摘要+次级段，面板不渲染', () => {
     render(<GoalCard goal={snap({ objective: '整理仓库依赖并升级补丁版本' })} busy={false} />);
     const capsule = screen.getByTestId('goal-capsule');
+    // StatusCapsule 壳锚（data-status-capsule=id / closed 初态 / haspopup 语义）
+    expect(capsule).toHaveAttribute('data-status-capsule', 'goal');
+    expect(capsule).toHaveAttribute('data-state', 'closed');
     expect(capsule).toHaveAttribute('aria-expanded', 'false');
-    // 摘要单行截断呈现 + title 悬浮全文（胶囊侧轻量在场感）
+    // 摘要单行呈现 + title 悬浮全文（胶囊侧轻量在场感）
     expect(screen.getByTestId('goal-capsule-summary')).toHaveTextContent('整理仓库依赖并升级补丁版本');
     expect(capsule).toHaveAttribute('title', '整理仓库依赖并升级补丁版本');
     expect(screen.getByTestId('goal-status-dot')).toBeInTheDocument();
@@ -53,48 +55,40 @@ describe('GoalCard 胶囊主视图', () => {
     expect(screen.queryByRole('button', { name: '暂停' })).not.toBeInTheDocument();
   });
 
-  it('hover_show_delayed_hide：悬停显面板，离开 150ms 延迟关，面板内悬停保持', () => {
-    vi.useFakeTimers();
-    try {
-      render(<GoalCard goal={snap({})} busy={false} />);
-      const capsule = screen.getByTestId('goal-capsule');
-      // React 合成 mouseEnter/mouseLeave 由 mouseover/mouseout 派生
-      //（testing-library 惯例——裸 mouseenter/mouseleave 事件不触发）
-      fireEvent.mouseOver(capsule);
-      expect(screen.getByTestId('goal-panel')).toBeInTheDocument();
-      // 离开胶囊但 150ms 内面板内悬停 → 保持（防间隙闪烁）
-      fireEvent.mouseOut(capsule, { relatedTarget: document.body });
-      fireEvent.mouseOver(screen.getByTestId('goal-panel'));
-      act(() => vi.advanceTimersByTime(300));
-      expect(screen.getByTestId('goal-panel')).toBeInTheDocument();
-      // 面板离开 + 150ms 到点 → 关（act 包裹：act 环境外 setState 被排队
-      // 不渲染——React 18 行为，时间推进须入 act 才 flush 卸载）
-      fireEvent.mouseOut(screen.getByTestId('goal-panel'), { relatedTarget: document.body });
-      act(() => vi.advanceTimersByTime(300));
-      expect(screen.queryByTestId('goal-panel')).not.toBeInTheDocument();
-    } finally {
-      vi.useRealTimers(); // 假时钟泄漏会级联卡死后续 userEvent 用例
-    }
+  it('capsule_secondary：active 态次级段显时长，非 active 显状态文案', () => {
+    // 近时夹具（90s 前创建起算近似——避免在途段补算被远时 updatedAt 放大）
+    const recent = new Date(Date.now() - 90_000).toISOString();
+    const { rerender } = render(
+      <GoalCard
+        goal={snap({ status: 'active', timeUsedSeconds: 0n, createdAt: recent, updatedAt: recent })}
+        busy={false}
+      />,
+    );
+    // active → 时长（createdAt 起算近似 ≈1m 30s）
+    expect(screen.getByTestId('goal-capsule')).toHaveTextContent('1m 30s');
+    rerender(<GoalCard goal={snap({ status: 'paused' })} busy={false} />);
+    // 非 active → 状态文案（已暂停——参照规格 active?时长:状态文案）
+    expect(screen.getByTestId('goal-capsule')).toHaveTextContent('已暂停');
   });
 
-  it('click_pins_panel：点击钉住（移开不关），Esc 关闭', () => {
-    vi.useFakeTimers();
-    try {
-      render(<GoalCard goal={snap({})} busy={false} />);
-      const capsule = screen.getByTestId('goal-capsule');
-      fireEvent.click(capsule);
-      expect(capsule).toHaveAttribute('aria-expanded', 'true');
-      expect(screen.getByTestId('goal-panel')).toBeInTheDocument();
-      // 钉住态：悬停离开不隐（触屏/键盘路径的唯一关闭是再点/Esc）
-      fireEvent.mouseOut(capsule, { relatedTarget: document.body });
-      act(() => vi.advanceTimersByTime(500));
-      expect(screen.getByTestId('goal-panel')).toBeInTheDocument();
-      fireEvent.keyDown(document, { key: 'Escape' });
-      expect(screen.queryByTestId('goal-panel')).not.toBeInTheDocument();
-      expect(capsule).toHaveAttribute('aria-expanded', 'false');
-    } finally {
-      vi.useRealTimers();
-    }
+  it('click_toggles_panel：点击开面板（data-state=open），再点关', () => {
+    render(<GoalCard goal={snap({})} busy={false} />);
+    const capsule = screen.getByTestId('goal-capsule');
+    fireEvent.click(capsule);
+    expect(capsule).toHaveAttribute('data-state', 'open');
+    expect(screen.getByTestId('goal-panel')).toBeInTheDocument();
+    fireEvent.click(capsule);
+    expect(capsule).toHaveAttribute('data-state', 'closed');
+    expect(screen.queryByTestId('goal-panel')).not.toBeInTheDocument();
+  });
+
+  it('esc_closes_panel：Esc 关闭开启态面板', () => {
+    render(<GoalCard goal={snap({})} busy={false} />);
+    fireEvent.click(screen.getByTestId('goal-capsule'));
+    expect(screen.getByTestId('goal-panel')).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('goal-panel')).not.toBeInTheDocument();
+    expect(screen.getByTestId('goal-capsule')).toHaveAttribute('data-state', 'closed');
   });
 });
 
@@ -280,9 +274,10 @@ describe('GoalCard 面板操作（单态主钮 + 次要/danger 分区）', () =>
     const panel = screen.getByTestId('goal-panel');
     const box = panel.firstElementChild;
     expect(box).not.toBeNull();
-    // max-h-[60vh] overflow-auto（jsdom 无布局引擎——锁类名契约即锁视觉钳制）
+    // max-h-[60vh] overflow-y-auto（jsdom 无布局引擎——锁类名契约即锁视觉钳制；
+    // StatusCapsule Popover 容器统一承担钳制）
     expect(box?.className).toContain('max-h-[60vh]');
-    expect(box?.className).toContain('overflow-auto');
+    expect(box?.className).toContain('overflow-y-auto');
   });
 });
 

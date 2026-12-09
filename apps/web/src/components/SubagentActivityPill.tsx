@@ -1,18 +1,24 @@
-// 活跃聚合胶囊 + 子代理列表面板（形态重构批——对齐参照实现消息流底部聚合
-// 形态）：活跃（queued/running）子代理计数胶囊（`●●● 活跃中 N`——快照派生
-// 实时）挂消息流尾部子代理区；点击弹 Portal 列表面板（逐行 = 状态图标 +
-// 名称 + 已运行时长 + 停止钮——逐子代理单独停止，规格 3 参照形态）。
+// activity 胶囊（胶囊组重构批——对齐参照实现 activity 胶囊逆向规格）：快照
+// 全量派生统计文案（活跃中 N / 已结束 N · 失败 P）+ Popover 行列表（逐子代理
+// 行 = 状态图标 + 名称 + 状态文案/停止钮）。挂 composer 上沿与 goal 胶囊并排
+// （StatusCapsuleGroup 互斥单开——开一枚关其它）。
 //
-// 交互：点击胶囊 toggle 面板 / Esc / 面板外点击关闭；行点击（非停止钮区）
-// = 开子会话分屏（与消息流条目行同语义——规格 4「点行 → 右侧分栏」）；
-// 停止钮行内二次确认（不可逆操作防误触，3s 无操作自动回退——GoalCard
-// clearConfirming 先例同款）。
+// 统计口径（subagentCapsuleStats 纯函数）：
+// - active = queued+running —— active>0 → 主文案 `活跃中 {N}`；
+// - 无活跃但有终态（completed+failed+cancelled）→ `已结束 {N}`；
+// - failed>0 → 次级段追加 `· 失败 {P}`（主次同 span 前置空格——参照 activity
+//   计数形态）。
 //
-// 数据流：活跃集由宿主页（ChatPage）从 state.subagents 派生（快照唯一事实
-// 源投影）；停止走 POST /subagents/{id}/cancel（宿主页装配回包 upsert——
-// 空闲会话页无 SSE 通道时的唯一即时刷新路径），终态收敛仍以 SSE 推送为准。
-import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+// 行列表（参照 Popover 行列表规格）：全宽行按钮（flex w-full items-center gap-2
+// rounded-lg px-2 py-2 hover 底），行内状态图标 + 名称；running 行右侧停止钮
+// （ghost h-6 图标+文案，stopPropagation——行点击是开分屏语义），非 running 行
+// 右侧状态文案；行点击 = 开子会话分屏（宿主页写 ?child= query）。
+//
+// 数据流：快照表由宿主页（ChatPage）投影（GET 回读 + SSE 四变体实时 upsert）；
+// 停止走 POST /subagents/{id}/cancel（宿主页装配回包 upsert——空闲会话页无 SSE
+// 通道时的唯一即时刷新路径），终态收敛仍以 SSE 推送为准。
+import { useEffect, useState } from 'react';
+import { StatusCapsule } from '@/components/StatusCapsule';
 import { StatusGlyphIcon, subagentStatusMeta } from '@/components/SubagentCard';
 import { formatWorkDuration } from '@/utils/chatFlow';
 import type { SubagentSnapshot } from '@/api/types';
@@ -39,9 +45,63 @@ function elapsedOf(sinceIso: string | null | undefined): string {
   return formatWorkDuration(Date.now() - ms);
 }
 
+/** activity 胶囊统计派生（纯函数——聚合单测锁定口径）：
+ * active=queued+running；ended=终态全集（completed+failed+cancelled）；
+ * failed 单列（次级段强调位）。 */
+export function subagentCapsuleStats(subagents: SubagentSnapshot[]): {
+  active: number;
+  ended: number;
+  failed: number;
+} {
+  let active = 0;
+  let ended = 0;
+  let failed = 0;
+  for (const s of subagents) {
+    if (s.status === 'queued' || s.status === 'running') active += 1;
+    else if (s.status === 'completed' || s.status === 'failed' || s.status === 'cancelled') {
+      ended += 1;
+      if (s.status === 'failed') failed += 1;
+    }
+  }
+  return { active, ended, failed };
+}
+
+/** activity 胶囊文案组装（参照统计文案规格）：active>0 → `活跃中 {N}`；
+ * 否则 ended>0 → `已结束 {N}`；空集 → null（宿主不挂胶囊）。 */
+export function activityCapsuleLabel(stats: { active: number; ended: number }): string | null {
+  if (stats.active > 0) return `活跃中 ${stats.active}`;
+  if (stats.ended > 0) return `已结束 ${stats.ended}`;
+  return null;
+}
+
+/** 活动图标（参照 MonitorActivity 图标实证：监视器框 + 心电波形——activity
+ * 胶囊标识位）。 */
+function ActivityIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      data-testid="subagent-activity-icon"
+    >
+      <rect x="2" y="3" width="20" height="14" rx="2" />
+      <path d="M8 21h8M12 17v4M5 10h3l2-4 3 8 2-4h4" />
+    </svg>
+  );
+}
+
 export interface SubagentActivityPillProps {
-  /** 活跃快照集（宿主页派生：queued+running——快照唯一事实源投影） */
-  active: SubagentSnapshot[];
+  /** 快照全集（宿主页派生投影——GET 回读 + SSE 四变体 upsert 的快照表值集） */
+  subagents: SubagentSnapshot[];
+  /** 通知行统计兜底（快照域未装配/空时从落库通知行聚合——历史会话回放场景；
+   * 只贡献 ended/failed 计数，行列表仍以快照为准） */
+  noticeStats?: { ended: number; failed: number } | null;
   /** 行点击回调（开子会话分屏——宿主页写 ?child= query） */
   onOpenTools?: (subagent: SubagentSnapshot) => void;
   /** 停止回调（宿主页 POST cancel——回包 upsert 由宿主承担）；缺省时停止
@@ -49,52 +109,19 @@ export interface SubagentActivityPillProps {
   onCancel?: (subagent: SubagentSnapshot) => Promise<unknown> | void;
 }
 
-/** 活跃聚合胶囊：`●●● 活跃中 N`（跳动点 + 计数）；点击弹列表面板。 */
+/** activity 胶囊：统计文案 + Popover 行列表（活跃在前，逐行图标+名称+
+ * 状态文案/停止钮）。 */
 export function SubagentActivityPill(props: SubagentActivityPillProps) {
-  const { active } = props;
-  const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-  const anchorRef = useRef<HTMLButtonElement | null>(null);
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  // 确认态与在途态（逐行独立——id 键）：不可逆停止操作防误触 + 防重复提交
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const { subagents, noticeStats } = props;
+  // 快照统计 + 通知兜底合并（快照空且通知有终态时用通知计数——历史回放场景）
+  const stats = subagentCapsuleStats(subagents);
+  const merged =
+    stats.active === 0 && stats.ended === 0 && noticeStats
+      ? { active: 0, ended: noticeStats.ended, failed: noticeStats.failed }
+      : stats;
+  const label = activityCapsuleLabel(merged) ?? '活跃中 0';
+  // 在途停止 id（防重复提交——POST 未回包期间钮禁用）
   const [busyId, setBusyId] = useState<string | null>(null);
-  // 确认态 3s 无操作自动回退（GoalCard 先例同款）
-  useEffect(() => {
-    if (!confirmingId) return;
-    const timer = setTimeout(() => setConfirmingId(null), 3000);
-    return () => clearTimeout(timer);
-  }, [confirmingId]);
-  // Esc / 面板外点击关闭（面板与胶囊自身点击不关——mousedown 先于 click 触发，
-  // toggle 路径经胶囊 onClick 自身承担）
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node | null;
-      if (panelRef.current?.contains(t) || anchorRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    document.addEventListener('keydown', onKey);
-    document.addEventListener('mousedown', onDown);
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.removeEventListener('mousedown', onDown);
-    };
-  }, [open]);
-
-  const toggle = () => {
-    if (open) {
-      setOpen(false);
-      return;
-    }
-    const rect = anchorRef.current?.getBoundingClientRect();
-    if (rect) setPos({ left: Math.max(8, rect.right - 288), top: rect.top - 8 });
-    setOpen(true);
-  };
-
   const stop = (snap: SubagentSnapshot) => {
     if (busyId) return;
     setBusyId(snap.id);
@@ -108,161 +135,99 @@ export function SubagentActivityPill(props: SubagentActivityPillProps) {
     } catch {
       setBusyId(null);
     }
-    setConfirmingId(null);
   };
-
+  // 行序：活跃（queued/running）在前，同组按登记序（created_at 升序——host.list
+  // 语义同口径）
+  const sorted = [...subagents].sort((a, b) => {
+    const aActive = a.status === 'queued' || a.status === 'running' ? 0 : 1;
+    const bActive = b.status === 'queued' || b.status === 'running' ? 0 : 1;
+    if (aActive !== bActive) return aActive - bActive;
+    return Date.parse(a.createdAt) - Date.parse(b.createdAt);
+  });
   return (
-    <>
-      {/* 聚合胶囊：跳动三点 + 活跃中 N（快照派生实时；aria-expanded 面板语义） */}
-      <button
-        type="button"
-        ref={anchorRef}
-        data-testid="subagent-activity-pill"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        title="活跃子代理列表（点击展开，可逐个停止）"
-        onClick={toggle}
-        className="my-1 flex w-fit cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--muted)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-h)]"
-      >
-        <span className="flex items-center gap-0.5" aria-hidden="true">
-          {[0, 1, 2].map((i) => (
+    <StatusCapsule
+      id="activity"
+      icon={<ActivityIcon />}
+      label={label}
+      secondary={merged.failed > 0 ? `· 失败 ${merged.failed}` : undefined}
+      testId="subagent-activity-pill"
+      labelTestId="subagent-activity-count"
+      panelTestId="subagent-activity-panel"
+      ariaLabel="子代理活动列表（点击展开）"
+    >
+      {/* 行列表（参照 Popover 行列表规格：全宽行按钮 hover 底；running 行停止钮
+          stopPropagation——行点击是开分屏语义） */}
+      {sorted.map((snap) => {
+        const meta = subagentStatusMeta(snap.status);
+        const running = snap.status === 'running' || snap.status === 'queued';
+        return (
+          <button
+            key={snap.id}
+            type="button"
+            data-testid="subagent-activity-row"
+            title={`分屏查看子会话 ${snap.sessionId}`}
+            onClick={() => props.onOpenTools?.(snap)}
+            className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-left transition-colors hover:bg-[var(--muted)]"
+          >
+            <StatusGlyphIcon glyph={meta.glyph} badge={meta.badge} />
             <span
-              key={i}
-              className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent)] motion-safe:animate-pulse"
-              style={{ animationDelay: `${i * 200}ms` }}
-            />
-          ))}
-        </span>
-        <span data-testid="subagent-activity-count">活跃中 {active.length}</span>
-      </button>
-      {open && pos
-        ? createPortal(
-            <div
-              ref={panelRef}
-              data-testid="subagent-activity-panel"
-              role="dialog"
-              aria-label="活跃子代理列表"
-              className="fixed z-50"
-              style={{ left: pos.left, top: pos.top, transform: 'translateY(-100%)' }}
+              className="min-w-0 flex-1 truncate text-sm font-normal text-[var(--text)]"
+              title={snap.task}
             >
-              {/* 列表面板（参照规格 3：rounded 容器 + 逐行条目；②③类串修正——
-                  图标 size 语义 + 名称 truncate + 时长 text-xs subtle + 右侧操作） */}
-              <div className="flex max-h-[50vh] w-72 flex-col overflow-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--card)] p-1.5 shadow-[var(--shadow-md,0_4px_12px_rgba(0,0,0,0.15))]">
-                {active.map((snap) => {
-                  const meta = subagentStatusMeta(snap.status);
-                  return (
-                    <div
-                      key={snap.id}
-                      data-testid="subagent-activity-row"
-                      className="flex items-center gap-2 rounded-[var(--radius-sm)] px-1.5 py-1.5"
-                    >
-                      {/* 行主体（点击开分屏——与消息流条目行同语义） */}
-                      <div
-                        role="button"
-                        tabIndex={0}
-                        title={`分屏查看子会话 ${snap.sessionId}`}
-                        data-testid="subagent-activity-row-open"
-                        onClick={() => props.onOpenTools?.(snap)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            props.onOpenTools?.(snap);
-                          }
-                        }}
-                        className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-2"
-                      >
-                        <StatusGlyphIcon glyph={meta.glyph} badge={meta.badge} />
-                        <span
-                          className="min-w-0 flex-1 truncate text-sm font-normal text-[var(--text)]"
-                          title={snap.task}
-                        >
-                          {snap.name}
-                        </span>
-                        <span
-                          data-testid="subagent-activity-elapsed"
-                          className="shrink-0 whitespace-nowrap text-xs tabular-nums text-[var(--muted)]"
-                        >
-                          <Elapsed prefix="已运行" since={snap.createdAt} />
-                        </span>
-                      </div>
-                      {/* 停止位：⛔ 钮 → 行内二次确认（确认停止？[停止][取消]）；
-                          onCancel 缺省不渲染（无操作面场景） */}
-                      {props.onCancel ? (
-                        confirmingId === snap.id ? (
-                          <span
-                            className="flex shrink-0 items-center gap-1"
-                            data-testid="subagent-stop-confirm"
-                          >
-                            <span className="text-xs text-[var(--error)]">停止？</span>
-                            <button
-                              type="button"
-                              disabled={busyId === snap.id}
-                              data-testid="subagent-stop-confirm-yes"
-                              onClick={() => stop(snap)}
-                              className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--error)] px-1.5 py-0.5 text-xs font-medium text-[var(--error)] disabled:opacity-50"
-                            >
-                              {busyId === snap.id ? '停止中…' : '停止'}
-                            </button>
-                            <button
-                              type="button"
-                              data-testid="subagent-stop-confirm-no"
-                              onClick={() => setConfirmingId(null)}
-                              className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border)] px-1.5 py-0.5 text-xs text-[var(--muted)]"
-                            >
-                              取消
-                            </button>
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            aria-label={`停止子代理 ${snap.name}`}
-                            title="停止该子代理"
-                            data-testid="subagent-stop-btn"
-                            disabled={busyId === snap.id}
-                            onClick={() => setConfirmingId(snap.id)}
-                            className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--muted)] transition-colors hover:bg-[var(--error)]/10 hover:text-[var(--error)] disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            <svg
-                              width="13"
-                              height="13"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth={2.5}
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              aria-hidden="true"
-                            >
-                              <circle cx="12" cy="12" r="10" />
-                              <path d="m15 9-6 6" />
-                              <path d="m9 9 6 6" />
-                            </svg>
-                          </button>
-                        )
-                      ) : null}
-                    </div>
-                  );
-                })}
-                {active.length === 0 ? (
-                  <div className="px-2 py-1.5 text-xs text-[var(--muted)]" data-testid="subagent-activity-empty">
-                    无活跃子代理
-                  </div>
-                ) : null}
-              </div>
-            </div>,
-            document.body,
-          )
-        : null}
-    </>
-  );
-}
-
-/** 行内时长（独立小组件吃 hook——列表行逐行 1s tick）。 */
-function Elapsed(props: { prefix: string; since: string }) {
-  const text = useElapsedText(props.since);
-  return (
-    <>
-      {props.prefix} {text}
-    </>
+              {snap.name}
+            </span>
+            {/* 状态位：running 行 = 停止钮（ghost h-6 图标+文案）；其余 = 状态文案
+                （七态中文——subagentStatusMeta 单源） */}
+            {running && props.onCancel ? (
+              <span
+                role="button"
+                tabIndex={0}
+                data-testid="subagent-stop-btn"
+                aria-label={`停止子代理 ${snap.name}`}
+                title="停止该子代理"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  stop(snap);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    stop(snap);
+                  }
+                }}
+                className={`flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 text-xs text-[var(--muted)] transition-colors hover:text-[var(--error)] ${busyId === snap.id ? 'pointer-events-none opacity-50' : ''}`}
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <rect x="6" y="6" width="12" height="12" rx="1.5" />
+                </svg>
+                {busyId === snap.id ? '停止中…' : '停止'}
+              </span>
+            ) : (
+              <span
+                data-testid="subagent-row-status"
+                className="shrink-0 whitespace-nowrap text-xs tabular-nums text-[var(--muted)]"
+              >
+                {meta.label}
+              </span>
+            )}
+          </button>
+        );
+      })}
+      {sorted.length === 0 ? (
+        <div
+          className="px-2 py-1.5 text-xs text-[var(--muted)]"
+          data-testid="subagent-activity-empty"
+        >
+          无子代理记录
+        </div>
+      ) : null}
+    </StatusCapsule>
   );
 }

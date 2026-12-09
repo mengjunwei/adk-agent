@@ -173,17 +173,12 @@ function ChatInner(props: { sessionId: string }) {
     [childSessionId, state.subagents],
   );
 
-  // ── 活跃子代理聚合（形态重构批）：queued+running 快照派生（唯一事实源投影）
-  // + 逐个停止回调（POST cancel 落账回包 upsert——空闲会话页无 SSE 通道时的
-  // 唯一即时刷新路径，与 SSE 推送同值幂等；失败静默，钮恢复可重试，服务端
+  // ── 子代理快照全集（胶囊组重构批）：快照表值集投影（GET 回读 + SSE 四变体
+  // 实时 upsert）——activity 胶囊统计与行列表数据源；活跃集派生（cancel 链
+  // 沿用）+ 逐个停止回调（POST cancel 落账回包 upsert——空闲会话页无 SSE 通道
+  // 时的唯一即时刷新路径，与 SSE 推送同值幂等；失败静默，钮恢复可重试，服务端
   // 状态以 SSE/GET 兜底）
-  const activeSubagents = useMemo(
-    () =>
-      Object.values(state.subagents).filter(
-        (s) => s.status === 'queued' || s.status === 'running',
-      ),
-    [state.subagents],
-  );
+  const subagentList = useMemo(() => Object.values(state.subagents), [state.subagents]);
   const onCancelSubagent = useCallback(
     (snap: SubagentSnapshot) =>
       client
@@ -198,24 +193,15 @@ function ChatInner(props: { sessionId: string }) {
     [client, props.sessionId, dispatch],
   );
 
-  // ── 子代理状态卡流尾插槽（分屏面板渲染适配批）：capabilities 无 subagent 能力位
-  // 不挂载不回读；活跃聚合胶囊（queued+running 派生实时——点击弹列表面板逐个
-  // 停止）+ 来源标注条目列表（map 按对象键序）收 MessageList footer——"挂消息流
-  // 尾部"的字面落位。此前挂在页面根 flex-col 直下（消息区行之外），数千字的
-  // task/result 条目参与根级 flex 高度分配把消息区行挤塌（真机 01a2589e 实证
-  // 行高 117px：面板内容区只剩 69px 空壳）——移入滚动流后根级三段布局
-  // （header/消息区行/composer）高度分配不受子代理条目体量影响
+  // ── 子代理状态卡流尾插槽（分屏面板渲染适配批；胶囊组重构批收窄为来源标注
+  // 条目列表——活跃聚合胶囊已迁 composer 上沿胶囊组）：capabilities 无 subagent
+  // 能力位不挂载不回读；map 按对象键序收 MessageList footer。挂消息流尾部
+  // （滚动流内）而非页面根 flex-col 直下——数千字条目不参与根级高度分配
+  // （真机 01a2589e 实证根级挂载挤塌消息区行）
   const subagentFooter =
-    subagentsEnabled && Object.keys(state.subagents).length > 0 ? (
+    subagentsEnabled && subagentList.length > 0 ? (
       <>
-        {activeSubagents.length > 0 ? (
-          <SubagentActivityPill
-            active={activeSubagents}
-            onOpenTools={openSubagentPanel}
-            onCancel={onCancelSubagent}
-          />
-        ) : null}
-        {Object.values(state.subagents).map((snap) => (
+        {subagentList.map((snap) => (
           <SubagentCard key={snap.id} subagent={snap} onOpenTools={openSubagentPanel} />
         ))}
       </>
@@ -349,6 +335,30 @@ function ChatInner(props: { sessionId: string }) {
       })
       .finally(() => setResumeBusy(false));
   };
+
+  // ── composer 上沿状态胶囊组（胶囊组重构批）：goal 胶囊 + activity 胶囊并排
+  // （StatusCapsuleGroup 互斥单开——Composer 侧容器承担）。能力位门控 + 判空
+  // 逻辑沿既有口径；activity 胶囊挂载条件 = 有快照（无子代理会话零占位）。
+  // 原 goalIndicator 工具行插槽与消息流 footer 活跃胶囊位一并退役
+  const statusCapsules =
+    goalEnabled && state.goal ? (
+      <GoalCard
+        goal={state.goal}
+        busy={resumeBusy}
+        onResume={() => onGoalPatch('active')}
+        onPatch={onGoalPatch}
+        onClear={onGoalClear}
+        waitingAsk={goalWaitingAsk}
+      />
+    ) : null;
+  const activityCapsule =
+    subagentsEnabled && subagentList.length > 0 ? (
+      <SubagentActivityPill
+        subagents={subagentList}
+        onOpenTools={openSubagentPanel}
+        onCancel={onCancelSubagent}
+      />
+    ) : null;
 
   // 审批决策（SSE 实时卡与恢复卡共用链路，callId 寻址）：决策点击即乐观落定
   // （interaction_settled——卡面立即切"已允许/已拒绝"摘要，与原 decided 禁用态
@@ -534,9 +544,6 @@ function ChatInner(props: { sessionId: string }) {
           onDone={dismissSteerNote}
         />
       ) : null}
-      {/* goal 胶囊化（用户裁定：底部全宽通栏撤除——对齐参照实现形态）：装配
-          移 Composer 工具行插槽（容量圆环左邻同区域）；能力位门控 + 判空逻辑
-          原样，仅换挂载位 */}
       {/* 子代理状态卡改挂 MessageList footer（分屏面板渲染适配批——见上方
           subagentFooter 装配点；根 flex-col 直下挂载会把消息区行挤塌） */}
       {/* 交互生命周期卡在消息流内呈现（MessageList → InteractionCard）：pending
@@ -566,18 +573,14 @@ function ChatInner(props: { sessionId: string }) {
         onCancel={run.cancel}
         steerQueue={state.steerQueue}
         onRemoveSteer={(id) => dispatch({ type: 'steer_remove', id })}
-        // goal 胶囊（用户裁定胶囊化）：composer 工具行右区渲染（容量圆环左邻）
-        //——五回调/判定装配原样，仅挂载位从底部通栏迁移
-        goalIndicator={
-          goalEnabled && state.goal ? (
-            <GoalCard
-              goal={state.goal}
-              busy={resumeBusy}
-              onResume={() => onGoalPatch('active')}
-              onPatch={onGoalPatch}
-              onClear={onGoalClear}
-              waitingAsk={goalWaitingAsk}
-            />
+        // composer 上沿状态胶囊组（胶囊组重构批）：goal+activity 并排互斥单开
+        //（StatusCapsuleGroup 容器在 Composer 侧；goal 五回调/判定装配原样）
+        statusCapsules={
+          statusCapsules || activityCapsule ? (
+            <>
+              {statusCapsules}
+              {activityCapsule}
+            </>
           ) : undefined
         }
         // 上下文容量圆环（参照实现 Zed 式位置：composer 工具行左端；悬停显面板）
