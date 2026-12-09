@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Streamdown } from 'streamdown';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
@@ -125,6 +125,116 @@ const SUBAGENT_STATUS_META: Record<
   },
   cancelled: { icon: null, cls: 'bg-[var(--muted)] text-[var(--muted)]' },
 };
+
+/** 长正文钳制容器（对齐参照实现 GOt 组件代码级同规格）：收起态 maxHeight
+ * 120px + 底部渐隐遮罩（70% 处淡出）+ 居中圆钮（rounded-full bg-background
+ * backdrop-blur-sm）；ResizeObserver + rAF 实测 scrollHeight——超 121px 才
+ * 出展开钮（矮内容不出钮）；展开态 maxHeight=实测全高 + duration-300 ease-out
+ * 平滑展开，钮移至下方全宽文案切换「收起」。应用户裁定：assistant 长正文
+ * 默认钳制（非流式在途），流式期全文直出（打字机连续性优先）。 */
+const CLAMP_BASE_PX = 120;
+const CLAMP_TOLERANCE_PX = 1;
+function isClampWorthy(h: number): boolean {
+  return h > CLAMP_BASE_PX + CLAMP_TOLERANCE_PX;
+}
+function clampHeight(expanded: boolean, measured: number): string {
+  return `${expanded ? Math.max(measured, CLAMP_BASE_PX) : CLAMP_BASE_PX}px`;
+}
+function ClampedText(props: {
+  text: string;
+  streaming?: boolean;
+  testId?: string;
+}) {
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [measured, setMeasured] = useState(0);
+  const [overflow, setOverflow] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const rafRef = useRef<number | null>(null);
+  // 实测 scrollHeight（ResizeObserver + rAF 合帧——参照实现同款；text/流式态
+  // 变化即重测）
+  useEffect(() => {
+    const el = contentRef.current;
+    if (!el) return;
+    const measure = () => {
+      const raf = window.requestAnimationFrame(() => {
+        rafRef.current = null;
+        const h = el.scrollHeight;
+        setMeasured(h);
+        setOverflow(isClampWorthy(h));
+      });
+      rafRef.current = raf;
+    };
+    measure();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure);
+      ro.observe(el);
+    }
+    window.addEventListener('resize', measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+      if (rafRef.current !== null && rafRef.current >= 0) window.cancelAnimationFrame(rafRef.current);
+    };
+  }, [props.text, props.streaming]);
+  const label = expanded ? '收起' : '展开';
+  // 流式在途：全文直出不钳制（打字机连续性优先）；矮内容（overflow false）
+  // 也全文直出不出钮
+  if (props.streaming || !overflow) {
+    return (
+      <div className="md-content" ref={contentRef} data-testid={props.testId}>
+        <Streamdown>{normalizeStreamingNewlines(props.text)}</Streamdown>
+      </div>
+    );
+  }
+  return (
+    <div className="relative min-w-0 flex-1" data-testid={props.testId}>
+      {/* 钳制内容：收起态 maxHeight 120px + 渐隐遮罩；展开态实测全高 */}
+      <div
+        ref={contentRef}
+        style={{ maxHeight: clampHeight(expanded, measured) }}
+        className={`min-w-0 overflow-hidden whitespace-pre-wrap break-words transition-[max-height] duration-300 ease-out motion-reduce:transition-none ${
+          !expanded
+            ? '[mask-image:linear-gradient(to_bottom,black_0%,black_70%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,black_0%,black_70%,transparent_100%)]'
+            : ''
+        }`}
+      >
+        <Streamdown>{normalizeStreamingNewlines(props.text)}</Streamdown>
+      </div>
+      {/* 展开钮：收起态居中悬浮底部；展开态移至下方全宽（文案「收起」）——
+          参照实现 GOt 同位同交互 */}
+      <div
+        className={`flex items-center justify-center ${
+          expanded ? 'w-full pt-2' : 'absolute inset-x-0 bottom-0 mx-auto'
+        }`}
+      >
+        <button
+          type="button"
+          aria-label={label}
+          aria-expanded={expanded}
+          title={label}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex size-7 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--muted)] shadow-sm backdrop-blur-sm transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            className={`transition-transform duration-300 ${expanded ? 'rotate-180' : ''}`}
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  );
+}
 
 /** 用户气泡附件区：图片 120px 缩略图（hover 微放大 + 点击放大），
  * 文档/文件胶囊（图标+文件名+大小；当轮有本地 objectURL 时包 <a download>
@@ -290,10 +400,11 @@ export function MessageBubble(props: {
             逐字断行——连续普通正文行合并（CJK 直连/英文补空格），Markdown 结构
             保留。流式与回放同口径（落库整轮文本含流式期夹带的 \n，历史不规整
             会同款断行）；用户气泡正文不过（用户自己敲的换行是真实意图） */}
+        {/* assistant 长正文钳制（对齐参照实现 GOt 同规格——应用户裁定）：非
+            流式且实测超高（>121px）时钳 120px+渐隐遮罩+居中展开钮；流式期
+            全文直出（打字机连续性优先） */}
         {item.text ? (
-          <div className="md-content">
-            <Streamdown>{normalizeStreamingNewlines(item.text)}</Streamdown>
-          </div>
+          <ClampedText text={item.text} streaming={item.streaming} testId="assistant-body" />
         ) : null}
         {/* hover 复制钮（Z4 复制子集）：完成态才挂——流式在途正文未定不提供半截复制 */}
         {!item.streaming && item.text ? <CopyButton text={item.text} /> : null}
