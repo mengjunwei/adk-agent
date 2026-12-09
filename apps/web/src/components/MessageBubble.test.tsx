@@ -170,23 +170,24 @@ const NOTICE_STARTED =
   '[sub-agent agent-tech (01a250e0-0e86-7004-b077-38d9061ab86b) started · run caba4995-9223-4807-abff-b194dea4f574] 后续内容...';
 
 describe('MessageBubble 子代理通知行（整行归隐不冒充用户气泡）', () => {
-  it('user 消息匹配前缀：整行归隐（无独立卡/无右侧用户气泡——统计走 activity 胶囊计数源）', () => {
+  it('user 消息匹配前缀：渲染行式条目（图标+蓝名+灰描述——参照实现形态回归，不再整行归隐）', () => {
     const { container } = render(
       <MessageBubble item={msg({ role: 'user', text: NOTICE_COMPLETED })} />,
     );
-    // 独立卡退役（胶囊组重构批）：subagent-notice 卡不再渲染
-    expect(screen.queryByTestId('subagent-notice')).not.toBeInTheDocument();
-    // 归隐 = 渲染 null（容器空）——绝不进右侧用户气泡（信封过滤语义保留）
+    // 行式条目在位（独立卡/右侧气泡双不出现）
+    expect(screen.getByTestId('subagent-entry-row')).toBeInTheDocument();
     expect(container.querySelector('.justify-end')).not.toBeInTheDocument();
     expect(container.querySelector('.md-user')).not.toBeInTheDocument();
-    expect(container.textContent).toBe('');
+    // 条目内容：子代理名 + 任务描述灰字
+    expect(container.textContent).toContain('agent-market');
   });
 
-  it('通知行归隐对 started 等全状态生效（识别仅看前缀不看状态）', () => {
+  it('行式条目对 started 全状态生效（识别仅看前缀不看状态——running 旋转图标）', () => {
     const { container } = render(
       <MessageBubble item={msg({ role: 'user', text: NOTICE_STARTED })} />,
     );
-    expect(container.textContent).toBe('');
+    expect(screen.getByTestId('subagent-entry-row')).toBeInTheDocument();
+    expect(container.querySelector('.animate-spin')).not.toBeNull();
     expect(container.querySelector('.md-user')).not.toBeInTheDocument();
   });
 

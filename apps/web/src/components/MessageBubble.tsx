@@ -5,6 +5,7 @@ import type { MessageAttachment, MessageItem } from '@/state/chat';
 import { ThinkingNote } from '@/components/ThinkingNote';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { splitBoardDigest } from '@/utils/boardDigest';
+import type { SubagentNotice } from '@/utils/subagentNotice';
 import { formatSize, isImageAttachment } from '@/utils/attachments';
 import { normalizeStreamingNewlines } from '@/utils/markdown';
 
@@ -42,6 +43,74 @@ function AttachmentLightbox(props: { att: MessageAttachment; onClose(): void }) 
     document.body,
   );
 }
+
+/** 子代理行式条目（参照实现形态——正文流内嵌独立行）：状态图标（终态✓/失败错误/
+ * 运行旋转/排队灰点）+ 子代理名（着色）+ 任务描述（灰字 truncate，title 悬浮全文）。
+ * 无气泡壳无 border——直接排消息流（参照实现形态：icon + 名称 + 灰描述）。 */
+function SubagentEntryRow(props: { notice: SubagentNotice }) {
+  const { notice } = props;
+  const meta =
+    SUBAGENT_STATUS_META[notice.status] ?? { icon: null as React.ReactNode | null, cls: 'text-[var(--muted)]' };
+  const desc = notice.body.trim().split(/\r?\n/)[0] || notice.name;
+  return (
+    <div
+      className="my-0.5 flex min-w-0 items-center gap-2 py-0.5"
+      data-testid="subagent-entry-row"
+      title={notice.body.trim()}
+    >
+      {meta.icon ? (
+        <span className={`flex shrink-0 items-center ${meta.cls}`}>{meta.icon}</span>
+      ) : (
+        <span aria-hidden className={`size-2 shrink-0 rounded-full ${meta.cls}`} />
+      )}
+      <span className={`shrink-0 font-medium ${meta.cls}`}>{notice.name}</span>
+      <span className="min-w-0 truncate text-[var(--muted-light)]">{desc}</span>
+    </div>
+  );
+}
+
+/** 子代理行状态元数据（图标元素 + 着色；SubagentNoticeCard 退役后的单源）。 */
+const SUBAGENT_STATUS_META: Record<
+  string,
+  { icon: React.ReactNode | null; cls: string }
+> = {
+  started: {
+    icon: (
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="animate-spin" aria-hidden="true">
+        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+      </svg>
+    ),
+    cls: 'text-[var(--doing)]',
+  },
+  running: {
+    icon: (
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="animate-spin" aria-hidden="true">
+        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+      </svg>
+    ),
+    cls: 'text-[var(--doing)]',
+  },
+  queued: { icon: null, cls: 'bg-[var(--muted)] text-[var(--muted)]' },
+  completed: {
+    icon: (
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M20 6 9 17l-5-5" />
+      </svg>
+    ),
+    cls: 'text-[var(--done)]',
+  },
+  failed: {
+    icon: (
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" />
+        <path d="m15 9-6 6" />
+        <path d="m9 9 6 6" />
+      </svg>
+    ),
+    cls: 'text-[var(--error)]',
+  },
+  cancelled: { icon: null, cls: 'bg-[var(--muted)] text-[var(--muted)]' },
+};
 
 /** 用户气泡附件区：图片 120px 缩略图（hover 微放大 + 点击放大），
  * 文档/文件胶囊（图标+文件名+大小；当轮有本地 objectURL 时包 <a download>
@@ -136,7 +205,12 @@ export function MessageBubble(props: { item: MessageItem }) {
   // 上沿 activity 胶囊统计承载）；通知行聚合为胶囊统计的计数源
   //（utils/subagentNotice noticeStatsOf），渲染层整行归隐（数据层保留）
   if (item.role === 'user') {
-    if (parseSubagentNotice(item.text)) return null;
+    // 子代理通知行 → 行式条目（参照实现形态：图标+蓝名+灰描述独立行，嵌正文流
+    // 无气泡壳——用户裁定对齐；胶囊批曾整行归隐，回归为轻量行式）
+    const subNotice = parseSubagentNotice(item.text);
+    if (subNotice) {
+      return <SubagentEntryRow notice={subNotice} />;
+    }
     // 留言板摘要信封剥离（终验 D-2）：digest 是系统给模型的引导信息（resume 轮
     // board 消费端注入，落库与用户文本无分隔拼接）——照常渲染会以用户口吻气泡
     // 展示且与用户真实消息混排。摘要段渲染为中性系统旁注行，用户原文（剥离后
