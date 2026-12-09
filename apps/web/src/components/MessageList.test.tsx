@@ -137,6 +137,33 @@ describe('MessageList 轮次头（Z3 对齐参照实现）', () => {
     expect(head.className).toContain('border-b');
     expect(head.querySelector('span')?.className).toContain('text-[var(--muted)]');
   });
+
+  it('段头状态图标（轮次段聚合批段头增强）：running 旋转环 / done ✓ / interrupted 停止方块 / plain 无图标', () => {
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th1', state: 'running' },
+      { kind: 'turn_head', id: 'th2', state: 'done', durationMs: 45_000 },
+      { kind: 'turn_head', id: 'th3', state: 'interrupted' },
+      { kind: 'turn_head', id: 'th4', state: 'plain' },
+    ];
+    render(<MessageList items={items} />);
+    const glyphs = screen.getAllByTestId('turn-head-glyph');
+    expect(glyphs).toHaveLength(3); // plain 无图标（弱呈现）
+    expect(glyphs[0]).toHaveAttribute('data-glyph', 'running');
+    expect(glyphs[1]).toHaveAttribute('data-glyph', 'done');
+    expect(glyphs[2]).toHaveAttribute('data-glyph', 'interrupted');
+  });
+
+  it('段容器包装（轮次段聚合批）：段头行落 turn-seg-row 容器（左边框竖线 + 缩进）', () => {
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th1', state: 'running' },
+      { kind: 'tool', id: 't1', callId: 'c1', tool: 'shell', status: 'ok', summary: '' },
+    ];
+    const { container } = render(<MessageList items={items} />);
+    const boxes = container.querySelectorAll('[data-testid="turn-seg-row"]');
+    expect(boxes).toHaveLength(2); // 段头行 + 段内工具卡同容器竖线
+    expect(boxes[0]?.getAttribute('data-segkey')).toBe('th1');
+    expect(boxes[1]?.getAttribute('data-segkey')).toBe('th1');
+  });
 });
 
 describe('MessageList 交互生命周期卡', () => {

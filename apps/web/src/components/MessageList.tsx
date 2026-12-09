@@ -97,8 +97,10 @@ function Row(props: {
   if (item.kind === 'tool') return <ToolCard item={item} />;
   if (item.kind === 'artifact') return <ArtifactCard item={item} />;
   if (item.kind === 'turn_head') {
-    // 轮次头（对齐参照实现 Z3）：run 段落边界行——border-b 分隔 + 状态文案
-    // （工作中/已工作 {duration}/已停止/已处理），暗淡小字弱于正文行
+    // 轮次头（对齐参照实现 Z3 + 轮次段聚合批段头增强）：段容器开启行——状态
+    // 图标（running 旋转环 / done ✓ / interrupted 停止方块 / plain 无）+
+    // 状态文案（工作中/已工作 {duration}/已停止/已处理），border-b 分隔，
+    // 暗淡小字弱于正文行
     const label =
       item.state === 'interrupted'
         ? '已停止'
@@ -113,7 +115,61 @@ function Row(props: {
         data-testid="turn-head"
         data-state={item.state}
       >
-        <span className="truncate text-xs text-[var(--muted)]">{label}</span>
+        <span className="flex min-w-0 items-center gap-1.5 text-xs text-[var(--muted)]">
+          {/* 段状态图标（motion-safe 门控动画；plain 无图标——"已处理"弱呈现） */}
+          {item.state === 'running' ? (
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+              className="shrink-0 text-[var(--doing)] motion-safe:animate-spin"
+              aria-hidden="true"
+              data-testid="turn-head-glyph"
+              data-glyph="running"
+            >
+              <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+            </svg>
+          ) : item.state === 'done' ? (
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="shrink-0 text-[var(--done)]"
+              aria-hidden="true"
+              data-testid="turn-head-glyph"
+              data-glyph="done"
+            >
+              <path d="M20 6 9 17l-5-5" />
+            </svg>
+          ) : item.state === 'interrupted' ? (
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="shrink-0"
+              aria-hidden="true"
+              data-testid="turn-head-glyph"
+              data-glyph="interrupted"
+            >
+              <rect x="6" y="6" width="12" height="12" rx="1.5" />
+            </svg>
+          ) : null}
+          {label}
+        </span>
       </div>
     );
   }
