@@ -1,12 +1,14 @@
-// 子代理行式条目（形态重构批——对齐参照实现正文流行式条目形态）：assistant
-// 正文之后每个子代理 = 一行轻量条目（状态图标 + 名称 + 状态灰字 + 任务描述
-// 灰字单行截断），直接嵌消息流——卡片壳的 border 底色厚重感撤除（hover 浅底
-// 承载行语义）。数据流不变：launches+adk_runs 事实源的只读投影渲染，GET 回读
-// 装载（useSubagentSnapshots → subagents_loaded）+ SSE 四变体实时 upsert
-// （reducer subagent_* 分支）——组件零内部状态（展开态除外），快照驱动纯展示。
-// 行内保留批 5 进度元信息（· N 工具 / 当前: xxx / diffStats——在途可见）；
-// 结果全文/error/工具流入口收进展开体（点击行 toggle——轻量行的详情承载）。
-import { useState } from 'react';
+// 子代理来源标注条目（形态重构批 + 组件代码级规格修正——对齐参照实现正文流
+// 形态）：assistant 正文之后每个子代理 = 来源标注整行 + 正文的轻量条目，直接
+// 嵌消息流——卡片壳/徽标/卡片头全部撤除（不加大壳）。标注行形态锚（参照组件
+// 实证类串）：block w-full 整行、whitespace-normal 可换行、[overflow-wrap:
+// anywhere] 任意点断行、subtle 灰字；title 三态「来自子智能体：{agent} · {task}」。
+// 数据流不变：launches+adk_runs 事实源的只读投影渲染，GET 回读装载
+// （useSubagentSnapshots → subagents_loaded）+ SSE 四变体实时 upsert（reducer
+// subagent_* 分支）——组件零内部状态，快照驱动纯展示。
+// 行点击 = 开子会话分屏（规格 4 参照交互：点条目 → 右侧分栏；无展开折叠——
+// 结果/error 正文直接在场）。批 5 进度元信息（状态灰字/· N 工具/当前: xxx/
+// diffStats）收标注行下元信息行（小字弱化——在途可见）。
 import type { SubagentSnapshot } from '@/api/types';
 
 /** 头部状态图标形态：loader=旋转加载环（运行中）/ check=✓（完成）/
@@ -14,9 +16,9 @@ import type { SubagentSnapshot } from '@/api/types';
 type Glyph = 'loader' | 'check' | 'error' | 'dot';
 
 /** 七态元数据（框架 SubagentStatus::as_str() camelCase 串 → 中文文案 + 色彩 +
- * 图标形态；ts-rs status 为 string——未知值兜灰，协议前向兼容）。行式条目态
- * 文案弱化为灰字（彩色徽标底撤除——状态由图标色 + 文字承载，对齐参照行的
- * 轻量形态）。导出供 SubagentSessionPanel 头部单源复用（双源漂移禁绝）。 */
+ * 图标形态；ts-rs status 为 string——未知值兜灰，协议前向兼容）。条目态文案
+ * 弱化为灰字小字（参照来源标注行的 subtle 形态——状态由图标色 + 文字承载）。
+ * 导出供 SubagentSessionPanel 头部单源复用（双源漂移禁绝）。 */
 const STATUS_META: Record<string, { label: string; badge: string; glyph: Glyph }> = {
   queued: { label: '排队中', badge: 'bg-[var(--muted)]', glyph: 'dot' },
   running: { label: '运行中', badge: 'bg-[var(--accent)]', glyph: 'loader' },
@@ -34,9 +36,9 @@ export function subagentStatusMeta(status: string): { label: string; badge: stri
 
 export interface SubagentCardProps {
   subagent: SubagentSnapshot;
-  /** 分屏触发回调（分屏交互批）：点击工具流入口上报整卡快照——宿主页（ChatPage）
-   * 以 sessionId 写 URL query 开右侧子会话面板、以 name/status 填面板头。可选依赖：
-   * 缺省时入口恒显，点击无副作用（未来非会话页复用不炸）。 */
+  /** 分屏触发回调（分屏交互批 + 规格修正：整行点击上报快照——宿主页（ChatPage）
+   * 以 sessionId 写 URL query 开右侧子会话面板。可选依赖：缺省时点击无副作用
+   * （未来非会话页复用不炸）。 */
   onOpenTools?: (subagent: SubagentSnapshot) => void;
 }
 
@@ -68,7 +70,7 @@ export function StatusGlyphIcon(props: { glyph: Glyph; badge: string }) {
       strokeWidth={2.5}
       strokeLinecap="round"
       strokeLinejoin="round"
-      className={`shrink-0 ${color}${glyph === 'loader' ? ' motion-safe:animate-spin' : ''}`}
+      className={`mt-0.5 shrink-0 ${color}${glyph === 'loader' ? ' motion-safe:animate-spin' : ''}`}
       aria-hidden="true"
       data-testid="subagent-status-icon"
       data-glyph={glyph}
@@ -88,12 +90,11 @@ export function StatusGlyphIcon(props: { glyph: Glyph; badge: string }) {
   );
 }
 
-/** 子代理行式条目：一行轻量条目（状态图标 + 名称 + 状态灰字 + ·N 工具 / 当前:
- * xxx / 任务描述灰字单行截断 / diffStats），点击行 toggle 展开体（任务/结果/
- * error 全文 + 工具流入口——结果/error/链接收进展开体的轻量承载）。 */
+/** 子代理来源标注条目：标注整行（状态图标 + 「来自子智能体：{name} · {task}」
+ * subtle 灰字可换行）+ 元信息行（状态灰字/Fork/·N 工具/当前: xxx/diffStats 小字）
+ * + 正文（result 预览可直接在场）+ error 红字。整行点击开子会话分屏。 */
 export function SubagentCard(props: SubagentCardProps) {
   const { subagent, onOpenTools } = props;
-  const [expanded, setExpanded] = useState(false);
   const meta = subagentStatusMeta(subagent.status);
   // 归一 undefined→null（wire skip_serializing_if 省略 None 字段时运行时为
    // undefined——`!== null` 守卫放行导致 .length 崩，真机会话 01a250dc 实证）
@@ -103,122 +104,93 @@ export function SubagentCard(props: SubagentCardProps) {
   const toolCount = subagent.toolCount ?? null;
   const currentTool: string | null = subagent.currentTool ?? null;
   const diff = subagent.diffStats ?? null;
-  // 行点击 toggle（对齐参照行式交互：点击行展开详情——结果/链接在展开体内）。
-  // 展开体内工具流入口 stopPropagation 保自身点击语义（点入口不误触收起）。
-  const toggleExpanded = () => setExpanded((v) => !v);
   return (
-    // 行式外壳（形态重构批）：卡片壳 border/bg 厚重感撤除——hover 浅底承载行
-    // 语义，内边距收紧（px-2 py-1）；w-fit max-w-88% 保持消息流内轻量占位
-    <div
-      className="my-0.5 w-fit max-w-[88%] min-w-64 overflow-hidden rounded-[var(--radius-sm)] px-2 py-1 transition-colors duration-150 hover:bg-[var(--muted)]"
-      data-testid="subagent-card"
-    >
-      {/* 行（图标+名称+状态灰字+·N 工具+当前工具+任务描述+diffStats；#id/轮数/
-          子会话精简入 title 悬浮；select-none 防拖选误触） */}
+    // 条目外壳（规格修正：不加大壳——全宽整行无 border/bg/hover 底，行即入口）
+    <div className="my-1 w-full" data-testid="subagent-card">
+      {/* 来源标注整行（参照组件实证类串：w-full 整行 + whitespace-normal 可
+          换行 + anywhere 断行 + subtle 灰字；title 三态「来自子智能体：{agent}
+          · {task}」；role=button 键盘可达——Enter/Space 开分屏） */}
       <div
         role="button"
         tabIndex={0}
-        aria-expanded={expanded}
-        onClick={toggleExpanded}
+        onClick={() => onOpenTools?.(subagent)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            toggleExpanded();
+            onOpenTools?.(subagent);
           }
         }}
-        title={`#${subagent.id} · ${subagent.runs} 轮 · 子会话 ${subagent.sessionId}`}
-        className="flex cursor-pointer select-none items-center gap-2"
-        data-testid="subagent-head"
+        title={`来自子智能体：${subagent.agent} · ${subagent.task}`}
+        className="flex w-full min-w-0 cursor-pointer select-none items-start gap-2 rounded-[var(--radius-sm)] text-left transition-colors duration-150 hover:bg-[var(--muted)]"
+        data-testid="subagent-session-link"
       >
         <StatusGlyphIcon glyph={meta.glyph} badge={meta.badge} />
-        <span className="shrink-0 text-sm font-medium">{subagent.name}</span>
-        {/* mode 徽标（fork Task 4 最小消费）：fork = 父会话历史复制；fresh
-         * （缺省态）不渲染——视觉零噪音。未知值同 fresh 兜底不显。 */}
-        {subagent.mode === 'fork' ? (
-          <span
-            data-testid="subagent-mode-badge"
-            className="shrink-0 rounded border border-violet-500 px-1 py-px text-[11px] font-medium text-violet-600"
-            title="fork：复制父会话历史启动"
-          >
-            Fork
+        <div className="min-w-0 flex-1">
+          {/* 标注行主体（subtle 整行可换行——task 摘要任意点断行不截断） */}
+          <span className="block w-full min-w-0 basis-full whitespace-normal [overflow-wrap:anywhere] text-sm font-normal text-[var(--muted-light)]">
+            来自子智能体：{subagent.name} · {subagent.task}
           </span>
-        ) : null}
-        {/* 状态灰字（行式弱化——彩色徽标底撤除，状态由图标色 + 文案承载） */}
-        <span
-          data-testid="subagent-status-label"
-          className="shrink-0 text-xs text-[var(--muted)]"
-        >
-          {meta.label}
-        </span>
-        {/* 批 5：工具数 + 当前工具（在途可见进度；行式行内保留——进度信号不
-            收进展开体，展开态与非展开态都能看到在跑什么） */}
-        {toolCount !== null && toolCount > 0 ? (
-          <span
-            data-testid="subagent-tool-count"
-            className="shrink-0 font-mono text-xs tabular-nums text-[var(--muted)]"
-            title="子代理已执行工具调用数"
-          >
-            · {toolCount} 工具
+          {/* 元信息行（小字弱化：状态灰字 + Fork 徽标 + 批 5 进度三字段——
+              在途可见进度信号不折叠） */}
+          <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--muted)]">
+            <span data-testid="subagent-status-label">{meta.label}</span>
+            {subagent.mode === 'fork' ? (
+              <span
+                data-testid="subagent-mode-badge"
+                className="rounded border border-violet-500 px-1 py-px text-[11px] font-medium text-violet-600"
+                title="fork：复制父会话历史启动"
+              >
+                Fork
+              </span>
+            ) : null}
+            {toolCount !== null && toolCount > 0 ? (
+              <span
+                data-testid="subagent-tool-count"
+                className="font-mono tabular-nums"
+                title="子代理已执行工具调用数"
+              >
+                · {toolCount} 工具
+              </span>
+            ) : null}
+            {currentTool ? (
+              <span
+                data-testid="subagent-current-tool"
+                className="min-w-0 max-w-44 truncate font-semibold text-[var(--doing)]"
+                title={currentTool}
+              >
+                当前: {currentTool}
+              </span>
+            ) : null}
+            {diff && (diff.files > 0 || diff.additions > 0 || diff.deletions > 0) ? (
+              <span
+                data-testid="subagent-diffstats"
+                className="flex items-center gap-1.5 font-mono font-semibold tabular-nums"
+                title="写文件变更统计"
+              >
+                <span>{diff.files} 个文件</span>
+                <span className="text-[var(--done)]">+{diff.additions}</span>
+                <span className="text-[var(--error)]">−{diff.deletions}</span>
+              </span>
+            ) : null}
           </span>
-        ) : null}
-        {currentTool ? (
-          <span
-            data-testid="subagent-current-tool"
-            className="max-w-44 min-w-0 truncate text-xs font-semibold text-[var(--doing)]"
-            title={currentTool}
-          >
-            当前: {currentTool}
-          </span>
-        ) : null}
-        {/* 任务描述（参照行式主体灰字：单行截断 + title 悬浮全文） */}
-        <span
-          className="min-w-0 flex-1 truncate text-xs text-[var(--muted-light)]"
-          title={subagent.task}
-        >
-          {subagent.task}
-        </span>
-        {/* 批 5 diffStats（参照 live diffstat 同款：文件数灰/+绿/−红数字等宽） */}
-        {diff && (diff.files > 0 || diff.additions > 0 || diff.deletions > 0) ? (
-          <span
-            data-testid="subagent-diffstats"
-            className="flex shrink-0 items-center gap-1.5 font-mono text-xs font-semibold tabular-nums"
-            title="写文件变更统计"
-          >
-            <span className="text-[var(--muted)]">{diff.files} 个文件</span>
-            <span className="text-[var(--done)]">+{diff.additions}</span>
-            <span className="text-[var(--error)]">−{diff.deletions}</span>
-          </span>
-        ) : null}
-      </div>
-      {expanded ? (
-        // 展开体：任务全文 + 结果全文 + error 详情 + 工具流入口（行再点击收起；
-        // 结果/error/链接收进展开体——行式轻量的详情承载）
-        <div data-testid="subagent-body" className="mt-1 border-t border-[var(--border)] pl-6 pt-1">
-          <p className="whitespace-pre-wrap text-xs text-[var(--muted-light)]">{subagent.task}</p>
+          {/* 正文（子代理最近一轮最终答案预览——参照「标注行 + 正文」结构的
+              正文位；whitespace-normal + anywhere 断行，不折叠直接在场） */}
           {result ? (
-            <p className="mt-1 whitespace-pre-wrap text-xs text-[var(--muted-light)]">{result}</p>
+            <span className="mt-1 block whitespace-normal [overflow-wrap:anywhere] text-xs text-[var(--muted-light)]">
+              {result}
+            </span>
           ) : null}
+          {/* 失败/取消原因红条（errorPreview——1024B clip 预览，alert 语义） */}
           {errorPreview ? (
-            <p className="mt-1 whitespace-pre-wrap text-xs text-red-600" role="alert">
+            <span
+              className="mt-1 block whitespace-normal [overflow-wrap:anywhere] text-xs text-red-600"
+              role="alert"
+            >
               {errorPreview}
-            </p>
+            </span>
           ) : null}
-          {/* 工具流入口（收进展开体——行内保持轻量；点击回调宿主开右侧子会话
-              分屏面板，stopPropagation 保入口点击不误触行收起） */}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenTools?.(subagent);
-            }}
-            className="mt-1.5 shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1 py-0.5 text-xs text-[var(--muted)] transition-colors hover:text-[var(--accent)]"
-            data-testid="subagent-session-link"
-            title={`分屏查看子会话 ${subagent.sessionId} 的完整工具调用流`}
-          >
-            工具流 →
-          </button>
         </div>
-      ) : null}
+      </div>
     </div>
   );
 }
