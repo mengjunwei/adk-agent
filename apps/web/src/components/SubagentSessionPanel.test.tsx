@@ -225,4 +225,48 @@ describe('SubagentSessionPanel', () => {
     fireEvent.click(screen.getByTestId('subagent-panel-close'));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('renders_tab_shaped_head：头部标签页形态（规格 4）——tab 块承载图标/名称/状态/关闭钮', () => {
+    // 形态重构批：面板头改标签页形态（上圆角 tab 块 + × 关闭——参照规格 4
+    // 「分栏顶部标签页：子代理名 + × 关闭」）；全部头部元素收进 tab 块
+    const { client } = makeClient({ events: { items: [], nextCursor: null } });
+    renderPanel(client, snap({ status: 'running' }));
+    const tab = screen.getByTestId('subagent-panel-tab');
+    expect(tab).toBeInTheDocument();
+    // 名称/状态/关闭钮都在 tab 块内（within 限定——面板域单挂载场景）
+    expect(tab).toHaveTextContent('调查员');
+    expect(tab).toHaveTextContent('运行中');
+    expect(tab.contains(screen.getByTestId('subagent-panel-close'))).toBe(true);
+  });
+
+  it('statusbar_running_tick_and_terminal_absent：底部状态条 running 挂载实时计时，终态/快照缺席不挂载', async () => {
+    // 形态重构批（规格 4）：快照 running 时底部「工作中 N 分 N 秒」实时计时
+    // （useElapsedText 单源复用活跃胶囊 hook）；终态与快照缺席零噪音
+    const { client } = makeClient({ events: { items: [], nextCursor: null } });
+    const view = renderPanel(client, snap({ status: 'running' }));
+    expect(screen.getByTestId('subagent-panel-statusbar')).toBeInTheDocument();
+    expect(screen.getByTestId('subagent-panel-elapsed')).toHaveTextContent(/工作中 .+/);
+    // 终态（completed）：状态条撤除（渲染层派生随快照态收敛）
+    view.rerender(
+      <ApiClientProvider client={client}>
+        <SubagentSessionPanel
+          childSessionId="subagent-01a2-31a8"
+          snapshot={snap({ status: 'completed' })}
+          onClose={() => {}}
+        />
+      </ApiClientProvider>,
+    );
+    expect(screen.queryByTestId('subagent-panel-statusbar')).not.toBeInTheDocument();
+    // 快照缺席（刷新态回读未完成）：同样不挂载
+    view.rerender(
+      <ApiClientProvider client={client}>
+        <SubagentSessionPanel
+          childSessionId="subagent-01a2-31a8"
+          snapshot={null}
+          onClose={() => {}}
+        />
+      </ApiClientProvider>,
+    );
+    expect(screen.queryByTestId('subagent-panel-statusbar')).not.toBeInTheDocument();
+  });
 });
