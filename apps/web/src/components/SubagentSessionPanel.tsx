@@ -4,9 +4,20 @@
 // ——工具卡/轮次头/报告气泡同形态）→ MessageList 复用渲染（虚拟化/贴底/骨架
 // 屏/错误横幅全继承）。头部=状态图标+子代理名+七态徽标（subagentStatusMeta
 // 单源复用 SubagentCard）+关闭钮（宿主撤 ?child= 回单栏）。
+// 悬挂 running 轮次头收尾挂快照状态前提（R2-I2）：子代理快照活跃
+// （queued/running/waitingForHuman/parked）时尾部 running 头是真实活动不收尾
+// （运行中打开面板的 F2 核心场景——与面板头"运行中"同屏一致）；快照终态
+// （completed/failed/cancelled，含缺席 null 的 Q4 原口径）才收尾为"已停止"。
+// 收尾为渲染层派生（useMemo 挂快照态）：父频道 SSE 推终态快照（props.snapshot
+// 更新）即收敛，无需重拉子会话事件。
+import { useMemo } from 'react';
 import { StatusGlyphIcon, subagentStatusMeta } from '@/components/SubagentCard';
 import { MessageList } from '@/components/MessageList';
-import { useSubagentEvents } from '@/api/hooks';
+import {
+  closeDanglingRunningTurnHead,
+  isTerminalSubagentStatus,
+  useSubagentEvents,
+} from '@/api/hooks';
 import { useApi } from '@/api/context';
 import type { SubagentSnapshot } from '@/api/types';
 
@@ -22,6 +33,13 @@ export interface SubagentSessionPanelProps {
 export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
   const client = useApi();
   const { items, loading, failed } = useSubagentEvents(client, props.childSessionId);
+  // 悬挂 running 头收尾挂快照状态前提（R2-I2）：终态（含快照缺席 null）收尾、
+  // 活跃不收尾——派生随 props.snapshot 变化重算（父频道 SSE 推终态即收敛）
+  const terminal = isTerminalSubagentStatus(props.snapshot?.status);
+  const displayItems = useMemo(
+    () => (terminal ? closeDanglingRunningTurnHead(items) : items),
+    [items, terminal],
+  );
   // 快照缺席（刷新态回读未完成）状态兜 'unknown'：subagentStatusMeta 未知值
   // 兜灰直显原串——面板头不空白（协议前向兼容同语义）
   const meta = subagentStatusMeta(props.snapshot?.status ?? 'unknown');
@@ -79,9 +97,10 @@ export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
         </button>
       </header>
       {/* 消息流主体：MessageList 纯展示复用（不传交互/run 回调——子会话只读，
-          装载骨架/失败横幅/贴底滚全继承；loading 由 hook 承载） */}
+          装载骨架/失败横幅/贴底滚全继承；loading 由 hook 承载；items 走收尾
+          派生 displayItems——R2-I2 快照态前提） */}
       <div className="flex min-h-0 flex-1 flex-col">
-        <MessageList items={items} loading={loading} loadFailed={failed} />
+        <MessageList items={displayItems} loading={loading} loadFailed={failed} />
       </div>
     </aside>
   );

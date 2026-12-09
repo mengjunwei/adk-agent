@@ -153,6 +153,56 @@ describe('SubagentSessionPanel', () => {
     expect(screen.queryByText('工作中')).not.toBeInTheDocument();
   });
 
+  it('running_snapshot_keeps_turn_head：运行中打开面板（R2-I2）——快照 running 时轮次头不误标已停止', async () => {
+    // F2 核心场景：子代理运行中打开分屏面板——回放尾部 run_started 无终态行
+    // （run 仍在途），轮次头保持 running；面板头同样显示"运行中"——同屏一致
+    // （快照即事实源：在途轮是真实活动，不是 Q4 的悬挂态）
+    const { client } = makeClient({
+      events: {
+        items: [
+          { ordinal: 1, kind: 'run_started', role: 3, text: null, meta: { runId: 'r-9' }, createdAt: '2026-12-08T00:00:00Z' },
+          { ordinal: 2, kind: 'message', role: 1, text: '在途任务', meta: null, createdAt: '2026-12-08T00:00:01Z' },
+        ],
+        nextCursor: null,
+      },
+    });
+    renderPanel(client, snap({ status: 'running' }));
+    await waitFor(() => expect(screen.getByText('在途任务')).toBeInTheDocument());
+    // 轮次头保持 running（工作中）——不被收尾误标"已停止"
+    expect(screen.getByText('工作中')).toBeInTheDocument();
+    expect(screen.queryByText('已停止')).not.toBeInTheDocument();
+    // 面板头与轮次头同屏一致（运行中）
+    expect(screen.getByTestId('subagent-panel-status')).toHaveTextContent('运行中');
+  });
+
+  it('running_to_terminal_converges_turn_head：快照 running→failed 后轮次头收敛已停止（收尾派生响应快照态）', async () => {
+    // 子会话频道只转发工具事件（无 run_finished 帧）——头部收敛依赖收尾派生
+    // 挂快照状态：父频道 SSE 推终态快照（props.snapshot 更新）即重算收尾
+    const { client } = makeClient({
+      events: {
+        items: [
+          { ordinal: 1, kind: 'run_started', role: 3, text: null, meta: { runId: 'r-9' }, createdAt: '2026-12-08T00:00:00Z' },
+          { ordinal: 2, kind: 'message', role: 1, text: '在途任务', meta: null, createdAt: '2026-12-08T00:00:01Z' },
+        ],
+        nextCursor: null,
+      },
+    });
+    const view = renderPanel(client, snap({ status: 'running' }));
+    await waitFor(() => expect(screen.getByText('工作中')).toBeInTheDocument());
+    // 终态快照到达（failed）：轮次头收敛"已停止"，无需重开面板/重拉事件
+    view.rerender(
+      <ApiClientProvider client={client}>
+        <SubagentSessionPanel
+          childSessionId="subagent-01a2-31a8"
+          snapshot={snap({ status: 'failed' })}
+          onClose={() => {}}
+        />
+      </ApiClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByText('已停止')).toBeInTheDocument());
+    expect(screen.queryByText('工作中')).not.toBeInTheDocument();
+  });
+
   it('shows_skeleton_while_loading：装载期渲染骨架屏', () => {
     // 永不回包的 client：骨架屏持续（异步断言只在 resolve 后收敛）
     const client = {

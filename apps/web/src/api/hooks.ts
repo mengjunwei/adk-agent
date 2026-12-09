@@ -128,13 +128,33 @@ export function useSubagentSnapshots(
 }
 
 /**
- * 尾部悬挂 running 轮次头收尾（Q4）：面板回放是无实时流的一次性快照装载
- * （SSE 增流为 F2 排期项），末段 run_started 之后无终态行时轮次头停留在
- * running——崩溃/中断轮的悬挂态，面板呈"仍在工作"假活动。末段头落
- * interrupted（已停止）收尾；已完成段（done/interrupted/plain）不动，
- * 中间态由事件序自然闭合。
+ * 子代理快照七态的终态判定（R2-I2）：completed/failed/cancelled 终态；
+ * queued/running/waitingForHuman/parked 活跃（在途轮可能真实存在——悬挂 running
+ * 头是活动而非悬挂态）。null/未知值（快照缺席——刷新态回读未完成，或快照 map
+ * 无对应条目）按终态口径处理（Q4 原行为保持：收尾消灭假活动；快照回读完成后
+ * 状态由消费侧派生响应）。
  */
-function closeDanglingRunningTurnHead(items: UiItem[]): UiItem[] {
+export function isTerminalSubagentStatus(status: string | null | undefined): boolean {
+  return (
+    status !== 'queued' &&
+    status !== 'running' &&
+    status !== 'waitingForHuman' &&
+    status !== 'parked'
+  );
+}
+
+/**
+ * 尾部悬挂 running 轮次头收尾（Q4；R2-I2 收尾前提改挂快照状态）：面板回放是
+ * 快照装载（SSE 增流只转发工具事件、无 run 终态帧），末段 run_started 之后无
+ * 终态行时轮次头停留在 running——崩溃/中断轮的悬挂态，面板呈"仍在工作"假
+ * 活动。末段头落 interrupted（已停止）收尾；已完成段（done/interrupted/plain）
+ * 不动，中间态由事件序自然闭合。
+ * 调用前提（R2-I2）：子代理快照终态（isTerminalSubagentStatus）才收尾——
+ * 运行中打开面板（F2 核心场景）时子频道轮次头是真实活动，误标"已停止"会与
+ * 面板头的"运行中"同屏矛盾。收尾从装载期一次性应用改为 SubagentSessionPanel
+ * 渲染层按快照状态派生（快照态变化即收敛，无需重拉事件）。
+ */
+export function closeDanglingRunningTurnHead(items: UiItem[]): UiItem[] {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const it = items[i];
     if (it?.kind === 'turn_head') {
@@ -243,13 +263,14 @@ export function useSubagentEvents(
           cursor = next;
         }
         if (!alive) return;
-        // 缓冲 flush（订阅先行的窗口期增量）+ 悬挂 running 头收尾（Q4）——
-        // 增量工具卡排在回放项之后（时序即到达序）
+        // 缓冲 flush（订阅先行的窗口期增量）——增量工具卡排在回放项之后（时序即
+        // 到达序）。悬挂 running 头收尾不在装载期应用（R2-I2）：收尾挂子代理快照
+        // 状态前提，由 SubagentSessionPanel 渲染层按快照态派生（运行中不误标）
         const buffered = bufferToUi();
         hydrated = true;
         setLoaded({
           sid: childSessionId,
-          items: closeDanglingRunningTurnHead([...replayToItems(all), ...buffered]),
+          items: [...replayToItems(all), ...buffered],
           failed: false,
           loading: false,
         });
