@@ -180,6 +180,8 @@ export interface StatusCapsuleProps {
   testId?: string;
   /** 主文案 span data-testid（goal-capsule-summary / subagent-activity-count） */
   labelTestId?: string;
+  /** Popover 面板容器 data-testid（goal-panel——宿主测试锚） */
+  panelTestId?: string;
   /** Popover 内容（null/undefined 不弹面板——纯展示胶囊） */
   children?: ReactNode;
 }
@@ -187,7 +189,7 @@ export interface StatusCapsuleProps {
 /** h-8 状态胶囊（参照组件逆向规格落地）：grid 三段圆角胶囊 + 点击弹上方
  * Popover；组内互斥单开（context 受控），组外独立渲染自持开合态。 */
 export function StatusCapsule(props: StatusCapsuleProps) {
-  const { id, icon, label, secondary, tone, ariaLabel, testId, labelTestId } = props;
+  const { id, icon, label, secondary, tone, ariaLabel, testId, labelTestId, panelTestId } = props;
   const ctx = useStatusCapsules();
   // 开合态：组内受控（openId 寻址互斥）/ 组外自持
   const [localOpen, setLocalOpen] = useState(false);
@@ -311,6 +313,7 @@ export function StatusCapsule(props: StatusCapsuleProps) {
         ? createPortal(
             <div
               ref={panelRef}
+              data-testid={panelTestId}
               data-status-capsule-content={id}
               role="dialog"
               aria-label={ariaLabel ?? (typeof label === 'string' ? label : undefined)}

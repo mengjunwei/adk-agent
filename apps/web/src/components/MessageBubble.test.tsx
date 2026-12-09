@@ -162,59 +162,32 @@ describe('MessageBubble 用户气泡附件区', () => {
   });
 });
 
-// ---- 子代理通知行：左侧状态卡 ----
+// ---- 子代理通知行：整行归隐（胶囊组重构批——纯胶囊组裁定） ----
 
 const NOTICE_COMPLETED =
   '[sub-agent agent-market (01a250e0-0e98-772e-9beb-57de1b16e038) completed · run 8150e2e0-b938-444f-98d8-d2ae82472ada]\n报告全文第一行\nreport: ok';
 const NOTICE_STARTED =
   '[sub-agent agent-tech (01a250e0-0e86-7004-b077-38d9061ab86b) started · run caba4995-9223-4807-abff-b194dea4f574] 后续内容...';
-const NOTICE_FAILED =
-  '[sub-agent agent-risk (01a250e0-0eab-72e1-a405-6b2558748dd6) failed · run 73f0776a-cc95-49ba-8c64-c34aef8b7cf4]\n预算耗尽';
 
-describe('MessageBubble 子代理通知卡（不冒充用户气泡）', () => {
-  it('user 消息匹配前缀：渲染左侧通知卡（名称/状态徽标/run 短码），无右侧用户气泡', () => {
+describe('MessageBubble 子代理通知行（整行归隐不冒充用户气泡）', () => {
+  it('user 消息匹配前缀：整行归隐（无独立卡/无右侧用户气泡——统计走 activity 胶囊计数源）', () => {
     const { container } = render(
       <MessageBubble item={msg({ role: 'user', text: NOTICE_COMPLETED })} />,
     );
-    expect(screen.getByTestId('subagent-notice')).toBeInTheDocument();
-    expect(screen.getByText('子代理 agent-market')).toBeInTheDocument();
-    expect(screen.getByTestId('subagent-notice-status').textContent).toBe('已完成');
-    expect(screen.getByText('run 8150e2e0')).toBeInTheDocument();
-    expect(screen.getByTestId('subagent-notice-body').textContent).toContain('报告全文第一行');
-    // 左侧卡：绝不进用户气泡（无 justify-end 右侧容器 / 无 md-user 排版流）
+    // 独立卡退役（胶囊组重构批）：subagent-notice 卡不再渲染
+    expect(screen.queryByTestId('subagent-notice')).not.toBeInTheDocument();
+    // 归隐 = 渲染 null（容器空）——绝不进右侧用户气泡（信封过滤语义保留）
     expect(container.querySelector('.justify-end')).not.toBeInTheDocument();
     expect(container.querySelector('.md-user')).not.toBeInTheDocument();
+    expect(container.textContent).toBe('');
   });
 
-  it('状态徽标三态色彩区分：started=运行中 / failed=失败 / completed=已完成', () => {
-    const { rerender } = render(
+  it('通知行归隐对 started 等全状态生效（识别仅看前缀不看状态）', () => {
+    const { container } = render(
       <MessageBubble item={msg({ role: 'user', text: NOTICE_STARTED })} />,
     );
-    expect(screen.getByTestId('subagent-notice-status').textContent).toBe('运行中');
-    expect(screen.getByTestId('subagent-notice-status')).toHaveClass('bg-[var(--doing)]');
-    rerender(<MessageBubble item={msg({ role: 'user', text: NOTICE_FAILED })} />);
-    expect(screen.getByTestId('subagent-notice-status').textContent).toBe('失败');
-    expect(screen.getByTestId('subagent-notice-status')).toHaveClass('bg-[var(--error)]');
-    rerender(<MessageBubble item={msg({ role: 'user', text: NOTICE_COMPLETED })} />);
-    expect(screen.getByTestId('subagent-notice-status')).toHaveClass('bg-[var(--done)]');
-  });
-
-  it('长报告默认折叠，展开看全文再点收起（ChildAgentCard 正文折叠思想）', () => {
-    const longBody = '详'.repeat(800);
-    render(
-      <MessageBubble
-        item={{
-          ...msg({ role: 'user' }),
-          text: `[sub-agent agent-x (id-1) completed · run r-1]\n${longBody}`,
-        }}
-      />,
-    );
-    const body = screen.getByTestId('subagent-notice-body');
-    expect(body.textContent).not.toContain(longBody); // 默认截断
-    fireEvent.click(screen.getByTestId('subagent-notice-toggle'));
-    expect(body.textContent).toContain(longBody); // 展开全文
-    fireEvent.click(screen.getByTestId('subagent-notice-toggle'));
-    expect(body.textContent).not.toContain(longBody); // 收起
+    expect(container.textContent).toBe('');
+    expect(container.querySelector('.md-user')).not.toBeInTheDocument();
   });
 
   it('普通用户消息不误判：仍渲染右侧用户气泡', () => {
@@ -226,7 +199,6 @@ describe('MessageBubble 子代理通知卡（不冒充用户气泡）', () => {
 
   it('assistant 消息携带同形前缀不识别（识别仅对 user 角色收口）', () => {
     render(<MessageBubble item={msg({ role: 'assistant', text: NOTICE_COMPLETED })} />);
-    expect(screen.queryByTestId('subagent-notice')).not.toBeInTheDocument();
     expect(screen.getByText(/sub-agent agent-market/)).toBeInTheDocument();
   });
 });

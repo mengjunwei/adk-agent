@@ -1,6 +1,6 @@
 // 子代理通知识别单测：真机前缀四态解析 / 非匹配返回 null / 畸形守卫。
 import { describe, expect, it } from 'vitest';
-import { parseSubagentNotice } from '@/utils/subagentNotice';
+import { noticeStatsOf, parseSubagentNotice } from '@/utils/subagentNotice';
 
 const STARTED =
   '[sub-agent agent-tech (01a250e0-0e86-7004-b077-38d9061ab86b) started · run caba4995-9223-4807-abff-b194dea4f574] 后续内容...';
@@ -126,5 +126,33 @@ describe('parseSubagentNotice 畸形守卫', () => {
     expect(
       parseSubagentNotice('[sub-agent agent-tech (01a250e0) stat us · run abc] 正文'),
     ).toBeNull();
+  });
+});
+
+// ---- noticeStatsOf 通知统计（胶囊组重构批——activity 胶囊计数源） ----
+
+describe('noticeStatsOf 通知统计派生', () => {
+  it('按 agentId 聚合取最后状态：completed→ended / failed→ended+failed', () => {
+    const stats = noticeStatsOf([
+      { role: 'user', text: '[sub-agent a (id-a) started · run r1] 开始' },
+      { role: 'user', text: '[sub-agent a (id-a) completed · run r1] 完成' },
+      { role: 'user', text: '[sub-agent b (id-b) queued · run r2] 排队' },
+      { role: 'user', text: '[sub-agent b (id-b) failed · run r2] 失败' },
+      { role: 'user', text: '[sub-agent c (id-c) completed · run r3] 完成' },
+    ]);
+    expect(stats).toEqual({ ended: 3, failed: 1 });
+  });
+
+  it('非终态残留不计数；assistant 行与非通知 user 行忽略', () => {
+    const stats = noticeStatsOf([
+      { role: 'user', text: '[sub-agent a (id-a) started · run r1] 仅 started 无终态' },
+      { role: 'assistant', text: '[sub-agent x (id-x) completed · run r9] 冒充行' },
+      { role: 'user', text: '普通用户消息' },
+    ]);
+    expect(stats).toEqual({ ended: 0, failed: 0 });
+  });
+
+  it('空集：全零（宿主不挂兜底胶囊）', () => {
+    expect(noticeStatsOf([])).toEqual({ ended: 0, failed: 0 });
   });
 });

@@ -44,7 +44,7 @@ const CHILD_EVENTS = {
   nextCursor: null,
 };
 
-/** 快照夹具（SubagentCard.test 同款口径）。 */
+/** 快照夹具（wire v4 同款口径——subagentStatus 单源）。 */
 function snap(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
   return {
     id: 'sa-1',
@@ -102,7 +102,7 @@ describe('SubagentSessionPanel', () => {
     const { client } = makeClient({ events: { items: [], nextCursor: null } });
     renderPanel(client, snap({ status: 'running' }));
     expect(screen.getByTestId('subagent-panel')).toBeInTheDocument();
-    // 状态图标语义（SubagentCard 单源导出）：running=loader 旋转环
+    // 状态图标语义（subagentStatus 单源导出）：running=loader 旋转环
     expect(screen.getByTestId('subagent-status-icon')).toHaveAttribute('data-glyph', 'loader');
     expect(screen.getByTestId('subagent-panel-name')).toHaveTextContent('调查员');
     expect(screen.getByTestId('subagent-panel-status')).toHaveTextContent('运行中');

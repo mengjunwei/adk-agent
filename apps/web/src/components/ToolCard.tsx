@@ -395,7 +395,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
           （收起态输出可达性——结果区 label 行同位复制钮）；unknown 且无输出
           才「未记录」 */}
       {!open && item.status === 'unknown' && !item.summary ? (
-        // --muted-light：回放孤儿提示是弱文字里需可读的一档（对齐 SubagentCard 等同类用法）
+        // --muted-light：回放孤儿提示是弱文字里需可读的一档（对齐子代理条目等同类用法）
         <div className="mx-3.5 mb-2 text-[11px] text-[var(--muted-light)]">结果未记录</div>
       ) : null}
     </div>

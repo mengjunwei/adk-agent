@@ -19,7 +19,7 @@
 // 通道时的唯一即时刷新路径），终态收敛仍以 SSE 推送为准。
 import { useEffect, useState } from 'react';
 import { StatusCapsule } from '@/components/StatusCapsule';
-import { StatusGlyphIcon, subagentStatusMeta } from '@/components/SubagentCard';
+import { StatusGlyphIcon, subagentStatusMeta } from '@/components/subagentStatus';
 import { formatWorkDuration } from '@/utils/chatFlow';
 import type { SubagentSnapshot } from '@/api/types';
 

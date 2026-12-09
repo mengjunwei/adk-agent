@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import { Streamdown } from 'streamdown';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
 import { ThinkingNote } from '@/components/ThinkingNote';
-import { SubagentNoticeCard } from '@/components/SubagentNoticeCard';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { splitBoardDigest } from '@/utils/boardDigest';
 import { formatSize, isImageAttachment } from '@/utils/attachments';
@@ -131,12 +130,13 @@ function CopyButton(props: { text: string; align?: 'end' | 'start' }) {
 
 export function MessageBubble(props: { item: MessageItem }) {
   const { item } = props;
-  // 子代理通知行识别（回放 user 行与实时 SSE user 消息同源收口——本组件是全
-  // 部 message 行的唯一渲染路径）：匹配 `[sub-agent ...]` 前缀的生命周期通知
-  // 渲染左侧专用状态卡，绝不进右侧用户气泡（智能体间信封过滤）
+  // 子代理通知行（回放 user 行与实时 SSE user 消息同源收口——本组件是全部
+  // message 行的唯一渲染路径）：胶囊组重构批裁定——通知行不再出独立卡（
+  // SubagentNoticeCard 退役），父会话消息流子代理呈现 = 纯胶囊组（composer
+  // 上沿 activity 胶囊统计承载）；通知行聚合为胶囊统计的计数源
+  //（utils/subagentNotice noticeStatsOf），渲染层整行归隐（数据层保留）
   if (item.role === 'user') {
-    const notice = parseSubagentNotice(item.text);
-    if (notice) return <SubagentNoticeCard notice={notice} />;
+    if (parseSubagentNotice(item.text)) return null;
     // 留言板摘要信封剥离（终验 D-2）：digest 是系统给模型的引导信息（resume 轮
     // board 消费端注入，落库与用户文本无分隔拼接）——照常渲染会以用户口吻气泡
     // 展示且与用户真实消息混排。摘要段渲染为中性系统旁注行，用户原文（剥离后

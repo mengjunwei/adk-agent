@@ -4,7 +4,7 @@
 // （与父会话回放同一管线——工具卡/轮次头/报告气泡同形态）→ MessageList 复用
 // 渲染（虚拟化/贴底/骨架屏/错误横幅全继承）。
 // 头部 = 标签页形态（规格 4 参照：上圆角 tab 块 + 状态图标 + 子代理名 + 七态
-// 徽标 + × 关闭——状态元数据 subagentStatusMeta 单源复用 SubagentCard）。
+// 徽标 + × 关闭——状态元数据 subagentStatusMeta 单源复用 subagentStatus）。
 // 底部 = 状态条（规格 4 参照：快照 running 时「工作中 N 分 N 秒」1s tick 实时
 // 计时——useElapsedText 单源复用活跃胶囊 hook；终态不挂载零噪音）。
 // 悬挂 running 轮次头收尾挂快照状态前提（R2-I2）：子代理快照活跃
@@ -14,7 +14,7 @@
 // 收尾为渲染层派生（useMemo 挂快照态）：父频道 SSE 推终态快照（props.snapshot
 // 更新）即收敛，无需重拉子会话事件。
 import { useMemo } from 'react';
-import { StatusGlyphIcon, subagentStatusMeta } from '@/components/SubagentCard';
+import { StatusGlyphIcon, subagentStatusMeta } from '@/components/subagentStatus';
 import { useElapsedText } from '@/components/SubagentActivityPill';
 import { MessageList } from '@/components/MessageList';
 import {

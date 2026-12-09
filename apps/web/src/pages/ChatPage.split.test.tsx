@@ -20,7 +20,7 @@ beforeAll(() => {
 
 afterEach(cleanup);
 
-/** 快照夹具（SubagentCard.test 同款口径）。 */
+/** 快照夹具（wire v4 同款口径——subagentStatus 单源）。 */
 function snap(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
   return {
     id: 'sa-1',
@@ -105,14 +105,17 @@ function renderChat(client: ApiClient, initialEntry = '/sessions/s-1') {
 }
 
 describe('ChatPage 子代理分屏', () => {
-  it('opens_split_on_tools_click：点工具流入口开右栏面板，URL 写 ?child=<快照 sessionId>', async () => {
+  it('opens_split_on_tools_click：点 activity 胶囊 Popover 行开右栏面板，URL 写 ?child=<快照 sessionId>', async () => {
     const { client } = makeClient();
     renderChat(client);
-    // 子代理行式条目经 capabilities+GET 回读装载出现
-    await waitFor(() => expect(screen.getByTestId('subagent-card')).toBeInTheDocument());
+    // activity 胶囊经 capabilities+GET 回读装载出现（胶囊组重构批：消息流独立卡
+    // 退役——分屏入口收口 composer 上沿胶囊行）
+    await waitFor(() => expect(screen.getByTestId('subagent-activity-pill')).toBeInTheDocument());
     expect(screen.queryByTestId('subagent-panel')).toBeNull();
-    // 点条目整行（规格修正：整行即入口——无展开步骤）
-    fireEvent.click(screen.getByTestId('subagent-session-link'));
+    // 点胶囊弹 Popover 行列表 → 点行开分屏（规格 4：点行 → 右侧分栏）
+    fireEvent.click(screen.getByTestId('subagent-activity-pill'));
+    await waitFor(() => expect(screen.getByTestId('subagent-activity-panel')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('subagent-activity-row'));
     // 右栏面板出现（头部名称来自快照），URL query 同步
     expect(screen.getByTestId('subagent-panel')).toBeInTheDocument();
     expect(screen.getByTestId('subagent-panel-name')).toHaveTextContent('调查员');

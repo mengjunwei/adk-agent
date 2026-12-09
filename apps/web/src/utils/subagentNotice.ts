@@ -85,3 +85,45 @@ function stripReportFence(body: string): string {
   text = text.replace(/(^|\n)<<<subagent-report[ \t]*(?:\n|$)/, '$1');
   return text.trim();
 }
+
+/**
+ * 通知行统计派生（胶囊组重构批——activity 胶囊的计数源兜底）：遍历消息行
+ * （回放 items / 实时 items 均为 {role, text} 形状——结构类型不依赖 state/chat，
+ * 避免utils←state 反向依赖），识别通知行后按 agentId 聚合取最后状态（落库序
+ * 即事件序——同一子代理 queued→started→completed 逐步覆盖）。
+ *
+ * 口径：completed → ended 计数；failed → ended+failed 双计；queued/started
+ * 等非终态不贡献（历史回放无活跃行——回放通知行只承载已收敛生命周期）。
+ * 消费方：ChatPage 传 SubagentActivityPill noticeStats 兜底位——快照域未装配
+ * （GET 404）/快照空而通知行落库的历史会话，胶囊仍可呈"已结束 N · 失败 P"。
+ */
+export interface SubagentNoticeStats {
+  /** 已结束数（completed+failed——按 agentId 去重取最后状态） */
+  ended: number;
+  /** 失败数（failed 子集） */
+  failed: number;
+}
+
+export function noticeStatsOf(rows: ReadonlyArray<unknown>): SubagentNoticeStats {
+  // agentId → 最后状态
+  const last = new Map<string, string>();
+  for (const row of rows) {
+    // 结构收窄（UiItem 联合类型只认 user message 行——interaction/turn_head 等
+    // 无 role/text 的形状直接跳过）
+    if (!row || typeof row !== 'object') continue;
+    const r = row as { role?: unknown; text?: unknown };
+    if (r.role !== 'user' || typeof r.text !== 'string') continue;
+    const notice = parseSubagentNotice(r.text);
+    if (notice) last.set(notice.agentId, notice.status);
+  }
+  let ended = 0;
+  let failed = 0;
+  for (const status of last.values()) {
+    if (status === 'completed') ended += 1;
+    else if (status === 'failed') {
+      ended += 1;
+      failed += 1;
+    }
+  }
+  return { ended, failed };
+}

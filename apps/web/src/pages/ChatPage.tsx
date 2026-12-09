@@ -23,10 +23,10 @@ import { Composer } from '@/components/Composer';
 import { TurnNav, type TurnEntry } from '@/components/TurnNav';
 import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
-import { SubagentCard } from '@/components/SubagentCard';
 import { SubagentActivityPill } from '@/components/SubagentActivityPill';
 import { SubagentSessionPanel } from '@/components/SubagentSessionPanel';
 import { withInteractionPending } from '@/utils/interaction';
+import { parseSubagentNotice, noticeStatsOf } from '@/utils/subagentNotice';
 import {
   ASK_USER_TOOL,
   resetAskInteractionMemo,
@@ -193,19 +193,10 @@ function ChatInner(props: { sessionId: string }) {
     [client, props.sessionId, dispatch],
   );
 
-  // ── 子代理状态卡流尾插槽（分屏面板渲染适配批；胶囊组重构批收窄为来源标注
-  // 条目列表——活跃聚合胶囊已迁 composer 上沿胶囊组）：capabilities 无 subagent
-  // 能力位不挂载不回读；map 按对象键序收 MessageList footer。挂消息流尾部
-  // （滚动流内）而非页面根 flex-col 直下——数千字条目不参与根级高度分配
-  // （真机 01a2589e 实证根级挂载挤塌消息区行）
-  const subagentFooter =
-    subagentsEnabled && subagentList.length > 0 ? (
-      <>
-        {subagentList.map((snap) => (
-          <SubagentCard key={snap.id} subagent={snap} onOpenTools={openSubagentPanel} />
-        ))}
-      </>
-    ) : null;
+  // ── 子代理流尾插槽退役（胶囊组重构批）：消息流独立卡（SubagentNoticeCard/
+  // SubagentCard）全面退役——父会话消息流子代理呈现 = 纯胶囊组（composer 上沿
+  // goal+activity 并排；用户裁定收起默认），通知行聚合为胶囊计数源（noticeStats
+  // 兜底位）。MessageList footer 插槽 API 保留（无内容不传）
 
   // 审批等待态服务端恢复（架构断点修复）：pendingApproval 是 SSE 内存态，刷新即丢
   // ——等待表 GET 重建交互卡（挂载/会话切换/run 结束后拉取，见 hook 注释）
@@ -272,13 +263,13 @@ function ChatInner(props: { sessionId: string }) {
     return tools.includes(ASK_USER_TOOL);
   }, [state.goal, restoredApprovals, state.pendingApproval]);
 
-  // ── 轮次导航（会话内用户轮次跳转）──
-  // 用户轮次派生：role=user 的消息项；idx=items 数组下标（msg-{origIdx} 锚语义，
-  // MessageList 侧映射到虚拟行定位），preview 对齐参考实现保留 120 字符
+  // 轮次导航（会话内用户轮次跳转）：通知行过滤（胶囊组重构批）——子代理通知
+  // 行不再出卡（纯胶囊组裁定），轮次导航同样不落"空气轮"（跳过去无内容可看）
   const userTurns = useMemo<TurnEntry[]>(() => {
     const out: TurnEntry[] = [];
     viewItems.forEach((it, idx) => {
       if (it.kind === 'message' && it.role === 'user') {
+        if (parseSubagentNotice(it.text)) return;
         out.push({
           idx,
           msgId: it.id,
@@ -301,6 +292,11 @@ function ChatInner(props: { sessionId: string }) {
   //（路径参数服务端忽略，寻址键是 body.approvalId=callId，见 RESTORE_RUN_PLACEHOLDER）
   const resolveRunId = (callId: string): string =>
     state.pendingApproval?.callId === callId ? state.pendingApproval.runId : RESTORE_RUN_PLACEHOLDER;
+
+  // ── 通知行统计（胶囊组重构批）：消息流通知行聚合为 activity 胶囊计数源——
+  // 快照域未装配（GET 404）/快照空而通知行落库的历史会话兜底"已结束 N · 失败 P"
+  //（快照在场时快照事实源优先，不混入）
+  const noticeStats = useMemo(() => noticeStatsOf(viewItems), [viewItems]);
 
   const onGoalPatch = (status: string) => {
     setResumeBusy(true);
@@ -358,6 +354,12 @@ function ChatInner(props: { sessionId: string }) {
         onOpenTools={openSubagentPanel}
         onCancel={onCancelSubagent}
       />
+    ) : null;
+  // 通知统计兜底（快照空且通知行有终态——历史回放场景出计数胶囊；行列表仍以
+  // 快照为准，无快照时面板呈空态文案）
+  const noticeCapsule =
+    subagentsEnabled && subagentList.length === 0 && (noticeStats.ended > 0 || noticeStats.failed > 0) ? (
+      <SubagentActivityPill subagents={[]} noticeStats={noticeStats} />
     ) : null;
 
   // 审批决策（SSE 实时卡与恢复卡共用链路，callId 寻址）：决策点击即乐观落定
@@ -525,8 +527,6 @@ function ChatInner(props: { sessionId: string }) {
           // 错误条重试（对齐参照实现 Z8）：语义 = resume run（空文本恢复——与审批
           // 回填恢复链同款）；resume SSE 错误兜底吞掉不阻断 UI
           onErrorRetry={() => void run.start('').catch(() => {})}
-          // 子代理状态卡流尾插槽（分屏面板渲染适配批——挂消息流尾部滚动流内）
-          footer={subagentFooter}
         />
         {childSessionId ? (
           <SubagentSessionPanel
@@ -544,8 +544,8 @@ function ChatInner(props: { sessionId: string }) {
           onDone={dismissSteerNote}
         />
       ) : null}
-      {/* 子代理状态卡改挂 MessageList footer（分屏面板渲染适配批——见上方
-          subagentFooter 装配点；根 flex-col 直下挂载会把消息区行挤塌） */}
+      {/* 子代理消息流呈现收口（胶囊组重构批）：独立卡/活跃胶囊 footer 位退役
+          ——消息流内子代理呈现 = 纯胶囊组（composer 上沿） */}
       {/* 交互生命周期卡在消息流内呈现（MessageList → InteractionCard）：pending
           交互态（ask 输入回答 / shell 审批单卡全生命周期）与 settled/held 摘要态
           同卡贯通，底部不再另挂审批卡 */}
@@ -576,10 +576,11 @@ function ChatInner(props: { sessionId: string }) {
         // composer 上沿状态胶囊组（胶囊组重构批）：goal+activity 并排互斥单开
         //（StatusCapsuleGroup 容器在 Composer 侧；goal 五回调/判定装配原样）
         statusCapsules={
-          statusCapsules || activityCapsule ? (
+          statusCapsules || activityCapsule || noticeCapsule ? (
             <>
               {statusCapsules}
               {activityCapsule}
+              {noticeCapsule}
             </>
           ) : undefined
         }
