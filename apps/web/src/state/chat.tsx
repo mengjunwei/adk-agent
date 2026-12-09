@@ -544,6 +544,13 @@ function lastOpenTurnHeadIdx(items: UiItem[]): number {
   return -1;
 }
 
+/** 子代理快照按 id upsert（SSE 四变体与单代理取消回包共用——形态重构批：
+ * POST cancel 落账回包是空闲会话页唯一即时刷新路径，与 GET 回读/SSE 推送
+ * 同值幂等，非本地猜测回写）。 */
+function upsertSubagent(state: ChatState, subagent: SubagentSnapshot): ChatState {
+  return { ...state, subagents: { ...state.subagents, [subagent.id]: subagent } };
+}
+
 export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
   switch (event.type) {
     case 'run_started': {
@@ -779,16 +786,14 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
     case 'subagent_started':
     case 'subagent_running':
     case 'subagent_waiting_approval':
-    case 'subagent_finished':
+    case 'subagent_finished': {
       // 子代理状态卡增量刷新（协议 v4 三变体 + v6 running 转换——按 id upsert，
       // 零消息流侵入；终态徽标由快照 status 承载，前端无推断）。running 转换
       // （后端 worker claim 时点）补齐排队卡跳"运行中"的链路：started(queued)
       // 与 finished 之间不再空窗——快照 status 幂等 upsert，无单调依赖。同款
       // 裁决：launches+adk_runs 事实源，重进经 GET 回读（subagents_loaded）
-      return {
-        ...state,
-        subagents: { ...state.subagents, [event.subagent.id]: event.subagent },
-      };
+      return upsertSubagent(state, event.subagent);
+    }
     case 'context_compacted':
       // 上下文压缩：居中分隔条（回放 compacted 行同形态——不再只靠 UsageBar）
       return {
@@ -1487,6 +1492,9 @@ export type ChatAction =
   // 子代理列表回读装载（useSubagentSnapshots：GET 一次；空数组 = 会话无子代理，
   // 同时承担重进会话时清空旧 map 的语义——goal_loaded 先例同款）
   | { type: 'subagents_loaded'; subagents: SubagentSnapshot[] }
+  // 子代理快照单条 upsert（形态重构批：POST /subagents/{id}/cancel 落账回包
+  // 写回——空闲会话页无 SSE 通道时的唯一即时刷新路径，与 SSE 推送同值幂等）
+  | { type: 'subagent_upsert'; subagent: SubagentSnapshot }
   | { type: 'noop' };
 
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
@@ -1601,6 +1609,9 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       }
       return { ...state, subagents };
     }
+    case 'subagent_upsert':
+      // 单条 upsert（取消回包写回——与服务端事实快照同值幂等）
+      return upsertSubagent(state, action.subagent);
     case 'cancel_local': {
       // 本地打断兜底：in-flight 工具卡立即落 aborted（真实中断语义——用户主动
       // 打断非审批挂起），轮次头同步落 interrupted（run_interrupted SSE 可能

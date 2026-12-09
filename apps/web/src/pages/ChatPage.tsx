@@ -24,6 +24,7 @@ import { TurnNav, type TurnEntry } from '@/components/TurnNav';
 import { BoardNoticeBar } from '@/components/BoardNoticeBar';
 import { GoalCard } from '@/components/GoalCard';
 import { SubagentCard } from '@/components/SubagentCard';
+import { SubagentActivityPill } from '@/components/SubagentActivityPill';
 import { SubagentSessionPanel } from '@/components/SubagentSessionPanel';
 import { withInteractionPending } from '@/utils/interaction';
 import {
@@ -170,6 +171,31 @@ function ChatInner(props: { sessionId: string }) {
         ? (Object.values(state.subagents).find((s) => s.sessionId === childSessionId) ?? null)
         : null,
     [childSessionId, state.subagents],
+  );
+
+  // ── 活跃子代理聚合（形态重构批）：queued+running 快照派生（唯一事实源投影）
+  // + 逐个停止回调（POST cancel 落账回包 upsert——空闲会话页无 SSE 通道时的
+  // 唯一即时刷新路径，与 SSE 推送同值幂等；失败静默，钮恢复可重试，服务端
+  // 状态以 SSE/GET 兜底）
+  const activeSubagents = useMemo(
+    () =>
+      Object.values(state.subagents).filter(
+        (s) => s.status === 'queued' || s.status === 'running',
+      ),
+    [state.subagents],
+  );
+  const onCancelSubagent = useCallback(
+    (snap: SubagentSnapshot) =>
+      client
+        .httpFetch<SubagentSnapshot>(
+          `/api/sessions/${props.sessionId}/subagents/${encodeURIComponent(snap.id)}/cancel`,
+          { method: 'POST' },
+        )
+        .then((fresh) => dispatch({ type: 'subagent_upsert', subagent: fresh }))
+        .catch(() => {
+          // 失败静默（服务端事实源为准，SSE/GET 兜底）——列表面板钮恢复可重试
+        }),
+    [client, props.sessionId, dispatch],
   );
 
   // 审批等待态服务端恢复（架构断点修复）：pendingApproval 是 SSE 内存态，刷新即丢
@@ -486,9 +512,17 @@ function ChatInner(props: { sessionId: string }) {
       {/* goal 胶囊化（用户裁定：底部全宽通栏撤除——对齐参照实现形态）：装配
           移 Composer 工具行插槽（容量圆环左邻同区域）；能力位门控 + 判空逻辑
           原样，仅换挂载位 */}
-      {/* 子代理状态卡（subagent P3 Task 6）：capabilities 无 subagent 能力位
-          不挂载不回读；map 顺序按对象键序（回读 created_at 升序 / SSE upsert
-          就地更新），卡片挂消息流 map 渲染——树形聚合最小形态 */}
+      {/* 子代理状态卡（subagent P3 Task 6 + 形态重构批）：capabilities 无
+          subagent 能力位不挂载不回读；活跃聚合胶囊（queued+running 派生实时
+          ——点击弹列表面板逐个停止）+ 来源标注条目列表（map 按对象键序）挂
+          消息流尾部——树形聚合最小形态 */}
+      {subagentsEnabled && activeSubagents.length > 0 ? (
+        <SubagentActivityPill
+          active={activeSubagents}
+          onOpenTools={openSubagentPanel}
+          onCancel={onCancelSubagent}
+        />
+      ) : null}
       {subagentsEnabled
         ? Object.values(state.subagents).map((snap) => (
             <SubagentCard key={snap.id} subagent={snap} onOpenTools={openSubagentPanel} />

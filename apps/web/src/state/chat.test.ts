@@ -1938,6 +1938,28 @@ describe('applySseEvent 子代理三变体（协议 v4，subagent P3 Task 6）',
     const cleared = chatReducer(s, { type: 'subagents_loaded', subagents: [] });
     expect(Object.keys(cleared.subagents).length).toBe(0);
   });
+
+  // 形态重构批：POST /subagents/{id}/cancel 落账回包的单条 upsert（空闲会话页
+  // 无 SSE 通道时的唯一即时刷新路径——与 SSE 推送同值幂等，共用 upsert 辅助）
+  it('subagent_upsert_updates_entry：取消回包快照单条写回（同 id 幂等不追加）', () => {
+    let s = chatReducer(empty, {
+      type: 'subagents_loaded',
+      subagents: [snapSubagent({ id: 'sa-1', status: 'running' })],
+    });
+    s = chatReducer(s, {
+      type: 'subagent_upsert',
+      subagent: snapSubagent({ id: 'sa-1', status: 'cancelled', errorPreview: '用户停止' }),
+    });
+    expect(s.subagents['sa-1']?.status).toBe('cancelled');
+    expect(s.subagents['sa-1']?.errorPreview).toBe('用户停止');
+    // 同 id 单条目：upsert 不追加；其余条目不受影响
+    s = chatReducer(s, {
+      type: 'subagent_upsert',
+      subagent: snapSubagent({ id: 'sa-9', status: 'queued' }),
+    });
+    expect(Object.keys(s.subagents).length).toBe(2);
+    expect(s.subagents['sa-1']?.status).toBe('cancelled');
+  });
 });
 
 describe('chatReducer 会话切换过渡（P1 审计 #4）', () => {

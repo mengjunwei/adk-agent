@@ -134,11 +134,16 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
                 .patch(routes::goals::patch_goal)
                 .delete(routes::goals::delete_goal),
         )
-        // 子代理回读（subagent P3 Task 5：launches+adk_runs 事实源派生快照数组；
-        // 域未装配时端点兜底 404，见 routes::subagents 模块注释）
+        // 子代理回读与单代理取消（subagent P3 Task 5 + 形态重构批：launches+
+        // adk_runs 事实源派生快照数组 / POST cancel 逐代理停止——活跃列表面板
+        // 数据通道；域未装配时端点兜底 404，见 routes::subagents 模块注释）
         .route(
             "/api/sessions/{id}/subagents",
             get(routes::subagents::list_session_subagents),
+        )
+        .route(
+            "/api/sessions/{id}/subagents/{launch_id}/cancel",
+            post(routes::subagents::cancel_session_subagent),
         )
         // 审批回填（契约 A 唯一入口 AgentService::approve）、ask 文本回填与
         // 等待表只读列举（goal P2 Task 2：无人值守轮审批卡寻址键的 REST 兜底）

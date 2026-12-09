@@ -508,7 +508,6 @@ async fn subagent_tool_stats_covers_events_beyond_first_window() {
         input_tokens: None,
         output_tokens: None,
     });
-    let mut events = events;
     transcript
         .append(child, &mut events)
         .await
@@ -563,4 +562,165 @@ async fn subagent_tool_stats_covers_events_beyond_first_window() {
         "currentTool 取窗外尾部在途 call（头部 1000 窗下必为 None）：{:?}",
         stats.current_tool
     );
+}
+
+// ---------------------------------------------------------------------------
+// 单代理取消路由（形态重构批）：POST `/api/sessions/{id}/subagents/{launch_id}/
+// cancel` —— queued run 直接终态（回包 cancelled 快照）/ 未知 launch_id 上游
+// 错误面（502）/ 跨租户 404 防探测 / 域未装配 404
+// ---------------------------------------------------------------------------
+
+/// POST cancel 请求辅助（空 body——取消无载荷）。
+async fn cancel_subagent(
+    state: &http_api::state::AppState,
+    user: Uuid,
+    session: Uuid,
+    launch_id: &str,
+) -> axum::response::Response {
+    let app = http_api::build_router(state.clone());
+    let req = Request::post(format!(
+        "/api/sessions/{session}/subagents/{launch_id}/cancel"
+    ))
+    .header(
+        "authorization",
+        format!("Bearer {}", signed_access_token(user)),
+    )
+    .body(Body::empty())
+    .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    app.oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
+}
+
+/// launch 登记 + queued 首轮入队（取消用例的活跃夹具——host.cancel 可达形态）。
+async fn seed_active_subagent(
+    tenant: Uuid,
+    owner: Uuid,
+    session: Uuid,
+    rt: &SubagentRuntime,
+    runs: &Arc<dyn DurableRunStore>,
+    launch_id: &str,
+) {
+    let l = SubagentLaunch::new(
+        launch_id,
+        "tri",
+        "root",
+        SubagentParent::new(
+            tenant.to_string(),
+            owner.to_string(),
+            session.to_string(),
+            "root",
+        ),
+        "取消面任务",
+    );
+    let row =
+        subagent::launch_to_row(&l, tenant).unwrap_or_else(|e| panic!("launch_to_row 失败：{e}"));
+    rt.launches
+        .insert(&row)
+        .await
+        .unwrap_or_else(|e| panic!("launch 入库失败：{e}"));
+    let launch_value = serde_json::to_value(&l).unwrap_or_default();
+    runs.enqueue(
+        NewRun::new(
+            "tasks",
+            tenant.to_string(),
+            owner.to_string(),
+            "root",
+            serde_json::json!({ "text": "取消面任务", "subagent": launch_value }),
+        )
+        .with_session_id(l.session_id().to_string())
+        .with_concurrency_key(l.concurrency_key(), OnConflict::Enqueue),
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| panic!("首轮入队失败"));
+}
+
+#[tokio::test]
+async fn cancel_subagent_returns_cancelled_snapshot() {
+    let (state, tenant, owner, rt, runs) = state_with_subagents().await;
+    let session = insert_session(state.db.conn(), tenant, owner).await;
+    seed_active_subagent(tenant, owner, session, &rt, &runs, "sa-cancel-1").await;
+    // queued run 取消：request_cancel 直接终态——回包快照 status 翻 cancelled
+    let resp = cancel_subagent(&state, owner, session, "sa-cancel-1").await;
+    assert_eq!(resp.status(), StatusCode::OK, "取消命中应 200");
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 0, "信封 200：{json}");
+    assert_eq!(json["data"]["id"], "sa-cancel-1", "回包 id 寻址：{json}");
+    assert_eq!(
+        json["data"]["status"], "cancelled",
+        "queued 直接终态：{json}"
+    );
+    // 取消后回读列表：同 status（事实源现算一致——无第二份可漂移状态）
+    let resp = list_subagents(&state, owner, session).await;
+    let json = body_json(resp).await;
+    assert_eq!(
+        json["data"][0]["status"], "cancelled",
+        "GET 回读与 cancel 回包同源：{json}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_unknown_launch_maps_upstream_error() {
+    let (state, tenant, owner, _rt, _runs) = state_with_subagents().await;
+    let session = insert_session(state.db.conn(), tenant, owner).await;
+    // 未知 launch_id：host.cancel 落 subagent.not_found——经 upstream 同款映射
+    // 收敛（AppError::Upstream → 6001 → HTTP 502），与 list 失败面同口径
+    let resp = cancel_subagent(&state, owner, session, "sa-ghost").await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "未知 id 上游错误面");
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], 6001, "上游错误码：{json}");
+}
+
+#[tokio::test]
+async fn cancel_subagent_scoped_by_access() {
+    let (state, tenant, owner, rt, runs) = state_with_subagents().await;
+    let session = insert_session(state.db.conn(), tenant, owner).await;
+    seed_active_subagent(tenant, owner, session, &rt, &runs, "sa-cancel-3").await;
+    // 外租户用户 token：ensure_access 不命中 → 404 防探测（资源不可见口径与
+    // list 同源——不暴露会话存在性）
+    let foreign_tenant = Uuid::now_v7();
+    let foreign_user = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    db_entities::tenants::ActiveModel {
+        id: Set(foreign_tenant),
+        name: Set("sa-cancel-foreign".into()),
+        brand_ref: Set(None),
+        created_at: Set(now),
+    }
+    .insert(state.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造外租户失败: {e}"));
+    db_entities::users::ActiveModel {
+        id: Set(foreign_user),
+        tenant_id: Set(foreign_tenant),
+        username: Set(Some("sa-cancel-foreign-user".into())),
+        deleted_username: Set(None),
+        password_hash: Set("test-only".into()),
+        display_name: Set("外租户用户".into()),
+        is_admin: Set(false),
+        created_at: Set(now),
+        deleted_at: Set(None),
+    }
+    .insert(state.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造外租户用户失败: {e}"));
+    let resp = cancel_subagent(&state, foreign_user, session, "sa-cancel-3").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "跨租户 404 防探测");
+}
+
+#[tokio::test]
+async fn cancel_route_requires_subagents_runtime() {
+    // 域未装配（test_support 夹具恒 None——不 set_subagents）：端点兜底 404
+    let (state, tenant) = http_api::test_support::minimal_state().await;
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(state.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    let session = insert_session(state.db.conn(), tenant, tester.id).await;
+    let resp = cancel_subagent(&state, tester.id, session, "sa-any").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "域未装配兜底 404");
 }

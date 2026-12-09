@@ -325,3 +325,57 @@ fn accumulate_diff(
 fn subagents_disabled_fallback() -> Response {
     error_response(util::AppError::NotFound, &new_trace_id())
 }
+
+/// POST：取消单个子代理（形态重构批——前端活跃列表面板逐个停止的数据通道）。
+/// `host.cancel` 对 queued/waiting run 直接终态、running run 打标由 worker 下一
+/// checkpoint 收尾（DurableRunStore 既有语义）——回包是取消请求落账后的快照
+/// 现算（running 态可能尚未翻转，前端以 SSE subagent_finished 终态推送收敛）。
+/// 路径参数 launch_id 是子代理登记 id（快照 id 同值——非子会话 sessionId）。
+pub async fn cancel_session_subagent(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    Path((session_id, launch_id)): Path<(Uuid, String)>,
+) -> Response {
+    let Some(rt) = state.subagents.clone() else {
+        return subagents_disabled_fallback();
+    };
+    if let Err(e) = crate::routes::sessions::ensure_access(&state, &p, session_id).await {
+        return error_response(e, &new_trace_id());
+    }
+    // scope 三元组与 list 同口径（调用者 adk 身份——host.cancel 按 launches 行
+    // 归属四键寻址，异 scope 行不可达：subagent.not_found 错误面）
+    let scope = adk_core::SubagentScope::new(
+        p.tenant_id.to_string(),
+        p.user_id.to_string(),
+        session_id.to_string(),
+    );
+    let record = match rt.host.cancel(&scope, &launch_id).await {
+        Ok(record) => record,
+        Err(error) => {
+            return error_response(
+                util::AppError::Upstream(format!(
+                    "subagent cancel 失败：{} {}",
+                    error.code, error.message
+                )),
+                &new_trace_id(),
+            );
+        }
+    };
+    // 回包映射与 list 单条同源（launch 行补源 + stats——subagent_snapshot 单一
+    // 映射函数）；登记行缺失/重建失败落 404（写面单条回包无处跳过——list 的
+    // 单条跳过语义在单条回包面不可表达，登记先行不变式损坏属内部一致性损坏）
+    let row = rt.launches.get(&record.id).await.ok().flatten();
+    let Some(row) = row else {
+        tracing::warn!(subagent = %record.id, "launch 登记行缺失，cancel 回包落 404");
+        return error_response(util::AppError::NotFound, &new_trace_id());
+    };
+    let Ok(launch) = subagent::row_to_launch(&row) else {
+        tracing::warn!(subagent = %record.id, "launch 行重建失败，cancel 回包落 404");
+        return error_response(util::AppError::NotFound, &new_trace_id());
+    };
+    let stats = match rt.transcript.as_ref() {
+        Some(t) => subagent_tool_stats(t, &record).await,
+        None => None,
+    };
+    ok_json(subagent_snapshot(&record, &launch, stats))
+}
