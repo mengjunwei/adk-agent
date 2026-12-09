@@ -5,8 +5,10 @@ import {
   chatReducer,
   replayToItems,
   RUN_HELD_REASON,
-  stripContinuationDirective,
   stripGoalCompletePrefix,
+  stripGoalProtocolPrefix,
+  stripGoalVerdictPrefix,
+  stripUnattendedDirective,
   type ChatState,
 } from '@/state/chat';
 import type { EventDto, SseEvent, SubagentSnapshot } from '@/api/types';
@@ -2163,7 +2165,7 @@ describe('用户消息 timestamp（审计 P3 #22：轮次导航 title 时间段�
   });
 });
 
-describe('无人值守续跑指令剥离（追加批 B）', () => {
+describe('无人值守机制行剥离（追加批 B + R2-I1 校验轮）', () => {
   const directive = [
     '[Unattended continuation] Continue pursuing the following objective until it is complete or the budget is exhausted; do not invent new tasks.',
     'Objective: 测试目标文本',
@@ -2172,8 +2174,18 @@ describe('无人值守续跑指令剥离（追加批 B）', () => {
     'Continue executing.',
   ].join('\n');
 
+  // 校验轮 prompt 夹具（F1 verification_prompt 落库形态——crates/goal lifecycle.rs
+  // 同源结构：机制指令 + Objective + Progress 记账 + 上轮摘要 + GOAL_VERDICT 协议段）
+  const verification = [
+    '[Unattended verification round] Independently review whether the following objective has been achieved. Do NOT execute any new tasks or tool calls; only inspect the session context and the previous round result.',
+    'Objective: 测试目标文本',
+    'Progress: 480 tokens consumed; 520 tokens of budget remaining',
+    'Previous round result: 已完成三个子任务',
+    'You MUST start your final answer with either "GOAL_VERDICT: complete" (the objective is achieved, or it is confirmed impossible to advance further with the available tools) or "GOAL_VERDICT: incomplete" (the objective is not yet achieved and can still be advanced), followed by a one-sentence justification.',
+  ].join('\n');
+
   it('指令行剥离出 Objective 目标文本（user 气泡呈现目标而非机制文本）', () => {
-    expect(stripContinuationDirective(directive)).toBe('测试目标文本');
+    expect(stripUnattendedDirective(directive)).toBe('测试目标文本');
     // 回放侧整链：指令行落库 → user 气泡只显目标文本（机制段不外显）
     const events: EventDto[] = [
       {
@@ -2197,8 +2209,8 @@ describe('无人值守续跑指令剥离（追加批 B）', () => {
   });
 
   it('非指令行原样返回（普通用户输入零影响）', () => {
-    expect(stripContinuationDirective('帮我改代码')).toBe('帮我改代码');
-    expect(stripContinuationDirective('')).toBe('');
+    expect(stripUnattendedDirective('帮我改代码')).toBe('帮我改代码');
+    expect(stripUnattendedDirective('')).toBe('');
   });
 
   it('多行 objective 跨行捕获（评审 M-2 顺手修）：目标全文呈现非首行截断', () => {
@@ -2209,13 +2221,13 @@ describe('无人值守续跑指令剥离（追加批 B）', () => {
       'Progress: 320 tokens consumed; 680 tokens of budget remaining',
       'Continue executing.',
     ].join('\n');
-    expect(stripContinuationDirective(multiline)).toBe(
+    expect(stripUnattendedDirective(multiline)).toBe(
       '第一行目标：修复构建\n第二行目标：回归全量测试',
     );
   });
 
   it('指令行缺 Objective 段（格式漂移防御）→ 空串整行不渲染，机制文本零泄漏', () => {
-    const stripped = stripContinuationDirective(
+    const stripped = stripUnattendedDirective(
       '[Unattended continuation] Continue pursuing the following objective.',
     );
     expect(stripped).toBe('');
@@ -2225,6 +2237,25 @@ describe('无人值守续跑指令剥离（追加批 B）', () => {
         kind: 'message',
         role: 1,
         text: '[Unattended continuation] Continue pursuing the following objective.',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:00Z',
+      },
+    ];
+    expect(replayToItems(events)).toHaveLength(0);
+  });
+
+  it('校验轮指令行整行剥离不渲染（R2-I1：Objective 与上一执行轮重复，判定语义由 GOAL_VERDICT 行承载）', () => {
+    // 裁量：校验轮是独立判定步骤——复核 prompt 的 Objective 与上一执行轮相同
+    // （渲染即重复无新信息），整行剥离走"无可呈现内容不渲染"路径，机制文本零泄漏
+    expect(stripUnattendedDirective(verification)).toBe('');
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 1,
+        text: verification,
         meta: null,
         inputTokens: null,
         outputTokens: null,
@@ -2344,6 +2375,169 @@ describe('GOAL_COMPLETE 协议前缀剥离（评审 I-4：assistant 气泡双通
     expect(last?.kind).toBe('message');
     if (last?.kind === 'message') {
       expect(last.text).toBe('目标已达成，无待办事项');
+    }
+  });
+});
+
+describe('GOAL_VERDICT 协议前缀剥离（R2-I1：校验轮 assistant 气泡双通道）', () => {
+  it('剥前缀与判定词显一句话理由；非前缀/空串原样（保留字面量零误伤）', () => {
+    expect(stripGoalVerdictPrefix('GOAL_VERDICT: complete 目标已达成，全部子任务通过复核。')).toBe(
+      '目标已达成，全部子任务通过复核。',
+    );
+    expect(stripGoalVerdictPrefix('GOAL_VERDICT: incomplete 还有两个子任务未完成。')).toBe(
+      '还有两个子任务未完成。',
+    );
+    expect(stripGoalVerdictPrefix('GOAL_VERDICT: not_complete 判定词变体随前缀剥')).toBe(
+      '判定词变体随前缀剥',
+    );
+    // 纯判定行（剥后空）——回放经空气泡守卫不渲染
+    expect(stripGoalVerdictPrefix('GOAL_VERDICT: complete')).toBe('');
+    expect(stripGoalVerdictPrefix('GOAL_VERDICT:')).toBe('');
+    // 普通正文原样
+    expect(stripGoalVerdictPrefix('普通回复正文')).toBe('普通回复正文');
+    expect(stripGoalVerdictPrefix('')).toBe('');
+    // 前缀非开头的正文提及不剥（避免误吞正文——保守锚定开头）
+    expect(stripGoalVerdictPrefix('结论：GOAL_VERDICT: complete 非开头')).toBe(
+      '结论：GOAL_VERDICT: complete 非开头',
+    );
+  });
+
+  it('放宽变体（与后端 goal_verdict 容错同口径）：大小写/加粗/代码栅栏同剥', () => {
+    expect(stripGoalVerdictPrefix('goal_verdict: complete 小写变体')).toBe('小写变体');
+    expect(stripGoalVerdictPrefix('Goal_Verdict: Incomplete 大小写混合')).toBe('大小写混合');
+    expect(stripGoalVerdictPrefix('**GOAL_VERDICT:** complete 粗体变体')).toBe('粗体变体');
+    expect(stripGoalVerdictPrefix('```GOAL_VERDICT: complete 栅栏变体')).toBe('栅栏变体');
+    // 判定词后的分隔符（后端分词分隔符族）一并清——理由正文首字符干净呈现
+    expect(stripGoalVerdictPrefix('GOAL_VERDICT: complete. 理由紧跟标点')).toBe('理由紧跟标点');
+  });
+
+  it('统一入口 stripGoalProtocolPrefix：两族前缀互斥分流（C/V 第 6 字符分叉）', () => {
+    expect(stripGoalProtocolPrefix('GOAL_COMPLETE: 宣告摘要')).toBe('宣告摘要');
+    expect(stripGoalProtocolPrefix('GOAL_VERDICT: complete 复核理由')).toBe('复核理由');
+    // 非前缀文本原样
+    expect(stripGoalProtocolPrefix('普通正文')).toBe('普通正文');
+  });
+
+  it('回放通道：校验轮 assistant 行剥前缀与判定词显理由，机器协议文本零泄漏', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 2,
+        text: 'GOAL_VERDICT: complete 目标已达成，全部子任务通过复核。',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:00Z',
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items).toHaveLength(1);
+    const msg = items[0];
+    expect(msg?.kind).toBe('message');
+    if (msg?.kind === 'message') {
+      expect(msg.text).toBe('目标已达成，全部子任务通过复核。');
+      expect(msg.text).not.toContain('GOAL_VERDICT');
+      expect(msg.text).not.toContain('complete');
+    }
+  });
+
+  it('回放通道：纯判定行（剥后空）不渲染（空气泡守卫）', () => {
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 2,
+        text: 'GOAL_VERDICT: incomplete',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:00Z',
+      },
+    ];
+    expect(replayToItems(events)).toHaveLength(0);
+  });
+
+  it('回放通道：校验轮整链（user 指令行 + assistant 判定行）——指令行不渲染、判定行只显理由', () => {
+    const verification = [
+      '[Unattended verification round] Independently review whether the following objective has been achieved.',
+      'Objective: 测试目标文本',
+      'Progress: 480 tokens consumed',
+    ].join('\n');
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 1,
+        text: verification,
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'message',
+        role: 2,
+        text: 'GOAL_VERDICT: incomplete 目标尚未达成，还差集成测试。',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T08:30:05Z',
+      },
+    ];
+    const items = replayToItems(events);
+    // user 指令行整行剥离不渲染——只剩 assistant 判定行剥后理由
+    expect(items).toHaveLength(1);
+    const msg = items[0];
+    expect(msg?.kind).toBe('message');
+    if (msg?.kind === 'message') {
+      expect(msg.role).toBe('assistant');
+      expect(msg.text).toBe('目标尚未达成，还差集成测试。');
+    }
+  });
+
+  it('流式通道：前缀与判定词逐帧成形期间不闪现协议字符，完整命中后剥净显理由', () => {
+    // 逐字符 delta 注入校验轮判定（前缀 + 判定词跨帧到达——真实流式形态）
+    const pieces = ['GOAL', '_VER', 'DICT', ': comp', 'lete 目标已达成'];
+    let s = empty;
+    for (const piece of pieces) {
+      s = applySseEvent(s, { type: 'text_delta', delta: piece });
+      const last = s.items[s.items.length - 1];
+      // 每一帧都不出现不完整协议字符/判定词（待定期隐藏，无 GOAL_/comp 闪现）
+      if (last?.kind === 'message') {
+        expect(last.text.startsWith('G')).toBe(false);
+        expect(last.text).not.toContain('GOAL_');
+        expect(last.text).not.toContain('comp');
+      }
+    }
+    const last = s.items[s.items.length - 1];
+    expect(last?.kind === 'message').toBe(true);
+    if (last?.kind === 'message') {
+      expect(last.text).toBe('目标已达成');
+      expect(last.text).not.toContain('GOAL_VERDICT');
+      expect(last.text).not.toContain('complete');
+    }
+  });
+
+  it('流式通道：普通文本逐帧原样聚合（两族前缀判定失配零影响）', () => {
+    let s = empty;
+    for (const piece of ['复', '核', '结', '论']) {
+      s = applySseEvent(s, { type: 'text_delta', delta: piece });
+    }
+    const last = s.items[s.items.length - 1];
+    if (last?.kind === 'message') expect(last.text).toBe('复核结论');
+  });
+
+  it('流式通道：首帧即完整判定行+理由（单帧形态）剥前缀与判定词显理由', () => {
+    const s = applySseEvent(empty, {
+      type: 'text_delta',
+      delta: 'GOAL_VERDICT: incomplete 目标尚未达成，还差集成测试。',
+    });
+    const last = s.items[s.items.length - 1];
+    expect(last?.kind === 'message').toBe(true);
+    if (last?.kind === 'message') {
+      expect(last.text).toBe('目标尚未达成，还差集成测试。');
     }
   });
 });

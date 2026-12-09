@@ -246,15 +246,22 @@ function nextId(prefix: string): string {
 export const RUN_HELD_REASON = '等待审批确认';
 
 /**
- * 无人值守续跑指令行剥离（追加批 B）：goal worker 每轮续跑的 user turn 是内部
- * 机制文本（"[Unattended continuation] Continue pursuing..." 续跑指令 + token
- * 记账 + 完成协议说明），直出会以 user 气泡泄漏内部机制（真机受影响会话
- * 01a25550 等三例）。识别前缀取 `Objective: ` 行的目标文本呈现——"这轮在追
- * 什么目标"的可见性保留；进度/协议等机制段不外显。返回空串 = 无可呈现内容
- * （指令行缺 Objective 段的格式漂移防御——机制行整行不渲染，绝不泄漏原文）。
- * 非指令行原样返回（普通用户输入零影响）。
+ * 无人值守机制行剥离（追加批 B；R2-I1 扩展校验轮形态）：goal worker 的内部
+ * 机制 user turn 直出会以 user 气泡泄漏机制文本。两类形态分治：
+ * - 续跑指令（"[Unattended continuation] Continue pursuing..." 续跑指令 + token
+ *   记账 + 完成协议说明，真机受影响会话 01a25550 等三例）：识别前缀取
+ *   `Objective: ` 行的目标文本呈现——"这轮在追什么目标"的可见性保留；进度/
+ *   协议等机制段不外显。返回空串 = 无可呈现内容（指令行缺 Objective 段的格式
+ *   漂移防御——机制行整行不渲染，绝不泄漏原文）。
+ * - 校验轮指令（"[Unattended verification round] ..."，F1 引入）：独立判定
+ *   步骤的复核 prompt（复核指令 + 预算态 + GOAL_VERDICT 协议说明）——Objective
+ *   与上一执行轮相同（渲染即重复无新信息），判定语义由其后 assistant 的
+ *   GOAL_VERDICT 行承载，整行剥离不渲染（R2-I1 裁量）。
+ * 非机制行原样返回（普通用户输入零影响）。
  */
-export function stripContinuationDirective(text: string): string {
+export function stripUnattendedDirective(text: string): string {
+  // 校验轮 prompt（R2-I1）：整行剥离——回放侧经"无可呈现内容不渲染"路径跳过
+  if (text.startsWith('[Unattended verification round]')) return '';
   if (!text.startsWith('[Unattended continuation]')) return text;
   // Objective 段捕获（评审 M-2 顺手修）：objective 直插不转义换行（continuation
   // prompt 侧事实），多行目标此前被单行 `.+` 截断为首行。改跨行捕获至下一机制段
@@ -289,14 +296,73 @@ export function stripGoalCompletePrefix(text: string): string {
   return text.slice(m[0].length).trimStart();
 }
 
+/** 校验轮判定协议前缀（F1；R2-I1 前端剥离面）——与后端 goal crate lifecycle
+ * 的 GOAL_VERDICT_PREFIX 常量同源字面量（前端无共享通道，注释锚定）。 */
+export const GOAL_VERDICT_PREFIX = 'GOAL_VERDICT:';
+
+/** 协议前缀检测规范化（GOAL_VERDICT，与后端 goal_verdict 容错面对齐）：trim
+ * 前导空白 + 剥代码栅栏（``` 模型偶发包裹——后端 trim_matches('`') 同口径）+
+ * 剥 markdown 加粗（**GOAL_VERDICT:** 变体）+ 大小写不敏感。保守方向不变——
+ * 仍锚定文本开头，不做全文搜索。 */
+const GOAL_VERDICT_DETECT = /^\s*`{0,3}\s*\*{0,2}\s*goal_verdict:\s*\*{0,2}\s*/i;
+
+/** 判定词族（后端 goal_verdict 同源白名单）：前缀后继首个 token 是协议判定词
+ * （complete/incomplete 变体），机器文本非人类可读内容，随前缀一并剥。词边界
+ * \b 防截断误吞（completedxyz 不算）。数组为正则与流式待定判定的单一事实源。 */
+const GOAL_VERDICT_WORDS = ['not_completed', 'not_complete', 'completed', 'incomplete', 'complete'];
+
+const GOAL_VERDICT_WORD = new RegExp(
+  `^(?:${GOAL_VERDICT_WORDS.join('|')})\\b[\\s,.:;，。：；]*`,
+  'i',
+);
+
 /**
- * 流式期前缀待定判定：累积文本规范化（剥前导空白/**、小写）后是完整前缀的真
- * 前缀（含前缀本身）→ true——协议字符仍在逐帧成形，显示为空串防逐字符闪现；
- * 一旦超出（失配或带摘要）按 stripGoalCompletePrefix 剥离/原样显示。
+ * GOAL_VERDICT 协议前缀剥离（R2-I1）：校验轮（F1，verify_every_rounds 默认 5
+ * 即触发）assistant 应答 `GOAL_VERDICT: complete/incomplete 一句话理由` 经
+ * Runner 落库 assistant 行（回放通道）与 text_delta（实时流式，防御性同构——
+ * 当前 forwarder 不转发文本类变体）双通道呈现——协议前缀与判定词是机器文本，
+ * 剥后剩余一句话理由呈现（宣告语义保留）；纯判定行（剥后空）经空气泡守卫
+ * 不渲染。非前缀文本原样返回（保留字面量，普通 assistant 内容零影响）。
  */
-function isPendingGoalCompletePrefix(text: string): boolean {
+export function stripGoalVerdictPrefix(text: string): string {
+  const m = text.match(GOAL_VERDICT_DETECT);
+  if (!m) return text;
+  return text.slice(m[0].length).replace(GOAL_VERDICT_WORD, '').trimStart();
+}
+
+/**
+ * goal 协议前缀统一剥离（保留字族，I-4 GOAL_COMPLETE + R2-I1 GOAL_VERDICT）：
+ * 两个前缀在第 6 字符分叉（C/V）互斥，先试 GOAL_COMPLETE 再试 GOAL_VERDICT。
+ * 流式与回放双通道同函数同口径（单一实现防漂移）。
+ */
+export function stripGoalProtocolPrefix(text: string): string {
+  const viaComplete = stripGoalCompletePrefix(text);
+  if (viaComplete !== text) return viaComplete;
+  return stripGoalVerdictPrefix(text);
+}
+
+/**
+ * 流式期前缀待定判定（保留字族）：累积文本规范化后是任一协议前缀的真前缀
+ * （含前缀本身）→ true——协议字符仍在逐帧成形，显示为空串防逐字符闪现
+ * （GOAL_/GOAL_C/GOAL_V 共享前缀段两族同隐藏）；GOAL_VERDICT 判定词成形期
+ * （前缀已完整、判定词是白名单词的真前缀——complete 的 comp 帧）同隐藏。
+ * 一旦超出（失配或带正文）按 stripGoalProtocolPrefix 剥离/原样显示。
+ */
+function isPendingGoalProtocolPrefix(text: string): boolean {
   const norm = text.replace(/^\s*\*{0,2}\s*/, '').toLowerCase();
-  return GOAL_COMPLETE_PREFIX.toLowerCase().startsWith(norm);
+  if (
+    GOAL_COMPLETE_PREFIX.toLowerCase().startsWith(norm) ||
+    GOAL_VERDICT_PREFIX.toLowerCase().startsWith(norm)
+  ) {
+    return true;
+  }
+  // 冒号后空白/分隔符归一（对齐 GOAL_VERDICT_DETECT 的 \s* 剥离——norm 是原始
+  // 累积小写，不经 detect 正则的冒号后空白吞噬）
+  const rest = norm.slice(GOAL_VERDICT_PREFIX.length).replace(/^[\s,.:;，。：；]+/, '');
+  return (
+    norm.startsWith(GOAL_VERDICT_PREFIX.toLowerCase()) &&
+    GOAL_VERDICT_WORDS.some((w) => w.startsWith(rest))
+  );
 }
 
 /**
@@ -503,12 +569,13 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       // 与回放不一致用户差评）。渲染层已撤思考标签（MessageBubble 不再挂
       // ThinkingNote/ThinkingDetails），"thinking 侵入正文 item"的原始危害已
       // 不存在——数据聚合优先，实时与回放同形。
-      // GOAL_COMPLETE 前缀处理（评审 I-4）：原始累积存 prefixHold（text 在隐藏
-      // 帧会被清空不能当累积源），待定期显示空串（协议字符不逐帧闪现），完整
-      // 前缀命中即剥前缀显摘要；失配清 hold 原样显示
+      // GOAL 协议前缀处理（评审 I-4 GOAL_COMPLETE + R2-I1 GOAL_VERDICT 保留字族）：
+      // 原始累积存 prefixHold（text 在隐藏帧会被清空不能当累积源），待定期显示
+      // 空串（协议字符不逐帧闪现），完整前缀命中即剥前缀显摘要/理由；失配清
+      // hold 原样显示
       if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
         const raw = (last.prefixHold ?? last.text) + event.delta;
-        if (isPendingGoalCompletePrefix(raw)) {
+        if (isPendingGoalProtocolPrefix(raw)) {
           // 仍在待定期（真前缀/完整前缀刚成形）：隐藏显示，原始累积入 hold
           const items = state.items.slice(0, -1).concat({ ...last, text: '', prefixHold: raw });
           return { ...state, items };
@@ -516,12 +583,12 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         // 判定完成（失配原样 / 完整命中剥离）：清 hold，text 即最终显示文本
         const items = state.items
           .slice(0, -1)
-          .concat({ ...last, text: stripGoalCompletePrefix(raw), prefixHold: undefined });
+          .concat({ ...last, text: stripGoalProtocolPrefix(raw), prefixHold: undefined });
         return { ...state, items };
       }
       const raw = event.delta;
       const items = state.items.concat(
-        isPendingGoalCompletePrefix(raw)
+        isPendingGoalProtocolPrefix(raw)
           ? {
               kind: 'message',
               id: nextId('m'),
@@ -534,7 +601,7 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
               kind: 'message',
               id: nextId('m'),
               role: 'assistant',
-              text: stripGoalCompletePrefix(raw),
+              text: stripGoalProtocolPrefix(raw),
               streaming: true,
             },
       );
@@ -1091,9 +1158,10 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     switch (ev.kind) {
       case 'message': {
         if (ev.role === 1) {
-          // 无人值守续跑指令剥离（追加批 B）：goal worker 续跑 user turn 的内部
-          // 机制文本 → 目标文本单行呈现；无可呈现内容（含空行）不渲染不冲刷挂起面
-          const userText = stripContinuationDirective(ev.text ?? '');
+          // 无人值守机制行剥离（追加批 B 续跑指令 + R2-I1 校验轮指令）：goal
+          // worker 内部机制 user turn → 续跑轮取目标文本单行呈现、校验轮整行
+          // 剥离；无可呈现内容（含空行）不渲染不冲刷挂起面
+          const userText = stripUnattendedDirective(ev.text ?? '');
           if (!userText.trim()) break;
           // user 气泡前的挂起 thinking 无宿主（thinking 恒属于其后 assistant）——丢弃；
           // 挂起叙述（codec 行伴随正文）在 user 行前仍 flush 渲染（防丢内容）
@@ -1108,10 +1176,11 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             timestamp: ev.createdAt,
           });
         } else if (ev.role === 2) {
-          // GOAL_COMPLETE 协议前缀剥离（评审 I-4 回放通道）：goal 宣告轮 assistant
-          // 落库行剥前缀显一句话摘要（与流式 text_delta 同函数同口径）；剥后空
-          // （纯前缀行）与占位句一律不渲染
-          const text = stripGoalCompletePrefix(ev.text ?? '');
+          // GOAL 协议前缀剥离（评审 I-4 GOAL_COMPLETE + R2-I1 GOAL_VERDICT
+          // 回放通道）：goal 宣告轮/校验轮 assistant 落库行剥前缀显一句话
+          // 摘要/理由（与流式 text_delta 同函数同口径）；剥后空（纯前缀行/
+          // 纯判定行）与占位句一律不渲染
+          const text = stripGoalProtocolPrefix(ev.text ?? '');
           // 占位句历史行过滤（"Tool confirmation required for ..."——后端抑制只管新增）
           if (isPlaceholderConfirmation(text)) break;
           // codec 行叙述去重：紧随 message 行同文本 → 丢叙述保留 message 行；
