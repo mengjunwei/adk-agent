@@ -70,7 +70,7 @@ function makeClient(opts?: { subagents?: SubagentSnapshot[]; childEvents?: unkno
           nextCursor: null,
         };
       }
-      if (path === '/api/sessions/c1/events?cursor=') return opts?.childEvents ?? CHILD_EVENTS;
+      if (path === '/api/sessions/c1/events?cursor=&limit=200') return opts?.childEvents ?? CHILD_EVENTS;
       if (path.endsWith('/subagents')) return opts?.subagents ?? [snap({})];
       if (path.endsWith('/approvals')) return { approvals: [] };
       if (path.endsWith('/goal')) return {};
@@ -140,7 +140,7 @@ describe('ChatPage 子代理分屏', () => {
     renderChat(client, '/sessions/s-1?child=subagent-c1');
     await waitFor(() => expect(screen.getByTestId('subagent-panel')).toBeInTheDocument());
     // 子会话 events 请求剥 subagent- 前缀（带前缀 404 实证规避）
-    expect(paths).toContain('/api/sessions/c1/events?cursor=');
+    expect(paths).toContain('/api/sessions/c1/events?cursor=&limit=200');
     // 子会话工具流 + 报告全文在面板内渲染（replayToItems 同管线）
     await waitFor(() => expect(screen.getByText('子代理报告全文：根因是版本冲突。')).toBeInTheDocument());
     // URL 刷新保持（query 原样保留）
@@ -154,7 +154,7 @@ describe('ChatPage 子代理分屏', () => {
       if (path === '/api/health') return { capabilities: ['subagent'] };
       if (path.endsWith('/api/sessions/s-1')) return { id: 's-1', title: '父会话' };
       if (path === '/api/sessions/s-1/events?cursor=') return { items: [], nextCursor: null };
-      if (path === '/api/sessions/c1/events?cursor=') return CHILD_EVENTS;
+      if (path === '/api/sessions/c1/events?cursor=&limit=200') return CHILD_EVENTS;
       if (path.endsWith('/subagents')) {
         // 慢回包：面板先挂（兜底名），随后快照就位
         pending.push(
