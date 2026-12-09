@@ -108,9 +108,11 @@ describe('ChatPage 子代理分屏', () => {
   it('opens_split_on_tools_click：点工具流入口开右栏面板，URL 写 ?child=<快照 sessionId>', async () => {
     const { client } = makeClient();
     renderChat(client);
-    // 子代理卡经 capabilities+GET 回读装载出现
+    // 子代理行式条目经 capabilities+GET 回读装载出现
     await waitFor(() => expect(screen.getByTestId('subagent-card')).toBeInTheDocument());
     expect(screen.queryByTestId('subagent-panel')).toBeNull();
+    // 点行展开（工具流入口收进展开体——形态重构批）→ 点入口开分屏
+    fireEvent.click(screen.getByTestId('subagent-head'));
     // 点工具流入口（分屏触发——撤跳页/新标签后的回调链路）
     fireEvent.click(screen.getByTestId('subagent-session-link'));
     // 右栏面板出现（头部名称来自快照），URL query 同步
