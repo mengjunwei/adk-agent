@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { UiItem } from '@/state/chat';
-import { deriveRenderItems, formatWorkDuration } from '@/utils/chatFlow';
+import { deriveRenderItems, formatWorkDuration, type SegWrap } from '@/utils/chatFlow';
 import { MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
@@ -54,6 +54,24 @@ function ErrorActions(props: { message: string; code: number; running?: boolean;
         </button>
       ) : null}
     </span>
+  );
+}
+
+/** 轮次段容器包装（轮次段聚合呈现批）：段内行统一套左边框竖线 + 缩进——
+ * 轻量分组感（对齐参照 section 形态，不做重卡片）。虚拟化逐行渲染下每行
+ * 各画 border-l（同色同位）视觉连成一条竖线；first 行 pt、last 行 pb 收口。
+ * wrap 缺席（lead 区/无头旧会话）原样透传——平铺形态零破坏。 */
+function SegBox(props: { wrap?: SegWrap; children: ReactNode }) {
+  if (!props.wrap) return <>{props.children}</>;
+  const { first, last } = props.wrap;
+  return (
+    <div
+      data-testid="turn-seg-row"
+      data-segkey={props.wrap.segKey}
+      className={`ml-3 border-l-2 border-[var(--border)] pl-3 ${first ? 'pt-0.5' : ''} ${last ? 'pb-1' : ''}`}
+    >
+      {props.children}
+    </div>
   );
 }
 
@@ -470,25 +488,29 @@ export function MessageList(props: {
             >
               <EnterGate animate={animate} delay={delay}>
                 {row.kind === 'toolGroup' ? (
-                  <ToolCallGroup items={row.items} />
+                  <SegBox wrap={row.wrap}>
+                    <ToolCallGroup items={row.items} />
+                  </SegBox>
                 ) : (
-                  <Row
-                    item={item as UiItem}
-                    busy={props.interactionBusy}
-                    running={props.running}
-                    onDecision={
-                      callId && decisionCb
-                        ? (allow, remember) => decisionCb(callId, allow, remember)
-                        : undefined
-                    }
-                    onAnswer={
-                      callId && answerCb
-                        ? (answer, opts) => answerCb(callId, answer, opts)
-                        : undefined
-                    }
-                    onErrorRetry={props.onErrorRetry}
-                    onOpenSubagentEntry={props.onOpenSubagentEntry}
-                  />
+                  <SegBox wrap={row.wrap}>
+                    <Row
+                      item={row.item}
+                      busy={props.interactionBusy}
+                      running={props.running}
+                      onDecision={
+                        callId && decisionCb
+                          ? (allow, remember) => decisionCb(callId, allow, remember)
+                          : undefined
+                      }
+                      onAnswer={
+                        callId && answerCb
+                          ? (answer, opts) => answerCb(callId, answer, opts)
+                          : undefined
+                      }
+                      onErrorRetry={props.onErrorRetry}
+                      onOpenSubagentEntry={props.onOpenSubagentEntry}
+                    />
+                  </SegBox>
                 )}
               </EnterGate>
             </div>

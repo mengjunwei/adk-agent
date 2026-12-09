@@ -113,3 +113,66 @@ describe('formatWorkDuration（Z3 轮次头时长）', () => {
     expect(formatWorkDuration(Number.NaN)).toBe('1 秒内');
   });
 });
+
+describe('deriveRenderItems 轮次段切分派生（轮次段聚合呈现批）', () => {
+  function head(id: string, state: 'running' | 'done' = 'done'): UiItem {
+    return { kind: 'turn_head', id, state, ...(state === 'done' ? { durationMs: 45_000 } : {}) };
+  }
+
+  it('turn_head 开段：段头行 first wrap，段内行 wrap 标注 segKey/首末', () => {
+    const items = [msg('u1', 'user', '问'), head('th1'), tool('t1', 'shell'), msg('a1', 'assistant', '答'), tool('t2', 'read_file')];
+    const out = deriveRenderItems(items);
+    // lead：user 行无 wrap
+    expect(out[0]).toMatchObject({ kind: 'single', key: 'u1' });
+    expect(out[0]?.kind === 'single' && out[0].wrap).toBeUndefined();
+    // 段头行（first、非 last——段内有行）
+    const headRow = out[1];
+    expect(headRow?.kind === 'single' && headRow.item.kind === 'turn_head').toBe(true);
+    expect(headRow?.kind === 'single' && headRow.wrap).toEqual({ segKey: 'th1', first: true, last: false });
+    // 段内行 wrap.segKey 一致（t2 与 a1 相邻折叠为组——组也带 wrap）
+    const rest = out.slice(2);
+    expect(rest.every((r) => r.wrap?.segKey === 'th1')).toBe(true);
+    expect(rest[0]?.wrap?.first).toBe(true);
+    expect(rest[rest.length - 1]?.wrap?.last).toBe(true);
+  });
+
+  it('多段切分：下一个 turn_head 开新段（run_finished 不关段）', () => {
+    const items = [
+      head('th1'),
+      tool('t1', 'shell'),
+      msg('n1', 'user', '[sub-agent a (id) completed · run r] 通知'),
+      head('th2', 'running'),
+      tool('t2', 'read_file'),
+    ];
+    const out = deriveRenderItems(items);
+    const segKeys = out.map((r) => r.wrap?.segKey);
+    // th1 段含 t1 + 通知行（段延伸），th2 段含 t2
+    expect(segKeys.slice(0, 3)).toEqual(['th1', 'th1', 'th1']);
+    expect(segKeys.slice(3)).toEqual(['th2', 'th2']);
+  });
+
+  it('无 turn_head 旧会话零破坏：所有行无 wrap（平铺形态原样）', () => {
+    const items = [tool('t1', 'shell'), tool('t2', 'read_file'), msg('a1', 'assistant', '答')];
+    const out = deriveRenderItems(items);
+    expect(out.every((r) => r.wrap === undefined)).toBe(true);
+    expect(out).toHaveLength(2); // t1+t2 折叠组 + 答气泡
+  });
+
+  it('段内噪声过滤后 first/last 以可视行序判定', () => {
+    const items = [head('th1'), tool('t1', 'env_probe'), tool('t2', 'shell'), tool('t3', 'read_file')];
+    const out = deriveRenderItems(items);
+    // 段头 + t2/t3 折叠组（env_probe 过滤）；组 wrap: first=true（可视首行）、last=true（可视末行）
+    expect(out).toHaveLength(2);
+    const group = out[1];
+    expect(group?.kind).toBe('toolGroup');
+    expect(group?.wrap).toEqual({ segKey: 'th1', first: true, last: true });
+  });
+
+  it('空段（头后紧跟头）段头 last wrap=true', () => {
+    const items = [head('th1'), head('th2', 'running'), tool('t1', 'shell')];
+    const out = deriveRenderItems(items);
+    expect(out).toHaveLength(3);
+    expect(out[0]?.wrap).toEqual({ segKey: 'th1', first: true, last: true });
+    expect(out[1]?.wrap).toEqual({ segKey: 'th2', first: true, last: false });
+  });
+});
