@@ -49,9 +49,9 @@ export function useStatusCapsules(): StatusCapsulesContextValue | null {
   return useContext(StatusCapsulesContext);
 }
 
-/** label 收缩白名单（参照同款——仅窄屏类 id 参与：goal/activity；数字计数类
- * label 收缩后胶囊失去信息量，不值得隐）。 */
-const SHRINKABLE_IDS = ['activity', 'goal'];
+/** label 收缩白名单（参照同款——仅计数/工具类 id 参与：activity；goal 摘要
+ * 不收缩（恒 truncate 单行呈现——长目标信息量必须保住，参照白名单不含 goal）。 */
+const SHRINKABLE_IDS = ['activity'];
 
 /**
  * 胶囊组容器（composer 上沿并排位的布局壳 + 互斥单开 + label 收缩测量）：
@@ -293,7 +293,7 @@ export function StatusCapsule(props: StatusCapsuleProps) {
               className={
                 hidden
                   ? 'pointer-events-none invisible absolute w-max whitespace-nowrap'
-                  : 'min-w-0 overflow-hidden text-left'
+                  : 'min-w-0 truncate text-left'
               }
             >
               {label}
