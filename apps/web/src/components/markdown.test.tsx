@@ -292,3 +292,42 @@ describe('Markdown 流式逐词浮现（参照 streamingReveal）', () => {
     expect(marks(container)).toEqual(['运:new', '行:new', '：:new']);
   });
 });
+
+// ---- 数学公式（@streamdown/math · KaTeX）+ Mermaid 图（@streamdown/mermaid） ----
+
+describe('Markdown 数学公式（@streamdown/math · KaTeX）', () => {
+  it('行内公式 $...$ 渲染 .katex（不残留 $ 定界符）', () => {
+    const { container } = render(<Markdown>{'质能方程 $E = mc^2$ 成立'}</Markdown>);
+    expect(container.querySelector('.katex')).not.toBeNull();
+    expect(container.textContent).not.toContain('$');
+  });
+
+  it('块级公式 $$...$$ 渲染 .katex-display', () => {
+    const { container } = render(
+      <Markdown>{'$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$'}</Markdown>,
+    );
+    expect(container.querySelector('.katex-display')).not.toBeNull();
+    expect(container.querySelector('.katex-error')).toBeNull();
+  });
+
+  it('流式期公式内部不做逐词浮现（.katex 内无 reveal 包裹）', () => {
+    const { container } = render(<Markdown streaming>{'质能方程 $E = mc^2$ 成立'}</Markdown>);
+    const katex = container.querySelector('.katex');
+    expect(katex).not.toBeNull();
+    expect(katex?.querySelectorAll('[data-zcode-reveal]')).toHaveLength(0);
+  });
+});
+
+describe('Markdown Mermaid 图（@streamdown/mermaid）', () => {
+  const DIAGRAM = '```mermaid\ngraph LR\n  A --> B\n```';
+  it('mermaid 块走 Streamdown 图表卡片（不走我们的代码块卡片；下载按 ZCode 面板关闭）', () => {
+    const { container } = render(<Markdown>{DIAGRAM}</Markdown>);
+    // 我们的代码块卡片不出（无「自动换行」钮——那是 MdCodeBlock 的专属操作）
+    expect(screen.queryByRole('button', { name: '自动换行' })).toBeNull();
+    // 图表卡片（jsdom 里 Mermaid 渲染异步进行——先呈装载骨架卡）：源码不以
+    // 代码块形态铺出，卡片容器（带转圈的骨架）在位；头部语言标签与操作
+    // （放大查看 / 复制源码）经真机核对，jsdom 异步态不锁
+    expect(container.textContent).not.toContain('graph LR');
+    expect(container.querySelector('.border-border .animate-spin')).not.toBeNull();
+  });
+});

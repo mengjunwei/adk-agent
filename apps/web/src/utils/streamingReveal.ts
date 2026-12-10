@@ -59,8 +59,22 @@ interface RevealState {
   pendingSchedules: Map<string, RevealSchedule>;
 }
 
-/** 内部整段跳过的标签（代码块 / SVG / 公式）。 */
+/** 内部整段跳过的标签（代码块 / SVG / math 元素）。 */
 const SKIP_TAGS = new Set(['pre', 'svg', 'math']);
+
+/** 公式容器整段跳过：remark-math 产出 math/math-inline/math-display 类元素，
+ *  KaTeX 挂载后是 katex 族类——逐词浮现不切公式内部（原子渲染）。 */
+function hasMathClass(node: RevealNode): boolean {
+  const className = node.properties?.className;
+  return (
+    Array.isArray(className) &&
+    className.some(
+      (c) =>
+        typeof c === 'string' &&
+        (c === 'math' || c.startsWith('math-') || c === 'katex' || c.startsWith('katex-')),
+    )
+  );
+}
 /** 单元间隔上限（BYt=40） */
 const MAX_INTERVAL_MS = 40;
 /** 引导窗上限：一批新单元的延迟跨度不超过它（VYt=250） */
@@ -276,7 +290,7 @@ function revealTree(state: RevealState) {
           continue;
         }
         const tag = child.tagName;
-        const skipping = skip || (tag !== undefined && SKIP_TAGS.has(tag));
+        const skipping = skip || (tag !== undefined && SKIP_TAGS.has(tag)) || hasMathClass(child);
         if (!skipping && tag === 'li') entries.push({ kind: 'marker', node: child, start: offset });
         if (!skipping && tag === 'code') {
           const codeText = codeTextOf(child);

@@ -181,38 +181,23 @@ describe('MessageBubble 用户气泡附件区', () => {
   });
 });
 
-// ---- 子代理通知行：整行归隐（胶囊组重构批——纯胶囊组裁定） ----
+// ---- 子代理通知行：不在消息流渲染（用户裁定：通知改面板方案——状态/时长/停止
+// 由活动面板的子智能体目录承载；通知续跑轮的消息流形态 = 带来源标注的状态头
+// + 回答。识别收口在派生层 chatFlow flowRows 整行滤除，此处仅锁渲染面） ----
 
 const NOTICE_COMPLETED =
   '[sub-agent agent-market (01a250e0-0e98-772e-9beb-57de1b16e038) completed · run 8150e2e0-b938-444f-98d8-d2ae82472ada]\n报告全文第一行\nreport: ok';
-const NOTICE_STARTED =
-  '[sub-agent agent-tech (01a250e0-0e86-7004-b077-38d9061ab86b) started · run caba4995-9223-4807-abff-b194dea4f574] 后续内容...';
 
-describe('MessageBubble 子代理通知行（整行归隐不冒充用户气泡）', () => {
-  it('user 消息匹配前缀：渲染行式条目（图标+蓝名+灰描述——参照实现形态回归，不再整行归隐）', () => {
+describe('MessageBubble 子代理通知行（不渲染——通知改面板方案）', () => {
+  it('user 消息匹配通知前缀：不渲染任何内容（无条目行、无气泡）', () => {
     const { container } = render(
       <MessageBubble item={msg({ role: 'user', text: NOTICE_COMPLETED })} />,
     );
-    // 行式条目在位（独立卡/右侧气泡双不出现）
-    expect(screen.getByTestId('subagent-entry-row')).toBeInTheDocument();
-    expect(container.querySelector('.justify-end')).not.toBeInTheDocument();
-    expect(container.querySelector('.md-user')).not.toBeInTheDocument();
-    // 条目内容：子代理名 + 任务描述灰字
-    expect(container.textContent).toContain('agent-market');
-  });
-
-  it('行式条目对 started 全状态生效（识别仅看前缀不看状态——running 旋转图标）', () => {
-    const { container } = render(
-      <MessageBubble item={msg({ role: 'user', text: NOTICE_STARTED })} />,
-    );
-    expect(screen.getByTestId('subagent-entry-row')).toBeInTheDocument();
-    expect(container.querySelector('.animate-spin')).not.toBeNull();
-    expect(container.querySelector('.md-user')).not.toBeInTheDocument();
+    expect(container).toBeEmptyDOMElement();
   });
 
   it('普通用户消息不误判：仍渲染右侧用户气泡', () => {
     render(<MessageBubble item={msg({ role: 'user', text: '你好，帮我调研一下' })} />);
-    expect(screen.queryByTestId('subagent-notice')).not.toBeInTheDocument();
     expect(document.querySelector('.justify-end')).toBeInTheDocument();
     expect(document.querySelector('.md-user')).toBeInTheDocument();
   });
@@ -257,6 +242,105 @@ describe('MessageBubble 留言板摘要信封（只剥不显）', () => {
   it('普通用户消息不含摘要句式：原样渲染，不误剥', () => {
     render(<MessageBubble item={msg({ role: 'user', text: '请发到 Message board 频道' })} />);
     expect(document.querySelector('.md-user')?.textContent).toContain('请发到 Message board 频道');
+  });
+});
+
+// ---- 留言板来信行（用户裁定：留言板来信不该渲染在用户气泡里） ----
+// 来信信封是别的会话发来、由 board 消费端注入本轮 user turn 的消息（落库在用户
+// 文本同列）——剥出气泡，渲染成气泡下方的来信行（参照 ZCode
+// chat.message.mailbox.from「来自 {sessionId} 的新消息」）。
+
+describe('MessageBubble 留言板来信行（信封剥出用户气泡）', () => {
+  const DIGEST =
+    'Message board: 1 channels, 2 unread notices. Use get_channels/list_threads to browse.';
+  const AUTHOR = '01a25dfa-ee08-71b5-a34c-55271f2ec483';
+  const LETTER = `[board/general] ${AUTHOR} posted a new message: 接口文档已更新\n请 review 后合并\n谢谢`;
+  const LETTER2 = `[board/ops] 01a25dfa-ee1c-717c-9e08-94c442a77147 posted a new message: 今晚 22:00 例行发布`;
+
+  it('用户文本 + 摘要 + 来信：气泡只剩用户原文，逐封渲染来信行（频道名 + 「来自 {会话} 的新消息：首行」）', () => {
+    const { container } = render(
+      <MessageBubble
+        item={msg({ role: 'user', text: `帮我看看频道\n${DIGEST}\n${LETTER}\n${LETTER2}` })}
+      />,
+    );
+    const body = document.querySelector('.md-user');
+    expect(body?.textContent).toContain('帮我看看频道');
+    expect(body?.textContent).not.toContain('接口文档已更新');
+    expect(body?.textContent).not.toContain('posted a new message');
+    const rows = screen.getAllByTestId('board-entry-row');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent('general');
+    expect(rows[0]).toHaveTextContent(`来自 ${AUTHOR} 的新消息：接口文档已更新`);
+    // 预览续行不进行（单行截断），全文在 title 里
+    expect(rows[0]).not.toHaveTextContent('请 review 后合并');
+    expect(rows[0]?.querySelector('button')?.getAttribute('title')).toBe(LETTER);
+    expect(rows[1]).toHaveTextContent('ops');
+    expect(rows[1]).toHaveTextContent('的新消息：今晚 22:00 例行发布');
+    // 来信行排在气泡之后（输入内容下方的来源行——参照 PNn 来源徽标）
+    const kids = [...(container.firstElementChild?.children ?? [])].map((k) =>
+      k.querySelector('[data-testid="user-bubble"]')
+        ? 'bubble'
+        : k.querySelector('[data-testid="board-entry-row"]')
+          ? 'letters'
+          : 'other',
+    );
+    expect(kids.indexOf('letters')).toBeGreaterThan(kids.indexOf('bubble'));
+  });
+
+  it('来信行壳挂 content-col 收进 2/3 列，且只挂一层', () => {
+    const { container } = render(
+      <MessageBubble item={msg({ role: 'user', text: `帮我看看\n${LETTER}` })} />,
+    );
+    const row = screen.getByTestId('board-entry-row');
+    expect(row.parentElement?.className).toBe('content-col');
+    expect(container.querySelectorAll('.content-col')).toHaveLength(1);
+    // 外层撑满行宽（脱离用户气泡的右对齐），内层收列
+    expect(row.parentElement?.parentElement?.className).toContain('self-stretch');
+  });
+
+  it('复制钮写剪贴板的是用户原文（不含来信）', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    render(<MessageBubble item={msg({ role: 'user', text: `帮我看看\n${DIGEST}\n${LETTER}` })} />);
+    fireEvent.click(screen.getByTestId('msg-copy-btn'));
+    await act(async () => {});
+    expect(writeText).toHaveBeenCalledWith('帮我看看');
+  });
+
+  it('点击来信行展开预览全文（多行原样），再点收起', () => {
+    render(<MessageBubble item={msg({ role: 'user', text: `帮我看看\n${LETTER}` })} />);
+    const btn = screen.getByRole('button', { name: '展开来信' });
+    expect(btn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('board-entry-body')).not.toBeInTheDocument();
+    fireEvent.click(btn);
+    expect(btn).toHaveAttribute('aria-expanded', 'true');
+    // 换行原样保留（textContent 精确比对——多行正文不压成一行）
+    expect(screen.getByTestId('board-entry-body').textContent).toBe(
+      '接口文档已更新\n请 review 后合并\n谢谢',
+    );
+    // 展开后不再挂 title（全文已可见）
+    expect(btn).not.toHaveAttribute('title');
+    fireEvent.click(screen.getByRole('button', { name: '收起来信' }));
+    expect(screen.queryByTestId('board-entry-body')).not.toBeInTheDocument();
+  });
+
+  it('只有来信的行（本轮无用户发言）：不出气泡，只有来信行', () => {
+    const { container } = render(
+      <MessageBubble item={msg({ role: 'user', text: `${DIGEST}\n${LETTER}` })} />,
+    );
+    expect(screen.queryByTestId('user-bubble')).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('board-entry-row')).toHaveLength(1);
+    expect(container.textContent).not.toContain('Message board:');
+  });
+
+  it('实时气泡（用户输入原文）不受影响：句式出现在行中不误判', () => {
+    render(
+      <MessageBubble
+        item={msg({ role: 'user', text: '日志里有 [board/x] someone posted a new message: hi' })}
+      />,
+    );
+    expect(screen.queryByTestId('board-entry-row')).not.toBeInTheDocument();
+    expect(document.querySelector('.md-user')?.textContent).toContain('日志里有');
   });
 });
 

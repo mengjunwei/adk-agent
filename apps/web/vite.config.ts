@@ -17,6 +17,13 @@ export default defineConfig({
     // 全接口监听：vite v8 默认 localhost 解析为 IPv6 ::1（浏览器访问 127.0.0.1
     // IPv4 直连失败——dev server 重启后实测踩坑），显式放开双栈。
     host: true,
+    // 全响应禁缓存：vite 对源码发 no-cache、对预打包依赖发 max-age=31536000
+    // immutable——后者让浏览器把整站旧代码钉在磁盘缓存里，普通刷新零请求
+    // 直连旧页面（用户实测：改完刷新仍旧）。dev 阶段一律 no-store，任何刷新
+    // 都拿到全新代码（localhost 传输，无缓存性能损失可感）。
+    headers: {
+      'Cache-Control': 'no-store',
+    },
     // dev /api 代理：转发到本地后端（服务器模式示例端口 8080；ADK_DEV_API_TARGET 可覆盖）。
     // 无代理时 vite SPA fallback 会把 /api/* 以 200 HTML 兜底，sameOriginHealthy 探测
     // 会被误判为同源后端可达，发现链错误归 same-origin。

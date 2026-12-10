@@ -33,6 +33,7 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type ComponentType,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
@@ -41,6 +42,7 @@ import {
   CodeBlock,
   CodeBlockCopyButton,
   Streamdown,
+  defaultComponents,
   defaultRehypePlugins,
   extractTableDataFromElement,
   tableDataToCSV,
@@ -49,6 +51,9 @@ import {
   type ExtraProps,
 } from 'streamdown';
 import { code as codePlugin } from '@streamdown/code';
+import { createMermaidPlugin } from '@streamdown/mermaid';
+import { createMathPlugin } from '@streamdown/math';
+import 'katex/dist/katex.min.css';
 import {
   Icon,
   ICON_BRACES,
@@ -168,6 +173,88 @@ function rehypeFileHrefs() {
 const MD_REHYPE_PLUGINS = [rehypeFileHrefs, ...Object.values(defaultRehypePlugins)];
 /** Streamdown 自带的外链确认弹层关闭（参照 lYt——链接组件已整体覆写）。 */
 const MD_LINK_SAFETY = { enabled: false };
+
+/** Mermaid 图表配置（参照实现 TRe：securityLevel strict / theme base + 设计令牌
+ *  取色 / 14px 字号——图表节点配色随应用主题）。每次渲染现取 getComputedStyle：
+ *  深色主题切换后新渲染的图即新配色。 */
+function mermaidConfig() {
+  const css = getComputedStyle(document.documentElement);
+  const tok = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
+  const card = tok('--card', '#ffffff');
+  const elevated = tok('--bg-elevated', '#eef1f7');
+  const text = tok('--text', '#1e2a38');
+  const muted = tok('--muted', '#5d6d84');
+  const border = tok('--border', '#d8dfe9');
+  const accentDim = tok('--accent-dim', 'rgba(2,132,199,0.08)');
+  return {
+    startOnLoad: false,
+    securityLevel: 'strict' as const,
+    suppressErrorRendering: true,
+    theme: 'base' as const,
+    fontFamily: tok(
+      '--font-sans',
+      "system-ui, -apple-system, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif",
+    ),
+    themeVariables: {
+      actorBkg: card,
+      actorBorder: border,
+      actorTextColor: text,
+      background: 'transparent',
+      clusterBkg: elevated,
+      clusterBorder: border,
+      edgeLabelBackground: card,
+      fontSize: '14px',
+      lineColor: muted,
+      mainBkg: elevated,
+      nodeBorder: border,
+      nodeTextColor: text,
+      noteBkgColor: accentDim,
+      noteTextColor: text,
+      primaryBorderColor: border,
+      primaryColor: elevated,
+      primaryTextColor: text,
+      secondaryBorderColor: border,
+      secondaryColor: accentDim,
+      secondaryTextColor: text,
+      signalColor: muted,
+      signalTextColor: muted,
+      tertiaryBorderColor: border,
+      tertiaryColor: card,
+      tertiaryTextColor: text,
+      textColor: text,
+    },
+  };
+}
+
+/** 插件组：代码高亮 + Mermaid 图 + KaTeX 公式（@streamdown/mermaid · math——
+ *  Streamdown 官方插件，plugins prop 消费；math 的 remark/rehype 插件由核心
+ *  自动接入链尾）。Mermaid 配置按渲染取令牌（见 mermaidConfig）。 */
+const MD_PLUGINS = {
+  code: codePlugin,
+  mermaid: createMermaidPlugin({ config: mermaidConfig() }),
+  // 单行 $ 数学开（参照实证：ZCode 渲染包内同款插件工厂以 {singleDollarTextMath:!0}
+  // 实例化——行内 $...$ 是模型输出里最常见的公式形态）
+  math: createMathPlugin({ singleDollarTextMath: true }),
+};
+/** 界面文案（参照 codeBlock.mermaid.* 中文文案对齐）。 */
+const MD_TRANSLATIONS = {
+  copied: '已复制',
+  copyCode: '复制代码',
+  viewFullscreen: '放大查看',
+  exitFullscreen: '关闭预览',
+  zoomIn: '放大',
+  zoomOut: '缩小',
+  resetView: '重置缩放',
+  mermaidAriaLabel: 'Mermaid 图表',
+  errorMermaid: 'Mermaid 图表渲染失败',
+  downloadDiagram: '下载图片',
+  downloadDiagramAsSvg: '下载 SVG',
+  downloadDiagramAsPng: '下载 PNG',
+  downloadDiagramAsMmd: '下载 MMD 源码',
+  mermaidFormatSvg: 'SVG',
+  mermaidFormatPng: 'PNG',
+  mermaidFormatMmd: 'MMD',
+};
 
 /* ══════════════ 行内码 ══════════════ */
 
@@ -692,16 +779,17 @@ const MD_COMPONENTS: Components = {
     if ('data-block' in props) {
       const lang =
         /(?:^|\s)language-([^\s]+)/.exec(props.className ?? '')?.[1]?.toLowerCase() ?? '';
+      // Mermaid 图源交还 Streamdown 默认组件（图表卡片 + 放大查看/缩放平移/全屏
+      // 预览——参照 codeBlock.mermaid.* 面板能力）；其余语言走我们的代码块卡片
+      // （换行/复制两钮，无下载/行号/限高）
+      if (lang === 'mermaid') {
+        return createElement(defaultComponents.code as ComponentType<typeof props>, props);
+      }
       return <MdCodeBlock code={textOf(props.children)} language={lang} />;
     }
     return <MdInlineCode {...props} />;
   },
 };
-
-/** 语法高亮插件（shiki，github-light / github-dark——参照实现同款主题对）；
- * Streamdown 核心不带高亮器，需外挂；语言文法按需异步装载。 */
-const MD_PLUGINS = { code: codePlugin };
-const MD_TRANSLATIONS = { copied: '已复制', copyCode: '复制代码' };
 
 export function Markdown(props: {
   children: string;
@@ -732,7 +820,7 @@ export function Markdown(props: {
       lineNumbers={false}
       codeBlockMaxHeight={0}
       tableMaxHeight={0}
-      controls={{ table: { fullscreen: false } }}
+      controls={{ table: { fullscreen: false }, mermaid: { download: false } }}
       shikiTheme={['github-light', 'github-dark']}
       components={MD_COMPONENTS}
       rehypePlugins={rehypePlugins}

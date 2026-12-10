@@ -4,10 +4,12 @@ import { useApi } from '@/api/context';
 import { REMOTE_BASE_KEY } from '@/api/baseUrl';
 import { tokenStore } from '@/auth/tokenStore';
 import { desktopMode } from '@/env';
+import { useShowReasoning } from '@/prefs';
 
 export function AccountPage() {
   const client = useApi();
   const navigate = useNavigate();
+  const [showReasoning, setShowReasoning] = useShowReasoning();
   const [remote, setRemote] = useState(() => {
     try {
       return localStorage.getItem(REMOTE_BASE_KEY) ?? '';
@@ -94,6 +96,43 @@ export function AccountPage() {
                 </div>
               </section>
             )}
+
+            <section className="mt-8 border-t border-[var(--border)] pt-5">
+              {/* 消息流偏好（参照 settings.messageStreamShowReasoning 行：标题 + 说明 +
+                  开关）：拨动即生效并持久化——打开中的会话页即时重算 */}
+              <h2 className="text-sm font-semibold text-[var(--text-h)]">消息流</h2>
+              <div className="mt-3 flex items-start justify-between gap-6">
+                <div className="min-w-0">
+                  <label className="text-sm text-[var(--text)]" htmlFor="show-reasoning">
+                    显示思考过程
+                  </label>
+                  <p className="mt-1 text-sm leading-normal text-[var(--muted)]">
+                    在消息流中展示完整的模型思考内容；关闭时每轮仍展示第一次思考。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  id="show-reasoning"
+                  aria-label="显示思考过程"
+                  aria-checked={showReasoning}
+                  data-testid="show-reasoning-switch"
+                  onClick={() => setShowReasoning(!showReasoning)}
+                  className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                    showReasoning
+                      ? 'border-[var(--accent)] bg-[var(--accent)]'
+                      : 'border-[var(--border)] bg-[var(--tool-inset-bg)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block size-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                      showReasoning ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                    }`}
+                  />
+                </button>
+              </div>
+            </section>
 
             <section className="mt-8 border-t border-[var(--border)] pt-5">
               {/* 危险操作：红系描边淡底（danger plain 语言） */}

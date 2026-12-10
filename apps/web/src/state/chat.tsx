@@ -179,6 +179,19 @@ export interface TurnHeadItem {
   durationMs?: number;
   /** 实时侧计量起点（reducer 内部字段——渲染不消费） */
   startedAt?: number;
+  /** 来源标注（通知续跑轮——隐式头从通知行解析）：状态头呈现「✓ 名称 ·
+   *  已工作 N 秒」（参照实现 backgroundResult 轮标题头承载来源——通知条目行
+   *  撤下消息流，来源/状态变化由活动面板承载） */
+  source?: { name: string; status: string };
+  /** 同批来源组（连续通知轮的展示归组——用户裁定：同批完成的子代理先成组
+   *  排开，主回答收尾在后）：状态头纵向堆叠多行 ✓ 来源，每行带各自的
+   *  状态/时长；第一条承载折叠开合 */
+  sources?: {
+    name: string;
+    status: string;
+    state: 'running' | 'done' | 'interrupted' | 'plain';
+    durationMs?: number;
+  }[];
 }
 
 export type UiItem =
@@ -395,7 +408,10 @@ function isPendingGoalProtocolPrefix(text: string): boolean {
  *   未决重派再次挂起的回环）；
  * - 无任何卡（重启后恢复流/事件缺失）→ 追加 held 卡（等待表标注后呈交互态）。
  */
-function upsertInteractionItem(items: UiItem[], event: Extract<SseEvent, { type: 'approval_requested' }>): UiItem[] {
+function upsertInteractionItem(
+  items: UiItem[],
+  event: Extract<SseEvent, { type: 'approval_requested' }>,
+): UiItem[] {
   const idx = items.findIndex(
     (it) => (it.kind === 'tool' || it.kind === 'interaction') && it.callId === event.functionCallId,
   );
@@ -510,8 +526,7 @@ function settleReasoning(items: UiItem[], now: number): UiItem[] {
     out[i] = {
       ...it,
       streaming: false,
-      durationMs:
-        it.startedAt === undefined ? it.durationMs : Math.max(0, now - it.startedAt),
+      durationMs: it.startedAt === undefined ? it.durationMs : Math.max(0, now - it.startedAt),
     };
   });
   return out ?? items;
@@ -645,9 +660,7 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       // 一行（其前的流式正文行就此落定——交错输出各段各成一行，参照实现行序）
       const last = state.items[state.items.length - 1];
       if (last?.kind === 'reasoning' && last.streaming) {
-        const items = state.items
-          .slice(0, -1)
-          .concat({ ...last, text: last.text + event.delta });
+        const items = state.items.slice(0, -1).concat({ ...last, text: last.text + event.delta });
         return { ...state, items };
       }
       const items = settleStreamingMessages(state.items).concat({
@@ -665,9 +678,7 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       // 轮思考期停留 streaming，呈"仍在打字"假活动）。工具接管同样是思考结束：
       // 在途思考行落定（时长定格，思考行不再呈"正在思考"）
       const settled = settleReasoning(state.items, Date.now());
-      const baseItems = settled.some(
-        (it) => it.kind === 'message' && it.streaming && it.text,
-      )
+      const baseItems = settled.some((it) => it.kind === 'message' && it.streaming && it.text)
         ? settled.map((it) =>
             it.kind === 'message' && it.streaming && it.text ? settleMessage(it) : it,
           )
@@ -883,7 +894,9 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       const base =
         openIdx !== -1
           ? state.items.map((it, i) =>
-              i === openIdx && it.kind === 'turn_head' ? { ...it, state: 'interrupted' as const } : it,
+              i === openIdx && it.kind === 'turn_head'
+                ? { ...it, state: 'interrupted' as const }
+                : it,
             )
           : state.items;
       const items = endStreaming(base).concat({
@@ -908,7 +921,9 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       const base =
         realAbort && openIdx !== -1
           ? state.items.map((it, i) =>
-              i === openIdx && it.kind === 'turn_head' ? { ...it, state: 'interrupted' as const } : it,
+              i === openIdx && it.kind === 'turn_head'
+                ? { ...it, state: 'interrupted' as const }
+                : it,
             )
           : state.items;
       return {
@@ -985,7 +1000,10 @@ function emptyEvidence(): CallEvidence {
  * 共用 utils/interaction 的判定函数）。phase：终局 result 已见 → settled；仅挂起
  * result → held（等待表标注后升级 pending 交互态）。
  */
-function interactionFromToolItem(item: Extract<UiItem, { kind: 'tool' }>, ev: CallEvidence): InteractionItem {
+function interactionFromToolItem(
+  item: Extract<UiItem, { kind: 'tool' }>,
+  ev: CallEvidence,
+): InteractionItem {
   const prompt = extractPrompt(item.tool, ev.argsText);
   return {
     kind: 'interaction',
@@ -1123,9 +1141,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     const head = items[openTurnHeadIdx];
     if (head?.kind === 'turn_head') {
       items[openTurnHeadIdx] =
-        state === 'done'
-          ? { ...head, state, durationMs: diffMs(at, until) }
-          : { ...head, state };
+        state === 'done' ? { ...head, state, durationMs: diffMs(at, until) } : { ...head, state };
     }
     openTurnHeadIdx = null;
     runStartAt = null;
@@ -1235,11 +1251,10 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     const columnText = (ev.text ?? '').trim();
     if (columnText && !parts.some((p) => p.type === 'text')) {
       const firstCall = parts.findIndex((p) => p.type === 'call');
-      parts.splice(
-        firstCall === -1 ? parts.length : firstCall,
-        0,
-        { type: 'text', text: columnText },
-      );
+      parts.splice(firstCall === -1 ? parts.length : firstCall, 0, {
+        type: 'text',
+        text: columnText,
+      });
     }
     let emittedText = '';
     parts.forEach((part, i) => {
@@ -1258,6 +1273,9 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             id: `n-${ev.ordinal}-${i}`,
             role: 'assistant',
             text,
+            // 落库行时刻（实时行 text_start 同样带 timestamp——两路同形）：轮次
+            // 操作条时刻 + 隐式轮次头时长（通知续跑轮 = 通知行 → 末条回复）
+            timestamp: ev.createdAt,
           });
           emittedText += part.text;
           break;
@@ -1330,6 +1348,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             id: `o-${ev.ordinal}`,
             role: 'assistant',
             text,
+            timestamp: ev.createdAt,
           });
         }
         break;
@@ -1479,9 +1498,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           ce.resultSummary = ev.text ?? '审批超时，已自动拒绝';
           ce.resultIsError = true;
           // 已落 interaction 卡就地落终态（unknown/held → settled denied）
-          const idx = items.findIndex(
-            (it) => it.kind === 'interaction' && it.callId === callId,
-          );
+          const idx = items.findIndex((it) => it.kind === 'interaction' && it.callId === callId);
           if (idx !== -1) {
             const target = items[idx];
             if (target?.kind === 'interaction') {
@@ -1754,7 +1771,9 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       const items =
         openIdx !== -1
           ? state.items.map((it, i) =>
-              i === openIdx && it.kind === 'turn_head' ? { ...it, state: 'interrupted' as const } : it,
+              i === openIdx && it.kind === 'turn_head'
+                ? { ...it, state: 'interrupted' as const }
+                : it,
             )
           : state.items;
       return {

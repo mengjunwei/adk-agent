@@ -99,6 +99,12 @@ export const ICON_HAND = (
 export const ICON_SQUARE_FILL = (
   <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />
 );
+export const ICON_MAIL = (
+  <>
+    <rect width="20" height="16" x="2" y="4" rx="2" />
+    <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+  </>
+);
 export const ICON_FILE_TEXT = (
   <>
     <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />

@@ -3,8 +3,8 @@ import { createPortal } from 'react-dom';
 import { Markdown } from '@/components/markdown';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
-import { splitBoardDigest } from '@/utils/boardDigest';
-import type { SubagentNotice } from '@/utils/subagentNotice';
+import { splitBoardInjected, type BoardEnvelope } from '@/utils/boardDigest';
+import { Icon, ICON_MAIL } from '@/components/icons';
 import { formatSize, isImageAttachment } from '@/utils/attachments';
 import { normalizeStreamingNewlines } from '@/utils/markdown';
 
@@ -52,128 +52,44 @@ function AttachmentLightbox(props: { att: MessageAttachment; onClose(): void }) 
   );
 }
 
-/** 子代理行式条目（参照实现形态——正文流内嵌独立行）：状态图标（终态✓/失败错误/
- * 运行旋转/排队灰点）+ 子代理名（着色）+ 任务描述（灰字 truncate，title 悬浮全文）。
- * 无气泡壳无 border——直接排消息流（参照实现形态：icon + 名称 + 灰描述）。 */
-function SubagentEntryRow(props: {
-  notice: SubagentNotice;
-  onOpenSubagentEntry?(notice: SubagentNotice): void;
-}) {
-  const { notice } = props;
-  const meta = SUBAGENT_STATUS_META[notice.status] ?? {
-    icon: null as React.ReactNode | null,
-    cls: 'text-[var(--muted)]',
-  };
-  const desc = notice.body.trim().split(/\r?\n/)[0] || notice.name;
-  const clickable = Boolean(props.onOpenSubagentEntry);
+/** 留言板来信行（参照 ZCode chat.message.mailbox.from「来自 {sessionId} 的新消息」
+ *  + 来源徽标 PNn 的弱色说明行形态）：信封图标 + 投递目标（频道名）+ 灰描述单行
+ *  截断，title 带信封全文；点击展开预览全文（≤1KB，可多行——截断行读不全）。
+ *  排布 = icon + 名称 + 灰描述独立行，无气泡壳。 */
+function BoardEntryRow(props: { envelope: BoardEnvelope }) {
+  const { envelope } = props;
+  const [open, setOpen] = useState(false);
+  const preview = envelope.preview.trim();
+  const desc = `来自 ${envelope.author} 的${envelope.kind === 'board' ? '新消息' : '回复'}：${
+    preview.split(/\r?\n/)[0] ?? ''
+  }`;
   return (
-    <div
-      className={`my-0.5 flex min-w-0 items-center gap-2 py-0.5${clickable ? ' cursor-pointer rounded-[var(--radius-sm)] px-1 py-1 hover:bg-[var(--hover-bg,rgba(0,0,0,0.03))]' : ''}`}
-      data-testid="subagent-entry-row"
-      title={notice.body.trim()}
-      onClick={clickable ? () => props.onOpenSubagentEntry?.(notice) : undefined}
-      role={clickable ? 'button' : undefined}
-      tabIndex={clickable ? 0 : undefined}
-      onKeyDown={
-        clickable
-          ? (e) => {
-              if (e.key === 'Enter' || e.key === ' ') props.onOpenSubagentEntry?.(notice);
-            }
-          : undefined
-      }
-    >
-      {meta.icon ? (
-        <span className={`flex shrink-0 items-center ${meta.cls}`}>{meta.icon}</span>
-      ) : (
-        <span aria-hidden className={`size-2 shrink-0 rounded-full ${meta.cls}`} />
-      )}
-      <span className={`shrink-0 font-medium ${meta.cls}`}>{notice.name}</span>
-      <span className="min-w-0 truncate text-[var(--muted-light)]">{desc}</span>
+    <div className="my-0.5" data-testid="board-entry-row" data-kind={envelope.kind}>
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-label={open ? '收起来信' : '展开来信'}
+        title={open ? undefined : envelope.raw}
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-1 py-1 text-left hover:bg-[var(--hover-bg,rgba(0,0,0,0.03))]"
+      >
+        <span className="flex shrink-0 items-center text-[var(--accent)]">
+          <Icon size={14}>{ICON_MAIL}</Icon>
+        </span>
+        <span className="shrink-0 font-medium text-[var(--accent)]">{envelope.target}</span>
+        <span className="min-w-0 truncate text-[var(--muted-light)]">{desc}</span>
+      </button>
+      {open ? (
+        <div
+          data-testid="board-entry-body"
+          className="ml-1 mt-1 whitespace-pre-wrap break-words rounded-[var(--radius-sm)] border border-[var(--border)]/60 bg-[var(--tool-inset-bg)] px-3 py-2 text-sm leading-normal text-[var(--text)]"
+        >
+          {preview || '（空消息）'}
+        </div>
+      ) : null}
     </div>
   );
 }
-
-/** 子代理行状态元数据（图标元素 + 着色；SubagentNoticeCard 退役后的单源）。 */
-const SUBAGENT_STATUS_META: Record<string, { icon: React.ReactNode | null; cls: string }> = {
-  started: {
-    icon: (
-      <svg
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        className="animate-spin"
-        aria-hidden="true"
-      >
-        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-      </svg>
-    ),
-    cls: 'text-[var(--doing)]',
-  },
-  running: {
-    icon: (
-      <svg
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        className="animate-spin"
-        aria-hidden="true"
-      >
-        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-      </svg>
-    ),
-    cls: 'text-[var(--doing)]',
-  },
-  queued: { icon: null, cls: 'bg-[var(--muted)] text-[var(--muted)]' },
-  completed: {
-    icon: (
-      <svg
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M20 6 9 17l-5-5" />
-      </svg>
-    ),
-    cls: 'text-[var(--done)]',
-  },
-  failed: {
-    icon: (
-      <svg
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <circle cx="12" cy="12" r="10" />
-        <path d="m15 9-6 6" />
-        <path d="m9 9 6 6" />
-      </svg>
-    ),
-    cls: 'text-[var(--error)]',
-  },
-  cancelled: { icon: null, cls: 'bg-[var(--muted)] text-[var(--muted)]' },
-};
 
 /** 长正文钳制容器（对齐参照实现 GOt 组件代码级同规格）：收起态 maxHeight
  * 120px + 底部渐隐遮罩（70% 处淡出）+ 居中圆钮（rounded-full 页面底色
@@ -507,9 +423,6 @@ function CopyButton(props: { text: string }) {
 
 export function MessageBubble(props: {
   item: MessageItem;
-  /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
-   *  缺省只读 */
-  onOpenSubagentEntry?(notice: SubagentNotice): void;
   /** 轮次内行（行距由宿主 MessageList 的 TurnRow 施加——本行自身不带上下
    *  留白；助手操作条另由段尾 turnActions 行承载）；缺省（lead 区 / 旧会话
    *  平铺）保留 py-2 旧行距与行内操作条 */
@@ -517,28 +430,27 @@ export function MessageBubble(props: {
 }) {
   const { item } = props;
   const pad = props.flush ? '' : ' py-2';
-  // 子代理通知行 → 行式条目（参照实现 tAn 形态：图标+名称+灰描述独立行，嵌
-  // 正文流无气泡壳——用户裁定对齐）
+  // 子代理通知行不在消息流渲染（用户裁定：通知改面板方案——状态/时长/停止由
+  // 活动面板的子智能体目录承载；通知续跑轮的消息流形态 = 带来源标注的状态头
+  // （「✓ 名称 · 已工作 N 秒」）+ 回答）。派生层 chatFlow flowRows 已整行滤除——
+  // 此处再守一层：任何路径把通知行送进本组件都不出气泡（实时乐观用户消息是
+  // 输入原文，永不匹配前缀）
   if (item.role === 'user') {
-    const subNotice = parseSubagentNotice(item.text);
-    if (subNotice) {
-      return (
-        <div className={pad} data-testid="message-user">
-          <SubagentEntryRow notice={subNotice} onOpenSubagentEntry={props.onOpenSubagentEntry} />
-        </div>
-      );
-    }
-    // 留言板摘要信封剥离（终验 D-2）：digest 是系统给模型的引导信息（每轮 run
-    // 前 board 消费端注入本轮 user turn，落库与用户文本无分隔拼接）——用户没有
-    // 说过这句话。只剥不显：实时气泡是用户输入原文（无此行），回放渲染成旁注会
-    // 多出一块实时没有的内容；且工具引导对用户零信息（参照实现无此元素）。
-    // 纯摘要行（本轮无用户发言）不出任何内容——派生层整行滤除（chatFlow flowRows）
-    const split = splitBoardDigest(item.text);
-    // 无摘要（digest 为 null）时 split 不带正文——回落原文
-    const digest = split.digest;
-    const userText = digest ? split.userText : item.text;
+    if (!item.streaming && parseSubagentNotice(item.text)) return null;
+    // 留言板注入内容剥离（终验 D-2 / 来信行裁定）：每轮 run 前 board 消费端把系统
+    // 文本注入本轮 user turn（落库与用户文本同列）——用户没有说过这些。
+    // ① digest 引导行只剥不显：实时气泡是用户输入原文（无此行），回放渲染成旁注
+    //    会多出一块实时没有的内容；工具引导对用户零信息（参照实现无此元素）。
+    //    纯摘要行（本轮无用户发言）不出任何内容——派生层整行滤除（chatFlow）；
+    // ② 来信信封剥出气泡，渲染成气泡下方的来信行（BoardEntryRow）：别的会话发来
+    //    的消息混在用户气泡里，读起来像用户自己说的。
+    const injected = splitBoardInjected(item.text);
+    const hasInjected = injected.digest !== null || injected.envelopes.length > 0;
+    // 无注入内容时回落原文（不 trim——用户输入原样）
+    const userText = hasInjected ? injected.userText : item.text;
     const hasBubble = userText.trim().length > 0 || !!item.streaming;
-    if (!hasBubble) return null;
+    const letters = injected.envelopes;
+    if (!hasBubble && letters.length === 0) return null;
     return (
       <div
         className={`group/row flex flex-col items-end${pad}`}
@@ -571,6 +483,19 @@ export function MessageBubble(props: {
           <RowActions align="end">
             <CopyButton text={userText} />
           </RowActions>
+        ) : null}
+        {/* 来信行（参照 PNn 来源徽标排在输入内容下方）：self-stretch 脱离容器的
+            右对齐（items-end）；壳挂 content-col 收进 2/3 列（用户行位——TurnRow
+            不挂，同通知条目行口径，见 index.css）。无气泡（本轮只有来信）时来信行
+            即整行 */}
+        {letters.length > 0 ? (
+          <div className={`self-stretch${hasBubble ? ' pt-0.5' : ''}`}>
+            <div className="content-col">
+              {letters.map((envelope, n) => (
+                <BoardEntryRow key={`${n}:${envelope.raw}`} envelope={envelope} />
+              ))}
+            </div>
+          </div>
         ) : null}
       </div>
     );

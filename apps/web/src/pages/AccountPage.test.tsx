@@ -55,4 +55,21 @@ describe('AccountPage', () => {
     expect(screen.queryByLabelText('远程服务器地址')).not.toBeInTheDocument();
     expect(screen.getByText('桌面模式：已连接本机内嵌服务')).toBeInTheDocument();
   });
+
+  it('「显示思考过程」开关：缺省开，拨动即持久化（纯本地偏好）', async () => {
+    localStorage.setItem('adk.showReasoning', '1');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'adk.showReasoning' }));
+    renderAccount(plainClient());
+    const toggle = screen.getByRole('switch', { name: '显示思考过程' });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    expect(
+      screen.getByText('在消息流中展示完整的模型思考内容；关闭时每轮仍展示第一次思考。'),
+    ).toBeInTheDocument();
+    await userEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(localStorage.getItem('adk.showReasoning')).toBe('0');
+    await userEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    expect(localStorage.getItem('adk.showReasoning')).toBe('1');
+  });
 });
