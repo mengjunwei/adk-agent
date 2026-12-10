@@ -234,13 +234,14 @@ describe('MessageList 轮次头（Z3 对齐参照实现）', () => {
     expect(screen.queryByTestId('tool-card')).not.toBeInTheDocument();
     expect(screen.getByText('最终答复')).toBeInTheDocument();
     fireEvent.click(trigger as HTMLElement);
-    expect(screen.getByTestId('turn-head').querySelector('button')).toHaveAttribute(
-      'aria-expanded',
-      'true',
-    );
-    expect(screen.getByTestId('tool-card')).toBeInTheDocument();
-    expect(screen.getByTestId('turn-head-chevron').getAttribute('class')).toContain('rotate-90');
-    fireEvent.click(screen.getByTestId('turn-head').querySelector('button') as HTMLElement);
+    // 展开态整体块：状态头与历史同卡（turn-block），按钮/工具卡/箭头在块内
+    const block = screen.getByTestId('turn-block');
+    expect(block.querySelector('button')).toHaveAttribute('aria-expanded', 'true');
+    expect(block.querySelector('[data-testid="tool-card"]')).not.toBeNull();
+    expect(
+      block.querySelector('[data-testid="turn-head-chevron"]')?.getAttribute('class'),
+    ).toContain('rotate-90');
+    fireEvent.click(block.querySelector('button') as HTMLElement);
     expect(screen.queryByTestId('tool-card')).not.toBeInTheDocument();
     expect(screen.getByTestId('turn-head')).toHaveAttribute('data-history-open', 'false');
   });
@@ -256,15 +257,14 @@ describe('MessageList 轮次头（Z3 对齐参照实现）', () => {
     expect(screen.queryByTestId('turn-head-chevron')).toBeNull();
     expect(screen.getByText('在途')).toBeInTheDocument();
     expect(screen.getByTestId('tool-card')).toBeInTheDocument();
-    // 流尾工作状态行（参照 zpn）：点球图标（Rpn 移植——105 点，无转圈 spinner）
-    // + 「工作中」渐变标签 + 实时时长（轮次起点 62s 前）——标签与时长是两段
-    //（时长等宽小字弱色）
+    // 流尾工作状态行（用户裁定：不挂加载动画——纯文字标签 + 实时时长两段，
+    // 时长等宽小字弱色；旋转球/渐变流动已撤除）
     expect(screen.getAllByTestId('turn-working')).toHaveLength(1);
     expect(screen.getByTestId('turn-working-label')).toHaveTextContent('工作中');
     expect(screen.getByTestId('turn-working-elapsed')).toHaveTextContent(/1 分 [23] 秒/);
-    const orb = screen.getByTestId('turn-working').querySelector('[data-testid="working-orb"]');
-    expect(orb?.querySelectorAll('circle')).toHaveLength(105);
+    expect(screen.getByTestId('turn-working').querySelector('svg')).toBeNull();
     expect(screen.getByTestId('turn-working').querySelector('[class*="animate-spin"]')).toBeNull();
+    expect(screen.getByTestId('turn-working-label').className).not.toContain('gradient-text');
     expect(screen.getByTestId('turn-working-elapsed').className).toContain('font-mono');
   });
 });
@@ -486,6 +486,31 @@ describe('MessageList 思考行（参照 reasoning 行 Zkn/wOn/AOn）', () => {
     fireEvent.click(screen.getByTestId('reasoning-head'));
     expect(screen.getByTestId('reasoning-duration')).toHaveTextContent('持续了 4 秒');
     expect(screen.getByTestId('reasoning-body')).toHaveTextContent('第一行');
+  });
+});
+
+describe('MessageList 显示思考过程开关（参照 settings.messageStreamShowReasoning）', () => {
+  const setPref = (on: boolean): void => {
+    localStorage.setItem('adk.showReasoning', on ? '1' : '0');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'adk.showReasoning' }));
+  };
+  afterEach(() => setPref(true));
+
+  it('关闭时每轮只渲染首条思考行（在途思考行同滤）；拨回开即时恢复', () => {
+    setPref(false);
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th-p', state: 'running' },
+      { kind: 'reasoning', id: 'r1', text: '第一步' },
+      // 中间正文断开分组：两条思考行各自 single（不进摘要组，直接可数）
+      { kind: 'message', id: 'a0', role: 'assistant', text: '中间正文' },
+      { kind: 'reasoning', id: 'r2', text: '第二步', streaming: true },
+    ];
+    render(<MessageList items={items} />);
+    expect(screen.getAllByTestId('reasoning-row')).toHaveLength(1);
+    expect(screen.getByTestId('reasoning-row')).toHaveTextContent('第一步');
+    // 设置页拨动（store 通知）——已挂载的会话页即时重算，不必刷新
+    act(() => setPref(true));
+    expect(screen.getAllByTestId('reasoning-row')).toHaveLength(2);
   });
 });
 
@@ -915,6 +940,7 @@ describe('MessageList 行高缓存按行 key（展开历史插行回归锁）', 
   // 展开历史真机实证：行持久重叠不自愈）
   let original: PropertyDescriptor | undefined;
   const rowHeight = (el: HTMLElement): number => {
+    if (el.querySelector('[data-testid="turn-block"]')) return 340;
     if (el.querySelector('[data-testid="turn-head"]')) return 40;
     if (el.querySelector('[data-testid="user-bubble"]')) return 80;
     if (el.querySelector('[data-testid="tool-group-head"]')) return 300;
@@ -973,22 +999,12 @@ describe('MessageList 行高缓存按行 key（展开历史插行回归锁）', 
       '',
     ]);
     fireEvent.click(screen.getAllByTestId('turn-head')[0]?.querySelector('button') as HTMLElement);
-    // 展开后下标 2 插入工具组行（300）：其后各行整体后移 300——落位与自身高度一致
+    // 展开后状态头行原位换为整体块（340 = 头 40 + 工具组 300）：其后各行整体后移
+    // 300——落位与自身高度一致
     const after = positions(container);
-    //   问一 80 / 状态头 40 / 工具组 300 / 答一 120 / 操作条 44 / 问二 80 / 状态头 40 /
-    //   答二 120 / 操作条 44
-    expect(after.map((r) => r.top)).toEqual([0, 80, 120, 420, 540, 584, 664, 704, 824]);
-    expect(after.map((r) => r.msgId)).toEqual([
-      'msg-0',
-      '',
-      '',
-      'msg-5',
-      '',
-      'msg-6',
-      '',
-      'msg-8',
-      '',
-    ]);
+    //   问一 80 / 整体块 340 / 答一 120 / 操作条 44 / 问二 80 / 状态头 40 / 答二 120 / 操作条 44
+    expect(after.map((r) => r.top)).toEqual([0, 80, 420, 540, 584, 664, 704, 824]);
+    expect(after.map((r) => r.msgId)).toEqual(['msg-0', '', 'msg-5', '', 'msg-6', '', 'msg-8', '']);
   });
 });
 
@@ -1050,11 +1066,10 @@ describe('MessageList 行距口径（参照实现盒模型，真机参考帧逐�
       />,
     );
     fireEvent.click(screen.getByTestId('turn-head').querySelector('button') as HTMLElement);
-    // u1 / 状态头 / 工具组（3 个可分组工具折叠成一行）/ 最终答复 / 段尾操作条
+    // u1 / 整体块（状态头 + 工具组同卡）/ 最终答复 / 段尾操作条
     //（用户输入行之外的行带 content-col——列宽规则，见下一用例）
     expect(rowClasses(container)).toEqual([
       'pt-14',
-      'pt-5 content-col',
       'pt-5 content-col',
       'pt-5 content-col',
       'pt-5 pb-5 content-col',
@@ -1073,14 +1088,16 @@ describe('MessageList 行距口径（参照实现盒模型，真机参考帧逐�
       />,
     );
     fireEvent.click(screen.getByTestId('turn-head').querySelector('button') as HTMLElement);
+    // 展开态历史收进内嵌块：两行独立卡同入一块（块单行承载——逐卡行距由块内
+    // gap 承担，TurnRow 层不再逐卡落位）
     expect(rowClasses(c2)).toEqual([
       'pt-14',
       'pt-5 content-col',
       'pt-5 content-col',
-      'pt-4 content-col',
-      'pt-5 content-col',
       'pt-5 pb-5 content-col',
     ]);
+    const block2 = screen.getByTestId('turn-block');
+    expect(block2.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(2);
     u2();
     // 运行中：流尾工作状态行是 loading slot
     const { container: c3 } = render(
@@ -1149,12 +1166,8 @@ describe('MessageList 行距口径（参照实现盒模型，真机参考帧逐�
     // 展开历史：折进去的工作行（工具）同样收——整轮内容右缘对齐
     fireEvent.click(screen.getByTestId('turn-head').querySelector('button') as HTMLElement);
     const expanded = contentRows(container);
-    expect(expanded.map((r) => r.getAttribute('data-role'))).toEqual([
-      'head',
-      'history',
-      'final',
-      'final',
-    ]);
+    // 展开态整体块（角色 head，列宽随块挂载）+ 最新正文 + 操作条
+    expect(expanded.map((r) => r.getAttribute('data-role'))).toEqual(['head', 'final', 'final']);
     expect(expanded.every((r) => r.className.includes('content-col'))).toBe(true);
   });
 
@@ -1236,5 +1249,116 @@ describe('MessageList 行距口径（参照实现盒模型，真机参考帧逐�
       '[data-testid="message-user"] [data-testid="message-actions"]',
     );
     expect(userActions?.className).toMatch(/(^|\s)mt-1(\s|$)/);
+  });
+});
+
+describe('MessageList 同批通知来源组（三个合成一个）', () => {
+  const msg = (overrides: Partial<Extract<UiItem, { kind: 'message' }>>): UiItem => ({
+    kind: 'message',
+    id: 'm',
+    role: 'user',
+    text: '',
+    ...overrides,
+  });
+  const ts = (id: string, role: 'user' | 'assistant', text: string, at: string): UiItem => ({
+    kind: 'message',
+    id,
+    role,
+    text,
+    timestamp: at,
+  });
+  function burstItems(): UiItem[] {
+    return [
+      { kind: 'turn_head', id: 'th1', state: 'done', durationMs: 45_000 },
+      msg({ role: 'user', text: '问' }),
+      msg({ role: 'assistant', text: '已派出' }),
+      ts(
+        'n1',
+        'user',
+        '[sub-agent concepts (id-1) completed · run r] 通知',
+        '2026-12-10T03:38:15.000Z',
+      ),
+      tool('t1', 'glob_files'),
+      ts('a2', 'assistant', '调研完成：汇总报告', '2026-12-10T03:39:04.000Z'),
+      ts(
+        'n2',
+        'user',
+        '[sub-agent frameworks (id-2) completed · run r] 通知',
+        '2026-12-10T03:39:04.300Z',
+      ),
+      ts('a3', 'assistant', '这是 frameworks 的完成通知', '2026-12-10T03:39:08.000Z'),
+      ts(
+        'n3',
+        'user',
+        '[sub-agent trends (id-3) completed · run r] 通知',
+        '2026-12-10T03:39:08.300Z',
+      ),
+      ts('a4', 'assistant', '这是 trends 的完成通知', '2026-12-10T03:39:12.000Z'),
+    ];
+  }
+
+  it('来源组恒为汇总行「✓ N 个子智能体 · 已工作 N 秒」：点开只露工作过程，头不换（用户裁定）', () => {
+    render(<MessageList items={burstItems()} />);
+    // 收起（默认）：汇总行
+    expect(screen.queryAllByTestId('turn-head-source')).toHaveLength(0);
+    const toggle = screen.getByRole('button', { name: '展开本轮工作过程' });
+    expect(toggle).toHaveTextContent('3 个子智能体');
+    // 整轮时长 = 首来源轮跨度（03:38:15 → 03:39:04 = 49 秒）
+    expect(toggle).toHaveTextContent('已工作 49 秒');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    // 点开：头保持汇总行（不铺单个名单——名单在悬停标题/活动面板），
+    // 整体块露出工作过程（实质轮的工具卡）
+    fireEvent.click(toggle);
+    const block = screen.getByTestId('turn-block');
+    expect(block.querySelector('button')).toHaveTextContent('3 个子智能体');
+    expect(screen.queryAllByTestId('turn-head-source')).toHaveLength(0);
+    expect(block.querySelector('[data-testid="tool-card"]')).not.toBeNull();
+    // 名单在悬停标题
+    expect(block.querySelector('button span[title]')?.getAttribute('title')).toContain('concepts');
+    // 再点收回
+    fireEvent.click(screen.getByRole('button', { name: '收起本轮工作过程' }));
+    expect(screen.queryByTestId('turn-block')).toBeNull();
+    expect(screen.getByRole('button', { name: '展开本轮工作过程' })).toHaveTextContent(
+      '3 个子智能体',
+    );
+  });
+
+  it('合成行带失败计数（失败来源不丢信号）', () => {
+    const items = burstItems().map((it) =>
+      it.kind === 'message' && it.id === 'n2'
+        ? { ...it, text: '[sub-agent frameworks (id-2) failed · run r] 通知' }
+        : it,
+    );
+    render(<MessageList items={items} />);
+    expect(screen.getByRole('button', { name: '展开本轮工作过程' })).toHaveTextContent('失败 1');
+  });
+});
+
+describe('MessageList 展开态折叠历史内嵌块（用户裁定：展开的历史与最终正文分区）', () => {
+  const msgItem = (id: string, role: 'user' | 'assistant', text: string): UiItem => ({
+    kind: 'message',
+    id,
+    role,
+    text,
+  });
+  it('默认收起无块；点状态头展开收进圆角淡底块，最终正文在块外', () => {
+    const items: UiItem[] = [
+      { kind: 'turn_head', id: 'th-b1', state: 'done', durationMs: 45_000 },
+      msgItem('u1', 'user', '问'),
+      tool('t1', 'read_file', 'ok', { path: 'a.rs' }),
+      tool('t2', 'shell', 'ok', { command: 'ls' }),
+      msgItem('a1', 'assistant', '最终回答'),
+    ];
+    render(<MessageList items={items} />);
+    expect(screen.queryByTestId('turn-block')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '展开本轮工作过程' }));
+    const block = screen.getByTestId('turn-block');
+    expect(block).toBeInTheDocument();
+    expect(block.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(2);
+    // 最终正文在块外（分区清晰——用户裁定「看不出块」）
+    expect(screen.getByText('最终回答').closest('[data-testid="turn-block"]')).toBeNull();
+    // 再点收回：块退场
+    fireEvent.click(screen.getByRole('button', { name: '收起本轮工作过程' }));
+    expect(screen.queryByTestId('turn-block')).toBeNull();
   });
 });

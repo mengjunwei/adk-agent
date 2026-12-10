@@ -14,8 +14,11 @@
   },
   "dependencies": {
     "@streamdown/code": "^2.0.1",
+    "@streamdown/math": "^1.0.4",
+    "@streamdown/mermaid": "^1.0.4",
     "@tanstack/react-virtual": "^3.14.32",
     "@tauri-apps/api": "^2.13.0",
+    "katex": "^0.16.47",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router": "^7.18.7",

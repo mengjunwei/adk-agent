@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
@@ -286,6 +286,80 @@ describe('ChatPage', () => {
     expect(screen.queryByTestId('turn-nav')).toBeNull();
   });
 
+  it('留言板来信：渲染成来信行不进用户气泡；只有来信的行不落导航刻度，带来信的用户轮预览不含来信', async () => {
+    const DIGEST =
+      'Message board: 1 channels, 2 unread notices. Use get_channels/list_threads to browse.';
+    const LETTER =
+      '[board/general] 01a25dfa-ee08-71b5-a34c-55271f2ec483 posted a new message: 接口文档已更新\n请 review 后合并';
+    const { client } = makeClient(
+      JSON.stringify({
+        code: 0,
+        message: 'ok',
+        data: {
+          items: [
+            {
+              ordinal: 1,
+              kind: 'message',
+              role: 1,
+              text: '帮我看看频道',
+              createdAt: '2026-11-22T08:00:00Z',
+            },
+            {
+              ordinal: 2,
+              kind: 'message',
+              role: 2,
+              text: '好的。',
+              createdAt: '2026-11-22T08:00:05Z',
+            },
+            // 用户文本 + 摘要 + 来信（落库形态）
+            {
+              ordinal: 3,
+              kind: 'message',
+              role: 1,
+              text: `再确认一下\n${DIGEST}\n${LETTER}`,
+              createdAt: '2026-11-22T08:01:00Z',
+            },
+            {
+              ordinal: 4,
+              kind: 'message',
+              role: 2,
+              text: '已确认。',
+              createdAt: '2026-11-22T08:01:05Z',
+            },
+            // 只有来信（本轮无用户发言）
+            {
+              ordinal: 5,
+              kind: 'message',
+              role: 1,
+              text: `${DIGEST}\n[board/ops] 01a25dfa-ee1c-717c-9e08-94c442a77147 posted a new message: 今晚 22:00 发布`,
+              createdAt: '2026-11-22T08:02:00Z',
+            },
+            {
+              ordinal: 6,
+              kind: 'message',
+              role: 2,
+              text: '收到。',
+              createdAt: '2026-11-22T08:02:05Z',
+            },
+          ],
+          nextCursor: null,
+        },
+      }),
+    );
+    renderChat(client);
+    await waitFor(() => expect(screen.getAllByTestId('board-entry-row')).toHaveLength(2));
+    // 来信不进用户气泡；只有来信的行不出气泡
+    expect([...document.querySelectorAll('.md-user')].map((b) => b.textContent)).toEqual([
+      '帮我看看频道',
+      '再确认一下',
+    ]);
+    // 导航：两个用户轮（只有来信的行不落刻度），第二轮预览不含来信
+    const dashes = document.querySelectorAll('.rail-dash');
+    expect(dashes.length).toBe(2);
+    expect(dashes[1]?.getAttribute('title')).toContain('· 再确认一下');
+    expect(dashes[1]?.getAttribute('title')).not.toContain('接口文档已更新');
+  });
+
   it('vision 门控（审计 P3 #24）：无 VL 会话模型显示提示行，VL/默认模型不显示', async () => {
     // 会话绑定无 vision 模型 → capabilities.vision=false → 提示行 + 门控
     const noVision = makeClient(EMPTY_EVENTS, {
@@ -393,5 +467,56 @@ describe('ChatPage 拖拽文件入会话（Z2 对齐参照实现）', () => {
     fireEvent.drop(root, dragPayload(['Files'], []));
     expect(screen.queryByTestId('drag-overlay')).not.toBeInTheDocument();
     expect(client.upload).not.toHaveBeenCalled();
+  });
+
+  it('拖离容器 / 离开窗口立即收遮罩（不等 300ms 兜底）；子元素间穿越不收', async () => {
+    const { client } = makeClient(EMPTY_EVENTS);
+    const { container } = renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    const root = container.querySelector('.chat-page-root') as HTMLElement;
+    // jsdom 无 DragEvent 构造器：回落普通 Event 会丢弃 init 里的 relatedTarget——
+    // 建事件后手动定义
+    const dragLeaveTo = (target: EventTarget | null) => {
+      const evt = createEvent.dragLeave(root, dragPayload(['Files']));
+      Object.defineProperty(evt, 'relatedTarget', { value: target, configurable: true });
+      fireEvent(root, evt);
+    };
+    fireEvent.dragOver(root, dragPayload(['Files']));
+    expect(screen.getByTestId('drag-overlay')).toBeInTheDocument();
+    // 子元素间穿越：进入的元素仍在容器内
+    dragLeaveTo(root.querySelector('textarea'));
+    expect(screen.getByTestId('drag-overlay')).toBeInTheDocument();
+    // 拖离容器：relatedTarget 在容器外
+    dragLeaveTo(document.body);
+    expect(screen.queryByTestId('drag-overlay')).not.toBeInTheDocument();
+    // 离开窗口：relatedTarget=null
+    fireEvent.dragOver(root, dragPayload(['Files']));
+    expect(screen.getByTestId('drag-overlay')).toBeInTheDocument();
+    dragLeaveTo(null);
+    expect(screen.queryByTestId('drag-overlay')).not.toBeInTheDocument();
+  });
+
+  it('types 不带 Files 但 items 含 file 项：同样按文件拖拽显遮罩；dragover 标 copy', async () => {
+    const { client } = makeClient(EMPTY_EVENTS);
+    const { container } = renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    const root = container.querySelector('.chat-page-root') as HTMLElement;
+    const payload = dragPayload([], []);
+    (payload.dataTransfer as Record<string, unknown>).items = [{ kind: 'file' }];
+    fireEvent.dragOver(root, payload);
+    expect(screen.getByTestId('drag-overlay')).toBeInTheDocument();
+    // dragover 已标 dropEffect=copy（不触发浏览器默认的打开文件）
+    expect((payload.dataTransfer as Record<string, unknown>).dropEffect).toBe('copy');
+  });
+
+  it('拖拽中窗口失焦收遮罩', async () => {
+    const { client } = makeClient(EMPTY_EVENTS);
+    const { container } = renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    const root = container.querySelector('.chat-page-root') as HTMLElement;
+    fireEvent.dragOver(root, dragPayload(['Files']));
+    expect(screen.getByTestId('drag-overlay')).toBeInTheDocument();
+    fireEvent.blur(window);
+    expect(screen.queryByTestId('drag-overlay')).not.toBeInTheDocument();
   });
 });

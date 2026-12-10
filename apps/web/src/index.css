@@ -3,6 +3,11 @@
    @source 让 Tailwind 扫描其 dist 内使用的 utility 类（无 @tailwindcss/typography 依赖） */
 @import 'streamdown/styles.css';
 @source '../node_modules/streamdown/dist/*.js';
+/* streamdown 官方插件（math / mermaid）的 utility 类扫描——只列已安装插件
+   （README 口径）；Mermaid 图表卡片组件由 dist 主 chunk 承载，随上行覆盖 */
+@source '../node_modules/@streamdown/math/dist/*.js';
+@source '../node_modules/@streamdown/mermaid/dist/*.js';
+@source '../node_modules/katex/dist/*.js';
 /* 深色变体按应用主题（html[data-theme='dark']）而非系统偏好：Streamdown 代码
    高亮的 dark: 令牌色（github-dark）随应用主题切换——参照实现按应用主题取
    lightTheme / darkTheme */
@@ -219,13 +224,23 @@ html[data-theme='dark'] {
 }
 
 /* Tailwind 4 零配置主题变量：品牌色与界面底色在此定义（非会话页沿用）；
-   等宽栈与设计令牌同源（font-mono 类全站跟随） */
+   等宽栈与设计令牌同源（font-mono 类全站跟随）。
+   --color-background/foreground/border/muted/muted-foreground/sidebar/primary：
+   Streamdown Mermaid 图表卡片组件（dist 内 shadcn 命名 utility）的取色映射——
+   挂到本应用设计令牌，主题切换随动。 */
 @theme {
   --color-brand-50: #f0f7ff;
   --color-brand-500: #3b82f6;
   --color-brand-700: #1d4ed8;
   --color-surface: #ffffff;
   --color-canvas: #f8fafc;
+  --color-background: var(--bg-overlay);
+  --color-foreground: var(--text);
+  --color-border: var(--border);
+  --color-muted: var(--bg-elevated);
+  --color-muted-foreground: var(--muted);
+  --color-sidebar: var(--card);
+  --color-primary: var(--accent);
   --font-mono: 'JetBrains Mono', Consolas, Monaco, 'Courier New', monospace;
 }
 
@@ -447,7 +462,8 @@ html[data-theme='dark'] {
    窄栏照旧撑满（纯百分比会把分屏右栏压到三四百像素）。参照实现的规则是整列
    `w-full max-w-6xl` 居中（封顶 1152px，在宽屏上同样约合 2/3）。
    只挂一层：下限 64rem 会让嵌套的第二次求值再收一遍（TurnRow 已挂，其内的行
-   组件不再挂）。 */
+   组件不再挂）。唯一例外是子代理通知条目行：它落用户行位（轮次输入行，与用户
+   气泡同在段首），TurnRow 对用户行不挂——由 MessageBubble 的条目行壳自挂。 */
 .content-col {
   max-width: min(100%, max(66.667%, 64rem));
 }

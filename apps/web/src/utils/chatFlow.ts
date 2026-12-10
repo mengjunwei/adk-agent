@@ -8,7 +8,7 @@
 // 分段/分组在虚拟化之前派生——派生后的数组直接喂 virtualizer（measureElement
 // 动态测高支持组展开变高）。回放与流式两路 UiItem 经同一函数——同形铁律的
 // 落地点（切段纯函数在 utils/turnSegments）。
-import type { ToolCallItem, UiItem } from '@/state/chat';
+import type { ToolCallItem, TurnHeadItem, UiItem } from '@/state/chat';
 import { isBoardDigestOnly } from '@/utils/boardDigest';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { isNoiseTool } from '@/utils/toolDisplay';
@@ -62,6 +62,17 @@ export type RenderItem =
       key: string;
       item: Extract<UiItem, { kind: 'message' }>;
       wrap?: SegWrap;
+    }
+  // 展开态整体块（用户裁定：展开后应该是一个整体块——状态头（同批来源组/时长）
+  //  与折叠历史合成单个内嵌卡片：圆角弱边淡底，来源行在上、细分隔、工作过程在
+  //  下，与块外最终正文一眼分区；虚拟化单行承载（高度量测兼容）。仅「已完成且
+  //  显式展开且有历史行」生成；收起态错误行恒显在块外）
+  | {
+      kind: 'turnBlock';
+      key: string;
+      head: TurnHeadItem;
+      rows: RenderItem[];
+      wrap?: SegWrap;
     };
 
 /** 派生选项（历史展开态段 key 集合由 MessageList 模块级 Map 派生——点击状态头
@@ -75,6 +86,9 @@ export interface DeriveOptions {
   /** 在途起点（ms）：流尾工作状态行的实时计时兜底源（轮次头无 startedAt 时
    *  ——分屏面板按子代理快照 createdAt 注入） */
   runningSince?: number;
+  /** 「显示思考过程」开关（参照 settings.messageStreamShowReasoning / lze）：
+   *  false 时每轮只保留第一条思考行，其余滤除；缺省 true 全量显示 */
+  showReasoning?: boolean;
 }
 
 /**
@@ -91,6 +105,11 @@ function flowRows(rows: UiItem[]): RenderItem[] {
   for (const item of rows) {
     if (item.kind === 'tool' && isNoiseTool(item.tool)) continue;
     if (item.kind === 'message' && item.role === 'user' && isBoardDigestOnly(item.text)) continue;
+    // 子代理通知行不进消息流（用户裁定：通知改面板方案——状态/时长/停止由活动
+    // 面板的子智能体目录承载；消息流里通知续跑轮只剩「带来源的状态头 + 回答」。
+    // 通知行仍是轮次起点与状态头来源标注的依据（withImplicitTurnHeads 在滤除
+    // 之前解析），此处仅不渲染）
+    if (item.kind === 'message' && item.role === 'user' && parseSubagentNotice(item.text)) continue;
     visible.push(item);
   }
   const merged = mergeSubagentPolls(visible);
@@ -130,6 +149,10 @@ function flowRows(rows: UiItem[]): RenderItem[] {
 function isUserRow(it: UiItem): boolean {
   return it.kind === 'message' && it.role === 'user' && !parseSubagentNotice(it.text);
 }
+/** 轮次的输入行：用户发言 + 子代理通知（通知续跑轮以通知行为输入，排在状态头之前）。 */
+function isTurnInputRow(it: UiItem): boolean {
+  return it.kind === 'message' && it.role === 'user';
+}
 /** 行列末尾连续的用户输入行数（实时路径：用户消息先落、轮次头后插——它们是
  *  下一轮的用户输入）。 */
 function trailingUserCount(rows: UiItem[]): number {
@@ -152,6 +175,18 @@ function isErrorRow(row: RenderItem): boolean {
   return row.kind === 'single' && row.item.kind === 'run_error';
 }
 
+/** 「显示思考过程」关闭时的行滤（参照 k0 + lze）：每轮只留第一条思考行。滤在
+ *  摘要组聚合之前——余下的工具行照常成组，不会因抽走思考而断成多组。 */
+function keepFirstReasoning(rows: UiItem[]): UiItem[] {
+  let seen = false;
+  return rows.filter((it) => {
+    if (it.kind !== 'reasoning') return true;
+    if (seen) return false;
+    seen = true;
+    return true;
+  });
+}
+
 /**
  * 轮次段派生（参照 TAn + yAn 的行序与默认开合）：
  * 1. 段首连续的用户输入行提到状态头之前（参照 userInput 行渲染在段之前）；
@@ -162,13 +197,22 @@ function isErrorRow(row: RenderItem): boolean {
  * 4. 默认展开：运行中 / 无最新正文（参照规则：单段无最新正文且有工作行）；
  *    错误行恒显（错误不折叠——信息不丢）；否则收起，点击状态头展开。
  */
-function segmentRows(seg: TurnSegment, opts: DeriveOptions | undefined): RenderItem[] {
+function segmentRows(
+  seg: TurnSegment,
+  opts: DeriveOptions | undefined,
+  /** 归组轮的最终正文锚（mergeNoticeBursts 指定）：实质轮的最后一条正文——
+   *  否则默认取段内最末一条助手正文（确认语会顶掉主回答） */
+  finalItemId?: string,
+): RenderItem[] {
   const running = seg.head.state === 'running';
   let userCount = 0;
-  while (userCount < seg.rows.length && isUserRow(seg.rows[userCount] as UiItem)) userCount++;
-  const bodyRows = flowRows(seg.rows.slice(userCount));
+  while (userCount < seg.rows.length && isTurnInputRow(seg.rows[userCount] as UiItem)) userCount++;
+  // 思考行按「显示思考过程」滤（轮为单位——本轮首条思考恒留）；在途思考行同滤
+  const body = seg.rows.slice(userCount);
+  const bodyRows = flowRows(opts?.showReasoning === false ? keepFirstReasoning(body) : body);
   // 最新助手正文在派生行流中的落点
   let finalIdx = -1;
+  if (finalItemId) finalIdx = bodyRows.findIndex((r) => r.key === finalItemId);
   for (let i = seg.rows.length - 1; i >= 0 && finalIdx < 0; i--) {
     const it = seg.rows[i];
     if (it && isAssistantText(it)) finalIdx = bodyRows.findIndex((r) => r.key === it.id);
@@ -187,10 +231,21 @@ function segmentRows(seg: TurnSegment, opts: DeriveOptions | undefined): RenderI
     for (const row of rows) placed.push({ row, role });
   };
   place(flowRows(seg.rows.slice(0, userCount)), 'user');
-  // 运行中不出状态头（参照实现 _An 仅轮次完成后渲染）
-  if (!running)
-    placed.push({ row: { kind: 'single', item: seg.head, key: seg.key }, role: 'head' });
-  place(visible(before), 'history');
+  // 展开态整体块（用户裁定「应该是一个整体块」）：状态头与折叠历史合成单个
+  // 内嵌卡片（来源行 + 细分隔 + 工作过程）；收起态错误行恒显、留在块外；非折
+  // 叠形态（运行中/无最终正文）全量平铺不进块；运行中不出状态头（参照 _An）
+  const visibleBefore = visible(before);
+  if (foldable && expanded && visibleBefore.length > 0) {
+    placed.push({
+      // 键与收起态头行键区分（:open 后缀）：展开/收起换行重挂，行高量测不重套旧值
+      row: { kind: 'turnBlock', key: `${seg.key}:open`, head: seg.head, rows: visibleBefore },
+      role: 'head',
+    });
+  } else {
+    if (!running)
+      placed.push({ row: { kind: 'single', item: seg.head, key: seg.key }, role: 'head' });
+    place(visibleBefore, 'history');
+  }
   place(finalRows, 'final');
   place(visible(after), 'history');
   // 运行中：流尾工作状态行（参照实现 loading slot——主栏与子面板同形态）
@@ -275,36 +330,72 @@ function rowTime(it: UiItem): number {
 }
 
 /**
- * 无轮次头的流补隐式轮次（对齐参照实现「每个 userInput 即一个轮次单元」）：
- * 子会话事件没有 run 起止行（只有 message/tool_call/tool_result/thinking），
- * 旧会话同理——此前整流落 lead 平铺、没有状态头也没有折叠。处理：按用户输入
- * 行切轮次，在每个用户输入行之前插一枚隐式状态头：
- * - 状态：末轮 running（宿主 lastTurnRunning 注入，缺省按行内活动推断），
- *   其余 done；
- * - 时长：段内首末带时间戳行之差（用户消息 → 末条助手消息）；缺席落 plain
- *  （「已处理」）；running 头带 startedAt（用户消息时刻）供实时计时。
- * 首个用户输入之前的行仍留 lead（平铺）。流里已有显式轮次头则原样返回。
+ * 派生轮次头（对齐参照实现「每个输入即一个轮次单元」）：
+ * - 无显式轮次头的流：子会话事件没有 run 起止行（只有 message/tool_call/
+ *   tool_result/thinking），旧会话同理——此前整流落 lead 平铺、没有状态头也没有
+ *   折叠。按用户输入行切轮次，在每个用户输入行之前插一枚隐式状态头；
+ * - 通知续跑（两种流都适用）：子代理通知行触发的续跑同样自成一轮（参照
+ *   backgroundResult 来源轮——后台结果作为新一轮的输入）。通知续跑没有 run 起止
+ *   行，回放里会并进上一轮：对最后一条通知的回复成了那一轮的最终正文，真正的
+ *   主回答被折进历史（用户实测：调研总结藏在折叠里，末尾留一条「这是 xxx 的
+ *   完成通知」）。通知行之前已有本轮内容时插隐式头——通知行成为新一轮的输入行，
+ *   其后的回复是该轮的最终正文；紧跟轮次头 / 输入行（本轮尚无内容）的通知不切，
+ *   连续通知不会切出只有输入的空轮。
+ * 状态：末轮 running（宿主 lastTurnRunning 注入，缺省按行内活动推断），其余 done；
+ * 时长：段内首末带时间戳行之差（输入行 → 末条助手消息）；缺席落 plain
+ * （「已处理」）；running 头带 startedAt（输入行时刻）供实时计时。
+ * 首个轮次起点之前的行仍留 lead（平铺）。
  */
 function withImplicitTurnHeads(items: UiItem[], lastTurnRunning?: boolean): UiItem[] {
-  if (items.some((it) => it.kind === 'turn_head')) return items;
+  const hasExplicit = items.some((it) => it.kind === 'turn_head');
+  // 轮次起点扫描：用户输入行（仅无显式头的流）/ 已有内容之后的通知行。hasBody 初值
+  // true——流首的通知行之前没有轮次可并，同样自成起点。三类通知不切：紧跟轮次头 /
+  // 输入行（本轮尚无内容）；流尾（其后还没有任何行——续跑回复未落库，留在上一轮
+  // 历史里，回复到达后重算即自成一轮）；其后紧接显式轮次头（归下一轮）
   const starts: number[] = [];
+  let hasBody = true;
   items.forEach((it, i) => {
-    if (isUserRow(it)) starts.push(i);
+    if (it.kind === 'turn_head') hasBody = false;
+    else if (it.kind === 'message' && it.role === 'user') {
+      if (
+        isUserRow(it)
+          ? !hasExplicit
+          : hasBody && i < items.length - 1 && items[i + 1]?.kind !== 'turn_head'
+      ) {
+        starts.push(i);
+      }
+      hasBody = false;
+    } else hasBody = true;
   });
   if (starts.length === 0) return items;
-  const out: UiItem[] = items.slice(0, starts[0]);
+  const out = items.slice(0, starts[0]);
   starts.forEach((start, n) => {
-    const rows = items.slice(start, starts[n + 1] ?? items.length);
-    const isLast = n === starts.length - 1;
+    // 段末 = 下一个起点，或其间首个显式轮次头（通知续跑轮之后新 run 的头）
+    let end = starts[n + 1] ?? items.length;
+    for (let j = start + 1; j < end; j++) {
+      if (items[j]?.kind === 'turn_head') {
+        end = j;
+        break;
+      }
+    }
+    const rows = items.slice(start, end);
+    // 末轮：其后既无别的起点、也无显式轮次头
+    const isLast = end === items.length;
     const running = isLast && (lastTurnRunning ?? rows.some(isActiveRow));
     const times = rows.map(rowTime).filter((t) => Number.isFinite(t));
     const first = times[0];
     const last = times[times.length - 1];
     const span = first !== undefined && last !== undefined ? last - first : Number.NaN;
+    // 来源标注：起点行是子代理通知行 → 状态头承载「✓ 名称 · 已工作 N 秒」（通知
+    // 条目行本身由 flowRows 滤除不进消息流——来源/状态变化在活动面板承载）
+    const startNotice = parseSubagentNotice(
+      items[start]?.kind === 'message' ? items[start].text : undefined,
+    );
     out.push({
       kind: 'turn_head',
       id: `th-implicit-${items[start]?.id ?? n}`,
       state: running ? 'running' : 'done',
+      ...(startNotice ? { source: { name: startNotice.name, status: startNotice.status } } : {}),
       ...(running && Number.isFinite(first) ? { startedAt: first } : {}),
       ...(!running && Number.isFinite(span) && span >= 0
         ? { durationMs: span }
@@ -318,12 +409,95 @@ function withImplicitTurnHeads(items: UiItem[], lastTurnRunning?: boolean): UiIt
 }
 
 /**
+ * 同批通知轮展示归组（用户裁定：同批完成的子代理先成组排开、主回答收尾在后
+ * ——后端按会话串行投递通知，总结先于晚到的通知落库 27ms~数秒，逐轮平铺读作
+ * 「一个子代理 → 主回答 → 另两个子代理」）。连续的通知轮（段头带来源标注）
+ * 合并为一轮展示：来源纵向堆叠（各带状态/时长），**实质轮**（有工具/交互等
+ * 工作行或多段正文）的工作行与最终正文保留——点开状态头只展开真实工作过程；
+ * **纯确认轮**（思考 + 单条确认语——通知续跑的典型确认形态）的正文不进归组
+ * 轮：展开铺出一堆「完成通知，无需处理」是用户实测的「更乱」根因（来源行已
+ * 承载它们的身份，报告全文从子面板可达）。整批皆确认轮时保留最末一条兜底。
+ * 单轮不成组（原样）。
+ */
+function mergeNoticeBursts(segs: TurnSegment[]): { seg: TurnSegment; finalItemId?: string }[] {
+  const out: { seg: TurnSegment; finalItemId?: string }[] = [];
+  let i = 0;
+  while (i < segs.length) {
+    const seg = segs[i] as TurnSegment;
+    if (!seg.head.source) {
+      out.push({ seg });
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < segs.length && (segs[j] as TurnSegment).head.source) j += 1;
+    const run = segs.slice(i, j) as TurnSegment[];
+    if (run.length === 1) {
+      out.push({ seg });
+      i = j;
+      continue;
+    }
+    const sources = run.map((s) => ({
+      name: s.head.source?.name ?? '',
+      status: s.head.source?.status ?? '',
+      state: s.head.state,
+      ...(s.head.durationMs !== undefined ? { durationMs: s.head.durationMs } : {}),
+    }));
+    const bodies: UiItem[] = [];
+    const acks: UiItem[] = [];
+    let finalItemId: string | undefined;
+    for (const s of run) {
+      // 剥掉通知输入行（来源已由 sources 承载；渲染层亦整行滤除）
+      let inputCount = 0;
+      while (inputCount < s.rows.length && isTurnInputRow(s.rows[inputCount] as UiItem))
+        inputCount += 1;
+      const body = s.rows.slice(inputCount);
+      const texts = body.filter(isAssistantText);
+      // 实质轮 = 有工作行（工具/交互/产物/分隔条）或多段正文的轮；纯确认轮 =
+      // 思考 + 单条正文（实质轮必有工具工作行）
+      const substantive =
+        texts.length > 1 ||
+        body.some(
+          (b) =>
+            b.kind === 'tool' ||
+            b.kind === 'interaction' ||
+            b.kind === 'artifact' ||
+            b.kind === 'divider',
+        );
+      if (substantive) {
+        bodies.push(...body);
+        const last = texts[texts.length - 1];
+        if (last) finalItemId = last.id;
+      } else {
+        acks.push(...body);
+      }
+    }
+    // 整批皆确认（无实质轮）→ 保留最末确认轮兜底可见，批次不至于空转
+    const rows = finalItemId ? bodies : [...bodies, ...acks];
+    if (!finalItemId) {
+      const texts = rows.filter(isAssistantText);
+      finalItemId = texts[texts.length - 1]?.id;
+    }
+    const first = run[0] as TurnSegment;
+    const { source: _dropSource, ...headRest } = first.head;
+    void _dropSource;
+    out.push({
+      seg: { key: first.key, head: { ...headRest, sources }, rows },
+      ...(finalItemId ? { finalItemId } : {}),
+    });
+    i = j;
+  }
+  return out;
+}
+
+/**
  * 派生渲染流（轮次模型全管线）：
  * 1. 无显式轮次头的流先补隐式轮次（withImplicitTurnHeads）；
  * 2. 轮切段：turn_head 开段、其后行归段直到下一个 turn_head（utils/
  *    turnSegments.splitTurnSegments）；
  * 3. lead 区平铺（无落位信息——宿主按旧行距渲染）；
- * 4. 每段走 segmentRows：用户输入 → 状态头 → 折叠历史 → 最新正文。
+ * 4. 每段走 segmentRows：用户输入 → 状态头 → 折叠历史 → 最新正文；
+ * 5. 连续通知轮展示归组（mergeNoticeBursts）：同批子代理来源成组、主回答收尾。
  */
 export function deriveRenderItems(itemsIn: UiItem[], opts?: DeriveOptions): RenderItem[] {
   const items = withImplicitTurnHeads(itemsIn, opts?.lastTurnRunning);
@@ -338,12 +512,14 @@ export function deriveRenderItems(itemsIn: UiItem[], opts?: DeriveOptions): Rend
   };
   const leadTail = segs.length > 0 ? tailOf(lead) : [];
   const out: RenderItem[] = flowRows(lead.slice(0, lead.length - leadTail.length));
-  segs.forEach((seg, i) => {
+  const adjusted = segs.map((seg, i) => {
     const ownTail = i < segs.length - 1 ? tailOf(seg.rows) : [];
     const front = i > 0 ? tailOf(segs[i - 1]?.rows ?? []) : leadTail;
-    const rows = [...front, ...seg.rows.slice(0, seg.rows.length - ownTail.length)];
-    out.push(...segmentRows({ ...seg, rows }, opts));
+    return { ...seg, rows: [...front, ...seg.rows.slice(0, seg.rows.length - ownTail.length)] };
   });
+  for (const { seg, finalItemId } of mergeNoticeBursts(adjusted)) {
+    out.push(...segmentRows(seg, opts, finalItemId));
+  }
   // 在途但整流无轮次（无用户输入可切轮）——工作状态行兜底挂流尾
   if (segs.length === 0 && opts?.lastTurnRunning)
     out.push({

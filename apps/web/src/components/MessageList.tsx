@@ -6,6 +6,7 @@ import {
   deriveRenderItems,
   formatLiveElapsed,
   formatWorkDuration,
+  type RenderItem,
   type SegWrap,
 } from '@/utils/chatFlow';
 import { AssistantActions, MessageBubble } from '@/components/MessageBubble';
@@ -15,8 +16,9 @@ import { AgentRow } from '@/components/AgentRow';
 import { ReasoningRow } from '@/components/ReasoningRow';
 import { InteractionCard, type RememberRequest } from '@/components/InteractionCard';
 import { ArtifactCard } from '@/components/ArtifactCard';
-import { LoadingOrb } from '@/components/LoadingOrb';
 import { SubagentNamesContext, launchedSubagentIdOf } from '@/utils/subagentRows';
+import { parseSubagentNotice } from '@/utils/subagentNotice';
+import { useShowReasoning } from '@/prefs';
 
 /** 轮次跳转指令（seq 递增去重——连续点击同一轮次也能重新触发定位+高亮） */
 export interface TurnJump {
@@ -109,11 +111,44 @@ function liveWorkDuration(startedAt: number): string {
   return formatLiveElapsed(Date.now() - startedAt);
 }
 
-/** 轮次状态头（对齐参照实现 _An）：细线分隔的状态行「已工作 N 秒 ›」——
- * 仅轮次完成后渲染（运行中不出状态头，在途时长由流尾 WorkingRow 承载）；
- * 可折叠的头点击展开/收起折叠历史（chevron 右向、展开态 rotate-90 朝下）；
- * 默认展开的段不可点且不出箭头（参照 onOpenChange 缺席的头）。 */
-function TurnHeadRow(props: {
+/** 轮次状态头来源标注的态射（通知续跑轮）：完成✓（绿）/ 失败✗（红）/
+ *  取消 ⊘（弱）/ 其余（排队/进行中·灰点）——图标 13px 线性随 currentColor。 */
+const HEAD_SOURCE_META: Record<string, { icon: ReactNode; cls: string }> = {
+  completed: {
+    icon: <path d="M20 6 9 17l-5-5" />,
+    cls: 'text-[var(--done)]',
+  },
+  failed: {
+    icon: (
+      <>
+        <circle cx="12" cy="12" r="10" />
+        <path d="m15 9-6 6M9 9l6 6" />
+      </>
+    ),
+    cls: 'text-[var(--error)]',
+  },
+  cancelled: {
+    icon: (
+      <>
+        <circle cx="12" cy="12" r="10" />
+        <path d="m4.9 4.9 14.2 14.2" />
+      </>
+    ),
+    cls: 'text-[var(--muted)]',
+  },
+};
+const HEAD_SOURCE_OTHER = {
+  icon: <circle cx="12" cy="12" r="4" fill="currentColor" stroke="none" />,
+  cls: 'text-[var(--muted)]',
+};
+
+/** 轮次状态头内容（TurnHeadRow 独立头行 / TurnBlock 展开态整体块共用）：
+ * 纯时长行「已工作 N 秒」/ 单来源行「✓ 名称 · 已工作 N 秒」/ 同批来源组——
+ * 收起合成一行「✓ 名称 等 N 个 · 已工作 N 秒 ›」（用户裁定：三个合成一个；
+ * 失败计数标红不丢信号），展开铺成纵向来源堆叠（首行承载折叠开合）。
+ * 通知续跑轮带来源标注（来源 = 轮次输入行的子代理通知解析——通知条目行已撤
+ * 下消息流，状态变化由活动面板承载；失败 ✗ 标红）。 */
+function TurnHeadContent(props: {
   item: TurnHeadItem;
   collapsible: boolean;
   open: boolean;
@@ -128,61 +163,228 @@ function TurnHeadRow(props: {
         : item.state === 'done' && item.durationMs
           ? `已工作 ${formatWorkDuration(item.durationMs)}`
           : '已处理';
-  const body = (
+  const chevron = props.collapsible ? (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      data-testid="turn-head-chevron"
+      className={`size-4 shrink-0 opacity-70 transition-transform duration-200 motion-reduce:transition-none ${
+        props.open ? 'rotate-90' : ''
+      }`}
+    >
+      <path d="m9 18 6-6-6-6" />
+    </svg>
+  ) : null;
+  const toggleButton = (body: ReactNode) =>
+    props.collapsible ? (
+      <button
+        type="button"
+        aria-expanded={props.open}
+        aria-label={props.open ? '收起本轮工作过程' : '展开本轮工作过程'}
+        onClick={props.onToggle}
+        className="inline-flex max-w-full cursor-pointer items-center gap-2 text-left text-sm text-[var(--muted)] transition-colors hover:text-[var(--text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+      >
+        {body}
+      </button>
+    ) : (
+      <span className="inline-flex max-w-full items-center gap-2 text-left text-sm text-[var(--muted)]">
+        {body}
+      </span>
+    );
+  // 来源行内容（单来源 / 同批组共用）：状态图标 + 名称（正文色）+ 各自时长
+  const sourceBody = (name: string, status: string, lineLabel: string, withChevron: boolean) => {
+    const meta = HEAD_SOURCE_META[status] ?? HEAD_SOURCE_OTHER;
+    return (
+      <>
+        <span className={`flex shrink-0 items-center gap-1.5 ${meta.cls}`}>
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            {meta.icon}
+          </svg>
+          <span className="truncate font-normal text-[var(--text)]">{name}</span>
+        </span>
+        <span className="truncate">· {lineLabel}</span>
+        {withChevron ? chevron : null}
+      </>
+    );
+  };
+  // 同批来源组：恒为汇总行「✓ N 个子智能体 · 已工作 N 秒 ›」（用户裁定：展开后
+  // 的头保持前面那个汇总说法，不铺单个名单——名单在悬停标题与活动面板）。失败
+  // 计数标红不丢信号。
+  if (item.sources && item.sources.length > 0) {
+    const first = item.sources[0];
+    const failed = item.sources.filter((s) => s.status === 'failed').length;
+    const meta = HEAD_SOURCE_META[first?.status ?? ''] ?? HEAD_SOURCE_OTHER;
+    return toggleButton(
+      <>
+        <span
+          className={`flex shrink-0 items-center gap-1.5 ${meta.cls}`}
+          title={item.sources.map((s) => s.name).join('、')}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            {meta.icon}
+          </svg>
+          <span className="truncate font-normal text-[var(--text)]">
+            {item.sources.length} 个子智能体
+          </span>
+        </span>
+        <span className="truncate">· {label}</span>
+        {failed > 0 ? <span className="shrink-0 text-[var(--error)]">· 失败 {failed}</span> : null}
+        {chevron}
+      </>,
+    );
+  }
+
+  const src = item.source;
+  const body = src ? (
+    sourceBody(src.name, src.status, label, true)
+  ) : (
     <>
       <span className="truncate">{label}</span>
-      {props.collapsible ? (
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-          data-testid="turn-head-chevron"
-          className={`size-4 shrink-0 opacity-70 transition-transform duration-200 motion-reduce:transition-none ${
-            props.open ? 'rotate-90' : ''
-          }`}
-        >
-          <path d="m9 18 6-6-6-6" />
-        </svg>
-      ) : null}
+      {chevron}
     </>
   );
+  return toggleButton(body);
+}
+
+/** 轮次状态头（对齐参照实现 _An）：细线分隔的状态行「已工作 N 秒 ›」——仅轮次
+ * 完成后渲染（运行中不出状态头，在途时长由流尾 WorkingRow 承载）；可折叠的头
+ * 点击展开/收起折叠历史（chevron 右向、展开态 rotate-90 朝下）；默认展开的段
+ * 不可点且不出箭头（参照 onOpenChange 缺席的头）。 */
+function TurnHeadRow(props: {
+  item: TurnHeadItem;
+  collapsible: boolean;
+  open: boolean;
+  onToggle?(): void;
+}) {
   return (
     <div
       className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-[var(--border)]/50 pb-2"
       data-testid="turn-head"
-      data-state={item.state}
+      data-state={props.item.state}
+      data-burst={props.item.sources ? String(props.item.sources.length) : undefined}
       data-history-open={props.collapsible ? String(props.open) : undefined}
     >
-      {props.collapsible ? (
-        <button
-          type="button"
-          aria-expanded={props.open}
-          aria-label={props.open ? '收起本轮工作过程' : '展开本轮工作过程'}
-          onClick={props.onToggle}
-          className="inline-flex max-w-full cursor-pointer items-center gap-2 text-left text-sm text-[var(--muted)] transition-colors hover:text-[var(--text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-        >
-          {body}
-        </button>
-      ) : (
-        <span className="inline-flex max-w-full items-center gap-2 text-left text-sm text-[var(--muted)]">
-          {body}
-        </span>
+      <TurnHeadContent {...props} />
+    </div>
+  );
+}
+
+/** 展开态整体块（用户裁定：「这应该是一个整体块」——状态头（时长 / 同批来源
+ *  组）与折叠历史合成单个内嵌卡片：来源行在上、细分隔线、工作过程在下，与块
+ *  外最终正文一眼分区。块随虚拟化单行承载（高度量测兼容）；块内行复用各单卡
+ *  组件（compact=无行距无列宽——统一由块容器承载）。 */
+function TurnBlock(props: {
+  head: TurnHeadItem;
+  rows: RenderItem[];
+  collapsible: boolean;
+  open: boolean;
+  onToggle?(): void;
+  interactionBusy?: boolean;
+  running?: boolean;
+  subagents?: Record<string, SubagentSnapshot>;
+  onInteractionDecision?(callId: string, allow: boolean, remember?: RememberRequest): void;
+  onInteractionAnswer?(
+    callId: string,
+    answer: string,
+    opts?: { declined?: boolean },
+  ): Promise<void>;
+  onErrorRetry?: () => void;
+  onOpenSubagent?(id: string): void;
+}) {
+  const singleRow = (r: Extract<RenderItem, { kind: 'single' }>) => {
+    const callId = r.item.kind === 'interaction' ? r.item.callId : null;
+    return (
+      <Row
+        item={r.item}
+        compact
+        busy={props.interactionBusy}
+        running={props.running}
+        // 交互卡回调装配（callId 寻址——与虚拟层单行同口径）
+        onDecision={
+          callId && props.onInteractionDecision
+            ? (allow, remember) => props.onInteractionDecision?.(callId, allow, remember)
+            : undefined
+        }
+        onAnswer={
+          callId && props.onInteractionAnswer
+            ? (answer, opts) =>
+                props.onInteractionAnswer?.(callId, answer, opts) ?? Promise.resolve()
+            : undefined
+        }
+        onErrorRetry={props.onErrorRetry}
+      />
+    );
+  };
+  return (
+    <div
+      data-testid="turn-block"
+      data-state={props.head.state}
+      data-burst={props.head.sources ? String(props.head.sources.length) : undefined}
+      data-history-open={props.collapsible ? String(props.open) : undefined}
+      className="flex flex-col gap-2 rounded-[var(--radius-sm)] border border-[var(--border)]/60 bg-[var(--tool-inset-bg)] px-3 py-2.5"
+    >
+      <TurnHeadContent
+        item={props.head}
+        collapsible={props.collapsible}
+        open={props.open}
+        onToggle={props.onToggle}
+      />
+      {/* 细分隔线：来源/时长区与工作过程分区 */}
+      <div className="border-t border-[var(--border)]/50" aria-hidden="true" />
+      {props.rows.map((r) =>
+        r.kind === 'toolGroup' ? (
+          <ToolCallGroup key={r.key} items={r.items} live={r.live} />
+        ) : r.kind === 'agent' ? (
+          <AgentRow
+            key={r.key}
+            item={r.item}
+            polls={r.polls}
+            snapshot={props.subagents?.[launchedSubagentIdOf(r.item) ?? '']}
+            onOpen={
+              props.onOpenSubagent && launchedSubagentIdOf(r.item)
+                ? () => props.onOpenSubagent?.(launchedSubagentIdOf(r.item) ?? '')
+                : undefined
+            }
+          />
+        ) : r.kind === 'single' ? (
+          <span key={r.key}>{singleRow(r)}</span>
+        ) : null,
       )}
     </div>
   );
 }
 
-/** 流尾工作状态行（对齐参照实现 loading slot 行 zpn：运行中轮次末尾的
- *  「工作中 N 秒」——点球图标（LoadingOrb，参照 Rpn）+ 渐变流动的「工作中」
- *  标签 + 等宽小字弱色的实时时长，三段 gap-2；整行挂载淡入（参照
- *  data-zcode-chat-loading-animate）；1s tick 实时时长；主栏与分屏面板同形态。
- *  tick 走计数器 state——渲染期现算文案，无 effect 内同步 setState）。 */
+/** 流尾工作状态行（运行中轮次末尾的「工作中 N 秒」）：纯文字标签 + 等宽小字
+ *  弱色的实时时长（用户裁定：不挂加载动画——旋转球与渐变流动效果撤除，保留
+ *  实时时长）；整行挂载淡入；1s tick 实时时长；主栏与分屏面板同形态。tick 走
+ *  计数器 state——渲染期现算文案，无 effect 内同步 setState）。 */
 function WorkingRow(props: { startedAt?: number }) {
   const [, setTick] = useState(0);
   const live = props.startedAt !== undefined;
@@ -199,10 +401,7 @@ function WorkingRow(props: { startedAt?: number }) {
       className="working-in inline-flex w-fit items-center gap-2 text-sm leading-[1.5]"
       data-testid="turn-working"
     >
-      <span className="flex size-4 shrink-0 items-center justify-center" data-chat-loading-icon="">
-        <LoadingOrb />
-      </span>
-      <span className="gradient-text font-normal" data-testid="turn-working-label">
+      <span className="text-[var(--muted)]" data-testid="turn-working-label">
         工作中
       </span>
       {elapsed ? (
@@ -225,13 +424,12 @@ function Row(props: {
   wrap?: SegWrap;
   /** 本轮折叠历史是否展开（状态头 aria-expanded / chevron 朝向） */
   historyOpen?: boolean;
+  /** 紧凑形态（历史块内行）：无行距无列宽——统一由 HistoryBlock 容器承载 */
+  compact?: boolean;
   running?: boolean;
   onDecision?(allow: boolean, remember?: RememberRequest): void;
   onAnswer?(answer: string, opts?: { declined?: boolean }): Promise<void>;
   onErrorRetry?: () => void;
-  /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
-   *  缺省行只读不可点 */
-  onOpenSubagentEntry?(notice: import('@/utils/subagentNotice').SubagentNotice): void;
   /** 折叠历史开合回调（状态头点击——宿主写 expandedSegs+bump） */
   onToggleHistory?(segKey: string): void;
 }) {
@@ -241,9 +439,8 @@ function Row(props: {
       <MessageBubble
         item={item}
         // 轮次内行：行距全归 TurnRow（本行自身不留白）；助手操作条另由段尾
-        // turnActions 行承载
-        flush={!!props.wrap}
-        onOpenSubagentEntry={props.onOpenSubagentEntry}
+        // turnActions 行承载；紧凑形态（历史块内）同理
+        flush={props.compact || !!props.wrap}
       />
     );
   if (item.kind === 'tool') return <ToolCard item={item} />;
@@ -366,9 +563,6 @@ export function MessageList(props: {
   /** run_error 行重试回调（对齐参照实现 Z8：语义=resume run 空文本恢复，与审批
    * 回填恢复链同款；缺省不渲染重试钮——纯历史浏览无运行通道时不误导） */
   onErrorRetry?: () => void;
-  /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
-   *  缺省行只读不可点 */
-  onOpenSubagentEntry?(notice: import('@/utils/subagentNotice').SubagentNotice): void;
   /** 子智能体启动行点击回调（入参=子代理实例 id——ChatPage 匹配快照开分屏）；
    *  缺省行只读不可点 */
   onOpenSubagent?(id: string): void;
@@ -411,6 +605,9 @@ export function MessageList(props: {
   const activeRafRef = useRef(0);
   // flash 计时器句柄（连跳时清理上一轮的清除定时）
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 「显示思考过程」开关（参照 settings.messageStreamShowReasoning）：关时每轮
+  // 只留首条思考行——主栏与分屏面板同口径（纯本地偏好，设置页拨动即时重算）
+  const [showReasoning] = useShowReasoning();
 
   const renderItems = useMemo(
     () =>
@@ -418,8 +615,9 @@ export function MessageList(props: {
         expandedSegs: expandedSet,
         lastTurnRunning: props.running,
         runningSince: props.runningSince,
+        showReasoning,
       }),
-    [props.items, expandedSet, props.running, props.runningSince],
+    [props.items, expandedSet, props.running, props.runningSince, showReasoning],
   );
 
   // 子代理实例 id → 名称投影（通信族工具行 / 启动行的目标名数据源——快照表派生）
@@ -431,13 +629,15 @@ export function MessageList(props: {
   // 消息 id → items 数组下标（origIdx 语义）：msg-{origIdx} 锚的映射来源
   const origIdxMap = useMemo(() => new Map(props.items.map((it, i) => [it.id, i])), [props.items]);
 
-  // 用户轮次在渲染流中的行（renderIndex 升序）：active 追踪与跳转定位的数据源
+  // 用户轮次在渲染流中的行（renderIndex 升序）：active 追踪与跳转定位的数据源。
+  // 子代理通知行不计（导航刻度同样不落通知续跑轮——ChatPage userTurns 同口径）：
+  // 读到通知续跑段时 active 仍落在其前的用户轮上，刻度不高亮到不存在的轮次
   const turnRows = useMemo(() => {
     const rows: { renderIndex: number; msgId: string; origIdx: number }[] = [];
     renderItems.forEach((r, i) => {
       if (r.kind !== 'single') return;
       const it = r.item;
-      if (it.kind === 'message' && it.role === 'user') {
+      if (it.kind === 'message' && it.role === 'user' && !parseSubagentNotice(it.text)) {
         rows.push({ renderIndex: i, msgId: it.id, origIdx: origIdxMap.get(it.id) ?? 0 });
       }
     });
@@ -692,6 +892,25 @@ export function MessageList(props: {
                       <AssistantActions item={row.item} visible={hoverSeg === row.wrap?.segKey} />
                     ) : row.kind === 'working' ? (
                       <WorkingRow startedAt={row.startedAt} />
+                    ) : row.kind === 'turnBlock' ? (
+                      <TurnBlock
+                        head={row.head}
+                        rows={row.rows}
+                        collapsible={!!row.wrap?.collapsible}
+                        open={row.wrap ? expandedSet.has(row.wrap.segKey) : false}
+                        onToggle={
+                          row.wrap?.segKey
+                            ? () => onToggleHistory(row.wrap?.segKey ?? '')
+                            : undefined
+                        }
+                        interactionBusy={props.interactionBusy}
+                        running={props.running}
+                        subagents={props.subagents}
+                        onInteractionDecision={props.onInteractionDecision}
+                        onInteractionAnswer={props.onInteractionAnswer}
+                        onErrorRetry={props.onErrorRetry}
+                        onOpenSubagent={props.onOpenSubagent}
+                      />
                     ) : row.kind === 'agent' ? (
                       // 子智能体启动行（参照 Ggn）：头像 + 名称 + 任务标题 / 实时动作
                       <AgentRow
@@ -724,7 +943,6 @@ export function MessageList(props: {
                             : undefined
                         }
                         onErrorRetry={props.onErrorRetry}
-                        onOpenSubagentEntry={props.onOpenSubagentEntry}
                         onToggleHistory={onToggleHistory}
                       />
                     )}

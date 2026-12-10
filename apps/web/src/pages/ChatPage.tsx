@@ -27,7 +27,7 @@ import { SubagentActivityPill } from '@/components/SubagentActivityPill';
 import { SubagentSessionPanel } from '@/components/SubagentSessionPanel';
 import { withInteractionPending } from '@/utils/interaction';
 import { parseSubagentNotice, noticeStatsOf } from '@/utils/subagentNotice';
-import { isBoardDigestOnly, splitBoardDigest } from '@/utils/boardDigest';
+import { splitBoardInjected } from '@/utils/boardDigest';
 import {
   ASK_USER_TOOL,
   resetAskInteractionMemo,
@@ -99,6 +99,14 @@ export function ChatPage() {
   );
 }
 
+/** 拖拽载荷是否带文件（参照 yIn / ken：types 含 Files，或 items 里有 file 项
+ *  ——后者是部分浏览器拖文件时 types 不带 Files 的兜底判据）。 */
+function hasFilePayload(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  if (Array.from(dt.types ?? []).includes('Files')) return true;
+  return Array.from(dt.items ?? []).some((item) => item.kind === 'file');
+}
+
 function ChatInner(props: { sessionId: string }) {
   const client = useApi();
   const { session } = useSession(client, props.sessionId);
@@ -132,11 +140,33 @@ function ChatInner(props: { sessionId: string }) {
     [],
   );
   const onDragOver = (e: React.DragEvent) => {
-    if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+    if (!hasFilePayload(e.dataTransfer)) return;
     e.preventDefault();
+    // dropEffect=copy（参照 v4 附件区 dragover）：只加附件，不触发浏览器默认的
+    // 导航/打开文件
+    e.dataTransfer.dropEffect = 'copy';
     setDragActive(true);
     armDragFallback();
   };
+  // 容器 dragleave（参照 onDragLeave：进入的元素仍在容器内不收）：子元素间穿越
+  // 不收遮罩；离开容器（relatedTarget 在容器外 / 离开窗口为 null）立即收——
+  // 不等 300ms 兜底定时
+  const onDragLeave = (e: React.DragEvent) => {
+    const next = e.relatedTarget;
+    if (next instanceof Node && e.currentTarget.contains(next)) return;
+    clearDragTimer();
+    setDragActive(false);
+  };
+  // 窗口失焦收遮罩（参照 window blur 监听）：拖拽中切走窗口 / 弹出系统对话框，
+  // 不再有 dragover 也不一定有 dragleave
+  useEffect(() => {
+    const hide = () => {
+      clearDragTimer();
+      setDragActive(false);
+    };
+    window.addEventListener('blur', hide);
+    return () => window.removeEventListener('blur', hide);
+  }, [clearDragTimer]);
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     clearDragTimer();
@@ -331,33 +361,40 @@ function ChatInner(props: { sessionId: string }) {
   // 轮次导航（会话内用户轮次跳转）：通知行过滤（胶囊组重构批）——子代理通知
   // 行不再出卡（纯胶囊组裁定），轮次导航同样不落"空气轮"（跳过去无内容可看）。
   // answer=该轮助手回答预览（刻度悬停浮卡副文，参照 navigator 的 assistantPreview
-  // 取前 320 字）；running=末轮在途（参照 isRunning）
+  // 取前 320 字）；running=末轮在途（参照 isRunning）。通知续跑自成一轮
+  //（chatFlow 切轮）——其后的回复不属于该用户轮，回答预览到通知行为止
   const userTurns = useMemo<TurnEntry[]>(() => {
     const out: TurnEntry[] = [];
     const answers: string[][] = [];
+    let answerOpen = false;
     viewItems.forEach((it, idx) => {
       if (it.kind === 'message' && it.role === 'user') {
-        if (parseSubagentNotice(it.text)) return;
-        // 纯留言板摘要行（本轮 user turn 只有系统注入的引导行，无用户发言）同样
-        // 不落空气轮——渲染层整行不出（chatFlow flowRows），跳过去无内容可看
-        if (isBoardDigestOnly(it.text)) return;
-        // 问题预览只取用户原文（留言板摘要是系统注入的引导信息——与气泡同口径剥离）
-        const split = splitBoardDigest(it.text);
+        if (parseSubagentNotice(it.text)) {
+          answerOpen = false;
+          return;
+        }
+        // 无用户发言的行不落空气轮——跳过去没有用户气泡可看：纯留言板摘要行
+        //（本轮只有系统引导，渲染层整行不出）/ 只有来信信封的行（渲染成来信行，
+        // 不是用户发言）。预览取用户原文（摘要与来信是系统注入——与气泡同口径剥离）
+        const injected = splitBoardInjected(it.text);
+        if (injected.userText.trim().length === 0) {
+          answerOpen = false;
+          return;
+        }
         out.push({
           idx,
           msgId: it.id,
-          preview: (split.digest ? split.userText : it.text)
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 120),
+          preview: injected.userText.replace(/\s+/g, ' ').trim().slice(0, 120),
           // 发送时刻（审计 P3 #22）：实时 optimistic / 回放 createdAt 双源
           time: it.timestamp,
         });
         answers.push([]);
+        answerOpen = true;
       } else if (
         it.kind === 'message' &&
         it.role === 'assistant' &&
         it.text &&
+        answerOpen &&
         answers.length > 0
       ) {
         answers[answers.length - 1]?.push(it.text);
@@ -553,6 +590,7 @@ function ChatInner(props: { sessionId: string }) {
     <div
       className="chat-page-root relative flex h-full flex-col bg-[var(--bg)] text-[var(--text)]"
       onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
       onDrop={onDrop}
       onDragEnd={() => {
         clearDragTimer();
@@ -626,19 +664,9 @@ function ChatInner(props: { sessionId: string }) {
               // 错误条重试（对齐参照实现 Z8）：语义 = resume run（空文本恢复——与审批
               // 回填恢复链同款）；resume SSE 错误兜底吞掉不阻断 UI
               onErrorRetry={() => void run.start('').catch(() => {})}
-              // 行式条目点击 → 匹配快照开分屏（notice.runId ↔ 快照 sessionId 后缀
-              // 同源——notice 无 sessionId 字段，runId 与快照 sessionId 由 launch
-              // 关联）；未匹配（快照表空/历史回放）静默忽略
-              onOpenSubagentEntry={(notice) => {
-                const snap = subagentList.find(
-                  (s) =>
-                    s.sessionId.endsWith(notice.runId) ||
-                    notice.runId.endsWith(s.sessionId.replace('subagent-', '')),
-                );
-                if (snap) openSubagentPanel(snap);
-              }}
               // 子智能体启动行点击 → 按实例 id 匹配快照开分屏（参照 Ggn 的
-              // agentSummaryAction：在右侧打开子会话）
+              // agentSummaryAction：在右侧打开子会话）；子代理完成通知不在消息流
+              // 渲染（通知改面板方案），开分屏统一走活动面板的子智能体目录
               onOpenSubagent={(id) => {
                 const snap = state.subagents[id];
                 if (snap) openSubagentPanel(snap);
