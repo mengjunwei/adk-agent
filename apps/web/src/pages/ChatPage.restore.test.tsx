@@ -76,9 +76,7 @@ async function startRun() {
 describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
   it('刷新态 ask_user 恢复卡可答：等待表项渲染输入框，提交走 ask-answer + 空文本 resume run，成功后答案回显', async () => {
     const { client, calls, sseFetch } = makeClient({
-      approvals: [
-        { callId: 'call-ask-9', tool: 'ask_user', preview: '{"question":"几点开会？"}' },
-      ],
+      approvals: [{ callId: 'call-ask-9', tool: 'ask_user', preview: '{"question":"几点开会？"}' }],
     });
     renderChat(client);
     // 刷新态断点修复主断言：不发任何消息（无 SSE 通道），等待表 GET 挂载拉取后
@@ -103,17 +101,15 @@ describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
 
   it('刷新态 shell 恢复卡可决：允许走 approve（零 UUID 占位 runId + callId 寻址）并落定已允许', async () => {
     const { client, calls } = makeClient({
-      approvals: [
-        { callId: 'call-sh-7', tool: 'shell', preview: '{"command":"rm -rf /tmp/x"}' },
-      ],
+      approvals: [{ callId: 'call-sh-7', tool: 'shell', preview: '{"command":"rm -rf /tmp/x"}' }],
     });
     renderChat(client);
     await screen.findByRole('button', { name: '允许执行' });
     expect(screen.getByText('rm -rf /tmp/x')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: '允许执行' }));
     await waitFor(() => {
-      const approve = calls.find((c) =>
-        c.path === '/api/runs/00000000-0000-0000-0000-000000000000/approve',
+      const approve = calls.find(
+        (c) => c.path === '/api/runs/00000000-0000-0000-0000-000000000000/approve',
       );
       // 恢复卡无 runId：approve 路径 run_id 仅语义占位（服务端忽略），寻址键是
       // body.approvalId = 等待表 callId；remember 默认 false
@@ -168,9 +164,7 @@ describe('ChatPage 审批等待态服务端恢复（刷新态）', () => {
 
   it('与 SSE 实时卡不双渲染：同 callId 实时卡优先（新鲜 preview 与真实 runId 寻址）', async () => {
     const { client, calls, emit } = makeClient({
-      approvals: [
-        { callId: 'call-live-1', tool: 'shell', preview: '{"command":"echo stale"}' },
-      ],
+      approvals: [{ callId: 'call-live-1', tool: 'shell', preview: '{"command":"echo stale"}' }],
     });
     renderChat(client);
     await startRun();
@@ -263,7 +257,10 @@ describe('ChatPage 活跃 run 刷新恢复订阅', () => {
       handlers.forEach((h) => h({ type: 'text_delta', delta: '刷新后的增量' } as SseEvent));
       await new Promise((resolve) => requestAnimationFrame(resolve));
     });
-    await waitFor(() => expect(screen.getByText('刷新后的增量')).toBeInTheDocument());
+    // 流式期正文按字包 span 逐词浮现——按正文容器的文本内容断言
+    await waitFor(() =>
+      expect(screen.getByTestId('assistant-body')).toHaveTextContent('刷新后的增量'),
+    );
     // 终态帧：回 idle（发送按钮回归、打断消失）
     await act(async () => {
       handlers.forEach((h) => h({ type: 'run_finished', runId: 'r-7' } as SseEvent));

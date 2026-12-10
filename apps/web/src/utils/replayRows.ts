@@ -39,31 +39,73 @@ export interface CodecFunctionCall {
 }
 
 /**
- * 提取 codec 行 meta.parts 里的全部 FunctionCall part。
- * callId 回退口径对齐 translate.rs：FunctionCall.id 为 None（Gemini 类）→ 用工具名。
+ * codec 行 parts 的有序切片：一步模型响应的组成部分，按模型输出顺序排列
+ * （思考 → 正文 → 函数调用可交错）。回放按此顺序落行——思考块 / 正文段 / 工具
+ * 卡各成一行（对齐参照实现 reasoning → assistantText → toolCall 的行序）。
  */
-export function codecCallsOf(meta: unknown): CodecFunctionCall[] {
+export type CodecPart =
+  | { type: 'thinking'; text: string }
+  | { type: 'text'; text: string }
+  | { type: 'call'; callId: string; name: string; argsText: string }
+  | { type: 'result'; callId: string; name: string; response: unknown };
+
+function callIdOf(id: unknown, fallback: string): string {
+  return str(id) || fallback;
+}
+
+function argsTextOf(args: unknown): string {
+  if (typeof args === 'string') return args;
+  if (args !== undefined && args !== null) {
+    try {
+      return JSON.stringify(args);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+/** 提取 codec 行 meta.parts 的有序切片（非 codec 行 / 无 parts → 空数组）。 */
+export function codecPartsOf(meta: unknown): CodecPart[] {
   const row = asObject(meta);
   const parts = isCodecRowMeta(meta) && row ? (row.parts as unknown[]) : [];
-  const out: CodecFunctionCall[] = [];
+  const out: CodecPart[] = [];
   for (const p of parts) {
     const o = asObject(p);
-    if (!o || !('name' in o) || !('args' in o)) continue;
-    const name = str(o['name']);
-    if (!name) continue;
-    const id = str(o['id']);
-    let argsText = '';
-    if (typeof o['args'] === 'string') argsText = o['args'];
-    else if (o['args'] !== undefined && o['args'] !== null) {
-      try {
-        argsText = JSON.stringify(o['args']);
-      } catch {
-        argsText = '';
-      }
+    if (!o) continue;
+    if (typeof o['thinking'] === 'string' && o['thinking']) {
+      out.push({ type: 'thinking', text: o['thinking'] });
+      continue;
     }
-    out.push({ callId: id || name, name, argsText });
+    if (typeof o['text'] === 'string' && o['text']) {
+      out.push({ type: 'text', text: o['text'] });
+      continue;
+    }
+    if ('name' in o && 'args' in o) {
+      const name = str(o['name']);
+      if (name) out.push({ type: 'call', callId: callIdOf(o['id'], name), name, argsText: argsTextOf(o['args']) });
+      continue;
+    }
+    const fr = asObject(o['functionResponse']);
+    if (fr) {
+      const name = str(fr['name']);
+      out.push({
+        type: 'result',
+        callId: callIdOf(o['id'], name || 'unknown'),
+        name: name || 'unknown',
+        response: fr['response'],
+      });
+    }
   }
   return out;
+}
+
+/** 提取 codec 行 meta.parts 里的全部 FunctionCall part。
+ * callId 回退口径对齐 translate.rs：FunctionCall.id 为 None（Gemini 类）→ 用工具名。 */
+export function codecCallsOf(meta: unknown): CodecFunctionCall[] {
+  return codecPartsOf(meta).flatMap((p) =>
+    p.type === 'call' ? [{ callId: p.callId, name: p.name, argsText: p.argsText }] : [],
+  );
 }
 
 /** codec FunctionResponse part 引用（camelCase 包裹：{"functionResponse":{"name","response"},"id"?}）。 */
@@ -75,36 +117,16 @@ export interface CodecFunctionResponse {
 
 /** 提取 codec 行 meta.parts 里的全部 FunctionResponse part（callId 回退同 FunctionCall）。 */
 export function codecResultsOf(meta: unknown): CodecFunctionResponse[] {
-  const row = asObject(meta);
-  const parts = isCodecRowMeta(meta) && row ? (row.parts as unknown[]) : [];
-  const out: CodecFunctionResponse[] = [];
-  for (const p of parts) {
-    const o = asObject(p);
-    if (!o) continue;
-    const fr = asObject(o['functionResponse']);
-    if (!fr) continue;
-    const name = str(fr['name']);
-    const id = str(o['id']);
-    out.push({
-      callId: id || name || 'unknown',
-      name: name || 'unknown',
-      response: fr['response'],
-    });
-  }
-  return out;
+  return codecPartsOf(meta).flatMap((p) =>
+    p.type === 'result' ? [{ callId: p.callId, name: p.name, response: p.response }] : [],
+  );
 }
 
 /** 提取 codec 行 meta.parts 里的 thinking 文本（THINKING 行正文在 parts，text 列为 None）。 */
 export function codecThinkingOf(meta: unknown): string {
-  const row = asObject(meta);
-  const parts = isCodecRowMeta(meta) && row ? (row.parts as unknown[]) : [];
-  const texts: string[] = [];
-  for (const p of parts) {
-    const o = asObject(p);
-    const t = o ? o['thinking'] : null;
-    if (typeof t === 'string' && t) texts.push(t);
-  }
-  return texts.join('\n');
+  return codecPartsOf(meta)
+    .flatMap((p) => (p.type === 'thinking' ? [p.text] : []))
+    .join('\n');
 }
 
 /** 业务行 meta 的窄形态（有顶层 callId 字符串键——RowMeta 无该键）。 */

@@ -27,6 +27,7 @@ import { SubagentActivityPill } from '@/components/SubagentActivityPill';
 import { SubagentSessionPanel } from '@/components/SubagentSessionPanel';
 import { withInteractionPending } from '@/utils/interaction';
 import { parseSubagentNotice, noticeStatsOf } from '@/utils/subagentNotice';
+import { isBoardDigestOnly, splitBoardDigest } from '@/utils/boardDigest';
 import {
   ASK_USER_TOOL,
   resetAskInteractionMemo,
@@ -34,7 +35,7 @@ import {
 } from '@/components/InteractionCard';
 import { resetToolExpandMemo } from '@/components/ToolCard';
 import { resetToolGroupExpandMemo } from '@/components/ToolCallGroup';
-import { resetExchangeExpandMemo } from '@/components/SubagentExchangeCard';
+import { resetReasoningExpandMemo } from '@/components/ReasoningRow';
 import { SessionTitle } from '@/components/SessionTitle';
 import { Icon, ICON_HAND } from '@/components/icons';
 
@@ -72,7 +73,10 @@ function SteerNotice(props: { onDone: () => void }) {
     return () => clearTimeout(timer);
   }, [onDone]);
   return (
-    <div className="mx-4 mb-1 rounded-[var(--radius-sm)] bg-[var(--accent-dim)] px-3 py-1.5 text-xs text-[var(--accent-secondary)]" data-testid="steer-notice">
+    <div
+      className="mx-4 mb-1 rounded-[var(--radius-sm)] bg-[var(--accent-dim)] px-3 py-1.5 text-xs text-[var(--accent-secondary)]"
+      data-testid="steer-notice"
+    >
       已加入当前轮（steer）——模型将在本轮剩余推理中使用
     </div>
   );
@@ -152,7 +156,7 @@ function ChatInner(props: { sessionId: string }) {
       resetAskInteractionMemo();
       resetToolExpandMemo();
       resetToolGroupExpandMemo();
-      resetExchangeExpandMemo();
+      resetReasoningExpandMemo();
     };
   }, [props.sessionId]);
   // goal 状态卡（Task 10）：health capabilities 无 goal 能力位（未启用/装配降级）
@@ -260,10 +264,11 @@ function ChatInner(props: { sessionId: string }) {
 
   // 审批等待态服务端恢复（架构断点修复）：pendingApproval 是 SSE 内存态，刷新即丢
   // ——等待表 GET 重建交互卡（挂载/会话切换/run 结束后拉取，见 hook 注释）
-  const {
-    pending: restoredApprovals,
-    remove: removeRestored,
-  } = usePendingApprovals(client, props.sessionId, !state.running);
+  const { pending: restoredApprovals, remove: removeRestored } = usePendingApprovals(
+    client,
+    props.sessionId,
+    !state.running,
+  );
   // 活跃 run 刷新恢复订阅（脱管终结）：回放装载完成后查运行态——运行中则挂 GET
   // run/stream 续流（text_delta 等增量从挂流时刻起续；刷新前已损失的增量不追溯，
   // 轮末整轮 message 行落库回放兜底——下次重进完整）
@@ -324,23 +329,50 @@ function ChatInner(props: { sessionId: string }) {
   }, [state.goal, restoredApprovals, state.pendingApproval]);
 
   // 轮次导航（会话内用户轮次跳转）：通知行过滤（胶囊组重构批）——子代理通知
-  // 行不再出卡（纯胶囊组裁定），轮次导航同样不落"空气轮"（跳过去无内容可看）
+  // 行不再出卡（纯胶囊组裁定），轮次导航同样不落"空气轮"（跳过去无内容可看）。
+  // answer=该轮助手回答预览（刻度悬停浮卡副文，参照 navigator 的 assistantPreview
+  // 取前 320 字）；running=末轮在途（参照 isRunning）
   const userTurns = useMemo<TurnEntry[]>(() => {
     const out: TurnEntry[] = [];
+    const answers: string[][] = [];
     viewItems.forEach((it, idx) => {
       if (it.kind === 'message' && it.role === 'user') {
         if (parseSubagentNotice(it.text)) return;
+        // 纯留言板摘要行（本轮 user turn 只有系统注入的引导行，无用户发言）同样
+        // 不落空气轮——渲染层整行不出（chatFlow flowRows），跳过去无内容可看
+        if (isBoardDigestOnly(it.text)) return;
+        // 问题预览只取用户原文（留言板摘要是系统注入的引导信息——与气泡同口径剥离）
+        const split = splitBoardDigest(it.text);
         out.push({
           idx,
           msgId: it.id,
-          preview: it.text.replace(/\s+/g, ' ').trim().slice(0, 120),
+          preview: (split.digest ? split.userText : it.text)
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 120),
           // 发送时刻（审计 P3 #22）：实时 optimistic / 回放 createdAt 双源
           time: it.timestamp,
         });
+        answers.push([]);
+      } else if (
+        it.kind === 'message' &&
+        it.role === 'assistant' &&
+        it.text &&
+        answers.length > 0
+      ) {
+        answers[answers.length - 1]?.push(it.text);
       }
+    });
+    out.forEach((turn, i) => {
+      const answer = (answers[i] ?? []).join('\n').slice(0, 320);
+      if (answer) turn.answer = answer;
     });
     return out;
   }, [viewItems]);
+  const navTurns = useMemo<TurnEntry[]>(() => {
+    if (!state.running || userTurns.length === 0) return userTurns;
+    return userTurns.map((t, i) => (i === userTurns.length - 1 ? { ...t, running: true } : t));
+  }, [userTurns, state.running]);
   // 当前轮（MessageList 滚动跟随上报）+ 跳转指令（seq 递增——连跳同轮次也重触发）
   const [activeTurnMsgId, setActiveTurnMsgId] = useState<string | null>(null);
   const [turnJump, setTurnJump] = useState<TurnJump | null>(null);
@@ -351,20 +383,14 @@ function ChatInner(props: { sessionId: string }) {
   // 审批 runId 寻址：实时卡（本会话流）带真实 runId；恢复卡带零 UUID 占位
   //（路径参数服务端忽略，寻址键是 body.approvalId=callId，见 RESTORE_RUN_PLACEHOLDER）
   const resolveRunId = (callId: string): string =>
-    state.pendingApproval?.callId === callId ? state.pendingApproval.runId : RESTORE_RUN_PLACEHOLDER;
+    state.pendingApproval?.callId === callId
+      ? state.pendingApproval.runId
+      : RESTORE_RUN_PLACEHOLDER;
 
   // ── 通知行统计（胶囊组重构批）：消息流通知行聚合为 activity 胶囊计数源——
   // 快照域未装配（GET 404）/快照空而通知行落库的历史会话兜底"已结束 N · 失败 P"
   //（快照在场时快照事实源优先，不混入）
   const noticeStats = useMemo(() => noticeStatsOf(viewItems), [viewItems]);
-
-  // 子代理实例 id → 显示名投影（轮次段聚合批）：父子链胶囊名字派生的兜底源
-  // （链内 response.name 缺席时查表——message_subagent 回执无 name 只有 id，
-  // 快照表 name 是唯一可读名；空表 = 快照未装配，胶囊文案回落不硬造）
-  const subagentNames = useMemo(
-    () => Object.fromEntries(subagentList.map((s) => [s.id, s.name])),
-    [subagentList],
-  );
 
   const onGoalPatch = (status: string) => {
     setResumeBusy(true);
@@ -426,7 +452,9 @@ function ChatInner(props: { sessionId: string }) {
   // 通知统计兜底（快照空且通知行有终态——历史回放场景出计数胶囊；行列表仍以
   // 快照为准，无快照时面板呈空态文案）
   const noticeCapsule =
-    subagentsEnabled && subagentList.length === 0 && (noticeStats.ended > 0 || noticeStats.failed > 0) ? (
+    subagentsEnabled &&
+    subagentList.length === 0 &&
+    (noticeStats.ended > 0 || noticeStats.failed > 0) ? (
       <SubagentActivityPill subagents={[]} noticeStats={noticeStats} />
     ) : null;
 
@@ -439,11 +467,7 @@ function ChatInner(props: { sessionId: string }) {
     const row = restoredApprovals.find((a) => a.callId === callId);
     return row ? { tool: row.tool, preview: row.preview } : undefined;
   };
-  const onInteractionDecision = (
-    callId: string,
-    allow: boolean,
-    remember?: RememberRequest,
-  ) => {
+  const onInteractionDecision = (callId: string, allow: boolean, remember?: RememberRequest) => {
     dispatch({
       type: 'interaction_settled',
       callId,
@@ -544,9 +568,7 @@ function ChatInner(props: { sessionId: string }) {
           data-testid="drag-overlay"
         >
           <div className="flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--accent)] px-4 py-2 text-sm text-[var(--text)] shadow-sm">
-            <Icon size={16}>
-              {ICON_HAND}
-            </Icon>
+            <Icon size={16}>{ICON_HAND}</Icon>
             <span>松开以添加附件</span>
           </div>
         </div>
@@ -590,7 +612,7 @@ function ChatInner(props: { sessionId: string }) {
             左栏（参照实现：输入框属于会话列、右侧面板通高），非分屏形态不变 */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="chat-main-col">
           <div className="flex min-h-0 flex-1 flex-row">
-            <TurnNav turns={userTurns} activeMsgId={activeTurnMsgId} onJump={jumpToTurn} />
+            <TurnNav turns={navTurns} activeMsgId={activeTurnMsgId} onJump={jumpToTurn} />
             <MessageList
               items={viewItems}
               loading={!state.loaded}
@@ -609,22 +631,26 @@ function ChatInner(props: { sessionId: string }) {
               // 关联）；未匹配（快照表空/历史回放）静默忽略
               onOpenSubagentEntry={(notice) => {
                 const snap = subagentList.find(
-                  (s) => s.sessionId.endsWith(notice.runId) || notice.runId.endsWith(s.sessionId.replace('subagent-', '')),
+                  (s) =>
+                    s.sessionId.endsWith(notice.runId) ||
+                    notice.runId.endsWith(s.sessionId.replace('subagent-', '')),
                 );
                 if (snap) openSubagentPanel(snap);
               }}
-              // 子代理名投影（轮次段聚合批）：父子链胶囊"与子代理 {name} 交互"
-              // 的名字兜底源（response.name 缺席时查表）
-              subagentNames={subagentNames}
+              // 子智能体启动行点击 → 按实例 id 匹配快照开分屏（参照 Ggn 的
+              // agentSummaryAction：在右侧打开子会话）
+              onOpenSubagent={(id) => {
+                const snap = state.subagents[id];
+                if (snap) openSubagentPanel(snap);
+              }}
+              // 子代理快照表：启动行的实时状态 / 当前动作 + 通信族行的目标名数据源
+              subagents={state.subagents}
             />
           </div>
           {/* steer 注入内联提示（steer_accepted 消费）：3 秒自动消退（组件侧计时消账；
               onDone 用 useCallback 稳定引用——内联箭头每次渲染新函数会重置计时器） */}
           {state.steerNote ? (
-            <SteerNotice
-              key={state.steerNote.id}
-              onDone={dismissSteerNote}
-            />
+            <SteerNotice key={state.steerNote.id} onDone={dismissSteerNote} />
           ) : null}
           {/* 子代理消息流呈现收口（胶囊组重构批）：独立卡/活跃胶囊 footer 位退役
               ——消息流内子代理呈现 = 纯胶囊组（composer 上沿） */}
@@ -634,9 +660,7 @@ function ChatInner(props: { sessionId: string }) {
           {/* 底部行：composer 左缘与消息正文同缘——轮次导航轨道在流内占位时
               留出同宽占位（右缘由 --msg-gutter 槽宽对齐）；steer 提示随框同缩进 */}
           <div className="flex flex-row" data-testid="chat-bottom-row">
-            {userTurns.length > 0 ? (
-              <div className="turn-nav-space" aria-hidden="true" />
-            ) : null}
+            {userTurns.length > 0 ? <div className="turn-nav-space" aria-hidden="true" /> : null}
             <div className="flex min-w-0 flex-1 flex-col">
               <Composer
                 running={state.running}

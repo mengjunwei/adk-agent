@@ -117,7 +117,9 @@ describe('ChatPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '发送' }));
     emit({ type: 'text_delta', delta: '流式' } as SseEvent);
     emit({ type: 'text_delta', delta: '输出' } as SseEvent);
-    await waitFor(() => expect(screen.getByText('流式输出')).toBeInTheDocument());
+    // 流式期正文按字包 span 逐词浮现（参照 streamingReveal）——按正文容器的
+    // 文本内容断言，不按单节点全文匹配
+    await waitFor(() => expect(screen.getByTestId('assistant-body')).toHaveTextContent('流式输出'));
   });
 
   it('发送输入触发 run 流并乐观显示用户消息', async () => {
@@ -133,9 +135,8 @@ describe('ChatPage', () => {
       expect(
         // useRunRestore 挂载期先查 GET run（无请求体 json=undefined，同路径落
         // calls）——POST 体取该路径下带 json 的最后一条记录，绕开恢复链查询噪音
-        [...calls]
-          .reverse()
-          .find((c) => c.path === '/api/sessions/s-1/run' && c.json !== undefined)?.json,
+        [...calls].reverse().find((c) => c.path === '/api/sessions/s-1/run' && c.json !== undefined)
+          ?.json,
       ).toEqual({
         messages: [{ role: 'user', text: '第一句' }],
       }),
@@ -159,9 +160,7 @@ describe('ChatPage', () => {
       expect(screen.getByText(/已加入当前轮/)).toBeInTheDocument();
       // 3 秒计时到期自动消账（组件侧 dispatch steer_note_dismiss；act 外更新经 waitFor 收敛）
       await vi.advanceTimersByTimeAsync(3100);
-      await waitFor(() =>
-        expect(screen.queryByTestId('steer-notice')).not.toBeInTheDocument(),
-      );
+      await waitFor(() => expect(screen.queryByTestId('steer-notice')).not.toBeInTheDocument());
     } finally {
       vi.useRealTimers();
     }
@@ -199,10 +198,34 @@ describe('ChatPage', () => {
         message: 'ok',
         data: {
           items: [
-            { ordinal: 1, kind: 'message', role: 1, text: '第一轮提问', createdAt: '2026-11-22T08:00:00Z' },
-            { ordinal: 2, kind: 'message', role: 2, text: '第一轮回答', createdAt: '2026-11-22T08:00:05Z' },
-            { ordinal: 3, kind: 'message', role: 1, text: '第二轮提问', createdAt: '2026-11-22T08:01:00Z' },
-            { ordinal: 4, kind: 'message', role: 2, text: '第二轮回答', createdAt: '2026-11-22T08:01:05Z' },
+            {
+              ordinal: 1,
+              kind: 'message',
+              role: 1,
+              text: '第一轮提问',
+              createdAt: '2026-11-22T08:00:00Z',
+            },
+            {
+              ordinal: 2,
+              kind: 'message',
+              role: 2,
+              text: '第一轮回答',
+              createdAt: '2026-11-22T08:00:05Z',
+            },
+            {
+              ordinal: 3,
+              kind: 'message',
+              role: 1,
+              text: '第二轮提问',
+              createdAt: '2026-11-22T08:01:00Z',
+            },
+            {
+              ordinal: 4,
+              kind: 'message',
+              role: 2,
+              text: '第二轮回答',
+              createdAt: '2026-11-22T08:01:05Z',
+            },
           ],
           nextCursor: null,
         },
@@ -229,9 +252,13 @@ describe('ChatPage', () => {
     await waitFor(() =>
       expect(document.getElementById('msg-2')?.className).toContain('turn-flash'),
     );
-    // 顶/底箭头（跳首/末轮）不抛错即可（定位行为同上链路）
-    await userEvent.click(screen.getByTitle('跳转至会话开头'));
-    await userEvent.click(screen.getByTitle('跳转至会话结尾'));
+    // 极简刻度条无上下箭头（对齐参照实现 jAn/MAn）；刻度悬停出该轮预览卡
+    //（问题 + 回答预览——回答取该轮助手正文）
+    expect(screen.queryByTitle('跳转至会话开头')).toBeNull();
+    fireEvent.pointerEnter(second);
+    const card = screen.getByTestId('turn-card');
+    expect(card.querySelector('.rail-card-q')?.textContent).toBe('第二轮提问');
+    expect(card.querySelector('.rail-card-a')?.textContent).toBe('第二轮回答');
   });
 
   it('无用户轮次时不渲染轮次轨道', async () => {
@@ -242,7 +269,13 @@ describe('ChatPage', () => {
         message: 'ok',
         data: {
           items: [
-            { ordinal: 1, kind: 'message', role: 2, text: '只有回答', createdAt: '2026-11-22T08:00:05Z' },
+            {
+              ordinal: 1,
+              kind: 'message',
+              role: 2,
+              text: '只有回答',
+              createdAt: '2026-11-22T08:00:05Z',
+            },
           ],
           nextCursor: null,
         },
@@ -285,9 +318,7 @@ describe('ChatPage', () => {
       ],
     });
     renderChat(withVision.client);
-    await waitFor(() =>
-      expect(screen.queryByTestId('vision-hint')).not.toBeInTheDocument(),
-    );
+    await waitFor(() => expect(screen.queryByTestId('vision-hint')).not.toBeInTheDocument());
   });
 
   it('models 拉取失败不门控（能力未知收走功能是误伤——静默回落缺省放行）', async () => {

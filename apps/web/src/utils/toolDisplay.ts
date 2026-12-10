@@ -34,17 +34,20 @@ function argText(args: Record<string, unknown> | null, keys: string[]): string {
   return '';
 }
 
-/** 工具分桶（explore/run/change 三桶；对照 builtin 清单）。 */
-export type ToolBucket = 'explore' | 'run' | 'change' | 'other';
+/** 工具分桶（对照参照实现 A0 的 explore/run/change/session 四类 + other）。 */
+export type ToolBucket = 'explore' | 'run' | 'change' | 'session' | 'other';
 
 // 我方 builtin 工具清单（crates/builtin-tools 注册名，只读对照勿改 crates）：
 //   read_file / write_file / edit_file / glob_files / grep_files / shell /
 //   screenshot / ask_user / get_context_remaining / env_probe
+//   子代理通信族：message_subagent / subagent_status（会话族——父子交互）
 const EXPLORE_NAMES = new Set(['read_file', 'glob_files', 'grep_files']);
 const RUN_NAMES = new Set(['shell']);
 const CHANGE_NAMES = new Set(['write_file', 'edit_file']);
+const SESSION_NAMES = new Set(['message_subagent', 'subagent_status']);
 
-/** 工具分桶：查阅（读/搜索/查找）| 执行（shell）| 修改（写/编辑）| 其他。 */
+/** 工具分桶：查阅（读/搜索/查找）| 执行（shell）| 修改（写/编辑）| 会话（父子
+ *  通信）| 其他（提问 / 截图 / 未识别与 MCP 工具——不入摘要组）。 */
 export function classifyTool(tool: string): ToolBucket {
   const t = (tool ?? '').trim();
   // 显示标签可能是回放派生标签（"shell · cmd" 形态）——按首个分隔段归一
@@ -54,6 +57,7 @@ export function classifyTool(tool: string): ToolBucket {
   }
   if (RUN_NAMES.has(base) || base === '执行命令') return 'run';
   if (CHANGE_NAMES.has(base) || base === '写入文件' || base === '编辑文件') return 'change';
+  if (SESSION_NAMES.has(base)) return 'session';
   return 'other';
 }
 
@@ -81,16 +85,17 @@ export interface GroupableToolRef {
 }
 
 /**
- * 是否可进折叠组。独立展示（不入组）的关键操作：
+ * 是否可进摘要组（对齐参照实现 A0 的可归类判定）：查阅 / 执行 / 修改 / 会话
+ * 四类可归类工具相邻连成一组。独立展示（不入组）的行：
  * - ask_user：提问卡必须可见（等待用户回答）
  * - screenshot：截屏特化卡（结果即图片，折叠无意义）
- * 未识别工具（MCP/未来扩展）默认入组——组头统计句回落"其他 N 项"兜底。
+ * - 审批等待（held）：等用户决定，必须可见
+ * - 未识别工具 / MCP：无归类族，参照实现不折进摘要组（逐行独立呈现）
  */
 export function isGroupableTool(item: UiToolLike): boolean {
   if (!item || item.kind !== 'tool') return false;
-  const base = (item.tool ?? '').trim().split(' · ')[0] ?? '';
-  if (base === 'ask_user' || base === 'screenshot') return false;
-  return true;
+  if (item.status === 'held') return false;
+  return classifyTool(item.tool) !== 'other';
 }
 
 /** MessageList 消费侧的工具项别名（避免循环依赖 state/chat）。 */
@@ -136,6 +141,8 @@ export function toolTitle(tool: string, args?: string | null): string {
     }
     case 'other':
       break;
+    case 'session':
+      break;
   }
   return t || '工具调用';
 }
@@ -151,6 +158,8 @@ export function runningLabel(tool: string): string {
         : '正在编辑文件';
     case 'explore':
       return (tool ?? '').trim().startsWith('read_file') ? '正在读取文件' : '正在查阅';
+    case 'session':
+      return toolKindLabel(tool, true);
     case 'other':
       return '执行中';
   }
@@ -164,8 +173,10 @@ function baseToolName(tool: string): string {
 /**
  * 工具动作标签（对齐参照实现 kindLabel）：按工具族给出运行中 / 完成两态动词——
  * shell「正在执行 / 已执行」、读取「正在读取 / 已读取」、搜索「正在搜索 / 已搜索」、
- * 写入「正在写入 / 已写入」、编辑「正在编辑 / 已编辑」。MCP 工具恒「MCP」；
- * 回放派生标签（「文件操作 · a.rs」）取分类段；未识别工具回落原名。
+ * 写入「正在写入 / 已写入」、编辑「正在编辑 / 已编辑」、子代理发消息「正在发送
+ * 消息 / 消息」、查子代理状态「正在查看状态 / 查看状态」（参照 sendMessage /
+ * session 族文案）。MCP 工具恒「MCP」；回放派生标签（「文件操作 · a.rs」）取
+ * 分类段；未识别工具回落原名。
  */
 export function toolKindLabel(tool: string, running: boolean): string {
   const base = baseToolName(tool);
@@ -175,6 +186,8 @@ export function toolKindLabel(tool: string, running: boolean): string {
   if (bucket === 'explore') return running ? '正在搜索' : '已搜索';
   if (base === 'write_file' || base === '写入文件') return running ? '正在写入' : '已写入';
   if (bucket === 'change') return running ? '正在编辑' : '已编辑';
+  if (base === 'message_subagent') return running ? '正在发送消息' : '消息';
+  if (base === 'subagent_status') return running ? '正在查看状态' : '查看状态';
   if (base === 'screenshot') return running ? '正在截图' : '已截图';
   if (base === 'ask_user' || base === '提问') return '提问';
   if (/^mcp__/.test(base)) return 'MCP';
@@ -230,43 +243,39 @@ export function diffCountsOf(rows: DiffRow[] | null): { add: number; del: number
 }
 
 /**
- * 组头语义统计句（进行中/完成双形态）：
+ * 组头语义统计句（对齐参照实现 Khn）：
  *   进行中「查阅 N 项，执行 N 命令，修改 N 文件」；完成「已查阅 / 已执行 / 已修改」。
- * 修改桶按 path 去重；全不可分类回落「N 个工具调用」。
+ * 执行桶含会话族（父子通信计入命令数）；修改桶按 path 去重，路径未知计入
+ * 「修改 N 次（路径未知）」（完成态「已修改 N 次（路径未知）」）。
+ * 组内只有思考行 / 全不可分类 → 空串（调用方回落「思考」）。
  */
 export function toolStatsText(items: GroupableToolRef[], completed: boolean): string {
   let explore = 0;
   let run = 0;
-  let other = 0;
   let unresolved = 0;
   const files = new Set<string>();
   for (const it of items) {
     const bucket = classifyTool(it.tool);
     if (bucket === 'explore') {
       explore += 1;
-    } else if (bucket === 'run') {
+    } else if (bucket === 'run' || bucket === 'session') {
       run += 1;
     } else if (bucket === 'change') {
       const a = parseToolArgs(it.args);
       const p = argText(a, ['path', 'file_path', 'file']);
       if (p) files.add(p);
       else unresolved += 1;
-    } else {
-      other += 1;
     }
   }
   const parts: string[] = [];
   if (explore) parts.push(`${completed ? '已查阅' : '查阅'} ${explore} 项`);
   if (run) parts.push(`${completed ? '已执行' : '执行'} ${run} 命令`);
   if (files.size) parts.push(`${completed ? '已修改' : '修改'} ${files.size} 文件`);
-  if (unresolved) parts.push(`修改 ${unresolved} 次（路径未知）`);
-  // 「其他」桶只在已有可分类桶时补充（混合组）；全是未识别工具时返回空串，
-  // 由调用方回落「N 个工具调用」（比「其他 N 项」直白）
-  if (other && parts.length) parts.push(`其他 ${other} 项`);
+  if (unresolved) parts.push(`${completed ? '已修改' : '修改'} ${unresolved} 次（路径未知）`);
   return parts.join('，');
 }
 
-/** 组内当前活动项（倒序找最后一个 running 项）。 */
+/** 组内当前活动项（参照 Jhn：倒序找最后一个在途项——流式思考行 / running 工具）。 */
 export function activeGroupItem<T extends { status: GroupableToolRef['status'] }>(
   items: T[],
 ): T | null {

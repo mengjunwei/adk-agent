@@ -222,7 +222,8 @@ describe('SubagentSessionPanel', () => {
     await waitFor(() => expect(screen.getByText('在途任务')).toBeInTheDocument());
     // 运行中不出状态头——流尾工作状态行「工作中 N…」承载在途态（不被收尾误标"已停止"）
     expect(screen.queryByTestId('turn-head')).toBeNull();
-    expect(screen.getByTestId('turn-working-label')).toHaveTextContent(/^工作中 .+/);
+    expect(screen.getByTestId('turn-working-label')).toHaveTextContent('工作中');
+    expect(screen.getByTestId('turn-working-elapsed')).toHaveTextContent(/.+秒|.+时|.+分/);
     expect(screen.queryByText('已停止')).not.toBeInTheDocument();
     // 面板头与轮次头同屏一致（运行中）
     expect(screen.getByTestId('subagent-panel-status')).toHaveTextContent('运行中');
@@ -316,7 +317,8 @@ describe('SubagentSessionPanel', () => {
     const view = renderPanel(client, snap({ status: 'running' }));
     // 事件装载完成后状态行落流尾（装载期走骨架屏）
     expect(await screen.findByTestId('turn-working')).toBeInTheDocument();
-    expect(screen.getByTestId('turn-working-label')).toHaveTextContent(/^工作中 .+/);
+    expect(screen.getByTestId('turn-working-label')).toHaveTextContent('工作中');
+    expect(screen.getByTestId('turn-working-elapsed')).toHaveTextContent(/.+秒|.+时|.+分/);
     // 旧底部固定状态条撤除
     expect(screen.queryByTestId('subagent-panel-statusbar')).not.toBeInTheDocument();
     // 终态（completed）：状态行撤除（渲染层派生随快照态收敛）

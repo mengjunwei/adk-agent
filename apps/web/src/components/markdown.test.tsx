@@ -204,6 +204,12 @@ describe('Markdown 行内与块级排版', () => {
     expect(container.firstElementChild?.className).toContain('tracking-wide');
   });
 
+  it('dense：根行高 1.5（用户气泡——参照气泡是纯文本行，不吃 Markdown 根的 1.75）', () => {
+    const { container } = render(<Markdown dense>{'第一行\n\n第二行'}</Markdown>);
+    expect(container.firstElementChild?.className).toContain('leading-[1.5]');
+    expect(container.firstElementChild?.className).not.toContain('leading-[1.75]');
+  });
+
   it('标题层级：h1 18px / h2 16px / h3 14px 半粗', () => {
     const { container } = render(<Markdown>{'# 一\n\n## 二\n\n### 三\n\n#### 四'}</Markdown>);
     const cls = (tag: string) => container.querySelector(tag)?.className ?? '';
@@ -237,5 +243,52 @@ describe('Markdown 模式分流', () => {
     const { container } = render(<Markdown>{'**未闭合'}</Markdown>);
     expect(container.querySelector('strong')).toBeNull();
     expect(container.querySelector('p')?.textContent).toBe('**未闭合');
+  });
+});
+
+describe('Markdown 流式逐词浮现（参照 streamingReveal）', () => {
+  /** 正文里的浮现标记 → 「文本:状态」（文档顺序） */
+  const marks = (container: HTMLElement) =>
+    [...container.querySelectorAll('[data-zcode-reveal]')].map(
+      (el) => `${el.textContent}:${el.getAttribute('data-zcode-reveal')}`,
+    );
+
+  it('流式：每个词 / 中日文单字包成带延迟的 span，随延迟依次淡入', () => {
+    const { container } = render(<Markdown streaming>{'Hello 你好'}</Markdown>);
+    expect(marks(container)).toEqual(['Hello:new', '你:new', '好:new']);
+    const delays = [...container.querySelectorAll<HTMLElement>('[data-zcode-reveal="new"]')].map(
+      (el) => el.style.getPropertyValue('--zcode-reveal-delay'),
+    );
+    expect(delays).toHaveLength(3);
+    expect(delays[0]).toBe('0.0ms');
+    // 延迟逐单元递增
+    expect(delays.map((d) => Number.parseFloat(d))).toEqual(
+      delays.map((d) => Number.parseFloat(d)).sort((a, b) => a - b),
+    );
+    // 正文文字不变（span 不改变文本内容）
+    expect(container.querySelector('p')?.textContent).toBe('Hello 你好');
+  });
+
+  it('续写：已浮现的词落 settled、去延迟，只标新到的词', () => {
+    const { container, rerender } = render(<Markdown streaming>{'Hello world'}</Markdown>);
+    rerender(<Markdown streaming>{'Hello world again'}</Markdown>);
+    expect(marks(container)).toEqual(['Hello:settled', 'world:settled', 'again:new']);
+  });
+
+  it('完成态不挂浮现插件：span 全部撤掉，整段静态呈现', () => {
+    const { container, rerender } = render(<Markdown streaming>{'Hello world'}</Markdown>);
+    expect(marks(container)).toHaveLength(2);
+    rerender(<Markdown>{'Hello world'}</Markdown>);
+    expect(container.querySelectorAll('[data-zcode-reveal]')).toHaveLength(0);
+    expect(container.querySelector('p')?.innerHTML).toBe('Hello world');
+  });
+
+  it('代码块内部不切分（只切正文）', () => {
+    const { container } = render(
+      <Markdown streaming>{'运行：\n\n```sh\nnpm install\n```'}</Markdown>,
+    );
+    const code = container.querySelector('[data-testid="md-code-block"]');
+    expect(code?.querySelectorAll('[data-zcode-reveal]')).toHaveLength(0);
+    expect(marks(container)).toEqual(['运:new', '行:new', '：:new']);
   });
 });

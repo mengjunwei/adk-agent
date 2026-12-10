@@ -4,16 +4,10 @@
 // 隐藏 data-summary-leading-icon）。
 
 /** 图标名集合：terminal=执行命令 / eye=读取 / search=查找搜索 / pen=写入编辑 /
- *  image=截图 / bubble=提问 / plug=MCP 外接工具 / wrench=兜底。 */
+ *  image=截图 / bubble=提问 / plug=MCP 外接工具 / session=子代理通信（启动 /
+ *  发消息 / 查状态）/ wrench=兜底。 */
 export type ToolIconName =
-  | 'terminal'
-  | 'eye'
-  | 'search'
-  | 'pen'
-  | 'image'
-  | 'bubble'
-  | 'plug'
-  | 'wrench';
+  'terminal' | 'eye' | 'search' | 'pen' | 'image' | 'bubble' | 'plug' | 'session' | 'wrench';
 
 /**
  * MCP 工具来源解析（审计 P3 #20）：MCP 工具名带 slug 命名空间前缀
@@ -42,6 +36,9 @@ export function toolIconName(tool: string): ToolIconName {
   if (base === 'edit_file' || base === '编辑文件') return 'pen';
   if (base === 'screenshot') return 'image';
   if (base === 'ask_user') return 'bubble';
+  // 子代理通信族（发消息 / 查状态——启动行不入组不出图标，图标族归属一并覆盖）
+  if (base === 'message_subagent' || base === 'subagent_status' || base === 'start_subagent')
+    return 'session';
   return 'wrench';
 }
 
@@ -80,6 +77,14 @@ const PATHS: Record<ToolIconName, React.ReactNode> = {
     </>
   ),
   bubble: <path d="M4 5h16v11H9l-5 4V5z" />,
+  // 子代理通信（父节点 → 子节点的链路）
+  session: (
+    <>
+      <circle cx="6" cy="6" r="2.5" />
+      <circle cx="18" cy="18" r="2.5" />
+      <path d="M6 8.5v3a4 4 0 0 0 4 4h3" />
+    </>
+  ),
   // MCP 外接工具（lucide plug 风格手绘：插头 + 引脚）
   plug: (
     <>

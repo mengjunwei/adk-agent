@@ -20,11 +20,16 @@
  * 表格（Sqt）：工具条恒显（复制 Markdown / 下载 CSV / 预览表格），卡片式表格
  * 只留行分隔线（无竖线），超宽时隐藏原生滚动条、两侧内阴影提示 + 悬停显形
  * 的自绘滚动条，预览弹层放大看。
+ *
+ * 流式逐词浮现（gXt：streamingRevealRehypePlugin）：流式期在 rehype 链末尾
+ * 追加插件，把新到的词 / 中日文单字包成带延迟的 span，由 index.css 的
+ * @starting-style 透明起步淡入（见 utils/streamingReveal）。
  */
 import {
   createElement,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -59,6 +64,7 @@ import {
   ICON_TERMINAL,
   ICON_WRAP,
 } from '@/components/icons';
+import { createStreamingReveal } from '@/utils/streamingReveal';
 
 /** 幽灵图标钮（参照实现 Button ghost + icon-md：size-7 / rounded-lg / 图标 14px）。 */
 const ICON_BTN =
@@ -697,8 +703,26 @@ const MD_COMPONENTS: Components = {
 const MD_PLUGINS = { code: codePlugin };
 const MD_TRANSLATIONS = { copied: '已复制', copyCode: '复制代码' };
 
-export function Markdown(props: { children: string; streaming?: boolean; className?: string }) {
+export function Markdown(props: {
+  children: string;
+  streaming?: boolean;
+  className?: string;
+  /** 紧凑行高 1.5（用户气泡：参照实现气泡是纯文本行，不吃 Markdown 根的
+   *  1.75 行高——单行气泡 45px = 上下 12px + 21px） */
+  dense?: boolean;
+}) {
   const streaming = !!props.streaming;
+  // 流式正文逐词浮现（参照实现 tW：streaming 时把 streamingRevealRehypePlugin
+  // 追加到 rehype 链末尾；完成态不挂——整段静态呈现）。插件状态按实例隔离，
+  // 每次渲染提交后 commit（结算排程 / 记已浮现快照）
+  const [reveal] = useState(() => createStreamingReveal());
+  const rehypePlugins = useMemo(
+    () => (streaming ? [...MD_REHYPE_PLUGINS, reveal.plugin] : MD_REHYPE_PLUGINS),
+    [streaming, reveal],
+  );
+  useEffect(() => {
+    reveal.commit();
+  });
   return (
     <Streamdown
       mode={streaming ? 'streaming' : 'static'}
@@ -711,11 +735,13 @@ export function Markdown(props: { children: string; streaming?: boolean; classNa
       controls={{ table: { fullscreen: false } }}
       shikiTheme={['github-light', 'github-dark']}
       components={MD_COMPONENTS}
-      rehypePlugins={MD_REHYPE_PLUGINS}
+      rehypePlugins={rehypePlugins}
       linkSafety={MD_LINK_SAFETY}
       plugins={MD_PLUGINS}
       translations={MD_TRANSLATIONS}
-      className={`text-sm leading-[1.75] tracking-wide${props.className ? ` ${props.className}` : ''}`}
+      className={`${props.dense ? 'text-sm leading-[1.5]' : 'text-sm leading-[1.75]'} tracking-wide${
+        props.className ? ` ${props.className}` : ''
+      }`}
     >
       {props.children}
     </Streamdown>

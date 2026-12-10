@@ -1,6 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ToolCallItem } from '@/state/chat';
 import { interactionTypeOf } from '@/utils/interaction';
+import {
+  SubagentNamesContext,
+  agentColorOf,
+  childStateText,
+  responseNameOf,
+  responseStatusOf,
+  subagentDisplayName,
+  subagentToolFamily,
+  targetSubagentIdOf,
+} from '@/utils/subagentRows';
 import {
   classifyTool,
   diffCountsOf,
@@ -20,7 +30,14 @@ import {
   toolTitle,
 } from '@/utils/toolDisplay';
 import { ToolIcon, mcpSourceOf } from '@/utils/toolIcon';
-import { Icon, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_COPY, ICON_FILE } from '@/components/icons';
+import {
+  Icon,
+  ICON_CHECK,
+  ICON_CHEVRON_DOWN,
+  ICON_CHEVRON_RIGHT,
+  ICON_COPY,
+  ICON_FILE,
+} from '@/components/icons';
 
 /** 图标钮（参照实现 Button ghost + icon-md：size-7 / rounded-lg / 图标 14px）。 */
 const ICON_BTN =
@@ -55,7 +72,9 @@ function CopyButton(props: { text: string }) {
       className={ICON_BTN}
     >
       <span className="sr-only">{copied ? '已复制' : '复制'}</span>
-      <Icon className={copied ? 'text-[var(--done)]' : undefined}>{copied ? ICON_CHECK : ICON_COPY}</Icon>
+      <Icon className={copied ? 'text-[var(--done)]' : undefined}>
+        {copied ? ICON_CHECK : ICON_COPY}
+      </Icon>
     </button>
   );
 }
@@ -86,7 +105,8 @@ function shownKeysOf(kind: 'shell' | 'file' | 'params'): string[] {
 type ScrollMask = 'none' | 'top' | 'bottom' | 'both';
 const MASK_CLASS: Record<Exclude<ScrollMask, 'none'>, string> = {
   top: '[mask-image:linear-gradient(to_bottom,transparent_0,black_24px,black_100%)]',
-  bottom: '[mask-image:linear-gradient(to_bottom,black_0,black_calc(100%_-_24px),transparent_100%)]',
+  bottom:
+    '[mask-image:linear-gradient(to_bottom,black_0,black_calc(100%_-_24px),transparent_100%)]',
   both: '[mask-image:linear-gradient(to_bottom,transparent_0,black_24px,black_calc(100%_-_24px),transparent_100%)]',
 };
 
@@ -139,7 +159,12 @@ function OutputBox(props: { text: string; live: boolean }) {
 }
 
 /** 详情段（参照实现 i0：小标签头 + 右侧复制钮 + 限高 240px 滚动体；相邻段上分隔线）。 */
-function DetailSection(props: { label: string; text: string; testId?: string; sizeNote?: boolean }) {
+function DetailSection(props: {
+  label: string;
+  text: string;
+  testId?: string;
+  sizeNote?: boolean;
+}) {
   return (
     <section
       data-testid={props.testId}
@@ -186,10 +211,16 @@ function DetailSection(props: { label: string; text: string; testId?: string; si
  * base64 图片常显。
  * inGroup：组内子卡隐藏前导图标与 MCP 来源徽标（参照实现组内
  * `[data-summary-leading-icon]:hidden`——组头图标已承载）；展开体保留。
+ * preview：摘要组头的活动行镜像态（参照 pC 预览上下文）——只出摘要行，不可点、
+ * 无 chevron 无展开体。
+ * 子代理通信族行（message_subagent / subagent_status——参照会话族工具行）：动作
+ * 标签后跟目标子智能体名（按名取子代理色），查状态行再带子代理状态文案。
  * 展开态经模块级 expandedCards 记忆（虚拟化卸载重挂不归零）。
  */
-export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
+export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean; preview?: boolean }) {
   const { item, inGroup } = props;
+  const preview = !!props.preview;
+  const subagentNames = useContext(SubagentNamesContext);
   const title = toolTitle(item.tool, item.args);
   const kind = toolBodyKind(item.tool);
   const running = item.status === 'running';
@@ -208,8 +239,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
   // 失败态不渲染 diff，错误详情恢复走结果段
   const succeeded =
     (item.status === 'ok' || item.status === 'unknown') && !isErrorResponse(item.response);
-  const diffRows =
-    kind === 'file' && succeeded ? diffRowsOf(item.response, item.args) : null;
+  const diffRows = kind === 'file' && succeeded ? diffRowsOf(item.response, item.args) : null;
   const diffCount = diffCountsOf(diffRows);
   const content = kind === 'file' && !diffRows ? fileContentOf(item.args) : '';
   const paramsJson = remainingArgsJson(item.args, shownKeysOf(kind));
@@ -266,30 +296,43 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
       : '';
   // 展开体是否走 shell 内嵌卡（命令块 + 输出滚动盒）
   const shellBody = kind === 'shell';
+  // 子代理通信族行（发消息 / 查状态）：目标子智能体名 + 查状态行的子代理状态
+  const session = subagentToolFamily(item.tool);
+  const sessionTarget = session ? targetSubagentIdOf(item) : null;
+  const sessionName = session
+    ? (responseNameOf(item) ?? subagentDisplayName(sessionTarget, subagentNames))
+    : '';
+  const childState = session === 'status' ? childStateText(responseStatusOf(item)) : null;
+  const childFailed = session === 'status' && responseStatusOf(item) === 'failed';
 
   return (
     <div
-      className="flex w-full min-w-0 flex-col"
+      className={`flex min-w-0 flex-col${preview ? '' : ' w-full'}`}
       data-testid="tool-card"
       data-status={item.status}
       data-state={open && canExpand ? 'open' : 'closed'}
       data-tool-name={item.tool}
+      data-preview={preview ? 'true' : undefined}
     >
       <div
-        role="button"
-        tabIndex={0}
-        aria-expanded={canExpand ? open : undefined}
-        title={summary.text || title}
+        role={preview ? undefined : 'button'}
+        tabIndex={preview ? undefined : 0}
+        aria-expanded={!preview && canExpand ? open : undefined}
+        title={preview ? undefined : summary.text || title}
         data-testid="tool-card-head"
-        onClick={() => canExpand && toggleOpen()}
-        onKeyDown={(e) => {
-          if (canExpand && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-            e.preventDefault();
-            toggleOpen();
-          }
-        }}
+        onClick={!preview && canExpand ? toggleOpen : undefined}
+        onKeyDown={
+          !preview && canExpand
+            ? (e) => {
+                if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  toggleOpen();
+                }
+              }
+            : undefined
+        }
         className={`group/tool-summary summary-hover-text inline-flex max-w-full items-center gap-2 self-start text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
-          canExpand ? 'cursor-pointer' : 'cursor-default'
+          preview ? 'pointer-events-none' : canExpand ? 'cursor-pointer' : 'cursor-default'
         }`}
       >
         {!inGroup ? (
@@ -315,6 +358,29 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
             title={`MCP · ${mcpSource}`}
           >
             {mcpSource}
+          </span>
+        ) : null}
+        {/* 子代理通信族：目标子智能体名（按名取子代理色——参照会话族行的目标
+            名片位）+ 查状态行的子代理状态文案 */}
+        {session ? (
+          <span
+            data-testid="tool-subagent-target"
+            data-summary-preserve-color=""
+            title={`目标子智能体 ${sessionName}`}
+            className="inline-flex min-w-0 max-w-36 shrink-0 items-center truncate font-normal leading-[1.5]"
+            style={{ color: agentColorOf(sessionName) }}
+          >
+            {sessionName}
+          </span>
+        ) : null}
+        {childState ? (
+          <span
+            data-testid="tool-child-state"
+            className={`shrink-0 whitespace-nowrap ${
+              childFailed ? 'text-[var(--error)]' : 'text-[var(--muted)]'
+            }`}
+          >
+            {childState}
           </span>
         ) : null}
         <div className="flex min-w-0 max-w-full items-center gap-2 font-normal text-[var(--muted-light)]">
@@ -371,8 +437,8 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
           ) : null}
         </div>
         {/* 展开箭头（参照 data-summary-chevron：悬停显形、展开态朝下并常显）；
-            无可展开内容不渲染（安静一行） */}
-        {canExpand ? (
+            无可展开内容 / 预览镜像态不渲染（安静一行） */}
+        {canExpand && !preview ? (
           <Icon
             testId="tool-card-chevron"
             className={`size-4 shrink-0 text-[var(--muted)] opacity-0 transition-transform transition-opacity duration-200 ease-out will-change-transform group-hover/tool-summary:opacity-100 focus-visible:opacity-100${
@@ -383,7 +449,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
           </Icon>
         ) : null}
       </div>
-      {open && canExpand ? (
+      {open && canExpand && !preview ? (
         <div className="pt-2" data-testid="tool-card-body">
           {shellBody ? (
             // shell 内嵌卡（参照 lgn execute-detail：命令块 + 输出滚动盒）
@@ -424,9 +490,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
                           className="col-start-2 justify-self-start cursor-pointer border-0 bg-transparent px-0 text-xs font-normal text-[var(--muted)] focus-visible:underline focus-visible:outline-none hover:text-[var(--text)]"
                         >
                           {cmdFull ? '收起' : '展开命令'}
-                          <Icon
-                            className={`inline-block size-3 ${cmdFull ? 'rotate-180' : ''}`}
-                          >
+                          <Icon className={`inline-block size-3 ${cmdFull ? 'rotate-180' : ''}`}>
                             {ICON_CHEVRON_DOWN}
                           </Icon>
                         </button>
@@ -455,7 +519,10 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
                 </div>
               ) : !running && item.status !== 'held' ? (
                 // 参照实现：完成且无输出 →「没有输出。」
-                <p className="font-mono text-sm text-[var(--muted)]" data-testid="tool-card-no-output">
+                <p
+                  className="font-mono text-sm text-[var(--muted)]"
+                  data-testid="tool-card-no-output"
+                >
                   没有输出。
                 </p>
               ) : null}
@@ -484,7 +551,9 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
                   ))}
                 </div>
               ) : null}
-              {content ? <DetailSection label="内容" text={content} testId="tool-card-content" /> : null}
+              {content ? (
+                <DetailSection label="内容" text={content} testId="tool-card-content" />
+              ) : null}
               {paramsJson ? (
                 <DetailSection label="参数" text={paramsJson} testId="tool-card-params" />
               ) : null}
@@ -505,7 +574,7 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean }) {
       ) : null}
       {/* 截图结果卡（screenshot 工具 response {mimeType, base64} → data URL 常显——
           结果即图片，折叠无意义，不进展开体） */}
-      {shotUrl ? (
+      {shotUrl && !preview ? (
         <div className="pt-2" data-testid="tool-card-shot">
           <img src={shotUrl} alt="截图" className="shot-img" />
         </div>

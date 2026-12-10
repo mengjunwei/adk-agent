@@ -1,13 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
+import type { SubagentSnapshot } from '@/api/types';
 import type { TurnHeadItem, UiItem } from '@/state/chat';
-import { deriveRenderItems, formatWorkDuration, type SegWrap } from '@/utils/chatFlow';
-import { MessageBubble } from '@/components/MessageBubble';
+import {
+  deriveRenderItems,
+  formatLiveElapsed,
+  formatWorkDuration,
+  type SegWrap,
+} from '@/utils/chatFlow';
+import { AssistantActions, MessageBubble } from '@/components/MessageBubble';
 import { ToolCard } from '@/components/ToolCard';
 import { ToolCallGroup } from '@/components/ToolCallGroup';
-import { SubagentExchangeCard } from '@/components/SubagentExchangeCard';
+import { AgentRow } from '@/components/AgentRow';
+import { ReasoningRow } from '@/components/ReasoningRow';
 import { InteractionCard, type RememberRequest } from '@/components/InteractionCard';
 import { ArtifactCard } from '@/components/ArtifactCard';
+import { LoadingOrb } from '@/components/LoadingOrb';
+import { SubagentNamesContext, launchedSubagentIdOf } from '@/utils/subagentRows';
 
 /** 轮次跳转指令（seq 递增去重——连续点击同一轮次也能重新触发定位+高亮） */
 export interface TurnJump {
@@ -68,13 +77,18 @@ function ErrorActions(props: {
 const expandedSegs = new Map<string, true>();
 
 /** 轮次行外壳（对齐参照实现 TAn section / yAn 段的行距口径）：行距由落位信息
- * 施加——轮次首行 pt-14（section 上沿留白）、末行 pb-5、段内兄弟行 pt-5
- * （工作行相邻收紧 pt-3）。无落位（lead 区/无头旧会话）原样透传——平铺形态
- * 零破坏。旧 SegBox 的逐行假竖线撤除（参照实现轮次内没有竖线分组）。 */
+ * 施加——轮次首行 pt-14（section 上沿留白）、末行 pb-5、段内兄弟行 20px
+ * （pt-5；相邻工作行 16px、流尾工作状态行 12px 收紧，见函数内口径注释）。
+ * 无落位（lead 区/无头旧会话）原样透传——平铺形态零破坏。旧 SegBox 的逐行
+ * 假竖线撤除（参照实现轮次内没有竖线分组）。 */
 function TurnRow(props: { wrap?: SegWrap; children: ReactNode }) {
   const w = props.wrap;
   if (!w) return <>{props.children}</>;
-  const gap = w.gap === 'none' ? 'pt-14' : w.gap === 'work' ? 'pt-3' : 'pt-5';
+  // 行距口径（参照实现盒模型，真机参考帧逐像素校准）：轮次首行 section
+  // pt-14；段内兄弟 20px（gap-5 / mt-5）；相邻工作行 16px（work-items 的
+  // gap-1 + 上内距 12px）；流尾工作状态行 12px（loading slot mt-3）
+  const gap =
+    w.gap === 'none' ? 'pt-14' : w.gap === 'work' ? 'pt-4' : w.gap === 'slot' ? 'pt-3' : 'pt-5';
   return (
     <div
       data-testid="turn-row"
@@ -87,10 +101,10 @@ function TurnRow(props: { wrap?: SegWrap; children: ReactNode }) {
   );
 }
 
-/** 实时已工作时长文案（渲染期现算——tick 计数器 state 驱动每秒重渲染；同
- *  SubagentActivityPill.useElapsedText 的口径，formatWorkDuration 单位复用）。 */
+/** 实时已工作时长文案（渲染期现算——tick 计数器 state 驱动每秒重渲染；参照
+ *  W1t 秒位恒出，中文单位与 formatWorkDuration 同源）。 */
 function liveWorkDuration(startedAt: number): string {
-  return formatWorkDuration(Date.now() - startedAt);
+  return formatLiveElapsed(Date.now() - startedAt);
 }
 
 /** 轮次状态头（对齐参照实现 _An）：细线分隔的状态行「已工作 N 秒 ›」——
@@ -162,9 +176,11 @@ function TurnHeadRow(props: {
   );
 }
 
-/** 流尾工作状态行（对齐参照实现 loading slot 行：运行中轮次末尾的
- *  「工作中 N 秒」——旋转小环 + 1s tick 实时时长；主栏与分屏面板同形态。
- * tick 走计数器 state——渲染期现算文案，无 effect 内同步 setState）。 */
+/** 流尾工作状态行（对齐参照实现 loading slot 行 zpn：运行中轮次末尾的
+ *  「工作中 N 秒」——点球图标（LoadingOrb，参照 Rpn）+ 渐变流动的「工作中」
+ *  标签 + 等宽小字弱色的实时时长，三段 gap-2；整行挂载淡入（参照
+ *  data-zcode-chat-loading-animate）；1s tick 实时时长；主栏与分屏面板同形态。
+ *  tick 走计数器 state——渲染期现算文案，无 effect 内同步 setState）。 */
 function WorkingRow(props: { startedAt?: number }) {
   const [, setTick] = useState(0);
   const live = props.startedAt !== undefined;
@@ -175,24 +191,27 @@ function WorkingRow(props: { startedAt?: number }) {
   }, [live]);
   const elapsed = live ? liveWorkDuration(props.startedAt as number) : '';
   return (
-    <div className="flex items-center gap-2 text-sm text-[var(--muted)]" data-testid="turn-working">
-      <svg
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        className="shrink-0 motion-safe:animate-spin"
-        aria-hidden="true"
-      >
-        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-      </svg>
-      <span className="tabular-nums" data-testid="turn-working-label">
-        工作中{elapsed ? ` ${elapsed === '1 秒内' ? '1 秒' : elapsed}` : ''}
+    <div
+      role="status"
+      aria-label="加载中"
+      className="working-in inline-flex w-fit items-center gap-2 text-sm leading-[1.5]"
+      data-testid="turn-working"
+    >
+      <span className="flex size-4 shrink-0 items-center justify-center" data-chat-loading-icon="">
+        <LoadingOrb />
       </span>
+      <span className="gradient-text font-normal" data-testid="turn-working-label">
+        工作中
+      </span>
+      {elapsed ? (
+        <span
+          aria-hidden="true"
+          className="font-mono text-[13px] tabular-nums text-[var(--muted)]"
+          data-testid="turn-working-elapsed"
+        >
+          {elapsed}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -216,8 +235,18 @@ function Row(props: {
 }) {
   const { item } = props;
   if (item.kind === 'message')
-    return <MessageBubble item={item} onOpenSubagentEntry={props.onOpenSubagentEntry} />;
+    return (
+      <MessageBubble
+        item={item}
+        // 轮次内行：行距全归 TurnRow（本行自身不留白）；助手操作条另由段尾
+        // turnActions 行承载
+        flush={!!props.wrap}
+        onOpenSubagentEntry={props.onOpenSubagentEntry}
+      />
+    );
   if (item.kind === 'tool') return <ToolCard item={item} />;
+  // 思考行（参照 reasoning 行）：流式「正在思考 <尾行 ticker>」/ 落定「思考 持续了 N 秒」
+  if (item.kind === 'reasoning') return <ReasoningRow item={item} />;
   if (item.kind === 'artifact') return <ArtifactCard item={item} />;
   if (item.kind === 'turn_head')
     return (
@@ -338,9 +367,13 @@ export function MessageList(props: {
   /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
    *  缺省行只读不可点 */
   onOpenSubagentEntry?(notice: import('@/utils/subagentNotice').SubagentNotice): void;
-  /** 子代理实例 id → 显示名投影（轮次段聚合批：父子链胶囊名字派生的兜底源
-   * ——response.name 缺席时查表；ChatPage 从快照表注入，面板不传走 response 名） */
-  subagentNames?: Record<string, string>;
+  /** 子智能体启动行点击回调（入参=子代理实例 id——ChatPage 匹配快照开分屏）；
+   *  缺省行只读不可点 */
+  onOpenSubagent?(id: string): void;
+  /** 子代理快照表（实例 id → 快照；ChatPage 从 state.subagents 注入，分屏面板
+   *  不传）：子智能体启动行的实时状态 / 当前动作 / 名称，与通信族行的目标名
+   *  数据源——缺席时行面回落回执字段 */
+  subagents?: Record<string, SubagentSnapshot>;
   /** 流尾插槽（分屏面板渲染适配批）：渲染在虚拟化消息流末尾、随流滚动——
    * 宿主页（ChatPage）挂活跃聚合胶囊与子代理来源标注条目（"挂消息流尾部"
    * 的字面落位——此前挂在页面根 flex-col 直下，数千字条目把消息区行挤塌
@@ -368,6 +401,10 @@ export function MessageList(props: {
   }, []);
   // turn-flash 高亮行（row.key 寻址）：轮次跳转定位后短暂呼吸高亮即退
   const [flashRow, setFlashRow] = useState<string | null>(null);
+  // 悬停所在的轮次（段 key）：段尾操作条随「本轮任意行」悬停显形（参照
+  // group-hover/assistant-turn——操作条是轮次容器的末位子项，虚拟化逐行渲染
+  // 下跨行 hover 由容器统一追踪）
+  const [hoverSeg, setHoverSeg] = useState<string | null>(null);
   // active 轮次上报 rAF 合帧句柄
   const activeRafRef = useRef(0);
   // flash 计时器句柄（连跳时清理上一轮的清除定时）
@@ -376,12 +413,17 @@ export function MessageList(props: {
   const renderItems = useMemo(
     () =>
       deriveRenderItems(props.items, {
-        subagentNames: props.subagentNames,
         expandedSegs: expandedSet,
         lastTurnRunning: props.running,
         runningSince: props.runningSince,
       }),
-    [props.items, props.subagentNames, expandedSet, props.running, props.runningSince],
+    [props.items, expandedSet, props.running, props.runningSince],
+  );
+
+  // 子代理实例 id → 名称投影（通信族工具行 / 启动行的目标名数据源——快照表派生）
+  const subagentNames = useMemo(
+    () => Object.fromEntries(Object.values(props.subagents ?? {}).map((s) => [s.id, s.name])),
+    [props.subagents],
   );
 
   // 消息 id → items 数组下标（origIdx 语义）：msg-{origIdx} 锚的映射来源
@@ -433,7 +475,10 @@ export function MessageList(props: {
     let raf = 0;
     const measure = () => {
       raf = 0;
-      root.style.setProperty('--msg-gutter', `${Math.max(0, (el.offsetWidth - el.clientWidth) / 2)}px`);
+      root.style.setProperty(
+        '--msg-gutter',
+        `${Math.max(0, (el.offsetWidth - el.clientWidth) / 2)}px`,
+      );
     };
     const schedule = () => {
       if (!raf) raf = requestAnimationFrame(measure);
@@ -598,76 +643,100 @@ export function MessageList(props: {
         className="@container/conversation flex-1 overflow-y-auto overflow-x-hidden bg-[var(--bg)] [scrollbar-gutter:stable_both-edges]"
         data-testid="message-list"
         onScroll={onScroll}
+        // 悬停所在轮次追踪（段尾操作条显形源）：落在任一 turn-row 上取其段 key，
+        // 离开滚动区 / 落到无段行（lead 区）清空
+        onPointerOver={(e) => {
+          const seg =
+            e.target instanceof Element
+              ? (e.target.closest('[data-segkey]')?.getAttribute('data-segkey') ?? null)
+              : null;
+          setHoverSeg((prev) => (prev === seg ? prev : seg));
+        }}
+        onPointerLeave={() => setHoverSeg(null)}
       >
-        <div className="w-full" style={{ height: `${totalSize}px`, position: 'relative' }}>
-          {virtualizer.getVirtualItems().map((vi) => {
-            const row = renderItems[vi.index];
-            if (!row) return null;
-            // 交互卡回调装配（callId 寻址键——仅交互项挂提交链路回调）
-            const item = row.kind === 'single' ? row.item : null;
-            const callId = item && item.kind === 'interaction' ? item.callId : null;
-            const decisionCb = props.onInteractionDecision;
-            const answerCb = props.onInteractionAnswer;
-            // msg-{origIdx} DOM 锚（items 下标语义，对齐参考实现）：仅单行消息项挂载
-            const anchorId =
-              row.kind === 'single' && row.item.kind === 'message'
-                ? `msg-${origIdxMap.get(row.item.id) ?? 0}`
-                : undefined;
-            return (
-              <div
-                key={row.key}
-                data-index={vi.index}
-                id={anchorId}
-                className={`px-4${row.key === flashRow ? ' turn-flash' : ''}`}
-                ref={virtualizer.measureElement}
-                style={{
-                  position: 'absolute',
-                  top: 0,
-                  left: 0,
-                  width: '100%',
-                  transform: `translateY(${vi.start}px)`,
-                }}
-              >
-                <TurnRow wrap={row.wrap}>
-                  {row.kind === 'working' ? (
-                    <WorkingRow startedAt={row.startedAt} />
-                  ) : row.kind === 'toolGroup' ? (
-                    <ToolCallGroup items={row.items} />
-                  ) : row.kind === 'exchange' ? (
-                    // 父子交互链胶囊：段内同对象轮询卡序列折叠行
-                    <SubagentExchangeCard group={row.group} />
-                  ) : (
-                    <Row
-                      item={row.item}
-                      wrap={row.wrap}
-                      historyOpen={row.wrap ? expandedSet.has(row.wrap.segKey) : undefined}
-                      busy={props.interactionBusy}
-                      running={props.running}
-                      onDecision={
-                        callId && decisionCb
-                          ? (allow, remember) => decisionCb(callId, allow, remember)
-                          : undefined
-                      }
-                      onAnswer={
-                        callId && answerCb
-                          ? (answer, opts) => answerCb(callId, answer, opts)
-                          : undefined
-                      }
-                      onErrorRetry={props.onErrorRetry}
-                      onOpenSubagentEntry={props.onOpenSubagentEntry}
-                      onToggleHistory={onToggleHistory}
-                    />
-                  )}
-                </TurnRow>
-              </div>
-            );
-          })}
-        </div>
-        <div className="w-full px-4">
-          {/* 流尾插槽（宿主页子代理区挂载点）：虚拟化流末尾随流滚动——贴底自动滚
+        {/* 子代理名投影上下文：通信族工具行 / 启动行的目标名数据源（免逐层透传） */}
+        <SubagentNamesContext.Provider value={subagentNames}>
+          <div className="w-full" style={{ height: `${totalSize}px`, position: 'relative' }}>
+            {virtualizer.getVirtualItems().map((vi) => {
+              const row = renderItems[vi.index];
+              if (!row) return null;
+              // 交互卡回调装配（callId 寻址键——仅交互项挂提交链路回调）
+              const item = row.kind === 'single' ? row.item : null;
+              const callId = item && item.kind === 'interaction' ? item.callId : null;
+              const decisionCb = props.onInteractionDecision;
+              const answerCb = props.onInteractionAnswer;
+              // msg-{origIdx} DOM 锚（items 下标语义，对齐参考实现）：仅单行消息项挂载
+              const anchorId =
+                row.kind === 'single' && row.item.kind === 'message'
+                  ? `msg-${origIdxMap.get(row.item.id) ?? 0}`
+                  : undefined;
+              return (
+                <div
+                  key={row.key}
+                  data-index={vi.index}
+                  id={anchorId}
+                  className={`px-4${row.key === flashRow ? ' turn-flash' : ''}`}
+                  ref={virtualizer.measureElement}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${vi.start}px)`,
+                  }}
+                >
+                  <TurnRow wrap={row.wrap}>
+                    {row.kind === 'turnActions' ? (
+                      <AssistantActions item={row.item} visible={hoverSeg === row.wrap?.segKey} />
+                    ) : row.kind === 'working' ? (
+                      <WorkingRow startedAt={row.startedAt} />
+                    ) : row.kind === 'agent' ? (
+                      // 子智能体启动行（参照 Ggn）：头像 + 名称 + 任务标题 / 实时动作
+                      <AgentRow
+                        item={row.item}
+                        polls={row.polls}
+                        snapshot={props.subagents?.[launchedSubagentIdOf(row.item) ?? '']}
+                        onOpen={
+                          props.onOpenSubagent && launchedSubagentIdOf(row.item)
+                            ? () => props.onOpenSubagent?.(launchedSubagentIdOf(row.item) ?? '')
+                            : undefined
+                        }
+                      />
+                    ) : row.kind === 'toolGroup' ? (
+                      <ToolCallGroup items={row.items} live={row.live} />
+                    ) : (
+                      <Row
+                        item={row.item}
+                        wrap={row.wrap}
+                        historyOpen={row.wrap ? expandedSet.has(row.wrap.segKey) : undefined}
+                        busy={props.interactionBusy}
+                        running={props.running}
+                        onDecision={
+                          callId && decisionCb
+                            ? (allow, remember) => decisionCb(callId, allow, remember)
+                            : undefined
+                        }
+                        onAnswer={
+                          callId && answerCb
+                            ? (answer, opts) => answerCb(callId, answer, opts)
+                            : undefined
+                        }
+                        onErrorRetry={props.onErrorRetry}
+                        onOpenSubagentEntry={props.onOpenSubagentEntry}
+                        onToggleHistory={onToggleHistory}
+                      />
+                    )}
+                  </TurnRow>
+                </div>
+              );
+            })}
+          </div>
+          <div className="w-full px-4">
+            {/* 流尾插槽（宿主页子代理区挂载点）：虚拟化流末尾随流滚动——贴底自动滚
             （scrollTop=scrollHeight）天然覆盖插槽高度 */}
-          {props.footer ? <div data-testid="message-list-footer">{props.footer}</div> : null}
-        </div>
+            {props.footer ? <div data-testid="message-list-footer">{props.footer}</div> : null}
+          </div>
+        </SubagentNamesContext.Provider>
       </div>
       {/* 滚动到底钮（读历史时快速回底）：毛玻璃圆钮悬浮消息区底部中央（滚动容器外
           ——absolute 相对 wrapper 定位，不随内容滚动）；run 在途挂 conic 旋转描边

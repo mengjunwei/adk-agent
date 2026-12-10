@@ -2,7 +2,6 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Markdown } from '@/components/markdown';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
-import { ThinkingNote } from '@/components/ThinkingNote';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { splitBoardDigest } from '@/utils/boardDigest';
 import type { SubagentNotice } from '@/utils/subagentNotice';
@@ -25,8 +24,10 @@ import { normalizeStreamingNewlines } from '@/utils/markdown';
  *   「换行 + 复制」、表格工具条、无行号/下载/限高）；
  * - 附件区在气泡上方右对齐列（参照 `mb-2 flex max-w-xl flex-col items-end`）：
  *   图片 120px 缩略图点击放大（轻量 lightbox），文档文件胶囊（文件名+大小）；
- * - 流式：正文下方 accent 色块打字光标（.typing）；
- * - thinking 单形态：流式期独立轻量旁注（ThinkingNote），完成后不进历史。
+ * - 流式：无打字光标（参照 Xkn：animated:!1 / isAnimating:!1）——新生词由
+ *   streamingReveal 逐词浮现；
+ * - thinking 不在本组件渲染：思考是时间线的独立行（state 的 ReasoningItem →
+ *   ReasoningRow），排在正文行之前（参照实现 reasoning 行）。
  * 空行守卫：非流式无正文不渲染。
  */
 
@@ -212,6 +213,8 @@ function ClampedText(props: {
   /** 排版变体（assistant 默认排版流 / user 浅蓝气泡排版流——正文类串由调用方
    *  传入，钳制容器只管高度与遮罩） */
   contentClass?: string;
+  /** 紧凑行高（用户气泡：1.5，见 Markdown dense） */
+  dense?: boolean;
 }) {
   const { text, streaming = false, rowId } = props;
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -290,7 +293,9 @@ function ClampedText(props: {
         }`}
       >
         <div ref={innerRef} className={props.contentClass ?? 'md-content'}>
-          <Markdown streaming={streaming}>{normalizeStreamingNewlines(text)}</Markdown>
+          <Markdown streaming={streaming} dense={props.dense}>
+            {normalizeStreamingNewlines(text)}
+          </Markdown>
         </div>
       </div>
       {/* 展开钮：仅超阈内容出（参照实现 GOt 的 c 条件渲染——矮内容/流式在途
@@ -408,7 +413,9 @@ export function formatMessageTime(iso: string | undefined): string {
   const now = new Date();
   if (Number.isNaN(date.getTime()) || Number.isNaN(now.getTime())) return '';
   const sameDay = (a: Date, b: Date) =>
-    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
   const fmt = (opts: Intl.DateTimeFormatOptions) =>
     new Intl.DateTimeFormat('zh-CN', { hourCycle: 'h23', ...opts }).format(date);
   const hour = messageHourOption('zh-CN');
@@ -422,9 +429,10 @@ export function formatMessageTime(iso: string | undefined): string {
     : fmt({ year: 'numeric', month: 'numeric', day: 'numeric', hour, minute: '2-digit' });
 }
 
-/** 行内操作条（对齐参照实现 YU 工具条）：正文下方一行图标钮，`mt-1` + 行
- * hover / 键盘聚焦时显形（opacity 过渡——占位恒在流内，显隐不挤动布局；
- * 此前复制钮绝对定位盖在气泡右上角是布局硬伤，参照实现的钮在正文下方）。 */
+/** 行内操作条（对齐参照实现 YU 工具条）：正文下方一行图标钮 + 行 hover /
+ *  键盘聚焦时显形（opacity 过渡——占位恒在流内，显隐不挤动布局；此前复制钮
+ *  绝对定位盖在气泡右上角是布局硬伤，参照实现的钮在正文下方）。轮次内的
+ *  助手操作条不走这里——是轮次段尾独立行（AssistantActions）。 */
 function RowActions(props: { align: 'start' | 'end'; children: ReactNode }) {
   return (
     <div
@@ -502,7 +510,8 @@ export function MessageBubble(props: {
    *  缺省只读 */
   onOpenSubagentEntry?(notice: SubagentNotice): void;
   /** 轮次内行（行距由宿主 MessageList 的 TurnRow 施加——本行自身不带上下
-   *  留白）；缺省（lead 区/旧会话平铺）保留 py-2 旧行距 */
+   *  留白；助手操作条另由段尾 turnActions 行承载）；缺省（lead 区 / 旧会话
+   *  平铺）保留 py-2 旧行距与行内操作条 */
   flush?: boolean;
 }) {
   const { item } = props;
@@ -518,32 +527,23 @@ export function MessageBubble(props: {
         </div>
       );
     }
-    // 留言板摘要信封剥离（终验 D-2）：digest 是系统给模型的引导信息（resume 轮
-    // board 消费端注入，落库与用户文本无分隔拼接）——摘要段渲染为中性系统旁注
-    //（参照 Vkn 形态：圆角描边小卡、弱文字）排在用户气泡上方，用户原文（剥离
-    // 后非空时）照常走右侧气泡
+    // 留言板摘要信封剥离（终验 D-2）：digest 是系统给模型的引导信息（每轮 run
+    // 前 board 消费端注入本轮 user turn，落库与用户文本无分隔拼接）——用户没有
+    // 说过这句话。只剥不显：实时气泡是用户输入原文（无此行），回放渲染成旁注会
+    // 多出一块实时没有的内容；且工具引导对用户零信息（参照实现无此元素）。
+    // 纯摘要行（本轮无用户发言）不出任何内容——派生层整行滤除（chatFlow flowRows）
     const split = splitBoardDigest(item.text);
     // 无摘要（digest 为 null）时 split 不带正文——回落原文
     const digest = split.digest;
     const userText = digest ? split.userText : item.text;
     const hasBubble = userText.trim().length > 0 || !!item.streaming;
+    if (!hasBubble) return null;
     return (
       <div
         className={`group/row flex flex-col items-end${pad}`}
         data-testid="message-user"
         data-role="user"
       >
-        {digest ? (
-          <div
-            className="mb-2 flex w-fit max-w-full flex-col items-end @min-[624px]/conversation:max-w-xl"
-            data-testid="board-digest-note"
-          >
-            <span className="flex min-w-0 items-start gap-2 rounded-[8px] border border-[var(--border)]/60 px-3 py-2 text-xs leading-relaxed text-[var(--muted)]">
-              <span aria-hidden="true">📋</span>
-              <span className="break-words">{digest}</span>
-            </span>
-          </div>
-        ) : null}
         {/* 附件区：气泡上方右对齐列（参照 Kkn 附件块 mb-2 flex max-w-xl
             flex-col items-end gap-2）——当轮有本地 objectURL 时可下载 */}
         {item.attachments?.length ? <AttachmentArea attachments={item.attachments} /> : null}
@@ -560,6 +560,8 @@ export function MessageBubble(props: {
               streaming={item.streaming}
               rowId={item.id}
               contentClass="md-content md-user whitespace-pre-wrap"
+              // 行高 1.5（参照气泡是纯文本行：单行气泡 45px = 上下 12px + 21px）
+              dense
             />
           </div>
         ) : null}
@@ -572,19 +574,16 @@ export function MessageBubble(props: {
       </div>
     );
   }
-  // 纯思考流式期：独立旁注行（无气泡壳——空气泡修复）
-  if (item.streaming && item.thinking && !item.text) {
-    return (
-      <div className={pad} data-testid="message-assistant">
-        <ThinkingNote text={item.thinking} />
-      </div>
-    );
-  }
-  // 空行守卫：无正文不渲染（思考数据保留在 item 上但不再渲染历史思考卡——
-  // 对齐参照实现"思考只在流式期存活"形态：完成后思考即消失，历史流只有正文）
-  if (!item.streaming && !item.text) return null;
+  // 空行守卫：无正文不渲染（思考是时间线里的独立思考行——chatFlow 派生，本
+  // 组件不承载思考呈现）。流式空正文（GOAL 协议前缀待定期的隐藏帧）同样不出
+  // 内容——参照实现无打字光标，空正文行没有任何可呈现的东西
+  if (!item.text) return null;
   // 操作条时刻（参照 Ykn 末位时刻行——仅完成态挂，随操作条 hover 显形）
   const time = item.streaming ? '' : formatMessageTime(item.timestamp);
+  // 行内操作条：只有轮次外的平铺行（lead 区 / 旧会话）保留（每条完成正文下
+  // 挂、mt-1）；轮次内的操作条是段尾 turnActions 行（参照 Ykn 是轮次容器的
+  // 末位子项——中间正文是 work item 不挂，参照 hideAssistantActions）
+  const showActions = !item.streaming && !!item.text && !props.flush;
   return (
     <div className={`group/row${pad}`} data-testid="message-assistant" data-role="assistant">
       {/* 助手正文裸排版全宽（参照 Xkn：`w-full text-ui-base` + data-conversation-
@@ -592,22 +591,56 @@ export function MessageBubble(props: {
           不钳制（参照实现助手正文不走 GOt——只用户气泡钳；中间正文由轮次
           折叠历史消化，最新正文恒全量）。助手正文统一过流式换行规整（审计 P2） */}
       <div data-conversation-selectable className="w-full text-sm text-[var(--text)]">
+        {/* 流式在途不挂打字光标（参照 Xkn：animated:!1 / isAnimating:!1——新生
+            词由 streamingReveal 逐词浮现承载推进感）。此前在块级 Markdown 根之后
+            追加 inline-block 光标会独占一行：每条流式正文下方多出一行空白
+            （~20px），流尾「工作中」行被顶离正文 */}
         <div className="md-content" data-testid="assistant-body">
           <Markdown streaming={!!item.streaming}>{normalizeStreamingNewlines(item.text)}</Markdown>
         </div>
-        {item.streaming ? <span className="typing" /> : null}
       </div>
       {/* 操作条在正文下方（参照 Ykn）：完成态才挂——流式在途正文未定不提供
           半截复制 */}
-      {!item.streaming && item.text ? (
+      {showActions ? (
         <RowActions align="start">
           <CopyButton text={item.text} />
           {time ? (
-            <span className="select-none text-xs text-[var(--muted)]" data-testid="msg-time" title={time}>
+            <span
+              className="select-none text-xs text-[var(--muted)]"
+              data-testid="msg-time"
+              title={time}
+            >
               {time}
             </span>
           ) : null}
         </RowActions>
+      ) : null}
+    </div>
+  );
+}
+
+/** 轮次操作条（参照 Ykn：轮次容器的末位子项，吃 section 的 gap-5——由
+ *  MessageList 作为段尾 turnActions 行渲染）：最新助手正文的复制钮 + 时刻；
+ *  随轮次 hover 显形（参照 group-hover/assistant-turn——悬停本轮任意行都出，
+ *  显隐由宿主 visible 注入；键盘聚焦同样显形）。 */
+export function AssistantActions(props: { item: MessageItem; visible?: boolean }) {
+  const time = formatMessageTime(props.item.timestamp);
+  return (
+    <div
+      data-testid="turn-actions"
+      className={`flex items-center gap-1 transition-opacity duration-150 focus-within:opacity-100 ${
+        props.visible ? 'opacity-100' : 'opacity-0'
+      }`}
+    >
+      <CopyButton text={props.item.text} />
+      {time ? (
+        <span
+          className="select-none text-xs text-[var(--muted)]"
+          data-testid="msg-time"
+          title={time}
+        >
+          {time}
+        </span>
       ) : null}
     </div>
   );

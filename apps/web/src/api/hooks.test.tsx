@@ -74,6 +74,73 @@ describe('useRunStream', () => {
     expect(calls[0]?.json).toEqual({ messages: [{ role: 'user', text: '你好' }] });
   });
 
+  it('同一帧内思考尾巴与正文开头同包到达：按到达顺序派发——正文不被劈成「正文头 / 思考行 / 正文尾」', async () => {
+    // 真实 SSE 抓包形态（思考 → 正文切换处）：思考的最后几截与正文头两个字在
+    // 同一个网络包到达。此前缓冲分桶合并、固定「先正文后思考」派发，reducer
+    // 收到的是「我先 → 思考尾巴 → 一下…」，一句话被劈成三行（用户实测根因）
+    let laterEmit: ((type: string, payload?: Record<string, unknown>) => void) | null = null;
+    const { client } = makeClient((emit) => {
+      emit('thinking_delta', { delta: '先确认' });
+      emit('thinking_delta', { delta: '工作区' });
+      emit('text_delta', { delta: '我先' });
+      emit('text_delta', { delta: '快速' });
+      laterEmit = emit;
+    });
+    const ready = vi.fn();
+    const { container } = render(
+      <ChatProvider>
+        <Harness client={client} onReady={ready} />
+      </ChatProvider>,
+    );
+    const run = ready.mock.calls[0]?.[0];
+    await act(async () => {
+      await run?.start('调研一下');
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      // 下一帧：正文继续到达
+      laterEmit?.('text_delta', { delta: '看一下' });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await waitFor(() => expect(container.textContent).toContain('看一下'));
+    const items = JSON.parse(
+      container.querySelector('[data-testid="items"]')?.textContent ?? '[]',
+    ) as Array<{ kind: string; role?: string; text?: string; streaming?: boolean }>;
+    // items[0] 为 optimistic_user 的提示词消息
+    expect(items[0]).toMatchObject({ kind: 'message', role: 'user', text: '调研一下' });
+    // 思考一行（全文完整，已落定）+ 正文一行（整句连续，仍在流式）
+    expect(items.slice(1)).toMatchObject([
+      { kind: 'reasoning', text: '先确认工作区', streaming: false },
+      { kind: 'message', role: 'assistant', text: '我先快速看一下', streaming: true },
+    ]);
+  });
+
+  it('同一帧内正文之后才开始的新思考块：仍是独立一行（保序派发不改变块语义）', async () => {
+    const { client } = makeClient((emit) => {
+      emit('text_delta', { delta: '第一段' });
+      emit('thinking_delta', { delta: '新思考' });
+      emit('text_delta', { delta: '第二段' });
+    });
+    const ready = vi.fn();
+    const { container } = render(
+      <ChatProvider>
+        <Harness client={client} onReady={ready} />
+      </ChatProvider>,
+    );
+    const run = ready.mock.calls[0]?.[0];
+    await act(async () => {
+      await run?.start('hi');
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    await waitFor(() => expect(container.textContent).toContain('第二段'));
+    const items = JSON.parse(
+      container.querySelector('[data-testid="items"]')?.textContent ?? '[]',
+    ) as Array<{ kind: string; role?: string; text?: string }>;
+    expect(items.slice(1)).toMatchObject([
+      { kind: 'message', role: 'assistant', text: '第一段' },
+      { kind: 'reasoning', text: '新思考' },
+      { kind: 'message', role: 'assistant', text: '第二段' },
+    ]);
+  });
+
   it('start 携带附件：请求体 attachments 为 UploadAck.id 列表，optimistic 气泡落元数据', async () => {
     const { client, calls } = makeClient(() => undefined);
     const ready = vi.fn();
@@ -254,20 +321,20 @@ function RestoreHarness(props: { client: ApiClient; enabled: boolean }) {
   );
 }
 
-function makeRestoreClient(opts: {
-  status?: { running: boolean; runId?: string };
-  onEmit?: (emit: (e: Record<string, unknown>) => void) => void;
-} = {}): { client: ApiClient; httpFetch: ReturnType<typeof vi.fn>; sseFetch: ReturnType<typeof vi.fn> } {
+function makeRestoreClient(
+  opts: {
+    status?: { running: boolean; runId?: string };
+    onEmit?: (emit: (e: Record<string, unknown>) => void) => void;
+  } = {},
+): { client: ApiClient; httpFetch: ReturnType<typeof vi.fn>; sseFetch: ReturnType<typeof vi.fn> } {
   const httpFetch = vi.fn((path: string) => {
     if (path === '/api/sessions/s-1/run') return Promise.resolve(opts.status ?? { running: false });
     return Promise.resolve(null);
   });
-  const sseFetch = vi.fn(
-    (_path: string, o: { onEvent: (e: unknown) => void }) => {
-      opts.onEmit?.((e) => o.onEvent(e));
-      return Promise.resolve();
-    },
-  );
+  const sseFetch = vi.fn((_path: string, o: { onEvent: (e: unknown) => void }) => {
+    opts.onEmit?.((e) => o.onEvent(e));
+    return Promise.resolve();
+  });
   return { client: { httpFetch, sseFetch } as unknown as ApiClient, httpFetch, sseFetch };
 }
 
@@ -314,7 +381,9 @@ describe('useRunRestore', () => {
       </ChatProvider>,
     );
     // 挂流前 run_started 已 dispatch：running 态恢复（Composer 打断按钮的输入面）
-    await waitFor(() => expect(container.querySelector('[data-testid="running"]')?.textContent).toBe('true'));
+    await waitFor(() =>
+      expect(container.querySelector('[data-testid="running"]')?.textContent).toBe('true'),
+    );
     // 恢复流挂载：GET 版（无 json 请求体），路径为 /run/stream
     await waitFor(() => expect(sseFetch).toHaveBeenCalledTimes(1));
     const call = sseFetch.mock.calls[0] as unknown as [string, { json?: unknown }];
@@ -360,9 +429,7 @@ describe('useSession 会话切换过渡（P1 审计 #4）', () => {
       if (path.includes('/events')) {
         if (path.includes('s-1')) {
           return Promise.resolve({
-            items: [
-              { kind: 'message', ordinal: 1n, role: 1, text: '旧会话内容', meta: null },
-            ],
+            items: [{ kind: 'message', ordinal: 1n, role: 1, text: '旧会话内容', meta: null }],
           });
         }
         return new Promise(() => {}); // s-2 挂起：永不 resolve
@@ -433,7 +500,10 @@ describe('useSubagentEvents 游标循环拉全（评审 I-1：尾部报告行必
       new Map([
         ['', { items: head(1n), nextCursor: '200' }],
         ['200', { items: head(201n), nextCursor: '400' }],
-        ['400', { items: [mk(401n, '调研完成：结论 A/B/C（子会话尾部报告行）')], nextCursor: '401' }],
+        [
+          '400',
+          { items: [mk(401n, '调研完成：结论 A/B/C（子会话尾部报告行）')], nextCursor: '401' },
+        ],
       ]),
     );
     const { result } = renderHook(() => useSubagentEvents(client, `subagent-${childUuid}`));

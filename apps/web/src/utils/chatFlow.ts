@@ -1,21 +1,20 @@
 // 会话流渲染编排纯函数（轮次模型 + 分组派生）——对齐参照实现 v4 会话时间线
 // 轮次单元（TAn section / yAn 段）：一个轮次 = 用户输入行在前 → 状态头
 // 「已工作 N 秒 ›」→ 折叠历史 → 最新助手正文（恒显）。完成的轮次把中间过程
-// （工具卡/交互卡/中间正文）折进状态头后面，只留最终回复；运行中的轮次与
-// 无最终正文的轮次默认全量展开（参照 assistantHistoryDefaultOpen 判定：末轮
-// 在途 / 单段无最新正文且有工作行 → 默认展开，状态头不出折叠箭头）。
+// （思考行/摘要组/工具卡/子智能体行/交互卡/中间正文）折进状态头后面，只留
+// 最终回复；运行中的轮次与无最终正文的轮次默认全量展开（参照
+// assistantHistoryDefaultOpen 判定：末轮在途 / 单段无最新正文且有工作行 →
+// 默认展开，状态头不出折叠箭头）。
 // 分段/分组在虚拟化之前派生——派生后的数组直接喂 virtualizer（measureElement
 // 动态测高支持组展开变高）。回放与流式两路 UiItem 经同一函数——同形铁律的
 // 落地点（切段纯函数在 utils/turnSegments）。
-import type { UiItem } from '@/state/chat';
+import type { ToolCallItem, UiItem } from '@/state/chat';
+import { isBoardDigestOnly } from '@/utils/boardDigest';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
-import { isGroupableTool, isNoiseTool, type UiToolLike } from '@/utils/toolDisplay';
-import {
-  extractExchangeAnchors,
-  splitTurnSegments,
-  type ExchangeGroup,
-  type TurnSegment,
-} from '@/utils/turnSegments';
+import { isNoiseTool } from '@/utils/toolDisplay';
+import { mergeSubagentPolls, subagentToolFamily } from '@/utils/subagentRows';
+import { isGroupableRow, type GroupItem } from '@/utils/summaryGroup';
+import { splitTurnSegments, type TurnSegment } from '@/utils/turnSegments';
 
 /** 段内行落位（参照 yAn 段内序）。虚拟化逐行渲染下每行自带落位信息——宿主
  * 按 gap/last 施加行距（参照 section gap-5 / pt-14 / pb-5）。 */
@@ -24,10 +23,12 @@ export interface SegWrap {
   /** user=段首用户输入（状态头之前）/ head=状态头 / history=折叠历史 /
    *  final=最新助手正文及其后的恒显行 */
   role: 'user' | 'head' | 'history' | 'final';
-  /** 与上一行的行距：text=段内兄弟行距 20px（参照段 className 的兄弟 mt-5）；
-   *  work=相邻工作行 12px（参照 [data-conversation-work-items]>*+* 的
-   *  padding-top）；none=轮次首行（宿主施加 section 的 pt-14） */
-  gap: 'none' | 'text' | 'work';
+  /** 与上一行的行距（参照实现盒模型，真机参考帧逐像素校准）：text=段内兄弟
+   *  行距 20px（section flex-col gap-5 / 段内区兄弟 mt-5）；work=相邻工作行
+   *  16px（[data-conversation-work-items] 的 flex gap-1 + `>*+*` padding-top
+   *  12px）；slot=流尾工作状态行 12px（段内区 loading slot 的 mt-3）；none=轮次
+   *  首行（宿主施加 section 的 pt-14） */
+  gap: 'none' | 'text' | 'work' | 'slot';
   /** 轮次末行（参照 section pb-5 收口） */
   last: boolean;
   /** 状态头可折叠：存在可由用户开合的历史行时为 true（出折叠箭头、可点）；
@@ -38,23 +39,34 @@ export interface SegWrap {
 
 export type RenderItem =
   | { kind: 'single'; item: UiItem; key: string; wrap?: SegWrap }
-  | { kind: 'toolGroup'; items: UiToolLike[]; key: string; wrap?: SegWrap }
-  // 父子交互链胶囊（段内特化）：同对象 id 的 message_subagent/subagent_status
-  // 轮询卡序列折叠为一行，点击展开逐卡
-  | { kind: 'exchange'; group: ExchangeGroup; key: string; wrap?: SegWrap }
+  // 摘要组（参照 uAn/l2e）：相邻的思考行与可归类工具行（≥2）折成一行，点开
+  // 逐行展开。live=运行中轮次的尾部组（参照 m：taskRunning && tailRowId===
+  // lastRowId）——收起态组头改显当前活动行的完整摘要并随活动项切换滚动
+  | { kind: 'toolGroup'; items: GroupItem[]; key: string; wrap?: SegWrap; live?: boolean }
+  // 子智能体启动行（参照 Ggn agentToolCall）：独立行不入摘要组；polls=本段内
+  // 并入的状态轮询卡（参照 k0/Rhn——状态行不单独成行）
+  | {
+      kind: 'agent';
+      item: ToolCallItem;
+      polls: ToolCallItem[];
+      key: string;
+      wrap?: SegWrap;
+    }
   // 运行中轮次的流尾工作状态行「工作中 N 秒」（参照实现 loading slot 行）——
   // 运行中不出状态头（状态头仅完成后渲染），在途时长由本行承载
-  | { kind: 'working'; key: string; startedAt?: number; wrap?: SegWrap };
+  | { kind: 'working'; key: string; startedAt?: number; wrap?: SegWrap }
+  // 轮次操作条行（参照 Ykn：轮次容器的末位子项，吃 section 的 gap-5）——
+  // 最新助手正文完成后挂在段尾：复制钮 + 时刻，随轮次 hover 显形
+  | {
+      kind: 'turnActions';
+      key: string;
+      item: Extract<UiItem, { kind: 'message' }>;
+      wrap?: SegWrap;
+    };
 
-/** 同一工具项的全局序号 key（分组/单项都以组首项 id 锚定，重渲染稳定）。 */
-function keyOf(item: UiItem): string {
-  return item.id;
-}
-
-/** 派生选项：subagentNames=子代理实例 id → 显示名投影（ChatPage 从快照表
- * 注入——链胶囊名字派生的兜底源；缺席时链名只走 response.name）。 */
+/** 派生选项（历史展开态段 key 集合由 MessageList 模块级 Map 派生——点击状态头
+ *  写回）。 */
 export interface DeriveOptions {
-  subagentNames?: Record<string, string>;
   /** 历史展开态段 key 集合（MessageList 模块级 Map 派生——点击状态头写回） */
   expandedSegs?: Set<string>;
   /** 末轮在途（无显式轮次头的流由宿主注入——分屏面板按子代理快照状态；
@@ -66,23 +78,23 @@ export interface DeriveOptions {
 }
 
 /**
- * 单一渲染流管线（lead 区与段内共用）：噪声过滤 → 父子链聚合 → 相邻折叠组。
- * 链聚合先于折叠组——族内卡先摘除，剩余普通工具卡照常相邻折叠（两聚合器
- * 互不干扰：族外卡不进链、链内卡不进组）。
+ * 单一渲染流管线（lead 区与段内共用）：噪声过滤 → 状态轮询并入启动行 →
+ * 相邻折叠组。子智能体启动行先行摘出为独立行（参照 agentToolCall 不进摘要组，
+ * 且打断相邻分组——其后工具行另起一组）。
  */
-function flowRows(rows: UiItem[], opts: DeriveOptions | undefined): RenderItem[] {
+function flowRows(rows: UiItem[]): RenderItem[] {
   const out: RenderItem[] = [];
-  // 噪声过滤先行（链/组都不吞噪声——内部工具对用户零信息量）
+  // 噪声过滤先行（组不吞噪声——内部工具对用户零信息量）。纯留言板摘要的用户行
+  // 同滤（系统给模型的引导行，本轮无用户发言——不出气泡也不留空白行；轮切段
+  // 仍以它为界，只是不渲染）
   const visible: UiItem[] = [];
   for (const item of rows) {
     if (item.kind === 'tool' && isNoiseTool(item.tool)) continue;
+    if (item.kind === 'message' && item.role === 'user' && isBoardDigestOnly(item.text)) continue;
     visible.push(item);
   }
-  // 父子交互链聚合（族内卡摘除，锚位落胶囊——下标是 visible 的下标）
-  const anchors = extractExchangeAnchors(visible, opts?.subagentNames);
-  const chained = new Set<string>();
-  for (const g of anchors.values()) for (const c of g.cards) chained.add(c.id);
-  let buf: UiToolLike[] = [];
+  const merged = mergeSubagentPolls(visible);
+  let buf: GroupItem[] = [];
   let bufKey = '';
   const flush = () => {
     if (!buf.length) return;
@@ -91,24 +103,24 @@ function flowRows(rows: UiItem[], opts: DeriveOptions | undefined): RenderItem[]
     buf = [];
     bufKey = '';
   };
-  for (let i = 0; i < visible.length; i++) {
-    const item = visible[i] as UiItem;
-    // 链锚位：整链折叠为胶囊行
-    const group = anchors.get(i);
-    if (group) {
+  for (const item of merged.rows) {
+    if (item.kind === 'tool' && subagentToolFamily(item.tool) === 'launch') {
       flush();
-      out.push({ kind: 'exchange', group, key: group.cards[0]?.id ?? keyOf(item) });
+      out.push({
+        kind: 'agent',
+        item,
+        polls: merged.polls.get(item.id) ?? [],
+        key: item.id,
+      });
       continue;
     }
-    // 链内非锚卡（已并入锚位胶囊）——跳过不落主流
-    if (item.kind === 'tool' && chained.has(item.id)) continue;
-    if (item.kind === 'tool' && isGroupableTool(item)) {
-      if (!buf.length) bufKey = keyOf(item);
+    if (item.kind === 'reasoning' || (item.kind === 'tool' && isGroupableRow(item))) {
+      if (!buf.length) bufKey = item.id;
       buf.push(item);
       continue;
     }
     flush();
-    out.push({ kind: 'single', item, key: keyOf(item) });
+    out.push({ kind: 'single', item, key: item.id });
   }
   flush();
   return out;
@@ -129,12 +141,12 @@ function trailingUserCount(rows: UiItem[]): number {
 function isAssistantText(it: UiItem): boolean {
   return it.kind === 'message' && it.role === 'assistant' && !!it.text;
 }
-/** 工作行（工具卡/折叠组/链胶囊/产物/交互卡）——相邻时行距收紧为 12px。 */
-function isWorkRow(row: RenderItem): boolean {
-  if (row.kind === 'working') return false; // 状态行按正文行距排
+/** 轮次内的工作行（参照 work item）：历史区的全部行——工具卡 / 折叠组 /
+ *  链胶囊 / 交互卡 / 错误行 / **中间正文**都是 work item（相邻 16px、不挂操作
+ *  条）；段中再插入的用户输入行按用户行距排。 */
+function isSegmentWorkRow(row: RenderItem): boolean {
   if (row.kind !== 'single') return true;
-  const kind = row.item.kind;
-  return kind === 'tool' || kind === 'artifact' || kind === 'interaction';
+  return row.item.kind === 'message' ? row.item.role !== 'user' : true;
 }
 function isErrorRow(row: RenderItem): boolean {
   return row.kind === 'single' && row.item.kind === 'run_error';
@@ -154,7 +166,7 @@ function segmentRows(seg: TurnSegment, opts: DeriveOptions | undefined): RenderI
   const running = seg.head.state === 'running';
   let userCount = 0;
   while (userCount < seg.rows.length && isUserRow(seg.rows[userCount] as UiItem)) userCount++;
-  const bodyRows = flowRows(seg.rows.slice(userCount), opts);
+  const bodyRows = flowRows(seg.rows.slice(userCount));
   // 最新助手正文在派生行流中的落点
   let finalIdx = -1;
   for (let i = seg.rows.length - 1; i >= 0 && finalIdx < 0; i--) {
@@ -174,7 +186,7 @@ function segmentRows(seg: TurnSegment, opts: DeriveOptions | undefined): RenderI
   const place = (rows: RenderItem[], role: SegWrap['role']) => {
     for (const row of rows) placed.push({ row, role });
   };
-  place(flowRows(seg.rows.slice(0, userCount), opts), 'user');
+  place(flowRows(seg.rows.slice(0, userCount)), 'user');
   // 运行中不出状态头（参照实现 _An 仅轮次完成后渲染）
   if (!running)
     placed.push({ row: { kind: 'single', item: seg.head, key: seg.key }, role: 'head' });
@@ -192,10 +204,49 @@ function segmentRows(seg: TurnSegment, opts: DeriveOptions | undefined): RenderI
       role: 'final',
     });
   const collapsible = foldable && (before.length > 0 || after.length > 0);
+  // 轮次操作条（参照 Ykn 是轮次容器的末位子项）：轮次完成后，最新助手正文是
+  // 完成态才挂段尾。运行中不挂（参照 ee && w：在途轮次 w 恒为 undefined——
+  // 此前运行中也挂一条不可见的操作条占位，流尾「工作中」行被顶离正文）
+  const finalRow: RenderItem | undefined = hasFinal ? bodyRows[finalIdx] : undefined;
+  if (
+    !running &&
+    finalRow?.kind === 'single' &&
+    finalRow.item.kind === 'message' &&
+    finalRow.item.role === 'assistant' &&
+    !finalRow.item.streaming &&
+    finalRow.item.text
+  ) {
+    placed.push({
+      row: { kind: 'turnActions', key: `${seg.key}:actions`, item: finalRow.item },
+      role: 'final',
+    });
+  }
+  // 运行中轮次的尾部摘要组（参照 m：taskRunning && tailRowId === lastRowId）——
+  // 其收起态组头改显当前活动行的完整摘要并随活动项切换滚动（"轮播"推进感）；
+  // 工作状态行 / 操作条不是内容行，跳过取其前最后一行
+  if (running) {
+    for (let i = placed.length - 1; i >= 0; i--) {
+      const p = placed[i];
+      const row = p?.row;
+      if (!p || !row || row.kind === 'working' || row.kind === 'turnActions') continue;
+      if (row.kind === 'toolGroup') p.row = { ...row, live: true };
+      break;
+    }
+  }
   let prevWork: boolean | null = null; // null = 轮次首行
   return placed.map(({ row, role }, i) => {
-    const work = role !== 'head' && isWorkRow(row);
-    const gap: SegWrap['gap'] = prevWork === null ? 'none' : prevWork && work ? 'work' : 'text';
+    // 工作行 = 历史区里的行（参照实现：历史区与最新正文之后的行都是 work
+    // item）；用户行 / 状态头 / 最新正文不是。流尾工作状态行是 loading slot
+    //（恒 12px，不参与相邻工作行判定）
+    const slot = row.kind === 'working';
+    const work = role === 'history' && !slot && isSegmentWorkRow(row);
+    const gap: SegWrap['gap'] = slot
+      ? 'slot'
+      : prevWork === null
+        ? 'none'
+        : prevWork && work
+          ? 'work'
+          : 'text';
     prevWork = work;
     return {
       ...row,
@@ -210,9 +261,11 @@ function segmentRows(seg: TurnSegment, opts: DeriveOptions | undefined): RenderI
   });
 }
 
-/** 行内活动迹象（流式正文 / 在途工具 / 待答交互）——隐式轮次头的 running 推断。 */
+/** 行内活动迹象（流式正文 / 在途思考 / 在途工具 / 待答交互）——隐式轮次头的
+ *  running 推断。 */
 function isActiveRow(it: UiItem): boolean {
   if (it.kind === 'message') return !!it.streaming;
+  if (it.kind === 'reasoning') return !!it.streaming;
   if (it.kind === 'tool') return it.status === 'running' || it.status === 'held';
   if (it.kind === 'interaction') return it.phase === 'pending';
   return false;
@@ -284,7 +337,7 @@ export function deriveRenderItems(itemsIn: UiItem[], opts?: DeriveOptions): Rend
     return n > 0 ? rows.slice(-n) : [];
   };
   const leadTail = segs.length > 0 ? tailOf(lead) : [];
-  const out: RenderItem[] = flowRows(lead.slice(0, lead.length - leadTail.length), opts);
+  const out: RenderItem[] = flowRows(lead.slice(0, lead.length - leadTail.length));
   segs.forEach((seg, i) => {
     const ownTail = i < segs.length - 1 ? tailOf(seg.rows) : [];
     const front = i > 0 ? tailOf(segs[i - 1]?.rows ?? []) : leadTail;
@@ -301,6 +354,22 @@ export function deriveRenderItems(itemsIn: UiItem[], opts?: DeriveOptions): Rend
       wrap: { segKey: 'working-tail', role: 'final', gap: 'none', last: true, collapsible: false },
     });
   return out;
+}
+
+/** 流尾「工作中」实时时长（对齐参照实现 W1t）：秒位恒出——时、分（有时或分才
+ *  出）之后秒总带："2 分 1 秒"、"48 时 27 分 33 秒"（实时计时行每秒都在走；状态头
+ *  的 formatWorkDuration 只留高位两段）。不足 1 秒计 "1 秒"。 */
+export function formatLiveElapsed(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 1000) return '1 秒';
+  const total = Math.floor(ms / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const parts: string[] = [];
+  if (h > 0) parts.push(`${h} 时`);
+  if (h > 0 || m > 0) parts.push(`${m} 分`);
+  parts.push(`${s} 秒`);
+  return parts.join(' ');
 }
 
 /** 轮次头已工作时长格式化（对齐参照实现 chat.history.duration 令牌——时/分/秒
