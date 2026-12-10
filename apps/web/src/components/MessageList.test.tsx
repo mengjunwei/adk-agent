@@ -1051,7 +1051,14 @@ describe('MessageList 行距口径（参照实现盒模型，真机参考帧逐�
     );
     fireEvent.click(screen.getByTestId('turn-head').querySelector('button') as HTMLElement);
     // u1 / 状态头 / 工具组（3 个可分组工具折叠成一行）/ 最终答复 / 段尾操作条
-    expect(rowClasses(container)).toEqual(['pt-14', 'pt-5', 'pt-5', 'pt-5', 'pt-5 pb-5']);
+    //（用户输入行之外的行带 content-col——列宽规则，见下一用例）
+    expect(rowClasses(container)).toEqual([
+      'pt-14',
+      'pt-5 content-col',
+      'pt-5 content-col',
+      'pt-5 content-col',
+      'pt-5 pb-5 content-col',
+    ]);
     unmount();
     // 不成组的相邻工具卡：工作行之间 16px
     const { container: c2, unmount: u2 } = render(
@@ -1066,7 +1073,14 @@ describe('MessageList 行距口径（参照实现盒模型，真机参考帧逐�
       />,
     );
     fireEvent.click(screen.getByTestId('turn-head').querySelector('button') as HTMLElement);
-    expect(rowClasses(c2)).toEqual(['pt-14', 'pt-5', 'pt-5', 'pt-4', 'pt-5', 'pt-5 pb-5']);
+    expect(rowClasses(c2)).toEqual([
+      'pt-14',
+      'pt-5 content-col',
+      'pt-5 content-col',
+      'pt-4 content-col',
+      'pt-5 content-col',
+      'pt-5 pb-5 content-col',
+    ]);
     u2();
     // 运行中：流尾工作状态行是 loading slot
     const { container: c3 } = render(
@@ -1079,7 +1093,7 @@ describe('MessageList 行距口径（参照实现盒模型，真机参考帧逐�
         running
       />,
     );
-    expect(rowClasses(c3)).toEqual(['pt-14', 'pt-5', 'pt-3 pb-5']);
+    expect(rowClasses(c3)).toEqual(['pt-14', 'pt-5 content-col', 'pt-3 pb-5 content-col']);
     // 运行中且最新正文已完成：正文 → 其后工具行 20px（不被动条撑开）、工具行 →
     // 工作状态行 12px；运行中不挂操作条（参照 Rvt：在途轮次 w 恒空）——工作状态行
     // 即段尾末行
@@ -1094,11 +1108,54 @@ describe('MessageList 行距口径（参照实现盒模型，真机参考帧逐�
         running
       />,
     );
-    expect(rowClasses(c4)).toEqual(['pt-14', 'pt-5', 'pt-5', 'pt-3 pb-5']);
+    expect(rowClasses(c4)).toEqual([
+      'pt-14',
+      'pt-5 content-col',
+      'pt-5 content-col',
+      'pt-3 pb-5 content-col',
+    ]);
     expect(
       [...c4.querySelectorAll('[data-testid="turn-row"]')].map((r) => r.getAttribute('data-role')),
     ).toEqual(['user', 'final', 'history', 'final']);
     expect(c4.querySelector('[data-testid="turn-actions"]')).toBeNull();
+  });
+
+  it('列宽：轮次内除用户输入行外都挂 content-col（宽屏内容收到 2/3，用户裁定）；用户气泡行不挂（仍贴右缘）', () => {
+    // 规则本体在 index.css（jsdom 不跑布局，这里断言挂载面：哪些行收、哪些不收）
+    const { container } = render(
+      <MessageList
+        items={[
+          { kind: 'turn_head', id: 'th-c1', state: 'done', durationMs: 9000 },
+          msgItem('u1', 'user', '问'),
+          tool('g1', 'glob_files', 'ok', { pattern: '**/*' }),
+          msgItem('a1', 'assistant', '最终答复'),
+        ]}
+      />,
+    );
+    const contentRows = (c: HTMLElement) =>
+      [...c.querySelectorAll<HTMLElement>('[data-testid="turn-row"]')].filter(
+        (r) => r.getAttribute('data-role') !== 'user',
+      );
+    // 用户输入行（状态头之前）不收
+    const userRows = [
+      ...container.querySelectorAll<HTMLElement>('[data-testid="turn-row"]'),
+    ].filter((r) => r.getAttribute('data-role') === 'user');
+    expect(userRows).toHaveLength(1);
+    expect(userRows[0]?.className).not.toContain('content-col');
+    // 收起态：状态头 / 最新正文 / 段尾操作条都收
+    const collapsed = contentRows(container);
+    expect(collapsed.map((r) => r.getAttribute('data-role'))).toEqual(['head', 'final', 'final']);
+    expect(collapsed.every((r) => r.className.includes('content-col'))).toBe(true);
+    // 展开历史：折进去的工作行（工具）同样收——整轮内容右缘对齐
+    fireEvent.click(screen.getByTestId('turn-head').querySelector('button') as HTMLElement);
+    const expanded = contentRows(container);
+    expect(expanded.map((r) => r.getAttribute('data-role'))).toEqual([
+      'head',
+      'history',
+      'final',
+      'final',
+    ]);
+    expect(expanded.every((r) => r.className.includes('content-col'))).toBe(true);
   });
 
   it('轮次内消息行自身不留白（无 py-2，行距全归 TurnRow）；轮次外平铺行保留 py-2', () => {

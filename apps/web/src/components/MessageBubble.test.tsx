@@ -33,6 +33,16 @@ describe('MessageBubble 空气泡守卫', () => {
     expect(screen.getByTestId('assistant-body')).toHaveTextContent('我先快速看');
     expect(container.querySelector('.typing')).toBeNull();
   });
+
+  it('列宽规则 content-col 只挂一层：轮次外平铺正文行自挂，轮次内（flush）交给 TurnRow（规则在 index.css，jsdom 不跑布局只断言类名）', () => {
+    const flat = render(<MessageBubble item={msg({ text: '正文答案' })} />);
+    expect(screen.getByTestId('assistant-body').parentElement?.className).toContain('content-col');
+    flat.unmount();
+    render(<MessageBubble item={msg({ text: '正文答案' })} flush />);
+    const col = screen.getByTestId('assistant-body').parentElement;
+    expect(col?.className).not.toContain('content-col');
+    expect(col?.className).toContain('w-full');
+  });
 });
 
 describe('MessageBubble hover 复制钮（Z4 对齐参照实现）', () => {

@@ -80,7 +80,9 @@ const expandedSegs = new Map<string, true>();
  * 施加——轮次首行 pt-14（section 上沿留白）、末行 pb-5、段内兄弟行 20px
  * （pt-5；相邻工作行 16px、流尾工作状态行 12px 收紧，见函数内口径注释）。
  * 无落位（lead 区/无头旧会话）原样透传——平铺形态零破坏。旧 SegBox 的逐行
- * 假竖线撤除（参照实现轮次内没有竖线分组）。 */
+ * 假竖线撤除（参照实现轮次内没有竖线分组）。
+ * 列宽：用户输入行以外的行挂 content-col（宽屏内容收到 2/3，用户裁定——规则
+ * 见 index.css）；用户气泡行不收，仍贴右缘。 */
 function TurnRow(props: { wrap?: SegWrap; children: ReactNode }) {
   const w = props.wrap;
   if (!w) return <>{props.children}</>;
@@ -94,7 +96,7 @@ function TurnRow(props: { wrap?: SegWrap; children: ReactNode }) {
       data-testid="turn-row"
       data-segkey={w.segKey}
       data-role={w.role}
-      className={`${gap}${w.last ? ' pb-5' : ''}`}
+      className={`${gap}${w.last ? ' pb-5' : ''}${w.role === 'user' ? '' : ' content-col'}`}
     >
       {props.children}
     </div>

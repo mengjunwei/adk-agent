@@ -15,9 +15,10 @@ import { normalizeStreamingNewlines } from '@/utils/markdown';
  *   如分屏面板占满）、`rounded-xl`、`px-4 py-3`、表面淡底无描边（参照
  *   [data-v4-user-input-bubble] 的 user-message-bubble 令牌 + border-width 0）；
  *   长正文走 GOt 同规格钳制（ClampedText）；
- * - 助手：**裸排版全宽**（参照 `w-full text-ui-base`——无气泡壳无描边，正文
- *   直接排消息列），**不钳制**（参照实现只钳用户气泡 GOt；助手中间正文靠
- *   轮次折叠历史消化，最新正文恒全量）；
+ * - 助手：**裸排版**（参照 `w-full text-ui-base`——无气泡壳无描边，正文直接排
+ *   消息列），高度**不钳制**（参照实现只钳用户气泡 GOt；助手中间正文靠轮次
+ *   折叠历史消化，最新正文恒全量），列宽走 content-col（宽屏收到 2/3、窄栏
+ *   撑满——用户裁定；轮次内由 TurnRow 挂）；
  * - 操作条在正文**下方**流内（参照 YU：`mt-1` + 行 hover / 聚焦显形——不覆盖
  *   正文），复制打勾反馈 1.2s；助手行末位带时刻（参照 Ykn）；
  * - 正文 Markdown 走 components/markdown（参照 tW 同套组件覆写：代码块
@@ -28,7 +29,7 @@ import { normalizeStreamingNewlines } from '@/utils/markdown';
  *   streamingReveal 逐词浮现；
  * - thinking 不在本组件渲染：思考是时间线的独立行（state 的 ReasoningItem →
  *   ReasoningRow），排在正文行之前（参照实现 reasoning 行）。
- * 空行守卫：非流式无正文不渲染。
+ * 空行守卫：无正文不渲染（流式空正文同）。
  */
 
 /** 图片放大查看（轻量模态）：portal 到 body——虚拟滚动行容器带 transform，
@@ -586,11 +587,16 @@ export function MessageBubble(props: {
   const showActions = !item.streaming && !!item.text && !props.flush;
   return (
     <div className={`group/row${pad}`} data-testid="message-assistant" data-role="assistant">
-      {/* 助手正文裸排版全宽（参照 Xkn：`w-full text-ui-base` + data-conversation-
+      {/* 助手正文裸排版（参照 Xkn：`w-full text-ui-base` + data-conversation-
           selectable——无气泡壳无描边；此前的卡片壳是偏离参照的硬凑）。
-          不钳制（参照实现助手正文不走 GOt——只用户气泡钳；中间正文由轮次
-          折叠历史消化，最新正文恒全量）。助手正文统一过流式换行规整（审计 P2） */}
-      <div data-conversation-selectable className="w-full text-sm text-[var(--text)]">
+          不钳制高度（参照实现助手正文不走 GOt——只用户气泡钳；中间正文由轮次
+          折叠历史消化，最新正文恒全量）。列宽：轮次内由 TurnRow 挂 content-col
+          （宽屏内容收到 2/3，用户裁定，见 index.css），这里只给轮次外的平铺行
+          挂——同一规则不嵌套挂两层。助手正文统一过流式换行规整（审计 P2） */}
+      <div
+        data-conversation-selectable
+        className={`${props.flush ? '' : 'content-col'} w-full text-sm text-[var(--text)]`}
+      >
         {/* 流式在途不挂打字光标（参照 Xkn：animated:!1 / isAnimating:!1——新生
             词由 streamingReveal 逐词浮现承载推进感）。此前在块级 Markdown 根之后
             追加 inline-block 光标会独占一行：每条流式正文下方多出一行空白
