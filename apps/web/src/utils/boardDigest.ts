@@ -9,6 +9,12 @@
 // 该行是系统给模型的引导信息而非用户发言，照常渲染会以用户口吻气泡展示（且
 // 与用户真实消息混排）。识别恒在 MessageBubble 渲染层收口——回放与实时两源
 // 同源（与 parseSubagentNotice 同一策略）。
+//
+// 展示裁决：**只剥不显**。注入点是每轮 run 开始前（agent/service.rs——用户板
+// 已建即注入，不限 resume 轮），落库行 = 用户原文 + digest；实时气泡是用户输入
+// 原文（无此行）。此前把它渲染成气泡上方的系统旁注，结果是刷新回放多出一块
+// 实时没有的内容，且「Use get_channels/list_threads to browse.」是给模型的工具
+// 引导，对用户零信息（参照实现无此元素）。纯摘要行（本轮无用户发言）整行不出。
 
 /** digest 固定文案两条（board/store.rs board_digest 全量——引导信息非自由文本） */
 const DIGEST_PREFIXES = [
@@ -46,13 +52,21 @@ export function splitBoardDigest(text: unknown): BoardDigestSplit {
     return {
       // 剥离点两侧的换行归一（前段尾换行+摘要段头换行拼成双换行——取单换行）
       userText: (
-        text.slice(0, idx).replace(/\n+$/, '') +
-        (lineEnd === -1 ? '' : segment.slice(lineEnd))
+        text.slice(0, idx).replace(/\n+$/, '') + (lineEnd === -1 ? '' : segment.slice(lineEnd))
       ).trim(),
       digest: candidate,
     };
   }
   return { userText: '', digest: null };
+}
+
+/**
+ * 纯摘要行判定：整行只有 digest、剥离后无用户发言（resume 空轮——本轮 user turn
+ * 仅系统注入）。派生层据此整行滤除（不出气泡也不留空白行）。
+ */
+export function isBoardDigestOnly(text: unknown): boolean {
+  const { digest, userText } = splitBoardDigest(text);
+  return digest !== null && userText.trim().length === 0;
 }
 
 /** 摘要句式判定（两条固定文案的尾锚——防普通文本误伤）：单行且含关键句式。 */

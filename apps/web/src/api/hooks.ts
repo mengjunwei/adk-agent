@@ -3,8 +3,21 @@
 //   → Streamdown 块级 memo（Task 7）→ TanStack Virtual 虚拟滚动（Task 7）。
 import { useCallback, useEffect, useRef, useState, type Dispatch } from 'react';
 import type { ApiClient } from '@/api/client';
-import type { EventDto, GoalSnapshot, Page, SessionDto, SubagentSnapshot, SseEvent } from '@/api/types';
-import { replayToItems, useChatDispatch, type ChatAction, type MessageAttachment, type UiItem } from '@/state/chat';
+import type {
+  EventDto,
+  GoalSnapshot,
+  Page,
+  SessionDto,
+  SubagentSnapshot,
+  SseEvent,
+} from '@/api/types';
+import {
+  replayToItems,
+  useChatDispatch,
+  type ChatAction,
+  type MessageAttachment,
+  type UiItem,
+} from '@/state/chat';
 
 export function useSession(
   client: ApiClient,
@@ -43,7 +56,12 @@ export function useSession(
         // 回放恢复用量（审计 P2）：最后一条 USAGE 行 meta.total/window → 圆环数据源
         const lastUsage = [...page.items].reverse().find((e) => e.kind === 'usage');
         const meta = lastUsage?.meta as { total?: number; window?: number } | undefined;
-        if (meta && typeof meta.total === 'number' && typeof meta.window === 'number' && meta.window > 0) {
+        if (
+          meta &&
+          typeof meta.total === 'number' &&
+          typeof meta.window === 'number' &&
+          meta.window > 0
+        ) {
           dispatch({ type: 'usage_restore', used: meta.total, window: meta.window });
         }
       } catch {
@@ -100,11 +118,7 @@ export function useGoalSnapshot(client: ApiClient, sessionId: string, enabled: b
  * （health capabilities 无 subagent 能力位：kill switch 未启用或装配降级）不
  * 请求——避免必然失败的噪音请求。空数组 hydrate 兼承担清空语义（会话无子代理）。
  */
-export function useSubagentSnapshots(
-  client: ApiClient,
-  sessionId: string,
-  enabled: boolean,
-): void {
+export function useSubagentSnapshots(client: ApiClient, sessionId: string, enabled: boolean): void {
   const dispatch = useChatDispatch();
   useEffect(() => {
     if (!enabled) return;
@@ -435,27 +449,46 @@ function scheduleFlush(flush: () => void): () => void {
   return () => clearTimeout(id);
 }
 
+/**
+ * 增量段（合帧缓冲的有序单元）：帧内按**到达顺序**排列，相邻同类增量合并。
+ * 正文与思考必须保序派发——思考的最后一截与正文的开头常常同一个网络包到达
+ * （思考 → 正文切换处的常态，真实 SSE 抓包实证），分桶合并再「先正文后思考」
+ * 派发会把到达序改成「正文头 → 思考尾巴」，reducer 据此把一句话劈成「正文头 /
+ * 思考行 / 正文尾」三行（用户实测「实时渲染没有整合感」根因；落库行同一步只有
+ * 一个思考块 + 一段完整正文——刷新回放即合并，实时与回放不同形）。
+ */
+interface DeltaSeg {
+  type: 'text_delta' | 'thinking_delta';
+  delta: string;
+}
+
 /** 增量缓冲与合帧取消句柄（主流与恢复流各自持有，跨流隔离防残留拼接）。 */
 interface RunEventDeps {
-  buffer: { text: string; thinking: string };
+  buffer: DeltaSeg[];
   cancelFlushRef: { current: (() => void) | null };
   flush: () => void;
   onFinished?: () => void;
+}
+
+/** 按到达顺序派发缓冲的增量段（相邻同类已合并），派发后清空缓冲。 */
+function dispatchDeltaSegs(dispatch: Dispatch<ChatAction>, buffer: DeltaSeg[]): void {
+  for (const seg of buffer.splice(0)) {
+    dispatch({ type: 'apply', event: { type: seg.type, delta: seg.delta } as SseEvent });
+  }
 }
 
 /**
  * run 流事件处理（POST /run 主流与 GET run/stream 恢复流共用）：增量事件入缓冲等
  * rAF 合帧；非增量事件先冲刷缓冲保证顺序再直接派发；终态事件回调 onFinished。
  */
-function handleRunEvent(
-  dispatch: Dispatch<ChatAction>,
-  event: SseEvent,
-  deps: RunEventDeps,
-): void {
-  if (event.type === 'text_delta') {
-    deps.buffer.text += event.delta;
-  } else if (event.type === 'thinking_delta') {
-    deps.buffer.thinking += event.delta;
+function handleRunEvent(dispatch: Dispatch<ChatAction>, event: SseEvent, deps: RunEventDeps): void {
+  if (event.type === 'text_delta' || event.type === 'thinking_delta') {
+    // 空增量不入缓冲（空段派发等价于无操作，还会误占「有待冲刷增量」判定）
+    if (event.delta) {
+      const last = deps.buffer[deps.buffer.length - 1];
+      if (last && last.type === event.type) last.delta += event.delta;
+      else deps.buffer.push({ type: event.type, delta: event.delta });
+    }
   } else {
     // 非增量事件先冲刷缓冲保证顺序，再直接派发；cancel 后必须把引用置回
     // null，否则后续 `!cancelFlushRef.current` 恒 false，delta 不再被合帧调度
@@ -488,7 +521,7 @@ export function useRunStream(
   opts: { onFinished?: () => void } = {},
 ): UseRunStreamResult {
   const dispatch = useChatDispatch();
-  const bufferRef = useRef<{ text: string; thinking: string }>({ text: '', thinking: '' });
+  const bufferRef = useRef<DeltaSeg[]>([]);
   const cancelFlushRef = useRef<(() => void) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -505,19 +538,7 @@ export function useRunStream(
   }, []);
 
   const flush = useCallback(() => {
-    const buf = bufferRef.current;
-    if (buf.text.length === 0 && buf.thinking.length === 0) return;
-    if (buf.text.length > 0) {
-      dispatch({ type: 'apply', event: { type: 'text_delta', delta: buf.text } as SseEvent });
-      buf.text = '';
-    }
-    if (buf.thinking.length > 0) {
-      dispatch({
-        type: 'apply',
-        event: { type: 'thinking_delta', delta: buf.thinking } as SseEvent,
-      });
-      buf.thinking = '';
-    }
+    dispatchDeltaSegs(dispatch, bufferRef.current);
   }, [dispatch]);
 
   const start = useCallback(
@@ -528,8 +549,7 @@ export function useRunStream(
         cancelFlushRef.current();
         cancelFlushRef.current = null;
       }
-      bufferRef.current.text = '';
-      bufferRef.current.thinking = '';
+      bufferRef.current.splice(0);
       const controller = new AbortController();
       abortRef.current = controller;
       // 空文本 run = 审批回填后的 resume（框架 RESUME HELD CALLS 语义：空 user turn
@@ -604,23 +624,11 @@ export function useRunStream(
  */
 export function useRunRestore(client: ApiClient, sessionId: string, enabled: boolean): void {
   const dispatch = useChatDispatch();
-  const bufferRef = useRef<{ text: string; thinking: string }>({ text: '', thinking: '' });
+  const bufferRef = useRef<DeltaSeg[]>([]);
   const cancelFlushRef = useRef<(() => void) | null>(null);
 
   const flush = useCallback(() => {
-    const buf = bufferRef.current;
-    if (buf.text.length === 0 && buf.thinking.length === 0) return;
-    if (buf.text.length > 0) {
-      dispatch({ type: 'apply', event: { type: 'text_delta', delta: buf.text } as SseEvent });
-      buf.text = '';
-    }
-    if (buf.thinking.length > 0) {
-      dispatch({
-        type: 'apply',
-        event: { type: 'thinking_delta', delta: buf.thinking } as SseEvent,
-      });
-      buf.thinking = '';
-    }
+    dispatchDeltaSegs(dispatch, bufferRef.current);
   }, [dispatch]);
 
   useEffect(() => {

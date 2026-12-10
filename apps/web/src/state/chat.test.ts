@@ -79,29 +79,63 @@ describe('applySseEvent', () => {
     expect(s.running).toBe(true);
   });
 
-  it('thinking_delta 累积到 assistant 消息的 thinking 字段', () => {
+  it('thinking_delta 落独立思考行并累积（对齐参照实现 reasoning 行）', () => {
     let s = applySseEvent(empty, { type: 'thinking_delta', delta: '思考' } as SseEvent);
     s = applySseEvent(s, { type: 'thinking_delta', delta: '中' } as SseEvent);
-    const first = s.items[0];
-    if (first?.kind === 'message') expect(first.thinking).toBe('思考中');
-  });
-
-  it('text/thinking 交替聚合同一流式 item（GLM 交错思考实时=回放同形——真机 01a25484 碎片气泡根修）', () => {
-    let s = applySseEvent(empty, { type: 'thinking_delta', delta: '一轮思考' } as SseEvent);
-    s = applySseEvent(s, { type: 'text_delta', delta: '正文' } as SseEvent);
-    // 交错聚合：思考与正文归同一 item（渲染层思考标签已撤——聚合无危害）
-    s = applySseEvent(s, { type: 'text_delta', delta: '续写' } as SseEvent);
-    s = applySseEvent(s, { type: 'thinking_delta', delta: '交错思考' } as SseEvent);
     expect(s.items.length).toBe(1);
-    const only = s.items[0];
-    if (only?.kind === 'message') {
-      // 流式 delta 同轮连拼（增量语义无分隔——回放跨轮才 \n 拼接）
-      expect(only.thinking).toBe('一轮思考交错思考');
-      expect(only.text).toBe('正文续写');
+    const row = s.items[0];
+    expect(row?.kind).toBe('reasoning');
+    if (row?.kind === 'reasoning') {
+      expect(row.text).toBe('思考中');
+      expect(row.streaming).toBe(true);
+      // 起点（时长计量）在首增量时刻落定
+      expect(row.startedAt).toBeTypeOf('number');
     }
   });
 
-  it('tool_call_started 落定带正文 item 后，下一轮 thinking 新建独立 item（轮次边界）', () => {
+  it('思考 → 正文：思考行落定（时长定格），正文另起一行（参照行序 reasoning → assistantText）', () => {
+    let s = applySseEvent(empty, { type: 'thinking_delta', delta: '一轮思考' } as SseEvent);
+    s = applySseEvent(s, { type: 'text_delta', delta: '正文' } as SseEvent);
+    // 同一正文段续流：追加到同一行
+    s = applySseEvent(s, { type: 'text_delta', delta: '续写' } as SseEvent);
+    expect(s.items.length).toBe(2);
+    const reasoning = s.items[0];
+    const msg = s.items[1];
+    if (reasoning?.kind === 'reasoning') {
+      expect(reasoning.streaming).toBe(false);
+      expect(reasoning.durationMs).toBeTypeOf('number');
+    }
+    if (msg?.kind === 'message') {
+      // 流式 delta 同轮连拼（增量语义无分隔）
+      expect(msg.text).toBe('正文续写');
+      expect(msg.streaming).toBe(true);
+    }
+  });
+
+  it('正文 → 思考 → 正文 交错：各段各成一行（参照实现行序，不并入同一行——实时与回放同形）', () => {
+    let s = applySseEvent(empty, { type: 'text_delta', delta: '第一段' } as SseEvent);
+    s = applySseEvent(s, { type: 'thinking_delta', delta: '交错思考' } as SseEvent);
+    s = applySseEvent(s, { type: 'text_delta', delta: '第二段' } as SseEvent);
+    expect(s.items.length).toBe(3);
+    const first = s.items[0];
+    const middle = s.items[1];
+    const last = s.items[2];
+    // 思考块开始 = 前一正文段结束（落定，不再挂 typing 光标）
+    if (first?.kind === 'message') {
+      expect(first.text).toBe('第一段');
+      expect(first.streaming).toBe(false);
+    }
+    if (middle?.kind === 'reasoning') {
+      expect(middle.text).toBe('交错思考');
+      expect(middle.streaming).toBe(false);
+    }
+    if (last?.kind === 'message') {
+      expect(last.text).toBe('第二段');
+      expect(last.streaming).toBe(true);
+    }
+  });
+
+  it('tool_call_started 落定带正文 item 后，下一轮 thinking 新建独立行（轮次边界）', () => {
     let s = applySseEvent(empty, { type: 'text_delta', delta: '首轮正文' } as SseEvent);
     s = applySseEvent(s, {
       type: 'tool_call_started',
@@ -109,29 +143,38 @@ describe('applySseEvent', () => {
       tool: 'get_context_remaining',
     } as SseEvent);
     s = applySseEvent(s, { type: 'thinking_delta', delta: '次轮思考' } as SseEvent);
-    // 工具隔断轮次：首轮 item 已落定（streaming=false），次轮思考新建独立旁注项
+    // 工具隔断轮次：首轮正文已落定（streaming=false），次轮思考是新的独立思考行
     expect(s.items.length).toBe(3);
     const first = s.items[0];
     const third = s.items[2];
     if (first?.kind === 'message') expect(first.streaming).toBe(false);
-    if (third?.kind === 'message') {
-      expect(third.thinking).toBe('次轮思考');
+    if (third?.kind === 'reasoning') {
+      expect(third.text).toBe('次轮思考');
       expect(third.streaming).toBe(true);
     }
   });
 
-  it('run_finished 落定收口：纯思考项并入其后正文项（多段拼接），无后继独立保留', () => {
-    let s = applySseEvent(empty, { type: 'tool_call_started', callId: 'c-0', tool: 'shell' } as SseEvent);
+  it('run_finished 落定收口：在途思考行与流式正文行各自落定（思考是独立行，不并入正文）', () => {
+    let s = applySseEvent(empty, {
+      type: 'tool_call_started',
+      callId: 'c-0',
+      tool: 'shell',
+    } as SseEvent);
     s = applySseEvent(s, { type: 'thinking_delta', delta: '轮末思考' } as SseEvent);
     s = applySseEvent(s, { type: 'text_delta', delta: '正文' } as SseEvent);
     s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' } as SseEvent);
-    // 工具隔断后的思考项（流式期独立旁注）在收尾并入其后正文项
-    expect(s.items.length).toBe(2);
-    const merged = s.items[0];
-    if (merged?.kind === 'message') {
-      expect(merged.text).toBe('正文');
-      expect(merged.thinking).toBe('轮末思考');
-      expect(merged.streaming).toBe(false);
+    // 工具卡 + 思考行 + 正文行——思考行持久留在时间线里
+    expect(s.items.length).toBe(3);
+    const reasoning = s.items[1];
+    const msg = s.items[2];
+    if (reasoning?.kind === 'reasoning') {
+      expect(reasoning.text).toBe('轮末思考');
+      expect(reasoning.streaming).toBe(false);
+      expect(reasoning.durationMs).toBeTypeOf('number');
+    }
+    if (msg?.kind === 'message') {
+      expect(msg.text).toBe('正文');
+      expect(msg.streaming).toBe(false);
     }
   });
 
@@ -358,7 +401,11 @@ describe('applySseEvent', () => {
       preview: '{"command":"cd"}',
     } as SseEvent);
     // RESUME HELD CALLS 重派（未决定的其他挂起调用再停靠）
-    s = applySseEvent(s, { type: 'tool_call_started', callId: 'call-h', tool: 'shell' } as SseEvent);
+    s = applySseEvent(s, {
+      type: 'tool_call_started',
+      callId: 'call-h',
+      tool: 'shell',
+    } as SseEvent);
     expect(s.items).toHaveLength(1);
     expect(s.items[0]?.kind).toBe('interaction');
     s = applySseEvent(s, {
@@ -469,7 +516,15 @@ describe('applySseEvent 缺口事件', () => {
   });
 
   it('artifact_created 落产物卡、不改运行状态（审计 P2：原 return state 未消费已落地）', () => {
-    const s = applySseEvent(empty, { type: 'artifact_created', objectKey: 'k', digest: 'd', filename: 'k', mime: 'text/plain', size: 1n, fileId: 'f' } as SseEvent);
+    const s = applySseEvent(empty, {
+      type: 'artifact_created',
+      objectKey: 'k',
+      digest: 'd',
+      filename: 'k',
+      mime: 'text/plain',
+      size: 1n,
+      fileId: 'f',
+    } as SseEvent);
     expect(s.items).toHaveLength(1);
     expect(s.items[0]?.kind).toBe('artifact');
     expect(s.running).toBe(false);
@@ -552,7 +607,8 @@ describe('applySseEvent 缺口事件', () => {
       callId: 'c-1',
       tool: 'shell',
       isError: false,
-      summary: '{"status":"outcome_unknown","detail":"the run was cancelled while \'shell\' was in flight"}',
+      summary:
+        '{"status":"outcome_unknown","detail":"the run was cancelled while \'shell\' was in flight"}',
       response: { status: 'outcome_unknown', detail: 'the run was cancelled' },
     });
     expect(s.items.find((it) => it.kind === 'tool')?.status).toBe('aborted');
@@ -717,7 +773,10 @@ describe('replayToItems', () => {
         text: 'shell',
         meta: {
           callId: 'c-cancel',
-          response: { status: 'outcome_unknown', detail: "the run was cancelled while 'shell' was in flight" },
+          response: {
+            status: 'outcome_unknown',
+            detail: "the run was cancelled while 'shell' was in flight",
+          },
           isError: false,
         },
         inputTokens: null,
@@ -743,7 +802,10 @@ describe('replayToItems', () => {
         text: 'ask_user',
         meta: {
           callId: 'c-hold',
-          response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+          response: {
+            error: "Tool 'ask_user' is waiting for the user's reply",
+            status: 'confirmation_pending',
+          },
           isError: true,
         },
         inputTokens: null,
@@ -775,7 +837,10 @@ describe('replayToItems', () => {
         {
           functionResponse: {
             name: 'ask_user',
-            response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+            response: {
+              error: "Tool 'ask_user' is waiting for the user's reply",
+              status: 'confirmation_pending',
+            },
           },
           id: 'fc-hold',
         },
@@ -809,7 +874,7 @@ describe('replayToItems', () => {
   });
 
   // codec 行（Runner 落库，meta=RowMeta）：text 列是模型伴随正文，工具名在 parts
-  it('codec 行解析：FunctionCall parts 拆工具卡，伴随正文转 assistant 气泡', () => {
+  it('codec 行解析：思考 part / 伴随正文 / FunctionCall part 按模型输出顺序落行（思考行 → assistant 正文 → 工具卡）', () => {
     const rowMeta = {
       id: 's:1',
       timestamp: '2026-01-01T00:00:00Z',
@@ -853,7 +918,9 @@ describe('replayToItems', () => {
           branch: '',
           author: 'model',
           actions: {},
-          parts: [{ functionResponse: { name: 'read_file', response: { text: '...' } }, id: 'fc-1' }],
+          parts: [
+            { functionResponse: { name: 'read_file', response: { text: '...' } }, id: 'fc-1' },
+          ],
           usage: null,
           finish_reason: null,
           partial: false,
@@ -868,11 +935,15 @@ describe('replayToItems', () => {
       },
     ];
     const items = replayToItems(events);
-    // 伴随正文一条 assistant 气泡 + 配对合并后的一张工具卡
-    expect(items.length).toBe(2);
-    const msg = items[0];
+    // 行序对齐参照实现（reasoning → assistantText → toolCall，与实时流同序）：
+    // 思考 part 落思考行，text 列伴随正文落 assistant 行（先于工具卡），
+    // FunctionCall part 落工具卡（配对 result 回填 ok）
+    expect(items.map((it) => it.kind)).toEqual(['reasoning', 'message', 'tool']);
+    const reasoning = items[0];
+    const msg = items[1];
+    if (reasoning?.kind === 'reasoning') expect(reasoning.text).toBe('先看看目录结构');
     if (msg?.kind === 'message') expect(msg.text).toBe('先看看目录结构');
-    const tool = items[1];
+    const tool = items[2];
     if (tool?.kind === 'tool') {
       expect(tool.tool).toBe('read_file');
       expect(tool.callId).toBe('fc-1');
@@ -940,7 +1011,7 @@ describe('replayToItems', () => {
     }
   });
 
-  it('thinking 行并入下一条 assistant 消息（codec parts 与业务 text 两种形态）', () => {
+  it('thinking 行落独立思考行并排在其正文之前（codec parts 与业务 text 两种形态；连续思考并成一块）', () => {
     const codecThinkingMeta = {
       id: 's:1',
       timestamp: '2026-01-01T00:00:00Z',
@@ -990,13 +1061,138 @@ describe('replayToItems', () => {
       },
     ];
     const items = replayToItems(events);
-    expect(items.length).toBe(1);
-    const msg = items[0];
-    if (msg?.kind === 'message') {
-      expect(msg.text).toBe('结论如下');
-      expect(msg.thinking).toContain('分解任务：先查再改');
-      expect(msg.thinking).toContain('业务行思考正文');
+    // 思考行在前、正文行在后；中间无可见行的两段思考并成一块
+    expect(items.map((it) => it.kind)).toEqual(['reasoning', 'message']);
+    const reasoning = items[0];
+    const msg = items[1];
+    if (reasoning?.kind === 'reasoning') {
+      expect(reasoning.text).toContain('分解任务：先查再改');
+      expect(reasoning.text).toContain('业务行思考正文');
+      // 首块无上一落库行 → 时长未知（不硬造数字）
+      expect(reasoning.durationMs).toBeUndefined();
     }
+    if (msg?.kind === 'message') expect(msg.text).toBe('结论如下');
+  });
+
+  it('同一步的 codec / 业务双形态重复落库去重：codec 行已落的思考与伴随正文，业务行同文本跳过（真机 01a2589e 行 3/4/5）', () => {
+    const codecRowMeta = {
+      id: 's:1',
+      timestamp: '2026-01-01T00:00:05Z',
+      invocation_id: 'inv-1',
+      branch: '',
+      author: 'model',
+      actions: {},
+      parts: [
+        { thinking: '我来启动子代理' },
+        { name: 'start_subagent', args: { name: 'a' }, id: 'c-1' },
+      ],
+      usage: null,
+      finish_reason: 'Stop',
+      partial: false,
+      turn_complete: false,
+      llm_request: null,
+      long_running_tool_ids: [],
+      provider_metadata: {},
+    };
+    const at = (s: number) => `2026-01-01T00:00:0${s}Z`;
+    const events: EventDto[] = [
+      {
+        ordinal: 1n,
+        kind: 'run_started',
+        role: 3,
+        text: null,
+        meta: { runId: 'r' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(0),
+      },
+      // codec 行：思考 part + 伴随正文（text 列）+ FunctionCall part
+      {
+        ordinal: 3n,
+        kind: 'tool_call',
+        role: 2,
+        text: '我来启动子代理',
+        meta: codecRowMeta,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(5),
+      },
+      // 业务行：同一步的 message / thinking / tool_call 重复落库
+      {
+        ordinal: 4n,
+        kind: 'message',
+        role: 2,
+        text: '我来启动子代理',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(5),
+      },
+      {
+        ordinal: 5n,
+        kind: 'thinking',
+        role: 2,
+        text: '我来启动子代理',
+        meta: null,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(5),
+      },
+      {
+        ordinal: 6n,
+        kind: 'tool_call',
+        role: 4,
+        text: 'start_subagent',
+        meta: { callId: 'c-1', args: { name: 'a' } },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: at(5),
+      },
+    ];
+    const items = replayToItems(events);
+    expect(items.map((it) => it.kind)).toEqual(['turn_head', 'reasoning', 'message', 'tool']);
+    const reasoning = items[1];
+    if (reasoning?.kind === 'reasoning') {
+      expect(reasoning.text).toBe('我来启动子代理');
+      // 时长 = 上一步结束（run_started）→ 本行落库：5 秒
+      expect(reasoning.durationMs).toBe(5000);
+    }
+  });
+
+  it('codec 行 parts 交错（思考 → 正文 → 思考 → 正文）：各段各成一行，顺序即模型输出顺序', () => {
+    const meta = {
+      id: 's:1',
+      timestamp: '2026-01-01T00:00:00Z',
+      invocation_id: 'inv-1',
+      branch: '',
+      author: 'model',
+      actions: {},
+      parts: [{ thinking: '先想' }, { text: '第一段' }, { thinking: '再想' }, { text: '第二段' }],
+      usage: null,
+      finish_reason: null,
+      partial: false,
+      turn_complete: true,
+      llm_request: null,
+      long_running_tool_ids: [],
+      provider_metadata: {},
+    };
+    const items = replayToItems([
+      {
+        ordinal: 1n,
+        kind: 'message',
+        role: 2,
+        text: '第一段第二段',
+        meta,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ]);
+    expect(items.map((it) => it.kind)).toEqual(['reasoning', 'message', 'reasoning', 'message']);
+    expect(items[0]?.kind === 'reasoning' ? items[0].text : '').toBe('先想');
+    expect(items[1]?.kind === 'message' ? items[1].text : '').toBe('第一段');
+    expect(items[2]?.kind === 'reasoning' ? items[2].text : '').toBe('再想');
+    expect(items[3]?.kind === 'message' ? items[3].text : '').toBe('第二段');
   });
 
   it('空 assistant 消息（text/thinking 全空）跳过不渲染（空气泡修复）', () => {
@@ -1087,9 +1283,36 @@ describe('replayToItems', () => {
 
   it('run 起止行收敛为轮次头（Z3：一轮一头 + 时长标注）；usage 行不渲染', () => {
     const events: EventDto[] = [
-      { ordinal: 1n, kind: 'run_started', role: 3, text: null, meta: { runId: 'r' }, inputTokens: null, outputTokens: null, createdAt: '2026-01-01T00:00:00Z' },
-      { ordinal: 2n, kind: 'usage', role: 3, text: null, meta: {}, inputTokens: 10n, outputTokens: 5n, createdAt: '2026-01-01T00:00:01Z' },
-      { ordinal: 3n, kind: 'run_finished', role: 3, text: null, meta: { runId: 'r' }, inputTokens: null, outputTokens: null, createdAt: '2026-01-01T00:00:02Z' },
+      {
+        ordinal: 1n,
+        kind: 'run_started',
+        role: 3,
+        text: null,
+        meta: { runId: 'r' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        ordinal: 2n,
+        kind: 'usage',
+        role: 3,
+        text: null,
+        meta: {},
+        inputTokens: 10n,
+        outputTokens: 5n,
+        createdAt: '2026-01-01T00:00:01Z',
+      },
+      {
+        ordinal: 3n,
+        kind: 'run_finished',
+        role: 3,
+        text: null,
+        meta: { runId: 'r' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:02Z',
+      },
     ];
     const items = replayToItems(events);
     expect(items).toHaveLength(1);
@@ -1263,7 +1486,10 @@ describe('replayToItems', () => {
         meta: {
           callId: 'call_a574',
           isError: false,
-          response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+          response: {
+            error: "Tool 'ask_user' is waiting for the user's reply",
+            status: 'confirmation_pending',
+          },
         },
         inputTokens: null,
         outputTokens: null,
@@ -1287,7 +1513,11 @@ describe('replayToItems', () => {
         meta: {
           callId: 'call_a574',
           isError: false,
-          response: { status: 'ok', answer: '深度调研报告', question: '你更偏好哪种研究输出形式？' },
+          response: {
+            status: 'ok',
+            answer: '深度调研报告',
+            question: '你更偏好哪种研究输出形式？',
+          },
         },
         inputTokens: null,
         outputTokens: null,
@@ -1314,7 +1544,9 @@ describe('replayToItems', () => {
       branch: '',
       author: 'root',
       actions: {},
-      parts: [{ functionResponse: { name: 'glob_files', response: { matches: [] } }, id: 'call_e79' }],
+      parts: [
+        { functionResponse: { name: 'glob_files', response: { matches: [] } }, id: 'call_e79' },
+      ],
       usage: null,
       finish_reason: null,
       partial: false,
@@ -1477,7 +1709,10 @@ describe('replayToItems', () => {
         meta: {
           callId: 'call_53f7',
           isError: false,
-          response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+          response: {
+            error: "Tool 'ask_user' is waiting for the user's reply",
+            status: 'confirmation_pending',
+          },
         },
         inputTokens: null,
         outputTokens: null,
@@ -1501,7 +1736,10 @@ describe('replayToItems', () => {
         meta: {
           callId: 'call_53f7',
           isError: false,
-          response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+          response: {
+            error: "Tool 'ask_user' is waiting for the user's reply",
+            status: 'confirmation_pending',
+          },
         },
         inputTokens: null,
         outputTokens: null,
@@ -1657,7 +1895,7 @@ describe('replayToItems', () => {
           isError: true,
           response: {
             error:
-              "tool.invalid_input: invalid arguments for 'shell': arguments: \"command\" is a required property.",
+              'tool.invalid_input: invalid arguments for \'shell\': arguments: "command" is a required property.',
           },
         },
         inputTokens: null,
@@ -1766,7 +2004,10 @@ describe('replayToItems', () => {
         {
           functionResponse: {
             name: 'ask_user',
-            response: { error: "Tool 'ask_user' is waiting for the user's reply", status: 'confirmation_pending' },
+            response: {
+              error: "Tool 'ask_user' is waiting for the user's reply",
+              status: 'confirmation_pending',
+            },
           },
           id: 'call_x9',
         },
@@ -2759,8 +3000,14 @@ describe('产物卡回放（后端联动批 4）：artifact 落库行同源', ()
 
 describe('轮次头（Z3 对齐参照实现：run 边界可见性）', () => {
   const ev = (ordinal: number, kind: string, text: string | null, createdAt: string) => ({
-    ordinal: BigInt(ordinal), kind, role: 3, text, meta: { runId: 'r' },
-    inputTokens: null, outputTokens: null, createdAt,
+    ordinal: BigInt(ordinal),
+    kind,
+    role: 3,
+    text,
+    meta: { runId: 'r' },
+    inputTokens: null,
+    outputTokens: null,
+    createdAt,
   });
 
   it('回放挂起续跑：interrupted(held) 不终结轮次头，resume run_started 复用——一轮一头 done', () => {
@@ -2794,7 +3041,16 @@ describe('轮次头（Z3 对齐参照实现：run 边界可见性）', () => {
   it('回放 run_error：轮次头落 interrupted（已停止档）', () => {
     const events: EventDto[] = [
       ev(1, 'run_started', null, '2026-01-01T00:00:00Z'),
-      { ordinal: 2n, kind: 'run_error', role: 3, text: '上游超时', meta: { runId: 'r' }, inputTokens: null, outputTokens: null, createdAt: '2026-01-01T00:00:05Z' },
+      {
+        ordinal: 2n,
+        kind: 'run_error',
+        role: 3,
+        text: '上游超时',
+        meta: { runId: 'r' },
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: '2026-01-01T00:00:05Z',
+      },
     ];
     const items = replayToItems(events);
     const head = items.find((it) => it.kind === 'turn_head');

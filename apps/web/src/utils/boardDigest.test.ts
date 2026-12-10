@@ -1,7 +1,7 @@
 // 留言板摘要信封识别单测：两种形态（纯摘要行/尾部拼接）+ 误伤防线（普通文本
 // 含关键句式不剥离）+ 非字符串安全回落（终验 D-2 修复锁定）。
 import { describe, expect, it } from 'vitest';
-import { splitBoardDigest } from '@/utils/boardDigest';
+import { isBoardDigestOnly, splitBoardDigest } from '@/utils/boardDigest';
 
 const DIGEST =
   'Message board: 1 channels, 0 unread notices. Use get_channels/list_threads to browse.';
@@ -44,5 +44,23 @@ describe('splitBoardDigest 留言板摘要剥离', () => {
     expect(splitBoardDigest(null).digest).toBeNull();
     expect(splitBoardDigest(42).digest).toBeNull();
     expect(splitBoardDigest('').digest).toBeNull();
+  });
+});
+
+describe('isBoardDigestOnly 纯摘要行判定（派生层整行滤除）', () => {
+  it('纯摘要行（两条固定文案）为真', () => {
+    expect(isBoardDigestOnly(DIGEST)).toBe(true);
+    expect(isBoardDigestOnly(READY)).toBe(true);
+  });
+
+  it('带用户发言 / 摘要后有信封正文：为假（剥离后仍有用户侧内容）', () => {
+    expect(isBoardDigestOnly(`帮我写调研报告${DIGEST}`)).toBe(false);
+    expect(isBoardDigestOnly(`\n${DIGEST}\n[channel] 某信封正文`)).toBe(false);
+  });
+
+  it('无摘要的普通文本 / 非字符串：为假', () => {
+    expect(isBoardDigestOnly('帮我写调研报告')).toBe(false);
+    expect(isBoardDigestOnly('')).toBe(false);
+    expect(isBoardDigestOnly(undefined)).toBe(false);
   });
 });

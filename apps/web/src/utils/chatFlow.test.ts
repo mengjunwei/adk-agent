@@ -1,6 +1,6 @@
 // 会话流渲染编排纯函数测试：噪声过滤 + 相邻折叠分组边界。
 import { describe, expect, it } from 'vitest';
-import { deriveRenderItems, formatWorkDuration } from '@/utils/chatFlow';
+import { deriveRenderItems, formatLiveElapsed, formatWorkDuration } from '@/utils/chatFlow';
 import type { UiItem } from '@/state/chat';
 
 function tool(
@@ -53,6 +53,38 @@ describe('deriveRenderItems 分组派生', () => {
     if (out[0]?.kind === 'toolGroup') expect(out[0].items.map((i) => i.id)).toEqual(['t2', 't4']);
   });
 
+  it('纯留言板摘要的用户行整行不出（系统注入的引导行——不留空白行，轮切段仍以它为界）', () => {
+    const DIGEST =
+      'Message board: 1 channels, 0 unread notices. Use get_channels/list_threads to browse.';
+    const head = (id: string): UiItem => ({ kind: 'turn_head', id, state: 'done' });
+    // resume 空轮：本轮 user turn 只有摘要行
+    const resumed = deriveRenderItems([
+      head('th2'),
+      msg('u2', 'user', DIGEST),
+      msg('a2', 'assistant', '继续执行'),
+    ]);
+    expect(resumed.map((r) => r.key)).toEqual(['th2', 'a2', 'th2:actions']);
+    // 前一轮正常用户行不受影响；摘要后的信封正文保留在用户行
+    const mixed = deriveRenderItems([
+      head('th1'),
+      msg('u1', 'user', '开始'),
+      msg('a1', 'assistant', '好的'),
+      head('th2'),
+      msg('u2', 'user', `\n${DIGEST}\n[channel] 某信封正文`),
+      msg('a2', 'assistant', '继续执行'),
+    ]);
+    expect(mixed.map((r) => r.key)).toEqual([
+      'u1',
+      'th1',
+      'a1',
+      'th1:actions',
+      'u2',
+      'th2',
+      'a2',
+      'th2:actions',
+    ]);
+  });
+
   it('分隔条/交互生命周期卡/错误项按单项透传', () => {
     const items: UiItem[] = [
       { kind: 'divider', id: 'd1', variant: 'compacted' },
@@ -70,7 +102,11 @@ describe('deriveRenderItems 分组派生', () => {
         resultSummary: '',
         resultIsError: false,
       },
-      { kind: 'run_error', id: 'e1', envelope: { code: 9001, message: 'm', detail: null, traceId: '' } },
+      {
+        kind: 'run_error',
+        id: 'e1',
+        envelope: { code: 9001, message: 'm', detail: null, traceId: '' },
+      },
     ];
     const out = deriveRenderItems(items);
     expect(out).toHaveLength(3);
@@ -102,7 +138,6 @@ describe('deriveRenderItems 分组派生', () => {
   });
 });
 
-
 describe('formatWorkDuration（Z3 轮次头时长）', () => {
   it('秒/分/时分段中文单位（高位段优先、秒仅末位段带）', () => {
     expect(formatWorkDuration(450)).toBe('1 秒内');
@@ -114,26 +149,358 @@ describe('formatWorkDuration（Z3 轮次头时长）', () => {
   });
 });
 
-describe('deriveRenderItems 轮次段切分派生（轮次段聚合呈现批）', () => {
+describe('formatLiveElapsed（流尾工作中行，参照 W1t）', () => {
+  it('秒位恒出：时 / 分（有时或分才出）之后秒总带；不足 1 秒计 1 秒', () => {
+    expect(formatLiveElapsed(450)).toBe('1 秒');
+    expect(formatLiveElapsed(121_000)).toBe('2 分 1 秒');
+    expect(formatLiveElapsed(3_725_000)).toBe('1 时 2 分 5 秒');
+    expect(formatLiveElapsed(Number.NaN)).toBe('1 秒');
+  });
+});
+
+describe('deriveRenderItems 轮次模型派生（对齐参照实现 v4 轮次单元）', () => {
   function head(id: string, state: 'running' | 'done' = 'done'): UiItem {
     return { kind: 'turn_head', id, state, ...(state === 'done' ? { durationMs: 45_000 } : {}) };
   }
 
-  it('turn_head 开段：段头行 first wrap，段内行 wrap 标注 segKey/首末', () => {
-    const items = [msg('u1', 'user', '问'), head('th1'), tool('t1', 'shell'), msg('a1', 'assistant', '答'), tool('t2', 'read_file')];
+  it('轮次行序：用户输入提到状态头之前（参照 userInput 行渲染在段之前）', () => {
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '问'),
+      tool('t1', 'shell'),
+      msg('a1', 'assistant', '答'),
+    ];
     const out = deriveRenderItems(items);
-    // lead：user 行无 wrap
-    expect(out[0]).toMatchObject({ kind: 'single', key: 'u1' });
-    expect(out[0]?.kind === 'single' && out[0].wrap).toBeUndefined();
-    // 段头行（first、非 last——段内有行）
-    const headRow = out[1];
-    expect(headRow?.kind === 'single' && headRow.item.kind === 'turn_head').toBe(true);
-    expect(headRow?.kind === 'single' && headRow.wrap).toEqual({ segKey: 'th1', first: true, last: false });
-    // 段内行 wrap.segKey 一致（t2 与 a1 相邻折叠为组——组也带 wrap）
-    const rest = out.slice(2);
-    expect(rest.every((r) => r.wrap?.segKey === 'th1')).toBe(true);
-    expect(rest[0]?.wrap?.first).toBe(true);
-    expect(rest[rest.length - 1]?.wrap?.last).toBe(true);
+    expect(out.map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 'th1:actions']);
+    expect(out[0]?.wrap).toMatchObject({ segKey: 'th1', role: 'user', gap: 'none', last: false });
+    expect(out[1]?.wrap).toMatchObject({ segKey: 'th1', role: 'head', gap: 'text' });
+    expect(out[2]?.wrap).toMatchObject({ segKey: 'th1', role: 'final', gap: 'text', last: false });
+    // 轮次操作条是段尾独立行（参照 Ykn 是轮次容器的末位子项，吃 section 的
+    // gap-5）：携带最新助手正文
+    expect(out[3]).toMatchObject({ kind: 'turnActions', key: 'th1:actions', item: { id: 'a1' } });
+    expect(out[3]?.wrap).toMatchObject({ segKey: 'th1', role: 'final', gap: 'text', last: true });
+  });
+
+  it('实时路径行序归一：用户消息先落、轮次头后插——用户行归到本轮段首', () => {
+    const live = [
+      msg('u1', 'user', '问一'),
+      head('th1'),
+      tool('t1', 'shell'),
+      msg('a1', 'assistant', '答一'),
+      msg('u2', 'user', '问二'),
+      head('th2'),
+      tool('t2', 'shell'),
+      msg('a2', 'assistant', '答二'),
+    ];
+    const out = deriveRenderItems(live);
+    expect(out.map((r) => r.key)).toEqual([
+      'u1',
+      'th1',
+      'a1',
+      'th1:actions',
+      'u2',
+      'th2',
+      'a2',
+      'th2:actions',
+    ]);
+    expect(out.map((r) => r.wrap?.segKey)).toEqual([
+      'th1',
+      'th1',
+      'th1',
+      'th1',
+      'th2',
+      'th2',
+      'th2',
+      'th2',
+    ]);
+    expect(out.map((r) => r.wrap?.role)).toEqual([
+      'user',
+      'head',
+      'final',
+      'final',
+      'user',
+      'head',
+      'final',
+      'final',
+    ]);
+    // 与回放路径（头在前、用户消息在后）同形
+    const replay = [
+      head('th1'),
+      msg('u1', 'user', '问一'),
+      tool('t1', 'shell'),
+      msg('a1', 'assistant', '答一'),
+    ];
+    expect(deriveRenderItems(replay).map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 'th1:actions']);
+  });
+
+  it('完成的轮次默认折叠历史只留最新正文（参照 latest assistantText 恒显）', () => {
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '问'),
+      tool('t1', 'shell'),
+      msg('a1', 'assistant', '中间说明'),
+      tool('t2', 'read_file'),
+      msg('a2', 'assistant', '最终答复'),
+    ];
+    const collapsed = deriveRenderItems(items);
+    expect(collapsed.map((r) => r.key)).toEqual(['u1', 'th1', 'a2', 'th1:actions']);
+    // 状态头可折叠（确有历史被折起）
+    expect(collapsed[1]?.wrap?.collapsible).toBe(true);
+    // 点击状态头展开：历史全量落位——历史区相邻行（含中间正文）是 work item
+    // 行距 16px；状态头 → 首行、工作行 → 最新正文、最新正文 → 操作条 20px
+    //（参照实现盒模型）
+    const expanded = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
+    expect(expanded.map((r) => r.key)).toEqual([
+      'u1',
+      'th1',
+      't1',
+      'a1',
+      't2',
+      'a2',
+      'th1:actions',
+    ]);
+    expect(expanded.map((r) => r.wrap?.role)).toEqual([
+      'user',
+      'head',
+      'history',
+      'history',
+      'history',
+      'final',
+      'final',
+    ]);
+    expect(expanded.map((r) => r.wrap?.gap)).toEqual([
+      'none',
+      'text',
+      'text',
+      'work',
+      'work',
+      'text',
+      'text',
+    ]);
+    expect(expanded.at(-1)?.wrap?.last).toBe(true);
+    expect(expanded.slice(0, -1).every((r) => r.wrap?.last === false)).toBe(true);
+  });
+
+  it('相邻工作行行距收紧（work 16px）——最新正文行恢复 text', () => {
+    const items = [
+      head('th1'),
+      tool('t1', 'ask_user'),
+      tool('t2', 'shell'),
+      tool('t3', 'read_file'),
+      msg('a1', 'assistant', '答'),
+    ];
+    const out = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
+    // ask_user 独立单卡 + shell/read_file 折叠组
+    expect(out.map((r) => r.key)).toEqual(['th1', 't1', 't2', 'a1', 'th1:actions']);
+    expect(out.map((r) => r.wrap?.gap)).toEqual(['none', 'text', 'work', 'text', 'text']);
+  });
+
+  it('最新正文之后的工作行：正文 → 工作行 20px、工作行之间 16px；段中用户输入按用户行距', () => {
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '问'),
+      tool('t1', 'shell'),
+      msg('a1', 'assistant', '最终答复'),
+      // ask_user 不入折叠组——两张独立卡，逐卡落位可逐行验行距
+      tool('t2', 'ask_user'),
+      tool('t3', 'ask_user'),
+    ];
+    const out = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
+    expect(out.map((r) => r.key)).toEqual(['u1', 'th1', 't1', 'a1', 't2', 't3', 'th1:actions']);
+    expect(out.map((r) => r.wrap?.role)).toEqual([
+      'user',
+      'head',
+      'history',
+      'final',
+      'history',
+      'history',
+      'final',
+    ]);
+    expect(out.map((r) => r.wrap?.gap)).toEqual([
+      'none',
+      'text',
+      'text',
+      'text',
+      'text',
+      'work',
+      'text',
+    ]);
+    // 段中用户输入（steer 落在本轮）：不是 work item，前后按 20px 兄弟行距
+    const steered = deriveRenderItems(
+      [
+        head('th1'),
+        msg('u1', 'user', '问'),
+        tool('t1', 'shell'),
+        msg('u2', 'user', '补充'),
+        tool('t2', 'shell'),
+        msg('a1', 'assistant', '答'),
+      ],
+      { expandedSegs: new Set(['th1']) },
+    );
+    expect(steered.map((r) => r.key)).toEqual(['u1', 'th1', 't1', 'u2', 't2', 'a1', 'th1:actions']);
+    expect(steered.map((r) => r.wrap?.gap)).toEqual([
+      'none',
+      'text',
+      'text',
+      'text',
+      'text',
+      'text',
+      'text',
+    ]);
+  });
+
+  it('运行中的轮次不出状态头：全量展开 + 流尾工作状态行（参照 _An 仅完成后渲染）', () => {
+    const items = [
+      head('th1', 'running'),
+      msg('u1', 'user', '问'),
+      tool('t1', 'shell'),
+      msg('a1', 'assistant', '在途'),
+    ];
+    const out = deriveRenderItems(items);
+    // 运行中不挂操作条（参照 Rvt：w = !running && 尾行是正文 ? 尾行 : undefined，
+    // 在途轮次 w 恒空 → ee && w 不成立；此前运行中也挂一条不可见操作条占位，
+    // 流尾工作状态行被顶离正文）——流尾即工作状态行，整段收口
+    expect(out.map((r) => r.key)).toEqual(['u1', 't1', 'a1', 'th1-working']);
+    expect(out.map((r) => r.wrap?.role)).toEqual(['user', 'history', 'final', 'final']);
+    expect(out.map((r) => r.wrap?.segKey)).toEqual(['th1', 'th1', 'th1', 'th1']);
+    // 运行中整段不可折叠（历史全量可见）
+    expect(out.every((r) => r.wrap?.collapsible !== true)).toBe(true);
+    // 流尾工作状态行是 loading slot（恒 12px），轮次末行收口
+    expect(out[3]?.wrap).toMatchObject({ last: true, gap: 'slot' });
+    // 轮次头无 startedAt、宿主也未注入起点 → 状态行不带实时计时
+    const working = out[3];
+    expect(working?.kind === 'working' && working.startedAt).toBeUndefined();
+    // 宿主注入起点（面板按子代理快照 createdAt）→ 状态行实时计时源
+    const injected = deriveRenderItems(items, { runningSince: 1234 });
+    const w2 = injected[3];
+    expect(w2?.kind === 'working' && w2.startedAt).toBe(1234);
+  });
+
+  it('轮次操作条：轮次完成且最新助手正文完成后才挂段尾；运行中 / 流式在途正文 / 无正文轮次不挂', () => {
+    const done = [head('th1'), msg('u1', 'user', '问'), msg('a1', 'assistant', '答')];
+    expect(deriveRenderItems(done).at(-1)).toMatchObject({
+      kind: 'turnActions',
+      key: 'th1:actions',
+      item: { id: 'a1', role: 'assistant' },
+    });
+    // 流式在途：正文未定不挂（参照 w.state === 'complete' 才出 Ykn）
+    const streaming: UiItem[] = [
+      head('th1', 'running'),
+      msg('u1', 'user', '问'),
+      { kind: 'message', id: 'a1', role: 'assistant', text: '在途', streaming: true },
+    ];
+    expect(deriveRenderItems(streaming).map((r) => r.kind)).toEqual([
+      'single',
+      'single',
+      'working',
+    ]);
+    // 运行中即使正文已落定（其后工具行在途）也不挂
+    const settledMidRun: UiItem[] = [
+      head('th1', 'running'),
+      msg('u1', 'user', '问'),
+      msg('a1', 'assistant', '先看一下'),
+      tool('t1', 'glob_files'),
+    ];
+    expect(deriveRenderItems(settledMidRun).map((r) => r.kind)).toEqual([
+      'single',
+      'single',
+      'single',
+      'working',
+    ]);
+    // 无助手正文的轮次不挂
+    const noText = [head('th1'), msg('u1', 'user', '问'), tool('t1', 'shell')];
+    expect(deriveRenderItems(noText).some((r) => r.kind === 'turnActions')).toBe(false);
+  });
+
+  it('轮次操作条行距：正文 / 其后工作行之后都是 20px（参照 section gap-5）；运行中流尾无操作条', () => {
+    const afterWork = deriveRenderItems(
+      [
+        head('th1'),
+        msg('u1', 'user', '问'),
+        msg('a1', 'assistant', '答'),
+        tool('t9', 'subagent_status'),
+      ],
+      { expandedSegs: new Set(['th1']) },
+    );
+    expect(afterWork.map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 't9', 'th1:actions']);
+    expect(afterWork.map((r) => r.wrap?.gap)).toEqual(['none', 'text', 'text', 'text', 'text']);
+    // 运行中：工作状态行是段尾末行（无操作条占位）
+    const afterSlot = deriveRenderItems([
+      head('th1', 'running'),
+      msg('u1', 'user', '问'),
+      msg('a1', 'assistant', '答'),
+    ]);
+    expect(afterSlot.map((r) => r.key)).toEqual(['u1', 'a1', 'th1-working']);
+    expect(afterSlot.map((r) => r.wrap?.gap)).toEqual(['none', 'text', 'slot']);
+    expect(afterSlot.at(-1)?.wrap?.last).toBe(true);
+  });
+
+  it('无最新正文的轮次默认全量展开、状态头不可折叠（参照单段无 latest 规则）', () => {
+    const items = [head('th1'), msg('u1', 'user', '问'), tool('t1', 'shell')];
+    const out = deriveRenderItems(items);
+    expect(out.map((r) => r.key)).toEqual(['u1', 'th1', 't1']);
+    expect(out[1]?.wrap?.collapsible).toBe(false);
+    expect(out[2]?.wrap?.role).toBe('history');
+  });
+
+  it('历史里的错误行恒显（收起态只留错误行，其余工作行照折）', () => {
+    const err: UiItem = {
+      kind: 'run_error',
+      id: 'e1',
+      envelope: { code: 9001, message: 'm', detail: null, traceId: '' },
+    };
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '问'),
+      tool('t1', 'shell'),
+      err,
+      msg('a1', 'assistant', '出错了'),
+    ];
+    const collapsed = deriveRenderItems(items);
+    expect(collapsed.map((r) => r.key)).toEqual(['u1', 'th1', 'e1', 'a1', 'th1:actions']);
+    expect(collapsed[1]?.wrap?.collapsible).toBe(true);
+    const expanded = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
+    expect(expanded.map((r) => r.key)).toEqual(['u1', 'th1', 't1', 'e1', 'a1', 'th1:actions']);
+  });
+
+  it('最新正文之后的工作行同属折叠历史（收起只留正文，展开落正文之后）', () => {
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '问'),
+      msg('a1', 'assistant', '答复'),
+      tool('t9', 'subagent_status'),
+    ];
+    const collapsed = deriveRenderItems(items);
+    expect(collapsed.map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 'th1:actions']);
+    expect(collapsed[1]?.wrap?.collapsible).toBe(true);
+    const expanded = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
+    expect(expanded.map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 't9', 'th1:actions']);
+    expect(expanded.map((r) => r.wrap?.role)).toEqual([
+      'user',
+      'head',
+      'final',
+      'history',
+      'final',
+    ]);
+  });
+
+  it('尾区错误行恒显（收起态不折叠错误）', () => {
+    const err: UiItem = {
+      kind: 'run_error',
+      id: 'e1',
+      envelope: { code: 9001, message: 'm', detail: null, traceId: '' },
+    };
+    const items = [
+      head('th1'),
+      msg('u1', 'user', '问'),
+      tool('t1', 'shell'),
+      msg('a1', 'assistant', '答复'),
+      tool('t9', 'subagent_status'),
+      err,
+    ];
+    const out = deriveRenderItems(items);
+    expect(out.map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 'e1', 'th1:actions']);
+    expect(out[1]?.wrap?.collapsible).toBe(true);
   });
 
   it('多段切分：下一个 turn_head 开新段（run_finished 不关段）', () => {
@@ -146,9 +513,10 @@ describe('deriveRenderItems 轮次段切分派生（轮次段聚合呈现批）'
     ];
     const out = deriveRenderItems(items);
     const segKeys = out.map((r) => r.wrap?.segKey);
-    // th1 段含 t1 + 通知行（段延伸），th2 段含 t2
-    expect(segKeys.slice(0, 3)).toEqual(['th1', 'th1', 'th1']);
-    expect(segKeys.slice(3)).toEqual(['th2', 'th2']);
+    // th1 段含 t1 + 通知行（段延伸——子代理通知行不是用户输入，不提前）；
+    // th2 段运行中——无状态头：t2 + 流尾工作状态行
+    expect(segKeys).toEqual(['th1', 'th1', 'th1', 'th2', 'th2']);
+    expect(out.map((r) => r.key)).toEqual(['th1', 't1', 'n1', 't2', 'th2-working']);
   });
 
   it('无 turn_head 旧会话零破坏：所有行无 wrap（平铺形态原样）', () => {
@@ -158,101 +526,339 @@ describe('deriveRenderItems 轮次段切分派生（轮次段聚合呈现批）'
     expect(out).toHaveLength(2); // t1+t2 折叠组 + 答气泡
   });
 
-  it('段内噪声过滤后 first/last 以可视行序判定', () => {
-    const items = [head('th1'), tool('t1', 'env_probe'), tool('t2', 'shell'), tool('t3', 'read_file')];
+  it('段内噪声过滤后行位以可视行序判定', () => {
+    const items = [
+      head('th1'),
+      tool('t1', 'env_probe'),
+      tool('t2', 'shell'),
+      tool('t3', 'read_file'),
+    ];
     const out = deriveRenderItems(items);
-    // 段头 + t2/t3 折叠组（env_probe 过滤）；组 wrap: first=true（可视首行）、last=true（可视末行）
+    // 段头 + t2/t3 折叠组（env_probe 过滤）；无最新正文 → 默认展开
     expect(out).toHaveLength(2);
     const group = out[1];
     expect(group?.kind).toBe('toolGroup');
-    expect(group?.wrap).toEqual({ segKey: 'th1', first: true, last: true });
+    expect(group?.wrap).toEqual({
+      segKey: 'th1',
+      role: 'history',
+      gap: 'text',
+      last: true,
+      collapsible: false,
+    });
   });
 
-  it('空段（头后紧跟头）段头 last wrap=true', () => {
+  it('空段（头后紧跟头）：空段头自身即末行；运行中的空段无头、仅流尾工作状态行', () => {
     const items = [head('th1'), head('th2', 'running'), tool('t1', 'shell')];
     const out = deriveRenderItems(items);
+    expect(out.map((r) => r.key)).toEqual(['th1', 't1', 'th2-working']);
     expect(out).toHaveLength(3);
-    expect(out[0]?.wrap).toEqual({ segKey: 'th1', first: true, last: true });
-    expect(out[1]?.wrap).toEqual({ segKey: 'th2', first: true, last: false });
+    expect(out[0]?.wrap).toEqual({
+      segKey: 'th1',
+      role: 'head',
+      gap: 'none',
+      last: true,
+      collapsible: false,
+    });
+    // 运行中的空段：无状态头行——工具卡即段首行，工作状态行收尾
+    expect(out[1]?.wrap).toEqual({
+      segKey: 'th2',
+      role: 'history',
+      gap: 'none',
+      last: false,
+      collapsible: false,
+    });
+    expect(out[2]?.wrap).toMatchObject({ segKey: 'th2', role: 'final', last: true });
   });
 });
 
-describe('deriveRenderItems 父子链聚合派生（轮次段聚合批）', () => {
+describe('deriveRenderItems 隐式轮次（无 run 起止行的流——子会话面板/旧会话）', () => {
+  function head(id: string, state: 'running' | 'done' = 'done'): UiItem {
+    return {
+      kind: 'turn_head',
+      id,
+      state,
+      ...(state === 'done' ? { durationMs: 45_000 } : {}),
+    };
+  }
+  const ts = (id: string, role: 'user' | 'assistant', text: string, at: string): UiItem => ({
+    kind: 'message',
+    id,
+    role,
+    text,
+    timestamp: at,
+  });
+
+  it('按用户输入切轮次并补隐式状态头：气泡 → 状态头（首末时间戳差）→ 最新正文', () => {
+    const items: UiItem[] = [
+      ts('u1', 'user', '任务一', '2026-12-09T04:46:59.900Z'),
+      tool('t1', 'shell'),
+      ts('a1', 'assistant', '过程说明', '2026-12-09T04:47:07.400Z'),
+      ts('u2', 'user', '任务二', '2026-12-09T04:52:20.000Z'),
+      tool('t2', 'shell'),
+      ts('a2', 'assistant', '最终报告', '2026-12-09T04:52:24.500Z'),
+    ];
+    const out = deriveRenderItems(items);
+    // 两轮各自：用户气泡 → 隐式头 → 最新正文（工具卡/中间正文折进历史）
+    expect(out.map((r) => r.key)).toEqual([
+      'u1',
+      'th-implicit-u1',
+      'a1',
+      'th-implicit-u1:actions',
+      'u2',
+      'th-implicit-u2',
+      'a2',
+      'th-implicit-u2:actions',
+    ]);
+    expect(out.map((r) => r.wrap?.role)).toEqual([
+      'user',
+      'head',
+      'final',
+      'final',
+      'user',
+      'head',
+      'final',
+      'final',
+    ]);
+    const heads = out.filter((r) => r.kind === 'single' && r.item.kind === 'turn_head');
+    expect(
+      heads[0]?.kind === 'single' && heads[0].item.kind === 'turn_head' && heads[0].item.state,
+    ).toBe('done');
+    expect(
+      heads[0]?.kind === 'single' && heads[0].item.kind === 'turn_head' && heads[0].item.durationMs,
+    ).toBe(7500);
+    expect(heads[1]?.wrap?.collapsible).toBe(true);
+    // 展开末轮：工具卡落位
+    const expanded = deriveRenderItems(items, { expandedSegs: new Set(['th-implicit-u2']) });
+    expect(expanded.map((r) => r.key)).toEqual([
+      'u1',
+      'th-implicit-u1',
+      'a1',
+      'th-implicit-u1:actions',
+      'u2',
+      'th-implicit-u2',
+      't2',
+      'a2',
+      'th-implicit-u2:actions',
+    ]);
+  });
+
+  it('末轮在途由宿主注入（间隙态不回落 done）：无状态头、历史全量、流尾状态行带轮次起点', () => {
+    const items: UiItem[] = [
+      ts('u1', 'user', '任务', '2026-12-09T04:46:59.000Z'),
+      tool('t1', 'shell'),
+      ts('a1', 'assistant', '在途', '2026-12-09T04:47:07.000Z'),
+    ];
+    const out = deriveRenderItems(items, { lastTurnRunning: true });
+    // 运行中不出状态头（隐式头仅派生不入流）、不挂操作条——用户气泡 → 历史全量
+    // → 流尾状态行收口
+    expect(out.map((r) => r.key)).toEqual(['u1', 't1', 'a1', 'th-implicit-u1-working']);
+    expect(out.map((r) => r.wrap?.role)).toEqual(['user', 'history', 'final', 'final']);
+    expect(out.every((r) => r.wrap?.collapsible !== true)).toBe(true);
+    expect(out.at(-1)?.wrap?.last).toBe(true);
+    // 状态行计时起点 = 隐式轮次头 startedAt（本轮首个时间戳）
+    const working = out[3];
+    expect(working?.kind === 'working' && working.startedAt).toBe(
+      Date.parse('2026-12-09T04:46:59.000Z'),
+    );
+  });
+
+  it('整流无轮次（空流/仅工作行）而在途：状态行兜底挂流尾，独立成段', () => {
+    const out = deriveRenderItems([], { lastTurnRunning: true, runningSince: 500 });
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ kind: 'working', key: 'working-tail', startedAt: 500 });
+    expect(out[0]?.wrap).toEqual({
+      segKey: 'working-tail',
+      role: 'final',
+      gap: 'none',
+      last: true,
+      collapsible: false,
+    });
+    // 非在途：空流零输出
+    expect(deriveRenderItems([])).toEqual([]);
+  });
+
+  it('无时间戳落 plain（已处理）；流里已有显式轮次头则不补隐式头', () => {
+    const plain = deriveRenderItems([msg('u1', 'user', '问'), msg('a1', 'assistant', '答')]);
+    const headRow = plain[1];
+    expect(
+      headRow?.kind === 'single' && headRow.item.kind === 'turn_head' && headRow.item.state,
+    ).toBe('plain');
+    const explicit = deriveRenderItems([
+      head('th1'),
+      msg('u1', 'user', '问'),
+      msg('a1', 'assistant', '答'),
+    ]);
+    expect(explicit.map((r) => r.key)).toEqual(['u1', 'th1', 'a1', 'th1:actions']);
+  });
+
+  it('子代理通知行不是用户输入——不切轮次', () => {
+    const items: UiItem[] = [
+      ts('u1', 'user', '任务', '2026-12-09T04:46:59.000Z'),
+      tool('t1', 'shell'),
+      msg('n1', 'user', '[sub-agent a (id) completed · run r] 通知'),
+      ts('a1', 'assistant', '报告', '2026-12-09T04:47:07.000Z'),
+    ];
+    const out = deriveRenderItems(items);
+    expect(out.filter((r) => r.kind === 'single' && r.item.kind === 'turn_head')).toHaveLength(1);
+  });
+});
+
+describe('deriveRenderItems 子智能体行与状态轮询并入（参照 Ggn / k0·Rhn）', () => {
   function head(id: string, state: 'running' | 'done' = 'done'): UiItem {
     return { kind: 'turn_head', id, state, ...(state === 'done' ? { durationMs: 45_000 } : {}) };
   }
-  /** 子代理交互族卡（同对象 id 的轮询序列）。 */
-  function exCard(
+  /** 启动行（回执带子代理实例 id）。 */
+  function launch(
     id: string,
-    name: 'message_subagent' | 'subagent_status',
-    objId: string,
+    subId: string,
     status: 'running' | 'ok' = 'ok',
-  ): UiItem {
+  ): Extract<UiItem, { kind: 'tool' }> {
     return {
       kind: 'tool',
       id,
       callId: `call-${id}`,
-      tool: name,
+      tool: 'start_subagent',
       status,
       summary: '',
-      args: JSON.stringify({ id: objId }),
-      response: { id: objId },
+      args: JSON.stringify({ name: 'file-header-check', task: '查看报告开头几行' }),
+      response: { id: subId, name: 'file-header-check', status: 'queued' },
+    };
+  }
+  /** 状态轮询卡（args.id 指向子代理实例）。 */
+  function poll(
+    id: string,
+    subId: string,
+    status: 'running' | 'ok' = 'ok',
+  ): Extract<UiItem, { kind: 'tool' }> {
+    return {
+      kind: 'tool',
+      id,
+      callId: `call-${id}`,
+      tool: 'subagent_status',
+      status,
+      summary: '',
+      args: JSON.stringify({ id: subId }),
+      response: { id: subId, name: 'file-header-check', status: 'running' },
     };
   }
 
-  it('段内链卡折叠为 exchange 胶囊（锚在首卡位置，非锚卡摘除主流）', () => {
-    const items = [
-      head('th1'),
-      exCard('c1', 'message_subagent', 'sa-1'),
-      msg('a1', 'assistant', '轮询中'),
-      exCard('c2', 'subagent_status', 'sa-1'),
-      exCard('c3', 'subagent_status', 'sa-1'),
-    ];
-    // 默认钳制开（权重 4 行超阈值 6→截 2+展开钮）——传 expandedSegs 展开
-    // 全行验证聚合形态本体（钳制行为另有专测）
-    const expanded = new Set(['th1']);
-    const out = deriveRenderItems(items, { expandedSegs: expanded });
-    const kinds = out.map((r) => r.kind);
-    expect(kinds).toEqual(['single', 'exchange', 'single']);
-    // 段头、链胶囊（3 卡）、正文——散落三卡收成一行
-    const ex = out[1];
-    if (ex?.kind !== 'exchange') return expect.unreachable();
-    expect(ex.group.cards.map((c) => c.id)).toEqual(['c1', 'c2', 'c3']);
-    expect(ex.key).toBe('c1');
-    expect(ex.wrap?.segKey).toBe('th1');
-  });
-
-  it('链名走 response.name，缺 response 名时查 subagentNames 快照表', () => {
-    const items = [head('th1'), exCard('c1', 'subagent_status', 'sa-7')];
-    const bare = deriveRenderItems(items);
-    if (bare[1]?.kind !== 'exchange') return expect.unreachable();
-    expect(bare[1].group.name).toBeNull();
-    const withTable = deriveRenderItems(items, { subagentNames: { 'sa-7': 'file-header-check-2' } });
-    const ex = withTable[1];
-    if (ex?.kind !== 'exchange') return expect.unreachable();
-    expect(ex.group.name).toBe('file-header-check-2');
-  });
-
-  it('running 链标注 running（胶囊活动指示）——流式增量追加同函数重算（同形铁律）', () => {
-    const replay = [head('th1'), exCard('c1', 'message_subagent', 'sa-1'), exCard('c2', 'subagent_status', 'sa-1')];
-    const closed = deriveRenderItems(replay);
-    if (closed[1]?.kind !== 'exchange') return expect.unreachable();
-    expect(closed[1].group.running).toBe(false);
-    // 流式：同 UiItem 形态追加在途卡 → 派生重算链 N 增长 + running 置位
-    const live = deriveRenderItems([
-      ...replay,
-      exCard('c3', 'subagent_status', 'sa-1', 'running'),
-    ]);
-    if (live[1]?.kind !== 'exchange') return expect.unreachable();
-    expect(live[1].group.cards.map((c) => c.id)).toEqual(['c1', 'c2', 'c3']);
-    expect(live[1].group.running).toBe(true);
-  });
-
-  it('lead 区（无段头）链照常聚合但无 wrap；族外卡不受影响', () => {
-    const items = [exCard('c1', 'subagent_status', 'sa-1'), tool('x1', 'shell')];
+  it('start_subagent 派生独立 agent 行（不入摘要组），并打断其前后工具的相邻分组', () => {
+    const items = [tool('x1', 'shell'), launch('s1', 'sa-1'), tool('x2', 'read_file')];
     const out = deriveRenderItems(items);
-    expect(out[0]?.kind).toBe('exchange');
-    expect(out[0]?.wrap).toBeUndefined();
-    expect(out[1]?.kind).toBe('single');
+    expect(out.map((r) => r.kind)).toEqual(['single', 'agent', 'single']);
+    const agent = out[1];
+    if (agent?.kind !== 'agent') return expect.unreachable();
+    expect(agent.item.id).toBe('s1');
+    expect(agent.key).toBe('s1');
+    expect(agent.polls).toEqual([]);
+  });
+
+  it('同段内的 subagent_status 并入其子代理的启动行（polls 时序），不再单独成行', () => {
+    const items = [
+      head('th1', 'running'),
+      launch('s1', 'sa-1'),
+      msg('a1', 'assistant', '已启动'),
+      poll('c1', 'sa-1'),
+      msg('a2', 'assistant', '运行中'),
+      poll('c2', 'sa-1'),
+    ];
+    const out = deriveRenderItems(items);
+    // 运行中轮次不出状态头行——首行即启动行；末尾是工作状态行（运行中不挂操作条）
+    expect(out.map((r) => r.kind)).toEqual(['agent', 'single', 'single', 'working']);
+    const agent = out[0];
+    if (agent?.kind !== 'agent') return expect.unreachable();
+    expect(agent.polls.map((c) => c.id)).toEqual(['c1', 'c2']);
+    // 轮询卡不在主流
+    expect(out.some((r) => r.kind === 'single' && r.item.id === 'c1')).toBe(false);
+    // 流式增量追加同函数重算：在途轮询照并入
+    const live = deriveRenderItems([...items, poll('c3', 'sa-1', 'running')]);
+    const liveAgent = live[0];
+    if (liveAgent?.kind !== 'agent') return expect.unreachable();
+    expect(liveAgent.polls.map((c) => c.id)).toEqual(['c1', 'c2', 'c3']);
+  });
+
+  it('无同段启动行的轮询留在主流（会话族行，相邻成摘要组）', () => {
+    // 早前轮次启动的子代理：本轮只有轮询
+    const items = [head('th1', 'running'), poll('c1', 'sa-old'), poll('c2', 'sa-old')];
+    const out = deriveRenderItems(items);
+    expect(out.map((r) => r.kind)).toEqual(['toolGroup', 'working']);
+    const group = out[0];
+    if (group?.kind !== 'toolGroup') return expect.unreachable();
+    expect(group.items.map((it) => it.id)).toEqual(['c1', 'c2']);
+  });
+
+  it('在途轮询（实时 tool_call_started 无参数、目标未知）并入本段唯一的启动行——不短暂单独成卡', () => {
+    const inFlight: Extract<UiItem, { kind: 'tool' }> = {
+      ...poll('c1', 'sa-1'),
+      args: undefined,
+      response: undefined,
+      status: 'running',
+    };
+    const out = deriveRenderItems([launch('s1', 'sa-1'), inFlight]);
+    expect(out.map((r) => r.kind)).toEqual(['agent']);
+    const agent = out[0];
+    if (agent?.kind !== 'agent') return expect.unreachable();
+    expect(agent.polls.map((c) => c.id)).toEqual(['c1']);
+  });
+
+  it('多个启动行时目标未知的在途轮询不并（歧义——留主流，回执到达后重算即并）', () => {
+    const inFlight: Extract<UiItem, { kind: 'tool' }> = {
+      ...poll('c1', 'sa-1'),
+      args: undefined,
+      response: undefined,
+      status: 'running',
+    };
+    const out = deriveRenderItems([launch('s1', 'sa-1'), launch('s2', 'sa-2'), inFlight]);
+    expect(out.map((r) => r.kind)).toEqual(['agent', 'agent', 'single']);
+  });
+});
+
+describe('deriveRenderItems 思考行与摘要组（参照 Vhn / Jhn / l2e 尾部运行组）', () => {
+  function head(id: string, state: 'running' | 'done' = 'done'): UiItem {
+    return { kind: 'turn_head', id, state, ...(state === 'done' ? { durationMs: 45_000 } : {}) };
+  }
+  function reasoning(id: string, streaming = false): UiItem {
+    return { kind: 'reasoning', id, text: '想一想', streaming, durationMs: 3000 };
+  }
+
+  it('思考行与相邻可归类工具行连成一组；单独一条思考行是 single 行', () => {
+    const grouped = deriveRenderItems([reasoning('r1'), tool('t1', 'read_file')]);
+    expect(grouped[0]?.kind).toBe('toolGroup');
+    expect(grouped).toHaveLength(1);
+    const alone = deriveRenderItems([reasoning('r1')]);
+    expect(alone[0]?.kind).toBe('single');
+  });
+
+  it('未识别工具 / MCP 无归类族：不入组且打断相邻分组（参照 A0 返回 null）', () => {
+    const items = [tool('t1', 'shell'), tool('t2', 'mcp__fs__list'), tool('t3', 'read_file')];
+    const out = deriveRenderItems(items);
+    expect(out.map((r) => r.kind)).toEqual(['single', 'single', 'single']);
+  });
+
+  it('运行中轮次的尾部摘要组标 live（收起态组头镜像活动行）；非尾部组不标', () => {
+    const items = [
+      head('th1', 'running'),
+      tool('t1', 'read_file'),
+      tool('t2', 'shell'),
+      msg('a1', 'assistant', '中间正文'),
+      reasoning('r1', true),
+      tool('t3', 'read_file'),
+      tool('t4', 'grep_files'),
+    ];
+    const out = deriveRenderItems(items);
+    const groups = out.filter((r) => r.kind === 'toolGroup');
+    expect(groups).toHaveLength(2);
+    expect(groups[0]?.kind === 'toolGroup' ? groups[0].live : null).toBeUndefined();
+    expect(groups[1]?.kind === 'toolGroup' ? groups[1].live : true).toBe(true);
+    // 工作状态行不是内容行——尾部组取其前最后一个内容行；运行中无操作条
+    expect(out.slice(-1).map((r) => r.kind)).toEqual(['working']);
+    expect(out.some((r) => r.kind === 'turnActions')).toBe(false);
+  });
+
+  it('已完成轮次的尾部组不标 live', () => {
+    const items = [head('th1', 'done'), tool('t1', 'read_file'), tool('t2', 'shell')];
+    const out = deriveRenderItems(items, { expandedSegs: new Set(['th1']) });
+    const group = out.find((r) => r.kind === 'toolGroup');
+    expect(group?.kind === 'toolGroup' ? group.live : null).toBeUndefined();
   });
 });

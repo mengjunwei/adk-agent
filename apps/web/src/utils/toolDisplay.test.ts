@@ -5,8 +5,10 @@ import {
   allSettled,
   changeGroupFiles,
   classifyTool,
+  diffCountsOf,
   diffRowsOf,
   failedCount,
+  fileNameOf,
   fileContentOf,
   filePathOf,
   isErrorResponse,
@@ -18,7 +20,9 @@ import {
   runningLabel,
   shellCommand,
   toolBodyKind,
+  toolKindLabel,
   toolStatsText,
+  toolSummaryText,
   toolTitle,
   truncateMid,
 } from '@/utils/toolDisplay';
@@ -74,6 +78,13 @@ describe('isGroupableTool 分组边界', () => {
       false,
     );
   });
+  it('对齐参照 A0：会话族（父子通信）入组；未识别 / MCP 无归类族不入组；审批等待不入组', () => {
+    expect(isGroupableTool(tool('5', 'subagent_status'))).toBe(true);
+    expect(isGroupableTool(tool('6', 'message_subagent'))).toBe(true);
+    expect(isGroupableTool(tool('7', 'mcp__fs__read_file'))).toBe(false);
+    expect(isGroupableTool(tool('8', 'some_future_tool'))).toBe(false);
+    expect(isGroupableTool({ ...tool('9', 'shell'), status: 'held' })).toBe(false);
+  });
 });
 
 describe('toolTitle 语义标题', () => {
@@ -99,7 +110,8 @@ describe('toolTitle 语义标题', () => {
     expect(truncateMid('abc', 5)).toBe('abc');
   });
   it('长命令标题不中段截断（全文交 CSS 单行省略——中段省略号会切烂 URL/路径）', () => {
-    const long = 'Get-Date -Format s; node -e "fetch(https://api.example.com/newest?q=AI&limit=10)"';
+    const long =
+      'Get-Date -Format s; node -e "fetch(https://api.example.com/newest?q=AI&limit=10)"';
     expect(toolTitle('shell', JSON.stringify({ command: long }))).toBe(`执行命令 · ${long}`);
   });
 });
@@ -131,12 +143,23 @@ describe('toolStatsText 组头语义统计句', () => {
       tool('2', 'write_file', 'ok', { path: 'a.ts' }),
       tool('3', 'edit_file', 'ok'),
     ];
-    expect(toolStatsText(items, true)).toBe('已修改 1 文件，修改 1 次（路径未知）');
+    // 完成态的路径未知也带「已」（参照 Khn 的 unresolved.completed 文案）
+    expect(toolStatsText(items, true)).toBe('已修改 1 文件，已修改 1 次（路径未知）');
+    expect(toolStatsText(items, false)).toBe('修改 1 文件，修改 1 次（路径未知）');
   });
-  it('全不可分类回落空串（调用方回落「N 个工具调用」），混合组补「其他 N 项」', () => {
+  it('会话族（父子通信）计入执行桶（参照 Khn：run 与 session 同计）', () => {
+    const items = [
+      tool('1', 'subagent_status', 'ok', { id: 'sa-1' }),
+      tool('2', 'shell', 'ok', { command: 'ls' }),
+      tool('3', 'message_subagent', 'ok', { id: 'sa-1' }),
+    ];
+    expect(toolStatsText(items, true)).toBe('已执行 3 命令');
+  });
+  it('全不可分类（未识别 / MCP）回落空串——此类行不入摘要组，由 groupStatsText 回落「思考」', () => {
     expect(toolStatsText([tool('1', 'mcp_x'), tool('2', 'mcp_y')], true)).toBe('');
-    const mixed = [tool('1', 'read_file', 'ok', { path: 'a' }), tool('2', 'mcp_x')];
-    expect(toolStatsText(mixed, true)).toBe('已查阅 1 项，其他 1 项');
+    // 混合序列里的未识别工具不入组（isGroupableTool=false），统计句只计可归类成员
+    const mixed = [tool('1', 'read_file', 'ok', { path: 'a' })];
+    expect(toolStatsText(mixed, true)).toBe('已查阅 1 项');
   });
 });
 
@@ -218,9 +241,7 @@ describe('shellCommand / filePathOf / fileContentOf 参数派生', () => {
 describe('remainingArgsJson 剔除专段键后的参数段', () => {
   it('剔除已展示键，剩余键 JSON null,2 格式化', () => {
     const args = JSON.stringify({ path: 'a.txt', content: 'x', encoding: 'utf8' });
-    expect(remainingArgsJson(args, ['path', 'content'])).toBe(
-      '{\n  "encoding": "utf8"\n}',
-    );
+    expect(remainingArgsJson(args, ['path', 'content'])).toBe('{\n  "encoding": "utf8"\n}');
   });
   it('无剩余键返回空串（参数段不渲染）；无 args 返回空串', () => {
     expect(remainingArgsJson(JSON.stringify({ path: 'a.txt' }), ['path'])).toBe('');
@@ -322,5 +343,114 @@ describe('diffRowsOf args 构造兜底开关', () => {
       'del',
       'add',
     ]);
+  });
+});
+
+describe('toolKindLabel 工具动作标签（参照 kindLabel：五族两态动词）', () => {
+  it('shell 执行 / read 读取 / search 搜索 / write 写入 / edit 编辑', () => {
+    expect([toolKindLabel('shell', true), toolKindLabel('shell', false)]).toEqual([
+      '正在执行',
+      '已执行',
+    ]);
+    expect([toolKindLabel('read_file', true), toolKindLabel('read_file', false)]).toEqual([
+      '正在读取',
+      '已读取',
+    ]);
+    expect([toolKindLabel('grep_files', true), toolKindLabel('glob_files', false)]).toEqual([
+      '正在搜索',
+      '已搜索',
+    ]);
+    expect([toolKindLabel('write_file', true), toolKindLabel('write_file', false)]).toEqual([
+      '正在写入',
+      '已写入',
+    ]);
+    expect([toolKindLabel('edit_file', true), toolKindLabel('edit_file', false)]).toEqual([
+      '正在编辑',
+      '已编辑',
+    ]);
+  });
+  it('回放派生标签取分类段；MCP 恒 MCP；未识别回落原名；空名回落「工具调用」', () => {
+    expect(toolKindLabel('执行命令 · ls', false)).toBe('已执行');
+    expect(toolKindLabel('读取文件', true)).toBe('正在读取');
+    // 「文件操作」是回放派生标签（工具名缺席时按 path 兜底）——读写改不分，
+    // 动作名原样出（不猜「已编辑」）
+    expect(toolKindLabel('文件操作 · a.rs', false)).toBe('文件操作');
+    expect(toolKindLabel('文件操作 · a.rs', true)).toBe('文件操作');
+    expect(toolKindLabel('mcp__filesystem__read_file', true)).toBe('MCP');
+    expect(toolKindLabel('', false)).toBe('工具调用');
+  });
+  it('子代理通信族（参照 sendMessage / session 族文案）：发消息 / 查状态两态动词', () => {
+    expect(toolKindLabel('message_subagent', true)).toBe('正在发送消息');
+    expect(toolKindLabel('message_subagent', false)).toBe('消息');
+    expect(toolKindLabel('subagent_status', true)).toBe('正在查看状态');
+    expect(toolKindLabel('subagent_status', false)).toBe('查看状态');
+  });
+});
+
+describe('toolSummaryText 工具行摘要主文本（参照 primaryText / secondaryText）', () => {
+  it('shell 取命令（command / cmd 键）；读改文件取路径；搜索类取「查找 {pattern}」', () => {
+    expect(toolSummaryText('shell', JSON.stringify({ command: 'ls -la' }))).toEqual({
+      text: 'ls -la',
+      kind: 'command',
+    });
+    expect(toolSummaryText('shell', JSON.stringify({ cmd: 'pwd' }))).toEqual({
+      text: 'pwd',
+      kind: 'command',
+    });
+    expect(toolSummaryText('read_file', JSON.stringify({ path: '/tmp/a.rs' }))).toEqual({
+      text: '/tmp/a.rs',
+      kind: 'path',
+    });
+    expect(
+      toolSummaryText('edit_file', JSON.stringify({ file_path: 'b.rs', old: 'x', new: 'y' })),
+    ).toEqual({
+      text: 'b.rs',
+      kind: 'path',
+    });
+    expect(toolSummaryText('grep_files', JSON.stringify({ pattern: 'TODO' }))).toEqual({
+      text: '查找 TODO',
+      kind: 'query',
+    });
+    expect(toolSummaryText('glob_files', JSON.stringify({ glob: '**/*.md' }))).toEqual({
+      text: '查找 **/*.md',
+      kind: 'query',
+    });
+  });
+  it('无主文本：缺参数 / 非本族键 / 未识别工具 → 空串（由动作标签承担）', () => {
+    expect(toolSummaryText('shell')).toEqual({ text: '', kind: '' });
+    expect(toolSummaryText('shell', 'not json')).toEqual({ text: '', kind: '' });
+    expect(toolSummaryText('read_file', JSON.stringify({ pattern: 'x' }))).toEqual({
+      text: '',
+      kind: '',
+    });
+    expect(toolSummaryText('message_subagent', JSON.stringify({ task: '去调研' }))).toEqual({
+      text: '',
+      kind: '',
+    });
+  });
+});
+
+describe('fileNameOf 路径取文件名', () => {
+  it('正反斜杠分隔取末段；无分隔符原样', () => {
+    expect(fileNameOf('D:\\code\\rust\\a.rs')).toBe('a.rs');
+    expect(fileNameOf('/tmp/调研报告.md')).toBe('调研报告.md');
+    expect(fileNameOf('README')).toBe('README');
+  });
+});
+
+describe('diffCountsOf diff 增删计数（diffCount「+N / −N」数据源）', () => {
+  it('统计 add / del 行；无增删行或无 diff 返回 null', () => {
+    const rows = diffRowsOf({
+      diff: '--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-旧一\n-旧二\n ctx\n+新一',
+    });
+    expect(diffCountsOf(rows)).toEqual({ add: 1, del: 2 });
+    expect(
+      diffCountsOf([
+        { type: 'ctx', text: 'a' },
+        { type: 'hunk', text: '@@' },
+      ]),
+    ).toBeNull();
+    expect(diffCountsOf([])).toBeNull();
+    expect(diffCountsOf(null)).toBeNull();
   });
 });

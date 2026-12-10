@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Streamdown } from 'streamdown';
+import { Markdown } from '@/components/markdown';
 import type { MessageAttachment, MessageItem } from '@/state/chat';
-import { ThinkingNote } from '@/components/ThinkingNote';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { splitBoardDigest } from '@/utils/boardDigest';
 import type { SubagentNotice } from '@/utils/subagentNotice';
@@ -10,18 +9,27 @@ import { formatSize, isImageAttachment } from '@/utils/attachments';
 import { normalizeStreamingNewlines } from '@/utils/markdown';
 
 /**
- * 消息气泡（视觉令牌体系，形态对齐参考实现）：
- * - 用户：右侧冰蓝渐变玻璃底气泡（w-fit + max-w 75% + 右下 4px 小圆角），
- *   正文走 .md-content 排版流；附件区（当轮实时）按图片/文档分流——图片 120px
- *   缩略图点击放大（轻量 lightbox），文档文件胶囊（文件名+大小）；
- * - 助手：弱表面盒（令牌底色/发丝边 + 左下 4px 小圆角，深色下与背景近乎融合、
- *   视觉近裸排版），w-fit + max-w 88%，正文 .md-content 全套排版；
- * - 流式：正文末尾 accent 色块打字光标（.typing）；
- * - thinking 单形态（对齐参照实现"思考只在流式期存活"）：流式期独立轻量旁注
- *   （"正在思考"渐变 + 实时秒数，ThinkingNote），完成后即消失不进历史——
- *   多轮工具循环每轮都带思考折叠行拆成 N 张卡是视觉噪声（用户实测差评）。
- *   思考数据保留在 item.thinking（数据层资产，展示层按需恢复）。
- * 空气泡守卫：非流式无正文不渲染；纯思考流式期只渲染旁注行（无气泡壳）。
+ * 消息行（对齐参照实现 v4 会话时间线的行渲染——用户行 Kkn/dz、助手行 Xkn）：
+ * - 用户：`group/user-row flex flex-col items-end` 右对齐列——气泡 `w-fit`、
+ *   容器 ≥624px 时 `max-w-xl`（参照 @min-[624px]/conversation:max-w-xl，窄栏
+ *   如分屏面板占满）、`rounded-xl`、`px-4 py-3`、表面淡底无描边（参照
+ *   [data-v4-user-input-bubble] 的 user-message-bubble 令牌 + border-width 0）；
+ *   长正文走 GOt 同规格钳制（ClampedText）；
+ * - 助手：**裸排版**（参照 `w-full text-ui-base`——无气泡壳无描边，正文直接排
+ *   消息列），高度**不钳制**（参照实现只钳用户气泡 GOt；助手中间正文靠轮次
+ *   折叠历史消化，最新正文恒全量），列宽走 content-col（宽屏收到 2/3、窄栏
+ *   撑满——用户裁定；轮次内由 TurnRow 挂）；
+ * - 操作条在正文**下方**流内（参照 YU：`mt-1` + 行 hover / 聚焦显形——不覆盖
+ *   正文），复制打勾反馈 1.2s；助手行末位带时刻（参照 Ykn）；
+ * - 正文 Markdown 走 components/markdown（参照 tW 同套组件覆写：代码块
+ *   「换行 + 复制」、表格工具条、无行号/下载/限高）；
+ * - 附件区在气泡上方右对齐列（参照 `mb-2 flex max-w-xl flex-col items-end`）：
+ *   图片 120px 缩略图点击放大（轻量 lightbox），文档文件胶囊（文件名+大小）；
+ * - 流式：无打字光标（参照 Xkn：animated:!1 / isAnimating:!1）——新生词由
+ *   streamingReveal 逐词浮现；
+ * - thinking 不在本组件渲染：思考是时间线的独立行（state 的 ReasoningItem →
+ *   ReasoningRow），排在正文行之前（参照实现 reasoning 行）。
+ * 空行守卫：无正文不渲染（流式空正文同）。
  */
 
 /** 图片放大查看（轻量模态）：portal 到 body——虚拟滚动行容器带 transform，
@@ -52,8 +60,10 @@ function SubagentEntryRow(props: {
   onOpenSubagentEntry?(notice: SubagentNotice): void;
 }) {
   const { notice } = props;
-  const meta =
-    SUBAGENT_STATUS_META[notice.status] ?? { icon: null as React.ReactNode | null, cls: 'text-[var(--muted)]' };
+  const meta = SUBAGENT_STATUS_META[notice.status] ?? {
+    icon: null as React.ReactNode | null,
+    cls: 'text-[var(--muted)]',
+  };
   const desc = notice.body.trim().split(/\r?\n/)[0] || notice.name;
   const clickable = Boolean(props.onOpenSubagentEntry);
   return (
@@ -84,13 +94,21 @@ function SubagentEntryRow(props: {
 }
 
 /** 子代理行状态元数据（图标元素 + 着色；SubagentNoticeCard 退役后的单源）。 */
-const SUBAGENT_STATUS_META: Record<
-  string,
-  { icon: React.ReactNode | null; cls: string }
-> = {
+const SUBAGENT_STATUS_META: Record<string, { icon: React.ReactNode | null; cls: string }> = {
   started: {
     icon: (
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="animate-spin" aria-hidden="true">
+      <svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="animate-spin"
+        aria-hidden="true"
+      >
         <path d="M21 12a9 9 0 1 1-6.219-8.56" />
       </svg>
     ),
@@ -98,7 +116,18 @@ const SUBAGENT_STATUS_META: Record<
   },
   running: {
     icon: (
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="animate-spin" aria-hidden="true">
+      <svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="animate-spin"
+        aria-hidden="true"
+      >
         <path d="M21 12a9 9 0 1 1-6.219-8.56" />
       </svg>
     ),
@@ -107,7 +136,17 @@ const SUBAGENT_STATUS_META: Record<
   queued: { icon: null, cls: 'bg-[var(--muted)] text-[var(--muted)]' },
   completed: {
     icon: (
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
         <path d="M20 6 9 17l-5-5" />
       </svg>
     ),
@@ -115,7 +154,17 @@ const SUBAGENT_STATUS_META: Record<
   },
   failed: {
     icon: (
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
         <circle cx="12" cy="12" r="10" />
         <path d="m15 9-6 6" />
         <path d="m9 9 6 6" />
@@ -127,20 +176,33 @@ const SUBAGENT_STATUS_META: Record<
 };
 
 /** 长正文钳制容器（对齐参照实现 GOt 组件代码级同规格）：收起态 maxHeight
- * 120px + 底部渐隐遮罩（70% 处淡出）+ 居中圆钮（rounded-full bg-background
- * backdrop-blur-sm）；ResizeObserver + rAF 实测 scrollHeight——超 121px 才
- * 出展开钮（矮内容不出钮）；展开态 maxHeight=实测全高 + duration-300 ease-out
- * 平滑展开，钮移至下方全宽文案切换「收起」。应用户裁定：assistant 长正文
- * 默认钳制（非流式在途），流式期全文直出（打字机连续性优先）。 */
+ * 120px + 底部渐隐遮罩（70% 处淡出）+ 居中圆钮（rounded-full 页面底色
+ * 实心 bg-background + backdrop-blur-sm）；实测 scrollHeight——超 121px 才出展开钮（矮内容不出钮）；
+ * 展开态 maxHeight=实测全高（参照 WOt 同款）+ duration-300 ease-out 双向平滑
+ * 过渡，钮移至下方全宽文案切换「收起」。应用户裁定：assistant 长正文默认
+ * 钳制（非流式在途），流式期全文直出（打字机连续性优先）。
+ *
+ * **单一稳定 DOM 树**（参照 GOt 同构——闪屏根修留档，2026-12-09 真机埋点实证）：
+ * 外层 relative 壳恒在，ref 节点自始至终是同一个 DOM 节点；收起/展开/出钮
+ * 与否只改该节点的 style/className 与壳内钮的增减，树形永不切换。实测口径
+ * 与钳制态互为独立——overflow-hidden 下 scrollHeight 仍是内容自然高，与
+ * maxHeight 压到多少无关。旧实现在「不钳制/钳制」时返回两棵不同形状的树
+ *（裸 md-content ↔ 壳+ref 节点+钮），而两棵树的根同为 <div> 被 React 复用
+ * 为同一节点：ResizeObserver 一直盯着它，裸树时它是内容本身（scrollHeight=
+ * 全文高→该钳）→ 切包装树后它变成 120px 外壳（scrollHeight=120→不该钳）→
+ * 切回……零交互下逐帧自持振荡（分屏面板 8s 内 3388 次 DOM 突变，左右两栏
+ * 同闪；即 dev 日志里的 ResizeObserver loop 告警）。 */
 const CLAMP_BASE_PX = 120;
 const CLAMP_TOLERANCE_PX = 1;
 function isClampWorthy(h: number): boolean {
   return h > CLAMP_BASE_PX + CLAMP_TOLERANCE_PX;
 }
-function clampHeight(expanded: boolean): string {
-  // 展开态不限高（max-height none 语义）——实测值随容器宽度变化过期
-  //（换行增多后旧测量压不住实际高，相邻内容叠压真机实证），展开即完全展开。
-  return expanded ? 'none' : `${CLAMP_BASE_PX}px`;
+/** maxHeight 口径（参照实现 WOt 同款）：展开态=实测全高（下限 120px），收起态
+ * 120px。实测值由 ResizeObserver 持续跟踪（容器变宽变窄即重测）——不存在
+ * 过期测量压不住实际高的叠压（展开态改 none 的旧权宜随之撤回，过渡得以双向
+ * 动画）。 */
+function clampMaxHeight(expanded: boolean, measured: number): string {
+  return `${expanded ? Math.max(measured, CLAMP_BASE_PX) : CLAMP_BASE_PX}px`;
 }
 function ClampedText(props: {
   text: string;
@@ -152,99 +214,125 @@ function ClampedText(props: {
   /** 排版变体（assistant 默认排版流 / user 浅蓝气泡排版流——正文类串由调用方
    *  传入，钳制容器只管高度与遮罩） */
   contentClass?: string;
+  /** 紧凑行高（用户气泡：1.5，见 Markdown dense） */
+  dense?: boolean;
 }) {
+  const { text, streaming = false, rowId } = props;
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const [overflow, setOverflow] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const innerRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
-  // 实测 scrollHeight（ResizeObserver + rAF 合帧——参照实现同款；text/流式态
-  // 变化即重测）
-  useEffect(() => {
+  // 实测全高（参照 o）——展开态 maxHeight 的数据源，ResizeObserver 持续跟踪
+  const [measured, setMeasured] = useState(CLAMP_BASE_PX);
+  // 是否超钳制阈（参照 c）——展开钮显隐的唯一依据
+  const [clampable, setClampable] = useState(false);
+  // 展开态归属：记展开时刻的行与文本（参照 GOt「文本/行切换强制收起」语义
+  // ——useEffect(()=>{d(!1)},[t,n])）。state 存归属而非布尔：键变即自然失效，
+  // 渲染期派生，零 effect（react-hooks/set-state-in-effect 纪律）
+  const [expandedFor, setExpandedFor] = useState<{ rowId?: string; text: string } | null>(null);
+  const expanded =
+    !streaming && expandedFor !== null && expandedFor.rowId === rowId && expandedFor.text === text;
+  // 实测（参照 GOt 同款：ResizeObserver + rAF 合帧 + resize 兜底；依赖含
+  // expanded——展开态不判钳制、收起后重判，闭包取到最新态）。挂载/文本切换/
+  // 流式收尾的首测同步跑（useLayoutEffect）：钳制与遮罩/钮同一帧落定，不出现
+  // 「先裁 120px、下一帧才出遮罩」的闪帧。流式在途全文直出——不测不观察
+  //（逐帧文本增长期零 RO 重挂开销），收尾时依赖变化重跑即测。
+  useLayoutEffect(() => {
+    if (streaming) return;
     const el = contentRef.current;
     if (!el) return;
     const measure = () => {
-      const raf = window.requestAnimationFrame(() => {
+      const h = el.scrollHeight;
+      setMeasured((prev) => (prev === h ? prev : h));
+      if (!expanded) {
+        const next = isClampWorthy(h);
+        setClampable((prev) => (prev === next ? prev : next));
+      }
+    };
+    // 合帧闸（参照同款）：同步置哨兵防重入，帧回调清哨兵后量
+    const schedule = () => {
+      if (rafRef.current !== null) return;
+      rafRef.current = -1;
+      const id = window.requestAnimationFrame(() => {
         rafRef.current = null;
-        const h = el.scrollHeight;
-        setOverflow(isClampWorthy(h));
+        measure();
       });
-      rafRef.current = raf;
+      if (rafRef.current !== null) rafRef.current = id;
     };
     measure();
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(measure);
+      ro = new ResizeObserver(schedule);
       ro.observe(el);
+      // 内容层一并观察（参照 GOt 只盯壳的盲区补齐）：展开态被 maxHeight 封顶后，
+      // 图片后加载/字体替换/异步渲染块让内容自然高变了而壳盒不变——只盯壳
+      // 不报，实测值过期=展开态底部被静默裁掉（真机实证 +300px 被裁 300px）。
+      // 内容层自身不限高，其盒即自然高——树形稳定保证它恒在
+      if (innerRef.current) ro.observe(innerRef.current);
+    } else {
+      window.addEventListener('resize', schedule);
     }
-    window.addEventListener('resize', measure);
     return () => {
       ro?.disconnect();
-      window.removeEventListener('resize', measure);
-      if (rafRef.current !== null && rafRef.current >= 0) window.cancelAnimationFrame(rafRef.current);
+      window.removeEventListener('resize', schedule);
+      if (rafRef.current !== null && rafRef.current >= 0)
+        window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
     };
-  }, [props.text, props.streaming, props.rowId]);
-  // 文本/实例切换强制收回展开态（参照实现 GOt：useEffect(()=>{d(!1)},[t,n])——
-  // 防行切换残留展开态叠压）
-  useEffect(() => {
-    setExpanded(false);
-  }, [props.text, props.rowId]);
+  }, [text, expanded, streaming, rowId]);
   const label = expanded ? '收起' : '展开';
-  // 流式在途：全文直出不钳制（打字机连续性优先）；矮内容（overflow false）
-  // 也全文直出不出钮
-  if (props.streaming || !overflow) {
-    return (
-      <div className={props.contentClass ?? 'md-content'} ref={contentRef} data-testid={props.testId}>
-        <Streamdown>{normalizeStreamingNewlines(props.text)}</Streamdown>
-      </div>
-    );
-  }
   return (
     <div className="relative min-w-0 flex-1" data-testid={props.testId}>
-      {/* 钳制内容：收起态 maxHeight 120px + 渐隐遮罩；展开态实测全高 */}
+      {/* 钳制内容：恒为同一 ref 节点——收起态 maxHeight 120px + 渐隐遮罩，
+          展开态实测全高；流式在途不限高 */}
       <div
         ref={contentRef}
-        style={{ maxHeight: clampHeight(expanded) }}
+        style={{ maxHeight: streaming ? 'none' : clampMaxHeight(expanded, measured) }}
         className={`min-w-0 overflow-hidden whitespace-pre-wrap break-words transition-[max-height] duration-300 ease-out motion-reduce:transition-none ${
-          !expanded
+          !expanded && clampable
             ? '[mask-image:linear-gradient(to_bottom,black_0%,black_70%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,black_0%,black_70%,transparent_100%)]'
             : ''
         }`}
       >
-        <div className={props.contentClass ?? 'md-content'}>
-          <Streamdown>{normalizeStreamingNewlines(props.text)}</Streamdown>
+        <div ref={innerRef} className={props.contentClass ?? 'md-content'}>
+          <Markdown streaming={streaming} dense={props.dense}>
+            {normalizeStreamingNewlines(text)}
+          </Markdown>
         </div>
       </div>
-      {/* 展开钮：收起态居中悬浮底部；展开态移至下方全宽（文案「收起」）——
-          参照实现 GOt 同位同交互 */}
-      <div
-        className={`flex items-center justify-center ${
-          expanded ? 'w-full pt-2' : 'absolute inset-x-0 bottom-0 mx-auto'
-        }`}
-      >
-        <button
-          type="button"
-          aria-label={label}
-          aria-expanded={expanded}
-          title={label}
-          onClick={() => setExpanded((v) => !v)}
-          className="flex size-7 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] text-[var(--muted)] shadow-sm backdrop-blur-sm transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+      {/* 展开钮：仅超阈内容出（参照实现 GOt 的 c 条件渲染——矮内容/流式在途
+          不出钮）；收起态居中悬浮底部，展开态移至下方全宽（文案「收起」）——
+          参照实现 GOt 同位同交互。钮的增减只是壳内子节点变化，ref 节点不动 */}
+      {clampable && !streaming ? (
+        <div
+          className={`flex items-center justify-center ${
+            expanded ? 'w-full pt-2' : 'absolute inset-x-0 bottom-0 mx-auto'
+          }`}
         >
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-            className={`transition-transform duration-300 ${expanded ? 'rotate-180' : ''}`}
+          <button
+            type="button"
+            aria-label={label}
+            aria-expanded={expanded}
+            title={label}
+            onClick={() => setExpandedFor(expanded ? null : { rowId, text })}
+            className="flex size-7 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] shadow-sm backdrop-blur-sm transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
           >
-            <path d="m6 9 6 6 6-6" />
-          </svg>
-        </button>
-      </div>
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              className={`transition-transform duration-300 ${expanded ? 'rotate-180' : ''}`}
+            >
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -255,14 +343,17 @@ function ClampedText(props: {
 function AttachmentArea(props: { attachments: MessageAttachment[] }) {
   const [zoomed, setZoomed] = useState<MessageAttachment | null>(null);
   return (
-    <div className="mb-2 flex flex-wrap gap-2" data-testid="message-attachments">
+    <div
+      className="mb-2 flex w-fit max-w-full flex-col items-end gap-2 @min-[624px]/conversation:max-w-xl"
+      data-testid="message-attachments"
+    >
       {props.attachments.map((att) =>
         att.url && isImageAttachment(att) ? (
           <button
             key={att.id}
             type="button"
             aria-label={`放大查看 ${att.name}`}
-            className="cursor-zoom-in overflow-hidden rounded-[var(--radius-sm)] border border-[var(--user-border)] p-0"
+            className="cursor-zoom-in overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border)] p-0"
             onClick={() => setZoomed(att)}
           >
             <img
@@ -276,7 +367,7 @@ function AttachmentArea(props: { attachments: MessageAttachment[] }) {
             key={att.id}
             href={att.url}
             download={att.name}
-            className="flex items-center gap-1.5 rounded-full border border-[var(--user-border)] bg-[rgba(255,255,255,0.12)] px-2.5 py-1 text-xs transition-colors hover:bg-[rgba(255,255,255,0.2)]"
+            className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text)] transition-colors hover:bg-[var(--hover)]"
             data-testid="attachment-capsule"
             title={`下载 ${att.name}`}
           >
@@ -285,7 +376,7 @@ function AttachmentArea(props: { attachments: MessageAttachment[] }) {
         ) : (
           <span
             key={att.id}
-            className="flex items-center gap-1.5 rounded-full border border-[var(--user-border)] bg-[rgba(255,255,255,0.12)] px-2.5 py-1 text-xs"
+            className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text)]"
             data-testid="attachment-capsule"
           >
             📄 {att.name} {formatSize(att.size)}
@@ -297,10 +388,68 @@ function AttachmentArea(props: { attachments: MessageAttachment[] }) {
   );
 }
 
-/** 消息 hover 复制钮（对齐参照实现 Z4 复制子集）：行 hover 显操作条——气泡右上
- * 角小钮（opacity-0 → group-hover/focus-within 显形），点击写剪贴板正文 +
- * 打勾反馈 1.2s。流式在途不挂（正文未定不提供半截复制）。 */
-function CopyButton(props: { text: string; align?: 'end' | 'start' }) {
+/** 时刻的小时位（参照 Akn）：12 小时制 locale（h11/h12）取 numeric，其余
+ * （h23/h24）取 2-digit——zh-CN 落「09:05」而非「9:05」。结果只随 locale 变，
+ * 模块级缓存。 */
+let hourOptionCache: 'numeric' | '2-digit' | null = null;
+function messageHourOption(locale: string): 'numeric' | '2-digit' {
+  if (hourOptionCache) return hourOptionCache;
+  try {
+    const cycle = new Intl.DateTimeFormat(locale, { hour: 'numeric' }).resolvedOptions().hourCycle;
+    hourOptionCache = cycle === 'h11' || cycle === 'h12' ? 'numeric' : '2-digit';
+  } catch {
+    hourOptionCache = '2-digit';
+  }
+  return hourOptionCache;
+}
+
+/** 消息时刻文案（对齐参照实现 Ikn）：今天只显时刻；昨天「昨天 {time}」；同年
+ * 月/日 + 时刻；跨年 年/月/日 + 时刻（zh-CN Intl 格式同源）。无效时刻返回空串
+ * （操作条不出时间——实时流式消息落库前无时刻）。 */
+export function formatMessageTime(iso: string | undefined): string {
+  if (!iso) return '';
+  const time = Date.parse(iso);
+  if (!Number.isFinite(time) || time <= 0) return '';
+  const date = new Date(time);
+  const now = new Date();
+  if (Number.isNaN(date.getTime()) || Number.isNaN(now.getTime())) return '';
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  const fmt = (opts: Intl.DateTimeFormatOptions) =>
+    new Intl.DateTimeFormat('zh-CN', { hourCycle: 'h23', ...opts }).format(date);
+  const hour = messageHourOption('zh-CN');
+  const clock = fmt({ hour, minute: '2-digit' });
+  if (sameDay(date, now)) return clock;
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (sameDay(date, yesterday)) return `昨天 ${clock}`;
+  return date.getFullYear() === now.getFullYear()
+    ? fmt({ month: 'numeric', day: 'numeric', hour, minute: '2-digit' })
+    : fmt({ year: 'numeric', month: 'numeric', day: 'numeric', hour, minute: '2-digit' });
+}
+
+/** 行内操作条（对齐参照实现 YU 工具条）：正文下方一行图标钮 + 行 hover /
+ *  键盘聚焦时显形（opacity 过渡——占位恒在流内，显隐不挤动布局；此前复制钮
+ *  绝对定位盖在气泡右上角是布局硬伤，参照实现的钮在正文下方）。轮次内的
+ *  助手操作条不走这里——是轮次段尾独立行（AssistantActions）。 */
+function RowActions(props: { align: 'start' | 'end'; children: ReactNode }) {
+  return (
+    <div
+      data-testid="message-actions"
+      className={`mt-1 flex items-center gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/row:opacity-100 ${
+        props.align === 'end' ? 'justify-end' : ''
+      }`}
+    >
+      {props.children}
+    </div>
+  );
+}
+
+/** 消息复制钮（对齐参照实现 Hkn 复制钮子集）：图标 size-3.5，点击写剪贴板
+ * 正文 + 打勾反馈 1.2s。 */
+function CopyButton(props: { text: string }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copy = () => {
@@ -318,14 +467,36 @@ function CopyButton(props: { text: string; align?: 'end' | 'start' }) {
       data-testid="msg-copy-btn"
       data-copied={copied ? 'true' : undefined}
       onClick={copy}
-      className={`absolute top-1.5 z-10 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] bg-[var(--bg)]/90 text-[11px] leading-none text-[var(--muted)] opacity-0 shadow-[var(--shadow-sm)] transition-opacity duration-150 hover:text-[var(--text-h)] focus-visible:opacity-100 group-hover:opacity-100 ${
-        props.align === 'start' ? 'left-1.5' : 'right-1.5'
-      }`}
+      className="flex size-6 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
     >
       {copied ? (
-        <span className="text-[var(--done)]">✓</span>
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="text-[var(--done)]"
+          data-icon="check"
+          aria-hidden="true"
+        >
+          <path d="M20 6 9 17l-5-5" />
+        </svg>
       ) : (
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
           <rect width="14" height="14" x="8" y="8" rx="2" />
           <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
         </svg>
@@ -339,95 +510,144 @@ export function MessageBubble(props: {
   /** 子代理行式条目点击回调（notice 入参——ChatPage 按 runId 匹配快照开分屏）；
    *  缺省只读 */
   onOpenSubagentEntry?(notice: SubagentNotice): void;
+  /** 轮次内行（行距由宿主 MessageList 的 TurnRow 施加——本行自身不带上下
+   *  留白；助手操作条另由段尾 turnActions 行承载）；缺省（lead 区 / 旧会话
+   *  平铺）保留 py-2 旧行距与行内操作条 */
+  flush?: boolean;
 }) {
   const { item } = props;
-  // 子代理通知行（回放 user 行与实时 SSE user 消息同源收口——本组件是全部
-  // message 行的唯一渲染路径）：胶囊组重构批裁定——通知行不再出独立卡（
-  // SubagentNoticeCard 退役），父会话消息流子代理呈现 = 纯胶囊组（composer
-  // 上沿 activity 胶囊统计承载）；通知行聚合为胶囊统计的计数源
-  //（utils/subagentNotice noticeStatsOf），渲染层整行归隐（数据层保留）
+  const pad = props.flush ? '' : ' py-2';
+  // 子代理通知行 → 行式条目（参照实现 tAn 形态：图标+名称+灰描述独立行，嵌
+  // 正文流无气泡壳——用户裁定对齐）
   if (item.role === 'user') {
-    // 子代理通知行 → 行式条目（参照实现形态：图标+蓝名+灰描述独立行，嵌正文流
-    // 无气泡壳——用户裁定对齐；胶囊批曾整行归隐，回归为轻量行式）
     const subNotice = parseSubagentNotice(item.text);
     if (subNotice) {
-      return <SubagentEntryRow notice={subNotice} onOpenSubagentEntry={props.onOpenSubagentEntry} />;
-    }
-    // 留言板摘要信封剥离（终验 D-2）：digest 是系统给模型的引导信息（resume 轮
-    // board 消费端注入，落库与用户文本无分隔拼接）——照常渲染会以用户口吻气泡
-    // 展示且与用户真实消息混排。摘要段渲染为中性系统旁注行，用户原文（剥离后
-    // 非空时）照常走右侧气泡
-    const { userText, digest } = splitBoardDigest(item.text);
-    if (digest) {
       return (
-        <div className="flex flex-col items-start gap-1 py-1.5" data-testid="board-digest-note">
-          <div className="flex max-w-[88%] items-start gap-1.5 text-xs leading-relaxed text-[var(--muted)]">
-            <span aria-hidden="true">📋</span>
-            <span className="break-words">{digest}</span>
-          </div>
-          {userText ? (
-            <div className="flex w-full justify-end">
-              <div className="group relative w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
-                <CopyButton text={userText} />
-                <div className="md-content md-user whitespace-pre-wrap">
-                  <Streamdown>{userText}</Streamdown>
-                </div>
-              </div>
-            </div>
-          ) : null}
+        <div className={pad} data-testid="message-user">
+          <SubagentEntryRow notice={subNotice} onOpenSubagentEntry={props.onOpenSubagentEntry} />
         </div>
       );
     }
+    // 留言板摘要信封剥离（终验 D-2）：digest 是系统给模型的引导信息（每轮 run
+    // 前 board 消费端注入本轮 user turn，落库与用户文本无分隔拼接）——用户没有
+    // 说过这句话。只剥不显：实时气泡是用户输入原文（无此行），回放渲染成旁注会
+    // 多出一块实时没有的内容；且工具引导对用户零信息（参照实现无此元素）。
+    // 纯摘要行（本轮无用户发言）不出任何内容——派生层整行滤除（chatFlow flowRows）
+    const split = splitBoardDigest(item.text);
+    // 无摘要（digest 为 null）时 split 不带正文——回落原文
+    const digest = split.digest;
+    const userText = digest ? split.userText : item.text;
+    const hasBubble = userText.trim().length > 0 || !!item.streaming;
+    if (!hasBubble) return null;
     return (
-      <div className="flex justify-end py-2">
-        <div className="group relative w-fit max-w-[75%] rounded-[var(--radius)] border border-[var(--user-border)] bg-[image:var(--user-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--user-text)] [border-bottom-right-radius:4px] [word-break:break-word] [box-shadow:var(--shadow-sm)]">
-            {!item.streaming ? <CopyButton text={item.text} /> : null}
-            {item.attachments?.length ? <AttachmentArea attachments={item.attachments} /> : null}
-          {/* 超长正文钳制（用户裁定：默认几行+展开看全部——子代理 task 数千字
-              刷屏实证；短文本实测不足不出展开钮，零破坏） */}
-          <ClampedText
-            text={item.text}
-            streaming={item.streaming}
-            rowId={item.id}
-            contentClass="md-content md-user whitespace-pre-wrap"
-          />
+      <div
+        className={`group/row flex flex-col items-end${pad}`}
+        data-testid="message-user"
+        data-role="user"
+      >
+        {/* 附件区：气泡上方右对齐列（参照 Kkn 附件块 mb-2 flex max-w-xl
+            flex-col items-end gap-2）——当轮有本地 objectURL 时可下载 */}
+        {item.attachments?.length ? <AttachmentArea attachments={item.attachments} /> : null}
+        {/* 用户气泡（参照 dz）：w-fit + 容器查询 max-w-xl + rounded-xl + px-4
+            py-3，表面淡底（--user-bubble 令牌）无描边；长正文 GOt 同规格钳制
+            （用户裁定：默认几行+展开看全部——子代理 task 数千字刷屏实证） */}
+        {hasBubble ? (
+          <div
+            data-testid="user-bubble"
+            className="flex w-fit max-w-full flex-col gap-2 rounded-[var(--radius)] bg-[var(--user-bubble)] px-4 py-3 text-sm leading-normal text-[var(--text)] @min-[624px]/conversation:max-w-xl"
+          >
+            <ClampedText
+              text={userText}
+              streaming={item.streaming}
+              rowId={item.id}
+              contentClass="md-content md-user whitespace-pre-wrap"
+              // 行高 1.5（参照气泡是纯文本行：单行气泡 45px = 上下 12px + 21px）
+              dense
+            />
+          </div>
+        ) : null}
+        {/* 操作条在气泡下方（参照 YU）：hover 显形 */}
+        {!item.streaming && userText.trim() ? (
+          <RowActions align="end">
+            <CopyButton text={userText} />
+          </RowActions>
+        ) : null}
+      </div>
+    );
+  }
+  // 空行守卫：无正文不渲染（思考是时间线里的独立思考行——chatFlow 派生，本
+  // 组件不承载思考呈现）。流式空正文（GOAL 协议前缀待定期的隐藏帧）同样不出
+  // 内容——参照实现无打字光标，空正文行没有任何可呈现的东西
+  if (!item.text) return null;
+  // 操作条时刻（参照 Ykn 末位时刻行——仅完成态挂，随操作条 hover 显形）
+  const time = item.streaming ? '' : formatMessageTime(item.timestamp);
+  // 行内操作条：只有轮次外的平铺行（lead 区 / 旧会话）保留（每条完成正文下
+  // 挂、mt-1）；轮次内的操作条是段尾 turnActions 行（参照 Ykn 是轮次容器的
+  // 末位子项——中间正文是 work item 不挂，参照 hideAssistantActions）
+  const showActions = !item.streaming && !!item.text && !props.flush;
+  return (
+    <div className={`group/row${pad}`} data-testid="message-assistant" data-role="assistant">
+      {/* 助手正文裸排版（参照 Xkn：`w-full text-ui-base` + data-conversation-
+          selectable——无气泡壳无描边；此前的卡片壳是偏离参照的硬凑）。
+          不钳制高度（参照实现助手正文不走 GOt——只用户气泡钳；中间正文由轮次
+          折叠历史消化，最新正文恒全量）。列宽：轮次内由 TurnRow 挂 content-col
+          （宽屏内容收到 2/3，用户裁定，见 index.css），这里只给轮次外的平铺行
+          挂——同一规则不嵌套挂两层。助手正文统一过流式换行规整（审计 P2） */}
+      <div
+        data-conversation-selectable
+        className={`${props.flush ? '' : 'content-col'} w-full text-sm text-[var(--text)]`}
+      >
+        {/* 流式在途不挂打字光标（参照 Xkn：animated:!1 / isAnimating:!1——新生
+            词由 streamingReveal 逐词浮现承载推进感）。此前在块级 Markdown 根之后
+            追加 inline-block 光标会独占一行：每条流式正文下方多出一行空白
+            （~20px），流尾「工作中」行被顶离正文 */}
+        <div className="md-content" data-testid="assistant-body">
+          <Markdown streaming={!!item.streaming}>{normalizeStreamingNewlines(item.text)}</Markdown>
         </div>
       </div>
-    );
-  }
-  // 纯思考流式期：独立旁注行（无气泡壳——空气泡修复）
-  if (item.streaming && item.thinking && !item.text) {
-    return (
-      <div className="flex justify-start py-2">
-        <ThinkingNote text={item.thinking} />
-      </div>
-    );
-  }
-  // 空气泡守卫：无正文不渲染（思考数据保留在 item 上但不再渲染历史思考卡——
-  // 对齐参照实现"思考只在流式期存活"形态：多轮工具循环里每轮都带思考折叠行
-  // 拆成 N 张卡是视觉噪声（用户实测差评），完成后思考即消失，历史流只有正文）
-  if (!item.streaming && !item.text) return null;
+      {/* 操作条在正文下方（参照 Ykn）：完成态才挂——流式在途正文未定不提供
+          半截复制 */}
+      {showActions ? (
+        <RowActions align="start">
+          <CopyButton text={item.text} />
+          {time ? (
+            <span
+              className="select-none text-xs text-[var(--muted)]"
+              data-testid="msg-time"
+              title={time}
+            >
+              {time}
+            </span>
+          ) : null}
+        </RowActions>
+      ) : null}
+    </div>
+  );
+}
+
+/** 轮次操作条（参照 Ykn：轮次容器的末位子项，吃 section 的 gap-5——由
+ *  MessageList 作为段尾 turnActions 行渲染）：最新助手正文的复制钮 + 时刻；
+ *  随轮次 hover 显形（参照 group-hover/assistant-turn——悬停本轮任意行都出，
+ *  显隐由宿主 visible 注入；键盘聚焦同样显形）。 */
+export function AssistantActions(props: { item: MessageItem; visible?: boolean }) {
+  const time = formatMessageTime(props.item.timestamp);
   return (
-    <div className="flex justify-start py-2">
-      <div className="group relative w-fit max-w-[88%] rounded-[var(--radius)] border border-[var(--assistant-border)] bg-[var(--assistant-bg)] px-[18px] py-[14px] text-sm leading-[1.8] text-[var(--text)] [border-bottom-left-radius:4px] [box-shadow:var(--shadow-sm),var(--edge-hi)] [word-break:break-word]">
-        {/* 历史思考卡全面撤除（对齐参照实现"思考只在流式期存活"——流式期
-            ThinkingNote 旁注已承载思考呈现，完成后即消失；带正文的轮次同样
-            不再挂折叠行，N 轮循环的重复标签噪声终结）。思考数据保留在
-            item.thinking（回放/导出可用的数据层资产，展示层按需恢复） */}
-        {/* 助手正文统一过流式换行规整（审计 P2）：模型 token 间夹带的 \n 会
-            逐字断行——连续普通正文行合并（CJK 直连/英文补空格），Markdown 结构
-            保留。流式与回放同口径（落库整轮文本含流式期夹带的 \n，历史不规整
-            会同款断行）；用户气泡正文不过（用户自己敲的换行是真实意图） */}
-        {/* assistant 长正文钳制（对齐参照实现 GOt 同规格——应用户裁定）：非
-            流式且实测超高（>121px）时钳 120px+渐隐遮罩+居中展开钮；流式期
-            全文直出（打字机连续性优先） */}
-        {item.text ? (
-          <ClampedText text={item.text} streaming={item.streaming} rowId={item.id} testId="assistant-body" />
-        ) : null}
-        {/* hover 复制钮（Z4 复制子集）：完成态才挂——流式在途正文未定不提供半截复制 */}
-        {!item.streaming && item.text ? <CopyButton text={item.text} /> : null}
-        {item.streaming ? <span className="typing" /> : null}
-      </div>
+    <div
+      data-testid="turn-actions"
+      className={`flex items-center gap-1 transition-opacity duration-150 focus-within:opacity-100 ${
+        props.visible ? 'opacity-100' : 'opacity-0'
+      }`}
+    >
+      <CopyButton text={props.item.text} />
+      {time ? (
+        <span
+          className="select-none text-xs text-[var(--muted)]"
+          data-testid="msg-time"
+          title={time}
+        >
+          {time}
+        </span>
+      ) : null}
     </div>
   );
 }

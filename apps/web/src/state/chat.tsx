@@ -11,9 +11,8 @@ import type {
 import type { UsageBreakdownItem } from '@/components/UsageBar';
 import {
   businessCallIdOf,
-  codecCallsOf,
+  codecPartsOf,
   codecResultsOf,
-  codecThinkingOf,
   deriveResultSummary,
   deriveToolLabel,
   isCodecRowMeta,
@@ -22,6 +21,7 @@ import {
   isPlaceholderConfirmation,
   modelSwitchOf,
 } from '@/utils/replayRows';
+import { estimateReasoningMs } from '@/utils/reasoning';
 import {
   ASK_USER_TOOL,
   decisionOfResponse,
@@ -61,7 +61,6 @@ export interface MessageItem {
   id: string;
   role: 'user' | 'assistant';
   text: string;
-  thinking?: string;
   streaming?: boolean;
   /** GOAL_COMPLETE 前缀待定期的原始累积（评审 I-4 流式专用内部态）：text_delta
    * 逐帧到达期间 text 显示剥离/隐藏后的结果，本字段保留原始拼接串供后续帧继续
@@ -96,6 +95,27 @@ export interface ToolCallItem {
   // 200 字符截断 summary 不填）：卡片据此派生 shell exit 码徽标、write/edit_file
   // unified diff 视图、screenshot base64 图片（结构化能力面的唯一数据源）
   response?: unknown;
+}
+
+/**
+ * 思考行（对齐参照实现 reasoning 行 Zkn/wOn/AOn）：时间线里的一等独立行——
+ * 流式期「正在思考 <尾行 ticker>」，落定后「思考 持续了 N 秒」可展开看全文，
+ * 可并入相邻工具的摘要组（参照 Vhn 分组：reasoning 行与可归类工具行连成一组）。
+ * 行序与参照实现一致：思考块 → 其正文 / 工具行；模型交错输出（正文→思考→
+ * 正文）时每段各成一行。实时（thinking_delta 落独立项）与回放（落库 thinking
+ * 行 / codec 行思考 part 落独立项）同一行序。
+ */
+export interface ReasoningItem {
+  kind: 'reasoning';
+  id: string;
+  text: string;
+  /** 流式在途（思考增量持续到达） */
+  streaming?: boolean;
+  /** 思考时长（ms）：实时=首增量到正文/工具接管的差值；回放=上一落库行到本行
+   *  的时间差估算；缺席=未知（「持续了几秒」） */
+  durationMs?: number;
+  /** 思考起点（ms）：实时侧计量字段（首增量时刻）——展开态的实时计时数据源 */
+  startedAt?: number;
 }
 
 /** 分隔条项（compacted / model_switched——回放补全，流式 compacted 同形态）。 */
@@ -163,6 +183,7 @@ export interface TurnHeadItem {
 
 export type UiItem =
   | MessageItem
+  | ReasoningItem
   | ToolCallItem
   | DividerItem
   | InteractionItem
@@ -477,47 +498,54 @@ function settleInteractionFromSummary(
   };
 }
 
+/**
+ * 流式在途的思考行落定（时长定格——思考行「持续了 N 秒」的数据源）：仍在思考
+ * （streaming 且有起点）的行记 now − 起点；无在途思考返回同一数组引用。
+ */
+function settleReasoning(items: UiItem[], now: number): UiItem[] {
+  let out: UiItem[] | null = null;
+  items.forEach((it, i) => {
+    if (it.kind !== 'reasoning' || !it.streaming) return;
+    if (!out) out = items.slice();
+    out[i] = {
+      ...it,
+      streaming: false,
+      durationMs:
+        it.startedAt === undefined ? it.durationMs : Math.max(0, now - it.startedAt),
+    };
+  });
+  return out ?? items;
+}
+
+/** 流式正文行落定：typing 光标与 streaming 态收口 + prefixHold 兜底清理。 */
+function settleMessage(it: MessageItem): MessageItem {
+  const { prefixHold, ...rest } = it;
+  // prefixHold 兜底清理（评审 I-4）：流终仍停前缀待定期（断流边缘）时以原始
+  // 累积落定显示——未成形前缀无从可靠剥离，原文诚实呈现劣于空气泡；常态
+  // （判定完成）hold 已清空，text 即最终文本
+  return { ...rest, text: prefixHold ?? rest.text, streaming: false };
+}
+
+/**
+ * 流式在途的正文行落定：思考块在正文之后开始时，该正文行就此结束——其后是
+ * 新的一行（参照实现行序：思考块 / 正文段各成一行，交错输出不并入同一行）。
+ * 空正文的前缀待定行（无 text）不动——它还在累积协议前缀判定。
+ */
+function settleStreamingMessages(items: UiItem[]): UiItem[] {
+  let out: UiItem[] | null = null;
+  items.forEach((it, i) => {
+    if (it.kind !== 'message' || !it.streaming || !it.text) return;
+    if (!out) out = items.slice();
+    out[i] = settleMessage(it);
+  });
+  return out ?? items;
+}
+
 function endStreaming(items: UiItem[], opts?: { markAborted?: boolean }): UiItem[] {
-  // 落定收口合并（对齐回放架构"思考并入其后 assistant 消息"规则，回放路径
-  // pendingThinking 同语义）：流式期思考与正文是相邻独立项（字段对称隔离），
-  // 收尾时纯思考项并入其后最近的正文项；被工具卡隔断或无后继则保留独立
-  //（信息不丢，渲染为独立思考卡）。合并在单点函数而非散落每个事件——刷新后
-  // 回放形态与流式终态一致。
-  const merged: UiItem[] = [];
-  let thinkPos = -1; // merged 中待合并纯思考项下标（-1 = 无）
-  for (const it of items) {
-    const pureThink = it.kind === 'message' && it.streaming && !it.text && !!it.thinking;
-    if (pureThink) {
-      // 纯思考流式项：登记待合并（前一个待合并项已在 merged 原位保留）
-      thinkPos = merged.length;
-      merged.push(it);
-      continue;
-    }
-    if (thinkPos !== -1 && it.kind === 'message' && it.role === 'assistant' && it.text) {
-      // 后继正文项：思考并入其 thinking 字段（多段拼接），纯思考项被替换
-      const th = merged[thinkPos];
-      // th 可能 undefined（noUncheckedIndexedAccess；既有 tsc 错误顺手修复）
-      const prev = th?.kind === 'message' ? (th.thinking ?? '') : '';
-      const joined = [prev, it.thinking]
-        .map((s) => s?.trim())
-        .filter(Boolean)
-        .join('\n');
-      merged[thinkPos] = { ...it, thinking: joined || undefined };
-      thinkPos = -1;
-      continue;
-    }
-    // 非正文项（工具卡等）隔断：待合并思考项就地保留，不再等后继
-    thinkPos = -1;
-    merged.push(it);
-  }
-  return merged.map((it) => {
-    if (it.kind === 'message' && it.streaming) {
-      // prefixHold 兜底清理（评审 I-4）：流终仍停前缀待定期（断流边缘）时以原始
-      // 累积落定显示——未成形前缀无从可靠剥离，原文诚实呈现劣于空气泡；常态
-      // （判定完成）hold 已清空，text 即最终文本
-      const { prefixHold, ...rest } = it;
-      return { ...rest, text: prefixHold ?? rest.text, streaming: false };
-    }
+  // run 收尾统一落定：流式正文行 / 在途思考行收口——与回放回放形态同形
+  // （思考是独立行，实时与回放同一行序）
+  return settleReasoning(items, Date.now()).map((it) => {
+    if (it.kind === 'message' && it.streaming) return settleMessage(it);
     // 停靠/中断落定（真机"同时转圈"根因）：run 收尾时 in-flight 工具卡不得保持
     // running 渐变（与审批条/思考旁注并存呈假活动）——落 held 中性态；恢复轮
     // RESUME HELD CALLS 重派时经 tool_call_started 按 callId upsert 重激活。
@@ -569,13 +597,11 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       return { ...state, running: true, activeRunId: event.runId, items };
     }
     case 'text_delta': {
-      const last = state.items[state.items.length - 1];
-      // 无条件聚合进 last 流式 assistant（同响应轮的 text/thinking 归同一 item）：
-      // GLM 交错思考（text→thinking→text 交替）下按"有无正文"拆 item 会把一次
-      // 回复拆成 N 个碎片气泡（真机 01a25484 实时四碎片段证，回放却聚合——实时
-      // 与回放不一致用户差评）。渲染层已撤思考标签（MessageBubble 不再挂
-      // ThinkingNote/ThinkingDetails），"thinking 侵入正文 item"的原始危害已
-      // 不存在——数据聚合优先，实时与回放同形。
+      // 正文到达 = 思考结束：在途思考行落定（时长定格）。尾行是流式正文（同一
+      // 正文段续流）→ 追加；否则新开正文行——思考块之后的正文是新的一行（参照
+      // 实现行序：思考块 / 正文段各成一行，交错输出不并入同一行，实时与回放同形）
+      const baseItems = settleReasoning(state.items, Date.now());
+      const last = baseItems[baseItems.length - 1];
       // GOAL 协议前缀处理（评审 I-4 GOAL_COMPLETE + R2-I1 GOAL_VERDICT 保留字族）：
       // 原始累积存 prefixHold（text 在隐藏帧会被清空不能当累积源），待定期显示
       // 空串（协议字符不逐帧闪现），完整前缀命中即剥前缀显摘要/理由；失配清
@@ -584,17 +610,17 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         const raw = (last.prefixHold ?? last.text) + event.delta;
         if (isPendingGoalProtocolPrefix(raw)) {
           // 仍在待定期（真前缀/完整前缀刚成形）：隐藏显示，原始累积入 hold
-          const items = state.items.slice(0, -1).concat({ ...last, text: '', prefixHold: raw });
+          const items = baseItems.slice(0, -1).concat({ ...last, text: '', prefixHold: raw });
           return { ...state, items };
         }
         // 判定完成（失配原样 / 完整命中剥离）：清 hold，text 即最终显示文本
-        const items = state.items
+        const items = baseItems
           .slice(0, -1)
           .concat({ ...last, text: stripGoalProtocolPrefix(raw), prefixHold: undefined });
         return { ...state, items };
       }
       const raw = event.delta;
-      const items = state.items.concat(
+      const items = baseItems.concat(
         isPendingGoalProtocolPrefix(raw)
           ? {
               kind: 'message',
@@ -615,39 +641,37 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       return { ...state, items };
     }
     case 'thinking_delta': {
+      // 思考是时间线的独立行：尾行是在途思考行 → 同一思考块增量续接；否则新开
+      // 一行（其前的流式正文行就此落定——交错输出各段各成一行，参照实现行序）
       const last = state.items[state.items.length - 1];
-      // 无条件聚合进 last 流式 assistant（与 text_delta 同理——交错思考归同一
-      // item，实时与回放同形）。"正文气泡挂思考标签"的原始危害已随渲染层思考
-      // 标签全面撤除而不存在；纯思考态（text 空）的旁注由 MessageBubble 流式
-      // 分支承载（ThinkingNote），正文到达后合并显示正文
-      if (last && last.kind === 'message' && last.role === 'assistant' && last.streaming) {
+      if (last?.kind === 'reasoning' && last.streaming) {
         const items = state.items
           .slice(0, -1)
-          .concat({ ...last, thinking: (last.thinking ?? '') + event.delta });
+          .concat({ ...last, text: last.text + event.delta });
         return { ...state, items };
       }
-      const items = state.items.concat({
-        kind: 'message',
-        id: nextId('m'),
-        role: 'assistant',
-        text: '',
-        thinking: event.delta,
+      const items = settleStreamingMessages(state.items).concat({
+        kind: 'reasoning',
+        id: nextId('r'),
+        text: event.delta,
         streaming: true,
+        startedAt: Date.now(),
       });
       return { ...state, items };
     }
     case 'tool_call_started': {
       // 已有正文的 streaming message 落定：正文流结束、工具接管——正文气泡的
       // typing 光标与 streaming 态随正文终结（否则前轮正文穿过工具执行期与下一
-      // 轮思考期停留 streaming，呈"仍在打字"假活动；纯思考 item 不在此列——其
-      // 生命周期由 thinking 续接或 run 收尾 endStreaming 承载）
-      const baseItems = state.items.some(
+      // 轮思考期停留 streaming，呈"仍在打字"假活动）。工具接管同样是思考结束：
+      // 在途思考行落定（时长定格，思考行不再呈"正在思考"）
+      const settled = settleReasoning(state.items, Date.now());
+      const baseItems = settled.some(
         (it) => it.kind === 'message' && it.streaming && it.text,
       )
-        ? state.items.map((it) =>
-            it.kind === 'message' && it.streaming && it.text ? { ...it, streaming: false } : it,
+        ? settled.map((it) =>
+            it.kind === 'message' && it.streaming && it.text ? settleMessage(it) : it,
           )
-        : state.items;
+        : settled;
       const base = { ...state, items: baseItems };
       // 按 callId upsert：恢复轮 RESUME HELD CALLS 重派挂起调用时，先落定的
       // held/unknown 卡重激活回 running（否则重派产生重复卡/死卡）。
@@ -1005,9 +1029,11 @@ function interactionFromToolItem(item: Extract<UiItem, { kind: 'tool' }>, ev: Ca
  * 交互生命周期聚合（三件套散落终结）：ask_user/审批调用按 callId 聚合证据
  * （挂起 result / 终局 result / approval 行），收尾统一转换为单一 InteractionItem
  * ——原"红失败卡 + 灰已处理条 + held 卡"散落由一张生命周期卡吸收。
- * 其余：thinking 并入下一条 assistant（无宿主则丢弃）；codec tool_call 行伴随
- * 叙述与紧随 message 行同文本去重（真机 01a24dcf 行 3/4、10/11）；compacted/
- * model_switched 渲染分隔条；run_started/finished/interrupted 收敛为轮次头
+ * 其余：思考落独立思考行（ReasoningItem，位于本步正文/工具行之前——连续
+ * THINKING 行并成一块，时长按落库行时间差估算；user 行前的无宿主思考丢弃）；
+ * codec tool_call 行的思考 part 与伴随正文随行落位（伴随正文先于工具行），紧随
+ * 的业务 thinking / message 行同文本去重（真机 01a24dcf 行 3/4、10/11）；
+ * compacted/ model_switched 渲染分隔条；run_started/finished/interrupted 收敛为轮次头
  * （对齐参照实现 Z3——一轮一头 + 时长/中断标注）；usage/checkpoint/steer
  * 不渲染。
  */
@@ -1028,11 +1054,59 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     }
     return ev;
   };
-  // codec THINKING 行挂起正文（并入下一条 assistant 消息）
-  let pendingThinking = '';
-  // codec tool_call 行挂起叙述（text=模型伴随正文——与紧随 message 行同文本去重：
-  // 相同则丢叙述保留 message 行，不同/无紧随则叙述独立成气泡。真机 01a24dcf 行 3/4、10/11）
-  let pendingNarration = '';
+  // 思考行缓冲（对齐参照实现 reasoning 行——思考是其正文/工具行之前的独立行）：
+  // 连续到达的思考（中间无正文 / 工具 / 其他可见行）累积为一块，任何可见行落位前
+  // 冲刷成一条 ReasoningItem。startAt = 首块前上一落库行时刻（思考自上一步结束
+  // 起算），endAt = 末行落库时刻——时长估算的两端
+  let pendingThinking: {
+    text: string;
+    id: string;
+    startAt: string | null;
+    endAt: string;
+  } | null = null;
+  // 最近一个思考块（缓冲中或已落行）的去重键集（各分片 + 整块）：业务 thinking
+  // 行与之同文本即同一步的重复落库
+  let lastThinkingKeys = new Set<string>();
+  // codec 行已落伴随正文后，紧随的业务 message 行是同一步的重复落库（去重键）；
+  // 其间出现任何非 message 事件即失效
+  let dupMessage = '';
+  // 上一落库行时刻（思考时长估算起点）
+  let prevCreatedAt: string | null = null;
+  /** 去重比较键：抹掉全部空白（codec 文本列是正文拼接、业务行分隔符可能不同）。 */
+  const dedupeKey = (s: string) => s.replace(/\s+/g, '');
+  const isDupThinking = (piece: string): boolean => {
+    const key = dedupeKey(piece);
+    return !!key && lastThinkingKeys.has(key);
+  };
+  const addThinking = (piece: string, ev: EventDto) => {
+    if (pendingThinking) {
+      pendingThinking = {
+        ...pendingThinking,
+        text: `${pendingThinking.text}\n${piece}`,
+        endAt: ev.createdAt,
+      };
+      lastThinkingKeys.add(dedupeKey(piece));
+      lastThinkingKeys.add(dedupeKey(pendingThinking.text));
+    } else {
+      pendingThinking = {
+        text: piece,
+        id: `o-${ev.ordinal}-think`,
+        startAt: prevCreatedAt,
+        endAt: ev.createdAt,
+      };
+      lastThinkingKeys = new Set([dedupeKey(piece)]);
+    }
+  };
+  const flushThinking = () => {
+    if (!pendingThinking) return;
+    items.push({
+      kind: 'reasoning',
+      id: pendingThinking.id,
+      text: pendingThinking.text,
+      durationMs: estimateReasoningMs(pendingThinking.startAt, pendingThinking.endAt),
+    });
+    pendingThinking = null;
+  };
   // 轮次头回放状态（对齐参照实现 Z3）：run 起止行收集——头插在 run_started 落位处，
   // 终态行落时长/中断标注；挂起收尾（held reason）不终结轮次头（resume 的
   // run_started 复用——一轮一头）。无 run 行的旧会话不插头（零破坏）
@@ -1057,17 +1131,6 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     runStartAt = null;
   };
 
-  const flushNarration = () => {
-    if (!pendingNarration) return;
-    items.push({
-      kind: 'message',
-      id: `n-${items.length}`,
-      role: 'assistant',
-      text: pendingNarration,
-    });
-    pendingNarration = '';
-  };
-
   const pushToolCall = (callId: string, rawName: string, argsText: string) => {
     const ev = evidenceOf(callId);
     if (rawName) ev.tool = rawName;
@@ -1076,6 +1139,9 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     // 只落先到的一张卡，后到行仅补证据（与 result 侧 settledCalls 去重对称——
     // 原实现 call 行漏去重会双卡：先到卡 unknown 滞留 + 后到卡回填）
     if (callIndex.has(callId) || settledCalls.has(callId)) return;
+    // 思考行在其后的工具行之前落位（参照行序：reasoning → toolCall）——必须先于
+    // callIndex 登记，否则登记的下标落到思考行上（result 回填寻址错位出双卡）
+    flushThinking();
     callIndex.set(callId, items.length);
     items.push({
       kind: 'tool',
@@ -1146,6 +1212,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
       }
     }
     // 孤儿 result（call 行未落库）：直接落终态项
+    flushThinking();
     items.push({
       kind: 'tool',
       id: `t-${items.length}-${callId}`,
@@ -1158,8 +1225,65 @@ export function replayToItems(events: EventDto[]): UiItem[] {
     });
   };
 
+  /** codec 行切片落位（一步模型响应的完整切片，按 parts 顺序）：思考 part 入
+   *  缓冲、正文 part 落助手行、函数调用落工具卡——行序对齐参照实现（reasoning →
+   *  assistantText → toolCall，与实时流同序）。text 列兜底：parts 无正文 part 但
+   *  text 列有伴随正文（落库形态——Text part 拼接进 text 列）→ 视作首个调用之前
+   *  的一个正文 part。 */
+  const emitCodecParts = (ev: EventDto, meta: unknown) => {
+    const parts = codecPartsOf(meta);
+    const columnText = (ev.text ?? '').trim();
+    if (columnText && !parts.some((p) => p.type === 'text')) {
+      const firstCall = parts.findIndex((p) => p.type === 'call');
+      parts.splice(
+        firstCall === -1 ? parts.length : firstCall,
+        0,
+        { type: 'text', text: columnText },
+      );
+    }
+    let emittedText = '';
+    parts.forEach((part, i) => {
+      switch (part.type) {
+        case 'thinking':
+          addThinking(part.text, ev);
+          break;
+        case 'text': {
+          // 思考行先于其正文落位
+          flushThinking();
+          const text = stripGoalProtocolPrefix(part.text);
+          // 剥前缀 / 占位后无正文不落行（纯前缀行 / 纯判定行）
+          if (!text || isPlaceholderConfirmation(text)) break;
+          items.push({
+            kind: 'message',
+            id: `n-${ev.ordinal}-${i}`,
+            role: 'assistant',
+            text,
+          });
+          emittedText += part.text;
+          break;
+        }
+        case 'call':
+          pushToolCall(part.callId, part.name, part.argsText);
+          break;
+        case 'result':
+          applyResult(
+            part.callId,
+            part.name,
+            '',
+            isErrorResponse(part.response),
+            part.response,
+            deriveResultSummary(part.response),
+          );
+          break;
+      }
+    });
+    if (emittedText) dupMessage = dedupeKey(emittedText);
+  };
+
   for (const ev of events) {
     const meta = ev.meta ?? null;
+    // 伴随正文去重键只在「codec 行 → 紧随的 message 行」之间有效
+    if (ev.kind !== 'message') dupMessage = '';
     switch (ev.kind) {
       case 'message': {
         if (ev.role === 1) {
@@ -1168,10 +1292,8 @@ export function replayToItems(events: EventDto[]): UiItem[] {
           // 剥离；无可呈现内容（含空行）不渲染不冲刷挂起面
           const userText = stripUnattendedDirective(ev.text ?? '');
           if (!userText.trim()) break;
-          // user 气泡前的挂起 thinking 无宿主（thinking 恒属于其后 assistant）——丢弃；
-          // 挂起叙述（codec 行伴随正文）在 user 行前仍 flush 渲染（防丢内容）
-          pendingThinking = '';
-          flushNarration();
+          // user 气泡前的挂起 thinking 无宿主（thinking 恒属于其后 assistant）——丢弃
+          pendingThinking = null;
           items.push({
             kind: 'message',
             id: `o-${ev.ordinal}`,
@@ -1180,50 +1302,49 @@ export function replayToItems(events: EventDto[]): UiItem[] {
             // 落库行 createdAt 原值（审计 P3 #22）：轮次导航 title 时间段数据源
             timestamp: ev.createdAt,
           });
+        } else if (ev.role === 2 && isCodecRowMeta(meta)) {
+          // codec 形态的 assistant 行：parts 切片落位（同 tool_call codec 分支）
+          emitCodecParts(ev, meta);
         } else if (ev.role === 2) {
           // GOAL 协议前缀剥离（评审 I-4 GOAL_COMPLETE + R2-I1 GOAL_VERDICT
           // 回放通道）：goal 宣告轮/校验轮 assistant 落库行剥前缀显一句话
           // 摘要/理由（与流式 text_delta 同函数同口径）；剥后空（纯前缀行/
           // 纯判定行）与占位句一律不渲染
-          const text = stripGoalProtocolPrefix(ev.text ?? '');
+          const raw = (ev.text ?? '').trim();
+          const text = stripGoalProtocolPrefix(raw);
           // 占位句历史行过滤（"Tool confirmation required for ..."——后端抑制只管新增）
           if (isPlaceholderConfirmation(text)) break;
-          // codec 行叙述去重：紧随 message 行同文本 → 丢叙述保留 message 行；
-          // 不同文本 → 叙述先行（flush）再渲染 message 行
-          if (pendingNarration) {
-            if (pendingNarration === text) {
-              pendingNarration = '';
-            } else {
-              flushNarration();
-            }
+          // 同一步正文已随 codec 行先落（emitCodecParts）→ 业务 message 行是重复
+          // 落库，同文本去重（真机 01a24dcf 行 3/4、10/11）
+          if (dupMessage) {
+            const dup = dedupeKey(raw) === dupMessage;
+            dupMessage = '';
+            if (dup) break;
           }
-          if (!text && !pendingThinking) break; // 空气泡守卫：text/thinking 全空不渲染
+          // 空气泡守卫：剥前缀/占位后无正文不渲染（思考是独立行，不挂气泡）
+          if (!text) break;
+          // 思考行先于其正文落位
+          flushThinking();
           items.push({
             kind: 'message',
             id: `o-${ev.ordinal}`,
             role: 'assistant',
             text,
-            thinking: pendingThinking || undefined,
           });
-          pendingThinking = '';
         }
         break;
       }
       case 'tool_call': {
         if (businessCallIdOf(meta) !== null) {
-          // 业务行（role4，meta {callId, args}）：text=工具名——挂起叙述先 flush
-          flushNarration();
+          // 业务行（role4，meta {callId, args}）：text=工具名——挂起思考先落行
+          flushThinking();
           const m = (meta ?? {}) as Record<string, unknown>;
           const argsText = argsToText(m['args']);
           pushToolCall(businessCallIdOf(meta)!, ev.text ?? '', argsText);
         } else if (isCodecRowMeta(meta)) {
-          // codec 行（role2，meta.actions 存在）：text=模型伴随正文挂起（与紧随
-          // message 行去重），每个 FunctionCall part 一张工具卡
-          if (pendingNarration) flushNarration();
-          pendingNarration = (ev.text ?? '').trim();
-          for (const call of codecCallsOf(meta)) {
-            pushToolCall(call.callId, call.name, call.argsText);
-          }
+          // codec 行（role2，meta.actions 存在）：一步模型响应的完整切片，parts /
+          // text 列按模型输出顺序落行（emitCodecParts）
+          emitCodecParts(ev, meta);
         }
         break;
       }
@@ -1257,17 +1378,25 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         break;
       }
       case 'thinking': {
-        // THINKING 行正文：codec 行在 meta.parts（text 列为 None）；业务行在 text 列
-        const piece = isCodecRowMeta(meta) ? codecThinkingOf(meta) : (ev.text ?? '');
-        if (piece) pendingThinking = pendingThinking ? `${pendingThinking}\n${piece}` : piece;
+        // THINKING 行：codec 形态（meta.actions 存在，正文在 parts）走切片落位；
+        // 业务形态（正文在 text 列）入思考缓冲——同一步的 codec 行已带同文本
+        // （tool_call 行的思考 part / 紧前的 codec thinking 行）→ 业务行是重复
+        // 落库，跳过
+        if (isCodecRowMeta(meta)) {
+          emitCodecParts(ev, meta);
+          break;
+        }
+        const piece = (ev.text ?? '').trim();
+        if (!piece || isDupThinking(piece)) break;
+        addThinking(piece, ev);
         break;
       }
       case 'compacted':
-        flushNarration();
+        flushThinking();
         items.push({ kind: 'divider', id: `o-${ev.ordinal}`, variant: 'compacted' });
         break;
       case 'model_switched': {
-        flushNarration();
+        flushThinking();
         const sw = modelSwitchOf(meta, ev.text);
         items.push({
           kind: 'divider',
@@ -1284,7 +1413,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         // / question 直挂——真机行 13/19 两形态并存）。
         const m = (meta ?? {}) as Record<string, unknown>;
         if (isPlaceholderConfirmation(ev.text) || isCodecRowMeta(meta)) break;
-        flushNarration();
+        flushThinking();
         const argsObj =
           m['args'] && typeof m['args'] === 'object' && !Array.isArray(m['args'])
             ? (m['args'] as Record<string, unknown>)
@@ -1371,7 +1500,7 @@ export function replayToItems(events: EventDto[]): UiItem[] {
       case 'artifact': {
         // 产物落库行回放（后端联动批 4：kind=artifact——实时/回放同源产物卡）
         const m = (meta ?? {}) as Record<string, unknown>;
-        flushNarration();
+        flushThinking();
         const relPath = typeof m['path'] === 'string' ? (m['path'] as string) : '';
         const name = relPath.split('/').filter(Boolean).pop() || undefined;
         items.push({
@@ -1394,24 +1523,28 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         // 不计入已工作时长）
         runStartAt = ev.createdAt;
         if (openTurnHeadIdx !== null) break;
-        flushNarration();
+        // 挂起思考属于上一轮：随 flushNarration 先落行，再开新头
+        flushThinking();
         items.push({ kind: 'turn_head', id: `o-${ev.ordinal}-th`, state: 'running' });
         openTurnHeadIdx = items.length - 1;
         break;
       }
       case 'run_finished':
-        // 轮次头落 done + 已工作时长（本段 run 起止行时间差——挂起等待不计）
+        // 轮次头落 done + 已工作时长（本段 run 起止行时间差——挂起等待不计）；
+        // 挂起思考先落行（留在本轮内）
+        flushThinking();
         closeTurnHead('done', runStartAt, ev.createdAt);
         break;
       case 'run_interrupted':
         // 真实中断落 interrupted（已停止）；挂起收尾（held reason，wire 同源）
         // 不终结——resume 的 run_started 复用同头
         if ((ev.text ?? '') === RUN_HELD_REASON) break;
+        flushThinking();
         closeTurnHead('interrupted', null, ev.createdAt);
         break;
       case 'run_error':
         // 落库形态（translate.rs row_lifecycle）：meta 仅 {runId}，真实错误 message 在 text 列
-        flushNarration();
+        flushThinking();
         closeTurnHead('interrupted', null, ev.createdAt);
         items.push({
           kind: 'run_error',
@@ -1429,9 +1562,10 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         // usage/checkpoint/steer 不渲染（状态条/附件链接承担）
         break;
     }
+    prevCreatedAt = ev.createdAt;
   }
-  // 收尾：未消费的 codec 挂起叙述独立成气泡（无紧随 message 行场景防丢内容）
-  flushNarration();
+  // 收尾：仍挂起的思考落行
+  flushThinking();
   // 交互生命周期转换（三件套散落终结）：命中证据（审批行/挂起 result）的 tool 卡
   // 原位转换为单一生命周期卡——位置停在调用发起行，审批行/回执不再另落条目
   for (let i = 0; i < items.length; i++) {

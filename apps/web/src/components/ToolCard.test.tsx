@@ -33,36 +33,53 @@ afterEach(() => {
 });
 
 describe('ToolCard 语义化', () => {
-  it('running 态显示渐变执行动词（shell → 正在执行命令）', () => {
+  it('running 态动作标签走渐变流动文字（shell → 正在执行），收起态是无卡盒的一行式摘要', () => {
     render(<ToolCard item={item({ status: 'running' })} />);
-    expect(screen.getByText('正在执行命令')).toBeInTheDocument();
-    // 不再出现旧版 spinner 停留文案
-    expect(screen.queryByText('执行中…')).not.toBeInTheDocument();
+    const label = screen.getByTestId('tool-kind-label');
+    expect(label).toHaveTextContent('正在执行');
+    expect(label.className).toContain('gradient-text');
+    // 参照 wT：收起态无描边 / 底色 / 圆角卡盒
+    const head = screen.getByTestId('tool-card-head');
+    expect(head.getAttribute('class')).not.toMatch(/\bborder\b|bg-\[/);
+    expect(head).toHaveAttribute('role', 'button');
+    expect(head).toHaveAttribute('tabindex', '0');
   });
 
-  it('ok 态显示语义标题：shell 显示命令文本、read_file 显示路径', () => {
+  it('ok 态摘要行：动作标签 + 命令 / 文件名（参照 kindLabel + primaryText）', () => {
     const { rerender } = render(
       <ToolCard item={item({ args: '{"command":"cargo build"}' })} />,
     );
-    expect(screen.getByText('执行命令 · cargo build')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-kind-label')).toHaveTextContent('已执行');
+    expect(screen.getByTestId('tool-command')).toHaveTextContent('cargo build');
     rerender(
       <ToolCard
         item={item({ tool: 'read_file', args: '{"path":"src/main.rs"}' })}
       />,
     );
-    expect(screen.getByText('读取文件 · src/main.rs')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-kind-label')).toHaveTextContent('已读取');
+    // 文件芯片只显文件名，完整路径挂 title（参照 data-tool-file-name 截断 + title）
+    expect(screen.getByTestId('tool-file-name')).toHaveTextContent('main.rs');
+    expect(screen.getByTestId('tool-file-name')).toHaveAttribute('title', 'src/main.rs');
+    expect(screen.queryByTestId('tool-command')).not.toBeInTheDocument();
   });
 
-  it('ok 态完成对勾、无 summary 块（成功静默）', () => {
-    render(<ToolCard item={item({ status: 'ok' })} />);
-    expect(screen.getByText('✓')).toBeInTheDocument();
-    expect(screen.queryByText(/失败/)).not.toBeInTheDocument();
+  it('ok 态成功静默：无对勾、无状态文本，收起态不铺 summary', () => {
+    render(<ToolCard item={item({ status: 'ok', summary: 'ok-out' })} />);
+    expect(screen.queryByText('✓')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tool-status-label')).not.toBeInTheDocument();
+    expect(screen.queryByText('ok-out')).not.toBeInTheDocument();
   });
 
-  it('failed 态红显错误摘要（回放 summary 派生非空）', () => {
+  it('failed 态「执行失败」状态文本：红字点线下划线 + title 带错误摘要（失败不被折叠吞掉）', () => {
     render(<ToolCard item={item({ status: 'failed', summary: '命令返回非零' })} />);
-    expect(screen.getByText('失败')).toBeInTheDocument();
-    expect(screen.getByText('命令返回非零')).toBeInTheDocument();
+    const label = screen.getByTestId('tool-status-label');
+    expect(label).toHaveTextContent('执行失败');
+    expect(label).toHaveAttribute('data-status-kind', 'failed');
+    expect(label).toHaveAttribute('title', '命令返回非零');
+    expect(label.getAttribute('class')).toContain('text-[var(--error)]');
+    expect(label.getAttribute('class')).toContain('decoration-dotted');
+    // 收起态不铺错误摘要全文（悬浮 / 展开看详情——参照 statusTooltip）
+    expect(screen.queryByText('命令返回非零')).not.toBeInTheDocument();
   });
 
   it('held 确认挂起态：ask 显示"等待用户回答"、shell 显示"等待审批"，不渲染失败红标', () => {
@@ -88,23 +105,74 @@ describe('ToolCard 语义化', () => {
     expect(screen.queryByText('等待用户回答')).not.toBeInTheDocument();
   });
 
-  it('unknown 孤儿终态：中性灰"结果未记录"，不渲染 running 标记', () => {
-    // 回放层已把空名派生为可辨识标签（"文件操作 · a.rs"）——ToolCard 直接收派生标签
+  it('unknown 孤儿终态：中性灰"结果未记录"状态文本，不渲染 running 标记', () => {
+    // 回放层已把空名派生为可辨识标签（"文件操作 · a.rs"）——动作标签取分类段、
+    // 摘要文本取细节段（去重）
     render(
       <ToolCard item={item({ status: 'unknown', tool: '文件操作 · a.rs' })} />,
     );
-    expect(screen.getByText('结果未记录')).toBeInTheDocument();
-    expect(screen.getByText('文件操作 · a.rs')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-status-label')).toHaveTextContent('结果未记录');
+    expect(screen.getByTestId('tool-kind-label')).toHaveTextContent('文件操作');
+    expect(screen.getByTestId('tool-primary')).toHaveTextContent('a.rs');
+    expect(screen.getByTestId('tool-kind-label').className).not.toContain('gradient-text');
   });
 
-  it('全状态卡 hover 提边统一（审计 P3：failed 红边分支不再缺席 hover:border）', () => {
-    // 参照实现全状态卡 hover 均有 border-hover——此前三元只给 running/其余分支
+  it('行式摘要无卡盒：全状态（failed / ok / running）收起态均无描边与底色', () => {
+    const assertNoBox = () => {
+      const card = screen.getByTestId('tool-card');
+      expect(card.getAttribute('class')).toContain('flex-col');
+      expect(card.getAttribute('class')).not.toMatch(/\bborder\b|bg-\[/);
+      expect(screen.getByTestId('tool-card-head').getAttribute('class')).not.toMatch(
+        /\bborder\b|bg-\[/,
+      );
+    };
     const { rerender } = render(<ToolCard item={item({ status: 'failed', summary: 'boom' })} />);
-    expect(screen.getByTestId('tool-card').className).toContain('hover:border-[var(--border-hover)]');
+    assertNoBox();
     rerender(<ToolCard item={item({ status: 'ok' })} />);
-    expect(screen.getByTestId('tool-card').className).toContain('hover:border-[var(--border-hover)]');
+    assertNoBox();
     rerender(<ToolCard item={item({ status: 'running' })} />);
-    expect(screen.getByTestId('tool-card').className).toContain('hover:border-[var(--border-hover)]');
+    assertNoBox();
+  });
+
+  it('摘要行形态分流：搜索类「查找 {pattern}」、写入类带 +N / −N 增删计数', () => {
+    const { rerender } = render(
+      <ToolCard item={item({ tool: 'grep_files', args: '{"pattern":"TODO"}' })} />,
+    );
+    expect(screen.getByTestId('tool-kind-label')).toHaveTextContent('已搜索');
+    expect(screen.getByTestId('tool-query')).toHaveTextContent('查找 TODO');
+    rerender(
+      <ToolCard
+        item={{
+          ...item({
+            tool: 'write_file',
+            args: JSON.stringify({ path: 'a/b.txt', content: 'hello\nworld' }),
+          }),
+        }}
+      />,
+    );
+    expect(screen.getByTestId('tool-kind-label')).toHaveTextContent('已写入');
+    expect(screen.getByTestId('tool-file-name')).toHaveTextContent('b.txt');
+    const count = screen.getByTestId('tool-diff-count');
+    expect(count).toHaveTextContent('+2');
+    expect(count.textContent).not.toContain('−');
+  });
+
+  it('已识别工具族无 args（实时 started 事件不带参数）：只留动作标签，不回落「已执行 执行命令」式重复', () => {
+    render(<ToolCard item={item({ status: 'running', args: undefined })} />);
+    expect(screen.getByTestId('tool-kind-label')).toHaveTextContent('正在执行');
+    expect(screen.queryByTestId('tool-primary')).not.toBeInTheDocument();
+    expect(screen.queryByText('执行命令')).not.toBeInTheDocument();
+  });
+
+  it('键盘可达：行聚焦后 Enter / 空格切换展开（参照触发器 role=button + tabIndex）', async () => {
+    const user = userEvent.setup();
+    render(<ToolCard item={item({ args: '{"command":"ls"}' })} />);
+    const head = screen.getByTestId('tool-card-head');
+    head.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByTestId('tool-card-body')).toBeInTheDocument();
+    await user.keyboard(' ');
+    expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
   });
 
   it('MCP 工具来源徽标（审计 P3 #20）：标题后小字胶囊渲染 slug，非 MCP 工具不渲染', () => {
@@ -122,19 +190,17 @@ describe('ToolCard 语义化', () => {
   });
 });
 
-describe('ToolCard 运行中提示行与已中止终态（审计 P2 #5/#6）', () => {
-  it('shell running 卡渲染琥珀执行提示行（参照 tool-running 横条形态）', () => {
+describe('ToolCard 运行态与中断终态（参照实现 lgn / ci(status) 文案）', () => {
+  it('shell running：无沙箱提示横条（参照 lgn 无此形态——运行态由动作标签渐变承载）', () => {
     render(<ToolCard item={item({ status: 'running' })} />);
-    expect(screen.getByTestId('tool-card-running')).toBeInTheDocument();
-    expect(screen.getByTestId('tool-card-running')).toHaveTextContent('正在沙箱中执行');
-    // 渐变执行动词标题仍在（双通道：标题动词 + 卡底提示行）
-    expect(screen.getByText('正在执行命令')).toBeInTheDocument();
+    expect(screen.queryByTestId('tool-card-running')).not.toBeInTheDocument();
+    expect(screen.getByTestId('tool-kind-label')).toHaveTextContent('正在执行');
   });
 
-  it('非 shell running 卡不渲染沙箱提示行（渐变动词标题已承载运行反馈）', () => {
+  it('非 shell running 卡同样无提示横条（动作标签「正在读取」承载运行反馈）', () => {
     render(<ToolCard item={item({ status: 'running', tool: 'read_file' })} />);
     expect(screen.queryByTestId('tool-card-running')).not.toBeInTheDocument();
-    expect(screen.getByText('正在读取文件')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-kind-label')).toHaveTextContent('正在读取');
   });
 
   it('终态卡不渲染执行提示行', () => {
@@ -144,10 +210,11 @@ describe('ToolCard 运行中提示行与已中止终态（审计 P2 #5/#6）', (
     expect(screen.queryByTestId('tool-card-running')).not.toBeInTheDocument();
   });
 
-  it('aborted 终态：中性灰「已中止」pill（不再套"等待审批"误导措辞）', () => {
+  it('aborted 终态：状态文本「已停止」（参照 ci(status) 的 stopped 文案），不套"等待审批"误导措辞', () => {
     render(<ToolCard item={item({ status: 'aborted' })} />);
-    expect(screen.getByTestId('tool-abort-pill')).toBeInTheDocument();
-    expect(screen.getByTestId('tool-abort-pill')).toHaveTextContent('已中止');
+    const label = screen.getByTestId('tool-status-label');
+    expect(label).toHaveAttribute('data-status-kind', 'aborted');
+    expect(label).toHaveTextContent('已停止');
     expect(screen.queryByText('等待审批')).not.toBeInTheDocument();
     expect(screen.queryByText('等待用户回答')).not.toBeInTheDocument();
   });
@@ -311,24 +378,20 @@ describe('ToolCard 输出区（默认收起纯标题行——用户裁定"默认
     expect(screen.getByTestId('tool-card-output')).toHaveTextContent('编译完成');
   });
 
-  it('failed 卡收起态红块高调 + 复制入口；展开态输出块承载详情（红块隐藏防两显）', async () => {
+  it('failed 卡收起态只有状态文本（title 带摘要、无复制入口）；展开态结果段承载详情', async () => {
     const user = userEvent.setup();
-    const { rerender } = render(
-      <ToolCard item={item({ status: 'failed', summary: '命令返回非零' })} />,
-    );
-    // 收起态：红块显示错误摘要 + 复制钮可达（hover 显现形态恒挂载）
-    expect(screen.getByText('命令返回非零')).toBeInTheDocument();
-    const collapseCopy = screen.getAllByTestId('copy-btn').length;
-    expect(collapseCopy).toBeGreaterThanOrEqual(1);
-    // 展开态：输出块承载错误详情，红块隐藏（同文两显防护）
+    render(<ToolCard item={item({ status: 'failed', summary: '命令返回非零' })} />);
+    expect(screen.getByTestId('tool-status-label')).toHaveAttribute('title', '命令返回非零');
+    expect(screen.queryByTestId('copy-btn')).not.toBeInTheDocument();
     await user.click(screen.getByTestId('tool-card-head'));
     expect(screen.getByTestId('tool-card-output')).toHaveTextContent('命令返回非零');
+    // 全文只出现一次（收起态不铺红块——无同文两显）
     expect(screen.getAllByText('命令返回非零').length).toBe(1);
-    // 再收起：红块高调回归
+    // 结果段带复制钮
+    expect(screen.getAllByTestId('copy-btn').length).toBeGreaterThanOrEqual(1);
+    // 再收起：卡体撤除
     await user.click(screen.getByTestId('tool-card-head'));
     expect(screen.queryByTestId('tool-card-body')).not.toBeInTheDocument();
-    rerender(<ToolCard item={item({ status: 'failed', summary: '命令返回非零' })} />);
-    expect(screen.getAllByText('命令返回非零').length).toBe(1);
   });
 
   it('收起态纯标题行：无预览无复制入口（展开态输出块才有复制）', () => {
@@ -339,21 +402,21 @@ describe('ToolCard 输出区（默认收起纯标题行——用户裁定"默认
     expect(screen.queryByTestId('copy-btn')).not.toBeInTheDocument();
   });
 
-  it('输出块形态（展开后）：5 行钳制内部滚动（shell-output 数值），复制钮右上角', async () => {
+  it('shell 输出滚动盒（参照 ogn）：5 行高自跟随滚动（5lh）+ 等宽 pre + 段头复制钮', async () => {
     const user = userEvent.setup();
-    render(<ToolCard item={item({ summary: 'line1' })} />);
+    render(<ToolCard item={item({ args: '{"command":"ls"}', summary: 'line1' })} />);
     await user.click(screen.getByTestId('tool-card-head'));
-    const pre = screen.getByTestId('tool-card-output').querySelector('pre');
+    const box = screen.getByTestId('bash-output-scroll');
+    expect(box.getAttribute('class')).toContain('max-h-[5lh]');
+    expect(box.getAttribute('class')).toContain('overflow-y-auto');
+    const pre = box.querySelector('pre');
     expect(pre).not.toBeNull();
-    expect(pre!.className).toContain('max-h-[calc(8.5em+24px)]');
-    expect(pre!.className).toContain('overflow-auto');
-    expect(pre!.className).toContain('tool-code');
-    // 复制钮容器：absolute right/top 8px、z-1 同位
-    const slot = screen.getByTestId('tool-card-output').querySelector('.absolute');
-    expect(slot).not.toBeNull();
-    expect(slot!.className).toContain('right-2');
-    expect(slot!.className).toContain('top-2');
-    expect(slot!.className).toContain('z-[1]');
+    expect(pre!.className).toContain('whitespace-pre-wrap');
+    expect(pre!.className).toContain('font-mono');
+    // 自跟随标记（内容增长跟到底）
+    expect(box).toHaveAttribute('data-following', 'true');
+    // 输出段头带复制钮
+    expect(screen.getByTestId('tool-card-output').querySelectorAll('[data-testid="copy-btn"]').length).toBe(1);
   });
 
   it('输出块字数提示行（审计 P3 #19）：展开后「… 共 N 字」标注可得内容总量', async () => {
@@ -377,17 +440,24 @@ describe('ToolCard 输出区（默认收起纯标题行——用户裁定"默认
 });
 
 describe('ToolCard 响应结构化能力（shell exit 码 / diff 视图 / 截图）', () => {
-  it('shell ok 带 response.exitCode：头部「✓ exit N」安静行内（无退出码回落纯 ✓）', () => {
+  it('shell 带 response.exitCode：摘要行不出退出码，展开体输出段头标「输出 · exit N」', async () => {
+    const user = userEvent.setup();
     const { rerender } = render(
-      <ToolCard item={item({ response: { stdout: 'ok', stderr: '', exitCode: 0, timedOut: false } })} />,
+      <ToolCard item={item({ args: '{"command":"ls"}', summary: 'ok', response: { stdout: 'ok', stderr: '', exitCode: 0, timedOut: false } })} />,
     );
-    expect(screen.getByText('✓ exit 0')).toBeInTheDocument();
-    rerender(<ToolCard item={item({})} />);
-    expect(screen.getByText('✓')).toBeInTheDocument();
-    expect(screen.queryByText('✓ exit 0')).not.toBeInTheDocument();
+    // 参照实现摘要行无 ✓ / 退出码标记（成功静默）
+    expect(screen.queryByText('✓')).not.toBeInTheDocument();
+    expect(screen.queryByText(/exit 0/)).not.toBeInTheDocument();
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.getByTestId('tool-output-label')).toHaveTextContent('输出 · exit 0');
+    // 无 response（流式期）：段头回落纯「输出」
+    rerender(<ToolCard item={item({ id: 't-exit-2', args: '{"command":"ls"}', summary: 'ok' })} />);
+    expect(screen.getByTestId('tool-output-label')).toHaveTextContent('输出');
+    expect(screen.queryByText(/exit/)).not.toBeInTheDocument();
   });
 
-  it('shell failed 带 exitCode：红徽标「exit N」替代「失败」pill', () => {
+  it('shell failed 带 exitCode：状态文本「执行失败」+ 展开体输出段头带退出码', async () => {
+    const user = userEvent.setup();
     const first = render(
       <ToolCard
         item={{
@@ -396,12 +466,13 @@ describe('ToolCard 响应结构化能力（shell exit 码 / diff 视图 / 截图
         }}
       />,
     );
-    expect(screen.getByText('exit 101')).toBeInTheDocument();
-    expect(screen.queryByText('失败')).not.toBeInTheDocument();
+    expect(screen.getByTestId('tool-status-label')).toHaveTextContent('执行失败');
+    await user.click(screen.getByTestId('tool-card-head'));
+    expect(screen.getByTestId('tool-output-label')).toHaveTextContent('输出 · exit 101');
     first.unmount();
-    // 无 response（流式期）：回落「失败」pill
+    // 无 response（流式期）：同样只有状态文本
     render(<ToolCard item={item({ status: 'failed', summary: '非零退出' })} />);
-    expect(screen.getByText('失败')).toBeInTheDocument();
+    expect(screen.getByTestId('tool-status-label')).toHaveTextContent('执行失败');
   });
 
   it('write_file response.diff：展开体红绿 diff 行（add/del gutter 分类）且 content 块隐藏', async () => {

@@ -5,8 +5,9 @@
 // 渲染（虚拟化/贴底/骨架屏/错误横幅全继承）。
 // 头部 = 标签页形态（规格 4 参照：上圆角 tab 块 + 状态图标 + 子代理名 + 七态
 // 徽标 + × 关闭——状态元数据 subagentStatusMeta 单源复用 subagentStatus）。
-// 底部 = 状态条（规格 4 参照：快照 running 时「工作中 N 分 N 秒」1s tick 实时
-// 计时——useElapsedText 单源复用活跃胶囊 hook；终态不挂载零噪音）。
+// 运行态 = 消息流末尾的「工作中 N 分 N 秒」行（对齐参照实现：工作状态行是
+// 时间线的 loading slot 行、随流滚动——MessageList 按 running/runningSince 渲染；
+// 此前是面板底部固定条。终态不渲染零噪音）。
 // 悬挂 running 轮次头收尾挂快照状态前提（R2-I2）：子代理快照活跃
 // （queued/running/waitingForHuman/parked）时尾部 running 头是真实活动不收尾
 // （运行中打开面板的 F2 核心场景——与面板头"运行中"同屏一致）；快照终态
@@ -15,7 +16,6 @@
 // 更新）即收敛，无需重拉子会话事件。
 import { useMemo } from 'react';
 import { StatusGlyphIcon, subagentStatusMeta } from '@/components/subagentStatus';
-import { useElapsedText } from '@/components/SubagentActivityPill';
 import { MessageList } from '@/components/MessageList';
 import {
   closeDanglingRunningTurnHead,
@@ -55,8 +55,6 @@ export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
   const meta = subagentStatusMeta(props.snapshot?.status ?? 'unknown');
   // 头部名称：快照缺席（刷新态回读未完成/子会话无对应快照）时兜底剥前缀 id
   const name = props.snapshot?.name ?? props.childSessionId.replace(/^subagent-/, '');
-  // 底部状态条计时（快照 running 时挂载——hook 顶层调用条件在渲染层落地）
-  const elapsed = useElapsedText(props.snapshot?.createdAt ?? null);
   const running = props.snapshot?.status === 'running';
   return (
     <aside
@@ -119,37 +117,20 @@ export function SubagentSessionPanel(props: SubagentSessionPanelProps) {
           装载骨架/失败横幅/贴底滚全继承；loading 由 hook 承载；items 走收尾
           派生 displayItems——R2-I2 快照态前提） */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <MessageList items={displayItems} loading={loading} loadFailed={failed} />
+        {/* running 透传：子会话事件没有 run 起止行（轮次头是派生层按用户输入
+            补的隐式头）——末轮在途由快照状态注入，工具间隙不回落「已工作」；
+            runningSince = 快照 createdAt：流尾「工作中 N 分 N 秒」行的实时计时
+            源（对齐参照实现 loading slot 行——随流滚动，非面板底部固定条） */}
+        <MessageList
+          items={displayItems}
+          loading={loading}
+          loadFailed={failed}
+          running={running}
+          runningSince={
+            props.snapshot?.createdAt ? Date.parse(props.snapshot.createdAt) : undefined
+          }
+        />
       </div>
-      {/* 底部状态条（规格 4 参照）：快照 running 时「工作中 N 分 N 秒」1s tick
-          实时计时（旋转小环活动锚——与面板头运行中同屏一致）；终态不挂载 */}
-      {running ? (
-        <footer
-          className="flex shrink-0 items-center gap-2 border-t border-[var(--border)] px-4 py-1.5"
-          data-testid="subagent-panel-statusbar"
-        >
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2.5}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="shrink-0 text-[var(--doing)] motion-safe:animate-spin"
-            aria-hidden="true"
-          >
-            <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-          </svg>
-          <span
-            data-testid="subagent-panel-elapsed"
-            className="text-xs tabular-nums text-[var(--muted)]"
-          >
-            工作中 {elapsed}
-          </span>
-        </footer>
-      ) : null}
     </aside>
   );
 }
