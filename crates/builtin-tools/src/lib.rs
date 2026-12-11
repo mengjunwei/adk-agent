@@ -9,6 +9,7 @@ mod err;
 pub mod locks;
 pub mod probe;
 pub mod shell;
+pub mod web_fetch;
 
 #[cfg(feature = "screenshot")]
 pub mod screen;
@@ -19,6 +20,7 @@ pub use context::{WindowProvider, context_usage_tool};
 pub use locks::FileLocks;
 pub use probe::env_probe_tool;
 pub use shell::{ShellExecutor, ShellOutput, shell_tool};
+pub use web_fetch::{RedirectHop, WebFetchArgs, WebFetchOutput, WebFetcher, web_fetch_tool};
 
 #[cfg(feature = "screenshot")]
 pub use screen::{CaptureOutput, ScreenCapturer, screenshot_tool};
@@ -33,6 +35,10 @@ pub struct BuiltinConfig {
     pub root: PathBuf,
     pub governor: Arc<OutputGovernor>,
     pub shell: Option<Arc<dyn ShellExecutor>>,
+    /// web_fetch 抓取执行器：Some 时注册 web_fetch 工具（服务端进程直抓公网
+    /// URL → markdown → 小模型按 prompt 回答；SSRF 门与审批在实现方/包装层）。
+    /// None = 域配置关闭，工具缺席。
+    pub web_fetch: Option<Arc<dyn WebFetcher>>,
     /// 当前默认模型窗口提供者：Some 时注册 get_context_remaining 自查工具
     ///（serve 侧随模型解析更新；None=不注册，工具查询层不报错只缺席）。
     pub context_window_of: Option<WindowProvider>,
@@ -57,6 +63,9 @@ pub fn build_registry(cfg: BuiltinConfig) -> ToolRegistry {
     }
     if let Some(exec) = cfg.shell {
         reg.register(shell_tool(exec, cfg.governor.clone()));
+    }
+    if let Some(fetcher) = cfg.web_fetch {
+        reg.register(web_fetch_tool(fetcher, cfg.governor.clone()));
     }
     #[cfg(feature = "screenshot")]
     if let Some(cap) = cfg.capturer {

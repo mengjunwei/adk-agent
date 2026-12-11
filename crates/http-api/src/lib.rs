@@ -1,7 +1,9 @@
 //! axum REST+SSE 唯一入口：统一信封 / 错误码分段映射 / 审计协议 /
 //! egress 守卫 / Origin 白名单 / 健康探针（端点组于 Task 12 扩充）。
 pub mod audit;
-pub mod egress;
+// egress 守卫事实源下沉 util（web_fetch 等服务端域共用）；此处重导出保住
+// `crate::egress::` 既有调用面（providers/mcp_servers/egress 测试）零改动。
+pub use util::egress;
 pub mod envelope;
 pub mod error_map;
 pub mod middleware;

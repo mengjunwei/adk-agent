@@ -200,7 +200,7 @@ impl Rig {
 
     /// 模拟进程重启：同库同租户重建 gate（内存宽视图清零，等待表/决定镜像在库）
     /// + 同 runs/goals/sessions 重建 lifecycle（收尾记账面换新实例）。
-    /// 返回 (gate B, lifecycle B)。
+    ///   返回 (gate B, lifecycle B)。
     fn restart(&self) -> (Arc<approval::ApprovalGateImpl>, Arc<GoalLifecycle>) {
         let gate_b = Arc::new(approval::ApprovalGateImpl::new(self.db.clone(), self.tenant));
         gate_b
@@ -333,8 +333,8 @@ fn runner_factory_on(
 
 /// 指定 gate/lifecycle 的 worker 构造（重启面：worker B 挂 gate B + lifecycle B
 /// + **cfg.approval_service 同步换 gate B 的 service**——生产重启后 worker 装配
-/// 从新 gate 实例取 service；service 内部持有 gate 的内存 Tables，残留旧 gate
-/// 的 service 会让恢复扫描 has_decision 读到已死实例的宽 pending）。
+///   从新 gate 实例取 service；service 内部持有 gate 的内存 Tables，残留旧 gate
+///   的 service 会让恢复扫描 has_decision 读到已死实例的宽 pending）。
 fn make_worker_on(
     rig: &Rig,
     gate: Arc<approval::ApprovalGateImpl>,
