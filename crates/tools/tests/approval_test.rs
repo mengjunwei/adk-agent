@@ -127,8 +127,12 @@ impl ApprovalStore for MemApproval {
     }
 }
 
+/// 审批无超时（docs/approval-timeout-semantics.md）：桥 decide 无内建 deadline——
+/// 等待窗过后仍在等待、**不返回 Deny**、pending 行不被 cancel（它是 REST approve
+/// 回填的寻址事实源，cancel 会把挂起调用变成无法回填的孤儿）；决定到达才返回。
+/// 框架侧 `tool_confirmation_timeout` 到点 drop 本 future 并把调用转 held。
 #[tokio::test]
-async fn bridge_denies_and_cleans_pending_on_timeout() {
+async fn bridge_waits_past_any_timeout_without_denying() {
     let store = Arc::new(MemApproval::default());
     let ctx = ApprovalCtx {
         tenant_id: uuid::Uuid::now_v7(),
@@ -137,21 +141,38 @@ async fn bridge_denies_and_cleans_pending_on_timeout() {
         run_id: "run-1".into(),
     };
     let tenant = ctx.tenant_id;
-    let bridge = AdkConfirmationBridge::new(store.clone(), ctx, Duration::from_millis(20));
+    let bridge = AdkConfirmationBridge::new(store.clone(), ctx)
+        .with_poll_interval(Duration::from_millis(20));
     let req = adk_core::ToolConfirmationRequest::new(
         "shell",
         serde_json::json!({"cmd": "rm -rf /tmp/x"}),
     )
     .with_function_call_id("call-1");
-    let decision = bridge.decide(&req).await;
+    let handle = tokio::spawn(async move { bridge.decide(&req).await });
+    // 越过旧超时窗（20ms）留足余量：无内建 deadline——仍在等待
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
-        matches!(decision, Ok(ToolConfirmationDecision::Deny) | Err(_)),
-        "超时未决 → 拒绝/超时错误"
+        !handle.is_finished(),
+        "无内建 deadline：超时窗过后仍在等待，绝不自动 Deny"
     );
     assert_eq!(
         store.pending_count(tenant).await.unwrap_or(u64::MAX),
-        0,
-        "超时 Deny 后 cancel_pending 清理，无脏数据滞留"
+        1,
+        "等待行保留——不因时长 cancel（REST 回填的寻址事实源）"
+    );
+    // 用户决定到达 → 桥取走返回（不是超时拒绝）
+    store
+        .decide_by_call("call-1", ApprovalDecision::Approve { answer: None })
+        .await
+        .unwrap_or_else(|e| panic!("decide_by_call 失败: {e}"));
+    let decision = handle
+        .await
+        .unwrap_or_else(|e| panic!("桥任务 join 失败: {e}"))
+        .unwrap_or_else(|e| panic!("桥 decide 失败: {}", e.message));
+    assert_eq!(
+        decision,
+        ToolConfirmationDecision::Approve,
+        "决定到达才返回——绝不超时 Deny"
     );
 }
 
@@ -165,7 +186,7 @@ async fn ctx_injected_and_duplicate_call_id_upserted() {
         run_id: "run-1".into(),
     };
     let (tenant, session) = (ctx.tenant_id, ctx.session_id);
-    let bridge = AdkConfirmationBridge::new(store.clone(), ctx, Duration::from_secs(5))
+    let bridge = AdkConfirmationBridge::new(store.clone(), ctx)
         .with_poll_interval(Duration::from_millis(5));
     let req = adk_core::ToolConfirmationRequest::new("shell", serde_json::json!({"cmd": "ls"}))
         .with_function_call_id("call-1");
@@ -212,7 +233,7 @@ async fn decide_by_call_writes_and_bridge_takes_decision() {
         session_id: uuid::Uuid::now_v7(),
         run_id: "run-f1".into(),
     };
-    let bridge = AdkConfirmationBridge::new(store.clone(), ctx, Duration::from_secs(5))
+    let bridge = AdkConfirmationBridge::new(store.clone(), ctx)
         .with_poll_interval(Duration::from_millis(5));
     let req = adk_core::ToolConfirmationRequest::new("shell", serde_json::json!({"cmd": "rm"}))
         .with_function_call_id("call-f1");

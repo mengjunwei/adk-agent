@@ -142,7 +142,6 @@ async fn write_file_survives_attended_assembly_with_bridge() {
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-it".into(),
         },
-        Duration::from_secs(2),
     );
     let run_config = RunConfig {
         tool_confirmation_handler: Some(Arc::new(bridge) as Arc<dyn ToolConfirmationHandler>),

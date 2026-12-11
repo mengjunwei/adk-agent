@@ -174,6 +174,13 @@ function isSegmentWorkRow(row: RenderItem): boolean {
 function isErrorRow(row: RenderItem): boolean {
   return row.kind === 'single' && row.item.kind === 'run_error';
 }
+/** 用户输入行（消息行且 user 角色）——恒挂 'user' 落位角色：不进 content-col
+ *  （宽屏 2/3 列宽），气泡贴内容区右缘（用户裁定）。段中插入的用户行同规
+ *  （真机缺陷：挂起轮的用户行曾挂 history 被收窄进 2/3 列、又被折进整体块，
+ *  右对齐只到块内缘——「位置乱了」）。与 isSegmentWorkRow 的用户行分支互补。 */
+function isUserInputRow(row: RenderItem): boolean {
+  return row.kind === 'single' && row.item.kind === 'message' && row.item.role === 'user';
+}
 
 /** 「显示思考过程」关闭时的行滤（参照 k0 + lze）：每轮只留第一条思考行。滤在
  *  摘要组聚合之前——余下的工具行照常成组，不会因抽走思考而断成多组。 */
@@ -224,28 +231,40 @@ function segmentRows(
   const expanded = !!opts?.expandedSegs?.has(seg.key);
   // 有最新正文且非运行中才是可折叠形态（参照 collapsible 条件）
   const foldable = hasFinal && !running;
-  // 收起态历史区只留错误行（其余折进状态头）
-  const visible = (rows: RenderItem[]) => (!foldable || expanded ? rows : rows.filter(isErrorRow));
+  // 收起态历史区只留错误行与用户输入行（其余折进状态头）：用户输入不是工作
+  // 历史——不随块折叠（真机缺陷：挂起轮的用户消息折进历史后整行消失/被收窄）
+  const visible = (rows: RenderItem[]) =>
+    !foldable || expanded ? rows : rows.filter((r) => isErrorRow(r) || isUserInputRow(r));
   const placed: { row: RenderItem; role: SegWrap['role'] }[] = [];
   const place = (rows: RenderItem[], role: SegWrap['role']) => {
-    for (const row of rows) placed.push({ row, role });
+    for (const row of rows) {
+      // 用户输入行恒挂 'user' 落位角色：不进 content-col（宽屏 2/3 列宽），
+      // 气泡贴内容区右缘——段中插入的用户行同规（用户裁定：用户消息在最右边）
+      placed.push({ row, role: isUserInputRow(row) ? 'user' : role });
+    }
   };
   place(flowRows(seg.rows.slice(0, userCount)), 'user');
   // 展开态整体块（用户裁定「应该是一个整体块」）：状态头与折叠历史合成单个
   // 内嵌卡片（来源行 + 细分隔 + 工作过程）；收起态错误行恒显、留在块外；非折
-  // 叠形态（运行中/无最终正文）全量平铺不进块；运行中不出状态头（参照 _An）
+  // 叠形态（运行中/无最终正文）全量平铺不进块；运行中不出状态头（参照 _An）。
+  // 用户输入行切开整体块（气泡不进块——块内右对齐只到块内缘，须贴内容区右缘）：
+  // 块只收首个用户输入行之前的工作行，其后行平铺（用户行/历史行各按各的角色）
   const visibleBefore = visible(before);
-  if (foldable && expanded && visibleBefore.length > 0) {
+  const cut = visibleBefore.findIndex(isUserInputRow);
+  const blockRows = cut === -1 ? visibleBefore : visibleBefore.slice(0, cut);
+  const tailBefore = cut === -1 ? [] : visibleBefore.slice(cut);
+  if (foldable && expanded && blockRows.length > 0) {
     placed.push({
       // 键与收起态头行键区分（:open 后缀）：展开/收起换行重挂，行高量测不重套旧值
-      row: { kind: 'turnBlock', key: `${seg.key}:open`, head: seg.head, rows: visibleBefore },
+      row: { kind: 'turnBlock', key: `${seg.key}:open`, head: seg.head, rows: blockRows },
       role: 'head',
     });
   } else {
     if (!running)
       placed.push({ row: { kind: 'single', item: seg.head, key: seg.key }, role: 'head' });
-    place(visibleBefore, 'history');
+    place(blockRows, 'history');
   }
+  place(tailBefore, 'history');
   place(finalRows, 'final');
   place(visible(after), 'history');
   // 运行中：流尾工作状态行（参照实现 loading slot——主栏与子面板同形态）
@@ -404,6 +423,11 @@ function withImplicitTurnHeads(items: UiItem[], lastTurnRunning?: boolean): UiIt
           : {}),
     });
     out.push(...rows);
+    // 段末被显式轮次头截断时，截断点到下一段起点之间的显式轮（头 + 其后行）
+    // 原样拼回——否则通知轮之后的所有显式轮整段丢失（真机：审批卡所在的轮
+    // 整轮不渲染，页面只剩前两轮）
+    const next = starts[n + 1] ?? items.length;
+    if (end < next) out.push(...items.slice(end, next));
   });
   return out;
 }

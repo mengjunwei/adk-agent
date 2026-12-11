@@ -328,12 +328,36 @@ describe('deriveRenderItems 轮次模型派生（对齐参照实现 v4 轮次单
       ],
       { expandedSegs: new Set(['th1']) },
     );
-    // 段中用户输入（steer）同属历史，随 t1/t2 一并进块
-    expect(steered.map((r) => r.key)).toEqual(['u1', 'th1:open', 'a1', 'th1:actions']);
+    // 段中用户输入切开整体块（用户裁定：用户消息贴内容区右缘——气泡不进块，
+    // 块内右对齐只到块内缘）：块只收首个用户输入前的工作行，其后行平铺且用户行
+    // 恒挂 'user' 角色（不进 content-col 收窄列宽）
+    expect(steered.map((r) => r.key)).toEqual([
+      'u1',
+      'th1:open',
+      'u2',
+      't2',
+      'a1',
+      'th1:actions',
+    ]);
     const steeredBlock = steered[1];
     if (steeredBlock?.kind === 'turnBlock')
-      expect(steeredBlock.rows.map((r) => r.key)).toEqual(['t1', 'u2', 't2']);
-    expect(steered.map((r) => r.wrap?.gap)).toEqual(['none', 'text', 'text', 'text']);
+      expect(steeredBlock.rows.map((r) => r.key)).toEqual(['t1']);
+    expect(steered.map((r) => r.wrap?.role)).toEqual([
+      'user',
+      'head',
+      'user',
+      'history',
+      'final',
+      'final',
+    ]);
+    expect(steered.map((r) => r.wrap?.gap)).toEqual([
+      'none',
+      'text',
+      'text',
+      'text',
+      'text',
+      'text',
+    ]);
   });
 
   it('运行中的轮次不出状态头：全量展开 + 流尾工作状态行（参照 _An 仅完成后渲染）', () => {

@@ -130,6 +130,8 @@ impl AgentService {
         guard: &mut Option<SessionLeaseGuard>,
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
+        // 本 run 生命周期起点（审批清场的 created_at 收窄键——见 clear_pending_approvals）
+        let run_started_at = chrono::Utc::now();
         // ⓪ run 前预压缩（best-practices §3.5，尽力而为不阻断）：读 usage 种子 +
         //    字符估算，超阈值先摘要压缩落库再放行 runner。独立 resolve 一次拿窗口与
         //    provider（不改 assemble 签名；多一次三级解析查询，成本可接受）。
@@ -255,9 +257,15 @@ impl AgentService {
         // 返回即桥已退出、不会再产生新 pending，前置清场语义等价；清场失败仅告警，
         // 不影响 outcome 返回。挂起收尾（Held）例外：等待表条目是 REST approve 回填
         // 的寻址事实源，必须存活到回填后的 resume run（C2 修复——原实现 run 以
-        // interrupted 收尾即清场，前端回填永远 4101）
+        // interrupted 收尾即清场，前端回填永远 4101）。
+        // **只清本 run 的行**（兄弟互杀修复）：其它 run 挂起中、等用户决定的等待项
+        // 不得被顺手清掉——真机：两个待审批，批第一个后其 resume run 收尾把第二个
+        // 的行也取消了（整会话清场），第二个永远 4101。行的 run_id 维度不齐（shell
+        // 登记 ctx.invocation_id、桥登记 input.run_id），故双键：run_id 等于本 run
+        // 输入、或 created_at 在本 run 生命周期内（本 run 新登记的幽灵）。
         if !matches!(outcome, PumpOutcome::Held) {
-            self.clear_pending_approvals(tenant_id, session_id).await;
+            self.clear_pending_approvals(tenant_id, session_id, &input.run_id, run_started_at)
+                .await;
         }
         // ⑪ 三臂终态（每个终止形态只发一次终态 SSE）
         match outcome {
@@ -381,13 +389,19 @@ impl AgentService {
             lease: guard.take(),
         });
 
-        // 审批桥（REST approve 回填的轮询通道；未启用时工具确认走超时拒绝）
+        // 审批桥（REST approve 回填的轮询通道）
         // 治理审计接线（对账裁定项二）：RunConfig.audit 挂框架 AuditTrail——
         // governed path 自动记录每次工具决定（Allowed/Denied/ApprovalRequired）
         // 与审批决定（Approved/Rejected），经审计适配器落 audit_logs 表。
         // None（deps 未注入）= 审计旁路，行为不变。
         let mut run_config = adk_core::RunConfig {
             audit: self.deps().audit.clone(),
+            // 确认等待无超时拒绝（docs/approval-timeout-semantics.md）：框架对
+            // handler 的等待上限到点后 drop 等待 future，且在 approval_store 在场 +
+            // 默认 deny_on_confirmation_timeout=false 时把调用转 **held**（spec 3.3
+            // §7.3）——run 以等待收尾、等待行保留供 REST 回填，绝不自动拒绝。
+            // 该值只是"内联等多久再挂起"的窗口（生产 120s / 测试 30s）。
+            tool_confirmation_timeout: self.deps().approval_timeout,
             ..adk_core::RunConfig::default()
         };
         if let Some(store) = &self.deps().approvals {
@@ -401,7 +415,6 @@ impl AgentService {
                     session_id,
                     run_id: input.run_id.clone(),
                 },
-                self.deps().approval_timeout,
             );
             run_config.tool_confirmation_handler = Some(Arc::new(bridge));
             // 原生审批服务接入（审批链原生化对齐）：RunConfigBuilder::approval_service
@@ -450,15 +463,31 @@ impl AgentService {
         })
     }
 
-    /// run 收尾统一清场：取消本会话残留的审批 pending（桥超时 Deny 自带 cancel，此处
-    /// 兜底正常结束/异常终止/用户取消三条路上未走到确认回路的幽灵 pending，审查 I2）。
-    async fn clear_pending_approvals(&self, tenant_id: Uuid, session_id: Uuid) {
+    /// run 收尾统一清场：取消**本 run**残留的审批 pending（此处兜底正常结束/异常
+    /// 终止/用户取消三条路上未走到确认回路的幽灵 pending，审查 I2）。
+    ///
+    /// 收窄口径（兄弟互杀修复）：只动 ① run_id 等于本 run 输入的行（桥登记键）或
+    /// ② created_at 在本 run 生命周期内的行（shell/ask 以 invocation_id 登记，键
+    /// 维度不齐，用创建时间收窄）。其它 run 挂起中、等用户决定的等待项一律不动
+    /// （真机缺陷：批掉第一个审批后其 resume run 收尾把第二个还在等的行也取消，
+    /// 第二个永远 4101）。
+    async fn clear_pending_approvals(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        run_id: &str,
+        run_started_at: chrono::DateTime<chrono::Utc>,
+    ) {
         let Some(store) = &self.deps().approvals else {
             return;
         };
         match store.list_pending(tenant_id, Some(session_id)).await {
             Ok(pending) => {
                 for req in pending {
+                    let mine = req.run_id == run_id || req.created_at >= run_started_at;
+                    if !mine {
+                        continue;
+                    }
                     if let Err(e) = store.cancel_pending(&req.function_call_id).await {
                         tracing::warn!(
                             session_id = %session_id,

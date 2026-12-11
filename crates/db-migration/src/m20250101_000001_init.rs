@@ -1165,7 +1165,7 @@ fn create_session_events() -> TableCreateStatement {
             ColumnDef::new(SessionEvents::Kind)
                 .small_integer()
                 .not_null()
-                .check(Expr::col((SessionEvents::Table, SessionEvents::Kind)).between(1, 15)),
+                .check(Expr::col((SessionEvents::Table, SessionEvents::Kind)).between(1, 16)),
         )
         .col(
             ColumnDef::new(SessionEvents::Role)
@@ -1266,7 +1266,7 @@ async fn create_session_events_postgres(manager: &SchemaManager<'_>) -> Result<(
                session_id uuid NOT NULL,\
                tenant_id uuid NOT NULL,\
                ordinal bigint NOT NULL,\
-               kind smallint NOT NULL CHECK (kind BETWEEN 1 AND 15),\
+               kind smallint NOT NULL CHECK (kind BETWEEN 1 AND 16),\
                role smallint CHECK (role BETWEEN 1 AND 4),\
                agent_path varchar(128) NOT NULL DEFAULT '',\
                text text,\

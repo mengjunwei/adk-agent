@@ -1,12 +1,11 @@
 //! 审批域集成测试（Task 9 Step 1）：三层管线 / 常驻规则指纹失效 / 窄接口等待表 /
 //! ask_user 文本通道 / 宽接口 adk_core::ApprovalStore 转发面；审查修复轮补测：
 //! allow 尾巴元字符降级 / 遍历确定性不屏蔽指纹 allow / by_call 租户命名空间 /
-//! wait_answer 通道关闭 / 同 call_id 换 request_id 清旧条目 / TTL 惰性回收与
-//! by_call 索引清理。
+//! wait_answer 通道关闭 / 同 call_id 换 request_id 清旧条目 / 无 TTL（等待无
+//! 超时——过期样本存活到用户决定）。
 //! 夹具沿 audit_test.rs 惯例：临时文件 SQLite DSN（db-core 读写双池，内存库不可用）、
 //! 迁移建全表、内存等待表。
 use approval::{ApprovalGateImpl, Verdict};
-use sea_orm::{ConnectionTrait, Statement, Value};
 use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
 use uuid::Uuid;
 
@@ -476,8 +475,8 @@ async fn for_session_scopes_listing_and_decide() {
     );
     assert_eq!(
         gate.pending_count(tenant).await.ok().unwrap_or(0),
-        2,
-        "主实例计数不受视图影响"
+        1,
+        "取走即消费删行——主实例只剩未决的 call-b（共享等待表）"
     );
 }
 
@@ -936,7 +935,7 @@ async fn decide_by_call_writes_decision_and_bridge_takes_it() {
             .unwrap_or(true),
         "查无 call_id 回填幂等丢弃"
     );
-    // 活跃项按 call 键写回 → take_decision 取走 → run 收尾清场后迟到回填幂等 false
+    // 活跃项按 call 键写回 → take_decision 取走（取走即消费删行）
     assert!(
         gate.decide_by_call("call-f1", ApprovalDecision::Approve { answer: None })
             .await
@@ -951,10 +950,11 @@ async fn decide_by_call_writes_decision_and_bridge_takes_it() {
         ),
         "桥轮询取到按 call 键写回的决定"
     );
-    // 决定已取走即桥退出；run 收尾 clear_pending_approvals 清场（cancel_pending）
-    assert!(
-        gate.cancel_pending("call-f1").await.ok().unwrap_or(false),
-        "run 收尾清场命中"
+    // 决定已取走即消费删行——不再以未决形态回流收件箱（复活循环防线）
+    assert_eq!(
+        gate.pending_count(tenant).await.ok().unwrap_or(1),
+        0,
+        "take 消费后行出表"
     );
     assert!(
         !gate
@@ -962,7 +962,7 @@ async fn decide_by_call_writes_decision_and_bridge_takes_it() {
             .await
             .ok()
             .unwrap_or(true),
-        "清场后迟到回填幂等丢弃（4101 同形）"
+        "消费后迟到回填幂等丢弃（4101 同形）"
     );
 }
 
@@ -1006,11 +1006,10 @@ async fn session_view_decide_by_call_rejects_cross_session() {
     );
 }
 
-/// 等待表容量上限（ledger ⑦）：超过 WAITING_CAP 的登记被写入期拒绝；TTL 惰性回收
-/// 路径见 expire_stale_reclaims_over_ttl_pending_and_call_index（created_at 为 pub
-/// 字段，过期样本可直接构造，容量与 TTL 走同一把 record_pending 锁内清理）。
+/// 等待表容量上限（无 TTL 后的唯一无界增长防线，docs/approval-timeout-semantics.md）：
+/// 超过 WAITING_CAP 的登记被写入期拒绝。
 #[tokio::test]
-async fn waiting_table_ttl_and_cap() {
+async fn waiting_table_cap() {
     let (gate, tenant, session) = setup().await;
     // 前 512 条（不同 call_id，不触发 upsert 替换）逐一成功；第 513 条起被拒
     for i in 0..513 {
@@ -1029,12 +1028,11 @@ async fn waiting_table_ttl_and_cap() {
     assert_eq!(count, 512, "表内条目数封顶 512");
 }
 
-/// TTL 惰性回收（审查修复轮 M-1）：created_at 是契约面 pub 字段——回拨超
-/// WAITING_TTL（15min）的过期样本直接登记；下一次 record_pending 写入期 expire_stale
-/// 回收。断言等待表出表（迟到 decide 幂等 false、pending_count 只剩新鲜项）与
-/// by_call 索引同步清理（take_decision 对过期 call_id 落空），且新鲜项不受波及。
+/// 无 TTL（审批不超时——docs/approval-timeout-semantics.md）：超"旧 TTL 窗"的
+/// 样本不再被惰性回收/自动拒绝——一直存活到用户决定被 take 消费。真机缺陷回归：
+/// 15 分钟后点"允许执行"全部 4101（TTL 已自动拒绝清行）。
 #[tokio::test]
-async fn expire_stale_reclaims_over_ttl_pending_and_call_index() {
+async fn no_ttl_stale_pending_survives_until_decided() {
     let (gate, tenant, session) = setup().await;
     let mut stale = pending_req(tenant, session, "call-stale");
     stale.created_at = chrono::Utc::now() - chrono::Duration::minutes(16);
@@ -1042,34 +1040,37 @@ async fn expire_stale_reclaims_over_ttl_pending_and_call_index() {
         .await
         .ok()
         .unwrap_or_else(|| panic!("过期样本登记失败"));
-    // 写入期惰性回收触发点：登记一条新鲜项，过期条目随本次 expire_stale 出表
+    // 再登记一条新鲜项：写入期不再顺手回收旧样本（旧实现此处触发 expire_stale）
     let fresh = pending_req(tenant, session, "call-fresh");
     gate.record_pending(fresh.clone())
         .await
         .ok()
         .unwrap_or_else(|| panic!("新鲜项登记失败"));
-    // 等待表回收：过期条目不可回填（迟到 decide 幂等丢弃）、计数只剩新鲜项
+    // 旧样本仍在场：可回填（不因时长 4101）、计数两条
     assert!(
-        !gate
-            .decide(stale.request_id, ApprovalDecision::Approve { answer: None })
+        gate.decide(stale.request_id, ApprovalDecision::Approve { answer: None })
             .await
             .ok()
-            .unwrap_or(true),
-        "超 TTL 条目已被回收，迟到回填幂等丢弃"
+            .unwrap_or(false),
+        "超时长样本仍可回填——审批等待无超时"
     );
     assert_eq!(
-        gate.pending_count(tenant).await.ok().unwrap_or(2),
-        1,
-        "过期条目出表，仅剩新鲜项"
+        gate.pending_count(tenant).await.ok().unwrap_or(0),
+        2,
+        "旧样本未被回收（无 TTL）"
     );
-    // by_call 索引同步清理：过期条目的 call_id 轮询不到任何决定
+    // 消费即删行：take 取到决定且行随之出表
     assert!(
-        gate.take_decision("call-stale")
-            .await
-            .ok()
-            .flatten()
-            .is_none(),
-        "by_call 索引随条目回收一并清理"
+        matches!(
+            gate.take_decision("call-stale").await.ok().flatten(),
+            Some(ApprovalDecision::Approve { answer: None })
+        ),
+        "迟到决定被 take 消费"
+    );
+    assert_eq!(
+        gate.pending_count(tenant).await.ok().unwrap_or(0),
+        1,
+        "取走即消费删行"
     );
     // 新鲜项不受波及：正常回填成功
     assert!(
@@ -1077,7 +1078,7 @@ async fn expire_stale_reclaims_over_ttl_pending_and_call_index() {
             .await
             .ok()
             .unwrap_or(false),
-        "新鲜项不受惰性回收波及"
+        "新鲜项不受波及"
     );
 }
 
@@ -1120,11 +1121,11 @@ async fn record_pending_keeps_decided_entry_on_same_call_re_register() {
         ApprovalDecision::Approve { answer: None },
         "resume 重登记不得清除已回填未消费的决定"
     );
-    // 计数不增（新登记被放弃，无第二条）
+    // 重登记不产生第二条（已决保留分支放弃新登记）；take 消费后行随之出表
     assert_eq!(
-        gate.pending_count(tenant).await.ok().unwrap_or(2),
-        1,
-        "已决保留语义下重登记不产生第二条"
+        gate.pending_count(tenant).await.ok().unwrap_or(1),
+        0,
+        "取走即消费删行——已决保留分支未产生第二条"
     );
 }
 
@@ -1157,87 +1158,4 @@ async fn record_pending_undecided_entry_still_replaces() {
         .unwrap_or(false),
         "新条目活跃可回填"
     );
-}
-
-// ---------------------------------------------------------------------------
-// 超时终态扫描（后端联动批 6）：expire_due_rows——TTL 到期未决行写 Deny 决定
-// + 删行 + 返回送达面；未到期行与已决行不动
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn expire_due_rows_denies_and_removes_stale_pending() {
-    let (gate, tenant, session) = setup().await;
-    // 三行先登记（record_pending 首步的写入期惰性回收会删"登记时刻即过期"的行
-    // ——过期态在全部登记完成后再注入，绕开惰性回收）
-    for call in ["call-expired", "call-fresh", "call-decided"] {
-        ApprovalStore::record_pending(&gate, pending_req(tenant, session, call))
-            .await
-            .unwrap_or_else(|e| panic!("登记失败: {e}"));
-    }
-    // 已决行：写决定（Approve——已决保护，扫描不动）
-    ApprovalStore::decide_by_call(
-        &gate,
-        "call-decided",
-        ApprovalDecision::Approve { answer: None },
-    )
-    .await
-    .unwrap_or_else(|e| panic!("decide 失败: {e}"));
-    // 过期态注入：expired/decided 两行拨旧至 16 分钟前（参数绑定形态——与查询侧
-    // 绑定同形，字符串比较才可比）；fresh 行保持现在
-    for call in ["call-expired", "call-decided"] {
-        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(16 * 60);
-        let stmt = Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Sqlite,
-            "UPDATE approval_pending SET created_at = ?1 WHERE function_call_id = ?2",
-            [
-                Value::ChronoDateTimeUtc(Some(cutoff)),
-                Value::String(Some(call.into())),
-            ],
-        );
-        gate.db_for_test()
-            .conn()
-            .execute_raw(stmt)
-            .await
-            .unwrap_or_else(|e| panic!("拨旧失败: {e}"));
-    }
-
-    let expired = gate
-        .expire_due_rows()
-        .await
-        .unwrap_or_else(|e| panic!("expire_due_rows 失败: {e}"));
-
-    // 送达面恰一条（过期未决行）
-    assert_eq!(expired.len(), 1, "恰送达过期未决行一条：{expired:?}");
-    let hit = &expired[0];
-    assert_eq!(hit.function_call_id, "call-expired");
-    assert_eq!(hit.session_id, session);
-    assert!(hit.reason.contains("timeout"), "reason 携带超时语义：{}", hit.reason);
-
-    // Deny 决定已写（决定面送达——工具/ask 等待者可消费自动继续）
-    let taken = ApprovalStore::take_decision(&gate, "call-expired")
-        .await
-        .unwrap_or_else(|e| panic!("take 失败: {e}"));
-    match taken {
-        Some(ApprovalDecision::Deny { reason }) => {
-            assert!(reason.contains("timeout"), "Deny reason 语义：{reason}");
-        }
-        other => panic!("应为 Deny 决定，实际 {other:?}"),
-    }
-
-    // 行面收敛：三行全保留（写决定不删行——决定面是等待者的取走面；行终局
-    // 清理归 cancel_pending/run 收尾/惰性回收既有面）
-    let listed = ApprovalStore::list_pending(&gate, tenant, Some(session))
-        .await
-        .unwrap_or_else(|e| panic!("list 失败: {e}"));
-    let call_ids: Vec<_> = listed.iter().map(|r| r.function_call_id.as_str()).collect();
-    assert_eq!(call_ids.len(), 3, "三行全保留：{call_ids:?}");
-
-    // 重复扫描：expired 行 take 后决定位已清（回未决 + 过期）→ 再次 Deny 写入
-    // 送达；已决行（decided）与活跃行不重复送达——每轮只对"过期且未决"行行动
-    let again = gate
-        .expire_due_rows()
-        .await
-        .unwrap_or_else(|e| panic!("expire_due_rows 失败: {e}"));
-    assert_eq!(again.len(), 1, "重复扫描只送达到期未决行：{again:?}");
-    assert_eq!(again[0].function_call_id, "call-expired");
 }

@@ -101,13 +101,14 @@ async fn applied_migration_version_recorded() {
     // 修复留痕）；subagent 追加更新为 4；skill 追加 m20261206_000004_skill 更新为 5；
     // fork 追加 m20261206_000005_subagent_fork 更新为 6；
     // 等待表落库追加 m20261208_000001_approval_pending 更新为 7；
-    // goal 活跃时长计量追加 m20261208_000002_goal_time 更新为 8
+    // goal 活跃时长计量追加 m20261208_000002_goal_time 更新为 8；
+    // kind 值域扩展追加 m20261210_000001_event_kind_range 更新为 9
     assert_eq!(
-        applied, 8,
-        "恰好八个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
+        applied, 9,
+        "恰好九个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
          m20251206_000002_board + m20261206_000003_subagent + m20261206_000004_skill + \
          m20261206_000005_subagent_fork + m20261208_000001_approval_pending + \
-         m20261208_000002_goal_time）"
+         m20261208_000002_goal_time + m20261210_000001_event_kind_range）"
     );
 }
 
@@ -155,5 +156,36 @@ async fn sqlite_unique_index_and_composite_pk_present() {
     assert!(
         pk_tail.contains("session_id") && pk_tail.contains("ordinal"),
         "session_events 复合主键须为 (session_id, ordinal)：{ddl}"
+    );
+}
+
+#[tokio::test]
+async fn session_events_kind_accepts_approval_resolved_16() {
+    // approval_resolved 终态行落库修复（m20261210_event_kind_range）：kind 值域
+    // 1..16。真机缺陷回归——CHECK 留在 1..15 时 kind=16（EventKind::
+    // APPROVAL_RESOLVED）恒被拒（"数据库错误"），审批终态行永远写不进、回放
+    // 侧交互卡永远回退"等待审批"误导态。
+    let Ok(db) = db_core::Database::test_sqlite().await else {
+        panic!("夹具失败")
+    };
+    let Ok(()) = migrate(&db).await else {
+        panic!("迁移失败")
+    };
+    let ddl = table_sql(db.conn(), "session_events").await;
+    assert!(
+        ddl.to_uppercase().contains("1 AND 16"),
+        "session_events.kind 值域必须含 16：{ddl}"
+    );
+    let insert_16 = "INSERT INTO session_events (session_id, tenant_id, ordinal, kind, role, agent_path, text, created_at) \
+         VALUES ('s1', 't1', 1, 16, 3, '', '已允许执行', '2026-12-10T00:00:00Z');";
+    assert!(
+        db.conn().execute_unprepared(insert_16).await.is_ok(),
+        "kind=16（approval_resolved）必须可落库"
+    );
+    let insert_17 = "INSERT INTO session_events (session_id, tenant_id, ordinal, kind, role, agent_path, text, created_at) \
+         VALUES ('s1', 't1', 2, 17, 3, '', 'x', '2026-12-10T00:00:00Z');";
+    assert!(
+        db.conn().execute_unprepared(insert_17).await.is_err(),
+        "kind=17 仍必须被值域拒绝（上界 16）"
     );
 }

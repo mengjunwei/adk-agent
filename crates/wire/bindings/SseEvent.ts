@@ -38,7 +38,8 @@ size: bigint,
  */
 fileId: string, } | { "type": "steer_accepted", note: string, } | { "type": "goal_updated", goal: GoalSnapshot, } | { "type": "board_message_arrived", fromSession: string, channel: string, preview: string, } | { "type": "subagent_started", subagent: SubagentSnapshot, } | { "type": "subagent_running", subagent: SubagentSnapshot, } | { "type": "subagent_finished", subagent: SubagentSnapshot, } | { "type": "subagent_waiting_approval", subagent: SubagentSnapshot, } | { "type": "approval_resolved", functionCallId: string, tool: string, 
 /**
- * 终态类别：本批恒 "timeout"（枚举串前向兼容——后续 approved/denied
- * 显式终态扩展时旧客户端未知值忽略）
+ * 终态类别："approved"（允许执行）/ "denied"（拒绝——note 即拒绝理由）
+ * / "answered"（ask 文本回答——正文在同名落库行 text）。枚举串前向兼容：
+ * 旧客户端未知值忽略
  */
 outcome: string, };

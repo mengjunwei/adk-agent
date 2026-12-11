@@ -49,6 +49,56 @@ export type InteractionType = 'ask' | 'exec';
 /** 终局决定：已回答（ask）/ 已允许 / 已拒绝。 */
 export type InteractionDecision = 'answered' | 'allowed' | 'denied';
 
+/**
+ * approval_resolved 终态行/事件的 outcome → 交互卡落定参数（实时与回放同源）。
+ * outcome 词表（wire ApprovalResolved）："approved" / "denied" / "answered"；
+ * "timeout" 为旧 TTL 语义（存量行回放兼容——超时自动拒绝）。unknown 值前向
+ * 兼容按 denied 收口（保守：不再亮按钮）。
+ */
+export function settledOfOutcome(
+  outcome: string,
+  tool: string,
+  text: string,
+): {
+  decision: InteractionDecision;
+  answer: string;
+  resultSummary: string;
+  resultIsError: boolean;
+} {
+  switch (outcome) {
+    case 'approved':
+      return {
+        decision: 'allowed',
+        answer: '',
+        resultSummary: text || '已允许执行',
+        resultIsError: false,
+      };
+    case 'answered':
+      return {
+        decision: 'answered',
+        answer: text,
+        resultSummary: text || '已回答',
+        resultIsError: false,
+      };
+    case 'denied':
+      return {
+        decision: 'denied',
+        answer: '',
+        resultSummary: text || '已拒绝',
+        resultIsError: true,
+      };
+    default:
+      // timeout（存量行）/ 未知值：超时自动拒绝语义文案
+      return {
+        decision: 'denied',
+        answer: '',
+        resultSummary:
+          text || (tool === ASK_USER_TOOL ? '等待回答超时，已自动继续' : '审批超时，已自动拒绝'),
+        resultIsError: true,
+      };
+  }
+}
+
 /** 「总是允许」前缀建议（后端联动批 1：ApprovalRequested.suggestions 元素同形——
  * wire ApprovalSuggestion camelCase）。tokens 为词级前缀候选，runsScripts 警示
  * 前缀会执行项目脚本。 */

@@ -38,13 +38,12 @@ const ACTION_DENY: i16 = 0;
 const ACTION_ASK: i16 = 1;
 const ACTION_ALLOW: i16 = 2;
 
-/// 等待表 TTL：超过此时长的 pending 在下一次写入时惰性回收（防幽灵条目长期滞留——
-/// 桥超时自带 cancel_pending 与 run 收尾清场之外的第三道兜底，ledger ⑦）。落库形态
-/// 为写入期惰性删行（approval_pending.created_at 查询过滤 + DELETE）。
-/// 与桥轮询超时的双层互补语义集中说明见 `docs/approval-timeout-semantics.md`。
-const WAITING_TTL_SECS: i64 = 15 * 60;
 /// 等待表容量上限（全实例租户面）：超过即拒绝新登记（Invalid）——无界等待表是
 /// 内存放大面。落库形态为 COUNT 过滤（approval_pending 表，租户维度）。
+///
+/// 无 TTL（审批不超时语义，见 `docs/approval-timeout-semantics.md`）：等待项一直
+/// 存活到用户决定被 take 消费、或 run 收尾/显式取消清理——不因时长自动拒绝。
+/// 容量上限是唯一的无界增长防线。
 const WAITING_CAP: usize = 512;
 
 /// scope=0（常驻/用户级）规则的 session 哨兵值（规范 12：NULL 免检会令唯一约束对
@@ -460,10 +459,14 @@ impl ApprovalGateImpl {
             }
         }
         // 窄等待表兜底并入（库读——submit 失败/服务未装配的兜底形态，以及宽面
-        // 重启丢失后挂起审批的前端卡兜底；covered_calls 仍为宽面覆盖标记）
+        // 重启丢失后挂起审批的前端卡兜底；covered_calls 仍为宽面覆盖标记）。
+        // **只列未决行**（decision_json IS NULL）：已写决定未消费的行是"回填中"
+        // 状态，列出去会让前端恢复再次点亮审批按钮（复活循环）；已决行的终态
+        // 由 approval_resolved 落库行/SSE 事件表达。
         let rows = db_entities::approval_pending::Entity::find()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_pending::Column::SessionId.eq(session_id))
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
             .all(self.inner.db.conn())
             .await
             .map_err(db_err)?;
@@ -809,127 +812,28 @@ impl ApprovalGateImpl {
     }
 
 
-/// 等待表 TTL 惰性回收（库形态，ledger ⑦）：created_at 超过 WAITING_TTL_SECS 的
-/// 行连同 ask 文本通道一并移除（sender drop → wait_answer 收 Closed）。写入期
-/// 调用（record_pending 首步）；两步 SELECT/DELETE 之间的窗口只影响通道关闭时点。
-async fn expire_stale_rows(&self) -> AppResult<()> {        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(WAITING_TTL_SECS);
-        let stale = db_entities::approval_pending::Entity::find()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
-            .filter(db_entities::approval_pending::Column::CreatedAt.lt(cutoff))
-            .all(self.inner.db.conn())
-            .await
-            .map_err(db_err)?;
-        if stale.is_empty() {
-            return Ok(());
-        }
-        {
-            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-            for row in &stale {
-                t.answer_channels.remove(&row.id);
-            }
-        }
-        db_entities::approval_pending::Entity::delete_many()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
-            .filter(db_entities::approval_pending::Column::CreatedAt.lt(cutoff))
-            // 已决保护（评审 I1）：TTL 回收不得物理删除已回填未消费的行（C2③
-            // "早到回填不丢"在 TTL 形态同样成立——删行即丢决定）
-            .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
-            .exec(self.inner.db.conn())
-            .await
-            .map_err(db_err)?;
-        Ok(())
-    }
 }
 
 /// 契约 C 窄接口：record_pending 登记（等待表落库 + function_call_id 唯一约束，
-/// upsert 幂等）、list_pending 列举、take_decision 审批桥轮询取回填、decide REST
-/// 回填、pending_count 计数、cancel_pending run 结束/桥超时清理（供
+/// upsert 幂等）、list_pending 列举、take_decision 审批桥/工具重入取回填、decide
+/// REST 回填、pending_count 计数、cancel_pending 生命周期清理（供
 /// tools::AdkConfirmationBridge 消费，装进 AgentDeps.approvals）。
 ///
 /// 等待表持久化批：全方法走 `approval_pending` 表（重启恢复面——REST 回填与工具
-/// 重入对重启前登记的 pending 仍生效）。回填/取走均为单行条件 UPDATE（CAS）：
-/// 写决定 `WHERE decision_json IS NULL`（已决幂等 false）、取决定
-/// `WHERE decision_json IS NOT NULL`（二次 None 幂等）——行级原子防重复消费。
-/// 超时终态扫描结果（后端联动批 6）：TTL 到期未决行的送达面——域层写 Deny 决定
-/// （超时自动拒绝，模型侧自动继续），装配层拿行发 SSE 超时事件 + 落 transcript 行
-/// + wake 停靠轮。
-#[derive(Debug, Clone)]
-pub struct ExpiredApproval {
-    pub session_id: Uuid,
-    /// function_call_id（SSE 事件与前端交互卡寻址统一键）
-    pub function_call_id: String,
-    pub tool: String,
-    /// 超时自动拒绝语义文案（模型可见 reason——与事件 outcome=timeout 同源）
-    pub reason: String,
-}
-
-impl ApprovalGateImpl {
-    /// 超时终态扫描（后端联动批 6，装配层周期任务消费）：TTL 到期的**未决**行
-    /// 逐个写 Deny 决定（`decide_by_call` CAS——"审批超时，已自动拒绝"语义：
-    /// 桥轮询窗内的工具/ask 等待者经 take_decision 取走自动继续；停靠轮经恢复
-    /// 轮消费）。**行保留**（decision_json 非 NULL——等待者取走的决定面），
-    /// 已决行与未到期行不动；行终局清理归既有面（cancel_pending / run 收尾 /
-    /// 写入期惰性回收的已决保护）。
-    ///
-    /// 与 [`Self::expire_stale_rows`]（写入期惰性回收，已决保护保留）互补：
-    /// 本方法把"静默删行"升级为"超时决定 + 事件面送达"；两者条件重叠无害
-    /// （本方法先行的行已删、写过的行已决——惰性回收天然跳过）。
-    ///
-    /// 单行决定失败（并发取走/清理——CAS false）跳过不删不报（行归既有清理面）；
-    /// 查询失败透传（装配层任务 warn 兜底）。
-    pub async fn expire_due_rows(&self) -> AppResult<Vec<ExpiredApproval>> {
-        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(WAITING_TTL_SECS);
-        let stale = db_entities::approval_pending::Entity::find()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
-            .filter(db_entities::approval_pending::Column::CreatedAt.lt(cutoff))
-            .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
-            .all(self.inner.db.conn())
-            .await
-            .map_err(db_err)?;
-        let mut expired = Vec::new();
-        for row in stale {
-            let reason = if row.tool == "ask_user" {
-                "等待回答超时，已自动继续（timeout auto-continue）".to_string()
-            } else {
-                "审批超时，已自动拒绝（timeout auto-deny）".to_string()
-            };
-            let decision = ApprovalDecision::Deny { reason: reason.clone() };
-            match ApprovalStore::decide_by_call(self, &row.function_call_id, decision).await {
-                Ok(true) => {
-                    // 决定已送达（CAS 命中）→ **行保留**（decision_json 非 NULL）：
-                    // 桥轮询窗内的等待者经 take_decision 取走消费（take 清决定位，
-                    // 行回未决后由既有清场面——cancel_pending/run 收尾/惰性回收——
-                    // 收口）；ask 文本通道关闭（sender drop → wait_answer 收 Closed
-                    // ——ask 超时的等待者同步解除挂起）
-                    {
-                        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-                        t.answer_channels.remove(&row.id);
-                    }
-                    expired.push(ExpiredApproval {
-                        session_id: row.session_id,
-                        function_call_id: row.function_call_id,
-                        tool: row.tool,
-                        reason,
-                    });
-                }
-                Ok(false) => {
-                    // 并发取走/已清场：跳过（行归既有清理面——写入期惰性回收/取消）
-                }
-                Err(e) => {
-                    tracing::warn!(call_id = %row.function_call_id, error = %e, "超时 Deny 写入失败（本行跳过，下轮重扫）");
-                }
-            }
-        }
-        Ok(expired)
-    }
-}
+/// 重入对重启前登记的 pending 仍生效）。回填为单行条件 UPDATE（CAS 写决定
+/// `WHERE decision_json IS NULL`，已决幂等 false）；取决定为单行条件 DELETE
+/// （`WHERE decision_json IS NOT NULL`，取走即消费删行、二次 None 幂等）——行级
+/// 原子防重复消费。
+///
+/// 无超时（审批挂起语义，`docs/approval-timeout-semantics.md`）：未决行一直存活
+/// 到用户决定被 take 消费，或 run 收尾/显式 cancel_pending 清理——不因时长自动
+/// 拒绝。`adk_core::RunConfig` 的 `approval_store` + 默认
+/// `deny_on_confirmation_timeout=false` 让框架侧确认等待超时后同样转 held
+/// （spec 3.3 §7.3），与本表语义一致。
 
 #[async_trait::async_trait]
 impl ApprovalStore for ApprovalGateImpl {
     async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()> {
-        // TTL 惰性回收（ledger ⑦）：写入期统一清理过期行（桥超时自带 cancel 与
-        // run 收尾清场之外的第三道兜底）
-        self.expire_stale_rows().await?;
         let conn = self.inner.db.conn();
         let existing = db_entities::approval_pending::Entity::find_by_id(req.request_id)
             .one(conn)
@@ -1046,8 +950,10 @@ impl ApprovalStore for ApprovalGateImpl {
     async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>> {
         // trait 签名只带 call_id，按实例租户过滤（与登记侧 req.tenant_id 一致：
         // 实例单租户构造，for_session 视图 record_pending 亦强制归属同一租户）。
-        // CAS 取走：决定行内 Some → NULL 单行条件 UPDATE，受影响 0 行（并发已取走）
-        // → None 幂等；行保留为未决（TTL/cancel 清理）——取走幂等（二次 None）。
+        // CAS 取走即消费删行：决定行内 Some → DELETE（`WHERE decision_json IS NOT
+        // NULL`），受影响 0 行（并发已取走/行已清）→ None 幂等。取走后行必须消失——
+        // 旧实现"清决定位保留行"会让已消费行以未决形态重新出现在收件箱，前端恢复
+        // 再次点亮审批按钮（点允许→刷新→又是按钮的复活循环，真机实证）。
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
@@ -1065,15 +971,7 @@ impl ApprovalStore for ApprovalGateImpl {
             row.decision_json.as_deref().unwrap_or_default(),
         )
         .map_err(|e| AppError::Internal(format!("Approval decision corrupted: {e}")))?;
-        let res = db_entities::approval_pending::Entity::update_many()
-            .col_expr(
-                db_entities::approval_pending::Column::DecisionJson,
-                Expr::value(Option::<String>::None),
-            )
-            .col_expr(
-                db_entities::approval_pending::Column::DecidedAt,
-                Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
-            )
+        let res = db_entities::approval_pending::Entity::delete_many()
             .filter(db_entities::approval_pending::Column::Id.eq(row.id))
             .filter(db_entities::approval_pending::Column::DecisionJson.is_not_null())
             .exec(conn)
@@ -1082,6 +980,14 @@ impl ApprovalStore for ApprovalGateImpl {
         if res.rows_affected == 0 {
             return Ok(None); // 并发已被取走（多实例/同实例竞态）：二次 None 幂等
         }
+        // 行已消费：ask 文本通道随之关闭（与 cancel_pending 同款——sender drop →
+        // wait_answer 收 Closed，防通道悬挂）
+        self.inner
+            .tables
+            .lock()
+            .map_err(|_| lock_err())?
+            .answer_channels
+            .remove(&row.id);
         Ok(Some(decision))
     }
 
@@ -1172,10 +1078,11 @@ impl ApprovalStore for ApprovalGateImpl {
             .map_err(db_err)
     }
 
-    /// run 结束/桥超时后清理 pending（防脏数据滞留）；行删除 + ask 文本通道关闭
-    /// （sender drop → wait_answer 收 Closed）——take 与 cancel 的竞态在行级
+    /// 生命周期清理 pending（run 收尾/显式取消；防脏数据滞留）；行删除 + ask 文本
+    /// 通道关闭（sender drop → wait_answer 收 Closed）——take 与 cancel 的竞态在行级
     /// DELETE 原子性下收口：cancel 生效后桥必取不到已清理项的决定（迟到 decide
-    /// 落 false 幂等回执）。重复清理查无 → false 幂等。
+    /// 落 false 幂等回执）。重复清理查无 → false 幂等。兄弟等待项的保全不在本方法
+    /// ——run 收尾清场按 run 维度收窄（`clear_pending_approvals`）。
     async fn cancel_pending(&self, function_call_id: &str) -> AppResult<bool> {
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()

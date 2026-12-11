@@ -13,6 +13,12 @@ export type SseEvent = { "type": "run_started", runId: string, } | { "type": "ru
  * 实时态工具卡结构化渲染数据源（write/edit_file diff 红绿视图、shell
  * exit 码徽标、screenshot 图片——此前只在回放路径可得）。加字段非破坏
  * 不 bump PROTOCOL_VERSION（旧客户端未知字段忽略）。
+ *
+ * 类型面登记（backlog Q4 确认，评审 context-panel M7）：ts-rs 生成 TS
+ * 端本字段必填，滚动升级窗口（新前端 + 旧后端）的事件缺席该字段时
+ * 运行时 undefined——前端消费处已兜（`??` 系防御），类型层谎报是加字段
+ * 演进的标准代价（Option 化需波及全部构造处，收益仅类型精确），维持
+ * 登记不改。
  */
 response: JsonValue, } | { "type": "approval_requested", runId: string, functionCallId: string, tool: string, preview: string, suggestions: Array<ApprovalSuggestion>, } | { "type": "context_usage", used: bigint, window: bigint, breakdown: Array<ContextBreakdownItem>, } | { "type": "context_compacted", usedBefore: bigint, usedAfter: bigint, } | { "type": "artifact_created", objectKey: string, digest: string, 
 /**
@@ -32,7 +38,8 @@ size: bigint,
  */
 fileId: string, } | { "type": "steer_accepted", note: string, } | { "type": "goal_updated", goal: GoalSnapshot, } | { "type": "board_message_arrived", fromSession: string, channel: string, preview: string, } | { "type": "subagent_started", subagent: SubagentSnapshot, } | { "type": "subagent_running", subagent: SubagentSnapshot, } | { "type": "subagent_finished", subagent: SubagentSnapshot, } | { "type": "subagent_waiting_approval", subagent: SubagentSnapshot, } | { "type": "approval_resolved", functionCallId: string, tool: string, 
 /**
- * 终态类别：本批恒 "timeout"（枚举串前向兼容——后续 approved/denied
- * 显式终态扩展时旧客户端未知值忽略）
+ * 终态类别："approved"（允许执行）/ "denied"（拒绝——note 即拒绝理由）
+ * / "answered"（ask 文本回答——正文在同名落库行 text）。枚举串前向兼容：
+ * 旧客户端未知值忽略
  */
 outcome: string, };
