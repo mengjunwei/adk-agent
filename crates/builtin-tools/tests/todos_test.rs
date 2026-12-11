@@ -201,6 +201,27 @@ async fn update_todo_patches_item_by_id() {
     assert_eq!(delta["items"][0]["status"], "in_progress", "delta 含改后全表");
 }
 
+#[test]
+fn write_todos_description_states_when_to_use() {
+    // 使用面描述锚点（Claude Code TodoWrite「When to Use」借鉴）：何时开清单 /
+    // 新请求换新单 / 单条 in_progress / 完成即标 / 纯问答不开
+    let tool = write_todos_tool();
+    let desc = tool.description();
+    for anchor in [
+        "3 or more",
+        "several tasks at once",
+        "fresh list",
+        "exactly one item in_progress",
+        "rather than in a batch",
+        "purely conversational",
+    ] {
+        assert!(
+            desc.contains(anchor),
+            "write_todos 描述缺锚点 {anchor}：{desc}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn update_todo_without_list_or_unknown_id_errors() {
     let tool = update_todo_tool();
