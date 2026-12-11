@@ -9,6 +9,7 @@ mod err;
 pub mod locks;
 pub mod probe;
 pub mod shell;
+pub mod todos;
 pub mod web_fetch;
 
 #[cfg(feature = "screenshot")]
@@ -77,5 +78,8 @@ pub fn build_registry(cfg: BuiltinConfig) -> ToolRegistry {
     }
     reg.register(ask_user_tool(cfg.approvals));
     reg.register(env_probe_tool());
+    // todo 清单（长任务计划/进度）：状态经 state_delta 落 session（事件重放持久化）
+    reg.register(todos::write_todos_tool());
+    reg.register(todos::update_todo_tool());
     reg
 }

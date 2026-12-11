@@ -99,6 +99,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "adk-eval"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87fda7637b4f29afe5d4f19636e024249aac66609269b4a4235f9c41eab53320"
+dependencies = [
+ "adk-core",
+ "adk-model",
+ "adk-plugin",
+ "adk-runner",
+ "adk-session",
+ "async-trait",
+ "chrono",
+ "futures",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "adk-model"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -333,6 +356,7 @@ version = "0.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
+ "adk-eval",
  "adk-runner",
  "adk-session",
  "async-stream",
@@ -6568,6 +6592,7 @@ dependencies = [
  "authn",
  "authz",
  "axum",
+ "base64 0.22.1",
  "board",
  "builtin-tools",
  "bus",

@@ -192,6 +192,9 @@ export interface InteractionCardProps {
    * 「总是允许」粒度选择（后端联动批 1：tokens 前缀单选 + scope 两档——
    * 结构化路径走 rememberTokens/rememberScope 契约；undefined = 不记）。 */
   onDecision?(allow: boolean, remember?: RememberRequest): void;
+  /** 变更集批量决策（scope=invocation——同轮全部未决一并回填）：多张待批卡时
+   *  ChatPage 提供，卡片渲染「本轮全批/本轮全拒」 */
+  onBatchDecision?(allow: boolean): void;
   /** ask_user 回答回调（pending ask 态渲染表单时挂）：返回 Promise 供组件感知
    * 提交结果——reject 时回退可编辑态并提示（4101 幂等回执已在调用方按成功落定，
    * 不走到本回调的 reject）。opts.declined=拒绝回答方向（固定文案走 ask-answer
@@ -632,6 +635,28 @@ export function InteractionCard(props: InteractionCardProps) {
               数字键 1 拒绝 · 2 允许执行 · Enter 确认允许
             </p>
             <div className="ml-auto flex gap-2">
+              {props.onBatchDecision ? (
+                <>
+                  <button
+                    type="button"
+                    className="cursor-pointer rounded-[var(--radius-sm)] border border-dashed border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] transition-colors hover:bg-[var(--tool-inset-bg)] disabled:opacity-50"
+                    data-testid="batch-deny"
+                    disabled={props.busy}
+                    onClick={() => props.onBatchDecision?.(false)}
+                  >
+                    本轮全拒
+                  </button>
+                  <button
+                    type="button"
+                    className="cursor-pointer rounded-[var(--radius-sm)] border border-dashed border-[rgba(16,185,129,0.45)] px-2 py-1 text-xs text-[var(--done)] transition-colors hover:bg-[rgba(16,185,129,0.1)] disabled:opacity-50"
+                    data-testid="batch-allow"
+                    disabled={props.busy}
+                    onClick={() => props.onBatchDecision?.(true)}
+                  >
+                    本轮全批
+                  </button>
+                </>
+              ) : null}
               <button
                 type="button"
                 ref={denyBtnRef}

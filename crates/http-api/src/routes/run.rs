@@ -82,7 +82,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::sse::{Event as SseFrame, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
@@ -545,28 +545,117 @@ fn run_not_active_receipt(message: &str) -> Response {
 /// 归属过滤（Task 13 ledger ②）：等待项 tenant==principal.tenant 且
 /// owner==principal.user（或 admin）才可回填；其余（含等待项不存在）一律
 /// HTTP 200 + code 4101 幂等丢弃回执——不泄露等待项存在性（§4.1 竞态处理）。
+/// 批量范围（query string，不经 wire dto——协议零改动）：`scope=invocation` =
+/// 变更集批准（借鉴 harness §7.26）——同 (session, run) 的全部未决兄弟一并回填。
+#[derive(Debug, serde::Deserialize)]
+pub struct ApproveScope {
+    pub scope: Option<String>,
+}
+
+/// 单项回填的结果分类（批量聚合用；单项直接透传响应）。
+enum ApplyOutcome {
+    Applied,
+    /// 条目已清/已决（4101 幂等丢弃语义）。
+    Gone,
+    /// store 故障（错误响应原样透传，批量时 fail-fast）。
+    Failed,
+}
+
 pub async fn approve(
     State(state): State<AppState>,
     Auth(p): Auth,
     Path(run_id): Path<Uuid>,
+    Query(q): Query<ApproveScope>,
     axum::Json(body): axum::Json<wire::dto::ApprovalDecision>,
 ) -> Response {
     let _ = run_id; // 路径 run_id 仅语义占位：回填键是 body.approval_id（双寻址，见上）
     let receipt = || run_not_active_receipt("run 已结束，审批已幂等丢弃");
     // 归属过滤 + 元数据（先于其余判定：等待项不存在/跨租户/非属主一律 4101 同形，
     // 防枚举探测）——target 顺带给出终态事件所需的 (session, callId, tool)
-    let Some(target) = resolve_pending(&state, &p, &body.approval_id).await else {
+    let Some(_target) = resolve_pending(&state, &p, &body.approval_id).await else {
         return receipt();
     };
     let Some(gate) = state.approval.clone() else {
         // 归属过滤命中蕴含审批域已装配；保底分支维持幂等语义不泄露
         return receipt();
     };
+    // 变更集批量（scope=invocation，借鉴 harness §7.26）：收集同 (session, run)
+    // 的全部未决兄弟（含锚点自身）逐项回填——决定语义逐项同款（审计/终态事件
+    // 各自落）；remember 规则只作用锚点项（防批量批准喷射 standing 规则）。
+    let mut ids = vec![body.approval_id.clone()];
+    if q.scope.as_deref() == Some("invocation")
+        && let Ok(rows) = tools::ApprovalStore::list_pending(gate.as_ref(), p.tenant_id, None).await
+    {
+        let owned = |t: Uuid, o: Uuid| t == p.tenant_id && (o == p.user_id || p.is_admin);
+        let anchor = rows.iter().find(|r| {
+            r.function_call_id == body.approval_id
+                || (Uuid::parse_str(&body.approval_id).is_ok()
+                    && r.request_id.to_string() == body.approval_id)
+        });
+        if let Some(a) = anchor {
+            for r in &rows {
+                if r.session_id == a.session_id
+                    && r.run_id == a.run_id
+                    && owned(r.tenant_id, r.owner_user_id)
+                    && !r.function_call_id.is_empty()
+                    && r.function_call_id != body.approval_id
+                {
+                    ids.push(r.function_call_id.clone());
+                }
+            }
+        }
+    }
+    let batched = ids.len() > 1;
+    let mut applied = 0usize;
+    for (i, id) in ids.iter().enumerate() {
+        let Some(t) = resolve_pending(&state, &p, id).await else {
+            if !batched {
+                return receipt();
+            }
+            continue;
+        };
+        let (resp, outcome) =
+            apply_one_decision(&state, &gate, t, id, &body, i == 0).await;
+        match outcome {
+            ApplyOutcome::Applied => {
+                applied += 1;
+                if !batched {
+                    return resp;
+                }
+            }
+            ApplyOutcome::Gone => {
+                if !batched {
+                    return resp;
+                }
+            }
+            ApplyOutcome::Failed => return resp,
+        }
+    }
+    if applied == 0 {
+        return receipt();
+    }
+    ok_json(serde_json::json!({ "applied": applied }))
+}
+
+/// 单项决定回填（原 approve 主体）：原生收件箱路径 → 窄面双寻址兜底；
+/// `remember_apply=false` 时跳过 remember 规则落库（批量兄弟项不喷射规则）。
+async fn apply_one_decision(
+    state: &AppState,
+    gate: &Arc<approval::ApprovalGateImpl>,
+    target: PendingTarget,
+    approval_id: &str,
+    body: &wire::dto::ApprovalDecision,
+    remember_apply: bool,
+) -> (Response, ApplyOutcome) {
+    let receipt = || run_not_active_receipt("run 已结束，审批已幂等丢弃");
     // remember 语义（登记项 2 + 后端联动批 1 粒度扩展）：approved=true 且 remember
     // 结构化选择存在时，回填成功后按粒度落规则——tokens+scope 结构化（cortex 对齐
     // 面板：前缀单选 + user/session 两档，offered-only 复核后落作用域规则）优先，
     // 布尔 true（旧客户端）回落整条命令 scope=0 常驻既有语义。deny 路径忽略。
-    let remember = if body.approved && (body.remember.unwrap_or(false) || body.remember_tokens.is_some()) {
+    let remember = if remember_apply
+        && body.approved
+        && (body.remember.unwrap_or(false) || body.remember_tokens.is_some())
+    {
         Some((body.remember_tokens.clone(), body.remember_scope.clone()))
     } else {
         None
@@ -598,31 +687,28 @@ pub async fn approve(
             reason: body.note.clone().unwrap_or_else(|| "User declined".into()),
         }
     };
-    match gate.decide_native(&body.approval_id, native_action).await {
+    match gate.decide_native(approval_id, native_action).await {
         Ok(Some(_)) => {
             tracing::info!(
-                approval_id = %body.approval_id,
+                approval_id = %approval_id,
                 approved = body.approved,
                 "审批回填成功（原生收件箱路径）——决策已落 store，停靠轮由原生 apply 唤醒"
             );
             // 窄联动（桥轮询通道——attended run 本体在 handler future 上等待时经
             // take_decision 拾取即闭环）：失败=条目已清场（run 结束），幂等无害
-            let _ = tools::ApprovalStore::decide_by_call(
-                gate.as_ref(),
-                &body.approval_id,
-                decision.clone(),
-            )
-            .await;
-            remember_rule_after_approve(&gate, &body.approval_id, remember).await;
-            emit_approval_resolved(&state, &target, body.approved, body.note.as_deref()).await;
-            return ok_json(serde_json::json!({}));
+            let _ =
+                tools::ApprovalStore::decide_by_call(gate.as_ref(), approval_id, decision.clone())
+                    .await;
+            remember_rule_after_approve(gate, approval_id, remember).await;
+            emit_approval_resolved(state, &target, body.approved, body.note.as_deref()).await;
+            return (ok_json(serde_json::json!({})), ApplyOutcome::Applied);
         }
         Ok(None) => {}
         Err(e) => {
             // 原生决策失败（store 故障/版本冲突风暴）——回落窄面：窄写成功仍可
             // 闭环（mirror 桥 + wake 兜底），warn 留痕
             tracing::warn!(
-                approval_id = %body.approval_id,
+                approval_id = %approval_id,
                 error = %e,
                 "原生收件箱决策失败，回落窄面路径"
             );
@@ -632,15 +718,14 @@ pub async fn approve(
     // request_id（UUID 形态旧路径）；非 UUID 且 call_id 查无 = 寻址键已失效（run 已
     // 结束/条目已清），同落 4101 幂等回执不泄露存在性
     let call_hit =
-        tools::ApprovalStore::decide_by_call(gate.as_ref(), &body.approval_id, decision.clone())
-            .await;
+        tools::ApprovalStore::decide_by_call(gate.as_ref(), approval_id, decision.clone()).await;
     let call_hit = match call_hit {
         Ok(v) => v,
-        Err(e) => return error_response(e, &new_trace_id()),
+        Err(e) => return (error_response(e, &new_trace_id()), ApplyOutcome::Failed),
     };
     if call_hit {
         tracing::info!(
-            approval_id = %body.approval_id,
+            approval_id = %approval_id,
             approved = body.approved,
             "审批回填成功（call_id 寻址）——等待表决定已写，恢复轮经 resume run 消费"
         );
@@ -648,47 +733,47 @@ pub async fn approve(
         // 此处只覆盖收件箱缺席的窄形态停靠轮）：回填成功后按 call 键归属查会话，
         // 唤醒其 Waiting 停靠轮
         if let Ok(Some((_, _, session))) =
-            tools::ApprovalStore::ownership_by_call(gate.as_ref(), &body.approval_id).await
+            tools::ApprovalStore::ownership_by_call(gate.as_ref(), approval_id).await
         {
-            wake_parked_after_decide(&state, session).await;
+            wake_parked_after_decide(state, session).await;
         }
-        remember_rule_after_approve(&gate, &body.approval_id, remember).await;
-        emit_approval_resolved(&state, &target, body.approved, body.note.as_deref()).await;
-        return ok_json(serde_json::json!({}));
+        remember_rule_after_approve(gate, approval_id, remember).await;
+        emit_approval_resolved(state, &target, body.approved, body.note.as_deref()).await;
+        return (ok_json(serde_json::json!({})), ApplyOutcome::Applied);
     }
-    let Ok(request_id) = uuid::Uuid::parse_str(&body.approval_id) else {
+    let Ok(request_id) = uuid::Uuid::parse_str(approval_id) else {
         tracing::warn!(
-            approval_id = %body.approval_id,
+            approval_id = %approval_id,
             "审批回填丢弃（4101）：approvalId 非 UUID 且 call_id 查无——寻址键已失效"
         );
-        return receipt();
+        return (receipt(), ApplyOutcome::Gone);
     };
     match tools::ApprovalStore::decide(gate.as_ref(), request_id, decision).await {
         Ok(true) => {
             tracing::info!(
-                approval_id = %body.approval_id,
+                approval_id = %approval_id,
                 approved = body.approved,
                 "审批回填成功（request_id 寻址）——等待表决定已写，恢复轮经 resume run 消费"
             );
             if let Ok(Some((_, _, session))) =
                 tools::ApprovalStore::ownership(gate.as_ref(), request_id).await
             {
-                wake_parked_after_decide(&state, session).await;
+                wake_parked_after_decide(state, session).await;
             }
-            remember_rule_after_approve(&gate, &body.approval_id, remember).await;
-            emit_approval_resolved(&state, &target, body.approved, body.note.as_deref()).await;
-            ok_json(serde_json::json!({}))
+            remember_rule_after_approve(gate, approval_id, remember).await;
+            emit_approval_resolved(state, &target, body.approved, body.note.as_deref()).await;
+            (ok_json(serde_json::json!({})), ApplyOutcome::Applied)
         }
         Ok(false) => {
             // 4101 幂等回执（HTTP 200 包装）——真机排障敏感面：回执形态与成功同码，
             // 无日志即无从判断决定面写入成败（真机流程测试误判回填成功的直接成因）
             tracing::warn!(
-                approval_id = %body.approval_id,
+                approval_id = %approval_id,
                 "审批回填丢弃（4101）：双寻址均查无（run 已结束/条目已清/决定已被消费）"
             );
-            receipt()
+            (receipt(), ApplyOutcome::Gone)
         }
-        Err(e) => error_response(e, &new_trace_id()),
+        Err(e) => (error_response(e, &new_trace_id()), ApplyOutcome::Failed),
     }
 }
 

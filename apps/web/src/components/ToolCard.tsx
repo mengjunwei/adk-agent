@@ -28,7 +28,9 @@ import {
   toolKindLabel,
   toolSummaryText,
   toolTitle,
+  todoItemsOf,
 } from '@/utils/toolDisplay';
+import { TodoCard } from '@/components/TodoCard';
 import { ToolIcon, mcpSourceOf } from '@/utils/toolIcon';
 import {
   Icon,
@@ -242,17 +244,21 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean; preview
   const diffRows = kind === 'file' && succeeded ? diffRowsOf(item.response, item.args) : null;
   const diffCount = diffCountsOf(diffRows);
   const content = kind === 'file' && !diffRows ? fileContentOf(item.args) : '';
-  const paramsJson = remainingArgsJson(item.args, shownKeysOf(kind));
+  const paramsJson = kind === 'todos' ? '' : remainingArgsJson(item.args, shownKeysOf(kind));
   // shell exit 码（response.exitCode 原生字段；流式期无 response 缺席，回放路径恒
   // 可得）——参照实现摘要行不出退出码，收进展开体的输出段头
   const exitCode = kind === 'shell' ? shellExitCode(item.response) : null;
   // screenshot 截图（response {mimeType, base64} → data URL）
   const shotUrl = screenshotImageOf(item.response);
+  // 任务清单（ZCode 逆向规格）：write_todos/update_todo 的 {items,revision} 结果
+  // → TodoCard 直出（替代参数/输出 JSON 直陈）；响应缺席回落 args.items（流式
+  // running 期即显计划）
+  const todos = kind === 'todos' ? todoItemsOf(item.response, item.args) : null;
   // 输出文本：summary=tool_call_finished 结果文本（两条数据面，均截断——前端有多少
   // 显示多少）：流式=后端 translate.rs summarize（响应 JSON 序列化前 200 字符）；
   // 回放=前端 deriveResultSummary（error 文本 160 / pretty JSON 300 截断）。
   // held 等待中间态不呈输出（等待回答语义，非结果）
-  const output = item.status === 'held' ? '' : item.summary;
+  const output = kind === 'todos' ? '' : item.status === 'held' ? '' : item.summary;
   const clampCmd = needsCommandClamp(cmd);
   // diffRows 纳入展开理由（输出块在 diff 命中时跳过——展开体仍需可达）
   const canExpand = Boolean(cmd || path || content || paramsJson || output || diffRows);
@@ -449,6 +455,12 @@ export function ToolCard(props: { item: ToolCallItem; inGroup?: boolean; preview
           </Icon>
         ) : null}
       </div>
+      {/* 任务清单恒显（ZCode 清单面语义——不折叠进展开体） */}
+      {kind === 'todos' && todos && !preview ? (
+        <div className="pt-2" data-testid="tool-card-todos">
+          <TodoCard items={todos} />
+        </div>
+      ) : null}
       {open && canExpand && !preview ? (
         <div className="pt-2" data-testid="tool-card-body">
           {shellBody ? (

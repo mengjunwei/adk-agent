@@ -1110,3 +1110,128 @@ async fn approve_remember_user_scope_standing_rule() {
         .unwrap_or_else(|e| panic!("standing_allow 失败：{e}"));
     assert!(matches!(hit, Some(approval::Verdict::Allow)), "长期规则跨会话命中");
 }
+
+// ---------------------------------------------------------------------------
+// 用例：变更集批量批准（scope=invocation，借鉴 harness §7.26）——同 (session,
+// run) 的全部未决兄弟一并回填；跨会话兄弟不卷入；默认单项行为不变
+// ---------------------------------------------------------------------------
+
+/// POST approve 带 scope 查询参数（批量变更集入口）。
+async fn post_approve_scope(
+    state: &http_api::state::AppState,
+    user: Uuid,
+    body: String,
+    scope: &str,
+) -> axum::response::Response {
+    let app = http_api::build_router(state.clone());
+    let req = Request::post(format!(
+        "/api/runs/{}/approve?scope={scope}",
+        Uuid::now_v7()
+    ))
+    .header(
+        "authorization",
+        format!("Bearer {}", signed_access_token(user)),
+    )
+    .header("content-type", "application/json")
+    .body(Body::from(body))
+    .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    app.oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
+}
+
+/// 批量批准：同 (session, run) 三兄弟一并 Approve；跨会话条目不卷入。
+#[tokio::test]
+async fn approve_scope_invocation_decides_all_siblings() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    register_pending(&gate, tenant, user, session, "call-batch-1").await;
+    register_pending(&gate, tenant, user, session, "call-batch-2").await;
+    register_pending(&gate, tenant, user, session, "call-batch-3").await;
+    // 跨会话兄弟：同 run_id 但不同 session——不得被卷入
+    let other_session = insert_session(state.db.conn(), tenant, user).await;
+    register_pending(&gate, tenant, user, other_session, "call-other").await;
+
+    let resp = post_approve_scope(
+        &state,
+        user,
+        r#"{"approvalId":"call-batch-1","approved":true}"#.into(),
+        "invocation",
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK, "批量批准回执 200");
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap_or_else(|e| panic!("读响应体失败：{e}"));
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .unwrap_or_else(|e| panic!("响应非 JSON：{e}"));
+    assert_eq!(json["data"]["applied"], 3, "三兄弟全部回填：{json}");
+
+    // 三兄弟已决（take_decision 拾取）
+    for id in ["call-batch-1", "call-batch-2", "call-batch-3"] {
+        let d = ApprovalStore::take_decision(gate.as_ref(), id)
+            .await
+            .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+        assert!(
+            matches!(d, Some(ApprovalDecision::Approve { .. })),
+            "{id} 应已决 Approve：{d:?}"
+        );
+    }
+    // 跨会话兄弟仍未决
+    let other = ApprovalStore::take_decision(gate.as_ref(), "call-other")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    assert!(other.is_none(), "跨会话兄弟不得被批量卷入：{other:?}");
+}
+
+/// 批量拒绝：scope=invocation + approved=false → 兄弟全部 Deny。
+#[tokio::test]
+async fn deny_scope_invocation_denies_all_siblings() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    register_pending(&gate, tenant, user, session, "call-deny-1").await;
+    register_pending(&gate, tenant, user, session, "call-deny-2").await;
+
+    let resp = post_approve_scope(
+        &state,
+        user,
+        r#"{"approvalId":"call-deny-1","approved":false,"note":"no"}"#.into(),
+        "invocation",
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK, "批量拒绝回执 200");
+    for id in ["call-deny-1", "call-deny-2"] {
+        let d = ApprovalStore::take_decision(gate.as_ref(), id)
+            .await
+            .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+        assert!(
+            matches!(d, Some(ApprovalDecision::Deny { .. })),
+            "{id} 应已决 Deny：{d:?}"
+        );
+    }
+}
+
+/// 默认（无 scope）：只决锚点自身，兄弟保持未决——单项行为不变。
+#[tokio::test]
+async fn approve_without_scope_decides_only_anchor() {
+    let (state, tenant, user, _runs, gate) = state_with_goal_and_gate().await;
+    let session = insert_session(state.db.conn(), tenant, user).await;
+    register_pending(&gate, tenant, user, session, "call-solo-1").await;
+    register_pending(&gate, tenant, user, session, "call-solo-2").await;
+
+    let resp = post_approve(
+        &state,
+        user,
+        r#"{"approvalId":"call-solo-1","approved":true}"#.into(),
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK, "单项批准 200");
+    let d1 = ApprovalStore::take_decision(gate.as_ref(), "call-solo-1")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    assert!(matches!(d1, Some(ApprovalDecision::Approve { .. })), "锚点已决");
+    let d2 = ApprovalStore::take_decision(gate.as_ref(), "call-solo-2")
+        .await
+        .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
+    assert!(d2.is_none(), "兄弟不得被单项批准卷入：{d2:?}");
+}

@@ -26,6 +26,12 @@ export interface TurnJump {
   seq: number;
 }
 
+/** 错误展示友好化：剥去消息开头的机器码前缀（如 `agent.loop_guard_stopped: `——
+ *  「码 N」已在尾部呈现，正文不再重复黑话）；复制按钮仍取原始全文。 */
+function friendlyErrorText(message: string): string {
+  return message.replace(/^[a-z_]+(?:\.[a-z_]+)+:\s*/i, '');
+}
+
 /** 错误条操作钮（对齐参照实现 Z8 复制/重试子集）：复制写「message（码 code）」
  * 打勾反馈 1.2s；重试 = resume run（空文本恢复——与审批回填恢复链同语义），
  * run 在途置灰防重复。detail 全文展开需 wire 扩展（登记不跟）。 */
@@ -310,6 +316,7 @@ function TurnBlock(props: {
   running?: boolean;
   subagents?: Record<string, SubagentSnapshot>;
   onInteractionDecision?(callId: string, allow: boolean, remember?: RememberRequest): void;
+  onInteractionBatchDecision?(allow: boolean): void;
   onInteractionAnswer?(
     callId: string,
     answer: string,
@@ -332,6 +339,7 @@ function TurnBlock(props: {
             ? (allow, remember) => props.onInteractionDecision?.(callId, allow, remember)
             : undefined
         }
+        onBatchDecision={props.onInteractionBatchDecision}
         onAnswer={
           callId && props.onInteractionAnswer
             ? (answer, opts) =>
@@ -428,6 +436,7 @@ function Row(props: {
   compact?: boolean;
   running?: boolean;
   onDecision?(allow: boolean, remember?: RememberRequest): void;
+  onBatchDecision?(allow: boolean): void;
   onAnswer?(answer: string, opts?: { declined?: boolean }): Promise<void>;
   onErrorRetry?: () => void;
   /** 折叠历史开合回调（状态头点击——宿主写 expandedSegs+bump） */
@@ -464,6 +473,7 @@ function Row(props: {
         item={item}
         busy={props.busy}
         onDecision={props.onDecision}
+        onBatchDecision={props.onBatchDecision}
         onAnswer={props.onAnswer}
       />
     );
@@ -485,7 +495,7 @@ function Row(props: {
   return (
     <div className="my-1.5 flex w-full max-w-[88%] flex-wrap items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
       <span className="min-w-0 flex-1">
-        出错了：{item.envelope.message}（码 {item.envelope.code}）
+        出错了：{friendlyErrorText(item.envelope.message)}
       </span>
       <ErrorActions
         message={item.envelope.message}
@@ -553,6 +563,9 @@ export function MessageList(props: {
   onActiveTurnChange?(msgId: string | null): void;
   /** exec 决策回调（callId 寻址 approve 链路由 ChatPage 装配） */
   onInteractionDecision?(callId: string, allow: boolean, remember?: RememberRequest): void;
+  /** 变更集批量决策回调（scope=invocation——同轮全部未决一并回填；ChatPage
+   *  装配，仅多张待批卡时提供，卡片渲染「本轮全批/本轮全拒」） */
+  onInteractionBatchDecision?(allow: boolean): void;
   /** ask 回答回调（callId 寻址 ask-answer 链路由 ChatPage 装配）；opts.declined=
    *  拒绝回答方向（固定文案通道，denied 落定灰显） */
   onInteractionAnswer?(
@@ -907,6 +920,7 @@ export function MessageList(props: {
                         running={props.running}
                         subagents={props.subagents}
                         onInteractionDecision={props.onInteractionDecision}
+                        onInteractionBatchDecision={props.onInteractionBatchDecision}
                         onInteractionAnswer={props.onInteractionAnswer}
                         onErrorRetry={props.onErrorRetry}
                         onOpenSubagent={props.onOpenSubagent}
@@ -932,6 +946,7 @@ export function MessageList(props: {
                         historyOpen={row.wrap ? expandedSet.has(row.wrap.segKey) : undefined}
                         busy={props.interactionBusy}
                         running={props.running}
+                        onBatchDecision={props.onInteractionBatchDecision}
                         onDecision={
                           callId && decisionCb
                             ? (allow, remember) => decisionCb(callId, allow, remember)

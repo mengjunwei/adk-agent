@@ -56,6 +56,7 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
 pub mod board_dispatch;
 #[cfg(feature = "cluster")]
 pub mod cluster_setup;
+pub mod tool_hooks;
 pub mod web_fetch;
 
 /// solo profile 装配（main 现状 serve 装配流程原样移入，含计划 5 已合并的审批/
@@ -433,12 +434,14 @@ pub(crate) async fn build_domain_services(
         gate: approval_gate.clone(),
     }));
     // browser 工具集装配（[browser] 域，adk-browser WebDriver 真浏览器——
-    // thirtyfour 驱动 Chrome）：Scraping 档 13 工具（导航/提取/截图/等待）——
-    // web_fetch 空内容护栏的升级通道（JS 壳/SPA/UA 反爬页）；危险面
-    // （evaluate_js/file_upload）按上游设计永不挂载。browser_navigate 经
-    // ApprovalFilterToolset 同款 URL 裁决（预白名单免卡、standing 按域名记住）。
-    // 会话惰性启动（首次工具调用才连 WebDriver）；端点不可达时工具面报连接
-    // 错误，fail-open 不挡服务启动。
+    // thirtyfour 驱动 Chrome/Edge/Firefox）：全档工具面（导航/提取/等待/截图/
+    // PDF/交互/Cookie/窗口/frames）——web_fetch 空内容护栏的升级通道（JS 壳/
+    // SPA/UA 反爬页），含登录态（Cookie 注入）与表单交互能力。治理三层：
+    // navigate 走 URL 裁决（ApprovalUrlTool）、动作类 20 工具走动作审批
+    // （ApprovalActionTool，harness External 口径）、读取/提取/截图/PDF 直通；
+    // 危险面（evaluate_js/file_upload）上游结构锁死永不挂载。会话惰性启动
+    // （首次工具调用才连 WebDriver）；端点不可达时工具面报连接错误，fail-open
+    // 不挡服务启动。
     if cfg.browser.enabled {
         let engine = match cfg.browser.browser_type.as_str() {
             "edge" => adk_browser::BrowserType::Edge,
@@ -453,16 +456,29 @@ pub(crate) async fn build_domain_services(
             bcfg = bcfg.user_agent(ua.clone());
         }
         let session = Arc::new(adk_browser::BrowserSession::new(bcfg));
-        let ts =
-            adk_browser::BrowserToolset::with_profile(session, adk_browser::BrowserProfile::Scraping);
+        let ts = adk_browser::BrowserToolset::with_profile(
+            session,
+            adk_browser::BrowserProfile::Full,
+        );
+        // 二进制落盘 + 字符串预算装饰（PDF/截图 base64 不进上下文、文本输出
+        // 过 64K 治理管线，见输出预算装饰段注）——套在审批过滤之内：读取类
+        // 直通到装饰
+        let ts = Arc::new(ArtifactSaveToolset {
+            inner: Arc::new(ts),
+            workspace_root: tool_workspace_root(),
+            governor: Arc::new(tools::OutputGovernor::new(
+                64 * 1024,
+                util_redact::Redactor::new(),
+            )),
+        });
         members.push(Arc::new(ApprovalFilterToolset {
             name: "browser",
-            inner: Arc::new(ts),
+            inner: ts,
             gate: approval_gate.clone(),
         }));
         tracing::info!(
             url = %cfg.browser.webdriver_url,
-            "browser 工具集装载完成（Scraping 档，browser_navigate 走 URL 审批）"
+            "browser 工具集装载完成（全档：交互/Cookie/窗口走动作审批，navigate 走 URL 审批，读取直通；evaluate_js/file_upload 永不挂载）"
         );
     }
     // MCP 运行时挂载（mcp feature）：enabled 行 → 内核 build_toolset（命名
@@ -567,7 +583,19 @@ pub(crate) async fn build_domain_services(
     };
     #[cfg(not(feature = "skill"))]
     let skill_prompt_chars: u64 = 0;
-    let tools_set: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
+    let combined: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
+    // 工具生命周期钩子（[hooks] 域，借鉴 harness §7.22）：enabled 且规则非空时把
+    // 全工具面包进 HookedToolset——pre/post 命令按名册预筛、fail_closed 护栏阻断
+    let tools_set: Arc<dyn adk_core::Toolset> =
+        if cfg.hooks.enabled && !cfg.hooks.rules.is_empty() {
+            tracing::info!(rules = cfg.hooks.rules.len(), "工具生命周期钩子已启用（[[hooks.rules]]）");
+            Arc::new(tool_hooks::HookedToolset::new(
+                combined,
+                cfg.hooks.rules.clone(),
+            ))
+        } else {
+            combined
+        };
     #[cfg(feature = "attachments")]
     let artifacts = Some(Arc::new(artifact::ArtifactService::new(
         storage.clone(),
@@ -2399,7 +2427,7 @@ fn build_builtin_toolset(
     registry
 }
 
-/// 审批过滤视图（ledger ①）：装配层只对 shell/web_fetch 类工具调三层裁决——
+/// 审批过滤视图（ledger ①）：装配层只对 shell/URL/动作类工具调三层裁决——
 /// tools() 产出时把命中名单的工具替换为对应审批包装（其余工具原样透传，不经裁决）。
 struct ApprovalFilterToolset {
     name: &'static str,
@@ -2439,7 +2467,14 @@ impl adk_core::Toolset for ApprovalFilterToolset {
                         label: "browser_navigate",
                         err_code: "tool.browser_navigate.denied",
                     }) as Arc<dyn adk_core::Tool>,
-                    _ => t,
+                    other => match BROWSER_ACTION_TOOLS.iter().find(|n| **n == other) {
+                        Some(&label) => Arc::new(ApprovalActionTool {
+                            inner: t,
+                            gate: self.gate.clone(),
+                            label,
+                        }) as Arc<dyn adk_core::Tool>,
+                        None => t,
+                    },
                 }
             })
             .collect())
@@ -2481,14 +2516,25 @@ impl adk_core::Toolset for CombinedToolset {
 /// 的工具声明后发空参 `{}`，内层 FunctionTool 严格校验卡死在 "required
 /// property"（实录：web_fetch `"args":{}` ×3，shell 同病，旧会话能跑纯属模型
 /// 从描述猜中了 `command`）。两个包装器共用本宏，新增包装器必须展开它。
+/// 变体 `forward_tool_surface!(no_declaration)` 供需要改写声明面描述的装饰层
+/// （BudgetedBrowserTool 手写 declaration 勘误）。
 macro_rules! forward_tool_surface {
     () => {
+        forward_tool_surface!(@declaration);
+        forward_tool_surface!(@rest);
+    };
+    (no_declaration) => {
+        forward_tool_surface!(@rest);
+    };
+    (@declaration) => {
         fn declaration(&self) -> serde_json::Value {
             self.inner.declaration()
         }
         fn enhanced_description(&self) -> String {
             self.inner.enhanced_description()
         }
+    };
+    (@rest) => {
         fn is_long_running(&self) -> bool {
             self.inner.is_long_running()
         }
@@ -2536,6 +2582,9 @@ macro_rules! forward_tool_surface {
         }
     };
 }
+
+// 路径化导出（Rust 2018）：tool_hooks 等晚声明模块可 `use crate::forward_tool_surface`
+pub(crate) use forward_tool_surface;
 
 /// shell 工具的三层裁决包装：执行前经 approval::adjudicate_for（绑定 session/user
 /// 的入口形态）——
@@ -3004,6 +3053,461 @@ impl adk_core::Tool for ApprovalUrlTool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 动作类工具审批包装（browser 交互/Cookie/窗口变更）：harness External 口径
+// ——凡改变页面/浏览器状态者入 [`BROWSER_ACTION_TOOLS`] 名册走三层裁决；读取/
+// 提取/等待/截图/PDF/iframe 切换/窗口浏览直通，navigate 走 URL 裁决
+// （ApprovalUrlTool）。上游工具无 read-only/effect 声明，判别只能按名册。
+// ---------------------------------------------------------------------------
+
+/// browser 动作类工具名册（20 个）：命中即包 [`ApprovalActionTool`]。
+/// 裁决主体 = 工具名（rules 按 tool 匹配）+ 参数串（前缀规则/审计辨动作对象）。
+const BROWSER_ACTION_TOOLS: &[&str] = &[
+    "browser_click",
+    "browser_double_click",
+    "browser_right_click",
+    "browser_hover",
+    "browser_drag_and_drop",
+    "browser_focus",
+    "browser_type",
+    "browser_clear",
+    "browser_select",
+    "browser_press_key",
+    "browser_handle_alert",
+    "browser_add_cookie",
+    "browser_delete_cookie",
+    "browser_delete_all_cookies",
+    "browser_new_tab",
+    "browser_new_window",
+    "browser_close_window",
+    "browser_maximize_window",
+    "browser_minimize_window",
+    "browser_set_window_size",
+];
+
+/// browser 动作类工具的三层裁决包装（骨架同 [`ApprovalShellTool`]）：Ask 分支
+/// 经 `tools::hold_or_take_decision` 挂确认事件 → Held → REST approve 回填 →
+/// resume 重入消费；standing_allow 按 tool+参数串前缀记住「总是允许此动作」。
+struct ApprovalActionTool {
+    inner: Arc<dyn adk_core::Tool>,
+    gate: Arc<approval::ApprovalGateImpl>,
+    /// 工具名即标签（审计 action 前缀与文案主体）
+    label: &'static str,
+}
+
+#[async_trait::async_trait]
+impl adk_core::Tool for ApprovalActionTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
+    forward_tool_surface!();
+
+    async fn execute(
+        &self,
+        ctx: Arc<dyn adk_core::ToolContext>,
+        args: serde_json::Value,
+    ) -> adk_core::Result<serde_json::Value> {
+        let subject = serde_json::to_string(&args).unwrap_or_default();
+        let (session_id, user_id) = match (
+            uuid::Uuid::parse_str(ctx.session_id()),
+            uuid::Uuid::parse_str(ctx.user_id()),
+        ) {
+            (Ok(s), Ok(u)) => (s, u),
+            _ => {
+                return Err(adk_tool_error_code(
+                    "tool.browser_action.denied",
+                    &format!(
+                        "Invalid session or user identity; {} approval adjudication unavailable",
+                        self.label
+                    ),
+                ));
+            }
+        };
+        match self
+            .gate
+            .adjudicate_for(session_id, user_id, self.inner.name(), &subject)
+            .await
+        {
+            Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
+            Ok(approval::Verdict::Deny(reason)) => {
+                audit_tool_verdict(
+                    ctx.as_ref(),
+                    adk_core::audit_log::AuditRecordKind::ToolCall,
+                    &format!("{}.denied", self.label),
+                    adk_core::audit_log::AuditDecision::Denied,
+                    "rule",
+                    self.inner.name(),
+                    &subject,
+                )
+                .await;
+                Err(adk_tool_error_code(
+                    "tool.browser_action.denied",
+                    &format!("{} rejected by rule: {reason}", self.label),
+                ))
+            }
+            Ok(approval::Verdict::Ask) => {
+                // standing 规则短路：'总是允许此动作' 命中 → 直接执行（不弹卡不进 Held）
+                if let Ok(Some(approval::Verdict::Allow)) = self
+                    .gate
+                    .standing_allow(session_id, user_id, self.inner.name(), &subject)
+                    .await
+                {
+                    tracing::info!(
+                        session_id = %session_id,
+                        user_id = %user_id,
+                        tool = %self.inner.name(),
+                        "standing 规则命中，browser 动作直接放行（不经审批卡）"
+                    );
+                    audit_tool_verdict(
+                        ctx.as_ref(),
+                        adk_core::audit_log::AuditRecordKind::ToolCall,
+                        &format!("{}.standing_allowed", self.label),
+                        adk_core::audit_log::AuditDecision::Allowed,
+                        "standing",
+                        self.inner.name(),
+                        &subject,
+                    )
+                    .await;
+                    return self.inner.execute(ctx, args).await;
+                }
+                let handler = ctx
+                    .run_config()
+                    .and_then(|c| c.tool_confirmation_handler.clone())
+                    .ok_or_else(|| {
+                        adk_tool_error_code(
+                            "tool.browser_action.denied",
+                            &format!(
+                                "Approval not enabled: {} needs manual confirmation but no confirmation channel is wired",
+                                self.label
+                            ),
+                        )
+                    })?;
+                drop(handler);
+                let call_id = ctx.function_call_id().to_string();
+                let request = adk_core::ToolConfirmationRequest {
+                    tool_name: self.inner.name().to_string(),
+                    function_call_id: Some(call_id.clone()),
+                    args: args.clone(),
+                    acting: Some(Box::new(ctx.acting_context().clone())),
+                    origin: Some(adk_core::ToolOrigin::of(self)),
+                    evidence: Vec::new(),
+                };
+                let (tenant, owner, session) = tools::identity_from_ctx(ctx.as_ref())?;
+                let pending = tools::ApprovalRequest {
+                    request_id: uuid::Uuid::now_v7(),
+                    tenant_id: tenant,
+                    owner_user_id: owner,
+                    session_id: session,
+                    run_id: ctx.invocation_id().to_string(),
+                    function_call_id: call_id.clone(),
+                    tool: self.inner.name().to_string(),
+                    preview: subject.clone(),
+                    created_at: chrono::Utc::now(),
+                };
+                let store: Arc<dyn tools::ApprovalStore> = self.gate.clone();
+                match tools::hold_or_take_decision(
+                    store,
+                    ctx.as_ref(),
+                    pending,
+                    request,
+                    |a| ctx.set_actions(a),
+                )
+                .await?
+                {
+                    Some(tools::ApprovalDecision::Approve { .. }) => {
+                        audit_tool_verdict(
+                            ctx.as_ref(),
+                            adk_core::audit_log::AuditRecordKind::Approval,
+                            self.label,
+                            adk_core::audit_log::AuditDecision::Approved,
+                            "confirmation",
+                            self.inner.name(),
+                            &subject,
+                        )
+                        .await;
+                        self.inner.execute(ctx, args).await
+                    }
+                    Some(tools::ApprovalDecision::Deny { reason }) => {
+                        audit_tool_verdict(
+                            ctx.as_ref(),
+                            adk_core::audit_log::AuditRecordKind::Approval,
+                            self.label,
+                            adk_core::audit_log::AuditDecision::Rejected,
+                            "confirmation",
+                            self.inner.name(),
+                            &format!("denied by operator: {reason}"),
+                        )
+                        .await;
+                        Err(adk_tool_error_code(
+                            "tool.browser_action.denied",
+                            &format!("{} denied by operator: {reason}", self.label),
+                        ))
+                    }
+                    None => Ok(adk_core::confirmation_pending_response(format!(
+                        "Tool '{}' awaiting approval: {subject}",
+                        self.label
+                    ))),
+                }
+            }
+            Err(e) => Err(adk_tool_error_code(
+                "tool.browser_action.denied",
+                &format!("{} approval adjudication failed: {e}", self.label),
+            )),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// browser 输出预算装饰（真机回归 + 系统性收口）：两层治理——
+// ① 二进制落盘：上游 print_to_pdf/screenshot 把 base64 大字节灌进工具结果
+//    （76KB PDF 约 1.9 万 token 进上下文，模型再把它塞进 write_file 参数逐
+//    token 生成 6 分钟撞 max_output 截断）——解码落工作区，返回 path/bytes；
+// ② 字符串预算：浏览器结果全部字符串过 OutputGovernor（压缩→脱敏→64K 截断，
+//    与 shell/web_fetch 同管线）——堵 extract_text 等无上限文本面（长页全量
+//    文本进上下文是同类卡死隐患），上游新增输出面自动进预算（框架边界统一
+//    预算，对齐 ZCode resultBudget 位）。
+// ---------------------------------------------------------------------------
+
+/// 递归治理结果 JSON 的字符串值（键与非字符串原样）。
+fn govern_result_value(v: serde_json::Value, gov: &tools::OutputGovernor) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(gov.govern(&s)),
+        serde_json::Value::Array(a) => serde_json::Value::Array(
+            a.into_iter()
+                .map(|x| govern_result_value(x, gov))
+                .collect(),
+        ),
+        serde_json::Value::Object(o) => serde_json::Value::Object(
+            o.into_iter()
+                .map(|(k, x)| (k, govern_result_value(x, gov)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// 模型可见描述的勘误（整体替换——装饰后行为与上游原文失真，真机审查
+/// 2026-12-11：45 工具声明面全集核对。"return as base64" 正是把模型带偏去
+/// write_file 存 base64 的源头）。
+const BROWSER_DESC_OVERRIDES: &[(&str, &str)] = &[
+    (
+        "browser_print_to_pdf",
+        "Print the current page to PDF. The PDF is saved server-side in the \
+workspace and the result returns its file path and byte size — there is no \
+base64 payload. Arguments are only `landscape` (boolean) and `scale` (number). \
+Do not copy or re-encode binary content; just report the file path.",
+    ),
+    (
+        "browser_screenshot",
+        "Take a screenshot of the current page or an element. The PNG is saved \
+server-side in the workspace and the result returns its file path and byte \
+size — there is no base64 payload; `save_to_artifacts`/`artifact_name` are \
+unnecessary (the returned file path is the artifact). Just report the path.",
+    ),
+];
+
+/// 模型可见描述的用量注记（追加——前置条件/预算/路由，实测踩坑对症）。
+const BROWSER_DESC_NOTES: &[(&str, &str)] = &[
+    (
+        "browser_navigate",
+        "Private-network and localhost URLs are refused. After navigating, read \
+content with browser_extract_text / browser_page_info / browser_page_source.",
+    ),
+    (
+        "browser_add_cookie",
+        "Precondition: the current page must already be on the cookie's domain — \
+call browser_navigate to the target domain first (a mismatched domain fails). \
+`domain` is optional and defaults to the current page's domain.",
+    ),
+    (
+        "browser_extract_text",
+        "Output is capped at ~64,000 characters (then truncated). Prefer narrow \
+CSS selectors over `body` or all=true on long pages; for raw HTML use \
+browser_page_source with max_length.",
+    ),
+    (
+        "browser_extract_links",
+        "Output is capped by the tool budget on link-heavy pages — use `selector` \
+to narrow scope.",
+    ),
+    (
+        "browser_page_source",
+        "The tool budget also caps output at ~64,000 characters (max_length \
+defaults to 50000).",
+    ),
+    (
+        "browser_elements",
+        "Output is capped by the tool budget — lower `limit` if the result is \
+truncated.",
+    ),
+];
+
+/// 生成模型可见的最终描述（override 整体替换；否则原文 + note 追加）。
+fn enriched_description(name: &str, inner: &str) -> String {
+    if let Some((_, text)) = BROWSER_DESC_OVERRIDES.iter().find(|(n, _)| *n == name) {
+        return (*text).to_string();
+    }
+    match BROWSER_DESC_NOTES.iter().find(|(n, _)| *n == name) {
+        Some((_, note)) => format!("{inner}\n\nNote: {note}"),
+        None => inner.to_string(),
+    }
+}
+
+/// 浏览器工具的输出预算 + 声明面勘误装饰（字符串治理层 + 描述对真行为校准）。
+struct BudgetedBrowserTool {
+    inner: Arc<dyn adk_core::Tool>,
+    governor: Arc<tools::OutputGovernor>,
+    /// 构造期定稿的模型可见描述（override/notes 融合，见 [`enriched_description`]）。
+    description: String,
+}
+
+impl BudgetedBrowserTool {
+    fn new(inner: Arc<dyn adk_core::Tool>, governor: Arc<tools::OutputGovernor>) -> Self {
+        let description = enriched_description(inner.name(), inner.description());
+        Self {
+            inner,
+            governor,
+            description,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl adk_core::Tool for BudgetedBrowserTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    // no_declaration：declaration/描述系手写勘误，其余照转（enhanced_description
+    // 走 trait 默认实现 = 自 description()——与勘误一致）
+    forward_tool_surface!(no_declaration);
+
+    /// 声明面勘误：description 字段替换为校准版（parameters 原样——上游 schema
+    /// 本身无误导，save_to_artifacts 等冗余参数在描述里说明即可）。
+    fn declaration(&self) -> serde_json::Value {
+        let mut d = self.inner.declaration();
+        if let Some(obj) = d.as_object_mut() {
+            obj.insert("description".into(), serde_json::json!(self.description));
+        }
+        d
+    }
+
+    async fn execute(
+        &self,
+        ctx: Arc<dyn adk_core::ToolContext>,
+        args: serde_json::Value,
+    ) -> adk_core::Result<serde_json::Value> {
+        let out = self.inner.execute(ctx, args).await?;
+        Ok(govern_result_value(out, &self.governor))
+    }
+}
+
+/// 拦截 `pdf_base64`/`base64_image` 字段并落盘的工具装饰。
+struct BinaryArtifactTool {
+    inner: Arc<dyn adk_core::Tool>,
+    workspace_root: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl adk_core::Tool for BinaryArtifactTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
+    forward_tool_surface!();
+
+    async fn execute(
+        &self,
+        ctx: Arc<dyn adk_core::ToolContext>,
+        args: serde_json::Value,
+    ) -> adk_core::Result<serde_json::Value> {
+        use base64::Engine as _;
+        let out = self.inner.execute(ctx, args).await?;
+        let field = ["pdf_base64", "base64_image"]
+            .into_iter()
+            .find(|f| out.get(*f).and_then(|v| v.as_str()).is_some());
+        let Some(field) = field else {
+            return Ok(out); // 形态变化原样透传（fail-open 不吞未知结果）
+        };
+        let ext = if field == "pdf_base64" { "pdf" } else { "png" };
+        let b64 = out
+            .get(field)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| adk_core::AdkError::tool(format!("base64 解码失败：{e}")))?;
+        let fname = format!(
+            "browser-{}-{}.{}",
+            chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+            &uuid::Uuid::now_v7().simple().to_string()[..8],
+            ext
+        );
+        let path = self.workspace_root.join(&fname);
+        std::fs::write(&path, &bytes)
+            .map_err(|e| adk_core::AdkError::tool(format!("产物落盘失败：{e}")))?;
+        // 保留上游轻量字段（success/saved_to_artifacts 等），移除 base64 正文，
+        // 追加 path/bytes——模型只需转述路径
+        let mut obj = out.as_object().cloned().unwrap_or_default();
+        obj.remove(field);
+        obj.insert("path".into(), serde_json::json!(path.display().to_string()));
+        obj.insert("bytes".into(), serde_json::json!(bytes.len()));
+        Ok(serde_json::Value::Object(obj))
+    }
+}
+
+/// browser 工具集的输出预算装饰视图：① 大字节输出工具换落盘装饰 ② 全部工具
+/// 套字符串预算层。
+struct ArtifactSaveToolset {
+    inner: Arc<dyn adk_core::Toolset>,
+    workspace_root: std::path::PathBuf,
+    governor: Arc<tools::OutputGovernor>,
+}
+
+#[async_trait::async_trait]
+impl adk_core::Toolset for ArtifactSaveToolset {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn tools(
+        &self,
+        ctx: Arc<dyn adk_core::ReadonlyContext>,
+    ) -> adk_core::Result<Vec<Arc<dyn adk_core::Tool>>> {
+        let root = self.workspace_root.clone();
+        let gov = self.governor.clone();
+        let tools = self.inner.tools(ctx).await?;
+        Ok(tools
+            .into_iter()
+            .map(|t| {
+                let t: Arc<dyn adk_core::Tool> = match t.name() {
+                    "browser_print_to_pdf" | "browser_screenshot" => {
+                        Arc::new(BinaryArtifactTool {
+                            inner: t,
+                            workspace_root: root.clone(),
+                        })
+                    }
+                    _ => t,
+                };
+                Arc::new(BudgetedBrowserTool::new(t, gov.clone())) as Arc<dyn adk_core::Tool>
+            })
+            .collect())
+    }
+}
+
 /// 工具层错误构造（Tool 组件 Unavailable——执行层不可达/被拒，非模型错误）。
 /// `code` 按包装器主体分（shell=tool.shell.denied / web_fetch=tool.web_fetch.denied）。
 fn adk_tool_error_code(code: &'static str, message: &str) -> adk_core::AdkError {
@@ -3437,6 +3941,277 @@ mod tests {
                 .and_then(|v| v.as_array())
                 .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("command"))),
             "shell 包装器同样必须转发 parameters：{decl}"
+        );
+    }
+
+    /// 动作类审批路由回归锁：BROWSER_ACTION_TOOLS 名册内工具（browser_click/
+    /// browser_add_cookie）必须走动作审批——无规则无 standing 时 Ask 挂确认卡、
+    /// 桩不执行；名册外读取类（browser_extract_text）直通到桩。
+    #[tokio::test]
+    async fn browser_action_tools_route_through_approval() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct StubTool {
+            tool_name: &'static str,
+            fired: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl adk_core::Tool for StubTool {
+            fn name(&self) -> &str {
+                self.tool_name
+            }
+            fn description(&self) -> &str {
+                "routing stub"
+            }
+            async fn execute(
+                &self,
+                _ctx: Arc<dyn adk_core::ToolContext>,
+                _args: serde_json::Value,
+            ) -> adk_core::Result<serde_json::Value> {
+                self.fired.store(true, Ordering::SeqCst);
+                Ok(serde_json::json!({ "stub": self.tool_name }))
+            }
+        }
+        let (gate, _db) = ask_gate(uuid::Uuid::now_v7()).await;
+        let tenant = uuid::Uuid::now_v7();
+        let session = uuid::Uuid::now_v7();
+        let mut registry = tools::ToolRegistry::new();
+        let click_fired = Arc::new(AtomicBool::new(false));
+        let read_fired = Arc::new(AtomicBool::new(false));
+        let cookie_fired = Arc::new(AtomicBool::new(false));
+        registry.register(Arc::new(StubTool {
+            tool_name: "browser_click",
+            fired: click_fired.clone(),
+        }));
+        registry.register(Arc::new(StubTool {
+            tool_name: "browser_extract_text",
+            fired: read_fired.clone(),
+        }));
+        registry.register(Arc::new(StubTool {
+            tool_name: "browser_add_cookie",
+            fired: cookie_fired.clone(),
+        }));
+        let ts = super::ApprovalFilterToolset {
+            name: "probe",
+            inner: Arc::new(registry),
+            gate,
+        };
+        use adk_core::Tool as _;
+        use adk_core::Toolset as _;
+        // 名册内：Ask 挂卡（无规则无 standing → confirmation_pending）
+        for (tool_name, call, fired) in [
+            ("browser_click", "call-click", &click_fired),
+            ("browser_add_cookie", "call-cookie", &cookie_fired),
+        ] {
+            let ctx = AskCtx::new(tenant, session, call);
+            let tools = ts.tools(ctx.clone()).await.unwrap_or_else(|e| {
+                panic!("工具枚举失败：{e}");
+            });
+            let t = tools
+                .iter()
+                .find(|t| t.name() == tool_name)
+                .unwrap_or_else(|| panic!("{tool_name} 缺席"));
+            let out = t
+                .execute(ctx.clone(), serde_json::json!({ "selector": "#x" }))
+                .await
+                .unwrap_or_else(|e| panic!("{tool_name} 不应错误：{e}"));
+            assert_eq!(
+                out.get("status").and_then(|v| v.as_str()),
+                Some("confirmation_pending"),
+                "{tool_name} 应挂起待审批：{out}"
+            );
+            assert!(ctx.held_confirmation().is_some(), "{tool_name} 应挂确认卡");
+            assert!(!fired.load(Ordering::SeqCst), "{tool_name} 未批准不得执行");
+        }
+        // 名册外读取类：直通到桩
+        let ctx = AskCtx::new(tenant, session, "call-read");
+        let tools = ts
+            .tools(ctx.clone())
+            .await
+            .unwrap_or_else(|e| panic!("工具枚举失败：{e}"));
+        let t = tools
+            .iter()
+            .find(|t| t.name() == "browser_extract_text")
+            .unwrap_or_else(|| panic!("browser_extract_text 缺席"));
+        let out = t
+            .execute(ctx, serde_json::json!({ "selector": "body" }))
+            .await
+            .unwrap_or_else(|e| panic!("读取类不应错误：{e}"));
+        assert!(
+            read_fired.load(Ordering::SeqCst),
+            "读取类必须直通到桩：{out}"
+        );
+    }
+
+    /// 二进制产物落盘装饰回归锁：base64 大字节不得进工具结果（真机 76KB PDF
+    /// 灌上下文致模型 write_file 撞 max_output 截断）——装饰后结果带 path/bytes、
+    /// 无 base64 字段，落盘文件字节一致。
+    #[tokio::test]
+    async fn binary_artifact_tool_saves_to_workspace() {
+        use base64::Engine as _;
+        struct StubPdf;
+        #[async_trait::async_trait]
+        impl adk_core::Tool for StubPdf {
+            fn name(&self) -> &str {
+                "browser_print_to_pdf"
+            }
+            fn description(&self) -> &str {
+                "stub"
+            }
+            async fn execute(
+                &self,
+                _ctx: Arc<dyn adk_core::ToolContext>,
+                _args: serde_json::Value,
+            ) -> adk_core::Result<serde_json::Value> {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 stub");
+                Ok(serde_json::json!({ "success": true, "pdf_base64": b64 }))
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("adk-artifact-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败：{e}"));
+        let tool = super::BinaryArtifactTool {
+            inner: Arc::new(StubPdf),
+            workspace_root: root.clone(),
+        };
+        use adk_core::Tool as _;
+        let ctx = AskCtx::new(uuid::Uuid::now_v7(), uuid::Uuid::now_v7(), "call-pdf");
+        let out = tool
+            .execute(ctx, serde_json::json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("装饰执行失败：{e}"));
+        assert!(
+            out.get("pdf_base64").is_none(),
+            "base64 正文不得出现在结果：{out}"
+        );
+        let path = out
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("缺 path 字段：{out}"));
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("产物读取失败：{e}"));
+        assert_eq!(bytes, b"%PDF-1.4 stub", "落盘字节须一致");
+        assert_eq!(
+            out.get("bytes").and_then(|v| v.as_u64()),
+            Some(13),
+            "bytes 口径：{out}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 字符串预算回归锁：浏览器无上限文本面（extract_text 等）进上下文前必须
+    /// 过 OutputGovernor 截断——大页全量文本是同类卡死隐患（模型回灌/回写大字节）。
+    #[tokio::test]
+    async fn budgeted_browser_tool_truncates_huge_text() {
+        struct StubText;
+        #[async_trait::async_trait]
+        impl adk_core::Tool for StubText {
+            fn name(&self) -> &str {
+                "browser_extract_text"
+            }
+            fn description(&self) -> &str {
+                "stub"
+            }
+            async fn execute(
+                &self,
+                _ctx: Arc<dyn adk_core::ToolContext>,
+                _args: serde_json::Value,
+            ) -> adk_core::Result<serde_json::Value> {
+                Ok(serde_json::json!({
+                    "success": true,
+                    "text": "长文".repeat(100_000), // 20 万字符
+                    "nested": { "texts": ["边".repeat(80_000)] },
+                }))
+            }
+        }
+        let gov = Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util_redact::Redactor::new(),
+        ));
+        let tool = super::BudgetedBrowserTool::new(Arc::new(StubText), gov);
+        use adk_core::Tool as _;
+        let ctx = AskCtx::new(uuid::Uuid::now_v7(), uuid::Uuid::now_v7(), "call-budget");
+        let out = tool
+            .execute(ctx, serde_json::json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("预算装饰执行失败：{e}"));
+        let text = out
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("缺 text：{out}"));
+        assert!(
+            text.chars().count() <= 64 * 1024 + 32,
+            "text 必须被 64K 预算截断（含尾注余量），实际 {}",
+            text.chars().count()
+        );
+        assert!(!text.is_empty(), "截断不掏空");
+        let nested = out
+            .pointer("/nested/texts/0")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("缺 nested.texts[0]：{out}"));
+        assert!(
+            nested.chars().count() <= 64 * 1024 + 32,
+            "嵌套数组字符串同样进预算"
+        );
+    }
+
+    /// 声明面勘误回归锁（真机审查 45 工具声明面全集）：装饰层必须把失真/缺注
+    /// 的描述校准进模型可见面——print_to_pdf/screenshot 不得再宣称 base64
+    /// （误导模型回灌二进制的源头）；add_cookie 必须带域前置条件（实测踩坑）；
+    /// extract_text 必须带预算注记；navigate 带私网拒绝 + 读取路由。
+    #[tokio::test]
+    async fn browser_declarations_are_enriched_for_the_model() {
+        let session = Arc::new(adk_browser::BrowserSession::new(
+            adk_browser::BrowserConfig::new(),
+        ));
+        let ts = super::ArtifactSaveToolset {
+            inner: Arc::new(adk_browser::BrowserToolset::new(session)),
+            workspace_root: std::env::temp_dir(),
+            governor: Arc::new(tools::OutputGovernor::new(
+                64 * 1024,
+                util_redact::Redactor::new(),
+            )),
+        };
+        use adk_core::Tool as _;
+        use adk_core::Toolset as _;
+        let ctx = AskCtx::new(uuid::Uuid::now_v7(), uuid::Uuid::now_v7(), "call-decls");
+        let tools = ts
+            .tools(ctx)
+            .await
+            .unwrap_or_else(|e| panic!("工具枚举失败：{e}"));
+        let desc_of = |name: &str| -> String {
+            let t = tools
+                .iter()
+                .find(|t| t.name() == name)
+                .unwrap_or_else(|| panic!("{name} 缺席"));
+            t.declaration()
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{name} declaration 缺 description"))
+                .to_string()
+        };
+        let pdf = desc_of("browser_print_to_pdf");
+        assert!(
+            pdf.contains("file path") && !pdf.contains("return as base64"),
+            "print_to_pdf 描述必须勘误为落盘路径：{pdf}"
+        );
+        let shot = desc_of("browser_screenshot");
+        assert!(
+            shot.contains("no base64 payload"),
+            "screenshot 描述必须勘误：{shot}"
+        );
+        let cookie = desc_of("browser_add_cookie");
+        assert!(
+            cookie.contains("must already be on"),
+            "add_cookie 必须带域前置条件注记：{cookie}"
+        );
+        let text = desc_of("browser_extract_text");
+        assert!(
+            text.contains("64,000"),
+            "extract_text 必须带预算注记：{text}"
+        );
+        let nav = desc_of("browser_navigate");
+        assert!(
+            nav.contains("Private-network") && nav.contains("browser_extract_text"),
+            "navigate 必须带私网拒绝与读取路由注记：{nav}"
         );
     }
 

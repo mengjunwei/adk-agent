@@ -84,6 +84,7 @@ consensus = { workspace = true, optional = true } # RaftNode/LeaderElectionDrive
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true             # ApprovalRequest.created_at（shell Ask 等待表登记）
+base64.workspace = true             # browser 二进制产物落盘装饰（pdf_base64/base64_image 解码）
 board.workspace = true              # board 域存储（二期 P4：板工具/run 前注入/purge）
 sea-orm.workspace = true            # tenants::Entity::find（缺省租户解析）
 uuid.workspace = true
