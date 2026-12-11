@@ -1609,7 +1609,10 @@ export type ChatAction =
   // attachments（可选）：已上传附件元数据随 optimistic 气泡落位（当轮实时显示；
   // 空数组归一 undefined 保持无附件项形态与历史一致）
   | { type: 'optimistic_user'; text: string; attachments?: MessageAttachment[] }
-  | { type: 'approval_done' }
+  // 决定消账（approve/ask 回填成功路径）：带 callId 只清「本决定」的挂起态——
+  // 恢复轮重派期间兄弟调用可能已重新挂起（新 approval_requested 落
+  // pendingApproval），无条件清空会把新挂起卡的实时 pending 态误杀
+  | { type: 'approval_done'; callId?: string }
   // 交互生命周期卡乐观落定（决定/回答提交时立即回显——"决定落卡面"）：
   // exec 决策点击即落（与原 decided 禁用态 parity）；ask 回答提交成功后落（失败
   // 回退可编辑态重试）。终局 tool_call_finished 随后以真实结果覆写（结果摘要/失败）。
@@ -1695,7 +1698,15 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         }),
       };
     case 'approval_done':
-      return { ...state, pendingApproval: null };
+      // 消账只清「本决定」的挂起态：callId 缺省（旧调用形态）或命中当前挂起
+      // → 清；不同 callId（兄弟调用恢复轮重新挂起的更新值）→ 保留现值防误杀
+      return {
+        ...state,
+        pendingApproval:
+          !action.callId || state.pendingApproval?.callId === action.callId
+            ? null
+            : state.pendingApproval,
+      };
     case 'interaction_settled': {
       const exists = state.items.some(
         (it) => it.kind === 'interaction' && it.callId === action.callId,

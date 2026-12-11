@@ -270,6 +270,35 @@ describe('applySseEvent', () => {
     expect(s.pendingApproval).toBeNull();
   });
 
+  it('approval_done 带 callId 只消本决定：恢复轮兄弟重新挂起的新 pendingApproval 不被误杀', () => {
+    // 多审批灰死连带根修：决定提交后的消账若无条件清空，恢复轮重派期间兄弟
+    // 调用重新挂起（新 approval_requested 覆写 pendingApproval）会被旧决定的
+    // 消账误杀——新挂起卡丢失实时 pending 态（回填前灰一帧，runEnd 回填才恢复）
+    let s = applySseEvent(empty, {
+      type: 'approval_requested',
+      runId: 'r-1',
+      functionCallId: 'call-9',
+      tool: 'shell',
+      preview: 'cmd-9',
+    } as SseEvent);
+    expect(s.pendingApproval?.callId).toBe('call-9');
+    // 恢复轮重派：兄弟调用重新挂起（pendingApproval 已被新调用覆写）
+    s = applySseEvent(s, {
+      type: 'approval_requested',
+      runId: 'r-2',
+      functionCallId: 'call-3',
+      tool: 'shell',
+      preview: 'cmd-3',
+    } as SseEvent);
+    expect(s.pendingApproval?.callId).toBe('call-3');
+    // 旧决定（call-9）的消账：不同 callId → 保留现值
+    s = chatReducer(s, { type: 'approval_done', callId: 'call-9' });
+    expect(s.pendingApproval?.callId).toBe('call-3');
+    // 本决定（call-3）的消账：命中 → 清
+    s = chatReducer(s, { type: 'approval_done', callId: 'call-3' });
+    expect(s.pendingApproval).toBeNull();
+  });
+
   it('shell 实时生命周期：started→挂起 finished held→approval 转换交互卡→决策乐观落定→终局覆写', () => {
     let s = applySseEvent(empty, {
       type: 'tool_call_started',

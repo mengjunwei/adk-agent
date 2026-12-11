@@ -529,10 +529,18 @@ function ChatInner(props: { sessionId: string }) {
           : { approvalId: callId, approved: allow },
       })
       .then(() => {
+        // 决定已落 store：提交期到此为止——busy 即刻释放（多审批灰死根修）。
+        // resume run 的流式期不属于「提交在途」：busy 锁到流终态会把其余审批卡
+        // 的按钮全程 disabled 灰死（0.45 opacity），而重恢复轮恰在等这些决定
+        // （并行挂起重派/累积挂起逐个回填）——用户实证「点同意一个其余全灰」
+        // 根因。其余决定的回填走同一 approve 通道：活跃 run 的桥轮询直接消费
+        //（409 活跃 run 冲突为无害兜底——决定已在 store，不丢）
+        setApprovalBusy(false);
         // 回填成功（允许/拒绝都一样）→ 立即发起 resume run：框架 RESUME HELD CALLS
         // 段重新 dispatch 挂起调用并消费决定（C2 修复的闭合段——原实现回填后只能
         // 等用户手发新消息才恢复，且挂起 run 收尾即清等待表使回填永远 4101）。
-        // 空文本 = 不带新用户输入的恢复 run。
+        // 空文本 = 不带新用户输入的恢复 run；流式期间不再持 busy，其余审批卡
+        // 保持可点（连续逐个回填不互相灰锁）
         return run.start('');
       })
       .catch(() => {
@@ -541,8 +549,11 @@ function ChatInner(props: { sessionId: string }) {
         // 兜底不阻断 UI
       })
       .finally(() => {
+        // busy 兜底释放（成功路径上方已释放——双写幂等）；approval_done 带 callId
+        // 只消本决定：恢复轮重派期间兄弟调用可能已重新挂起（新 approval_requested
+        // 落 pendingApproval），无条件清空会把新挂起卡的实时 pending 态误杀
         setApprovalBusy(false);
-        dispatch({ type: 'approval_done' });
+        dispatch({ type: 'approval_done', callId });
         removeRestored(callId);
       });
   };
@@ -569,7 +580,7 @@ function ChatInner(props: { sessionId: string }) {
         answer: opts?.declined ? '' : answer,
         origin: interactionOrigin(callId),
       });
-      dispatch({ type: 'approval_done' });
+      dispatch({ type: 'approval_done', callId });
       removeRestored(callId);
       // 恢复 run 与 approve 分支对称：空文本 resume run 重派挂起调用并消费回填
       // 答案；resume SSE 错误兜底吞掉不阻断 UI（对齐 approve）
