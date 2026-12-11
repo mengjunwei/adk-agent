@@ -69,6 +69,10 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
         .toolset(ctx.tools.clone())
         .max_iterations(ctx.max_iterations)
         .tool_timeout(ctx.tool_timeout);
+    // 循环守卫（借鉴 harness §7.13）：每轮模型调用前检查本回合工具调用窗口，
+    // 命中循环即终止本回合（HistoryProcessor 错误语义——「An error ends the turn
+    // with that error」）。先于 compactor 注册 = 先执行，短路无谓摘要。
+    builder = builder.history_processor(crate::loop_guard::LoopGuard::default().into_processor());
     // 主动压缩（best-practices §3.7 层 2）：先于 runner compactor 执行（每轮
     // 模型调用前），摘要替换 turn 历史；None 时不挂（runner 阈值兜底）。
     if let Some(compactor) = ctx.summarizing_history_compactor {

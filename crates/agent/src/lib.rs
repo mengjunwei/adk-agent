@@ -9,6 +9,7 @@ pub mod env_probe;
 pub mod history_compactor;
 pub mod hooks;
 pub mod identity;
+pub mod loop_guard;
 pub mod normalize;
 pub mod precompact;
 pub mod prompts;

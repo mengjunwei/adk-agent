@@ -24,6 +24,7 @@ db-core.workspace = true
 async-stream.workspace = true
 board.workspace = true
 adk-core.workspace = true
+adk-eval.workspace = true
 adk-agent.workspace = true
 adk-runner.workspace = true
 adk-session.workspace = true

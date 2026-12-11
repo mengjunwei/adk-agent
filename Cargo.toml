@@ -93,6 +93,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 adk-core = { version = "3.0.0", default-features = false }
 adk-model = { version = "3.0.0", default-features = false, features = ["openai", "anthropic"] }
 adk-agent = { version = "3.0.0", default-features = false }
+adk-eval = "3.0.0"  # TraceAnalyzer：LoopGuard 循环判定（工具调用冗余/重复识别，轻量无重依赖）
 adk-browser = "3.0.0"  # WebDriver 真浏览器工具集（thirtyfour 驱动 Chrome——JS 壳/SPA/反爬页的升级通道）
 adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
 adk-session = { version = "3.0.0", default-features = false, features = ["sqlite"] } # sqlite run store（DurableRunStore/ScheduleStore 后端）

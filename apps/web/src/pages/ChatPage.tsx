@@ -557,6 +557,38 @@ function ChatInner(props: { sessionId: string }) {
         removeRestored(callId);
       });
   };
+  // 变更集批量决策（scope=invocation，借鉴 harness §7.26）：同轮全部未决兄弟
+  // 一并落定——锚点寻址单次 POST（服务端按 (session, run) 聚批回填），resume
+  // 一次；决定语义逐项同款（各卡终态经 approval_done 消账）
+  const onInteractionBatchDecision = (allow: boolean) => {
+    const ids = Array.from(pendingCallIds);
+    const anchor = ids[0];
+    if (anchor === undefined) return;
+    for (const id of ids) {
+      dispatch({
+        type: 'interaction_settled',
+        callId: id,
+        decision: allow ? 'allowed' : 'denied',
+        origin: interactionOrigin(id),
+      });
+    }
+    setApprovalBusy(true);
+    void client
+      .httpFetch(`/api/runs/${resolveRunId(anchor)}/approve?scope=invocation`, {
+        json: { approvalId: anchor, approved: allow },
+      })
+      .then(() => run.start(''))
+      .catch(() => {
+        // 4101 幂等竞态与单项同款（服务端丢弃回执）——不回滚卡片防重复审批
+      })
+      .finally(() => {
+        setApprovalBusy(false);
+        for (const id of ids) {
+          dispatch({ type: 'approval_done', callId: id });
+          removeRestored(id);
+        }
+      });
+  };
 
   // ask_user 回答通道（goal P2；SSE 实时卡与恢复卡共用）：askAnswer 以
   // callId 寻址（双寻址 call_id 优先）POST /api/ask-answer。回填成功与 4101
@@ -671,6 +703,9 @@ function ChatInner(props: { sessionId: string }) {
               turnJump={turnJump}
               onActiveTurnChange={setActiveTurnMsgId}
               onInteractionDecision={onInteractionDecision}
+              onInteractionBatchDecision={
+                pendingCallIds.size > 1 ? onInteractionBatchDecision : undefined
+              }
               onInteractionAnswer={onInteractionAnswer}
               // 错误条重试（对齐参照实现 Z8）：语义 = resume run（空文本恢复——与审批
               // 回填恢复链同款）；resume SSE 错误兜底吞掉不阻断 UI

@@ -373,8 +373,11 @@ pub struct AppConfig {
     ///（服务端进程直抓公网 URL，经 SSRF egress 守卫；审批走三层裁决）
     pub web_fetch: WebFetchSection,
     /// browser 域：默认关闭——enabled=true 时挂载 adk-browser 真浏览器工具集
-    ///（Scraping 档；需宿主机 WebDriver 端点可达）
+    ///（全档：交互/Cookie/PDF；需宿主机 WebDriver 端点可达）
     pub browser: BrowserSection,
+    /// hooks 域：默认关闭——enabled=true 时工具调用前后执行管理员配置的命令
+    ///（[[hooks.rules]] 审计/护栏脚本）
+    pub hooks: HooksSection,
 }
 
 /// board 域配置（二期 board P4）：开关语义只控制板工具与消费注入
@@ -416,10 +419,12 @@ pub struct WebFetchSection {
 }
 
 /// `[browser]` 段：真浏览器域（adk-browser，WebDriver/thirtyfour 驱动）。
-/// enabled=true 时注册 Scraping 档浏览器工具集（导航/提取/截图/等待 13 工具；
-/// `browser_evaluate_js`/`browser_file_upload` 危险面永不挂载）——web_fetch
-/// 空内容护栏的升级通道（JS 壳/SPA/UA 反爬页）。`browser_navigate` 与
-/// web_fetch 同款 URL 审批接线（预白名单免卡、standing 按域名记住）。
+/// enabled=true 时注册全档浏览器工具集（导航/提取/等待/截图/PDF/交互/Cookie/
+/// 窗口/frames）——web_fetch 空内容护栏的升级通道（JS 壳/SPA/UA 反爬页），
+/// 含登录态（Cookie 注入）与表单交互。治理：`browser_navigate` 走 URL 审批
+/// （预白名单免卡、standing 按域名记住）、动作类 20 工具（交互/Cookie 变更/
+/// 窗口变更）走动作审批、读取/提取/截图/PDF 直通；`browser_evaluate_js`/
+/// `browser_file_upload` 危险面永不挂载。
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct BrowserSection {
@@ -456,6 +461,75 @@ impl Default for BrowserSection {
             webdriver_url: "http://localhost:4444".into(),
             user_agent: None,
         }
+    }
+}
+
+/// `[[hooks.rules]]` 段：工具生命周期钩子（借鉴 harness §7.22）——管理员配置的
+/// shell 命令在工具调用前后执行（审计/护栏脚本）。`event` 取 pre_tool|post_tool；
+/// `match` 为工具名 glob（缺省匹配全部；`*` 通配、`prefix*` 前缀）；pre_tool 且
+/// `fail_closed=true` 时命令失败即阻断工具执行（护栏语义），post_tool 恒观察不阻断。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct HooksSection {
+    /// 总开关：false 时钩子全部不生效
+    pub enabled: bool,
+    /// 钩子规则表
+    pub rules: Vec<HookSpecConfig>,
+}
+
+/// 单条钩子规则。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct HookSpecConfig {
+    /// pre_tool | post_tool
+    pub event: String,
+    /// 要执行的 shell 命令（cmd /C 或 sh -c）
+    pub command: String,
+    /// 工具名 glob（缺省全部）；`match` 是 serde 键名（Rust 字段名避关键字）
+    #[serde(rename = "match")]
+    pub match_glob: Option<String>,
+    /// 命令超时（秒）
+    pub timeout_sec: u64,
+    /// pre_tool 命令失败时是否阻断工具执行
+    pub fail_closed: bool,
+}
+
+impl Default for HookSpecConfig {
+    fn default() -> Self {
+        Self {
+            event: "pre_tool".into(),
+            command: String::new(),
+            match_glob: None,
+            timeout_sec: 10,
+            fail_closed: false,
+        }
+    }
+}
+
+impl HooksSection {
+    /// 词表/必填收口：event ∈ {pre_tool, post_tool}、command 非空、超时 ≥1s。
+    pub fn validate(&self) -> AppResult<()> {
+        for (i, r) in self.rules.iter().enumerate() {
+            match r.event.as_str() {
+                "pre_tool" | "post_tool" => {}
+                other => {
+                    return Err(AppError::Invalid(format!(
+                        "[hooks.rules[{i}]].event 仅支持 pre_tool/post_tool，收到：{other}"
+                    )));
+                }
+            }
+            if r.command.trim().is_empty() {
+                return Err(AppError::Invalid(format!(
+                    "[hooks.rules[{i}]].command 不能为空"
+                )));
+            }
+            if r.timeout_sec == 0 {
+                return Err(AppError::Invalid(format!(
+                    "[hooks.rules[{i}]].timeout_sec 须 ≥1"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -499,6 +573,8 @@ impl AppConfig {
         self.skill.validate()?;
         // browser 段：引擎名收口（chrome|edge|firefox）
         self.browser.validate()?;
+        // hooks 段：event 词表/必填收口
+        self.hooks.validate()?;
         match self.profile {
             Profile::Solo => {
                 if self.cluster.is_some() {

@@ -116,6 +116,7 @@ export interface UiToolLike {
 export function toolTitle(tool: string, args?: string | null): string {
   const t = (tool ?? '').trim();
   const a = parseToolArgs(args);
+  if (t === 'write_todos' || t === 'update_todo') return '任务清单';
   switch (classifyTool(t)) {
     case 'run': {
       const cmd = argText(a, ['command', 'cmd']);
@@ -149,6 +150,8 @@ export function toolTitle(tool: string, args?: string | null): string {
 
 /** 运行中动词标签（渐变流动文字承载运行态，无 spinner pill）。 */
 export function runningLabel(tool: string): string {
+  const base0 = (tool ?? '').trim().split(' · ')[0] ?? '';
+  if (base0 === 'write_todos' || base0 === 'update_todo') return '正在更新任务清单';
   switch (classifyTool(tool)) {
     case 'run':
       return '正在执行命令';
@@ -180,6 +183,9 @@ function baseToolName(tool: string): string {
  */
 export function toolKindLabel(tool: string, running: boolean): string {
   const base = baseToolName(tool);
+  if (base === 'write_todos' || base === 'update_todo') {
+    return running ? '正在更新任务清单' : '任务清单';
+  }
   const bucket = classifyTool(tool);
   if (bucket === 'run') return running ? '正在执行' : '已执行';
   if (base === 'read_file' || base === '读取文件') return running ? '正在读取' : '已读取';
@@ -322,7 +328,7 @@ export function changeGroupFiles(items: GroupableToolRef[]): string[] | null {
 //   edit_file=path+old+new；glob/grep=pattern
 
 /** 展开体形态：shell（命令块+输出）| file（路径+内容）| params（参数 JSON 段）。 */
-export type ToolBodyKind = 'shell' | 'file' | 'params';
+export type ToolBodyKind = 'shell' | 'file' | 'params' | 'todos';
 
 /**
  * 展开体形态分类：shell 工具走命令块；写/读文件走文件块（路径+content 内容）；
@@ -333,6 +339,7 @@ export function toolBodyKind(tool: string): ToolBodyKind {
   const base = (tool ?? '').trim().split(' · ')[0] ?? '';
   if (classifyTool(tool) === 'change') return 'file';
   if (base === 'read_file' || base === '读取文件') return 'file';
+  if (base === 'write_todos' || base === 'update_todo') return 'todos';
   return 'params';
 }
 
@@ -495,4 +502,59 @@ export function screenshotImageOf(response?: unknown): string | null {
     return `data:${mime};base64,${b64}`;
   }
   return null;
+}
+
+
+/** todo 清单项（ZCode 逆向契约：content/step/title/text/activeForm 字段兜底、
+ *  status 归一 pending|in_progress|completed、priority 可选透传）。 */
+export interface TodoItemView {
+  id: string;
+  content: string;
+  activeForm?: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority?: string;
+}
+
+function todoItemOf(raw: unknown, i: number): TodoItemView | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const pick = (...keys: string[]): string => {
+    for (const k of keys) {
+      const v = o[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
+  // 字段兜底序列与 ZCode mapTodoItem 同序（content → step → title → text → activeForm）
+  const content = pick('content', 'step', 'title', 'text', 'activeForm');
+  if (!content) return null;
+  const s = typeof o.status === 'string' ? o.status.replace(/-/g, '_').toLowerCase() : '';
+  const status =
+    s === 'in_progress' || s === 'completed' ? s : 'pending';
+  const id = pick('id') || 't' + (i + 1);
+  const activeForm = pick('activeForm');
+  const priority = pick('priority');
+  return {
+    id,
+    content,
+    status,
+    ...(activeForm ? { activeForm } : {}),
+    ...(priority ? { priority } : {}),
+  };
+}
+
+/** 清单派生：write_todos/update_todo 响应 {items,revision}（回放面）；响应缺席
+ *  回落 args.items（write_todos 流式 running 期即显计划）。非清单形态返回 null。 */
+export function todoItemsOf(response: unknown, args?: string | null): TodoItemView[] | null {
+  const from = (v: unknown): TodoItemView[] | null => {
+    const arr = Array.isArray(v)
+      ? v
+      : v && typeof v === 'object' && Array.isArray((v as { items?: unknown }).items)
+        ? ((v as { items: unknown[] }).items)
+        : null;
+    if (!arr || arr.length === 0) return null;
+    const items = arr.map(todoItemOf).filter((x): x is TodoItemView => x !== null);
+    return items.length ? items : null;
+  };
+  return from(response) ?? from(parseToolArgs(args));
 }
