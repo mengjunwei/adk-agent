@@ -1,7 +1,7 @@
 // 会话加载与 run 流消费 hooks。
 // 渲染链（设计 §4.2）：token → rAF 合帧（本文件 buffer）→ reducer setState
 //   → Streamdown 块级 memo（Task 7）→ TanStack Virtual 虚拟滚动（Task 7）。
-import { useCallback, useEffect, useRef, useState, type Dispatch } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch } from 'react';
 import type { ApiClient } from '@/api/client';
 import type {
   EventDto,
@@ -524,8 +524,21 @@ export function useRunStream(
   const bufferRef = useRef<DeltaSeg[]>([]);
   const cancelFlushRef = useRef<(() => void) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  // 会话身份哨兵（串台根修②）：hook 最新 sessionId——在途流的事件回调据此判别
+  // 「流归属会话 ≠ 当前会话」（用户已切走）丢弃迟到派发。layout effect 同步于
+  // 提交更新（SSE 回调是独立任务，永远读不到「已提交未更新」的中间态——passive
+  // effect 更新会留窗口）。渲染期直写 ref 违 react-hooks/refs，故走 effect
+  const activeSidRef = useRef(sessionId);
+  useLayoutEffect(() => {
+    activeSidRef.current = sessionId;
+  }, [sessionId]);
 
-  // 卸载清理：中断在途流并取消挂起的合帧帧（帧回调在卸载后不应再触发 dispatch）
+  // 切换即清理（串台根修①）：/sessions/:id 切换会话复用同一 ChatPage 实例
+  //（路由参数变更不卸载）——清理若只挂卸载，在途 run 流便持续向已切走的页面
+  // 派发事件（旧会话 SSE 增量渲染进新会话——串台）。挂 sessionId 依赖：切换/
+  // 卸载都中止在途流 + 取消挂起合帧帧 + 清空增量缓冲。run 服务端继续执行不受理
+  // 断（对齐刷新恢复链语义：流断 ≠ run 停），返回旧会话经回放 + run/stream
+  // 恢复订阅重建实时视图
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
@@ -534,8 +547,10 @@ export function useRunStream(
         cancelFlushRef.current();
         cancelFlushRef.current = null;
       }
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- bufferRef 是增量缓冲非渲染节点：清理期取当下值清零（切走后残留增量不可达——挂起帧已取消且 start 起手再清零）正是本意
+      bufferRef.current.splice(0);
     };
-  }, []);
+  }, [sessionId]);
 
   const flush = useCallback(() => {
     dispatchDeltaSegs(dispatch, bufferRef.current);
@@ -574,6 +589,12 @@ export function useRunStream(
         json,
         signal: controller.signal,
         onEvent: (event: SseEvent) => {
+          // 迟到事件哨兵（串台根修②）：闭包 sessionId = 流归属会话（start 即此
+          // 会话的 run），≠ 哨兵（当前会话）= 用户已切走——事件丢弃不派发。覆盖
+          // ①切换提交到清理生效之间的到达事件（切换中止已封死主流窗口，此为同帧
+          // 兜底）；②切换后经异步链启动的过期流（审批回填 → run.start('') resume
+          // ——POST 仍照常发出，服务端决定消费不受影响，仅显示事件不入新会话视图）
+          if (activeSidRef.current !== sessionId) return;
           handleRunEvent(dispatch, event, {
             buffer: bufferRef.current,
             cancelFlushRef,
