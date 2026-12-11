@@ -62,7 +62,7 @@ function makeClient(opts?: { subagents?: SubagentSnapshot[]; childEvents?: unkno
       paths.push(path);
       if (path === '/api/health') return { capabilities: ['subagent'] };
       if (path.endsWith('/api/sessions/s-1')) return { id: 's-1', title: '父会话' };
-      if (path === '/api/sessions/s-1/events?cursor=') {
+      if (path === '/api/sessions/s-1/events?cursor=&limit=200') {
         return {
           items: [
             { ordinal: 1, kind: 'message', role: 1, text: '父会话消息', meta: null, createdAt: '2026-12-08T00:00:00Z' },
@@ -156,7 +156,7 @@ describe('ChatPage 子代理分屏', () => {
     const httpFetch = vi.fn(async (path: string) => {
       if (path === '/api/health') return { capabilities: ['subagent'] };
       if (path.endsWith('/api/sessions/s-1')) return { id: 's-1', title: '父会话' };
-      if (path === '/api/sessions/s-1/events?cursor=') return { items: [], nextCursor: null };
+      if (path === '/api/sessions/s-1/events?cursor=&limit=200') return { items: [], nextCursor: null };
       if (path === '/api/sessions/c1/events?cursor=&limit=200') return CHILD_EVENTS;
       if (path.endsWith('/subagents')) {
         // 慢回包：面板先挂（兜底名），随后快照就位
