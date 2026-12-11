@@ -51,6 +51,26 @@ function Harness(props: {
   );
 }
 
+/** sessionId 可变装配（会话切换串台根修测试）：rerender 变更 sessionId 模拟
+ * /sessions/:id 路由参数切换——同一 ChatPage 实例复用、组件不卸载。 */
+function SwitchHarness(props: {
+  client: ApiClient;
+  sessionId: string;
+  onReady: (api: ReturnType<typeof useRunStream>) => void;
+}) {
+  const dispatch = useChatDispatch();
+  const state = useChatState();
+  const run = useRunStream(props.client, props.sessionId);
+  props.onReady(run);
+  return (
+    <div>
+      <span data-testid="running">{String(state.running)}</span>
+      <span data-testid="items">{JSON.stringify(state.items)}</span>
+      <button onClick={() => dispatch({ type: 'noop' })}>tick</button>
+    </div>
+  );
+}
+
 describe('useRunStream', () => {
   it('text_delta 经合帧后作为单次聚合 delta 派发到 store', async () => {
     const { client, calls } = makeClient((emit) => {
@@ -270,6 +290,82 @@ describe('useRunStream', () => {
     expect(runCall?.signal?.aborted).toBe(true);
     const cancelCall = calls.find((c) => c.path === '/api/sessions/s-1/cancel');
     expect(cancelCall).toBeDefined();
+  });
+
+  it('切换会话即中止旧会话在途 run 流（串台根修①）：旧流 signal 落 aborted', async () => {
+    // /sessions/:id 切换会话复用同一 ChatPage 实例（路由参数变更不卸载）——清理
+    // 原先只挂卸载，在途 run 流便持续向已切走的页面派发事件（旧会话 SSE 增量
+    // 渲染进新会话——串台）。本用例锁死：sessionId 变更即中止在途流
+    const signals: Array<AbortSignal | undefined> = [];
+    const client = {
+      httpFetch: vi.fn(() => Promise.resolve(undefined)),
+      sseFetch: vi.fn((_path: string, opts: { signal?: AbortSignal }) => {
+        signals.push(opts.signal);
+        return new Promise(() => undefined); // 模拟在途流永不完成
+      }),
+    } as unknown as ApiClient;
+    const ready = vi.fn();
+    const { rerender } = render(
+      <ChatProvider>
+        <SwitchHarness client={client} sessionId="s-1" onReady={ready} />
+      </ChatProvider>,
+    );
+    const runA = ready.mock.calls[0]?.[0];
+    await act(async () => {
+      void runA?.start('q');
+    });
+    expect(signals[0]?.aborted).toBe(false);
+    // 切到第二会话（不卸载组件——真实路由参数切换形态）：旧流立即中止
+    rerender(
+      <ChatProvider>
+        <SwitchHarness client={client} sessionId="s-2" onReady={ready} />
+      </ChatProvider>,
+    );
+    expect(signals[0]?.aborted).toBe(true);
+  });
+
+  it('切换会话后旧流迟到事件不进当前视图（串台根修②）：哨兵按流归属会话丢弃', async () => {
+    // 哨兵兜迟到面：①切换提交到清理生效之间的到达事件（同帧窗口）；②切换后经
+    // 异步链启动的过期流（审批回填 → run.start('') resume——POST 照发、显示丢弃，
+    // run_started 不落 running）。本用例越过 abort 直接驱动旧流回调锁死哨兵面
+    let laterEmit: ((type: string, payload?: Record<string, unknown>) => void) | null = null;
+    const client = {
+      httpFetch: vi.fn(() => Promise.resolve(undefined)),
+      sseFetch: vi.fn(
+        (_path: string, opts: { signal?: AbortSignal; onEvent: (e: unknown) => void }) => {
+          opts.onEvent({ type: 'text_delta', delta: '切换前' });
+          laterEmit = (type, payload) => opts.onEvent({ type, ...payload });
+          return new Promise(() => undefined); // 流挂在途（不靠 EOF 收尾）
+        },
+      ),
+    } as unknown as ApiClient;
+    const ready = vi.fn();
+    const { rerender, container, getByTestId } = render(
+      <ChatProvider>
+        <SwitchHarness client={client} sessionId="s-1" onReady={ready} />
+      </ChatProvider>,
+    );
+    const runA = ready.mock.calls[0]?.[0];
+    await act(async () => {
+      void runA?.start('q');
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    // 切换前：会话 A 增量正常进视图
+    expect(container.textContent).toContain('切换前');
+    // 切到第二会话后驱动旧流事件：delta 与 run_started 一律丢弃——新会话视图
+    // 不出现串台增量，running 不被旧流置位
+    rerender(
+      <ChatProvider>
+        <SwitchHarness client={client} sessionId="s-2" onReady={ready} />
+      </ChatProvider>,
+    );
+    await act(async () => {
+      laterEmit?.('text_delta', { delta: '串台增量' });
+      laterEmit?.('run_started', { runId: 'r-x' });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(container.textContent).not.toContain('串台增量');
+    expect(getByTestId('running').textContent).toBe('false');
   });
 });
 
