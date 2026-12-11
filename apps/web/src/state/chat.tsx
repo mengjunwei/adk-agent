@@ -23,13 +23,13 @@ import {
 } from '@/utils/replayRows';
 import { estimateReasoningMs } from '@/utils/reasoning';
 import {
-  ASK_USER_TOOL,
   decisionOfResponse,
   deniedByText,
   extractPrompt,
   interactionTypeOf,
   isConfirmationPendingSummary,
   parseSummaryResponse,
+  settledOfOutcome,
   suggestRememberPrefixes,
   type InteractionDecision,
   type InteractionItem,
@@ -763,12 +763,12 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
       };
     }
     case 'approval_resolved': {
-      // 审批/ask 等待项超时终态（后端联动批 6）：等待表 TTL 到期——服务端已写
-      // Deny 决定（超时自动拒绝，模型侧自动继续），交互卡按 tool 分文案落
-      // denied 终态（不再回退 held 误导态）；pendingApproval 同步清理（等待表
-      // 行已删，恢复拉取自然归空——本地即时清防重复寻址）
-      const timeoutSummary =
-        event.tool === ASK_USER_TOOL ? '等待回答超时，已自动继续' : '审批超时，已自动拒绝';
+      // 审批/ask 等待项终态（用户回填成功即发；"timeout" 为旧 TTL 语义存量行）：
+      // 交互卡按 outcome 落定（approved=已允许 / denied=已拒绝 / answered=已回答
+      // ——不再回退 held 误导态）；pendingApproval 同步清理（等待表行已消费，恢复
+      // 拉取自然归空——本地即时清防重复寻址）。已乐观落定的卡不动（乐观决定优先，
+      // 摘要随后由 resume run 的 tool_call_finished 真实结果覆写）
+      const s = settledOfOutcome(event.outcome, event.tool, '');
       const items = state.items.map((it) =>
         it.kind === 'interaction' &&
         it.callId === event.functionCallId &&
@@ -776,9 +776,10 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
           ? {
               ...it,
               phase: 'settled' as const,
-              decision: 'denied' as const,
-              resultSummary: timeoutSummary,
-              resultIsError: true,
+              decision: s.decision,
+              answer: s.answer || it.answer,
+              resultSummary: it.resultSummary || s.resultSummary,
+              resultIsError: s.resultIsError,
             }
           : it,
       );
@@ -1482,9 +1483,10 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         break;
       }
       case 'approval_resolved': {
-        // 超时终态落库行（后端联动批 6）：审批证据 + denied 决定标记（超时自动
-        // 拒绝——tool_result 终局行随后的 denied 判定同向收敛，先到为准不翻转）。
-        // 已落卡就地更新（行序晚于 approval_requested——恢复卡已以 unknown 落位）
+        // 终态落库行（用户回填成功即落；"timeout" 为旧 TTL 语义存量行）：审批
+        // 证据 + outcome 决定标记（approved/denied/answered——tool_result 终局行
+        // 随后的同向判定收敛，先到为准不翻转）。已落卡就地更新（行序晚于
+        // approval_requested——恢复卡已以 unknown 落位）
         const m = (meta ?? {}) as Record<string, unknown>;
         if (isPlaceholderConfirmation(ev.text) || isCodecRowMeta(meta)) break;
         const callId = typeof m['functionCallId'] === 'string' ? m['functionCallId'] : '';
@@ -1493,11 +1495,14 @@ export function replayToItems(events: EventDto[]): UiItem[] {
         ce.approvalSeen = true;
         if (!ce.tool) ce.tool = typeof m['tool'] === 'string' ? m['tool'] : '';
         if (!ce.settled) {
+          const outcome = typeof m['outcome'] === 'string' ? m['outcome'] : 'timeout';
+          const s = settledOfOutcome(outcome, ce.tool, ev.text ?? '');
           ce.settled = true;
-          ce.decision = 'denied';
-          ce.resultSummary = ev.text ?? '审批超时，已自动拒绝';
-          ce.resultIsError = true;
-          // 已落 interaction 卡就地落终态（unknown/held → settled denied）
+          ce.decision = s.decision;
+          ce.answer = s.answer || ce.answer;
+          ce.resultSummary = s.resultSummary;
+          ce.resultIsError = s.resultIsError;
+          // 已落 interaction 卡就地落终态（unknown/held → settled）
           const idx = items.findIndex((it) => it.kind === 'interaction' && it.callId === callId);
           if (idx !== -1) {
             const target = items[idx];
@@ -1505,9 +1510,10 @@ export function replayToItems(events: EventDto[]): UiItem[] {
               items[idx] = {
                 ...target,
                 phase: 'settled',
-                decision: 'denied',
-                resultSummary: ce.resultSummary,
-                resultIsError: true,
+                decision: s.decision,
+                answer: s.answer || target.answer,
+                resultSummary: s.resultSummary,
+                resultIsError: s.resultIsError,
               };
             }
           }
