@@ -109,11 +109,20 @@ impl tools::ApprovalStore for MockApprovalStore {
         &self,
         function_call_id: &str,
     ) -> util::AppResult<Option<tools::ApprovalDecision>> {
-        Ok(self
+        // 取走即消费删行（与 approval 域真实语义同款——不再以未决形态回流收件箱）；
+        // 无决定不删（未决行保留可寻址回填——真实 store 同款条件 DELETE）
+        let decision = self
             .decisions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(function_call_id))
+            .remove(function_call_id);
+        if decision.is_some() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|r| r.function_call_id != function_call_id);
+        }
+        Ok(decision)
     }
 
     async fn decide(
@@ -533,7 +542,6 @@ async fn approval_bridge_polls_store_and_resolves_decision() {
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-x".into(),
         },
-        Duration::from_secs(5),
     );
     let req = ToolConfirmationRequest {
         tool_name: "shell".into(),
@@ -588,7 +596,6 @@ async fn approval_bridge_resolves_decision_via_call_id() {
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-f1".into(),
         },
-        Duration::from_secs(5),
     )
     .with_poll_interval(Duration::from_millis(10));
     let req = ToolConfirmationRequest {
@@ -637,8 +644,11 @@ async fn approval_bridge_resolves_decision_via_call_id() {
     assert_eq!(decision, adk_core::ToolConfirmationDecision::Approve);
 }
 
+/// 审批无超时（docs/approval-timeout-semantics.md）：桥 decide 无内建 deadline、
+/// 不自动 Deny——等待项一直存活到用户决定（旧实现超时 Deny + cancel_pending 会把
+/// 挂起调用变成无法回填的孤儿，真机 15 分钟后点允许全部 4101 的根因之一）。
 #[tokio::test]
-async fn approval_bridge_times_out_to_deny_and_cleans_pending() {
+async fn approval_bridge_waits_without_denying() {
     let store: Arc<dyn tools::ApprovalStore> = Arc::new(MockApprovalStore::default());
     let tenant_id = uuid::Uuid::now_v7();
     let bridge = tools::AdkConfirmationBridge::new(
@@ -649,7 +659,6 @@ async fn approval_bridge_times_out_to_deny_and_cleans_pending() {
             session_id: uuid::Uuid::now_v7(),
             run_id: "run-y".into(),
         },
-        Duration::from_millis(150),
     )
     .with_poll_interval(Duration::from_millis(20));
     let req = ToolConfirmationRequest {
@@ -660,20 +669,32 @@ async fn approval_bridge_times_out_to_deny_and_cleans_pending() {
         origin: None,
         evidence: vec![],
     };
-    let decision = bridge
-        .decide(&req)
-        .await
-        .unwrap_or_else(|e| panic!("超时路径不应报错：{}", e.message));
-    assert_eq!(
-        decision,
-        adk_core::ToolConfirmationDecision::Deny,
-        "超时默认拒绝"
+    let handle = tokio::spawn(async move { bridge.decide(&req).await });
+    // 远超旧超时窗（150ms）后仍在等待：无内建 deadline、pending 行保留
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !handle.is_finished(),
+        "超时窗过后桥必须仍在等待——绝不自动 Deny"
     );
     let left = store
         .pending_count(tenant_id)
         .await
         .unwrap_or_else(|e| panic!("pending_count 失败：{e}"));
-    assert_eq!(left, 0, "超时后 pending 必须清理");
+    assert_eq!(left, 1, "等待行保留——REST approve 回填的寻址事实源");
+    // 用户决定到达才返回
+    store
+        .decide_by_call("call-t", tools::ApprovalDecision::Deny { reason: "危险命令".into() })
+        .await
+        .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
+    let decision = handle
+        .await
+        .unwrap_or_else(|e| panic!("桥任务 join 失败：{e}"))
+        .unwrap_or_else(|e| panic!("桥 decide 失败：{}", e.message));
+    assert_eq!(
+        decision,
+        adk_core::ToolConfirmationDecision::Deny,
+        "决定（非超时）才返回 Deny"
+    );
 }
 
 #[tokio::test]

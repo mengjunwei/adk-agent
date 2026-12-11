@@ -9,6 +9,7 @@ pub mod m20261206_000004_skill;
 pub mod m20261206_000005_subagent_fork;
 pub mod m20261208_000001_approval_pending;
 pub mod m20261208_000002_goal_time;
+pub mod m20261210_000001_event_kind_range;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -27,6 +28,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000005_subagent_fork::Migration),
             Box::new(m20261208_000001_approval_pending::Migration),
             Box::new(m20261208_000002_goal_time::Migration),
+            // approval_resolved 终态行落库修复：session_events.kind 值域 1..15 → 1..16
+            Box::new(m20261210_000001_event_kind_range::Migration),
         ]
     }
 }

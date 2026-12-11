@@ -489,7 +489,7 @@ async fn approve_by_call_id_closes_release_loop() {
         session_id,
         run_id: "run-e2e".into(),
     };
-    let bridge = tools::AdkConfirmationBridge::new(store, ctx, std::time::Duration::from_secs(5))
+    let bridge = tools::AdkConfirmationBridge::new(store, ctx)
         .with_poll_interval(std::time::Duration::from_millis(5));
     let confirm = adk_core::ToolConfirmationRequest::new(
         "shell",
@@ -538,15 +538,15 @@ async fn approve_by_call_id_closes_release_loop() {
         "放行链路闭合：桥取到 Approve 而非超时 Deny"
     );
 
-    // run 收尾清场（AgentService::clear_pending_approvals 同款，cancel_pending）
+    // 桥取走即消费删行：run 收尾清场（cancel_pending）对已消费行幂等落空
     assert!(
-        tools::ApprovalStore::cancel_pending(gate.as_ref(), "call-e2e-1")
+        !tools::ApprovalStore::cancel_pending(gate.as_ref(), "call-e2e-1")
             .await
-            .unwrap_or(false),
-        "run 收尾清场命中"
+            .unwrap_or(true),
+        "取走即删行——清场幂等落空（无脏数据滞留）"
     );
 
-    // 假回执回归：清场后再次回填同 callId → 4101 幂等（不复活、不重复放行）
+    // 假回执回归：消费后再次回填同 callId → 4101 幂等（不复活、不重复放行）
     let replay = json_req(
         Method::POST,
         &format!("/api/runs/{}/approve", uuid::Uuid::now_v7()),

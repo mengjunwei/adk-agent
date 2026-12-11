@@ -158,17 +158,18 @@ pub enum SseEvent {
     SubagentWaitingApproval {
         subagent: SubagentSnapshot,
     },
-    /// 审批/ask 等待项终态推送（后端联动批 6）：等待表 TTL 到期的超时终态——
-    /// outcome 恒 "timeout"（超时自动拒绝 = 模型侧收到 Deny 自动继续；参照实现
-    /// SHELL_APPROVAL_RESOLVED timeout 同语义「因审批超时已被拒绝」）。approved/
-    /// denied 走既有通道（tool_call_finished 落定）不产本变体。事件同步落
-    /// session_events（kind=approval_resolved）——回放侧交互卡终态同源。加变体
-    /// 协议流程：PROTOCOL_VERSION bump + 未知 type 一律忽略的前端约定覆盖。
+    /// 审批/ask 等待项终态推送：用户回填成功（allow/deny/回答）即发——实时侧
+    /// 交互卡立即落定，回放侧经同名 session_events 行（kind=approval_resolved）
+    /// 同源落定，刷新不回退"等待审批"误导态。审批等待**无超时**（docs/
+    /// approval-timeout-semantics.md）：等待项一直存活到用户决定，outcome 不再
+    /// 出现 "timeout"（存量行回放兼容保留该分支）。加变体协议流程：
+    /// PROTOCOL_VERSION bump + 未知 type 一律忽略的前端约定覆盖。
     ApprovalResolved {
         function_call_id: String,
         tool: String,
-        /// 终态类别：本批恒 "timeout"（枚举串前向兼容——后续 approved/denied
-        /// 显式终态扩展时旧客户端未知值忽略）
+        /// 终态类别："approved"（允许执行）/ "denied"（拒绝——note 即拒绝理由）
+        /// / "answered"（ask 文本回答——正文在同名落库行 text）。枚举串前向兼容：
+        /// 旧客户端未知值忽略
         outcome: String,
     },
 }

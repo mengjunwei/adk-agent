@@ -8,8 +8,10 @@
 //! 2. ask-answer 重启回填：通道失联（submit_ask_answer false）→ decide_by_call 把
 //!    文本经 Approve{answer} 落库 → take_decision 取到文本；
 //! 3. 既有语义跨重启保持：取走幂等（二次 None）/decide 幂等回执（二次 false）/
-//!    C2③ 已决保留 / TTL 过期清理 / 超容拒绝 / cancel 幂等 / ownership 归属；
-//! 4. inbox_by_session 重启后窄兜底并入（前端审批卡不丢）。
+//!    C2③ 已决保留 / 无 TTL（等待无超时，过期样本存活到用户决定）/ 超容拒绝 /
+//!    cancel 幂等 / ownership 归属；
+//! 4. inbox_by_session 重启后窄兜底并入（前端审批卡不丢；只列未决行——已决行
+//!    不得复活为可点按钮）。
 //!
 //! 夹具沿 approval_test.rs 惯例：临时文件 SQLite DSN（db-core 读写双池）+ 全表
 //! 迁移；断言全 panic! 形态（clippy unwrap_used deny）。
@@ -249,19 +251,20 @@ async fn decided_entry_survives_restart_and_re_register() {
         .flatten()
         .unwrap_or_else(|| panic!("早到回填的决定必须跨重启存活"));
     assert_eq!(taken, ApprovalDecision::Approve { answer: None });
-    // 计数不增（新登记被放弃）
+    // 重登记被已决保留分支放弃（不产生第二条）；take 消费后行随之出表
     let count = gate2
         .pending_count(fx.tenant)
         .await
         .ok()
-        .unwrap_or(2);
-    assert_eq!(count, 1, "已决保留语义下重登记不产生第二条");
+        .unwrap_or(1);
+    assert_eq!(count, 0, "取走即消费删行——已决保留分支未产生第二条");
 }
 
-/// TTL 过期清理跨重启：过期样本重启后经写入期惰性回收出表（迟到回填幂等丢弃、
-/// call_id 轮询落空），新鲜项不受波及。
+/// 无 TTL 跨重启（审批不超时——docs/approval-timeout-semantics.md）：超"旧 TTL
+/// 窗"的样本重启后仍存活、仍可回填消费——真机缺陷回归：15 分钟后点允许全部
+/// 4101（旧实现 TTL 已自动拒绝清行）。
 #[tokio::test]
-async fn ttl_expiry_reclaimed_after_restart() {
+async fn no_ttl_stale_pending_survives_restart() {
     let fx = setup().await;
     let mut stale = pending_req(fx.tenant, fx.session, "call-stale-restart");
     stale.created_at = chrono::Utc::now() - chrono::Duration::minutes(16);
@@ -271,30 +274,33 @@ async fn ttl_expiry_reclaimed_after_restart() {
         .ok()
         .unwrap_or_else(|| panic!("过期样本登记失败"));
     let gate2 = restart(&fx);
-    // 写入期惰性回收触发点：登记一条新鲜项
+    // 重启后再登记一条新鲜项：写入期不再顺手回收旧样本
     let fresh = pending_req(fx.tenant, fx.session, "call-fresh-restart");
     gate2
         .record_pending(fresh.clone())
         .await
         .ok()
         .unwrap_or_else(|| panic!("新鲜项登记失败"));
-    // 过期条目出表：迟到 decide 幂等丢弃
+    // 旧样本跨重启存活：迟到 decide 仍成功（审批等待无超时）
     let late = ApprovalStore::decide(&gate2, stale.request_id, ApprovalDecision::Approve {
         answer: None,
     })
     .await
     .ok()
-    .unwrap_or(true);
-    assert!(!late, "超 TTL 条目已被回收，迟到回填幂等丢弃");
-    // call_id 轮询落空
-    let none = ApprovalStore::take_decision(&gate2, "call-stale-restart")
+    .unwrap_or(false);
+    assert!(late, "超时长样本跨重启仍可回填——不因时长 4101");
+    // 消费即删行
+    let taken = ApprovalStore::take_decision(&gate2, "call-stale-restart")
         .await
         .ok()
         .flatten();
-    assert!(none.is_none(), "过期条目的 call_id 轮询不到任何决定");
+    assert!(
+        matches!(taken, Some(ApprovalDecision::Approve { answer: None })),
+        "迟到决定被 take 消费"
+    );
     // 新鲜项不受波及
-    let count = gate2.pending_count(fx.tenant).await.ok().unwrap_or(2);
-    assert_eq!(count, 1, "仅剩新鲜项");
+    let count = gate2.pending_count(fx.tenant).await.ok().unwrap_or(1);
+    assert_eq!(count, 1, "旧样本消费后仅剩新鲜项");
     let hit = ApprovalStore::decide(&gate2, fresh.request_id, ApprovalDecision::Approve {
         answer: None,
     })
@@ -461,7 +467,7 @@ async fn replaced_delete_spares_decided_row() {
         .flatten()
         .unwrap_or_else(|| panic!("已决行必须存活（I1 修复：条件 DELETE 拒删已决行）"));
     assert_eq!(taken, ApprovalDecision::Approve { answer: None });
-    // 计数=1：重登记 request B 撞唯一约束重试后经 C2③ 放弃（不产生第二条）
-    let count = fx.gate.pending_count(fx.tenant).await.ok().unwrap_or(2);
-    assert_eq!(count, 1, "已决保留语义下重登记不产生第二条");
+    // 重登记 request B 经 C2③ 放弃（不产生第二条）；take 消费后行随之出表
+    let count = fx.gate.pending_count(fx.tenant).await.ok().unwrap_or(1);
+    assert_eq!(count, 0, "取走即消费删行——已决保留分支未产生第二条");
 }

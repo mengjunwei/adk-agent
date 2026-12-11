@@ -203,7 +203,7 @@ pub async fn events(
 }
 
 /// session_events.kind（EventKind i16 常量组，phase2 权威）→ snake_case 事件名
-/// （15 种全覆盖，与 SSE 落库 kind 同名；wire::dto::EventDto.kind 为 String）。
+/// （16 种全覆盖，与 SSE 落库 kind 同名；wire::dto::EventDto.kind 为 String）。
 fn kind_name(kind: i16) -> String {
     use transcript::EventKind as K;
     match kind {
@@ -222,6 +222,9 @@ fn kind_name(kind: i16) -> String {
         K::RUN_ERROR => "run_error",
         K::RUN_INTERRUPTED => "run_interrupted",
         K::APPROVAL_REQUESTED => "approval_requested",
+        // 终态行（回填成功/超时自动拒绝）：缺此映射时回放把 kind 翻成 "unknown"，
+        // 交互卡终态永远不可见（真机：点允许→刷新→又是审批按钮的回放侧成因之一）
+        K::APPROVAL_RESOLVED => "approval_resolved",
         _ => "unknown",
     }
     .to_string()

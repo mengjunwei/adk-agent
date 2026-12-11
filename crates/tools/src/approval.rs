@@ -243,25 +243,28 @@ pub async fn hold_or_take_decision(
 ///
 /// 回路（设计 §4.1/§5）：工具触发确认 → 桥 record_pending（upsert 幂等）+ 落
 /// APPROVAL_REQUESTED + SSE `approval_requested` → REST approve 写回 store →
-/// 桥在 timeout 内轮询 `take_decision` → 决定注入下一轮 `RunConfig::tool_confirmation_decisions`；
-/// 超时 Deny 后 `cancel_pending` 清理，防止脏 pending 滞留。
-/// 桥轮询超时（L1）与等待表 TTL 扫描（L2）的双层互补语义集中说明见
-/// `docs/approval-timeout-semantics.md`。
+/// 桥轮询 `take_decision` 取到即返回（决定注入下一轮
+/// `RunConfig::tool_confirmation_decisions`）。
+///
+/// **不自设超时、不自动拒绝**（`docs/approval-timeout-semantics.md`）：本方法
+/// 一直等到决定到达；框架侧 `RunConfig::tool_confirmation_timeout` 到点后 drop
+/// 本 future，且在 `approval_store` 在场 + `deny_on_confirmation_timeout=false`
+/// （默认）时把调用转 **held**（spec 3.3 §7.3），run 以等待收尾。等待行（record_pending）
+/// 在整个等待期与挂起后都保留——它是 REST approve 回填的寻址事实源，绝不因超时
+/// cancel（cancel 会把挂起调用变成无法回填的孤儿）。
 pub struct AdkConfirmationBridge {
     store: Arc<dyn ApprovalStore>,
     ctx: ApprovalCtx,
-    timeout: Duration,
     poll_interval: Duration,
 }
 
 impl AdkConfirmationBridge {
-    pub fn new(store: Arc<dyn ApprovalStore>, ctx: ApprovalCtx, timeout: Duration) -> Self {
+    pub fn new(store: Arc<dyn ApprovalStore>, ctx: ApprovalCtx) -> Self {
         Self {
             store,
             ctx,
-            timeout,
-            // 50ms 固定间隔对 60s timeout 约 1200 次 store 往返——L3 实现的 take 查询
-            // 需低成本（主键点查）；等待更久的部署可用 with_poll_interval 调大间隔。
+            // 50ms 固定间隔下每秒 20 次 store 往返——L3 实现的 take 查询需低成本
+            // （主键点查）；长等待部署可用 with_poll_interval 调大间隔。
             poll_interval: Duration::from_millis(50),
         }
     }
@@ -305,18 +308,13 @@ impl ToolConfirmationHandler for AdkConfirmationBridge {
             .record_pending(pending)
             .await
             .map_err(store_err)?;
-        let deadline = std::time::Instant::now() + self.timeout;
+        // 无内建 deadline：一直轮询到决定到达。框架 `tool_confirmation_timeout` 到点
+        // 会 drop 本 future 并把调用转 held（approval_store 在场 + 默认不 deny_on_-
+        // confirmation_timeout——spec 3.3 §7.3）；等待行保留供 REST 回填，绝不超时 Deny。
         loop {
             match self.store.take_decision(&call_id).await {
                 Ok(Some(d)) => return Ok(to_adk(d)),
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        // 超时拒绝：清理 pending 防脏数据滞留（迟到 decide 落 false 幂等回执）
-                        let _ = self.store.cancel_pending(&call_id).await;
-                        return Ok(ToolConfirmationDecision::Deny);
-                    }
-                    tokio::time::sleep(self.poll_interval).await;
-                }
+                Ok(None) => tokio::time::sleep(self.poll_interval).await,
                 Err(e) => return Err(store_err(e)),
             }
         }
