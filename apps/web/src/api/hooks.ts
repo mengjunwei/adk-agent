@@ -46,15 +46,25 @@ export function useSession(
     void (async () => {
       try {
         const dto = await client.httpFetch<SessionDto>(`/api/sessions/${sessionId}`);
-        // 事件回放游标为 string 透传（phase4 定稿 Page.next_cursor: Option<String>），空串=从头回放
-        const page = await client.httpFetch<Page<EventDto>>(
-          `/api/sessions/${sessionId}/events?cursor=`,
-        );
+        // 事件回放游标链路（真机根修：单页拉取在事件超页容量后截断历史——末段
+        // run_finished 缺失使轮次头悬空成「工作中」、尾部轮次整段消失；与子代理
+        // 面板装载同款游标续拉循环，完整回放全量事件）
+        const all: EventDto[] = [];
+        let cursor = '';
+        for (let page = 0; page < 100; page += 1) {
+          const res = await client.httpFetch<Page<EventDto>>(
+            `/api/sessions/${sessionId}/events?cursor=${cursor}&limit=200`,
+          );
+          all.push(...res.items);
+          const next = res.nextCursor ?? '';
+          if (res.items.length < 200 || next === '' || next === cursor) break;
+          cursor = next;
+        }
         if (!alive) return;
         setLoaded({ sid: sessionId, dto });
-        dispatch({ type: 'reset', items: replayToItems(page.items) });
+        dispatch({ type: 'reset', items: replayToItems(all) });
         // 回放恢复用量（审计 P2）：最后一条 USAGE 行 meta.total/window → 圆环数据源
-        const lastUsage = [...page.items].reverse().find((e) => e.kind === 'usage');
+        const lastUsage = [...all].reverse().find((e) => e.kind === 'usage');
         const meta = lastUsage?.meta as { total?: number; window?: number } | undefined;
         if (
           meta &&
