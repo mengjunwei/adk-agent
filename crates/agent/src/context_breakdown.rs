@@ -8,7 +8,7 @@
 //!
 //! 分桶映射（本项目结构 → 参照口径七桶；source key 与参照实现同款，前端
 //! 按 source 映射文案）：
-//! - `system_prompt`：compose_instruction 产物 − 工具指导段（含
+//! - `system_prompt`：compose_instruction 产物 − 工具指导段（含 BEHAVIOR_GUIDE /
 //!   TOOL_RESULT_PRESENTATION / environment / SUBAGENT_HINTS 零头——分隔符
 //!   与附加段归本桶，保证守恒式 system + tool == composed 全文长度）
 //! - `tool_prompt`：BASE_INSTRUCTION 的工具纪律两节（Don't Waste Calls /

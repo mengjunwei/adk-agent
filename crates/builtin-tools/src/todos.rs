@@ -101,10 +101,17 @@ pub fn write_todos_tool() -> Arc<dyn Tool> {
     Arc::new(
         FunctionTool::new(
             "write_todos",
-            "Create or replace the shared todo list for a multi-step task. Lay out the plan \
-before you start, then keep statuses current with update_todo (pending / in_progress / \
-completed). Keep exactly one item in_progress at a time. The list is shown to the user as \
-your plan of attack.",
+            // 使用面描述对齐 Claude Code 的 TodoWrite「When to Use」：何时开清单 /
+            // 新请求换新单 / 单条 in_progress / 完成即标 / 纯问答不开——此前仅一句
+            // 「multi-step task」，模型（真机 GLM）很少主动开清单
+            "Create or replace the shared todo list. Use it for work that takes 3 or more steps, \
+             or when the user gives several tasks at once; skip it for a single straightforward \
+             step or a purely conversational or informational reply. When a new request needs its \
+             own plan, write a fresh list for it instead of extending the previous one. Lay out \
+             the plan before you start, then keep statuses current with update_todo (pending / \
+             in_progress / completed). Keep exactly one item in_progress at a time, and mark each \
+             item completed as soon as it is done rather than in a batch. The list is shown to the \
+             user as your plan of attack.",
             move |_ctx: Arc<dyn ToolContext>, args: Value| async move {
                 let parsed: WriteTodosArgs = serde_json::from_value(args)
                     .map_err(|e| crate::err::input_err(format!("参数不合法：{e}")))?;

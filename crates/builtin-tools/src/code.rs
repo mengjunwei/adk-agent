@@ -254,7 +254,11 @@ pub fn code_tools(
         out.push(Arc::new(
             FunctionTool::new(
                 "write_file",
-                "Write a file inside the workspace (echoes a unified diff).",
+                // 跨工具路由住描述面（Claude Code Write 工具同款口径）：改既有文件
+                // 走 edit_file，整文件覆写只在确有需要时
+                "Write a file inside the workspace (echoes a unified diff). Prefer edit_file \
+                 for changes to an existing file; overwrite a whole file or create a new one \
+                 only when the request requires it.",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let locks = locks.clone();
@@ -313,7 +317,12 @@ pub fn code_tools(
         out.push(Arc::new(
             FunctionTool::new(
                 "edit_file",
-                "Replace a target string in a file (echoes a unified diff).",
+                // 省往返口径（Claude Code Edit 工具同款）：已知确切原文直接改，
+                // 失配被拒是廉价且安全的——届时再读文件带上下文重试
+                "Replace an exact string in an existing file (echoes a unified diff). If you \
+                 already know the exact text to replace, edit directly without re-reading the file; \
+                 when it does not match exactly once the edit is rejected, so read the file and \
+                 retry with more surrounding context.",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let locks = locks.clone();

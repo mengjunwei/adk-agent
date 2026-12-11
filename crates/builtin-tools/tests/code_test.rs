@@ -309,6 +309,28 @@ async fn write_file_against_real_workspace_root() {
     }
 }
 
+/// 描述面路由锁（Claude Code Write/Edit 工具口径借鉴）：改既有文件走 edit_file、
+/// 整文件覆写与新建按需、已知确切原文直接改——路由纪律住工具描述，不进系统提示。
+#[test]
+fn write_and_edit_descriptions_route_between_tools() {
+    let tools = tools_under(&std::env::temp_dir());
+    let desc_of = |name: &str| {
+        find(&tools, name)
+            .unwrap_or_else(|| panic!("缺少工具 {name}"))
+            .description()
+            .to_string()
+    };
+    for (name, anchor) in [
+        ("write_file", "Prefer edit_file"),
+        ("write_file", "only when the request requires it"),
+        ("edit_file", "without re-reading the file"),
+        ("edit_file", "does not match exactly once"),
+    ] {
+        let desc = desc_of(name);
+        assert!(desc.contains(anchor), "{name} 描述缺锚点 {anchor}：{desc}");
+    }
+}
+
 /// 参数 schema 下发锁（真机 tool.internal 根治）：模型侧工具声明必须带参数定义——
 /// FunctionTool::parameters_schema 默认 None 时模型无从得知参数名，实测 GLM 经
 /// cc-switch 发起空参数调用（DB meta args={}），write_file 空 path 写工作区根目录
