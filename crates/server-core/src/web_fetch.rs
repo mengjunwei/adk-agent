@@ -1,0 +1,879 @@
+//! web_fetch 桥（服务端域，ZCode WebFetch 逆向规格移植）：URL 校验 → SSRF
+//! 三层门（本地名/IP 字面量 → DNS 全解析逐 IP 黑名单 → 每跳重定向门检）→
+//! 手动重定向 GET（同 host 自动跟随 ≤10 跳、跨 host 返回重调文案）→ 正则
+//! HTML→markdown → 100K 截断 → 小模型按 prompt 回答 → 15 分钟缓存。
+//!
+//! 服务端进程直连出网（不进沙箱）；reqwest rustls 纯 Rust TLS——Windows
+//! 沙箱受限令牌的 Schannel 凭据缺陷与本路径无关。
+//!
+//! 错误分界（规格口径）：校验/SSRF 类 → Err（fail-closed）；HTTP 状态/跨域
+//! 重定向 → Ok 模型可读文案（模型可据此自纠重调）。
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use adk_core::{Content, FinishReason, Llm, LlmRequest, Part};
+use futures::StreamExt;
+use regex::Regex;
+use reqwest::header::{ACCEPT, LOCATION};
+use url::Url;
+use util::{AppError, AppResult};
+
+use builtin_tools::{RedirectHop, WebFetchOutput, WebFetcher};
+
+/// 出口 UA：浏览器形态（真机回归：UA 嗅探 WAF 对自报 UA 降级出空壳——百度对
+/// "adk-agent-WebFetch/0.1" 回 227 字节 JS 降级页，浏览器 UA 回完整 17KB 页面；
+/// 抓取工具普遍采用浏览器 UA 兼容此类站点，自报 UA 的诚实性让位于可用性）。
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+/// 单次抓取总超时（ZCode timeoutMs 6e4）。
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// 响应体字节上限（ZCode maxResponseBytes 10MiB）。
+const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+/// 送入小模型前的内容字符截断档（ZCode truncateContentForModel 100K）。
+const MODEL_CONTENT_CHARS: usize = 100_000;
+/// 重定向跳数上限（ZCode maxRedirects 10）。
+const MAX_REDIRECTS: usize = 10;
+/// 缓存 TTL（ZCode 15 分钟/URL）。
+const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+/// 缓存条目容量档（ZCode 总量 50MB/条 50MB——条目化近似：128 条 URL）。
+const CACHE_CAPACITY: u64 = 128;
+/// 小模型输出 token 上限（ZCode min(4096, max)；显式下发避开 Anthropic 4096 兜底歧义）。
+const PROCESSING_MAX_OUTPUT_TOKENS: i32 = 4096;
+
+/// 非预审批 URL 的小模型收尾护栏（ZCode `pXa` 尾注原文）。
+const GUARDRAILS: &str = "Provide a concise response based only on the content above. In your response:\n\
+ - Enforce a strict 125-character maximum for quotes from any source document. Open Source Software is ok as long as we respect the license.\n\
+ - Use quotation marks for exact language from articles; any language outside of the quotation should never be word-for-word the same.\n\
+ - You are not a lawyer and never comment on the legality of your own prompts and responses.\n\
+ - Never produce or reproduce exact song lyrics.";
+/// 预审批 URL 的收尾语（ZCode 同位替换原文——文档域放开细节摘录）。
+const PREAPPROVED_TAIL: &str =
+    "Provide a concise response based on the content above. Include relevant details, code examples, and documentation excerpts as needed.";
+/// 小模型空结果兜底文案（ZCode 同款）。
+const EMPTY_MODEL_TEXT: &str = "WebFetch completed, but the extraction model returned no text.";
+
+/// 带 webfetch_* 错误码前缀的校验/门检错误（fail-closed；消息进工具错误面）。
+fn fetch_err(code: &str, msg: impl Into<String>) -> AppError {
+    AppError::Invalid(format!("[{code}] {}", msg.into()))
+}
+
+/// 文档域名预审批（ZCode `v3a` 全域表 + `b3a` 路径限定表移植；编码绕过路径
+/// 不予预审批）。命中 + markdown 直返捷径（`dXa`）与护栏放宽（`pXa`）联动；
+/// 审批包装层（lib.rs ApprovalWebFetchTool）也消费——预审批免人工卡不免安全检查。
+pub fn is_preapproved_web_fetch_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw) else {
+        return false;
+    };
+    if u.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let path = u.path().to_ascii_lowercase();
+    // 编码绕过（ZCode：路径含 %2f/%5c/%2e 拒绝预审批）——url crate 解析时会把
+    // %2e 归一成 `.`，故原始串与解析后路径双侧检查，另拒 `.`/`..` 路径段
+    let raw_lower = raw.to_ascii_lowercase();
+    let encoded_bypass = |s: &str| s.contains("%2f") || s.contains("%5c") || s.contains("%2e");
+    let dot_segments = u
+        .path_segments()
+        .map(|mut segs| segs.any(|s| s == "." || s == ".."))
+        .unwrap_or(false);
+    if encoded_bypass(&path) || encoded_bypass(&raw_lower) || dot_segments {
+        return false;
+    }
+    /// 路径限定表（精确路径或 `path/` 前缀；ZCode `b3a`）。
+    const PATH_LIMITED: &[(&str, &str)] = &[
+        ("wordpress.org", "/documentation"),
+        ("huggingface.co", "/docs"),
+        ("www.kaggle.com", "/docs"),
+        ("vercel.com", "/docs"),
+    ];
+    for (domain, prefix) in PATH_LIMITED {
+        if host.eq_ignore_ascii_case(domain) {
+            return path == *prefix || path.starts_with(&format!("{prefix}/"));
+        }
+    }
+    /// 全域表（ZCode `v3a` 移植）。
+    const GLOBAL: &[&str] = &[
+        "modelcontextprotocol.io",
+        "agentskills.io",
+        "docs.python.org",
+        "en.cppreference.com",
+        "docs.oracle.com",
+        "learn.microsoft.com",
+        "developer.mozilla.org",
+        "go.dev",
+        "pkg.go.dev",
+        "www.php.net",
+        "docs.swift.org",
+        "kotlinlang.org",
+        "ruby-doc.org",
+        "doc.rust-lang.org",
+        "www.typescriptlang.org",
+        "react.dev",
+        "angular.io",
+        "vuejs.org",
+        "nextjs.org",
+        "expressjs.com",
+        "nodejs.org",
+        "bun.sh",
+        "jquery.com",
+        "getbootstrap.com",
+        "tailwindcss.com",
+        "d3js.org",
+        "threejs.org",
+        "redux.js.org",
+        "webpack.js.org",
+        "jestjs.io",
+        "reactrouter.com",
+        "docs.djangoproject.com",
+        "flask.palletsprojects.com",
+        "fastapi.tiangolo.com",
+        "pandas.pydata.org",
+        "numpy.org",
+        "www.tensorflow.org",
+        "pytorch.org",
+        "scikit-learn.org",
+        "matplotlib.org",
+        "requests.readthedocs.io",
+        "jupyter.org",
+        "laravel.com",
+        "symfony.com",
+        "docs.spring.io",
+        "hibernate.org",
+        "tomcat.apache.org",
+        "gradle.org",
+        "maven.apache.org",
+        "asp.net",
+        "dotnet.microsoft.com",
+        "blazor.net",
+        "reactnative.dev",
+        "docs.flutter.dev",
+        "developer.apple.com",
+        "developer.android.com",
+        "keras.io",
+        "spark.apache.org",
+        "www.mongodb.com",
+        "redis.io",
+        "www.postgresql.org",
+        "dev.mysql.com",
+        "www.sqlite.org",
+        "graphql.org",
+        "prisma.io",
+        "docs.getdbt.com",
+        "docs.aws.amazon.com",
+        "cloud.google.com",
+        "kubernetes.io",
+        "www.docker.com",
+        "www.terraform.io",
+        "www.ansible.com",
+        "docs.stripe.com",
+        "docs.netlify.com",
+        "devcenter.heroku.com",
+        "cypress.io",
+        "selenium.dev",
+        "docs.unity.com",
+        "docs.unrealengine.com",
+        "git-scm.com",
+        "nginx.org",
+        "httpd.apache.org",
+    ];
+    GLOBAL.iter().any(|d| host.eq_ignore_ascii_case(d))
+}
+
+/// URL 预校验（ZCode `Hqo`+`Kqo`）：长度/协议/凭据/HTTPS 升级/本地名/单标签/
+/// IP 字面量公网。返回强制 https 后的 URL。
+fn normalize_url(raw: &str) -> Result<Url, AppError> {
+    if raw.len() > 2_000 {
+        return Err(fetch_err(
+            "webfetch_invalid_url",
+            "URL 超过 2000 字符上限",
+        ));
+    }
+    let mut u = Url::parse(raw.trim())
+        .map_err(|_| fetch_err("webfetch_invalid_url", "URL 无法解析"))?;
+    match u.scheme() {
+        "http" => {
+            // HTTP 强制升级 HTTPS（ZCode 同款；url crate 对 https 的 set_scheme 合法）
+            u.set_scheme("https")
+                .map_err(|_| fetch_err("webfetch_invalid_url", "协议升级失败"))?;
+        }
+        "https" => {}
+        _ => {
+            return Err(fetch_err(
+                "webfetch_unsupported_protocol",
+                format!("仅支持 http/https，收到 {}:", u.scheme()),
+            ));
+        }
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(fetch_err(
+            "webfetch_credentials_in_url",
+            "URL 内嵌凭据拒绝（用带认证的 MCP 工具代替）",
+        ));
+    }
+    match u.host() {
+        None => {
+            return Err(fetch_err("webfetch_invalid_url", "URL 缺少主机名"));
+        }
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            // 本地名/无点单标签拒绝（IP 字面量走 host() 的 Ipv4/Ipv6 分支）
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || !lower.contains('.')
+            {
+                return Err(fetch_err(
+                    "webfetch_invalid_url",
+                    format!("非公网主机名拒绝：{domain}（本地服务请走沙箱 curl）"),
+                ));
+            }
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            if !util::egress::ip_is_public(IpAddr::V4(ip)) {
+                return Err(fetch_err(
+                    "webfetch_egress_blocked",
+                    format!("非公网 IP 字面量拒绝：{ip}"),
+                ));
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if !util::egress::ip_is_public(IpAddr::V6(ip)) {
+                return Err(fetch_err(
+                    "webfetch_egress_blocked",
+                    format!("非公网 IP 字面量拒绝：{ip}"),
+                ));
+            }
+        }
+    }
+    Ok(u)
+}
+
+/// 同 host 重定向判据（ZCode `Jqo`）：协议一致 + 有效端口一致 + 主机名剥
+/// www. 归一后相同。
+fn same_host_permitted(a: &Url, b: &Url) -> bool {
+    let host_of = |u: &Url| -> String {
+        u.host_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .strip_prefix("www.")
+            .unwrap_or(u.host_str().unwrap_or_default())
+            .to_ascii_lowercase()
+    };
+    a.scheme() == b.scheme()
+        && a.port_or_known_default() == b.port_or_known_default()
+        && host_of(a) == host_of(b)
+        && !host_of(a).is_empty()
+}
+
+/// 重定向集合（ZCode `Xqo`）。
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// 缓存页（转换后正文；命中仍走小模型——prompt 每次可能不同）。
+#[derive(Debug, Clone)]
+struct CachedPage {
+    final_url: String,
+    status: u16,
+    content: String,
+    truncated: bool,
+}
+
+/// 小模型处理入参（参数收口——防 clippy too_many_arguments 再犯）。
+struct ProcessInput<'a> {
+    original_url: &'a str,
+    final_url: String,
+    status: u16,
+    content_type: &'a str,
+    content: &'a str,
+    truncated: bool,
+    prompt: &'a str,
+    cache_hit: bool,
+    redirects: Vec<RedirectHop>,
+}
+
+/// web_fetch 桥：[`builtin_tools::WebFetcher`] 的服务端实现。
+pub struct WebFetchBridge {
+    resolver: Arc<llm::ModelResolver>,
+    tenant: uuid::Uuid,
+    client: reqwest::Client,
+    cache: moka::sync::Cache<String, CachedPage>,
+}
+
+impl WebFetchBridge {
+    /// 构造（同步：只持有句柄与建 client/缓存；模型按调用惰性解析）。
+    pub fn new(resolver: Arc<llm::ModelResolver>, tenant: uuid::Uuid) -> AppResult<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(USER_AGENT)
+            .timeout(FETCH_TIMEOUT)
+            .build()
+            .map_err(|e| AppError::Invalid(format!("web_fetch HTTP 客户端构造失败：{e}")))?;
+        Ok(Self {
+            resolver,
+            tenant,
+            client,
+            cache: moka::sync::Cache::builder()
+                .time_to_live(CACHE_TTL)
+                .max_capacity(CACHE_CAPACITY)
+                .build(),
+        })
+    }
+
+    /// DNS 全解析逐 IP 门检（复用 util::egress；阻塞解析入 blocking 线程）。
+    async fn egress_gate(&self, u: &Url) -> AppResult<()> {
+        let Some(host) = u.host_str().map(str::to_string) else {
+            return Err(fetch_err("webfetch_invalid_url", "重定向目标缺主机名"));
+        };
+        tokio::task::spawn_blocking(move || {
+            if util::egress::is_public_egress(&host) {
+                Ok(())
+            } else {
+                Err(fetch_err(
+                    "webfetch_egress_blocked",
+                    format!("{host} 解析到非公网地址，出站拦截（SSRF 防线）"),
+                ))
+            }
+        })
+        .await
+        .map_err(|e| AppError::Invalid(format!("web_fetch 门检任务失败：{e}")))?
+    }
+
+    /// 无会话取模型（goal 工厂同口径：租户全局默认三级解析）。
+    async fn resolve_model(&self) -> AppResult<Arc<dyn Llm>> {
+        let resolved = self
+            .resolver
+            .resolve(self.tenant, None, uuid::Uuid::nil())
+            .await
+            .map_err(|e| {
+                AppError::Invalid(format!(
+                    "[webfetch_processing_failed] web_fetch 模型解析失败（需先配置租户默认模型）：{e}"
+                ))
+            })?;
+        llm::ProviderFactory::build(&resolved)
+            .map_err(|e| AppError::Invalid(format!("[webfetch_processing_failed] 模型 provider 构造失败：{e}")))
+    }
+
+    /// 小模型处理（ZCode `n9o`+`pXa`）：单条 user 消息 = 内容 + 用户 prompt +
+    /// 护栏尾注；预审批 markdown 捷径直返。
+    async fn process_content(
+        &self,
+        input: ProcessInput<'_>,
+    ) -> AppResult<WebFetchOutput> {
+        let ProcessInput {
+            original_url,
+            final_url,
+            status,
+            content_type,
+            content,
+            mut truncated,
+            prompt,
+            cache_hit,
+            redirects,
+        } = input;
+        let preapproved = is_preapproved_web_fetch_url(original_url);
+        let mut content = content.to_string();
+        // 字符口径截断（ZCode 100K；超限追加提示并置 truncated）
+        if content.chars().count() > MODEL_CONTENT_CHARS {
+            content = content.chars().take(MODEL_CONTENT_CHARS).collect();
+            content.push_str("\n\n[WebFetch content truncated before prompt processing]");
+            truncated = true;
+        }
+        // 空内容护栏（真机回归）：转换后无可读文本（JS 壳/反爬降级页/空响应体）
+        // ——直接给模型可读结论，不空烧小模型对着空白作答（实录：百度 JS 降级页
+        // 让小模型回复"内容是空白的"并瞎猜原因）
+        if content.trim().is_empty() {
+            return Ok(WebFetchOutput {
+                url: original_url.to_string(),
+                final_url,
+                status,
+                result: "The page returned no extractable text — likely a JavaScript \
+shell, an anti-bot page, or an empty body. The fetch itself succeeded. Retry with \
+`browser_navigate` and the `browser_extract_*` tools, which render pages in a real \
+browser."
+                    .to_string(),
+                cache_hit,
+                redirects,
+                truncated: false,
+            });
+        }
+        // 捷径：预审批 + markdown + 未截断 → 直返原文（ZCode `dXa`）
+        let result = if preapproved && content_type.contains("markdown") && !truncated {
+            content
+        } else {
+            let tail = if preapproved { PREAPPROVED_TAIL } else { GUARDRAILS };
+            let model_prompt = format!(
+                "Web page content:\n---\n{content}\n---\n\n{prompt}\n\n{tail}"
+            );
+            let model = self.resolve_model().await?;
+            let req = LlmRequest::new(model.name(), vec![Content::new("user").with_text(model_prompt)])
+                .with_config(adk_core::GenerateContentConfig {
+                    max_output_tokens: Some(PROCESSING_MAX_OUTPUT_TOKENS),
+                    ..Default::default()
+                });
+            let text = complete_text(model.as_ref(), req).await?;
+            if text.trim().is_empty() {
+                EMPTY_MODEL_TEXT.to_string()
+            } else {
+                text
+            }
+        };
+        Ok(WebFetchOutput {
+            url: original_url.to_string(),
+            final_url,
+            status,
+            result,
+            cache_hit,
+            redirects,
+            truncated,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl WebFetcher for WebFetchBridge {
+    async fn fetch(&self, url: &str, prompt: &str) -> AppResult<WebFetchOutput> {
+        let normalized = normalize_url(url)?;
+        // 缓存命中（按原始 URL；跳过网络但仍走小模型——prompt 每次可不同）
+        if let Some(page) = self.cache.get(&normalized.to_string()) {
+            return self
+                .process_content(ProcessInput {
+                    original_url: url,
+                    final_url: page.final_url,
+                    status: page.status,
+                    content_type: "text/markdown",
+                    content: &page.content,
+                    truncated: page.truncated,
+                    prompt,
+                    cache_hit: true,
+                    redirects: Vec::new(),
+                })
+                .await;
+        }
+        // 手动重定向循环（ZCode `Qqo`）：每跳先过 egress 门；同 host 归一跟随，
+        // 跨 host/协议变化返回 REDIRECT DETECTED 文案交模型重调
+        let mut current = normalized.clone();
+        let mut hops: Vec<RedirectHop> = Vec::new();
+        let response = loop {
+            self.egress_gate(&current).await?;
+            let resp = self
+                .client
+                .get(current.clone())
+                .header(ACCEPT, "text/markdown, text/html, */*")
+                .send()
+                .await
+                .map_err(|e| {
+                    fetch_err(
+                        "webfetch_fetch_failed",
+                        format!("{} 请求失败：{e}", current.as_str()),
+                    )
+                })?;
+            let status = resp.status().as_u16();
+            if !is_redirect_status(status) {
+                break resp;
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+            else {
+                return Err(fetch_err(
+                    "webfetch_missing_redirect_location",
+                    format!("HTTP {status} 重定向缺少 Location 头"),
+                ));
+            };
+            let next = current
+                .join(&loc)
+                .map_err(|_| fetch_err("webfetch_invalid_url", format!("重定向目标无法解析：{loc}")))?;
+            if hops.len() >= MAX_REDIRECTS {
+                return Err(fetch_err(
+                    "webfetch_too_many_redirects",
+                    format!("重定向超过安全上限 {MAX_REDIRECTS} 跳"),
+                ));
+            }
+            if same_host_permitted(&current, &next) {
+                hops.push(RedirectHop {
+                    url: next.to_string(),
+                    status,
+                });
+                current = next;
+                continue;
+            }
+            // 跨 host / 协议变化：返回文案交模型带新 URL 重调（ZCode `_Xa` 格式）
+            return Ok(WebFetchOutput {
+                url: url.to_string(),
+                final_url: next.to_string(),
+                status,
+                result: format!(
+                    "REDIRECT DETECTED: The URL redirects to a different host or scheme.\n\n\
+                     Original URL: {url}\nRedirect URL: {}\nStatus: {status}\n\n\
+                     To complete your request, I need to fetch content from the redirected URL. \
+                     Please use web_fetch again with these parameters:\n- url: \"{}\"\n- prompt: \"{prompt}\"",
+                    next.as_str(),
+                    next.as_str()
+                ),
+                cache_hit: false,
+                redirects: hops,
+                truncated: false,
+            });
+        };
+        let status = response.status();
+        // 非 2xx（且非重定向）：模型可读文案（ZCode `yXa`），不进缓存
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| v.chars().all(|c| c.is_ascii_digit()))
+                .map(|v| format!("\nRetry-After: {v} seconds."))
+                .unwrap_or_default();
+            return Ok(WebFetchOutput {
+                url: url.to_string(),
+                final_url: current.to_string(),
+                status: status.as_u16(),
+                result: format!(
+                    "The server returned HTTP {} {}.{retry_after}\nThe response body was not retrieved. \
+                     If this URL requires authentication, use an authenticated tool (e.g. `gh` for GitHub, \
+                     or an MCP-provided fetch tool) instead of web_fetch.",
+                    status.as_u16(),
+                    status.canonical_reason().unwrap_or("Unknown")
+                ),
+                cache_hit: false,
+                redirects: hops,
+                truncated: false,
+            });
+        }
+        // 响应体读取（10MB 上限：Content-Length 预检 + 流式计数双保险）
+        if response
+            .content_length()
+            .is_some_and(|len| len as usize > MAX_RESPONSE_BYTES)
+        {
+            return Err(fetch_err(
+                "webfetch_response_too_large",
+                format!(
+                    "响应体超上限 {MAX_RESPONSE_BYTES} 字节（Content-Length 预检）"
+                ),
+            ));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| {
+                fetch_err("webfetch_fetch_failed", format!("响应读取中断：{e}"))
+            })?;
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(fetch_err(
+                    "webfetch_response_too_large",
+                    format!("响应体超上限 {MAX_RESPONSE_BYTES} 字节"),
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&body).into_owned();
+        // Content-Type 分派（ZCode `FYa`）：html → markdown；文本类 → 原样；其余拒绝
+        let is_html_like = content_type.contains("html");
+        let is_text_like = content_type.starts_with("text/")
+            || content_type.contains("json")
+            || content_type.contains("xml")
+            || content_type.contains("javascript");
+        if !is_html_like && !is_text_like {
+            return Err(fetch_err(
+                "webfetch_fetch_failed",
+                format!("Unsupported webfetch content type: {content_type}"),
+            ));
+        }
+        let content = if is_html_like {
+            html_to_markdown(&body)
+        } else {
+            body.trim().to_string()
+        };
+        let truncated = content.chars().count() > MODEL_CONTENT_CHARS;
+        self.cache.insert(
+            normalized.to_string(),
+            CachedPage {
+                final_url: current.to_string(),
+                status: status.as_u16(),
+                content: content.clone(),
+                truncated,
+            },
+        );
+        self.process_content(ProcessInput {
+            original_url: url,
+            final_url: current.to_string(),
+            status: status.as_u16(),
+            content_type: &content_type,
+            content: &content,
+            truncated,
+            prompt,
+            cache_hit: false,
+            redirects: hops,
+        })
+        .await
+    }
+}
+
+/// 单次补全（仿 history_compactor 流消费守则）：drain 到尾、跳 partial、
+/// finish_reason 非 Stop 视为不可靠。经 `generate_metered`——工具执行期有
+/// ModelCallScope 时自动计入本轮预算。
+async fn complete_text(model: &dyn Llm, req: LlmRequest) -> AppResult<String> {
+    let mut stream = adk_core::generate_metered(model, req, false)
+        .await
+        .map_err(|e| AppError::Invalid(format!("[webfetch_processing_failed] 模型调用失败：{e}")))?;
+    let mut final_text: Option<String> = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(resp) => {
+                if resp.partial {
+                    continue;
+                }
+                if matches!(resp.finish_reason, Some(f) if f != FinishReason::Stop) {
+                    return Err(AppError::Invalid(
+                        "[webfetch_processing_failed] 模型非正常结束（finish_reason != Stop）".into(),
+                    ));
+                }
+                let text = resp.content.as_ref().and_then(|c| {
+                    c.parts.iter().find_map(|p| match p {
+                        Part::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(text) = text {
+                    final_text = Some(text);
+                }
+            }
+            Err(e) => {
+                return Err(AppError::Invalid(format!(
+                    "[webfetch_processing_failed] 模型流错误：{e}"
+                )));
+            }
+        }
+    }
+    final_text.ok_or_else(|| {
+        AppError::Invalid("[webfetch_processing_failed] 模型未返回文本".into())
+    })
+}
+
+/// HTML→markdown 正则管线（ZCode `NYa` 移植）：剥注释/script/style/noscript →
+/// 标题/链接/列表/br/块级闭合转换 → 剥余标签 → 实体解码 → 空白压缩。
+/// 编译失败理论不可能（字面量合法）；fail-open 退化为剥标签保底。
+fn html_to_markdown(html: &str) -> String {
+    static PIPELINE: std::sync::OnceLock<Option<MdPipeline>> = std::sync::OnceLock::new();
+    let Some(p) = PIPELINE
+        .get_or_init(|| MdPipeline::compile().ok())
+        .as_ref()
+    else {
+        return strip_tags_fallback(html);
+    };
+    let s = p.comments.replace_all(html, "").into_owned();
+    let s = p.script.replace_all(&s, "").into_owned();
+    let s = p.style.replace_all(&s, "").into_owned();
+    let s = p.noscript.replace_all(&s, "").into_owned();
+    let s = p
+        .heading
+        .replace_all(&s, |c: &regex::Captures| {
+            let level = c.get(1).and_then(|m| m.as_str().parse::<usize>().ok()).unwrap_or(1);
+            let text = c.get(2).map(|m| m.as_str()).unwrap_or_default();
+            format!("\n\n{} {text}\n\n", "#".repeat(level.clamp(1, 6)))
+        })
+        .into_owned();
+    let s = p.link.replace_all(&s, "[${2}](${1})").into_owned();
+    let s = p.list_item.replace_all(&s, "\n- ").into_owned();
+    let s = p.br.replace_all(&s, "\n").into_owned();
+    let s = p.block_close.replace_all(&s, "\n\n").into_owned();
+    let s = p.any_tag.replace_all(&s, "").into_owned();
+    let s = decode_entities(&s, &p.entity_dec, &p.entity_hex);
+    let s = p.multi_newline.replace_all(&s, "\n\n").into_owned();
+    s.trim().to_string()
+}
+
+struct MdPipeline {
+    comments: Regex,
+    script: Regex,
+    style: Regex,
+    noscript: Regex,
+    heading: Regex,
+    link: Regex,
+    list_item: Regex,
+    br: Regex,
+    block_close: Regex,
+    any_tag: Regex,
+    entity_dec: Regex,
+    entity_hex: Regex,
+    multi_newline: Regex,
+}
+
+impl MdPipeline {
+    fn compile() -> Result<Self, regex::Error> {
+        Ok(Self {
+            comments: Regex::new(r"(?is)<!--.*?-->")?,
+            script: Regex::new(r"(?is)<script\b.*?</script>")?,
+            style: Regex::new(r"(?is)<style\b.*?</style>")?,
+            noscript: Regex::new(r"(?is)<noscript\b.*?</noscript>")?,
+            // 注：regex crate 不支持反向引用（\1）——闭合标签用任意 h[1-6] 宽匹配
+            //（级别取自开标签捕获；错配风险与 ZCode 正则方案同级，文档页可接受）
+            heading: Regex::new(r"(?is)<h([1-6])[^>]*>(.*?)</h\s*[1-6]>")?,
+            link: Regex::new(r#"(?is)<a\s[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#)?,
+            list_item: Regex::new(r"(?is)<li\b[^>]*>")?,
+            br: Regex::new(r"(?i)<br\s*/?>")?,
+            block_close: Regex::new(
+                r"(?i)</(?:p|div|section|article|header|footer|nav|ul|ol|table|tr|blockquote|pre)>",
+            )?,
+            any_tag: Regex::new(r"(?s)<[^>]*>")?,
+            entity_dec: Regex::new(r"&#(\d{1,6});")?,
+            entity_hex: Regex::new(r"(?i)&#x([0-9a-f]{1,6});")?,
+            multi_newline: Regex::new(r"\n{3,}")?,
+        })
+    }
+}
+
+/// 实体解码（ZCode `LYa` 口径）：命名集 + 十进制/十六进制数字实体。
+fn decode_entities(s: &str, entity_dec: &Regex, entity_hex: &Regex) -> String {
+    let named = [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&nbsp;", " "),
+        ("&amp;", "&"), // 放最后：避免 &amp;lt; 二次解码成 <
+    ];
+    let mut out = s.to_string();
+    for (from, to) in named {
+        out = out.replace(from, to);
+    }
+    let dec = entity_dec.replace_all(&out, |c: &regex::Captures| {
+        c.get(1)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .and_then(char::from_u32)
+            .map(String::from)
+            .unwrap_or_default()
+    });
+    entity_hex
+        .replace_all(&dec, |c: &regex::Captures| {
+            c.get(1)
+                .and_then(|m| u32::from_str_radix(m.as_str(), 16).ok())
+                .and_then(char::from_u32)
+                .map(String::from)
+                .unwrap_or_default()
+        })
+        .into_owned()
+}
+
+/// 管线不可用时的保底：只剥标签 + 压空白（内容仍可用，格式退化）。
+fn strip_tags_fallback(html: &str) -> String {
+    static FALLBACK: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+    let stripped = FALLBACK
+        .get_or_init(|| Regex::new(r"(?s)<[^>]*>").ok())
+        .as_ref()
+        .map(|re| re.replace_all(html, "").into_owned())
+        .unwrap_or_else(|| html.to_string());
+    stripped
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_preapproved_web_fetch_url, html_to_markdown, normalize_url, same_host_permitted};
+    use url::Url;
+
+    #[test]
+    fn normalize_rejects_local_and_private() {
+        for (raw, code) in [
+            ("http://localhost:8080/api", "webfetch_invalid_url"),
+            ("http://127.0.0.1:8080/api/health", "webfetch_egress_blocked"),
+            ("http://169.254.169.254/latest/meta-data", "webfetch_egress_blocked"),
+            ("http://10.0.0.1/x", "webfetch_egress_blocked"),
+            ("https://192.168.3.172/x", "webfetch_egress_blocked"),
+            ("https://user:pw@example.com/", "webfetch_credentials_in_url"),
+            ("ftp://example.com/", "webfetch_unsupported_protocol"),
+            ("https://intranet/api", "webfetch_invalid_url"),
+            ("https://my-server.local/", "webfetch_invalid_url"),
+        ] {
+            let Err(err) = normalize_url(raw) else {
+                panic!("{raw} 应被拒绝");
+            };
+            assert!(
+                err.to_string().contains(code),
+                "{raw} → 应含 {code}，实际 {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_upgrades_http_and_keeps_https() {
+        let Ok(u) = normalize_url("http://api.open-meteo.com/v1/forecast?x=1") else {
+            panic!("合法 http 应通过");
+        };
+        assert_eq!(u.scheme(), "https", "http 必须强制升级 https");
+        assert_eq!(u.host_str(), Some("api.open-meteo.com"));
+        let Ok(u) = normalize_url("https://example.com/a") else {
+            panic!("合法 https 应通过");
+        };
+        assert_eq!(u.as_str(), "https://example.com/a");
+        let Err(err) = normalize_url(&format!("https://example.com/{}", "a".repeat(2100)))
+        else {
+            panic!("超长必须拒绝");
+        };
+        assert!(err.to_string().contains("webfetch_invalid_url"));
+    }
+
+    #[test]
+    fn same_host_redirect_rules() {
+        let parse = |u: &str| -> Url {
+            match Url::parse(u) {
+                Ok(u) => u,
+                Err(e) => panic!("测试 URL 非法 {u}: {e}"),
+            }
+        };
+        let ok = |a: &str, b: &str| same_host_permitted(&parse(a), &parse(b));
+        assert!(ok("https://example.com/a", "https://example.com/b"));
+        assert!(ok("https://www.example.com/", "https://example.com/"), "www 归一");
+        assert!(!ok("https://example.com/", "https://other.com/"), "跨 host");
+        assert!(!ok("https://example.com/", "http://example.com/"), "协议降级不跟随");
+    }
+
+    #[test]
+    fn preapproved_domains() {
+        assert!(is_preapproved_web_fetch_url("https://doc.rust-lang.org/std/"));
+        assert!(is_preapproved_web_fetch_url("https://learn.microsoft.com/en-us/dotnet/"));
+        assert!(is_preapproved_web_fetch_url("https://wordpress.org/documentation/"));
+        assert!(is_preapproved_web_fetch_url("https://wordpress.org/documentation/article/x/"));
+        assert!(!is_preapproved_web_fetch_url("https://wordpress.org/other/"), "路径限定");
+        assert!(!is_preapproved_web_fetch_url("https://api.open-meteo.com/v1"), "非白名单");
+        assert!(
+            !is_preapproved_web_fetch_url("https://doc.rust-lang.org/%2e%2e/etc"),
+            "编码绕过拒绝预审批"
+        );
+        assert!(!is_preapproved_web_fetch_url("http://doc.rust-lang.org/"), "非 https");
+    }
+
+    #[test]
+    fn html_markdown_pipeline() {
+        let md = html_to_markdown(
+            "<!-- c --><html><head><script>var x=1;</script><style>p{}</style></head>\
+             <body><h1>Title</h1><p>see <a href=\"https://e.com\">link</a></p>\
+             <ul><li>one</li><li>two</li></ul><br/><div>tail</div>&nbsp;&amp;&amp;lt;</body></html>",
+        );
+        assert!(md.contains("# Title"), "标题转换：{md}");
+        assert!(md.contains("[link](https://e.com)"), "链接转换：{md}");
+        assert!(md.contains("\n- one"), "列表转换：{md}");
+        assert!(md.contains("tail"), "正文保留：{md}");
+        assert!(md.contains(" &&lt;"), "实体解码（&nbsp;&amp;&amp;lt; → \" &&lt;\"，&amp;lt; 单次解码为字面量）：{md}");
+        assert!(!md.contains("<script"), "脚本剥离：{md}");
+        assert!(!md.contains("<!--"), "注释剥离：{md}");
+    }
+}

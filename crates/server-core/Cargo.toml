@@ -69,6 +69,7 @@ llm.workspace = true                # 契约 E（DbModelSource/ModelResolver/Pro
 goal.workspace = true               # goal 无人值守装配（Task 9：run store 工厂 + lifecycle + worker）
 subagent.workspace = true           # 子代理装配（Task 5：PlatformSubagentHost/SteerRegistry/notice 装饰器）
 adk-agent.workspace = true          # LlmAgentBuilder（goal 生产 runner 工厂，Task 9）
+adk-browser.workspace = true        # WebDriver 真浏览器工具集（[browser] 域，Scraping 档挂载）
 adk-runner.workspace = true         # Runner 类型具名（GoalAssemblyInput 签名，Task 9）
 http-api.workspace = true
 approval.workspace = true           # 审批门（等待表 + 裁决接线，ledger ①②⑦；非可选见 features 注）
@@ -91,6 +92,10 @@ tokio-util.workspace = true
 axum.workspace = true
 futures.workspace = true
 tracing.workspace = true
+reqwest.workspace = true            # WebFetchBridge 抓取（rustls + stream，SSRF 手动重定向）
+moka.workspace = true               # web_fetch 15 分钟 URL 缓存
+url.workspace = true                # web_fetch URL 解析/重定向 join
+regex.workspace = true              # web_fetch HTML→markdown 正则管线（ZCode NYa 移植）
 
 [dev-dependencies]
 # shell Ask 事件流路径测试（src 内嵌 #[cfg(test)]）：SQLite 夹具（adjudicate 查

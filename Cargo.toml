@@ -56,6 +56,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "0.8"
 thiserror = "2"
+url = "2.5"
 uuid = { version = "1.29", features = ["v7", "serde"] }
 aes-gcm = "0.10"
 argon2 = "0.5"
@@ -73,7 +74,7 @@ sea-orm = { version = "2.0.4", features = ["runtime-tokio", "macros", "with-uuid
 sea-orm-migration = { version = "2.0.4", features = ["runtime-tokio"] }
 object_store = { version = "0.14.2", default-features = false, features = ["fs"] }
 bytes = "1"
-moka = { version = "0.12", features = ["future"] }
+moka = { version = "0.12", features = ["sync", "future"] }
 async-trait = "0.1"
 tokio-stream = { version = "0.1", features = ["sync"] }
 sha2 = "0.10"
@@ -92,6 +93,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 adk-core = { version = "3.0.0", default-features = false }
 adk-model = { version = "3.0.0", default-features = false, features = ["openai", "anthropic"] }
 adk-agent = { version = "3.0.0", default-features = false }
+adk-browser = "3.0.0"  # WebDriver 真浏览器工具集（thirtyfour 驱动 Chrome——JS 壳/SPA/反爬页的升级通道）
 adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
 adk-session = { version = "3.0.0", default-features = false, features = ["sqlite"] } # sqlite run store（DurableRunStore/ScheduleStore 后端）
 adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }

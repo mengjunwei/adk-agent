@@ -1,9 +1,11 @@
-//! SSRF egress 守卫（§6.1）：用户可配 base_url（LLM provider / MCP server）统一过本守卫。
-//! 两段防线：①字面量/解析结果的私网段拦截 ②DNS rebinding 检查——域名解析出的
-//! **全部** A/AAAA 记录均为公网才放行（任一私网记录即拒绝）。
+//! SSRF egress 守卫（§6.1）：用户可配 base_url（LLM provider / MCP server）与
+//! web_fetch 抓取统一过本守卫。原属 http-api（provider 探活），现下沉本 crate
+//! 供服务端各域共用。两段防线：①字面量/解析结果的私网段拦截 ②DNS rebinding
+//! 检查——域名解析出的**全部** A/AAAA 记录均为公网才放行（任一私网记录即拒绝）。
 //! 注（审查 I3 勘误）：V1 的 DNS rebinding 防线即本函数的字面校验；"连接期二次
 //! 解析复核（解析后按 IP 直连）"尚未实现，归后续版本——探测链路的跳转绕过由
-//! probe client 的 redirect Policy::none() 封堵（providers.rs）。
+//! probe client 的 redirect Policy::none() 封堵（providers.rs），web_fetch 由
+//! 手动重定向逐跳门检封堵。
 use std::net::{IpAddr, ToSocketAddrs};
 
 /// URL/base_url → authority（剥 scheme 与 path/query/fragment；端口保留，交由

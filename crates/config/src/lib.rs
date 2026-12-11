@@ -369,6 +369,12 @@ pub struct AppConfig {
     /// skill 域（二期 skill P2）：默认关闭——enabled=true 时装配管理服务/
     /// 工具集/能力位（kill switch 三断面全零）
     pub skill: SkillSection,
+    /// web_fetch 域：默认关闭——enabled=true 时装配 web_fetch 内置工具
+    ///（服务端进程直抓公网 URL，经 SSRF egress 守卫；审批走三层裁决）
+    pub web_fetch: WebFetchSection,
+    /// browser 域：默认关闭——enabled=true 时挂载 adk-browser 真浏览器工具集
+    ///（Scraping 档；需宿主机 WebDriver 端点可达）
+    pub browser: BrowserSection,
 }
 
 /// board 域配置（二期 board P4）：开关语义只控制板工具与消费注入
@@ -395,6 +401,62 @@ pub enum AutoConsumeMode {
     Auto,
     /// 仅提示：只推 BoardMessageArrived SSE，消费由用户发起下一 run 时 drain
     NotifyOnly,
+}
+
+/// `[web_fetch]` 段：联网抓取域。enabled=true 时注册 web_fetch 内置工具
+///（服务端进程直抓公网 URL → markdown → 小模型按 prompt 回答；SSRF egress
+/// 守卫 fail-closed；审批默认 Ask、standing rule 按域名记住、文档域预白名单
+/// 免审批）。无额外参数——管线档位（截断/超时/缓存 TTL）随 ZCode 对齐规格
+/// 固定，后续需要再扩段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct WebFetchSection {
+    /// 总开关：false 时工具不注册（capability 面缺席）
+    pub enabled: bool,
+}
+
+/// `[browser]` 段：真浏览器域（adk-browser，WebDriver/thirtyfour 驱动）。
+/// enabled=true 时注册 Scraping 档浏览器工具集（导航/提取/截图/等待 13 工具；
+/// `browser_evaluate_js`/`browser_file_upload` 危险面永不挂载）——web_fetch
+/// 空内容护栏的升级通道（JS 壳/SPA/UA 反爬页）。`browser_navigate` 与
+/// web_fetch 同款 URL 审批接线（预白名单免卡、standing 按域名记住）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct BrowserSection {
+    /// 总开关：false 时工具集不挂载（capability 面缺席）
+    pub enabled: bool,
+    /// 浏览器引擎（chrome|edge|firefox；需对应 WebDriver 端点可达）
+    pub browser_type: String,
+    /// 无头模式（服务器场景默认 true；headed 更接近真人指纹，反爬需要时关）
+    pub headless: bool,
+    /// WebDriver 端点（chromedriver/msedgedriver/selenium；BrowserConfig 同款默认值）
+    pub webdriver_url: String,
+    /// 自定义 UA（缺省用浏览器原生 UA——真浏览器指纹，天然过 UA 嗅探）
+    pub user_agent: Option<String>,
+}
+
+impl BrowserSection {
+    /// 引擎名收口：仅 chrome|edge|firefox（配置死路前置，装配面零歧义）。
+    pub fn validate(&self) -> AppResult<()> {
+        match self.browser_type.as_str() {
+            "chrome" | "edge" | "firefox" => Ok(()),
+            other => Err(AppError::Invalid(format!(
+                "[browser].browser_type 仅支持 chrome/edge/firefox，收到：{other}"
+            ))),
+        }
+    }
+}
+
+impl Default for BrowserSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            browser_type: "chrome".into(),
+            headless: true,
+            webdriver_url: "http://localhost:4444".into(),
+            user_agent: None,
+        }
+    }
 }
 
 /// 装载分层配置：默认值 → TOML 文件 → `ADK_` 前缀 env 覆盖（`__` 分层）。
@@ -435,6 +497,8 @@ impl AppConfig {
         self.subagent.validate()?;
         // skill 段：上限档防配置死路（内容字节区间 + 每租户数下限）
         self.skill.validate()?;
+        // browser 段：引擎名收口（chrome|edge|firefox）
+        self.browser.validate()?;
         match self.profile {
             Profile::Solo => {
                 if self.cluster.is_some() {

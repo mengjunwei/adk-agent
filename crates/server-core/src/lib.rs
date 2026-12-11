@@ -56,6 +56,7 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
 pub mod board_dispatch;
 #[cfg(feature = "cluster")]
 pub mod cluster_setup;
+pub mod web_fetch;
 
 /// solo profile 装配（main 现状 serve 装配流程原样移入，含计划 5 已合并的审批/
 /// 关停修复：shell Ask 事件流确认、取消前置于排空窗口、排空超时兜底；§5.1 顺序
@@ -404,10 +405,22 @@ pub(crate) async fn build_domain_services(
     // 治理语义如需切换另行裁决
     .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn);
     let mut members: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
+    // web_fetch 桥（联网抓取域，[web_fetch] enabled 开关）：服务端进程直抓公网
+    // URL——rustls TLS 与沙箱受限令牌的 Schannel 缺陷无关；SSRF 三层门 + 审批
+    // 包装（ApprovalWebFetchTool）在工具面，模型解析按调用惰性走租户默认
+    let web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>> = if cfg.web_fetch.enabled {
+        Some(Arc::new(web_fetch::WebFetchBridge::new(
+            resolver.clone(),
+            default_tenant,
+        )?))
+    } else {
+        None
+    };
     let builtin_registry = build_builtin_toolset(
         storage.clone(),
         approval_gate.clone(),
         Some(Arc::clone(&window_slot)),
+        web_fetch,
     );
     // skill allowed-tools 解析快照（skill feature，二期 P2 Task 5）：平台静态工具面
     // 装配期同实例枚举（零重建——code 工具 FileLocks 锁表与主工具面同源）；采集
@@ -419,6 +432,39 @@ pub(crate) async fn build_domain_services(
         inner: Arc::new(builtin_registry),
         gate: approval_gate.clone(),
     }));
+    // browser 工具集装配（[browser] 域，adk-browser WebDriver 真浏览器——
+    // thirtyfour 驱动 Chrome）：Scraping 档 13 工具（导航/提取/截图/等待）——
+    // web_fetch 空内容护栏的升级通道（JS 壳/SPA/UA 反爬页）；危险面
+    // （evaluate_js/file_upload）按上游设计永不挂载。browser_navigate 经
+    // ApprovalFilterToolset 同款 URL 裁决（预白名单免卡、standing 按域名记住）。
+    // 会话惰性启动（首次工具调用才连 WebDriver）；端点不可达时工具面报连接
+    // 错误，fail-open 不挡服务启动。
+    if cfg.browser.enabled {
+        let engine = match cfg.browser.browser_type.as_str() {
+            "edge" => adk_browser::BrowserType::Edge,
+            "firefox" => adk_browser::BrowserType::Firefox,
+            _ => adk_browser::BrowserType::Chrome, // config::validate 已收口，此处兜底
+        };
+        let mut bcfg = adk_browser::BrowserConfig::new()
+            .browser(engine)
+            .headless(cfg.browser.headless)
+            .webdriver_url(cfg.browser.webdriver_url.clone());
+        if let Some(ua) = &cfg.browser.user_agent {
+            bcfg = bcfg.user_agent(ua.clone());
+        }
+        let session = Arc::new(adk_browser::BrowserSession::new(bcfg));
+        let ts =
+            adk_browser::BrowserToolset::with_profile(session, adk_browser::BrowserProfile::Scraping);
+        members.push(Arc::new(ApprovalFilterToolset {
+            name: "browser",
+            inner: Arc::new(ts),
+            gate: approval_gate.clone(),
+        }));
+        tracing::info!(
+            url = %cfg.browser.webdriver_url,
+            "browser 工具集装载完成（Scraping 档，browser_navigate 走 URL 审批）"
+        );
+    }
     // MCP 运行时挂载（mcp feature）：enabled 行 → 内核 build_toolset（命名
     // mcp__{slug}__{tool}）→ 并入聚合；失败行忽略 + 告警（§1.3 连带行为矩阵）
     #[cfg(feature = "mcp")]
@@ -612,6 +658,11 @@ pub(crate) async fn build_domain_services(
     // 装配时 hook 缺席降级纯落板，能力位不因此收缩）
     if cfg.board.enabled {
         capabilities.push(wire::CAPABILITY_BOARD.into());
+    }
+    // browser 能力位：[browser] enabled 即上报（WebDriver 端点可达性不在
+    // 能力面——会话惰性启动，首次工具调用才连；挂载失败不挡启动）
+    if cfg.browser.enabled {
+        capabilities.push("browser".into());
     }
     // skill 域能力位（二期 skill P2 Task 5）：enabled 且装配成功才上报（装配成功
     // = admin 就绪 + 对账通过）。**空租户零 skill 也上报**——能力位表态"域开启"
@@ -2272,6 +2323,7 @@ fn build_builtin_toolset(
     storage: storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
+    web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
@@ -2304,6 +2356,7 @@ fn build_builtin_toolset(
         // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
         usage_seed_key: agent::USAGE_SEED_KEY,
         shell: Some(Arc::new(sandbox::SandboxShellExecutor::new())),
+        web_fetch,
         approvals: Some(approvals),
     });
     let _ = storage; // 附件/产物域工具（V1 上传走 http 代理读，执行层不消费 storage）
@@ -2316,6 +2369,7 @@ fn build_builtin_toolset(
     storage: storage::ObjectStorage,
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
+    web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
@@ -2338,14 +2392,15 @@ fn build_builtin_toolset(
         // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
         usage_seed_key: agent::USAGE_SEED_KEY,
         shell: None,
+        web_fetch,
         approvals: Some(approvals),
     });
     let _ = storage;
     registry
 }
 
-/// 审批过滤视图（ledger ①）：装配层只对 shell 类工具调三层裁决——tools() 产出时
-/// 把 name=="shell" 的工具替换为 [`ApprovalShellTool`]（其余工具原样透传，不经裁决）。
+/// 审批过滤视图（ledger ①）：装配层只对 shell/web_fetch 类工具调三层裁决——
+/// tools() 产出时把命中名单的工具替换为对应审批包装（其余工具原样透传，不经裁决）。
 struct ApprovalFilterToolset {
     name: &'static str,
     inner: Arc<dyn adk_core::Toolset>,
@@ -2366,13 +2421,25 @@ impl adk_core::Toolset for ApprovalFilterToolset {
         Ok(tools
             .into_iter()
             .map(|t| {
-                if t.name() == "shell" {
-                    Arc::new(ApprovalShellTool {
+                let name = t.name().to_string();
+                match name.as_str() {
+                    "shell" => Arc::new(ApprovalShellTool {
                         inner: t,
                         gate: self.gate.clone(),
-                    }) as Arc<dyn adk_core::Tool>
-                } else {
-                    t
+                    }) as Arc<dyn adk_core::Tool>,
+                    "web_fetch" => Arc::new(ApprovalUrlTool {
+                        inner: t,
+                        gate: self.gate.clone(),
+                        label: "web_fetch",
+                        err_code: "tool.web_fetch.denied",
+                    }) as Arc<dyn adk_core::Tool>,
+                    "browser_navigate" => Arc::new(ApprovalUrlTool {
+                        inner: t,
+                        gate: self.gate.clone(),
+                        label: "browser_navigate",
+                        err_code: "tool.browser_navigate.denied",
+                    }) as Arc<dyn adk_core::Tool>,
+                    _ => t,
                 }
             })
             .collect())
@@ -2409,6 +2476,67 @@ impl adk_core::Toolset for CombinedToolset {
 // shell 工具审批包装（ledger ①）：装配层只对 shell 类工具调三层裁决
 // ---------------------------------------------------------------------------
 
+/// 审批包装器的声明面全量转发（真机回归锁根因）：`adk_core::Tool` 的默认实现
+/// 会让不转发的包装器把 schema/行为标注整面吞掉——模型收到**无 parameters**
+/// 的工具声明后发空参 `{}`，内层 FunctionTool 严格校验卡死在 "required
+/// property"（实录：web_fetch `"args":{}` ×3，shell 同病，旧会话能跑纯属模型
+/// 从描述猜中了 `command`）。两个包装器共用本宏，新增包装器必须展开它。
+macro_rules! forward_tool_surface {
+    () => {
+        fn declaration(&self) -> serde_json::Value {
+            self.inner.declaration()
+        }
+        fn enhanced_description(&self) -> String {
+            self.inner.enhanced_description()
+        }
+        fn is_long_running(&self) -> bool {
+            self.inner.is_long_running()
+        }
+        fn is_builtin(&self) -> bool {
+            self.inner.is_builtin()
+        }
+        fn parameters_schema(&self) -> Option<serde_json::Value> {
+            self.inner.parameters_schema()
+        }
+        fn response_schema(&self) -> Option<serde_json::Value> {
+            self.inner.response_schema()
+        }
+        fn annotations(&self) -> Option<&serde_json::Value> {
+            self.inner.annotations()
+        }
+        fn origin(&self) -> &str {
+            self.inner.origin()
+        }
+        fn required_scopes(&self) -> &[&str] {
+            self.inner.required_scopes()
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+        fn effect(&self) -> adk_core::ToolEffect {
+            self.inner.effect()
+        }
+        fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+            self.inner.timeout_override()
+        }
+        fn is_concurrency_safe(&self) -> bool {
+            self.inner.is_concurrency_safe()
+        }
+        fn batch_group(&self) -> Option<adk_core::BatchGroup> {
+            self.inner.batch_group()
+        }
+        fn is_agent_delegation(&self) -> bool {
+            self.inner.is_agent_delegation()
+        }
+        fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
+            self.inner.egress(args)
+        }
+        fn approval_evidence(&self, args: &serde_json::Value) -> Vec<adk_core::Evidence> {
+            self.inner.approval_evidence(args)
+        }
+    };
+}
+
 /// shell 工具的三层裁决包装：执行前经 approval::adjudicate_for（绑定 session/user
 /// 的入口形态）——
 /// · `Allow`（规则/沙箱白名单直判）→ 放行执行；
@@ -2430,11 +2558,12 @@ struct ApprovalShellTool {
 /// governed path 只见"工具被允许执行/执行报错"——我方审批链不经框架确认流程，
 /// 审批决定框架不可见），经本轮 RunConfig.audit（框架 AuditTrail → audit crate
 /// 适配器）落 audit_logs 表——非手工直写（不走 http 中间件通道），trail 缺席
-/// （audit feature 关闭/测试）跳过不阻断裁决放行。
-async fn audit_shell_verdict(
+/// （audit feature 关闭/测试）跳过不阻断裁决放行。shell/web_fetch 包装共用；
+/// `command` 参数为裁决主体（shell=命令串，web_fetch=URL），脱敏后落 ext。
+async fn audit_tool_verdict(
     ctx: &dyn adk_core::ToolContext,
     kind: adk_core::audit_log::AuditRecordKind,
-    action: &'static str,
+    action: &str,
     decision: adk_core::audit_log::AuditDecision,
     policy_ref: &'static str,
     tool: &str,
@@ -2469,6 +2598,8 @@ impl adk_core::Tool for ApprovalShellTool {
         self.inner.description()
     }
 
+    forward_tool_surface!();
+
     async fn execute(
         &self,
         ctx: Arc<dyn adk_core::ToolContext>,
@@ -2479,6 +2610,11 @@ impl adk_core::Tool for ApprovalShellTool {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
+        // 空命令早拦（真机回归同款）：参数缺失直接 invalid_arguments，不进裁决
+        // 不弹空预览审批卡（旧空参卡曾诱导误点拒绝）
+        if cmd.trim().is_empty() {
+            return Err(adk_input_error("shell 命令为空（模型侧参数缺失）"));
+        }
         // adk 身份（identity_of 装配口径）：app_name=tenant、user_id=会话属主、
         // session_id=会话 UUID 字符串——回解析失败按非法请求拒绝（不进裁决）
         let (session_id, user_id) = match (
@@ -2503,7 +2639,7 @@ impl adk_core::Tool for ApprovalShellTool {
             Ok(approval::Verdict::Deny(reason)) => {
                 // 规则级拒绝事实审计（对账裁定项二：拒绝有记录——框架 governed path
                 // 只见工具报错，deny 规则事实经本轮 trail 落 audit_logs 表）
-                audit_shell_verdict(
+                audit_tool_verdict(
                     ctx.as_ref(),
                     adk_core::audit_log::AuditRecordKind::ToolCall,
                     "shell.denied",
@@ -2539,7 +2675,7 @@ impl adk_core::Tool for ApprovalShellTool {
                     // 改走本轮 RunConfig.audit 框架 AuditTrail——事件语义（放行 +
                     // policy_ref=standing + command 经适配器脱敏落表）不弱化，通道
                     // 原生化（trail 缺席跳过不阻断放行）
-                    audit_shell_verdict(
+                    audit_tool_verdict(
                         ctx.as_ref(),
                         adk_core::audit_log::AuditRecordKind::ToolCall,
                         "shell.standing_allowed",
@@ -2607,7 +2743,7 @@ impl adk_core::Tool for ApprovalShellTool {
                         // 审批决定应用审计（对账裁定项二：审批决定有记录——决定在
                         // 我方工具内消费、不经框架确认流程，框架 approval kind 记不到；
                         // Approval kind + decision=approved 对齐框架决定语义）
-                        audit_shell_verdict(
+                        audit_tool_verdict(
                             ctx.as_ref(),
                             adk_core::audit_log::AuditRecordKind::Approval,
                             "shell",
@@ -2622,7 +2758,7 @@ impl adk_core::Tool for ApprovalShellTool {
                     Some(tools::ApprovalDecision::Deny { reason }) => {
                         // 审批拒绝决定审计（同上——决定语义对齐框架 Rejected 口径；
                         // reason 为人工自由文本，经适配器脱敏落 detail.ext）
-                        audit_shell_verdict(
+                        audit_tool_verdict(
                             ctx.as_ref(),
                             adk_core::audit_log::AuditRecordKind::Approval,
                             "shell",
@@ -2651,13 +2787,247 @@ impl adk_core::Tool for ApprovalShellTool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// URL 类工具审批包装（web_fetch / browser_navigate）：同三层裁决骨架，裁决
+// 主体为 URL；文档域名预白名单命中直接放行（ZCode preapproved 口径——域名
+// 审批记忆的静态层）。label 参数化审计 action 前缀与文案主体，新 URL 类工具
+// 在 ApprovalFilterToolset 注册 label/err_code 即可接入。
+// ---------------------------------------------------------------------------
+
+/// URL 类工具的三层裁决包装（骨架同 [`ApprovalShellTool`]，差异点：
+/// 裁决主体取 `url` 参数；预白名单 URL 先于裁决放行——免审批直取）。
+/// Ask 分支经 `tools::hold_or_take_decision` 挂确认事件 → 框架 Held → REST
+/// approve 回填 → resume 重入消费（与 shell 同链路）；standing_allow 前缀
+/// 规则天然支持「按域名记住放行」（URL 前缀匹配）。web_fetch 与
+/// browser_navigate 共用。
+struct ApprovalUrlTool {
+    inner: Arc<dyn adk_core::Tool>,
+    gate: Arc<approval::ApprovalGateImpl>,
+    /// 工具标签（审计 action 前缀与文案主体：web_fetch / browser_navigate）
+    label: &'static str,
+    /// 拒绝类错误码（tool.{label}.denied 同义）
+    err_code: &'static str,
+}
+
+#[async_trait::async_trait]
+impl adk_core::Tool for ApprovalUrlTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
+    forward_tool_surface!();
+
+    async fn execute(
+        &self,
+        ctx: Arc<dyn adk_core::ToolContext>,
+        args: serde_json::Value,
+    ) -> adk_core::Result<serde_json::Value> {
+        let url = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        // 空 URL 早拦（真机回归）：参数缺失直接 invalid_arguments，不进裁决不弹
+        // 空预览审批卡（"awaiting approval: " 无主体的卡会诱导误点拒绝）
+        if url.trim().is_empty() {
+            return Err(adk_input_error(&format!(
+                "{} url 为空（模型侧参数缺失）",
+                self.label
+            )));
+        }
+        // 预白名单直放（ZCode isPreapprovedWebFetchRequest 口径）：工具自身
+        // SSRF 门仍生效——预审批只免人工卡，不免安全检查
+        if web_fetch::is_preapproved_web_fetch_url(&url) {
+            audit_tool_verdict(
+                ctx.as_ref(),
+                adk_core::audit_log::AuditRecordKind::ToolCall,
+                &format!("{}.preapproved", self.label),
+                adk_core::audit_log::AuditDecision::Allowed,
+                "preapproved",
+                self.inner.name(),
+                &url,
+            )
+            .await;
+            return self.inner.execute(ctx, args).await;
+        }
+        let (session_id, user_id) = match (
+            uuid::Uuid::parse_str(ctx.session_id()),
+            uuid::Uuid::parse_str(ctx.user_id()),
+        ) {
+            (Ok(s), Ok(u)) => (s, u),
+            _ => {
+                return Err(adk_tool_error_code(
+                    self.err_code,
+                    &format!(
+                        "Invalid session or user identity; {} approval adjudication unavailable",
+                        self.label
+                    ),
+                ));
+            }
+        };
+        match self
+            .gate
+            .adjudicate_for(session_id, user_id, self.inner.name(), &url)
+            .await
+        {
+            Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
+            Ok(approval::Verdict::Deny(reason)) => {
+                audit_tool_verdict(
+                    ctx.as_ref(),
+                    adk_core::audit_log::AuditRecordKind::ToolCall,
+                    &format!("{}.denied", self.label),
+                    adk_core::audit_log::AuditDecision::Denied,
+                    "rule",
+                    self.inner.name(),
+                    &url,
+                )
+                .await;
+                Err(adk_tool_error_code(
+                    self.err_code,
+                    &format!("URL rejected by rule: {reason}"),
+                ))
+            }
+            Ok(approval::Verdict::Ask) => {
+                // standing 规则短路：'总是允许此域名' 命中 → 直接执行（URL 前缀
+                // 匹配 = 域名级记忆；命中不弹卡不进 Held）
+                if let Ok(Some(approval::Verdict::Allow)) = self
+                    .gate
+                    .standing_allow(session_id, user_id, self.inner.name(), &url)
+                    .await
+                {
+                    tracing::info!(
+                        session_id = %session_id,
+                        user_id = %user_id,
+                        tool = %self.inner.name(),
+                        "standing 规则命中，URL 直接放行（不经审批卡）"
+                    );
+                    audit_tool_verdict(
+                        ctx.as_ref(),
+                        adk_core::audit_log::AuditRecordKind::ToolCall,
+                        &format!("{}.standing_allowed", self.label),
+                        adk_core::audit_log::AuditDecision::Allowed,
+                        "standing",
+                        self.inner.name(),
+                        &url,
+                    )
+                    .await;
+                    return self.inner.execute(ctx, args).await;
+                }
+                let handler = ctx
+                    .run_config()
+                    .and_then(|c| c.tool_confirmation_handler.clone())
+                    .ok_or_else(|| {
+                        adk_tool_error_code(
+                            self.err_code,
+                            &format!(
+                                "Approval not enabled: {} needs manual confirmation but no confirmation channel is wired",
+                                self.label
+                            ),
+                        )
+                    })?;
+                drop(handler);
+                let call_id = ctx.function_call_id().to_string();
+                let request = adk_core::ToolConfirmationRequest {
+                    tool_name: self.inner.name().to_string(),
+                    function_call_id: Some(call_id.clone()),
+                    args: args.clone(),
+                    acting: Some(Box::new(ctx.acting_context().clone())),
+                    origin: Some(adk_core::ToolOrigin::of(self)),
+                    evidence: Vec::new(),
+                };
+                let (tenant, owner, session) = tools::identity_from_ctx(ctx.as_ref())?;
+                let pending = tools::ApprovalRequest {
+                    request_id: uuid::Uuid::now_v7(),
+                    tenant_id: tenant,
+                    owner_user_id: owner,
+                    session_id: session,
+                    run_id: ctx.invocation_id().to_string(),
+                    function_call_id: call_id.clone(),
+                    tool: self.inner.name().to_string(),
+                    preview: serde_json::to_string(&args).unwrap_or_default(),
+                    created_at: chrono::Utc::now(),
+                };
+                let store: Arc<dyn tools::ApprovalStore> = self.gate.clone();
+                match tools::hold_or_take_decision(
+                    store,
+                    ctx.as_ref(),
+                    pending,
+                    request,
+                    |a| ctx.set_actions(a),
+                )
+                .await?
+                {
+                    Some(tools::ApprovalDecision::Approve { .. }) => {
+                        audit_tool_verdict(
+                            ctx.as_ref(),
+                            adk_core::audit_log::AuditRecordKind::Approval,
+                            self.label,
+                            adk_core::audit_log::AuditDecision::Approved,
+                            "confirmation",
+                            self.inner.name(),
+                            &url,
+                        )
+                        .await;
+                        self.inner.execute(ctx, args).await
+                    }
+                    Some(tools::ApprovalDecision::Deny { reason }) => {
+                        audit_tool_verdict(
+                            ctx.as_ref(),
+                            adk_core::audit_log::AuditRecordKind::Approval,
+                            self.label,
+                            adk_core::audit_log::AuditDecision::Rejected,
+                            "confirmation",
+                            self.inner.name(),
+                            &format!("denied by operator: {reason}"),
+                        )
+                        .await;
+                        Err(adk_tool_error_code(
+                            self.err_code,
+                            &format!("URL denied by operator: {reason}"),
+                        ))
+                    }
+                    None => Ok(adk_core::confirmation_pending_response(format!(
+                        "Tool '{}' awaiting approval: {url}",
+                        self.label
+                    ))),
+                }
+            }
+            Err(e) => Err(adk_tool_error_code(
+                self.err_code,
+                &format!("{} approval adjudication failed: {e}", self.label),
+            )),
+        }
+    }
+}
+
 /// 工具层错误构造（Tool 组件 Unavailable——执行层不可达/被拒，非模型错误）。
-fn adk_tool_error(message: &str) -> adk_core::AdkError {
+/// `code` 按包装器主体分（shell=tool.shell.denied / web_fetch=tool.web_fetch.denied）。
+fn adk_tool_error_code(code: &'static str, message: &str) -> adk_core::AdkError {
     adk_core::AdkError::new(
         adk_core::ErrorComponent::Tool,
         adk_core::ErrorCategory::Unavailable,
-        "tool.shell.denied",
+        code,
         message.to_string(),
+    )
+}
+
+/// shell 包装器错误（历史错误码 tool.shell.denied——对外契约保持不变）。
+fn adk_tool_error(message: &str) -> adk_core::AdkError {
+    adk_tool_error_code("tool.shell.denied", message)
+}
+
+/// 参数缺失早拦错误（InvalidInput + tool.invalid_arguments——与 builtin-tools
+/// err::input_err 同口径，模型可自纠重发；不进裁决不弹空预览审批卡）。
+fn adk_input_error(message: &str) -> adk_core::AdkError {
+    adk_core::AdkError::new(
+        adk_core::ErrorComponent::Tool,
+        adk_core::ErrorCategory::InvalidInput,
+        "tool.invalid_arguments",
+        message,
     )
 }
 
@@ -2978,6 +3348,98 @@ mod tests {
         )
     }
 
+    /// 回归锁（真机卡死根因）：审批包装器必须全量转发 inner 的声明面——否则模型
+    /// 收到无 parameters 的工具声明后发空参 `{}`，内层严格校验卡死在 "required
+    /// property"（实录：web_fetch `"args":{}` ×3，shell 同病——旧会话纯靠模型从
+    /// 描述猜中 `command` 才没暴露）。
+    #[tokio::test]
+    async fn approval_wrappers_forward_full_declaration() {
+        struct NoopFetcher;
+        #[async_trait::async_trait]
+        impl builtin_tools::WebFetcher for NoopFetcher {
+            async fn fetch(
+                &self,
+                _url: &str,
+                _prompt: &str,
+            ) -> util::AppResult<builtin_tools::WebFetchOutput> {
+                Ok(builtin_tools::WebFetchOutput {
+                    url: String::new(),
+                    final_url: String::new(),
+                    status: 200,
+                    result: String::new(),
+                    cache_hit: false,
+                    redirects: Vec::new(),
+                    truncated: false,
+                })
+            }
+        }
+        struct NoopShell;
+        #[async_trait::async_trait]
+        impl builtin_tools::ShellExecutor for NoopShell {
+            async fn exec(
+                &self,
+                _command: &str,
+                _cwd: Option<&str>,
+                _t: std::time::Duration,
+            ) -> util::AppResult<builtin_tools::ShellOutput> {
+                Ok(builtin_tools::ShellOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    timed_out: false,
+                })
+            }
+        }
+        let (gate, _db) = ask_gate(uuid::Uuid::now_v7()).await;
+        let governor = Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util_redact::Redactor::new(),
+        ));
+        let wf_inner =
+            builtin_tools::web_fetch_tool(Arc::new(NoopFetcher), governor.clone());
+        let sh_inner = builtin_tools::shell_tool(Arc::new(NoopShell), governor);
+        let wf = super::ApprovalUrlTool {
+            inner: wf_inner.clone(),
+            gate: gate.clone(),
+            label: "web_fetch",
+            err_code: "tool.web_fetch.denied",
+        };
+        let sh = super::ApprovalShellTool {
+            inner: sh_inner.clone(),
+            gate,
+        };
+        use adk_core::Tool as _;
+        // web_fetch：declaration 必须带 url/prompt 必填参数（此前整面丢失）
+        let decl = wf.declaration();
+        let required: Vec<&str> = decl
+            .pointer("/parameters/required")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            required.contains(&"url") && required.contains(&"prompt"),
+            "包装器转发的 declaration 必须带 url/prompt 必填参数：{decl}"
+        );
+        assert_eq!(
+            wf.declaration(),
+            wf_inner.declaration(),
+            "declaration 必须原样转发"
+        );
+        assert_eq!(
+            wf.parameters_schema(),
+            wf_inner.parameters_schema(),
+            "parameters_schema 必须原样转发"
+        );
+        // shell 同款（存量同病回归锁）
+        let decl = sh.declaration();
+        assert!(
+            decl.pointer("/parameters/required")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("command"))),
+            "shell 包装器同样必须转发 parameters：{decl}"
+        );
+    }
+
     /// 治理审计测试挂点（对账裁定项二）：AdkAuditBridge 直包 ask_gate 的真库——
     /// standing/deny 裁决与框架 governed path 事件落 audit_logs 表的闭环断言面
     /// （原 AuditSpy 只验透传接线；现经适配器直落表，断言升级为真库行）。
@@ -3236,7 +3698,7 @@ mod tests {
         seed_user(&db, tenant, user).await;
         insert_standing_rule(&db, tenant, user, "cargo test --workspace").await;
         // 治理审计挂点（AdkAuditBridge 直包真库——落表闭环断言）：本轮 RunConfig
-        // 携 trail，工具内 audit_shell_verdict 经其落 audit_logs 表
+        // 携 trail，工具内 audit_tool_verdict 经其落 audit_logs 表
         if let Some(inner) = Arc::get_mut(&mut ctx) {
             inner.run_config.audit = Some(adk_audit_trail_of(&db, tenant));
         }

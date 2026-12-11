@@ -50,7 +50,10 @@ pub fn shell_tool(
     Arc::new(
         FunctionTool::new(
             "shell",
-            "Execute a shell command inside the sandbox (requires approval).",
+            // 跨工具路由住描述面：联网抓取走 web_fetch（沙箱内 curl 的 TLS 栈有
+            // 缺陷，勿引导模型撞墙）——通用纪律在系统提示，工具自述在此
+            "Execute a shell command inside the sandbox (requires approval). \
+For fetching public web content use `web_fetch` instead of curl/wget.",
             move |_ctx: Arc<dyn ToolContext>, args: Value| {
                 let executor = executor.clone();
                 let governor = governor.clone();
