@@ -34,6 +34,17 @@ export default defineConfig({
       },
     },
   },
+  // preview 代理与 dev 代理保持完全一致：生产构建预览（pnpm preview）时后端
+  // 联调行为一致，避免无代理时 /api/* 被 SPA fallback 兜底成 HTML、
+  // sameOriginHealthy 探测误判为同源后端可达（与上方 dev 代理同因同解）。
+  preview: {
+    proxy: {
+      '/api': {
+        target: process.env.ADK_DEV_API_TARGET ?? 'http://127.0.0.1:8080',
+        changeOrigin: true,
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     globals: true,
