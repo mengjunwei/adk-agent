@@ -53,6 +53,37 @@ async fn seeded_db() -> AppResult<(db_core::Database, uuid::Uuid)> {
     );
     let provider_id = uuid::Uuid::now_v7();
     let model_id = uuid::Uuid::now_v7();
+    // 供应商行自组织基座迁移起挂团队（team_id/owner_user_id NOT NULL FK）——
+    // 先补 users / teams 父行，可见性团队共享。
+    let owner = uuid::Uuid::now_v7();
+    seed_panic(
+        db_entities::users::ActiveModel {
+            id: sea_orm::Set(owner),
+            tenant_id: sea_orm::Set(tenant),
+            username: sea_orm::Set(Some(format!("webfetch-u-{owner}"))),
+            deleted_username: sea_orm::Set(None),
+            password_hash: sea_orm::Set("x".into()),
+            display_name: sea_orm::Set("webfetch-owner".into()),
+            is_admin: sea_orm::Set(false),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            deleted_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await,
+    );
+    let team = uuid::Uuid::now_v7();
+    seed_panic(
+        db_entities::teams::ActiveModel {
+            id: sea_orm::Set(team),
+            tenant_id: sea_orm::Set(tenant),
+            name: sea_orm::Set("默认团队".into()),
+            created_by: sea_orm::Set(owner),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            archived_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await,
+    );
     let sealed = util_crypto::envelope::seal(
         &[7u8; 32],
         b"sk-real-machine-probe",
@@ -69,6 +100,9 @@ async fn seeded_db() -> AppResult<(db_core::Database, uuid::Uuid)> {
             api_key_enc: sea_orm::Set(Some(sealed)),
             key_suffix: sea_orm::Set(None),
             enabled: sea_orm::Set(true),
+            team_id: sea_orm::Set(team),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+            owner_user_id: sea_orm::Set(owner),
         }
         .insert(db.conn())
         .await,

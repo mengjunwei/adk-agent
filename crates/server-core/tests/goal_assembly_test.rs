@@ -121,6 +121,35 @@ async fn seed_default_model(db: &db_core::Database, tenant: Uuid, master: &[u8; 
     let aad = format!("llm_providers:{tenant}:{provider}").into_bytes();
     let sealed = util_crypto::envelope::seal(master, b"sk-goal-test", &aad)
         .unwrap_or_else(|e| panic!("api_key 加密失败: {e}"));
+    // 供应商行自组织基座迁移起挂团队（team_id/owner_user_id NOT NULL FK）——
+    // 先补 users / teams 父行，可见性团队共享。
+    let owner = Uuid::now_v7();
+    db_entities::users::ActiveModel {
+        id: Set(owner),
+        tenant_id: Set(tenant),
+        username: Set(Some(format!("goal-asm-u-{owner}"))),
+        deleted_username: Set(None),
+        password_hash: Set("x".into()),
+        display_name: Set("goal-asm-owner".into()),
+        is_admin: Set(false),
+        created_at: Set(chrono::Utc::now()),
+        deleted_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造用户行失败: {e}"));
+    let team = Uuid::now_v7();
+    db_entities::teams::ActiveModel {
+        id: Set(team),
+        tenant_id: Set(tenant),
+        name: Set("默认团队".into()),
+        created_by: Set(owner),
+        created_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造团队行失败: {e}"));
     let p = db_entities::llm_providers::ActiveModel {
         id: Set(provider),
         tenant_id: Set(tenant),
@@ -130,6 +159,9 @@ async fn seed_default_model(db: &db_core::Database, tenant: Uuid, master: &[u8; 
         api_key_enc: Set(Some(sealed)),
         key_suffix: Set(None),
         enabled: Set(true),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+        owner_user_id: Set(owner),
     };
     p.insert(db.conn())
         .await
