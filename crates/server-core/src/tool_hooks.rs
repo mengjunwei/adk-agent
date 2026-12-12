@@ -4,6 +4,7 @@
 //!   （护栏语义）；否则失败只记 warn；
 //! - `post_tool`：工具执行后跑，恒观察（不阻断——工具已执行，命令失败仅记 warn）；
 //! - `match` glob：工具名过滤（缺省/`*` 全量、`prefix*` 前缀、精确名）。
+//!
 //! 命令走平台 shell（cmd /C / sh -c），超时强杀；钩子自身输出只进 tracing（不进
 //! 模型上下文）。配置面：`[[hooks.rules]]`（config crate HooksSection）。
 use std::sync::Arc;

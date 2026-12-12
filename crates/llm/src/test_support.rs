@@ -39,7 +39,7 @@ impl MockLlm {
     }
 
     /// 注入指定轮次的上游错误（0 起按调用次序计；该轮 generate_content 直接 Err）。
-    pub fn with_error_at_turn(mut self, turn: usize, err: adk_core::AdkError) -> Self {
+    pub fn with_error_at_turn(self, turn: usize, err: adk_core::AdkError) -> Self {
         self.error_at
             .lock()
             .unwrap_or_else(|p| p.into_inner())

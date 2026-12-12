@@ -1149,14 +1149,14 @@ async fn resolve_pending(
     // （attended clear_pending_approvals），收件箱 open 请求仍在——缺失本寻址
     // 会让原生停靠项被 4101 拒批（批准主路径不可达）。tool 取不到时留空（终态
     // 映射按空工具走 exec 口径）。
-    if let Ok(Some((tenant, owner, session))) = gate.native_ownership(approval_id).await {
-        if owned(tenant, owner) {
-            return Some(PendingTarget {
-                session_id: session,
-                call_id: approval_id.to_string(),
-                tool: String::new(),
-            });
-        }
+    if let Ok(Some((tenant, owner, session))) = gate.native_ownership(approval_id).await
+        && owned(tenant, owner)
+    {
+        return Some(PendingTarget {
+            session_id: session,
+            call_id: approval_id.to_string(),
+            tool: String::new(),
+        });
     }
     None
 }

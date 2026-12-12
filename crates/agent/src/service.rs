@@ -126,6 +126,7 @@ impl AgentService {
 
     /// 已持租约的 run 主体；租约凭据经 `guard` 外置（登记 runtime 时 take），装配期
     /// 提前返回不触碰租约。
+    #[allow(clippy::too_many_arguments)]
     async fn run_locked(
         &self,
         tenant_id: Uuid,
@@ -847,7 +848,7 @@ impl AgentService {
         };
         // Event 形态与 Runner 的 user turn 写入同构（runner.rs：author="user"、
         // content 挂 llm_response.content；invocation_id 同款 inv-{uuid}）
-        let mut ev = adk_core::Event::new(&format!("inv-{}", uuid::Uuid::now_v7()));
+        let mut ev = adk_core::Event::new(format!("inv-{}", uuid::Uuid::now_v7()));
         ev.author = "user".to_string();
         ev.llm_response.content = Some(content);
         if let Err(e) = self
