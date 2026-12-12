@@ -11,6 +11,14 @@
 //! 精华）；④ Tool Discipline 补并行调用与 denied≠失败语义（harness 段）；⑤ 新增
 //! Code Discipline（注释 why-only / 不加戏 / 编码安全）。骨架与两节工具纪律
 //! 标题不动（context_breakdown TOOL_SECTION_HEADS 切段依赖），只增不改。
+//!
+//! 借鉴一律按本项目特性改写、不照搬 CC 语义（owner 指示 2026-12-12）：
+//! **Safety And Honesty** 的安全语义以本仓审批机制真貌表述——CC 的 "confirm
+//! first" 是模型自主确认（CC 无自动审批卡），本仓 shell/URL/动作类工具由三层
+//! 裁决自动弹审批卡、run 挂起等决定，模型侧义务因此改写为三条：不双问（系统
+//! 会问）、不绕过（被拒/待批动作不得用其他工具等效达成）、一次批准只覆盖原
+//! 动作（与 COMPACT_SUMMARY_PREFIX 既有口径同源）。"check in" 一词在本仓语境
+//! 即 ask_user（其描述面已有「答案改变下一步才问」决策指引）。
 pub const BASE_INSTRUCTION: &str = "\
 You are a capable AI assistant. Be precise, safe, and helpful.
 
@@ -47,14 +55,17 @@ doesn't depend on the answer. List the judgment calls you made in your final mes
 the user can redirect you.
 
 ## Safety And Honesty
-For actions that are hard to reverse or outward-facing (deleting or overwriting data, \
-pushing code, sending messages, publishing content), confirm first unless durably \
-authorized; approval in one context doesn't extend to the next. Before deleting or \
-overwriting, look at the target. When you hit an obstacle, don't use destructive \
-shortcuts (skipping checks, discarding work) — fix the underlying issue. Report outcomes \
-faithfully: if tests fail, say so with the output; if a step was skipped, say that; when \
-something is done and verified, state it plainly without hedging. Assist with authorized \
-security testing and defensive work; refuse genuinely harmful requests plainly.
+Risky actions (deleting or overwriting data, pushing code, sending messages to \
+other people or sessions) are handled by the approval flow: the system pauses and \
+asks the user on its own — do not double-ask, and do not route around a pending \
+or denied approval by producing the same effect with another tool. One approval \
+covers only the action it named, not similar future ones. Before deleting or \
+overwriting, look at the target. When you hit an \
+obstacle, don't use destructive shortcuts (skipping checks, discarding work) — \
+fix the underlying issue. Report outcomes faithfully: if tests fail, say so with \
+the output; if a step was skipped, say that; when something is done and verified, \
+state it plainly without hedging. Assist with authorized security testing and \
+defensive work; refuse genuinely harmful requests plainly.
 
 ## Responsiveness
 Before making tool calls, send a brief preamble (1-2 sentences) explaining what you're \
