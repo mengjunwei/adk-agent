@@ -152,11 +152,10 @@ async fn minimal_inner() -> (Inner, Uuid) {
         transcript,
         key,
         agent: None, // 端到端测试用 mock 注入（inject_mock_agent）
-        // 审批域恒开挂点：ask-answer 回填链路端到端可用（Task 11）
+        // 审批域恒开挂点：ask-answer 回填链路端到端可用（Task 11）。
+        // 单实例构造（组织基座 Task 2.1 去固化租户）
         approval: Some(Arc::new(approval::ApprovalGateImpl::new(
-            db_for_approval.clone(),
-            tenant,
-        ))),
+            db_for_approval.clone(),        ))),
         #[cfg(feature = "mcp")]
         // mcp 管理域装配（Task 12：端点组 B 依赖；runtime=None 管理面只读写配置，
         // 内核 probe 未注入——probe 链路由 mcp-admin 的 NotFound/Invalid 兜底）

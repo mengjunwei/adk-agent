@@ -28,7 +28,7 @@ async fn setup() -> ApprovalGateImpl {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
-    ApprovalGateImpl::new(db, Uuid::now_v7())
+    ApprovalGateImpl::new(db)
 }
 
 /// 装配原生服务（无 run store 版——决策闭环测试用）。

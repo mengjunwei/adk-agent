@@ -801,19 +801,19 @@ async fn remember_rule_after_approve(
     let Some((tokens, scope)) = remember else {
         return;
     };
-    // owner 双寻址（call_id 优先 / request_id 回落）——规则 user 归属的事实源
-    let owner = match tools::ApprovalStore::ownership_by_call(gate, approval_id).await {
-        Ok(Some((_, owner, _))) => Some(owner),
+    // 归属双寻址（call_id 优先 / request_id 回落）——规则 (tenant, user) 归属的
+    // 事实源（审批门去固化租户 Task 2.1：落规则的租户面取等待项行）
+    let identity = match tools::ApprovalStore::ownership_by_call(gate, approval_id).await {
+        Ok(Some(identity)) => Some(identity),
         _ => match uuid::Uuid::parse_str(approval_id) {
             Ok(rid) => tools::ApprovalStore::ownership(gate, rid)
                 .await
                 .ok()
-                .flatten()
-                .map(|(_, owner, _)| owner),
+                .flatten(),
             Err(_) => None,
         },
     };
-    let Some(owner) = owner else {
+    let Some((tenant_id, owner, _)) = identity else {
         tracing::warn!(approval_id = %approval_id, "remember 落规则跳过：等待项归属不可得（条目已清场）");
         return;
     };
@@ -854,6 +854,7 @@ async fn remember_rule_after_approve(
                 }
             };
             gate.remember_standing_rule_scoped(
+                tenant_id,
                 owner,
                 req.session_id,
                 &req.tool,
@@ -862,7 +863,10 @@ async fn remember_rule_after_approve(
             )
             .await
         }
-        None => gate.remember_standing_rule(owner, &req.tool, cmd).await,
+        None => {
+            gate.remember_standing_rule(tenant_id, owner, &req.tool, cmd)
+                .await
+        }
     };
     match remember_result {
         Ok(true) => {

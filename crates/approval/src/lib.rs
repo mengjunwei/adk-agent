@@ -121,7 +121,6 @@ pub struct ApprovalGateImpl {
 
 struct Inner {
     db: db_core::Database,
-    tenant_id: Uuid,
     tables: Mutex<Tables>,
     /// 原生 ApprovalService（装配期一次性注入，见 [`ApprovalGateImpl::init_approval_service`]）。
     /// 持有链 Inner.service → StoreApprovalService → store(Arc<本实例 clone> → Arc<Inner>)
@@ -230,11 +229,12 @@ fn plain_shell_words(cmd: &str) -> Option<Vec<String>> {
 }
 
 impl ApprovalGateImpl {
-    pub fn new(db: db_core::Database, tenant_id: Uuid) -> Self {
+    /// 单实例构造（组织与权限基座 Task 2.1：去固化租户）——租户经各方法参数
+    /// 传入（规则裁决/常驻规则按租户面匹配；等待表行自带 tenant_id）。
+    pub fn new(db: db_core::Database) -> Self {
         Self {
             inner: Arc::new(Inner {
                 db,
-                tenant_id,
                 tables: Mutex::new(Tables::default()),
                 service: OnceLock::new(),
             }),
@@ -460,7 +460,7 @@ impl ApprovalGateImpl {
         // 状态，列出去会让前端恢复再次点亮审批按钮（复活循环）；已决行的终态
         // 由 approval_resolved 落库行/SSE 事件表达。
         let rows = db_entities::approval_pending::Entity::find()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+            // 会话 UUID 全局唯一——按 id/会话寻址的读面不再带租户过滤（Task 2.1）
             .filter(db_entities::approval_pending::Column::SessionId.eq(session_id))
             .filter(db_entities::approval_pending::Column::DecisionJson.is_null())
             .all(self.inner.db.conn())
@@ -481,11 +481,18 @@ impl ApprovalGateImpl {
         Ok(items)
     }
 
-    /// 计划 4 契约快照点：绑定会话/用户上下文的窄接口视图（与主实例共享等待表），
-    /// 供装配层（Task 13）传入 tools::AdkConfirmationBridge / AgentDeps.approvals。
-    pub fn for_session(&self, session_id: Uuid, user_id: Uuid) -> Arc<dyn ApprovalStore> {
+    /// 计划 4 契约快照点：绑定租户/会话/用户上下文的窄接口视图（与主实例共享
+    /// 等待表），供装配层传入 tools::AdkConfirmationBridge / AgentDeps.approvals。
+    /// 租户随会话显式带入（Task 2.1 去固化租户：视图的登记租户面 = 参数）。
+    pub fn for_session(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        user_id: Uuid,
+    ) -> Arc<dyn ApprovalStore> {
         Arc::new(SessionScopedStore {
             inner: Arc::clone(&self.inner),
+            tenant_id,
             session_id,
             user_id,
         })
@@ -493,13 +500,14 @@ impl ApprovalGateImpl {
 
     /// 三层管线裁决：① ShellRule → ② 常驻审批规则（指纹失效回到 Ask）→ ③ 沙箱调度 → Ask。
     ///
-    /// V1 以租户为规则匹配面（签名未带 user/session 上下文）；per-session/user 的规则
-    /// 收敛在 Task 13 装配层裁决点补（登记 deviations）。
-    pub async fn adjudicate(&self, tool: &str, cmd: &str) -> AppResult<Verdict> {
-        if let Some(v) = self.shell_rule_decision(cmd).await? {
+    /// 规则匹配面 = 参数租户（组织与权限基座 Task 2.1：去固化租户，多租户单实例
+    /// 共享等待表与规则表）；per-session/user 的规则收敛在装配层裁决点补（登记
+    /// deviations）。
+    pub async fn adjudicate(&self, tenant_id: Uuid, tool: &str, cmd: &str) -> AppResult<Verdict> {
+        if let Some(v) = self.shell_rule_decision(tenant_id, cmd).await? {
             return Ok(v);
         }
-        if let Some(v) = self.approval_rule_decision(tool, cmd).await? {
+        if let Some(v) = self.approval_rule_decision(tenant_id, tool, cmd).await? {
             return Ok(v);
         }
         if sandbox_gate::can_sandbox(tool, cmd) {
@@ -508,20 +516,20 @@ impl ApprovalGateImpl {
         Ok(Verdict::Ask)
     }
 
-    /// 绑定会话/用户上下文的三层裁决入口（Task 13 装配层 shell 工具接线点，形态对齐
-    /// `SessionScopedStore::for_session`：session/user 以参数先行带入接口）。V1 规则
-    /// 匹配面仍为租户级（shell_rules/approval_rules 无 user/session 列，登记
-    /// deviations）——上下文参数作为 user 级规则匹配与归属审计的扩展锚点，Ask 项
-    /// 登记的 pending 已带 owner（端点归属过滤事实源）。
+    /// 绑定租户/会话/用户上下文的三层裁决入口（装配层 shell 工具接线点）。租户
+    /// 取自 run 上下文（adk 身份约定 app_name = tenant_id，调用方解析后传入——
+    /// 解析失败按非法请求拒绝）；session/user 作为 user 级规则匹配与归属审计的
+    /// 扩展锚点（shell_rules/approval_rules 无 user/session 列，登记 deviations）。
     pub async fn adjudicate_for(
         &self,
+        tenant_id: Uuid,
         session_id: Uuid,
         user_id: Uuid,
         tool: &str,
         cmd: &str,
     ) -> AppResult<Verdict> {
-        let _ = (session_id, user_id); // V1 匹配面租户级；扩展锚点（见上注）
-        self.adjudicate(tool, cmd).await
+        let _ = (session_id, user_id); // 扩展锚点（见上注）
+        self.adjudicate(tenant_id, tool, cmd).await
     }
 
     /// standing 规则判定（P2-4，best-practices §8）：'总是允许此类命令'常驻规则。
@@ -537,6 +545,7 @@ impl ApprovalGateImpl {
     /// scope=1 精确会话；user/tool 归属锁定。
     pub async fn standing_allow(
         &self,
+        tenant_id: Uuid,
         session_id: Uuid,
         user_id: Uuid,
         tool: &str,
@@ -547,7 +556,7 @@ impl ApprovalGateImpl {
             return Ok(None);
         };
         let rows = db_entities::approval_rules::Entity::find()
-            .filter(db_entities::approval_rules::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(db_entities::approval_rules::Column::TenantId.eq(tenant_id))
             .filter(db_entities::approval_rules::Column::UserId.eq(user_id))
             .filter(db_entities::approval_rules::Column::Enabled.eq(true))
             .filter(
@@ -609,9 +618,9 @@ impl ApprovalGateImpl {
         &self,
         approval_id: &str,
     ) -> AppResult<Option<ApprovalRequest>> {
+        // 会话/请求 id 全局唯一——按 id 寻址的读面不再带租户过滤（Task 2.1）
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_pending::Column::FunctionCallId.eq(approval_id))
             .one(conn)
             .await
@@ -638,6 +647,7 @@ impl ApprovalGateImpl {
     /// 已存在）幂等返回 true。
     pub async fn remember_standing_rule(
         &self,
+        tenant_id: Uuid,
         user_id: Uuid,
         tool: &str,
         cmd: &str,
@@ -646,7 +656,7 @@ impl ApprovalGateImpl {
         if prefix.is_empty() || plain_shell_words(prefix).is_none() {
             return Ok(false);
         }
-        self.remember_standing_rule_scoped(user_id, ZERO_SESSION, tool, prefix, 0)
+        self.remember_standing_rule_scoped(tenant_id, user_id, ZERO_SESSION, tool, prefix, 0)
             .await
     }
 
@@ -659,6 +669,7 @@ impl ApprovalGateImpl {
     /// 薄包装——布尔兼容路径与结构化粒度路径同一落库出口）。
     pub async fn remember_standing_rule_scoped(
         &self,
+        tenant_id: Uuid,
         user_id: Uuid,
         session_id: Uuid,
         tool: &str,
@@ -674,7 +685,7 @@ impl ApprovalGateImpl {
         let session_id = if scope == 0 { ZERO_SESSION } else { session_id };
         let am = db_entities::approval_rules::ActiveModel {
             id: Set(Uuid::now_v7()),
-            tenant_id: Set(self.inner.tenant_id),
+            tenant_id: Set(tenant_id),
             user_id: Set(user_id),
             scope: Set(scope),
             session_id: Set(session_id),
@@ -740,9 +751,9 @@ impl ApprovalGateImpl {
     /// 防线：pattern 之外的尾巴含 shell 元字符（命令拼接/替换/重定向，见
     /// has_shell_metachar）→ 降级 Ask 交人工——前缀白名单不得连带放行规则外的
     /// 第二段命令；纯参数尾巴才 Allow。deny/ask 命中方向保守无需检查。
-    async fn shell_rule_decision(&self, cmd: &str) -> AppResult<Option<Verdict>> {
+    async fn shell_rule_decision(&self, tenant_id: Uuid, cmd: &str) -> AppResult<Option<Verdict>> {
         let rows = db_entities::shell_rules::Entity::find()
-            .filter(db_entities::shell_rules::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(db_entities::shell_rules::Column::TenantId.eq(tenant_id))
             .filter(db_entities::shell_rules::Column::Enabled.eq(true))
             .order_by_asc(db_entities::shell_rules::Column::Priority)
             .all(self.inner.db.conn())
@@ -770,9 +781,14 @@ impl ApprovalGateImpl {
     /// 不短路屏蔽后面的指纹 Allow 规则。遍历按 (created_at, id) 固定升序——DB 无序
     /// 返回会令同前缀多规则的命中次序漂移（作废与批准后写回新指纹由 approve 回填
     /// 路径落库，V1 本层只做判定）。
-    async fn approval_rule_decision(&self, tool: &str, cmd: &str) -> AppResult<Option<Verdict>> {
+    async fn approval_rule_decision(
+        &self,
+        tenant_id: Uuid,
+        tool: &str,
+        cmd: &str,
+    ) -> AppResult<Option<Verdict>> {
         let rows = db_entities::approval_rules::Entity::find()
-            .filter(db_entities::approval_rules::Column::TenantId.eq(self.inner.tenant_id))
+            .filter(db_entities::approval_rules::Column::TenantId.eq(tenant_id))
             .filter(db_entities::approval_rules::Column::Enabled.eq(true))
             .order_by_asc(db_entities::approval_rules::Column::CreatedAt)
             .order_by_asc(db_entities::approval_rules::Column::Id)
@@ -835,7 +851,7 @@ impl ApprovalStore for ApprovalGateImpl {
             // 容量上限（租户面 COUNT，超容拒绝——防无界等待表）；同 request_id
             // 重登记不占新容量（替换语义）
             let count = db_entities::approval_pending::Entity::find()
-                .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
+                .filter(db_entities::approval_pending::Column::TenantId.eq(req.tenant_id))
                 .count(conn)
                 .await
                 .map_err(db_err)?;
@@ -939,15 +955,13 @@ impl ApprovalStore for ApprovalGateImpl {
     }
 
     async fn take_decision(&self, function_call_id: &str) -> AppResult<Option<ApprovalDecision>> {
-        // trait 签名只带 call_id，按实例租户过滤（与登记侧 req.tenant_id 一致：
-        // 实例单租户构造，for_session 视图 record_pending 亦强制归属同一租户）。
-        // CAS 取走即消费删行：决定行内 Some → DELETE（`WHERE decision_json IS NOT
-        // NULL`），受影响 0 行（并发已取走/行已清）→ None 幂等。取走后行必须消失——
-        // 旧实现"清决定位保留行"会让已消费行以未决形态重新出现在收件箱，前端恢复
-        // 再次点亮审批按钮（点允许→刷新→又是按钮的复活循环，真机实证）。
+        // by_call 唯一约束全局唯一——按 id 寻址不再带租户过滤（Task 2.1：id 是
+        // 全局唯一 UUID，登记侧 req.tenant_id 已随行）。CAS 取走即消费删行：决定行内
+        // Some → DELETE（`WHERE decision_json IS NOT NULL`），受影响 0 行（并发已取
+        // 走/行已清）→ None 幂等。取走后行必须消失——旧实现"清决定位保留行"会让
+        // 已消费行以未决形态重新出现在收件箱，前端恢复再次点亮审批按钮（真机实证）。
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .filter(db_entities::approval_pending::Column::DecisionJson.is_not_null())
             .one(conn)
@@ -1023,9 +1037,9 @@ impl ApprovalStore for ApprovalGateImpl {
         function_call_id: &str,
         decision: ApprovalDecision,
     ) -> AppResult<bool> {
+        // by_call 唯一约束全局唯一——寻址不带租户过滤（Task 2.1）
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .one(conn)
             .await
@@ -1070,9 +1084,9 @@ impl ApprovalStore for ApprovalGateImpl {
     /// 落 false 幂等回执）。重复清理查无 → false 幂等。兄弟等待项的保全不在本方法
     /// ——run 收尾清场按 run 维度收窄（`clear_pending_approvals`）。
     async fn cancel_pending(&self, function_call_id: &str) -> AppResult<bool> {
+        // by_call 唯一约束全局唯一——寻址不带租户过滤（Task 2.1）
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .one(conn)
             .await
@@ -1102,13 +1116,13 @@ impl ApprovalStore for ApprovalGateImpl {
         Ok(row.map(|m| (m.tenant_id, m.owner_user_id, m.session_id)))
     }
 
-    /// 归属查询的 call 键形态（终审 F1：approve 双寻址过滤先走此路）。
+    /// 归属查询的 call 键形态（终审 F1：approve 双寻址过滤先走此路）。by_call
+    /// 全局唯一——寻址不带租户过滤（Task 2.1）。
     async fn ownership_by_call(
         &self,
         function_call_id: &str,
     ) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
         let row = db_entities::approval_pending::Entity::find()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .one(self.inner.db.conn())
             .await
@@ -1208,6 +1222,9 @@ fn mirror_to_adk_view(t: &mut Tables, function_call_id: &str, decision: &Approva
 /// V1 不参与过滤，登记 deviations）。
 struct SessionScopedStore {
     inner: Arc<Inner>,
+    /// 视图租户面（for_session 参数显式带入——Task 2.1 去固化租户：实例不再
+    /// 携带租户，视图登记/列举的租户归属由本字段决定）。
+    tenant_id: Uuid,
     session_id: Uuid,
     /// 视图上下文保留位（契约 C 请求体无 user 维度，V1 不参与过滤——Task 13 装配层
     /// 接 approval_rules 的 user 级规则匹配时启用）。
@@ -1218,8 +1235,8 @@ struct SessionScopedStore {
 #[async_trait::async_trait]
 impl ApprovalStore for SessionScopedStore {
     async fn record_pending(&self, mut req: ApprovalRequest) -> AppResult<()> {
-        // 视图强制归属：桥侧 ctx 与视图绑定一致，双写收敛防串会话
-        req.tenant_id = self.inner.tenant_id;
+        // 视图强制归属：桥侧 ctx 与视图绑定一致，双写收敛防串会话/串租户
+        req.tenant_id = self.tenant_id;
         req.session_id = self.session_id;
         let gate = ApprovalGateImpl {
             inner: Arc::clone(&self.inner),
@@ -1235,7 +1252,7 @@ impl ApprovalStore for SessionScopedStore {
         let gate = ApprovalGateImpl {
             inner: Arc::clone(&self.inner),
         };
-        gate.list_pending(self.inner.tenant_id, Some(self.session_id))
+        gate.list_pending(self.tenant_id, Some(self.session_id))
             .await
     }
 
@@ -1288,9 +1305,10 @@ impl ApprovalStore for SessionScopedStore {
         function_call_id: &str,
         decision: ApprovalDecision,
     ) -> AppResult<bool> {
+        // by_call 唯一约束全局唯一——寻址不带租户过滤（Task 2.1）；跨会话拒绝与
+        // 写 decided 收在同一条件 UPDATE（session 进 CAS WHERE——TOCTOU 免除）。
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
-            .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
             .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .one(conn)
             .await

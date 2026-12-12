@@ -468,7 +468,7 @@ async fn run_sse_end_to_end_with_mock_llm() {
 #[tokio::test]
 async fn approve_by_call_id_closes_release_loop() {
     let (mut st, tenant) = http_api::test_support::minimal_state().await;
-    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(st.db.clone(), tenant));
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(st.db.clone()));
     st.inject_approval(gate.clone());
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
@@ -482,7 +482,7 @@ async fn approve_by_call_id_closes_release_loop() {
 
     // 桥挂起：真实 call_id 的工具确认（Windows 桌面 sandbox 占位 → Ask 的人工审批形态）
     let session_id = uuid::Uuid::now_v7();
-    let store = gate.for_session(session_id, owner);
+    let store = gate.for_session(tenant, session_id, owner);
     let ctx = tools::ApprovalCtx {
         tenant_id: tenant,
         owner_user_id: owner,
@@ -585,7 +585,7 @@ async fn approval_idempotent_drop_receipt() {
 #[tokio::test]
 async fn approve_and_ask_answer_ownership_filter() {
     let (mut st, tenant) = http_api::test_support::minimal_state().await;
-    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(st.db.clone(), tenant));
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(st.db.clone()));
     st.inject_approval(gate.clone());
     st.inject_mock_agent(http_api::test_support::mock_agent_echo(
         st.db.clone(),

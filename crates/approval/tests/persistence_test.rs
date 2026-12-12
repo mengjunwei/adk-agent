@@ -43,7 +43,7 @@ async fn setup() -> Fixture {
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
     let tenant = Uuid::now_v7();
-    let gate = ApprovalGateImpl::new(db.clone(), tenant);
+    let gate = ApprovalGateImpl::new(db.clone());
     Fixture {
         db,
         gate,
@@ -54,7 +54,7 @@ async fn setup() -> Fixture {
 
 /// 模拟重启：同库同租户重建 GateImpl（内存宽视图与 ask 通道清零，等待表在库里）。
 fn restart(fx: &Fixture) -> ApprovalGateImpl {
-    ApprovalGateImpl::new(fx.db.clone(), fx.tenant)
+    ApprovalGateImpl::new(fx.db.clone())
 }
 
 /// 窄等待项样本（契约 C 的 ApprovalRequest）。
