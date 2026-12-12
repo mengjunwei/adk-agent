@@ -58,6 +58,13 @@ pub struct SessionDto {
     pub last_active_at: String,
     pub created_at: String,
     pub archived_at: Option<String>,
+    // 组织与权限基座（Task 4.2）：会话归团队 + 可见性 + 属主 + 观察者关系
+    pub team_id: String,
+    /// 1 团队可见 / 2 私有（owner + 显式授权）
+    pub visibility: i32,
+    pub owner_user_id: String,
+    /// 观察者相对本会话的关系："owner" | "admin" | "editor" | "viewer" | ""
+    pub my_relation: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -482,4 +489,159 @@ pub struct CapabilityReport {
     pub status: String,
     pub version: String,
     pub capabilities: Vec<String>, // 能力名与 feature 名一一对应（设计 §4.1）
+}
+
+// ---- 组织与权限域（组织与权限基座 Task 4.2）----
+
+/// `GET /api/auth/me` 的汇总契约（前端菜单/路由/按钮显隐唯一数据源）：
+/// user 全局身份、is_platform_admin 平台位、tenants[]（各带租户作用域权限集）、
+/// teams[]（各带合并后的团队作用域权限集——租户角色码 ∪ 团队角色码）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct MeDto {
+    pub user: MeUser,
+    pub is_platform_admin: bool,
+    pub tenants: Vec<MeTenant>,
+    pub teams: Vec<MeTeam>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct MeUser {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct MeTenant {
+    pub id: String,
+    pub name: String,
+    pub role_code: String,
+    pub role_name: String,
+    pub perms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct MeTeam {
+    pub id: String,
+    pub tenant_id: String,
+    pub tenant_name: String,
+    pub name: String,
+    pub role_code: String,
+    pub role_name: String,
+    pub perms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TenantDto {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct TeamDto {
+    pub id: String,
+    pub tenant_id: String,
+    pub name: String,
+    pub created_at: String,
+    pub archived_at: Option<String>,
+}
+
+/// 成员行（租户成员 / 团队成员同形——role_* 为该作用域内角色）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct MemberDto {
+    pub user_id: String,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub role_id: String,
+    pub role_code: String,
+    pub role_name: String,
+    pub joined_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RoleDto {
+    pub id: String,
+    pub code: String,
+    pub name: String,
+    /// 1 租户级 / 2 团队级（RoleScope）
+    pub scope: i32,
+    pub builtin: bool,
+    pub menu_perms: Vec<String>,
+    pub resource_perms: Vec<String>,
+}
+
+/// 权限目录项（perm-tree 回读；kind 1 菜单 / 2 资源；scope "platform" | "tenant" | "team"）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct PermItemDto {
+    pub code: String,
+    pub kind: i32,
+    pub scope: String,
+}
+
+/// 平台账号行（users 全局化后；disabled = disabled_at 非空投影）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AccountDto {
+    pub id: String,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub is_platform_admin: bool,
+    pub disabled: bool,
+    pub created_at: String,
+}
+
+/// 资源授权行（grants 回读；relation "viewer" | "editor"）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct GrantDto {
+    pub user_id: String,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub relation: String,
+}
+
+/// 资源授权批量写入体（PUT 共享端点）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ResourceGrantBody {
+    pub grants: Vec<GrantEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct GrantEntry {
+    pub user_id: String,
+    /// "viewer" | "editor"
+    pub relation: String,
+}
+
+/// 资源可见性切换体（1 团队可见 / 2 私有）。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct VisibilityBody {
+    pub visibility: i16,
 }

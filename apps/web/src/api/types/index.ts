@@ -18,3 +18,18 @@ export type { SseEvent } from './SseEvent';
 export type { TokenPair } from './TokenPair';
 export type { UploadAck } from './UploadAck';
 export type { JsonValue } from './serde_json/JsonValue';
+// 组织与权限域（Task 4.2 wire DTO 生成物）
+export type { AccountDto } from './AccountDto';
+export type { GrantDto } from './GrantDto';
+export type { GrantEntry } from './GrantEntry';
+export type { MeDto } from './MeDto';
+export type { MeTeam } from './MeTeam';
+export type { MeTenant } from './MeTenant';
+export type { MeUser } from './MeUser';
+export type { MemberDto } from './MemberDto';
+export type { PermItemDto } from './PermItemDto';
+export type { ResourceGrantBody } from './ResourceGrantBody';
+export type { RoleDto } from './RoleDto';
+export type { TeamDto } from './TeamDto';
+export type { TenantDto } from './TenantDto';
+export type { VisibilityBody } from './VisibilityBody';
