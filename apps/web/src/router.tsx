@@ -1,10 +1,17 @@
 import { Navigate, Outlet, Route, Routes } from 'react-router';
 import { tokenStore } from '@/auth/tokenStore';
+import { RequirePerm } from '@/auth/RequirePerm';
 import { LoginPage } from '@/pages/LoginPage';
 import { HomePage } from '@/pages/HomePage';
 import { ChatPage } from '@/pages/ChatPage';
 import { SessionSettingsPage } from '@/pages/SessionSettingsPage';
 import { AccountPage } from '@/pages/AccountPage';
+import { TenantsPage } from '@/pages/platform/TenantsPage';
+import { AccountsPage } from '@/pages/platform/AccountsPage';
+import { TeamsPage } from '@/pages/tenant/TeamsPage';
+import { TenantMembersPage } from '@/pages/tenant/TenantMembersPage';
+import { RolesPage } from '@/pages/tenant/RolesPage';
+import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
 import { AppShell } from '@/components/AppShell';
 
 export function RequireAuth() {
@@ -24,6 +31,56 @@ export function AppRouter() {
           <Route path="/sessions/:id" element={<ChatPage />} />
           <Route path="/sessions/:id/settings" element={<SessionSettingsPage />} />
           <Route path="/account" element={<AccountPage />} />
+          {/* 组织与权限管理页（A1 Task 5.2）：入口可见性由菜单码（menus.ts 注册表 +
+              RequirePerm 同一判定语义）收口；页内写操作再按资源码门控 */}
+          <Route
+            path="/platform/tenants"
+            element={
+              <RequirePerm code="menu:tenants" scope="platform">
+                <TenantsPage />
+              </RequirePerm>
+            }
+          />
+          <Route
+            path="/platform/accounts"
+            element={
+              <RequirePerm code="menu:accounts" scope="platform">
+                <AccountsPage />
+              </RequirePerm>
+            }
+          />
+          <Route
+            path="/tenants/:tenantId/teams"
+            element={
+              <RequirePerm code="menu:teams" scope="tenant">
+                <TeamsPage />
+              </RequirePerm>
+            }
+          />
+          <Route
+            path="/tenants/:tenantId/members"
+            element={
+              <RequirePerm code="menu:tenant_members" scope="tenant">
+                <TenantMembersPage />
+              </RequirePerm>
+            }
+          />
+          <Route
+            path="/tenants/:tenantId/roles"
+            element={
+              <RequirePerm code="menu:roles" scope="tenant">
+                <RolesPage />
+              </RequirePerm>
+            }
+          />
+          <Route
+            path="/teams/:teamId/members"
+            element={
+              <RequirePerm code="menu:team_members" scope="team">
+                <TeamMembersPage />
+              </RequirePerm>
+            }
+          />
         </Route>
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
