@@ -1,0 +1,63 @@
+// 菜单注册表（A1 Task 5.1 / spec §7）：静态声明 key/perm/scope/path/label/children。
+// 侧栏导航由 visibleMenus(me, tenantId, teamId) 渲染；路由用 <RequirePerm> 守卫；
+// 页内按钮用 usePerm().can。平台节点看 isPlatformAdmin；租户节点看当前租户权限码；
+// 团队节点看当前团队合并权限码。path 的 :tenantId / :teamId 占位按当前上下文替换。
+import type { Me } from '@/auth/meStore';
+
+export type MenuScope = 'platform' | 'tenant' | 'team';
+
+export interface MenuNode {
+  key: string;
+  label: string;
+  /** 路由模板：:tenantId / :teamId 占位由 visibleMenus 按当前上下文替换 */
+  path?: string;
+  perm: string;
+  scope: MenuScope;
+  children?: MenuNode[];
+}
+
+export const MENUS: MenuNode[] = [
+  // 平台域（isPlatformAdmin）
+  { key: 'tenants', label: '租户管理', path: '/platform/tenants', perm: 'menu:tenants', scope: 'platform' },
+  { key: 'accounts', label: '账号管理', path: '/platform/accounts', perm: 'menu:accounts', scope: 'platform' },
+  // 租户域（当前租户权限码）
+  { key: 'teams', label: '团队管理', path: '/tenants/:tenantId/teams', perm: 'menu:teams', scope: 'tenant' },
+  { key: 'tenantMembers', label: '租户成员', path: '/tenants/:tenantId/members', perm: 'menu:tenant_members', scope: 'tenant' },
+  { key: 'roles', label: '角色管理', path: '/tenants/:tenantId/roles', perm: 'menu:roles', scope: 'tenant' },
+  // 团队域（当前团队合并权限码）
+  { key: 'teamMembers', label: '团队成员', path: '/teams/:teamId/members', perm: 'menu:team_members', scope: 'team' },
+];
+
+function tenantPermsOf(me: Me | null, tenantId: string | null): ReadonlySet<string> {
+  if (me == null || tenantId == null) return new Set();
+  const t = me.tenants.find((x) => x.id === tenantId);
+  return new Set(t?.perms ?? []);
+}
+
+function teamPermsOf(me: Me | null, teamId: string | null): ReadonlySet<string> {
+  if (me == null || teamId == null) return new Set();
+  const t = me.teams.find((x) => x.id === teamId);
+  return new Set(t?.perms ?? []);
+}
+
+/**
+ * 按权限码过滤出可见菜单，并把路径占位替换为当前上下文 id。
+ * 租户/团队节点在无对应上下文（无租户 / 无团队）时整体不可见。
+ */
+export function visibleMenus(me: Me | null, tenantId: string | null, teamId: string | null): MenuNode[] {
+  const tenantPerms = tenantPermsOf(me, tenantId);
+  const teamPerms = teamPermsOf(me, teamId);
+  return MENUS.flatMap((node) => {
+    const ok =
+      node.scope === 'platform'
+        ? me?.isPlatformAdmin === true
+        : node.scope === 'tenant'
+          ? tenantPerms.has(node.perm)
+          : teamPerms.has(node.perm);
+    if (!ok) return [];
+    const path = node.path
+      ?.replace(':tenantId', tenantId ?? '')
+      .replace(':teamId', teamId ?? '');
+    return [{ ...node, path }];
+  });
+}

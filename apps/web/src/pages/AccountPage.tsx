@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import { REMOTE_BASE_KEY } from '@/api/baseUrl';
+import { clearMe } from '@/auth/meStore';
 import { tokenStore } from '@/auth/tokenStore';
 import { desktopMode } from '@/env';
 import { useShowReasoning } from '@/prefs';
@@ -29,6 +30,7 @@ export function AccountPage() {
       // 失败路径同样清本地：凭据不保留，回登录页
     }
     tokenStore.clear();
+    clearMe();
     navigate('/login');
   };
 

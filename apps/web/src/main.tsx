@@ -7,6 +7,7 @@ import { ApiClient } from '@/api/client';
 import { resolveBaseURL } from '@/api/baseUrl';
 import { ApiClientProvider } from '@/api/context';
 import { CapabilitiesProvider } from '@/capabilities';
+import { MeProvider } from '@/auth/MeContext';
 import { setDesktopMode } from '@/env';
 import { initTheme } from '@/theme';
 import { AppRouter } from '@/router';
@@ -35,9 +36,11 @@ async function boot(): Promise<void> {
           BrowserRouter 深链接刷新会 404——路由刷新依赖 hash 兜底（static_files.rs §注释）。 */}
       <HashRouter>
         <ApiClientProvider client={client}>
-          <CapabilitiesProvider client={client}>
-            <AppRouter />
-          </CapabilitiesProvider>
+          <MeProvider>
+            <CapabilitiesProvider client={client}>
+              <AppRouter />
+            </CapabilitiesProvider>
+          </MeProvider>
         </ApiClientProvider>
       </HashRouter>
     </StrictMode>,

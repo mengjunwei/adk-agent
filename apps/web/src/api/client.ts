@@ -1,6 +1,14 @@
 // REST 统一信封 {code, message, data} 的解包器与 401 refresh 轮换重试。
 import { consumeSseStream, SseHttpError, type SseMessage } from '@/api/sse';
 import type { AskAnswerRequest, Envelope, ErrorEnvelope, SseEvent, TokenPair, UploadAck } from '@/api/types';
+import type {
+  AccountDto,
+  MemberDto,
+  PermItemDto,
+  RoleDto,
+  TeamDto,
+  TenantDto,
+} from '@/api/types/org';
 import { tokenStore } from '@/auth/tokenStore';
 
 /** SSE 流式请求选项：onEvent 收到的是 wire 判别联合 SseEvent（event 行映射 type）。 */
@@ -232,6 +240,145 @@ export class ApiClient {
         res.status,
       );
     }
+  }
+
+  // ---- 组织与权限域（A1 Task 5.1/5.2）----
+
+  /**
+   * GET /api/auth/me：原始 JSON（形状随后端演进——MeDto 或 phase3 旧形状），
+   * 解析与降级归一在 meStore.parseMe，client 层不判形状。
+   */
+  getMe(): Promise<unknown> {
+    return this.httpFetch('/api/auth/me');
+  }
+
+  // 平台域。路径契约出入：main 现状为 /api/tenants、/api/users（routes/admin.rs
+  // 过渡实现）；计划 §5 路由表为 /api/platform/tenants、/api/platform/users
+  //（后端 Task 4.4 路由重组后改路径，此处 TODO 跟随）。
+  listTenants(): Promise<TenantDto[]> {
+    return this.httpFetch('/api/tenants');
+  }
+
+  /** 建租户：现端点 body 仅 {name}（首个管理员由成员端点指派，计划 §5.2 的
+   * adminUsername/adminPassword 形状待后端 Task 4.4，TODO 跟随）。 */
+  createTenant(name: string): Promise<{ id: string }> {
+    return this.httpFetch('/api/tenants', { json: { name } });
+  }
+
+  listAccounts(): Promise<AccountDto[]> {
+    return this.httpFetch('/api/users');
+  }
+
+  /** 建号即加入本租户（挂 tenant_member 基础角色；后端 create_user 语义）。 */
+  createAccount(body: { username: string; password: string; displayName?: string }): Promise<{ id: string }> {
+    return this.httpFetch('/api/users', { json: body });
+  }
+
+  /** 账号更新（停用/启用、重置密码、平台管理员切换）：计划 §5.2 PATCH /api/platform/users/{id}
+   * 形状——main 现状无此端点（users 全局化 Task 4.1 路由后上线），先落 client 契约。 */
+  updateAccount(
+    userId: string,
+    patch: { displayName?: string; password?: string; platformAdmin?: boolean; disabled?: boolean },
+  ): Promise<void> {
+    return this.httpFetch(`/api/users/${userId}`, { method: 'PATCH', json: patch });
+  }
+
+  // 租户域（/api/tenants/{tenantId}/...：计划 §5.2 形状——端点待后端 Task 4.4，
+  // 页面以可读错误呈现 404/403）。
+
+  listTeams(tenantId: string): Promise<TeamDto[]> {
+    return this.httpFetch(`/api/tenants/${tenantId}/teams`);
+  }
+
+  createTeam(tenantId: string, name: string): Promise<TeamDto> {
+    return this.httpFetch(`/api/tenants/${tenantId}/teams`, { json: { name } });
+  }
+
+  updateTeam(tenantId: string, teamId: string, patch: { name?: string; archived?: boolean }): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/teams/${teamId}`, { method: 'PATCH', json: patch });
+  }
+
+  listTenantMembers(tenantId: string): Promise<MemberDto[]> {
+    return this.httpFetch(`/api/tenants/${tenantId}/members`);
+  }
+
+  /** 添加租户成员：roleCode 必填；username 不存在则建号（此时 password 必填，计划 §5.2）。 */
+  addTenantMember(
+    tenantId: string,
+    body: { username: string; roleCode: string; password?: string; displayName?: string },
+  ): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/members`, { json: body });
+  }
+
+  /** 改角色（最后一个租户管理员降级被拒 4701）。 */
+  updateTenantMemberRole(tenantId: string, userId: string, roleCode: string): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/members/${userId}`, {
+      method: 'PATCH',
+      json: { roleCode },
+    });
+  }
+
+  removeTenantMember(tenantId: string, userId: string): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/members/${userId}`, { method: 'DELETE', json: {} });
+  }
+
+  // 角色域。路径契约出入：main 现状为 /api/roles（请求租户上下文）；计划 §5
+  // 为 /api/tenants/{tenantId}/roles——后端 Task 4.4 重组后跟随。
+
+  listRoles(): Promise<RoleDto[]> {
+    return this.httpFetch('/api/roles');
+  }
+
+  /** 建角色：现端点仅消费 {code}（name/scope/perms 计划形状随 PATCH 上线一起启用，
+   * serde 忽略未知字段不报错，前端按计划契约发全量）。 */
+  createRole(body: {
+    code: string;
+    name?: string;
+    scope?: number;
+    menuPerms?: string[];
+    resourcePerms?: string[];
+  }): Promise<RoleDto> {
+    return this.httpFetch('/api/roles', { json: body });
+  }
+
+  /** 角色更新（名称/权限集）：main 现状无此端点（"随路由重组上线"），先落契约。 */
+  updateRole(
+    roleId: string,
+    patch: { name?: string; menuPerms?: string[]; resourcePerms?: string[] },
+  ): Promise<void> {
+    return this.httpFetch(`/api/roles/${roleId}`, { method: 'PATCH', json: patch });
+  }
+
+  /** 删角色：内置角色拒删 4702、被成员引用拒删 4703。 */
+  deleteRole(roleId: string): Promise<void> {
+    return this.httpFetch(`/api/roles/${roleId}`, { method: 'DELETE', json: {} });
+  }
+
+  /** 权限码树（登录即可读）：角色编辑的码勾选数据源。 */
+  getPermTree(): Promise<PermItemDto[]> {
+    return this.httpFetch('/api/perm-tree');
+  }
+
+  // 团队域（/api/teams/{teamId}/members：计划 §5.2 形状——端点待后端 Task 4.4）。
+
+  listTeamMembers(teamId: string): Promise<MemberDto[]> {
+    return this.httpFetch(`/api/teams/${teamId}/members`);
+  }
+
+  /** 添加团队成员：只能添加本租户已有成员（否则 4705），roleId 必填。 */
+  addTeamMember(teamId: string, body: { userId: string; roleId: string }): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/members`, { json: body });
+  }
+
+  updateTeamMemberRole(teamId: string, userId: string, roleId: string): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/members/${userId}`, {
+      method: 'PATCH',
+      json: { roleId },
+    });
+  }
+
+  removeTeamMember(teamId: string, userId: string): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/members/${userId}`, { method: 'DELETE', json: {} });
   }
 
   private decodeSse(msg: SseMessage): SseEvent | null {
