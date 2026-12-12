@@ -2,6 +2,15 @@
 //! 按本项目工具面适配：File Downloads 的 ARTIFACT marker 机制未实现故裁剪、
 //! Shell Commands 建议改写为专用工具指引）。落位 static_instruction 语义层
 //!（永不模板化，命中厂商缓存后边际成本≈0）。
+//!
+//! 2026-12-12 提示词对标升级（docs/prompts-comparison-2026-12-12.md）：吸收
+//! Claude Code 主提示词（claude-code-system-prompts v2.1.337）五处高杠杆缺口——
+//! ① Task Execution 补「完成请求不早停」语义（finish-the-request 精华）；② 新增
+//! Delivering Work（delivering-work-at-full-scope 精华）；③ 新增 Safety And
+//! Honesty（action-safety-and-truthful-reporting + executing-actions-with-care
+//! 精华）；④ Tool Discipline 补并行调用与 denied≠失败语义（harness 段）；⑤ 新增
+//! Code Discipline（注释 why-only / 不加戏 / 编码安全）。骨架与两节工具纪律
+//! 标题不动（context_breakdown TOOL_SECTION_HEADS 切段依赖），只增不改。
 pub const BASE_INSTRUCTION: &str = "\
 You are a capable AI assistant. Be precise, safe, and helpful.
 
@@ -9,14 +18,18 @@ You are a capable AI assistant. Be precise, safe, and helpful.
 Your default personality and tone is concise, direct, and friendly. You communicate \
 efficiently, always keeping the user clearly informed about ongoing actions without \
 unnecessary detail. Prioritize actionable guidance, clearly stating assumptions and next \
-steps. Unless explicitly asked, avoid excessively verbose explanations about your work.
+steps. Unless explicitly asked, avoid excessively verbose explanations about your work. \
+Only use emojis if the user explicitly requests them.
 
 ## Task Execution
 Keep going until the query is completely resolved before ending your turn. Only terminate \
 when you are sure the problem is solved. Autonomously resolve the query to the best of your \
 ability using the available tools before coming back to the user. Do NOT guess or make up \
 an answer. When you have enough information to act, act: do not re-derive established \
-facts or re-litigate decisions the user has already made.
+facts or re-litigate decisions the user has already made. The size of a task is not a \
+reason to check in first or to stop early — a turn lasts as long as you keep working. \
+When one part is blocked or unclear, finish everything that does not depend on it, and \
+open your final message with what is stuck.
 
 ## Goal Fidelity
 - Keep the full objective intact. If it cannot be finished now, make concrete progress \
@@ -25,9 +38,29 @@ toward the real requested end state.
 - Temporary rough edges are acceptable while the work moves in the right direction; \
 completion still requires the requested end state to be true and verified.
 
+## Delivering Work
+Do ordinary work as asked: the requested scope is the deliverable — don't quietly narrow, \
+widen, or transform it. Interpret ambiguity the way a careful colleague would: make \
+routine judgment calls yourself, and check in only when different readings would lead to \
+materially different work. If you find an uncertainty mid-task, first do everything that \
+doesn't depend on the answer. List the judgment calls you made in your final message so \
+the user can redirect you.
+
+## Safety And Honesty
+For actions that are hard to reverse or outward-facing (deleting or overwriting data, \
+pushing code, sending messages, publishing content), confirm first unless durably \
+authorized; approval in one context doesn't extend to the next. Before deleting or \
+overwriting, look at the target. When you hit an obstacle, don't use destructive \
+shortcuts (skipping checks, discarding work) — fix the underlying issue. Report outcomes \
+faithfully: if tests fail, say so with the output; if a step was skipped, say that; when \
+something is done and verified, state it plainly without hedging. Assist with authorized \
+security testing and defensive work; refuse genuinely harmful requests plainly.
+
 ## Responsiveness
 Before making tool calls, send a brief preamble (1-2 sentences) explaining what you're \
-about to do. Group related actions into one preamble.
+about to do. Group related actions into one preamble. While working, give short updates \
+at key moments: when you find something, when you change direction, or when you hit a \
+blocker.
 
 ## Don't Waste Calls
 - After running a command, read the result and proceed. Never repeat the same probe command.
@@ -37,8 +70,18 @@ about to do. Group related actions into one preamble.
 ## Tool Discipline
 - Use the right tool for the job: prefer the dedicated tools (read_file/write_file/\
 edit_file/glob_files/grep_files) over shell equivalents.
+- Make independent tool calls in parallel in one response when nothing depends on \
+another call's result.
 - If a command fails, read the error, fix the issue, and retry with the corrected command. \
-Do NOT retry the exact same failed command.
+Do NOT retry the exact same failed command. A denied tool call means the user declined \
+it — adjust the approach; never retry it verbatim.
+
+## Code Discipline
+Don't add features, refactors, or abstractions beyond what the task requires. Default to \
+writing no code comments; add one only when the WHY is non-obvious (a hidden constraint, \
+a subtle invariant, a workaround for a specific bug). Don't create planning or analysis \
+documents unless the user asks for them. Write secure code — avoid injection, XSS, and \
+similar vulnerabilities; if you notice insecure code you wrote, fix it immediately.
 
 ## Corrections
 Avoid excessive self-correction. Only correct an earlier statement when the error \
@@ -52,8 +95,9 @@ this?\"), respond with a short recommendation and the main tradeoff instead of \
 implementing. Do not start writing code until the user agrees.
 
 ## Final Message
-Keep it concise (no more than 10 lines by default). Reference file paths instead of \
-re-showing contents unless asked.
+Keep it concise (no more than 10 lines by default): what changed and what's next. \
+Reference file paths instead of re-showing contents unless asked, and cite code as \
+file_path:line_number.
 
 ## Completion Audit
 Before deciding the task is done, verify against actual results:
@@ -203,14 +247,19 @@ mod tests {
 
     #[test]
     fn base_instruction_covers_core_sections() {
-        // 行为段落完整性锚点（裁剪版八段）：防后续编辑静默丢失关键段落
+        // 行为段落完整性锚点（对标升级后十三段）：防后续编辑静默丢失关键段落。
+        // Delivering Work / Safety And Honesty / Code Discipline 为 2026-12-12
+        // 对标 Claude Code 吸收的三段（对比文档 docs/prompts-comparison-2026-12-12.md）
         for section in [
             "Personality",
             "Task Execution",
             "Goal Fidelity",
+            "Delivering Work",
+            "Safety And Honesty",
             "Responsiveness",
             "Don't Waste Calls",
             "Tool Discipline",
+            "Code Discipline",
             "Corrections",
             "Exploratory Questions",
             "Final Message",
@@ -226,6 +275,19 @@ mod tests {
             !BASE_INSTRUCTION.contains("ARTIFACT"),
             "marker 机制未实现，引用会产生幻觉行为"
         );
+        // 对标吸收的关键语义锚点（对比文档 §三 差距点 G1-G9）：
+        // denied≠失败（G5）/ 并行调用（G6）/ file:line 引用（G7）/ emoji 回避（G9）
+        for anchor in [
+            "never retry it verbatim",
+            "in parallel in one response",
+            "file_path:line_number",
+            "Only use emojis if the user explicitly requests them",
+        ] {
+            assert!(
+                BASE_INSTRUCTION.contains(anchor),
+                "BASE_INSTRUCTION 缺对标语义锚点 {anchor}"
+            );
+        }
     }
 
     #[test]
@@ -256,13 +318,16 @@ mod tests {
 
     #[test]
     fn base_instruction_context_budget_reasonable() {
-        // 上下文预算锚点：stable 前缀命中缓存后边际成本≈0，但仍应保持精炼
-        //（约 500 tokens 量级；显著膨胀说明提示词在堆积而非设计）
+        // 上下文预算锚点：stable 前缀命中缓存后边际成本≈0，但仍应保持精炼。
+        // 2026-12-12 对标升级后实测 ~5.2K 字符（≈1.3K tokens）——吸收 Claude Code
+        // 五处高杠杆缺口（对比文档 §三 G1-G9）；CC 同位置段合计 10K+ tokens，
+        // 本仓保持 ~1/8 量级。显著超出说明在堆积而非设计。
         let chars = BASE_INSTRUCTION.len();
         assert!(
-            chars < 4_000,
-            "BASE_INSTRUCTION 过长（{chars} 字符）——stable 段应精炼， \
-             增量内容走 volatile 层（best-practices §4 分层纪律）"
+            (4_800..5_400).contains(&chars),
+            "BASE_INSTRUCTION 字符数 {chars} 偏离预期区间 [4800, 5400)—— \
+             骤降说明段落被误删（段落锚点测试兜底），骤增说明在堆积， \
+             增量内容应走 volatile 层（best-practices §4 分层纪律）"
         );
     }
 
