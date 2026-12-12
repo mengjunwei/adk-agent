@@ -1,6 +1,16 @@
-//! 授权簿：grants 五步判定 + 组织祖孙闭包继承 + kv 短 TTL 缓存。
+//! 授权簿（组织与权限基座 spec §3.3 / §4）：按作用域判定有效权限集、实例级授权
+//! （viewer / editor）与 kv 短 TTL 缓存（epoch 失效）。
+//!
+//! - 权限集按「用户 + 作用域」缓存 30s，变更经 [`GrantsBook::invalidate_user`] 即时失效。
+//! - 实例级授权（grants）不走缓存：撤销即时生效，共享面没有旧放行窗口。
+//! - 平台管理员对租户/团队资源没有隐式旁路——平台码只看 `is_platform_admin`，其余码
+//!   一律来自成员行所挂角色；成员行是权限的唯一入口。
+pub mod org;
 pub mod perms;
 
+pub use org::OrgService;
+
+use perms::{PermScope, RoleScope, def};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -12,20 +22,116 @@ const CACHE_TTL_SECS: u64 = 30;
 /// epoch 不回落即旧代判定键必先于 epoch 键过期，彻底消除代号复活窗口。
 const EPOCH_TTL_SECS: u64 = 24 * 3600;
 
+/// `grants.subject_type` 取值：本引擎只产生、只认 user(1)。
+const SUBJECT_TYPE_USER: i16 = 1;
+
+/// 实例级授权关系：可查看（含被共享资源的读路径）。
+pub const RELATION_VIEWER: &str = "viewer";
+/// 实例级授权关系：可修改（蕴含 viewer）。
+pub const RELATION_EDITOR: &str = "editor";
+
+const VIEWER_RANK: u8 = 1;
+const EDITOR_RANK: u8 = 2;
+
 /// DB 错误统一映射（authn/db-core 同款先例：私有 fn，细节入 AppError::Database）。
-fn db_err(e: sea_orm::DbErr) -> AppError {
+pub(crate) fn db_err(e: sea_orm::DbErr) -> AppError {
     AppError::Database(e.to_string())
 }
 
-/// subject_type 字符串 → 库内 SMALLINT（实体契约：1 user / 2 role / 3 org_unit）。
-fn subject_type_code(s: &str) -> AppResult<i16> {
-    match s {
-        "user" => Ok(1),
-        "role" => Ok(2),
-        "org_unit" => Ok(3),
+/// 判定作用域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// 平台：权限集 = 平台码全集（仅平台管理员），其余码不在平台作用域判定。
+    Platform,
+    /// 租户：用户在该租户的成员行所挂角色的权限集。
+    Tenant(Uuid),
+    /// 团队：团队角色权限集 ∪ 所在租户的租户级角色权限集，且只取团队级码。
+    Team(Uuid),
+}
+
+impl Scope {
+    fn key(self) -> String {
+        match self {
+            Self::Platform => "platform".to_string(),
+            Self::Tenant(id) => format!("tenant:{id}"),
+            Self::Team(id) => format!("team:{id}"),
+        }
+    }
+}
+
+/// 团队准入结果。
+#[derive(Debug, Clone)]
+pub struct TeamAccess {
+    /// 团队所属租户（调用方的租户上下文由团队反查得出，不信任请求体）。
+    pub tenant_id: Uuid,
+    /// 团队作用域内的有效权限集。
+    pub perms: Arc<HashSet<String>>,
+    /// false = 经租户级角色进入（持团队级码的租户管理员等），不是团队成员。
+    pub is_member: bool,
+}
+
+/// 作用域判定结果——缓存值的内存形态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScopeState {
+    tenant_id: Uuid,
+    is_member: bool,
+    perms: Arc<HashSet<String>>,
+}
+
+/// 缓存值编码（行式，无 serde 依赖）：首行 `none` = 不在该作用域内；否则
+/// `some` / 租户 id / 是否成员 / 逐行权限码。
+fn encode(state: Option<&ScopeState>) -> String {
+    let Some(s) = state else {
+        return "none".to_string();
+    };
+    let mut codes: Vec<&str> = s.perms.iter().map(String::as_str).collect();
+    codes.sort_unstable();
+    format!(
+        "some\n{}\n{}\n{}",
+        s.tenant_id,
+        u8::from(s.is_member),
+        codes.join("\n")
+    )
+}
+
+/// 解码缓存值：外层 None = 值损坏（视同未命中）。
+fn decode(value: &str) -> Option<Option<ScopeState>> {
+    let mut lines = value.lines();
+    match lines.next()? {
+        "none" => Some(None),
+        "some" => {
+            let tenant_id = lines.next()?.parse().ok()?;
+            let is_member = match lines.next()? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            };
+            Some(Some(ScopeState {
+                tenant_id,
+                is_member,
+                perms: Arc::new(lines.map(str::to_owned).collect()),
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// 关系强度：viewer(1) < editor(2)；其余取值非法。
+fn relation_rank(relation: &str) -> AppResult<u8> {
+    match relation {
+        RELATION_VIEWER => Ok(VIEWER_RANK),
+        RELATION_EDITOR => Ok(EDITOR_RANK),
         other => Err(AppError::Invalid(format!(
-            "未知 subject_type：{other}（合法值 user/role/org_unit）"
+            "未知 relation：{other}（合法值 viewer/editor）"
         ))),
+    }
+}
+
+fn relation_name(rank: u8) -> &'static str {
+    if rank == EDITOR_RANK {
+        RELATION_EDITOR
+    } else {
+        RELATION_VIEWER
     }
 }
 
@@ -44,11 +150,84 @@ impl GrantsBook {
         self.db.conn()
     }
 
-    /// 判定五步（设计 §1.2 authz 条目）：
-    /// ① 组缓存键（嵌入 epoch）② 查短 TTL 缓存 ③ 主体闭包展开（用户 + 组织闭包）
-    /// ④ grants 匹配（subject IN 闭包 AND resource AND relation AND subject_type ∈
-    /// {user, org_unit}——role 侧行不参与 user 判定）⑤ 回填缓存并返回结论。
-    /// 默认拒绝语义：无 grant 命中即 false。
+    /// 作用域内的有效权限集（不在该作用域内 = 空集）。
+    pub async fn effective_perms(
+        &self,
+        user_id: Uuid,
+        is_platform_admin: bool,
+        scope: &Scope,
+    ) -> AppResult<Arc<HashSet<String>>> {
+        Ok(self
+            .scope_state(user_id, is_platform_admin, scope)
+            .await?
+            .map(|s| s.perms)
+            .unwrap_or_default())
+    }
+
+    /// 判定链：① 平台码——`is_platform_admin` 为真即通过，否则恒拒；② 租户作用域——
+    /// 成员行所挂角色的权限集；③ 团队作用域——团队角色 ∪ 租户级角色；④ 默认拒绝。
+    /// 目录外的码一律拒绝。
+    pub async fn has_perm(
+        &self,
+        user_id: Uuid,
+        is_platform_admin: bool,
+        scope: &Scope,
+        code: &str,
+    ) -> AppResult<bool> {
+        match def(code) {
+            None => Ok(false),
+            Some(d) if d.scope == PermScope::Platform => Ok(is_platform_admin),
+            Some(_) => Ok(self
+                .effective_perms(user_id, is_platform_admin, scope)
+                .await?
+                .contains(code)),
+        }
+    }
+
+    /// 团队准入：None = 团队不存在 / 已归档 / 用户不在其中（非成员，且租户级角色
+    /// 未授予任何团队级码）。
+    pub async fn team_access(&self, user_id: Uuid, team_id: Uuid) -> AppResult<Option<TeamAccess>> {
+        Ok(self
+            .scope_state(user_id, false, &Scope::Team(team_id))
+            .await?
+            .map(|s| TeamAccess {
+                tenant_id: s.tenant_id,
+                perms: s.perms,
+                is_member: s.is_member,
+            }))
+    }
+
+    /// 租户准入：None = 不是该租户成员。
+    pub async fn tenant_access(
+        &self,
+        user_id: Uuid,
+        tenant_id: Uuid,
+    ) -> AppResult<Option<Arc<HashSet<String>>>> {
+        Ok(self
+            .scope_state(user_id, false, &Scope::Tenant(tenant_id))
+            .await?
+            .map(|s| s.perms))
+    }
+
+    /// 过渡适配（路由切换到团队上下文之前的旧调用面）：租户上下文判定。平台码暂以
+    /// `users.is_admin` 充当平台管理员标记；团队级角色在租户上下文下不生效。
+    pub async fn has_perm_in_tenant(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+        code: &str,
+    ) -> AppResult<bool> {
+        let is_platform_admin = db_entities::users::Entity::find_by_id(user_id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .is_some_and(|u| u.is_admin);
+        self.has_perm(user_id, is_platform_admin, &Scope::Tenant(tenant_id), code)
+            .await
+    }
+
+    /// 实例级授权判定：被授权人持有**不弱于** `relation` 的授权即通过（editor 满足
+    /// viewer 要求）。每次直查 DB。
     pub async fn check(
         &self,
         tenant_id: Uuid,
@@ -57,149 +236,72 @@ impl GrantsBook {
         resource_id: Uuid,
         relation: &str,
     ) -> AppResult<bool> {
-        // 缓存键嵌入当前 epoch（invalidate 仅递增 epoch，旧键 TTL 自然过期——见 invalidate 注释）
-        let epoch = self.user_epoch(tenant_id, user_id).await;
-        let key = cache_key(
-            epoch,
-            tenant_id,
-            user_id,
-            resource_type,
-            resource_id,
-            relation,
-        );
-        if let Ok(Some(hit)) = self.cache.get(&key).await {
-            return Ok(hit == "1");
-        }
-        let closure = self.user_org_closure(tenant_id, user_id).await?;
-        let mut subjects: Vec<Uuid> = Vec::with_capacity(closure.len() + 1);
-        subjects.push(user_id);
-        subjects.extend(closure);
-        let rows = db_entities::grants::Entity::find()
-            .filter(db_entities::grants::Column::TenantId.eq(tenant_id))
-            .filter(db_entities::grants::Column::SubjectId.is_in(subjects))
-            // subject_type 收紧为 user(1)/org_unit(3)：role(2) 的授权行只能经角色链判定，
-            // 不得直接命中 user 的 grants 匹配（否则 role 侧脏数据即 user 放行面）。
-            .filter(db_entities::grants::Column::SubjectType.is_in([1_i16, 3_i16]))
-            .filter(db_entities::grants::Column::ResourceType.eq(resource_type))
-            .filter(db_entities::grants::Column::ResourceId.eq(resource_id))
-            .filter(db_entities::grants::Column::Relation.eq(relation))
-            .all(self.db.conn())
-            .await
-            .map_err(db_err)?;
-        let ok = !rows.is_empty();
-        self.cache
-            .set_with_ttl(
-                key,
-                if ok { "1" } else { "0" }.to_string(),
-                std::time::Duration::from_secs(CACHE_TTL_SECS),
-            )
-            .await
-            .ok();
-        Ok(ok)
+        let required = relation_rank(relation)?;
+        Ok(self
+            .held_relation_rank(tenant_id, user_id, resource_type, resource_id)
+            .await?
+            .is_some_and(|held| held >= required))
     }
 
-    /// 角色权限链：user_roles -> roles（租户过滤）-> role_permissions -> perm_code（管理员短路 true）。
-    /// roles 侧必须按租户收窄：user_roles 仅 (user_id, role_id) 两列、无租户语义，role_id
-    /// 指向他租户角色时不加 roles.tenant_id 过滤即构成跨租户提权面，故两段式先剔除再匹配。
-    pub async fn has_perm(&self, tenant_id: Uuid, user_id: Uuid, perm: &str) -> AppResult<bool> {
-        let user = db_entities::users::Entity::find_by_id(user_id)
-            .filter(db_entities::users::Column::TenantId.eq(tenant_id))
-            .one(self.db.conn())
-            .await
-            .map_err(db_err)?;
-        if user.map(|u| u.is_admin).unwrap_or(false) {
-            return Ok(true);
-        }
-        let role_ids: Vec<Uuid> = db_entities::user_roles::Entity::find()
-            .filter(db_entities::user_roles::Column::UserId.eq(user_id))
-            .all(self.db.conn())
-            .await
-            .map_err(db_err)?
-            .into_iter()
-            .map(|r| r.role_id)
-            .collect();
-        if role_ids.is_empty() {
-            return Ok(false);
-        }
-        // roles 侧租户过滤：仅保留本租户角色，他租户 role_id 在此剔除
-        let scoped: Vec<Uuid> = db_entities::roles::Entity::find()
-            .filter(db_entities::roles::Column::TenantId.eq(tenant_id))
-            .filter(db_entities::roles::Column::Id.is_in(role_ids))
-            .all(self.db.conn())
-            .await
-            .map_err(db_err)?
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        if scoped.is_empty() {
-            return Ok(false);
-        }
-        let hit = db_entities::role_permissions::Entity::find()
-            .filter(db_entities::role_permissions::Column::RoleId.is_in(scoped))
-            .filter(db_entities::role_permissions::Column::PermCode.eq(perm))
-            .one(self.db.conn())
-            .await
-            .map_err(db_err)?;
-        Ok(hit.is_some())
-    }
-
-    /// 组织祖孙闭包：应用层迭代展开（设计规范：禁 PG 专属递归 CTE，三库兼容取舍——
-    /// 逐层查 parent_id 直到无新节点；层级深度通常 <10，往返次数可接受）。
-    /// 终止条件：`HashSet::insert` 返回 false（节点已在结果集）即不再入 frontier——
-    /// 环形数据（parent 回指已访问节点）不会死循环。
-    pub async fn user_org_closure(
+    /// 被授权人对某资源持有的关系（editor 优先）；无授权返回 None。
+    pub async fn user_relation(
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-    ) -> AppResult<HashSet<Uuid>> {
-        let mut result = HashSet::new();
-        let mut frontier: Vec<Uuid> = db_entities::org_unit_members::Entity::find()
-            .filter(db_entities::org_unit_members::Column::UserId.eq(user_id))
+        resource_type: &str,
+        resource_id: Uuid,
+    ) -> AppResult<Option<String>> {
+        Ok(self
+            .held_relation_rank(tenant_id, user_id, resource_type, resource_id)
+            .await?
+            .map(|rank| relation_name(rank).to_string()))
+    }
+
+    async fn held_relation_rank(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+        resource_type: &str,
+        resource_id: Uuid,
+    ) -> AppResult<Option<u8>> {
+        use db_entities::grants::Column as C;
+        let strongest = db_entities::grants::Entity::find()
+            .filter(C::TenantId.eq(tenant_id))
+            .filter(C::SubjectType.eq(SUBJECT_TYPE_USER))
+            .filter(C::SubjectId.eq(user_id))
+            .filter(C::ResourceType.eq(resource_type))
+            .filter(C::ResourceId.eq(resource_id))
+            .filter(C::Relation.is_in([RELATION_VIEWER, RELATION_EDITOR]))
             .all(self.db.conn())
             .await
             .map_err(db_err)?
             .into_iter()
-            .map(|m| m.unit_id)
-            .collect();
-        result.extend(frontier.iter().copied());
-        while !frontier.is_empty() {
-            let units = db_entities::org_units::Entity::find()
-                .filter(db_entities::org_units::Column::TenantId.eq(tenant_id))
-                .filter(db_entities::org_units::Column::Id.is_in(frontier))
-                .all(self.db.conn())
-                .await
-                .map_err(db_err)?;
-            let mut next = Vec::new();
-            for u in units {
-                if let Some(p) = u.parent_id
-                    && result.insert(p)
-                {
-                    next.push(p);
-                }
-            }
-            frontier = next;
-        }
-        Ok(result)
+            .max_by(|a, b| (a.relation == RELATION_EDITOR).cmp(&(b.relation == RELATION_EDITOR)));
+        Ok(strongest.map(|g| relation_rank(&g.relation).unwrap_or(VIEWER_RANK)))
     }
 
-    /// 写入授权（grants 六列 UNIQUE 由迁移建；签名契约 7 参，超 clippy 默认阈值豁免）。
-    #[allow(clippy::too_many_arguments)]
+    /// 写入一条 user → resource 的授权行（grants 六列 UNIQUE 由迁移建）。
     pub async fn grant(
         &self,
         tenant_id: Uuid,
-        subject_type: &str,
-        subject_id: Uuid,
+        user_id: Uuid,
         resource_type: &str,
         resource_id: Uuid,
         relation: &str,
         created_by: Uuid,
     ) -> AppResult<Uuid> {
+        relation_rank(relation)?;
+        if resource_type.trim().is_empty() || resource_type.len() > 32 {
+            return Err(AppError::Invalid(
+                "resource_type 长度须在 1..=32".into(),
+            ));
+        }
         let id = Uuid::now_v7();
         db_entities::grants::ActiveModel {
             id: Set(id),
             tenant_id: Set(tenant_id),
-            subject_type: Set(subject_type_code(subject_type)?),
-            subject_id: Set(subject_id),
+            subject_type: Set(SUBJECT_TYPE_USER),
+            subject_id: Set(user_id),
             resource_type: Set(resource_type.into()),
             resource_id: Set(resource_id),
             relation: Set(relation.into()),
@@ -212,9 +314,7 @@ impl GrantsBook {
         Ok(id)
     }
 
-    /// 删除授权行。生效契约：删除即落库，但 check 的判定缓存不受此影响——
-    /// 已缓存的 allow 最长存活一个缓存 TTL（30s）才自然过期；调用方需立即生效时
-    /// 必须在 revoke 后对该用户显式 invalidate（管理端点/bus 失效广播即如此串联）。
+    /// 删除授权行（按租户收窄）。实例级判定不走缓存，删除即生效。
     pub async fn revoke(&self, tenant_id: Uuid, grant_id: Uuid) -> AppResult<()> {
         db_entities::grants::Entity::delete_by_id(grant_id)
             .filter(db_entities::grants::Column::TenantId.eq(tenant_id))
@@ -224,14 +324,33 @@ impl GrantsBook {
         Ok(())
     }
 
-    /// 显式失效某用户判定缓存（授权变更后由管理端点/bus 失效广播调用）。
+    /// 某资源的全部 user 授权行（按租户收窄；共享管理面用）。
+    pub async fn grants_for(
+        &self,
+        tenant_id: Uuid,
+        resource_type: &str,
+        resource_id: Uuid,
+    ) -> AppResult<Vec<db_entities::grants::Model>> {
+        use db_entities::grants::Column as C;
+        db_entities::grants::Entity::find()
+            .filter(C::TenantId.eq(tenant_id))
+            .filter(C::SubjectType.eq(SUBJECT_TYPE_USER))
+            .filter(C::ResourceType.eq(resource_type))
+            .filter(C::ResourceId.eq(resource_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)
+    }
+
+    /// 显式失效某用户的权限集缓存（成员、角色分配变更后由组织管理服务调用）。
+    /// 须在变更**落库之后**调用（先提交后失效）：读到新 epoch 的请求必然读到新数据。
     /// 契约 Cache 只有 get/set_with_ttl（无逐键删除），失效经 epoch 递增实现：
-    /// check 的缓存键嵌入 epoch，invalidate 仅把 epoch+1 写回——旧键 30s TTL 自然过期。
+    /// 判定键嵌入 epoch，invalidate 仅把 epoch+1 写回——旧键 30s TTL 自然过期。
     /// epoch 键 TTL 24h：远长于判定键 30s TTL，epoch 回落（键过期）不可能早于
     /// 旧代判定键消亡，无代号复活窗口。
-    pub async fn invalidate(&self, tenant_id: Uuid, user_id: Uuid) -> AppResult<()> {
-        let idx = format!("authz-epoch:{tenant_id}:{user_id}");
-        let next = self.user_epoch(tenant_id, user_id).await + 1;
+    pub async fn invalidate_user(&self, user_id: Uuid) -> AppResult<()> {
+        let idx = format!("authz-epoch:{user_id}");
+        let next = self.user_epoch(user_id).await + 1;
         self.cache
             .set_with_ttl(
                 idx,
@@ -244,8 +363,8 @@ impl GrantsBook {
     }
 
     /// 读取用户当前判定缓存 epoch（缺省 0）。
-    async fn user_epoch(&self, tenant_id: Uuid, user_id: Uuid) -> u64 {
-        let idx = format!("authz-epoch:{tenant_id}:{user_id}");
+    async fn user_epoch(&self, user_id: Uuid) -> u64 {
+        let idx = format!("authz-epoch:{user_id}");
         self.cache
             .get(&idx)
             .await
@@ -255,61 +374,194 @@ impl GrantsBook {
             .unwrap_or(0)
     }
 
-    /// 测试辅助：直删 DB 授权行（模拟外部变更，验证缓存效果）。
-    pub async fn delete_grant_rows_for_test(
+    /// 取作用域判定结果：平台作用域是 `is_platform_admin` 的纯函数；其余先查缓存
+    /// （键嵌 epoch），未命中回源并回填——「不在作用域内」同样回填，外部反复探测
+    /// 不至于每次打库。
+    async fn scope_state(
+        &self,
+        user_id: Uuid,
+        is_platform_admin: bool,
+        scope: &Scope,
+    ) -> AppResult<Option<ScopeState>> {
+        let epoch = self.user_epoch(user_id).await;
+        let key = format!("authz:perms:{epoch}:{}:{user_id}", scope.key());
+        if let Ok(Some(hit)) = self.cache.get(&key).await
+            && let Some(cached) = decode(&hit)
+        {
+            return Ok(cached);
+        }
+        let state = match scope {
+            Scope::Platform => return Ok(Some(platform_state(is_platform_admin))),
+            Scope::Tenant(tenant_id) => self.load_tenant(user_id, *tenant_id).await?,
+            Scope::Team(team_id) => self.load_team(user_id, *team_id).await?,
+        };
+        self.cache
+            .set_with_ttl(
+                key,
+                encode(state.as_ref()),
+                std::time::Duration::from_secs(CACHE_TTL_SECS),
+            )
+            .await
+            .ok();
+        Ok(state)
+    }
+
+    async fn load_tenant(&self, user_id: Uuid, tenant_id: Uuid) -> AppResult<Option<ScopeState>> {
+        let Some(m) = db_entities::tenant_members::Entity::find_by_id((tenant_id, user_id))
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+        else {
+            return Ok(None);
+        };
+        let perms = self.role_codes(tenant_id, m.role_id, RoleScope::Tenant).await?;
+        Ok(Some(ScopeState {
+            tenant_id,
+            is_member: true,
+            perms: Arc::new(perms),
+        }))
+    }
+
+    async fn load_team(&self, user_id: Uuid, team_id: Uuid) -> AppResult<Option<ScopeState>> {
+        let Some(team) = db_entities::teams::Entity::find_by_id(team_id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+        else {
+            return Ok(None);
+        };
+        if team.archived_at.is_some() {
+            return Ok(None);
+        }
+        let mut perms = HashSet::new();
+        let mut is_member = false;
+        if let Some(m) = db_entities::team_members::Entity::find_by_id((team_id, user_id))
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+        {
+            is_member = true;
+            perms.extend(self.role_codes(team.tenant_id, m.role_id, RoleScope::Team).await?);
+        }
+        if let Some(m) =
+            db_entities::tenant_members::Entity::find_by_id((team.tenant_id, user_id))
+                .one(self.db.conn())
+                .await
+                .map_err(db_err)?
+        {
+            perms.extend(self.role_codes(team.tenant_id, m.role_id, RoleScope::Tenant).await?);
+        }
+        // 团队作用域只认团队级码（租户级角色持有的团队码对该租户下每个团队生效）
+        perms.retain(|c| def(c).is_some_and(|d| d.scope == PermScope::Team));
+        if !is_member && perms.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ScopeState {
+            tenant_id: team.tenant_id,
+            is_member,
+            perms: Arc::new(perms),
+        }))
+    }
+
+    /// 角色的权限码，按租户收窄并核对挂载层级。他租户的角色、层级与挂载位置不符的
+    /// 角色（团队级角色挂到租户成员行等）一律返回空集；目录外的历史码不计入。
+    async fn role_codes(
         &self,
         tenant_id: Uuid,
-        resource_id: Uuid,
-    ) -> AppResult<()> {
-        db_entities::grants::Entity::delete_many()
-            .filter(db_entities::grants::Column::TenantId.eq(tenant_id))
-            .filter(db_entities::grants::Column::ResourceId.eq(resource_id))
-            .exec(self.db.conn())
+        role_id: Uuid,
+        level: RoleScope,
+    ) -> AppResult<HashSet<String>> {
+        let role = db_entities::roles::Entity::find_by_id(role_id)
+            .filter(db_entities::roles::Column::TenantId.eq(tenant_id))
+            .one(self.db.conn())
             .await
             .map_err(db_err)?;
-        Ok(())
+        if role.and_then(|r| RoleScope::from_code(r.scope)) != Some(level) {
+            return Ok(HashSet::new());
+        }
+        Ok(db_entities::role_permissions::Entity::find()
+            .filter(db_entities::role_permissions::Column::RoleId.eq(role_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .filter(|p| def(&p.perm_code).is_some())
+            .map(|p| p.perm_code)
+            .collect())
     }
 }
 
-/// 缓存键段转义：`%`→`%25`、`:`→`%3A`（先转义 `%` 保证可逆），防 rt/relation 参数内
-/// `:` 与键分隔符交叉产生碰撞键（tenant/user/rid/epoch 为 UUID/u64 字面格式，天然无 `:`）。
-fn escape_seg(seg: &str) -> String {
-    seg.replace('%', "%25").replace(':', "%3A")
-}
-
-fn cache_key(epoch: u64, tenant: Uuid, user: Uuid, rt: &str, rid: Uuid, relation: &str) -> String {
-    format!(
-        "authz:{epoch}:{tenant}:{user}:{}:{rid}:{}",
-        escape_seg(rt),
-        escape_seg(relation)
-    )
+fn platform_state(is_platform_admin: bool) -> ScopeState {
+    let perms = if is_platform_admin {
+        perms::CATALOG
+            .iter()
+            .filter(|d| d.scope == PermScope::Platform)
+            .map(|d| d.code.to_string())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    ScopeState {
+        tenant_id: Uuid::nil(),
+        is_member: is_platform_admin,
+        perms: Arc::new(perms),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 含 `:` 的 rt/relation 必须转义：不同参数不得因分隔符折叠出相同键，
-    /// 键段数恒定 7，且 `%` 自身先行转义保证解码唯一可逆。
+    fn state(is_member: bool, codes: &[&str]) -> ScopeState {
+        ScopeState {
+            tenant_id: Uuid::now_v7(),
+            is_member,
+            perms: Arc::new(codes.iter().map(|c| c.to_string()).collect()),
+        }
+    }
+
+    fn decode_ok(value: &str) -> Option<ScopeState> {
+        match decode(value) {
+            Some(inner) => inner,
+            None => panic!("合法缓存值必须可解码：{value:?}"),
+        }
+    }
+
+    /// 编码往返：权限集与顺序无关地还原；「不在作用域内」与「空权限集的成员」是两种
+    /// 状态，不得混淆。
     #[test]
-    fn cache_key_escapes_colon_segments() {
-        let t = Uuid::now_v7();
-        let u = Uuid::now_v7();
-        let r = Uuid::now_v7();
-        let k1 = cache_key(0, t, u, "a:b", r, "c");
-        let k2 = cache_key(0, t, u, "a", r, "b:c");
-        let k3 = cache_key(0, t, u, "a:b", r, "c:d");
-        assert_ne!(k1, k2, "含 `:` 的不同参数必须生成不同键");
-        assert_ne!(k1, k3);
-        assert_ne!(k2, k3);
-        // 字面 "%3A" 与真实 `:` 折叠不得同键：escape("a%3Ab") = "a%253Ab"
-        assert_ne!(
-            cache_key(0, t, u, "a%3Ab", r, "c"),
-            cache_key(0, t, u, "a:b", r, "c")
-        );
-        // 转义不引入新分隔符，键段数恒定 7
-        for k in [k1, k2, k3] {
-            assert_eq!(k.split(':').count(), 7, "键段数恒定：{k}");
+    fn scope_state_codec_roundtrips() {
+        let s = state(true, &["provider:read", "session:create"]);
+        let back = decode_ok(&encode(Some(&s)))
+            .unwrap_or_else(|| panic!("成员状态不得编成 none"));
+        assert_eq!(back, s);
+
+        let empty_member = state(true, &[]);
+        let back = decode_ok(&encode(Some(&empty_member)))
+            .unwrap_or_else(|| panic!("空权限集成员不得编成 none"));
+        assert!(back.is_member);
+        assert!(back.perms.is_empty());
+
+        let guest = state(false, &["provider:read"]);
+        let back = decode_ok(&encode(Some(&guest))).unwrap_or_else(|| panic!("非成员准入不得编成 none"));
+        assert!(!back.is_member);
+
+        assert!(decode_ok(&encode(None)).is_none(), "none 必须还原为不在作用域内");
+    }
+
+    /// 损坏的缓存值视同未命中，而不是被解析成某个状态。
+    #[test]
+    fn corrupt_cache_value_decodes_to_miss() {
+        let id = Uuid::nil();
+        for value in [
+            "".to_string(),
+            "garbage".to_string(),
+            "some".to_string(),
+            "some\nnot-a-uuid\n1".to_string(),
+            format!("some\n{id}\nmaybe\nx"),
+            format!("some\n{id}\n2\nx"),
+        ] {
+            assert_eq!(decode(&value), None, "损坏值 {value:?} 必须判为未命中");
         }
     }
 }
