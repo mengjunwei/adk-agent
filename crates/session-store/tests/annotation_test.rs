@@ -55,6 +55,18 @@ async fn setup_with_session() -> (
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("造用户失败: {e}"));
+    // 会话自组织基座迁移起归属团队：create 的 fallback_team 需要租户默认团队行
+    db_entities::teams::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        name: Set("默认团队".into()),
+        created_by: Set(owner),
+        created_at: Set(now),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造默认团队失败: {e}"));
     let sess = svc
         .create(CreateRequest {
             app_name: tenant.to_string(),

@@ -70,6 +70,19 @@ async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uui
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
+    // 会话自组织基座迁移起归属团队：create 的 fallback_team 需要租户默认团队行
+    //（teams.created_by FK→users，置于 users 后）
+    db_entities::teams::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        name: Set("默认团队".into()),
+        created_by: Set(owner),
+        created_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("前置步骤失败（teams）: {e}"));
 }
 
 fn create_req(tenant: &uuid::Uuid, owner: &uuid::Uuid) -> CreateRequest {
