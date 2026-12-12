@@ -451,7 +451,7 @@ async fn register_pending(
     session: Uuid,
     call_id: &str,
 ) -> Uuid {
-    let store = gate.for_session(session, owner);
+    let store = gate.for_session(tenant, session, owner);
     let request_id = Uuid::now_v7();
     store
         .record_pending(tools::ApprovalRequest {
@@ -474,7 +474,7 @@ async fn register_pending(
 async fn approve_success_wakes_parked_goal_run() {
     let (mut state, tenant, user, _store, runs) = state_with_goal().await;
     let session = insert_session(state.db.conn(), tenant, user).await;
-    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone(), tenant));
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone()));
     state.inject_approval(gate.clone());
     let run_id = park_run(&runs, session).await;
     register_pending(&gate, tenant, user, session, "call-wake-approve").await;
@@ -531,7 +531,7 @@ async fn approve_success_wakes_parked_goal_run() {
 async fn ask_answer_parked_round_fills_text_via_decision_channel_and_wakes() {
     let (mut state, tenant, user, _store, runs) = state_with_goal().await;
     let session = insert_session(state.db.conn(), tenant, user).await;
-    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone(), tenant));
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone()));
     state.inject_approval(gate.clone());
     let run_id = park_run(&runs, session).await;
     let request_id = register_pending(&gate, tenant, user, session, "call-wake-ask").await;

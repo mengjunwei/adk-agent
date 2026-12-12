@@ -1,7 +1,7 @@
 # 本地开发环境后端启动部署清单
 
 > 部署形态：Windows 本地裸进程 + 脚本；数据库 SQLite 开发默认档；前端 `pnpm dev`（vite dev server）；Tauri 桌面壳不在日常启动范围。
-> 本文档面向本地把后端从零跑到服务可用，全部命令在仓库根目录 `D:\code\rust\adk-agent` 执行。
+> 本文档面向本地把后端从零跑到服务可用，全部命令在 **main 所在的仓库根目录**执行（Orca 多工作区形态下 main 常驻独立检出，如 `orca workspaces adk-agent/main`——当前工作分支另有检出，部署以 main 检出为准）。
 
 ## 1. 入口二进制与启动命令
 
@@ -65,7 +65,8 @@ listen = "127.0.0.1:8080"
 
 [database]
 backend = "sqlite"
-dsn = "sqlite://D:/code/rust/adk-agent/data/dev-adk.db?mode=rwc"
+# worktree 本地 data 目录（相对当前检出——不跨工作区共享库文件）
+dsn = "sqlite://data/dev-adk.db?mode=rwc"
 
 [telemetry]
 log_level = "info"
@@ -77,7 +78,7 @@ log_level = "info"
 export ADK_MASTER_KEY=<64位hex>
 export ADK_SERVER__LISTEN=127.0.0.1:8080
 export ADK_DATABASE__BACKEND=sqlite
-export ADK_DATABASE__DSN="sqlite://D:/code/rust/adk-agent/data/dev-adk.db?mode=rwc"
+export ADK_DATABASE__DSN="sqlite://data/dev-adk.db?mode=rwc"
 export ADK_TELEMETRY__LOG_LEVEL=info
 ```
 
@@ -143,7 +144,8 @@ cargo build -p server -p admin-cli
 # 2) 设置主密钥（必填）
 set ADK_MASTER_KEY=<64位hex>          # PowerShell: $env:ADK_MASTER_KEY="<64位hex>"
 
-# 3)（可选）显式预跑迁移——不加也会在步骤 4 启动时自动执行
+# 3) 首次部署前必跑迁移——bootstrap 不做迁移，全新库直接 bootstrap 会报
+#    [5002] DB 错误；「自动迁移」仅对 server 启动成立（serve 链自动执行）
 cargo run -p admin-cli -- migrate
 
 # 4) 首次部署引导（幂等可重入：建默认租户 + 内置角色 + 默认团队 + 首管理员，并授予租户管理员/团队管理员身份）
@@ -159,7 +161,7 @@ curl http://127.0.0.1:8080/api/health
 cd apps/web && pnpm dev               # 5173，/api 代理 → 8080
 ```
 
-二次启动：跳过步骤 3/4（bootstrap 幂等复用已有租户并补齐内置角色），直接 `cargo run -p server`。
+二次启动：库已迁移、租户已建——跳过步骤 3/4 直接 `cargo run -p server`（bootstrap 幂等可重入，重复执行不产生第二个租户/管理员）。
 
 ## 7. 常见启动失败排查
 

@@ -152,11 +152,10 @@ async fn minimal_inner() -> (Inner, Uuid) {
         transcript,
         key,
         agent: None, // 端到端测试用 mock 注入（inject_mock_agent）
-        // 审批域恒开挂点：ask-answer 回填链路端到端可用（Task 11）
+        // 审批域恒开挂点：ask-answer 回填链路端到端可用（Task 11）。
+        // 单实例构造（组织基座 Task 2.1 去固化租户）
         approval: Some(Arc::new(approval::ApprovalGateImpl::new(
-            db_for_approval.clone(),
-            tenant,
-        ))),
+            db_for_approval.clone(),        ))),
         #[cfg(feature = "mcp")]
         // mcp 管理域装配（Task 12：端点组 B 依赖；runtime=None 管理面只读写配置，
         // 内核 probe 未注入——probe 链路由 mcp-admin 的 NotFound/Invalid 兜底）
@@ -270,7 +269,9 @@ pub fn mock_agent_echo(
         resolver: std::sync::Arc::new(llm::ModelResolver::new(std::sync::Arc::new(
             MockModelSource,
         ))),
-        tools: std::sync::Arc::new(tools::ToolRegistry::new()),
+        tools: std::sync::Arc::new(agent::StaticToolset::new(std::sync::Arc::new(
+            tools::ToolRegistry::new(),
+        ))),
         attachments: std::sync::Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -285,8 +286,7 @@ pub fn mock_agent_echo(
         board: None,
         // 无人值守 run store（Task 5）：http-api 测试为 attended 路径，恒 None
         durable_runs: None,
-        audit: None,           // 治理审计挂点（对账裁定项二）——测试形态旁路
-        skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         // 子代理宿主装配槽（P3 Task 5）：http-api 测试为 attended 路径，槽恒空
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
     }))
@@ -322,7 +322,7 @@ pub fn mock_agent_with_tools(
         resolver: std::sync::Arc::new(llm::ModelResolver::new(std::sync::Arc::new(
             MockModelSource,
         ))),
-        tools: std::sync::Arc::new(registry),
+        tools: std::sync::Arc::new(agent::StaticToolset::new(std::sync::Arc::new(registry))),
         attachments: std::sync::Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -337,8 +337,7 @@ pub fn mock_agent_with_tools(
         board: None,
         // 无人值守 run store：http-api 测试为 attended 路径，恒 None
         durable_runs: None,
-        audit: None,           // 治理审计挂点（对账裁定项二）——测试形态旁路
-        skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         // 子代理宿主装配槽：http-api 测试为 attended 路径，槽恒空
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
     }))

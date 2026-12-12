@@ -32,7 +32,7 @@ async fn setup() -> (ApprovalGateImpl, Uuid, Uuid) {
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
     let tenant = Uuid::now_v7();
-    (ApprovalGateImpl::new(db, tenant), tenant, Uuid::now_v7())
+    (ApprovalGateImpl::new(db), tenant, Uuid::now_v7())
 }
 
 /// 双视图 scope（装配口径：app_name=tenant UUID 字符串、session_id=会话 UUID 字符串）。

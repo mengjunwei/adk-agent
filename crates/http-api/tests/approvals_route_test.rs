@@ -200,7 +200,7 @@ async fn state_with_goal_and_gate() -> (
     let user = tester_user_id(state.db.conn()).await;
     let (rt, runs) = goal_runtime(state.db.clone()).await;
     state.set_goal(rt);
-    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone(), tenant));
+    let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(state.db.clone()));
     state.inject_approval(gate.clone());
     (state, tenant, user, runs, gate)
 }
@@ -735,7 +735,7 @@ async fn approve_remember_persists_standing_rule() {
 
     // 语义闭环：落库后 standing_allow 对同前缀命令命中 Allow（下次免审批卡）
     let hit = gate
-        .standing_allow(session, user, "shell", "cargo test --workspace")
+        .standing_allow(tenant, session, user, "shell", "cargo test --workspace")
         .await
         .unwrap_or_else(|e| panic!("standing_allow 失败: {e}"));
     assert!(
@@ -1068,7 +1068,7 @@ async fn approve_remember_scoped_tokens_and_session_scope() {
 
     // standing_allow 会话过滤生效：本会话命中 / 其他会话不命中
     let hit = gate
-        .standing_allow(session, user, "shell", "cargo test --workspace")
+        .standing_allow(tenant, session, user, "shell", "cargo test --workspace")
         .await
         .unwrap_or_else(|e| panic!("standing_allow 失败：{e}"));
     assert!(
@@ -1077,7 +1077,13 @@ async fn approve_remember_scoped_tokens_and_session_scope() {
     );
     let other_session = insert_session(state.db.conn(), tenant, user).await;
     let miss = gate
-        .standing_allow(other_session, user, "shell", "cargo test --workspace")
+        .standing_allow(
+            tenant,
+            other_session,
+            user,
+            "shell",
+            "cargo test --workspace",
+        )
         .await
         .unwrap_or_else(|e| panic!("standing_allow 失败：{e}"));
     assert!(miss.is_none(), "其他会话不应命中会话级规则");
@@ -1158,7 +1164,13 @@ async fn approve_remember_user_scope_standing_rule() {
     // 跨会话命中（长期语义——与用例 8 的会话级 miss 形成对照）
     let other_session = insert_session(state.db.conn(), tenant, user).await;
     let hit = gate
-        .standing_allow(other_session, user, "shell", "cargo test --workspace")
+        .standing_allow(
+            tenant,
+            other_session,
+            user,
+            "shell",
+            "cargo test --workspace",
+        )
         .await
         .unwrap_or_else(|e| panic!("standing_allow 失败：{e}"));
     assert!(

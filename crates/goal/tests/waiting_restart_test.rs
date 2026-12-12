@@ -158,7 +158,7 @@ impl Rig {
         }
         let runs = Arc::new(runs);
         let tenant = uid(TENANT);
-        let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone(), tenant));
+        let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone()));
         gate.init_approval_service(Some(runs.clone() as Arc<dyn DurableRunStore>))
             .unwrap_or_else(|e| panic!("原生审批服务组装失败：{e}"));
         let goals = Arc::new(GoalStore::new(db.clone()));
@@ -204,10 +204,7 @@ impl Rig {
     /// + 同 runs/goals/sessions 重建 lifecycle（收尾记账面换新实例）。
     ///   返回 (gate B, lifecycle B)。
     fn restart(&self) -> (Arc<approval::ApprovalGateImpl>, Arc<GoalLifecycle>) {
-        let gate_b = Arc::new(approval::ApprovalGateImpl::new(
-            self.db.clone(),
-            self.tenant,
-        ));
+        let gate_b = Arc::new(approval::ApprovalGateImpl::new(self.db.clone()));
         gate_b
             .init_approval_service(Some(self.runs.clone() as Arc<dyn DurableRunStore>))
             .unwrap_or_else(|e| panic!("重启侧审批服务组装失败：{e}"));

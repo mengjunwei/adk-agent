@@ -15,7 +15,7 @@ use llm::{DbModelSource, ModelResolver};
 use sea_orm::ActiveModelTrait;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-use transcript::EventKind;
+use transcript::{EventKind, EventRole};
 use wire::SseEvent;
 
 // ---------------------------------------------------------------------------
@@ -255,7 +255,7 @@ async fn setup(
         transcript,
         sessions,
         resolver,
-        tools: Arc::new(registry),
+        tools: Arc::new(agent::StaticToolset::new(Arc::new(registry))),
         attachments: Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -273,8 +273,7 @@ async fn setup(
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
         // 无人值守 run store（Task 5）：本测试为 attended 路径，恒 None
         durable_runs: None,
-        audit: None,           // 治理审计挂点（对账裁定项二）——测试形态旁路
-        skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
     }
 }
 
@@ -455,13 +454,14 @@ async fn run_without_model_binding_fails_not_panics() {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    let _team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
     create_session(&deps.sessions, tenant, owner, session).await;
     let svc = AgentService::new(deps);
     let mut sink = SharedSink::default();
     let res = svc
         .run(
             tenant,
+            team,
             owner,
             session,
             run_input("run-nm", "你好"),
@@ -495,6 +495,127 @@ async fn run_without_model_binding_fails_not_panics() {
     // 租约释放兜底（审查 C2）：装配期 `?` 提前返回不得泄漏租约，同 owner 立即可再 run
     let held = svc.deps().leases.is_held(session).await;
     assert!(!held, "run 失败后租约必须已释放，实际仍被持有（泄漏）");
+}
+
+/// B1（R1 界面验收）根因回归：装配失败（真机「未配置模型」首启形态）路径下用户
+/// 消息必须落 transcript——原实现用户消息持久化完全托付 Runner 流内写入（codec
+/// 行），装配失败流未创建即不落，刷新回放只剩一条 run_error、用户气泡消失。
+#[tokio::test]
+async fn assembly_failure_persists_user_message_for_replay() {
+    let deps = setup(tools::ToolRegistry::new(), None).await; // 无 seed → 装配失败
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let svc = AgentService::new(deps);
+    let mut sink = SharedSink::default();
+    let res = svc
+        .run(
+            tenant,
+            team,
+            owner,
+            session,
+            run_input("run-b1", "你好"),
+            &mut sink,
+        )
+        .await;
+    assert!(res.is_err(), "无模型绑定 run 必须失败");
+    let rows = svc
+        .deps()
+        .transcript
+        .read(session, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    // 用户消息行与 Runner codec 行同形（MESSAGE + role=USER + 正文 text），恰一行：
+    // 缺失即 B1 复现，重复即失败补写未查重
+    let user_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.kind == EventKind::MESSAGE && r.role == Some(EventRole::USER))
+        .collect();
+    let shape: Vec<(i16, Option<i16>)> = rows.iter().map(|r| (r.kind, r.role)).collect();
+    assert_eq!(
+        user_rows.len(),
+        1,
+        "装配失败用户消息恰落一行（刷新回放可见），实际行形 {shape:?}"
+    );
+    assert_eq!(
+        user_rows[0].text.as_deref(),
+        Some("你好"),
+        "用户消息行存原文，实际 {user_rows:?}"
+    );
+    // 回放顺序：用户消息行先于 run_error 行（刷新后消息在上、错误条在下）
+    let err_ord = rows
+        .iter()
+        .find(|r| r.kind == EventKind::RUN_ERROR)
+        .map(|r| r.ordinal);
+    let user_ord = user_rows[0].ordinal;
+    assert!(
+        err_ord.is_some_and(|e| user_ord < e),
+        "用户消息行必须先于 run_error 行落库，user ordinal {user_ord}、error ordinal {err_ord:?}"
+    );
+}
+
+/// B1 修复的查重守护：模型流内错误（流已建立、Runner 的 user turn codec 行已写）
+/// 时，host 失败补写必须查重跳过——用户消息恰一行，不得出现双气泡。
+#[tokio::test]
+async fn model_stream_error_keeps_user_message_exactly_once() {
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant, owner, team).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let mock = Arc::new(
+        llm::test_support::MockLlm::new("mock-err", vec![vec![final_text("不应到达", None)]])
+            .with_error_at_turn(
+                0,
+                adk_core::AdkError::new(
+                    adk_core::ErrorComponent::Model,
+                    adk_core::ErrorCategory::Unavailable,
+                    "mock-upstream-down",
+                    "模拟上游故障",
+                ),
+            ),
+    );
+    llm::test_support::install_default(mock.clone());
+    let svc = AgentService::new(deps);
+    let mut sink = SharedSink::default();
+    let res = svc
+        .run(
+            tenant,
+            team,
+            owner,
+            session,
+            run_input("run-err", "你好"),
+            &mut sink,
+        )
+        .await;
+    llm::test_support::reset_default();
+    assert!(res.is_err(), "模型流内错误 run 必须失败");
+    let rows = svc
+        .deps()
+        .transcript
+        .read(session, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    let user_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.kind == EventKind::MESSAGE && r.role == Some(EventRole::USER))
+        .collect();
+    let shape: Vec<(i16, Option<i16>)> = rows.iter().map(|r| (r.kind, r.role)).collect();
+    assert_eq!(
+        user_rows.len(),
+        1,
+        "流内错误用户消息恰一行（Runner 已写、host 补写查重跳过），实际行形 {shape:?}"
+    );
+    assert_eq!(
+        user_rows[0].text.as_deref(),
+        Some("你好"),
+        "流内错误用户消息行存原文，实际 {user_rows:?}"
+    );
 }
 
 #[tokio::test]
@@ -792,6 +913,7 @@ async fn second_run_context_stays_clean() {
         let mut sink = SharedSink::default();
         svc.run(
             tenant,
+            team,
             owner,
             session,
             run_input("run-a", "第一问"),
@@ -804,6 +926,7 @@ async fn second_run_context_stays_clean() {
         let mut sink = SharedSink::default();
         svc.run(
             tenant,
+            team,
             owner,
             session,
             run_input("run-b", "第二问"),
@@ -894,7 +1017,7 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
     let in1 = run_input("run-1", "你好");
     let handle = tokio::spawn(async move {
         let mut s = sink1;
-        svc1.run(tenant, owner, session, in1, &mut s).await
+        svc1.run(tenant, team, owner, session, in1, &mut s).await
     });
     let res = handle
         .await
@@ -1047,7 +1170,7 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
     let in2 = run_input("run-2", "调用工具");
     let handle = tokio::spawn(async move {
         let mut s = sink2;
-        svc2.run(tenant, owner, session, in2, &mut s).await
+        svc2.run(tenant, team, owner, session, in2, &mut s).await
     });
     let got_call = wait_for(
         &sink,
@@ -1159,7 +1282,7 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
     let in3 = run_input("run-3", "调用工具");
     let handle = tokio::spawn(async move {
         let mut s = sink3;
-        svc3.run(tenant, owner, session, in3, &mut s).await
+        svc3.run(tenant, team, owner, session, in3, &mut s).await
     });
     let got_call = wait_for(
         &sink,
@@ -1269,6 +1392,7 @@ async fn emit_failure_at_finalization_still_clears_pending() {
     let res = svc
         .run(
             tenant,
+            team,
             owner,
             session,
             run_input("run-drop", "你好"),
@@ -1326,6 +1450,7 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
     let mut sink1 = SharedSink::default();
     svc.run(
         tenant,
+        team,
         owner,
         session,
         run_input("run-hold", "问一下用户"),
@@ -1387,6 +1512,7 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
     let mut sink2 = SharedSink::default();
     svc.run(
         tenant,
+        team,
         owner,
         session,
         run_input("run-resume", ""),
@@ -1484,6 +1610,7 @@ async fn run_with_held_session_lease_returns_conflict_4002() {
     let res = svc
         .run(
             tenant,
+            uuid::Uuid::now_v7(), // 会话归属团队（4002 冲突用例：租约前置即败，不触工具面）
             uuid::Uuid::now_v7(), // 第二 run 发起用户（会话已被占用）
             session,
             run_input("run-4002", "你好"),
@@ -1503,6 +1630,7 @@ async fn run_with_held_session_lease_returns_conflict_4002() {
     let res2 = svc
         .run(
             tenant,
+            uuid::Uuid::now_v7(), // 会话归属团队（4002 冲突用例：租约前置即败，不触工具面）
             uuid::Uuid::now_v7(),
             session,
             run_input("run-4002b", "你好"),
@@ -1517,5 +1645,67 @@ async fn run_with_held_session_lease_returns_conflict_4002() {
         env2.code,
         util::ErrorCode::SESSION_CONFLICT,
         "第三者 run 仍 4002（失败路径未误释放持有者 guard）"
+    );
+}
+
+/// 记录型 ToolsetSource：记录 tools_for 收到的 (team, tenant)，返回空聚合工具集。
+struct RecordingToolsetSource {
+    calls: std::sync::Mutex<Vec<(uuid::Uuid, uuid::Uuid)>>,
+}
+
+#[async_trait::async_trait]
+impl agent::ToolsetSource for RecordingToolsetSource {
+    async fn tools_for(
+        &self,
+        team_id: uuid::Uuid,
+        tenant_id: uuid::Uuid,
+    ) -> util::AppResult<agent::TeamTools> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((team_id, tenant_id));
+        Ok(agent::TeamTools {
+            toolset: Arc::new(tools::ToolRegistry::new()) as Arc<dyn adk_core::Toolset>,
+            skill_prompt_chars: 0,
+        })
+    }
+}
+
+/// 工具集按团队解析（组织基座 Task 3.1）：AgentDeps.tools 为 ToolsetSource 时，
+/// run 的 team_id/tenant_id 入参原样到达 tools_for——装配面由团队决定。
+#[tokio::test]
+async fn team_toolset_source_is_used() {
+    let mut deps = setup(tools::ToolRegistry::new(), None).await;
+    let source = std::sync::Arc::new(RecordingToolsetSource {
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    deps.tools = source.clone();
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let svc = AgentService::new(deps);
+    let mut sink = SharedSink::default();
+    // 无模型绑定 → run 失败（4301），但 tools_for 已在装配期被消费
+    let _ = svc
+        .run(
+            tenant,
+            team,
+            owner,
+            session,
+            run_input("run-team-src", "你好"),
+            &mut sink,
+        )
+        .await;
+    let calls = source
+        .calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(
+        calls,
+        vec![(team, tenant)],
+        "tools_for 收到的 (team, tenant) 必须与 run 入参一致，实际 {calls:?}"
     );
 }

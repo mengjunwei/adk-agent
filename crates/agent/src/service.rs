@@ -62,13 +62,17 @@ struct Assembled {
     runner: Arc<adk_runner::Runner>,
     run_config: adk_core::RunConfig,
     user_content: Content,
+    /// 当轮团队工具集产物（容量面板分解测量消费——skill 桶字符数 + 工具集）
+    team_tools: crate::deps::TeamTools,
 }
 
 impl AgentService {
     /// 执行一次 run：租约 → 模型解析/装配 → Runner 流式消费 → 翻译下发 + 落库。
+    /// `team_id`：会话归属团队（组织基座 Task 3.1——工具集按团队解析的事实源）。
     pub async fn run(
         &self,
         tenant_id: Uuid,
+        team_id: Uuid,
         owner_user_id: Uuid,
         session_id: Uuid,
         input: RunInput,
@@ -102,6 +106,7 @@ impl AgentService {
         let outcome = self
             .run_locked(
                 tenant_id,
+                team_id,
                 owner_user_id,
                 session_id,
                 input,
@@ -124,6 +129,7 @@ impl AgentService {
     async fn run_locked(
         &self,
         tenant_id: Uuid,
+        team_id: Uuid,
         owner_user_id: Uuid,
         session_id: Uuid,
         input: RunInput,
@@ -165,7 +171,7 @@ impl AgentService {
         // 触发）。统一在此补发 RunError 终态帧后再返回 Err：装配失败必然未发过任何
         // 终态（无去重顾虑，直接发），桥接任务收到终态帧即关流。
         let asm = match self
-            .assemble(tenant_id, owner_user_id, session_id, &input, guard)
+            .assemble(tenant_id, team_id, owner_user_id, session_id, &input, guard)
             .await
         {
             Ok(a) => a,
@@ -175,6 +181,17 @@ impl AgentService {
                 // 原样上抛供调用方归位 HTTP 状态（http-api 侧 warn 分支保留为双保险）。
                 let mut envelope = ErrorEnvelope::from(&e);
                 envelope.trace_id = input.trace_id.clone();
+                // B1 兜底：装配失败 Runner 流未建立，用户消息未被 Runner 写入——
+                // 先落用户行再落错误行（刷新回放顺序：消息在上、错误条在下）。
+                if let Ok(identity) = identity_of(tenant_id, owner_user_id, session_id) {
+                    self.persist_user_turn_on_failure(
+                        &identity,
+                        session_id,
+                        &input,
+                        run_started_at,
+                    )
+                    .await;
+                }
                 let _ = self
                     .emit(
                         session_id,
@@ -208,6 +225,7 @@ impl AgentService {
             runner,
             run_config,
             mut user_content,
+            team_tools,
         } = asm;
         // board 消费端注入（best-practices §12.5，形态 1）：runner 就绪后、pump 前
         // 一次性 drain ≤8 条信封 + digest 引导行追加为本轮 user turn 的文本 parts
@@ -230,7 +248,9 @@ impl AgentService {
         // 失败记 0，绝不影响 run；展示数据与 provider usage 两套口径并存）。
         // 会话快照一次装载（state 视图供工具面按激活态枚举 + 事件历史投影），
         // 读取失败按空会话继续（新会话首轮同形态）。
-        let breakdown = self.measure_breakdown(&identity, &user_content).await;
+        let breakdown = self
+            .measure_breakdown(&identity, &user_content, &team_tools)
+            .await;
         let outcome = self
             .pump(
                 &identity,
@@ -242,6 +262,7 @@ impl AgentService {
                 run_config,
                 breakdown,
                 sink,
+                run_started_at,
             )
             .await;
 
@@ -335,11 +356,15 @@ impl AgentService {
     async fn assemble(
         &self,
         tenant_id: Uuid,
+        team_id: Uuid,
         owner_user_id: Uuid,
         session_id: Uuid,
         input: &RunInput,
         guard: &mut Option<SessionLeaseGuard>,
     ) -> AppResult<Assembled> {
+        // 工具集按团队解析（组织基座 Task 3.1）：ToolsetSource 消费当轮
+        // (team_id, tenant_id)——聚合工具集与 skill 指令块字符数随团队变化。
+        let team_tools = self.deps().tools.tools_for(team_id, tenant_id).await?;
         // 模型三级解析（请求级 → 会话级 → 全局默认；全链路租户维度）
         // 失败归 4301 MODEL_UNAVAILABLE（审查 I4-1：契约要求模型解析失败精确归位）
         let resolved = self
@@ -365,12 +390,12 @@ impl AgentService {
             );
         }
         let identity = identity_of(tenant_id, owner_user_id, session_id)?;
-        let agent_ctx = self.build_context(tenant_id, &resolved, llm.clone());
+        let agent_ctx = self.build_context(tenant_id, &resolved, llm.clone(), &team_tools);
         let agent = build_agent(agent_ctx).await?;
         // 软收尾 wrapper（best-practices §2.2）：捕获超限/空轮两类硬 Err，追加
         // 禁工具总结轮把上下文价值保住（取消时随流 drop 自然跳过，不花额外调用）
         let agent = SoftFinishAgent::wrap(Arc::new(agent), llm.clone())?;
-        let runner_ctx = self.build_context(tenant_id, &resolved, llm);
+        let runner_ctx = self.build_context(tenant_id, &resolved, llm, &team_tools);
         let runner = build_runner(
             agent,
             self.deps().sessions.clone() as Arc<dyn adk_session::SessionService>,
@@ -460,6 +485,7 @@ impl AgentService {
             runner,
             run_config,
             user_content,
+            team_tools,
         })
     }
 
@@ -521,6 +547,7 @@ impl AgentService {
         run_config: adk_core::RunConfig,
         breakdown: Vec<wire::dto::ContextBreakdownItem>,
         sink: &mut dyn EventSink,
+        run_started_at: chrono::DateTime<chrono::Utc>,
     ) -> PumpOutcome {
         let mut stream = match runner
             .run_with_config(
@@ -534,7 +561,10 @@ impl AgentService {
             Ok(s) => s,
             Err(e) => {
                 // 启动失败与流内错误同源同出口：adk_error_envelope 唯一映射（Model 组件
-                // 归 6002），RunError SSE 就地下发，收尾不再重复（审查 I4-3）
+                // 归 6002），RunError SSE 就地下发，收尾不再重复（审查 I4-3）。
+                // B1 兜底：流未建立 → Runner 的 user turn 未写，补落用户行。
+                self.persist_user_turn_on_failure(identity, session_id, input, run_started_at)
+                    .await;
                 let sse = sse_of_error(&e, &input.run_id, &input.trace_id);
                 let row =
                     row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(e.message.clone()));
@@ -558,7 +588,11 @@ impl AgentService {
             let ev: Event = match item {
                 Ok(e) => e,
                 Err(e) => {
-                    // 上游错误唯一出口：adk_error_envelope（Model 组件归 6002）
+                    // 上游错误唯一出口：adk_error_envelope（Model 组件归 6002）。
+                    // B1 兜底：错误可能先于 Runner 的 user turn 写入（会话查找/
+                    // 只读校验/screening 失败形态），补写自带查重（Runner 已写则跳过）。
+                    self.persist_user_turn_on_failure(identity, session_id, input, run_started_at)
+                        .await;
                     let sse = sse_of_error(&e, &input.run_id, &input.trace_id);
                     let row =
                         row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(e.message.clone()));
@@ -581,6 +615,10 @@ impl AgentService {
             let outs = plan(&ev, &input.run_id, &mut deltas, window, Some(&breakdown));
             for o in outs {
                 if let Err(e) = self.deliver(session_id, sink, o).await {
+                    // SSE 断连（客户端关闭）：用户可能刷新重连——用户消息仍须可回放
+                    // （B1 兜底，查重同上）。
+                    self.persist_user_turn_on_failure(identity, session_id, input, run_started_at)
+                        .await;
                     return PumpOutcome::Failed {
                         err: e,
                         notified: false,
@@ -642,6 +680,7 @@ impl AgentService {
         &self,
         identity: &adk_core::AdkIdentity,
         user_turn: &adk_core::Content,
+        team_tools: &crate::deps::TeamTools,
     ) -> Vec<wire::dto::ContextBreakdownItem> {
         let snapshot = self.deps().sessions.get_for_identity(identity).await.ok();
         let state_view = snapshot
@@ -655,8 +694,8 @@ impl AgentService {
             base_instruction: crate::prompts::assemble_base_instruction(
                 self.deps().subagent.get().is_some(),
             ),
-            skill_prompt_chars: self.deps().skill_prompt_chars,
-            tools: self.deps().tools.clone(),
+            skill_prompt_chars: team_tools.skill_prompt_chars,
+            tools: team_tools.toolset.clone(),
             app_name: identity.app_name.as_ref().to_string(),
             user_id: identity.user_id.as_ref().to_string(),
             session_id: identity.session_id.as_ref().to_string(),
@@ -713,6 +752,7 @@ impl AgentService {
         tenant_id: Uuid,
         resolved: &llm::ResolvedModel,
         model: Arc<dyn adk_core::Llm>,
+        team_tools: &crate::deps::TeamTools,
     ) -> AgentBuildContext {
         // 基础指令与分解测量同源（prompts::assemble_base_instruction——防漂移）
         let instruction =
@@ -722,7 +762,7 @@ impl AgentService {
             agent_name: "root".into(),
             instruction,
             model,
-            tools: self.deps().tools.clone(),
+            tools: team_tools.toolset.clone(),
             max_iterations: 8,
             tool_timeout: Duration::from_secs(60),
             intra: Some(crate::compaction::build_intra(10, 3)),
@@ -755,6 +795,73 @@ impl AgentService {
             role: "user".into(),
             parts,
         })
+    }
+
+    /// 失败路径的用户消息兜底落库（B1 修复，R1 界面验收）：装配失败 / Runner 流
+    /// 未建立 / 流内错误先于 Runner 的 user turn 写入时，transcript 里没有
+    /// role=USER 行——刷新回放只剩一条 run_error、用户气泡消失（真机证据：
+    /// GET /api/sessions/:id/events 仅 1 条 run_error）。经 adk_session store
+    /// append（与 Runner 正常写入同一条 codec 通道：MESSAGE role=USER codec 行 +
+    /// LLM 历史投影一并恢复，下次 run 上下文不丢用户输入）；Runner 已写则查重
+    /// 跳过（流内错误晚于其 user turn 写入的形态）。尽力而为：任何失败仅告警，
+    /// 不改变原有错误上抛路径。
+    async fn persist_user_turn_on_failure(
+        &self,
+        identity: &adk_core::AdkIdentity,
+        session_id: Uuid,
+        input: &RunInput,
+        run_started_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        // 查重：本 run 起始后已有 user 事件（Runner 流内已写）→ 跳过。快照读取
+        // 失败按未写处理（尽力落库——缺失是主缺陷，重复由时间窗收窄到最低）。
+        // 理论窗口：流内 steer 注入的 user turn 同样 author="user"，若其后紧跟
+        // 失败而原始 turn 未写则漏兜底——steer 只在流活跃后发生，此时原始 turn
+        // 早已写入，窗口为空（见 runner 流闭包序：user turn 写入先于一切产出）。
+        let already = match self.deps().sessions.get_for_identity(identity).await {
+            Ok(snap) => snap
+                .events()
+                .all()
+                .iter()
+                .any(|ev| ev.author == "user" && ev.timestamp >= run_started_at),
+            Err(_) => false,
+        };
+        if already {
+            return;
+        }
+        // user turn 构造（附件归一化失败降级纯文本——用户文本必须可见）
+        let content = match self.user_content(input).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = ?e, "失败兜底 user turn 附件归一化失败，降级纯文本");
+                adk_core::Content {
+                    role: "user".into(),
+                    parts: input
+                        .messages
+                        .iter()
+                        .map(|m| adk_core::Part::Text {
+                            text: m.text.clone(),
+                        })
+                        .collect(),
+                }
+            }
+        };
+        // Event 形态与 Runner 的 user turn 写入同构（runner.rs：author="user"、
+        // content 挂 llm_response.content；invocation_id 同款 inv-{uuid}）
+        let mut ev = adk_core::Event::new(&format!("inv-{}", uuid::Uuid::now_v7()));
+        ev.author = "user".to_string();
+        ev.llm_response.content = Some(content);
+        if let Err(e) = self
+            .deps()
+            .sessions
+            .append_event(&session_id.to_string(), ev)
+            .await
+        {
+            tracing::warn!(
+                session_id = %session_id,
+                error = ?e,
+                "失败路径用户消息兜底落库失败（不阻断错误上抛）"
+            );
+        }
     }
 
     /// 注入用户消息（steer）：不打断当前 run。

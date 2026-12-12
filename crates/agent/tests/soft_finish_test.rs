@@ -76,7 +76,9 @@ async fn setup() -> AgentDeps {
         transcript,
         sessions,
         resolver,
-        tools: Arc::new(tools::ToolRegistry::new()),
+        tools: Arc::new(agent::StaticToolset::new(Arc::new(
+            tools::ToolRegistry::new(),
+        ))),
         attachments: Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -94,8 +96,7 @@ async fn setup() -> AgentDeps {
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
         // 无人值守 run store（Task 5）：本测试为 attended 路径，恒 None
         durable_runs: None,
-        audit: None,           // 治理审计挂点（对账裁定项二）——测试形态旁路
-        skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
     }
 }
 
@@ -104,7 +105,7 @@ async fn seed_and_session(
     tenant: uuid::Uuid,
     owner: uuid::Uuid,
     session: uuid::Uuid,
-) {
+) -> uuid::Uuid {
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         name: Set("测试租户".into()),
@@ -179,6 +180,7 @@ async fn seed_and_session(
         })
         .await
         .unwrap_or_else(|e| panic!("session 创建失败：{e}"));
+    team
 }
 
 fn run_input(run_id: &str) -> RunInput {
@@ -234,7 +236,7 @@ async fn wrapper_identity_matches_inner() {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    seed_and_session(&deps, tenant, owner, session).await;
+    let _team = seed_and_session(&deps, tenant, owner, session).await;
     let resolved = deps
         .resolver
         .resolve(tenant, None, session)
@@ -286,7 +288,7 @@ async fn empty_response_triggers_soft_finish() {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    seed_and_session(&deps, tenant, owner, session).await;
+    let team = seed_and_session(&deps, tenant, owner, session).await;
     // 空轮帧：content=None + turn_complete=true → LlmAgent 判 empty_response Err；
     // 第二次调用（finisher）返回收尾文本。
     let empty_frame = LlmResponse {
@@ -305,9 +307,16 @@ async fn empty_response_triggers_soft_finish() {
     test_support::install_default(mock.clone());
     let svc = AgentService::new(deps);
     let mut sink = SharedSink::default();
-    svc.run(tenant, owner, session, run_input("run-sf1"), &mut sink)
-        .await
-        .unwrap_or_else(|e| panic!("空轮必须被软收尾兜住而非 Err：{e:?}"));
+    svc.run(
+        tenant,
+        team,
+        owner,
+        session,
+        run_input("run-sf1"),
+        &mut sink,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("空轮必须被软收尾兜住而非 Err：{e:?}"));
     test_support::reset_default();
     let recorded = mock.recorded();
     assert_eq!(
@@ -372,14 +381,21 @@ async fn finisher_failure_falls_back_to_original_error() {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    seed_and_session(&deps, tenant, owner, session).await;
+    let team = seed_and_session(&deps, tenant, owner, session).await;
     test_support::install_default(Arc::new(TwoPhaseLlm {
         first_done: std::sync::Mutex::new(false),
     }));
     let svc = AgentService::new(deps);
     let mut sink = SharedSink::default();
     let res = svc
-        .run(tenant, owner, session, run_input("run-sf2"), &mut sink)
+        .run(
+            tenant,
+            team,
+            owner,
+            session,
+            run_input("run-sf2"),
+            &mut sink,
+        )
         .await;
     test_support::reset_default();
     let err = match res {

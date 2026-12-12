@@ -362,11 +362,9 @@ pub(crate) async fn build_domain_services(
         transcript::TranscriptStore::new(db.as_ref().clone(), storage.clone()),
     ));
     // 审批门（Task 9）：恒构造（等待表被 http-api approve/ask-answer 端点依赖）；
-    // `approval` feature 仅控能力清单标记（设计 §1.3 审批域不可裁出编译面）
-    let approval_gate = Arc::new(approval::ApprovalGateImpl::new(
-        db.as_ref().clone(),
-        default_tenant,
-    ));
+    // `approval` feature 仅控能力清单标记（设计 §1.3 审批域不可裁出编译面）。
+    // 单实例构造（组织基座 Task 2.1 去固化租户：规则裁决/常驻规则按会话租户参数化）
+    let approval_gate = Arc::new(approval::ApprovalGateImpl::new(db.as_ref().clone()));
     // 沙箱调度 gate（ledger ⑥：第三层管线的白名单直判桥——复合命令先验 + 白名单 +
     // 真沙箱探测三重判定在 SandboxExecutor::allows_direct；探测即真沙箱性，探测失败
     // fail-closed 不直放）
@@ -617,7 +615,10 @@ pub(crate) async fn build_domain_services(
             transcript::TranscriptStore::new(db.as_ref().clone(), storage.clone()),
         )),
         resolver: resolver.clone(),
-        tools: tools_set.clone(),
+        tools: Arc::new(
+            agent::StaticToolset::new(tools_set.clone())
+                .with_skill_prompt_chars(skill_prompt_chars),
+        ),
         attachments: Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -626,9 +627,6 @@ pub(crate) async fn build_domain_services(
             util_redact::Redactor::new(),
         )),
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
-        // skills 桶测量值（容量面板七桶分解，context_breakdown 消费）——skill
-        // 装配段以 process_llm_request 同参测得；域关闭/装载失败 = 0（fail-open）
-        skill_prompt_chars,
         leases,
         approval_timeout: std::time::Duration::from_secs(120),
         // 动态窗口槽 clone 共享（goal 生产 runner 工厂经 DomainServices 同槽写入）
@@ -2686,23 +2684,25 @@ impl adk_core::Tool for ApprovalShellTool {
             return Err(adk_input_error("shell 命令为空（模型侧参数缺失）"));
         }
         // adk 身份（identity_of 装配口径）：app_name=tenant、user_id=会话属主、
-        // session_id=会话 UUID 字符串——回解析失败按非法请求拒绝（不进裁决）
-        let (session_id, user_id) = match (
+        // session_id=会话 UUID 字符串——回解析失败按非法请求拒绝（不进裁决）。
+        // 审批门去固化租户（组织基座 Task 2.1）：裁决租户取自 app_name。
+        let (tenant_id, session_id, user_id) = match (
+            uuid::Uuid::parse_str(ctx.app_name()),
             uuid::Uuid::parse_str(ctx.session_id()),
             uuid::Uuid::parse_str(ctx.user_id()),
         ) {
-            (Ok(s), Ok(u)) => (s, u),
+            (Ok(t), Ok(s), Ok(u)) => (t, s, u),
             _ => {
                 return Err(adk_tool_error(
                     // 模型可见文案（经错误回填进模型上下文）——英文简洁祈使句口径，
                     // 与 tools::identity_from_ctx 同款（登记项 4：移交清单漏项补齐）
-                    "Invalid session or user identity; shell approval adjudication unavailable",
+                    "Invalid tenant, session or user identity; shell approval adjudication unavailable",
                 ));
             }
         };
         match self
             .gate
-            .adjudicate_for(session_id, user_id, self.inner.name(), &cmd)
+            .adjudicate_for(tenant_id, session_id, user_id, self.inner.name(), &cmd)
             .await
         {
             Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
@@ -2731,7 +2731,7 @@ impl adk_core::Tool for ApprovalShellTool {
                 // deviations）。Deny 已先行返回，standing 永不覆盖显式拒绝。
                 if let Ok(Some(approval::Verdict::Allow)) = self
                     .gate
-                    .standing_allow(session_id, user_id, self.inner.name(), &cmd)
+                    .standing_allow(tenant_id, session_id, user_id, self.inner.name(), &cmd)
                     .await
                 {
                     tracing::info!(
@@ -2920,16 +2920,19 @@ impl adk_core::Tool for ApprovalUrlTool {
             .await;
             return self.inner.execute(ctx, args).await;
         }
-        let (session_id, user_id) = match (
+        // 审批门去固化租户（组织基座 Task 2.1）：裁决租户取自 app_name，回解析
+        // 失败按非法请求拒绝（不进裁决）
+        let (tenant_id, session_id, user_id) = match (
+            uuid::Uuid::parse_str(ctx.app_name()),
             uuid::Uuid::parse_str(ctx.session_id()),
             uuid::Uuid::parse_str(ctx.user_id()),
         ) {
-            (Ok(s), Ok(u)) => (s, u),
+            (Ok(t), Ok(s), Ok(u)) => (t, s, u),
             _ => {
                 return Err(adk_tool_error_code(
                     self.err_code,
                     &format!(
-                        "Invalid session or user identity; {} approval adjudication unavailable",
+                        "Invalid tenant, session or user identity; {} approval adjudication unavailable",
                         self.label
                     ),
                 ));
@@ -2937,7 +2940,7 @@ impl adk_core::Tool for ApprovalUrlTool {
         };
         match self
             .gate
-            .adjudicate_for(session_id, user_id, self.inner.name(), &url)
+            .adjudicate_for(tenant_id, session_id, user_id, self.inner.name(), &url)
             .await
         {
             Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
@@ -2962,7 +2965,7 @@ impl adk_core::Tool for ApprovalUrlTool {
                 // 匹配 = 域名级记忆；命中不弹卡不进 Held）
                 if let Ok(Some(approval::Verdict::Allow)) = self
                     .gate
-                    .standing_allow(session_id, user_id, self.inner.name(), &url)
+                    .standing_allow(tenant_id, session_id, user_id, self.inner.name(), &url)
                     .await
                 {
                     tracing::info!(
@@ -3126,16 +3129,19 @@ impl adk_core::Tool for ApprovalActionTool {
         args: serde_json::Value,
     ) -> adk_core::Result<serde_json::Value> {
         let subject = serde_json::to_string(&args).unwrap_or_default();
-        let (session_id, user_id) = match (
+        // 审批门去固化租户（组织基座 Task 2.1）：裁决租户取自 app_name，回解析
+        // 失败按非法请求拒绝（不进裁决）
+        let (tenant_id, session_id, user_id) = match (
+            uuid::Uuid::parse_str(ctx.app_name()),
             uuid::Uuid::parse_str(ctx.session_id()),
             uuid::Uuid::parse_str(ctx.user_id()),
         ) {
-            (Ok(s), Ok(u)) => (s, u),
+            (Ok(t), Ok(s), Ok(u)) => (t, s, u),
             _ => {
                 return Err(adk_tool_error_code(
                     "tool.browser_action.denied",
                     &format!(
-                        "Invalid session or user identity; {} approval adjudication unavailable",
+                        "Invalid tenant, session or user identity; {} approval adjudication unavailable",
                         self.label
                     ),
                 ));
@@ -3143,7 +3149,7 @@ impl adk_core::Tool for ApprovalActionTool {
         };
         match self
             .gate
-            .adjudicate_for(session_id, user_id, self.inner.name(), &subject)
+            .adjudicate_for(tenant_id, session_id, user_id, self.inner.name(), &subject)
             .await
         {
             Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
@@ -3167,7 +3173,7 @@ impl adk_core::Tool for ApprovalActionTool {
                 // standing 规则短路：'总是允许此动作' 命中 → 直接执行（不弹卡不进 Held）
                 if let Ok(Some(approval::Verdict::Allow)) = self
                     .gate
-                    .standing_allow(session_id, user_id, self.inner.name(), &subject)
+                    .standing_allow(tenant_id, session_id, user_id, self.inner.name(), &subject)
                     .await
                 {
                     tracing::info!(
@@ -3843,17 +3849,14 @@ mod tests {
     /// gate 租户与工具侧 app_name（身份解析来源）同源——by_call 索引按
     /// (tenant, call_id) 键寻址，两侧不一致即回填查无。db 句柄随出（standing 规则
     /// 行插入等 DB 断言面）。
-    async fn ask_gate(tenant: uuid::Uuid) -> (Arc<approval::ApprovalGateImpl>, db_core::Database) {
+    async fn ask_gate(_tenant: uuid::Uuid) -> (Arc<approval::ApprovalGateImpl>, db_core::Database) {
         let db = db_core::Database::test_sqlite()
             .await
             .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
         db_migration::migrate(&db)
             .await
             .unwrap_or_else(|e| panic!("迁移失败：{e}"));
-        (
-            Arc::new(approval::ApprovalGateImpl::new(db.clone(), tenant)),
-            db,
-        )
+        (Arc::new(approval::ApprovalGateImpl::new(db.clone())), db)
     }
 
     /// 回归锁（真机卡死根因）：审批包装器必须全量转发 inner 的声明面——否则模型
@@ -4788,7 +4791,9 @@ mod tests {
                 db.clone(),
                 Arc::new(FixedProbeKey),
             )))),
-            tools: Arc::new(toolset) as Arc<dyn adk_core::Toolset>,
+            tools: Arc::new(agent::StaticToolset::new(
+                Arc::new(toolset) as Arc<dyn adk_core::Toolset>
+            )),
             attachments: Arc::new(attachments::AttachmentNormalizer::new(
                 attachments::NormalizeConfig::default(),
             )),
@@ -4808,7 +4813,6 @@ mod tests {
             // 治理审计挂点（对账裁定项二）：AdkAuditBridge 直包真库——attend 两轮
             // 的框架 governed path 事件（工具/审批决定）落 audit_logs 表的端到端面
             audit: Some(adk_audit_trail_of(&db, tenant)),
-            skill_prompt_chars: 0, // 容量面板 skills 桶测量（探针形态 skill 域关闭）
         };
         let svc = Arc::new(agent::AgentService::new(deps));
 
@@ -4828,6 +4832,7 @@ mod tests {
         let mut sink1 = ResumeSink::default();
         svc.run(
             tenant,
+            team,
             owner,
             session,
             run_input("run-hold", "执行 cd"),
@@ -4867,6 +4872,7 @@ mod tests {
         let mut sink2 = ResumeSink::default();
         svc.run(
             tenant,
+            team,
             owner,
             session,
             run_input("run-resume", ""),

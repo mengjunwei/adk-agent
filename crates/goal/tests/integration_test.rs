@@ -197,7 +197,7 @@ impl Rig {
         // 原生审批服务同构装配（审批链原生化批，serve 流程同款）：gate init（带 run
         // store——决策 apply 自动唤醒停靠轮）→ worker cfg 接入（每轮 RunConfig 经
         // RunConfigBuilder::approval_service 一并装 store）
-        let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone(), tenant));
+        let gate = Arc::new(approval::ApprovalGateImpl::new(db.clone()));
         gate.init_approval_service(Some(runs.clone() as Arc<dyn DurableRunStore>))
             .unwrap_or_else(|e| panic!("原生审批服务组装失败：{e}"));
         let goals = Arc::new(GoalStore::new(db));

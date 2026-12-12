@@ -21,7 +21,8 @@ pub mod window;
 
 pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
 pub use deps::{
-    AgentDeps, RunInput, SessionLease, SessionLeaseGuard, StoreSessionLease, SubagentSlot,
+    AgentDeps, RunInput, SessionLease, SessionLeaseGuard, StaticToolset, StoreSessionLease,
+    SubagentSlot, TeamTools, ToolsetSource,
 };
 pub use history_compactor::SummarizingHistoryProcessor;
 pub use hooks::PlatformHooks;

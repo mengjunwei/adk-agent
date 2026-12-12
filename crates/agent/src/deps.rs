@@ -185,8 +185,10 @@ pub struct AgentDeps {
     pub transcript: Arc<TranscriptStore>,
     pub sessions: Arc<DbSessionService>,
     pub resolver: Arc<ModelResolver>,
-    /// 已含 builtin-tools 与 mcp 的聚合 Toolset
-    pub tools: Arc<dyn adk_core::Toolset>,
+    /// 工具集源（组织基座 Task 3.1）：run 按会话的 (team_id, tenant_id) 解析当轮
+    /// 工具集——单一静态工具集节点用 [`StaticToolset`] 包装；按团队装配（MCP +
+    /// skill）的节点由 server-core 提供 `TeamToolsetSource`（Task 3.2）。
+    pub tools: Arc<dyn ToolsetSource>,
     pub attachments: Arc<AttachmentNormalizer>,
     pub governor: Arc<OutputGovernor>,
     /// L3 approval::ApprovalGateImpl（可为 None：工具确认一律超时拒绝）
@@ -217,11 +219,52 @@ pub struct AgentDeps {
     /// 审批决定（Approved/Rejected），经审计适配器落 audit_logs 表。None = 审计
     /// 旁路（audit feature 关闭/测试形态，行为不降级）。
     pub audit: Option<adk_core::audit_log::AuditTrail>,
-    /// skill 渐进披露指令块字符数（容量面板 skills 桶测量值）：装配段在 skill
-    /// 工具集装载成功时经 `adk_skill::build_skill_system_instruction` 同参测量
-    /// 传入（agent crate 不依赖 adk_skill——数值经本字段跨域）。skill 域关闭/
-    /// 装载失败 = 0（前端 skills 桶显示零占比，fail-open 语义）。
+}
+
+/// 一次 run 的工具集装配产物：聚合工具集 + skill 渐进披露指令块字符数
+/// （容量面板 skills 桶测量值；skill 域关闭/装载失败 = 0）。
+pub struct TeamTools {
+    pub toolset: Arc<dyn adk_core::Toolset>,
     pub skill_prompt_chars: u64,
+}
+
+/// 工具集源（组织基座 Task 3.1）：按 run 的团队归属解析当轮工具集。
+#[async_trait::async_trait]
+pub trait ToolsetSource: Send + Sync {
+    async fn tools_for(&self, team_id: Uuid, tenant_id: Uuid) -> AppResult<TeamTools>;
+}
+
+/// 单一静态工具集源（测试 / 无 mcp、skill 的节点）：所有团队返回同一聚合工具集
+/// （行为与改造前的固化字段等价）。
+pub struct StaticToolset {
+    inner: TeamTools,
+}
+
+impl StaticToolset {
+    pub fn new(toolset: Arc<dyn adk_core::Toolset>) -> Self {
+        Self {
+            inner: TeamTools {
+                toolset,
+                skill_prompt_chars: 0,
+            },
+        }
+    }
+
+    /// 带 skill 指令块字符数的静态源（skill 域装配成功的节点经 server-core 包装）。
+    pub fn with_skill_prompt_chars(mut self, chars: u64) -> Self {
+        self.inner.skill_prompt_chars = chars;
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolsetSource for StaticToolset {
+    async fn tools_for(&self, _team_id: Uuid, _tenant_id: Uuid) -> AppResult<TeamTools> {
+        Ok(TeamTools {
+            toolset: self.inner.toolset.clone(),
+            skill_prompt_chars: self.inner.skill_prompt_chars,
+        })
+    }
 }
 
 /// 一次 run 的输入（wire::RunRequest 的内核侧形态）。

@@ -167,11 +167,21 @@ pub async fn run(
         session_id: id,
         bridge,
     };
+    // 工具集按团队解析（组织基座 Task 3.1）：会话路由迁到团队路径前（Task 4.4），
+    // run 的归属团队过渡取租户默认团队——与会话/资源创建的过渡口径一致；解析失败
+    // 直接 503 回执（spawn 前失败可落标准错误信封）。
+    let team_id = match state.org.default_team_of(p.tenant_id).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = ?e, "run 归属团队解析失败");
+            return error_response(e, &new_trace_id());
+        }
+    };
     let run_agent = agent;
     let spawn_state = state.clone();
     tokio::spawn(async move {
         if let Err(e) = run_agent
-            .run(p.tenant_id, owner_user_id, id, input, &mut sink)
+            .run(p.tenant_id, team_id, owner_user_id, id, input, &mut sink)
             .await
         {
             // Debug 形态携带内层细节（AppError Display 对 Database/Internal 脱敏——
@@ -801,19 +811,19 @@ async fn remember_rule_after_approve(
     let Some((tokens, scope)) = remember else {
         return;
     };
-    // owner 双寻址（call_id 优先 / request_id 回落）——规则 user 归属的事实源
-    let owner = match tools::ApprovalStore::ownership_by_call(gate, approval_id).await {
-        Ok(Some((_, owner, _))) => Some(owner),
+    // 归属双寻址（call_id 优先 / request_id 回落）——规则 (tenant, user) 归属的
+    // 事实源（审批门去固化租户 Task 2.1：落规则的租户面取等待项行）
+    let identity = match tools::ApprovalStore::ownership_by_call(gate, approval_id).await {
+        Ok(Some(identity)) => Some(identity),
         _ => match uuid::Uuid::parse_str(approval_id) {
             Ok(rid) => tools::ApprovalStore::ownership(gate, rid)
                 .await
                 .ok()
-                .flatten()
-                .map(|(_, owner, _)| owner),
+                .flatten(),
             Err(_) => None,
         },
     };
-    let Some(owner) = owner else {
+    let Some((tenant_id, owner, _)) = identity else {
         tracing::warn!(approval_id = %approval_id, "remember 落规则跳过：等待项归属不可得（条目已清场）");
         return;
     };
@@ -854,6 +864,7 @@ async fn remember_rule_after_approve(
                 }
             };
             gate.remember_standing_rule_scoped(
+                tenant_id,
                 owner,
                 req.session_id,
                 &req.tool,
@@ -862,7 +873,10 @@ async fn remember_rule_after_approve(
             )
             .await
         }
-        None => gate.remember_standing_rule(owner, &req.tool, cmd).await,
+        None => {
+            gate.remember_standing_rule(tenant_id, owner, &req.tool, cmd)
+                .await
+        }
     };
     match remember_result {
         Ok(true) => {
