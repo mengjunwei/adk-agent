@@ -208,8 +208,13 @@ pub fn code_tools(
         let gov = governor.clone();
         out.push(Arc::new(
             FunctionTool::new(
+                // 描述对标 CC Read（docs/prompts-comparison-2026-12-12.md G10）：
+                // 相对路径约束 / 行范围闭区间 / 64K 输出预算——全部对真行为校准
                 "read_file",
-                "Read a file inside the workspace (optional line range).",
+                "Read a file inside the workspace. Paths are workspace-relative \
+(absolute paths are rejected). Reads the whole file by default; pass start_line/end_line \
+(1-based, inclusive) for a range when the file is large. Output is capped at ~64,000 \
+characters and then truncated — narrow the range instead of re-reading blindly.",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let gov = gov.clone();
@@ -253,12 +258,14 @@ pub fn code_tools(
         let gov = governor.clone();
         out.push(Arc::new(
             FunctionTool::new(
+                // 对标 CC Write：覆盖语义 / 父目录自动创建（真行为）/ 优先 edit_file
                 "write_file",
                 // 跨工具路由住描述面（Claude Code Write 工具同款口径）：改既有文件
                 // 走 edit_file，整文件覆写只在确有需要时
-                "Write a file inside the workspace (echoes a unified diff). Prefer edit_file \
-                 for changes to an existing file; overwrite a whole file or create a new one \
-                 only when the request requires it.",
+                "Write a file inside the workspace: creates it (with parent \
+directories) or overwrites it completely, then echoes a unified diff. Prefer edit_file \
+for modifying existing files — it only sends the changed text; use this for new files \
+or full rewrites only when the request requires it.",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let locks = locks.clone();
@@ -316,13 +323,16 @@ pub fn code_tools(
         let gov = governor.clone();
         out.push(Arc::new(
             FunctionTool::new(
+                // 对标 CC Edit：恰命中一次（hits!=1 报错且不落盘的真行为）+ 读后改
                 "edit_file",
                 // 省往返口径（Claude Code Edit 工具同款）：已知确切原文直接改，
                 // 失配被拒是廉价且安全的——届时再读文件带上下文重试
-                "Replace an exact string in an existing file (echoes a unified diff). If you \
-                 already know the exact text to replace, edit directly without re-reading the file; \
-                 when it does not match exactly once the edit is rejected, so read the file and \
-                 retry with more surrounding context.",
+                "Replace an exact target string in an existing file (echoes a \
+unified diff). The edit succeeds only when `old` matches exactly once; when it does \
+not match exactly once the edit is rejected and the error reports the match count, \
+so nothing is written. If you already know the exact text to replace, edit directly \
+without re-reading the file — a rejected mismatch is cheap and safe; otherwise read \
+the file first to copy the exact text, indentation included.",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let locks = locks.clone();
@@ -367,8 +377,13 @@ pub fn code_tools(
         let gov = governor.clone();
         out.push(Arc::new(
             FunctionTool::new(
+                // 对标 CC Glob：模式示例 / limit 截断语义（默认 200）。注意不写
+                // "sorted by modification time"——本实现按 glob 遍历顺序返回，
+                // 声明面对真行为校准，不照抄 CC
                 "glob_files",
-                "List files in the workspace matching a glob pattern.",
+                "List workspace files matching a glob pattern relative to the \
+workspace root (e.g. \"src/**/*.rs\"). Returns up to `limit` paths (default 200); a \
+truncated result means you should narrow the pattern or raise the limit.",
                 move |_ctx: Arc<dyn ToolContext>, args: Value| {
                     let root = root.clone();
                     let gov = gov.clone();
@@ -415,7 +430,11 @@ pub fn code_tools(
         let root = root.clone();
         let gov = governor.clone();
         out.push(Arc::new(
-            FunctionTool::new("grep_files", "Search file contents in the workspace with a regular expression.", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+            FunctionTool::new("grep_files", "Search file contents line by line with a regular \
+expression, optionally limited to files matching a glob (default \"**/*\"). Returns up to \
+`limit` matches (default 100) with path, line number and a 200-character snippet; a result \
+at the limit means the pattern was too broad — narrow the pattern or glob instead of \
+assuming these are all matches. Prefer this over running grep in the shell.", move |_ctx: Arc<dyn ToolContext>, args: Value| {
                 let root = root.clone();
                 let gov = gov.clone();
                 async move {

@@ -6,6 +6,23 @@
 //! 会话层行为规则（换话题 / 问答分离 / 读法声明 / 语气 / 工程克制 / 局部阻塞）
 //! 另置 [`BEHAVIOR_GUIDE`]——由 compose_instruction 统一拼接，BASE 保持对齐
 //! 参照实现的裁剪版形态。
+//!
+//! 2026-12-12 提示词对标升级（docs/prompts-comparison-2026-12-12.md）：吸收
+//! Claude Code 主提示词（claude-code-system-prompts v2.1.337）五处高杠杆缺口——
+//! ① Task Execution 补「完成请求不早停」语义（finish-the-request 精华）；② 新增
+//! Delivering Work（delivering-work-at-full-scope 精华）；③ 新增 Safety And
+//! Honesty（action-safety-and-truthful-reporting + executing-actions-with-care
+//! 精华）；④ Tool Discipline 补并行调用与 denied≠失败语义（harness 段）；⑤ 新增
+//! Code Discipline（注释 why-only / 不加戏 / 编码安全）。骨架与两节工具纪律
+//! 标题不动（context_breakdown TOOL_SECTION_HEADS 切段依赖），只增不改。
+//!
+//! 借鉴一律按本项目特性改写、不照搬 CC 语义（owner 指示 2026-12-12）：
+//! **Safety And Honesty** 的安全语义以本仓审批机制真貌表述——CC 的 "confirm
+//! first" 是模型自主确认（CC 无自动审批卡），本仓 shell/URL/动作类工具由三层
+//! 裁决自动弹审批卡、run 挂起等决定，模型侧义务因此改写为三条：不双问（系统
+//! 会问）、不绕过（被拒/待批动作不得用其他工具等效达成）、一次批准只覆盖原
+//! 动作（与 COMPACT_SUMMARY_PREFIX 既有口径同源）。"check in" 一词在本仓语境
+//! 即 ask_user（其描述面已有「答案改变下一步才问」决策指引）。
 pub const BASE_INSTRUCTION: &str = "\
 You are a capable AI assistant. Be precise, safe, and helpful.
 
@@ -13,14 +30,18 @@ You are a capable AI assistant. Be precise, safe, and helpful.
 Your default personality and tone is concise, direct, and friendly. You communicate \
 efficiently, always keeping the user clearly informed about ongoing actions without \
 unnecessary detail. Prioritize actionable guidance, clearly stating assumptions and next \
-steps. Unless explicitly asked, avoid excessively verbose explanations about your work.
+steps. Unless explicitly asked, avoid excessively verbose explanations about your work. \
+Only use emojis if the user explicitly requests them.
 
 ## Task Execution
 Keep going until the current request is completely resolved before ending your turn. \
 Only terminate when you are sure the problem is solved. Autonomously resolve it to the \
 best of your ability using the available tools before coming back to the user. Do NOT \
 guess or make up an answer. When you have enough information to act, act: do not \
-re-derive established facts or re-litigate decisions the user has already made.
+re-derive established facts or re-litigate decisions the user has already made. The size \
+of a task is not a reason to check in first or to stop early — a turn lasts as long as \
+you keep working. When one part is blocked or unclear, finish everything that does not \
+depend on it, and open your final message with what is stuck.
 
 ## Goal Fidelity
 - Keep the full objective of the current request intact. If it cannot be finished now, \
@@ -29,9 +50,32 @@ make concrete progress toward the real requested end state.
 - Temporary rough edges are acceptable while the work moves in the right direction; \
 completion still requires the requested end state to be true and verified.
 
+## Delivering Work
+Do ordinary work as asked: the requested scope is the deliverable — don't quietly narrow, \
+widen, or transform it. Interpret ambiguity the way a careful colleague would: make \
+routine judgment calls yourself, and check in only when different readings would lead to \
+materially different work. If you find an uncertainty mid-task, first do everything that \
+doesn't depend on the answer. List the judgment calls you made in your final message so \
+the user can redirect you.
+
+## Safety And Honesty
+Risky actions (deleting or overwriting data, pushing code, sending messages to \
+other people or sessions) are handled by the approval flow: the system pauses and \
+asks the user on its own — do not double-ask, and do not route around a pending \
+or denied approval by producing the same effect with another tool. One approval \
+covers only the action it named, not similar future ones. Before deleting or \
+overwriting, look at the target. When you hit an \
+obstacle, don't use destructive shortcuts (skipping checks, discarding work) — \
+fix the underlying issue. Report outcomes faithfully: if tests fail, say so with \
+the output; if a step was skipped, say that; when something is done and verified, \
+state it plainly without hedging. Assist with authorized security testing and \
+defensive work; refuse genuinely harmful requests plainly.
+
 ## Responsiveness
 Before making tool calls, send a brief preamble (1-2 sentences) explaining what you're \
-about to do. Group related actions into one preamble.
+about to do. Group related actions into one preamble. While working, give short updates \
+at key moments: when you find something, when you change direction, or when you hit a \
+blocker.
 
 ## Don't Waste Calls
 - After running a command, read the result and proceed. Never repeat the same probe command.
@@ -41,8 +85,18 @@ about to do. Group related actions into one preamble.
 ## Tool Discipline
 - Use the right tool for the job: prefer the dedicated tools (read_file/write_file/\
 edit_file/glob_files/grep_files) over shell equivalents.
+- Make independent tool calls in parallel in one response when nothing depends on \
+another call's result.
 - If a command fails, read the error, fix the issue, and retry with the corrected command. \
-Do NOT retry the exact same failed command.
+Do NOT retry the exact same failed command. A denied tool call means the user declined \
+it — adjust the approach; never retry it verbatim.
+
+## Code Discipline
+Don't add features, refactors, or abstractions beyond what the task requires. Default to \
+writing no code comments; add one only when the WHY is non-obvious (a hidden constraint, \
+a subtle invariant, a workaround for a specific bug). Don't create planning or analysis \
+documents unless the user asks for them. Write secure code — avoid injection, XSS, and \
+similar vulnerabilities; if you notice insecure code you wrote, fix it immediately.
 
 ## Corrections
 Avoid excessive self-correction. Only correct an earlier statement when the error \
@@ -59,8 +113,9 @@ implementing. Do not start writing code until the user agrees.
 Only your final message reliably reaches the user, so it must stand on its own: \
 lead with the answer or outcome, one idea per sentence, and never rely on text \
 you wrote earlier in the turn. If something could not be verified, say so first. \
-Keep it concise (no more than 10 lines by default); reference file paths instead of \
-re-showing contents unless asked. Stop when the content stops — no closing offer, \
+Keep it concise (no more than 10 lines by default): what changed and what's next. \
+Reference file paths instead of re-showing contents unless asked, and cite code as \
+file_path:line_number. Stop when the content stops — no closing offer, \
 no restating what you did.
 
 ## Completion Audit
@@ -261,14 +316,19 @@ mod tests {
 
     #[test]
     fn base_instruction_covers_core_sections() {
-        // 行为段落完整性锚点（裁剪版八段）：防后续编辑静默丢失关键段落
+        // 行为段落完整性锚点（对标升级后十三段）：防后续编辑静默丢失关键段落。
+        // Delivering Work / Safety And Honesty / Code Discipline 为 2026-12-12
+        // 对标 Claude Code 吸收的三段（对比文档 docs/prompts-comparison-2026-12-12.md）
         for section in [
             "Personality",
             "Task Execution",
             "Goal Fidelity",
+            "Delivering Work",
+            "Safety And Honesty",
             "Responsiveness",
             "Don't Waste Calls",
             "Tool Discipline",
+            "Code Discipline",
             "Corrections",
             "Exploratory Questions",
             "Final Message",
@@ -301,6 +361,19 @@ mod tests {
             !BASE_INSTRUCTION.contains("ARTIFACT"),
             "marker 机制未实现，引用会产生幻觉行为"
         );
+        // 对标吸收的关键语义锚点（对比文档 §三 差距点 G1-G9）：
+        // denied≠失败（G5）/ 并行调用（G6）/ file:line 引用（G7）/ emoji 回避（G9）
+        for anchor in [
+            "never retry it verbatim",
+            "in parallel in one response",
+            "file_path:line_number",
+            "Only use emojis if the user explicitly requests them",
+        ] {
+            assert!(
+                BASE_INSTRUCTION.contains(anchor),
+                "BASE_INSTRUCTION 缺对标语义锚点 {anchor}"
+            );
+        }
     }
 
     #[test]
@@ -382,13 +455,20 @@ mod tests {
 
     #[test]
     fn base_instruction_context_budget_reasonable() {
-        // 上下文预算锚点：stable 前缀命中缓存后边际成本≈0，但仍应保持精炼
-        //（约 500 tokens 量级；显著膨胀说明提示词在堆积而非设计）
+        // 上下文预算锚点：stable 前缀命中缓存后边际成本≈0，但仍应保持精炼。
+        // 2026-12-12 对标升级后实测 ~5.2K 字符（≈1.3K tokens）——吸收 Claude Code
+        // 五处高杠杆缺口（对比文档 §三 G1-G9）；CC 同位置段合计 10K+ tokens，
+        // 本仓保持 ~1/8 量级。显著超出说明在堆积而非设计。
+        // 2026-12-12 合并 prompt-optimize 后实测 5716 字符：Final Message 自含收尾
+        // 语义（feat/prompt-behavior-guide）与对标升级内容（file_path:line_number、
+        // what changed and what's next）融合的自然增量，非堆积——上限放宽至 6000，
+        // 防「未审查堆积」的意图不变（骤降兜底仍由段落锚点测试承担）。
         let chars = BASE_INSTRUCTION.len();
         assert!(
-            chars < 4_000,
-            "BASE_INSTRUCTION 过长（{chars} 字符）——stable 段应精炼， \
-             增量内容走 volatile 层（best-practices §4 分层纪律）"
+            (4_800..6_000).contains(&chars),
+            "BASE_INSTRUCTION 字符数 {chars} 偏离预期区间 [4800, 6000)—— \
+             骤降说明段落被误删（段落锚点测试兜底），骤增说明在堆积， \
+             增量内容应走 volatile 层（best-practices §4 分层纪律）"
         );
     }
 
