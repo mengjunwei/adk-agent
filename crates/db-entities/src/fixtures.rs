@@ -58,8 +58,19 @@ pub async fn seed_org<C: ConnectionTrait>(
     }
 }
 
-/// 租户与属主用户已存在时，只补一个团队行（返回团队 id）。
+/// 租户与属主用户已存在时，只补一个团队行（返回团队 id）。查或建：teams 有
+/// UNIQUE(tenant_id, name)——同租户重复 seed（同库多会话夹具）时返回既有行。
 pub async fn seed_team<C: ConnectionTrait>(conn: &C, tenant: Uuid, owner: Uuid) -> Uuid {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    if let Some(existing) = crate::teams::Entity::find()
+        .filter(crate::teams::Column::TenantId.eq(tenant))
+        .filter(crate::teams::Column::Name.eq("默认团队"))
+        .one(conn)
+        .await
+        .unwrap_or_else(|e| panic!("夹具查询 teams 失败：{e}"))
+    {
+        return existing.id;
+    }
     let team = Uuid::now_v7();
     crate::teams::ActiveModel {
         id: Set(team),
