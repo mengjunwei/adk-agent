@@ -81,6 +81,20 @@ describe('RequirePerm', () => {
     );
     expect(container.textContent).toBe('');
   });
+
+  it('码源未下发（phase3 降级）→ fail-open：租户/团队区块照常渲染（后端 403 兜底）', async () => {
+    await setupMe({ userId: 'u-9', tenantId: 't-9', username: 'legacy', isAdmin: false });
+    for (const scope of ['tenant', 'team'] as const) {
+      const { container } = render(
+        withProvider(
+          <RequirePerm code="menu:anything" scope={scope}>
+            <div>降级区块</div>
+          </RequirePerm>,
+        ),
+      );
+      expect(container.textContent).toContain('降级区块');
+    }
+  });
 });
 
 describe('ContextSwitcher', () => {

@@ -7,6 +7,8 @@ import { Link } from 'react-router';
 import { useApi } from '@/api/context';
 import type { TenantDto } from '@/api/types/org';
 import { RequirePerm } from '@/auth/RequirePerm';
+import { AppPagination, useClientPaging } from '@/components/AppPagination';
+import { toast } from '@/components/toast';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
 
 export function TenantsPage() {
@@ -17,6 +19,7 @@ export function TenantsPage() {
   const [name, setName] = useState('');
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const { paged, page, pageSize, onPageChange } = useClientPaging(tenants ?? []);
 
   const load = useCallback(() => {
     void client
@@ -44,6 +47,7 @@ export function TenantsPage() {
       await client.createTenant(trimmed);
       setCreating(false);
       setName('');
+      toast.success('租户已创建');
       load();
     } catch (e: unknown) {
       // 保护规则 / 参数错误信封（4701-4705 / 1001）服务端消息面向用户，直接透出
@@ -90,7 +94,7 @@ export function TenantsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {tenants.map((t) => (
+                  {paged.map((t) => (
                     <tr key={t.id} className="border-b border-[var(--border)] last:border-b-0">
                       <td className="px-4 py-2.5 text-[var(--text)]">{t.name}</td>
                       <td className="px-4 py-2.5 font-mono text-xs text-[var(--muted)]">{t.id}</td>
@@ -99,6 +103,8 @@ export function TenantsPage() {
                 </tbody>
               </table>
             ) : null}
+            {/* 分页（v2 第四节：恒渲染——空数据也显示，pageSizes 固定，pageSize 变更回第 1 页） */}
+            <AppPagination page={page} pageSize={pageSize} total={tenants?.length ?? 0} onPageChange={onPageChange} />
           </div>
         </div>
       </main>

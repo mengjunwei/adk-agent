@@ -8,6 +8,8 @@ import { Link } from 'react-router';
 import { useApi } from '@/api/context';
 import type { AccountDto } from '@/api/types/org';
 import { RequirePerm } from '@/auth/RequirePerm';
+import { AppPagination, useClientPaging } from '@/components/AppPagination';
+import { toast } from '@/components/toast';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
 
 export function AccountsPage() {
@@ -20,6 +22,7 @@ export function AccountsPage() {
   const [displayName, setDisplayName] = useState('');
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const { paged, page, pageSize, onPageChange } = useClientPaging(accounts ?? []);
 
   const load = useCallback(() => {
     void client
@@ -45,6 +48,7 @@ export function AccountsPage() {
     setSubmitError(null);
     try {
       await client.createAccount({ username: name, password, displayName: displayName.trim() || undefined });
+      toast.success('账号已创建');
       setCreating(false);
       setUsername('');
       setPassword('');
@@ -97,7 +101,7 @@ export function AccountsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {accounts.map((a) => (
+                  {paged.map((a) => (
                     <tr key={a.id} className="border-b border-[var(--border)] last:border-b-0">
                       <td className="px-4 py-2.5 text-[var(--text)]">{a.username ?? '（已删除）'}</td>
                       <td className="px-4 py-2.5 text-[var(--text)]">{a.displayName || '—'}</td>
@@ -107,6 +111,9 @@ export function AccountsPage() {
                 </tbody>
               </table>
             ) : null}
+            {/* 分页（v2 第四节：恒渲染——空数据也显示，pageSizes 固定，pageSize 变更回第 1 页） */}
+            <AppPagination page={page} pageSize={pageSize} total={accounts?.length ?? 0} onPageChange={onPageChange} />
+
           </div>
         </div>
       </main>

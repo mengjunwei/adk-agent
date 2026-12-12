@@ -221,6 +221,8 @@ export function useMe(): { me: Me | null; loading: boolean; refresh(): Promise<v
  * 权限上下文钩子：当前租户/团队、切换器动作、权限判定。
  * can 判定与 spec §3.3 判定链一致：平台码看 isPlatformAdmin（无隐式旁路）；
  * 租户码看当前租户权限集；团队码看当前团队合并权限集（服务端已合并租户级角色码）。
+ * 异常态（cortex 模式 6 fail-open）：该域码源未下发（tenants/teams 为空且 me 已装载）
+ * 时租户/团队码不设闸——后端强制兜底，见 can 内注释。
  */
 export function usePerm(): PermContext {
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
@@ -250,8 +252,17 @@ export function usePerm(): PermContext {
 
   const can = useCallback(
     (code: string, scope: PermScopeName): boolean => {
+      // 运行时防御（cortex 模式 1 hasPerm 同款语义）：非法/非字符串/空 code 恒 false
+      if (typeof code !== 'string' || code.length === 0) return false;
       if (scope === 'platform') return me?.isPlatformAdmin === true;
-      if (scope === 'tenant') return currentTenant?.perms.includes(code) ?? false;
+      // 码源未下发不设闸（cortex 模式 6 fail-open，对齐 org-permission-frontend-design.md:26-27/121）：
+      // 该域无任何上下文数据 = 引擎未装配（/me 尚无 authz 汇总或用户无该域归属）→ 放行走旧口径，
+      // 后端 require_perm / 资源端点强制 403 兜底、错误条可读——避免误报「功能消失」。
+      if (scope === 'tenant') {
+        if (me != null && me.tenants.length === 0) return true;
+        return currentTenant?.perms.includes(code) ?? false;
+      }
+      if (me != null && me.teams.length === 0 && me.tenants.length === 0) return true;
       return currentTeam?.perms.includes(code) ?? false;
     },
     [me, currentTenant, currentTeam],
