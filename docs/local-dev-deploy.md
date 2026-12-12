@@ -1,0 +1,182 @@
+# 本地开发环境后端启动部署清单
+
+> 部署形态：Windows 本地裸进程 + 脚本；数据库 SQLite 开发默认档；前端 `pnpm dev`（vite dev server）；Tauri 桌面壳不在日常启动范围。
+> 本文档面向本地把后端从零跑到服务可用，全部命令在仓库根目录 `D:\code\rust\adk-agent` 执行。
+
+## 1. 入口二进制与启动命令
+
+| 二进制 | 包 | 用途 |
+|---|---|---|
+| `server` | `bins/server`（包名 `server`） | 无头服务节点：加载配置 → `server_core::serve` → 等待 Ctrl+C / 终止信号优雅关停 |
+| `admin-cli` | `bins/admin-cli`（包名 `admin-cli`） | 运维面：bootstrap 引导、迁移、用户/MCP 管理、密钥轮换、集群诊断 |
+
+精确启动命令：
+
+```sh
+# 开发编译 + 启动（默认 feature 即含 SQLite 主路径；server 默认 profile = solo）
+cargo run -p server
+
+# 指定配置文件 / profile 覆盖
+cargo run -p server -- --config config.toml
+cargo run -p server -- --profile solo        # 或 cluster（未编 cluster feature 时会给出更早指引）
+
+# release 编译（性能压测 / 长驻）
+cargo build -p server --release
+target/release/server --config config.toml
+
+# 运维面（首次引导 / 独立迁移见 §4）
+cargo run -p admin-cli -- bootstrap --username <管理员名> --password <口令>
+cargo run -p admin-cli -- migrate
+```
+
+无需 `--features`：server 的默认 feature 已含 SQLite 主路径；`cluster` profile 需要对应 feature（未编时启动给出指引），日常本地开发用 solo 即可。
+
+## 2. 配置与 .env 样例（必填 / 可选 / 默认值）
+
+配置装载顺序（`config::load`，Figment）：**内置默认 → TOML 文件 → `ADK_` 前缀环境变量覆盖（`__` 分层）**。
+
+本仓没有 `.env` 加载器——环境变量直接设置（或写进 `config.toml`，二者等价）。solo profile 下缺省段自动取默认（SQLite 本地 / 本地盘存储 / 内存 kv）。
+
+### 必填
+
+| 变量 | 说明 | 样例 |
+|---|---|---|
+| `ADK_MASTER_KEY` | 32 字节主密钥（hex 64 字符）：JWT 签名 + provider api_key 信封加密共用；缺省/非法 hex 启动即败 | `ADK_MASTER_KEY=0102...（64 位 hex，重复 16 字节 0102 即可开发用）` |
+
+### 可选（含默认值）
+
+| 变量 / config.toml 键 | 默认值 | 说明 |
+|---|---|---|
+| `ADK_SERVER__LISTEN`（`[server] listen`） | `127.0.0.1:0` | REST + SSE 监听地址；`0` = 随机端口（桌面内嵌用），**本地开发显式设固定端口**（如 `127.0.0.1:8080`，与前端代理默认目标对齐） |
+| `ADK_DATABASE__BACKEND`（`[database] backend`） | `sqlite` | `sqlite` / `mysql` / `postgres` |
+| `ADK_DATABASE__DSN`（`[database] dsn`） | 空 → `sqlite://adk-agent.db?mode=rwc`（当前工作目录落 `adk-agent.db`，WAL） | SQLite 文件路径；mysql/postgres 必须显式非空 DSN |
+| `ADK_TELEMETRY__LOG_LEVEL`（`[telemetry] log_level`） | `info` | 日志级别 |
+| `ADK_TELEMETRY__OTLP_ENDPOINT` | 空（不外发） | OTLP 端点，本地留空 |
+| `ADK_STORAGE__*`（`[storage] backend/endpoint/bucket`） | `local` + 空 | 对象存储；solo 默认本地盘 |
+| `ADK_PROFILE` | `solo` | 也可 `--profile` 覆盖 |
+
+### config.toml 最小样例（本地开发推荐）
+
+```toml
+profile = "solo"
+
+[server]
+listen = "127.0.0.1:8080"
+
+[database]
+backend = "sqlite"
+dsn = "sqlite://D:/code/rust/adk-agent/data/dev-adk.db?mode=rwc"
+
+[telemetry]
+log_level = "info"
+```
+
+等价环境变量形态（脚本/CI 用）：
+
+```sh
+export ADK_MASTER_KEY=<64位hex>
+export ADK_SERVER__LISTEN=127.0.0.1:8080
+export ADK_DATABASE__BACKEND=sqlite
+export ADK_DATABASE__DSN="sqlite://D:/code/rust/adk-agent/data/dev-adk.db?mode=rwc"
+export ADK_TELEMETRY__LOG_LEVEL=info
+```
+
+## 3. 数据库三后端选型与迁移执行
+
+### 选型
+
+| 后端 | 适用 | DSN 形态 |
+|---|---|---|
+| `sqlite`（默认档） | 本地开发 / 单机 | `sqlite://<文件路径>?mode=rwc`（写池 max=4、读池独立、WAL、busy_timeout、foreign_keys=ON 由连接层自动施加） |
+| `postgres` | 联调 / 集群 | 标准连接串（须显式非空） |
+| `mysql` | 联调 / 集群 | 标准连接串（须显式非空） |
+
+### 迁移执行方式：**两条路径并存**
+
+1. **启动时自动执行（主路径，无需手工）**：`server_core::serve` 装配段调用 `db_migration::migrate`，服务每次启动自动把 schema 推到最新（恒建全表，feature 不裁 schema）。**全新库直接 `cargo run -p server` 即完成建表。**
+2. **独立命令（显式控制 / 运维窗口）**：
+
+   ```sh
+   cargo run -p admin-cli -- migrate
+   ```
+
+   与服务读同一份配置（`--config` 可覆盖），适合升级前预演、CI 造库。
+
+迁移为单向追加式（`crates/db-migration/src/m2026121x_*.rs`），不使用 `data/` 下的开发库做验证——测试一律临时库。
+
+## 4. 端口约定
+
+- **REST 与 SSE 同端口同源**：全部 API 走 `[server] listen` 单一端口；会话事件流为 SSE（`GET /api/sessions/{id}/events/stream`），无独立 WS 端口。
+- **前端 dev server：vite 5173**（`strictPort`，双栈监听）。`apps/web/vite.config.ts` 已配 `/api` 代理 → `http://127.0.0.1:8080`，可用 `ADK_DEV_API_TARGET` 覆盖目标：
+
+  ```sh
+  cd apps/web && pnpm dev          # 5173；/api → 127.0.0.1:8080（即后端默认约定端口）
+  ```
+
+- 因此本地约定：**后端 8080 / 前端 dev 5173**，浏览器只访问 5173，跨端口由 vite 代理消化（同源判定探测依赖此代理——无代理时 `/api/*` 会被 SPA fallback 误判为同源可达）。
+
+## 5. 健康检查 / 自检
+
+- 端点：`GET /api/health`（**无鉴权**），启动即挂载。
+- 期望响应（200，标准信封 `data` 字段）：
+
+  ```json
+  { "code": 0, "message": "ok", "data": { "status": "ok", "version": "0.1.0", "capabilities": ["agent", "auth", "..."] } }
+  ```
+
+  `status` 恒 `ok`（进程活着即健康），`capabilities` 上报本节点装配的能力域（agent/auth 恒有；mcp/skill 等随 feature 与配置出现）。
+- 自检命令：
+
+  ```sh
+  curl http://127.0.0.1:8080/api/health
+  ```
+
+  启动日志同时打印实际监听地址（`listen` 为 `:0` 随机端口时以日志为准）。
+
+## 6. 从零到服务可用的最小步骤序列
+
+```sh
+# 0) 前置：Rust 工具链（stable）；前端开发另需 Node + pnpm（见 §4）
+# 1) 首次编译（编译统一由部署 agent 执行，见 §8——开发 worker 不自行编译）
+cargo build -p server -p admin-cli
+
+# 2) 设置主密钥（必填）
+set ADK_MASTER_KEY=<64位hex>          # PowerShell: $env:ADK_MASTER_KEY="<64位hex>"
+
+# 3)（可选）显式预跑迁移——不加也会在步骤 4 启动时自动执行
+cargo run -p admin-cli -- migrate
+
+# 4) 首次部署引导（幂等可重入：建默认租户 + 内置角色 + 默认团队 + 首管理员，并授予租户管理员/团队管理员身份）
+cargo run -p admin-cli -- bootstrap --username admin --password <口令>
+
+# 5) 启动服务
+cargo run -p server                   # 读 config.toml 或环境变量；日志打印监听地址
+
+# 6) 健康自检
+curl http://127.0.0.1:8080/api/health
+
+# 7)（前端联调）另开终端
+cd apps/web && pnpm dev               # 5173，/api 代理 → 8080
+```
+
+二次启动：跳过步骤 3/4（bootstrap 幂等复用已有租户并补齐内置角色），直接 `cargo run -p server`。
+
+## 7. 常见启动失败排查
+
+| 症状 | 根因 | 处置 |
+|---|---|---|
+| `监听失败 127.0.0.1:8080: ...`（进程退出） | 端口被占（上次进程未退 / 其他服务占用） | `netstat -ano \| findstr :8080` 找 PID `taskkill /PID <pid> /F`；或换 `[server] listen` 端口（记得同步前端 `ADK_DEV_API_TARGET`） |
+| `环境变量 ADK_MASTER_KEY 未设置` / `不是合法 hex` / `需要 32 字节` | 主密钥缺失或格式错 | 按 §2 设置 64 位 hex（32 字节）；同库数据此前用别的密钥加密过 provider api_key 的话须保持一致（换钥走 `admin-cli key-rotate`） |
+| SQLite 报 `database is locked` | 另一进程（别的 server 实例 / admin-cli 长事务）持有同一 `adk-agent.db` 写锁 | 确认只有一个 server 实例；不同用途用不同 DSN 文件；连接层已带 busy_timeout + WAL，偶发锁等待通常自愈 |
+| 启动日志 `配置加载失败：配置文件不存在：...` | `--config` 指向的文件不存在 | 核对路径；不带 `--config` 时仅尝试当前目录 `config.toml`（无则纯默认 + env） |
+| `mysql/postgres 后端必须配置非空 dsn` | 切了 backend 但没给 DSN | 补 `[database] dsn`；SQLite 无此要求（空 dsn 落当前目录 `adk-agent.db`） |
+| capabilities 里缺 `mcp`/`skill` 等 | 对应域 kill switch 默认关 | 在 config.toml 开 `[skill] enabled = true` 等相应段（属于功能开关，非故障） |
+| 前端 5173 打不开 / 接口 404 | vite 未启动或代理目标不对 | 确认 `pnpm dev` 在跑；`ADK_DEV_API_TARGET` 指向后端实际端口 |
+
+## 8. 执行注意（编译统一归部署 agent）
+
+本机多个 bot/worker 并行工作，编译资源统一调度：
+
+- **所有 cargo 编译与测试**（开发验证编译、测试执行、最终编译）**由部署 agent 统一执行**，开发 worker 不自行跑 `cargo build` / `cargo test`。
+- 开发 worker 需要编译/测试验证时，按 orchestration 协议向 `bot:adk-agent 部署` 发请求：注明工作区路径（`D:/code/rust/adk-agent`）、分支、要跑的命令与判定标准；**等待结果期间不得改动该工作区的代码文件**（避免部署 agent 编译到改一半的状态），结果回来后再继续修改或推进。
+- 文档/说明类文件（`docs/` 下的 Markdown）不参与编译，可随时编辑。
