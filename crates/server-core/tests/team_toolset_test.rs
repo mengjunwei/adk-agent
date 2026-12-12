@@ -136,6 +136,9 @@ async fn two_teams_see_only_their_toolsets() {
             admin: admin.clone(),
             materialize_root: root.clone(),
             section: section.clone(),
+            registry: Arc::new(skill::PlatformToolRegistry::new(
+                std::collections::HashMap::new(),
+            )),
         }),
     );
     source.start_invalidation_subscription(bus, CancellationToken::new());
@@ -176,13 +179,15 @@ async fn invalidation_rebuilds_team_toolset() {
         std::env::temp_dir().join(format!("adk-team-ts-inv-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("物化根创建失败: {e}"));
     let section = skill_section(&root);
+    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
+    // admin 携同一 bus：create/update 经 publish_toolset_invalidation 广播失效
+    //（TeamToolsetSource 订阅消费清缓存——失效链闭环）
     let admin = Arc::new(skill::SkillAdminService::new(
         db.clone(),
         section.clone(),
         root.clone(),
-        None,
+        Some(bus.clone()),
     ));
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
     let source = server_core::TeamToolsetSource::new(
         Arc::new(tools::ToolRegistry::new()) as Arc<dyn adk_core::Toolset>,
         None,
@@ -190,18 +195,37 @@ async fn invalidation_rebuilds_team_toolset() {
             admin: admin.clone(),
             materialize_root: root.clone(),
             section: section.clone(),
+            registry: Arc::new(skill::PlatformToolRegistry::new(
+                std::collections::HashMap::new(),
+            )),
         }),
     );
-    source.start_invalidation_subscription(bus, CancellationToken::new());
+    source.start_invalidation_subscription(bus.clone(), CancellationToken::new());
 
-    // 首次装配（缓存建立）时目录为空
+    // 预置初始 skill（保证首次装配即有三工具面——空索引返回 Ok(None) 不空挂）
+    admin
+        .create(
+            tenant,
+            team,
+            owner,
+            skill::SkillInput {
+                slug: "seed-skill".into(),
+                content: legal_skill("seed-skill"),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("seed-skill 创建失败: {e}"));
+
+    // 首次装配（缓存建立）时只有 seed-skill
     let tools0 = source
         .tools_for(team, tenant)
         .await
         .unwrap_or_else(|e| panic!("首次装配失败: {e}"));
+    let listing0 = list_skills_text(&tools0.toolset).await;
     assert!(
-        !list_skills_text(&tools0.toolset).await.contains("late-skill"),
-        "首次装配不应有 late-skill"
+        listing0.contains("seed-skill") && !listing0.contains("late-skill"),
+        "首次装配只见 seed-skill：{listing0}"
     );
 
     // 新建 skill（SkillAdminService.create 发布 skills 失效事件）

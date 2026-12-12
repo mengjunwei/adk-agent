@@ -271,7 +271,7 @@ async fn e2e_install_activate_load_resource_guard() {
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     assert!(
-        !svc.materialized_path(tenant, "guard-demo").exists(),
+        !svc.materialized_path(team, "guard-demo").exists(),
         "禁用态安装不应写物化文件"
     );
 
@@ -279,13 +279,13 @@ async fn e2e_install_activate_load_resource_guard() {
     svc.set_enabled(tenant, id, true)
         .await
         .unwrap_or_else(|e| panic!("enable 失败: {e}"));
-    let path = svc.materialized_path(tenant, "guard-demo");
+    let path = svc.materialized_path(team, "guard-demo");
     assert!(path.exists(), "启用后物化文件应存在：{}", path.display());
 
     // ③ build_skill_toolset（Task 5 装配形态）→ 三核心工具
     let out = build_skill_toolset(
         root.path(),
-        tenant,
+        team,
         snapshot_registry(),
         &SkillSection::default(),
     )
@@ -399,7 +399,7 @@ async fn e2e_disable_removes_surface() {
     // 前置确认：装配面在（三核心工具）
     let out = build_skill_toolset(
         root.path(),
-        tenant,
+        team,
         snapshot_registry(),
         &SkillSection::default(),
     )
@@ -426,7 +426,7 @@ async fn e2e_disable_removes_surface() {
     svc.set_enabled(tenant, id, false)
         .await
         .unwrap_or_else(|e| panic!("disable 失败: {e}"));
-    let path = svc.materialized_path(tenant, "temp-loader");
+    let path = svc.materialized_path(team, "temp-loader");
     assert!(!path.exists(), "禁用后物化文件应删除：{}", path.display());
 
     // reconcile（计划链显式步骤：disable → reconcile → 重建）
@@ -437,7 +437,7 @@ async fn e2e_disable_removes_surface() {
     // 重建 toolset：空索引 None 路径——三工具随面消失（零 skill 零工具面，不空挂）
     let rebuilt = build_skill_toolset(
         root.path(),
-        tenant,
+        team,
         snapshot_registry(),
         &SkillSection::default(),
     )
@@ -470,7 +470,7 @@ async fn e2e_reconcile_converges_across_restart() {
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
 
     // 手删物化文件：模拟"另一节点写库、本节点未物化"（DB 单源 + 物化缓存漂移）
-    let path = svc.materialized_path(tenant, "conv-demo");
+    let path = svc.materialized_path(team, "conv-demo");
     std::fs::remove_file(&path).unwrap_or_else(|e| panic!("手删物化文件失败: {e}"));
     assert!(!path.exists(), "前置：手删后文件应不存在");
 
@@ -490,7 +490,7 @@ async fn e2e_reconcile_converges_across_restart() {
     // toolset 恢复完整：Some + 三核心工具 + list_skills 列出（cluster 多节点收敛语义实证）
     let out = build_skill_toolset(
         root.path(),
-        tenant,
+        team,
         snapshot_registry(),
         &SkillSection::default(),
     )

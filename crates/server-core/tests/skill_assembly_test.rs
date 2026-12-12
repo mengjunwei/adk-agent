@@ -467,7 +467,7 @@ async fn enabled_section_wires_all_three() {
         .await
         .unwrap_or_else(|e| panic!("首次 reconcile 不应报错: {e}"));
     let path = root2
-        .join(fn_tenant.to_string())
+        .join(fn_team.to_string())
         .join(format!("{fn_slug}.md"));
     let first = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("物化文件读取失败: {e}"));
     assembly
@@ -478,7 +478,7 @@ async fn enabled_section_wires_all_three() {
     let second = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("物化文件读取失败: {e}"));
     assert_eq!(first, second, "reconcile 幂等：二次调用物化内容零变化");
     // 工具集 member：build_skill_toolset → Some → tools(ctx) 恰含三核心工具
-    let toolset = build_skill_toolset(&root2, fn_tenant, snapshot_registry(), &section2)
+    let toolset = build_skill_toolset(&root2, fn_team, snapshot_registry(), &section2)
         .await
         .unwrap_or_else(|e| panic!("工具集装载不应报错: {e}"));
     let toolset = toolset.unwrap_or_else(|| panic!("非空租户应返回 Some(toolset)"));
@@ -556,9 +556,9 @@ async fn reconcile_write_failure_panics_when_enabled() {
     drop(svc);
     drop(db);
     // 租户目录 → 同名普通文件（write_file 的 create_dir_all 必败）
-    let tenant_dir = root.join(tenant.to_string());
-    std::fs::remove_dir_all(&tenant_dir).unwrap_or_else(|e| panic!("租户目录删除失败: {e}"));
-    std::fs::write(&tenant_dir, "occupied").unwrap_or_else(|e| panic!("占位文件写入失败: {e}"));
+    let team_dir = root.join(team.to_string());
+    std::fs::remove_dir_all(&team_dir).unwrap_or_else(|e| panic!("团队目录删除失败: {e}"));
+    std::fs::write(&team_dir, "occupied").unwrap_or_else(|e| panic!("占位文件写入失败: {e}"));
     // 重启语义：同库重连 + 二次装配（reconcile 判 drifted → 重写失败 → panic）
     let db2 = connect_db(&dsn).await;
     let section = skill_enabled_section(&root);
@@ -635,7 +635,7 @@ async fn toolset_member_resolves_after_install() {
     let assembly = assembly.unwrap_or_else(|| panic!("enabled 装配应返回 Some(assembly)"));
     let (tenant, owner, team) = seed_org(&db).await;
     // 装配期快照：零 skill → 空 member 面
-    let before = build_skill_toolset(&root, tenant, snapshot_registry(), &section)
+    let before = build_skill_toolset(&root, team, snapshot_registry(), &section)
         .await
         .unwrap_or_else(|e| panic!("装配期装载不应报错: {e}"));
     assert!(before.is_none(), "install 前空租户应为 None（零 member）");
@@ -657,7 +657,7 @@ async fn toolset_member_resolves_after_install() {
         .unwrap_or_else(|e| panic!("install skill 失败: {e}"));
     // 重装载：下一次 agent 装配周期经重建函数生效（toolset 是装配期快照，
     // 热重建触发挂 goal/model 变更链属后续接线——deviations ⑥ 留痕）
-    let toolset = build_skill_toolset(&root, tenant, snapshot_registry(), &section)
+    let toolset = build_skill_toolset(&root, team, snapshot_registry(), &section)
         .await
         .unwrap_or_else(|e| panic!("重装载不应报错: {e}"));
     let toolset = toolset.unwrap_or_else(|| panic!("install 后重装载应返回 Some(toolset)"));

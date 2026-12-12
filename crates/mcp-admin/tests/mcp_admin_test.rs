@@ -112,7 +112,7 @@ async fn upsert_then_list_masks_secrets() {
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert_eq!(list.len(), 1);
@@ -220,7 +220,7 @@ async fn upsert_rejects_slug_violating_kernel_rule() {
         );
     }
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert!(list.is_empty(), "非法 slug 不得入库：{list:?}");
@@ -243,7 +243,7 @@ async fn load_enabled_configs_reports_decrypt_failures() {
     // 同库换钥匙：密钥不匹配 → 全部行解密失败
     let svc_wrong = make_service(db, Arc::new(WrongKey));
     let (configs, failed) = svc_wrong
-        .load_enabled_configs(tenant)
+        .load_enabled_configs(team)
         .await
         .unwrap_or_else(|e| panic!("load_enabled_configs 失败: {e}"));
     assert!(configs.is_empty(), "解密失败的行不得进结果集：{configs:?}");
@@ -254,7 +254,7 @@ async fn load_enabled_configs_reports_decrypt_failures() {
     );
     // 正钥 service 同库读取正常（失败与密钥相关而非数据相关）
     let (ok_configs, ok_failed) = svc
-        .load_enabled_configs(tenant)
+        .load_enabled_configs(team)
         .await
         .unwrap_or_else(|e| panic!("load_enabled_configs 失败: {e}"));
     assert_eq!(ok_configs.len(), 2);
@@ -387,7 +387,7 @@ async fn upsert_same_slug_updates_in_place() {
         .unwrap_or_else(|e| panic!("二次 upsert 失败: {e}"));
     assert_eq!(id2, id1, "同 slug 覆盖返回同 id");
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert_eq!(list.len(), 1, "同 slug 覆盖不新增行");

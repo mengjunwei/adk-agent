@@ -174,7 +174,8 @@ async fn connect_db(parent: &std::path::Path) -> db_core::Database {
 }
 
 /// 服务夹具：预置 contents 中每个 (slug, content) skill，返回
-/// （服务，物化根 TempDir——drop 即清理整棵物化树与夹具 DB 文件，租户 id）。
+/// （服务，物化根 TempDir——drop 即清理整棵物化树与夹具 DB 文件，团队 id——
+/// skill 行按团队归属，工具集装载同口径）。
 async fn setup_with_skills(
     contents: &[(&str, &str)],
 ) -> (SkillAdminService, tempfile::TempDir, Uuid) {
@@ -200,7 +201,7 @@ async fn setup_with_skills(
         .await
         .unwrap_or_else(|e| panic!("预置 skill {slug} 失败: {e}"));
     }
-    (svc, root, tenant)
+    (svc, root, team)
 }
 
 /// 平台静态工具面快照（alpha/beta 两工具）。
@@ -247,10 +248,10 @@ fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
 /// 空 tenant（零 skill）→ Ok(None)：零 skill 零工具面，不空挂三工具。
 #[tokio::test]
 async fn empty_tenant_returns_none() {
-    let (_svc, root, tenant) = setup_with_skills(&[]).await;
+    let (_svc, root, team) = setup_with_skills(&[]).await;
     let out = build_skill_toolset(
         root.path(),
-        tenant,
+        team,
         snapshot_registry(),
         &SkillSection::default(),
     )
@@ -266,14 +267,14 @@ async fn empty_tenant_returns_none() {
 /// 非空 tenant → Some(toolset)，tools(ctx) 含三核心工具名。
 #[tokio::test]
 async fn nonempty_tenant_builds_toolset_with_three_tools() {
-    let (_svc, root, tenant) = setup_with_skills(&[(
+    let (_svc, root, team) = setup_with_skills(&[(
         "alpha-loader",
         &skill_with_tools("alpha-loader", &["alpha"]),
     )])
     .await;
     let out = build_skill_toolset(
         root.path(),
-        tenant,
+        team,
         snapshot_registry(),
         &SkillSection::default(),
     )
@@ -316,14 +317,14 @@ fn registry_resolves_snapshot_tools() {
 /// tools(ctx) 追加声明且快照在册的 alpha。
 #[tokio::test]
 async fn skill_load_activates_declared_tool() {
-    let (_svc, root, tenant) = setup_with_skills(&[(
+    let (_svc, root, team) = setup_with_skills(&[(
         "alpha-loader",
         &skill_with_tools("alpha-loader", &["alpha"]),
     )])
     .await;
     let out = build_skill_toolset(
         root.path(),
-        tenant,
+        team,
         snapshot_registry(),
         &SkillSection::default(),
     )
@@ -377,14 +378,14 @@ async fn skill_load_activates_declared_tool() {
 /// Permissive 容忍：声明快照外工具的 skill 仍可激活，未知工具不追加进工具面。
 #[tokio::test]
 async fn validation_permissive_tolerates_unknown_tool() {
-    let (_svc, root, tenant) = setup_with_skills(&[(
+    let (_svc, root, team) = setup_with_skills(&[(
         "unknown-decl",
         &skill_with_tools("unknown-decl", &["not-in-snapshot"]),
     )])
     .await;
     let out = build_skill_toolset(
         root.path(),
-        tenant,
+        team,
         snapshot_registry(),
         &SkillSection::default(),
     )

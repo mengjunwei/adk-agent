@@ -197,6 +197,7 @@ pub async fn serve_cluster(
         Arc::new(kv.pubsub()),
         storage.clone(),
         leases,
+        shutdown.clone(),
     )
     .await?;
     // 子代理装配段（Task 5；与 serve_solo 同构调用 assemble_subagent_for_serve

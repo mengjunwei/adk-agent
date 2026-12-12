@@ -136,6 +136,7 @@ async fn serve_solo(
         pubsub,
         storage,
         leases,
+        shutdown.clone(),
     )
     .await?;
     // 子代理装配段（Task 5；两分支同构调用 assemble_subagent_for_serve 防漂移）
@@ -339,6 +340,7 @@ pub(crate) async fn build_domain_services(
     pubsub: Arc<dyn kv_core::PubSub>,
     storage: storage::ObjectStorage,
     leases: Arc<dyn agent::SessionLease>,
+    shutdown: CancellationToken,
 ) -> AppResult<DomainServices> {
     let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(pubsub);
@@ -479,8 +481,10 @@ pub(crate) async fn build_domain_services(
             "browser 工具集装载完成（全档：交互/Cookie/窗口走动作审批，navigate 走 URL 审批，读取直通；evaluate_js/file_upload 永不挂载）"
         );
     }
-    // MCP 运行时挂载（mcp feature）：enabled 行 → 内核 build_toolset（命名
-    // mcp__{slug}__{tool}）→ 并入聚合；失败行忽略 + 告警（§1.3 连带行为矩阵）
+    // MCP 管理域装配（mcp feature）：管理服务构造（写穿/管理面）；**工具面装载
+    // 移交 TeamToolsetSource 惰性按团队装配**（组织基座 Task 3.2——MCP 配置
+    // 按团队 load_enabled_configs，首次请求该团队时挂载并缓存；bus 失效通道
+    // 清缓存重装，见下方 team_toolsets 段）。
     #[cfg(feature = "mcp")]
     let mcp_svc = {
         let svc = Arc::new(mcp_admin::McpAdminService::new(
@@ -489,99 +493,29 @@ pub(crate) async fn build_domain_services(
             bus.clone(),
             key.clone(),
         ));
-        let (configs, failed) = svc
-            .load_enabled_configs(default_tenant)
-            .await
-            .unwrap_or_default();
-        for slug in &failed {
-            tracing::warn!(slug = %slug, "mcp 配置解密失败，已忽略挂载");
-        }
-        for cfg_m in &configs {
-            match mcp::build_toolset(cfg_m).await {
-                Ok(ts) => members.push(ts),
-                Err(e) => tracing::warn!(
-                    slug = %cfg_m.slug,
-                    error = %e,
-                    "mcp toolset 挂载失败，已忽略"
-                ),
-            }
-        }
         Some(svc)
     };
-    // skill 工具集装配（skill feature，二期 skill P2 Task 5）：kill switch
-    //（cfg.skill.enabled）三断面单点——admin 服务（[`assemble_skill`]，含启动
-    // 对账）/工具集 member（本段 push）/capabilities 能力位（下方 push 区）同源
-    // 判定；enabled=false 全零。两分支同构：本函数即 Task 11 公共域装配段
-    //（solo/cluster 共用防漂移——mcp 同款无独立 _for_serve 包装）。
-    // 工具集按默认租户装配（V1 裁定，多租户动态面留后续批次——deviations ⑤）；
-    // allowed-tools 解析快照只含平台静态工具面（board/subagent/mcp 动态工具不进
-    // 快照——Permissive 兜底，边界见 skill 装配段模块注释）。
+    // skill 管理域装配（skill feature，二期 skill P2 Task 5 + 组织基座 Task 3.2）：
+    // kill switch（cfg.skill.enabled）单点——admin 服务（[`assemble_skill`]，含
+    // 启动对账）与 capabilities 能力位同源判定；enabled=false 全零。**工具面装载
+    // 移交 TeamToolsetSource 惰性按团队装配**（{root}/{team_id}/{slug}.md 物化
+    // 布局；bus 失效通道清缓存重装，见下方 team_toolsets 段）。
     #[cfg(feature = "skill")]
-    let (skill_svc, skill_caps_ready, skill_prompt_chars) =
+    let (skill_svc, skill_caps_ready, skill_assembly) =
         match assemble_skill(&cfg.skill, &db, Some(bus.clone())).await {
-            Ok(Some(assembly)) => {
-                let registry = Arc::new(skill::PlatformToolRegistry::new(builtin_snapshot));
-                // skills 桶测量（容量面板七桶分解）：工具集在位时以 SkillToolset
-                // process_llm_request 同参构造注入指令块（progressive.rs——prefix=
-                // None、三核心工具全可用、无脚本执行），与实际注入文本一致；正文
-                // 按需 load_skill 进对话后自然计入 messages 桶。装载失败/空租户 = 0
-                // （fail-open，面板 skills 桶零占比）。
-                let measured = match skill::build_skill_toolset(
-                    &assembly.materialize_root,
-                    default_tenant,
-                    registry,
-                    &cfg.skill,
-                )
-                .await
-                {
-                    Ok(Some(toolset)) => {
-                        tracing::info!(
-                            root = %assembly.materialize_root.display(),
-                            tenant = %default_tenant,
-                            "skill 工具集装载成功（三工具 member 已挂）"
-                        );
-                        members.push(toolset);
-                        skill::build_skill_system_instruction(
-                            None,
-                            Some(&["list_skills", "load_skill", "load_skill_resource"]),
-                            None,
-                            false,
-                        )
-                        .len() as u64
-                    }
-                    // 空租户零 skill——零 member 不空挂三工具（能力位仍上报，见 push 区）
-                    Ok(None) => {
-                        tracing::info!(
-                            root = %assembly.materialize_root.display(),
-                            tenant = %default_tenant,
-                            "skill 索引为空——零 member（无 skill 或发现语义未命中物化布局）"
-                        );
-                        0
-                    }
-                    // 装载失败 warn 忽略 member 不进（mcp toolset 同槽同构纪律）；
-                    // **capabilities 仍上报**——skill_caps_ready 取 (admin, true)，
-                    // 能力位表态"域开启"非"有工具面"（board 同款；管理面可用与
-                    // 工具面独立——deviations ⑥ 补充登记，测试锁定
-                    // build_err_caps_still_reported）
-                    Err(e) => {
-                        tracing::warn!(error = %e, "skill 工具集装载失败，已忽略挂载");
-                        0
-                    }
-                };
-                (Some(assembly.admin), true, measured)
-            }
+            Ok(Some(assembly)) => (Some(assembly.admin.clone()), true, Some(assembly)),
             // kill switch 关——三断面全零
-            Ok(None) => (None, false, 0),
+            Ok(None) => (None, false, None),
             // 模块门兜底（非死分支断言）：配置级故障在 assemble_skill 内已 panic，
             // 本臂属防御形态——装配失败零装配零上报不带病运行（签名对齐
             // goal/subagent 装配函数族所需，语义见 assemble_skill # Errors）
             Err(e) => {
                 tracing::warn!(error = %e, "skill 装配失败，零装配零上报");
-                (None, false, 0)
+                (None, false, None)
             }
         };
     #[cfg(not(feature = "skill"))]
-    let skill_prompt_chars: u64 = 0;
+    let skill_assembly: Option<SkillAssembly> = None;
     let combined: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
     // 工具生命周期钩子（[hooks] 域，借鉴 harness §7.22）：enabled 且规则非空时把
     // 全工具面包进 HookedToolset——pre/post 命令按名册预筛、fail_closed 护栏阻断
@@ -598,6 +532,25 @@ pub(crate) async fn build_domain_services(
     } else {
         combined
     };
+    // 团队工具集源（组织基座 Task 3.2）：全局共享面（内置 + browser，含 hooks
+    // 包裹）+ 按团队惰性装配的 MCP/skill——AgentDeps.tools 消费（run 按
+    // (team_id, tenant_id) 解析）；bus 失效订阅（mcp_servers/skills 变更面）随
+    // serve shutdown 取消、总线关闭即止。
+    #[cfg(feature = "mcp")]
+    let team_mcp: Option<Arc<mcp_admin::McpAdminService>> = mcp_svc.clone();
+    #[cfg(not(feature = "mcp"))]
+    let team_mcp: Option<Arc<mcp_admin::McpAdminService>> = None;
+    #[cfg(feature = "skill")]
+    let team_skill: Option<SkillTeamAssembly> = skill_assembly.map(|a| SkillTeamAssembly {
+        admin: a.admin,
+        materialize_root: a.materialize_root,
+        section: a.section,
+        registry: Arc::new(skill::PlatformToolRegistry::new(builtin_snapshot)),
+    });
+    #[cfg(not(feature = "skill"))]
+    let team_skill: Option<SkillTeamAssembly> = None;
+    let team_toolsets = TeamToolsetSource::new(tools_set.clone(), team_mcp, team_skill);
+    team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
     #[cfg(feature = "attachments")]
     let artifacts = Some(Arc::new(artifact::ArtifactService::new(
         storage.clone(),
@@ -615,10 +568,9 @@ pub(crate) async fn build_domain_services(
             transcript::TranscriptStore::new(db.as_ref().clone(), storage.clone()),
         )),
         resolver: resolver.clone(),
-        tools: Arc::new(
-            agent::StaticToolset::new(tools_set.clone())
-                .with_skill_prompt_chars(skill_prompt_chars),
-        ),
+        // 团队工具集源（组织基座 Task 3.2/3.1 接线）：run 按 (team_id, tenant_id)
+        // 惰性解析当轮工具集（全局面 + 按团队 MCP/skill；缓存 + bus 失效）
+        tools: Arc::new(team_toolsets),
         attachments: Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -2187,11 +2139,13 @@ pub(crate) async fn join_goal_workers(workers: Vec<tokio::task::JoinHandle<()>>)
 // goal/model 变更链属后续接线（deviations ⑥）。
 // ---------------------------------------------------------------------------
 
-/// skill 域装配产出：admin 管理服务 + 解析后的物化根（工具集装配/重建共用入口
+/// skill 域装配产出：admin 管理服务 + 解析后的物化根 + 配置段（组织基座
+/// Task 3.2——SkillTeamAssembly 材料；工具集装配/重建共用入口
 /// ——build_skill_toolset 入参同源，零二次解析漂移面）。
 pub struct SkillAssembly {
     pub admin: Arc<skill::SkillAdminService>,
     pub materialize_root: std::path::PathBuf,
+    pub section: config::SkillSection,
 }
 
 /// skill 域装配单入口：enabled=false → `Ok(None)`（零装配）；true → 物化根解析
@@ -2231,16 +2185,20 @@ pub async fn assemble_skill(
     Ok(Some(SkillAssembly {
         admin,
         materialize_root,
+        section: section.clone(),
     }))
 }
 
-/// 团队 skill 装配材料（TeamToolsetSource 消费）：admin + 物化根 + 配置段
-///（build_skill_toolset 的三参——AdminService 只管 DB/物化写穿，工具集装载
-/// 需要配置段的 max_active_skills 等）。
+/// 团队 skill 装配材料（TeamToolsetSource 消费）：admin + 物化根 + 配置段 +
+/// 平台静态工具面快照（build_skill_toolset 四参——AdminService 只管 DB/物化
+/// 写穿，工具集装载需要配置段 max_active_skills 与 allowed-tools 解析快照，
+/// 语义同原按租户装配段）。
 pub struct SkillTeamAssembly {
     pub admin: Arc<skill::SkillAdminService>,
     pub materialize_root: std::path::PathBuf,
     pub section: config::SkillSection,
+    /// 平台静态工具面快照（allowed-tools 解析基准——builtin 注册表装配期枚举）。
+    pub registry: Arc<skill::PlatformToolRegistry>,
 }
 
 /// 团队工具集惰性装配源（组织基座 Task 3.2）：内置 + 浏览器等**全局共享**
@@ -2345,13 +2303,10 @@ impl agent::ToolsetSource for TeamToolsetSource {
             }
         }
         if let Some(skill_asm) = &self.skill {
-            let registry = Arc::new(skill::PlatformToolRegistry::new(
-                std::collections::HashMap::new(),
-            ));
             match skill::build_skill_toolset(
                 &skill_asm.materialize_root,
                 team_id,
-                registry,
+                skill_asm.registry.clone(),
                 &skill_asm.section,
             )
             .await
