@@ -199,6 +199,41 @@ export class ApiClient {
     return this.httpFetch<UploadAck>('/api/uploads', { method: 'POST', body: form });
   }
 
+  /**
+   * 退出登录（B2 修复）：吊销服务端 refresh token——POST /api/auth/logout 请求体
+   * 携带 tokenStore 当前 refreshToken（后端 RefreshBody.refreshToken 必填，缺省 422）。
+   * 专用方法而非 httpFetch：accessToken 过期触发 401 轮换后，轮换已作废旧 refresh
+   * token，重发请求体必须取轮换后的最新值——httpFetch 固定 init 重放做不到，此处
+   * 每次发送重新组装请求体。本地无 refreshToken 时静默返回（无可吊销会话）。
+   */
+  async logout(): Promise<void> {
+    if (!tokenStore.refreshToken) return;
+    const send = (): Promise<Response> =>
+      this.doFetch(
+        '/api/auth/logout',
+        { json: { refreshToken: tokenStore.refreshToken } },
+        tokenStore.accessToken,
+      );
+    let res = await send();
+    if (res.status === 401 && (await this.refresh())) {
+      // 轮换成功后旧 refresh token 已作废，用轮换后的最新值重发吊销请求
+      res = await send();
+    }
+    const body = (await this.toEnvelope(res)) as Envelope<unknown> &
+      Partial<Pick<ErrorEnvelope, 'detail' | 'traceId'>>;
+    if (!res.ok || body.code !== 0) {
+      throw new ApiError(
+        {
+          code: body.code,
+          message: body.message,
+          detail: body.detail ?? null,
+          traceId: body.traceId ?? '',
+        },
+        res.status,
+      );
+    }
+  }
+
   private decodeSse(msg: SseMessage): SseEvent | null {
     try {
       const payload = JSON.parse(msg.data) as Record<string, unknown>;

@@ -312,3 +312,55 @@ describe('ApiClient.askAnswer（goal P2 ask_user 文本回答通道）', () => {
     }
   });
 });
+
+describe('ApiClient.logout（B2 退出登录携带 refreshToken）', () => {
+  it('POST /api/auth/logout：请求体携带 tokenStore 当前 refreshToken 与 Bearer', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(envelope(0, {}));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    await client.logout();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [path, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(path).toBe('/api/auth/logout');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string)).toEqual({ refreshToken: 'refresh-1' });
+    const headers = init.headers as Record<string, string>;
+    expect(headers['Authorization']).toBe('Bearer access-1');
+  });
+
+  it('本地无 refreshToken 时不发请求直接返回（无可吊销会话）', async () => {
+    tokenStore.clear();
+    const fetchImpl = vi.fn();
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    await client.logout();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('401 触发轮换后重发，请求体携带轮换后的新 refreshToken', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('{"code":2001,"message":"未认证"}', { status: 401 }))
+      .mockResolvedValueOnce(
+        new Response(
+          '{"code":0,"message":"ok","data":{"accessToken":"access-2","refreshToken":"refresh-2"}}',
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(envelope(0, {}));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    await client.logout();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    const resent = fetchImpl.mock.calls[2] as unknown as [string, RequestInit];
+    expect(JSON.parse(resent[1].body as string)).toEqual({ refreshToken: 'refresh-2' });
+    expect((resent[1].headers as Record<string, string>)['Authorization']).toBe('Bearer access-2');
+    expect(tokenStore.accessToken).toBe('access-2');
+  });
+
+  it('服务端拒绝（code!=0）抛 ApiError 且不清本地 token（清理由调用方决定）', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(envelope(4001));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    const err = await client.logout().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    if (err instanceof ApiError) expect(err.envelope.code).toBe(4001);
+    expect(tokenStore.refreshToken).toBe('refresh-1');
+  });
+});

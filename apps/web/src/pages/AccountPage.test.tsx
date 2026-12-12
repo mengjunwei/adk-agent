@@ -27,18 +27,34 @@ function renderAccount(client: ApiClient) {
 }
 
 function plainClient(): ApiClient {
-  return { httpFetch: vi.fn().mockResolvedValue(null) } as unknown as ApiClient;
+  return {
+    httpFetch: vi.fn().mockResolvedValue(null),
+    logout: vi.fn().mockResolvedValue(undefined),
+  } as unknown as ApiClient;
 }
 
 describe('AccountPage', () => {
-  it('登出清除 token 并跳转登录页', async () => {
+  it('登出调用 client.logout（B2 携带 refreshToken 吊销）清除 token 并跳转登录页', async () => {
     tokenStore.save('a', 'r');
     const client = plainClient();
     renderAccount(client);
     await userEvent.click(screen.getByRole('button', { name: '退出登录' }));
     await waitFor(() => expect(screen.getByText('登录页')).toBeInTheDocument());
     expect(tokenStore.accessToken).toBeNull();
-    expect(client.httpFetch).toHaveBeenCalledWith('/api/auth/logout', expect.anything());
+    expect(client.logout).toHaveBeenCalledTimes(1);
+  });
+
+  it('登出请求失败仍清除本地凭据并跳转登录页（静默降级，不阻塞退出）', async () => {
+    tokenStore.save('a', 'r');
+    const client = {
+      httpFetch: vi.fn().mockResolvedValue(null),
+      logout: vi.fn().mockRejectedValue(new Error('网络异常')),
+    } as unknown as ApiClient;
+    renderAccount(client);
+    await userEvent.click(screen.getByRole('button', { name: '退出登录' }));
+    await waitFor(() => expect(screen.getByText('登录页')).toBeInTheDocument());
+    expect(tokenStore.accessToken).toBeNull();
+    expect(tokenStore.refreshToken).toBeNull();
   });
 
   it('浏览器模式保存远程地址写 localStorage 并提示刷新生效', async () => {
