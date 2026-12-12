@@ -50,14 +50,14 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     .map_err(|e| util::AppError::Database(e.to_string()))?;
     let user = users::ActiveModel {
         id: Set(uuid::Uuid::now_v7()),
-        tenant_id: Set(tenant),
         username: Set(Some("u1".into())),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("u1".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await

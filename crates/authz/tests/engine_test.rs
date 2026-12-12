@@ -199,7 +199,6 @@ async fn insert_user(conn: &DatabaseConnection, tenant: Uuid, is_admin: bool) ->
     or_panic(
         db_entities::users::ActiveModel {
             id: Set(id),
-            tenant_id: Set(tenant),
             username: Set(Some(format!("u-{id}"))),
             deleted_username: Set(None),
             password_hash: Set("x".into()),

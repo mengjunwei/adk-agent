@@ -85,7 +85,7 @@ async fn seed_user(db: &db_core::Database, tenant: Uuid, user: Uuid) {
         deleted_username: sea_orm::Set(None),
         password_hash: sea_orm::Set("x".into()),
         display_name: sea_orm::Set("rule-owner".into()),
-        is_admin: sea_orm::Set(false),
+        is_platform_admin: sea_orm::Set(false),
         created_at: sea_orm::Set(chrono::Utc::now()),
         deleted_at: sea_orm::Set(None),
     })

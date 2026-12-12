@@ -648,7 +648,6 @@ async fn hook_rig() -> (Arc<DbSessionService>, db_core::Database, Uuid, Arc<Runn
     .unwrap_or_else(|e| panic!("造租户失败：{e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("user-{owner}"))),
         deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
@@ -832,7 +831,6 @@ async fn report_rig(final_text: &str) -> ReportFixture {
     .unwrap_or_else(|e| panic!("造租户失败：{e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("user-{owner}"))),
         deleted_username: Set(None),
         password_hash: Set("test-hash".into()),

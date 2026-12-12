@@ -92,14 +92,14 @@ fn user_event(text: &str) -> transcript::NewSessionEvent {
 async fn insert_user(db: &db_core::Database, id: Uuid, tenant: Uuid) {
     db_entities::users::ActiveModel {
         id: Set(id),
-        tenant_id: Set(tenant),
         username: Set(Some("u1".into())),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("u1".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await

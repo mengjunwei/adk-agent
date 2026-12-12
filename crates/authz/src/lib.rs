@@ -221,7 +221,7 @@ impl GrantsBook {
             .one(self.db.conn())
             .await
             .map_err(db_err)?
-            .is_some_and(|u| u.is_admin);
+            .is_some_and(|u| u.is_platform_admin);
         self.has_perm(user_id, is_platform_admin, &Scope::Tenant(tenant_id), code)
             .await
     }

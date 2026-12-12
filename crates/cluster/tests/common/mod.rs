@@ -138,14 +138,14 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
     .unwrap_or_else(|e| panic!("夹具插入 tenants 失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some("router-it".into())),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("router-it".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await

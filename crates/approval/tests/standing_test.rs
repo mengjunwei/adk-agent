@@ -40,7 +40,6 @@ async fn setup() -> (ApprovalGateImpl, db_core::Database, Uuid, Uuid, Uuid) {
 async fn seed_user(db: &db_core::Database, tenant: Uuid, user: Uuid) {
     db_entities::users::ActiveModel {
         id: Set(user),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("tester-{}", Uuid::now_v7().simple()))),
         deleted_username: Set(None),
         password_hash: Set("test-only".into()),

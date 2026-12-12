@@ -58,7 +58,6 @@ async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uui
     .unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("user-{owner}"))),
         deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
