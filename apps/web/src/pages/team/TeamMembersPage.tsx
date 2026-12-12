@@ -10,6 +10,8 @@ import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types/org';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
+import { AppPagination, useClientPaging } from '@/components/AppPagination';
+import { toast } from '@/components/toast';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
 
 export function TeamMembersPage() {
@@ -29,6 +31,7 @@ export function TeamMembersPage() {
   const [roleEditing, setRoleEditing] = useState<MemberDto | null>(null);
   const [editRoleId, setEditRoleId] = useState('');
   const [removing, setRemoving] = useState<MemberDto | null>(null);
+  const { paged, page, pageSize, onPageChange } = useClientPaging(members ?? []);
 
   // 页面路由只有 teamId：所属租户优先从 me.teams 反查，回退当前租户上下文
   const tenantId = me?.teams.find((t) => t.id === teamId)?.tenantId ?? currentTenant?.id ?? null;
@@ -79,6 +82,7 @@ export function TeamMembersPage() {
     try {
       await client.addTeamMember(teamId, { userId, roleId });
       setAdding(false);
+      toast.success('成员已添加');
       void refresh();
       load();
     } catch (e: unknown) {
@@ -95,6 +99,7 @@ export function TeamMembersPage() {
     try {
       await client.updateTeamMemberRole(teamId, roleEditing.userId, editRoleId);
       setRoleEditing(null);
+      toast.success('角色已调整');
       void refresh();
       load();
     } catch (e: unknown) {
@@ -111,6 +116,7 @@ export function TeamMembersPage() {
     try {
       await client.removeTeamMember(teamId, removing.userId);
       setRemoving(null);
+      toast.success('成员已移除');
       void refresh();
       load();
     } catch (e: unknown) {
@@ -160,7 +166,7 @@ export function TeamMembersPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {members.map((m) => (
+                  {paged.map((m) => (
                     <tr key={m.userId} className="border-b border-[var(--border)] last:border-b-0">
                       <td className="px-4 py-2.5 text-[var(--text)]">{m.displayName || '—'}</td>
                       <td className="px-4 py-2.5 text-[var(--muted)]">{m.username ?? '—'}</td>
@@ -194,6 +200,9 @@ export function TeamMembersPage() {
                 </tbody>
               </table>
             ) : null}
+            {/* 分页（v2 第四节：恒渲染——空数据也显示，pageSizes 固定，pageSize 变更回第 1 页） */}
+            <AppPagination page={page} pageSize={pageSize} total={members?.length ?? 0} onPageChange={onPageChange} />
+
           </div>
         </div>
       </main>

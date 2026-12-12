@@ -12,6 +12,8 @@ import { useApi } from '@/api/context';
 import type { PermItemDto, RoleDto } from '@/api/types/org';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
+import { AppPagination, useClientPaging } from '@/components/AppPagination';
+import { toast } from '@/components/toast';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
 
 /** 权限树展示分组：菜单码 / 资源码 × 租户 / 团队作用域（平台码不可分配给角色）。 */
@@ -39,6 +41,12 @@ export function RolesPage() {
   const [editing, setEditing] = useState<RoleDto | null>(null);
   const [editChecked, setEditChecked] = useState<Set<string>>(new Set());
   const [removing, setRemoving] = useState<RoleDto | null>(null);
+  // 内置角色置顶（cortex 模式 4 / v2 落地要求 2）：渲染前 sort，同 builtin 保持服务端原序（稳定排序）
+  const sortedRoles = useMemo(
+    () => [...(roles ?? [])].sort((a, b) => Number(b.builtin) - Number(a.builtin)),
+    [roles],
+  );
+  const { paged, page, pageSize, onPageChange } = useClientPaging(sortedRoles);
 
   const load = useCallback(() => {
     void client
@@ -93,6 +101,7 @@ export function RolesPage() {
       setCode('');
       setName('');
       setChecked(new Set());
+      toast.success('角色已创建');
       void refresh();
       load();
     } catch (e: unknown) {
@@ -109,6 +118,7 @@ export function RolesPage() {
     try {
       await client.updateRole(editing.id, splitChecked(editChecked));
       setEditing(null);
+      toast.success('权限集已保存');
       void refresh();
       load();
     } catch (e: unknown) {
@@ -126,6 +136,7 @@ export function RolesPage() {
     try {
       await client.deleteRole(removing.id);
       setRemoving(null);
+      toast.success('角色已删除');
       void refresh();
       load();
     } catch (e: unknown) {
@@ -201,7 +212,7 @@ export function RolesPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {roles.map((r) => (
+                  {paged.map((r) => (
                     <tr key={r.id} className="border-b border-[var(--border)] last:border-b-0">
                       <td className="px-4 py-2.5 text-[var(--text)]">
                         {r.name || r.code}
@@ -220,7 +231,24 @@ export function RolesPage() {
                       <td className="px-4 py-2.5">
                         <RequirePerm code="role:manage" scope="tenant">
                           {r.builtin ? (
-                            <span className="text-xs text-[var(--muted)]">只读</span>
+                            <span className="flex items-center gap-3">
+                              <span className="text-xs text-[var(--muted)]">只读</span>
+                              {/* 复制为新角色（cortex 模式 4）：预填显示名/级别/权限集，代码留空必填 */}
+                              <button
+                                type="button"
+                                className="cursor-pointer text-[var(--accent)] hover:underline"
+                                onClick={() => {
+                                  setCode('');
+                                  setName(`${r.name || r.code}（副本）`);
+                                  setScope(r.scope === 1 ? 1 : 2);
+                                  setChecked(new Set([...r.menuPerms, ...r.resourcePerms]));
+                                  setSubmitError(null);
+                                  setCreating(true);
+                                }}
+                              >
+                                复制为新角色
+                              </button>
+                            </span>
                           ) : (
                             <span className="flex gap-3">
                               <button
@@ -250,6 +278,8 @@ export function RolesPage() {
                 </tbody>
               </table>
             ) : null}
+            {/* 分页（v2 第四节：恒渲染——空数据也显示，pageSizes 固定，pageSize 变更回第 1 页） */}
+            <AppPagination page={page} pageSize={pageSize} total={sortedRoles.length} onPageChange={onPageChange} />
           </div>
         </div>
       </main>

@@ -71,6 +71,7 @@ describe('TenantMembersPage', () => {
         displayName: undefined,
       }),
     );
+    await waitFor(() => expect(screen.getByTestId('toast-success')).toHaveTextContent('成员已添加'));
   });
 
   it('改角色触发 4701（最后一个租户管理员）时错误条可读呈现', async () => {

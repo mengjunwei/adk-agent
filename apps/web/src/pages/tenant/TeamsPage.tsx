@@ -7,6 +7,8 @@ import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
 import type { TeamDto } from '@/api/types/org';
 import { RequirePerm } from '@/auth/RequirePerm';
+import { AppPagination, useClientPaging } from '@/components/AppPagination';
+import { toast } from '@/components/toast';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
 
 export function TeamsPage() {
@@ -18,6 +20,7 @@ export function TeamsPage() {
   const [name, setName] = useState('');
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const { paged, page, pageSize, onPageChange } = useClientPaging(teams ?? []);
   // 行内改名 / 归档确认弹窗共用一个目标团队
   const [editing, setEditing] = useState<TeamDto | null>(null);
   const [editName, setEditName] = useState('');
@@ -51,6 +54,7 @@ export function TeamsPage() {
       await client.createTeam(tenantId, trimmed);
       setCreating(false);
       setName('');
+      toast.success('团队已创建');
       load();
     } catch (e: unknown) {
       setSubmitError(e instanceof Error ? e.message : '创建团队失败，请稍后重试');
@@ -67,6 +71,7 @@ export function TeamsPage() {
     try {
       await client.updateTeam(tenantId, editing.id, { name: trimmed });
       setEditing(null);
+      toast.success('团队已改名');
       load();
     } catch (e: unknown) {
       setEditError(e instanceof Error ? e.message : '改名失败，请稍后重试');
@@ -83,6 +88,7 @@ export function TeamsPage() {
       const target = archiving;
       await client.updateTeam(tenantId, target.id, { archived: target.archivedAt == null });
       setArchiving(null);
+      toast.success(target.archivedAt == null ? '团队已归档' : '团队已恢复');
       load();
     } catch (e: unknown) {
       setEditError(e instanceof Error ? e.message : '归档操作失败，请稍后重试');
@@ -130,7 +136,7 @@ export function TeamsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {teams.map((t) => (
+                  {paged.map((t) => (
                     <tr key={t.id} className="border-b border-[var(--border)] last:border-b-0">
                       <td className="px-4 py-2.5 text-[var(--text)]">{t.name}</td>
                       <td className="px-4 py-2.5 text-[var(--muted)]">
@@ -165,6 +171,9 @@ export function TeamsPage() {
                 </tbody>
               </table>
             ) : null}
+            {/* 分页（v2 第四节：恒渲染——空数据也显示，pageSizes 固定，pageSize 变更回第 1 页） */}
+            <AppPagination page={page} pageSize={pageSize} total={teams?.length ?? 0} onPageChange={onPageChange} />
+
           </div>
         </div>
       </main>

@@ -8,6 +8,7 @@ import { resolveBaseURL } from '@/api/baseUrl';
 import { ApiClientProvider } from '@/api/context';
 import { CapabilitiesProvider } from '@/capabilities';
 import { MeProvider } from '@/auth/MeContext';
+import { ToastHost } from '@/components/toast';
 import { setDesktopMode } from '@/env';
 import { initTheme } from '@/theme';
 import { AppRouter } from '@/router';
@@ -39,6 +40,8 @@ async function boot(): Promise<void> {
           <MeProvider>
             <CapabilitiesProvider client={client}>
               <AppRouter />
+              {/* 全局反馈宿主（四色 toast，cortex 模式 6 异常态/v2 第六节） */}
+              <ToastHost />
             </CapabilitiesProvider>
           </MeProvider>
         </ApiClientProvider>

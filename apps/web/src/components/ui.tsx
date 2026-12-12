@@ -3,7 +3,8 @@
 // index.css 既有类（form-control / field-label / btn-primary / main-header）。
 import type { ReactNode } from 'react';
 
-/** 模态弹窗：fixed 遮罩 + 卡片（card 底 + 发丝边 + 车削阴影，同 AccountPage 表单卡）。 */
+/** 模态弹窗：fixed 遮罩 + 卡片（card 底 + 发丝边 + 车削阴影，同 AccountPage 表单卡）。
+ * 头/尾发丝线分隔（v2 第六节弹框规范）：标题区 border-b、操作区 border-t，边界明确。 */
 export function Modal(props: {
   open: boolean;
   title: string;
@@ -25,7 +26,8 @@ export function Modal(props: {
         aria-label={props.title}
         className="max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--card)] p-6 [box-shadow:var(--shadow-sm),var(--edge-hi)]"
       >
-        <div className="mb-4 flex items-center justify-between">
+        {/* 头部发丝线：标题区与内容区明确边界 */}
+        <div className="mb-4 flex items-center justify-between border-b border-[var(--border)] pb-3.5">
           <h3 className="text-base font-semibold text-[var(--text-h)]">{props.title}</h3>
           <button
             type="button"
@@ -37,7 +39,12 @@ export function Modal(props: {
           </button>
         </div>
         {props.children}
-        {props.footer ? <div className="mt-5 flex justify-end gap-3">{props.footer}</div> : null}
+        {props.footer ? (
+          /* 尾部发丝线：内容区与操作区明确边界 */
+          <div className="mt-5 flex justify-end gap-3 border-t border-[var(--border)] pt-3.5">
+            {props.footer}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -79,4 +86,18 @@ export function ListPlaceholder(props: { loading: boolean; empty: boolean; empty
     return <div className="px-2 py-6 text-sm text-[var(--muted)]">{props.emptyText}</div>;
   }
   return null;
+}
+
+/** 信息提示（v2 第六节 AppInfoTip 对应物）： ⓘ 图标 + 原生 title 悬浮说明，无新依赖。 */
+export function InfoTip(props: { text: string }) {
+  return (
+    <span
+      className="inline-flex size-4 cursor-help items-center justify-center rounded-full border border-[var(--border)] text-[10px] leading-none text-[var(--muted)]"
+      title={props.text}
+      aria-label={props.text}
+      tabIndex={0}
+    >
+      i
+    </span>
+  );
 }

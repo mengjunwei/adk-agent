@@ -8,16 +8,8 @@ import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/roles', route: '/tenants/t-1/roles' };
 
+// fixture 故意倒置（自定义在前内置在后）——断言渲染时内置角色置顶（cortex 模式 4）
 const ROLES = [
-  {
-    id: 'r-builtin',
-    code: 'tenant_admin',
-    name: '租户管理员',
-    scope: 1,
-    builtin: true,
-    menuPerms: ['menu:teams'],
-    resourcePerms: ['role:manage'],
-  },
   {
     id: 'r-custom',
     code: 'reviewer',
@@ -26,6 +18,15 @@ const ROLES = [
     builtin: false,
     menuPerms: ['menu:teams'],
     resourcePerms: [],
+  },
+  {
+    id: 'r-builtin',
+    code: 'tenant_admin',
+    name: '租户管理员',
+    scope: 1,
+    builtin: true,
+    menuPerms: ['menu:teams'],
+    resourcePerms: ['role:manage'],
   },
 ];
 
@@ -131,5 +132,44 @@ describe('RolesPage', () => {
     });
     await waitFor(() => expect(screen.getByText('租户管理员')).toBeInTheDocument());
     expect(screen.queryByText('新建角色')).not.toBeInTheDocument();
+  });
+
+  it('内置角色置顶：fixture 倒置（custom 先）渲染后内置行在前', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:roles', 'role:manage'] }));
+    renderPage(<RolesPage />, {
+      ...PARAMS,
+      client: { listRoles: vi.fn().mockResolvedValue(ROLES), getPermTree: vi.fn().mockResolvedValue(TREE) },
+    });
+    await waitFor(() => expect(screen.getByText('租户管理员')).toBeInTheDocument());
+    const rows = screen.getAllByRole('row');
+    // rows[0] 表头；数据行首行应为内置角色（tenant_admin），第二行 custom
+    const bodyTexts = rows.slice(1).map((r) => r.textContent ?? '');
+    expect(bodyTexts[0]).toContain('租户管理员');
+    expect(bodyTexts[1]).toContain('评审员');
+  });
+
+  it('内置行「复制为新角色」：预填显示名（副本）/级别/权限集，代码留空必填', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:roles', 'role:manage'] }));
+    renderPage(<RolesPage />, {
+      ...PARAMS,
+      client: {
+        listRoles: vi.fn().mockResolvedValue(ROLES),
+        getPermTree: vi.fn().mockResolvedValue(TREE),
+        createRole: vi.fn().mockResolvedValue(ROLES[0]),
+      },
+    });
+    await waitFor(() => expect(screen.getByText('复制为新角色')).toBeInTheDocument());
+    await userEvent.click(screen.getByText('复制为新角色'));
+    // 创建弹窗打开且预填：名称=原名（副本）、代码空、scope 保持 1
+    expect(screen.getByLabelText('角色代码')).toHaveValue('');
+    expect(screen.getByLabelText('显示名')).toHaveValue('租户管理员（副本）');
+    const menuField = screen.getByText('菜单权限（menu:*）').parentElement as HTMLElement;
+    expect((within(menuField).getByLabelText(/menu:teams/) as HTMLInputElement).checked).toBe(true);
+    // 修改代码后提交：带预填的权限集调用 createRole
+    await userEvent.type(screen.getByLabelText('角色代码'), 'reviewer2');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() => expect(screen.getByTestId('toast-success')).toHaveTextContent('角色已创建'));
+    // 提交成功后弹窗关闭（表单随卸载清空）
+    expect(screen.queryByLabelText('显示名')).not.toBeInTheDocument();
   });
 });

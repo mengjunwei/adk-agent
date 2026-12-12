@@ -1,5 +1,5 @@
 // TenantsPage：列表渲染 + 创建交互 + 权限门控（A1 Task 5.2）。
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantsPage } from '@/pages/platform/TenantsPage';
@@ -47,6 +47,19 @@ describe('TenantsPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
     await waitFor(() => expect(createTenant).toHaveBeenCalledWith('租户乙'));
     await waitFor(() => expect(screen.getByText('租户乙')).toBeInTheDocument());
+    // 保存成功反馈（v2 第六节四色 toast）
+    await waitFor(() => expect(screen.getByTestId('toast-success')).toHaveTextContent('租户已创建'));
+  });
+
+  it('分页恒渲染（v2 第四节）：空列表也显示分页器', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: { listTenants: vi.fn().mockResolvedValue([]) },
+    });
+    await waitFor(() => expect(screen.getByText('暂无租户')).toBeInTheDocument());
+    expect(screen.getByTestId('app-pagination')).toBeInTheDocument();
   });
 
   it('创建失败（1001 参数错误）错误条可读呈现且弹窗不关', async () => {
