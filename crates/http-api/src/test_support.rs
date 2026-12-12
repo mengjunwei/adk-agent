@@ -269,7 +269,9 @@ pub fn mock_agent_echo(
         resolver: std::sync::Arc::new(llm::ModelResolver::new(std::sync::Arc::new(
             MockModelSource,
         ))),
-        tools: std::sync::Arc::new(tools::ToolRegistry::new()),
+        tools: std::sync::Arc::new(agent::StaticToolset::new(std::sync::Arc::new(
+            tools::ToolRegistry::new(),
+        ))),
         attachments: std::sync::Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -284,8 +286,7 @@ pub fn mock_agent_echo(
         board: None,
         // 无人值守 run store（Task 5）：http-api 测试为 attended 路径，恒 None
         durable_runs: None,
-        audit: None,           // 治理审计挂点（对账裁定项二）——测试形态旁路
-        skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         // 子代理宿主装配槽（P3 Task 5）：http-api 测试为 attended 路径，槽恒空
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
     }))
@@ -321,7 +322,7 @@ pub fn mock_agent_with_tools(
         resolver: std::sync::Arc::new(llm::ModelResolver::new(std::sync::Arc::new(
             MockModelSource,
         ))),
-        tools: std::sync::Arc::new(registry),
+        tools: std::sync::Arc::new(agent::StaticToolset::new(std::sync::Arc::new(registry))),
         attachments: std::sync::Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -336,8 +337,7 @@ pub fn mock_agent_with_tools(
         board: None,
         // 无人值守 run store：http-api 测试为 attended 路径，恒 None
         durable_runs: None,
-        audit: None,           // 治理审计挂点（对账裁定项二）——测试形态旁路
-        skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
+        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         // 子代理宿主装配槽：http-api 测试为 attended 路径，槽恒空
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
     }))

@@ -615,7 +615,10 @@ pub(crate) async fn build_domain_services(
             transcript::TranscriptStore::new(db.as_ref().clone(), storage.clone()),
         )),
         resolver: resolver.clone(),
-        tools: tools_set.clone(),
+        tools: Arc::new(
+            agent::StaticToolset::new(tools_set.clone())
+                .with_skill_prompt_chars(skill_prompt_chars),
+        ),
         attachments: Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -624,9 +627,6 @@ pub(crate) async fn build_domain_services(
             util_redact::Redactor::new(),
         )),
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
-        // skills 桶测量值（容量面板七桶分解，context_breakdown 消费）——skill
-        // 装配段以 process_llm_request 同参测得；域关闭/装载失败 = 0（fail-open）
-        skill_prompt_chars,
         leases,
         approval_timeout: std::time::Duration::from_secs(120),
         // 动态窗口槽 clone 共享（goal 生产 runner 工厂经 DomainServices 同槽写入）
@@ -3849,7 +3849,7 @@ mod tests {
     /// gate 租户与工具侧 app_name（身份解析来源）同源——by_call 索引按
     /// (tenant, call_id) 键寻址，两侧不一致即回填查无。db 句柄随出（standing 规则
     /// 行插入等 DB 断言面）。
-    async fn ask_gate(tenant: uuid::Uuid) -> (Arc<approval::ApprovalGateImpl>, db_core::Database) {
+    async fn ask_gate(_tenant: uuid::Uuid) -> (Arc<approval::ApprovalGateImpl>, db_core::Database) {
         let db = db_core::Database::test_sqlite()
             .await
             .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
@@ -4791,7 +4791,9 @@ mod tests {
                 db.clone(),
                 Arc::new(FixedProbeKey),
             )))),
-            tools: Arc::new(toolset) as Arc<dyn adk_core::Toolset>,
+            tools: Arc::new(agent::StaticToolset::new(
+                Arc::new(toolset) as Arc<dyn adk_core::Toolset>
+            )),
             attachments: Arc::new(attachments::AttachmentNormalizer::new(
                 attachments::NormalizeConfig::default(),
             )),
@@ -4811,7 +4813,6 @@ mod tests {
             // 治理审计挂点（对账裁定项二）：AdkAuditBridge 直包真库——attend 两轮
             // 的框架 governed path 事件（工具/审批决定）落 audit_logs 表的端到端面
             audit: Some(adk_audit_trail_of(&db, tenant)),
-            skill_prompt_chars: 0, // 容量面板 skills 桶测量（探针形态 skill 域关闭）
         };
         let svc = Arc::new(agent::AgentService::new(deps));
 
@@ -4831,6 +4832,7 @@ mod tests {
         let mut sink1 = ResumeSink::default();
         svc.run(
             tenant,
+            team,
             owner,
             session,
             run_input("run-hold", "执行 cd"),
@@ -4870,6 +4872,7 @@ mod tests {
         let mut sink2 = ResumeSink::default();
         svc.run(
             tenant,
+            team,
             owner,
             session,
             run_input("run-resume", ""),

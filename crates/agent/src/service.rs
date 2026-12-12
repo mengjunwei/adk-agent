@@ -62,13 +62,17 @@ struct Assembled {
     runner: Arc<adk_runner::Runner>,
     run_config: adk_core::RunConfig,
     user_content: Content,
+    /// 当轮团队工具集产物（容量面板分解测量消费——skill 桶字符数 + 工具集）
+    team_tools: crate::deps::TeamTools,
 }
 
 impl AgentService {
     /// 执行一次 run：租约 → 模型解析/装配 → Runner 流式消费 → 翻译下发 + 落库。
+    /// `team_id`：会话归属团队（组织基座 Task 3.1——工具集按团队解析的事实源）。
     pub async fn run(
         &self,
         tenant_id: Uuid,
+        team_id: Uuid,
         owner_user_id: Uuid,
         session_id: Uuid,
         input: RunInput,
@@ -102,6 +106,7 @@ impl AgentService {
         let outcome = self
             .run_locked(
                 tenant_id,
+                team_id,
                 owner_user_id,
                 session_id,
                 input,
@@ -124,6 +129,7 @@ impl AgentService {
     async fn run_locked(
         &self,
         tenant_id: Uuid,
+        team_id: Uuid,
         owner_user_id: Uuid,
         session_id: Uuid,
         input: RunInput,
@@ -165,7 +171,7 @@ impl AgentService {
         // 触发）。统一在此补发 RunError 终态帧后再返回 Err：装配失败必然未发过任何
         // 终态（无去重顾虑，直接发），桥接任务收到终态帧即关流。
         let asm = match self
-            .assemble(tenant_id, owner_user_id, session_id, &input, guard)
+            .assemble(tenant_id, team_id, owner_user_id, session_id, &input, guard)
             .await
         {
             Ok(a) => a,
@@ -208,6 +214,7 @@ impl AgentService {
             runner,
             run_config,
             mut user_content,
+            team_tools,
         } = asm;
         // board 消费端注入（best-practices §12.5，形态 1）：runner 就绪后、pump 前
         // 一次性 drain ≤8 条信封 + digest 引导行追加为本轮 user turn 的文本 parts
@@ -230,7 +237,9 @@ impl AgentService {
         // 失败记 0，绝不影响 run；展示数据与 provider usage 两套口径并存）。
         // 会话快照一次装载（state 视图供工具面按激活态枚举 + 事件历史投影），
         // 读取失败按空会话继续（新会话首轮同形态）。
-        let breakdown = self.measure_breakdown(&identity, &user_content).await;
+        let breakdown = self
+            .measure_breakdown(&identity, &user_content, &team_tools)
+            .await;
         let outcome = self
             .pump(
                 &identity,
@@ -335,11 +344,15 @@ impl AgentService {
     async fn assemble(
         &self,
         tenant_id: Uuid,
+        team_id: Uuid,
         owner_user_id: Uuid,
         session_id: Uuid,
         input: &RunInput,
         guard: &mut Option<SessionLeaseGuard>,
     ) -> AppResult<Assembled> {
+        // 工具集按团队解析（组织基座 Task 3.1）：ToolsetSource 消费当轮
+        // (team_id, tenant_id)——聚合工具集与 skill 指令块字符数随团队变化。
+        let team_tools = self.deps().tools.tools_for(team_id, tenant_id).await?;
         // 模型三级解析（请求级 → 会话级 → 全局默认；全链路租户维度）
         // 失败归 4301 MODEL_UNAVAILABLE（审查 I4-1：契约要求模型解析失败精确归位）
         let resolved = self
@@ -365,12 +378,12 @@ impl AgentService {
             );
         }
         let identity = identity_of(tenant_id, owner_user_id, session_id)?;
-        let agent_ctx = self.build_context(tenant_id, &resolved, llm.clone());
+        let agent_ctx = self.build_context(tenant_id, &resolved, llm.clone(), &team_tools);
         let agent = build_agent(agent_ctx).await?;
         // 软收尾 wrapper（best-practices §2.2）：捕获超限/空轮两类硬 Err，追加
         // 禁工具总结轮把上下文价值保住（取消时随流 drop 自然跳过，不花额外调用）
         let agent = SoftFinishAgent::wrap(Arc::new(agent), llm.clone())?;
-        let runner_ctx = self.build_context(tenant_id, &resolved, llm);
+        let runner_ctx = self.build_context(tenant_id, &resolved, llm, &team_tools);
         let runner = build_runner(
             agent,
             self.deps().sessions.clone() as Arc<dyn adk_session::SessionService>,
@@ -460,6 +473,7 @@ impl AgentService {
             runner,
             run_config,
             user_content,
+            team_tools,
         })
     }
 
@@ -642,6 +656,7 @@ impl AgentService {
         &self,
         identity: &adk_core::AdkIdentity,
         user_turn: &adk_core::Content,
+        team_tools: &crate::deps::TeamTools,
     ) -> Vec<wire::dto::ContextBreakdownItem> {
         let snapshot = self.deps().sessions.get_for_identity(identity).await.ok();
         let state_view = snapshot
@@ -655,8 +670,8 @@ impl AgentService {
             base_instruction: crate::prompts::assemble_base_instruction(
                 self.deps().subagent.get().is_some(),
             ),
-            skill_prompt_chars: self.deps().skill_prompt_chars,
-            tools: self.deps().tools.clone(),
+            skill_prompt_chars: team_tools.skill_prompt_chars,
+            tools: team_tools.toolset.clone(),
             app_name: identity.app_name.as_ref().to_string(),
             user_id: identity.user_id.as_ref().to_string(),
             session_id: identity.session_id.as_ref().to_string(),
@@ -713,6 +728,7 @@ impl AgentService {
         tenant_id: Uuid,
         resolved: &llm::ResolvedModel,
         model: Arc<dyn adk_core::Llm>,
+        team_tools: &crate::deps::TeamTools,
     ) -> AgentBuildContext {
         // 基础指令与分解测量同源（prompts::assemble_base_instruction——防漂移）
         let instruction =
@@ -722,7 +738,7 @@ impl AgentService {
             agent_name: "root".into(),
             instruction,
             model,
-            tools: self.deps().tools.clone(),
+            tools: team_tools.toolset.clone(),
             max_iterations: 8,
             tool_timeout: Duration::from_secs(60),
             intra: Some(crate::compaction::build_intra(10, 3)),
