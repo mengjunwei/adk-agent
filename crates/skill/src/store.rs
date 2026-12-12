@@ -64,13 +64,14 @@ pub(super) async fn count_tenant(db: &db_core::Database, tenant_id: Uuid) -> App
         .map_err(db_err)
 }
 
-/// 租户行列表（管理 list 投影输入；只读路径走读池）。
-pub(super) async fn list_tenant(
+/// 团队行列表（管理 list 投影输入；只读路径走读池）——组织基座 Task 3.2：列表
+/// 按团队面（团队是资源归属域）。
+pub(super) async fn list_team(
     db: &db_core::Database,
-    tenant_id: Uuid,
+    team_id: Uuid,
 ) -> AppResult<Vec<db_entities::skills::Model>> {
     db_entities::skills::Entity::find()
-        .filter(db_entities::skills::Column::TenantId.eq(tenant_id))
+        .filter(db_entities::skills::Column::TeamId.eq(team_id))
         .all(db.read_conn())
         .await
         .map_err(db_err)

@@ -518,7 +518,7 @@ pub(crate) async fn build_domain_services(
     // 快照——Permissive 兜底，边界见 skill 装配段模块注释）。
     #[cfg(feature = "skill")]
     let (skill_svc, skill_caps_ready, skill_prompt_chars) =
-        match assemble_skill(&cfg.skill, &db).await {
+        match assemble_skill(&cfg.skill, &db, Some(bus.clone())).await {
             Ok(Some(assembly)) => {
                 let registry = Arc::new(skill::PlatformToolRegistry::new(builtin_snapshot));
                 // skills 桶测量（容量面板七桶分解）：工具集在位时以 SkillToolset
@@ -2206,6 +2206,7 @@ pub struct SkillAssembly {
 pub async fn assemble_skill(
     section: &config::SkillSection,
     db: &Arc<db_core::Database>,
+    bus: Option<bus::EventBus>,
 ) -> AppResult<Option<SkillAssembly>> {
     if !section.enabled {
         return Ok(None);
@@ -2221,6 +2222,7 @@ pub async fn assemble_skill(
         db.as_ref().clone(),
         section.clone(),
         materialize_root.clone(),
+        bus,
     ));
     // 启动对账（DB 权威：启用行补物化/孤儿清除）——失败即配置级故障 panic
     if let Err(e) = admin.reconcile().await {
@@ -2230,6 +2232,157 @@ pub async fn assemble_skill(
         admin,
         materialize_root,
     }))
+}
+
+/// 团队 skill 装配材料（TeamToolsetSource 消费）：admin + 物化根 + 配置段
+///（build_skill_toolset 的三参——AdminService 只管 DB/物化写穿，工具集装载
+/// 需要配置段的 max_active_skills 等）。
+pub struct SkillTeamAssembly {
+    pub admin: Arc<skill::SkillAdminService>,
+    pub materialize_root: std::path::PathBuf,
+    pub section: config::SkillSection,
+}
+
+/// 团队工具集惰性装配源（组织基座 Task 3.2）：内置 + 浏览器等**全局共享**
+/// member 与按团队的 MCP/skill 装配产物组合——首次请求某团队时装配其
+/// MCP 配置与 skill 索引并缓存（tools_for 幂等快路径），bus 失效
+///（mcp_servers/skills 通道）后清空该租户缓存项，下一轮 tools_for 重装。
+pub struct TeamToolsetSource {
+    /// 全局共享聚合工具集（内置工具 + 浏览器档——不随团队变化的部分）。
+    global: Arc<dyn adk_core::Toolset>,
+    /// MCP 管理域（按团队 load_enabled_configs → 内核 build_toolset）；None =
+    /// mcp feature 未装配（该层缺席）。
+    mcp: Option<Arc<mcp_admin::McpAdminService>>,
+    /// skill 装配材料；None = skill 域关闭（该层缺席）。
+    skill: Option<SkillTeamAssembly>,
+    /// 已装配团队缓存：(tenant_id, team_id) → 产物（Arc 共享给失效订阅任务）。
+    cache: CacheHandle,
+}
+
+/// 缓存句柄（源与失效订阅任务共享）。
+type CacheHandle = std::sync::Arc<std::sync::RwLock<std::collections::HashMap<(uuid::Uuid, uuid::Uuid), Arc<agent::TeamTools>>>>;
+
+impl TeamToolsetSource {
+    pub fn new(
+        global: Arc<dyn adk_core::Toolset>,
+        mcp: Option<Arc<mcp_admin::McpAdminService>>,
+        skill: Option<SkillTeamAssembly>,
+    ) -> Self {
+        Self {
+            global,
+            mcp,
+            skill,
+            cache: std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+        }
+    }
+
+    /// bus 失效订阅（装配期一次性启动）：`org:team_toolsets` 通道任一事件（skill/
+    /// mcp 变更面发布）→ 清空缓存（粗粒度全量失效——精确团队需反查行，安全侧
+    /// 偏差仅一次重装成本）。后台任务随 shutdown 取消退出、总线关闭即止。
+    pub fn start_invalidation_subscription(&self, bus: bus::EventBus, shutdown: CancellationToken) {
+        let cache = std::sync::Arc::clone(&self.cache);
+        tokio::spawn(async move {
+            let mut sub = match bus.subscribe_toolset_invalidation().await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "团队工具集失效订阅建立失败（缓存常驻至重启）");
+                    return;
+                }
+            };
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    ev = sub.recv() => {
+                        if ev.is_none() {
+                            return; // 总线关闭（进程收尾）
+                        }
+                        tracing::info!("团队工具集缓存全量失效（skill/mcp 变更面）");
+                        if let Ok(mut c) = cache.write() {
+                            c.clear();
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl agent::ToolsetSource for TeamToolsetSource {
+    async fn tools_for(
+        &self,
+        team_id: uuid::Uuid,
+        tenant_id: uuid::Uuid,
+    ) -> util::AppResult<Arc<agent::TeamTools>> {
+        // 快路径：缓存命中（读锁）
+        if let Ok(c) = self.cache.read()
+            && let Some(hit) = c.get(&(tenant_id, team_id))
+        {
+            return Ok(Arc::clone(hit));
+        }
+        // 慢路径：锁外装配（MCP 配置装载 + skill 索引装载均 await），完成后写回。
+        let mut members: Vec<Arc<dyn adk_core::Toolset>> = vec![self.global.clone()];
+        let mut skill_prompt_chars = 0u64;
+        if let Some(mcp_svc) = &self.mcp {
+            let (configs, failed) = mcp_svc
+                .load_enabled_configs(team_id)
+                .await
+                .unwrap_or_default();
+            for slug in &failed {
+                tracing::warn!(slug = %slug, "团队 mcp 配置解密失败，已忽略挂载");
+            }
+            for cfg_m in &configs {
+                match mcp::build_toolset(cfg_m).await {
+                    Ok(ts) => members.push(ts),
+                    Err(e) => tracing::warn!(
+                        slug = %cfg_m.slug,
+                        error = %e,
+                        "团队 mcp toolset 挂载失败，已忽略"
+                    ),
+                }
+            }
+        }
+        if let Some(skill_asm) = &self.skill {
+            let registry = Arc::new(skill::PlatformToolRegistry::new(
+                std::collections::HashMap::new(),
+            ));
+            match skill::build_skill_toolset(
+                &skill_asm.materialize_root,
+                team_id,
+                registry,
+                &skill_asm.section,
+            )
+            .await
+            {
+                Ok(Some(toolset)) => {
+                    skill_prompt_chars = skill::build_skill_system_instruction(
+                        None,
+                        Some(&["list_skills", "load_skill", "load_skill_resource"]),
+                        None,
+                        false,
+                    )
+                    .len() as u64;
+                    members.push(toolset);
+                }
+                // 空团队零 skill——零 member 不空挂三工具（fail-open 同全局面）
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "团队 skill 工具集装载失败，已忽略挂载");
+                }
+            }
+        }
+        let toolset: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
+        let produced = Arc::new(agent::TeamTools {
+            toolset,
+            skill_prompt_chars,
+        });
+        if let Ok(mut c) = self.cache.write() {
+            c.insert((tenant_id, team_id), Arc::clone(&produced));
+        }
+        Ok(produced)
+    }
 }
 
 /// 物化根解析：显式 `materialize_dir` 优先；默认 `{data}/skills`——data 基准与

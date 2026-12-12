@@ -137,6 +137,47 @@ impl EventBus {
         });
         Ok(rx)
     }
+
+    /// 发布团队工具集失效（组织基座 Task 3.2）：MCP/skill 变更面 →
+    /// TeamToolsetSource 缓存清空（全局 topic——失效源不携带租户，源不枚举租户）。
+    pub async fn publish_toolset_invalidation(&self) -> AppResult<()> {
+        let payload = BusPayload {
+            traceparent: None,
+            event: SsePayload::Keys(vec!["team_toolsets".into()]),
+        };
+        let bytes = encode(&payload)?;
+        self.ps.publish(&toolset_invalidation_topic(), &bytes).await
+    }
+
+    /// 订领团队工具集失效（TeamToolsetSource 装配期一次性启动）。
+    pub async fn subscribe_toolset_invalidation(&self) -> AppResult<mpsc::Receiver<Vec<String>>> {
+        let mut raw = self
+            .ps
+            .subscribe(&toolset_invalidation_topic())
+            .await?; // Subscription(Stream<Message>)
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            while let Some(msg) = raw.next().await {
+                let Some(BusPayload {
+                    event: SsePayload::Keys(keys),
+                    ..
+                }) = decode(&msg.payload)
+                else {
+                    continue;
+                };
+                if tx.send(keys).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(rx)
+    }
+}
+
+/// 团队工具集失效 topic（进程无关全局——失效源与订阅者跨节点一致）。
+fn toolset_invalidation_topic() -> String {
+    "org:team_toolsets".into()
 }
 
 /// 从载荷提取 W3C traceparent（跨节点 SSE 转发不断链，§6.3）。

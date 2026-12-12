@@ -49,7 +49,11 @@ pub async fn list(State(state): State<AppState>, Auth(p): Auth) -> Response {
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id()); // 未编译/未装配：404 兜底（§1.3）
     };
-    match svc.list(p.tenant_id).await {
+    let team_id = match default_team(&state, p.tenant_id).await {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    match svc.list(team_id).await {
         Ok(items) => ok_json(items),
         Err(e) => error_response(e, &new_trace_id()),
     }

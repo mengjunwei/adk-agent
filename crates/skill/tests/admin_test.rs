@@ -72,7 +72,7 @@ async fn setup_with(
         owner,
         team,
     } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
-    let svc = SkillAdminService::new(db.clone(), cfg, root.path().to_path_buf());
+    let svc = SkillAdminService::new(db.clone(), cfg, root.path().to_path_buf(), None);
     (svc, db, root, tenant, team, owner)
 }
 

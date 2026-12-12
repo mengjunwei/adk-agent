@@ -1659,15 +1659,15 @@ impl agent::ToolsetSource for RecordingToolsetSource {
         &self,
         team_id: uuid::Uuid,
         tenant_id: uuid::Uuid,
-    ) -> util::AppResult<agent::TeamTools> {
+    ) -> util::AppResult<std::sync::Arc<agent::TeamTools>> {
         self.calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((team_id, tenant_id));
-        Ok(agent::TeamTools {
+        Ok(std::sync::Arc::new(agent::TeamTools {
             toolset: Arc::new(tools::ToolRegistry::new()) as Arc<dyn adk_core::Toolset>,
             skill_prompt_chars: 0,
-        })
+        }))
     }
 }
 

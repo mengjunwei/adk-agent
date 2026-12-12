@@ -205,6 +205,7 @@ async fn base_setup() -> (
         db.clone(),
         SkillSection::default(),
         root.path().to_path_buf(),
+        None,
     );
     (db, svc, root, tenant, team, owner)
 }
@@ -474,7 +475,7 @@ async fn e2e_reconcile_converges_across_restart() {
     assert!(!path.exists(), "前置：手删后文件应不存在");
 
     // 重启语义：重建服务实例（同 db 同物化根——重启后新服务）→ 启动对账
-    let restarted = SkillAdminService::new(db, SkillSection::default(), root.path().to_path_buf());
+    let restarted = SkillAdminService::new(db, SkillSection::default(), root.path().to_path_buf(), None);
     restarted
         .reconcile()
         .await

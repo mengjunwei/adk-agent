@@ -185,7 +185,7 @@ async fn setup_with_skills(
         owner,
         team,
     } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
-    let svc = SkillAdminService::new(db, SkillSection::default(), root.path().to_path_buf());
+    let svc = SkillAdminService::new(db, SkillSection::default(), root.path().to_path_buf(), None);
     for (slug, content) in contents {
         svc.create(
             tenant,

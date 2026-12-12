@@ -332,7 +332,7 @@ async fn disabled_section_zero_assembly() {
         enabled: false,
         ..SkillSection::default()
     };
-    let assembled = server_core::assemble_skill(&section, &db)
+    let assembled = server_core::assemble_skill(&section, &db, None)
         .await
         .unwrap_or_else(|e| panic!("disabled 装配不应报错: {e}"));
     assert!(
@@ -389,6 +389,7 @@ async fn enabled_section_wires_all_three() {
         db.as_ref().clone(),
         skill_enabled_section(&root),
         root.clone(),
+        None,
     );
     let slug = "serve-demo";
     preservice
@@ -439,7 +440,7 @@ async fn enabled_section_wires_all_three() {
     let db2 = connect_db(&temp_dsn("enabled-fn")).await;
     let root2 = temp_root("enabled-fn");
     let section2 = skill_enabled_section(&root2);
-    let assembly = server_core::assemble_skill(&section2, &db2)
+    let assembly = server_core::assemble_skill(&section2, &db2, None)
         .await
         .unwrap_or_else(|e| panic!("enabled 函数级装配不应报错: {e}"));
     let assembly = assembly.unwrap_or_else(|| panic!("enabled 装配应返回 Some(assembly)"));
@@ -514,7 +515,7 @@ async fn materialize_root_uncreatable_panics() {
     // 占位文件：物化根路径被普通文件占用（目录不可创建 = 不可写面）
     std::fs::write(&root, "occupied").unwrap_or_else(|e| panic!("占位文件写入失败: {e}"));
     let section = skill_enabled_section(&root);
-    let _ = server_core::assemble_skill(&section, &db).await;
+    let _ = server_core::assemble_skill(&section, &db, None).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +539,7 @@ async fn reconcile_write_failure_panics_when_enabled() {
         db.as_ref().clone(),
         skill_enabled_section(&root),
         root.clone(),
+        None,
     );
     svc.create(
         tenant,
@@ -560,7 +562,7 @@ async fn reconcile_write_failure_panics_when_enabled() {
     // 重启语义：同库重连 + 二次装配（reconcile 判 drifted → 重写失败 → panic）
     let db2 = connect_db(&dsn).await;
     let section = skill_enabled_section(&root);
-    let _ = server_core::assemble_skill(&section, &db2).await;
+    let _ = server_core::assemble_skill(&section, &db2, None).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -599,7 +601,7 @@ async fn empty_tenant_no_toolset_member() {
     let db = connect_db(&temp_dsn("empty-fn")).await;
     let root2 = temp_root("empty-fn");
     let section2 = skill_enabled_section(&root2);
-    let assembly = server_core::assemble_skill(&section2, &db)
+    let assembly = server_core::assemble_skill(&section2, &db, None)
         .await
         .unwrap_or_else(|e| panic!("空租户装配不应报错: {e}"));
     assert!(
@@ -627,7 +629,7 @@ async fn toolset_member_resolves_after_install() {
     let db = connect_db(&temp_dsn("reload")).await;
     let root = temp_root("reload");
     let section = skill_enabled_section(&root);
-    let assembly = server_core::assemble_skill(&section, &db)
+    let assembly = server_core::assemble_skill(&section, &db, None)
         .await
         .unwrap_or_else(|e| panic!("装配不应报错: {e}"));
     let assembly = assembly.unwrap_or_else(|| panic!("enabled 装配应返回 Some(assembly)"));

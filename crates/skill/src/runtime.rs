@@ -43,22 +43,22 @@ use uuid::Uuid;
 
 use crate::error::into_app_error;
 
-/// 装载 tenant 物化目录并组装 SkillToolset。
+/// 装载 team 物化目录并组装 SkillToolset（组织基座 Task 3.2：运行时索引按团队）。
 ///
-/// 空 tenant（零 skill / 目录不存在）→ `Ok(None)`——零 skill 零工具面，
+/// 空 team（零 skill / 目录不存在）→ `Ok(None)`——零 skill 零工具面，
 /// 不空挂三核心工具；非空 → `Some(Arc<dyn Toolset>)`（CombinedToolset
-/// member 形态，与 mcp toolset 装配同构——Task 5 消费）。
+/// member 形态，与 mcp toolset 装配同构——Task 5 / TeamToolsetSource 消费）。
 pub async fn build_skill_toolset(
     materialize_root: &Path,
-    tenant_id: Uuid,
+    team_id: Uuid,
     registry: Arc<dyn ToolRegistry>,
     cfg: &SkillSection,
 ) -> util::AppResult<Option<Arc<dyn Toolset>>> {
-    // 与 admin.rs tenant_dir 同构的布局消费点：{materialize_root}/{tenant_id}
-    let tenant_dir = materialize_root.join(tenant_id.to_string());
-    // root 与 extras 同传 tenant 目录（见模块头注发现规则定案）
-    let extras = [tenant_dir.clone()];
-    let index = load_skill_index_with_extras(&tenant_dir, &extras).map_err(into_app_error)?;
+    // 与 admin.rs team_dir 同构的布局消费点：{materialize_root}/{team_id}
+    let team_dir = materialize_root.join(team_id.to_string());
+    // root 与 extras 同传 team 目录（见模块头注发现规则定案）
+    let extras = [team_dir.clone()];
+    let index = load_skill_index_with_extras(&team_dir, &extras).map_err(into_app_error)?;
     if index.is_empty() {
         return Ok(None);
     }

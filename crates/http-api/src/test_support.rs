@@ -173,6 +173,7 @@ async fn minimal_inner() -> (Inner, Uuid) {
             db_for_approval.clone(),
             skill_cfg,
             skill_mat_root,
+            None,
         ))),
         #[cfg(feature = "attachments")]
         artifacts: Some(Arc::new(artifact::ArtifactService::new(

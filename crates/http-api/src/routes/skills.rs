@@ -36,7 +36,8 @@ pub struct SkillBody {
     pub enabled: Option<bool>,
 }
 
-/// 租户 skill 列表（wire SkillDto 摘要——无 content 全文）。
+/// 租户 skill 列表（wire SkillDto 摘要——无 content 全文）。列表按团队面
+///（组织基座 Task 3.2：团队是资源归属域；过渡期取默认团队——路径参数上线后取代）。
 pub async fn list(State(state): State<AppState>, Auth(p): Auth) -> Response {
     if let Some(resp) = require_perm(&state, &p, authz::perms::SKILL_MANAGE).await {
         return resp;
@@ -44,7 +45,11 @@ pub async fn list(State(state): State<AppState>, Auth(p): Auth) -> Response {
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id()); // 未编译/未装配：404 兜底（§1.3）
     };
-    match svc.list(p.tenant_id).await {
+    let team_id = match default_team(&state, p.tenant_id).await {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    match svc.list(team_id).await {
         Ok(items) => ok_json(items),
         Err(e) => error_response(e, &new_trace_id()),
     }
