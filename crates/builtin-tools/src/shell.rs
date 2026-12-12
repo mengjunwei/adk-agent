@@ -51,9 +51,16 @@ pub fn shell_tool(
         FunctionTool::new(
             "shell",
             // 跨工具路由住描述面：联网抓取走 web_fetch（沙箱内 curl 的 TLS 栈有
-            // 缺陷，勿引导模型撞墙）——通用纪律在系统提示，工具自述在此
+            // 缺陷，勿引导模型撞墙）——通用纪律在系统提示，工具自述在此。
+            // 对标 CC Bash（docs/prompts-comparison-2026-12-12.md G10）：专用工具
+            // 优先路由清单 + 超时默认 + cwd 口径，全部对真行为校准
             "Execute a shell command inside the sandbox (requires approval). \
-For fetching public web content use `web_fetch` instead of curl/wget.",
+IMPORTANT: avoid using this for file reading/searching/editing — prefer the dedicated \
+tools instead, they give the user a much better experience: read_file (NOT cat/head/tail), \
+glob_files (NOT find/dir), grep_files (NOT grep/rg/select-string), write_file/edit_file \
+(NOT echo/sed redirection). For fetching public web content use `web_fetch` instead of \
+curl/wget. Runs with cwd at the workspace root unless `cwd` is given; times out after \
+60 seconds unless `timeout_sec` is set.",
             move |_ctx: Arc<dyn ToolContext>, args: Value| {
                 let executor = executor.clone();
                 let governor = governor.clone();

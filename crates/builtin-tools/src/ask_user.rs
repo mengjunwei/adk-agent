@@ -45,7 +45,13 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "Ask the user a question and wait for their confirmation (triggers the approval flow). For a question with preset choices, pass `questions`: a JSON array string of {\"question\", \"header?\", \"options\": [{\"label\", \"description?\"}], \"allow_free_text?\"} objects — the UI renders radio options plus a free-text note."
+        // 对标 CC AskUserQuestion decision guidance（对比文档 G10）：仅在答案
+        // 改变下一步行动时才问——防模型把可自查的决策推给用户（真机高频坏习惯）
+        "Ask the user a question and wait for their confirmation (triggers the approval \
+flow). Only ask when the answer would change what you do next — resolve everything you \
+can yourself first. For a question with preset choices, pass `questions`: a JSON array \
+string of {\"question\", \"header?\", \"options\": [{\"label\", \"description?\"}], \
+\"allow_free_text?\"} objects — the UI renders radio options plus a free-text note."
     }
 
     /// 参数声明（schema 缺席时模型发空调用——question 落空串挂起无意义审批卡，
