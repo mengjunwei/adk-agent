@@ -38,6 +38,16 @@ async fn setup() -> AppResult<(db_core::Database, storage::ObjectStorage)> {
 async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     use sea_orm::Set;
     let tenant = uuid::Uuid::now_v7();
+    // teams.tenant_id FK→tenants——租户行先行
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set(format!("fork-test-{tenant}")),
+        brand_ref: Set(None),
+        created_at: Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .map_err(|e| util::AppError::Database(e.to_string()))?;
     let user = users::ActiveModel {
         id: Set(uuid::Uuid::now_v7()),
         tenant_id: Set(tenant),
