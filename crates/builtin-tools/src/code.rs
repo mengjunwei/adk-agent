@@ -430,11 +430,14 @@ truncated result means you should narrow the pattern or raise the limit.",
         let root = root.clone();
         let gov = governor.clone();
         out.push(Arc::new(
-            FunctionTool::new("grep_files", "Search file contents line by line with a regular \
+            FunctionTool::new(
+                "grep_files",
+                "Search file contents line by line with a regular \
 expression, optionally limited to files matching a glob (default \"**/*\"). Returns up to \
 `limit` matches (default 100) with path, line number and a 200-character snippet; a result \
 at the limit means the pattern was too broad — narrow the pattern or glob instead of \
-assuming these are all matches. Prefer this over running grep in the shell.", move |_ctx: Arc<dyn ToolContext>, args: Value| {
+assuming these are all matches. Prefer this over running grep in the shell.",
+                move |_ctx: Arc<dyn ToolContext>, args: Value| {
                 let root = root.clone();
                 let gov = gov.clone();
                 async move {
