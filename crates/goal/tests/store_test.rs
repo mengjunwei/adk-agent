@@ -736,7 +736,10 @@ async fn get_missing_returns_none() {
 #[tokio::test]
 async fn active_time_settles_on_pause_and_restarts_on_resume() {
     let (store, session) = setup("goal-time-settle").await;
-    let snap = match store.create(uid(TENANT), session, "时长计量目标", None).await {
+    let snap = match store
+        .create(uid(TENANT), session, "时长计量目标", None)
+        .await
+    {
         Ok(s) => s,
         Err(e) => panic!("create 失败：{e:?}"),
     };
@@ -801,7 +804,10 @@ async fn active_time_settles_on_pause_and_restarts_on_resume() {
 #[tokio::test]
 async fn active_time_settles_on_complete() {
     let (store, session) = setup("goal-time-complete").await;
-    let snap = match store.create(uid(TENANT), session, "完成即结账目标", None).await {
+    let snap = match store
+        .create(uid(TENANT), session, "完成即结账目标", None)
+        .await
+    {
         Ok(s) => s,
         Err(e) => panic!("create 失败：{e:?}"),
     };
@@ -867,9 +873,6 @@ async fn active_time_settles_on_budget_limited() {
         panic!("应落 budget_limited，实际 {}", limited.status);
     }
     if limited.time_used_seconds < 1 {
-        panic!(
-            "预算触顶结账应累计 ≥1s，实际 {}",
-            limited.time_used_seconds
-        );
+        panic!("预算触顶结账应累计 ≥1s，实际 {}", limited.time_used_seconds);
     }
 }

@@ -292,9 +292,7 @@ impl GrantsBook {
     ) -> AppResult<Uuid> {
         relation_rank(relation)?;
         if resource_type.trim().is_empty() || resource_type.len() > 32 {
-            return Err(AppError::Invalid(
-                "resource_type 长度须在 1..=32".into(),
-            ));
+            return Err(AppError::Invalid("resource_type 长度须在 1..=32".into()));
         }
         let id = Uuid::now_v7();
         db_entities::grants::ActiveModel {
@@ -414,7 +412,9 @@ impl GrantsBook {
         else {
             return Ok(None);
         };
-        let perms = self.role_codes(tenant_id, m.role_id, RoleScope::Tenant).await?;
+        let perms = self
+            .role_codes(tenant_id, m.role_id, RoleScope::Tenant)
+            .await?;
         Ok(Some(ScopeState {
             tenant_id,
             is_member: true,
@@ -441,15 +441,20 @@ impl GrantsBook {
             .map_err(db_err)?
         {
             is_member = true;
-            perms.extend(self.role_codes(team.tenant_id, m.role_id, RoleScope::Team).await?);
+            perms.extend(
+                self.role_codes(team.tenant_id, m.role_id, RoleScope::Team)
+                    .await?,
+            );
         }
-        if let Some(m) =
-            db_entities::tenant_members::Entity::find_by_id((team.tenant_id, user_id))
-                .one(self.db.conn())
-                .await
-                .map_err(db_err)?
+        if let Some(m) = db_entities::tenant_members::Entity::find_by_id((team.tenant_id, user_id))
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
         {
-            perms.extend(self.role_codes(team.tenant_id, m.role_id, RoleScope::Tenant).await?);
+            perms.extend(
+                self.role_codes(team.tenant_id, m.role_id, RoleScope::Tenant)
+                    .await?,
+            );
         }
         // 团队作用域只认团队级码（租户级角色持有的团队码对该租户下每个团队生效）
         perms.retain(|c| def(c).is_some_and(|d| d.scope == PermScope::Team));
@@ -532,8 +537,7 @@ mod tests {
     #[test]
     fn scope_state_codec_roundtrips() {
         let s = state(true, &["provider:read", "session:create"]);
-        let back = decode_ok(&encode(Some(&s)))
-            .unwrap_or_else(|| panic!("成员状态不得编成 none"));
+        let back = decode_ok(&encode(Some(&s))).unwrap_or_else(|| panic!("成员状态不得编成 none"));
         assert_eq!(back, s);
 
         let empty_member = state(true, &[]);
@@ -543,10 +547,14 @@ mod tests {
         assert!(back.perms.is_empty());
 
         let guest = state(false, &["provider:read"]);
-        let back = decode_ok(&encode(Some(&guest))).unwrap_or_else(|| panic!("非成员准入不得编成 none"));
+        let back =
+            decode_ok(&encode(Some(&guest))).unwrap_or_else(|| panic!("非成员准入不得编成 none"));
         assert!(!back.is_member);
 
-        assert!(decode_ok(&encode(None)).is_none(), "none 必须还原为不在作用域内");
+        assert!(
+            decode_ok(&encode(None)).is_none(),
+            "none 必须还原为不在作用域内"
+        );
     }
 
     /// 损坏的缓存值视同未命中，而不是被解析成某个状态。

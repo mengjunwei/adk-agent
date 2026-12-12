@@ -63,17 +63,17 @@ impl SchedulerDriver {
     pub async fn tick(&self, now: chrono::DateTime<chrono::Utc>) -> AppResult<TickReport> {
         const DUE_LIMIT: usize = 100;
         let mut report = TickReport::default();
-        let due = self
-            .schedules
-            .due(now, DUE_LIMIT)
-            .await
-            .map_err(|e| AppError::Upstream(format!("scheduler due 失败：{} {}", e.code, e.message)))?;
+        let due = self.schedules.due(now, DUE_LIMIT).await.map_err(|e| {
+            AppError::Upstream(format!("scheduler due 失败：{} {}", e.code, e.message))
+        })?;
         report.due_count = due.len();
 
         for s in &due {
             let due_at = s.next_fire_at.unwrap_or(now);
-            let plan = plan_fires(&s.spec, s.missed, due_at, now, DEFAULT_MISFIRE_GRACE)
-                .map_err(|e| AppError::Upstream(format!("schedule 计划失败：{} {}", e.code, e.message)))?;
+            let plan =
+                plan_fires(&s.spec, s.missed, due_at, now, DEFAULT_MISFIRE_GRACE).map_err(|e| {
+                    AppError::Upstream(format!("schedule 计划失败：{} {}", e.code, e.message))
+                })?;
 
             for fire in &plan.fire_times {
                 // run_for 产出 service 主体与幂等键（schedule:{id}:{RFC3339}）；

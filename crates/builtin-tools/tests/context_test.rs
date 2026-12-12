@@ -161,7 +161,10 @@ async fn measured_reads_seed_from_session_state() {
     assert_eq!(out["available"], true);
     assert_eq!(out["source"], "measured", "种子在位必须走 measured 口径");
     assert_eq!(out["used_tokens"], 42_620);
-    assert_eq!(out["window_tokens"], 200_000, "种子 window 优先（面板同源）");
+    assert_eq!(
+        out["window_tokens"], 200_000,
+        "种子 window 优先（面板同源）"
+    );
     assert_eq!(out["remaining_tokens"], 157_380);
     assert_eq!(out["near_limit"], false);
     assert!(out["hint"].is_null(), "远低于提示线不带 hint");

@@ -397,8 +397,16 @@ fn derive_stats_counts_both_row_shapes_and_current_tool() {
     assert!(stats.current_tool.is_none(), "全部配对应无当前工具");
     // diffStats：唯一 path 1、加 2、删 1（'+++' meta 行不计）
     assert_eq!(stats.diff_files, 1, "唯一 path 去重：{}", stats.diff_files);
-    assert_eq!(stats.diff_additions, 2, "加行计数：{}", stats.diff_additions);
-    assert_eq!(stats.diff_deletions, 1, "删行计数：{}", stats.diff_deletions);
+    assert_eq!(
+        stats.diff_additions, 2,
+        "加行计数：{}",
+        stats.diff_additions
+    );
+    assert_eq!(
+        stats.diff_deletions, 1,
+        "删行计数：{}",
+        stats.diff_deletions
+    );
 }
 
 #[test]
@@ -549,8 +557,8 @@ async fn subagent_tool_stats_covers_events_beyond_first_window() {
         .list(adk_core::RunFilter::default().session_id(launch.session_id()))
         .await
         .unwrap_or_default();
-    let record = SubagentRecord::from_runs(&launch, &child_runs)
-        .unwrap_or_else(|| panic!("record 应派生"));
+    let record =
+        SubagentRecord::from_runs(&launch, &child_runs).unwrap_or_else(|| panic!("record 应派生"));
 
     let stats = http_api::routes::subagents::subagent_tool_stats(&transcript, &record)
         .await

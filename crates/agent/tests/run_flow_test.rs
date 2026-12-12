@@ -273,7 +273,7 @@ async fn setup(
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
         // 无人值守 run store（Task 5）：本测试为 attended 路径，恒 None
         durable_runs: None,
-        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+        audit: None,           // 治理审计挂点（对账裁定项二）——测试形态旁路
         skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
     }
 }
@@ -697,7 +697,12 @@ async fn approval_bridge_waits_without_denying() {
     assert_eq!(left, 1, "等待行保留——REST approve 回填的寻址事实源");
     // 用户决定到达才返回
     store
-        .decide_by_call("call-t", tools::ApprovalDecision::Deny { reason: "危险命令".into() })
+        .decide_by_call(
+            "call-t",
+            tools::ApprovalDecision::Deny {
+                reason: "危险命令".into(),
+            },
+        )
         .await
         .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
     let decision = handle
@@ -1446,7 +1451,9 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
         );
     }
     assert!(
-        !recovery.iter().any(|r| r.kind == EventKind::APPROVAL_REQUESTED),
+        !recovery
+            .iter()
+            .any(|r| r.kind == EventKind::APPROVAL_REQUESTED),
         "恢复轮消费决定后不得二次停靠（二次 approval_requested = 决定未消费回归），实际 {kinds:?}"
     );
     llm::test_support::reset_default();
@@ -1483,7 +1490,9 @@ async fn run_with_held_session_lease_returns_conflict_4002() {
             &mut sink,
         )
         .await;
-    let err = res.err().unwrap_or_else(|| panic!("会话被占用时 run 必须失败"));
+    let err = res
+        .err()
+        .unwrap_or_else(|| panic!("会话被占用时 run 必须失败"));
     let env: util::ErrorEnvelope = (&err).into();
     assert_eq!(
         env.code,

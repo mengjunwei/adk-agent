@@ -356,10 +356,7 @@ async fn count_sessions(fx: &Fixture) -> usize {
         .query_all_raw(Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Sqlite,
             "SELECT id FROM sessions WHERE tenant_id = ?1 AND owner_user_id = ?2",
-            [
-                Value::Uuid(Some(fx.tenant)),
-                Value::Uuid(Some(fx.user)),
-            ],
+            [Value::Uuid(Some(fx.tenant)), Value::Uuid(Some(fx.user))],
         ))
         .await
         .unwrap_or_else(|e| panic!("sessions 行数查询失败: {e}"));
@@ -1517,11 +1514,7 @@ async fn start_strips_cost_cap_for_unpriced_models() {
                     parent_of(&fx),
                     SubagentRequest::new("带成本上限任务")
                         .with_name("cost-cap-probe")
-                        .with_budget(
-                            RunBudget::new()
-                                .max_model_calls(5)
-                                .max_cost_usd(2.0),
-                        ),
+                        .with_budget(RunBudget::new().max_model_calls(5).max_cost_usd(2.0)),
                 )
                 .with_tracker(tracker.clone()),
             )
@@ -1535,7 +1528,8 @@ async fn start_strips_cost_cap_for_unpriced_models() {
         "cost cap 必须被剥除（无定价模型 cost unknown 硬拒根修）：{budget}"
     );
     assert_eq!(
-        budget["maxModelCalls"], json!(5),
+        budget["maxModelCalls"],
+        json!(5),
         "调用数上限保留（预算仍有非成本约束）"
     );
 }

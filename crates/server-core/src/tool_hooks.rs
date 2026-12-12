@@ -70,11 +70,7 @@ impl Tool for HookedTool {
 
     forward_tool_surface!();
 
-    async fn execute(
-        &self,
-        ctx: Arc<dyn ToolContext>,
-        args: Value,
-    ) -> adk_core::Result<Value> {
+    async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
         for h in &self.pre {
             match run_hook(&h.command, Duration::from_secs(h.timeout_sec.max(1))).await {
                 Ok(()) => {}
@@ -231,10 +227,7 @@ mod tests {
         fn set_actions(&self, a: adk_core::EventActions) {
             *self.actions.lock().unwrap_or_else(|p| p.into_inner()) = a;
         }
-        async fn search_memory(
-            &self,
-            _q: &str,
-        ) -> adk_core::Result<Vec<adk_core::MemoryEntry>> {
+        async fn search_memory(&self, _q: &str) -> adk_core::Result<Vec<adk_core::MemoryEntry>> {
             Ok(vec![])
         }
     }
@@ -320,7 +313,11 @@ mod tests {
             post: vec![spec("post_tool", "exit 4".into(), true)], // post 恒不阻断
         };
         let out = tool.execute(ctx(), serde_json::json!({})).await;
-        assert!(out.is_ok(), "fail_closed=false 与 post 失败不得阻断：{:?}", out.err());
+        assert!(
+            out.is_ok(),
+            "fail_closed=false 与 post 失败不得阻断：{:?}",
+            out.err()
+        );
         assert!(fired.load(Ordering::SeqCst), "工具须照常执行");
     }
 

@@ -129,10 +129,7 @@ async fn events_stream_delivers_published_frames_and_isolates_channels() {
         )
         .await;
     let none = next_frame(&mut stream, 1).await;
-    assert!(
-        none.is_none(),
-        "跨会话事件不应串流：{none:?}"
-    );
+    assert!(none.is_none(), "跨会话事件不应串流：{none:?}");
 
     // 本会话注入工具事件——实时下发（分屏面板增量源）
     let _ = st

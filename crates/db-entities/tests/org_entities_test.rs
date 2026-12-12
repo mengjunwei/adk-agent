@@ -66,7 +66,10 @@ async fn org_entities_roundtrip() {
         .await
         .unwrap_or_else(|e| panic!("读取 teams 失败: {e}"))
         .unwrap_or_else(|| panic!("teams 行不存在"));
-    assert_eq!((got.name.as_str(), got.tenant_id, got.created_by), ("平台组", tenant, user));
+    assert_eq!(
+        (got.name.as_str(), got.tenant_id, got.created_by),
+        ("平台组", tenant, user)
+    );
     assert!(got.archived_at.is_none());
 
     // roles 新列
@@ -88,7 +91,10 @@ async fn org_entities_roundtrip() {
         .await
         .unwrap_or_else(|e| panic!("读取 roles 失败: {e}"))
         .unwrap_or_else(|| panic!("roles 行不存在"));
-    assert_eq!((got.code.as_str(), got.scope, got.builtin), ("team_admin", 2, true));
+    assert_eq!(
+        (got.code.as_str(), got.scope, got.builtin),
+        ("team_admin", 2, true)
+    );
 
     // perm_items 新列（用目录外的码——迁移已播种全部目录码，会撞唯一键）
     let perm = Uuid::now_v7();
@@ -196,7 +202,10 @@ async fn org_entities_roundtrip() {
         .await
         .unwrap_or_else(|e| panic!("读取 llm_providers 失败: {e}"))
         .unwrap_or_else(|| panic!("llm_providers 行不存在"));
-    assert_eq!((got.team_id, got.visibility, got.owner_user_id), (team, 1, user));
+    assert_eq!(
+        (got.team_id, got.visibility, got.owner_user_id),
+        (team, 1, user)
+    );
 }
 
 #[tokio::test]
@@ -210,5 +219,8 @@ async fn session_requires_team_at_db_level() {
         Uuid::now_v7()
     );
     let res = db.conn().execute_unprepared(&sql).await;
-    assert!(res.is_err(), "缺 team_id 的会话插入必须被库层 NOT NULL 拒绝");
+    assert!(
+        res.is_err(),
+        "缺 team_id 的会话插入必须被库层 NOT NULL 拒绝"
+    );
 }

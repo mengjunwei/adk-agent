@@ -19,8 +19,11 @@ async fn setup() -> util::AppResult<(db_core::Database, storage::ObjectStorage)>
 
 async fn seed_session(db: &db_core::Database) -> util::AppResult<uuid::Uuid> {
     use sea_orm::Set;
-    let db_entities::fixtures::Org { tenant, owner, team } =
-        db_entities::fixtures::seed_org_new(db.conn(), false).await;
+    let db_entities::fixtures::Org {
+        tenant,
+        owner,
+        team,
+    } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
     let sid = uuid::Uuid::now_v7();
     sessions::ActiveModel {
         id: Set(sid),

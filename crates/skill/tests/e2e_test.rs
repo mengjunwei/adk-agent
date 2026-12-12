@@ -196,8 +196,11 @@ async fn base_setup() -> (
 ) {
     let root = tempfile::tempdir().unwrap_or_else(|e| panic!("物化临时目录创建失败: {e}"));
     let db = connect_db(root.path()).await;
-    let db_entities::fixtures::Org { tenant, owner, team } =
-        db_entities::fixtures::seed_org_new(db.conn(), false).await;
+    let db_entities::fixtures::Org {
+        tenant,
+        owner,
+        team,
+    } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
     let svc = SkillAdminService::new(
         db.clone(),
         SkillSection::default(),

@@ -47,9 +47,11 @@ pub(crate) async fn default_team(
     state: &crate::AppState,
     tenant_id: uuid::Uuid,
 ) -> Result<uuid::Uuid, axum::response::Response> {
-    state.org.default_team_of(tenant_id).await.map_err(|e| {
-        crate::error_map::error_response(e, &crate::error_map::new_trace_id())
-    })
+    state
+        .org
+        .default_team_of(tenant_id)
+        .await
+        .map_err(|e| crate::error_map::error_response(e, &crate::error_map::new_trace_id()))
 }
 
 /// DbErr → AppError 统一映射（auth.rs/sessions.rs 同款惯例；db-core 不提供 map_db_err）。

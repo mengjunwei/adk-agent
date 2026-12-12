@@ -415,43 +415,62 @@ pub fn code_tools(
         let root = root.clone();
         let gov = governor.clone();
         out.push(Arc::new(
-            FunctionTool::new("grep_files", "Search file contents in the workspace with a regular expression.", move |_ctx: Arc<dyn ToolContext>, args: Value| {
-                let root = root.clone();
-                let gov = gov.clone();
-                async move {
-                    let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or_default();
-                    let re = regex::Regex::new(pattern).map_err(|e| crate::err::input_err(e.to_string()))?;
-                    let sub = args.get("glob").and_then(|v| v.as_str()).unwrap_or("**/*");
-                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-                    let mut hits = Vec::new();
-                    let full = glob_pattern(&root, sub);
-                    let canon_root = root.canonicalize().ok();
-                    for entry in glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))? {
-                        let Ok(p) = entry else { continue };
-                        if !p.is_file() { continue; }
-                        // 前置校验：`..` 穿越的遍历结果不读、不回显（strip_prefix 兜不住字面 `..`）
-                        if !within_root(&root, &p, canon_root.as_deref()) { continue; }
-                        let Ok(text) = std::fs::read_to_string(&p) else { continue };
-                        for (i, line) in text.lines().enumerate() {
-                            if re.is_match(line) {
-                                let governed = gov.govern(line);
-                                hits.push(json!({
-                                    "path": gov.govern(
-                                        relativize(&root, &p, canon_root.as_deref())
-                                            .map(|rel| rel.to_string_lossy().to_string())
-                                            .unwrap_or_default()
-                                            .as_str(),
-                                    ),
-                                    "line": i + 1,
-                                    "text": governed.chars().take(200).collect::<String>(),
-                                }));
-                                if hits.len() >= limit { return Ok(json!({ "matches": hits })); }
+            FunctionTool::new(
+                "grep_files",
+                "Search file contents in the workspace with a regular expression.",
+                move |_ctx: Arc<dyn ToolContext>, args: Value| {
+                    let root = root.clone();
+                    let gov = gov.clone();
+                    async move {
+                        let pattern = args
+                            .get("pattern")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let re = regex::Regex::new(pattern)
+                            .map_err(|e| crate::err::input_err(e.to_string()))?;
+                        let sub = args.get("glob").and_then(|v| v.as_str()).unwrap_or("**/*");
+                        let limit =
+                            args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                        let mut hits = Vec::new();
+                        let full = glob_pattern(&root, sub);
+                        let canon_root = root.canonicalize().ok();
+                        for entry in
+                            glob::glob(&full).map_err(|e| crate::err::input_err(e.to_string()))?
+                        {
+                            let Ok(p) = entry else { continue };
+                            if !p.is_file() {
+                                continue;
+                            }
+                            // 前置校验：`..` 穿越的遍历结果不读、不回显（strip_prefix 兜不住字面 `..`）
+                            if !within_root(&root, &p, canon_root.as_deref()) {
+                                continue;
+                            }
+                            let Ok(text) = std::fs::read_to_string(&p) else {
+                                continue;
+                            };
+                            for (i, line) in text.lines().enumerate() {
+                                if re.is_match(line) {
+                                    let governed = gov.govern(line);
+                                    hits.push(json!({
+                                        "path": gov.govern(
+                                            relativize(&root, &p, canon_root.as_deref())
+                                                .map(|rel| rel.to_string_lossy().to_string())
+                                                .unwrap_or_default()
+                                                .as_str(),
+                                        ),
+                                        "line": i + 1,
+                                        "text": governed.chars().take(200).collect::<String>(),
+                                    }));
+                                    if hits.len() >= limit {
+                                        return Ok(json!({ "matches": hits }));
+                                    }
+                                }
                             }
                         }
+                        Ok(json!({ "matches": hits }))
                     }
-                    Ok(json!({ "matches": hits }))
-                }
-            })
+                },
+            )
             .with_read_only(true)
             .with_concurrency_safe(true)
             .with_effect(ToolEffect::ReadOnly)

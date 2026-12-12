@@ -620,7 +620,10 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
         panic!("SubagentRunning 等待超时");
     });
     assert_eq!(running_seen.id, sa_id);
-    assert_eq!(running_seen.status, "running", "claim 后快照派生自 runs Running 态");
+    assert_eq!(
+        running_seen.status, "running",
+        "claim 后快照派生自 runs Running 态"
+    );
     assert_eq!(running_seen.parent_session_id, parent_session.to_string());
 
     // bus 收 SubagentFinished（父会话频道——快照字段断言）

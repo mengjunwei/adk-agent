@@ -80,10 +80,7 @@ pub async fn create(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    match svc
-        .upsert(p.tenant_id, team_id, p.user_id, input)
-        .await
-    {
+    match svc.upsert(p.tenant_id, team_id, p.user_id, input).await {
         Ok(id) => ok_json(serde_json::json!({ "id": id.to_string() })),
         Err(e) => error_response(e, &new_trace_id()),
     }

@@ -72,7 +72,7 @@ impl MigrationTrait for Migration {
 ///
 /// 语句合并为**单次** `execute_unprepared`（raw_sql 多语句脚本、单连接跑完）：
 /// 拆开逐条执行时会命中连接池多连接——DROP TABLE 在连接 A 提交后，RENAME 在
-/// 连接 B 上仍见到旧表名（schema 快照滞后），报 "already another table ... 
+/// 连接 B 上仍见到旧表名（schema 快照滞后），报 "already another table ...
 /// session_events"（真机迁移失败教训）。
 async fn rebuild_sqlite(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     let script = concat!(

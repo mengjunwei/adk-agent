@@ -58,12 +58,19 @@ async fn bootstrap_is_idempotent() {
         .all(db.conn())
         .await
         .unwrap_or_default();
-    assert_eq!(roles.len(), authz::perms::BUILTIN_ROLES.len(), "四个内置角色就位");
+    assert_eq!(
+        roles.len(),
+        authz::perms::BUILTIN_ROLES.len(),
+        "四个内置角色就位"
+    );
     let role_perms = db_entities::role_permissions::Entity::find()
         .all(db.conn())
         .await
         .unwrap_or_default();
-    let expected: usize = authz::perms::BUILTIN_ROLES.iter().map(|r| r.perms.len()).sum();
+    let expected: usize = authz::perms::BUILTIN_ROLES
+        .iter()
+        .map(|r| r.perms.len())
+        .sum();
     assert_eq!(role_perms.len(), expected, "内置角色各持其权限集");
     // 首个管理员：租户管理员 + 默认团队的团队管理员
     let tenant_members = db_entities::tenant_members::Entity::find()

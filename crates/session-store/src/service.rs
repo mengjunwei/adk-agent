@@ -11,11 +11,11 @@ use std::collections::HashMap;
 
 use adk_core::{AdkError, AdkIdentity, ErrorCategory, ErrorComponent, Event};
 use adk_session::{CreateRequest, DeleteRequest, GetRequest, ListRequest, Session, SessionService};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, TransactionTrait,
 };
-use sea_orm::sea_query::Expr;
 use util::{AppError, AppResult};
 use uuid::Uuid;
 

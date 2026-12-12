@@ -11,8 +11,8 @@ use crate::perms::{self, PermKind, RoleScope};
 use chrono::{DateTime, Utc};
 use db_entities::{role_permissions, roles, team_members, tenant_members};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -108,7 +108,12 @@ impl OrgService {
     /// 把用户设为租户管理员：加入租户（`tenant_admin`）并成为默认团队的团队管理员
     /// （默认团队不存在则补建）。引导（bootstrap / 桌面配对）用；已是租户成员时拒绝，
     /// 调整既有成员的角色走 [`Self::set_tenant_member_role`]。原子，提交后失效缓存。
-    pub async fn grant_tenant_admin(&self, tenant_id: Uuid, user_id: Uuid, actor: Uuid) -> AppResult<()> {
+    pub async fn grant_tenant_admin(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+        actor: Uuid,
+    ) -> AppResult<()> {
         let txn = self.db.conn().begin().await.map_err(db_err)?;
         let result = async {
             assert_tenant(&txn, tenant_id).await?;
@@ -166,11 +171,9 @@ impl OrgService {
         match insert_team(conn, tenant_id, DEFAULT_TEAM_NAME, actor).await {
             Ok(team) => Ok(team),
             // 并发下另一请求可能已建：以库内为准
-            Err(_) => {
-                find_team_by_name(conn, tenant_id, DEFAULT_TEAM_NAME)
-                    .await?
-                    .ok_or(AppError::NotFound)
-            }
+            Err(_) => find_team_by_name(conn, tenant_id, DEFAULT_TEAM_NAME)
+                .await?
+                .ok_or(AppError::NotFound),
         }
     }
 
@@ -379,7 +382,10 @@ impl OrgService {
         require_level(&role, RoleScope::Team)?;
         assert_active_user(conn, user_id).await?;
         assert_active_user(conn, actor).await?;
-        if tenant_member_row(conn, team.tenant_id, user_id).await?.is_none() {
+        if tenant_member_row(conn, team.tenant_id, user_id)
+            .await?
+            .is_none()
+        {
             return Err(AppError::Org(
                 ErrorCode::ORG_NOT_TENANT_MEMBER,
                 "成员必须先属于该租户".into(),
@@ -460,7 +466,11 @@ impl OrgService {
 
     // ---- 角色 ----
 
-    pub async fn list_roles(&self, tenant_id: Uuid, scope: Option<RoleScope>) -> AppResult<Vec<RoleRow>> {
+    pub async fn list_roles(
+        &self,
+        tenant_id: Uuid,
+        scope: Option<RoleScope>,
+    ) -> AppResult<Vec<RoleRow>> {
         let mut query = roles::Entity::find().filter(roles::Column::TenantId.eq(tenant_id));
         if let Some(scope) = scope {
             query = query.filter(roles::Column::Scope.eq(scope.code()));
@@ -727,7 +737,11 @@ fn require_level(role: &roles::Model, level: RoleScope) -> AppResult<()> {
     }))
 }
 
-fn perms_of_kind(by_role: &HashMap<Uuid, Vec<String>>, role_id: Uuid, kind: PermKind) -> Vec<String> {
+fn perms_of_kind(
+    by_role: &HashMap<Uuid, Vec<String>>,
+    role_id: Uuid,
+    kind: PermKind,
+) -> Vec<String> {
     by_role
         .get(&role_id)
         .map(|codes| {
@@ -775,7 +789,11 @@ async fn find_role_by_code<C: ConnectionTrait>(
         .map_err(db_err)
 }
 
-async fn role_by_code<C: ConnectionTrait>(conn: &C, tenant_id: Uuid, code: &str) -> AppResult<roles::Model> {
+async fn role_by_code<C: ConnectionTrait>(
+    conn: &C,
+    tenant_id: Uuid,
+    code: &str,
+) -> AppResult<roles::Model> {
     find_role_by_code(conn, tenant_id, code)
         .await?
         .ok_or(AppError::NotFound)
@@ -844,7 +862,10 @@ async fn team_of_tenant<C: ConnectionTrait>(
 }
 
 /// 团队必须存在且未归档（归档团队不可进入，等同不存在）。
-async fn active_team<C: ConnectionTrait>(conn: &C, team_id: Uuid) -> AppResult<db_entities::teams::Model> {
+async fn active_team<C: ConnectionTrait>(
+    conn: &C,
+    team_id: Uuid,
+) -> AppResult<db_entities::teams::Model> {
     find_team(conn, team_id)
         .await?
         .filter(|team| team.archived_at.is_none())
@@ -941,10 +962,7 @@ async fn assert_not_last_tenant_admin<C: ConnectionTrait>(
 }
 
 /// 租户里任一管理员（优先），否则最早的成员；没有任何成员返回 None。
-async fn tenant_admin_of<C: ConnectionTrait>(
-    conn: &C,
-    tenant_id: Uuid,
-) -> AppResult<Option<Uuid>> {
+async fn tenant_admin_of<C: ConnectionTrait>(conn: &C, tenant_id: Uuid) -> AppResult<Option<Uuid>> {
     let members = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .order_by_asc(tenant_members::Column::CreatedAt)
@@ -1047,7 +1065,10 @@ async fn assign_tenant_admin<C: ConnectionTrait>(
 /// 播种四个内置角色及其权限集（幂等：已存在的 code 跳过）。
 async fn seed_builtin_roles<C: ConnectionTrait>(conn: &C, tenant_id: Uuid) -> AppResult<()> {
     for def in perms::BUILTIN_ROLES {
-        if find_role_by_code(conn, tenant_id, def.code).await?.is_some() {
+        if find_role_by_code(conn, tenant_id, def.code)
+            .await?
+            .is_some()
+        {
             continue;
         }
         let role = roles::ActiveModel {
@@ -1101,15 +1122,14 @@ async fn member_rows<C: ConnectionTrait>(
     }
     let user_ids: Vec<Uuid> = members.iter().map(|m| m.0).collect();
     let role_ids: Vec<Uuid> = members.iter().map(|m| m.1).collect();
-    let users: HashMap<Uuid, db_entities::users::Model> =
-        db_entities::users::Entity::find()
-            .filter(db_entities::users::Column::Id.is_in(user_ids))
-            .all(conn)
-            .await
-            .map_err(db_err)?
-            .into_iter()
-            .map(|u| (u.id, u))
-            .collect();
+    let users: HashMap<Uuid, db_entities::users::Model> = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Id.is_in(user_ids))
+        .all(conn)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|u| (u.id, u))
+        .collect();
     let roles_by_id: HashMap<Uuid, roles::Model> = roles::Entity::find()
         .filter(roles::Column::Id.is_in(role_ids))
         .all(conn)

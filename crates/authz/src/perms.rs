@@ -307,10 +307,7 @@ pub fn builtin_role(code: &str) -> Option<&'static BuiltinRole> {
 
 /// 播种权限目录（幂等）：补缺失的码、纠正 kind 不符的既有行。
 pub async fn seed_perm_items<C: ConnectionTrait>(conn: &C) -> AppResult<()> {
-    let rows = perm_items::Entity::find()
-        .all(conn)
-        .await
-        .map_err(db_err)?;
+    let rows = perm_items::Entity::find().all(conn).await.map_err(db_err)?;
     for d in CATALOG {
         match rows.iter().find(|m| m.code == d.code) {
             None => {

@@ -21,8 +21,7 @@ async fn migrated_db() -> db_core::Database {
 }
 
 fn builtin(code: &str) -> perms::BuiltinRole {
-    *perms::builtin_role(code)
-        .unwrap_or_else(|| panic!("内置角色 {code} 必须存在"))
+    *perms::builtin_role(code).unwrap_or_else(|| panic!("内置角色 {code} 必须存在"))
 }
 
 fn sorted(mut codes: Vec<&str>) -> Vec<&str> {
@@ -40,7 +39,10 @@ fn catalog_has_no_duplicates_and_well_formed() {
     assert_eq!(total, 30, "平台 5 + 租户 10 + 团队 15");
     for d in perms::CATALOG {
         let mut parts = d.code.split(':');
-        let (domain, action) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        let (domain, action) = (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        );
         assert!(
             !domain.is_empty() && !action.is_empty() && parts.next().is_none(),
             "码必须是「域:动作」二段式：{}",
@@ -89,14 +91,23 @@ fn builtin_role_codes_valid() {
 fn role_may_hold_follows_scope() {
     use perms::RoleScope;
     // 平台码任何角色都不可持有
-    assert!(!perms::role_may_hold(RoleScope::Tenant, perms::TENANT_MANAGE));
+    assert!(!perms::role_may_hold(
+        RoleScope::Tenant,
+        perms::TENANT_MANAGE
+    ));
     assert!(!perms::role_may_hold(RoleScope::Team, perms::USER_MANAGE));
     assert!(!perms::role_may_hold(RoleScope::Team, perms::MENU_PLATFORM));
     // 租户级角色：租户码 + 团队码
     assert!(perms::role_may_hold(RoleScope::Tenant, perms::TEAM_MANAGE));
-    assert!(perms::role_may_hold(RoleScope::Tenant, perms::PROVIDER_MANAGE));
+    assert!(perms::role_may_hold(
+        RoleScope::Tenant,
+        perms::PROVIDER_MANAGE
+    ));
     // 团队级角色：只能持团队码
-    assert!(perms::role_may_hold(RoleScope::Team, perms::PROVIDER_MANAGE));
+    assert!(perms::role_may_hold(
+        RoleScope::Team,
+        perms::PROVIDER_MANAGE
+    ));
     assert!(!perms::role_may_hold(RoleScope::Team, perms::MEMBER_MANAGE));
     assert!(!perms::role_may_hold(RoleScope::Team, perms::MENU_TEAMS));
     // 目录外的码一律不可持有
@@ -121,7 +132,10 @@ fn team_member_preset_is_exact() {
             "menu:sessions",
         ])
     );
-    assert!(builtin("tenant_member").perms.is_empty(), "租户成员是无权限的基础角色");
+    assert!(
+        builtin("tenant_member").perms.is_empty(),
+        "租户成员是无权限的基础角色"
+    );
 }
 
 #[test]
@@ -134,7 +148,10 @@ fn tenant_admin_covers_every_non_platform_code_and_team_admin_every_team_code() 
             .map(|d| d.code)
             .collect(),
     );
-    assert_eq!(tenant_admin, non_platform, "租户管理员 = 全部租户级码 + 全部团队级码");
+    assert_eq!(
+        tenant_admin, non_platform,
+        "租户管理员 = 全部租户级码 + 全部团队级码"
+    );
 
     let team_admin = sorted(builtin("team_admin").perms.to_vec());
     let team_codes = sorted(
@@ -156,10 +173,7 @@ async fn migration_seed_equals_catalog_and_rust_seed_is_idempotent() {
         .all(db.conn())
         .await
         .unwrap_or_else(|e| panic!("读取 perm_items 失败: {e}"));
-    let mut from_db: Vec<(String, i16)> = rows
-        .iter()
-        .map(|m| (m.code.clone(), m.kind))
-        .collect();
+    let mut from_db: Vec<(String, i16)> = rows.iter().map(|m| (m.code.clone(), m.kind)).collect();
     from_db.sort();
     let mut from_catalog: Vec<(String, i16)> = perms::CATALOG
         .iter()
@@ -203,7 +217,8 @@ async fn rust_seed_repairs_kind_and_adds_missing() {
         .unwrap_or_else(|| panic!("行不存在"))
         .into_active_model();
     wrong.kind = sea_orm::Set(2);
-    wrong.update(db.conn())
+    wrong
+        .update(db.conn())
         .await
         .unwrap_or_else(|e| panic!("更新失败: {e}"));
 
@@ -212,15 +227,20 @@ async fn rust_seed_repairs_kind_and_adds_missing() {
         .unwrap_or_else(|e| panic!("播种失败: {e}"));
 
     let rows = db_entities::perm_items::Entity::find()
-        .filter(db_entities::perm_items::Column::Code.is_in([
-            perms::MENU_TEAM_MEMBERS,
-            perms::MENU_SESSIONS,
-        ]))
+        .filter(
+            db_entities::perm_items::Column::Code
+                .is_in([perms::MENU_TEAM_MEMBERS, perms::MENU_SESSIONS]),
+        )
         .all(db.conn())
         .await
         .unwrap_or_else(|e| panic!("查询失败: {e}"));
     assert_eq!(rows.len(), 2, "缺失的码必须补种");
     for m in rows {
-        assert_eq!(m.kind, perms::PermKind::Menu.code(), "{} 的 kind 必须被纠正", m.code);
+        assert_eq!(
+            m.kind,
+            perms::PermKind::Menu.code(),
+            "{} 的 kind 必须被纠正",
+            m.code
+        );
     }
 }

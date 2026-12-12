@@ -300,8 +300,8 @@ fn fast_cfg(worker_id: &str) -> GoalWorkerConfig {
         activity_hook: None,
         event_forwarder: None,
         approval_service: None,
-            audit: None,
-            verify_every_rounds: 0, // F1 goal 校验轮（0 = 禁用——测试既有行为）
+        audit: None,
+        verify_every_rounds: 0, // F1 goal 校验轮（0 = 禁用——测试既有行为）
     }
 }
 

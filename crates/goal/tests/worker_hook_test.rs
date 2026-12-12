@@ -163,8 +163,8 @@ fn make_worker(
         activity_hook: Some(hook),
         event_forwarder: None,
         approval_service: None,
-            audit: None,
-            verify_every_rounds: 0, // F1 goal 校验轮（0 = 禁用——测试既有行为）
+        audit: None,
+        verify_every_rounds: 0, // F1 goal 校验轮（0 = 禁用——测试既有行为）
     };
     GoalWorker::new(
         runs.clone() as Arc<dyn DurableRunStore>,
@@ -250,9 +250,7 @@ async fn seed_identity(db: &db_core::Database) {
             "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
              VALUES (?, ?, ?, ?, ?)",
             vec![
-                sea_orm::Value::Uuid(Some(
-                    uuid::Uuid::parse_str(HOOK_TEAM).unwrap_or_default(),
-                )),
+                sea_orm::Value::Uuid(Some(uuid::Uuid::parse_str(HOOK_TEAM).unwrap_or_default())),
                 sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("默认团队".into())),
                 sea_orm::Value::Uuid(Some(owner)),

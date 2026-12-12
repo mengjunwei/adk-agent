@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use adk_core::{EventActions, ToolContext};
-use builtin_tools::todos::{write_todos_tool, update_todo_tool};
+use builtin_tools::todos::{update_todo_tool, write_todos_tool};
 use serde_json::{Value, json};
 
 /// 内存 State 实现（update_todo 读清单用）。
@@ -15,7 +15,11 @@ struct MemState {
 
 impl adk_core::State for MemState {
     fn get(&self, key: &str) -> Option<Value> {
-        self.map.lock().unwrap_or_else(|p| p.into_inner()).get(key).cloned()
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned()
     }
     fn set(&mut self, key: String, value: Value) {
         self.map
@@ -129,7 +133,11 @@ async fn write_todos_assigns_ids_and_deltas_state() {
     // state_delta 落清单（runner 即时应用 + 重放持久化的通道）
     let delta = ctx.delta_todos();
     assert_eq!(delta["revision"], 1);
-    assert_eq!(delta["items"].as_array().map(Vec::len), Some(2), "delta 带全表");
+    assert_eq!(
+        delta["items"].as_array().map(Vec::len),
+        Some(2),
+        "delta 带全表"
+    );
 }
 
 #[tokio::test]
@@ -160,7 +168,10 @@ async fn write_todos_rejects_bad_input() {
     assert!(err.contains("id 重复"), "重复 id 须拒：{err}");
     // 非法 status
     let err = tool
-        .execute(ctx, json!({ "items": [{ "content": "x", "status": "doing" }] }))
+        .execute(
+            ctx,
+            json!({ "items": [{ "content": "x", "status": "doing" }] }),
+        )
         .await
         .err()
         .map(|e| e.to_string())
@@ -198,7 +209,10 @@ async fn update_todo_patches_item_by_id() {
     assert_eq!(out["items"][0]["content"], "读文档", "未给出的字段不动");
     assert_eq!(out["items"][1]["status"], "pending", "其他项不动");
     let delta = ctx.delta_todos();
-    assert_eq!(delta["items"][0]["status"], "in_progress", "delta 含改后全表");
+    assert_eq!(
+        delta["items"][0]["status"], "in_progress",
+        "delta 含改后全表"
+    );
 }
 
 #[test]

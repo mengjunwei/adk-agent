@@ -1352,7 +1352,11 @@ async fn goal_complete_prefix_stops_chain() {
     }
     if let Err(e) = rig
         .lifecycle
-        .on_finished(&c, &RunEnd::Completed(json!({ "text": "GOAL_COMPLETE: 目标已达成，无待办事项" })), 30)
+        .on_finished(
+            &c,
+            &RunEnd::Completed(json!({ "text": "GOAL_COMPLETE: 目标已达成，无待办事项" })),
+            30,
+        )
         .await
     {
         panic!("on_finished 失败：{e}");
@@ -1370,10 +1374,7 @@ async fn goal_complete_prefix_stops_chain() {
         .filter(|r| r.idempotency_key.as_deref() != Some(format!("goal:{goal_id}:1").as_str()))
         .count();
     if extra != 0 {
-        panic!(
-            "GOAL_COMPLETE 宣告后不应续跑入队，实际 {} 条新 run",
-            extra
-        );
+        panic!("GOAL_COMPLETE 宣告后不应续跑入队，实际 {} 条新 run", extra);
     }
     // 推送面：complete 快照推送（GoalBar 收敛红条之外的正常终态）
     let updates = rig.updates.snapshot();
@@ -1452,10 +1453,7 @@ async fn goal_complete_bold_lowercase_variant_stops_chain() {
     }
     let goal = rig.goal(&goal_id).await;
     if goal.status != "complete" {
-        panic!(
-            "加粗小写变体宣告后应落 complete，实际 {}",
-            goal.status
-        );
+        panic!("加粗小写变体宣告后应落 complete，实际 {}", goal.status);
     }
 }
 
@@ -1491,17 +1489,18 @@ async fn ordinary_completion_text_does_not_stop_chain() {
     }
     if let Err(e) = rig
         .lifecycle
-        .on_finished(&c, &RunEnd::Completed(json!({ "text": "All tasks complete — no action needed." })), 10)
+        .on_finished(
+            &c,
+            &RunEnd::Completed(json!({ "text": "All tasks complete — no action needed." })),
+            10,
+        )
         .await
     {
         panic!("on_finished 失败：{e}");
     }
     let goal = rig.goal(&goal_id).await;
     if goal.status != "active" {
-        panic!(
-            "无协议前缀的完成文本不应停链，实际 {}",
-            goal.status
-        );
+        panic!("无协议前缀的完成文本不应停链，实际 {}", goal.status);
     }
     let queued = rig.runs_in_state(RunState::Queued).await;
     let next = queued
@@ -1526,11 +1525,7 @@ async fn clear_goal_deletes_row_and_cancels_in_flight_runs() {
     let goal_id = snap.goal_id.clone();
 
     // 首轮 Queued 在途：清除后行消亡 + 在途轮带 cancel_requested
-    let deleted = match rig
-        .lifecycle
-        .clear_goal(rig.tenant, session)
-        .await
-    {
+    let deleted = match rig.lifecycle.clear_goal(rig.tenant, session).await {
         Ok(d) => d,
         Err(e) => panic!("clear_goal 失败：{e}"),
     };
@@ -1583,7 +1578,9 @@ async fn clear_goal_deletes_row_and_cancels_in_flight_runs() {
 async fn goal_complete_store_error_falls_through_to_continuation() {
     let rig = Rig::new(Vec::new()).await;
     let session = Uuid::now_v7();
-    let snap = rig.start_goal(session, "Err 注入下的完成宣告目标", None).await;
+    let snap = rig
+        .start_goal(session, "Err 注入下的完成宣告目标", None)
+        .await;
     let goal_id = snap.goal_id.clone();
     let c = ctx("run-err-complete", &goal_id, &session.to_string());
 
@@ -1648,7 +1645,11 @@ async fn goal_complete_store_error_falls_through_to_continuation() {
     }
     if let Err(e) = rig
         .lifecycle
-        .on_finished(&c, &RunEnd::Completed(json!({ "text": "GOAL_COMPLETE: 已完成（首次宣告遇 store 故障）" })), 30)
+        .on_finished(
+            &c,
+            &RunEnd::Completed(json!({ "text": "GOAL_COMPLETE: 已完成（首次宣告遇 store 故障）" })),
+            30,
+        )
         .await
     {
         panic!("on_finished 失败：{e}");

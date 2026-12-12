@@ -77,7 +77,11 @@ pub fn lease_fixture() -> (
     let clock = TestClock::start();
     let store: Arc<dyn adk_core::LeaseStore> =
         Arc::new(adk_core::InMemoryLeaseStore::new().with_clock(clock.clone()));
-    (agent::StoreSessionLease::new(Arc::clone(&store)), store, clock)
+    (
+        agent::StoreSessionLease::new(Arc::clone(&store)),
+        store,
+        clock,
+    )
 }
 
 /// 故障注入：推进时钟使 guard 过 TTL（接管 acquire 仲裁测试的时间快进，模拟

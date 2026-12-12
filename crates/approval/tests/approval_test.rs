@@ -334,10 +334,7 @@ async fn ask_answer_roundtrip() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert!(
-        delivered,
-        "活跃等待项文本回填成功（通道挂上后送达）"
-    );
+    assert!(delivered, "活跃等待项文本回填成功（通道挂上后送达）");
     assert_eq!(
         waiter.await.ok().and_then(|r| r.ok()).unwrap_or_default(),
         "确认继续",

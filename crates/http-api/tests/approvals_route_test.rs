@@ -859,7 +859,9 @@ async fn native_inbox_approve_decision_wakes_parked_run() {
     // 造停靠轮（worker.rs 停靠序列严格同款：enqueue → claim → set_checkpoint
     // (AwaitingApproval 指纹) → wait——原生 apply 的会话扫描按 checkpoint 指纹
     // 过滤命中；wait 先于 checkpoint 会令 epoch 失效，序不可换）
-    let fingerprint = held_call(tenant, user, session, "call-native-1").request.fingerprint();
+    let fingerprint = held_call(tenant, user, session, "call-native-1")
+        .request
+        .fingerprint();
     let new = adk_core::NewRun::new(
         "goals",
         tenant.to_string(),
@@ -869,12 +871,20 @@ async fn native_inbox_approve_decision_wakes_parked_run() {
     )
     .with_session_id(session.to_string())
     .with_concurrency_key(format!("session:{session}"), adk_core::OnConflict::Enqueue);
-    let run_id = match runs.enqueue(new).await.unwrap_or_else(|e| panic!("enqueue 失败：{} {}", e.code, e.message)) {
+    let run_id = match runs
+        .enqueue(new)
+        .await
+        .unwrap_or_else(|e| panic!("enqueue 失败：{} {}", e.code, e.message))
+    {
         adk_core::Enqueued::Created(r) | adk_core::Enqueued::Existing(r) => r.run_id.clone(),
         adk_core::Enqueued::Rejected { .. } => panic!("停靠轮 enqueue 不应被并发拒绝"),
     };
     let claimed = runs
-        .claim("goals", "approval-route-worker", std::time::Duration::from_secs(30))
+        .claim(
+            "goals",
+            "approval-route-worker",
+            std::time::Duration::from_secs(30),
+        )
         .await
         .unwrap_or_else(|e| panic!("claim 失败：{} {}", e.code, e.message))
         .unwrap_or_else(|| panic!("停靠轮应可被 claim"));
@@ -899,15 +909,21 @@ async fn native_inbox_approve_decision_wakes_parked_run() {
         .unwrap_or_else(|e| panic!("init_approval_service 失败：{e}"));
 
     // 停靠提交（submit_inbox——工具内确认 ②b 面）：收件箱产生请求卡片
-    let submitted = ApprovalStore::submit_inbox(gate.as_ref(), held_call(tenant, user, session, "call-native-1"))
-        .await
-        .unwrap_or_else(|e| panic!("submit_inbox 失败：{e}"));
+    let submitted = ApprovalStore::submit_inbox(
+        gate.as_ref(),
+        held_call(tenant, user, session, "call-native-1"),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("submit_inbox 失败：{e}"));
     assert!(submitted, "服务已装配，提交必须走原生面");
 
     // GET approvals：原生请求卡片可见（callId 经停靠调用反查；preview 为原始 args）
     let app = http_api::build_router(state.clone());
     let req = Request::get(format!("/api/sessions/{session}/approvals"))
-        .header("authorization", format!("Bearer {}", signed_access_token(user)))
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(user)),
+        )
         .body(Body::empty())
         .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
     let resp = app
@@ -916,12 +932,20 @@ async fn native_inbox_approve_decision_wakes_parked_run() {
         .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
     assert_eq!(resp.status(), StatusCode::OK, "GET approvals 回执 200");
     let json = body_json(resp).await;
-    let items = json["data"]["approvals"].as_array().unwrap_or_else(|| panic!("data.approvals 应为数组：{json}"));
+    let items = json["data"]["approvals"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data.approvals 应为数组：{json}"));
     assert_eq!(items.len(), 1, "原生收件箱恰一条：{json}");
-    assert_eq!(items[0]["callId"], "call-native-1", "callId 反查自停靠调用：{json}");
+    assert_eq!(
+        items[0]["callId"], "call-native-1",
+        "callId 反查自停靠调用：{json}"
+    );
     assert_eq!(items[0]["tool"], "ask_user");
     assert!(
-        items[0]["requestId"].as_str().unwrap_or_default().starts_with("apr_"),
+        items[0]["requestId"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("apr_"),
         "原生请求 id 形态（apr_ 前缀）：{json}"
     );
 
@@ -938,17 +962,25 @@ async fn native_inbox_approve_decision_wakes_parked_run() {
 
     // 宽视图：决定落 store（恢复轮 take_approval 闭环的事实源）+ 收件箱转终态
     let scope = ApprovalScope::new(tenant.to_string(), user.to_string(), session.to_string());
-    let fingerprint = held_call(tenant, user, session, "call-native-1").request.fingerprint();
+    let fingerprint = held_call(tenant, user, session, "call-native-1")
+        .request
+        .fingerprint();
     let approval = AdkStore::take_approval(gate.as_ref(), &scope, &fingerprint)
         .await
         .unwrap_or_else(|e| panic!("take_approval 失败: {e}"))
         .unwrap_or_else(|| panic!("原生决策必须落宽视图 store"));
-    assert_eq!(approval.decision, adk_core::ToolConfirmationDecision::Approve);
+    assert_eq!(
+        approval.decision,
+        adk_core::ToolConfirmationDecision::Approve
+    );
 
     // GET approvals：open 请求已终态 + applied，不再列出
     let app = http_api::build_router(state.clone());
     let req = Request::get(format!("/api/sessions/{session}/approvals"))
-        .header("authorization", format!("Bearer {}", signed_access_token(user)))
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(user)),
+        )
         .body(Body::empty())
         .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
     let resp = app
@@ -968,7 +1000,10 @@ async fn native_inbox_approve_decision_wakes_parked_run() {
     let taken = ApprovalStore::take_decision(gate.as_ref(), "call-native-1")
         .await
         .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
-    assert!(taken.is_none(), "窄面单轨清场形态下无窄决定，实际 {taken:?}");
+    assert!(
+        taken.is_none(),
+        "窄面单轨清场形态下无窄决定，实际 {taken:?}"
+    );
 
     // 原生 apply 唤醒停靠轮（wake 钩子退役的等价性证据——REST 主路径零 wake 调用）
     let woken = runs
@@ -1017,19 +1052,29 @@ async fn approve_remember_scoped_tokens_and_session_scope() {
         .await
         .unwrap_or_else(|e| panic!("规则行查询失败: {e}"));
     if rows.len() != 1 {
-        panic!("结构化粒度应恰好落 1 条规则，实际 {} 条：{rows:?}", rows.len());
+        panic!(
+            "结构化粒度应恰好落 1 条规则，实际 {} 条：{rows:?}",
+            rows.len()
+        );
     }
     let row = &rows[0];
     assert_eq!(row.scope, 1, "scope=1 会话级（rememberScope=session）");
     assert_eq!(row.session_id, session, "会话级规则挂真实会话（非哨兵）");
-    assert_eq!(row.prefix.as_deref(), Some("cargo"), "前缀 = 复核命中的 tokens join");
+    assert_eq!(
+        row.prefix.as_deref(),
+        Some("cargo"),
+        "前缀 = 复核命中的 tokens join"
+    );
 
     // standing_allow 会话过滤生效：本会话命中 / 其他会话不命中
     let hit = gate
         .standing_allow(session, user, "shell", "cargo test --workspace")
         .await
         .unwrap_or_else(|e| panic!("standing_allow 失败：{e}"));
-    assert!(matches!(hit, Some(approval::Verdict::Allow)), "本会话应命中会话级规则");
+    assert!(
+        matches!(hit, Some(approval::Verdict::Allow)),
+        "本会话应命中会话级规则"
+    );
     let other_session = insert_session(state.db.conn(), tenant, user).await;
     let miss = gate
         .standing_allow(other_session, user, "shell", "cargo test --workspace")
@@ -1105,14 +1150,21 @@ async fn approve_remember_user_scope_standing_rule() {
     let row = &rows[0];
     assert_eq!(row.scope, 0, "scope=0 长期（rememberScope=user）");
     assert_eq!(row.session_id, approval::ZERO_SESSION, "长期规则挂哨兵会话");
-    assert_eq!(row.prefix.as_deref(), Some("cargo test"), "两词前缀复核命中落库");
+    assert_eq!(
+        row.prefix.as_deref(),
+        Some("cargo test"),
+        "两词前缀复核命中落库"
+    );
     // 跨会话命中（长期语义——与用例 8 的会话级 miss 形成对照）
     let other_session = insert_session(state.db.conn(), tenant, user).await;
     let hit = gate
         .standing_allow(other_session, user, "shell", "cargo test --workspace")
         .await
         .unwrap_or_else(|e| panic!("standing_allow 失败：{e}"));
-    assert!(matches!(hit, Some(approval::Verdict::Allow)), "长期规则跨会话命中");
+    assert!(
+        matches!(hit, Some(approval::Verdict::Allow)),
+        "长期规则跨会话命中"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,12 +1215,16 @@ async fn approve_scope_invocation_decides_all_siblings() {
         "invocation",
     )
     .await;
-    assert_eq!(resp.status(), axum::http::StatusCode::OK, "批量批准回执 200");
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::OK,
+        "批量批准回执 200"
+    );
     let body_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
         .await
         .unwrap_or_else(|e| panic!("读响应体失败：{e}"));
-    let json: serde_json::Value = serde_json::from_slice(&body_bytes)
-        .unwrap_or_else(|e| panic!("响应非 JSON：{e}"));
+    let json: serde_json::Value =
+        serde_json::from_slice(&body_bytes).unwrap_or_else(|e| panic!("响应非 JSON：{e}"));
     assert_eq!(json["data"]["applied"], 3, "三兄弟全部回填：{json}");
 
     // 三兄弟已决（take_decision 拾取）
@@ -1203,7 +1259,11 @@ async fn deny_scope_invocation_denies_all_siblings() {
         "invocation",
     )
     .await;
-    assert_eq!(resp.status(), axum::http::StatusCode::OK, "批量拒绝回执 200");
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::OK,
+        "批量拒绝回执 200"
+    );
     for id in ["call-deny-1", "call-deny-2"] {
         let d = ApprovalStore::take_decision(gate.as_ref(), id)
             .await
@@ -1233,7 +1293,10 @@ async fn approve_without_scope_decides_only_anchor() {
     let d1 = ApprovalStore::take_decision(gate.as_ref(), "call-solo-1")
         .await
         .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));
-    assert!(matches!(d1, Some(ApprovalDecision::Approve { .. })), "锚点已决");
+    assert!(
+        matches!(d1, Some(ApprovalDecision::Approve { .. })),
+        "锚点已决"
+    );
     let d2 = ApprovalStore::take_decision(gate.as_ref(), "call-solo-2")
         .await
         .unwrap_or_else(|e| panic!("take_decision 失败：{e}"));

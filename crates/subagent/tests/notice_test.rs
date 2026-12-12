@@ -999,7 +999,10 @@ async fn final_answer_persist_is_idempotent() {
     .await;
     let rows = assistant_message_rows(&fx.db, child).await;
     assert_eq!(rows.len(), 2, "新 run 新内容应落新行");
-    assert_eq!(rows[1].1, "run-followup", "新行 invocation_id 应为新 run_id");
+    assert_eq!(
+        rows[1].1, "run-followup",
+        "新行 invocation_id 应为新 run_id"
+    );
 }
 
 /// 用例 10：失败/取消轮终态同理落（错误全文随行——通知卡 errorPreview 只有

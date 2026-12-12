@@ -313,13 +313,14 @@ impl PlatformSubagentHost {
         session_id: &str,
     ) -> adk_core::Result<()> {
         let mut state = HashMap::new();
-        if let (Ok(tenant), Ok(parent_session)) =
-            (Uuid::parse_str(&parent.app_name), Uuid::parse_str(&parent.session_id))
-            && let Some(team) = self
-                .launches
-                .session_team(tenant, parent_session)
-                .await
-                .map_err(store_adk)?
+        if let (Ok(tenant), Ok(parent_session)) = (
+            Uuid::parse_str(&parent.app_name),
+            Uuid::parse_str(&parent.session_id),
+        ) && let Some(team) = self
+            .launches
+            .session_team(tenant, parent_session)
+            .await
+            .map_err(store_adk)?
         {
             state.insert(session_store::TEAM_STATE_KEY.to_string(), json!(team));
         }
@@ -942,7 +943,9 @@ mod tests {
     #[test]
     fn store_adk_preserves_detail_in_source_chain() {
         use std::error::Error as _;
-        let err = store_adk(AppError::Database("sqlite locked at 03:42, PoolTimedOut".into()));
+        let err = store_adk(AppError::Database(
+            "sqlite locked at 03:42, PoolTimedOut".into(),
+        ));
         // 用户面不变：Display 与 message 均为脱敏文案，不含内层细节
         assert_eq!(err.message, "数据库错误");
         assert_eq!(err.to_string(), "agent.internal: 数据库错误");

@@ -30,12 +30,21 @@ async fn setup_full() -> (ArtifactService, Uuid, Uuid, db_core::Database, Uuid) 
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
-    let db_entities::fixtures::Org { tenant, owner, team } =
-        db_entities::fixtures::seed_org_new(db.conn(), false).await;
+    let db_entities::fixtures::Org {
+        tenant,
+        owner,
+        team,
+    } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
     // solo 默认本地盘：endpoint 空 → 系统临时目录 adk-objects（key 含 UUID 不会互踩）
     let storage = storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("存储初始化失败: {e}"));
-    (ArtifactService::new(storage, db.clone()), tenant, owner, db, team)
+    (
+        ArtifactService::new(storage, db.clone()),
+        tenant,
+        owner,
+        db,
+        team,
+    )
 }
 
 #[test]
@@ -84,7 +93,7 @@ async fn store_and_read_roundtrip_with_key_layout() {
         .read(tenant, owner, false, id)
         .await
         .unwrap_or_else(|e| panic!("代理读失败: {e}"));
-assert_eq!(bytes, png);
+    assert_eq!(bytes, png);
     assert_eq!(mime, "image/png");
 }
 
@@ -193,13 +202,17 @@ async fn capture_workspace_file_stores_and_sanitizes() {
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
     let rel = "docs/report.md";
     std::fs::create_dir_all(root.join("docs")).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
-    std::fs::write(root.join(rel), "# 产物标题\n正文").unwrap_or_else(|e| panic!("夹具文件写入失败: {e}"));
+    std::fs::write(root.join(rel), "# 产物标题\n正文")
+        .unwrap_or_else(|e| panic!("夹具文件写入失败: {e}"));
 
     let ack = svc
         .capture_workspace_file(tenant, owner, None, &root, rel)
         .await
         .unwrap_or_else(|e| panic!("抄送失败: {e}"));
-    assert_eq!(ack.mime, "application/octet-stream", "markdown sniff 兜底 octet-stream 之外的纯文本分支不可达——octet-stream 口径");
+    assert_eq!(
+        ack.mime, "application/octet-stream",
+        "markdown sniff 兜底 octet-stream 之外的纯文本分支不可达——octet-stream 口径"
+    );
     assert!(ack.size > 0);
     // attachments 行已落（read 路径可回读）
     let aid = uuid::Uuid::parse_str(&ack.id).unwrap_or_default();
@@ -227,7 +240,8 @@ async fn bridge_tool_response_only_write_tools_success() {
     let (svc, tenant, owner) = setup().await;
     let root = std::env::temp_dir().join(format!("artifact-bridge-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
-    std::fs::write(root.join("out.txt"), "bridge-body").unwrap_or_else(|e| panic!("夹具写入失败: {e}"));
+    std::fs::write(root.join("out.txt"), "bridge-body")
+        .unwrap_or_else(|e| panic!("夹具写入失败: {e}"));
     let ctx = artifact::ToolArtifactCtx {
         tenant_id: tenant,
         owner_user_id: owner,
@@ -279,7 +293,11 @@ async fn bridge_tool_response_only_write_tools_success() {
         }
         other => panic!("应为 ArtifactCreated 事件，实际 {other:?}"),
     }
-    assert_eq!(row.kind, transcript::EventKind::ARTIFACT, "落库行 kind=artifact");
+    assert_eq!(
+        row.kind,
+        transcript::EventKind::ARTIFACT,
+        "落库行 kind=artifact"
+    );
     let meta = row.meta.unwrap_or_default();
     assert_eq!(meta["path"], "out.txt");
     assert!(meta["fileId"].is_string());

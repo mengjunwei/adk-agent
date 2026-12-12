@@ -164,7 +164,9 @@ async fn blackbox_boot_health_auth_lifecycle() {
             println!("黑盒冒烟通过：45s 存活 + 路由/鉴权面 + 关停正常");
         }
         (Err(msg), exit_res) => {
-            panic!("黑盒冒烟失败：{msg}\n=== server stderr ===\n{stderr_text}\n=== exit ===\n{exit_res:?}");
+            panic!(
+                "黑盒冒烟失败：{msg}\n=== server stderr ===\n{stderr_text}\n=== exit ===\n{exit_res:?}"
+            );
         }
         (Ok(()), Err(e)) => {
             panic!("黑盒冒烟断言通过但进程收尾异常：{e}\n=== server stderr ===\n{stderr_text}");

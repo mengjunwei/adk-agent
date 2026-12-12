@@ -6,7 +6,13 @@
 use session::SessionService;
 use uuid::Uuid;
 
-async fn setup() -> (SessionService, Uuid, Uuid, Uuid, transcript::TranscriptStore) {
+async fn setup() -> (
+    SessionService,
+    Uuid,
+    Uuid,
+    Uuid,
+    transcript::TranscriptStore,
+) {
     let file = std::env::temp_dir().join(format!("adk-session-{}.db", Uuid::now_v7().simple()));
     // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
     let dsn = format!(
@@ -22,8 +28,11 @@ async fn setup() -> (SessionService, Uuid, Uuid, Uuid, transcript::TranscriptSto
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
-    let db_entities::fixtures::Org { tenant, owner, team } =
-        db_entities::fixtures::seed_org_new(db.conn(), false).await;
+    let db_entities::fixtures::Org {
+        tenant,
+        owner,
+        team,
+    } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
     // TranscriptStore 非 Clone：服务与测试断言各持一个实例（local 后端空 endpoint 同根目录）
     let objects = || {
         storage::ObjectStorage::new(&config::StorageSection::default())

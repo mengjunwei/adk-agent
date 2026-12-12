@@ -683,7 +683,13 @@ impl GoalLifecycle {
     ) -> AppResult<bool> {
         match self
             .store
-            .update(goal_uid, None, Some(GoalStatus::Complete), None, Some(goal_id))
+            .update(
+                goal_uid,
+                None,
+                Some(GoalStatus::Complete),
+                None,
+                Some(goal_id),
+            )
             .await
         {
             Ok(Some(completed)) => {
@@ -959,9 +965,16 @@ impl RunOutcomeSink for GoalLifecycle {
         //    不停链，下轮按触发判定可再校验——判定层单轮误判零死锁）。
         if is_active
             && let RunEnd::Completed(result) = end
-            && result.get("verify").and_then(Value::as_bool).unwrap_or(false)
+            && result
+                .get("verify")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
         {
-            let summary = final_text.unwrap_or_default().chars().take(200).collect::<String>();
+            let summary = final_text
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>();
             match final_text.and_then(goal_verdict) {
                 Some(true) => {
                     if self

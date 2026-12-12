@@ -186,8 +186,9 @@ impl GoalStore {
         tenant_id: uuid::Uuid,
         session_id: uuid::Uuid,
     ) -> AppResult<Option<GoalSnapshot>> {
-        let tpl =
-            format!("DELETE FROM goals WHERE tenant_id = {{0}} AND session_id = {{1}} RETURNING {COLS}");
+        let tpl = format!(
+            "DELETE FROM goals WHERE tenant_id = {{0}} AND session_id = {{1}} RETURNING {COLS}"
+        );
         match self.backend() {
             DatabaseBackend::MySql => {
                 // MySQL DELETE 无 RETURNING：先读后删（两步窗口内并发覆盖的残差
@@ -209,10 +210,11 @@ impl GoalStore {
             _ => {
                 let row = self
                     .conn()
-                    .query_one_raw(build_stmt(self.backend(), &tpl, &[
-                        Value::Uuid(Some(tenant_id)),
-                        Value::Uuid(Some(session_id)),
-                    ]))
+                    .query_one_raw(build_stmt(
+                        self.backend(),
+                        &tpl,
+                        &[Value::Uuid(Some(tenant_id)), Value::Uuid(Some(session_id))],
+                    ))
                     .await
                     .map_err(sql_err)?;
                 row.map(|r| row_to_snapshot(&r)).transpose()
@@ -302,7 +304,10 @@ impl GoalStore {
              WHERE goal_id = {0} AND ({5} IS NULL OR goal_id = {5})";
         match self.exec_update(tpl, &params).await? {
             // settle None = 无跨段结账（冻结行 no-op 等）——沿用业务 UPDATE 快照
-            Some(snap) => Ok(self.settle_active_time(goal_id, guard, &snap).await?.or(Some(snap))),
+            Some(snap) => Ok(self
+                .settle_active_time(goal_id, guard, &snap)
+                .await?
+                .or(Some(snap))),
             None => Ok(None),
         }
     }
@@ -324,7 +329,10 @@ impl GoalStore {
             )
             .await?
         {
-            Some(snap) => Ok(self.settle_active_time(goal_id, guard, &snap).await?.or(Some(snap))),
+            Some(snap) => Ok(self
+                .settle_active_time(goal_id, guard, &snap)
+                .await?
+                .or(Some(snap))),
             None => Ok(None),
         }
     }
@@ -354,7 +362,10 @@ impl GoalStore {
             )
             .await?
         {
-            Some(snap) => Ok(self.settle_active_time(goal_id, guard, &snap).await?.or(Some(snap))),
+            Some(snap) => Ok(self
+                .settle_active_time(goal_id, guard, &snap)
+                .await?
+                .or(Some(snap))),
             None => Ok(None),
         }
     }
@@ -680,9 +691,7 @@ fn row_to_snapshot(row: &QueryResult) -> AppResult<GoalSnapshot> {
     let active_seconds: i64 = col(row, "active_seconds")?;
     let active_since: Option<DateTime<Utc>> = col(row, "active_since")?;
     let time_used_seconds = match active_since {
-        Some(since) => {
-            active_seconds.saturating_add((Utc::now() - since).num_seconds().max(0))
-        }
+        Some(since) => active_seconds.saturating_add((Utc::now() - since).num_seconds().max(0)),
         None => active_seconds,
     };
     Ok(GoalSnapshot {

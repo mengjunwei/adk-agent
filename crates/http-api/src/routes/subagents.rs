@@ -173,9 +173,7 @@ pub async fn subagent_tool_stats(
 
 /// 事件行 → 工具统计（纯函数，测试直构锁定口径）。
 #[must_use]
-pub fn derive_subagent_tool_stats(
-    events: &[transcript::SessionEvent],
-) -> SubagentToolStats {
+pub fn derive_subagent_tool_stats(events: &[transcript::SessionEvent]) -> SubagentToolStats {
     let mut stats = SubagentToolStats::default();
     // (callId, (工具名, args 摘要)) 按事件序（currentTool 取「最后一个未配对」
     // ——HashMap 无序不能用）；settled 是已配对完成集

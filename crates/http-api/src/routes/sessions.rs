@@ -153,10 +153,7 @@ where
     let s = <Option<String> as serde::Deserialize>::deserialize(de)?;
     match s.as_deref() {
         None | Some("") => Ok(None),
-        Some(v) => v
-            .parse::<i64>()
-            .map(Some)
-            .map_err(serde::de::Error::custom),
+        Some(v) => v.parse::<i64>().map(Some).map_err(serde::de::Error::custom),
     }
 }
 
