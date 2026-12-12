@@ -93,6 +93,31 @@ async fn minimal_inner() -> (Inner, Uuid) {
         db.clone(),
         Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
     ));
+    // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——夹具期即用。
+    let org = Arc::new(::authz::OrgService::new(db.clone(), authz.clone()));
+    // 内置角色 + perm_items 播种（ensure_tenant_roles 内含 seed_perm_items）。
+    org.ensure_tenant_roles(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("内置角色播种失败: {e}"));
+    // tester 挂租户管理员成员行：组织基座起判定按成员行角色（users.is_admin 不再
+    // 短路放行）——否则依赖 tester 可管理面的既有用例全线 403。
+    let admin_role = db_entities::roles::Entity::find()
+        .filter(db_entities::roles::Column::TenantId.eq(tenant))
+        .filter(db_entities::roles::Column::Code.eq("tenant_admin"))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查询内置角色失败: {e}"))
+        .unwrap_or_else(|| panic!("内置角色 tenant_admin 应已播种"));
+    db_entities::tenant_members::ActiveModel {
+        tenant_id: sea_orm::Set(tenant),
+        user_id: sea_orm::Set(tester),
+        role_id: sea_orm::Set(admin_role.id),
+        created_by: sea_orm::Set(tester),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入租户成员失败: {e}"));
     let sessions = Arc::new(session::SessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), mk_storage()),
@@ -113,16 +138,7 @@ async fn minimal_inner() -> (Inner, Uuid) {
     let skill_mat_root =
         std::env::temp_dir().join(format!("adk-skill-mat-{}", Uuid::now_v7().simple()));
 
-    // perm_items 种子（admin-cli bootstrap 的测试替身）：perm-tree 端点断言
-    // "种子即全部权限码"依赖本播种（authz::perms 为 Rust 侧唯一字面源）。
-    // seed_perm_items 幂等（缺失才插、纠正类别不改既有行），迁移已播的码不重插。
-    authz::perms::seed_perm_items(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("播种权限码失败: {e}"));
-
-    // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——Inner 构造
-    // move db/authz 前先行装配。
-    let org = Arc::new(authz::OrgService::new(db.clone(), authz.clone()));
+    // perm_items 播种已由上方 ensure_tenant_roles 覆盖（内置角色 + 全量码）。
 
     let mut inner = Inner {
         cfg,
@@ -387,10 +403,10 @@ impl crate::state::AppState {
         }
     }
 
-    /// 测试辅助：把夹具用户（tester）降为普通用户（is_admin=false、无角色）。
-    /// 用于端点组 B 的权限码门控 403 用例（管理员经 GrantsBook::has_perm 角色链
-    /// 短路放行，降级后方可验证默认拒绝语义）。async 版本：测试是 async 函数，
-    /// 直接 await DB 更新（block_in_place 与测试 runtime 冲突，brief 备选形态）。
+    /// 测试辅助：把夹具用户（tester）降为普通用户（is_admin=false、无成员行）。
+    /// 用于端点组 B 的权限码门控 403 用例：组织基座起判定按成员行角色
+    /// （has_perm_in_tenant 读 tenant_members→角色→权限集，is_admin 不短路），
+    /// 降级须同时移除租户成员行——这才是新模型的「无角色」。
     pub async fn downgrade_to_normal_user(&self) {
         let m = db_entities::users::Entity::find()
             .filter(db_entities::users::Column::Username.eq("tester"))
@@ -399,9 +415,21 @@ impl crate::state::AppState {
             .ok()
             .flatten();
         if let Some(m) = m {
+            let tester_id = m.id;
             let mut am = m.into_active_model();
             am.is_admin = sea_orm::Set(false);
             am.update(self.db.conn()).await.ok();
+            db_entities::tenant_members::Entity::delete_many()
+                .filter(db_entities::tenant_members::Column::UserId.eq(tester_id))
+                .exec(self.db.conn())
+                .await
+                .ok();
+            // 判定集缓存 30s TTL——成员行变更后即时失效（OrgService 写操作同款
+            // 语义），否则降级后首个请求仍命中旧权限集。
+            self.authz
+                .invalidate_user(tester_id)
+                .await
+                .unwrap_or_else(|e| panic!("缓存失效失败: {e}"));
         }
     }
 }
