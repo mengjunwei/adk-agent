@@ -66,7 +66,7 @@ pub async fn run_bootstrap(
     authz::perms::seed_perm_items(db.conn()).await?;
     // ③ 首管理员（已有任何未删管理员即幂等跳过）+ 租户管理员 / 团队管理员身份
     let existing_admin = db_entities::users::Entity::find()
-        .filter(db_entities::users::Column::IsAdmin.eq(true))
+        .filter(db_entities::users::Column::IsPlatformAdmin.eq(true))
         .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(db.conn())
         .await
@@ -82,14 +82,14 @@ pub async fn run_bootstrap(
             let user_id = Uuid::now_v7();
             db_entities::users::ActiveModel {
                 id: Set(user_id),
-                tenant_id: Set(tenant_id),
                 username: Set(Some(username.into())),
                 deleted_username: Set(None),
                 password_hash: Set(hash),
                 display_name: Set(username.into()),
-                is_admin: Set(true),
+                is_platform_admin: Set(true),
                 created_at: Set(chrono::Utc::now()),
                 deleted_at: Set(None),
+                disabled_at: Set(None),
             }
             .insert(db.conn())
             .await
@@ -110,11 +110,10 @@ pub async fn run_migrate(db: &db_core::Database) -> AppResult<()> {
 
 // ---- 用户管理 ----
 
-/// 新建普通用户并加入租户（基础角色 `tenant_member`；与本租户既有 username 的冲突由
-/// UNIQUE(tenant_id, username) 兜底——撞名报 DB_CONSTRAINT）。
+/// 新建普通用户（全局语义——username 全局唯一，撞名报 DB_CONSTRAINT）并加入
+/// 首租户（基础角色 `tenant_member`；CLI 无租户上下文，归属 tenants 首行）。
 pub async fn user_add(
     db: &db_core::Database,
-    tenant_id: Uuid,
     username: &str,
     password: &str,
     display: &str,
@@ -123,29 +122,39 @@ pub async fn user_add(
     let id = Uuid::now_v7();
     db_entities::users::ActiveModel {
         id: Set(id),
-        tenant_id: Set(tenant_id),
         username: Set(Some(username.into())),
         deleted_username: Set(None),
         password_hash: Set(hash),
         display_name: Set(display.into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await
     .map_err(db_err)?;
-    // 建号即加入租户（CLI 无操作人上下文，创建人记为新用户自己）
+    // 建号即加入首租户（CLI 无操作人上下文，创建人记为新用户自己）
+    let tenant_id = first_tenant_id(db).await?;
     org_service(db)
         .add_tenant_member(tenant_id, id, authz::perms::TENANT_MEMBER, id)
         .await?;
     Ok(id)
 }
 
-/// 返回可打印行（username/display/is_admin）。
-pub async fn user_list(db: &db_core::Database, tenant_id: Uuid) -> AppResult<Vec<String>> {
+/// tenants 首行（CLI 场景单租户语义的归属兜底）。
+async fn first_tenant_id(db: &db_core::Database) -> AppResult<Uuid> {
+    db_entities::tenants::Entity::find()
+        .one(db.conn())
+        .await
+        .map_err(db_err)?
+        .map(|t| t.id)
+        .ok_or_else(|| AppError::Invalid("库中无租户（先 bootstrap）".into()))
+}
+
+/// 返回可打印行（username/display/platform_admin；全局语义）。
+pub async fn user_list(db: &db_core::Database) -> AppResult<Vec<String>> {
     let rows = db_entities::users::Entity::find()
-        .filter(db_entities::users::Column::TenantId.eq(tenant_id))
         .filter(db_entities::users::Column::DeletedAt.is_null())
         .all(db.conn())
         .await
@@ -157,7 +166,7 @@ pub async fn user_list(db: &db_core::Database, tenant_id: Uuid) -> AppResult<Vec
                 "{}\t{}\tadmin={}",
                 u.username.unwrap_or_default(),
                 u.display_name,
-                u.is_admin
+                u.is_platform_admin
             )
         })
         .collect())
@@ -167,13 +176,12 @@ pub async fn user_list(db: &db_core::Database, tenant_id: Uuid) -> AppResult<Vec
 /// 的全部成员关系（它若是某租户最后一个租户管理员会被拒）。
 pub async fn user_set_enabled(
     db: &db_core::Database,
-    tenant_id: Uuid,
     username: &str,
     enable: bool,
 ) -> AppResult<()> {
     let m = db_entities::users::Entity::find()
-        .filter(db_entities::users::Column::TenantId.eq(tenant_id))
         .filter(db_entities::users::Column::Username.eq(username))
+        .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(db.conn())
         .await
         .map_err(db_err)?
@@ -199,13 +207,12 @@ pub async fn user_set_enabled(
 
 pub async fn user_passwd(
     db: &db_core::Database,
-    tenant_id: Uuid,
     username: &str,
     password: &str,
 ) -> AppResult<()> {
     let m = db_entities::users::Entity::find()
-        .filter(db_entities::users::Column::TenantId.eq(tenant_id))
         .filter(db_entities::users::Column::Username.eq(username))
+        .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(db.conn())
         .await
         .map_err(db_err)?

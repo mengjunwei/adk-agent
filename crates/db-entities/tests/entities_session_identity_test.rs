@@ -1,10 +1,7 @@
 //! 实体元数据防漂移测试：表名与租户元数据契约锚定（结构约束由 Task 6 迁移测试与
 //! SQLite roundtrip 兜底）。
 use db_core::TenantScoped;
-use db_entities::{
-    grants, org_unit_members, perm_items, role_permissions, session_events, sessions, tenants,
-    users,
-};
+use db_entities::{grants, perm_items, role_permissions, session_events, sessions, tenants, users};
 use sea_orm::{EntityName, Iden, Iterable};
 
 #[test]
@@ -16,14 +13,12 @@ fn session_identity_table_names_are_stable() {
     assert_eq!(users::Entity.table_name(), "users");
     assert_eq!(perm_items::Entity.table_name(), "perm_items");
     assert_eq!(grants::Entity.table_name(), "grants");
-    assert_eq!(org_unit_members::Entity.table_name(), "org_unit_members");
+    // users 全局化（组织基座 Task 4.1）：不再实现 TenantScoped（去 tenant_id 列）
 }
 
 #[test]
 fn tenant_scoped_metadata_covers_key_entities() {
-    // users：软删列 deleted_at（规范 12：username 软删置 NULL、原值迁 deleted_username）
-    assert!(<users::Entity as TenantScoped>::soft_delete_column().is_some());
-    // sessions：软删语义是 archived_at
+    // sessions：软删语义是 archived_at（users 全局化后不再实现 TenantScoped）
     assert!(<sessions::Entity as TenantScoped>::soft_delete_column().is_some());
     // session_events：append-only 事实表无软删
     assert!(<session_events::Entity as TenantScoped>::soft_delete_column().is_none());
@@ -42,10 +37,7 @@ fn tenant_columns_point_to_real_columns() {
         <session_events::Entity as TenantScoped>::tenant_column().to_string(),
         "tenant_id"
     );
-    assert_eq!(
-        <users::Entity as TenantScoped>::tenant_column().to_string(),
-        "tenant_id"
-    );
+    // users 全局化（Task 4.1）不再实现 TenantScoped，无 tenant_column 断言
     assert_eq!(
         <grants::Entity as TenantScoped>::tenant_column().to_string(),
         "tenant_id"
@@ -59,13 +51,7 @@ fn tenant_columns_point_to_real_columns() {
 
 #[test]
 fn soft_delete_columns_point_to_real_columns() {
-    // 软删列锚定具体列：users→deleted_at，sessions→archived_at
-    assert_eq!(
-        <users::Entity as TenantScoped>::soft_delete_column()
-            .map(|c| c.to_string())
-            .as_deref(),
-        Some("deleted_at")
-    );
+    // 软删列锚定具体列：sessions→archived_at（users 全局化后不再实现 TenantScoped）
     assert_eq!(
         <sessions::Entity as TenantScoped>::soft_delete_column()
             .map(|c| c.to_string())

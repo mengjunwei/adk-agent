@@ -28,14 +28,14 @@ async fn seed_tenant_user(db: &db_core::Database) -> (Uuid, Uuid) {
     .unwrap_or_else(|e| panic!("插入 tenants 失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(user),
-        tenant_id: Set(tenant),
         username: Set(Some("alice".into())),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("Alice".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await

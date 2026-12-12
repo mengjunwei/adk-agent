@@ -30,8 +30,9 @@ async fn seed_parent_rows(db: &DatabaseConnection) {
             "INSERT INTO tenants (id, name, created_at) VALUES ('{TENANT_ID}', 'goal-test-tenant', '{TS}');"
         ),
         format!(
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES ('{USER_ID}', '{TENANT_ID}', 'goal-tester', 'hash', 'goal 测试用户', '{TS}');"
+            // users 全局化（m20261212）：无 tenant_id 列
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES ('{USER_ID}', 'goal-tester', 'hash', 'goal 测试用户', '{TS}');"
         ),
         format!(
             "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \

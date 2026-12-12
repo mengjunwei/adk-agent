@@ -140,7 +140,7 @@ async fn mcp_import_json_and_toml() {
 async fn user_add_and_list() {
     let db = db().await;
     run_bootstrap(&db, "admin", "pw123456").await.ok();
-    let tenant = db_entities::tenants::Entity::find()
+    let _tenant = db_entities::tenants::Entity::find()
         .all(db.conn())
         .await
         .ok()
@@ -148,11 +148,11 @@ async fn user_add_and_list() {
         .first()
         .map(|t| t.id)
         .unwrap_or_default();
-    let id = admin_cli::user_add(&db, tenant, "bob", "pw654321", "Bob")
+    let id = admin_cli::user_add(&db, "bob", "pw654321", "Bob")
         .await
         .unwrap_or_else(|e| panic!("user_add 失败: {e}"));
     assert_ne!(id, uuid::Uuid::nil());
-    let names = admin_cli::user_list(&db, tenant)
+    let names = admin_cli::user_list(&db)
         .await
         .unwrap_or_else(|e| panic!("user_list 失败: {e}"));
     assert!(names.iter().any(|u| u.contains("bob")));

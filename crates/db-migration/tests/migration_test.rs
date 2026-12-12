@@ -44,11 +44,8 @@ async fn up_creates_all_tables_on_sqlite() {
         "users",
         "user_identities",
         "api_tokens",
-        "org_units",
-        "org_unit_members",
         "roles",
         "role_permissions",
-        "user_roles",
         "perm_items",
         "grants",
         "llm_providers",
@@ -146,10 +143,25 @@ async fn sqlite_unique_index_and_composite_pk_present() {
         "approval_rules 唯一约束必须落进建表 SQL：{ddl}"
     );
     let ddl_users = table_sql(db.conn(), "users").await;
+    // users 全局化（m20261212）：租户前导表内 CONSTRAINT 移除、全局唯一走独立
+    // 索引（nullable-unique 语义不变——软删置 NULL 不占唯一性）
     assert!(
-        ddl_users.contains("uq_users_tenant_username") && ddl_users.contains("UNIQUE"),
-        "users nullable-unique 约束必须落进建表 SQL（规范 12）：{ddl_users}"
+        !ddl_users.contains("uq_users_tenant_username"),
+        "users 租户前导唯一约束应已移除：{ddl_users}"
     );
+    let uq_users = db
+        .conn()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'uq_users_username'"
+                .to_string(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("查询失败: {e}"))
+        .unwrap_or_else(|| panic!("查询无结果"))
+        .try_get_by_index::<i64>(0)
+        .unwrap_or_else(|e| panic!("取值失败: {e}"));
+    assert_eq!(uq_users, 1, "uq_users_username 全局唯一索引应在位");
     let ddl = table_sql(db.conn(), "session_events").await;
     let Some(pos) = ddl.find("PRIMARY KEY") else {
         panic!("session_events 建表 SQL 缺 PRIMARY KEY：{ddl}")

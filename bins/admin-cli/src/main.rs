@@ -206,29 +206,24 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                 password,
                 display,
             } => {
-                let tenant = first_tenant(&db).await?;
-                let id = admin_cli::user_add(&db, tenant, &username, &password, &display).await?;
+                let id = admin_cli::user_add(&db, &username, &password, &display).await?;
                 println!("用户已创建：{id}");
             }
             UserAction::List => {
-                let tenant = first_tenant(&db).await?;
-                for line in admin_cli::user_list(&db, tenant).await? {
+                for line in admin_cli::user_list(&db).await? {
                     println!("{line}");
                 }
             }
             UserAction::Passwd { username, password } => {
-                let tenant = first_tenant(&db).await?;
-                admin_cli::user_passwd(&db, tenant, &username, &password).await?;
+                admin_cli::user_passwd(&db, &username, &password).await?;
                 println!("口令已更新");
             }
             UserAction::Enable { username } => {
-                let tenant = first_tenant(&db).await?;
-                admin_cli::user_set_enabled(&db, tenant, &username, true).await?;
+                admin_cli::user_set_enabled(&db, &username, true).await?;
                 println!("用户已启用");
             }
             UserAction::Disable { username } => {
-                let tenant = first_tenant(&db).await?;
-                admin_cli::user_set_enabled(&db, tenant, &username, false).await?;
+                admin_cli::user_set_enabled(&db, &username, false).await?;
                 println!("用户已禁用（软删：username 迁 deleted_username）");
             }
         },

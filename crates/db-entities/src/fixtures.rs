@@ -38,14 +38,14 @@ pub async fn seed_org<C: ConnectionTrait>(
     .unwrap_or_else(|e| panic!("夹具插入 tenants 失败：{e}"));
     crate::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("u-{owner}"))),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("owner".into()),
-        is_admin: Set(is_admin),
+        is_platform_admin: Set(is_admin),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(conn)
     .await

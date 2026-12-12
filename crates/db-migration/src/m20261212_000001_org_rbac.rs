@@ -199,6 +199,21 @@ impl MigrationTrait for Migration {
         for stmt in create_team_list_indexes() {
             manager.exec_stmt(stmt).await?;
         }
+
+        // ⑧ users 全局化（组织基座 Task 4.1）：唯一键去租户前导、删 tenant_id、
+        //    is_admin 改名 is_platform_admin（成员关系回填在 ⑥——is_admin 读取
+        //    先于本段）、disabled_at 停用列；旧 org 域三表删除
+        exec(manager, globalize_users(backend)).await?;
+        for table in ["user_roles", "org_unit_members", "org_units"] {
+            manager
+                .exec_stmt(
+                    Table::drop()
+                        .table(Alias::new(table))
+                        .if_exists()
+                        .to_owned(),
+                )
+                .await?;
+        }
         Ok(())
     }
 
@@ -225,6 +240,50 @@ impl MigrationTrait for Migration {
             )
             .await?;
         Ok(())
+    }
+}
+
+// ---------- users 全局化（组织基座 Task 4.1） ----------
+
+/// users 表全局化三方言脚本：唯一键 `uq_users_tenant_username` →
+/// `uq_users_username`（username 可空——软删置 NULL 的 nullable-unique 语义
+/// 不变，仅去租户前导）；`tenant_id` 列删除（SQLite 3.35+ DROP COLUMN）；
+/// `is_admin` 改名 `is_platform_admin`（值语义平移）；新增 `disabled_at`
+/// （可空，停用即 401 的判定列）。
+fn globalize_users(backend: DbBackend) -> String {
+    match backend {
+        // SQLite：init 生成的唯一键是**表内 CONSTRAINT**（非独立索引），DROP
+        // COLUMN 撞约束必败——走单段重建脚本（资源表同款手法：FK OFF → 建
+        // users_new（目标形态逐列复刻）→ 搬数据（is_admin 平移改名）→ DROP 旧表
+        // → RENAME → 重建唯一索引 → foreign_key_check → FK ON；子表 FK 按表名
+        // 解析，RENAME 回原名后引用重新有效）
+        DbBackend::Sqlite => [
+            "PRAGMA foreign_keys=OFF",
+            "CREATE TABLE users_new ( \"id\" uuid_text NOT NULL PRIMARY KEY, \"username\" varchar(64), \"deleted_username\" varchar(64), \"password_hash\" varchar(256) NOT NULL, \"display_name\" varchar(128) NOT NULL, \"is_platform_admin\" boolean NOT NULL DEFAULT FALSE, \"created_at\" timestamp_with_timezone_text NOT NULL, \"deleted_at\" timestamp_with_timezone_text, \"disabled_at\" timestamp_with_timezone_text )",
+            "INSERT INTO users_new (\"id\", \"username\", \"deleted_username\", \"password_hash\", \"display_name\", \"is_platform_admin\", \"created_at\", \"deleted_at\") SELECT \"id\", \"username\", \"deleted_username\", \"password_hash\", \"display_name\", \"is_admin\", \"created_at\", \"deleted_at\" FROM \"users\"",
+            "DROP TABLE users",
+            "ALTER TABLE users_new RENAME TO users",
+            "CREATE UNIQUE INDEX uq_users_username ON users(\"username\")",
+            "PRAGMA foreign_key_check",
+            "PRAGMA foreign_keys=ON",
+        ]
+        .join(";"),
+        DbBackend::Postgres => [
+            "DROP INDEX IF EXISTS uq_users_tenant_username",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username ON users(username)",
+            "ALTER TABLE users DROP COLUMN tenant_id",
+            "ALTER TABLE users RENAME COLUMN is_admin TO is_platform_admin",
+            "ALTER TABLE users ADD COLUMN disabled_at timestamptz",
+        ]
+        .join(";"),
+        _ => [
+            "ALTER TABLE users DROP INDEX uq_users_tenant_username",
+            "ALTER TABLE users ADD UNIQUE INDEX uq_users_username (username)",
+            "ALTER TABLE users DROP COLUMN tenant_id",
+            "ALTER TABLE users RENAME COLUMN is_admin TO is_platform_admin",
+            "ALTER TABLE users ADD COLUMN disabled_at TIMESTAMP NULL",
+        ]
+        .join(";"),
     }
 }
 
