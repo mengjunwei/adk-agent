@@ -1,5 +1,5 @@
 // TenantsPage：列表渲染 + 创建交互 + 权限门控（A1 Task 5.2）。
-import { screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantsPage } from '@/pages/platform/TenantsPage';
