@@ -45,6 +45,8 @@ use wire::dto::GoalSnapshot;
 
 const TENANT: &str = "33333333-3333-3333-3333-333333333333";
 const USER: &str = "44444444-4444-4444-4444-444444444444";
+/// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const TEAM: &str = "66666666-6666-6666-6666-666666666666";
 const QUEUE: &str = "goal-restart-q";
 const AGENT: &str = "goal_restart_agent";
 
@@ -272,6 +274,18 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::String(Some("goal-restart-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("重启测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 会话自组织基座迁移起归属团队：fallback_team 需要租户已有未归档 teams 行
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(user)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),

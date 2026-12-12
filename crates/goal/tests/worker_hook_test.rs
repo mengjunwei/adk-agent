@@ -215,6 +215,8 @@ impl goal::RunOutcomeSink for NoopSink {
 /// test_sqlite，固定值不跨测试冲突）。
 const HOOK_TENANT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 const HOOK_USER: &str = "1a2b3c4d-5e6f-4a5b-8c9d-0e1f2a3b4c5d";
+/// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const HOOK_TEAM: &str = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
 
 /// seed 身份父行（ensure_session 的 sessions 外键依赖；裸 SQL 形态——
 /// approval_mode_test seed_tenant_user 同款，goal 测试面不依赖 db-entities）。
@@ -240,6 +242,20 @@ async fn seed_identity(db: &db_core::Database) {
                 sea_orm::Value::String(Some("hook-test-user".into())),
                 sea_orm::Value::String(Some("test-hash".into())),
                 sea_orm::Value::String(Some("hook 测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 会话自组织基座迁移起归属团队：fallback_team 需要租户已有未归档 teams 行
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(
+                    uuid::Uuid::parse_str(HOOK_TEAM).unwrap_or_default(),
+                )),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(owner)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
