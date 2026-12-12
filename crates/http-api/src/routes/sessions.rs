@@ -23,11 +23,14 @@ pub async fn list(
     Auth(p): Auth,
     Query(q): Query<ListQuery>,
 ) -> Response {
-    let owner = if p.is_admin && !q.mine_only.unwrap_or(false) {
-        None
-    } else {
-        Some(p.user_id)
-    };
+    // 持 session:manage_any 可看全租户会话（过渡：团队路由上线后收窄为本团队）
+    let manage_any = !q.mine_only.unwrap_or(false)
+        && state
+            .authz
+            .has_perm_in_tenant(p.tenant_id, p.user_id, authz::perms::SESSION_MANAGE_ANY)
+            .await
+            .unwrap_or(false);
+    let owner = if manage_any { None } else { Some(p.user_id) };
     match state
         .sessions
         .list(p.tenant_id, owner, q.limit.unwrap_or(20).min(100), q.before)
@@ -60,10 +63,16 @@ pub async fn create(
         .model_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok());
+    // 过渡：会话路由迁到 /api/teams/{team_id}/sessions 之前，新会话落在租户的默认团队
+    let team_id = match state.org.default_team_of(p.tenant_id).await {
+        Ok(id) => id,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
     match state
         .sessions
         .create(
             p.tenant_id,
+            team_id,
             p.user_id,
             body.title.as_deref(),
             model_id,
@@ -144,10 +153,7 @@ where
     let s = <Option<String> as serde::Deserialize>::deserialize(de)?;
     match s.as_deref() {
         None | Some("") => Ok(None),
-        Some(v) => v
-            .parse::<i64>()
-            .map(Some)
-            .map_err(serde::de::Error::custom),
+        Some(v) => v.parse::<i64>().map(Some).map_err(serde::de::Error::custom),
     }
 }
 

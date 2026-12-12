@@ -11,7 +11,10 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use adk_core::{AdkError, CallbackContext, Content, ErrorCategory, ErrorComponent, HistoryProcessor, Part, Result};
+use adk_core::{
+    AdkError, CallbackContext, Content, ErrorCategory, ErrorComponent, HistoryProcessor, Part,
+    Result,
+};
 use adk_eval::{ToolCallRecord, TraceAnalyzer, TracePattern};
 
 /// 循环判定参数（上游默认值原样：最近 20 次调用内 3 连同 / 6 冗余即循环）。
@@ -40,20 +43,22 @@ impl Default for LoopGuard {
 impl LoopGuard {
     /// 包装为 HistoryProcessor（与 compactor 同挂点；错误即终止本回合）。
     pub fn into_processor(self) -> HistoryProcessor {
-        Box::new(move |_ctx: Arc<dyn CallbackContext>, history: Vec<Content>| {
-            let guard = self;
-            Box::pin(async move {
-                match guard.check(&history) {
-                    Ok(()) => Ok(history),
-                    Err(reason) => Err(AdkError::new(
-                        ErrorComponent::Agent,
-                        ErrorCategory::Unavailable,
-                        "agent.loop_guard_stopped",
-                        reason,
-                    )),
-                }
-            }) as Pin<Box<dyn Future<Output = Result<Vec<Content>>> + Send>>
-        })
+        Box::new(
+            move |_ctx: Arc<dyn CallbackContext>, history: Vec<Content>| {
+                let guard = self;
+                Box::pin(async move {
+                    match guard.check(&history) {
+                        Ok(()) => Ok(history),
+                        Err(reason) => Err(AdkError::new(
+                            ErrorComponent::Agent,
+                            ErrorCategory::Unavailable,
+                            "agent.loop_guard_stopped",
+                            reason,
+                        )),
+                    }
+                }) as Pin<Box<dyn Future<Output = Result<Vec<Content>>> + Send>>
+            },
+        )
     }
 
     /// 检查历史尾部窗口的工具调用；Err(原因) = 判定为循环。
@@ -87,9 +92,7 @@ impl LoopGuard {
         let redundant = analysis
             .total_tool_calls
             .saturating_sub(analysis.useful_tool_calls);
-        if identical >= self.max_identical_calls.max(2)
-            || redundant >= self.max_redundant.max(1)
-        {
+        if identical >= self.max_identical_calls.max(2) || redundant >= self.max_redundant.max(1) {
             // 技术细节只进日志（排查面），用户文案不带计数黑话
             tracing::warn!(
                 identical,

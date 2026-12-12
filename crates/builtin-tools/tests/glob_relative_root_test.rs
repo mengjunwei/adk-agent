@@ -34,8 +34,7 @@ async fn glob_and_grep_survive_relative_root() {
             util_redact::Redactor::new(),
         )),
     );
-    let ctx: Arc<dyn adk_core::ToolContext> =
-        Arc::new(StubCtx {});
+    let ctx: Arc<dyn adk_core::ToolContext> = Arc::new(StubCtx {});
 
     let glob = tools
         .iter()

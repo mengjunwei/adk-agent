@@ -54,14 +54,18 @@ async fn tester_user_id(conn: &DatabaseConnection) -> Uuid {
     m.unwrap_or_else(|| panic!("夹具用户 tester 应存在")).id
 }
 
-/// 造会话行（sessions FK：tenant/owner 父行由夹具提供）。
+/// 造会话行（sessions FK：tenant/owner 父行由夹具提供；会话自组织基座迁移起
+/// 归属团队——夹具补一个 teams 父行，可见性私有）。
 async fn insert_session(conn: &DatabaseConnection, tenant: Uuid, owner: Uuid) -> Uuid {
     let id = Uuid::now_v7();
     let now = chrono::Utc::now();
+    let team = db_entities::fixtures::seed_team(conn, tenant, owner).await;
     let row = db_entities::sessions::ActiveModel {
         id: Set(id),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         title: Set(Some("goal 路由测试会话".into())),
         model_id: Set(None),
         settings: Set(None),

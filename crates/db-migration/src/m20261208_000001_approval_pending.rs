@@ -72,14 +72,26 @@ fn create_approval_pending() -> TableCreateStatement {
         ) // = request_id，UUIDv7 应用层生成（规范 1）
         .col(ColumnDef::new(ApprovalPending::TenantId).uuid().not_null()) // 租户前导（规范 13）
         .col(ColumnDef::new(ApprovalPending::SessionId).uuid().not_null())
-        .col(ColumnDef::new(ApprovalPending::OwnerUserId).uuid().not_null())
-        .col(ColumnDef::new(ApprovalPending::RunId).string_len(255).not_null())
+        .col(
+            ColumnDef::new(ApprovalPending::OwnerUserId)
+                .uuid()
+                .not_null(),
+        )
+        .col(
+            ColumnDef::new(ApprovalPending::RunId)
+                .string_len(255)
+                .not_null(),
+        )
         .col(
             ColumnDef::new(ApprovalPending::FunctionCallId)
                 .string_len(255)
                 .not_null(),
         )
-        .col(ColumnDef::new(ApprovalPending::Tool).string_len(64).not_null())
+        .col(
+            ColumnDef::new(ApprovalPending::Tool)
+                .string_len(64)
+                .not_null(),
+        )
         .col(ColumnDef::new(ApprovalPending::Preview).text().not_null())
         .col(
             ColumnDef::new(ApprovalPending::CreatedAt)
@@ -87,9 +99,11 @@ fn create_approval_pending() -> TableCreateStatement {
                 .not_null(),
         )
         .col(ColumnDef::new(ApprovalPending::DecisionJson).text().null()) // NULL=未决 / Some=已决
-        .col(ColumnDef::new(ApprovalPending::DecidedAt)
-            .timestamp_with_time_zone()
-            .null())
+        .col(
+            ColumnDef::new(ApprovalPending::DecidedAt)
+                .timestamp_with_time_zone()
+                .null(),
+        )
         .to_owned()
 }
 

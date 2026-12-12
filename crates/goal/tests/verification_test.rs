@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use adk_core::{DurableRunStore, RunFilter, RunState};
 use adk_session::SqliteRunStore;
 use goal::lifecycle::{
-    GoalLifecycle, GOAL_VERDICT_PREFIX, continuation_prompt, goal_verdict, should_verify,
+    GOAL_VERDICT_PREFIX, GoalLifecycle, continuation_prompt, goal_verdict, should_verify,
     verification_prompt,
 };
 use goal::store::{GoalEventSink, GoalStore};
@@ -27,6 +27,8 @@ use wire::dto::GoalSnapshot;
 /// 测试租户/属主（store_test 同款常量口径）。
 const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 const USER: &str = "22222222-2222-2222-2222-222222222222";
+/// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const TEAM: &str = "66666666-6666-6666-6666-666666666666";
 const QUEUE: &str = "goal-verify-q";
 const TS: &str = "2026-12-09T00:00:00Z";
 
@@ -98,6 +100,18 @@ impl Rig {
                     sea_orm::Value::String(Some(TS.into())),
                 ],
             ),
+            // 会话自组织基座迁移起归属团队：fallback_team 需要租户已有未归档 teams 行
+            (
+                "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(uid(TEAM))),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("默认团队".into())),
+                    sea_orm::Value::Uuid(Some(user)),
+                    sea_orm::Value::String(Some(TS.into())),
+                ],
+            ),
         ] {
             db.conn()
                 .execute_raw(sea_orm::Statement::from_sql_and_values(
@@ -124,8 +138,12 @@ impl Rig {
             db.clone(),
             transcript::TranscriptStore::new(db.clone(), objects),
         ));
-        let file = std::env::temp_dir().join(format!("goal-verify-runs-{}.db", Uuid::now_v7().simple()));
-        let url = format!("sqlite://{}?mode=rwc", file.to_string_lossy().replace('\\', "/"));
+        let file =
+            std::env::temp_dir().join(format!("goal-verify-runs-{}.db", Uuid::now_v7().simple()));
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            file.to_string_lossy().replace('\\', "/")
+        );
         let runs = match SqliteRunStore::new(&url).await {
             Ok(s) => s,
             Err(e) => panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message),
@@ -189,13 +207,7 @@ impl Rig {
     }
 
     /// 指定 usage 的完成轮（预算水位测试用）。
-    async fn finish_round_usage(
-        &self,
-        goal: &GoalSnapshot,
-        text: &str,
-        verify: bool,
-        usage: i64,
-    ) {
+    async fn finish_round_usage(&self, goal: &GoalSnapshot, text: &str, verify: bool, usage: i64) {
         let ctx = RunContext {
             run_id: format!("round-{}", Uuid::now_v7().simple()),
             goal_id: Some(goal.goal_id.clone()),
@@ -244,8 +256,14 @@ impl Rig {
 
 #[test]
 fn goal_verdict_parses_complete_and_incomplete() {
-    assert_eq!(goal_verdict("GOAL_VERDICT: complete 目标已达成"), Some(true));
-    assert_eq!(goal_verdict("GOAL_VERDICT: incomplete 还差一步"), Some(false));
+    assert_eq!(
+        goal_verdict("GOAL_VERDICT: complete 目标已达成"),
+        Some(true)
+    );
+    assert_eq!(
+        goal_verdict("GOAL_VERDICT: incomplete 还差一步"),
+        Some(false)
+    );
     // 大小写不敏感
     assert_eq!(goal_verdict("goal_verdict: Complete"), Some(true));
     assert_eq!(goal_verdict("GOAL_VERDICT: INCOMPLETE"), Some(false));
@@ -358,19 +376,28 @@ fn snap(run_seq: i64, token_budget: Option<i64>, tokens_used: i64) -> GoalSnapsh
 fn verification_prompt_carries_objective_and_verdict_instruction() {
     let goal = snap(2, Some(5000), 400);
     let prompt = verification_prompt(&goal, Some("上一轮结果摘要"));
-    assert!(prompt.contains("verification round"), "校验轮身份自明：{prompt}");
+    assert!(
+        prompt.contains("verification round"),
+        "校验轮身份自明：{prompt}"
+    );
     assert!(prompt.contains("测试目标"), "objective 嵌入");
     assert!(prompt.contains("4600"), "剩余预算嵌入（5000-400）");
     assert!(prompt.contains("上一轮结果摘要"), "上一轮结果嵌入");
     assert!(prompt.contains(GOAL_VERDICT_PREFIX), "结构化判定指令在场");
-    assert!(prompt.contains("GOAL_VERDICT: incomplete"), "双分支指令完整");
+    assert!(
+        prompt.contains("GOAL_VERDICT: incomplete"),
+        "双分支指令完整"
+    );
     // 无上一轮结果：摘要段省略（continuation_prompt 同构口径）
     let prompt = verification_prompt(&goal, None);
     assert!(!prompt.contains("Previous round result"));
     // 与续跑 prompt 可区分（校验轮不携带续跑指令）
     let continuation = continuation_prompt(&goal, None);
     assert!(continuation.contains("GOAL_COMPLETE"));
-    assert!(!prompt.contains("GOAL_COMPLETE:"), "校验轮 prompt 不含显式宣告协议");
+    assert!(
+        !prompt.contains("GOAL_COMPLETE:"),
+        "校验轮 prompt 不含显式宣告协议"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +440,10 @@ async fn continuation_inserts_verification_round_at_nth_round() {
         Some(false),
         "校验轮 incomplete 后续跑常规轮"
     );
-    let prompt = latest.get("text").and_then(Value::as_str).unwrap_or_default();
+    let prompt = latest
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     assert!(
         prompt.contains("GOAL_COMPLETE"),
         "常规轮走 continuation prompt：{prompt}"
@@ -469,12 +499,15 @@ async fn disabled_verification_never_inserts_rounds() {
     let rig = Rig::new(0).await;
     let goal = rig.start_goal("禁用校验轮目标", None).await;
     for round in 1..=3 {
-        rig.finish_round(&goal, &format!("第 {round} 轮推进"), false).await;
+        rig.finish_round(&goal, &format!("第 {round} 轮推进"), false)
+            .await;
     }
     let inputs = rig.queued_inputs().await;
     assert_eq!(inputs.len(), 4, "start_goal 首轮 + 三轮常规续跑");
     assert!(
-        inputs.iter().all(|i| i.get("verify").and_then(Value::as_bool) == Some(false)),
+        inputs
+            .iter()
+            .all(|i| i.get("verify").and_then(Value::as_bool) == Some(false)),
         "禁用态全程无校验标记"
     );
 }
@@ -483,14 +516,15 @@ async fn disabled_verification_never_inserts_rounds() {
 #[tokio::test]
 async fn budget_watermark_triggers_verification_round() {
     let rig = Rig::new(1000).await; // 轮次触发面等效禁用（模拟轮次有限）
-    let goal = rig
-        .start_goal("预算水位校验目标", Some(1000))
-        .await;
+    let goal = rig.start_goal("预算水位校验目标", Some(1000)).await;
     // 首轮完成（usage=100 → used=100，剩余 90%）：未触发，常规续跑
     rig.finish_round(&goal, "推进", false).await;
     let inputs = rig.queued_inputs().await;
     assert_eq!(
-        inputs.last().and_then(|i| i.get("verify")).and_then(Value::as_bool),
+        inputs
+            .last()
+            .and_then(|i| i.get("verify"))
+            .and_then(Value::as_bool),
         Some(false),
         "预算充足时不插校验轮"
     );
@@ -498,7 +532,10 @@ async fn budget_watermark_triggers_verification_round() {
     rig.finish_round_usage(&goal, "再推进", false, 800).await;
     let inputs = rig.queued_inputs().await;
     assert_eq!(
-        inputs.last().and_then(|i| i.get("verify")).and_then(Value::as_bool),
+        inputs
+            .last()
+            .and_then(|i| i.get("verify"))
+            .and_then(Value::as_bool),
         Some(true),
         "预算水位（剩余 ≤25%）触发校验轮"
     );

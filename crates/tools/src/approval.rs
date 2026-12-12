@@ -198,7 +198,10 @@ pub async fn hold_or_take_decision(
         return Ok(Some(decision));
     }
     // ② 登记 pending（upsert 幂等；同 call_id 已决条目由 store 保留语义兜底）
-    store.record_pending(pending.clone()).await.map_err(store_err)?;
+    store
+        .record_pending(pending.clone())
+        .await
+        .map_err(store_err)?;
     // ②b 原生收件箱提交（submit_call：宽 pending 登记 + 收件箱请求卡片）——
     // 失败不阻断窄面停靠（收件箱缺席只降级 REST 决策路径，窄面照常闭环）
     let inbox_call = adk_core::ApprovalCall {

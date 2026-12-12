@@ -34,6 +34,8 @@ serde_json.workspace = true
 async-trait.workspace = true
 
 [dev-dependencies]
+db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
 config.workspace = true
 db-migration.workspace = true
 kv-memory.workspace = true
+chrono.workspace = true            # 夹具时间戳（组织行 created_at）

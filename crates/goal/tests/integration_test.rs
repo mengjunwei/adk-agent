@@ -61,6 +61,8 @@ use wire::dto::GoalSnapshot;
 const TENANT: &str = "33333333-3333-3333-3333-333333333333";
 /// 测试属主（user_id = owner_user_id UUID 字符串）。
 const USER: &str = "44444444-4444-4444-4444-444444444444";
+/// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const TEAM: &str = "55555555-5555-5555-5555-555555555555";
 const QUEUE: &str = "goal-e2e-q";
 const AGENT: &str = "goal_e2e_agent";
 
@@ -323,6 +325,20 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::String(Some("goal-e2e-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("e2e 测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 会话自组织基座迁移起归属团队：start_goal 经 DbSessionService create，
+        // fallback_team 需要租户已有未归档 teams 行（teams.created_by FK→users，
+        // 置于 users 后）
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(user)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
@@ -797,10 +813,7 @@ async fn e2e_ask_text_full_loop_real_route() {
     // run Waiting 轮询到位（等待表落库批注：工具挂起路径经库登记后 goal paused 与
     // run Waiting 的写入窗口拉开——直取记录的既有形态在机器负载下偶见非 Waiting
     // 快照，改 wait_run 轮询等 Waiting 再断言 checkpoint，语义等价消时序脆弱）
-    let record = wait_run(&rig, |r| {
-        r.run_id == run_id && r.state == RunState::Waiting
-    })
-    .await;
+    let record = wait_run(&rig, |r| r.run_id == run_id && r.state == RunState::Waiting).await;
     let (_fingerprints, expires_at) = assert_parked(&record, &run_id);
     if expires_at.is_some() {
         panic!("pause 档 checkpoint expires_at 应为 None（等人工），实际 {expires_at:?}");

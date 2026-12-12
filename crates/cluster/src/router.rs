@@ -129,7 +129,12 @@ impl SessionRouter {
                 // 会把活 run 的租约 TTL 顶成 30s）：路由事实已落行（assign 是显式的
                 // 会话转移意图），该残留不阻塞路由，由执行路径在该会话首次 run 前的
                 // lease 仲裁兜底——此处仅登记，不丢弃为无声失败。
-                if self.lease.acquire(session_id, target, self.ttl).await?.is_none() {
+                if self
+                    .lease
+                    .acquire(session_id, target, self.ttl)
+                    .await?
+                    .is_none()
+                {
                     tracing::warn!(
                         session = %session_id,
                         node = %target,

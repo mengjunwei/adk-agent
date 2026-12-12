@@ -152,7 +152,15 @@ impl SkillAdminService {
     // ===== 五件套 =====
 
     /// 创建：校验链 → 上限/唯一治理 → 写穿（先文件后行，插行失败删文件）→ id。
-    pub async fn create(&self, tenant_id: Uuid, input: SkillInput) -> AppResult<Uuid> {
+    /// `team_id` 是归属团队、`owner_user_id` 是属主，由调用方解析并校验；新建的
+    /// skill 对全团队可见。
+    pub async fn create(
+        &self,
+        tenant_id: Uuid,
+        team_id: Uuid,
+        owner_user_id: Uuid,
+        input: SkillInput,
+    ) -> AppResult<Uuid> {
         let parsed = self.validate_content(&input.slug, &input.content)?;
         // 租户数上限（计数 < max_per_tenant 才放行）
         let count = store::count_tenant(&self.db, tenant_id).await?;
@@ -162,13 +170,13 @@ impl SkillAdminService {
                 self.cfg.max_per_tenant
             )));
         }
-        // 同租户同 slug 唯一（UNIQUE 前置——裸约束冲突以 Database 错误浮出不贴管理面）
-        if store::find_by_slug(&self.db, tenant_id, &input.slug)
+        // 同团队同 slug 唯一（UNIQUE 前置——裸约束冲突以 Database 错误浮出不贴管理面）
+        if store::find_by_slug(&self.db, tenant_id, team_id, &input.slug)
             .await?
             .is_some()
         {
             return Err(AppError::Conflict(format!(
-                "slug {} 在本租户已存在（单活跃版本）——更新请走 update，改名请删除重建",
+                "slug {} 在本团队已存在（单活跃版本）——更新请走 update，改名请删除重建",
                 input.slug
             )));
         }
@@ -190,6 +198,9 @@ impl SkillAdminService {
             content: Set(input.content.clone()),
             builtin: Set(false), // V1 无内置播种面，恒 false（保护语义测试面直插）
             enabled: Set(input.enabled),
+            team_id: Set(team_id),
+            visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+            owner_user_id: Set(owner_user_id),
             created_at: Set(chrono::Utc::now()),
             updated_at: Set(chrono::Utc::now()),
         };
@@ -258,6 +269,9 @@ impl SkillAdminService {
             content: Set(m.content.clone()),
             builtin: Set(m.builtin),
             enabled: Set(final_enabled),
+            team_id: Set(m.team_id),
+            visibility: Set(m.visibility),
+            owner_user_id: Set(m.owner_user_id),
             updated_at: Set(chrono::Utc::now()),
             created_at: Set(m.created_at),
         };

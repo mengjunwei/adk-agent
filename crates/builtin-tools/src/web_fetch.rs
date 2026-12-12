@@ -82,7 +82,9 @@ pub fn web_fetch_tool(
                         .unwrap_or_default();
                     // 空参提前拦（对齐 shell.rs 口径：tool.invalid_arguments，模型可自纠）
                     if url.trim().is_empty() {
-                        return Err(crate::err::input_err("web_fetch url 为空（模型侧参数缺失）"));
+                        return Err(crate::err::input_err(
+                            "web_fetch url 为空（模型侧参数缺失）",
+                        ));
                     }
                     if prompt.trim().is_empty() {
                         return Err(crate::err::input_err(

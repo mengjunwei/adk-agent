@@ -17,9 +17,7 @@
 //! （runner 运行时暴露）。
 use std::sync::Arc;
 
-use adk_core::intra_compaction::{
-    DEFAULT_CONTEXT_WINDOW_FRACTION, estimate_content_tokens,
-};
+use adk_core::intra_compaction::{DEFAULT_CONTEXT_WINDOW_FRACTION, estimate_content_tokens};
 use adk_core::{Tool, ToolContext};
 use adk_tool::FunctionTool;
 use serde_json::{Value, json};
@@ -56,9 +54,7 @@ pub fn context_usage_tool(
                     return Ok(json!({ "available": false }));
                 };
                 // measured：session state 的 usage 种子（{"total","window","run_id","at"}）
-                let seed = ctx
-                    .session()
-                    .and_then(|s| s.state().get(usage_seed_key));
+                let seed = ctx.session().and_then(|s| s.state().get(usage_seed_key));
                 let seed_total = seed
                     .as_ref()
                     .and_then(|v| v.get("total").and_then(|t| t.as_i64()))
@@ -88,8 +84,7 @@ pub fn context_usage_tool(
                     None => {
                         // fallback：字符估算（与压缩器同口径 chars_per_token），
                         // 阈值同 run 前预压缩治理线（窗口 × 默认分率）
-                        let threshold =
-                            (window as f64 * DEFAULT_CONTEXT_WINDOW_FRACTION) as u64;
+                        let threshold = (window as f64 * DEFAULT_CONTEXT_WINDOW_FRACTION) as u64;
                         let history = ctx
                             .session()
                             .map(|s| s.conversation_history())

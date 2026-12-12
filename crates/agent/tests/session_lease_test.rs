@@ -29,7 +29,9 @@ async fn sqlite_bridge() -> (Arc<dyn SessionLease>, Arc<SqliteLeaseStore>) {
         .unwrap_or_else(|e| panic!("lease store 迁移失败：{}", e.message));
     let store = Arc::new(store);
     (
-        Arc::new(StoreSessionLease::new(store.clone() as Arc<dyn adk_core::LeaseStore>)),
+        Arc::new(StoreSessionLease::new(
+            store.clone() as Arc<dyn adk_core::LeaseStore>
+        )),
         store,
     )
 }
@@ -65,7 +67,10 @@ async fn same_owner_reentry_is_rejected() {
         .acquire(session, owner, Duration::from_secs(60))
         .await
         .unwrap_or_else(|e| panic!("acquire 失败：{e}"));
-    assert!(reentry.is_none(), "同 owner 未过期重入必须返回 None（防重入守卫）");
+    assert!(
+        reentry.is_none(),
+        "同 owner 未过期重入必须返回 None（防重入守卫）"
+    );
 }
 
 /// 互斥：owner-a 持有期 owner-b acquire → None（调用方归 4002 会话冲突，不回归）。
@@ -82,7 +87,10 @@ async fn second_owner_conflicts_while_held() {
         .acquire(session, Uuid::now_v7(), Duration::from_secs(60))
         .await
         .unwrap_or_else(|e| panic!("acquire 失败：{e}"));
-    assert!(second.is_none(), "他人持有期 acquire 必须 None（→ 4002 路径）");
+    assert!(
+        second.is_none(),
+        "他人持有期 acquire 必须 None（→ 4002 路径）"
+    );
 }
 
 /// 释放后重取：release 后新 owner acquire 成功且 generation 单调递增（fencing
@@ -183,7 +191,10 @@ async fn concurrent_same_owner_acquire_single_winner() {
         bridge.acquire(session, owner, Duration::from_secs(60)),
         bridge.acquire(session, owner, Duration::from_secs(60)),
     );
-    let (r1, r2) = (r1.unwrap_or_else(|e| panic!("acquire 失败：{e}")), r2.unwrap_or_else(|e| panic!("acquire 失败：{e}")));
+    let (r1, r2) = (
+        r1.unwrap_or_else(|e| panic!("acquire 失败：{e}")),
+        r2.unwrap_or_else(|e| panic!("acquire 失败：{e}")),
+    );
     let wins = usize::from(r1.is_some()) + usize::from(r2.is_some());
     assert_eq!(
         wins, 1,

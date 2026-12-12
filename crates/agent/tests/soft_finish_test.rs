@@ -94,7 +94,7 @@ async fn setup() -> AgentDeps {
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
         // 无人值守 run store（Task 5）：本测试为 attended 路径，恒 None
         durable_runs: None,
-        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
+        audit: None,           // 治理审计挂点（对账裁定项二）——测试形态旁路
         skill_prompt_chars: 0, // 容量面板 skills 桶测量（测试形态 skill 域关闭）
     }
 }
@@ -128,6 +128,7 @@ async fn seed_and_session(
     .insert(deps.db.conn())
     .await
     .unwrap_or_else(|e| panic!("seed users 失败：{e}"));
+    let team = db_entities::fixtures::seed_team(deps.db.conn(), tenant, owner).await;
     let provider_id = uuid::Uuid::now_v7();
     let model_id = uuid::Uuid::now_v7();
     let sealed = util_crypto::envelope::seal(
@@ -145,6 +146,9 @@ async fn seed_and_session(
         api_key_enc: Set(Some(sealed)),
         key_suffix: Set(None),
         enabled: Set(true),
+        team_id: Set(team),
+        visibility: Set(1),
+        owner_user_id: Set(owner),
     }
     .insert(deps.db.conn())
     .await

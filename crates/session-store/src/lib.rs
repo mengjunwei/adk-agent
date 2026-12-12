@@ -4,6 +4,6 @@ pub mod service;
 pub mod session;
 pub mod state;
 
-pub use service::{DbSessionService, INITIAL_STATE_KEY};
+pub use service::{DbSessionService, INITIAL_STATE_KEY, TEAM_STATE_KEY};
 pub use session::{DbSession, MemEvents};
 pub use state::MemState;

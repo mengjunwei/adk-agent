@@ -126,9 +126,8 @@ async fn serve_solo(
             e.message
         )));
     }
-    let leases: Arc<dyn agent::SessionLease> = Arc::new(agent::StoreSessionLease::new(Arc::new(
-        lease_store,
-    )));
+    let leases: Arc<dyn agent::SessionLease> =
+        Arc::new(agent::StoreSessionLease::new(Arc::new(lease_store)));
     // ⑦⑧ 域服务装配段（两分支共用，Task 11 防漂移）
     let ds = build_domain_services(
         &cfg,
@@ -280,6 +279,8 @@ pub(crate) struct DomainServices {
     pub bus: bus::EventBus,
     pub auth: Arc<authn::AuthService>,
     pub authz: Arc<authz::GrantsBook>,
+    /// 组织管理服务（租户 / 团队 / 成员 / 角色）：http-api 解析归属团队、管理面写入经此。
+    pub org: Arc<authz::OrgService>,
     pub sessions: Arc<session::SessionService>,
     pub agent: Arc<agent::AgentService>,
     pub approval_gate: Arc<approval::ApprovalGateImpl>,
@@ -353,6 +354,7 @@ pub(crate) async fn build_domain_services(
         util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
     ));
     let authz = Arc::new(authz::GrantsBook::new(db.as_ref().clone(), cache.clone()));
+    let org = Arc::new(authz::OrgService::new(db.as_ref().clone(), authz.clone()));
     // TranscriptStore 不可 Clone（测试夹具同款惯例：各消费方独立构造，local 后端同
     // 根目录语义等价）
     let sessions = Arc::new(session::SessionService::new(
@@ -456,10 +458,8 @@ pub(crate) async fn build_domain_services(
             bcfg = bcfg.user_agent(ua.clone());
         }
         let session = Arc::new(adk_browser::BrowserSession::new(bcfg));
-        let ts = adk_browser::BrowserToolset::with_profile(
-            session,
-            adk_browser::BrowserProfile::Full,
-        );
+        let ts =
+            adk_browser::BrowserToolset::with_profile(session, adk_browser::BrowserProfile::Full);
         // 二进制落盘 + 字符串预算装饰（PDF/截图 base64 不进上下文、文本输出
         // 过 64K 治理管线，见输出预算装饰段注）——套在审批过滤之内：读取类
         // 直通到装饰
@@ -519,83 +519,87 @@ pub(crate) async fn build_domain_services(
     // allowed-tools 解析快照只含平台静态工具面（board/subagent/mcp 动态工具不进
     // 快照——Permissive 兜底，边界见 skill 装配段模块注释）。
     #[cfg(feature = "skill")]
-    let (skill_svc, skill_caps_ready, skill_prompt_chars) = match assemble_skill(&cfg.skill, &db).await {
-        Ok(Some(assembly)) => {
-            let registry = Arc::new(skill::PlatformToolRegistry::new(builtin_snapshot));
-            // skills 桶测量（容量面板七桶分解）：工具集在位时以 SkillToolset
-            // process_llm_request 同参构造注入指令块（progressive.rs——prefix=
-            // None、三核心工具全可用、无脚本执行），与实际注入文本一致；正文
-            // 按需 load_skill 进对话后自然计入 messages 桶。装载失败/空租户 = 0
-            // （fail-open，面板 skills 桶零占比）。
-            let measured = match skill::build_skill_toolset(
-                &assembly.materialize_root,
-                default_tenant,
-                registry,
-                &cfg.skill,
-            )
-            .await
-            {
-                Ok(Some(toolset)) => {
-                    tracing::info!(
-                        root = %assembly.materialize_root.display(),
-                        tenant = %default_tenant,
-                        "skill 工具集装载成功（三工具 member 已挂）"
-                    );
-                    members.push(toolset);
-                    skill::build_skill_system_instruction(
-                        None,
-                        Some(&["list_skills", "load_skill", "load_skill_resource"]),
-                        None,
-                        false,
-                    )
-                    .len() as u64
-                }
-                // 空租户零 skill——零 member 不空挂三工具（能力位仍上报，见 push 区）
-                Ok(None) => {
-                    tracing::info!(
-                        root = %assembly.materialize_root.display(),
-                        tenant = %default_tenant,
-                        "skill 索引为空——零 member（无 skill 或发现语义未命中物化布局）"
-                    );
-                    0
-                }
-                // 装载失败 warn 忽略 member 不进（mcp toolset 同槽同构纪律）；
-                // **capabilities 仍上报**——skill_caps_ready 取 (admin, true)，
-                // 能力位表态"域开启"非"有工具面"（board 同款；管理面可用与
-                // 工具面独立——deviations ⑥ 补充登记，测试锁定
-                // build_err_caps_still_reported）
-                Err(e) => {
-                    tracing::warn!(error = %e, "skill 工具集装载失败，已忽略挂载");
-                    0
-                }
-            };
-            (Some(assembly.admin), true, measured)
-        }
-        // kill switch 关——三断面全零
-        Ok(None) => (None, false, 0),
-        // 模块门兜底（非死分支断言）：配置级故障在 assemble_skill 内已 panic，
-        // 本臂属防御形态——装配失败零装配零上报不带病运行（签名对齐
-        // goal/subagent 装配函数族所需，语义见 assemble_skill # Errors）
-        Err(e) => {
-            tracing::warn!(error = %e, "skill 装配失败，零装配零上报");
-            (None, false, 0)
-        }
-    };
+    let (skill_svc, skill_caps_ready, skill_prompt_chars) =
+        match assemble_skill(&cfg.skill, &db).await {
+            Ok(Some(assembly)) => {
+                let registry = Arc::new(skill::PlatformToolRegistry::new(builtin_snapshot));
+                // skills 桶测量（容量面板七桶分解）：工具集在位时以 SkillToolset
+                // process_llm_request 同参构造注入指令块（progressive.rs——prefix=
+                // None、三核心工具全可用、无脚本执行），与实际注入文本一致；正文
+                // 按需 load_skill 进对话后自然计入 messages 桶。装载失败/空租户 = 0
+                // （fail-open，面板 skills 桶零占比）。
+                let measured = match skill::build_skill_toolset(
+                    &assembly.materialize_root,
+                    default_tenant,
+                    registry,
+                    &cfg.skill,
+                )
+                .await
+                {
+                    Ok(Some(toolset)) => {
+                        tracing::info!(
+                            root = %assembly.materialize_root.display(),
+                            tenant = %default_tenant,
+                            "skill 工具集装载成功（三工具 member 已挂）"
+                        );
+                        members.push(toolset);
+                        skill::build_skill_system_instruction(
+                            None,
+                            Some(&["list_skills", "load_skill", "load_skill_resource"]),
+                            None,
+                            false,
+                        )
+                        .len() as u64
+                    }
+                    // 空租户零 skill——零 member 不空挂三工具（能力位仍上报，见 push 区）
+                    Ok(None) => {
+                        tracing::info!(
+                            root = %assembly.materialize_root.display(),
+                            tenant = %default_tenant,
+                            "skill 索引为空——零 member（无 skill 或发现语义未命中物化布局）"
+                        );
+                        0
+                    }
+                    // 装载失败 warn 忽略 member 不进（mcp toolset 同槽同构纪律）；
+                    // **capabilities 仍上报**——skill_caps_ready 取 (admin, true)，
+                    // 能力位表态"域开启"非"有工具面"（board 同款；管理面可用与
+                    // 工具面独立——deviations ⑥ 补充登记，测试锁定
+                    // build_err_caps_still_reported）
+                    Err(e) => {
+                        tracing::warn!(error = %e, "skill 工具集装载失败，已忽略挂载");
+                        0
+                    }
+                };
+                (Some(assembly.admin), true, measured)
+            }
+            // kill switch 关——三断面全零
+            Ok(None) => (None, false, 0),
+            // 模块门兜底（非死分支断言）：配置级故障在 assemble_skill 内已 panic，
+            // 本臂属防御形态——装配失败零装配零上报不带病运行（签名对齐
+            // goal/subagent 装配函数族所需，语义见 assemble_skill # Errors）
+            Err(e) => {
+                tracing::warn!(error = %e, "skill 装配失败，零装配零上报");
+                (None, false, 0)
+            }
+        };
     #[cfg(not(feature = "skill"))]
     let skill_prompt_chars: u64 = 0;
     let combined: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
     // 工具生命周期钩子（[hooks] 域，借鉴 harness §7.22）：enabled 且规则非空时把
     // 全工具面包进 HookedToolset——pre/post 命令按名册预筛、fail_closed 护栏阻断
-    let tools_set: Arc<dyn adk_core::Toolset> =
-        if cfg.hooks.enabled && !cfg.hooks.rules.is_empty() {
-            tracing::info!(rules = cfg.hooks.rules.len(), "工具生命周期钩子已启用（[[hooks.rules]]）");
-            Arc::new(tool_hooks::HookedToolset::new(
-                combined,
-                cfg.hooks.rules.clone(),
-            ))
-        } else {
-            combined
-        };
+    let tools_set: Arc<dyn adk_core::Toolset> = if cfg.hooks.enabled && !cfg.hooks.rules.is_empty()
+    {
+        tracing::info!(
+            rules = cfg.hooks.rules.len(),
+            "工具生命周期钩子已启用（[[hooks.rules]]）"
+        );
+        Arc::new(tool_hooks::HookedToolset::new(
+            combined,
+            cfg.hooks.rules.clone(),
+        ))
+    } else {
+        combined
+    };
     #[cfg(feature = "attachments")]
     let artifacts = Some(Arc::new(artifact::ArtifactService::new(
         storage.clone(),
@@ -704,6 +708,7 @@ pub(crate) async fn build_domain_services(
         bus,
         auth,
         authz,
+        org,
         sessions,
         agent,
         approval_gate,
@@ -781,6 +786,7 @@ pub(crate) fn assemble_http_state(
         bus: ds.bus.clone(),
         auth: ds.auth.clone(),
         authz: ds.authz.clone(),
+        org: ds.org.clone(),
         sessions: ds.sessions.clone(),
         // Inner.transcript 独立构造（TranscriptStore 不可 Clone，同上惯例）
         transcript: transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
@@ -934,7 +940,9 @@ impl SubagentProgressPush {
         {
             let mut last = self.last_push.lock().unwrap_or_else(|e| e.into_inner());
             let now = std::time::Instant::now();
-            if let Some(t) = last.get(id) && now.duration_since(*t) < self.min_interval {
+            if let Some(t) = last.get(id)
+                && now.duration_since(*t) < self.min_interval
+            {
                 return;
             }
             last.insert(id.to_string(), now);
@@ -1052,9 +1060,9 @@ impl goal::RunEventForwarder for BusRunEventForwarder {
             {
                 // 抄送归属（无人值守轮 input 恒带 tenant_id/owner——enqueue 侧
                 // 写入；解析失败 = 契约外 run，桥旁路跳过）
-                let Ok(tenant_id) = uuid::Uuid::parse_str(
-                    ctx.tenant_id.as_deref().unwrap_or_default(),
-                ) else {
+                let Ok(tenant_id) =
+                    uuid::Uuid::parse_str(ctx.tenant_id.as_deref().unwrap_or_default())
+                else {
                     continue;
                 };
                 let Ok(owner_user_id) = uuid::Uuid::parse_str(&ctx.user_id) else {
@@ -1169,9 +1177,9 @@ impl BusSubagentSink {
             };
             // 子会话工具统计（后端联动批 5）：查询失败降级 None（快照其余字段
             // 不受影响——与 REST 回读同一派生函数）
-            let stats = http_api::routes::subagents::subagent_tool_stats(&transcript, &record).await;
-            let snapshot =
-                http_api::routes::subagents::subagent_snapshot(&record, &launch, stats);
+            let stats =
+                http_api::routes::subagents::subagent_tool_stats(&transcript, &record).await;
+            let snapshot = http_api::routes::subagents::subagent_snapshot(&record, &launch, stats);
             let event = match variant {
                 SubagentVariant::Started => wire::SseEvent::SubagentStarted { subagent: snapshot },
                 SubagentVariant::Running => wire::SseEvent::SubagentRunning { subagent: snapshot },
@@ -1698,7 +1706,10 @@ pub async fn assemble_goal(
             last_push: std::sync::Mutex::new(std::collections::HashMap::new()),
         }),
         artifacts: input.artifacts.clone(),
-        transcript: transcript::TranscriptStore::new(input.db.as_ref().clone(), input.storage.clone()),
+        transcript: transcript::TranscriptStore::new(
+            input.db.as_ref().clone(),
+            input.storage.clone(),
+        ),
         workspace_root: tool_workspace_root(),
     });
     let worker_cfg = worker_cfg.with_event_forwarder(forwarder);
@@ -1930,7 +1941,9 @@ pub(crate) async fn production_goal_runner_factory(
                 })
             }))
             .build()
-            .map_err(|e| util::AppError::Internal(format!("LlmAgent 构造失败：{} {}", e.code, e.message)))?;
+            .map_err(|e| {
+                util::AppError::Internal(format!("LlmAgent 构造失败：{} {}", e.code, e.message))
+            })?;
         // 软收尾 wrapper（best-practices §2.2）：超限/空轮体面终答保上下文价值
         let agent: Arc<dyn adk_core::Agent> =
             agent::SoftFinishAgent::wrap(Arc::new(agent), model.clone() as Arc<dyn adk_core::Llm>)?;
@@ -1952,7 +1965,9 @@ pub(crate) async fn production_goal_runner_factory(
             .approval_store(approval_gate.clone())
             .action_ledger(ledger.clone())
             .build()
-            .map_err(|e| util::AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message)))
+            .map_err(|e| {
+                util::AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message))
+            })
     }))
 }
 
@@ -2628,9 +2643,15 @@ async fn audit_tool_verdict(
         .policy_ref(policy_ref)
         .ext("tool", serde_json::Value::String(tool.to_string()))
         .ext("command", serde_json::Value::String(command.to_string()))
-        .ext("functionCallId", serde_json::Value::String(ctx.function_call_id().to_string()))
+        .ext(
+            "functionCallId",
+            serde_json::Value::String(ctx.function_call_id().to_string()),
+        )
         // 框架 gate 对每条记录追加 sessionId——本 helper 自补同键（resource_id 检索口径）
-        .ext("sessionId", serde_json::Value::String(ctx.session_id().to_string()));
+        .ext(
+            "sessionId",
+            serde_json::Value::String(ctx.session_id().to_string()),
+        );
     // 落库失败仅 log（审计是旁路，不得挡已裁决的放行/拒绝）
     if let Err(e) = trail.record(draft).await {
         tracing::warn!(error = %e, action, "shell 裁决审计记录失败（不阻断裁决）");
@@ -2777,13 +2798,9 @@ impl adk_core::Tool for ApprovalShellTool {
                     created_at: chrono::Utc::now(),
                 };
                 let store: Arc<dyn tools::ApprovalStore> = self.gate.clone();
-                match tools::hold_or_take_decision(
-                    store,
-                    ctx.as_ref(),
-                    pending,
-                    request,
-                    |a| ctx.set_actions(a),
-                )
+                match tools::hold_or_take_decision(store, ctx.as_ref(), pending, request, |a| {
+                    ctx.set_actions(a)
+                })
                 .await?
                 {
                     // shell 忽略 answer 文本（answer=None 纯批准与 Some 等效——文本
@@ -3001,13 +3018,9 @@ impl adk_core::Tool for ApprovalUrlTool {
                     created_at: chrono::Utc::now(),
                 };
                 let store: Arc<dyn tools::ApprovalStore> = self.gate.clone();
-                match tools::hold_or_take_decision(
-                    store,
-                    ctx.as_ref(),
-                    pending,
-                    request,
-                    |a| ctx.set_actions(a),
-                )
+                match tools::hold_or_take_decision(store, ctx.as_ref(), pending, request, |a| {
+                    ctx.set_actions(a)
+                })
                 .await?
                 {
                     Some(tools::ApprovalDecision::Approve { .. }) => {
@@ -3210,13 +3223,9 @@ impl adk_core::Tool for ApprovalActionTool {
                     created_at: chrono::Utc::now(),
                 };
                 let store: Arc<dyn tools::ApprovalStore> = self.gate.clone();
-                match tools::hold_or_take_decision(
-                    store,
-                    ctx.as_ref(),
-                    pending,
-                    request,
-                    |a| ctx.set_actions(a),
-                )
+                match tools::hold_or_take_decision(store, ctx.as_ref(), pending, request, |a| {
+                    ctx.set_actions(a)
+                })
                 .await?
                 {
                     Some(tools::ApprovalDecision::Approve { .. }) => {
@@ -3277,11 +3286,9 @@ impl adk_core::Tool for ApprovalActionTool {
 fn govern_result_value(v: serde_json::Value, gov: &tools::OutputGovernor) -> serde_json::Value {
     match v {
         serde_json::Value::String(s) => serde_json::Value::String(gov.govern(&s)),
-        serde_json::Value::Array(a) => serde_json::Value::Array(
-            a.into_iter()
-                .map(|x| govern_result_value(x, gov))
-                .collect(),
-        ),
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.into_iter().map(|x| govern_result_value(x, gov)).collect())
+        }
         serde_json::Value::Object(o) => serde_json::Value::Object(
             o.into_iter()
                 .map(|(k, x)| (k, govern_result_value(x, gov)))
@@ -3443,10 +3450,7 @@ impl adk_core::Tool for BinaryArtifactTool {
             return Ok(out); // 形态变化原样透传（fail-open 不吞未知结果）
         };
         let ext = if field == "pdf_base64" { "pdf" } else { "png" };
-        let b64 = out
-            .get(field)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let b64 = out.get(field).and_then(|v| v.as_str()).unwrap_or_default();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| adk_core::AdkError::tool(format!("base64 解码失败：{e}")))?;
@@ -3494,12 +3498,10 @@ impl adk_core::Toolset for ArtifactSaveToolset {
             .into_iter()
             .map(|t| {
                 let t: Arc<dyn adk_core::Tool> = match t.name() {
-                    "browser_print_to_pdf" | "browser_screenshot" => {
-                        Arc::new(BinaryArtifactTool {
-                            inner: t,
-                            workspace_root: root.clone(),
-                        })
-                    }
+                    "browser_print_to_pdf" | "browser_screenshot" => Arc::new(BinaryArtifactTool {
+                        inner: t,
+                        workspace_root: root.clone(),
+                    }),
                     _ => t,
                 };
                 Arc::new(BudgetedBrowserTool::new(t, gov.clone())) as Arc<dyn adk_core::Tool>
@@ -3624,7 +3626,9 @@ mod kv_memory_shim {
 
 #[cfg(test)]
 mod tests {
-    use super::{BusRunEventForwarder, BusSubagentSink, SubagentProgressPush, cancel_active_sessions};
+    use super::{
+        BusRunEventForwarder, BusSubagentSink, SubagentProgressPush, cancel_active_sessions,
+    };
     use adk_session::SessionService as _;
     use goal::RunEventForwarder as _;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -3899,8 +3903,7 @@ mod tests {
             64 * 1024,
             util_redact::Redactor::new(),
         ));
-        let wf_inner =
-            builtin_tools::web_fetch_tool(Arc::new(NoopFetcher), governor.clone());
+        let wf_inner = builtin_tools::web_fetch_tool(Arc::new(NoopFetcher), governor.clone());
         let sh_inner = builtin_tools::shell_tool(Arc::new(NoopShell), governor);
         let wf = super::ApprovalUrlTool {
             inner: wf_inner.clone(),
@@ -3995,7 +3998,6 @@ mod tests {
             inner: Arc::new(registry),
             gate,
         };
-        use adk_core::Tool as _;
         use adk_core::Toolset as _;
         // 名册内：Ask 挂卡（无规则无 standing → confirmation_pending）
         for (tool_name, call, fired) in [
@@ -4170,7 +4172,6 @@ mod tests {
                 util_redact::Redactor::new(),
             )),
         };
-        use adk_core::Tool as _;
         use adk_core::Toolset as _;
         let ctx = AskCtx::new(uuid::Uuid::now_v7(), uuid::Uuid::now_v7(), "call-decls");
         let tools = ts
@@ -4509,11 +4510,28 @@ mod tests {
             row.operation, "shell.standing_allowed",
             "审计操作名（域.动作 点分式风格）"
         );
-        assert_eq!(row.tenant_id, tenant, "审计归属本租户（actor.tenant 缺省兜底 default_tenant）");
-        assert_eq!(row.user_id, Some(user), "审计归属会话属主（adk 身份 subject id 即 user UUID）");
-        assert_eq!(row.resource_type, "tool_call", "资源类型为框架 kind（tool_call）");
-        assert_eq!(row.resource_id, Some(session), "资源定位到本会话（ext.sessionId）");
-        let detail = row.detail.as_ref().unwrap_or_else(|| panic!("detail 必须有值"));
+        assert_eq!(
+            row.tenant_id, tenant,
+            "审计归属本租户（actor.tenant 缺省兜底 default_tenant）"
+        );
+        assert_eq!(
+            row.user_id,
+            Some(user),
+            "审计归属会话属主（adk 身份 subject id 即 user UUID）"
+        );
+        assert_eq!(
+            row.resource_type, "tool_call",
+            "资源类型为框架 kind（tool_call）"
+        );
+        assert_eq!(
+            row.resource_id,
+            Some(session),
+            "资源定位到本会话（ext.sessionId）"
+        );
+        let detail = row
+            .detail
+            .as_ref()
+            .unwrap_or_else(|| panic!("detail 必须有值"));
         assert_eq!(
             detail.get("policy_ref").and_then(|v| v.as_str()),
             Some("standing"),
@@ -4568,7 +4586,10 @@ mod tests {
             Some("confirmation_pending"),
             "未命中 standing 落挂起路径"
         );
-        assert!(audit_rows(&db).await.is_empty(), "挂起路径不写 standing 放行审计");
+        assert!(
+            audit_rows(&db).await.is_empty(),
+            "挂起路径不写 standing 放行审计"
+        );
         assert!(!inner.was_called(), "挂起态不得执行内部工具");
     }
 
@@ -4608,9 +4629,8 @@ mod tests {
         let session = uuid::Uuid::now_v7();
         let (gate, db) = ask_gate(tenant).await;
         // MockLlm：run1 = shell("cd") 调用；run2 = 最终回复（恢复轮模型接续）
-        let resp2 = adk_core::LlmResponse::new(
-            adk_core::Content::new("model").with_text("目录已切换"),
-        );
+        let resp2 =
+            adk_core::LlmResponse::new(adk_core::Content::new("model").with_text("目录已切换"));
         let mut resp2 = resp2;
         resp2.turn_complete = true;
         llm::test_support::install_default(Arc::new(llm::test_support::MockLlm::new(
@@ -4675,6 +4695,20 @@ mod tests {
             db.clone(),
             transcript::TranscriptStore::new(db.clone(), mk_store()),
         ));
+        // 会话自组织基座迁移起归属团队：sessions.create 的 fallback_team 需要
+        // 租户已有 teams 行——先补默认团队。
+        let team = uuid::Uuid::now_v7();
+        db_entities::teams::ActiveModel {
+            id: sea_orm::Set(team),
+            tenant_id: sea_orm::Set(tenant),
+            name: sea_orm::Set("默认团队".into()),
+            created_by: sea_orm::Set(owner),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            archived_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed teams 失败：{e}"));
         sessions
             .create(adk_session::CreateRequest {
                 app_name: tenant.to_string(),
@@ -4689,6 +4723,8 @@ mod tests {
         // 可解析的模型行（DbModelSource 全租户三级解析，seed 默认模型即可）
         let provider_id = uuid::Uuid::now_v7();
         let model_id = uuid::Uuid::now_v7();
+        // 供应商行自组织基座迁移起挂团队（team_id/owner_user_id NOT NULL FK）——
+        // 复用上方默认团队，可见性团队共享。
         let sealed = util_crypto::envelope::seal(
             &[7u8; 32],
             b"sk-probe",
@@ -4704,6 +4740,9 @@ mod tests {
             api_key_enc: sea_orm::Set(Some(sealed)),
             key_suffix: sea_orm::Set(None),
             enabled: sea_orm::Set(true),
+            team_id: sea_orm::Set(team),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+            owner_user_id: sea_orm::Set(owner),
         }
         .insert(db.conn())
         .await
@@ -4836,17 +4875,17 @@ mod tests {
         .await
         .unwrap_or_else(|e| panic!("resume run 应正常收尾：{e}"));
         let evs2 = sink2.0.lock().map(|g| g.clone()).unwrap_or_default();
-        let resumed = evs2.iter().any(|ev| matches!(
-            ev,
-            wire::SseEvent::ToolCallFinished { call_id, is_error, .. }
-                if call_id == "call-resume-1" && !*is_error
-        )) && evs2
+        let resumed = evs2.iter().any(|ev| {
+            matches!(
+                ev,
+                wire::SseEvent::ToolCallFinished { call_id, is_error, .. }
+                    if call_id == "call-resume-1" && !*is_error
+            )
+        }) && evs2
             .iter()
             .any(|ev| matches!(ev, wire::SseEvent::RunFinished { .. }));
         if !resumed {
-            panic!(
-                "恢复轮未消费决定（真机断链形态：重派后二次停靠）——SSE 序列 {evs2:?}"
-            );
+            panic!("恢复轮未消费决定（真机断链形态：重派后二次停靠）——SSE 序列 {evs2:?}");
         }
         assert!(inner.was_called(), "恢复轮应真正执行内部工具");
 
@@ -4865,14 +4904,24 @@ mod tests {
         let recovery = &rows[held_end + 1..];
         let kinds: Vec<i16> = recovery.iter().map(|r| r.kind).collect();
         assert!(
-            recovery.iter().any(|r| r.kind == transcript::EventKind::RUN_STARTED)
-                && recovery.iter().any(|r| r.kind == transcript::EventKind::TOOL_RESULT)
-                && recovery.iter().any(|r| r.kind == transcript::EventKind::MESSAGE)
-                && recovery.iter().any(|r| r.kind == transcript::EventKind::RUN_FINISHED),
+            recovery
+                .iter()
+                .any(|r| r.kind == transcript::EventKind::RUN_STARTED)
+                && recovery
+                    .iter()
+                    .any(|r| r.kind == transcript::EventKind::TOOL_RESULT)
+                && recovery
+                    .iter()
+                    .any(|r| r.kind == transcript::EventKind::MESSAGE)
+                && recovery
+                    .iter()
+                    .any(|r| r.kind == transcript::EventKind::RUN_FINISHED),
             "恢复轮 transcript 必须含 run_started/tool_result/message/run_finished 行，实际 {kinds:?}"
         );
         assert!(
-            !recovery.iter().any(|r| r.kind == transcript::EventKind::APPROVAL_REQUESTED),
+            !recovery
+                .iter()
+                .any(|r| r.kind == transcript::EventKind::APPROVAL_REQUESTED),
             "恢复轮消费决定后不得再次停靠（二次 approval_requested = 决定未消费回归），实际 {kinds:?}"
         );
 
@@ -4883,7 +4932,10 @@ mod tests {
         let tool_decision = audits.iter().find(|r| {
             r.resource_type == "tool_call"
                 && r.operation == "shell"
-                && r.detail.as_ref().and_then(|d| d.get("decision")).and_then(|v| v.as_str())
+                && r.detail
+                    .as_ref()
+                    .and_then(|d| d.get("decision"))
+                    .and_then(|v| v.as_str())
                     == Some("allowed")
         });
         assert!(
@@ -4893,7 +4945,10 @@ mod tests {
         );
         let approval_decision = audits.iter().find(|r| {
             r.resource_type == "approval"
-                && r.detail.as_ref().and_then(|d| d.get("decision")).and_then(|v| v.as_str())
+                && r.detail
+                    .as_ref()
+                    .and_then(|d| d.get("decision"))
+                    .and_then(|v| v.as_str())
                     == Some("approved")
         });
         if approval_decision.is_none() {
@@ -4917,7 +4972,8 @@ mod tests {
         for r in &audits {
             assert_eq!(r.tenant_id, tenant, "治理审计归属本租户");
             assert_eq!(
-                r.resource_id, Some(session),
+                r.resource_id,
+                Some(session),
                 "治理审计资源定位到本会话（ext.sessionId）"
             );
         }
@@ -4942,8 +4998,7 @@ mod tests {
 
     /// 夹具：业务库（launches/transcript）+ 独立 runs 库 + 父行造数；launch
     /// 单实例共享（登记与推送同源）。
-    async fn progress_push_rig()
-    -> (
+    async fn progress_push_rig() -> (
         SubagentProgressPush,
         bus::EventBus,
         std::sync::Arc<subagent::LaunchStore>,
@@ -4998,9 +5053,14 @@ mod tests {
         let transcript = transcript::TranscriptStore::new(db.clone(), storage);
         let launches = std::sync::Arc::new(subagent::LaunchStore::new(db.clone()));
         // 独立文件 runs 库（双池裁决）
-        let file = std::env::temp_dir()
-            .join(format!("progress-push-runs-{}.db", uuid::Uuid::now_v7().simple()));
-        let url = format!("sqlite://{}?mode=rwc", file.to_string_lossy().replace('\\', "/"));
+        let file = std::env::temp_dir().join(format!(
+            "progress-push-runs-{}.db",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            file.to_string_lossy().replace('\\', "/")
+        );
         let runs = adk_session::SqliteRunStore::new(&url)
             .await
             .unwrap_or_else(|e| panic!("SqliteRunStore 连接失败：{} {}", e.code, e.message));
@@ -5089,8 +5149,8 @@ mod tests {
             ),
             "运行期推送任务",
         );
-        let parent =
-            uuid::Uuid::parse_str(&launch.parent.session_id).unwrap_or_else(|e| panic!("父会话 UUID 失败：{e}"));
+        let parent = uuid::Uuid::parse_str(&launch.parent.session_id)
+            .unwrap_or_else(|e| panic!("父会话 UUID 失败：{e}"));
         let row = subagent::launch_to_row(&launch, tenant)
             .unwrap_or_else(|e| panic!("launch_to_row 失败：{e}"));
         launches
@@ -5098,26 +5158,40 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("launch 入库失败：{e}"));
         enqueue_child_run(&runs, tenant, owner, launch.session_id().as_ref()).await;
-        // 子会话行（transcript.append FK——业务会话 = launch id 同一 UUID）
+        // 子会话行（transcript.append FK——业务会话 = launch id 同一 UUID）。
+        // 会话自组织基座迁移起归属团队：先补 teams 父行，子会话行挂团队、私有
         use sea_orm::ConnectionTrait;
         let now = "2026-12-09T00:00:00Z".to_string();
+        let progress_team = uuid::Uuid::now_v7();
         for (sql, values) in [
             (
-                "INSERT INTO sessions (id, tenant_id, owner_user_id, title, model_id, settings, \
-                 source, fork_session_id, fork_ordinal, last_active_at, created_at, updated_at, \
-                 archived_at) VALUES (?, ?, ?, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("默认团队".into())),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                ],
+            ),
+            (
+                "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
+                 model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
+                 created_at, updated_at, archived_at) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
                 vec![
                     sea_orm::Value::Uuid(Some(launch_uuid)),
                     sea_orm::Value::Uuid(Some(tenant)),
                     sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
                 ],
             ),
         ] {
-            db
-                .conn()
+            db.conn()
                 .execute_raw(sea_orm::Statement::from_sql_and_values(
                     sea_orm::DatabaseBackend::Sqlite,
                     sql,
@@ -5182,7 +5256,8 @@ mod tests {
 
     #[tokio::test]
     async fn progress_push_throttles_within_window_and_skips_non_tool() {
-        let (push, bus, launches, runs, _transcript, _db, tenant, owner) = progress_push_rig().await;
+        let (push, bus, launches, runs, _transcript, _db, tenant, owner) =
+            progress_push_rig().await;
         let launch_uuid = uuid::Uuid::now_v7();
         let launch = adk_core::SubagentLaunch::new(
             launch_uuid.to_string(),
@@ -5196,8 +5271,8 @@ mod tests {
             ),
             "节流任务",
         );
-        let parent =
-            uuid::Uuid::parse_str(&launch.parent.session_id).unwrap_or_else(|e| panic!("父会话 UUID 失败：{e}"));
+        let parent = uuid::Uuid::parse_str(&launch.parent.session_id)
+            .unwrap_or_else(|e| panic!("父会话 UUID 失败：{e}"));
         let row = subagent::launch_to_row(&launch, tenant)
             .unwrap_or_else(|e| panic!("launch_to_row 失败：{e}"));
         launches
@@ -5254,8 +5329,7 @@ mod tests {
 
     /// 产物桥夹具：业务库（transcript/sessions 父行）+ artifacts + 临时工作区
     /// （out.txt 预置——抄送读文件锚）。会话行在夹具内插好（transcript.append FK）。
-    async fn artifact_bridge_rig()
-    -> (
+    async fn artifact_bridge_rig() -> (
         BusRunEventForwarder,
         bus::EventBus,
         transcript::TranscriptStore,
@@ -5274,6 +5348,8 @@ mod tests {
         let session = uuid::Uuid::now_v7();
         use sea_orm::ConnectionTrait;
         let now = "2026-12-09T00:00:00Z".to_string();
+        // 会话自组织基座迁移起归属团队：预置默认团队行，sessions 行挂团队、私有
+        let bridge_team = uuid::Uuid::now_v7();
         for (sql, values) in [
             (
                 "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
@@ -5296,13 +5372,28 @@ mod tests {
                 ],
             ),
             (
-                "INSERT INTO sessions (id, tenant_id, owner_user_id, title, model_id, settings, \
-                 source, fork_session_id, fork_ordinal, last_active_at, created_at, updated_at, \
-                 archived_at) VALUES (?, ?, ?, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                // 会话自组织基座迁移起归属团队：先补 teams 父行（created_by
+                // FK→users，置于 users 后），sessions 行挂默认团队、私有
+                "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(bridge_team)),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("默认团队".into())),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                ],
+            ),
+            (
+                "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
+                 model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
+                 created_at, updated_at, archived_at) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
                 vec![
                     sea_orm::Value::Uuid(Some(session)),
                     sea_orm::Value::Uuid(Some(tenant)),
                     sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
@@ -5324,7 +5415,8 @@ mod tests {
             std::sync::Arc::new(artifact::ArtifactService::new(storage.clone(), db.clone()));
         let transcript = transcript::TranscriptStore::new(db.clone(), storage);
         // 临时工作区 + 产物文件预置（抄送读文件锚——workspace_root.join(rel_path)）
-        let workspace = std::env::temp_dir().join(format!("adk-goal-bridge-{}", uuid::Uuid::now_v7().simple()));
+        let workspace =
+            std::env::temp_dir().join(format!("adk-goal-bridge-{}", uuid::Uuid::now_v7().simple()));
         std::fs::create_dir_all(&workspace).unwrap_or_else(|e| panic!("工作区创建失败：{e}"));
         std::fs::write(workspace.join("out.txt"), "goal worker 写文件产物")
             .unwrap_or_else(|e| panic!("产物文件预置失败：{e}"));
@@ -5383,7 +5475,10 @@ mod tests {
         assert_eq!(tool, "write_file");
         assert!(!is_error);
         let frame = wait_frame(&mut rx, 5).await;
-        let wire::SseEvent::ArtifactCreated { filename, file_id, .. } = frame else {
+        let wire::SseEvent::ArtifactCreated {
+            filename, file_id, ..
+        } = frame
+        else {
             panic!("次帧应为 ArtifactCreated，实际 {frame:?}");
         };
         assert_eq!(filename, "out.txt", "文件名取路径末段");
@@ -5394,7 +5489,8 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("transcript 读失败：{e}"));
         assert!(
-            rows.iter().any(|r| r.kind == transcript::EventKind::ARTIFACT),
+            rows.iter()
+                .any(|r| r.kind == transcript::EventKind::ARTIFACT),
             "抄送成功须落 artifact 行，实际 kinds：{:?}",
             rows.iter().map(|r| r.kind).collect::<Vec<_>>()
         );

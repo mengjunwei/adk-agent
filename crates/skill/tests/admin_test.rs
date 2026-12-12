@@ -62,15 +62,29 @@ async fn setup_with(
     db_core::Database,
     tempfile::TempDir,
     Uuid,
+    Uuid,
+    Uuid,
 ) {
     let root = tempfile::tempdir().unwrap_or_else(|e| panic!("物化临时目录创建失败: {e}"));
     let db = connect_db(root.path()).await;
+    let db_entities::fixtures::Org {
+        tenant,
+        owner,
+        team,
+    } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
     let svc = SkillAdminService::new(db.clone(), cfg, root.path().to_path_buf());
-    (svc, db, root, Uuid::now_v7())
+    (svc, db, root, tenant, team, owner)
 }
 
-/// 默认 SkillSection 夹具。
-async fn setup() -> (SkillAdminService, db_core::Database, tempfile::TempDir, Uuid) {
+/// 默认 SkillSection 夹具：(服务, 写连接句柄, 物化根 TempDir, 租户, 团队, 属主)。
+async fn setup() -> (
+    SkillAdminService,
+    db_core::Database,
+    tempfile::TempDir,
+    Uuid,
+    Uuid,
+    Uuid,
+) {
     setup_with(SkillSection::default()).await
 }
 
@@ -84,11 +98,13 @@ fn assert_invalid(err: util::AppError, what: &str) {
 
 #[tokio::test]
 async fn create_valid_skill_writes_row_and_file() {
-    let (svc, _db, root, tenant) = setup().await;
+    let (svc, _db, root, tenant, team, owner) = setup().await;
     let content = "---\nname: repo-search\ndescription: Search the repo fast\nversion: \"1.2.0\"\ntags:\n  - demo\nallowed-tools:\n  - alpha\n  - beta\ntrigger: true\n---\nUse ripgrep first.\n";
     let id = svc
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: "repo-search".into(),
                 content: content.into(),
@@ -131,9 +147,9 @@ async fn create_valid_skill_writes_row_and_file() {
 
 #[tokio::test]
 async fn create_rejects_bad_name_and_parse() {
-    let (svc, _db, _root, tenant) = setup().await;
+    let (svc, _db, _root, tenant, team, owner) = setup().await;
     // slug 大写（validate_skill_name 拒绝）
-    let err = svc.create(tenant, input("Repo-Search")).await;
+    let err = svc.create(tenant, team, owner, input("Repo-Search")).await;
     let err = match err {
         Err(e) => e,
         Ok(_) => panic!("大写 slug 应被拒绝"),
@@ -141,13 +157,13 @@ async fn create_rejects_bad_name_and_parse() {
     assert_invalid(err, "大写 slug");
     // slug 超长（65 字符 > 框架 MAX_NAME_LEN=64）
     let long_slug = "a".repeat(65);
-    let err = match svc.create(tenant, input(&long_slug)).await {
+    let err = match svc.create(tenant, team, owner, input(&long_slug)).await {
         Err(e) => e,
         Ok(_) => panic!("超长 slug 应被拒绝"),
     };
     assert_invalid(err, "超长 slug");
     // slug 含点（路径安全边界）
-    let err = match svc.create(tenant, input("has.dot")).await {
+    let err = match svc.create(tenant, team, owner, input("has.dot")).await {
         Err(e) => e,
         Ok(_) => panic!("含点 slug 应被拒绝"),
     };
@@ -156,6 +172,8 @@ async fn create_rejects_bad_name_and_parse() {
     let err = match svc
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: "no-fm".into(),
                 content: "# 只有正文，无 frontmatter\n".into(),
@@ -172,6 +190,8 @@ async fn create_rejects_bad_name_and_parse() {
     let err = match svc
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: "slug-a".into(),
                 content: skill_content("slug-b", "不一致的双名"),
@@ -188,12 +208,14 @@ async fn create_rejects_bad_name_and_parse() {
 
 #[tokio::test]
 async fn create_rejects_oversize_description_or_version() {
-    let (svc, _db, _root, tenant) = setup().await;
+    let (svc, _db, _root, tenant, team, owner) = setup().await;
     // description 超 1024 字节（表列 VARCHAR(1024) 定宽——前置校验拒绝，不让 DB 裸错误浮出）
     let long_desc = "描".repeat(513); // UTF-8 每字 3 字节 = 1539 > 1024
     let err = match svc
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: "long-desc".into(),
                 content: format!("---\nname: long-desc\ndescription: {long_desc}\n---\nbody\n"),
@@ -209,7 +231,7 @@ async fn create_rejects_oversize_description_or_version() {
     // version 超 128 字符（表列 VARCHAR(128) 定宽）
     let long_version = "v".repeat(129);
     let err = match svc
-        .create(tenant, SkillInput {
+        .create(tenant, team, owner, SkillInput {
             slug: "long-version".into(),
             content: format!(
                 "---\nname: long-version\ndescription: d\nversion: \"{long_version}\"\n---\nbody\n"
@@ -234,12 +256,14 @@ async fn create_enforces_content_and_tenant_limits() {
         max_per_tenant: 1,
         max_active_skills: 8,
     };
-    let (svc, _db, _root, tenant) = setup_with(cfg).await;
+    let (svc, _db, _root, tenant, team, owner) = setup_with(cfg).await;
     // 内容超字节上限（>1024 字节的 body 撑大全文）
     let big_body = "x".repeat(2048);
     let err = match svc
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: "big".into(),
                 content: format!("---\nname: big\ndescription: d\n---\n{big_body}\n"),
@@ -253,10 +277,10 @@ async fn create_enforces_content_and_tenant_limits() {
     };
     assert_invalid(err, "超内容字节上限");
     // 租户数超上限：第 1 个成功、第 2 个拒绝
-    svc.create(tenant, input("first"))
+    svc.create(tenant, team, owner, input("first"))
         .await
         .unwrap_or_else(|e| panic!("首个 skill 不应被上限拒绝: {e}"));
-    let err = match svc.create(tenant, input("second")).await {
+    let err = match svc.create(tenant, team, owner, input("second")).await {
         Err(e) => e,
         Ok(_) => panic!("第 2 个 skill 应被 max_per_tenant 拒绝"),
     };
@@ -265,9 +289,9 @@ async fn create_enforces_content_and_tenant_limits() {
 
 #[tokio::test]
 async fn update_refreshes_derived_columns_and_file() {
-    let (svc, _db, root, tenant) = setup().await;
+    let (svc, _db, root, tenant, team, owner) = setup().await;
     let id = svc
-        .create(tenant, input("refresh"))
+        .create(tenant, team, owner, input("refresh"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     // content 变更：description 随解析刷新 + 物化重写
@@ -325,9 +349,9 @@ async fn update_refreshes_derived_columns_and_file() {
 
 #[tokio::test]
 async fn set_enabled_toggles_materialized_file() {
-    let (svc, _db, root, tenant) = setup().await;
+    let (svc, _db, root, tenant, team, owner) = setup().await;
     let id = svc
-        .create(tenant, input("toggle"))
+        .create(tenant, team, owner, input("toggle"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     let path = skill_file(root.path(), tenant, "toggle");
@@ -352,7 +376,7 @@ async fn set_enabled_toggles_materialized_file() {
 
 #[tokio::test]
 async fn builtin_protected_from_delete_and_disable() {
-    let (svc, db, root, tenant) = setup().await;
+    let (svc, db, root, tenant, team, owner) = setup().await;
     // create 面不暴露 builtin 字段（V1 无内置数据）——直插 builtin 行验证保护语义
     let id = util_id::new_id();
     let row = db_entities::skills::ActiveModel {
@@ -368,6 +392,9 @@ async fn builtin_protected_from_delete_and_disable() {
         content: sea_orm::Set(skill_content("builtin-core", "内置核心技能")),
         builtin: sea_orm::Set(true),
         enabled: sea_orm::Set(true),
+        team_id: sea_orm::Set(team),
+        visibility: sea_orm::Set(1),
+        owner_user_id: sea_orm::Set(owner),
         created_at: sea_orm::Set(chrono::Utc::now()),
         updated_at: sea_orm::Set(chrono::Utc::now()),
     };
@@ -422,9 +449,9 @@ async fn builtin_protected_from_delete_and_disable() {
 
 #[tokio::test]
 async fn delete_removes_row_and_file() {
-    let (svc, _db, root, tenant) = setup().await;
+    let (svc, _db, root, tenant, team, owner) = setup().await;
     let id = svc
-        .create(tenant, input("doomed"))
+        .create(tenant, team, owner, input("doomed"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     let path = skill_file(root.path(), tenant, "doomed");
@@ -448,10 +475,12 @@ async fn delete_removes_row_and_file() {
 
 #[tokio::test]
 async fn reconcile_restores_missing_and_removes_orphan() {
-    let (svc, _db, root, tenant) = setup().await;
+    let (svc, _db, root, tenant, team, owner) = setup().await;
     let content = skill_content("lost", "对账恢复样例");
     svc.create(
         tenant,
+        team,
+        owner,
         SkillInput {
             slug: "lost".into(),
             content: content.clone(),
@@ -487,11 +516,13 @@ async fn reconcile_restores_missing_and_removes_orphan() {
 
 #[tokio::test]
 async fn list_excludes_content_get_content_roundtrip() {
-    let (svc, _db, _root, tenant) = setup().await;
+    let (svc, _db, _root, tenant, team, owner) = setup().await;
     let content = skill_content("roundtrip", "全文回读样例");
     let id = svc
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: "roundtrip".into(),
                 content: content.clone(),
@@ -525,9 +556,9 @@ async fn list_excludes_content_get_content_roundtrip() {
 
 #[tokio::test]
 async fn update_enable_flip_writes_materialized_file() {
-    let (svc, _db, root, tenant) = setup().await;
+    let (svc, _db, root, tenant, team, owner) = setup().await;
     let id = svc
-        .create(tenant, input("flip"))
+        .create(tenant, team, owner, input("flip"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     let path = skill_file(root.path(), tenant, "flip");
@@ -567,9 +598,9 @@ async fn update_enable_flip_writes_materialized_file() {
 
 #[tokio::test]
 async fn patch_version_over_limit_rejected() {
-    let (svc, _db, _root, tenant) = setup().await;
+    let (svc, _db, _root, tenant, team, owner) = setup().await;
     let id = svc
-        .create(tenant, input("ver-limit"))
+        .create(tenant, team, owner, input("ver-limit"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     // 显式 patch.version 129 字符超 VARCHAR(128) 列宽——前置 422 拒绝，
@@ -604,9 +635,9 @@ async fn patch_version_over_limit_rejected() {
 
 #[tokio::test]
 async fn atomic_write_replaces_existing_without_tmp_residue() {
-    let (svc, _db, root, tenant) = setup().await;
+    let (svc, _db, root, tenant, team, owner) = setup().await;
     let id = svc
-        .create(tenant, input("atomic"))
+        .create(tenant, team, owner, input("atomic"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     // 目标已存在场景：update 重写走 tmp+rename（persist 以 REPLACE_EXISTING
@@ -654,9 +685,9 @@ async fn atomic_write_failure_keeps_previous_content() {
     // share_mode 不含 FILE_SHARE_DELETE）→ persist 的 REPLACE_EXISTING rename
     // 不可达 → 错误透出、旧物化内容原样保留、临时文件随 drop 清理不残留——
     // 半截内容窗口与失败破坏既有文件两条退路均被封死。
-    let (svc, _db, root, tenant) = setup().await;
+    let (svc, _db, root, tenant, team, owner) = setup().await;
     let id = svc
-        .create(tenant, input("locked"))
+        .create(tenant, team, owner, input("locked"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     let path = skill_file(root.path(), tenant, "locked");

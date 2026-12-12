@@ -3,7 +3,7 @@
 //! 每连接独立，db-core 读写双池会拿到空库（镜像 mcp-admin/session_test 夹具口径）。
 //! 风格约束：测试体内禁 unwrap()/expect()——错误一律 unwrap_or_else(|e| panic!("...: {e}")) 透出。
 use admin_cli::run_bootstrap;
-use sea_orm::EntityTrait;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 async fn db() -> db_core::Database {
@@ -53,28 +53,55 @@ async fn bootstrap_is_idempotent() {
         .all(db.conn())
         .await
         .unwrap_or_default();
-    assert_eq!(perms.len(), authz::perms::ALL.len(), "种子权限码全量");
+    assert_eq!(perms.len(), authz::perms::CATALOG.len(), "种子权限码全量");
     let roles = db_entities::roles::Entity::find()
         .all(db.conn())
         .await
         .unwrap_or_default();
-    assert_eq!(roles.len(), 1, "超管角色就位");
+    assert_eq!(
+        roles.len(),
+        authz::perms::BUILTIN_ROLES.len(),
+        "四个内置角色就位"
+    );
     let role_perms = db_entities::role_permissions::Entity::find()
         .all(db.conn())
         .await
         .unwrap_or_default();
-    assert_eq!(
-        role_perms.len(),
-        authz::perms::ALL.len(),
-        "超管角色含全部权限"
-    );
+    let expected: usize = authz::perms::BUILTIN_ROLES
+        .iter()
+        .map(|r| r.perms.len())
+        .sum();
+    assert_eq!(role_perms.len(), expected, "内置角色各持其权限集");
+    // 首个管理员：租户管理员 + 默认团队的团队管理员
+    let tenant_members = db_entities::tenant_members::Entity::find()
+        .filter(db_entities::tenant_members::Column::UserId.eq(r1.admin_user_id))
+        .all(db.conn())
+        .await
+        .unwrap_or_default();
+    assert_eq!(tenant_members.len(), 1, "管理员加入首租户");
+    let team_members = db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.eq(r1.admin_user_id))
+        .all(db.conn())
+        .await
+        .unwrap_or_default();
+    assert_eq!(team_members.len(), 1, "管理员加入默认团队");
+    let teams = db_entities::teams::Entity::find()
+        .all(db.conn())
+        .await
+        .unwrap_or_default();
+    assert_eq!(teams.len(), 1, "默认团队就位");
+    assert_eq!(teams[0].id, team_members[0].team_id);
 }
 
 #[tokio::test]
 async fn mcp_import_json_and_toml() {
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
     let db = db().await;
-    let tenant = Uuid::now_v7();
+    // 导入落在引导出的首租户的默认团队（CLI 以首租户为准）
+    let tenant = run_bootstrap(&db, "admin", "pw123456")
+        .await
+        .unwrap_or_else(|e| panic!("bootstrap 失败: {e}"))
+        .tenant_id;
     let json_path = std::env::temp_dir().join(format!("mcp-{}.json", Uuid::now_v7()));
     std::fs::write(
         &json_path,

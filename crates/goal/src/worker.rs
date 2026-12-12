@@ -239,10 +239,7 @@ impl GoalWorkerConfig {
 
     /// 覆写原生审批服务（审批链原生化对齐——装配侧注入面）。
     #[must_use]
-    pub fn with_approval_service(
-        mut self,
-        service: Arc<dyn adk_core::ApprovalService>,
-    ) -> Self {
+    pub fn with_approval_service(mut self, service: Arc<dyn adk_core::ApprovalService>) -> Self {
         self.approval_service = Some(service);
         self
     }

@@ -356,10 +356,25 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
         .await
         .unwrap_or_else(|e| panic!("造用户失败: {e}"));
     let session = Uuid::now_v7();
+    // 会话自组织基座迁移起归属团队：先补 teams 父行（FK→teams）
+    let team = Uuid::now_v7();
+    db_entities::teams::ActiveModel {
+        id: Set(team),
+        tenant_id: Set(tenant),
+        name: Set("board-dsp-team".into()),
+        created_by: Set(owner),
+        created_at: Set(now),
+        archived_at: Set(None),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("造团队失败: {e}"));
     let session_row = db_entities::sessions::ActiveModel {
         id: Set(session),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         title: Set(Some("board 分派测试会话".into())),
         model_id: Set(None),
         settings: Set(None),

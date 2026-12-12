@@ -40,6 +40,8 @@ use uuid::Uuid;
 /// 测试固定租户与用户（各测试独立 db 文件，库内唯一）。
 const TENANT: &str = "22222222-2222-2222-2222-222222222222";
 const USER: &str = "33333333-3333-3333-3333-333333333333";
+/// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const TEAM: &str = "44444444-4444-4444-4444-444444444444";
 
 /// 字符串转 Uuid（测试常量恒合法；解析失败返回 nil uuid 让后续断言可见地失败）。
 fn uid(s: &str) -> Uuid {
@@ -205,6 +207,19 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
+        // 会话自组织基座迁移起归属团队：DbSessionService create 的 fallback_team
+        // 需要租户已有未归档 teams 行（teams.created_by FK→users，置于 users 后）
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(uid(TENANT))),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(uid(USER))),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
     ];
     for (sql, values) in sqls {
         let stmt = sea_orm::Statement::from_sql_and_values(db.backend(), sql, values);
@@ -341,10 +356,7 @@ async fn count_sessions(fx: &Fixture) -> usize {
         .query_all_raw(Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Sqlite,
             "SELECT id FROM sessions WHERE tenant_id = ?1 AND owner_user_id = ?2",
-            [
-                Value::Uuid(Some(fx.tenant)),
-                Value::Uuid(Some(fx.user)),
-            ],
+            [Value::Uuid(Some(fx.tenant)), Value::Uuid(Some(fx.user))],
         ))
         .await
         .unwrap_or_else(|e| panic!("sessions 行数查询失败: {e}"));
@@ -1502,11 +1514,7 @@ async fn start_strips_cost_cap_for_unpriced_models() {
                     parent_of(&fx),
                     SubagentRequest::new("带成本上限任务")
                         .with_name("cost-cap-probe")
-                        .with_budget(
-                            RunBudget::new()
-                                .max_model_calls(5)
-                                .max_cost_usd(2.0),
-                        ),
+                        .with_budget(RunBudget::new().max_model_calls(5).max_cost_usd(2.0)),
                 )
                 .with_tracker(tracker.clone()),
             )
@@ -1520,7 +1528,8 @@ async fn start_strips_cost_cap_for_unpriced_models() {
         "cost cap 必须被剥除（无定价模型 cost unknown 硬拒根修）：{budget}"
     );
     assert_eq!(
-        budget["maxModelCalls"], json!(5),
+        budget["maxModelCalls"],
+        json!(5),
         "调用数上限保留（预算仍有非成本约束）"
     );
 }

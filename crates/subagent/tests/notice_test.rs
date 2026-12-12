@@ -660,6 +660,18 @@ async fn hook_rig() -> (Arc<DbSessionService>, db_core::Database, Uuid, Arc<Runn
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("造用户失败：{e}"));
+    // 会话自组织基座迁移起归属团队：create 的 fallback_team 需要租户默认团队行
+    db_entities::teams::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        name: Set("默认团队".into()),
+        created_by: Set(owner),
+        created_at: Set(now),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造默认团队失败：{e}"));
     let sess = sessions
         .create(CreateRequest {
             app_name: tenant.to_string(),
@@ -832,6 +844,18 @@ async fn report_rig(final_text: &str) -> ReportFixture {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("造用户失败：{e}"));
+    // 会话自组织基座迁移起归属团队：create 的 fallback_team 需要租户默认团队行
+    db_entities::teams::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        name: Set("默认团队".into()),
+        created_by: Set(owner),
+        created_at: Set(now),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造默认团队失败：{e}"));
     sessions
         .create(CreateRequest {
             app_name: tenant.to_string(),
@@ -975,7 +999,10 @@ async fn final_answer_persist_is_idempotent() {
     .await;
     let rows = assistant_message_rows(&fx.db, child).await;
     assert_eq!(rows.len(), 2, "新 run 新内容应落新行");
-    assert_eq!(rows[1].1, "run-followup", "新行 invocation_id 应为新 run_id");
+    assert_eq!(
+        rows[1].1, "run-followup",
+        "新行 invocation_id 应为新 run_id"
+    );
 }
 
 /// 用例 10：失败/取消轮终态同理落（错误全文随行——通知卡 errorPreview 只有

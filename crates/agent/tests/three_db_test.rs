@@ -48,8 +48,10 @@ fn identity_of(tenant: &uuid::Uuid, owner: &uuid::Uuid, sid: &str) -> adk_core::
     }
 }
 
-/// seed 租户与用户行（sessions 行外键依赖：owner_user_id → users.id、
+/// seed 租户、用户与默认团队行（sessions 行外键依赖：owner_user_id → users.id、
 /// users.tenant_id → tenants.id；brief 代码块缺此步，直 create 会 FK 失败）。
+/// 会话自组织基座迁移起会话归属团队——session-store create 的 fallback_team
+/// 需要租户已有未归档 teams 行，一并预置。
 async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uuid::Uuid) {
     use sea_orm::{ActiveModelTrait, Set};
     db_entities::tenants::ActiveModel {
@@ -75,6 +77,17 @@ async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uui
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("前置步骤失败（seed users）: {e}"));
+    db_entities::teams::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        name: Set("默认团队".into()),
+        created_by: Set(owner),
+        created_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("前置步骤失败（seed teams）: {e}"));
 }
 
 /// create → append → get → rewind → rewind_steps → delete 的最小闭环（AppError 判等返回）。

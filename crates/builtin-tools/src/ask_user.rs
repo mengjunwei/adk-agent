@@ -116,13 +116,9 @@ string of {\"question\", \"header?\", \"options\": [{\"label\", \"description?\"
                     created_at: chrono::Utc::now(),
                 };
                 let store = Arc::clone(store);
-                match hold_or_take_decision(
-                    store,
-                    ctx.as_ref(),
-                    pending,
-                    request,
-                    |a| ctx.set_actions(a),
-                )
+                match hold_or_take_decision(store, ctx.as_ref(), pending, request, |a| {
+                    ctx.set_actions(a)
+                })
                 .await?
                 {
                     // 文本注入（Task 3）：Some 非空白 = 用户答案原样进

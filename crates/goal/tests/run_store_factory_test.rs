@@ -32,6 +32,8 @@ fn temp_file_url(tag: &str) -> String {
 /// 测试固定租户/属主（双池测试 seed 父行用）。
 const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 const USER: &str = "22222222-2222-2222-2222-222222222222";
+/// 默认团队（会话归属域；sessions.team_id NOT NULL FK→teams）。
+const TEAM: &str = "33333333-3333-3333-3333-333333333333";
 const TS: &str = "2026-12-06T00:00:00Z";
 
 /// 字符串转 Uuid（测试常量恒合法；失败返回 nil uuid 让后续断言可见地失败）。
@@ -67,12 +69,26 @@ async fn seed_goal_row(conn: &sea_orm::DatabaseConnection, session: Uuid) -> Uui
             ],
         ),
         (
-            "INSERT INTO sessions (id, tenant_id, owner_user_id, source, last_active_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            // 会话自组织基座迁移起归属团队：teams.created_by FK→users，置于 users 后
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                Value::Uuid(Some(uid(TEAM))),
+                Value::Uuid(Some(tenant)),
+                Value::String(Some("默认团队".into())),
+                Value::Uuid(Some(user)),
+                Value::String(Some(TS.into())),
+            ],
+        ),
+        (
+            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, last_active_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
                 Value::Uuid(Some(session)),
                 Value::Uuid(Some(tenant)),
                 Value::Uuid(Some(user)),
+                Value::Uuid(Some(uid(TEAM))),
+                Value::SmallInt(Some(2)), // VISIBILITY_PRIVATE
                 Value::SmallInt(Some(1)),
                 Value::String(Some(TS.into())),
                 Value::String(Some(TS.into())),

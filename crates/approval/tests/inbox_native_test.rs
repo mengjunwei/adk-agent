@@ -11,8 +11,10 @@ use uuid::Uuid;
 
 /// 临时文件 SQLite + 全表迁移夹具（approval_test.rs 同款）。
 async fn setup() -> ApprovalGateImpl {
-    let file =
-        std::env::temp_dir().join(format!("adk-approval-native-{}.db", Uuid::now_v7().simple()));
+    let file = std::env::temp_dir().join(format!(
+        "adk-approval-native-{}.db",
+        Uuid::now_v7().simple()
+    ));
     let dsn = format!(
         "sqlite:///{path}?mode=rwc",
         path = file.to_string_lossy().replace('\\', "/")
@@ -61,7 +63,13 @@ fn held_call(tenant: Uuid, owner: Uuid, session: Uuid, call_id: &str) -> adk_cor
 }
 
 /// 提交断言辅助（bool 断言带上下文）。
-async fn submit(gate: &ApprovalGateImpl, tenant: Uuid, owner: Uuid, session: Uuid, call_id: &str) -> bool {
+async fn submit(
+    gate: &ApprovalGateImpl,
+    tenant: Uuid,
+    owner: Uuid,
+    session: Uuid,
+    call_id: &str,
+) -> bool {
     tools::ApprovalStore::submit_inbox(gate, held_call(tenant, owner, session, call_id))
         .await
         .unwrap_or_else(|e| panic!("提交失败: {e}"))
@@ -85,7 +93,10 @@ async fn native_decide_approve_closes_the_loop() {
     let session = Uuid::now_v7();
 
     // 停靠提交：submit_inbox（工具内确认 ②b 面）——收件箱产生请求卡片
-    assert!(submit(&gate, tenant, owner, session, "call-1").await, "服务已装配，提交必须走原生面");
+    assert!(
+        submit(&gate, tenant, owner, session, "call-1").await,
+        "服务已装配，提交必须走原生面"
+    );
 
     // 收件箱会话视图：条目可见（call_id 反查自停靠调用）；他会话不可见
     let items = inbox(&gate, session).await;
@@ -105,21 +116,23 @@ async fn native_decide_approve_closes_the_loop() {
     assert!(resolved.outcome_applied, "决策落 store 后 outcome 已应用");
 
     // 宽视图：pending 清（决策语义）+ 决定就位（take_approval 消费语义）
-    let scope = adk_core::ApprovalScope::new(
-        tenant.to_string(),
-        owner.to_string(),
-        session.to_string(),
-    );
+    let scope =
+        adk_core::ApprovalScope::new(tenant.to_string(), owner.to_string(), session.to_string());
     let pending = adk_core::ApprovalStore::pending(&gate, &scope)
         .await
         .unwrap_or_else(|e| panic!("pending 查询失败: {e}"));
     assert!(pending.is_empty(), "决策已清 pending 条目");
-    let fingerprint = held_call(tenant, owner, session, "call-1").request.fingerprint();
+    let fingerprint = held_call(tenant, owner, session, "call-1")
+        .request
+        .fingerprint();
     let approval = adk_core::ApprovalStore::take_approval(&gate, &scope, &fingerprint)
         .await
         .unwrap_or_else(|e| panic!("take_approval 失败: {e}"))
         .unwrap_or_else(|| panic!("决定必须就位"));
-    assert_eq!(approval.decision, adk_core::ToolConfirmationDecision::Approve);
+    assert_eq!(
+        approval.decision,
+        adk_core::ToolConfirmationDecision::Approve
+    );
 
     // 收件箱视图：open 请求已终态 + applied，不再列出
     assert!(inbox(&gate, session).await.is_empty());
@@ -145,15 +158,22 @@ async fn native_decide_reject_carries_reason() {
         .unwrap_or_else(|e| panic!("决策失败: {e}"))
         .unwrap_or_else(|| panic!("原生路径命中"));
     assert_eq!(resolved.state, adk_core::ApprovalState::Rejected);
-    let scope = adk_core::ApprovalScope::new(tenant.to_string(), owner.to_string(), session.to_string());
-    let fingerprint = held_call(tenant, owner, session, "call-2").request.fingerprint();
+    let scope =
+        adk_core::ApprovalScope::new(tenant.to_string(), owner.to_string(), session.to_string());
+    let fingerprint = held_call(tenant, owner, session, "call-2")
+        .request
+        .fingerprint();
     let approval = adk_core::ApprovalStore::take_approval(&gate, &scope, &fingerprint)
         .await
         .unwrap_or_else(|e| panic!("take_approval 失败: {e}"))
         .unwrap_or_else(|| panic!("拒绝决定必须就位"));
     assert_eq!(approval.decision, adk_core::ToolConfirmationDecision::Deny);
     assert!(
-        approval.message.as_deref().unwrap_or_default().contains("too risky"),
+        approval
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("too risky"),
         "拒绝 reason 经 message 到达模型面：{:?}",
         approval.message
     );
@@ -179,15 +199,22 @@ async fn native_decide_respond_carries_answer_text() {
         .unwrap_or_else(|e| panic!("决策失败: {e}"))
         .unwrap_or_else(|| panic!("原生路径命中"));
     assert_eq!(resolved.state, adk_core::ApprovalState::Responded);
-    let scope = adk_core::ApprovalScope::new(tenant.to_string(), owner.to_string(), session.to_string());
-    let fingerprint = held_call(tenant, owner, session, "call-3").request.fingerprint();
+    let scope =
+        adk_core::ApprovalScope::new(tenant.to_string(), owner.to_string(), session.to_string());
+    let fingerprint = held_call(tenant, owner, session, "call-3")
+        .request
+        .fingerprint();
     let approval = adk_core::ApprovalStore::take_approval(&gate, &scope, &fingerprint)
         .await
         .unwrap_or_else(|e| panic!("take_approval 失败: {e}"))
         .unwrap_or_else(|| panic!("Respond 决定必须就位"));
     assert_eq!(approval.decision, adk_core::ToolConfirmationDecision::Deny);
     assert!(
-        approval.message.as_deref().unwrap_or_default().contains("use blue"),
+        approval
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("use blue"),
         "ask 答案文本经 message 到达模型面：{:?}",
         approval.message
     );
@@ -251,7 +278,9 @@ async fn native_decide_wakes_the_run_parked_on_the_call() {
         .await
         .unwrap_or_else(|e| panic!("claim 失败: {e}"))
         .unwrap_or_else(|| panic!("停靠轮应可被 claim"));
-    let fingerprint = held_call(tenant, owner, session, "call-5").request.fingerprint();
+    let fingerprint = held_call(tenant, owner, session, "call-5")
+        .request
+        .fingerprint();
     runs.set_checkpoint(
         &run_id,
         claim.epoch,

@@ -355,11 +355,7 @@ async fn questions_payload_forwarded_into_preview() {
         }
         Err(e) => panic!("挂起分支不应报错：{} {}", e.code, e.message),
     }
-    let seen = store
-        .seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let seen = store.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let preview = match seen {
         Some(p) => p,
         None => panic!("挂起分支应登记等待表（preview 可捕获）"),

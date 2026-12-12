@@ -2078,6 +2078,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "db-core",
+ "db-migration",
  "sea-orm",
  "serde_json",
  "tokio",
@@ -4276,6 +4277,7 @@ dependencies = [
  "adk-core",
  "async-trait",
  "bus",
+ "chrono",
  "config",
  "db-core",
  "db-entities",

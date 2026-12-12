@@ -641,8 +641,7 @@ mod tests {
             .flatten()
             .unwrap_or_else(|| panic!("空闲会话 acquire 必须成功"));
         assert_eq!(
-            guard.owner,
-            node_uuid,
+            guard.owner, node_uuid,
             "guard owner 必须是节点 UUID（硬要求② owner 口径统一——行写入值即 guard.owner）"
         );
     }
@@ -687,11 +686,7 @@ mod tests {
             .ok()
             .flatten()
             .unwrap_or_else(|| panic!("释放后 B 节点 acquire 必须立即可抢占（释放通道语义）"));
-        assert_eq!(
-            g2.owner,
-            node_b,
-            "抢占后 guard owner 是新持有节点 B"
-        );
+        assert_eq!(g2.owner, node_b, "抢占后 guard owner 是新持有节点 B");
         assert!(
             g2.generation > g1_generation,
             "fencing generation 单调不回退"

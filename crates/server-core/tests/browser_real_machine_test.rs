@@ -16,7 +16,10 @@ fn map_err(e: impl std::fmt::Display) -> AppError {
 #[tokio::test]
 #[ignore = "真机流程：要 WebDriver 端点（msedgedriver/chromedriver --port=4444），手动 --ignored 运行"]
 async fn browser_navigates_baidu_and_reads_title() -> AppResult<()> {
-    let engine = match std::env::var("ADK_TEST_BROWSER").unwrap_or_default().as_str() {
+    let engine = match std::env::var("ADK_TEST_BROWSER")
+        .unwrap_or_default()
+        .as_str()
+    {
         "edge" => adk_browser::BrowserType::Edge,
         "firefox" => adk_browser::BrowserType::Firefox,
         _ => adk_browser::BrowserType::Chrome,

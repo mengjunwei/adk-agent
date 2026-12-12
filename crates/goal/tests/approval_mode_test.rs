@@ -46,6 +46,8 @@ use wire::dto::GoalSnapshot;
 const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 /// 测试属主（user_id = owner_user_id UUID 字符串）。
 const USER: &str = "22222222-2222-2222-2222-222222222222";
+/// 默认团队（会话归属域；session-store fallback_team 的命中行）。
+const TEAM: &str = "33333333-3333-3333-3333-333333333333";
 const QUEUE: &str = "goal-am-q";
 const AGENT: &str = "goal_am_agent";
 
@@ -319,6 +321,19 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
+        // 会话自组织基座迁移起归属团队：DbSessionService create 的 fallback_team
+        // 需要租户已有未归档 teams 行（teams.created_by FK→users，故置于 users 后）
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(user)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
     ] {
         if db
             .conn()
@@ -351,8 +366,8 @@ fn rig_cfg(wait_until_secs: Option<u64>) -> GoalWorkerConfig {
         activity_hook: None,
         event_forwarder: None,
         approval_service: None,
-            audit: None,
-            verify_every_rounds: 0, // F1 goal 校验轮（0 = 禁用——测试既有行为）
+        audit: None,
+        verify_every_rounds: 0, // F1 goal 校验轮（0 = 禁用——测试既有行为）
     }
 }
 

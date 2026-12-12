@@ -94,12 +94,15 @@ async fn write_read_edit_roundtrip_with_diff() {
         .await;
     assert!(out.is_ok(), "写入成功：{:?}", out.err());
     // CJK 长文形态（真机 05:47 tool.internal 复现面：中文 markdown 报告）
-    let long_md = format!("# AI 调研报告
+    let long_md = format!(
+        "# AI 调研报告
 
 {}
 
 ## 结论
-- 模型能力持续提升", "人工智能领域近期进展显著。".repeat(200));
+- 模型能力持续提升",
+        "人工智能领域近期进展显著。".repeat(200)
+    );
     let out2 = w
         .execute(
             Arc::new(StubCtx::new()) as Arc<dyn ToolContext>,
@@ -109,7 +112,6 @@ async fn write_read_edit_roundtrip_with_diff() {
     if let Err(e) = out2 {
         panic!("CJK 长文写入失败: {:?} | {}", e.code, e.message);
     }
-
 
     let r = match find(&tools, "read_file") {
         Some(t) => t.clone(),
@@ -301,10 +303,16 @@ async fn write_file_against_real_workspace_root() {
         None => panic!("缺少工具"),
     };
     let out = w
-        .execute(ctx, serde_json::json!({"path": "live-verify.md", "content": "LIVE-OK"}))
+        .execute(
+            ctx,
+            serde_json::json!({"path": "live-verify.md", "content": "LIVE-OK"}),
+        )
         .await;
     match out {
-        Ok(v) => assert!(v.to_string().contains("LIVE-OK") || !v.to_string().is_empty(), "成功返回: {v}"),
+        Ok(v) => assert!(
+            v.to_string().contains("LIVE-OK") || !v.to_string().is_empty(),
+            "成功返回: {v}"
+        ),
         Err(e) => panic!("真机形态写入失败: {:?} | {}", e.code, e.message),
     }
 }
@@ -340,7 +348,13 @@ fn code_tools_declare_parameters_schema() {
     let root = std::env::temp_dir().join(format!("adk-bt-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).ok();
     let tools = tools_under(&root);
-    for name in ["read_file", "write_file", "edit_file", "glob_files", "grep_files"] {
+    for name in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "glob_files",
+        "grep_files",
+    ] {
         let t = find(&tools, name).unwrap_or_else(|| panic!("缺少工具 {name}"));
         let schema = t
             .parameters_schema()
@@ -348,7 +362,11 @@ fn code_tools_declare_parameters_schema() {
         let obj = schema
             .as_object()
             .unwrap_or_else(|| panic!("schema 是对象"));
-        assert_eq!(obj.get("type").and_then(|v| v.as_str()), Some("object"), "{name}");
+        assert_eq!(
+            obj.get("type").and_then(|v| v.as_str()),
+            Some("object"),
+            "{name}"
+        );
         assert!(obj.contains_key("properties"), "{name} 缺 properties");
     }
     // write_file 必填面：path/content 都在 required（ArgumentCheck 据此拒绝空调用）
@@ -360,8 +378,14 @@ fn code_tools_declare_parameters_schema() {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    assert!(required.contains(&serde_json::json!("path")), "path 必填：{required:?}");
-    assert!(required.contains(&serde_json::json!("content")), "content 必填：{required:?}");
+    assert!(
+        required.contains(&serde_json::json!("path")),
+        "path 必填：{required:?}"
+    );
+    assert!(
+        required.contains(&serde_json::json!("content")),
+        "content 必填：{required:?}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

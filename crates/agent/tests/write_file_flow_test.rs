@@ -17,10 +17,10 @@ use adk_agent::LlmAgentBuilder;
 use adk_core::identity::{SessionId, UserId};
 use adk_core::{Content, Llm, LlmResponse, Part, RunConfig, ToolConfirmationHandler, Toolset};
 use adk_runner::Runner;
+use adk_session::SessionService as _;
 use adk_session::inmemory::InMemorySessionService;
 use adk_session::service::CreateRequest;
-use adk_session::SessionService as _;
-use builtin_tools::{code_tools, FileLocks};
+use builtin_tools::{FileLocks, code_tools};
 use futures::StreamExt;
 use llm::test_support::MockLlm;
 use tools::{AdkConfirmationBridge, ApprovalCtx, ApprovalDecision, ApprovalRequest, ApprovalStore};
@@ -55,7 +55,13 @@ impl ApprovalStore for InMemStore {
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .position(|(id, _)| id == function_call_id)
-            .map(|i| self.decided.lock().unwrap_or_else(|p| p.into_inner()).remove(i).1))
+            .map(|i| {
+                self.decided
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(i)
+                    .1
+            }))
     }
     async fn decide(&self, request_id: uuid::Uuid, d: ApprovalDecision) -> AppResult<bool> {
         self.decided
@@ -64,11 +70,7 @@ impl ApprovalStore for InMemStore {
             .push((request_id.to_string(), d));
         Ok(true)
     }
-    async fn decide_by_call(
-        &self,
-        function_call_id: &str,
-        d: ApprovalDecision,
-    ) -> AppResult<bool> {
+    async fn decide_by_call(&self, function_call_id: &str, d: ApprovalDecision) -> AppResult<bool> {
         self.decided
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -81,10 +83,16 @@ impl ApprovalStore for InMemStore {
     async fn cancel_pending(&self, _function_call_id: &str) -> AppResult<bool> {
         Ok(false)
     }
-    async fn ownership(&self, _request_id: uuid::Uuid) -> AppResult<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> {
+    async fn ownership(
+        &self,
+        _request_id: uuid::Uuid,
+    ) -> AppResult<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> {
         Ok(None)
     }
-    async fn ownership_by_call(&self, _function_call_id: &str) -> AppResult<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> {
+    async fn ownership_by_call(
+        &self,
+        _function_call_id: &str,
+    ) -> AppResult<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> {
         Ok(None)
     }
 }
@@ -116,7 +124,10 @@ async fn write_file_survives_attended_assembly_with_bridge() {
         for t in code_tools(
             root.clone(),
             Arc::new(FileLocks::new()),
-            Arc::new(tools::OutputGovernor::new(64 * 1024, util_redact::Redactor::new())),
+            Arc::new(tools::OutputGovernor::new(
+                64 * 1024,
+                util_redact::Redactor::new(),
+            )),
         ) {
             reg.register(t);
         }
@@ -187,7 +198,10 @@ async fn write_file_survives_attended_assembly_with_bridge() {
                 // 模型面错误文案收集（tool_error_response 形态）
                 if let Some(content) = &event.llm_response.content {
                     for part in &content.parts {
-                        if let Part::FunctionResponse { function_response, .. } = part {
+                        if let Part::FunctionResponse {
+                            function_response, ..
+                        } = part
+                        {
                             let text = function_response.response.to_string();
                             if text.contains("error") {
                                 errors.push(text.clone());
@@ -207,7 +221,10 @@ async fn write_file_survives_attended_assembly_with_bridge() {
     );
     let body = std::fs::read_to_string(&target).unwrap_or_else(|e| panic!("读回: {e}"));
     assert_eq!(body, "VERIFY-OK 内容验证", "写入内容一致");
-    let internal: Vec<&String> = errors.iter().filter(|e| e.contains("tool.internal")).collect();
+    let internal: Vec<&String> = errors
+        .iter()
+        .filter(|e| e.contains("tool.internal"))
+        .collect();
     assert!(internal.is_empty(), "不应出现 tool.internal：{internal:?}");
 
     std::fs::remove_dir_all(&root).ok();

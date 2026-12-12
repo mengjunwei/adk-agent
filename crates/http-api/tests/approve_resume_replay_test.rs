@@ -116,7 +116,10 @@ async fn approve_then_resume_replay_contains_recovery_events() {
     llm::test_support::install_default(mock.clone());
     // agent：ask_user 工具（带审批等待表——真机装配形态：工具自行登记 + resume 重入
     // 消费决定；shell 形态的域内同构回归见 server-core shell_approve_resume_*）
-    let gate = st.approval.clone().unwrap_or_else(|| panic!("夹具须有审批域"));
+    let gate = st
+        .approval
+        .clone()
+        .unwrap_or_else(|| panic!("夹具须有审批域"));
     let store: std::sync::Arc<dyn tools::ApprovalStore> = gate.clone();
     let agent = http_api::test_support::mock_agent_with_tools(
         st.db.clone(),
@@ -228,7 +231,10 @@ async fn approve_then_resume_replay_contains_recovery_events() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "回放应 200");
     let replay = body_json(resp, 4 * 1024 * 1024).await;
-    let items = replay["data"]["items"].as_array().cloned().unwrap_or_default();
+    let items = replay["data"]["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert!(!items.is_empty(), "回放必须有事件");
     // 挂起轮终态之后的行全部属于恢复轮
     let held_end = items

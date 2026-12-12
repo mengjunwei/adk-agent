@@ -335,15 +335,38 @@ fn adk_audit_error(message: String) -> adk_core::AdkError {
     )
 }
 
+/// 值的 canonical 形：对象键递归排序后重建（数组保序——列表语义有序）。
+/// 不依赖 serde_json Map 的内部实现：依赖图里任一 crate（如 thirtyfour）开
+/// `preserve_order` 会让 Map 变保序 IndexMap，键序敏感的 to_string 即破坏
+/// 「同值同摘要」口径（feature unification 是 workspace 级的，本 crate 无法
+/// 关闭）——排序在自家实现里做死。
+fn canonicalize(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let out: serde_json::Map<String, serde_json::Value> = entries
+                .into_iter()
+                .map(|(k, v)| (k.clone(), canonicalize(v)))
+                .collect();
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 #[async_trait::async_trait]
 impl adk_core::audit_log::AuditRecorder for AdkAuditBridge {
     fn digest(&self, value: &serde_json::Value) -> String {
         use sha2::{Digest as _, Sha256};
         use std::fmt::Write as _;
-        // serde_json 默认 Map 键序确定（BTreeMap）——to_string 即 canonical 紧凑形；
+        // canonical 形先排序对象键（键序无关口径，见 canonicalize）再紧凑序列化；
         // 序列化失败退化 sha256("")（空串哈希）原语义保留，warn 留痕不再静默
         // （可观测性登记：退化本身无害——不同失败值同摘要的碰撞面仅审计检索侧）
-        let canonical = match serde_json::to_string(value) {
+        let canonical = match serde_json::to_string(&canonicalize(value)) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(error = %e, "audit digest 序列化失败，退化 sha256(\"\")");

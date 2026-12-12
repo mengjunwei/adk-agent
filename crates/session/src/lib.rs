@@ -40,10 +40,12 @@ impl SessionService {
         Self { db, transcript }
     }
 
-    /// 建会话：应用层生成 UUIDv7，title 物化截断（§2.2）。
+    /// 建会话：应用层生成 UUIDv7，title 物化截断（§2.2）。会话归属团队 `team_id`
+    /// （团队是资源归属域；调用方负责解析团队并校验 `session:create`），可见性默认私有。
     pub async fn create(
         &self,
         tenant_id: Uuid,
+        team_id: Uuid,
         owner_user_id: Uuid,
         title: Option<&str>,
         model_id: Option<Uuid>,
@@ -55,6 +57,8 @@ impl SessionService {
             id: Set(id),
             tenant_id: Set(tenant_id),
             owner_user_id: Set(owner_user_id),
+            team_id: Set(team_id),
+            visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
             title: Set(title),
             model_id: Set(model_id),
             settings: Set(None),
@@ -185,6 +189,7 @@ impl SessionService {
     }
 
     /// fork：前缀共享零复制——新会话只记 (fork_session_id, fork_ordinal)（设计 §1.2 session 条目）。
+    /// 派生会话归入源会话的团队、可见性私有（授权关系不随 fork 继承）。
     pub async fn fork(
         &self,
         tenant_id: Uuid,
@@ -210,6 +215,8 @@ impl SessionService {
             id: Set(id),
             tenant_id: Set(tenant_id),
             owner_user_id: Set(owner_user_id),
+            team_id: Set(src.team_id),
+            visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
             title: Set(title),
             model_id: Set(src.model_id),
             settings: Set(src.settings),

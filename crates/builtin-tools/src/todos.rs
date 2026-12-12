@@ -10,7 +10,6 @@ use adk_core::{EventActions, Tool, ToolContext, ToolEffect};
 use adk_tool::FunctionTool;
 use serde_json::{Value, json};
 
-
 /// 清单在 session state 里的键。
 pub const TODOS_STATE_KEY: &str = "todos";
 
@@ -116,14 +115,19 @@ pub fn write_todos_tool() -> Arc<dyn Tool> {
                 let parsed: WriteTodosArgs = serde_json::from_value(args)
                     .map_err(|e| crate::err::input_err(format!("参数不合法：{e}")))?;
                 if parsed.items.is_empty() {
-                    return Err(crate::err::input_err("items 不能为空（清空清单请留至少一项）"));
+                    return Err(crate::err::input_err(
+                        "items 不能为空（清空清单请留至少一项）",
+                    ));
                 }
                 let mut items = Vec::with_capacity(parsed.items.len());
                 let mut seen = std::collections::HashSet::new();
                 for (i, it) in parsed.items.iter().enumerate() {
                     let content = it.content.trim();
                     if content.is_empty() {
-                        return Err(crate::err::input_err(format!("第 {} 项 content 为空", i + 1)));
+                        return Err(crate::err::input_err(format!(
+                            "第 {} 项 content 为空",
+                            i + 1
+                        )));
                     }
                     let id = it
                         .id
@@ -137,10 +141,20 @@ pub fn write_todos_tool() -> Arc<dyn Tool> {
                     }
                     let status = norm_status(it.status.as_deref())?;
                     let mut item = json!({ "id": id, "content": content, "status": status });
-                    if let Some(form) = it.active_form.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(form) = it
+                        .active_form
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         item["activeForm"] = json!(form);
                     }
-                    if let Some(p) = it.priority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(p) = it
+                        .priority
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         item["priority"] = json!(p);
                     }
                     items.push(item);
@@ -172,9 +186,7 @@ in the current list (create the list first with write_todos).",
                 }
                 let (items, revision) = read_list(_ctx.state());
                 if items.is_empty() {
-                    return Err(crate::err::input_err(
-                        "当前没有清单——先用 write_todos 创建",
-                    ));
+                    return Err(crate::err::input_err("当前没有清单——先用 write_todos 创建"));
                 }
                 let mut items = items;
                 let mut found = false;
@@ -183,16 +195,31 @@ in the current list (create the list first with write_todos).",
                         continue;
                     }
                     found = true;
-                    if let Some(content) = parsed.content.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(content) = parsed
+                        .content
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         item["content"] = json!(content);
                     }
-                    if let Some(form) = parsed.active_form.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(form) = parsed
+                        .active_form
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         item["activeForm"] = json!(form);
                     }
                     if parsed.status.is_some() {
                         item["status"] = json!(norm_status(parsed.status.as_deref())?);
                     }
-                    if let Some(p) = parsed.priority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(p) = parsed
+                        .priority
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         item["priority"] = json!(p);
                     }
                 }

@@ -614,8 +614,7 @@ pub async fn approve(
             }
             continue;
         };
-        let (resp, outcome) =
-            apply_one_decision(&state, &gate, t, id, &body, i == 0).await;
+        let (resp, outcome) = apply_one_decision(&state, &gate, t, id, &body, i == 0).await;
         match outcome {
             ApplyOutcome::Applied => {
                 applied += 1;
@@ -854,8 +853,14 @@ async fn remember_rule_after_approve(
                     return;
                 }
             };
-            gate.remember_standing_rule_scoped(owner, req.session_id, &req.tool, &prefix, scope_code)
-                .await
+            gate.remember_standing_rule_scoped(
+                owner,
+                req.session_id,
+                &req.tool,
+                &prefix,
+                scope_code,
+            )
+            .await
         }
         None => gate.remember_standing_rule(owner, &req.tool, cmd).await,
     };
@@ -1104,7 +1109,8 @@ async fn resolve_pending(
         return None;
     }
     let gate = state.approval.as_ref()?;
-    let owned = |tenant: Uuid, owner: Uuid| tenant == p.tenant_id && (owner == p.user_id || p.is_admin);
+    let owned =
+        |tenant: Uuid, owner: Uuid| tenant == p.tenant_id && (owner == p.user_id || p.is_admin);
     // ①② 窄等待行双键反查（call_id 优先 / request_id 回落）——顺带取终态事件
     // 所需的 (session, call_id, tool)
     if let Ok(rows) = tools::ApprovalStore::list_pending(gate.as_ref(), p.tenant_id, None).await {

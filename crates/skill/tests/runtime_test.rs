@@ -180,11 +180,17 @@ async fn setup_with_skills(
 ) -> (SkillAdminService, tempfile::TempDir, Uuid) {
     let root = tempfile::tempdir().unwrap_or_else(|e| panic!("物化临时目录创建失败: {e}"));
     let db = connect_db(root.path()).await;
-    let tenant = Uuid::now_v7();
+    let db_entities::fixtures::Org {
+        tenant,
+        owner,
+        team,
+    } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
     let svc = SkillAdminService::new(db, SkillSection::default(), root.path().to_path_buf());
     for (slug, content) in contents {
         svc.create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: (*slug).into(),
                 content: (*content).into(),

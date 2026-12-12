@@ -12,7 +12,7 @@ use wire::dto::{ModelDto, ProbeResult, ProviderDto};
 
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::routes::{db_err, require_perm};
+use crate::routes::{db_err, default_team, require_perm};
 use crate::state::{AppState, Auth};
 
 #[derive(serde::Deserialize)]
@@ -83,6 +83,10 @@ pub async fn create_provider(
         },
         _ => (None, None),
     };
+    let team_id = match default_team(&state, p.tenant_id).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let am = db_entities::llm_providers::ActiveModel {
         id: Set(id),
         tenant_id: Set(p.tenant_id),
@@ -92,6 +96,10 @@ pub async fn create_provider(
         api_key_enc: Set(enc),
         key_suffix: Set(suffix),
         enabled: Set(body.enabled.unwrap_or(true)),
+        team_id: Set(team_id),
+        // 新建的供应商对全团队可见，属主是创建人
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+        owner_user_id: Set(p.user_id),
     };
     match am.insert(state.db.conn()).await {
         Ok(m) => ok_json(ProviderDto {

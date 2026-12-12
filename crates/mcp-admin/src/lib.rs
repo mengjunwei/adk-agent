@@ -142,7 +142,15 @@ impl McpAdminService {
     }
 
     /// upsert：同租户同 slug 覆盖（admin-cli import 幂等依赖此语义）。
-    pub async fn upsert(&self, tenant_id: Uuid, input: McpServerInput) -> AppResult<Uuid> {
+    /// 新增或按 (team_id, slug) 覆盖。`team_id` 是归属团队、`owner_user_id` 是属主
+    /// （新建行落 owner_user_id；覆盖已有行不改属主）——两者由调用方解析并校验。
+    pub async fn upsert(
+        &self,
+        tenant_id: Uuid,
+        team_id: Uuid,
+        owner_user_id: Uuid,
+        input: McpServerInput,
+    ) -> AppResult<Uuid> {
         // slug 写入侧对齐内核 `mcp::McpServerConfig::validate_slug`（[a-z0-9_-]{1,64} 且禁 `__`，
         // 与内核 mcp/src/config.rs 同一规则）：构造空壳配置复用内核实现防两处漂移。
         // 含大写或 `__` 的 slug 一旦入库，`mcp__{slug}__{tool}` 命名空间解析歧义、probe 永远失败，
@@ -182,8 +190,10 @@ impl McpAdminService {
             *v = strip_bearer_prefix(v);
         }
         let (headers_enc, headers_mask) = seal_map(&key, &headers_plain, &aad)?;
+        // 同团队同 slug 唯一（UNIQUE(team_id, slug)）；tenant_id 一并收窄防脏数据
         let existing = db_entities::mcp_servers::Entity::find()
             .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
+            .filter(db_entities::mcp_servers::Column::TeamId.eq(team_id))
             .filter(db_entities::mcp_servers::Column::Slug.eq(&input.slug))
             .one(self.db.conn())
             .await
@@ -217,6 +227,10 @@ impl McpAdminService {
             headers_enc: Set(Some(headers_enc)),
             headers_mask: Set(Some(serde_json::json!(headers_mask))),
             enabled: Set(input.enabled),
+            team_id: Set(team_id),
+            // 新建的 MCP server 对全团队可见（团队共享是默认；属主可改私有）
+            visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+            owner_user_id: Set(owner_user_id),
         }
         .insert(self.db.conn())
         .await

@@ -41,10 +41,19 @@ fn hooks_rules_parse() {
 
 #[test]
 fn hooks_validate_rejects_bad_rules() {
-    let bad = load_str("bad1", "[[hooks.rules]]\nevent = \"pre\"\ncommand = \"x\"\n");
+    let bad = load_str(
+        "bad1",
+        "[[hooks.rules]]\nevent = \"pre\"\ncommand = \"x\"\n",
+    );
     assert!(bad.hooks.validate().is_err(), "非法 event 须拒");
-    let bad = load_str("bad2", "[[hooks.rules]]\nevent = \"pre_tool\"\ncommand = \"\"\n");
+    let bad = load_str(
+        "bad2",
+        "[[hooks.rules]]\nevent = \"pre_tool\"\ncommand = \"\"\n",
+    );
     assert!(bad.hooks.validate().is_err(), "空 command 须拒");
-    let bad = load_str("bad3", "[[hooks.rules]]\nevent = \"pre_tool\"\ncommand = \"x\"\ntimeout_sec = 0\n");
+    let bad = load_str(
+        "bad3",
+        "[[hooks.rules]]\nevent = \"pre_tool\"\ncommand = \"x\"\ntimeout_sec = 0\n",
+    );
     assert!(bad.hooks.validate().is_err(), "超时 0 须拒");
 }

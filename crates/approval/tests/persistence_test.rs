@@ -132,17 +132,23 @@ async fn restart_restore_decide_by_request_id_idempotent() {
         .ok()
         .unwrap_or_else(|| panic!("登记失败"));
     let gate2 = restart(&fx);
-    let hit = ApprovalStore::decide(&gate2, req.request_id, ApprovalDecision::Deny {
-        reason: "重启后拒绝".into(),
-    })
+    let hit = ApprovalStore::decide(
+        &gate2,
+        req.request_id,
+        ApprovalDecision::Deny {
+            reason: "重启后拒绝".into(),
+        },
+    )
     .await
     .ok()
     .unwrap_or_else(|| panic!("重启后回填失败"));
     assert!(hit, "重启后 REST decide（request_id 寻址）仍生效");
     // 二次回填幂等 false（已决，不覆盖）
-    let second = ApprovalStore::decide(&gate2, req.request_id, ApprovalDecision::Approve {
-        answer: None,
-    })
+    let second = ApprovalStore::decide(
+        &gate2,
+        req.request_id,
+        ApprovalDecision::Approve { answer: None },
+    )
     .await
     .ok()
     .unwrap_or(true);
@@ -231,10 +237,14 @@ async fn decided_entry_survives_restart_and_re_register() {
         .ok()
         .unwrap_or_else(|| panic!("登记失败"));
     // 重启前早到回填（REST approve 同款），未消费
-    let hit = ApprovalStore::decide_by_call(&fx.gate, "call-c2-restart", ApprovalDecision::Approve { answer: None })
-        .await
-        .ok()
-        .unwrap_or_else(|| panic!("早到回填失败"));
+    let hit = ApprovalStore::decide_by_call(
+        &fx.gate,
+        "call-c2-restart",
+        ApprovalDecision::Approve { answer: None },
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| panic!("早到回填失败"));
     assert!(hit, "早到回填成功");
     // —— 重启 ——
     let gate2 = restart(&fx);
@@ -252,11 +262,7 @@ async fn decided_entry_survives_restart_and_re_register() {
         .unwrap_or_else(|| panic!("早到回填的决定必须跨重启存活"));
     assert_eq!(taken, ApprovalDecision::Approve { answer: None });
     // 重登记被已决保留分支放弃（不产生第二条）；take 消费后行随之出表
-    let count = gate2
-        .pending_count(fx.tenant)
-        .await
-        .ok()
-        .unwrap_or(1);
+    let count = gate2.pending_count(fx.tenant).await.ok().unwrap_or(1);
     assert_eq!(count, 0, "取走即消费删行——已决保留分支未产生第二条");
 }
 
@@ -282,9 +288,11 @@ async fn no_ttl_stale_pending_survives_restart() {
         .ok()
         .unwrap_or_else(|| panic!("新鲜项登记失败"));
     // 旧样本跨重启存活：迟到 decide 仍成功（审批等待无超时）
-    let late = ApprovalStore::decide(&gate2, stale.request_id, ApprovalDecision::Approve {
-        answer: None,
-    })
+    let late = ApprovalStore::decide(
+        &gate2,
+        stale.request_id,
+        ApprovalDecision::Approve { answer: None },
+    )
     .await
     .ok()
     .unwrap_or(false);
@@ -301,9 +309,11 @@ async fn no_ttl_stale_pending_survives_restart() {
     // 新鲜项不受波及
     let count = gate2.pending_count(fx.tenant).await.ok().unwrap_or(1);
     assert_eq!(count, 1, "旧样本消费后仅剩新鲜项");
-    let hit = ApprovalStore::decide(&gate2, fresh.request_id, ApprovalDecision::Approve {
-        answer: None,
-    })
+    let hit = ApprovalStore::decide(
+        &gate2,
+        fresh.request_id,
+        ApprovalDecision::Approve { answer: None },
+    )
     .await
     .ok()
     .unwrap_or(false);
@@ -324,11 +334,7 @@ async fn waiting_cap_enforced_across_restart() {
     }
     let gate2 = restart(&fx);
     let outcome = gate2
-        .record_pending(pending_req(
-            fx.tenant,
-            fx.session,
-            "call-cap-r-over",
-        ))
+        .record_pending(pending_req(fx.tenant, fx.session, "call-cap-r-over"))
         .await;
     assert!(outcome.is_err(), "重启后超容登记必须被拒绝（cap 跨重启）");
     let count = gate2.pending_count(fx.tenant).await.ok().unwrap_or(0);
@@ -359,9 +365,17 @@ async fn cancel_and_ownership_work_across_restart() {
         "重启后等待项 preview 可读（remember 事实源）"
     );
     // cancel 生效 + 幂等
-    let cancelled = gate2.cancel_pending("call-cancel-restart").await.ok().unwrap_or(false);
+    let cancelled = gate2
+        .cancel_pending("call-cancel-restart")
+        .await
+        .ok()
+        .unwrap_or(false);
     assert!(cancelled, "重启后 cancel 命中");
-    let again = gate2.cancel_pending("call-cancel-restart").await.ok().unwrap_or(true);
+    let again = gate2
+        .cancel_pending("call-cancel-restart")
+        .await
+        .ok()
+        .unwrap_or(true);
     assert!(!again, "重复清理幂等 false");
     // 清场后归属查询 None（端点 4101 同形）
     let own = gate2.ownership(req.request_id).await.ok().flatten();
@@ -427,11 +441,7 @@ async fn live_answer_channel_semantics_unchanged() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert!(delivered, "活跃通道文本回填成功");
-    let answer = waiter
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
+    let answer = waiter.await.ok().and_then(|r| r.ok()).unwrap_or_default();
     assert_eq!(answer, "确认继续", "询问型工具取到文本答案");
 }
 
@@ -449,10 +459,11 @@ async fn replaced_delete_spares_decided_row() {
         .ok()
         .unwrap_or_else(|| panic!("首登记失败"));
     // 并发 decide 置已决（窗口内交错——I1 场景）
-    let hit = ApprovalStore::decide_by_call(&fx.gate, call, ApprovalDecision::Approve { answer: None })
-        .await
-        .ok()
-        .unwrap_or_else(|| panic!("回填失败"));
+    let hit =
+        ApprovalStore::decide_by_call(&fx.gate, call, ApprovalDecision::Approve { answer: None })
+            .await
+            .ok()
+            .unwrap_or_else(|| panic!("回填失败"));
     assert!(hit, "回填命中");
     // 重登记（request B 同 call_id）——触发 replaced 清理路径
     fx.gate

@@ -45,6 +45,8 @@ use wire::dto::GoalSnapshot;
 
 const TENANT: &str = "33333333-3333-3333-3333-333333333333";
 const USER: &str = "44444444-4444-4444-4444-444444444444";
+/// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const TEAM: &str = "66666666-6666-6666-6666-666666666666";
 const QUEUE: &str = "goal-restart-q";
 const AGENT: &str = "goal_restart_agent";
 
@@ -202,7 +204,10 @@ impl Rig {
     /// + 同 runs/goals/sessions 重建 lifecycle（收尾记账面换新实例）。
     ///   返回 (gate B, lifecycle B)。
     fn restart(&self) -> (Arc<approval::ApprovalGateImpl>, Arc<GoalLifecycle>) {
-        let gate_b = Arc::new(approval::ApprovalGateImpl::new(self.db.clone(), self.tenant));
+        let gate_b = Arc::new(approval::ApprovalGateImpl::new(
+            self.db.clone(),
+            self.tenant,
+        ));
         gate_b
             .init_approval_service(Some(self.runs.clone() as Arc<dyn DurableRunStore>))
             .unwrap_or_else(|e| panic!("重启侧审批服务组装失败：{e}"));
@@ -216,11 +221,7 @@ impl Rig {
         (gate_b, lifecycle_b)
     }
 
-    async fn start_goal(
-        &self,
-        session: Uuid,
-        objective: &str,
-    ) -> GoalSnapshot {
+    async fn start_goal(&self, session: Uuid, objective: &str) -> GoalSnapshot {
         match self
             .lifecycle
             .start_goal(self.tenant, USER, session, objective, None)
@@ -272,6 +273,18 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::String(Some("goal-restart-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("重启测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 会话自组织基座迁移起归属团队：fallback_team 需要租户已有未归档 teams 行
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(user)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
@@ -417,7 +430,11 @@ async fn restart_full_chain_exec_approval_recovery() {
     let session = Uuid::now_v7();
     let shutdown_a = CancellationToken::new();
     spawn_loop(
-        make_worker_on(&rig, rig.gate.clone(), rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>),
+        make_worker_on(
+            &rig,
+            rig.gate.clone(),
+            rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>,
+        ),
         shutdown_a.clone(),
     );
 
@@ -426,10 +443,7 @@ async fn restart_full_chain_exec_approval_recovery() {
     let snap = rig.start_goal(session, "重启审批恢复目标").await;
     let run_id = rig.only_run_id().await;
     wait_goal_paused(&rig, &snap.goal_id).await;
-    let parked = wait_run(&rig, |r| {
-        r.run_id == run_id && r.state == RunState::Waiting
-    })
-    .await;
+    let parked = wait_run(&rig, |r| r.run_id == run_id && r.state == RunState::Waiting).await;
     if parked.attempt != 1 {
         panic!("停靠轮 attempt 应为 1，实际 {}", parked.attempt);
     }
@@ -459,7 +473,10 @@ async fn restart_full_chain_exec_approval_recovery() {
         panic!("重启侧宽面 decide 失败：{} {}", e.code, e.message);
     }
     // 宽视图恢复扫描门槛真阳性（决定可用——worker B Runner 的重派判定）
-    let has = match gate_b.has_decision(&rig.scope(&session), &fingerprints[0]).await {
+    let has = match gate_b
+        .has_decision(&rig.scope(&session), &fingerprints[0])
+        .await
+    {
         Ok(v) => v,
         Err(e) => panic!("has_decision 失败：{} {}", e.code, e.message),
     };
@@ -479,7 +496,11 @@ async fn restart_full_chain_exec_approval_recovery() {
     //    宽视图 take_approval 取走重启后回填的决定）→ 工具体执行 → 产出
     let shutdown_b = CancellationToken::new();
     spawn_loop(
-        make_worker_on(&rig, gate_b.clone(), lifecycle_b.clone() as Arc<dyn RunOutcomeSink>),
+        make_worker_on(
+            &rig,
+            gate_b.clone(),
+            lifecycle_b.clone() as Arc<dyn RunOutcomeSink>,
+        ),
         shutdown_b.clone(),
     );
     let resumed = wait_run(&rig, |r| {
@@ -487,7 +508,10 @@ async fn restart_full_chain_exec_approval_recovery() {
     })
     .await;
     if resumed.attempt != 1 {
-        panic!("重启恢复轮 waiting claim 不增 attempt，实际 {}", resumed.attempt);
+        panic!(
+            "重启恢复轮 waiting claim 不增 attempt，实际 {}",
+            resumed.attempt
+        );
     }
     let text = resumed
         .result
@@ -499,10 +523,11 @@ async fn restart_full_chain_exec_approval_recovery() {
         panic!("重启恢复轮应产出放行后文本，实际 {text:?}");
     }
     // 决定已被恢复轮消费：同指纹二次取走 None（消费幂等）
-    let drained = ApprovalStore::take_decision(gate_b.as_ref(), &rig.scope(&session), &fingerprints[0])
-        .await
-        .ok()
-        .flatten();
+    let drained =
+        ApprovalStore::take_decision(gate_b.as_ref(), &rig.scope(&session), &fingerprints[0])
+            .await
+            .ok()
+            .flatten();
     if drained.is_some() {
         panic!("恢复轮已取走决定，二次取走应 None，实际 {drained:?}");
     }
@@ -526,7 +551,11 @@ async fn restart_full_chain_ask_answer_text_injection() {
     let session = Uuid::now_v7();
     let shutdown_a = CancellationToken::new();
     spawn_loop(
-        make_worker_on(&rig, rig.gate.clone(), rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>),
+        make_worker_on(
+            &rig,
+            rig.gate.clone(),
+            rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>,
+        ),
         shutdown_a.clone(),
     );
 
@@ -534,10 +563,7 @@ async fn restart_full_chain_ask_answer_text_injection() {
     let snap = rig.start_goal(session, "重启问答恢复目标").await;
     let run_id = rig.only_run_id().await;
     wait_goal_paused(&rig, &snap.goal_id).await;
-    let _ = wait_run(&rig, |r| {
-        r.run_id == run_id && r.state == RunState::Waiting
-    })
-    .await;
+    let _ = wait_run(&rig, |r| r.run_id == run_id && r.state == RunState::Waiting).await;
     let pending = match rig.gate.list_pending(rig.tenant, Some(session)).await {
         Ok(p) => p,
         Err(e) => panic!("list_pending 失败：{e}"),
@@ -585,7 +611,11 @@ async fn restart_full_chain_ask_answer_text_injection() {
     // ③ worker B 恢复轮：ask_user 重入注入文本 → 模型消费产出
     let shutdown_b = CancellationToken::new();
     spawn_loop(
-        make_worker_on(&rig, gate_b.clone(), lifecycle_b.clone() as Arc<dyn RunOutcomeSink>),
+        make_worker_on(
+            &rig,
+            gate_b.clone(),
+            lifecycle_b.clone() as Arc<dyn RunOutcomeSink>,
+        ),
         shutdown_b.clone(),
     );
     let resumed = wait_run(&rig, |r| {
@@ -593,7 +623,10 @@ async fn restart_full_chain_ask_answer_text_injection() {
     })
     .await;
     if resumed.attempt != 1 {
-        panic!("重启恢复轮 waiting claim 不增 attempt，实际 {}", resumed.attempt);
+        panic!(
+            "重启恢复轮 waiting claim 不增 attempt，实际 {}",
+            resumed.attempt
+        );
     }
     let text = resumed
         .result

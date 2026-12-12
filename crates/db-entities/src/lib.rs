@@ -26,10 +26,17 @@ pub mod session_events;
 pub mod sessions;
 pub mod shell_rules;
 pub mod skills;
+pub mod team_members;
+pub mod teams;
+pub mod tenant_members;
 pub mod tenants;
 pub mod user_identities;
 pub mod user_roles;
 pub mod users;
+
+/// 测试夹具（feature "test-support"）：组织父行的最小插入，见模块文档。
+#[cfg(feature = "test-support")]
+pub mod fixtures;
 
 // 说明：各实体模块均导出同名 Model/Entity/Column/ActiveModel，glob prelude 会触发
 // ambiguous_glob_reexports（rustc 硬错误），故不提供统一 prelude；使用方按

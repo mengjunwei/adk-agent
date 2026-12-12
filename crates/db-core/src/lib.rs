@@ -181,7 +181,11 @@ impl Database {
                     let ms = started.elapsed().as_millis() as u64;
                     match probe {
                         Ok(_) if ms > 2000 => {
-                            tracing::warn!(pool = role, elapsed_ms = ms, "db 池哨兵探针慢（连接获取/执行超 2s）");
+                            tracing::warn!(
+                                pool = role,
+                                elapsed_ms = ms,
+                                "db 池哨兵探针慢（连接获取/执行超 2s）"
+                            );
                         }
                         Err(e) => {
                             tracing::warn!(pool = role, error = %e, "db 池哨兵探针失败");

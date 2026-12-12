@@ -14,9 +14,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::deps::SessionLeaseGuard;
 use adk_core::{Content, Event, EventTextDeltas};
 use futures::StreamExt;
-use crate::deps::SessionLeaseGuard;
 use tools::{AdkConfirmationBridge, ApprovalCtx, ApprovalDecision};
 use transcript::EventKind;
 use util::{AppError, AppResult, ErrorEnvelope};
@@ -578,13 +578,7 @@ impl AgentService {
             if let Some(u) = &ev.llm_response.usage_metadata {
                 last_usage = Some(u.clone());
             }
-            let outs = plan(
-                &ev,
-                &input.run_id,
-                &mut deltas,
-                window,
-                Some(&breakdown),
-            );
+            let outs = plan(&ev, &input.run_id, &mut deltas, window, Some(&breakdown));
             for o in outs {
                 if let Err(e) = self.deliver(session_id, sink, o).await {
                     return PumpOutcome::Failed {

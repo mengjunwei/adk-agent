@@ -1,19 +1,20 @@
 //! artifact 域集成测试：mime sniff / 上传读往返与 key 规范 / 20MB 超限 / 归属校验代理读。
 //! 测试全程离线（SQLite 临时文件 + local 对象存储系统临时目录）；夹具口径镜像 mcp_admin_test
 //! 与 session_test——内存库每连接独立，db-core 读写双池会拿到空库，故用临时文件 DSN；
-//! 夹具补插 FK 父行 users（foreign_keys=ON 下 attachments.owner_user_id 引用 users）。
+//! 夹具经 db_entities::fixtures 补插 FK 父行（attachments.owner_user_id 引用 users，
+//! sessions.team_id 引用 teams）。
 //! 风格约束：测试体内禁 unwrap()/expect()——错误一律 unwrap_or_else(|e| panic!("...: {e}")) 透出。
 use artifact::ArtifactService;
 use sea_orm::ActiveModelTrait;
 use uuid::Uuid;
 
 async fn setup() -> (ArtifactService, Uuid, Uuid) {
-    let (svc, tenant, owner, _db) = setup_full().await;
+    let (svc, tenant, owner, _db, _team) = setup_full().await;
     (svc, tenant, owner)
 }
 
 /// 带 db 句柄的完整夹具：供需要补插 sessions 行（FK 挂载链路）的测试使用。
-async fn setup_full() -> (ArtifactService, Uuid, Uuid, db_core::Database) {
+async fn setup_full() -> (ArtifactService, Uuid, Uuid, db_core::Database, Uuid) {
     let file = std::env::temp_dir().join(format!("adk-artifact-{}.db", Uuid::now_v7().simple()));
     // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
     let dsn = format!(
@@ -29,27 +30,21 @@ async fn setup_full() -> (ArtifactService, Uuid, Uuid, db_core::Database) {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
-    let tenant = Uuid::now_v7();
-    let owner = Uuid::now_v7();
-    // FK 父行：users（foreign_keys=ON 下 attachments.owner_user_id 引用 users.id）
-    db_entities::users::ActiveModel {
-        id: sea_orm::Set(owner),
-        tenant_id: sea_orm::Set(tenant),
-        username: sea_orm::Set(Some("u1".into())),
-        deleted_username: sea_orm::Set(None),
-        password_hash: sea_orm::Set("x".into()),
-        display_name: sea_orm::Set("u1".into()),
-        is_admin: sea_orm::Set(false),
-        created_at: sea_orm::Set(chrono::Utc::now()),
-        deleted_at: sea_orm::Set(None),
-    }
-    .insert(db.conn())
-    .await
-    .unwrap_or_else(|e| panic!("夹具插入 users 失败: {e}"));
+    let db_entities::fixtures::Org {
+        tenant,
+        owner,
+        team,
+    } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
     // solo 默认本地盘：endpoint 空 → 系统临时目录 adk-objects（key 含 UUID 不会互踩）
     let storage = storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("存储初始化失败: {e}"));
-    (ArtifactService::new(storage, db.clone()), tenant, owner, db)
+    (
+        ArtifactService::new(storage, db.clone()),
+        tenant,
+        owner,
+        db,
+        team,
+    )
 }
 
 #[test]
@@ -98,7 +93,7 @@ async fn store_and_read_roundtrip_with_key_layout() {
         .read(tenant, owner, false, id)
         .await
         .unwrap_or_else(|e| panic!("代理读失败: {e}"));
-assert_eq!(bytes, png);
+    assert_eq!(bytes, png);
     assert_eq!(mime, "image/png");
 }
 
@@ -142,13 +137,15 @@ async fn read_denies_other_user_without_admin() {
 #[tokio::test]
 async fn store_with_session_mounts_and_delete_roundtrips() {
     // 挂载 None 成功（FK 链路）+ delete 行先删后对象删（读回 NotFound）
-    let (svc, tenant, owner, db) = setup_full().await;
+    let (svc, tenant, owner, db, team) = setup_full().await;
     // FK 父行 sessions：挂载 None 的归属链路
     let session_id = Uuid::now_v7();
     db_entities::sessions::ActiveModel {
         id: sea_orm::Set(session_id),
         tenant_id: sea_orm::Set(tenant),
         owner_user_id: sea_orm::Set(owner),
+        team_id: sea_orm::Set(team),
+        visibility: sea_orm::Set(2),
         title: sea_orm::Set(Some("挂载目标".into())),
         model_id: sea_orm::Set(None),
         settings: sea_orm::Set(None),
@@ -205,13 +202,17 @@ async fn capture_workspace_file_stores_and_sanitizes() {
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
     let rel = "docs/report.md";
     std::fs::create_dir_all(root.join("docs")).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
-    std::fs::write(root.join(rel), "# 产物标题\n正文").unwrap_or_else(|e| panic!("夹具文件写入失败: {e}"));
+    std::fs::write(root.join(rel), "# 产物标题\n正文")
+        .unwrap_or_else(|e| panic!("夹具文件写入失败: {e}"));
 
     let ack = svc
         .capture_workspace_file(tenant, owner, None, &root, rel)
         .await
         .unwrap_or_else(|e| panic!("抄送失败: {e}"));
-    assert_eq!(ack.mime, "application/octet-stream", "markdown sniff 兜底 octet-stream 之外的纯文本分支不可达——octet-stream 口径");
+    assert_eq!(
+        ack.mime, "application/octet-stream",
+        "markdown sniff 兜底 octet-stream 之外的纯文本分支不可达——octet-stream 口径"
+    );
     assert!(ack.size > 0);
     // attachments 行已落（read 路径可回读）
     let aid = uuid::Uuid::parse_str(&ack.id).unwrap_or_default();
@@ -239,7 +240,8 @@ async fn bridge_tool_response_only_write_tools_success() {
     let (svc, tenant, owner) = setup().await;
     let root = std::env::temp_dir().join(format!("artifact-bridge-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("夹具目录创建失败: {e}"));
-    std::fs::write(root.join("out.txt"), "bridge-body").unwrap_or_else(|e| panic!("夹具写入失败: {e}"));
+    std::fs::write(root.join("out.txt"), "bridge-body")
+        .unwrap_or_else(|e| panic!("夹具写入失败: {e}"));
     let ctx = artifact::ToolArtifactCtx {
         tenant_id: tenant,
         owner_user_id: owner,
@@ -291,7 +293,11 @@ async fn bridge_tool_response_only_write_tools_success() {
         }
         other => panic!("应为 ArtifactCreated 事件，实际 {other:?}"),
     }
-    assert_eq!(row.kind, transcript::EventKind::ARTIFACT, "落库行 kind=artifact");
+    assert_eq!(
+        row.kind,
+        transcript::EventKind::ARTIFACT,
+        "落库行 kind=artifact"
+    );
     let meta = row.meta.unwrap_or_default();
     assert_eq!(meta["path"], "out.txt");
     assert!(meta["fileId"].is_string());

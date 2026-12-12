@@ -121,6 +121,35 @@ async fn seed_default_model(db: &db_core::Database, tenant: Uuid, master: &[u8; 
     let aad = format!("llm_providers:{tenant}:{provider}").into_bytes();
     let sealed = util_crypto::envelope::seal(master, b"sk-goal-test", &aad)
         .unwrap_or_else(|e| panic!("api_key 加密失败: {e}"));
+    // 供应商行自组织基座迁移起挂团队（team_id/owner_user_id NOT NULL FK）——
+    // 先补 users / teams 父行，可见性团队共享。
+    let owner = Uuid::now_v7();
+    db_entities::users::ActiveModel {
+        id: Set(owner),
+        tenant_id: Set(tenant),
+        username: Set(Some(format!("goal-asm-u-{owner}"))),
+        deleted_username: Set(None),
+        password_hash: Set("x".into()),
+        display_name: Set("goal-asm-owner".into()),
+        is_admin: Set(false),
+        created_at: Set(chrono::Utc::now()),
+        deleted_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造用户行失败: {e}"));
+    let team = Uuid::now_v7();
+    db_entities::teams::ActiveModel {
+        id: Set(team),
+        tenant_id: Set(tenant),
+        name: Set("默认团队".into()),
+        created_by: Set(owner),
+        created_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造团队行失败: {e}"));
     let p = db_entities::llm_providers::ActiveModel {
         id: Set(provider),
         tenant_id: Set(tenant),
@@ -130,6 +159,9 @@ async fn seed_default_model(db: &db_core::Database, tenant: Uuid, master: &[u8; 
         api_key_enc: Set(Some(sealed)),
         key_suffix: Set(None),
         enabled: Set(true),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+        owner_user_id: Set(owner),
     };
     p.insert(db.conn())
         .await
@@ -278,6 +310,10 @@ async fn goal_enabled_worker_drains_enqueued_run() {
         .unwrap_or_else(|e| panic!("业务库迁移失败：{e:?}"));
     let tenant = Uuid::now_v7();
     let owner = Uuid::now_v7();
+    // 会话自组织基座迁移起归属团队：start_goal 经 DbSessionService create，
+    // fallback_team 需要租户已有未归档 teams 行（teams.created_by FK→users，
+    // 置于 users 后）
+    let team = Uuid::now_v7();
     for (sql, values) in [
         (
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
@@ -296,6 +332,17 @@ async fn goal_enabled_worker_drains_enqueued_run() {
                 sea_orm::Value::String(Some("goal-asm-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("goal 装配测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(team)),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(owner)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
@@ -544,6 +591,8 @@ async fn two_workers_claim_concurrently_single_winner() {
         .unwrap_or_else(|e| panic!("业务库迁移失败：{e:?}"));
     let tenant = Uuid::now_v7();
     let owner = Uuid::now_v7();
+    // 会话自组织基座迁移起归属团队：fallback_team 需要租户默认团队行
+    let multi_team = Uuid::now_v7();
     for (sql, values) in [
         (
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
@@ -562,6 +611,17 @@ async fn two_workers_claim_concurrently_single_winner() {
                 sea_orm::Value::String(Some("goal-asm-multi-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("goal 多 worker 测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(multi_team)),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(owner)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
@@ -830,6 +890,8 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
         .unwrap_or_else(|e| panic!("业务库迁移失败：{e:?}"));
     let tenant = Uuid::now_v7();
     let owner = Uuid::now_v7();
+    // 会话自组织基座迁移起归属团队：fallback_team 需要租户默认团队行
+    let fwd_team = Uuid::now_v7();
     for (sql, values) in [
         (
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
@@ -848,6 +910,17 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
                 sea_orm::Value::String(Some("goal-asm-fwd-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("goal 转发测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(fwd_team)),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(owner)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),

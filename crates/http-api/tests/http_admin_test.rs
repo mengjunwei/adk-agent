@@ -5,6 +5,7 @@
 //! `unwrap_or_else(|e| panic!("...: {e}"))` 或 `unwrap_or_default()` 透出（workspace lints）。
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tower::ServiceExt;
 
 async fn app() -> axum::Router {
@@ -244,7 +245,7 @@ async fn perm_tree_readonly_no_post_route() {
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp, 1024 * 1024).await;
     let items = json["data"].as_array().cloned().unwrap_or_default();
-    assert_eq!(items.len(), authz::perms::ALL.len(), "种子即全部权限码");
+    assert_eq!(items.len(), authz::perms::CATALOG.len(), "种子即全部权限码");
     let post = send(&app, empty_req(Method::POST, "/api/perm-tree", Some(&t))).await;
     assert_eq!(
         post.status(),
@@ -405,27 +406,22 @@ async fn setting_second_default_clears_first() {
 async fn create_model_rejects_cross_tenant_provider() {
     use sea_orm::{ActiveModelTrait, Set};
     let (st, _) = http_api::test_support::minimal_state().await;
-    // 其它租户 + 其名下 provider 行（FK 合法、租户不匹配）
-    let other_tenant = uuid::Uuid::now_v7();
-    db_entities::tenants::ActiveModel {
-        id: Set(other_tenant),
-        name: Set("other".into()),
-        brand_ref: Set(None),
-        created_at: Set(chrono::Utc::now()),
-    }
-    .insert(st.db.conn())
-    .await
-    .unwrap_or_else(|e| panic!("插入他租户失败: {e}"));
+    // 其它租户整套组织（tenants+users+teams）+ 其名下 provider 行（FK 合法、
+    // 租户不匹配；供应商行自组织基座迁移起挂团队）
+    let other = db_entities::fixtures::seed_org_new(st.db.conn(), false).await;
     let other_pid = uuid::Uuid::now_v7();
     db_entities::llm_providers::ActiveModel {
         id: Set(other_pid),
-        tenant_id: Set(other_tenant),
+        tenant_id: Set(other.tenant),
         name: Set("foreign".into()),
         protocol: Set(1),
         base_url: Set(String::new()),
         api_key_enc: Set(None),
         key_suffix: Set(None),
         enabled: Set(true),
+        team_id: Set(other.team),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+        owner_user_id: Set(other.owner),
     }
     .insert(st.db.conn())
     .await
@@ -502,7 +498,15 @@ async fn probe_with_undecryptable_key_skips_anonymous_probe() {
     let (st, tenant) = http_api::test_support::minimal_state().await;
     let pid = uuid::Uuid::now_v7();
     // 伪造密文：信封 AAD 绑定行身份，乱字节必解密失败；base_url 用公网字面量
-    // IP（守卫必过，离线无 DNS），确保失败发生在凭证解密而非网络/守卫层
+    // IP（守卫必过，离线无 DNS），确保失败发生在凭证解密而非网络/守卫层。
+    // 供应商行自组织基座迁移起挂团队——属主取夹具 tester，补 teams 父行。
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查询夹具用户失败: {e}"))
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    let team = db_entities::fixtures::seed_team(st.db.conn(), tenant, tester.id).await;
     db_entities::llm_providers::ActiveModel {
         id: Set(pid),
         tenant_id: Set(tenant),
@@ -512,6 +516,9 @@ async fn probe_with_undecryptable_key_skips_anonymous_probe() {
         api_key_enc: Set(Some(vec![1u8, 2, 3, 4])),
         key_suffix: Set(Some("wxyz9".into())),
         enabled: Set(true),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+        owner_user_id: Set(tester.id),
     }
     .insert(st.db.conn())
     .await

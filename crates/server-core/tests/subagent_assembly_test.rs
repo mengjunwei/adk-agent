@@ -79,6 +79,19 @@ async fn seed_tenant_owner(db: &db_core::Database, tenant: Uuid, owner: Uuid) {
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
+        // 会话自组织基座迁移起归属团队：子会话 get-or-create 经 DbSessionService
+        // create，无显式 team 时 fallback_team 需要租户已有未归档 teams 行
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(owner)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
     ] {
         if db
             .conn()
@@ -607,7 +620,10 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
         panic!("SubagentRunning 等待超时");
     });
     assert_eq!(running_seen.id, sa_id);
-    assert_eq!(running_seen.status, "running", "claim 后快照派生自 runs Running 态");
+    assert_eq!(
+        running_seen.status, "running",
+        "claim 后快照派生自 runs Running 态"
+    );
     assert_eq!(running_seen.parent_session_id, parent_session.to_string());
 
     // bus 收 SubagentFinished（父会话频道——快照字段断言）

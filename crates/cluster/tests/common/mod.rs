@@ -77,7 +77,11 @@ pub fn lease_fixture() -> (
     let clock = TestClock::start();
     let store: Arc<dyn adk_core::LeaseStore> =
         Arc::new(adk_core::InMemoryLeaseStore::new().with_clock(clock.clone()));
-    (agent::StoreSessionLease::new(Arc::clone(&store)), store, clock)
+    (
+        agent::StoreSessionLease::new(Arc::clone(&store)),
+        store,
+        clock,
+    )
 }
 
 /// 故障注入：推进时钟使 guard 过 TTL（接管 acquire 仲裁测试的时间快进，模拟
@@ -121,6 +125,17 @@ pub async fn transcript_for(db: &Arc<db_core::Database>) -> Option<transcript::T
 pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
+    // 会话自组织基座迁移起归属团队（team_id NOT NULL FK→teams，teams FK→tenants）——
+    // 先补 tenants / teams 父行再种 sessions。
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set(format!("router-it-{tenant}")),
+        brand_ref: Set(None),
+        created_at: Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 tenants 失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
         tenant_id: Set(tenant),
@@ -135,11 +150,26 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("夹具插入 users 失败: {e}"));
+    // teams.created_by FK→users——用户行先行
+    let team = uuid::Uuid::now_v7();
+    db_entities::teams::ActiveModel {
+        id: Set(team),
+        tenant_id: Set(tenant),
+        name: Set("默认团队".into()),
+        created_by: Set(owner),
+        created_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 teams 失败: {e}"));
     let now = chrono::Utc::now();
     db_entities::sessions::ActiveModel {
         id: Set(session_id),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         title: Set(None),
         model_id: Set(None),
         settings: Set(None),

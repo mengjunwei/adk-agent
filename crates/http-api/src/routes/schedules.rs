@@ -183,10 +183,7 @@ fn parse_body(body: &ScheduleBody) -> Result<adk_core::Schedule, String> {
     // 初始期定式 = `spec.next_after(now)`（框架文档钦定：新 schedule 首个 fire 期；
     // At 即时刻本身/未来时刻，cron/every 为 now 后首期）。None = 无后续发生（即刻
     // 终态，等价手动暂停——不因算期失败拒绝创建）
-    schedule.next_fire_at = schedule
-        .spec
-        .next_after(chrono::Utc::now())
-        .unwrap_or(None);
+    schedule.next_fire_at = schedule.spec.next_after(chrono::Utc::now()).unwrap_or(None);
     Ok(schedule)
 }
 

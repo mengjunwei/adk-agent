@@ -110,6 +110,49 @@ async fn seed_tenant(db: &db_core::Database) -> Uuid {
     tenant
 }
 
+/// 造组织三元组父行（tenants + users + teams）：skill 行自组织基座迁移起挂团队
+///（team_id / owner_user_id NOT NULL FK），`SkillAdminService::create` 需要真实
+/// 父行。返回 (tenant, owner, team)。
+async fn seed_org(db: &db_core::Database) -> (Uuid, Uuid, Uuid) {
+    let (tenant, owner, team) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let now = chrono::Utc::now();
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set(format!("skill-asm-t-{tenant}")),
+        brand_ref: Set(None),
+        created_at: Set(now),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造租户行失败: {e}"));
+    db_entities::users::ActiveModel {
+        id: Set(owner),
+        tenant_id: Set(tenant),
+        username: Set(Some(format!("skill-asm-u-{owner}"))),
+        deleted_username: Set(None),
+        password_hash: Set("x".into()),
+        display_name: Set("skill-asm-owner".into()),
+        is_admin: Set(false),
+        created_at: Set(now),
+        deleted_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造用户行失败: {e}"));
+    db_entities::teams::ActiveModel {
+        id: Set(team),
+        tenant_id: Set(tenant),
+        name: Set("默认团队".into()),
+        created_by: Set(owner),
+        created_at: Set(now),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造团队行失败: {e}"));
+    (tenant, owner, team)
+}
+
 /// 先行连接 + 真迁移（skills 表 DDL 就绪）。Arc 包装对齐装配函数族签名
 ///（assemble_skill 收 `&Arc<Database>`——assemble_subagent_for_serve 同款形态）。
 async fn connect_db(dsn: &str) -> Arc<db_core::Database> {
@@ -340,7 +383,7 @@ async fn enabled_section_wires_all_three() {
     // 先行连接共库，default_tenant 取首租户行与预置行同租户）
     let dsn = temp_dsn("enabled-serve");
     let db = connect_db(&dsn).await;
-    let tenant = seed_tenant(&db).await;
+    let (tenant, owner, team) = seed_org(&db).await;
     let root = temp_root("enabled-serve");
     let preservice = SkillAdminService::new(
         db.as_ref().clone(),
@@ -351,6 +394,8 @@ async fn enabled_section_wires_all_three() {
     preservice
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: slug.into(),
                 content: skill_with_tools(slug, &[]),
@@ -398,12 +443,14 @@ async fn enabled_section_wires_all_three() {
         .await
         .unwrap_or_else(|e| panic!("enabled 函数级装配不应报错: {e}"));
     let assembly = assembly.unwrap_or_else(|| panic!("enabled 装配应返回 Some(assembly)"));
-    let fn_tenant = Uuid::now_v7();
+    let (fn_tenant, fn_owner, fn_team) = seed_org(&db2).await;
     let fn_slug = "fn-demo";
     assembly
         .admin
         .create(
             fn_tenant,
+            fn_team,
+            fn_owner,
             SkillInput {
                 slug: fn_slug.into(),
                 content: skill_with_tools(fn_slug, &[]),
@@ -484,7 +531,7 @@ async fn materialize_root_uncreatable_panics() {
 async fn reconcile_write_failure_panics_when_enabled() {
     let dsn = temp_dsn("recon-panic");
     let db = connect_db(&dsn).await;
-    let tenant = seed_tenant(&db).await;
+    let (tenant, owner, team) = seed_org(&db).await;
     let root = temp_root("recon-panic");
     // 预置启用 skill 行（首次物化正常写入 root/{tenant}/{slug}.md）
     let svc = SkillAdminService::new(
@@ -494,6 +541,8 @@ async fn reconcile_write_failure_panics_when_enabled() {
     );
     svc.create(
         tenant,
+        team,
+        owner,
         SkillInput {
             slug: "recon-demo".into(),
             content: skill_with_tools("recon-demo", &[]),
@@ -582,7 +631,7 @@ async fn toolset_member_resolves_after_install() {
         .await
         .unwrap_or_else(|e| panic!("装配不应报错: {e}"));
     let assembly = assembly.unwrap_or_else(|| panic!("enabled 装配应返回 Some(assembly)"));
-    let tenant = Uuid::now_v7();
+    let (tenant, owner, team) = seed_org(&db).await;
     // 装配期快照：零 skill → 空 member 面
     let before = build_skill_toolset(&root, tenant, snapshot_registry(), &section)
         .await
@@ -594,6 +643,8 @@ async fn toolset_member_resolves_after_install() {
         .admin
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: slug.into(),
                 content: skill_with_tools(slug, &["alpha"]),

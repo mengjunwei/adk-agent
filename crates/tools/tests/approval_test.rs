@@ -186,8 +186,8 @@ async fn ctx_injected_and_duplicate_call_id_upserted() {
         run_id: "run-1".into(),
     };
     let (tenant, session) = (ctx.tenant_id, ctx.session_id);
-    let bridge = AdkConfirmationBridge::new(store.clone(), ctx)
-        .with_poll_interval(Duration::from_millis(5));
+    let bridge =
+        AdkConfirmationBridge::new(store.clone(), ctx).with_poll_interval(Duration::from_millis(5));
     let req = adk_core::ToolConfirmationRequest::new("shell", serde_json::json!({"cmd": "ls"}))
         .with_function_call_id("call-1");
 
@@ -233,8 +233,8 @@ async fn decide_by_call_writes_and_bridge_takes_decision() {
         session_id: uuid::Uuid::now_v7(),
         run_id: "run-f1".into(),
     };
-    let bridge = AdkConfirmationBridge::new(store.clone(), ctx)
-        .with_poll_interval(Duration::from_millis(5));
+    let bridge =
+        AdkConfirmationBridge::new(store.clone(), ctx).with_poll_interval(Duration::from_millis(5));
     let req = adk_core::ToolConfirmationRequest::new("shell", serde_json::json!({"cmd": "rm"}))
         .with_function_call_id("call-f1");
     let handle = tokio::spawn(async move { bridge.decide(&req).await });

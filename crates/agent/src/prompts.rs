@@ -535,12 +535,8 @@ mod tests {
         // working directory 行两态锁定（O-2 真机误判根治——纯函数测试不依赖
         // 进程级 OnceLock 全局态）：
         // 锚点在位 → Working directory 行 + 可见范围声明（模型不再猜相对路径根）
-        let with_root = super::format_environment(
-            "Windows",
-            "powershell",
-            Some("D:\\data\\workspace"),
-            "",
-        );
+        let with_root =
+            super::format_environment("Windows", "powershell", Some("D:\\data\\workspace"), "");
         assert!(
             with_root.contains("Working directory: D:\\data\\workspace"),
             "锚点在位须有 Working directory 行，实际 {with_root}"

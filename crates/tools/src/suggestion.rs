@@ -47,7 +47,17 @@ pub fn plain_shell_words(cmd: &str) -> Option<Vec<String>> {
 /// （参照实现 denylist 同表——sh/bash/env/xargs/eval/exec/sudo/nohup + Windows
 /// 运行器 pwsh/powershell/cmd。）
 pub const SHELL_PREFIX_SUGGESTION_DENYLIST: &[&str] = &[
-    "sh", "bash", "env", "xargs", "eval", "exec", "sudo", "nohup", "pwsh", "powershell", "cmd",
+    "sh",
+    "bash",
+    "env",
+    "xargs",
+    "eval",
+    "exec",
+    "sudo",
+    "nohup",
+    "pwsh",
+    "powershell",
+    "cmd",
 ];
 
 /// 首 token 会执行项目脚本（脚本内容变化不在规则覆盖内 → UI 警示；参照实现
@@ -184,7 +194,10 @@ mod tests {
         assert!(validate_remember_prefix(cmd, &["cargo".into(), "te".into()]).is_none());
         assert!(validate_remember_prefix(cmd, &["*".into()]).is_none());
         assert!(validate_remember_prefix(cmd, &[]).is_none());
-        assert!(validate_remember_prefix(cmd, &["bash".into()]).is_none(), "denylist 复核拒绝");
+        assert!(
+            validate_remember_prefix(cmd, &["bash".into()]).is_none(),
+            "denylist 复核拒绝"
+        );
         assert!(
             validate_remember_prefix(cmd, &["cargo".into(), "test".into(), "x".into()]).is_none(),
             "N>2 拒绝"

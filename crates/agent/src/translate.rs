@@ -202,7 +202,10 @@ pub fn plan(
         // 同源 tools::suggestion（前端建议面板只呈现不下裁决）。
         let suggestions: Vec<wire::dto::ApprovalSuggestion> = if req.tool_name == "shell" {
             tools::suggestion::suggest_rules(
-                req.args.get("command").and_then(|v| v.as_str()).unwrap_or_default(),
+                req.args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
             )
             .into_iter()
             // tools::RuleSuggestion → wire DTO 字段同形映射（wire 纯协议 crate

@@ -9,11 +9,12 @@ type TestR = Result<(), Box<dyn std::error::Error>>;
 #[tokio::test]
 async fn 并发写_多连接无死锁无裸锁错误() -> TestR {
     let db = db_core::Database::test_sqlite().await?;
-    db.conn().execute_raw(Statement::from_string(
-        db.backend(),
-        "CREATE TABLE pool_probe (id INTEGER PRIMARY KEY, v TEXT)",
-    ))
-    .await?;
+    db.conn()
+        .execute_raw(Statement::from_string(
+            db.backend(),
+            "CREATE TABLE pool_probe (id INTEGER PRIMARY KEY, v TEXT)",
+        ))
+        .await?;
 
     // 4 路并发写（原写池 max=1 时全串行；多连接下写写竞争走 busy_timeout 重试）
     let mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>> = Vec::new();
@@ -25,7 +26,11 @@ async fn 并发写_多连接无死锁无裸锁错误() -> TestR {
                     "INSERT INTO pool_probe (id, v) VALUES ({}, 'w{worker}-i{i}')",
                     worker * 100 + i
                 );
-                if let Err(e) = db.conn().execute_raw(Statement::from_string(db.backend(), sql)).await {
+                if let Err(e) = db
+                    .conn()
+                    .execute_raw(Statement::from_string(db.backend(), sql))
+                    .await
+                {
                     panic!("并发插入不应死锁或裸锁错误：{e}");
                 }
             }
@@ -49,17 +54,19 @@ async fn 并发写_多连接无死锁无裸锁错误() -> TestR {
 #[tokio::test]
 async fn 并发读_读池全量通过() -> TestR {
     let db = db_core::Database::test_sqlite().await?;
-    db.conn().execute_raw(Statement::from_string(
-        db.backend(),
-        "CREATE TABLE pool_probe_r (id INTEGER PRIMARY KEY)",
-    ))
-    .await?;
-    for i in 0..20 {
-        db.conn().execute_raw(Statement::from_string(
+    db.conn()
+        .execute_raw(Statement::from_string(
             db.backend(),
-            format!("INSERT INTO pool_probe_r (id) VALUES ({i})"),
+            "CREATE TABLE pool_probe_r (id INTEGER PRIMARY KEY)",
         ))
         .await?;
+    for i in 0..20 {
+        db.conn()
+            .execute_raw(Statement::from_string(
+                db.backend(),
+                format!("INSERT INTO pool_probe_r (id) VALUES ({i})"),
+            ))
+            .await?;
     }
 
     // 16 路并发读（读池 max=8：两轮全占排队也应在 acquire_timeout 内完成）
@@ -86,11 +93,12 @@ async fn 并发读_读池全量通过() -> TestR {
 #[tokio::test]
 async fn 读写并发_双池互不阻塞提交() -> TestR {
     let db = db_core::Database::test_sqlite().await?;
-    db.conn().execute_raw(Statement::from_string(
-        db.backend(),
-        "CREATE TABLE pool_probe_rw (id INTEGER PRIMARY KEY, v TEXT)",
-    ))
-    .await?;
+    db.conn()
+        .execute_raw(Statement::from_string(
+            db.backend(),
+            "CREATE TABLE pool_probe_rw (id INTEGER PRIMARY KEY, v TEXT)",
+        ))
+        .await?;
 
     // 2 写 + 6 读并发：WAL 下读者不阻塞写者提交，写写竞争走 busy_timeout
     let mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>> = Vec::new();

@@ -38,6 +38,16 @@ async fn setup() -> AppResult<(db_core::Database, storage::ObjectStorage)> {
 async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     use sea_orm::Set;
     let tenant = uuid::Uuid::now_v7();
+    // teams.tenant_id FK→tenants——租户行先行
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set(format!("fork-test-{tenant}")),
+        brand_ref: Set(None),
+        created_at: Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .map_err(|e| util::AppError::Database(e.to_string()))?;
     let user = users::ActiveModel {
         id: Set(uuid::Uuid::now_v7()),
         tenant_id: Set(tenant),
@@ -53,10 +63,25 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     .await
     .map_err(|e| util::AppError::Database(e.to_string()))?;
     let sid = uuid::Uuid::now_v7();
+    // 会话自组织基座迁移起归属团队：先补 teams 父行（FK→teams）
+    let team = uuid::Uuid::now_v7();
+    db_entities::teams::ActiveModel {
+        id: Set(team),
+        tenant_id: Set(tenant),
+        name: Set("fork-test-team".into()),
+        created_by: Set(user.id),
+        created_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .map_err(|e| util::AppError::Database(e.to_string()))?;
     sessions::ActiveModel {
         id: Set(sid),
         tenant_id: Set(tenant),
         owner_user_id: Set(user.id),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         title: Set(Some("t".into())),
         model_id: Set(None),
         settings: Set(None),

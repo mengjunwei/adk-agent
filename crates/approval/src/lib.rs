@@ -25,10 +25,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
-use sea_orm::sea_query::Expr;
 use tools::{ApprovalDecision, ApprovalRequest, ApprovalStore};
 use util::{AppError, AppResult};
 use uuid::Uuid;
@@ -258,16 +258,16 @@ impl ApprovalGateImpl {
         gate: Self,
         runs: Option<Arc<dyn adk_core::DurableRunStore>>,
     ) -> Arc<dyn adk_core::ApprovalService> {
-        let mut service = adk_core::StoreApprovalService::new(Arc::new(gate)
-            as Arc<dyn adk_core::ApprovalStore>)
-        .with_router(|call: &adk_core::ApprovalCall| {
-            Some(adk_core::ApprovalRoute::new(
-                adk_core::ApprovalPolicy::new([adk_core::ApproverSelector::human(
-                    call.scope.user_id.clone(),
-                )])
-                .allow_self_approval(),
-            ))
-        });
+        let mut service =
+            adk_core::StoreApprovalService::new(Arc::new(gate) as Arc<dyn adk_core::ApprovalStore>)
+                .with_router(|call: &adk_core::ApprovalCall| {
+                    Some(adk_core::ApprovalRoute::new(
+                        adk_core::ApprovalPolicy::new([adk_core::ApproverSelector::human(
+                            call.scope.user_id.clone(),
+                        )])
+                        .allow_self_approval(),
+                    ))
+                });
         if let Some(runs) = runs {
             service = service.with_run_store(runs);
         }
@@ -350,9 +350,7 @@ impl ApprovalGateImpl {
                     let t = self.inner.tables.lock().map_err(|_| adk_lock_err())?;
                     t.adk_pending
                         .iter()
-                        .find(|(_, slot)| {
-                            slot.request.function_call_id.as_deref() == Some(address)
-                        })
+                        .find(|(_, slot)| slot.request.function_call_id.as_deref() == Some(address))
                         .map(|((scope, fp), _)| (scope.clone(), fp.clone()))
                 };
                 let Some((scope, fingerprint)) = pending else {
@@ -370,9 +368,7 @@ impl ApprovalGateImpl {
             None => return Ok(None),
         };
         for _ in 0..2 {
-            let approver = adk_core::principal::SubjectRef::human(
-                current.scope.user_id.clone(),
-            );
+            let approver = adk_core::principal::SubjectRef::human(current.scope.user_id.clone());
             let decision = match &action {
                 NativeAction::Approve => adk_core::ApprovalDecision::approve(approver),
                 NativeAction::Reject { reason } => {
@@ -382,10 +378,7 @@ impl ApprovalGateImpl {
                     adk_core::ApprovalDecision::respond(approver, text.clone())
                 }
             };
-            match service
-                .decide(&current.id, current.version, decision)
-                .await
-            {
+            match service.decide(&current.id, current.version, decision).await {
                 Ok(resolved) => return Ok(Some(resolved)),
                 Err(e) if e.code == "approval.version_conflict" => {
                     // 并发变更（部分法定人数/升级步进）：重读重试一次
@@ -408,7 +401,10 @@ impl ApprovalGateImpl {
             adk_core::ErrorComponent::Agent,
             adk_core::ErrorCategory::Conflict,
             "approval.version_conflict",
-            format!("approval request '{}' kept changing; retry the decision", current.id),
+            format!(
+                "approval request '{}' kept changing; retry the decision",
+                current.id
+            ),
         ))
     }
 
@@ -616,9 +612,7 @@ impl ApprovalGateImpl {
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
-            .filter(
-                db_entities::approval_pending::Column::FunctionCallId.eq(approval_id),
-            )
+            .filter(db_entities::approval_pending::Column::FunctionCallId.eq(approval_id))
             .one(conn)
             .await
             .map_err(db_err)?;
@@ -810,8 +804,6 @@ impl ApprovalGateImpl {
         }
         Ok(None)
     }
-
-
 }
 
 /// 契约 C 窄接口：record_pending 登记（等待表落库 + function_call_id 唯一约束，
@@ -895,8 +887,7 @@ impl ApprovalStore for ApprovalGateImpl {
             }
             db_entities::approval_pending::Entity::delete_many()
                 .filter(
-                    db_entities::approval_pending::Column::Id
-                        .is_in(replaced.iter().map(|r| r.id)),
+                    db_entities::approval_pending::Column::Id.is_in(replaced.iter().map(|r| r.id)),
                 )
                 // 已决保护（评审 I1，C2③ 并发形态）：SELECT replaced 与 DELETE 之间
                 // 的窗口内并发 decide 可将行置已决——DELETE 前再验未决（条件 DELETE
@@ -957,9 +948,7 @@ impl ApprovalStore for ApprovalGateImpl {
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
-            .filter(
-                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
-            )
+            .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .filter(db_entities::approval_pending::Column::DecisionJson.is_not_null())
             .one(conn)
             .await
@@ -967,10 +956,9 @@ impl ApprovalStore for ApprovalGateImpl {
         let Some(row) = row else {
             return Ok(None);
         };
-        let decision: ApprovalDecision = serde_json::from_str(
-            row.decision_json.as_deref().unwrap_or_default(),
-        )
-        .map_err(|e| AppError::Internal(format!("Approval decision corrupted: {e}")))?;
+        let decision: ApprovalDecision =
+            serde_json::from_str(row.decision_json.as_deref().unwrap_or_default())
+                .map_err(|e| AppError::Internal(format!("Approval decision corrupted: {e}")))?;
         let res = db_entities::approval_pending::Entity::delete_many()
             .filter(db_entities::approval_pending::Column::Id.eq(row.id))
             .filter(db_entities::approval_pending::Column::DecisionJson.is_not_null())
@@ -1038,9 +1026,7 @@ impl ApprovalStore for ApprovalGateImpl {
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
-            .filter(
-                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
-            )
+            .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .one(conn)
             .await
             .map_err(db_err)?;
@@ -1087,9 +1073,7 @@ impl ApprovalStore for ApprovalGateImpl {
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
-            .filter(
-                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
-            )
+            .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .one(conn)
             .await
             .map_err(db_err)?;
@@ -1125,9 +1109,7 @@ impl ApprovalStore for ApprovalGateImpl {
     ) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
         let row = db_entities::approval_pending::Entity::find()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
-            .filter(
-                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
-            )
+            .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .one(self.inner.db.conn())
             .await
             .map_err(db_err)?;
@@ -1309,9 +1291,7 @@ impl ApprovalStore for SessionScopedStore {
         let conn = self.inner.db.conn();
         let row = db_entities::approval_pending::Entity::find()
             .filter(db_entities::approval_pending::Column::TenantId.eq(self.inner.tenant_id))
-            .filter(
-                db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id),
-            )
+            .filter(db_entities::approval_pending::Column::FunctionCallId.eq(function_call_id))
             .one(conn)
             .await
             .map_err(db_err)?;

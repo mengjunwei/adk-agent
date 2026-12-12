@@ -556,8 +556,7 @@ async fn assign_back_to_self_does_not_clobber_live_run_guard() {
         .flatten()
         .unwrap_or_else(|| panic!("活 run 的租约行必须仍在（未 released/未过期）"));
     assert_eq!(
-        cur.epoch as i64,
-        run_guard.generation,
+        cur.epoch as i64, run_guard.generation,
         "assign 同 owner 重入不得重授予（epoch 必须保持 run guard 的授予值）"
     );
     assert!(
@@ -626,8 +625,7 @@ async fn same_node_takeover_does_not_hang_live_run_lease() {
         .flatten()
         .unwrap_or_else(|| panic!("takeover 放弃后活 run 的租约不得被尾部 release 挂断"));
     assert_eq!(
-        cur.epoch as i64,
-        run_guard.generation,
+        cur.epoch as i64, run_guard.generation,
         "run guard epoch 不得被 takeover 的重授予覆盖"
     );
     assert!(

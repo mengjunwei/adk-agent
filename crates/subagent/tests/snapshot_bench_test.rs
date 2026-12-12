@@ -19,7 +19,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use adk_core::subagent::{SubagentHost, SubagentLaunch, SubagentParent, SubagentScope, SubagentStatus};
+use adk_core::subagent::{
+    SubagentHost, SubagentLaunch, SubagentParent, SubagentScope, SubagentStatus,
+};
 use adk_core::{DurableRunStore, NewRun};
 use config::StorageSection;
 use config::SubagentSection;
@@ -136,8 +138,10 @@ async fn fixture() -> Fixture {
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), objects),
     ));
-    let file =
-        std::env::temp_dir().join(format!("subagent-bench-runs-{}.db", Uuid::now_v7().simple()));
+    let file = std::env::temp_dir().join(format!(
+        "subagent-bench-runs-{}.db",
+        Uuid::now_v7().simple()
+    ));
     let url = format!(
         "sqlite://{}?mode=rwc",
         file.to_string_lossy().replace('\\', "/")
@@ -196,8 +200,8 @@ async fn seed_child(fx: &Fixture, id: &str, runs_count: usize) {
         ),
         "基准任务",
     );
-    let row = launch_to_row(&launch, fx.tenant)
-        .unwrap_or_else(|e| panic!("launch_to_row 失败：{e}"));
+    let row =
+        launch_to_row(&launch, fx.tenant).unwrap_or_else(|e| panic!("launch_to_row 失败：{e}"));
     fx.launches
         .insert(&row)
         .await
@@ -212,7 +216,10 @@ async fn seed_child(fx: &Fixture, id: &str, runs_count: usize) {
             serde_json::json!({ "text": format!("轮次 {i}"), "source": "subagent" }),
         )
         .with_session_id(child_session.clone());
-        if let Err(e) = (fx.runs.clone() as Arc<dyn DurableRunStore>).enqueue(run).await {
+        if let Err(e) = (fx.runs.clone() as Arc<dyn DurableRunStore>)
+            .enqueue(run)
+            .await
+        {
             panic!("run {i} 入库失败：{} {}", e.code, e.message);
         }
     }

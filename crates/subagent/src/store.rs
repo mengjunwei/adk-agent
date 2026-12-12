@@ -172,6 +172,23 @@ impl LaunchStore {
         rows.iter().map(row_from_query).collect()
     }
 
+    /// 业务会话的团队归属（子会话继承父会话团队的读取面；跨租户 id 与不存在同义，
+    /// 返回 None）。只读查询，走写池连接与同文件其余读路径一致。
+    pub async fn session_team(&self, tenant: Uuid, session: Uuid) -> AppResult<Option<Uuid>> {
+        let row = self
+            .conn()
+            .query_one_raw(build_stmt(
+                self.backend(),
+                "SELECT team_id FROM sessions WHERE id = {0} AND tenant_id = {1} LIMIT 1",
+                &[Value::Uuid(Some(session)), Value::Uuid(Some(tenant))],
+            ))
+            .await
+            .map_err(sql_err)?;
+        row.map(|r| r.try_get::<Uuid>("", "team_id"))
+            .transpose()
+            .map_err(sql_err)
+    }
+
     /// 列 created_at 早于 cutoff 的登记行（Task 5 孤儿 sweeper 清理窗口查询——
     /// SQL 侧时间过滤替代全表遍历，登记行无界增长下避免拉全量；删前仍逐行 runs
     /// 复核，runs 非空的行保留）。

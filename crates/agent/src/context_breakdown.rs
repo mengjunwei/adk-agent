@@ -69,21 +69,30 @@ pub fn tool_prompt_chars() -> usize {
 /// JSON 载荷按序列化字节——与 token 估算的"序列化体积"口径同源）。
 fn part_char_cost(part: &Part) -> usize {
     match part {
-        Part::Thinking { thinking, signature } => {
-            thinking.len() + signature.as_ref().map(|s| s.len()).unwrap_or(0)
-        }
+        Part::Thinking {
+            thinking,
+            signature,
+        } => thinking.len() + signature.as_ref().map(|s| s.len()).unwrap_or(0),
         Part::Text { text } => text.len(),
-        Part::InlineData { mime_type, data, .. } => mime_type.len() + data.len(),
-        Part::FileData { mime_type, file_uri, .. } => mime_type.len() + file_uri.len(),
+        Part::InlineData {
+            mime_type, data, ..
+        } => mime_type.len() + data.len(),
+        Part::FileData {
+            mime_type,
+            file_uri,
+            ..
+        } => mime_type.len() + file_uri.len(),
         Part::FunctionCall { name, args, .. } => name.len() + args.to_string().len(),
-        Part::FunctionResponse { function_response, .. } => {
-            function_response.name.len() + function_response.response.to_string().len()
-        }
+        Part::FunctionResponse {
+            function_response, ..
+        } => function_response.name.len() + function_response.response.to_string().len(),
         Part::ServerToolCall { server_tool_call } => server_tool_call.to_string().len(),
-        Part::ServerToolResponse { server_tool_response } => server_tool_response.to_string().len(),
-        Part::EmbeddedResource { resource } => {
-            serde_json::to_string(resource).map(|s| s.len()).unwrap_or(0)
-        }
+        Part::ServerToolResponse {
+            server_tool_response,
+        } => server_tool_response.to_string().len(),
+        Part::EmbeddedResource { resource } => serde_json::to_string(resource)
+            .map(|s| s.len())
+            .unwrap_or(0),
     }
 }
 
@@ -122,7 +131,10 @@ fn event_chars(e: &Event) -> usize {
 fn projected_history_chars(events: &[Event]) -> usize {
     // 倒序取最近一次压缩：边界 + 摘要字符（框架 context.rs:154-187 同款扫描——
     // 摘要以 compacted_content 开头进请求历史，是占上下文的）
-    let latest = events.iter().rev().find_map(|e| e.actions.compaction.as_ref());
+    let latest = events
+        .iter()
+        .rev()
+        .find_map(|e| e.actions.compaction.as_ref());
     let boundary = latest.map(|c| c.end_timestamp);
     let summary_chars = latest
         .map(|c| content_chars(&c.compacted_content))
@@ -367,7 +379,10 @@ mod tests {
         );
         assert_eq!(get(SRC_TOOL_PROMPT), tool_prompt_chars());
         assert!(get(SRC_TOOL_PROMPT) > 0, "工具纪律两节应非空");
-        assert!(get(SRC_TOOL_PROMPT) < composed.len(), "工具段是 composed 真子集");
+        assert!(
+            get(SRC_TOOL_PROMPT) < composed.len(),
+            "工具段是 composed 真子集"
+        );
         assert_eq!(get(SRC_SKILLS), 1_234);
         assert_eq!(get(SRC_META_USER_CONTEXT), 0, "本项目无 volatile system 段");
         // mcp__ 前缀分流：非 mcp 工具入 system 桶、mcp 工具入 mcp 桶
@@ -496,7 +511,11 @@ mod tests {
             + "subagent".len()
             + serde_json::json!({}).to_string().len()
             + "now".len();
-        assert_eq!(get(SRC_MESSAGES), expected, "压缩前旧原文/挂起提示/进度事件不计，摘要+边界后事件+本轮计入");
+        assert_eq!(
+            get(SRC_MESSAGES),
+            expected,
+            "压缩前旧原文/挂起提示/进度事件不计，摘要+边界后事件+本轮计入"
+        );
     }
 
     #[tokio::test]
