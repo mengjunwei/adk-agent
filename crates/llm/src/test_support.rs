@@ -1,5 +1,5 @@
 //! 离线 mock：脚本回放 LlmResponse 序列 + 录制 LlmRequest（CI 不烧真钱，设计 §6.2）。
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -14,6 +14,10 @@ pub struct MockLlm {
     /// 相邻回放 chunk 间的注入延迟（0 = 不延迟）：
     /// 给 run 侧在"partial 已发、final 未回"的窗口里做 steer/cancel 留时间。
     chunk_delay: Duration,
+    /// 指定轮次注入的上游错误（键 = 轮次序号 0 起，按调用次序计）：
+    /// generate_content 直接 Err（宿主 pump 的流内错误通道——流已建立、Runner 的
+    /// user turn 已写入）。测失败路径用户消息持久化的查重面。
+    error_at: Mutex<HashMap<usize, adk_core::AdkError>>,
 }
 
 impl MockLlm {
@@ -24,12 +28,22 @@ impl MockLlm {
             scripts: Mutex::new(scripts.into()),
             recorded: Mutex::new(Vec::new()),
             chunk_delay: Duration::ZERO,
+            error_at: Mutex::new(HashMap::new()),
         }
     }
 
     /// 设置相邻 chunk 间的延迟（测 steer/cancel 的活跃窗口用）。
     pub fn with_chunk_delay(mut self, delay: Duration) -> Self {
         self.chunk_delay = delay;
+        self
+    }
+
+    /// 注入指定轮次的上游错误（0 起按调用次序计；该轮 generate_content 直接 Err）。
+    pub fn with_error_at_turn(mut self, turn: usize, err: adk_core::AdkError) -> Self {
+        self.error_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(turn, err);
         self
     }
 
@@ -53,10 +67,20 @@ impl Llm for MockLlm {
         req: LlmRequest,
         _stream: bool,
     ) -> adk_core::Result<LlmResponseStream> {
-        self.recorded
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(req);
+        {
+            let mut rec = self.recorded.lock().unwrap_or_else(|p| p.into_inner());
+            rec.push(req);
+            // 注入轮命中 → 该轮直接 Err（流内错误通道；removed 拿所有权不涉 Clone）
+            let turn = rec.len() - 1;
+            if let Some(e) = self
+                .error_at
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&turn)
+            {
+                return Err(e);
+            }
+        }
         let script = self
             .scripts
             .lock()

@@ -181,6 +181,17 @@ impl AgentService {
                 // 原样上抛供调用方归位 HTTP 状态（http-api 侧 warn 分支保留为双保险）。
                 let mut envelope = ErrorEnvelope::from(&e);
                 envelope.trace_id = input.trace_id.clone();
+                // B1 兜底：装配失败 Runner 流未建立，用户消息未被 Runner 写入——
+                // 先落用户行再落错误行（刷新回放顺序：消息在上、错误条在下）。
+                if let Ok(identity) = identity_of(tenant_id, owner_user_id, session_id) {
+                    self.persist_user_turn_on_failure(
+                        &identity,
+                        session_id,
+                        &input,
+                        run_started_at,
+                    )
+                    .await;
+                }
                 let _ = self
                     .emit(
                         session_id,
@@ -251,6 +262,7 @@ impl AgentService {
                 run_config,
                 breakdown,
                 sink,
+                run_started_at,
             )
             .await;
 
@@ -535,6 +547,7 @@ impl AgentService {
         run_config: adk_core::RunConfig,
         breakdown: Vec<wire::dto::ContextBreakdownItem>,
         sink: &mut dyn EventSink,
+        run_started_at: chrono::DateTime<chrono::Utc>,
     ) -> PumpOutcome {
         let mut stream = match runner
             .run_with_config(
@@ -548,7 +561,10 @@ impl AgentService {
             Ok(s) => s,
             Err(e) => {
                 // 启动失败与流内错误同源同出口：adk_error_envelope 唯一映射（Model 组件
-                // 归 6002），RunError SSE 就地下发，收尾不再重复（审查 I4-3）
+                // 归 6002），RunError SSE 就地下发，收尾不再重复（审查 I4-3）。
+                // B1 兜底：流未建立 → Runner 的 user turn 未写，补落用户行。
+                self.persist_user_turn_on_failure(identity, session_id, input, run_started_at)
+                    .await;
                 let sse = sse_of_error(&e, &input.run_id, &input.trace_id);
                 let row =
                     row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(e.message.clone()));
@@ -572,7 +588,11 @@ impl AgentService {
             let ev: Event = match item {
                 Ok(e) => e,
                 Err(e) => {
-                    // 上游错误唯一出口：adk_error_envelope（Model 组件归 6002）
+                    // 上游错误唯一出口：adk_error_envelope（Model 组件归 6002）。
+                    // B1 兜底：错误可能先于 Runner 的 user turn 写入（会话查找/
+                    // 只读校验/screening 失败形态），补写自带查重（Runner 已写则跳过）。
+                    self.persist_user_turn_on_failure(identity, session_id, input, run_started_at)
+                        .await;
                     let sse = sse_of_error(&e, &input.run_id, &input.trace_id);
                     let row =
                         row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(e.message.clone()));
@@ -595,6 +615,10 @@ impl AgentService {
             let outs = plan(&ev, &input.run_id, &mut deltas, window, Some(&breakdown));
             for o in outs {
                 if let Err(e) = self.deliver(session_id, sink, o).await {
+                    // SSE 断连（客户端关闭）：用户可能刷新重连——用户消息仍须可回放
+                    // （B1 兜底，查重同上）。
+                    self.persist_user_turn_on_failure(identity, session_id, input, run_started_at)
+                        .await;
                     return PumpOutcome::Failed {
                         err: e,
                         notified: false,
@@ -771,6 +795,73 @@ impl AgentService {
             role: "user".into(),
             parts,
         })
+    }
+
+    /// 失败路径的用户消息兜底落库（B1 修复，R1 界面验收）：装配失败 / Runner 流
+    /// 未建立 / 流内错误先于 Runner 的 user turn 写入时，transcript 里没有
+    /// role=USER 行——刷新回放只剩一条 run_error、用户气泡消失（真机证据：
+    /// GET /api/sessions/:id/events 仅 1 条 run_error）。经 adk_session store
+    /// append（与 Runner 正常写入同一条 codec 通道：MESSAGE role=USER codec 行 +
+    /// LLM 历史投影一并恢复，下次 run 上下文不丢用户输入）；Runner 已写则查重
+    /// 跳过（流内错误晚于其 user turn 写入的形态）。尽力而为：任何失败仅告警，
+    /// 不改变原有错误上抛路径。
+    async fn persist_user_turn_on_failure(
+        &self,
+        identity: &adk_core::AdkIdentity,
+        session_id: Uuid,
+        input: &RunInput,
+        run_started_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        // 查重：本 run 起始后已有 user 事件（Runner 流内已写）→ 跳过。快照读取
+        // 失败按未写处理（尽力落库——缺失是主缺陷，重复由时间窗收窄到最低）。
+        // 理论窗口：流内 steer 注入的 user turn 同样 author="user"，若其后紧跟
+        // 失败而原始 turn 未写则漏兜底——steer 只在流活跃后发生，此时原始 turn
+        // 早已写入，窗口为空（见 runner 流闭包序：user turn 写入先于一切产出）。
+        let already = match self.deps().sessions.get_for_identity(identity).await {
+            Ok(snap) => snap
+                .events()
+                .all()
+                .iter()
+                .any(|ev| ev.author == "user" && ev.timestamp >= run_started_at),
+            Err(_) => false,
+        };
+        if already {
+            return;
+        }
+        // user turn 构造（附件归一化失败降级纯文本——用户文本必须可见）
+        let content = match self.user_content(input).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = ?e, "失败兜底 user turn 附件归一化失败，降级纯文本");
+                adk_core::Content {
+                    role: "user".into(),
+                    parts: input
+                        .messages
+                        .iter()
+                        .map(|m| adk_core::Part::Text {
+                            text: m.text.clone(),
+                        })
+                        .collect(),
+                }
+            }
+        };
+        // Event 形态与 Runner 的 user turn 写入同构（runner.rs：author="user"、
+        // content 挂 llm_response.content；invocation_id 同款 inv-{uuid}）
+        let mut ev = adk_core::Event::new(&format!("inv-{}", uuid::Uuid::now_v7()));
+        ev.author = "user".to_string();
+        ev.llm_response.content = Some(content);
+        if let Err(e) = self
+            .deps()
+            .sessions
+            .append_event(&session_id.to_string(), ev)
+            .await
+        {
+            tracing::warn!(
+                session_id = %session_id,
+                error = ?e,
+                "失败路径用户消息兜底落库失败（不阻断错误上抛）"
+            );
+        }
     }
 
     /// 注入用户消息（steer）：不打断当前 run。

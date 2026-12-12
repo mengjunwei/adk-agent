@@ -15,7 +15,7 @@ use llm::{DbModelSource, ModelResolver};
 use sea_orm::ActiveModelTrait;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-use transcript::EventKind;
+use transcript::{EventKind, EventRole};
 use wire::SseEvent;
 
 // ---------------------------------------------------------------------------
@@ -495,6 +495,127 @@ async fn run_without_model_binding_fails_not_panics() {
     // 租约释放兜底（审查 C2）：装配期 `?` 提前返回不得泄漏租约，同 owner 立即可再 run
     let held = svc.deps().leases.is_held(session).await;
     assert!(!held, "run 失败后租约必须已释放，实际仍被持有（泄漏）");
+}
+
+/// B1（R1 界面验收）根因回归：装配失败（真机「未配置模型」首启形态）路径下用户
+/// 消息必须落 transcript——原实现用户消息持久化完全托付 Runner 流内写入（codec
+/// 行），装配失败流未创建即不落，刷新回放只剩一条 run_error、用户气泡消失。
+#[tokio::test]
+async fn assembly_failure_persists_user_message_for_replay() {
+    let deps = setup(tools::ToolRegistry::new(), None).await; // 无 seed → 装配失败
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let svc = AgentService::new(deps);
+    let mut sink = SharedSink::default();
+    let res = svc
+        .run(
+            tenant,
+            team,
+            owner,
+            session,
+            run_input("run-b1", "你好"),
+            &mut sink,
+        )
+        .await;
+    assert!(res.is_err(), "无模型绑定 run 必须失败");
+    let rows = svc
+        .deps()
+        .transcript
+        .read(session, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    // 用户消息行与 Runner codec 行同形（MESSAGE + role=USER + 正文 text），恰一行：
+    // 缺失即 B1 复现，重复即失败补写未查重
+    let user_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.kind == EventKind::MESSAGE && r.role == Some(EventRole::USER))
+        .collect();
+    let shape: Vec<(i16, Option<i16>)> = rows.iter().map(|r| (r.kind, r.role)).collect();
+    assert_eq!(
+        user_rows.len(),
+        1,
+        "装配失败用户消息恰落一行（刷新回放可见），实际行形 {shape:?}"
+    );
+    assert_eq!(
+        user_rows[0].text.as_deref(),
+        Some("你好"),
+        "用户消息行存原文，实际 {user_rows:?}"
+    );
+    // 回放顺序：用户消息行先于 run_error 行（刷新后消息在上、错误条在下）
+    let err_ord = rows
+        .iter()
+        .find(|r| r.kind == EventKind::RUN_ERROR)
+        .map(|r| r.ordinal);
+    let user_ord = user_rows[0].ordinal;
+    assert!(
+        err_ord.is_some_and(|e| user_ord < e),
+        "用户消息行必须先于 run_error 行落库，user ordinal {user_ord}、error ordinal {err_ord:?}"
+    );
+}
+
+/// B1 修复的查重守护：模型流内错误（流已建立、Runner 的 user turn codec 行已写）
+/// 时，host 失败补写必须查重跳过——用户消息恰一行，不得出现双气泡。
+#[tokio::test]
+async fn model_stream_error_keeps_user_message_exactly_once() {
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant, owner, team).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let mock = Arc::new(
+        llm::test_support::MockLlm::new("mock-err", vec![vec![final_text("不应到达", None)]])
+            .with_error_at_turn(
+                0,
+                adk_core::AdkError::new(
+                    adk_core::ErrorComponent::Model,
+                    adk_core::ErrorCategory::Unavailable,
+                    "mock-upstream-down",
+                    "模拟上游故障",
+                ),
+            ),
+    );
+    llm::test_support::install_default(mock.clone());
+    let svc = AgentService::new(deps);
+    let mut sink = SharedSink::default();
+    let res = svc
+        .run(
+            tenant,
+            team,
+            owner,
+            session,
+            run_input("run-err", "你好"),
+            &mut sink,
+        )
+        .await;
+    llm::test_support::reset_default();
+    assert!(res.is_err(), "模型流内错误 run 必须失败");
+    let rows = svc
+        .deps()
+        .transcript
+        .read(session, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    let user_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.kind == EventKind::MESSAGE && r.role == Some(EventRole::USER))
+        .collect();
+    let shape: Vec<(i16, Option<i16>)> = rows.iter().map(|r| (r.kind, r.role)).collect();
+    assert_eq!(
+        user_rows.len(),
+        1,
+        "流内错误用户消息恰一行（Runner 已写、host 补写查重跳过），实际行形 {shape:?}"
+    );
+    assert_eq!(
+        user_rows[0].text.as_deref(),
+        Some("你好"),
+        "流内错误用户消息行存原文，实际 {user_rows:?}"
+    );
 }
 
 #[tokio::test]
