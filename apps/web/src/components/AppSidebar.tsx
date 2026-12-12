@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import type { Page, SessionDto } from '@/api/types';
+import { ContextSwitcher } from '@/components/ContextSwitcher';
+import { usePerm } from '@/auth/meStore';
+import { visibleMenus, type MenuNode } from '@/menus';
 import { useTheme } from '@/theme';
 
 const PAGE_SIZE = 20;
@@ -49,6 +52,60 @@ function ChevronIcon({ dir }: { dir: 'left' | 'right' }) {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       {dir === 'left' ? <path d="m15 18-6-6 6-6" /> : <path d="m9 18 6-6-6-6" />}
+    </svg>
+  );
+}
+
+/** 组织管理菜单图标（线性 SVG，按菜单 key 映射；无新依赖） */
+function MenuIcon({ menuKey }: { menuKey: string }) {
+  const common = {
+    width: 15,
+    height: 15,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.5,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+  };
+  if (menuKey === 'tenants') {
+    return (
+      <svg {...common}>
+        <path d="M3 21h18" />
+        <path d="M5 21V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v16" />
+        <path d="M15 9h4a2 2 0 0 1 2 2v10" />
+        <path d="M9 7h2M9 11h2M9 15h2" />
+      </svg>
+    );
+  }
+  if (menuKey === 'teams') {
+    return (
+      <svg {...common}>
+        <rect x="3" y="3" width="8" height="8" rx="1.5" />
+        <rect x="13" y="3" width="8" height="8" rx="1.5" />
+        <rect x="3" y="13" width="8" height="8" rx="1.5" />
+        <rect x="13" y="13" width="8" height="8" rx="1.5" />
+      </svg>
+    );
+  }
+  if (menuKey === 'roles') {
+    return (
+      <svg {...common}>
+        <circle cx="8" cy="15" r="4" />
+        <path d="m10.8 12.2 8-8" />
+        <path d="m15.5 7.5 3 3" />
+        <path d="m18.5 4.5 2 2" />
+      </svg>
+    );
+  }
+  // members / accounts 共用双人形
+  return (
+    <svg {...common}>
+      <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+      <circle cx="9" cy="7" r="4" />
+      <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
     </svg>
   );
 }
@@ -140,6 +197,13 @@ export function AppSidebar(props: {
   const navHomeActive = location.pathname === '/';
   const navAccountActive = location.pathname === '/account';
 
+  // 组织管理菜单（A1 Task 5.1）：由注册表按 menu 码过滤渲染；无任何可见项不占位。
+  // 会话轨道的 menu:sessions 门控属 team 域连带（后端 /api/teams/{team_id}/sessions
+  // 落地后同轮对接），本轮不动会话数据流。
+  const { me, currentTenant, currentTeam } = usePerm();
+  const adminMenus: MenuNode[] = visibleMenus(me, currentTenant?.id ?? null, currentTeam?.id ?? null);
+  const isMenuActive = (m: MenuNode): boolean => m.path != null && location.pathname === m.path;
+
   return (
     <aside
       className={`app-sidebar${collapsed ? ' collapsed' : ''}${drawerOpen ? ' drawer-open' : ''}`}
@@ -163,6 +227,9 @@ export function AppSidebar(props: {
         </button>
       </div>
 
+      {/* 组织上下文切换器（当前租户/团队；无上下文时不渲染） */}
+      <ContextSwitcher />
+
       {/* 新建会话（主操作钮） */}
       <button
         type="button"
@@ -184,6 +251,25 @@ export function AppSidebar(props: {
         <span className="sb-nav-icon"><UserIcon /></span>
         <span className="hide-c">账户</span>
       </Link>
+
+      {/* 组织管理入口组（menu 码过滤：租户/团队/成员/角色/平台租户/平台账号） */}
+      {adminMenus.length > 0 ? (
+        <>
+          <div className="sb-divider" />
+          <div className="sb-sessions-head hide-c">组织管理</div>
+          {adminMenus.map((m) => (
+            <Link
+              key={m.key}
+              to={m.path ?? '#'}
+              className={`sb-nav${isMenuActive(m) ? ' active' : ''}`}
+              onClick={onCloseDrawer}
+            >
+              <span className="sb-nav-icon"><MenuIcon menuKey={m.key} /></span>
+              <span className="hide-c">{m.label}</span>
+            </Link>
+          ))}
+        </>
+      ) : null}
       <div className="sb-divider" />
 
       {/* 会话轨道 */}

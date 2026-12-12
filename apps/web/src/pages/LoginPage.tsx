@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import type { TokenPair } from '@/api/types';
 import { tokenStore } from '@/auth/tokenStore';
+import { fetchMe } from '@/auth/meStore';
 import { ApiError } from '@/api/client';
 import { desktopMode } from '@/env';
 import { PairingGate } from '@/pages/PairingGate';
@@ -30,7 +31,14 @@ export function LoginPage() {
   const [busy, setBusy] = useState(false);
   // 桌面首访：先走 6 位配对码免密绑定本机用户；浏览器模式与配对完成后回落账号表单。
   if (desktopMode && tokenStore.accessToken === null) {
-    return <PairingGate onPaired={() => navigate('/')} />;
+    return (
+      <PairingGate
+        onPaired={() => {
+          // 配对成功同样装载 me 再进壳
+          void fetchMe(client).then(() => navigate('/'));
+        }}
+      />
+    );
   }
 
   const submit = async () => {
@@ -42,6 +50,8 @@ export function LoginPage() {
         auth: false,
       });
       tokenStore.save(data.accessToken, data.refreshToken);
+      // 登录成功装载 me（菜单/路由权限判定数据源；MeProvider 挂载期 token 缺席由此处触发）
+      await fetchMe(client);
       navigate('/');
     } catch (e: unknown) {
       setError(e instanceof ApiError ? e.envelope.message : '登录失败，请稍后重试');

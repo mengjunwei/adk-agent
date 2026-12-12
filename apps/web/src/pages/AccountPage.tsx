@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import { REMOTE_BASE_KEY } from '@/api/baseUrl';
+import { clearMe } from '@/auth/meStore';
 import { tokenStore } from '@/auth/tokenStore';
 import { desktopMode } from '@/env';
 import { useShowReasoning } from '@/prefs';
@@ -21,11 +22,15 @@ export function AccountPage() {
 
   const logout = async () => {
     try {
-      await client.httpFetch('/api/auth/logout', { json: {} });
+      // B2 修复：经 client.logout() 携带本地 refreshToken 吊销服务端会话。
+      // 吊销失败（网络异常等）不阻塞退出——清空本地凭据是退出的主要安全目的，
+      // 服务端残留 token 由 TTL 过期自然回收（无提示文案，静默降级）
+      await client.logout();
     } catch {
-      // 登出请求失败也继续清除本地态（服务端 token 由过期自然回收）
+      // 失败路径同样清本地：凭据不保留，回登录页
     }
     tokenStore.clear();
+    clearMe();
     navigate('/login');
   };
 

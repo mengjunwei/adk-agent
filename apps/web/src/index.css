@@ -2544,3 +2544,39 @@ html[data-theme='dark'] .form-control:focus {
     padding-left: 58px;
   }
 }
+
+/* ---- 组织上下文切换器（A1 Task 5.1 ContextSwitcher，侧栏头部下方）---- */
+.sb-orgctx {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px;
+  margin: 4px 0 8px;
+  flex-shrink: 0;
+}
+.sb-orgctx-select {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--tool-inset-bg);
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  appearance: none;
+  outline: none;
+}
+.sb-orgctx-select:focus-visible {
+  border-color: var(--accent);
+}
+.sb-orgctx-empty {
+  height: 28px;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px dashed var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}
