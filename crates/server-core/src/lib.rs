@@ -5123,18 +5123,33 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("launch 入库失败：{e}"));
         enqueue_child_run(&runs, tenant, owner, launch.session_id().as_ref()).await;
-        // 子会话行（transcript.append FK——业务会话 = launch id 同一 UUID）
+        // 子会话行（transcript.append FK——业务会话 = launch id 同一 UUID）。
+        // 会话自组织基座迁移起归属团队：先补 teams 父行，子会话行挂团队、私有
         use sea_orm::ConnectionTrait;
         let now = "2026-12-09T00:00:00Z".to_string();
+        let progress_team = uuid::Uuid::now_v7();
         for (sql, values) in [
             (
-                "INSERT INTO sessions (id, tenant_id, owner_user_id, title, model_id, settings, \
-                 source, fork_session_id, fork_ordinal, last_active_at, created_at, updated_at, \
-                 archived_at) VALUES (?, ?, ?, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("默认团队".into())),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                ],
+            ),
+            (
+                "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
+                 model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
+                 created_at, updated_at, archived_at) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
                 vec![
                     sea_orm::Value::Uuid(Some(launch_uuid)),
                     sea_orm::Value::Uuid(Some(tenant)),
                     sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
@@ -5299,6 +5314,8 @@ mod tests {
         let session = uuid::Uuid::now_v7();
         use sea_orm::ConnectionTrait;
         let now = "2026-12-09T00:00:00Z".to_string();
+        // 会话自组织基座迁移起归属团队：预置默认团队行，sessions 行挂团队、私有
+        let bridge_team = uuid::Uuid::now_v7();
         for (sql, values) in [
             (
                 "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
@@ -5321,13 +5338,28 @@ mod tests {
                 ],
             ),
             (
-                "INSERT INTO sessions (id, tenant_id, owner_user_id, title, model_id, settings, \
-                 source, fork_session_id, fork_ordinal, last_active_at, created_at, updated_at, \
-                 archived_at) VALUES (?, ?, ?, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                // 会话自组织基座迁移起归属团队：先补 teams 父行（created_by
+                // FK→users，置于 users 后），sessions 行挂默认团队、私有
+                "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(bridge_team)),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("默认团队".into())),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                ],
+            ),
+            (
+                "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
+                 model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
+                 created_at, updated_at, archived_at) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
                 vec![
                     sea_orm::Value::Uuid(Some(session)),
                     sea_orm::Value::Uuid(Some(tenant)),
                     sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
