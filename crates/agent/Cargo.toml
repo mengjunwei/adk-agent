@@ -47,7 +47,7 @@ builtin-tools.workspace = true      # ask_user 挂起→回填→resume 恢复�
 # SQLite（default）为主路径随时可跑
 db-core = { workspace = true, features = ["test-support", "postgres", "mysql"] }
 db-migration.workspace = true
-db-entities.workspace = true
+db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
 storage.workspace = true
 config.workspace = true
 util-crypto.workspace = true

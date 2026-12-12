@@ -25,3 +25,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+# 落库往返测试（tests/org_entities_test.rs）：真迁移 + 临时文件 SQLite
+db-migration.workspace = true
+db-core = { workspace = true, features = ["test-support"] }

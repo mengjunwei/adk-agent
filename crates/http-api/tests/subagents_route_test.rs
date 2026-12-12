@@ -53,7 +53,7 @@ async fn insert_session(conn: &sea_orm::DatabaseConnection, tenant: Uuid, owner:
 }
 
 /// 造指定 id 会话行（子会话 = launch id 同一 UUID——host get-or-create 同键，
-/// stats 剥前缀寻址的实体）。
+/// stats 剥前缀寻址的实体）。会话自组织基座迁移起归属团队——夹具补 teams 父行。
 async fn insert_session_row(
     conn: &sea_orm::DatabaseConnection,
     tenant: Uuid,
@@ -61,10 +61,13 @@ async fn insert_session_row(
     id: Uuid,
 ) -> Uuid {
     let now = chrono::Utc::now();
+    let team = db_entities::fixtures::seed_team(conn, tenant, owner).await;
     let row = db_entities::sessions::ActiveModel {
         id: Set(id),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         title: Set(Some("subagent 路由测试会话".into())),
         model_id: Set(None),
         settings: Set(None),

@@ -1,6 +1,13 @@
-//! 会话表（设计 §2.2 会话域；索引 (tenant_id, owner_user_id, last_active_at DESC) 在迁移建）。
+//! 会话表（设计 §2.2 会话域；列表索引 (team_id, owner_user_id, last_active_at DESC) 在迁移建）。
+//! 会话归团队（组织与权限基座 spec §2.2）：team_id 是归属域，访问按团队作用域判定；
+//! visibility 1 团队 / 2 私有（会话默认私有——属主、session:manage_any 或显式授权可读）。
 use db_core::TenantScoped;
 use sea_orm::entity::prelude::*;
+
+/// visibility 列取值：团队内可见。
+pub const VISIBILITY_TEAM: i16 = 1;
+/// visibility 列取值：私有（属主、管理者与显式授权可见）。
+pub const VISIBILITY_PRIVATE: i16 = 2;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "sessions")]
@@ -28,6 +35,10 @@ pub struct Model {
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     pub archived_at: Option<DateTimeUtc>, // 软删语义（规范 12：不进任何唯一键）
+    /// 所属团队（FK→teams，迁移建）
+    pub team_id: Uuid,
+    /// 1 团队 / 2 私有（SMALLINT+CHECK 迁移建；会话默认 2）
+    pub visibility: i16,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

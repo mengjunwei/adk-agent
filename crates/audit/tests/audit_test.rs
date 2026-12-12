@@ -107,6 +107,8 @@ async fn insert_user(db: &db_core::Database, id: Uuid, tenant: Uuid) {
 }
 
 /// sessions 行夹具（FK：owner_user_id → users，foreign_keys=ON 下需父行在先）。
+/// 会话自组织基座迁移起归属团队（team_id NOT NULL FK→teams，teams 又 FK→tenants）——
+/// 先补 tenants / teams 父行。
 async fn insert_session(
     db: &db_core::Database,
     id: Uuid,
@@ -115,10 +117,53 @@ async fn insert_session(
     archived_at: Option<chrono::DateTime<Utc>>,
 ) {
     let ts = archived_at.unwrap_or_else(Utc::now);
+    // tenants 行查或建（同用例可能多次造会话共用 tenant）
+    let tenant_exists = db_entities::tenants::Entity::find_by_id(tenant)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具查询 tenants 失败: {e}"));
+    if tenant_exists.is_none() {
+        db_entities::tenants::ActiveModel {
+            id: Set(tenant),
+            name: Set(format!("audit-{tenant}")),
+            brand_ref: Set(None),
+            created_at: Set(Utc::now()),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具插入 tenants 失败: {e}"));
+    }
+    // teams 行查或建（UNIQUE(tenant_id,name)——「默认团队」同租户只建一次）
+    let team_row = db_entities::teams::Entity::find()
+        .filter(db_entities::teams::Column::TenantId.eq(tenant))
+        .filter(db_entities::teams::Column::Name.eq("默认团队"))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具查询 teams 失败: {e}"));
+    let team = match team_row {
+        Some(m) => m.id,
+        None => {
+            let t = Uuid::now_v7();
+            db_entities::teams::ActiveModel {
+                id: Set(t),
+                tenant_id: Set(tenant),
+                name: Set("默认团队".into()),
+                created_by: Set(owner),
+                created_at: Set(Utc::now()),
+                archived_at: Set(None),
+            }
+            .insert(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("夹具插入 teams 失败: {e}"));
+            t
+        }
+    };
     db_entities::sessions::ActiveModel {
         id: Set(id),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         title: Set(None),
         model_id: Set(None),
         settings: Set(None),

@@ -51,6 +51,8 @@ use uuid::Uuid;
 const TENANT: &str = "77777777-7777-7777-7777-777777777777";
 /// 测试属主（user_id = owner_user_id UUID 字符串）。
 const USER: &str = "88888888-8888-8888-8888-888888888888";
+/// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const TEAM: &str = "99999999-9999-9999-9999-999999999999";
 const QUEUE: &str = "subagent-fork-e2e-q";
 const AGENT: &str = "subagent_fork_e2e_agent";
 
@@ -325,6 +327,18 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::String(Some("subagent-fork-e2e-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("fork e2e 测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 会话自组织基座迁移起归属团队：fallback_team 需要租户已有 teams 行
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(user)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),

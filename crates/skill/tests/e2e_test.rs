@@ -185,21 +185,25 @@ async fn connect_db(parent: &std::path::Path) -> db_core::Database {
 /// 基础夹具：真 sqlite + 真迁移 + tempfile 物化根（guard 保活）+ 空管理服务。
 /// 返回（db 句柄——链三重启语义重建服务实例复用，服务，物化根 TempDir——
 /// drop 即清理整棵物化树与夹具 DB 文件，租户 id）。
+/// 夹具：(写连接, 服务, 物化根, 租户, 团队, 属主)。
 async fn base_setup() -> (
     db_core::Database,
     SkillAdminService,
     tempfile::TempDir,
     Uuid,
+    Uuid,
+    Uuid,
 ) {
     let root = tempfile::tempdir().unwrap_or_else(|e| panic!("物化临时目录创建失败: {e}"));
     let db = connect_db(root.path()).await;
-    let tenant = Uuid::now_v7();
+    let db_entities::fixtures::Org { tenant, owner, team } =
+        db_entities::fixtures::seed_org_new(db.conn(), false).await;
     let svc = SkillAdminService::new(
         db.clone(),
         SkillSection::default(),
         root.path().to_path_buf(),
     );
-    (db, svc, root, tenant)
+    (db, svc, root, tenant, team, owner)
 }
 
 /// 平台静态工具面快照（alpha/beta 两工具）。
@@ -245,13 +249,15 @@ fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
 
 #[tokio::test]
 async fn e2e_install_activate_load_resource_guard() {
-    let (_db, svc, root, tenant) = base_setup().await;
+    let (_db, svc, root, tenant, team, owner) = base_setup().await;
     let content = skill_with_tools("guard-demo", &["alpha"]);
 
     // ① admin create：allowed-tools 引用快照工具 alpha，禁用态安装（不写物化文件）
     let id = svc
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: "guard-demo".into(),
                 content: content.clone(),
@@ -370,11 +376,13 @@ async fn e2e_install_activate_load_resource_guard() {
 
 #[tokio::test]
 async fn e2e_disable_removes_surface() {
-    let (_db, svc, root, tenant) = base_setup().await;
+    let (_db, svc, root, tenant, team, owner) = base_setup().await;
     let content = skill_with_tools("temp-loader", &["alpha"]);
     let id = svc
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: "temp-loader".into(),
                 content: content.clone(),
@@ -441,11 +449,13 @@ async fn e2e_disable_removes_surface() {
 
 #[tokio::test]
 async fn e2e_reconcile_converges_across_restart() {
-    let (db, svc, root, tenant) = base_setup().await;
+    let (db, svc, root, tenant, team, owner) = base_setup().await;
     let content = skill_with_tools("conv-demo", &["alpha"]);
     let _id = svc
         .create(
             tenant,
+            team,
+            owner,
             SkillInput {
                 slug: "conv-demo".into(),
                 content: content.clone(),

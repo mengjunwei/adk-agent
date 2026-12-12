@@ -20,6 +20,12 @@ pub struct Model {
     #[sea_orm(column_type = "String(StringLen::N(8))", nullable)]
     pub key_suffix: Option<String>,
     pub enabled: bool,
+    /// 所属团队（FK→teams，迁移建）——资源归属域，组织与权限基座 spec §2.2
+    pub team_id: Uuid,
+    /// 1 团队 / 2 私有（取值见 `crate::sessions::VISIBILITY_*`；资源默认团队可见）
+    pub visibility: i16,
+    /// 属主（FK→users，迁移建）：对本行有全部权利（修改 / 删除 / 共享）
+    pub owner_user_id: Uuid,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

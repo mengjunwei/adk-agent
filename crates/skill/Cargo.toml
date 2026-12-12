@@ -34,6 +34,7 @@ wire.workspace = true             # SkillDto 协议投影（Task 4：to_dto 映�
 tempfile.workspace = true         # 物化写穿原子落盘（tmp+rename：NamedTempFile::persist，终审 T2 M-2）
 
 [dev-dependencies]
+db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
 async-trait.workspace = true      # 测试假 ctx（ReadonlyContext/ToolContext）trait impl 宏
 config.workspace = true           # 测试夹具 DatabaseSection 构造
 db-migration.workspace = true     # 测试夹具真迁移（skills 表就绪）

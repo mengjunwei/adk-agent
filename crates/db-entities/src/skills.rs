@@ -1,7 +1,7 @@
 //! skills 表实体（agentskills.io 规范 skill 体系——DB 单一事实源，本地物化文件
 //! 只是运行时供给缓存）。content 列存 `.md` 全文；description/tags/allowed_tools/
 //! refs/trigger_only/version 为 frontmatter 解析冗余列（列表/回读免重复解析）。
-//! UNIQUE(tenant_id, slug) 单活跃版本（框架 SkillIndex 按 name 去重，更新即覆盖）；
+//! UNIQUE(team_id, slug) 单活跃版本（组织与权限基座 spec §2.2；框架 SkillIndex 按 name 去重，更新即覆盖）；
 //! **无 hash 列**——运行时内容 hash 由框架按内容现算（内容寻址 id），行更新后
 //! 物化文件重写 hash 自然更新，零漂移面。soft_delete=None：启停由 enabled 布尔
 //! soft_delete=None：启停由 enabled 布尔
@@ -43,6 +43,12 @@ pub struct Model {
     pub builtin: bool,
     /// 启停开关：禁用删物化文件、表行保留（管理面历史不丢）
     pub enabled: bool,
+    /// 所属团队（FK→teams，迁移建）——资源归属域，组织与权限基座 spec §2.2
+    pub team_id: Uuid,
+    /// 1 团队 / 2 私有（取值见 `crate::sessions::VISIBILITY_*`；资源默认团队可见）
+    pub visibility: i16,
+    /// 属主（FK→users，迁移建）：对本行有全部权利（修改 / 删除 / 共享）
+    pub owner_user_id: Uuid,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

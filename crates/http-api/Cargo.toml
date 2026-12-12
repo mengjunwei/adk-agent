@@ -96,3 +96,5 @@ kv-redis = { workspace = true, features = ["test-support"] } # static_probe（�
 db-core = { workspace = true, features = ["test-support"] }
 # 测试内 uuid::Uuid::new_v4 需要 v4 feature（workspace 根声明仅含 v7）
 uuid = { workspace = true, features = ["v4"] }
+# 组织行夹具（db_entities::fixtures::seed_team）：sessions.team_id 的 teams 父行
+db-entities = { workspace = true, features = ["test-support"] }

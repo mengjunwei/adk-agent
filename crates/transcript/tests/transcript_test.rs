@@ -1,6 +1,6 @@
 //! TranscriptStore 行为测试（SQLite 全量 + local 对象存储；崩溃窗口语义靠
 //! 内容寻址 key 保证——①② 阶段顺序见设计 §3.4）。
-use db_entities::{session_events, sessions, users};
+use db_entities::{session_events, sessions};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
 use transcript::{EventKind, EventRole, NewSessionEvent, TranscriptStore};
 
@@ -19,26 +19,15 @@ async fn setup() -> util::AppResult<(db_core::Database, storage::ObjectStorage)>
 
 async fn seed_session(db: &db_core::Database) -> util::AppResult<uuid::Uuid> {
     use sea_orm::Set;
-    let tenant = uuid::Uuid::now_v7();
-    let user = users::ActiveModel {
-        id: Set(uuid::Uuid::now_v7()),
-        tenant_id: Set(tenant),
-        username: Set(Some("u1".into())),
-        deleted_username: Set(None),
-        password_hash: Set("x".into()),
-        display_name: Set("u1".into()),
-        is_admin: Set(false),
-        created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
-    }
-    .insert(db.conn())
-    .await
-    .map_err(|e| util::AppError::Database(e.to_string()))?;
+    let db_entities::fixtures::Org { tenant, owner, team } =
+        db_entities::fixtures::seed_org_new(db.conn(), false).await;
     let sid = uuid::Uuid::now_v7();
     sessions::ActiveModel {
         id: Set(sid),
         tenant_id: Set(tenant),
-        owner_user_id: Set(user.id),
+        owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(2),
         title: Set(Some("t".into())),
         model_id: Set(None),
         settings: Set(None),

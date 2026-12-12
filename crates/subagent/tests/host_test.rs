@@ -40,6 +40,8 @@ use uuid::Uuid;
 /// 测试固定租户与用户（各测试独立 db 文件，库内唯一）。
 const TENANT: &str = "22222222-2222-2222-2222-222222222222";
 const USER: &str = "33333333-3333-3333-3333-333333333333";
+/// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const TEAM: &str = "44444444-4444-4444-4444-444444444444";
 
 /// 字符串转 Uuid（测试常量恒合法；解析失败返回 nil uuid 让后续断言可见地失败）。
 fn uid(s: &str) -> Uuid {
@@ -202,6 +204,19 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::String(Some("host-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("host 测试用户".into())),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 会话自组织基座迁移起归属团队：DbSessionService create 的 fallback_team
+        // 需要租户已有未归档 teams 行（teams.created_by FK→users，置于 users 后）
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(uid(TENANT))),
+                sea_orm::Value::String(Some("默认团队".into())),
+                sea_orm::Value::Uuid(Some(uid(USER))),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),

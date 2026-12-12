@@ -30,6 +30,7 @@ hex.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
 tokio.workspace = true
 config.workspace = true
 uuid.workspace = true

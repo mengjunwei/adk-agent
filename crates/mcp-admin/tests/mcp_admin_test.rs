@@ -78,10 +78,22 @@ fn make_service(db: db_core::Database, key: Arc<dyn util_crypto::KeyProvider>) -
     )
 }
 
-async fn setup() -> (McpAdminService, Uuid) {
+/// 夹具组织：租户 + 属主用户 + 团队行（mcp_servers 的 team_id / owner_user_id 外键）。
+/// 返回 (团队, 属主)。
+async fn seed_org(db: &db_core::Database, tenant: Uuid) -> (Uuid, Uuid) {
+    let owner = Uuid::now_v7();
+    let db_entities::fixtures::Org { team, .. } =
+        db_entities::fixtures::seed_org(db.conn(), tenant, owner, false).await;
+    (team, owner)
+}
+
+/// 夹具：(服务, 租户, 团队, 属主)。
+async fn setup() -> (McpAdminService, Uuid, Uuid, Uuid) {
     let db = connect_db().await;
+    let tenant = Uuid::now_v7();
+    let (team, owner) = seed_org(&db, tenant).await;
     let svc = make_service(db, Arc::new(FixedKey));
-    (svc, Uuid::now_v7())
+    (svc, tenant, team, owner)
 }
 
 /// http 传输输入基座（base_url 必填；headers/env 按用例填）。
@@ -95,8 +107,8 @@ fn http_input(slug: &str) -> McpServerInput {
 
 #[tokio::test]
 async fn upsert_then_list_masks_secrets() {
-    let (svc, tenant) = setup().await;
-    svc.upsert(tenant, input("fetch"))
+    let (svc, tenant, team, owner) = setup().await;
+    svc.upsert(tenant, team, owner, input("fetch"))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let list = svc
@@ -120,8 +132,8 @@ async fn upsert_then_list_masks_secrets() {
 
 #[tokio::test]
 async fn get_config_decrypts_roundtrip() {
-    let (svc, tenant) = setup().await;
-    svc.upsert(tenant, input("fetch"))
+    let (svc, tenant, team, owner) = setup().await;
+    svc.upsert(tenant, team, owner, input("fetch"))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let cfg = svc
@@ -137,9 +149,9 @@ async fn get_config_decrypts_roundtrip() {
 
 #[tokio::test]
 async fn patch_broadcasts_invalidation() {
-    let (svc, tenant) = setup().await;
+    let (svc, tenant, team, owner) = setup().await;
     let id = svc
-        .upsert(tenant, input("fetch"))
+        .upsert(tenant, team, owner, input("fetch"))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let mut rx = svc
@@ -180,7 +192,7 @@ async fn patch_broadcasts_invalidation() {
 
 #[tokio::test]
 async fn probe_unknown_server_is_not_found() {
-    let (svc, tenant) = setup().await;
+    let (svc, tenant, _team, _owner) = setup().await;
     let err = svc
         .probe(tenant, Uuid::now_v7())
         .await
@@ -194,11 +206,11 @@ async fn probe_unknown_server_is_not_found() {
 
 #[tokio::test]
 async fn upsert_rejects_slug_violating_kernel_rule() {
-    let (svc, tenant) = setup().await;
+    let (svc, tenant, team, owner) = setup().await;
     // 含 `__`（命名空间分界歧义）与大写（不在 [a-z0-9_-] 集合）两类违例
     for slug in ["my__fetch", "Fetch"] {
         let err = svc
-            .upsert(tenant, input(slug))
+            .upsert(tenant, team, owner, input(slug))
             .await
             .err()
             .unwrap_or_else(|| panic!("slug `{slug}` 须被内核规则拒绝"));
@@ -221,10 +233,11 @@ async fn load_enabled_configs_reports_decrypt_failures() {
     let db = connect_db().await;
     let svc = make_service(db.clone(), Arc::new(FixedKey));
     let tenant = Uuid::now_v7();
-    svc.upsert(tenant, input("fetch"))
+    let (team, owner) = seed_org(&db, tenant).await;
+    svc.upsert(tenant, team, owner, input("fetch"))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
-    svc.upsert(tenant, input("shell"))
+    svc.upsert(tenant, team, owner, input("shell"))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     // 同库换钥匙：密钥不匹配 → 全部行解密失败
@@ -252,11 +265,11 @@ async fn load_enabled_configs_reports_decrypt_failures() {
 
 #[tokio::test]
 async fn authorization_header_stored_as_bare_token() {
-    let (svc, tenant) = setup().await;
+    let (svc, tenant, team, owner) = setup().await;
     let mut inp = http_input("http-svc");
     inp.headers
         .insert("Authorization".to_string(), "Bearer sk-abc".to_string());
-    svc.upsert(tenant, inp)
+    svc.upsert(tenant, team, owner, inp)
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let cfg = svc
@@ -281,13 +294,13 @@ async fn authorization_header_stored_as_bare_token() {
 
 #[tokio::test]
 async fn multi_headers_fold_picks_first_sorted() {
-    let (svc, tenant) = setup().await;
+    let (svc, tenant, team, owner) = setup().await;
     let mut inp = http_input("multi-head");
     inp.headers
         .insert("Z-Api-Key".to_string(), "z-value".to_string());
     inp.headers
         .insert("A-Api-Key".to_string(), "a-value".to_string());
-    svc.upsert(tenant, inp)
+    svc.upsert(tenant, team, owner, inp)
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let cfg = svc
@@ -314,9 +327,9 @@ async fn multi_headers_fold_picks_first_sorted() {
 
 #[tokio::test]
 async fn delete_unknown_or_cross_tenant_is_not_found() {
-    let (svc, tenant) = setup().await;
+    let (svc, tenant, team, owner) = setup().await;
     let id = svc
-        .upsert(tenant, input("fetch"))
+        .upsert(tenant, team, owner, input("fetch"))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let other_tenant = Uuid::now_v7();
@@ -358,9 +371,9 @@ async fn delete_unknown_or_cross_tenant_is_not_found() {
 
 #[tokio::test]
 async fn upsert_same_slug_updates_in_place() {
-    let (svc, tenant) = setup().await;
+    let (svc, tenant, team, owner) = setup().await;
     let id1 = svc
-        .upsert(tenant, input("fetch"))
+        .upsert(tenant, team, owner, input("fetch"))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let mut inp2 = input("fetch");
@@ -369,7 +382,7 @@ async fn upsert_same_slug_updates_in_place() {
     env2.insert("API_TOKEN".to_string(), "sk-new-value".to_string());
     inp2.env = env2;
     let id2 = svc
-        .upsert(tenant, inp2)
+        .upsert(tenant, team, owner, inp2)
         .await
         .unwrap_or_else(|e| panic!("二次 upsert 失败: {e}"));
     assert_eq!(id2, id1, "同 slug 覆盖返回同 id");
@@ -392,9 +405,9 @@ async fn upsert_same_slug_updates_in_place() {
 
 #[tokio::test]
 async fn cross_tenant_get_and_probe_are_not_found() {
-    let (svc, tenant_a) = setup().await;
+    let (svc, tenant_a, team_a, owner_a) = setup().await;
     let id = svc
-        .upsert(tenant_a, input("fetch"))
+        .upsert(tenant_a, team_a, owner_a, input("fetch"))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let tenant_b = Uuid::now_v7();
@@ -422,9 +435,9 @@ async fn cross_tenant_get_and_probe_are_not_found() {
 
 #[tokio::test]
 async fn patch_reencrypts_env_and_headers() {
-    let (svc, tenant) = setup().await;
+    let (svc, tenant, team, owner) = setup().await;
     let id = svc
-        .upsert(tenant, http_input("http-svc"))
+        .upsert(tenant, team, owner, http_input("http-svc"))
         .await
         .unwrap_or_else(|e| panic!("upsert 失败: {e}"));
     let mut env = HashMap::new();

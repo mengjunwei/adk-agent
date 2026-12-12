@@ -33,5 +33,6 @@ serde_json.workspace = true           # UploadAck.digest sha256 hex（transcript
 transcript.workspace = true    # 产物落库行 NewSessionEvent（批 4 产物桥）           # UploadAck.digest sha256 hex（transcript 域同款惯例）
 
 [dev-dependencies]
+db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）
 config.workspace = true
 db-migration.workspace = true

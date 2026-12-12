@@ -278,8 +278,13 @@ async fn setup(
     }
 }
 
-/// seed 租户 + 用户行（sessions.owner_user_id 有 FK → users.id）。
-async fn seed_tenant_and_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uuid::Uuid) {
+/// seed 租户 + 用户行（sessions.owner_user_id 有 FK → users.id）+ 默认团队（会话与
+/// 供应商的 team_id 外键）；返回团队 id。
+async fn seed_tenant_and_user(
+    db: &db_core::Database,
+    tenant: uuid::Uuid,
+    owner: uuid::Uuid,
+) -> uuid::Uuid {
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         name: Set("测试租户".into()),
@@ -303,10 +308,16 @@ async fn seed_tenant_and_user(db: &db_core::Database, tenant: uuid::Uuid, owner:
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("seed users 失败：{e}"));
+    db_entities::fixtures::seed_team(db.conn(), tenant, owner).await
 }
 
 /// seed 一条 llm_providers + llm_models 默认行（信封加密 api_key，capabilities 含窗口）。
-async fn seed_default_model(db: &db_core::Database, tenant: uuid::Uuid) -> uuid::Uuid {
+async fn seed_default_model(
+    db: &db_core::Database,
+    tenant: uuid::Uuid,
+    owner: uuid::Uuid,
+    team: uuid::Uuid,
+) -> uuid::Uuid {
     let provider_id = uuid::Uuid::now_v7();
     let model_id = uuid::Uuid::now_v7();
     let sealed = util_crypto::envelope::seal(
@@ -324,6 +335,9 @@ async fn seed_default_model(db: &db_core::Database, tenant: uuid::Uuid) -> uuid:
         api_key_enc: Set(Some(sealed)),
         key_suffix: Set(None),
         enabled: Set(true),
+        team_id: Set(team),
+        visibility: Set(1),
+        owner_user_id: Set(owner),
     }
     .insert(db.conn())
     .await
@@ -441,7 +455,7 @@ async fn run_without_model_binding_fails_not_panics() {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    seed_tenant_and_user(&deps.db, tenant, owner).await;
+    let _team = seed_tenant_and_user(&deps.db, tenant, owner).await;
     create_session(&deps.sessions, tenant, owner, session).await;
     let svc = AgentService::new(deps);
     let mut sink = SharedSink::default();
@@ -757,8 +771,8 @@ async fn second_run_context_stays_clean() {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    seed_tenant_and_user(&deps.db, tenant, owner).await;
-    seed_default_model(&deps.db, tenant).await;
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant, owner, team).await;
     create_session(&deps.sessions, tenant, owner, session).await;
     let mock = Arc::new(llm::test_support::MockLlm::new(
         "mock-clean",
@@ -855,8 +869,8 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    seed_tenant_and_user(&deps.db, tenant, owner).await;
-    seed_default_model(&deps.db, tenant).await;
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant, owner, team).await;
     create_session(&deps.sessions, tenant, owner, session).await;
     let mock = Arc::new(llm::test_support::MockLlm::new(
         "mock-1",
@@ -999,8 +1013,8 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
         None,
     )
     .await;
-    seed_tenant_and_user(&deps.db, tenant, owner).await;
-    seed_default_model(&deps.db, tenant).await;
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant, owner, team).await;
     create_session(&deps.sessions, tenant, owner, session).await;
     let mock = Arc::new(
         llm::test_support::MockLlm::new(
@@ -1121,8 +1135,8 @@ async fn full_run_lifecycle_tools_steer_and_cancel() {
         None,
     )
     .await;
-    seed_tenant_and_user(&deps.db, tenant, owner).await;
-    seed_default_model(&deps.db, tenant).await;
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant, owner, team).await;
     create_session(&deps.sessions, tenant, owner, session).await;
     let mock = Arc::new(llm::test_support::MockLlm::new(
         "mock-3",
@@ -1217,8 +1231,8 @@ async fn emit_failure_at_finalization_still_clears_pending() {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    seed_tenant_and_user(&deps.db, tenant, owner).await;
-    seed_default_model(&deps.db, tenant).await;
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant, owner, team).await;
     create_session(&deps.sessions, tenant, owner, session).await;
     let mock = Arc::new(llm::test_support::MockLlm::new(
         "mock-drop",
@@ -1285,8 +1299,8 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
     let tenant = uuid::Uuid::now_v7();
     let owner = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    seed_tenant_and_user(&deps.db, tenant, owner).await;
-    seed_default_model(&deps.db, tenant).await;
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant, owner, team).await;
     create_session(&deps.sessions, tenant, owner, session).await;
     // 脚本：run1 触发 ask_user 调用（挂起）；run2 在恢复后回答
     let mock = Arc::new(llm::test_support::MockLlm::new(
@@ -1449,7 +1463,7 @@ async fn run_with_held_session_lease_returns_conflict_4002() {
     let tenant = uuid::Uuid::now_v7();
     let holder = uuid::Uuid::now_v7();
     let session = uuid::Uuid::now_v7();
-    seed_tenant_and_user(&deps.db, tenant, holder).await;
+    let _team = seed_tenant_and_user(&deps.db, tenant, holder).await;
     create_session(&deps.sessions, tenant, holder, session).await;
     // 占坑：同桥接先取 guard（600s 与生产 LEASE_TTL 同量级——持有者身份即首 run 发起用户）
     deps.leases

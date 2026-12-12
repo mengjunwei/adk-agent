@@ -1,4 +1,4 @@
-//! MCP server 配置表。UNIQUE(tenant_id, slug) 租户内唯一（规范 13——L3 分片后
+//! MCP server 配置表。UNIQUE(team_id, slug) 团队内唯一（组织与权限基座 spec §2.2）。
 //! 跨租户撞名无法路由）。env_enc/headers_enc 为 AES-GCM 密文，mask 列存脱敏后的
 //! 展示元数据（util-redact 产物）；初始配置经 admin-cli import 直写（设计 §4.1）。
 use db_core::TenantScoped;
@@ -29,6 +29,12 @@ pub struct Model {
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub headers_mask: Option<Json>,
     pub enabled: bool,
+    /// 所属团队（FK→teams，迁移建）——资源归属域，组织与权限基座 spec §2.2
+    pub team_id: Uuid,
+    /// 1 团队 / 2 私有（取值见 `crate::sessions::VISIBILITY_*`；资源默认团队可见）
+    pub visibility: i16,
+    /// 属主（FK→users，迁移建）：对本行有全部权利（修改 / 删除 / 共享）
+    pub owner_user_id: Uuid,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
