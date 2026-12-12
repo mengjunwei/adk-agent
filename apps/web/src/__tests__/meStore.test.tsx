@@ -166,3 +166,56 @@ describe('can：三作用域判定（spec §3.3 判定链）', () => {
     expect(result.current.can('tenant:manage', 'platform')).toBe(true);
   });
 });
+
+describe('can：码源未下发 fail-open vs 真无码 fail-closed（cortex 模式 6）', () => {
+  it('phase3 降级 me（tenants/teams 空集）→ 租户/团队码不设闸放行（后端 403 兜底）', async () => {
+    tokenStore.save('a', 'r');
+    await fetchMe(clientOf({ userId: 'u-9', tenantId: 't-9', username: 'legacy', isAdmin: false }));
+    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(result.current.can('menu:teams', 'tenant')).toBe(true);
+    expect(result.current.can('session:create', 'team')).toBe(true);
+    // 平台码不受 fail-open 影响：isAdmin=false 恒 false
+    expect(result.current.can('tenant:manage', 'platform')).toBe(false);
+  });
+
+  it('未登录（me=null）恒 false，不触发 fail-open', () => {
+    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(result.current.can('menu:teams', 'tenant')).toBe(false);
+    expect(result.current.can('session:create', 'team')).toBe(false);
+    expect(result.current.can('tenant:manage', 'platform')).toBe(false);
+  });
+
+  it('MeDto 有租户行但 perms 空集 = 真无码 → fail-closed 拦截', async () => {
+    tokenStore.save('a', 'r');
+    const fixture = meDtoFixture();
+    await fetchMe(
+      clientOf({
+        ...fixture,
+        tenants: [{ ...fixture.tenants[0], perms: [] }],
+        teams: [{ ...fixture.teams[0], perms: [] }],
+      }),
+    );
+    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(result.current.can('menu:teams', 'tenant')).toBe(false);
+    expect(result.current.can('menu:team_members', 'team')).toBe(false);
+  });
+
+  it('MeDto 有租户但无团队数据 = 团队码 fail-closed（无团队上下文）', async () => {
+    tokenStore.save('a', 'r');
+    await fetchMe(clientOf({ ...meDtoFixture(), teams: [] }));
+    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(result.current.can('menu:teams', 'tenant')).toBe(true);
+    expect(result.current.can('menu:team_members', 'team')).toBe(false);
+  });
+});
+
+describe('can：运行时防御（非法入参恒 false）', () => {
+  it('空串 / 非字符串 code 恒 false，不抛错', async () => {
+    tokenStore.save('a', 'r');
+    await fetchMe(clientOf(meDtoFixture()));
+    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(result.current.can('', 'tenant')).toBe(false);
+    expect(result.current.can(123 as unknown as string, 'tenant')).toBe(false);
+    expect(result.current.can(undefined as unknown as string, 'platform')).toBe(false);
+  });
+});
