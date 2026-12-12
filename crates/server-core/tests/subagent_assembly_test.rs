@@ -428,14 +428,15 @@ async fn sweeper_removes_orphan_launches() {
 // 父会话 notice run 入队（Steered 臂 NoActiveRun → Queued 兜底全真链）
 // ---------------------------------------------------------------------------
 
-/// ScriptedLlm 工厂（goal_assembly_test scripted_factory 同款最小形态）。
-fn scripted_factory(
+/// ScriptedLlm 工厂（goal_assembly_test scripted_provider 同款最小形态——
+/// 组织基座 Task 3.3：GoalAssemblyInput.runner_provider 契约）。
+fn scripted_provider(
     llm: Arc<ScriptedLlm>,
     runs: Arc<dyn DurableRunStore>,
     sessions: Arc<session_store::DbSessionService>,
     app_name: String,
-) -> Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> {
-    Arc::new(move || {
+) -> Arc<dyn goal::RunnerProvider> {
+    let closure = move || {
         let agent = LlmAgentBuilder::new("root")
             .instruction("按脚本回答。")
             .model(llm.clone() as Arc<dyn Llm>)
@@ -450,7 +451,8 @@ fn scripted_factory(
             .map_err(|e| {
                 util::AppError::Internal(format!("Runner 构建失败：{} {}", e.code, e.message))
             })
-    })
+    };
+    Arc::new(goal::FactoryRunnerProvider(closure))
 }
 
 #[tokio::test]
@@ -547,7 +549,7 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
             ScriptedResponse::text("余量"),
         ],
     ));
-    let factory = scripted_factory(llm, runs.clone(), sessions.clone(), tenant.to_string());
+    let factory = scripted_provider(llm, runs.clone(), sessions.clone(), tenant.to_string());
     let storage = storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
     let goal_shutdown = CancellationToken::new();
@@ -558,7 +560,7 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
             storage,
             bus: bus.clone(),
             runs: assembly.runs.clone(),
-            runner_factory: factory,
+            runner_provider: factory,
             approval_service: None,
             audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
             subagent: Some(assembly.wiring()),

@@ -156,9 +156,10 @@ async fn real_fetch_open_meteo() -> AppResult<()> {
         ],
     )));
     let (db, tenant) = seeded_db().await?;
-    let bridge = WebFetchBridge::new(probe_resolver(db), tenant)?;
+    let bridge = WebFetchBridge::new(probe_resolver(db))?;
     let out = bridge
         .fetch(
+            &tenant.to_string(),
             "http://api.open-meteo.com/v1/forecast?latitude=39.9&longitude=116.4&current=temperature_2m",
             "当前气温是多少？",
         )
@@ -175,6 +176,7 @@ async fn real_fetch_open_meteo() -> AppResult<()> {
     // 二次调用命中缓存（15 分钟 TTL 内 cacheHit=true，内容不变、mock 第二段应答）
     let again = bridge
         .fetch(
+            &tenant.to_string(),
             "http://api.open-meteo.com/v1/forecast?latitude=39.9&longitude=116.4&current=temperature_2m",
             "再答一次",
         )
@@ -189,13 +191,13 @@ async fn real_fetch_open_meteo() -> AppResult<()> {
 #[ignore = "真机流程：与外网无关但归本文件统一 --ignored 手动跑"]
 async fn real_fetch_private_ip_rejected() -> AppResult<()> {
     let (db, tenant) = seeded_db().await?;
-    let bridge = WebFetchBridge::new(probe_resolver(db), tenant)?;
+    let bridge = WebFetchBridge::new(probe_resolver(db))?;
     for url in [
         "http://127.0.0.1:8080/api/health",
         "http://169.254.169.254/latest/meta-data/",
         "http://192.168.3.172/admin",
     ] {
-        let Err(err) = bridge.fetch(url, "p").await else {
+        let Err(err) = bridge.fetch(&tenant.to_string(), url, "p").await else {
             panic!("{url} 必须被 SSRF 门拦截");
         };
         tracing::info!(url, error = %err, "私网出站拦截");
@@ -219,9 +221,9 @@ async fn real_fetch_baidu_html_extraction() -> AppResult<()> {
     ));
     llm::test_support::install_default(mock.clone());
     let (db, tenant) = seeded_db().await?;
-    let bridge = WebFetchBridge::new(probe_resolver(db), tenant)?;
+    let bridge = WebFetchBridge::new(probe_resolver(db))?;
     let out = bridge
-        .fetch("https://www.baidu.com/", "页面标题是什么？")
+        .fetch(&tenant.to_string(), "https://www.baidu.com/", "页面标题是什么？")
         .await?;
     assert_eq!(out.status, 200, "百度可达");
     assert_eq!(out.result, "百度首页", "mock 应答回填");

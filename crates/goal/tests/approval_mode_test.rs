@@ -410,7 +410,7 @@ fn make_worker(rig: &Rig) -> GoalWorker {
     match GoalWorker::new(
         rig.runs.clone() as Arc<dyn DurableRunStore>,
         rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
-        factory,
+        Arc::new(goal::FactoryRunnerProvider(move || factory())),
         rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>,
         rig.cfg.clone(),
     ) {

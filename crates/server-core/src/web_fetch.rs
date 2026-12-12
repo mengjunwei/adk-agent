@@ -295,14 +295,14 @@ struct ProcessInput<'a> {
 /// web_fetch 桥：[`builtin_tools::WebFetcher`] 的服务端实现。
 pub struct WebFetchBridge {
     resolver: Arc<llm::ModelResolver>,
-    tenant: uuid::Uuid,
     client: reqwest::Client,
     cache: moka::sync::Cache<String, CachedPage>,
 }
 
 impl WebFetchBridge {
-    /// 构造（同步：只持有句柄与建 client/缓存；模型按调用惰性解析）。
-    pub fn new(resolver: Arc<llm::ModelResolver>, tenant: uuid::Uuid) -> AppResult<Self> {
+    /// 构造（同步：只持有句柄与建 client/缓存；模型按调用惰性解析——租户自
+    /// fetch 入参，组织基座 Task 3.3 去固化字段）。
+    pub fn new(resolver: Arc<llm::ModelResolver>) -> AppResult<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
@@ -311,7 +311,6 @@ impl WebFetchBridge {
             .map_err(|e| AppError::Invalid(format!("web_fetch HTTP 客户端构造失败：{e}")))?;
         Ok(Self {
             resolver,
-            tenant,
             client,
             cache: moka::sync::Cache::builder()
                 .time_to_live(CACHE_TTL)
@@ -339,11 +338,13 @@ impl WebFetchBridge {
         .map_err(|e| AppError::Invalid(format!("web_fetch 门检任务失败：{e}")))?
     }
 
-    /// 无会话取模型（goal 工厂同口径：租户全局默认三级解析）。
-    async fn resolve_model(&self) -> AppResult<Arc<dyn Llm>> {
+    /// 无会话取模型（租户全局默认三级解析；租户自 fetch 入参）。
+    async fn resolve_model(&self, tenant_id: &str) -> AppResult<Arc<dyn Llm>> {
+        let tenant = uuid::Uuid::parse_str(tenant_id)
+            .map_err(|e| AppError::Invalid(format!("[webfetch_processing_failed] web_fetch 租户身份非法（app_name 应为租户 UUID）：{e}")))?;
         let resolved = self
             .resolver
-            .resolve(self.tenant, None, uuid::Uuid::nil())
+            .resolve(tenant, None, uuid::Uuid::nil())
             .await
             .map_err(|e| {
                 AppError::Invalid(format!(
@@ -359,7 +360,11 @@ impl WebFetchBridge {
 
     /// 小模型处理（ZCode `n9o`+`pXa`）：单条 user 消息 = 内容 + 用户 prompt +
     /// 护栏尾注；预审批 markdown 捷径直返。
-    async fn process_content(&self, input: ProcessInput<'_>) -> AppResult<WebFetchOutput> {
+    async fn process_content(
+        &self,
+        tenant_id: &str,
+        input: ProcessInput<'_>,
+    ) -> AppResult<WebFetchOutput> {
         let ProcessInput {
             original_url,
             final_url,
@@ -408,7 +413,7 @@ browser."
             };
             let model_prompt =
                 format!("Web page content:\n---\n{content}\n---\n\n{prompt}\n\n{tail}");
-            let model = self.resolve_model().await?;
+            let model = self.resolve_model(tenant_id).await?;
             let req = LlmRequest::new(
                 model.name(),
                 vec![Content::new("user").with_text(model_prompt)],
@@ -438,12 +443,12 @@ browser."
 
 #[async_trait::async_trait]
 impl WebFetcher for WebFetchBridge {
-    async fn fetch(&self, url: &str, prompt: &str) -> AppResult<WebFetchOutput> {
+    async fn fetch(&self, tenant_id: &str, url: &str, prompt: &str) -> AppResult<WebFetchOutput> {
         let normalized = normalize_url(url)?;
         // 缓存命中（按原始 URL；跳过网络但仍走小模型——prompt 每次可不同）
         if let Some(page) = self.cache.get(&normalized.to_string()) {
             return self
-                .process_content(ProcessInput {
+                .process_content(tenant_id, ProcessInput {
                     original_url: url,
                     final_url: page.final_url,
                     status: page.status,
@@ -607,7 +612,7 @@ impl WebFetcher for WebFetchBridge {
                 truncated,
             },
         );
-        self.process_content(ProcessInput {
+        self.process_content(tenant_id, ProcessInput {
             original_url: url,
             final_url: current.to_string(),
             status: status.as_u16(),

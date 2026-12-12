@@ -169,7 +169,7 @@ fn make_worker(
     GoalWorker::new(
         runs.clone() as Arc<dyn DurableRunStore>,
         sessions.clone() as Arc<dyn adk_session::SessionService>,
-        factory,
+        Arc::new(goal::FactoryRunnerProvider(move || factory())),
         Arc::new(NoopSink),
         cfg,
     )

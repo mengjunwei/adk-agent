@@ -270,13 +270,13 @@ async fn goal_enabled_serve_reports_capability() {
 // ---------------------------------------------------------------------------
 
 /// ScriptedLlm 工厂（单响应带 usage；RunConfig 平台钩子由生产面承担，测试最小态）。
-fn scripted_factory(
+fn scripted_provider(
     llm: Arc<ScriptedLlm>,
     runs: Arc<dyn DurableRunStore>,
     sessions: Arc<session_store::DbSessionService>,
     app_name: String,
-) -> Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> {
-    Arc::new(move || {
+) -> Arc<dyn goal::RunnerProvider> {
+    let closure = move || {
         let agent = LlmAgentBuilder::new("goal_asm_agent")
             .instruction("按脚本回答。")
             .model(llm.clone() as Arc<dyn Llm>)
@@ -291,7 +291,8 @@ fn scripted_factory(
             .map_err(|e| {
                 util::AppError::Internal(format!("Runner 构建失败：{} {}", e.code, e.message))
             })
-    })
+    };
+    Arc::new(goal::FactoryRunnerProvider(closure))
 }
 
 #[tokio::test]
@@ -404,7 +405,7 @@ async fn goal_enabled_worker_drains_enqueued_run() {
             }),
         ],
     ));
-    let factory = scripted_factory(llm, runs.clone(), sessions.clone(), tenant.to_string());
+    let factory = scripted_provider(llm, runs.clone(), sessions.clone(), tenant.to_string());
 
     // 函数级装配不经 serve 的 db 段（db 显式传入；goal 段仅供 enabled 判定与参数）
     let cfg = config::AppConfig {
@@ -427,7 +428,7 @@ async fn goal_enabled_worker_drains_enqueued_run() {
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
         bus: bus.clone(),
         runs: runs.clone(),
-        runner_factory: factory,
+        runner_provider: factory,
         approval_service: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         subagent: None,
@@ -682,12 +683,12 @@ async fn two_workers_claim_concurrently_single_winner() {
     }
     let llm = Arc::new(ScriptedLlm::new("goal-asm-multi-llm", responses));
     // 工厂：挂慢工具（执行窗拉长的确定性来源）；每 worker 独建 Runner 共享 llm
-    let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
+    let factory: Arc<dyn goal::RunnerProvider> = Arc::new(goal::FactoryRunnerProvider({
         let runs = runs.clone();
         let sessions = sessions.clone();
         let llm = llm.clone();
         let app_name = tenant.to_string();
-        Arc::new(move || {
+        move || {
             let agent = LlmAgentBuilder::new("goal_asm_agent")
                 .instruction("按脚本回答。")
                 .model(llm.clone() as Arc<dyn Llm>)
@@ -703,8 +704,8 @@ async fn two_workers_claim_concurrently_single_winner() {
                 .map_err(|e| {
                     util::AppError::Internal(format!("Runner 构建失败：{} {}", e.code, e.message))
                 })
-        })
-    };
+        }
+    }));
 
     // workers=2 装配
     let mut section = goal_enabled_section();
@@ -722,7 +723,7 @@ async fn two_workers_claim_concurrently_single_winner() {
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
         bus,
         runs: runs.clone(),
-        runner_factory: factory,
+        runner_provider: factory,
         approval_service: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         subagent: None,
@@ -987,12 +988,12 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
     ));
     // 工厂：挂慢工具（复用用例 4 的 AsmSlowTool）——fc 后工具有执行窗，工具过程
     // 事件在 pump 内实时转发
-    let factory: Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> = {
+    let factory: Arc<dyn goal::RunnerProvider> = Arc::new(goal::FactoryRunnerProvider({
         let runs = runs.clone();
         let sessions = sessions.clone();
         let llm = llm.clone();
         let app_name = tenant.to_string();
-        Arc::new(move || {
+        move || {
             let agent = LlmAgentBuilder::new("goal_asm_agent")
                 .instruction("按脚本回答。")
                 .model(llm.clone() as Arc<dyn Llm>)
@@ -1008,8 +1009,8 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
                 .map_err(|e| {
                     util::AppError::Internal(format!("Runner 构建失败：{} {}", e.code, e.message))
                 })
-        })
-    };
+        }
+    }));
 
     let cfg = config::AppConfig {
         goal: Some(goal_enabled_section()),
@@ -1030,7 +1031,7 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
         bus: bus.clone(),
         runs: runs.clone(),
-        runner_factory: factory,
+        runner_provider: factory,
         approval_service: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         subagent: None,

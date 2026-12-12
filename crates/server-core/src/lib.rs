@@ -293,11 +293,9 @@ pub(crate) struct DomainServices {
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
     // —— goal 无人值守装配消费面（Task 9；goal.enabled 时经 assemble_goal 取用）——
-    /// 缺省租户（tenants 首行；goal 生产 runner 工厂的解析租户与 Runner app_name 口径
-    /// ——lifecycle enqueue 的 NewRun.app_name = tenant UUID，两者必须同源）
-    pub default_tenant: uuid::Uuid,
-    /// 工具聚合（与 AgentDeps.tools 同一实例——无人值守轮与在线轮同工具面）
-    pub tools: Arc<dyn adk_core::Toolset>,
+    /// 工具集源（与 AgentDeps.tools 同一实例——无人值守轮与在线轮同解析面；
+    /// 组织基座 Task 3.2/3.3：TeamToolsetSource 按团队惰性装配 MCP/skill）
+    pub tools: Arc<dyn agent::ToolsetSource>,
     /// 模型三级解析器（goal 生产 runner 工厂的模型解析出口）
     pub resolver: Arc<llm::ModelResolver>,
     /// 动态窗口槽（goal 生产 runner 工厂 resolve 后写入，best-practices §3.6）
@@ -412,10 +410,7 @@ pub(crate) async fn build_domain_services(
     // URL——rustls TLS 与沙箱受限令牌的 Schannel 缺陷无关；SSRF 三层门 + 审批
     // 包装（ApprovalWebFetchTool）在工具面，模型解析按调用惰性走租户默认
     let web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>> = if cfg.web_fetch.enabled {
-        Some(Arc::new(web_fetch::WebFetchBridge::new(
-            resolver.clone(),
-            default_tenant,
-        )?))
+        Some(Arc::new(web_fetch::WebFetchBridge::new(resolver.clone())?))
     } else {
         None
     };
@@ -549,7 +544,7 @@ pub(crate) async fn build_domain_services(
     });
     #[cfg(not(feature = "skill"))]
     let team_skill: Option<SkillTeamAssembly> = None;
-    let team_toolsets = TeamToolsetSource::new(tools_set.clone(), team_mcp, team_skill);
+    let team_toolsets = Arc::new(TeamToolsetSource::new(tools_set.clone(), team_mcp, team_skill));
     team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
     #[cfg(feature = "attachments")]
     let artifacts = Some(Arc::new(artifact::ArtifactService::new(
@@ -570,7 +565,7 @@ pub(crate) async fn build_domain_services(
         resolver: resolver.clone(),
         // 团队工具集源（组织基座 Task 3.2/3.1 接线）：run 按 (team_id, tenant_id)
         // 惰性解析当轮工具集（全局面 + 按团队 MCP/skill；缓存 + bus 失效）
-        tools: Arc::new(team_toolsets),
+        tools: team_toolsets.clone(),
         attachments: Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -671,8 +666,7 @@ pub(crate) async fn build_domain_services(
         static_dir: resolve_static_dir(),
         // goal 装配消费面（Task 9）：与 attended 同源的工具面/解析器/窗口槽/
         // 缺省租户——无人值守轮与在线轮的运行时口径一致
-        default_tenant,
-        tools: tools_set,
+        tools: team_toolsets.clone(),
         resolver,
         window_slot,
         // 子代理宿主装配槽（Task 5）：assemble_subagent_for_serve 一次性 set
@@ -1532,9 +1526,10 @@ pub struct GoalAssemblyInput<'a> {
     /// DurableRunStore（solo 独立文件 / cluster 共享库——调用方经
     /// [`connect_run_store_for_profile`] 或测试自备构造）
     pub runs: Arc<dyn adk_core::DurableRunStore>,
-    /// Runner 工厂（每 worker 独建；生产面经 [`production_goal_runner_factory`]，
-    /// 测试注入 ScriptedLlm 替身）
-    pub runner_factory: Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>,
+    /// Runner 解析源（组织基座 Task 3.3）：按 run 身份解析当轮 Runner；生产面
+    /// [`TeamRunnerProvider`]（租户默认模型 + 团队工具集），测试注入
+    /// FactoryRunnerProvider 包 ScriptedLlm 替身
+    pub runner_provider: Arc<dyn goal::RunnerProvider>,
     /// 原生审批服务（审批链原生化对齐）：Some 时 worker 每轮 RunConfig 接入
     /// （`with_approval_service`）。装配侧从 approval gate 取（init 后视图）；
     /// None = 测试直构等未装配形态（worker 走 runner 级 store 单轨）。
@@ -1676,7 +1671,7 @@ pub async fn assemble_goal(
         let worker = goal::GoalWorker::new(
             input.runs.clone(),
             sessions.clone() as Arc<dyn adk_session::SessionService>,
-            input.runner_factory.clone(),
+            input.runner_provider.clone(),
             outcome_sink.clone(),
             cfg,
         )?;
@@ -1793,91 +1788,102 @@ async fn connect_run_store_for_profile(
     }
 }
 
-/// 生产 goal Runner 工厂（每 worker 独建 Runner；模型装配期解析一次——goal worker
-/// 常驻同一模型，模型变更需重启生效，已知限制登记 deviations）。
+/// 生产 goal Runner 解析源（组织基座 Task 3.3——替代固定工厂）：按 run 身份
+/// 解析当轮 Runner。模型按租户+会话三级解析（request None → 会话设置 → 租户
+/// 全局默认），工具集走 TeamToolsetSource 按 run 团队惰性装配（缓存归 worker
+/// ——身份缓存命中不重入；miss 一次全量构建，语义对齐原"每 worker 独建"）。
+/// app_name 即租户（平台身份约定 `app_name = tenant_id`，lifecycle enqueue
+/// NewRun.app_name 同源）。
 ///
-/// 对齐点（与 agent::builder 的 attended 装配同构；因 build_agent 为 async 签名而
-/// 工厂闭包是同步 Fn，此处复刻装配形态而非调用）：
-/// - LlmAgent：agent_name "root" / instruction 与 AgentService 同款 / 同一工具面 /
+/// 对齐点（与 agent::builder 的 attended 装配同构；原工厂闭包体逐段平移）：
+/// - LlmAgent：agent_name "root" / instruction 与 AgentService 同款 / 团队工具面 /
 ///   max_iterations 8 / tool_timeout 60s / FC-FR 归一化回调 / SoftFinishAgent 软收尾；
-/// - Runner：app_name = default_tenant（与 lifecycle enqueue 的 NewRun.app_name
-///   同源——多租户 B/S 形态下 per-tenant runner 工厂属二期，V1 桌面单租户语义）/
-///   PlatformHooks / intra+context 压缩档 / durable_run_store（Runner::interrupt
-///   直通 request_cancel 的前提）/ approval_store（无人值守轮审批 hold 通道）/
+/// - Runner：app_name = run 身份租户 / PlatformHooks / intra+context 压缩档 /
+///   durable_run_store（Runner::interrupt 直通 request_cancel 的前提）/
+///   approval_store（无人值守轮审批 hold 通道）/
 ///   **action_ledger（恢复轮回填悬空工具调用的数据源——ledger 缺失恢复轮不回填，
 ///   生产 InMemory 起步，重启丢失回填能力降级为 outcome_unknown 摘要，登记 deviations）**。
-///
-/// # Errors
-///
-/// 模型解析或 provider 构造失败（`AppError::Invalid`——调用方据此降级 goal 链）。
-pub(crate) async fn production_goal_runner_factory(
-    ds: &DomainServices,
-    sessions: &Arc<session_store::DbSessionService>,
-    runs: &Arc<dyn adk_core::DurableRunStore>,
-    ledger: &Arc<adk_core::InMemoryActionLedger>,
-    subagent: Option<Arc<dyn adk_core::SubagentHost>>,
+struct TeamRunnerProvider {
+    resolver: Arc<llm::ModelResolver>,
+    tools: Arc<dyn agent::ToolsetSource>,
+    db: db_core::Database,
+    runs: Arc<dyn adk_core::DurableRunStore>,
+    ledger: Arc<dyn adk_core::ActionLedger>,
+    approval_gate: Arc<dyn adk_core::ApprovalStore>,
+    window_slot: agent::SharedWindowSlot,
+    sessions: Arc<session_store::DbSessionService>,
+    /// 统一提示词框架预组装成品（装配期 compose 一次——含 env 探测 await）
+    goal_base_instruction: String,
     approval_hint: Option<&'static str>,
-) -> AppResult<Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>> {
-    let resolved = ds
-        .resolver
-        .resolve(ds.default_tenant, None, uuid::Uuid::nil())
-        .await
-        .map_err(|error| {
-            util::AppError::Invalid(format!(
-                "goal 生产 runner 工厂模型解析失败（goal.enabled 需先配置租户默认模型）：{error}"
-            ))
+    subagent: Option<Arc<dyn adk_core::SubagentHost>>,
+}
+
+#[async_trait::async_trait]
+impl goal::RunnerProvider for TeamRunnerProvider {
+    async fn runner_for(&self, run: &goal::RunIdentity<'_>) -> AppResult<Arc<adk_runner::Runner>> {
+        // 身份解析（平台身份约定）：app_name → 租户；session_id → 会话行（团队
+        // 归属 + 模型三级解析的会话档入参）。非法身份按 Invalid 拒（run 放弃轮）
+        let tenant = uuid::Uuid::parse_str(run.app_name).map_err(|error| {
+            util::AppError::Invalid(format!("goal run app_name 非租户 UUID：{error}"))
         })?;
-    let model = llm::ProviderFactory::build(&resolved)
-        .map_err(|_| util::AppError::Invalid("goal 模型 provider 构造失败".into()))?;
-    let window = resolved.context_window;
-    let model_id = resolved.model_id;
-    let tools = ds.tools.clone();
-    let window_slot = ds.window_slot.clone();
-    let app_name = ds.default_tenant.to_string();
-    let sessions = sessions.clone();
-    let runs = runs.clone();
-    let ledger: Arc<dyn adk_core::ActionLedger> = ledger.clone();
-    let approval_gate: Arc<dyn adk_core::ApprovalStore> = ds.approval_gate.clone();
-    // 统一提示词框架预组装（异步区一次成型——compose 含 env 探测 await，同步闭包
-    // 不能调用；进程级 stable 一次组装全体 Runner 复用）
-    let goal_base_instruction =
-        agent::prompts::compose_instruction(agent::prompts::BASE_INSTRUCTION).await;
-    let approval_gate: Arc<dyn adk_core::ApprovalStore> = approval_gate.clone();
-    Ok(Arc::new(move || {
+        let session_uuid = uuid::Uuid::parse_str(run.session_id).map_err(|error| {
+            util::AppError::Invalid(format!("goal run session_id 非法：{error}"))
+        })?;
+        // 团队归属：sessions 行 team_id（enqueue 侧预建——缺行按 Invalid 拒）
+        let team_id = db_entities::sessions::Entity::find_by_id(session_uuid)
+            .one(self.db.conn())
+            .await
+            .map_err(|e| util::AppError::Database(e.to_string()))?
+            .ok_or_else(|| {
+                util::AppError::Invalid(format!(
+                    "goal run 会话行缺失：{session_uuid}（无人值守 run 必绑既有会话）"
+                ))
+            })?
+            .team_id;
+        // 模型三级解析（会话设置优先、租户默认兜底）——模型缺口 run 时透出
+        let resolved = self
+            .resolver
+            .resolve(tenant, None, session_uuid)
+            .await
+            .map_err(|error| {
+                util::AppError::Invalid(format!(
+                    "goal 生产 runner 模型解析失败（run 租户需先配置默认模型）：{error}"
+                ))
+            })?;
+        let model = llm::ProviderFactory::build(&resolved).map_err(|_| {
+            util::AppError::Invalid("goal 模型 provider 构造失败".into())
+        })?;
+        let window = resolved.context_window;
+        // 团队工具集（Task 3.2 源——全局面 + 该团队 MCP/skill 惰性装配产物）
+        let team_tools = self.tools.tools_for(team_id, tenant).await?;
         // 动态窗口槽写入（best-practices §3.6，与 AgentService::assemble 同款）
         agent::write_window_slot(
-            &window_slot,
+            &self.window_slot,
             agent::WindowSeed {
                 context_window: window,
-                model_id,
+                model_id: resolved.model_id,
             },
         );
-        // instruction 组装（无人值守语义段）：基础指令 + 审批双档语义（approval
-        // 档位告知模型停靠行为预期——pause 无时限等人工 / wait 控时自然恢复）
-        // + 子代理委托纪律（host Some 时——与 attended 链同一 volatile 条件段，
-        // 不碰 stable 前缀缓存）。模型可见文本英文（fff7bf5 用户拍板——终审
-        // I-1：基座原中文串违反口径，本行英文化）
-        // 统一提示词框架（真机修正：此前硬编码基座串脱离 prompts.rs——基座+
-        // 环境层+工具呈现约束工厂体一次成型，闭包捕获成品）
-        let mut instruction = goal_base_instruction.clone();
-        if let Some(hint) = approval_hint {
+        // instruction 组装（无人值守语义段）：基础指令 + 审批双档语义 + 子代理
+        // 委托纪律（与原生产工厂同源——模型可见文本英文，fff7bf5 用户拍板）
+        let mut instruction = self.goal_base_instruction.clone();
+        if let Some(hint) = self.approval_hint {
             instruction.push_str("\n\n");
             instruction.push_str(hint);
         }
-        if subagent.is_some() {
+        if self.subagent.is_some() {
             instruction.push_str("\n\n");
             instruction.push_str(agent::prompts::SUBAGENT_HINTS);
         }
         let mut builder = adk_agent::LlmAgentBuilder::new("root")
             .model(model.clone() as Arc<dyn adk_core::Llm>)
             .instruction(instruction)
-            .toolset(tools.clone())
+            .toolset(team_tools.toolset.clone())
             .max_iterations(8)
             .tool_timeout(std::time::Duration::from_secs(60));
-        // 子代理四工具注入（subagent P3 Task 4，goal 链）：无人值守父轮同样可发起
-        // 子代理——树内嵌套仍受 max_depth=1 拒绝（V1 单层）；与 attended 链同一
+        // 子代理四工具注入（subagent P3 Task 4，goal 链）：与 attended 链同一
         // SubagentTools 源（框架 governed path 自动：审计/预算 carve/from_tool_context）
-        if let Some(host) = &subagent {
+        if let Some(host) = &self.subagent {
             for t in adk_agent::subagents::SubagentTools::new(host.clone()).tools() {
                 builder = builder.tool(t);
             }
@@ -1901,24 +1907,26 @@ pub(crate) async fn production_goal_runner_factory(
             invocation_hooks: vec![Arc::new(agent::PlatformHooks::new())],
             ..adk_core::RunConfig::default()
         };
-        adk_runner::Runner::builder()
-            .app_name(app_name.clone())
-            .agent(agent)
-            .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
-            .run_config(run_config)
-            .intra_compaction_config(agent::compaction::build_intra(10, 3))
-            .context_compaction(agent::compaction::build_context(
-                usize::try_from(window.saturating_mul(9) / 10).unwrap_or(usize::MAX),
-                3,
-            ))
-            .durable_run_store(runs.clone())
-            .approval_store(approval_gate.clone())
-            .action_ledger(ledger.clone())
-            .build()
-            .map_err(|e| {
-                util::AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message))
-            })
-    }))
+        Ok(Arc::new(
+            adk_runner::Runner::builder()
+                .app_name(run.app_name)
+                .agent(agent)
+                .session_service(self.sessions.clone() as Arc<dyn adk_session::SessionService>)
+                .run_config(run_config)
+                .intra_compaction_config(agent::compaction::build_intra(10, 3))
+                .context_compaction(agent::compaction::build_context(
+                    usize::try_from(window.saturating_mul(9) / 10).unwrap_or(usize::MAX),
+                    3,
+                ))
+                .durable_run_store(self.runs.clone())
+                .approval_store(self.approval_gate.clone())
+                .action_ledger(self.ledger.clone())
+                .build()
+                .map_err(|e| {
+                    util::AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message))
+                })?,
+        ))
+    }
 }
 
 /// 子代理 serve 装配入口（serve_solo / serve_cluster 同构调用，防漂移）：
@@ -2020,25 +2028,26 @@ pub(crate) async fn assemble_goal_for_serve(
         config::GoalApprovalMode::Pause => agent::prompts::APPROVAL_PAUSE_HINT,
         config::GoalApprovalMode::Wait => agent::prompts::APPROVAL_WAIT_HINT,
     });
-    let factory = match production_goal_runner_factory(
-        ds,
-        &sessions,
-        &runs,
-        &ledger,
-        subagent_host,
+    // 生产 Runner 解析源（组织基座 Task 3.3）：构造轻量恒成功（模型/工具集
+    // 解析惰性到 run 身份——原"装配期模型缺口降级"语义随按租户解析取消，模型
+    // 缺口在 run 轮次透出）。
+    // 统一提示词框架预组装（异步区一次成型——compose 含 env 探测 await；进程级
+    // stable 一次组装全体 Runner 复用，原工厂同源）
+    let goal_base_instruction =
+        agent::prompts::compose_instruction(agent::prompts::BASE_INSTRUCTION).await;
+    let runner_provider: Arc<dyn goal::RunnerProvider> = Arc::new(TeamRunnerProvider {
+        resolver: ds.resolver.clone(),
+        tools: ds.tools.clone(),
+        db: db.as_ref().clone(),
+        runs: runs.clone(),
+        ledger: ledger.clone(),
+        approval_gate: ds.approval_gate.clone(),
+        window_slot: ds.window_slot.clone(),
+        sessions,
+        goal_base_instruction,
         approval_hint,
-    )
-    .await
-    {
-        Ok(factory) => factory,
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "goal.enabled 但生产 runner 工厂构造失败，goal 链降级（零装配、capabilities 不带 goal）"
-            );
-            return Ok(None);
-        }
-    };
+        subagent: subagent_host,
+    });
     // B4-b 装配接线：goal lifecycle 在手 → board 投递接三态分派（board.enabled
     // 且装配成功才接——hook 缺席 = 纯落板兜底形态，投递路径不受影响；goal 未
     // 启用时无无人值守停靠轮，分派退化无副作用）。runs 在 move 进 assemble_goal
@@ -2050,7 +2059,7 @@ pub(crate) async fn assemble_goal_for_serve(
             storage: ds.storage.clone(),
             bus: ds.bus.clone(),
             runs: runs.clone(),
-            runner_factory: factory,
+            runner_provider,
             // 原生审批服务（审批链原生化对齐——worker 每轮 RunConfig 接入）
             approval_service,
             // 治理审计挂点（对账裁定项二——worker 每轮 RunConfig.audit 接入）；
@@ -3978,6 +3987,7 @@ mod tests {
         impl builtin_tools::WebFetcher for NoopFetcher {
             async fn fetch(
                 &self,
+                _tenant_id: &str,
                 _url: &str,
                 _prompt: &str,
             ) -> util::AppResult<builtin_tools::WebFetchOutput> {

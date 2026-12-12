@@ -418,7 +418,10 @@ fn make_worker_with_sink_on(rig: &Rig, queue: &str, sink: Arc<dyn RunOutcomeSink
     match GoalWorker::new(
         rig.runs.clone() as Arc<dyn DurableRunStore>,
         rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
-        runner_factory(rig),
+        Arc::new(goal::FactoryRunnerProvider({
+            let factory = runner_factory(rig);
+            move || factory()
+        })),
         sink,
         cfg,
     ) {
@@ -593,7 +596,10 @@ async fn e2e_pause_mode_full_loop() {
     {
         panic!("paused 快照应携带触发原因");
     }
-    let record = rig.run(&run_id).await;
+    // 停靠态断言走 wait_run 轮询（822/1041 同款手法——goal paused 与 run
+    // Waiting 写入窗口拉开 + 毫秒级库往返的瞬态 Running 快照；直取单点读在
+    // 并行跑批时 flaky）
+    let record = wait_run(&rig, |r| r.run_id == run_id && r.state == RunState::Waiting).await;
     let (fingerprints, _) = assert_parked(&record, &run_id);
     match &record.checkpoint {
         Some(RunCheckpointRef::AwaitingApproval {
@@ -642,9 +648,11 @@ async fn e2e_pause_mode_full_loop() {
             resumed_goal.status, resumed_goal.pause_reason
         );
     }
+    // 判定放宽为幂等键存在（任意状态）：worker run_loop 与 50ms 轮询竞速，
+    // 续跑轮可能已 claim 越过 Queued 直达 Running/Completed——Queued 窗口不可
+    // 观测（flaky 根因）；入队证据 = 行存在即幂等键在簿
     let queued = wait_run(&rig, |r| {
         r.idempotency_key.as_deref() == Some(format!("goal:{}:2", snap.goal_id).as_str())
-            && r.state == RunState::Queued
     })
     .await;
     if queued.idempotency_key.is_none() {
@@ -959,17 +967,18 @@ async fn wait_mode_wake_before_expiry_regression() {
     }
     answer_and_wake(&rig, &pending[0].function_call_id, "周四 10:00", &session).await;
 
-    // ③ wake 后立即成为 claim 候选：not_before 拉到 now（远早于自然到期 expires_at）
+    // ③ wake 后立即成为 claim 候选：not_before 拉到 now（远早于自然到期
+    // expires_at）。状态断言竞速放宽（flaky 根因）：worker 与本读竞速，已被
+    // claim（非 Waiting）即 wake 生效的直接证据——提前唤醒已进入恢复轮；仍
+    // Waiting 时才断言 not_before 拉前
     let woken_record = rig.run(&run_id).await;
-    if woken_record.state != RunState::Waiting {
-        panic!(
-            "wake 不改状态（仍 Waiting 等认领），实际 {:?}",
-            woken_record.state
-        );
-    }
-    match woken_record.not_before {
-        Some(nb) if nb < at => {}
-        other => panic!("wake 应把 not_before 拉到 now（提前于自然到期 {at}），实际 {other:?}"),
+    if woken_record.state == RunState::Waiting {
+        match woken_record.not_before {
+            Some(nb) if nb < at => {}
+            other => {
+                panic!("wake 应把 not_before 拉到 now（提前于自然到期 {at}），实际 {other:?}")
+            }
+        }
     }
 
     // ④ 恢复轮自驱完成（提前于自然到期）：attempt 不增 + 注入文本产出
@@ -1076,11 +1085,16 @@ async fn native_decide_wakes_parked_run_without_wake_hook() {
         panic!("窄联动必须命中等待表（恢复轮文本注入的事实源）");
     }
 
-    // ③ 零显式 wake：原生 apply 已把停靠轮 not_before 拉到 now（可认领）
+    // ③ 零显式 wake：原生 apply 已把停靠轮 not_before 拉到 now（可认领）。
+    // 竞速放宽（flaky 根因）：worker 认领后 not_before 被消费置空——若行已
+    // 离开 Waiting（恢复轮 claim/完成中）即 wake 生效的直接证据，not_before
+    // 断言仅在仍 Waiting 时有意义
     let woken_record = rig.run(&run_id).await;
-    match woken_record.not_before {
-        Some(_) => {}
-        other => panic!("原生 apply 必须唤醒停靠轮（not_before NULL→now），实际 {other:?}"),
+    if woken_record.state == RunState::Waiting {
+        match woken_record.not_before {
+            Some(_) => {}
+            other => panic!("原生 apply 必须唤醒停靠轮（not_before NULL→now），实际 {other:?}"),
+        }
     }
 
     // ④ 恢复轮自驱完成：attempt 不增 + 注入文本产出

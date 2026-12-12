@@ -28,6 +28,6 @@ pub use lifecycle::{GoalLifecycle, continuation_prompt, round_budget};
 pub use status::{AccountingMode, GoalStatus};
 pub use store::{GoalEventSink, GoalStore};
 pub use worker::{
-    GoalWorker, GoalWorkerConfig, RunActivityHook, RunContext, RunEnd, RunEventForwarder,
-    RunOutcomeSink,
+    FactoryRunnerProvider, GoalWorker, GoalWorkerConfig, RunActivityHook, RunContext, RunEnd,
+    RunEventForwarder, RunIdentity, RunOutcomeSink, RunnerProvider,
 };

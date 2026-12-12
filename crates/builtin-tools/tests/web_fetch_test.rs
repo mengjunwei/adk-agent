@@ -22,7 +22,12 @@ impl RecordingFetcher {
 
 #[async_trait::async_trait]
 impl WebFetcher for RecordingFetcher {
-    async fn fetch(&self, url: &str, prompt: &str) -> util::AppResult<WebFetchOutput> {
+    async fn fetch(
+        &self,
+        _tenant_id: &str,
+        url: &str,
+        prompt: &str,
+    ) -> util::AppResult<WebFetchOutput> {
         self.calls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -47,7 +52,12 @@ struct FailingFetcher;
 
 #[async_trait::async_trait]
 impl WebFetcher for FailingFetcher {
-    async fn fetch(&self, _url: &str, _prompt: &str) -> util::AppResult<WebFetchOutput> {
+    async fn fetch(
+        &self,
+        _tenant_id: &str,
+        _url: &str,
+        _prompt: &str,
+    ) -> util::AppResult<WebFetchOutput> {
         Err(util::AppError::Invalid(
             "[webfetch_egress_blocked] 测试拦截".into(),
         ))

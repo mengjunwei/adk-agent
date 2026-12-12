@@ -355,7 +355,10 @@ fn make_worker_on(
     match GoalWorker::new(
         rig.runs.clone() as Arc<dyn DurableRunStore>,
         rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
-        runner_factory_on(rig, gate),
+        Arc::new(goal::FactoryRunnerProvider({
+            let factory = runner_factory_on(rig, gate);
+            move || factory()
+        })),
         sink,
         cfg,
     ) {
