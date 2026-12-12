@@ -3,6 +3,9 @@
 import { createContext, createElement, useContext, type ReactNode } from 'react';
 import { ApiClient } from '@/api/client';
 
+// 注入点模块同域再导出：页面/测试统一从此拿 ApiClient 类型（client 实现不外漏）
+export { ApiClient };
+
 export const apiClientContext = createContext<ApiClient | null>(null);
 
 export function ApiClientProvider(props: { client: ApiClient; children: ReactNode }) {

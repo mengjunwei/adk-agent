@@ -15,7 +15,7 @@ import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
 export function TeamMembersPage() {
   const client = useApi();
   const { teamId } = useParams<{ teamId: string }>();
-  const { me } = useMe();
+  const { me, refresh } = useMe();
   const { currentTenant } = usePerm();
   const [members, setMembers] = useState<MemberDto[] | null>(null);
   const [roles, setRoles] = useState<RoleDto[]>([]);

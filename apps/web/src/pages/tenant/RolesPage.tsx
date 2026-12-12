@@ -7,7 +7,7 @@
 // 契约发全量）；PATCH /api/roles/{id} 尚未进 main（"随路由重组上线"）——编辑保存
 // 真机会 404，错误条可读呈现。TODO：PATCH 上线后同轮对接，本页无需改前端。
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router';
+import { Link } from 'react-router';
 import { useApi } from '@/api/context';
 import type { PermItemDto, RoleDto } from '@/api/types/org';
 import { RequirePerm } from '@/auth/RequirePerm';
@@ -25,7 +25,6 @@ function permGroups(tree: PermItemDto[]) {
 
 export function RolesPage() {
   const client = useApi();
-  const { tenantId } = useParams<{ tenantId: string }>();
   const { refresh } = useMe();
   const [roles, setRoles] = useState<RoleDto[] | null>(null);
   const [tree, setTree] = useState<PermItemDto[]>([]);
