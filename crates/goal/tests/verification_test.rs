@@ -27,6 +27,8 @@ use wire::dto::GoalSnapshot;
 /// 测试租户/属主（store_test 同款常量口径）。
 const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 const USER: &str = "22222222-2222-2222-2222-222222222222";
+/// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const TEAM: &str = "66666666-6666-6666-6666-666666666666";
 const QUEUE: &str = "goal-verify-q";
 const TS: &str = "2026-12-09T00:00:00Z";
 
@@ -95,6 +97,18 @@ impl Rig {
                     sea_orm::Value::String(Some("goal-verify-tester".into())),
                     sea_orm::Value::String(Some("hash".into())),
                     sea_orm::Value::String(Some("校验轮测试用户".into())),
+                    sea_orm::Value::String(Some(TS.into())),
+                ],
+            ),
+            // 会话自组织基座迁移起归属团队：fallback_team 需要租户已有未归档 teams 行
+            (
+                "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(uid(TEAM))),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::String(Some("默认团队".into())),
+                    sea_orm::Value::Uuid(Some(user)),
                     sea_orm::Value::String(Some(TS.into())),
                 ],
             ),
