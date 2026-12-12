@@ -37,28 +37,28 @@ Claude Code 不存在单一提示词字符串，而是 500+ 段条件拼装。�
 - **交付**：Delivering work at full scope（605 tks）、Finish the request instead of stopping early（785 tks）。
 - 工具描述：每个内建工具带 Usage 段（Read/Edit/Write/Glob/Grep/Bash 各 100~400 tks），含先读后改、覆盖语义、专用工具路由、破坏性 git 操作规避等行为契约。
 
-## 三、差距点（CC 有、本仓缺、值得吸收）
+## 三、差距点（CC 有、本仓缺、值得吸收——每项附基于本项目特性的取舍）
 
-| # | 差距 | CC 依据 | 吸收理由 |
+| # | 差距 | CC 依据 | 取舍理由（基于本项目特性） |
 |---|---|---|---|
-| G1 | 难逆/外发动作先确认；一次批准不跨上下文；删除/覆盖前先看目标；如实报告结果 | action-safety-and-truthful-reporting | 本仓只有机审三层裁决，模型侧行为准则空白；弱模型（GLM 等）尤其需要 |
-| G2 | 全范围交付：不悄悄缩水、歧义按谨慎同事解读、阻塞时完成其余部分并在最终消息开头报告 | delivering-work-at-full-scope + finish-the-request | 现有 Goal Fidelity 只讲「不缩小目标」，缺操作细节 |
-| G3 | 完成请求不早停：回合持续到做完、任务大小不是先请示的理由 | finish-the-request | Task Execution 只有 keep going 一句 |
-| G4 | 代码纪律：注释 why-only、不写计划文档、不加戏、编码安全 | comment-why-only + no-unnecessary-additions + doing-tasks-security | 本仓面向编码场景但全部缺失 |
-| G5 | 权限拒绝语义：denied=用户拒绝，调整而非原样重试 | harness 段 | shell 审批拒绝是真实高频路径，模型重试被拒命令浪费轮次 |
-| G6 | 独立工具调用并行 | harness 段 | 读多文件场景省轮次 |
-| G7 | 代码引用 `file_path:line_number` | tone-and-style-code-references | web 前端代码引用锚可点击，格式统一 |
-| G8 | 关键时刻简短更新（发现/转向/阻塞） | communication-style | 现有 Responsiveness 只有「工具调用前 preamble」 |
-| G9 | emoji 回避 | emoji-avoidance | 一句话成本，聊天面板场景通用 |
-| G10 | 工具描述使用契约：先读后改、覆盖语义、恰命中一次、limit 截断、专用工具路由 | Edit/Write/Grep/Bash 工具描述 | 五件套一句话太薄，模型只能靠试错学习边界 |
+| G1 | 危险动作的安全语义与如实报告 | action-safety-and-truthful-reporting | **按本仓审批机制改写吸收，不搬 CC 原句**：CC 的 "confirm first" 是模型自主确认（CC 无自动审批卡）；本仓 shell/URL/动作类工具经三层裁决自动弹审批卡、run 挂起等决定，模型没有也不需要"先确认"的主动动作。模型侧真正缺的是三条纪律：不双问（系统会问，ask_user 预问是浪费一轮）、不绕过（被拒/待批动作不得用其他工具等效达成——shell 被拒后改用 write_file 写脚本绕行是真实风险面）、一次批准只覆盖原动作（与 COMPACT_SUMMARY_PREFIX 既有口径同源）。如实报告（测试失败带输出、跳过步骤明说）无对应机械护栏，纯靠提示词，全量吸收 |
+| G2 | 全范围交付：不悄悄缩水、歧义按谨慎同事解读、阻塞时完成其余部分 | delivering-work-at-full-scope | 本仓 Goal Fidelity 只讲「不缩小目标」（goal 域无人值守视角），缺 attended 交互侧的操作纪律。"check in" 在本仓语境即 ask_user 工具（其描述面已有「答案改变下一步才问」决策指引），语义兼容、无机制冲突，吸收 |
+| G3 | 完成请求不早停：回合持续到做完、任务大小不是先请示的理由 | finish-the-request | 本仓 runner 循环由模型持续驱动、LoopGuard 只拦冗余重复调用，不设步数上限——「keep working」语义与守卫机制正交不冲突；「任务大小不是请示理由」与本仓 ask_user 决策指引互补（一个防早停、一个防滥问），吸收 |
+| G4 | 代码纪律：注释 why-only、不写计划文档、不加戏、编码安全 | comment-why-only + no-unnecessary-additions + doing-tasks-security | 本仓是编码主场景产品（code 五件套+shell）但全部缺失；纯模型行为纪律，与任何机制无冲突，吸收 |
+| G5 | 权限拒绝语义：denied=用户拒绝，调整而非原样重试 | harness 段 | 本仓审批拒绝路径真实返回 denied 错误码（tool.browser_action.denied 等），模型侧此前无对应指引，重试被拒命令浪费轮次——正是本仓机制的行为补全，吸收 |
+| G6 | 独立工具调用并行 | harness 框架段 | 本仓框架按工具并发安全标记调度（read/glob/grep 标 concurrency_safe），单响应多调用无论框架并行或顺序执行都省模型往返，语义安全，吸收 |
+| G7 | 代码引用 `file_path:line_number` 格式 | tone-and-style-code-references | CC 的动机是终端可点击；本仓 web 前端**没有** file:line 点击交互——吸收为纯格式约定（帮用户定位），不宣称可点击；与前端工具卡路径锚展示风格一致，保留 |
+| G8 | 关键时刻简短更新（发现/转向/阻塞） | communication-style | 本仓前端工具卡已承载工具细节（TOOL_RESULT_PRESENTATION 已禁正文倒灌），但「何时该发正文」此前只有 preamble 一条；关键时刻更新补全正文时机纪律，与工具卡呈现约束正交，吸收 |
+| G9 | emoji 回避 | emoji-avoidance | 聊天面板场景通用礼仪，一句话成本，吸收 |
+| G10 | 工具描述使用契约 | Edit/Write/Grep/Bash 工具描述 | **只借「写使用契约」的形式，内容全部对本仓真行为校准**：恰命中一次（hits!=1 报错不落盘）、limit 截断（200/100 默认值）、64K 输出预算（生产 governor=64*1024）、相对路径拒绝（resolve() 真行为）、超时 60s（unwrap_or(60)）；CC 与本仓实现不符的语义一律不搬（详见 §五） |
 
-## 四、可借鉴点（本仓已有近似，精修）
+## 四、可借鉴点（本仓已有近似，精修——每条附保留/精修的项目特性依据）
 
-- **Task Execution 尾句**已有 Act when ready 思想（「有足够信息就行动，不重推已定事实」），与 CC 原文几乎同句——保留。
-- **Corrections** 是 CC Correction restraint 的精简版——保留。
-- **Exploratory Questions** 比 CC 版多「recommendation + tradeoff」硬约束——保留。
-- **Responsiveness** preamble 机制与 CC 「首工具调用前一句话说明」同源——补「关键时刻更新」即可。
-- **Final Message** ≤10 行约束比 CC 的「一两句总结」更宽，符合聊天面板产品形态——保留行数口径，补「改了什么+下一步」骨架与代码引用格式。
+- **Task Execution 尾句**已有 Act when ready 思想（「有足够信息就行动，不重推已定事实」），与 CC 原文几乎同句——保留：该语义与本仓 LoopGuard 正交（守卫拦冗余调用，此句管决策纪律），无需改写。
+- **Corrections** 是 CC Correction restraint 的精简版——保留：本仓 stable 段精炼纪律（字符预算锚点）下，CC 全文 365 tks 的展开（含 thinking 块豁免等 CC 特有语境）不适合照搬，本仓模型无独立 thinking 通道豁免需求。
+- **Exploratory Questions** 比 CC 版多「recommendation + tradeoff」硬约束——保留：本仓 attended 场景用户期待直接建议；CC 的「2-3 句/可转向」措辞是终端交互习惯，本仓聊天面板已有独立消息形态承载，不加。
+- **Responsiveness** preamble 机制与 CC「首工具调用前一句话说明」同源——精修：补「关键时刻更新」三条时机（发现/转向/阻塞）；**不吸收** CC 的 "Assume users can't see most tool calls"（本仓前端工具卡对用户可见，正文重复工具细节由 TOOL_RESULT_PRESENTATION 单独管——两仓呈现介质不同）。
+- **Final Message** ≤10 行约束比 CC 的「一两句总结」更宽，符合聊天面板产品形态（本仓消息气泡承载结构化总结，终端换行成本不存在）——保留行数口径，补「改了什么+下一步」骨架；`file_path:line_number` 以纯格式约定吸收（本仓前端无点击交互，不照抄 CC 的 clickable 动机）。
 
 ## 五、明确不适用的点（不吸收）
 
@@ -73,21 +73,21 @@ Claude Code 不存在单一提示词字符串，而是 500+ 段条件拼装。�
 | Censoring assistance 完整段 | 面向蒸馏小模型的策略复读；本仓走厂商对齐模型，且审批/沙箱机械护栏已存在。仅以一句授权边界语吸收进安全段 |
 | 环境段时间层 | 既有裁剪决策已登记（无 per-request 通道且易击穿缓存前缀） |
 
-## 六、实施清单（逐项）
+## 六、实施清单（逐项——借鉴全部按本项目特性改写，不照搬 CC 语义）
 
 1. **`crates/agent/src/prompts.rs` — BASE_INSTRUCTION 扩充**（保持 10 段骨架与两节工具纪律标题）：
    - Personality：+emoji 回避一句（G9）。
    - Task Execution：+完成请求不早停细节（回合持续到做完、任务大小不是请示理由、阻塞时完成其余）（G3）。
-   - 新增 `## Delivering Work`：不悄悄缩水、歧义按谨慎同事解读、中途不确定先做不依赖答案的部分（G2）。
-   - 新增 `## Safety And Honesty`：难逆/外发先确认、批准不跨上下文、删除/覆盖前看目标、如实报告、破坏性 git 操作想更安全替代、授权安全测试边界（G1）。
+   - 新增 `## Delivering Work`：不悄悄缩水、歧义按谨慎同事解读、中途不确定先做不依赖答案的部分（G2；"check in" 即本仓 ask_user 语义）。
+   - 新增 `## Safety And Honesty`（G1，**按本仓审批机制改写**）：危险动作由审批流自理（系统挂起并问用户）→ 模型义务为不双问、不绕过（待批/被拒动作不得用其他工具等效达成）、一次批准只覆盖原动作；看目标/防破坏性捷径/如实报告/授权安全测试边界为通用纪律直吸收。CC 的 "confirm first unless durably authorized" **不搬**——本仓审批是系统行为不是模型行为，直搬会诱导 ask_user 预问造成双重确认。
    - Responsiveness：+关键时刻简短更新（G8）。
-   - Tool Discipline：+denied 调整不重试（G5）、+独立调用并行（G6）。
+   - Tool Discipline：+denied 调整不重试（G5，对应本仓 denied 错误码真貌）、+独立调用并行（G6，对应框架并发安全标记）。
    - 新增 `## Code Discipline`：注释 why-only、不写未经要求的计划文档、不加戏、编码安全（G4）。
-   - Final Message：+`file_path:line_number` 引用格式（G7）、+「改了什么+下一步」骨架。
-   - 同步更新测试锚点：段落锚点数组、字符预算锚点（2600→约 4300，上限 4000 放宽至 5200，注释说明吸收依据）。
-2. **`crates/builtin-tools/src/code.rs` — 五件套描述扩充**（对真行为校准）：read_file 行范围与输出预算、write_file 覆盖语义+优先 edit_file、edit_file 恰命中一次+读后改、glob_files 模式示例+limit 截断、grep_files 正则+glob 过滤+limit 截断（G10）。
-3. **`crates/builtin-tools/src/shell.rs` — 描述补充**：专用工具优先路由清单（cat→read_file 等）、超时默认 60s、cwd 相对工作区根（G10）。
-4. **`crates/builtin-tools/src/ask_user.rs` — 决策指引**：只在答案改变下一步行动时才问（CC AskUserQuestion decision guidance）。
+   - Final Message：+`file_path:line_number` 纯格式约定（G7，不宣称可点击——本仓前端无该交互）、+「改了什么+下一步」骨架。
+   - 同步更新测试锚点：段落锚点数组、语义锚点（denied/并行/file:line/emoji）、字符预算锚点改为区间断言 [4800, 5400)（骤降防误删、骤增防堆积，双向护栏）。
+2. **`crates/builtin-tools/src/code.rs` — 五件套描述扩充**（G10，全部对真行为校准）：read_file 相对路径约束+行范围闭区间+64K 输出预算、write_file 覆盖/新建+父目录自动创建+优先 edit_file、edit_file 恰命中一次（hits!=1 不落盘真行为）+读后改、glob_files 模式示例+limit 截断（默认 200）、grep_files 逐行正则+glob 过滤+limit 截断（默认 100）+截断非全量警示。
+3. **`crates/builtin-tools/src/shell.rs` — 描述补充**：专用工具优先路由清单（本仓真实工具名 read_file/glob_files/grep_files/write_file/edit_file）、超时默认 60s（unwrap_or(60) 真行为）、cwd 默认工作区根。
+4. **`crates/builtin-tools/src/ask_user.rs` — 决策指引**：只在答案改变下一步行动时才问（贴合本仓 ask_user=审批流入口的真貌，防把可自查决策推给用户浪费审批轮）。
 5. **测试**：`prompts.rs` 内部测试锚点更新；`context_breakdown` 依赖的两节标题不动，其测试无需改动；全量 `cargo test` 保持绿。
 
 ## 七、验证
