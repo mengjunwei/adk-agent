@@ -73,4 +73,14 @@ describe('RequirePermRoute（路由级守卫）', () => {
     renderRoute('tenant:manage', 'platform');
     expect(screen.getByTestId('forbidden-page')).toBeInTheDocument();
   });
+
+  it('me 装载中（loading 且无 me）→ 不判定，不误落 403 页闪现', async () => {
+    tokenStore.save('a', 'r');
+    // 永不 resolve 的 getMe：fetchMe 停在 loading 态
+    const client = { getMe: () => new Promise(() => {}) } as unknown as ApiClient;
+    void fetchMe(client);
+    renderRoute('menu:roles', 'tenant');
+    expect(screen.queryByTestId('forbidden-page')).not.toBeInTheDocument();
+    expect(screen.queryByText('受限页面')).not.toBeInTheDocument();
+  });
 });
