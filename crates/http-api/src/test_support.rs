@@ -51,8 +51,9 @@ async fn minimal_inner() -> (Inner, Uuid) {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("插入租户失败: {e}"));
+    let tester = Uuid::now_v7();
     db_entities::users::ActiveModel {
-        id: sea_orm::Set(Uuid::now_v7()),
+        id: sea_orm::Set(tester),
         tenant_id: sea_orm::Set(tenant),
         username: sea_orm::Set(Some("tester".into())),
         deleted_username: sea_orm::Set(None),
@@ -67,6 +68,19 @@ async fn minimal_inner() -> (Inner, Uuid) {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("插入用户失败: {e}"));
+    // 默认团队（组织与权限基座）：路由过渡态新建资源落租户默认团队
+    //（routes::default_team → OrgService::default_team_of），夹具预置命中行。
+    db_entities::teams::ActiveModel {
+        id: sea_orm::Set(Uuid::now_v7()),
+        tenant_id: sea_orm::Set(tenant),
+        name: sea_orm::Set("默认团队".into()),
+        created_by: sea_orm::Set(tester),
+        created_at: sea_orm::Set(chrono::Utc::now()),
+        archived_at: sea_orm::Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入默认团队失败: {e}"));
 
     // ObjectStorage/TranscriptStore 不可 Clone 的旧结论已失效（storage::ObjectStorage
     // derive(Clone)）：各消费方独立装配保留（local 后端同根目录，语义等价）
@@ -101,29 +115,14 @@ async fn minimal_inner() -> (Inner, Uuid) {
 
     // perm_items 种子（admin-cli bootstrap 的测试替身）：perm-tree 端点断言
     // "种子即全部权限码"依赖本播种（authz::perms 为 Rust 侧唯一字面源）。
-    // 幂等形态（skill P2 起 skill:manage 由迁移种子同步播种——见
-    // m20261206_000004_skill：迁移与 bootstrap 双播种面共存，此处跳过已存在码
-    // 防撞 uq_perm_items_code 唯一键）
-    let seeded: std::collections::HashSet<String> = db_entities::perm_items::Entity::find()
-        .all(db.conn())
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|m| m.code)
-        .collect();
-    for code in authz::perms::ALL {
-        if seeded.contains(*code) {
-            continue; // 迁移已播（skill:manage 等）——幂等跳过
-        }
-        db_entities::perm_items::ActiveModel {
-            id: sea_orm::Set(Uuid::now_v7()),
-            code: sea_orm::Set((*code).into()),
-            parent_id: sea_orm::Set(None),
-        }
-        .insert(db.conn())
+    // seed_perm_items 幂等（缺失才插、纠正类别不改既有行），迁移已播的码不重插。
+    authz::perms::seed_perm_items(db.conn())
         .await
         .unwrap_or_else(|e| panic!("播种权限码失败: {e}"));
-    }
+
+    // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——Inner 构造
+    // move db/authz 前先行装配。
+    let org = Arc::new(authz::OrgService::new(db.clone(), authz.clone()));
 
     let mut inner = Inner {
         cfg,
@@ -132,6 +131,7 @@ async fn minimal_inner() -> (Inner, Uuid) {
         bus,
         auth,
         authz,
+        org,
         sessions,
         transcript,
         key,

@@ -249,8 +249,13 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                     let bus =
                         bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64)));
                     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
+                    // 归属租户的默认团队，属主取团队创建人（mcp import 同口径）
+                    let org = admin_cli::org_service(&db);
+                    let team = org.default_team(tenant).await?;
                     svc.upsert(
                         tenant,
+                        team.id,
+                        team.created_by,
                         mcp_admin::McpServerInput {
                             slug,
                             transport,

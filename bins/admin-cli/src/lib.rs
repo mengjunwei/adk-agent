@@ -29,8 +29,17 @@ pub struct BootstrapReport {
     pub created: bool,
 }
 
-/// 首次部署引导（幂等可重入，§5.3）：
-/// 首租户 + 首管理员（argon2id）+ perm_items 种子（全量、不改既有行）+ 超管角色绑定。
+/// 组织管理服务（CLI 现场构造：判定缓存进程内即弃——CLI 无在线判定）。
+pub fn org_service(db: &db_core::Database) -> authz::OrgService {
+    let cache = std::sync::Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
+    authz::OrgService::new(
+        db.clone(),
+        std::sync::Arc::new(authz::GrantsBook::new(db.clone(), cache)),
+    )
+}
+
+/// 首次部署引导（幂等可重入，§5.3）：首租户（内置角色播种）+ perm_items 种子（只补
+/// 缺失的码）+ 首管理员（argon2id）并设为租户管理员与默认团队的团队管理员。
 pub async fn run_bootstrap(
     db: &db_core::Database,
     username: &str,
@@ -39,47 +48,23 @@ pub async fn run_bootstrap(
     if username.is_empty() || password.len() < 8 {
         return Err(AppError::Invalid("用户名非空且口令至少 8 位".into()));
     }
-    // ① 首租户（存在即复用——幂等语义的关键：不产生第二租户）
+    let org = org_service(db);
+    // ① 首租户（存在即复用——幂等语义的关键：不产生第二租户）。新建经 OrgService
+    //    （建租户 + 内置角色播种同事务）；已存在的租户补齐内置角色（幂等）。
     let existing_tenant = db_entities::tenants::Entity::find()
         .one(db.conn())
         .await
         .map_err(db_err)?;
     let tenant_id = match existing_tenant {
-        Some(t) => t.id,
-        None => {
-            let id = Uuid::now_v7();
-            db_entities::tenants::ActiveModel {
-                id: Set(id),
-                name: Set("default".into()),
-                brand_ref: Set(None),
-                created_at: Set(chrono::Utc::now()),
-            }
-            .insert(db.conn())
-            .await
-            .map_err(db_err)?;
-            id
+        Some(t) => {
+            org.ensure_tenant_roles(t.id).await?;
+            t.id
         }
+        None => org.init_tenant("default", None).await?.id,
     };
-    // ② perm_items 种子：缺失才插入（版本升级追加不改既有行，§5.3）；
-    //    V1 权限码扁平（无父子），parent_id 统一 None。
-    for code in authz::perms::ALL {
-        let exists = db_entities::perm_items::Entity::find()
-            .filter(db_entities::perm_items::Column::Code.eq(*code))
-            .one(db.conn())
-            .await
-            .map_err(db_err)?;
-        if exists.is_none() {
-            db_entities::perm_items::ActiveModel {
-                id: Set(Uuid::now_v7()),
-                code: Set((*code).to_string()),
-                parent_id: Set(None),
-            }
-            .insert(db.conn())
-            .await
-            .map_err(db_err)?;
-        }
-    }
-    // ③ 首管理员（已有任何未删管理员即幂等跳过）+ 超管角色 + 绑定
+    // ② perm_items 种子：只补缺失的码、纠正类别，不改既有行（§5.3）。
+    authz::perms::seed_perm_items(db.conn()).await?;
+    // ③ 首管理员（已有任何未删管理员即幂等跳过）+ 租户管理员 / 团队管理员身份
     let existing_admin = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::IsAdmin.eq(true))
         .filter(db_entities::users::Column::DeletedAt.is_null())
@@ -109,32 +94,7 @@ pub async fn run_bootstrap(
             .insert(db.conn())
             .await
             .map_err(db_err)?;
-            // 超管角色：全权限码 + 绑定
-            let role_id = Uuid::now_v7();
-            db_entities::roles::ActiveModel {
-                id: Set(role_id),
-                tenant_id: Set(tenant_id),
-                code: Set("superadmin".into()),
-            }
-            .insert(db.conn())
-            .await
-            .map_err(db_err)?;
-            for code in authz::perms::ALL {
-                db_entities::role_permissions::ActiveModel {
-                    role_id: Set(role_id),
-                    perm_code: Set((*code).to_string()),
-                }
-                .insert(db.conn())
-                .await
-                .map_err(db_err)?;
-            }
-            db_entities::user_roles::ActiveModel {
-                user_id: Set(user_id),
-                role_id: Set(role_id),
-            }
-            .insert(db.conn())
-            .await
-            .map_err(db_err)?;
+            org.grant_tenant_admin(tenant_id, user_id, user_id).await?;
             Ok(BootstrapReport {
                 tenant_id,
                 admin_user_id: user_id,
@@ -150,8 +110,8 @@ pub async fn run_migrate(db: &db_core::Database) -> AppResult<()> {
 
 // ---- 用户管理 ----
 
-/// 新建普通用户（argon2id；不与本租户既有 username 冲突校验由 UNIQUE(tenant_id, username)
-/// 兜底——撞名报 DB_CONSTRAINT）。
+/// 新建普通用户并加入租户（基础角色 `tenant_member`；与本租户既有 username 的冲突由
+/// UNIQUE(tenant_id, username) 兜底——撞名报 DB_CONSTRAINT）。
 pub async fn user_add(
     db: &db_core::Database,
     tenant_id: Uuid,
@@ -175,6 +135,10 @@ pub async fn user_add(
     .insert(db.conn())
     .await
     .map_err(db_err)?;
+    // 建号即加入租户（CLI 无操作人上下文，创建人记为新用户自己）
+    org_service(db)
+        .add_tenant_member(tenant_id, id, authz::perms::TENANT_MEMBER, id)
+        .await?;
     Ok(id)
 }
 
@@ -199,7 +163,8 @@ pub async fn user_list(db: &db_core::Database, tenant_id: Uuid) -> AppResult<Vec
         .collect())
 }
 
-/// enable=false 走软删（username 迁 deleted_username 置 NULL，规范 12）。
+/// enable=false 走软删（username 迁 deleted_username 置 NULL，规范 12），并先清除该用户
+/// 的全部成员关系（它若是某租户最后一个租户管理员会被拒）。
 pub async fn user_set_enabled(
     db: &db_core::Database,
     tenant_id: Uuid,
@@ -213,6 +178,9 @@ pub async fn user_set_enabled(
         .await
         .map_err(db_err)?
         .ok_or(AppError::NotFound)?;
+    if !enable {
+        org_service(db).remove_user_everywhere(m.id).await?;
+    }
     // 预取软删双列原值再改（ActiveValue::take 需 &mut，链式临时值写法编译不过）
     let (username_v, deleted_username_v) = (m.username.clone(), m.deleted_username.clone());
     let mut am = m.into_active_model();
@@ -295,10 +263,17 @@ pub async fn mcp_import(db: &db_core::Database, tenant_id: Uuid, path: &str) -> 
         std::sync::Arc::new(util_crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(std::sync::Arc::new(kv_memory::MemoryPubSub::new(64))); // CLI 场景广播无订阅者，仅满足构造
     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
+    // 归属租户的默认团队，属主取团队创建人（CLI 无操作人上下文；`--team` 随
+    // 团队参数上线后由调用方指定）
+    let org = org_service(db);
+    let team = org.default_team(tenant_id).await?;
+    let (team_id, owner) = (team.id, team.created_by);
     let mut n = 0;
     for item in items {
         svc.upsert(
             tenant_id,
+            team_id,
+            owner,
             mcp_admin::McpServerInput {
                 slug: item.slug,
                 transport: item.transport,

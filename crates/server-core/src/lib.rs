@@ -280,6 +280,8 @@ pub(crate) struct DomainServices {
     pub bus: bus::EventBus,
     pub auth: Arc<authn::AuthService>,
     pub authz: Arc<authz::GrantsBook>,
+    /// 组织管理服务（租户 / 团队 / 成员 / 角色）：http-api 解析归属团队、管理面写入经此。
+    pub org: Arc<authz::OrgService>,
     pub sessions: Arc<session::SessionService>,
     pub agent: Arc<agent::AgentService>,
     pub approval_gate: Arc<approval::ApprovalGateImpl>,
@@ -353,6 +355,10 @@ pub(crate) async fn build_domain_services(
         util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
     ));
     let authz = Arc::new(authz::GrantsBook::new(db.as_ref().clone(), cache.clone()));
+    let org = Arc::new(authz::OrgService::new(
+        db.as_ref().clone(),
+        authz.clone(),
+    ));
     // TranscriptStore 不可 Clone（测试夹具同款惯例：各消费方独立构造，local 后端同
     // 根目录语义等价）
     let sessions = Arc::new(session::SessionService::new(
@@ -704,6 +710,7 @@ pub(crate) async fn build_domain_services(
         bus,
         auth,
         authz,
+        org,
         sessions,
         agent,
         approval_gate,
@@ -781,6 +788,7 @@ pub(crate) fn assemble_http_state(
         bus: ds.bus.clone(),
         auth: ds.auth.clone(),
         authz: ds.authz.clone(),
+        org: ds.org.clone(),
         sessions: ds.sessions.clone(),
         // Inner.transcript 独立构造（TranscriptStore 不可 Clone，同上惯例）
         transcript: transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
@@ -3995,7 +4003,6 @@ mod tests {
             inner: Arc::new(registry),
             gate,
         };
-        use adk_core::Tool as _;
         use adk_core::Toolset as _;
         // 名册内：Ask 挂卡（无规则无 standing → confirmation_pending）
         for (tool_name, call, fired) in [
@@ -4170,7 +4177,6 @@ mod tests {
                 util_redact::Redactor::new(),
             )),
         };
-        use adk_core::Tool as _;
         use adk_core::Toolset as _;
         let ctx = AskCtx::new(uuid::Uuid::now_v7(), uuid::Uuid::now_v7(), "call-decls");
         let tools = ts
@@ -4675,6 +4681,20 @@ mod tests {
             db.clone(),
             transcript::TranscriptStore::new(db.clone(), mk_store()),
         ));
+        // 会话自组织基座迁移起归属团队：sessions.create 的 fallback_team 需要
+        // 租户已有 teams 行——先补默认团队。
+        let team = uuid::Uuid::now_v7();
+        db_entities::teams::ActiveModel {
+            id: sea_orm::Set(team),
+            tenant_id: sea_orm::Set(tenant),
+            name: sea_orm::Set("默认团队".into()),
+            created_by: sea_orm::Set(owner),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            archived_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed teams 失败：{e}"));
         sessions
             .create(adk_session::CreateRequest {
                 app_name: tenant.to_string(),
@@ -4689,6 +4709,8 @@ mod tests {
         // 可解析的模型行（DbModelSource 全租户三级解析，seed 默认模型即可）
         let provider_id = uuid::Uuid::now_v7();
         let model_id = uuid::Uuid::now_v7();
+        // 供应商行自组织基座迁移起挂团队（team_id/owner_user_id NOT NULL FK）——
+        // 复用上方默认团队，可见性团队共享。
         let sealed = util_crypto::envelope::seal(
             &[7u8; 32],
             b"sk-probe",
@@ -4704,6 +4726,9 @@ mod tests {
             api_key_enc: sea_orm::Set(Some(sealed)),
             key_suffix: sea_orm::Set(None),
             enabled: sea_orm::Set(true),
+            team_id: sea_orm::Set(team),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+            owner_user_id: sea_orm::Set(owner),
         }
         .insert(db.conn())
         .await

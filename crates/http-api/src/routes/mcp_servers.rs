@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::routes::require_perm;
+use crate::routes::{default_team, require_perm};
 use crate::state::{AppState, Auth};
 
 /// mcp feature 关闭时域服务类型不存在，恒 None（端点全量 404）。
@@ -76,7 +76,14 @@ pub async fn create(
         headers: body.headers,
         enabled: body.enabled.unwrap_or(true),
     };
-    match svc.upsert(p.tenant_id, input).await {
+    let team_id = match default_team(&state, p.tenant_id).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match svc
+        .upsert(p.tenant_id, team_id, p.user_id, input)
+        .await
+    {
         Ok(id) => ok_json(serde_json::json!({ "id": id.to_string() })),
         Err(e) => error_response(e, &new_trace_id()),
     }

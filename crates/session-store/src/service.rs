@@ -26,6 +26,11 @@ use crate::state::MemState;
 /// sessions.settings 的保留键：初始 state（wire::SessionSettings 不暴露该键）。
 pub const INITIAL_STATE_KEY: &str = "adk:state";
 
+/// `CreateRequest.state` 的保留键：会话所属团队（UUID 字符串）。adk 线的建会话请求
+/// 没有团队形参，团队经初始 state 传入（子代理宿主用它把子会话归到父会话的团队）；
+/// 本键落库前摘除，不进会话 state。未携带时见 [`DbSessionService::fallback_team`]。
+pub const TEAM_STATE_KEY: &str = "adk:team_id";
+
 /// 全量读取事件的 limit 上限。不得用 u64::MAX：SQLite 绑定参数时 u64→i64 转换
 /// 失败会 panic（sea-query-sqlx BigUnsigned 分支）；i64::MAX 语义等同"无上限"且三库安全。
 const ALL_EVENTS_LIMIT: u64 = i64::MAX as u64;
@@ -57,6 +62,23 @@ pub struct DbSessionService {
     /// 的行 agent_path 落标注值，供回放按来源过滤。Mutex 锁窗口仅取值/写值，
     /// 无跨 await。
     annotations: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, String>>,
+}
+
+/// 初始 state 里的团队键取值：UUID 字符串。
+fn team_from_state(value: &serde_json::Value) -> AppResult<Uuid> {
+    value
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| AppError::Invalid(format!("state.{TEAM_STATE_KEY} 须为团队 UUID")))
+}
+
+/// 摘除团队键后的初始 state（团队不是会话 state 的一部分）。
+fn without_team(state: &HashMap<String, serde_json::Value>) -> HashMap<String, serde_json::Value> {
+    state
+        .iter()
+        .filter(|(k, _)| k.as_str() != TEAM_STATE_KEY)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// AppError → AdkError 服务面粗映射（Session 组件；NotFound 优先于 Forbidden，
@@ -128,6 +150,38 @@ impl DbSessionService {
         let sid = parse_session_key(session_id)
             .map_err(|_| AppError::Invalid("session_id 必须是 UUID 或 subagent-{{uuid}}".into()))?;
         Ok((tenant, owner, sid))
+    }
+
+    /// 框架线未携带团队时的归属：属主在该租户最早加入的团队；属主不在任何团队时
+    /// 取租户最早的未归档团队。用户会话由 http-api 建会话路径显式给团队，不走这里；
+    /// 本规则只服务没有团队上下文的框架侧建会话（goal 的 get-or-create 等）。
+    async fn fallback_team(&self, tenant: Uuid, owner: Uuid) -> AppResult<Uuid> {
+        let teams = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tenant))
+            .filter(db_entities::teams::Column::ArchivedAt.is_null())
+            .order_by_asc(db_entities::teams::Column::CreatedAt)
+            .order_by_asc(db_entities::teams::Column::Id)
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        let as_member = db_entities::team_members::Entity::find()
+            .filter(db_entities::team_members::Column::UserId.eq(owner))
+            .filter(
+                db_entities::team_members::Column::TeamId
+                    .is_in(teams.iter().map(|t| t.id).collect::<Vec<_>>()),
+            )
+            .order_by_asc(db_entities::team_members::Column::CreatedAt)
+            .order_by_asc(db_entities::team_members::Column::TeamId)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        if let Some(m) = as_member {
+            return Ok(m.team_id);
+        }
+        teams
+            .first()
+            .map(|t| t.id)
+            .ok_or_else(|| AppError::Invalid("租户下没有可用团队，无法建会话".into()))
     }
 
     /// sessions 行 + transcript 事件 → Box<dyn Session>（state 重放）。
@@ -215,7 +269,12 @@ impl SessionService for DbSessionService {
         // 子代理子会话标记（列表过滤键，随行持久稳态）：spawn 产生的内部会话
         // （session_id 带 subagent- 前缀）不进用户会话列表——origin 写进 settings
         // （json_extract 过滤，零 migration）
-        let mut settings = serde_json::json!({ INITIAL_STATE_KEY: req.state });
+        let team_id = match req.state.get(TEAM_STATE_KEY) {
+            // 显式指定（子会话继承父会话的团队）：非法值直接拒绝，不静默兜底
+            Some(v) => team_from_state(v).map_err(app_err)?,
+            None => self.fallback_team(tenant, owner).await.map_err(app_err)?,
+        };
+        let mut settings = serde_json::json!({ INITIAL_STATE_KEY: without_team(&req.state) });
         if req
             .session_id
             .as_deref()
@@ -227,6 +286,9 @@ impl SessionService for DbSessionService {
             id: sea_orm::ActiveValue::Set(sid),
             tenant_id: sea_orm::ActiveValue::Set(tenant),
             owner_user_id: sea_orm::ActiveValue::Set(owner),
+            team_id: sea_orm::ActiveValue::Set(team_id),
+            // 框架线建的会话一律私有（可见性只由 http-api 建会话路径显式给出）
+            visibility: sea_orm::ActiveValue::Set(db_entities::sessions::VISIBILITY_PRIVATE),
             title: sea_orm::ActiveValue::Set(None),
             model_id: sea_orm::ActiveValue::Set(None),
             settings: sea_orm::ActiveValue::Set(Some(settings)),

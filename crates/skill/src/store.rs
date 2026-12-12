@@ -38,15 +38,17 @@ pub(super) async fn find_by_id(
         .map_err(db_err)
 }
 
-/// 按租户 + slug 查行（create 的 UNIQUE(tenant_id, slug) 幂等前置——裸约束冲突
-/// 会以 Database 错误浮出，先查转 Conflict 更贴管理面语义）。
+/// 按租户 + 团队 + slug 查行（create 的 UNIQUE(team_id, slug) 幂等前置——裸约束
+/// 冲突会以 Database 错误浮出，先查转 Conflict 更贴管理面语义）。
 pub(super) async fn find_by_slug(
     db: &db_core::Database,
     tenant_id: Uuid,
+    team_id: Uuid,
     slug: &str,
 ) -> AppResult<Option<db_entities::skills::Model>> {
     db_entities::skills::Entity::find()
         .filter(db_entities::skills::Column::TenantId.eq(tenant_id))
+        .filter(db_entities::skills::Column::TeamId.eq(team_id))
         .filter(db_entities::skills::Column::Slug.eq(slug))
         .one(db.conn())
         .await

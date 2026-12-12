@@ -303,19 +303,33 @@ impl PlatformSubagentHost {
     }
 
     /// 子会话 get-or-create（goal lifecycle ensure_session 同款：create +
-    /// `session.already_exists` 容忍——子会话冲突读回即既有会话）。
+    /// `session.already_exists` 容忍——子会话冲突读回即既有会话）。子会话归入父会话
+    /// 的团队：launch 登记晚于建会话，session-store 无法按登记反查，团队经初始
+    /// state 的保留键传递；父会话行不存在（无持久父会话的形态）则不携带，由
+    /// session-store 按属主团队兜底。
     async fn ensure_session(
         &self,
         parent: &SubagentParent,
         session_id: &str,
     ) -> adk_core::Result<()> {
+        let mut state = HashMap::new();
+        if let (Ok(tenant), Ok(parent_session)) =
+            (Uuid::parse_str(&parent.app_name), Uuid::parse_str(&parent.session_id))
+            && let Some(team) = self
+                .launches
+                .session_team(tenant, parent_session)
+                .await
+                .map_err(store_adk)?
+        {
+            state.insert(session_store::TEAM_STATE_KEY.to_string(), json!(team));
+        }
         match self
             .sessions
             .create(CreateRequest {
                 app_name: parent.app_name.clone(),
                 user_id: parent.user_id.clone(),
                 session_id: Some(session_id.to_string()),
-                state: Default::default(),
+                state,
             })
             .await
         {

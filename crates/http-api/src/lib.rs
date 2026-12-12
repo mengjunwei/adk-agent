@@ -217,11 +217,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         )
         // 审计检索（audit:read；查询挂点接通归 Task 13，当前 404 兜底）
         .route("/api/audit-logs", get(routes::audit_logs::list))
-        // 管理面（org:manage / tenant:manage 门控）
-        .route(
-            "/api/org-units",
-            get(routes::admin::list_org_units).post(routes::admin::create_org_unit),
-        )
+        // 管理面（member / role / tenant:manage 门控；写入经 OrgService）
         .route(
             "/api/roles",
             get(routes::admin::list_roles).post(routes::admin::create_role),
@@ -241,10 +237,6 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         .route(
             "/api/tenants",
             get(routes::admin::list_tenants).post(routes::admin::create_tenant),
-        )
-        .route(
-            "/api/grants",
-            get(routes::admin::list_grants).post(routes::admin::create_grant),
         )
         // 只读权限码树（登录即可读；无写路径）
         .route("/api/perm-tree", get(routes::admin::perm_tree))
