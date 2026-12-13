@@ -202,6 +202,21 @@ async fn bootstrap_creates_platform_admin_with_memberships() {
         1,
         "引导管理员恰有一个默认团队成员行：{team_member:?}"
     );
+    // 默认项目行（P2 决策①必选语义：团队建成即带「默认项目」——会话永远有处可挂）
+    let default_project = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::Name.eq(authz::tenant_team::DEFAULT_PROJECT_NAME))
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查默认项目失败: {e}"));
+    assert_eq!(
+        default_project.len(),
+        1,
+        "bootstrap 必须为默认团队播种恰好一个默认项目：{default_project:?}"
+    );
+    assert_eq!(
+        default_project[0].team_id, team_member[0].team_id,
+        "默认项目挂默认团队"
+    );
     // 幂等：二次 bootstrap 不建号、不产生第二租户
     let r2 = run_bootstrap(&db, "root-admin", "pw123456")
         .await

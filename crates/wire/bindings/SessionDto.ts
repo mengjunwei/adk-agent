@@ -9,4 +9,9 @@ visibility: number, ownerUserId: string,
 /**
  * 观察者相对本会话的关系："owner" | "admin" | "editor" | "viewer" | ""
  */
-myRelation: string, };
+myRelation: string, 
+/**
+ * 所属项目（P2 决策①必选语义：每会话必挂——存量经迁移回填团队默认项目）。
+ * `#[serde(default)]` 保旧客户端反序列化兼容；纯 REST 增量不 bump PROTOCOL_VERSION。
+ */
+projectId: string, };

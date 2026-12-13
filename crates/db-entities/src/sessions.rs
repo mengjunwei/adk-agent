@@ -39,6 +39,9 @@ pub struct Model {
     pub team_id: Uuid,
     /// 1 团队 / 2 私有（SMALLINT+CHECK 迁移建；会话默认 2）
     pub visibility: i16,
+    /// 所属项目（FK→projects，迁移建 Restrict；**必选语义**——P2 决策①，存量经
+    /// 迁移回填团队默认项目）。goals 经本列 join 派生项目归属（不加列）。
+    pub project_id: Uuid,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

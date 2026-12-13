@@ -61,6 +61,22 @@ async fn org_entities_roundtrip() {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("插入 teams 失败: {e}"));
+    // 默认项目行（sessions.project_id 必选语义 FK 父行）
+    let project = Uuid::now_v7();
+    db_entities::projects::ActiveModel {
+        id: Set(project),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("默认项目".into()),
+        description: Set(None),
+        created_by: Set(user),
+        archived_at: Set(None),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入 projects 失败: {e}"));
     let got = db_entities::teams::Entity::find_by_id(team)
         .one(db.conn())
         .await
@@ -169,6 +185,7 @@ async fn org_entities_roundtrip() {
         archived_at: Set(None),
         team_id: Set(team),
         visibility: Set(2),
+        project_id: Set(project),
     }
     .insert(db.conn())
     .await

@@ -135,7 +135,23 @@ async fn read_denies_other_user_without_admin() {
 async fn store_with_session_mounts_and_delete_roundtrips() {
     // 挂载 None 成功（FK 链路）+ delete 行先删后对象删（读回 NotFound）
     let (svc, tenant, owner, db, team) = setup_full().await;
-    // FK 父行 sessions：挂载 None 的归属链路
+    // FK 父行 projects（必选语义）+ sessions：挂载链路
+    let project_id = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    db_entities::projects::ActiveModel {
+        id: sea_orm::Set(project_id),
+        tenant_id: sea_orm::Set(tenant),
+        team_id: sea_orm::Set(team),
+        name: sea_orm::Set("默认项目".into()),
+        description: sea_orm::Set(None),
+        created_by: sea_orm::Set(owner),
+        archived_at: sea_orm::Set(None),
+        created_at: sea_orm::Set(now),
+        updated_at: sea_orm::Set(now),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 projects 行失败: {e}"));
     let session_id = Uuid::now_v7();
     db_entities::sessions::ActiveModel {
         id: sea_orm::Set(session_id),
@@ -143,6 +159,7 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
         owner_user_id: sea_orm::Set(owner),
         team_id: sea_orm::Set(team),
         visibility: sea_orm::Set(2),
+        project_id: sea_orm::Set(project_id),
         title: sea_orm::Set(Some("挂载目标".into())),
         model_id: sea_orm::Set(None),
         settings: sea_orm::Set(None),

@@ -33,6 +33,7 @@ fn temp_file_url(tag: &str) -> String {
 const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 const USER: &str = "22222222-2222-2222-2222-222222222222";
 /// 默认团队（会话归属域；sessions.team_id NOT NULL FK→teams）。
+const PROJECT: &str = "70000000-0000-7000-8000-000000000001";
 const TEAM: &str = "33333333-3333-3333-3333-333333333333";
 const TS: &str = "2026-12-06T00:00:00Z";
 
@@ -80,8 +81,23 @@ async fn seed_goal_row(conn: &sea_orm::DatabaseConnection, session: Uuid) -> Uui
             ],
         ),
         (
-            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, last_active_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            // 默认项目行（sessions.project_id 必选语义 FK 父行——NOT EXISTS 幂等）
+            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+             archived_at, created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+            vec![
+                Value::Uuid(Some(uid(PROJECT))),
+                Value::Uuid(Some(tenant)),
+                Value::Uuid(Some(uid(TEAM))),
+                Value::Uuid(Some(user)),
+                Value::String(Some(TS.into())),
+                Value::String(Some(TS.into())),
+                Value::String(Some(TS.into())),
+            ],
+        ),
+        (
+            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, last_active_at, created_at, updated_at, project_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'))",
             vec![
                 Value::Uuid(Some(session)),
                 Value::Uuid(Some(tenant)),
@@ -92,6 +108,7 @@ async fn seed_goal_row(conn: &sea_orm::DatabaseConnection, session: Uuid) -> Uui
                 Value::String(Some(TS.into())),
                 Value::String(Some(TS.into())),
                 Value::String(Some(TS.into())),
+                Value::Uuid(Some(uid(TEAM))),
             ],
         ),
         (

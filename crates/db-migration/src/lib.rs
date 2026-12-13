@@ -11,6 +11,7 @@ pub mod m20261208_000001_approval_pending;
 pub mod m20261208_000002_goal_time;
 pub mod m20261210_000001_event_kind_range;
 pub mod m20261212_000001_org_rbac;
+pub mod m20261214_000001_projects;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -33,6 +34,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261210_000001_event_kind_range::Migration),
             // 组织与权限基座：teams/成员表、资源表挂团队、权限目录与内置角色播种
             Box::new(m20261212_000001_org_rbac::Migration),
+            // 项目域：projects 表 + sessions 可空挂点 + 权限目录 30→33 + 内置角色存量补码
+            Box::new(m20261214_000001_projects::Migration),
         ]
     }
 }

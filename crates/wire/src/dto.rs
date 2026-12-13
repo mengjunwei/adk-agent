@@ -65,6 +65,10 @@ pub struct SessionDto {
     pub owner_user_id: String,
     /// 观察者相对本会话的关系："owner" | "admin" | "editor" | "viewer" | ""
     pub my_relation: String,
+    /// 所属项目（P2 决策①必选语义：每会话必挂——存量经迁移回填团队默认项目）。
+    /// `#[serde(default)]` 保旧客户端反序列化兼容；纯 REST 增量不 bump PROTOCOL_VERSION。
+    #[serde(default)]
+    pub project_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -74,6 +78,10 @@ pub struct SessionPatch {
     pub title: Option<String>,
     pub model_id: Option<String>,
     pub settings: Option<serde_json::Value>,
+    /// 项目换挂（P2 决策①必选语义：只能换挂，摘除语义消失）。None/缺失 = 不动；
+    /// Some(uuid) = 换挂目标项目（目标不存在/异团队 → 404 防探测，路由层校验）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// 会话级运行设置覆盖项（JSON 形态即 SessionPatch.settings 的结构化定义，供前端设置页读写）。
@@ -648,4 +656,24 @@ pub struct GrantEntry {
 #[ts(export, rename_all = "camelCase")]
 pub struct VisibilityBody {
     pub visibility: i16,
+}
+
+// ---- 项目域（P2 项目域批 2；纯 REST 无 SSE 变体——PROTOCOL_VERSION 不动） ----
+
+/// 项目投影（projects 表行）。归档 = archived_at（软删，V1 无硬删）；同团队名唯一
+/// （UNIQUE(team_id, name)）、跨团队同名天然隔离。
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ProjectDto {
+    pub id: String,
+    pub tenant_id: String,
+    pub team_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub created_by: String,
+    /// 归档时间（RFC3339；None = 未归档）
+    pub archived_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }

@@ -44,6 +44,7 @@ fn session_dto_roundtrips_camel_case() {
         visibility: 1,
         owner_user_id: "u-1".into(),
         my_relation: "owner".into(),
+        project_id: String::new(),
     };
     let json = serde_json::to_value(&dto).unwrap_or_default();
     assert_eq!(json["modelId"], "m-1");
@@ -300,6 +301,7 @@ fn session_dto_carries_org_fields() {
         visibility: 1,
         owner_user_id: "u-1".into(),
         my_relation: "owner".into(),
+        project_id: String::new(),
     };
     let json = serde_json::to_value(&dto).unwrap_or_default();
     assert_eq!(json["teamId"], "team-1");

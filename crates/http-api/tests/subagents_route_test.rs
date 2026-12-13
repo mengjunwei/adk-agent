@@ -62,12 +62,14 @@ async fn insert_session_row(
 ) -> Uuid {
     let now = chrono::Utc::now();
     let team = db_entities::fixtures::seed_team(conn, tenant, owner).await;
+    let project = db_entities::fixtures::seed_project(conn, tenant, team, owner).await;
     let row = db_entities::sessions::ActiveModel {
         id: Set(id),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project),
         title: Set(Some("subagent 路由测试会话".into())),
         model_id: Set(None),
         settings: Set(None),

@@ -57,6 +57,24 @@ fn empty_req(method: Method, url: &str, token: Option<&str>) -> Request<Body> {
 }
 
 /// 登录取 access token（夹具用户 tester/pw123456），返回 "Bearer {jwt}"。
+/// 团队默认项目行（sessions.projectId 必填的 POST 用例共用；tenant 从 team 行反查）。
+async fn seed_team_project(st: &http_api::state::AppState, team: uuid::Uuid) -> uuid::Uuid {
+    let team_row = db_entities::teams::Entity::find_by_id(team)
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具团队应存在"));
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    db_entities::fixtures::seed_project(st.db.conn(), team_row.tenant_id, team, tester.id).await
+}
+
 async fn login_token(app: &axum::Router) -> String {
     let resp = send(
         app,
@@ -305,7 +323,7 @@ async fn refresh_rotation_then_logout_revokes() {
 
 #[tokio::test]
 async fn sessions_crud_two_phase_delete() {
-    let (app, _, _, team) = app().await;
+    let (app, st, _, team) = app().await;
     let token = login_token(&app).await;
     let list_url = format!("/api/teams/{team}/sessions");
     let resp = send(
@@ -314,7 +332,10 @@ async fn sessions_crud_two_phase_delete() {
             Method::POST,
             &list_url,
             Some(&token),
-            r#"{"title":"测试","source":2}"#.into(),
+            format!(
+                r#"{{"title":"测试","source":2,"projectId":"{}"}}"#,
+                seed_team_project(&st, team).await
+            ),
         ),
     )
     .await;
@@ -389,6 +410,7 @@ async fn sessions_crud_two_phase_delete() {
 #[tokio::test]
 async fn run_sse_end_to_end_with_mock_llm() {
     let (mut st, _tenant, team) = http_api::test_support::minimal_state().await;
+    let sse_project = seed_team_project(&st, team).await;
     st.inject_mock_agent(http_api::test_support::mock_agent_echo(
         st.db.clone(),
         st.test_storage
@@ -396,7 +418,7 @@ async fn run_sse_end_to_end_with_mock_llm() {
             .unwrap_or_else(|| panic!("夹具必须持有测试存储")),
         st.approval.clone(), // Option：None 时 mock 以无审批模式构造
     ));
-    let app = http_api::build_router(st);
+    let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
     let resp = send(
         &app,
@@ -404,7 +426,7 @@ async fn run_sse_end_to_end_with_mock_llm() {
             Method::POST,
             &format!("/api/teams/{team}/sessions"),
             Some(&token),
-            r#"{"title":"sse"}"#.into(),
+            format!(r#"{{"title":"sse","projectId":"{sse_project}"}}"#),
         ),
     )
     .await;
@@ -494,9 +516,10 @@ async fn approve_by_call_id_closes_release_loop() {
     let owner = uuid::Uuid::parse_str(json["data"]["user"]["id"].as_str().unwrap_or_default())
         .ok()
         .unwrap_or_else(|| panic!("me 端点必须返回合法 userId"));
+    let project = db_entities::fixtures::seed_project(st.db.conn(), tenant, team, owner).await;
     let sid = st
         .sessions
-        .create(tenant, team, owner, Some("审批闭环"), None, 1)
+        .create(tenant, team, owner, Some("审批闭环"), None, 1, project)
         .await
         .unwrap_or_else(|e| panic!("造会话失败: {e}"));
 
@@ -628,9 +651,10 @@ async fn approve_and_ask_answer_ownership_filter() {
         .flatten()
         .unwrap_or_else(|| panic!("夹具用户 tester 应存在"))
         .id;
+    let project = db_entities::fixtures::seed_project(st.db.conn(), tenant, team, tester_id).await;
     let sid = st
         .sessions
-        .create(tenant, team, tester_id, Some("归属过滤"), None, 1)
+        .create(tenant, team, tester_id, Some("归属过滤"), None, 1, project)
         .await
         .unwrap_or_else(|e| panic!("造会话失败: {e}"));
 
@@ -832,7 +856,7 @@ async fn uploads_and_proxy_read_roundtrip() {
 
 #[tokio::test]
 async fn steer_and_cancel_without_active_run() {
-    let (app, _, _, team) = app().await;
+    let (app, st, _, team) = app().await;
     let token = login_token(&app).await;
     let resp = send(
         &app,
@@ -840,7 +864,10 @@ async fn steer_and_cancel_without_active_run() {
             Method::POST,
             &format!("/api/teams/{team}/sessions"),
             Some(&token),
-            r#"{"title":"x"}"#.into(),
+            format!(
+                r#"{{"title":"x","projectId":"{}"}}"#,
+                seed_team_project(&st, team).await
+            ),
         ),
     )
     .await;
@@ -875,11 +902,12 @@ async fn audit_middleware_records_writes() {
     let (st, tenant, team) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
+    let project = seed_team_project(&st, team).await;
     let create = json_req(
         Method::POST,
         &format!("/api/teams/{team}/sessions"),
         Some(&token),
-        r#"{"title":"a"}"#.into(),
+        format!(r#"{{"title":"a","projectId":"{project}"}}"#),
     );
     let resp = send(&app, create).await;
     // 中间件链路：写请求经审计中间件（记录器缺席时 Noop 不落行），响应链路不受影响
@@ -1005,6 +1033,7 @@ async fn cross_owner_session_read_and_update_denied() {
     let app = http_api::build_router(st.clone());
     let alice = seed_plain_user(&st, tenant, "alice-ow").await;
     let bob = seed_plain_user(&st, tenant, "bob-ow").await;
+    let project = db_entities::fixtures::seed_project(st.db.conn(), tenant, team_var, alice).await;
     let alice_token = format!("Bearer {}", sign_access_token(alice));
     let bob_token = format!("Bearer {}", sign_access_token(bob));
     // alice 创建会话（team_member 码面：session:create 由 seed_plain_user 成员行来）
@@ -1014,7 +1043,7 @@ async fn cross_owner_session_read_and_update_denied() {
             Method::POST,
             &format!("/api/teams/{team_var}/sessions"),
             Some(&alice_token),
-            r#"{"title":"alice 的会话"}"#.into(),
+            format!(r#"{{"title":"alice 的会话","projectId":"{project}"}}"#),
         ),
     )
     .await;
@@ -1042,7 +1071,7 @@ async fn cross_owner_session_read_and_update_denied() {
             Method::PATCH,
             &format!("/api/sessions/{id}"),
             Some(&bob_token),
-            r#"{"title":"越权篡改"}"#.into(),
+            format!(r#"{{"title":"越权篡改","projectId":"{project}"}}"#),
         ),
     )
     .await;
@@ -1172,7 +1201,10 @@ async fn concurrent_second_run_conflicts_409() {
             Method::POST,
             &format!("/api/teams/{team}/sessions"),
             Some(&token),
-            r#"{"title":"409"}"#.into(),
+            format!(
+                r#"{{"title":"409","projectId":"{}"}}"#,
+                seed_team_project(&st, team).await
+            ),
         ),
     )
     .await;
@@ -1337,6 +1369,25 @@ async fn pairing_first_run_bootstraps_local_org() {
             .unwrap_or_else(|e| panic!("查租户成员失败: {e}"))
             .is_none(),
         "local-user 双级成员关系在位"
+    );
+    // 配对首启默认项目在位（P2 决策①必选语义 + 决策②重裁：TC-BOOT-02 增格）——
+    // 按配对新建的实际团队查（夹具旧 team 行已被本测试删除）
+    let member_team = db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.eq(local_user.id))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查团队成员失败: {e}"))
+        .unwrap_or_else(|| panic!("local-user 应有团队成员行"))
+        .team_id;
+    let default_project = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.eq(member_team))
+        .filter(db_entities::projects::Column::Name.eq("默认项目"))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查默认项目失败: {e}"));
+    assert!(
+        default_project.is_some(),
+        "pairing 首启必须为默认团队播种默认项目"
     );
     let _ = team;
 }

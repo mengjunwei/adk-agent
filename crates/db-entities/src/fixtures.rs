@@ -85,3 +85,38 @@ pub async fn seed_team<C: ConnectionTrait>(conn: &C, tenant: Uuid, owner: Uuid) 
     .unwrap_or_else(|e| panic!("夹具插入 teams 失败：{e}"));
     team
 }
+
+/// 团队的默认项目行（必选语义 FK 父行；查或建——同用例多次造会话共用）。
+pub async fn seed_project<C: ConnectionTrait>(
+    conn: &C,
+    tenant: Uuid,
+    team: Uuid,
+    owner: Uuid,
+) -> Uuid {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    if let Some(existing) = crate::projects::Entity::find()
+        .filter(crate::projects::Column::TeamId.eq(team))
+        .filter(crate::projects::Column::Name.eq("默认项目"))
+        .one(conn)
+        .await
+        .unwrap_or_else(|e| panic!("夹具查询 projects 失败：{e}"))
+    {
+        return existing.id;
+    }
+    let project = Uuid::now_v7();
+    crate::projects::ActiveModel {
+        id: Set(project),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("默认项目".into()),
+        description: Set(None),
+        created_by: Set(owner),
+        archived_at: Set(None),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 projects 失败：{e}"));
+    project
+}

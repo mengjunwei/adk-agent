@@ -10,6 +10,7 @@ const TEAM_ID: &str = "66666666-6666-6666-6666-666666666666";
 const SESSION_ID: &str = "33333333-3333-3333-3333-333333333333";
 const GOAL_ID: &str = "44444444-4444-4444-4444-444444444444";
 const GOAL_ID_2: &str = "55555555-5555-5555-5555-555555555555";
+const PROJECT_ID: &str = "60000000-0000-0000-0000-000000000001";
 const TS: &str = "2026-12-06T00:00:00Z";
 
 async fn setup_migrated_db() -> DatabaseConnection {
@@ -38,9 +39,14 @@ async fn seed_parent_rows(db: &DatabaseConnection) {
             "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
              VALUES ('{TEAM_ID}', '{TENANT_ID}', 'goal-test-team', '{USER_ID}', '{TS}');"
         ),
+        // 默认项目行（sessions.project_id 必选语义 FK 父行）
         format!(
-            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, source, last_active_at, created_at, updated_at) \
-             VALUES ('{SESSION_ID}', '{TENANT_ID}', '{USER_ID}', '{TEAM_ID}', 1, '{TS}', '{TS}', '{TS}');"
+            "INSERT INTO projects (id, tenant_id, team_id, name, created_by, created_at, updated_at) \
+             VALUES ('{PROJECT_ID}', '{TENANT_ID}', '{TEAM_ID}', '默认项目', '{USER_ID}', '{TS}', '{TS}');"
+        ),
+        format!(
+            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, project_id, source, last_active_at, created_at, updated_at) \
+             VALUES ('{SESSION_ID}', '{TENANT_ID}', '{USER_ID}', '{TEAM_ID}', '{PROJECT_ID}', 1, '{TS}', '{TS}', '{TS}');"
         ),
     ] {
         if db

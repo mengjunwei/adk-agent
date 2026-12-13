@@ -158,12 +158,41 @@ async fn insert_session(
             t
         }
     };
+    // 默认项目行（必选语义 FK 父行；查或建——同用例多次造会话共用）
+    let project_exists = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.eq(team))
+        .filter(db_entities::projects::Column::Name.eq("默认项目"))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具查询 projects 失败: {e}"));
+    let project_id = match project_exists {
+        Some(p) => p.id,
+        None => {
+            let t = Uuid::now_v7();
+            db_entities::projects::ActiveModel {
+                id: Set(t),
+                tenant_id: Set(tenant),
+                team_id: Set(team),
+                name: Set("默认项目".into()),
+                description: Set(None),
+                created_by: Set(owner),
+                archived_at: Set(None),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+            }
+            .insert(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("夹具插入 projects 失败: {e}"));
+            t
+        }
+    };
     db_entities::sessions::ActiveModel {
         id: Set(id),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project_id),
         title: Set(None),
         model_id: Set(None),
         settings: Set(None),

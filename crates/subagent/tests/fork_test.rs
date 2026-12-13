@@ -77,12 +77,29 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     .insert(db.conn())
     .await
     .map_err(|e| util::AppError::Database(e.to_string()))?;
+    // 默认项目行（sessions.project_id 必选语义 FK 父行）
+    let project = uuid::Uuid::now_v7();
+    db_entities::projects::ActiveModel {
+        id: Set(project),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("默认项目".into()),
+        description: Set(None),
+        created_by: Set(user.id),
+        archived_at: Set(None),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .map_err(|e| util::AppError::Database(e.to_string()))?;
     sessions::ActiveModel {
         id: Set(sid),
         tenant_id: Set(tenant),
         owner_user_id: Set(user.id),
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project),
         title: Set(Some("t".into())),
         model_id: Set(None),
         settings: Set(None),

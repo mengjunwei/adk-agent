@@ -12,6 +12,7 @@ async fn setup() -> (
     Uuid,
     Uuid,
     transcript::TranscriptStore,
+    Uuid,
 ) {
     let file = std::env::temp_dir().join(format!("adk-session-{}.db", Uuid::now_v7().simple()));
     // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
@@ -33,6 +34,7 @@ async fn setup() -> (
         owner,
         team,
     } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
+    let project = db_entities::fixtures::seed_project(db.conn(), tenant, team, owner).await;
     // TranscriptStore 非 Clone：服务与测试断言各持一个实例（local 后端空 endpoint 同根目录）
     let objects = || {
         storage::ObjectStorage::new(&config::StorageSection::default())
@@ -40,14 +42,14 @@ async fn setup() -> (
     };
     let ts = transcript::TranscriptStore::new(db.clone(), objects());
     let svc = SessionService::new(db.clone(), transcript::TranscriptStore::new(db, objects()));
-    (svc, tenant, team, owner, ts)
+    (svc, tenant, team, owner, ts, project)
 }
 
 #[tokio::test]
 async fn create_then_get_roundtrip() {
-    let (svc, tenant, team, owner, _) = setup().await;
+    let (svc, tenant, team, owner, _, project) = setup().await;
     let id = svc
-        .create(tenant, team, owner, Some("调试会话"), None, 2)
+        .create(tenant, team, owner, Some("调试会话"), None, 2, project)
         .await
         .unwrap_or_else(|e| panic!("创建失败: {e}"));
     let dto = svc
@@ -63,15 +65,15 @@ async fn create_then_get_roundtrip() {
 
 #[tokio::test]
 async fn list_orders_by_last_active_desc() {
-    let (svc, tenant, team, owner, _) = setup().await;
+    let (svc, tenant, team, owner, _, project) = setup().await;
     let a = svc
-        .create(tenant, team, owner, Some("a"), None, 1)
+        .create(tenant, team, owner, Some("a"), None, 1, project)
         .await
         .unwrap_or_else(|e| panic!("创建失败: {e}"));
     // 隔开 last_active_at（亚毫秒碰撞会让 DESC 排序不稳定，防 flaky）
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let b = svc
-        .create(tenant, team, owner, Some("b"), None, 1)
+        .create(tenant, team, owner, Some("b"), None, 1, project)
         .await
         .unwrap_or_else(|e| panic!("创建失败: {e}"));
     let list = svc
@@ -89,15 +91,16 @@ async fn list_orders_by_last_active_desc() {
 
 #[tokio::test]
 async fn update_merges_title_and_settings() {
-    let (svc, tenant, team, owner, _) = setup().await;
+    let (svc, tenant, team, owner, _, project) = setup().await;
     let id = svc
-        .create(tenant, team, owner, Some("旧标题"), None, 1)
+        .create(tenant, team, owner, Some("旧标题"), None, 1, project)
         .await
         .unwrap_or_else(|e| panic!("创建失败: {e}"));
     svc.update(
         tenant,
         id,
         wire::dto::SessionPatch {
+            project_id: None,
             title: Some("新标题".into()),
             model_id: None,
             settings: Some(serde_json::json!({"thinkingLevel":"high"})), // SessionSettings camelCase 键
@@ -118,9 +121,9 @@ async fn update_merges_title_and_settings() {
 
 #[tokio::test]
 async fn two_phase_delete_cascades_events() {
-    let (svc, tenant, team, owner, ts) = setup().await;
+    let (svc, tenant, team, owner, ts, project) = setup().await;
     let id = svc
-        .create(tenant, team, owner, Some("待删"), None, 1)
+        .create(tenant, team, owner, Some("待删"), None, 1, project)
         .await
         .unwrap_or_else(|e| panic!("创建失败: {e}"));
     ts.append(
@@ -178,9 +181,9 @@ async fn two_phase_delete_cascades_events() {
 
 #[tokio::test]
 async fn fork_shares_prefix_zero_copy() {
-    let (svc, tenant, team, owner, ts) = setup().await;
+    let (svc, tenant, team, owner, ts, project) = setup().await;
     let src = svc
-        .create(tenant, team, owner, Some("原会话"), None, 1)
+        .create(tenant, team, owner, Some("原会话"), None, 1, project)
         .await
         .unwrap_or_else(|e| panic!("创建失败: {e}"));
     ts.append(
@@ -233,9 +236,9 @@ async fn fork_shares_prefix_zero_copy() {
 #[tokio::test]
 async fn update_settings_merges_object_keys() {
     // Object/Object 浅合并：base 保留其他键、patch 键覆盖（merge_json 核心分支回归防线）
-    let (svc, tenant, team, owner, _) = setup().await;
+    let (svc, tenant, team, owner, _, project) = setup().await;
     let id = svc
-        .create(tenant, team, owner, Some("合并"), None, 1)
+        .create(tenant, team, owner, Some("合并"), None, 1, project)
         .await
         .unwrap_or_else(|e| panic!("创建失败: {e}"));
     // 先注入 base settings（thinkingLevel + approvalPolicy），再打只含 thinkingLevel 的补丁
@@ -243,6 +246,7 @@ async fn update_settings_merges_object_keys() {
         tenant,
         id,
         wire::dto::SessionPatch {
+            project_id: None,
             title: None,
             model_id: None,
             settings: Some(serde_json::json!({"thinkingLevel":"low","approvalPolicy":"always"})),
@@ -254,6 +258,7 @@ async fn update_settings_merges_object_keys() {
         tenant,
         id,
         wire::dto::SessionPatch {
+            project_id: None,
             title: None,
             model_id: None,
             settings: Some(serde_json::json!({"thinkingLevel":"high"})),
@@ -277,9 +282,17 @@ async fn update_settings_merges_object_keys() {
 #[tokio::test]
 async fn fork_truncates_long_title_within_column_limit() {
     // 源标题超长时 fork 标题物化截断（VARCHAR(256)，MySQL/PG 严格模式不炸）
-    let (svc, tenant, team, owner, _ts) = setup().await;
+    let (svc, tenant, team, owner, _ts, project) = setup().await;
     let src = svc
-        .create(tenant, team, owner, Some(&"长".repeat(300)), None, 1)
+        .create(
+            tenant,
+            team,
+            owner,
+            Some(&"长".repeat(300)),
+            None,
+            1,
+            project,
+        )
         .await
         .unwrap_or_else(|e| panic!("创建失败: {e}"));
     let forked = svc

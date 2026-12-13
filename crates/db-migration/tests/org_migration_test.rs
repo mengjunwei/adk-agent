@@ -268,13 +268,14 @@ async fn catalog_seeded_idempotently() {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("重复迁移必须成功: {e}"));
+    // 全量终态（含 m20261214_000001_projects 追加的 menu:projects + project:read/manage）
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM perm_items WHERE kind = 1").await,
-        10
+        11
     );
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM perm_items WHERE kind = 2").await,
-        20
+        22
     );
 }
 

@@ -135,14 +135,30 @@ async fn approve_then_resume_replay_contains_recovery_events() {
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
 
-    // 建会话（团队域路径；tester 的租户/团队身份来自夹具成员行）
+    // 建会话（团队域路径；tester 的租户/团队身份来自夹具成员行；projectId 必填 FK 父行先行）
+    use sea_orm::EntityTrait;
+    let team_row = db_entities::teams::Entity::find_by_id(team_var)
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具团队应存在"));
+    let tester = db_entities::users::Entity::find_by_id(team_row.created_by)
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具团队创建人应存在"));
+    let project =
+        db_entities::fixtures::seed_project(st.db.conn(), team_row.tenant_id, team_var, tester.id)
+            .await;
     let resp = send(
         &app,
         json_req(
             Method::POST,
             &format!("/api/teams/{team_var}/sessions"),
             Some(&token),
-            r#"{"title":"resume-replay"}"#.into(),
+            format!(r#"{{"title":"resume-replay","projectId":"{project}"}}"#),
         ),
     )
     .await;

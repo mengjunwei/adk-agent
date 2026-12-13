@@ -22,6 +22,9 @@ use uuid::Uuid;
 /// 每个租户的默认团队名（存量迁移回填同名；首个管理员的团队管理员身份落在这里）。
 pub const DEFAULT_TEAM_NAME: &str = "默认团队";
 
+/// 每个团队的默认项目名（必选语义：会话永远有处可挂；迁移为存量团队播种同名行）。
+pub const DEFAULT_PROJECT_NAME: &str = "默认项目";
+
 /// 成员列表行：成员行 + 用户 + 角色的投影。
 #[derive(Debug, Clone)]
 pub struct MemberRow {
@@ -992,7 +995,7 @@ async fn insert_team<C: ConnectionTrait>(
     name: &str,
     actor: Uuid,
 ) -> AppResult<db_entities::teams::Model> {
-    db_entities::teams::ActiveModel {
+    let team = db_entities::teams::ActiveModel {
         id: Set(Uuid::now_v7()),
         tenant_id: Set(tenant_id),
         name: Set(name.to_string()),
@@ -1002,7 +1005,45 @@ async fn insert_team<C: ConnectionTrait>(
     }
     .insert(conn)
     .await
-    .map_err(db_err)
+    .map_err(db_err)?;
+    // 必选语义（P2 决策①）：每个团队建成即带「默认项目」——会话永远有处可挂
+    // （迁移为存量团队播种同名项目；运行时新建团队在此对齐）
+    seed_default_project(conn, tenant_id, team.id, actor).await?;
+    Ok(team)
+}
+
+/// 团队的默认项目行播种（NOT EXISTS 幂等——迁移已播的团队跳过，并发以库内为准）。
+async fn seed_default_project<C: ConnectionTrait>(
+    conn: &C,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    actor: Uuid,
+) -> AppResult<()> {
+    let taken = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.eq(team_id))
+        .filter(db_entities::projects::Column::Name.eq(DEFAULT_PROJECT_NAME))
+        .all(conn)
+        .await
+        .map_err(db_err)?;
+    if !taken.is_empty() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now();
+    db_entities::projects::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        tenant_id: Set(tenant_id),
+        team_id: Set(team_id),
+        name: Set(DEFAULT_PROJECT_NAME.to_string()),
+        description: Set(None),
+        created_by: Set(actor),
+        archived_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 async fn insert_tenant_member<C: ConnectionTrait>(

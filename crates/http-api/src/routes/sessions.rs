@@ -17,6 +17,10 @@ pub struct ListQuery {
     pub mine_only: Option<bool>,
     pub limit: Option<u64>,
     pub before: Option<String>,
+    /// 项目过滤（P2 项目域批 2）：`<uuid>` = 指定项目 / `none` = 未挂项目 /
+    /// 缺省 = 全部。列表过滤是查询语义（QA R-c 定稿）：不存在的 project_id → 空列表，
+    /// 不适用资源 404 防探测。
+    pub project_id: Option<String>,
 }
 
 /// 团队域列表（组织基座 Task 4.4：路由 /api/teams/{team_id}/sessions）——
@@ -51,12 +55,20 @@ pub async fn list(
         };
         (Some(ctx.principal.user_id), grant_ids)
     };
+    let Some(scope) = project_scope(&q.project_id) else {
+        // 非法 project_id（非 UUID）→ 空列表（R-c：查询语义无匹配即空）
+        return ok_json(wire::dto::Page::<wire::dto::SessionDto> {
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    };
     match state
         .sessions
         .list_for_team(
             ctx.team_id,
             owner,
             grant_ids,
+            scope,
             q.limit.unwrap_or(20).min(100),
             q.before,
         )
@@ -82,6 +94,44 @@ pub struct SessionCreateBody {
     #[serde(alias = "model_id")]
     pub model_id: Option<String>,
     pub source: Option<i16>,
+    /// 项目挂点（P2 决策①**必选**——新建会话必须挂项目）。指向不存在/异团队项目 →
+    /// 404 防探测合并（QA R-b 定稿：不区分「不存在」与「不在本团队」）。
+    #[serde(alias = "project_id")]
+    pub project_id: String,
+}
+
+/// `?project_id=` 查询参数 → 过滤档（必选语义：全部/各项目两态）。`None` = 缺省全部；
+/// `Some(None)` = 非法值（非 UUID）→ 空列表信号（R-c：列表过滤是查询语义，无匹配即空，
+/// 不适用资源 404 防探测）；`Some(Some(scope))` = 过滤档。
+fn project_scope(raw: &Option<String>) -> Option<session::ProjectScope> {
+    match raw.as_deref() {
+        None => Some(session::ProjectScope::All),
+        Some(s) => Uuid::parse_str(s).ok().map(session::ProjectScope::Assigned),
+    }
+}
+
+/// 项目挂点解析（R-b 防探测 404）：uuid 解析失败 / 项目不存在 / 项目不属目标团队
+/// 一律 404 同形——不向客户端区分「不存在」与「不在本团队」。
+async fn resolve_project_mount(
+    state: &AppState,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    raw: &str,
+) -> Result<Uuid, Response> {
+    let Ok(pid) = Uuid::parse_str(raw) else {
+        return Err(error_response(util::AppError::NotFound, &new_trace_id()));
+    };
+    let ok = db_entities::projects::Entity::find_by_id(pid)
+        .filter(db_entities::projects::Column::TeamId.eq(team_id))
+        .filter(db_entities::projects::Column::TenantId.eq(tenant_id))
+        .one(state.db.conn())
+        .await
+        .map_err(|e| error_response(crate::routes::db_err(e), &new_trace_id()))?
+        .is_some();
+    if !ok {
+        return Err(error_response(util::AppError::NotFound, &new_trace_id()));
+    }
+    Ok(pid)
 }
 
 /// 新建会话（组织基座 Task 4.4：路由 /api/teams/{team_id}/sessions）——归属
@@ -98,6 +148,11 @@ pub async fn create(
         .model_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok());
+    let project_id =
+        match resolve_project_mount(&state, ctx.tenant_id, ctx.team_id, &body.project_id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     match state
         .sessions
         .create(
@@ -107,6 +162,7 @@ pub async fn create(
             body.title.as_deref(),
             model_id,
             body.source.unwrap_or(1),
+            project_id,
         )
         .await
     {
@@ -160,7 +216,7 @@ pub async fn patch(
     State(state): State<AppState>,
     crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
-    axum::Json(body): axum::Json<SessionPatch>,
+    axum::Json(mut body): axum::Json<SessionPatch>,
 ) -> Response {
     let sctx = match load_session_ctx(&state, &p, id).await {
         Ok(c) => c,
@@ -168,6 +224,16 @@ pub async fn patch(
     };
     if let Err(resp) = sctx.require_write() {
         return resp;
+    }
+    // 项目换挂校验（R-b 防探测 404）：Some(目标)时目标项目须存在且属本会话所在团队；
+    // None（缺失）= 不动挂点（必选语义下摘除已消失）。
+    if let Some(target) = &body.project_id {
+        let mount =
+            match resolve_project_mount(&state, sctx.tenant_id, sctx.row.team_id, target).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+        body.project_id = Some(mount.to_string());
     }
     match state.sessions.update(sctx.tenant_id, id, body).await {
         Ok(()) => match state.sessions.get(sctx.tenant_id, id).await {

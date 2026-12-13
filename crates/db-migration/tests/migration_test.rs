@@ -100,14 +100,15 @@ async fn applied_migration_version_recorded() {
     // 等待表落库追加 m20261208_000001_approval_pending 更新为 7；
     // goal 活跃时长计量追加 m20261208_000002_goal_time 更新为 8；
     // kind 值域扩展追加 m20261210_000001_event_kind_range 更新为 9；
-    // 组织与权限基座追加 m20261212_000001_org_rbac 更新为 10
+    // 组织与权限基座追加 m20261212_000001_org_rbac 更新为 10；
+    // 项目域追加 m20261214_000001_projects 更新为 11
     assert_eq!(
-        applied, 10,
-        "恰好十个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
+        applied, 11,
+        "恰好十一个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
          m20251206_000002_board + m20261206_000003_subagent + m20261206_000004_skill + \
          m20261206_000005_subagent_fork + m20261208_000001_approval_pending + \
          m20261208_000002_goal_time + m20261210_000001_event_kind_range + \
-         m20261212_000001_org_rbac）"
+         m20261212_000001_org_rbac + m20261214_000001_projects）"
     );
 }
 

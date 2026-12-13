@@ -369,12 +369,29 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
     .insert(conn)
     .await
     .unwrap_or_else(|e| panic!("造团队失败: {e}"));
+    // 默认项目行（sessions.project_id 必选语义 FK 父行）
+    let project = Uuid::now_v7();
+    db_entities::projects::ActiveModel {
+        id: Set(project),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("默认项目".into()),
+        description: Set(None),
+        created_by: Set(owner),
+        archived_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("造项目失败: {e}"));
     let session_row = db_entities::sessions::ActiveModel {
         id: Set(session),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project),
         title: Set(Some("board 分派测试会话".into())),
         model_id: Set(None),
         settings: Set(None),

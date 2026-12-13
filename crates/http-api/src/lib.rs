@@ -273,6 +273,18 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             "/api/teams/{team_id}/roles",
             get(routes::team::list_team_roles),
         )
+        // 项目域（P2 批 2）：团队内项目分组容器——列表/详情 project:read，
+        // 新建/修改/归档 project:manage（归档 = 软删）
+        .route(
+            "/api/teams/{team_id}/projects",
+            get(routes::projects::list).post(routes::projects::create),
+        )
+        .route(
+            "/api/teams/{team_id}/projects/{id}",
+            get(routes::projects::get_one)
+                .patch(routes::projects::patch)
+                .delete(routes::projects::delete),
+        )
         // 团队全体成员（共享选人用；spec §4.3——任何成员可读）
         .route("/api/teams/{team_id}/people", get(routes::team::people))
         // 资源共享（spec §5 团队行 resources/...：grants 全量覆写与可见性切换）

@@ -636,6 +636,14 @@ async fn session_list_follows_grants() {
     let carol_token = org.login("list-carol").await;
     let admin_token = org.login("tester").await;
 
+    // 默认项目行（sessions.projectId 必填 FK 父行；两用户造会话共用）
+    let project = db_entities::fixtures::seed_project(
+        org.state.db.conn(),
+        org.tenant,
+        org.team,
+        org.admin_user,
+    )
+    .await;
     let create = |app: &axum::Router, url: &str, token: &str, title: &str| {
         let app = app.clone();
         let url = url.to_string();
@@ -647,7 +655,7 @@ async fn session_list_follows_grants() {
                 Method::POST,
                 &url,
                 Some(&token),
-                Some(serde_json::json!({ "title": title })),
+                Some(serde_json::json!({ "title": title, "projectId": project })),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "建会话 200：{body}");
@@ -774,12 +782,12 @@ async fn session_list_follows_grants() {
         Method::POST,
         &list_url,
         Some(&browsr_token),
-        Some(serde_json::json!({ "title": "browsr 试建" })),
+        Some(serde_json::json!({ "title": "browsr 试建", "projectId": project })),
     )
     .await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "缺 session:create 新建 403（写门不放宽）"
+        "缺 session:create 新建 403（写门不放宽；projectId 已带——422 不会抢在 403 前）"
     );
 }

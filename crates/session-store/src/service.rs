@@ -184,6 +184,49 @@ impl DbSessionService {
             .ok_or_else(|| AppError::Invalid("租户下没有可用团队，无法建会话".into()))
     }
 
+    /// 团队的默认项目（必选语义的挂点兜底）。迁移与 authz `insert_team` 均已播种；
+    /// 本方法带**缺行自愈**（查→建→冲突重查）：夹具/旧库缺行时原地补齐，语义与
+    /// authz 侧播种同源（「默认项目」字面量三处一致；session-store 不依赖 authz——
+    /// L1/L2 分层）。
+    async fn fallback_project(&self, tenant: Uuid, team_id: Uuid, owner: Uuid) -> AppResult<Uuid> {
+        let by_team_project = || {
+            db_entities::projects::Entity::find()
+                .filter(db_entities::projects::Column::TeamId.eq(team_id))
+                .filter(db_entities::projects::Column::Name.eq("默认项目"))
+                .one(self.db.conn())
+        };
+        if let Some(p) = by_team_project().await.map_err(db_err)? {
+            return Ok(p.id);
+        }
+        let now = chrono::Utc::now();
+        let inserted = db_entities::projects::ActiveModel {
+            id: sea_orm::ActiveValue::Set(Uuid::now_v7()),
+            tenant_id: sea_orm::ActiveValue::Set(tenant),
+            team_id: sea_orm::ActiveValue::Set(team_id),
+            name: sea_orm::ActiveValue::Set("默认项目".into()),
+            description: sea_orm::ActiveValue::Set(None),
+            created_by: sea_orm::ActiveValue::Set(owner),
+            archived_at: sea_orm::ActiveValue::Set(None),
+            created_at: sea_orm::ActiveValue::Set(now),
+            updated_at: sea_orm::ActiveValue::Set(now),
+        }
+        .insert(self.db.conn())
+        .await;
+        match inserted {
+            Ok(p) => Ok(p.id),
+            // 并发另一请求已建：以库内为准
+            Err(_) => by_team_project()
+                .await
+                .map_err(db_err)?
+                .map(|p| p.id)
+                .ok_or_else(|| {
+                    AppError::Invalid(format!(
+                        "团队 {team_id} 缺默认项目且自愈播种失败，无法建会话"
+                    ))
+                }),
+        }
+    }
+
     /// sessions 行 + transcript 事件 → Box<dyn Session>（state 重放）。
     async fn load(&self, tenant: Uuid, owner: Uuid, sid: Uuid) -> AppResult<Box<dyn Session>> {
         let _probe = db_core::PoolProbe::new("session-store.load");
@@ -289,6 +332,11 @@ impl SessionService for DbSessionService {
             team_id: sea_orm::ActiveValue::Set(team_id),
             // 框架线建的会话一律私有（可见性只由 http-api 建会话路径显式给出）
             visibility: sea_orm::ActiveValue::Set(db_entities::sessions::VISIBILITY_PRIVATE),
+            project_id: sea_orm::ActiveValue::Set(
+                self.fallback_project(tenant, team_id, owner)
+                    .await
+                    .map_err(app_err)?,
+            ),
             title: sea_orm::ActiveValue::Set(None),
             model_id: sea_orm::ActiveValue::Set(None),
             settings: sea_orm::ActiveValue::Set(Some(settings)),

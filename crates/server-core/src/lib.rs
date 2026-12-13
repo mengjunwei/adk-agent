@@ -5359,10 +5359,43 @@ mod tests {
                 ],
             ),
             (
+                // 默认项目行（必选语义 FK 父行——NOT EXISTS 幂等）
+                "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+                 archived_at, created_at, updated_at) \
+                 SELECT ?, ?, ?, '默认项目', NULL, ?, NULL, ?, ? WHERE NOT EXISTS \
+                 (SELECT 1 FROM projects WHERE team_id = ? AND name = '默认项目')",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                ],
+            ),
+            (
+                // 默认项目行（必选语义 FK 父行——NOT EXISTS 幂等）
+                "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+                 archived_at, created_at, updated_at) \
+                 SELECT ?, ?, ?, '默认项目', NULL, ?, NULL, ?, ? WHERE NOT EXISTS \
+                 (SELECT 1 FROM projects WHERE team_id = ? AND name = '默认项目')",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                ],
+            ),
+            (
                 "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
                  model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
-                 created_at, updated_at, archived_at) \
-                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                 created_at, updated_at, archived_at, project_id) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL, \
+                 (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'))",
                 vec![
                     sea_orm::Value::Uuid(Some(launch_uuid)),
                     sea_orm::Value::Uuid(Some(tenant)),
@@ -5371,6 +5404,7 @@ mod tests {
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
                 ],
             ),
         ] {
@@ -5568,10 +5602,27 @@ mod tests {
                 ],
             ),
             (
+                // 默认项目行（必选语义 FK 父行——NOT EXISTS 幂等）
+                "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+                 archived_at, created_at, updated_at) \
+                 SELECT ?, ?, ?, '默认项目', NULL, ?, NULL, ?, ? WHERE NOT EXISTS \
+                 (SELECT 1 FROM projects WHERE team_id = ? AND name = '默认项目')",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
+                ],
+            ),
+            (
                 "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
                  model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
-                 created_at, updated_at, archived_at) \
-                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                 created_at, updated_at, archived_at, project_id) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL, \
+                 (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'))",
                 vec![
                     sea_orm::Value::Uuid(Some(session)),
                     sea_orm::Value::Uuid(Some(tenant)),
@@ -5580,6 +5631,7 @@ mod tests {
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
                 ],
             ),
         ] {

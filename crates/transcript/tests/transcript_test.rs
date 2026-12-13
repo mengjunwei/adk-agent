@@ -24,6 +24,7 @@ async fn seed_session(db: &db_core::Database) -> util::AppResult<uuid::Uuid> {
         owner,
         team,
     } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
+    let project = db_entities::fixtures::seed_project(db.conn(), tenant, team, owner).await;
     let sid = uuid::Uuid::now_v7();
     sessions::ActiveModel {
         id: Set(sid),
@@ -31,6 +32,7 @@ async fn seed_session(db: &db_core::Database) -> util::AppResult<uuid::Uuid> {
         owner_user_id: Set(owner),
         team_id: Set(team),
         visibility: Set(2),
+        project_id: Set(project),
         title: Set(Some("t".into())),
         model_id: Set(None),
         settings: Set(None),
