@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppSidebar } from '@/components/AppSidebar';
 import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
-import { makeMeFixture, resetMe, setupMe } from '@/test/orgTestHarness';
+import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 
 function pageOf(items: unknown[], nextCursor: string | null): Response {
   return new Response(JSON.stringify({ code: 0, message: 'ok', data: { items, nextCursor } }), {

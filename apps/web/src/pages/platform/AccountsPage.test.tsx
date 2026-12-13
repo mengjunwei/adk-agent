@@ -3,7 +3,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountsPage } from '@/pages/platform/AccountsPage';
-import { makeMeFixture, renderPage, resetMe, setupMe } from '@/test/orgTestHarness';
+import { makeMeFixture, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 beforeEach(() => {
@@ -29,11 +29,11 @@ describe('AccountsPage', () => {
     });
     await waitFor(() => expect(screen.getByText('alice')).toBeInTheDocument());
     expect(screen.getByText('爱丽丝')).toBeInTheDocument();
-    // isPlatformAdmin 标记列
-    expect(screen.getByText('是')).toBeInTheDocument();
-    expect(screen.getAllByText('否').length).toBe(1);
+    // isPlatformAdmin 标记列（FE1b Tag 化：平台管理员 → accent Tag）
+    expect(screen.getByText('平台管理员')).toBeInTheDocument();
+    expect(screen.getAllByText('普通账号').length).toBe(1);
     // displayName 空串展示占位
-    expect(screen.getByText('—')).toBeInTheDocument();
+    expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(1);
   });
 
   it('持 user:manage 时新建账号：提交调 createAccount（displayName 空省略）并刷新', async () => {

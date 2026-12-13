@@ -2,6 +2,7 @@
 import { render } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { ApiClient, ApiClientProvider } from '@/api/context';
+import { Toaster } from '@/components/ui-feedback';
 import { clearMe, fetchMe, type Me } from '@/auth/meStore';
 import { tokenStore } from '@/auth/tokenStore';
 import type { ReactElement } from 'react';
@@ -54,6 +55,8 @@ export function renderPage(
   render(
     <ApiClientProvider client={client as ApiClient}>
       <MemoryRouter initialEntries={[opts.route]}>
+        {/* 壳层 toast 容器同步挂载（页面失败反馈走 toast，FE1b 反馈模式） */}
+        <Toaster />
         <Routes>
           <Route path={opts.path} element={ui} />
           <Route path="/login" element={<div>登录页</div>} />

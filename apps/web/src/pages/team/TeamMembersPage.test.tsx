@@ -3,7 +3,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
-import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/orgTestHarness';
+import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/teams/:teamId/members', route: '/teams/tm-1/members' };
@@ -51,7 +51,7 @@ describe('TeamMembersPage', () => {
     await setupMe(makeMeFixture({ tenantPerms: ['member:manage'], teamPerms: ['menu:team_members', 'team:manage_members'] }));
     renderPage(<TeamMembersPage />, {
       ...PARAMS,
-      client: { listTeamMembers: vi.fn().mockResolvedValue(MEMBERS), listRoles: vi.fn().mockResolvedValue(ROLES) },
+      client: { listTeamMembers: vi.fn().mockResolvedValue(MEMBERS), listTeamRoles: vi.fn().mockResolvedValue(ROLES.filter((r) => r.scope === 2)) },
     });
     await waitFor(() => expect(screen.getByText('爱丽丝')).toBeInTheDocument());
     expect(screen.getByText('团队管理员')).toBeInTheDocument();
@@ -64,13 +64,13 @@ describe('TeamMembersPage', () => {
       ...PARAMS,
       client: {
         listTeamMembers: vi.fn().mockResolvedValue([]),
-        listRoles: vi.fn().mockResolvedValue(ROLES),
+        listTeamRoles: vi.fn().mockResolvedValue(ROLES.filter((r) => r.scope === 2)),
         listTenantMembers: vi.fn().mockResolvedValue(TENANT_CANDIDATES),
         addTeamMember,
       },
     });
-    await waitFor(() => expect(screen.getByText('添加成员')).toBeInTheDocument());
-    await userEvent.click(screen.getByText('添加成员'));
+    await waitFor(() => expect(screen.getAllByText('添加成员').length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByText('添加成员')[0]!);
     // 候选下拉来自租户成员列表（鲍勃），且不含已在团队的成员约束由后端把关
     const userSelect = screen.getByLabelText('候选成员') as HTMLSelectElement;
     await userEvent.selectOptions(userSelect, 'u-b');
@@ -92,13 +92,13 @@ describe('TeamMembersPage', () => {
       ...PARAMS,
       client: {
         listTeamMembers: vi.fn().mockResolvedValue([]),
-        listRoles: vi.fn().mockResolvedValue(ROLES),
+        listTeamRoles: vi.fn().mockResolvedValue(ROLES.filter((r) => r.scope === 2)),
         listTenantMembers: vi.fn().mockResolvedValue(TENANT_CANDIDATES),
         addTeamMember,
       },
     });
-    await waitFor(() => expect(screen.getByText('添加成员')).toBeInTheDocument());
-    await userEvent.click(screen.getByText('添加成员'));
+    await waitFor(() => expect(screen.getAllByText('添加成员').length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByText('添加成员')[0]!);
     await userEvent.selectOptions(screen.getByLabelText('候选成员'), 'u-b');
     await userEvent.selectOptions(screen.getByLabelText('团队角色'), 'r-2');
     await userEvent.click(screen.getByRole('button', { name: '添加' }));
@@ -113,7 +113,7 @@ describe('TeamMembersPage', () => {
     await setupMe(makeMeFixture({ teamPerms: ['menu:team_members'] }));
     renderPage(<TeamMembersPage />, {
       ...PARAMS,
-      client: { listTeamMembers: vi.fn().mockResolvedValue(MEMBERS), listRoles: vi.fn().mockResolvedValue(ROLES) },
+      client: { listTeamMembers: vi.fn().mockResolvedValue(MEMBERS), listTeamRoles: vi.fn().mockResolvedValue(ROLES.filter((r) => r.scope === 2)) },
     });
     await waitFor(() => expect(screen.getByText('爱丽丝')).toBeInTheDocument());
     expect(screen.queryByText('添加成员')).not.toBeInTheDocument();

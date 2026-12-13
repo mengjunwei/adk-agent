@@ -3,7 +3,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantMembersPage } from '@/pages/tenant/TenantMembersPage';
-import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/orgTestHarness';
+import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/members', route: '/tenants/t-1/members' };
@@ -58,7 +58,7 @@ describe('TenantMembersPage', () => {
       },
     });
     await waitFor(() => expect(screen.getByText('添加成员')).toBeInTheDocument());
-    await userEvent.click(screen.getByText('添加成员'));
+    await userEvent.click(screen.getAllByText('添加成员')[0]!);
     await userEvent.type(screen.getByLabelText('用户名'), 'bob');
     await userEvent.type(screen.getByLabelText('初始密码'), 'pw-123456');
     await userEvent.selectOptions(screen.getByLabelText('角色'), 'tenant_member');
@@ -86,8 +86,8 @@ describe('TenantMembersPage', () => {
         updateTenantMemberRole,
       },
     });
-    await waitFor(() => expect(screen.getByText('改角色')).toBeInTheDocument());
-    await userEvent.click(screen.getByText('改角色'));
+    await waitFor(() => expect(screen.getByRole('button', { name: '改角色' })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '改角色' }));
     await userEvent.selectOptions(screen.getByLabelText('角色'), 'tenant_member');
     await userEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => {

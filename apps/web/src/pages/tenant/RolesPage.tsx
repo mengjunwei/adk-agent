@@ -1,27 +1,19 @@
-// 角色管理（A1 Task 5.2 / spec §7）：租户域——列表 + 创建（权限码勾选）+ 编辑 + 删除。
-// 门控：路由由 menu:roles 收口；页内写操作按 role:manage（scope tenant）。
-// 内置角色只读（拒改拒删 4702）；被成员引用拒删（4703）；role_may_hold 校验失败
-// 1001——服务端消息面向用户直接透出。
-// 契约出入（对齐 main 现状 routes/admin.rs）：POST /api/roles 仅消费 {code}
-// （name/scope/perms 形状随 PATCH 端点上线启用，serde 忽略多余字段，前端按计划
-// 契约发全量）；PATCH /api/roles/{id} 尚未进 main（"随路由重组上线"）——编辑保存
-// 真机会 404，错误条可读呈现。TODO：PATCH 上线后同轮对接，本页无需改前端。
+// 角色管理（FE1b 草稿·Commit 2）：DataTable + 权限码展示 + PermCheckTree（分组树
+// 三态联动）+ 内置角色只读 Tag + 删除 ConfirmDialog + toast。
+// Commit 1 联动：listRoles/createRole/updateRole/deleteRole 全部带 tenantId；
+// createRole body 扁平 perms{name 必填}（旧 menuPerms/resourcePerms 会被后端忽略）。
+// 门控：menu:roles；写操作 role:manage（scope tenant）。4702 内置拒改/删、4703 被引用拒删。
+// 放行后替换 RolesPage.tsx。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
 import type { PermItemDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
-import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
-
-/** 权限树展示分组：菜单码 / 资源码 × 租户 / 团队作用域（平台码不可分配给角色）。 */
-function permGroups(tree: PermItemDto[]) {
-  const assignable = tree.filter((p) => p.scope === 'tenant' || p.scope === 'team');
-  return {
-    menu: assignable.filter((p) => p.kind === 1),
-    resource: assignable.filter((p) => p.kind === 2),
-  };
-}
+import { ErrorBanner, Field, Modal } from '@/components/ui';
+import { DataTable, EmptyState, IconBtn, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
+import { ConfirmDialog, toast } from '@/components/ui-feedback';
+import { PermCheckTree } from '@/components/PermCheckTree';
 
 export function RolesPage() {
   const client = useApi();
@@ -30,14 +22,16 @@ export function RolesPage() {
   const [roles, setRoles] = useState<RoleDto[] | null>(null);
   const [tree, setTree] = useState<PermItemDto[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [keyword, setKeyword] = useState('');
   const [creating, setCreating] = useState(false);
   const [code, setCode] = useState('');
   const [name, setName] = useState('');
   const [scope, setScope] = useState<1 | 2>(1);
   const [checked, setChecked] = useState<Set<string>>(new Set());
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [editing, setEditing] = useState<RoleDto | null>(null);
+  const [editName, setEditName] = useState('');
   const [editChecked, setEditChecked] = useState<Set<string>>(new Set());
   const [removing, setRemoving] = useState<RoleDto | null>(null);
 
@@ -55,7 +49,7 @@ export function RolesPage() {
       });
     void client
       .getPermTree()
-      .then((rows) => setTree(rows))
+      .then(setTree)
       .catch(() => setTree([]));
   }, [client, tenantId]);
 
@@ -63,38 +57,116 @@ export function RolesPage() {
     load();
   }, [load]);
 
-  const groups = useMemo(() => permGroups(tree), [tree]);
-  // role_may_hold 前端同语义过滤：团队级角色只能持团队码（服务端仍会校验）；
-  // 创建弹窗级别取 scope state，编辑弹窗取所编辑角色的级别
-  const assignableBy = useCallback(
-    (scopeLevel: 1 | 2) => (p: PermItemDto) => scopeLevel === 1 || p.scope === 'team',
-    [],
-  );
+  // role_may_hold 前端同语义：租户级角色可勾租户+团队码，团队级仅团队码（服务端仍校验）
+  const scopesFor = (scopeLevel: 1 | 2): ('tenant' | 'team')[] =>
+    scopeLevel === 1 ? ['tenant', 'team'] : ['team'];
 
-  const toggleChecked = (set: Set<string>, code0: string, apply: (next: Set<string>) => void) => {
-    const next = new Set(set);
-    if (next.has(code0)) next.delete(code0);
-    else next.add(code0);
-    apply(next);
-  };
+  const permsOf = (r: RoleDto): string[] => [...r.menuPerms, ...r.resourcePerms];
 
-  const splitChecked = (set: Set<string>): string[] => [...set];
+  const filtered = useMemo(() => {
+    const rows = roles ?? [];
+    const k = keyword.trim().toLowerCase();
+    if (!k) return rows;
+    return rows.filter(
+      (r) =>
+        r.code.toLowerCase().includes(k) ||
+        r.name.toLowerCase().includes(k) ||
+        permsOf(r).some((c) => c.toLowerCase().includes(k)),
+    );
+  }, [roles, keyword]);
+
+  const pager = useClientPage(filtered);
+
+  const columns: Column<RoleDto>[] = [
+    {
+      key: 'name',
+      header: '角色',
+      className: 'min-w-[180px]',
+      render: (r) => (
+        <span className="cell-title">
+          {r.name || r.code}
+          <span className="ml-2 font-mono text-[11px] font-normal text-[var(--muted)]">{r.code}</span>
+          {r.builtin ? <span className="ml-2 align-middle"><Tag tone="neutral">内置</Tag></span> : null}
+        </span>
+      ),
+    },
+    {
+      key: 'scope',
+      header: '级别',
+      className: 'w-24 text-center',
+      render: (r) => (r.scope === 1 ? <Tag tone="accent">租户级</Tag> : <Tag tone="accent">团队级</Tag>),
+    },
+    {
+      key: 'perms',
+      header: '权限码',
+      className: 'min-w-[220px]',
+      titleOf: (r) => permsOf(r).join('、') || undefined,
+      render: (r) => {
+        const perms = permsOf(r);
+        return perms.length > 0 ? (
+          <span className="text-xs text-[var(--muted)]">
+            {perms.slice(0, 6).map((c) => (
+              <span key={c} className="mr-1 rounded border border-[var(--border)] px-1 py-px font-mono">
+                {c}
+              </span>
+            ))}
+            {perms.length > 6 ? <span className="ml-1">+{perms.length - 6}</span> : null}
+          </span>
+        ) : (
+          <span className="text-xs text-[var(--muted)]">—</span>
+        );
+      },
+    },
+    {
+      key: 'actions',
+      header: '操作',
+      className: 'w-28 text-center',
+      render: (r) => (
+        <RequirePerm code="role:manage" scope="tenant">
+          {r.builtin ? (
+            <span className="inline-flex items-center gap-1 text-xs text-[var(--muted)]">只读</span>
+          ) : (
+            <span className="inline-flex justify-center gap-1">
+              <IconBtn
+                icon="pencil"
+                label="编辑"
+                onClick={() => {
+                  setEditing(r);
+                  setEditName(r.name);
+                  setEditChecked(new Set(permsOf(r)));
+                  setDialogError(null);
+                }}
+              />
+              <IconBtn icon="trash" label="删除" tone="danger" onClick={() => setRemoving(r)} />
+            </span>
+          )}
+        </RequirePerm>
+      ),
+    },
+  ];
 
   const submitCreate = async () => {
     const trimmed = code.trim();
     if (!tenantId || trimmed.length === 0 || submitting) return;
     setSubmitting(true);
-    setSubmitError(null);
+    setDialogError(null);
     try {
-      await client.createRole(tenantId, { code: trimmed, name: name.trim() || trimmed, scope, perms: splitChecked(checked) });
+      await client.createRole(tenantId, {
+        code: trimmed,
+        name: name.trim() || trimmed,
+        scope,
+        perms: [...checked],
+      });
       setCreating(false);
       setCode('');
       setName('');
       setChecked(new Set());
+      toast.success(`角色「${name.trim() || trimmed}」已创建`);
       void refresh();
       load();
     } catch (e: unknown) {
-      setSubmitError(e instanceof Error ? e.message : '创建角色失败，请稍后重试');
+      // role_may_hold 1001 等服务端消息直接透出
+      setDialogError(e instanceof Error ? e.message : '创建角色失败，请稍后重试');
     } finally {
       setSubmitting(false);
     }
@@ -103,15 +175,19 @@ export function RolesPage() {
   const submitEdit = async () => {
     if (!tenantId || !editing || submitting) return;
     setSubmitting(true);
-    setSubmitError(null);
+    setDialogError(null);
     try {
-      await client.updateRole(tenantId, editing.id, { perms: splitChecked(editChecked) });
+      await client.updateRole(tenantId, editing.id, {
+        name: editName.trim() || undefined,
+        perms: [...editChecked],
+      });
       setEditing(null);
+      toast.success('角色权限集已保存');
       void refresh();
       load();
     } catch (e: unknown) {
-      // PATCH 端点未上线时 404；内置角色 4702——服务端消息直接透出
-      setSubmitError(e instanceof Error ? e.message : '保存角色失败，请稍后重试');
+      // 内置角色 4702——服务端消息直接透出
+      setDialogError(e instanceof Error ? e.message : '保存角色失败，请稍后重试');
     } finally {
       setSubmitting(false);
     }
@@ -120,45 +196,26 @@ export function RolesPage() {
   const submitRemove = async () => {
     if (!tenantId || !removing || submitting) return;
     setSubmitting(true);
-    setSubmitError(null);
     try {
       await client.deleteRole(tenantId, removing.id);
+      toast.success(`角色「${removing.name || removing.code}」已删除`);
       setRemoving(null);
       void refresh();
       load();
     } catch (e: unknown) {
-      setSubmitError(e instanceof Error ? e.message : '删除角色失败，请稍后重试');
+      // 4702 内置 / 4703 被成员引用——服务端消息直接透出
+      toast.error(e instanceof Error ? e.message : '删除角色失败');
       setRemoving(null);
     } finally {
       setSubmitting(false);
     }
   };
 
-  const permCheckboxList = (
-    items: PermItemDto[],
-    scopeLevel: 1 | 2,
-    current: Set<string>,
-    apply: (next: Set<string>) => void,
-  ) => {
-    const assignable = assignableBy(scopeLevel);
-    return (
-      <div className="grid grid-cols-2 gap-x-4 gap-y-1.5">
-        {items.filter(assignable).map((p) => (
-          <label key={p.code} className="flex items-center gap-2 text-sm text-[var(--text)]">
-            <input
-              type="checkbox"
-              checked={current.has(p.code)}
-              onChange={() => toggleChecked(current, p.code, apply)}
-            />
-            <span className="font-mono text-xs">{p.code}</span>
-            <span className="rounded border border-[var(--border)] px-1 text-[10px] text-[var(--muted)]">
-              {p.scope}
-            </span>
-          </label>
-        ))}
-      </div>
-    );
-  };
+  const permTreeField = (scopeLevel: 1 | 2, current: Set<string>, apply: (next: Set<string>) => void) => (
+    <Field label="权限集" hint={scopeLevel === 1 ? '租户级角色可勾选租户与团队权限；团队级角色仅团队权限。' : '团队级角色仅可勾选团队作用域权限码。'}>
+      <PermCheckTree items={tree} scopes={scopesFor(scopeLevel)} selected={current} onChange={apply} />
+    </Field>
+  );
 
   return (
     <div className="flex h-full flex-col">
@@ -174,82 +231,51 @@ export function RolesPage() {
         </div>
       </header>
 
-      <main className="flex-1 px-6 py-5">
-        <div className="mx-auto max-w-3xl space-y-4">
-          <ErrorBanner message={loadError ?? submitError} />
-          <div className="flex items-center justify-between">
-            <p className="text-sm text-[var(--muted)]">内置角色只读；自定义角色的权限集决定成员的菜单与操作可用性。</p>
+      <main className="flex min-h-0 flex-1 flex-col px-6 py-5">
+        <ErrorBanner message={loadError} />
+        <Toolbar
+          left={
+            <>
+              <SearchInput value={keyword} onChange={(v) => { setKeyword(v); pager.reset(); }} placeholder="搜索角色或权限码…" />
+              <Tag tone="accent">共 {roles?.length ?? 0} 个</Tag>
+            </>
+          }
+          right={
             <RequirePerm code="role:manage" scope="tenant">
               <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
                 新建角色
               </button>
             </RequirePerm>
-          </div>
-
-          <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--card)] [box-shadow:var(--shadow-sm),var(--edge-hi)]">
-            <ListPlaceholder loading={roles === null} empty={roles?.length === 0} emptyText="暂无角色" />
-            {roles != null && roles.length > 0 ? (
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-[var(--border)] text-left text-[var(--muted)]">
-                    <th className="px-4 py-2.5 font-medium">角色</th>
-                    <th className="px-4 py-2.5 font-medium">级别</th>
-                    <th className="px-4 py-2.5 font-medium">权限码</th>
-                    <th className="px-4 py-2.5 font-medium">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {roles.map((r) => (
-                    <tr key={r.id} className="border-b border-[var(--border)] last:border-b-0">
-                      <td className="px-4 py-2.5 text-[var(--text)]">
-                        {r.name || r.code}
-                        {r.builtin ? (
-                          <span className="ml-2 rounded border border-[var(--border)] px-1 text-[10px] text-[var(--muted)]">
-                            内置
-                          </span>
-                        ) : null}
-                      </td>
-                      <td className="px-4 py-2.5 text-[var(--muted)]">{r.scope === 1 ? '租户级' : '团队级'}</td>
-                      <td className="px-4 py-2.5 text-xs text-[var(--muted)]">
-                        {[...r.menuPerms, ...r.resourcePerms].length > 0
-                          ? [...r.menuPerms, ...r.resourcePerms].join('、')
-                          : '—'}
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <RequirePerm code="role:manage" scope="tenant">
-                          {r.builtin ? (
-                            <span className="text-xs text-[var(--muted)]">只读</span>
-                          ) : (
-                            <span className="flex gap-3">
-                              <button
-                                type="button"
-                                className="cursor-pointer text-[var(--accent)] hover:underline"
-                                onClick={() => {
-                                  setEditing(r);
-                                  setEditChecked(new Set([...r.menuPerms, ...r.resourcePerms]));
-                                  setSubmitError(null);
-                                }}
-                              >
-                                编辑
-                              </button>
-                              <button
-                                type="button"
-                                className="cursor-pointer text-[var(--muted-light)] hover:underline"
-                                onClick={() => setRemoving(r)}
-                              >
-                                删除
-                              </button>
-                            </span>
-                          )}
-                        </RequirePerm>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            ) : null}
-          </div>
-        </div>
+          }
+        />
+        <DataTable
+          columns={columns}
+          rows={roles === null ? null : pager.pageRows}
+          rowKey={(r) => r.id}
+          empty={
+            <EmptyState
+              icon="shield"
+              title={keyword ? '没有匹配的角色' : '暂无自定义角色'}
+              hint={keyword ? '换个关键词试试' : '内置角色（租户管理员/团队成员等）默认就绪；点击右上角「新建角色」创建自定义角色'}
+              action={
+                !keyword ? (
+                  <RequirePerm code="role:manage" scope="tenant">
+                    <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
+                      新建角色
+                    </button>
+                  </RequirePerm>
+                ) : undefined
+              }
+            />
+          }
+        />
+        <Pagination
+          total={pager.total}
+          page={pager.page}
+          pageSize={pager.pageSize}
+          onPageChange={pager.setPage}
+          onPageSizeChange={(s) => pager.setPageSize(s)}
+        />
       </main>
 
       <Modal
@@ -257,7 +283,7 @@ export function RolesPage() {
         title="新建角色"
         onClose={() => {
           setCreating(false);
-          setSubmitError(null);
+          setDialogError(null);
         }}
         footer={
           <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitCreate()}>
@@ -266,24 +292,13 @@ export function RolesPage() {
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={submitError} />
+          <ErrorBanner message={dialogError} />
           <div className="grid grid-cols-2 gap-4">
             <Field label="角色代码" htmlFor="role-code" hint="标识符，如 reviewer。">
-              <input
-                id="role-code"
-                className="form-control"
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-              />
+              <input id="role-code" className="form-control" value={code} onChange={(e) => setCode(e.target.value)} />
             </Field>
             <Field label="显示名" htmlFor="role-name">
-              <input
-                id="role-name"
-                className="form-control"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="缺省与代码一致"
-              />
+              <input id="role-name" className="form-control" value={name} onChange={(e) => setName(e.target.value)} placeholder="缺省与代码一致" />
             </Field>
           </div>
           <Field label="级别" htmlFor="role-scope" hint="团队级角色只能勾选团队作用域的权限码。">
@@ -292,37 +307,32 @@ export function RolesPage() {
               className="form-control"
               value={scope}
               onChange={(e) => {
-                setScope(Number(e.target.value) === 2 ? 2 : 1);
-                setChecked((prev) => {
-                  if (Number(e.target.value) === 2) {
-                    // 切到团队级：清掉已勾的租户码
-                    const next = new Set<string>();
+                const next = Number(e.target.value) === 2 ? 2 : 1;
+                setScope(next === 2 ? 2 : 1);
+                if (next === 2) {
+                  // 切到团队级：清掉已勾的租户码
+                  setChecked((prev) => {
+                    const out = new Set<string>();
                     for (const c of prev) {
                       const item = tree.find((p) => p.code === c);
-                      if (item?.scope === 'team') next.add(c);
+                      if (item?.scope === 'team') out.add(c);
                     }
-                    return next;
-                  }
-                  return prev;
-                });
+                    return out;
+                  });
+                }
               }}
             >
               <option value={1}>租户级</option>
               <option value={2}>团队级</option>
             </select>
           </Field>
-          <Field label="菜单权限（menu:*）">
-            {permCheckboxList(groups.menu, scope, checked, setChecked)}
-          </Field>
-          <Field label="资源权限">
-            {permCheckboxList(groups.resource, scope, checked, setChecked)}
-          </Field>
+          {permTreeField(scope, checked, setChecked)}
         </div>
       </Modal>
 
       <Modal
         open={editing != null}
-        title="编辑角色权限集"
+        title="编辑角色"
         onClose={() => setEditing(null)}
         footer={
           <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitEdit()}>
@@ -331,34 +341,27 @@ export function RolesPage() {
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={submitError} />
+          <ErrorBanner message={dialogError} />
           <p className="text-sm text-[var(--muted)]">
-            调整「{editing?.name || editing?.code}」（{editing?.scope === 1 ? '租户级' : '团队级'}）的权限码；
-            保存后该角色全部成员的权限簿立即失效并重拉。
+            调整「{editing?.name || editing?.code}」（{editing?.scope === 1 ? '租户级' : '团队级'}）；保存后该角色全部成员的权限簿立即失效并重拉。
           </p>
-          <Field label="菜单权限（menu:*）">
-            {permCheckboxList(groups.menu, editing?.scope === 1 ? 1 : 2, editChecked, setEditChecked)}
+          <Field label="显示名" htmlFor="role-edit-name">
+            <input id="role-edit-name" className="form-control" value={editName} onChange={(e) => setEditName(e.target.value)} />
           </Field>
-          <Field label="资源权限">
-            {permCheckboxList(groups.resource, editing?.scope === 1 ? 1 : 2, editChecked, setEditChecked)}
-          </Field>
+          {editing ? permTreeField(editing.scope === 1 ? 1 : 2, editChecked, setEditChecked) : null}
         </div>
       </Modal>
 
-      <Modal
+      <ConfirmDialog
         open={removing != null}
         title="删除角色"
+        message={`删除「${removing?.name || removing?.code}」？仍有成员引用时会被拒绝（4703），内置角色不可删除（4702）。`}
+        confirmText="确认删除"
+        danger
+        submitting={submitting}
+        onConfirm={() => void submitRemove()}
         onClose={() => setRemoving(null)}
-        footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitRemove()}>
-            确认删除
-          </button>
-        }
-      >
-        <p className="text-sm text-[var(--text)]">
-          删除「{removing?.name || removing?.code}」；仍有成员引用时会被拒绝（内置角色不可删除）。
-        </p>
-      </Modal>
+      />
     </div>
   );
 }

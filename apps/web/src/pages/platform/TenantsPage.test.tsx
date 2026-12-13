@@ -3,7 +3,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantsPage } from '@/pages/platform/TenantsPage';
-import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/orgTestHarness';
+import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 beforeEach(() => {
@@ -41,8 +41,8 @@ describe('TenantsPage', () => {
       route: '/platform/tenants',
       client: { listTenants, createTenant },
     });
-    await waitFor(() => expect(screen.getByText('新建租户')).toBeInTheDocument());
-    await userEvent.click(screen.getByText('新建租户'));
+    await waitFor(() => expect(screen.getAllByText('新建租户').length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByText('新建租户')[0]!);
     await userEvent.type(screen.getByLabelText('租户名称'), '租户乙');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
     await waitFor(() => expect(createTenant).toHaveBeenCalledWith({ name: '租户乙' }));
@@ -59,8 +59,8 @@ describe('TenantsPage', () => {
         createTenant: vi.fn().mockRejectedValue(orgError(1001, '租户名称不合法')),
       },
     });
-    await waitFor(() => expect(screen.getByText('新建租户')).toBeInTheDocument());
-    await userEvent.click(screen.getByText('新建租户'));
+    await waitFor(() => expect(screen.getAllByText('新建租户').length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByText('新建租户')[0]!);
     await userEvent.type(screen.getByLabelText('租户名称'), '非法');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
     await waitFor(() => expect(screen.getByTestId('error-banner')).toHaveTextContent('租户名称不合法'));

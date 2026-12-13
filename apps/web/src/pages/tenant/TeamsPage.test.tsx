@@ -3,7 +3,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TeamsPage } from '@/pages/tenant/TeamsPage';
-import { makeMeFixture, renderPage, resetMe, setupMe } from '@/test/orgTestHarness';
+import { makeMeFixture, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/teams', route: '/tenants/t-1/teams' };
@@ -45,8 +45,8 @@ describe('TeamsPage', () => {
         { id: 'tm-3', tenantId: 't-1', name: '新团队', archivedAt: null },
       ]);
     renderPage(<TeamsPage />, { ...PARAMS, client: { listTeams, createTeam } });
-    await waitFor(() => expect(screen.getByText('新建团队')).toBeInTheDocument());
-    await userEvent.click(screen.getByText('新建团队'));
+    await waitFor(() => expect(screen.getAllByText('新建团队').length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByText('新建团队')[0]!);
     await userEvent.type(screen.getByLabelText('团队名称'), '新团队');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
     await waitFor(() => expect(createTeam).toHaveBeenCalledWith('t-1', '新团队'));
@@ -58,8 +58,8 @@ describe('TeamsPage', () => {
     const updateTeam = vi.fn().mockResolvedValue(undefined);
     const listTeams = vi.fn().mockResolvedValue([{ id: 'tm-1', tenantId: 't-1', name: '团队一', archivedAt: null }]);
     renderPage(<TeamsPage />, { ...PARAMS, client: { listTeams, updateTeam } });
-    await waitFor(() => expect(screen.getByText('改名')).toBeInTheDocument());
-    await userEvent.click(screen.getByText('改名'));
+    await waitFor(() => expect(screen.getByRole('button', { name: '改名' })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '改名' }));
     const input = screen.getByLabelText('新名称');
     await userEvent.clear(input);
     await userEvent.type(input, '改名团队');
