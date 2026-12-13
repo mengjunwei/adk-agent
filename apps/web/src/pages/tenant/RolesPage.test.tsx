@@ -80,12 +80,11 @@ describe('RolesPage', () => {
     expect(menuBox.checked).toBe(true);
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
     await waitFor(() => expect(createRole).toHaveBeenCalledTimes(1));
-    expect(createRole).toHaveBeenCalledWith({
+    expect(createRole).toHaveBeenCalledWith('t-1', {
       code: 'reviewer',
       name: 'reviewer',
       scope: 1,
-      menuPerms: ['menu:teams'],
-      resourcePerms: [],
+      perms: ['menu:teams'],
     });
   });
 
@@ -120,7 +119,7 @@ describe('RolesPage', () => {
     await waitFor(() =>
       expect(screen.getByTestId('error-banner')).toHaveTextContent('角色仍被成员引用，不可删除'),
     );
-    expect(deleteRole).toHaveBeenCalledWith('r-custom');
+    expect(deleteRole).toHaveBeenCalledWith('t-1', 'r-custom');
   });
 
   it('无 role:manage 时新建入口不渲染', async () => {

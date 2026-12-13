@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
+import { ApiError } from '@/api/client';
 import type { Page, SessionDto } from '@/api/types';
 import { ContextSwitcher } from '@/components/ContextSwitcher';
 import { usePerm } from '@/auth/meStore';
@@ -137,6 +138,12 @@ export function AppSidebar(props: {
   const navigate = useNavigate();
   const location = useLocation();
   const { theme, toggle: toggleTheme } = useTheme();
+  // 组织上下文与权限（Task 4.4 契约切换）：会话列表/新建走团队前缀路由
+  const { me, currentTenant, currentTeam } = usePerm();
+  const teamId = currentTeam?.id ?? null;
+  // 写门控（C3 终稿 B 口径）：列表 = 纯成员语义（TeamCtx 成功即可列）；
+  // 新建/上传 = session:create（403 语义仅写操作缺码），码级门控禁用按钮
+  const canCreateSession = me != null && currentTeam != null && currentTeam.perms.includes('session:create');
   const [page, setPage] = useState<Page<SessionDto> | null>(null);
   // 游标为 string（phase4 定稿 Option<String>）：首页空串，翻页透传上页 nextCursor
   const [cursor, setCursor] = useState('');
@@ -151,20 +158,28 @@ export function AppSidebar(props: {
 
   const load = useCallback(
     (nextCursor: string) => {
+      // 无团队上下文（如仅平台管理员）不发请求（PM 裁定 2：预期行为空态引导，非缺陷）；
+      // 旧团队列表残留由渲染层按 !teamId 遮蔽（避免 effect 内同步 setState）
+      if (!teamId) return;
       void client
         // 后端游标参数名为 before（routes/sessions.rs ListQuery），值为 RFC3339 时间串：
         // 必须 encodeURIComponent——未编码的 '+' 会被 query 解码为空格致解析失败静默拉第一页
         .httpFetch<Page<SessionDto>>(
-          `/api/sessions?before=${encodeURIComponent(nextCursor)}&limit=${PAGE_SIZE}`,
+          `/api/teams/${teamId}/sessions?before=${encodeURIComponent(nextCursor)}&limit=${PAGE_SIZE}`,
         )
         .then((data) => {
           // 清错误放在异步回调内：effect 体内同步 setState 会触发 react-hooks/set-state-in-effect
           setLoadError(null);
           setPage(data);
         })
-        .catch(() => setLoadError('会话列表加载失败'));
+        .catch((e: unknown) => {
+          // 错误分层（C3 终稿 B）：非成员/不存在/已归档一律 404（3002 防探测）；403 语义
+          // 仅写操作缺码，成员侧列表不出现——两分支文案统一「无权限访问该团队资源」
+          if (e instanceof ApiError) setLoadError('无权限访问该团队资源');
+          else setLoadError('会话列表加载失败');
+        });
     },
-    [client],
+    [client, teamId],
   );
 
   useEffect(() => {
@@ -172,11 +187,11 @@ export function AppSidebar(props: {
   }, [load, cursor]);
 
   const createSession = async () => {
-    if (creating) return;
+    if (creating || !teamId || !canCreateSession) return;
     setCreating(true);
     const seq = ++createSeq.current;
     try {
-      const created = await client.httpFetch<SessionDto>('/api/sessions', {
+      const created = await client.httpFetch<SessionDto>(`/api/teams/${teamId}/sessions`, {
         json: { source: 1 },
       });
       if (seq !== createSeq.current) return;
@@ -198,9 +213,6 @@ export function AppSidebar(props: {
   const navAccountActive = location.pathname === '/account';
 
   // 组织管理菜单（A1 Task 5.1）：由注册表按 menu 码过滤渲染；无任何可见项不占位。
-  // 会话轨道的 menu:sessions 门控属 team 域连带（后端 /api/teams/{team_id}/sessions
-  // 落地后同轮对接），本轮不动会话数据流。
-  const { me, currentTenant, currentTeam } = usePerm();
   const adminMenus: MenuNode[] = visibleMenus(me, currentTenant?.id ?? null, currentTeam?.id ?? null);
   const isMenuActive = (m: MenuNode): boolean => m.path != null && location.pathname === m.path;
 
@@ -230,13 +242,22 @@ export function AppSidebar(props: {
       {/* 组织上下文切换器（当前租户/团队；无上下文时不渲染） */}
       <ContextSwitcher />
 
-      {/* 新建会话（主操作钮） */}
+      {/* 新建会话（主操作钮；C3 终稿 B：session:create 仅守写操作——无团队上下文或
+          当前角色无码时禁用 + tooltip 说明原因，预期行为非缺陷） */}
       <button
         type="button"
         className="sb-new"
-        title={collapsed ? '新建会话' : undefined}
+        title={
+          !teamId
+            ? '选择租户与团队后可新建会话'
+            : !canCreateSession
+              ? '当前角色无会话创建权限'
+              : collapsed
+                ? '新建会话'
+                : undefined
+        }
+        disabled={creating || !teamId || !canCreateSession}
         onClick={() => void createSession()}
-        disabled={creating}
       >
         <PlusIcon />
         <span className="hide-c">{creating ? '创建中…' : '新建会话'}</span>
@@ -275,11 +296,14 @@ export function AppSidebar(props: {
       {/* 会话轨道 */}
       <div className="sb-sessions-head hide-c">会话列表</div>
       <div className="sb-sessions" data-testid="sidebar-sessions">
-        {loadError ? <div className="sb-error">{loadError}</div> : null}
-        {page && page.items.length === 0 && !loadError ? (
+        {loadError && teamId ? <div className="sb-error">{loadError}</div> : null}
+        {!teamId && !loadError ? (
+          <div className="sb-sessions-empty hide-c">选择租户与团队后查看会话</div>
+        ) : null}
+        {teamId && page && page.items.length === 0 && !loadError ? (
           <div className="sb-sessions-empty hide-c">暂无会话，点击上方新建</div>
         ) : null}
-        {(page?.items ?? []).map((s) => {
+        {(teamId ? (page?.items ?? []) : []).map((s) => {
           const active = s.id === activeId;
           return (
             <a
@@ -301,7 +325,7 @@ export function AppSidebar(props: {
           );
         })}
         {/* 加载更多（游标分页：还有下一页时展示） */}
-        {page?.nextCursor != null ? (
+        {teamId && page?.nextCursor != null ? (
           <button type="button" className="sb-more hide-c" onClick={() => setCursor(page.nextCursor ?? '')}>
             加载更多
           </button>

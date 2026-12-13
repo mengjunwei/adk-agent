@@ -14,11 +14,12 @@ function makeClient() {
       if (path === '/api/sessions/s-1') {
         return {
           id: 's-1',
+          teamId: 't-1',
           title: '测试会话',
           settings: { modelId: 'm-2', thinkingLevel: 'high', approvalPolicy: 'if_needed' },
         };
       }
-      if (path === '/api/models') {
+      if (path === '/api/teams/t-1/models') {
         return {
           items: [
             { id: 'm-1', displayName: '模型一号' },

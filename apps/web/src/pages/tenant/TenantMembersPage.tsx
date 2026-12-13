@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
-import type { MemberDto, RoleDto } from '@/api/types/org';
+import type { MemberDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
@@ -41,9 +41,9 @@ export function TenantMembersPage() {
         setLoadError(e instanceof Error ? e.message : '成员列表加载失败');
         setMembers([]);
       });
-    // 角色下拉数据源（就绪端点 /api/roles：请求租户上下文）：失败静默（下拉留空 + 添加不可用提示）
+    // 角色下拉数据源（4.4 契约：/api/tenants/{tenantId}/roles）：失败静默（下拉留空 + 添加不可用提示）
     void client
-      .listRoles()
+      .listRoles(tenantId)
       .then((rows) => {
         setRoles(rows);
       })

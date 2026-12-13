@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
-import type { TeamDto } from '@/api/types/org';
+import type { TeamDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
 

@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
-import type { MemberDto, RoleDto } from '@/api/types/org';
+import type { MemberDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
@@ -32,7 +32,8 @@ export function TeamMembersPage() {
 
   // 页面路由只有 teamId：所属租户优先从 me.teams 反查，回退当前租户上下文
   const tenantId = me?.teams.find((t) => t.id === teamId)?.tenantId ?? currentTenant?.id ?? null;
-  const teamRoles = roles.filter((r) => r.scope === 2);
+  // 渲染层遮蔽：tenantId 反查不可用时不展示残留角色选项（数据清理由 load 的守卫承担）
+  const teamRoles = tenantId ? roles.filter((r) => r.scope === 2) : [];
 
   const load = useCallback(() => {
     if (!teamId) return;
@@ -46,11 +47,15 @@ export function TeamMembersPage() {
         setLoadError(e instanceof Error ? e.message : '成员列表加载失败');
         setMembers([]);
       });
-    void client
-      .listRoles()
-      .then((rows) => setRoles(rows))
-      .catch(() => setRoles([]));
-  }, [client, teamId]);
+    // 4.4 契约：角色下拉走租户域 /api/tenants/{tenantId}/roles（tenantId 由 me.teams
+    // 反查）；反查不可用时渲染层按 tenantId 遮蔽下拉选项（避免 effect 内同步 setState）
+    if (tenantId) {
+      void client
+        .listRoles(tenantId)
+        .then((rows) => setRoles(rows))
+        .catch(() => setRoles([]));
+    }
+  }, [client, teamId, tenantId]);
 
   useEffect(() => {
     load();

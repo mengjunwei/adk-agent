@@ -45,7 +45,7 @@ describe('TenantsPage', () => {
     await userEvent.click(screen.getByText('新建租户'));
     await userEvent.type(screen.getByLabelText('租户名称'), '租户乙');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
-    await waitFor(() => expect(createTenant).toHaveBeenCalledWith('租户乙'));
+    await waitFor(() => expect(createTenant).toHaveBeenCalledWith({ name: '租户乙' }));
     await waitFor(() => expect(screen.getByText('租户乙')).toBeInTheDocument());
   });
 

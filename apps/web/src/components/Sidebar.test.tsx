@@ -1,10 +1,11 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Outlet, Route, Routes } from 'react-router';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppSidebar } from '@/components/AppSidebar';
 import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
+import { makeMeFixture, resetMe, setupMe } from '@/test/orgTestHarness';
 
 function pageOf(items: unknown[], nextCursor: string | null): Response {
   return new Response(JSON.stringify({ code: 0, message: 'ok', data: { items, nextCursor } }), {
@@ -47,6 +48,13 @@ function renderSidebar(fetchImpl: typeof fetch, initialEntries: string[] = ['/']
 }
 
 describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => {
+  // Task 4.4 契约切换（Commit 1）：会话数据面走团队前缀路由，me 上下文为数据源——
+  // 会话类用例统一装载授权 me（teamId=tm-1、持 session:create 写码）；无 me 用例单独构造
+  beforeEach(async () => {
+    resetMe();
+    await setupMe(makeMeFixture({ teamPerms: ['session:create'] }));
+  });
+
   it('渲染会话列表（标题/时间短格式 + 行形态 sb-session）', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(
       pageOf(
@@ -60,7 +68,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByText('重构认证模块')).toBeInTheDocument());
     expect(screen.getByText('写部署文档')).toBeInTheDocument();
-    expect(fetchImpl).toHaveBeenCalledWith('/api/sessions?before=&limit=20', expect.anything());
+    expect(fetchImpl).toHaveBeenCalledWith('/api/teams/tm-1/sessions?before=&limit=20', expect.anything());
     // 行形态：sb-session 语言（dot + 标题 + mono 时间）
     const row = screen.getByText('重构认证模块').closest('a');
     expect(row?.className).toContain('sb-session');
@@ -95,7 +103,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await userEvent.click(screen.getByRole('button', { name: '新建会话' }));
     await waitFor(() => expect(screen.getByText('聊天页')).toBeInTheDocument());
     expect(fetchImpl).toHaveBeenLastCalledWith(
-      '/api/sessions',
+      '/api/teams/tm-1/sessions',
       expect.objectContaining({ json: { source: 1 } }),
     );
   });
@@ -114,7 +122,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await userEvent.click(screen.getByRole('button', { name: '加载更多' }));
     await waitFor(() => expect(screen.getByText('第二页')).toBeInTheDocument());
     expect(fetchImpl).toHaveBeenLastCalledWith(
-      '/api/sessions?before=1&limit=20',
+      '/api/teams/tm-1/sessions?before=1&limit=20',
       expect.anything(),
     );
   });
@@ -167,5 +175,45 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     expect(document.documentElement.dataset.theme).not.toBe(before);
     // 持久化写入（useTheme 契约）
     expect(['light', 'dark']).toContain(localStorage.getItem('adk.theme'));
+  });
+
+  // ── Task 4.4 契约切换降级断言（C3 终稿 B 口径；TC-FE-05 前端侧）──
+
+  it('无团队上下文：空态引导「选择租户与团队后查看会话」+ 不发请求 + 新建按钮禁用', async () => {
+    // 无 me（如仅平台管理员）：resetMe 后不装载 me——预期行为空态引导（PM 裁定 2）
+    resetMe();
+    const fetchImpl = vi.fn();
+    renderSidebar(fetchImpl);
+    expect(await screen.findByText('选择租户与团队后查看会话')).toBeInTheDocument();
+    // 不发请求（无 404 噪音——降级设计首选：入口不发请求）
+    expect(fetchImpl).not.toHaveBeenCalled();
+    const newBtn = screen.getByRole('button', { name: '新建会话' });
+    expect(newBtn).toBeDisabled();
+    expect(newBtn).toHaveAttribute('title', '选择租户与团队后可新建会话');
+  });
+
+  it('有团队但无 session:create 码：列表照常拉取（纯成员语义），新建禁用 + 无权限 tooltip', async () => {
+    resetMe();
+    // teamPerms 空：成员身份在（可列——B 口径列表无码要求），但无写码
+    await setupMe(makeMeFixture({ teamPerms: [] }));
+    const fetchImpl = vi.fn().mockResolvedValue(pageOf([], null));
+    renderSidebar(fetchImpl);
+    await waitFor(() => expect(fetchImpl).toHaveBeenCalledWith('/api/teams/tm-1/sessions?before=&limit=20', expect.anything()));
+    expect(await screen.findByText('暂无会话，点击上方新建')).toBeInTheDocument();
+    const newBtn = screen.getByRole('button', { name: '新建会话' });
+    expect(newBtn).toBeDisabled();
+    expect(newBtn).toHaveAttribute('title', '当前角色无会话创建权限');
+  });
+
+  it('列表 404（非成员/不存在/已归档）：呈现防探测文案「无权限访问该团队资源」', async () => {
+    // 真实链路：httpFetch 把 404 错误信封归一为 ApiError 抛出——测试用同构构造
+    const { ApiError } = await import('@/api/client');
+    const fetchImpl = vi.fn().mockRejectedValue(
+      new ApiError({ code: 3002, message: '资源不存在', detail: null, traceId: '' }, 404),
+    );
+    renderSidebar(fetchImpl);
+    expect(await screen.findByText('无权限访问该团队资源')).toBeInTheDocument();
+    // 新建按钮不受列表错误影响（独立门控：有团队有码 → 可用）
+    expect(screen.getByRole('button', { name: '新建会话' })).not.toBeDisabled();
   });
 });

@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router';
 import { useApi } from '@/api/context';
-import type { AccountDto } from '@/api/types/org';
+import type { AccountDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
 
@@ -101,7 +101,7 @@ export function AccountsPage() {
                     <tr key={a.id} className="border-b border-[var(--border)] last:border-b-0">
                       <td className="px-4 py-2.5 text-[var(--text)]">{a.username ?? '（已删除）'}</td>
                       <td className="px-4 py-2.5 text-[var(--text)]">{a.displayName || '—'}</td>
-                      <td className="px-4 py-2.5 text-[var(--muted)]">{a.isAdmin ? '是' : '否'}</td>
+                      <td className="px-4 py-2.5 text-[var(--muted)]">{a.isPlatformAdmin ? '是' : '否'}</td>
                     </tr>
                   ))}
                 </tbody>

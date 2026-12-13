@@ -22,14 +22,14 @@ describe('AccountsPage', () => {
       route: '/platform/accounts',
       client: {
         listAccounts: vi.fn().mockResolvedValue([
-          { id: 'u-a', username: 'alice', displayName: '爱丽丝', isAdmin: true },
-          { id: 'u-b', username: 'bob', displayName: '', isAdmin: false },
+          { id: 'u-a', username: 'alice', displayName: '爱丽丝', isPlatformAdmin: true },
+          { id: 'u-b', username: 'bob', displayName: '', isPlatformAdmin: false },
         ]),
       },
     });
     await waitFor(() => expect(screen.getByText('alice')).toBeInTheDocument());
     expect(screen.getByText('爱丽丝')).toBeInTheDocument();
-    // isAdmin 标记列
+    // isPlatformAdmin 标记列
     expect(screen.getByText('是')).toBeInTheDocument();
     expect(screen.getAllByText('否').length).toBe(1);
     // displayName 空串展示占位
@@ -41,10 +41,10 @@ describe('AccountsPage', () => {
     const createAccount = vi.fn().mockResolvedValue({ id: 'u-c' });
     const listAccounts = vi
       .fn()
-      .mockResolvedValueOnce([{ id: 'u-a', username: 'alice', displayName: '爱丽丝', isAdmin: false }])
+      .mockResolvedValueOnce([{ id: 'u-a', username: 'alice', displayName: '爱丽丝', isPlatformAdmin: false }])
       .mockResolvedValueOnce([
-        { id: 'u-a', username: 'alice', displayName: '爱丽丝', isAdmin: false },
-        { id: 'u-c', username: 'carol', displayName: '', isAdmin: false },
+        { id: 'u-a', username: 'alice', displayName: '爱丽丝', isPlatformAdmin: false },
+        { id: 'u-c', username: 'carol', displayName: '', isPlatformAdmin: false },
       ]);
     renderPage(<AccountsPage />, {
       path: '/platform/accounts',

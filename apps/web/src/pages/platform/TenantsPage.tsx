@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router';
 import { useApi } from '@/api/context';
-import type { TenantDto } from '@/api/types/org';
+import type { TenantDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
 
@@ -41,7 +41,7 @@ export function TenantsPage() {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      await client.createTenant(trimmed);
+      await client.createTenant({ name: trimmed });
       setCreating(false);
       setName('');
       load();

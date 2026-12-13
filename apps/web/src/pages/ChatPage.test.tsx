@@ -32,12 +32,12 @@ function makeClient(
     httpFetch: vi.fn(async (path: string, init?: { json?: unknown }) => {
       calls.push({ path, json: init?.json });
       if (path.endsWith('/api/sessions/s-1')) {
-        return opts?.session ?? { id: 's-1', title: '测试会话' };
+        return opts?.session ?? { id: 's-1', title: '测试会话', teamId: 't-1' };
       }
       if (path.includes('/events')) {
         return JSON.parse(events).data;
       }
-      if (path.endsWith('/api/models')) {
+      if (path.includes('/api/teams/') && path.endsWith('/models')) {
         const m = opts?.models;
         if (m instanceof Error) throw m;
         return m ?? [];
@@ -50,7 +50,7 @@ function makeClient(
       return Promise.resolve();
     }),
     // 附件上传通道（拖拽文件入会话 Z2 / 「+」链路共用）：固定回执
-    upload: vi.fn(async (file: File) => ({
+    upload: vi.fn(async (_teamId: string, file: File) => ({
       id: `u-${file.name}`,
       kind: 1,
       mime: file.type,
@@ -363,7 +363,7 @@ describe('ChatPage', () => {
   it('vision 门控（审计 P3 #24）：无 VL 会话模型显示提示行，VL/默认模型不显示', async () => {
     // 会话绑定无 vision 模型 → capabilities.vision=false → 提示行 + 门控
     const noVision = makeClient(EMPTY_EVENTS, {
-      session: { id: 's-1', title: '测试会话', modelId: 'm-text-only' },
+      session: { id: 's-1', title: '测试会话', teamId: 't-1', modelId: 'm-text-only' },
       models: [
         {
           id: 'm-text-only',
@@ -397,7 +397,7 @@ describe('ChatPage', () => {
 
   it('models 拉取失败不门控（能力未知收走功能是误伤——静默回落缺省放行）', async () => {
     const { client } = makeClient(EMPTY_EVENTS, {
-      session: { id: 's-1', title: '测试会话', modelId: 'm-x' },
+      session: { id: 's-1', title: '测试会话', teamId: 't-1', modelId: 'm-x' },
       models: new Error('boom'),
     });
     renderChat(client);
@@ -453,7 +453,7 @@ describe('ChatPage 拖拽文件入会话（Z2 对齐参照实现）', () => {
     // 遮罩收场
     expect(screen.queryByTestId('drag-overlay')).not.toBeInTheDocument();
     // upload 通道被调用（client.upload——Composer pickFiles 同链路）
-    await waitFor(() => expect(client.upload).toHaveBeenCalledWith(file));
+    await waitFor(() => expect(client.upload).toHaveBeenCalledWith('t-1', file));
     // chip 呈现（图片 chip alt=文件名）
     expect(screen.getByAltText('拖拽.png')).toBeInTheDocument();
   });

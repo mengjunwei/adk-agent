@@ -7,9 +7,9 @@
 // 契约发全量）；PATCH /api/roles/{id} 尚未进 main（"随路由重组上线"）——编辑保存
 // 真机会 404，错误条可读呈现。TODO：PATCH 上线后同轮对接，本页无需改前端。
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useParams } from 'react-router';
 import { useApi } from '@/api/context';
-import type { PermItemDto, RoleDto } from '@/api/types/org';
+import type { PermItemDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
 import { ErrorBanner, Field, ListPlaceholder, Modal } from '@/components/ui';
@@ -25,6 +25,7 @@ function permGroups(tree: PermItemDto[]) {
 
 export function RolesPage() {
   const client = useApi();
+  const { tenantId } = useParams<{ tenantId: string }>();
   const { refresh } = useMe();
   const [roles, setRoles] = useState<RoleDto[] | null>(null);
   const [tree, setTree] = useState<PermItemDto[]>([]);
@@ -41,8 +42,9 @@ export function RolesPage() {
   const [removing, setRemoving] = useState<RoleDto | null>(null);
 
   const load = useCallback(() => {
+    if (!tenantId) return;
     void client
-      .listRoles()
+      .listRoles(tenantId)
       .then((rows) => {
         setLoadError(null);
         setRoles(rows);
@@ -55,7 +57,7 @@ export function RolesPage() {
       .getPermTree()
       .then((rows) => setTree(rows))
       .catch(() => setTree([]));
-  }, [client]);
+  }, [client, tenantId]);
 
   useEffect(() => {
     load();
@@ -76,19 +78,15 @@ export function RolesPage() {
     apply(next);
   };
 
-  const splitChecked = (set: Set<string>): { menuPerms: string[]; resourcePerms: string[] } => {
-    const menuPerms = [...set].filter((c) => c.startsWith('menu:'));
-    const resourcePerms = [...set].filter((c) => !c.startsWith('menu:'));
-    return { menuPerms, resourcePerms };
-  };
+  const splitChecked = (set: Set<string>): string[] => [...set];
 
   const submitCreate = async () => {
     const trimmed = code.trim();
-    if (trimmed.length === 0 || submitting) return;
+    if (!tenantId || trimmed.length === 0 || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
-      await client.createRole({ code: trimmed, name: name.trim() || trimmed, scope, ...splitChecked(checked) });
+      await client.createRole(tenantId, { code: trimmed, name: name.trim() || trimmed, scope, perms: splitChecked(checked) });
       setCreating(false);
       setCode('');
       setName('');
@@ -103,11 +101,11 @@ export function RolesPage() {
   };
 
   const submitEdit = async () => {
-    if (!editing || submitting) return;
+    if (!tenantId || !editing || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
-      await client.updateRole(editing.id, splitChecked(editChecked));
+      await client.updateRole(tenantId, editing.id, { perms: splitChecked(editChecked) });
       setEditing(null);
       void refresh();
       load();
@@ -120,11 +118,11 @@ export function RolesPage() {
   };
 
   const submitRemove = async () => {
-    if (!removing || submitting) return;
+    if (!tenantId || !removing || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
-      await client.deleteRole(removing.id);
+      await client.deleteRole(tenantId, removing.id);
       setRemoving(null);
       void refresh();
       load();

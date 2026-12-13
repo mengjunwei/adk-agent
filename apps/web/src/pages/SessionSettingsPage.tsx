@@ -31,11 +31,16 @@ export function SessionSettingsPage() {
     void (async () => {
       try {
         const detail = await client.httpFetch<SessionDto>(`/api/sessions/${sessionId}`);
-        // /api/models 返回裸数组（非 Page 信封）：双形态兼容——数组直取，信封取 items
-        const page = await client.httpFetch<Page<ModelDto> | ModelDto[]>('/api/models');
+        // 模型清单走团队路径（Task 4.4 契约切换，门控降为 provider:read）：会话归属
+        // 团队反查（detail.teamId）；无团队归属时留空（下拉占位），不盲发请求
+        if (detail.teamId) {
+          // /api/teams/{teamId}/models 返回裸数组（非 Page 信封）：双形态兼容——数组直取，信封取 items
+          const page = await client.httpFetch<Page<ModelDto> | ModelDto[]>(`/api/teams/${detail.teamId}/models`);
+          if (!alive) return;
+          setModels(Array.isArray(page) ? page : (page.items ?? []));
+        }
         if (!alive) return;
         setSettings(detail.settings ?? EMPTY_SETTINGS);
-        setModels(Array.isArray(page) ? page : (page.items ?? []));
       } catch {
         if (alive) setError('设置加载失败，请刷新重试');
       }
