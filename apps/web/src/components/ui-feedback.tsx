@@ -39,6 +39,12 @@ export const toast = {
   },
 };
 
+/** 测试复位（toast store 模块级，用例间防泄漏）。 */
+export function resetToasts(): void {
+  toasts = [];
+  emit();
+}
+
 function subscribe(l: () => void) {
   listeners.add(l);
   return () => listeners.delete(l);

@@ -3,7 +3,10 @@ import { render } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { ApiClient, ApiClientProvider } from '@/api/context';
 import { Toaster } from '@/components/ui-feedback';
-import { clearMe, fetchMe, type Me } from '@/auth/meStore';
+import { clearMe, fetchMe } from '@/auth/meStore';
+import type { Me } from '@/auth/meStore';
+
+export type { Me };
 import { tokenStore } from '@/auth/tokenStore';
 import type { ReactElement } from 'react';
 

@@ -26,6 +26,10 @@ export const MENUS: MenuNode[] = [
   { key: 'roles', label: '角色管理', path: '/tenants/:tenantId/roles', perm: 'menu:roles', scope: 'tenant' },
   // 团队域（当前团队合并权限码）
   { key: 'teamMembers', label: '团队成员', path: '/teams/:teamId/members', perm: 'menu:team_members', scope: 'team' },
+  // FE2：skill/MCP 管理页——目录无专属 menu 码（30 码目录），可见性 = 列表可读码
+  // （skill:read / mcp:read，spec §4.1 列表与单查 *:read 的入口语义自然延伸）
+  { key: 'skills', label: 'Skill 管理', path: '/teams/:teamId/skills', perm: 'skill:read', scope: 'team' },
+  { key: 'mcpServers', label: 'MCP 管理', path: '/teams/:teamId/mcp-servers', perm: 'mcp:read', scope: 'team' },
 ];
 
 function tenantPermsOf(me: Me | null, tenantId: string | null): ReadonlySet<string> {

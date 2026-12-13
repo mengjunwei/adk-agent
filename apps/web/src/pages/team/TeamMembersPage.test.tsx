@@ -71,9 +71,8 @@ describe('TeamMembersPage', () => {
     });
     await waitFor(() => expect(screen.getAllByText('添加成员').length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByText('添加成员')[0]!);
-    // 候选下拉来自租户成员列表（鲍勃），且不含已在团队的成员约束由后端把关
-    const userSelect = screen.getByLabelText('候选成员') as HTMLSelectElement;
-    await userEvent.selectOptions(userSelect, 'u-b');
+    // 候选清单来自租户成员列表（UserSelector：搜索 + exclude 已在团成员，FE2 people 面板模式）
+    await userEvent.click(screen.getByRole('button', { name: /鲍勃/ }));
     // 团队角色下拉只含团队级（r-1/r-2，不含租户级 tenant_admin）
     const roleOptions = Array.from((screen.getByLabelText('团队角色') as HTMLSelectElement).options).map(
       (o) => o.value,
@@ -99,7 +98,7 @@ describe('TeamMembersPage', () => {
     });
     await waitFor(() => expect(screen.getAllByText('添加成员').length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByText('添加成员')[0]!);
-    await userEvent.selectOptions(screen.getByLabelText('候选成员'), 'u-b');
+    await userEvent.click(screen.getByRole('button', { name: /鲍勃/ }));
     await userEvent.selectOptions(screen.getByLabelText('团队角色'), 'r-2');
     await userEvent.click(screen.getByRole('button', { name: '添加' }));
     await waitFor(() => {

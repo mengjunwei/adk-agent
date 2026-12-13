@@ -33,3 +33,7 @@ export type { RoleDto } from './RoleDto';
 export type { TeamDto } from './TeamDto';
 export type { TenantDto } from './TenantDto';
 export type { VisibilityBody } from './VisibilityBody';
+export type { SkillDto } from './SkillDto';
+export type { McpServerDto } from './McpServerDto';
+export type { McpServerUpsert } from './McpServerUpsert';
+export type { ProbeResult } from './ProbeResult';

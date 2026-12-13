@@ -5,9 +5,13 @@ import type {
   AskAnswerRequest,
   Envelope,
   ErrorEnvelope,
+  McpServerDto,
+  McpServerUpsert,
   MemberDto,
   PermItemDto,
+  ProbeResult,
   RoleDto,
+  SkillDto,
   SseEvent,
   TeamDto,
   TenantDto,
@@ -397,6 +401,81 @@ export class ApiClient {
   /** 团队可分配角色清单（4.5 新端点，team:manage_members）——TeamMembersPage 角色下拉直连。 */
   listTeamRoles(teamId: string): Promise<RoleDto[]> {
     return this.httpFetch(`/api/teams/${teamId}/roles`);
+  }
+
+  // ---- skill 管理域（FE2；团队强绑定——所有查询携带当前 teamId，同名 slug 跨团队
+  // 天然隔离：存储 (team_id, slug) 唯一，前端永不脱 teamId 即物理隔离）。门控
+  // skill:read / 写 skill:manage。
+
+  /** skill 摘要清单（无 content 全文——全文走 getSkillContent 专用回读）。 */
+  listSkills(teamId: string): Promise<SkillDto[]> {
+    return this.httpFetch(`/api/teams/${teamId}/skills`);
+  }
+
+  /** 新建 skill（slug 本团队内唯一；content = .md 全文，frontmatter + body）。 */
+  createSkill(teamId: string, body: { slug: string; content: string; enabled?: boolean }): Promise<{ id: string }> {
+    return this.httpFetch(`/api/teams/${teamId}/skills`, { json: body });
+  }
+
+  /** 更新（content?/enabled?/version?；slug 不可改——V1 改名即删除重建）。 */
+  updateSkill(
+    teamId: string,
+    id: string,
+    patch: { content?: string; enabled?: boolean; version?: string },
+  ): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/skills/${id}`, { method: 'PATCH', json: patch });
+  }
+
+  /** 删除 skill（builtin 拒删）。 */
+  deleteSkill(teamId: string, id: string): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/skills/${id}`, { method: 'DELETE', json: {} });
+  }
+
+  /** skill .md 全文回读（列表投影不含 content）。 */
+  getSkillContent(teamId: string, id: string): Promise<{ content: string }> {
+    return this.httpFetch(`/api/teams/${teamId}/skills/${id}/content`);
+  }
+
+  // ---- MCP 管理域（FE2；同 skills 的团队强绑定与隔离口径）。门控 mcp:read / 写 mcp:manage。
+
+  listMcpServers(teamId: string): Promise<McpServerDto[]> {
+    return this.httpFetch(`/api/teams/${teamId}/mcp-servers`);
+  }
+
+  /** 新建 MCP server（McpServerUpsert 形状；env/headers 明文上行，存储侧掩码）。 */
+  createMcpServer(teamId: string, body: McpServerUpsert): Promise<{ id: string }> {
+    return this.httpFetch(`/api/teams/${teamId}/mcp-servers`, { json: body });
+  }
+
+  /** 更新（command/args/env/baseUrl/headers/enabled?；slug 不可改）。 */
+  updateMcpServer(
+    teamId: string,
+    id: string,
+    patch: {
+      command?: string;
+      args?: string[];
+      env?: Record<string, string>;
+      baseUrl?: string;
+      headers?: Record<string, string>;
+      enabled?: boolean;
+    },
+  ): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/mcp-servers/${id}`, { method: 'PATCH', json: patch });
+  }
+
+  deleteMcpServer(teamId: string, id: string): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/mcp-servers/${id}`, { method: 'DELETE', json: {} });
+  }
+
+  /** 连通性探测（ProbeResult）。 */
+  probeMcpServer(teamId: string, id: string): Promise<ProbeResult> {
+    return this.httpFetch(`/api/teams/${teamId}/mcp-servers/${id}/probe`, { json: {} });
+  }
+
+  // ---- 共享选人数据源（FE2）：团队全体成员（people 端点，任何成员可读）。
+
+  listPeople(teamId: string): Promise<MemberDto[]> {
+    return this.httpFetch(`/api/teams/${teamId}/people`);
   }
 
   private decodeSse(msg: SseMessage): SseEvent | null {

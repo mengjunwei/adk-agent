@@ -12,6 +12,8 @@ import { TeamsPage } from '@/pages/tenant/TeamsPage';
 import { TenantMembersPage } from '@/pages/tenant/TenantMembersPage';
 import { RolesPage } from '@/pages/tenant/RolesPage';
 import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
+import { SkillsPage } from '@/pages/team/SkillsPage';
+import { McpServersPage } from '@/pages/team/McpServersPage';
 import { AppShell } from '@/components/AppShell';
 
 export function RequireAuth() {
@@ -78,6 +80,23 @@ export function AppRouter() {
             element={
               <RequirePerm code="menu:team_members" scope="team">
                 <TeamMembersPage />
+              </RequirePerm>
+            }
+          />
+          {/* FE2：skill / MCP 管理（团队强绑定；可见性 = 列表可读码，写操作页内再按 manage 码门控） */}
+          <Route
+            path="/teams/:teamId/skills"
+            element={
+              <RequirePerm code="skill:read" scope="team">
+                <SkillsPage />
+              </RequirePerm>
+            }
+          />
+          <Route
+            path="/teams/:teamId/mcp-servers"
+            element={
+              <RequirePerm code="mcp:read" scope="team">
+                <McpServersPage />
               </RequirePerm>
             }
           />

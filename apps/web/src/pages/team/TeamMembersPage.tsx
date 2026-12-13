@@ -10,6 +10,7 @@ import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { ErrorBanner, Field, Modal } from '@/components/ui';
 import { DataTable, EmptyState, IconBtn, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
+import { UserSelector } from '@/components/UserSelector';
 import { ConfirmDialog, toast } from '@/components/ui-feedback';
 import { formatTime } from '@/utils/format';
 
@@ -264,17 +265,14 @@ export function TeamMembersPage() {
       >
         <div className="space-y-4">
           <ErrorBanner message={dialogError} />
-          <Field label="候选成员" htmlFor="team-member-user" hint="仅本租户已有成员可拉入团队（4705）。">
-            <select id="team-member-user" className="form-control" value={userId} onChange={(e) => setUserId(e.target.value)}>
-              <option value="">选择成员…</option>
-              {candidates
-                .filter((c) => !members?.some((m) => m.userId === c.userId))
-                .map((c) => (
-                  <option key={c.userId} value={c.userId}>
-                    {c.displayName || c.username || c.userId}
-                  </option>
-                ))}
-            </select>
+          <Field label="候选成员" hint="仅本租户已有成员可拉入团队（4705）；支持搜索，已在团队内的成员自动排除。">
+            <UserSelector
+              candidates={candidates}
+              exclude={members?.map((m) => m.userId) ?? []}
+              value={userId}
+              onChange={setUserId}
+              emptyText="本租户没有可拉入的成员"
+            />
           </Field>
           <Field label="团队角色" htmlFor="team-member-role">
             <select id="team-member-role" className="form-control" value={roleId} onChange={(e) => setRoleId(e.target.value)}>

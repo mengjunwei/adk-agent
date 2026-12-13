@@ -5,7 +5,7 @@ import type { CSSProperties } from 'react';
 export type IconName =
   | 'search' | 'plus' | 'trash' | 'pencil' | 'power' | 'users' | 'shield'
   | 'chevron-left' | 'chevron-right' | 'archive' | 'inbox' | 'building'
-  | 'lock' | 'x' | 'user';
+  | 'lock' | 'x' | 'user' | 'file-text';
 
 const PATHS: Record<IconName, React.ReactNode> = {
   search: (
@@ -79,6 +79,13 @@ const PATHS: Record<IconName, React.ReactNode> = {
     </>
   ),
   x: <path d="M18 6 6 18M6 6l12 12" />,
+  'file-text': (
+    <>
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <path d="M14 2v6h6" />
+      <path d="M16 13H8M16 17H8M10 9H8" />
+    </>
+  ),
 };
 
 export function Icon(props: {

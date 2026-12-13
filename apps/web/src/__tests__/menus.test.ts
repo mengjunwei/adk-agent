@@ -35,10 +35,11 @@ function makeMe(overrides: {
 }
 
 describe('menus 注册表', () => {
-  it('六个管理入口全部声明 menu 码与作用域', () => {
-    expect(MENUS).toHaveLength(6);
+  it('管理入口全部声明权限码与作用域（FE2 后 8 项）', () => {
+    expect(MENUS).toHaveLength(8);
     for (const node of MENUS) {
-      expect(node.perm.startsWith('menu:')).toBe(true);
+      // menu 码为常态；FE2 skill/MCP 两页可见性 = 列表可读资源码（skill:read / mcp:read）
+      expect(node.perm.startsWith('menu:') || node.perm.endsWith(':read')).toBe(true);
       expect(['platform', 'tenant', 'team']).toContain(node.scope);
       expect(node.path).toBeTruthy();
     }
