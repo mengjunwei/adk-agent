@@ -14,7 +14,7 @@ use uuid::Uuid;
 const TRACE_ID_HEX32: &str = "5f8a9b3c2d1e4f6a7b8c9d0e1f2a3b4c";
 
 /// 临时文件 SQLite + 全表迁移夹具（artifact_test.rs 同款：UUID 命名防并行互踩）。
-async fn setup() -> (AuditRecorderImpl, db_core::Database, Uuid) {
+async fn setup() -> (AuditRecorderImpl, db_core::Database) {
     let file = std::env::temp_dir().join(format!("adk-audit-{}.db", Uuid::now_v7().simple()));
     // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
     let dsn = format!(
@@ -30,7 +30,7 @@ async fn setup() -> (AuditRecorderImpl, db_core::Database, Uuid) {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
-    (AuditRecorderImpl::new(db.clone()), db, Uuid::now_v7())
+    (AuditRecorderImpl::new(db.clone()), db)
 }
 
 /// 归档夹具：带对象存储的 recorder（TTL 归档路径专用，共享 local 存储根目录）。
@@ -89,7 +89,7 @@ fn user_event(text: &str) -> transcript::NewSessionEvent {
 }
 
 /// FK 父行 users（sessions.owner_user_id / users.tenant_id 引用）。
-async fn insert_user(db: &db_core::Database, id: Uuid, tenant: Uuid) {
+async fn insert_user(db: &db_core::Database, id: Uuid, _tenant: Uuid) {
     db_entities::users::ActiveModel {
         id: Set(id),
         username: Set(Some("u1".into())),
@@ -182,7 +182,8 @@ async fn insert_session(
 
 #[tokio::test]
 async fn record_redacts_detail_and_persists() {
-    let (rec, _db, tenant) = setup().await;
+    let (rec, _db) = setup().await;
+    let tenant = Uuid::now_v7();
     let mut e = entry("sessions.create");
     e.tenant_id = Some(tenant);
     rec.record(e)
@@ -222,7 +223,7 @@ async fn record_redacts_detail_and_persists() {
 /// tenant_id 缺失拒写（audit_logs 租户列 NOT NULL，审查负例）。
 #[tokio::test]
 async fn record_rejects_missing_tenant() {
-    let (rec, _db, _tenant) = setup().await;
+    let (rec, _db) = setup().await;
     let e = entry("sessions.create"); // tenant_id 保持 None
     let Some(env) = rec.record(e).await.err() else {
         panic!("缺 tenant_id 必须拒写");
@@ -233,7 +234,8 @@ async fn record_rejects_missing_tenant() {
 /// 跨租户隔离负例：租户 A/B 各写一条，A 检索结果不得含租户 B 的行。
 #[tokio::test]
 async fn query_isolates_tenants() {
-    let (rec, _db, tenant_a) = setup().await;
+    let (rec, _db) = setup().await;
+    let tenant_a = Uuid::now_v7();
     let tenant_b = Uuid::now_v7();
     for (t, op) in [(tenant_a, "a.op"), (tenant_b, "b.op")] {
         let mut e = entry(op);
@@ -263,7 +265,8 @@ async fn query_isolates_tenants() {
 
 #[tokio::test]
 async fn query_filters_by_operation_and_user() {
-    let (rec, _db, tenant) = setup().await;
+    let (rec, _db) = setup().await;
+    let tenant = Uuid::now_v7();
     let user = Uuid::now_v7();
     for op in ["sessions.create", "sessions.update", "providers.create"] {
         let mut e = entry(op);
@@ -510,26 +513,50 @@ fn draft_with_ext(session: Uuid) -> adk_core::audit_log::AuditRecordDraft {
 }
 
 /// kind→resource_type / action→operation / ext.sessionId→resource_id / detail
-/// 三要素全量映射断言（actor.tenant 非 UUID → 兜底 default_tenant；subject id
+/// 三要素全量映射断言（租户解析序：actor.tenant 缺省 → ext.sessionId 反查会话行
+/// 租户；会话锚点亦缺席兜底 nil——A1 无默认租户，桥不持全局兜底；subject id
 /// 非 UUID → user 不落）。
 #[tokio::test]
 async fn bridge_maps_draft_to_audit_row() {
-    let (_rec, db, default_tenant) = setup().await;
-    let bridge = AdkAuditBridge::new(
-        std::sync::Arc::new(AuditRecorderImpl::new(db.clone())),
-        default_tenant,
-    );
+    let (_rec, db) = setup().await;
+    let bridge = AdkAuditBridge::new(std::sync::Arc::new(AuditRecorderImpl::new(db.clone())));
+    // 会话锚点种子（FK 链 users → tenants/teams → sessions）：draft 只带
+    // ext.sessionId，行租户经会话行反查落库
+    let tenant = Uuid::now_v7();
     let session = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    insert_user(&db, owner, tenant).await;
+    insert_session(&db, session, tenant, owner, None).await;
     bridge
         .record(draft_with_ext(session))
         .await
         .unwrap_or_else(|e| panic!("bridge 写入失败: {e}"));
+    // 无 sessionId、actor.tenant 缺席的第二条（framework derived principal 形态）：
+    // 无归属信息可解析 → 兜底 nil
+    bridge
+        .record(
+            adk_core::audit_log::AuditRecordDraft::new(
+                adk_core::audit_log::AuditRecordKind::ToolCall,
+                "shell",
+            )
+            .actor(adk_core::audit_log::AuditActor::for_invocation(
+                "tenant-app",
+                "root",
+                "owner-id",
+                "inv-2",
+            )),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("bridge 写入失败（无会话锚点）: {e}"));
     let rows = db_entities::audit_logs::Entity::find()
         .all(db.conn())
         .await
         .unwrap_or_else(|e| panic!("查询失败: {e}"));
-    assert_eq!(rows.len(), 1);
-    let row = &rows[0];
+    assert_eq!(rows.len(), 2);
+    let row = rows
+        .iter()
+        .find(|r| r.resource_id == Some(session))
+        .unwrap_or_else(|| panic!("会话锚点行缺席"));
     assert_eq!(row.operation, "shell", "operation ← 框架 action");
     assert_eq!(row.resource_type, "tool_call", "resource_type ← 框架 kind");
     assert_eq!(
@@ -538,11 +565,20 @@ async fn bridge_maps_draft_to_audit_row() {
         "resource_id ← ext.sessionId"
     );
     assert_eq!(
-        row.tenant_id, default_tenant,
-        "actor.tenant 非 UUID 兜底 default_tenant"
+        row.tenant_id, tenant,
+        "actor.tenant 缺省 → ext.sessionId 反查会话租户"
     );
     assert_eq!(row.user_id, None, "subject id 非 UUID 不落 user");
     assert_eq!(row.ip, Some("unknown".into()), "框架事件无网络面信息");
+    let nil_row = rows
+        .iter()
+        .find(|r| r.resource_id.is_none())
+        .unwrap_or_else(|| panic!("无锚点行缺席"));
+    assert_eq!(
+        nil_row.tenant_id,
+        Uuid::nil(),
+        "无会话锚点兜底 nil（桥不持 default_tenant）"
+    );
     let detail = row
         .detail
         .as_ref()
@@ -589,7 +625,7 @@ async fn bridge_maps_draft_to_audit_row() {
         .all(db.conn())
         .await
         .unwrap_or_else(|e| panic!("查询失败: {e}"));
-    let actor_detail = rows[1]
+    let actor_detail = rows[2]
         .detail
         .as_ref()
         .unwrap_or_else(|| panic!("detail 必须有值"));
@@ -612,8 +648,8 @@ async fn bridge_maps_draft_to_audit_row() {
 /// digest 口径：同值稳定（键序无关）、不同值不同、"sha256:" + 64 hex。
 #[tokio::test]
 async fn bridge_digest_is_stable_sha256() {
-    let (_rec, db, tenant) = setup().await;
-    let bridge = AdkAuditBridge::new(std::sync::Arc::new(AuditRecorderImpl::new(db)), tenant);
+    let (_rec, db) = setup().await;
+    let bridge = AdkAuditBridge::new(std::sync::Arc::new(AuditRecorderImpl::new(db)));
     let a = bridge.digest(&serde_json::json!({"b": 1, "a": [1, 2]}));
     let b = bridge.digest(&serde_json::json!({"a": [1, 2], "b": 1}));
     assert_eq!(a, b, "同值同摘要（键序无关）");
@@ -624,12 +660,9 @@ async fn bridge_digest_is_stable_sha256() {
 /// actor.tenant 为合法 UUID 时直落该租户（非兜底）；Approval kind 同构映射。
 #[tokio::test]
 async fn bridge_honors_actor_tenant_uuid() {
-    let (_rec, db, _default_tenant) = setup().await;
+    let (_rec, db) = setup().await;
     let actor_tenant = Uuid::now_v7();
-    let bridge = AdkAuditBridge::new(
-        std::sync::Arc::new(AuditRecorderImpl::new(db.clone())),
-        Uuid::now_v7(),
-    );
+    let bridge = AdkAuditBridge::new(std::sync::Arc::new(AuditRecorderImpl::new(db.clone())));
     let draft = adk_core::audit_log::AuditRecordDraft::new(
         adk_core::audit_log::AuditRecordKind::Approval,
         "shell",

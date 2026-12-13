@@ -50,7 +50,8 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     .map_err(|e| util::AppError::Database(e.to_string()))?;
     let user = users::ActiveModel {
         id: Set(uuid::Uuid::now_v7()),
-        username: Set(Some("u1".into())),
+        // username 全局 UNIQUE（uq_users_username）：一测多种子（父+子会话）各带唯一名
+        username: Set(Some(format!("u1-{}", uuid::Uuid::now_v7().simple()))),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("u1".into()),

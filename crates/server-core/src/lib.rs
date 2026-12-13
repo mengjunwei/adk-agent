@@ -392,9 +392,9 @@ pub(crate) async fn build_domain_services(
     // feature 关闭时 None（审计旁路，行为不降级）。
     #[cfg(feature = "audit")]
     let adk_audit_trail = adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(
-        // 组织基座 Task 4.5：租户归属随请求上下文走（审计行按 actor 租户落），
-        // 桥级默认租户（V1 单租户遗留）移除——nil 占位与框架审计 trait 签名对齐
-        audit::AdkAuditBridge::new(audit_impl.clone(), uuid::Uuid::nil()),
+        // 组织基座 Task 4.5：租户归属随请求上下文走（审计行按 actor 租户/会话
+        // 反查落，见 audit::AdkAuditBridge），桥级默认租户（V1 单租户遗留）移除
+        audit::AdkAuditBridge::new(audit_impl.clone()),
     ))
     // 旁路语义（评审 I1 收口）：审计写失败只 Warn 不拒已裁决的动作——与注释群
     // "审计是旁路，不得挡已裁决的放行/拒绝"一致；框架默认 Block 的 fail-closed
@@ -3966,6 +3966,19 @@ mod tests {
         fn branch(&self) -> &str {
             ""
         }
+        /// A1 口径：app_name 即租户 UUID（audit 桥 actor.tenant 解析源）。框架
+        /// derived principal 不带 tenant 字段，测试桩显式携带（生产同口径由
+        /// 身份源/ActingContext 装配承担）——审计行随 actor 租户，桥不兜底。
+        fn acting_context(&self) -> adk_core::ActingContext {
+            adk_core::ActingContext::new(
+                adk_core::AgentPrincipal::derived(self.app_name.as_str(), self.agent_name())
+                    .with_tenant(self.app_name.as_str()),
+            )
+            .on_behalf_of(adk_core::SubjectRef::new(
+                adk_core::SubjectKind::Human,
+                self.user_id.as_str(),
+            ))
+        }
         fn user_content(&self) -> &Content {
             static EMPTY: std::sync::OnceLock<Content> = std::sync::OnceLock::new();
             EMPTY.get_or_init(|| Content::new("user").with_text("测试输入"))
@@ -4385,10 +4398,11 @@ mod tests {
     /// standing/deny 裁决与框架 governed path 事件落 audit_logs 表的闭环断言面
     /// （原 AuditSpy 只验透传接线；现经适配器直落表，断言升级为真库行）。
     fn adk_audit_trail_of(db: &db_core::Database) -> adk_core::audit_log::AuditTrail {
-        adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(audit::AdkAuditBridge::new(
-            std::sync::Arc::new(audit::AuditRecorderImpl::new(db.clone())),
-            uuid::Uuid::nil(),
-        )))
+        adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(
+            audit::AdkAuditBridge::new(std::sync::Arc::new(audit::AuditRecorderImpl::new(
+                db.clone(),
+            ))),
+        ))
         // 旁路语义（与 attended 接线同款，评审 I1 收口）
         .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn)
     }
@@ -4402,7 +4416,8 @@ mod tests {
     }
 
     /// FK 父行 users 预置（approval_rules.user_id 引用；standing_test.rs 同款形态）。
-    async fn seed_user(db: &db_core::Database, tenant: uuid::Uuid, user: uuid::Uuid) {
+    /// A1 全局用户语义：users 不再挂租户列，tenant 形参仅为调用点签名稳定保留。
+    async fn seed_user(db: &db_core::Database, _tenant: uuid::Uuid, user: uuid::Uuid) {
         db_entities::users::ActiveModel {
             id: sea_orm::Set(user),
             username: sea_orm::Set(Some(format!(
