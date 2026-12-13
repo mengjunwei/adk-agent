@@ -135,10 +135,37 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     // 移除授权（行内 ×；先于保存——保存会关弹窗卸载共享区）
     await userEvent.click(screen.getAllByRole('button', { name: '移除授权' })[0]!);
     await waitFor(() => expect(removeProviderGrant).toHaveBeenCalledWith('tm-1', 'pv-1', 'u-2', 'viewer'));
+    // 显式切换可见性（dirty-gate：只有用户切换过的值才随保存下发）
+    await userEvent.selectOptions(screen.getByLabelText('可见性'), '2');
     // 保存：PATCH + 可见性切换随保存下发（关弹窗）
     await userEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => expect(updateProvider).toHaveBeenCalled());
-    expect(setProviderVisibility).toHaveBeenCalledWith('tm-1', 'pv-1', 1);
+    expect(setProviderVisibility).toHaveBeenCalledWith('tm-1', 'pv-1', 2);
+  });
+
+  it('安全约束（可见性无回读期）：未显式切换 radio 时保存不得下发 visibility（防私有静默放大）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const updateProvider = vi.fn().mockResolvedValue(undefined);
+    const setProviderVisibility = vi.fn().mockResolvedValue(undefined);
+    renderPage({ ...baseClient(), updateProvider, setProviderVisibility });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '编辑' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]!);
+    // 不碰可见性 radio，直接保存（如行实际为私有：radio 默认值 1 不得被下发）
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(updateProvider).toHaveBeenCalled());
+    expect(setProviderVisibility).not.toHaveBeenCalled();
+  });
+
+  it('显式切换可见性为私有后保存：下发 visibility=2', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const updateProvider = vi.fn().mockResolvedValue(undefined);
+    const setProviderVisibility = vi.fn().mockResolvedValue(undefined);
+    renderPage({ ...baseClient(), updateProvider, setProviderVisibility });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '编辑' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]!);
+    await userEvent.selectOptions(screen.getByLabelText('可见性'), '2');
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(setProviderVisibility).toHaveBeenCalledWith('tm-1', 'pv-1', 2));
   });
 
   it('删除流：ConfirmDialog 确认后调 deleteProvider', async () => {

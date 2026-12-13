@@ -45,6 +45,9 @@ export function ProvidersPage() {
   const [probing, setProbing] = useState<string | null>(null);
   // 共享管理（编辑弹窗内）：可见性 1 团队可见 / 2 私有 + 授权清单
   const [visibility, setVisibility] = useState<1 | 2>(1);
+  // 安全约束（QA 缺口 2 落地前）：可见性无回读端点，radio 默认值不代表行真实状态——
+  // 仅用户显式切换后才随保存下发，防止「私有行只加授权点保存」被静默放大为团队可见
+  const [visibilityDirty, setVisibilityDirty] = useState(false);
   const [grants, setGrants] = useState<GrantDto[]>([]);
   const [people, setPeople] = useState<{ userId: string; label: string }[]>([]);
   const [grantTarget, setGrantTarget] = useState('');
@@ -152,6 +155,7 @@ export function ProvidersPage() {
                   enabled: p.enabled,
                 });
                 setDialogError(null);
+                setVisibilityDirty(false);
                 void openSharing(p);
               }}
             />
@@ -252,8 +256,11 @@ export function ProvidersPage() {
         apiKey: form.apiKey.trim() || undefined,
         enabled: form.enabled,
       });
-      // 可见性变更随保存下发（共享区 radio）
-      await client.setProviderVisibility(teamId, editing.id, visibility);
+      // 安全约束：仅用户显式切换过的可见性才随保存下发（visibility 无回读端点——
+      // radio 默认值不代表行真实状态，未切换即下发会把私有行静默放大为团队可见）
+      if (visibilityDirty) {
+        await client.setProviderVisibility(teamId, editing.id, visibility);
+      }
       setEditing(null);
       toast.success('供应商已更新');
       load();
@@ -349,12 +356,15 @@ export function ProvidersPage() {
   const sharingFields = editing ? (
     <div className="space-y-3 border-t border-[var(--border)] pt-4">
       <div className="text-[13px] font-semibold text-[var(--text-h)]">共享与可见性</div>
-      <Field label="可见性" hint="团队可见 = 团队成员按 provider:read 可查看；私有 = 仅属主与被授权者。">
+      <Field label="可见性" htmlFor="provider-visibility" hint="团队可见 = 团队成员按 provider:read 可查看；私有 = 仅属主与被授权者。">
         <select
           id="provider-visibility"
           className="form-control"
           value={visibility}
-          onChange={(e) => setVisibility(Number(e.target.value) === 2 ? 2 : 1)}
+          onChange={(e) => {
+            setVisibility(Number(e.target.value) === 2 ? 2 : 1);
+            setVisibilityDirty(true);
+          }}
         >
           <option value={1}>团队可见</option>
           <option value={2}>私有</option>
