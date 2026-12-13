@@ -22,7 +22,7 @@ pub async fn list_team_members(
     if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
-    match state.org.list_team_members(ctx.team_id).await {
+    match state.tenant_team.list_team_members(ctx.team_id).await {
         Ok(rows) => ok_json(rows.iter().map(member_json).collect::<Vec<_>>()),
         Err(e) => org_err(e),
     }
@@ -35,7 +35,7 @@ pub struct AddTeamMemberBody {
     pub role_id: String,
 }
 
-/// 添加团队成员（spec §5.2）：只能添加本租户已有成员（4705 由 OrgService 保护
+/// 添加团队成员（spec §5.2）：只能添加本租户已有成员（4705 由 TenantTeamService 保护
 /// 规则拒绝——团队成员必须是租户成员）；roleId 为本租户团队级角色。
 pub async fn add_team_member(
     State(state): State<AppState>,
@@ -52,7 +52,7 @@ pub async fn add_team_member(
         return org_err(util::AppError::Invalid("roleId 非法".into()));
     };
     match state
-        .org
+        .tenant_team
         .add_team_member(ctx.team_id, user_id, role_id, ctx.principal.user_id)
         .await
     {
@@ -80,7 +80,7 @@ pub async fn patch_team_member(
         return org_err(util::AppError::Invalid("roleId 非法".into()));
     };
     match state
-        .org
+        .tenant_team
         .set_team_member_role(ctx.team_id, user_id, role_id)
         .await
     {
@@ -97,7 +97,7 @@ pub async fn remove_team_member(
     if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
-    match state.org.remove_team_member(ctx.team_id, user_id).await {
+    match state.tenant_team.remove_team_member(ctx.team_id, user_id).await {
         Ok(()) => ok_json(serde_json::json!({})),
         Err(e) => org_err(e),
     }
@@ -112,7 +112,7 @@ pub async fn list_team_roles(
         return resp;
     }
     match state
-        .org
+        .tenant_team
         .list_roles(ctx.tenant_id, Some(authz::perms::RoleScope::Team))
         .await
     {
@@ -124,7 +124,7 @@ pub async fn list_team_roles(
 /// 团队全体成员（spec §4.3 共享选人面）：任何团队成员可读——`TeamCtx` 提取
 /// 成功即成员证明，无权限码门。
 pub async fn people(State(state): State<AppState>, ctx: TeamCtx) -> Response {
-    match state.org.list_team_members(ctx.team_id).await {
+    match state.tenant_team.list_team_members(ctx.team_id).await {
         Ok(rows) => ok_json(rows.iter().map(member_json).collect::<Vec<_>>()),
         Err(e) => org_err(e),
     }

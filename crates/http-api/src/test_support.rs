@@ -119,9 +119,9 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
     ));
     // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——夹具期即用。
-    let org = Arc::new(::authz::OrgService::new(db.clone(), authz.clone()));
+    let tenant_team = Arc::new(::authz::TenantTeamService::new(db.clone(), authz.clone()));
     // 内置角色 + perm_items 播种（ensure_tenant_roles 内含 seed_perm_items）。
-    org.ensure_tenant_roles(tenant)
+    tenant_team.ensure_tenant_roles(tenant)
         .await
         .unwrap_or_else(|e| panic!("内置角色播种失败: {e}"));
     // tester 挂租户管理员成员行：组织基座起判定按成员行角色（users.is_admin 不再
@@ -172,7 +172,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         bus,
         auth,
         authz,
-        org,
+        tenant_team,
         sessions,
         transcript,
         key,
@@ -461,7 +461,7 @@ impl crate::state::AppState {
                 .exec(self.db.conn())
                 .await
                 .ok();
-            // 判定集缓存 30s TTL——成员行变更后即时失效（OrgService 写操作同款
+            // 判定集缓存 30s TTL——成员行变更后即时失效（TenantTeamService 写操作同款
             // 语义），否则降级后首个请求仍命中旧权限集。
             self.authz
                 .invalidate_user(tester_id)
@@ -539,7 +539,7 @@ impl TestOrg {
     }
 
     /// 挂团队成员行（本租户内置团队级角色 code，如 team_member/team_admin）并
-    /// 失效判定缓存；用户须已持本租户成员关系（4705 保护规则由 OrgService 把关）。
+    /// 失效判定缓存；用户须已持本租户成员关系（4705 保护规则由 TenantTeamService 把关）。
     pub async fn add_team_member(&self, user_id: Uuid, role_code: &str) {
         let role = db_entities::roles::Entity::find()
             .filter(db_entities::roles::Column::TenantId.eq(self.tenant))
@@ -549,7 +549,7 @@ impl TestOrg {
             .unwrap_or_else(|e| panic!("查询角色失败: {e}"))
             .unwrap_or_else(|| panic!("内置角色 {role_code} 应已播种"));
         self.state
-            .org
+            .tenant_team
             .add_team_member(self.team, user_id, role.id, self.user)
             .await
             .unwrap_or_else(|e| panic!("添加团队成员失败: {e}"));

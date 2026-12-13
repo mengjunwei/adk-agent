@@ -30,9 +30,9 @@ pub struct BootstrapReport {
 }
 
 /// 组织管理服务（CLI 现场构造：判定缓存进程内即弃——CLI 无在线判定）。
-pub fn org_service(db: &db_core::Database) -> authz::OrgService {
+pub fn org_service(db: &db_core::Database) -> authz::TenantTeamService {
     let cache = std::sync::Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
-    authz::OrgService::new(
+    authz::TenantTeamService::new(
         db.clone(),
         std::sync::Arc::new(authz::GrantsBook::new(db.clone(), cache)),
     )
@@ -49,7 +49,7 @@ pub async fn run_bootstrap(
         return Err(AppError::Invalid("用户名非空且口令至少 8 位".into()));
     }
     let org = org_service(db);
-    // ① 首租户（存在即复用——幂等语义的关键：不产生第二租户）。新建经 OrgService
+    // ① 首租户（存在即复用——幂等语义的关键：不产生第二租户）。新建经 TenantTeamService
     //    （建租户 + 内置角色播种同事务）；已存在的租户补齐内置角色（幂等）。
     let existing_tenant = db_entities::tenants::Entity::find()
         .one(db.conn())

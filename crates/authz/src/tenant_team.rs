@@ -46,12 +46,12 @@ pub struct RoleRow {
     pub resource_perms: Vec<String>,
 }
 
-pub struct OrgService {
+pub struct TenantTeamService {
     db: db_core::Database,
     book: Arc<GrantsBook>,
 }
 
-impl OrgService {
+impl TenantTeamService {
     pub fn new(db: db_core::Database, book: Arc<GrantsBook>) -> Self {
         Self { db, book }
     }
@@ -387,7 +387,7 @@ impl OrgService {
             .is_none()
         {
             return Err(AppError::Org(
-                ErrorCode::ORG_NOT_TENANT_MEMBER,
+                ErrorCode::NOT_TENANT_MEMBER,
                 "成员必须先属于该租户".into(),
             ));
         }
@@ -580,7 +580,7 @@ impl OrgService {
             let role = role_of_tenant(&txn, tenant_id, role_id).await?;
             if role.builtin {
                 return Err(AppError::Org(
-                    ErrorCode::ORG_BUILTIN_ROLE,
+                    ErrorCode::BUILTIN_ROLE_IMMUTABLE,
                     "内置角色不可修改".into(),
                 ));
             }
@@ -622,13 +622,13 @@ impl OrgService {
             let role = role_of_tenant(&txn, tenant_id, role_id).await?;
             if role.builtin {
                 return Err(AppError::Org(
-                    ErrorCode::ORG_BUILTIN_ROLE,
+                    ErrorCode::BUILTIN_ROLE_IMMUTABLE,
                     "内置角色不可删除".into(),
                 ));
             }
             if !role_holders(&txn, role_id).await?.is_empty() {
                 return Err(AppError::Org(
-                    ErrorCode::ORG_ROLE_IN_USE,
+                    ErrorCode::ROLE_IN_USE,
                     "角色仍被成员引用，不可删除".into(),
                 ));
             }
@@ -955,7 +955,7 @@ async fn assert_not_last_tenant_admin<C: ConnectionTrait>(
             .map_err(db_err)?;
         if holders <= 1 {
             return Err(AppError::Org(
-                ErrorCode::ORG_LAST_TENANT_ADMIN,
+                ErrorCode::LAST_TENANT_ADMIN,
                 "不能移除或降级最后一个租户管理员".into(),
             ));
         }

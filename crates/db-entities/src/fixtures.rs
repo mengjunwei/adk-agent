@@ -1,7 +1,7 @@
 //! 测试夹具（feature "test-support"）：组织父行的最小插入。各 crate 的集成测试用它们造
 //! 「租户 + 属主用户 + 团队」——资源表（会话 / 供应商 / MCP / skill）的 `team_id` /
 //! `owner_user_id` 外键需要真实父行。只做行插入，不承载业务规则（内置角色播种、成员
-//! 关系、保护规则都在 `authz::OrgService`，需要判定权限的测试走那里）。
+//! 关系、保护规则都在 `authz::TenantTeamService`，需要判定权限的测试走那里）。
 use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
 use uuid::Uuid;
 

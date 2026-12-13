@@ -271,11 +271,11 @@ pub async fn pairing_login(
 }
 
 /// 空系统首启兜底（桌面零配置）：`local` 租户 + `local-user`（随机口令、平台
-/// 管理员）+ 内置角色播种与默认团队 + 双级成员关系（OrgService.init_tenant）。
+/// 管理员）+ 内置角色播种与默认团队 + 双级成员关系（TenantTeamService.init_tenant）。
 async fn bootstrap_local_org(state: &AppState) -> util::AppResult<Uuid> {
     let password = uuid::Uuid::now_v7().simple().to_string();
     let tenant = state
-        .org
+        .tenant_team
         .init_tenant("local", None)
         .await
         .map_err(|e| util::AppError::Internal(format!("本地组织初始化失败：{e}")))?;
@@ -291,7 +291,7 @@ async fn bootstrap_local_org(state: &AppState) -> util::AppResult<Uuid> {
         .await?;
     // 双级成员关系：租户管理员 + 默认团队团队管理员
     state
-        .org
+        .tenant_team
         .grant_tenant_admin(tenant.id, user_id, user_id)
         .await
         .map_err(|e| util::AppError::Internal(format!("成员关系回填失败：{e}")))?;

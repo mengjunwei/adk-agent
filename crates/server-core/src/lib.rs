@@ -281,7 +281,7 @@ pub(crate) struct DomainServices {
     pub auth: Arc<authn::AuthService>,
     pub authz: Arc<authz::GrantsBook>,
     /// 组织管理服务（租户 / 团队 / 成员 / 角色）：http-api 解析归属团队、管理面写入经此。
-    pub org: Arc<authz::OrgService>,
+    pub tenant_team: Arc<authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
     pub agent: Arc<agent::AgentService>,
     pub approval_gate: Arc<approval::ApprovalGateImpl>,
@@ -354,7 +354,7 @@ pub(crate) async fn build_domain_services(
         util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
     ));
     let authz = Arc::new(authz::GrantsBook::new(db.as_ref().clone(), cache.clone()));
-    let org = Arc::new(authz::OrgService::new(db.as_ref().clone(), authz.clone()));
+    let tenant_team = Arc::new(authz::TenantTeamService::new(db.as_ref().clone(), authz.clone()));
     // TranscriptStore 不可 Clone（测试夹具同款惯例：各消费方独立构造，local 后端同
     // 根目录语义等价）
     let sessions = Arc::new(session::SessionService::new(
@@ -653,7 +653,7 @@ pub(crate) async fn build_domain_services(
         bus,
         auth,
         authz,
-        org,
+        tenant_team,
         sessions,
         agent,
         approval_gate,
@@ -730,7 +730,7 @@ pub(crate) fn assemble_http_state(
         bus: ds.bus.clone(),
         auth: ds.auth.clone(),
         authz: ds.authz.clone(),
-        org: ds.org.clone(),
+        tenant_team: ds.tenant_team.clone(),
         sessions: ds.sessions.clone(),
         // Inner.transcript 独立构造（TranscriptStore 不可 Clone，同上惯例）
         transcript: transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),

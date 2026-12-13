@@ -5,10 +5,10 @@
 //! - 实例级授权（grants）不走缓存：撤销即时生效，共享面没有旧放行窗口。
 //! - 平台管理员对租户/团队资源没有隐式旁路——平台码只看 `is_platform_admin`，其余码
 //!   一律来自成员行所挂角色；成员行是权限的唯一入口。
-pub mod org;
+pub mod tenant_team;
 pub mod perms;
 
-pub use org::OrgService;
+pub use tenant_team::TenantTeamService;
 
 use perms::{PermScope, RoleScope, def};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};

@@ -3,7 +3,7 @@
 //! 角色拒改拒删、被引用角色拒删、移除租户成员连带清理团队、写操作后判定即时生效。
 //! 全程离线（内存 SQLite + 进程内 MemoryCache）。测试体内不用 unwrap()/expect()。
 use authz::perms::{self, PermKind, RoleScope};
-use authz::{GrantsBook, OrgService, Scope};
+use authz::{GrantsBook, TenantTeamService, Scope};
 use kv_memory::MemoryCache;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use std::sync::Arc;
@@ -51,7 +51,7 @@ fn expect_not_found<T>(r: Result<T, util::AppError>, what: &str) {
 }
 
 struct Fixture {
-    svc: OrgService,
+    svc: TenantTeamService,
     book: Arc<GrantsBook>,
     /// 夹具用户的 `users.tenant_id` 落点（用户全局化之前该列仍必填）。
     home: Uuid,
@@ -72,7 +72,7 @@ impl Fixture {
             db.clone(),
             Arc::new(MemoryCache::<String, String>::new(1024)),
         ));
-        let svc = OrgService::new(db.clone(), book.clone());
+        let svc = TenantTeamService::new(db.clone(), book.clone());
         let home = or_panic(
             svc.init_tenant("home", None).await,
             "init_tenant(home) 失败",
@@ -112,7 +112,7 @@ impl Fixture {
         (tenant.id, admin)
     }
 
-    async fn role(&self, tenant: Uuid, code: &str) -> authz::org::RoleRow {
+    async fn role(&self, tenant: Uuid, code: &str) -> authz::tenant_team::RoleRow {
         let roles = or_panic(self.svc.list_roles(tenant, None).await, "list_roles 失败");
         roles
             .into_iter()
@@ -358,7 +358,7 @@ async fn grant_tenant_admin_joins_tenant_and_default_team() {
     // 授予后「最后一个租户管理员」保护随之生效
     expect_org(
         f.svc.remove_tenant_member(tenant.id, admin).await,
-        ErrorCode::ORG_LAST_TENANT_ADMIN,
+        ErrorCode::LAST_TENANT_ADMIN,
         "移除刚授予的唯一租户管理员",
     );
     // 不存在的用户 / 租户 → NotFound
@@ -442,7 +442,7 @@ async fn team_requires_tenant_member() {
         f.svc
             .add_team_member(team, carol, team_member_role, admin)
             .await,
-        ErrorCode::ORG_NOT_TENANT_MEMBER,
+        ErrorCode::NOT_TENANT_MEMBER,
         "非租户成员进团队",
     );
     assert!(!f.is_member(carol, team).await);
@@ -517,7 +517,7 @@ async fn add_team_member_rejects_outsider() {
         f.svc
             .add_team_member(team_a, f.user("mallory").await, team_member_role, admin_a)
             .await,
-        ErrorCode::ORG_NOT_TENANT_MEMBER,
+        ErrorCode::NOT_TENANT_MEMBER,
         "无成员关系用户进团队",
     );
     // 前置：bob 确是 corp 的租户管理员；他租户的管理员也不是本租户成员
@@ -526,7 +526,7 @@ async fn add_team_member_rejects_outsider() {
         f.svc
             .add_team_member(team_a, admin_b, team_member_role, admin_a)
             .await,
-        ErrorCode::ORG_NOT_TENANT_MEMBER,
+        ErrorCode::NOT_TENANT_MEMBER,
         "他租户成员进团队",
     );
     assert!(
@@ -606,14 +606,14 @@ async fn last_tenant_admin_protected() {
     let (a, alice) = f.tenant("acme", "alice").await;
     expect_org(
         f.svc.remove_tenant_member(a, alice).await,
-        ErrorCode::ORG_LAST_TENANT_ADMIN,
+        ErrorCode::LAST_TENANT_ADMIN,
         "移除最后一个租户管理员",
     );
     expect_org(
         f.svc
             .set_tenant_member_role(a, alice, "tenant_member")
             .await,
-        ErrorCode::ORG_LAST_TENANT_ADMIN,
+        ErrorCode::LAST_TENANT_ADMIN,
         "降级最后一个租户管理员",
     );
     assert!(
@@ -639,7 +639,7 @@ async fn last_tenant_admin_protected() {
         f.svc
             .set_tenant_member_role(a, alice, "tenant_member")
             .await,
-        ErrorCode::ORG_LAST_TENANT_ADMIN,
+        ErrorCode::LAST_TENANT_ADMIN,
         "只有团队管理员时不放行降级",
     );
 
@@ -665,7 +665,7 @@ async fn last_tenant_admin_protected() {
     // 只剩 bob：再次保护
     expect_org(
         f.svc.set_tenant_member_role(a, bob, "tenant_member").await,
-        ErrorCode::ORG_LAST_TENANT_ADMIN,
+        ErrorCode::LAST_TENANT_ADMIN,
         "降级新的最后一个租户管理员",
     );
 }
@@ -683,19 +683,19 @@ async fn builtin_role_is_immutable() {
         let role = f.role(a, code).await;
         expect_org(
             f.svc.update_role(a, role.id, Some("改名"), None).await,
-            ErrorCode::ORG_BUILTIN_ROLE,
+            ErrorCode::BUILTIN_ROLE_IMMUTABLE,
             "改内置角色显示名",
         );
         expect_org(
             f.svc
                 .update_role(a, role.id, None, Some(&[perms::AUDIT_READ.to_string()]))
                 .await,
-            ErrorCode::ORG_BUILTIN_ROLE,
+            ErrorCode::BUILTIN_ROLE_IMMUTABLE,
             "改内置角色权限集",
         );
         expect_org(
             f.svc.delete_role(a, role.id).await,
-            ErrorCode::ORG_BUILTIN_ROLE,
+            ErrorCode::BUILTIN_ROLE_IMMUTABLE,
             "删内置角色",
         );
         let after = f.role(a, code).await;
@@ -734,7 +734,7 @@ async fn role_in_use_cannot_be_deleted() {
     );
     expect_org(
         f.svc.delete_role(a, auditor.id).await,
-        ErrorCode::ORG_ROLE_IN_USE,
+        ErrorCode::ROLE_IN_USE,
         "删除仍被租户成员引用的角色",
     );
 
@@ -748,7 +748,7 @@ async fn role_in_use_cannot_be_deleted() {
     );
     expect_org(
         f.svc.delete_role(a, ops.id).await,
-        ErrorCode::ORG_ROLE_IN_USE,
+        ErrorCode::ROLE_IN_USE,
         "删除仍被团队成员引用的角色",
     );
 
@@ -1328,7 +1328,7 @@ async fn remove_user_everywhere_respects_last_admin() {
     // eve 是 B 最后一个租户管理员：整体拒绝，且 A 的成员关系原样保留
     expect_org(
         f.svc.remove_user_everywhere(eve).await,
-        ErrorCode::ORG_LAST_TENANT_ADMIN,
+        ErrorCode::LAST_TENANT_ADMIN,
         "移除最后一个租户管理员的全部成员关系",
     );
     assert!(or_panic(f.book.tenant_access(eve, b).await, "tenant_access 失败").is_some());
@@ -1405,7 +1405,7 @@ impl Fixture {
         name: &str,
         scope: RoleScope,
         codes: &[&str],
-    ) -> authz::org::RoleRow {
+    ) -> authz::tenant_team::RoleRow {
         let perms: Vec<String> = codes.iter().map(|c| c.to_string()).collect();
         or_panic(
             self.svc

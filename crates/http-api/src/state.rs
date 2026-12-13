@@ -11,7 +11,7 @@ pub struct Inner {
     pub auth: Arc<authn::AuthService>,
     pub authz: Arc<authz::GrantsBook>,
     /// 组织管理服务（租户 / 团队 / 成员 / 角色）：路由解析归属团队、管理面写入经此。
-    pub org: Arc<authz::OrgService>,
+    pub tenant_team: Arc<authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
     pub transcript: transcript::TranscriptStore,
     pub key: Arc<dyn util_crypto::KeyProvider>,

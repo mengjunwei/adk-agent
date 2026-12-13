@@ -1,7 +1,7 @@
 //! 判定引擎行为测试（组织与权限基座 spec §3.3 判定链、§4 实例级共享）：平台码只认
 //! 平台管理员、平台管理员对租户/团队无隐式旁路、租户/团队作用域的权限集来源、默认拒绝、
 //! 缓存即时失效、viewer/editor 授权。全程离线（内存 SQLite + 进程内 MemoryCache）；
-//! 夹具用最小 SQL 直插成员/角色行（不经 OrgService）。测试体内不用 unwrap()/expect()。
+//! 夹具用最小 SQL 直插成员/角色行（不经 TenantTeamService）。测试体内不用 unwrap()/expect()。
 use authz::perms::{self, PermScope, RoleScope};
 use authz::{GrantsBook, Scope};
 use kv_memory::MemoryCache;

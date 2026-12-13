@@ -45,7 +45,7 @@ pub async fn list_tenants(
     State(state): State<AppState>,
     PlatformAdmin(_p): PlatformAdmin,
 ) -> Response {
-    match state.org.list_tenants().await {
+    match state.tenant_team.list_tenants().await {
         Ok(rows) => ok_json(
             rows.into_iter()
                 .map(|m| {
@@ -69,7 +69,7 @@ pub async fn create_tenant(
     PlatformAdmin(p): PlatformAdmin,
     axum::Json(body): axum::Json<CreateTenantBody>,
 ) -> Response {
-    let org = &state.org;
+    let org = &state.tenant_team;
     // 带首个管理员：账号已存在 → 直接加入；不存在 → 建号（口令必填）
     let admin = match &body.admin_username {
         Some(username) => {
@@ -106,7 +106,7 @@ pub async fn create_tenant(
         None => None,
     };
     // init_tenant_on 在调用方事务内执行（建租户 + 建号已各自落库——同事务语义由
-    // OrgService 内部保存点保证，见其 doc）
+    // TenantTeamService 内部保存点保证，见其 doc）
     match org.init_tenant(&body.name, admin).await {
         Ok(m) => ok_json(serde_json::json!({ "id": m.id.to_string(), "name": m.name })),
         Err(e) => org_err(e),
@@ -213,7 +213,7 @@ pub async fn patch_user(
             let count = state.auth.platform_admin_count().await.unwrap_or(0);
             if count <= 1 {
                 return org_err(util::AppError::Org(
-                    util::error::ErrorCode::ORG_LAST_PLATFORM_ADMIN,
+                    util::error::ErrorCode::LAST_PLATFORM_ADMIN,
                     "最后一个平台管理员不可降级或停用".into(),
                 ));
             }
@@ -242,12 +242,12 @@ pub async fn delete_user(
         let count = state.auth.platform_admin_count().await.unwrap_or(0);
         if count <= 1 {
             return org_err(util::AppError::Org(
-                util::error::ErrorCode::ORG_LAST_PLATFORM_ADMIN,
+                util::error::ErrorCode::LAST_PLATFORM_ADMIN,
                 "最后一个平台管理员不可删除".into(),
             ));
         }
     }
-    if let Err(e) = state.org.remove_user_everywhere(id).await {
+    if let Err(e) = state.tenant_team.remove_user_everywhere(id).await {
         return org_err(e);
     }
     match state.auth.soft_delete_account(id).await {

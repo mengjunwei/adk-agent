@@ -15,7 +15,7 @@ fn org_err(e: util::AppError) -> Response {
     error_response(e, &new_trace_id())
 }
 
-pub(crate) fn member_json(m: &authz::org::MemberRow) -> serde_json::Value {
+pub(crate) fn member_json(m: &authz::tenant_team::MemberRow) -> serde_json::Value {
     serde_json::json!({
         "userId": m.user_id.to_string(),
         "username": m.username,
@@ -27,7 +27,7 @@ pub(crate) fn member_json(m: &authz::org::MemberRow) -> serde_json::Value {
     })
 }
 
-pub(crate) fn role_json(r: &authz::org::RoleRow) -> serde_json::Value {
+pub(crate) fn role_json(r: &authz::tenant_team::RoleRow) -> serde_json::Value {
     serde_json::json!({
         "id": r.id.to_string(),
         "code": r.code,
@@ -54,7 +54,7 @@ pub async fn list_teams(
     if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE) {
         return resp;
     }
-    match state.org.list_teams(ctx.tenant_id).await {
+    match state.tenant_team.list_teams(ctx.tenant_id).await {
         Ok(rows) => ok_json(
             rows.into_iter()
                 .map(|m| {
@@ -81,7 +81,7 @@ pub async fn create_team(
         return resp;
     }
     match state
-        .org
+        .tenant_team
         .create_team(ctx.tenant_id, &body.name, ctx.principal.user_id)
         .await
     {
@@ -115,7 +115,7 @@ pub async fn patch_team(
         return resp;
     }
     match state
-        .org
+        .tenant_team
         .update_team(ctx.tenant_id, team_id, body.name.as_deref(), body.archived)
         .await
     {
@@ -144,7 +144,7 @@ pub async fn list_tenant_members(
     if let Err(resp) = ctx.require(authz::perms::MEMBER_MANAGE) {
         return resp;
     }
-    match state.org.list_tenant_members(ctx.tenant_id).await {
+    match state.tenant_team.list_tenant_members(ctx.tenant_id).await {
         Ok(rows) => ok_json(rows.iter().map(member_json).collect::<Vec<_>>()),
         Err(e) => org_err(e),
     }
@@ -189,7 +189,7 @@ pub async fn add_tenant_member(
         Err(e) => return org_err(e),
     };
     match state
-        .org
+        .tenant_team
         .add_tenant_member(ctx.tenant_id, user_id, &body.role_code, ctx.principal.user_id)
         .await
     {
@@ -214,7 +214,7 @@ pub async fn patch_tenant_member(
         return resp;
     }
     match state
-        .org
+        .tenant_team
         .set_tenant_member_role(ctx.tenant_id, user_id, &body.role_code)
         .await
     {
@@ -223,7 +223,7 @@ pub async fn patch_tenant_member(
     }
 }
 
-/// 移除租户成员（spec §5.2）：同时移除其在本租户全部团队的成员关系（OrgService
+/// 移除租户成员（spec §5.2）：同时移除其在本租户全部团队的成员关系（TenantTeamService
 /// 保护规则：最后一个 tenant_admin 4701）。
 pub async fn remove_tenant_member(
     State(state): State<AppState>,
@@ -233,7 +233,7 @@ pub async fn remove_tenant_member(
     if let Err(resp) = ctx.require(authz::perms::MEMBER_MANAGE) {
         return resp;
     }
-    match state.org.remove_tenant_member(ctx.tenant_id, user_id).await {
+    match state.tenant_team.remove_tenant_member(ctx.tenant_id, user_id).await {
         Ok(()) => ok_json(serde_json::json!({})),
         Err(e) => org_err(e),
     }
@@ -262,7 +262,7 @@ pub async fn list_roles(
     } else {
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
-    match state.org.list_roles(ctx.tenant_id, None).await {
+    match state.tenant_team.list_roles(ctx.tenant_id, None).await {
         Ok(rows) => ok_json(rows.iter().map(role_json).collect::<Vec<_>>()),
         Err(e) => org_err(e),
     }
@@ -284,7 +284,7 @@ pub async fn create_role(
         }
     };
     match state
-        .org
+        .tenant_team
         .create_role(ctx.tenant_id, &body.code, &body.name, scope, &body.perms)
         .await
     {
@@ -312,7 +312,7 @@ pub async fn patch_role(
         return resp;
     }
     match state
-        .org
+        .tenant_team
         .update_role(ctx.tenant_id, role_id, body.name.as_deref(), body.perms.as_deref())
         .await
     {
@@ -321,7 +321,7 @@ pub async fn patch_role(
     }
 }
 
-/// 删角色（内置 4702 / 仍被成员引用 4703 由 OrgService 保护规则拒绝）。
+/// 删角色（内置 4702 / 仍被成员引用 4703 由 TenantTeamService 保护规则拒绝）。
 pub async fn delete_role(
     State(state): State<AppState>,
     ctx: TenantCtx,
@@ -330,7 +330,7 @@ pub async fn delete_role(
     if let Err(resp) = ctx.require(authz::perms::ROLE_MANAGE) {
         return resp;
     }
-    match state.org.delete_role(ctx.tenant_id, role_id).await {
+    match state.tenant_team.delete_role(ctx.tenant_id, role_id).await {
         Ok(()) => ok_json(serde_json::json!({})),
         Err(e) => org_err(e),
     }
