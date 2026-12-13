@@ -112,7 +112,11 @@ pub async fn get_goal(
     if !sctx.can_read() {
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
-    match goal_rt.store.get_for_session(sctx.tenant_id, session_id).await {
+    match goal_rt
+        .store
+        .get_for_session(sctx.tenant_id, session_id)
+        .await
+    {
         Ok(Some(snap)) => ok_json(snap),
         // 无 goal：404 语义以空信封承载（前端判空即"未设置目标"）
         Ok(None) => ok_json(serde_json::json!({})),
@@ -154,7 +158,11 @@ pub async fn patch_goal(
     };
     // 定位当前行（单会话单 goal；归属性已在 ensure_access 校验，行不存在按
     // 不可见处理——与 GET 的 None 空信封不同，PATCH 是操作，目标缺失报 404）
-    let current = match goal_rt.store.get_for_session(sctx.tenant_id, session_id).await {
+    let current = match goal_rt
+        .store
+        .get_for_session(sctx.tenant_id, session_id)
+        .await
+    {
         Ok(Some(c)) => c,
         Ok(None) => return error_response(util::AppError::NotFound, &new_trace_id()),
         Err(e) => {
@@ -226,7 +234,11 @@ pub async fn delete_goal(
     if !sctx.can_write() {
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
-    match goal_rt.lifecycle.clear_goal(sctx.tenant_id, session_id).await {
+    match goal_rt
+        .lifecycle
+        .clear_goal(sctx.tenant_id, session_id)
+        .await
+    {
         Ok(Some(snap)) => ok_json(snap),
         Ok(None) => ok_json(serde_json::json!({})),
         Err(e) => error_response(e, &new_trace_id()),

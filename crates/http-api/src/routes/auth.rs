@@ -168,11 +168,12 @@ pub async fn me(
             Some(rid) => role_of(&state, *rid).await,
             // 隐式准入（租户级角色覆盖）的团队：角色展示回退到其租户角色
             None => {
-                let tr = db_entities::tenant_members::Entity::find_by_id((team.tenant_id, p.user_id))
-                    .one(state.db.conn())
-                    .await
-                    .ok()
-                    .flatten();
+                let tr =
+                    db_entities::tenant_members::Entity::find_by_id((team.tenant_id, p.user_id))
+                        .one(state.db.conn())
+                        .await
+                        .ok()
+                        .flatten();
                 match tr {
                     Some(m) => role_of(&state, m.role_id).await,
                     None => (String::new(), String::new()),

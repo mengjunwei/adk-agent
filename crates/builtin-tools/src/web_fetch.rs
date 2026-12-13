@@ -95,10 +95,7 @@ pub fn web_fetch_tool(
                     }
                     // 租户自上下文 app_name（平台身份约定 app_name = tenant_id）
                     let tenant_id = _ctx.app_name().to_string();
-                    let out = fetcher
-                        .fetch(&tenant_id, url, prompt)
-                        .await
-                        .map_err(|e| {
+                    let out = fetcher.fetch(&tenant_id, url, prompt).await.map_err(|e| {
                         // 桥层错误码（webfetch_*）在消息前缀中携带；此处统一
                         // Unavailable 桶——校验类 fail-closed 文案已自解释
                         adk_core::AdkError::new(

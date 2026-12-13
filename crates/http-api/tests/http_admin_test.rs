@@ -98,7 +98,11 @@ async fn providers_crud_masks_api_key() {
     // 列表任何响应不得出现明文密钥
     let resp = send(
         &app,
-        empty_req(Method::GET, &format!("/api/teams/{team}/providers"), Some(&t)),
+        empty_req(
+            Method::GET,
+            &format!("/api/teams/{team}/providers"),
+            Some(&t),
+        ),
     )
     .await;
     let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
@@ -213,7 +217,10 @@ async fn mcp_servers_crud_and_probe_notfound() {
     // ghost probe（未登记 id）→ 404
     let ghost = empty_req(
         Method::POST,
-        &format!("/api/teams/{team}/mcp-servers/{}/probe", uuid::Uuid::now_v7()),
+        &format!(
+            "/api/teams/{team}/mcp-servers/{}/probe",
+            uuid::Uuid::now_v7()
+        ),
         Some(&t),
     );
     let resp = send(&app, ghost).await;
@@ -274,7 +281,10 @@ async fn admin_endpoints_require_permission() {
     let org = http_api::test_support::minimal_org().await;
     let plain = org.add_user("perm-plain", "tenant_member").await;
     let app = http_api::build_router(org.state.clone());
-    let t = format!("Bearer {}", http_api::test_support::sign_access_token(plain));
+    let t = format!(
+        "Bearer {}",
+        http_api::test_support::sign_access_token(plain)
+    );
     // 平台账号管理：PlatformAdmin 门 → 非平台管理员 403
     let resp = send(
         &app,
@@ -331,7 +341,13 @@ async fn create_provider_id(app: &axum::Router, t: &str, team: uuid::Uuid) -> St
 }
 
 /// 建一个 model 返回 id。
-async fn create_model_id(app: &axum::Router, t: &str, team: uuid::Uuid, pid: &str, key: &str) -> String {
+async fn create_model_id(
+    app: &axum::Router,
+    t: &str,
+    team: uuid::Uuid,
+    pid: &str,
+    key: &str,
+) -> String {
     let resp = send(
         app,
         json_req(

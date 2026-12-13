@@ -50,12 +50,7 @@ async fn login_token(app: &axum::Router) -> String {
     )
 }
 
-async fn create_session(
-    app: &axum::Router,
-    team: uuid::Uuid,
-    token: &str,
-    title: &str,
-) -> String {
+async fn create_session(app: &axum::Router, team: uuid::Uuid, token: &str, title: &str) -> String {
     let resp = send(
         app,
         json_req(

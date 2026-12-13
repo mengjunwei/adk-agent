@@ -4,9 +4,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
+use crate::context::TeamCtx;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id, upload_error_response};
-use crate::context::TeamCtx;
 use crate::state::{AppState, Auth};
 
 /// 上传（组织基座 Task 4.4：路由 /api/teams/{team_id}/uploads）——归属租户自

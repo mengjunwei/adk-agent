@@ -64,7 +64,7 @@ async fn post_skill(
     body: serde_json::Value,
 ) -> axum::response::Response {
     let app = http_api::build_router(state.clone());
-    let req = Request::post(&format!("/api/teams/{team}/skills"))
+    let req = Request::post(format!("/api/teams/{team}/skills"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -83,7 +83,7 @@ async fn get_list(
     user: Uuid,
 ) -> axum::response::Response {
     let app = http_api::build_router(state.clone());
-    let req = Request::get(&format!("/api/teams/{team}/skills"))
+    let req = Request::get(format!("/api/teams/{team}/skills"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -181,7 +181,7 @@ async fn patch_enabled_toggles() {
     let id = create_route_demo(&state, team, user).await;
 
     let app = http_api::build_router(state.clone());
-    let req = Request::patch(&format!("/api/teams/{team}/skills/{id}"))
+    let req = Request::patch(format!("/api/teams/{team}/skills/{id}"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -219,7 +219,7 @@ async fn get_content_returns_fulltext() {
     let id = create_route_demo(&state, team, user).await;
 
     let app = http_api::build_router(state.clone());
-    let req = Request::get(&format!("/api/teams/{team}/skills/{id}/content"))
+    let req = Request::get(format!("/api/teams/{team}/skills/{id}/content"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -250,7 +250,7 @@ async fn delete_skill() {
     let id = create_route_demo(&state, team, user).await;
 
     let app = http_api::build_router(state.clone());
-    let req = Request::delete(&format!("/api/teams/{team}/skills/{id}"))
+    let req = Request::delete(format!("/api/teams/{team}/skills/{id}"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -382,11 +382,7 @@ async fn state_with_tester() -> (http_api::state::AppState, Uuid, Uuid) {
 }
 
 /// 创建 route-demo skill 并返回 id（复用合法 frontmatter；失败即 panic 呈现）。
-async fn create_route_demo(
-    state: &http_api::state::AppState,
-    team: Uuid,
-    user: Uuid,
-) -> Uuid {
+async fn create_route_demo(state: &http_api::state::AppState, team: Uuid, user: Uuid) -> Uuid {
     let resp = post_skill(
         state,
         team,

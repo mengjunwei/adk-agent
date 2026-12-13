@@ -232,7 +232,11 @@ pub struct TeamTools {
 /// （TeamToolsetSource 缓存产物共享，Task 3.2）。
 #[async_trait::async_trait]
 pub trait ToolsetSource: Send + Sync {
-    async fn tools_for(&self, team_id: Uuid, tenant_id: Uuid) -> AppResult<std::sync::Arc<TeamTools>>;
+    async fn tools_for(
+        &self,
+        team_id: Uuid,
+        tenant_id: Uuid,
+    ) -> AppResult<std::sync::Arc<TeamTools>>;
 }
 
 /// 单一静态工具集源（测试 / 无 mcp、skill 的节点）：所有团队返回同一聚合工具集

@@ -180,4 +180,3 @@ impl FromRequestParts<AppState> for Auth {
         }
     }
 }
-

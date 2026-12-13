@@ -347,7 +347,10 @@ pub(crate) async fn build_domain_services(
         util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
     ));
     let authz = Arc::new(authz::GrantsBook::new(db.as_ref().clone(), cache.clone()));
-    let tenant_team = Arc::new(authz::TenantTeamService::new(db.as_ref().clone(), authz.clone()));
+    let tenant_team = Arc::new(authz::TenantTeamService::new(
+        db.as_ref().clone(),
+        authz.clone(),
+    ));
     // TranscriptStore 不可 Clone（测试夹具同款惯例：各消费方独立构造，local 后端同
     // 根目录语义等价）
     let sessions = Arc::new(session::SessionService::new(
@@ -539,7 +542,11 @@ pub(crate) async fn build_domain_services(
     });
     #[cfg(not(feature = "skill"))]
     let team_skill: Option<SkillTeamAssembly> = None;
-    let team_toolsets = Arc::new(TeamToolsetSource::new(tools_set.clone(), team_mcp, team_skill));
+    let team_toolsets = Arc::new(TeamToolsetSource::new(
+        tools_set.clone(),
+        team_mcp,
+        team_skill,
+    ));
     team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
     #[cfg(feature = "attachments")]
     let artifacts = Some(Arc::new(artifact::ArtifactService::new(
@@ -1845,9 +1852,8 @@ impl goal::RunnerProvider for TeamRunnerProvider {
                     "goal 生产 runner 模型解析失败（run 租户需先配置默认模型）：{error}"
                 ))
             })?;
-        let model = llm::ProviderFactory::build(&resolved).map_err(|_| {
-            util::AppError::Invalid("goal 模型 provider 构造失败".into())
-        })?;
+        let model = llm::ProviderFactory::build(&resolved)
+            .map_err(|_| util::AppError::Invalid("goal 模型 provider 构造失败".into()))?;
         let window = resolved.context_window;
         // 团队工具集（Task 3.2 源——全局面 + 该团队 MCP/skill 惰性装配产物）
         let team_tools = self.tools.tools_for(team_id, tenant).await?;
@@ -2222,7 +2228,9 @@ pub struct TeamToolsetSource {
 }
 
 /// 缓存句柄（源与失效订阅任务共享）。
-type CacheHandle = std::sync::Arc<std::sync::RwLock<std::collections::HashMap<(uuid::Uuid, uuid::Uuid), Arc<agent::TeamTools>>>>;
+type CacheHandle = std::sync::Arc<
+    std::sync::RwLock<std::collections::HashMap<(uuid::Uuid, uuid::Uuid), Arc<agent::TeamTools>>>,
+>;
 
 impl TeamToolsetSource {
     pub fn new(
@@ -2234,9 +2242,7 @@ impl TeamToolsetSource {
             global,
             mcp,
             skill,
-            cache: std::sync::Arc::new(std::sync::RwLock::new(
-                std::collections::HashMap::new(),
-            )),
+            cache: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -3800,7 +3806,9 @@ mod tests {
     async fn serve_has_no_default_tenant_dependency() {
         // EnvKeyProvider 读 ADK_MASTER_KEY（JwtIssuer 构造需要；serve_test 同款口径）
         #[allow(unsafe_code)] // edition 2024 起 env 变更为 unsafe；本测试进程内无并发读同键
-        unsafe { std::env::set_var("ADK_MASTER_KEY", &"0102".repeat(16)) }
+        unsafe {
+            std::env::set_var("ADK_MASTER_KEY", "0102".repeat(16))
+        }
         let db = db_core::Database::test_sqlite()
             .await
             .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
@@ -3833,10 +3841,7 @@ mod tests {
             .all(db.conn())
             .await
             .unwrap_or_else(|e| panic!("tenants 查询失败：{e}"));
-        assert!(
-            tenants.is_empty(),
-            "装配不得自建默认租户：{tenants:?}"
-        );
+        assert!(tenants.is_empty(), "装配不得自建默认租户：{tenants:?}");
         // 产出面抽查：审批门单实例在位（同 V1 装配产出）；主动取消收尾
         let _ = ds.approval_gate;
         shutdown.cancel();
@@ -4398,11 +4403,9 @@ mod tests {
     /// standing/deny 裁决与框架 governed path 事件落 audit_logs 表的闭环断言面
     /// （原 AuditSpy 只验透传接线；现经适配器直落表，断言升级为真库行）。
     fn adk_audit_trail_of(db: &db_core::Database) -> adk_core::audit_log::AuditTrail {
-        adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(
-            audit::AdkAuditBridge::new(std::sync::Arc::new(audit::AuditRecorderImpl::new(
-                db.clone(),
-            ))),
-        ))
+        adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(audit::AdkAuditBridge::new(
+            std::sync::Arc::new(audit::AuditRecorderImpl::new(db.clone())),
+        )))
         // 旁路语义（与 attended 接线同款，评审 I1 收口）
         .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn)
     }
@@ -4420,10 +4423,7 @@ mod tests {
     async fn seed_user(db: &db_core::Database, _tenant: uuid::Uuid, user: uuid::Uuid) {
         db_entities::users::ActiveModel {
             id: sea_orm::Set(user),
-            username: sea_orm::Set(Some(format!(
-                "tester-{}",
-                uuid::Uuid::now_v7().simple()
-            ))),
+            username: sea_orm::Set(Some(format!("tester-{}", uuid::Uuid::now_v7().simple()))),
             deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("test-only".into()),
             display_name: sea_orm::Set("测试用户".into()),

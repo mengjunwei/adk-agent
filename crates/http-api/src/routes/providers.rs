@@ -10,9 +10,11 @@ use sea_orm::{
 use uuid::Uuid;
 use wire::dto::{ModelDto, ProbeResult, ProviderDto};
 
+use crate::context::{
+    ResourceAction, ResourceType, TeamCtx, can_list_resource_row, can_use_resource,
+};
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::context::{can_list_resource_row, can_use_resource, ResourceAction, ResourceType, TeamCtx};
 use crate::routes::db_err;
 use crate::state::AppState;
 
@@ -156,8 +158,14 @@ pub async fn patch_provider(
     axum::Json(body): axum::Json<ProviderBody>,
 ) -> Response {
     // §4.1 修改 = `provider:manage` ∨ 属主 ∨ editor 授权（矩阵门取代纯码门）
-    if let Err(e) = can_use_resource(&state, &ctx, ResourceType::Provider, ResourceAction::Update, id)
-        .await
+    if let Err(e) = can_use_resource(
+        &state,
+        &ctx,
+        ResourceType::Provider,
+        ResourceAction::Update,
+        id,
+    )
+    .await
     {
         return error_response(e, &new_trace_id());
     }
@@ -203,8 +211,14 @@ pub async fn delete_provider(
     Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
     // §4.1 删除 = `provider:manage` ∨ 属主（editor 授权不含删除）
-    if let Err(e) = can_use_resource(&state, &ctx, ResourceType::Provider, ResourceAction::Delete, id)
-        .await
+    if let Err(e) = can_use_resource(
+        &state,
+        &ctx,
+        ResourceType::Provider,
+        ResourceAction::Delete,
+        id,
+    )
+    .await
     {
         return error_response(e, &new_trace_id());
     }

@@ -77,7 +77,7 @@ async fn post_schedule(
     body: &str,
 ) -> axum::response::Response {
     let app = http_api::build_router(state.clone());
-    let req = Request::post(&format!("/api/tenants/{tenant}/schedules"))
+    let req = Request::post(format!("/api/tenants/{tenant}/schedules"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),

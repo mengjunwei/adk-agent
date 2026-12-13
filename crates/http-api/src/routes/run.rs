@@ -1140,13 +1140,15 @@ async fn approval_pending_exists(state: &AppState, approval_id: &str) -> bool {
     if approval_id.is_empty() {
         return false;
     }
-    if let Ok(rows) = db_entities::approval_pending::Entity::find().all(state.db.conn()).await {
-        if rows.iter().any(|r| {
+    if let Ok(rows) = db_entities::approval_pending::Entity::find()
+        .all(state.db.conn())
+        .await
+        && rows.iter().any(|r| {
             r.function_call_id == approval_id
                 || (Uuid::parse_str(approval_id).is_ok() && r.id.to_string() == approval_id)
-        }) {
-            return true;
-        }
+        })
+    {
+        return true;
     }
     // 原生收件箱兜底：停靠在 native 审批服务（run store）的等待项不在
     // approval_pending 表——漏查会把原生决策误判为未知 id → 4101（rerun20 回归根因）
@@ -1176,8 +1178,6 @@ async fn resolve_pending(
     // 操作——属主/admin/editor/manage_any 放行；其余 4101 同形幂等回执，防
     // 枚举探测口径不变）。
     let writable = |session: Uuid| {
-        let state = state;
-        let p = p;
         Box::pin(async move {
             match crate::context::load_session_ctx(state, p, session).await {
                 Ok(c) => c.can_write(),
@@ -1195,8 +1195,7 @@ async fn resolve_pending(
     {
         for r in rows {
             let hit = r.function_call_id == approval_id
-                || (Uuid::parse_str(approval_id).is_ok()
-                    && r.id.to_string() == approval_id);
+                || (Uuid::parse_str(approval_id).is_ok() && r.id.to_string() == approval_id);
             if hit && writable(r.session_id).await {
                 return Some(PendingTarget {
                     session_id: r.session_id,

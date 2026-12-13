@@ -422,8 +422,11 @@ async fn enabled_section_wires_all_three() {
     );
     // 管理面路由挂载：无 token → 401（Auth 鉴权先于挂点检查——路由存在即可证；
     // 组织基座起管理面在团队域路径下）
-    let (skills_status, skills_body) =
-        http_get(handle.addr, "/api/teams/00000000-0000-0000-0000-000000000000/skills").await;
+    let (skills_status, skills_body) = http_get(
+        handle.addr,
+        "/api/teams/00000000-0000-0000-0000-000000000000/skills",
+    )
+    .await;
     assert_eq!(
         skills_status, 401,
         "管理路由应挂载（鉴权先行）：{skills_body}"

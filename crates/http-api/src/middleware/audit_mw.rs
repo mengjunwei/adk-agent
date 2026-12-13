@@ -47,7 +47,11 @@ impl Default for AuditScopeCell {
     }
 }
 
-pub async fn audit_mw(State(state): State<crate::AppState>, mut req: Request, next: Next) -> Response {
+pub async fn audit_mw(
+    State(state): State<crate::AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let auth_header = req

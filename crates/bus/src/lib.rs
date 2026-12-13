@@ -151,10 +151,7 @@ impl EventBus {
 
     /// 订领团队工具集失效（TeamToolsetSource 装配期一次性启动）。
     pub async fn subscribe_toolset_invalidation(&self) -> AppResult<mpsc::Receiver<Vec<String>>> {
-        let mut raw = self
-            .ps
-            .subscribe(&toolset_invalidation_topic())
-            .await?; // Subscription(Stream<Message>)
+        let mut raw = self.ps.subscribe(&toolset_invalidation_topic()).await?; // Subscription(Stream<Message>)
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
             use futures::StreamExt;

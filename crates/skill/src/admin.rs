@@ -201,7 +201,8 @@ impl SkillAdminService {
         }
         // 写穿（期望文件出现方向）：先文件后行
         if input.enabled {
-            self.write_file(team_id, &input.slug, &input.content).await?;
+            self.write_file(team_id, &input.slug, &input.content)
+                .await?;
         }
         let mut am = db_entities::skills::ActiveModel {
             id: Set(util_id::new_id()),

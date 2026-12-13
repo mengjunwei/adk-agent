@@ -3,8 +3,7 @@
 /// 集群诊断与成员运维子命令（挂 lib 供集成测试与 bin 共用；输出豁免见模块内说明）。
 pub mod cluster_cmd;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
-    Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set, TransactionTrait,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -93,7 +92,9 @@ pub async fn run_bootstrap(
         let user_id = auth
             .create_account_on(&txn, username, password, Some(username), true)
             .await?;
-        let tenant = org.init_tenant_on(&txn, "default", Some((user_id, user_id))).await?;
+        let tenant = org
+            .init_tenant_on(&txn, "default", Some((user_id, user_id)))
+            .await?;
         Ok((user_id, tenant.id))
     }
     .await;
@@ -213,11 +214,7 @@ pub async fn user_set_enabled(
     Ok(())
 }
 
-pub async fn user_passwd(
-    db: &db_core::Database,
-    username: &str,
-    password: &str,
-) -> AppResult<()> {
+pub async fn user_passwd(db: &db_core::Database, username: &str, password: &str) -> AppResult<()> {
     let m = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::Username.eq(username))
         .filter(db_entities::users::Column::DeletedAt.is_null())

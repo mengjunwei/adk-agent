@@ -184,8 +184,8 @@ async fn bootstrap_creates_platform_admin_with_memberships() {
         .unwrap_or_else(|| panic!("管理员行缺失"));
     assert!(admin.is_platform_admin, "首账号=平台管理员");
     assert!(admin.disabled_at.is_none(), "在役账号未停用");
-    // 租户成员行（tenant_admin 角色）
-    let tenant_member = db_entities::tenant_members::Entity::find()
+    // 租户成员行（tenant_admin 角色）——查询即存在性断言，行值本身无消费方
+    let _tenant_member = db_entities::tenant_members::Entity::find()
         .filter(db_entities::tenant_members::Column::UserId.eq(admin.id))
         .one(db.conn())
         .await

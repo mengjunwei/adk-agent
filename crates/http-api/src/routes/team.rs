@@ -15,10 +15,7 @@ fn org_err(e: util::AppError) -> Response {
     error_response(e, &new_trace_id())
 }
 
-pub async fn list_team_members(
-    State(state): State<AppState>,
-    ctx: TeamCtx,
-) -> Response {
+pub async fn list_team_members(State(state): State<AppState>, ctx: TeamCtx) -> Response {
     if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
@@ -97,17 +94,18 @@ pub async fn remove_team_member(
     if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }
-    match state.tenant_team.remove_team_member(ctx.team_id, user_id).await {
+    match state
+        .tenant_team
+        .remove_team_member(ctx.team_id, user_id)
+        .await
+    {
         Ok(()) => ok_json(serde_json::json!({})),
         Err(e) => org_err(e),
     }
 }
 
 /// 团队可分配角色（spec §5.2）：本租户的团队级角色清单（scope=Team）。
-pub async fn list_team_roles(
-    State(state): State<AppState>,
-    ctx: TeamCtx,
-) -> Response {
+pub async fn list_team_roles(State(state): State<AppState>, ctx: TeamCtx) -> Response {
     if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
         return resp;
     }

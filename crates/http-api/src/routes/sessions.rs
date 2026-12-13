@@ -1,15 +1,15 @@
 //! 会话端点：CRUD + 两段式删除 + 增量游标回放。
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
+use sea_orm::ColumnTrait;
 use sea_orm::EntityTrait;
 use sea_orm::QueryFilter;
-use sea_orm::ColumnTrait;
 use uuid::Uuid;
 use wire::dto::SessionPatch;
 
+use crate::context::load_session_ctx;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::context::load_session_ctx;
 use crate::state::AppState;
 
 #[derive(serde::Deserialize, Default)]
@@ -53,7 +53,13 @@ pub async fn list(
     };
     match state
         .sessions
-        .list_for_team(ctx.team_id, owner, grant_ids, q.limit.unwrap_or(20).min(100), q.before)
+        .list_for_team(
+            ctx.team_id,
+            owner,
+            grant_ids,
+            q.limit.unwrap_or(20).min(100),
+            q.before,
+        )
         .await
     {
         Ok(items) => {
@@ -310,26 +316,4 @@ pub(crate) async fn ensure_access(
     } else {
         Err(util::AppError::Forbidden)
     }
-}
-
-/// 归属校验 + 会话属主读取（Task 13 ledger ④）：run/steer/cancel 的 owner_user_id
-/// 统一取会话行属主而非操作者 principal——adk 身份（app/user/session 寻址）在
-/// 协作者/管理员代操作时保持与会话属主自跑一致。可读判定 + 可写区分经
-/// `require_write`，此处保持"可读即放行 + 返回属主"（run 族签名兼容）。
-pub(crate) async fn ensure_access_owner(
-    state: &AppState,
-    p: &authn::AuthPrincipal,
-    session_id: Uuid,
-) -> util::AppResult<Uuid> {
-    let ctx = load_session_ctx(state, p, session_id).await?;
-    if ctx.can_read() {
-        Ok(ctx.row.owner_user_id)
-    } else {
-        Err(util::AppError::Forbidden)
-    }
-}
-
-/// DbErr → AppError 统一映射（域 crate 同款惯例；db-core 不提供 map_db_err）。
-fn db_err(e: sea_orm::DbErr) -> util::AppError {
-    util::AppError::Database(e.to_string())
 }

@@ -10,9 +10,11 @@ use axum::response::Response;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
+use crate::context::{
+    ResourceAction, ResourceType, TeamCtx, can_list_resource_row, can_use_resource,
+};
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::context::{can_list_resource_row, can_use_resource, ResourceAction, ResourceType, TeamCtx};
 use crate::routes::db_err;
 use crate::state::AppState;
 
@@ -105,7 +107,10 @@ pub async fn create(
         content: body.content,
         enabled: body.enabled.unwrap_or(true),
     };
-    match svc.create(ctx.tenant_id, ctx.team_id, ctx.principal.user_id, input).await {
+    match svc
+        .create(ctx.tenant_id, ctx.team_id, ctx.principal.user_id, input)
+        .await
+    {
         Ok(id) => ok_json(serde_json::json!({ "id": id.to_string() })),
         Err(e) => error_response(e, &new_trace_id()),
     }
@@ -132,8 +137,14 @@ pub async fn patch(
 ) -> Response {
     // §4.1 修改 = `skill:manage` ∨ 属主 ∨ editor 授权（矩阵门取代纯码门；
     // builtin 保护仍由域服务 4702 兜底）
-    if let Err(e) = can_use_resource(&state, &ctx, ResourceType::Skill, ResourceAction::Update, id)
-        .await
+    if let Err(e) = can_use_resource(
+        &state,
+        &ctx,
+        ResourceType::Skill,
+        ResourceAction::Update,
+        id,
+    )
+    .await
     {
         return error_response(e, &new_trace_id());
     }
@@ -159,8 +170,14 @@ pub async fn delete(
 ) -> Response {
     // §4.1 删除 = `skill:manage` ∨ 属主（editor 授权不含删除；builtin 4702 由
     // 域服务兜底）
-    if let Err(e) = can_use_resource(&state, &ctx, ResourceType::Skill, ResourceAction::Delete, id)
-        .await
+    if let Err(e) = can_use_resource(
+        &state,
+        &ctx,
+        ResourceType::Skill,
+        ResourceAction::Delete,
+        id,
+    )
+    .await
     {
         return error_response(e, &new_trace_id());
     }

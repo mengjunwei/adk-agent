@@ -6,8 +6,8 @@
 use adk_core::ToolConfirmationHandler; // AdkConfirmationBridge::decide 的 trait 源
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
 use sea_orm::ActiveValue::Set;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
 use tower::ServiceExt;
 
 async fn app() -> (
@@ -190,8 +190,7 @@ async fn login_then_me_and_wrong_password_code() {
     assert_eq!(json["code"], 0);
     // Task 4.2 起 me 返回 MeDto：user.username 嵌套在 user 对象下
     assert_eq!(
-        json["data"]["user"]["username"],
-        "tester",
+        json["data"]["user"]["username"], "tester",
         "me 回显夹具用户名"
     );
     // 错误密码 → 401 + 2003
@@ -211,11 +210,7 @@ async fn login_then_me_and_wrong_password_code() {
     // 未带 token → 401（团队域会话列表，Auth 提取器先行）
     let resp = send(
         &app,
-        empty_req(
-            Method::GET,
-            &format!("/api/teams/{team}/sessions"),
-            None,
-        ),
+        empty_req(Method::GET, &format!("/api/teams/{team}/sessions"), None),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
@@ -793,7 +788,7 @@ async fn uploads_and_proxy_read_roundtrip() {
     );
     body.extend_from_slice(png);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let up = Request::post(&format!("/api/teams/{team}/uploads"))
+    let up = Request::post(format!("/api/teams/{team}/uploads"))
         .header("authorization", &token)
         .header(
             "content-type",
@@ -1085,7 +1080,7 @@ async fn cross_owner_file_proxy_read_denied() {
     );
     body.extend_from_slice(b"\x89PNG\r\n\x1a\nfake");
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let up = Request::post(&format!("/api/teams/{team_var}/uploads"))
+    let up = Request::post(format!("/api/teams/{team_var}/uploads"))
         .header("authorization", &alice_token)
         .header(
             "content-type",
@@ -1221,7 +1216,7 @@ async fn upload_over_20mb_rejected_413() {
     );
     body.extend_from_slice(&big);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let up = Request::post(&format!("/api/teams/{team}/uploads"))
+    let up = Request::post(format!("/api/teams/{team}/uploads"))
         .header("authorization", &token)
         .header(
             "content-type",
@@ -1311,7 +1306,10 @@ async fn pairing_first_run_bootstraps_local_org() {
     let j = body_json(resp, 65536).await;
     assert_eq!(j["code"], 0, "登录成功信封：{j}");
     assert!(
-        !j["data"]["accessToken"].as_str().unwrap_or_default().is_empty(),
+        !j["data"]["accessToken"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
         "令牌对签发：{j}"
     );
     // 本地组织落地：local 租户 + local-user 平台管理员 + 双级成员关系

@@ -3,7 +3,7 @@
 //! 角色拒改拒删、被引用角色拒删、移除租户成员连带清理团队、写操作后判定即时生效。
 //! 全程离线（内存 SQLite + 进程内 MemoryCache）。测试体内不用 unwrap()/expect()。
 use authz::perms::{self, PermKind, RoleScope};
-use authz::{GrantsBook, TenantTeamService, Scope};
+use authz::{GrantsBook, Scope, TenantTeamService};
 use kv_memory::MemoryCache;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use std::sync::Arc;
@@ -53,8 +53,6 @@ fn expect_not_found<T>(r: Result<T, util::AppError>, what: &str) {
 struct Fixture {
     svc: TenantTeamService,
     book: Arc<GrantsBook>,
-    /// 夹具用户的 `users.tenant_id` 落点（用户全局化之前该列仍必填）。
-    home: Uuid,
 }
 
 impl Fixture {
@@ -73,12 +71,13 @@ impl Fixture {
             Arc::new(MemoryCache::<String, String>::new(1024)),
         ));
         let svc = TenantTeamService::new(db.clone(), book.clone());
-        let home = or_panic(
+        // home 租户行为夹具基座（init_tenant 播种内置角色/默认团队），id 无消费方
+        let _home = or_panic(
             svc.init_tenant("home", None).await,
             "init_tenant(home) 失败",
         )
         .id;
-        Self { svc, book, home }
+        Self { svc, book }
     }
 
     async fn user(&self, name: &str) -> Uuid {

@@ -8,7 +8,7 @@ use axum::response::Response;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
-use crate::context::{type_tag, ResourceAction, ResourceType, SessionCtx, TeamCtx};
+use crate::context::{ResourceAction, ResourceType, SessionCtx, TeamCtx, type_tag};
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
 use crate::state::AppState;
@@ -49,7 +49,11 @@ async fn session_ctx_for_sharing(
 }
 
 /// 被授权人必须是本团队成员（spec §4 授权行约束；无关系即拒，参数段 400）。
-async fn require_team_member(state: &AppState, team_id: Uuid, user_id: Uuid) -> util::AppResult<()> {
+async fn require_team_member(
+    state: &AppState,
+    team_id: Uuid,
+    user_id: Uuid,
+) -> util::AppResult<()> {
     let hit = db_entities::team_members::Entity::find()
         .filter(db_entities::team_members::Column::TeamId.eq(team_id))
         .filter(db_entities::team_members::Column::UserId.eq(user_id))
@@ -102,7 +106,11 @@ async fn render_grants(state: &AppState, ctx: &TeamCtx, tag: &str, id: Uuid) -> 
         Some(ShareTarget::Resource(t)) => type_tag(t).to_string(),
         _ => "session".to_string(),
     };
-    let rows = match state.authz.grants_for(ctx.tenant_id, &resource_type, id).await {
+    let rows = match state
+        .authz
+        .grants_for(ctx.tenant_id, &resource_type, id)
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => return org_err(e),
     };
@@ -173,7 +181,9 @@ pub async fn put_grants(
             return org_err(util::AppError::Invalid("userId 非法".into()));
         };
         if entry.relation != "viewer" && entry.relation != "editor" {
-            return org_err(util::AppError::Invalid("relation 仅 viewer / editor".into()));
+            return org_err(util::AppError::Invalid(
+                "relation 仅 viewer / editor".into(),
+            ));
         }
         if let Err(e) = require_team_member(&state, ctx.team_id, user_id).await {
             return org_err(e);
@@ -186,7 +196,11 @@ pub async fn put_grants(
     };
     // 全量覆写：先清既有授权再逐条写（同资源小清单，无并发写者——共享端点
     // 由门控收敛到属主/管理码持有者）
-    let existing = match state.authz.grants_for(ctx.tenant_id, &resource_type, id).await {
+    let existing = match state
+        .authz
+        .grants_for(ctx.tenant_id, &resource_type, id)
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => return org_err(e),
     };
@@ -198,7 +212,14 @@ pub async fn put_grants(
     for (user_id, relation) in parsed {
         if let Err(e) = state
             .authz
-            .grant(ctx.tenant_id, user_id, &resource_type, id, &relation, ctx.principal.user_id)
+            .grant(
+                ctx.tenant_id,
+                user_id,
+                &resource_type,
+                id,
+                &relation,
+                ctx.principal.user_id,
+            )
             .await
         {
             return org_err(e);
@@ -240,7 +261,11 @@ pub async fn delete_grants(
     let Ok(user_id) = Uuid::parse_str(&body.user_id) else {
         return org_err(util::AppError::Invalid("userId 非法".into()));
     };
-    let rows = match state.authz.grants_for(ctx.tenant_id, &resource_type, id).await {
+    let rows = match state
+        .authz
+        .grants_for(ctx.tenant_id, &resource_type, id)
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => return org_err(e),
     };

@@ -4,11 +4,11 @@ pub mod audit;
 // egress 守卫事实源下沉 util（web_fetch 等服务端域共用）；此处重导出保住
 // `crate::egress::` 既有调用面（providers/mcp_servers/egress 测试）零改动。
 pub use util::egress;
+pub mod context;
 pub mod envelope;
 pub mod error_map;
 pub mod middleware;
 pub mod origin;
-pub mod context;
 pub mod routes;
 #[cfg(feature = "cluster")]
 pub mod routing;
@@ -217,7 +217,10 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
                 .delete(routes::schedules::delete),
         )
         // 审计检索（audit:read；查询挂点接通归 Task 13，当前 404 兜底）
-        .route("/api/tenants/{tenant_id}/audit-logs", get(routes::audit_logs::list))
+        .route(
+            "/api/tenants/{tenant_id}/audit-logs",
+            get(routes::audit_logs::list),
+        )
         // 组织管理面（组织基座 Task 4.4，spec §5 路由表）：平台 / 租户 / 团队三级
         .route(
             "/api/platform/tenants",
@@ -255,8 +258,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         )
         .route(
             "/api/tenants/{tenant_id}/roles/{role_id}",
-            axum::routing::patch(routes::tenant::patch_role)
-                .delete(routes::tenant::delete_role),
+            axum::routing::patch(routes::tenant::patch_role).delete(routes::tenant::delete_role),
         )
         .route(
             "/api/teams/{team_id}/members",
@@ -322,7 +324,10 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
                 "/api/teams/{team_id}/skills/{id}",
                 axum::routing::patch(routes::skills::patch).delete(routes::skills::delete),
             )
-            .route("/api/teams/{team_id}/skills/{id}/content", get(routes::skills::get_content));
+            .route(
+                "/api/teams/{team_id}/skills/{id}/content",
+                get(routes::skills::get_content),
+            );
     }
     #[cfg(feature = "oidc")]
     {

@@ -79,9 +79,7 @@ fn skill_section(root: &std::path::Path) -> config::SkillSection {
 }
 
 fn legal_skill(slug: &str) -> String {
-    format!(
-        "---\nname: {slug}\ndescription: 团队工具集测试 skill\n---\n\n# {slug}\n正文。\n"
-    )
+    format!("---\nname: {slug}\ndescription: 团队工具集测试 skill\n---\n\n# {slug}\n正文。\n")
 }
 
 /// 两团队各建一个 skill：tools_for 得到的 skill 目录互不可见（惰性装配按团队隔离）。
@@ -90,8 +88,7 @@ async fn two_teams_see_only_their_toolsets() {
     let db = migrated_db().await;
     let (tenant_a, owner_a, team_a) = seed_org(&db).await;
     let (tenant_b, owner_b, team_b) = seed_org(&db).await;
-    let root =
-        std::env::temp_dir().join(format!("adk-team-ts-root-{}", Uuid::now_v7().simple()));
+    let root = std::env::temp_dir().join(format!("adk-team-ts-root-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("物化根创建失败: {e}"));
 
     let section = skill_section(&root);
@@ -175,8 +172,7 @@ async fn two_teams_see_only_their_toolsets() {
 async fn invalidation_rebuilds_team_toolset() {
     let db = migrated_db().await;
     let (tenant, owner, team) = seed_org(&db).await;
-    let root =
-        std::env::temp_dir().join(format!("adk-team-ts-inv-{}", Uuid::now_v7().simple()));
+    let root = std::env::temp_dir().join(format!("adk-team-ts-inv-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("物化根创建失败: {e}"));
     let section = skill_section(&root);
     let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));

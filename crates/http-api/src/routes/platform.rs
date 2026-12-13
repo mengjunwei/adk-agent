@@ -6,9 +6,9 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use uuid::Uuid;
 
+use crate::context::PlatformAdmin;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::context::PlatformAdmin;
 use crate::state::AppState;
 use sea_orm::EntityTrait;
 
@@ -129,7 +129,11 @@ pub async fn list_users(
     PlatformAdmin(_p): PlatformAdmin,
     axum::extract::Query(q): axum::extract::Query<UserQuery>,
 ) -> Response {
-    match state.auth.list_accounts(q.q.as_deref(), q.limit.unwrap_or(100)).await {
+    match state
+        .auth
+        .list_accounts(q.q.as_deref(), q.limit.unwrap_or(100))
+        .await
+    {
         Ok(rows) => ok_json(rows.iter().map(account_json).collect::<Vec<_>>()),
         Err(e) => org_err(e),
     }

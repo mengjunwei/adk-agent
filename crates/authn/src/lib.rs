@@ -122,8 +122,7 @@ impl AuthService {
             return Err(AppError::Invalid("用户名或密码错误".into()));
         };
         // 密码不匹配 / 哈希格式异常：同一文案、同一错误形态（防用户名探测）
-        if !util_crypto::password::verify_password(&user.password_hash, password).unwrap_or(false)
-        {
+        if !util_crypto::password::verify_password(&user.password_hash, password).unwrap_or(false) {
             return Err(AppError::Invalid("用户名或密码错误".into()));
         }
         self.issue_for_user(user.id).await
@@ -262,11 +261,9 @@ impl AuthService {
             username: Set(Some(username.to_string())),
             deleted_username: Set(None),
             password_hash: Set(hash),
-            display_name: Set(
-                display_name
-                    .map(str::to_string)
-                    .unwrap_or_else(|| username.to_string()),
-            ),
+            display_name: Set(display_name
+                .map(str::to_string)
+                .unwrap_or_else(|| username.to_string())),
             is_platform_admin: Set(is_platform_admin),
             created_at: Set(now_utc()),
             deleted_at: Set(None),
@@ -290,10 +287,7 @@ impl AuthService {
                 .filter(db_entities::users::Column::Username.contains(q))
                 .filter(db_entities::users::Column::DisplayName.contains(q));
         }
-        query
-            .all(self.db.conn())
-            .await
-            .map_err(db_err)
+        query.all(self.db.conn()).await.map_err(db_err)
     }
 
     /// 修改账号字段（display_name / password / platform_admin / disabled）；

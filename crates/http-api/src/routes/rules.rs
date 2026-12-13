@@ -7,9 +7,9 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrde
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::context::TenantCtx;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::context::TenantCtx;
 use crate::routes::db_err;
 use crate::state::AppState;
 

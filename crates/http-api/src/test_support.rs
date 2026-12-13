@@ -121,7 +121,8 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——夹具期即用。
     let tenant_team = Arc::new(::authz::TenantTeamService::new(db.clone(), authz.clone()));
     // 内置角色 + perm_items 播种（ensure_tenant_roles 内含 seed_perm_items）。
-    tenant_team.ensure_tenant_roles(tenant)
+    tenant_team
+        .ensure_tenant_roles(tenant)
         .await
         .unwrap_or_else(|e| panic!("内置角色播种失败: {e}"));
     // tester 挂租户管理员成员行：组织基座起判定按成员行角色（users.is_admin 不再
@@ -494,13 +495,7 @@ impl TestOrg {
     pub async fn add_account(&self, username: &str) -> Uuid {
         self.state
             .auth
-            .create_account_on(
-                self.state.db.conn(),
-                username,
-                "pw-123456",
-                None,
-                false,
-            )
+            .create_account_on(self.state.db.conn(), username, "pw-123456", None, false)
             .await
             .unwrap_or_else(|e| panic!("建号失败: {e}"))
     }

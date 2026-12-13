@@ -223,7 +223,11 @@ async fn real_fetch_baidu_html_extraction() -> AppResult<()> {
     let (db, tenant) = seeded_db().await?;
     let bridge = WebFetchBridge::new(probe_resolver(db))?;
     let out = bridge
-        .fetch(&tenant.to_string(), "https://www.baidu.com/", "页面标题是什么？")
+        .fetch(
+            &tenant.to_string(),
+            "https://www.baidu.com/",
+            "页面标题是什么？",
+        )
         .await?;
     assert_eq!(out.status, 200, "百度可达");
     assert_eq!(out.result, "百度首页", "mock 应答回填");

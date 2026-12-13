@@ -1,23 +1,23 @@
 //! 路由模块：端点组 A（Task 11：auth/sessions/run/uploads）+ 端点组 B
 //! （Task 12：providers/models、mcp 管理、规则、审计检索、管理面、静态托管）。
-pub mod platform;
-pub mod sharing;
-pub mod team;
-pub mod tenant;
 pub mod audit_logs;
 pub mod auth;
 pub mod goals;
 pub mod health;
 pub mod mcp_servers;
+pub mod platform;
 pub mod providers;
 pub mod rules;
 pub mod run;
 pub mod schedules;
 pub mod sessions;
+pub mod sharing;
 #[cfg(feature = "skill")]
 pub mod skills;
 pub mod static_files;
 pub mod subagents;
+pub mod team;
+pub mod tenant;
 pub mod uploads;
 
 pub use run::RunRegistry;

@@ -21,9 +21,7 @@ async fn send(
     }
     let req = req
         .header("content-type", "application/json")
-        .body(Body::from(
-            body.map(|v| v.to_string()).unwrap_or_default(),
-        ))
+        .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
         .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
     let resp = app
         .clone()
@@ -64,14 +62,7 @@ async fn platform_endpoints_require_platform_admin() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "非平台管理员 403");
-    let (status, _) = send(
-        &app,
-        Method::GET,
-        "/api/platform/users",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, _) = send(&app, Method::GET, "/api/platform/users", Some(&token), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "账号列表同 403");
     // 平台管理员本人可访问
     let admin_token = signed_access_token(org.admin_user);
@@ -125,9 +116,13 @@ async fn tenant_create_is_atomic_with_first_admin() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let tenants = me["data"]["tenants"].as_array().unwrap_or_else(|| panic!("tenants 数组：{me}"));
+    let tenants = me["data"]["tenants"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tenants 数组：{me}"));
     assert!(
-        tenants.iter().any(|t| t["id"].as_str() == Some(tenant_id.as_str())),
+        tenants
+            .iter()
+            .any(|t| t["id"].as_str() == Some(tenant_id.as_str())),
         "me 应含新租户：{me}"
     );
     assert!(
@@ -189,7 +184,8 @@ async fn team_member_add_rejects_non_tenant_member() {
             "userId": outsider.to_string(),
             "roleId": Uuid::now_v7().to_string()
         })),
-    ).await;
+    )
+    .await;
     // Org 保护规则 4705（成员必须先属于租户）→ 400 信封（§5.4 业务段映射）
     assert_eq!(status, StatusCode::BAD_REQUEST, "4705 落 400 信封：{body}");
     assert_eq!(body["code"], 4705, "非租户成员必须 4705 拒绝：{body}");
@@ -242,8 +238,7 @@ async fn role_crud_and_builtin_protection() {
         .unwrap_or_else(|| panic!("角色列表：{list}"))
         .iter()
         .find(|r| r["builtin"].as_bool() == Some(true))
-        .unwrap_or_else(|| panic!("应有内置角色：{list}"))
-        ["id"]
+        .unwrap_or_else(|| panic!("应有内置角色：{list}"))["id"]
         .as_str()
         .unwrap_or_default()
         .to_string();
@@ -342,7 +337,12 @@ async fn old_paths_are_gone() {
         assert_eq!(status, StatusCode::NOT_FOUND, "旧路径 {path} 应 404");
     }
     // 列表+新建双形态：POST 旧列表路径同样不复存在（不做双路径）
-    for path in ["/api/sessions", "/api/providers", "/api/uploads", "/api/users"] {
+    for path in [
+        "/api/sessions",
+        "/api/providers",
+        "/api/uploads",
+        "/api/users",
+    ] {
         let (status, _) = send(
             &app,
             Method::POST,
@@ -364,14 +364,21 @@ async fn me_returns_merged_team_perms() {
     let token = signed_access_token(org.admin_user);
     let (status, me) = send(&app, Method::GET, "/api/auth/me", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(me["data"]["isPlatformAdmin"], true, "tester 平台管理员：{me}");
+    assert_eq!(
+        me["data"]["isPlatformAdmin"], true,
+        "tester 平台管理员：{me}"
+    );
     assert_eq!(me["data"]["user"]["username"], "tester");
-    let teams = me["data"]["teams"].as_array().unwrap_or_else(|| panic!("teams：{me}"));
+    let teams = me["data"]["teams"]
+        .as_array()
+        .unwrap_or_else(|| panic!("teams：{me}"));
     let default_team = teams
         .iter()
         .find(|t| t["id"].as_str() == Some(org.team.to_string().as_str()))
         .unwrap_or_else(|| panic!("me 应含默认团队：{me}"));
-    let perms = default_team["perms"].as_array().unwrap_or_else(|| panic!("perms：{me}"));
+    let perms = default_team["perms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("perms：{me}"));
     let codes: Vec<&str> = perms.iter().filter_map(|p| p.as_str()).collect();
     assert!(
         codes.contains(&"team:manage_members"),
@@ -401,7 +408,11 @@ async fn member_without_code_gets_403() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "租户成员缺 member:manage 403");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "租户成员缺 member:manage 403"
+    );
     // 同一用户挂团队（team_member：read/use 无 manage）后：新建供应商需
     // provider:manage → 403（成员身份，非 404）
     org.add_team_member(mate, "team_member").await;
@@ -413,7 +424,11 @@ async fn member_without_code_gets_403() {
         Some(serde_json::json!({ "name": "p", "protocol": 1 })),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "团队成员缺 provider:manage 403");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "团队成员缺 provider:manage 403"
+    );
 }
 
 /// 供应商可见性 × 授权矩阵（spec §4.1 逐格）：团队可见/私有 × viewer / editor /
@@ -447,7 +462,11 @@ async fn provider_visibility_and_grants_matrix() {
         Some(serde_json::json!({ "visibility": 2 })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "属主切私有 200：url={res_url} body={body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "属主切私有 200：url={res_url} body={body}"
+    );
 
     // 三类观察者：只读成员（team_member）、manage 非属主（tenant_admin）
     let viewer = org.add_user("matrix-viewer", "tenant_member").await;
@@ -460,9 +479,13 @@ async fn provider_visibility_and_grants_matrix() {
     // 私有行：无授权成员列表不可见
     let (status, body) = send(&app, Method::GET, &list_url, Some(&viewer_token), None).await;
     assert_eq!(status, StatusCode::OK);
-    let listed = body["data"].as_array().unwrap_or_else(|| panic!("列表：{body}"));
+    let listed = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("列表：{body}"));
     assert!(
-        !listed.iter().any(|m| m["id"].as_str() == Some(pid.as_str())),
+        !listed
+            .iter()
+            .any(|m| m["id"].as_str() == Some(pid.as_str())),
         "私有行不得出现在无授权成员列表：{body}"
     );
     // 无授权成员不可写 grants（共享门 = manage ∨ 属主）
@@ -490,9 +513,13 @@ async fn provider_visibility_and_grants_matrix() {
     assert_eq!(status, StatusCode::OK, "属主写 grants 200：{body}");
     let (status, body) = send(&app, Method::GET, &list_url, Some(&viewer_token), None).await;
     assert_eq!(status, StatusCode::OK);
-    let listed = body["data"].as_array().unwrap_or_else(|| panic!("列表：{body}"));
+    let listed = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("列表：{body}"));
     assert!(
-        listed.iter().any(|m| m["id"].as_str() == Some(pid.as_str())),
+        listed
+            .iter()
+            .any(|m| m["id"].as_str() == Some(pid.as_str())),
         "viewer 授权后私有行可见：{body}"
     );
     let (status, _) = send(
@@ -503,7 +530,11 @@ async fn provider_visibility_and_grants_matrix() {
         Some(serde_json::json!({ "enabled": false })),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "viewer 不可改（§4.1 修改行）");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "viewer 不可改（§4.1 修改行）"
+    );
 
     // 升格 editor：可改（§4.1 修改例外）、不可删、不可共享
     let (status, body) = send(
@@ -534,7 +565,11 @@ async fn provider_visibility_and_grants_matrix() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "editor 不可删（§4.1 删除行）");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "editor 不可删（§4.1 删除行）"
+    );
     let (status, _) = send(
         &app,
         Method::PATCH,
@@ -543,14 +578,22 @@ async fn provider_visibility_and_grants_matrix() {
         Some(serde_json::json!({ "visibility": 1 })),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "editor 不可改可见性（§4.1 共享行）");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "editor 不可改可见性（§4.1 共享行）"
+    );
 
     // manage 非属主：私有行可见、可改可见性、可删（§4.1 manage 全通过）
     let (status, body) = send(&app, Method::GET, &list_url, Some(&manager_token), None).await;
     assert_eq!(status, StatusCode::OK);
-    let listed = body["data"].as_array().unwrap_or_else(|| panic!("列表：{body}"));
+    let listed = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("列表：{body}"));
     assert!(
-        listed.iter().any(|m| m["id"].as_str() == Some(pid.as_str())),
+        listed
+            .iter()
+            .any(|m| m["id"].as_str() == Some(pid.as_str())),
         "manage 持有者私有行可见：{body}"
     );
     let (status, _) = send(
@@ -627,7 +670,10 @@ async fn session_list_follows_grants() {
     assert_eq!(status, StatusCode::OK);
     let ids = ids_of(&body);
     assert!(ids.contains(&sb), "bob 见自己的会话：{ids:?}");
-    assert!(!ids.contains(&sa), "未授权时 bob 不见 alice 的会话：{ids:?}");
+    assert!(
+        !ids.contains(&sa),
+        "未授权时 bob 不见 alice 的会话：{ids:?}"
+    );
 
     // alice 授权 bob viewer：bob 列表 = 自己的 ∪ 被授权的
     let (status, body) = send(
@@ -644,7 +690,10 @@ async fn session_list_follows_grants() {
     let (status, body) = send(&app, Method::GET, &list_url, Some(&bob_token), None).await;
     assert_eq!(status, StatusCode::OK);
     let ids = ids_of(&body);
-    assert!(ids.contains(&sa) && ids.contains(&sb), "授权后并集：{ids:?}");
+    assert!(
+        ids.contains(&sa) && ids.contains(&sb),
+        "授权后并集：{ids:?}"
+    );
     // mine_only 恒严格本人
     let (status, body) = send(
         &app,
@@ -656,17 +705,26 @@ async fn session_list_follows_grants() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let ids = ids_of(&body);
-    assert!(ids.contains(&sb) && !ids.contains(&sa), "mine_only 严格本人：{ids:?}");
+    assert!(
+        ids.contains(&sb) && !ids.contains(&sa),
+        "mine_only 严格本人：{ids:?}"
+    );
 
     // 无授权第三人不出现他人会话；manage_any（tester/tenant_admin）见全团队
     let (status, body) = send(&app, Method::GET, &list_url, Some(&carol_token), None).await;
     assert_eq!(status, StatusCode::OK);
     let ids = ids_of(&body);
-    assert!(!ids.contains(&sa) && !ids.contains(&sb), "无授权第三人不见他人会话：{ids:?}");
+    assert!(
+        !ids.contains(&sa) && !ids.contains(&sb),
+        "无授权第三人不见他人会话：{ids:?}"
+    );
     let (status, body) = send(&app, Method::GET, &list_url, Some(&admin_token), None).await;
     assert_eq!(status, StatusCode::OK);
     let ids = ids_of(&body);
-    assert!(ids.contains(&sa) && ids.contains(&sb), "manage_any 全团队：{ids:?}");
+    assert!(
+        ids.contains(&sa) && ids.contains(&sb),
+        "manage_any 全团队：{ids:?}"
+    );
 
     // B 判别断言（C3 终裁）：成员缺 `session:create` 但有授权 → 列表 200 可见
     // （列表纯成员语义，无码不拦读面）；写操作门不放宽，新建仍 403。
@@ -683,7 +741,11 @@ async fn session_list_follows_grants() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "建无 session:create 的团队级角色：{body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "建无 session:create 的团队级角色：{body}"
+    );
     let browsr = org.add_user("list-browsr", "tenant_member").await;
     org.add_team_member(browsr, "browse_only").await;
     let browsr_token = org.login("list-browsr").await;
@@ -715,5 +777,9 @@ async fn session_list_follows_grants() {
         Some(serde_json::json!({ "title": "browsr 试建" })),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "缺 session:create 新建 403（写门不放宽）");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "缺 session:create 新建 403（写门不放宽）"
+    );
 }

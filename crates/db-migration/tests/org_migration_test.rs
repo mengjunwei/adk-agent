@@ -474,18 +474,30 @@ async fn users_become_global_without_touching_children() {
         "disabled_at 列应在位：{cols:?}"
     );
     assert_eq!(
-        count(&db, "SELECT COUNT(*) FROM users WHERE is_platform_admin = 1").await,
+        count(
+            &db,
+            "SELECT COUNT(*) FROM users WHERE is_platform_admin = 1"
+        )
+        .await,
         1,
         "旧 is_admin=1 行应平移为 is_platform_admin=1"
     );
     assert_eq!(
-        count(&db, "SELECT COUNT(*) FROM users WHERE is_platform_admin = 0").await,
+        count(
+            &db,
+            "SELECT COUNT(*) FROM users WHERE is_platform_admin = 0"
+        )
+        .await,
         1
     );
 
     // username 全局唯一索引：新索引在位、旧租户前导索引删除
     assert_eq!(
-        count(&db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'uq_users_username'").await,
+        count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'uq_users_username'"
+        )
+        .await,
         1,
         "uq_users_username 应在位"
     );
@@ -513,4 +525,3 @@ async fn users_become_global_without_touching_children() {
         .unwrap_or_else(|e| panic!("foreign_key_check 失败: {e}"));
     assert!(violations.is_empty(), "外键违例：{violations:?}");
 }
-

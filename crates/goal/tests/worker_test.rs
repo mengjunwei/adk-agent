@@ -1559,15 +1559,19 @@ async fn runner_is_resolved_per_run_identity() {
         .clone();
     // 第三条（同租户同会话）缓存命中——worker 内 (app_name, session_id) 复用，
     // 不再走 provider：恰好两次解析
-    assert_eq!(calls.len(), 2, "同身份应缓存复用、恰好两次 runner_for：{calls:?}");
+    assert_eq!(
+        calls.len(),
+        2,
+        "同身份应缓存复用、恰好两次 runner_for：{calls:?}"
+    );
     assert_eq!(calls[0].0, app_a, "第一条 identity.app_name：{calls:?}");
     assert_eq!(calls[0].1, "user-a", "identity.user_id 透传：{calls:?}");
-    assert_eq!(calls[0].2, "session-a1", "identity.session_id 透传：{calls:?}");
+    assert_eq!(
+        calls[0].2, "session-a1",
+        "identity.session_id 透传：{calls:?}"
+    );
     assert_eq!(calls[1].0, app_b, "第二条租户 B：{calls:?}");
-    let runners = provider
-        .runners
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let runners = provider.runners.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(runners.len(), 2, "两租户两句柄：{:?}", runners.keys());
     let ra = runners
         .get(app_a)
@@ -1575,8 +1579,5 @@ async fn runner_is_resolved_per_run_identity() {
     let rb = runners
         .get(app_b)
         .unwrap_or_else(|| panic!("租户 B 句柄应在"));
-    assert!(
-        !Arc::ptr_eq(ra, rb),
-        "不同租户的 Runner 句柄必须不同"
-    );
+    assert!(!Arc::ptr_eq(ra, rb), "不同租户的 Runner 句柄必须不同");
 }

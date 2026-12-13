@@ -118,11 +118,9 @@ impl SessionService {
             q = q.filter(cond);
         }
         // 子代理子会话不出用户列表（同 list 语义）
-        q = q.filter(
-            sea_orm::sea_query::Expr::cust(
-                "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
-            ),
-        );
+        q = q.filter(sea_orm::sea_query::Expr::cust(
+            "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+        ));
         if let Some(before) = before_last_active {
             let t = chrono::DateTime::parse_from_rfc3339(&before)
                 .map_err(|_| AppError::Invalid("before 游标非 RFC3339".into()))?

@@ -5,6 +5,7 @@
 //! - `PlatformAdmin`：非平台管理员 403；
 //! - `SessionCtx`：属主 / admin(manage_any) / editor / viewer / 无关系 读写矩阵；
 //! - 审计中间件：租户作用域单元格经提取器写入、平台操作记 None。
+//!
 //! 断言形态纪律：panic! 宏 / unwrap_or_default，禁 unwrap/expect（workspace lints）。
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -26,9 +27,7 @@ async fn send(
     }
     let req = req
         .header("content-type", "application/json")
-        .body(Body::from(
-            body.map(|v| v.to_string()).unwrap_or_default(),
-        ))
+        .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
         .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
     let resp = app
         .clone()
@@ -203,7 +202,10 @@ async fn session_ctx_relations() {
     // viewer 回读 my_relation 投影
     let (status, body) = send(&app, Method::GET, &session_url, Some(&viewer_token), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["data"]["myRelation"], "viewer", "viewer 关系投影：{body}");
+    assert_eq!(
+        body["data"]["myRelation"], "viewer",
+        "viewer 关系投影：{body}"
+    );
 
     // 写（PATCH）：属主 / editor / admin 200；viewer / 无关系 403
     for (token, expected, who) in [
@@ -243,9 +245,27 @@ async fn session_ctx_relations() {
     }
 
     // 删除（§4.2 = 属主 ∨ manage_any）：editor 403；viewer 403；属主 200
-    let (status, _) = send(&app, Method::DELETE, &session_url, Some(&editor_token), None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "editor 不可删（§4.2 删除行）");
-    let (status, _) = send(&app, Method::DELETE, &session_url, Some(&viewer_token), None).await;
+    let (status, _) = send(
+        &app,
+        Method::DELETE,
+        &session_url,
+        Some(&editor_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "editor 不可删（§4.2 删除行）"
+    );
+    let (status, _) = send(
+        &app,
+        Method::DELETE,
+        &session_url,
+        Some(&viewer_token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "viewer 不可删");
     let (status, _) = send(&app, Method::DELETE, &session_url, Some(&alice_token), None).await;
     assert_eq!(status, StatusCode::OK, "属主可删");

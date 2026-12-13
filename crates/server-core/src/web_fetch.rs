@@ -340,8 +340,11 @@ impl WebFetchBridge {
 
     /// 无会话取模型（租户全局默认三级解析；租户自 fetch 入参）。
     async fn resolve_model(&self, tenant_id: &str) -> AppResult<Arc<dyn Llm>> {
-        let tenant = uuid::Uuid::parse_str(tenant_id)
-            .map_err(|e| AppError::Invalid(format!("[webfetch_processing_failed] web_fetch 租户身份非法（app_name 应为租户 UUID）：{e}")))?;
+        let tenant = uuid::Uuid::parse_str(tenant_id).map_err(|e| {
+            AppError::Invalid(format!(
+                "[webfetch_processing_failed] web_fetch 租户身份非法（app_name 应为租户 UUID）：{e}"
+            ))
+        })?;
         let resolved = self
             .resolver
             .resolve(tenant, None, uuid::Uuid::nil())
@@ -448,17 +451,20 @@ impl WebFetcher for WebFetchBridge {
         // 缓存命中（按原始 URL；跳过网络但仍走小模型——prompt 每次可不同）
         if let Some(page) = self.cache.get(&normalized.to_string()) {
             return self
-                .process_content(tenant_id, ProcessInput {
-                    original_url: url,
-                    final_url: page.final_url,
-                    status: page.status,
-                    content_type: "text/markdown",
-                    content: &page.content,
-                    truncated: page.truncated,
-                    prompt,
-                    cache_hit: true,
-                    redirects: Vec::new(),
-                })
+                .process_content(
+                    tenant_id,
+                    ProcessInput {
+                        original_url: url,
+                        final_url: page.final_url,
+                        status: page.status,
+                        content_type: "text/markdown",
+                        content: &page.content,
+                        truncated: page.truncated,
+                        prompt,
+                        cache_hit: true,
+                        redirects: Vec::new(),
+                    },
+                )
                 .await;
         }
         // 手动重定向循环（ZCode `Qqo`）：每跳先过 egress 门；同 host 归一跟随，
@@ -612,17 +618,20 @@ impl WebFetcher for WebFetchBridge {
                 truncated,
             },
         );
-        self.process_content(tenant_id, ProcessInput {
-            original_url: url,
-            final_url: current.to_string(),
-            status: status.as_u16(),
-            content_type: &content_type,
-            content: &content,
-            truncated,
-            prompt,
-            cache_hit: false,
-            redirects: hops,
-        })
+        self.process_content(
+            tenant_id,
+            ProcessInput {
+                original_url: url,
+                final_url: current.to_string(),
+                status: status.as_u16(),
+                content_type: &content_type,
+                content: &content,
+                truncated,
+                prompt,
+                cache_hit: false,
+                redirects: hops,
+            },
+        )
         .await
     }
 }

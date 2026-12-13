@@ -1,7 +1,7 @@
 //! 认证域行为测试（组织基座 Task 4.1 用户全局化）：本地登录 / JWT 双令牌 /
 //! refresh 轮换 / 配对码一次性消费 / 停用即 401 / 账号管理接口。
 //! 测试全程离线（无 OIDC 网络）；夹具用内存 SQLite + 编译期迁移。
-use authn::{AccountPatch, ACCESS_TTL_SECS, AuthService};
+use authn::{ACCESS_TTL_SECS, AccountPatch, AuthService};
 use db_core::Database;
 use sea_orm::ActiveModelTrait;
 use util_crypto::jwt::JwtIssuer;
@@ -252,10 +252,7 @@ async fn account_management_roundtrip() {
             .is_some(),
         "建号后按名可查"
     );
-    assert!(
-        svc.login("bob", "bob-pw-123").await.is_ok(),
-        "建号后可登录"
-    );
+    assert!(svc.login("bob", "bob-pw-123").await.is_ok(), "建号后可登录");
     // 平台管理员计数含新号
     let count = svc
         .platform_admin_count()
@@ -291,9 +288,5 @@ async fn account_management_roundtrip() {
         .list_accounts(None, 100)
         .await
         .unwrap_or_else(|e| panic!("列表失败: {e}"));
-    assert!(
-        accounts.iter().all(|a| a.id != uid),
-        "软删行不进列表"
-    );
+    assert!(accounts.iter().all(|a| a.id != uid), "软删行不进列表");
 }
-

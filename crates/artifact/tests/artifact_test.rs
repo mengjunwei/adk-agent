@@ -128,10 +128,7 @@ async fn read_denies_other_user_without_admin() {
         svc.read(other, false, id).await.is_err(),
         "非属主非管理员拒绝"
     );
-    assert!(
-        svc.read(other, true, id).await.is_ok(),
-        "管理员代读允许"
-    );
+    assert!(svc.read(other, true, id).await.is_ok(), "管理员代读允许");
 }
 
 #[tokio::test]

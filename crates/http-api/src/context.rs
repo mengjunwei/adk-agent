@@ -108,13 +108,15 @@ impl FromRequestParts<AppState> for TenantCtx {
                 )
             })?;
         // 审计作用域登记（中间件返回后读取）
-        parts
+        if let Some(cell) = parts
             .extensions
             .get::<crate::middleware::audit_mw::AuditScopeCell>()
-            .map(|cell| cell.set_tenant(tenant_id));
+        {
+            cell.set_tenant(tenant_id);
+        }
         Ok(Self {
             principal: auth.0,
-            tenant_id: tenant_id,
+            tenant_id,
             perms,
         })
     }
@@ -164,13 +166,15 @@ impl FromRequestParts<AppState> for TeamCtx {
                     &crate::error_map::new_trace_id(),
                 )
             })?;
-        parts
+        if let Some(cell) = parts
             .extensions
             .get::<crate::middleware::audit_mw::AuditScopeCell>()
-            .map(|cell| cell.set_tenant(access.tenant_id));
+        {
+            cell.set_tenant(access.tenant_id);
+        }
         Ok(Self {
             principal: auth.0,
-            team_id: team_id,
+            team_id,
             tenant_id: access.tenant_id,
             perms: access.perms,
         })
@@ -201,7 +205,10 @@ impl SessionCtx {
     pub fn can_read(&self) -> bool {
         matches!(
             self.relation,
-            SessionRelation::Owner | SessionRelation::Admin | SessionRelation::Editor | SessionRelation::Viewer
+            SessionRelation::Owner
+                | SessionRelation::Admin
+                | SessionRelation::Editor
+                | SessionRelation::Viewer
         ) || self.perms.contains(authz::perms::SESSION_MANAGE_ANY)
     }
 
@@ -218,8 +225,10 @@ impl SessionCtx {
     /// 不含；持 `session:manage_any` 的非属主经码集兜底放行，防授权行覆盖
     /// relation 后误拒）。
     pub fn can_share(&self) -> bool {
-        matches!(self.relation, SessionRelation::Owner | SessionRelation::Admin)
-            || self.perms.contains(authz::perms::SESSION_MANAGE_ANY)
+        matches!(
+            self.relation,
+            SessionRelation::Owner | SessionRelation::Admin
+        ) || self.perms.contains(authz::perms::SESSION_MANAGE_ANY)
     }
 
     /// 删除（§4.2 删除/共享/改可见性同一放行集 = 属主 ∨ `session:manage_any`）。
@@ -317,6 +326,7 @@ pub async fn load_session_ctx(
 /// - Read/Use：公开（团队可见）资源持对应码即可；私有（visibility=2）资源
 ///   仅属主 / editor / 持 `*:manage`；
 /// - Update/Delete/Share：属主 / editor / 持 `*:manage`。
+///
 /// 资源不存在 → 404；无权 → 403（由调用方 error_response 包装——本函数返回
 /// AppError，路由层统一映射）。
 pub async fn can_use_resource(
@@ -403,27 +413,21 @@ async fn load_resource_owner_visibility(
     id: Uuid,
 ) -> util::AppResult<(Option<Uuid>, i16, Uuid)> {
     let row = match r#type {
-        ResourceType::Provider => {
-            db_entities::llm_providers::Entity::find_by_id(id)
-                .one(state.db.conn())
-                .await
-                .map_err(crate::routes::db_err)?
-                .map(|m| (Some(m.owner_user_id), m.visibility, m.team_id))
-        }
-        ResourceType::Skill => {
-            db_entities::skills::Entity::find_by_id(id)
-                .one(state.db.conn())
-                .await
-                .map_err(crate::routes::db_err)?
-                .map(|m| (Some(m.owner_user_id), m.visibility, m.team_id))
-        }
-        ResourceType::McpServer => {
-            db_entities::mcp_servers::Entity::find_by_id(id)
-                .one(state.db.conn())
-                .await
-                .map_err(crate::routes::db_err)?
-                .map(|m| (Some(m.owner_user_id), m.visibility, m.team_id))
-        }
+        ResourceType::Provider => db_entities::llm_providers::Entity::find_by_id(id)
+            .one(state.db.conn())
+            .await
+            .map_err(crate::routes::db_err)?
+            .map(|m| (Some(m.owner_user_id), m.visibility, m.team_id)),
+        ResourceType::Skill => db_entities::skills::Entity::find_by_id(id)
+            .one(state.db.conn())
+            .await
+            .map_err(crate::routes::db_err)?
+            .map(|m| (Some(m.owner_user_id), m.visibility, m.team_id)),
+        ResourceType::McpServer => db_entities::mcp_servers::Entity::find_by_id(id)
+            .one(state.db.conn())
+            .await
+            .map_err(crate::routes::db_err)?
+            .map(|m| (Some(m.owner_user_id), m.visibility, m.team_id)),
     };
     row.ok_or(util::AppError::NotFound)
 }

@@ -47,10 +47,7 @@ pub struct CreateTeamBody {
     pub name: String,
 }
 
-pub async fn list_teams(
-    State(state): State<AppState>,
-    ctx: TenantCtx,
-) -> Response {
+pub async fn list_teams(State(state): State<AppState>, ctx: TenantCtx) -> Response {
     if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE) {
         return resp;
     }
@@ -137,10 +134,7 @@ pub struct AddTenantMemberBody {
     pub display_name: Option<String>,
 }
 
-pub async fn list_tenant_members(
-    State(state): State<AppState>,
-    ctx: TenantCtx,
-) -> Response {
+pub async fn list_tenant_members(State(state): State<AppState>, ctx: TenantCtx) -> Response {
     if let Err(resp) = ctx.require(authz::perms::MEMBER_MANAGE) {
         return resp;
     }
@@ -190,7 +184,12 @@ pub async fn add_tenant_member(
     };
     match state
         .tenant_team
-        .add_tenant_member(ctx.tenant_id, user_id, &body.role_code, ctx.principal.user_id)
+        .add_tenant_member(
+            ctx.tenant_id,
+            user_id,
+            &body.role_code,
+            ctx.principal.user_id,
+        )
         .await
     {
         Ok(()) => ok_json(serde_json::json!({ "userId": user_id.to_string() })),
@@ -233,7 +232,11 @@ pub async fn remove_tenant_member(
     if let Err(resp) = ctx.require(authz::perms::MEMBER_MANAGE) {
         return resp;
     }
-    match state.tenant_team.remove_tenant_member(ctx.tenant_id, user_id).await {
+    match state
+        .tenant_team
+        .remove_tenant_member(ctx.tenant_id, user_id)
+        .await
+    {
         Ok(()) => ok_json(serde_json::json!({})),
         Err(e) => org_err(e),
     }
@@ -253,12 +256,11 @@ pub struct CreateRoleBody {
     pub perms: Vec<String>,
 }
 
-pub async fn list_roles(
-    State(state): State<AppState>,
-    ctx: TenantCtx,
-) -> Response {
+pub async fn list_roles(State(state): State<AppState>, ctx: TenantCtx) -> Response {
     // spec §5.2：GET roles 为 member:manage 或 role:manage
-    if ctx.perms.contains(authz::perms::MEMBER_MANAGE) || ctx.perms.contains(authz::perms::ROLE_MANAGE) {
+    if ctx.perms.contains(authz::perms::MEMBER_MANAGE)
+        || ctx.perms.contains(authz::perms::ROLE_MANAGE)
+    {
     } else {
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
@@ -280,7 +282,9 @@ pub async fn create_role(
         1 => authz::perms::RoleScope::Tenant,
         2 => authz::perms::RoleScope::Team,
         _ => {
-            return org_err(util::AppError::Invalid("scope 仅 1（租户级）/2（团队级）".into()));
+            return org_err(util::AppError::Invalid(
+                "scope 仅 1（租户级）/2（团队级）".into(),
+            ));
         }
     };
     match state
@@ -313,7 +317,12 @@ pub async fn patch_role(
     }
     match state
         .tenant_team
-        .update_role(ctx.tenant_id, role_id, body.name.as_deref(), body.perms.as_deref())
+        .update_role(
+            ctx.tenant_id,
+            role_id,
+            body.name.as_deref(),
+            body.perms.as_deref(),
+        )
         .await
     {
         Ok(()) => ok_json(serde_json::json!({})),

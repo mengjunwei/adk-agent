@@ -741,8 +741,12 @@ impl GoalWorker {
         // ToolCeiling 文档语义：deny is final，子 run 永不可调父工具集外的工具；
         // ToolCeiling::POLICY_REF == "subagent-tool-ceiling" 进审计）
         if let Some(allowed) = limits.as_ref().and_then(|l| l.allowed_tools.clone()) {
-            let mut layers: Vec<Arc<dyn ToolPolicy>> =
-                runner.run_config().tool_policy.clone().into_iter().collect();
+            let mut layers: Vec<Arc<dyn ToolPolicy>> = runner
+                .run_config()
+                .tool_policy
+                .clone()
+                .into_iter()
+                .collect();
             layers.push(Arc::new(ToolCeiling::new(allowed)));
             config_builder = config_builder.tool_policy(Arc::new(StrictestPolicy::new(layers)));
         }

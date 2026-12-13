@@ -1,9 +1,9 @@
 //! admin-cli 入口：bootstrap / migrate / user / mcp / key-rotate / backup / cluster。
 #![allow(clippy::print_stdout, clippy::print_stderr)] // bin 豁免输出（lib crate 无 print 限制）
 use clap::{Parser, Subcommand};
-use uuid::Uuid;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use util::{AppError, AppResult};
+use uuid::Uuid;
 
 #[derive(Parser, Debug)]
 struct Cli {

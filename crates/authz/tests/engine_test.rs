@@ -194,7 +194,8 @@ async fn insert_tenant(conn: &DatabaseConnection) -> (Uuid, Uuid) {
     (id, owner)
 }
 
-async fn insert_user(conn: &DatabaseConnection, tenant: Uuid, is_platform_admin: bool) -> Uuid {
+// A1 用户全局化：users 不再挂租户列，tenant 形参仅为调用点签名稳定保留
+async fn insert_user(conn: &DatabaseConnection, _tenant: Uuid, is_platform_admin: bool) -> Uuid {
     let id = Uuid::now_v7();
     or_panic(
         db_entities::users::ActiveModel {

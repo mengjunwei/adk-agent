@@ -358,7 +358,7 @@ async fn get_goal_rejects_cross_tenant() {
 async fn goal_endpoint_without_runtime_falls_back_404() {
     // minimal_state 的 goal 挂点恒 None（生产由 server-core 装配直填）——
     // 端点在未装配 goal 运行时时走"未启用"兜底 404
-    let (state, tenant, _team) = (http_api::test_support::minimal_state().await);
+    let (state, tenant, _team) = http_api::test_support::minimal_state().await;
     let user = tester_user_id(state.db.conn()).await;
     let session = insert_session(state.db.conn(), tenant, user).await;
     let app = http_api::build_router(state);
