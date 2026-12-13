@@ -30,6 +30,7 @@ export const MENUS: MenuNode[] = [
   // （skill:read / mcp:read，spec §4.1 列表与单查 *:read 的入口语义自然延伸）
   { key: 'skills', label: 'Skill 管理', path: '/teams/:teamId/skills', perm: 'skill:read', scope: 'team' },
   { key: 'mcpServers', label: 'MCP 管理', path: '/teams/:teamId/mcp-servers', perm: 'mcp:read', scope: 'team' },
+  { key: 'providers', label: '模型供应商', path: '/teams/:teamId/providers', perm: 'provider:read', scope: 'team' },
 ];
 
 function tenantPermsOf(me: Me | null, tenantId: string | null): ReadonlySet<string> {

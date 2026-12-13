@@ -10,6 +10,8 @@ export type { GoalSnapshot } from './GoalSnapshot';
 export type { ModelCapabilities } from './ModelCapabilities';
 export type { ModelDto } from './ModelDto';
 export type { Page } from './Page';
+export type { ProviderUpsert } from './ProviderUpsert';
+export type { ProviderDto } from './ProviderDto';
 export type { PairingCode } from './PairingCode';
 export type { SessionDto } from './SessionDto';
 export type { SessionSettings } from './SessionSettings';

@@ -1,0 +1,153 @@
+// 模型供应商管理页测试（FE3）：团队强绑定 / 隔离口径 / CRUD / 探针 / 共享管理。
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { ProvidersPage } from '@/pages/team/ProvidersPage';
+import { ApiClientProvider } from '@/api/context';
+import { ApiClient } from '@/api/client';
+import { Toaster, resetToasts } from '@/components/ui-feedback';
+import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+
+function renderPage(client: unknown) {
+  return render(
+    <ApiClientProvider client={client as ApiClient}>
+      <MemoryRouter initialEntries={['/teams/tm-1/providers']}>
+        <Toaster />
+        <Routes>
+          <Route path="/teams/:teamId/providers" element={<ProvidersPage />} />
+          <Route path="/login" element={<div>登录页</div>} />
+        </Routes>
+      </MemoryRouter>
+    </ApiClientProvider>,
+  );
+}
+
+const PROVIDERS = [
+  { id: 'pv-1', name: 'OpenRouter', protocol: 1, baseUrl: 'https://openrouter.ai/api/v1', keySuffix: 'a1b2', enabled: true },
+  { id: 'pv-2', name: 'Anthropic 直连', protocol: 2, baseUrl: 'https://api.anthropic.com', keySuffix: '', enabled: false },
+];
+
+const PEOPLE = [
+  { userId: 'u-1', username: 'alice', displayName: '爱丽丝', roleId: '', roleCode: 'team_admin', roleName: '团队管理员', joinedAt: '' },
+  { userId: 'u-2', username: 'bob', displayName: '鲍勃', roleId: '', roleCode: 'team_member', roleName: '团队成员', joinedAt: '' },
+];
+
+function baseClient(): Record<string, unknown> {
+  return {
+    listProviders: vi.fn().mockResolvedValue(PROVIDERS),
+    listPeople: vi.fn().mockResolvedValue(PEOPLE),
+  };
+}
+
+describe('ProvidersPage（FE3 · 团队强绑定）', () => {
+  beforeEach(() => {
+    resetMe();
+    resetToasts();
+  });
+
+  it('渲染列表：名称/协议 Tag/密钥尾号/启停 Tag，查询 URL 携带当前 teamId（隔离口径）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const listProviders = vi.fn().mockResolvedValue(PROVIDERS);
+    renderPage({ listProviders });
+    await waitFor(() => expect(screen.getByText('OpenRouter')).toBeInTheDocument());
+    expect(screen.getByText('Anthropic 直连')).toBeInTheDocument();
+    expect(screen.getByText('OpenAI 兼容')).toBeInTheDocument();
+    expect(screen.getByText('Anthropic')).toBeInTheDocument();
+    expect(screen.getByText('…a1b2')).toBeInTheDocument();
+    expect(screen.getByText('未配置')).toBeInTheDocument();
+    expect(listProviders).toHaveBeenCalledWith('tm-1');
+  });
+
+  it('无团队上下文：空态引导 + 不发请求（FE1 降级口径复用）', async () => {
+    resetMe();
+    const listProviders = vi.fn();
+    renderPage({ listProviders });
+    expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
+    expect(listProviders).not.toHaveBeenCalled();
+  });
+
+  it('新建：提交 ProviderUpsert 形状（apiKey 空转 null）与当前 teamId', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const createProvider = vi.fn().mockResolvedValue(PROVIDERS[0]);
+    renderPage({ ...baseClient(), createProvider });
+    await waitFor(() => expect(screen.getAllByText('新建供应商').length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByText('新建供应商')[0]!);
+    await userEvent.type(screen.getByLabelText('名称'), 'OpenRouter');
+    await userEvent.type(screen.getByLabelText('Base URL'), 'https://openrouter.ai/api/v1');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() =>
+      expect(createProvider).toHaveBeenCalledWith('tm-1', {
+        name: 'OpenRouter',
+        protocol: 1,
+        baseUrl: 'https://openrouter.ai/api/v1',
+        apiKey: null,
+      }),
+    );
+    expect(await screen.findByTestId('toast-success')).toHaveTextContent('已创建');
+  });
+
+  it('探针：ok 时 toast 列出可达模型数，失败透出 message', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const probeProvider = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, message: '', models: ['m-1', 'm-2'] })
+      .mockResolvedValueOnce({ ok: false, message: '401 未授权', models: [] });
+    renderPage({ ...baseClient(), probeProvider });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '探测连通性' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '探测连通性' })[0]!);
+    expect(await screen.findByTestId('toast-success')).toHaveTextContent('可达模型 2 个');
+    await userEvent.click(screen.getAllByRole('button', { name: '探测连通性' })[1]!);
+    expect(await screen.findByTestId('toast-error')).toHaveTextContent('401 未授权');
+  });
+
+  it('共享管理：可见性切换随保存下发、授权添加走 PUT 全量覆写、移除走 remove', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const updateProvider = vi.fn().mockResolvedValue(undefined);
+    const setProviderVisibility = vi.fn().mockResolvedValue(undefined);
+    const listProviderGrants = vi.fn().mockResolvedValue([
+      { userId: 'u-2', username: 'bob', displayName: '鲍勃', relation: 'viewer' },
+    ]);
+    const putProviderGrants = vi.fn().mockResolvedValue(undefined);
+    const removeProviderGrant = vi.fn().mockResolvedValue(undefined);
+    renderPage({
+      ...baseClient(),
+      updateProvider,
+      setProviderVisibility,
+      listProviderGrants,
+      putProviderGrants,
+      removeProviderGrant,
+    });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '编辑' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]!);
+    // 授权清单回显 + UserSelector 排除已授权（alice 可选、bob 已排除）
+    await waitFor(() => expect(screen.getByText('鲍勃')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /鲍勃/ })).toBeNull();
+    // 添加授权（alice viewer）
+    await userEvent.click(screen.getByRole('button', { name: /爱丽丝/ }));
+    await userEvent.click(screen.getByRole('button', { name: '添加授权' }));
+    await waitFor(() =>
+      expect(putProviderGrants).toHaveBeenCalledWith('tm-1', 'pv-1', [
+        { userId: 'u-2', relation: 'viewer' },
+        { userId: 'u-1', relation: 'viewer' },
+      ]),
+    );
+    // 移除授权（行内 ×；先于保存——保存会关弹窗卸载共享区）
+    await userEvent.click(screen.getAllByRole('button', { name: '移除授权' })[0]!);
+    await waitFor(() => expect(removeProviderGrant).toHaveBeenCalledWith('tm-1', 'pv-1', 'u-2', 'viewer'));
+    // 保存：PATCH + 可见性切换随保存下发（关弹窗）
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(updateProvider).toHaveBeenCalled());
+    expect(setProviderVisibility).toHaveBeenCalledWith('tm-1', 'pv-1', 1);
+  });
+
+  it('删除流：ConfirmDialog 确认后调 deleteProvider', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const deleteProvider = vi.fn().mockResolvedValue(undefined);
+    renderPage({ ...baseClient(), deleteProvider });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteProvider).toHaveBeenCalledWith('tm-1', 'pv-1'));
+  });
+});

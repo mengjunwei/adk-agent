@@ -5,11 +5,17 @@ import type {
   AskAnswerRequest,
   Envelope,
   ErrorEnvelope,
+  GrantDto,
+  GrantEntry,
   McpServerDto,
   McpServerUpsert,
   MemberDto,
   PermItemDto,
   ProbeResult,
+  ProviderDto,
+  ProviderUpsert,
+  ResourceGrantBody,
+  VisibilityBody,
   RoleDto,
   SkillDto,
   SseEvent,
@@ -476,6 +482,66 @@ export class ApiClient {
 
   listPeople(teamId: string): Promise<MemberDto[]> {
     return this.httpFetch(`/api/teams/${teamId}/people`);
+  }
+
+  // ---- 模型供应商管理域（FE3；团队强绑定隔离同 skills/mcp）。门控 provider:read /
+  // 写 provider:manage ∨ 属主/editor（§4.1 矩阵——写门在服务端按行判定，前端按钮显隐
+  // 以 provider:manage 码为准）。protocol：1 openai-compatible / 2 anthropic。
+
+  listProviders(teamId: string): Promise<ProviderDto[]> {
+    return this.httpFetch(`/api/teams/${teamId}/providers`);
+  }
+
+  /** 新建供应商（apiKey 上行加密存储；列表只回 keySuffix）。 */
+  createProvider(teamId: string, body: ProviderUpsert): Promise<ProviderDto> {
+    return this.httpFetch(`/api/teams/${teamId}/providers`, { json: body });
+  }
+
+  /** 更新（PATCH 部分更新语义：字段空串/缺省 = 不变更；apiKey 换发才上行）。 */
+  updateProvider(
+    teamId: string,
+    id: string,
+    patch: { name?: string; protocol?: number; baseUrl?: string; apiKey?: string; enabled?: boolean },
+  ): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/providers/${id}`, { method: 'PATCH', json: patch });
+  }
+
+  deleteProvider(teamId: string, id: string): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/providers/${id}`, { method: 'DELETE', json: {} });
+  }
+
+  /** 连通性探针（ProbeResult：ok/message/models——可达模型清单）。 */
+  probeProvider(teamId: string, id: string): Promise<ProbeResult> {
+    return this.httpFetch(`/api/teams/${teamId}/providers/${id}/probe`, { json: {} });
+  }
+
+  /** 可见性切换（1 团队可见 / 2 私有；spec §4.3）。 */
+  setProviderVisibility(teamId: string, id: string, visibility: 1 | 2): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/resources/provider/${id}/visibility`, {
+      method: 'PATCH',
+      json: { visibility } satisfies VisibilityBody,
+    });
+  }
+
+  /** 授权清单回读（GrantDto：userId/username/displayName/relation "viewer"|"editor"）。 */
+  listProviderGrants(teamId: string, id: string): Promise<GrantDto[]> {
+    return this.httpFetch(`/api/teams/${teamId}/resources/provider/${id}/grants`);
+  }
+
+  /** 授权全量覆写（PUT 语义：body 即完整授权清单——先清后写）。 */
+  putProviderGrants(teamId: string, id: string, grants: GrantEntry[]): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/resources/provider/${id}/grants`, {
+      method: 'PUT',
+      json: { grants } satisfies ResourceGrantBody,
+    });
+  }
+
+  /** 移除单条授权。 */
+  removeProviderGrant(teamId: string, id: string, userId: string, relation: string): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/resources/provider/${id}/grants/remove`, {
+      method: 'POST',
+      json: { userId, relation } satisfies GrantEntry,
+    });
   }
 
   private decodeSse(msg: SseMessage): SseEvent | null {

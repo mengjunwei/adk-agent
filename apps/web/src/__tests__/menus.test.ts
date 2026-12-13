@@ -36,7 +36,7 @@ function makeMe(overrides: {
 
 describe('menus 注册表', () => {
   it('管理入口全部声明权限码与作用域（FE2 后 8 项）', () => {
-    expect(MENUS).toHaveLength(8);
+    expect(MENUS).toHaveLength(9);
     for (const node of MENUS) {
       // menu 码为常态；FE2 skill/MCP 两页可见性 = 列表可读资源码（skill:read / mcp:read）
       expect(node.perm.startsWith('menu:') || node.perm.endsWith(':read')).toBe(true);
@@ -80,12 +80,13 @@ describe('visible_menus_follow_perm_codes', () => {
     expect(noTeam.map((m) => m.key)).not.toContain('teamMembers');
   });
 
-  it('team_member 只持 menu:sessions 时无任何管理菜单', () => {
+  it('team_member 无 menu 码时仅见资源 read 码入口（FE3：provider:read → 模型供应商）', () => {
     const member = visibleMenus(
       makeMe({ tenantPerms: [], teamPerms: ['session:create', 'provider:read', 'menu:sessions'] }),
       't-1',
       'tm-1',
     );
-    expect(member).toHaveLength(0);
+    // FE3 可见性设计：provider:read 持有者即见「模型供应商」入口（无专属 menu 码的资源页）
+    expect(member.map((m) => m.key)).toEqual(['providers']);
   });
 });
