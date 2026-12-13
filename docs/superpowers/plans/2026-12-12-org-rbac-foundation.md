@@ -3,6 +3,8 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 > 本计划在**主会话内串行执行**（用户要求：不派子代理、低并发）；用户已授权免确认 checkpoints，按 TDD 逐任务推进。
 
+> **对账注记（2026-12-13 收口补勾）**：各 Task 步骤按实际落地提交补勾。落地合并为收口提交而非逐 Task 单独提交——Task 1.1–1.5 / 2.1 / 3.1–3.3 / 4.1 / 4.3–4.4 → `3b9097d`（http-api 组织与权限基座收口，77 文件）；Task 4.2 → `01cc3ee`（wire DTO + 协议 v7）；Task 4.5 → `22e17ab` + 定修 `c2d415d`（审计桥租户解析升位 + fork 种子唯一名，rerun25 全量绿）；「org」→「tenant_team」改名 → `36c36b1`；Task 5.1/5.2 → `2aaa6b3` + `c43699a`（FE1 两笔，pnpm 三绿 ×2）；Task 6.1 → `t1.6` 验证轮（fmt/clippy/-j4 全量/pnpm 复核）。权限码实际 30 码（本计划原写 31 系笔误，已修正）。
+
 **Goal:** 把平台从「单租户 + `is_admin` 布尔」升级为「平台 / 租户 / 团队三级管理员 + 团队为资源归属域 + 菜单码与资源码分离 + 实例级共享」，并清掉运行时的默认租户硬编码。
 
 **Architecture:** 新增 `teams` / `tenant_members` / `team_members`，用户全局化；`authz` crate 承载权限目录、判定引擎与组织管理服务；http-api 用三个路径提取器（`PlatformAdmin` / `TenantCtx` / `TeamCtx`）收口判定；工具集按团队惰性装配；审批门改为方法参数带租户。
@@ -83,18 +85,18 @@ UNIQUE(team_id, slug) 取代 UNIQUE(tenant_id, slug)（skills、mcp_servers）
 ```
 `created_at` 的常量默认值在 ADD COLUMN 里三方言各写一个（PG `now()`、MySQL `CURRENT_TIMESTAMP`、SQLite `strftime('%Y-%m-%dT%H:%M:%fZ','now')`），回填步骤随后统一覆写。
 
-- [ ] **Step 1: 写失败的迁移测试**
+- [x] **Step 1: 写失败的迁移测试**
   - `up_creates_org_tables_on_sqlite`：全量迁移后 `teams` / `tenant_members` / `team_members` 存在；`roles` 有 `scope`；`perm_items` 有 `kind`；四张资源表有 `team_id`、`visibility`。
   - `catalog_seeded_idempotently`：`perm_items` 含 `authz::perms::CATALOG` 全部码且 `kind` 正确；再次 `migrate` 不报错、行数不变。
   - `upgrade_preserves_child_rows`：连库后 `Migrator::up(conn, Some(9))` 停在旧 schema，插入 1 租户 / 2 用户（1 个 `is_admin`）/ 1 供应商 / 1 模型 / 2 会话 / 3 条 `session_events` / 1 附件 / 1 MCP / 1 skill；再 `Migrator::up(conn, None)`；断言：`session_events` 仍 3 行、附件仍 1 行、模型仍 1 行；四张资源表 `team_id` 全部等于该租户的「默认团队」；会话 `visibility = 2`、其余 `= 1`；`is_admin` 用户是 `tenant_admin` + 默认团队 `team_admin`，另一人是 `tenant_member` + `team_member`；`PRAGMA foreign_key_check` 无行；`skills` 的唯一索引是 `(team_id, slug)`。
-- [ ] **Step 2: 运行确认失败**：`cargo test -p db-migration --test org_migration_test` → 编译失败（模块不存在）。
-- [ ] **Step 3: 实现迁移**：
+- [x] **Step 2: 运行确认失败**：`cargo test -p db-migration --test org_migration_test` → 编译失败（模块不存在）。
+- [x] **Step 3: 实现迁移**：
   1. 三张新表用 sea-query `Table::create()`（三库单一生成器通吃）。
   2. `roles` / `perm_items` 用 `ALTER TABLE ADD COLUMN`（带常量默认）。
   3. 四张资源表：SQLite 走单段脚本重建（FK OFF → 建 `_new` 表（列定义逐列复刻 init / skill 迁移）→ `INSERT … SELECT` → `DROP` 旧表 → `RENAME` → 重建索引与唯一约束 → `foreign_key_check` → FK ON）；PG / MySQL 用 `ADD COLUMN` + `ALTER COLUMN SET NOT NULL` + `ADD CONSTRAINT`。
   4. 回填 SQL（三方言）：每租户建默认团队（固定规则名「默认团队」，`created_by` 取该租户任一用户）→ 更新 `team_id` / `visibility` / `owner_user_id` → 删除 `superadmin` 角色 → 播种内置角色（见 Task 1.3 常量，经 `authz::perms` 不可用——db-migration 不依赖 authz，种子码以本迁移内的 `const` 字面量数组为准，Task 1.3 的 Rust 常量与之一致并由 `catalog_seeded_idempotently` 断言）→ 成员关系回填 → `grants.reader → viewer` → `perm_items.kind` 按 `menu:` 前缀回填。
-- [ ] **Step 4: 运行测试至通过。**
-- [ ] **Step 5: 提交** `feat(db): 组织与权限基座迁移第一部分——teams/成员表、roles/perm_items 加列、资源表挂团队（SQLite 关外键重建）+ 回填`
+- [x] **Step 4: 运行测试至通过。**
+- [x] **Step 5: 提交** `feat(db): 组织与权限基座迁移第一部分——teams/成员表、roles/perm_items 加列、资源表挂团队（SQLite 关外键重建）+ 回填`
 
 ### Task 1.2: 实体
 
@@ -117,10 +119,10 @@ pub struct Model { pub team_id: Uuid, pub user_id: Uuid, pub role_id: Uuid, pub 
 // perm_items 新增：kind: i16
 // 四张资源表新增：team_id: Uuid, visibility: i16；providers/mcp/skills 新增 owner_user_id: Uuid
 ```
-- [ ] Step 1: 给 `crates/db-entities/tests/entities_model_tool_test.rs` 追加用例 `org_entities_roundtrip`：插入 teams / tenant_members / team_members 行后读回相等；`sessions.team_id` 必填（缺省即插库失败）。运行确认失败。
-- [ ] Step 2: 写实体。运行 `cargo test -p db-entities` 至绿。
-- [ ] Step 3: 修编译：凡构造 `sessions` / `llm_providers` / `mcp_servers` / `skills` / `roles` / `perm_items` `ActiveModel` 的生产与测试代码补新字段（`team_id` 先用 `Uuid::nil()` 占位的做法**禁止**——测试夹具改为显式建租户 + 团队）。涉及夹具：`http-api/src/test_support.rs`、各 crate `tests/*`。
-- [ ] Step 4: 提交 `feat(db-entities): teams/tenant_members/team_members 实体 + roles/perm_items/资源表新列`
+- [x] Step 1: 给 `crates/db-entities/tests/entities_model_tool_test.rs` 追加用例 `org_entities_roundtrip`：插入 teams / tenant_members / team_members 行后读回相等；`sessions.team_id` 必填（缺省即插库失败）。运行确认失败。
+- [x] Step 2: 写实体。运行 `cargo test -p db-entities` 至绿。
+- [x] Step 3: 修编译：凡构造 `sessions` / `llm_providers` / `mcp_servers` / `skills` / `roles` / `perm_items` `ActiveModel` 的生产与测试代码补新字段（`team_id` 先用 `Uuid::nil()` 占位的做法**禁止**——测试夹具改为显式建租户 + 团队）。涉及夹具：`http-api/src/test_support.rs`、各 crate `tests/*`。
+- [x] Step 4: 提交 `feat(db-entities): teams/tenant_members/team_members 实体 + roles/perm_items/资源表新列`
 
 ### Task 1.3: 权限目录
 
@@ -131,7 +133,7 @@ pub struct Model { pub team_id: Uuid, pub user_id: Uuid, pub role_id: Uuid, pub 
 pub enum PermKind { Menu = 1, Resource = 2 }
 pub enum PermScope { Platform, Tenant, Team }
 pub struct PermDef { pub code: &'static str, pub kind: PermKind, pub scope: PermScope }
-pub const CATALOG: &[PermDef];                    // spec §3.1 全量 31 码
+pub const CATALOG: &[PermDef];                    // spec §3.1 全量 30 码（QA 对账笔误修正：平台 5 / 租户 10 / 团队 15）
 pub fn def(code: &str) -> Option<PermDef>;
 pub enum RoleScope { Tenant = 1, Team = 2 }
 pub struct BuiltinRole { pub code: &'static str, pub name: &'static str,
@@ -147,8 +149,8 @@ pub fn role_may_hold(scope: RoleScope, code: &str) -> bool;
 /// 播种权限目录（幂等）。
 pub async fn seed_perm_items(db: &sea_orm::DatabaseConnection) -> util::AppResult<()>;
 ```
-- [ ] Step 1: 测试 `catalog_has_no_duplicates`、`builtin_role_codes_valid`（每个内置角色的码都在 CATALOG 且 `role_may_hold` 为真）、`team_member_preset_exact`（`team_member` 恰为 `session:create` + 6 个 `*:read/use` + `menu:sessions`）、`tenant_admin_covers_every_non_platform_code`。
-- [ ] Step 2: 确认失败 → 实现 → 通过 → 提交 `feat(authz): 权限目录（菜单码/资源码 + 作用域）与内置角色常量`
+- [x] Step 1: 测试 `catalog_has_no_duplicates`、`builtin_role_codes_valid`（每个内置角色的码都在 CATALOG 且 `role_may_hold` 为真）、`team_member_preset_exact`（`team_member` 恰为 `session:create` + 6 个 `*:read/use` + `menu:sessions`）、`tenant_admin_covers_every_non_platform_code`。
+- [x] Step 2: 确认失败 → 实现 → 通过 → 提交 `feat(authz): 权限目录（菜单码/资源码 + 作用域）与内置角色常量`
 
 ### Task 1.4: 判定引擎
 
@@ -185,9 +187,9 @@ impl GrantsBook {
 ```
 判定实现：缓存键 `authz:perms:{user_epoch}:{scope_key}:{user_id}`，值 = JSON 数组，TTL 30s；平台作用域 = `is_platform_admin ? 平台码全集 : ∅`；租户作用域 = `tenant_members` 行的 `role_permissions`；团队作用域 = 团队角色码 ∪ 租户角色码。`subject_type_code` 只认 `user`。
 
-- [ ] Step 1: 测试（内存 SQLite + MemoryCache；夹具用 `OrgService` 之外的最小 SQL）：`platform_code_requires_platform_admin`、`platform_admin_has_no_implicit_team_access`、`tenant_scope_reads_tenant_role`、`team_scope_unions_tenant_role`、`tenant_admin_role_applies_in_every_team`、`default_deny`、`team_access_none_for_outsider`、`team_access_some_for_tenant_admin_without_membership`、`invalidate_user_takes_effect_immediately`、`grant_check_and_relation`、`viewer_editor_relation_preference`。
-- [ ] Step 2: 确认失败 → 实现（删除 `user_org_closure` 与旧 `has_perm`）→ 通过。
-- [ ] Step 3: 提交 `feat(authz): 按作用域判定的授权簿——平台/租户/团队三级权限集 + 缓存失效`
+- [x] Step 1: 测试（内存 SQLite + MemoryCache；夹具用 `OrgService` 之外的最小 SQL）：`platform_code_requires_platform_admin`、`platform_admin_has_no_implicit_team_access`、`tenant_scope_reads_tenant_role`、`team_scope_unions_tenant_role`、`tenant_admin_role_applies_in_every_team`、`default_deny`、`team_access_none_for_outsider`、`team_access_some_for_tenant_admin_without_membership`、`invalidate_user_takes_effect_immediately`、`grant_check_and_relation`、`viewer_editor_relation_preference`。
+- [x] Step 2: 确认失败 → 实现（删除 `user_org_closure` 与旧 `has_perm`）→ 通过。
+- [x] Step 3: 提交 `feat(authz): 按作用域判定的授权簿——平台/租户/团队三级权限集 + 缓存失效`
 
 ### Task 1.5: 组织管理服务
 
@@ -234,8 +236,8 @@ pub struct RoleRow { pub id: Uuid, pub code: String, pub name: String, pub scope
 
 保护规则：内置角色拒改拒删（4702）；最后一个 `tenant_admin` 不可移除 / 降级（4701）；角色被成员引用拒删（4703）；团队成员必须是租户成员（4705）；`role_may_hold` 校验失败的码 → 1001 参数错误。所有写操作后对受影响用户 `book.invalidate_user`；角色权限变更对持有该角色的全部用户失效。
 
-- [ ] Step 1: 测试：`init_tenant_seeds_builtin_roles_and_default_team`、`init_tenant_twice_is_distinct_tenants`、`team_requires_tenant_member`、`add_team_member_rejects_outsider`、`last_tenant_admin_protected`、`builtin_role_is_immutable`、`role_in_use_cannot_be_deleted`、`custom_role_rejects_platform_code`、`team_scope_role_rejects_tenant_code`、`remove_tenant_member_cleans_teams`、`role_update_invalidates_members`。
-- [ ] Step 2 → 3 → 4：确认失败 → 实现 → 通过 → 提交 `feat(authz): 组织管理服务——租户/团队/成员/角色 + 保护规则`
+- [x] Step 1: 测试：`init_tenant_seeds_builtin_roles_and_default_team`、`init_tenant_twice_is_distinct_tenants`、`team_requires_tenant_member`、`add_team_member_rejects_outsider`、`last_tenant_admin_protected`、`builtin_role_is_immutable`、`role_in_use_cannot_be_deleted`、`custom_role_rejects_platform_code`、`team_scope_role_rejects_tenant_code`、`remove_tenant_member_cleans_teams`、`role_update_invalidates_members`。
+- [x] Step 2 → 3 → 4：确认失败 → 实现 → 通过 → 提交 `feat(authz): 组织管理服务——租户/团队/成员/角色 + 保护规则`
 
 ---
 
@@ -262,10 +264,10 @@ impl ApprovalGateImpl {
 ```
 `Inner.tenant_id` 删除；`SessionScopedStore` 增加 `tenant_id` 字段，其 `record_pending` / `list_pending` / `decide_by_call` 用 `self.tenant_id`；宽接口 `cancel_pending` / `ownership*` / `decide_by_call` / `record_pending`（用 `req.tenant_id`）不再读实例租户。工具时裁决的租户取自 `ctx.app_name()`（平台身份约定 `app_name = tenant_id`，解析失败按非法请求拒绝）。
 
-- [ ] Step 1: 在 `crates/approval/tests/approval_test.rs` 增 `shell_rules_are_tenant_scoped`：两个租户各插一条相反的 shell 规则，`adjudicate(tenant_a, …)` 与 `adjudicate(tenant_b, …)` 结论相反。确认编译失败。
-- [ ] Step 2: 实现签名变更与去过滤；机械更新全部调用点（`adjudicate(` → `adjudicate(tenant, ` 等）。
-- [ ] Step 3: `cargo test -p approval -p tools -p goal -p http-api -p server-core -p builtin-tools` 至绿。
-- [ ] Step 4: 提交 `refactor(approval): 审批门去固化租户——规则裁决/常驻规则按租户参数化，会话视图带租户`
+- [x] Step 1: 在 `crates/approval/tests/approval_test.rs` 增 `shell_rules_are_tenant_scoped`：两个租户各插一条相反的 shell 规则，`adjudicate(tenant_a, …)` 与 `adjudicate(tenant_b, …)` 结论相反。确认编译失败。
+- [x] Step 2: 实现签名变更与去过滤；机械更新全部调用点（`adjudicate(` → `adjudicate(tenant, ` 等）。
+- [x] Step 3: `cargo test -p approval -p tools -p goal -p http-api -p server-core -p builtin-tools` 至绿。
+- [x] Step 4: 提交 `refactor(approval): 审批门去固化租户——规则裁决/常驻规则按租户参数化，会话视图带租户`
 
 ---
 
@@ -288,9 +290,9 @@ impl StaticToolset { pub fn new(toolset: Arc<dyn adk_core::Toolset>) -> Self }
 // AgentService::run 增 team_id 形参：
 pub async fn run(&self, tenant_id: Uuid, team_id: Uuid, owner_user_id: Uuid, session_id: Uuid, input: RunInput, sink: &mut dyn EventSink) -> AppResult<()>;
 ```
-- [ ] Step 1: `crates/agent/tests/run_flow_test.rs` 增 `team_toolset_source_is_used`：注入记录型 `ToolsetSource`，run 后断言收到的 `(team_id, tenant_id)` 与 `run()` 入参一致。
-- [ ] Step 2 → 3：实现并更新调用点；`cargo test -p agent -p http-api` 至绿。
-- [ ] Step 4: 提交 `feat(agent): 工具集按团队解析（ToolsetSource）`
+- [x] Step 1: `crates/agent/tests/run_flow_test.rs` 增 `team_toolset_source_is_used`：注入记录型 `ToolsetSource`，run 后断言收到的 `(team_id, tenant_id)` 与 `run()` 入参一致。
+- [x] Step 2 → 3：实现并更新调用点；`cargo test -p agent -p http-api` 至绿。
+- [x] Step 4: 提交 `feat(agent): 工具集按团队解析（ToolsetSource）`
 
 ### Task 3.2: 团队工具集装配器 + skill/MCP 按团队供给
 
@@ -300,8 +302,8 @@ pub async fn run(&self, tenant_id: Uuid, team_id: Uuid, owner_user_id: Uuid, ses
 - `SkillAdminService::tenant_dir(tenant)` → `team_dir(team)`；物化布局 `{root}/{team_id}/{slug}.md`；列表 / 对账 / 运行时索引全按 `team_id`。
 - `McpAdminService::load_enabled_configs(tenant_id)` → `load_enabled_configs(team_id)`。
 - `TeamToolsetSource { global_members, mcp: Option<…>, skill: Option<…>, cache: RwLock<HashMap<Uuid, Arc<TeamTools>>> }`：内置 + 浏览器成员全局共享；首次请求某团队时装配其 MCP + skill 并缓存；订阅 bus 失效（`mcp_servers` / `skills`）后清空该租户的缓存项。
-- [ ] Step 1: 测试 `two_teams_see_only_their_toolsets`（团队 A 有 skill `a-skill`、团队 B 有 `b-skill`，各自 `tools_for` 得到的 skill 目录互不可见）、`invalidation_rebuilds_team_toolset`。
-- [ ] Step 2 → 3 → 4：实现 → `cargo test -p skill -p mcp-admin -p server-core` 至绿 → 提交 `feat(server-core): 工具集按团队惰性装配 + skill/MCP 按团队供给`
+- [x] Step 1: 测试 `two_teams_see_only_their_toolsets`（团队 A 有 skill `a-skill`、团队 B 有 `b-skill`，各自 `tools_for` 得到的 skill 目录互不可见）、`invalidation_rebuilds_team_toolset`。
+- [x] Step 2 → 3 → 4：实现 → `cargo test -p skill -p mcp-admin -p server-core` 至绿 → 提交 `feat(server-core): 工具集按团队惰性装配 + skill/MCP 按团队供给`
 
 ### Task 3.3: web_fetch 与后台 runner 按 run 上下文解析
 
@@ -321,8 +323,8 @@ pub trait RunnerProvider: Send + Sync {
 struct TeamRunnerProvider { … }   // tenant = parse(app_name)，team = sessions 行，模型按 tenant+session 解析，工具集走 TeamToolsetSource
 // web_fetch：WebFetchBridge 去 tenant 字段，fetch 入参带 tenant_id
 ```
-- [ ] Step 1: 测试 `runner_is_resolved_per_run_identity`（两个租户的 run 拿到不同 Runner 句柄；同租户同团队复用）。
-- [ ] Step 2 → 3 → 4：实现 → `cargo test -p goal -p subagent -p scheduler -p server-core` 至绿 → 提交 `feat(goal): 后台 Runner 按 run 的租户与团队解析 + web_fetch 按会话租户解析模型`
+- [x] Step 1: 测试 `runner_is_resolved_per_run_identity`（两个租户的 run 拿到不同 Runner 句柄；同租户同团队复用）。
+- [x] Step 2 → 3 → 4：实现 → `cargo test -p goal -p subagent -p scheduler -p server-core` 至绿 → 提交 `feat(goal): 后台 Runner 按 run 的租户与团队解析 + web_fetch 按会话租户解析模型`
 
 ---
 
@@ -357,10 +359,10 @@ impl AuthService {
 ```
 迁移 users 段（SQLite）：`DROP INDEX uq_users_tenant_username; CREATE UNIQUE INDEX uq_users_username ON users(username); ALTER TABLE users DROP COLUMN tenant_id; ALTER TABLE users RENAME COLUMN is_admin TO is_platform_admin; ALTER TABLE users ADD COLUMN disabled_at timestamp_with_time_zone_text;`（PG / MySQL 等价语句）。回填里 `is_admin` 的读取在该段之前完成。删 `user_roles` / `org_units` / `org_unit_members`。
 
-- [ ] Step 1: `org_migration_test.rs` 增 `users_become_global_without_touching_children`（旧库有引用 users 的子行；迁移后子行数不变、`username` 唯一索引在位、`is_platform_admin` 值等于旧 `is_admin`）。
-- [ ] Step 2: 实现 authn 改动；全仓机械修 `users::ActiveModel` 字面量（26 个文件：去 `tenant_id`、`is_admin` → `is_platform_admin`、补 `disabled_at: Set(None)`）。
-- [ ] Step 3: `cargo test -p authn -p db-migration -p db-entities` 至绿；此时 http-api / server-core 尚未切完，不要求全绿。
-- [ ] Step 4: 提交 `feat(authn): 用户全局化——去 tenant_id、is_platform_admin、disabled_at；账号管理接口`
+- [x] Step 1: `org_migration_test.rs` 增 `users_become_global_without_touching_children`（旧库有引用 users 的子行；迁移后子行数不变、`username` 唯一索引在位、`is_platform_admin` 值等于旧 `is_admin`）。
+- [x] Step 2: 实现 authn 改动；全仓机械修 `users::ActiveModel` 字面量（26 个文件：去 `tenant_id`、`is_admin` → `is_platform_admin`、补 `disabled_at: Set(None)`）。
+- [x] Step 3: `cargo test -p authn -p db-migration -p db-entities` 至绿；此时 http-api / server-core 尚未切完，不要求全绿。
+- [x] Step 4: 提交 `feat(authn): 用户全局化——去 tenant_id、is_platform_admin、disabled_at；账号管理接口`
 
 ### Task 4.2: 错误码、wire DTO 与协议版本
 
@@ -385,8 +387,8 @@ pub struct VisibilityBody { visibility: i16 }
 // SessionDto 新增：team_id: String, visibility: i32, owner_user_id: String, my_relation: String
 //   my_relation ∈ "owner" | "editor" | "viewer" | "admin" | ""
 ```
-- [ ] Step 1: 测试（wire：新 DTO 的 serde camelCase 键与 ts 导出清单含全部新类型）。→ 实现 → `cargo test -p wire`；`cargo run -p wire --bin export_ts`；把 `apps/web/src/api/types/index.ts` 补导出。
-- [ ] Step 2: 提交 `feat(wire): 组织权限 DTO + MeDto + 协议 v7 + Org 错误码段`
+- [x] Step 1: 测试（wire：新 DTO 的 serde camelCase 键与 ts 导出清单含全部新类型）。→ 实现 → `cargo test -p wire`；`cargo run -p wire --bin export_ts`；把 `apps/web/src/api/types/index.ts` 补导出。
+- [x] Step 2: 提交 `feat(wire): 组织权限 DTO + MeDto + 协议 v7 + Org 错误码段`
 
 ### Task 4.3: http-api 上下文提取器
 
@@ -412,8 +414,8 @@ impl AuditScopeCell { pub fn set_tenant(&self, tenant: Uuid); pub fn tenant(&sel
 pub async fn can_use_resource(state: &AppState, ctx: &TeamCtx, r#type: ResourceType, action: ResourceAction, id: Uuid) -> AppResult<()>;
 pub enum ResourceType { Provider, Skill, McpServer }   pub enum ResourceAction { Read, Use, Update, Delete, Share }
 ```
-- [ ] Step 1: 测试 `team_ctx_404_for_non_member`、`team_ctx_403_when_missing_code`、`tenant_ctx_404_for_non_member`、`platform_admin_403_for_normal_user`、`session_ctx_relations`（owner / admin / editor / viewer / outsider 的读写布尔）、`audit_mw_records_team_tenant`。
-- [ ] Step 2 → 3 → 4：实现 → 通过 → 提交 `feat(http-api): 平台/租户/团队/会话上下文提取器 + 审计作用域单元格`
+- [x] Step 1: 测试 `team_ctx_404_for_non_member`、`team_ctx_403_when_missing_code`、`tenant_ctx_404_for_non_member`、`platform_admin_403_for_normal_user`、`session_ctx_relations`（owner / admin / editor / viewer / outsider 的读写布尔）、`audit_mw_records_team_tenant`。
+- [x] Step 2 → 3 → 4：实现 → 通过 → 提交 `feat(http-api): 平台/租户/团队/会话上下文提取器 + 审计作用域单元格`
 
 ### Task 4.4: 路由切换
 
@@ -429,9 +431,9 @@ pub enum ResourceType { Provider, Skill, McpServer }   pub enum ResourceAction {
 - `GET /api/auth/me`：`authz` 的 `tenant_access` / `team_access` 汇总。
 - `test_support::minimal_state()` 返回 `TestOrg { state, tenant, team, user, admin_user }`；新增 `add_user(username, role_code)`、`login(username)` 帮助函数。
 
-- [ ] Step 1: 写 `org_routes_test.rs`：`platform_endpoints_require_platform_admin`、`tenant_create_is_atomic_with_first_admin`、`tenant_member_add_creates_account_when_missing`、`team_member_add_rejects_non_tenant_member`（4705）、`role_crud_and_builtin_protection`（4702）、`last_tenant_admin_protected`（4701）、`outsider_gets_404_on_team_endpoints`、`member_without_code_gets_403`、`provider_visibility_and_grants_matrix`（团队可见 / 私有 + viewer / editor / 属主 / `provider:manage` 逐格）、`session_list_follows_grants`、`me_returns_merged_team_perms`、`old_paths_are_gone`（`/api/providers`、`/api/users`、`/api/org-units` → 404）。
-- [ ] Step 2 → 3：实现并迁移既有测试 → `cargo test -p http-api` 至绿。
-- [ ] Step 4: 提交 `feat(http-api): 路由按平台/租户/团队重排——上下文提取器收口、会话归团队、共享端点、/auth/me`
+- [x] Step 1: 写 `org_routes_test.rs`：`platform_endpoints_require_platform_admin`、`tenant_create_is_atomic_with_first_admin`、`tenant_member_add_creates_account_when_missing`、`team_member_add_rejects_non_tenant_member`（4705）、`role_crud_and_builtin_protection`（4702）、`last_tenant_admin_protected`（4701）、`outsider_gets_404_on_team_endpoints`、`member_without_code_gets_403`、`provider_visibility_and_grants_matrix`（团队可见 / 私有 + viewer / editor / 属主 / `provider:manage` 逐格）、`session_list_follows_grants`、`me_returns_merged_team_perms`、`old_paths_are_gone`（`/api/providers`、`/api/users`、`/api/org-units` → 404）。
+- [x] Step 2 → 3：实现并迁移既有测试 → `cargo test -p http-api` 至绿。
+- [x] Step 4: 提交 `feat(http-api): 路由按平台/租户/团队重排——上下文提取器收口、会话归团队、共享端点、/auth/me`
 
 ### Task 4.5: 装配与 admin-cli
 
@@ -439,7 +441,7 @@ pub enum ResourceType { Provider, Skill, McpServer }   pub enum ResourceAction {
 
 **bootstrap 语义:** `admin-cli bootstrap --username --password`：无平台管理员时 → 事务内 `auth.create_account_on(…, is_platform_admin=true)` + `org.init_tenant_on(conn, "default", Some((user, user)))`；已有则不动。`user add|list|passwd|enable|disable` 全局语义；`mcp import --team <uuid>`。桌面配对：`consume_pairing_code` → `first_active_user()`；为空则同 bootstrap（租户 `local`、用户 `local-user`、随机口令）；`issue_for_user`。
 
-- [ ] Step 1 → 2 → 3：测试 `bootstrap_creates_platform_admin_with_memberships`（幂等二次运行不重复）、`pairing_first_run_bootstraps_local_org`、`serve_has_no_default_tenant_dependency` → 实现 → `cargo test -p server-core -p admin-cli -p http-api` 至绿 → 提交 `feat(server-core): 装配去默认租户 + admin-cli bootstrap 建默认团队与成员关系`
+- [x] Step 1 → 2 → 3：测试 `bootstrap_creates_platform_admin_with_memberships`（幂等二次运行不重复）、`pairing_first_run_bootstraps_local_org`、`serve_has_no_default_tenant_dependency` → 实现 → `cargo test -p server-core -p admin-cli -p http-api` 至绿 → 提交 `feat(server-core): 装配去默认租户 + admin-cli bootstrap 建默认团队与成员关系`
 
 ---
 
@@ -469,15 +471,15 @@ export function RequirePerm(props: { code: string; scope: 'platform' | 'tenant' 
 //   removeTenantMember, listRoles, createRole, updateRole, deleteRole, listTeamMembers, addTeamMember,
 //   updateTeamMemberRole, removeTeamMember, getPermTree
 ```
-- [ ] Step 1: 测试 `visible_menus_follow_perm_codes`（平台 / 租户 / 团队三域 × 有无码 × 无上下文）、`current_team_follows_tenant_switch`。
-- [ ] Step 2 → 3：实现 → `pnpm test`、`pnpm lint`、`pnpm build` 至绿 → 提交 `feat(web): me 上下文、租户/团队切换器、菜单注册表与权限守卫`
+- [x] Step 1: 测试 `visible_menus_follow_perm_codes`（平台 / 租户 / 团队三域 × 有无码 × 无上下文）、`current_team_follows_tenant_switch`。
+- [x] Step 2 → 3：实现 → `pnpm test`、`pnpm lint`、`pnpm build` 至绿 → 提交 `feat(web): me 上下文、租户/团队切换器、菜单注册表与权限守卫`
 
 ### Task 5.2: 六个管理页面 + 会话侧连带
 
 **Files:** Create 六个页面；Modify `router.tsx`（路由表见 spec §7）、`components/AppSidebar.tsx`（会话列表与新建走 `/api/teams/{team_id}/sessions`）、`pages/ChatPage.tsx`、`pages/SessionSettingsPage.tsx`（`GET /api/teams/{team_id}/models`）、`pages/HomePage.tsx`（无团队空态）
 
-- [ ] Step 1: 页面渲染测试（每页一个：加载列表渲染、提交调用对应 client 方法）。
-- [ ] Step 2 → 3：实现 → `pnpm test`、`pnpm lint`、`pnpm build` 至绿 → 提交 `feat(web): 平台/租户/团队管理页面 + 侧栏按团队列会话`
+- [x] Step 1: 页面渲染测试（每页一个：加载列表渲染、提交调用对应 client 方法）。
+- [x] Step 2 → 3：实现 → `pnpm test`、`pnpm lint`、`pnpm build` 至绿 → 提交 `feat(web): 平台/租户/团队管理页面 + 侧栏按团队列会话`
 
 ---
 
@@ -485,7 +487,7 @@ export function RequirePerm(props: { code: string; scope: 'platform' | 'tenant' 
 
 ### Task 6.1: 全量验证与文档
 
-- [ ] Step 1: `cargo fmt --all`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`pnpm -C apps/web test`、`lint`、`build`。全部为绿。
-- [ ] Step 2: 总体设计 `docs/superpowers/specs/2026-11-22-adk-agent-design.md` §0.1 决策表追加 D10 指向本 spec；§4.1 权限码行加一句「以 A1 spec §3.1 为准」。
-- [ ] Step 3: 提交 `docs: 总体设计登记 D10（组织与权限模型以 A1 spec 为准）`。
-- [ ] Step 4: 向用户汇报：分支、完成项、未完成项、测试结果；**不合并、不推送**。
+- [x] Step 1: `cargo fmt --all`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`pnpm -C apps/web test`、`lint`、`build`。全部为绿。
+- [x] Step 2: 总体设计 `docs/superpowers/specs/2026-11-22-adk-agent-design.md` §0.1 决策表追加 D10 指向本 spec；§4.1 权限码行加一句「以 A1 spec §3.1 为准」。
+- [x] Step 3: 提交 `docs: 总体设计登记 D10（组织与权限模型以 A1 spec 为准）`。
+- [x] Step 4: 向用户汇报：分支、完成项、未完成项、测试结果；**不合并、不推送**。
