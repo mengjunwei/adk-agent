@@ -1246,3 +1246,99 @@ async fn upload_over_20mb_rejected_413() {
         "trace_id 必须填充（信封 camelCase）"
     );
 }
+
+/// Task 4.5 桌面首启（空系统）：embedded 取码 → 配对登录 → first_active_user
+/// 为空 → 同 bootstrap：租户 `local` + `local-user`（随机口令、平台管理员）+
+/// 双级成员关系 + 令牌对签发。
+#[tokio::test]
+async fn pairing_first_run_bootstraps_local_org() {
+    let (mut st, _tenant, team) = http_api::test_support::minimal_state().await;
+    st.set_embedded(true);
+    // 清空种子数据 → 空系统（桌面零配置首启形态；角色/perm 目录保留无碍——
+    // init_tenant 播种幂等）
+    db_entities::team_members::Entity::delete_many()
+        .exec(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("清空团队成员失败: {e}"));
+    db_entities::tenant_members::Entity::delete_many()
+        .exec(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("清空租户成员失败: {e}"));
+    db_entities::teams::Entity::delete_many()
+        .exec(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("清空团队失败: {e}"));
+    db_entities::users::Entity::delete_many()
+        .exec(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("清空用户失败: {e}"));
+    let app = http_api::build_router(st.clone());
+    // embedded 模式 origin_guard 要求环回 host（与既有配对测试同口径）
+    let pairing_req = |method: Method, uri: &str, body: Option<String>| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1");
+        if body.is_some() {
+            b = b.header("content-type", "application/json");
+        }
+        b.body(body.map(Body::from).unwrap_or_else(Body::empty))
+            .unwrap_or_else(|e| panic!("构造请求失败: {e}"))
+    };
+    // 取码（embedded 放行；无鉴权）
+    let resp = send(
+        &app,
+        pairing_req(Method::GET, "/api/auth/pairing/code", None),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "取码 200");
+    let j = body_json(resp, 65536).await;
+    let code = j["data"]["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("取码应回 code：{j}"))
+        .to_string();
+    // 配对登录（首启：first_active_user None → bootstrap local org）
+    let resp = send(
+        &app,
+        pairing_req(
+            Method::POST,
+            "/api/auth/pairing/login",
+            Some(format!(r#"{{"code":"{code}"}}"#)),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "配对登录 200");
+    let j = body_json(resp, 65536).await;
+    assert_eq!(j["code"], 0, "登录成功信封：{j}");
+    assert!(
+        !j["data"]["accessToken"].as_str().unwrap_or_default().is_empty(),
+        "令牌对签发：{j}"
+    );
+    // 本地组织落地：local 租户 + local-user 平台管理员 + 双级成员关系
+    let tenants = db_entities::tenants::Entity::find()
+        .filter(db_entities::tenants::Column::Name.eq("local"))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 local 租户失败: {e}"));
+    assert!(tenants.is_some(), "local 租户已建：{j}");
+    let local_user = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("local-user"))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 local-user 失败: {e}"))
+        .unwrap_or_else(|| panic!("local-user 应已建"));
+    assert!(
+        local_user.is_platform_admin,
+        "local-user 必为平台管理员：{local_user:?}"
+    );
+    assert!(
+        !db_entities::tenant_members::Entity::find()
+            .filter(db_entities::tenant_members::Column::UserId.eq(local_user.id))
+            .one(st.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查租户成员失败: {e}"))
+            .is_none(),
+        "local-user 双级成员关系在位"
+    );
+    let _ = team;
+}

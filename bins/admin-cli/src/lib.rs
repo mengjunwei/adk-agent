@@ -2,7 +2,10 @@
 //! 不依赖服务在线，§1.2 bins 条目）/ key-rotate / backup 操作指引。
 /// 集群诊断与成员运维子命令（挂 lib 供集成测试与 bin 共用；输出豁免见模块内说明）。
 pub mod cluster_cmd;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
+    Set, TransactionTrait,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use util::{AppError, AppResult};
@@ -49,59 +52,64 @@ pub async fn run_bootstrap(
         return Err(AppError::Invalid("用户名非空且口令至少 8 位".into()));
     }
     let org = org_service(db);
-    // ① 首租户（存在即复用——幂等语义的关键：不产生第二租户）。新建经 TenantTeamService
-    //    （建租户 + 内置角色播种同事务）；已存在的租户补齐内置角色（幂等）。
-    let existing_tenant = db_entities::tenants::Entity::find()
-        .one(db.conn())
-        .await
-        .map_err(db_err)?;
-    let tenant_id = match existing_tenant {
-        Some(t) => {
-            org.ensure_tenant_roles(t.id).await?;
-            t.id
-        }
-        None => org.init_tenant("default", None).await?.id,
-    };
-    // ② perm_items 种子：只补缺失的码、纠正类别，不改既有行（§5.3）。
-    authz::perms::seed_perm_items(db.conn()).await?;
-    // ③ 首管理员（已有任何未删管理员即幂等跳过）+ 租户管理员 / 团队管理员身份
+    // 首管理员（幂等的关键判别）：已有任何未删平台管理员即跳过建号（②③ 段只补
+    // 角色/种子）；全新库走 ⑤ 单事务原子引导（plan Task 4.5：auth.create_account_on
+    // + init_tenant_on 同事务，无半初始化中间态）。
     let existing_admin = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::IsPlatformAdmin.eq(true))
         .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(db.conn())
         .await
         .map_err(db_err)?;
-    match existing_admin {
-        Some(u) => Ok(BootstrapReport {
-            tenant_id,
+    if let Some(u) = existing_admin {
+        // 幂等：租户（含内置角色）补齐 + perm_items 种子照跑（均幂等）
+        let tenant_id = db_entities::tenants::Entity::find()
+            .one(db.conn())
+            .await
+            .map_err(db_err)?
+            .map(|t| t.id);
+        if let Some(tid) = tenant_id {
+            org.ensure_tenant_roles(tid).await?;
+        }
+        authz::perms::seed_perm_items(db.conn()).await?;
+        return Ok(BootstrapReport {
+            tenant_id: tenant_id.unwrap_or_default(),
             admin_user_id: u.id,
             created: false,
-        }),
-        None => {
-            let hash = util_crypto::password::hash_password(password)?;
-            let user_id = Uuid::now_v7();
-            db_entities::users::ActiveModel {
-                id: Set(user_id),
-                username: Set(Some(username.into())),
-                deleted_username: Set(None),
-                password_hash: Set(hash),
-                display_name: Set(username.into()),
-                is_platform_admin: Set(true),
-                created_at: Set(chrono::Utc::now()),
-                deleted_at: Set(None),
-                disabled_at: Set(None),
-            }
-            .insert(db.conn())
-            .await
-            .map_err(db_err)?;
-            org.grant_tenant_admin(tenant_id, user_id, user_id).await?;
-            Ok(BootstrapReport {
-                tenant_id,
-                admin_user_id: user_id,
-                created: true,
-            })
-        }
+        });
     }
+    // ① perm_items 种子（幂等；事务外——全局目录与引导原子性解耦）
+    authz::perms::seed_perm_items(db.conn()).await?;
+    // ② 全新库单事务原子引导：create_account_on（平台管理员）+ init_tenant_on
+    //    （default 租户 + 内置角色播种 + 默认团队 + 管理员双级成员，plan Task 4.5）
+    let key: std::sync::Arc<dyn util_crypto::KeyProvider> =
+        std::sync::Arc::new(util_crypto::EnvKeyProvider);
+    let auth = authn::AuthService::new(
+        db.clone(),
+        util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
+    );
+    let txn = db.conn().begin().await.map_err(db_err)?;
+    let result = async {
+        let user_id = auth
+            .create_account_on(&txn, username, password, Some(username), true)
+            .await?;
+        let tenant = org.init_tenant_on(&txn, "default", Some((user_id, user_id))).await?;
+        Ok((user_id, tenant.id))
+    }
+    .await;
+    let (user_id, tenant_id) = match result {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    txn.commit().await.map_err(db_err)?;
+    Ok(BootstrapReport {
+        tenant_id,
+        admin_user_id: user_id,
+        created: true,
+    })
 }
 
 pub async fn run_migrate(db: &db_core::Database) -> AppResult<()> {
@@ -249,7 +257,16 @@ pub struct McpImportItem {
 }
 
 /// 导入文件（按扩展名 .json/.toml 分派）；返回导入条数。upsert 语义天然幂等。
-pub async fn mcp_import(db: &db_core::Database, tenant_id: Uuid, path: &str) -> AppResult<usize> {
+/// 按 `--team <uuid>` 导入：MCP servers 归属团队（A1 起 team_id 必填）——
+/// 团队行反查租户归属；owner 取团队创建人（CLI 无操作人上下文）。
+pub async fn mcp_import(db: &db_core::Database, team_id: Uuid, path: &str) -> AppResult<usize> {
+    let team = db_entities::teams::Entity::find_by_id(team_id)
+        .one(db.conn())
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AppError::Invalid(format!("团队不存在：{team_id}")))?;
+    let tenant_id = team.tenant_id;
+    let owner = team.created_by;
     let raw = std::fs::read_to_string(Path::new(path))
         .map_err(|e| AppError::Invalid(format!("读取导入文件失败 {path}：{e}")))?;
     let items: Vec<McpImportItem> = if path.ends_with(".toml") {
@@ -272,9 +289,7 @@ pub async fn mcp_import(db: &db_core::Database, tenant_id: Uuid, path: &str) -> 
     let svc = mcp_admin::McpAdminService::new(db.clone(), None, bus, key);
     // 归属租户的默认团队，属主取团队创建人（CLI 无操作人上下文；`--team` 随
     // 团队参数上线后由调用方指定）
-    let org = org_service(db);
-    let team = org.default_team(tenant_id).await?;
-    let (team_id, owner) = (team.id, team.created_by);
+    // team_id/owner 已由团队行反查（--team 参数化）
     let mut n = 0;
     for item in items {
         svc.upsert(

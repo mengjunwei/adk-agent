@@ -342,13 +342,6 @@ pub(crate) async fn build_domain_services(
 ) -> AppResult<DomainServices> {
     let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(pubsub);
-    let default_tenant = db_entities::tenants::Entity::find()
-        .one(db.conn())
-        .await
-        .ok()
-        .flatten()
-        .map(|t| t.id)
-        .unwrap_or_else(uuid::Uuid::new_v4);
     let auth = Arc::new(authn::AuthService::new(
         db.as_ref().clone(),
         util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
@@ -399,7 +392,9 @@ pub(crate) async fn build_domain_services(
     // feature 关闭时 None（审计旁路，行为不降级）。
     #[cfg(feature = "audit")]
     let adk_audit_trail = adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(
-        audit::AdkAuditBridge::new(audit_impl.clone(), default_tenant),
+        // 组织基座 Task 4.5：租户归属随请求上下文走（审计行按 actor 租户落），
+        // 桥级默认租户（V1 单租户遗留）移除——nil 占位与框架审计 trait 签名对齐
+        audit::AdkAuditBridge::new(audit_impl.clone(), uuid::Uuid::nil()),
     ))
     // 旁路语义（评审 I1 收口）：审计写失败只 Warn 不拒已裁决的动作——与注释群
     // "审计是旁路，不得挡已裁决的放行/拒绝"一致；框架默认 Block 的 fail-closed
@@ -3798,6 +3793,55 @@ mod tests {
         assert_eq!(n, 0, "无活跃 run 时取消窗口空转");
     }
 
+    /// Task 4.5：装配不再依赖默认租户——空库（零租户行）上 build_domain_services
+    /// 正常完成且不产生租户行（V1 时代 default_tenant = tenants 首行 + new_v4
+    /// 兜底，装配即自建默认租户）。
+    #[tokio::test]
+    async fn serve_has_no_default_tenant_dependency() {
+        // EnvKeyProvider 读 ADK_MASTER_KEY（JwtIssuer 构造需要；serve_test 同款口径）
+        #[allow(unsafe_code)] // edition 2024 起 env 变更为 unsafe；本测试进程内无并发读同键
+        unsafe { std::env::set_var("ADK_MASTER_KEY", &"0102".repeat(16)) }
+        let db = db_core::Database::test_sqlite()
+            .await
+            .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
+        db_migration::migrate(&db)
+            .await
+            .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+        let cfg = config::AppConfig::default();
+        let cache: Arc<dyn kv_core::Cache<String, String>> =
+            Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
+        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_memory::MemoryPubSub::new(64));
+        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+            .unwrap_or_else(|e| panic!("存储构造失败：{e}"));
+        let leases: Arc<dyn agent::SessionLease> = Arc::new(agent::StoreSessionLease::new(
+            Arc::new(adk_core::InMemoryLeaseStore::new()),
+        ));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let ds = crate::build_domain_services(
+            &cfg,
+            Arc::new(db.clone()),
+            cache.clone(),
+            pubsub.clone(),
+            storage,
+            leases,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("空库装配失败：{e}"));
+        // 核心断言：装配不产生租户行（默认租户依赖清零）
+        let tenants = db_entities::tenants::Entity::find()
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("tenants 查询失败：{e}"));
+        assert!(
+            tenants.is_empty(),
+            "装配不得自建默认租户：{tenants:?}"
+        );
+        // 产出面抽查：审批门单实例在位（同 V1 装配产出）；主动取消收尾
+        let _ = ds.approval_gate;
+        shutdown.cancel();
+    }
+
     // -------------------------------------------------------------------------
     // C1 修复回归：shell Ask 走事件流确认（经 ApprovalShellTool 真实包装）
     // -------------------------------------------------------------------------
@@ -4340,13 +4384,10 @@ mod tests {
     /// 治理审计测试挂点（对账裁定项二）：AdkAuditBridge 直包 ask_gate 的真库——
     /// standing/deny 裁决与框架 governed path 事件落 audit_logs 表的闭环断言面
     /// （原 AuditSpy 只验透传接线；现经适配器直落表，断言升级为真库行）。
-    fn adk_audit_trail_of(
-        db: &db_core::Database,
-        default_tenant: uuid::Uuid,
-    ) -> adk_core::audit_log::AuditTrail {
+    fn adk_audit_trail_of(db: &db_core::Database) -> adk_core::audit_log::AuditTrail {
         adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(audit::AdkAuditBridge::new(
             std::sync::Arc::new(audit::AuditRecorderImpl::new(db.clone())),
-            default_tenant,
+            uuid::Uuid::nil(),
         )))
         // 旁路语义（与 attended 接线同款，评审 I1 收口）
         .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn)
@@ -4600,7 +4641,7 @@ mod tests {
         // 治理审计挂点（AdkAuditBridge 直包真库——落表闭环断言）：本轮 RunConfig
         // 携 trail，工具内 audit_tool_verdict 经其落 audit_logs 表
         if let Some(inner) = Arc::get_mut(&mut ctx) {
-            inner.run_config.audit = Some(adk_audit_trail_of(&db, tenant));
+            inner.run_config.audit = Some(adk_audit_trail_of(&db));
         }
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
@@ -4698,7 +4739,7 @@ mod tests {
         let session = uuid::Uuid::now_v7();
         let mut ctx = AskCtx::new(tenant, session, "call-no-standing");
         if let Some(inner) = Arc::get_mut(&mut ctx) {
-            inner.run_config.audit = Some(adk_audit_trail_of(&db, tenant));
+            inner.run_config.audit = Some(adk_audit_trail_of(&db));
         }
         let out = tool
             .execute(ctx, serde_json::json!({ "command": "rm -rf /tmp/x" }))
@@ -4933,7 +4974,7 @@ mod tests {
             subagent: Arc::new(agent::SubagentSlot::empty()),
             // 治理审计挂点（对账裁定项二）：AdkAuditBridge 直包真库——attend 两轮
             // 的框架 governed path 事件（工具/审批决定）落 audit_logs 表的端到端面
-            audit: Some(adk_audit_trail_of(&db, tenant)),
+            audit: Some(adk_audit_trail_of(&db)),
         };
         let svc = Arc::new(agent::AgentService::new(deps));
 

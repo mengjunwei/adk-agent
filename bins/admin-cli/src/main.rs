@@ -1,6 +1,7 @@
 //! admin-cli 入口：bootstrap / migrate / user / mcp / key-rotate / backup / cluster。
 #![allow(clippy::print_stdout, clippy::print_stderr)] // bin 豁免输出（lib crate 无 print 限制）
 use clap::{Parser, Subcommand};
+use uuid::Uuid;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use util::{AppError, AppResult};
 
@@ -115,10 +116,13 @@ enum McpAction {
         #[arg(long)]
         slug: String,
     },
-    /// 从 JSON/TOML 文件批量导入（格式见 admin_cli::McpImportItem 文档）
+    /// 从 JSON/TOML 文件批量导入（格式见 admin_cli::McpImportItem 文档）；
+    /// A1 起归属团队（--team <uuid>，plan Task 4.5）
     Import {
         #[arg(long)]
         path: String,
+        #[arg(long)]
+        team: Uuid,
     },
 }
 
@@ -329,10 +333,9 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                         report.ok, report.message, report.models
                     );
                 }
-                McpAction::Import { path } => {
-                    let tenant = first_tenant(&db).await?;
-                    let n = admin_cli::mcp_import(&db, tenant, &path).await?;
-                    println!("已导入 {n} 条（upsert 幂等）");
+                McpAction::Import { path, team } => {
+                    let n = admin_cli::mcp_import(&db, team, &path).await?;
+                    println!("已导入 {n} 条到团队 {team}（upsert 幂等）");
                 }
             }
         }
