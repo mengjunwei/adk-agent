@@ -8,6 +8,7 @@ pub mod envelope;
 pub mod error_map;
 pub mod middleware;
 pub mod origin;
+pub mod context;
 pub mod routes;
 #[cfg(feature = "cluster")]
 pub mod routing;
@@ -99,7 +100,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         .route("/api/auth/pairing/login", post(routes::auth::pairing_login))
         // 会话 CRUD + 两段式删除 + 增量游标回放
         .route(
-            "/api/sessions",
+            "/api/teams/{team_id}/sessions",
             get(routes::sessions::list).post(routes::sessions::create),
         )
         .route(
@@ -159,87 +160,134 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         // artifact::MAX_UPLOAD_BYTES=20MB + multipart 封装头部余量，超限判定由
         // artifacts.store 落 4501 + 413 改判——axum 层截断会绕过统一信封）
         .route(
-            "/api/uploads",
+            "/api/teams/{team_id}/uploads",
             post(routes::uploads::upload)
                 .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
         .route("/api/files/{id}", get(routes::uploads::get_file))
         // 模型域（provider:manage 门控；api_key 信封加密入库，响应只回尾 5 位）
         .route(
-            "/api/providers",
+            "/api/teams/{team_id}/providers",
             get(routes::providers::list_providers).post(routes::providers::create_provider),
         )
         .route(
-            "/api/providers/{id}",
+            "/api/teams/{team_id}/providers/{id}",
             axum::routing::patch(routes::providers::patch_provider)
                 .delete(routes::providers::delete_provider),
         )
         .route(
-            "/api/providers/{id}/probe",
+            "/api/teams/{team_id}/providers/{id}/probe",
             post(routes::providers::probe_provider),
         )
         .route(
-            "/api/models",
+            "/api/teams/{team_id}/models",
             get(routes::providers::list_models).post(routes::providers::create_model),
         )
         .route(
-            "/api/models/{id}",
+            "/api/teams/{team_id}/models/{id}",
             axum::routing::patch(routes::providers::patch_model)
                 .delete(routes::providers::delete_model),
         )
         // 规则（rules:manage 门控；approval_rules 唯一索引用 prefix_digest 口径）
         .route(
-            "/api/shell-rules",
+            "/api/tenants/{tenant_id}/shell-rules",
             get(routes::rules::list_shell).post(routes::rules::create_shell),
         )
         .route(
-            "/api/shell-rules/{id}",
+            "/api/tenants/{tenant_id}/shell-rules/{id}",
             axum::routing::delete(routes::rules::delete_shell),
         )
         .route(
-            "/api/approval-rules",
+            "/api/tenants/{tenant_id}/approval-rules",
             get(routes::rules::list_approval).post(routes::rules::create_approval),
         )
         .route(
-            "/api/approval-rules/{id}",
+            "/api/tenants/{tenant_id}/approval-rules/{id}",
             axum::routing::delete(routes::rules::delete_approval),
         )
         // scheduler 管理面（scheduler:manage 门控；store 缺席 = "未启用"错误响应）
         .route(
-            "/api/schedules",
+            "/api/tenants/{tenant_id}/schedules",
             get(routes::schedules::list).post(routes::schedules::upsert),
         )
         .route(
-            "/api/schedules/{id}",
+            "/api/tenants/{tenant_id}/schedules/{id}",
             get(routes::schedules::get_one)
                 .patch(routes::schedules::set_paused)
                 .delete(routes::schedules::delete),
         )
         // 审计检索（audit:read；查询挂点接通归 Task 13，当前 404 兜底）
-        .route("/api/audit-logs", get(routes::audit_logs::list))
-        // 管理面（member / role / tenant:manage 门控；写入经 OrgService）
+        .route("/api/tenants/{tenant_id}/audit-logs", get(routes::audit_logs::list))
+        // 组织管理面（组织基座 Task 4.4，spec §5 路由表）：平台 / 租户 / 团队三级
         .route(
-            "/api/roles",
-            get(routes::admin::list_roles).post(routes::admin::create_role),
+            "/api/platform/tenants",
+            get(routes::platform::list_tenants).post(routes::platform::create_tenant),
         )
         .route(
-            "/api/roles/{id}",
-            axum::routing::delete(routes::admin::delete_role),
+            "/api/platform/users",
+            get(routes::platform::list_users).post(routes::platform::create_user),
         )
         .route(
-            "/api/users",
-            get(routes::admin::list_users).post(routes::admin::create_user),
+            "/api/platform/users/{id}",
+            axum::routing::patch(routes::platform::patch_user)
+                .delete(routes::platform::delete_user),
         )
         .route(
-            "/api/users/{id}",
-            axum::routing::delete(routes::admin::delete_user),
+            "/api/tenants/{tenant_id}/teams",
+            get(routes::tenant::list_teams).post(routes::tenant::create_team),
         )
         .route(
-            "/api/tenants",
-            get(routes::admin::list_tenants).post(routes::admin::create_tenant),
+            "/api/tenants/{tenant_id}/teams/{team_id}",
+            axum::routing::patch(routes::tenant::patch_team),
+        )
+        .route(
+            "/api/tenants/{tenant_id}/members",
+            get(routes::tenant::list_tenant_members).post(routes::tenant::add_tenant_member),
+        )
+        .route(
+            "/api/tenants/{tenant_id}/members/{user_id}",
+            axum::routing::patch(routes::tenant::patch_tenant_member)
+                .delete(routes::tenant::remove_tenant_member),
+        )
+        .route(
+            "/api/tenants/{tenant_id}/roles",
+            get(routes::tenant::list_roles).post(routes::tenant::create_role),
+        )
+        .route(
+            "/api/tenants/{tenant_id}/roles/{role_id}",
+            axum::routing::patch(routes::tenant::patch_role)
+                .delete(routes::tenant::delete_role),
+        )
+        .route(
+            "/api/teams/{team_id}/members",
+            get(routes::team::list_team_members).post(routes::team::add_team_member),
+        )
+        .route(
+            "/api/teams/{team_id}/members/{user_id}",
+            axum::routing::patch(routes::team::patch_team_member)
+                .delete(routes::team::remove_team_member),
+        )
+        .route(
+            "/api/teams/{team_id}/roles",
+            get(routes::team::list_team_roles),
+        )
+        // 团队全体成员（共享选人用；spec §4.3——任何成员可读）
+        .route("/api/teams/{team_id}/people", get(routes::team::people))
+        // 资源共享（spec §5 团队行 resources/...：grants 全量覆写与可见性切换）
+        .route(
+            "/api/teams/{team_id}/resources/{tag}/{id}/grants",
+            get(routes::sharing::list_grants).put(routes::sharing::put_grants),
+        )
+        .route(
+            "/api/teams/{team_id}/resources/{tag}/{id}/grants/remove",
+            post(routes::sharing::delete_grants),
+        )
+        .route(
+            "/api/teams/{team_id}/resources/{tag}/{id}/visibility",
+            axum::routing::patch(routes::sharing::patch_visibility),
         )
         // 只读权限码树（登录即可读；无写路径）
-        .route("/api/perm-tree", get(routes::admin::perm_tree))
+        .route("/api/perm-tree", get(routes::tenant::perm_tree))
         // 统一回退：404 + 标准错误信封（防探测统一文案，§1.3 API 路由行）。
         // 门控端点（如服务器模式的 pairing，Task 13 ledger ③）复用本形态，文案与
         // fallback 完全一致，不泄露端点存在性。
@@ -248,16 +296,16 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
     {
         router = router
             .route(
-                "/api/mcp-servers",
+                "/api/teams/{team_id}/mcp-servers",
                 get(routes::mcp_servers::list).post(routes::mcp_servers::create),
             )
             .route(
-                "/api/mcp-servers/{id}",
+                "/api/teams/{team_id}/mcp-servers/{id}",
                 axum::routing::patch(routes::mcp_servers::patch)
                     .delete(routes::mcp_servers::delete),
             )
             .route(
-                "/api/mcp-servers/{id}/probe",
+                "/api/teams/{team_id}/mcp-servers/{id}/probe",
                 post(routes::mcp_servers::probe),
             );
     }
@@ -267,14 +315,14 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         // 兜底——挂点语义见 routes::skills 模块注释）
         router = router
             .route(
-                "/api/skills",
+                "/api/teams/{team_id}/skills",
                 get(routes::skills::list).post(routes::skills::create),
             )
             .route(
-                "/api/skills/{id}",
+                "/api/teams/{team_id}/skills/{id}",
                 axum::routing::patch(routes::skills::patch).delete(routes::skills::delete),
             )
-            .route("/api/skills/{id}/content", get(routes::skills::get_content));
+            .route("/api/teams/{team_id}/skills/{id}/content", get(routes::skills::get_content));
     }
     #[cfg(feature = "oidc")]
     {

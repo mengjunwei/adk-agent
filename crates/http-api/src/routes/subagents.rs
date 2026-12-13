@@ -43,13 +43,17 @@ pub async fn list_session_subagents(
     let Some(rt) = state.subagents.clone() else {
         return subagents_disabled_fallback();
     };
-    if let Err(e) = crate::routes::sessions::ensure_access(&state, &p, session_id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match crate::context::load_session_ctx(&state, &p, session_id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if !sctx.can_read() {
+        return error_response(util::AppError::Forbidden, &new_trace_id());
     }
     // scope 三元组 = 调用者 adk 身份（identity_of 口径：app=租户 UUID 串/user/会话
     // ——host.list 按 launches 行归属四键过滤，异 scope 行一律不可见）
     let scope = adk_core::SubagentScope::new(
-        p.tenant_id.to_string(),
+        sctx.tenant_id.to_string(),
         p.user_id.to_string(),
         session_id.to_string(),
     );
@@ -337,13 +341,17 @@ pub async fn cancel_session_subagent(
     let Some(rt) = state.subagents.clone() else {
         return subagents_disabled_fallback();
     };
-    if let Err(e) = crate::routes::sessions::ensure_access(&state, &p, session_id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match crate::context::load_session_ctx(&state, &p, session_id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if !sctx.can_read() {
+        return error_response(util::AppError::Forbidden, &new_trace_id());
     }
     // scope 三元组与 list 同口径（调用者 adk 身份——host.cancel 按 launches 行
     // 归属四键寻址，异 scope 行不可达：subagent.not_found 错误面）
     let scope = adk_core::SubagentScope::new(
-        p.tenant_id.to_string(),
+        sctx.tenant_id.to_string(),
         p.user_id.to_string(),
         session_id.to_string(),
     );

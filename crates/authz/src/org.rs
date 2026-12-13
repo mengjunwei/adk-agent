@@ -378,8 +378,8 @@ impl OrgService {
     ) -> AppResult<()> {
         let conn = self.db.conn();
         let team = active_team(conn, team_id).await?;
-        let role = role_of_tenant(conn, team.tenant_id, role_id).await?;
-        require_level(&role, RoleScope::Team)?;
+        // 校验顺序（spec §5.4）：成员资格类错误（4705/404 防探测）先于角色参数
+        // 有效性——非本租户成员的探测不得借无效 role_id 提前拿到不同错误码
         assert_active_user(conn, user_id).await?;
         assert_active_user(conn, actor).await?;
         if tenant_member_row(conn, team.tenant_id, user_id)
@@ -394,6 +394,8 @@ impl OrgService {
         if team_member_row(conn, team_id, user_id).await?.is_some() {
             return Err(AppError::Invalid("该用户已是本团队成员".into()));
         }
+        let role = role_of_tenant(conn, team.tenant_id, role_id).await?;
+        require_level(&role, RoleScope::Team)?;
         insert_team_member(conn, team_id, user_id, role.id, actor).await?;
         self.book.invalidate_user(user_id).await
     }

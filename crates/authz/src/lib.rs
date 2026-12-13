@@ -210,7 +210,7 @@ impl GrantsBook {
     }
 
     /// 过渡适配（路由切换到团队上下文之前的旧调用面）：租户上下文判定。平台码暂以
-    /// `users.is_admin` 充当平台管理员标记；团队级角色在租户上下文下不生效。
+    /// `users.is_platform_admin` 充当平台管理员标记；团队级角色在租户上下文下不生效。
     pub async fn has_perm_in_tenant(
         &self,
         tenant_id: Uuid,

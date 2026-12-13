@@ -32,6 +32,12 @@ fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
         created_at: m.created_at.to_rfc3339(),
         last_active_at: m.last_active_at.to_rfc3339(), // RFC3339（列表 Page 游标同口径）
         archived_at: m.archived_at.map(|v| v.to_rfc3339()),
+        // 组织与权限基座（Task 4.2）：归属/可见性/属主投影；my_relation 由
+        // 路由层按观察者补齐（域层无观察者上下文，恒空串）
+        team_id: m.team_id.to_string(),
+        visibility: i32::from(m.visibility),
+        owner_user_id: m.owner_user_id.to_string(),
+        my_relation: String::new(),
     }
 }
 
@@ -84,6 +90,52 @@ impl SessionService {
             .map_err(db_err)?
             .ok_or(AppError::NotFound)?;
         Ok(to_dto(m))
+    }
+
+    /// 团队域列表（组织基座 Task 4.4）：按归属团队过滤；`owner` 带出时取
+    /// 「本人 ∪ `grant_ids` 授权会话」（spec §4.2 列表 = 自己的 ∪ 被授权的），
+    /// `owner` 为 None（持 `session:manage_any`）时为全团队。其余口径与
+    /// [`Self::list`] 同。
+    pub async fn list_for_team(
+        &self,
+        team_id: Uuid,
+        owner: Option<Uuid>,
+        grant_ids: Vec<Uuid>,
+        limit: u64,
+        before_last_active: Option<String>,
+    ) -> AppResult<Vec<wire::dto::SessionDto>> {
+        let mut q = db_entities::sessions::Entity::find()
+            .filter(db_entities::sessions::Column::TeamId.eq(team_id))
+            .filter(db_entities::sessions::Column::ArchivedAt.is_null());
+        if owner.is_some() || !grant_ids.is_empty() {
+            let mut cond = sea_orm::Condition::any();
+            if let Some(owner) = owner {
+                cond = cond.add(db_entities::sessions::Column::OwnerUserId.eq(owner));
+            }
+            if !grant_ids.is_empty() {
+                cond = cond.add(db_entities::sessions::Column::Id.is_in(grant_ids));
+            }
+            q = q.filter(cond);
+        }
+        // 子代理子会话不出用户列表（同 list 语义）
+        q = q.filter(
+            sea_orm::sea_query::Expr::cust(
+                "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+            ),
+        );
+        if let Some(before) = before_last_active {
+            let t = chrono::DateTime::parse_from_rfc3339(&before)
+                .map_err(|_| AppError::Invalid("before 游标非 RFC3339".into()))?
+                .with_timezone(&chrono::Utc);
+            q = q.filter(db_entities::sessions::Column::LastActiveAt.lt(t));
+        }
+        let rows = q
+            .order_by_desc(db_entities::sessions::Column::LastActiveAt)
+            .limit(limit)
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(rows.into_iter().map(to_dto).collect())
     }
 
     /// 列表分页：覆盖索引扫描，零 events 访问（§2.3）；last_active_at < before 增量翻页。

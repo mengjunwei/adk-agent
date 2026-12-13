@@ -55,12 +55,17 @@ async fn login_token(app: &axum::Router) -> String {
     )
 }
 
-async fn create_session(app: &axum::Router, token: &str, title: &str) -> String {
+async fn create_session(
+    app: &axum::Router,
+    team: uuid::Uuid,
+    token: &str,
+    title: &str,
+) -> String {
     let resp = send(
         app,
         json_req(
             Method::POST,
-            "/api/sessions",
+            &format!("/api/teams/{team}/sessions"),
             Some(token),
             &format!(r#"{{"title":"{title}"}}"#),
         ),
@@ -95,10 +100,10 @@ async fn read_sse(resp: axum::response::Response) -> Vec<(String, serde_json::Va
 /// 无活跃 run：运行态查询落 running=false，恢复订阅空流立即 EOF（零帧，不挂死）。
 #[tokio::test]
 async fn no_active_run_status_false_and_stream_ends_immediately() {
-    let (st, _tenant) = http_api::test_support::minimal_state().await;
+    let (st, _tenant, team_var) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st);
     let token = login_token(&app).await;
-    let sid = create_session(&app, &token, "stream-idle").await;
+    let sid = create_session(&app, team_var, &token, "stream-idle").await;
 
     // 运行态查询：无活跃 run → {running: false}（无 runId 字段）
     let resp = send(
@@ -139,10 +144,10 @@ async fn no_active_run_status_false_and_stream_ends_immediately() {
 /// 清理——清后运行态回 false、再挂恢复订阅立即 EOF（防泄漏 + 幂等恢复闭环）。
 #[tokio::test]
 async fn active_run_streams_bus_events_then_finalizes() {
-    let (st, _tenant) = http_api::test_support::minimal_state().await;
+    let (st, _tenant, team_var) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
-    let sid: uuid::Uuid = create_session(&app, &token, "stream-active")
+    let sid: uuid::Uuid = create_session(&app, team_var, &token, "stream-active")
         .await
         .parse()
         .unwrap_or_else(|e| panic!("sid 解析失败: {e}"));
@@ -253,7 +258,7 @@ async fn active_run_streams_bus_events_then_finalizes() {
 /// 鉴权面：无 Bearer 401；跨租户不可见会话 404（防探测口径——ensure_access 同款）。
 #[tokio::test]
 async fn run_endpoints_require_access() {
-    let (st, _tenant) = http_api::test_support::minimal_state().await;
+    let (st, _tenant, _team) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st);
     let token = login_token(&app).await;
     let sid = uuid::Uuid::now_v7();

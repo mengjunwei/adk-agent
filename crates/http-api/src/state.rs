@@ -3,9 +3,6 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::response::Response;
 use std::sync::Arc;
-use util::AppResult;
-use uuid::Uuid;
-
 pub struct Inner {
     pub cfg: config::AppConfig,
     pub db: db_core::Database,
@@ -184,26 +181,3 @@ impl FromRequestParts<AppState> for Auth {
     }
 }
 
-/// 归属判定助手：会话属主本人、持 `session:manage_any`，或持有该会话的授权
-/// （viewer / editor 均可读）。租户管理员经角色链放行，无 is_admin 短路。
-pub async fn can_access_session(
-    state: &AppState,
-    p: &authn::AuthPrincipal,
-    owner: Uuid,
-    session_id: Uuid,
-) -> AppResult<bool> {
-    if p.user_id == owner {
-        return Ok(true);
-    }
-    if state
-        .authz
-        .has_perm_in_tenant(p.tenant_id, p.user_id, authz::perms::SESSION_MANAGE_ANY)
-        .await?
-    {
-        return Ok(true);
-    }
-    state
-        .authz
-        .check(p.tenant_id, p.user_id, "session", session_id, "viewer")
-        .await
-}

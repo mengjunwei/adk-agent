@@ -6,9 +6,15 @@ use uuid::Uuid;
 
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id, upload_error_response};
+use crate::context::TeamCtx;
 use crate::state::{AppState, Auth};
 
-pub async fn upload(State(state): State<AppState>, Auth(p): Auth, mut mp: Multipart) -> Response {
+/// 上传（组织基座 Task 4.4：路由 /api/teams/{team_id}/uploads）——归属租户自
+/// 路径团队反查；门控 `session:create`（附件属会话流程）。
+pub async fn upload(State(state): State<AppState>, ctx: TeamCtx, mut mp: Multipart) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::SESSION_CREATE) {
+        return resp;
+    }
     let Some(artifacts) = state.artifacts.clone() else {
         return upload_error_response(util::AppError::Invalid(
             "本节点未装配 attachments 能力".into(),
@@ -28,7 +34,7 @@ pub async fn upload(State(state): State<AppState>, Auth(p): Auth, mut mp: Multip
             }
         };
         return match artifacts
-            .store(p.tenant_id, p.user_id, None, &filename, data)
+            .store(ctx.tenant_id, ctx.principal.user_id, None, &filename, data)
             .await
         {
             Ok(dto) => ok_json(dto),
@@ -48,7 +54,7 @@ pub async fn get_file(
             "本节点未装配 attachments 能力".into(),
         ));
     };
-    match artifacts.read(p.tenant_id, p.user_id, p.is_admin, id).await {
+    match artifacts.read(p.user_id, p.is_platform_admin, id).await {
         Ok((bytes, mime)) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
             if let Ok(v) = mime.parse() {

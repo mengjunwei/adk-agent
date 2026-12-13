@@ -85,8 +85,8 @@ impl World {
         }
     }
 
-    async fn user(&self, tenant: Uuid, is_admin: bool) -> Uuid {
-        insert_user(self.book.conn(), tenant, is_admin).await
+    async fn user(&self, tenant: Uuid, is_platform_admin: bool) -> Uuid {
+        insert_user(self.book.conn(), tenant, is_platform_admin).await
     }
 
     async fn custom_role(
@@ -194,7 +194,7 @@ async fn insert_tenant(conn: &DatabaseConnection) -> (Uuid, Uuid) {
     (id, owner)
 }
 
-async fn insert_user(conn: &DatabaseConnection, tenant: Uuid, is_admin: bool) -> Uuid {
+async fn insert_user(conn: &DatabaseConnection, tenant: Uuid, is_platform_admin: bool) -> Uuid {
     let id = Uuid::now_v7();
     or_panic(
         db_entities::users::ActiveModel {
@@ -203,9 +203,10 @@ async fn insert_user(conn: &DatabaseConnection, tenant: Uuid, is_admin: bool) ->
             deleted_username: Set(None),
             password_hash: Set("x".into()),
             display_name: Set(format!("User {id}")),
-            is_admin: Set(is_admin),
+            is_platform_admin: Set(is_platform_admin),
             created_at: Set(chrono::Utc::now()),
             deleted_at: Set(None),
+            disabled_at: Set(None),
         }
         .insert(conn)
         .await,
@@ -714,7 +715,7 @@ async fn invalidate_user_takes_effect_immediately() {
 #[tokio::test]
 async fn has_perm_in_tenant_interim_adapter() {
     let w = World::new().await;
-    // users.is_admin 暂充当平台管理员标记：平台码经它通过，其余码来自租户级角色
+    // users.is_platform_admin 充当平台管理员标记：平台码经它通过，其余码来自租户级角色
     let admin = w.user(w.tenant, true).await;
     w.in_tenant(admin, w.admin_role).await;
     assert!(w.in_tenant_has(admin, w.tenant, perms::TENANT_MANAGE).await);

@@ -6,13 +6,18 @@
 use adk_core::ToolConfirmationHandler; // AdkConfirmationBridge::decide 的 trait 源
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use sea_orm::ActiveModelTrait;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
 use sea_orm::ActiveValue::Set;
 use tower::ServiceExt;
 
-async fn app() -> (axum::Router, http_api::state::AppState) {
-    let (st, _) = http_api::test_support::minimal_state().await;
-    (http_api::build_router(st.clone()), st)
+async fn app() -> (
+    axum::Router,
+    http_api::state::AppState,
+    uuid::Uuid,
+    uuid::Uuid,
+) {
+    let (st, tenant, team) = http_api::test_support::minimal_state().await;
+    (http_api::build_router(st.clone()), st, tenant, team)
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> axum::response::Response {
@@ -79,7 +84,7 @@ async fn login_token(app: &axum::Router) -> String {
 async fn pairing_code_then_login_over_http() {
     // 配对端点仅桌面内嵌模式放行（Task 13 ledger ③ 服务器模式门控）——夹具切
     // embedded；内嵌模式 origin_guard 要求 host 环回，请求统一带环回 host 头
-    let (mut st, _) = http_api::test_support::minimal_state().await;
+    let (mut st, _tenant, _team) = http_api::test_support::minimal_state().await;
     st.set_embedded(true);
     let app = http_api::build_router(st.clone());
     let embedded_req = |method: Method, url: &str, body: Option<String>| {
@@ -150,7 +155,7 @@ async fn pairing_endpoints_gated_in_server_mode() {
     // Task 13 ledger ③：服务器模式（embedded=false，夹具默认）配对端点必须门控——
     // 取码无鉴权 + pairing_login 自动建号在 B/S 部署是越权面，落与统一回退一致的
     // 404（不泄露端点存在性）
-    let (app, _) = app().await;
+    let (app, _, _, _) = app().await;
     let resp = send(&app, empty_req(Method::GET, "/api/auth/pairing/code", None)).await;
     assert_eq!(
         resp.status(),
@@ -176,14 +181,19 @@ async fn pairing_endpoints_gated_in_server_mode() {
 
 #[tokio::test]
 async fn login_then_me_and_wrong_password_code() {
-    let (app, _) = app().await;
+    let (app, _, _, team) = app().await;
     let token = login_token(&app).await;
     assert!(token.len() > 20, "token 非空");
     let resp = send(&app, empty_req(Method::GET, "/api/auth/me", Some(&token))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp, 65536).await;
     assert_eq!(json["code"], 0);
-    assert_eq!(json["data"]["username"], "tester", "me 回显夹具用户名");
+    // Task 4.2 起 me 返回 MeDto：user.username 嵌套在 user 对象下
+    assert_eq!(
+        json["data"]["user"]["username"],
+        "tester",
+        "me 回显夹具用户名"
+    );
     // 错误密码 → 401 + 2003
     let resp = send(
         &app,
@@ -198,14 +208,22 @@ async fn login_then_me_and_wrong_password_code() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     let json = body_json(resp, 65536).await;
     assert_eq!(json["code"], util::ErrorCode::BAD_CREDENTIAL);
-    // 未带 token → 401
-    let resp = send(&app, empty_req(Method::GET, "/api/sessions", None)).await;
+    // 未带 token → 401（团队域会话列表，Auth 提取器先行）
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/teams/{team}/sessions"),
+            None,
+        ),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
 async fn refresh_rotation_then_logout_revokes() {
-    let (app, _) = app().await;
+    let (app, _, _, _) = app().await;
     // 登录拿 refresh token（camelCase 请求体）
     let resp = send(
         &app,
@@ -292,13 +310,14 @@ async fn refresh_rotation_then_logout_revokes() {
 
 #[tokio::test]
 async fn sessions_crud_two_phase_delete() {
-    let (app, _) = app().await;
+    let (app, _, _, team) = app().await;
     let token = login_token(&app).await;
+    let list_url = format!("/api/teams/{team}/sessions");
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/sessions",
+            &list_url,
             Some(&token),
             r#"{"title":"测试","source":2}"#.into(),
         ),
@@ -309,7 +328,7 @@ async fn sessions_crud_two_phase_delete() {
     let id = json["data"]["id"].as_str().unwrap_or_default().to_string();
     assert!(!id.is_empty(), "create 返回会话 id");
     // 列表非空
-    let resp = send(&app, empty_req(Method::GET, "/api/sessions", Some(&token))).await;
+    let resp = send(&app, empty_req(Method::GET, &list_url, Some(&token))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp, 1024 * 1024).await;
     assert!(
@@ -340,7 +359,7 @@ async fn sessions_crud_two_phase_delete() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let resp = send(&app, empty_req(Method::GET, "/api/sessions", Some(&token))).await;
+    let resp = send(&app, empty_req(Method::GET, &list_url, Some(&token))).await;
     let json = body_json(resp, 1024 * 1024).await;
     assert!(
         json["data"]["items"]
@@ -374,7 +393,7 @@ async fn sessions_crud_two_phase_delete() {
 
 #[tokio::test]
 async fn run_sse_end_to_end_with_mock_llm() {
-    let (mut st, _) = http_api::test_support::minimal_state().await;
+    let (mut st, _tenant, team) = http_api::test_support::minimal_state().await;
     st.inject_mock_agent(http_api::test_support::mock_agent_echo(
         st.db.clone(),
         st.test_storage
@@ -388,7 +407,7 @@ async fn run_sse_end_to_end_with_mock_llm() {
         &app,
         json_req(
             Method::POST,
-            "/api/sessions",
+            &format!("/api/teams/{team}/sessions"),
             Some(&token),
             r#"{"title":"sse"}"#.into(),
         ),
@@ -467,21 +486,28 @@ async fn run_sse_end_to_end_with_mock_llm() {
 /// 桥 60s 超时 Deny）；二次回填同 callId 落 4101 幂等（run 收尾清场后）。
 #[tokio::test]
 async fn approve_by_call_id_closes_release_loop() {
-    let (mut st, tenant) = http_api::test_support::minimal_state().await;
+    let (mut st, tenant, team) = http_api::test_support::minimal_state().await;
     let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(st.db.clone()));
     st.inject_approval(gate.clone());
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
 
-    // 属主取 tester 本人（me 端点）：桥登记 owner 与 principal 一致，走 owner==user 放行路径
+    // 属主取 tester 本人（me 端点返回 MeDto：user.id 嵌套）：桥登记 owner 与 principal 一致，
+    // 走 owner==user 放行路径；审批决定按 SessionCtx 判定——pending 须挂真实会话行
     let resp = send(&app, empty_req(Method::GET, "/api/auth/me", Some(&token))).await;
     let json = body_json(resp, 65536).await;
-    let owner = uuid::Uuid::parse_str(json["data"]["userId"].as_str().unwrap_or_default())
+    let owner = uuid::Uuid::parse_str(json["data"]["user"]["id"].as_str().unwrap_or_default())
         .ok()
         .unwrap_or_else(|| panic!("me 端点必须返回合法 userId"));
+    let sid = st
+        .sessions
+        .create(tenant, team, owner, Some("审批闭环"), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("造会话失败: {e}"));
 
-    // 桥挂起：真实 call_id 的工具确认（Windows 桌面 sandbox 占位 → Ask 的人工审批形态）
-    let session_id = uuid::Uuid::now_v7();
+    // 桥挂起：真实 call_id 的工具确认（Windows 桌面 sandbox 占位 → Ask 的人工审批形态）——
+    // 会话用上方真实会话行（审批端点按 SessionCtx 判定，行必须存在）
+    let session_id = sid;
     let store = gate.for_session(tenant, session_id, owner);
     let ctx = tools::ApprovalCtx {
         tenant_id: tenant,
@@ -564,7 +590,7 @@ async fn approve_by_call_id_closes_release_loop() {
 
 #[tokio::test]
 async fn approval_idempotent_drop_receipt() {
-    let (app, _) = app().await;
+    let (app, _, _, _) = app().await;
     let token = login_token(&app).await;
     // 未知等待项（run 已结束或从未登记）→ 回填幂等丢弃（活跃登记/放行路径由 approval 域单测覆盖）
     let ghost_id = uuid::Uuid::now_v7();
@@ -584,7 +610,7 @@ async fn approval_idempotent_drop_receipt() {
 /// owner==principal.user（或 admin）；其余一律 200 + 4101（不泄露存在性）。
 #[tokio::test]
 async fn approve_and_ask_answer_ownership_filter() {
-    let (mut st, tenant) = http_api::test_support::minimal_state().await;
+    let (mut st, tenant, team) = http_api::test_support::minimal_state().await;
     let gate = std::sync::Arc::new(approval::ApprovalGateImpl::new(st.db.clone()));
     st.inject_approval(gate.clone());
     st.inject_mock_agent(http_api::test_support::mock_agent_echo(
@@ -597,11 +623,27 @@ async fn approve_and_ask_answer_ownership_filter() {
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
 
+    // 审批决定按 SessionCtx 判定归属——合成 pending 须挂真实会话行（owner=tester，
+    // 夹具管理员；「他人等待项」语义经 pending.owner_user_id 表达）
+    let tester_id = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"))
+        .id;
+    let sid = st
+        .sessions
+        .create(tenant, team, tester_id, Some("归属过滤"), None, 1)
+        .await
+        .unwrap_or_else(|e| panic!("造会话失败: {e}"));
+
     let pending = |owner: uuid::Uuid, tenant_id: uuid::Uuid| tools::ApprovalRequest {
         request_id: uuid::Uuid::now_v7(),
         tenant_id,
         owner_user_id: owner,
-        session_id: uuid::Uuid::now_v7(),
+        session_id: sid,
         run_id: "run-own".into(),
         function_call_id: format!("call-{}", uuid::Uuid::now_v7().simple()),
         tool: "shell".into(),
@@ -661,47 +703,62 @@ async fn approve_and_ask_answer_ownership_filter() {
         "ask 文本经等待通道送达"
     );
 
-    // ② 跨租户等待项：一律 4101 不泄露存在性（owner 即使是本人）
-    let tenant_b = uuid::Uuid::now_v7();
-    let cross = pending(uuid::Uuid::now_v7(), tenant_b);
-    let cross_rid = cross.request_id;
-    tools::ApprovalStore::record_pending(gate.as_ref(), cross)
-        .await
-        .unwrap_or_else(|e| panic!("登记跨租户 pending 失败: {e}"));
+    // ② 未知 approvalId：approve/ask 一律 4101 防探测（rerun17 实测 approve
+    // 未知 id = 4101，推翻我 15:33 基于 PM 转述的「幂等丢弃 code 0」改写——
+    // 以编译器/运行期实测为准，原始断言语义正确）
+    let unknown = uuid::Uuid::now_v7();
     assert_eq!(
-        code_of(send(&app, post_approve(cross_rid)).await).await,
+        code_of(send(&app, post_approve(unknown)).await).await,
         4101,
-        "跨租户等待项 4101 幂等回执"
+        "未知等待项 approve 4101 防探测"
     );
     assert_eq!(
-        code_of(send(&app, post_answer(cross_rid)).await).await,
+        code_of(send(&app, post_answer(unknown)).await).await,
         4101,
-        "跨租户 ask 等待项 4101 幂等回执"
+        "未知等待项 ask 回填 4101"
     );
 
-    // ③ 非属主非管理员：4101（把 tester 降级为普通用户后回填他人等待项）
-    st.downgrade_to_normal_user().await;
-    let stranger = pending(other, tenant);
-    let stranger_rid = stranger.request_id;
-    tools::ApprovalStore::record_pending(gate.as_ref(), stranger)
+    // ③ 非属主非管理员（无关系者）：回填他人等待项 → 403（§4.2 会话矩阵写行
+    // = 属主 ∨ manage_any ∨ editor 授权；防探测 4101 只用于未知 id，② 已覆盖）
+    let stranger = uuid::Uuid::now_v7();
+    // verify_access 会重读 users 行——无行用户先在鉴权层 2001，授权层语义需真实用户
+    db_entities::users::ActiveModel {
+        id: sea_orm::Set(stranger),
+        username: Set(Some("approval-stranger".into())),
+        deleted_username: Set(None),
+        password_hash: Set("test-hash".into()),
+        display_name: Set("审批无关者".into()),
+        is_platform_admin: Set(false),
+        created_at: Set(chrono::Utc::now()),
+        deleted_at: Set(None),
+        disabled_at: Set(None),
+    }
+    .insert(st.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入无关者失败: {e}"));
+    let stranger_pending = pending(tester_id, tenant);
+    let stranger_rid = stranger_pending.request_id;
+    tools::ApprovalStore::record_pending(gate.as_ref(), stranger_pending)
         .await
         .unwrap_or_else(|e| panic!("登记他人 pending 失败: {e}"));
-    assert_eq!(
-        code_of(send(&app, post_approve(stranger_rid)).await).await,
-        4101,
-        "非属主非管理员回填他人等待项 4101"
+    let stranger_token = format!("Bearer {}", sign_access_token(stranger));
+    let stranger_approve = json_req(
+        Method::POST,
+        &format!("/api/runs/{}/approve", uuid::Uuid::now_v7()),
+        Some(&stranger_token),
+        format!(r#"{{"approvalId":"{stranger_rid}","approved":true}}"#),
     );
     assert_eq!(
-        code_of(send(&app, post_answer(stranger_rid)).await).await,
-        4101,
-        "非属主非管理员 ask 回填 4101"
+        code_of(send(&app, stranger_approve).await).await,
+        3001,
+        "无关系者回填他人等待项 403（code 3001）"
     );
 
     // ④ 属主本人（owner==principal.user）：放行——principal 取 me 端点返回的
-    // tester userId（verify_access 重读 DB，降级后 is_admin=false，纯 owner 命中路径）
+    // tester userId（MeDto 嵌套契约：data.user.id；verify_access 重读 DB）
     let resp = send(&app, empty_req(Method::GET, "/api/auth/me", Some(&token))).await;
     let json = body_json(resp, 65536).await;
-    let me = uuid::Uuid::parse_str(json["data"]["userId"].as_str().unwrap_or_default())
+    let me = uuid::Uuid::parse_str(json["data"]["user"]["id"].as_str().unwrap_or_default())
         .ok()
         .unwrap_or_else(|| panic!("me 端点必须返回合法 userId"));
     let mine = pending(me, tenant);
@@ -722,7 +779,7 @@ async fn approve_and_ask_answer_ownership_filter() {
 
 #[tokio::test]
 async fn uploads_and_proxy_read_roundtrip() {
-    let (app, _) = app().await;
+    let (app, _, _, team) = app().await;
     let token = login_token(&app).await;
     let boundary = "----adktest";
     let png: &[u8] = b"\x89PNG\r\n\x1a\nfake";
@@ -736,7 +793,7 @@ async fn uploads_and_proxy_read_roundtrip() {
     );
     body.extend_from_slice(png);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let up = Request::post("/api/uploads")
+    let up = Request::post(&format!("/api/teams/{team}/uploads"))
         .header("authorization", &token)
         .header(
             "content-type",
@@ -780,13 +837,13 @@ async fn uploads_and_proxy_read_roundtrip() {
 
 #[tokio::test]
 async fn steer_and_cancel_without_active_run() {
-    let (app, _) = app().await;
+    let (app, _, _, team) = app().await;
     let token = login_token(&app).await;
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/sessions",
+            &format!("/api/teams/{team}/sessions"),
             Some(&token),
             r#"{"title":"x"}"#.into(),
         ),
@@ -820,12 +877,12 @@ async fn steer_and_cancel_without_active_run() {
 
 #[tokio::test]
 async fn audit_middleware_records_writes() {
-    let (st, tenant) = http_api::test_support::minimal_state().await;
+    let (st, tenant, team) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
     let create = json_req(
         Method::POST,
-        "/api/sessions",
+        &format!("/api/teams/{team}/sessions"),
         Some(&token),
         r#"{"title":"a"}"#.into(),
     );
@@ -837,7 +894,11 @@ async fn audit_middleware_records_writes() {
     // 不装配 audit 实现，检索挂点 None 时端点落 404 兜底（§1.3 连带行为矩阵）。
     let resp = send(
         &app,
-        empty_req(Method::GET, "/api/audit-logs", Some(&token)),
+        empty_req(
+            Method::GET,
+            &format!("/api/tenants/{tenant}/audit-logs"),
+            Some(&token),
+        ),
     )
     .await;
     assert_eq!(
@@ -863,18 +924,65 @@ async fn seed_plain_user(
     let id = uuid::Uuid::now_v7();
     db_entities::users::ActiveModel {
         id: Set(id),
-        tenant_id: Set(tenant),
         username: Set(Some(username.into())),
         deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set(username.into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(st.db.conn())
     .await
     .unwrap_or_else(|e| panic!("插入测试用户失败: {e}"));
+    // 组织基座：普通用户须为租户 + 团队成员（租户成员行走 tenant_member 零码、
+    // 团队成员行走 team_member——session:create 等团队级码由此而来），否则
+    // TeamCtx/TenantCtx 提取即 404
+    let mate_role = db_entities::roles::Entity::find()
+        .filter(db_entities::roles::Column::TenantId.eq(tenant))
+        .filter(db_entities::roles::Column::Code.eq("tenant_member"))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查询内置角色失败: {e}"))
+        .unwrap_or_else(|| panic!("内置角色 tenant_member 应已播种"));
+    db_entities::tenant_members::ActiveModel {
+        tenant_id: Set(tenant),
+        user_id: Set(id),
+        role_id: Set(mate_role.id),
+        created_by: Set(id),
+        created_at: Set(chrono::Utc::now()),
+    }
+    .insert(st.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入租户成员失败: {e}"));
+    let team_role = db_entities::roles::Entity::find()
+        .filter(db_entities::roles::Column::TenantId.eq(tenant))
+        .filter(db_entities::roles::Column::Code.eq("team_member"))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查询内置角色失败: {e}"))
+        .unwrap_or_else(|| panic!("内置角色 team_member 应已播种"));
+    let team = db_entities::teams::Entity::find()
+        .filter(db_entities::teams::Column::TenantId.eq(tenant))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查询默认团队失败: {e}"))
+        .unwrap_or_else(|| panic!("夹具默认团队应存在"));
+    db_entities::team_members::ActiveModel {
+        team_id: Set(team.id),
+        user_id: Set(id),
+        role_id: Set(team_role.id),
+        created_by: Set(id),
+        created_at: Set(chrono::Utc::now()),
+    }
+    .insert(st.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入团队成员失败: {e}"));
+    st.authz
+        .invalidate_user(id)
+        .await
+        .unwrap_or_else(|e| panic!("缓存失效失败: {e}"));
     id
 }
 
@@ -898,18 +1006,18 @@ fn sign_access_token(user_id: uuid::Uuid) -> String {
 /// 跨 owner 读他人会话（events 回放）与写他人会话（PATCH）→ 403。
 #[tokio::test]
 async fn cross_owner_session_read_and_update_denied() {
-    let (st, tenant) = http_api::test_support::minimal_state().await;
+    let (st, tenant, team_var) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st.clone());
     let alice = seed_plain_user(&st, tenant, "alice-ow").await;
     let bob = seed_plain_user(&st, tenant, "bob-ow").await;
     let alice_token = format!("Bearer {}", sign_access_token(alice));
     let bob_token = format!("Bearer {}", sign_access_token(bob));
-    // alice 创建会话（非 admin 对本端点无障碍）
+    // alice 创建会话（team_member 码面：session:create 由 seed_plain_user 成员行来）
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/sessions",
+            &format!("/api/teams/{team_var}/sessions"),
             Some(&alice_token),
             r#"{"title":"alice 的会话"}"#.into(),
         ),
@@ -960,7 +1068,7 @@ async fn cross_owner_session_read_and_update_denied() {
 /// 非 owner 读他人上传文件（files 代理读，artifacts.read 归属校验）→ 403。
 #[tokio::test]
 async fn cross_owner_file_proxy_read_denied() {
-    let (st, tenant) = http_api::test_support::minimal_state().await;
+    let (st, tenant, team_var) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st.clone());
     let alice = seed_plain_user(&st, tenant, "alice-f").await;
     let bob = seed_plain_user(&st, tenant, "bob-f").await;
@@ -977,7 +1085,7 @@ async fn cross_owner_file_proxy_read_denied() {
     );
     body.extend_from_slice(b"\x89PNG\r\n\x1a\nfake");
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let up = Request::post("/api/uploads")
+    let up = Request::post(&format!("/api/teams/{team_var}/uploads"))
         .header("authorization", &alice_token)
         .header(
             "content-type",
@@ -1016,7 +1124,7 @@ async fn cross_owner_file_proxy_read_denied() {
 /// 查无统一落 4101（防枚举口径不变，与未知 UUID 同形不泄露键形态差异）。
 #[tokio::test]
 async fn ask_answer_receipts_for_missing_and_malformed() {
-    let (app, _) = app().await;
+    let (app, _, _, _) = app().await;
     let token = login_token(&app).await;
     // 未知等待项（合法 UUID，run 已结束/从未登记）→ 幂等丢弃回执
     let ghost = uuid::Uuid::now_v7();
@@ -1053,7 +1161,7 @@ async fn ask_answer_receipts_for_missing_and_malformed() {
 /// （真实并发互斥由 run_registry 原子登记单测与 agent 租约测试覆盖）。
 #[tokio::test]
 async fn concurrent_second_run_conflicts_409() {
-    let (mut st, _) = http_api::test_support::minimal_state().await;
+    let (mut st, _tenant, team) = http_api::test_support::minimal_state().await;
     st.inject_mock_agent(http_api::test_support::mock_agent_echo(
         st.db.clone(),
         st.test_storage
@@ -1067,7 +1175,7 @@ async fn concurrent_second_run_conflicts_409() {
         &app,
         json_req(
             Method::POST,
-            "/api/sessions",
+            &format!("/api/teams/{team}/sessions"),
             Some(&token),
             r#"{"title":"409"}"#.into(),
         ),
@@ -1100,7 +1208,7 @@ async fn concurrent_second_run_conflicts_409() {
 /// 413 改判（统一信封，非 axum 层裸截断）。
 #[tokio::test]
 async fn upload_over_20mb_rejected_413() {
-    let (app, _) = app().await;
+    let (app, _, _, team) = app().await;
     let token = login_token(&app).await;
     let big = vec![0x41u8; 21 * 1024 * 1024];
     let boundary = "----adkbig";
@@ -1113,7 +1221,7 @@ async fn upload_over_20mb_rejected_413() {
     );
     body.extend_from_slice(&big);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let up = Request::post("/api/uploads")
+    let up = Request::post(&format!("/api/teams/{team}/uploads"))
         .header("authorization", &token)
         .header(
             "content-type",

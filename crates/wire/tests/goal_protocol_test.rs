@@ -78,9 +78,10 @@ fn goal_snapshot_roundtrip() {
 
 #[test]
 fn protocol_version_bumped() {
-    // 计数 6（running 状态链 subagent_running 变体 bump v6；后端联动批 6
-    // ApprovalResolved 变体 bump v5、subagent P3 Task 4 三变体 bump v4——
-    // "加变体必 bump"习惯锚点逐轮同步）
-    assert_eq!(wire::PROTOCOL_VERSION, 6u32, "加变体必须 bump 协议版本");
+    // 计数 7（组织与权限基座 Task 4.2：MeDto/TenantDto/TeamDto 等组织权限 DTO
+    // 组 + SessionDto 四字段 → v7；前链：running 状态链 subagent_running v6、
+    // ApprovalResolved v5、subagent P3 Task 4 三变体 v4——"加变体必 bump"
+    // 习惯锚点逐轮同步）
+    assert_eq!(wire::PROTOCOL_VERSION, 7u32, "加变体必须 bump 协议版本");
     assert_eq!(wire::CAPABILITY_GOAL, "goal", "capabilities 能力名常量");
 }

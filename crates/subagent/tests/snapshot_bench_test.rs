@@ -96,11 +96,10 @@ async fn fixture() -> Fixture {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(user)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("bench-user".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("基准用户".into())),

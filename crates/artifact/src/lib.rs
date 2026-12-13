@@ -148,20 +148,20 @@ impl ArtifactService {
     }
 
     /// 归属校验代理读：属主或管理员；读路径按 digest 校验（§3.4 残余风险兜底）。
+    /// 读附件（组织基座 Task 4.1 用户全局化：attachments 行自携租户归属，id 全局
+    /// 唯一寻址——租户过滤移除；属主或平台管理员放行不变）。
     pub async fn read(
         &self,
-        tenant_id: Uuid,
         requester: Uuid,
-        is_admin: bool,
+        is_platform_admin: bool,
         attachment_id: Uuid,
     ) -> AppResult<(Vec<u8>, String)> {
         let m = db_entities::attachments::Entity::find_by_id(attachment_id)
-            .filter(db_entities::attachments::Column::TenantId.eq(tenant_id))
             .one(self.db.conn())
             .await
             .map_err(db_err)?
             .ok_or(AppError::NotFound)?;
-        if m.owner_user_id != requester && !is_admin {
+        if m.owner_user_id != requester && !is_platform_admin {
             return Err(AppError::Forbidden);
         }
         let bytes = self.storage.get(&m.object_key).await?.to_vec(); // ObjectStorage::get 返回 Bytes

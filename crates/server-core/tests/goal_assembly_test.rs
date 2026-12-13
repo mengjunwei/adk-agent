@@ -126,14 +126,14 @@ async fn seed_default_model(db: &db_core::Database, tenant: Uuid, master: &[u8; 
     let owner = Uuid::now_v7();
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("goal-asm-u-{owner}"))),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("goal-asm-owner".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await
@@ -325,11 +325,10 @@ async fn goal_enabled_worker_drains_enqueued_run() {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(owner)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("goal-asm-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("goal 装配测试用户".into())),
@@ -604,11 +603,10 @@ async fn two_workers_claim_concurrently_single_winner() {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(owner)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("goal-asm-multi-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("goal 多 worker 测试用户".into())),
@@ -903,11 +901,10 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(owner)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("goal-asm-fwd-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("goal 转发测试用户".into())),

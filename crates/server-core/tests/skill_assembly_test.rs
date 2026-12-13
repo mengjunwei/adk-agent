@@ -127,14 +127,14 @@ async fn seed_org(db: &db_core::Database) -> (Uuid, Uuid, Uuid) {
     .unwrap_or_else(|e| panic!("造租户行失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("skill-asm-u-{owner}"))),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("skill-asm-owner".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(now),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await
@@ -420,8 +420,10 @@ async fn enabled_section_wires_all_three() {
         body.contains("\"skill\""),
         "enabled 时 capabilities 上报 skill：{body}"
     );
-    // 管理面路由挂载：无 token → 401（Auth 鉴权先于挂点检查——路由存在即可证）
-    let (skills_status, skills_body) = http_get(handle.addr, "/api/skills").await;
+    // 管理面路由挂载：无 token → 401（Auth 鉴权先于挂点检查——路由存在即可证；
+    // 组织基座起管理面在团队域路径下）
+    let (skills_status, skills_body) =
+        http_get(handle.addr, "/api/teams/00000000-0000-0000-0000-000000000000/skills").await;
     assert_eq!(
         skills_status, 401,
         "管理路由应挂载（鉴权先行）：{skills_body}"

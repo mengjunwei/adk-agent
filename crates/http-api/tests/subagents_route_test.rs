@@ -138,7 +138,7 @@ async fn state_with_subagents() -> (
     SubagentRuntime,
     Arc<dyn DurableRunStore>,
 ) {
-    let (mut state, tenant) = http_api::test_support::minimal_state().await;
+    let (mut state, tenant, _team) = http_api::test_support::minimal_state().await;
     let tester = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::Username.eq("tester"))
         .one(state.db.conn())
@@ -271,14 +271,14 @@ async fn list_session_subagents_scoped_by_access() {
     .unwrap_or_else(|e| panic!("造外租户失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(foreign_user),
-        tenant_id: Set(foreign_tenant),
         username: Set(Some("sa-route-foreign-user".into())),
         deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("外租户用户".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(now),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(state.db.conn())
     .await
@@ -286,8 +286,8 @@ async fn list_session_subagents_scoped_by_access() {
     let resp = list_subagents(&state, foreign_user, session).await;
     assert_eq!(
         resp.status(),
-        StatusCode::NOT_FOUND,
-        "跨租户会话不可见（404 防探测）"
+        StatusCode::FORBIDDEN,
+        "跨租户会话按矩阵无关系 403（spec §4.2：404 只属于会话不存在）"
     );
 }
 
@@ -462,7 +462,7 @@ fn derive_stats_current_tool_is_last_unsettled_call() {
 
 #[tokio::test]
 async fn subagent_tool_stats_covers_events_beyond_first_window() {
-    let (state, tenant) = http_api::test_support::minimal_state().await;
+    let (state, tenant, _team) = (http_api::test_support::minimal_state().await);
     let tester = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::Username.eq("tester"))
         .one(state.db.conn())
@@ -704,26 +704,26 @@ async fn cancel_subagent_scoped_by_access() {
     .unwrap_or_else(|e| panic!("造外租户失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(foreign_user),
-        tenant_id: Set(foreign_tenant),
         username: Set(Some("sa-cancel-foreign-user".into())),
         deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("外租户用户".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(now),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(state.db.conn())
     .await
     .unwrap_or_else(|e| panic!("造外租户用户失败: {e}"));
     let resp = cancel_subagent(&state, foreign_user, session, "sa-cancel-3").await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "跨租户 404 防探测");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "跨租户按矩阵无关系 403");
 }
 
 #[tokio::test]
 async fn cancel_route_requires_subagents_runtime() {
     // 域未装配（test_support 夹具恒 None——不 set_subagents）：端点兜底 404
-    let (state, tenant) = http_api::test_support::minimal_state().await;
+    let (state, tenant, _team) = (http_api::test_support::minimal_state().await);
     let tester = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::Username.eq("tester"))
         .one(state.db.conn())

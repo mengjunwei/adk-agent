@@ -216,11 +216,10 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(owner)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("goal-d9-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("goal 双租约划界测试用户".into())),

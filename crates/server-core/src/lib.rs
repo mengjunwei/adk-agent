@@ -4364,14 +4364,17 @@ mod tests {
     async fn seed_user(db: &db_core::Database, tenant: uuid::Uuid, user: uuid::Uuid) {
         db_entities::users::ActiveModel {
             id: sea_orm::Set(user),
-            tenant_id: sea_orm::Set(tenant),
-            username: sea_orm::Set(Some(format!("tester-{}", uuid::Uuid::now_v7().simple()))),
+            username: sea_orm::Set(Some(format!(
+                "tester-{}",
+                uuid::Uuid::now_v7().simple()
+            ))),
             deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("test-only".into()),
             display_name: sea_orm::Set("测试用户".into()),
-            is_admin: sea_orm::Set(false),
+            is_platform_admin: sea_orm::Set(false),
             created_at: sea_orm::Set(chrono::Utc::now()),
             deleted_at: sea_orm::Set(None),
+            disabled_at: sea_orm::Set(None),
         }
         .insert(db.conn())
         .await
@@ -4786,14 +4789,14 @@ mod tests {
         .unwrap_or_else(|e| panic!("seed tenants 失败：{e}"));
         db_entities::users::ActiveModel {
             id: sea_orm::Set(owner),
-            tenant_id: sea_orm::Set(tenant),
             username: sea_orm::Set(Some("probe".into())),
             deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("test-only".into()),
             display_name: sea_orm::Set("探针".into()),
-            is_admin: sea_orm::Set(true),
+            is_platform_admin: sea_orm::Set(true),
             created_at: sea_orm::Set(chrono::Utc::now()),
             deleted_at: sea_orm::Set(None),
+            disabled_at: sea_orm::Set(None),
         }
         .insert(db.conn())
         .await
@@ -5151,11 +5154,11 @@ mod tests {
                 ],
             ),
             (
-                "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                // users 全局化（Task 4.1）：无 tenant_id 列，disabled_at 可空
+                "INSERT INTO users (id, username, password_hash, display_name, is_platform_admin, created_at) \
+                 VALUES (?, ?, ?, ?, 0, ?)",
                 vec![
                     sea_orm::Value::Uuid(Some(owner)),
-                    sea_orm::Value::Uuid(Some(tenant)),
                     sea_orm::Value::String(Some("progress-push-tester".into())),
                     sea_orm::Value::String(Some("hash".into())),
                     sea_orm::Value::String(Some("运行期推送测试用户".into())),
@@ -5484,11 +5487,11 @@ mod tests {
                 ],
             ),
             (
-                "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                // users 全局化（Task 4.1）：无 tenant_id 列，disabled_at 可空
+                "INSERT INTO users (id, username, password_hash, display_name, is_platform_admin, created_at) \
+                 VALUES (?, ?, ?, ?, 0, ?)",
                 vec![
                     sea_orm::Value::Uuid(Some(owner)),
-                    sea_orm::Value::Uuid(Some(tenant)),
                     sea_orm::Value::String(Some("artifact-bridge-tester".into())),
                     sea_orm::Value::String(Some("hash".into())),
                     sea_orm::Value::String(Some("产物桥测试用户".into())),

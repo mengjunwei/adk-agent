@@ -1,15 +1,16 @@
 //! 会话端点：CRUD + 两段式删除 + 增量游标回放。
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use sea_orm::ColumnTrait;
 use sea_orm::EntityTrait;
 use sea_orm::QueryFilter;
+use sea_orm::ColumnTrait;
 use uuid::Uuid;
 use wire::dto::SessionPatch;
 
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::state::{AppState, Auth, can_access_session};
+use crate::context::load_session_ctx;
+use crate::state::AppState;
 
 #[derive(serde::Deserialize, Default)]
 pub struct ListQuery {
@@ -18,22 +19,41 @@ pub struct ListQuery {
     pub before: Option<String>,
 }
 
+/// 团队域列表（组织基座 Task 4.4：路由 /api/teams/{team_id}/sessions）——
+/// 持 `session:manage_any` 可看全团队，否则仅本人会话。
 pub async fn list(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: crate::context::TeamCtx,
     Query(q): Query<ListQuery>,
 ) -> Response {
-    // 持 session:manage_any 可看全租户会话（过渡：团队路由上线后收窄为本团队）
-    let manage_any = !q.mine_only.unwrap_or(false)
-        && state
-            .authz
-            .has_perm_in_tenant(p.tenant_id, p.user_id, authz::perms::SESSION_MANAGE_ANY)
-            .await
-            .unwrap_or(false);
-    let owner = if manage_any { None } else { Some(p.user_id) };
+    // C3 终裁（PM，spec §4.2 为唯一依据）：列表 = 纯成员语义——TeamCtx 提取成功
+    // 即可列（自己的 ∪ 被授权的 ∪ manage_any 全团队）；session:create 只守新建
+    // 与上传；成员侧列表无 403 分支，非成员/不存在/已归档一律 404 防探测。
+    // mine_only=true 恒严格本人。
+    let mine_only = q.mine_only.unwrap_or(false);
+    let manage_any = !mine_only && ctx.perms.contains(authz::perms::SESSION_MANAGE_ANY);
+    let (owner, grant_ids) = if manage_any {
+        (None, Vec::new())
+    } else {
+        let grant_ids = if mine_only {
+            Vec::new()
+        } else {
+            match db_entities::grants::Entity::find()
+                .filter(db_entities::grants::Column::TenantId.eq(ctx.tenant_id))
+                .filter(db_entities::grants::Column::SubjectId.eq(ctx.principal.user_id))
+                .filter(db_entities::grants::Column::ResourceType.eq("session"))
+                .all(state.db.conn())
+                .await
+            {
+                Ok(rows) => rows.into_iter().map(|g| g.resource_id).collect(),
+                Err(e) => return error_response(crate::routes::db_err(e), &new_trace_id()),
+            }
+        };
+        (Some(ctx.principal.user_id), grant_ids)
+    };
     match state
         .sessions
-        .list(p.tenant_id, owner, q.limit.unwrap_or(20).min(100), q.before)
+        .list_for_team(ctx.team_id, owner, grant_ids, q.limit.unwrap_or(20).min(100), q.before)
         .await
     {
         Ok(items) => {
@@ -47,41 +67,48 @@ pub async fn list(
 }
 
 /// phase3 dto 定稿无 CreateSessionRequest：http-api 层最简内联结构。
+/// 契约口径（T1.4 定稿）：camelCase 为主形（modelId），`model_id` 经 alias
+/// 兼容过渡期 snake 形——两种形状都收，杜绝 serde 静默丢字段。
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionCreateBody {
     pub title: Option<String>,
+    #[serde(alias = "model_id")]
     pub model_id: Option<String>,
     pub source: Option<i16>,
 }
 
+/// 新建会话（组织基座 Task 4.4：路由 /api/teams/{team_id}/sessions）——归属
+/// 即路径团队；门控 `session:create`。
 pub async fn create(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: crate::context::TeamCtx,
     axum::Json(body): axum::Json<SessionCreateBody>,
 ) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::SESSION_CREATE) {
+        return resp;
+    }
     let model_id = body
         .model_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok());
-    // 过渡：会话路由迁到 /api/teams/{team_id}/sessions 之前，新会话落在租户的默认团队
-    let team_id = match state.org.default_team_of(p.tenant_id).await {
-        Ok(id) => id,
-        Err(e) => return error_response(e, &new_trace_id()),
-    };
     match state
         .sessions
         .create(
-            p.tenant_id,
-            team_id,
-            p.user_id,
+            ctx.tenant_id,
+            ctx.team_id,
+            ctx.principal.user_id,
             body.title.as_deref(),
             model_id,
             body.source.unwrap_or(1),
         )
         .await
     {
-        Ok(id) => match state.sessions.get(p.tenant_id, id).await {
-            Ok(dto) => ok_json(dto),
+        Ok(id) => match state.sessions.get(ctx.tenant_id, id).await {
+            Ok(mut dto) => {
+                dto.my_relation = "owner".into();
+                ok_json(dto)
+            }
             Err(e) => error_response(e, &new_trace_id()),
         },
         Err(e) => error_response(e, &new_trace_id()),
@@ -93,30 +120,55 @@ pub async fn create(
 /// 加载失败即用户所见"回显不出来"主因之一。鉴权/回读形态对齐 patch 既有口径）。
 pub async fn get_one(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if let Err(resp) = sctx.require_read() {
+        return resp;
     }
-    match state.sessions.get(p.tenant_id, id).await {
-        Ok(dto) => ok_json(dto),
+    match state.sessions.get(sctx.tenant_id, id).await {
+        Ok(mut dto) => {
+            dto.my_relation = relation_tag(sctx.relation).into();
+            ok_json(dto)
+        }
         Err(e) => error_response(e, &new_trace_id()),
+    }
+}
+
+/// SessionRelation → wire my_relation 串（"" = 无关系）。
+fn relation_tag(r: crate::context::SessionRelation) -> &'static str {
+    match r {
+        crate::context::SessionRelation::Owner => "owner",
+        crate::context::SessionRelation::Admin => "admin",
+        crate::context::SessionRelation::Editor => "editor",
+        crate::context::SessionRelation::Viewer => "viewer",
+        crate::context::SessionRelation::None => "",
     }
 }
 
 pub async fn patch(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
     axum::Json(body): axum::Json<SessionPatch>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if let Err(resp) = sctx.require_write() {
+        return resp;
     }
-    match state.sessions.update(p.tenant_id, id, body).await {
-        Ok(()) => match state.sessions.get(p.tenant_id, id).await {
-            Ok(dto) => ok_json(dto),
+    match state.sessions.update(sctx.tenant_id, id, body).await {
+        Ok(()) => match state.sessions.get(sctx.tenant_id, id).await {
+            Ok(mut dto) => {
+                dto.my_relation = relation_tag(sctx.relation).into();
+                ok_json(dto)
+            }
             Err(e) => error_response(e, &new_trace_id()),
         },
         Err(e) => error_response(e, &new_trace_id()),
@@ -126,15 +178,20 @@ pub async fn patch(
 /// 两段式删除：未归档→archive（幂等）；已归档→purge 物理清除。
 pub async fn delete(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    // §4.2 删除 = 属主 ∨ `session:manage_any`（editor 授权不含删除——与写域分离）
+    if let Err(resp) = sctx.require_delete() {
+        return resp;
     }
-    let result = match state.sessions.get(p.tenant_id, id).await {
-        Ok(dto) if dto.archived_at.is_none() => state.sessions.archive(p.tenant_id, id).await,
-        Ok(_) => state.sessions.purge(p.tenant_id, id).await,
+    let result = match state.sessions.get(sctx.tenant_id, id).await {
+        Ok(dto) if dto.archived_at.is_none() => state.sessions.archive(sctx.tenant_id, id).await,
+        Ok(_) => state.sessions.purge(sctx.tenant_id, id).await,
         Err(e) => Err(e),
     };
     match result {
@@ -167,12 +224,16 @@ pub struct EventsQuery {
 /// 增量游标回放：ordinal > cursor 严格递增（§2.1 规范 9，禁全量拉取）。
 pub async fn events(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
     Query(q): Query<EventsQuery>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if let Err(resp) = sctx.require_read() {
+        return resp;
     }
     let limit = q.limit.unwrap_or(200).min(1000);
     match state
@@ -236,35 +297,33 @@ fn kind_name(kind: i16) -> String {
     .to_string()
 }
 
-/// 归属校验：读取会话行拿 owner，交 can_access_session 判定（属主/管理员/session:manage_any/授权读）。
+/// 归属校验（组织基座 Task 4.4）：经 [`load_session_ctx`] 读关系，可读即过
+///（属主/admin/editor/viewer/manage_any）。
 pub(crate) async fn ensure_access(
     state: &AppState,
     p: &authn::AuthPrincipal,
     session_id: Uuid,
 ) -> util::AppResult<()> {
-    ensure_access_owner(state, p, session_id).await.map(|_| ())
+    let ctx = load_session_ctx(state, p, session_id).await?;
+    if ctx.can_read() {
+        Ok(())
+    } else {
+        Err(util::AppError::Forbidden)
+    }
 }
 
 /// 归属校验 + 会话属主读取（Task 13 ledger ④）：run/steer/cancel 的 owner_user_id
-/// 统一取 `m.owner_user_id`（会话属主）而非操作者 principal——adk 身份
-/// （app/user/session 寻址）在协作者/管理员代操作时保持与会话属主自跑一致，
-/// 租约/审批/历史寻址不随操作者漂移。归属判定与 ensure_access 同口径。
+/// 统一取会话行属主而非操作者 principal——adk 身份（app/user/session 寻址）在
+/// 协作者/管理员代操作时保持与会话属主自跑一致。可读判定 + 可写区分经
+/// `require_write`，此处保持"可读即放行 + 返回属主"（run 族签名兼容）。
 pub(crate) async fn ensure_access_owner(
     state: &AppState,
     p: &authn::AuthPrincipal,
     session_id: Uuid,
 ) -> util::AppResult<Uuid> {
-    let m = db_entities::sessions::Entity::find_by_id(session_id)
-        .filter(db_entities::sessions::Column::TenantId.eq(p.tenant_id))
-        .one(state.db.conn())
-        .await
-        .map_err(db_err)?
-        .ok_or(util::AppError::NotFound)?;
-    if can_access_session(state, p, m.owner_user_id, session_id)
-        .await
-        .unwrap_or(false)
-    {
-        Ok(m.owner_user_id)
+    let ctx = load_session_ctx(state, p, session_id).await?;
+    if ctx.can_read() {
+        Ok(ctx.row.owner_user_id)
     } else {
         Err(util::AppError::Forbidden)
     }

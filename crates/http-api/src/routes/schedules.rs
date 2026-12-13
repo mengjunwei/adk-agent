@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::routes::require_perm;
-use crate::state::{AppState, Auth};
+use crate::context::TenantCtx;
+use crate::state::AppState;
 
 /// ScheduleStore 的 Err（adk_core::AdkError）→ AppError::Upstream（与 pump 唯一信封出口同源形态）。
 fn adk_upstream(e: adk_core::AdkError) -> util::AppError {
@@ -67,8 +67,8 @@ fn schedule_json(s: &adk_core::Schedule) -> serde_json::Value {
     })
 }
 
-pub async fn list(State(state): State<AppState>, Auth(p): Auth) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+pub async fn list(State(state): State<AppState>, ctx: TenantCtx) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {
@@ -82,10 +82,10 @@ pub async fn list(State(state): State<AppState>, Auth(p): Auth) -> Response {
 
 pub async fn get_one(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<String>,
+    ctx: TenantCtx,
+    Path((_tenant_id, id)): Path<(Uuid, String)>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {
@@ -189,10 +189,10 @@ fn parse_body(body: &ScheduleBody) -> Result<adk_core::Schedule, String> {
 
 pub async fn upsert(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: TenantCtx,
     body: Option<axum::Json<ScheduleBody>>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {
@@ -210,8 +210,8 @@ pub async fn upsert(
     };
     // 归属覆盖：app_name/user_id 以操作者为准（管理面操作即代表租户管理该会话）
     let mut owned = schedule;
-    owned.run.app_name = p.tenant_id.to_string();
-    owned.run.user_id = p.user_id.to_string();
+    owned.run.app_name = ctx.tenant_id.to_string();
+    owned.run.user_id = ctx.principal.user_id.to_string();
     match store.upsert(owned).await {
         Ok(s) => ok_json(schedule_json(&s)),
         Err(e) => error_response(
@@ -226,11 +226,11 @@ pub async fn upsert(
 /// PATCH 挂起/恢复（set_paused 语义：revision 仅在变化时移动）。
 pub async fn set_paused(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<String>,
+    ctx: TenantCtx,
+    Path((_tenant_id, id)): Path<(Uuid, String)>,
     body: axum::Json<PausedBody>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {
@@ -249,10 +249,10 @@ pub struct PausedBody {
 
 pub async fn delete(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<String>,
+    ctx: TenantCtx,
+    Path((_tenant_id, id)): Path<(Uuid, String)>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::SCHEDULER_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::SCHEDULER_MANAGE) {
         return resp;
     }
     let Some(store) = state.schedules.clone() else {

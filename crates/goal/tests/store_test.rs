@@ -51,11 +51,10 @@ async fn seed_session(conn: &DatabaseConnection, session: &str) -> Uuid {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 Value::Uuid(Some(user)),
-                Value::Uuid(Some(tenant)),
                 Value::String(Some("goal-store-tester".into())),
                 Value::String(Some("hash".into())),
                 Value::String(Some("goal store 测试用户".into())),

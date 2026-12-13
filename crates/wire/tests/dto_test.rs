@@ -238,12 +238,14 @@ fn org_management_dtos_serialize_camel_case() {
 
     let perm = PermItemDto {
         code: "team:manage".into(),
+        parent_id: None,
         kind: 2,
-        scope: "tenant".into(),
+        scope: Some("tenant".into()),
     };
     let j = serde_json::to_value(&perm).unwrap_or_default();
     assert_eq!(j["kind"], 2);
     assert_eq!(j["scope"], "tenant");
+    assert_eq!(j["parentId"], serde_json::Value::Null);
 
     let account = AccountDto {
         id: "u-1".into(),

@@ -249,11 +249,10 @@ async fn seed_tenant_user(db: &db_core::Database) {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(user)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("goal-lc-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("goal lifecycle 测试用户".into())),

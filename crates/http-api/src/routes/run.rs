@@ -92,9 +92,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
 use crate::state::AppState;
+use sea_orm::EntityTrait;
+
 use crate::state::Auth;
 
-use super::sessions::{ensure_access, ensure_access_owner};
+use super::sessions::ensure_access;
 
 /// run SSE：归属校验 → bus 订阅 → 原子登记单活跃 → 契约 A run 后台执行 → 帧流下发。
 pub async fn run(
@@ -103,12 +105,19 @@ pub async fn run(
     Path(id): Path<Uuid>,
     axum::Json(body): axum::Json<wire::dto::RunRequest>,
 ) -> Response {
-    // ledger ④：owner_user_id 统一取会话属主 m.owner_user_id（协作者/管理员代操作
-    // 时 adk 身份寻址保持与属主自跑一致）
-    let owner_user_id = match ensure_access_owner(&state, &p, id).await {
-        Ok(o) => o,
+    // ledger ④：owner_user_id 统一取会话属主（协作者/管理员代操作时 adk 身份
+    // 寻址保持与属主自跑一致）；组织基座 Task 4.4——租户/团队同源会话行
+    //（归属团队不再经 default_team_of 过渡解析）
+    let sctx = match crate::context::load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
         Err(e) => return error_response(e, &new_trace_id()),
     };
+    if !sctx.can_write() {
+        return error_response(util::AppError::Forbidden, &new_trace_id());
+    }
+    let owner_user_id = sctx.row.owner_user_id;
+    let s_tenant_id = sctx.tenant_id;
+    let s_team_id = sctx.row.team_id;
     let Some(agent) = available_agent(&state) else {
         return error_response(
             util::AppError::Invalid("本节点未装配 agent 能力".into()),
@@ -153,7 +162,7 @@ pub async fn run(
         (Some(artifacts), Some(root)) => Some(ArtifactBridgeCtx {
             transcript: state.transcript.clone(),
             tool_ctx: artifact::ToolArtifactCtx {
-                tenant_id: p.tenant_id,
+                tenant_id: s_tenant_id,
                 owner_user_id,
                 session_id: Some(id),
                 workspace_root: root,
@@ -167,21 +176,11 @@ pub async fn run(
         session_id: id,
         bridge,
     };
-    // 工具集按团队解析（组织基座 Task 3.1）：会话路由迁到团队路径前（Task 4.4），
-    // run 的归属团队过渡取租户默认团队——与会话/资源创建的过渡口径一致；解析失败
-    // 直接 503 回执（spawn 前失败可落标准错误信封）。
-    let team_id = match state.org.default_team_of(p.tenant_id).await {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(error = ?e, "run 归属团队解析失败");
-            return error_response(e, &new_trace_id());
-        }
-    };
     let run_agent = agent;
     let spawn_state = state.clone();
     tokio::spawn(async move {
         if let Err(e) = run_agent
-            .run(p.tenant_id, team_id, owner_user_id, id, input, &mut sink)
+            .run(s_tenant_id, s_team_id, owner_user_id, id, input, &mut sink)
             .await
         {
             // Debug 形态携带内层细节（AppError Display 对 Database/Internal 脱敏——
@@ -460,7 +459,7 @@ async fn load_attachments(
             continue;
         };
         let (bytes, mime) = artifacts
-            .read(p.tenant_id, p.user_id, p.is_admin, attachment_id)
+            .read(p.user_id, p.is_platform_admin, attachment_id)
             .await?;
         out.push(attachments::AttachmentInput {
             id: attachment_id,
@@ -479,10 +478,14 @@ pub async fn steer(
     Path(id): Path<Uuid>,
     axum::Json(body): axum::Json<wire::dto::SteerRequest>,
 ) -> Response {
-    let owner_user_id = match ensure_access_owner(&state, &p, id).await {
-        Ok(o) => o,
+    let sctx = match crate::context::load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
         Err(e) => return error_response(e, &new_trace_id()),
     };
+    if !sctx.can_write() {
+        return error_response(util::AppError::Forbidden, &new_trace_id());
+    }
+    let owner_user_id = sctx.row.owner_user_id;
     let Some(agent) = available_agent(&state) else {
         // 无 agent 能力即无活跃 run（幂等语义优先于能力报错，与 approve 同款）
         return run_not_active_receipt("会话无活跃 run");
@@ -490,7 +493,7 @@ pub async fn steer(
     // 契约 A：steer(tenant_id, owner_user_id, session_id, text) -> AppResult<String>
     //（返回 steer_id）；wire::dto::SteerRequest 载荷字段为 content
     match agent
-        .steer(p.tenant_id, owner_user_id, id, body.content)
+        .steer(sctx.tenant_id, owner_user_id, id, body.content)
         .await
     {
         Ok(steer_id) => ok_json(serde_json::json!({ "steerId": steer_id })),
@@ -503,15 +506,19 @@ pub async fn cancel(
     Auth(p): Auth,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let owner_user_id = match ensure_access_owner(&state, &p, id).await {
-        Ok(o) => o,
+    let sctx = match crate::context::load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
         Err(e) => return error_response(e, &new_trace_id()),
     };
+    if !sctx.can_write() {
+        return error_response(util::AppError::Forbidden, &new_trace_id());
+    }
+    let owner_user_id = sctx.row.owner_user_id;
     let Some(agent) = available_agent(&state) else {
         return run_not_active_receipt("会话无活跃 run");
     };
     // 契约 A：cancel 返回 bool（false = 无活跃 run）
-    match agent.cancel(p.tenant_id, owner_user_id, id).await {
+    match agent.cancel(sctx.tenant_id, owner_user_id, id).await {
         Ok(fired) => ok_json(serde_json::json!({ "canceled": fired })),
         Err(e) => run_not_active_or_error(e),
     }
@@ -582,8 +589,14 @@ pub async fn approve(
     let receipt = || run_not_active_receipt("run 已结束，审批已幂等丢弃");
     // 归属过滤 + 元数据（先于其余判定：等待项不存在/跨租户/非属主一律 4101 同形，
     // 防枚举探测）——target 顺带给出终态事件所需的 (session, callId, tool)
-    let Some(_target) = resolve_pending(&state, &p, &body.approval_id).await else {
+    if !approval_pending_exists(&state, &body.approval_id).await {
+        // 未知 id：4101 同形幂等回执（防枚举探测口径不变）
         return receipt();
+    }
+    let Some(_target) = resolve_pending(&state, &p, &body.approval_id).await else {
+        // 等待项存在但会话不可写（无属主/manage_any/editor 关系）：403
+        // （spec §4.2 会话矩阵写行——防探测 4101 只保留给未知 id）
+        return error_response(util::AppError::Forbidden, &crate::error_map::new_trace_id());
     };
     let Some(gate) = state.approval.clone() else {
         // 归属过滤命中蕴含审批域已装配；保底分支维持幂等语义不泄露
@@ -593,20 +606,26 @@ pub async fn approve(
     // 的全部未决兄弟（含锚点自身）逐项回填——决定语义逐项同款（审计/终态事件
     // 各自落）；remember 规则只作用锚点项（防批量批准喷射 standing 规则）。
     let mut ids = vec![body.approval_id.clone()];
+    // 锚点归属（会话可写）成立才展开批量——同 (session, run) 的未决兄弟同权
     if q.scope.as_deref() == Some("invocation")
-        && let Ok(rows) = tools::ApprovalStore::list_pending(gate.as_ref(), p.tenant_id, None).await
+        && let Ok(rows) = db_entities::approval_pending::Entity::find()
+            .all(state.db.conn())
+            .await
     {
-        let owned = |t: Uuid, o: Uuid| t == p.tenant_id && (o == p.user_id || p.is_admin);
         let anchor = rows.iter().find(|r| {
             r.function_call_id == body.approval_id
                 || (Uuid::parse_str(&body.approval_id).is_ok()
-                    && r.request_id.to_string() == body.approval_id)
+                    && r.id.to_string() == body.approval_id)
         });
-        if let Some(a) = anchor {
+        if let Some(a) = anchor
+            && crate::context::load_session_ctx(&state, &p, a.session_id)
+                .await
+                .map(|c| c.can_write())
+                .unwrap_or(false)
+        {
             for r in &rows {
                 if r.session_id == a.session_id
                     && r.run_id == a.run_id
-                    && owned(r.tenant_id, r.owner_user_id)
                     && !r.function_call_id.is_empty()
                     && r.function_call_id != body.approval_id
                 {
@@ -1114,6 +1133,36 @@ struct PendingTarget {
 /// 命中且 tenant==principal.tenant 且（owner==principal.user 或 admin）→
 /// Some(target)；键双双查无 / 跨租户 / 非属主 / 非管理员一律 None（调用方落
 /// 4101 幂等回执，防枚举探测）。
+/// 等待项是否存在（按 id / call_id 双键，与 resolve_pending 同口径——含原生
+/// 收件箱兜底 `native_ownership`）——用于区分「未知 id（4101 防探测）」与
+/// 「已存在但无写权（403，spec §4.2）」。
+async fn approval_pending_exists(state: &AppState, approval_id: &str) -> bool {
+    if approval_id.is_empty() {
+        return false;
+    }
+    if let Ok(rows) = db_entities::approval_pending::Entity::find().all(state.db.conn()).await {
+        if rows.iter().any(|r| {
+            r.function_call_id == approval_id
+                || (Uuid::parse_str(approval_id).is_ok() && r.id.to_string() == approval_id)
+        }) {
+            return true;
+        }
+    }
+    // 原生收件箱兜底：停靠在 native 审批服务（run store）的等待项不在
+    // approval_pending 表——漏查会把原生决策误判为未知 id → 4101（rerun20 回归根因）
+    if let Some(gate) = state.approval.as_ref()
+        && gate
+            .native_ownership(approval_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return true;
+    }
+    false
+}
+
 async fn resolve_pending(
     state: &AppState,
     p: &authn::AuthPrincipal,
@@ -1122,17 +1171,33 @@ async fn resolve_pending(
     if approval_id.is_empty() {
         return None;
     }
+    // 归属判定（组织基座 Task 4.4 用户全局化）：等待项寻址全局唯一（id 是
+    // UUID/全局 call_id），租户/属主过滤改为**会话可写**判定（审批回填是写
+    // 操作——属主/admin/editor/manage_any 放行；其余 4101 同形幂等回执，防
+    // 枚举探测口径不变）。
+    let writable = |session: Uuid| {
+        let state = state;
+        let p = p;
+        Box::pin(async move {
+            match crate::context::load_session_ctx(state, p, session).await {
+                Ok(c) => c.can_write(),
+                Err(_) => false,
+            }
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>>
+    };
     let gate = state.approval.as_ref()?;
-    let owned =
-        |tenant: Uuid, owner: Uuid| tenant == p.tenant_id && (owner == p.user_id || p.is_admin);
-    // ①② 窄等待行双键反查（call_id 优先 / request_id 回落）——顺带取终态事件
-    // 所需的 (session, call_id, tool)
-    if let Ok(rows) = tools::ApprovalStore::list_pending(gate.as_ref(), p.tenant_id, None).await {
+    // ①② 窄等待行双键反查（call_id 优先 / request_id 回落）——db 直查不再经
+    // 租户过滤的 list_pending（用户全局化后请求侧无租户上下文）；顺带取终态
+    // 事件所需 (session, call_id, tool)
+    if let Ok(rows) = db_entities::approval_pending::Entity::find()
+        .all(state.db.conn())
+        .await
+    {
         for r in rows {
             let hit = r.function_call_id == approval_id
                 || (Uuid::parse_str(approval_id).is_ok()
-                    && r.request_id.to_string() == approval_id);
-            if hit && owned(r.tenant_id, r.owner_user_id) {
+                    && r.id.to_string() == approval_id);
+            if hit && writable(r.session_id).await {
                 return Some(PendingTarget {
                     session_id: r.session_id,
                     call_id: if r.function_call_id.is_empty() {
@@ -1149,14 +1214,16 @@ async fn resolve_pending(
     // （attended clear_pending_approvals），收件箱 open 请求仍在——缺失本寻址
     // 会让原生停靠项被 4101 拒批（批准主路径不可达）。tool 取不到时留空（终态
     // 映射按空工具走 exec 口径）。
-    if let Ok(Some((tenant, owner, session))) = gate.native_ownership(approval_id).await
-        && owned(tenant, owner)
-    {
-        return Some(PendingTarget {
-            session_id: session,
-            call_id: approval_id.to_string(),
-            tool: String::new(),
-        });
+    if let Ok(Some((tenant, owner, session))) = gate.native_ownership(approval_id).await {
+        let _ = tenant;
+        let _ = owner;
+        if writable(session).await {
+            return Some(PendingTarget {
+                session_id: session,
+                call_id: approval_id.to_string(),
+                tool: String::new(),
+            });
+        }
     }
     None
 }

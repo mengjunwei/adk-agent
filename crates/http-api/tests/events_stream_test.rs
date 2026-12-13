@@ -50,12 +50,17 @@ async fn login_token(app: &axum::Router) -> String {
     )
 }
 
-async fn create_session(app: &axum::Router, token: &str, title: &str) -> String {
+async fn create_session(
+    app: &axum::Router,
+    team: uuid::Uuid,
+    token: &str,
+    title: &str,
+) -> String {
     let resp = send(
         app,
         json_req(
             Method::POST,
-            "/api/sessions",
+            &format!("/api/teams/{team}/sessions"),
             Some(token),
             &format!(r#"{{"title":"{}"}}"#, title),
         ),
@@ -96,10 +101,10 @@ async fn next_frame(
 /// 一致）；跨会话事件不串流（频道隔离）。
 #[tokio::test]
 async fn events_stream_delivers_published_frames_and_isolates_channels() {
-    let (st, _tenant) = http_api::test_support::minimal_state().await;
+    let (st, _tenant, team_var) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
-    let sid = create_session(&app, &token, "events-stream-a").await;
+    let sid = create_session(&app, team_var, &token, "events-stream-a").await;
     let sid_uuid: uuid::Uuid = sid.parse().unwrap_or_else(|e| panic!("sid 解析失败: {e}"));
 
     // 订阅（响应头即刻返回，body 为长驻 SSE 流）
@@ -162,7 +167,7 @@ async fn events_stream_delivers_published_frames_and_isolates_channels() {
 /// 鉴权面：无 token 401（与 run/stream 同款 ensure_access 前置）。
 #[tokio::test]
 async fn events_stream_requires_auth() {
-    let (st, _tenant) = http_api::test_support::minimal_state().await;
+    let (st, _tenant, _team) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st);
     let resp = send(
         &app,

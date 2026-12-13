@@ -90,7 +90,7 @@ async fn store_and_read_roundtrip_with_key_layout() {
     );
     assert!(!key.contains(' '), "文件名安全化后不含空白");
     let (bytes, mime) = svc
-        .read(tenant, owner, false, id)
+        .read(owner, false, id)
         .await
         .unwrap_or_else(|e| panic!("代理读失败: {e}"));
     assert_eq!(bytes, png);
@@ -125,11 +125,11 @@ async fn read_denies_other_user_without_admin() {
     let id = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("id 解析失败: {e}"));
     let other = Uuid::now_v7();
     assert!(
-        svc.read(tenant, other, false, id).await.is_err(),
+        svc.read(other, false, id).await.is_err(),
         "非属主非管理员拒绝"
     );
     assert!(
-        svc.read(tenant, other, true, id).await.is_ok(),
+        svc.read(other, true, id).await.is_ok(),
         "管理员代读允许"
     );
 }
@@ -173,7 +173,7 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
     assert_eq!(ack.mime, "application/pdf");
     let aid = uuid::Uuid::parse_str(&ack.id).unwrap_or_else(|e| panic!("ack.id 非法: {e}"));
     let (bytes, mime) = svc
-        .read(tenant, owner, false, aid)
+        .read(owner, false, aid)
         .await
         .unwrap_or_else(|e| panic!("代理读失败: {e}"));
     assert_eq!(bytes, b"%PDF-1.4 fake");
@@ -182,7 +182,7 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
         .await
         .unwrap_or_else(|e| panic!("删除失败: {e}"));
     assert!(
-        svc.read(tenant, owner, false, aid).await.is_err(),
+        svc.read(owner, false, aid).await.is_err(),
         "删除后读应 NotFound"
     );
     // 二次删除同 id → NotFound（幂等语义一致）
@@ -217,7 +217,7 @@ async fn capture_workspace_file_stores_and_sanitizes() {
     // attachments 行已落（read 路径可回读）
     let aid = uuid::Uuid::parse_str(&ack.id).unwrap_or_default();
     let (bytes, _mime) = svc
-        .read(tenant, owner, false, aid)
+        .read(owner, false, aid)
         .await
         .unwrap_or_else(|e| panic!("回读失败: {e}"));
     assert_eq!(bytes, "# 产物标题\n正文".as_bytes());

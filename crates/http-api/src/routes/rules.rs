@@ -9,8 +9,9 @@ use uuid::Uuid;
 
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::routes::{db_err, require_perm};
-use crate::state::{AppState, Auth};
+use crate::context::TenantCtx;
+use crate::routes::db_err;
+use crate::state::AppState;
 
 /// scope=0 的 session 哨兵值（规范 12：NULL 免检会令唯一约束对 scope=0 整体失效）。
 pub const ZERO_SESSION: Uuid = uuid::uuid!("00000000-0000-0000-0000-000000000000");
@@ -26,12 +27,12 @@ pub struct ShellRuleBody {
     pub enabled: Option<bool>,
 }
 
-pub async fn list_shell(State(state): State<AppState>, Auth(p): Auth) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::RULES_MANAGE).await {
+pub async fn list_shell(State(state): State<AppState>, ctx: TenantCtx) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
         return resp;
     }
     match db_entities::shell_rules::Entity::find()
-        .filter(db_entities::shell_rules::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::shell_rules::Column::TenantId.eq(ctx.tenant_id))
         .order_by_asc(db_entities::shell_rules::Column::Priority)
         .all(state.db.conn())
         .await
@@ -52,10 +53,10 @@ pub async fn list_shell(State(state): State<AppState>, Auth(p): Auth) -> Respons
 
 pub async fn create_shell(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: TenantCtx,
     axum::Json(body): axum::Json<ShellRuleBody>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::RULES_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
         return resp;
     }
     // 审查 M4：pattern 空串会匹配一切命令（glob 空模式语义），必须拒绝
@@ -67,7 +68,7 @@ pub async fn create_shell(
     }
     let am = db_entities::shell_rules::ActiveModel {
         id: Set(Uuid::now_v7()),
-        tenant_id: Set(p.tenant_id),
+        tenant_id: Set(ctx.tenant_id),
         priority: Set(body.priority),
         pattern: Set(body.pattern),
         action: Set(body.action),
@@ -81,14 +82,14 @@ pub async fn create_shell(
 
 pub async fn delete_shell(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<Uuid>,
+    ctx: TenantCtx,
+    Path((_tenant_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::RULES_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
         return resp;
     }
     match db_entities::shell_rules::Entity::delete_by_id(id)
-        .filter(db_entities::shell_rules::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::shell_rules::Column::TenantId.eq(ctx.tenant_id))
         .exec(state.db.conn())
         .await
     {
@@ -113,12 +114,12 @@ pub struct ApprovalRuleBody {
     pub enabled: Option<bool>,
 }
 
-pub async fn list_approval(State(state): State<AppState>, Auth(p): Auth) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::RULES_MANAGE).await {
+pub async fn list_approval(State(state): State<AppState>, ctx: TenantCtx) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
         return resp;
     }
     match db_entities::approval_rules::Entity::find()
-        .filter(db_entities::approval_rules::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::approval_rules::Column::TenantId.eq(ctx.tenant_id))
         .all(state.db.conn())
         .await
     {
@@ -138,10 +139,10 @@ pub async fn list_approval(State(state): State<AppState>, Auth(p): Auth) -> Resp
 
 pub async fn create_approval(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: TenantCtx,
     axum::Json(body): axum::Json<ApprovalRuleBody>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::RULES_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
         return resp;
     }
     // 审查 M4：tool/prefix 双空的规则永不命中（匹配条件为空），只能制造脏数据
@@ -183,8 +184,8 @@ pub async fn create_approval(
         .map(|p| Sha256::digest(p.as_bytes()).to_vec());
     let am = db_entities::approval_rules::ActiveModel {
         id: Set(Uuid::now_v7()),
-        tenant_id: Set(p.tenant_id),
-        user_id: Set(p.user_id),
+        tenant_id: Set(ctx.tenant_id),
+        user_id: Set(ctx.principal.user_id),
         scope: Set(body.scope),
         session_id: Set(session_id),
         tool: Set(body.tool),
@@ -203,14 +204,14 @@ pub async fn create_approval(
 
 pub async fn delete_approval(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<Uuid>,
+    ctx: TenantCtx,
+    Path((_tenant_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::RULES_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::RULES_MANAGE) {
         return resp;
     }
     match db_entities::approval_rules::Entity::delete_by_id(id)
-        .filter(db_entities::approval_rules::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::approval_rules::Column::TenantId.eq(ctx.tenant_id))
         .exec(state.db.conn())
         .await
     {

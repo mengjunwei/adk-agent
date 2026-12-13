@@ -62,21 +62,22 @@ async fn state_with_schedules() -> (
     Uuid,
     Uuid,
 ) {
-    let (mut state, tenant) = http_api::test_support::minimal_state().await;
+    let (mut state, tenant, _team) = http_api::test_support::minimal_state().await;
     let store = Arc::new(adk_core::schedule::InMemoryScheduleStore::new());
     http_api::routes::schedules::inject_schedule_store(&mut state, store.clone());
     let user = tester_user_id(state.db.conn()).await;
     (state, store, tenant, user)
 }
 
-/// POST /api/schedules（admin token 门控放行）。
+/// POST /api/tenants/{tenant}/schedules（admin token 门控放行）。
 async fn post_schedule(
     state: &http_api::state::AppState,
+    tenant: uuid::Uuid,
     user: Uuid,
     body: &str,
 ) -> axum::response::Response {
     let app = http_api::build_router(state.clone());
-    let req = Request::post("/api/schedules")
+    let req = Request::post(&format!("/api/tenants/{tenant}/schedules"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -89,14 +90,15 @@ async fn post_schedule(
         .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
 }
 
-/// GET /api/schedules/{id}（admin token 门控放行）。
+/// GET /api/tenants/{tenant}/schedules/{id}（admin token 门控放行）。
 async fn get_schedule(
     state: &http_api::state::AppState,
+    tenant: uuid::Uuid,
     user: Uuid,
     id: &str,
 ) -> axum::response::Response {
     let app = http_api::build_router(state.clone());
-    let req = Request::get(format!("/api/schedules/{id}"))
+    let req = Request::get(format!("/api/tenants/{tenant}/schedules/{id}"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -125,7 +127,7 @@ async fn upsert_run_carries_session_binding_and_agent_target() {
     let (state, store, tenant, user) = state_with_schedules().await;
     let session = Uuid::now_v7();
 
-    let resp = post_schedule(&state, user, &upsert_body(&session)).await;
+    let resp = post_schedule(&state, tenant, user, &upsert_body(&session)).await;
     assert_eq!(resp.status(), StatusCode::OK, "创建应 200");
     let json = body_json(resp).await;
     assert_eq!(json["code"], 0, "成功信封：{json}");
@@ -182,10 +184,10 @@ async fn upsert_run_carries_session_binding_and_agent_target() {
 async fn get_reads_back_target_session_from_binding() {
     // 回读面锁定：schedule_json 的 target_session 必须读 session 绑定——
     // 修复前读 run.target（侥幸一致），修复后若不改读会漂移为 agent 记录值
-    let (state, _store, _tenant, user) = state_with_schedules().await;
+    let (state, _store, tenant, user) = state_with_schedules().await;
     let session = Uuid::now_v7();
 
-    let resp = post_schedule(&state, user, &upsert_body(&session)).await;
+    let resp = post_schedule(&state, tenant, user, &upsert_body(&session)).await;
     assert_eq!(resp.status(), StatusCode::OK, "创建应 200");
     let created = body_json(resp).await;
     let id = created["data"]["id"]
@@ -194,7 +196,7 @@ async fn get_reads_back_target_session_from_binding() {
         .to_string();
     assert!(!id.is_empty(), "响应应携带 schedule id：{created}");
 
-    let resp = get_schedule(&state, user, &id).await;
+    let resp = get_schedule(&state, tenant, user, &id).await;
     assert_eq!(resp.status(), StatusCode::OK, "回读应 200");
     let json = body_json(resp).await;
     assert_eq!(json["code"], 0, "成功信封：{json}");
@@ -212,11 +214,11 @@ async fn get_reads_back_target_session_from_binding() {
 #[tokio::test]
 async fn store_absent_falls_back_to_not_enabled() {
     // 既有契约锁：store 缺席（cfg.scheduler.enabled=false 同构）→ 统一"未启用"
-    let (state, _tenant) = http_api::test_support::minimal_state().await;
+    let (state, tenant, _team) = http_api::test_support::minimal_state().await;
     let user = tester_user_id(state.db.conn()).await;
     let session = Uuid::now_v7();
 
-    let resp = post_schedule(&state, user, &upsert_body(&session)).await;
+    let resp = post_schedule(&state, tenant, user, &upsert_body(&session)).await;
     assert_eq!(
         resp.status(),
         StatusCode::BAD_REQUEST,

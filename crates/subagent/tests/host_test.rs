@@ -196,11 +196,10 @@ async fn seed_tenant_user(db: &db_core::Database) {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(uid(USER))),
-                sea_orm::Value::Uuid(Some(uid(TENANT))),
                 sea_orm::Value::String(Some("host-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("host 测试用户".into())),

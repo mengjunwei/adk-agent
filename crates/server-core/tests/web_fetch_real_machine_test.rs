@@ -59,14 +59,14 @@ async fn seeded_db() -> AppResult<(db_core::Database, uuid::Uuid)> {
     seed_panic(
         db_entities::users::ActiveModel {
             id: sea_orm::Set(owner),
-            tenant_id: sea_orm::Set(tenant),
             username: sea_orm::Set(Some(format!("webfetch-u-{owner}"))),
             deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("x".into()),
             display_name: sea_orm::Set("webfetch-owner".into()),
-            is_admin: sea_orm::Set(false),
+            is_platform_admin: sea_orm::Set(false),
             created_at: sea_orm::Set(chrono::Utc::now()),
             deleted_at: sea_orm::Set(None),
+            disabled_at: sea_orm::Set(None),
         }
         .insert(db.conn())
         .await,

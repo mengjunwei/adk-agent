@@ -342,14 +342,14 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
         .unwrap_or_else(|e| panic!("造租户失败: {e}"));
     let user_row = db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some("board-dsp-user".into())),
         deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
         display_name: Set("board-dsp-user".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(now),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     };
     user_row
         .insert(conn)

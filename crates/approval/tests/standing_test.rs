@@ -44,9 +44,10 @@ async fn seed_user(db: &db_core::Database, tenant: Uuid, user: Uuid) {
         deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("测试用户".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await

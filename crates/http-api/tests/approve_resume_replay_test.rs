@@ -101,7 +101,7 @@ async fn read_sse(resp: axum::response::Response) -> Vec<(String, serde_json::Va
 
 #[tokio::test]
 async fn approve_then_resume_replay_contains_recovery_events() {
-    let (mut st, _tenant) = http_api::test_support::minimal_state().await;
+    let (mut st, _tenant, team_var) = http_api::test_support::minimal_state().await;
     // MockLlm：run1 = ask_user 挂起；run2 = 最终回复（恢复轮模型接续）
     let mock = std::sync::Arc::new(llm::test_support::MockLlm::new(
         "mock-shell-resume",
@@ -135,12 +135,12 @@ async fn approve_then_resume_replay_contains_recovery_events() {
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
 
-    // 建会话
+    // 建会话（团队域路径；tester 的租户/团队身份来自夹具成员行）
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/sessions",
+            &format!("/api/teams/{team_var}/sessions"),
             Some(&token),
             r#"{"title":"resume-replay"}"#.into(),
         ),

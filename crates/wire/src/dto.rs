@@ -587,14 +587,18 @@ pub struct RoleDto {
     pub resource_perms: Vec<String>,
 }
 
-/// 权限目录项（perm-tree 回读；kind 1 菜单 / 2 资源；scope "platform" | "tenant" | "team"）。
+/// 权限目录项（perm-tree 回读；kind 1 菜单 / 2 资源；scope "platform" | "tenant" |
+/// "team"——目录外历史码为 null；parentId 为树形展示的上级码，根码 null）。
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct PermItemDto {
     pub code: String,
+    /// 上级码 id（树形展示面）；根码 / 无父码为 null
+    pub parent_id: Option<String>,
     pub kind: i32,
-    pub scope: String,
+    /// 目录内码的作用域；目录外历史码（升级库存量）为 null
+    pub scope: Option<String>,
 }
 
 /// 平台账号行（users 全局化后；disabled = disabled_at 非空投影）。

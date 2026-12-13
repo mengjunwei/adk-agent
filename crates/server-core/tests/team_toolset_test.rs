@@ -43,14 +43,14 @@ async fn seed_org(db: &db_core::Database) -> (Uuid, Uuid, Uuid) {
     .unwrap_or_else(|e| panic!("造租户失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("u-{owner}"))),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("owner".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await

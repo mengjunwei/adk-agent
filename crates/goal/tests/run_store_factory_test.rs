@@ -57,11 +57,10 @@ async fn seed_goal_row(conn: &sea_orm::DatabaseConnection, session: Uuid) -> Uui
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 Value::Uuid(Some(user)),
-                Value::Uuid(Some(tenant)),
                 Value::String(Some("dual-pool-tester".into())),
                 Value::String(Some("hash".into())),
                 Value::String(Some("双池测试用户".into())),

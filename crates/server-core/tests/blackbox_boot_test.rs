@@ -217,7 +217,14 @@ async fn run_smoke_assertions(child: &mut Child, addr: std::net::SocketAddr) -> 
     }
 
     // 4) 鉴权面：无 token 访问受保护资源 → 401 + 2001 UNAUTHENTICATED
-    let (status, body) = http_request(&addr, "GET", "/api/sessions", None).await;
+    //（组织基座起列表在团队域下——单查子路径同样 Auth 先行）
+    let (status, body) = http_request(
+        &addr,
+        "GET",
+        "/api/sessions/00000000-0000-0000-0000-000000000000",
+        None,
+    )
+    .await;
     if status != 401 {
         return Err(format!("无 token sessions 应 401，实际 {status}：{body}"));
     }
