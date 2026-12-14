@@ -45,7 +45,26 @@ impl ProviderFactory {
                 if m.max_output > 0 {
                     cfg = cfg.with_max_tokens(m.max_output);
                 }
-                let client = adk_model::AnthropicClient::new(cfg).map_err(map_adk)?;
+                let client = adk_model::AnthropicClient::new(cfg)
+                    .map_err(map_adk)?
+                    // 兼容 Bearer 型网关（Claude Code 生态 ANTHROPIC_AUTH_TOKEN 口径、
+                    // cc 类代理）：request_adapter 追加 Authorization: Bearer（SDK 的
+                    // x-api-key 保留——双发）。QA-DEF-P2-04 真机定案：bigmodel 对两
+                    // 头均收（真 key 走 x-api-key 过认证 400-model、Claude Code 走
+                    // Bearer 同 key 可用），官方 Anthropic 双头均收——双发对两头-only
+                    // 型网关都兼容；key 值两头一致，分池校验型网关任一头读到同 key。
+                    .with_request_adapter({
+                        let key = m.api_key.clone();
+                        std::sync::Arc::new(move |_body, headers| {
+                            let value =
+                                reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+                                    .map_err(|e| {
+                                        adk_core::AdkError::model(format!("Bearer 头构造失败：{e}"))
+                                    })?;
+                            headers.insert(reqwest::header::AUTHORIZATION, value);
+                            Ok(())
+                        })
+                    });
                 Ok(Arc::new(client))
             }
         }

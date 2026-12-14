@@ -130,3 +130,24 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 
 - **缺陷①（QA-DEF-P2-03，后端，已修）**：侧栏首屏死屏「无权限访问该团队资源」——根因=前端首屏固定携带空串游标 `before=`（FE1 起翻页契约形态），`list_for_team` 严格 RFC3339 校验拒空串 → 1001；老路径 `list()` 空串静默首页（不对称即回归源）。本地 curl 对运行中 server 实测复现（1001）。修复：空串归一化 None（无游标=首页），非空非法游标保持 400（实测 400 口径不变）；projects_route_test 增 3 断言回归格；session+http-api clippy EXIT=0 / 族测试 EXIT=0（直读）。生效需 server 重建重启。
 - **缺陷②（401 出话，owner 侧配置数据，应用链路无缺陷）**：E2E 库实测——报错会话绑定供应商 `cccccc`（protocol=2 Anthropic → open.bigmodel.cn/api/anthropic 智谱兼容端点），API Key 字段填的是**端点 URL**（key_suffix=「ropic」=「anthropic」尾部实锤）；模型 key=`glm-5.3-falsh`（flash 手误）。链路核对：api_key_enc 解密 → Anthropic 客户端 x-api-key → 请求到达智谱 → 网关拒 token 返回中文 401（智谱标准文案）。owner 侧两步：改真实智谱 API Key + modelKey 改 glm-5.3-flash。本地代理路线（protocol=1 + egress 拦私网）仍待 a/b/c 决策。
+
+## QA-DEF-P2-04 深诊与修复：探针假绿 + Bearer 前瞻双头（20261214-180619 落盘）
+
+- **假绿实锤（真网 dummy key 实测）**：智谱网关把鉴权失败包进 HTTP 200 信封——`GET /api/anthropic/v1/models` dummy key 返回 `HTTP=200` + body `{"code":401,"msg":"令牌已过期或验证不正确","success":false}`；探针只看 HTTP status → ok:true 假绿。`/v1/messages` POST dummy key：Bearer 与 x-api-key 拒绝文案一致（网关双头都校验）——排除「探针/出话 auth 头分歧」为主因。
+- **修复 A（探针载荷级判据）**：providers.rs `parse_models_payload`——无 `data` 数组即按业务错误折叠透出 msg（官方 Anthropic/OpenAI 形态恒有 data）+ 3 单测（信封失败/官方提取/空 data）。
+- **修复 B（出话 Bearer 前瞻双头）**：llm factory Anthropic 分支 `with_request_adapter` 追加 `Authorization: Bearer <key>`（x-api-key 保留）——智谱官方口径 ANTHROPIC_AUTH_TOKEN=Bearer、官方 Anthropic 双头均收，零回归。llm Cargo.toml 加 reqwest.workspace。
+- **owner 侧未动**：E2E 库实拍 cccccc key_suffix 仍 `ropic`（端点 URL 尾）——401 真根因=key 未换；modelKey 仍 `glm-5.3-falsh` 手误。
+- **自证（直读）**：clippy(llm/http-api/session) EXIT=0；族测试 173/1（唯一红=shell_standing 已登记偶发，单跑复核 1/0 绿）；workspace 级归 DevOps。
+
+## 401 定案合流：owner 已换 key + Bearer 替换式定稿（20261214-181300 落盘）
+
+- **owner 侧动作确认（E2E 库实拍）**：cccccc key_suffix `ropic`→`W5Xn5`（真 key 已换入）、modelKey `glm-5.3-falsh`→`glm-5.3-flash`——owner 侧零剩余动作，401 仍在 = 双头不对称假说升为主因（owner「之前还是 ok 的」= key 在 Claude Code 纯 Bearer 路径可用，佐证）。
+- **证据链修正（对 DevOps 终审）**：探针绿≠key 有效——旧探针只看 HTTP status，智谱把 401 包进 200 信封（dummy key 实测 HTTP=200 + `{"code":401,...}`）→ 假绿；载荷级判据修复（parse_models_payload）已落盘，新二进制探针如实。
+- **修复定稿（替换式 Bearer）**：factory RequestAdapter remove x-api-key → insert Authorization Bearer（双发有「网关按 x-api-key 池校验」残余风险，替换式与 Claude Code 实证路径同形；官方 Anthropic 对 Bearer 同收零回归）。CLIPPY=0 / 族测试 153/0（直读）。
+- **路径 A 可用性**：现行旧 server 无需重建即解锁——cc cccc 协议切 OpenAI 兼容 + `https://open.bigmodel.cn/api/paas/v4`（OpenAICompatible 原生 Bearer），出话立即通；模型 capabilities 保留。
+
+## 400/1211 模型不存在定案 + 双头不对称假说推翻（20261214-181540 落盘）
+
+- **认证已通实证**：owner 真 key 换入后错误 401→**400 [1211] 模型不存在**——旧二进制（只发 x-api-key）过了 bigmodel 认证到模型路由。「同 key Bearer 过/x-api-key 拒」假说被真机推翻；最初 401 纯粹=key 填成端点 URL。
+- **模型名根因（真网检索实证）**：bigmodel Anthropic 兼容端点目录 = GLM-4.6/4.7 系列（glm-4.6/glm-4.7/glm-4.6v 等），**无 glm-5.3-flash**（任务规格拟定名，上游目录不存在）；适配器 model 参数零包装原样透传（factory 代码级核对），库中 model_key 已是 glm-5.3-flash → 纯 owner 侧改码（控制台精确代码，Coding Plan 常见 glm-4.6）。
+- **修复形态定稿（双发）**：factory RequestAdapter 追加 Authorization Bearer（x-api-key 保留）——兼容 Bearer-only 网关（Claude Code 生态）+ 探针/出话认证同源化（QA 登记观察项消除）；注释按真机定案更正。CLIPPY=0 / llm 族 14/0（直读）。
