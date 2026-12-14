@@ -1,6 +1,7 @@
 # P2 Phase 验收报告 · 项目域 + FE2/FE3 前端补全
 
 - 出具：QA Agent，2026-12-14
+- **更新版（2026-12-14，含批4a/4b 增量判定 + QA-DEF-P2-01 Closed——见文末「更新版增补」节；终验证据更新为 `t16p2-final` 四门真全绿）**
 - 依据：测试计划 v2.1（QA 侧最新；入库版 v1.9 见「文档对账」注记）；终验判定 `P2/20261214-093425-t16p2/`（SUMMARY + 四门日志）+ `shell-standing-recheck.log`；全部结论基于 HEAD `5632806` 级只读实测
 - 范围：P2 = 项目域批1+2（必选项目语义，`5896080`）+ FE2（Skills/MCP/UserSelector，`8c322de`）+ FE3-Providers（`fdc70c0`+`ff66d24`）+ FE3 ProjectsPage/选择器/过滤（`df988de`+`5632806`）——**提交面 7 笔全部验证绿后落盘，无署名**
 
@@ -62,3 +63,32 @@ P1 报告 7 项继续有效（MySQL/PG、桌面 E2E、files 反查、租户改�
 ## 结论
 
 **Pass。** 终验四门实质全绿（唯一红为既知偶发、预案判定 + QA 独立背书复核证据）、TC-PJ/TC-PV/TC-FE2 增量判定全部通过、隔离硬性标准结构性落地、QA-DEF-P2-01 处置合规（运行时风险已封死、根治有排期有归属）。**建议 PM 宣布 P2 Phase Accepted**——附条件：QA-DEF-P2-01 根治与缺口 1/2 三字段随批 4 关闭（已裁定，进批 4 验收门）；A 稳定性包排期建议随 P2 结论一并呈 owner。
+
+---
+
+## 更新版增补（2026-12-14，批4a/4b 增量判定 + QA-DEF-P2-01 正式 Closed）
+
+### 终验证据更新：`t16p2-final` 四门真全绿
+
+`P2/20261214-162142-t16p2-final/SUMMARY.txt` 实测（HEAD `f1eb3c5`，树 1 行禁入）：gate1 fmt=0 / gate2 clippy=0 / **gate3 ws-test(-j4) exit=0（全量绿，shell_standing 本轮未复发——既知偶发销案证据链完整）** / gate4 pnpm 0/0/0；verify end 16:26:53。原报告 Gate3 的「偶发 + 预案判定」在本轮**不再需要**——终验以真全绿收口。
+
+### 批4a/4b 增量判定 — **Pass（源码级实测）**
+
+提交链：批4a `918f8b8`（协议 v8 + providerId 必填列 + 解析链 v2 + 自动路由 + tags + ProviderDto 三字段）→ 批4b `3d26910`（AppSidebar 双必选/过滤）+ `f1eb3c5`（SessionSettings v8 重写 + ProvidersPage 三字段消费/模型管理弹窗）——fe4b 判定（16:02:59）先于提交，R3 链条完整。
+
+| 判定格 | 实测证据 |
+|---|---|
+| TC-PV-02 正式出格（降级解除） | `ProviderDto` 生成物含三字段（`myRelation`/`ownerUserId`/`visibility`，根治注释在位）；行级显隐 `rowEditable = canManage ∨ myRelation==='owner' ∨ 'editor'` 实测（ProvidersPage :90-91/:174）——§4.1 行级面正确 |
+| QA-DEF-P2-01 关闭链 | 三段齐：① 临时修复 `ff66d24`（fe4b 判定覆盖其 build 面）✓ ② 根治（批4a 三字段 + 批4b 可见性回读 Tag/弹窗真值默认）✓ ③ 判定 `t16p2-final` 全量绿 ✓ → **正式 Closed** |
+| visibilityDirty 兜底 | `if (visibilityDirty)` 才下发（:387-388 实测）——双防线形态与批4 终裁一致 |
+| SessionSettings v8 | 供应商必选绑定 + optgroup 级联（切供应商斩断旧 modelId——一致性守卫前端面）+ taskType 受控五值 + 徽标/筛选（源码 + vitest 880 例绿） |
+| TC-PJ 前端面 | ProjectsPage 边界格 A 保护（默认项目 1001 文案透出）+ 双必选选择器（projectId/providerId 随 body 上行断言）+ 过滤空列表项目级空态（源码 + 测试实测） |
+| TC-PV-05 扩展 | ProvidersPage 模型管理弹窗（tags 受控四值 chips + bigint 入参 + CRUD）——模型域 tags 维护面落地 |
+
+### QA-DEF-P2-01 — **Closed**
+
+三段关闭链齐备（见上）；验收附条件（根治随批 4 关闭）已满足。P2 开放缺陷：**0**。
+
+### 更新版结论
+
+**Pass（维持并强化）。** 批4a/4b 增量全部通过、QA-DEF-P2-01 正式 Closed、终验以真全绿收口（无偶发豁免）。**建议 PM 宣布 P2 Phase Accepted**（此前附条件已满足，无条件收口）。批4b 后剩余：E2E 两段实操验证（① 段界面验证不依赖代理上游可先行；② 段 glm-5.3-flash 真实出话等 owner 配置 cc 代理上游）——属 P2 收尾实操交付，非验收门禁；A 稳定性包与 goals 面板按 owner 排期。
