@@ -209,6 +209,7 @@ impl Rig {
 /// spike make_runner 平移：最小 Runner（共享 store/sessions/llm，按需挂审批/ledger/policy）。
 #[allow(clippy::too_many_arguments)]
 fn make_test_runner(
+    app_name: &str,
     store: Arc<SqliteRunStore>,
     sessions: Arc<InMemorySessionService>,
     llm: Arc<ScriptedLlm>,
@@ -229,7 +230,7 @@ fn make_test_runner(
         Err(e) => panic!("LlmAgent 构建失败：{} {}", e.code, e.message),
     };
     let mut builder = Runner::builder()
-        .app_name(APP)
+        .app_name(app_name)
         .agent(Arc::new(agent))
         .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
         .durable_run_store(store.clone() as Arc<dyn DurableRunStore>);
@@ -261,6 +262,7 @@ fn make_worker(rig: &Rig, cfg: GoalWorkerConfig) -> GoalWorker {
         let policy = rig.policy.clone();
         Arc::new(move || {
             Ok(make_test_runner(
+                APP,
                 store.clone(),
                 sessions.clone(),
                 llm.clone(),
@@ -274,7 +276,7 @@ fn make_worker(rig: &Rig, cfg: GoalWorkerConfig) -> GoalWorker {
     match GoalWorker::new(
         rig.store.clone() as Arc<dyn DurableRunStore>,
         rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
-        factory,
+        Arc::new(goal::FactoryRunnerProvider(move || factory())),
         rig.sink.clone(),
         cfg,
     ) {
@@ -1434,4 +1436,148 @@ async fn worker_forwards_pump_events_to_event_forwarder() {
     if !located {
         panic!("转发事件应携带 run_id/session_id 定位，实际 {captured:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Task 3.3（组织基座）：Runner 按 run 身份解析——不同租户不同句柄、同租户同
+// 会话复用（worker 内 (app_name, session_id) 缓存命中即不重复走 provider）
+// ---------------------------------------------------------------------------
+
+/// 记录型 RunnerProvider：记录每次 runner_for 的身份三元组；按 app_name 缓存
+/// 句柄（跨 app_name 各建——Runner 绑定单一 app_name；同 app_name 复用）。
+struct RecordingProvider {
+    calls: Mutex<Vec<(String, String, String)>>,
+    runners: Mutex<std::collections::HashMap<String, Arc<Runner>>>,
+    store: Arc<SqliteRunStore>,
+    sessions: Arc<InMemorySessionService>,
+    llm: Arc<ScriptedLlm>,
+}
+
+#[async_trait::async_trait]
+impl goal::RunnerProvider for RecordingProvider {
+    async fn runner_for(&self, run: &goal::RunIdentity<'_>) -> AppResult<Arc<Runner>> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((
+            run.app_name.to_string(),
+            run.user_id.to_string(),
+            run.session_id.to_string(),
+        ));
+        let mut cache = self.runners.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(run.app_name) {
+            return Ok(Arc::clone(hit));
+        }
+        let runner = Arc::new(make_test_runner(
+            run.app_name,
+            self.store.clone(),
+            self.sessions.clone(),
+            self.llm.clone(),
+            Vec::new(),
+            None,
+            None,
+            None,
+        ));
+        cache.insert(run.app_name.to_string(), Arc::clone(&runner));
+        Ok(runner)
+    }
+}
+
+#[tokio::test]
+async fn runner_is_resolved_per_run_identity() {
+    let rig = Rig::new([
+        ScriptedResponse::text("租户 A 回答"),
+        ScriptedResponse::text("租户 B 回答"),
+        ScriptedResponse::text("租户 A 复用回答"),
+    ])
+    .await;
+    let provider = Arc::new(RecordingProvider {
+        calls: Mutex::new(Vec::new()),
+        runners: Mutex::new(std::collections::HashMap::new()),
+        store: rig.store.clone(),
+        sessions: rig.sessions.clone(),
+        llm: rig.llm.clone(),
+    });
+    let worker = match GoalWorker::new(
+        rig.store.clone() as Arc<dyn DurableRunStore>,
+        rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
+        provider.clone() as Arc<dyn goal::RunnerProvider>,
+        rig.sink.clone(),
+        fast_cfg("identity-worker"),
+    ) {
+        Ok(w) => w,
+        Err(e) => panic!("GoalWorker 构造失败：{e}"),
+    };
+
+    // 两个租户（app_name 不同）各一条绑定会话的 run + 同租户 A 的第三条
+    let app_a = "tenant-a-uuid";
+    let app_b = "tenant-b-uuid";
+    // 会话各建一次（第三条 run 复用 session-a1——ensure_session 幂等复用同会话）
+    for (app, user, session) in [
+        (app_a, "user-a", "session-a1"),
+        (app_b, "user-b", "session-b1"),
+    ] {
+        use adk_session::SessionService as _;
+        match rig
+            .sessions
+            .create(CreateRequest {
+                app_name: app.into(),
+                user_id: user.into(),
+                session_id: Some(session.into()),
+                state: Default::default(),
+            })
+            .await
+        {
+            Ok(_) => {}
+            Err(e) => panic!("预建会话失败：{} {}", e.code, e.message),
+        }
+    }
+    for (app, user, session, text) in [
+        (app_a, "user-a", "session-a1", "甲"),
+        (app_b, "user-b", "session-b1", "乙"),
+        (app_a, "user-a", "session-a1", "丙"),
+    ] {
+        let run = NewRun::new(QUEUE, app, user, AGENT, json!({ "text": text }))
+            .with_session_id(session.to_string());
+        match rig.store.enqueue(run).await {
+            Ok(Enqueued::Created(_)) => {}
+            Ok(other) => panic!("入队应为 Created，实际 {other:?}"),
+            Err(e) => panic!("入队失败：{} {}", e.code, e.message),
+        }
+    }
+
+    // 串行消费三条
+    for _ in 0..3 {
+        worker
+            .claim_once(&tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap_or_else(|e| panic!("claim 不应失败: {e}"));
+    }
+
+    // 断言：三次解析、identity 透传一致；A/B 句柄不同；A 第三次复用同句柄
+    let calls = provider
+        .calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // 第三条（同租户同会话）缓存命中——worker 内 (app_name, session_id) 复用，
+    // 不再走 provider：恰好两次解析
+    assert_eq!(
+        calls.len(),
+        2,
+        "同身份应缓存复用、恰好两次 runner_for：{calls:?}"
+    );
+    assert_eq!(calls[0].0, app_a, "第一条 identity.app_name：{calls:?}");
+    assert_eq!(calls[0].1, "user-a", "identity.user_id 透传：{calls:?}");
+    assert_eq!(
+        calls[0].2, "session-a1",
+        "identity.session_id 透传：{calls:?}"
+    );
+    assert_eq!(calls[1].0, app_b, "第二条租户 B：{calls:?}");
+    let runners = provider.runners.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(runners.len(), 2, "两租户两句柄：{:?}", runners.keys());
+    let ra = runners
+        .get(app_a)
+        .unwrap_or_else(|| panic!("租户 A 句柄应在"));
+    let rb = runners
+        .get(app_b)
+        .unwrap_or_else(|| panic!("租户 B 句柄应在"));
+    assert!(!Arc::ptr_eq(ra, rb), "不同租户的 Runner 句柄必须不同");
 }

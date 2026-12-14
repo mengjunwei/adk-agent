@@ -1,0 +1,103 @@
+// MCP 管理页测试（FE2）：团队强绑定 / 隔离口径 / 探测 / 删除流。
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { McpServersPage } from '@/pages/team/McpServersPage';
+import { ApiClientProvider } from '@/api/context';
+import { ApiClient } from '@/api/client';
+import { Toaster, resetToasts } from '@/components/ui-feedback';
+import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+
+function renderPage(client: unknown) {
+  return render(
+    <ApiClientProvider client={client as ApiClient}>
+      <MemoryRouter initialEntries={['/teams/tm-1/mcp-servers']}>
+        <Toaster />
+        <Routes>
+          <Route path="/teams/:teamId/mcp-servers" element={<McpServersPage />} />
+          <Route path="/login" element={<div>登录页</div>} />
+        </Routes>
+      </MemoryRouter>
+    </ApiClientProvider>,
+  );
+}
+
+const SERVERS = [
+  { id: 'mc-1', slug: 'filesystem', transport: 1, command: 'npx -y @mcp/fs', args: ['/tmp'], envMask: ['API_KEY'], headersMask: [], baseUrl: null, enabled: true },
+  { id: 'mc-2', slug: 'websearch', transport: 2, command: null, args: [], envMask: [], headersMask: ['Authorization'], baseUrl: 'http://127.0.0.1:3000/sse', enabled: false },
+];
+
+describe('McpServersPage（FE2 · 团队强绑定）', () => {
+  beforeEach(() => {
+    resetMe();
+    resetToasts();
+  });
+
+  it('渲染列表：slug/传输 Tag/端点/掩码计数，查询 URL 携带当前 teamId（隔离口径）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['mcp:read', 'mcp:manage'] }));
+    const listMcpServers = vi.fn().mockResolvedValue(SERVERS);
+    renderPage({ listMcpServers });
+    await waitFor(() => expect(screen.getByText('filesystem')).toBeInTheDocument());
+    expect(screen.getByText('websearch')).toBeInTheDocument();
+    expect(screen.getByText('stdio')).toBeInTheDocument();
+    expect(screen.getByText('sse')).toBeInTheDocument();
+    expect(listMcpServers).toHaveBeenCalledWith('tm-1');
+  });
+
+  it('无团队上下文：空态引导 + 不发请求（FE1 降级口径复用）', async () => {
+    resetMe();
+    const listMcpServers = vi.fn();
+    renderPage({ listMcpServers });
+    expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
+    expect(listMcpServers).not.toHaveBeenCalled();
+  });
+
+  it('新建：提交 McpServerUpsert 形状（args 拆行、env pairs 解析）与当前 teamId', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['mcp:read', 'mcp:manage'] }));
+    const createMcpServer = vi.fn().mockResolvedValue({ id: 'mc-new' });
+    renderPage({
+      listMcpServers: vi.fn().mockResolvedValue([]),
+      createMcpServer,
+    });
+    await waitFor(() => expect(screen.getAllByText('新建 MCP').length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByText('新建 MCP')[0]!);
+    await userEvent.type(screen.getByLabelText('slug'), 'filesystem');
+    await userEvent.type(screen.getByLabelText('启动命令'), 'npx -y @mcp/fs');
+    await userEvent.type(screen.getByLabelText('环境变量（每行 KEY=value）'), 'API_KEY=sk-1');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() =>
+      expect(createMcpServer).toHaveBeenCalledWith(
+        'tm-1',
+        expect.objectContaining({ slug: 'filesystem', transport: 1, env: { API_KEY: 'sk-1' }, enabled: true }),
+      ),
+    );
+    expect(await screen.findByTestId('toast-success')).toHaveTextContent('已创建');
+  });
+
+  it('探测：调 probe 端点并成功 toast', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['mcp:read', 'mcp:manage'] }));
+    const probeMcpServer = vi.fn().mockResolvedValue({ ok: true });
+    renderPage({
+      listMcpServers: vi.fn().mockResolvedValue(SERVERS),
+      probeMcpServer,
+    });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '探测连通性' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '探测连通性' })[0]!);
+    await waitFor(() => expect(probeMcpServer).toHaveBeenCalledWith('tm-1', 'mc-1'));
+    expect(await screen.findByTestId('toast-success')).toHaveTextContent('探测完成');
+  });
+
+  it('删除流：ConfirmDialog 确认后调 deleteMcpServer', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['mcp:read', 'mcp:manage'] }));
+    const deleteMcpServer = vi.fn().mockResolvedValue(undefined);
+    renderPage({
+      listMcpServers: vi.fn().mockResolvedValue(SERVERS),
+      deleteMcpServer,
+    });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteMcpServer).toHaveBeenCalledWith('tm-1', 'mc-1'));
+  });
+});

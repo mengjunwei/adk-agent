@@ -67,6 +67,38 @@ fn is_lease_lost(error: &AdkError) -> bool {
     error.code == adk_core::run_store::RUN_STALE_EPOCH_CODE
 }
 
+/// 一次无人值守 run 的身份三元组（组织基座 Task 3.3）：RunnerProvider 据此
+/// 解析当轮 Runner——app_name 即租户（平台身份约定 `app_name = tenant_id`），
+/// 会话行定团队归属；租户/团队不同的 run 必须拿到各自的 Runner（模型与
+/// 工具集按团队装配，Task 3.2 TeamToolsetSource 同源）。
+pub struct RunIdentity<'a> {
+    pub app_name: &'a str,
+    pub user_id: &'a str,
+    pub session_id: &'a str,
+}
+
+/// Runner 解析源（组织基座 Task 3.3）：替代固定工厂——run 的租户/团队/会话
+/// 身份进参，按 run 上下文解析当轮 Runner（生产面 TeamRunnerProvider 按
+/// 租户默认模型 + 团队工具集装配；测试面注入记录型/静态替身）。
+#[async_trait::async_trait]
+pub trait RunnerProvider: Send + Sync {
+    async fn runner_for(&self, run: &RunIdentity<'_>) -> AppResult<Arc<Runner>>;
+}
+
+/// 固定工厂适配器：忽略 run 身份，所有 run 经同一工厂新建 Runner 后 Arc 包装
+/// （既有"每 worker 独建单租户"测试形态与无多租户装配的最小节点用）。
+pub struct FactoryRunnerProvider<F>(pub F);
+
+#[async_trait::async_trait]
+impl<F> RunnerProvider for FactoryRunnerProvider<F>
+where
+    F: Fn() -> AppResult<Runner> + Send + Sync,
+{
+    async fn runner_for(&self, _run: &RunIdentity<'_>) -> AppResult<Arc<Runner>> {
+        Ok(Arc::new((self.0)()?))
+    }
+}
+
 /// 审批停靠到期时间换算（档位→wait 参数，Task 8 两档共用单一换算点）：
 /// `None` = pause 默认档（checkpoint `expires_at=None` + `wait(epoch, None)`——
 /// not_before 恒 NULL，claim 的 waiting 候选永不命中，仅 decide 后 wake 置
@@ -475,34 +507,51 @@ enum RunStopReason {
 pub struct GoalWorker {
     store: Arc<dyn DurableRunStore>,
     sessions: Arc<dyn SessionService>,
-    /// 每 worker 独建的 Runner（不可克隆；工厂由装配层注入）。Arc 包装供
-    /// activity hook 持有（活跃注册桥需要 runner 句柄——Deref 透明零调用点改动）。
-    runner: Arc<Runner>,
+    /// Runner 解析源（组织基座 Task 3.3）：按 run 的 (租户, 团队, 会话) 身份
+    /// 解析当轮 Runner——worker 内按 (app_name, session_id) 缓存句柄（会话行
+    /// 定团队归属，同会话即同团队 → 复用同一 Runner；缓存 miss 才走 provider）。
+    provider: Arc<dyn RunnerProvider>,
+    /// 已解析 Runner 缓存：(app_name, session_id) → Runner（provider 惰性装配
+    /// 有真实成本——模型客户端/工具集装载，同身份复用；跨 worker 不共享）。
+    runner_cache: Mutex<std::collections::HashMap<(String, String), Arc<Runner>>>,
     outcome: Arc<dyn RunOutcomeSink>,
     cfg: GoalWorkerConfig,
 }
 
 impl GoalWorker {
-    /// 构造 worker（立即调用工厂独建 Runner——每 worker 一个实例）。
-    ///
-    /// # Errors
-    ///
-    /// 工厂构造 Runner 失败原样透出。
+    /// 构造 worker（Runner 惰性解析——首轮 execute_run 按 run 身份走 provider，
+    /// 构造期零 IO；原"立即独建"语义由 [`FactoryRunnerProvider`] 首轮等价达成）。
     pub fn new(
         store: Arc<dyn DurableRunStore>,
         sessions: Arc<dyn SessionService>,
-        runner_factory: Arc<dyn Fn() -> AppResult<Runner> + Send + Sync>,
+        provider: Arc<dyn RunnerProvider>,
         outcome: Arc<dyn RunOutcomeSink>,
         cfg: GoalWorkerConfig,
     ) -> AppResult<Self> {
-        let runner = Arc::new(runner_factory()?);
         Ok(Self {
             store,
             sessions,
-            runner,
+            provider,
+            runner_cache: Mutex::new(std::collections::HashMap::new()),
             outcome,
             cfg,
         })
+    }
+
+    /// 按 run 身份解析当轮 Runner（缓存优先——(app_name, session_id) 命中即
+    /// 复用；miss 走 provider 并回填）。
+    async fn runner_for(&self, run: &RunIdentity<'_>) -> AppResult<Arc<Runner>> {
+        let key = (run.app_name.to_string(), run.session_id.to_string());
+        if let Ok(cache) = self.runner_cache.lock()
+            && let Some(hit) = cache.get(&key)
+        {
+            return Ok(Arc::clone(hit));
+        }
+        let runner = self.provider.runner_for(run).await?;
+        if let Ok(mut cache) = self.runner_cache.lock() {
+            cache.insert(key, Arc::clone(&runner));
+        }
+        Ok(runner)
     }
 
     /// 循环主体：select shutdown 即退；claim 成功连续吞吐；空轮 sleep(poll) 与
@@ -625,6 +674,15 @@ impl GoalWorker {
         )
         .await?;
 
+        // Runner 按 run 身份解析（组织基座 Task 3.3）：租户/团队/会话进参，
+        // 缓存复用同身份句柄；解析失败本轮放弃（Upstream 透出退避重试）。
+        let identity = RunIdentity {
+            app_name: &record.app_name,
+            user_id: &record.user_id,
+            session_id: &session_id,
+        };
+        let runner = self.runner_for(&identity).await?;
+
         // 首轮记录续跑点（checkpoint 是恢复轮的执行上下文指针）。
         if !lease_recovered && !approval_resume {
             self.store
@@ -652,8 +710,7 @@ impl GoalWorker {
         // ④ 租约恢复轮先回填悬空工具调用（attempt>1；ledger 由 Runner 装配侧保证，
         // 缺失则 runner 跳过不回填）。
         if lease_recovered {
-            match self
-                .runner
+            match runner
                 .recover_unanswered_calls(&record.user_id, &session_id)
                 .await
             {
@@ -666,7 +723,7 @@ impl GoalWorker {
 
         // ⑤ RunConfig：durable_run_id + 预算（runner 预算 narrowed(input 携带)，
         // 只窄不宽；任一侧 None 即用另一侧）。
-        let runner_budget = self.runner.run_config().budget.clone();
+        let runner_budget = runner.run_config().budget.clone();
         let budget = match limits.as_ref().and_then(|l| l.budget.clone()) {
             Some(run_budget) => Some(match runner_budget {
                 Some(base) => base.narrowed(&run_budget),
@@ -684,8 +741,7 @@ impl GoalWorker {
         // ToolCeiling 文档语义：deny is final，子 run 永不可调父工具集外的工具；
         // ToolCeiling::POLICY_REF == "subagent-tool-ceiling" 进审计）
         if let Some(allowed) = limits.as_ref().and_then(|l| l.allowed_tools.clone()) {
-            let mut layers: Vec<Arc<dyn ToolPolicy>> = self
-                .runner
+            let mut layers: Vec<Arc<dyn ToolPolicy>> = runner
                 .run_config()
                 .tool_policy
                 .clone()
@@ -716,7 +772,7 @@ impl GoalWorker {
             self.cfg.activity_hook.clone(),
             ctx.session_id.as_deref().unwrap_or(""),
             ctx.source.as_deref(),
-            self.runner.clone(),
+            runner.clone(),
         );
 
         // ⑥ content：恢复轮（租约恢复/审批恢复）空 user turn 由框架从历史接续；
@@ -747,8 +803,7 @@ impl GoalWorker {
                 return Err(AppError::Invalid(format!("run session_id 非法：{error}")));
             }
         };
-        let mut stream = match self
-            .runner
+        let mut stream = match runner
             .run_with_config(user_id, session, content, Some(run_config))
             .await
         {

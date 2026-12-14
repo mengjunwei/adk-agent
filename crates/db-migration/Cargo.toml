@@ -24,6 +24,9 @@ sea-orm-migration.workspace = true
 async-trait.workspace = true
 
 [dev-dependencies]
+uuid.workspace = true
+db-entities.workspace = true
+chrono.workspace = true
 tokio.workspace = true
 config.workspace = true
 db-core = { workspace = true, features = ["test-support"] }

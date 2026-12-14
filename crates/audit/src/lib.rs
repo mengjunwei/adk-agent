@@ -296,8 +296,9 @@ impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
 // resource_type ← draft.kind（tool_call/approval/governance/...）
 // resource_id   ← ext.sessionId（session 维度检索口径）
 // detail        ← decision/outcome/policy_ref/args_digest/actor/ext 全量结构化
-// tenant_id     ← actor.tenant（adk 身份 app_name=tenant 口径）解析 Uuid，缺省
-//                 兜底 default_tenant（框架默认 derived principal 无 tenant 字段）
+// tenant_id     ← actor.tenant（app_name=tenant 口径）解析 Uuid → 缺省时
+//                 ext.sessionId 反查会话行租户 → 均缺席兜底 nil（A1 无默认租户，
+//                 桥不持全局兜底租户；框架 derived principal 不带 tenant 字段）
 // user_id       ← actor.on_behalf_of.id 解析 Uuid（我方 subject id 即 user UUID）
 // ip            ← "unknown"（框架事件无网络面信息）
 // digest        ← "sha256:<hex>"（canonical JSON——serde_json Map 键序确定性）
@@ -310,18 +311,26 @@ impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
 /// （GoalWorkerConfig.audit）两路径的 RunConfig.audit。
 pub struct AdkAuditBridge {
     inner: std::sync::Arc<AuditRecorderImpl>,
-    default_tenant: Uuid,
 }
 
 impl AdkAuditBridge {
     /// 以既有审计实现为后端构造（同实例多消费：http 中间件/检索/框架事件共用，
-    /// 审查 M-2 口径不破）。`default_tenant` 为 actor.tenant 缺省时的兜底租户。
-    pub fn new(inner: std::sync::Arc<AuditRecorderImpl>, default_tenant: Uuid) -> Self {
-        Self {
-            inner,
-            default_tenant,
-        }
+    /// 审查 M-2 口径不破）。租户解析不持全局兜底租户（A1 口径）：actor.tenant
+    /// 优先，ext.sessionId 反查会话租户，均缺席落 nil。
+    pub fn new(inner: std::sync::Arc<AuditRecorderImpl>) -> Self {
+        Self { inner }
     }
+}
+
+/// ext.sessionId 反查会话行租户（治理审计行随会话归属——actor 未携带租户时）。
+/// 会话行缺席（框架直驱测试桩等）返回 None，由调用方落 nil 兜底。
+async fn session_tenant(db: &db_core::Database, session_id: Uuid) -> Option<Uuid> {
+    db_entities::sessions::Entity::find_by_id(session_id)
+        .one(db.conn())
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.tenant_id)
 }
 
 /// AppError → adk_core::AdkError 映射（AuditTrail 按 failure_mode 处理——Block
@@ -382,14 +391,26 @@ impl adk_core::audit_log::AuditRecorder for AdkAuditBridge {
     }
 
     async fn record(&self, draft: adk_core::audit_log::AuditRecordDraft) -> adk_core::Result<()> {
-        // tenant：actor.tenant（adk 身份 app_name=tenant 口径）优先，缺省兜
-        // default_tenant（audit_logs 租户列 NOT NULL，框架 derived principal 不带）
-        let tenant = draft
+        // tenant 解析序（A1 无默认租户——桥不持全局兜底租户）：
+        // ① actor.tenant（app_name=tenant 口径，ctx 显式携带）解析 Uuid；
+        // ② 缺省时 ext.sessionId 反查会话行租户（治理 path 事件行随会话归属）；
+        // ③ 均缺席兜底 nil（audit_logs 租户列 NOT NULL，nil 仅无归属信息的极端事件）
+        let mut tenant = draft
             .actor
             .tenant
             .as_deref()
-            .and_then(|t| Uuid::parse_str(t).ok())
-            .unwrap_or(self.default_tenant);
+            .and_then(|t| Uuid::parse_str(t).ok());
+        if tenant.is_none() {
+            let session_id = draft
+                .ext
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok());
+            if let Some(sid) = session_id {
+                tenant = session_tenant(&self.inner.db, sid).await;
+            }
+        }
+        let tenant = tenant.unwrap_or_else(Uuid::nil);
         // user：subject id 即我方 user UUID；非 UUID subject（外部身份系统）不落
         let user = draft
             .actor

@@ -37,17 +37,18 @@ async fn setup() -> (ApprovalGateImpl, db_core::Database, Uuid, Uuid, Uuid) {
 }
 
 /// FK 父行 users 预置（approval_rules.user_id 引用）。
-async fn seed_user(db: &db_core::Database, tenant: Uuid, user: Uuid) {
+/// A1 用户全局化：users 不再挂租户列，tenant 形参仅为调用点签名稳定保留。
+async fn seed_user(db: &db_core::Database, _tenant: Uuid, user: Uuid) {
     db_entities::users::ActiveModel {
         id: Set(user),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("tester-{}", Uuid::now_v7().simple()))),
         deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("测试用户".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await

@@ -51,6 +51,23 @@ pub fn export_all_ts(dir: &str) -> AppResult<usize> {
     export_type!(dir, &mut failures, CapabilityReport);
     export_type!(dir, &mut failures, GoalSnapshot);
     export_type!(dir, &mut failures, ContextBreakdownItem);
+    // 组织与权限域（Task 4.2）
+    export_type!(dir, &mut failures, MeDto);
+    export_type!(dir, &mut failures, MeUser);
+    export_type!(dir, &mut failures, MeTenant);
+    export_type!(dir, &mut failures, MeTeam);
+    export_type!(dir, &mut failures, TenantDto);
+    export_type!(dir, &mut failures, TeamDto);
+    export_type!(dir, &mut failures, MemberDto);
+    export_type!(dir, &mut failures, RoleDto);
+    export_type!(dir, &mut failures, PermItemDto);
+    export_type!(dir, &mut failures, AccountDto);
+    export_type!(dir, &mut failures, GrantDto);
+    export_type!(dir, &mut failures, ResourceGrantBody);
+    export_type!(dir, &mut failures, GrantEntry);
+    export_type!(dir, &mut failures, VisibilityBody);
+    // 项目域（P2 批 2）：项目投影
+    export_type!(dir, &mut failures, ProjectDto);
     // SSE 与错误信封
     export_type!(dir, &mut failures, SseEvent);
     export_type!(dir, &mut failures, util::ErrorEnvelope);

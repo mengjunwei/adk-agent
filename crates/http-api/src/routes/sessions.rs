@@ -7,33 +7,71 @@ use sea_orm::QueryFilter;
 use uuid::Uuid;
 use wire::dto::SessionPatch;
 
+use crate::context::load_session_ctx;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::state::{AppState, Auth, can_access_session};
+use crate::state::AppState;
 
 #[derive(serde::Deserialize, Default)]
 pub struct ListQuery {
     pub mine_only: Option<bool>,
     pub limit: Option<u64>,
     pub before: Option<String>,
+    /// 项目过滤（P2 项目域批 2）：`<uuid>` = 指定项目 / `none` = 未挂项目 /
+    /// 缺省 = 全部。列表过滤是查询语义（QA R-c 定稿）：不存在的 project_id → 空列表，
+    /// 不适用资源 404 防探测。
+    pub project_id: Option<String>,
 }
 
+/// 团队域列表（组织基座 Task 4.4：路由 /api/teams/{team_id}/sessions）——
+/// 持 `session:manage_any` 可看全团队，否则仅本人会话。
 pub async fn list(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: crate::context::TeamCtx,
     Query(q): Query<ListQuery>,
 ) -> Response {
-    // 持 session:manage_any 可看全租户会话（过渡：团队路由上线后收窄为本团队）
-    let manage_any = !q.mine_only.unwrap_or(false)
-        && state
-            .authz
-            .has_perm_in_tenant(p.tenant_id, p.user_id, authz::perms::SESSION_MANAGE_ANY)
-            .await
-            .unwrap_or(false);
-    let owner = if manage_any { None } else { Some(p.user_id) };
+    // C3 终裁（PM，spec §4.2 为唯一依据）：列表 = 纯成员语义——TeamCtx 提取成功
+    // 即可列（自己的 ∪ 被授权的 ∪ manage_any 全团队）；session:create 只守新建
+    // 与上传；成员侧列表无 403 分支，非成员/不存在/已归档一律 404 防探测。
+    // mine_only=true 恒严格本人。
+    let mine_only = q.mine_only.unwrap_or(false);
+    let manage_any = !mine_only && ctx.perms.contains(authz::perms::SESSION_MANAGE_ANY);
+    let (owner, grant_ids) = if manage_any {
+        (None, Vec::new())
+    } else {
+        let grant_ids = if mine_only {
+            Vec::new()
+        } else {
+            match db_entities::grants::Entity::find()
+                .filter(db_entities::grants::Column::TenantId.eq(ctx.tenant_id))
+                .filter(db_entities::grants::Column::SubjectId.eq(ctx.principal.user_id))
+                .filter(db_entities::grants::Column::ResourceType.eq("session"))
+                .all(state.db.conn())
+                .await
+            {
+                Ok(rows) => rows.into_iter().map(|g| g.resource_id).collect(),
+                Err(e) => return error_response(crate::routes::db_err(e), &new_trace_id()),
+            }
+        };
+        (Some(ctx.principal.user_id), grant_ids)
+    };
+    let Some(scope) = project_scope(&q.project_id) else {
+        // 非法 project_id（非 UUID）→ 空列表（R-c：查询语义无匹配即空）
+        return ok_json(wire::dto::Page::<wire::dto::SessionDto> {
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    };
     match state
         .sessions
-        .list(p.tenant_id, owner, q.limit.unwrap_or(20).min(100), q.before)
+        .list_for_team(
+            ctx.team_id,
+            owner,
+            grant_ids,
+            scope,
+            q.limit.unwrap_or(20).min(100),
+            q.before,
+        )
         .await
     {
         Ok(items) => {
@@ -47,41 +85,150 @@ pub async fn list(
 }
 
 /// phase3 dto 定稿无 CreateSessionRequest：http-api 层最简内联结构。
+/// 契约口径（T1.4 定稿）：camelCase 为主形（modelId），`model_id` 经 alias
+/// 兼容过渡期 snake 形——两种形状都收，杜绝 serde 静默丢字段。
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionCreateBody {
     pub title: Option<String>,
+    #[serde(alias = "model_id")]
     pub model_id: Option<String>,
+    /// 绑定供应商（批4a-v2 **必填**——缺失 422 / 无效异团队 404 防探测 / 停用零模型
+    /// 1001 显式报错，解析链 v2 全链显式失败哲学）。
+    #[serde(alias = "provider_id")]
+    pub provider_id: String,
+    /// 任务类型（批4a-v2 能力自动路由信号，受控五值；general = 不路由）。
+    #[serde(default, alias = "task_type")]
+    pub task_type: Option<String>,
     pub source: Option<i16>,
+    /// 项目挂点（P2 决策①**必选**——新建会话必须挂项目）。指向不存在/异团队项目 →
+    /// 404 防探测合并（QA R-b 定稿：不区分「不存在」与「不在本团队」）。
+    #[serde(alias = "project_id")]
+    pub project_id: String,
 }
 
+/// `?project_id=` 查询参数 → 过滤档（必选语义：全部/各项目两态）。`None` = 缺省全部；
+/// `Some(None)` = 非法值（非 UUID）→ 空列表信号（R-c：列表过滤是查询语义，无匹配即空，
+/// 不适用资源 404 防探测）；`Some(Some(scope))` = 过滤档。
+/// 供应商挂点解析（批4a-v2 R-b 同款 404 防探测）：uuid 解析失败 / 供应商不存在 /
+/// 异团队 → 404 同形（启用校验在读侧解析链 1001 显式报错——写侧只验归属存在性）。
+async fn resolve_provider_mount(
+    state: &AppState,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    raw: &str,
+) -> Result<Uuid, Response> {
+    let Ok(pid) = Uuid::parse_str(raw) else {
+        return Err(error_response(util::AppError::NotFound, &new_trace_id()));
+    };
+    let ok = db_entities::llm_providers::Entity::find_by_id(pid)
+        .filter(db_entities::llm_providers::Column::TeamId.eq(team_id))
+        .filter(db_entities::llm_providers::Column::TenantId.eq(tenant_id))
+        .one(state.db.conn())
+        .await
+        .map_err(|e| error_response(crate::routes::db_err(e), &new_trace_id()))?
+        .is_some();
+    if !ok {
+        return Err(error_response(util::AppError::NotFound, &new_trace_id()));
+    }
+    Ok(pid)
+}
+
+fn project_scope(raw: &Option<String>) -> Option<session::ProjectScope> {
+    match raw.as_deref() {
+        None => Some(session::ProjectScope::All),
+        Some(s) => Uuid::parse_str(s).ok().map(session::ProjectScope::Assigned),
+    }
+}
+
+/// 项目挂点解析（R-b 防探测 404）：uuid 解析失败 / 项目不存在 / 项目不属目标团队
+/// 一律 404 同形——不向客户端区分「不存在」与「不在本团队」。
+async fn resolve_project_mount(
+    state: &AppState,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    raw: &str,
+) -> Result<Uuid, Response> {
+    let Ok(pid) = Uuid::parse_str(raw) else {
+        return Err(error_response(util::AppError::NotFound, &new_trace_id()));
+    };
+    let ok = db_entities::projects::Entity::find_by_id(pid)
+        .filter(db_entities::projects::Column::TeamId.eq(team_id))
+        .filter(db_entities::projects::Column::TenantId.eq(tenant_id))
+        .one(state.db.conn())
+        .await
+        .map_err(|e| error_response(crate::routes::db_err(e), &new_trace_id()))?
+        .is_some();
+    if !ok {
+        return Err(error_response(util::AppError::NotFound, &new_trace_id()));
+    }
+    Ok(pid)
+}
+
+/// 新建会话（组织基座 Task 4.4：路由 /api/teams/{team_id}/sessions）——归属
+/// 即路径团队；门控 `session:create`。
 pub async fn create(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: crate::context::TeamCtx,
     axum::Json(body): axum::Json<SessionCreateBody>,
 ) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::SESSION_CREATE) {
+        return resp;
+    }
     let model_id = body
         .model_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok());
-    // 过渡：会话路由迁到 /api/teams/{team_id}/sessions 之前，新会话落在租户的默认团队
-    let team_id = match state.org.default_team_of(p.tenant_id).await {
-        Ok(id) => id,
-        Err(e) => return error_response(e, &new_trace_id()),
-    };
+    let project_id =
+        match resolve_project_mount(&state, ctx.tenant_id, ctx.team_id, &body.project_id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    // 绑定供应商写侧（批4a-v2 R-b 同款 404 防探测）：providerId 指向不存在/异团队
+    // 供应商 → 404 同形；解析链 v2 的停用/零模型 1001 显式报错在读侧（resolver）。
+    let provider_id =
+        match resolve_provider_mount(&state, ctx.tenant_id, ctx.team_id, &body.provider_id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    // taskType（批4a-v2 自动路由信号）：受控五值校验（词表外 1001），general/缺省不路由
+    if let Some(tt) = &body.task_type
+        && !matches!(
+            tt.as_str(),
+            "complex" | "vision" | "compaction" | "simple" | "general"
+        )
+    {
+        return error_response(
+            util::AppError::Invalid(format!(
+                "taskType \"{tt}\" 不在受控词表（允许：complex/vision/compaction/simple/general）"
+            )),
+            &new_trace_id(),
+        );
+    }
+    let initial_settings = serde_json::json!({
+        "providerId": provider_id.to_string(),
+        "taskType": body.task_type.clone().unwrap_or_else(|| "general".into()),
+    });
     match state
         .sessions
         .create(
-            p.tenant_id,
-            team_id,
-            p.user_id,
+            ctx.tenant_id,
+            ctx.team_id,
+            ctx.principal.user_id,
             body.title.as_deref(),
             model_id,
             body.source.unwrap_or(1),
+            project_id,
+            provider_id,
+            Some(initial_settings),
         )
         .await
     {
-        Ok(id) => match state.sessions.get(p.tenant_id, id).await {
-            Ok(dto) => ok_json(dto),
+        Ok(id) => match state.sessions.get(ctx.tenant_id, id).await {
+            Ok(mut dto) => {
+                dto.my_relation = "owner".into();
+                ok_json(dto)
+            }
             Err(e) => error_response(e, &new_trace_id()),
         },
         Err(e) => error_response(e, &new_trace_id()),
@@ -93,30 +240,102 @@ pub async fn create(
 /// 加载失败即用户所见"回显不出来"主因之一。鉴权/回读形态对齐 patch 既有口径）。
 pub async fn get_one(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if let Err(resp) = sctx.require_read() {
+        return resp;
     }
-    match state.sessions.get(p.tenant_id, id).await {
-        Ok(dto) => ok_json(dto),
+    match state.sessions.get(sctx.tenant_id, id).await {
+        Ok(mut dto) => {
+            dto.my_relation = relation_tag(sctx.relation).into();
+            ok_json(dto)
+        }
         Err(e) => error_response(e, &new_trace_id()),
+    }
+}
+
+/// SessionRelation → wire my_relation 串（"" = 无关系）。
+fn relation_tag(r: crate::context::SessionRelation) -> &'static str {
+    match r {
+        crate::context::SessionRelation::Owner => "owner",
+        crate::context::SessionRelation::Admin => "admin",
+        crate::context::SessionRelation::Editor => "editor",
+        crate::context::SessionRelation::Viewer => "viewer",
+        crate::context::SessionRelation::None => "",
     }
 }
 
 pub async fn patch(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
-    axum::Json(body): axum::Json<SessionPatch>,
+    axum::Json(mut body): axum::Json<SessionPatch>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if let Err(resp) = sctx.require_write() {
+        return resp;
     }
-    match state.sessions.update(p.tenant_id, id, body).await {
-        Ok(()) => match state.sessions.get(p.tenant_id, id).await {
-            Ok(dto) => ok_json(dto),
+    // 项目换挂校验（R-b 防探测 404）：Some(目标)时目标项目须存在且属本会话所在团队；
+    // None（缺失）= 不动挂点（必选语义下摘除已消失）。
+    if let Some(target) = &body.project_id {
+        let mount =
+            match resolve_project_mount(&state, sctx.tenant_id, sctx.row.team_id, target).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+        body.project_id = Some(mount.to_string());
+    }
+    // 供应商绑定写侧（批4a R-b 同款 404）：settings.providerId 指向不存在/异团队
+    // 供应商 → 404 防探测；写入保持 settings JSON 单一存储位（解析链读 JSON）。
+    let supplier_probe = body
+        .settings
+        .as_ref()
+        .and_then(|s| s.get("providerId"))
+        .and_then(|v| v.as_str())
+        .map(|pid| {
+            (
+                Uuid::parse_str(pid).unwrap_or_else(|_| Uuid::nil()),
+                pid.to_string(),
+            )
+        });
+    if let Some((probe_pid, _)) = supplier_probe {
+        let supplier_ok = db_entities::llm_providers::Entity::find_by_id(probe_pid)
+            .filter(db_entities::llm_providers::Column::TenantId.eq(sctx.tenant_id))
+            .filter(db_entities::llm_providers::Column::TeamId.eq(sctx.row.team_id))
+            .one(state.db.conn())
+            .await
+            .map(|v| v.is_some())
+            .unwrap_or(false);
+        if !supplier_ok {
+            return error_response(util::AppError::NotFound, &new_trace_id());
+        }
+    }
+    // B 期遗留根治桥（QA 回归格⑥）：前端 SessionSettingsPage 写 settings.modelId
+    // （JSON 键），模型解析读列 model_id——双通道不同步即「选了不生效」。此处把
+    // settings.modelId 投影到顶层 model_id，保证写通道与读通道一致（列为准）。
+    if body.model_id.is_none() {
+        let mid = body
+            .settings
+            .as_ref()
+            .and_then(|s| s.get("modelId"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        body.model_id = mid;
+    }
+    match state.sessions.update(sctx.tenant_id, id, body).await {
+        Ok(()) => match state.sessions.get(sctx.tenant_id, id).await {
+            Ok(mut dto) => {
+                dto.my_relation = relation_tag(sctx.relation).into();
+                ok_json(dto)
+            }
             Err(e) => error_response(e, &new_trace_id()),
         },
         Err(e) => error_response(e, &new_trace_id()),
@@ -126,15 +345,20 @@ pub async fn patch(
 /// 两段式删除：未归档→archive（幂等）；已归档→purge 物理清除。
 pub async fn delete(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    // §4.2 删除 = 属主 ∨ `session:manage_any`（editor 授权不含删除——与写域分离）
+    if let Err(resp) = sctx.require_delete() {
+        return resp;
     }
-    let result = match state.sessions.get(p.tenant_id, id).await {
-        Ok(dto) if dto.archived_at.is_none() => state.sessions.archive(p.tenant_id, id).await,
-        Ok(_) => state.sessions.purge(p.tenant_id, id).await,
+    let result = match state.sessions.get(sctx.tenant_id, id).await {
+        Ok(dto) if dto.archived_at.is_none() => state.sessions.archive(sctx.tenant_id, id).await,
+        Ok(_) => state.sessions.purge(sctx.tenant_id, id).await,
         Err(e) => Err(e),
     };
     match result {
@@ -167,12 +391,16 @@ pub struct EventsQuery {
 /// 增量游标回放：ordinal > cursor 严格递增（§2.1 规范 9，禁全量拉取）。
 pub async fn events(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
     Query(q): Query<EventsQuery>,
 ) -> Response {
-    if let Err(e) = ensure_access(&state, &p, id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if let Err(resp) = sctx.require_read() {
+        return resp;
     }
     let limit = q.limit.unwrap_or(200).min(1000);
     match state
@@ -236,41 +464,17 @@ fn kind_name(kind: i16) -> String {
     .to_string()
 }
 
-/// 归属校验：读取会话行拿 owner，交 can_access_session 判定（属主/管理员/session:manage_any/授权读）。
+/// 归属校验（组织基座 Task 4.4）：经 [`load_session_ctx`] 读关系，可读即过
+///（属主/admin/editor/viewer/manage_any）。
 pub(crate) async fn ensure_access(
     state: &AppState,
     p: &authn::AuthPrincipal,
     session_id: Uuid,
 ) -> util::AppResult<()> {
-    ensure_access_owner(state, p, session_id).await.map(|_| ())
-}
-
-/// 归属校验 + 会话属主读取（Task 13 ledger ④）：run/steer/cancel 的 owner_user_id
-/// 统一取 `m.owner_user_id`（会话属主）而非操作者 principal——adk 身份
-/// （app/user/session 寻址）在协作者/管理员代操作时保持与会话属主自跑一致，
-/// 租约/审批/历史寻址不随操作者漂移。归属判定与 ensure_access 同口径。
-pub(crate) async fn ensure_access_owner(
-    state: &AppState,
-    p: &authn::AuthPrincipal,
-    session_id: Uuid,
-) -> util::AppResult<Uuid> {
-    let m = db_entities::sessions::Entity::find_by_id(session_id)
-        .filter(db_entities::sessions::Column::TenantId.eq(p.tenant_id))
-        .one(state.db.conn())
-        .await
-        .map_err(db_err)?
-        .ok_or(util::AppError::NotFound)?;
-    if can_access_session(state, p, m.owner_user_id, session_id)
-        .await
-        .unwrap_or(false)
-    {
-        Ok(m.owner_user_id)
+    let ctx = load_session_ctx(state, p, session_id).await?;
+    if ctx.can_read() {
+        Ok(())
     } else {
         Err(util::AppError::Forbidden)
     }
-}
-
-/// DbErr → AppError 统一映射（域 crate 同款惯例；db-core 不提供 map_db_err）。
-fn db_err(e: sea_orm::DbErr) -> util::AppError {
-    util::AppError::Database(e.to_string())
 }

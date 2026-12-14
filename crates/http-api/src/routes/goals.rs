@@ -67,8 +67,12 @@ pub async fn create_goal(
     let Some(goal_rt) = state.goal.clone() else {
         return goal_disabled_fallback();
     };
-    if let Err(e) = crate::routes::sessions::ensure_access(&state, &p, session_id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match crate::context::load_session_ctx(&state, &p, session_id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if !sctx.can_write() {
+        return error_response(util::AppError::Forbidden, &new_trace_id());
     }
     if body.objective.trim().is_empty() {
         return error_response(
@@ -79,7 +83,7 @@ pub async fn create_goal(
     match goal_rt
         .lifecycle
         .start_goal(
-            p.tenant_id,
+            sctx.tenant_id,
             &p.user_id.to_string(),
             session_id,
             &body.objective,
@@ -101,10 +105,18 @@ pub async fn get_goal(
     let Some(goal_rt) = state.goal.clone() else {
         return goal_disabled_fallback();
     };
-    if let Err(e) = crate::routes::sessions::ensure_access(&state, &p, session_id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match crate::context::load_session_ctx(&state, &p, session_id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if !sctx.can_read() {
+        return error_response(util::AppError::Forbidden, &new_trace_id());
     }
-    match goal_rt.store.get_for_session(p.tenant_id, session_id).await {
+    match goal_rt
+        .store
+        .get_for_session(sctx.tenant_id, session_id)
+        .await
+    {
         Ok(Some(snap)) => ok_json(snap),
         // 无 goal：404 语义以空信封承载（前端判空即"未设置目标"）
         Ok(None) => ok_json(serde_json::json!({})),
@@ -122,8 +134,12 @@ pub async fn patch_goal(
     let Some(goal_rt) = state.goal.clone() else {
         return goal_disabled_fallback();
     };
-    if let Err(e) = crate::routes::sessions::ensure_access(&state, &p, session_id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match crate::context::load_session_ctx(&state, &p, session_id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if !sctx.can_write() {
+        return error_response(util::AppError::Forbidden, &new_trace_id());
     }
     // 状态解析先行（非法值 400，不触库）
     let req_status = match body.status.as_deref() {
@@ -142,7 +158,11 @@ pub async fn patch_goal(
     };
     // 定位当前行（单会话单 goal；归属性已在 ensure_access 校验，行不存在按
     // 不可见处理——与 GET 的 None 空信封不同，PATCH 是操作，目标缺失报 404）
-    let current = match goal_rt.store.get_for_session(p.tenant_id, session_id).await {
+    let current = match goal_rt
+        .store
+        .get_for_session(sctx.tenant_id, session_id)
+        .await
+    {
         Ok(Some(c)) => c,
         Ok(None) => return error_response(util::AppError::NotFound, &new_trace_id()),
         Err(e) => {
@@ -207,10 +227,18 @@ pub async fn delete_goal(
     let Some(goal_rt) = state.goal.clone() else {
         return goal_disabled_fallback();
     };
-    if let Err(e) = crate::routes::sessions::ensure_access(&state, &p, session_id).await {
-        return error_response(e, &new_trace_id());
+    let sctx = match crate::context::load_session_ctx(&state, &p, session_id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if !sctx.can_write() {
+        return error_response(util::AppError::Forbidden, &new_trace_id());
     }
-    match goal_rt.lifecycle.clear_goal(p.tenant_id, session_id).await {
+    match goal_rt
+        .lifecycle
+        .clear_goal(sctx.tenant_id, session_id)
+        .await
+    {
         Ok(Some(snap)) => ok_json(snap),
         Ok(None) => ok_json(serde_json::json!({})),
         Err(e) => error_response(e, &new_trace_id()),

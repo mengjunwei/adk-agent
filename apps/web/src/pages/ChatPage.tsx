@@ -312,10 +312,14 @@ function ChatInner(props: { sessionId: string }) {
   const [visionEnabled, setVisionEnabled] = useState(true);
   useEffect(() => {
     let alive = true;
+    // Task 4.4 契约：模型清单走团队路径 /api/teams/{teamId}/models（门控降为
+    // provider:read）；会话装载中/无团队归属时不拉取（vision 缺省 true 不门控）
+    const teamId = session?.teamId ?? null;
+    if (!teamId) return;
     void (async () => {
       try {
-        // /api/models 返回裸数组（非 Page 信封）：双形态兼容（SessionSettingsPage 同款）
-        const page = await client.httpFetch<Page<ModelDto> | ModelDto[]>('/api/models');
+        // /api/teams/{teamId}/models 返回裸数组（非 Page 信封）：双形态兼容（SessionSettingsPage 同款）
+        const page = await client.httpFetch<Page<ModelDto> | ModelDto[]>(`/api/teams/${teamId}/models`);
         if (!alive || !page) return;
         const models = Array.isArray(page) ? page : (page.items ?? []);
         const model =
@@ -329,7 +333,7 @@ function ChatInner(props: { sessionId: string }) {
     return () => {
       alive = false;
     };
-  }, [client, sessionModelId]);
+  }, [client, sessionModelId, session]);
 
   // 等待 callId 集（pending 交互态标注锚）：恢复列表（刷新态等待表）+ SSE 实时卡
   // ——命中交互生命周期卡（held/unknown 相位）升级 pending 交互态（回放与实时
@@ -738,7 +742,11 @@ function ChatInner(props: { sessionId: string }) {
             <div className="flex min-w-0 flex-1 flex-col">
               <Composer
                 running={state.running}
-                upload={(file) => client.upload(file)}
+                upload={(file) =>
+                  session?.teamId
+                    ? client.upload(session.teamId, file)
+                    : Promise.reject(new Error('会话无团队归属，无法上传'))
+                }
                 // 附件 vision 门控（审计 P3 #24）：无 VL 模型拒收图片项 + 提示行
                 visionEnabled={visionEnabled}
                 // attachments 元数据经 run.start 透传：id 随 run 请求携带（模型可读），

@@ -319,11 +319,10 @@ async fn seed_tenant_user(db: &db_core::Database) {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(user)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("subagent-fork-e2e-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("fork e2e 测试用户".into())),
@@ -340,6 +339,18 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::String(Some("默认团队".into())),
                 sea_orm::Value::Uuid(Some(user)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 供应商行（sessions.provider_id 必选语义 FK 父行）
+        (
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'fork-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid("fork-provider"))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(user)),
             ],
         ),
     ] {
@@ -428,7 +439,7 @@ fn make_worker(rig: &Rig) -> GoalWorker {
     match GoalWorker::new(
         rig.runs.clone() as Arc<dyn DurableRunStore>,
         rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
-        factory,
+        Arc::new(goal::FactoryRunnerProvider(move || factory())),
         sink,
         cfg,
     ) {

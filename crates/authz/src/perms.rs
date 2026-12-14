@@ -93,6 +93,11 @@ pub const MENU_SESSIONS: &str = "menu:sessions";
 pub const MENU_TEAM: &str = "menu:team";
 pub const MENU_TEAM_MEMBERS: &str = "menu:team_members";
 
+// ---- 团队 · 项目域（P2 项目域批 1）----
+pub const PROJECT_READ: &str = "project:read";
+pub const PROJECT_MANAGE: &str = "project:manage";
+pub const MENU_PROJECTS: &str = "menu:projects";
+
 const fn res(code: &'static str, scope: PermScope) -> PermDef {
     PermDef {
         code,
@@ -109,7 +114,7 @@ const fn menu(code: &'static str, scope: PermScope) -> PermDef {
     }
 }
 
-/// 全量目录（30 码：平台 5 / 租户 10 / 团队 15）。feature 关闭时该码无对应端点。
+/// 全量目录（33 码：平台 5 / 租户 10 / 团队 18）。feature 关闭时该码无对应端点。
 pub const CATALOG: &[PermDef] = &[
     res(TENANT_MANAGE, PermScope::Platform),
     res(USER_MANAGE, PermScope::Platform),
@@ -141,6 +146,11 @@ pub const CATALOG: &[PermDef] = &[
     menu(MENU_SESSIONS, PermScope::Team),
     menu(MENU_TEAM, PermScope::Team),
     menu(MENU_TEAM_MEMBERS, PermScope::Team),
+    // 项目域（P2 批 1）：组织容器无 use 语义——read（列表/详情/挂载校验）+ manage
+    // （建/改/归档）+ 菜单码，全部团队作用域
+    res(PROJECT_READ, PermScope::Team),
+    res(PROJECT_MANAGE, PermScope::Team),
+    menu(MENU_PROJECTS, PermScope::Team),
 ];
 
 /// 按码查定义；目录外的码返回 None。
@@ -251,6 +261,9 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
             MENU_SESSIONS,
             MENU_TEAM,
             MENU_TEAM_MEMBERS,
+            PROJECT_READ,
+            PROJECT_MANAGE,
+            MENU_PROJECTS,
         ],
     },
     // 进团队的前提，无权限
@@ -281,6 +294,9 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
             MENU_SESSIONS,
             MENU_TEAM,
             MENU_TEAM_MEMBERS,
+            PROJECT_READ,
+            PROJECT_MANAGE,
+            MENU_PROJECTS,
         ],
     },
     BuiltinRole {
@@ -296,6 +312,9 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
             MCP_READ,
             MCP_USE,
             MENU_SESSIONS,
+            // 项目可读可挂载（会话挂项目只要求本团队项目存在 + 会话写权）
+            PROJECT_READ,
+            MENU_PROJECTS,
         ],
     },
 ];

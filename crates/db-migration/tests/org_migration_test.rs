@@ -57,7 +57,7 @@ async fn fresh_migrated() -> db_core::Database {
         .unwrap_or_else(|e| panic!("夹具失败: {e}"));
     db_migration::migrate(&db)
         .await
-        .unwrap_or_else(|e| panic!("迁移失败: {e}"));
+        .unwrap_or_else(|e| panic!("迁移失败: {e:?}"));
     db
 }
 
@@ -268,20 +268,23 @@ async fn catalog_seeded_idempotently() {
     db_migration::migrate(&db)
         .await
         .unwrap_or_else(|e| panic!("重复迁移必须成功: {e}"));
+    // 全量终态（含 m20261214_000001_projects 追加的 menu:projects + project:read/manage）
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM perm_items WHERE kind = 1").await,
-        10
+        11
     );
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM perm_items WHERE kind = 2").await,
-        20
+        22
     );
 }
 
 #[tokio::test]
 async fn upgrade_preserves_child_rows() {
     let db = old_schema_with_rows().await;
-    Migrator::up(db.conn(), None)
+    // 零存量终裁：只跑第 10 个迁移（org_rbac 面断言）；11/12 为零存量新迁移
+    // （NOT NULL ADD 空表语义），有行场景由 projects_migration_test 覆盖（空库断言）。
+    Migrator::up(db.conn(), Some(1))
         .await
         .unwrap_or_else(|e| panic!("升级迁移失败: {e}"));
 
@@ -441,4 +444,88 @@ async fn down_keeps_rollback_chain_runnable() {
             "down 后 {t} 必须删除"
         );
     }
+}
+
+/// users 全局化（Task 4.1）：旧库 users 行迁移后——tenant_id 列消失、
+/// is_platform_admin 值等于旧 is_admin、disabled_at 列就位、username 全局唯一
+/// 索引在位（旧租户前导索引删除）、旧 org 域三表（user_roles / org_units /
+/// org_unit_members）删除、引用 users 的子行数不变、foreign_key_check 无违例。
+#[tokio::test]
+async fn users_become_global_without_touching_children() {
+    let db = old_schema_with_rows().await;
+    // 零存量终裁：只跑第 10 个迁移（org_rbac 面断言；11/12 空表语义另测）
+    Migrator::up(db.conn(), Some(1))
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e}"));
+
+    // 引用 users 的子行数不变（会话 2 / 事件 3 / 附件 1）
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM sessions").await, 2);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM session_events").await, 3);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM attachments").await, 1);
+
+    // 列形态：tenant_id 删、is_platform_admin 在（值 = 旧 is_admin）、disabled_at 在
+    let cols = columns(&db, "users").await;
+    assert!(
+        !cols.iter().any(|c| c == "tenant_id"),
+        "users.tenant_id 应已删除：{cols:?}"
+    );
+    assert!(
+        cols.iter().any(|c| c == "is_platform_admin"),
+        "is_platform_admin 列应在位：{cols:?}"
+    );
+    assert!(
+        cols.iter().any(|c| c == "disabled_at"),
+        "disabled_at 列应在位：{cols:?}"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM users WHERE is_platform_admin = 1"
+        )
+        .await,
+        1,
+        "旧 is_admin=1 行应平移为 is_platform_admin=1"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM users WHERE is_platform_admin = 0"
+        )
+        .await,
+        1
+    );
+
+    // username 全局唯一索引：新索引在位、旧租户前导索引删除
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'uq_users_username'"
+        )
+        .await,
+        1,
+        "uq_users_username 应在位"
+    );
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'uq_users_tenant_username'").await,
+        0,
+        "旧 uq_users_tenant_username 应已删除"
+    );
+
+    // 旧 org 域三表删除
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('user_roles', 'org_units', 'org_unit_members')").await,
+        0,
+        "user_roles / org_units / org_unit_members 应已删除"
+    );
+
+    // 全库外键无违例（无违例 = 空结果集，query_all 形态）
+    let violations = db
+        .conn()
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check",
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("foreign_key_check 失败: {e}"));
+    assert!(violations.is_empty(), "外键违例：{violations:?}");
 }

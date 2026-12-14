@@ -291,6 +291,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "admin-cli"
 version = "0.1.0"
 dependencies = [
+ "authn",
  "authz",
  "axum",
  "bus",
@@ -2090,12 +2091,15 @@ name = "db-migration"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "config",
  "db-core",
+ "db-entities",
  "sea-orm",
  "sea-orm-migration",
  "tokio",
  "util",
+ "uuid",
 ]
 
 [[package]]
@@ -4168,9 +4172,12 @@ dependencies = [
  "adk-core",
  "adk-model",
  "async-trait",
+ "chrono",
  "db-core",
  "db-entities",
+ "db-migration",
  "futures",
+ "reqwest 0.12.28",
  "sea-orm",
  "serde",
  "serde_json",
@@ -6805,11 +6812,13 @@ dependencies = [
  "adk-core",
  "adk-skill",
  "async-trait",
+ "bus",
  "chrono",
  "config",
  "db-core",
  "db-entities",
  "db-migration",
+ "futures",
  "sea-orm",
  "serde_json",
  "tempfile",

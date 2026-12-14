@@ -9,6 +9,7 @@
 //! approve_resume_replay_test 覆盖，此处聚焦订阅/清理语义本身。
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tower::ServiceExt;
 
 async fn send(app: &axum::Router, req: Request<Body>) -> axum::response::Response {
@@ -55,14 +56,40 @@ async fn login_token(app: &axum::Router) -> String {
     )
 }
 
-async fn create_session(app: &axum::Router, token: &str, title: &str) -> String {
+/// 团队供应商行（sessions.providerId 必填的 POST 用例共用）。
+async fn seed_team_provider(st: &http_api::state::AppState, team: uuid::Uuid) -> uuid::Uuid {
+    let team_row = db_entities::teams::Entity::find_by_id(team)
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具团队应存在"));
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    db_entities::fixtures::seed_provider(st.db.conn(), team_row.tenant_id, team, tester.id).await
+}
+
+async fn create_session(
+    app: &axum::Router,
+    st: &http_api::state::AppState,
+    team: uuid::Uuid,
+    token: &str,
+    title: &str,
+) -> String {
+    let project = seed_team_project(st, team).await;
+    let provider = seed_team_provider(st, team).await;
     let resp = send(
         app,
         json_req(
             Method::POST,
-            "/api/sessions",
+            &format!("/api/teams/{team}/sessions"),
             Some(token),
-            &format!(r#"{{"title":"{title}"}}"#),
+            &format!(r#"{{"title":"{title}","projectId":"{project}","providerId":"{provider}"}}"#),
         ),
     )
     .await;
@@ -95,10 +122,10 @@ async fn read_sse(resp: axum::response::Response) -> Vec<(String, serde_json::Va
 /// 无活跃 run：运行态查询落 running=false，恢复订阅空流立即 EOF（零帧，不挂死）。
 #[tokio::test]
 async fn no_active_run_status_false_and_stream_ends_immediately() {
-    let (st, _tenant) = http_api::test_support::minimal_state().await;
-    let app = http_api::build_router(st);
+    let (st, _tenant, team_var) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
-    let sid = create_session(&app, &token, "stream-idle").await;
+    let sid = create_session(&app, &st, team_var, &token, "stream-idle").await;
 
     // 运行态查询：无活跃 run → {running: false}（无 runId 字段）
     let resp = send(
@@ -139,10 +166,10 @@ async fn no_active_run_status_false_and_stream_ends_immediately() {
 /// 清理——清后运行态回 false、再挂恢复订阅立即 EOF（防泄漏 + 幂等恢复闭环）。
 #[tokio::test]
 async fn active_run_streams_bus_events_then_finalizes() {
-    let (st, _tenant) = http_api::test_support::minimal_state().await;
+    let (st, _tenant, team_var) = http_api::test_support::minimal_state().await;
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
-    let sid: uuid::Uuid = create_session(&app, &token, "stream-active")
+    let sid: uuid::Uuid = create_session(&app, &st, team_var, &token, "stream-active")
         .await
         .parse()
         .unwrap_or_else(|e| panic!("sid 解析失败: {e}"));
@@ -253,8 +280,8 @@ async fn active_run_streams_bus_events_then_finalizes() {
 /// 鉴权面：无 Bearer 401；跨租户不可见会话 404（防探测口径——ensure_access 同款）。
 #[tokio::test]
 async fn run_endpoints_require_access() {
-    let (st, _tenant) = http_api::test_support::minimal_state().await;
-    let app = http_api::build_router(st);
+    let (st, _tenant, _team) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
     let sid = uuid::Uuid::now_v7();
 
@@ -277,4 +304,22 @@ async fn run_endpoints_require_access() {
             "查无会话须 404：{path}"
         );
     }
+}
+
+/// 团队默认项目行（sessions.projectId 必填的 POST 用例共用；tenant 从 team 行反查）。
+async fn seed_team_project(st: &http_api::state::AppState, team: uuid::Uuid) -> uuid::Uuid {
+    let team_row = db_entities::teams::Entity::find_by_id(team)
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具团队应存在"));
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    db_entities::fixtures::seed_project(st.db.conn(), team_row.tenant_id, team, tester.id).await
 }

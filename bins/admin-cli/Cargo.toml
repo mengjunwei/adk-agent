@@ -24,6 +24,7 @@ config.workspace = true
 db-core.workspace = true
 db-migration.workspace = true
 db-entities.workspace = true
+authn.workspace = true           # bootstrap 用 create_account_on（plan Task 4.5）
 authz.workspace = true
 mcp-admin.workspace = true       # L3 MCP 管理域（McpAdminService/McpServerInput/KernelMcpRuntime）
 bus.workspace = true             # CLI 直写后失效广播（构造语义与在线服务一致）

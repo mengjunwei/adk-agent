@@ -136,6 +136,7 @@ async fn serve_solo(
         pubsub,
         storage,
         leases,
+        shutdown.clone(),
     )
     .await?;
     // 子代理装配段（Task 5；两分支同构调用 assemble_subagent_for_serve 防漂移）
@@ -280,7 +281,7 @@ pub(crate) struct DomainServices {
     pub auth: Arc<authn::AuthService>,
     pub authz: Arc<authz::GrantsBook>,
     /// 组织管理服务（租户 / 团队 / 成员 / 角色）：http-api 解析归属团队、管理面写入经此。
-    pub org: Arc<authz::OrgService>,
+    pub tenant_team: Arc<authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
     pub agent: Arc<agent::AgentService>,
     pub approval_gate: Arc<approval::ApprovalGateImpl>,
@@ -292,11 +293,9 @@ pub(crate) struct DomainServices {
     pub capabilities: Vec<String>,
     pub static_dir: Option<std::path::PathBuf>,
     // —— goal 无人值守装配消费面（Task 9；goal.enabled 时经 assemble_goal 取用）——
-    /// 缺省租户（tenants 首行；goal 生产 runner 工厂的解析租户与 Runner app_name 口径
-    /// ——lifecycle enqueue 的 NewRun.app_name = tenant UUID，两者必须同源）
-    pub default_tenant: uuid::Uuid,
-    /// 工具聚合（与 AgentDeps.tools 同一实例——无人值守轮与在线轮同工具面）
-    pub tools: Arc<dyn adk_core::Toolset>,
+    /// 工具集源（与 AgentDeps.tools 同一实例——无人值守轮与在线轮同解析面；
+    /// 组织基座 Task 3.2/3.3：TeamToolsetSource 按团队惰性装配 MCP/skill）
+    pub tools: Arc<dyn agent::ToolsetSource>,
     /// 模型三级解析器（goal 生产 runner 工厂的模型解析出口）
     pub resolver: Arc<llm::ModelResolver>,
     /// 动态窗口槽（goal 生产 runner 工厂 resolve 后写入，best-practices §3.6）
@@ -339,22 +338,19 @@ pub(crate) async fn build_domain_services(
     pubsub: Arc<dyn kv_core::PubSub>,
     storage: storage::ObjectStorage,
     leases: Arc<dyn agent::SessionLease>,
+    shutdown: CancellationToken,
 ) -> AppResult<DomainServices> {
     let key: Arc<dyn util_crypto::KeyProvider> = Arc::new(util_crypto::EnvKeyProvider);
     let bus = bus::EventBus::new(pubsub);
-    let default_tenant = db_entities::tenants::Entity::find()
-        .one(db.conn())
-        .await
-        .ok()
-        .flatten()
-        .map(|t| t.id)
-        .unwrap_or_else(uuid::Uuid::new_v4);
     let auth = Arc::new(authn::AuthService::new(
         db.as_ref().clone(),
         util_crypto::jwt::JwtIssuer::new(&key.master_key()?),
     ));
     let authz = Arc::new(authz::GrantsBook::new(db.as_ref().clone(), cache.clone()));
-    let org = Arc::new(authz::OrgService::new(db.as_ref().clone(), authz.clone()));
+    let tenant_team = Arc::new(authz::TenantTeamService::new(
+        db.as_ref().clone(),
+        authz.clone(),
+    ));
     // TranscriptStore 不可 Clone（测试夹具同款惯例：各消费方独立构造，local 后端同
     // 根目录语义等价）
     let sessions = Arc::new(session::SessionService::new(
@@ -399,7 +395,9 @@ pub(crate) async fn build_domain_services(
     // feature 关闭时 None（审计旁路，行为不降级）。
     #[cfg(feature = "audit")]
     let adk_audit_trail = adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(
-        audit::AdkAuditBridge::new(audit_impl.clone(), default_tenant),
+        // 组织基座 Task 4.5：租户归属随请求上下文走（审计行按 actor 租户/会话
+        // 反查落，见 audit::AdkAuditBridge），桥级默认租户（V1 单租户遗留）移除
+        audit::AdkAuditBridge::new(audit_impl.clone()),
     ))
     // 旁路语义（评审 I1 收口）：审计写失败只 Warn 不拒已裁决的动作——与注释群
     // "审计是旁路，不得挡已裁决的放行/拒绝"一致；框架默认 Block 的 fail-closed
@@ -410,10 +408,7 @@ pub(crate) async fn build_domain_services(
     // URL——rustls TLS 与沙箱受限令牌的 Schannel 缺陷无关；SSRF 三层门 + 审批
     // 包装（ApprovalWebFetchTool）在工具面，模型解析按调用惰性走租户默认
     let web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>> = if cfg.web_fetch.enabled {
-        Some(Arc::new(web_fetch::WebFetchBridge::new(
-            resolver.clone(),
-            default_tenant,
-        )?))
+        Some(Arc::new(web_fetch::WebFetchBridge::new(resolver.clone())?))
     } else {
         None
     };
@@ -479,8 +474,10 @@ pub(crate) async fn build_domain_services(
             "browser 工具集装载完成（全档：交互/Cookie/窗口走动作审批，navigate 走 URL 审批，读取直通；evaluate_js/file_upload 永不挂载）"
         );
     }
-    // MCP 运行时挂载（mcp feature）：enabled 行 → 内核 build_toolset（命名
-    // mcp__{slug}__{tool}）→ 并入聚合；失败行忽略 + 告警（§1.3 连带行为矩阵）
+    // MCP 管理域装配（mcp feature）：管理服务构造（写穿/管理面）；**工具面装载
+    // 移交 TeamToolsetSource 惰性按团队装配**（组织基座 Task 3.2——MCP 配置
+    // 按团队 load_enabled_configs，首次请求该团队时挂载并缓存；bus 失效通道
+    // 清缓存重装，见下方 team_toolsets 段）。
     #[cfg(feature = "mcp")]
     let mcp_svc = {
         let svc = Arc::new(mcp_admin::McpAdminService::new(
@@ -489,99 +486,29 @@ pub(crate) async fn build_domain_services(
             bus.clone(),
             key.clone(),
         ));
-        let (configs, failed) = svc
-            .load_enabled_configs(default_tenant)
-            .await
-            .unwrap_or_default();
-        for slug in &failed {
-            tracing::warn!(slug = %slug, "mcp 配置解密失败，已忽略挂载");
-        }
-        for cfg_m in &configs {
-            match mcp::build_toolset(cfg_m).await {
-                Ok(ts) => members.push(ts),
-                Err(e) => tracing::warn!(
-                    slug = %cfg_m.slug,
-                    error = %e,
-                    "mcp toolset 挂载失败，已忽略"
-                ),
-            }
-        }
         Some(svc)
     };
-    // skill 工具集装配（skill feature，二期 skill P2 Task 5）：kill switch
-    //（cfg.skill.enabled）三断面单点——admin 服务（[`assemble_skill`]，含启动
-    // 对账）/工具集 member（本段 push）/capabilities 能力位（下方 push 区）同源
-    // 判定；enabled=false 全零。两分支同构：本函数即 Task 11 公共域装配段
-    //（solo/cluster 共用防漂移——mcp 同款无独立 _for_serve 包装）。
-    // 工具集按默认租户装配（V1 裁定，多租户动态面留后续批次——deviations ⑤）；
-    // allowed-tools 解析快照只含平台静态工具面（board/subagent/mcp 动态工具不进
-    // 快照——Permissive 兜底，边界见 skill 装配段模块注释）。
+    // skill 管理域装配（skill feature，二期 skill P2 Task 5 + 组织基座 Task 3.2）：
+    // kill switch（cfg.skill.enabled）单点——admin 服务（[`assemble_skill`]，含
+    // 启动对账）与 capabilities 能力位同源判定；enabled=false 全零。**工具面装载
+    // 移交 TeamToolsetSource 惰性按团队装配**（{root}/{team_id}/{slug}.md 物化
+    // 布局；bus 失效通道清缓存重装，见下方 team_toolsets 段）。
     #[cfg(feature = "skill")]
-    let (skill_svc, skill_caps_ready, skill_prompt_chars) =
-        match assemble_skill(&cfg.skill, &db).await {
-            Ok(Some(assembly)) => {
-                let registry = Arc::new(skill::PlatformToolRegistry::new(builtin_snapshot));
-                // skills 桶测量（容量面板七桶分解）：工具集在位时以 SkillToolset
-                // process_llm_request 同参构造注入指令块（progressive.rs——prefix=
-                // None、三核心工具全可用、无脚本执行），与实际注入文本一致；正文
-                // 按需 load_skill 进对话后自然计入 messages 桶。装载失败/空租户 = 0
-                // （fail-open，面板 skills 桶零占比）。
-                let measured = match skill::build_skill_toolset(
-                    &assembly.materialize_root,
-                    default_tenant,
-                    registry,
-                    &cfg.skill,
-                )
-                .await
-                {
-                    Ok(Some(toolset)) => {
-                        tracing::info!(
-                            root = %assembly.materialize_root.display(),
-                            tenant = %default_tenant,
-                            "skill 工具集装载成功（三工具 member 已挂）"
-                        );
-                        members.push(toolset);
-                        skill::build_skill_system_instruction(
-                            None,
-                            Some(&["list_skills", "load_skill", "load_skill_resource"]),
-                            None,
-                            false,
-                        )
-                        .len() as u64
-                    }
-                    // 空租户零 skill——零 member 不空挂三工具（能力位仍上报，见 push 区）
-                    Ok(None) => {
-                        tracing::info!(
-                            root = %assembly.materialize_root.display(),
-                            tenant = %default_tenant,
-                            "skill 索引为空——零 member（无 skill 或发现语义未命中物化布局）"
-                        );
-                        0
-                    }
-                    // 装载失败 warn 忽略 member 不进（mcp toolset 同槽同构纪律）；
-                    // **capabilities 仍上报**——skill_caps_ready 取 (admin, true)，
-                    // 能力位表态"域开启"非"有工具面"（board 同款；管理面可用与
-                    // 工具面独立——deviations ⑥ 补充登记，测试锁定
-                    // build_err_caps_still_reported）
-                    Err(e) => {
-                        tracing::warn!(error = %e, "skill 工具集装载失败，已忽略挂载");
-                        0
-                    }
-                };
-                (Some(assembly.admin), true, measured)
-            }
+    let (skill_svc, skill_caps_ready, skill_assembly) =
+        match assemble_skill(&cfg.skill, &db, Some(bus.clone())).await {
+            Ok(Some(assembly)) => (Some(assembly.admin.clone()), true, Some(assembly)),
             // kill switch 关——三断面全零
-            Ok(None) => (None, false, 0),
+            Ok(None) => (None, false, None),
             // 模块门兜底（非死分支断言）：配置级故障在 assemble_skill 内已 panic，
             // 本臂属防御形态——装配失败零装配零上报不带病运行（签名对齐
             // goal/subagent 装配函数族所需，语义见 assemble_skill # Errors）
             Err(e) => {
                 tracing::warn!(error = %e, "skill 装配失败，零装配零上报");
-                (None, false, 0)
+                (None, false, None)
             }
         };
     #[cfg(not(feature = "skill"))]
-    let skill_prompt_chars: u64 = 0;
+    let skill_assembly: Option<SkillAssembly> = None;
     let combined: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
     // 工具生命周期钩子（[hooks] 域，借鉴 harness §7.22）：enabled 且规则非空时把
     // 全工具面包进 HookedToolset——pre/post 命令按名册预筛、fail_closed 护栏阻断
@@ -598,6 +525,29 @@ pub(crate) async fn build_domain_services(
     } else {
         combined
     };
+    // 团队工具集源（组织基座 Task 3.2）：全局共享面（内置 + browser，含 hooks
+    // 包裹）+ 按团队惰性装配的 MCP/skill——AgentDeps.tools 消费（run 按
+    // (team_id, tenant_id) 解析）；bus 失效订阅（mcp_servers/skills 变更面）随
+    // serve shutdown 取消、总线关闭即止。
+    #[cfg(feature = "mcp")]
+    let team_mcp: Option<Arc<mcp_admin::McpAdminService>> = mcp_svc.clone();
+    #[cfg(not(feature = "mcp"))]
+    let team_mcp: Option<Arc<mcp_admin::McpAdminService>> = None;
+    #[cfg(feature = "skill")]
+    let team_skill: Option<SkillTeamAssembly> = skill_assembly.map(|a| SkillTeamAssembly {
+        admin: a.admin,
+        materialize_root: a.materialize_root,
+        section: a.section,
+        registry: Arc::new(skill::PlatformToolRegistry::new(builtin_snapshot)),
+    });
+    #[cfg(not(feature = "skill"))]
+    let team_skill: Option<SkillTeamAssembly> = None;
+    let team_toolsets = Arc::new(TeamToolsetSource::new(
+        tools_set.clone(),
+        team_mcp,
+        team_skill,
+    ));
+    team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
     #[cfg(feature = "attachments")]
     let artifacts = Some(Arc::new(artifact::ArtifactService::new(
         storage.clone(),
@@ -615,10 +565,9 @@ pub(crate) async fn build_domain_services(
             transcript::TranscriptStore::new(db.as_ref().clone(), storage.clone()),
         )),
         resolver: resolver.clone(),
-        tools: Arc::new(
-            agent::StaticToolset::new(tools_set.clone())
-                .with_skill_prompt_chars(skill_prompt_chars),
-        ),
+        // 团队工具集源（组织基座 Task 3.2/3.1 接线）：run 按 (team_id, tenant_id)
+        // 惰性解析当轮工具集（全局面 + 按团队 MCP/skill；缓存 + bus 失效）
+        tools: team_toolsets.clone(),
         attachments: Arc::new(attachments::AttachmentNormalizer::new(
             attachments::NormalizeConfig::default(),
         )),
@@ -706,7 +655,7 @@ pub(crate) async fn build_domain_services(
         bus,
         auth,
         authz,
-        org,
+        tenant_team,
         sessions,
         agent,
         approval_gate,
@@ -719,8 +668,7 @@ pub(crate) async fn build_domain_services(
         static_dir: resolve_static_dir(),
         // goal 装配消费面（Task 9）：与 attended 同源的工具面/解析器/窗口槽/
         // 缺省租户——无人值守轮与在线轮的运行时口径一致
-        default_tenant,
-        tools: tools_set,
+        tools: team_toolsets.clone(),
         resolver,
         window_slot,
         // 子代理宿主装配槽（Task 5）：assemble_subagent_for_serve 一次性 set
@@ -784,7 +732,7 @@ pub(crate) fn assemble_http_state(
         bus: ds.bus.clone(),
         auth: ds.auth.clone(),
         authz: ds.authz.clone(),
-        org: ds.org.clone(),
+        tenant_team: ds.tenant_team.clone(),
         sessions: ds.sessions.clone(),
         // Inner.transcript 独立构造（TranscriptStore 不可 Clone，同上惯例）
         transcript: transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
@@ -1580,9 +1528,10 @@ pub struct GoalAssemblyInput<'a> {
     /// DurableRunStore（solo 独立文件 / cluster 共享库——调用方经
     /// [`connect_run_store_for_profile`] 或测试自备构造）
     pub runs: Arc<dyn adk_core::DurableRunStore>,
-    /// Runner 工厂（每 worker 独建；生产面经 [`production_goal_runner_factory`]，
-    /// 测试注入 ScriptedLlm 替身）
-    pub runner_factory: Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>,
+    /// Runner 解析源（组织基座 Task 3.3）：按 run 身份解析当轮 Runner；生产面
+    /// [`TeamRunnerProvider`]（租户默认模型 + 团队工具集），测试注入
+    /// FactoryRunnerProvider 包 ScriptedLlm 替身
+    pub runner_provider: Arc<dyn goal::RunnerProvider>,
     /// 原生审批服务（审批链原生化对齐）：Some 时 worker 每轮 RunConfig 接入
     /// （`with_approval_service`）。装配侧从 approval gate 取（init 后视图）；
     /// None = 测试直构等未装配形态（worker 走 runner 级 store 单轨）。
@@ -1724,7 +1673,7 @@ pub async fn assemble_goal(
         let worker = goal::GoalWorker::new(
             input.runs.clone(),
             sessions.clone() as Arc<dyn adk_session::SessionService>,
-            input.runner_factory.clone(),
+            input.runner_provider.clone(),
             outcome_sink.clone(),
             cfg,
         )?;
@@ -1841,91 +1790,101 @@ async fn connect_run_store_for_profile(
     }
 }
 
-/// 生产 goal Runner 工厂（每 worker 独建 Runner；模型装配期解析一次——goal worker
-/// 常驻同一模型，模型变更需重启生效，已知限制登记 deviations）。
+/// 生产 goal Runner 解析源（组织基座 Task 3.3——替代固定工厂）：按 run 身份
+/// 解析当轮 Runner。模型按租户+会话三级解析（request None → 会话设置 → 租户
+/// 全局默认），工具集走 TeamToolsetSource 按 run 团队惰性装配（缓存归 worker
+/// ——身份缓存命中不重入；miss 一次全量构建，语义对齐原"每 worker 独建"）。
+/// app_name 即租户（平台身份约定 `app_name = tenant_id`，lifecycle enqueue
+/// NewRun.app_name 同源）。
 ///
-/// 对齐点（与 agent::builder 的 attended 装配同构；因 build_agent 为 async 签名而
-/// 工厂闭包是同步 Fn，此处复刻装配形态而非调用）：
-/// - LlmAgent：agent_name "root" / instruction 与 AgentService 同款 / 同一工具面 /
+/// 对齐点（与 agent::builder 的 attended 装配同构；原工厂闭包体逐段平移）：
+/// - LlmAgent：agent_name "root" / instruction 与 AgentService 同款 / 团队工具面 /
 ///   max_iterations 8 / tool_timeout 60s / FC-FR 归一化回调 / SoftFinishAgent 软收尾；
-/// - Runner：app_name = default_tenant（与 lifecycle enqueue 的 NewRun.app_name
-///   同源——多租户 B/S 形态下 per-tenant runner 工厂属二期，V1 桌面单租户语义）/
-///   PlatformHooks / intra+context 压缩档 / durable_run_store（Runner::interrupt
-///   直通 request_cancel 的前提）/ approval_store（无人值守轮审批 hold 通道）/
+/// - Runner：app_name = run 身份租户 / PlatformHooks / intra+context 压缩档 /
+///   durable_run_store（Runner::interrupt 直通 request_cancel 的前提）/
+///   approval_store（无人值守轮审批 hold 通道）/
 ///   **action_ledger（恢复轮回填悬空工具调用的数据源——ledger 缺失恢复轮不回填，
 ///   生产 InMemory 起步，重启丢失回填能力降级为 outcome_unknown 摘要，登记 deviations）**。
-///
-/// # Errors
-///
-/// 模型解析或 provider 构造失败（`AppError::Invalid`——调用方据此降级 goal 链）。
-pub(crate) async fn production_goal_runner_factory(
-    ds: &DomainServices,
-    sessions: &Arc<session_store::DbSessionService>,
-    runs: &Arc<dyn adk_core::DurableRunStore>,
-    ledger: &Arc<adk_core::InMemoryActionLedger>,
-    subagent: Option<Arc<dyn adk_core::SubagentHost>>,
+struct TeamRunnerProvider {
+    resolver: Arc<llm::ModelResolver>,
+    tools: Arc<dyn agent::ToolsetSource>,
+    db: db_core::Database,
+    runs: Arc<dyn adk_core::DurableRunStore>,
+    ledger: Arc<dyn adk_core::ActionLedger>,
+    approval_gate: Arc<dyn adk_core::ApprovalStore>,
+    window_slot: agent::SharedWindowSlot,
+    sessions: Arc<session_store::DbSessionService>,
+    /// 统一提示词框架预组装成品（装配期 compose 一次——含 env 探测 await）
+    goal_base_instruction: String,
     approval_hint: Option<&'static str>,
-) -> AppResult<Arc<dyn Fn() -> AppResult<adk_runner::Runner> + Send + Sync>> {
-    let resolved = ds
-        .resolver
-        .resolve(ds.default_tenant, None, uuid::Uuid::nil())
-        .await
-        .map_err(|error| {
-            util::AppError::Invalid(format!(
-                "goal 生产 runner 工厂模型解析失败（goal.enabled 需先配置租户默认模型）：{error}"
-            ))
+    subagent: Option<Arc<dyn adk_core::SubagentHost>>,
+}
+
+#[async_trait::async_trait]
+impl goal::RunnerProvider for TeamRunnerProvider {
+    async fn runner_for(&self, run: &goal::RunIdentity<'_>) -> AppResult<Arc<adk_runner::Runner>> {
+        // 身份解析（平台身份约定）：app_name → 租户；session_id → 会话行（团队
+        // 归属 + 模型三级解析的会话档入参）。非法身份按 Invalid 拒（run 放弃轮）
+        let tenant = uuid::Uuid::parse_str(run.app_name).map_err(|error| {
+            util::AppError::Invalid(format!("goal run app_name 非租户 UUID：{error}"))
         })?;
-    let model = llm::ProviderFactory::build(&resolved)
-        .map_err(|_| util::AppError::Invalid("goal 模型 provider 构造失败".into()))?;
-    let window = resolved.context_window;
-    let model_id = resolved.model_id;
-    let tools = ds.tools.clone();
-    let window_slot = ds.window_slot.clone();
-    let app_name = ds.default_tenant.to_string();
-    let sessions = sessions.clone();
-    let runs = runs.clone();
-    let ledger: Arc<dyn adk_core::ActionLedger> = ledger.clone();
-    let approval_gate: Arc<dyn adk_core::ApprovalStore> = ds.approval_gate.clone();
-    // 统一提示词框架预组装（异步区一次成型——compose 含 env 探测 await，同步闭包
-    // 不能调用；进程级 stable 一次组装全体 Runner 复用）
-    let goal_base_instruction =
-        agent::prompts::compose_instruction(agent::prompts::BASE_INSTRUCTION).await;
-    let approval_gate: Arc<dyn adk_core::ApprovalStore> = approval_gate.clone();
-    Ok(Arc::new(move || {
+        let session_uuid = uuid::Uuid::parse_str(run.session_id).map_err(|error| {
+            util::AppError::Invalid(format!("goal run session_id 非法：{error}"))
+        })?;
+        // 团队归属：sessions 行 team_id（enqueue 侧预建——缺行按 Invalid 拒）
+        let team_id = db_entities::sessions::Entity::find_by_id(session_uuid)
+            .one(self.db.conn())
+            .await
+            .map_err(|e| util::AppError::Database(e.to_string()))?
+            .ok_or_else(|| {
+                util::AppError::Invalid(format!(
+                    "goal run 会话行缺失：{session_uuid}（无人值守 run 必绑既有会话）"
+                ))
+            })?
+            .team_id;
+        // 模型三级解析（会话设置优先、租户默认兜底）——模型缺口 run 时透出
+        let resolved = self
+            .resolver
+            .resolve(tenant, None, session_uuid)
+            .await
+            .map_err(|error| {
+                util::AppError::Invalid(format!(
+                    "goal 生产 runner 模型解析失败（run 租户需先配置默认模型）：{error}"
+                ))
+            })?;
+        let model = llm::ProviderFactory::build(&resolved)
+            .map_err(|_| util::AppError::Invalid("goal 模型 provider 构造失败".into()))?;
+        let window = resolved.context_window;
+        // 团队工具集（Task 3.2 源——全局面 + 该团队 MCP/skill 惰性装配产物）
+        let team_tools = self.tools.tools_for(team_id, tenant).await?;
         // 动态窗口槽写入（best-practices §3.6，与 AgentService::assemble 同款）
         agent::write_window_slot(
-            &window_slot,
+            &self.window_slot,
             agent::WindowSeed {
                 context_window: window,
-                model_id,
+                model_id: resolved.model_id,
             },
         );
-        // instruction 组装（无人值守语义段）：基础指令 + 审批双档语义（approval
-        // 档位告知模型停靠行为预期——pause 无时限等人工 / wait 控时自然恢复）
-        // + 子代理委托纪律（host Some 时——与 attended 链同一 volatile 条件段，
-        // 不碰 stable 前缀缓存）。模型可见文本英文（fff7bf5 用户拍板——终审
-        // I-1：基座原中文串违反口径，本行英文化）
-        // 统一提示词框架（真机修正：此前硬编码基座串脱离 prompts.rs——基座+
-        // 环境层+工具呈现约束工厂体一次成型，闭包捕获成品）
-        let mut instruction = goal_base_instruction.clone();
-        if let Some(hint) = approval_hint {
+        // instruction 组装（无人值守语义段）：基础指令 + 审批双档语义 + 子代理
+        // 委托纪律（与原生产工厂同源——模型可见文本英文，fff7bf5 用户拍板）
+        let mut instruction = self.goal_base_instruction.clone();
+        if let Some(hint) = self.approval_hint {
             instruction.push_str("\n\n");
             instruction.push_str(hint);
         }
-        if subagent.is_some() {
+        if self.subagent.is_some() {
             instruction.push_str("\n\n");
             instruction.push_str(agent::prompts::SUBAGENT_HINTS);
         }
         let mut builder = adk_agent::LlmAgentBuilder::new("root")
             .model(model.clone() as Arc<dyn adk_core::Llm>)
             .instruction(instruction)
-            .toolset(tools.clone())
+            .toolset(team_tools.toolset.clone())
             .max_iterations(8)
             .tool_timeout(std::time::Duration::from_secs(60));
-        // 子代理四工具注入（subagent P3 Task 4，goal 链）：无人值守父轮同样可发起
-        // 子代理——树内嵌套仍受 max_depth=1 拒绝（V1 单层）；与 attended 链同一
+        // 子代理四工具注入（subagent P3 Task 4，goal 链）：与 attended 链同一
         // SubagentTools 源（框架 governed path 自动：审计/预算 carve/from_tool_context）
-        if let Some(host) = &subagent {
+        if let Some(host) = &self.subagent {
             for t in adk_agent::subagents::SubagentTools::new(host.clone()).tools() {
                 builder = builder.tool(t);
             }
@@ -1949,24 +1908,26 @@ pub(crate) async fn production_goal_runner_factory(
             invocation_hooks: vec![Arc::new(agent::PlatformHooks::new())],
             ..adk_core::RunConfig::default()
         };
-        adk_runner::Runner::builder()
-            .app_name(app_name.clone())
-            .agent(agent)
-            .session_service(sessions.clone() as Arc<dyn adk_session::SessionService>)
-            .run_config(run_config)
-            .intra_compaction_config(agent::compaction::build_intra(10, 3))
-            .context_compaction(agent::compaction::build_context(
-                usize::try_from(window.saturating_mul(9) / 10).unwrap_or(usize::MAX),
-                3,
-            ))
-            .durable_run_store(runs.clone())
-            .approval_store(approval_gate.clone())
-            .action_ledger(ledger.clone())
-            .build()
-            .map_err(|e| {
-                util::AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message))
-            })
-    }))
+        Ok(Arc::new(
+            adk_runner::Runner::builder()
+                .app_name(run.app_name)
+                .agent(agent)
+                .session_service(self.sessions.clone() as Arc<dyn adk_session::SessionService>)
+                .run_config(run_config)
+                .intra_compaction_config(agent::compaction::build_intra(10, 3))
+                .context_compaction(agent::compaction::build_context(
+                    usize::try_from(window.saturating_mul(9) / 10).unwrap_or(usize::MAX),
+                    3,
+                ))
+                .durable_run_store(self.runs.clone())
+                .approval_store(self.approval_gate.clone())
+                .action_ledger(self.ledger.clone())
+                .build()
+                .map_err(|e| {
+                    util::AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message))
+                })?,
+        ))
+    }
 }
 
 /// 子代理 serve 装配入口（serve_solo / serve_cluster 同构调用，防漂移）：
@@ -2068,25 +2029,26 @@ pub(crate) async fn assemble_goal_for_serve(
         config::GoalApprovalMode::Pause => agent::prompts::APPROVAL_PAUSE_HINT,
         config::GoalApprovalMode::Wait => agent::prompts::APPROVAL_WAIT_HINT,
     });
-    let factory = match production_goal_runner_factory(
-        ds,
-        &sessions,
-        &runs,
-        &ledger,
-        subagent_host,
+    // 生产 Runner 解析源（组织基座 Task 3.3）：构造轻量恒成功（模型/工具集
+    // 解析惰性到 run 身份——原"装配期模型缺口降级"语义随按租户解析取消，模型
+    // 缺口在 run 轮次透出）。
+    // 统一提示词框架预组装（异步区一次成型——compose 含 env 探测 await；进程级
+    // stable 一次组装全体 Runner 复用，原工厂同源）
+    let goal_base_instruction =
+        agent::prompts::compose_instruction(agent::prompts::BASE_INSTRUCTION).await;
+    let runner_provider: Arc<dyn goal::RunnerProvider> = Arc::new(TeamRunnerProvider {
+        resolver: ds.resolver.clone(),
+        tools: ds.tools.clone(),
+        db: db.as_ref().clone(),
+        runs: runs.clone(),
+        ledger: ledger.clone(),
+        approval_gate: ds.approval_gate.clone(),
+        window_slot: ds.window_slot.clone(),
+        sessions,
+        goal_base_instruction,
         approval_hint,
-    )
-    .await
-    {
-        Ok(factory) => factory,
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "goal.enabled 但生产 runner 工厂构造失败，goal 链降级（零装配、capabilities 不带 goal）"
-            );
-            return Ok(None);
-        }
-    };
+        subagent: subagent_host,
+    });
     // B4-b 装配接线：goal lifecycle 在手 → board 投递接三态分派（board.enabled
     // 且装配成功才接——hook 缺席 = 纯落板兜底形态，投递路径不受影响；goal 未
     // 启用时无无人值守停靠轮，分派退化无副作用）。runs 在 move 进 assemble_goal
@@ -2098,7 +2060,7 @@ pub(crate) async fn assemble_goal_for_serve(
             storage: ds.storage.clone(),
             bus: ds.bus.clone(),
             runs: runs.clone(),
-            runner_factory: factory,
+            runner_provider,
             // 原生审批服务（审批链原生化对齐——worker 每轮 RunConfig 接入）
             approval_service,
             // 治理审计挂点（对账裁定项二——worker 每轮 RunConfig.audit 接入）；
@@ -2187,11 +2149,13 @@ pub(crate) async fn join_goal_workers(workers: Vec<tokio::task::JoinHandle<()>>)
 // goal/model 变更链属后续接线（deviations ⑥）。
 // ---------------------------------------------------------------------------
 
-/// skill 域装配产出：admin 管理服务 + 解析后的物化根（工具集装配/重建共用入口
+/// skill 域装配产出：admin 管理服务 + 解析后的物化根 + 配置段（组织基座
+/// Task 3.2——SkillTeamAssembly 材料；工具集装配/重建共用入口
 /// ——build_skill_toolset 入参同源，零二次解析漂移面）。
 pub struct SkillAssembly {
     pub admin: Arc<skill::SkillAdminService>,
     pub materialize_root: std::path::PathBuf,
+    pub section: config::SkillSection,
 }
 
 /// skill 域装配单入口：enabled=false → `Ok(None)`（零装配）；true → 物化根解析
@@ -2206,6 +2170,7 @@ pub struct SkillAssembly {
 pub async fn assemble_skill(
     section: &config::SkillSection,
     db: &Arc<db_core::Database>,
+    bus: Option<bus::EventBus>,
 ) -> AppResult<Option<SkillAssembly>> {
     if !section.enabled {
         return Ok(None);
@@ -2221,6 +2186,7 @@ pub async fn assemble_skill(
         db.as_ref().clone(),
         section.clone(),
         materialize_root.clone(),
+        bus,
     ));
     // 启动对账（DB 权威：启用行补物化/孤儿清除）——失败即配置级故障 panic
     if let Err(e) = admin.reconcile().await {
@@ -2229,7 +2195,159 @@ pub async fn assemble_skill(
     Ok(Some(SkillAssembly {
         admin,
         materialize_root,
+        section: section.clone(),
     }))
+}
+
+/// 团队 skill 装配材料（TeamToolsetSource 消费）：admin + 物化根 + 配置段 +
+/// 平台静态工具面快照（build_skill_toolset 四参——AdminService 只管 DB/物化
+/// 写穿，工具集装载需要配置段 max_active_skills 与 allowed-tools 解析快照，
+/// 语义同原按租户装配段）。
+pub struct SkillTeamAssembly {
+    pub admin: Arc<skill::SkillAdminService>,
+    pub materialize_root: std::path::PathBuf,
+    pub section: config::SkillSection,
+    /// 平台静态工具面快照（allowed-tools 解析基准——builtin 注册表装配期枚举）。
+    pub registry: Arc<skill::PlatformToolRegistry>,
+}
+
+/// 团队工具集惰性装配源（组织基座 Task 3.2）：内置 + 浏览器等**全局共享**
+/// member 与按团队的 MCP/skill 装配产物组合——首次请求某团队时装配其
+/// MCP 配置与 skill 索引并缓存（tools_for 幂等快路径），bus 失效
+///（mcp_servers/skills 通道）后清空该租户缓存项，下一轮 tools_for 重装。
+pub struct TeamToolsetSource {
+    /// 全局共享聚合工具集（内置工具 + 浏览器档——不随团队变化的部分）。
+    global: Arc<dyn adk_core::Toolset>,
+    /// MCP 管理域（按团队 load_enabled_configs → 内核 build_toolset）；None =
+    /// mcp feature 未装配（该层缺席）。
+    mcp: Option<Arc<mcp_admin::McpAdminService>>,
+    /// skill 装配材料；None = skill 域关闭（该层缺席）。
+    skill: Option<SkillTeamAssembly>,
+    /// 已装配团队缓存：(tenant_id, team_id) → 产物（Arc 共享给失效订阅任务）。
+    cache: CacheHandle,
+}
+
+/// 缓存句柄（源与失效订阅任务共享）。
+type CacheHandle = std::sync::Arc<
+    std::sync::RwLock<std::collections::HashMap<(uuid::Uuid, uuid::Uuid), Arc<agent::TeamTools>>>,
+>;
+
+impl TeamToolsetSource {
+    pub fn new(
+        global: Arc<dyn adk_core::Toolset>,
+        mcp: Option<Arc<mcp_admin::McpAdminService>>,
+        skill: Option<SkillTeamAssembly>,
+    ) -> Self {
+        Self {
+            global,
+            mcp,
+            skill,
+            cache: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// bus 失效订阅（装配期一次性启动）：`org:team_toolsets` 通道任一事件（skill/
+    /// mcp 变更面发布）→ 清空缓存（粗粒度全量失效——精确团队需反查行，安全侧
+    /// 偏差仅一次重装成本）。后台任务随 shutdown 取消退出、总线关闭即止。
+    pub fn start_invalidation_subscription(&self, bus: bus::EventBus, shutdown: CancellationToken) {
+        let cache = std::sync::Arc::clone(&self.cache);
+        tokio::spawn(async move {
+            let mut sub = match bus.subscribe_toolset_invalidation().await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "团队工具集失效订阅建立失败（缓存常驻至重启）");
+                    return;
+                }
+            };
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    ev = sub.recv() => {
+                        if ev.is_none() {
+                            return; // 总线关闭（进程收尾）
+                        }
+                        tracing::info!("团队工具集缓存全量失效（skill/mcp 变更面）");
+                        if let Ok(mut c) = cache.write() {
+                            c.clear();
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl agent::ToolsetSource for TeamToolsetSource {
+    async fn tools_for(
+        &self,
+        team_id: uuid::Uuid,
+        tenant_id: uuid::Uuid,
+    ) -> util::AppResult<Arc<agent::TeamTools>> {
+        // 快路径：缓存命中（读锁）
+        if let Ok(c) = self.cache.read()
+            && let Some(hit) = c.get(&(tenant_id, team_id))
+        {
+            return Ok(Arc::clone(hit));
+        }
+        // 慢路径：锁外装配（MCP 配置装载 + skill 索引装载均 await），完成后写回。
+        let mut members: Vec<Arc<dyn adk_core::Toolset>> = vec![self.global.clone()];
+        let mut skill_prompt_chars = 0u64;
+        if let Some(mcp_svc) = &self.mcp {
+            let (configs, failed) = mcp_svc
+                .load_enabled_configs(team_id)
+                .await
+                .unwrap_or_default();
+            for slug in &failed {
+                tracing::warn!(slug = %slug, "团队 mcp 配置解密失败，已忽略挂载");
+            }
+            for cfg_m in &configs {
+                match mcp::build_toolset(cfg_m).await {
+                    Ok(ts) => members.push(ts),
+                    Err(e) => tracing::warn!(
+                        slug = %cfg_m.slug,
+                        error = %e,
+                        "团队 mcp toolset 挂载失败，已忽略"
+                    ),
+                }
+            }
+        }
+        if let Some(skill_asm) = &self.skill {
+            match skill::build_skill_toolset(
+                &skill_asm.materialize_root,
+                team_id,
+                skill_asm.registry.clone(),
+                &skill_asm.section,
+            )
+            .await
+            {
+                Ok(Some(toolset)) => {
+                    skill_prompt_chars = skill::build_skill_system_instruction(
+                        None,
+                        Some(&["list_skills", "load_skill", "load_skill_resource"]),
+                        None,
+                        false,
+                    )
+                    .len() as u64;
+                    members.push(toolset);
+                }
+                // 空团队零 skill——零 member 不空挂三工具（fail-open 同全局面）
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "团队 skill 工具集装载失败，已忽略挂载");
+                }
+            }
+        }
+        let toolset: Arc<dyn adk_core::Toolset> = Arc::new(CombinedToolset { members });
+        let produced = Arc::new(agent::TeamTools {
+            toolset,
+            skill_prompt_chars,
+        });
+        if let Ok(mut c) = self.cache.write() {
+            c.insert((tenant_id, team_id), Arc::clone(&produced));
+        }
+        Ok(produced)
+    }
 }
 
 /// 物化根解析：显式 `materialize_dir` 优先；默认 `{data}/skills`——data 基准与
@@ -3681,6 +3799,54 @@ mod tests {
         assert_eq!(n, 0, "无活跃 run 时取消窗口空转");
     }
 
+    /// Task 4.5：装配不再依赖默认租户——空库（零租户行）上 build_domain_services
+    /// 正常完成且不产生租户行（V1 时代 default_tenant = tenants 首行 + new_v4
+    /// 兜底，装配即自建默认租户）。
+    #[tokio::test]
+    async fn serve_has_no_default_tenant_dependency() {
+        // EnvKeyProvider 读 ADK_MASTER_KEY（JwtIssuer 构造需要；serve_test 同款口径）
+        #[allow(unsafe_code)] // edition 2024 起 env 变更为 unsafe；本测试进程内无并发读同键
+        unsafe {
+            std::env::set_var("ADK_MASTER_KEY", "0102".repeat(16))
+        }
+        let db = db_core::Database::test_sqlite()
+            .await
+            .unwrap_or_else(|e| panic!("SQLite 夹具失败：{e}"));
+        db_migration::migrate(&db)
+            .await
+            .unwrap_or_else(|e| panic!("迁移失败：{e}"));
+        let cfg = config::AppConfig::default();
+        let cache: Arc<dyn kv_core::Cache<String, String>> =
+            Arc::new(kv_memory::MemoryCache::<String, String>::new(1024));
+        let pubsub: Arc<dyn kv_core::PubSub> = Arc::new(kv_memory::MemoryPubSub::new(64));
+        let storage = storage::ObjectStorage::new(&config::StorageSection::default())
+            .unwrap_or_else(|e| panic!("存储构造失败：{e}"));
+        let leases: Arc<dyn agent::SessionLease> = Arc::new(agent::StoreSessionLease::new(
+            Arc::new(adk_core::InMemoryLeaseStore::new()),
+        ));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let ds = crate::build_domain_services(
+            &cfg,
+            Arc::new(db.clone()),
+            cache.clone(),
+            pubsub.clone(),
+            storage,
+            leases,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("空库装配失败：{e}"));
+        // 核心断言：装配不产生租户行（默认租户依赖清零）
+        let tenants = db_entities::tenants::Entity::find()
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("tenants 查询失败：{e}"));
+        assert!(tenants.is_empty(), "装配不得自建默认租户：{tenants:?}");
+        // 产出面抽查：审批门单实例在位（同 V1 装配产出）；主动取消收尾
+        let _ = ds.approval_gate;
+        shutdown.cancel();
+    }
+
     // -------------------------------------------------------------------------
     // C1 修复回归：shell Ask 走事件流确认（经 ApprovalShellTool 真实包装）
     // -------------------------------------------------------------------------
@@ -3805,6 +3971,19 @@ mod tests {
         fn branch(&self) -> &str {
             ""
         }
+        /// A1 口径：app_name 即租户 UUID（audit 桥 actor.tenant 解析源）。框架
+        /// derived principal 不带 tenant 字段，测试桩显式携带（生产同口径由
+        /// 身份源/ActingContext 装配承担）——审计行随 actor 租户，桥不兜底。
+        fn acting_context(&self) -> adk_core::ActingContext {
+            adk_core::ActingContext::new(
+                adk_core::AgentPrincipal::derived(self.app_name.as_str(), self.agent_name())
+                    .with_tenant(self.app_name.as_str()),
+            )
+            .on_behalf_of(adk_core::SubjectRef::new(
+                adk_core::SubjectKind::Human,
+                self.user_id.as_str(),
+            ))
+        }
         fn user_content(&self) -> &Content {
             static EMPTY: std::sync::OnceLock<Content> = std::sync::OnceLock::new();
             EMPTY.get_or_init(|| Content::new("user").with_text("测试输入"))
@@ -3870,6 +4049,7 @@ mod tests {
         impl builtin_tools::WebFetcher for NoopFetcher {
             async fn fetch(
                 &self,
+                _tenant_id: &str,
                 _url: &str,
                 _prompt: &str,
             ) -> util::AppResult<builtin_tools::WebFetchOutput> {
@@ -4222,13 +4402,9 @@ mod tests {
     /// 治理审计测试挂点（对账裁定项二）：AdkAuditBridge 直包 ask_gate 的真库——
     /// standing/deny 裁决与框架 governed path 事件落 audit_logs 表的闭环断言面
     /// （原 AuditSpy 只验透传接线；现经适配器直落表，断言升级为真库行）。
-    fn adk_audit_trail_of(
-        db: &db_core::Database,
-        default_tenant: uuid::Uuid,
-    ) -> adk_core::audit_log::AuditTrail {
+    fn adk_audit_trail_of(db: &db_core::Database) -> adk_core::audit_log::AuditTrail {
         adk_core::audit_log::AuditTrail::new(std::sync::Arc::new(audit::AdkAuditBridge::new(
             std::sync::Arc::new(audit::AuditRecorderImpl::new(db.clone())),
-            default_tenant,
         )))
         // 旁路语义（与 attended 接线同款，评审 I1 收口）
         .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn)
@@ -4243,17 +4419,18 @@ mod tests {
     }
 
     /// FK 父行 users 预置（approval_rules.user_id 引用；standing_test.rs 同款形态）。
-    async fn seed_user(db: &db_core::Database, tenant: uuid::Uuid, user: uuid::Uuid) {
+    /// A1 全局用户语义：users 不再挂租户列，tenant 形参仅为调用点签名稳定保留。
+    async fn seed_user(db: &db_core::Database, _tenant: uuid::Uuid, user: uuid::Uuid) {
         db_entities::users::ActiveModel {
             id: sea_orm::Set(user),
-            tenant_id: sea_orm::Set(tenant),
             username: sea_orm::Set(Some(format!("tester-{}", uuid::Uuid::now_v7().simple()))),
             deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("test-only".into()),
             display_name: sea_orm::Set("测试用户".into()),
-            is_admin: sea_orm::Set(false),
+            is_platform_admin: sea_orm::Set(false),
             created_at: sea_orm::Set(chrono::Utc::now()),
             deleted_at: sea_orm::Set(None),
+            disabled_at: sea_orm::Set(None),
         }
         .insert(db.conn())
         .await
@@ -4479,7 +4656,7 @@ mod tests {
         // 治理审计挂点（AdkAuditBridge 直包真库——落表闭环断言）：本轮 RunConfig
         // 携 trail，工具内 audit_tool_verdict 经其落 audit_logs 表
         if let Some(inner) = Arc::get_mut(&mut ctx) {
-            inner.run_config.audit = Some(adk_audit_trail_of(&db, tenant));
+            inner.run_config.audit = Some(adk_audit_trail_of(&db));
         }
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
@@ -4577,7 +4754,7 @@ mod tests {
         let session = uuid::Uuid::now_v7();
         let mut ctx = AskCtx::new(tenant, session, "call-no-standing");
         if let Some(inner) = Arc::get_mut(&mut ctx) {
-            inner.run_config.audit = Some(adk_audit_trail_of(&db, tenant));
+            inner.run_config.audit = Some(adk_audit_trail_of(&db));
         }
         let out = tool
             .execute(ctx, serde_json::json!({ "command": "rm -rf /tmp/x" }))
@@ -4668,14 +4845,14 @@ mod tests {
         .unwrap_or_else(|e| panic!("seed tenants 失败：{e}"));
         db_entities::users::ActiveModel {
             id: sea_orm::Set(owner),
-            tenant_id: sea_orm::Set(tenant),
             username: sea_orm::Set(Some("probe".into())),
             deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("test-only".into()),
             display_name: sea_orm::Set("探针".into()),
-            is_admin: sea_orm::Set(true),
+            is_platform_admin: sea_orm::Set(true),
             created_at: sea_orm::Set(chrono::Utc::now()),
             deleted_at: sea_orm::Set(None),
+            disabled_at: sea_orm::Set(None),
         }
         .insert(db.conn())
         .await
@@ -4712,12 +4889,33 @@ mod tests {
         .insert(db.conn())
         .await
         .unwrap_or_else(|e| panic!("seed teams 失败：{e}"));
+        // 供应商行（providerId 必选语义——子会话链 state 必带绑定键）
+        let provider = uuid::Uuid::now_v7();
+        db_entities::llm_providers::ActiveModel {
+            id: sea_orm::Set(provider),
+            tenant_id: sea_orm::Set(tenant),
+            team_id: sea_orm::Set(team),
+            name: sea_orm::Set("resume-provider".into()),
+            protocol: sea_orm::Set(1),
+            base_url: sea_orm::Set("https://example.invalid/v1".into()),
+            api_key_enc: sea_orm::Set(None),
+            key_suffix: sea_orm::Set(None),
+            enabled: sea_orm::Set(true),
+            owner_user_id: sea_orm::Set(owner),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed provider 失败：{e}"));
         sessions
             .create(adk_session::CreateRequest {
                 app_name: tenant.to_string(),
                 user_id: owner.to_string(),
                 session_id: Some(session.to_string()),
-                state: Default::default(),
+                state: std::collections::HashMap::from([(
+                    session_store::PROVIDER_STATE_KEY.to_string(),
+                    serde_json::json!(provider.to_string()),
+                )]),
             })
             .await
             .unwrap_or_else(|e| panic!("session 创建失败：{e}"));
@@ -4812,7 +5010,7 @@ mod tests {
             subagent: Arc::new(agent::SubagentSlot::empty()),
             // 治理审计挂点（对账裁定项二）：AdkAuditBridge 直包真库——attend 两轮
             // 的框架 governed path 事件（工具/审批决定）落 audit_logs 表的端到端面
-            audit: Some(adk_audit_trail_of(&db, tenant)),
+            audit: Some(adk_audit_trail_of(&db)),
         };
         let svc = Arc::new(agent::AgentService::new(deps));
 
@@ -5033,11 +5231,11 @@ mod tests {
                 ],
             ),
             (
-                "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                // users 全局化（Task 4.1）：无 tenant_id 列，disabled_at 可空
+                "INSERT INTO users (id, username, password_hash, display_name, is_platform_admin, created_at) \
+                 VALUES (?, ?, ?, ?, 0, ?)",
                 vec![
                     sea_orm::Value::Uuid(Some(owner)),
-                    sea_orm::Value::Uuid(Some(tenant)),
                     sea_orm::Value::String(Some("progress-push-tester".into())),
                     sea_orm::Value::String(Some("hash".into())),
                     sea_orm::Value::String(Some("运行期推送测试用户".into())),
@@ -5182,10 +5380,56 @@ mod tests {
                 ],
             ),
             (
+                // 默认项目行（必选语义 FK 父行——NOT EXISTS 幂等）
+                "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+                 archived_at, created_at, updated_at) \
+                 SELECT ?, ?, ?, '默认项目', NULL, ?, NULL, ?, ? WHERE NOT EXISTS \
+                 (SELECT 1 FROM projects WHERE team_id = ? AND name = '默认项目')",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                ],
+            ),
+            (
+                // 默认项目行（必选语义 FK 父行——NOT EXISTS 幂等）
+                "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+                 archived_at, created_at, updated_at) \
+                 SELECT ?, ?, ?, '默认项目', NULL, ?, NULL, ?, ? WHERE NOT EXISTS \
+                 (SELECT 1 FROM projects WHERE team_id = ? AND name = '默认项目')",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                ],
+            ),
+            (
+                // 供应商行（provider_id FK 父行）
+                "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+                 api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+                 VALUES (?, ?, ?, '进度供应商', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                ],
+            ),
+            (
                 "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
                  model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
-                 created_at, updated_at, archived_at) \
-                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                 created_at, updated_at, archived_at, project_id, provider_id) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL, \
+                 (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'), \
+                 (SELECT lp.id FROM llm_providers lp WHERE lp.team_id = ? AND lp.name = '进度供应商'))",
                 vec![
                     sea_orm::Value::Uuid(Some(launch_uuid)),
                     sea_orm::Value::Uuid(Some(tenant)),
@@ -5194,6 +5438,8 @@ mod tests {
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
                 ],
             ),
         ] {
@@ -5366,11 +5612,11 @@ mod tests {
                 ],
             ),
             (
-                "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                // users 全局化（Task 4.1）：无 tenant_id 列，disabled_at 可空
+                "INSERT INTO users (id, username, password_hash, display_name, is_platform_admin, created_at) \
+                 VALUES (?, ?, ?, ?, 0, ?)",
                 vec![
                     sea_orm::Value::Uuid(Some(owner)),
-                    sea_orm::Value::Uuid(Some(tenant)),
                     sea_orm::Value::String(Some("artifact-bridge-tester".into())),
                     sea_orm::Value::String(Some("hash".into())),
                     sea_orm::Value::String(Some("产物桥测试用户".into())),
@@ -5391,10 +5637,40 @@ mod tests {
                 ],
             ),
             (
+                // 默认项目行（必选语义 FK 父行——NOT EXISTS 幂等）
+                "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+                 archived_at, created_at, updated_at) \
+                 SELECT ?, ?, ?, '默认项目', NULL, ?, NULL, ?, ? WHERE NOT EXISTS \
+                 (SELECT 1 FROM projects WHERE team_id = ? AND name = '默认项目')",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
+                ],
+            ),
+            (
+                // 供应商行（sessions.provider_id FK 父行——解析链守卫校验 enabled）
+                "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+                 api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+                 VALUES (?, ?, ?, '桥供应商', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                ],
+            ),
+            (
                 "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
                  model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
-                 created_at, updated_at, archived_at) \
-                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL)",
+                 created_at, updated_at, archived_at, project_id, provider_id) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL, \
+                 (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'), \
+                 (SELECT lp.id FROM llm_providers lp WHERE lp.team_id = ? AND lp.name = '桥供应商'))",
                 vec![
                     sea_orm::Value::Uuid(Some(session)),
                     sea_orm::Value::Uuid(Some(tenant)),
@@ -5403,6 +5679,8 @@ mod tests {
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
                 ],
             ),
         ] {

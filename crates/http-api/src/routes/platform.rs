@@ -1,0 +1,261 @@
+//! 平台管理域端点（spec §5.2 平台段）：`/api/platform/tenants`、
+//! `/api/platform/users`——全部 `PlatformAdmin` 门控。建租户原子带首个租户管理员
+//! （adminUsername 已存在则直接加入，否则建号）；PATCH/DELETE 用户走
+//! `AccountPatch` 语义（最后平台管理员保护 4704；DELETE 为软删 + 清全部成员关系）。
+use axum::extract::{Path, State};
+use axum::response::Response;
+use uuid::Uuid;
+
+use crate::context::PlatformAdmin;
+use crate::envelope::ok_json;
+use crate::error_map::{error_response, new_trace_id};
+use crate::state::AppState;
+use sea_orm::EntityTrait;
+
+fn org_err(e: util::AppError) -> Response {
+    error_response(e, &new_trace_id())
+}
+
+fn account_json(m: &db_entities::users::Model) -> serde_json::Value {
+    serde_json::json!({
+        "id": m.id.to_string(),
+        "username": m.username,
+        "displayName": m.display_name,
+        "isPlatformAdmin": m.is_platform_admin,
+        "disabled": m.disabled_at.is_some(),
+        "createdAt": m.created_at.to_rfc3339(),
+    })
+}
+
+// ---- 租户 ----
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTenantBody {
+    pub name: String,
+    #[serde(default)]
+    pub admin_username: Option<String>,
+    #[serde(default)]
+    pub admin_password: Option<String>,
+    #[serde(default)]
+    pub admin_display_name: Option<String>,
+}
+
+pub async fn list_tenants(
+    State(state): State<AppState>,
+    PlatformAdmin(_p): PlatformAdmin,
+) -> Response {
+    match state.tenant_team.list_tenants().await {
+        Ok(rows) => ok_json(
+            rows.into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id.to_string(),
+                        "name": m.name,
+                        "createdAt": m.created_at.to_rfc3339(),
+                    })
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Err(e) => org_err(e),
+    }
+}
+
+/// 建租户（spec §5.2）：同一事务内建租户、默认团队、内置角色、首个租户管理员。
+/// `adminUsername` 已存在则直接加入（无需口令），否则创建账号（`adminPassword`
+/// 必填）。省略 admin 时建"裸"租户（管理员后续经成员端点指派）。
+pub async fn create_tenant(
+    State(state): State<AppState>,
+    PlatformAdmin(p): PlatformAdmin,
+    axum::Json(body): axum::Json<CreateTenantBody>,
+) -> Response {
+    let org = &state.tenant_team;
+    // 带首个管理员：账号已存在 → 直接加入；不存在 → 建号（口令必填）
+    let admin = match &body.admin_username {
+        Some(username) => {
+            let existing = state.auth.find_active_by_username(username).await;
+            match existing {
+                Ok(Some(user_id)) => Some((user_id, p.user_id)),
+                Ok(None) => {
+                    let Some(password) = body.admin_password.as_deref() else {
+                        return org_err(util::AppError::Invalid(
+                            "新管理员账号必须携带 adminPassword".into(),
+                        ));
+                    };
+                    if password.len() < 8 {
+                        return org_err(util::AppError::Invalid("口令至少 8 位".into()));
+                    }
+                    match state
+                        .auth
+                        .create_account_on(
+                            state.db.conn(),
+                            username,
+                            password,
+                            body.admin_display_name.as_deref(),
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(user_id) => Some((user_id, p.user_id)),
+                        Err(e) => return org_err(e),
+                    }
+                }
+                Err(e) => return org_err(e),
+            }
+        }
+        None => None,
+    };
+    // init_tenant_on 在调用方事务内执行（建租户 + 建号已各自落库——同事务语义由
+    // TenantTeamService 内部保存点保证，见其 doc）
+    match org.init_tenant(&body.name, admin).await {
+        Ok(m) => ok_json(serde_json::json!({ "id": m.id.to_string(), "name": m.name })),
+        Err(e) => org_err(e),
+    }
+}
+
+// ---- 账号（users 全局语义）----
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateUserBody {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+pub async fn list_users(
+    State(state): State<AppState>,
+    PlatformAdmin(_p): PlatformAdmin,
+    axum::extract::Query(q): axum::extract::Query<UserQuery>,
+) -> Response {
+    match state
+        .auth
+        .list_accounts(q.q.as_deref(), q.limit.unwrap_or(100))
+        .await
+    {
+        Ok(rows) => ok_json(rows.iter().map(account_json).collect::<Vec<_>>()),
+        Err(e) => org_err(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    PlatformAdmin(_p): PlatformAdmin,
+    axum::Json(body): axum::Json<CreateUserBody>,
+) -> Response {
+    if body.password.len() < 8 {
+        return org_err(util::AppError::Invalid("口令至少 8 位".into()));
+    }
+    match state
+        .auth
+        .create_account_on(
+            state.db.conn(),
+            &body.username,
+            &body.password,
+            body.display_name.as_deref(),
+            false,
+        )
+        .await
+    {
+        Ok(id) => ok_json(serde_json::json!({ "id": id.to_string() })),
+        Err(e) => org_err(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchUserBody {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub platform_admin: Option<bool>,
+    #[serde(default)]
+    pub disabled: Option<bool>,
+}
+
+impl PatchUserBody {
+    fn into_patch(self) -> authn::AccountPatch {
+        authn::AccountPatch {
+            display_name: self.display_name,
+            password: self.password,
+            platform_admin: self.platform_admin,
+            disabled: self.disabled,
+        }
+    }
+}
+
+/// PATCH 账号（spec §5.2）：display_name / password / platformAdmin / disabled。
+/// 最后平台管理员保护（4704）：降级 / 停用后计数为 0 即拒。
+pub async fn patch_user(
+    State(state): State<AppState>,
+    PlatformAdmin(_p): PlatformAdmin,
+    Path(id): Path<Uuid>,
+    axum::Json(body): axum::Json<PatchUserBody>,
+) -> Response {
+    // 最后平台管理员保护（spec §5.4 4704）：变更将使平台管理员计数归零即拒
+    let removes_admin = (body.platform_admin == Some(false)) || (body.disabled == Some(true));
+    if removes_admin {
+        let is_admin_now = db_entities::users::Entity::find_by_id(id)
+            .one(state.db.conn())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.is_platform_admin && u.disabled_at.is_none());
+        if is_admin_now {
+            let count = state.auth.platform_admin_count().await.unwrap_or(0);
+            if count <= 1 {
+                return org_err(util::AppError::Org(
+                    util::error::ErrorCode::LAST_PLATFORM_ADMIN,
+                    "最后一个平台管理员不可降级或停用".into(),
+                ));
+            }
+        }
+    }
+    match state.auth.update_account(id, body.into_patch()).await {
+        Ok(()) => ok_json(serde_json::json!({})),
+        Err(e) => org_err(e),
+    }
+}
+
+/// DELETE 账号（软删：username 迁 deleted_username 置 NULL，规范 12）+ 清全部
+/// 成员关系；最后平台管理员保护同 PATCH。
+pub async fn delete_user(
+    State(state): State<AppState>,
+    PlatformAdmin(_p): PlatformAdmin,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let is_admin_now = db_entities::users::Entity::find_by_id(id)
+        .one(state.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|u| u.is_platform_admin && u.disabled_at.is_none());
+    if is_admin_now {
+        let count = state.auth.platform_admin_count().await.unwrap_or(0);
+        if count <= 1 {
+            return org_err(util::AppError::Org(
+                util::error::ErrorCode::LAST_PLATFORM_ADMIN,
+                "最后一个平台管理员不可删除".into(),
+            ));
+        }
+    }
+    if let Err(e) = state.tenant_team.remove_user_everywhere(id).await {
+        return org_err(e);
+    }
+    match state.auth.soft_delete_account(id).await {
+        Ok(()) => ok_json(serde_json::json!({})),
+        Err(e) => org_err(e),
+    }
+}

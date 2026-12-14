@@ -2,8 +2,11 @@
 import { render } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { ApiClient, ApiClientProvider } from '@/api/context';
-import { clearMe, fetchMe, type Me } from '@/auth/meStore';
-import { ToastHost, clearToasts } from '@/components/toast';
+import { Toaster } from '@/components/ui-feedback';
+import { clearMe, fetchMe } from '@/auth/meStore';
+import type { Me } from '@/auth/meStore';
+
+export type { Me };
 import { tokenStore } from '@/auth/tokenStore';
 import type { ReactElement } from 'react';
 
@@ -53,14 +56,14 @@ export function renderPage(
   const client =
     opts.client ?? ({ httpFetch: async () => null } as unknown as ApiClient);
   render(
-    // ToastHost 与真实应用同构（main.tsx 全局挂载）——页面 toast.success 断言的数据面
     <ApiClientProvider client={client as ApiClient}>
       <MemoryRouter initialEntries={[opts.route]}>
+        {/* 壳层 toast 容器同步挂载（页面失败反馈走 toast，FE1b 反馈模式） */}
+        <Toaster />
         <Routes>
           <Route path={opts.path} element={ui} />
           <Route path="/login" element={<div>登录页</div>} />
         </Routes>
-        <ToastHost />
       </MemoryRouter>
     </ApiClientProvider>,
   );
@@ -71,7 +74,6 @@ export function resetMe(): void {
   localStorage.clear();
   clearMe();
   tokenStore.clear();
-  clearToasts();
 }
 
 /** ApiError 形态的 mock 拒绝（组织域错误信封）。 */

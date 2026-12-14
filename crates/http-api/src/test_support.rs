@@ -7,22 +7,46 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, Query
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// 返回 (AppState, tenant_id)：审计/审批装配需租户维度（Task 11 测试查询用）。
-pub async fn minimal_state() -> (AppState, Uuid) {
-    let (inner, tenant) = minimal_inner().await;
-    (AppState::from_inner(inner), tenant)
+/// 组织夹具全量携出（组织基座 Task 4.4，计划口径 TestOrg）：state + 租户 +
+/// 默认团队 + 用户位（tester 即平台管理员 + tenant_admin 角色——团队作用域码
+/// 经租户级角色自动覆盖，无需 team_members 行）。
+pub struct TestOrg {
+    pub state: AppState,
+    pub tenant: Uuid,
+    pub team: Uuid,
+    pub user: Uuid,
+    pub admin_user: Uuid,
+}
+
+pub async fn minimal_org() -> TestOrg {
+    let (inner, tenant, team, user) = minimal_inner().await;
+    TestOrg {
+        state: AppState::from_inner(inner),
+        tenant,
+        team,
+        user,
+        admin_user: user,
+    }
+}
+
+/// 返回 (AppState, tenant_id, team_id)：审计/审批装配需租户维度、团队域端点
+/// （/api/teams/{team_id}/...）需默认团队 id（组织基座 Task 4.4 测试用）。
+pub async fn minimal_state() -> (AppState, Uuid, Uuid) {
+    let (inner, tenant, team, _) = minimal_inner().await;
+    (AppState::from_inner(inner), tenant, team)
 }
 
 /// 带 static_dir 的夹具（审查 C1 静态托管 fallback 测试用）：目录需已存在
 /// （build_router 按 is_dir() 决定是否挂载）。
 pub async fn state_with_static_dir(dir: std::path::PathBuf) -> AppState {
-    let (mut inner, _) = minimal_inner().await;
+    let (mut inner, _, _, _) = minimal_inner().await;
     inner.static_dir = Some(dir);
     AppState::from_inner(inner)
 }
 
 /// minimal_state 主体（Inner 未包装态）：供 static_dir 等装配期覆盖后再 from_inner。
-async fn minimal_inner() -> (Inner, Uuid) {
+/// 返回 (Inner, tenant, team, tester)。
+async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     let cfg = config::AppConfig::default();
     let file = std::env::temp_dir().join(format!("adk-http-{}.db", Uuid::now_v7().simple()));
     // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
@@ -54,24 +78,25 @@ async fn minimal_inner() -> (Inner, Uuid) {
     let tester = Uuid::now_v7();
     db_entities::users::ActiveModel {
         id: sea_orm::Set(tester),
-        tenant_id: sea_orm::Set(tenant),
         username: sea_orm::Set(Some("tester".into())),
         deleted_username: sea_orm::Set(None),
         password_hash: sea_orm::Set(
             util_crypto::password::hash_password("pw123456").unwrap_or_default(),
         ),
         display_name: sea_orm::Set("Tester".into()),
-        is_admin: sea_orm::Set(true),
+        is_platform_admin: sea_orm::Set(true),
         created_at: sea_orm::Set(chrono::Utc::now()),
         deleted_at: sea_orm::Set(None),
+        disabled_at: sea_orm::Set(None),
     }
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("插入用户失败: {e}"));
-    // 默认团队（组织与权限基座）：路由过渡态新建资源落租户默认团队
-    //（routes::default_team → OrgService::default_team_of），夹具预置命中行。
+    // 默认团队（组织基座）：团队域端点（/api/teams/{team_id}/...）与新建资源
+    // 的归属团队；夹具预置命中行，minimal_org/minimal_state 均携出 team id。
+    let team = Uuid::now_v7();
     db_entities::teams::ActiveModel {
-        id: sea_orm::Set(Uuid::now_v7()),
+        id: sea_orm::Set(team),
         tenant_id: sea_orm::Set(tenant),
         name: sea_orm::Set("默认团队".into()),
         created_by: sea_orm::Set(tester),
@@ -94,9 +119,10 @@ async fn minimal_inner() -> (Inner, Uuid) {
         Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
     ));
     // 组织管理服务（过渡期路由解析默认团队、管理面写入经此）——夹具期即用。
-    let org = Arc::new(::authz::OrgService::new(db.clone(), authz.clone()));
+    let tenant_team = Arc::new(::authz::TenantTeamService::new(db.clone(), authz.clone()));
     // 内置角色 + perm_items 播种（ensure_tenant_roles 内含 seed_perm_items）。
-    org.ensure_tenant_roles(tenant)
+    tenant_team
+        .ensure_tenant_roles(tenant)
         .await
         .unwrap_or_else(|e| panic!("内置角色播种失败: {e}"));
     // tester 挂租户管理员成员行：组织基座起判定按成员行角色（users.is_admin 不再
@@ -147,7 +173,7 @@ async fn minimal_inner() -> (Inner, Uuid) {
         bus,
         auth,
         authz,
-        org,
+        tenant_team,
         sessions,
         transcript,
         key,
@@ -173,6 +199,7 @@ async fn minimal_inner() -> (Inner, Uuid) {
             db_for_approval.clone(),
             skill_cfg,
             skill_mat_root,
+            None,
         ))),
         #[cfg(feature = "attachments")]
         artifacts: Some(Arc::new(artifact::ArtifactService::new(
@@ -205,7 +232,7 @@ async fn minimal_inner() -> (Inner, Uuid) {
     };
     // 审计记录挂 no-op（测试不落审计行；真实实现由 server-core 装配直填，ledger ⑤）
     inner.audit = Some(Arc::new(crate::audit::NoopRecorder));
-    (inner, tenant)
+    (inner, tenant, team, tester)
 }
 
 /// 固定主密钥测试桩（字节 "01"/"02" 交错；mcp-admin 测试 FixedKey 同款）。
@@ -402,6 +429,18 @@ impl crate::state::AppState {
         }
     }
 
+    /// 注入收集型审计记录器（audit_mw 用例）：须在 build_router 前（同上时序约束）。
+    pub fn inject_audit(&mut self, recorder: std::sync::Arc<dyn crate::audit::AuditRecorder>) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "inject_audit 需在 AppState 共享（clone/构建 router）前调用"
+        );
+        if let Some(inner) = exclusive {
+            inner.audit = Some(recorder);
+        }
+    }
+
     /// 测试辅助：把夹具用户（tester）降为普通用户（is_admin=false、无成员行）。
     /// 用于端点组 B 的权限码门控 403 用例：组织基座起判定按成员行角色
     /// （has_perm_in_tenant 读 tenant_members→角色→权限集，is_admin 不短路），
@@ -416,19 +455,141 @@ impl crate::state::AppState {
         if let Some(m) = m {
             let tester_id = m.id;
             let mut am = m.into_active_model();
-            am.is_admin = sea_orm::Set(false);
+            am.is_platform_admin = sea_orm::Set(false);
             am.update(self.db.conn()).await.ok();
             db_entities::tenant_members::Entity::delete_many()
                 .filter(db_entities::tenant_members::Column::UserId.eq(tester_id))
                 .exec(self.db.conn())
                 .await
                 .ok();
-            // 判定集缓存 30s TTL——成员行变更后即时失效（OrgService 写操作同款
+            // 判定集缓存 30s TTL——成员行变更后即时失效（TenantTeamService 写操作同款
             // 语义），否则降级后首个请求仍命中旧权限集。
             self.authz
                 .invalidate_user(tester_id)
                 .await
                 .unwrap_or_else(|e| panic!("缓存失效失败: {e}"));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 组织测试帮助（组织基座 Task 4.4 计划口径）+ 审计收集器
+// ---------------------------------------------------------------------------
+
+/// 以夹具同密钥（[3u8; 32]）签 access token——各路由测试的 Bearer 面。
+pub fn sign_access_token(user_id: Uuid) -> String {
+    util_crypto::jwt::JwtIssuer::new(&[3u8; 32])
+        .issue(&util_crypto::jwt::Claims {
+            sub: user_id.to_string(),
+            exp: chrono::Utc::now().timestamp() + 3600,
+            iat: chrono::Utc::now().timestamp(),
+            jti: Uuid::now_v7().to_string(),
+            token_type: "access".into(),
+        })
+        .unwrap_or_else(|e| panic!("签发测试 token 失败: {e}"))
+}
+
+impl TestOrg {
+    /// 建全局账号（非平台管理员、无任何成员关系）——需要成员关系的用例再挂
+    /// [`Self::add_tenant_member`] / [`Self::add_team_member`]。
+    pub async fn add_account(&self, username: &str) -> Uuid {
+        self.state
+            .auth
+            .create_account_on(self.state.db.conn(), username, "pw-123456", None, false)
+            .await
+            .unwrap_or_else(|e| panic!("建号失败: {e}"))
+    }
+
+    /// 计划口径帮助函数：建账号 + 挂租户成员行（内置角色 code）。
+    pub async fn add_user(&self, username: &str, role_code: &str) -> Uuid {
+        let uid = self.add_account(username).await;
+        self.add_tenant_member(uid, role_code).await;
+        uid
+    }
+
+    /// 挂租户成员行（本租户内置角色 code）并失效判定缓存。
+    pub async fn add_tenant_member(&self, user_id: Uuid, role_code: &str) {
+        let role = db_entities::roles::Entity::find()
+            .filter(db_entities::roles::Column::TenantId.eq(self.tenant))
+            .filter(db_entities::roles::Column::Code.eq(role_code))
+            .one(self.state.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查询角色失败: {e}"))
+            .unwrap_or_else(|| panic!("内置角色 {role_code} 应已播种"));
+        db_entities::tenant_members::ActiveModel {
+            tenant_id: sea_orm::Set(self.tenant),
+            user_id: sea_orm::Set(user_id),
+            role_id: sea_orm::Set(role.id),
+            created_by: sea_orm::Set(self.user),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+        }
+        .insert(self.state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("插入租户成员失败: {e}"));
+        self.state
+            .authz
+            .invalidate_user(user_id)
+            .await
+            .unwrap_or_else(|e| panic!("缓存失效失败: {e}"));
+    }
+
+    /// 挂团队成员行（本租户内置团队级角色 code，如 team_member/team_admin）并
+    /// 失效判定缓存；用户须已持本租户成员关系（4705 保护规则由 TenantTeamService 把关）。
+    pub async fn add_team_member(&self, user_id: Uuid, role_code: &str) {
+        let role = db_entities::roles::Entity::find()
+            .filter(db_entities::roles::Column::TenantId.eq(self.tenant))
+            .filter(db_entities::roles::Column::Code.eq(role_code))
+            .one(self.state.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查询角色失败: {e}"))
+            .unwrap_or_else(|| panic!("内置角色 {role_code} 应已播种"));
+        self.state
+            .tenant_team
+            .add_team_member(self.team, user_id, role.id, self.user)
+            .await
+            .unwrap_or_else(|e| panic!("添加团队成员失败: {e}"));
+        self.state
+            .authz
+            .invalidate_user(user_id)
+            .await
+            .unwrap_or_else(|e| panic!("缓存失效失败: {e}"));
+    }
+
+    /// 计划口径帮助函数：按用户名解析夹具库用户并签 access token（Bearer 值）。
+    pub async fn login(&self, username: &str) -> String {
+        let uid = self
+            .state
+            .auth
+            .find_active_by_username(username)
+            .await
+            .unwrap_or_else(|e| panic!("查名失败: {e}"))
+            .unwrap_or_else(|| panic!("用户 {username} 应已存在"));
+        sign_access_token(uid)
+    }
+}
+
+/// 收集型审计记录器（audit_mw 用例）：锁存 AuditEntry 供断言。
+pub struct CollectingRecorder(std::sync::Mutex<Vec<crate::audit::AuditEntry>>);
+
+impl CollectingRecorder {
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(std::sync::Mutex::new(Vec::new())))
+    }
+
+    /// 已收集条目快照（中间件异步落条目——调用方轮询直至齐或超时）。
+    pub fn snapshot(&self) -> Vec<crate::audit::AuditEntry> {
+        self.0.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl crate::audit::AuditRecorder for CollectingRecorder {
+    fn record(
+        &self,
+        entry: crate::audit::AuditEntry,
+    ) -> futures::future::BoxFuture<'static, Result<(), util::ErrorEnvelope>> {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.push(entry);
+        }
+        Box::pin(async { Ok(()) })
     }
 }

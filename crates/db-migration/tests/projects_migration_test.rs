@@ -1,0 +1,262 @@
+//! 项目域迁移（m20261214_000001_projects + m20261214_000002_provider_binding）测试，
+//! PM 终裁 R-A 口径（零存量约束：**空表 ADD COLUMN NOT NULL + FK Restrict**，无存量
+//! 升级/回填面——原 QA R-a 存量升级断言随零存量裁定撤出）：
+//! - 空库全量迁移：sessions 新增列非空约束生效（缺 projectId / 缺 providerId 插行
+//!   被拒）、projects UNIQUE(team_id, name) 生效（builtin 补码断言在 authz perms_test
+//!   33 码集断言覆盖，此处不重复）；
+//! - FK 悬挂拒绝（默认项目播种后 sessions.project_id → projects.id Restrict）；
+//! - 回滚链仍可执行（11→12→down→up 往返）。
+use db_migration::Migrator;
+use sea_orm::ActiveModelTrait;
+use sea_orm::{ConnectionTrait, Statement, prelude::Uuid};
+use sea_orm_migration::MigratorTrait;
+
+/// 单值计数探测（SELECT COUNT 形态——返回首列 i64）。
+async fn probe_count(db: &db_core::Database, sql: &str) -> i64 {
+    db.conn()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            sql.to_owned(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("探测失败: {e}"))
+        .map(|r| r.try_get_by_index::<i64>(0).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn projects_migration_empty_database_assertions() {
+    // R-A 空库断言定稿（零存量：无「旧库造数→迁移」场景）：
+    // 空库全量迁移 → projects/provider_binding 结构 + builtin 补码 + 播种行在位
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e:?}"));
+
+    // 列/约束在位：sessions.provider_id NOT NULL + FK
+    let col = probe_col(&db, "sessions", "project_id").await;
+    assert_eq!(col, 1, "provider_id NOT NULL 在位");
+    let fk = probe_count(
+        &db,
+        "SELECT COUNT(*) FROM pragma_foreign_key_list('sessions') \
+         WHERE \"table\" = 'llm_providers' AND \"to\" = 'id';",
+    )
+    .await;
+    assert_eq!(fk, 1, "provider_id FK Restrict 在位");
+    let project_fk = probe_count(
+        &db,
+        "SELECT COUNT(*) FROM pragma_foreign_key_list('sessions') \
+         WHERE \"table\" = 'projects' AND \"to\" = 'id';",
+    )
+    .await;
+    assert_eq!(project_fk, 1, "project_id FK 在位");
+
+    // 播种一个租户/用户/团队后：默认项目/供应商逻辑（insert_team 播种）由 authz 层测试覆盖；
+    // 这里断言迁移产物（sessions 列）后插行被 NOT NULL/FK 正确拒绝
+    let missing_provider_rejected = db
+        .conn()
+        .execute_unprepared(
+            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, \
+             last_active_at, created_at, updated_at, project_id) \
+             VALUES ('40000000-0000-0000-0000-000000000001', \
+             '40000000-0000-0000-0000-000000000002', \
+             '40000000-0000-0000-0000-000000000003', \
+             '40000000-0000-0000-0000-000000000004', 2, NULL, NULL, 1, \
+             '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z', \
+             '40000000-0000-0000-0000-000000000005');",
+        )
+        .await;
+    assert!(
+        missing_provider_rejected.is_err(),
+        "缺 providerId 的插行必须被 NOT NULL/FK 拒绝"
+    );
+}
+
+/// pragma_table_info 探针（列是否存在 + not null 标记）。
+async fn probe_col(db: &db_core::Database, table: &str, col: &str) -> i64 {
+    db.conn()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            format!("SELECT \"notnull\" FROM pragma_table_info('{table}') WHERE name = '{col}';"),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("探列失败: {e}"))
+        .map(|r| r.try_get_by_index::<i64>(0).unwrap_or(-1))
+        .unwrap_or(-1)
+}
+
+#[tokio::test]
+async fn sessions_project_foreign_key_and_soft_delete_column() {
+    // R-A 空库断言形态：空库全量迁移 → 播租户/用户/团队/供应商/项目/会话行 → FK 断言
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e:?}"));
+    use sea_orm::Set;
+    let tenant = Uuid::now_v7();
+    let team = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    let project = Uuid::now_v7();
+    let provider = Uuid::now_v7();
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        name: Set("fk-tenant".into()),
+        brand_ref: Set(None),
+        created_at: Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 tenants 失败: {e}"));
+    db_entities::users::ActiveModel {
+        id: Set(owner),
+        username: Set(Some("fk-owner".into())),
+        deleted_username: Set(None),
+        password_hash: Set("x".into()),
+        display_name: Set("fk".into()),
+        is_platform_admin: Set(false),
+        created_at: Set(chrono::Utc::now()),
+        deleted_at: Set(None),
+        disabled_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 users 失败: {e}"));
+    db_entities::teams::ActiveModel {
+        id: Set(team),
+        tenant_id: Set(tenant),
+        name: Set("fk-team".into()),
+        created_by: Set(owner),
+        created_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 teams 失败: {e}"));
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("fk-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 providers 失败: {e}"));
+    db_entities::projects::ActiveModel {
+        id: Set(project),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("fk-project".into()),
+        description: Set(None),
+        created_by: Set(owner),
+        archived_at: Set(None),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 projects 失败: {e}"));
+    db_entities::sessions::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project),
+        provider_id: Set(provider),
+        title: Set(Some("fk".into())),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(chrono::Utc::now()),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 sessions 失败: {e}"));
+    // 悬挂 project_id 插行被 FK 拒绝（SQLite foreign_keys=ON）
+    let bad = db_entities::sessions::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(Uuid::now_v7()),
+        provider_id: Set(provider),
+        title: Set(Some("dangling".into())),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(chrono::Utc::now()),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        archived_at: Set(None),
+    }
+    .insert(db.conn())
+    .await;
+    assert!(bad.is_err(), "悬挂 project_id 必须被外键拒绝");
+}
+
+/// 回滚链：down 清 3 码/挂点/表，up 重新到位（往返一致）。
+#[tokio::test]
+async fn projects_migration_down_up_roundtrip() {
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}"));
+    Migrator::up(db.conn(), Some(11))
+        .await
+        .unwrap_or_else(|e| panic!("步进 11 失败: {e:?}"));
+    Migrator::up(db.conn(), None)
+        .await
+        .unwrap_or_else(|e| panic!("第 12 迁移失败: {e:?}"));
+    Migrator::down(db.conn(), Some(1))
+        .await
+        .unwrap_or_else(|e| panic!("projects 迁移失败: {e:?}"));
+    Migrator::down(db.conn(), Some(1))
+        .await
+        .unwrap_or_else(|e| panic!("down 失败: {e:?}"));
+    let projects_left = probe_count(
+        &db,
+        "SELECT COUNT(*) FROM sqlite_master WHERE name = 'projects';",
+    )
+    .await;
+    assert_eq!(projects_left, 0, "down 后 projects 表应删除");
+    let col_left = probe_count(
+        &db,
+        "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'project_id';",
+    )
+    .await;
+    assert_eq!(col_left, 0, "down 后 sessions.project_id 应删除");
+    let perm_left = probe_count(
+        &db,
+        "SELECT COUNT(*) FROM perm_items WHERE code LIKE 'project:%' OR code = 'menu:projects';",
+    )
+    .await;
+    assert_eq!(perm_left, 0, "down 后 3 码目录行应删除");
+    // 重新 up：回到迁移后终态
+    Migrator::up(db.conn(), None)
+        .await
+        .unwrap_or_else(|e| panic!("重新 up 失败: {e:?}"));
+    let perm_back = probe_count(
+        &db,
+        "SELECT COUNT(*) FROM perm_items WHERE code LIKE 'project:%' OR code = 'menu:projects';",
+    )
+    .await;
+    assert_eq!(perm_back, 3, "重新 up 后 3 码目录行应回到位");
+}

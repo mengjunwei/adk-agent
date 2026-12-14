@@ -58,22 +58,23 @@ async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uui
     .unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("user-{owner}"))),
         deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
         display_name: Set("测试用户".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("前置步骤失败: {e}"));
     // 会话自组织基座迁移起归属团队：create 的 fallback_team 需要租户默认团队行
     //（teams.created_by FK→users，置于 users 后）
+    let team = uuid::Uuid::now_v7();
     db_entities::teams::ActiveModel {
-        id: Set(uuid::Uuid::now_v7()),
+        id: Set(team),
         tenant_id: Set(tenant),
         name: Set("默认团队".into()),
         created_by: Set(owner),
@@ -83,6 +84,23 @@ async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uui
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("前置步骤失败（teams）: {e}"));
+    // 供应商行（sessions.provider_id 必选语义：first_team_provider 兜底命中行）
+    db_entities::llm_providers::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("service-test-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("前置步骤失败（providers）: {e}"));
 }
 
 fn create_req(tenant: &uuid::Uuid, owner: &uuid::Uuid) -> CreateRequest {

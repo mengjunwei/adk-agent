@@ -47,6 +47,7 @@ const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 /// 测试属主（user_id = owner_user_id UUID 字符串）。
 const USER: &str = "22222222-2222-2222-2222-222222222222";
 /// 默认团队（会话归属域；session-store fallback_team 的命中行）。
+const PROJECT: &str = "70000000-0000-7111-8000-000000000001";
 const TEAM: &str = "33333333-3333-3333-3333-333333333333";
 const QUEUE: &str = "goal-am-q";
 const AGENT: &str = "goal_am_agent";
@@ -250,7 +251,7 @@ impl Rig {
             .await
         {
             Ok(snap) => snap,
-            Err(e) => panic!("start_goal 失败：{e}"),
+            Err(e) => panic!("start_goal 失败：{e} / debug={e:?}"),
         }
     }
 
@@ -310,11 +311,10 @@ async fn seed_tenant_user(db: &db_core::Database) {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(user)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("goal-am-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("approval mode 测试用户".into())),
@@ -331,6 +331,32 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("默认团队".into())),
                 sea_orm::Value::Uuid(Some(user)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 供应商行（sessions.provider_id 必选语义 FK 父行）
+        (
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'goal-am-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid("goal-am-provider"))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(user)),
+            ],
+        ),
+        // 默认项目行（fallback_project 挂点兜底）
+        (
+            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+             archived_at, created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(PROJECT))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(user)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
@@ -410,7 +436,7 @@ fn make_worker(rig: &Rig) -> GoalWorker {
     match GoalWorker::new(
         rig.runs.clone() as Arc<dyn DurableRunStore>,
         rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
-        factory,
+        Arc::new(goal::FactoryRunnerProvider(move || factory())),
         rig.lifecycle.clone() as Arc<dyn RunOutcomeSink>,
         rig.cfg.clone(),
     ) {

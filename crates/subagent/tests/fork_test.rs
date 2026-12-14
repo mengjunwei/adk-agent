@@ -50,14 +50,15 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     .map_err(|e| util::AppError::Database(e.to_string()))?;
     let user = users::ActiveModel {
         id: Set(uuid::Uuid::now_v7()),
-        tenant_id: Set(tenant),
-        username: Set(Some("u1".into())),
+        // username 全局 UNIQUE（uq_users_username）：一测多种子（父+子会话）各带唯一名
+        username: Set(Some(format!("u1-{}", uuid::Uuid::now_v7().simple()))),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("u1".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await
@@ -76,12 +77,48 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     .insert(db.conn())
     .await
     .map_err(|e| util::AppError::Database(e.to_string()))?;
+    // 供应商行（sessions.provider_id 必选语义 FK 父行）
+    let provider = uuid::Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("fork-test-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(user.id),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .map_err(|e| util::AppError::Database(e.to_string()))?;
+    // 默认项目行（sessions.project_id 必选语义 FK 父行）
+    let project = uuid::Uuid::now_v7();
+    db_entities::projects::ActiveModel {
+        id: Set(project),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("默认项目".into()),
+        description: Set(None),
+        created_by: Set(user.id),
+        archived_at: Set(None),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+    }
+    .insert(db.conn())
+    .await
+    .map_err(|e| util::AppError::Database(e.to_string()))?;
     sessions::ActiveModel {
         id: Set(sid),
         tenant_id: Set(tenant),
         owner_user_id: Set(user.id),
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project),
+        provider_id: Set(provider),
         title: Set(Some("t".into())),
         model_id: Set(None),
         settings: Set(None),

@@ -1,7 +1,7 @@
 //! 判定引擎行为测试（组织与权限基座 spec §3.3 判定链、§4 实例级共享）：平台码只认
 //! 平台管理员、平台管理员对租户/团队无隐式旁路、租户/团队作用域的权限集来源、默认拒绝、
 //! 缓存即时失效、viewer/editor 授权。全程离线（内存 SQLite + 进程内 MemoryCache）；
-//! 夹具用最小 SQL 直插成员/角色行（不经 OrgService）。测试体内不用 unwrap()/expect()。
+//! 夹具用最小 SQL 直插成员/角色行（不经 TenantTeamService）。测试体内不用 unwrap()/expect()。
 use authz::perms::{self, PermScope, RoleScope};
 use authz::{GrantsBook, Scope};
 use kv_memory::MemoryCache;
@@ -85,8 +85,8 @@ impl World {
         }
     }
 
-    async fn user(&self, tenant: Uuid, is_admin: bool) -> Uuid {
-        insert_user(self.book.conn(), tenant, is_admin).await
+    async fn user(&self, tenant: Uuid, is_platform_admin: bool) -> Uuid {
+        insert_user(self.book.conn(), tenant, is_platform_admin).await
     }
 
     async fn custom_role(
@@ -194,19 +194,20 @@ async fn insert_tenant(conn: &DatabaseConnection) -> (Uuid, Uuid) {
     (id, owner)
 }
 
-async fn insert_user(conn: &DatabaseConnection, tenant: Uuid, is_admin: bool) -> Uuid {
+// A1 用户全局化：users 不再挂租户列，tenant 形参仅为调用点签名稳定保留
+async fn insert_user(conn: &DatabaseConnection, _tenant: Uuid, is_platform_admin: bool) -> Uuid {
     let id = Uuid::now_v7();
     or_panic(
         db_entities::users::ActiveModel {
             id: Set(id),
-            tenant_id: Set(tenant),
             username: Set(Some(format!("u-{id}"))),
             deleted_username: Set(None),
             password_hash: Set("x".into()),
             display_name: Set(format!("User {id}")),
-            is_admin: Set(is_admin),
+            is_platform_admin: Set(is_platform_admin),
             created_at: Set(chrono::Utc::now()),
             deleted_at: Set(None),
+            disabled_at: Set(None),
         }
         .insert(conn)
         .await,
@@ -715,7 +716,7 @@ async fn invalidate_user_takes_effect_immediately() {
 #[tokio::test]
 async fn has_perm_in_tenant_interim_adapter() {
     let w = World::new().await;
-    // users.is_admin 暂充当平台管理员标记：平台码经它通过，其余码来自租户级角色
+    // users.is_platform_admin 充当平台管理员标记：平台码经它通过，其余码来自租户级角色
     let admin = w.user(w.tenant, true).await;
     w.in_tenant(admin, w.admin_role).await;
     assert!(w.in_tenant_has(admin, w.tenant, perms::TENANT_MANAGE).await);

@@ -46,6 +46,7 @@ use wire::dto::GoalSnapshot;
 const TENANT: &str = "33333333-3333-3333-3333-333333333333";
 const USER: &str = "44444444-4444-4444-4444-444444444444";
 /// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const PROJECT: &str = "76000000-0000-7000-8000-000000000001";
 const TEAM: &str = "66666666-6666-6666-6666-666666666666";
 const QUEUE: &str = "goal-restart-q";
 const AGENT: &str = "goal_restart_agent";
@@ -262,11 +263,10 @@ async fn seed_tenant_user(db: &db_core::Database) {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(user)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("goal-restart-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("重启测试用户".into())),
@@ -282,6 +282,32 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("默认团队".into())),
                 sea_orm::Value::Uuid(Some(user)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 供应商行（sessions.provider_id 必选语义 FK 父行）
+        (
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'goal-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid("goal-provider"))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(user)),
+            ],
+        ),
+        // 默认项目行（sessions.project_id 必选语义挂点兜底）
+        (
+            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+             archived_at, created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(PROJECT))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(user)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
@@ -355,7 +381,10 @@ fn make_worker_on(
     match GoalWorker::new(
         rig.runs.clone() as Arc<dyn DurableRunStore>,
         rig.sessions.clone() as Arc<dyn adk_session::SessionService>,
-        runner_factory_on(rig, gate),
+        Arc::new(goal::FactoryRunnerProvider({
+            let factory = runner_factory_on(rig, gate);
+            move || factory()
+        })),
         sink,
         cfg,
     ) {

@@ -1,0 +1,801 @@
+//! 组织与权限路由测试（组织与权限基座 Task 4.4，spec §5 路由表 + §4 矩阵）：
+//! 平台门控、租户/团队成员与角色 CRUD、内置角色与最后管理员保护、me 汇总、
+//! 旧路径移除（不做双路径）、可见性/授权矩阵、会话列表授权。
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use http_api::test_support::sign_access_token as signed_access_token;
+
+async fn send(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let req = req
+        .header("content-type", "application/json")
+        .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap_or_else(|e| panic!("读体失败: {e}"));
+    let json = if bytes.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}))
+    };
+    (status, json)
+}
+
+/// 平台端点非平台管理员 403（tester 是平台管理员——用 downgrade 普通位验证）。
+#[tokio::test]
+async fn platform_endpoints_require_platform_admin() {
+    let org = http_api::test_support::minimal_org().await;
+    // 造一个非平台管理员普通用户
+    let plain = org
+        .state
+        .auth
+        .create_account_on(org.state.db.conn(), "plain", "pw-123456", None, false)
+        .await
+        .unwrap_or_else(|e| panic!("建号失败: {e}"));
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(plain);
+    let (status, _) = send(
+        &app,
+        Method::GET,
+        "/api/platform/tenants",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "非平台管理员 403");
+    let (status, _) = send(&app, Method::GET, "/api/platform/users", Some(&token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "账号列表同 403");
+    // 平台管理员本人可访问
+    let admin_token = signed_access_token(org.admin_user);
+    let (status, _) = send(
+        &app,
+        Method::GET,
+        "/api/platform/users",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "平台管理员可列账号");
+}
+
+/// 建租户（带首个管理员）原子：租户 + 默认团队 + 内置角色 + 管理员成员行。
+#[tokio::test]
+async fn tenant_create_is_atomic_with_first_admin() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let admin_token = signed_access_token(org.admin_user);
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&admin_token),
+        Some(serde_json::json!({
+            "name": "原子租户",
+            "adminUsername": "atomic-admin",
+            "adminPassword": "pw-atomic-8"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建租户 200：{body}");
+    let tenant_id = body["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!tenant_id.is_empty(), "回执带租户 id：{body}");
+    // 管理员账号已建 + 是该租户成员
+    let uid = org
+        .state
+        .auth
+        .find_active_by_username("atomic-admin")
+        .await
+        .unwrap_or_else(|e| panic!("查名失败: {e}"));
+    let uid = uid.unwrap_or_else(|| panic!("管理员账号应已建"));
+    // 经 me 汇总可见该租户与团队（默认团队已随 init_tenant 建）
+    let (status, me) = send(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&signed_access_token(uid)),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tenants = me["data"]["tenants"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tenants 数组：{me}"));
+    assert!(
+        tenants
+            .iter()
+            .any(|t| t["id"].as_str() == Some(tenant_id.as_str())),
+        "me 应含新租户：{me}"
+    );
+    assert!(
+        !me["data"]["teams"].as_array().unwrap_or(&vec![]).is_empty(),
+        "me 应含默认团队：{me}"
+    );
+}
+
+/// 租户成员添加：用户名不存在则建号（password 必填）。
+#[tokio::test]
+async fn tenant_member_add_creates_account_when_missing() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    let username = format!("new-member-{}", Uuid::now_v7().simple());
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/tenants/{}/members", org.tenant),
+        Some(&token),
+        Some(serde_json::json!({
+            "username": username,
+            "roleCode": "tenant_member",
+            "password": "pw-member-8"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "添加成员 200：{body}");
+    assert!(
+        org.state
+            .auth
+            .find_active_by_username(&username)
+            .await
+            .unwrap_or_else(|e| panic!("查名失败: {e}"))
+            .is_some(),
+        "账号应已建"
+    );
+}
+
+/// 团队成员只能添加本租户已有成员（4705）。
+#[tokio::test]
+async fn team_member_add_rejects_non_tenant_member() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    // 局外人账号（不在租户）
+    let outsider = org
+        .state
+        .auth
+        .create_account_on(org.state.db.conn(), "outsider", "pw-out-123", None, false)
+        .await
+        .unwrap_or_else(|e| panic!("建号失败: {e}"));
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{}/members", org.team),
+        Some(&token),
+        Some(serde_json::json!({
+            "userId": outsider.to_string(),
+            "roleId": Uuid::now_v7().to_string()
+        })),
+    )
+    .await;
+    // Org 保护规则 4705（成员必须先属于租户）→ 400 信封（§5.4 业务段映射）
+    assert_eq!(status, StatusCode::BAD_REQUEST, "4705 落 400 信封：{body}");
+    assert_eq!(body["code"], 4705, "非租户成员必须 4705 拒绝：{body}");
+}
+
+/// 角色 CRUD + 内置角色拒改拒删（4702）。
+#[tokio::test]
+async fn role_crud_and_builtin_protection() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    // 建自定义角色（团队级）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/tenants/{}/roles", org.tenant),
+        Some(&token),
+        Some(serde_json::json!({
+            "code": "ops_lead",
+            "name": "运维组长",
+            "scope": 2,
+            "perms": ["provider:use"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建角色 200：{body}");
+    let role_id = body["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!role_id.is_empty(), "回执带角色 id：{body}");
+    // 改名
+    let (status, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/tenants/{}/roles/{}", org.tenant, role_id),
+        Some(&token),
+        Some(serde_json::json!({ "name": "运维组长甲" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // 内置角色（tenant_admin）拒改拒删——先取列表找 builtin
+    let (_, list) = send(
+        &app,
+        Method::GET,
+        &format!("/api/tenants/{}/roles", org.tenant),
+        Some(&token),
+        None,
+    )
+    .await;
+    let builtin = list["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("角色列表：{list}"))
+        .iter()
+        .find(|r| r["builtin"].as_bool() == Some(true))
+        .unwrap_or_else(|| panic!("应有内置角色：{list}"))["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (status, body) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/tenants/{}/roles/{}", org.tenant, builtin),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "4702 落 400 信封：{body}");
+    assert_eq!(body["code"], 4702, "内置角色拒删 4702：{body}");
+}
+
+/// 最后一个 tenant_admin 不可移除（4701）。
+#[tokio::test]
+async fn last_tenant_admin_protected() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    // tester 是唯一 tenant_admin 成员——移除自己被 4701 拒
+    let (status, body) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/tenants/{}/members/{}", org.tenant, org.admin_user),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "4701 落 400 信封：{body}");
+    assert_eq!(body["code"], 4701, "最后管理员拒移 4701：{body}");
+}
+
+/// 局外人访问团队端点 404（非成员且无团队级码——防探测与不存在同形）。
+#[tokio::test]
+async fn outsider_gets_404_on_team_endpoints() {
+    let org = http_api::test_support::minimal_org().await;
+    let outsider = org
+        .state
+        .auth
+        .create_account_on(org.state.db.conn(), "guest-404", "pw-guest-8", None, false)
+        .await
+        .unwrap_or_else(|e| panic!("建号失败: {e}"));
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(outsider);
+    let (status, _) = send(
+        &app,
+        Method::GET,
+        &format!("/api/teams/{}/members", org.team),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "局外人 404");
+}
+
+/// 旧路径全部移除（spec §5 全量 15 族 + 其 {id} 子路径；QA TC-MTX-05 清单对账）。
+#[tokio::test]
+async fn old_paths_are_gone() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    for path in [
+        // 单查/列表族（spec §5 移除清单 15 族）
+        "/api/providers",
+        "/api/models",
+        "/api/mcp-servers",
+        "/api/skills",
+        "/api/sessions",
+        "/api/uploads",
+        "/api/users",
+        "/api/roles",
+        "/api/tenants",
+        "/api/org-units",
+        "/api/grants",
+        "/api/shell-rules",
+        "/api/approval-rules",
+        "/api/schedules",
+        "/api/audit-logs",
+        // 子路径族（原路由表存在过的 {id} 形态一并断言）
+        "/api/providers/p-id",
+        "/api/providers/p-id/probe",
+        "/api/models/m-id",
+        "/api/mcp-servers/m-id",
+        "/api/mcp-servers/m-id/probe",
+        "/api/skills/s-id",
+        "/api/skills/s-id/content",
+        "/api/users/u-id",
+        "/api/roles/r-id",
+        "/api/shell-rules/s-id",
+        "/api/approval-rules/a-id",
+        "/api/schedules/sc-id",
+    ] {
+        let (status, _) = send(&app, Method::GET, path, Some(&token), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "旧路径 {path} 应 404");
+    }
+    // 列表+新建双形态：POST 旧列表路径同样不复存在（不做双路径）
+    for path in [
+        "/api/sessions",
+        "/api/providers",
+        "/api/uploads",
+        "/api/users",
+    ] {
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            path,
+            Some(&token),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "旧路径 POST {path} 应 404");
+    }
+}
+
+/// me 汇总（合并团队权限集）：tester（tenant_admin）在默认团队的 perms 应含
+/// 团队级码（租户级角色码在团队作用域生效——tenant_admin_role_applies_in_every_team）。
+#[tokio::test]
+async fn me_returns_merged_team_perms() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    let (status, me) = send(&app, Method::GET, "/api/auth/me", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        me["data"]["isPlatformAdmin"], true,
+        "tester 平台管理员：{me}"
+    );
+    assert_eq!(me["data"]["user"]["username"], "tester");
+    let teams = me["data"]["teams"]
+        .as_array()
+        .unwrap_or_else(|| panic!("teams：{me}"));
+    let default_team = teams
+        .iter()
+        .find(|t| t["id"].as_str() == Some(org.team.to_string().as_str()))
+        .unwrap_or_else(|| panic!("me 应含默认团队：{me}"));
+    let perms = default_team["perms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("perms：{me}"));
+    let codes: Vec<&str> = perms.iter().filter_map(|p| p.as_str()).collect();
+    assert!(
+        codes.contains(&"team:manage_members"),
+        "团队 perms 应含租户级角色带来的 team:manage_members：{codes:?}"
+    );
+    assert!(
+        codes.contains(&"provider:use"),
+        "团队 perms 应含 provider:use：{codes:?}"
+    );
+}
+
+/// 成员缺码 403（非 404）：租户成员（tenant_member，零码）打成员管理 → 403；
+/// 团队成员（team_member，有 read/use 无 manage）新建供应商 → 403。404 只属于
+/// 非成员（防探测），成员身份下缺码一律 403（spec §5.1 失败语义）。
+#[tokio::test]
+async fn member_without_code_gets_403() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    // 租户成员（内置 tenant_member 零码）
+    let mate = org.add_user("no-code-mate", "tenant_member").await;
+    let token = org.login("no-code-mate").await;
+    let (status, _) = send(
+        &app,
+        Method::GET,
+        &format!("/api/tenants/{}/members", org.tenant),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "租户成员缺 member:manage 403"
+    );
+    // 同一用户挂团队（team_member：read/use 无 manage）后：新建供应商需
+    // provider:manage → 403（成员身份，非 404）
+    org.add_team_member(mate, "team_member").await;
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{}/providers", org.team),
+        Some(&token),
+        Some(serde_json::json!({ "name": "p", "protocol": 1 })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "团队成员缺 provider:manage 403"
+    );
+}
+
+/// 供应商可见性 × 授权矩阵（spec §4.1 逐格）：团队可见/私有 × viewer / editor /
+/// 属主 / `provider:manage`。行级面：私有行对无授权成员不可见（列表过滤）；
+/// 授权 viewer 可见不可改；editor 可改不可删不可共享；manage 非属主全通过。
+#[tokio::test]
+async fn provider_visibility_and_grants_matrix() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let admin = org.login("tester").await;
+    let list_url = format!("/api/teams/{}/providers", org.team);
+    let res = |id: &str| format!("/api/teams/{}/resources/providers/{id}", org.team);
+
+    // 属主（tester）建供应商（默认团队可见），再切私有
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &list_url,
+        Some(&admin),
+        Some(serde_json::json!({ "name": "matrix-p", "protocol": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建供应商 200：{body}");
+    let pid = body["data"]["id"].as_str().unwrap_or_default().to_string();
+    let res_url = res(&pid) + "/visibility";
+    let (status, body) = send(
+        &app,
+        Method::PATCH,
+        &res_url,
+        Some(&admin),
+        Some(serde_json::json!({ "visibility": 2 })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "属主切私有 200：url={res_url} body={body}"
+    );
+
+    // 三类观察者：只读成员（team_member）、manage 非属主（tenant_admin）
+    let viewer = org.add_user("matrix-viewer", "tenant_member").await;
+    org.add_team_member(viewer, "team_member").await;
+    let manager = org.add_user("matrix-manager", "tenant_admin").await;
+    let viewer_token = org.login("matrix-viewer").await;
+    let manager_token = org.login("matrix-manager").await;
+    let _ = manager;
+
+    // 私有行：无授权成员列表不可见
+    let (status, body) = send(&app, Method::GET, &list_url, Some(&viewer_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("列表：{body}"));
+    assert!(
+        !listed
+            .iter()
+            .any(|m| m["id"].as_str() == Some(pid.as_str())),
+        "私有行不得出现在无授权成员列表：{body}"
+    );
+    // 无授权成员不可写 grants（共享门 = manage ∨ 属主）
+    let (status, _) = send(
+        &app,
+        Method::PUT,
+        &(res(&pid).clone() + "/grants"),
+        Some(&viewer_token),
+        Some(serde_json::json!({ "grants": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "无共享权改 grants 403");
+
+    // viewer 授权：列表可见，PATCH 仍 403（editor 才可改）
+    let (status, body) = send(
+        &app,
+        Method::PUT,
+        &(res(&pid).clone() + "/grants"),
+        Some(&admin),
+        Some(serde_json::json!({ "grants": [
+            { "userId": viewer.to_string(), "relation": "viewer" }
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "属主写 grants 200：{body}");
+    let (status, body) = send(&app, Method::GET, &list_url, Some(&viewer_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("列表：{body}"));
+    assert!(
+        listed
+            .iter()
+            .any(|m| m["id"].as_str() == Some(pid.as_str())),
+        "viewer 授权后私有行可见：{body}"
+    );
+    let (status, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("{list_url}/{pid}"),
+        Some(&viewer_token),
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "viewer 不可改（§4.1 修改行）"
+    );
+
+    // 升格 editor：可改（§4.1 修改例外）、不可删、不可共享
+    let (status, body) = send(
+        &app,
+        Method::PUT,
+        &(res(&pid).clone() + "/grants"),
+        Some(&admin),
+        Some(serde_json::json!({ "grants": [
+            { "userId": viewer.to_string(), "relation": "editor" }
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "升格 editor：{body}");
+    let (status, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("{list_url}/{pid}"),
+        Some(&viewer_token),
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "editor 可改（§4.1 修改行）");
+    let (status, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("{list_url}/{pid}"),
+        Some(&viewer_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "editor 不可删（§4.1 删除行）"
+    );
+    let (status, _) = send(
+        &app,
+        Method::PATCH,
+        &(res(&pid) + "/visibility"),
+        Some(&viewer_token),
+        Some(serde_json::json!({ "visibility": 1 })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "editor 不可改可见性（§4.1 共享行）"
+    );
+
+    // manage 非属主：私有行可见、可改可见性、可删（§4.1 manage 全通过）
+    let (status, body) = send(&app, Method::GET, &list_url, Some(&manager_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("列表：{body}"));
+    assert!(
+        listed
+            .iter()
+            .any(|m| m["id"].as_str() == Some(pid.as_str())),
+        "manage 持有者私有行可见：{body}"
+    );
+    let (status, _) = send(
+        &app,
+        Method::PATCH,
+        &(res(&pid) + "/visibility"),
+        Some(&manager_token),
+        Some(serde_json::json!({ "visibility": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "manage 可改可见性");
+    let (status, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("{list_url}/{pid}"),
+        Some(&manager_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "manage 可删");
+}
+
+/// 会话列表授权（spec §4.2 列表 = 自己的 ∪ 被授权的；manage_any 全团队；
+/// mine_only 恒严格本人）。
+#[tokio::test]
+async fn session_list_follows_grants() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let list_url = format!("/api/teams/{}/sessions", org.team);
+
+    // 三个团队成员各建一席：alice / bob / carol（租户成员身份 + 团队成员行）
+    let alice = org.add_user("list-alice", "tenant_member").await;
+    let bob = org.add_user("list-bob", "tenant_member").await;
+    let _carol = org.add_user("list-carol", "tenant_member").await;
+    org.add_team_member(alice, "team_member").await;
+    org.add_team_member(bob, "team_member").await;
+    org.add_team_member(_carol, "team_member").await;
+    let alice_token = org.login("list-alice").await;
+    let bob_token = org.login("list-bob").await;
+    let carol_token = org.login("list-carol").await;
+    let admin_token = org.login("tester").await;
+
+    // 默认项目行（sessions.projectId 必填 FK 父行；两用户造会话共用）
+    let project = db_entities::fixtures::seed_project(
+        org.state.db.conn(),
+        org.tenant,
+        org.team,
+        org.admin_user,
+    )
+    .await;
+    // 供应商行（sessions.providerId 必填 FK 父行；两用户造会话共用）
+    let provider = db_entities::fixtures::seed_provider(
+        org.state.db.conn(),
+        org.tenant,
+        org.team,
+        org.admin_user,
+    )
+    .await;
+    let create = |app: &axum::Router, url: &str, token: &str, title: &str| {
+        let app = app.clone();
+        let url = url.to_string();
+        let token = token.to_string();
+        let title = title.to_string();
+        async move {
+            let (status, body) = send(
+                &app,
+                Method::POST,
+                &url,
+                Some(&token),
+                Some(serde_json::json!({ "title": title, "projectId": project, "providerId": provider })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "建会话 200：{body}");
+            body["data"]["id"].as_str().unwrap_or_default().to_string()
+        }
+    };
+    let sa = create(&app, &list_url, &alice_token, "alice-s").await;
+    let sb = create(&app, &list_url, &bob_token, "bob-s").await;
+
+    let ids_of = |body: &serde_json::Value| -> Vec<String> {
+        body["data"]["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("items：{body}"))
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+            .collect()
+    };
+    // 初始：各见自己的
+    let (status, body) = send(&app, Method::GET, &list_url, Some(&bob_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids = ids_of(&body);
+    assert!(ids.contains(&sb), "bob 见自己的会话：{ids:?}");
+    assert!(
+        !ids.contains(&sa),
+        "未授权时 bob 不见 alice 的会话：{ids:?}"
+    );
+
+    // alice 授权 bob viewer：bob 列表 = 自己的 ∪ 被授权的
+    let (status, body) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/teams/{}/resources/session/{sa}/grants", org.team),
+        Some(&alice_token),
+        Some(serde_json::json!({ "grants": [
+            { "userId": bob.to_string(), "relation": "viewer" }
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "属主授权 viewer：{body}");
+    let (status, body) = send(&app, Method::GET, &list_url, Some(&bob_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids = ids_of(&body);
+    assert!(
+        ids.contains(&sa) && ids.contains(&sb),
+        "授权后并集：{ids:?}"
+    );
+    // mine_only 恒严格本人
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("{list_url}?mine_only=true"),
+        Some(&bob_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ids = ids_of(&body);
+    assert!(
+        ids.contains(&sb) && !ids.contains(&sa),
+        "mine_only 严格本人：{ids:?}"
+    );
+
+    // 无授权第三人不出现他人会话；manage_any（tester/tenant_admin）见全团队
+    let (status, body) = send(&app, Method::GET, &list_url, Some(&carol_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids = ids_of(&body);
+    assert!(
+        !ids.contains(&sa) && !ids.contains(&sb),
+        "无授权第三人不见他人会话：{ids:?}"
+    );
+    let (status, body) = send(&app, Method::GET, &list_url, Some(&admin_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids = ids_of(&body);
+    assert!(
+        ids.contains(&sa) && ids.contains(&sb),
+        "manage_any 全团队：{ids:?}"
+    );
+
+    // B 判别断言（C3 终裁）：成员缺 `session:create` 但有授权 → 列表 200 可见
+    // （列表纯成员语义，无码不拦读面）；写操作门不放宽，新建仍 403。
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/tenants/{}/roles", org.tenant),
+        Some(&admin_token),
+        Some(serde_json::json!({
+            "code": "browse_only",
+            "name": "只读浏览",
+            "scope": 2,
+            "perms": ["menu:sessions"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "建无 session:create 的团队级角色：{body}"
+    );
+    let browsr = org.add_user("list-browsr", "tenant_member").await;
+    org.add_team_member(browsr, "browse_only").await;
+    let browsr_token = org.login("list-browsr").await;
+    let (status, body) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/teams/{}/resources/session/{sa}/grants", org.team),
+        Some(&alice_token),
+        Some(serde_json::json!({ "grants": [
+            { "userId": browsr.to_string(), "relation": "viewer" }
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "属主授权 browsr viewer：{body}");
+    let (status, body) = send(&app, Method::GET, &list_url, Some(&browsr_token), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "缺 session:create 但有授权的成员可列（B 判别）：{body}"
+    );
+    let ids = ids_of(&body);
+    assert!(ids.contains(&sa), "browsr 经授权见 SA：{ids:?}");
+    assert!(!ids.contains(&sb), "browsr 不见未授权的 SB：{ids:?}");
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        &list_url,
+        Some(&browsr_token),
+        Some(serde_json::json!({ "title": "browsr 试建", "projectId": project, "providerId": provider })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "缺 session:create 新建 403（写门不放宽；projectId 已带——422 不会抢在 403 前）"
+    );
+}

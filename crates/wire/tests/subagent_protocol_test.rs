@@ -29,10 +29,11 @@ fn snapshot() -> SubagentSnapshot {
 #[test]
 fn protocol_version_tracks_variant_batches() {
     // 每轮加变体 bump 由各批次断言同步（v4 子代理三变体 → v5 ApprovalResolved
-    // → v6 running 状态链 subagent_running）
+    // → v6 running 状态链 subagent_running → v7 组织与权限基座 Task 4.2
+    // 组织权限 DTO 组）
     assert_eq!(
-        PROTOCOL_VERSION, 6,
-        "running 状态链（subagent_running）起为 v6"
+        PROTOCOL_VERSION, 8,
+        "组织与权限基座 Task 4.2（组织权限 DTO 组）起为 v7"
     );
 }
 

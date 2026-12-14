@@ -76,18 +76,19 @@ async fn insert_shell_rule(
 }
 
 /// FK 父行 users 预置（approval_rules.user_id 引用；audit_test.rs 同款字段全集）。
-async fn seed_user(db: &db_core::Database, tenant: Uuid, user: Uuid) {
+/// A1 用户全局化：users 不再挂租户列，tenant 形参仅为调用点签名稳定保留。
+async fn seed_user(db: &db_core::Database, _tenant: Uuid, user: Uuid) {
     use sea_orm::ActiveModelTrait;
     if let Err(e) = (db_entities::users::ActiveModel {
         id: sea_orm::Set(user),
-        tenant_id: sea_orm::Set(tenant),
         username: sea_orm::Set(Some("rule-owner".into())),
         deleted_username: sea_orm::Set(None),
         password_hash: sea_orm::Set("x".into()),
         display_name: sea_orm::Set("rule-owner".into()),
-        is_admin: sea_orm::Set(false),
+        is_platform_admin: sea_orm::Set(false),
         created_at: sea_orm::Set(chrono::Utc::now()),
         deleted_at: sea_orm::Set(None),
+        disabled_at: sea_orm::Set(None),
     })
     .insert(db.conn())
     .await

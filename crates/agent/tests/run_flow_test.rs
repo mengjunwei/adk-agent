@@ -295,19 +295,21 @@ async fn seed_tenant_and_user(
     .unwrap_or_else(|e| panic!("seed tenants 失败：{e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some("tester".into())),
         deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("测试用户".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("seed users 失败：{e}"));
-    db_entities::fixtures::seed_team(db.conn(), tenant, owner).await
+    let team = db_entities::fixtures::seed_team(db.conn(), tenant, owner).await;
+    db_entities::fixtures::seed_provider(db.conn(), tenant, team, owner).await;
+    team
 }
 
 /// seed 一条 llm_providers + llm_models 默认行（信封加密 api_key，capabilities 含窗口）。
@@ -1659,15 +1661,15 @@ impl agent::ToolsetSource for RecordingToolsetSource {
         &self,
         team_id: uuid::Uuid,
         tenant_id: uuid::Uuid,
-    ) -> util::AppResult<agent::TeamTools> {
+    ) -> util::AppResult<std::sync::Arc<agent::TeamTools>> {
         self.calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((team_id, tenant_id));
-        Ok(agent::TeamTools {
+        Ok(std::sync::Arc::new(agent::TeamTools {
             toolset: Arc::new(tools::ToolRegistry::new()) as Arc<dyn adk_core::Toolset>,
             skill_prompt_chars: 0,
-        })
+        }))
     }
 }
 

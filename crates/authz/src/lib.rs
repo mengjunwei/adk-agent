@@ -5,10 +5,10 @@
 //! - 实例级授权（grants）不走缓存：撤销即时生效，共享面没有旧放行窗口。
 //! - 平台管理员对租户/团队资源没有隐式旁路——平台码只看 `is_platform_admin`，其余码
 //!   一律来自成员行所挂角色；成员行是权限的唯一入口。
-pub mod org;
 pub mod perms;
+pub mod tenant_team;
 
-pub use org::OrgService;
+pub use tenant_team::TenantTeamService;
 
 use perms::{PermScope, RoleScope, def};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
@@ -210,7 +210,7 @@ impl GrantsBook {
     }
 
     /// 过渡适配（路由切换到团队上下文之前的旧调用面）：租户上下文判定。平台码暂以
-    /// `users.is_admin` 充当平台管理员标记；团队级角色在租户上下文下不生效。
+    /// `users.is_platform_admin` 充当平台管理员标记；团队级角色在租户上下文下不生效。
     pub async fn has_perm_in_tenant(
         &self,
         tenant_id: Uuid,
@@ -221,7 +221,7 @@ impl GrantsBook {
             .one(self.db.conn())
             .await
             .map_err(db_err)?
-            .is_some_and(|u| u.is_admin);
+            .is_some_and(|u| u.is_platform_admin);
         self.has_perm(user_id, is_platform_admin, &Scope::Tenant(tenant_id), code)
             .await
     }

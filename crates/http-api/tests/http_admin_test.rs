@@ -8,9 +8,10 @@ use axum::http::{Method, Request, StatusCode};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tower::ServiceExt;
 
-async fn app() -> axum::Router {
-    let (st, _) = http_api::test_support::minimal_state().await;
-    http_api::build_router(st)
+/// 夹具路由 + (tenant, team) id——组织基座起管理面端点全部带租户/团队路径段。
+async fn app() -> (axum::Router, uuid::Uuid, uuid::Uuid) {
+    let (st, tenant, team) = http_api::test_support::minimal_state().await;
+    (http_api::build_router(st), tenant, team)
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> axum::response::Response {
@@ -71,14 +72,14 @@ async fn login_token(app: &axum::Router) -> String {
 
 #[tokio::test]
 async fn providers_crud_masks_api_key() {
-    let app = app().await;
+    let (app, _, team) = app().await;
     let t = login_token(&app).await;
     // 创建：明文 apiKey 入库（信封加密），响应仅回 keySuffix（末 5 位）
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/providers",
+            &format!("/api/teams/{team}/providers"),
             Some(&t),
             r#"{"name":"openai","protocol":1,"baseUrl":"https://api.openai.com","apiKey":"sk-live-abcdefgh123456"}"#
                 .into(),
@@ -95,7 +96,15 @@ async fn providers_crud_masks_api_key() {
         "仅回显 key 末 5 位"
     );
     // 列表任何响应不得出现明文密钥
-    let resp = send(&app, empty_req(Method::GET, "/api/providers", Some(&t))).await;
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/teams/{team}/providers"),
+            Some(&t),
+        ),
+    )
+    .await;
     let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
@@ -110,7 +119,7 @@ async fn providers_crud_masks_api_key() {
         &app,
         empty_req(
             Method::POST,
-            &format!("/api/providers/{id}/probe"),
+            &format!("/api/teams/{team}/providers/{id}/probe"),
             Some(&t),
         ),
     )
@@ -126,13 +135,13 @@ async fn providers_crud_masks_api_key() {
 
 #[tokio::test]
 async fn models_crud_with_provider_link() {
-    let app = app().await;
+    let (app, _, team) = app().await;
     let t = login_token(&app).await;
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/providers",
+            &format!("/api/teams/{team}/providers"),
             Some(&t),
             r#"{"name":"p1","protocol":1,"baseUrl":"https://api.example.com","apiKey":"sk-x"}"#
                 .into(),
@@ -146,14 +155,15 @@ async fn models_crud_with_provider_link() {
         &app,
         json_req(
             Method::POST,
-            "/api/models",
+            &format!("/api/teams/{team}/models"),
             Some(&t),
             format!(r#"{{"providerId":"{pid}","modelKey":"gpt-x","displayName":"GPT X"}}"#),
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
     let json = body_json(resp, 65536).await;
+    assert_eq!(status, StatusCode::OK, "POST models 200：{json}");
     let mid = json["data"]["id"].as_str().unwrap_or_default().to_string();
     assert!(!mid.is_empty(), "create 返回 model id");
     // patch 置默认（自引用：default_chat_model_id = 本行 id）
@@ -161,15 +171,21 @@ async fn models_crud_with_provider_link() {
         &app,
         json_req(
             Method::PATCH,
-            &format!("/api/models/{mid}"),
+            &format!("/api/teams/{team}/models/{mid}"),
             Some(&t),
             r#"{"isDefault":true}"#.into(),
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
+    let json = body_json(resp, 65536).await;
+    assert_eq!(status, StatusCode::OK, "PATCH models 200：{json}");
     // 列表回显 isDefault
-    let resp = send(&app, empty_req(Method::GET, "/api/models", Some(&t))).await;
+    let resp = send(
+        &app,
+        empty_req(Method::GET, &format!("/api/teams/{team}/models"), Some(&t)),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp, 1024 * 1024).await;
     let items = json["data"].as_array().cloned().unwrap_or_default();
@@ -184,13 +200,13 @@ async fn models_crud_with_provider_link() {
 
 #[tokio::test]
 async fn mcp_servers_crud_and_probe_notfound() {
-    let app = app().await;
+    let (app, _, team) = app().await;
     let t = login_token(&app).await;
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/mcp-servers",
+            &format!("/api/teams/{team}/mcp-servers"),
             Some(&t),
             r#"{"slug":"fetch","transport":1,"command":"npx","args":["-y","mcp-server-fetch"],"env":{}}"#
                 .into(),
@@ -201,7 +217,10 @@ async fn mcp_servers_crud_and_probe_notfound() {
     // ghost probe（未登记 id）→ 404
     let ghost = empty_req(
         Method::POST,
-        &format!("/api/mcp-servers/{}/probe", uuid::Uuid::now_v7()),
+        &format!(
+            "/api/teams/{team}/mcp-servers/{}/probe",
+            uuid::Uuid::now_v7()
+        ),
         Some(&t),
     );
     let resp = send(&app, ghost).await;
@@ -210,19 +229,20 @@ async fn mcp_servers_crud_and_probe_notfound() {
 
 #[tokio::test]
 async fn shell_rules_crud_ordered_by_priority() {
-    let app = app().await;
+    let (app, tenant, _) = app().await;
     let t = login_token(&app).await;
+    let url = format!("/api/tenants/{tenant}/shell-rules");
     for (priority, pattern) in [(10, "rm -rf *"), (5, "git status")] {
         let create = json_req(
             Method::POST,
-            "/api/shell-rules",
+            &url,
             Some(&t),
             format!(r#"{{"priority":{priority},"pattern":"{pattern}","action":0,"enabled":true}}"#),
         );
         let resp = send(&app, create).await;
         assert_eq!(resp.status(), StatusCode::OK, "create priority={priority}");
     }
-    let resp = send(&app, empty_req(Method::GET, "/api/shell-rules", Some(&t))).await;
+    let resp = send(&app, empty_req(Method::GET, &url, Some(&t))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp, 1024 * 1024).await;
     let items = json["data"].as_array().cloned().unwrap_or_default();
@@ -239,7 +259,7 @@ async fn shell_rules_crud_ordered_by_priority() {
 
 #[tokio::test]
 async fn perm_tree_readonly_no_post_route() {
-    let app = app().await;
+    let (app, _, _) = app().await;
     let t = login_token(&app).await;
     let resp = send(&app, empty_req(Method::GET, "/api/perm-tree", Some(&t))).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -256,18 +276,21 @@ async fn perm_tree_readonly_no_post_route() {
 
 #[tokio::test]
 async fn admin_endpoints_require_permission() {
-    // minimal_state 的 tester 是 is_admin=true（角色链短路放行）；此处降级为
-    // 普通用户（is_admin=false 且无角色）校验 403
-    let (st, _) = http_api::test_support::minimal_state().await;
-    st.downgrade_to_normal_user().await;
-    let app = http_api::build_router(st);
-    let t = login_token(&app).await;
-    // 用户创建需要 org:manage
+    // 组织基座门控语义：平台端点非平台管理员 403；租户端点成员缺码 403
+    //（无成员关系是 404 防探测面——由 org_routes_test 覆盖）
+    let org = http_api::test_support::minimal_org().await;
+    let plain = org.add_user("perm-plain", "tenant_member").await;
+    let app = http_api::build_router(org.state.clone());
+    let t = format!(
+        "Bearer {}",
+        http_api::test_support::sign_access_token(plain)
+    );
+    // 平台账号管理：PlatformAdmin 门 → 非平台管理员 403
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/users",
+            "/api/platform/users",
             Some(&t),
             r#"{"username":"bob","password":"pw123456"}"#.into(),
         ),
@@ -276,31 +299,35 @@ async fn admin_endpoints_require_permission() {
     assert_eq!(
         resp.status(),
         StatusCode::FORBIDDEN,
-        "无 org:manage 必须 403"
+        "非平台管理员打平台端点必须 403"
     );
-    // 租户创建需要 tenant:manage
+    // 租户团队管理：TenantCtx 放行（是成员）+ team:manage 缺码 → 403
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/tenants",
+            &format!("/api/tenants/{}/teams", org.tenant),
             Some(&t),
             r#"{"name":"t2"}"#.into(),
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "租户成员缺 team:manage 必须 403"
+    );
 }
 
 // ---- 审查 I4：唯一默认语义（置第二个默认后首行不再是默认） ----
 
 /// 建一个 provider 返回 id（模型域测试公共前置）。
-async fn create_provider_id(app: &axum::Router, t: &str) -> String {
+async fn create_provider_id(app: &axum::Router, t: &str, team: uuid::Uuid) -> String {
     let resp = send(
         app,
         json_req(
             Method::POST,
-            "/api/providers",
+            &format!("/api/teams/{team}/providers"),
             Some(t),
             r#"{"name":"p","protocol":1,"baseUrl":"https://api.example.com"}"#.into(),
         ),
@@ -314,27 +341,38 @@ async fn create_provider_id(app: &axum::Router, t: &str) -> String {
 }
 
 /// 建一个 model 返回 id。
-async fn create_model_id(app: &axum::Router, t: &str, pid: &str, key: &str) -> String {
+async fn create_model_id(
+    app: &axum::Router,
+    t: &str,
+    team: uuid::Uuid,
+    pid: &str,
+    key: &str,
+) -> String {
     let resp = send(
         app,
         json_req(
             Method::POST,
-            "/api/models",
+            &format!("/api/teams/{team}/models"),
             Some(t),
             format!(r#"{{"providerId":"{pid}","modelKey":"{key}"}}"#),
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK, "前置 model 创建成功");
+    let status = resp.status();
     let json = body_json(resp, 65536).await;
+    assert_eq!(status, StatusCode::OK, "前置 model 创建成功：{json}");
     let mid = json["data"]["id"].as_str().unwrap_or_default().to_string();
     assert!(!mid.is_empty(), "model id 必须回显");
     mid
 }
 
 /// 读模型列表 (modelKey → isDefault) 映射。
-async fn default_map(app: &axum::Router, t: &str) -> Vec<(String, bool)> {
-    let resp = send(app, empty_req(Method::GET, "/api/models", Some(t))).await;
+async fn default_map(app: &axum::Router, t: &str, team: uuid::Uuid) -> Vec<(String, bool)> {
+    let resp = send(
+        app,
+        empty_req(Method::GET, &format!("/api/teams/{team}/models"), Some(t)),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp, 1024 * 1024).await;
     json["data"]
@@ -353,41 +391,45 @@ async fn default_map(app: &axum::Router, t: &str) -> Vec<(String, bool)> {
 
 #[tokio::test]
 async fn setting_second_default_clears_first() {
-    let app = app().await;
+    let (app, _, team) = app().await;
     let t = login_token(&app).await;
-    let pid = create_provider_id(&app, &t).await;
-    let m1 = create_model_id(&app, &t, &pid, "m1").await;
-    let m2 = create_model_id(&app, &t, &pid, "m2").await;
+    let pid = create_provider_id(&app, &t, team).await;
+    let m1 = create_model_id(&app, &t, team, &pid, "m1").await;
+    let m2 = create_model_id(&app, &t, team, &pid, "m2").await;
     // m1 置默认
     let resp = send(
         &app,
         json_req(
             Method::PATCH,
-            &format!("/api/models/{m1}"),
+            &format!("/api/teams/{team}/models/{m1}"),
             Some(&t),
             r#"{"isDefault":true}"#.into(),
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
+    let json = body_json(resp, 65536).await;
+    assert_eq!(status, StatusCode::OK, "m1 PATCH 置默认 200：{json}");
     // m2 置默认：修复前 UNIQUE(tenant, default_chat_model_id) 唯一冲突落 503
     let resp = send(
         &app,
         json_req(
             Method::PATCH,
-            &format!("/api/models/{m2}"),
+            &format!("/api/teams/{team}/models/{m2}"),
             Some(&t),
             r#"{"isDefault":true}"#.into(),
         ),
     )
     .await;
+    let status = resp.status();
+    let json = body_json(resp, 65536).await;
     assert_eq!(
-        resp.status(),
+        status,
         StatusCode::OK,
-        "后置默认必须成功（唯一默认收敛）"
+        "后置默认必须成功（唯一默认收敛）：{json}"
     );
     // m1 不再是默认，m2 是唯一默认
-    let map = default_map(&app, &t).await;
+    let map = default_map(&app, &t, team).await;
     let defaults: Vec<_> = map.iter().filter(|(_, d)| *d).collect();
     assert_eq!(defaults.len(), 1, "同租户只允许一个默认：{map:?}");
     assert!(
@@ -405,9 +447,9 @@ async fn setting_second_default_clears_first() {
 #[tokio::test]
 async fn create_model_rejects_cross_tenant_provider() {
     use sea_orm::{ActiveModelTrait, Set};
-    let (st, _) = http_api::test_support::minimal_state().await;
+    let (st, _, team) = http_api::test_support::minimal_state().await;
     // 其它租户整套组织（tenants+users+teams）+ 其名下 provider 行（FK 合法、
-    // 租户不匹配；供应商行自组织基座迁移起挂团队）
+    // 租户与团队均不匹配；供应商行自组织基座迁移起挂团队）
     let other = db_entities::fixtures::seed_org_new(st.db.conn(), false).await;
     let other_pid = uuid::Uuid::now_v7();
     db_entities::llm_providers::ActiveModel {
@@ -432,7 +474,7 @@ async fn create_model_rejects_cross_tenant_provider() {
         &app,
         json_req(
             Method::POST,
-            "/api/models",
+            &format!("/api/teams/{team}/models"),
             Some(&t),
             format!(r#"{{"providerId":"{other_pid}","modelKey":"m"}}"#),
         ),
@@ -451,31 +493,32 @@ async fn create_model_rejects_cross_tenant_provider() {
 
 #[tokio::test]
 async fn role_delete_route_reachable() {
-    let app = app().await;
+    let (app, tenant, _) = app().await;
     let t = login_token(&app).await;
+    let roles_url = format!("/api/tenants/{tenant}/roles");
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/roles",
+            &roles_url,
             Some(&t),
-            r#"{"code":"ops"}"#.into(),
+            r#"{"code":"ops","name":"运维"}"#.into(),
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::OK, "建角色 200（name 必填）");
     let json = body_json(resp, 65536).await;
     let rid = json["data"]["id"].as_str().unwrap_or_default().to_string();
     assert!(!rid.is_empty(), "role id 必须回显");
-    // DELETE /api/roles/{id}：修复前无路由 → 405，不可达死代码
+    // DELETE /api/tenants/{tenant}/roles/{id}：无路由 → 405 的死代码期已修
     let resp = send(
         &app,
-        empty_req(Method::DELETE, &format!("/api/roles/{rid}"), Some(&t)),
+        empty_req(Method::DELETE, &format!("{roles_url}/{rid}"), Some(&t)),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "delete_role 必须可达");
     // 列表确认已删
-    let resp = send(&app, empty_req(Method::GET, "/api/roles", Some(&t))).await;
+    let resp = send(&app, empty_req(Method::GET, &roles_url, Some(&t))).await;
     let json = body_json(resp, 1024 * 1024).await;
     let codes: Vec<_> = json["data"]
         .as_array()
@@ -495,18 +538,17 @@ async fn role_delete_route_reachable() {
 #[tokio::test]
 async fn probe_with_undecryptable_key_skips_anonymous_probe() {
     use sea_orm::{ActiveModelTrait, Set};
-    let (st, tenant) = http_api::test_support::minimal_state().await;
+    let (st, tenant, team) = http_api::test_support::minimal_state().await;
     let pid = uuid::Uuid::now_v7();
     // 伪造密文：信封 AAD 绑定行身份，乱字节必解密失败；base_url 用公网字面量
     // IP（守卫必过，离线无 DNS），确保失败发生在凭证解密而非网络/守卫层。
-    // 供应商行自组织基座迁移起挂团队——属主取夹具 tester，补 teams 父行。
+    // 供应商行挂夹具团队——属主取夹具 tester。
     let tester = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::Username.eq("tester"))
         .one(st.db.conn())
         .await
         .unwrap_or_else(|e| panic!("查询夹具用户失败: {e}"))
         .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
-    let team = db_entities::fixtures::seed_team(st.db.conn(), tenant, tester.id).await;
     db_entities::llm_providers::ActiveModel {
         id: Set(pid),
         tenant_id: Set(tenant),
@@ -529,13 +571,14 @@ async fn probe_with_undecryptable_key_skips_anonymous_probe() {
         &app,
         empty_req(
             Method::POST,
-            &format!("/api/providers/{pid}/probe"),
+            &format!("/api/teams/{team}/providers/{pid}/probe"),
             Some(&t),
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
     let json = body_json(resp, 65536).await;
+    assert_eq!(status, StatusCode::OK, "probe 路由可达：{json}");
     assert_eq!(
         json["data"]["ok"].as_bool(),
         Some(false),
@@ -552,14 +595,14 @@ async fn probe_with_undecryptable_key_skips_anonymous_probe() {
 
 #[tokio::test]
 async fn validation_rejects_empty_pattern_tool_and_display_name() {
-    let app = app().await;
+    let (app, tenant, team) = app().await;
     let t = login_token(&app).await;
     // shell 规则空 pattern（空 glob 匹配一切命令）
     let resp = send(
         &app,
         json_req(
             Method::POST,
-            "/api/shell-rules",
+            &format!("/api/tenants/{tenant}/shell-rules"),
             Some(&t),
             r#"{"priority":1,"pattern":"","action":0}"#.into(),
         ),
@@ -575,7 +618,7 @@ async fn validation_rejects_empty_pattern_tool_and_display_name() {
         &app,
         json_req(
             Method::POST,
-            "/api/approval-rules",
+            &format!("/api/tenants/{tenant}/approval-rules"),
             Some(&t),
             r#"{"scope":0}"#.into(),
         ),
@@ -587,13 +630,13 @@ async fn validation_rejects_empty_pattern_tool_and_display_name() {
         "tool/prefix 双空必须拒绝"
     );
     // patch_model displayName 空串
-    let pid = create_provider_id(&app, &t).await;
-    let mid = create_model_id(&app, &t, &pid, "m-dn").await;
+    let pid = create_provider_id(&app, &t, team).await;
+    let mid = create_model_id(&app, &t, team, &pid, "m-dn").await;
     let resp = send(
         &app,
         json_req(
             Method::PATCH,
-            &format!("/api/models/{mid}"),
+            &format!("/api/teams/{team}/models/{mid}"),
             Some(&t),
             r#"{"displayName":""}"#.into(),
         ),

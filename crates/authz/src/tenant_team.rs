@@ -22,6 +22,9 @@ use uuid::Uuid;
 /// 每个租户的默认团队名（存量迁移回填同名；首个管理员的团队管理员身份落在这里）。
 pub const DEFAULT_TEAM_NAME: &str = "默认团队";
 
+/// 每个团队的默认项目名（必选语义：会话永远有处可挂；迁移为存量团队播种同名行）。
+pub const DEFAULT_PROJECT_NAME: &str = "默认项目";
+
 /// 成员列表行：成员行 + 用户 + 角色的投影。
 #[derive(Debug, Clone)]
 pub struct MemberRow {
@@ -46,12 +49,12 @@ pub struct RoleRow {
     pub resource_perms: Vec<String>,
 }
 
-pub struct OrgService {
+pub struct TenantTeamService {
     db: db_core::Database,
     book: Arc<GrantsBook>,
 }
 
-impl OrgService {
+impl TenantTeamService {
     pub fn new(db: db_core::Database, book: Arc<GrantsBook>) -> Self {
         Self { db, book }
     }
@@ -378,8 +381,8 @@ impl OrgService {
     ) -> AppResult<()> {
         let conn = self.db.conn();
         let team = active_team(conn, team_id).await?;
-        let role = role_of_tenant(conn, team.tenant_id, role_id).await?;
-        require_level(&role, RoleScope::Team)?;
+        // 校验顺序（spec §5.4）：成员资格类错误（4705/404 防探测）先于角色参数
+        // 有效性——非本租户成员的探测不得借无效 role_id 提前拿到不同错误码
         assert_active_user(conn, user_id).await?;
         assert_active_user(conn, actor).await?;
         if tenant_member_row(conn, team.tenant_id, user_id)
@@ -387,13 +390,15 @@ impl OrgService {
             .is_none()
         {
             return Err(AppError::Org(
-                ErrorCode::ORG_NOT_TENANT_MEMBER,
+                ErrorCode::NOT_TENANT_MEMBER,
                 "成员必须先属于该租户".into(),
             ));
         }
         if team_member_row(conn, team_id, user_id).await?.is_some() {
             return Err(AppError::Invalid("该用户已是本团队成员".into()));
         }
+        let role = role_of_tenant(conn, team.tenant_id, role_id).await?;
+        require_level(&role, RoleScope::Team)?;
         insert_team_member(conn, team_id, user_id, role.id, actor).await?;
         self.book.invalidate_user(user_id).await
     }
@@ -578,7 +583,7 @@ impl OrgService {
             let role = role_of_tenant(&txn, tenant_id, role_id).await?;
             if role.builtin {
                 return Err(AppError::Org(
-                    ErrorCode::ORG_BUILTIN_ROLE,
+                    ErrorCode::BUILTIN_ROLE_IMMUTABLE,
                     "内置角色不可修改".into(),
                 ));
             }
@@ -620,13 +625,13 @@ impl OrgService {
             let role = role_of_tenant(&txn, tenant_id, role_id).await?;
             if role.builtin {
                 return Err(AppError::Org(
-                    ErrorCode::ORG_BUILTIN_ROLE,
+                    ErrorCode::BUILTIN_ROLE_IMMUTABLE,
                     "内置角色不可删除".into(),
                 ));
             }
             if !role_holders(&txn, role_id).await?.is_empty() {
                 return Err(AppError::Org(
-                    ErrorCode::ORG_ROLE_IN_USE,
+                    ErrorCode::ROLE_IN_USE,
                     "角色仍被成员引用，不可删除".into(),
                 ));
             }
@@ -953,7 +958,7 @@ async fn assert_not_last_tenant_admin<C: ConnectionTrait>(
             .map_err(db_err)?;
         if holders <= 1 {
             return Err(AppError::Org(
-                ErrorCode::ORG_LAST_TENANT_ADMIN,
+                ErrorCode::LAST_TENANT_ADMIN,
                 "不能移除或降级最后一个租户管理员".into(),
             ));
         }
@@ -990,7 +995,7 @@ async fn insert_team<C: ConnectionTrait>(
     name: &str,
     actor: Uuid,
 ) -> AppResult<db_entities::teams::Model> {
-    db_entities::teams::ActiveModel {
+    let team = db_entities::teams::ActiveModel {
         id: Set(Uuid::now_v7()),
         tenant_id: Set(tenant_id),
         name: Set(name.to_string()),
@@ -1000,7 +1005,45 @@ async fn insert_team<C: ConnectionTrait>(
     }
     .insert(conn)
     .await
-    .map_err(db_err)
+    .map_err(db_err)?;
+    // 必选语义（P2 决策①）：每个团队建成即带「默认项目」——会话永远有处可挂
+    // （迁移为存量团队播种同名项目；运行时新建团队在此对齐）
+    seed_default_project(conn, tenant_id, team.id, actor).await?;
+    Ok(team)
+}
+
+/// 团队的默认项目行播种（NOT EXISTS 幂等——迁移已播的团队跳过，并发以库内为准）。
+async fn seed_default_project<C: ConnectionTrait>(
+    conn: &C,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    actor: Uuid,
+) -> AppResult<()> {
+    let taken = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.eq(team_id))
+        .filter(db_entities::projects::Column::Name.eq(DEFAULT_PROJECT_NAME))
+        .all(conn)
+        .await
+        .map_err(db_err)?;
+    if !taken.is_empty() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now();
+    db_entities::projects::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        tenant_id: Set(tenant_id),
+        team_id: Set(team_id),
+        name: Set(DEFAULT_PROJECT_NAME.to_string()),
+        description: Set(None),
+        created_by: Set(actor),
+        archived_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 async fn insert_tenant_member<C: ConnectionTrait>(

@@ -60,12 +60,32 @@ async fn insert_session(conn: &DatabaseConnection, tenant: Uuid, owner: Uuid) ->
     let id = Uuid::now_v7();
     let now = chrono::Utc::now();
     let team = db_entities::fixtures::seed_team(conn, tenant, owner).await;
+    let provider = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("goal-route-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("插 provider 失败: {e}"));
+    let project = db_entities::fixtures::seed_project(conn, tenant, team, owner).await;
     let row = db_entities::sessions::ActiveModel {
         id: Set(id),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project),
+        provider_id: Set(provider),
         title: Set(Some("goal 路由测试会话".into())),
         model_id: Set(None),
         settings: Set(None),
@@ -99,14 +119,14 @@ async fn insert_foreign_tenant_user(conn: &DatabaseConnection) -> Uuid {
         .unwrap_or_else(|e| panic!("造外租户失败: {e}"));
     let u = db_entities::users::ActiveModel {
         id: Set(user),
-        tenant_id: Set(tenant),
         username: Set(Some("foreign-user".into())),
         deleted_username: Set(None),
         password_hash: Set(util_crypto::password::hash_password("pw123456").unwrap_or_default()),
         display_name: Set("外租户用户".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(now),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     };
     u.insert(conn)
         .await
@@ -195,7 +215,7 @@ async fn state_with_goal() -> (
     std::sync::Arc<GoalStore>,
     std::sync::Arc<dyn adk_core::DurableRunStore>,
 ) {
-    let (mut state, tenant) = http_api::test_support::minimal_state().await;
+    let (mut state, tenant, _team) = http_api::test_support::minimal_state().await;
     let user = tester_user_id(state.db.conn()).await;
     let (store, runs, rt) = goal_runtime(state.db.clone()).await;
     state.set_goal(rt);
@@ -345,8 +365,8 @@ async fn get_goal_rejects_cross_tenant() {
     let resp = get_goal(&state, foreign_user, session).await;
     assert_eq!(
         resp.status(),
-        StatusCode::NOT_FOUND,
-        "跨租户访问按不可见拒绝（404 防探测既有口径）"
+        StatusCode::FORBIDDEN,
+        "跨租户访问按会话矩阵无关系 403（spec §4.2：404 只属于会话不存在）"
     );
 }
 
@@ -358,7 +378,7 @@ async fn get_goal_rejects_cross_tenant() {
 async fn goal_endpoint_without_runtime_falls_back_404() {
     // minimal_state 的 goal 挂点恒 None（生产由 server-core 装配直填）——
     // 端点在未装配 goal 运行时时走"未启用"兜底 404
-    let (state, tenant) = http_api::test_support::minimal_state().await;
+    let (state, tenant, _team) = http_api::test_support::minimal_state().await;
     let user = tester_user_id(state.db.conn()).await;
     let session = insert_session(state.db.conn(), tenant, user).await;
     let app = http_api::build_router(state);

@@ -16,9 +16,8 @@ pub mod llm_models;
 pub mod llm_providers;
 pub mod mcp_servers;
 pub mod nodes;
-pub mod org_unit_members;
-pub mod org_units;
 pub mod perm_items;
+pub mod projects;
 pub mod role_permissions;
 pub mod roles;
 pub mod session_assignments;
@@ -31,7 +30,6 @@ pub mod teams;
 pub mod tenant_members;
 pub mod tenants;
 pub mod user_identities;
-pub mod user_roles;
 pub mod users;
 
 /// 测试夹具（feature "test-support"）：组织父行的最小插入，见模块文档。

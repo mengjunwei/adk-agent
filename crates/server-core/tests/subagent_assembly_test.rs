@@ -58,6 +58,7 @@ async fn business_db() -> db_core::Database {
 /// goal_assembly_test 夹具同款 raw SQL 形态）。
 async fn seed_tenant_owner(db: &db_core::Database, tenant: Uuid, owner: Uuid) {
     use sea_orm::ConnectionTrait;
+    let asm_team = uuid::Uuid::now_v7();
     for (sql, values) in [
         (
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
@@ -68,11 +69,10 @@ async fn seed_tenant_owner(db: &db_core::Database, tenant: Uuid, owner: Uuid) {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(owner)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("sa-asm-tester".into())),
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("装配测试用户".into())),
@@ -85,10 +85,35 @@ async fn seed_tenant_owner(db: &db_core::Database, tenant: Uuid, owner: Uuid) {
             "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
              VALUES (?, ?, ?, ?, ?)",
             vec![
-                sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                sea_orm::Value::Uuid(Some(asm_team)),
                 sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("默认团队".into())),
                 sea_orm::Value::Uuid(Some(owner)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 供应商行 + 默认项目行（provider_id/project_id 必选语义 FK 父行）
+        (
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'subagent-asm-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(asm_team)),
+                sea_orm::Value::Uuid(Some(owner)),
+            ],
+        ),
+        (
+            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+             archived_at, created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(asm_team)),
+                sea_orm::Value::Uuid(Some(owner)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
@@ -428,14 +453,15 @@ async fn sweeper_removes_orphan_launches() {
 // 父会话 notice run 入队（Steered 臂 NoActiveRun → Queued 兜底全真链）
 // ---------------------------------------------------------------------------
 
-/// ScriptedLlm 工厂（goal_assembly_test scripted_factory 同款最小形态）。
-fn scripted_factory(
+/// ScriptedLlm 工厂（goal_assembly_test scripted_provider 同款最小形态——
+/// 组织基座 Task 3.3：GoalAssemblyInput.runner_provider 契约）。
+fn scripted_provider(
     llm: Arc<ScriptedLlm>,
     runs: Arc<dyn DurableRunStore>,
     sessions: Arc<session_store::DbSessionService>,
     app_name: String,
-) -> Arc<dyn Fn() -> util::AppResult<Runner> + Send + Sync> {
-    Arc::new(move || {
+) -> Arc<dyn goal::RunnerProvider> {
+    let closure = move || {
         let agent = LlmAgentBuilder::new("root")
             .instruction("按脚本回答。")
             .model(llm.clone() as Arc<dyn Llm>)
@@ -450,7 +476,8 @@ fn scripted_factory(
             .map_err(|e| {
                 util::AppError::Internal(format!("Runner 构建失败：{} {}", e.code, e.message))
             })
-    })
+    };
+    Arc::new(goal::FactoryRunnerProvider(closure))
 }
 
 #[tokio::test]
@@ -547,7 +574,7 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
             ScriptedResponse::text("余量"),
         ],
     ));
-    let factory = scripted_factory(llm, runs.clone(), sessions.clone(), tenant.to_string());
+    let factory = scripted_provider(llm, runs.clone(), sessions.clone(), tenant.to_string());
     let storage = storage::ObjectStorage::new(&config::StorageSection::default())
         .unwrap_or_else(|e| panic!("测试存储构造失败：{e}"));
     let goal_shutdown = CancellationToken::new();
@@ -558,7 +585,7 @@ async fn outcome_sink_wrapped_notifies_parent_session() {
             storage,
             bus: bus.clone(),
             runs: assembly.runs.clone(),
-            runner_factory: factory,
+            runner_provider: factory,
             approval_service: None,
             audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
             subagent: Some(assembly.wiring()),

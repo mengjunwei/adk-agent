@@ -5,9 +5,9 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 
 use crate::audit::AuditQueryFilter;
+use crate::context::TenantCtx;
 use crate::error_map::{error_response, new_trace_id};
-use crate::routes::require_perm;
-use crate::state::{AppState, Auth};
+use crate::state::AppState;
 
 /// 检索过滤参数（camelCase query；before 为 RFC3339 增量翻页游标）。
 #[derive(serde::Deserialize, Default)]
@@ -21,10 +21,10 @@ pub struct AuditQueryParams {
 
 pub async fn list(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: TenantCtx,
     Query(q): Query<AuditQueryParams>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::AUDIT_READ).await {
+    if let Err(resp) = ctx.require(authz::perms::AUDIT_READ) {
         return resp;
     }
     let Some(provider) = state.audit_query.clone() else {
@@ -37,7 +37,7 @@ pub async fn list(
         before: q.before,
         limit: q.limit.unwrap_or(50).min(200),
     };
-    match provider.query(p.tenant_id, filter).await {
+    match provider.query(ctx.tenant_id, filter).await {
         Ok(rows) => crate::envelope::ok_json(rows),
         Err(e) => error_response(e, &new_trace_id()),
     }

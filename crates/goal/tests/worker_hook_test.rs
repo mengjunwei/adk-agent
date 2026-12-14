@@ -169,7 +169,7 @@ fn make_worker(
     GoalWorker::new(
         runs.clone() as Arc<dyn DurableRunStore>,
         sessions.clone() as Arc<dyn adk_session::SessionService>,
-        factory,
+        Arc::new(goal::FactoryRunnerProvider(move || factory())),
         Arc::new(NoopSink),
         cfg,
     )
@@ -234,11 +234,10 @@ async fn seed_identity(db: &db_core::Database) {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(owner)),
-                sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("hook-test-user".into())),
                 sea_orm::Value::String(Some("test-hash".into())),
                 sea_orm::Value::String(Some("hook 测试用户".into())),
@@ -255,6 +254,18 @@ async fn seed_identity(db: &db_core::Database) {
                 sea_orm::Value::String(Some("默认团队".into())),
                 sea_orm::Value::Uuid(Some(owner)),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 供应商行（sessions.provider_id 必选语义 FK 父行）
+        (
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'hook-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(uuid::Uuid::parse_str(HOOK_TEAM).unwrap_or_default())),
+                sea_orm::Value::Uuid(Some(owner)),
             ],
         ),
     ] {

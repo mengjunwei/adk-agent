@@ -32,6 +32,8 @@ tracing.workspace = true          # reconcile 对账逐条告警（只记 slug�
 serde_json.workspace = true       # 冗余 JSON 列 tags/allowed_tools/refs 编解码
 wire.workspace = true             # SkillDto 协议投影（Task 4：to_dto 映射落本 crate——wire 纯协议 crate）
 tempfile.workspace = true         # 物化写穿原子落盘（tmp+rename：NamedTempFile::persist，终审 T2 M-2）
+bus.workspace = true              # 写操作后的团队工具集失效广播（组织基座 Task 3.2）
+futures.workspace = true          # publish_invalidation 的 block_on（旁路面，免侵入五件套签名）
 
 [dev-dependencies]
 db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）

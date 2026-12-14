@@ -3,9 +3,6 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::response::Response;
 use std::sync::Arc;
-use util::AppResult;
-use uuid::Uuid;
-
 pub struct Inner {
     pub cfg: config::AppConfig,
     pub db: db_core::Database,
@@ -14,7 +11,7 @@ pub struct Inner {
     pub auth: Arc<authn::AuthService>,
     pub authz: Arc<authz::GrantsBook>,
     /// 组织管理服务（租户 / 团队 / 成员 / 角色）：路由解析归属团队、管理面写入经此。
-    pub org: Arc<authz::OrgService>,
+    pub tenant_team: Arc<authz::TenantTeamService>,
     pub sessions: Arc<session::SessionService>,
     pub transcript: transcript::TranscriptStore,
     pub key: Arc<dyn util_crypto::KeyProvider>,
@@ -182,28 +179,4 @@ impl FromRequestParts<AppState> for Auth {
             )),
         }
     }
-}
-
-/// 归属判定助手：会话属主本人、持 `session:manage_any`，或持有该会话的授权
-/// （viewer / editor 均可读）。租户管理员经角色链放行，无 is_admin 短路。
-pub async fn can_access_session(
-    state: &AppState,
-    p: &authn::AuthPrincipal,
-    owner: Uuid,
-    session_id: Uuid,
-) -> AppResult<bool> {
-    if p.user_id == owner {
-        return Ok(true);
-    }
-    if state
-        .authz
-        .has_perm_in_tenant(p.tenant_id, p.user_id, authz::perms::SESSION_MANAGE_ANY)
-        .await?
-    {
-        return Ok(true);
-    }
-    state
-        .authz
-        .check(p.tenant_id, p.user_id, "session", session_id, "viewer")
-        .await
 }

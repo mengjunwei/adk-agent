@@ -63,7 +63,7 @@ struct Assembled {
     run_config: adk_core::RunConfig,
     user_content: Content,
     /// 当轮团队工具集产物（容量面板分解测量消费——skill 桶字符数 + 工具集）
-    team_tools: crate::deps::TeamTools,
+    team_tools: std::sync::Arc<crate::deps::TeamTools>,
 }
 
 impl AgentService {
@@ -681,7 +681,7 @@ impl AgentService {
         &self,
         identity: &adk_core::AdkIdentity,
         user_turn: &adk_core::Content,
-        team_tools: &crate::deps::TeamTools,
+        team_tools: &std::sync::Arc<crate::deps::TeamTools>,
     ) -> Vec<wire::dto::ContextBreakdownItem> {
         let snapshot = self.deps().sessions.get_for_identity(identity).await.ok();
         let state_view = snapshot
@@ -753,7 +753,7 @@ impl AgentService {
         tenant_id: Uuid,
         resolved: &llm::ResolvedModel,
         model: Arc<dyn adk_core::Llm>,
-        team_tools: &crate::deps::TeamTools,
+        team_tools: &std::sync::Arc<crate::deps::TeamTools>,
     ) -> AgentBuildContext {
         // 基础指令与分解测量同源（prompts::assemble_base_instruction——防漂移）
         let instruction =

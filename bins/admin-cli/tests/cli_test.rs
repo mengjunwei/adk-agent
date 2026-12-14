@@ -97,11 +97,16 @@ async fn bootstrap_is_idempotent() {
 async fn mcp_import_json_and_toml() {
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
     let db = db().await;
-    // 导入落在引导出的首租户的默认团队（CLI 以首租户为准）
+    // 导入落在引导出的首租户的默认团队（--team <uuid>：团队行反查租户归属）
     let tenant = run_bootstrap(&db, "admin", "pw123456")
         .await
         .unwrap_or_else(|e| panic!("bootstrap 失败: {e}"))
         .tenant_id;
+    let team = admin_cli::org_service(&db)
+        .default_team(tenant)
+        .await
+        .unwrap_or_else(|e| panic!("查默认团队失败: {e}"))
+        .id;
     let json_path = std::env::temp_dir().join(format!("mcp-{}.json", Uuid::now_v7()));
     std::fs::write(
         &json_path,
@@ -109,7 +114,7 @@ async fn mcp_import_json_and_toml() {
         {"slug":"remote","transport":2,"base_url":"https://mcp.example.com","headers":{"Authorization":"Bearer t"},"enabled":false}]"#,
     )
     .ok();
-    let n = admin_cli::mcp_import(&db, tenant, json_path.to_str().unwrap_or_default())
+    let n = admin_cli::mcp_import(&db, team, json_path.to_str().unwrap_or_default())
         .await
         .unwrap_or_else(|e| panic!("JSON 导入失败: {e}"));
     assert_eq!(n, 2, "两条导入");
@@ -119,7 +124,7 @@ async fn mcp_import_json_and_toml() {
         "[[servers]]\nslug = \"fetch2\"\ntransport = 1\ncommand = \"node\"\nargs = [\"s.js\"]\nenabled = true\n",
     )
     .ok();
-    let n2 = admin_cli::mcp_import(&db, tenant, toml_path.to_str().unwrap_or_default())
+    let n2 = admin_cli::mcp_import(&db, team, toml_path.to_str().unwrap_or_default())
         .await
         .unwrap_or_else(|e| panic!("TOML 导入失败: {e}"));
     assert_eq!(n2, 1);
@@ -140,7 +145,7 @@ async fn mcp_import_json_and_toml() {
 async fn user_add_and_list() {
     let db = db().await;
     run_bootstrap(&db, "admin", "pw123456").await.ok();
-    let tenant = db_entities::tenants::Entity::find()
+    let _tenant = db_entities::tenants::Entity::find()
         .all(db.conn())
         .await
         .ok()
@@ -148,12 +153,80 @@ async fn user_add_and_list() {
         .first()
         .map(|t| t.id)
         .unwrap_or_default();
-    let id = admin_cli::user_add(&db, tenant, "bob", "pw654321", "Bob")
+    let id = admin_cli::user_add(&db, "bob", "pw654321", "Bob")
         .await
         .unwrap_or_else(|e| panic!("user_add 失败: {e}"));
     assert_ne!(id, uuid::Uuid::nil());
-    let names = admin_cli::user_list(&db, tenant)
+    let names = admin_cli::user_list(&db)
         .await
         .unwrap_or_else(|e| panic!("user_list 失败: {e}"));
     assert!(names.iter().any(|u| u.contains("bob")));
+}
+
+/// plan Task 4.5：全新库单事务原子引导——首账号（平台管理员）+ default 租户 +
+/// 内置角色播种 + 默认团队 + 管理员双级成员关系；二次 bootstrap 幂等（不建号、
+/// 不产生第二租户）。
+#[tokio::test]
+async fn bootstrap_creates_platform_admin_with_memberships() {
+    // 引导路径构造 JwtIssuer 需要主密钥（与 serve 部署口径一致：同密钥先于 bootstrap）
+    set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    let db = db().await;
+    let r1 = run_bootstrap(&db, "root-admin", "pw123456")
+        .await
+        .unwrap_or_else(|e| panic!("首次 bootstrap 失败: {e}"));
+    assert!(r1.created, "全新库首次引导必须建号");
+    // 平台管理员行
+    let admin = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("root-admin"))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 users 失败: {e}"))
+        .unwrap_or_else(|| panic!("管理员行缺失"));
+    assert!(admin.is_platform_admin, "首账号=平台管理员");
+    assert!(admin.disabled_at.is_none(), "在役账号未停用");
+    // 租户成员行（tenant_admin 角色）——查询即存在性断言，行值本身无消费方
+    let _tenant_member = db_entities::tenant_members::Entity::find()
+        .filter(db_entities::tenant_members::Column::UserId.eq(admin.id))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查租户成员失败: {e}"))
+        .unwrap_or_else(|| panic!("管理员必须有租户成员行"));
+    // 默认团队成员行（team_admin 角色）
+    let team_member = db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.eq(admin.id))
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查团队成员失败: {e}"));
+    assert_eq!(
+        team_member.len(),
+        1,
+        "引导管理员恰有一个默认团队成员行：{team_member:?}"
+    );
+    // 默认项目行（P2 决策①必选语义：团队建成即带「默认项目」——会话永远有处可挂）
+    let default_project = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::Name.eq(authz::tenant_team::DEFAULT_PROJECT_NAME))
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查默认项目失败: {e}"));
+    assert_eq!(
+        default_project.len(),
+        1,
+        "bootstrap 必须为默认团队播种恰好一个默认项目：{default_project:?}"
+    );
+    assert_eq!(
+        default_project[0].team_id, team_member[0].team_id,
+        "默认项目挂默认团队"
+    );
+    // 幂等：二次 bootstrap 不建号、不产生第二租户
+    let r2 = run_bootstrap(&db, "root-admin", "pw123456")
+        .await
+        .unwrap_or_else(|e| panic!("二次 bootstrap 失败: {e}"));
+    assert!(!r2.created, "已有平台管理员 → 幂等跳过");
+    assert_eq!(r2.tenant_id, r1.tenant_id, "不产生第二租户");
+    assert_eq!(r2.admin_user_id, r1.admin_user_id, "不产生第二管理员");
+    let tenants = db_entities::tenants::Entity::find()
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查租户失败: {e}"));
+    assert_eq!(tenants.len(), 1, "引导后恰单租户");
 }

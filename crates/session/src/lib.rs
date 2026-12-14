@@ -7,6 +7,16 @@ use sea_orm::{
 use util::{AppError, AppResult};
 use uuid::Uuid;
 
+/// 团队域列表的项目过滤档（P2 项目域批 2）——见 [`SessionService::list_for_team`]。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProjectScope {
+    /// 不过滤（缺省全部）
+    #[default]
+    All,
+    /// 只列挂到指定项目的会话
+    Assigned(Uuid),
+}
+
 pub struct SessionService {
     db: db_core::Database,
     transcript: transcript::TranscriptStore,
@@ -32,6 +42,13 @@ fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
         created_at: m.created_at.to_rfc3339(),
         last_active_at: m.last_active_at.to_rfc3339(), // RFC3339（列表 Page 游标同口径）
         archived_at: m.archived_at.map(|v| v.to_rfc3339()),
+        // 组织与权限基座（Task 4.2）：归属/可见性/属主投影；my_relation 由
+        // 路由层按观察者补齐（域层无观察者上下文，恒空串）
+        team_id: m.team_id.to_string(),
+        visibility: i32::from(m.visibility),
+        owner_user_id: m.owner_user_id.to_string(),
+        my_relation: String::new(),
+        project_id: m.project_id.to_string(),
     }
 }
 
@@ -42,6 +59,9 @@ impl SessionService {
 
     /// 建会话：应用层生成 UUIDv7，title 物化截断（§2.2）。会话归属团队 `team_id`
     /// （团队是资源归属域；调用方负责解析团队并校验 `session:create`），可见性默认私有。
+    /// `project_id`：可空挂点（P2 项目域——None = 未挂项目，存量零回填口径；调用方
+    /// 负责校验项目存在且属本团队，R-b 防探测 404 语义在路由层）。
+    #[allow(clippy::too_many_arguments)] // 挂点列齐平（project_id 增列）；结构体重构超出本批
     pub async fn create(
         &self,
         tenant_id: Uuid,
@@ -50,6 +70,9 @@ impl SessionService {
         title: Option<&str>,
         model_id: Option<Uuid>,
         source: i16,
+        project_id: Uuid,
+        provider_id: Uuid,
+        initial_settings: Option<serde_json::Value>,
     ) -> AppResult<Uuid> {
         let id = Uuid::now_v7();
         let title = title.map(|t| t.chars().take(256).collect::<String>()); // 应用层物化截断（§2.2）
@@ -59,9 +82,11 @@ impl SessionService {
             owner_user_id: Set(owner_user_id),
             team_id: Set(team_id),
             visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+            project_id: Set(project_id),
+            provider_id: Set(provider_id),
             title: Set(title),
             model_id: Set(model_id),
-            settings: Set(None),
+            settings: Set(initial_settings),
             source: Set(source),
             fork_session_id: Set(None),
             fork_ordinal: Set(None),
@@ -84,6 +109,59 @@ impl SessionService {
             .map_err(db_err)?
             .ok_or(AppError::NotFound)?;
         Ok(to_dto(m))
+    }
+
+    /// 团队域列表（组织基座 Task 4.4）：按归属团队过滤；`owner` 带出时取
+    /// 「本人 ∪ `grant_ids` 授权会话」（spec §4.2 列表 = 自己的 ∪ 被授权的），
+    /// `owner` 为 None（持 `session:manage_any`）时为全团队。其余口径与
+    /// [`Self::list`] 同。`project`：项目过滤（P2 项目域——`Assigned` 指定项目 /
+    /// `Unassigned` 未挂 / `All` 不过滤；列表过滤是查询语义，不适用资源 404 防探测，
+    /// 无匹配即空列表——QA R-c 定稿口径）。
+    pub async fn list_for_team(
+        &self,
+        team_id: Uuid,
+        owner: Option<Uuid>,
+        grant_ids: Vec<Uuid>,
+        project: ProjectScope,
+        limit: u64,
+        before_last_active: Option<String>,
+    ) -> AppResult<Vec<wire::dto::SessionDto>> {
+        let mut q = db_entities::sessions::Entity::find()
+            .filter(db_entities::sessions::Column::TeamId.eq(team_id))
+            .filter(db_entities::sessions::Column::ArchivedAt.is_null());
+        if let ProjectScope::Assigned(id) = project {
+            q = q.filter(db_entities::sessions::Column::ProjectId.eq(id));
+        }
+        if owner.is_some() || !grant_ids.is_empty() {
+            let mut cond = sea_orm::Condition::any();
+            if let Some(owner) = owner {
+                cond = cond.add(db_entities::sessions::Column::OwnerUserId.eq(owner));
+            }
+            if !grant_ids.is_empty() {
+                cond = cond.add(db_entities::sessions::Column::Id.is_in(grant_ids));
+            }
+            q = q.filter(cond);
+        }
+        // 子代理子会话不出用户列表（同 list 语义）
+        q = q.filter(sea_orm::sea_query::Expr::cust(
+            "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+        ));
+        // 空串游标归一化（QA-DEF-P2-03，owner 实测侧栏首屏 1001 死屏）：前端首屏固定
+        // 携带 `before=`（FE1 起的翻页契约形态，cursor 初值 ''），query 层空值反序列化为
+        // Some("")——按「无游标 = 首页」语义归一为 None，非空串才进 RFC3339 校验。
+        if let Some(before) = before_last_active.filter(|s| !s.is_empty()) {
+            let t = chrono::DateTime::parse_from_rfc3339(&before)
+                .map_err(|_| AppError::Invalid("before 游标非 RFC3339".into()))?
+                .with_timezone(&chrono::Utc);
+            q = q.filter(db_entities::sessions::Column::LastActiveAt.lt(t));
+        }
+        let rows = q
+            .order_by_desc(db_entities::sessions::Column::LastActiveAt)
+            .limit(limit)
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(rows.into_iter().map(to_dto).collect())
     }
 
     /// 列表分页：覆盖索引扫描，零 events 访问（§2.3）；last_active_at < before 增量翻页。
@@ -148,6 +226,14 @@ impl SessionService {
         }
         if let Some(merged) = merged_settings {
             am.settings = Set(Some(merged));
+        }
+        // 项目换挂（P2 决策①必选语义：只能换挂，摘除消失）。目标项目的存在性/
+        // 团队归属校验在路由层（R-b 404）；非法串在此拒绝（路由层已先行校验，
+        // 本分支防其它调用面）。
+        if let Some(project) = patch.project_id {
+            let pid = Uuid::parse_str(&project)
+                .map_err(|_| AppError::Invalid("projectId 非 UUID".into()))?;
+            am.project_id = Set(pid);
         }
         am.updated_at = Set(now_utc());
         am.update(self.db.conn()).await.map_err(db_err)?;
@@ -217,6 +303,8 @@ impl SessionService {
             owner_user_id: Set(owner_user_id),
             team_id: Set(src.team_id),
             visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+            project_id: Set(src.project_id), // fork 继承源会话项目（必选语义）
+            provider_id: Set(src.provider_id), // fork 继承源供应商
             title: Set(title),
             model_id: Set(src.model_id),
             settings: Set(src.settings),

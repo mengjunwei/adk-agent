@@ -138,14 +138,14 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
     .unwrap_or_else(|e| panic!("夹具插入 tenants 失败: {e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some("router-it".into())),
         deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("router-it".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await
@@ -163,13 +163,57 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("夹具插入 teams 失败: {e}"));
+    // 默认项目行（必选语义 FK 父行）
     let now = chrono::Utc::now();
+    db_entities::projects::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("默认项目".into()),
+        description: Set(None),
+        created_by: Set(owner),
+        archived_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 projects 失败: {e}"));
+    let project_id = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.eq(team))
+        .filter(db_entities::projects::Column::Name.eq("默认项目"))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具查询 projects 失败: {e}"))
+        .unwrap_or_else(|| panic!("默认项目行应存在"))
+        .id;
+    let now = chrono::Utc::now();
+    // 供应商行（sessions.provider_id 必选语义 FK 父行）
+    let provider = uuid::Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("router-it-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 providers 失败: {e}"));
     db_entities::sessions::ActiveModel {
         id: Set(session_id),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project_id),
+        provider_id: Set(provider),
         title: Set(None),
         model_id: Set(None),
         settings: Set(None),

@@ -18,7 +18,10 @@ pub mod sse;
 /// v6（running 状态链）：新增 `subagent_running` 变体（子代理开始执行——goal
 /// worker claim 后发出，排队卡跳"运行中"的转换事件；域能力名沿用 v4 既有
 /// "subagent" 不新增，ApprovalResolved 同款裁决：加变体只 bump 不加能力位）。
-pub const PROTOCOL_VERSION: u32 = 6;
+/// v7（组织与权限基座 Task 4.2）：MeDto（me 上下文汇总）+ 组织管理域 DTO 组 +
+/// SessionDto 组织四字段（team_id/visibility/owner_user_id/my_relation）；纯
+/// REST 契约变更无 SSE 变体——只 bump 不加能力位（组织域能力随各自装配上报）。
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// health capabilities 能力名常量：goal 无人值守（装配在 server-core Task 9 接线，
 /// `GoalSection.enabled` 时上报；disabled 时全链零装配、capabilities 不带 goal）。

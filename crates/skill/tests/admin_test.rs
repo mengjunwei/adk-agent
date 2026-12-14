@@ -25,8 +25,8 @@ fn input(slug: &str) -> SkillInput {
 }
 
 /// 物化文件路径（与实现布局 `{root}/{tenant_id}/{slug}.md` 对齐的测试侧镜像）。
-fn skill_file(root: &std::path::Path, tenant: Uuid, slug: &str) -> PathBuf {
-    root.join(tenant.to_string()).join(format!("{slug}.md"))
+fn skill_file(root: &std::path::Path, team: Uuid, slug: &str) -> PathBuf {
+    root.join(team.to_string()).join(format!("{slug}.md"))
 }
 
 /// 临时文件 SQLite + 真迁移（skills 表 DDL 就绪，含 UNIQUE(tenant_id, slug)）。
@@ -72,7 +72,7 @@ async fn setup_with(
         owner,
         team,
     } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
-    let svc = SkillAdminService::new(db.clone(), cfg, root.path().to_path_buf());
+    let svc = SkillAdminService::new(db.clone(), cfg, root.path().to_path_buf(), None);
     (svc, db, root, tenant, team, owner)
 }
 
@@ -115,7 +115,7 @@ async fn create_valid_skill_writes_row_and_file() {
         .unwrap_or_else(|e| panic!("合法 create 失败: {e}"));
 
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert_eq!(list.len(), 1, "应恰好 1 行");
@@ -137,7 +137,7 @@ async fn create_valid_skill_writes_row_and_file() {
     assert!(!s.builtin, "非内置");
     assert!(s.enabled, "创建即启用");
 
-    let path = skill_file(root.path(), tenant, "repo-search");
+    let path = skill_file(root.path(), team, "repo-search");
     assert!(path.exists(), "物化文件应存在：{}", path.display());
     let on_disk = tokio::fs::read_to_string(&path)
         .await
@@ -308,7 +308,7 @@ async fn update_refreshes_derived_columns_and_file() {
     .await
     .unwrap_or_else(|e| panic!("update content 失败: {e}"));
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert_eq!(list.len(), 1);
@@ -316,7 +316,7 @@ async fn update_refreshes_derived_columns_and_file() {
         list[0].description, "刷新后的描述文案",
         "description 冗余列应随解析刷新"
     );
-    let on_disk = tokio::fs::read_to_string(skill_file(root.path(), tenant, "refresh"))
+    let on_disk = tokio::fs::read_to_string(skill_file(root.path(), team, "refresh"))
         .await
         .unwrap_or_else(|e| panic!("读物化文件失败: {e}"));
     assert_eq!(on_disk, new_content, "物化文件应重写为新 content");
@@ -333,7 +333,7 @@ async fn update_refreshes_derived_columns_and_file() {
     .await
     .unwrap_or_else(|e| panic!("update version 失败: {e}"));
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("二次 list 失败: {e}"));
     assert_eq!(
@@ -354,7 +354,7 @@ async fn set_enabled_toggles_materialized_file() {
         .create(tenant, team, owner, input("toggle"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
-    let path = skill_file(root.path(), tenant, "toggle");
+    let path = skill_file(root.path(), team, "toggle");
     assert!(path.exists(), "启用行的物化文件应存在");
     // 禁用：文件消失、行保留
     svc.set_enabled(tenant, id, false)
@@ -362,7 +362,7 @@ async fn set_enabled_toggles_materialized_file() {
         .unwrap_or_else(|e| panic!("禁用失败: {e}"));
     assert!(!path.exists(), "禁用后物化文件应删除");
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert_eq!(list.len(), 1, "禁用仅删文件，表行保留");
@@ -403,20 +403,20 @@ async fn builtin_protected_from_delete_and_disable() {
         .unwrap_or_else(|e| panic!("builtin 行直插失败: {e}"));
     // 直插不经过服务写穿——手动落物化文件模拟内置 skill 已物化状态
     tokio::fs::create_dir_all(
-        skill_file(root.path(), tenant, "builtin-core")
+        skill_file(root.path(), team, "builtin-core")
             .parent()
             .unwrap_or(std::path::Path::new(".")),
     )
     .await
     .unwrap_or_else(|e| panic!("物化目录创建失败: {e}"));
     tokio::fs::write(
-        skill_file(root.path(), tenant, "builtin-core"),
+        skill_file(root.path(), team, "builtin-core"),
         skill_content("builtin-core", "内置核心技能"),
     )
     .await
     .unwrap_or_else(|e| panic!("手动物化文件失败: {e}"));
     assert!(
-        skill_file(root.path(), tenant, "builtin-core").exists(),
+        skill_file(root.path(), team, "builtin-core").exists(),
         "前置：物化文件就位"
     );
     // 拒删
@@ -433,7 +433,7 @@ async fn builtin_protected_from_delete_and_disable() {
     assert_invalid(err, "builtin 拒禁用");
     // 行与文件均未被动过
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert_eq!(list.len(), 1, "行保留");
@@ -442,7 +442,7 @@ async fn builtin_protected_from_delete_and_disable() {
         "builtin/enabled 状态未变"
     );
     assert!(
-        skill_file(root.path(), tenant, "builtin-core").exists(),
+        skill_file(root.path(), team, "builtin-core").exists(),
         "物化文件保留"
     );
 }
@@ -454,13 +454,13 @@ async fn delete_removes_row_and_file() {
         .create(tenant, team, owner, input("doomed"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
-    let path = skill_file(root.path(), tenant, "doomed");
+    let path = skill_file(root.path(), team, "doomed");
     assert!(path.exists(), "前置：物化文件就位");
     svc.delete(tenant, id)
         .await
         .unwrap_or_else(|e| panic!("delete 失败: {e}"));
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert!(list.is_empty(), "删除后行消失");
@@ -490,12 +490,12 @@ async fn reconcile_restores_missing_and_removes_orphan() {
     .await
     .unwrap_or_else(|e| panic!("create 失败: {e}"));
     // 手删启用行文件（模拟另一节点写库本节点未物化 / 磁盘丢失）
-    let path = skill_file(root.path(), tenant, "lost");
+    let path = skill_file(root.path(), team, "lost");
     tokio::fs::remove_file(&path)
         .await
         .unwrap_or_else(|e| panic!("手删物化文件失败: {e}"));
     // 手放孤儿文件（无对应启用行）
-    let orphan = skill_file(root.path(), tenant, "orphan-guest");
+    let orphan = skill_file(root.path(), team, "orphan-guest");
     tokio::fs::write(
         &orphan,
         "---\nname: orphan-guest\ndescription: 孤儿\n---\nbody\n",
@@ -533,7 +533,7 @@ async fn list_excludes_content_get_content_roundtrip() {
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     // list 投影无 content 字段（wire SkillDto 类型层面无此字段——序列化键断言双保险）
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert_eq!(list.len(), 1);
@@ -561,7 +561,7 @@ async fn update_enable_flip_writes_materialized_file() {
         .create(tenant, team, owner, input("flip"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
-    let path = skill_file(root.path(), tenant, "flip");
+    let path = skill_file(root.path(), team, "flip");
     // 先禁用删文件
     svc.set_enabled(tenant, id, false)
         .await
@@ -624,7 +624,7 @@ async fn patch_version_over_limit_rejected() {
     assert_invalid(err, "超长 patch.version");
     // 拒绝后行未动：version 列保持 create 时的原值（None）
     let list = svc
-        .list(tenant)
+        .list(team)
         .await
         .unwrap_or_else(|e| panic!("list 失败: {e}"));
     assert!(
@@ -654,12 +654,12 @@ async fn atomic_write_replaces_existing_without_tmp_residue() {
     )
     .await
     .unwrap_or_else(|e| panic!("update 失败: {e}"));
-    let on_disk = tokio::fs::read_to_string(skill_file(root.path(), tenant, "atomic"))
+    let on_disk = tokio::fs::read_to_string(skill_file(root.path(), team, "atomic"))
         .await
         .unwrap_or_else(|e| panic!("读物化文件失败: {e}"));
     assert_eq!(on_disk, updated, "已存在目标应被原子覆盖为新 content");
     // 无临时残留：租户目录内仅剩目标 .md（.skill-tmp- 临时文件随 persist 消费）
-    let tenant_dir = root.path().join(tenant.to_string());
+    let tenant_dir = root.path().join(team.to_string());
     let mut names = Vec::new();
     let mut rd = tokio::fs::read_dir(&tenant_dir)
         .await
@@ -690,7 +690,7 @@ async fn atomic_write_failure_keeps_previous_content() {
         .create(tenant, team, owner, input("locked"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
-    let path = skill_file(root.path(), tenant, "locked");
+    let path = skill_file(root.path(), team, "locked");
     let original = tokio::fs::read_to_string(&path)
         .await
         .unwrap_or_else(|e| panic!("读物化文件失败: {e}"));
@@ -717,7 +717,7 @@ async fn atomic_write_failure_keeps_previous_content() {
         .unwrap_or_else(|e| panic!("回读失败: {e}"));
     assert_eq!(on_disk, original, "persist 失败不得破坏既有物化内容");
     // 失败路径同样无临时残留
-    let tenant_dir = root.path().join(tenant.to_string());
+    let tenant_dir = root.path().join(team.to_string());
     let mut names = Vec::new();
     let mut rd = tokio::fs::read_dir(&tenant_dir)
         .await

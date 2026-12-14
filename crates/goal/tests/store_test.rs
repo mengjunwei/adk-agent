@@ -12,6 +12,7 @@ const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 /// 测试固定属主。
 const USER: &str = "22222222-2222-2222-2222-222222222222";
 /// 默认团队（会话归属域；sessions.team_id NOT NULL FK→teams）。
+const PROJECT: &str = "70000000-0000-7000-8000-000000000001";
 const TEAM: &str = "33333333-3333-3333-3333-333333333333";
 const TS: &str = "2026-12-06T00:00:00Z";
 
@@ -51,11 +52,10 @@ async fn seed_session(conn: &DatabaseConnection, session: &str) -> Uuid {
             ],
         ),
         (
-            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, display_name, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
             vec![
                 Value::Uuid(Some(user)),
-                Value::Uuid(Some(tenant)),
                 Value::String(Some("goal-store-tester".into())),
                 Value::String(Some("hash".into())),
                 Value::String(Some("goal store 测试用户".into())),
@@ -74,9 +74,37 @@ async fn seed_session(conn: &DatabaseConnection, session: &str) -> Uuid {
                 Value::String(Some(TS.into())),
             ],
         ),
+        // 供应商行（sessions.provider_id 必选语义 FK 父行）
         (
-            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, last_active_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'store-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                Value::Uuid(Some(uid("store-provider"))),
+                Value::Uuid(Some(tenant)),
+                Value::Uuid(Some(uid(TEAM))),
+                Value::Uuid(Some(user)),
+            ],
+        ),
+        (
+            // 默认项目行（sessions.project_id 必选语义 FK 父行——NOT EXISTS 幂等）
+            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+             archived_at, created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+            vec![
+                Value::Uuid(Some(uid(PROJECT))),
+                Value::Uuid(Some(tenant)),
+                Value::Uuid(Some(uid(TEAM))),
+                Value::Uuid(Some(user)),
+                Value::String(Some(TS.into())),
+                Value::String(Some(TS.into())),
+                Value::String(Some(TS.into())),
+            ],
+        ),
+        (
+            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, last_active_at, created_at, updated_at, project_id, provider_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'), \
+             (SELECT lp.id FROM llm_providers lp WHERE lp.team_id = ? AND lp.name = 'store-provider'))",
             vec![
                 Value::Uuid(Some(session_id)),
                 Value::Uuid(Some(tenant)),
@@ -87,6 +115,8 @@ async fn seed_session(conn: &DatabaseConnection, session: &str) -> Uuid {
                 Value::String(Some(TS.into())),
                 Value::String(Some(TS.into())),
                 Value::String(Some(TS.into())),
+                Value::Uuid(Some(uid(TEAM))),
+                Value::Uuid(Some(uid(TEAM))),
             ],
         ),
     ] {
@@ -99,7 +129,7 @@ async fn seed_session(conn: &DatabaseConnection, session: &str) -> Uuid {
             .await
             .is_err()
         {
-            panic!("父行造数失败");
+            panic!("父行造数失败 [{sql}]");
         }
     }
     session_id

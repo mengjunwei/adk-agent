@@ -36,7 +36,7 @@ fn catalog_has_no_duplicates_and_well_formed() {
     codes.sort_unstable();
     codes.dedup();
     assert_eq!(codes.len(), total, "目录内码必须唯一");
-    assert_eq!(total, 30, "平台 5 + 租户 10 + 团队 15");
+    assert_eq!(total, 33, "平台 5 + 租户 10 + 团队 18（P2 项目域 +3）");
     for d in perms::CATALOG {
         let mut parts = d.code.split(':');
         let (domain, action) = (
@@ -130,6 +130,9 @@ fn team_member_preset_is_exact() {
             "mcp:read",
             "mcp:use",
             "menu:sessions",
+            // 项目域（P2 批 1）：可读可挂载，不给 manage
+            "project:read",
+            "menu:projects",
         ])
     );
     assert!(

@@ -1,6 +1,11 @@
-//! 认证域：本地账号 argon2id 登录 + JWT 短时效 access + refresh 轮换（无黑名单，撤销即行状态）。
+//! 认证域（组织基座 Task 4.1 用户全局化）：本地账号 argon2id 登录 + JWT 短时效
+//! access + refresh 轮换（无黑名单，撤销即行状态）。用户跨租户全局唯一
+//! （`uq_users_username`）；停用（`disabled_at` 非空）即 401。
 //! refresh token 存库 sha256 摘要（api_tokens 表复用，设计 §2.2）。
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
+    QueryFilter, QuerySelect, Set,
+};
 use sha2::{Digest, Sha256};
 use util::{AppError, AppResult};
 use util_crypto::jwt::Claims;
@@ -19,11 +24,12 @@ const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$B4gFl6OrtYTMkUGFylGZKg$
 /// api_tokens.expires_at/revoked_at 的列类型（timestamp with time zone）。
 type DbTime = sea_orm::entity::prelude::DateTimeUtc;
 
+/// 认证主体（全局化）：用户身份 + 平台管理员位；租户/团队归属经 authz 判定链
+/// 解析（组织基座 Task 4.3 上下文提取器消费）。
 #[derive(Debug, Clone)]
 pub struct AuthPrincipal {
     pub user_id: Uuid,
-    pub tenant_id: Uuid,
-    pub is_admin: bool,
+    pub is_platform_admin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +38,15 @@ pub struct JwtSession {
     pub refresh_token: String,
     pub token_type: &'static str,
     pub expires_in: i64,
+}
+
+/// 账号字段修改（平台管理域 Task 4.4 PATCH /api/accounts/{id} 消费；None = 不改）。
+#[derive(Debug, Clone, Default)]
+pub struct AccountPatch {
+    pub display_name: Option<String>,
+    pub password: Option<String>,
+    pub platform_admin: Option<bool>,
+    pub disabled: Option<bool>,
 }
 
 pub struct AuthService {
@@ -92,16 +107,10 @@ impl AuthService {
         }
     }
 
-    /// 本地账号登录：argon2id 校验 users 表；失败统一文案防探测
-    /// （http-api 认证端点将此路径错误包装为 2003 分段，见计划 4 Task 7 auth_error_response）。
-    pub async fn login(
-        &self,
-        tenant_id: Uuid,
-        username: &str,
-        password: &str,
-    ) -> AppResult<JwtSession> {
+    /// 本地账号登录（用户全局化：username 全局唯一，不再按租户过滤）；失败统一
+    /// 文案防探测（http-api 认证端点将此路径错误包装为 2003 分段）。
+    pub async fn login(&self, username: &str, password: &str) -> AppResult<JwtSession> {
         let user = db_entities::users::Entity::find()
-            .filter(db_entities::users::Column::TenantId.eq(tenant_id))
             .filter(db_entities::users::Column::Username.eq(username))
             .filter(db_entities::users::Column::DeletedAt.is_null())
             .one(self.db.conn())
@@ -116,7 +125,7 @@ impl AuthService {
         if !util_crypto::password::verify_password(&user.password_hash, password).unwrap_or(false) {
             return Err(AppError::Invalid("用户名或密码错误".into()));
         }
-        self.issue_pair(user.id).await
+        self.issue_for_user(user.id).await
     }
 
     /// refresh 轮换：CAS 撤销旧行（revoked_at 原子置值，并发重放仅一方成功）→ 签发新对。
@@ -148,7 +157,7 @@ impl AuthService {
         if res.rows_affected == 0 {
             return Err(AppError::Invalid("refresh 无效".into()));
         }
-        self.issue_pair(row.user_id).await
+        self.issue_for_user(row.user_id).await
     }
 
     /// 撤销 refresh（幂等：不存在/已撤销均视为已登出）。
@@ -168,7 +177,7 @@ impl AuthService {
         Ok(())
     }
 
-    /// 校验 access JWT 并回查用户（用户被软删即时失效）。
+    /// 校验 access JWT 并回查用户（软删/停用即时失效——停用即 401）。
     pub async fn verify_access(&self, token: &str) -> AppResult<AuthPrincipal> {
         let claims = self.issuer.verify(token)?;
         if claims.token_type != "access" {
@@ -177,14 +186,184 @@ impl AuthService {
         let user_id = Uuid::parse_str(&claims.sub).map_err(|_| AppError::Unauthenticated)?;
         let user = db_entities::users::Entity::find_by_id(user_id)
             .filter(db_entities::users::Column::DeletedAt.is_null())
+            .filter(db_entities::users::Column::DisabledAt.is_null())
             .one(self.db.conn())
             .await
             .map_err(db_err)?
             .ok_or(AppError::Unauthenticated)?;
         Ok(AuthPrincipal {
             user_id,
-            tenant_id: user.tenant_id,
-            is_admin: user.is_admin,
+            is_platform_admin: user.is_platform_admin,
+        })
+    }
+
+    /// 为既有用户签发令牌对（管理面建号直登 / 桌面配对绑定 / 账号管理共用）。
+    pub async fn issue_for_user(&self, user_id: Uuid) -> AppResult<JwtSession> {
+        self.issue_pair(user_id).await
+    }
+
+    /// 消费配对码（一次性：存在/未过期/未用校验 → 锁内标 used）。绑定与签发由
+    /// 调用方接续（first_active_user + issue_for_user；Task 4.5 桌面配对语义）。
+    pub async fn consume_pairing_code(&self, code: &str) -> AppResult<()> {
+        let mut slots = self
+            .pairing_slots
+            .lock()
+            .map_err(|_| AppError::Internal("配对表锁中毒".into()))?;
+        let ok = slots
+            .get(code)
+            .is_some_and(|s| !s.used && s.expires_at > now_utc().timestamp());
+        if !ok {
+            return Err(AppError::Unauthenticated);
+        }
+        if let Some(s) = slots.get_mut(code) {
+            s.used = true; // 一次性消费（锁内完成，防并发同码双登）
+        }
+        Ok(())
+    }
+
+    /// 首个活跃用户（软删/停用排除——桌面配对与 bootstrap 判定"系统是否已初始化"）。
+    pub async fn first_active_user(&self) -> AppResult<Option<Uuid>> {
+        let user = db_entities::users::Entity::find()
+            .filter(db_entities::users::Column::DeletedAt.is_null())
+            .filter(db_entities::users::Column::DisabledAt.is_null())
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(user.map(|u| u.id))
+    }
+
+    /// 按用户名找活跃用户（管理面建号查重 / bootstrap 幂等判定）。
+    pub async fn find_active_by_username(&self, username: &str) -> AppResult<Option<Uuid>> {
+        let user = db_entities::users::Entity::find()
+            .filter(db_entities::users::Column::Username.eq(username))
+            .filter(db_entities::users::Column::DeletedAt.is_null())
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(user.map(|u| u.id))
+    }
+
+    /// 调用方事务内建号（argon2id 哈希；平台管理面 / bootstrap 首管共用）。
+    /// # Errors
+    /// username 重复（全局唯一键）或哈希失败透出 `AppError`。
+    pub async fn create_account_on<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        username: &str,
+        password: &str,
+        display_name: Option<&str>,
+        is_platform_admin: bool,
+    ) -> AppResult<Uuid> {
+        let hash = util_crypto::password::hash_password(password)?;
+        let user_id = Uuid::now_v7();
+        let row = db_entities::users::ActiveModel {
+            id: Set(user_id),
+            username: Set(Some(username.to_string())),
+            deleted_username: Set(None),
+            password_hash: Set(hash),
+            display_name: Set(display_name
+                .map(str::to_string)
+                .unwrap_or_else(|| username.to_string())),
+            is_platform_admin: Set(is_platform_admin),
+            created_at: Set(now_utc()),
+            deleted_at: Set(None),
+            disabled_at: Set(None),
+        };
+        row.insert(conn).await.map_err(db_err)?;
+        Ok(user_id)
+    }
+
+    /// 账号列表（username/display_name 子串模糊，软删排除；平台账号管理页）。
+    pub async fn list_accounts(
+        &self,
+        q: Option<&str>,
+        limit: u64,
+    ) -> AppResult<Vec<db_entities::users::Model>> {
+        let mut query = db_entities::users::Entity::find()
+            .filter(db_entities::users::Column::DeletedAt.is_null())
+            .limit(limit);
+        if let Some(q) = q.map(str::trim).filter(|s| !s.is_empty()) {
+            query = query
+                .filter(db_entities::users::Column::Username.contains(q))
+                .filter(db_entities::users::Column::DisplayName.contains(q));
+        }
+        query.all(self.db.conn()).await.map_err(db_err)
+    }
+
+    /// 修改账号字段（display_name / password / platform_admin / disabled）；
+    /// 停用立即生效（verify_access 回查排除），改密后旧 refresh 不撤（轮换语义）。
+    /// # Errors
+    /// 用户不存在 `NotFound`；哈希失败透出。
+    pub async fn update_account(&self, user_id: Uuid, patch: AccountPatch) -> AppResult<()> {
+        let user = db_entities::users::Entity::find_by_id(user_id)
+            .filter(db_entities::users::Column::DeletedAt.is_null())
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        let mut am = user.into_active_model();
+        if let Some(display_name) = patch.display_name {
+            am.display_name = Set(display_name);
+        }
+        if let Some(password) = patch.password {
+            am.password_hash = Set(util_crypto::password::hash_password(&password)?);
+        }
+        if let Some(platform_admin) = patch.platform_admin {
+            am.is_platform_admin = Set(platform_admin);
+        }
+        if let Some(disabled) = patch.disabled {
+            am.disabled_at = Set(if disabled { Some(now_utc()) } else { None });
+        }
+        am.update(self.db.conn()).await.map_err(db_err)?;
+        Ok(())
+    }
+
+    /// 软删账号（规范 12：username 迁 deleted_username 置 NULL；活跃 refresh 撤销）。
+    /// # Errors
+    /// 用户不存在 `NotFound`。
+    pub async fn soft_delete_account(&self, user_id: Uuid) -> AppResult<()> {
+        let user = db_entities::users::Entity::find_by_id(user_id)
+            .filter(db_entities::users::Column::DeletedAt.is_null())
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .ok_or(AppError::NotFound)?;
+        let mut am = user.into_active_model();
+        am.deleted_username = Set(am.username.take().unwrap_or_default());
+        am.deleted_at = Set(Some(now_utc()));
+        am.update(self.db.conn()).await.map_err(db_err)?;
+        Ok(())
+    }
+
+    /// 平台管理员计数（最后一个平台管理员保护，Task 4.4/4.5 消费）。
+    pub async fn platform_admin_count(&self) -> AppResult<u64> {
+        let count = db_entities::users::Entity::find()
+            .filter(db_entities::users::Column::DeletedAt.is_null())
+            .filter(db_entities::users::Column::IsPlatformAdmin.eq(true))
+            .count(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(count)
+    }
+
+    /// 桌面配对码（§4.3 单用户配对）：一次性、5 分钟时效（PAIRING_TTL_SECS）。
+    pub async fn pairing_code(&self) -> AppResult<wire::dto::PairingCode> {
+        let mut slots = self
+            .pairing_slots
+            .lock()
+            .map_err(|_| AppError::Internal("配对表锁中毒".into()))?;
+        slots.retain(|_, s| s.expires_at > now_utc().timestamp()); // 顺手清过期条目（进程内内存态卫生）
+        let code = new_pairing_code();
+        slots.insert(
+            code.clone(),
+            PairingSlot {
+                expires_at: now_utc().timestamp() + PAIRING_TTL_SECS as i64,
+                used: false,
+            },
+        );
+        Ok(wire::dto::PairingCode {
+            code,
+            expires_in_secs: PAIRING_TTL_SECS,
         })
     }
 
@@ -217,92 +396,6 @@ impl AuthService {
             token_type: "Bearer",
             expires_in: ACCESS_TTL_SECS,
         })
-    }
-
-    /// 桌面配对码（§4.3 单用户配对）：一次性、5 分钟时效（PAIRING_TTL_SECS）。
-    pub async fn pairing_code(&self) -> AppResult<wire::dto::PairingCode> {
-        let mut slots = self
-            .pairing_slots
-            .lock()
-            .map_err(|_| AppError::Internal("配对表锁中毒".into()))?;
-        slots.retain(|_, s| s.expires_at > now_utc().timestamp()); // 顺手清过期条目（进程内内存态卫生）
-        let code = new_pairing_code();
-        slots.insert(
-            code.clone(),
-            PairingSlot {
-                expires_at: now_utc().timestamp() + PAIRING_TTL_SECS as i64,
-                used: false,
-            },
-        );
-        Ok(wire::dto::PairingCode {
-            code,
-            expires_in_secs: PAIRING_TTL_SECS,
-        })
-    }
-
-    /// 配对登录：校验码（存在/未过期/未用）→ 一次性消费 → 首次自动创建/绑定本机单用户 → 签发令牌对。
-    pub async fn pairing_login(&self, code: &str) -> AppResult<JwtSession> {
-        {
-            let mut slots = self
-                .pairing_slots
-                .lock()
-                .map_err(|_| AppError::Internal("配对表锁中毒".into()))?;
-            let ok = slots
-                .get(code)
-                .is_some_and(|s| !s.used && s.expires_at > now_utc().timestamp());
-            if !ok {
-                return Err(AppError::Unauthenticated);
-            }
-            if let Some(s) = slots.get_mut(code) {
-                s.used = true; // 一次性消费（锁内完成，防并发同码双登）
-            }
-        }
-        let user = db_entities::users::Entity::find()
-            .filter(db_entities::users::Column::DeletedAt.is_null())
-            .one(self.db.conn())
-            .await
-            .map_err(db_err)?;
-        if let Some(u) = user {
-            return self.issue_pair(u.id).await; // 绑定既有本机单用户
-        }
-        // 系统为空（桌面零配置首启）：自动创建首租户 + 本机单用户（管理员，后续可改）
-        let tenant_id = match db_entities::tenants::Entity::find()
-            .one(self.db.conn())
-            .await
-            .map_err(db_err)?
-        {
-            Some(t) => t.id,
-            None => {
-                let id = Uuid::now_v7();
-                db_entities::tenants::ActiveModel {
-                    id: Set(id),
-                    name: Set("local".into()),
-                    brand_ref: Set(None),
-                    created_at: Set(now_utc()),
-                }
-                .insert(self.db.conn())
-                .await
-                .map_err(db_err)?;
-                id
-            }
-        };
-        let user_id = Uuid::now_v7();
-        let hash = util_crypto::password::hash_password(&new_refresh_secret())?;
-        db_entities::users::ActiveModel {
-            id: Set(user_id),
-            tenant_id: Set(tenant_id),
-            username: Set(Some("local-user".into())),
-            deleted_username: Set(None),
-            password_hash: Set(hash),
-            display_name: Set("本机用户".into()),
-            is_admin: Set(true),
-            created_at: Set(now_utc()),
-            deleted_at: Set(None),
-        }
-        .insert(self.db.conn())
-        .await
-        .map_err(db_err)?;
-        self.issue_pair(user_id).await
     }
 }
 

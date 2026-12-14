@@ -25,11 +25,11 @@ impl ErrorCode {
     pub const ARTIFACT_TOO_LARGE: i32 = 4501;
     pub const AUDIT_WRITE_FAILED: i32 = 4601;
     // 4700-4799 组织域（租户 / 团队 / 成员 / 角色的保护规则；消息面向用户）
-    pub const ORG_LAST_TENANT_ADMIN: i32 = 4701;
-    pub const ORG_BUILTIN_ROLE: i32 = 4702;
-    pub const ORG_ROLE_IN_USE: i32 = 4703;
-    pub const ORG_LAST_PLATFORM_ADMIN: i32 = 4704;
-    pub const ORG_NOT_TENANT_MEMBER: i32 = 4705;
+    pub const LAST_TENANT_ADMIN: i32 = 4701;
+    pub const BUILTIN_ROLE_IMMUTABLE: i32 = 4702;
+    pub const ROLE_IN_USE: i32 = 4703;
+    pub const LAST_PLATFORM_ADMIN: i32 = 4704;
+    pub const NOT_TENANT_MEMBER: i32 = 4705;
     // 5000-5999 数据库
     pub const DB_CONSTRAINT: i32 = 5001;
     pub const DB_UNAVAILABLE: i32 = 5002;
@@ -90,7 +90,7 @@ pub enum AppError {
     Sandbox(String),
     #[error("对象存储故障")]
     ObjectStore(String),
-    /// 组织域业务错误——4700-4799 子段：码由调用方给出（`ErrorCode::ORG_*`），
+    /// 组织域业务错误——4700-4799 子段：码由调用方给出（语义名常量：`LAST_TENANT_ADMIN` 等，值 4701–4705 不变），
     /// 消息面向用户直接透出（如「不能移除最后一个租户管理员」）。
     #[error("{1}")]
     Org(i32, String),

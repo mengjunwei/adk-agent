@@ -342,14 +342,14 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
         .unwrap_or_else(|e| panic!("造租户失败: {e}"));
     let user_row = db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some("board-dsp-user".into())),
         deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
         display_name: Set("board-dsp-user".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(now),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     };
     user_row
         .insert(conn)
@@ -369,12 +369,48 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
     .insert(conn)
     .await
     .unwrap_or_else(|e| panic!("造团队失败: {e}"));
+    // 供应商行（sessions.provider_id 必选语义 FK 父行）
+    let provider = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("board-dsp-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("造供应商失败: {e}"));
+    // 默认项目行（sessions.project_id 必选语义 FK 父行）
+    let project = Uuid::now_v7();
+    db_entities::projects::ActiveModel {
+        id: Set(project),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("默认项目".into()),
+        description: Set(None),
+        created_by: Set(owner),
+        archived_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("造项目失败: {e}"));
     let session_row = db_entities::sessions::ActiveModel {
         id: Set(session),
         tenant_id: Set(tenant),
         owner_user_id: Set(owner),
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project),
+        provider_id: Set(provider),
         title: Set(Some("board 分派测试会话".into())),
         model_id: Set(None),
         settings: Set(None),

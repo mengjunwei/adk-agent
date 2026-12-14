@@ -2,13 +2,17 @@
 //! 服务挂点 state.mcp 未装配（本节点无管理面）时按 §1.3 连带行为矩阵 404 兜底。
 use axum::extract::{Path, State};
 use axum::response::Response;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use crate::context::{
+    ResourceAction, ResourceType, TeamCtx, can_list_resource_row, can_use_resource,
+};
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::routes::{default_team, require_perm};
-use crate::state::{AppState, Auth};
+use crate::routes::db_err;
+use crate::state::AppState;
 
 /// mcp feature 关闭时域服务类型不存在，恒 None（端点全量 404）。
 fn svc(state: &AppState) -> Option<std::sync::Arc<mcp_admin::McpAdminService>> {
@@ -42,25 +46,59 @@ pub struct McpBody {
     pub enabled: Option<bool>,
 }
 
-pub async fn list(State(state): State<AppState>, Auth(p): Auth) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::MCP_MANAGE).await {
+pub async fn list(State(state): State<AppState>, ctx: TeamCtx) -> Response {
+    // §5.2：列表与单查 `*:read`（私有行再经 §4.1 行级面过滤）
+    if let Err(resp) = ctx.require(authz::perms::MCP_READ) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id()); // 未编译/未装配：404 兜底（§1.3）
     };
-    match svc.list(p.tenant_id).await {
-        Ok(items) => ok_json(items),
+    // 行级可见性（§4.1 查看）：团队可见行放行；私有行属主 / 有授权 / `mcp:manage` 放行
+    let rows = match db_entities::mcp_servers::Entity::find()
+        .filter(db_entities::mcp_servers::Column::TeamId.eq(ctx.team_id))
+        .all(state.db.conn())
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let mut visible = std::collections::HashSet::new();
+    for m in rows {
+        match can_list_resource_row(
+            &state,
+            &ctx,
+            ResourceType::McpServer,
+            m.id,
+            m.owner_user_id,
+            m.visibility,
+        )
+        .await
+        {
+            Ok(true) => {
+                visible.insert(m.id.to_string());
+            }
+            Ok(false) => {}
+            Err(e) => return error_response(e, &new_trace_id()),
+        }
+    }
+    match svc.list(ctx.team_id).await {
+        Ok(items) => ok_json(
+            items
+                .into_iter()
+                .filter(|d| visible.contains(&d.id))
+                .collect::<Vec<_>>(),
+        ),
         Err(e) => error_response(e, &new_trace_id()),
     }
 }
 
 pub async fn create(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: TeamCtx,
     axum::Json(body): axum::Json<McpBody>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::MCP_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::MCP_MANAGE) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
@@ -76,11 +114,10 @@ pub async fn create(
         headers: body.headers,
         enabled: body.enabled.unwrap_or(true),
     };
-    let team_id = match default_team(&state, p.tenant_id).await {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    match svc.upsert(p.tenant_id, team_id, p.user_id, input).await {
+    match svc
+        .upsert(ctx.tenant_id, ctx.team_id, ctx.principal.user_id, input)
+        .await
+    {
         Ok(id) => ok_json(serde_json::json!({ "id": id.to_string() })),
         Err(e) => error_response(e, &new_trace_id()),
     }
@@ -105,12 +142,21 @@ pub struct McpPatchBody {
 
 pub async fn patch(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<Uuid>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
     axum::Json(body): axum::Json<McpPatchBody>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::MCP_MANAGE).await {
-        return resp;
+    // §4.1 修改 = `mcp:manage` ∨ 属主 ∨ editor 授权（矩阵门取代纯码门）
+    if let Err(e) = can_use_resource(
+        &state,
+        &ctx,
+        ResourceType::McpServer,
+        ResourceAction::Update,
+        id,
+    )
+    .await
+    {
+        return error_response(e, &new_trace_id());
     }
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
@@ -123,7 +169,7 @@ pub async fn patch(
         headers: body.headers,
         enabled: body.enabled,
     };
-    match svc.patch(p.tenant_id, id, patch).await {
+    match svc.patch(ctx.tenant_id, id, patch).await {
         Ok(()) => ok_json(serde_json::json!({})),
         Err(e) => error_response(e, &new_trace_id()),
     }
@@ -131,16 +177,25 @@ pub async fn patch(
 
 pub async fn delete(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<Uuid>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::MCP_MANAGE).await {
-        return resp;
+    // §4.1 删除 = `mcp:manage` ∨ 属主（editor 授权不含删除）
+    if let Err(e) = can_use_resource(
+        &state,
+        &ctx,
+        ResourceType::McpServer,
+        ResourceAction::Delete,
+        id,
+    )
+    .await
+    {
+        return error_response(e, &new_trace_id());
     }
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    match svc.delete(p.tenant_id, id).await {
+    match svc.delete(ctx.tenant_id, id).await {
         Ok(()) => ok_json(serde_json::json!({})),
         Err(e) => error_response(e, &new_trace_id()),
     }
@@ -148,14 +203,18 @@ pub async fn delete(
 
 /// probe：http 传输先过 egress 守卫（私网拦截 403）；stdio 仅本机命令（管理员权限
 /// 已校验，不外联）。probe 结论折叠语义见 svc.probe（不向上抛错）。
-pub async fn probe(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<Uuid>) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::MCP_MANAGE).await {
+pub async fn probe(
+    State(state): State<AppState>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::MCP_MANAGE) {
         return resp;
     }
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
-    if let Ok(cfg) = svc.get_config_by_id_for_guard(p.tenant_id, id).await
+    if let Ok(cfg) = svc.get_config_by_id_for_guard(ctx.tenant_id, id).await
         && let Some(base) = &cfg.base_url
     {
         // 审查 I2：host 提取剥 path/query/fragment——带 /v1 等路径的 base_url
@@ -165,7 +224,7 @@ pub async fn probe(State(state): State<AppState>, Auth(p): Auth, Path(id): Path<
             return error_response(util::AppError::Forbidden, &new_trace_id());
         }
     }
-    match svc.probe(p.tenant_id, id).await {
+    match svc.probe(ctx.tenant_id, id).await {
         Ok(report) => ok_json(report),
         Err(e) => error_response(e, &new_trace_id()),
     }

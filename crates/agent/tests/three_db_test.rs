@@ -51,7 +51,8 @@ fn identity_of(tenant: &uuid::Uuid, owner: &uuid::Uuid, sid: &str) -> adk_core::
 /// seed 租户、用户与默认团队行（sessions 行外键依赖：owner_user_id → users.id、
 /// users.tenant_id → tenants.id；brief 代码块缺此步，直 create 会 FK 失败）。
 /// 会话自组织基座迁移起会话归属团队——session-store create 的 fallback_team
-/// 需要租户已有未归档 teams 行，一并预置。
+/// 需要租户已有未归档 teams 行，一并预置。批4a-v2 供应商绑定必选语义：
+/// create 内部链兜底 first_team_provider 需团队已有启用供应商行，一并预置。
 async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uuid::Uuid) {
     use sea_orm::{ActiveModelTrait, Set};
     db_entities::tenants::ActiveModel {
@@ -65,20 +66,21 @@ async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uui
     .unwrap_or_else(|e| panic!("前置步骤失败（seed tenants）: {e}"));
     db_entities::users::ActiveModel {
         id: Set(owner),
-        tenant_id: Set(tenant),
         username: Set(Some(format!("user-{owner}"))),
         deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
         display_name: Set("测试用户".into()),
-        is_admin: Set(false),
+        is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
         deleted_at: Set(None),
+        disabled_at: Set(None),
     }
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("前置步骤失败（seed users）: {e}"));
+    let team = uuid::Uuid::now_v7();
     db_entities::teams::ActiveModel {
-        id: Set(uuid::Uuid::now_v7()),
+        id: Set(team),
         tenant_id: Set(tenant),
         name: Set("默认团队".into()),
         created_by: Set(owner),
@@ -88,6 +90,22 @@ async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uui
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("前置步骤失败（seed teams）: {e}"));
+    db_entities::llm_providers::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        name: Set("默认供应商".into()),
+        protocol: Set(1),
+        base_url: Set("http://127.0.0.1:1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        team_id: Set(team),
+        visibility: Set(1),
+        owner_user_id: Set(owner),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("前置步骤失败（seed llm_providers）: {e}"));
 }
 
 /// create → append → get → rewind → rewind_steps → delete 的最小闭环（AppError 判等返回）。

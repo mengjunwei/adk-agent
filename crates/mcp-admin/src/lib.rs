@@ -239,9 +239,10 @@ impl McpAdminService {
         Ok(id)
     }
 
-    pub async fn list(&self, tenant_id: Uuid) -> AppResult<Vec<wire::dto::McpServerDto>> {
+    /// 团队列表投影（组织基座 Task 3.2：列表按团队面——团队是资源归属域）。
+    pub async fn list(&self, team_id: Uuid) -> AppResult<Vec<wire::dto::McpServerDto>> {
         let rows = db_entities::mcp_servers::Entity::find()
-            .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
+            .filter(db_entities::mcp_servers::Column::TeamId.eq(team_id))
             .all(self.db.read_conn())
             .await
             .map_err(db_err)?;
@@ -429,10 +430,12 @@ impl McpAdminService {
     /// §1.3 连带行为矩阵忽略挂载失败并告警。
     pub async fn load_enabled_configs(
         &self,
-        tenant_id: Uuid,
+        team_id: Uuid,
     ) -> AppResult<(Vec<mcp::McpServerConfig>, Vec<String>)> {
+        // 组织基座 Task 3.2：配置装载按团队面（团队是资源归属域）；解密 AAD 仍绑
+        // 行的租户身份（信封加密口径不变）。
         let rows = db_entities::mcp_servers::Entity::find()
-            .filter(db_entities::mcp_servers::Column::TenantId.eq(tenant_id))
+            .filter(db_entities::mcp_servers::Column::TeamId.eq(team_id))
             .filter(db_entities::mcp_servers::Column::Enabled.eq(true))
             .all(self.db.read_conn())
             .await
@@ -440,7 +443,7 @@ impl McpAdminService {
         let mut configs = Vec::new();
         let mut failed_slugs = Vec::new();
         for r in rows {
-            match self.get_config(tenant_id, &r.slug).await {
+            match self.get_config(r.tenant_id, &r.slug).await {
                 Ok(c) => configs.push(c.to_kernel_config()),
                 Err(e) => {
                     tracing::warn!(slug = %r.slug, error = %e, "解密失败，跳过挂载");

@@ -10,10 +10,13 @@ use sea_orm::{
 use uuid::Uuid;
 use wire::dto::{ModelDto, ProbeResult, ProviderDto};
 
+use crate::context::{
+    ResourceAction, ResourceType, TeamCtx, can_list_resource_row, can_use_resource,
+};
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
-use crate::routes::{db_err, default_team, require_perm};
-use crate::state::{AppState, Auth};
+use crate::routes::db_err;
+use crate::state::AppState;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,37 +35,85 @@ pub struct ProviderBody {
     pub enabled: Option<bool>,
 }
 
-pub async fn list_providers(State(state): State<AppState>, Auth(p): Auth) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+/// 行级关系信号（TC-PV-02 契约）：属主 → "owner"；grants editor/viewer → 同名；
+/// 其余（团队可见但无授权）→ ""。manage 码面由按钮显隐单独判，不混入本字段。
+async fn provider_row_relation(
+    state: &AppState,
+    ctx: &TeamCtx,
+    owner_user_id: Uuid,
+    provider_id: Uuid,
+) -> String {
+    if owner_user_id == ctx.principal.user_id {
+        return "owner".into();
+    }
+    state
+        .authz
+        .user_relation(
+            ctx.tenant_id,
+            ctx.principal.user_id,
+            "provider",
+            provider_id,
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+pub async fn list_providers(State(state): State<AppState>, ctx: TeamCtx) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::PROVIDER_READ) {
         return resp;
     }
     match db_entities::llm_providers::Entity::find()
-        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::llm_providers::Column::TeamId.eq(ctx.team_id))
         .all(state.db.conn())
         .await
     {
-        Ok(rows) => ok_json(
-            rows.into_iter()
-                .map(|m| ProviderDto {
-                    id: m.id.to_string(),
-                    name: m.name,
-                    protocol: i32::from(m.protocol),
-                    base_url: m.base_url,
-                    key_suffix: m.key_suffix.unwrap_or_default(),
-                    enabled: m.enabled,
-                })
-                .collect::<Vec<_>>(),
-        ),
+        Ok(rows) => {
+            // §4.1 查看行级面：团队可见行放行；私有行属主 / 有授权 / `*:manage` 放行
+            let mut items = Vec::with_capacity(rows.len());
+            for m in rows {
+                match can_list_resource_row(
+                    &state,
+                    &ctx,
+                    ResourceType::Provider,
+                    m.id,
+                    m.owner_user_id,
+                    m.visibility,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        let my_relation =
+                            provider_row_relation(&state, &ctx, m.owner_user_id, m.id).await;
+                        items.push(ProviderDto {
+                            id: m.id.to_string(),
+                            name: m.name,
+                            protocol: i32::from(m.protocol),
+                            base_url: m.base_url,
+                            key_suffix: m.key_suffix.unwrap_or_default(),
+                            enabled: m.enabled,
+                            my_relation,
+                            owner_user_id: m.owner_user_id.to_string(),
+                            visibility: i32::from(m.visibility),
+                        })
+                    }
+                    Ok(false) => {}
+                    Err(e) => return error_response(e, &new_trace_id()),
+                }
+            }
+            ok_json(items)
+        }
         Err(e) => error_response(db_err(e), &new_trace_id()),
     }
 }
 
 pub async fn create_provider(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: TeamCtx,
     axum::Json(body): axum::Json<ProviderBody>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
     // create 必填项校验（Body 字段为兼容 PATCH 部分更新语义而带 default）
@@ -77,29 +128,25 @@ pub async fn create_provider(
     }
     let id = Uuid::now_v7();
     let (enc, suffix) = match body.api_key.as_deref() {
-        Some(k) if !k.is_empty() => match seal_key(&state, &p.tenant_id, id, k) {
+        Some(k) if !k.is_empty() => match seal_key(&state, &ctx.tenant_id, id, k) {
             Ok(v) => v,
             Err(e) => return error_response(e, &new_trace_id()),
         },
         _ => (None, None),
     };
-    let team_id = match default_team(&state, p.tenant_id).await {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
     let am = db_entities::llm_providers::ActiveModel {
         id: Set(id),
-        tenant_id: Set(p.tenant_id),
+        tenant_id: Set(ctx.tenant_id),
         name: Set(body.name),
         protocol: Set(body.protocol),
         base_url: Set(body.base_url.unwrap_or_default()),
         api_key_enc: Set(enc),
         key_suffix: Set(suffix),
         enabled: Set(body.enabled.unwrap_or(true)),
-        team_id: Set(team_id),
+        team_id: Set(ctx.team_id),
         // 新建的供应商对全团队可见，属主是创建人
         visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
-        owner_user_id: Set(p.user_id),
+        owner_user_id: Set(ctx.principal.user_id),
     };
     match am.insert(state.db.conn()).await {
         Ok(m) => ok_json(ProviderDto {
@@ -109,6 +156,9 @@ pub async fn create_provider(
             base_url: m.base_url,
             key_suffix: m.key_suffix.unwrap_or_default(),
             enabled: m.enabled,
+            my_relation: "owner".into(),
+            owner_user_id: m.owner_user_id.to_string(),
+            visibility: i32::from(m.visibility),
         }),
         Err(e) => error_response(db_err(e), &new_trace_id()),
     }
@@ -138,15 +188,24 @@ fn seal_key(
 
 pub async fn patch_provider(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<Uuid>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
     axum::Json(body): axum::Json<ProviderBody>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
-        return resp;
+    // §4.1 修改 = `provider:manage` ∨ 属主 ∨ editor 授权（矩阵门取代纯码门）
+    if let Err(e) = can_use_resource(
+        &state,
+        &ctx,
+        ResourceType::Provider,
+        ResourceAction::Update,
+        id,
+    )
+    .await
+    {
+        return error_response(e, &new_trace_id());
     }
     let m = match db_entities::llm_providers::Entity::find_by_id(id)
-        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::llm_providers::Column::TeamId.eq(ctx.team_id))
         .one(state.db.conn())
         .await
     {
@@ -164,7 +223,7 @@ pub async fn patch_provider(
     if let Some(k) = body.api_key.as_deref()
         && !k.is_empty()
     {
-        match seal_key(&state, &p.tenant_id, id, k) {
+        match seal_key(&state, &ctx.tenant_id, id, k) {
             Ok((enc, suffix)) => {
                 am.api_key_enc = Set(enc);
                 am.key_suffix = Set(suffix);
@@ -183,14 +242,23 @@ pub async fn patch_provider(
 
 pub async fn delete_provider(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<Uuid>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
-        return resp;
+    // §4.1 删除 = `provider:manage` ∨ 属主（editor 授权不含删除）
+    if let Err(e) = can_use_resource(
+        &state,
+        &ctx,
+        ResourceType::Provider,
+        ResourceAction::Delete,
+        id,
+    )
+    .await
+    {
+        return error_response(e, &new_trace_id());
     }
     match db_entities::llm_providers::Entity::delete_by_id(id)
-        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::llm_providers::Column::TeamId.eq(ctx.team_id))
         .exec(state.db.conn())
         .await
     {
@@ -206,14 +274,14 @@ pub async fn delete_provider(
 /// 返回 Forbidden，与本任务测试断言的允许集冲突，对齐测试契约并登记偏差）。
 pub async fn probe_provider(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<Uuid>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
     let m = match db_entities::llm_providers::Entity::find_by_id(id)
-        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::llm_providers::Column::TeamId.eq(ctx.team_id))
         .one(state.db.conn())
         .await
     {
@@ -242,7 +310,7 @@ pub async fn probe_provider(
     // provider 折叠为探测失败；未配置密文则保持匿名探测（部分 provider 无需鉴权）
     let api_key = match m.api_key_enc.as_deref() {
         None => String::new(),
-        Some(enc) => match open_key(&state, &p.tenant_id, m.id, enc) {
+        Some(enc) => match open_key(&state, &ctx.tenant_id, m.id, enc) {
             Some(k) => k,
             None => {
                 tracing::warn!(provider = %m.id, "provider 凭证解密失败，跳过探测");
@@ -311,14 +379,70 @@ async fn probe_provider_models(
         .json()
         .await
         .map_err(|e| util::AppError::Upstream(format!("模型列表解析失败：{e}")))?;
-    Ok(v["data"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default())
+    parse_models_payload(&v)
+}
+
+/// 模型列表载荷解析（QA-DEF-P2-04：探针假绿根治）。智谱系网关把鉴权失败包进
+/// HTTP 200 信封（实测 `{"code":401,"msg":"令牌已过期或验证不正确","success":false}`
+/// ——dummy key 双端点双头复现实锤）——只看 HTTP status 会 ok:true 假绿，与出话
+/// 路径 401 分歧。判据：无 `data` 数组即按业务错误折叠（官方 Anthropic/OpenAI
+/// 形态恒有 data；信封形态透出 msg），有 data 才提取模型 id 列表。
+fn parse_models_payload(v: &serde_json::Value) -> util::AppResult<Vec<String>> {
+    let Some(arr) = v["data"].as_array() else {
+        let msg = v["msg"]
+            .as_str()
+            .or_else(|| v["error"]["message"].as_str())
+            .unwrap_or("响应缺 models data（业务错误信封）");
+        return Err(util::AppError::Upstream(format!(
+            "provider 返回业务错误：{msg}"
+        )));
+    };
+    Ok(arr
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+        .collect())
+}
+
+#[cfg(test)]
+mod probe_payload_tests {
+    use super::parse_models_payload;
+
+    /// 智谱 200 信封鉴权失败（owner 实测假绿形态）→ 必须折叠为 Upstream 错误
+    #[test]
+    fn zhipu_envelope_auth_failure_is_not_ok() {
+        let v = serde_json::json!({
+            "code": 401, "msg": "令牌已过期或验证不正确", "success": false
+        });
+        let err = match parse_models_payload(&v) {
+            Err(e) => e,
+            Ok(ids) => panic!("应为业务错误信封，实得 {ids:?}"),
+        };
+        assert!(
+            matches!(err, util::AppError::Upstream(ref m) if m.contains("令牌已过期或验证不正确")),
+            "{err}"
+        );
+    }
+
+    /// 官方形态（Anthropic/OpenAI data 数组）→ 正常提取
+    #[test]
+    fn official_data_array_extracts_ids() {
+        let v = serde_json::json!({ "data": [{"id": "glm-5.3-flash"}, {"id": "m2"}] });
+        let ids = match parse_models_payload(&v) {
+            Ok(ids) => ids,
+            Err(e) => panic!("官方形态应正常提取，实得 {e}"),
+        };
+        assert_eq!(ids, vec!["glm-5.3-flash".to_string(), "m2".to_string()]);
+    }
+
+    /// 有效 key + 零模型（data 空数组）→ ok 且空列表
+    #[test]
+    fn empty_data_is_ok_empty() {
+        let v = serde_json::json!({ "data": [] });
+        assert!(
+            matches!(parse_models_payload(&v), Ok(ref ids) if ids.is_empty()),
+            "data 空数组应为 ok 空列表"
+        );
+    }
 }
 
 /// 信封解密出明文 key（probe 请求鉴权用）；密钥缺失/解密失败回 None（调用方
@@ -351,21 +475,40 @@ pub struct ModelBody {
 
 /// 能力四元组 → 规范 JSON（snake 键：与 llm/src/db_source.rs binding 的读键一致；
 /// 前端面由 parse_caps 转换，存储面单一形态防两读漂移）
+/// 用途标签受控词表（批4a；词表外 1001 拒绝——QA 评审点：受控词表校验格）。
+pub const MODEL_TAGS_ALLOWED: &[&str] = &["complex", "vision", "compaction", "simple"];
+
+/// tags 受控词表校验（批4a；空 tags 合法，词表外 1001 拒绝——QA 评审点校验格）。
+fn validate_model_tags(caps: &Option<wire::dto::ModelCapabilities>) -> Result<(), util::AppError> {
+    if let Some(c) = caps {
+        for t in &c.tags {
+            if !MODEL_TAGS_ALLOWED.contains(&t.as_str()) {
+                return Err(util::AppError::Invalid(format!(
+                    "模型用途标签 \"{t}\" 不在受控词表（允许：{}）",
+                    MODEL_TAGS_ALLOWED.join("/")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn caps_to_json(c: wire::dto::ModelCapabilities) -> serde_json::Value {
     serde_json::json!({
         "context_window": c.context_window,
         "thinking": c.thinking,
         "vision": c.vision,
         "max_output": c.max_output,
+        "tags": c.tags,
     })
 }
 
-pub async fn list_models(State(state): State<AppState>, Auth(p): Auth) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+pub async fn list_models(State(state): State<AppState>, ctx: TeamCtx) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::PROVIDER_READ) {
         return resp;
     }
     match db_entities::llm_models::Entity::find()
-        .filter(db_entities::llm_models::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::llm_models::Column::TenantId.eq(ctx.tenant_id))
         .all(state.db.conn())
         .await
     {
@@ -398,31 +541,46 @@ fn parse_caps(v: Option<serde_json::Value>) -> wire::dto::ModelCapabilities {
     let read_bool = |j: &serde_json::Value, key: &str| -> bool {
         j.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
     };
+    let read_tags = |j: &serde_json::Value| -> Vec<String> {
+        j.get("tags")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     match v {
         Some(j) => wire::dto::ModelCapabilities {
             context_window: read_u64(&j, "context_window", "contextWindow"),
             thinking: read_bool(&j, "thinking"),
             vision: read_bool(&j, "vision"),
             max_output: read_u64(&j, "max_output", "maxOutput"),
+            tags: read_tags(&j),
         },
         None => wire::dto::ModelCapabilities {
             context_window: 0,
             thinking: false,
             vision: false,
             max_output: 0,
+            tags: Vec::new(),
         },
     }
 }
 
 pub async fn create_model(
     State(state): State<AppState>,
-    Auth(p): Auth,
+    ctx: TeamCtx,
     axum::Json(body): axum::Json<ModelBody>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
     // create 必填项校验（Body 字段为兼容 PATCH 部分更新语义而带 default）
+    if let Err(e) = validate_model_tags(&body.capabilities) {
+        return error_response(e, &new_trace_id());
+    }
     if body.model_key.is_empty() {
         return error_response(
             util::AppError::Invalid("modelKey 必填".into()),
@@ -438,7 +596,7 @@ pub async fn create_model(
     // 审查 I5：provider 行必须存在且同租户——放任跨租户关联会以 FK/租户语义错误
     // 落 503/脏数据，应在参数校验层拒绝（400）
     match db_entities::llm_providers::Entity::find_by_id(provider_id)
-        .filter(db_entities::llm_providers::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::llm_providers::Column::TeamId.eq(ctx.team_id))
         .one(state.db.conn())
         .await
     {
@@ -454,7 +612,7 @@ pub async fn create_model(
     let id = Uuid::now_v7();
     let am = db_entities::llm_models::ActiveModel {
         id: Set(id),
-        tenant_id: Set(p.tenant_id),
+        tenant_id: Set(ctx.tenant_id),
         provider_id: Set(provider_id),
         model_key: Set(body.model_key.clone()),
         display_name: Set(body.display_name.unwrap_or(body.model_key)),
@@ -472,7 +630,7 @@ pub async fn create_model(
         Err(e) => return error_response(db_err(e), &new_trace_id()),
     };
     if body.is_default.unwrap_or(false)
-        && let Err(e) = clear_other_defaults(&p.tenant_id, id, &txn).await
+        && let Err(e) = clear_other_defaults(&ctx.tenant_id, id, &txn).await
     {
         return error_response(e, &new_trace_id());
     }
@@ -509,15 +667,18 @@ async fn clear_other_defaults(
 
 pub async fn patch_model(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<Uuid>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
     axum::Json(body): axum::Json<ModelBody>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
+    if let Err(e) = validate_model_tags(&body.capabilities) {
+        return error_response(e, &new_trace_id());
+    }
     let m = match db_entities::llm_models::Entity::find_by_id(id)
-        .filter(db_entities::llm_models::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::llm_models::Column::TenantId.eq(ctx.tenant_id))
         .one(state.db.conn())
         .await
     {
@@ -550,7 +711,7 @@ pub async fn patch_model(
             Ok(t) => t,
             Err(e) => return error_response(db_err(e), &new_trace_id()),
         };
-        if let Err(e) = clear_other_defaults(&p.tenant_id, id, &txn).await {
+        if let Err(e) = clear_other_defaults(&ctx.tenant_id, id, &txn).await {
             return error_response(e, &new_trace_id());
         }
         match am.update(&txn).await {
@@ -570,14 +731,14 @@ pub async fn patch_model(
 
 pub async fn delete_model(
     State(state): State<AppState>,
-    Auth(p): Auth,
-    Path(id): Path<Uuid>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    if let Some(resp) = require_perm(&state, &p, authz::perms::PROVIDER_MANAGE).await {
+    if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
         return resp;
     }
     match db_entities::llm_models::Entity::delete_by_id(id)
-        .filter(db_entities::llm_models::Column::TenantId.eq(p.tenant_id))
+        .filter(db_entities::llm_models::Column::TenantId.eq(ctx.tenant_id))
         .exec(state.db.conn())
         .await
     {

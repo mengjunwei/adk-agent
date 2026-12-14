@@ -8,7 +8,7 @@
 //! unwrap_or_default，禁 unwrap/expect。
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -56,14 +56,15 @@ fn valid_skill_md() -> String {
     "---\nname: route-demo\ndescription: Route test skill\nversion: 1.0.0\n---\n\n# route-demo\n\n正文。\n".into()
 }
 
-/// POST /api/skills（管理员 token）。
+/// POST /api/teams/{team}/skills（管理员 token）。
 async fn post_skill(
     state: &http_api::state::AppState,
+    team: Uuid,
     user: Uuid,
     body: serde_json::Value,
 ) -> axum::response::Response {
     let app = http_api::build_router(state.clone());
-    let req = Request::post("/api/skills")
+    let req = Request::post(format!("/api/teams/{team}/skills"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -76,9 +77,13 @@ async fn post_skill(
         .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
 }
 
-async fn get_list(state: &http_api::state::AppState, user: Uuid) -> axum::response::Response {
+async fn get_list(
+    state: &http_api::state::AppState,
+    team: Uuid,
+    user: Uuid,
+) -> axum::response::Response {
     let app = http_api::build_router(state.clone());
-    let req = Request::get("/api/skills")
+    let req = Request::get(format!("/api/teams/{team}/skills"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -96,9 +101,10 @@ async fn get_list(state: &http_api::state::AppState, user: Uuid) -> axum::respon
 
 #[tokio::test]
 async fn create_and_list_skill_roundtrip() {
-    let (state, _tenant, user) = state_with_tester().await;
+    let (state, team, user) = state_with_tester().await;
     let resp = post_skill(
         &state,
+        team,
         user,
         serde_json::json!({ "slug": "route-demo", "content": valid_skill_md() }),
     )
@@ -112,7 +118,7 @@ async fn create_and_list_skill_roundtrip() {
         .to_string();
     assert!(Uuid::parse_str(&id).is_ok(), "id 应为 UUID 字符串：{id}");
 
-    let resp = get_list(&state, user).await;
+    let resp = get_list(&state, team, user).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
     let items = json["data"]
@@ -149,10 +155,11 @@ async fn create_and_list_skill_roundtrip() {
 
 #[tokio::test]
 async fn create_invalid_rejected_by_validation() {
-    let (state, _tenant, user) = state_with_tester().await;
+    let (state, team, user) = state_with_tester().await;
     // 无 frontmatter 的裸文本（校验链 ② 框架解析失败）
     let resp = post_skill(
         &state,
+        team,
         user,
         serde_json::json!({ "slug": "route-demo", "content": "没有 frontmatter 的正文" }),
     )
@@ -170,11 +177,11 @@ async fn create_invalid_rejected_by_validation() {
 
 #[tokio::test]
 async fn patch_enabled_toggles() {
-    let (state, _tenant, user) = state_with_tester().await;
-    let id = create_route_demo(&state, user).await;
+    let (state, team, user) = state_with_tester().await;
+    let id = create_route_demo(&state, team, user).await;
 
     let app = http_api::build_router(state.clone());
-    let req = Request::patch(format!("/api/skills/{id}"))
+    let req = Request::patch(format!("/api/teams/{team}/skills/{id}"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -186,9 +193,11 @@ async fn patch_enabled_toggles() {
         .oneshot(req)
         .await
         .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
-    assert_eq!(resp.status(), StatusCode::OK, "PATCH 应 200");
+    let status = resp.status();
+    let j = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "PATCH 应 200：{j}");
 
-    let resp = get_list(&state, user).await;
+    let resp = get_list(&state, team, user).await;
     let json = body_json(resp).await;
     let items = json["data"]
         .as_array()
@@ -206,11 +215,11 @@ async fn patch_enabled_toggles() {
 
 #[tokio::test]
 async fn get_content_returns_fulltext() {
-    let (state, _tenant, user) = state_with_tester().await;
-    let id = create_route_demo(&state, user).await;
+    let (state, team, user) = state_with_tester().await;
+    let id = create_route_demo(&state, team, user).await;
 
     let app = http_api::build_router(state.clone());
-    let req = Request::get(format!("/api/skills/{id}/content"))
+    let req = Request::get(format!("/api/teams/{team}/skills/{id}/content"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -221,8 +230,9 @@ async fn get_content_returns_fulltext() {
         .oneshot(req)
         .await
         .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
     let json = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "content 回读 200：{json}");
     assert_eq!(
         json["data"]["content"],
         valid_skill_md(),
@@ -236,11 +246,11 @@ async fn get_content_returns_fulltext() {
 
 #[tokio::test]
 async fn delete_skill() {
-    let (state, _tenant, user) = state_with_tester().await;
-    let id = create_route_demo(&state, user).await;
+    let (state, team, user) = state_with_tester().await;
+    let id = create_route_demo(&state, team, user).await;
 
     let app = http_api::build_router(state.clone());
-    let req = Request::delete(format!("/api/skills/{id}"))
+    let req = Request::delete(format!("/api/teams/{team}/skills/{id}"))
         .header(
             "authorization",
             format!("Bearer {}", signed_access_token(user)),
@@ -251,9 +261,11 @@ async fn delete_skill() {
         .oneshot(req)
         .await
         .unwrap_or_else(|e| panic!("oneshot 失败: {e}"));
-    assert_eq!(resp.status(), StatusCode::OK, "DELETE 应 200");
+    let status = resp.status();
+    let j = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "DELETE 应 200：{j}");
 
-    let resp = get_list(&state, user).await;
+    let resp = get_list(&state, team, user).await;
     let json = body_json(resp).await;
     assert!(
         json["data"].as_array().map(Vec::is_empty).unwrap_or(false),
@@ -267,22 +279,88 @@ async fn delete_skill() {
 
 #[tokio::test]
 async fn route_requires_skill_manage_perm() {
-    let (state, _tenant, user) = state_with_tester().await;
-    create_route_demo(&state, user).await;
+    let (state, team, user) = state_with_tester().await;
+    create_route_demo(&state, team, user).await;
 
-    // 无 skill:manage 权限：管理员降级为普通用户（is_admin=false 且无角色——
-    // GrantsBook 默认拒绝语义）
+    // 非成员（降级 tester：无成员关系）打团队域列表 → TeamCtx 404（防探测，
+    // 与不存在同形——组织基座 §5.1 失败语义）
     state.downgrade_to_normal_user().await;
-    let resp = get_list(&state, user).await;
+    let resp = get_list(&state, team, user).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "非团队成员 404（防探测合并）"
+    );
+
+    // 成员缺 skill:manage（team_member 只有 read/use）：新建必须 403；
+    // 列表门按 §5.2 降为 skill:read → 200 可见（团队可见行）
+    let mate_user = {
+        let id = uuid::Uuid::now_v7();
+        db_entities::users::ActiveModel {
+            id: sea_orm::Set(id),
+            username: sea_orm::Set(Some("skill-mate".into())),
+            deleted_username: sea_orm::Set(None),
+            password_hash: sea_orm::Set("test-only".into()),
+            display_name: sea_orm::Set("技能队友".into()),
+            is_platform_admin: sea_orm::Set(false),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            deleted_at: sea_orm::Set(None),
+            disabled_at: sea_orm::Set(None),
+        }
+        .insert(state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("插入队友失败: {e}"));
+        let tenant = db_entities::tenants::Entity::find()
+            .one(state.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查租户失败: {e}"))
+            .unwrap_or_else(|| panic!("夹具租户应存在"));
+        let team_role = db_entities::roles::Entity::find()
+            .filter(db_entities::roles::Column::TenantId.eq(tenant.id))
+            .filter(db_entities::roles::Column::Code.eq("team_member"))
+            .one(state.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查角色失败: {e}"))
+            .unwrap_or_else(|| panic!("内置角色 team_member 应已播种"));
+        db_entities::team_members::ActiveModel {
+            team_id: sea_orm::Set(team),
+            user_id: sea_orm::Set(id),
+            role_id: sea_orm::Set(team_role.id),
+            created_by: sea_orm::Set(id),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+        }
+        .insert(state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("插入团队成员失败: {e}"));
+        state
+            .authz
+            .invalidate_user(id)
+            .await
+            .unwrap_or_else(|e| panic!("缓存失效失败: {e}"));
+        id
+    };
+    let resp = get_list(&state, team, mate_user).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "team_member 列表门为 skill:read → 200"
+    );
+    let resp = post_skill(
+        &state,
+        team,
+        mate_user,
+        serde_json::json!({ "slug": "mate-skill", "content": valid_skill_md() }),
+    )
+    .await;
     assert_eq!(
         resp.status(),
         StatusCode::FORBIDDEN,
-        "无 skill:manage 必须 403"
+        "成员缺 skill:manage 新建必须 403"
     );
 
     // 无 token：Bearer 提取器 401（既有鉴权面）
     let app = http_api::build_router(state);
-    let req = Request::get("/api/skills")
+    let req = Request::get(format!("/api/teams/{team}/skills"))
         .body(Body::empty())
         .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
     let resp = app
@@ -296,17 +374,18 @@ async fn route_requires_skill_manage_perm() {
 // 夹具组合
 // ---------------------------------------------------------------------------
 
-/// minimal_state（skill 域服务随 feature 默认装配）+ 夹具用户 id。
+/// minimal_state（skill 域服务随 feature 默认装配）+ 默认团队 id + 夹具用户 id。
 async fn state_with_tester() -> (http_api::state::AppState, Uuid, Uuid) {
-    let (state, tenant) = http_api::test_support::minimal_state().await;
+    let (state, _tenant, team) = http_api::test_support::minimal_state().await;
     let user = tester_user_id(state.db.conn()).await;
-    (state, tenant, user)
+    (state, team, user)
 }
 
 /// 创建 route-demo skill 并返回 id（复用合法 frontmatter；失败即 panic 呈现）。
-async fn create_route_demo(state: &http_api::state::AppState, user: Uuid) -> Uuid {
+async fn create_route_demo(state: &http_api::state::AppState, team: Uuid, user: Uuid) -> Uuid {
     let resp = post_skill(
         state,
+        team,
         user,
         serde_json::json!({ "slug": "route-demo", "content": valid_skill_md() }),
     )

@@ -90,7 +90,7 @@ async fn store_and_read_roundtrip_with_key_layout() {
     );
     assert!(!key.contains(' '), "文件名安全化后不含空白");
     let (bytes, mime) = svc
-        .read(tenant, owner, false, id)
+        .read(owner, false, id)
         .await
         .unwrap_or_else(|e| panic!("代理读失败: {e}"));
     assert_eq!(bytes, png);
@@ -125,20 +125,50 @@ async fn read_denies_other_user_without_admin() {
     let id = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("id 解析失败: {e}"));
     let other = Uuid::now_v7();
     assert!(
-        svc.read(tenant, other, false, id).await.is_err(),
+        svc.read(other, false, id).await.is_err(),
         "非属主非管理员拒绝"
     );
-    assert!(
-        svc.read(tenant, other, true, id).await.is_ok(),
-        "管理员代读允许"
-    );
+    assert!(svc.read(other, true, id).await.is_ok(), "管理员代读允许");
 }
 
 #[tokio::test]
 async fn store_with_session_mounts_and_delete_roundtrips() {
     // 挂载 None 成功（FK 链路）+ delete 行先删后对象删（读回 NotFound）
     let (svc, tenant, owner, db, team) = setup_full().await;
-    // FK 父行 sessions：挂载 None 的归属链路
+    // FK 父行 projects（必选语义）+ sessions：挂载链路
+    let project_id = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    db_entities::projects::ActiveModel {
+        id: sea_orm::Set(project_id),
+        tenant_id: sea_orm::Set(tenant),
+        team_id: sea_orm::Set(team),
+        name: sea_orm::Set("默认项目".into()),
+        description: sea_orm::Set(None),
+        created_by: sea_orm::Set(owner),
+        archived_at: sea_orm::Set(None),
+        created_at: sea_orm::Set(now),
+        updated_at: sea_orm::Set(now),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 projects 行失败: {e}"));
+    let provider_id = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: sea_orm::Set(provider_id),
+        tenant_id: sea_orm::Set(tenant),
+        team_id: sea_orm::Set(team),
+        name: sea_orm::Set("artifact-bridge-provider".into()),
+        protocol: sea_orm::Set(1),
+        base_url: sea_orm::Set("https://example.invalid/v1".into()),
+        api_key_enc: sea_orm::Set(None),
+        key_suffix: sea_orm::Set(None),
+        enabled: sea_orm::Set(true),
+        owner_user_id: sea_orm::Set(owner),
+        visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 llm_providers 行失败: {e}"));
     let session_id = Uuid::now_v7();
     db_entities::sessions::ActiveModel {
         id: sea_orm::Set(session_id),
@@ -146,6 +176,8 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
         owner_user_id: sea_orm::Set(owner),
         team_id: sea_orm::Set(team),
         visibility: sea_orm::Set(2),
+        project_id: sea_orm::Set(project_id),
+        provider_id: sea_orm::Set(provider_id),
         title: sea_orm::Set(Some("挂载目标".into())),
         model_id: sea_orm::Set(None),
         settings: sea_orm::Set(None),
@@ -173,7 +205,7 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
     assert_eq!(ack.mime, "application/pdf");
     let aid = uuid::Uuid::parse_str(&ack.id).unwrap_or_else(|e| panic!("ack.id 非法: {e}"));
     let (bytes, mime) = svc
-        .read(tenant, owner, false, aid)
+        .read(owner, false, aid)
         .await
         .unwrap_or_else(|e| panic!("代理读失败: {e}"));
     assert_eq!(bytes, b"%PDF-1.4 fake");
@@ -182,7 +214,7 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
         .await
         .unwrap_or_else(|e| panic!("删除失败: {e}"));
     assert!(
-        svc.read(tenant, owner, false, aid).await.is_err(),
+        svc.read(owner, false, aid).await.is_err(),
         "删除后读应 NotFound"
     );
     // 二次删除同 id → NotFound（幂等语义一致）
@@ -217,7 +249,7 @@ async fn capture_workspace_file_stores_and_sanitizes() {
     // attachments 行已落（read 路径可回读）
     let aid = uuid::Uuid::parse_str(&ack.id).unwrap_or_default();
     let (bytes, _mime) = svc
-        .read(tenant, owner, false, aid)
+        .read(owner, false, aid)
         .await
         .unwrap_or_else(|e| panic!("回读失败: {e}"));
     assert_eq!(bytes, "# 产物标题\n正文".as_bytes());

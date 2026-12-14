@@ -10,7 +10,7 @@
 // 平台菜单按 isAdmin 映射」的最小 Me，待后端升级后自动走 MeDto 分支。
 import { useCallback, useSyncExternalStore } from 'react';
 import { useApi, type ApiClient } from '@/api/context';
-import type { MeDto, MeTeam, MeTenant } from '@/api/types/org';
+import type { MeDto, MeTeam, MeTenant } from '@/api/types';
 import { tokenStore } from '@/auth/tokenStore';
 
 export type Me = MeDto;
