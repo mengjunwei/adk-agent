@@ -5,7 +5,7 @@
 // 门控：project:read / project:manage。恢复端点后端 V1 未提供——如实不做恢复操作。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Empty, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { ProjectDto } from '@/api/types';
@@ -226,10 +226,15 @@ export function ProjectsPage() {
           }
           right={
             <>
-              <label className="flex items-center gap-1.5 text-xs text-[var(--muted)]">
-                <input type="checkbox" checked={showArchived} onChange={(e) => { setShowArchived(e.target.checked); pager.reset(); }} />
+              <Checkbox
+                checked={showArchived}
+                onChange={(e) => {
+                  setShowArchived(e.target.checked);
+                  pager.reset();
+                }}
+              >
                 含已归档
-              </label>
+              </Checkbox>
               <RequirePerm code="project:manage" scope="team">
                 <Button type="primary" onClick={() => setCreating(true)}>
                   新建项目

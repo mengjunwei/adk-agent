@@ -8,7 +8,7 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import { FeedbackBinder, resetFeedback } from '@/feedback';
-import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, pickSelectOption, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 
 function renderPage(client: unknown) {
   return render(
@@ -141,7 +141,7 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     await userEvent.click(screen.getAllByRole('button', { name: '移除授权' })[0]!);
     await waitFor(() => expect(removeProviderGrant).toHaveBeenCalledWith('tm-1', 'pv-1', 'u-2', 'viewer'));
     // 显式切换可见性（dirty-gate：只有用户切换过的值才随保存下发）
-    await userEvent.selectOptions(screen.getByLabelText('可见性'), '2');
+    await pickSelectOption('可见性', '私有');
     // 保存：PATCH + 可见性切换随保存下发（关弹窗）
     await userEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => expect(updateProvider).toHaveBeenCalled());
@@ -168,7 +168,7 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     renderPage({ ...baseClient(), updateProvider, setProviderVisibility });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '编辑' }).length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]!);
-    await userEvent.selectOptions(screen.getByLabelText('可见性'), '2');
+    await pickSelectOption('可见性', '私有');
     await userEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => expect(setProviderVisibility).toHaveBeenCalledWith('tm-1', 'pv-1', 2));
   });

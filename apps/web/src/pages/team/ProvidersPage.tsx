@@ -6,7 +6,7 @@
 // 批5-1 表单内原生 select/textarea/checkbox 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Empty, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { GrantDto, ModelCapabilities, ModelDto, ProviderDto } from '@/api/types';
@@ -493,10 +493,17 @@ export function ProvidersPage() {
         <Input id="provider-name" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="例如：OpenRouter" />
       </Field>
       <Field label="协议" htmlFor="provider-protocol">
-        <select id="provider-protocol" className="form-control" value={form.protocol} onChange={(e) => setForm((f) => ({ ...f, protocol: Number(e.target.value) }))}>
-          <option value={1}>OpenAI 兼容</option>
-          <option value={2}>Anthropic</option>
-        </select>
+        <Select
+          id="provider-protocol"
+          className="w-full"
+          virtual={false}
+          value={form.protocol}
+          onChange={(v) => setForm((f) => ({ ...f, protocol: v }))}
+          options={[
+            { value: 1, label: 'OpenAI 兼容' },
+            { value: 2, label: 'Anthropic' },
+          ]}
+        />
       </Field>
       <Field label="Base URL" htmlFor="provider-baseurl" hint="例如：https://openrouter.ai/api/v1">
         <Input id="provider-baseurl" className="font-mono text-xs" value={form.baseUrl} onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))} />
@@ -508,10 +515,9 @@ export function ProvidersPage() {
       >
         <Input id="provider-apikey" type="password" className="font-mono text-xs" value={form.apiKey} onChange={(e) => setForm((f) => ({ ...f, apiKey: e.target.value }))} placeholder={editing != null ? '留空不变更' : 'sk-…'} />
       </Field>
-      <label className="flex items-center gap-2 text-sm text-[var(--text)]">
-        <input type="checkbox" checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))} />
+      <Checkbox checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}>
         创建即启用
-      </label>
+      </Checkbox>
     </div>
   );
 
@@ -519,18 +525,20 @@ export function ProvidersPage() {
     <div className="space-y-3 border-t border-[var(--border)] pt-4">
       <div className="text-[13px] font-semibold text-[var(--text-h)]">共享与可见性</div>
       <Field label="可见性" htmlFor="provider-visibility" hint="团队可见 = 团队成员按 provider:read 可查看；私有 = 仅属主与被授权者。">
-        <select
+        <Select
           id="provider-visibility"
-          className="form-control"
+          className="w-full"
+          virtual={false}
           value={visibility}
-          onChange={(e) => {
-            setVisibility(Number(e.target.value) === 2 ? 2 : 1);
+          onChange={(v) => {
+            setVisibility(v === 2 ? 2 : 1);
             setVisibilityDirty(true);
           }}
-        >
-          <option value={1}>团队可见</option>
-          <option value={2}>私有</option>
-        </select>
+          options={[
+            { value: 1, label: '团队可见' },
+            { value: 2, label: '私有' },
+          ]}
+        />
       </Field>
       <div className="text-[13px] font-semibold text-[var(--text-h)]">成员授权（{grants.length}）</div>
       <div className="space-y-1">
@@ -566,10 +574,17 @@ export function ProvidersPage() {
         />
       </Field>
       <div className="flex items-center gap-2">
-        <select className="form-control w-auto" value={grantRelation} onChange={(e) => setGrantRelation(e.target.value === 'editor' ? 'editor' : 'viewer')} aria-label="授权级别">
-          <option value="viewer">viewer（可查看）</option>
-          <option value="editor">editor（可编辑）</option>
-        </select>
+        <Select
+          aria-label="授权级别"
+          className="w-44"
+          virtual={false}
+          value={grantRelation}
+          onChange={(v) => setGrantRelation(v === 'editor' ? 'editor' : 'viewer')}
+          options={[
+            { value: 'viewer', label: 'viewer（可查看）' },
+            { value: 'editor', label: 'editor（可编辑）' },
+          ]}
+        />
         <Button disabled={!grantTarget} onClick={() => void addGrant()}>
           添加授权
         </Button>
@@ -848,30 +863,15 @@ export function ProvidersPage() {
               </Field>
             </div>
             <div className="flex flex-wrap items-center gap-4 text-sm text-[var(--text)]">
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={modelForm.thinking}
-                  onChange={(e) => setModelForm((f) => ({ ...f, thinking: e.target.checked }))}
-                />
+              <Checkbox checked={modelForm.thinking} onChange={(e) => setModelForm((f) => ({ ...f, thinking: e.target.checked }))}>
                 思考
-              </label>
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={modelForm.vision}
-                  onChange={(e) => setModelForm((f) => ({ ...f, vision: e.target.checked }))}
-                />
+              </Checkbox>
+              <Checkbox checked={modelForm.vision} onChange={(e) => setModelForm((f) => ({ ...f, vision: e.target.checked }))}>
                 视觉
-              </label>
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={modelForm.isDefault}
-                  onChange={(e) => setModelForm((f) => ({ ...f, isDefault: e.target.checked }))}
-                />
+              </Checkbox>
+              <Checkbox checked={modelForm.isDefault} onChange={(e) => setModelForm((f) => ({ ...f, isDefault: e.target.checked }))}>
                 设为默认锚
-              </label>
+              </Checkbox>
             </div>
             <Field label="用途标签（受控四值，词表外后端 1001）">
               <div className="flex flex-wrap gap-1.5">

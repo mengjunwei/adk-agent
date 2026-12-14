@@ -6,7 +6,7 @@
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { PermItemDto, RoleDto } from '@/api/types';
@@ -376,12 +376,13 @@ export function RolesPage() {
             </Field>
           </div>
           <Field label="级别" htmlFor="role-scope" hint="团队级角色只能勾选团队作用域的权限码。">
-            <select
+            <Select
               id="role-scope"
-              className="form-control"
+              className="w-full"
+              virtual={false}
               value={scope}
-              onChange={(e) => {
-                const next = Number(e.target.value) === 2 ? 2 : 1;
+              onChange={(v) => {
+                const next = v === 2 ? 2 : 1;
                 setScope(next === 2 ? 2 : 1);
                 if (next === 2) {
                   // 切到团队级：清掉已勾的租户码
@@ -395,10 +396,11 @@ export function RolesPage() {
                   });
                 }
               }}
-            >
-              <option value={1}>租户级</option>
-              <option value={2}>团队级</option>
-            </select>
+              options={[
+                { value: 1, label: '租户级' },
+                { value: 2, label: '团队级' },
+              ]}
+            />
           </Field>
           {permTreeField(scope, checked, setChecked)}
         </div>

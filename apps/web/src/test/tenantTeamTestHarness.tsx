@@ -1,12 +1,21 @@
 // 组织管理页测试夹具：授权 me 上下文装载 + 路由包装（useParams 页面共用）。
 // 批5-1：toast 容器改 antd（App 上下文 + FeedbackBinder 绑桥，@/feedback）。
-import { render } from '@testing-library/react';
+// 批5-2：共享 pickSelectOption（antd Select 点选，等价原生 selectOptions 语义）。
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import { ApiClient, ApiClientProvider } from '@/api/context';
 import { FeedbackBinder, resetFeedback } from '@/feedback';
 
 export { resetFeedback };
+
+/** antd Select 点选（jsdom）：mouseDown 开下拉 → 点选项文本（label=可见文案）。
+ * 点击用 fireEvent（下拉 motion prepare 期 pointer-events:none 会拒 userEvent 指针）。 */
+export async function pickSelectOption(label: string | RegExp, optionText: string): Promise<void> {
+  fireEvent.mouseDown(screen.getByLabelText(label).closest('.ant-select-selector')!);
+  const option = await screen.findByText(optionText, { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
+  fireEvent.click(option.closest('.ant-select-item-option') ?? option);
+}
 import { clearMe, fetchMe } from '@/auth/meStore';
 import type { Me } from '@/auth/meStore';
 

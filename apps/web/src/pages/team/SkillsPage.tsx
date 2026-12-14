@@ -332,7 +332,7 @@ export function SkillsPage() {
             <Input id="skill-slug" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="例如：review-helper" />
           </Field>
           <Field label="内容（.md 全文）" htmlFor="skill-content" hint="frontmatter + body；创建后可经行点击查看/编辑。">
-            <textarea id="skill-content" className="form-control min-h-48 font-mono text-xs" value={content} onChange={(e) => setContent(e.target.value)} placeholder={'---\nname: review-helper\ndescription: …\n---\n\n正文…'} />
+            <Input.TextArea id="skill-content" className="!min-h-48 font-mono text-xs" rows={10} value={content} onChange={(e) => setContent(e.target.value)} placeholder={'---\nname: review-helper\ndescription: …\n---\n\n正文…'} />
           </Field>
         </div>
       </Modal>

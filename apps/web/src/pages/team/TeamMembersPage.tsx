@@ -5,7 +5,7 @@
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types';
@@ -310,14 +310,15 @@ export function TeamMembersPage() {
             />
           </Field>
           <Field label="团队角色" htmlFor="team-member-role">
-            <select id="team-member-role" className="form-control" value={roleId} onChange={(e) => setRoleId(e.target.value)}>
-              <option value="">选择团队级角色…</option>
-              {teamRoles.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name || r.code}
-                </option>
-              ))}
-            </select>
+            <Select
+              id="team-member-role"
+              className="w-full"
+              virtual={false}
+              placeholder="选择团队级角色…"
+              value={roleId || undefined}
+              onChange={(v: string) => setRoleId(v)}
+              options={teamRoles.map((r) => ({ value: r.id, label: r.name || r.code }))}
+            />
           </Field>
         </div>
       </Modal>
@@ -339,14 +340,15 @@ export function TeamMembersPage() {
             调整「{roleEditing?.displayName || roleEditing?.username}」在当前团队的角色。
           </p>
           <Field label="团队角色" htmlFor="team-member-role-edit">
-            <select id="team-member-role-edit" className="form-control" value={editRoleId} onChange={(e) => setEditRoleId(e.target.value)}>
-              <option value="">选择团队级角色…</option>
-              {teamRoles.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name || r.code}
-                </option>
-              ))}
-            </select>
+            <Select
+              id="team-member-role-edit"
+              className="w-full"
+              virtual={false}
+              placeholder="选择团队级角色…"
+              value={editRoleId || undefined}
+              onChange={(v: string) => setEditRoleId(v)}
+              options={teamRoles.map((r) => ({ value: r.id, label: r.name || r.code }))}
+            />
           </Field>
         </div>
       </Modal>

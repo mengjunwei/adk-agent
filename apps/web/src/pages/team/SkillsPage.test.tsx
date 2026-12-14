@@ -111,6 +111,8 @@ describe('SkillsPage（FE2 · 团队强绑定）', () => {
       updateSkill,
     });
     await waitFor(() => expect(screen.getByRole('button', { name: '停用' })).toBeInTheDocument());
+    // 批5-2 加固（DevOps b51 偶发同族：Table loading 期 pointer-events:none 拒点）
+    await waitFor(() => expect(screen.getByRole('button', { name: '停用' })).toBeEnabled());
     await userEvent.click(screen.getByRole('button', { name: '停用' }));
     await waitFor(() => expect(updateSkill).toHaveBeenCalledWith('tm-1', 'sk-1', { enabled: false }));
   });
@@ -140,6 +142,8 @@ describe('SkillsPage（FE2 · 团队强绑定）', () => {
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    // 批5-2 加固（DevOps b51 偶发记账）：等确认钮退出 loading/禁用态再点（Table loading 竞态防护）
+    await waitFor(() => expect(screen.getByRole('button', { name: '确认删除' })).toBeEnabled());
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteSkill).toHaveBeenCalledWith('tm-1', 'sk-1'));
     expect(await screen.findAllByText(/内置 Skill 不可删除/)).not.toHaveLength(0);

@@ -3,7 +3,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantMembersPage } from '@/pages/tenant/TenantMembersPage';
-import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, orgError, pickSelectOption, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/members', route: '/tenants/t-1/members' };
@@ -61,7 +61,7 @@ describe('TenantMembersPage', () => {
     await userEvent.click(screen.getAllByText('添加成员')[0]!);
     await userEvent.type(screen.getByLabelText('用户名'), 'bob');
     await userEvent.type(screen.getByLabelText('初始密码'), 'pw-123456');
-    await userEvent.selectOptions(screen.getByLabelText('角色'), 'tenant_member');
+    await pickSelectOption('角色', '租户成员');
     await userEvent.click(screen.getByRole('button', { name: '添加' }));
     await waitFor(() =>
       expect(addTenantMember).toHaveBeenCalledWith('t-1', {
@@ -89,7 +89,7 @@ describe('TenantMembersPage', () => {
     });
     await waitFor(() => expect(screen.getByRole('button', { name: '改角色' })).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '改角色' }));
-    await userEvent.selectOptions(screen.getByLabelText('角色'), 'tenant_member');
+    await pickSelectOption('角色', '租户成员');
     await userEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => {
       // 错误条可读呈现（批5-1 antd Alert 断言面重写，按内容匹配）

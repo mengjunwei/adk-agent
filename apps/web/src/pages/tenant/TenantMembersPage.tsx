@@ -6,7 +6,7 @@
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types';
@@ -310,14 +310,15 @@ export function TenantMembersPage() {
             <Input id="member-display" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
           </Field>
           <Field label="角色" htmlFor="member-role">
-            <select id="member-role" className="form-control" value={roleCode} onChange={(e) => setRoleCode(e.target.value)}>
-              <option value="">选择租户级角色…</option>
-              {tenantRoles.map((r) => (
-                <option key={r.id} value={r.code}>
-                  {r.name || r.code}
-                </option>
-              ))}
-            </select>
+            <Select
+              id="member-role"
+              className="w-full"
+              virtual={false}
+              placeholder="选择租户级角色…"
+              value={roleCode || undefined}
+              onChange={(v: string) => setRoleCode(v)}
+              options={tenantRoles.map((r) => ({ value: r.code, label: r.name || r.code }))}
+            />
           </Field>
         </div>
       </Modal>
@@ -339,14 +340,15 @@ export function TenantMembersPage() {
             调整「{roleEditing?.displayName || roleEditing?.username}」在当前租户的角色。
           </p>
           <Field label="角色" htmlFor="member-role-edit">
-            <select id="member-role-edit" className="form-control" value={editRoleCode} onChange={(e) => setEditRoleCode(e.target.value)}>
-              <option value="">选择租户级角色…</option>
-              {tenantRoles.map((r) => (
-                <option key={r.id} value={r.code}>
-                  {r.name || r.code}
-                </option>
-              ))}
-            </select>
+            <Select
+              id="member-role-edit"
+              className="w-full"
+              virtual={false}
+              placeholder="选择租户级角色…"
+              value={editRoleCode || undefined}
+              onChange={(v: string) => setEditRoleCode(v)}
+              options={tenantRoles.map((r) => ({ value: r.code, label: r.name || r.code }))}
+            />
           </Field>
         </div>
       </Modal>

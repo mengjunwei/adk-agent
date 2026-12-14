@@ -5,7 +5,7 @@
 // 管理员保护——服务端消息透出。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Empty, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { AccountDto } from '@/api/types';
@@ -340,10 +340,9 @@ export function AccountsPage() {
           <Field label="重置密码" htmlFor="account-edit-password" hint="留空表示不修改；至少 8 位。">
             <Input id="account-edit-password" type="password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} />
           </Field>
-          <label className="flex items-center gap-2 text-sm text-[var(--text)]">
-            <input type="checkbox" checked={editAdmin} onChange={(e) => setEditAdmin(e.target.checked)} />
+          <Checkbox checked={editAdmin} onChange={(e) => setEditAdmin(e.target.checked)}>
             平台管理员（最后一位管理员不可取消，4704）
-          </label>
+          </Checkbox>
         </div>
       </Modal>
 

@@ -3,7 +3,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RolesPage } from '@/pages/tenant/RolesPage';
-import { makeMeFixture, orgError, renderPage, resetMe, resetFeedback, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, orgError, pickSelectOption, renderPage, resetMe, resetFeedback, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/roles', route: '/tenants/t-1/roles' };
@@ -102,7 +102,7 @@ describe('RolesPage', () => {
     });
     await waitFor(() => expect(screen.getAllByText('新建角色').length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByText('新建角色')[0]!);
-    await userEvent.selectOptions(screen.getByLabelText('级别'), '2');
+    await pickSelectOption('级别', '团队级');
     // FE1b PermCheckTree（scope→kind 分组树）：切团队级后租户分区整体消失，仅团队分区在
     expect(screen.queryByText('租户权限 · 菜单权限')).toBeNull();
     const teamMenuField = screen.getByText('团队权限 · 菜单权限').closest('label')?.parentElement as HTMLElement;

@@ -5,7 +5,7 @@
 // 批5-1 表单内原生 select/textarea 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Empty, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { McpServerDto } from '@/api/types';
@@ -318,16 +318,18 @@ export function McpServersPage() {
         />
       </Field>
       <Field label="传输" htmlFor="mcp-transport">
-        <select
+        <Select
           id="mcp-transport"
-          className="form-control"
+          className="w-full"
+          virtual={false}
           value={form.transport}
-          onChange={(e) => setForm((f) => ({ ...f, transport: Number(e.target.value) }))}
-        >
-          <option value={1}>stdio</option>
-          <option value={2}>sse</option>
-          <option value={3}>http</option>
-        </select>
+          onChange={(v) => setForm((f) => ({ ...f, transport: v }))}
+          options={[
+            { value: 1, label: 'stdio' },
+            { value: 2, label: 'sse' },
+            { value: 3, label: 'http' },
+          ]}
+        />
       </Field>
       {form.transport === 1 ? (
         <Field label="启动命令" htmlFor="mcp-command" hint="例如：npx -y @modelcontextprotocol/server-filesystem /path">
@@ -339,18 +341,17 @@ export function McpServersPage() {
         </Field>
       )}
       <Field label="参数（每行一条）" htmlFor="mcp-args">
-        <textarea id="mcp-args" className="form-control min-h-16 font-mono text-xs" value={form.args} onChange={(e) => setForm((f) => ({ ...f, args: e.target.value }))} />
+        <Input.TextArea id="mcp-args" className="!min-h-16 font-mono text-xs" rows={3} value={form.args} onChange={(e) => setForm((f) => ({ ...f, args: e.target.value }))} />
       </Field>
       <Field label="环境变量（每行 KEY=value）" htmlFor="mcp-env" hint={editing != null ? '编辑时留空 = 不变更既有值（服务端掩码存储，不可回读）。' : '服务端掩码存储，列表只显示条数。'}>
-        <textarea id="mcp-env" className="form-control min-h-16 font-mono text-xs" value={form.env} onChange={(e) => setForm((f) => ({ ...f, env: e.target.value }))} placeholder="API_KEY=sk-…" />
+        <Input.TextArea id="mcp-env" className="!min-h-16 font-mono text-xs" rows={3} value={form.env} onChange={(e) => setForm((f) => ({ ...f, env: e.target.value }))} placeholder="API_KEY=sk-…" />
       </Field>
       <Field label="请求头（每行 Key=value）" htmlFor="mcp-headers" hint={editing != null ? '编辑时留空 = 不变更既有值。' : undefined}>
-        <textarea id="mcp-headers" className="form-control min-h-16 font-mono text-xs" value={form.headers} onChange={(e) => setForm((f) => ({ ...f, headers: e.target.value }))} />
+        <Input.TextArea id="mcp-headers" className="!min-h-16 font-mono text-xs" rows={3} value={form.headers} onChange={(e) => setForm((f) => ({ ...f, headers: e.target.value }))} />
       </Field>
-      <label className="flex items-center gap-2 text-sm text-[var(--text)]">
-        <input type="checkbox" checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))} />
+      <Checkbox checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}>
         创建即启用
-      </label>
+      </Checkbox>
     </div>
   );
 

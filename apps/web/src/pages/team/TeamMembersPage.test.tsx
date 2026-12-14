@@ -1,9 +1,9 @@
 // TeamMembersPage：列表 + 添加（本租户成员）+ 改角色 + 4705 保护可读 + 门控（A1 Task 5.2）。
-import { screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
-import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, orgError, pickSelectOption, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/teams/:teamId/members', route: '/teams/tm-1/members' };
@@ -73,13 +73,11 @@ describe('TeamMembersPage', () => {
     await userEvent.click(screen.getAllByText('添加成员')[0]!);
     // 候选清单来自租户成员列表（UserSelector：搜索 + exclude 已在团成员，FE2 people 面板模式）
     await userEvent.click(screen.getByRole('button', { name: /鲍勃/ }));
-    // 团队角色下拉只含团队级（r-1/r-2，不含租户级 tenant_admin）
-    const roleOptions = Array.from((screen.getByLabelText('团队角色') as HTMLSelectElement).options).map(
-      (o) => o.value,
-    );
-    expect(roleOptions).toContain('r-1');
-    expect(roleOptions).not.toContain('r-3');
-    await userEvent.selectOptions(screen.getByLabelText('团队角色'), 'r-2');
+    // 团队角色下拉只含团队级（r-1/r-2，不含租户级 tenant_admin）——antd 开下拉按可见文案断言
+    fireEvent.mouseDown(screen.getByLabelText('团队角色').closest('.ant-select-selector')!);
+    expect(await screen.findByText('团队管理员', { selector: '.ant-select-item-option-content' })).toBeInTheDocument();
+    expect(screen.queryByText('租户管理员', { selector: '.ant-select-item-option-content' })).toBeNull();
+    await pickSelectOption('团队角色', '团队成员');
     await userEvent.click(screen.getByRole('button', { name: '添加' }));
     await waitFor(() => expect(addTeamMember).toHaveBeenCalledWith('tm-1', { userId: 'u-b', roleId: 'r-2' }));
   });
@@ -99,7 +97,7 @@ describe('TeamMembersPage', () => {
     await waitFor(() => expect(screen.getAllByText('添加成员').length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByText('添加成员')[0]!);
     await userEvent.click(screen.getByRole('button', { name: /鲍勃/ }));
-    await userEvent.selectOptions(screen.getByLabelText('团队角色'), 'r-2');
+    await pickSelectOption('团队角色', '团队成员');
     await userEvent.click(screen.getByRole('button', { name: '添加' }));
     await waitFor(() => {
       // 错误条可读呈现（批5-1 antd Alert 断言面重写，按内容匹配）
