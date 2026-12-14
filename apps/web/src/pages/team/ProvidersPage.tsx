@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { useApi } from '@/api/context';
-import type { GrantDto, ModelDto, ProviderDto } from '@/api/types';
+import type { GrantDto, ModelCapabilities, ModelDto, ProviderDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { ErrorBanner, Field, Modal } from '@/components/ui';
@@ -269,17 +269,21 @@ export function ProvidersPage() {
     }
     setSubmitting(true);
     try {
+      // wire JSON 走 number（serde u64 接受 JSON number；生成物类型标 bigint 是 ts-rs
+      // 映射口径，运行时BigInt实例进 JSON.stringify 会炸「Do not know how to serialize
+      // a BigInt」——QA-DEF-P2-02 修复点），非法输入回落 0
+      const caps = {
+        contextWindow: Number.isFinite(cw) && cw > 0 ? cw : 0,
+        thinking: modelForm.thinking,
+        vision: modelForm.vision,
+        maxOutput: Number.isFinite(mo) && mo > 0 ? mo : 0,
+        tags: modelForm.tags,
+      } as unknown as ModelCapabilities;
       const body = {
         providerId: editing.id,
         modelKey: modelForm.modelKey.trim(),
         displayName: modelForm.displayName.trim(),
-        capabilities: {
-          contextWindow: BigInt(Number.isFinite(cw) && cw > 0 ? cw : 0),
-          thinking: modelForm.thinking,
-          vision: modelForm.vision,
-          maxOutput: BigInt(Number.isFinite(mo) && mo > 0 ? mo : 0),
-          tags: modelForm.tags,
-        },
+        capabilities: caps,
         isDefault: modelForm.isDefault,
       };
       if (modelForm.id) {

@@ -146,7 +146,10 @@ impl SessionService {
         q = q.filter(sea_orm::sea_query::Expr::cust(
             "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
         ));
-        if let Some(before) = before_last_active {
+        // 空串游标归一化（QA-DEF-P2-03，owner 实测侧栏首屏 1001 死屏）：前端首屏固定
+        // 携带 `before=`（FE1 起的翻页契约形态，cursor 初值 ''），query 层空值反序列化为
+        // Some("")——按「无游标 = 首页」语义归一为 None，非空串才进 RFC3339 校验。
+        if let Some(before) = before_last_active.filter(|s| !s.is_empty()) {
             let t = chrono::DateTime::parse_from_rfc3339(&before)
                 .map_err(|_| AppError::Invalid("before 游标非 RFC3339".into()))?
                 .with_timezone(&chrono::Utc);

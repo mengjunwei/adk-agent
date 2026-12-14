@@ -168,6 +168,39 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     await waitFor(() => expect(setProviderVisibility).toHaveBeenCalledWith('tm-1', 'pv-1', 2));
   });
 
+  it('模型创建 BigInt 序列化格（QA-DEF-P2-02 回归）：大数值 contextWindow 以 JSON number 上行', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const createModel = vi.fn().mockResolvedValue({ id: 'md-new' });
+    const listModels = vi.fn().mockResolvedValue([]);
+    renderPage({
+      ...baseClient(),
+      listModels,
+      createModel,
+    });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '模型' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '模型' })[0]!);
+    // 新建模型表单（弹窗内新建区）：大数值路径（1000000 超 Number 安全直观域边缘的常见值）
+    await userEvent.type(screen.getByLabelText('modelKey'), 'glm-5.3-flash');
+    await userEvent.type(screen.getByLabelText('显示名'), 'GLM 5.3 Flash');
+    const ctxInput = screen.getByLabelText('上下文窗口') as HTMLInputElement;
+    await userEvent.clear(ctxInput);
+    await userEvent.type(ctxInput, '1000000');
+    const maxoutInput = screen.getByLabelText('最大输出') as HTMLInputElement;
+    await userEvent.clear(maxoutInput);
+    await userEvent.type(maxoutInput, '8192');
+    await userEvent.click(screen.getByRole('button', { name: '创建模型' }));
+    await waitFor(() => expect(createModel).toHaveBeenCalledTimes(1));
+    const payload = createModel.mock.calls[0]?.[1] as { capabilities: { contextWindow: unknown; maxOutput: unknown } };
+    // 核心断言：capability 数值为 JSON number（非 BigInt 实例——BigInt 进 JSON.stringify 即炸）
+    expect(typeof payload.capabilities.contextWindow).toBe('number');
+    expect(payload.capabilities.contextWindow).toBe(1000000);
+    expect(typeof payload.capabilities.maxOutput).toBe('number');
+    expect(payload.capabilities.maxOutput).toBe(8192);
+    // 全 payload 可 JSON 序列化（回归 QA-DEF-P2-02 的炸点原样复现路径）
+    expect(() => JSON.stringify(createModel.mock.calls[0]?.[1])).not.toThrow();
+    expect(await screen.findByTestId('toast-success')).toHaveTextContent('已创建');
+  });
+
   it('删除流：ConfirmDialog 确认后调 deleteProvider', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
     const deleteProvider = vi.fn().mockResolvedValue(undefined);

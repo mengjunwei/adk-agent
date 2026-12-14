@@ -125,3 +125,8 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **修复**：projects_migration_test.rs 死码面清理——R-A 空库重写后遗留的存量租户夹具（seeded_org_rbac_db + exec_sql + 5 常量 + 冗余 import）与空转 stub 断言环（role_perms/builtin_expect 调用后 `let _ =` 丢弃、断言零效力）一并删除；头注释改 R-A 空库口径（builtin 补码断言归 authz perms_test 33 码集覆盖）。
 - **复验（无管道直读）**：fmt --check EXIT=0 / clippy --workspace --all-targets -D warnings EXIT=0 / check EXIT=0 / db-migration 族测试 EXIT=0（projects_migration 3/0、org 5/0、goals 3/0、migration 6/0、version 2/0）。
 - **Gate3 口径**：DevOps g3 唯一失败 = shell_standing 已登记偶发，其单跑复核 recheck2 ok 1/0 在案——按预案不判失败；全量 ws-test 复跑（FINAL2）在途。
+
+## E2E 实操期双缺陷诊断与修复（20261214-175603 落盘）
+
+- **缺陷①（QA-DEF-P2-03，后端，已修）**：侧栏首屏死屏「无权限访问该团队资源」——根因=前端首屏固定携带空串游标 `before=`（FE1 起翻页契约形态），`list_for_team` 严格 RFC3339 校验拒空串 → 1001；老路径 `list()` 空串静默首页（不对称即回归源）。本地 curl 对运行中 server 实测复现（1001）。修复：空串归一化 None（无游标=首页），非空非法游标保持 400（实测 400 口径不变）；projects_route_test 增 3 断言回归格；session+http-api clippy EXIT=0 / 族测试 EXIT=0（直读）。生效需 server 重建重启。
+- **缺陷②（401 出话，owner 侧配置数据，应用链路无缺陷）**：E2E 库实测——报错会话绑定供应商 `cccccc`（protocol=2 Anthropic → open.bigmodel.cn/api/anthropic 智谱兼容端点），API Key 字段填的是**端点 URL**（key_suffix=「ropic」=「anthropic」尾部实锤）；模型 key=`glm-5.3-falsh`（flash 手误）。链路核对：api_key_enc 解密 → Anthropic 客户端 x-api-key → 请求到达智谱 → 网关拒 token 返回中文 401（智谱标准文案）。owner 侧两步：改真实智谱 API Key + modelKey 改 glm-5.3-flash。本地代理路线（protocol=1 + egress 拦私网）仍待 a/b/c 决策。

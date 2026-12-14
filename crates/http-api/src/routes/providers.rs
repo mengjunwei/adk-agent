@@ -379,14 +379,70 @@ async fn probe_provider_models(
         .json()
         .await
         .map_err(|e| util::AppError::Upstream(format!("模型列表解析失败：{e}")))?;
-    Ok(v["data"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default())
+    parse_models_payload(&v)
+}
+
+/// 模型列表载荷解析（QA-DEF-P2-04：探针假绿根治）。智谱系网关把鉴权失败包进
+/// HTTP 200 信封（实测 `{"code":401,"msg":"令牌已过期或验证不正确","success":false}`
+/// ——dummy key 双端点双头复现实锤）——只看 HTTP status 会 ok:true 假绿，与出话
+/// 路径 401 分歧。判据：无 `data` 数组即按业务错误折叠（官方 Anthropic/OpenAI
+/// 形态恒有 data；信封形态透出 msg），有 data 才提取模型 id 列表。
+fn parse_models_payload(v: &serde_json::Value) -> util::AppResult<Vec<String>> {
+    let Some(arr) = v["data"].as_array() else {
+        let msg = v["msg"]
+            .as_str()
+            .or_else(|| v["error"]["message"].as_str())
+            .unwrap_or("响应缺 models data（业务错误信封）");
+        return Err(util::AppError::Upstream(format!(
+            "provider 返回业务错误：{msg}"
+        )));
+    };
+    Ok(arr
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+        .collect())
+}
+
+#[cfg(test)]
+mod probe_payload_tests {
+    use super::parse_models_payload;
+
+    /// 智谱 200 信封鉴权失败（owner 实测假绿形态）→ 必须折叠为 Upstream 错误
+    #[test]
+    fn zhipu_envelope_auth_failure_is_not_ok() {
+        let v = serde_json::json!({
+            "code": 401, "msg": "令牌已过期或验证不正确", "success": false
+        });
+        let err = match parse_models_payload(&v) {
+            Err(e) => e,
+            Ok(ids) => panic!("应为业务错误信封，实得 {ids:?}"),
+        };
+        assert!(
+            matches!(err, util::AppError::Upstream(ref m) if m.contains("令牌已过期或验证不正确")),
+            "{err}"
+        );
+    }
+
+    /// 官方形态（Anthropic/OpenAI data 数组）→ 正常提取
+    #[test]
+    fn official_data_array_extracts_ids() {
+        let v = serde_json::json!({ "data": [{"id": "glm-5.3-flash"}, {"id": "m2"}] });
+        let ids = match parse_models_payload(&v) {
+            Ok(ids) => ids,
+            Err(e) => panic!("官方形态应正常提取，实得 {e}"),
+        };
+        assert_eq!(ids, vec!["glm-5.3-flash".to_string(), "m2".to_string()]);
+    }
+
+    /// 有效 key + 零模型（data 空数组）→ ok 且空列表
+    #[test]
+    fn empty_data_is_ok_empty() {
+        let v = serde_json::json!({ "data": [] });
+        assert!(
+            matches!(parse_models_payload(&v), Ok(ref ids) if ids.is_empty()),
+            "data 空数组应为 ok 空列表"
+        );
+    }
 }
 
 /// 信封解密出明文 key（probe 请求鉴权用）；密钥缺失/解密失败回 None（调用方

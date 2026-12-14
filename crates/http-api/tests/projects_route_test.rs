@@ -438,6 +438,40 @@ async fn sessions_project_mount_filter_and_probing_404() {
     assert_eq!(st, StatusCode::OK, "非法过滤值 200 空列表：{body}");
     assert!(page_ids(&body).is_empty(), "非法过滤值空列表：{body}");
 
+    // QA-DEF-P2-03 回归格：首屏 `before=`（空串游标）→「无游标 = 首页」语义，
+    // 不得 1001（owner 实测侧栏首屏死屏根因）；非空合法游标 200；非空非法游标 400
+    let (st, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/teams/{team}/sessions?before=&limit=30"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "空串 before= 首页语义 200：{body}");
+    assert!(
+        page_ids(&body).iter().any(|i| i == &sid),
+        "空游标拉到会话：{body}"
+    );
+    let (st, _) = send(
+        &app,
+        Method::GET,
+        &format!("/api/teams/{team}/sessions?before=2026-12-14T00:00:00Z&limit=30"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "合法 RFC3339 游标 200");
+    let (st, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/teams/{team}/sessions?before=not-a-time&limit=30"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "非空非法游标仍 400：{body}");
+
     // 换挂 p2 → 回执 p2；异团队目标换挂 404（必选语义：摘除消失，只能换挂）
     let (st, body) = send(
         &app,
