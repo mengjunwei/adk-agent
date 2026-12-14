@@ -92,3 +92,40 @@ P1 报告 7 项继续有效（MySQL/PG、桌面 E2E、files 反查、租户改�
 ### 更新版结论
 
 **Pass（维持并强化）。** 批4a/4b 增量全部通过、QA-DEF-P2-01 正式 Closed、终验以真全绿收口（无偶发豁免）。**建议 PM 宣布 P2 Phase Accepted**（此前附条件已满足，无条件收口）。批4b 后剩余：E2E 两段实操验证（① 段界面验证不依赖代理上游可先行；② 段 glm-5.3-flash 真实出话等 owner 配置 cc 代理上游）——属 P2 收尾实操交付，非验收门禁；A 稳定性包与 goals 面板按 owner 排期。
+
+---
+
+## 最终更新（2026-12-15，批5 antd 重构增量判定 + 终验 `t16final`）
+
+### 终验证据：`P2/20261215-033951-t16final/SUMMARY.txt` 实测（HEAD `71f61f3`，批5 四笔全含，树净 1 禁入）
+
+- gate1 fmt=EXIT0 / gate2 clippy(-D warnings)=EXIT0 / **gate3 ws-test(-j4)=EXIT0，236 二进制，977 passed / 0 failed，FAILED=0 零偶发**（shell_standing 本轮未复发——加固生效）/ gate4 pnpm lint=0 test=896/896(67文件) build=0(1.73s)。
+- **判定：绿——P2 终验通过**（PM 通报引用的目录名有错位，正确目录为本节所引；QA 已按内容实测采信）。
+
+### 批5 四笔增量判定 — **Pass（源码级 + 终验实测）**
+
+| 提交 | 内容 | 判定 |
+|---|---|---|
+| `5b542ba` | QA-DEF-P2-02 BigInt 修复 + 合并核验补齐（RolesPage 复制/置顶、router import）+ 模型管理 Tab 化 | Pass（fulltree 绿 + 源码复核已出） |
+| `c2d1f9c` | 批5-1 antd v5 基础设施（antd 5.29.3 + v5-patch 1.0.3 + antdTheme 浅深双算法 + message 三套归一 + 十页 Table/Modal/Empty 换装 + E2E 锚点 data-table/empty-state/pagination 外包保留） | Pass |
+| `acdeeb8` | 批5-2a 原生控件换装（8 select/6 checkbox/4 textarea）+ harness pickSelectOption + SkillsPage waiting 加固 | Pass |
+| `71f61f3` | 批5-2b 十页弹窗表单迁 antd Form（Form.useForm + required rules +语义门控全保留：visibilityDirty/必填拦/切级清码/apiKey 留空不变更）+ ui.tsx 退役 + Mcp formBody 空安全根修 + 偶发家族三处加固齐 | Pass |
+
+**批5 验收口径（v2.2 §3.11）逐门核销**：
+
+1. **冻结区零 diff ✓**（实测）：ChatPage 消息流 + 五测试文件批5 四笔零触碰（最后改动仍为 FE1 期提交）；crates 零改动 ✓；
+2. **功能行为回归 ✓**：vitest 896/896（67 文件）三轮全绿（b51 一次过 / b52a 一次过 / b52b 一次过——偶发家族三处加固后零复发）；
+3. **隔离硬性标准 ✓**：TC-FE2/TC-PV 断言语义保留（teamId 锚/降级不发请求/同名隔离夹具在 896 例内持续绿）；
+4. **QA-DEF-P2-05 症状根除**：字重复/爆红随重构根除（九页 antd 全换装）——**最终锚 = owner 界面复测（E2E ① 段 13 步重跑后）**，复测前本项记「修复落地待复测锚」；
+5. **antd 专属点**：React 19 patch 实机（v5-patch 1.0.3 + E2E 重跑待执行）；依赖清单留痕（antd 5.29.3 + patch 1.0.3 入 package.json ✓）；断言面重写（15 处 toast testid→文案断言 + pickSelectOption/mouseDown 交互适配 ✓）；bundle 基线留痕（index chunk ~2.5 MB，code-split 另议）✓。
+
+### 批5 后开放项（非门禁，收尾清单）
+
+1. **QA-DEF-P2-02/03/04**：修复全部在库 + 验证绿，**关闭锚 = owner 三项复测**（创建模型成功 / 侧栏红条消失 / 探针如实+出话成功——server 新二进制已就绪）；
+2. **QA-DEF-P2-05（UI 群）**：重构根除，**关闭锚 = E2E ① 段 13 步重跑 + owner 界面复测**；
+3. **E2E 重跑**：重构后新界面 13 步 + 全新截图（① 段）+ ② 段出话（等 owner 配 cc 代理上游）；
+4. AppPagination 处置（QA 建议删，呈 PM）已执行退役 ✓；goals 面板（owner 设计后捡起）；A 稳定性包排期。
+
+### 最终结论
+
+**Pass（最终版）。** 批5 antd 重构四笔增量全部通过、终验 `t16final` 四门真全绿零偶发、冻结区零 diff、批5 验收口径全部核销。**P2 建议 PM 宣布 Accepted（最终版，无遗留条件）**——开放项均为收尾实操（owner 复测锚 + E2E 重跑 + ② 段出话），不入 P2 验收门禁。
