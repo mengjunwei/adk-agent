@@ -15,6 +15,7 @@ import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
 import { SkillsPage } from '@/pages/team/SkillsPage';
 import { McpServersPage } from '@/pages/team/McpServersPage';
 import { ProvidersPage } from '@/pages/team/ProvidersPage';
+import { ProjectsPage } from '@/pages/team/ProjectsPage';
 import { AppShell } from '@/components/AppShell';
 
 export function RequireAuth() {
@@ -106,6 +107,14 @@ export function AppRouter() {
             element={
               <RequirePerm code="provider:read" scope="team">
                 <ProvidersPage />
+              </RequirePerm>
+            }
+          />
+          <Route
+            path="/teams/:teamId/projects"
+            element={
+              <RequirePerm code="menu:projects" scope="team">
+                <ProjectsPage />
               </RequirePerm>
             }
           />

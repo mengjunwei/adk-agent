@@ -12,6 +12,7 @@ import type {
   MemberDto,
   PermItemDto,
   ProbeResult,
+  ProjectDto,
   ProviderDto,
   ProviderUpsert,
   ResourceGrantBody,
@@ -476,6 +477,39 @@ export class ApiClient {
   /** 连通性探测（ProbeResult）。 */
   probeMcpServer(teamId: string, id: string): Promise<ProbeResult> {
     return this.httpFetch(`/api/teams/${teamId}/mcp-servers/${id}/probe`, { json: {} });
+  }
+
+  // ---- 项目域（P2 批2 · FE3；团队强绑定隔离同全域口径）。门控 project:read /
+  // 写 project:manage。归档 = DELETE 软删（写 archived_at，V1 无硬删/无恢复端点）；
+  // 默认项目改名/归档双拒（边界格 A，1001 文案透出）；同团队 name 唯一。
+
+  /** 项目清单（默认不含归档行；includeArchived=true 显式含）。 */
+  listProjects(teamId: string, opts?: { includeArchived?: boolean }): Promise<ProjectDto[]> {
+    const qs = opts?.includeArchived ? '?include_archived=true' : '';
+    return this.httpFetch(`/api/teams/${teamId}/projects${qs}`);
+  }
+
+  getProject(teamId: string, id: string): Promise<ProjectDto> {
+    return this.httpFetch(`/api/teams/${teamId}/projects/${id}`);
+  }
+
+  /** 新建项目（同团队 name 唯一，重名 1001）。 */
+  createProject(teamId: string, body: { name: string; description?: string }): Promise<ProjectDto> {
+    return this.httpFetch(`/api/teams/${teamId}/projects`, { json: body });
+  }
+
+  /** 更新（name?/description?——description 缺省不动、显式 null 清空；默认项目改名拒）。 */
+  updateProject(
+    teamId: string,
+    id: string,
+    patch: { name?: string; description?: string | null },
+  ): Promise<ProjectDto> {
+    return this.httpFetch(`/api/teams/${teamId}/projects/${id}`, { method: 'PATCH', json: patch });
+  }
+
+  /** 归档（软删；默认项目拒 1001；已归档幂等原样返回）。 */
+  archiveProject(teamId: string, id: string): Promise<ProjectDto> {
+    return this.httpFetch(`/api/teams/${teamId}/projects/${id}`, { method: 'DELETE', json: {} });
   }
 
   // ---- 共享选人数据源（FE2）：团队全体成员（people 端点，任何成员可读）。

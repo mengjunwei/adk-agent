@@ -31,6 +31,7 @@ export const MENUS: MenuNode[] = [
   { key: 'skills', label: 'Skill 管理', path: '/teams/:teamId/skills', perm: 'skill:read', scope: 'team' },
   { key: 'mcpServers', label: 'MCP 管理', path: '/teams/:teamId/mcp-servers', perm: 'mcp:read', scope: 'team' },
   { key: 'providers', label: '模型供应商', path: '/teams/:teamId/providers', perm: 'provider:read', scope: 'team' },
+  { key: 'projects', label: '项目管理', path: '/teams/:teamId/projects', perm: 'menu:projects', scope: 'team' },
 ];
 
 function tenantPermsOf(me: Me | null, tenantId: string | null): ReadonlySet<string> {

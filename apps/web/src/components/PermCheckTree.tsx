@@ -26,6 +26,9 @@ export const PERM_LABELS: Record<string, string> = {
   'menu:tenant_members': '菜单·租户成员',
   'menu:roles': '菜单·角色管理',
   // 团队
+  'project:read': '项目查看',
+  'project:manage': '项目管理',
+  'menu:projects': '菜单·项目管理',
   'team:manage_members': '团队成员管理',
   'provider:read': '模型供应商查看',
   'provider:use': '模型供应商使用',
