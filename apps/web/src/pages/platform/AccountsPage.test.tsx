@@ -60,7 +60,7 @@ describe('AccountsPage', () => {
     await waitFor(() => expect(createAccount).toHaveBeenCalledTimes(1));
     expect(createAccount).toHaveBeenCalledWith({ username: 'carol', password: 'secret-1', displayName: undefined });
     await waitFor(() => expect(screen.getByText('carol')).toBeInTheDocument());
-    await waitFor(() => expect(screen.getByTestId('toast-success')).toHaveTextContent('已创建'));
+    await waitFor(() => expect(screen.getAllByText(/已创建/).length).toBeGreaterThan(0));
   });
 
   it('无 user:manage 时新建入口不渲染，但列表可读', async () => {

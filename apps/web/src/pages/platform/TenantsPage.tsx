@@ -1,15 +1,18 @@
-// 租户管理（FE1b Commit 2·六页模板范式）：工具栏搜索 + DataTable + 分页 +
-// EmptyState + 创建成功 toast。按端点能力如实不做行操作（4.4 无租户
-// 改名/停用/删除端点——不造假交互，租户管理增强随下一 Phase 后端补端点跟进）。
-// 六页统一范式：Toolbar → DataTable → Pagination → Modal 表单。
+// 租户管理（FE1b→批5-1 antd 换装）：工具栏搜索 + Table + 分页 + Empty + 创建
+// 成功 message。按端点能力如实不做行操作（4.4 无租户改名/停用/删除端点——不造假
+// 交互，租户管理增强随下一 Phase 后端补端点跟进）。
+// 页面范式：Toolbar → Table（antd）→ Pagination（antd）→ Modal 表单（antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
+import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { TenantDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { ErrorBanner, Field, Modal } from '@/components/ui';
-import { DataTable, EmptyState, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
-import { toast } from '@/components/ui-feedback';
+import { Icon } from '@/components/feIcons';
+import { Field } from '@/components/ui';
+import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
+import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
 
 export function TenantsPage() {
@@ -51,26 +54,24 @@ export function TenantsPage() {
 
   const pager = useClientPage(filtered);
 
-  const columns: Column<TenantDto>[] = [
+  const columns: ColumnsType<TenantDto> = [
     {
-      key: 'name',
-      header: '租户名称',
-      className: 'min-w-[200px]',
-      titleOf: (t) => t.name,
-      render: (t) => <span className="cell-title">{t.name}</span>,
+      title: '租户名称',
+      dataIndex: 'name',
+      ellipsis: true,
+      render: (_, t) => <span className="cell-title">{t.name}</span>,
     },
     {
-      key: 'id',
-      header: 'ID',
-      className: 'min-w-[180px]',
-      titleOf: (t) => t.id,
-      render: (t) => <span className="cell-muted">{t.id}</span>,
+      title: 'ID',
+      dataIndex: 'id',
+      ellipsis: true,
+      render: (_, t) => <span className="cell-muted">{t.id}</span>,
     },
     {
-      key: 'createdAt',
-      header: '创建时间',
-      className: 'w-44',
-      render: (t) => <span className="cell-muted">{formatTime(t.createdAt)}</span>,
+      title: '创建时间',
+      dataIndex: 'createdAt',
+      width: 176,
+      render: (_, t) => <span className="cell-muted">{formatTime(t.createdAt)}</span>,
     },
   ];
 
@@ -83,7 +84,7 @@ export function TenantsPage() {
       await client.createTenant({ name: trimmed });
       setCreating(false);
       setName('');
-      toast.success(`租户「${trimmed}」已创建`);
+      msg.success(`租户「${trimmed}」已创建`);
       load();
     } catch (e: unknown) {
       // 保护规则 / 参数错误信封（4701-4705 / 1001）服务端消息面向用户，直接透出
@@ -108,81 +109,95 @@ export function TenantsPage() {
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col px-6 py-5">
-        <ErrorBanner message={loadError} />
+        {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
             <>
-              <SearchInput value={keyword} onChange={(v) => { setKeyword(v); pager.reset(); }} placeholder="搜索租户名称或 ID…" />
-              <Tag tone="accent">
-                共 {tenants?.length ?? 0} 个
-              </Tag>
+              <Input
+                allowClear
+                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  pager.reset();
+                }}
+                placeholder="搜索租户名称或 ID…"
+                style={{ width: 224 }}
+              />
+              <Tag color="processing">共 {tenants?.length ?? 0} 个</Tag>
             </>
           }
           right={
             <RequirePerm code="tenant:manage" scope="platform">
-              <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
+              <Button type="primary" onClick={() => setCreating(true)}>
                 新建租户
-              </button>
+              </Button>
             </RequirePerm>
           }
         />
-        <DataTable
-          columns={columns}
-          rows={tenants === null ? null : pager.pageRows}
-          rowKey={(t) => t.id}
-          empty={
-            <EmptyState
-              icon="building"
-              title={keyword ? '没有匹配的租户' : '暂无租户'}
-              hint={
-                keyword
-                  ? '换个关键词试试，支持名称与 ID 模糊匹配'
-                  : '平台还没有任何租户；点击右上角「新建租户」创建第一个隔离域'
-              }
-              action={
-                !keyword ? (
-                  <RequirePerm code="tenant:manage" scope="platform">
-                    <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
-                      新建租户
-                    </button>
-                  </RequirePerm>
-                ) : undefined
-              }
-            />
-          }
-        />
-        <Pagination
-          total={pager.total}
-          page={pager.page}
-          pageSize={pager.pageSize}
-          onPageChange={pager.setPage}
-          onPageSizeChange={(s) => pager.setPageSize(s)}
-        />
+        <div data-testid="data-table" className="flex-1 overflow-auto">
+          <Table
+            size="middle"
+            columns={columns}
+            dataSource={tenants === null ? undefined : pager.pageRows}
+            rowKey="id"
+            loading={tenants === null}
+            pagination={false}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    <>
+                      <div className="text-sm font-semibold text-[var(--text-h)]">
+                        {keyword ? '没有匹配的租户' : '暂无租户'}
+                      </div>
+                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
+                        {keyword
+                          ? '换个关键词试试，支持名称与 ID 模糊匹配'
+                          : '平台还没有任何租户；点击右上角「新建租户」创建第一个隔离域'}
+                      </div>
+                    </>
+                  }
+                >
+                  {!keyword ? (
+                    <RequirePerm code="tenant:manage" scope="platform">
+                      <Button type="primary" onClick={() => setCreating(true)}>
+                        新建租户
+                      </Button>
+                    </RequirePerm>
+                  ) : null}
+                </Empty>
+              ),
+            }}
+          />
+        </div>
+        <Pager pager={pager} />
       </main>
 
       <Modal
         open={creating}
+        destroyOnHidden
         title="新建租户"
-        onClose={() => {
+        onCancel={() => {
           setCreating(false);
           setSubmitError(null);
         }}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitCreate()}>
-            {submitting ? '创建中…' : '创建'}
-          </button>
+          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+            创建
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={submitError} />
+          {submitError ? <Alert type="error" showIcon message={submitError} /> : null}
           <Field
             label="租户名称"
             htmlFor="tenant-name"
             hint="创建即在事务内播种内置角色与默认团队。"
           >
-            <input
+            <Input
               id="tenant-name"
-              className="form-control"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="例如：研发中心"
@@ -190,12 +205,8 @@ export function TenantsPage() {
           </Field>
         </div>
       </Modal>
-      {/* IconBtn 本页未用（无行操作）；其余五页操作列范式：
-          <div className="flex justify-center gap-1">
-            <IconBtn icon="pencil" label="改名" onClick={() => …} />
-            <IconBtn icon="trash" label="删除" tone="danger" onClick={() => …} />
-          </div>
-          危险操作经 ConfirmDialog（后果文案）后再提交。 */}
+      {/* 行操作列范式（后续页）：antd Button type="text" + icon + title（原 IconBtn 语义），
+          危险操作经 Modal confirm（danger okButtonProps）后再提交。 */}
     </div>
   );
 }

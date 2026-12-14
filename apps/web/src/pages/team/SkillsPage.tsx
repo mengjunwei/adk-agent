@@ -1,17 +1,21 @@
-// Skill 管理（FE2 · 团队域）：列表（摘要）/新建（.md 全文）/启停/删除/内容查看。
+// Skill 管理（FE2 →批5-1 antd 换装）：列表（摘要）/新建（.md 全文）/启停/删除/内容查看。
 // 隔离口径（owner 硬性要求）：页面强绑定当前团队上下文——所有查询携带 teamId、
 // 切团队即切数据源；同名 slug 跨团队天然隔离（存储 (team_id, slug) 唯一），前端
 // 不做跨团队搜索/合并，结构上不可能串团队；无团队上下文空态不发请求（FE1 降级口径）。
 // 门控：skill:read（菜单与列表）；写操作 skill:manage。
+// 批5-1 表单内原生 textarea 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
+import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { SkillDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
-import { ErrorBanner, Field, Modal } from '@/components/ui';
-import { DataTable, EmptyState, IconBtn, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
-import { ConfirmDialog, toast } from '@/components/ui-feedback';
+import { Icon } from '@/components/feIcons';
+import { Field } from '@/components/ui';
+import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
+import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
 
 export function SkillsPage() {
@@ -66,41 +70,34 @@ export function SkillsPage() {
 
   const pager = useClientPage(filtered);
 
-  const columns: Column<SkillDto>[] = [
+  const columns: ColumnsType<SkillDto> = [
     {
-      key: 'slug',
-      header: 'Skill',
-      className: 'min-w-[200px]',
-      titleOf: (s) => s.slug,
-      render: (s) => (
-        <span className="cell-title">
-          {s.slug}
-          {s.builtin ? <span className="ml-2 align-middle"><Tag tone="neutral">内置</Tag></span> : null}
-        </span>
-      ),
+      title: 'Skill',
+      dataIndex: 'slug',
+      ellipsis: true,
+      render: (_, s) => <span className="cell-title">{s.slug}</span>,
     },
     {
-      key: 'version',
-      header: '版本',
-      className: 'w-24',
-      render: (s) => <span className="cell-muted">{s.version ?? '—'}</span>,
+      title: '版本',
+      dataIndex: 'version',
+      width: 96,
+      render: (_, s) => <span className="cell-muted">{s.version ?? '—'}</span>,
     },
     {
-      key: 'description',
-      header: '描述',
-      className: 'min-w-[200px]',
-      titleOf: (s) => s.description,
-      render: (s) => <span className="truncate text-[13px] text-[var(--muted)]">{s.description}</span>,
+      title: '描述',
+      dataIndex: 'description',
+      ellipsis: true,
+      render: (_, s) => <span className="truncate text-[13px] text-[var(--muted)]">{s.description}</span>,
     },
     {
-      key: 'tags',
-      header: '标签',
-      className: 'w-40',
-      render: (s) =>
+      title: '标签',
+      dataIndex: 'tags',
+      width: 160,
+      render: (_, s) =>
         s.tags.length > 0 ? (
           <span className="flex flex-wrap gap-1">
             {s.tags.slice(0, 3).map((t) => (
-              <Tag key={t} tone="neutral">{t}</Tag>
+              <Tag key={t}>{t}</Tag>
             ))}
             {s.tags.length > 3 ? <span className="text-xs text-[var(--muted)]">+{s.tags.length - 3}</span> : null}
           </span>
@@ -109,31 +106,44 @@ export function SkillsPage() {
         ),
     },
     {
-      key: 'enabled',
-      header: '状态',
-      className: 'w-24 text-center',
-      render: (s) => (s.enabled ? <Tag tone="success">启用</Tag> : <Tag tone="danger">已停用</Tag>),
+      title: '状态',
+      dataIndex: 'enabled',
+      width: 96,
+      align: 'center',
+      render: (_, s) => (s.enabled ? <Tag color="success">启用</Tag> : <Tag color="error">已停用</Tag>),
     },
     {
-      key: 'updatedAt',
-      header: '更新时间',
-      className: 'w-44',
-      render: (s) => <span className="cell-muted">{formatTime(s.updatedAt)}</span>,
+      title: '更新时间',
+      dataIndex: 'updatedAt',
+      width: 176,
+      render: (_, s) => <span className="cell-muted">{formatTime(s.updatedAt)}</span>,
     },
     {
+      title: '操作',
       key: 'actions',
-      header: '操作',
-      className: 'w-32 text-center',
-      render: (s) => (
+      width: 112,
+      align: 'center',
+      render: (_, s) => (
         <RequirePerm code="skill:manage" scope="team">
           <span className="inline-flex justify-center gap-1">
-            <IconBtn
-              icon="archive"
-              label={s.enabled ? '停用' : '启用'}
-              tone={s.enabled ? 'danger' : 'success'}
+            <Button
+              type="text"
+              size="small"
+              danger={s.enabled}
+              title={s.enabled ? '停用' : '启用'}
+              aria-label={s.enabled ? '停用' : '启用'}
+              icon={<Icon name="archive" size={15} />}
               onClick={() => void toggleEnabled(s)}
             />
-            <IconBtn icon="trash" label="删除" tone="danger" onClick={() => setRemoving(s)} />
+            <Button
+              type="text"
+              size="small"
+              danger
+              title="删除"
+              aria-label="删除"
+              icon={<Icon name="trash" size={15} />}
+              onClick={() => setRemoving(s)}
+            />
           </span>
         </RequirePerm>
       ),
@@ -145,10 +155,10 @@ export function SkillsPage() {
     setSubmitting(true);
     try {
       await client.updateSkill(teamId, s.id, { enabled: !s.enabled });
-      toast.success(`Skill「${s.slug}」已${s.enabled ? '停用' : '启用'}`);
+      msg.success(`Skill「${s.slug}」已${s.enabled ? '停用' : '启用'}`);
       load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '状态变更失败');
+      msg.error(e instanceof Error ? e.message : '状态变更失败');
     } finally {
       setSubmitting(false);
     }
@@ -164,7 +174,7 @@ export function SkillsPage() {
       setCreating(false);
       setSlug('');
       setContent('');
-      toast.success(`Skill「${trimmed}」已创建`);
+      msg.success(`Skill「${trimmed}」已创建`);
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '创建 Skill 失败，请稍后重试');
@@ -179,7 +189,7 @@ export function SkillsPage() {
       const { content } = await client.getSkillContent(teamId, s.id);
       setViewing({ name: s.slug, content });
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '内容加载失败');
+      msg.error(e instanceof Error ? e.message : '内容加载失败');
     }
   };
 
@@ -188,24 +198,34 @@ export function SkillsPage() {
     setSubmitting(true);
     try {
       await client.deleteSkill(teamId, removing.id);
-      toast.success(`Skill「${removing.slug}」已删除`);
+      msg.success(`Skill「${removing.slug}」已删除`);
       setRemoving(null);
       load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '删除 Skill 失败');
+      msg.error(e instanceof Error ? e.message : '删除 Skill 失败');
       setRemoving(null);
     } finally {
       setSubmitting(false);
     }
   };
 
-  const rowClickView = (s: SkillDto) => ({
-    style: { cursor: 'pointer' } as React.CSSProperties,
-    onClick: () => void openView(s),
-  });
-
-  const columnsWithView = columns.map((c) =>
-    c.key === 'slug' ? { ...c, render: (s: SkillDto) => <span {...rowClickView(s)} className="cell-title underline-offset-2 hover:underline">{s.slug}</span> } : c,
+  // slug 列行点击查看（行点击语义保留：可点 slug 开内容弹窗）
+  const columnsWithView: ColumnsType<SkillDto> = columns.map((c) =>
+    'dataIndex' in c && c.dataIndex === 'slug'
+      ? {
+          ...c,
+          render: (_, s) => (
+            <span
+              style={{ cursor: 'pointer' } as React.CSSProperties}
+              onClick={() => void openView(s)}
+              className="cell-title underline-offset-2 hover:underline"
+            >
+              {s.slug}
+              {s.builtin ? <span className="ml-2 align-middle"><Tag>内置</Tag></span> : null}
+            </span>
+          ),
+        }
+      : c,
   );
 
   return (
@@ -214,7 +234,7 @@ export function SkillsPage() {
         <div className="flex flex-1 items-center gap-2.5">
           <span className="title-accent" aria-hidden="true" />
           <h2>Skill 管理</h2>
-          {currentTeam ? <Tag tone="accent">{currentTeam.name}</Tag> : null}
+          {currentTeam ? <Tag color="processing">{currentTeam.name}</Tag> : null}
         </div>
         <div className="header-right">
           <Link to="/" className="header-link">
@@ -224,75 +244,92 @@ export function SkillsPage() {
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col px-6 py-5">
-        <ErrorBanner message={loadError} />
+        {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
             <>
-              <SearchInput value={keyword} onChange={(v) => { setKeyword(v); pager.reset(); }} placeholder="搜索 slug、描述或标签…" />
-              <Tag tone="accent">共 {skills?.length ?? 0} 个</Tag>
+              <Input
+                allowClear
+                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  pager.reset();
+                }}
+                placeholder="搜索 slug、描述或标签…"
+                style={{ width: 224 }}
+              />
+              <Tag color="processing">共 {skills?.length ?? 0} 个</Tag>
             </>
           }
           right={
             <RequirePerm code="skill:manage" scope="team">
-              <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
+              <Button type="primary" onClick={() => setCreating(true)}>
                 新建 Skill
-              </button>
+              </Button>
             </RequirePerm>
           }
         />
-        <DataTable
-          columns={columnsWithView}
-          rows={teamId ? (skills === null ? null : pager.pageRows) : []}
-          rowKey={(s) => s.id}
-          empty={
-            <EmptyState
-              icon="file-text"
-              title={keyword ? '没有匹配的 Skill' : teamId ? '本团队暂无 Skill' : '选择租户与团队后查看'}
-              hint={
-                keyword
-                  ? '换个关键词试试'
-                  : teamId
-                    ? '点击右上角「新建 Skill」上传 .md 全文；同名 slug 在本团队内唯一，跨团队互不可见'
-                    : '在顶部切换器选择租户与团队后管理本团队的 Skill'
-              }
-              action={
-                !keyword && teamId ? (
-                  <RequirePerm code="skill:manage" scope="team">
-                    <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
-                      新建 Skill
-                    </button>
-                  </RequirePerm>
-                ) : undefined
-              }
-            />
-          }
-        />
-        <Pagination
-          total={pager.total}
-          page={pager.page}
-          pageSize={pager.pageSize}
-          onPageChange={pager.setPage}
-          onPageSizeChange={(s) => pager.setPageSize(s)}
-        />
+        <div data-testid="data-table" className="flex-1 overflow-auto">
+          <Table
+            size="middle"
+            columns={columnsWithView}
+            dataSource={teamId ? (skills === null ? undefined : pager.pageRows) : []}
+            rowKey="id"
+            loading={teamId ? skills === null : false}
+            pagination={false}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    <>
+                      <div className="text-sm font-semibold text-[var(--text-h)]">
+                        {keyword ? '没有匹配的 Skill' : teamId ? '本团队暂无 Skill' : '选择租户与团队后查看'}
+                      </div>
+                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
+                        {keyword
+                          ? '换个关键词试试'
+                          : teamId
+                            ? '点击右上角「新建 Skill」上传 .md 全文；同名 slug 在本团队内唯一，跨团队互不可见'
+                            : '在顶部切换器选择租户与团队后管理本团队的 Skill'}
+                      </div>
+                    </>
+                  }
+                >
+                  {!keyword && teamId ? (
+                    <RequirePerm code="skill:manage" scope="team">
+                      <Button type="primary" onClick={() => setCreating(true)}>
+                        新建 Skill
+                      </Button>
+                    </RequirePerm>
+                  ) : null}
+                </Empty>
+              ),
+            }}
+          />
+        </div>
+        <Pager pager={pager} />
       </main>
 
       <Modal
         open={creating}
         title="新建 Skill"
-        onClose={() => {
+        destroyOnHidden
+        onCancel={() => {
           setCreating(false);
           setDialogError(null);
         }}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitCreate()}>
-            {submitting ? '创建中…' : '创建'}
-          </button>
+          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+            创建
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={dialogError} />
+          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
           <Field label="slug" htmlFor="skill-slug" hint="标识符（[a-z0-9-]），本团队内唯一；跨团队同名互不影响。">
-            <input id="skill-slug" className="form-control" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="例如：review-helper" />
+            <Input id="skill-slug" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="例如：review-helper" />
           </Field>
           <Field label="内容（.md 全文）" htmlFor="skill-content" hint="frontmatter + body；创建后可经行点击查看/编辑。">
             <textarea id="skill-content" className="form-control min-h-48 font-mono text-xs" value={content} onChange={(e) => setContent(e.target.value)} placeholder={'---\nname: review-helper\ndescription: …\n---\n\n正文…'} />
@@ -303,7 +340,8 @@ export function SkillsPage() {
       <Modal
         open={viewing != null}
         title={`Skill 内容 — ${viewing?.name ?? ''}`}
-        onClose={() => setViewing(null)}
+        destroyOnHidden
+        onCancel={() => setViewing(null)}
         footer={null}
       >
         <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--code-bg)] p-3 font-mono text-xs text-[var(--code-text)]" data-testid="skill-content-view">
@@ -311,16 +349,21 @@ export function SkillsPage() {
         </pre>
       </Modal>
 
-      <ConfirmDialog
+      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
+      <Modal
         open={removing != null}
         title="删除 Skill"
-        message={`删除「${removing?.slug}」？物化文件与表行将被清理，不可恢复；内置 Skill 会被拒绝。`}
-        confirmText="确认删除"
-        danger
-        submitting={submitting}
-        onConfirm={() => void submitRemove()}
-        onClose={() => setRemoving(null)}
-      />
+        okText="确认删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        confirmLoading={submitting}
+        onOk={() => void submitRemove()}
+        onCancel={() => setRemoving(null)}
+      >
+        <p className="text-sm leading-6 text-[var(--text)]">
+          {`删除「${removing?.slug}」？物化文件与表行将被清理，不可恢复；内置 Skill 会被拒绝。`}
+        </p>
+      </Modal>
     </div>
   );
 }

@@ -13,11 +13,13 @@
     "fmt:check": "prettier --check \"src/**/*.{ts,tsx,css}\""
   },
   "dependencies": {
+    "@ant-design/v5-patch-for-react-19": "^1.0.3",
     "@streamdown/code": "^2.0.1",
     "@streamdown/math": "^1.0.4",
     "@streamdown/mermaid": "^1.0.4",
     "@tanstack/react-virtual": "^3.14.32",
     "@tauri-apps/api": "^2.13.0",
+    "antd": "^5.29.3",
     "katex": "^0.16.47",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

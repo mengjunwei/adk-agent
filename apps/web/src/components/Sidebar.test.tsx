@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppSidebar } from '@/components/AppSidebar';
 import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
+import { ConfigProvider } from 'antd';
 import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 
 const PROJECTS_FIXTURE = [
@@ -75,13 +76,16 @@ function renderSidebar(fetchImpl: typeof fetch, initialEntries: string[] = ['/']
   return render(
     <ApiClientProvider client={client}>
       <MemoryRouter initialEntries={initialEntries}>
-        <Routes>
-          <Route element={<TestShell />}>
-            <Route path="/" element={<div>主页空态</div>} />
-            <Route path="/sessions/:id" element={<div>聊天页</div>} />
-            <Route path="/account" element={<div>账户页</div>} />
-          </Route>
-        </Routes>
+        {/* 批5-1 antd 上下文（Modal 换装）：关掉两汉字按钮自动插空格（保持 DOM 文本/无障碍名） */}
+        <ConfigProvider autoInsertSpaceInButton={false}>
+          <Routes>
+            <Route element={<TestShell />}>
+              <Route path="/" element={<div>主页空态</div>} />
+              <Route path="/sessions/:id" element={<div>聊天页</div>} />
+              <Route path="/account" element={<div>账户页</div>} />
+            </Route>
+          </Routes>
+        </ConfigProvider>
       </MemoryRouter>
     </ApiClientProvider>,
   );

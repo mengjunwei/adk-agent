@@ -1,18 +1,21 @@
-// 租户成员管理（FE1b 草稿·Commit 2）：工具栏搜索 + DataTable + 角色名 Tag + joinedAt
-// + IconBtn 行操作 + 移除 ConfirmDialog + toast。
+// 租户成员管理（FE1b→批5-1 antd 换装）：工具栏搜索 + Table + 角色名 Tag + joinedAt
+// + 行操作 + 移除 antd Modal 危险确认 + message。
 // Commit 1 联动：listRoles(tenantId) 新签名（/api/tenants/{tenantId}/roles）。
 // 门控：menu:tenant_members；写操作 member:manage（scope tenant）。
 // 4701 最后租户管理员保护 / 4705 团队成员必须先属租户——服务端消息透出。
-// 放行后替换 TenantMembersPage.tsx。
+// 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
+import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
-import { ErrorBanner, Field, Modal } from '@/components/ui';
-import { DataTable, EmptyState, IconBtn, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
-import { ConfirmDialog, toast } from '@/components/ui-feedback';
+import { Icon } from '@/components/feIcons';
+import { Field } from '@/components/ui';
+import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
+import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
 
 export function TenantMembersPage() {
@@ -77,48 +80,60 @@ export function TenantMembersPage() {
 
   const pager = useClientPage(filtered);
 
-  const columns: Column<MemberDto>[] = [
+  const columns: ColumnsType<MemberDto> = [
     {
-      key: 'displayName',
-      header: '成员',
-      className: 'min-w-[160px]',
-      render: (m) => <span className="cell-title">{m.displayName || '—'}</span>,
+      title: '成员',
+      dataIndex: 'displayName',
+      ellipsis: true,
+      render: (_, m) => <span className="cell-title">{m.displayName || '—'}</span>,
     },
     {
-      key: 'username',
-      header: '用户名',
-      className: 'min-w-[140px]',
-      render: (m) => <span className="cell-muted">{m.username ?? '—'}</span>,
+      title: '用户名',
+      dataIndex: 'username',
+      ellipsis: true,
+      render: (_, m) => <span className="cell-muted">{m.username ?? '—'}</span>,
     },
     {
-      key: 'role',
-      header: '角色',
-      className: 'w-36',
-      render: (m) => <Tag tone="accent">{m.roleName || roleNameOf(m.roleCode)}</Tag>,
+      title: '角色',
+      dataIndex: 'roleCode',
+      width: 144,
+      render: (_, m) => <Tag color="processing">{m.roleName || roleNameOf(m.roleCode)}</Tag>,
     },
     {
-      key: 'joinedAt',
-      header: '加入时间',
-      className: 'w-44',
-      render: (m) => <span className="cell-muted">{formatTime(m.joinedAt)}</span>,
+      title: '加入时间',
+      dataIndex: 'joinedAt',
+      width: 176,
+      render: (_, m) => <span className="cell-muted">{formatTime(m.joinedAt)}</span>,
     },
     {
+      title: '操作',
       key: 'actions',
-      header: '操作',
-      className: 'w-28 text-center',
-      render: (m) => (
+      width: 112,
+      align: 'center',
+      render: (_, m) => (
         <RequirePerm code="member:manage" scope="tenant">
           <span className="inline-flex justify-center gap-1">
-            <IconBtn
-              icon="pencil"
-              label="改角色"
+            <Button
+              type="text"
+              size="small"
+              title="改角色"
+              aria-label="改角色"
+              icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setRoleEditing(m);
                 setEditRoleCode(m.roleCode);
                 setDialogError(null);
               }}
             />
-            <IconBtn icon="trash" label="移除" tone="danger" onClick={() => setRemoving(m)} />
+            <Button
+              type="text"
+              size="small"
+              danger
+              title="移除"
+              aria-label="移除"
+              icon={<Icon name="trash" size={15} />}
+              onClick={() => setRemoving(m)}
+            />
           </span>
         </RequirePerm>
       ),
@@ -142,7 +157,7 @@ export function TenantMembersPage() {
       setPassword('');
       setDisplayName('');
       setRoleCode('');
-      toast.success(`成员「${name}」已添加`);
+      msg.success(`成员「${name}」已添加`);
       // 成员/角色变更成功 → 重拉 me（服务端已 invalidate_user，前端只重拉）
       void refresh();
       load();
@@ -160,7 +175,7 @@ export function TenantMembersPage() {
     try {
       await client.updateTenantMemberRole(tenantId, roleEditing.userId, editRoleCode);
       setRoleEditing(null);
-      toast.success('成员角色已更新');
+      msg.success('成员角色已更新');
       void refresh();
       load();
     } catch (e: unknown) {
@@ -176,12 +191,12 @@ export function TenantMembersPage() {
     setSubmitting(true);
     try {
       await client.removeTenantMember(tenantId, removing.userId);
-      toast.success(`成员「${removing.displayName || removing.username}」已移除`);
+      msg.success(`成员「${removing.displayName || removing.username}」已移除`);
       setRemoving(null);
       void refresh();
       load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '移除成员失败');
+      msg.error(e instanceof Error ? e.message : '移除成员失败');
       setRemoving(null);
     } finally {
       setSubmitting(false);
@@ -203,75 +218,96 @@ export function TenantMembersPage() {
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col px-6 py-5">
-        <ErrorBanner message={loadError} />
+        {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
             <>
-              <SearchInput value={keyword} onChange={(v) => { setKeyword(v); pager.reset(); }} placeholder="搜索成员、用户名或角色…" />
-              <Tag tone="accent">共 {members?.length ?? 0} 人</Tag>
+              <Input
+                allowClear
+                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  pager.reset();
+                }}
+                placeholder="搜索成员、用户名或角色…"
+                style={{ width: 224 }}
+              />
+              <Tag color="processing">共 {members?.length ?? 0} 人</Tag>
             </>
           }
           right={
             <RequirePerm code="member:manage" scope="tenant">
-              <button type="button" className="btn-primary" onClick={() => setAdding(true)}>
+              <Button type="primary" onClick={() => setAdding(true)}>
                 添加成员
-              </button>
+              </Button>
             </RequirePerm>
           }
         />
-        <DataTable
-          columns={columns}
-          rows={members === null ? null : pager.pageRows}
-          rowKey={(m) => m.userId}
-          empty={
-            <EmptyState
-              icon="users"
-              title={keyword ? '没有匹配的成员' : '暂无成员'}
-              hint={keyword ? '换个关键词试试' : '点击右上角「添加成员」；账号不存在时会自动建号（初始密码必填）'}
-              action={
-                !keyword ? (
-                  <RequirePerm code="member:manage" scope="tenant">
-                    <button type="button" className="btn-primary" onClick={() => setAdding(true)}>
-                      添加成员
-                    </button>
-                  </RequirePerm>
-                ) : undefined
-              }
-            />
-          }
-        />
-        <Pagination
-          total={pager.total}
-          page={pager.page}
-          pageSize={pager.pageSize}
-          onPageChange={pager.setPage}
-          onPageSizeChange={(s) => pager.setPageSize(s)}
-        />
+        <div data-testid="data-table" className="flex-1 overflow-auto">
+          <Table
+            size="middle"
+            columns={columns}
+            dataSource={members === null ? undefined : pager.pageRows}
+            rowKey="userId"
+            loading={members === null}
+            pagination={false}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    <>
+                      <div className="text-sm font-semibold text-[var(--text-h)]">
+                        {keyword ? '没有匹配的成员' : '暂无成员'}
+                      </div>
+                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
+                        {keyword
+                          ? '换个关键词试试'
+                          : '点击右上角「添加成员」；账号不存在时会自动建号（初始密码必填）'}
+                      </div>
+                    </>
+                  }
+                >
+                  {!keyword ? (
+                    <RequirePerm code="member:manage" scope="tenant">
+                      <Button type="primary" onClick={() => setAdding(true)}>
+                        添加成员
+                      </Button>
+                    </RequirePerm>
+                  ) : null}
+                </Empty>
+              ),
+            }}
+          />
+        </div>
+        <Pager pager={pager} />
       </main>
 
       <Modal
         open={adding}
+        destroyOnHidden
         title="添加成员"
-        onClose={() => {
+        onCancel={() => {
           setAdding(false);
           setDialogError(null);
         }}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitAdd()}>
-            {submitting ? '提交中…' : '添加'}
-          </button>
+          <Button type="primary" loading={submitting} onClick={() => void submitAdd()}>
+            添加
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={dialogError} />
+          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
           <Field label="用户名" htmlFor="member-username" hint="账号不存在时将自动建号，此时初始密码必填（至少 8 位）。">
-            <input id="member-username" className="form-control" value={username} onChange={(e) => setUsername(e.target.value)} />
+            <Input id="member-username" value={username} onChange={(e) => setUsername(e.target.value)} />
           </Field>
           <Field label="初始密码" htmlFor="member-password">
-            <input id="member-password" type="password" className="form-control" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="仅建号时需要" />
+            <Input id="member-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="仅建号时需要" />
           </Field>
           <Field label="显示名" htmlFor="member-display">
-            <input id="member-display" className="form-control" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+            <Input id="member-display" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
           </Field>
           <Field label="角色" htmlFor="member-role">
             <select id="member-role" className="form-control" value={roleCode} onChange={(e) => setRoleCode(e.target.value)}>
@@ -288,16 +324,17 @@ export function TenantMembersPage() {
 
       <Modal
         open={roleEditing != null}
+        destroyOnHidden
         title="调整角色"
-        onClose={() => setRoleEditing(null)}
+        onCancel={() => setRoleEditing(null)}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitRoleChange()}>
+          <Button type="primary" loading={submitting} onClick={() => void submitRoleChange()}>
             保存
-          </button>
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={dialogError} />
+          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
           <p className="text-sm text-[var(--muted)]">
             调整「{roleEditing?.displayName || roleEditing?.username}」在当前租户的角色。
           </p>
@@ -314,16 +351,22 @@ export function TenantMembersPage() {
         </div>
       </Modal>
 
-      <ConfirmDialog
+      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
+      <Modal
         open={removing != null}
+        destroyOnHidden
         title="移除成员"
-        message={`移除「${removing?.displayName || removing?.username}」将同时移除其在本租户全部团队的成员身份；最后一个租户管理员会被拒绝（4701）。`}
-        confirmText="确认移除"
-        danger
-        submitting={submitting}
-        onConfirm={() => void submitRemove()}
-        onClose={() => setRemoving(null)}
-      />
+        okText="确认移除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        confirmLoading={submitting}
+        onOk={() => void submitRemove()}
+        onCancel={() => setRemoving(null)}
+      >
+        <p className="text-sm leading-6 text-[var(--text)]">
+          {`移除「${removing?.displayName || removing?.username}」将同时移除其在本租户全部团队的成员身份；最后一个租户管理员会被拒绝（4701）。`}
+        </p>
+      </Modal>
     </div>
   );
 }

@@ -71,7 +71,7 @@ describe('TenantMembersPage', () => {
         displayName: undefined,
       }),
     );
-    await waitFor(() => expect(screen.getByTestId('toast-success')).toHaveTextContent('成员「bob」已添加'));
+    await waitFor(() => expect(screen.getAllByText(/成员「bob」已添加/).length).toBeGreaterThan(0));
   });
 
   it('改角色触发 4701（最后一个租户管理员）时错误条可读呈现', async () => {
@@ -92,9 +92,8 @@ describe('TenantMembersPage', () => {
     await userEvent.selectOptions(screen.getByLabelText('角色'), 'tenant_member');
     await userEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => {
-      // 主区与弹窗各渲染一条（弹窗遮罩下的错误可见性）——按内容匹配
-      const banners = screen.getAllByTestId('error-banner');
-      expect(banners.some((b) => b.textContent?.includes('不能移除最后一个租户管理员'))).toBe(true);
+      // 错误条可读呈现（批5-1 antd Alert 断言面重写，按内容匹配）
+      expect(screen.getAllByText(/不能移除最后一个租户管理员/).length).toBeGreaterThan(0);
     });
     expect(updateTenantMemberRole).toHaveBeenCalledWith('t-1', 'u-a', 'tenant_member');
   });

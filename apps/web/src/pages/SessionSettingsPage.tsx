@@ -1,10 +1,12 @@
-// 会话设置（批4b · 供应商中心模型选择 v8）：供应商绑定（必填）→ 模型级联
-// （optgroup 按供应商分组、组首默认锚）→ 任务类型（能力自动路由信号，受控五值）。
+// 会话设置（批4b v8 →批5-1 antd 换装）：供应商绑定（必填）→ 模型级联（分组
+// options 按供应商分组、组首默认锚）→ 任务类型（能力自动路由信号，受控五值）。
 // 能力徽标拼入模型 option 文本；用途筛选 chips 过滤非选中组模型行。
 // 能力路由语义（批4a 终裁）：taskType ≠ general 时按 tags 同名词路由，无匹配 → 后端
 // 1001 显式报错（前端保存不拦——路由判定在运行侧，设置页只采集信号）。
+// 批4b 行为语义全保留：供应商必选绑定 / 切供应商斩断旧 modelId / taskType 上行。
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
+import { Alert, Button, Select } from 'antd';
 import { useApi } from '@/api/context';
 import type { ModelDto, Page, ProviderDto, SessionDto, SessionSettings } from '@/api/types';
 
@@ -88,7 +90,7 @@ export function SessionSettingsPage() {
   };
 
   // 级联：模型下拉按「会话绑定供应商」过滤（一致性守卫前置——modelId 必属 providerId，
-  // 跨供应商组合由前端拦下，后端守卫兜底）；optgroup 组名 = 供应商、组首 = 默认锚模型。
+  // 跨供应商组合由前端拦下，后端守卫兜底）；分组组名 = 供应商、组首 = 默认锚模型。
   const scopedModels = useMemo(
     () => models.filter((m) => m.providerId === (settings?.providerId ?? '') || !settings?.providerId),
     [models, settings?.providerId],
@@ -100,7 +102,7 @@ export function SessionSettingsPage() {
         : scopedModels,
     [scopedModels, tagFilter, settings?.modelId],
   );
-  /** optgroup 分组：默认锚模型置组首，其余按 displayName；组 = 有模型的供应商。 */
+  /** 分组：默认锚模型置组首，其余按 displayName；组 = 有模型的供应商。 */
   const grouped = useMemo(() => {
     const byProvider = new Map<string, ModelDto[]>();
     for (const m of filteredModels) {
@@ -155,42 +157,34 @@ export function SessionSettingsPage() {
       {/* 内容区：窄栏设置卡 */}
       <main className="flex-1 px-6 py-5">
         <div className="mx-auto max-w-xl space-y-5">
-          {error ? (
-            <div className="rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
-              {error}
-            </div>
-          ) : null}
+          {error ? <Alert type="error" showIcon message={error} /> : null}
           <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--card)] p-6 [box-shadow:var(--shadow-sm),var(--edge-hi)]">
             {/* 供应商绑定（v8 必填第一层；解析链一级锚） */}
             <label className="field-label" htmlFor="provider">
               供应商（必选）
             </label>
-            <select
+            <Select
               id="provider"
-              aria-label="供应商"
-              className="form-control"
-              value={settings?.providerId ?? ''}
-              onChange={(e) =>
+              virtual={false}
+              className="w-full"
+              placeholder="选择供应商…"
+              value={settings?.providerId || undefined}
+              onChange={(v: string) =>
                 setSettings((s) => ({
                   ...(s ?? EMPTY_SETTINGS),
-                  providerId: e.target.value,
+                  providerId: v,
                   // 切供应商时模型一致性守卫前置：旧 modelId 属旧供应商 → 斩断回落默认锚
-                  modelId: models.find((m) => m.id === s?.modelId)?.providerId === e.target.value ? s?.modelId ?? null : null,
+                  modelId: models.find((m) => m.id === s?.modelId)?.providerId === v ? (s?.modelId ?? null) : null,
                 }))
               }
-            >
-              <option value="" disabled>
-                选择供应商…
-              </option>
-              {providers.map((p) => (
-                <option key={p.id} value={p.id} disabled={!p.enabled}>
-                  {p.name}
-                  {p.enabled ? '' : '（已停用）'}
-                </option>
-              ))}
-            </select>
+              options={providers.map((p) => ({
+                value: p.id,
+                label: `${p.name}${p.enabled ? '' : '（已停用）'}`,
+                disabled: !p.enabled,
+              }))}
+            />
 
-            {/* 模型级联（optgroup 按供应商分组、组首默认锚；能力徽标拼入 option 文本） */}
+            {/* 模型级联（分组按供应商、组首默认锚；能力徽标拼入 option 文本） */}
             <label className="field-label mt-4" htmlFor="model">
               模型（组首为供应商默认锚）
             </label>
@@ -215,102 +209,83 @@ export function SessionSettingsPage() {
                 </button>
               ) : null}
             </div>
-            <select
+            <Select
               id="model"
-              aria-label="模型"
-              className="form-control"
-              value={settings?.modelId ?? ''}
-              onChange={(e) =>
+              virtual={false}
+              className="w-full"
+              placeholder="跟随默认（供应商默认锚）"
+              value={settings?.modelId ?? undefined}
+              onChange={(v: string) =>
                 setSettings((s) => ({
                   ...(s ?? EMPTY_SETTINGS),
-                  modelId: e.target.value.length > 0 ? e.target.value : null,
+                  modelId: v.length > 0 ? v : null,
                 }))
               }
-            >
-              <option value="">跟随默认（供应商默认锚）</option>
-              {grouped.map(({ provider, models: group }) =>
-                provider ? (
-                  <optgroup key={provider.id} label={provider.name}>
-                    {group.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {modelLabel(m)}
-                        {m.isDefault ? '（默认）' : ''}
-                      </option>
-                    ))}
-                  </optgroup>
-                ) : null,
-              )}
-            </select>
+              options={grouped
+                .filter(({ provider }) => provider != null)
+                .map(({ provider, models: group }) => ({
+                  label: provider!.name,
+                  options: group.map((m) => ({
+                    value: m.id,
+                    label: `${modelLabel(m)}${m.isDefault ? '（默认）' : ''}`,
+                  })),
+                }))}
+            />
 
             {/* 任务类型（批4a 能力自动路由信号；general = 不路由走默认锚） */}
             <label className="field-label mt-4" htmlFor="task-type">
               任务类型（能力自动路由信号；所选供应商无对应能力模型时运行侧显式报错）
             </label>
-            <select
+            <Select
               id="task-type"
-              aria-label="任务类型"
-              className="form-control"
+              virtual={false}
+              className="w-full"
               value={settings?.taskType ?? 'general'}
-              onChange={(e) =>
+              onChange={(v: string) =>
                 setSettings((s) => ({
                   ...(s ?? EMPTY_SETTINGS),
-                  taskType: e.target.value === 'general' ? null : e.target.value,
+                  taskType: v === 'general' ? null : v,
                 }))
               }
-            >
-              {TASK_TYPES.map((t) => (
-                <option key={t} value={t}>
-                  {TASK_TYPE_LABELS[t] ?? t}
-                </option>
-              ))}
-            </select>
+              options={TASK_TYPES.map((t) => ({ value: t, label: TASK_TYPE_LABELS[t] ?? t }))}
+            />
 
             <label className="field-label mt-4" htmlFor="thinking">
               思考级别
             </label>
-            <select
+            <Select
               id="thinking"
-              aria-label="思考级别"
-              className="form-control"
+              virtual={false}
+              className="w-full"
               value={settings?.thinkingLevel ?? 'off'}
-              onChange={(e) =>
+              onChange={(v: string) =>
                 setSettings((s) => ({
                   ...(s ?? EMPTY_SETTINGS),
-                  thinkingLevel: e.target.value as SessionSettings['thinkingLevel'],
+                  thinkingLevel: v as SessionSettings['thinkingLevel'],
                 }))
               }
-            >
-              {THINKING_LEVELS.map((lv) => (
-                <option key={lv} value={lv}>
-                  {THINKING_LABELS[lv] ?? lv}
-                </option>
-              ))}
-            </select>
+              options={THINKING_LEVELS.map((lv) => ({ value: lv, label: THINKING_LABELS[lv] ?? lv }))}
+            />
             <label className="field-label mt-4" htmlFor="approval">
               审批策略
             </label>
-            <select
+            <Select
               id="approval"
-              aria-label="审批策略"
-              className="form-control"
+              virtual={false}
+              className="w-full"
               value={settings?.approvalPolicy ?? 'if_needed'}
-              onChange={(e) =>
+              onChange={(v: string) =>
                 setSettings((s) => ({
                   ...(s ?? EMPTY_SETTINGS),
-                  approvalPolicy: e.target.value as SessionSettings['approvalPolicy'],
+                  approvalPolicy: v as SessionSettings['approvalPolicy'],
                 }))
               }
-            >
-              {APPROVAL_POLICIES.map((p) => (
-                <option key={p} value={p}>
-                  {APPROVAL_LABELS[p] ?? p}
-                </option>
-              ))}
-            </select>
+              options={APPROVAL_POLICIES.map((p) => ({ value: p, label: APPROVAL_LABELS[p] ?? p }))}
+            />
             <div className="flex items-center gap-3 pt-5">
-              <button type="button" className="btn-primary" onClick={() => void save()}>
+              <Button type="primary" onClick={() => void save()}>
                 保存设置
-              </button>
+              </Button>
               {saved ? <p className="text-sm text-[var(--done)]">已保存</p> : null}
             </div>
           </div>

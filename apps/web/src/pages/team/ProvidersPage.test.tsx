@@ -6,18 +6,23 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { ProvidersPage } from '@/pages/team/ProvidersPage';
 import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
-import { Toaster, resetToasts } from '@/components/ui-feedback';
+import { App as AntdApp, ConfigProvider } from 'antd';
+import { FeedbackBinder, resetFeedback } from '@/feedback';
 import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 
 function renderPage(client: unknown) {
   return render(
     <ApiClientProvider client={client as ApiClient}>
       <MemoryRouter initialEntries={['/teams/tm-1/providers']}>
-        <Toaster />
-        <Routes>
+        <ConfigProvider autoInsertSpaceInButton={false}>
+          <AntdApp>
+            <FeedbackBinder />
+            <Routes>
           <Route path="/teams/:teamId/providers" element={<ProvidersPage />} />
           <Route path="/login" element={<div>登录页</div>} />
-        </Routes>
+            </Routes>
+          </AntdApp>
+        </ConfigProvider>
       </MemoryRouter>
     </ApiClientProvider>,
   );
@@ -43,7 +48,7 @@ function baseClient(): Record<string, unknown> {
 describe('ProvidersPage（FE3 · 团队强绑定）', () => {
   beforeEach(() => {
     resetMe();
-    resetToasts();
+    resetFeedback();
   });
 
   it('渲染列表：名称/协议 Tag/密钥尾号/启停 Tag，查询 URL 携带当前 teamId（隔离口径）', async () => {
@@ -84,7 +89,7 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
         apiKey: null,
       }),
     );
-    expect(await screen.findByTestId('toast-success')).toHaveTextContent('已创建');
+    expect(await screen.findAllByText(/已创建/)).not.toHaveLength(0);
   });
 
   it('探针：ok 时 toast 列出可达模型数，失败透出 message', async () => {
@@ -96,9 +101,9 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     renderPage({ ...baseClient(), probeProvider });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '探测连通性' }).length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByRole('button', { name: '探测连通性' })[0]!);
-    expect(await screen.findByTestId('toast-success')).toHaveTextContent('可达模型 2 个');
+    expect(await screen.findAllByText(/可达模型 2 个/)).not.toHaveLength(0);
     await userEvent.click(screen.getAllByRole('button', { name: '探测连通性' })[1]!);
-    expect(await screen.findByTestId('toast-error')).toHaveTextContent('401 未授权');
+    expect(await screen.findAllByText(/401 未授权/)).not.toHaveLength(0);
   });
 
   it('共享管理：可见性切换随保存下发、授权添加走 PUT 全量覆写、移除走 remove', async () => {
@@ -200,7 +205,7 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     expect(payload.capabilities.maxOutput).toBe(8192);
     // 全 payload 可 JSON 序列化（回归 QA-DEF-P2-02 的炸点原样复现路径）
     expect(() => JSON.stringify(createModel.mock.calls[0]?.[1])).not.toThrow();
-    expect(await screen.findByTestId('toast-success')).toHaveTextContent('已创建');
+    expect(await screen.findAllByText(/已创建/)).not.toHaveLength(0);
   });
 
   it('删除流：ConfirmDialog 确认后调 deleteProvider', async () => {

@@ -3,7 +3,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RolesPage } from '@/pages/tenant/RolesPage';
-import { makeMeFixture, orgError, renderPage, resetMe, resetToasts, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, orgError, renderPage, resetMe, resetFeedback, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/roles', route: '/tenants/t-1/roles' };
@@ -50,7 +50,7 @@ afterEach(() => {
 
 describe('RolesPage', () => {
   beforeEach(() => {
-    resetToasts();
+    resetFeedback();
   });
 
   it('渲染角色列表：内置角色标记只读，自定义角色可编辑删除', async () => {
@@ -126,7 +126,7 @@ describe('RolesPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '删除' }));
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() =>
-      expect(screen.getByTestId('toast-error')).toHaveTextContent('角色仍被成员引用，不可删除'),
+      expect(screen.getAllByText(/角色仍被成员引用，不可删除/).length).toBeGreaterThan(0),
     );
     expect(deleteRole).toHaveBeenCalledWith('t-1', 'r-custom');
   });
@@ -176,8 +176,9 @@ describe('RolesPage', () => {
     // 修改代码后提交：带预填的权限集调用 createRole
     await userEvent.type(screen.getByLabelText('角色代码'), 'reviewer2');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
-    await waitFor(() => expect(screen.getByTestId('toast-success')).toHaveTextContent('角色已创建'));
+    await waitFor(() => expect(screen.getAllByText(/角色已创建/).length).toBeGreaterThan(0));
     // 提交成功后弹窗关闭（表单随卸载清空）
-    expect(screen.queryByLabelText('显示名')).not.toBeInTheDocument();
+    // antd Modal 关闭走退场动画（jsdom 异步卸载）——缺席式等待
+    await waitFor(() => expect(screen.queryByLabelText('显示名')).not.toBeInTheDocument());
   });
 });

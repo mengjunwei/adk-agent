@@ -1,18 +1,22 @@
-// 模型供应商管理（FE3 · 团队域）：CRUD + 连通性探针 + 可见性/共享管理。
+// 模型供应商管理（FE3 · 团队域 →批5-1 antd 换装）：CRUD + 连通性探针 + 可见性/共享管理。
 // 隔离口径同 FE2（owner 硬性标准）：teamId 锚 = currentTeam、全查询携 teamId、
 // 无团队上下文空态不发请求；同名跨团队天然隔离（(team_id, name) 团队域唯一）。
 // 后端 P1 已全绿零改动（§4.1 矩阵：写 = provider:manage ∨ 属主/editor，服务端行级判定；
 // 前端按钮显隐以 provider:manage 码为准）。门控：provider:read / provider:manage。
+// 批5-1 表单内原生 select/textarea/checkbox 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
+import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { GrantDto, ModelCapabilities, ModelDto, ProviderDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
-import { ErrorBanner, Field, Modal } from '@/components/ui';
-import { DataTable, EmptyState, IconBtn, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
-import { ConfirmDialog, toast } from '@/components/ui-feedback';
+import { Field } from '@/components/ui';
+import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
+import { msg } from '@/feedback';
 import { UserSelector } from '@/components/UserSelector';
+import { Icon } from '@/components/feIcons';
 
 const PROTOCOL_LABEL: Record<number, string> = { 1: 'OpenAI 兼容', 2: 'Anthropic' };
 
@@ -124,32 +128,31 @@ export function ProvidersPage() {
 
   const pager = useClientPage(filtered);
 
-  const columns: Column<ProviderDto>[] = [
+  const columns: ColumnsType<ProviderDto> = [
     {
-      key: 'name',
-      header: '供应商',
-      className: 'min-w-[180px]',
-      titleOf: (p) => p.name,
-      render: (p) => <span className="cell-title">{p.name}</span>,
+      title: '供应商',
+      dataIndex: 'name',
+      ellipsis: true,
+      render: (_, p) => <span className="cell-title">{p.name}</span>,
     },
     {
-      key: 'protocol',
-      header: '协议',
-      className: 'w-36 text-center',
-      render: (p) => <Tag tone="accent">{PROTOCOL_LABEL[p.protocol] ?? String(p.protocol)}</Tag>,
+      title: '协议',
+      dataIndex: 'protocol',
+      width: 144,
+      align: 'center',
+      render: (_, p) => <Tag color="processing">{PROTOCOL_LABEL[p.protocol] ?? String(p.protocol)}</Tag>,
     },
     {
-      key: 'baseUrl',
-      header: 'Base URL',
-      className: 'min-w-[220px]',
-      titleOf: (p) => p.baseUrl,
-      render: (p) => <span className="cell-muted truncate">{p.baseUrl || '—'}</span>,
+      title: 'Base URL',
+      dataIndex: 'baseUrl',
+      ellipsis: { showTitle: true },
+      render: (_, p) => <span className="cell-muted truncate">{p.baseUrl || '—'}</span>,
     },
     {
-      key: 'keySuffix',
-      header: '密钥',
-      className: 'w-32',
-      render: (p) =>
+      title: '密钥',
+      dataIndex: 'keySuffix',
+      width: 128,
+      render: (_, p) =>
         p.keySuffix ? (
           <span className="cell-muted">…{p.keySuffix}</span>
         ) : (
@@ -157,39 +160,51 @@ export function ProvidersPage() {
         ),
     },
     {
-      key: 'visibility',
-      header: '可见性',
-      className: 'w-28 text-center',
-      render: (p) => (p.visibility === 2 ? <Tag tone="neutral">私有</Tag> : <Tag tone="success">团队可见</Tag>),
+      title: '可见性',
+      dataIndex: 'visibility',
+      width: 112,
+      align: 'center',
+      render: (_, p) => (p.visibility === 2 ? <Tag>私有</Tag> : <Tag color="success">团队可见</Tag>),
     },
     {
-      key: 'enabled',
-      header: '状态',
-      className: 'w-24 text-center',
-      render: (p) => (p.enabled ? <Tag tone="success">启用</Tag> : <Tag tone="danger">已停用</Tag>),
+      title: '状态',
+      dataIndex: 'enabled',
+      width: 96,
+      align: 'center',
+      render: (_, p) => (p.enabled ? <Tag color="success">启用</Tag> : <Tag color="error">已停用</Tag>),
     },
     {
+      title: '操作',
       key: 'actions',
-      header: '操作',
-      className: 'w-40 text-center',
-      render: (p) =>
+      width: 200,
+      align: 'center',
+      render: (_, p) =>
         rowEditable(p) ? (
           <span className="inline-flex justify-center gap-1">
-            <IconBtn
-              icon="search"
-              label="探测连通性"
+            <Button
+              type="text"
+              size="small"
+              title="探测连通性"
+              aria-label="探测连通性"
               disabled={probing === p.id}
+              icon={<Icon name="search" size={15} />}
               onClick={() => void probe(p)}
             />
-            <IconBtn
-              icon="power"
-              label={p.enabled ? '停用' : '启用'}
-              tone={p.enabled ? 'danger' : 'success'}
+            <Button
+              type="text"
+              size="small"
+              danger={p.enabled}
+              title={p.enabled ? '停用' : '启用'}
+              aria-label={p.enabled ? '停用' : '启用'}
+              icon={<Icon name="power" size={15} />}
               onClick={() => void toggleEnabled(p)}
             />
-            <IconBtn
-              icon="pencil"
-              label="编辑"
+            <Button
+              type="text"
+              size="small"
+              title="编辑"
+              aria-label="编辑"
+              icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setEditing(p);
                 setForm({
@@ -206,8 +221,23 @@ export function ProvidersPage() {
                 void openSharing(p);
               }}
             />
-            <IconBtn icon="archive" label="模型" onClick={() => void openModels(p)} />
-            <IconBtn icon="trash" label="删除" tone="danger" onClick={() => setRemoving(p)} />
+            <Button
+              type="text"
+              size="small"
+              title="模型"
+              aria-label="模型"
+              icon={<Icon name="archive" size={15} />}
+              onClick={() => void openModels(p)}
+            />
+            <Button
+              type="text"
+              size="small"
+              danger
+              title="删除"
+              aria-label="删除"
+              icon={<Icon name="trash" size={15} />}
+              onClick={() => setRemoving(p)}
+            />
           </span>
         ) : (
           <span className="text-xs text-[var(--muted)]">只读</span>
@@ -221,12 +251,12 @@ export function ProvidersPage() {
     try {
       const r = await client.probeProvider(teamId, p.id);
       if (r.ok) {
-        toast.success(`「${p.name}」连通正常${r.models.length > 0 ? `，可达模型 ${r.models.length} 个` : ''}`);
+        msg.success(`「${p.name}」连通正常${r.models.length > 0 ? `，可达模型 ${r.models.length} 个` : ''}`);
       } else {
-        toast.error(`「${p.name}」探测失败：${r.message}`);
+        msg.error(`「${p.name}」探测失败：${r.message}`);
       }
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '探测失败');
+      msg.error(e instanceof Error ? e.message : '探测失败');
     } finally {
       setProbing(null);
     }
@@ -237,10 +267,10 @@ export function ProvidersPage() {
     setSubmitting(true);
     try {
       await client.updateProvider(teamId, p.id, { enabled: !p.enabled });
-      toast.success(`供应商「${p.name}」已${p.enabled ? '停用' : '启用'}`);
+      msg.success(`供应商「${p.name}」已${p.enabled ? '停用' : '启用'}`);
       load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '状态变更失败');
+      msg.error(e instanceof Error ? e.message : '状态变更失败');
     } finally {
       setSubmitting(false);
     }
@@ -257,7 +287,7 @@ export function ProvidersPage() {
       setModelTab('list');
       setModelError(null);
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '模型清单加载失败');
+      msg.error(e instanceof Error ? e.message : '模型清单加载失败');
     }
   };
 
@@ -291,10 +321,10 @@ export function ProvidersPage() {
       };
       if (modelForm.id) {
         await client.updateModel(teamId, modelForm.id, body);
-        toast.success(`模型「${modelForm.displayName.trim()}」已更新`);
+        msg.success(`模型「${modelForm.displayName.trim()}」已更新`);
       } else {
         await client.createModel(teamId, body);
-        toast.success(`模型「${modelForm.displayName.trim()}」已创建`);
+        msg.success(`模型「${modelForm.displayName.trim()}」已创建`);
       }
       setModelTab('list');
       // 刷新当前供应商的模型清单
@@ -313,10 +343,10 @@ export function ProvidersPage() {
     setSubmitting(true);
     try {
       await client.deleteModel(teamId, m.id);
-      toast.success(`模型「${m.displayName || m.modelKey}」已删除`);
+      msg.success(`模型「${m.displayName || m.modelKey}」已删除`);
       setModels((rows) => (rows ?? []).filter((x) => x.id !== m.id));
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '删除模型失败');
+      msg.error(e instanceof Error ? e.message : '删除模型失败');
     } finally {
       setSubmitting(false);
     }
@@ -366,7 +396,7 @@ export function ProvidersPage() {
       });
       setCreating(false);
       setForm(EMPTY_FORM);
-      toast.success(`供应商「${form.name.trim()}」已创建`);
+      msg.success(`供应商「${form.name.trim()}」已创建`);
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '创建供应商失败，请稍后重试');
@@ -394,7 +424,7 @@ export function ProvidersPage() {
         await client.setProviderVisibility(teamId, editing.id, visibility);
       }
       setEditing(null);
-      toast.success('供应商已更新');
+      msg.success('供应商已更新');
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '更新供应商失败，请稍后重试');
@@ -408,11 +438,11 @@ export function ProvidersPage() {
     setSubmitting(true);
     try {
       await client.deleteProvider(teamId, removing.id);
-      toast.success(`供应商「${removing.name}」已删除`);
+      msg.success(`供应商「${removing.name}」已删除`);
       setRemoving(null);
       load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '删除供应商失败');
+      msg.error(e instanceof Error ? e.message : '删除供应商失败');
       setRemoving(null);
     } finally {
       setSubmitting(false);
@@ -439,9 +469,9 @@ export function ProvidersPage() {
       );
       setGrants(next);
       setGrantTarget('');
-      toast.success('授权已更新');
+      msg.success('授权已更新');
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '授权更新失败');
+      msg.error(e instanceof Error ? e.message : '授权更新失败');
     }
   };
 
@@ -450,17 +480,17 @@ export function ProvidersPage() {
     try {
       await client.removeProviderGrant(teamId, editing.id, userId, relation);
       setGrants((g) => g.filter((x) => x.userId !== userId));
-      toast.success('授权已移除');
+      msg.success('授权已移除');
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '授权移除失败');
+      msg.error(e instanceof Error ? e.message : '授权移除失败');
     }
   };
 
   const formFields = (
     <div className="space-y-4">
-      <ErrorBanner message={dialogError} />
+      {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
       <Field label="名称" htmlFor="provider-name" hint="本团队内唯一；跨团队同名互不影响。">
-        <input id="provider-name" className="form-control" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="例如：OpenRouter" />
+        <Input id="provider-name" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="例如：OpenRouter" />
       </Field>
       <Field label="协议" htmlFor="provider-protocol">
         <select id="provider-protocol" className="form-control" value={form.protocol} onChange={(e) => setForm((f) => ({ ...f, protocol: Number(e.target.value) }))}>
@@ -469,14 +499,14 @@ export function ProvidersPage() {
         </select>
       </Field>
       <Field label="Base URL" htmlFor="provider-baseurl" hint="例如：https://openrouter.ai/api/v1">
-        <input id="provider-baseurl" className="form-control font-mono text-xs" value={form.baseUrl} onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))} />
+        <Input id="provider-baseurl" className="font-mono text-xs" value={form.baseUrl} onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))} />
       </Field>
       <Field
         label="API Key"
         htmlFor="provider-apikey"
         hint={editing != null ? `留空 = 不变更（当前尾号 …${editing.keySuffix || '—'}）；服务端加密存储，列表只显示尾号。` : '服务端加密存储，列表只显示尾号。'}
       >
-        <input id="provider-apikey" type="password" className="form-control font-mono text-xs" value={form.apiKey} onChange={(e) => setForm((f) => ({ ...f, apiKey: e.target.value }))} placeholder={editing != null ? '留空不变更' : 'sk-…'} />
+        <Input id="provider-apikey" type="password" className="font-mono text-xs" value={form.apiKey} onChange={(e) => setForm((f) => ({ ...f, apiKey: e.target.value }))} placeholder={editing != null ? '留空不变更' : 'sk-…'} />
       </Field>
       <label className="flex items-center gap-2 text-sm text-[var(--text)]">
         <input type="checkbox" checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))} />
@@ -513,7 +543,15 @@ export function ProvidersPage() {
                 {g.displayName || g.username || g.userId}
                 <span className="ml-2 font-mono text-[10px] text-[var(--muted)]">{g.relation}</span>
               </span>
-              <IconBtn icon="x" label="移除授权" tone="danger" onClick={() => void removeGrant(g.userId, g.relation)} />
+              <Button
+                type="text"
+                size="small"
+                danger
+                title="移除授权"
+                aria-label="移除授权"
+                icon={<Icon name="x" size={15} />}
+                onClick={() => void removeGrant(g.userId, g.relation)}
+              />
             </div>
           ))
         )}
@@ -532,9 +570,9 @@ export function ProvidersPage() {
           <option value="viewer">viewer（可查看）</option>
           <option value="editor">editor（可编辑）</option>
         </select>
-        <button type="button" className="btn-plain" disabled={!grantTarget} onClick={() => void addGrant()}>
+        <Button disabled={!grantTarget} onClick={() => void addGrant()}>
           添加授权
-        </button>
+        </Button>
       </div>
     </div>
   ) : null;
@@ -545,7 +583,7 @@ export function ProvidersPage() {
         <div className="flex flex-1 items-center gap-2.5">
           <span className="title-accent" aria-hidden="true" />
           <h2>模型供应商</h2>
-          {currentTeam ? <Tag tone="accent">{currentTeam.name}</Tag> : null}
+          {currentTeam ? <Tag color="processing">{currentTeam.name}</Tag> : null}
         </div>
         <div className="header-right">
           <Link to="/" className="header-link">
@@ -555,69 +593,86 @@ export function ProvidersPage() {
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col px-6 py-5">
-        <ErrorBanner message={loadError} />
+        {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
             <>
-              <SearchInput value={keyword} onChange={(v) => { setKeyword(v); pager.reset(); }} placeholder="搜索名称、URL 或密钥尾号…" />
-              <Tag tone="accent">共 {providers?.length ?? 0} 个</Tag>
+              <Input
+                allowClear
+                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  pager.reset();
+                }}
+                placeholder="搜索名称、URL 或密钥尾号…"
+                style={{ width: 224 }}
+              />
+              <Tag color="processing">共 {providers?.length ?? 0} 个</Tag>
             </>
           }
           right={
             <RequirePerm code="provider:manage" scope="team">
-              <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
+              <Button type="primary" onClick={() => setCreating(true)}>
                 新建供应商
-              </button>
+              </Button>
             </RequirePerm>
           }
         />
-        <DataTable
-          columns={columns}
-          rows={teamId ? (providers === null ? null : pager.pageRows) : []}
-          rowKey={(p) => p.id}
-          empty={
-            <EmptyState
-              icon="archive"
-              title={keyword ? '没有匹配的供应商' : teamId ? '本团队暂无供应商' : '选择租户与团队后查看'}
-              hint={
-                keyword
-                  ? '换个关键词试试'
-                  : teamId
-                    ? '点击右上角「新建供应商」接入模型服务；配置后本团队的模型清单即可在会话设置中选择'
-                    : '在顶部切换器选择租户与团队后管理本团队的模型供应商'
-              }
-              action={
-                !keyword && teamId ? (
-                  <RequirePerm code="provider:manage" scope="team">
-                    <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
-                      新建供应商
-                    </button>
-                  </RequirePerm>
-                ) : undefined
-              }
-            />
-          }
-        />
-        <Pagination
-          total={pager.total}
-          page={pager.page}
-          pageSize={pager.pageSize}
-          onPageChange={pager.setPage}
-          onPageSizeChange={(s) => pager.setPageSize(s)}
-        />
+        <div data-testid="data-table" className="flex-1 overflow-auto">
+          <Table
+            size="middle"
+            columns={columns}
+            dataSource={teamId ? (providers === null ? undefined : pager.pageRows) : []}
+            rowKey="id"
+            loading={teamId ? providers === null : false}
+            pagination={false}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    <>
+                      <div className="text-sm font-semibold text-[var(--text-h)]">
+                        {keyword ? '没有匹配的供应商' : teamId ? '本团队暂无供应商' : '选择租户与团队后查看'}
+                      </div>
+                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
+                        {keyword
+                          ? '换个关键词试试'
+                          : teamId
+                            ? '点击右上角「新建供应商」接入模型服务；配置后本团队的模型清单即可在会话设置中选择'
+                            : '在顶部切换器选择租户与团队后管理本团队的模型供应商'}
+                      </div>
+                    </>
+                  }
+                >
+                  {!keyword && teamId ? (
+                    <RequirePerm code="provider:manage" scope="team">
+                      <Button type="primary" onClick={() => setCreating(true)}>
+                        新建供应商
+                      </Button>
+                    </RequirePerm>
+                  ) : null}
+                </Empty>
+              ),
+            }}
+          />
+        </div>
+        <Pager pager={pager} />
       </main>
 
       <Modal
         open={creating}
         title="新建供应商"
-        onClose={() => {
+        destroyOnHidden
+        onCancel={() => {
           setCreating(false);
           setDialogError(null);
         }}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitCreate()}>
-            {submitting ? '创建中…' : '创建'}
-          </button>
+          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+            创建
+          </Button>
         }
       >
         {formFields}
@@ -626,34 +681,41 @@ export function ProvidersPage() {
       <Modal
         open={editing != null}
         title={`编辑供应商 — ${editing?.name ?? ''}`}
-        onClose={() => setEditing(null)}
+        destroyOnHidden
+        onCancel={() => setEditing(null)}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitEdit()}>
+          <Button type="primary" loading={submitting} onClick={() => void submitEdit()}>
             保存
-          </button>
+          </Button>
         }
       >
         {formFields}
         {sharingFields}
       </Modal>
 
-      <ConfirmDialog
+      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
+      <Modal
         open={removing != null}
         title="删除供应商"
-        message={`删除「${removing?.name}」？其模型清单将随之不可用，依赖该供应商的会话需重新选择模型；不可恢复。`}
-        confirmText="确认删除"
-        danger
-        submitting={submitting}
-        onConfirm={() => void submitRemove()}
-        onClose={() => setRemoving(null)}
-      />
+        okText="确认删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        confirmLoading={submitting}
+        onOk={() => void submitRemove()}
+        onCancel={() => setRemoving(null)}
+      >
+        <p className="text-sm leading-6 text-[var(--text)]">
+          {`删除「${removing?.name}」？其模型清单将随之不可用，依赖该供应商的会话需重新选择模型；不可恢复。`}
+        </p>
+      </Modal>
 
       {/* 批4b：模型管理弹窗（Tab 分区：清单/表单不同屏——QA-DEF-P2-05 观感修复；
           供应商维度隔离；tags 受控词表 checkbox；capability 数值走 JSON number） */}
       <Modal
         open={modelModal}
         title={`模型管理 — ${editing?.name ?? ''}`}
-        onClose={() => {
+        destroyOnHidden
+        onCancel={() => {
           setModelModal(false);
           setModelForm(emptyModelForm);
         }}
@@ -693,7 +755,7 @@ export function ProvidersPage() {
                   <div className="min-w-0">
                     <div className="truncate text-[13px] text-[var(--text)]">
                       {m.displayName || m.modelKey}
-                      {m.isDefault ? <span className="ml-2 align-middle"><Tag tone="accent">默认锚</Tag></span> : null}
+                      {m.isDefault ? <span className="ml-2 align-middle"><Tag color="processing">默认锚</Tag></span> : null}
                     </div>
                     <div className="truncate font-mono text-[10px] text-[var(--muted)]">
                       {m.modelKey} · ctx {m.capabilities.contextWindow} · out {m.capabilities.maxOutput}
@@ -701,9 +763,12 @@ export function ProvidersPage() {
                     </div>
                   </div>
                   <span className="inline-flex shrink-0 gap-1">
-                    <IconBtn
-                      icon="pencil"
-                      label="编辑"
+                    <Button
+                      type="text"
+                      size="small"
+                      title="编辑"
+                      aria-label="编辑"
+                      icon={<Icon name="pencil" size={15} />}
                       onClick={() => {
                         setModelForm({
                           id: m.id,
@@ -720,57 +785,63 @@ export function ProvidersPage() {
                         setModelTab('form');
                       }}
                     />
-                    <IconBtn icon="trash" label="删除" tone="danger" onClick={() => void deleteModel(m)} />
+                    <Button
+                      type="text"
+                      size="small"
+                      danger
+                      title="删除"
+                      aria-label="删除"
+                      icon={<Icon name="trash" size={15} />}
+                      onClick={() => void deleteModel(m)}
+                    />
                   </span>
                 </div>
               ))
             )}
             <div className="pt-2">
-              <button
-                type="button"
-                className="btn-primary"
+              <Button
+                type="primary"
                 onClick={() => {
                   setModelForm(emptyModelForm);
                   setModelTab('form');
                 }}
               >
                 新建模型
-              </button>
+              </Button>
             </div>
           </div>
         ) : (
           <div className="space-y-3 pt-1">
-            <ErrorBanner message={modelError} />
+            {modelError ? <Alert type="error" showIcon message={modelError} /> : null}
             <div className="grid grid-cols-2 gap-3">
               <Field label="modelKey" htmlFor="model-key" hint="上游模型标识（如 glm-5.3-flash），与代理/网关侧实际模型名核对一致。">
-                <input
+                <Input
                   id="model-key"
-                  className="form-control font-mono text-xs"
+                  className="font-mono text-xs"
                   value={modelForm.modelKey}
                   disabled={modelForm.id != null}
                   onChange={(e) => setModelForm((f) => ({ ...f, modelKey: e.target.value }))}
                 />
               </Field>
               <Field label="显示名" htmlFor="model-display">
-                <input
+                <Input
                   id="model-display"
-                  className="form-control"
                   value={modelForm.displayName}
                   onChange={(e) => setModelForm((f) => ({ ...f, displayName: e.target.value }))}
                 />
               </Field>
               <Field label="上下文窗口" htmlFor="model-ctx">
-                <input
+                <Input
                   id="model-ctx"
-                  className="form-control font-mono text-xs"
+                  className="font-mono text-xs"
                   value={modelForm.contextWindow}
                   onChange={(e) => setModelForm((f) => ({ ...f, contextWindow: e.target.value }))}
                 />
               </Field>
               <Field label="最大输出" htmlFor="model-maxout">
-                <input
+                <Input
                   id="model-maxout"
-                  className="form-control font-mono text-xs"
+                  className="font-mono text-xs"
                   value={modelForm.maxOutput}
                   onChange={(e) => setModelForm((f) => ({ ...f, maxOutput: e.target.value }))}
                 />
@@ -821,24 +892,17 @@ export function ProvidersPage() {
               </div>
             </Field>
             <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                className="btn-plain"
+              <Button
                 onClick={() => {
                   setModelForm(emptyModelForm);
                   setModelTab('list');
                 }}
               >
                 返回清单
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={submitting}
-                onClick={() => void saveModel()}
-              >
-                {submitting ? '保存中…' : modelForm.id ? '保存模型' : '创建模型'}
-              </button>
+              </Button>
+              <Button type="primary" loading={submitting} onClick={() => void saveModel()}>
+                {modelForm.id ? '保存模型' : '创建模型'}
+              </Button>
             </div>
           </div>
         )}

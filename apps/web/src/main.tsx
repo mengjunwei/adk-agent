@@ -1,14 +1,19 @@
 // 全工程唯一允许 import @tauri-apps/api 的位置（Global Constraints）。
+// antd v5 + React 19 官方兼容补丁：必须早于任何 antd 渲染（wave/静态方法）。
+import '@ant-design/v5-patch-for-react-19';
 import { isTauri } from '@tauri-apps/api/core';
-import { StrictMode } from 'react';
+import { StrictMode, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { HashRouter } from 'react-router';
+import { App as AntdApp, ConfigProvider } from 'antd';
+import zhCN from 'antd/locale/zh_CN';
 import { ApiClient } from '@/api/client';
 import { resolveBaseURL } from '@/api/baseUrl';
 import { ApiClientProvider } from '@/api/context';
 import { CapabilitiesProvider } from '@/capabilities';
 import { MeProvider } from '@/auth/MeContext';
-import { ToastHost } from '@/components/toast';
+import { antdTheme, useHtmlTheme } from '@/antdTheme';
+import { FeedbackBinder } from '@/feedback';
 import { setDesktopMode } from '@/env';
 import { initTheme } from '@/theme';
 import { AppRouter } from '@/router';
@@ -39,14 +44,28 @@ async function boot(): Promise<void> {
         <ApiClientProvider client={client}>
           <MeProvider>
             <CapabilitiesProvider client={client}>
-              <AppRouter />
-              {/* 全局反馈宿主（四色 toast，cortex 模式 6 异常态/v2 第六节） */}
-              <ToastHost />
+              <ThemedProviders>
+                <AppRouter />
+              </ThemedProviders>
             </CapabilitiesProvider>
           </MeProvider>
         </ApiClientProvider>
       </HashRouter>
     </StrictMode>,
+  );
+}
+
+/** antd 上下文根：locale + 主题（跟 data-theme 切换算法）+ App（message 桥宿主）。
+ * 替代原 ToastHost 挂载（toast 三套归一见 @/feedback）。 */
+function ThemedProviders({ children }: { children: ReactNode }) {
+  const t = useHtmlTheme();
+  return (
+    <ConfigProvider locale={zhCN} theme={antdTheme(t)} autoInsertSpaceInButton={false}>
+      <AntdApp>
+        <FeedbackBinder />
+        {children}
+      </AntdApp>
+    </ConfigProvider>
   );
 }
 

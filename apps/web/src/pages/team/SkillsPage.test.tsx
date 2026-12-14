@@ -6,7 +6,8 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { SkillsPage } from '@/pages/team/SkillsPage';
 import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
-import { Toaster, resetToasts } from '@/components/ui-feedback';
+import { App as AntdApp, ConfigProvider } from 'antd';
+import { FeedbackBinder, resetFeedback } from '@/feedback';
 import { makeMeFixture, resetMe, setupMe, type Me } from '@/test/tenantTeamTestHarness';
 
 /** 同名夹具（TC-FE2-03/04）：团队 A/B 各建同名 deploy，版本不同——互斥可见的核心证据面。 */
@@ -42,11 +43,15 @@ function renderPage(client: unknown) {
   return render(
     <ApiClientProvider client={client as ApiClient}>
       <MemoryRouter initialEntries={['/teams/tm-1/skills']}>
-        <Toaster />
-        <Routes>
+        <ConfigProvider autoInsertSpaceInButton={false}>
+          <AntdApp>
+            <FeedbackBinder />
+            <Routes>
           <Route path="/teams/:teamId/skills" element={<SkillsPage />} />
           <Route path="/login" element={<div>登录页</div>} />
-        </Routes>
+            </Routes>
+          </AntdApp>
+        </ConfigProvider>
       </MemoryRouter>
     </ApiClientProvider>,
   );
@@ -60,7 +65,7 @@ const SKILLS = [
 describe('SkillsPage（FE2 · 团队强绑定）', () => {
   beforeEach(() => {
     resetMe();
-    resetToasts();
+    resetFeedback();
   });
 
   it('渲染列表：slug/版本/启停 Tag 化，查询 URL 携带当前 teamId（隔离口径）', async () => {
@@ -95,7 +100,7 @@ describe('SkillsPage（FE2 · 团队强绑定）', () => {
     await userEvent.type(screen.getByLabelText('内容（.md 全文）'), '---\nname: review-helper\n---\n正文');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
     await waitFor(() => expect(createSkill).toHaveBeenCalledWith('tm-1', { slug: 'review-helper', content: expect.stringContaining('正文') }));
-    expect(await screen.findByTestId('toast-success')).toHaveTextContent('已创建');
+    expect(await screen.findAllByText(/已创建/)).not.toHaveLength(0);
   });
 
   it('启停切换：updateSkill 传反相 enabled', async () => {
@@ -137,6 +142,6 @@ describe('SkillsPage（FE2 · 团队强绑定）', () => {
     await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteSkill).toHaveBeenCalledWith('tm-1', 'sk-1'));
-    expect(await screen.findByTestId('toast-error')).toHaveTextContent('内置 Skill 不可删除');
+    expect(await screen.findAllByText(/内置 Skill 不可删除/)).not.toHaveLength(0);
   });
 });

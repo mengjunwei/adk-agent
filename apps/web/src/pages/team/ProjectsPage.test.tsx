@@ -6,18 +6,23 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { ProjectsPage } from '@/pages/team/ProjectsPage';
 import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
-import { Toaster, resetToasts } from '@/components/ui-feedback';
+import { App as AntdApp, ConfigProvider } from 'antd';
+import { FeedbackBinder, resetFeedback } from '@/feedback';
 import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 
 function renderPage(client: unknown) {
   return render(
     <ApiClientProvider client={client as ApiClient}>
       <MemoryRouter initialEntries={['/teams/tm-1/projects']}>
-        <Toaster />
-        <Routes>
+        <ConfigProvider autoInsertSpaceInButton={false}>
+          <AntdApp>
+            <FeedbackBinder />
+            <Routes>
           <Route path="/teams/:teamId/projects" element={<ProjectsPage />} />
           <Route path="/login" element={<div>登录页</div>} />
-        </Routes>
+            </Routes>
+          </AntdApp>
+        </ConfigProvider>
       </MemoryRouter>
     </ApiClientProvider>,
   );
@@ -35,7 +40,7 @@ function baseClient(): Record<string, unknown> {
 describe('ProjectsPage（FE3 · 团队强绑定）', () => {
   beforeEach(() => {
     resetMe();
-    resetToasts();
+    resetFeedback();
   });
 
   it('渲染列表：名称/归档 Tag/描述，查询 URL 携带当前 teamId（隔离口径）', async () => {
@@ -76,7 +81,7 @@ describe('ProjectsPage（FE3 · 团队强绑定）', () => {
     await waitFor(() =>
       expect(createProject).toHaveBeenCalledWith('tm-1', { name: '官网重构', description: '门户站点' }),
     );
-    expect(await screen.findByTestId('toast-success')).toHaveTextContent('已创建');
+    expect(await screen.findAllByText(/已创建/)).not.toHaveLength(0);
   });
 
   it('改名：默认项目保护 1001 文案透出（边界格 A）', async () => {
@@ -90,7 +95,7 @@ describe('ProjectsPage（FE3 · 团队强绑定）', () => {
     await userEvent.type(renameInput, '改名尝试');
     await userEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => expect(updateProject).toHaveBeenCalledWith('tm-1', 'pj-1', { name: '改名尝试' }));
-    expect(await screen.findByTestId('error-banner')).toHaveTextContent('默认项目不可改名');
+    expect(await screen.findAllByText(/默认项目不可改名/)).not.toHaveLength(0);
   });
 
   it('归档流：ConfirmDialog 确认后调 archiveProject（DELETE 软删），默认项目拒归档 toast 透出', async () => {
@@ -101,6 +106,6 @@ describe('ProjectsPage（FE3 · 团队强绑定）', () => {
     await userEvent.click(screen.getAllByRole('button', { name: '归档' })[0]!);
     await userEvent.click(screen.getByRole('button', { name: '确认归档' }));
     await waitFor(() => expect(archiveProject).toHaveBeenCalledWith('tm-1', 'pj-1'));
-    expect(await screen.findByTestId('toast-error')).toHaveTextContent('默认项目不可归档');
+    expect(await screen.findAllByText(/默认项目不可归档/)).not.toHaveLength(0);
   });
 });

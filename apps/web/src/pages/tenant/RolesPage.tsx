@@ -1,18 +1,21 @@
-// 角色管理（FE1b 草稿·Commit 2）：DataTable + 权限码展示 + PermCheckTree（分组树
-// 三态联动）+ 内置角色只读 Tag + 删除 ConfirmDialog + toast。
+// 角色管理（FE1b→批5-1 antd 换装）：Table + 权限码展示 + PermCheckTree（自研保留，
+// 分组树三态联动）+ 内置角色只读 Tag + 删除 antd Modal 危险确认 + message。
 // Commit 1 联动：listRoles/createRole/updateRole/deleteRole 全部带 tenantId；
 // createRole body 扁平 perms{name 必填}（旧 menuPerms/resourcePerms 会被后端忽略）。
 // 门控：menu:roles；写操作 role:manage（scope tenant）。4702 内置拒改/删、4703 被引用拒删。
-// 放行后替换 RolesPage.tsx。
+// 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
+import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { PermItemDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
-import { ErrorBanner, Field, Modal } from '@/components/ui';
-import { DataTable, EmptyState, IconBtn, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
-import { ConfirmDialog, toast } from '@/components/ui-feedback';
+import { Icon } from '@/components/feIcons';
+import { Field } from '@/components/ui';
+import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
+import { msg } from '@/feedback';
 import { PermCheckTree } from '@/components/PermCheckTree';
 
 export function RolesPage() {
@@ -80,31 +83,31 @@ export function RolesPage() {
 
   const pager = useClientPage(filtered);
 
-  const columns: Column<RoleDto>[] = [
+  const columns: ColumnsType<RoleDto> = [
     {
+      title: '角色',
       key: 'name',
-      header: '角色',
-      className: 'min-w-[180px]',
-      render: (r) => (
+      ellipsis: true,
+      render: (_, r) => (
         <span className="cell-title">
           {r.name || r.code}
           <span className="ml-2 font-mono text-[11px] font-normal text-[var(--muted)]">{r.code}</span>
-          {r.builtin ? <span className="ml-2 align-middle"><Tag tone="neutral">内置</Tag></span> : null}
+          {r.builtin ? <span className="ml-2 align-middle"><Tag>内置</Tag></span> : null}
         </span>
       ),
     },
     {
-      key: 'scope',
-      header: '级别',
-      className: 'w-24 text-center',
-      render: (r) => (r.scope === 1 ? <Tag tone="accent">租户级</Tag> : <Tag tone="accent">团队级</Tag>),
+      title: '级别',
+      dataIndex: 'scope',
+      width: 96,
+      align: 'center',
+      render: (_, r) => <Tag color="processing">{r.scope === 1 ? '租户级' : '团队级'}</Tag>,
     },
     {
+      title: '权限码',
       key: 'perms',
-      header: '权限码',
-      className: 'min-w-[220px]',
-      titleOf: (r) => permsOf(r).join('、') || undefined,
-      render: (r) => {
+      ellipsis: { showTitle: true },
+      render: (_, r) => {
         const perms = permsOf(r);
         return perms.length > 0 ? (
           <span className="text-xs text-[var(--muted)]">
@@ -121,17 +124,21 @@ export function RolesPage() {
       },
     },
     {
+      title: '操作',
       key: 'actions',
-      header: '操作',
-      className: 'w-28 text-center',
-      render: (r) => (
+      width: 128,
+      align: 'center',
+      render: (_, r) => (
         <RequirePerm code="role:manage" scope="tenant">
           {r.builtin ? (
             <span className="inline-flex items-center gap-1">
               {/* cortex 语义：内置只读但可复制——从基线派生新自定义角色 */}
-              <IconBtn
-                icon="archive"
-                label="复制为新角色"
+              <Button
+                type="text"
+                size="small"
+                title="复制为新角色"
+                aria-label="复制为新角色"
+                icon={<Icon name="archive" size={15} />}
                 onClick={() => {
                   setCreating(true);
                   setCode('');
@@ -145,9 +152,12 @@ export function RolesPage() {
             </span>
           ) : (
             <span className="inline-flex justify-center gap-1">
-              <IconBtn
-                icon="pencil"
-                label="编辑"
+              <Button
+                type="text"
+                size="small"
+                title="编辑"
+                aria-label="编辑"
+                icon={<Icon name="pencil" size={15} />}
                 onClick={() => {
                   setEditing(r);
                   setEditName(r.name);
@@ -155,9 +165,12 @@ export function RolesPage() {
                   setDialogError(null);
                 }}
               />
-              <IconBtn
-                icon="archive"
-                label="复制为新角色"
+              <Button
+                type="text"
+                size="small"
+                title="复制为新角色"
+                aria-label="复制为新角色"
+                icon={<Icon name="archive" size={15} />}
                 onClick={() => {
                   // cortex 模式复制：代码留空（必填校验拦）、名称加（副本）、
                   // 级别与权限集全量继承——从基线派生新自定义角色
@@ -169,7 +182,15 @@ export function RolesPage() {
                   setDialogError(null);
                 }}
               />
-              <IconBtn icon="trash" label="删除" tone="danger" onClick={() => setRemoving(r)} />
+              <Button
+                type="text"
+                size="small"
+                danger
+                title="删除"
+                aria-label="删除"
+                icon={<Icon name="trash" size={15} />}
+                onClick={() => setRemoving(r)}
+              />
             </span>
           )}
         </RequirePerm>
@@ -193,7 +214,7 @@ export function RolesPage() {
       setCode('');
       setName('');
       setChecked(new Set());
-      toast.success('角色已创建');
+      msg.success('角色已创建');
       void refresh();
       load();
     } catch (e: unknown) {
@@ -214,7 +235,7 @@ export function RolesPage() {
         perms: [...editChecked],
       });
       setEditing(null);
-      toast.success('角色权限集已保存');
+      msg.success('角色权限集已保存');
       void refresh();
       load();
     } catch (e: unknown) {
@@ -230,13 +251,13 @@ export function RolesPage() {
     setSubmitting(true);
     try {
       await client.deleteRole(tenantId, removing.id);
-      toast.success(`角色「${removing.name || removing.code}」已删除`);
+      msg.success(`角色「${removing.name || removing.code}」已删除`);
       setRemoving(null);
       void refresh();
       load();
     } catch (e: unknown) {
       // 4702 内置 / 4703 被成员引用——服务端消息直接透出
-      toast.error(e instanceof Error ? e.message : '删除角色失败');
+      msg.error(e instanceof Error ? e.message : '删除角色失败');
       setRemoving(null);
     } finally {
       setSubmitting(false);
@@ -264,73 +285,94 @@ export function RolesPage() {
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col px-6 py-5">
-        <ErrorBanner message={loadError} />
+        {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
             <>
-              <SearchInput value={keyword} onChange={(v) => { setKeyword(v); pager.reset(); }} placeholder="搜索角色或权限码…" />
-              <Tag tone="accent">共 {roles?.length ?? 0} 个</Tag>
+              <Input
+                allowClear
+                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  pager.reset();
+                }}
+                placeholder="搜索角色或权限码…"
+                style={{ width: 224 }}
+              />
+              <Tag color="processing">共 {roles?.length ?? 0} 个</Tag>
             </>
           }
           right={
             <RequirePerm code="role:manage" scope="tenant">
-              <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
+              <Button type="primary" onClick={() => setCreating(true)}>
                 新建角色
-              </button>
+              </Button>
             </RequirePerm>
           }
         />
-        <DataTable
-          columns={columns}
-          rows={roles === null ? null : pager.pageRows}
-          rowKey={(r) => r.id}
-          empty={
-            <EmptyState
-              icon="shield"
-              title={keyword ? '没有匹配的角色' : '暂无自定义角色'}
-              hint={keyword ? '换个关键词试试' : '内置角色（租户管理员/团队成员等）默认就绪；点击右上角「新建角色」创建自定义角色'}
-              action={
-                !keyword ? (
-                  <RequirePerm code="role:manage" scope="tenant">
-                    <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
-                      新建角色
-                    </button>
-                  </RequirePerm>
-                ) : undefined
-              }
-            />
-          }
-        />
-        <Pagination
-          total={pager.total}
-          page={pager.page}
-          pageSize={pager.pageSize}
-          onPageChange={pager.setPage}
-          onPageSizeChange={(s) => pager.setPageSize(s)}
-        />
+        <div data-testid="data-table" className="flex-1 overflow-auto">
+          <Table
+            size="middle"
+            columns={columns}
+            dataSource={roles === null ? undefined : pager.pageRows}
+            rowKey="id"
+            loading={roles === null}
+            pagination={false}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    <>
+                      <div className="text-sm font-semibold text-[var(--text-h)]">
+                        {keyword ? '没有匹配的角色' : '暂无自定义角色'}
+                      </div>
+                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
+                        {keyword
+                          ? '换个关键词试试'
+                          : '内置角色（租户管理员/团队成员等）默认就绪；点击右上角「新建角色」创建自定义角色'}
+                      </div>
+                    </>
+                  }
+                >
+                  {!keyword ? (
+                    <RequirePerm code="role:manage" scope="tenant">
+                      <Button type="primary" onClick={() => setCreating(true)}>
+                        新建角色
+                      </Button>
+                    </RequirePerm>
+                  ) : null}
+                </Empty>
+              ),
+            }}
+          />
+        </div>
+        <Pager pager={pager} />
       </main>
 
       <Modal
         open={creating}
+        destroyOnHidden
         title="新建角色"
-        onClose={() => {
+        onCancel={() => {
           setCreating(false);
           setDialogError(null);
         }}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitCreate()}>
-            {submitting ? '创建中…' : '创建'}
-          </button>
+          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+            创建
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={dialogError} />
+          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
           <div className="grid grid-cols-2 gap-4">
             <Field label="角色代码" htmlFor="role-code" hint="标识符，如 reviewer。">
-              <input id="role-code" className="form-control" value={code} onChange={(e) => setCode(e.target.value)} />
+              <Input id="role-code" value={code} onChange={(e) => setCode(e.target.value)} />
             </Field>
             <Field label="显示名" htmlFor="role-name">
-              <input id="role-name" className="form-control" value={name} onChange={(e) => setName(e.target.value)} placeholder="缺省与代码一致" />
+              <Input id="role-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="缺省与代码一致" />
             </Field>
           </div>
           <Field label="级别" htmlFor="role-scope" hint="团队级角色只能勾选团队作用域的权限码。">
@@ -364,36 +406,43 @@ export function RolesPage() {
 
       <Modal
         open={editing != null}
+        destroyOnHidden
         title="编辑角色"
-        onClose={() => setEditing(null)}
+        onCancel={() => setEditing(null)}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitEdit()}>
+          <Button type="primary" loading={submitting} onClick={() => void submitEdit()}>
             保存
-          </button>
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={dialogError} />
+          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
           <p className="text-sm text-[var(--muted)]">
             调整「{editing?.name || editing?.code}」（{editing?.scope === 1 ? '租户级' : '团队级'}）；保存后该角色全部成员的权限簿立即失效并重拉。
           </p>
           <Field label="显示名" htmlFor="role-edit-name">
-            <input id="role-edit-name" className="form-control" value={editName} onChange={(e) => setEditName(e.target.value)} />
+            <Input id="role-edit-name" value={editName} onChange={(e) => setEditName(e.target.value)} />
           </Field>
           {editing ? permTreeField(editing.scope === 1 ? 1 : 2, editChecked, setEditChecked) : null}
         </div>
       </Modal>
 
-      <ConfirmDialog
+      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
+      <Modal
         open={removing != null}
+        destroyOnHidden
         title="删除角色"
-        message={`删除「${removing?.name || removing?.code}」？仍有成员引用时会被拒绝（4703），内置角色不可删除（4702）。`}
-        confirmText="确认删除"
-        danger
-        submitting={submitting}
-        onConfirm={() => void submitRemove()}
-        onClose={() => setRemoving(null)}
-      />
+        okText="确认删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        confirmLoading={submitting}
+        onOk={() => void submitRemove()}
+        onCancel={() => setRemoving(null)}
+      >
+        <p className="text-sm leading-6 text-[var(--text)]">
+          {`删除「${removing?.name || removing?.code}」？仍有成员引用时会被拒绝（4703），内置角色不可删除（4702）。`}
+        </p>
+      </Modal>
     </div>
   );
 }

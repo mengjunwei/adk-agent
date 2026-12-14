@@ -6,7 +6,7 @@ import type { Page, ProjectDto, ProviderDto, SessionDto } from '@/api/types';
 import { ContextSwitcher } from '@/components/ContextSwitcher';
 import { usePerm } from '@/auth/meStore';
 import { visibleMenus, type MenuNode } from '@/menus';
-import { Modal } from '@/components/ui';
+import { Modal, Button } from 'antd';
 import { useTheme } from '@/theme';
 
 const PAGE_SIZE = 20;
@@ -433,16 +433,16 @@ export function AppSidebar(props: {
       <Modal
         open={creating && ((projects?.length ?? 0) > 1 || enabledProviders.length > 1)}
         title="新建会话"
-        onClose={() => setCreating(false)}
+        destroyOnHidden
+        onCancel={() => setCreating(false)}
         footer={
-          <button
-            type="button"
-            className="btn-primary"
+          <Button
+            type="primary"
             disabled={!createProjectId || !createProviderId}
             onClick={() => void doCreate(createProjectId, createProviderId)}
           >
             创建
-          </button>
+          </Button>
         }
       >
         <div className="space-y-3">

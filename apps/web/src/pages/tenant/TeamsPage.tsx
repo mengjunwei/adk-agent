@@ -1,15 +1,18 @@
-// 团队管理（FE1b 草稿·Commit 2）：工具栏搜索 + DataTable + 分页 + 归档 Tag +
-// IconBtn 行操作（改名/归档/恢复）+ 归档确认 ConfirmDialog + 成功 toast。
+// 团队管理（FE1b→批5-1 antd 换装）：工具栏搜索 + Table + 分页 + 归档 Tag +
+// 行操作（改名/归档/恢复）+ 归档确认 antd Modal + 成功 message。
 // 契约不变（/api/tenants/{tenantId}/teams）；TeamDto.archivedAt 必填化。
-// 门控：menu:teams；写操作 team:manage（scope tenant）。放行后替换 TeamsPage.tsx。
+// 门控：menu:teams；写操作 team:manage（scope tenant）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
+import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { TeamDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { ErrorBanner, Field, Modal } from '@/components/ui';
-import { DataTable, EmptyState, IconBtn, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
-import { ConfirmDialog, toast } from '@/components/ui-feedback';
+import { Icon } from '@/components/feIcons';
+import { Field } from '@/components/ui';
+import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
+import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
 
 export function TeamsPage() {
@@ -53,53 +56,60 @@ export function TeamsPage() {
 
   const pager = useClientPage(filtered);
 
-  const columns: Column<TeamDto>[] = [
+  const columns: ColumnsType<TeamDto> = [
     {
-      key: 'name',
-      header: '团队名称',
-      className: 'min-w-[180px]',
-      titleOf: (t) => t.name,
-      render: (t) => <span className="cell-title">{t.name}</span>,
+      title: '团队名称',
+      dataIndex: 'name',
+      ellipsis: true,
+      render: (_, t) => <span className="cell-title">{t.name}</span>,
     },
     {
-      key: 'status',
-      header: '状态',
-      className: 'w-28 text-center',
-      render: (t) =>
-        t.archivedAt != null ? <Tag tone="neutral">已归档</Tag> : <Tag tone="success">活跃</Tag>,
+      title: '状态',
+      dataIndex: 'archivedAt',
+      width: 112,
+      align: 'center',
+      render: (_, t) =>
+        t.archivedAt != null ? <Tag>已归档</Tag> : <Tag color="success">活跃</Tag>,
     },
     {
-      key: 'createdAt',
-      header: '创建时间',
-      className: 'w-44',
-      render: (t) => <span className="cell-muted">{formatTime(t.createdAt)}</span>,
+      title: '创建时间',
+      dataIndex: 'createdAt',
+      width: 176,
+      render: (_, t) => <span className="cell-muted">{formatTime(t.createdAt)}</span>,
     },
     {
-      key: 'archivedAt',
-      header: '归档时间',
-      className: 'w-44',
-      render: (t) => <span className="cell-muted">{t.archivedAt != null ? formatTime(t.archivedAt) : '—'}</span>,
+      title: '归档时间',
+      dataIndex: 'archivedAt',
+      width: 176,
+      render: (_, t) => <span className="cell-muted">{t.archivedAt != null ? formatTime(t.archivedAt) : '—'}</span>,
     },
     {
+      title: '操作',
       key: 'actions',
-      header: '操作',
-      className: 'w-28 text-center',
-      render: (t) => (
+      width: 112,
+      align: 'center',
+      render: (_, t) => (
         <RequirePerm code="team:manage" scope="tenant">
           <span className="inline-flex justify-center gap-1">
-            <IconBtn
-              icon="pencil"
-              label="改名"
+            <Button
+              type="text"
+              size="small"
+              title="改名"
+              aria-label="改名"
+              icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setEditing(t);
                 setEditName(t.name);
                 setDialogError(null);
               }}
             />
-            <IconBtn
-              icon="archive"
-              label={t.archivedAt != null ? '恢复' : '归档'}
-              tone={t.archivedAt != null ? 'success' : 'danger'}
+            <Button
+              type="text"
+              size="small"
+              danger={t.archivedAt == null}
+              title={t.archivedAt != null ? '恢复' : '归档'}
+              aria-label={t.archivedAt != null ? '恢复' : '归档'}
+              icon={<Icon name="archive" size={15} />}
               onClick={() => setArchiving(t)}
             />
           </span>
@@ -117,7 +127,7 @@ export function TeamsPage() {
       const created = await client.createTeam(tenantId, trimmed);
       setCreating(false);
       setName('');
-      toast.success(`团队「${created.name}」已创建`);
+      msg.success(`团队「${created.name}」已创建`);
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '创建团队失败，请稍后重试');
@@ -134,7 +144,7 @@ export function TeamsPage() {
     try {
       await client.updateTeam(tenantId, editing.id, { name: trimmed });
       setEditing(null);
-      toast.success('团队已改名');
+      msg.success('团队已改名');
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '改名失败，请稍后重试');
@@ -149,11 +159,11 @@ export function TeamsPage() {
     const restoring = archiving.archivedAt != null;
     try {
       await client.updateTeam(tenantId, archiving.id, { archived: !restoring });
-      toast.success(restoring ? `团队「${archiving.name}」已恢复` : `团队「${archiving.name}」已归档`);
+      msg.success(restoring ? `团队「${archiving.name}」已恢复` : `团队「${archiving.name}」已归档`);
       setArchiving(null);
       load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '归档操作失败');
+      msg.error(e instanceof Error ? e.message : '归档操作失败');
       setArchiving(null);
     } finally {
       setSubmitting(false);
@@ -175,105 +185,131 @@ export function TeamsPage() {
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col px-6 py-5">
-        <ErrorBanner message={loadError} />
+        {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
             <>
-              <SearchInput value={keyword} onChange={(v) => { setKeyword(v); pager.reset(); }} placeholder="搜索团队名称…" />
-              <Tag tone="accent">共 {teams?.length ?? 0} 个</Tag>
+              <Input
+                allowClear
+                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  pager.reset();
+                }}
+                placeholder="搜索团队名称…"
+                style={{ width: 224 }}
+              />
+              <Tag color="processing">共 {teams?.length ?? 0} 个</Tag>
             </>
           }
           right={
             <RequirePerm code="team:manage" scope="tenant">
-              <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
+              <Button type="primary" onClick={() => setCreating(true)}>
                 新建团队
-              </button>
+              </Button>
             </RequirePerm>
           }
         />
-        <DataTable
-          columns={columns}
-          rows={teams === null ? null : pager.pageRows}
-          rowKey={(t) => t.id}
-          empty={
-            <EmptyState
-              icon="users"
-              title={keyword ? '没有匹配的团队' : '暂无团队'}
-              hint={keyword ? '换个关键词试试' : '点击右上角「新建团队」创建第一个团队；团队成员与资源归属以团队为域'}
-              action={
-                !keyword ? (
-                  <RequirePerm code="team:manage" scope="tenant">
-                    <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
-                      新建团队
-                    </button>
-                  </RequirePerm>
-                ) : undefined
-              }
-            />
-          }
-        />
-        <Pagination
-          total={pager.total}
-          page={pager.page}
-          pageSize={pager.pageSize}
-          onPageChange={pager.setPage}
-          onPageSizeChange={(s) => pager.setPageSize(s)}
-        />
+        <div data-testid="data-table" className="flex-1 overflow-auto">
+          <Table
+            size="middle"
+            columns={columns}
+            dataSource={teams === null ? undefined : pager.pageRows}
+            rowKey="id"
+            loading={teams === null}
+            pagination={false}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    <>
+                      <div className="text-sm font-semibold text-[var(--text-h)]">
+                        {keyword ? '没有匹配的团队' : '暂无团队'}
+                      </div>
+                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
+                        {keyword
+                          ? '换个关键词试试'
+                          : '点击右上角「新建团队」创建第一个团队；团队成员与资源归属以团队为域'}
+                      </div>
+                    </>
+                  }
+                >
+                  {!keyword ? (
+                    <RequirePerm code="team:manage" scope="tenant">
+                      <Button type="primary" onClick={() => setCreating(true)}>
+                        新建团队
+                      </Button>
+                    </RequirePerm>
+                  ) : null}
+                </Empty>
+              ),
+            }}
+          />
+        </div>
+        <Pager pager={pager} />
       </main>
 
       <Modal
         open={creating}
+        destroyOnHidden
         title="新建团队"
-        onClose={() => {
+        onCancel={() => {
           setCreating(false);
           setDialogError(null);
         }}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitCreate()}>
-            {submitting ? '创建中…' : '创建'}
-          </button>
+          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+            创建
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={dialogError} />
+          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
           <Field label="团队名称" htmlFor="team-name">
-            <input id="team-name" className="form-control" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：平台组" />
+            <Input id="team-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：平台组" />
           </Field>
         </div>
       </Modal>
 
       <Modal
         open={editing != null}
+        destroyOnHidden
         title="团队改名"
-        onClose={() => setEditing(null)}
+        onCancel={() => setEditing(null)}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitRename()}>
+          <Button type="primary" loading={submitting} onClick={() => void submitRename()}>
             保存
-          </button>
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={dialogError} />
+          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
           <Field label="新名称" htmlFor="team-rename">
-            <input id="team-rename" className="form-control" value={editName} onChange={(e) => setEditName(e.target.value)} />
+            <Input id="team-rename" value={editName} onChange={(e) => setEditName(e.target.value)} />
           </Field>
         </div>
       </Modal>
 
-      <ConfirmDialog
+      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
+      <Modal
         open={archiving != null}
+        destroyOnHidden
         title={archiving?.archivedAt != null ? '恢复团队' : '归档团队'}
-        message={
-          archiving?.archivedAt != null
+        okText={archiving?.archivedAt != null ? '确认恢复' : '确认归档'}
+        cancelText="取消"
+        okButtonProps={{ danger: archiving?.archivedAt == null }}
+        confirmLoading={submitting}
+        onOk={() => void submitArchive()}
+        onCancel={() => setArchiving(null)}
+      >
+        <p className="text-sm leading-6 text-[var(--text)]">
+          {archiving?.archivedAt != null
             ? `恢复「${archiving?.name}」后团队成员可继续使用。`
-            : `归档「${archiving?.name}」后该团队资源只读、成员不再可进入；恢复可随时操作。`
-        }
-        confirmText={archiving?.archivedAt != null ? '确认恢复' : '确认归档'}
-        danger={archiving?.archivedAt == null}
-        submitting={submitting}
-        onConfirm={() => void submitArchive()}
-        onClose={() => setArchiving(null)}
-      />
+            : `归档「${archiving?.name}」后该团队资源只读、成员不再可进入；恢复可随时操作。`}
+        </p>
+      </Modal>
     </div>
   );
 }

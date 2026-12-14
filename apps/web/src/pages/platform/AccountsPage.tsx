@@ -1,16 +1,19 @@
-// 账号管理（FE1b 草稿·Commit 2）：工具栏搜索 + DataTable + 分页 + Tag 化 + 行操作
-// （编辑：显示名/密码/平台管理员；停用/启用；删除 ConfirmDialog）。
+// 账号管理（FE1b→批5-1 antd 换装）：工具栏搜索 + Table + 分页 + Tag 化 + 行操作
+// （编辑：显示名/密码/平台管理员；停用/启用；删除 antd Modal 危险确认）。
 // 契约：/api/platform/users（4.4 定稿）；AccountDto{isPlatformAdmin,disabled,createdAt}。
 // 门控：menu:accounts 收口；写操作 user:manage（scope platform）。4704 最后平台
-// 管理员保护——服务端消息透出。放行后替换 pages/platform/AccountsPage.tsx。
+// 管理员保护——服务端消息透出。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
+import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { AccountDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { ErrorBanner, Field, Modal } from '@/components/ui';
-import { DataTable, EmptyState, IconBtn, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
-import { ConfirmDialog, toast } from '@/components/ui-feedback';
+import { Icon } from '@/components/feIcons';
+import { Field } from '@/components/ui';
+import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
+import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
 
 export function AccountsPage() {
@@ -60,50 +63,54 @@ export function AccountsPage() {
 
   const pager = useClientPage(filtered);
 
-  const columns: Column<AccountDto>[] = [
+  const columns: ColumnsType<AccountDto> = [
     {
-      key: 'username',
-      header: '用户名',
-      className: 'min-w-[160px]',
-      titleOf: (a) => a.username ?? undefined,
-      render: (a) => <span className="cell-title">{a.username ?? '（已删除）'}</span>,
+      title: '用户名',
+      dataIndex: 'username',
+      ellipsis: true,
+      render: (_, a) => <span className="cell-title">{a.username ?? '（已删除）'}</span>,
     },
     {
-      key: 'displayName',
-      header: '显示名',
-      className: 'min-w-[140px]',
-      render: (a) => <span>{a.displayName || '—'}</span>,
+      title: '显示名',
+      dataIndex: 'displayName',
+      ellipsis: true,
+      render: (_, a) => <span>{a.displayName || '—'}</span>,
     },
     {
-      key: 'admin',
-      header: '身份',
-      className: 'w-32',
-      render: (a) =>
-        a.isPlatformAdmin ? <Tag tone="accent">平台管理员</Tag> : <Tag tone="neutral">普通账号</Tag>,
+      title: '身份',
+      dataIndex: 'isPlatformAdmin',
+      width: 128,
+      render: (_, a) =>
+        a.isPlatformAdmin ? <Tag color="processing">平台管理员</Tag> : <Tag>普通账号</Tag>,
     },
     {
-      key: 'status',
-      header: '状态',
-      className: 'w-24 text-center',
-      render: (a) =>
-        a.disabled ? <Tag tone="danger">已停用</Tag> : <Tag tone="success">启用</Tag>,
+      title: '状态',
+      dataIndex: 'disabled',
+      width: 96,
+      align: 'center',
+      render: (_, a) =>
+        a.disabled ? <Tag color="error">已停用</Tag> : <Tag color="success">启用</Tag>,
     },
     {
-      key: 'createdAt',
-      header: '创建时间',
-      className: 'w-44',
-      render: (a) => <span className="cell-muted">{formatTime(a.createdAt)}</span>,
+      title: '创建时间',
+      dataIndex: 'createdAt',
+      width: 176,
+      render: (_, a) => <span className="cell-muted">{formatTime(a.createdAt)}</span>,
     },
     {
+      title: '操作',
       key: 'actions',
-      header: '操作',
-      className: 'w-32 text-center',
-      render: (a) => (
+      width: 140,
+      align: 'center',
+      render: (_, a) => (
         <RequirePerm code="user:manage" scope="platform">
           <span className="inline-flex justify-center gap-1">
-            <IconBtn
-              icon="pencil"
-              label="编辑"
+            <Button
+              type="text"
+              size="small"
+              title="编辑"
+              aria-label="编辑"
+              icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setEditing(a);
                 setEditName(a.displayName);
@@ -112,13 +119,24 @@ export function AccountsPage() {
                 setDialogError(null);
               }}
             />
-            <IconBtn
-              icon="power"
-              label={a.disabled ? '启用' : '停用'}
-              tone={a.disabled ? 'success' : 'danger'}
+            <Button
+              type="text"
+              size="small"
+              danger={!a.disabled}
+              title={a.disabled ? '启用' : '停用'}
+              aria-label={a.disabled ? '启用' : '停用'}
+              icon={<Icon name="power" size={15} />}
               onClick={() => void toggleDisabled(a)}
             />
-            <IconBtn icon="trash" label="删除" tone="danger" onClick={() => setRemoving(a)} />
+            <Button
+              type="text"
+              size="small"
+              danger
+              title="删除"
+              aria-label="删除"
+              icon={<Icon name="trash" size={15} />}
+              onClick={() => setRemoving(a)}
+            />
           </span>
         </RequirePerm>
       ),
@@ -136,7 +154,7 @@ export function AccountsPage() {
       setUsername('');
       setPassword('');
       setDisplayName('');
-      toast.success(`账号「${name}」已创建`);
+      msg.success(`账号「${name}」已创建`);
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '创建账号失败，请稍后重试');
@@ -156,7 +174,7 @@ export function AccountsPage() {
         platformAdmin: editAdmin !== editing.isPlatformAdmin ? editAdmin : undefined,
       });
       setEditing(null);
-      toast.success('账号已更新');
+      msg.success('账号已更新');
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '更新账号失败，请稍后重试');
@@ -170,11 +188,11 @@ export function AccountsPage() {
     setSubmitting(true);
     try {
       await client.updateAccount(a.id, { disabled: !a.disabled });
-      toast.success(a.disabled ? `「${a.displayName || a.username}」已启用` : `「${a.displayName || a.username}」已停用`);
+      msg.success(a.disabled ? `「${a.displayName || a.username}」已启用` : `「${a.displayName || a.username}」已停用`);
       load();
     } catch (e: unknown) {
       // 4704 最后平台管理员不可停用——服务端消息直接透出
-      toast.error(e instanceof Error ? e.message : '状态变更失败');
+      msg.error(e instanceof Error ? e.message : '状态变更失败');
     } finally {
       setSubmitting(false);
     }
@@ -185,11 +203,11 @@ export function AccountsPage() {
     setSubmitting(true);
     try {
       await client.deleteAccount(removing.id);
-      toast.success(`账号「${removing.displayName || removing.username}」已删除`);
+      msg.success(`账号「${removing.displayName || removing.username}」已删除`);
       setRemoving(null);
       load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '删除账号失败');
+      msg.error(e instanceof Error ? e.message : '删除账号失败');
       setRemoving(null);
     } finally {
       setSubmitting(false);
@@ -211,96 +229,116 @@ export function AccountsPage() {
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col px-6 py-5">
-        <ErrorBanner message={loadError} />
+        {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
             <>
-              <SearchInput value={keyword} onChange={(v) => { setKeyword(v); pager.reset(); }} placeholder="搜索用户名或显示名…" />
-              <Tag tone="accent">共 {accounts?.length ?? 0} 个</Tag>
+              <Input
+                allowClear
+                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  pager.reset();
+                }}
+                placeholder="搜索用户名或显示名…"
+                style={{ width: 224 }}
+              />
+              <Tag color="processing">共 {accounts?.length ?? 0} 个</Tag>
             </>
           }
           right={
             <RequirePerm code="user:manage" scope="platform">
-              <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
+              <Button type="primary" onClick={() => setCreating(true)}>
                 新建账号
-              </button>
+              </Button>
             </RequirePerm>
           }
         />
-        <DataTable
-          columns={columns}
-          rows={accounts === null ? null : pager.pageRows}
-          rowKey={(a) => a.id}
-          empty={
-            <EmptyState
-              icon="user"
-              title={keyword ? '没有匹配的账号' : '暂无账号'}
-              hint={keyword ? '换个关键词试试' : '点击右上角「新建账号」创建第一个平台账号'}
-              action={
-                !keyword ? (
-                  <RequirePerm code="user:manage" scope="platform">
-                    <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
-                      新建账号
-                    </button>
-                  </RequirePerm>
-                ) : undefined
-              }
-            />
-          }
-        />
-        <Pagination
-          total={pager.total}
-          page={pager.page}
-          pageSize={pager.pageSize}
-          onPageChange={pager.setPage}
-          onPageSizeChange={(s) => pager.setPageSize(s)}
-        />
+        <div data-testid="data-table" className="flex-1 overflow-auto">
+          <Table
+            size="middle"
+            columns={columns}
+            dataSource={accounts === null ? undefined : pager.pageRows}
+            rowKey="id"
+            loading={accounts === null}
+            pagination={false}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    <>
+                      <div className="text-sm font-semibold text-[var(--text-h)]">
+                        {keyword ? '没有匹配的账号' : '暂无账号'}
+                      </div>
+                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
+                        {keyword ? '换个关键词试试' : '点击右上角「新建账号」创建第一个平台账号'}
+                      </div>
+                    </>
+                  }
+                >
+                  {!keyword ? (
+                    <RequirePerm code="user:manage" scope="platform">
+                      <Button type="primary" onClick={() => setCreating(true)}>
+                        新建账号
+                      </Button>
+                    </RequirePerm>
+                  ) : null}
+                </Empty>
+              ),
+            }}
+          />
+        </div>
+        <Pager pager={pager} />
       </main>
 
       <Modal
         open={creating}
+        destroyOnHidden
         title="新建账号"
-        onClose={() => {
+        onCancel={() => {
           setCreating(false);
           setDialogError(null);
         }}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitCreate()}>
-            {submitting ? '创建中…' : '创建'}
-          </button>
+          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+            创建
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={dialogError} />
+          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
           <Field label="用户名" htmlFor="account-username">
-            <input id="account-username" className="form-control" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="登录名（全局唯一）" />
+            <Input id="account-username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="登录名（全局唯一）" />
           </Field>
           <Field label="初始密码" htmlFor="account-password" hint="至少 8 位。">
-            <input id="account-password" type="password" className="form-control" value={password} onChange={(e) => setPassword(e.target.value)} />
+            <Input id="account-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
           </Field>
           <Field label="显示名" htmlFor="account-display" hint="可选；缺省与用户名一致。">
-            <input id="account-display" className="form-control" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+            <Input id="account-display" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
           </Field>
         </div>
       </Modal>
 
       <Modal
         open={editing != null}
+        destroyOnHidden
         title="编辑账号"
-        onClose={() => setEditing(null)}
+        onCancel={() => setEditing(null)}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitEdit()}>
+          <Button type="primary" loading={submitting} onClick={() => void submitEdit()}>
             保存
-          </button>
+          </Button>
         }
       >
         <div className="space-y-4">
-          <ErrorBanner message={dialogError} />
+          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
           <Field label="显示名" htmlFor="account-edit-name">
-            <input id="account-edit-name" className="form-control" value={editName} onChange={(e) => setEditName(e.target.value)} />
+            <Input id="account-edit-name" value={editName} onChange={(e) => setEditName(e.target.value)} />
           </Field>
           <Field label="重置密码" htmlFor="account-edit-password" hint="留空表示不修改；至少 8 位。">
-            <input id="account-edit-password" type="password" className="form-control" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} />
+            <Input id="account-edit-password" type="password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} />
           </Field>
           <label className="flex items-center gap-2 text-sm text-[var(--text)]">
             <input type="checkbox" checked={editAdmin} onChange={(e) => setEditAdmin(e.target.checked)} />
@@ -309,16 +347,22 @@ export function AccountsPage() {
         </div>
       </Modal>
 
-      <ConfirmDialog
+      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
+      <Modal
         open={removing != null}
+        destroyOnHidden
         title="删除账号"
-        message={`删除「${removing?.displayName || removing?.username}」？账号将被软删并移出全部租户/团队；若为最后一位平台管理员会被拒绝（4704），不可恢复。`}
-        confirmText="确认删除"
-        danger
-        submitting={submitting}
-        onConfirm={() => void submitRemove()}
-        onClose={() => setRemoving(null)}
-      />
+        okText="确认删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        confirmLoading={submitting}
+        onOk={() => void submitRemove()}
+        onCancel={() => setRemoving(null)}
+      >
+        <p className="text-sm leading-6 text-[var(--text)]">
+          {`删除「${removing?.displayName || removing?.username}」？账号将被软删并移出全部租户/团队；若为最后一位平台管理员会被拒绝（4704），不可恢复。`}
+        </p>
+      </Modal>
     </div>
   );
 }

@@ -1,10 +1,12 @@
 // 组织管理页测试夹具：授权 me 上下文装载 + 路由包装（useParams 页面共用）。
+// 批5-1：toast 容器改 antd（App 上下文 + FeedbackBinder 绑桥，@/feedback）。
 import { render } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
+import { App as AntdApp, ConfigProvider } from 'antd';
 import { ApiClient, ApiClientProvider } from '@/api/context';
-import { resetToasts, Toaster } from '@/components/ui-feedback';
+import { FeedbackBinder, resetFeedback } from '@/feedback';
 
-export { resetToasts };
+export { resetFeedback };
 import { clearMe, fetchMe } from '@/auth/meStore';
 import type { Me } from '@/auth/meStore';
 
@@ -60,12 +62,17 @@ export function renderPage(
   render(
     <ApiClientProvider client={client as ApiClient}>
       <MemoryRouter initialEntries={[opts.route]}>
-        {/* 壳层 toast 容器同步挂载（页面失败反馈走 toast，FE1b 反馈模式） */}
-        <Toaster />
-        <Routes>
-          <Route path={opts.path} element={ui} />
-          <Route path="/login" element={<div>登录页</div>} />
-        </Routes>
+        {/* antd App 上下文 + message 桥绑定（页面 msg.success/error 反馈）；
+            autoInsertSpaceInButton=false：按钮两汉字自动插空格改变 DOM 文本/无障碍名，关掉 */}
+        <ConfigProvider autoInsertSpaceInButton={false}>
+          <AntdApp>
+            <FeedbackBinder />
+            <Routes>
+              <Route path={opts.path} element={ui} />
+              <Route path="/login" element={<div>登录页</div>} />
+            </Routes>
+          </AntdApp>
+        </ConfigProvider>
       </MemoryRouter>
     </ApiClientProvider>,
   );

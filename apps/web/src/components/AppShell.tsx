@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { Outlet } from 'react-router';
 import { AppSidebar } from '@/components/AppSidebar';
-import { Toaster } from '@/components/ui-feedback';
 
 const COLLAPSED_KEY = 'adk.sidebarCollapsed';
 
@@ -49,8 +48,6 @@ export function AppShell() {
 
   return (
     <div className="app-shell">
-      {/* 全局 toast 容器（FE1b：成功/失败反馈，顶部居中自消失） */}
-      <Toaster />
       <AppSidebar
         collapsed={collapsed}
         drawerOpen={drawerOpen}

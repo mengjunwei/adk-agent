@@ -102,9 +102,8 @@ describe('TeamMembersPage', () => {
     await userEvent.selectOptions(screen.getByLabelText('团队角色'), 'r-2');
     await userEvent.click(screen.getByRole('button', { name: '添加' }));
     await waitFor(() => {
-      // 主区与弹窗各渲染一条（弹窗遮罩下的错误可见性）——按内容匹配
-      const banners = screen.getAllByTestId('error-banner');
-      expect(banners.some((b) => b.textContent?.includes('成员必须先属于该租户'))).toBe(true);
+      // 错误条可读呈现（批5-1 antd Alert 断言面重写，按内容匹配）
+      expect(screen.getAllByText(/成员必须先属于该租户/).length).toBeGreaterThan(0);
     });
   });
 

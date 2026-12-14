@@ -1,16 +1,19 @@
-// MCP 管理（FE2 · 团队域）：列表/新建/编辑/启停/删除/连通性探测。
+// MCP 管理（FE2 →批5-1 antd 换装）：列表/新建/编辑/启停/删除/连通性探测。
 // 隔离口径同 SkillsPage（owner 硬性要求）：强绑定当前团队、查询永不脱 teamId、
 // 同名 slug 跨团队天然隔离（(team_id, slug) 唯一）、无团队上下文不发请求。
 // 门控：mcp:read / 写 mcp:manage。env/headers 明文编辑、列表展示服务端掩码（envMask/headersMask）。
+// 批5-1 表单内原生 select/textarea 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
+import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { McpServerDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
-import { ErrorBanner, Field, Modal } from '@/components/ui';
-import { DataTable, EmptyState, IconBtn, Pagination, SearchInput, Tag, Toolbar, useClientPage, type Column } from '@/components/ui-data';
-import { ConfirmDialog, toast } from '@/components/ui-feedback';
+import { Field } from '@/components/ui';
+import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
+import { msg } from '@/feedback';
 import { Icon } from '@/components/feIcons';
 
 const TRANSPORT_LABEL: Record<number, string> = { 1: 'stdio', 2: 'sse', 3: 'http' };
@@ -108,36 +111,36 @@ export function McpServersPage() {
 
   const pager = useClientPage(filtered);
 
-  const columns: Column<McpServerDto>[] = [
+  const columns: ColumnsType<McpServerDto> = [
     {
-      key: 'slug',
-      header: 'MCP Server',
-      className: 'min-w-[180px]',
-      titleOf: (s) => s.slug,
-      render: (s) => <span className="cell-title">{s.slug}</span>,
+      title: 'MCP Server',
+      dataIndex: 'slug',
+      ellipsis: true,
+      render: (_, s) => <span className="cell-title">{s.slug}</span>,
     },
     {
-      key: 'transport',
-      header: '传输',
-      className: 'w-24 text-center',
-      render: (s) => <Tag tone="accent">{TRANSPORT_LABEL[s.transport] ?? String(s.transport)}</Tag>,
+      title: '传输',
+      dataIndex: 'transport',
+      width: 96,
+      align: 'center',
+      render: (_, s) => <Tag color="processing">{TRANSPORT_LABEL[s.transport] ?? String(s.transport)}</Tag>,
     },
     {
+      title: '端点',
       key: 'endpoint',
-      header: '端点',
-      className: 'min-w-[200px]',
-      titleOf: (s) => s.command ?? s.baseUrl ?? undefined,
-      render: (s) => (
+      ellipsis: { showTitle: true },
+      render: (_, s) => (
         <span className="cell-muted truncate">
           {s.transport === 1 ? (s.command ?? '—') : (s.baseUrl ?? '—')}
         </span>
       ),
     },
     {
+      title: '环境/头',
       key: 'secrets',
-      header: '环境/头',
-      className: 'w-28 text-center',
-      render: (s) =>
+      width: 112,
+      align: 'center',
+      render: (_, s) =>
         s.envMask.length + s.headersMask.length > 0 ? (
           <span className="text-xs text-[var(--muted)]">
             env {s.envMask.length} / headers {s.headersMask.length}
@@ -147,33 +150,44 @@ export function McpServersPage() {
         ),
     },
     {
-      key: 'enabled',
-      header: '状态',
-      className: 'w-24 text-center',
-      render: (s) => (s.enabled ? <Tag tone="success">启用</Tag> : <Tag tone="danger">已停用</Tag>),
+      title: '状态',
+      dataIndex: 'enabled',
+      width: 96,
+      align: 'center',
+      render: (_, s) => (s.enabled ? <Tag color="success">启用</Tag> : <Tag color="error">已停用</Tag>),
     },
     {
+      title: '操作',
       key: 'actions',
-      header: '操作',
-      className: 'w-40 text-center',
-      render: (s) => (
+      width: 160,
+      align: 'center',
+      render: (_, s) => (
         <RequirePerm code="mcp:manage" scope="team">
           <span className="inline-flex justify-center gap-1">
-            <IconBtn
-              icon="search"
-              label="探测连通性"
+            <Button
+              type="text"
+              size="small"
+              title="探测连通性"
+              aria-label="探测连通性"
               disabled={probing === s.id}
+              icon={<Icon name="search" size={15} />}
               onClick={() => void probe(s)}
             />
-            <IconBtn
-              icon="power"
-              label={s.enabled ? '停用' : '启用'}
-              tone={s.enabled ? 'danger' : 'success'}
+            <Button
+              type="text"
+              size="small"
+              danger={s.enabled}
+              title={s.enabled ? '停用' : '启用'}
+              aria-label={s.enabled ? '停用' : '启用'}
+              icon={<Icon name="power" size={15} />}
               onClick={() => void toggleEnabled(s)}
             />
-            <IconBtn
-              icon="pencil"
-              label="编辑"
+            <Button
+              type="text"
+              size="small"
+              title="编辑"
+              aria-label="编辑"
+              icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setEditing(s);
                 setForm({
@@ -189,7 +203,15 @@ export function McpServersPage() {
                 setDialogError(null);
               }}
             />
-            <IconBtn icon="trash" label="删除" tone="danger" onClick={() => setRemoving(s)} />
+            <Button
+              type="text"
+              size="small"
+              danger
+              title="删除"
+              aria-label="删除"
+              icon={<Icon name="trash" size={15} />}
+              onClick={() => setRemoving(s)}
+            />
           </span>
         </RequirePerm>
       ),
@@ -203,9 +225,9 @@ export function McpServersPage() {
       const r = await client.probeMcpServer(teamId, s.id);
       // ProbeResult 字段面按生成物：ok/latencyMs/message 语义由信封透出
       const detail = 'detail' in r && r.detail ? String(r.detail) : '';
-      toast.success(`「${s.slug}」探测完成${detail ? `：${detail}` : ''}`);
+      msg.success(`「${s.slug}」探测完成${detail ? `：${detail}` : ''}`);
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '探测失败');
+      msg.error(e instanceof Error ? e.message : '探测失败');
     } finally {
       setProbing(null);
     }
@@ -216,10 +238,10 @@ export function McpServersPage() {
     setSubmitting(true);
     try {
       await client.updateMcpServer(teamId, s.id, { enabled: !s.enabled });
-      toast.success(`MCP「${s.slug}」已${s.enabled ? '停用' : '启用'}`);
+      msg.success(`MCP「${s.slug}」已${s.enabled ? '停用' : '启用'}`);
       load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '状态变更失败');
+      msg.error(e instanceof Error ? e.message : '状态变更失败');
     } finally {
       setSubmitting(false);
     }
@@ -233,7 +255,7 @@ export function McpServersPage() {
       await client.createMcpServer(teamId, formBody(form));
       setCreating(false);
       setForm(EMPTY_FORM);
-      toast.success(`MCP「${form.slug.trim()}」已创建`);
+      msg.success(`MCP「${form.slug.trim()}」已创建`);
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '创建 MCP 失败，请稍后重试');
@@ -258,7 +280,7 @@ export function McpServersPage() {
         ...(parseLines(form.headers).length > 0 ? { headers: parsePairs(form.headers) } : {}),
       });
       setEditing(null);
-      toast.success('MCP 已更新');
+      msg.success('MCP 已更新');
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '更新 MCP 失败，请稍后重试');
@@ -272,11 +294,11 @@ export function McpServersPage() {
     setSubmitting(true);
     try {
       await client.deleteMcpServer(teamId, removing.id);
-      toast.success(`MCP「${removing.slug}」已删除`);
+      msg.success(`MCP「${removing.slug}」已删除`);
       setRemoving(null);
       load();
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : '删除 MCP 失败');
+      msg.error(e instanceof Error ? e.message : '删除 MCP 失败');
       setRemoving(null);
     } finally {
       setSubmitting(false);
@@ -285,11 +307,10 @@ export function McpServersPage() {
 
   const formFields = (
     <div className="space-y-4">
-      <ErrorBanner message={dialogError} />
+      {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
       <Field label="slug" htmlFor="mcp-slug" hint="本团队内唯一；跨团队同名互不影响；创建后不可改名。">
-        <input
+        <Input
           id="mcp-slug"
-          className="form-control"
           value={form.slug}
           disabled={editing != null}
           onChange={(e) => setForm((f) => ({ ...f, slug: e.target.value }))}
@@ -310,11 +331,11 @@ export function McpServersPage() {
       </Field>
       {form.transport === 1 ? (
         <Field label="启动命令" htmlFor="mcp-command" hint="例如：npx -y @modelcontextprotocol/server-filesystem /path">
-          <input id="mcp-command" className="form-control font-mono text-xs" value={form.command} onChange={(e) => setForm((f) => ({ ...f, command: e.target.value }))} />
+          <Input id="mcp-command" className="font-mono text-xs" value={form.command} onChange={(e) => setForm((f) => ({ ...f, command: e.target.value }))} />
         </Field>
       ) : (
         <Field label="Base URL" htmlFor="mcp-baseurl">
-          <input id="mcp-baseurl" className="form-control font-mono text-xs" value={form.baseUrl} onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))} placeholder="http://127.0.0.1:3000/sse" />
+          <Input id="mcp-baseurl" className="font-mono text-xs" value={form.baseUrl} onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))} placeholder="http://127.0.0.1:3000/sse" />
         </Field>
       )}
       <Field label="参数（每行一条）" htmlFor="mcp-args">
@@ -339,7 +360,7 @@ export function McpServersPage() {
         <div className="flex flex-1 items-center gap-2.5">
           <span className="title-accent" aria-hidden="true" />
           <h2>MCP 管理</h2>
-          {currentTeam ? <Tag tone="accent">{currentTeam.name}</Tag> : null}
+          {currentTeam ? <Tag color="processing">{currentTeam.name}</Tag> : null}
         </div>
         <div className="header-right">
           <Link to="/" className="header-link">
@@ -349,69 +370,86 @@ export function McpServersPage() {
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col px-6 py-5">
-        <ErrorBanner message={loadError} />
+        {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
             <>
-              <SearchInput value={keyword} onChange={(v) => { setKeyword(v); pager.reset(); }} placeholder="搜索 slug、命令或 URL…" />
-              <Tag tone="accent">共 {servers?.length ?? 0} 个</Tag>
+              <Input
+                allowClear
+                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  pager.reset();
+                }}
+                placeholder="搜索 slug、命令或 URL…"
+                style={{ width: 224 }}
+              />
+              <Tag color="processing">共 {servers?.length ?? 0} 个</Tag>
             </>
           }
           right={
             <RequirePerm code="mcp:manage" scope="team">
-              <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
+              <Button type="primary" onClick={() => setCreating(true)}>
                 新建 MCP
-              </button>
+              </Button>
             </RequirePerm>
           }
         />
-        <DataTable
-          columns={columns}
-          rows={teamId ? (servers === null ? null : pager.pageRows) : []}
-          rowKey={(s) => s.id}
-          empty={
-            <EmptyState
-              icon="archive"
-              title={keyword ? '没有匹配的 MCP Server' : teamId ? '本团队暂无 MCP Server' : '选择租户与团队后查看'}
-              hint={
-                keyword
-                  ? '换个关键词试试'
-                  : teamId
-                    ? '点击右上角「新建 MCP」接入本团队的工具服务；同名 slug 本团队内唯一，跨团队互不可见'
-                    : '在顶部切换器选择租户与团队后管理本团队的 MCP 服务'
-              }
-              action={
-                !keyword && teamId ? (
-                  <RequirePerm code="mcp:manage" scope="team">
-                    <button type="button" className="btn-primary" onClick={() => setCreating(true)}>
-                      新建 MCP
-                    </button>
-                  </RequirePerm>
-                ) : undefined
-              }
-            />
-          }
-        />
-        <Pagination
-          total={pager.total}
-          page={pager.page}
-          pageSize={pager.pageSize}
-          onPageChange={pager.setPage}
-          onPageSizeChange={(s) => pager.setPageSize(s)}
-        />
+        <div data-testid="data-table" className="flex-1 overflow-auto">
+          <Table
+            size="middle"
+            columns={columns}
+            dataSource={teamId ? (servers === null ? undefined : pager.pageRows) : []}
+            rowKey="id"
+            loading={teamId ? servers === null : false}
+            pagination={false}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    <>
+                      <div className="text-sm font-semibold text-[var(--text-h)]">
+                        {keyword ? '没有匹配的 MCP Server' : teamId ? '本团队暂无 MCP Server' : '选择租户与团队后查看'}
+                      </div>
+                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
+                        {keyword
+                          ? '换个关键词试试'
+                          : teamId
+                            ? '点击右上角「新建 MCP」接入本团队的工具服务；同名 slug 本团队内唯一，跨团队互不可见'
+                            : '在顶部切换器选择租户与团队后管理本团队的 MCP 服务'}
+                      </div>
+                    </>
+                  }
+                >
+                  {!keyword && teamId ? (
+                    <RequirePerm code="mcp:manage" scope="team">
+                      <Button type="primary" onClick={() => setCreating(true)}>
+                        新建 MCP
+                      </Button>
+                    </RequirePerm>
+                  ) : null}
+                </Empty>
+              ),
+            }}
+          />
+        </div>
+        <Pager pager={pager} />
       </main>
 
       <Modal
         open={creating}
         title="新建 MCP Server"
-        onClose={() => {
+        destroyOnHidden
+        onCancel={() => {
           setCreating(false);
           setDialogError(null);
         }}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitCreate()}>
-            {submitting ? '创建中…' : '创建'}
-          </button>
+          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+            创建
+          </Button>
         }
       >
         {formFields}
@@ -420,26 +458,32 @@ export function McpServersPage() {
       <Modal
         open={editing != null}
         title={`编辑 MCP — ${editing?.slug ?? ''}`}
-        onClose={() => setEditing(null)}
+        destroyOnHidden
+        onCancel={() => setEditing(null)}
         footer={
-          <button type="button" className="btn-primary" disabled={submitting} onClick={() => void submitEdit()}>
+          <Button type="primary" loading={submitting} onClick={() => void submitEdit()}>
             保存
-          </button>
+          </Button>
         }
       >
         {formFields}
       </Modal>
 
-      <ConfirmDialog
+      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
+      <Modal
         open={removing != null}
         title="删除 MCP Server"
-        message={`删除「${removing?.slug}」？本团队的接入配置将被清理，不可恢复。`}
-        confirmText="确认删除"
-        danger
-        submitting={submitting}
-        onConfirm={() => void submitRemove()}
-        onClose={() => setRemoving(null)}
-      />
+        okText="确认删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        confirmLoading={submitting}
+        onOk={() => void submitRemove()}
+        onCancel={() => setRemoving(null)}
+      >
+        <p className="text-sm leading-6 text-[var(--text)]">
+          {`删除「${removing?.slug}」？本团队的接入配置将被清理，不可恢复。`}
+        </p>
+      </Modal>
 
       {/* probing 状态展示（探测中行内反馈）：ICON 为 search 复用，语义=探测 */}
       {probing ? (

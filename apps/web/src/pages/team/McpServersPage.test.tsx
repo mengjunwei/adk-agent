@@ -6,18 +6,23 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { McpServersPage } from '@/pages/team/McpServersPage';
 import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
-import { Toaster, resetToasts } from '@/components/ui-feedback';
+import { App as AntdApp, ConfigProvider } from 'antd';
+import { FeedbackBinder, resetFeedback } from '@/feedback';
 import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 
 function renderPage(client: unknown) {
   return render(
     <ApiClientProvider client={client as ApiClient}>
       <MemoryRouter initialEntries={['/teams/tm-1/mcp-servers']}>
-        <Toaster />
-        <Routes>
+        <ConfigProvider autoInsertSpaceInButton={false}>
+          <AntdApp>
+            <FeedbackBinder />
+            <Routes>
           <Route path="/teams/:teamId/mcp-servers" element={<McpServersPage />} />
           <Route path="/login" element={<div>登录页</div>} />
-        </Routes>
+            </Routes>
+          </AntdApp>
+        </ConfigProvider>
       </MemoryRouter>
     </ApiClientProvider>,
   );
@@ -31,7 +36,7 @@ const SERVERS = [
 describe('McpServersPage（FE2 · 团队强绑定）', () => {
   beforeEach(() => {
     resetMe();
-    resetToasts();
+    resetFeedback();
   });
 
   it('渲染列表：slug/传输 Tag/端点/掩码计数，查询 URL 携带当前 teamId（隔离口径）', async () => {
@@ -72,7 +77,7 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
         expect.objectContaining({ slug: 'filesystem', transport: 1, env: { API_KEY: 'sk-1' }, enabled: true }),
       ),
     );
-    expect(await screen.findByTestId('toast-success')).toHaveTextContent('已创建');
+    expect(await screen.findAllByText(/已创建/)).not.toHaveLength(0);
   });
 
   it('探测：调 probe 端点并成功 toast', async () => {
@@ -85,7 +90,7 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
     await waitFor(() => expect(screen.getAllByRole('button', { name: '探测连通性' }).length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByRole('button', { name: '探测连通性' })[0]!);
     await waitFor(() => expect(probeMcpServer).toHaveBeenCalledWith('tm-1', 'mc-1'));
-    expect(await screen.findByTestId('toast-success')).toHaveTextContent('探测完成');
+    expect(await screen.findAllByText(/探测完成/)).not.toHaveLength(0);
   });
 
   it('删除流：ConfirmDialog 确认后调 deleteMcpServer', async () => {

@@ -1,7 +1,10 @@
-// 会话设置页测试（批4b v8 升级）：供应商必选绑定 + 模型级联（optgroup 分组）+ 保存 PATCH。
-import { render, screen, waitFor } from '@testing-library/react';
+// 会话设置页测试（批4b v8 →批5-1 antd 断言面重写）：
+// 供应商必选绑定 + 模型级联 + 保存 PATCH 三组行为语义全保留（PM 裁定），
+// DOM 断言按 antd Select 交互重写（combobox 显示文本 / mouseDown 开下拉点选项）。
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
+import { App as AntdApp, ConfigProvider } from 'antd';
 import { describe, expect, it, vi } from 'vitest';
 import { SessionSettingsPage } from '@/pages/SessionSettingsPage';
 import { ApiClientProvider } from '@/api/context';
@@ -65,40 +68,48 @@ function renderSettings(client: ApiClient) {
   return render(
     <ApiClientProvider client={client}>
       <MemoryRouter initialEntries={['/sessions/s-1/settings']}>
-        <Routes>
-          <Route path="/sessions/:id/settings" element={<SessionSettingsPage />} />
-        </Routes>
+        {/* antd 上下文（与生产 ThemedProviders 同口径：App 供 message 桥） */}
+        <ConfigProvider autoInsertSpaceInButton={false}>
+          <AntdApp>
+            <Routes>
+              <Route path="/sessions/:id/settings" element={<SessionSettingsPage />} />
+            </Routes>
+          </AntdApp>
+        </ConfigProvider>
       </MemoryRouter>
     </ApiClientProvider>,
   );
 }
 
-describe('SessionSettingsPage', () => {
+/** antd Select 显示文本（combobox selection item 所在 .ant-select 容器）。 */
+function selectionOf(label: string | RegExp): HTMLElement | null {
+  return screen.getByLabelText(label).closest('.ant-select');
+}
+
+/** 开下拉 → 点选项（等价原 selectOptions 语义；jsdom 经 mouseDown 开 rc-select）。 */
+async function pickOption(label: string | RegExp, optionText: string): Promise<void> {
+  fireEvent.mouseDown(screen.getByLabelText(label).closest('.ant-select-selector')!);
+  // 选项文本在 content 子节点（item 本体无直接文本——RTL getNodeText 只认直接文本）
+  const option = await screen.findByText(optionText, { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
+  await userEvent.click(option);
+}
+
+describe('SessionSettingsPage（批5-1 antd 断言面）', () => {
   it('加载会话现值与模型列表（供应商必选绑定 + 级联）', async () => {
     const { client } = makeClient();
     renderSettings(client);
-    try {
-      await waitFor(() => expect(screen.getByLabelText('模型')).toHaveValue('m-2'), { timeout: 3000 });
-    } catch {
-      screen.debug(undefined, 5000);
-      throw new Error('DBG-SETTINGS');
-    }
-    expect(screen.getByLabelText('供应商（必选）')).toHaveValue('pv-1');
-    expect(screen.getByLabelText('思考级别')).toHaveValue('high');
-    expect(screen.getByLabelText('审批策略')).toHaveValue('if_needed');
-    expect(screen.getByRole('option', { name: '模型二号' })).toBeInTheDocument();
+    await waitFor(() => expect(selectionOf(/^模型/)).toHaveTextContent('模型二号'), { timeout: 3000 });
+    expect(selectionOf(/^供应商/)).toHaveTextContent('本地 cc 代理');
+    expect(selectionOf('思考级别')).toHaveTextContent('高');
+    expect(selectionOf('审批策略')).toHaveTextContent('按需确认');
   });
 
   it('修改后保存发出 PATCH 请求（settings 含 providerId/taskType）', async () => {
     const { client, calls } = makeClient();
     renderSettings(client);
-    try {
-      await waitFor(() => expect(screen.getByLabelText('模型')).toHaveValue('m-2'), { timeout: 3000 });
-    } catch {
-      screen.debug(undefined, 5000);
-      throw new Error('DBG-SETTINGS');
-    }
-    await userEvent.selectOptions(screen.getByLabelText('思考级别'), 'low');
+    await waitFor(() => expect(selectionOf(/^模型/)).toHaveTextContent('模型二号'), { timeout: 3000 });
+    await pickOption('思考级别', '低');
+    expect(selectionOf('思考级别')).toHaveTextContent('低');
     await userEvent.click(screen.getByRole('button', { name: '保存设置' }));
     await waitFor(() => expect(screen.getByText('已保存')).toBeInTheDocument());
     const patch = calls.find((c) => c.method === 'PATCH');
@@ -111,14 +122,9 @@ describe('SessionSettingsPage', () => {
   it('任务类型选择（批4a 能力路由信号，受控五值）', async () => {
     const { client, calls } = makeClient();
     renderSettings(client);
-    try {
-      await waitFor(() => expect(screen.getByLabelText('模型')).toHaveValue('m-2'), { timeout: 3000 });
-    } catch {
-      screen.debug(undefined, 5000);
-      throw new Error('DBG-SETTINGS');
-    }
-    await userEvent.selectOptions(screen.getByLabelText('任务类型'), 'vision');
+    await waitFor(() => expect(selectionOf(/^模型/)).toHaveTextContent('模型二号'), { timeout: 3000 });
     // 选择即写入 settings（保存时随 PATCH 上行——路由判定在运行侧）
+    await pickOption(/^任务类型/, '视觉任务');
     await userEvent.click(screen.getByRole('button', { name: '保存设置' }));
     await waitFor(() => expect(screen.getByText('已保存')).toBeInTheDocument());
     const patch = calls.find((c) => c.method === 'PATCH');

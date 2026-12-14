@@ -48,7 +48,7 @@ describe('TenantsPage', () => {
     await waitFor(() => expect(createTenant).toHaveBeenCalledWith({ name: '租户乙' }));
     await waitFor(() => expect(screen.getByText('租户乙')).toBeInTheDocument());
     // 保存成功反馈（v2 第六节四色 toast）
-    await waitFor(() => expect(screen.getByTestId('toast-success')).toHaveTextContent('租户「租户乙」已创建'));
+    await waitFor(() => expect(screen.getAllByText(/租户「租户乙」已创建/).length).toBeGreaterThan(0));
   });
 
   it('分页恒渲染（v2 第四节）：空列表也显示分页器', async () => {
@@ -76,7 +76,8 @@ describe('TenantsPage', () => {
     await userEvent.click(screen.getAllByText('新建租户')[0]!);
     await userEvent.type(screen.getByLabelText('租户名称'), '非法');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
-    await waitFor(() => expect(screen.getByTestId('error-banner')).toHaveTextContent('租户名称不合法'));
+    // 错误条可读呈现（批5-1 antd Alert 断言面重写）
+    await waitFor(() => expect(screen.getAllByText(/租户名称不合法/).length).toBeGreaterThan(0));
     // 弹窗仍开着（可修正重试）
     expect(screen.getByLabelText('租户名称')).toBeInTheDocument();
   });
