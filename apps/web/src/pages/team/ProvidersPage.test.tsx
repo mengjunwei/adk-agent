@@ -179,7 +179,9 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '模型' }).length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByRole('button', { name: '模型' })[0]!);
-    // 新建模型表单（弹窗内新建区）：大数值路径（1000000 超 Number 安全直观域边缘的常见值）
+    // 弹窗默认清单 Tab → 清单内「新建模型」切表单 Tab：大数值路径（1000000）
+    await waitFor(() => expect(screen.getByRole('button', { name: '新建模型' })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '新建模型' }));
     await userEvent.type(screen.getByLabelText('modelKey'), 'glm-5.3-flash');
     await userEvent.type(screen.getByLabelText('显示名'), 'GLM 5.3 Flash');
     const ctxInput = screen.getByLabelText('上下文窗口') as HTMLInputElement;

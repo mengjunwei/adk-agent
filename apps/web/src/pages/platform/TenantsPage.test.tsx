@@ -48,7 +48,7 @@ describe('TenantsPage', () => {
     await waitFor(() => expect(createTenant).toHaveBeenCalledWith({ name: '租户乙' }));
     await waitFor(() => expect(screen.getByText('租户乙')).toBeInTheDocument());
     // 保存成功反馈（v2 第六节四色 toast）
-    await waitFor(() => expect(screen.getByTestId('toast-success')).toHaveTextContent('租户已创建'));
+    await waitFor(() => expect(screen.getByTestId('toast-success')).toHaveTextContent('租户「租户乙」已创建'));
   });
 
   it('分页恒渲染（v2 第四节）：空列表也显示分页器', async () => {
@@ -59,7 +59,7 @@ describe('TenantsPage', () => {
       client: { listTenants: vi.fn().mockResolvedValue([]) },
     });
     await waitFor(() => expect(screen.getByText('暂无租户')).toBeInTheDocument());
-    expect(screen.getByTestId('app-pagination')).toBeInTheDocument();
+    expect(screen.getByTestId('pagination')).toBeInTheDocument();
   });
 
   it('创建失败（1001 参数错误）错误条可读呈现且弹窗不关', async () => {

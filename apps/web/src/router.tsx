@@ -1,6 +1,7 @@
 import { Navigate, Outlet, Route, Routes } from 'react-router';
 import { tokenStore } from '@/auth/tokenStore';
 import { RequirePermRoute } from '@/auth/RequirePermRoute';
+import { RequirePerm } from '@/auth/RequirePerm';
 import { LoginPage } from '@/pages/LoginPage';
 import { HomePage } from '@/pages/HomePage';
 import { ChatPage } from '@/pages/ChatPage';

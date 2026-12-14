@@ -66,13 +66,16 @@ export function RolesPage() {
   const filtered = useMemo(() => {
     const rows = roles ?? [];
     const k = keyword.trim().toLowerCase();
-    if (!k) return rows;
-    return rows.filter(
-      (r) =>
-        r.code.toLowerCase().includes(k) ||
-        r.name.toLowerCase().includes(k) ||
-        permsOf(r).some((c) => c.toLowerCase().includes(k)),
-    );
+    const matched = k
+      ? rows.filter(
+          (r) =>
+            r.code.toLowerCase().includes(k) ||
+            r.name.toLowerCase().includes(k) ||
+            permsOf(r).some((c) => c.toLowerCase().includes(k)),
+        )
+      : rows;
+    // 内置角色置顶（cortex 模式 4：管理视图先示不可变基线，再列可编辑项）
+    return [...matched].sort((a, b) => Number(b.builtin) - Number(a.builtin));
   }, [roles, keyword]);
 
   const pager = useClientPage(filtered);
@@ -124,7 +127,22 @@ export function RolesPage() {
       render: (r) => (
         <RequirePerm code="role:manage" scope="tenant">
           {r.builtin ? (
-            <span className="inline-flex items-center gap-1 text-xs text-[var(--muted)]">只读</span>
+            <span className="inline-flex items-center gap-1">
+              {/* cortex 语义：内置只读但可复制——从基线派生新自定义角色 */}
+              <IconBtn
+                icon="archive"
+                label="复制为新角色"
+                onClick={() => {
+                  setCreating(true);
+                  setCode('');
+                  setName(`${r.name}（副本）`);
+                  setScope(r.scope === 1 ? 1 : 2);
+                  setChecked(new Set(permsOf(r)));
+                  setDialogError(null);
+                }}
+              />
+              <span className="text-xs text-[var(--muted)]">只读</span>
+            </span>
           ) : (
             <span className="inline-flex justify-center gap-1">
               <IconBtn
@@ -134,6 +152,20 @@ export function RolesPage() {
                   setEditing(r);
                   setEditName(r.name);
                   setEditChecked(new Set(permsOf(r)));
+                  setDialogError(null);
+                }}
+              />
+              <IconBtn
+                icon="archive"
+                label="复制为新角色"
+                onClick={() => {
+                  // cortex 模式复制：代码留空（必填校验拦）、名称加（副本）、
+                  // 级别与权限集全量继承——从基线派生新自定义角色
+                  setCreating(true);
+                  setCode('');
+                  setName(`${r.name || r.code}（副本）`);
+                  setScope(r.scope === 1 ? 1 : 2);
+                  setChecked(new Set(permsOf(r)));
                   setDialogError(null);
                 }}
               />
@@ -161,7 +193,7 @@ export function RolesPage() {
       setCode('');
       setName('');
       setChecked(new Set());
-      toast.success(`角色「${name.trim() || trimmed}」已创建`);
+      toast.success('角色已创建');
       void refresh();
       load();
     } catch (e: unknown) {

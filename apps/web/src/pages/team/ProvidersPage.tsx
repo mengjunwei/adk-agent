@@ -72,6 +72,8 @@ export function ProvidersPage() {
   };
   const [models, setModels] = useState<ModelDto[] | null>(null);
   const [modelModal, setModelModal] = useState(false);
+  // 模型管理弹窗 Tab 分区（FE2-05 观感修复）：清单与表单不同屏，消除「清单+长表单堆叠」
+  const [modelTab, setModelTab] = useState<'list' | 'form'>('list');
   const [modelForm, setModelForm] = useState<ModelForm>(emptyModelForm);
   const [modelError, setModelError] = useState<string | null>(null);
   // 共享管理（编辑弹窗内）：可见性 1 团队可见 / 2 私有 + 授权清单
@@ -252,6 +254,7 @@ export function ProvidersPage() {
       const rows = await client.listModels(teamId);
       setModels(rows.filter((m) => m.providerId === p.id));
       setModelModal(true);
+      setModelTab('list');
       setModelError(null);
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : '模型清单加载失败');
@@ -293,8 +296,7 @@ export function ProvidersPage() {
         await client.createModel(teamId, body);
         toast.success(`模型「${modelForm.displayName.trim()}」已创建`);
       }
-      setModelModal(false);
-      setModelForm(emptyModelForm);
+      setModelTab('list');
       // 刷新当前供应商的模型清单
       const rows = await client.listModels(teamId);
       setModels(rows.filter((m) => m.providerId === editing.id));
@@ -646,7 +648,8 @@ export function ProvidersPage() {
         onClose={() => setRemoving(null)}
       />
 
-      {/* 批4b：模型管理弹窗（供应商维度隔离；tags 受控词表 checkbox；bigint 数字入参） */}
+      {/* 批4b：模型管理弹窗（Tab 分区：清单/表单不同屏——QA-DEF-P2-05 观感修复；
+          供应商维度隔离；tags 受控词表 checkbox；capability 数值走 JSON number） */}
       <Modal
         open={modelModal}
         title={`模型管理 — ${editing?.name ?? ''}`}
@@ -656,11 +659,30 @@ export function ProvidersPage() {
         }}
         footer={null}
       >
-        <div className="space-y-3">
-          <div className="space-y-1">
+        <div className="mb-3 flex gap-1 border-b border-[var(--border)]">
+          {(['list', 'form'] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              className={`cursor-pointer border-b-2 px-3 py-1.5 text-[13px] transition-colors ${
+                modelTab === t
+                  ? 'border-[var(--accent)] font-medium text-[var(--accent)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--text)]'
+              }`}
+              onClick={() => {
+                setModelTab(t);
+                if (t === 'list') setModelForm(emptyModelForm);
+              }}
+            >
+              {t === 'list' ? '模型清单' : '新建 / 编辑'}
+            </button>
+          ))}
+        </div>
+        {modelTab === 'list' ? (
+          <div className="space-y-2">
             {(models ?? []).length === 0 ? (
-              <p className="text-xs text-[var(--muted)]">
-                暂无模型；探针可达的上游模型也可经「新建模型」手工登记。
+              <p className="py-4 text-center text-xs text-[var(--muted)]">
+                暂无模型；探针可达的上游模型也可在「新建模型」页手工登记。
               </p>
             ) : (
               (models ?? []).map((m) => (
@@ -675,7 +697,7 @@ export function ProvidersPage() {
                     </div>
                     <div className="truncate font-mono text-[10px] text-[var(--muted)]">
                       {m.modelKey} · ctx {m.capabilities.contextWindow} · out {m.capabilities.maxOutput}
-                      {m.capabilities.tags.length > 0 ? ` · ${m.capabilities.tags.join('/')}` : ''}
+                      {m.capabilities.tags.length > 0 ? ` · ${m.capabilities.tags.map((t) => TAG_TEXT[t] ?? t).join('/')}` : ''}
                     </div>
                   </div>
                   <span className="inline-flex shrink-0 gap-1">
@@ -695,6 +717,7 @@ export function ProvidersPage() {
                           isDefault: m.isDefault,
                         });
                         setModelError(null);
+                        setModelTab('form');
                       }}
                     />
                     <IconBtn icon="trash" label="删除" tone="danger" onClick={() => void deleteModel(m)} />
@@ -702,14 +725,24 @@ export function ProvidersPage() {
                 </div>
               ))
             )}
-          </div>
-          <div className="space-y-2.5 border-t border-[var(--border)] pt-3">
-            <div className="text-[13px] font-semibold text-[var(--text-h)]">
-              {modelForm.id ? `编辑模型 — ${modelForm.modelKey}` : '新建模型'}
+            <div className="pt-2">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  setModelForm(emptyModelForm);
+                  setModelTab('form');
+                }}
+              >
+                新建模型
+              </button>
             </div>
+          </div>
+        ) : (
+          <div className="space-y-3 pt-1">
             <ErrorBanner message={modelError} />
             <div className="grid grid-cols-2 gap-3">
-              <Field label="modelKey" htmlFor="model-key" hint="上游模型标识（如 glm-5.3-flash）。">
+              <Field label="modelKey" htmlFor="model-key" hint="上游模型标识（如 glm-5.3-flash），与代理/网关侧实际模型名核对一致。">
                 <input
                   id="model-key"
                   className="form-control font-mono text-xs"
@@ -787,7 +820,17 @@ export function ProvidersPage() {
                 ))}
               </div>
             </Field>
-            <div className="flex justify-end">
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                className="btn-plain"
+                onClick={() => {
+                  setModelForm(emptyModelForm);
+                  setModelTab('list');
+                }}
+              >
+                返回清单
+              </button>
               <button
                 type="button"
                 className="btn-primary"
@@ -798,7 +841,7 @@ export function ProvidersPage() {
               </button>
             </div>
           </div>
-        </div>
+        )}
       </Modal>
 
       {probing ? (

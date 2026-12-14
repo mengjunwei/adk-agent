@@ -3,7 +3,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RolesPage } from '@/pages/tenant/RolesPage';
-import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, orgError, renderPage, resetMe, resetToasts, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/roles', route: '/tenants/t-1/roles' };
@@ -49,6 +49,10 @@ afterEach(() => {
 });
 
 describe('RolesPage', () => {
+  beforeEach(() => {
+    resetToasts();
+  });
+
   it('渲染角色列表：内置角色标记只读，自定义角色可编辑删除', async () => {
     await setupMe(makeMeFixture({ tenantPerms: ['menu:roles', 'role:manage'] }));
     renderPage(<RolesPage />, {
@@ -161,12 +165,13 @@ describe('RolesPage', () => {
         createRole: vi.fn().mockResolvedValue(ROLES[0]),
       },
     });
-    await waitFor(() => expect(screen.getByText('复制为新角色')).toBeInTheDocument());
-    await userEvent.click(screen.getByText('复制为新角色'));
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '复制为新角色' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '复制为新角色' })[0]!);
     // 创建弹窗打开且预填：名称=原名（副本）、代码空、scope 保持 1
     expect(screen.getByLabelText('角色代码')).toHaveValue('');
     expect(screen.getByLabelText('显示名')).toHaveValue('租户管理员（副本）');
-    const menuField = screen.getByText('菜单权限（menu:*）').parentElement as HTMLElement;
+    // FE1b PermCheckTree 口径：复制预填的权限集在「租户权限 · 菜单权限」分区可见（menu:teams 勾选态继承）
+    const menuField = screen.getByText('租户权限 · 菜单权限').closest('label')?.parentElement as HTMLElement;
     expect((within(menuField).getByLabelText(/menu:teams/) as HTMLInputElement).checked).toBe(true);
     // 修改代码后提交：带预填的权限集调用 createRole
     await userEvent.type(screen.getByLabelText('角色代码'), 'reviewer2');
