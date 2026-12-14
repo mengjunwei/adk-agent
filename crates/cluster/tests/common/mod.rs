@@ -188,6 +188,24 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
         .unwrap_or_else(|| panic!("默认项目行应存在"))
         .id;
     let now = chrono::Utc::now();
+    // 供应商行（sessions.provider_id 必选语义 FK 父行）
+    let provider = uuid::Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("router-it-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 providers 失败: {e}"));
     db_entities::sessions::ActiveModel {
         id: Set(session_id),
         tenant_id: Set(tenant),
@@ -195,6 +213,7 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         project_id: Set(project_id),
+        provider_id: Set(provider),
         title: Set(None),
         model_id: Set(None),
         settings: Set(None),

@@ -58,6 +58,7 @@ async fn business_db() -> db_core::Database {
 /// goal_assembly_test 夹具同款 raw SQL 形态）。
 async fn seed_tenant_owner(db: &db_core::Database, tenant: Uuid, owner: Uuid) {
     use sea_orm::ConnectionTrait;
+    let asm_team = uuid::Uuid::now_v7();
     for (sql, values) in [
         (
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
@@ -84,10 +85,35 @@ async fn seed_tenant_owner(db: &db_core::Database, tenant: Uuid, owner: Uuid) {
             "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
              VALUES (?, ?, ?, ?, ?)",
             vec![
-                sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                sea_orm::Value::Uuid(Some(asm_team)),
                 sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("默认团队".into())),
                 sea_orm::Value::Uuid(Some(owner)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 供应商行 + 默认项目行（provider_id/project_id 必选语义 FK 父行）
+        (
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'subagent-asm-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(asm_team)),
+                sea_orm::Value::Uuid(Some(owner)),
+            ],
+        ),
+        (
+            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+             archived_at, created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(asm_team)),
+                sea_orm::Value::Uuid(Some(owner)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),

@@ -62,6 +62,7 @@ const TENANT: &str = "33333333-3333-3333-3333-333333333333";
 /// 测试属主（user_id = owner_user_id UUID 字符串）。
 const USER: &str = "44444444-4444-4444-4444-444444444444";
 /// 默认团队（会话归属域；session-store fallback_team 命中行）。
+const PROJECT: &str = "75000000-0000-7000-8000-000000000001";
 const TEAM: &str = "55555555-5555-5555-5555-555555555555";
 const QUEUE: &str = "goal-e2e-q";
 const AGENT: &str = "goal_e2e_agent";
@@ -338,6 +339,32 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::Uuid(Some(tenant)),
                 sea_orm::Value::String(Some("默认团队".into())),
                 sea_orm::Value::Uuid(Some(user)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 供应商行（sessions.provider_id 必选语义 FK 父行）
+        (
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'goal-int-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid("goal-int-provider"))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(user)),
+            ],
+        ),
+        // 默认项目行（sessions.project_id 必选语义挂点兜底）
+        (
+            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
+             archived_at, created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid(PROJECT))),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(user)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),

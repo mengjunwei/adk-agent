@@ -62,7 +62,7 @@ fn capability_skill_name() {
 #[test]
 fn protocol_version_unchanged() {
     assert_eq!(
-        PROTOCOL_VERSION, 7,
+        PROTOCOL_VERSION, 8,
         "版本由加变体面统一驱动（skill 域自身无变体不单独 bump）"
     );
 }

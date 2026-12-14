@@ -74,6 +74,18 @@ async fn seed_session(conn: &DatabaseConnection, session: &str) -> Uuid {
                 Value::String(Some(TS.into())),
             ],
         ),
+        // 供应商行（sessions.provider_id 必选语义 FK 父行）
+        (
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'store-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                Value::Uuid(Some(uid("store-provider"))),
+                Value::Uuid(Some(tenant)),
+                Value::Uuid(Some(uid(TEAM))),
+                Value::Uuid(Some(user)),
+            ],
+        ),
         (
             // 默认项目行（sessions.project_id 必选语义 FK 父行——NOT EXISTS 幂等）
             "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
@@ -90,8 +102,9 @@ async fn seed_session(conn: &DatabaseConnection, session: &str) -> Uuid {
             ],
         ),
         (
-            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, last_active_at, created_at, updated_at, project_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'))",
+            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, last_active_at, created_at, updated_at, project_id, provider_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'), \
+             (SELECT lp.id FROM llm_providers lp WHERE lp.team_id = ? AND lp.name = 'store-provider'))",
             vec![
                 Value::Uuid(Some(session_id)),
                 Value::Uuid(Some(tenant)),
@@ -102,6 +115,7 @@ async fn seed_session(conn: &DatabaseConnection, session: &str) -> Uuid {
                 Value::String(Some(TS.into())),
                 Value::String(Some(TS.into())),
                 Value::String(Some(TS.into())),
+                Value::Uuid(Some(uid(TEAM))),
                 Value::Uuid(Some(uid(TEAM))),
             ],
         ),
@@ -115,7 +129,7 @@ async fn seed_session(conn: &DatabaseConnection, session: &str) -> Uuid {
             .await
             .is_err()
         {
-            panic!("父行造数失败");
+            panic!("父行造数失败 [{sql}]");
         }
     }
     session_id

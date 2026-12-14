@@ -167,6 +167,24 @@ async fn org_entities_roundtrip() {
     assert_eq!(team_rows.len(), 1);
     assert_eq!(team_rows[0].user_id, user);
 
+    // 供应商行（sessions.provider_id 必选 FK 父行）——轮转用例共用
+    let provider = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        name: Set("p".into()),
+        protocol: Set(1),
+        base_url: Set("http://127.0.0.1:9/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        team_id: Set(team),
+        visibility: Set(1),
+        owner_user_id: Set(user),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插入 llm_providers 失败: {e}"));
     // 资源表新列：会话默认私有，供应商默认团队可见并带属主
     let session = Uuid::now_v7();
     db_entities::sessions::ActiveModel {
@@ -186,6 +204,7 @@ async fn org_entities_roundtrip() {
         team_id: Set(team),
         visibility: Set(2),
         project_id: Set(project),
+        provider_id: Set(provider),
     }
     .insert(db.conn())
     .await
@@ -197,23 +216,6 @@ async fn org_entities_roundtrip() {
         .unwrap_or_else(|| panic!("sessions 行不存在"));
     assert_eq!((got.team_id, got.visibility), (team, 2));
 
-    let provider = Uuid::now_v7();
-    db_entities::llm_providers::ActiveModel {
-        id: Set(provider),
-        tenant_id: Set(tenant),
-        name: Set("p".into()),
-        protocol: Set(1),
-        base_url: Set("http://127.0.0.1:9/v1".into()),
-        api_key_enc: Set(None),
-        key_suffix: Set(None),
-        enabled: Set(true),
-        team_id: Set(team),
-        visibility: Set(1),
-        owner_user_id: Set(user),
-    }
-    .insert(db.conn())
-    .await
-    .unwrap_or_else(|e| panic!("插入 llm_providers 失败: {e}"));
     let got = db_entities::llm_providers::Entity::find_by_id(provider)
         .one(db.conn())
         .await

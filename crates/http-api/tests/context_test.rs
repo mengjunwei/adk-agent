@@ -160,8 +160,15 @@ async fn session_ctx_relations() {
     let admin_token = org.login("rel-admin").await;
     let outsider_token = org.login("rel-outsider").await;
 
-    // 默认项目行（sessions.projectId 必填 FK 父行）+ 属主建会话
+    // 默认项目行 + 供应商行（projectId/providerId 必填 FK 父行）+ 属主建会话
     let project = db_entities::fixtures::seed_project(
+        org.state.db.conn(),
+        org.tenant,
+        org.team,
+        org.admin_user,
+    )
+    .await;
+    let provider = db_entities::fixtures::seed_provider(
         org.state.db.conn(),
         org.tenant,
         org.team,
@@ -173,7 +180,9 @@ async fn session_ctx_relations() {
         Method::POST,
         &format!("/api/teams/{}/sessions", org.team),
         Some(&alice_token),
-        Some(serde_json::json!({ "title": "关系矩阵", "projectId": project })),
+        Some(
+            serde_json::json!({ "title": "关系矩阵", "projectId": project, "providerId": provider }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "属主建会话 200：{body}");

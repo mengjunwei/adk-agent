@@ -152,13 +152,18 @@ async fn approve_then_resume_replay_contains_recovery_events() {
     let project =
         db_entities::fixtures::seed_project(st.db.conn(), team_row.tenant_id, team_var, tester.id)
             .await;
+    let provider =
+        db_entities::fixtures::seed_provider(st.db.conn(), team_row.tenant_id, team_var, tester.id)
+            .await;
     let resp = send(
         &app,
         json_req(
             Method::POST,
             &format!("/api/teams/{team_var}/sessions"),
             Some(&token),
-            format!(r#"{{"title":"resume-replay","projectId":"{project}"}}"#),
+            format!(
+                r#"{{"title":"resume-replay","projectId":"{project}","providerId":"{provider}"}}"#
+            ),
         ),
     )
     .await;

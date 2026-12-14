@@ -57,6 +57,24 @@ fn empty_req(method: Method, url: &str, token: Option<&str>) -> Request<Body> {
 }
 
 /// 登录取 access token（夹具用户 tester/pw123456），返回 "Bearer {jwt}"。
+/// 团队供应商行（sessions.providerId 必填的 POST 用例共用；tenant 从 team 行反查）。
+async fn seed_team_provider(st: &http_api::state::AppState, team: uuid::Uuid) -> uuid::Uuid {
+    let team_row = db_entities::teams::Entity::find_by_id(team)
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具团队应存在"));
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    db_entities::fixtures::seed_provider(st.db.conn(), team_row.tenant_id, team, tester.id).await
+}
+
 /// 团队默认项目行（sessions.projectId 必填的 POST 用例共用；tenant 从 team 行反查）。
 async fn seed_team_project(st: &http_api::state::AppState, team: uuid::Uuid) -> uuid::Uuid {
     let team_row = db_entities::teams::Entity::find_by_id(team)
@@ -333,8 +351,9 @@ async fn sessions_crud_two_phase_delete() {
             &list_url,
             Some(&token),
             format!(
-                r#"{{"title":"测试","source":2,"projectId":"{}"}}"#,
-                seed_team_project(&st, team).await
+                r#"{{"title":"测试","source":2,"projectId":"{}","providerId":"{}"}}"#,
+                seed_team_project(&st, team).await,
+                seed_team_provider(&st, team).await
             ),
         ),
     )
@@ -407,10 +426,164 @@ async fn sessions_crud_two_phase_delete() {
 // run SSE 端到端（MockLlm 回放）
 // ---------------------------------------------------------------------------
 
+// 回归格⑥（批4a / B 期遗留「选了不生效」根治断言）：PATCH settings.modelId
+// → 写通道投影列 model_id（桥）→ GET 回读一致——防双通道漂移复发。
+#[tokio::test]
+async fn patch_settings_model_id_projects_to_column() {
+    let (app, st, tenant, team) = app().await;
+    let token = login_token(&app).await;
+    let project = seed_team_project(&st, team).await;
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    // 供应商 + 模型行（sessions.modelId FK→llm_models——引用真实行）
+    let provider = uuid::Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("桥供应商".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(tester.id),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(st.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插供应商失败: {e}"));
+    let model_row = db_entities::llm_models::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        provider_id: Set(provider),
+        model_key: Set("bridge-model".into()),
+        display_name: Set("桥模型".into()),
+        capabilities: Set(None),
+        default_chat_model_id: Set(None),
+    };
+    let real_model = model_row
+        .insert(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("插模型失败: {e}"))
+        .id;
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/teams/{team}/sessions"),
+            Some(&token),
+            format!(
+                r#"{{"title":"桥测试","modelId":"{real_model}","projectId":"{project}","providerId":"{provider}"}}"#
+            ),
+        ),
+    )
+    .await;
+    let sid = body_json(resp, 65536).await["data"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!sid.is_empty(), "建会话返回 id");
+    // 新模型行（同一供应商挂点不校验 modelId 合法性——列只存引用）
+    // 换挂真实模型行（sessions.model_id FK→llm_models；换供应商不换模型时
+    // 解析守卫会斩断——那是解析层格，本格锁定写通道桥）
+    let new_model = real_model;
+    let resp = send(
+        &app,
+        json_req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(&token),
+            format!(r#"{{"settings":{{"modelId":"{new_model}"}}}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "PATCH settings 200");
+    // 列同步断言（桥生效——否则 settings JSON 与列漂移即「选了不生效」复发）
+    let row = db_entities::sessions::Entity::find_by_id(
+        uuid::Uuid::parse_str(&sid).unwrap_or_else(|e| panic!("sid 非 UUID: {e}")),
+    )
+    .one(st.db.conn())
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| panic!("会话行应存在"));
+    assert_eq!(
+        row.model_id,
+        Some(new_model),
+        "settings.modelId 必须投影到列 model_id（写通道一致）"
+    );
+    // GET 回读一致
+    let resp = send(
+        &app,
+        json_req(
+            Method::GET,
+            &format!("/api/sessions/{sid}"),
+            Some(&token),
+            String::new(),
+        ),
+    )
+    .await;
+    let json = body_json(resp, 65536).await;
+    assert_eq!(
+        json["data"]["modelId"].as_str(),
+        Some(new_model.to_string().as_str()),
+        "GET 回读列值"
+    );
+}
+
+// 写侧校验格（批4a R-b）：PATCH settings.providerId 指向不存在供应商 → 404 防探测。
+#[tokio::test]
+async fn patch_provider_binding_probes_404() {
+    let (app, st, _tenant, team) = app().await;
+    let token = login_token(&app).await;
+    let project = seed_team_project(&st, team).await;
+    let provider = seed_team_provider(&st, team).await;
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/teams/{team}/sessions"),
+            Some(&token),
+            format!(r#"{{"title":"绑定探测","projectId":"{project}","providerId":"{provider}"}}"#),
+        ),
+    )
+    .await;
+    let sid = body_json(resp, 65536).await["data"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!sid.is_empty());
+    let resp = send(
+        &app,
+        json_req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(&token),
+            format!(
+                r#"{{"settings":{{"providerId":"{}"}}}}"#,
+                uuid::Uuid::now_v7()
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "绑定不存在供应商 404（R-b 写侧防探测）"
+    );
+}
+
 #[tokio::test]
 async fn run_sse_end_to_end_with_mock_llm() {
     let (mut st, _tenant, team) = http_api::test_support::minimal_state().await;
     let sse_project = seed_team_project(&st, team).await;
+    let sse_provider = seed_team_provider(&st, team).await;
     st.inject_mock_agent(http_api::test_support::mock_agent_echo(
         st.db.clone(),
         st.test_storage
@@ -426,7 +599,9 @@ async fn run_sse_end_to_end_with_mock_llm() {
             Method::POST,
             &format!("/api/teams/{team}/sessions"),
             Some(&token),
-            format!(r#"{{"title":"sse","projectId":"{sse_project}"}}"#),
+            format!(
+                r#"{{"title":"sse","projectId":"{sse_project}","providerId":"{sse_provider}"}}"#
+            ),
         ),
     )
     .await;
@@ -517,9 +692,37 @@ async fn approve_by_call_id_closes_release_loop() {
         .ok()
         .unwrap_or_else(|| panic!("me 端点必须返回合法 userId"));
     let project = db_entities::fixtures::seed_project(st.db.conn(), tenant, team, owner).await;
+    let provider_row = db_entities::llm_providers::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("审批流供应商".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    };
+    let provider = provider_row
+        .insert(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("插供应商失败: {e}"))
+        .id;
     let sid = st
         .sessions
-        .create(tenant, team, owner, Some("审批闭环"), None, 1, project)
+        .create(
+            tenant,
+            team,
+            owner,
+            Some("审批闭环"),
+            None,
+            1,
+            project,
+            provider,
+            None,
+        )
         .await
         .unwrap_or_else(|e| panic!("造会话失败: {e}"));
 
@@ -652,9 +855,37 @@ async fn approve_and_ask_answer_ownership_filter() {
         .unwrap_or_else(|| panic!("夹具用户 tester 应存在"))
         .id;
     let project = db_entities::fixtures::seed_project(st.db.conn(), tenant, team, tester_id).await;
+    let provider_row = db_entities::llm_providers::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("归属过滤供应商".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(tester_id),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    };
+    let provider = provider_row
+        .insert(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("插供应商失败: {e}"))
+        .id;
     let sid = st
         .sessions
-        .create(tenant, team, tester_id, Some("归属过滤"), None, 1, project)
+        .create(
+            tenant,
+            team,
+            tester_id,
+            Some("归属过滤"),
+            None,
+            1,
+            project,
+            provider,
+            None,
+        )
         .await
         .unwrap_or_else(|e| panic!("造会话失败: {e}"));
 
@@ -865,8 +1096,9 @@ async fn steer_and_cancel_without_active_run() {
             &format!("/api/teams/{team}/sessions"),
             Some(&token),
             format!(
-                r#"{{"title":"x","projectId":"{}"}}"#,
-                seed_team_project(&st, team).await
+                r#"{{"title":"x","projectId":"{}","providerId":"{}"}}"#,
+                seed_team_project(&st, team).await,
+                seed_team_provider(&st, team).await
             ),
         ),
     )
@@ -903,11 +1135,12 @@ async fn audit_middleware_records_writes() {
     let app = http_api::build_router(st.clone());
     let token = login_token(&app).await;
     let project = seed_team_project(&st, team).await;
+    let provider = seed_team_provider(&st, team).await;
     let create = json_req(
         Method::POST,
         &format!("/api/teams/{team}/sessions"),
         Some(&token),
-        format!(r#"{{"title":"a","projectId":"{project}"}}"#),
+        format!(r#"{{"title":"a","projectId":"{project}","providerId":"{provider}"}}"#),
     );
     let resp = send(&app, create).await;
     // 中间件链路：写请求经审计中间件（记录器缺席时 Noop 不落行），响应链路不受影响
@@ -1033,6 +1266,8 @@ async fn cross_owner_session_read_and_update_denied() {
     let app = http_api::build_router(st.clone());
     let alice = seed_plain_user(&st, tenant, "alice-ow").await;
     let bob = seed_plain_user(&st, tenant, "bob-ow").await;
+    let provider =
+        db_entities::fixtures::seed_provider(st.db.conn(), tenant, team_var, alice).await;
     let project = db_entities::fixtures::seed_project(st.db.conn(), tenant, team_var, alice).await;
     let alice_token = format!("Bearer {}", sign_access_token(alice));
     let bob_token = format!("Bearer {}", sign_access_token(bob));
@@ -1043,7 +1278,9 @@ async fn cross_owner_session_read_and_update_denied() {
             Method::POST,
             &format!("/api/teams/{team_var}/sessions"),
             Some(&alice_token),
-            format!(r#"{{"title":"alice 的会话","projectId":"{project}"}}"#),
+            format!(
+                r#"{{"title":"alice 的会话","projectId":"{project}","providerId":"{provider}"}}"#
+            ),
         ),
     )
     .await;
@@ -1071,7 +1308,7 @@ async fn cross_owner_session_read_and_update_denied() {
             Method::PATCH,
             &format!("/api/sessions/{id}"),
             Some(&bob_token),
-            format!(r#"{{"title":"越权篡改","projectId":"{project}"}}"#),
+            format!(r#"{{"title":"越权篡改","projectId":"{project}","providerId":"{provider}"}}"#),
         ),
     )
     .await;
@@ -1202,8 +1439,9 @@ async fn concurrent_second_run_conflicts_409() {
             &format!("/api/teams/{team}/sessions"),
             Some(&token),
             format!(
-                r#"{{"title":"409","projectId":"{}"}}"#,
-                seed_team_project(&st, team).await
+                r#"{{"title":"409","projectId":"{}","providerId":"{}"}}"#,
+                seed_team_project(&st, team).await,
+                seed_team_provider(&st, team).await
             ),
         ),
     )

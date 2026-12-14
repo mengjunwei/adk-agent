@@ -66,6 +66,23 @@ async fn insert_session(conn: &DatabaseConnection, tenant: Uuid, owner: Uuid) ->
     let id = Uuid::now_v7();
     let now = chrono::Utc::now();
     let team = db_entities::fixtures::seed_team(conn, tenant, owner).await;
+    let provider = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("approvals-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("插 provider 失败: {e}"));
     let project = db_entities::fixtures::seed_project(conn, tenant, team, owner).await;
     let row = db_entities::sessions::ActiveModel {
         id: Set(id),
@@ -74,6 +91,7 @@ async fn insert_session(conn: &DatabaseConnection, tenant: Uuid, owner: Uuid) ->
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         project_id: Set(project),
+        provider_id: Set(provider),
         title: Set(Some("审批路由测试会话".into())),
         model_id: Set(None),
         settings: Set(None),

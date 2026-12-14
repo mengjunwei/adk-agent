@@ -219,6 +219,18 @@ async fn seed_tenant_user(db: &db_core::Database) {
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
             ],
         ),
+        // 供应商行（sessions.provider_id 必选语义 FK 父行）
+        (
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'host-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                sea_orm::Value::Uuid(Some(uid("host-provider"))),
+                sea_orm::Value::Uuid(Some(uid(TENANT))),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(uid(USER))),
+            ],
+        ),
     ];
     for (sql, values) in sqls {
         let stmt = sea_orm::Statement::from_sql_and_values(db.backend(), sql, values);

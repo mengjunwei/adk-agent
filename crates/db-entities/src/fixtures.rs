@@ -120,3 +120,41 @@ pub async fn seed_project<C: ConnectionTrait>(
     .unwrap_or_else(|e| panic!("夹具插入 projects 失败：{e}"));
     project
 }
+
+/// 团队的供应商行（sessions.provider_id 必选语义 FK 父行；查或建——api_key_enc 空，
+/// 仅作 FK 锚，真实供应商经 ProvidersPage 配置）。
+pub async fn seed_provider<C: ConnectionTrait>(
+    conn: &C,
+    tenant: Uuid,
+    team: Uuid,
+    owner: Uuid,
+) -> Uuid {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    if let Some(existing) = crate::llm_providers::Entity::find()
+        .filter(crate::llm_providers::Column::TeamId.eq(team))
+        .filter(crate::llm_providers::Column::Name.eq("默认供应商"))
+        .one(conn)
+        .await
+        .unwrap_or_else(|e| panic!("夹具查询 providers 失败：{e}"))
+    {
+        return existing.id;
+    }
+    let provider = Uuid::now_v7();
+    crate::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("默认供应商".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(crate::sessions::VISIBILITY_TEAM),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 providers 失败：{e}"));
+    provider
+}

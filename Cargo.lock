@@ -2091,12 +2091,15 @@ name = "db-migration"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "config",
  "db-core",
+ "db-entities",
  "sea-orm",
  "sea-orm-migration",
  "tokio",
  "util",
+ "uuid",
 ]
 
 [[package]]
@@ -4169,8 +4172,10 @@ dependencies = [
  "adk-core",
  "adk-model",
  "async-trait",
+ "chrono",
  "db-core",
  "db-entities",
+ "db-migration",
  "futures",
  "sea-orm",
  "serde",

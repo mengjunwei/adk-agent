@@ -4,4 +4,14 @@
  * 会话级运行设置覆盖项（JSON 形态即 SessionPatch.settings 的结构化定义，供前端设置页读写）。
  * 全字段可选：None 表示该项回落到全局默认（模型走三级解析，审批/沙箱策略由计划 4 域服务定稿取值域）。
  */
-export type SessionSettings = { modelId: string | null, thinkingLevel: string | null, approvalPolicy: string | null, sandboxMode: string | null, };
+export type SessionSettings = { modelId: string | null, 
+/**
+ * 绑定供应商（批4a-v2 决策①**必填**——会话选供应商本体，解析链以列 provider_id
+ * 为一级锚；协议 v8：必填属破坏性演进，零存量窗口一次到位）。
+ */
+providerId: string, 
+/**
+ * 任务类型（批4a-v2 能力自动路由信号，受控五值：complex / vision / compaction /
+ * simple / general 默认；general = 不路由走供应商默认锚）。
+ */
+taskType: string | null, thinkingLevel: string | null, approvalPolicy: string | null, sandboxMode: string | null, };

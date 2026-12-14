@@ -56,8 +56,9 @@ async fn setup_with_session() -> (
     .await
     .unwrap_or_else(|e| panic!("造用户失败: {e}"));
     // 会话自组织基座迁移起归属团队：create 的 fallback_team 需要租户默认团队行
+    let team_id = uuid::Uuid::now_v7();
     db_entities::teams::ActiveModel {
-        id: Set(uuid::Uuid::now_v7()),
+        id: Set(team_id),
         tenant_id: Set(tenant),
         name: Set("默认团队".into()),
         created_by: Set(owner),
@@ -67,6 +68,23 @@ async fn setup_with_session() -> (
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("造默认团队失败: {e}"));
+    // 供应商行（sessions.provider_id 必选语义：first_team_provider 兜底命中行）
+    db_entities::llm_providers::ActiveModel {
+        id: Set(uuid::Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        team_id: Set(team_id),
+        name: Set("annotation-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造供应商失败: {e}"));
     let sess = svc
         .create(CreateRequest {
             app_name: tenant.to_string(),

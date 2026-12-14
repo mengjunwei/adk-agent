@@ -74,13 +74,19 @@ async fn create_session(
     let project =
         db_entities::fixtures::seed_project(st.db.conn(), team_row.tenant_id, team, tester.id)
             .await;
+    let provider =
+        db_entities::fixtures::seed_provider(st.db.conn(), team_row.tenant_id, team, tester.id)
+            .await;
     let resp = send(
         app,
         json_req(
             Method::POST,
             &format!("/api/teams/{team}/sessions"),
             Some(token),
-            &format!(r#"{{"title":"{}","projectId":"{project}"}}"#, title),
+            &format!(
+                r#"{{"title":"{}","projectId":"{project}","providerId":"{provider}"}}"#,
+                title
+            ),
         ),
     )
     .await;

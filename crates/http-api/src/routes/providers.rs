@@ -35,6 +35,31 @@ pub struct ProviderBody {
     pub enabled: Option<bool>,
 }
 
+/// 行级关系信号（TC-PV-02 契约）：属主 → "owner"；grants editor/viewer → 同名；
+/// 其余（团队可见但无授权）→ ""。manage 码面由按钮显隐单独判，不混入本字段。
+async fn provider_row_relation(
+    state: &AppState,
+    ctx: &TeamCtx,
+    owner_user_id: Uuid,
+    provider_id: Uuid,
+) -> String {
+    if owner_user_id == ctx.principal.user_id {
+        return "owner".into();
+    }
+    state
+        .authz
+        .user_relation(
+            ctx.tenant_id,
+            ctx.principal.user_id,
+            "provider",
+            provider_id,
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
 pub async fn list_providers(State(state): State<AppState>, ctx: TeamCtx) -> Response {
     if let Err(resp) = ctx.require(authz::perms::PROVIDER_READ) {
         return resp;
@@ -58,14 +83,21 @@ pub async fn list_providers(State(state): State<AppState>, ctx: TeamCtx) -> Resp
                 )
                 .await
                 {
-                    Ok(true) => items.push(ProviderDto {
-                        id: m.id.to_string(),
-                        name: m.name,
-                        protocol: i32::from(m.protocol),
-                        base_url: m.base_url,
-                        key_suffix: m.key_suffix.unwrap_or_default(),
-                        enabled: m.enabled,
-                    }),
+                    Ok(true) => {
+                        let my_relation =
+                            provider_row_relation(&state, &ctx, m.owner_user_id, m.id).await;
+                        items.push(ProviderDto {
+                            id: m.id.to_string(),
+                            name: m.name,
+                            protocol: i32::from(m.protocol),
+                            base_url: m.base_url,
+                            key_suffix: m.key_suffix.unwrap_or_default(),
+                            enabled: m.enabled,
+                            my_relation,
+                            owner_user_id: m.owner_user_id.to_string(),
+                            visibility: i32::from(m.visibility),
+                        })
+                    }
                     Ok(false) => {}
                     Err(e) => return error_response(e, &new_trace_id()),
                 }
@@ -124,6 +156,9 @@ pub async fn create_provider(
             base_url: m.base_url,
             key_suffix: m.key_suffix.unwrap_or_default(),
             enabled: m.enabled,
+            my_relation: "owner".into(),
+            owner_user_id: m.owner_user_id.to_string(),
+            visibility: i32::from(m.visibility),
         }),
         Err(e) => error_response(db_err(e), &new_trace_id()),
     }
@@ -384,12 +419,31 @@ pub struct ModelBody {
 
 /// 能力四元组 → 规范 JSON（snake 键：与 llm/src/db_source.rs binding 的读键一致；
 /// 前端面由 parse_caps 转换，存储面单一形态防两读漂移）
+/// 用途标签受控词表（批4a；词表外 1001 拒绝——QA 评审点：受控词表校验格）。
+pub const MODEL_TAGS_ALLOWED: &[&str] = &["complex", "vision", "compaction", "simple"];
+
+/// tags 受控词表校验（批4a；空 tags 合法，词表外 1001 拒绝——QA 评审点校验格）。
+fn validate_model_tags(caps: &Option<wire::dto::ModelCapabilities>) -> Result<(), util::AppError> {
+    if let Some(c) = caps {
+        for t in &c.tags {
+            if !MODEL_TAGS_ALLOWED.contains(&t.as_str()) {
+                return Err(util::AppError::Invalid(format!(
+                    "模型用途标签 \"{t}\" 不在受控词表（允许：{}）",
+                    MODEL_TAGS_ALLOWED.join("/")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn caps_to_json(c: wire::dto::ModelCapabilities) -> serde_json::Value {
     serde_json::json!({
         "context_window": c.context_window,
         "thinking": c.thinking,
         "vision": c.vision,
         "max_output": c.max_output,
+        "tags": c.tags,
     })
 }
 
@@ -431,18 +485,30 @@ fn parse_caps(v: Option<serde_json::Value>) -> wire::dto::ModelCapabilities {
     let read_bool = |j: &serde_json::Value, key: &str| -> bool {
         j.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
     };
+    let read_tags = |j: &serde_json::Value| -> Vec<String> {
+        j.get("tags")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     match v {
         Some(j) => wire::dto::ModelCapabilities {
             context_window: read_u64(&j, "context_window", "contextWindow"),
             thinking: read_bool(&j, "thinking"),
             vision: read_bool(&j, "vision"),
             max_output: read_u64(&j, "max_output", "maxOutput"),
+            tags: read_tags(&j),
         },
         None => wire::dto::ModelCapabilities {
             context_window: 0,
             thinking: false,
             vision: false,
             max_output: 0,
+            tags: Vec::new(),
         },
     }
 }
@@ -456,6 +522,9 @@ pub async fn create_model(
         return resp;
     }
     // create 必填项校验（Body 字段为兼容 PATCH 部分更新语义而带 default）
+    if let Err(e) = validate_model_tags(&body.capabilities) {
+        return error_response(e, &new_trace_id());
+    }
     if body.model_key.is_empty() {
         return error_response(
             util::AppError::Invalid("modelKey 必填".into()),
@@ -548,6 +617,9 @@ pub async fn patch_model(
 ) -> Response {
     if let Err(resp) = ctx.require(authz::perms::PROVIDER_MANAGE) {
         return resp;
+    }
+    if let Err(e) = validate_model_tags(&body.capabilities) {
+        return error_response(e, &new_trace_id());
     }
     let m = match db_entities::llm_models::Entity::find_by_id(id)
         .filter(db_entities::llm_models::Column::TenantId.eq(ctx.tenant_id))

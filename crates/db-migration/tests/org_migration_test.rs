@@ -282,7 +282,9 @@ async fn catalog_seeded_idempotently() {
 #[tokio::test]
 async fn upgrade_preserves_child_rows() {
     let db = old_schema_with_rows().await;
-    Migrator::up(db.conn(), None)
+    // 零存量终裁：只跑第 10 个迁移（org_rbac 面断言）；11/12 为零存量新迁移
+    // （NOT NULL ADD 空表语义），有行场景由 projects_migration_test 覆盖（空库断言）。
+    Migrator::up(db.conn(), Some(1))
         .await
         .unwrap_or_else(|e| panic!("升级迁移失败: {e}"));
 
@@ -451,7 +453,8 @@ async fn down_keeps_rollback_chain_runnable() {
 #[tokio::test]
 async fn users_become_global_without_touching_children() {
     let db = old_schema_with_rows().await;
-    Migrator::up(db.conn(), None)
+    // 零存量终裁：只跑第 10 个迁移（org_rbac 面断言；11/12 空表语义另测）
+    Migrator::up(db.conn(), Some(1))
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
 

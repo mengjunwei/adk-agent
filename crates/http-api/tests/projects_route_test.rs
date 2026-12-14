@@ -321,6 +321,24 @@ async fn sessions_project_mount_filter_and_probing_404() {
     .await;
     assert_eq!(st, StatusCode::OK, "{b1}");
     let p1 = data(&b1)["id"].as_str().unwrap_or_default().to_string();
+    // 供应商行（sessions.providerId 必填 FK 父行）
+    let provider = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(org.tenant),
+        team_id: Set(org.team),
+        name: Set("mount-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(org.admin_user),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(org.state.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 mount provider 失败: {e}"));
     let (_, b2) = send(
         &app,
         Method::POST,
@@ -352,7 +370,7 @@ async fn sessions_project_mount_filter_and_probing_404() {
         Method::POST,
         &format!("/api/teams/{team}/sessions"),
         Some(&token),
-        Some(serde_json::json!({ "title": "挂载会话", "projectId": p1 })),
+        Some(serde_json::json!({ "title": "挂载会话", "projectId": p1, "providerId": provider })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "建会话挂 p1：{body}");
@@ -371,7 +389,9 @@ async fn sessions_project_mount_filter_and_probing_404() {
             Method::POST,
             &format!("/api/teams/{team}/sessions"),
             Some(&token),
-            Some(serde_json::json!({ "title": "探测", "projectId": probe })),
+            Some(
+                serde_json::json!({ "title": "探测", "projectId": probe, "providerId": provider }),
+            ),
         )
         .await;
         assert_eq!(st, StatusCode::NOT_FOUND, "挂点防探测 404：{probe}");

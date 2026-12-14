@@ -30,6 +30,8 @@ fn session_dto_roundtrips_camel_case() {
         model_id: Some("m-1".into()),
         settings: Some(SessionSettings {
             model_id: Some("m-2".into()),
+            provider_id: "p-1".into(),
+            task_type: Some("general".into()),
             thinking_level: Some("high".into()),
             approval_policy: None,
             sandbox_mode: None,
@@ -108,6 +110,7 @@ fn auth_model_mcp_upload_dtos_shape() {
             thinking: true,
             vision: false,
             max_output: 8192,
+            tags: Vec::new(),
         },
         is_default: true,
     };

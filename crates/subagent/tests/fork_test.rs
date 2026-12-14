@@ -77,6 +77,24 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     .insert(db.conn())
     .await
     .map_err(|e| util::AppError::Database(e.to_string()))?;
+    // 供应商行（sessions.provider_id 必选语义 FK 父行）
+    let provider = uuid::Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("fork-test-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(user.id),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .map_err(|e| util::AppError::Database(e.to_string()))?;
     // 默认项目行（sessions.project_id 必选语义 FK 父行）
     let project = uuid::Uuid::now_v7();
     db_entities::projects::ActiveModel {
@@ -100,6 +118,7 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         project_id: Set(project),
+        provider_id: Set(provider),
         title: Set(Some("t".into())),
         model_id: Set(None),
         settings: Set(None),

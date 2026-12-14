@@ -307,7 +307,9 @@ async fn seed_tenant_and_user(
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("seed users 失败：{e}"));
-    db_entities::fixtures::seed_team(db.conn(), tenant, owner).await
+    let team = db_entities::fixtures::seed_team(db.conn(), tenant, owner).await;
+    db_entities::fixtures::seed_provider(db.conn(), tenant, team, owner).await;
+    team
 }
 
 /// seed 一条 llm_providers + llm_models 默认行（信封加密 api_key，capabilities 含窗口）。

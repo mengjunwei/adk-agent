@@ -4889,12 +4889,33 @@ mod tests {
         .insert(db.conn())
         .await
         .unwrap_or_else(|e| panic!("seed teams 失败：{e}"));
+        // 供应商行（providerId 必选语义——子会话链 state 必带绑定键）
+        let provider = uuid::Uuid::now_v7();
+        db_entities::llm_providers::ActiveModel {
+            id: sea_orm::Set(provider),
+            tenant_id: sea_orm::Set(tenant),
+            team_id: sea_orm::Set(team),
+            name: sea_orm::Set("resume-provider".into()),
+            protocol: sea_orm::Set(1),
+            base_url: sea_orm::Set("https://example.invalid/v1".into()),
+            api_key_enc: sea_orm::Set(None),
+            key_suffix: sea_orm::Set(None),
+            enabled: sea_orm::Set(true),
+            owner_user_id: sea_orm::Set(owner),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed provider 失败：{e}"));
         sessions
             .create(adk_session::CreateRequest {
                 app_name: tenant.to_string(),
                 user_id: owner.to_string(),
                 session_id: Some(session.to_string()),
-                state: Default::default(),
+                state: std::collections::HashMap::from([(
+                    session_store::PROVIDER_STATE_KEY.to_string(),
+                    serde_json::json!(provider.to_string()),
+                )]),
             })
             .await
             .unwrap_or_else(|e| panic!("session 创建失败：{e}"));
@@ -5391,11 +5412,24 @@ mod tests {
                 ],
             ),
             (
+                // 供应商行（provider_id FK 父行）
+                "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+                 api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+                 VALUES (?, ?, ?, '进度供应商', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                ],
+            ),
+            (
                 "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
                  model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
-                 created_at, updated_at, archived_at, project_id) \
+                 created_at, updated_at, archived_at, project_id, provider_id) \
                  VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL, \
-                 (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'))",
+                 (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'), \
+                 (SELECT lp.id FROM llm_providers lp WHERE lp.team_id = ? AND lp.name = '进度供应商'))",
                 vec![
                     sea_orm::Value::Uuid(Some(launch_uuid)),
                     sea_orm::Value::Uuid(Some(tenant)),
@@ -5404,6 +5438,7 @@ mod tests {
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
+                    sea_orm::Value::Uuid(Some(progress_team)),
                     sea_orm::Value::Uuid(Some(progress_team)),
                 ],
             ),
@@ -5618,11 +5653,24 @@ mod tests {
                 ],
             ),
             (
+                // 供应商行（sessions.provider_id FK 父行——解析链守卫校验 enabled）
+                "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+                 api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+                 VALUES (?, ?, ?, '桥供应商', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+                vec![
+                    sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                ],
+            ),
+            (
                 "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
                  model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
-                 created_at, updated_at, archived_at, project_id) \
+                 created_at, updated_at, archived_at, project_id, provider_id) \
                  VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL, \
-                 (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'))",
+                 (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'), \
+                 (SELECT lp.id FROM llm_providers lp WHERE lp.team_id = ? AND lp.name = '桥供应商'))",
                 vec![
                     sea_orm::Value::Uuid(Some(session)),
                     sea_orm::Value::Uuid(Some(tenant)),
@@ -5631,6 +5679,7 @@ mod tests {
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now.clone())),
                     sea_orm::Value::String(Some(now)),
+                    sea_orm::Value::Uuid(Some(bridge_team)),
                     sea_orm::Value::Uuid(Some(bridge_team)),
                 ],
             ),

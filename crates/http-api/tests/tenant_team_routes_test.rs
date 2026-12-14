@@ -644,6 +644,14 @@ async fn session_list_follows_grants() {
         org.admin_user,
     )
     .await;
+    // 供应商行（sessions.providerId 必填 FK 父行；两用户造会话共用）
+    let provider = db_entities::fixtures::seed_provider(
+        org.state.db.conn(),
+        org.tenant,
+        org.team,
+        org.admin_user,
+    )
+    .await;
     let create = |app: &axum::Router, url: &str, token: &str, title: &str| {
         let app = app.clone();
         let url = url.to_string();
@@ -655,7 +663,7 @@ async fn session_list_follows_grants() {
                 Method::POST,
                 &url,
                 Some(&token),
-                Some(serde_json::json!({ "title": title, "projectId": project })),
+                Some(serde_json::json!({ "title": title, "projectId": project, "providerId": provider })),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "建会话 200：{body}");
@@ -782,7 +790,7 @@ async fn session_list_follows_grants() {
         Method::POST,
         &list_url,
         Some(&browsr_token),
-        Some(serde_json::json!({ "title": "browsr 试建", "projectId": project })),
+        Some(serde_json::json!({ "title": "browsr 试建", "projectId": project, "providerId": provider })),
     )
     .await;
     assert_eq!(

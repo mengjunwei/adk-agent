@@ -39,9 +39,12 @@ pub struct Model {
     pub team_id: Uuid,
     /// 1 团队 / 2 私有（SMALLINT+CHECK 迁移建；会话默认 2）
     pub visibility: i16,
-    /// 所属项目（FK→projects，迁移建 Restrict；**必选语义**——P2 决策①，存量经
-    /// 迁移回填团队默认项目）。goals 经本列 join 派生项目归属（不加列）。
+    /// 所属项目（FK→projects，迁移建 Restrict；**必选语义**——P2 决策①，零存量
+    /// 无回填）。goals 经本列 join 派生项目归属（不加列）。
     pub project_id: Uuid,
+    /// 绑定供应商（FK→llm_providers，迁移建 Restrict；批4a-v2 **必选语义**——
+    /// 会话选供应商本体，解析链以本列为一级锚）。
+    pub provider_id: Uuid,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -30,6 +30,8 @@ pub const INITIAL_STATE_KEY: &str = "adk:state";
 /// 没有团队形参，团队经初始 state 传入（子代理宿主用它把子会话归到父会话的团队）；
 /// 本键落库前摘除，不进会话 state。未携带时见 [`DbSessionService::fallback_team`]。
 pub const TEAM_STATE_KEY: &str = "adk:team_id";
+/// 会话创建的供应商绑定继承键（批4a-v2 必选语义——host 从父会话携带）。
+pub const PROVIDER_STATE_KEY: &str = "adk:provider_id";
 
 /// 全量读取事件的 limit 上限。不得用 u64::MAX：SQLite 绑定参数时 u64→i64 转换
 /// 失败会 panic（sea-query-sqlx BigUnsigned 分支）；i64::MAX 语义等同"无上限"且三库安全。
@@ -70,6 +72,13 @@ fn team_from_state(value: &serde_json::Value) -> AppResult<Uuid> {
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| AppError::Invalid(format!("state.{TEAM_STATE_KEY} 须为团队 UUID")))
+}
+
+fn provider_from_state(value: &serde_json::Value) -> AppResult<Uuid> {
+    value
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| AppError::Invalid(format!("state.{PROVIDER_STATE_KEY} 须为供应商 UUID")))
 }
 
 /// 摘除团队键后的初始 state（团队不是会话 state 的一部分）。
@@ -188,6 +197,21 @@ impl DbSessionService {
     /// 本方法带**缺行自愈**（查→建→冲突重查）：夹具/旧库缺行时原地补齐，语义与
     /// authz 侧播种同源（「默认项目」字面量三处一致；session-store 不依赖 authz——
     /// L1/L2 分层）。
+    /// 团队首启用供应商（providerId 必选的内部链兜底——goal 无人值守链等无父
+    /// 上下文的会话自动绑定；团队零供应商 → 1001 引导配置）。
+    async fn first_team_provider(&self, team_id: Uuid) -> AppResult<Uuid> {
+        let row = db_entities::llm_providers::Entity::find()
+            .filter(db_entities::llm_providers::Column::TeamId.eq(team_id))
+            .filter(db_entities::llm_providers::Column::Enabled.eq(true))
+            .order_by_asc(db_entities::llm_providers::Column::Id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        row.map(|p| p.id).ok_or_else(|| {
+            AppError::Invalid("团队未配置模型供应商（必选语义），请先在供应商管理页配置".into())
+        })
+    }
+
     async fn fallback_project(&self, tenant: Uuid, team_id: Uuid, owner: Uuid) -> AppResult<Uuid> {
         let by_team_project = || {
             db_entities::projects::Entity::find()
@@ -325,6 +349,13 @@ impl SessionService for DbSessionService {
         {
             settings["ctx_origin"] = serde_json::json!("subagent");
         }
+        // 供应商绑定（批4a-v2 必选）：state.PROVIDER_STATE_KEY 显式继承（子代理链
+        // 由 host 从父会话携带）；缺失 → 团队首启用供应商（goal 无人值守链等无父
+        // 上下文的内部链自动绑定）；团队零供应商 → 1001 引导配置
+        let provider_id = match req.state.get(PROVIDER_STATE_KEY) {
+            Some(v) => provider_from_state(v).map_err(app_err)?,
+            None => self.first_team_provider(team_id).await.map_err(app_err)?,
+        };
         db_entities::sessions::ActiveModel {
             id: sea_orm::ActiveValue::Set(sid),
             tenant_id: sea_orm::ActiveValue::Set(tenant),
@@ -337,6 +368,7 @@ impl SessionService for DbSessionService {
                     .await
                     .map_err(app_err)?,
             ),
+            provider_id: sea_orm::ActiveValue::Set(provider_id),
             title: sea_orm::ActiveValue::Set(None),
             model_id: sea_orm::ActiveValue::Set(None),
             settings: sea_orm::ActiveValue::Set(Some(settings)),

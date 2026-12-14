@@ -71,6 +71,8 @@ impl SessionService {
         model_id: Option<Uuid>,
         source: i16,
         project_id: Uuid,
+        provider_id: Uuid,
+        initial_settings: Option<serde_json::Value>,
     ) -> AppResult<Uuid> {
         let id = Uuid::now_v7();
         let title = title.map(|t| t.chars().take(256).collect::<String>()); // 应用层物化截断（§2.2）
@@ -81,9 +83,10 @@ impl SessionService {
             team_id: Set(team_id),
             visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
             project_id: Set(project_id),
+            provider_id: Set(provider_id),
             title: Set(title),
             model_id: Set(model_id),
-            settings: Set(None),
+            settings: Set(initial_settings),
             source: Set(source),
             fork_session_id: Set(None),
             fork_ordinal: Set(None),
@@ -298,6 +301,7 @@ impl SessionService {
             team_id: Set(src.team_id),
             visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
             project_id: Set(src.project_id), // fork 继承源会话项目（必选语义）
+            provider_id: Set(src.provider_id), // fork 继承源供应商
             title: Set(title),
             model_id: Set(src.model_id),
             settings: Set(src.settings),

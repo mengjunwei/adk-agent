@@ -56,6 +56,24 @@ async fn login_token(app: &axum::Router) -> String {
     )
 }
 
+/// 团队供应商行（sessions.providerId 必填的 POST 用例共用）。
+async fn seed_team_provider(st: &http_api::state::AppState, team: uuid::Uuid) -> uuid::Uuid {
+    let team_row = db_entities::teams::Entity::find_by_id(team)
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具团队应存在"));
+    let tester = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq("tester"))
+        .one(st.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具用户 tester 应存在"));
+    db_entities::fixtures::seed_provider(st.db.conn(), team_row.tenant_id, team, tester.id).await
+}
+
 async fn create_session(
     app: &axum::Router,
     st: &http_api::state::AppState,
@@ -64,13 +82,14 @@ async fn create_session(
     title: &str,
 ) -> String {
     let project = seed_team_project(st, team).await;
+    let provider = seed_team_provider(st, team).await;
     let resp = send(
         app,
         json_req(
             Method::POST,
             &format!("/api/teams/{team}/sessions"),
             Some(token),
-            &format!(r#"{{"title":"{title}","projectId":"{project}"}}"#),
+            &format!(r#"{{"title":"{title}","projectId":"{project}","providerId":"{provider}"}}"#),
         ),
     )
     .await;

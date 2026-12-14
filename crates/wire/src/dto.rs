@@ -91,9 +91,19 @@ pub struct SessionPatch {
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionSettings {
     pub model_id: Option<String>, // 覆盖模型 id（UUID 字符串，与 SessionDto.model_id 同形态）
+    /// 绑定供应商（批4a-v2 决策①**必填**——会话选供应商本体，解析链以列 provider_id
+    /// 为一级锚；协议 v8：必填属破坏性演进，零存量窗口一次到位）。API 面「必填」由
+    /// 路由层执行（缺字段 422 / null 400）；`#[serde(default)]` 保存储/内部序列化
+    /// 容忍空串（防存量 JSON 反序列化失败）。
+    #[serde(default)]
+    pub provider_id: String,
+    /// 任务类型（批4a-v2 能力自动路由信号，受控五值：complex / vision / compaction /
+    /// simple / general 默认；general = 不路由走供应商默认锚）。
+    #[serde(default)]
+    pub task_type: Option<String>,
     pub thinking_level: Option<String>, // "off"/"low"/"medium"/"high"（思考预算档位）
     pub approval_policy: Option<String>, // 审批策略（取值域由计划 4 审批域定稿）
-    pub sandbox_mode: Option<String>, // 沙箱模式（取值域由计划 4 沙箱域定稿）
+    pub sandbox_mode: Option<String>,   // 沙箱模式（取值域由计划 4 沙箱域定稿）
 }
 
 // ---- 运行域 ----
@@ -220,6 +230,16 @@ pub struct ProviderDto {
     pub base_url: String,
     pub key_suffix: String,
     pub enabled: bool,
+    /// 行级关系信号（批4a QA-DEF-P2-01 根治）："owner" | "editor" | "viewer" | ""
+    /// ——前端按钮显隐按 manage 码 ∨ 属主 ∨ editor（§4.1 矩阵的行级面）。
+    #[serde(default)]
+    pub my_relation: String,
+    /// 属主（SessionDto.ownerUserId 同形态先例）。
+    #[serde(default)]
+    pub owner_user_id: String,
+    /// 1 团队可见 / 2 私有（可见性回读——防「保存即下发默认值」的静默放大复发）。
+    #[serde(default)]
+    pub visibility: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -240,6 +260,12 @@ pub struct ModelCapabilities {
     pub thinking: bool,
     pub vision: bool,
     pub max_output: u64,
+    /// 用途标签受控词表（批4a；零迁移存 capabilities JSON）。取值域：
+    /// "complex"（复杂推理）/ "vision"（视觉）/ "compaction"（压缩摘要）/
+    /// "simple"（简单任务）。`#[serde(default)]` 旧数据兼容（无 tags → 空数组）；
+    /// 写入校验（受控词表外 1001）在 http-api upsert 路由。
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]

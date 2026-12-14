@@ -186,6 +186,35 @@ async fn insert_session(
             t
         }
     };
+    // 默认供应商行（sessions.provider_id 必选语义 FK 父行；查或建）
+    let provider_exists = db_entities::llm_providers::Entity::find()
+        .filter(db_entities::llm_providers::Column::TeamId.eq(team))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具查询 providers 失败: {e}"));
+    let provider_id = match provider_exists {
+        Some(p) => p.id,
+        None => {
+            let t = Uuid::now_v7();
+            db_entities::llm_providers::ActiveModel {
+                id: Set(t),
+                tenant_id: Set(tenant),
+                team_id: Set(team),
+                name: Set("audit-provider".into()),
+                protocol: Set(1),
+                base_url: Set("https://example.invalid/v1".into()),
+                api_key_enc: Set(None),
+                key_suffix: Set(None),
+                enabled: Set(true),
+                owner_user_id: Set(owner),
+                visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+            }
+            .insert(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("夹具插入 providers 失败: {e}"));
+            t
+        }
+    };
     db_entities::sessions::ActiveModel {
         id: Set(id),
         tenant_id: Set(tenant),
@@ -193,6 +222,7 @@ async fn insert_session(
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         project_id: Set(project_id),
+        provider_id: Set(provider_id),
         title: Set(None),
         model_id: Set(None),
         settings: Set(None),

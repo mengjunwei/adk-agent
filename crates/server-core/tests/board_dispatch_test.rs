@@ -369,6 +369,24 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
     .insert(conn)
     .await
     .unwrap_or_else(|e| panic!("造团队失败: {e}"));
+    // 供应商行（sessions.provider_id 必选语义 FK 父行）
+    let provider = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("board-dsp-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("造供应商失败: {e}"));
     // 默认项目行（sessions.project_id 必选语义 FK 父行）
     let project = Uuid::now_v7();
     db_entities::projects::ActiveModel {
@@ -392,6 +410,7 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
         team_id: Set(team),
         visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
         project_id: Set(project),
+        provider_id: Set(provider),
         title: Set(Some("board 分派测试会话".into())),
         model_id: Set(None),
         settings: Set(None),

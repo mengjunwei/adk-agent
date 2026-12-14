@@ -152,6 +152,23 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("插 projects 行失败: {e}"));
+    let provider_id = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: sea_orm::Set(provider_id),
+        tenant_id: sea_orm::Set(tenant),
+        team_id: sea_orm::Set(team),
+        name: sea_orm::Set("artifact-bridge-provider".into()),
+        protocol: sea_orm::Set(1),
+        base_url: sea_orm::Set("https://example.invalid/v1".into()),
+        api_key_enc: sea_orm::Set(None),
+        key_suffix: sea_orm::Set(None),
+        enabled: sea_orm::Set(true),
+        owner_user_id: sea_orm::Set(owner),
+        visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插 llm_providers 行失败: {e}"));
     let session_id = Uuid::now_v7();
     db_entities::sessions::ActiveModel {
         id: sea_orm::Set(session_id),
@@ -160,6 +177,7 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
         team_id: sea_orm::Set(team),
         visibility: sea_orm::Set(2),
         project_id: sea_orm::Set(project_id),
+        provider_id: sea_orm::Set(provider_id),
         title: sea_orm::Set(Some("挂载目标".into())),
         model_id: sea_orm::Set(None),
         settings: sea_orm::Set(None),

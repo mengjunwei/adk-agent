@@ -93,6 +93,13 @@ pub struct SessionCreateBody {
     pub title: Option<String>,
     #[serde(alias = "model_id")]
     pub model_id: Option<String>,
+    /// 绑定供应商（批4a-v2 **必填**——缺失 422 / 无效异团队 404 防探测 / 停用零模型
+    /// 1001 显式报错，解析链 v2 全链显式失败哲学）。
+    #[serde(alias = "provider_id")]
+    pub provider_id: String,
+    /// 任务类型（批4a-v2 能力自动路由信号，受控五值；general = 不路由）。
+    #[serde(default, alias = "task_type")]
+    pub task_type: Option<String>,
     pub source: Option<i16>,
     /// 项目挂点（P2 决策①**必选**——新建会话必须挂项目）。指向不存在/异团队项目 →
     /// 404 防探测合并（QA R-b 定稿：不区分「不存在」与「不在本团队」）。
@@ -103,6 +110,30 @@ pub struct SessionCreateBody {
 /// `?project_id=` 查询参数 → 过滤档（必选语义：全部/各项目两态）。`None` = 缺省全部；
 /// `Some(None)` = 非法值（非 UUID）→ 空列表信号（R-c：列表过滤是查询语义，无匹配即空，
 /// 不适用资源 404 防探测）；`Some(Some(scope))` = 过滤档。
+/// 供应商挂点解析（批4a-v2 R-b 同款 404 防探测）：uuid 解析失败 / 供应商不存在 /
+/// 异团队 → 404 同形（启用校验在读侧解析链 1001 显式报错——写侧只验归属存在性）。
+async fn resolve_provider_mount(
+    state: &AppState,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    raw: &str,
+) -> Result<Uuid, Response> {
+    let Ok(pid) = Uuid::parse_str(raw) else {
+        return Err(error_response(util::AppError::NotFound, &new_trace_id()));
+    };
+    let ok = db_entities::llm_providers::Entity::find_by_id(pid)
+        .filter(db_entities::llm_providers::Column::TeamId.eq(team_id))
+        .filter(db_entities::llm_providers::Column::TenantId.eq(tenant_id))
+        .one(state.db.conn())
+        .await
+        .map_err(|e| error_response(crate::routes::db_err(e), &new_trace_id()))?
+        .is_some();
+    if !ok {
+        return Err(error_response(util::AppError::NotFound, &new_trace_id()));
+    }
+    Ok(pid)
+}
+
 fn project_scope(raw: &Option<String>) -> Option<session::ProjectScope> {
     match raw.as_deref() {
         None => Some(session::ProjectScope::All),
@@ -153,6 +184,31 @@ pub async fn create(
             Ok(v) => v,
             Err(resp) => return resp,
         };
+    // 绑定供应商写侧（批4a-v2 R-b 同款 404 防探测）：providerId 指向不存在/异团队
+    // 供应商 → 404 同形；解析链 v2 的停用/零模型 1001 显式报错在读侧（resolver）。
+    let provider_id =
+        match resolve_provider_mount(&state, ctx.tenant_id, ctx.team_id, &body.provider_id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    // taskType（批4a-v2 自动路由信号）：受控五值校验（词表外 1001），general/缺省不路由
+    if let Some(tt) = &body.task_type
+        && !matches!(
+            tt.as_str(),
+            "complex" | "vision" | "compaction" | "simple" | "general"
+        )
+    {
+        return error_response(
+            util::AppError::Invalid(format!(
+                "taskType \"{tt}\" 不在受控词表（允许：complex/vision/compaction/simple/general）"
+            )),
+            &new_trace_id(),
+        );
+    }
+    let initial_settings = serde_json::json!({
+        "providerId": provider_id.to_string(),
+        "taskType": body.task_type.clone().unwrap_or_else(|| "general".into()),
+    });
     match state
         .sessions
         .create(
@@ -163,6 +219,8 @@ pub async fn create(
             model_id,
             body.source.unwrap_or(1),
             project_id,
+            provider_id,
+            Some(initial_settings),
         )
         .await
     {
@@ -234,6 +292,43 @@ pub async fn patch(
                 Err(resp) => return resp,
             };
         body.project_id = Some(mount.to_string());
+    }
+    // 供应商绑定写侧（批4a R-b 同款 404）：settings.providerId 指向不存在/异团队
+    // 供应商 → 404 防探测；写入保持 settings JSON 单一存储位（解析链读 JSON）。
+    let supplier_probe = body
+        .settings
+        .as_ref()
+        .and_then(|s| s.get("providerId"))
+        .and_then(|v| v.as_str())
+        .map(|pid| {
+            (
+                Uuid::parse_str(pid).unwrap_or_else(|_| Uuid::nil()),
+                pid.to_string(),
+            )
+        });
+    if let Some((probe_pid, _)) = supplier_probe {
+        let supplier_ok = db_entities::llm_providers::Entity::find_by_id(probe_pid)
+            .filter(db_entities::llm_providers::Column::TenantId.eq(sctx.tenant_id))
+            .filter(db_entities::llm_providers::Column::TeamId.eq(sctx.row.team_id))
+            .one(state.db.conn())
+            .await
+            .map(|v| v.is_some())
+            .unwrap_or(false);
+        if !supplier_ok {
+            return error_response(util::AppError::NotFound, &new_trace_id());
+        }
+    }
+    // B 期遗留根治桥（QA 回归格⑥）：前端 SessionSettingsPage 写 settings.modelId
+    // （JSON 键），模型解析读列 model_id——双通道不同步即「选了不生效」。此处把
+    // settings.modelId 投影到顶层 model_id，保证写通道与读通道一致（列为准）。
+    if body.model_id.is_none() {
+        let mid = body
+            .settings
+            .as_ref()
+            .and_then(|s| s.get("modelId"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        body.model_id = mid;
     }
     match state.sessions.update(sctx.tenant_id, id, body).await {
         Ok(()) => match state.sessions.get(sctx.tenant_id, id).await {

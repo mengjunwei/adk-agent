@@ -96,8 +96,21 @@ async fn seed_goal_row(conn: &sea_orm::DatabaseConnection, session: Uuid) -> Uui
             ],
         ),
         (
-            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, last_active_at, created_at, updated_at, project_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'))",
+            // 供应商行（sessions.provider_id 必选语义 FK 父行）
+            "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+             api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+             VALUES (?, ?, ?, 'factory-provider', 1, 'https://example.invalid/v1', NULL, NULL, 1, ?, 1)",
+            vec![
+                Value::Uuid(Some(uid("factory-provider"))),
+                Value::Uuid(Some(tenant)),
+                Value::Uuid(Some(uid(TEAM))),
+                Value::Uuid(Some(user)),
+            ],
+        ),
+        (
+            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, source, last_active_at, created_at, updated_at, project_id, provider_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'), \
+             (SELECT lp.id FROM llm_providers lp WHERE lp.team_id = ? AND lp.name = 'factory-provider'))",
             vec![
                 Value::Uuid(Some(session)),
                 Value::Uuid(Some(tenant)),
@@ -108,6 +121,7 @@ async fn seed_goal_row(conn: &sea_orm::DatabaseConnection, session: Uuid) -> Uui
                 Value::String(Some(TS.into())),
                 Value::String(Some(TS.into())),
                 Value::String(Some(TS.into())),
+                Value::Uuid(Some(uid(TEAM))),
                 Value::Uuid(Some(uid(TEAM))),
             ],
         ),

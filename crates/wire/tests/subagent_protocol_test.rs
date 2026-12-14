@@ -32,7 +32,7 @@ fn protocol_version_tracks_variant_batches() {
     // → v6 running 状态链 subagent_running → v7 组织与权限基座 Task 4.2
     // 组织权限 DTO 组）
     assert_eq!(
-        PROTOCOL_VERSION, 7,
+        PROTOCOL_VERSION, 8,
         "组织与权限基座 Task 4.2（组织权限 DTO 组）起为 v7"
     );
 }
