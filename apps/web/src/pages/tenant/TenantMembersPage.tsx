@@ -6,14 +6,13 @@
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
-import { Field } from '@/components/ui';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -27,14 +26,11 @@ export function TenantMembersPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
   const [adding, setAdding] = useState(false);
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [roleCode, setRoleCode] = useState('');
+  const [addForm] = Form.useForm<{ username: string; password?: string; displayName?: string; roleCode: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [roleEditing, setRoleEditing] = useState<MemberDto | null>(null);
-  const [editRoleCode, setEditRoleCode] = useState('');
+  const [roleEditForm] = Form.useForm<{ roleCode: string }>();
   const [removing, setRemoving] = useState<MemberDto | null>(null);
 
   const load = useCallback(() => {
@@ -121,7 +117,6 @@ export function TenantMembersPage() {
               icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setRoleEditing(m);
-                setEditRoleCode(m.roleCode);
                 setDialogError(null);
               }}
             />
@@ -140,23 +135,20 @@ export function TenantMembersPage() {
     },
   ];
 
-  const submitAdd = async () => {
-    const name = username.trim();
-    if (!tenantId || name.length === 0 || roleCode.length === 0 || submitting) return;
+  const submitAdd = async (values: { username: string; password?: string; displayName?: string; roleCode: string }) => {
+    const name = values.username.trim();
+    if (!tenantId || name.length === 0 || values.roleCode.length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       await client.addTenantMember(tenantId, {
         username: name,
-        roleCode,
-        password: password.length > 0 ? password : undefined,
-        displayName: displayName.trim() || undefined,
+        roleCode: values.roleCode,
+        password: (values.password ?? '').length > 0 ? values.password : undefined,
+        displayName: (values.displayName ?? '').trim() || undefined,
       });
       setAdding(false);
-      setUsername('');
-      setPassword('');
-      setDisplayName('');
-      setRoleCode('');
+      addForm.resetFields();
       msg.success(`成员「${name}」已添加`);
       // 成员/角色变更成功 → 重拉 me（服务端已 invalidate_user，前端只重拉）
       void refresh();
@@ -168,12 +160,12 @@ export function TenantMembersPage() {
     }
   };
 
-  const submitRoleChange = async () => {
-    if (!tenantId || !roleEditing || editRoleCode.length === 0 || submitting) return;
+  const submitRoleChange = async (values: { roleCode: string }) => {
+    if (!tenantId || !roleEditing || values.roleCode.length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      await client.updateTenantMemberRole(tenantId, roleEditing.userId, editRoleCode);
+      await client.updateTenantMemberRole(tenantId, roleEditing.userId, values.roleCode);
       setRoleEditing(null);
       msg.success('成员角色已更新');
       void refresh();
@@ -293,34 +285,31 @@ export function TenantMembersPage() {
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitAdd()}>
+          <Button type="primary" loading={submitting} onClick={() => addForm.submit()}>
             添加
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-          <Field label="用户名" htmlFor="member-username" hint="账号不存在时将自动建号，此时初始密码必填（至少 8 位）。">
-            <Input id="member-username" value={username} onChange={(e) => setUsername(e.target.value)} />
-          </Field>
-          <Field label="初始密码" htmlFor="member-password">
-            <Input id="member-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="仅建号时需要" />
-          </Field>
-          <Field label="显示名" htmlFor="member-display">
-            <Input id="member-display" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
-          </Field>
-          <Field label="角色" htmlFor="member-role">
+        <Form form={addForm} layout="vertical" onFinish={submitAdd}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          <Form.Item label="用户名" name="username" rules={[{ required: true, whitespace: true, message: '用户名必填' }]} extra="账号不存在时将自动建号，此时初始密码必填（至少 8 位）。">
+            <Input />
+          </Form.Item>
+          <Form.Item label="初始密码" name="password">
+            <Input type="password" placeholder="仅建号时需要" />
+          </Form.Item>
+          <Form.Item label="显示名" name="displayName">
+            <Input />
+          </Form.Item>
+          <Form.Item label="角色" name="roleCode" rules={[{ required: true, message: '请选择租户级角色' }]}>
             <Select
-              id="member-role"
               className="w-full"
               virtual={false}
               placeholder="选择租户级角色…"
-              value={roleCode || undefined}
-              onChange={(v: string) => setRoleCode(v)}
               options={tenantRoles.map((r) => ({ value: r.code, label: r.name || r.code }))}
             />
-          </Field>
-        </div>
+          </Form.Item>
+        </Form>
       </Modal>
 
       <Modal
@@ -329,28 +318,25 @@ export function TenantMembersPage() {
         title="调整角色"
         onCancel={() => setRoleEditing(null)}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitRoleChange()}>
+          <Button type="primary" loading={submitting} onClick={() => roleEditForm.submit()}>
             保存
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
+        <Form form={roleEditForm} layout="vertical" onFinish={submitRoleChange}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
           <p className="text-sm text-[var(--muted)]">
             调整「{roleEditing?.displayName || roleEditing?.username}」在当前租户的角色。
           </p>
-          <Field label="角色" htmlFor="member-role-edit">
+          <Form.Item label="角色" name="roleCode" initialValue={roleEditing?.roleCode} rules={[{ required: true, message: '请选择租户级角色' }]}>
             <Select
-              id="member-role-edit"
               className="w-full"
               virtual={false}
               placeholder="选择租户级角色…"
-              value={editRoleCode || undefined}
-              onChange={(v: string) => setEditRoleCode(v)}
               options={tenantRoles.map((r) => ({ value: r.code, label: r.name || r.code }))}
             />
-          </Field>
-        </div>
+          </Form.Item>
+        </Form>
       </Modal>
 
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}

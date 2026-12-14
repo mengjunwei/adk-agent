@@ -6,14 +6,13 @@
 // 批5-1 表单内原生 textarea 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { SkillDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
-import { Field } from '@/components/ui';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -30,8 +29,7 @@ export function SkillsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
   const [creating, setCreating] = useState(false);
-  const [slug, setSlug] = useState('');
-  const [content, setContent] = useState('');
+  const [createForm] = Form.useForm<{ slug: string; content: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [viewing, setViewing] = useState<{ name: string; content: string } | null>(null);
@@ -164,16 +162,15 @@ export function SkillsPage() {
     }
   };
 
-  const submitCreate = async () => {
-    const trimmed = slug.trim();
-    if (!teamId || trimmed.length === 0 || content.trim().length === 0 || submitting) return;
+  const submitCreate = async (values: { slug: string; content: string }) => {
+    const trimmed = values.slug.trim();
+    if (!teamId || trimmed.length === 0 || values.content.trim().length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      await client.createSkill(teamId, { slug: trimmed, content });
+      await client.createSkill(teamId, { slug: trimmed, content: values.content });
       setCreating(false);
-      setSlug('');
-      setContent('');
+      createForm.resetFields();
       msg.success(`Skill「${trimmed}」已创建`);
       load();
     } catch (e: unknown) {
@@ -321,20 +318,20 @@ export function SkillsPage() {
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+          <Button type="primary" loading={submitting} onClick={() => createForm.submit()}>
             创建
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-          <Field label="slug" htmlFor="skill-slug" hint="标识符（[a-z0-9-]），本团队内唯一；跨团队同名互不影响。">
-            <Input id="skill-slug" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="例如：review-helper" />
-          </Field>
-          <Field label="内容（.md 全文）" htmlFor="skill-content" hint="frontmatter + body；创建后可经行点击查看/编辑。">
-            <Input.TextArea id="skill-content" className="!min-h-48 font-mono text-xs" rows={10} value={content} onChange={(e) => setContent(e.target.value)} placeholder={'---\nname: review-helper\ndescription: …\n---\n\n正文…'} />
-          </Field>
-        </div>
+        <Form form={createForm} layout="vertical" onFinish={submitCreate}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }]} extra="标识符（[a-z0-9-]），本团队内唯一；跨团队同名互不影响。">
+            <Input placeholder="例如：review-helper" />
+          </Form.Item>
+          <Form.Item label="内容（.md 全文）" name="content" rules={[{ required: true, whitespace: true, message: '内容必填' }]} extra="frontmatter + body；创建后可经行点击查看/编辑。">
+            <Input.TextArea className="!min-h-48 font-mono text-xs" rows={10} placeholder={'---\nname: review-helper\ndescription: …\n---\n\n正文…'} />
+          </Form.Item>
+        </Form>
       </Modal>
 
       <Modal

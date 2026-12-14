@@ -5,14 +5,13 @@
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
-import { Field } from '@/components/ui';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { UserSelector } from '@/components/UserSelector';
 import { msg } from '@/feedback';
@@ -30,11 +29,11 @@ export function TeamMembersPage() {
   const [keyword, setKeyword] = useState('');
   const [adding, setAdding] = useState(false);
   const [userId, setUserId] = useState('');
-  const [roleId, setRoleId] = useState('');
+  const [addForm] = Form.useForm<{ roleId: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [roleEditing, setRoleEditing] = useState<MemberDto | null>(null);
-  const [editRoleId, setEditRoleId] = useState('');
+  const [roleEditForm] = Form.useForm<{ roleId: string }>();
   const [removing, setRemoving] = useState<MemberDto | null>(null);
 
   // 页面路由只有 teamId：所属租户优先从 me.teams 反查，回退当前租户上下文
@@ -118,7 +117,6 @@ export function TeamMembersPage() {
               icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setRoleEditing(m);
-                setEditRoleId(m.roleId);
                 setDialogError(null);
               }}
             />
@@ -141,7 +139,7 @@ export function TeamMembersPage() {
   const openAdd = () => {
     setAdding(true);
     setUserId('');
-    setRoleId('');
+    addForm.resetFields();
     setDialogError(null);
     if (tenantId) {
       void client
@@ -153,12 +151,12 @@ export function TeamMembersPage() {
     }
   };
 
-  const submitAdd = async () => {
-    if (!teamId || userId.length === 0 || roleId.length === 0 || submitting) return;
+  const submitAdd = async (values: { roleId: string }) => {
+    if (!teamId || userId.length === 0 || values.roleId.length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      await client.addTeamMember(teamId, { userId, roleId });
+      await client.addTeamMember(teamId, { userId, roleId: values.roleId });
       setAdding(false);
       msg.success('成员已加入团队');
       void refresh();
@@ -171,12 +169,12 @@ export function TeamMembersPage() {
     }
   };
 
-  const submitRoleChange = async () => {
-    if (!teamId || !roleEditing || editRoleId.length === 0 || submitting) return;
+  const submitRoleChange = async (values: { roleId: string }) => {
+    if (!teamId || !roleEditing || values.roleId.length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      await client.updateTeamMemberRole(teamId, roleEditing.userId, editRoleId);
+      await client.updateTeamMemberRole(teamId, roleEditing.userId, values.roleId);
       setRoleEditing(null);
       msg.success('成员角色已更新');
       void refresh();
@@ -293,14 +291,14 @@ export function TeamMembersPage() {
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitAdd()}>
+          <Button type="primary" loading={submitting} onClick={() => addForm.submit()}>
             添加
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-          <Field label="候选成员" hint="仅本租户已有成员可拉入团队（4705）；支持搜索，已在团队内的成员自动排除。">
+        <Form form={addForm} layout="vertical" onFinish={submitAdd}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          <Form.Item label="候选成员" extra="仅本租户已有成员可拉入团队（4705）；支持搜索，已在团队内的成员自动排除。">
             <UserSelector
               candidates={candidates}
               exclude={members?.map((m) => m.userId) ?? []}
@@ -308,19 +306,16 @@ export function TeamMembersPage() {
               onChange={setUserId}
               emptyText="本租户没有可拉入的成员"
             />
-          </Field>
-          <Field label="团队角色" htmlFor="team-member-role">
+          </Form.Item>
+          <Form.Item label="团队角色" name="roleId" rules={[{ required: true, message: '请选择团队级角色' }]}>
             <Select
-              id="team-member-role"
               className="w-full"
               virtual={false}
               placeholder="选择团队级角色…"
-              value={roleId || undefined}
-              onChange={(v: string) => setRoleId(v)}
               options={teamRoles.map((r) => ({ value: r.id, label: r.name || r.code }))}
             />
-          </Field>
-        </div>
+          </Form.Item>
+        </Form>
       </Modal>
 
       <Modal
@@ -329,28 +324,25 @@ export function TeamMembersPage() {
         destroyOnHidden
         onCancel={() => setRoleEditing(null)}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitRoleChange()}>
+          <Button type="primary" loading={submitting} onClick={() => roleEditForm.submit()}>
             保存
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
+        <Form form={roleEditForm} layout="vertical" onFinish={submitRoleChange}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
           <p className="text-sm text-[var(--muted)]">
             调整「{roleEditing?.displayName || roleEditing?.username}」在当前团队的角色。
           </p>
-          <Field label="团队角色" htmlFor="team-member-role-edit">
+          <Form.Item label="团队角色" name="roleId" initialValue={roleEditing?.roleId} rules={[{ required: true, message: '请选择团队级角色' }]}>
             <Select
-              id="team-member-role-edit"
               className="w-full"
               virtual={false}
               placeholder="选择团队级角色…"
-              value={editRoleId || undefined}
-              onChange={(v: string) => setEditRoleId(v)}
               options={teamRoles.map((r) => ({ value: r.id, label: r.name || r.code }))}
             />
-          </Field>
-        </div>
+          </Form.Item>
+        </Form>
       </Modal>
 
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}

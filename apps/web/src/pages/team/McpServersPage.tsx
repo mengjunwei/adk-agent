@@ -5,13 +5,12 @@
 // 批5-1 表单内原生 select/textarea 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Empty, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { McpServerDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
-import { Field } from '@/components/ui';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { Icon } from '@/components/feIcons';
@@ -28,8 +27,6 @@ interface McpForm {
   headers: string;
   enabled: boolean;
 }
-
-const EMPTY_FORM: McpForm = { slug: '', transport: 1, command: '', args: '', env: '', baseUrl: '', headers: '', enabled: true };
 
 /** args/env/headers 的行文本 ⇄ 结构化转换（每行一条；env/headers 为 key=value）。 */
 function parseLines(text: string): string[] {
@@ -48,15 +45,15 @@ function parsePairs(text: string): Record<string, string> {
   return out;
 }
 
-function formBody(f: McpForm) {
+function formBody(f: Partial<McpForm> & Pick<McpForm, 'slug' | 'transport' | 'enabled'>) {
   return {
     slug: f.slug.trim(),
     transport: f.transport,
-    command: f.command.trim() || null,
-    args: parseLines(f.args),
-    env: parsePairs(f.env),
-    baseUrl: f.baseUrl.trim() || null,
-    headers: parsePairs(f.headers),
+    command: (f.command ?? '').trim() || null,
+    args: parseLines(f.args ?? ''),
+    env: parsePairs(f.env ?? ''),
+    baseUrl: (f.baseUrl ?? '').trim() || null,
+    headers: parsePairs(f.headers ?? ''),
     enabled: f.enabled,
   };
 }
@@ -73,7 +70,9 @@ export function McpServersPage() {
   const [keyword, setKeyword] = useState('');
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<McpServerDto | null>(null);
-  const [form, setForm] = useState<McpForm>(EMPTY_FORM);
+  const [mcpForm] = Form.useForm<{ slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string }>();
+  const [transport, setTransport] = useState(1);
+  const [enabled, setEnabled] = useState(true);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [removing, setRemoving] = useState<McpServerDto | null>(null);
@@ -190,16 +189,14 @@ export function McpServersPage() {
               icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setEditing(s);
-                setForm({
+                mcpForm.setFieldsValue({
                   slug: s.slug,
-                  transport: s.transport,
                   command: s.command ?? '',
                   args: s.args.join('\n'),
-                  env: '',
                   baseUrl: s.baseUrl ?? '',
-                  headers: '',
-                  enabled: s.enabled,
                 });
+                setTransport(s.transport);
+                setEnabled(s.enabled);
                 setDialogError(null);
               }}
             />
@@ -247,15 +244,16 @@ export function McpServersPage() {
     }
   };
 
-  const submitCreate = async () => {
+  const submitCreate = async (values: { slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string }) => {
     if (!teamId || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      await client.createMcpServer(teamId, formBody(form));
+      // 未触碰字段以 undefined 进 onFinish values——formBody 已空安全（?? ''），无需默认覆盖
+      await client.createMcpServer(teamId, formBody({ ...values, transport, enabled }));
       setCreating(false);
-      setForm(EMPTY_FORM);
-      msg.success(`MCP「${form.slug.trim()}」已创建`);
+      mcpForm.resetFields();
+      msg.success(`MCP「${values.slug.trim()}」已创建`);
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '创建 MCP 失败，请稍后重试');
@@ -264,20 +262,20 @@ export function McpServersPage() {
     }
   };
 
-  const submitEdit = async () => {
+  const submitEdit = async (values: { slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string }) => {
     if (!teamId || !editing || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      const body = formBody(form);
+      const body = formBody({ ...values, transport, enabled });
       // slug 不可改（V1）；env/headers 留空 = 不变更既有掩码值（PATCH 全省略语义）
       await client.updateMcpServer(teamId, editing.id, {
         command: body.command ?? undefined,
         args: body.args,
         baseUrl: body.baseUrl ?? undefined,
         enabled: body.enabled,
-        ...(parseLines(form.env).length > 0 ? { env: parsePairs(form.env) } : {}),
-        ...(parseLines(form.headers).length > 0 ? { headers: parsePairs(form.headers) } : {}),
+        ...(parseLines(values.env ?? '').length > 0 ? { env: parsePairs(values.env ?? '') } : {}),
+        ...(parseLines(values.headers ?? '').length > 0 ? { headers: parsePairs(values.headers ?? '') } : {}),
       });
       setEditing(null);
       msg.success('MCP 已更新');
@@ -307,49 +305,42 @@ export function McpServersPage() {
 
   const formFields = (
     <div className="space-y-4">
-      {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-      <Field label="slug" htmlFor="mcp-slug" hint="本团队内唯一；跨团队同名互不影响；创建后不可改名。">
-        <Input
-          id="mcp-slug"
-          value={form.slug}
-          disabled={editing != null}
-          onChange={(e) => setForm((f) => ({ ...f, slug: e.target.value }))}
-          placeholder="例如：filesystem"
-        />
-      </Field>
-      <Field label="传输" htmlFor="mcp-transport">
+      {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+      <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }]} extra="本团队内唯一；跨团队同名互不影响；创建后不可改名。">
+        <Input disabled={editing != null} placeholder="例如：filesystem" />
+      </Form.Item>
+      <Form.Item label="传输">
         <Select
-          id="mcp-transport"
           className="w-full"
           virtual={false}
-          value={form.transport}
-          onChange={(v) => setForm((f) => ({ ...f, transport: v }))}
+          value={transport}
+          onChange={(v) => setTransport(v)}
           options={[
             { value: 1, label: 'stdio' },
             { value: 2, label: 'sse' },
             { value: 3, label: 'http' },
           ]}
         />
-      </Field>
-      {form.transport === 1 ? (
-        <Field label="启动命令" htmlFor="mcp-command" hint="例如：npx -y @modelcontextprotocol/server-filesystem /path">
-          <Input id="mcp-command" className="font-mono text-xs" value={form.command} onChange={(e) => setForm((f) => ({ ...f, command: e.target.value }))} />
-        </Field>
+      </Form.Item>
+      {transport === 1 ? (
+        <Form.Item label="启动命令" name="command" extra="例如：npx -y @modelcontextprotocol/server-filesystem /path">
+          <Input className="font-mono text-xs" />
+        </Form.Item>
       ) : (
-        <Field label="Base URL" htmlFor="mcp-baseurl">
-          <Input id="mcp-baseurl" className="font-mono text-xs" value={form.baseUrl} onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))} placeholder="http://127.0.0.1:3000/sse" />
-        </Field>
+        <Form.Item label="Base URL" name="baseUrl">
+          <Input className="font-mono text-xs" placeholder="http://127.0.0.1:3000/sse" />
+        </Form.Item>
       )}
-      <Field label="参数（每行一条）" htmlFor="mcp-args">
-        <Input.TextArea id="mcp-args" className="!min-h-16 font-mono text-xs" rows={3} value={form.args} onChange={(e) => setForm((f) => ({ ...f, args: e.target.value }))} />
-      </Field>
-      <Field label="环境变量（每行 KEY=value）" htmlFor="mcp-env" hint={editing != null ? '编辑时留空 = 不变更既有值（服务端掩码存储，不可回读）。' : '服务端掩码存储，列表只显示条数。'}>
-        <Input.TextArea id="mcp-env" className="!min-h-16 font-mono text-xs" rows={3} value={form.env} onChange={(e) => setForm((f) => ({ ...f, env: e.target.value }))} placeholder="API_KEY=sk-…" />
-      </Field>
-      <Field label="请求头（每行 Key=value）" htmlFor="mcp-headers" hint={editing != null ? '编辑时留空 = 不变更既有值。' : undefined}>
-        <Input.TextArea id="mcp-headers" className="!min-h-16 font-mono text-xs" rows={3} value={form.headers} onChange={(e) => setForm((f) => ({ ...f, headers: e.target.value }))} />
-      </Field>
-      <Checkbox checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}>
+      <Form.Item label="参数（每行一条）" name="args">
+        <Input.TextArea className="!min-h-16 font-mono text-xs" rows={3} />
+      </Form.Item>
+      <Form.Item label="环境变量（每行 KEY=value）" name="env" extra={editing != null ? '编辑时留空 = 不变更既有值（服务端掩码存储，不可回读）。' : '服务端掩码存储，列表只显示条数。'}>
+        <Input.TextArea className="!min-h-16 font-mono text-xs" rows={3} placeholder="API_KEY=sk-…" />
+      </Form.Item>
+      <Form.Item label="请求头（每行 Key=value）" name="headers" extra={editing != null ? '编辑时留空 = 不变更既有值。' : undefined}>
+        <Input.TextArea className="!min-h-16 font-mono text-xs" rows={3} />
+      </Form.Item>
+      <Checkbox checked={enabled} onChange={(e) => setEnabled(e.target.checked)}>
         创建即启用
       </Checkbox>
     </div>
@@ -448,12 +439,12 @@ export function McpServersPage() {
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+          <Button type="primary" loading={submitting} onClick={() => mcpForm.submit()}>
             创建
           </Button>
         }
       >
-        {formFields}
+        <Form form={mcpForm} layout="vertical" onFinish={submitCreate}>{formFields}</Form>
       </Modal>
 
       <Modal
@@ -462,12 +453,12 @@ export function McpServersPage() {
         destroyOnHidden
         onCancel={() => setEditing(null)}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitEdit()}>
+          <Button type="primary" loading={submitting} onClick={() => mcpForm.submit()}>
             保存
           </Button>
         }
       >
-        {formFields}
+        <Form form={mcpForm} layout="vertical" onFinish={submitEdit}>{formFields}</Form>
       </Modal>
 
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}

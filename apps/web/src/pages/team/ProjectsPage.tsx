@@ -5,14 +5,13 @@
 // 门控：project:read / project:manage。恢复端点后端 V1 未提供——如实不做恢复操作。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Empty, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { ProjectDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
-import { Field } from '@/components/ui';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -28,12 +27,11 @@ export function ProjectsPage() {
   const [keyword, setKeyword] = useState('');
   const [showArchived, setShowArchived] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
+  const [createForm] = Form.useForm<{ name: string; description?: string }>();
+  const [renameForm] = Form.useForm<{ name: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [renaming, setRenaming] = useState<ProjectDto | null>(null);
-  const [renameTo, setRenameTo] = useState('');
   const [archiving, setArchiving] = useState<ProjectDto | null>(null);
 
   const load = useCallback(() => {
@@ -111,7 +109,6 @@ export function ProjectsPage() {
                   return;
                 }
                 setRenaming(p);
-                setRenameTo(p.name);
                 setDialogError(null);
               }}
             />
@@ -132,19 +129,18 @@ export function ProjectsPage() {
     },
   ];
 
-  const submitCreate = async () => {
-    const trimmed = name.trim();
+  const submitCreate = async (values: { name: string; description?: string }) => {
+    const trimmed = values.name.trim();
     if (!teamId || trimmed.length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       await client.createProject(teamId, {
         name: trimmed,
-        description: description.trim() || undefined,
+        description: (values.description ?? '').trim() || undefined,
       });
       setCreating(false);
-      setName('');
-      setDescription('');
+      createForm.resetFields();
       msg.success(`项目「${trimmed}」已创建`);
       load();
     } catch (e: unknown) {
@@ -155,8 +151,8 @@ export function ProjectsPage() {
     }
   };
 
-  const submitRename = async () => {
-    const trimmed = renameTo.trim();
+  const submitRename = async (values: { name: string }) => {
+    const trimmed = values.name.trim();
     if (!teamId || !renaming || trimmed.length === 0 || trimmed === renaming.name || submitting) return;
     setSubmitting(true);
     setDialogError(null);
@@ -294,20 +290,20 @@ export function ProjectsPage() {
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+          <Button type="primary" loading={submitting} onClick={() => createForm.submit()}>
             创建
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-          <Field label="项目名称" htmlFor="project-name" hint="本团队内唯一（归档行同占名）；会话新建时将以此选择。">
-            <Input id="project-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：官网重构" />
-          </Field>
-          <Field label="描述" htmlFor="project-description" hint="可选。">
-            <Input id="project-description" value={description} onChange={(e) => setDescription(e.target.value)} />
-          </Field>
-        </div>
+        <Form form={createForm} layout="vertical" onFinish={submitCreate}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          <Form.Item label="项目名称" name="name" rules={[{ required: true, whitespace: true, message: '项目名称必填' }]} extra="本团队内唯一（归档行同占名）；会话新建时将以此选择。">
+            <Input placeholder="例如：官网重构" />
+          </Form.Item>
+          <Form.Item label="描述" name="description" extra="可选。">
+            <Input />
+          </Form.Item>
+        </Form>
       </Modal>
 
       <Modal
@@ -316,17 +312,17 @@ export function ProjectsPage() {
         destroyOnHidden
         onCancel={() => setRenaming(null)}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitRename()}>
+          <Button type="primary" loading={submitting} onClick={() => renameForm.submit()}>
             保存
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-          <Field label="新名称" htmlFor="project-rename">
-            <Input id="project-rename" value={renameTo} onChange={(e) => setRenameTo(e.target.value)} />
-          </Field>
-        </div>
+        <Form form={renameForm} layout="vertical" onFinish={submitRename}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          <Form.Item label="新名称" name="name" initialValue={renaming?.name} rules={[{ required: true, whitespace: true, message: '名称必填' }]}>
+            <Input />
+          </Form.Item>
+        </Form>
       </Modal>
 
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}

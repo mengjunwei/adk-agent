@@ -5,13 +5,12 @@
 // 管理员保护——服务端消息透出。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Empty, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { AccountDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
-import { Field } from '@/components/ui';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -22,14 +21,11 @@ export function AccountsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
   const [creating, setCreating] = useState(false);
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [displayName, setDisplayName] = useState('');
+  const [createForm] = Form.useForm<{ username: string; password: string; displayName?: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [editing, setEditing] = useState<AccountDto | null>(null);
-  const [editName, setEditName] = useState('');
-  const [editPassword, setEditPassword] = useState('');
+  const [editForm] = Form.useForm<{ editName?: string; editPassword?: string }>();
   const [editAdmin, setEditAdmin] = useState(false);
   const [removing, setRemoving] = useState<AccountDto | null>(null);
 
@@ -113,8 +109,6 @@ export function AccountsPage() {
               icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setEditing(a);
-                setEditName(a.displayName);
-                setEditPassword('');
                 setEditAdmin(a.isPlatformAdmin);
                 setDialogError(null);
               }}
@@ -143,17 +137,16 @@ export function AccountsPage() {
     },
   ];
 
-  const submitCreate = async () => {
-    const name = username.trim();
+  const submitCreate = async (values: { username: string; password: string; displayName?: string }) => {
+    const name = values.username.trim();
+    const password = values.password;
     if (name.length === 0 || password.length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      await client.createAccount({ username: name, password, displayName: displayName.trim() || undefined });
+      await client.createAccount({ username: name, password, displayName: (values.displayName ?? '').trim() || undefined });
       setCreating(false);
-      setUsername('');
-      setPassword('');
-      setDisplayName('');
+      createForm.resetFields();
       msg.success(`账号「${name}」已创建`);
       load();
     } catch (e: unknown) {
@@ -163,14 +156,14 @@ export function AccountsPage() {
     }
   };
 
-  const submitEdit = async () => {
+  const submitEdit = async (values: { editName?: string; editPassword?: string }) => {
     if (!editing || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       await client.updateAccount(editing.id, {
-        displayName: editName.trim() || undefined,
-        password: editPassword.length > 0 ? editPassword : undefined,
+        displayName: (values.editName ?? '').trim() || undefined,
+        password: (values.editPassword ?? '').length > 0 ? values.editPassword : undefined,
         platformAdmin: editAdmin !== editing.isPlatformAdmin ? editAdmin : undefined,
       });
       setEditing(null);
@@ -302,23 +295,23 @@ export function AccountsPage() {
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+          <Button type="primary" loading={submitting} onClick={() => createForm.submit()}>
             创建
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-          <Field label="用户名" htmlFor="account-username">
-            <Input id="account-username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="登录名（全局唯一）" />
-          </Field>
-          <Field label="初始密码" htmlFor="account-password" hint="至少 8 位。">
-            <Input id="account-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
-          </Field>
-          <Field label="显示名" htmlFor="account-display" hint="可选；缺省与用户名一致。">
-            <Input id="account-display" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
-          </Field>
-        </div>
+        <Form form={createForm} layout="vertical" onFinish={submitCreate}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          <Form.Item label="用户名" name="username" rules={[{ required: true, whitespace: true, message: '用户名必填' }]}>
+            <Input placeholder="登录名（全局唯一）" />
+          </Form.Item>
+          <Form.Item label="初始密码" name="password" rules={[{ required: true, message: '初始密码必填' }]} extra="至少 8 位。">
+            <Input type="password" />
+          </Form.Item>
+          <Form.Item label="显示名" name="displayName" extra="可选；缺省与用户名一致。">
+            <Input />
+          </Form.Item>
+        </Form>
       </Modal>
 
       <Modal
@@ -327,23 +320,23 @@ export function AccountsPage() {
         title="编辑账号"
         onCancel={() => setEditing(null)}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitEdit()}>
+          <Button type="primary" loading={submitting} onClick={() => editForm.submit()}>
             保存
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-          <Field label="显示名" htmlFor="account-edit-name">
-            <Input id="account-edit-name" value={editName} onChange={(e) => setEditName(e.target.value)} />
-          </Field>
-          <Field label="重置密码" htmlFor="account-edit-password" hint="留空表示不修改；至少 8 位。">
-            <Input id="account-edit-password" type="password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} />
-          </Field>
+        <Form form={editForm} layout="vertical" onFinish={submitEdit}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          <Form.Item label="显示名" name="editName" initialValue={editing?.displayName}>
+            <Input />
+          </Form.Item>
+          <Form.Item label="重置密码" name="editPassword" extra="留空表示不修改；至少 8 位。">
+            <Input type="password" />
+          </Form.Item>
           <Checkbox checked={editAdmin} onChange={(e) => setEditAdmin(e.target.checked)}>
             平台管理员（最后一位管理员不可取消，4704）
           </Checkbox>
-        </div>
+        </Form>
       </Modal>
 
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}

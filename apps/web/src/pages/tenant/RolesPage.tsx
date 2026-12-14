@@ -6,14 +6,13 @@
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { PermItemDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
-import { Field } from '@/components/ui';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { PermCheckTree } from '@/components/PermCheckTree';
@@ -27,14 +26,14 @@ export function RolesPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
   const [creating, setCreating] = useState(false);
-  const [code, setCode] = useState('');
-  const [name, setName] = useState('');
-  const [scope, setScope] = useState<1 | 2>(1);
+  const [createForm] = Form.useForm<{ code: string; name?: string; scope: 1 | 2 }>();
+  // scope 由 Form 持有（useWatch 读取）；切团队级清租户码副作用留在 Select onChange
+  const scope: 1 | 2 = Form.useWatch('scope', createForm) ?? 1;
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [editing, setEditing] = useState<RoleDto | null>(null);
-  const [editName, setEditName] = useState('');
+  const [editForm] = Form.useForm<{ editName?: string }>();
   const [editChecked, setEditChecked] = useState<Set<string>>(new Set());
   const [removing, setRemoving] = useState<RoleDto | null>(null);
 
@@ -141,9 +140,7 @@ export function RolesPage() {
                 icon={<Icon name="archive" size={15} />}
                 onClick={() => {
                   setCreating(true);
-                  setCode('');
-                  setName(`${r.name}（副本）`);
-                  setScope(r.scope === 1 ? 1 : 2);
+                  createForm.setFieldsValue({ code: '', name: `${r.name}（副本）`, scope: r.scope === 1 ? 1 : 2 });
                   setChecked(new Set(permsOf(r)));
                   setDialogError(null);
                 }}
@@ -160,7 +157,6 @@ export function RolesPage() {
                 icon={<Icon name="pencil" size={15} />}
                 onClick={() => {
                   setEditing(r);
-                  setEditName(r.name);
                   setEditChecked(new Set(permsOf(r)));
                   setDialogError(null);
                 }}
@@ -175,9 +171,7 @@ export function RolesPage() {
                   // cortex 模式复制：代码留空（必填校验拦）、名称加（副本）、
                   // 级别与权限集全量继承——从基线派生新自定义角色
                   setCreating(true);
-                  setCode('');
-                  setName(`${r.name || r.code}（副本）`);
-                  setScope(r.scope === 1 ? 1 : 2);
+                  createForm.setFieldsValue({ code: '', name: `${r.name || r.code}（副本）`, scope: r.scope === 1 ? 1 : 2 });
                   setChecked(new Set(permsOf(r)));
                   setDialogError(null);
                 }}
@@ -198,21 +192,20 @@ export function RolesPage() {
     },
   ];
 
-  const submitCreate = async () => {
-    const trimmed = code.trim();
+  const submitCreate = async (values: { code: string; name?: string }) => {
+    const trimmed = values.code.trim();
     if (!tenantId || trimmed.length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       await client.createRole(tenantId, {
         code: trimmed,
-        name: name.trim() || trimmed,
+        name: (values.name ?? '').trim() || trimmed,
         scope,
         perms: [...checked],
       });
       setCreating(false);
-      setCode('');
-      setName('');
+      createForm.resetFields();
       setChecked(new Set());
       msg.success('角色已创建');
       void refresh();
@@ -225,13 +218,13 @@ export function RolesPage() {
     }
   };
 
-  const submitEdit = async () => {
+  const submitEdit = async (values: { editName?: string }) => {
     if (!tenantId || !editing || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       await client.updateRole(tenantId, editing.id, {
-        name: editName.trim() || undefined,
+        name: (values.editName ?? '').trim() || undefined,
         perms: [...editChecked],
       });
       setEditing(null);
@@ -265,9 +258,9 @@ export function RolesPage() {
   };
 
   const permTreeField = (scopeLevel: 1 | 2, current: Set<string>, apply: (next: Set<string>) => void) => (
-    <Field label="权限集" hint={scopeLevel === 1 ? '租户级角色可勾选租户与团队权限；团队级角色仅团队权限。' : '团队级角色仅可勾选团队作用域权限码。'}>
+    <Form.Item label="权限集" extra={scopeLevel === 1 ? '租户级角色可勾选租户与团队权限；团队级角色仅团队权限。' : '团队级角色仅可勾选团队作用域权限码。'}>
       <PermCheckTree items={tree} scopes={scopesFor(scopeLevel)} selected={current} onChange={apply} />
-    </Field>
+    </Form.Item>
   );
 
   return (
@@ -360,31 +353,27 @@ export function RolesPage() {
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+          <Button type="primary" loading={submitting} onClick={() => createForm.submit()}>
             创建
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
+        <Form form={createForm} layout="vertical" onFinish={submitCreate}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
           <div className="grid grid-cols-2 gap-4">
-            <Field label="角色代码" htmlFor="role-code" hint="标识符，如 reviewer。">
-              <Input id="role-code" value={code} onChange={(e) => setCode(e.target.value)} />
-            </Field>
-            <Field label="显示名" htmlFor="role-name">
-              <Input id="role-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="缺省与代码一致" />
-            </Field>
+            <Form.Item label="角色代码" name="code" rules={[{ required: true, whitespace: true, message: '角色代码必填' }]} extra="标识符，如 reviewer。">
+              <Input />
+            </Form.Item>
+            <Form.Item label="显示名" name="name">
+              <Input placeholder="缺省与代码一致" />
+            </Form.Item>
           </div>
-          <Field label="级别" htmlFor="role-scope" hint="团队级角色只能勾选团队作用域的权限码。">
+          <Form.Item label="级别" name="scope" initialValue={1} extra="团队级角色只能勾选团队作用域的权限码。">
             <Select
-              id="role-scope"
               className="w-full"
               virtual={false}
-              value={scope}
               onChange={(v) => {
-                const next = v === 2 ? 2 : 1;
-                setScope(next === 2 ? 2 : 1);
-                if (next === 2) {
+                if (v === 2) {
                   // 切到团队级：清掉已勾的租户码
                   setChecked((prev) => {
                     const out = new Set<string>();
@@ -401,9 +390,9 @@ export function RolesPage() {
                 { value: 2, label: '团队级' },
               ]}
             />
-          </Field>
+          </Form.Item>
           {permTreeField(scope, checked, setChecked)}
-        </div>
+        </Form>
       </Modal>
 
       <Modal
@@ -412,21 +401,21 @@ export function RolesPage() {
         title="编辑角色"
         onCancel={() => setEditing(null)}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitEdit()}>
+          <Button type="primary" loading={submitting} onClick={() => editForm.submit()}>
             保存
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
+        <Form form={editForm} layout="vertical" onFinish={submitEdit}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
           <p className="text-sm text-[var(--muted)]">
             调整「{editing?.name || editing?.code}」（{editing?.scope === 1 ? '租户级' : '团队级'}）；保存后该角色全部成员的权限簿立即失效并重拉。
           </p>
-          <Field label="显示名" htmlFor="role-edit-name">
-            <Input id="role-edit-name" value={editName} onChange={(e) => setEditName(e.target.value)} />
-          </Field>
+          <Form.Item label="显示名" name="editName" initialValue={editing?.name}>
+            <Input />
+          </Form.Item>
           {editing ? permTreeField(editing.scope === 1 ? 1 : 2, editChecked, setEditChecked) : null}
-        </div>
+        </Form>
       </Modal>
 
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}

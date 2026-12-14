@@ -4,13 +4,12 @@
 // 页面范式：Toolbar → Table（antd）→ Pagination（antd）→ Modal 表单（antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { TenantDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
-import { Field } from '@/components/ui';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -20,9 +19,9 @@ export function TenantsPage() {
   const [tenants, setTenants] = useState<TenantDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
-  // 创建弹窗状态（同现状：name + submitting + submitError）
+  // 创建弹窗状态（Form 接管字段：name → Form.Item；submitError/submitting 留页面态）
   const [creating, setCreating] = useState(false);
-  const [name, setName] = useState('');
+  const [form] = Form.useForm<{ name: string }>();
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -75,15 +74,15 @@ export function TenantsPage() {
     },
   ];
 
-  const submitCreate = async () => {
-    const trimmed = name.trim();
+  const submitCreate = async (values: { name: string }) => {
+    const trimmed = values.name.trim();
     if (trimmed.length === 0 || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
       await client.createTenant({ name: trimmed });
       setCreating(false);
-      setName('');
+      form.resetFields();
       msg.success(`租户「${trimmed}」已创建`);
       load();
     } catch (e: unknown) {
@@ -184,26 +183,22 @@ export function TenantsPage() {
           setSubmitError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+          <Button type="primary" loading={submitting} onClick={() => form.submit()}>
             创建
           </Button>
         }
       >
-        <div className="space-y-4">
-          {submitError ? <Alert type="error" showIcon message={submitError} /> : null}
-          <Field
+        <Form form={form} layout="vertical" onFinish={submitCreate}>
+          {submitError ? <Alert type="error" showIcon message={submitError} className="!mb-3" /> : null}
+          <Form.Item
             label="租户名称"
-            htmlFor="tenant-name"
-            hint="创建即在事务内播种内置角色与默认团队。"
+            name="name"
+            rules={[{ required: true, whitespace: true, message: '租户名称必填' }]}
+            extra="创建即在事务内播种内置角色与默认团队。"
           >
-            <Input
-              id="tenant-name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="例如：研发中心"
-            />
-          </Field>
-        </div>
+            <Input placeholder="例如：研发中心" />
+          </Form.Item>
+        </Form>
       </Modal>
       {/* 行操作列范式（后续页）：antd Button type="text" + icon + title（原 IconBtn 语义），
           危险操作经 Modal confirm（danger okButtonProps）后再提交。 */}

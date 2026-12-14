@@ -122,8 +122,11 @@ describe('RolesPage', () => {
       },
     });
     await waitFor(() => expect(screen.getByRole('button', { name: '删除' })).toBeInTheDocument());
+    // 批5-2 加固：等钮可点再点（Table loading 期 pointer-events:none 拒点——b51/b52a 偶发同族）
+    await waitFor(() => expect(screen.getByRole('button', { name: '删除' })).toBeEnabled());
     await userEvent.click(screen.getByRole('button', { name: '删除' }));
     await userEvent.click(screen.getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '确认删除' })).toBeEnabled());
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() =>
       expect(screen.getAllByText(/角色仍被成员引用，不可删除/).length).toBeGreaterThan(0),

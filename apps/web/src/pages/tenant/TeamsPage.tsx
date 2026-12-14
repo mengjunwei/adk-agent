@@ -4,13 +4,12 @@
 // 门控：menu:teams；写操作 team:manage（scope tenant）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { TeamDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
-import { Field } from '@/components/ui';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -22,11 +21,11 @@ export function TeamsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
   const [creating, setCreating] = useState(false);
-  const [name, setName] = useState('');
+  const [createForm] = Form.useForm<{ name: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [editing, setEditing] = useState<TeamDto | null>(null);
-  const [editName, setEditName] = useState('');
+  const [renameForm] = Form.useForm<{ name: string }>();
   const [archiving, setArchiving] = useState<TeamDto | null>(null);
 
   const load = useCallback(() => {
@@ -99,7 +98,6 @@ export function TeamsPage() {
               icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setEditing(t);
-                setEditName(t.name);
                 setDialogError(null);
               }}
             />
@@ -118,15 +116,15 @@ export function TeamsPage() {
     },
   ];
 
-  const submitCreate = async () => {
-    const trimmed = name.trim();
+  const submitCreate = async (values: { name: string }) => {
+    const trimmed = values.name.trim();
     if (!tenantId || trimmed.length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       const created = await client.createTeam(tenantId, trimmed);
       setCreating(false);
-      setName('');
+      createForm.resetFields();
       msg.success(`团队「${created.name}」已创建`);
       load();
     } catch (e: unknown) {
@@ -136,8 +134,8 @@ export function TeamsPage() {
     }
   };
 
-  const submitRename = async () => {
-    const trimmed = editName.trim();
+  const submitRename = async (values: { name: string }) => {
+    const trimmed = values.name.trim();
     if (!tenantId || !editing || trimmed.length === 0 || trimmed === editing.name || submitting) return;
     setSubmitting(true);
     setDialogError(null);
@@ -260,17 +258,17 @@ export function TeamsPage() {
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+          <Button type="primary" loading={submitting} onClick={() => createForm.submit()}>
             创建
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-          <Field label="团队名称" htmlFor="team-name">
-            <Input id="team-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：平台组" />
-          </Field>
-        </div>
+        <Form form={createForm} layout="vertical" onFinish={submitCreate}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          <Form.Item label="团队名称" name="name" rules={[{ required: true, whitespace: true, message: '团队名称必填' }]}>
+            <Input placeholder="例如：平台组" />
+          </Form.Item>
+        </Form>
       </Modal>
 
       <Modal
@@ -279,17 +277,17 @@ export function TeamsPage() {
         title="团队改名"
         onCancel={() => setEditing(null)}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitRename()}>
+          <Button type="primary" loading={submitting} onClick={() => renameForm.submit()}>
             保存
           </Button>
         }
       >
-        <div className="space-y-4">
-          {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-          <Field label="新名称" htmlFor="team-rename">
-            <Input id="team-rename" value={editName} onChange={(e) => setEditName(e.target.value)} />
-          </Field>
-        </div>
+        <Form form={renameForm} layout="vertical" onFinish={submitRename}>
+          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          <Form.Item label="新名称" name="name" initialValue={editing?.name} rules={[{ required: true, whitespace: true, message: '名称必填' }]}>
+            <Input />
+          </Form.Item>
+        </Form>
       </Modal>
 
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}

@@ -6,17 +6,16 @@
 // 批5-1 表单内原生 select/textarea/checkbox 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Empty, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { GrantDto, ModelCapabilities, ModelDto, ProviderDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
-import { Field } from '@/components/ui';
+import { Icon } from '@/components/feIcons';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { UserSelector } from '@/components/UserSelector';
-import { Icon } from '@/components/feIcons';
 
 const PROTOCOL_LABEL: Record<number, string> = { 1: 'OpenAI 兼容', 2: 'Anthropic' };
 
@@ -35,16 +34,6 @@ interface ModelForm {
 const TAG_VALUES = ['complex', 'vision', 'compaction', 'simple'] as const;
 const TAG_TEXT: Record<string, string> = { complex: '复杂任务', vision: '视觉', compaction: '压缩摘要', simple: '简单任务' };
 
-interface ProviderForm {
-  name: string;
-  protocol: number;
-  baseUrl: string;
-  apiKey: string;
-  enabled: boolean;
-}
-
-const EMPTY_FORM: ProviderForm = { name: '', protocol: 1, baseUrl: '', apiKey: '', enabled: true };
-
 export function ProvidersPage() {
   const client = useApi();
   const { me } = useMe();
@@ -57,7 +46,9 @@ export function ProvidersPage() {
   const [keyword, setKeyword] = useState('');
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<ProviderDto | null>(null);
-  const [form, setForm] = useState<ProviderForm>(EMPTY_FORM);
+  const [providerForm] = Form.useForm<{ name: string; baseUrl?: string; apiKey?: string }>();
+  const [protocol, setProtocol] = useState(1);
+  const [enabled, setEnabled] = useState(true);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [removing, setRemoving] = useState<ProviderDto | null>(null);
@@ -89,6 +80,13 @@ export function ProvidersPage() {
   const [people, setPeople] = useState<{ userId: string; label: string }[]>([]);
   const [grantTarget, setGrantTarget] = useState('');
   const [grantRelation, setGrantRelation] = useState<'viewer' | 'editor'>('viewer');
+
+  // 编辑预填（Form 挂载后注入——destroyOnHidden 下弹窗未挂载时 setFieldsValue 不落）
+  useEffect(() => {
+    if (editing) {
+      providerForm.setFieldsValue({ name: editing.name, baseUrl: editing.baseUrl, apiKey: '' });
+    }
+  }, [editing, providerForm]);
 
   const canManage = currentTeam?.perms.includes('provider:manage') ?? false;
 
@@ -207,13 +205,8 @@ export function ProvidersPage() {
               icon={<Icon name="pencil" size={15} />}
               onClick={() => {
                 setEditing(p);
-                setForm({
-                  name: p.name,
-                  protocol: p.protocol,
-                  baseUrl: p.baseUrl,
-                  apiKey: '',
-                  enabled: p.enabled,
-                });
+                setProtocol(p.protocol);
+                setEnabled(p.enabled);
                 setDialogError(null);
                 // 缺口 2 消费：可见性默认值取行真实状态（visibility 回读字段）
                 setVisibility(p.visibility === 2 ? 2 : 1);
@@ -383,20 +376,22 @@ export function ProvidersPage() {
     }
   };
 
-  const submitCreate = async () => {
+  const submitCreate = async (values: { name: string; baseUrl?: string; apiKey?: string }) => {
     if (!teamId || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       await client.createProvider(teamId, {
-        name: form.name.trim(),
-        protocol: form.protocol,
-        baseUrl: form.baseUrl.trim(),
-        apiKey: form.apiKey.trim() || null,
+        name: values.name.trim(),
+        protocol,
+        baseUrl: values.baseUrl?.trim() ?? '',
+        apiKey: values.apiKey?.trim() || null,
       });
       setCreating(false);
-      setForm(EMPTY_FORM);
-      msg.success(`供应商「${form.name.trim()}」已创建`);
+      providerForm.resetFields();
+      setProtocol(1);
+      setEnabled(true);
+      msg.success(`供应商「${values.name.trim()}」已创建`);
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '创建供应商失败，请稍后重试');
@@ -405,18 +400,18 @@ export function ProvidersPage() {
     }
   };
 
-  const submitEdit = async () => {
+  const submitEdit = async (values: { name: string; baseUrl?: string; apiKey?: string }) => {
     if (!teamId || !editing || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       // PATCH 部分更新：apiKey 留空 = 不变更（服务端空串忽略语义）
       await client.updateProvider(teamId, editing.id, {
-        name: form.name.trim(),
-        protocol: form.protocol,
-        baseUrl: form.baseUrl.trim(),
-        apiKey: form.apiKey.trim() || undefined,
-        enabled: form.enabled,
+        name: values.name.trim(),
+        protocol,
+        baseUrl: values.baseUrl?.trim() ?? '',
+        apiKey: values.apiKey?.trim() || undefined,
+        enabled,
       });
       // 安全约束：仅用户显式切换过的可见性才随保存下发（visibility 无回读端点——
       // radio 默认值不代表行真实状态，未切换即下发会把私有行静默放大为团队可见）
@@ -488,34 +483,33 @@ export function ProvidersPage() {
 
   const formFields = (
     <div className="space-y-4">
-      {dialogError ? <Alert type="error" showIcon message={dialogError} /> : null}
-      <Field label="名称" htmlFor="provider-name" hint="本团队内唯一；跨团队同名互不影响。">
-        <Input id="provider-name" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="例如：OpenRouter" />
-      </Field>
-      <Field label="协议" htmlFor="provider-protocol">
+      {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+      <Form.Item label="名称" name="name" rules={[{ required: true, whitespace: true, message: '名称必填' }]} extra="本团队内唯一；跨团队同名互不影响。">
+        <Input placeholder="例如：OpenRouter" />
+      </Form.Item>
+      <Form.Item label="协议">
         <Select
-          id="provider-protocol"
           className="w-full"
           virtual={false}
-          value={form.protocol}
-          onChange={(v) => setForm((f) => ({ ...f, protocol: v }))}
+          value={protocol}
+          onChange={(v) => setProtocol(v)}
           options={[
             { value: 1, label: 'OpenAI 兼容' },
             { value: 2, label: 'Anthropic' },
           ]}
         />
-      </Field>
-      <Field label="Base URL" htmlFor="provider-baseurl" hint="例如：https://openrouter.ai/api/v1">
-        <Input id="provider-baseurl" className="font-mono text-xs" value={form.baseUrl} onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))} />
-      </Field>
-      <Field
+      </Form.Item>
+      <Form.Item label="Base URL" name="baseUrl" extra="例如：https://openrouter.ai/api/v1">
+        <Input className="font-mono text-xs" />
+      </Form.Item>
+      <Form.Item
         label="API Key"
-        htmlFor="provider-apikey"
-        hint={editing != null ? `留空 = 不变更（当前尾号 …${editing.keySuffix || '—'}）；服务端加密存储，列表只显示尾号。` : '服务端加密存储，列表只显示尾号。'}
+        name="apiKey"
+        extra={editing != null ? `留空 = 不变更（当前尾号 …${editing.keySuffix || '—'}）；服务端加密存储，列表只显示尾号。` : '服务端加密存储，列表只显示尾号。'}
       >
-        <Input id="provider-apikey" type="password" className="font-mono text-xs" value={form.apiKey} onChange={(e) => setForm((f) => ({ ...f, apiKey: e.target.value }))} placeholder={editing != null ? '留空不变更' : 'sk-…'} />
-      </Field>
-      <Checkbox checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}>
+        <Input type="password" className="font-mono text-xs" placeholder={editing != null ? '留空不变更' : 'sk-…'} />
+      </Form.Item>
+      <Checkbox checked={enabled} onChange={(e) => setEnabled(e.target.checked)}>
         创建即启用
       </Checkbox>
     </div>
@@ -524,7 +518,10 @@ export function ProvidersPage() {
   const sharingFields = editing ? (
     <div className="space-y-3 border-t border-[var(--border)] pt-4">
       <div className="text-[13px] font-semibold text-[var(--text-h)]">共享与可见性</div>
-      <Field label="可见性" htmlFor="provider-visibility" hint="团队可见 = 团队成员按 provider:read 可查看；私有 = 仅属主与被授权者。">
+      <div className="space-y-1.5">
+        <label className="field-label" htmlFor="provider-visibility">
+          可见性
+        </label>
         <Select
           id="provider-visibility"
           className="w-full"
@@ -539,7 +536,8 @@ export function ProvidersPage() {
             { value: 2, label: '私有' },
           ]}
         />
-      </Field>
+        <p className="text-sm leading-normal text-[var(--muted)]">团队可见 = 团队成员按 provider:read 可查看；私有 = 仅属主与被授权者。</p>
+      </div>
       <div className="text-[13px] font-semibold text-[var(--text-h)]">成员授权（{grants.length}）</div>
       <div className="space-y-1">
         {grants.length === 0 ? (
@@ -564,7 +562,8 @@ export function ProvidersPage() {
           ))
         )}
       </div>
-      <Field label="添加授权" hint="从团队全体成员中选人（people 数据源，已授权者自动排除）。">
+      <div className="space-y-1.5">
+        <p className="text-sm leading-normal text-[var(--muted)]">从团队全体成员中选人（people 数据源，已授权者自动排除）。</p>
         <UserSelector
           candidates={people.map((u) => ({ userId: u.userId, username: null, displayName: u.label, roleId: '', roleCode: '', roleName: '', joinedAt: '' }))}
           exclude={grants.map((g) => g.userId)}
@@ -572,7 +571,7 @@ export function ProvidersPage() {
           onChange={setGrantTarget}
           emptyText="团队全体成员均已授权或无成员"
         />
-      </Field>
+      </div>
       <div className="flex items-center gap-2">
         <Select
           aria-label="授权级别"
@@ -685,12 +684,12 @@ export function ProvidersPage() {
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitCreate()}>
+          <Button type="primary" loading={submitting} onClick={() => providerForm.submit()}>
             创建
           </Button>
         }
       >
-        {formFields}
+        <Form form={providerForm} layout="vertical" onFinish={submitCreate}>{formFields}</Form>
       </Modal>
 
       <Modal
@@ -699,12 +698,12 @@ export function ProvidersPage() {
         destroyOnHidden
         onCancel={() => setEditing(null)}
         footer={
-          <Button type="primary" loading={submitting} onClick={() => void submitEdit()}>
+          <Button type="primary" loading={submitting} onClick={() => providerForm.submit()}>
             保存
           </Button>
         }
       >
-        {formFields}
+        <Form form={providerForm} layout="vertical" onFinish={submitEdit}>{formFields}</Form>
         {sharingFields}
       </Modal>
 
@@ -829,7 +828,10 @@ export function ProvidersPage() {
           <div className="space-y-3 pt-1">
             {modelError ? <Alert type="error" showIcon message={modelError} /> : null}
             <div className="grid grid-cols-2 gap-3">
-              <Field label="modelKey" htmlFor="model-key" hint="上游模型标识（如 glm-5.3-flash），与代理/网关侧实际模型名核对一致。">
+              <div className="space-y-1.5">
+                <label className="field-label" htmlFor="model-key">
+                  modelKey
+                </label>
                 <Input
                   id="model-key"
                   className="font-mono text-xs"
@@ -837,30 +839,40 @@ export function ProvidersPage() {
                   disabled={modelForm.id != null}
                   onChange={(e) => setModelForm((f) => ({ ...f, modelKey: e.target.value }))}
                 />
-              </Field>
-              <Field label="显示名" htmlFor="model-display">
+                <p className="text-sm leading-normal text-[var(--muted)]">上游模型标识（如 glm-5.3-flash），与代理/网关侧实际模型名核对一致。</p>
+              </div>
+              <div className="space-y-1.5">
+                <label className="field-label" htmlFor="model-display">
+                  显示名
+                </label>
                 <Input
                   id="model-display"
                   value={modelForm.displayName}
                   onChange={(e) => setModelForm((f) => ({ ...f, displayName: e.target.value }))}
                 />
-              </Field>
-              <Field label="上下文窗口" htmlFor="model-ctx">
+              </div>
+              <div className="space-y-1.5">
+                <label className="field-label" htmlFor="model-ctx">
+                  上下文窗口
+                </label>
                 <Input
                   id="model-ctx"
                   className="font-mono text-xs"
                   value={modelForm.contextWindow}
                   onChange={(e) => setModelForm((f) => ({ ...f, contextWindow: e.target.value }))}
                 />
-              </Field>
-              <Field label="最大输出" htmlFor="model-maxout">
+              </div>
+              <div className="space-y-1.5">
+                <label className="field-label" htmlFor="model-maxout">
+                  最大输出
+                </label>
                 <Input
                   id="model-maxout"
                   className="font-mono text-xs"
                   value={modelForm.maxOutput}
                   onChange={(e) => setModelForm((f) => ({ ...f, maxOutput: e.target.value }))}
                 />
-              </Field>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-4 text-sm text-[var(--text)]">
               <Checkbox checked={modelForm.thinking} onChange={(e) => setModelForm((f) => ({ ...f, thinking: e.target.checked }))}>
@@ -873,7 +885,8 @@ export function ProvidersPage() {
                 设为默认锚
               </Checkbox>
             </div>
-            <Field label="用途标签（受控四值，词表外后端 1001）">
+            <div className="space-y-1.5">
+              <p className="text-sm leading-normal text-[var(--muted)]">用途标签（受控四值，词表外后端 1001）</p>
               <div className="flex flex-wrap gap-1.5">
                 {TAG_VALUES.map((t) => (
                   <button
@@ -890,7 +903,7 @@ export function ProvidersPage() {
                   </button>
                 ))}
               </div>
-            </Field>
+            </div>
             <div className="flex justify-end gap-2 pt-1">
               <Button
                 onClick={() => {
