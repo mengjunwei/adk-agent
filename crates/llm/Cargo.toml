@@ -17,6 +17,7 @@ test-support = ["dep:tokio"]
 [dependencies]
 adk-core.workspace = true
 adk-model.workspace = true
+reqwest.workspace = true           # Anthropic 兼容网关 Bearer 双头注入（request_adapter）
 db-core.workspace = true
 db-entities.workspace = true
 util.workspace = true

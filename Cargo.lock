@@ -4177,6 +4177,7 @@ dependencies = [
  "db-entities",
  "db-migration",
  "futures",
+ "reqwest 0.12.28",
  "sea-orm",
  "serde",
  "serde_json",
