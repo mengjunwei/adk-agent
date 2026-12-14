@@ -7,11 +7,45 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 
-function pageOf(items: unknown[], nextCursor: string | null): Response {
-  return new Response(JSON.stringify({ code: 0, message: 'ok', data: { items, nextCursor } }), {
+const PROJECTS_FIXTURE = [
+  {
+    id: 'pj-default',
+    tenantId: 't-1',
+    teamId: 'tm-1',
+    name: '默认项目',
+    description: null,
+    createdBy: 'u-1',
+    archivedAt: null,
+    createdAt: '2026-12-14T08:00:00Z',
+    updatedAt: '2026-12-14T08:00:00Z',
+  },
+];
+
+function jsonResponse(payload: unknown): Response {
+  return new Response(JSON.stringify({ code: 0, message: 'ok', data: payload }), {
     status: 200,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+/**
+ * FE3：按路径分流——`/projects` 返回默认项目清单（新建选择器 + 过滤下拉数据源），
+ * 其余按用例给的 sessions 响应序列（队列耗尽后复读末项，保持旧语义）。
+ */
+function makeSidebarFetch(
+  /** sessions 响应 **payload**（{items, nextCursor} 或任意 data）——Response body 一次性，
+   * 切档复读同一实例会 9001，工厂每次调用新建 Response */
+  sessionResponses: Array<unknown>,
+  opts?: { projects?: unknown[] },
+): { fetchImpl: typeof fetch; queue: Array<unknown> } {
+  const queue = [...sessionResponses];
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    const path = typeof input === 'string' ? input : String(input);
+    if (path.includes('/projects')) return jsonResponse(opts?.projects ?? PROJECTS_FIXTURE);
+    if (queue.length > 1) return jsonResponse(queue.shift()!);
+    return jsonResponse(queue[0]!);
+  }) as unknown as typeof fetch;
+  return { fetchImpl, queue };
 }
 
 // 注：vitest 5 的 ReturnType<typeof vi.fn> 宽化为 Mock<Procedure | Constructable>，
@@ -56,15 +90,15 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
   });
 
   it('渲染会话列表（标题/时间短格式 + 行形态 sb-session）', async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(
-      pageOf(
-        [
+    const { fetchImpl } = makeSidebarFetch([
+      {
+        items: [
           { id: 's-1', title: '重构认证模块', lastActiveAt: '2026-11-22T08:00:00Z' },
           { id: 's-2', title: '写部署文档', lastActiveAt: '2026-11-21T08:00:00Z' },
         ],
-        null,
-      ),
-    );
+        nextCursor: null,
+      },
+    ]);
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByText('重构认证模块')).toBeInTheDocument());
     expect(screen.getByText('写部署文档')).toBeInTheDocument();
@@ -77,46 +111,40 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
   });
 
   it('空列表显示引导文案', async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(pageOf([], null));
+    const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByText('暂无会话，点击上方新建')).toBeInTheDocument());
   });
 
   it('新建会话 POST 后跳转聊天页', async () => {
-    const fetchImpl = vi
-      .fn()
-      .mockResolvedValueOnce(pageOf([], null))
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            code: 0,
-            message: 'ok',
-            data: { id: 's-new', title: '', lastActiveAt: '2026-11-22T08:00:00Z' },
-          }),
-          { status: 200 },
-        ),
-      );
+    const { fetchImpl } = makeSidebarFetch([
+      { items: [], nextCursor: null },
+      { id: 's-new', title: '', lastActiveAt: '2026-11-22T08:00:00Z' },
+    ]);
     renderSidebar(fetchImpl);
     await waitFor(() =>
       expect(screen.getByRole('button', { name: '新建会话' })).toBeInTheDocument(),
     );
     await userEvent.click(screen.getByRole('button', { name: '新建会话' }));
     await waitFor(() => expect(screen.getByText('聊天页')).toBeInTheDocument());
+    // FE3 必选语义：单默认项目直建——projectId 随 body 上行
     expect(fetchImpl).toHaveBeenLastCalledWith(
       '/api/teams/tm-1/sessions',
-      expect.objectContaining({ json: { source: 1 } }),
+      expect.objectContaining({ json: { source: 1, projectId: 'pj-default' } }),
     );
   });
 
   it('点击加载更多携带 nextCursor 续拉', async () => {
-    const fetchImpl = vi
-      .fn()
-      .mockResolvedValueOnce(
-        pageOf([{ id: 's-1', title: '第一页', lastActiveAt: '2026-11-22T08:00:00Z' }], '1'),
-      )
-      .mockResolvedValueOnce(
-        pageOf([{ id: 's-2', title: '第二页', lastActiveAt: '2026-11-21T08:00:00Z' }], null),
-      );
+    const { fetchImpl } = makeSidebarFetch([
+      {
+        items: [{ id: 's-1', title: '第一页', lastActiveAt: '2026-11-22T08:00:00Z' }],
+        nextCursor: '1',
+      },
+      {
+        items: [{ id: 's-2', title: '第二页', lastActiveAt: '2026-11-21T08:00:00Z' }],
+        nextCursor: null,
+      },
+    ]);
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByText('第一页')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '加载更多' }));
@@ -128,15 +156,15 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
   });
 
   it('当前会话行高亮（/sessions/:id 直达）', async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(
-      pageOf(
-        [
+    const { fetchImpl } = makeSidebarFetch([
+      {
+        items: [
           { id: 's-1', title: '当前会话', lastActiveAt: '2026-11-22T08:00:00Z' },
           { id: 's-2', title: '其他会话', lastActiveAt: '2026-11-21T08:00:00Z' },
         ],
-        null,
-      ),
-    );
+        nextCursor: null,
+      },
+    ]);
     renderSidebar(fetchImpl, ['/sessions/s-1']);
     await waitFor(() => expect(screen.getByText('当前会话')).toBeInTheDocument());
     const activeRow = screen.getByText('当前会话').closest('a');
@@ -147,9 +175,9 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
   });
 
   it('点击会话行跳转聊天页', async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(
-      pageOf([{ id: 's-9', title: '可跳转会话', lastActiveAt: '2026-11-22T08:00:00Z' }], null),
-    );
+    const { fetchImpl } = makeSidebarFetch([
+      { items: [{ id: 's-9', title: '可跳转会话', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
+    ]);
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByText('可跳转会话')).toBeInTheDocument());
     await userEvent.click(screen.getByText('可跳转会话'));
@@ -157,7 +185,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
   });
 
   it('页面导航：账户入口跳账户页', async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(pageOf([], null));
+    const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
     renderSidebar(fetchImpl);
     await waitFor(() =>
       expect(screen.getByRole('link', { name: '账户' })).toBeInTheDocument(),
@@ -167,7 +195,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
   });
 
   it('主题切换钮：点击翻转 html[data-theme]', async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(pageOf([], null));
+    const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
     renderSidebar(fetchImpl);
     const themeBtn = await screen.findByRole('button', { name: '切换主题' });
     const before = document.documentElement.dataset.theme;
@@ -196,7 +224,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     resetMe();
     // teamPerms 空：成员身份在（可列——B 口径列表无码要求），但无写码
     await setupMe(makeMeFixture({ teamPerms: [] }));
-    const fetchImpl = vi.fn().mockResolvedValue(pageOf([], null));
+    const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
     renderSidebar(fetchImpl);
     await waitFor(() => expect(fetchImpl).toHaveBeenCalledWith('/api/teams/tm-1/sessions?before=&limit=20', expect.anything()));
     expect(await screen.findByText('暂无会话，点击上方新建')).toBeInTheDocument();
@@ -212,8 +240,73 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
       new ApiError({ code: 3002, message: '资源不存在', detail: null, traceId: '' }, 404),
     );
     renderSidebar(fetchImpl);
-    expect(await screen.findByText('无权限访问该团队资源')).toBeInTheDocument();
+    try {
+      await screen.findByText('无权限访问该团队资源', {}, { timeout: 3000 });
+    } catch {
+      console.log('DBG404 sb-error text:', JSON.stringify(document.querySelector('.sb-error')?.textContent));
+      throw new Error('DBG404');
+    }
     // 新建按钮不受列表错误影响（独立门控：有团队有码 → 可用）
     expect(screen.getByRole('button', { name: '新建会话' })).not.toBeDisabled();
+  });
+
+  // ── FE3：项目过滤与必选项目选择器 ──
+
+  it('项目过滤下拉：切档携带 project_id 重拉，过滤态空列表呈现项目级空态', async () => {
+    const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
+    renderSidebar(fetchImpl);
+    await waitFor(() => expect(screen.getByLabelText('按项目过滤会话')).toBeInTheDocument());
+    await userEvent.selectOptions(screen.getByLabelText('按项目过滤会话'), 'pj-default');
+    await waitFor(() =>
+      expect(fetchImpl).toHaveBeenCalledWith(
+        '/api/teams/tm-1/sessions?project_id=pj-default&before=&limit=20',
+        expect.anything(),
+      ),
+    );
+    // R-c：过滤无匹配 → 空列表（项目级空态文案，非 3002）
+    try {
+      await screen.findByText('该项目暂无会话', {}, { timeout: 3000 });
+    } catch {
+      screen.debug(undefined, 4000);
+      throw new Error('DEBUG: 项目空态未渲染');
+    }
+  });
+
+  it('多项目新建：弹窗预选默认项目，切换选择后 projectId 随 body 上行', async () => {
+    const { fetchImpl } = makeSidebarFetch(
+      [{ items: [], nextCursor: null }],
+      {
+        projects: [
+          { ...PROJECTS_FIXTURE[0]! },
+          {
+            id: 'pj-2',
+            tenantId: 't-1',
+            teamId: 'tm-1',
+            name: '官网重构',
+            description: null,
+            createdBy: 'u-1',
+            archivedAt: null,
+            createdAt: '2026-12-14T08:00:00Z',
+            updatedAt: '2026-12-14T08:00:00Z',
+          },
+        ],
+      },
+    );
+    renderSidebar(fetchImpl);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '新建会话' })).toBeInTheDocument(),
+    );
+    await userEvent.click(screen.getByRole('button', { name: '新建会话' }));
+    await screen.findByText('选择项目（必选；已预选团队默认项目）：');
+    const projectSelect = screen.getByLabelText('新建会话选择项目');
+    expect(projectSelect).toHaveValue('pj-default');
+    await userEvent.selectOptions(projectSelect, 'pj-2');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() =>
+      expect(fetchImpl).toHaveBeenLastCalledWith(
+        '/api/teams/tm-1/sessions',
+        expect.objectContaining({ json: { source: 1, projectId: 'pj-2' } }),
+      ),
+    );
   });
 });

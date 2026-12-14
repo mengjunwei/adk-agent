@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
-import type { Page, SessionDto } from '@/api/types';
+import type { Page, ProjectDto, SessionDto } from '@/api/types';
 import { ContextSwitcher } from '@/components/ContextSwitcher';
 import { usePerm } from '@/auth/meStore';
 import { visibleMenus, type MenuNode } from '@/menus';
+import { Modal } from '@/components/ui';
 import { useTheme } from '@/theme';
 
 const PAGE_SIZE = 20;
@@ -141,6 +142,31 @@ export function AppSidebar(props: {
   // 组织上下文与权限（Task 4.4 契约切换）：会话列表/新建走团队前缀路由
   const { me, currentTenant, currentTeam } = usePerm();
   const teamId = currentTeam?.id ?? null;
+  // 项目域（FE3 · 决策① 必选）：项目清单 = 新建选择器 + 列表过滤的数据源；
+  // teamId 变化即重拉（隔离口径）；projectFilter '' = 全部，否则具体 projectId
+  const [projects, setProjects] = useState<ProjectDto[] | null>(null);
+  const [projectFilter, setProjectFilter] = useState('');
+  const [createProjectId, setCreateProjectId] = useState('');
+
+  const loadProjects = useCallback(() => {
+    // 无团队上下文不发请求；残留清单由渲染层按 teamId 遮蔽（过滤下拉与弹窗均以
+    // teamId 为渲染前提）——避免 effect 内同步 setState（react-hooks 规则）
+    if (!teamId) return;
+    void client
+      .listProjects(teamId)
+      .then(setProjects)
+      .catch(() => setProjects([]));
+  }, [client, teamId]);
+
+  useEffect(() => {
+    loadProjects();
+  }, [loadProjects]);
+
+  // 默认项目（bootstrap 必建，名字锚定；找不到则取首个——防御口径）
+  const defaultProject = useMemo(
+    () => projects?.find((p) => p.name === '默认项目') ?? projects?.[0] ?? null,
+    [projects],
+  );
   // 写门控（C3 终稿 B 口径）：列表 = 纯成员语义（TeamCtx 成功即可列）；
   // 新建/上传 = session:create（403 语义仅写操作缺码），码级门控禁用按钮
   const canCreateSession = me != null && currentTeam != null && currentTeam.perms.includes('session:create');
@@ -163,9 +189,12 @@ export function AppSidebar(props: {
       if (!teamId) return;
       void client
         // 后端游标参数名为 before（routes/sessions.rs ListQuery），值为 RFC3339 时间串：
-        // 必须 encodeURIComponent——未编码的 '+' 会被 query 解码为空格致解析失败静默拉第一页
+        // 必须 encodeURIComponent——未编码的 '+' 会被 query 解码为空格致解析失败静默拉第一页。
+        // FE3：project_id 过滤（R-c 定稿：无匹配/不存在 → 空列表，非 3002）
         .httpFetch<Page<SessionDto>>(
-          `/api/teams/${teamId}/sessions?before=${encodeURIComponent(nextCursor)}&limit=${PAGE_SIZE}`,
+          `/api/teams/${teamId}/sessions` +
+            (projectFilter ? `?project_id=${projectFilter}&` : '?') +
+            `before=${encodeURIComponent(nextCursor)}&limit=${PAGE_SIZE}`,
         )
         .then((data) => {
           // 清错误放在异步回调内：effect 体内同步 setState 会触发 react-hooks/set-state-in-effect
@@ -179,20 +208,34 @@ export function AppSidebar(props: {
           else setLoadError('会话列表加载失败');
         });
     },
-    [client, teamId],
+    [client, teamId, projectFilter],
   );
 
   useEffect(() => {
     load(cursor);
   }, [load, cursor]);
 
-  const createSession = async () => {
-    if (creating || !teamId || !canCreateSession) return;
+  // FE3 必选语义：新建会话必须挂项目——单项目（默认项目兜底）直建零选择负担，
+  // 多项目开选择弹窗（预选默认项目）；projectId 缺失 → 422、无效/异团队 → 404（R-b）
+  const openCreate = () => {
+    if (!teamId || !canCreateSession) return;
+    if ((projects?.length ?? 0) <= 1) {
+      const pid = defaultProject?.id;
+      if (pid) void doCreate(pid);
+      else setLoadError('项目清单加载中，请稍后重试');
+      return;
+    }
+    setCreateProjectId(defaultProject?.id ?? projects![0]!.id);
+    setCreating(true);
+  };
+
+  const doCreate = async (projectId: string) => {
+    if (!teamId) return;
     setCreating(true);
     const seq = ++createSeq.current;
     try {
       const created = await client.httpFetch<SessionDto>(`/api/teams/${teamId}/sessions`, {
-        json: { source: 1 },
+        json: { source: 1, projectId },
       });
       if (seq !== createSeq.current) return;
       navigate(`/sessions/${created.id}`);
@@ -257,7 +300,7 @@ export function AppSidebar(props: {
                 : undefined
         }
         disabled={creating || !teamId || !canCreateSession}
-        onClick={() => void createSession()}
+        onClick={openCreate}
       >
         <PlusIcon />
         <span className="hide-c">{creating ? '创建中…' : '新建会话'}</span>
@@ -295,10 +338,36 @@ export function AppSidebar(props: {
 
       {/* 会话轨道 */}
       <div className="sb-sessions-head hide-c">会话列表</div>
+      {/* FE3：项目过滤（必选语义——下拉 = 全部/各项目，无「未挂」；切档重置游标重拉，
+          R-c：无匹配 → 空列表非 3002） */}
+      {teamId && (projects?.length ?? 0) > 0 ? (
+        <select
+          className="form-control mx-3 w-auto py-0.5 text-xs"
+          value={projectFilter}
+          aria-label="按项目过滤会话"
+          onChange={(e) => {
+            setProjectFilter(e.target.value);
+            setCursor('');
+            setPage(null);
+          }}
+        >
+          <option value="">全部项目</option>
+          {(projects ?? [])
+            .filter((p) => p.archivedAt == null)
+            .map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+        </select>
+      ) : null}
       <div className="sb-sessions" data-testid="sidebar-sessions">
         {loadError && teamId ? <div className="sb-error">{loadError}</div> : null}
         {!teamId && !loadError ? (
           <div className="sb-sessions-empty hide-c">选择租户与团队后查看会话</div>
+        ) : null}
+        {teamId && page && page.items.length === 0 && projectFilter && !loadError ? (
+          <div className="sb-sessions-empty hide-c">该项目暂无会话</div>
         ) : null}
         {teamId && page && page.items.length === 0 && !loadError ? (
           <div className="sb-sessions-empty hide-c">暂无会话，点击上方新建</div>
@@ -331,6 +400,39 @@ export function AppSidebar(props: {
           </button>
         ) : null}
       </div>
+
+      {/* FE3：多项目时新建会话先选项目（必选语义——预选默认项目，无「不挂」空项；
+          单项目零选择负担直建，不经本弹窗） */}
+      <Modal
+        open={creating && (projects?.length ?? 0) > 1}
+        title="新建会话"
+        onClose={() => setCreating(false)}
+        footer={
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={!createProjectId}
+            onClick={() => void doCreate(createProjectId)}
+          >
+            创建
+          </button>
+        }
+      >
+        <p className="mb-2 text-sm text-[var(--muted)]">选择项目（必选；已预选团队默认项目）：</p>
+        <select
+          className="form-control"
+          aria-label="新建会话选择项目"
+          value={createProjectId}
+          onChange={(e) => setCreateProjectId(e.target.value)}
+        >
+          {(projects ?? []).map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+              {p.archivedAt != null ? '（已归档）' : ''}
+            </option>
+          ))}
+        </select>
+      </Modal>
 
       {/* 页脚：主题切换（自聊天页顶栏迁移）+ 账户入口 */}
       <div className="sb-footer">
