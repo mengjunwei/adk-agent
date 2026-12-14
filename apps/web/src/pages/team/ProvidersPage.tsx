@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { useApi } from '@/api/context';
-import type { GrantDto, ProviderDto } from '@/api/types';
+import type { GrantDto, ModelDto, ProviderDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { ErrorBanner, Field, Modal } from '@/components/ui';
@@ -15,6 +15,21 @@ import { ConfirmDialog, toast } from '@/components/ui-feedback';
 import { UserSelector } from '@/components/UserSelector';
 
 const PROTOCOL_LABEL: Record<number, string> = { 1: 'OpenAI 兼容', 2: 'Anthropic' };
+
+interface ModelForm {
+  id: string | null;
+  modelKey: string;
+  displayName: string;
+  contextWindow: string;
+  maxOutput: string;
+  thinking: boolean;
+  vision: boolean;
+  tags: string[];
+  isDefault: boolean;
+}
+// 用途标签受控词表（批4a 终版四值；词表外后端 1001 拒绝——前端 checkbox 天然受控）
+const TAG_VALUES = ['complex', 'vision', 'compaction', 'simple'] as const;
+const TAG_TEXT: Record<string, string> = { complex: '复杂任务', vision: '视觉', compaction: '压缩摘要', simple: '简单任务' };
 
 interface ProviderForm {
   name: string;
@@ -43,6 +58,22 @@ export function ProvidersPage() {
   const [submitting, setSubmitting] = useState(false);
   const [removing, setRemoving] = useState<ProviderDto | null>(null);
   const [probing, setProbing] = useState<string | null>(null);
+  // 模型管理（批4b：tags 受控词表表单 + ModelUpsert；供应商维度隔离——只列 editing.id 的模型）
+  const emptyModelForm: ModelForm = {
+    id: null,
+    modelKey: '',
+    displayName: '',
+    contextWindow: '128000',
+    maxOutput: '8192',
+    thinking: false,
+    vision: false,
+    tags: [],
+    isDefault: false,
+  };
+  const [models, setModels] = useState<ModelDto[] | null>(null);
+  const [modelModal, setModelModal] = useState(false);
+  const [modelForm, setModelForm] = useState<ModelForm>(emptyModelForm);
+  const [modelError, setModelError] = useState<string | null>(null);
   // 共享管理（编辑弹窗内）：可见性 1 团队可见 / 2 私有 + 授权清单
   const [visibility, setVisibility] = useState<1 | 2>(1);
   // 安全约束（QA 缺口 2 落地前）：可见性无回读端点，radio 默认值不代表行真实状态——
@@ -52,6 +83,12 @@ export function ProvidersPage() {
   const [people, setPeople] = useState<{ userId: string; label: string }[]>([]);
   const [grantTarget, setGrantTarget] = useState('');
   const [grantRelation, setGrantRelation] = useState<'viewer' | 'editor'>('viewer');
+
+  const canManage = currentTeam?.perms.includes('provider:manage') ?? false;
+
+  /** 行级操作显隐（缺口 1 消费）：provider:manage 码 ∨ 属主 ∨ editor（§4.1 矩阵行级面）。 */
+  const rowEditable = (p: ProviderDto): boolean =>
+    canManage || p.myRelation === 'owner' || p.myRelation === 'editor';
 
   const load = useCallback(() => {
     if (!teamId) return;
@@ -118,6 +155,12 @@ export function ProvidersPage() {
         ),
     },
     {
+      key: 'visibility',
+      header: '可见性',
+      className: 'w-28 text-center',
+      render: (p) => (p.visibility === 2 ? <Tag tone="neutral">私有</Tag> : <Tag tone="success">团队可见</Tag>),
+    },
+    {
       key: 'enabled',
       header: '状态',
       className: 'w-24 text-center',
@@ -127,8 +170,8 @@ export function ProvidersPage() {
       key: 'actions',
       header: '操作',
       className: 'w-40 text-center',
-      render: (p) => (
-        <RequirePerm code="provider:manage" scope="team">
+      render: (p) =>
+        rowEditable(p) ? (
           <span className="inline-flex justify-center gap-1">
             <IconBtn
               icon="search"
@@ -155,14 +198,18 @@ export function ProvidersPage() {
                   enabled: p.enabled,
                 });
                 setDialogError(null);
+                // 缺口 2 消费：可见性默认值取行真实状态（visibility 回读字段）
+                setVisibility(p.visibility === 2 ? 2 : 1);
                 setVisibilityDirty(false);
                 void openSharing(p);
               }}
             />
+            <IconBtn icon="archive" label="模型" onClick={() => void openModels(p)} />
             <IconBtn icon="trash" label="删除" tone="danger" onClick={() => setRemoving(p)} />
           </span>
-        </RequirePerm>
-      ),
+        ) : (
+          <span className="text-xs text-[var(--muted)]">只读</span>
+        ),
     },
   ];
 
@@ -195,6 +242,85 @@ export function ProvidersPage() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  /** 模型管理数据装载（供应商维度隔离：只列 editing.id 的模型）。 */
+  const openModels = async (p: ProviderDto) => {
+    if (!teamId) return;
+    setEditing(p);
+    try {
+      const rows = await client.listModels(teamId);
+      setModels(rows.filter((m) => m.providerId === p.id));
+      setModelModal(true);
+      setModelError(null);
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : '模型清单加载失败');
+    }
+  };
+
+  const saveModel = async () => {
+    if (!teamId || !editing || submitting) return;
+    setModelError(null);
+    const cw = Number(modelForm.contextWindow);
+    const mo = Number(modelForm.maxOutput);
+    if (modelForm.modelKey.trim().length === 0 || modelForm.displayName.trim().length === 0) {
+      setModelError('modelKey 与显示名必填');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const body = {
+        providerId: editing.id,
+        modelKey: modelForm.modelKey.trim(),
+        displayName: modelForm.displayName.trim(),
+        capabilities: {
+          contextWindow: BigInt(Number.isFinite(cw) && cw > 0 ? cw : 0),
+          thinking: modelForm.thinking,
+          vision: modelForm.vision,
+          maxOutput: BigInt(Number.isFinite(mo) && mo > 0 ? mo : 0),
+          tags: modelForm.tags,
+        },
+        isDefault: modelForm.isDefault,
+      };
+      if (modelForm.id) {
+        await client.updateModel(teamId, modelForm.id, body);
+        toast.success(`模型「${modelForm.displayName.trim()}」已更新`);
+      } else {
+        await client.createModel(teamId, body);
+        toast.success(`模型「${modelForm.displayName.trim()}」已创建`);
+      }
+      setModelModal(false);
+      setModelForm(emptyModelForm);
+      // 刷新当前供应商的模型清单
+      const rows = await client.listModels(teamId);
+      setModels(rows.filter((m) => m.providerId === editing.id));
+    } catch (e: unknown) {
+      // 词表外 tags → 1001（受控校验）等——服务端文案透出
+      setModelError(e instanceof Error ? e.message : '保存模型失败，请稍后重试');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const deleteModel = async (m: ModelDto) => {
+    if (!teamId || submitting) return;
+    setSubmitting(true);
+    try {
+      await client.deleteModel(teamId, m.id);
+      toast.success(`模型「${m.displayName || m.modelKey}」已删除`);
+      setModels((rows) => (rows ?? []).filter((x) => x.id !== m.id));
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : '删除模型失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const toggleModelTag = (tag: string) => {
+    setModelForm((f) => ({
+      ...f,
+      tags: f.tags.includes(tag) ? f.tags.filter((t) => t !== tag) : [...f.tags, tag],
+    }));
   };
 
   /** 共享管理数据装载（打开编辑弹窗时）：可见性探测 + 授权清单 + 团队成员（选人源）。 */
@@ -515,6 +641,161 @@ export function ProvidersPage() {
         onConfirm={() => void submitRemove()}
         onClose={() => setRemoving(null)}
       />
+
+      {/* 批4b：模型管理弹窗（供应商维度隔离；tags 受控词表 checkbox；bigint 数字入参） */}
+      <Modal
+        open={modelModal}
+        title={`模型管理 — ${editing?.name ?? ''}`}
+        onClose={() => {
+          setModelModal(false);
+          setModelForm(emptyModelForm);
+        }}
+        footer={null}
+      >
+        <div className="space-y-3">
+          <div className="space-y-1">
+            {(models ?? []).length === 0 ? (
+              <p className="text-xs text-[var(--muted)]">
+                暂无模型；探针可达的上游模型也可经「新建模型」手工登记。
+              </p>
+            ) : (
+              (models ?? []).map((m) => (
+                <div
+                  key={m.id}
+                  className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] px-2.5 py-1.5"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-[13px] text-[var(--text)]">
+                      {m.displayName || m.modelKey}
+                      {m.isDefault ? <span className="ml-2 align-middle"><Tag tone="accent">默认锚</Tag></span> : null}
+                    </div>
+                    <div className="truncate font-mono text-[10px] text-[var(--muted)]">
+                      {m.modelKey} · ctx {m.capabilities.contextWindow} · out {m.capabilities.maxOutput}
+                      {m.capabilities.tags.length > 0 ? ` · ${m.capabilities.tags.join('/')}` : ''}
+                    </div>
+                  </div>
+                  <span className="inline-flex shrink-0 gap-1">
+                    <IconBtn
+                      icon="pencil"
+                      label="编辑"
+                      onClick={() => {
+                        setModelForm({
+                          id: m.id,
+                          modelKey: m.modelKey,
+                          displayName: m.displayName,
+                          contextWindow: String(m.capabilities.contextWindow),
+                          maxOutput: String(m.capabilities.maxOutput),
+                          thinking: m.capabilities.thinking,
+                          vision: m.capabilities.vision,
+                          tags: [...m.capabilities.tags],
+                          isDefault: m.isDefault,
+                        });
+                        setModelError(null);
+                      }}
+                    />
+                    <IconBtn icon="trash" label="删除" tone="danger" onClick={() => void deleteModel(m)} />
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+          <div className="space-y-2.5 border-t border-[var(--border)] pt-3">
+            <div className="text-[13px] font-semibold text-[var(--text-h)]">
+              {modelForm.id ? `编辑模型 — ${modelForm.modelKey}` : '新建模型'}
+            </div>
+            <ErrorBanner message={modelError} />
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="modelKey" htmlFor="model-key" hint="上游模型标识（如 glm-5.3-flash）。">
+                <input
+                  id="model-key"
+                  className="form-control font-mono text-xs"
+                  value={modelForm.modelKey}
+                  disabled={modelForm.id != null}
+                  onChange={(e) => setModelForm((f) => ({ ...f, modelKey: e.target.value }))}
+                />
+              </Field>
+              <Field label="显示名" htmlFor="model-display">
+                <input
+                  id="model-display"
+                  className="form-control"
+                  value={modelForm.displayName}
+                  onChange={(e) => setModelForm((f) => ({ ...f, displayName: e.target.value }))}
+                />
+              </Field>
+              <Field label="上下文窗口" htmlFor="model-ctx">
+                <input
+                  id="model-ctx"
+                  className="form-control font-mono text-xs"
+                  value={modelForm.contextWindow}
+                  onChange={(e) => setModelForm((f) => ({ ...f, contextWindow: e.target.value }))}
+                />
+              </Field>
+              <Field label="最大输出" htmlFor="model-maxout">
+                <input
+                  id="model-maxout"
+                  className="form-control font-mono text-xs"
+                  value={modelForm.maxOutput}
+                  onChange={(e) => setModelForm((f) => ({ ...f, maxOutput: e.target.value }))}
+                />
+              </Field>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-sm text-[var(--text)]">
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={modelForm.thinking}
+                  onChange={(e) => setModelForm((f) => ({ ...f, thinking: e.target.checked }))}
+                />
+                思考
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={modelForm.vision}
+                  onChange={(e) => setModelForm((f) => ({ ...f, vision: e.target.checked }))}
+                />
+                视觉
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={modelForm.isDefault}
+                  onChange={(e) => setModelForm((f) => ({ ...f, isDefault: e.target.checked }))}
+                />
+                设为默认锚
+              </label>
+            </div>
+            <Field label="用途标签（受控四值，词表外后端 1001）">
+              <div className="flex flex-wrap gap-1.5">
+                {TAG_VALUES.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
+                      modelForm.tags.includes(t)
+                        ? 'border-[rgba(56,189,248,0.3)] bg-[var(--accent-dim)] text-[var(--accent)]'
+                        : 'border-[var(--border)] text-[var(--muted)] hover:bg-[rgba(56,189,248,0.07)]'
+                    }`}
+                    onClick={() => toggleModelTag(t)}
+                  >
+                    {TAG_TEXT[t] ?? t}
+                  </button>
+                ))}
+              </div>
+            </Field>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={submitting}
+                onClick={() => void saveModel()}
+              >
+                {submitting ? '保存中…' : modelForm.id ? '保存模型' : '创建模型'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Modal>
 
       {probing ? (
         <div className="pointer-events-none fixed bottom-6 right-6 flex items-center gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--card)] px-4 py-2 text-sm text-[var(--muted)] shadow-[var(--shadow)]">

@@ -10,6 +10,8 @@ import type {
   McpServerDto,
   McpServerUpsert,
   MemberDto,
+  ModelDto,
+  ModelUpsert,
   PermItemDto,
   ProbeResult,
   ProjectDto,
@@ -547,6 +549,25 @@ export class ApiClient {
   /** 连通性探针（ProbeResult：ok/message/models——可达模型清单）。 */
   probeProvider(teamId: string, id: string): Promise<ProbeResult> {
     return this.httpFetch(`/api/teams/${teamId}/providers/${id}/probe`, { json: {} });
+  }
+
+  // 模型管理（批4a tags 受控词表；/api/teams/{team_id}/models 路由族，provider:read/manage）。
+
+  listModels(teamId: string): Promise<ModelDto[]> {
+    return this.httpFetch(`/api/teams/${teamId}/models`);
+  }
+
+  /** 新建模型（capabilities.tags 受控四值——词表外后端 1001）。 */
+  createModel(teamId: string, body: ModelUpsert): Promise<{ id: string }> {
+    return this.httpFetch(`/api/teams/${teamId}/models`, { json: body });
+  }
+
+  updateModel(teamId: string, id: string, patch: ModelUpsert): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/models/${id}`, { method: 'PATCH', json: patch });
+  }
+
+  deleteModel(teamId: string, id: string): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/models/${id}`, { method: 'DELETE', json: {} });
   }
 
   /** 可见性切换（1 团队可见 / 2 私有；spec §4.3）。 */

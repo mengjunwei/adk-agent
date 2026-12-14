@@ -8,6 +8,7 @@ export type { ErrorEnvelope } from './ErrorEnvelope';
 export type { EventDto } from './EventDto';
 export type { GoalSnapshot } from './GoalSnapshot';
 export type { ModelCapabilities } from './ModelCapabilities';
+export type { ModelUpsert } from './ModelUpsert';
 export type { ModelDto } from './ModelDto';
 export type { Page } from './Page';
 export type { ProviderUpsert } from './ProviderUpsert';
