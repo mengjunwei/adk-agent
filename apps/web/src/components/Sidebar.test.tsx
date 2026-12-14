@@ -21,6 +21,11 @@ const PROJECTS_FIXTURE = [
   },
 ];
 
+// FE3/批4b：新建会话供应商必选（方案 A）——启用供应商 fixture（openCreate 直建分支数据源）
+const PROVIDERS_FIXTURE = [
+  { id: 'pv-1', name: '本地 cc 代理', protocol: 1, baseUrl: 'http://127.0.0.1:15721', keySuffix: 'c9d0', enabled: true, myRelation: 'owner', ownerUserId: 'u-1', visibility: 1 },
+];
+
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify({ code: 0, message: 'ok', data: payload }), {
     status: 200,
@@ -36,11 +41,12 @@ function makeSidebarFetch(
   /** sessions 响应 **payload**（{items, nextCursor} 或任意 data）——Response body 一次性，
    * 切档复读同一实例会 9001，工厂每次调用新建 Response */
   sessionResponses: Array<unknown>,
-  opts?: { projects?: unknown[] },
+  opts?: { projects?: unknown[]; providers?: unknown[] },
 ): { fetchImpl: typeof fetch; queue: Array<unknown> } {
   const queue = [...sessionResponses];
   const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
     const path = typeof input === 'string' ? input : String(input);
+    if (path.includes('/providers')) return jsonResponse(opts?.providers ?? PROVIDERS_FIXTURE);
     if (path.includes('/projects')) return jsonResponse(opts?.projects ?? PROJECTS_FIXTURE);
     if (queue.length > 1) return jsonResponse(queue.shift()!);
     return jsonResponse(queue[0]!);
@@ -130,7 +136,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     // FE3 必选语义：单默认项目直建——projectId 随 body 上行
     expect(fetchImpl).toHaveBeenLastCalledWith(
       '/api/teams/tm-1/sessions',
-      expect.objectContaining({ json: { source: 1, projectId: 'pj-default' } }),
+      expect.objectContaining({ json: { source: 1, projectId: 'pj-default', providerId: 'pv-1' } }),
     );
   });
 
@@ -305,7 +311,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await waitFor(() =>
       expect(fetchImpl).toHaveBeenLastCalledWith(
         '/api/teams/tm-1/sessions',
-        expect.objectContaining({ json: { source: 1, projectId: 'pj-2' } }),
+        expect.objectContaining({ json: { source: 1, projectId: 'pj-2', providerId: 'pv-1' } }),
       ),
     );
   });

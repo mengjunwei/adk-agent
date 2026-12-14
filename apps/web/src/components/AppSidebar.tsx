@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
-import type { Page, ProjectDto, SessionDto } from '@/api/types';
+import type { Page, ProjectDto, ProviderDto, SessionDto } from '@/api/types';
 import { ContextSwitcher } from '@/components/ContextSwitcher';
 import { usePerm } from '@/auth/meStore';
 import { visibleMenus, type MenuNode } from '@/menus';
@@ -147,6 +147,9 @@ export function AppSidebar(props: {
   const [projects, setProjects] = useState<ProjectDto[] | null>(null);
   const [projectFilter, setProjectFilter] = useState('');
   const [createProjectId, setCreateProjectId] = useState('');
+  // 供应商（FE3 批4b · 决策① 同款必选语义）：新建会话必须绑定供应商（缺失 422）
+  const [providers, setProviders] = useState<ProviderDto[] | null>(null);
+  const [createProviderId, setCreateProviderId] = useState('');
 
   const loadProjects = useCallback(() => {
     // 无团队上下文不发请求；残留清单由渲染层按 teamId 遮蔽（过滤下拉与弹窗均以
@@ -158,15 +161,27 @@ export function AppSidebar(props: {
       .catch(() => setProjects([]));
   }, [client, teamId]);
 
+  const loadProviders = useCallback(() => {
+    // 无团队上下文不发请求；残留清单由渲染层按 teamId/teamId 面遮蔽（同 loadProjects 口径）
+    if (!teamId) return;
+    void client
+      .listProviders(teamId)
+      .then((rows) => setProviders(rows.filter((p) => p.enabled)))
+      .catch(() => setProviders([]));
+  }, [client, teamId]);
+
   useEffect(() => {
     loadProjects();
-  }, [loadProjects]);
+    loadProviders();
+  }, [loadProjects, loadProviders]);
 
   // 默认项目（bootstrap 必建，名字锚定；找不到则取首个——防御口径）
   const defaultProject = useMemo(
     () => projects?.find((p) => p.name === '默认项目') ?? projects?.[0] ?? null,
     [projects],
   );
+  // 新建弹窗供应商预选：首个启用供应商；无启用供应商 = 引导先配置（方案 A）
+  const enabledProviders = useMemo(() => providers?.filter((p) => p.enabled) ?? [], [providers]);
   // 写门控（C3 终稿 B 口径）：列表 = 纯成员语义（TeamCtx 成功即可列）；
   // 新建/上传 = session:create（403 语义仅写操作缺码），码级门控禁用按钮
   const canCreateSession = me != null && currentTeam != null && currentTeam.perms.includes('session:create');
@@ -219,23 +234,35 @@ export function AppSidebar(props: {
   // 多项目开选择弹窗（预选默认项目）；projectId 缺失 → 422、无效/异团队 → 404（R-b）
   const openCreate = () => {
     if (!teamId || !canCreateSession) return;
-    if ((projects?.length ?? 0) <= 1) {
+    // 批4b 必选语义前置校验：无启用供应商 → 引导先配置（方案 A，非假播种）
+    if ((enabledProviders.length ?? 0) === 0) {
+      setLoadError('团队未配置模型供应商，请先在「模型供应商」页配置');
+      return;
+    }
+    if ((projects?.length ?? 0) === 0) {
+      setLoadError('项目清单加载中，请稍后重试');
+      return;
+    }
+    // 单项目 + 单供应商（最常见起步态）：零选择负担直建
+    if ((projects?.length ?? 0) <= 1 && enabledProviders.length === 1) {
       const pid = defaultProject?.id;
-      if (pid) void doCreate(pid);
-      else setLoadError('项目清单加载中，请稍后重试');
+      const prid = enabledProviders[0]?.id;
+      if (pid && prid) void doCreate(pid, prid);
+      else setLoadError('清单加载中，请稍后重试');
       return;
     }
     setCreateProjectId(defaultProject?.id ?? projects![0]!.id);
+    setCreateProviderId(enabledProviders[0]?.id ?? '');
     setCreating(true);
   };
 
-  const doCreate = async (projectId: string) => {
+  const doCreate = async (projectId: string, providerId: string) => {
     if (!teamId) return;
     setCreating(true);
     const seq = ++createSeq.current;
     try {
       const created = await client.httpFetch<SessionDto>(`/api/teams/${teamId}/sessions`, {
-        json: { source: 1, projectId },
+        json: { source: 1, projectId, providerId },
       });
       if (seq !== createSeq.current) return;
       navigate(`/sessions/${created.id}`);
@@ -401,37 +428,58 @@ export function AppSidebar(props: {
         ) : null}
       </div>
 
-      {/* FE3：多项目时新建会话先选项目（必选语义——预选默认项目，无「不挂」空项；
-          单项目零选择负担直建，不经本弹窗） */}
+      {/* FE3/批4b：新建会话双必选（供应商 + 项目）——单项目单供应商零选择负担直建，
+          多项时经本弹窗（供应商预选首个启用项、项目预选默认项目，均无「不挂」空项） */}
       <Modal
-        open={creating && (projects?.length ?? 0) > 1}
+        open={creating && ((projects?.length ?? 0) > 1 || enabledProviders.length > 1)}
         title="新建会话"
         onClose={() => setCreating(false)}
         footer={
           <button
             type="button"
             className="btn-primary"
-            disabled={!createProjectId}
-            onClick={() => void doCreate(createProjectId)}
+            disabled={!createProjectId || !createProviderId}
+            onClick={() => void doCreate(createProjectId, createProviderId)}
           >
             创建
           </button>
         }
       >
-        <p className="mb-2 text-sm text-[var(--muted)]">选择项目（必选；已预选团队默认项目）：</p>
-        <select
-          className="form-control"
-          aria-label="新建会话选择项目"
-          value={createProjectId}
-          onChange={(e) => setCreateProjectId(e.target.value)}
-        >
-          {(projects ?? []).map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-              {p.archivedAt != null ? '（已归档）' : ''}
-            </option>
-          ))}
-        </select>
+        <div className="space-y-3">
+          <div>
+            <p className="mb-1 text-sm text-[var(--muted)]">
+              选择供应商（必选；能力自动路由按其模型 tags 执行）：
+            </p>
+            <select
+              className="form-control"
+              aria-label="新建会话选择供应商"
+              value={createProviderId}
+              onChange={(e) => setCreateProviderId(e.target.value)}
+            >
+              {enabledProviders.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <p className="mb-1 text-sm text-[var(--muted)]">选择项目（必选；已预选团队默认项目）：</p>
+            <select
+              className="form-control"
+              aria-label="新建会话选择项目"
+              value={createProjectId}
+              onChange={(e) => setCreateProjectId(e.target.value)}
+            >
+              {(projects ?? []).map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                  {p.archivedAt != null ? '（已归档）' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
       </Modal>
 
       {/* 页脚：主题切换（自聊天页顶栏迁移）+ 账户入口 */}
