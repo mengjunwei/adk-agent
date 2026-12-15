@@ -203,3 +203,9 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **④ 契约统一（claim 侧剥前缀）**：goal/worker.rs 认领执行前 `strip_prefix("subagent-")` 落业务会话 UUID（host enqueue 保持 `subagent-{id}` 框架键口径——RunFilter 索引路径零改动）；worker_test subagent_prefixed_session_run_executes（前缀形态 run 认领→Completed 全链，业务会话按剥前缀形态预建=生产 DbSessionService 同款语义）。
 - **⑤ 状态透传**：record.status 派生自最新 run（框架 record_json 实时读 run state）——④ 修复后不再有「重试窗口期假排队」，终态即时可见；launch 表无 status 列（派生形态），无后端残余面。
 - **自证（直读）**：FMT=0 / CLIPPY=0（八 crate --all-targets）/ 族测试 --no-fail-fast **441/0**（goal worker 前缀新例 + subagent 继承新例 + 既有全量）。
+
+## P2-13④ 修复面补全：归一化单点前置（20261215-150322 落盘，DevOps server6.log 线索触发）
+
+- **DevOps 实锤采纳**：④ 首版 strip 只盖执行位 SessionId::try_from（worker.rs:801）——`runner_for` 会话级模型绑定解析在更早位（identity 持前缀 `subagent-{uuid}`）解析失败 → **静默落团队默认模型**（本地CC代理 503 实锤——session 级 cccccc 绑定被绕过）。① 继承本身已生效（新 3 子会话 settings.providerId = cccccc 库实拍）——被 runner 侧绕过。
+- **修复形态**：归一化**单点前置**——session_id 局部绑定后（① 会话定位之后、三态判定/ensure_session/runner_for/checkpoint/SessionId 全部消费方之前）剥前缀，全下游同键；执行位旧 strip 移除。非前缀形态原样保留。
+- **自证（直读）**：FMT=0 / CLIPPY=0 / goal 前缀新例 + 八 crate 族 --no-fail-fast **441/0**。
