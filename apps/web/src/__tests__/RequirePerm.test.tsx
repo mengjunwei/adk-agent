@@ -107,7 +107,9 @@ describe('ContextSwitcher（批5-3 单一工作区下拉）', () => {
     await setupMe(meFixture());
     render(withProvider(<ContextSwitcher />));
     expect(switcherSelector()).not.toBeNull();
-    expect(triggerText()).toContain('租户一 / 团队一');
+    // P2-13 pill 形态：主文案=团队名，副文案=租户名（斜杠拼串退役）
+    expect(triggerText()).toContain('团队一');
+    expect(triggerText()).toContain('租户一');
   });
 
   it('跨租户切换：无团队租户可选（切租户），切回跟随团队恢复', async () => {
@@ -127,9 +129,11 @@ describe('ContextSwitcher（批5-3 单一工作区下拉）', () => {
     expect(screen.getByText('暂无团队')).toBeInTheDocument();
     // 切回有团队的租户一：触发器恢复「租户一 / 团队一」（setTenant 跟随 current_team）
     fireEvent.mouseDown(switcherSelector());
-    const opt2 = await screen.findByText('租户一 / 团队一', { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
+    const opt2 = await screen.findByText('团队一', { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
     fireEvent.click(opt2.closest('.ant-select-item-option') ?? opt2);
-    expect(triggerText()).toContain('租户一 / 团队一');
+    // P2-13 pill 形态：主文案=团队名，副文案=租户名（斜杠拼串退役）
+    expect(triggerText()).toContain('团队一');
+    expect(triggerText()).toContain('租户一');
   });
 
   it('无租户上下文（phase3 降级 me）时不渲染', async () => {
@@ -157,8 +161,8 @@ describe('ContextSwitcher（批5-3 单一工作区下拉）', () => {
     await setupMe(fixture);
     render(withProvider(<ContextSwitcher />));
     fireEvent.mouseDown(switcherSelector());
-    const opt = await screen.findByText('租户一 / 团队二', { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
+    const opt = await screen.findByText('团队二', { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
     fireEvent.click(opt.closest('.ant-select-item-option') ?? opt);
-    expect(triggerText()).toContain('租户一 / 团队二');
+    expect(triggerText()).toContain('团队二');
   });
 });
