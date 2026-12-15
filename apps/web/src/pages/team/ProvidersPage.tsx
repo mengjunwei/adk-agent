@@ -684,6 +684,7 @@ export function ProvidersPage() {
       <Modal
         open={creating}
         title="新建供应商"
+        width="min(680px, 94vw)"
         destroyOnHidden
         styles={{ body: { maxHeight: '60vh', overflowY: 'auto', paddingBottom: 20 } }}
         onCancel={() => {
@@ -702,6 +703,7 @@ export function ProvidersPage() {
       <Modal
         open={editing != null}
         title={`编辑供应商 — ${editing?.name ?? ''}`}
+        width="min(680px, 94vw)"
         destroyOnHidden
         styles={{ body: { maxHeight: '60vh', overflowY: 'auto', paddingBottom: 20 } }}
         onCancel={() => setEditing(null)}
@@ -738,6 +740,7 @@ export function ProvidersPage() {
       <Modal
         open={modelModal}
         title={`模型管理 — ${editing?.name ?? ''}`}
+        width="min(680px, 94vw)"
         destroyOnHidden
         onCancel={() => {
           setModelModal(false);
