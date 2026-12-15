@@ -161,6 +161,8 @@ describe('ProjectsPage（GLOBALVIEW 一期 · 聚合面）', () => {
     const updateProject = vi.fn().mockRejectedValue(new Error('默认项目不可改名'));
     renderPage({ ...baseClient(), updateProject });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '改名' }).length).toBeGreaterThan(0));
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getAllByRole('button', { name: '改名' })[0]!);
     const renameInput = screen.getByLabelText('新名称') as HTMLInputElement;
     await userEvent.clear(renameInput);

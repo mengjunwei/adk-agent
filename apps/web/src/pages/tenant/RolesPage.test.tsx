@@ -123,6 +123,8 @@ describe('RolesPage', () => {
     });
     await waitFor(() => expect(screen.getByRole('button', { name: '删除' })).toBeInTheDocument());
     // 批5-2 加固：等钮可点再点（Table loading 期 pointer-events:none 拒点——b51/b52a 偶发同族）
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await waitFor(() => expect(screen.getByRole('button', { name: '删除' })).toBeEnabled());
     await userEvent.click(screen.getByRole('button', { name: '删除' }));
     await userEvent.click(screen.getByRole('button', { name: '删除' }));

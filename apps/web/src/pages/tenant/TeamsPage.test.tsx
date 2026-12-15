@@ -59,6 +59,8 @@ describe('TeamsPage', () => {
     const listTeams = vi.fn().mockResolvedValue([{ id: 'tm-1', tenantId: 't-1', name: '团队一', archivedAt: null }]);
     renderPage(<TeamsPage />, { ...PARAMS, client: { listTeams, updateTeam } });
     await waitFor(() => expect(screen.getByRole('button', { name: '改名' })).toBeInTheDocument());
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getByRole('button', { name: '改名' }));
     const input = screen.getByLabelText('新名称');
     await userEvent.clear(input);

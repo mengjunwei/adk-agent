@@ -124,6 +124,8 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
       removeProviderGrant,
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '编辑' }).length).toBeGreaterThan(0));
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]!);
     // 授权清单回显 + UserSelector 排除已授权（alice 可选、bob 已排除）
     await waitFor(() => expect(screen.getByText('鲍勃')).toBeInTheDocument());
@@ -154,6 +156,8 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     const setProviderVisibility = vi.fn().mockResolvedValue(undefined);
     renderPage({ ...baseClient(), updateProvider, setProviderVisibility });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '编辑' }).length).toBeGreaterThan(0));
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]!);
     // 不碰可见性 radio，直接保存（如行实际为私有：radio 默认值 1 不得被下发）
     await userEvent.click(screen.getByRole('button', { name: '保存' }));
@@ -167,6 +171,8 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     const setProviderVisibility = vi.fn().mockResolvedValue(undefined);
     renderPage({ ...baseClient(), updateProvider, setProviderVisibility });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '编辑' }).length).toBeGreaterThan(0));
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]!);
     await pickSelectOption('可见性', '私有');
     await userEvent.click(screen.getByRole('button', { name: '保存' }));
@@ -183,6 +189,8 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
       createModel,
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '模型' }).length).toBeGreaterThan(0));
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getAllByRole('button', { name: '模型' })[0]!);
     // 弹窗默认清单 Tab → 清单内「新建模型」切表单 Tab：大数值路径（1000000）
     await waitFor(() => expect(screen.getByRole('button', { name: '新建模型' })).toBeInTheDocument());
@@ -217,6 +225,12 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
       listProviderBoundSessions: vi.fn().mockRejectedValue(new Error('统计端点不可用')),
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
+    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteProvider).toHaveBeenCalledWith('tm-1', 'pv-1'));
