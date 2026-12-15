@@ -33,6 +33,11 @@ pub const TEAM_STATE_KEY: &str = "adk:team_id";
 /// 会话创建的供应商绑定继承键（批4a-v2 必选语义——host 从父会话携带）。
 pub const PROVIDER_STATE_KEY: &str = "adk:provider_id";
 
+/// 子代理 spawn 注入的**父会话指针**（QA-DEF-P2-13① owner 裁定：子代理永远用
+/// 父会话**当前**的供应商——解析链执行时按此指针实时读父现绑定，spawn 快照
+/// 仅作子会话列填充与 legacy 兜底，不作绑定事实源）。
+pub const PARENT_SESSION_STATE_KEY: &str = "parent_session_id";
+
 /// 全量读取事件的 limit 上限。不得用 u64::MAX：SQLite 绑定参数时 u64→i64 转换
 /// 失败会 panic（sea-query-sqlx BigUnsigned 分支）；i64::MAX 语义等同"无上限"且三库安全。
 const ALL_EVENTS_LIMIT: u64 = i64::MAX as u64;

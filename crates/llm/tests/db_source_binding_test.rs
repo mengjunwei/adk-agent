@@ -378,6 +378,41 @@ async fn subagent_adk_state_binding_is_honored() {
     assert_eq!(got, Some(m_a), "adk:state 形态绑定命中 p1 供应商首模型");
 }
 
+/// QA-DEF-P2-13①（owner 裁定终版）：子代理执行时**实时读父会话现绑定**——
+/// 子会话 settings 携带 parent_session_id 指针 + 旧快照（adk:state 形态，值已
+/// 过期），解析命中父行**现** providerId 而非快照（老条目/复用重跑场景：父
+/// 绑定后来改过，执行仍归父现绑定）。
+#[tokio::test]
+async fn subagent_live_parent_binding_over_stale_snapshot() {
+    let (db, source, tenant, team, (p1, m_a, _m_b, p2)) = fixture().await;
+    let owner = owner_of(&db, tenant).await;
+    // 父会话行：现绑定 = p1（disabled 无模型）；子会话快照 adk:state = p2（过期值）
+    // 父会话行（经 seed_session 走默认项目 get-or-create 同款路径），现绑定 = p1
+    let parent_row = seed_session(
+        &db,
+        tenant,
+        owner,
+        team,
+        p1,
+        serde_json::json!({ "providerId": p1.to_string(), "taskType": "general" }),
+        None,
+    )
+    .await;
+    // 子会话：parent_session_id 指针 + 过期快照 p2（列 provider=p2 同为过期形态）
+    let settings = serde_json::json!({
+        "parent_session_id": parent_row.to_string(),
+        "adk:state": { "adk:provider_id": p2.to_string() },
+        "ctx_origin": "subagent",
+    });
+    let sid = seed_session(&db, tenant, owner, team, p2, settings, None).await;
+    // 实时父绑定语义：命中父**现**绑定 p1 的首模型 a-first（快照 p2 被忽略）
+    let got = source
+        .session_model(tenant, sid)
+        .await
+        .unwrap_or_else(|e| panic!("live 绑定解析失败: {e}"));
+    assert_eq!(got, Some(m_a), "执行时应命中父现绑定（快照 p2 过期被忽略）");
+}
+
 /// QA-DEF-P2-09：删除供应商后遗留绑定的会话（providerId 悬空，设计内状态）→
 /// 运行期显式报错**点名「已删除」与「重选」**——不静默漂移（批4a 哲学）。
 #[tokio::test]

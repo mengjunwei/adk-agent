@@ -216,3 +216,10 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **修复**：db_source 绑定读取补第二路径 `adk:state.adk:provider_id`（列 provider_id 不作绑定源——批4a settings JSON 单一事实源定稿，列兜底复活 legacy 列语义破坏既有 run 行为，回归实测否决）+ 回归例 subagent_adk_state_binding_is_honored（adk:state 形态命中 p1 供应商首模型）。
 - **连带否决**：曾加的列 provider_id 绑定兜底移除——agent 族 4 例（legacy 列语义 run）实测回归失败，证实列兜底破坏既有行为，已在文案登记否决理由。
 - **自证（直读）**：FMT=0 / CLIPPY=0（八 crate）/ 族 --no-fail-fast **442/0**（llm 8 含新例）。
+
+## P2-13① owner 裁定终版：执行时实时读父现绑定（20261215-162228 落盘）
+
+- **owner 裁定**：子代理永远用**父会话当前**的供应商——spawn 快照作废为事实源（保留为列填充+legacy 兜底）；老条目（父绑定后来改过）认领执行必须命中父**现**绑定。
+- **实现**：① spawn 双写——`PARENT_SESSION_STATE_KEY`（父业务 UUID 指针，绑定事实源）+ `PROVIDER_STATE_KEY`（父现值快照，仅填列+legacy 兜底）；spawn 路径废除 first_team_provider 盲选（父列恒有值）。② db_source 解析链：`ctx_origin=subagent` 会话 → 按 parent_session_id 指针**实时读父行现 settings.providerId**（新派/队列老条目/复用重跑三路径全归父现绑定）；指针缺失 → legacy 快照兜底；attended 会话顶层 providerId 主形态不变。
+- **回归**：db_source_binding_test subagent_live_parent_binding_over_stale_snapshot（子快照 p2 过期 + 指针父现绑 p1 → 命中父现绑定 a-first）；subagent_adk_state_binding_is_honored（无指针 legacy 快照读法保持）。
+- **自证（直读）**：FMT=0 / CLIPPY=0（五 crate）/ 族 --no-fail-fast **193/0**。

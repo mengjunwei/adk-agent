@@ -50,20 +50,63 @@ impl ModelSource for DbModelSource {
         // ③ provider 不存在/停用/零模型 → Warn + 降级现状链（返回列 model_id 或 None，
         //    可用性优先——QA R-c 定稿；停用态 UI 警示在 4b 前端面）。
         // 写侧校验（404 防探测）在 http-api sessions 路由；此处是运行时解析防御层。
-        // QA-DEF-P2-13① 补全（W-OWNER-02c 实锤）：subagent 子会话的 settings 形态
-        // 为 `{"adk:state":{"adk:provider_id":"…"},"ctx_origin":"subagent"}`——
-        // session-store create 把 spawn 注入的 PROVIDER_STATE_KEY 收进 adk:state
-        // 命名空间，**无顶层 providerId**——仅读顶层会让子会话解析漏绑 → 静默落
-        // 租户默认模型（本地CC代理 503 实锤）。读取顺序：顶层 providerId →
-        // adk:state.adk:provider_id（spawn 形态）。列 provider_id **不**作绑定源
-        // （批4a 定稿：settings JSON 单一事实源，列只是镜像——列兜底会复活 legacy
-        // 列语义并破坏既有 run 行为，回归实测否决）。
-        let bound_provider = session.settings.as_ref().and_then(|v| {
-            v.get("providerId")
-                .or_else(|| v.get("adk:state").and_then(|st| st.get("adk:provider_id")))
+        // QA-DEF-P2-13①（owner 裁定终版：子代理永远用**父会话当前**的供应商）：
+        // subagent 子会话（ctx_origin=subagent 且 settings 携带 parent_session_id
+        // 指针）的绑定事实源 = **父会话现 settings.providerId**（执行时实时读——
+        // 新派/队列老条目/复用重跑三条路径全归父现绑定，无「旧绑定残留」类 bug）。
+        // 指针缺失/父行缺失 → legacy 快照 adk:state.adk:provider_id 兜底 → 顶层
+        // providerId（attended 正常会话主形态）。列 provider_id 不作绑定源（批4a
+        // settings JSON 单一事实源定稿）。父绑定悬空 → 父 settings 无有效
+        // providerId → 走 legacy/顶层读法或落 None（列 model_id）——悬空场景由
+        // spawn 指针路径显式报错点名重选。
+        let ctx_origin = session
+            .settings
+            .as_ref()
+            .and_then(|v| v.get("ctx_origin"))
+            .and_then(|v| v.as_str());
+        let parent_session_id = session
+            .settings
+            .as_ref()
+            .and_then(|v| v.get("parent_session_id"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let bound_provider = if ctx_origin == Some("subagent") {
+            // 子代理实时父绑定（owner 裁定语义）：父行现 settings.providerId；
+            // 父行缺失/悬空未绑 → None（走列 model_id 兜底——子会话行自身列值
+            // 为 spawn 快照，仅展示面）
+            let parent_bound = match parent_session_id {
+                Some(parent_uuid) => db_entities::sessions::Entity::find_by_id(parent_uuid)
+                    .one(self.db.read_conn())
+                    .await
+                    .map_err(db_err)?
+                    .and_then(|parent| {
+                        parent
+                            .settings
+                            .as_ref()
+                            .and_then(|v| v.get("providerId"))
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                    }),
+                None => None,
+            };
+            // 父行缺失/父未绑（遗留形态）：legacy 快照兜底（存量子会话无指针）
+            parent_bound.or_else(|| {
+                session
+                    .settings
+                    .as_ref()
+                    .and_then(|v| v.get("adk:state").and_then(|st| st.get("adk:provider_id")))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+            })
+        } else {
+            // attended 正常会话：顶层 providerId 主形态
+            session
+                .settings
+                .as_ref()
+                .and_then(|v| v.get("providerId"))
                 .and_then(|v| v.as_str())
                 .and_then(|s| Uuid::parse_str(s).ok())
-        });
+        };
         let Some(provider_id) = bound_provider else {
             return Ok(session.model_id);
         };

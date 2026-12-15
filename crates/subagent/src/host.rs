@@ -313,24 +313,35 @@ impl PlatformSubagentHost {
         session_id: &str,
     ) -> adk_core::Result<()> {
         let mut state = HashMap::new();
-        // QA-DEF-P2-13①（owner 定案：跑腿用爹的资源）：子会话**继承父会话的供应商
-        // 绑定**——fresh 不继承曾盲选 first_team_provider 命中上游已死的最早供应商
-        // （W-OWNER-02 事故根因）。继承事实源 = 父会话列值（settings JSON 同值）；
-        // 父绑定悬空 → 子会话同悬空（运行期解析链显式报错点名重选——显式失败哲学
-        // 一致）；列恒 NOT NULL 恒有值，spawn 路径不再落 first_team_provider 盲选。
+        // QA-DEF-P2-13①（owner 裁定终版：子代理永远用**父会话当前**的供应商）：
+        // spawn 双写——
+        // ① PARENT_SESSION_STATE_KEY = 父业务会话 UUID（**绑定事实源**）：解析链
+        //    执行时按此指针实时读父现 settings.providerId——新派/队列老条目/复用
+        //    重跑三条路径全部归到父现绑定，不存在「旧绑定残留」类 bug；
+        // ② PROVIDER_STATE_KEY = 父绑定快照：仅填子会话 provider_id 列（NOT NULL
+        //    语义）与 legacy 兜底，**不作绑定事实源**（db_source 解析顺序见
+        //    db_source.rs 读取注释）；父绑定悬空 → 快照同悬空（列值合法，运行期
+        //    解析链显式报错点名重选——显式失败哲学一致）。spawn 路径不再落
+        //    first_team_provider 盲选（父列恒 NOT NULL 恒有值）。
         if let (Ok(tenant), Ok(parent_uuid)) = (
             Uuid::parse_str(&parent.app_name),
             Uuid::parse_str(&parent.session_id),
-        ) && let Some(provider_id) = self
-            .launches
-            .session_provider(tenant, parent_uuid)
-            .await
-            .map_err(store_adk)?
-        {
+        ) {
             state.insert(
-                session_store::PROVIDER_STATE_KEY.to_string(),
-                json!(provider_id.to_string()),
+                session_store::PARENT_SESSION_STATE_KEY.to_string(),
+                json!(parent_uuid.to_string()),
             );
+            if let Some(provider_id) = self
+                .launches
+                .session_provider(tenant, parent_uuid)
+                .await
+                .map_err(store_adk)?
+            {
+                state.insert(
+                    session_store::PROVIDER_STATE_KEY.to_string(),
+                    json!(provider_id.to_string()),
+                );
+            }
         }
         if let (Ok(tenant), Ok(parent_session)) = (
             Uuid::parse_str(&parent.app_name),
