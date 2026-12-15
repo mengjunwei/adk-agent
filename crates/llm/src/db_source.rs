@@ -50,12 +50,20 @@ impl ModelSource for DbModelSource {
         // ③ provider 不存在/停用/零模型 → Warn + 降级现状链（返回列 model_id 或 None，
         //    可用性优先——QA R-c 定稿；停用态 UI 警示在 4b 前端面）。
         // 写侧校验（404 防探测）在 http-api sessions 路由；此处是运行时解析防御层。
-        let bound_provider = session
-            .settings
-            .as_ref()
-            .and_then(|v| v.get("providerId"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok());
+        // QA-DEF-P2-13① 补全（W-OWNER-02c 实锤）：subagent 子会话的 settings 形态
+        // 为 `{"adk:state":{"adk:provider_id":"…"},"ctx_origin":"subagent"}`——
+        // session-store create 把 spawn 注入的 PROVIDER_STATE_KEY 收进 adk:state
+        // 命名空间，**无顶层 providerId**——仅读顶层会让子会话解析漏绑 → 静默落
+        // 租户默认模型（本地CC代理 503 实锤）。读取顺序：顶层 providerId →
+        // adk:state.adk:provider_id（spawn 形态）。列 provider_id **不**作绑定源
+        // （批4a 定稿：settings JSON 单一事实源，列只是镜像——列兜底会复活 legacy
+        // 列语义并破坏既有 run 行为，回归实测否决）。
+        let bound_provider = session.settings.as_ref().and_then(|v| {
+            v.get("providerId")
+                .or_else(|| v.get("adk:state").and_then(|st| st.get("adk:provider_id")))
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+        });
         let Some(provider_id) = bound_provider else {
             return Ok(session.model_id);
         };

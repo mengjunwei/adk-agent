@@ -209,3 +209,10 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **DevOps 实锤采纳**：④ 首版 strip 只盖执行位 SessionId::try_from（worker.rs:801）——`runner_for` 会话级模型绑定解析在更早位（identity 持前缀 `subagent-{uuid}`）解析失败 → **静默落团队默认模型**（本地CC代理 503 实锤——session 级 cccccc 绑定被绕过）。① 继承本身已生效（新 3 子会话 settings.providerId = cccccc 库实拍）——被 runner 侧绕过。
 - **修复形态**：归一化**单点前置**——session_id 局部绑定后（① 会话定位之后、三态判定/ensure_session/runner_for/checkpoint/SessionId 全部消费方之前）剥前缀，全下游同键；执行位旧 strip 移除。非前缀形态原样保留。
 - **自证（直读）**：FMT=0 / CLIPPY=0 / goal 前缀新例 + 八 crate 族 --no-fail-fast **441/0**。
+
+## P2-13⑤ 终版根因：绑定读取漏读 spawn 形态 settings + 修复定稿（20261215-161535 落盘）
+
+- **终版根因（W-OWNER-02c 15:54 503 实锤闭环）**：v2 子会话绑定 **cccccc 无误**（继承生效实拍）——但子会话 settings 形态 = `{"adk:state":{"adk:provider_id":…},"ctx_origin":"subagent"}`（session-store create 把 spawn 注入的 PROVIDER_STATE_KEY 收进 adk:state 命名空间，**无顶层 providerId**）→ 解析链仅读顶层 providerId → 漏绑 → 静默落租户默认模型 = 本地CC代理（id 序首个 model 行）→ 503 未配置供应商。**非继承失效、非 runner 绕过**——是绑定读取漏读 spawn 形态。
+- **修复**：db_source 绑定读取补第二路径 `adk:state.adk:provider_id`（列 provider_id 不作绑定源——批4a settings JSON 单一事实源定稿，列兜底复活 legacy 列语义破坏既有 run 行为，回归实测否决）+ 回归例 subagent_adk_state_binding_is_honored（adk:state 形态命中 p1 供应商首模型）。
+- **连带否决**：曾加的列 provider_id 绑定兜底移除——agent 族 4 例（legacy 列语义 run）实测回归失败，证实列兜底破坏既有行为，已在文案登记否决理由。
+- **自证（直读）**：FMT=0 / CLIPPY=0（八 crate）/ 族 --no-fail-fast **442/0**（llm 8 含新例）。

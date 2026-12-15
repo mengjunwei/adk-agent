@@ -358,6 +358,26 @@ async fn bound_provider_with_zero_models_errors_explicitly() {
     assert!(msg.contains("无可用模型"), "错误文案含引导：{msg}");
 }
 
+/// QA-DEF-P2-13① 补全：spawn 形态 settings（PROVIDER_STATE_KEY 收进
+/// `adk:state` 命名空间、无顶层 providerId——session-store create 口径）→
+/// 解析链仍命中绑定供应商的默认锚（W-OWNER-02c：漏读曾静默落租户默认模型
+/// 命中空上游 本地CC代理 503）。
+#[tokio::test]
+async fn subagent_adk_state_binding_is_honored() {
+    let (db, source, tenant, team, (p1, m_a, _m_b, _p2)) = fixture().await;
+    let owner = owner_of(&db, tenant).await;
+    let settings = serde_json::json!({
+        "adk:state": { "adk:provider_id": p1.to_string() },
+        "ctx_origin": "subagent",
+    });
+    let sid = seed_session(&db, tenant, owner, team, p1, settings, None).await;
+    let got = source
+        .session_model(tenant, sid)
+        .await
+        .unwrap_or_else(|e| panic!("adk:state 形态解析失败: {e}"));
+    assert_eq!(got, Some(m_a), "adk:state 形态绑定命中 p1 供应商首模型");
+}
+
 /// QA-DEF-P2-09：删除供应商后遗留绑定的会话（providerId 悬空，设计内状态）→
 /// 运行期显式报错**点名「已删除」与「重选」**——不静默漂移（批4a 哲学）。
 #[tokio::test]
