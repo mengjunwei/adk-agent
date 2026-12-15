@@ -215,7 +215,14 @@ export function AppSidebar(props: {
           setLoadError(null);
           // 累积语义（分组视图）：追加到既有 items，游标取本页返回
           setPage((prev) =>
-            prev ? { items: [...prev.items, ...data.items], nextCursor: data.nextCursor } : data,
+            // 累积语义（分组视图）：追加到既有 items（data.items 缺失防御——POST 回包体
+          // 被复读队列误当页数据时 items 为 undefined，?? [] 防 spread 炸）
+          prev
+            ? {
+                items: [...prev.items, ...(data.items ?? [])],
+                nextCursor: data.nextCursor,
+              }
+            : data,
           );
         })
         .catch((e: unknown) => {
@@ -323,6 +330,9 @@ export function AppSidebar(props: {
       if (seq !== createSeq.current) return;
       navigate(`/sessions/${created.id}`);
       onCloseDrawer();
+      // W-NEW-04/05：创建成功 → 弹窗关闭 + 列表刷新（新会话即刻可见，无需手动 reload）
+      setCreateModalOpen(false);
+      load('');
     } catch (e: unknown) {
       // 迟到异常（seq 已过期）静默返回，防止陈旧状态覆盖新一轮操作
       if (seq !== createSeq.current) return;

@@ -126,7 +126,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await waitFor(() => expect(screen.getByText('暂无会话，点击上方新建')).toBeInTheDocument());
   });
 
-  it('新建会话 POST 后跳转聊天页', async () => {
+  it('新建会话 POST 后跳转聊天页（W-NEW-04/05：弹窗自动关闭 + 列表刷新拉到新会话）', async () => {
     const { fetchImpl } = makeSidebarFetch([
       { items: [], nextCursor: null },
       { id: 's-new', title: '', lastActiveAt: '2026-11-22T08:00:00Z' },
@@ -138,9 +138,19 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await userEvent.click(screen.getByRole('button', { name: '新建会话' }));
     await waitFor(() => expect(screen.getByText('聊天页')).toBeInTheDocument());
     // FE3 必选语义：单默认项目直建——projectId 随 body 上行
-    expect(fetchImpl).toHaveBeenLastCalledWith(
+    // W-NEW-05：创建成功后 load('') 刷新——末次调用变为刷新 GET（POST 用任意次序断言）
+    expect(fetchImpl).toHaveBeenCalledWith(
       '/api/teams/tm-1/sessions',
       expect.objectContaining({ json: { source: 1, projectId: 'pj-default', providerId: 'pv-1' } }),
+    );
+    // W-NEW-04：成功后弹窗自动关闭（不再停留）
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    // W-NEW-05：列表刷新拉取（新会话随 load('') 回到列表首位可见）
+    await waitFor(() =>
+      expect(fetchImpl).toHaveBeenLastCalledWith(
+        '/api/teams/tm-1/sessions?before=&limit=100',
+        expect.anything(),
+      ),
     );
   });
 
@@ -411,11 +421,10 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     expect(projectSelect).toHaveValue('pj-default');
     await userEvent.selectOptions(projectSelect, 'pj-2');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
-    await waitFor(() =>
-      expect(fetchImpl).toHaveBeenLastCalledWith(
-        '/api/teams/tm-1/sessions',
-        expect.objectContaining({ json: { source: 1, projectId: 'pj-2', providerId: 'pv-1' } }),
-      ),
+    // W-NEW-05：创建成功后 load('') 刷新列表——末次调用变为刷新 GET（POST 已在先前行断言）
+    expect(fetchImpl).toHaveBeenCalledWith(
+      '/api/teams/tm-1/sessions',
+      expect.objectContaining({ json: { source: 1, projectId: 'pj-2', providerId: 'pv-1' } }),
     );
   });
 });
