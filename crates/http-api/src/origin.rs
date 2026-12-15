@@ -1,5 +1,7 @@
 //! Host/Origin 白名单中间件（§4.3 桌面 solo 安全模型）。
-//! 内嵌模式：Host 必须 127.0.0.1/localhost/[::1] 且不得携带外部 Origin（防 DNS rebinding）。
+//! 内嵌模式：Host 必须 127.0.0.1/localhost/[::1]；Origin 须环回**或**命中
+//! ADK_ALLOWED_ORIGINS 显式注入表（QA-DEF-P2-06：局域网 B/S 访问口，全等匹配，
+//! 默认未注入 = 仅环回不回退）（防 DNS rebinding）。
 //! 服务器模式：Origin 存在时必须在 allowed_origins（环回硬编码除外）；CORS 由 tower-http CorsLayer 挂载。
 //! 审查 I-1：host 一律按**全等**比较——前缀式 starts_with 会被 `127.0.0.1.evil.com`
 //! 绕过（DNS rebinding 下守卫失效）；端口任意（解析后剥离），IPv6 字面量整体比较。
@@ -84,10 +86,15 @@ pub async fn origin_guard(State(state): State<AppState>, req: Request, next: Nex
         if !is_loopback_host(host_of_authority(&host)) {
             return forbidden("host 不在环回白名单");
         }
-        if let Some(o) = &origin
-            && !origin_host(o).is_some_and(is_loopback_host)
-        {
-            return forbidden("origin 不在环回白名单");
+        if let Some(o) = &origin {
+            let loopback = origin_host(o).is_some_and(is_loopback_host);
+            // QA-DEF-P2-06（owner 手机端实测拦）：环回硬编码追加**显式注入**的额外
+            // origin（ADK_ALLOWED_ORIGINS，全等，server 模式同源语义）——局域网 B/S
+            // 访问口（手机经 http://<局域网IP>:5173）。默认 env 未设 = 白名单仍仅环回，
+            // 安全面不回退；注入即运营者显式动作，与 server 模式同一信任级。
+            if !loopback && !state.allowed_origins.contains(o) {
+                return forbidden("origin 不在环回白名单");
+            }
         }
     } else if let Some(o) = &origin {
         // 服务器模式：环回硬编码同改 host 全等（审查 I-1 前缀绕过族），其余精确命中白名单

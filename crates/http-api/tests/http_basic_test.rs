@@ -311,6 +311,38 @@ async fn embedded_mode_rejects_external_origin() {
     );
 }
 
+// ---- QA-DEF-P2-06：内嵌模式显式注入额外 origin（ADK_ALLOWED_ORIGINS 同源语义）----
+
+/// 内嵌模式 + 显式注入局域网 origin（全等）→ 放行（owner 手机端 http://<LAN>:5173 格）
+#[tokio::test]
+async fn embedded_allows_explicit_extra_origin() {
+    let mut st = state().await;
+    st.set_embedded(true);
+    st.set_allowed_origins(vec!["http://192.168.3.172:5173".into()]);
+    let resp = guard(
+        st,
+        Some("127.0.0.1:3000"),
+        Some("http://192.168.3.172:5173"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "显式注入 origin 全等放行");
+}
+
+/// 注入表全等语义：同 host 异端口不命中 → 仍拒（审查 I-1 同族）
+#[tokio::test]
+async fn embedded_extra_origin_requires_exact_match() {
+    let mut st = state().await;
+    st.set_embedded(true);
+    st.set_allowed_origins(vec!["http://192.168.3.172:5173".into()]);
+    let resp = guard(
+        st,
+        Some("127.0.0.1:3000"),
+        Some("http://192.168.3.172:5174"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "异端口不命中仍拒");
+}
+
 // ---- 审查 I-1/M-2：Origin/Host 前缀绕过族与 IPv6 字面量 ----
 
 #[tokio::test]
