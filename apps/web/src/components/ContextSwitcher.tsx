@@ -56,14 +56,25 @@ export function ContextSwitcher() {
         value={currentTeam?.id ?? undefined}
         onChange={switchTo}
         suffixIcon={<ChevronDown />}
-        // 触发器换皮：主文案=团队名，副文案=租户名小字灰阶（废除斜杠拼串）
+        // 触发器换皮（P2-13 极简收口）：主文案=团队名；租户名副行仅多租户时显示
+        // （单租户租户名无信息量——owner 裁定「一行干净的默认团队」）
         labelRender={({ value }) => {
+          const multiTenant = me.tenants.length > 1;
+          if (typeof value === 'string' && value.startsWith('tenant:')) {
+            const t = me.tenants.find((x) => x.id === value.slice('tenant:'.length));
+            return (
+              <span className="sb-ws-pill-label">
+                <span className="sb-ws-name">{t?.name ?? '选择工作区'}</span>
+                {multiTenant && t != null ? <span className="sb-ws-tenant">当前租户</span> : null}
+              </span>
+            );
+          }
           const team = me.teams.find((tm) => tm.id === value);
           const tenant = team != null ? me.tenants.find((t) => t.id === team.tenantId) : currentTenant;
           return (
             <span className="sb-ws-pill-label">
               <span className="sb-ws-name">{team?.name ?? '选择工作区'}</span>
-              <span className="sb-ws-tenant">{tenant?.name ?? ''}</span>
+              {multiTenant && tenant != null ? <span className="sb-ws-tenant">{tenant.name}</span> : null}
             </span>
           );
         }}

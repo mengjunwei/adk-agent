@@ -107,9 +107,9 @@ describe('ContextSwitcher（批5-3 单一工作区下拉）', () => {
     await setupMe(meFixture());
     render(withProvider(<ContextSwitcher />));
     expect(switcherSelector()).not.toBeNull();
-    // P2-13 pill 形态：主文案=团队名，副文案=租户名（斜杠拼串退役）
+    // P2-13 pill 形态 + 极简收口：单租户只显团队名一行（租户副行隐藏）
     expect(triggerText()).toContain('团队一');
-    expect(triggerText()).toContain('租户一');
+    expect(triggerText()).not.toContain('租户一');
   });
 
   it('跨租户切换：无团队租户可选（切租户），切回跟随团队恢复', async () => {
