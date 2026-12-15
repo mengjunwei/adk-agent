@@ -546,6 +546,26 @@ export class ApiClient {
     return this.httpFetch(`/api/teams/${teamId}/providers/${id}`, { method: 'DELETE', json: {} });
   }
 
+  /** 供应商绑定会话清单（QA-DEF-P2-09 删除影响面——契约提案：
+   * GET /api/teams/:teamId/providers/:id/bound-sessions →
+   * Array<{ id, title, lastActiveAt }>，按团队 + provider 可见性过滤（Backend 实现口径）。 */
+  listProviderBoundSessions(
+    teamId: string,
+    id: string,
+  ): Promise<Array<{ id: string; title: string; lastActiveAt: string }>> {
+    return this.httpFetch(`/api/teams/${teamId}/providers/${id}/bound-sessions`);
+  }
+
+  /** 项目绑定会话清单（QA-DEF-P2-10 删除影响面——契约提案，同供应商款：
+   * GET /api/teams/:teamId/projects/:id/bound-sessions →
+   * Array<{ id, title, lastActiveAt }>，按团队 + 可见性过滤（Backend 实现口径）。 */
+  listProjectBoundSessions(
+    teamId: string,
+    id: string,
+  ): Promise<Array<{ id: string; title: string; lastActiveAt: string }>> {
+    return this.httpFetch(`/api/teams/${teamId}/projects/${id}/bound-sessions`);
+  }
+
   /** 连通性探针（ProbeResult：ok/message/models——可达模型清单）。 */
   probeProvider(teamId: string, id: string): Promise<ProbeResult> {
     return this.httpFetch(`/api/teams/${teamId}/providers/${id}/probe`, { json: {} });

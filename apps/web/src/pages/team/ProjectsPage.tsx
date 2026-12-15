@@ -5,7 +5,7 @@
 // 门控：project:read / project:manage。恢复端点后端 V1 未提供——如实不做恢复操作。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Empty, Form, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Collapse, Empty, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { ProjectDto } from '@/api/types';
@@ -33,6 +33,10 @@ export function ProjectsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [renaming, setRenaming] = useState<ProjectDto | null>(null);
   const [archiving, setArchiving] = useState<ProjectDto | null>(null);
+  // 删除影响面（QA-DEF-P2-10）：null = 统计中；数组 = 绑定会话清单（空数组 = 无绑定）
+  const [archivingBindings, setArchivingBindings] = useState<
+    Array<{ id: string; title: string; lastActiveAt: string }> | null
+  >(null);
 
   const load = useCallback(() => {
     if (!teamId) return;
@@ -117,10 +121,18 @@ export function ProjectsPage() {
                 type="text"
                 size="small"
                 danger
-                title="归档"
-                aria-label="归档"
+                title="删除"
+                aria-label="删除"
                 icon={<Icon name="archive" size={15} />}
-                onClick={() => setArchiving(p)}
+                onClick={() => {
+                  setArchiving(p);
+                  setArchivingBindings(null);
+                  // 删除影响面统计（QA-DEF-P2-10）：失败降级为无计数基础确认（不阻塞删除）
+                  void client
+                    .listProjectBoundSessions(teamId!, p.id)
+                    .then(setArchivingBindings)
+                    .catch(() => setArchivingBindings([]));
+                }}
               />
             ) : null}
           </span>
@@ -174,7 +186,11 @@ export function ProjectsPage() {
     setSubmitting(true);
     try {
       await client.archiveProject(teamId, archiving.id);
-      msg.success(`项目「${archiving.name}」已归档`);
+      const bound = archivingBindings?.length ?? 0;
+      // QA-DEF-P2-10：删除语义（会话批量移入团队默认项目）——成功提示带影响数
+      msg.success(
+        `项目「${archiving.name}」已删除${bound > 0 ? `（${bound} 个会话已移入团队默认项目）` : ''}`,
+      );
       setArchiving(null);
       load();
     } catch (e: unknown) {
@@ -328,17 +344,53 @@ export function ProjectsPage() {
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
       <Modal
         open={archiving != null}
-        title="归档项目"
-        okText="确认归档"
+        title="删除项目"
+        okText="确认删除"
         cancelText="取消"
         okButtonProps={{ danger: true }}
         confirmLoading={submitting}
         onOk={() => void submitArchive()}
         onCancel={() => setArchiving(null)}
       >
-        <p className="text-sm leading-6 text-[var(--text)]">
-          {`归档「${archiving?.name}」？归档后新会话不可再选择该项目，已有会话不受影响（软删，可经「含已归档」查看）；默认项目不可归档。V1 未提供恢复端点。`}
-        </p>
+        <div className="space-y-2">
+          <p className="text-sm leading-6 text-[var(--text)]">
+            {`删除「${archiving?.name}」？默认项目不可删除。`}
+          </p>
+          {/* QA-DEF-P2-10 删除影响面：计数 + 可展开明细 + 透明告知（会话移入默认项目，不丢不拦） */}
+          {archivingBindings == null ? (
+            <p className="text-xs text-[var(--muted)]">正在统计绑定的会话…</p>
+          ) : archivingBindings.length > 0 ? (
+            <>
+              <Alert
+                type="warning"
+                showIcon
+                message={`该项目有 ${archivingBindings.length} 个会话`}
+                description="删除后这些会话将移入团队默认项目，可正常继续使用。"
+              />
+              <Collapse
+                size="small"
+                items={[
+                  {
+                    key: 'bound-list',
+                    label: `查看绑定会话明细（${archivingBindings.length}）`,
+                    children: (
+                      <div className="space-y-1">
+                        {archivingBindings.map((s) => (
+                          <div key={s.id} className="flex items-center justify-between gap-2 text-[13px]">
+                            <span className="truncate">{s.title.length > 0 ? s.title : '未命名会话'}</span>
+                            <span className="cell-muted shrink-0 font-mono text-xs">
+                              {formatTime(s.lastActiveAt)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ),
+                  },
+                ]}
+              />
+            </>
+          ) : null}
+        </div>
       </Modal>
     </div>
   );

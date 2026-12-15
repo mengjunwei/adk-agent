@@ -6,7 +6,7 @@
 // 批5-1 表单内原生 select/textarea/checkbox 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Collapse, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { GrantDto, ModelCapabilities, ModelDto, ProviderDto } from '@/api/types';
@@ -15,6 +15,7 @@ import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
+import { formatTime } from '@/utils/format';
 import { UserSelector } from '@/components/UserSelector';
 
 const PROTOCOL_LABEL: Record<number, string> = { 1: 'OpenAI 兼容', 2: 'Anthropic' };
@@ -52,6 +53,10 @@ export function ProvidersPage() {
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [removing, setRemoving] = useState<ProviderDto | null>(null);
+  // 删除影响面（QA-DEF-P2-09）：null = 统计中；数组 = 绑定会话清单（空数组 = 无绑定）
+  const [removingBindings, setRemovingBindings] = useState<
+    Array<{ id: string; title: string; lastActiveAt: string }> | null
+  >(null);
   const [probing, setProbing] = useState<string | null>(null);
   // 模型管理（批4b：tags 受控词表表单 + ModelUpsert；供应商维度隔离——只列 editing.id 的模型）
   const emptyModelForm: ModelForm = {
@@ -232,7 +237,15 @@ export function ProvidersPage() {
               title="删除"
               aria-label="删除"
               icon={<Icon name="trash" size={15} />}
-              onClick={() => setRemoving(p)}
+              onClick={() => {
+                setRemoving(p);
+                setRemovingBindings(null);
+                // 删除影响面统计（QA-DEF-P2-09）：失败降级为无计数基础确认（不阻塞删除）
+                void client
+                  .listProviderBoundSessions(teamId!, p.id)
+                  .then(setRemovingBindings)
+                  .catch(() => setRemovingBindings([]));
+              }}
             />
           </span>
         ) : (
@@ -434,7 +447,11 @@ export function ProvidersPage() {
     setSubmitting(true);
     try {
       await client.deleteProvider(teamId, removing.id);
-      msg.success(`供应商「${removing.name}」已删除`);
+      // QA-DEF-P2-09：成功提示带影响数（会话保留，运行时提示重选供应商）
+      const bound = removingBindings?.length ?? 0;
+      msg.success(
+        `供应商「${removing.name}」已删除${bound > 0 ? `（影响 ${bound} 个会话，运行时需重选供应商）` : ''}`,
+      );
       setRemoving(null);
       load();
     } catch (e: unknown) {
@@ -730,9 +747,45 @@ export function ProvidersPage() {
         onOk={() => void submitRemove()}
         onCancel={() => setRemoving(null)}
       >
-        <p className="text-sm leading-6 text-[var(--text)]">
-          {`删除「${removing?.name}」？其模型清单将随之不可用，依赖该供应商的会话需重新选择模型；不可恢复。`}
-        </p>
+        <div className="space-y-2">
+          <p className="text-sm leading-6 text-[var(--text)]">
+            {`删除「${removing?.name}」？其模型清单将随之清空，不可恢复。`}
+          </p>
+          {/* QA-DEF-P2-09 删除影响面：计数 + 可展开明细 + 透明告知（不拦不偷偷换绑） */}
+          {removingBindings == null ? (
+            <p className="text-xs text-[var(--muted)]">正在统计绑定的会话…</p>
+          ) : removingBindings.length > 0 ? (
+            <>
+              <Alert
+                type="warning"
+                showIcon
+                message={`该供应商被 ${removingBindings.length} 个会话绑定`}
+                description="删除后这些会话运行时会提示重新选择供应商（会话本身保留）。"
+              />
+              <Collapse
+                size="small"
+                items={[
+                  {
+                    key: 'bound-list',
+                    label: `查看绑定会话明细（${removingBindings.length}）`,
+                    children: (
+                      <div className="space-y-1">
+                        {removingBindings.map((s) => (
+                          <div key={s.id} className="flex items-center justify-between gap-2 text-[13px]">
+                            <span className="truncate">{s.title.length > 0 ? s.title : '未命名会话'}</span>
+                            <span className="cell-muted shrink-0 font-mono text-xs">
+                              {formatTime(s.lastActiveAt)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ),
+                  },
+                ]}
+              />
+            </>
+          ) : null}
+        </div>
       </Modal>
 
       {/* 批4b：模型管理弹窗（Tab 分区：清单/表单不同屏——QA-DEF-P2-05 观感修复；

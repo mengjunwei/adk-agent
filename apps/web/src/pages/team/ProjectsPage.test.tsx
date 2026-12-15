@@ -98,14 +98,23 @@ describe('ProjectsPage（FE3 · 团队强绑定）', () => {
     expect(await screen.findAllByText(/默认项目不可改名/)).not.toHaveLength(0);
   });
 
-  it('归档流：ConfirmDialog 确认后调 archiveProject（DELETE 软删），默认项目拒归档 toast 透出', async () => {
+  it('删除流：ConfirmDialog 确认后调 archiveProject（QA-DEF-P2-10 删除+迁移语义），默认项目拒删 toast 透出', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['project:read', 'project:manage', 'menu:projects'] }));
-    const archiveProject = vi.fn().mockRejectedValue(new Error('默认项目不可归档'));
-    renderPage({ ...baseClient(), archiveProject });
-    await waitFor(() => expect(screen.getAllByRole('button', { name: '归档' }).length).toBeGreaterThan(0));
-    await userEvent.click(screen.getAllByRole('button', { name: '归档' })[0]!);
-    await userEvent.click(screen.getByRole('button', { name: '确认归档' }));
+    const archiveProject = vi.fn().mockRejectedValue(new Error('默认项目不可删除'));
+    const listProjectBoundSessions = vi.fn().mockResolvedValue([
+      { id: 'bs-1', title: '迁移会话甲', lastActiveAt: '2026-12-14T08:00:00Z' },
+    ]);
+    renderPage({ ...baseClient(), archiveProject, listProjectBoundSessions });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    // QA-DEF-P2-10 影响面：计数 + 可展开明细 + 移入默认项目文案
+    expect(await screen.findByText('该项目有 1 个会话')).toBeInTheDocument();
+    expect(screen.getByText(/删除后这些会话将移入团队默认项目/)).toBeInTheDocument();
+    await userEvent.click(screen.getByText(/查看绑定会话明细/));
+    expect(screen.getByText('迁移会话甲')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(archiveProject).toHaveBeenCalledWith('tm-1', 'pj-1'));
-    expect(await screen.findAllByText(/默认项目不可归档/)).not.toHaveLength(0);
+    expect(await screen.findAllByText(/默认项目不可删除/)).not.toHaveLength(0);
+    expect(listProjectBoundSessions).toHaveBeenCalledWith('tm-1', 'pj-1');
   });
 });

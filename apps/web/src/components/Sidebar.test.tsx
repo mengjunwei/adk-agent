@@ -194,6 +194,54 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     expect(screen.getByText('聊天页')).toBeInTheDocument();
   });
 
+  it('QA-DEF-P2-11 行内重命名：回车确认发 PATCH（空格裁剪）', async () => {
+    const { fetchImpl } = makeSidebarFetch([
+      { items: [{ id: 's-1', title: '旧标题', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
+    ]);
+    renderSidebar(fetchImpl);
+    await waitFor(() => expect(screen.getByRole('button', { name: '重命名 旧标题' })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '重命名 旧标题' }));
+    const input = screen.getByLabelText('重命名会话') as HTMLInputElement;
+    expect(input.value).toBe('旧标题');
+    await userEvent.type(input, '新标题');
+    await userEvent.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(fetchImpl).toHaveBeenCalledWith(
+        '/api/sessions/s-1',
+        expect.objectContaining({ method: 'PATCH', json: { title: '旧标题新标题' } }),
+      ),
+    );
+  });
+
+  it('QA-DEF-P2-11 行删除：确认弹窗后发 DELETE', async () => {
+    const { fetchImpl } = makeSidebarFetch([
+      { items: [{ id: 's-1', title: '待删会话', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
+    ]);
+    renderSidebar(fetchImpl);
+    await waitFor(() => expect(screen.getByRole('button', { name: '删除 待删会话' })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '删除 待删会话' }));
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() =>
+      expect(fetchImpl).toHaveBeenCalledWith(
+        '/api/sessions/s-1',
+        expect.objectContaining({ method: 'DELETE' }),
+      ),
+    );
+    expect(screen.queryByRole('button', { name: '确认删除' })).toBeNull();
+  });
+
+  it('QA-DEF-P2-11 权限代理：无 session:create 码行操作不渲染', async () => {
+    const { fetchImpl } = makeSidebarFetch([
+      { items: [{ id: 's-1', title: '只读会话', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
+    ]);
+    // 覆写 beforeEach 的授权装载：查看者（无 session:create 码）→ 行操作不渲染
+    await setupMe(makeMeFixture({ teamPerms: ['menu:projects'] }));
+    renderSidebar(fetchImpl);
+    await waitFor(() => expect(screen.getByText('只读会话')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /重命名/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /删除/ })).toBeNull();
+  });
+
   it('页面导航：页脚账户入口跳账户页（批5-3 清理后唯一账户入口）', async () => {
     const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
     renderSidebar(fetchImpl);
@@ -291,7 +339,8 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     expect(screen.getByText('未分组')).toBeInTheDocument();
     expect(screen.getByText('默认项目会话').closest('.sb-pgroup')).toBeTruthy();
     // 折叠交互：点组头收起组体（会话行隐藏），再点展开
-    const head = screen.getByRole('button', { name: /默认项目/ });
+    // （组头名精确匹配——行操作 aria 含会话标题「默认项目会话」，正则会撞名）
+    const head = screen.getByRole('button', { name: '默认项目1' });
     await userEvent.click(head);
     expect(screen.queryByText('默认项目会话')).toBeNull();
     await userEvent.click(head);

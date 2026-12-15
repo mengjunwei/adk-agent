@@ -7,6 +7,8 @@ import { ContextSwitcher } from '@/components/ContextSwitcher';
 import { usePerm } from '@/auth/meStore';
 import { visibleMenus, type MenuNode } from '@/menus';
 import { Modal, Button } from 'antd';
+import { Icon } from './feIcons';
+import { msg } from '@/feedback';
 import { useTheme } from '@/theme';
 
 // 批5-3 续（参照 cortex 会话列表）：大页 100 条供项目分组预览，「加载更多」游标续拉保留
@@ -184,6 +186,11 @@ export function AppSidebar(props: {
   const [creating, setCreating] = useState(false);
   // 新建会话防陈旧回包：请求序号取回时校验
   const createSeq = useRef(0);
+  // QA-DEF-P2-11 会话行操作：行内重命名 + 删除确认（属主/管理员——前端以
+  // session:create 码作按钮显隐代理，后端 require_write/require_delete 实闸）
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [removingSession, setRemovingSession] = useState<SessionDto | null>(null);
 
   // 当前会话 id：/sessions/:id 与 /sessions/:id/settings 都高亮所属会话行
   const activeMatch = location.pathname.match(/^\/sessions\/([^/]+)/);
@@ -314,6 +321,32 @@ export function AppSidebar(props: {
   const openSession = (id: string) => {
     navigate(`/sessions/${id}`);
     onCloseDrawer();
+  };
+
+  // QA-DEF-P2-11：行内重命名（回车确认/Esc 取消；空标题落「未命名会话」回退渲染）
+  const confirmRename = async (s: SessionDto) => {
+    try {
+      await client.httpFetch(`/api/sessions/${s.id}`, { method: 'PATCH', json: { title: renameDraft.trim() } });
+      msg.success('会话已重命名');
+      setRenamingId(null);
+      load(cursor);
+    } catch (e: unknown) {
+      msg.error(e instanceof Error ? e.message : '重命名失败');
+    }
+  };
+  // QA-DEF-P2-11：物理删除（确认弹窗后）；删当前打开会话跳回会话总览
+  const doDeleteSession = async () => {
+    if (!removingSession) return;
+    const wasActive = removingSession.id === activeId;
+    try {
+      await client.httpFetch(`/api/sessions/${removingSession.id}`, { method: 'DELETE', json: {} });
+      msg.success(`会话「${removingSession.title.length > 0 ? removingSession.title : '未命名会话'}」已删除`);
+      setRemovingSession(null);
+      load(cursor);
+      if (wasActive) navigate('/');
+    } catch (e: unknown) {
+      msg.error(e instanceof Error ? e.message : '删除会话失败');
+    }
   };
 
   const navHomeActive = location.pathname === '/';
@@ -455,23 +488,65 @@ export function AppSidebar(props: {
                     ) : (
                       g.sessions.map((s) => {
                         const active = s.id === activeId;
+                        const editing = renamingId === s.id;
                         return (
-                          <a
-                            key={s.id}
-                            href={`#/sessions/${s.id}`}
-                            className={`sb-session${active ? ' active' : ''}`}
-                            title={s.title.length > 0 ? s.title : '未命名会话'}
-                            data-testid="sidebar-session"
-                            data-active={active ? 'true' : 'false'}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              openSession(s.id);
-                            }}
-                          >
-                            <span className={`sb-dot${active ? ' on' : ''}`} aria-hidden="true" />
-                            <span className="sb-session-title">{s.title.length > 0 ? s.title : '未命名会话'}</span>
-                            <span className="sb-session-time">{formatSideTime(s.lastActiveAt)}</span>
-                          </a>
+                          <div key={s.id} className="sb-session-wrap">
+                            {editing ? (
+                              <input
+                                className="form-control sb-rename-input"
+                                autoFocus
+                                value={renameDraft}
+                                aria-label="重命名会话"
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') void confirmRename(s);
+                                  if (e.key === 'Escape') setRenamingId(null);
+                                }}
+                              />
+                            ) : (
+                              <a
+                                href={`#/sessions/${s.id}`}
+                                className={`sb-session${active ? ' active' : ''}`}
+                                title={s.title.length > 0 ? s.title : '未命名会话'}
+                                data-testid="sidebar-session"
+                                data-active={active ? 'true' : 'false'}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  openSession(s.id);
+                                }}
+                              >
+                                <span className={`sb-dot${active ? ' on' : ''}`} aria-hidden="true" />
+                                <span className="sb-session-title">{s.title.length > 0 ? s.title : '未命名会话'}</span>
+                                <span className="sb-session-time">{formatSideTime(s.lastActiveAt)}</span>
+                              </a>
+                            )}
+                            {/* QA-DEF-P2-11 行操作（悬停显隐；查看者无 session:create 码不渲染） */}
+                            {canCreateSession && !editing ? (
+                              <span className="sb-row-actions">
+                                <button
+                                  type="button"
+                                  className="sb-row-btn"
+                                  title="重命名"
+                                  aria-label={`重命名 ${s.title.length > 0 ? s.title : '未命名会话'}`}
+                                  onClick={() => {
+                                    setRenamingId(s.id);
+                                    setRenameDraft(s.title);
+                                  }}
+                                >
+                                  <Icon name="pencil" size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sb-row-btn"
+                                  title="删除"
+                                  aria-label={`删除 ${s.title.length > 0 ? s.title : '未命名会话'}`}
+                                  onClick={() => setRemovingSession(s)}
+                                >
+                                  <Icon name="trash" size={13} />
+                                </button>
+                              </span>
+                            ) : null}
+                          </div>
                         );
                       })
                     )}
@@ -543,6 +618,21 @@ export function AppSidebar(props: {
             </select>
           </div>
         </div>
+      </Modal>
+
+      {/* QA-DEF-P2-11：会话删除确认（物理清除，无级联面；删当前打开会话跳回总览） */}
+      <Modal
+        open={removingSession != null}
+        title="删除会话"
+        okText="确认删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        onOk={() => void doDeleteSession()}
+        onCancel={() => setRemovingSession(null)}
+      >
+        <p className="text-sm leading-6 text-[var(--text)]">
+          {`删除会话「${removingSession && removingSession.title.length > 0 ? removingSession.title : '未命名会话'}」？该操作不可恢复。`}
+        </p>
       </Modal>
 
       {/* 页脚：主题切换（自聊天页顶栏迁移）+ 账户入口 */}

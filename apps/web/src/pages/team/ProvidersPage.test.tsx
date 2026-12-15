@@ -208,10 +208,50 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     expect(await screen.findAllByText(/已创建/)).not.toHaveLength(0);
   });
 
-  it('删除流：ConfirmDialog 确认后调 deleteProvider', async () => {
+  it('删除流：ConfirmDialog 确认后调 deleteProvider（影响面统计失败降级，无 unhandled）', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
     const deleteProvider = vi.fn().mockResolvedValue(undefined);
-    renderPage({ ...baseClient(), deleteProvider });
+    renderPage({
+      ...baseClient(),
+      deleteProvider,
+      listProviderBoundSessions: vi.fn().mockRejectedValue(new Error('统计端点不可用')),
+    });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteProvider).toHaveBeenCalledWith('tm-1', 'pv-1'));
+  });
+
+  it('批5-3 删除影响面：绑定会话计数+可展开明细+新文案（QA-DEF-P2-09）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const deleteProvider = vi.fn().mockResolvedValue(undefined);
+    const listProviderBoundSessions = vi.fn().mockResolvedValue([
+      { id: 'bs-1', title: '绑定会话甲', lastActiveAt: '2026-12-14T08:00:00Z' },
+      { id: 'bs-2', title: '绑定会话乙', lastActiveAt: '2026-12-13T08:00:00Z' },
+    ]);
+    renderPage({ ...baseClient(), deleteProvider, listProviderBoundSessions });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    // 透明告知：计数文案 + 可展开明细（cortex 分组同理——看清影响面再删）
+    expect(await screen.findByText('该供应商被 2 个会话绑定')).toBeInTheDocument();
+    await userEvent.click(screen.getByText(/查看绑定会话明细/));
+    expect(screen.getByText('绑定会话甲')).toBeInTheDocument();
+    expect(screen.getByText('绑定会话乙')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteProvider).toHaveBeenCalledWith('tm-1', 'pv-1'));
+    // 成功提示带影响数
+    expect(await screen.findAllByText(/影响 2 个会话/)).not.toHaveLength(0);
+    expect(listProviderBoundSessions).toHaveBeenCalledWith('tm-1', 'pv-1');
+  });
+
+  it('删除影响面统计失败：降级为基础确认（不阻塞删除）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
+    const deleteProvider = vi.fn().mockResolvedValue(undefined);
+    renderPage({
+      ...baseClient(),
+      deleteProvider,
+      listProviderBoundSessions: vi.fn().mockRejectedValue(new Error('endpoint 未上线')),
+    });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));

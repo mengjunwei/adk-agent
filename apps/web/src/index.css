@@ -2666,3 +2666,40 @@ html[data-theme='dark'] .form-control:focus {
 .provider-form .ant-form-item:last-child {
   margin-bottom: 0;
 }
+
+/* QA-DEF-P2-11：侧栏会话行操作（悬停显隐——重命名/删除；查看者无码不渲染） */
+.sb-session-wrap {
+  position: relative;
+}
+.sb-row-actions {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: none;
+  gap: 2px;
+}
+.sb-session-wrap:hover .sb-row-actions {
+  display: flex;
+}
+.sb-session-wrap:hover .sb-session-time {
+  visibility: hidden;
+}
+.sb-row-btn {
+  cursor: pointer;
+  background: none;
+  border: none;
+  color: var(--muted);
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+}
+.sb-row-btn:hover {
+  color: var(--text-h);
+  background: rgba(148, 163, 184, 0.12);
+}
+.sb-rename-input {
+  width: 100%;
+  font-size: 13px;
+}
