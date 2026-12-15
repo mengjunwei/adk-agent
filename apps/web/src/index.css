@@ -2613,3 +2613,48 @@ html[data-theme='dark'] .form-control:focus {
   color: var(--muted);
   font-size: 12px;
 }
+
+/* ═══ 批5-3 续：侧栏会话轨道按项目分组（组头/折叠/计数/当前组高亮） ═══ */
+.sb-pgroup {
+  margin: 2px 0;
+}
+.sb-pgroup-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 14px 4px;
+  cursor: pointer;
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: left;
+}
+.sb-pgroup-head:hover {
+  color: var(--text-h);
+}
+.sb-pgroup-head.active {
+  color: var(--accent);
+}
+.sb-pgroup-caret {
+  width: 12px;
+  font-size: 10px;
+  line-height: 1;
+}
+.sb-pgroup-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.sb-pgroup-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  opacity: 0.75;
+}
+.sb-pgroup-body .sb-session {
+  padding-left: 26px;
+}

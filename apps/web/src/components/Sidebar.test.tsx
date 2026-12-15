@@ -112,7 +112,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByText('重构认证模块')).toBeInTheDocument());
     expect(screen.getByText('写部署文档')).toBeInTheDocument();
-    expect(fetchImpl).toHaveBeenCalledWith('/api/teams/tm-1/sessions?before=&limit=20', expect.anything());
+    expect(fetchImpl).toHaveBeenCalledWith('/api/teams/tm-1/sessions?before=&limit=100', expect.anything());
     // 行形态：sb-session 语言（dot + 标题 + mono 时间）
     const row = screen.getByText('重构认证模块').closest('a');
     expect(row?.className).toContain('sb-session');
@@ -160,7 +160,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await userEvent.click(screen.getByRole('button', { name: '加载更多' }));
     await waitFor(() => expect(screen.getByText('第二页')).toBeInTheDocument());
     expect(fetchImpl).toHaveBeenLastCalledWith(
-      '/api/teams/tm-1/sessions?before=1&limit=20',
+      '/api/teams/tm-1/sessions?before=1&limit=100',
       expect.anything(),
     );
   });
@@ -248,7 +248,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await setupMe(makeMeFixture({ teamPerms: [] }));
     const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
     renderSidebar(fetchImpl);
-    await waitFor(() => expect(fetchImpl).toHaveBeenCalledWith('/api/teams/tm-1/sessions?before=&limit=20', expect.anything()));
+    await waitFor(() => expect(fetchImpl).toHaveBeenCalledWith('/api/teams/tm-1/sessions?before=&limit=100', expect.anything()));
     expect(await screen.findByText('暂无会话，点击上方新建')).toBeInTheDocument();
     const newBtn = screen.getByRole('button', { name: '新建会话' });
     expect(newBtn).toBeDisabled();
@@ -274,24 +274,30 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
 
   // ── FE3：项目过滤与必选项目选择器 ──
 
-  it('项目过滤下拉：切档携带 project_id 重拉，过滤态空列表呈现项目级空态', async () => {
-    const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
+  it('批5-3 会话按项目分组：组头=项目名+计数+折叠，未 projectId 行落未分组兜底', async () => {
+    const { fetchImpl } = makeSidebarFetch([
+      {
+        items: [
+          { id: 's-1', title: '默认项目会话', projectId: 'pj-default', lastActiveAt: '2026-11-22T08:00:00Z' },
+          { id: 's-2', title: '异项目会话', lastActiveAt: '2026-11-21T08:00:00Z' },
+        ],
+        nextCursor: null,
+      },
+    ]);
     renderSidebar(fetchImpl);
-    await waitFor(() => expect(screen.getByLabelText('按项目过滤会话')).toBeInTheDocument());
-    await userEvent.selectOptions(screen.getByLabelText('按项目过滤会话'), 'pj-default');
-    await waitFor(() =>
-      expect(fetchImpl).toHaveBeenCalledWith(
-        '/api/teams/tm-1/sessions?project_id=pj-default&before=&limit=20',
-        expect.anything(),
-      ),
-    );
-    // R-c：过滤无匹配 → 空列表（项目级空态文案，非 3002）
-    try {
-      await screen.findByText('该项目暂无会话', {}, { timeout: 3000 });
-    } catch {
-      screen.debug(undefined, 4000);
-      throw new Error('DEBUG: 项目空态未渲染');
-    }
+    await waitFor(() => expect(screen.getByText('默认项目会话')).toBeInTheDocument());
+    // 组头：项目名（PROJECTS_FIXTURE pj-default）+ 计数；未 projectId 的行落「未分组」兜底组
+    expect(screen.getByText('默认项目')).toBeInTheDocument();
+    expect(screen.getByText('未分组')).toBeInTheDocument();
+    expect(screen.getByText('默认项目会话').closest('.sb-pgroup')).toBeTruthy();
+    // 折叠交互：点组头收起组体（会话行隐藏），再点展开
+    const head = screen.getByRole('button', { name: /默认项目/ });
+    await userEvent.click(head);
+    expect(screen.queryByText('默认项目会话')).toBeNull();
+    await userEvent.click(head);
+    expect(screen.getByText('默认项目会话')).toBeInTheDocument();
+    // 项目过滤下拉已由分区承担退役（旧锚点不再存在）
+    expect(screen.queryByLabelText('按项目过滤会话')).toBeNull();
   });
 
   it('多项目新建：弹窗预选默认项目，切换选择后 projectId 随 body 上行', async () => {
