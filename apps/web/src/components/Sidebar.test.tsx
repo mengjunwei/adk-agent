@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Outlet, Route, Routes } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -240,6 +240,38 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await waitFor(() => expect(screen.getByText('只读会话')).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: /重命名/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /删除/ })).toBeNull();
+  });
+
+  it('W-NEW-01 单飞闸：在途创建请求挂起时二次点击不再触发（一条点击只走一条路径）', async () => {
+    // 1 项目 + 2 供应商 → 弹窗路径；首次 POST 挂起（永不解析）模拟 W-NEW-01 场景
+    const postCalls: Array<{ path: string; method?: string }> = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: { method?: string }) => {
+      const path = typeof input === 'string' ? input : String(input);
+      const method = init?.method ?? 'GET';
+      if (path.includes('/providers')) return jsonResponse(PROVIDERS_FIXTURE.map((p, i) => (i === 0 ? { ...p, id: 'pv-2' } : p)));
+      if (path.includes('/projects')) return jsonResponse(PROJECTS_FIXTURE.concat([{ id: 'pj-2', tenantId: 't-1', teamId: 'tm-1', name: 'E2E演示项目', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' }]));
+      if (method === 'POST') {
+        postCalls.push({ path, method });
+        return new Promise<Response>(() => {}); // 挂起不回包（W-NEW-01 复现场景）
+      }
+      return jsonResponse({ items: [], nextCursor: null });
+    }) as unknown as typeof fetch;
+    renderSidebar(fetchImpl);
+    await waitFor(() => expect(screen.getAllByText('新建会话').length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByText('新建会话')[0]!);
+    // 弹窗路径：弹窗开启、零请求（入口校验通过但创建尚未发起）
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(postCalls.length).toBe(0);
+    // 侧栏钮在弹窗开着时禁用（单飞闸：不可能再触发第二条路径）
+    expect(screen.getByRole('button', { name: '新建会话' })).toBeDisabled();
+    // 弹窗内发起创建（POST 挂起 → creating=true → 创建钮 loading+disabled 单飞锁死）
+    // （loading 态按钮可访问名带 loading 前缀——用 /创建/ 正则定位）
+    const createBtn = within(screen.getByRole('dialog')).getByRole('button', { name: /创建/ });
+    await userEvent.click(createBtn);
+    await waitFor(() => expect(postCalls.length).toBe(1));
+    expect(createBtn).toBeDisabled();
+    // 挂起期间二次点击不可达（按钮禁用=单飞闸本身），postCalls 恒 1
+    expect(postCalls.length).toBe(1);
   });
 
   it('页面导航：页脚账户入口跳账户页（批5-3 清理后唯一账户入口）', async () => {

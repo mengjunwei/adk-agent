@@ -191,6 +191,9 @@ export function AppSidebar(props: {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [removingSession, setRemovingSession] = useState<SessionDto | null>(null);
+  // W-NEW-01 根因修复：creating（在途锁）与 createModalOpen（弹窗开关）解耦——
+  // 原「一态两义」致弹窗开着时侧栏钮误显「创建中…」禁用（QA 观测的挂起假象）
+  const [createModalOpen, setCreateModalOpen] = useState(false);
 
   // 当前会话 id：/sessions/:id 与 /sessions/:id/settings 都高亮所属会话行
   const activeMatch = location.pathname.match(/^\/sessions\/([^/]+)/);
@@ -278,6 +281,8 @@ export function AppSidebar(props: {
   // 多项目开选择弹窗（预选默认项目）；projectId 缺失 → 422、无效/异团队 → 404（R-b）
   const openCreate = () => {
     if (!teamId || !canCreateSession) return;
+    // W-NEW-01 单飞闸：在途请求或弹窗开着时，再次点击直接忽略（一条点击只走一条路径）
+    if (creating || createModalOpen) return;
     // 批4b 必选语义前置校验：无启用供应商 → 引导先配置（方案 A，非假播种）
     if ((enabledProviders.length ?? 0) === 0) {
       setLoadError('团队未配置模型供应商，请先在「模型供应商」页配置');
@@ -297,11 +302,12 @@ export function AppSidebar(props: {
     }
     setCreateProjectId(defaultProject?.id ?? projects![0]!.id);
     setCreateProviderId(enabledProviders[0]?.id ?? '');
-    setCreating(true);
+    setCreateModalOpen(true);
   };
 
   const doCreate = async (projectId: string, providerId: string) => {
-    if (!teamId) return;
+    // W-NEW-01 单飞闸：在途即拒（弹窗创建钮 loading 态 + 直建路径共用本守卫）
+    if (!teamId || creating) return;
     setCreating(true);
     const seq = ++createSeq.current;
     try {
@@ -403,7 +409,7 @@ export function AppSidebar(props: {
                 ? '新建会话'
                 : undefined
         }
-        disabled={creating || !teamId || !canCreateSession}
+        disabled={creating || createModalOpen || !teamId || !canCreateSession}
         onClick={openCreate}
       >
         <PlusIcon />
@@ -577,14 +583,18 @@ export function AppSidebar(props: {
       {/* FE3/批4b：新建会话双必选（供应商 + 项目）——单项目单供应商零选择负担直建，
           多项时经本弹窗（供应商预选首个启用项、项目预选默认项目，均无「不挂」空项） */}
       <Modal
-        open={creating && ((projects?.length ?? 0) > 1 || enabledProviders.length > 1)}
+        open={createModalOpen}
         title="新建会话"
         destroyOnHidden
-        onCancel={() => setCreating(false)}
+        onCancel={() => {
+          setCreateModalOpen(false);
+          setCreating(false);
+        }}
         footer={
           <Button
             type="primary"
-            disabled={!createProjectId || !createProviderId}
+            loading={creating}
+            disabled={!createProjectId || !createProviderId || creating}
             onClick={() => void doCreate(createProjectId, createProviderId)}
           >
             创建
