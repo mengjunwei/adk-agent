@@ -753,6 +753,20 @@ async fn global_aggregate_lists_across_member_teams() {
             .any(|s| s["teamId"].as_str() == Some(team_b.to_string().as_str())),
         "聚合含 B 团队会话：{items:?}"
     );
+    // 聚合 providers：含 B 团队供应商（行 teamId 标注——gv1 轮冒烟抓到的
+    // 漏注册缺口，本断言为回归锚）
+    let (st, body) = send(&app, Method::GET, "/api/providers", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK, "聚合 providers 200");
+    let prov_items = body["data"]["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        prov_items
+            .iter()
+            .any(|p| p["teamId"].as_str() == Some(team_b.to_string().as_str())),
+        "聚合含 B 团队供应商：{prov_items:?}"
+    );
     // 聚合 projects：含 B 团队项目（行内 teamId 标注）
     let (st, body) = send(&app, Method::GET, "/api/projects", Some(&token), None).await;
     assert_eq!(st, StatusCode::OK, "聚合 projects 200");

@@ -168,6 +168,10 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         .route("/api/files/{id}", get(routes::uploads::get_file))
         // 模型域（provider:manage 门控；api_key 信封加密入库，响应只回尾 5 位）
         .route(
+            "/api/providers",
+            get(routes::providers::list_providers_aggregate),
+        )
+        .route(
             "/api/teams/{team_id}/providers",
             get(routes::providers::list_providers).post(routes::providers::create_provider),
         )

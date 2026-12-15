@@ -240,3 +240,9 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **契约适配**：tenant_team_routes_test old_paths_are_gone 契约更新（/api/sessions GET 以 GLOBALVIEW 聚合语义回归，移出 404 断言清单；POST 保持 405/404 只读守护）。
 - **回归**：projects_route_test global_aggregate_lists_across_member_teams（双团队种子 → 聚合 sessions/projects 含 B 团队行 → mine_only 口径 → POST 405 守护）。
 - **自证（直读）**：FMT=0 / CLIPPY=0 / http-api 族 **138/0**。
+
+## GLOBALVIEW 二期补丁：providers 聚合路由漏注册（DevOps gv2 冒烟实锤→已修，20261215-220214 落盘）
+
+- **漏注册实锤**：list_providers_aggregate 86 行实现在库但 lib.rs 未挂路由行（skills/mcp 两行已挂，providers 漏）——我的回归例只锚了 sessions/projects GET，未锚 providers GET，盲区被 gv2 冒烟抓到。回归锚已补（聚合 providers 含 B 团队行断言）。
+- **修复**：lib.rs 挂 GET /api/providers = list_providers_aggregate；old_paths 契约同步（/api/providers GET+POST 移出 404 断言清单，POST 走 405 只读守护）。
+- **自证（直读）**：FMT=0 / CLIPPY=0 / http-api 族 **138/0**（含补锚后的 global_aggregate 全链）。

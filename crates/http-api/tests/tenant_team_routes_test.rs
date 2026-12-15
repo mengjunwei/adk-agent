@@ -307,7 +307,6 @@ async fn old_paths_are_gone() {
         // /api/skills GET 已随 QA-DEF-P3-GLOBALVIEW（owner 裁定：跨团队聚合视图，
         // 二期含 skill/mcp）以**新语义**回归（聚合列表，脱离团队前缀），移出本
         // 断言清单；POST 仍 404/405（聚合只读）
-        "/api/providers",
         "/api/models",
         "/api/uploads",
         "/api/users",
@@ -319,9 +318,9 @@ async fn old_paths_are_gone() {
         "/api/approval-rules",
         "/api/schedules",
         "/api/audit-logs",
-        // 子路径族（原路由表存在过的 {id} 形态一并断言）
-        "/api/providers/p-id",
-        "/api/providers/p-id/probe",
+        // 子路径族（原路由表存在过的 {id} 形态一并断言）——/api/providers{,/probe}
+        // 随 GLOBALVIEW 聚合回归移出（GET 聚合列表上线）
+        "/api/models/m-id",
         "/api/models/m-id",
         "/api/mcp-servers/m-id",
         "/api/mcp-servers/m-id/probe",
@@ -337,8 +336,9 @@ async fn old_paths_are_gone() {
         assert_eq!(status, StatusCode::NOT_FOUND, "旧路径 {path} 应 404");
     }
     // 列表+新建双形态：POST 旧列表路径同样不复存在（不做双路径）——
-    // /api/sessions GET 已回归为 GLOBALVIEW 聚合列表（只读），POST 保持 404
-    for path in ["/api/providers", "/api/uploads", "/api/users"] {
+    // /api/sessions、/api/providers GET 已回归为 GLOBALVIEW 聚合列表（只读），
+    // POST 保持 405（路径已注册、方法未开放）
+    for path in ["/api/uploads", "/api/users"] {
         let (status, _) = send(
             &app,
             Method::POST,
