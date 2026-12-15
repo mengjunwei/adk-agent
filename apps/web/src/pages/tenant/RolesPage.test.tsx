@@ -171,6 +171,8 @@ describe('RolesPage', () => {
       },
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '复制为新角色' }).length).toBeGreaterThan(0));
+    // 偶发家族收编（第 8 点位补漏）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getAllByRole('button', { name: '复制为新角色' })[0]!);
     // 创建弹窗打开且预填：名称=原名（副本）、代码空、scope 保持 1
     expect(screen.getByLabelText('角色代码')).toHaveValue('');
