@@ -175,3 +175,10 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **根因注**：原「删除」实为软归档（archived_at 落列，行不消失）——「未分组」的真机制 = 前端分组 join 的项目清单默认不含已归档行；搬移到默认项目后 join 恒有归属。
 - **回归**：projects_route_test 新例（清单 2 条 → 归档 movedSessions=2 → 会话存活且 projectId=默认项目 → 清单搬空）+ 既有 lifecycle 三处契约适配（新回执形态 / 自愈默认项目在列 / 含归档列表两行）。CLIPPY=0 / 六 crate 族 **290/0**。
 - **冻结确认已回 DevOps**：Backend 面（P2-09 + P2-10）全量落树，起轮即可。
+
+## QA-DEF-P2-11 会话行级直达物理删除 + 权限面补齐（20261215-110658 落盘）
+
+- **实现**：DELETE /api/sessions/{id}?purge=true 直达物理清除（跳过两段式归档相；默认无参语义保留不动——PM 指令「两段式接口保留」口径）；门控 require_delete 不变（属主 ∨ session:manage_any）。
+- **回归新例**（http_flow_test session_purge_direct_and_rename_delete_permissions）：①查看者 purge 他人 403 ②查看者改名他人 403（改名路由权限面补齐）③属主改名 200+GET 回显 ④属主 purge 一格删净（GET 随即 404=物理清除非归档）⑤purge 幽灵 id 404。
+- **自证（直读）**：FMT=0 / CLIPPY=0 / 六 crate 族 291/0（http_flow 21 含新例）。
+- **提交流程**：本面在 DevOps def07 后合并轮（P2-09/P2-10）判定授权之后落树——单独一轮验证后显式路径提交（sessions.rs + http_flow_test.rs + selfcert 增补）。

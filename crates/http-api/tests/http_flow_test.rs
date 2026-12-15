@@ -1326,6 +1326,156 @@ async fn cross_owner_session_read_and_update_denied() {
     assert_eq!(resp.status(), StatusCode::OK, "属主读自己的会话放行");
 }
 
+/// P2-11 测试前置：属主建会话（返回会话 id）。
+async fn mk_owned_session(
+    app: &axum::Router,
+    token: &str,
+    team: uuid::Uuid,
+    project: uuid::Uuid,
+    provider: uuid::Uuid,
+    title: &str,
+) -> String {
+    let resp = send(
+        app,
+        json_req(
+            Method::POST,
+            &format!("/api/teams/{team}/sessions"),
+            Some(token),
+            format!(r#"{{"title":"{title}","projectId":"{project}","providerId":"{provider}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前置会话 {title} 创建");
+    let json = body_json(resp, 65536).await;
+    json["data"]["id"].as_str().unwrap_or_default().to_string()
+}
+
+// ---- QA-DEF-P2-11：会话行级直达物理删除 + 改名/删除权限面 ----
+
+/// purge 直达物理删除：属主一格删净（GET 随即 404）；查看者 purge 他人会话 403；
+/// 改名权限面：属主 PATCH title 生效、查看者 PATCH 他人 403；purge 不存在的会话 404
+#[tokio::test]
+async fn session_purge_direct_and_rename_delete_permissions() {
+    let (st, tenant, team_var) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
+    let alice = seed_plain_user(&st, tenant, "alice-pg").await;
+    let bob = seed_plain_user(&st, tenant, "bob-pg").await;
+    let provider =
+        db_entities::fixtures::seed_provider(st.db.conn(), tenant, team_var, alice).await;
+    let project = db_entities::fixtures::seed_project(st.db.conn(), tenant, team_var, alice).await;
+    let alice_token = format!("Bearer {}", sign_access_token(alice));
+    let bob_token = format!("Bearer {}", sign_access_token(bob));
+    let sid_a = mk_owned_session(
+        &app,
+        &alice_token,
+        team_var,
+        project,
+        provider,
+        "alice 待物理删",
+    )
+    .await;
+    let sid_b = mk_owned_session(
+        &app,
+        &alice_token,
+        team_var,
+        project,
+        provider,
+        "alice 改名会话",
+    )
+    .await;
+    // ① 查看者 purge 他人会话 → 403（删除域 require_delete：editor/查看者不含）
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/sessions/{sid_a}?purge=true"),
+            Some(&bob_token),
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "查看者 purge 他人必须 403"
+    );
+    // ② 查看者改名他人会话 → 403（改名路由权限面补齐）
+    let resp = send(
+        &app,
+        json_req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid_b}"),
+            Some(&bob_token),
+            r#"{"title":"越权改名"}"#.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "查看者改名他人必须 403"
+    );
+    // ③ 属主改名自己会话 → 200 + GET 回显新标题
+    let resp = send(
+        &app,
+        json_req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid_b}"),
+            Some(&alice_token),
+            r#"{"title":"改名后的标题"}"#.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "属主改名 200");
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/sessions/{sid_b}"),
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    let json = body_json(resp, 65536).await;
+    assert_eq!(
+        json["data"]["title"].as_str(),
+        Some("改名后的标题"),
+        "改名回显：{json}"
+    );
+    // ④ 属主 purge 直达物理删除：一格删净（非两段式）——GET 随即 404
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/sessions/{sid_a}?purge=true"),
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "purge 直达 200");
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/sessions/{sid_a}"),
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "物理清除后 GET 404");
+    // ⑤ purge 不存在的会话 → 404 语义不变
+    let ghost = uuid::Uuid::now_v7();
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/sessions/{ghost}?purge=true"),
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "purge 幽灵 id 404");
+}
+
 /// 非 owner 读他人上传文件（files 代理读，artifacts.read 归属校验）→ 403。
 #[tokio::test]
 async fn cross_owner_file_proxy_read_denied() {

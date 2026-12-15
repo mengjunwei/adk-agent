@@ -343,10 +343,19 @@ pub async fn patch(
 }
 
 /// 两段式删除：未归档→archive（幂等）；已归档→purge 物理清除。
+#[derive(serde::Deserialize, Default)]
+pub struct DeleteQuery {
+    /// QA-DEF-P2-11：true = **直达物理清除**（一次调用彻底删，跳过两段式归档相）——
+    /// 侧栏行级「删除」按钮口径（产品未上线无历史包袱；两段式默认语义保留不动）。
+    #[serde(default)]
+    pub purge: bool,
+}
+
 pub async fn delete(
     State(state): State<AppState>,
     crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
+    axum::extract::Query(q): axum::extract::Query<DeleteQuery>,
 ) -> Response {
     let sctx = match load_session_ctx(&state, &p, id).await {
         Ok(c) => c,
@@ -356,10 +365,17 @@ pub async fn delete(
     if let Err(resp) = sctx.require_delete() {
         return resp;
     }
-    let result = match state.sessions.get(sctx.tenant_id, id).await {
-        Ok(dto) if dto.archived_at.is_none() => state.sessions.archive(sctx.tenant_id, id).await,
-        Ok(_) => state.sessions.purge(sctx.tenant_id, id).await,
-        Err(e) => Err(e),
+    let result = if q.purge {
+        // 直达物理清除（QA-DEF-P2-11）：属主/管理员一格删净
+        state.sessions.purge(sctx.tenant_id, id).await
+    } else {
+        match state.sessions.get(sctx.tenant_id, id).await {
+            Ok(dto) if dto.archived_at.is_none() => {
+                state.sessions.archive(sctx.tenant_id, id).await
+            }
+            Ok(_) => state.sessions.purge(sctx.tenant_id, id).await,
+            Err(e) => Err(e),
+        }
     };
     match result {
         Ok(()) => ok_json(serde_json::json!({})),
