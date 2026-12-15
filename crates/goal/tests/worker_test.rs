@@ -329,6 +329,36 @@ async fn ensure_session(rig: &Rig, session_id: &str) {
     }
 }
 
+/// QA-DEF-P2-13④：subagent 域 run（session_id = `subagent-{uuid}` 前缀形态，
+/// host enqueue 口径）认领执行前剥前缀落业务会话——曾因 SessionId 严格 UUID
+/// 解析「认领即炸 ×24」永远排队（W-OWNER-02）。
+#[tokio::test]
+async fn subagent_prefixed_session_run_executes() {
+    let rig = Rig::new([ScriptedResponse::text("子任务完成")]).await;
+    let child = uuid::Uuid::now_v7().to_string();
+    let prefixed = format!("subagent-{child}");
+    // 业务会话按**剥前缀形态**预建（生产 DbSessionService 对 subagent- 前缀
+    // session_id 摘前缀落业务行——run 行携带前缀键，worker 认领后剥回业务 UUID）
+    ensure_session(&rig, &child).await;
+    let run_id = enqueue_run(&rig, &prefixed, "前缀形态任务").await;
+    // 驱动一次 claim（测试手工驱动口径；生产由 goal worker 循环认领）
+    let worker = make_worker(&rig, fast_cfg("worker-prefixed"));
+    match worker
+        .claim_once(&tokio_util::sync::CancellationToken::new())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => panic!("队列非空应 claim 到 run"),
+        Err(e) => panic!("claim_once 失败：{e}"),
+    }
+    let record = match rig.store.get(&run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => panic!("run {run_id} 应存在"),
+        Err(e) => panic!("store.get 失败：{} {}", e.code, e.message),
+    };
+    assert_state(Some(record), &run_id, RunState::Completed);
+}
+
 /// 入队一条带绑定会话的 run（input = {"text": text}），返回 run_id。
 async fn enqueue_run(rig: &Rig, session_id: &str, text: &str) -> String {
     enqueue_with_input(rig, session_id, json!({ "text": text })).await

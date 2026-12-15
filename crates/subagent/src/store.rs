@@ -189,6 +189,24 @@ impl LaunchStore {
             .map_err(sql_err)
     }
 
+    /// 父会话 settings.providerId 读取（QA-DEF-P2-13① 供应商继承事实源：wire
+    /// settings JSON 与业务列同值——列 NOT NULL 恒有值；悬空历史引用原样返回，
+    /// 子会话同悬空由解析链显式报错兜底）。
+    pub async fn session_provider(&self, tenant: Uuid, session: Uuid) -> AppResult<Option<Uuid>> {
+        let row = self
+            .conn()
+            .query_one_raw(build_stmt(
+                self.backend(),
+                "SELECT provider_id FROM sessions WHERE id = {0} AND tenant_id = {1} LIMIT 1",
+                &[Value::Uuid(Some(session)), Value::Uuid(Some(tenant))],
+            ))
+            .await
+            .map_err(sql_err)?;
+        row.map(|r| r.try_get::<Uuid>("", "provider_id"))
+            .transpose()
+            .map_err(sql_err)
+    }
+
     /// 列 created_at 早于 cutoff 的登记行（Task 5 孤儿 sweeper 清理窗口查询——
     /// SQL 侧时间过滤替代全表遍历，登记行无界增长下避免拉全量；删前仍逐行 runs
     /// 复核，runs 非空的行保留）。

@@ -1553,3 +1553,93 @@ async fn start_strips_cost_cap_for_unpriced_models() {
         "调用数上限保留（预算仍有非成本约束）"
     );
 }
+
+// ---- QA-DEF-P2-13①：fresh 子会话继承父会话供应商绑定 ----
+
+/// 父会话行绑定**第二个**供应商（旧盲选 first_team_provider 恒命中首个）——
+/// spawn 后子会话行业务列应继承父绑定的第二个（继承语义 > id 序盲选）
+#[tokio::test]
+async fn spawn_inherits_parent_provider_binding() {
+    let fx = fixture().await;
+    // 第二供应商（区别于夹具首供应商 host-provider——旧盲选恒命中首个）
+    let second = Uuid::now_v7();
+    let second_sql = sea_orm::Statement::from_sql_and_values(
+        fx.db.backend(),
+        "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, \
+         api_key_enc, key_suffix, enabled, owner_user_id, visibility) \
+         VALUES (?, ?, ?, 'second-provider', 1, 'https://second.invalid/v1', NULL, NULL, 1, ?, 1)",
+        [
+            sea_orm::Value::Uuid(Some(second)),
+            sea_orm::Value::Uuid(Some(fx.tenant)),
+            sea_orm::Value::Uuid(Some(uid(TEAM))),
+            sea_orm::Value::Uuid(Some(fx.user)),
+        ],
+    );
+    if let Err(e) = fx.db.conn().execute_raw(second_sql).await {
+        panic!("第二供应商种子失败：{e}");
+    }
+    // 项目行 + 父会话行（sessions.project_id NOT NULL FK 父行；父绑第二供应商）
+    let project = Uuid::now_v7();
+    for (sql, values) in [
+        (
+            "INSERT INTO projects (id, tenant_id, team_id, name, created_by, archived_at, \
+             created_at, updated_at) VALUES (?, ?, ?, 'inh-project', ?, NULL, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(project)),
+                sea_orm::Value::Uuid(Some(fx.tenant)),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(fx.user)),
+                sea_orm::Value::ChronoDateTimeUtc(Some(chrono::Utc::now())),
+                sea_orm::Value::ChronoDateTimeUtc(Some(chrono::Utc::now())),
+            ],
+        ),
+        (
+            "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, \
+             project_id, provider_id, source, last_active_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 2, ?, ?, 1, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(fx.parent_session)),
+                sea_orm::Value::Uuid(Some(fx.tenant)),
+                sea_orm::Value::Uuid(Some(fx.user)),
+                sea_orm::Value::Uuid(Some(uid(TEAM))),
+                sea_orm::Value::Uuid(Some(project)),
+                sea_orm::Value::Uuid(Some(second)),
+                sea_orm::Value::SmallInt(Some(1)),
+                sea_orm::Value::ChronoDateTimeUtc(Some(chrono::Utc::now())),
+                sea_orm::Value::ChronoDateTimeUtc(Some(chrono::Utc::now())),
+                sea_orm::Value::ChronoDateTimeUtc(Some(chrono::Utc::now())),
+            ],
+        ),
+    ] {
+        let stmt = sea_orm::Statement::from_sql_and_values(fx.db.backend(), sql, values);
+        if let Err(e) = fx.db.conn().execute_raw(stmt).await {
+            panic!("父会话/项目种子失败：{e}");
+        }
+    }
+    let _ = must_adk(
+        fx.host.start(start_req(&fx, "继承任务", "k-inherit")).await,
+        "spawn 应成功",
+    );
+    // 子会话业务行（id != 父）provider 应继承 = 第二供应商（sqlite uuid 列为
+    // BLOB 形态：字符串字面量 SQL 比较恒失配——全量拉取后 Rust 侧过滤）
+    let all = fx
+        .db
+        .conn()
+        .query_all_raw(sea_orm::Statement::from_string(
+            fx.db.backend(),
+            "SELECT id, provider_id FROM sessions;".to_string(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("子会话查询失败：{e}"));
+    let rows: Vec<(Uuid, Uuid)> = all
+        .iter()
+        .filter_map(|r| {
+            let id = r.try_get::<Uuid>("", "id").ok()?;
+            let provider = r.try_get::<Uuid>("", "provider_id").ok()?;
+            (id != fx.parent_session && provider == second).then_some((id, provider))
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "恰一个子会话行继承第二供应商");
+    assert_ne!(rows[0].0, fx.parent_session, "子行非父行");
+    let _ = rows[0].1;
+}

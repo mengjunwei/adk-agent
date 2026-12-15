@@ -195,3 +195,11 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **子会话实拍**：4 个 source=3 子会话 provider=**本地CC代理**（127.0.0.1:15721 空上游）events=0（模型调用从未回包）；父会话 01a277bf=cccccc（434 events，正常出话）。
 - **根因链**：fresh 子会话不继承父 settings.providerId → session-store create 走 first_team_provider 兜底（id 升序）→ 命中最早的 本地CC代理（空上游）→ 子 run 模型调用连接上 cc 代理后无响应（LLM 客户端 idle 上限远大于 lease TTL）→ lease 到期重试 ×3 → failed；UI 端 launch 状态停在「配对中/等待中」。
 - **修复方向三件**：①owner 即时解法=把父会话供应商切 cccccc 后重派（或给 本地CC代理 配真实上游）；②子代理 provider 继承语义（fresh 也应继承父绑定——PM 产品裁定）；③LLM 客户端显式超时硬化（idle ≤ lease TTL，让真错误先于租约过期浮出）。
+
+## QA-DEF-P2-13 四项裁定修复落树（20261215-141541 落盘）
+
+- **① 继承语义**：subagent spawn ensure_session 注入 `PROVIDER_STATE_KEY` = 父会话列值（LaunchStore.session_provider 新 helper 读列——恒有值 NOT NULL；悬空历史引用同继承，运行期解析链显式报错兜底）；spawn 路径不再落 first_team_provider 盲选（session-store 其余路径兜底保留——goal 无人值守链不受影响）。回归：host_test spawn_inherits_parent_provider_binding（父绑第二供应商，旧盲选恒命中首个——继承命中父绑定的那个）。
+- **③ LLM 显式超时**：factory.rs `LLM_HTTP_TIMEOUTS = connect 10s / idle 20s` 双分支（OpenAI 兼容 + Anthropic）with_timeouts——双双小于 goal 租约 TTL 默认 30s，上游无响应以真错误浮出不掩盖；流式 token 间隙远小于 idle。
+- **④ 契约统一（claim 侧剥前缀）**：goal/worker.rs 认领执行前 `strip_prefix("subagent-")` 落业务会话 UUID（host enqueue 保持 `subagent-{id}` 框架键口径——RunFilter 索引路径零改动）；worker_test subagent_prefixed_session_run_executes（前缀形态 run 认领→Completed 全链，业务会话按剥前缀形态预建=生产 DbSessionService 同款语义）。
+- **⑤ 状态透传**：record.status 派生自最新 run（框架 record_json 实时读 run state）——④ 修复后不再有「重试窗口期假排队」，终态即时可见；launch 表无 status 列（派生形态），无后端残余面。
+- **自证（直读）**：FMT=0 / CLIPPY=0（八 crate --all-targets）/ 族测试 --no-fail-fast **441/0**（goal worker 前缀新例 + subagent 继承新例 + 既有全量）。

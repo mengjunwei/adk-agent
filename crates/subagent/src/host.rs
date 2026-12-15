@@ -313,6 +313,25 @@ impl PlatformSubagentHost {
         session_id: &str,
     ) -> adk_core::Result<()> {
         let mut state = HashMap::new();
+        // QA-DEF-P2-13①（owner 定案：跑腿用爹的资源）：子会话**继承父会话的供应商
+        // 绑定**——fresh 不继承曾盲选 first_team_provider 命中上游已死的最早供应商
+        // （W-OWNER-02 事故根因）。继承事实源 = 父会话列值（settings JSON 同值）；
+        // 父绑定悬空 → 子会话同悬空（运行期解析链显式报错点名重选——显式失败哲学
+        // 一致）；列恒 NOT NULL 恒有值，spawn 路径不再落 first_team_provider 盲选。
+        if let (Ok(tenant), Ok(parent_uuid)) = (
+            Uuid::parse_str(&parent.app_name),
+            Uuid::parse_str(&parent.session_id),
+        ) && let Some(provider_id) = self
+            .launches
+            .session_provider(tenant, parent_uuid)
+            .await
+            .map_err(store_adk)?
+        {
+            state.insert(
+                session_store::PROVIDER_STATE_KEY.to_string(),
+                json!(provider_id.to_string()),
+            );
+        }
         if let (Ok(tenant), Ok(parent_session)) = (
             Uuid::parse_str(&parent.app_name),
             Uuid::parse_str(&parent.session_id),

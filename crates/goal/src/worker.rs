@@ -797,6 +797,15 @@ impl GoalWorker {
                 return Err(AppError::Invalid(format!("run user_id 非法：{error}")));
             }
         };
+        // QA-DEF-P2-13④（W-OWNER-02 定案）：subagent 域入队的 run 携带
+        // `subagent-{uuid}` 会话键（框架子代理 spawn 形态，host.rs launch
+        // session_id 口径）——goal worker 认领执行前剥前缀落到业务会话 UUID
+        // （子会话业务行即真实可执行实体；ensure_session/runner 解析同键）。
+        // 非前缀形态原样保留（goal/scheduler 自有 run 契约不变）。
+        let session_id = session_id
+            .strip_prefix("subagent-")
+            .map(str::to_string)
+            .unwrap_or(session_id);
         let session = match SessionId::try_from(session_id.as_str()) {
             Ok(id) => id,
             Err(error) => {

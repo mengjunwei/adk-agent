@@ -1,5 +1,12 @@
 //! ResolvedModel → adk_model provider 构造（唯一接口 adk_core::Llm）。
 use std::sync::Arc;
+use std::time::Duration;
+
+/// LLM HTTP 显式超时（QA-DEF-P2-13③）：connect/idle 双双小于 goal worker 租约
+/// TTL 默认值（30s）——上游无响应在租约过期前以真错误浮出，不被「租约耗尽」
+/// 掩盖；流式生成 token 间隙远小于 idle，正常生成不受影响。
+const LLM_HTTP_TIMEOUTS: adk_model::HttpTimeouts =
+    adk_model::HttpTimeouts::new(Duration::from_secs(10), Duration::from_secs(20));
 
 use adk_core::Llm;
 use util::{AppError, AppResult};
@@ -24,7 +31,14 @@ impl ProviderFactory {
                 let cfg =
                     adk_model::OpenAICompatibleConfig::new(m.api_key.clone(), m.model_key.clone())
                         .with_base_url(m.base_url.clone());
-                let client = adk_model::OpenAICompatible::new(cfg).map_err(map_adk)?;
+                let client = adk_model::OpenAICompatible::new(cfg)
+                    .map_err(map_adk)?
+                    // HTTP 显式超时（QA-DEF-P2-13③）：上游无响应必须以真错误浮出，
+                    // 不许挂到 goal worker 租约过期（默认 30s）被「租约耗尽」掩盖——
+                    // connect 10s / idle 20s 双双小于租约 TTL（glm 流式 token 间隙
+                    // 远小于 20s，正常生成不受影响）。
+                    .with_timeouts(LLM_HTTP_TIMEOUTS)
+                    .map_err(map_adk)?;
                 Ok(Arc::new(client))
             }
             ProviderProtocol::Anthropic => {
@@ -46,6 +60,10 @@ impl ProviderFactory {
                     cfg = cfg.with_max_tokens(m.max_output);
                 }
                 let client = adk_model::AnthropicClient::new(cfg)
+                    .map_err(map_adk)?
+                    // HTTP 显式超时（QA-DEF-P2-13③，同 OpenAI 分支：connect 10s /
+                    // idle 20s < goal 租约 TTL 30s，上游无响应以真错误浮出）
+                    .with_timeouts(LLM_HTTP_TIMEOUTS)
                     .map_err(map_adk)?
                     // 兼容 Bearer 型网关（Claude Code 生态 ANTHROPIC_AUTH_TOKEN 口径、
                     // cc 类代理）：request_adapter 追加 Authorization: Bearer（SDK 的
