@@ -88,6 +88,8 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
       probeMcpServer,
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '探测连通性' }).length).toBeGreaterThan(0));
+    // 批5-3 偶发家族加固（p208d 记账第 3 例）：等 Table loading 遮罩退场（ant-spin-blur 期间 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getAllByRole('button', { name: '探测连通性' })[0]!);
     await waitFor(() => expect(probeMcpServer).toHaveBeenCalledWith('tm-1', 'mc-1'));
     expect(await screen.findAllByText(/探测完成/)).not.toHaveLength(0);
@@ -101,6 +103,8 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
       deleteMcpServer,
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
+    // 批5-3 偶发家族加固：同探测流（Table loading 遮罩退场后再点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteMcpServer).toHaveBeenCalledWith('tm-1', 'mc-1'));
