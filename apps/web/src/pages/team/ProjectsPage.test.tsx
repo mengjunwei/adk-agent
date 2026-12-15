@@ -98,23 +98,33 @@ describe('ProjectsPage（FE3 · 团队强绑定）', () => {
     expect(await screen.findAllByText(/默认项目不可改名/)).not.toHaveLength(0);
   });
 
-  it('删除流：ConfirmDialog 确认后调 archiveProject（QA-DEF-P2-10 删除+迁移语义），默认项目拒删 toast 透出', async () => {
+  it('删除流：ConfirmDialog 确认后调 archiveProject（QA-DEF-P2-10 删除+迁移语义），影响面计数+明细呈现', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['project:read', 'project:manage', 'menu:projects'] }));
-    const archiveProject = vi.fn().mockRejectedValue(new Error('默认项目不可删除'));
+    const archiveProject = vi.fn().mockResolvedValue({
+      project: PROJECTS[1],
+      movedSessions: [{ id: 'bs-1', title: '迁移会话甲', lastActiveAt: '2026-12-14T08:00:00Z' }],
+    });
     const listProjectBoundSessions = vi.fn().mockResolvedValue([
       { id: 'bs-1', title: '迁移会话甲', lastActiveAt: '2026-12-14T08:00:00Z' },
     ]);
     renderPage({ ...baseClient(), archiveProject, listProjectBoundSessions });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    // W-NEW-02：默认项目行删除钮禁用 + tooltip 说明（前端禁用态先于后端拦截）
+    const delBtns = screen.getAllByRole('button', { name: '删除' });
+    const disabledBtn = delBtns.find((b) => (b as HTMLButtonElement).disabled);
+    expect(disabledBtn).toBeTruthy();
+    expect(disabledBtn).toHaveAttribute('title', '默认项目不可删除');
+    // 删除非默认行（官网重构）
+    await userEvent.click(delBtns.find((b) => !(b as HTMLButtonElement).disabled) ?? delBtns[0]!);
     // QA-DEF-P2-10 影响面：计数 + 可展开明细 + 移入默认项目文案
     expect(await screen.findByText('该项目有 1 个会话')).toBeInTheDocument();
     expect(screen.getByText(/删除后这些会话将移入团队默认项目/)).toBeInTheDocument();
     await userEvent.click(screen.getByText(/查看绑定会话明细/));
     expect(screen.getByText('迁移会话甲')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
-    await waitFor(() => expect(archiveProject).toHaveBeenCalledWith('tm-1', 'pj-1'));
-    expect(await screen.findAllByText(/默认项目不可删除/)).not.toHaveLength(0);
-    expect(listProjectBoundSessions).toHaveBeenCalledWith('tm-1', 'pj-1');
+    await waitFor(() => expect(archiveProject).toHaveBeenCalledWith('tm-1', 'pj-2'));
+    // 成功提示带影响数（服务端确认口径 movedSessions）
+    expect(await screen.findAllByText(/1 个会话已移入团队默认项目/)).not.toHaveLength(0);
+    expect(listProjectBoundSessions).toHaveBeenCalledWith('tm-1', 'pj-2');
   });
 });

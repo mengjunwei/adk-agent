@@ -121,7 +121,8 @@ export function ProjectsPage() {
                 type="text"
                 size="small"
                 danger
-                title="删除"
+                disabled={p.name === '默认项目'}
+                title={p.name === '默认项目' ? '默认项目不可删除' : '删除'}
                 aria-label="删除"
                 icon={<Icon name="archive" size={15} />}
                 onClick={() => {
@@ -355,7 +356,7 @@ export function ProjectsPage() {
       >
         <div className="space-y-2">
           <p className="text-sm leading-6 text-[var(--text)]">
-            {`删除「${archiving?.name}」？默认项目不可删除。`}
+            {`删除「${archiving?.name}」？`}
           </p>
           {/* QA-DEF-P2-10 删除影响面：计数 + 可展开明细 + 透明告知（会话移入默认项目，不丢不拦） */}
           {archivingBindings == null ? (

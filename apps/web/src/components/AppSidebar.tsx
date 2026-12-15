@@ -305,14 +305,22 @@ export function AppSidebar(props: {
     setCreating(true);
     const seq = ++createSeq.current;
     try {
-      const created = await client.httpFetch<SessionDto>(`/api/teams/${teamId}/sessions`, {
-        json: { source: 1, projectId, providerId },
-      });
+      // W-NEW-01 防挂起守卫：15s 无回包即解锁按钮并明示报错（迟到回包由 seq 守卫忽略，不导航）
+      const created = await Promise.race([
+        client.httpFetch<SessionDto>(`/api/teams/${teamId}/sessions`, {
+          json: { source: 1, projectId, providerId },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('创建超时，请稍后重试')), 15000),
+        ),
+      ]);
       if (seq !== createSeq.current) return;
       navigate(`/sessions/${created.id}`);
       onCloseDrawer();
-    } catch {
-      setLoadError('新建会话失败，请稍后重试');
+    } catch (e: unknown) {
+      // 迟到异常（seq 已过期）静默返回，防止陈旧状态覆盖新一轮操作
+      if (seq !== createSeq.current) return;
+      setLoadError(e instanceof Error ? e.message : '新建会话失败，请稍后重试');
     } finally {
       if (seq === createSeq.current) setCreating(false);
     }
