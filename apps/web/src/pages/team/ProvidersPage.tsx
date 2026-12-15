@@ -6,13 +6,14 @@
 // 批5-1 表单内原生 select/textarea/checkbox 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Collapse, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Collapse, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { GrantDto, ModelCapabilities, ModelDto, ProviderDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
+import { EmptyState } from '@/components/EmptyState';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
@@ -687,32 +688,27 @@ export function ProvidersPage() {
             pagination={false}
             locale={{
               emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    <>
-                      <div className="text-sm font-semibold text-[var(--text-h)]">
-                        {keyword ? '没有匹配的供应商' : teamId ? '本团队暂无供应商' : '选择租户与团队后查看'}
-                      </div>
-                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
-                        {keyword
-                          ? '换个关键词试试'
-                          : teamId
-                            ? '点击右上角「新建供应商」接入模型服务；配置后本团队的模型清单即可在会话设置中选择'
-                            : '在顶部切换器选择租户与团队后管理本团队的模型供应商'}
-                      </div>
-                    </>
+                <EmptyState
+                  icon="building"
+                  variant={keyword ? 'no-match' : 'no-data'}
+                  title={keyword ? '没有匹配的供应商' : teamId ? '本团队暂无供应商' : '选择租户与团队后查看'}
+                  hint={
+                    keyword
+                      ? '换个关键词或调整筛选条件试试'
+                      : teamId
+                        ? '点击右上角「新建供应商」接入模型服务；配置后本团队的模型清单即可在会话设置中选择'
+                        : '在顶部切换器选择租户与团队后管理本团队的模型供应商'
                   }
-                >
-                  {!keyword && teamId ? (
-                    <RequirePerm code="provider:manage" scope="team">
-                      <Button type="primary" onClick={() => setCreating(true)}>
-                        新建供应商
-                      </Button>
-                    </RequirePerm>
-                  ) : null}
-                </Empty>
-              ),
+                  action={
+                    !keyword && teamId ? (
+                      <RequirePerm code="provider:manage" scope="team">
+                        <Button type="primary" onClick={() => setCreating(true)}>
+                          新建供应商
+                        </Button>
+                      </RequirePerm>
+                    ) : undefined
+                  }
+                />              ),
             }}
           />
         </div>

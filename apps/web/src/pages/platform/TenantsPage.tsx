@@ -4,12 +4,13 @@
 // 页面范式：Toolbar → Table（antd）→ Pagination（antd）→ Modal 表单（antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Empty, Form, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { TenantDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
+import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -144,29 +145,21 @@ export function TenantsPage() {
             pagination={false}
             locale={{
               emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    <>
-                      <div className="text-sm font-semibold text-[var(--text-h)]">
-                        {keyword ? '没有匹配的租户' : '暂无租户'}
-                      </div>
-                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
-                        {keyword
-                          ? '换个关键词试试，支持名称与 ID 模糊匹配'
-                          : '平台还没有任何租户；点击右上角「新建租户」创建第一个隔离域'}
-                      </div>
-                    </>
+                <EmptyState
+                  icon="building"
+                  variant={keyword ? 'no-match' : 'no-data'}
+                  title={keyword ? '没有匹配的租户' : '暂无租户'}
+                  hint={keyword ? '换个关键词或调整筛选条件试试' : '平台还没有任何租户；点击右上角「新建租户」创建第一个隔离域'}
+                  action={
+                    !keyword ? (
+                      <RequirePerm code="tenant:manage" scope="platform">
+                        <Button type="primary" onClick={() => setCreating(true)}>
+                          新建租户
+                        </Button>
+                      </RequirePerm>
+                    ) : undefined
                   }
-                >
-                  {!keyword ? (
-                    <RequirePerm code="tenant:manage" scope="platform">
-                      <Button type="primary" onClick={() => setCreating(true)}>
-                        新建租户
-                      </Button>
-                    </RequirePerm>
-                  ) : null}
-                </Empty>
+                />
               ),
             }}
           />

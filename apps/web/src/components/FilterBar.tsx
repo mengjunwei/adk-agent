@@ -26,7 +26,7 @@ export function FilterBar(props: {
         value={props.keyword}
         onChange={(e) => props.onKeywordChange(e.target.value)}
         placeholder={props.keywordPlaceholder}
-        style={{ width: 200 }}
+        style={{ width: 320 }}
       />
       <Select
         aria-label="按状态筛选"

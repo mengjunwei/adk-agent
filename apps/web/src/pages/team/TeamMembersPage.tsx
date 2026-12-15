@@ -5,13 +5,14 @@
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
+import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { UserSelector } from '@/components/UserSelector';
 import { msg } from '@/feedback';
@@ -254,27 +255,21 @@ export function TeamMembersPage() {
             pagination={false}
             locale={{
               emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    <>
-                      <div className="text-sm font-semibold text-[var(--text-h)]">
-                        {keyword ? '没有匹配的成员' : '暂无成员'}
-                      </div>
-                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
-                        {keyword ? '换个关键词试试' : '点击右上角「添加成员」把本租户已有成员拉入团队'}
-                      </div>
-                    </>
+                <EmptyState
+                  icon="users"
+                  variant={keyword ? 'no-match' : 'no-data'}
+                  title={keyword ? '没有匹配的成员' : '暂无成员'}
+                  hint={keyword ? '换个关键词或调整筛选条件试试' : '点击右上角「添加成员」把本租户已有成员拉入团队'}
+                  action={
+                    !keyword ? (
+                      <RequirePerm code="team:manage_members" scope="tenant">
+                        <Button type="primary" onClick={openAdd}>
+                          添加成员
+                        </Button>
+                      </RequirePerm>
+                    ) : undefined
                   }
-                >
-                  {!keyword ? (
-                    <RequirePerm code="team:manage_members" scope="team">
-                      <Button type="primary" onClick={openAdd}>
-                        添加成员
-                      </Button>
-                    </RequirePerm>
-                  ) : null}
-                </Empty>
+                />
               ),
             }}
           />

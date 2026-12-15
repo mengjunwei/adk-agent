@@ -6,13 +6,14 @@
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { MemberDto, RoleDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
+import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -246,29 +247,21 @@ export function TenantMembersPage() {
             pagination={false}
             locale={{
               emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    <>
-                      <div className="text-sm font-semibold text-[var(--text-h)]">
-                        {keyword ? '没有匹配的成员' : '暂无成员'}
-                      </div>
-                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
-                        {keyword
-                          ? '换个关键词试试'
-                          : '点击右上角「添加成员」；账号不存在时会自动建号（初始密码必填）'}
-                      </div>
-                    </>
+                <EmptyState
+                  icon="users"
+                  variant={keyword ? 'no-match' : 'no-data'}
+                  title={keyword ? '没有匹配的成员' : '暂无成员'}
+                  hint={keyword ? '换个关键词或调整筛选条件试试' : '点击右上角「添加成员」；账号不存在时会自动建号（初始密码必填）'}
+                  action={
+                    !keyword ? (
+                      <RequirePerm code="member:manage" scope="tenant">
+                        <Button type="primary" onClick={() => setAdding(true)}>
+                          添加成员
+                        </Button>
+                      </RequirePerm>
+                    ) : undefined
                   }
-                >
-                  {!keyword ? (
-                    <RequirePerm code="member:manage" scope="tenant">
-                      <Button type="primary" onClick={() => setAdding(true)}>
-                        添加成员
-                      </Button>
-                    </RequirePerm>
-                  ) : null}
-                </Empty>
+                />
               ),
             }}
           />

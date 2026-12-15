@@ -4,12 +4,13 @@
 // 门控：menu:teams；写操作 team:manage（scope tenant）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Empty, Form, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { TeamDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
+import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -219,29 +220,21 @@ export function TeamsPage() {
             pagination={false}
             locale={{
               emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    <>
-                      <div className="text-sm font-semibold text-[var(--text-h)]">
-                        {keyword ? '没有匹配的团队' : '暂无团队'}
-                      </div>
-                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
-                        {keyword
-                          ? '换个关键词试试'
-                          : '点击右上角「新建团队」创建第一个团队；团队成员与资源归属以团队为域'}
-                      </div>
-                    </>
+                <EmptyState
+                  icon="users"
+                  variant={keyword ? 'no-match' : 'no-data'}
+                  title={keyword ? '没有匹配的团队' : '暂无团队'}
+                  hint={keyword ? '换个关键词或调整筛选条件试试' : '点击右上角「新建团队」创建第一个团队；团队成员与资源归属以团队为域'}
+                  action={
+                    !keyword ? (
+                      <RequirePerm code="team:manage" scope="tenant">
+                        <Button type="primary" onClick={() => setCreating(true)}>
+                          新建团队
+                        </Button>
+                      </RequirePerm>
+                    ) : undefined
                   }
-                >
-                  {!keyword ? (
-                    <RequirePerm code="team:manage" scope="tenant">
-                      <Button type="primary" onClick={() => setCreating(true)}>
-                        新建团队
-                      </Button>
-                    </RequirePerm>
-                  ) : null}
-                </Empty>
+                />
               ),
             }}
           />

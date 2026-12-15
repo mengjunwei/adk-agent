@@ -6,13 +6,14 @@
 // 批5-1 表单内原生 textarea 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { SkillDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
+import { EmptyState } from '@/components/EmptyState';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
@@ -306,32 +307,27 @@ export function SkillsPage() {
             pagination={false}
             locale={{
               emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    <>
-                      <div className="text-sm font-semibold text-[var(--text-h)]">
-                        {keyword ? '没有匹配的 Skill' : teamId ? '本团队暂无 Skill' : '选择租户与团队后查看'}
-                      </div>
-                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
-                        {keyword
-                          ? '换个关键词试试'
-                          : teamId
-                            ? '点击右上角「新建 Skill」上传 .md 全文；同名 slug 在本团队内唯一，跨团队互不可见'
-                            : '在顶部切换器选择租户与团队后管理本团队的 Skill'}
-                      </div>
-                    </>
+                <EmptyState
+                  icon="file-text"
+                  variant={keyword ? 'no-match' : 'no-data'}
+                  title={keyword ? '没有匹配的 Skill' : teamId ? '本团队暂无 Skill' : '选择租户与团队后查看'}
+                  hint={
+                    keyword
+                      ? '换个关键词或调整筛选条件试试'
+                      : teamId
+                        ? '点击右上角「新建 Skill」上传 .md 全文；同名 slug 在本团队内唯一，跨团队互不可见'
+                        : '在顶部切换器选择租户与团队后管理本团队的 Skill 服务'
                   }
-                >
-                  {!keyword && teamId ? (
-                    <RequirePerm code="skill:manage" scope="team">
-                      <Button type="primary" onClick={() => setCreating(true)}>
-                        新建 Skill
-                      </Button>
-                    </RequirePerm>
-                  ) : null}
-                </Empty>
-              ),
+                  action={
+                    !keyword && teamId ? (
+                      <RequirePerm code="skill:manage" scope="team">
+                        <Button type="primary" onClick={() => setCreating(true)}>
+                          新建 Skill
+                        </Button>
+                      </RequirePerm>
+                    ) : undefined
+                  }
+                />              ),
             }}
           />
         </div>

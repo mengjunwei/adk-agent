@@ -5,12 +5,13 @@
 // 管理员保护——服务端消息透出。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Empty, Form, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { AccountDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
+import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -258,27 +259,21 @@ export function AccountsPage() {
             pagination={false}
             locale={{
               emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    <>
-                      <div className="text-sm font-semibold text-[var(--text-h)]">
-                        {keyword ? '没有匹配的账号' : '暂无账号'}
-                      </div>
-                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
-                        {keyword ? '换个关键词试试' : '点击右上角「新建账号」创建第一个平台账号'}
-                      </div>
-                    </>
+                <EmptyState
+                  icon="user"
+                  variant={keyword ? 'no-match' : 'no-data'}
+                  title={keyword ? '没有匹配的账号' : '暂无账号'}
+                  hint={keyword ? '换个关键词或调整筛选条件试试' : '点击右上角「新建账号」创建第一个平台账号'}
+                  action={
+                    !keyword ? (
+                      <RequirePerm code="user:manage" scope="platform">
+                        <Button type="primary" onClick={() => setCreating(true)}>
+                          新建账号
+                        </Button>
+                      </RequirePerm>
+                    ) : undefined
                   }
-                >
-                  {!keyword ? (
-                    <RequirePerm code="user:manage" scope="platform">
-                      <Button type="primary" onClick={() => setCreating(true)}>
-                        新建账号
-                      </Button>
-                    </RequirePerm>
-                  ) : null}
-                </Empty>
+                />
               ),
             }}
           />

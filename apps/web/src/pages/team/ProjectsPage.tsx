@@ -5,13 +5,14 @@
 // 门控：project:read / project:manage。恢复端点后端 V1 未提供——如实不做恢复操作。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Collapse, Empty, Form, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Collapse, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { ProjectDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
+import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -267,32 +268,27 @@ export function ProjectsPage() {
             pagination={false}
             locale={{
               emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    <>
-                      <div className="text-sm font-semibold text-[var(--text-h)]">
-                        {keyword ? '没有匹配的项目' : !teamId ? '选择租户与团队后查看' : showArchived ? '暂无项目（含归档）' : '本团队暂无项目'}
-                      </div>
-                      <div className="mt-1 max-w-[340px] text-xs leading-6 text-[var(--muted)]">
-                        {keyword
-                          ? '换个关键词试试'
-                          : teamId
-                            ? '会话新建时必须选择项目（必选语义）；每个团队自带「默认项目」兜底'
-                            : '在顶部切换器选择租户与团队后管理本团队的项目'}
-                      </div>
-                    </>
+                <EmptyState
+                  icon="archive"
+                  variant={keyword ? 'no-match' : 'no-data'}
+                  title={keyword ? '没有匹配的项目' : teamId ? '本团队暂无项目' : '选择租户与团队后查看'}
+                  hint={
+                    keyword
+                      ? '换个关键词或调整筛选条件试试'
+                      : teamId
+                        ? '会话新建时必须选择项目（必选语义）；每个团队自带「默认项目」兜底'
+                        : '在顶部切换器选择租户与团队后管理本团队的项目'
                   }
-                >
-                  {!keyword && teamId ? (
-                    <RequirePerm code="project:manage" scope="team">
-                      <Button type="primary" onClick={() => setCreating(true)}>
-                        新建项目
-                      </Button>
-                    </RequirePerm>
-                  ) : null}
-                </Empty>
-              ),
+                  action={
+                    !keyword && teamId ? (
+                      <RequirePerm code="project:manage" scope="team">
+                        <Button type="primary" onClick={() => setCreating(true)}>
+                          新建项目
+                        </Button>
+                      </RequirePerm>
+                    ) : undefined
+                  }
+                />              ),
             }}
           />
         </div>
