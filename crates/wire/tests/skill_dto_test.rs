@@ -8,6 +8,7 @@ use wire::{CAPABILITY_SKILL, PROTOCOL_VERSION, SkillDto};
 fn dto() -> SkillDto {
     SkillDto {
         id: "sk-1".into(),
+        team_id: "t-1".into(),
         slug: "repo-search".into(),
         version: Some("1.2.0".into()),
         description: "Search the repo fast".into(),

@@ -118,6 +118,7 @@ fn auth_model_mcp_upload_dtos_shape() {
     assert_eq!(j["capabilities"]["contextWindow"], 128000);
     let mcp = McpServerDto {
         id: "x-1".into(),
+        team_id: "t-1".into(),
         slug: "fs".into(),
         transport: 1,
         command: Some("npx".into()),

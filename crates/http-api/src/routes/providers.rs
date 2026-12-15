@@ -61,6 +61,90 @@ async fn provider_row_relation(
         .unwrap_or_default()
 }
 
+/// GET /api/providers（QA-DEF-P3-GLOBALVIEW 二期）：跨团队聚合列表——用户所在
+/// 团队集 × 行级可见性（TEAM ∨ own ∨ 团队 manage ∨ grant；member 谓词限定在
+/// 用户团队集内）。行内 teamId 标注归属（前端 join 团队名；单团队隐藏——owner
+/// 裁定数据驱动显隐）。写路径行级重估（PATCH/DELETE /api/providers/{id}）随二期
+/// 细化批次交付。
+#[derive(serde::Deserialize, Default)]
+pub struct AggregateProviderListQuery {
+    pub limit: Option<u64>,
+}
+
+pub async fn list_providers_aggregate(
+    State(state): State<AppState>,
+    crate::state::Auth(p): crate::state::Auth,
+    axum::extract::Query(q): axum::extract::Query<AggregateProviderListQuery>,
+) -> Response {
+    let (member_teams, manage_teams) = match crate::context::member_and_manage_teams(
+        &state,
+        p.user_id,
+        authz::perms::PROVIDER_MANAGE,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if member_teams.is_empty() {
+        return ok_json(wire::dto::Page::<wire::dto::ProviderDto> {
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    }
+    let rows = match db_entities::llm_providers::Entity::find()
+        .filter(db_entities::llm_providers::Column::TeamId.is_in(member_teams.clone()))
+        .all(state.db.conn())
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let mut items = Vec::with_capacity(rows.len());
+    for m in rows {
+        // 行级可见性（GLOBALVIEW 口径）：TEAM ∨ own ∨ 管理团队行 ∨ grant
+        let visible = m.visibility == db_entities::sessions::VISIBILITY_TEAM
+            || m.owner_user_id == p.user_id
+            || manage_teams.contains(&m.team_id)
+            || state
+                .authz
+                .user_relation(m.tenant_id, p.user_id, "provider", m.id)
+                .await
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+        if !visible {
+            continue;
+        }
+        let my_relation = if m.owner_user_id == p.user_id {
+            "owner".to_string()
+        } else {
+            state
+                .authz
+                .user_relation(m.tenant_id, p.user_id, "provider", m.id)
+                .await
+                .map(|g| g.map(|x| x.as_str().to_string()).unwrap_or_default())
+                .unwrap_or_default()
+        };
+        items.push(ProviderDto {
+            id: m.id.to_string(),
+            team_id: m.team_id.to_string(),
+            name: m.name,
+            protocol: i32::from(m.protocol),
+            base_url: m.base_url,
+            key_suffix: m.key_suffix.unwrap_or_default(),
+            enabled: m.enabled,
+            my_relation,
+            owner_user_id: m.owner_user_id.to_string(),
+            visibility: i32::from(m.visibility),
+        });
+    }
+    let _ = q;
+    ok_json(wire::dto::Page {
+        items,
+        next_cursor: None,
+    })
+}
+
 pub async fn list_providers(State(state): State<AppState>, ctx: TeamCtx) -> Response {
     if let Err(resp) = ctx.require(authz::perms::PROVIDER_READ) {
         return resp;
@@ -89,6 +173,7 @@ pub async fn list_providers(State(state): State<AppState>, ctx: TeamCtx) -> Resp
                             provider_row_relation(&state, &ctx, m.owner_user_id, m.id).await;
                         items.push(ProviderDto {
                             id: m.id.to_string(),
+                            team_id: m.team_id.to_string(),
                             name: m.name,
                             protocol: i32::from(m.protocol),
                             base_url: m.base_url,
@@ -152,6 +237,7 @@ pub async fn create_provider(
     match am.insert(state.db.conn()).await {
         Ok(m) => ok_json(ProviderDto {
             id: m.id.to_string(),
+            team_id: m.team_id.to_string(),
             name: m.name,
             protocol: i32::from(m.protocol),
             base_url: m.base_url,

@@ -14,7 +14,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use sea_orm::ColumnTrait;
 use sea_orm::EntityTrait;
+use sea_orm::QueryFilter;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -477,4 +479,29 @@ pub fn type_tag(t: ResourceType) -> &'static str {
         ResourceType::Skill => "skill",
         ResourceType::McpServer => "mcp_server",
     }
+}
+
+/// QA-DEF-P3-GLOBALVIEW：用户团队集解析（聚合列表端点共享）——
+/// 返回 (成员团队集, 持 `manage_code` 的团队集)。团队数个位数级，逐团队
+/// team_access 判定成本可接受（与单团队路由同源解析）。
+pub async fn member_and_manage_teams(
+    state: &AppState,
+    user: Uuid,
+    manage_code: &str,
+) -> util::AppResult<(Vec<Uuid>, Vec<Uuid>)> {
+    let memberships = db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.eq(user))
+        .all(state.db.conn())
+        .await
+        .map_err(|e| util::AppError::Database(e.to_string()))?;
+    let member_teams: Vec<Uuid> = memberships.iter().map(|m| m.team_id).collect();
+    let mut manage_teams = Vec::new();
+    for team in &member_teams {
+        if let Ok(Some(access)) = state.authz.team_access(user, *team).await
+            && access.perms.contains(manage_code)
+        {
+            manage_teams.push(*team);
+        }
+    }
+    Ok((member_teams, manage_teams))
 }

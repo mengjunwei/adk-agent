@@ -303,13 +303,12 @@ async fn old_paths_are_gone() {
     let app = http_api::build_router(org.state.clone());
     let token = signed_access_token(org.admin_user);
     for path in [
-        // 单查/列表族（spec §5 移除清单 15 族）——/api/sessions GET 已随
-        // QA-DEF-P3-GLOBALVIEW（owner 裁定：跨团队聚合视图）以**新语义**回归
-        // （聚合列表，脱离团队前缀），移出本断言清单；POST 仍 404（聚合只读）
+        // 单查/列表族（spec §5 移除清单 15 族）——/api/sessions、/api/mcp-servers、
+        // /api/skills GET 已随 QA-DEF-P3-GLOBALVIEW（owner 裁定：跨团队聚合视图，
+        // 二期含 skill/mcp）以**新语义**回归（聚合列表，脱离团队前缀），移出本
+        // 断言清单；POST 仍 404/405（聚合只读）
         "/api/providers",
         "/api/models",
-        "/api/mcp-servers",
-        "/api/skills",
         "/api/uploads",
         "/api/users",
         "/api/roles",

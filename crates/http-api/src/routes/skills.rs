@@ -44,6 +44,71 @@ pub struct SkillBody {
 /// 租户 skill 列表（wire SkillDto 摘要——无 content 全文）。列表按团队面
 ///（组织基座 Task 3.2：团队是资源归属域）；门控 `skill:read`（§5.2 列表与单查
 /// `*:read`），私有行经 §4.1 行级可见性过滤。
+/// GET /api/skills（QA-DEF-P3-GLOBALVIEW 二期）：跨团队聚合列表——成员团队集
+/// × 行级可见性（TEAM ∨ own ∨ 团队 manage ∨ grant，can_list_resource_row 同源
+/// 判定）；feature 门镜像（skill 未编译 = 404 兜底同款）；行内 teamId 标注。
+#[derive(serde::Deserialize, Default)]
+pub struct AggregateSkillListQuery {
+    pub limit: Option<u64>,
+}
+
+pub async fn list_aggregate(
+    State(state): State<AppState>,
+    crate::state::Auth(p): crate::state::Auth,
+    axum::extract::Query(q): axum::extract::Query<AggregateSkillListQuery>,
+) -> Response {
+    // feature 门兜底（skill/mcp 未编译 = 404，与团队域路由同款）——实体级查询
+    // 不经 service，此绑定仅为门判定
+    let Some(_svc) = svc(&state) else {
+        return error_response(util::AppError::NotFound, &new_trace_id());
+    };
+    let (member_teams, manage_teams) = match crate::context::member_and_manage_teams(
+        &state,
+        p.user_id,
+        authz::perms::SKILL_MANAGE,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    let mut items = Vec::new();
+    for team in member_teams {
+        let tenant = db_entities::teams::Entity::find_by_id(team)
+            .one(state.db.conn())
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.tenant_id);
+        let rows = db_entities::skills::Entity::find()
+            .filter(db_entities::skills::Column::TeamId.eq(team))
+            .all(state.db.conn())
+            .await
+            .unwrap_or_default();
+        for m in rows {
+            let mut visible = m.visibility == db_entities::sessions::VISIBILITY_TEAM
+                || m.owner_user_id == p.user_id
+                || manage_teams.contains(&team);
+            if !visible
+                && let Some(t) = tenant
+                && let Ok(Some(_)) = state.authz.user_relation(t, p.user_id, "skill", m.id).await
+            {
+                visible = true;
+            }
+            if !visible {
+                continue;
+            }
+            items.push(skill::to_dto(m));
+            if let Some(cap) = q.limit
+                && items.len() >= cap as usize
+            {
+                return ok_json(serde_json::json!({ "items": items }));
+            }
+        }
+    }
+    ok_json(serde_json::json!({ "items": items }))
+}
+
 pub async fn list(State(state): State<AppState>, ctx: TeamCtx) -> Response {
     if let Err(resp) = ctx.require(authz::perms::SKILL_READ) {
         return resp;

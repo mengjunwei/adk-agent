@@ -7,6 +7,10 @@
  */
 export type SkillDto = { id: string, 
 /**
+ * 归属团队（QA-DEF-P3-GLOBALVIEW 二期聚合面，同 ProviderDto 口径）
+ */
+teamId: string, 
+/**
  * frontmatter name（[a-z0-9-]{1,64}——框架校验即路径安全边界）
  */
 slug: string, 

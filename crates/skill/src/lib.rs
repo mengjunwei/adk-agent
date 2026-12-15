@@ -66,7 +66,7 @@ mod store;
 /// AgentDeps.skill_prompt_chars 传入 agent 分解测量——agent crate 不依赖
 /// adk-skill，本 re-export 是唯一透传通道。
 pub use adk_skill::build_skill_system_instruction;
-pub use admin::{SkillAdminService, SkillInput, SkillPatch};
+pub use admin::{SkillAdminService, SkillInput, SkillPatch, to_dto};
 /// 构造签名透传面（`SkillAdminService::new` 的 cfg 参数类型）——re-export 使
 /// 消费方（Task 4 http-api / Task 5 server-core）与装配签名自洽。
 pub use config::SkillSection;

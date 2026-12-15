@@ -225,6 +225,10 @@ pub struct PairingCode {
 #[ts(export, rename_all = "camelCase")]
 pub struct ProviderDto {
     pub id: String,
+    /// 归属团队（QA-DEF-P3-GLOBALVIEW 二期：聚合列表行内归属标注；#[serde(default)]
+    /// 兼容既有消费面——团队域路由行同样携带）
+    #[serde(default)]
+    pub team_id: String,
     pub name: String,
     pub protocol: i32, // 1 openai-compatible / 2 anthropic
     pub base_url: String,
@@ -307,6 +311,9 @@ pub struct ProbeResult {
 #[ts(export, rename_all = "camelCase")]
 pub struct McpServerDto {
     pub id: String,
+    /// 归属团队（QA-DEF-P3-GLOBALVIEW 二期聚合面，同 ProviderDto 口径）
+    #[serde(default)]
+    pub team_id: String,
     pub slug: String,
     pub transport: i32, // 1 stdio / 2 http
     pub command: Option<String>,
@@ -477,6 +484,9 @@ pub struct SubagentDiffStats {
 #[ts(export, rename_all = "camelCase")]
 pub struct SkillDto {
     pub id: String,
+    /// 归属团队（QA-DEF-P3-GLOBALVIEW 二期聚合面，同 ProviderDto 口径）
+    #[serde(default)]
+    pub team_id: String,
     /// frontmatter name（[a-z0-9-]{1,64}——框架校验即路径安全边界）
     pub slug: String,
     /// frontmatter version（可空）

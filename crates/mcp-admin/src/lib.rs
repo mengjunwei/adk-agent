@@ -48,6 +48,31 @@ pub struct ResolvedMcpConfig {
     pub enabled: bool,
 }
 
+/// 行 → wire DTO（QA-DEF-P3-GLOBALVIEW 二期聚合端点跨 crate 复用）。
+pub fn to_dto(m: db_entities::mcp_servers::Model) -> wire::dto::McpServerDto {
+    wire::dto::McpServerDto {
+        id: m.id.to_string(),
+        team_id: m.team_id.to_string(),
+        slug: m.slug,
+        transport: i32::from(m.transport),
+        command: m.command,
+        args: m
+            .args
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+        env_mask: m
+            .env_mask
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+        base_url: m.base_url,
+        headers_mask: m
+            .headers_mask
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+        enabled: m.enabled,
+    }
+}
+
 pub struct McpAdminService {
     db: db_core::Database,
     runtime: Option<Arc<dyn McpRuntime>>,
@@ -246,29 +271,7 @@ impl McpAdminService {
             .all(self.db.read_conn())
             .await
             .map_err(db_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|m| wire::dto::McpServerDto {
-                id: m.id.to_string(),
-                slug: m.slug,
-                transport: i32::from(m.transport),
-                command: m.command,
-                args: m
-                    .args
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default(),
-                env_mask: m
-                    .env_mask
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default(),
-                base_url: m.base_url,
-                headers_mask: m
-                    .headers_mask
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default(),
-                enabled: m.enabled,
-            })
-            .collect())
+        Ok(rows.into_iter().map(to_dto).collect())
     }
 
     /// 解密配置（`mcp::build_toolset` 装配输入 / probe 前置）。

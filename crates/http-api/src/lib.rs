@@ -319,6 +319,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
     #[cfg(feature = "mcp")]
     {
         router = router
+            .route("/api/mcp-servers", get(routes::mcp_servers::list_aggregate))
             .route(
                 "/api/teams/{team_id}/mcp-servers",
                 get(routes::mcp_servers::list).post(routes::mcp_servers::create),
@@ -338,6 +339,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         // skill 管理面（二期 skill P2 Task 4：skill:manage 门控；svc 未装配 404
         // 兜底——挂点语义见 routes::skills 模块注释）
         router = router
+            .route("/api/skills", get(routes::skills::list_aggregate))
             .route(
                 "/api/teams/{team_id}/skills",
                 get(routes::skills::list).post(routes::skills::create),

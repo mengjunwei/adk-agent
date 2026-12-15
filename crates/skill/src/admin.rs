@@ -47,9 +47,12 @@ pub struct SkillPatch {
 /// 行 → wire 协议 DTO 映射（Task 4 裁定落 skill crate——wire 保持纯协议 crate，
 /// subagent P3 同款裁决）。**无 content 全文**——全文走 get_content 专用回读，
 /// 列表面不携带 `.md` 全文（传输面收窄）。
-fn to_dto(m: db_entities::skills::Model) -> wire::dto::SkillDto {
+/// 行 → wire DTO（QA-DEF-P3-GLOBALVIEW 二期聚合端点跨 crate 复用——pub 化，
+/// wire 保持纯协议 crate 的既有裁决不变）。
+pub fn to_dto(m: db_entities::skills::Model) -> wire::dto::SkillDto {
     wire::dto::SkillDto {
         id: m.id.to_string(),
+        team_id: m.team_id.to_string(),
         slug: m.slug,
         version: m.version,
         description: m.description,

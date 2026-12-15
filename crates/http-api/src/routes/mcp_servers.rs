@@ -46,6 +46,71 @@ pub struct McpBody {
     pub enabled: Option<bool>,
 }
 
+/// GET /api/mcp-servers（QA-DEF-P3-GLOBALVIEW 二期）：跨团队聚合列表——成员
+/// 团队集 × 行级可见性（TEAM ∨ own ∨ 团队 manage ∨ grant）；feature 门镜像
+/// （mcp 未编译 = 404 兜底同款）；行内 teamId 标注。
+#[derive(serde::Deserialize, Default)]
+pub struct AggregateMcpListQuery {
+    pub limit: Option<u64>,
+}
+
+pub async fn list_aggregate(
+    State(state): State<AppState>,
+    crate::state::Auth(p): crate::state::Auth,
+    axum::extract::Query(q): axum::extract::Query<AggregateMcpListQuery>,
+) -> Response {
+    // feature 门兜底（mcp 未编译 = 404，与团队域路由同款）——实体级查询不经
+    // service，绑定仅为门判定保留
+    let Some(_svc) = svc(&state) else {
+        return error_response(util::AppError::NotFound, &new_trace_id());
+    };
+    let (member_teams, manage_teams) =
+        match crate::context::member_and_manage_teams(&state, p.user_id, authz::perms::MCP_MANAGE)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return error_response(e, &new_trace_id()),
+        };
+    let mut items = Vec::new();
+    for team in member_teams {
+        let tenant = db_entities::teams::Entity::find_by_id(team)
+            .one(state.db.conn())
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.tenant_id);
+        let rows = db_entities::mcp_servers::Entity::find()
+            .filter(db_entities::mcp_servers::Column::TeamId.eq(team))
+            .all(state.db.conn())
+            .await
+            .unwrap_or_default();
+        for m in rows {
+            let mut visible = m.visibility == db_entities::sessions::VISIBILITY_TEAM
+                || m.owner_user_id == p.user_id
+                || manage_teams.contains(&team);
+            if !visible
+                && let Some(t) = tenant
+                && let Ok(Some(_)) = state
+                    .authz
+                    .user_relation(t, p.user_id, "mcp_server", m.id)
+                    .await
+            {
+                visible = true;
+            }
+            if !visible {
+                continue;
+            }
+            items.push(mcp_admin::to_dto(m));
+            if let Some(cap) = q.limit
+                && items.len() >= cap as usize
+            {
+                return ok_json(serde_json::json!({ "items": items }));
+            }
+        }
+    }
+    ok_json(serde_json::json!({ "items": items }))
+}
+
 pub async fn list(State(state): State<AppState>, ctx: TeamCtx) -> Response {
     // §5.2：列表与单查 `*:read`（私有行再经 §4.1 行级面过滤）
     if let Err(resp) = ctx.require(authz::perms::MCP_READ) {
