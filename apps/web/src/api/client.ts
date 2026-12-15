@@ -510,7 +510,15 @@ export class ApiClient {
   }
 
   /** 归档（软删；默认项目拒 1001；已归档幂等原样返回）。 */
-  archiveProject(teamId: string, id: string): Promise<ProjectDto> {
+  /** 项目删除（QA-DEF-P2-10 新契约）：回执 data = { project, movedSessions }——
+   * movedSessions = 随删迁移到团队默认项目的会话清单（id/标题/最近活跃）。 */
+  archiveProject(
+    teamId: string,
+    id: string,
+  ): Promise<{
+    project: ProjectDto;
+    movedSessions: Array<{ id: string; title: string; lastActiveAt: string }>;
+  }> {
     return this.httpFetch(`/api/teams/${teamId}/projects/${id}`, { method: 'DELETE', json: {} });
   }
 

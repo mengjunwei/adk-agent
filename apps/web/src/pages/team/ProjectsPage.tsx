@@ -185,11 +185,12 @@ export function ProjectsPage() {
     if (!teamId || !archiving || submitting) return;
     setSubmitting(true);
     try {
-      await client.archiveProject(teamId, archiving.id);
-      const bound = archivingBindings?.length ?? 0;
-      // QA-DEF-P2-10：删除语义（会话批量移入团队默认项目）——成功提示带影响数
+      // QA-DEF-P2-10 新契约：回执 movedSessions = 服务端确认的迁移清单（比前端预估权威）
+      const { movedSessions } = await client.archiveProject(teamId, archiving.id);
+      const moved = movedSessions.length;
+      // 成功提示带影响数（服务端确认口径）
       msg.success(
-        `项目「${archiving.name}」已删除${bound > 0 ? `（${bound} 个会话已移入团队默认项目）` : ''}`,
+        `项目「${archiving.name}」已删除${moved > 0 ? `（${moved} 个会话已移入团队默认项目）` : ''}`,
       );
       setArchiving(null);
       load();
