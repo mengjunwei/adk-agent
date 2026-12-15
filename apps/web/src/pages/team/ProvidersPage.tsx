@@ -46,7 +46,7 @@ export function ProvidersPage() {
   const [keyword, setKeyword] = useState('');
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<ProviderDto | null>(null);
-  const [providerForm] = Form.useForm<{ name: string; baseUrl?: string; apiKey?: string }>();
+  const [providerForm] = Form.useForm<{ name: string; baseUrl?: string; apiKey?: string; visibility?: 1 | 2 }>();
   const [protocol, setProtocol] = useState(1);
   const [enabled, setEnabled] = useState(true);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -71,10 +71,8 @@ export function ProvidersPage() {
   const [modelTab, setModelTab] = useState<'list' | 'form'>('list');
   const [modelForm, setModelForm] = useState<ModelForm>(emptyModelForm);
   const [modelError, setModelError] = useState<string | null>(null);
-  // 共享管理（编辑弹窗内）：可见性 1 团队可见 / 2 私有 + 授权清单
-  const [visibility, setVisibility] = useState<1 | 2>(1);
-  // 安全约束（QA 缺口 2 落地前）：可见性无回读端点，radio 默认值不代表行真实状态——
-  // 仅用户显式切换后才随保存下发，防止「私有行只加授权点保存」被静默放大为团队可见
+  // 共享管理（编辑弹窗内）：可见性值由 Form 持有（QA-DEF-P2-08 入 Form.Item 体系）+
+  // 授权清单；visibilityDirty 门控保留——可见性无回读端点，仅显式切换才随保存下发
   const [visibilityDirty, setVisibilityDirty] = useState(false);
   const [grants, setGrants] = useState<GrantDto[]>([]);
   const [people, setPeople] = useState<{ userId: string; label: string }[]>([]);
@@ -84,7 +82,12 @@ export function ProvidersPage() {
   // 编辑预填（Form 挂载后注入——destroyOnHidden 下弹窗未挂载时 setFieldsValue 不落）
   useEffect(() => {
     if (editing) {
-      providerForm.setFieldsValue({ name: editing.name, baseUrl: editing.baseUrl, apiKey: '' });
+      providerForm.setFieldsValue({
+        name: editing.name,
+        baseUrl: editing.baseUrl,
+        apiKey: '',
+        visibility: editing.visibility === 2 ? 2 : 1, // 缺口 2 消费：默认值取行真实状态
+      });
     }
   }, [editing, providerForm]);
 
@@ -208,8 +211,8 @@ export function ProvidersPage() {
                 setProtocol(p.protocol);
                 setEnabled(p.enabled);
                 setDialogError(null);
-                // 缺口 2 消费：可见性默认值取行真实状态（visibility 回读字段）
-                setVisibility(p.visibility === 2 ? 2 : 1);
+                // 缺口 2 消费：可见性默认值取行真实状态（visibility 回读字段——
+                // Form 挂载后由下方 useEffect 统一 setFieldsValue 注入）
                 setVisibilityDirty(false);
                 void openSharing(p);
               }}
@@ -352,13 +355,11 @@ export function ProvidersPage() {
     }));
   };
 
-  /** 共享管理数据装载（打开编辑弹窗时）：可见性探测 + 授权清单 + 团队成员（选人源）。 */
+  /** 共享管理数据装载（打开编辑弹窗时）：授权清单 + 团队成员（选人源）。 */
   const openSharing = async (p: ProviderDto) => {
     if (!teamId) return;
     try {
-      // 可见性无回读端点（§4.3 只写）——列表行为即真相：能被全队看到的行用户自辨；
-      // 弹窗内默认呈现「团队可见」，行私有由 owner 在共享区主动切换，切错可再切回
-      setVisibility(1);
+      // 可见性无回读端点（§4.3 只写）——默认值由编辑预填 useEffect 取行真实状态注入
       setGrants(await client.listProviderGrants(teamId, p.id));
       const members = await client.listPeople(teamId);
       setPeople(
@@ -400,7 +401,7 @@ export function ProvidersPage() {
     }
   };
 
-  const submitEdit = async (values: { name: string; baseUrl?: string; apiKey?: string }) => {
+  const submitEdit = async (values: { name: string; baseUrl?: string; apiKey?: string; visibility?: 1 | 2 }) => {
     if (!teamId || !editing || submitting) return;
     setSubmitting(true);
     setDialogError(null);
@@ -414,9 +415,9 @@ export function ProvidersPage() {
         enabled,
       });
       // 安全约束：仅用户显式切换过的可见性才随保存下发（visibility 无回读端点——
-      // radio 默认值不代表行真实状态，未切换即下发会把私有行静默放大为团队可见）
+      // 默认值不代表行真实状态，未切换即下发会把私有行静默放大为团队可见）
       if (visibilityDirty) {
-        await client.setProviderVisibility(teamId, editing.id, visibility);
+        await client.setProviderVisibility(teamId, editing.id, values.visibility === 2 ? 2 : 1);
       }
       setEditing(null);
       msg.success('供应商已更新');
@@ -484,7 +485,8 @@ export function ProvidersPage() {
   const formFields = (
     <div className="space-y-4">
       {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
-      <Form.Item label="名称" name="name" rules={[{ required: true, whitespace: true, message: '名称必填' }]} extra="本团队内唯一；跨团队同名互不影响。">
+      {/* QA-DEF-P2-08 提示瘦身：长解释收 label tooltip，字段行只留控件 */}
+      <Form.Item label="名称" name="name" tooltip="本团队内唯一；跨团队同名互不影响。" rules={[{ required: true, whitespace: true, message: '名称必填' }]}>
         <Input placeholder="例如：OpenRouter" />
       </Form.Item>
       <Form.Item label="协议">
@@ -499,36 +501,36 @@ export function ProvidersPage() {
           ]}
         />
       </Form.Item>
-      <Form.Item label="Base URL" name="baseUrl" extra="例如：https://openrouter.ai/api/v1">
-        <Input className="font-mono text-xs" />
+      <Form.Item label="Base URL" name="baseUrl">
+        <Input className="font-mono text-xs" placeholder="https://openrouter.ai/api/v1" />
       </Form.Item>
       <Form.Item
         label="API Key"
         name="apiKey"
-        extra={editing != null ? `留空 = 不变更（当前尾号 …${editing.keySuffix || '—'}）；服务端加密存储，列表只显示尾号。` : '服务端加密存储，列表只显示尾号。'}
+        tooltip={editing != null ? `留空 = 不变更（当前尾号 …${editing.keySuffix || '—'}）；服务端加密存储，列表只显示尾号。` : '服务端加密存储，列表只显示尾号。'}
       >
         <Input type="password" className="font-mono text-xs" placeholder={editing != null ? '留空不变更' : 'sk-…'} />
       </Form.Item>
+      {/* QA-DEF-P2-08 模式语义：编辑弹窗为「启用」（创建模式保留「创建即启用」） */}
       <Checkbox checked={enabled} onChange={(e) => setEnabled(e.target.checked)}>
-        创建即启用
+        {editing != null ? '启用' : '创建即启用'}
       </Checkbox>
     </div>
   );
 
   const sharingFields = editing ? (
     <div className="space-y-3 border-t border-[var(--border)] pt-4">
-      <div className="text-[13px] font-semibold text-[var(--text-h)]">共享与可见性</div>
-      <div className="space-y-1.5">
-        <label className="field-label" htmlFor="provider-visibility">
-          可见性
-        </label>
+      {/* QA-DEF-P2-08：共享区入 antd Form.Item 体系（与上半场同一视觉语言）+ 卡片化成员授权 */}
+      <Form.Item
+        label="可见性"
+        name="visibility"
+        tooltip="团队可见 = 团队成员按 provider:read 可查看；私有 = 仅属主与被授权者。"
+      >
         <Select
-          id="provider-visibility"
           className="w-full"
           virtual={false}
-          value={visibility}
-          onChange={(v) => {
-            setVisibility(v === 2 ? 2 : 1);
+          onChange={() => {
+            // 安全约束（visibility 无回读端点）：仅显式切换才置脏，随保存下发
             setVisibilityDirty(true);
           }}
           options={[
@@ -536,58 +538,62 @@ export function ProvidersPage() {
             { value: 2, label: '私有' },
           ]}
         />
-        <p className="text-sm leading-normal text-[var(--muted)]">团队可见 = 团队成员按 provider:read 可查看；私有 = 仅属主与被授权者。</p>
-      </div>
-      <div className="text-[13px] font-semibold text-[var(--text-h)]">成员授权（{grants.length}）</div>
-      <div className="space-y-1">
+      </Form.Item>
+      <Form.Item label="成员授权">
         {grants.length === 0 ? (
           <p className="text-xs text-[var(--muted)]">暂无单独授权；私有资源仅属主可见。</p>
         ) : (
-          grants.map((g) => (
-            <div key={`${g.userId}:${g.relation}`} className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] px-2.5 py-1.5">
-              <span className="truncate text-[13px] text-[var(--text)]">
-                {g.displayName || g.username || g.userId}
-                <span className="ml-2 font-mono text-[10px] text-[var(--muted)]">{g.relation}</span>
-              </span>
-              <Button
-                type="text"
-                size="small"
-                danger
-                title="移除授权"
-                aria-label="移除授权"
-                icon={<Icon name="x" size={15} />}
-                onClick={() => void removeGrant(g.userId, g.relation)}
-              />
-            </div>
-          ))
+          <div className="mb-2 space-y-1">
+            {grants.map((g) => (
+              <div key={`${g.userId}:${g.relation}`} className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] px-2.5 py-1.5">
+                <span className="truncate text-[13px] text-[var(--text)]">
+                  {g.displayName || g.username || g.userId}
+                  <Tag className="ml-2" color={g.relation === 'editor' ? 'processing' : 'default'}>
+                    {g.relation === 'editor' ? '可编辑' : '只读'}
+                  </Tag>
+                </span>
+                <Button
+                  type="text"
+                  size="small"
+                  danger
+                  title="移除授权"
+                  aria-label="移除授权"
+                  icon={<Icon name="x" size={15} />}
+                  onClick={() => void removeGrant(g.userId, g.relation)}
+                />
+              </div>
+            ))}
+          </div>
         )}
-      </div>
-      <div className="space-y-1.5">
-        <p className="text-sm leading-normal text-[var(--muted)]">从团队全体成员中选人（people 数据源，已授权者自动排除）。</p>
-        <UserSelector
-          candidates={people.map((u) => ({ userId: u.userId, username: null, displayName: u.label, roleId: '', roleCode: '', roleName: '', joinedAt: '' }))}
-          exclude={grants.map((g) => g.userId)}
-          value={grantTarget}
-          onChange={setGrantTarget}
-          emptyText="团队全体成员均已授权或无成员"
-        />
-      </div>
-      <div className="flex items-center gap-2">
-        <Select
-          aria-label="授权级别"
-          className="w-44"
-          virtual={false}
-          value={grantRelation}
-          onChange={(v) => setGrantRelation(v === 'editor' ? 'editor' : 'viewer')}
-          options={[
-            { value: 'viewer', label: 'viewer（可查看）' },
-            { value: 'editor', label: 'editor（可编辑）' },
-          ]}
-        />
-        <Button disabled={!grantTarget} onClick={() => void addGrant()}>
-          添加授权
-        </Button>
-      </div>
+        {/* 选人一行三件：搜索（UserSelector）+ 级别 + 添加授权 */}
+        <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <UserSelector
+              candidates={people.map((u) => ({ userId: u.userId, username: null, displayName: u.label, roleId: '', roleCode: '', roleName: '', joinedAt: '' }))}
+              exclude={grants.map((g) => g.userId)}
+              value={grantTarget}
+              onChange={setGrantTarget}
+              placeholder="搜索团队成员（已授权者自动排除）…"
+              emptyText="团队全体成员均已授权或无成员"
+              testId="provider-grant-selector"
+            />
+          </div>
+          <Select
+            aria-label="授权级别"
+            className="w-24 shrink-0"
+            virtual={false}
+            value={grantRelation}
+            onChange={(v) => setGrantRelation(v === 'editor' ? 'editor' : 'viewer')}
+            options={[
+              { value: 'viewer', label: '只读' },
+              { value: 'editor', label: '可编辑' },
+            ]}
+          />
+          <Button className="shrink-0" disabled={!grantTarget} onClick={() => void addGrant()}>
+            添加授权
+          </Button>
+        </div>
+      </Form.Item>
     </div>
   ) : null;
 
@@ -679,6 +685,7 @@ export function ProvidersPage() {
         open={creating}
         title="新建供应商"
         destroyOnHidden
+        styles={{ body: { maxHeight: '60vh', overflowY: 'auto', paddingBottom: 20 } }}
         onCancel={() => {
           setCreating(false);
           setDialogError(null);
@@ -689,13 +696,14 @@ export function ProvidersPage() {
           </Button>
         }
       >
-        <Form form={providerForm} layout="vertical" onFinish={submitCreate}>{formFields}</Form>
+        <Form form={providerForm} layout="vertical" className="provider-form" onFinish={submitCreate}>{formFields}</Form>
       </Modal>
 
       <Modal
         open={editing != null}
         title={`编辑供应商 — ${editing?.name ?? ''}`}
         destroyOnHidden
+        styles={{ body: { maxHeight: '60vh', overflowY: 'auto', paddingBottom: 20 } }}
         onCancel={() => setEditing(null)}
         footer={
           <Button type="primary" loading={submitting} onClick={() => providerForm.submit()}>
@@ -703,8 +711,10 @@ export function ProvidersPage() {
           </Button>
         }
       >
-        <Form form={providerForm} layout="vertical" onFinish={submitEdit}>{formFields}</Form>
-        {sharingFields}
+        <Form form={providerForm} layout="vertical" className="provider-form" onFinish={submitEdit}>
+          {formFields}
+          {sharingFields}
+        </Form>
       </Modal>
 
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}

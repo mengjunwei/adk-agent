@@ -2658,3 +2658,11 @@ html[data-theme='dark'] .form-control:focus {
 .sb-pgroup-body .sb-session {
   padding-left: 26px;
 }
+
+/* QA-DEF-P2-08：供应商弹窗字段间距收紧至 antd 标准节奏（默认 24px 偏大） */
+.provider-form .ant-form-item {
+  margin-bottom: 14px;
+}
+.provider-form .ant-form-item:last-child {
+  margin-bottom: 0;
+}
