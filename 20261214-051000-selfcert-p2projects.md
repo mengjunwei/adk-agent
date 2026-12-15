@@ -151,3 +151,10 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **认证已通实证**：owner 真 key 换入后错误 401→**400 [1211] 模型不存在**——旧二进制（只发 x-api-key）过了 bigmodel 认证到模型路由。「同 key Bearer 过/x-api-key 拒」假说被真机推翻；最初 401 纯粹=key 填成端点 URL。
 - **模型名根因（真网检索实证）**：bigmodel Anthropic 兼容端点目录 = GLM-4.6/4.7 系列（glm-4.6/glm-4.7/glm-4.6v 等），**无 glm-5.3-flash**（任务规格拟定名，上游目录不存在）；适配器 model 参数零包装原样透传（factory 代码级核对），库中 model_key 已是 glm-5.3-flash → 纯 owner 侧改码（控制台精确代码，Coding Plan 常见 glm-4.6）。
 - **修复形态定稿（双发）**：factory RequestAdapter 追加 Authorization Bearer（x-api-key 保留）——兼容 Bearer-only 网关（Claude Code 生态）+ 探针/出话认证同源化（QA 登记观察项消除）；注释按真机定案更正。CLIPPY=0 / llm 族 14/0（直读）。
+
+## QA-DEF-P2-07 供应商删除显式化（20261215-095635 落盘）
+
+- **根因修正（对 PM 诊断）**：模型侧 FK 本就是 CASCADE（fk_llm_models_provider，init 迁移）——「模型外键拒绝」不成立；真正拦路面 = sessions.provider_id FK **Restrict**（批4a 必选绑定迁移）——owner 的 本地CC代理 挂着绑定会话，裸删撞 Restrict 吐原始数据库错误（「删不掉」观感）。
+- **修复**：delete_provider 显式前置校验——统计绑定会话数，>0 → 1001「该供应商仍被 N 个会话绑定（会话必选绑定供应商），请先在会话设置中重选供应商或删除相关会话后再删除」；=0 → 直接删（模型随 CASCADE 自动清，与弹窗文案一致）。无事务需求（单删除语句原子 + 模型 DB 级 CASCADE）。
+- **回归 2 格**：无绑定删除 → 200 + 供应商与模型全消；绑定会话删除 → 400/1001（文案含数量与出路）+ 供应商与模型保留。CLIPPY=0 / http-api 族 135/0（直读）。
+- **对齐批4a 哲学**：会话必选绑定不静默重绑（fallback=A 拒绝 1001 同源）；PM 派单的「事务级联删模型」按实际 FK 形态收敛为「DB 级 CASCADE + 会话绑定显式拒绝」。

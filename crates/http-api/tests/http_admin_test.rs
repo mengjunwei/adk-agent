@@ -198,6 +198,180 @@ async fn models_crud_with_provider_link() {
     );
 }
 
+// ---- QA-DEF-P2-07：供应商删除语义显式化（owner 实测「删不掉」）----
+
+/// 无绑定会话的供应商删除 → 200，其下模型随 CASCADE 一并消失（与弹窗文案一致）
+#[tokio::test]
+async fn provider_delete_cascades_models_without_bound_sessions() {
+    let (app, _, team) = app().await;
+    let t = login_token(&app).await;
+    // 前置 provider + 两个模型
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/teams/{team}/providers"),
+            Some(&t),
+            r#"{"name":"cascade-p","protocol":1,"baseUrl":"https://api.example.com","apiKey":"sk-x"}"#
+                .into(),
+        ),
+    )
+    .await;
+    let pid = body_json(resp, 65536).await["data"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    for key in ["m-a", "m-b"] {
+        let resp = send(
+            &app,
+            json_req(
+                Method::POST,
+                &format!("/api/teams/{team}/models"),
+                Some(&t),
+                format!(r#"{{"providerId":"{pid}","modelKey":"{key}","displayName":"{key}"}}"#),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "前置模型 {key} 创建");
+    }
+    // 删除供应商
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/teams/{team}/providers/{pid}"),
+            Some(&t),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "无绑定会话删除 200");
+    // 供应商消失 + 模型 CASCADE 清零
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/teams/{team}/providers"),
+            Some(&t),
+        ),
+    )
+    .await;
+    let text = {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).to_string()
+    };
+    assert!(!text.contains(&pid), "供应商行已消失：{text}");
+    let resp = send(
+        &app,
+        empty_req(Method::GET, &format!("/api/teams/{team}/models"), Some(&t)),
+    )
+    .await;
+    let json = body_json(resp, 1024 * 1024).await;
+    let left = json["data"].as_array().cloned().unwrap_or_default();
+    assert!(
+        left.iter()
+            .all(|m| m["providerId"].as_str() != Some(pid.as_str())),
+        "模型随 CASCADE 一并消失：{left:?}"
+    );
+}
+
+/// 仍有会话绑定的供应商删除 → 1001 显式报错（数量+出路），供应商与模型保留
+#[tokio::test]
+async fn provider_delete_with_bound_sessions_rejected_explicitly() {
+    let (app, _, team) = app().await;
+    let t = login_token(&app).await;
+    // 前置 provider + model + project + 绑定该供应商的会话
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/teams/{team}/providers"),
+            Some(&t),
+            r#"{"name":"bound-p","protocol":1,"baseUrl":"https://api.example.com","apiKey":"sk-x"}"#
+                .into(),
+        ),
+    )
+    .await;
+    let pid = body_json(resp, 65536).await["data"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/teams/{team}/models"),
+            Some(&t),
+            format!(r#"{{"providerId":"{pid}","modelKey":"m-keep","displayName":"keep"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前置模型创建");
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/teams/{team}/projects"),
+            Some(&t),
+            r#"{"name":"del-guard-project"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前置项目创建");
+    let prj = body_json(resp, 65536).await["data"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/teams/{team}/sessions"),
+            Some(&t),
+            format!(r#"{{"title":"绑定守卫会话","projectId":"{prj}","providerId":"{pid}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前置绑定会话创建");
+    // 删除被绑定的供应商 → 1001 显式拒绝
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/teams/{team}/providers/{pid}"),
+            Some(&t),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "绑定守卫 400");
+    let json = body_json(resp, 65536).await;
+    assert_eq!(json["code"], util::ErrorCode::INVALID_PARAM);
+    assert!(
+        json["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("1 个会话绑定") && m.contains("重选供应商")),
+        "1001 文案含数量与出路：{json}"
+    );
+    // 供应商与模型保留（未级联误删）
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/teams/{team}/providers"),
+            Some(&t),
+        ),
+    )
+    .await;
+    let text = {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).to_string()
+    };
+    assert!(text.contains(&pid), "被绑定供应商保留：{text}");
+}
+
 #[tokio::test]
 async fn mcp_servers_crud_and_probe_notfound() {
     let (app, _, team) = app().await;

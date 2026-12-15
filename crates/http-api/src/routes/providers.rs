@@ -5,7 +5,8 @@
 use axum::extract::{Path, State};
 use axum::response::Response;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, Set,
+    TransactionTrait,
 };
 use uuid::Uuid;
 use wire::dto::{ModelDto, ProbeResult, ProviderDto};
@@ -256,6 +257,28 @@ pub async fn delete_provider(
     .await
     {
         return error_response(e, &new_trace_id());
+    }
+    // QA-DEF-P2-07（owner 实测「删不掉」）：删除语义显式化。模型侧 FK 本就是
+    // CASCADE（fk_llm_models_provider），真正的拦路面 = sessions.provider_id 的
+    // Restrict 外键（批4a 必选绑定语义：会话必挂供应商，不静默重绑——解析链显式
+    // 失败哲学）。裸删撞 Restrict 会把原始数据库错误透给用户（「删不掉」观感）。
+    // 改为显式前置校验：仍有绑定会话 → 1001 明示数量与出路；无绑定 → 直接删
+    // （模型随 CASCADE 自动清，与删除弹窗「模型清单将随之不可用」文案一致）。
+    let bound = match db_entities::sessions::Entity::find()
+        .filter(db_entities::sessions::Column::ProviderId.eq(id))
+        .count(state.db.conn())
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    if bound > 0 {
+        return error_response(
+            util::AppError::Invalid(format!(
+                "该供应商仍被 {bound} 个会话绑定（会话必选绑定供应商），请先在会话设置中重选供应商或删除相关会话后再删除"
+            )),
+            &new_trace_id(),
+        );
     }
     match db_entities::llm_providers::Entity::delete_by_id(id)
         .filter(db_entities::llm_providers::Column::TeamId.eq(ctx.team_id))
