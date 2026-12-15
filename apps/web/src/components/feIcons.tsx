@@ -5,7 +5,7 @@ import type { CSSProperties } from 'react';
 export type IconName =
   | 'search' | 'plus' | 'trash' | 'pencil' | 'power' | 'users' | 'shield'
   | 'chevron-left' | 'chevron-right' | 'archive' | 'inbox' | 'building'
-  | 'lock' | 'x' | 'user' | 'file-text';
+  | 'lock' | 'x' | 'user' | 'file-text' | 'layers';
 
 const PATHS: Record<IconName, React.ReactNode> = {
   search: (
@@ -33,6 +33,14 @@ const PATHS: Record<IconName, React.ReactNode> = {
     <>
       <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
       <path d="M12 2v10" />
+    </>
+  ),
+  // layers（层叠三面）：模型/清单类入口语义——与 archive（归档盒）区分防误读为删除
+  layers: (
+    <>
+      <path d="m12 2 9 4.9-9 4.9L3 6.9 12 2z" />
+      <path d="m3 11.5 9 4.9 9-4.9" />
+      <path d="m3 16.6 9 4.9 9-4.9" />
     </>
   ),
   users: (

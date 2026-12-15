@@ -219,7 +219,7 @@ export function ProvidersPage() {
               size="small"
               title="模型"
               aria-label="模型"
-              icon={<Icon name="archive" size={15} />}
+              icon={<Icon name="layers" size={15} />}
               onClick={() => void openModels(p)}
             />
             <Button
