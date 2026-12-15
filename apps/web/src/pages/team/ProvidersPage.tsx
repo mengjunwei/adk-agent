@@ -14,7 +14,6 @@ import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
-import { TeamScopeSelect } from '@/components/TeamScopeSelect';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
@@ -42,8 +41,27 @@ export function ProvidersPage() {
   const client = useApi();
   const { me } = useMe();
   const { currentTeam } = usePerm();
-  // 隔离锚 = 当前团队上下文（切换器状态），同 FE2 口径
-  const teamId = me?.teams.find((t) => t.id === currentTeam?.id)?.id ?? currentTeam?.id ?? null;
+  // GLOBALVIEW 二期：归属列数据驱动显隐 + 行级写码判定（聚合行跨团队）
+  const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  const hasTeams = (me?.teams.length ?? 0) > 0;
+  const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
+  const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
+  const rowHasPerm = (tid: string, code: string) =>
+    me?.teams.find((t) => t.id === tid)?.perms.includes(code) ?? false;
+  const pickInitialTeamId = (): string | undefined => {
+    const teams = me?.teams ?? [];
+    let last: string | null = null;
+    try {
+      last = localStorage.getItem('adk.lastResourceTeamId');
+    } catch {
+      // 存储不可用忽略
+    }
+    if (last && teams.some((x) => x.id === last)) return last;
+    const cur = currentTeam?.id;
+    if (cur && teams.some((x) => x.id === cur)) return cur;
+    return teams[0]?.id;
+  };
 
   const [providers, setProviders] = useState<ProviderDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -53,7 +71,7 @@ export function ProvidersPage() {
 
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<ProviderDto | null>(null);
-  const [providerForm] = Form.useForm<{ name: string; baseUrl?: string; apiKey?: string; visibility?: 1 | 2 }>();
+  const [providerForm] = Form.useForm<{ name: string; baseUrl?: string; apiKey?: string; visibility?: 1 | 2; teamId?: string }>();
   const [protocol, setProtocol] = useState(1);
   const [enabled, setEnabled] = useState(true);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -102,16 +120,16 @@ export function ProvidersPage() {
     }
   }, [editing, providerForm]);
 
-  const canManage = currentTeam?.perms.includes('provider:manage') ?? false;
-
-  /** 行级操作显隐（缺口 1 消费）：provider:manage 码 ∨ 属主 ∨ editor（§4.1 矩阵行级面）。 */
+  /** 行级操作显隐（缺口 1 消费 + GLOBALVIEW 聚合面）：行内团队 provider:manage 码
+   * ∨ 属主 ∨ editor（§4.1 矩阵行级面；跨团队行不再受当前团队码误杀，服务端实闸兜底）。 */
   const rowEditable = (p: ProviderDto): boolean =>
-    canManage || p.myRelation === 'owner' || p.myRelation === 'editor';
+    rowHasPerm(p.teamId, 'provider:manage') || p.myRelation === 'owner' || p.myRelation === 'editor';
 
+  // GLOBALVIEW 二期：聚合数据面（me 未装载前不发请求）
   const load = useCallback(() => {
-    if (!teamId) return;
+    if (!me) return;
     void client
-      .listProviders(teamId)
+      .listAllProviders()
       .then((rows) => {
         setLoadError(null);
         setProviders(rows);
@@ -120,11 +138,17 @@ export function ProvidersPage() {
         setLoadError(e instanceof Error ? e.message : '供应商清单加载失败');
         setProviders([]);
       });
-  }, [client, teamId]);
+  }, [client, me]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  // 弹窗开时注入初始团队（destroyOnHidden 重挂载后 effect 注入——initialValue 跨重挂载不刷新）
+  useEffect(() => {
+    if (creating) providerForm.setFieldValue('teamId', pickInitialTeamId());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [creating, providerForm]);
 
   const filtered = useMemo(() => {
     const rows = providers ?? [];
@@ -174,6 +198,29 @@ export function ProvidersPage() {
           <span className="text-xs text-[var(--muted)]">未配置</span>
         ),
     },
+    // 归属列（GLOBALVIEW 二期）：数据驱动显隐——多团队才显团队列、多租户才显租户列
+    ...(multiTeam
+      ? [
+          {
+            title: '团队',
+            dataIndex: 'teamId',
+            width: 150,
+            ellipsis: true,
+            render: (_: unknown, p: ProviderDto) => <span className="cell-muted">{teamNameOf(p.teamId)}</span>,
+          },
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            dataIndex: 'teamId',
+            width: 150,
+            ellipsis: true,
+            render: (_: unknown, p: ProviderDto) => <span className="cell-muted">{tenantNameOf(p.teamId)}</span>,
+          },
+        ]
+      : []),
     {
       title: '可见性',
       dataIndex: 'visibility',
@@ -251,7 +298,7 @@ export function ProvidersPage() {
                 setRemovingBindings(null);
                 // 删除影响面统计（QA-DEF-P2-09）：失败降级为无计数基础确认（不阻塞删除）
                 void client
-                  .listProviderBoundSessions(teamId!, p.id)
+                  .listProviderBoundSessions(p.teamId, p.id)
                   .then(setRemovingBindings)
                   .catch(() => setRemovingBindings([]));
               }}
@@ -264,10 +311,10 @@ export function ProvidersPage() {
   ];
 
   const probe = async (p: ProviderDto) => {
-    if (!teamId || probing) return;
+    if (probing) return;
     setProbing(p.id);
     try {
-      const r = await client.probeProvider(teamId, p.id);
+      const r = await client.probeProvider(p.teamId, p.id);
       if (r.ok) {
         msg.success(`「${p.name}」连通正常${r.models.length > 0 ? `，可达模型 ${r.models.length} 个` : ''}`);
       } else {
@@ -281,10 +328,10 @@ export function ProvidersPage() {
   };
 
   const toggleEnabled = async (p: ProviderDto) => {
-    if (!teamId || submitting) return;
+    if (submitting) return;
     setSubmitting(true);
     try {
-      await client.updateProvider(teamId, p.id, { enabled: !p.enabled });
+      await client.updateProvider(p.teamId, p.id, { enabled: !p.enabled });
       msg.success(`供应商「${p.name}」已${p.enabled ? '停用' : '启用'}`);
       load();
     } catch (e: unknown) {
@@ -296,10 +343,9 @@ export function ProvidersPage() {
 
   /** 模型管理数据装载（供应商维度隔离：只列 editing.id 的模型）。 */
   const openModels = async (p: ProviderDto) => {
-    if (!teamId) return;
     setEditing(p);
     try {
-      const rows = await client.listModels(teamId);
+      const rows = await client.listModels(p.teamId);
       setModels(rows.filter((m) => m.providerId === p.id));
       setModelModal(true);
       setModelTab('list');
@@ -310,7 +356,7 @@ export function ProvidersPage() {
   };
 
   const saveModel = async () => {
-    if (!teamId || !editing || submitting) return;
+    if (!editing || submitting) return;
     setModelError(null);
     const cw = Number(modelForm.contextWindow);
     const mo = Number(modelForm.maxOutput);
@@ -338,15 +384,15 @@ export function ProvidersPage() {
         isDefault: modelForm.isDefault,
       };
       if (modelForm.id) {
-        await client.updateModel(teamId, modelForm.id, body);
+        await client.updateModel(editing.teamId, modelForm.id, body);
         msg.success(`模型「${modelForm.displayName.trim()}」已更新`);
       } else {
-        await client.createModel(teamId, body);
+        await client.createModel(editing.teamId, body);
         msg.success(`模型「${modelForm.displayName.trim()}」已创建`);
       }
       setModelTab('list');
       // 刷新当前供应商的模型清单
-      const rows = await client.listModels(teamId);
+      const rows = await client.listModels(editing.teamId);
       setModels(rows.filter((m) => m.providerId === editing.id));
     } catch (e: unknown) {
       // 词表外 tags → 1001（受控校验）等——服务端文案透出
@@ -357,10 +403,10 @@ export function ProvidersPage() {
   };
 
   const deleteModel = async (m: ModelDto) => {
-    if (!teamId || submitting) return;
+    if (!editing || submitting) return;
     setSubmitting(true);
     try {
-      await client.deleteModel(teamId, m.id);
+      await client.deleteModel(editing.teamId, m.id);
       msg.success(`模型「${m.displayName || m.modelKey}」已删除`);
       setModels((rows) => (rows ?? []).filter((x) => x.id !== m.id));
     } catch (e: unknown) {
@@ -379,11 +425,10 @@ export function ProvidersPage() {
 
   /** 共享管理数据装载（打开编辑弹窗时）：授权清单 + 团队成员（选人源）。 */
   const openSharing = async (p: ProviderDto) => {
-    if (!teamId) return;
     try {
       // 可见性无回读端点（§4.3 只写）——默认值由编辑预填 useEffect 取行真实状态注入
-      setGrants(await client.listProviderGrants(teamId, p.id));
-      const members = await client.listPeople(teamId);
+      setGrants(await client.listProviderGrants(p.teamId, p.id));
+      const members = await client.listPeople(p.teamId);
       setPeople(
         members.map((m) => {
           const name = m.displayName || m.username || m.userId;
@@ -399,17 +444,24 @@ export function ProvidersPage() {
     }
   };
 
-  const submitCreate = async (values: { name: string; baseUrl?: string; apiKey?: string }) => {
-    if (!teamId || submitting) return;
+  const submitCreate = async (values: { name: string; baseUrl?: string; apiKey?: string; teamId?: string }) => {
+    const tid = values.teamId ?? me?.teams[0]?.id ?? null;
+    if (!tid || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      await client.createProvider(teamId, {
+      await client.createProvider(tid, {
         name: values.name.trim(),
         protocol,
         baseUrl: values.baseUrl?.trim() ?? '',
         apiKey: values.apiKey?.trim() || null,
       });
+      // GLOBALVIEW：记忆上次创建团队（跨资源类共享键）
+      try {
+        localStorage.setItem('adk.lastResourceTeamId', tid);
+      } catch {
+        // 存储不可用忽略
+      }
       setCreating(false);
       providerForm.resetFields();
       setProtocol(1);
@@ -424,12 +476,12 @@ export function ProvidersPage() {
   };
 
   const submitEdit = async (values: { name: string; baseUrl?: string; apiKey?: string; visibility?: 1 | 2 }) => {
-    if (!teamId || !editing || submitting) return;
+    if (!editing || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       // PATCH 部分更新：apiKey 留空 = 不变更（服务端空串忽略语义）
-      await client.updateProvider(teamId, editing.id, {
+      await client.updateProvider(editing.teamId, editing.id, {
         name: values.name.trim(),
         protocol,
         baseUrl: values.baseUrl?.trim() ?? '',
@@ -439,7 +491,7 @@ export function ProvidersPage() {
       // 安全约束：仅用户显式切换过的可见性才随保存下发（visibility 无回读端点——
       // 默认值不代表行真实状态，未切换即下发会把私有行静默放大为团队可见）
       if (visibilityDirty) {
-        await client.setProviderVisibility(teamId, editing.id, values.visibility === 2 ? 2 : 1);
+        await client.setProviderVisibility(editing.teamId, editing.id, values.visibility === 2 ? 2 : 1);
       }
       setEditing(null);
       msg.success('供应商已更新');
@@ -452,10 +504,10 @@ export function ProvidersPage() {
   };
 
   const submitRemove = async () => {
-    if (!teamId || !removing || submitting) return;
+    if (!removing || submitting) return;
     setSubmitting(true);
     try {
-      await client.deleteProvider(teamId, removing.id);
+      await client.deleteProvider(removing.teamId, removing.id);
       // QA-DEF-P2-09：成功提示带影响数（会话保留，运行时提示重选供应商）
       const bound = removingBindings?.length ?? 0;
       msg.success(
@@ -473,7 +525,7 @@ export function ProvidersPage() {
 
   /** 授权添加（UserSelector 选人 + viewer/editor）；PUT 全量覆写语义——先并集再整体下发。 */
   const addGrant = async () => {
-    if (!teamId || !editing || !grantTarget) return;
+    if (!editing || !grantTarget) return;
     const next: GrantDto[] = [
       ...grants.filter((g) => g.userId !== grantTarget),
       {
@@ -485,7 +537,7 @@ export function ProvidersPage() {
     ];
     try {
       await client.putProviderGrants(
-        teamId,
+        editing.teamId,
         editing.id,
         next.map((g) => ({ userId: g.userId, relation: g.relation })),
       );
@@ -498,9 +550,9 @@ export function ProvidersPage() {
   };
 
   const removeGrant = async (userId: string, relation: string) => {
-    if (!teamId || !editing) return;
+    if (!editing) return;
     try {
-      await client.removeProviderGrant(teamId, editing.id, userId, relation);
+      await client.removeProviderGrant(editing.teamId, editing.id, userId, relation);
       setGrants((g) => g.filter((x) => x.userId !== userId));
       msg.success('授权已移除');
     } catch (e: unknown) {
@@ -511,8 +563,33 @@ export function ProvidersPage() {
   const formFields = (
     <div className="space-y-4">
       {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+      {editing == null && (me?.teams.length ?? 0) > 0 ? (
+        // GLOBALVIEW：新建显式选目标团队（编辑不迁移团队故不渲染；单团队零负担隐藏）
+        <Form.Item
+          label="所属团队"
+          name="teamId"
+          hidden={(me?.teams.length ?? 0) <= 1}
+          rules={[{ required: true, message: '请选择所属团队' }]}
+          extra={multiTenant ? '供应商归属团队；跨租户时按「租户 / 团队」展示，默认记忆上次选择' : '供应商归属团队；默认记忆上次选择'}
+        >
+          <Select
+            placeholder="选择供应商归属团队"
+            options={(me?.teams ?? []).map((x) => ({
+              value: x.id,
+              label: multiTenant ? `${x.tenantName} / ${x.name}` : x.name,
+            }))}
+            onChange={(v: string) => {
+              try {
+                localStorage.setItem('adk.lastResourceTeamId', v);
+              } catch {
+                // 存储不可用忽略
+              }
+            }}
+          />
+        </Form.Item>
+      ) : null}
       {/* QA-DEF-P2-08 提示瘦身：长解释收 label tooltip，字段行只留控件 */}
-      <Form.Item label="名称" name="name" tooltip="本团队内唯一；跨团队同名互不影响。" rules={[{ required: true, whitespace: true, message: '名称必填' }]}>
+      <Form.Item label="名称" name="name" tooltip="所选团队内唯一；跨团队同名互不影响。" rules={[{ required: true, whitespace: true, message: '名称必填' }]}>
         <Input placeholder="例如：OpenRouter" />
       </Form.Item>
       <Form.Item label="协议">
@@ -630,8 +707,6 @@ export function ProvidersPage() {
           <span className="title-accent" aria-hidden="true" />
           <h2>模型供应商</h2>
           {/* GLOBALVIEW 过渡兜底：多团队页头团队切换（单团队不渲染） */}
-          <TeamScopeSelect />
-          {currentTeam ? <Tag color="processing">{currentTeam.name}</Tag> : null}
         </div>
         <div className="header-right">
           <Link to="/" className="header-link">
@@ -685,25 +760,25 @@ export function ProvidersPage() {
           <Table
             size="middle"
             columns={columns}
-            dataSource={teamId ? (providers === null ? undefined : pager.pageRows) : []}
+            dataSource={hasTeams ? (providers === null ? undefined : pager.pageRows) : []}
             rowKey="id"
-            loading={teamId ? providers === null : false}
+            loading={hasTeams ? providers === null : false}
             pagination={false}
             locale={{
               emptyText: (
                 <EmptyState
                   icon="building"
                   variant={keyword ? 'no-match' : 'no-data'}
-                  title={keyword ? '没有匹配的供应商' : teamId ? '本团队暂无供应商' : '选择租户与团队后查看'}
+                  title={keyword ? '没有匹配的供应商' : hasTeams ? '暂无供应商' : '选择租户与团队后查看'}
                   hint={
                     keyword
                       ? '换个关键词或调整筛选条件试试'
-                      : teamId
-                        ? '点击右上角「新建供应商」接入模型服务；配置后本团队的模型清单即可在会话设置中选择'
-                        : '在顶部切换器选择租户与团队后管理本团队的模型供应商'
+                      : hasTeams
+                        ? '聚合展示你有权限的团队供应商；配置后模型清单即可在会话设置中选择'
+                        : '在顶部切换器选择租户与团队后管理模型供应商'
                   }
                   action={
-                    !keyword && teamId ? (
+                    !keyword && hasTeams ? (
                       <RequirePerm code="provider:manage" scope="team">
                         <Button type="primary" onClick={() => setCreating(true)}>
                           新建供应商

@@ -423,6 +423,13 @@ export class ApiClient {
     return this.httpFetch(`/api/teams/${teamId}/skills`);
   }
 
+  /** GLOBALVIEW 二期：跨团队聚合 skill 清单（GET /api/skills——用户团队集 × 行级可见性
+   * TEAM∨own∨团队manage∨grant；返回 {items}，DTO 行内 teamId 承载归属） */
+  async listAllSkills(): Promise<SkillDto[]> {
+    const page = await this.httpFetch<{ items: SkillDto[] }>('/api/skills');
+    return page.items ?? [];
+  }
+
   /** 新建 skill（slug 本团队内唯一；content = .md 全文，frontmatter + body）。 */
   createSkill(teamId: string, body: { slug: string; content: string; enabled?: boolean }): Promise<{ id: string }> {
     return this.httpFetch(`/api/teams/${teamId}/skills`, { json: body });
@@ -451,6 +458,12 @@ export class ApiClient {
 
   listMcpServers(teamId: string): Promise<McpServerDto[]> {
     return this.httpFetch(`/api/teams/${teamId}/mcp-servers`);
+  }
+
+  /** GLOBALVIEW 二期：跨团队聚合 MCP server 清单（GET /api/mcp-servers——同 skills 口径） */
+  async listAllMcpServers(): Promise<McpServerDto[]> {
+    const page = await this.httpFetch<{ items: McpServerDto[] }>('/api/mcp-servers');
+    return page.items ?? [];
   }
 
   /** 新建 MCP server（McpServerUpsert 形状；env/headers 明文上行，存储侧掩码）。 */
@@ -536,6 +549,12 @@ export class ApiClient {
 
   listProviders(teamId: string): Promise<ProviderDto[]> {
     return this.httpFetch(`/api/teams/${teamId}/providers`);
+  }
+
+  /** GLOBALVIEW 二期：跨团队聚合供应商清单（GET /api/providers——同 skills 口径） */
+  async listAllProviders(): Promise<ProviderDto[]> {
+    const page = await this.httpFetch<{ items: ProviderDto[] }>('/api/providers');
+    return page.items ?? [];
   }
 
   /** 新建供应商（apiKey 上行加密存储；列表只回 keySuffix）。 */

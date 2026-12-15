@@ -29,8 +29,8 @@ function renderPage(client: unknown) {
 }
 
 const PROVIDERS = [
-  { id: 'pv-1', name: 'OpenRouter', protocol: 1, baseUrl: 'https://openrouter.ai/api/v1', keySuffix: 'a1b2', enabled: true },
-  { id: 'pv-2', name: 'Anthropic 直连', protocol: 2, baseUrl: 'https://api.anthropic.com', keySuffix: '', enabled: false },
+  { id: 'pv-1', teamId: 'tm-1', name: 'OpenRouter', protocol: 1, baseUrl: 'https://openrouter.ai/api/v1', keySuffix: 'a1b2', enabled: true },
+  { id: 'pv-2', teamId: 'tm-1', name: 'Anthropic 直连', protocol: 2, baseUrl: 'https://api.anthropic.com', keySuffix: '', enabled: false },
 ];
 
 const PEOPLE = [
@@ -40,7 +40,7 @@ const PEOPLE = [
 
 function baseClient(): Record<string, unknown> {
   return {
-    listProviders: vi.fn().mockResolvedValue(PROVIDERS),
+    listAllProviders: vi.fn().mockResolvedValue(PROVIDERS),
     listPeople: vi.fn().mockResolvedValue(PEOPLE),
   };
 }
@@ -53,23 +53,23 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
 
   it('渲染列表：名称/协议 Tag/密钥尾号/启停 Tag，查询 URL 携带当前 teamId（隔离口径）', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['provider:read', 'provider:manage'] }));
-    const listProviders = vi.fn().mockResolvedValue(PROVIDERS);
-    renderPage({ listProviders });
+    const listAllProviders = vi.fn().mockResolvedValue(PROVIDERS);
+    renderPage({ listAllProviders });
     await waitFor(() => expect(screen.getByText('OpenRouter')).toBeInTheDocument());
     expect(screen.getByText('Anthropic 直连')).toBeInTheDocument();
     expect(screen.getByText('OpenAI 兼容')).toBeInTheDocument();
     expect(screen.getByText('Anthropic')).toBeInTheDocument();
     expect(screen.getByText('…a1b2')).toBeInTheDocument();
     expect(screen.getByText('未配置')).toBeInTheDocument();
-    expect(listProviders).toHaveBeenCalledWith('tm-1');
+    expect(listAllProviders).toHaveBeenCalledWith();
   });
 
   it('无团队上下文：空态引导 + 不发请求（FE1 降级口径复用）', async () => {
     resetMe();
-    const listProviders = vi.fn();
-    renderPage({ listProviders });
+    const listAllProviders = vi.fn();
+    renderPage({ listAllProviders });
     expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
-    expect(listProviders).not.toHaveBeenCalled();
+    expect(listAllProviders).not.toHaveBeenCalled();
   });
 
   it('新建：提交 ProviderUpsert 形状（apiKey 空转 null）与当前 teamId', async () => {

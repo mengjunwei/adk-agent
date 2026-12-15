@@ -600,8 +600,8 @@ export function AppSidebar(props: {
         </button>
       </div>
 
-      {/* GLOBALVIEW 一期收口：组织上下文切换器退役（读面已全量聚合，工作区 pill 完成
-          历史使命；团队域页过渡兜底=页头 TeamScopeSelect，二期聚合接入后随归属列收敛） */}
+      {/* GLOBALVIEW 收口：组织上下文切换器已退役（读面五类资源全量聚合，工作区 pill
+          完成历史使命；团队域页页头兜底 TeamScopeSelect 亦随二期聚合接入收敛退役） */}
 
       {/* 新建会话（主操作钮；C3 终稿 B：session:create 仅守写操作——无团队上下文或
           当前角色无码时禁用 + tooltip 说明原因，预期行为非缺陷） */}

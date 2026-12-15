@@ -186,6 +186,8 @@ describe('ProjectsPage（GLOBALVIEW 一期 · 聚合面）', () => {
     const disabledBtn = delBtns.find((b) => (b as HTMLButtonElement).disabled);
     expect(disabledBtn).toBeTruthy();
     expect(disabledBtn).toHaveAttribute('title', '默认项目不可删除');
+    // 偶发家族加固（记账第 5 例）：等 Table loading 遮罩退场（ant-spin-blur 期间 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     // 删除非默认行（官网重构）
     await userEvent.click(delBtns.find((b) => !(b as HTMLButtonElement).disabled) ?? delBtns[0]!);
     // QA-DEF-P2-10 影响面：计数 + 可展开明细 + 移入默认项目文案

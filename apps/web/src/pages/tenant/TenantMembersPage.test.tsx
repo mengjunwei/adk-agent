@@ -88,6 +88,8 @@ describe('TenantMembersPage', () => {
       },
     });
     await waitFor(() => expect(screen.getByRole('button', { name: '改角色' })).toBeInTheDocument());
+    // 偶发家族加固（记账第 6 例）：等 Table loading 遮罩退场（ant-spin-blur 期间 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getByRole('button', { name: '改角色' }));
     await pickSelectOption('角色', '租户成员');
     await userEvent.click(screen.getByRole('button', { name: '保存' }));

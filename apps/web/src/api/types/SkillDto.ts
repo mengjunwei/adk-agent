@@ -5,7 +5,7 @@
  * GET `/api/skills/{id}/content` 专用回读；映射函数落 skill crate（admin.rs
  * `to_dto`——wire 保持纯协议 crate，subagent P3 同款裁决）。
  */
-export type SkillDto = { id: string, 
+export type SkillDto = { id: string, teamId: string, 
 /**
  * frontmatter name（[a-z0-9-]{1,64}——框架校验即路径安全边界）
  */

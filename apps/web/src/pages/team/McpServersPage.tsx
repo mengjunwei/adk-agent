@@ -1,6 +1,5 @@
-// MCP 管理（FE2 →批5-1 antd 换装）：列表/新建/编辑/启停/删除/连通性探测。
-// 隔离口径同 SkillsPage（owner 硬性要求）：强绑定当前团队、查询永不脱 teamId、
-// 同名 slug 跨团队天然隔离（(team_id, slug) 唯一）、无团队上下文不发请求。
+// MCP 管理（FE2 →批5-1 antd 换装 →GLOBALVIEW 二期聚合）：跨团队聚合列表（GET /api/mcp-servers）/
+// 新建（显式选团队+记忆上次）/编辑/启停/删除/连通性探测；写路径 teamId 一律取行内。
 // 门控：mcp:read / 写 mcp:manage。env/headers 明文编辑、列表展示服务端掩码（envMask/headersMask）。
 // 批5-1 表单内原生 select/textarea 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -16,7 +15,6 @@ import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
-import { TeamScopeSelect } from '@/components/TeamScopeSelect';
 
 const TRANSPORT_LABEL: Record<number, string> = { 1: 'stdio', 2: 'sse', 3: 'http' };
 
@@ -65,8 +63,27 @@ export function McpServersPage() {
   const client = useApi();
   const { me } = useMe();
   const { currentTeam } = usePerm();
-  // 隔离锚 = 当前团队上下文（切换器状态），路由字符串不作锚——teamId 永来自 me/切换器
-  const teamId = me?.teams.find((t) => t.id === currentTeam?.id)?.id ?? currentTeam?.id ?? null;
+  // GLOBALVIEW 二期：归属列数据驱动显隐 + 行级写码判定（聚合行跨团队）
+  const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  const hasTeams = (me?.teams.length ?? 0) > 0;
+  const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
+  const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
+  const rowHasPerm = (tid: string, code: string) =>
+    me?.teams.find((t) => t.id === tid)?.perms.includes(code) ?? false;
+  const pickInitialTeamId = (): string | undefined => {
+    const teams = me?.teams ?? [];
+    let last: string | null = null;
+    try {
+      last = localStorage.getItem('adk.lastResourceTeamId');
+    } catch {
+      // 存储不可用忽略
+    }
+    if (last && teams.some((x) => x.id === last)) return last;
+    const cur = currentTeam?.id;
+    if (cur && teams.some((x) => x.id === cur)) return cur;
+    return teams[0]?.id;
+  };
 
   const [servers, setServers] = useState<McpServerDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -76,7 +93,7 @@ export function McpServersPage() {
 
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<McpServerDto | null>(null);
-  const [mcpForm] = Form.useForm<{ slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string }>();
+  const [mcpForm] = Form.useForm<{ slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string; teamId?: string }>();
   const [transport, setTransport] = useState(1);
   const [enabled, setEnabled] = useState(true);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -84,10 +101,11 @@ export function McpServersPage() {
   const [removing, setRemoving] = useState<McpServerDto | null>(null);
   const [probing, setProbing] = useState<string | null>(null);
 
+  // GLOBALVIEW 二期：聚合数据面（me 未装载前不发请求）
   const load = useCallback(() => {
-    if (!teamId) return;
+    if (!me) return;
     void client
-      .listMcpServers(teamId)
+      .listAllMcpServers()
       .then((rows) => {
         setLoadError(null);
         setServers(rows);
@@ -96,11 +114,17 @@ export function McpServersPage() {
         setLoadError(e instanceof Error ? e.message : 'MCP 清单加载失败');
         setServers([]);
       });
-  }, [client, teamId]);
+  }, [client, me]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  // 弹窗开时注入初始团队（destroyOnHidden 重挂载后 effect 注入——initialValue 跨重挂载不刷新）
+  useEffect(() => {
+    if (creating) mcpForm.setFieldValue('teamId', pickInitialTeamId());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [creating, mcpForm]);
 
   const filtered = useMemo(() => {
     const rows = servers ?? [];
@@ -126,6 +150,29 @@ export function McpServersPage() {
       ellipsis: true,
       render: (_, s) => <span className="cell-title">{s.slug}</span>,
     },
+    // 归属列（GLOBALVIEW 二期）：数据驱动显隐——多团队才显团队列、多租户才显租户列
+    ...(multiTeam
+      ? [
+          {
+            title: '团队',
+            dataIndex: 'teamId',
+            width: 150,
+            ellipsis: true,
+            render: (_: unknown, s: McpServerDto) => <span className="cell-muted">{teamNameOf(s.teamId)}</span>,
+          },
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            dataIndex: 'teamId',
+            width: 150,
+            ellipsis: true,
+            render: (_: unknown, s: McpServerDto) => <span className="cell-muted">{tenantNameOf(s.teamId)}</span>,
+          },
+        ]
+      : []),
     {
       title: '传输',
       dataIndex: 'transport',
@@ -170,8 +217,10 @@ export function McpServersPage() {
       width: 160,
       align: 'center',
       render: (_, s) => (
-        <RequirePerm code="mcp:manage" scope="team">
-          <span className="inline-flex justify-center gap-1">
+        // GLOBALVIEW 聚合面：写钮显隐按行内团队码（服务端实闸兜底）
+        <span className="inline-flex justify-center gap-1">
+          {rowHasPerm(s.teamId, 'mcp:manage') ? (
+            <>
             <Button
               type="text"
               size="small"
@@ -218,17 +267,18 @@ export function McpServersPage() {
               icon={<Icon name="trash" size={15} />}
               onClick={() => setRemoving(s)}
             />
-          </span>
-        </RequirePerm>
+            </>
+          ) : null}
+        </span>
       ),
     },
   ];
 
   const probe = async (s: McpServerDto) => {
-    if (!teamId || probing) return;
+    if (probing) return;
     setProbing(s.id);
     try {
-      const r = await client.probeMcpServer(teamId, s.id);
+      const r = await client.probeMcpServer(s.teamId, s.id);
       // ProbeResult 字段面按生成物：ok/latencyMs/message 语义由信封透出
       const detail = 'detail' in r && r.detail ? String(r.detail) : '';
       msg.success(`「${s.slug}」探测完成${detail ? `：${detail}` : ''}`);
@@ -240,10 +290,10 @@ export function McpServersPage() {
   };
 
   const toggleEnabled = async (s: McpServerDto) => {
-    if (!teamId || submitting) return;
+    if (submitting) return;
     setSubmitting(true);
     try {
-      await client.updateMcpServer(teamId, s.id, { enabled: !s.enabled });
+      await client.updateMcpServer(s.teamId, s.id, { enabled: !s.enabled });
       msg.success(`MCP「${s.slug}」已${s.enabled ? '停用' : '启用'}`);
       load();
     } catch (e: unknown) {
@@ -253,13 +303,20 @@ export function McpServersPage() {
     }
   };
 
-  const submitCreate = async (values: { slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string }) => {
-    if (!teamId || submitting) return;
+  const submitCreate = async (values: { slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string; teamId?: string }) => {
+    const tid = values.teamId ?? me?.teams[0]?.id ?? null;
+    if (!tid || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       // 未触碰字段以 undefined 进 onFinish values——formBody 已空安全（?? ''），无需默认覆盖
-      await client.createMcpServer(teamId, formBody({ ...values, transport, enabled }));
+      await client.createMcpServer(tid, formBody({ ...values, transport, enabled }));
+      // GLOBALVIEW：记忆上次创建团队（跨资源类共享键）
+      try {
+        localStorage.setItem('adk.lastResourceTeamId', tid);
+      } catch {
+        // 存储不可用忽略
+      }
       setCreating(false);
       mcpForm.resetFields();
       msg.success(`MCP「${values.slug.trim()}」已创建`);
@@ -271,14 +328,14 @@ export function McpServersPage() {
     }
   };
 
-  const submitEdit = async (values: { slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string }) => {
-    if (!teamId || !editing || submitting) return;
+  const submitEdit = async (values: { slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string; teamId?: string }) => {
+    if (!editing || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
       const body = formBody({ ...values, transport, enabled });
       // slug 不可改（V1）；env/headers 留空 = 不变更既有掩码值（PATCH 全省略语义）
-      await client.updateMcpServer(teamId, editing.id, {
+      await client.updateMcpServer(editing.teamId, editing.id, {
         command: body.command ?? undefined,
         args: body.args,
         baseUrl: body.baseUrl ?? undefined,
@@ -297,10 +354,10 @@ export function McpServersPage() {
   };
 
   const submitRemove = async () => {
-    if (!teamId || !removing || submitting) return;
+    if (!removing || submitting) return;
     setSubmitting(true);
     try {
-      await client.deleteMcpServer(teamId, removing.id);
+      await client.deleteMcpServer(removing.teamId, removing.id);
       msg.success(`MCP「${removing.slug}」已删除`);
       setRemoving(null);
       load();
@@ -315,7 +372,32 @@ export function McpServersPage() {
   const formFields = (
     <div className="space-y-4">
       {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
-      <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }]} extra="本团队内唯一；跨团队同名互不影响；创建后不可改名。">
+      {editing == null && (me?.teams.length ?? 0) > 0 ? (
+        // GLOBALVIEW：新建显式选目标团队（编辑不迁移团队故不渲染；单团队零负担隐藏）
+        <Form.Item
+          label="所属团队"
+          name="teamId"
+          hidden={(me?.teams.length ?? 0) <= 1}
+          rules={[{ required: true, message: '请选择所属团队' }]}
+          extra={multiTenant ? 'MCP 归属团队；跨租户时按「租户 / 团队」展示，默认记忆上次选择' : 'MCP 归属团队；默认记忆上次选择'}
+        >
+          <Select
+            placeholder="选择 MCP 归属团队"
+            options={(me?.teams ?? []).map((x) => ({
+              value: x.id,
+              label: multiTenant ? `${x.tenantName} / ${x.name}` : x.name,
+            }))}
+            onChange={(v: string) => {
+              try {
+                localStorage.setItem('adk.lastResourceTeamId', v);
+              } catch {
+                // 存储不可用忽略
+              }
+            }}
+          />
+        </Form.Item>
+      ) : null}
+      <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }]} extra="所选团队内唯一；跨团队同名互不影响；创建后不可改名。">
         <Input disabled={editing != null} placeholder="例如：filesystem" />
       </Form.Item>
       <Form.Item label="传输">
@@ -361,9 +443,6 @@ export function McpServersPage() {
         <div className="flex flex-1 items-center gap-2.5">
           <span className="title-accent" aria-hidden="true" />
           <h2>MCP 管理</h2>
-          {/* GLOBALVIEW 过渡兜底：多团队页头团队切换（单团队不渲染） */}
-          <TeamScopeSelect />
-          {currentTeam ? <Tag color="processing">{currentTeam.name}</Tag> : null}
         </div>
         <div className="header-right">
           <Link to="/" className="header-link">
@@ -418,25 +497,25 @@ export function McpServersPage() {
           <Table
             size="middle"
             columns={columns}
-            dataSource={teamId ? (servers === null ? undefined : pager.pageRows) : []}
+            dataSource={hasTeams ? (servers === null ? undefined : pager.pageRows) : []}
             rowKey="id"
-            loading={teamId ? servers === null : false}
+            loading={hasTeams ? servers === null : false}
             pagination={false}
             locale={{
               emptyText: (
                 <EmptyState
                   icon="layers"
                   variant={keyword ? 'no-match' : 'no-data'}
-                  title={keyword ? '没有匹配的 MCP Server' : teamId ? '本团队暂无 MCP Server' : '选择租户与团队后查看'}
+                  title={keyword ? '没有匹配的 MCP Server' : hasTeams ? '暂无 MCP Server' : '选择租户与团队后查看'}
                   hint={
                     keyword
                       ? '换个关键词或调整筛选条件试试'
-                      : teamId
-                        ? '点击右上角「新建 MCP」接入本团队的工具服务；同名 slug 本团队内唯一，跨团队互不可见'
-                        : '在顶部切换器选择租户与团队后管理本团队的 MCP 服务'
+                      : hasTeams
+                        ? '聚合展示你有权限的团队 MCP 服务；点击「新建 MCP」接入（slug 所选团队内唯一）'
+                        : '在顶部切换器选择租户与团队后管理 MCP 服务'
                   }
                   action={
-                    !keyword && teamId ? (
+                    !keyword && hasTeams ? (
                       <RequirePerm code="mcp:manage" scope="team">
                         <Button type="primary" onClick={() => setCreating(true)}>
                           新建 MCP

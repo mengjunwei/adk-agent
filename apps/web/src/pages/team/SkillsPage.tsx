@@ -1,9 +1,8 @@
-// Skill 管理（FE2 →批5-1 antd 换装）：列表（摘要）/新建（.md 全文）/启停/删除/内容查看。
-// 隔离口径（owner 硬性要求）：页面强绑定当前团队上下文——所有查询携带 teamId、
-// 切团队即切数据源；同名 slug 跨团队天然隔离（存储 (team_id, slug) 唯一），前端
-// 不做跨团队搜索/合并，结构上不可能串团队；无团队上下文空态不发请求（FE1 降级口径）。
-// 门控：skill:read（菜单与列表）；写操作 skill:manage。
-// 批5-1 表单内原生 textarea 保留（批5-2 随 Form 迁移换 antd）。
+// Skill 管理（FE2 →批5-1 antd 换装 →GLOBALVIEW 二期聚合）：跨团队聚合列表（GET
+// /api/skills——行级可见性 TEAM∨own∨团队manage∨grant）；归属列数据驱动显隐（多团队
+// 显团队列、多租户显租户列——经行内 teamId join me.teams 取名）；写路径 teamId 一律
+// 取行内；新建弹窗显式选团队+记忆上次（单团队零负担隐藏）。同名 slug 跨团队天然
+// 隔离（存储 (team_id, slug) 唯一）。门控：skill:read（列表）；写按行内团队码。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'antd';
@@ -14,19 +13,41 @@ import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
-import { TeamScopeSelect } from '@/components/TeamScopeSelect';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
 
+/** 新建资源记忆上次团队（GLOBALVIEW 共享键——跨资源类一致语义） */
+export const LAST_RESOURCE_TEAM_KEY = 'adk.lastResourceTeamId';
+
 export function SkillsPage() {
   const client = useApi();
   const { me } = useMe();
   const { currentTeam } = usePerm();
-  // 团队上下文（隔离锚）：路由 teamId 优先，回退 me.teams 反查
-  // 隔离锚 = 当前团队上下文（切换器状态），路由字符串不作锚——teamId 永来自 me/切换器
-  const teamId = me?.teams.find((t) => t.id === currentTeam?.id)?.id ?? currentTeam?.id ?? null;
+  // 归属列数据驱动显隐（owner 裁定）：单租户隐租户列、单团队隐团队列
+  const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  const hasTeams = (me?.teams.length ?? 0) > 0;
+  const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
+  const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
+  // 行级写码判定（聚合面行可跨团队——按钮显隐按行内团队 perms，服务端实闸兜底）
+  const rowHasPerm = (teamId: string, code: string) =>
+    me?.teams.find((t) => t.id === teamId)?.perms.includes(code) ?? false;
+  // 新建弹窗初始团队：记忆上次（仍属我的团队集）→ 当前团队 → 首个团队
+  const pickInitialTeamId = (): string | undefined => {
+    const teams = me?.teams ?? [];
+    let last: string | null = null;
+    try {
+      last = localStorage.getItem(LAST_RESOURCE_TEAM_KEY);
+    } catch {
+      // 存储不可用忽略
+    }
+    if (last && teams.some((t) => t.id === last)) return last;
+    const cur = currentTeam?.id;
+    if (cur && teams.some((t) => t.id === cur)) return cur;
+    return teams[0]?.id;
+  };
 
   const [skills, setSkills] = useState<SkillDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -35,17 +56,17 @@ export function SkillsPage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('');
   const [tagSelection, setTagSelection] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
-  const [createForm] = Form.useForm<{ slug: string; content: string }>();
+  const [createForm] = Form.useForm<{ slug: string; content: string; teamId?: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [viewing, setViewing] = useState<{ name: string; content: string } | null>(null);
   const [removing, setRemoving] = useState<SkillDto | null>(null);
 
+  // GLOBALVIEW 二期：聚合数据面（me 未装载前不发请求；无团队用户服务端回空 items）
   const load = useCallback(() => {
-    // 隔离口径：无团队上下文不发请求（空态引导，FE1 降级口径复用）
-    if (!teamId) return;
+    if (!me) return;
     void client
-      .listSkills(teamId)
+      .listAllSkills()
       .then((rows) => {
         setLoadError(null);
         setSkills(rows);
@@ -54,11 +75,18 @@ export function SkillsPage() {
         setLoadError(e instanceof Error ? e.message : 'Skill 列表加载失败');
         setSkills([]);
       });
-  }, [client, teamId]);
+  }, [client, me]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  // 弹窗开时注入初始团队（destroyOnHidden 重挂载后 effect 注入——initialValue
+  // 跨重挂载不刷新，ProvidersPage 同款教训）
+  useEffect(() => {
+    if (creating) createForm.setFieldValue('teamId', pickInitialTeamId());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [creating, createForm]);
 
   const allTags = useMemo(() => {
     const set = new Set<string>();
@@ -90,6 +118,29 @@ export function SkillsPage() {
       ellipsis: true,
       render: (_, s) => <span className="cell-title">{s.slug}</span>,
     },
+    // 归属列（GLOBALVIEW 二期）：数据驱动显隐——多团队才显团队列、多租户才显租户列
+    ...(multiTeam
+      ? [
+          {
+            title: '团队',
+            dataIndex: 'teamId',
+            width: 150,
+            ellipsis: true,
+            render: (_: unknown, s: SkillDto) => <span className="cell-muted">{teamNameOf(s.teamId)}</span>,
+          },
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            dataIndex: 'teamId',
+            width: 150,
+            ellipsis: true,
+            render: (_: unknown, s: SkillDto) => <span className="cell-muted">{tenantNameOf(s.teamId)}</span>,
+          },
+        ]
+      : []),
     {
       title: '版本',
       dataIndex: 'version',
@@ -137,37 +188,40 @@ export function SkillsPage() {
       width: 112,
       align: 'center',
       render: (_, s) => (
-        <RequirePerm code="skill:manage" scope="team">
-          <span className="inline-flex justify-center gap-1">
-            <Button
-              type="text"
-              size="small"
-              danger={s.enabled}
-              title={s.enabled ? '停用' : '启用'}
-              aria-label={s.enabled ? '停用' : '启用'}
-              icon={<Icon name="archive" size={15} />}
-              onClick={() => void toggleEnabled(s)}
-            />
-            <Button
-              type="text"
-              size="small"
-              danger
-              title="删除"
-              aria-label="删除"
-              icon={<Icon name="trash" size={15} />}
-              onClick={() => setRemoving(s)}
-            />
-          </span>
-        </RequirePerm>
+        // GLOBALVIEW 聚合面：写钮显隐按行内团队码（跨团队行不再受当前团队码误杀；服务端实闸兜底）
+        <span className="inline-flex justify-center gap-1">
+          {rowHasPerm(s.teamId, 'skill:manage') ? (
+            <>
+              <Button
+                type="text"
+                size="small"
+                danger={s.enabled}
+                title={s.enabled ? '停用' : '启用'}
+                aria-label={s.enabled ? '停用' : '启用'}
+                icon={<Icon name="archive" size={15} />}
+                onClick={() => void toggleEnabled(s)}
+              />
+              <Button
+                type="text"
+                size="small"
+                danger
+                title="删除"
+                aria-label="删除"
+                icon={<Icon name="trash" size={15} />}
+                onClick={() => setRemoving(s)}
+              />
+            </>
+          ) : null}
+        </span>
       ),
     },
   ];
 
   const toggleEnabled = async (s: SkillDto) => {
-    if (!teamId || submitting) return;
+    if (submitting) return;
     setSubmitting(true);
     try {
-      await client.updateSkill(teamId, s.id, { enabled: !s.enabled });
+      await client.updateSkill(s.teamId, s.id, { enabled: !s.enabled });
       msg.success(`Skill「${s.slug}」已${s.enabled ? '停用' : '启用'}`);
       load();
     } catch (e: unknown) {
@@ -177,13 +231,20 @@ export function SkillsPage() {
     }
   };
 
-  const submitCreate = async (values: { slug: string; content: string }) => {
+  const submitCreate = async (values: { slug: string; content: string; teamId?: string }) => {
     const trimmed = values.slug.trim();
-    if (!teamId || trimmed.length === 0 || values.content.trim().length === 0 || submitting) return;
+    const tid = values.teamId ?? me?.teams[0]?.id ?? null;
+    if (!tid || trimmed.length === 0 || values.content.trim().length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      await client.createSkill(teamId, { slug: trimmed, content: values.content });
+      await client.createSkill(tid, { slug: trimmed, content: values.content });
+      // GLOBALVIEW：记忆上次创建团队（跨资源类共享键）
+      try {
+        localStorage.setItem(LAST_RESOURCE_TEAM_KEY, tid);
+      } catch {
+        // 存储不可用忽略
+      }
       setCreating(false);
       createForm.resetFields();
       msg.success(`Skill「${trimmed}」已创建`);
@@ -196,9 +257,8 @@ export function SkillsPage() {
   };
 
   const openView = async (s: SkillDto) => {
-    if (!teamId) return;
     try {
-      const { content } = await client.getSkillContent(teamId, s.id);
+      const { content } = await client.getSkillContent(s.teamId, s.id);
       setViewing({ name: s.slug, content });
     } catch (e: unknown) {
       msg.error(e instanceof Error ? e.message : '内容加载失败');
@@ -206,10 +266,10 @@ export function SkillsPage() {
   };
 
   const submitRemove = async () => {
-    if (!teamId || !removing || submitting) return;
+    if (!removing || submitting) return;
     setSubmitting(true);
     try {
-      await client.deleteSkill(teamId, removing.id);
+      await client.deleteSkill(removing.teamId, removing.id);
       msg.success(`Skill「${removing.slug}」已删除`);
       setRemoving(null);
       load();
@@ -246,9 +306,6 @@ export function SkillsPage() {
         <div className="flex flex-1 items-center gap-2.5">
           <span className="title-accent" aria-hidden="true" />
           <h2>Skill 管理</h2>
-          {/* GLOBALVIEW 过渡兜底：多团队页头团队切换（单团队不渲染） */}
-          <TeamScopeSelect />
-          {currentTeam ? <Tag color="processing">{currentTeam.name}</Tag> : null}
         </div>
         <div className="header-right">
           <Link to="/" className="header-link">
@@ -304,25 +361,25 @@ export function SkillsPage() {
           <Table
             size="middle"
             columns={columnsWithView}
-            dataSource={teamId ? (skills === null ? undefined : pager.pageRows) : []}
+            dataSource={hasTeams ? (skills === null ? undefined : pager.pageRows) : []}
             rowKey="id"
-            loading={teamId ? skills === null : false}
+            loading={hasTeams ? skills === null : false}
             pagination={false}
             locale={{
               emptyText: (
                 <EmptyState
                   icon="file-text"
                   variant={keyword ? 'no-match' : 'no-data'}
-                  title={keyword ? '没有匹配的 Skill' : teamId ? '本团队暂无 Skill' : '选择租户与团队后查看'}
+                  title={keyword ? '没有匹配的 Skill' : hasTeams ? '暂无 Skill' : '选择租户与团队后查看'}
                   hint={
                     keyword
                       ? '换个关键词或调整筛选条件试试'
-                      : teamId
-                        ? '点击右上角「新建 Skill」上传 .md 全文；同名 slug 在本团队内唯一，跨团队互不可见'
-                        : '在顶部切换器选择租户与团队后管理本团队的 Skill 服务'
+                      : hasTeams
+                        ? '聚合展示你有权限的团队 Skill；点击「新建 Skill」上传 .md 全文（slug 所选团队内唯一）'
+                        : '在顶部切换器选择租户与团队后管理 Skill 服务'
                   }
                   action={
-                    !keyword && teamId ? (
+                    !keyword && hasTeams ? (
                       <RequirePerm code="skill:manage" scope="team">
                         <Button type="primary" onClick={() => setCreating(true)}>
                           新建 Skill
@@ -353,7 +410,33 @@ export function SkillsPage() {
       >
         <Form form={createForm} layout="vertical" onFinish={submitCreate}>
           {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
-          <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }]} extra="标识符（[a-z0-9-]），本团队内唯一；跨团队同名互不影响。">
+          {(me?.teams.length ?? 0) > 0 ? (
+            // GLOBALVIEW：显式选目标团队（多团队才显示选择器，单团队零负担；
+            // 记忆上次选择——成功创建与手动切换都落 localStorage 共享键）
+            <Form.Item
+              label="所属团队"
+              name="teamId"
+              hidden={(me?.teams.length ?? 0) <= 1}
+              rules={[{ required: true, message: '请选择所属团队' }]}
+              extra={multiTenant ? 'Skill 归属团队；跨租户时按「租户 / 团队」展示，默认记忆上次选择' : 'Skill 归属团队；默认记忆上次选择'}
+            >
+              <Select
+                placeholder="选择 Skill 归属团队"
+                options={(me?.teams ?? []).map((t) => ({
+                  value: t.id,
+                  label: multiTenant ? `${t.tenantName} / ${t.name}` : t.name,
+                }))}
+                onChange={(v: string) => {
+                  try {
+                    localStorage.setItem(LAST_RESOURCE_TEAM_KEY, v);
+                  } catch {
+                    // 存储不可用忽略
+                  }
+                }}
+              />
+            </Form.Item>
+          ) : null}
+          <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }]} extra="标识符（[a-z0-9-]），所选团队内唯一；跨团队同名互不影响。">
             <Input placeholder="例如：review-helper" />
           </Form.Item>
           <Form.Item label="内容（.md 全文）" name="content" rules={[{ required: true, whitespace: true, message: '内容必填' }]} extra="frontmatter + body；创建后可经行点击查看/编辑。">

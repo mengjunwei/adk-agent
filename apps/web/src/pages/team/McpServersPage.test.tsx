@@ -29,8 +29,8 @@ function renderPage(client: unknown) {
 }
 
 const SERVERS = [
-  { id: 'mc-1', slug: 'filesystem', transport: 1, command: 'npx -y @mcp/fs', args: ['/tmp'], envMask: ['API_KEY'], headersMask: [], baseUrl: null, enabled: true },
-  { id: 'mc-2', slug: 'websearch', transport: 2, command: null, args: [], envMask: [], headersMask: ['Authorization'], baseUrl: 'http://127.0.0.1:3000/sse', enabled: false },
+  { id: 'mc-1', teamId: 'tm-1', slug: 'filesystem', transport: 1, command: 'npx -y @mcp/fs', args: ['/tmp'], envMask: ['API_KEY'], headersMask: [], baseUrl: null, enabled: true },
+  { id: 'mc-2', teamId: 'tm-1', slug: 'websearch', transport: 2, command: null, args: [], envMask: [], headersMask: ['Authorization'], baseUrl: 'http://127.0.0.1:3000/sse', enabled: false },
 ];
 
 describe('McpServersPage（FE2 · 团队强绑定）', () => {
@@ -41,28 +41,28 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
 
   it('渲染列表：slug/传输 Tag/端点/掩码计数，查询 URL 携带当前 teamId（隔离口径）', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['mcp:read', 'mcp:manage'] }));
-    const listMcpServers = vi.fn().mockResolvedValue(SERVERS);
-    renderPage({ listMcpServers });
+    const listAllMcpServers = vi.fn().mockResolvedValue(SERVERS);
+    renderPage({ listAllMcpServers });
     await waitFor(() => expect(screen.getByText('filesystem')).toBeInTheDocument());
     expect(screen.getByText('websearch')).toBeInTheDocument();
     expect(screen.getByText('stdio')).toBeInTheDocument();
     expect(screen.getByText('sse')).toBeInTheDocument();
-    expect(listMcpServers).toHaveBeenCalledWith('tm-1');
+    expect(listAllMcpServers).toHaveBeenCalledWith();
   });
 
   it('无团队上下文：空态引导 + 不发请求（FE1 降级口径复用）', async () => {
     resetMe();
-    const listMcpServers = vi.fn();
-    renderPage({ listMcpServers });
+    const listAllMcpServers = vi.fn();
+    renderPage({ listAllMcpServers });
     expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
-    expect(listMcpServers).not.toHaveBeenCalled();
+    expect(listAllMcpServers).not.toHaveBeenCalled();
   });
 
   it('新建：提交 McpServerUpsert 形状（args 拆行、env pairs 解析）与当前 teamId', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['mcp:read', 'mcp:manage'] }));
     const createMcpServer = vi.fn().mockResolvedValue({ id: 'mc-new' });
     renderPage({
-      listMcpServers: vi.fn().mockResolvedValue([]),
+      listAllMcpServers: vi.fn().mockResolvedValue([]),
       createMcpServer,
     });
     await waitFor(() => expect(screen.getAllByText('新建 MCP').length).toBeGreaterThan(0));
@@ -84,7 +84,7 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
     await setupMe(makeMeFixture({ teamPerms: ['mcp:read', 'mcp:manage'] }));
     const probeMcpServer = vi.fn().mockResolvedValue({ ok: true });
     renderPage({
-      listMcpServers: vi.fn().mockResolvedValue(SERVERS),
+      listAllMcpServers: vi.fn().mockResolvedValue(SERVERS),
       probeMcpServer,
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '探测连通性' }).length).toBeGreaterThan(0));
@@ -99,7 +99,7 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
     await setupMe(makeMeFixture({ teamPerms: ['mcp:read', 'mcp:manage'] }));
     const deleteMcpServer = vi.fn().mockResolvedValue(undefined);
     renderPage({
-      listMcpServers: vi.fn().mockResolvedValue(SERVERS),
+      listAllMcpServers: vi.fn().mockResolvedValue(SERVERS),
       deleteMcpServer,
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
