@@ -28,6 +28,7 @@ pub async fn seed_org<C: ConnectionTrait>(
     is_admin: bool,
 ) -> Org {
     crate::tenants::ActiveModel {
+        created_by: Set(None),
         id: Set(tenant),
         name: Set(format!("t-{tenant}")),
         brand_ref: Set(None),

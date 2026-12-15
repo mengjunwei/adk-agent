@@ -34,6 +34,7 @@ async fn seed_org(db: &db_core::Database) -> (Uuid, Uuid, Uuid) {
     let team = Uuid::now_v7();
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
+        created_by: Set(None),
         name: Set(format!("team-ts-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),

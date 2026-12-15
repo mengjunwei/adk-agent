@@ -68,7 +68,10 @@ fn builtin_role_codes_valid() {
     codes.sort_unstable();
     codes.dedup();
     assert_eq!(codes.len(), total, "内置角色 code 必须唯一");
-    assert_eq!(total, 4);
+    assert_eq!(
+        total, 3,
+        "tenant_admin + team_admin + team_member（tenant_member 已随派生模型退役）"
+    );
     for role in perms::BUILTIN_ROLES {
         assert!(!role.name.is_empty(), "{} 必须有显示名", role.code);
         for code in role.perms {
@@ -136,8 +139,8 @@ fn team_member_preset_is_exact() {
         ])
     );
     assert!(
-        builtin("tenant_member").perms.is_empty(),
-        "租户成员是无权限的基础角色"
+        perms::builtin_role("tenant_member").is_none(),
+        "tenant_member 已随派生模型退役（成员归属一律落团队）"
     );
 }
 

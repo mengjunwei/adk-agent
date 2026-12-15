@@ -643,6 +643,7 @@ async fn hook_rig() -> (Arc<DbSessionService>, db_core::Database, Uuid, Arc<Runn
         name: Set(format!("tenant-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(now),
+        created_by: Set(None),
     }
     .insert(db.conn())
     .await
@@ -844,6 +845,7 @@ async fn report_rig(final_text: &str) -> ReportFixture {
         name: Set(format!("tenant-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(now),
+        created_by: Set(None),
     }
     .insert(db.conn())
     .await

@@ -115,6 +115,7 @@ async fn insert_foreign_tenant_user(conn: &DatabaseConnection) -> Uuid {
     let user = Uuid::now_v7();
     let now = chrono::Utc::now();
     let t = db_entities::tenants::ActiveModel {
+        created_by: sea_orm::Set(None),
         id: Set(tenant),
         name: Set("foreign-t".into()),
         brand_ref: Set(None),

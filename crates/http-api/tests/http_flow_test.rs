@@ -1192,26 +1192,8 @@ async fn seed_plain_user(
     .insert(st.db.conn())
     .await
     .unwrap_or_else(|e| panic!("插入测试用户失败: {e}"));
-    // 组织基座：普通用户须为租户 + 团队成员（租户成员行走 tenant_member 零码、
-    // 团队成员行走 team_member——session:create 等团队级码由此而来），否则
-    // TeamCtx/TenantCtx 提取即 404
-    let mate_role = db_entities::roles::Entity::find()
-        .filter(db_entities::roles::Column::TenantId.eq(tenant))
-        .filter(db_entities::roles::Column::Code.eq("tenant_member"))
-        .one(st.db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("查询内置角色失败: {e}"))
-        .unwrap_or_else(|| panic!("内置角色 tenant_member 应已播种"));
-    db_entities::tenant_members::ActiveModel {
-        tenant_id: Set(tenant),
-        user_id: Set(id),
-        role_id: Set(mate_role.id),
-        created_by: Set(id),
-        created_at: Set(chrono::Utc::now()),
-    }
-    .insert(st.db.conn())
-    .await
-    .unwrap_or_else(|e| panic!("插入租户成员失败: {e}"));
+    // 组织基座（QA-DEF-P3-RBAC 派生模型）：普通用户须为团队成员——租户归属与
+    // session:create 等团队级码均由此派生，否则 TeamCtx/TenantCtx 提取即 404
     let team_role = db_entities::roles::Entity::find()
         .filter(db_entities::roles::Column::TenantId.eq(tenant))
         .filter(db_entities::roles::Column::Code.eq("team_member"))
@@ -1664,21 +1646,17 @@ async fn upload_over_20mb_rejected_413() {
 
 /// Task 4.5 桌面首启（空系统）：embedded 取码 → 配对登录 → first_active_user
 /// 为空 → 同 bootstrap：租户 `local` + `local-user`（随机口令、平台管理员）+
-/// 双级成员关系 + 令牌对签发。
+/// 团队成员关系（租户归属派生）+ 令牌对签发。
 #[tokio::test]
 async fn pairing_first_run_bootstraps_local_org() {
     let (mut st, _tenant, team) = http_api::test_support::minimal_state().await;
     st.set_embedded(true);
     // 清空种子数据 → 空系统（桌面零配置首启形态；角色/perm 目录保留无碍——
-    // init_tenant 播种幂等）
+    // init_tenant 播种幂等；tenant_members 已随派生模型退役）
     db_entities::team_members::Entity::delete_many()
         .exec(st.db.conn())
         .await
         .unwrap_or_else(|e| panic!("清空团队成员失败: {e}"));
-    db_entities::tenant_members::Entity::delete_many()
-        .exec(st.db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("清空租户成员失败: {e}"));
     db_entities::teams::Entity::delete_many()
         .exec(st.db.conn())
         .await
@@ -1749,14 +1727,28 @@ async fn pairing_first_run_bootstraps_local_org() {
         local_user.is_platform_admin,
         "local-user 必为平台管理员：{local_user:?}"
     );
+    // 派生模型：成员关系唯一载体 = 团队成员行（bootstrap 落位 = 默认团队 + 团队管理员）
+    let bootstrap_member = db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.eq(local_user.id))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查团队成员失败: {e}"));
     assert!(
-        !db_entities::tenant_members::Entity::find()
-            .filter(db_entities::tenant_members::Column::UserId.eq(local_user.id))
-            .one(st.db.conn())
-            .await
-            .unwrap_or_else(|e| panic!("查租户成员失败: {e}"))
-            .is_none(),
-        "local-user 双级成员关系在位"
+        bootstrap_member.is_some(),
+        "local-user 团队成员关系在位（租户归属派生）"
+    );
+    // 派生模型自举锚：local 租户 created_by = local-user（锚缺位则本机管理员的
+    // 租户作用域码恒空集——桌面管理面全瘫；QA-DEF-P3-RBAC 回归锚）
+    let local_tenant = db_entities::tenants::Entity::find()
+        .filter(db_entities::tenants::Column::Name.eq("local"))
+        .one(st.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 local 租户失败: {e}"))
+        .unwrap_or_else(|| panic!("local 租户应已建"));
+    assert_eq!(
+        local_tenant.created_by,
+        Some(local_user.id),
+        "bootstrap 必须落 created_by 创建者锚"
     );
     // 配对首启默认项目在位（P2 决策①必选语义 + 决策②重裁：TC-BOOT-02 增格）——
     // 按配对新建的实际团队查（夹具旧 team 行已被本测试删除）

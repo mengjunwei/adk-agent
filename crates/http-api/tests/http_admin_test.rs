@@ -505,7 +505,8 @@ async fn admin_endpoints_require_permission() {
     // 组织基座门控语义：平台端点非平台管理员 403；租户端点成员缺码 403
     //（无成员关系是 404 防探测面——由 org_routes_test 覆盖）
     let org = http_api::test_support::minimal_org().await;
-    let plain = org.add_user("perm-plain", "tenant_member").await;
+    let plain = org.add_account("perm-plain").await;
+    org.add_team_member(plain, "team_member").await;
     let app = http_api::build_router(org.state.clone());
     let t = format!(
         "Bearer {}",

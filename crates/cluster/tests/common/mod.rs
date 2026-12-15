@@ -132,6 +132,7 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
         name: Set(format!("router-it-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
+        created_by: Set(None),
     }
     .insert(db.conn())
     .await

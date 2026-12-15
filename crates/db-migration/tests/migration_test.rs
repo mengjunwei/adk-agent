@@ -103,9 +103,10 @@ async fn applied_migration_version_recorded() {
     // 组织与权限基座追加 m20261212_000001_org_rbac 更新为 10；
     // 项目域追加 m20261214_000001_projects 更新为 11；
     // 供应商绑定追加 m20261214_000002_provider_binding 更新为 12；
-    // 供应商删除始终允许追加 m20261215_000001_sessions_provider_fk_drop 更新为 13
+    // 供应商删除始终允许追加 m20261215_000001_sessions_provider_fk_drop 更新为 13；
+    // RBAC 精简追加 m20261216_000001_rbac_derived_membership 更新为 14
     assert_eq!(
-        applied, 13,
+        applied, 14,
         "恰好十二个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
          m20251206_000002_board + m20261206_000003_subagent + m20261206_000004_skill + \
          m20261206_000005_subagent_fork + m20261208_000001_approval_pending + \

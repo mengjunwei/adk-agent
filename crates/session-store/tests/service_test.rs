@@ -52,6 +52,7 @@ async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uui
         name: Set(format!("tenant-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
+        created_by: Set(None),
     }
     .insert(db.conn())
     .await

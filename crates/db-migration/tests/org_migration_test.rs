@@ -199,7 +199,8 @@ async fn fk_targets(db: &db_core::Database, table: &str) -> Vec<String> {
 #[tokio::test]
 async fn up_creates_org_tables_on_sqlite() {
     let db = fresh_migrated().await;
-    for t in ["teams", "tenant_members", "team_members"] {
+    // tenant_members 已随派生模型退役（迁移 14 DROP）——断言它不复存在
+    for t in ["teams", "team_members"] {
         assert_eq!(
             count(
                 &db,
@@ -210,6 +211,20 @@ async fn up_creates_org_tables_on_sqlite() {
             "表 {t} 必须存在"
         );
     }
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tenant_members'"
+        )
+        .await,
+        0,
+        "表 tenant_members 必须已退役"
+    );
+    let tenant_cols = columns(&db, "tenants").await;
+    assert!(
+        tenant_cols.contains(&"created_by".to_string()),
+        "tenants 必须有列 created_by（派生管理员锚）：{tenant_cols:?}"
+    );
     let roles = columns(&db, "roles").await;
     for c in ["name", "scope", "builtin", "created_at"] {
         assert!(

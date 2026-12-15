@@ -121,123 +121,30 @@ pub async fn patch_team(
     }
 }
 
-// ---- 成员 ----
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AddTenantMemberBody {
-    pub username: String,
-    pub role_code: String,
-    #[serde(default)]
-    pub password: Option<String>,
-    #[serde(default)]
-    pub display_name: Option<String>,
-}
+// ---- 成员（QA-DEF-P3-RBAC 派生模型：成员页 = 团队成员并集派生视图，只读；
+// add/patch/remove 退役——成员管理统一归团队页 /api/teams/{id}/members）----
 
 pub async fn list_tenant_members(State(state): State<AppState>, ctx: TenantCtx) -> Response {
     if let Err(resp) = ctx.require(authz::perms::MEMBER_MANAGE) {
         return resp;
     }
     match state.tenant_team.list_tenant_members(ctx.tenant_id).await {
-        Ok(rows) => ok_json(rows.iter().map(member_json).collect::<Vec<_>>()),
-        Err(e) => org_err(e),
-    }
-}
-
-/// 添加租户成员（spec §5.2）：`roleCode` 必填；用户名不存在则建号（`password`
-/// 必填），已存在则直接加入。
-pub async fn add_tenant_member(
-    State(state): State<AppState>,
-    ctx: TenantCtx,
-    axum::Json(body): axum::Json<AddTenantMemberBody>,
-) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::MEMBER_MANAGE) {
-        return resp;
-    }
-    let user_id = match state.auth.find_active_by_username(&body.username).await {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            let Some(password) = body.password.as_deref() else {
-                return org_err(util::AppError::Invalid(
-                    "新成员账号必须携带 password".into(),
-                ));
-            };
-            if password.len() < 8 {
-                return org_err(util::AppError::Invalid("口令至少 8 位".into()));
-            }
-            match state
-                .auth
-                .create_account_on(
-                    state.db.conn(),
-                    &body.username,
-                    password,
-                    body.display_name.as_deref(),
-                    false,
-                )
-                .await
-            {
-                Ok(id) => id,
-                Err(e) => return org_err(e),
-            }
-        }
-        Err(e) => return org_err(e),
-    };
-    match state
-        .tenant_team
-        .add_tenant_member(
-            ctx.tenant_id,
-            user_id,
-            &body.role_code,
-            ctx.principal.user_id,
-        )
-        .await
-    {
-        Ok(()) => ok_json(serde_json::json!({ "userId": user_id.to_string() })),
-        Err(e) => org_err(e),
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PatchTenantMemberBody {
-    pub role_code: String,
-}
-
-pub async fn patch_tenant_member(
-    State(state): State<AppState>,
-    ctx: TenantCtx,
-    Path((_tenant_id, user_id)): Path<(Uuid, Uuid)>,
-    axum::Json(body): axum::Json<PatchTenantMemberBody>,
-) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::MEMBER_MANAGE) {
-        return resp;
-    }
-    match state
-        .tenant_team
-        .set_tenant_member_role(ctx.tenant_id, user_id, &body.role_code)
-        .await
-    {
-        Ok(()) => ok_json(serde_json::json!({})),
-        Err(e) => org_err(e),
-    }
-}
-
-/// 移除租户成员（spec §5.2）：同时移除其在本租户全部团队的成员关系（TenantTeamService
-/// 保护规则：最后一个 tenant_admin 4701）。
-pub async fn remove_tenant_member(
-    State(state): State<AppState>,
-    ctx: TenantCtx,
-    Path((_tenant_id, user_id)): Path<(Uuid, Uuid)>,
-) -> Response {
-    if let Err(resp) = ctx.require(authz::perms::MEMBER_MANAGE) {
-        return resp;
-    }
-    match state
-        .tenant_team
-        .remove_tenant_member(ctx.tenant_id, user_id)
-        .await
-    {
-        Ok(()) => ok_json(serde_json::json!({})),
+        Ok(rows) => ok_json(
+            rows.iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "userId": m.user_id.to_string(),
+                        "username": m.username,
+                        "displayName": m.display_name,
+                        "teamId": m.team_id.to_string(),
+                        "teamName": m.team_name,
+                        "roleCode": m.role_code,
+                        "roleName": m.role_name,
+                        "joinedAt": m.joined_at.to_rfc3339(),
+                    })
+                })
+                .collect::<Vec<_>>(),
+        ),
         Err(e) => org_err(e),
     }
 }

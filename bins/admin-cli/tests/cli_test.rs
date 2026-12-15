@@ -72,13 +72,8 @@ async fn bootstrap_is_idempotent() {
         .map(|r| r.perms.len())
         .sum();
     assert_eq!(role_perms.len(), expected, "内置角色各持其权限集");
-    // 首个管理员：租户管理员 + 默认团队的团队管理员
-    let tenant_members = db_entities::tenant_members::Entity::find()
-        .filter(db_entities::tenant_members::Column::UserId.eq(r1.admin_user_id))
-        .all(db.conn())
-        .await
-        .unwrap_or_default();
-    assert_eq!(tenant_members.len(), 1, "管理员加入首租户");
+    // QA-DEF-P3-RBAC 派生模型：首个管理员 = 默认团队的团队管理员一行
+    // （租户归属从团队归属派生，tenant_members 行不再写入）
     let team_members = db_entities::team_members::Entity::find()
         .filter(db_entities::team_members::Column::UserId.eq(r1.admin_user_id))
         .all(db.conn())
@@ -184,13 +179,8 @@ async fn bootstrap_creates_platform_admin_with_memberships() {
         .unwrap_or_else(|| panic!("管理员行缺失"));
     assert!(admin.is_platform_admin, "首账号=平台管理员");
     assert!(admin.disabled_at.is_none(), "在役账号未停用");
-    // 租户成员行（tenant_admin 角色）——查询即存在性断言，行值本身无消费方
-    let _tenant_member = db_entities::tenant_members::Entity::find()
-        .filter(db_entities::tenant_members::Column::UserId.eq(admin.id))
-        .one(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("查租户成员失败: {e}"))
-        .unwrap_or_else(|| panic!("管理员必须有租户成员行"));
+    // QA-DEF-P3-RBAC 派生模型：租户成员行退役——管理员身份 = created_by 锚
+    // + 默认团队成员行
     // 默认团队成员行（team_admin 角色）
     let team_member = db_entities::team_members::Entity::find()
         .filter(db_entities::team_members::Column::UserId.eq(admin.id))

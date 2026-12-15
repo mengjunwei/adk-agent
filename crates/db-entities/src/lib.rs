@@ -27,7 +27,6 @@ pub mod shell_rules;
 pub mod skills;
 pub mod team_members;
 pub mod teams;
-pub mod tenant_members;
 pub mod tenants;
 pub mod user_identities;
 pub mod users;

@@ -4,7 +4,7 @@
 //! /路由/按钮显隐唯一数据源，spec §5.3）；配对拆分为 consume → first_active_user →
 //! issue_for_user（空系统同 bootstrap：租户 local + local-user 随机口令 + 平台管理员）。
 use axum::extract::State;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 use crate::error_map::{auth_error_response, error_response, new_trace_id};
@@ -73,44 +73,66 @@ pub async fn me(
     let Some(user) = user.ok().flatten() else {
         return error_response(util::AppError::Unauthenticated, &new_trace_id());
     };
-    // 租户成员关系 → tenants[]（角色 + tenant_access 权限集汇总）
-    let mut tenants = Vec::new();
-    if let Ok(memberships) = db_entities::tenant_members::Entity::find()
-        .filter(db_entities::tenant_members::Column::UserId.eq(p.user_id))
-        .all(state.db.conn())
-        .await
-    {
-        for m in memberships {
-            let tenant = db_entities::tenants::Entity::find_by_id(m.tenant_id)
-                .one(state.db.conn())
-                .await
-                .ok()
-                .flatten();
-            let perms = state
-                .authz
-                .tenant_access(p.user_id, m.tenant_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|set| set.iter().cloned().collect::<Vec<_>>())
-                .unwrap_or_default();
-            let (role_code, role_name) = role_of(&state, m.role_id).await;
-            tenants.push(wire::dto::MeTenant {
-                id: m.tenant_id.to_string(),
-                name: tenant.map(|t| t.name).unwrap_or_default(),
-                role_code,
-                role_name,
-                perms,
-            });
+    // QA-DEF-P3-RBAC 派生模型：租户 = 用户所在团队（team_members join teams）
+    // 的租户集合（tenant_members 表退役——成员归属一律落团队）。tenant_access
+    // 已切派生解析，权限集口径不变。
+    let memberships: Vec<(Uuid, Option<Uuid>)> = {
+        let rows = db_entities::team_members::Entity::find()
+            .filter(db_entities::team_members::Column::UserId.eq(p.user_id))
+            .all(state.db.conn())
+            .await
+            .unwrap_or_default();
+        let team_tenant: std::collections::HashMap<Uuid, Uuid> = db_entities::teams::Entity::find()
+            .all(state.db.conn())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.id, t.tenant_id))
+            .collect();
+        let mut out: Vec<(Uuid, Option<Uuid>)> = Vec::new();
+        let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        for m in rows {
+            if let Some(t) = team_tenant.get(&m.team_id)
+                && seen.insert(*t)
+            {
+                out.push((*t, Some(m.role_id)));
+            }
         }
+        out
+    };
+    let mut tenants = Vec::new();
+    for (tenant_id, role_id) in &memberships {
+        let tenant = db_entities::tenants::Entity::find_by_id(*tenant_id)
+            .one(state.db.conn())
+            .await
+            .ok()
+            .flatten();
+        let perms = state
+            .authz
+            .tenant_access(p.user_id, *tenant_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|set| set.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let (role_code, role_name) = match role_id {
+            Some(rid) => role_of(&state, *rid).await,
+            None => (String::new(), String::new()),
+        };
+        tenants.push(wire::dto::MeTenant {
+            id: tenant_id.to_string(),
+            name: tenant.map(|t| t.name).unwrap_or_default(),
+            role_code,
+            role_name,
+            perms,
+        });
     }
-    // 团队可入集 → teams[]（spec §5.3：teams[] 供前端枚举可切换团队——须含经
-    // 租户级角色获得准入的团队，不能只看 team_members 显式行；未归档；
-    // 合并权限集 = team_access 输出（团队角色 ∪ 租户角色，Task 4.4 收口修正））
+    // 团队可入集 → teams[]（QA-DEF-P2-13 派生模型：teams = 用户所在团队的
+    // 未归档集合——「经租户级角色获得准入」的补充臂随 tenant_members 退役一并
+    // 废除：成员归属一律落团队，team_members 显式行即全集；合并权限集 =
+    // team_access 输出）
     let mut teams = Vec::new();
-    let mut seen_teams = std::collections::HashSet::new();
-    // 显式团队成员行优先（role_code/role_name 取成员行角色）
-    let mut team_sources: Vec<(Uuid, Option<Uuid>)> = db_entities::team_members::Entity::find()
+    let team_sources: Vec<(Uuid, Option<Uuid>)> = db_entities::team_members::Entity::find()
         .filter(db_entities::team_members::Column::UserId.eq(p.user_id))
         .all(state.db.conn())
         .await
@@ -118,30 +140,6 @@ pub async fn me(
         .into_iter()
         .map(|m| (m.team_id, Some(m.role_id)))
         .collect();
-    // 补充：所在租户下的其余未归档团队（经 team_access 判定准入）
-    let tenant_ids: Vec<Uuid> = db_entities::tenant_members::Entity::find()
-        .filter(db_entities::tenant_members::Column::UserId.eq(p.user_id))
-        .select_only()
-        .column(db_entities::tenant_members::Column::TenantId)
-        .into_tuple()
-        .all(state.db.conn())
-        .await
-        .unwrap_or_default();
-    for tenant_id in &tenant_ids {
-        let team_ids: Vec<Uuid> = db_entities::teams::Entity::find()
-            .select_only()
-            .column(db_entities::teams::Column::Id)
-            .filter(db_entities::teams::Column::TenantId.eq(*tenant_id))
-            .into_tuple()
-            .all(state.db.conn())
-            .await
-            .unwrap_or_default();
-        for team_id in team_ids {
-            if seen_teams.insert(team_id) {
-                team_sources.push((team_id, None));
-            }
-        }
-    }
     for (team_id_, role_id) in &team_sources {
         let Some(team) = db_entities::teams::Entity::find_by_id(*team_id_)
             .one(state.db.conn())
@@ -166,19 +164,7 @@ pub async fn me(
         let perms: Vec<String> = access.perms.iter().cloned().collect();
         let (role_code, role_name) = match role_id {
             Some(rid) => role_of(&state, *rid).await,
-            // 隐式准入（租户级角色覆盖）的团队：角色展示回退到其租户角色
-            None => {
-                let tr =
-                    db_entities::tenant_members::Entity::find_by_id((team.tenant_id, p.user_id))
-                        .one(state.db.conn())
-                        .await
-                        .ok()
-                        .flatten();
-                match tr {
-                    Some(m) => role_of(&state, m.role_id).await,
-                    None => (String::new(), String::new()),
-                }
-            }
+            None => (String::new(), String::new()),
         };
         let tenant_name = db_entities::tenants::Entity::find_by_id(team.tenant_id)
             .one(state.db.conn())
@@ -271,15 +257,12 @@ pub async fn pairing_login(
     }
 }
 
-/// 空系统首启兜底（桌面零配置）：`local` 租户 + `local-user`（随机口令、平台
-/// 管理员）+ 内置角色播种与默认团队 + 双级成员关系（TenantTeamService.init_tenant）。
+/// 空系统首启兜底（桌面零配置）：`local-user`（随机口令、平台管理员）→ `local`
+/// 租户。QA-DEF-P3-RBAC 派生模型：init_tenant 带 admin=(user,user)——created_by
+/// 锚（租户管理员码）+ 默认团队 + team_admin 成员行一次落位（锚缺位则本机
+/// 管理员的租户作用域码恒空集——桌面管理面全瘫）。
 async fn bootstrap_local_org(state: &AppState) -> util::AppResult<Uuid> {
     let password = uuid::Uuid::now_v7().simple().to_string();
-    let tenant = state
-        .tenant_team
-        .init_tenant("local", None)
-        .await
-        .map_err(|e| util::AppError::Internal(format!("本地组织初始化失败：{e}")))?;
     let user_id = state
         .auth
         .create_account_on(
@@ -290,12 +273,11 @@ async fn bootstrap_local_org(state: &AppState) -> util::AppResult<Uuid> {
             true,
         )
         .await?;
-    // 双级成员关系：租户管理员 + 默认团队团队管理员
-    state
+    let _tenant = state
         .tenant_team
-        .grant_tenant_admin(tenant.id, user_id, user_id)
+        .init_tenant("local", Some((user_id, user_id)))
         .await
-        .map_err(|e| util::AppError::Internal(format!("成员关系回填失败：{e}")))?;
+        .map_err(|e| util::AppError::Internal(format!("本地组织初始化失败：{e}")))?;
     Ok(user_id)
 }
 

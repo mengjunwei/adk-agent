@@ -143,11 +143,18 @@ pub async fn user_add(
     .insert(db.conn())
     .await
     .map_err(db_err)?;
-    // 建号即加入首租户（CLI 无操作人上下文，创建人记为新用户自己）
+    // QA-DEF-P3-RBAC 一步化邀请：建号即加入首租户默认团队（派生模型——租户
+    // 归属从团队归属派生；CLI 无操作人上下文，创建人记为新用户自己）
     let tenant_id = first_tenant_id(db).await?;
-    org_service(db)
-        .add_tenant_member(tenant_id, id, authz::perms::TENANT_MEMBER, id)
-        .await?;
+    let team = org_service(db).default_team_of(tenant_id).await?;
+    let role = org_service(db)
+        .list_roles(tenant_id, None)
+        .await?
+        .into_iter()
+        .find(|r| r.code == authz::perms::TEAM_MEMBER)
+        .unwrap_or_else(|| panic!("内置角色 team_member 应已播种"))
+        .id;
+    org_service(db).add_team_member(team, id, role, id).await?;
     Ok(id)
 }
 

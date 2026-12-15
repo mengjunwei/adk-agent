@@ -282,10 +282,33 @@ async fn route_requires_skill_manage_perm() {
     let (state, team, user) = state_with_tester().await;
     create_route_demo(&state, team, user).await;
 
-    // 非成员（降级 tester：无成员关系）打团队域列表 → TeamCtx 404（防探测，
-    // 与不存在同形——组织基座 §5.1 失败语义）
-    state.downgrade_to_normal_user().await;
-    let resp = get_list(&state, team, user).await;
+    // 非成员（无任何团队成员行的局外人账号）打团队域列表 → TeamCtx 404（防探测，
+    // 与不存在同形——组织基座 §5.1 失败语义）。派生模型下 tester 是创建者锚 +
+    // 团队行持有者，恒有准入，不能再当「非成员」观察者。
+    let outsider_user = {
+        let id = uuid::Uuid::now_v7();
+        db_entities::users::ActiveModel {
+            id: sea_orm::Set(id),
+            username: sea_orm::Set(Some("skill-outsider".into())),
+            deleted_username: sea_orm::Set(None),
+            password_hash: sea_orm::Set("test-only".into()),
+            display_name: sea_orm::Set("技能局外".into()),
+            is_platform_admin: sea_orm::Set(false),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            deleted_at: sea_orm::Set(None),
+            disabled_at: sea_orm::Set(None),
+        }
+        .insert(state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("插入局外人失败: {e}"));
+        state
+            .authz
+            .invalidate_user(id)
+            .await
+            .unwrap_or_else(|e| panic!("缓存失效失败: {e}"));
+        id
+    };
+    let resp = get_list(&state, team, outsider_user).await;
     assert_eq!(
         resp.status(),
         StatusCode::NOT_FOUND,

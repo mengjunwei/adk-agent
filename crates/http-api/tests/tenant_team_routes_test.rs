@@ -4,9 +4,9 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use tower::ServiceExt;
-use uuid::Uuid;
 
 use http_api::test_support::sign_access_token as signed_access_token;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 async fn send(
     app: &axum::Router,
@@ -131,50 +131,49 @@ async fn tenant_create_is_atomic_with_first_admin() {
     );
 }
 
-/// 租户成员添加：用户名不存在则建号（password 必填）。
+/// 租户成员添加端点退役（QA-DEF-P3-RBAC 派生模型案 2）：/api/tenants/{id}/members
+/// 只读派生视图，POST 405——成员管理统一归团队页。
 #[tokio::test]
-async fn tenant_member_add_creates_account_when_missing() {
+async fn tenant_member_add_endpoint_is_retired() {
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
     let token = signed_access_token(org.admin_user);
-    let username = format!("new-member-{}", Uuid::now_v7().simple());
-    let (status, body) = send(
+    let (status, _) = send(
         &app,
         Method::POST,
         &format!("/api/tenants/{}/members", org.tenant),
         Some(&token),
         Some(serde_json::json!({
-            "username": username,
-            "roleCode": "tenant_member",
+            "username": "new-member",
+            "roleCode": "team_member",
             "password": "pw-member-8"
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "添加成员 200：{body}");
-    assert!(
-        org.state
-            .auth
-            .find_active_by_username(&username)
-            .await
-            .unwrap_or_else(|e| panic!("查名失败: {e}"))
-            .is_some(),
-        "账号应已建"
-    );
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "退役端点 POST 405");
 }
 
-/// 团队成员只能添加本租户已有成员（4705）。
+/// 一步化加入（QA-DEF-P3-RBAC 派生模型）：局外人直接加团队成员——租户归属随
+/// 团队归属派生；原「成员必须先属于租户」（4705）守卫随 tenant_members 退役。
 #[tokio::test]
-async fn team_member_add_rejects_non_tenant_member() {
+async fn team_member_add_accepts_outsider_one_step() {
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
     let token = signed_access_token(org.admin_user);
-    // 局外人账号（不在租户）
+    // 局外人账号（不在任何租户/团队）
     let outsider = org
         .state
         .auth
         .create_account_on(org.state.db.conn(), "outsider", "pw-out-123", None, false)
         .await
         .unwrap_or_else(|e| panic!("建号失败: {e}"));
+    let role = db_entities::roles::Entity::find()
+        .filter(db_entities::roles::Column::TenantId.eq(org.tenant))
+        .filter(db_entities::roles::Column::Code.eq("team_member"))
+        .one(org.state.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查角色失败: {e}"))
+        .unwrap_or_else(|| panic!("内置角色 team_member 应已播种"));
     let (status, body) = send(
         &app,
         Method::POST,
@@ -182,13 +181,25 @@ async fn team_member_add_rejects_non_tenant_member() {
         Some(&token),
         Some(serde_json::json!({
             "userId": outsider.to_string(),
-            "roleId": Uuid::now_v7().to_string()
+            "roleId": role.id.to_string()
         })),
     )
     .await;
-    // Org 保护规则 4705（成员必须先属于租户）→ 400 信封（§5.4 业务段映射）
-    assert_eq!(status, StatusCode::BAD_REQUEST, "4705 落 400 信封：{body}");
-    assert_eq!(body["code"], 4705, "非租户成员必须 4705 拒绝：{body}");
+    assert_eq!(status, StatusCode::OK, "局外人一步化入队 200：{body}");
+    // 租户归属派生在位：outsider 经 /me 可见该租户与团队
+    let (status, me) = send(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&signed_access_token(outsider)),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "me 200：{me}");
+    assert!(
+        !me["data"]["teams"].as_array().unwrap_or(&vec![]).is_empty(),
+        "一步化后 me 应含默认团队：{me}"
+    );
 }
 
 /// 角色 CRUD + 内置角色拒改拒删（4702）。
@@ -254,14 +265,15 @@ async fn role_crud_and_builtin_protection() {
     assert_eq!(body["code"], 4702, "内置角色拒删 4702：{body}");
 }
 
-/// 最后一个 tenant_admin 不可移除（4701）。
+/// 租户成员移除端点退役（QA-DEF-P3-RBAC 派生模型）：/api/tenants/{id}/members/{uid}
+/// DELETE 405——创建者锚结构性保护（无租户级成员行可移，4701 随 tenant_members
+/// 退役；团队级最后管理员保护归 remove_team_member 服务面）。
 #[tokio::test]
-async fn last_tenant_admin_protected() {
+async fn tenant_member_remove_endpoint_is_retired() {
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
     let token = signed_access_token(org.admin_user);
-    // tester 是唯一 tenant_admin 成员——移除自己被 4701 拒
-    let (status, body) = send(
+    let (status, _) = send(
         &app,
         Method::DELETE,
         &format!("/api/tenants/{}/members/{}", org.tenant, org.admin_user),
@@ -269,8 +281,116 @@ async fn last_tenant_admin_protected() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "4701 落 400 信封：{body}");
-    assert_eq!(body["code"], 4701, "最后管理员拒移 4701：{body}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "退役端点未注册（fallback 同形 404，不泄露端点存在性）"
+    );
+}
+
+/// 派生成员视图正例（QA-DEF-P3-RBAC 案 2）：GET /api/tenants/{id}/members =
+/// 团队成员并集 + 行内来源团队标注（tester 经默认团队 team_admin 行入列）。
+#[tokio::test]
+async fn tenant_members_derived_view_lists_union() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    // 再入一步化一名成员（team_member 行）
+    let mate = org.add_account("view-mate").await;
+    org.add_team_member(mate, "team_member").await;
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/tenants/{}/members", org.tenant),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "派生视图 200：{body}");
+    let rows = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data：{body}"));
+    assert!(
+        rows.iter()
+            .any(|r| r["userId"].as_str() == Some(&org.admin_user.to_string())),
+        "tester（team_admin 行）应在派生视图：{body}"
+    );
+    let mate_row = rows
+        .iter()
+        .find(|r| r["userId"].as_str() == Some(&mate.to_string()))
+        .unwrap_or_else(|| panic!("mate 应在派生视图：{body}"));
+    assert_eq!(
+        mate_row["roleCode"], "team_member",
+        "行内角色标注：{mate_row}"
+    );
+    assert!(
+        !mate_row["teamName"].as_str().unwrap_or_default().is_empty(),
+        "行内来源团队标注非空：{mate_row}"
+    );
+}
+
+/// /me 恢复实证口径（QA-DEF-P3-RBAC 在线事故第四查的回归锚）：code:0 且
+/// user/isPlatformAdmin/tenants/teams 全字段完整、租户与团队 perms 非空。
+#[tokio::test]
+async fn me_returns_full_context_with_derived_perms() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    let (status, body) = send(&app, Method::GET, "/api/auth/me", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "me 200：{body}");
+    assert_eq!(body["code"], 0, "信封 code:0：{body}");
+    let d = &body["data"];
+    assert!(
+        !d["user"]["id"].as_str().unwrap_or_default().is_empty()
+            && !d["user"]["username"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+            && !d["user"]["displayName"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+        "user 字段完整：{body}"
+    );
+    assert_eq!(
+        d["isPlatformAdmin"].as_bool(),
+        Some(true),
+        "平台管理员标记在位：{body}"
+    );
+    let tenants = d["tenants"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tenants：{body}"));
+    assert!(!tenants.is_empty(), "tenants 非空：{body}");
+    for t in tenants {
+        assert!(
+            !t["id"].as_str().unwrap_or_default().is_empty()
+                && !t["name"].as_str().unwrap_or_default().is_empty()
+                && !t["roleCode"].as_str().unwrap_or_default().is_empty(),
+            "租户行字段完整：{t}"
+        );
+        assert!(
+            !t["perms"].as_array().unwrap_or(&vec![]).is_empty(),
+            "创建者锚：租户作用域码非空：{t}"
+        );
+    }
+    let teams = d["teams"]
+        .as_array()
+        .unwrap_or_else(|| panic!("teams：{body}"));
+    assert!(!teams.is_empty(), "teams 非空：{body}");
+    for t in teams {
+        assert!(
+            !t["id"].as_str().unwrap_or_default().is_empty()
+                && !t["tenantId"].as_str().unwrap_or_default().is_empty()
+                && !t["tenantName"].as_str().unwrap_or_default().is_empty()
+                && !t["name"].as_str().unwrap_or_default().is_empty()
+                && !t["roleCode"].as_str().unwrap_or_default().is_empty(),
+            "团队行字段完整：{t}"
+        );
+        assert!(
+            !t["perms"].as_array().unwrap_or(&vec![]).is_empty(),
+            "团队作用域码非空：{t}"
+        );
+    }
 }
 
 /// 局外人访问团队端点 404（非成员且无团队级码——防探测与不存在同形）。
@@ -393,8 +513,9 @@ async fn me_returns_merged_team_perms() {
 async fn member_without_code_gets_403() {
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
-    // 租户成员（内置 tenant_member 零码）
-    let mate = org.add_user("no-code-mate", "tenant_member").await;
+    // 派通成员（team_member：read/use 无 manage；member:manage 缺）
+    let mate = org.add_account("no-code-mate").await;
+    org.add_team_member(mate, "team_member").await;
     let token = org.login("no-code-mate").await;
     let (status, _) = send(
         &app,
@@ -407,11 +528,9 @@ async fn member_without_code_gets_403() {
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "租户成员缺 member:manage 403"
+        "派通成员缺 member:manage 403"
     );
-    // 同一用户挂团队（team_member：read/use 无 manage）后：新建供应商需
-    // provider:manage → 403（成员身份，非 404）
-    org.add_team_member(mate, "team_member").await;
+    // 同一成员新建供应商需 provider:manage → 403（成员身份，非 404）
     let (status, _) = send(
         &app,
         Method::POST,
@@ -464,10 +583,11 @@ async fn provider_visibility_and_grants_matrix() {
         "属主切私有 200：url={res_url} body={body}"
     );
 
-    // 三类观察者：只读成员（team_member）、manage 非属主（tenant_admin）
-    let viewer = org.add_user("matrix-viewer", "tenant_member").await;
+    // 三类观察者：只读成员（team_member）、manage 非属主（团队级 team_admin 行）
+    let viewer = org.add_account("matrix-viewer").await;
     org.add_team_member(viewer, "team_member").await;
-    let manager = org.add_user("matrix-manager", "tenant_admin").await;
+    let manager = org.add_account("matrix-manager").await;
+    org.add_team_member(manager, "team_admin").await;
     let viewer_token = org.login("matrix-viewer").await;
     let manager_token = org.login("matrix-manager").await;
     let _ = manager;
@@ -620,13 +740,13 @@ async fn session_list_follows_grants() {
     let app = http_api::build_router(org.state.clone());
     let list_url = format!("/api/teams/{}/sessions", org.team);
 
-    // 三个团队成员各建一席：alice / bob / carol（租户成员身份 + 团队成员行）
-    let alice = org.add_user("list-alice", "tenant_member").await;
-    let bob = org.add_user("list-bob", "tenant_member").await;
-    let _carol = org.add_user("list-carol", "tenant_member").await;
+    // 三个团队成员各建一席：alice / bob / carol（一步化团队成员行）
+    let alice = org.add_account("list-alice").await;
+    let bob = org.add_account("list-bob").await;
+    let carol = org.add_account("list-carol").await;
     org.add_team_member(alice, "team_member").await;
     org.add_team_member(bob, "team_member").await;
-    org.add_team_member(_carol, "team_member").await;
+    org.add_team_member(carol, "team_member").await;
     let alice_token = org.login("list-alice").await;
     let bob_token = org.login("list-bob").await;
     let carol_token = org.login("list-carol").await;
@@ -758,7 +878,7 @@ async fn session_list_follows_grants() {
         StatusCode::OK,
         "建无 session:create 的团队级角色：{body}"
     );
-    let browsr = org.add_user("list-browsr", "tenant_member").await;
+    let browsr = org.add_account("list-browsr").await;
     org.add_team_member(browsr, "browse_only").await;
     let browsr_token = org.login("list-browsr").await;
     let (status, body) = send(

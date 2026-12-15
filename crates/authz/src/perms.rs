@@ -222,8 +222,6 @@ pub struct BuiltinRole {
 
 /// 内置角色 code：租户管理员。
 pub const TENANT_ADMIN: &str = "tenant_admin";
-/// 内置角色 code：租户成员。
-pub const TENANT_MEMBER: &str = "tenant_member";
 /// 内置角色 code：团队管理员。
 pub const TEAM_ADMIN: &str = "team_admin";
 /// 内置角色 code：团队成员。
@@ -265,13 +263,6 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
             PROJECT_MANAGE,
             MENU_PROJECTS,
         ],
-    },
-    // 进团队的前提，无权限
-    BuiltinRole {
-        code: TENANT_MEMBER,
-        name: "租户成员",
-        scope: RoleScope::Tenant,
-        perms: &[],
     },
     // 全部团队级码（资源与菜单）
     BuiltinRole {

@@ -22,9 +22,9 @@ db-core.workspace = true
 sea-orm.workspace = true
 sea-orm-migration.workspace = true
 async-trait.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-uuid.workspace = true
 db-entities.workspace = true
 chrono.workspace = true
 tokio.workspace = true

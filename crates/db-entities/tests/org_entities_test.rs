@@ -1,6 +1,6 @@
-//! 组织与权限基座实体落库往返（spec §2）：teams / tenant_members / team_members 三个新
-//! 实体，roles / perm_items / 资源表的新列；`team_id` 在库层必填——缺省插入必须被拒。
-//! 风格沿用仓库惯例：测试体内不用 unwrap()/expect()。
+//! 组织与权限基座实体落库往返（spec §2）：teams / team_members 实体，roles / perm_items /
+//! 资源表的新列；`team_id` 在库层必填——缺省插入必须被拒。tenant_members 已随派生模型
+//! 退役（成员归属一律落团队）。风格沿用仓库惯例：测试体内不用 unwrap()/expect()。
 use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
 use uuid::Uuid;
 
@@ -19,6 +19,7 @@ async fn seed_tenant_user(db: &db_core::Database) -> (Uuid, Uuid) {
     let (tenant, user) = (Uuid::now_v7(), Uuid::now_v7());
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
+        created_by: Set(None),
         name: Set("t0".into()),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
@@ -130,18 +131,8 @@ async fn org_entities_roundtrip() {
         .unwrap_or_else(|| panic!("perm_items 行不存在"));
     assert_eq!(got.kind, 1);
 
-    // 成员表（复合主键）
+    // 成员表（复合主键；tenant_members 已退役——派生模型成员归属一律落团队）
     let now = chrono::Utc::now();
-    db_entities::tenant_members::ActiveModel {
-        tenant_id: Set(tenant),
-        user_id: Set(user),
-        role_id: Set(role),
-        created_by: Set(user),
-        created_at: Set(now),
-    }
-    .insert(db.conn())
-    .await
-    .unwrap_or_else(|e| panic!("插入 tenant_members 失败: {e}"));
     db_entities::team_members::ActiveModel {
         team_id: Set(team),
         user_id: Set(user),
@@ -152,13 +143,6 @@ async fn org_entities_roundtrip() {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("插入 team_members 失败: {e}"));
-    let tenant_rows = db_entities::tenant_members::Entity::find()
-        .filter(db_entities::tenant_members::Column::TenantId.eq(tenant))
-        .all(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("读取 tenant_members 失败: {e}"));
-    assert_eq!(tenant_rows.len(), 1);
-    assert_eq!(tenant_rows[0].role_id, role);
     let team_rows = db_entities::team_members::Entity::find()
         .filter(db_entities::team_members::Column::TeamId.eq(team))
         .all(db.conn())

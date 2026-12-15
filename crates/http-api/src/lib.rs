@@ -254,12 +254,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         )
         .route(
             "/api/tenants/{tenant_id}/members",
-            get(routes::tenant::list_tenant_members).post(routes::tenant::add_tenant_member),
-        )
-        .route(
-            "/api/tenants/{tenant_id}/members/{user_id}",
-            axum::routing::patch(routes::tenant::patch_tenant_member)
-                .delete(routes::tenant::remove_tenant_member),
+            get(routes::tenant::list_tenant_members),
         )
         .route(
             "/api/tenants/{tenant_id}/roles",

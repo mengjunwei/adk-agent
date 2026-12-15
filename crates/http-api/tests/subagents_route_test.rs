@@ -281,6 +281,7 @@ async fn list_session_subagents_scoped_by_access() {
     let foreign_user = Uuid::now_v7();
     let now = chrono::Utc::now();
     db_entities::tenants::ActiveModel {
+        created_by: sea_orm::Set(None),
         id: Set(foreign_tenant),
         name: Set("sa-route-foreign".into()),
         brand_ref: Set(None),
@@ -714,6 +715,7 @@ async fn cancel_subagent_scoped_by_access() {
     let foreign_user = Uuid::now_v7();
     let now = chrono::Utc::now();
     db_entities::tenants::ActiveModel {
+        created_by: sea_orm::Set(None),
         id: Set(foreign_tenant),
         name: Set("sa-cancel-foreign".into()),
         brand_ref: Set(None),

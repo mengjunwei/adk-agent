@@ -5,7 +5,7 @@
 use authz::perms::{self, PermScope, RoleScope};
 use authz::{GrantsBook, Scope};
 use kv_memory::MemoryCache;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -44,7 +44,6 @@ struct World {
     team2: Uuid,
     owner: Uuid,
     admin_role: Uuid,
-    member_role: Uuid,
     team_admin_role: Uuid,
     team_member_role: Uuid,
 }
@@ -63,12 +62,12 @@ impl World {
         let book = GrantsBook::new(db, Arc::new(MemoryCache::<String, String>::new(1024)));
         let (tenant, owner) = insert_tenant(book.conn()).await;
         let (other, _) = insert_tenant(book.conn()).await;
-        // 四个内置角色（与 authz::perms::BUILTIN_ROLES 同权限集；夹具直插）
-        let mut roles = [Uuid::nil(); 4];
+        // 三个内置角色（与 authz::perms::BUILTIN_ROLES 同权限集；夹具直插）
+        let mut roles = [Uuid::nil(); 3];
         for (slot, def) in roles.iter_mut().zip(perms::BUILTIN_ROLES) {
             *slot = insert_role(book.conn(), tenant, def.code, def.scope, def.perms).await;
         }
-        let [admin_role, member_role, team_admin_role, team_member_role] = roles;
+        let [admin_role, team_admin_role, team_member_role] = roles;
         let team = insert_team(book.conn(), tenant, owner, "一组", false).await;
         let team2 = insert_team(book.conn(), tenant, owner, "二组", false).await;
         Self {
@@ -79,7 +78,6 @@ impl World {
             team2,
             owner,
             admin_role,
-            member_role,
             team_admin_role,
             team_member_role,
         }
@@ -99,13 +97,41 @@ impl World {
         insert_role(self.book.conn(), tenant, code, scope, perms).await
     }
 
-    /// 加入本租户，挂指定角色（角色归属不作约束——越权用例靠它造脏数据）。
+    /// QA-DEF-P3-RBAC 派生模型：加入本租户任一团队（租户身份从团队归属派生；
+    /// 角色语义由用例自定——越权用例靠它造脏数据）。
     async fn in_tenant(&self, user: Uuid, role: Uuid) {
-        insert_tenant_member(self.book.conn(), self.tenant, user, role, self.owner).await;
+        let team = self.first_team_of_tenant(self.tenant).await;
+        insert_team_member(self.book.conn(), team, user, role, self.owner).await;
+    }
+
+    /// 该租户第一个团队（fixture 顺序播种，恒存在）。
+    async fn first_team_of_tenant(&self, tenant: Uuid) -> Uuid {
+        db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tenant))
+            .one(self.book.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查团队失败: {e}"))
+            .unwrap_or_else(|| panic!("租户 {tenant} 应有团队"))
+            .id
     }
 
     async fn in_team(&self, team: Uuid, user: Uuid, role: Uuid) {
         insert_team_member(self.book.conn(), team, user, role, self.owner).await;
+    }
+
+    /// 派生模型创建者锚：把用户写为租户创建者（tenants.created_by → 恒租户管理员）。
+    async fn set_creator(&self, tenant: Uuid, user: Uuid) {
+        let t = db_entities::tenants::Entity::find_by_id(tenant)
+            .one(self.book.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查租户失败: {e}"))
+            .unwrap_or_else(|| panic!("租户 {tenant} 应存在"));
+        let mut am: db_entities::tenants::ActiveModel = t.into();
+        am.created_by = Set(Some(user));
+        or_panic(
+            am.update(self.book.conn()).await,
+            "更新 tenants.created_by 失败",
+        );
     }
 
     async fn team(&self, tenant: Uuid, name: &str, archived: bool) -> Uuid {
@@ -182,6 +208,7 @@ async fn insert_tenant(conn: &DatabaseConnection) -> (Uuid, Uuid) {
     or_panic(
         db_entities::tenants::ActiveModel {
             id: Set(id),
+            created_by: Set(None),
             name: Set(format!("t-{id}")),
             brand_ref: Set(None),
             created_at: Set(chrono::Utc::now()),
@@ -277,27 +304,6 @@ async fn insert_role(
     id
 }
 
-async fn insert_tenant_member(
-    conn: &DatabaseConnection,
-    tenant: Uuid,
-    user: Uuid,
-    role: Uuid,
-    actor: Uuid,
-) {
-    or_panic(
-        db_entities::tenant_members::ActiveModel {
-            tenant_id: Set(tenant),
-            user_id: Set(user),
-            role_id: Set(role),
-            created_by: Set(actor),
-            created_at: Set(chrono::Utc::now()),
-        }
-        .insert(conn)
-        .await,
-        "插入 tenant_members 失败",
-    );
-}
-
 async fn insert_team_member(
     conn: &DatabaseConnection,
     team: Uuid,
@@ -337,10 +343,15 @@ async fn platform_code_requires_platform_admin() {
             "非平台管理员恒拒：{scope:?}"
         );
     }
-    // 租户管理员不是平台管理员：不持平台码
+    // 租户管理员（创建者锚派生）不是平台管理员：不持平台码
     let tenant_admin = w.user(w.tenant, false).await;
-    w.in_tenant(tenant_admin, w.admin_role).await;
+    w.set_creator(w.tenant, tenant_admin).await;
     let tenant = Scope::Tenant(w.tenant);
+    assert!(
+        w.has(tenant_admin, false, &tenant, perms::TEAM_MANAGE)
+            .await,
+        "对照：派生管理员在租户作用域持租户码"
+    );
     assert!(
         !w.has(tenant_admin, false, &tenant, perms::USER_MANAGE)
             .await
@@ -392,54 +403,63 @@ async fn platform_admin_has_no_implicit_tenant_or_team_access() {
 }
 
 #[tokio::test]
-async fn tenant_scope_reads_tenant_role_only() {
+async fn tenant_scope_is_creator_admin_or_empty_for_members() {
     let w = World::new().await;
-    let auditor = w
-        .custom_role(
-            w.tenant,
-            "auditor",
-            RoleScope::Tenant,
-            &[
-                perms::AUDIT_READ,
-                perms::MENU_TENANT,
-                perms::PROVIDER_MANAGE,
-            ],
-        )
-        .await;
-    let u = w.user(w.tenant, false).await;
-    assert!(w.tenant_perms(u, w.tenant).await.is_none(), "未加入租户");
     let tenant = Scope::Tenant(w.tenant);
+
+    // 创建者锚：恒租户管理员，租户作用域 = 内置管理员全量码（租户级+团队级资源码）
+    let creator = w.user(w.tenant, false).await;
+    w.set_creator(w.tenant, creator).await;
+    let tenant_admin_codes = owned(
+        perms::builtin_role("tenant_admin")
+            .unwrap_or_else(|| panic!("内置角色 tenant_admin 必须存在"))
+            .perms,
+    );
+    assert_eq!(
+        sorted(&w.tenant_perms(creator, w.tenant).await.unwrap_or_default()),
+        tenant_admin_codes
+    );
+    assert_eq!(
+        sorted(&w.perms_of(creator, false, &tenant).await),
+        tenant_admin_codes
+    );
+    assert!(w.has(creator, false, &tenant, perms::AUDIT_READ).await);
+    assert!(w.has(creator, false, &tenant, perms::TEAM_MANAGE).await);
+    assert!(w.has(creator, false, &tenant, perms::PROVIDER_MANAGE).await);
+    assert!(
+        !w.has(creator, false, &tenant, perms::USER_MANAGE).await,
+        "平台码不经租户作用域放行"
+    );
+
+    // 派通成员（加入团队）：租户作用域为空集，但成员身份成立
+    let u = w.user(w.tenant, false).await;
+    assert!(
+        w.tenant_perms(u, w.tenant).await.is_none(),
+        "未加入任何团队"
+    );
     assert!(w.perms_of(u, false, &tenant).await.is_empty());
 
-    w.in_tenant(u, auditor).await;
+    w.in_team(w.team, u, w.team_member_role).await;
     // 夹具直插成员行绕过了服务层的失效：TTL 内仍命中旧的「非成员」，需显式失效
     assert!(
         w.tenant_perms(u, w.tenant).await.is_none(),
         "TTL 缓存命中，非成员状态不变"
     );
     or_panic(w.book.invalidate_user(u).await, "invalidate_user 失败");
-    let expected = owned(&[
-        perms::AUDIT_READ,
-        perms::MENU_TENANT,
-        perms::PROVIDER_MANAGE,
-    ]);
     assert_eq!(
-        sorted(&w.tenant_perms(u, w.tenant).await.unwrap_or_default()),
-        expected
+        w.tenant_perms(u, w.tenant).await,
+        Some(HashSet::new()),
+        "派通成员：Some(空集)"
     );
-    assert_eq!(sorted(&w.perms_of(u, false, &tenant).await), expected);
-    assert!(w.has(u, false, &tenant, perms::AUDIT_READ).await);
-    assert!(
-        !w.has(u, false, &tenant, perms::TEAM_MANAGE).await,
-        "角色未持有的码拒绝"
-    );
+    assert!(w.perms_of(u, false, &tenant).await.is_empty());
+    assert!(!w.has(u, false, &tenant, perms::AUDIT_READ).await);
 
-    // 团队成员行不改变租户作用域的权限集（团队角色的码不进租户作用域）
-    w.in_team(w.team, u, w.team_member_role).await;
+    // 团队角色的码不改变租户作用域的权限集（团队级码不进租户作用域）
+    w.in_team(w.team2, u, w.team_admin_role).await;
     or_panic(w.book.invalidate_user(u).await, "invalidate_user 失败");
-    assert_eq!(sorted(&w.perms_of(u, false, &tenant).await), expected);
+    assert!(w.perms_of(u, false, &tenant).await.is_empty());
 
-    // 他租户：不是成员
+    // 他租户：不是成员（无团队归属、非创建者）
     assert!(w.tenant_perms(u, w.other).await.is_none());
     assert!(
         w.perms_of(u, false, &Scope::Tenant(w.other))
@@ -449,54 +469,58 @@ async fn tenant_scope_reads_tenant_role_only() {
 }
 
 #[tokio::test]
-async fn team_scope_unions_roles_and_keeps_only_team_codes() {
+async fn team_scope_unions_creator_codes_and_team_role() {
     let w = World::new().await;
-    // 租户级角色持一个租户码 + 一个团队码；团队角色为 team_member
-    let ops = w
-        .custom_role(
-            w.tenant,
-            "ops",
-            RoleScope::Tenant,
-            &[perms::AUDIT_READ, perms::PROVIDER_MANAGE],
-        )
-        .await;
-    let u = w.user(w.tenant, false).await;
-    w.in_tenant(u, ops).await;
-    w.in_team(w.team, u, w.team_member_role).await;
+    // 创建者锚并入：租户管理员（创建者派生）的团队级码 ∪ 团队角色码
+    let creator = w.user(w.tenant, false).await;
+    w.set_creator(w.tenant, creator).await;
+    w.in_team(w.team, creator, w.team_member_role).await;
 
-    let access = or_panic(w.book.team_access(u, w.team).await, "team_access 失败")
-        .unwrap_or_else(|| panic!("团队成员必须有团队准入"));
+    let access = or_panic(
+        w.book.team_access(creator, w.team).await,
+        "team_access 失败",
+    )
+    .unwrap_or_else(|| panic!("团队成员必须有团队准入"));
     assert!(access.is_member);
     assert_eq!(access.tenant_id, w.tenant);
-    let team_member = perms::builtin_role("team_member")
-        .unwrap_or_else(|| panic!("内置角色 team_member 必须存在"))
-        .perms;
-    let mut expected = owned(team_member);
-    expected.push(perms::PROVIDER_MANAGE.to_string());
-    expected.sort();
-    assert_eq!(sorted(&access.perms), expected, "团队角色 ∪ 租户角色");
+    let expected = catalog_codes(PermScope::Team);
+    assert_eq!(
+        sorted(&access.perms),
+        expected,
+        "团队角色码 ∪ 创建者并入的租户管理员团队级码（后者已含团队级全集）"
+    );
 
     let team = Scope::Team(w.team);
-    assert_eq!(sorted(&w.perms_of(u, false, &team).await), expected);
-    assert!(w.has(u, false, &team, perms::SKILL_USE).await);
-    assert!(w.has(u, false, &team, perms::PROVIDER_MANAGE).await);
+    assert_eq!(sorted(&w.perms_of(creator, false, &team).await), expected);
+    assert!(w.has(creator, false, &team, perms::SKILL_USE).await);
     assert!(
-        !w.has(u, false, &team, perms::AUDIT_READ).await,
+        w.has(creator, false, &team, perms::SESSION_MANAGE_ANY)
+            .await
+    );
+    assert!(
+        !w.has(creator, false, &team, perms::AUDIT_READ).await,
+        "租户级码不在团队作用域判定"
+    );
+    assert!(
+        !w.has(creator, false, &team, perms::MEMBER_MANAGE).await,
         "租户级码不在团队作用域判定"
     );
 
-    // 租户级角色里的团队码对该租户下每个团队生效（非成员团队：可进入，is_member=false）
-    let access2 = or_panic(w.book.team_access(u, w.team2).await, "team_access 失败")
-        .unwrap_or_else(|| panic!("租户级团队码必须打开其他团队的准入"));
+    // 创建者的团队级码对该租户下每个团队生效（非成员团队：可进入，is_member=false）
+    let access2 = or_panic(
+        w.book.team_access(creator, w.team2).await,
+        "team_access 失败",
+    )
+    .unwrap_or_else(|| panic!("创建者的团队级码必须打开其他团队的准入"));
     assert!(!access2.is_member);
-    assert_eq!(sorted(&access2.perms), owned(&[perms::PROVIDER_MANAGE]));
+    assert_eq!(sorted(&access2.perms), expected);
 }
 
 #[tokio::test]
-async fn tenant_admin_role_applies_in_every_team_of_that_tenant() {
+async fn tenant_creator_admin_applies_in_every_team_of_that_tenant() {
     let w = World::new().await;
     let admin = w.user(w.tenant, false).await;
-    w.in_tenant(admin, w.admin_role).await;
+    w.set_creator(w.tenant, admin).await;
     let team_codes = catalog_codes(PermScope::Team);
     for team in [w.team, w.team2] {
         let access = or_panic(w.book.team_access(admin, team).await, "team_access 失败")
@@ -517,7 +541,7 @@ async fn tenant_admin_role_applies_in_every_team_of_that_tenant() {
             "租户级码不在团队作用域判定"
         );
     }
-    // 他租户的团队：不开放
+    // 他租户的团队：不开放（非他租户创建者）
     let foreign_team = w.team(w.other, "乙组", false).await;
     assert!(
         or_panic(
@@ -578,9 +602,8 @@ async fn default_deny_for_outsiders_and_unknown_codes() {
 #[tokio::test]
 async fn team_access_none_for_outsider_archived_or_missing_team() {
     let w = World::new().await;
-    // 租户成员（tenant_member 无任何码）但不是团队成员：无团队准入
+    // 未加入任何团队的用户：无团队准入（派生模型：无独立租户成员行概念）
     let plain = w.user(w.tenant, false).await;
-    w.in_tenant(plain, w.member_role).await;
     assert!(or_panic(w.book.team_access(plain, w.team).await, "team_access 失败").is_none());
     assert!(
         w.perms_of(plain, false, &Scope::Team(w.team))
@@ -590,7 +613,6 @@ async fn team_access_none_for_outsider_archived_or_missing_team() {
 
     // 团队成员：本团队可进入，已归档团队与不存在的团队不可
     let member = w.user(w.tenant, false).await;
-    w.in_tenant(member, w.member_role).await;
     w.in_team(w.team, member, w.team_member_role).await;
     assert!(or_panic(w.book.team_access(member, w.team).await, "team_access 失败").is_some());
     let archived = w.team(w.tenant, "旧组", true).await;
@@ -616,12 +638,12 @@ async fn team_access_none_for_outsider_archived_or_missing_team() {
 }
 
 #[tokio::test]
-async fn team_access_some_for_tenant_admin_without_membership() {
+async fn team_access_some_for_tenant_creator_without_membership() {
     let w = World::new().await;
     let admin = w.user(w.tenant, false).await;
-    w.in_tenant(admin, w.admin_role).await;
+    w.set_creator(w.tenant, admin).await;
     let access = or_panic(w.book.team_access(admin, w.team).await, "team_access 失败")
-        .unwrap_or_else(|| panic!("租户管理员经租户级角色进入团队"));
+        .unwrap_or_else(|| panic!("租户创建者经派生管理员码进入团队"));
     assert!(!access.is_member, "不是团队成员");
     assert_eq!(access.tenant_id, w.tenant);
     assert_eq!(sorted(&access.perms), catalog_codes(PermScope::Team));
@@ -630,84 +652,96 @@ async fn team_access_some_for_tenant_admin_without_membership() {
 #[tokio::test]
 async fn role_is_narrowed_by_tenant_and_assignment_level() {
     let w = World::new().await;
-    // 他租户的角色挂到本租户成员行（脏数据面）：角色按租户收窄，不得放行
+    // 他租户的角色挂到团队成员行（脏数据面）：角色按租户收窄——成员身份仍在，码为空
     let intruder = w
-        .custom_role(w.other, "intruder", RoleScope::Tenant, &[perms::AUDIT_READ])
-        .await;
-    let u = w.user(w.tenant, false).await;
-    w.in_tenant(u, intruder).await;
-    assert!(
-        w.tenant_perms(u, w.tenant)
-            .await
-            .unwrap_or_default()
-            .is_empty()
-    );
-    assert!(
-        !w.has(u, false, &Scope::Tenant(w.tenant), perms::AUDIT_READ)
-            .await
-    );
-
-    // 团队级角色挂到租户成员行（层级不符）：不计权限，也不打开团队准入
-    let misplaced = w
         .custom_role(
-            w.tenant,
-            "misplaced",
+            w.other,
+            "intruder",
             RoleScope::Team,
             &[perms::PROVIDER_MANAGE],
         )
         .await;
+    let u = w.user(w.tenant, false).await;
+    w.in_team(w.team, u, intruder).await;
+    let access = or_panic(w.book.team_access(u, w.team).await, "team_access 失败")
+        .unwrap_or_else(|| panic!("团队成员行存在即有准入"));
+    assert!(access.is_member);
+    assert!(access.perms.is_empty(), "他租户的角色不得放行");
+
+    // 租户级角色挂到团队行（层级不符）：不计权限；也不打开租户作用域码
+    let misplaced = w
+        .custom_role(
+            w.tenant,
+            "misplaced",
+            RoleScope::Tenant,
+            &[perms::AUDIT_READ],
+        )
+        .await;
     let v = w.user(w.tenant, false).await;
-    w.in_tenant(v, misplaced).await;
+    w.in_team(w.team, v, misplaced).await;
+    let access = or_panic(w.book.team_access(v, w.team).await, "team_access 失败")
+        .unwrap_or_else(|| panic!("团队成员行存在即有准入"));
+    assert!(access.is_member);
+    assert!(access.perms.is_empty(), "层级不符的角色不计码");
     assert!(
         w.tenant_perms(v, w.tenant)
             .await
             .unwrap_or_default()
-            .is_empty()
+            .is_empty(),
+        "团队行不打开租户作用域码"
     );
-    assert!(or_panic(w.book.team_access(v, w.team).await, "team_access 失败").is_none());
 
-    // 租户级角色挂到团队成员行（层级不符）：不计权限
-    let x = w.user(w.tenant, false).await;
-    w.in_tenant(x, w.member_role).await;
-    w.in_team(w.team, x, w.admin_role).await;
-    let access = or_panic(w.book.team_access(x, w.team).await, "team_access 失败")
-        .unwrap_or_else(|| panic!("团队成员行存在即有准入"));
-    assert!(access.perms.is_empty());
+    // 创建者锚只并入内置 tenant_admin 的码：自定义租户角色不经创建者额外生效，
+    // 创建者租户作用域码恒为内置管理员全集（此处对照 AUDIT_READ 命中即证）
+    w.custom_role(
+        w.tenant,
+        "creator-only",
+        RoleScope::Tenant,
+        &[perms::AUDIT_READ],
+    )
+    .await;
+    let c = w.user(w.tenant, false).await;
+    w.set_creator(w.tenant, c).await;
+    assert!(
+        w.has(c, false, &Scope::Tenant(w.tenant), perms::AUDIT_READ)
+            .await,
+        "创建者持内置管理员全量码（含 AUDIT_READ）"
+    );
 }
 
 #[tokio::test]
 async fn invalidate_user_takes_effect_immediately() {
     let w = World::new().await;
     let ops = w
-        .custom_role(w.tenant, "ops", RoleScope::Tenant, &[perms::AUDIT_READ])
+        .custom_role(w.tenant, "ops", RoleScope::Team, &[perms::PROVIDER_MANAGE])
         .await;
     let u = w.user(w.tenant, false).await;
-    w.in_tenant(u, ops).await;
-    let tenant = Scope::Tenant(w.tenant);
+    w.in_team(w.team, u, ops).await;
+    let team = Scope::Team(w.team);
     assert_eq!(
-        sorted(&w.perms_of(u, false, &tenant).await),
-        owned(&[perms::AUDIT_READ])
+        sorted(&w.perms_of(u, false, &team).await),
+        owned(&[perms::PROVIDER_MANAGE])
     );
     // 绕过服务层直改库（模拟外部变更）：TTL 内仍命中旧缓存
     or_panic(
         db_entities::role_permissions::ActiveModel {
             role_id: Set(ops),
-            perm_code: Set(perms::MENU_TENANT.into()),
+            perm_code: Set(perms::SKILL_MANAGE.into()),
         }
         .insert(w.book.conn())
         .await,
         "插入 role_permissions 失败",
     );
     assert_eq!(
-        sorted(&w.perms_of(u, false, &tenant).await),
-        owned(&[perms::AUDIT_READ]),
+        sorted(&w.perms_of(u, false, &team).await),
+        owned(&[perms::PROVIDER_MANAGE]),
         "TTL 缓存命中，旧权限集不变"
     );
     // 显式失效：回源重算
     or_panic(w.book.invalidate_user(u).await, "invalidate_user 失败");
     assert_eq!(
-        sorted(&w.perms_of(u, false, &tenant).await),
-        owned(&[perms::AUDIT_READ, perms::MENU_TENANT]),
+        sorted(&w.perms_of(u, false, &team).await),
+        owned(&[perms::PROVIDER_MANAGE, perms::SKILL_MANAGE]),
         "失效后读到新权限集"
     );
 }
@@ -716,28 +750,27 @@ async fn invalidate_user_takes_effect_immediately() {
 #[tokio::test]
 async fn has_perm_in_tenant_interim_adapter() {
     let w = World::new().await;
-    // users.is_platform_admin 充当平台管理员标记：平台码经它通过，其余码来自租户级角色
+    // users.is_platform_admin 充当平台管理员标记：平台码经它通过，租户码来自创建者锚
     let admin = w.user(w.tenant, true).await;
-    w.in_tenant(admin, w.admin_role).await;
+    w.set_creator(w.tenant, admin).await;
     assert!(w.in_tenant_has(admin, w.tenant, perms::TENANT_MANAGE).await);
     assert!(
         w.in_tenant_has(admin, w.tenant, perms::PROVIDER_MANAGE)
             .await
     );
-    // 他租户上下文不生效
+    // 他租户上下文不生效（非他租户创建者）
     assert!(
         !w.in_tenant_has(admin, w.other, perms::PROVIDER_MANAGE)
             .await
     );
 
+    // 派通成员：租户作用域为空集——团队角色的码不进租户上下文
     let plain = w.user(w.tenant, false).await;
-    w.in_tenant(plain, w.member_role).await;
+    w.in_team(w.team, plain, w.team_admin_role).await;
     assert!(
         !w.in_tenant_has(plain, w.tenant, perms::TENANT_MANAGE).await,
         "非平台管理员不持平台码"
     );
-    // 团队级角色在租户上下文下不生效（团队路由改走团队作用域后才生效）
-    w.in_team(w.team, plain, w.team_admin_role).await;
     assert!(
         !w.in_tenant_has(plain, w.tenant, perms::PROVIDER_MANAGE)
             .await

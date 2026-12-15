@@ -65,9 +65,13 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         .unwrap_or_else(|e| panic!("迁移失败: {e}"));
 
     // FK 父行：tenants → users（foreign_keys=ON 下 users.tenant_id 引用 tenants.id）
+    // QA-DEF-P3-RBAC 派生模型 bootstrap 形态：tester 先建，created_by 锚 → 租户
+    // 管理员码；团队行挂 team_admin（团队级角色）→ 团队码。与 init_tenant 落位一致。
+    let tester = Uuid::now_v7();
     let tenant = Uuid::now_v7();
     db_entities::tenants::ActiveModel {
         id: sea_orm::Set(tenant),
+        created_by: sea_orm::Set(Some(tester)),
         name: sea_orm::Set("t0".into()),
         brand_ref: sea_orm::Set(None),
         created_at: sea_orm::Set(chrono::Utc::now()),
@@ -75,7 +79,6 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("插入租户失败: {e}"));
-    let tester = Uuid::now_v7();
     db_entities::users::ActiveModel {
         id: sea_orm::Set(tester),
         username: sea_orm::Set(Some("tester".into())),
@@ -125,25 +128,25 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         .ensure_tenant_roles(tenant)
         .await
         .unwrap_or_else(|e| panic!("内置角色播种失败: {e}"));
-    // tester 挂租户管理员成员行：组织基座起判定按成员行角色（users.is_admin 不再
-    // 短路放行）——否则依赖 tester 可管理面的既有用例全线 403。
-    let admin_role = db_entities::roles::Entity::find()
+    // QA-DEF-P3-RBAC 派生模型：tester 身份 = created_by 锚（租户管理员码）+
+    // 默认团队的 team_admin 团队成员行（团队级码；tenant_members 表已退役）
+    let team_admin_role = db_entities::roles::Entity::find()
         .filter(db_entities::roles::Column::TenantId.eq(tenant))
-        .filter(db_entities::roles::Column::Code.eq("tenant_admin"))
+        .filter(db_entities::roles::Column::Code.eq("team_admin"))
         .one(db.conn())
         .await
         .unwrap_or_else(|e| panic!("查询内置角色失败: {e}"))
-        .unwrap_or_else(|| panic!("内置角色 tenant_admin 应已播种"));
-    db_entities::tenant_members::ActiveModel {
-        tenant_id: sea_orm::Set(tenant),
+        .unwrap_or_else(|| panic!("内置角色 team_admin 应已播种"));
+    db_entities::team_members::ActiveModel {
+        team_id: sea_orm::Set(team),
         user_id: sea_orm::Set(tester),
-        role_id: sea_orm::Set(admin_role.id),
+        role_id: sea_orm::Set(team_admin_role.id),
         created_by: sea_orm::Set(tester),
         created_at: sea_orm::Set(chrono::Utc::now()),
     }
     .insert(db.conn())
     .await
-    .unwrap_or_else(|e| panic!("插入租户成员失败: {e}"));
+    .unwrap_or_else(|e| panic!("插入团队成员失败: {e}"));
     let sessions = Arc::new(session::SessionService::new(
         db.clone(),
         transcript::TranscriptStore::new(db.clone(), mk_storage()),
@@ -443,7 +446,7 @@ impl crate::state::AppState {
 
     /// 测试辅助：把夹具用户（tester）降为普通用户（is_admin=false、无成员行）。
     /// 用于端点组 B 的权限码门控 403 用例：组织基座起判定按成员行角色
-    /// （has_perm_in_tenant 读 tenant_members→角色→权限集，is_admin 不短路），
+    /// （派生模型：判定按团队成员行角色 + created_by 锚，is_admin 不短路），
     /// 降级须同时移除租户成员行——这才是新模型的「无角色」。
     pub async fn downgrade_to_normal_user(&self) {
         let m = db_entities::users::Entity::find()
@@ -457,8 +460,9 @@ impl crate::state::AppState {
             let mut am = m.into_active_model();
             am.is_platform_admin = sea_orm::Set(false);
             am.update(self.db.conn()).await.ok();
-            db_entities::tenant_members::Entity::delete_many()
-                .filter(db_entities::tenant_members::Column::UserId.eq(tester_id))
+            // 派生模型「无角色」= 移除全部团队成员行（租户归属随之派生取消）
+            db_entities::team_members::Entity::delete_many()
+                .filter(db_entities::team_members::Column::UserId.eq(tester_id))
                 .exec(self.db.conn())
                 .await
                 .ok();
@@ -500,41 +504,16 @@ impl TestOrg {
             .unwrap_or_else(|e| panic!("建号失败: {e}"))
     }
 
-    /// 计划口径帮助函数：建账号 + 挂租户成员行（内置角色 code）。
+    /// 计划口径帮助函数（QA-DEF-P3-RBAC 派生模型）：建账号 + 挂团队成员行
+    /// （租户归属从团队归属派生，一步化）。
     pub async fn add_user(&self, username: &str, role_code: &str) -> Uuid {
         let uid = self.add_account(username).await;
-        self.add_tenant_member(uid, role_code).await;
+        self.add_team_member(uid, role_code).await;
         uid
     }
 
-    /// 挂租户成员行（本租户内置角色 code）并失效判定缓存。
-    pub async fn add_tenant_member(&self, user_id: Uuid, role_code: &str) {
-        let role = db_entities::roles::Entity::find()
-            .filter(db_entities::roles::Column::TenantId.eq(self.tenant))
-            .filter(db_entities::roles::Column::Code.eq(role_code))
-            .one(self.state.db.conn())
-            .await
-            .unwrap_or_else(|e| panic!("查询角色失败: {e}"))
-            .unwrap_or_else(|| panic!("内置角色 {role_code} 应已播种"));
-        db_entities::tenant_members::ActiveModel {
-            tenant_id: sea_orm::Set(self.tenant),
-            user_id: sea_orm::Set(user_id),
-            role_id: sea_orm::Set(role.id),
-            created_by: sea_orm::Set(self.user),
-            created_at: sea_orm::Set(chrono::Utc::now()),
-        }
-        .insert(self.state.db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("插入租户成员失败: {e}"));
-        self.state
-            .authz
-            .invalidate_user(user_id)
-            .await
-            .unwrap_or_else(|e| panic!("缓存失效失败: {e}"));
-    }
-
-    /// 挂团队成员行（本租户内置团队级角色 code，如 team_member/team_admin）并
-    /// 失效判定缓存；用户须已持本租户成员关系（4705 保护规则由 TenantTeamService 把关）。
+    /// QA-DEF-P3-RBAC 派生模型：挂团队成员行（本租户内置角色 code）并失效判定
+    /// 缓存——租户归属从团队归属派生，一行即成员。
     pub async fn add_team_member(&self, user_id: Uuid, role_code: &str) {
         let role = db_entities::roles::Entity::find()
             .filter(db_entities::roles::Column::TenantId.eq(self.tenant))

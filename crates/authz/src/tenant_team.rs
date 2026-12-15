@@ -9,10 +9,10 @@
 use super::{GrantsBook, db_err};
 use crate::perms::{self, PermKind, RoleScope};
 use chrono::{DateTime, Utc};
-use db_entities::{role_permissions, roles, team_members, tenant_members};
+use db_entities::{role_permissions, roles, team_members};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
-    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,6 +32,20 @@ pub struct MemberRow {
     pub username: Option<String>,
     pub display_name: String,
     pub role_id: Uuid,
+    pub role_code: String,
+    pub role_name: String,
+    pub joined_at: DateTime<Utc>,
+}
+
+/// 派生成员行（QA-DEF-P3-RBAC 派生视图：各团队成员并集 + 行内来源团队标注；
+/// add/remove 退役——成员管理统一归团队页）。
+#[derive(Debug, Clone)]
+pub struct DerivedMemberRow {
+    pub user_id: Uuid,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub team_id: Uuid,
+    pub team_name: String,
     pub role_code: String,
     pub role_name: String,
     pub joined_at: DateTime<Utc>,
@@ -77,6 +91,9 @@ impl TenantTeamService {
             id: Set(Uuid::now_v7()),
             name: Set(validate_name(name, "租户名")?),
             brand_ref: Set(None),
+            // QA-DEF-P3-RBAC 派生模型自举锚：创建者恒为租户管理员（admin None
+            // = 空租户占位，创建后经 grant_tenant_admin 落位）
+            created_by: Set(admin.as_ref().map(|(user, _)| *user)),
             created_at: Set(chrono::Utc::now()),
         };
         let txn = conn.begin().await.map_err(db_err)?;
@@ -84,10 +101,17 @@ impl TenantTeamService {
             let tenant = tenant.insert(&txn).await.map_err(db_err)?;
             perms::seed_perm_items(&txn).await?;
             seed_builtin_roles(&txn, tenant.id).await?;
+            // 派生模型：管理员身份经 created_by 派生，无租户成员行可写；但成员
+            // 归属一律落团队——管理员仍需默认团队 + 团队管理员行（否则租户无任何
+            // 团队，any_admin 无属主可取、派生成员视图为空）。
             if let Some((user_id, actor)) = admin {
                 assert_active_user(&txn, user_id).await?;
-                assert_active_user(&txn, actor).await?;
-                assign_tenant_admin(&txn, tenant.id, user_id, actor).await?;
+                let team = match find_team_by_name(&txn, tenant.id, DEFAULT_TEAM_NAME).await? {
+                    Some(team) => team,
+                    None => insert_team(&txn, tenant.id, DEFAULT_TEAM_NAME, user_id).await?,
+                };
+                let team_admin = role_by_code(&txn, tenant.id, perms::TEAM_ADMIN).await?;
+                insert_team_member(&txn, team.id, user_id, team_admin.id, actor).await?;
             }
             Ok(tenant)
         }
@@ -110,7 +134,6 @@ impl TenantTeamService {
 
     /// 把用户设为租户管理员：加入租户（`tenant_admin`）并成为默认团队的团队管理员
     /// （默认团队不存在则补建）。引导（bootstrap / 桌面配对）用；已是租户成员时拒绝，
-    /// 调整既有成员的角色走 [`Self::set_tenant_member_role`]。原子，提交后失效缓存。
     pub async fn grant_tenant_admin(
         &self,
         tenant_id: Uuid,
@@ -122,11 +145,15 @@ impl TenantTeamService {
             assert_tenant(&txn, tenant_id).await?;
             assert_active_user(&txn, user_id).await?;
             assert_active_user(&txn, actor).await?;
-            if tenant_member_row(&txn, tenant_id, user_id).await?.is_some() {
-                return Err(AppError::Invalid("该用户已是本租户成员".into()));
-            }
             seed_builtin_roles(&txn, tenant_id).await?;
-            assign_tenant_admin(&txn, tenant_id, user_id, actor).await?;
+            // 派生模型：管理员身份经 tenants.created_by 派生——引导落位 = 默认
+            // 团队 + 团队管理员团队成员行（无租户成员行可写）
+            let team = match find_team_by_name(&txn, tenant_id, DEFAULT_TEAM_NAME).await? {
+                Some(team) => team,
+                None => insert_team(&txn, tenant_id, DEFAULT_TEAM_NAME, actor).await?,
+            };
+            let team_admin = role_by_code(&txn, tenant_id, perms::TEAM_ADMIN).await?;
+            insert_team_member(&txn, team.id, user_id, team_admin.id, actor).await?;
             Ok(())
         }
         .await;
@@ -180,10 +207,32 @@ impl TenantTeamService {
         }
     }
 
-    /// 租户里任一管理员（最早的持内置 `tenant_admin` 者）；没有管理员则最早的成员；
-    /// 没有任何成员返回 None。给 CLI 导入这类「没有操作人上下文」的写入当属主。
+    /// 租户里任一成员（最早加入者优先）——QA-DEF-P3-RBAC 派生模型：成员资格
+    /// 一律落团队，「任一管理员」与「任一成员」合一；没有任何成员返回 None。
+    /// 给 CLI 导入这类「没有操作人上下文」的写入当属主。
     pub async fn any_admin(&self, tenant_id: Uuid) -> AppResult<Option<Uuid>> {
-        tenant_admin_of(self.db.conn(), tenant_id).await
+        let tenant_teams: Vec<Uuid> = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tenant_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let mut members: Vec<(chrono::DateTime<chrono::Utc>, Uuid)> = Vec::new();
+        for team in &tenant_teams {
+            members.extend(
+                team_members::Entity::find()
+                    .filter(team_members::Column::TeamId.eq(*team))
+                    .all(self.db.conn())
+                    .await
+                    .map_err(db_err)?
+                    .into_iter()
+                    .map(|m| (m.created_at, m.user_id)),
+            );
+        }
+        members.sort();
+        Ok(members.first().map(|(_, user)| *user))
     }
 
     // ---- 团队 ----
@@ -253,102 +302,67 @@ impl TenantTeamService {
 
     // ---- 成员 ----
 
-    pub async fn list_tenant_members(&self, tenant_id: Uuid) -> AppResult<Vec<MemberRow>> {
+    /// QA-DEF-P3-RBAC 派生视图（owner 裁定案 2）：本租户有哪些人 = 各团队成员
+    /// **并集**（跨团队用户去重），行内携带「来源团队」标注（team_name + 该用户
+    /// 在此团队的 role_code）；add/remove 退役——成员管理统一归团队页。
+    pub async fn list_tenant_members(&self, tenant_id: Uuid) -> AppResult<Vec<DerivedMemberRow>> {
         let conn = self.db.conn();
         assert_tenant(conn, tenant_id).await?;
-        let members = tenant_members::Entity::find()
-            .filter(tenant_members::Column::TenantId.eq(tenant_id))
-            .order_by_asc(tenant_members::Column::CreatedAt)
-            .order_by_asc(tenant_members::Column::UserId)
+        let team_ids: Vec<Uuid> = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tenant_id))
             .all(conn)
             .await
             .map_err(db_err)?
             .into_iter()
-            .map(|m| (m.user_id, m.role_id, m.created_at))
+            .map(|t| t.id)
             .collect();
-        member_rows(conn, members).await
-    }
-
-    /// 把用户加入租户，挂租户级角色（按 code；内置角色 `tenant_admin` / `tenant_member`）。
-    pub async fn add_tenant_member(
-        &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        role_code: &str,
-        actor: Uuid,
-    ) -> AppResult<()> {
-        let conn = self.db.conn();
-        let role = role_by_code(conn, tenant_id, role_code).await?;
-        require_level(&role, RoleScope::Tenant)?;
-        assert_active_user(conn, user_id).await?;
-        assert_active_user(conn, actor).await?;
-        if tenant_member_row(conn, tenant_id, user_id).await?.is_some() {
-            return Err(AppError::Invalid("该用户已是本租户成员".into()));
-        }
-        insert_tenant_member(conn, tenant_id, user_id, role.id, actor).await?;
-        self.book.invalidate_user(user_id).await
-    }
-
-    /// 调整租户成员的角色（按 code）。
-    pub async fn set_tenant_member_role(
-        &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        role_code: &str,
-    ) -> AppResult<()> {
-        let txn = self.db.conn().begin().await.map_err(db_err)?;
-        let result = async {
-            let role = role_by_code(&txn, tenant_id, role_code).await?;
-            require_level(&role, RoleScope::Tenant)?;
-            let Some(current) = tenant_member_row(&txn, tenant_id, user_id).await? else {
-                return Err(AppError::NotFound);
+        let mut rows: Vec<DerivedMemberRow> = Vec::new();
+        let mut seen_users: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        for team_id in team_ids {
+            let Some(team) = db_entities::teams::Entity::find_by_id(team_id)
+                .one(conn)
+                .await
+                .map_err(db_err)?
+            else {
+                continue;
             };
-            if current.role_id != role.id {
-                assert_not_last_tenant_admin(&txn, tenant_id, user_id).await?;
-                let mut am = current.into_active_model();
-                am.role_id = Set(role.id);
-                am.update(&txn).await.map_err(db_err)?;
-            }
-            Ok(())
-        }
-        .await;
-        finish(txn, result).await?;
-        self.book.invalidate_user(user_id).await
-    }
-
-    /// 移除租户成员，并连带移除其在本租户全部团队的成员关系。
-    pub async fn remove_tenant_member(&self, tenant_id: Uuid, user_id: Uuid) -> AppResult<()> {
-        let txn = self.db.conn().begin().await.map_err(db_err)?;
-        let result = async {
-            if tenant_member_row(&txn, tenant_id, user_id).await?.is_none() {
-                return Err(AppError::NotFound);
-            }
-            assert_not_last_tenant_admin(&txn, tenant_id, user_id).await?;
-            let team_ids: Vec<Uuid> = db_entities::teams::Entity::find()
-                .select_only()
-                .column(db_entities::teams::Column::Id)
-                .filter(db_entities::teams::Column::TenantId.eq(tenant_id))
-                .into_tuple()
-                .all(&txn)
+            let members = team_members::Entity::find()
+                .filter(team_members::Column::TeamId.eq(team_id))
+                .order_by_asc(team_members::Column::CreatedAt)
+                .all(conn)
                 .await
                 .map_err(db_err)?;
-            if !team_ids.is_empty() {
-                team_members::Entity::delete_many()
-                    .filter(team_members::Column::UserId.eq(user_id))
-                    .filter(team_members::Column::TeamId.is_in(team_ids))
-                    .exec(&txn)
+            for tm in members {
+                if !seen_users.insert(tm.user_id) {
+                    continue; // 跨团队用户去重（首团队先见优先）
+                }
+                let Some(role) = db_entities::roles::Entity::find_by_id(tm.role_id)
+                    .one(conn)
                     .await
-                    .map_err(db_err)?;
+                    .map_err(db_err)?
+                else {
+                    continue; // 脏数据防御（角色行缺失）
+                };
+                let Some(user) = db_entities::users::Entity::find_by_id(tm.user_id)
+                    .one(conn)
+                    .await
+                    .map_err(db_err)?
+                else {
+                    continue; // 用户行缺失防御
+                };
+                rows.push(DerivedMemberRow {
+                    user_id: tm.user_id,
+                    username: user.username,
+                    display_name: user.display_name,
+                    team_id,
+                    team_name: team.name.clone(),
+                    role_code: role.code.clone(),
+                    role_name: role.name.clone(),
+                    joined_at: tm.created_at,
+                });
             }
-            tenant_members::Entity::delete_by_id((tenant_id, user_id))
-                .exec(&txn)
-                .await
-                .map_err(db_err)?;
-            Ok(())
         }
-        .await;
-        finish(txn, result).await?;
-        self.book.invalidate_user(user_id).await
+        Ok(rows)
     }
 
     pub async fn list_team_members(&self, team_id: Uuid) -> AppResult<Vec<MemberRow>> {
@@ -385,15 +399,6 @@ impl TenantTeamService {
         // 有效性——非本租户成员的探测不得借无效 role_id 提前拿到不同错误码
         assert_active_user(conn, user_id).await?;
         assert_active_user(conn, actor).await?;
-        if tenant_member_row(conn, team.tenant_id, user_id)
-            .await?
-            .is_none()
-        {
-            return Err(AppError::Org(
-                ErrorCode::NOT_TENANT_MEMBER,
-                "成员必须先属于该租户".into(),
-            ));
-        }
         if team_member_row(conn, team_id, user_id).await?.is_some() {
             return Err(AppError::Invalid("该用户已是本团队成员".into()));
         }
@@ -444,21 +449,10 @@ impl TenantTeamService {
     pub async fn remove_user_everywhere(&self, user_id: Uuid) -> AppResult<()> {
         let txn = self.db.conn().begin().await.map_err(db_err)?;
         let result = async {
-            let memberships = tenant_members::Entity::find()
-                .filter(tenant_members::Column::UserId.eq(user_id))
-                .all(&txn)
-                .await
-                .map_err(db_err)?;
-            for m in &memberships {
-                assert_not_last_tenant_admin(&txn, m.tenant_id, user_id).await?;
-            }
+            // QA-DEF-P3-RBAC 派生模型：移除全部团队成员行——租户归属随之派生取消
+            // （创建者锚例外：created_by 恒租户管理员，不因团队移除而失权）
             team_members::Entity::delete_many()
                 .filter(team_members::Column::UserId.eq(user_id))
-                .exec(&txn)
-                .await
-                .map_err(db_err)?;
-            tenant_members::Entity::delete_many()
-                .filter(tenant_members::Column::UserId.eq(user_id))
                 .exec(&txn)
                 .await
                 .map_err(db_err)?;
@@ -887,17 +881,6 @@ async fn find_team<C: ConnectionTrait>(
         .map_err(db_err)
 }
 
-async fn tenant_member_row<C: ConnectionTrait>(
-    conn: &C,
-    tenant_id: Uuid,
-    user_id: Uuid,
-) -> AppResult<Option<tenant_members::Model>> {
-    tenant_members::Entity::find_by_id((tenant_id, user_id))
-        .one(conn)
-        .await
-        .map_err(db_err)
-}
-
 async fn team_member_row<C: ConnectionTrait>(
     conn: &C,
     team_id: Uuid,
@@ -909,82 +892,16 @@ async fn team_member_row<C: ConnectionTrait>(
         .map_err(db_err)
 }
 
-/// 持有该角色的全部用户（租户成员行与团队成员行两侧）。
+/// 持有该角色的全部用户（QA-DEF-P3-RBAC 派生模型：团队成员行即全集）。
 async fn role_holders<C: ConnectionTrait>(conn: &C, role_id: Uuid) -> AppResult<Vec<Uuid>> {
-    let mut ids: Vec<Uuid> = tenant_members::Entity::find()
+    team_members::Entity::find()
         .select_only()
-        .column(tenant_members::Column::UserId)
-        .filter(tenant_members::Column::RoleId.eq(role_id))
+        .column(team_members::Column::UserId)
+        .filter(team_members::Column::RoleId.eq(role_id))
         .into_tuple()
         .all(conn)
         .await
-        .map_err(db_err)?;
-    ids.extend(
-        team_members::Entity::find()
-            .select_only()
-            .column(team_members::Column::UserId)
-            .filter(team_members::Column::RoleId.eq(role_id))
-            .into_tuple::<Uuid>()
-            .all(conn)
-            .await
-            .map_err(db_err)?,
-    );
-    Ok(ids)
-}
-
-/// 最后一个租户管理员保护：`user_id` 在该租户持内置 `tenant_admin` 且是唯一持有者时，
-/// 任何移除 / 降级都拒绝（4701）。
-async fn assert_not_last_tenant_admin<C: ConnectionTrait>(
-    conn: &C,
-    tenant_id: Uuid,
-    user_id: Uuid,
-) -> AppResult<()> {
-    let Some(member) = tenant_member_row(conn, tenant_id, user_id).await? else {
-        return Ok(());
-    };
-    let Some(role) = roles::Entity::find_by_id(member.role_id)
-        .one(conn)
-        .await
-        .map_err(db_err)?
-    else {
-        return Ok(());
-    };
-    if role.builtin && role.code == perms::TENANT_ADMIN {
-        let holders = tenant_members::Entity::find()
-            .filter(tenant_members::Column::TenantId.eq(tenant_id))
-            .filter(tenant_members::Column::RoleId.eq(role.id))
-            .count(conn)
-            .await
-            .map_err(db_err)?;
-        if holders <= 1 {
-            return Err(AppError::Org(
-                ErrorCode::LAST_TENANT_ADMIN,
-                "不能移除或降级最后一个租户管理员".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// 租户里任一管理员（优先），否则最早的成员；没有任何成员返回 None。
-async fn tenant_admin_of<C: ConnectionTrait>(conn: &C, tenant_id: Uuid) -> AppResult<Option<Uuid>> {
-    let members = tenant_members::Entity::find()
-        .filter(tenant_members::Column::TenantId.eq(tenant_id))
-        .order_by_asc(tenant_members::Column::CreatedAt)
-        .all(conn)
-        .await
-        .map_err(db_err)?;
-    let admin_role_ids: Vec<Uuid> = find_role_by_code(conn, tenant_id, perms::TENANT_ADMIN)
-        .await?
-        .into_iter()
-        .filter(|r| r.builtin)
-        .map(|r| r.id)
-        .collect();
-    Ok(members
-        .iter()
-        .find(|m| admin_role_ids.contains(&m.role_id))
-        .or(members.first())
-        .map(|m| m.user_id))
+        .map_err(db_err)
 }
 
 // ---- 写入（事务内外通用）----
@@ -1046,26 +963,6 @@ async fn seed_default_project<C: ConnectionTrait>(
     Ok(())
 }
 
-async fn insert_tenant_member<C: ConnectionTrait>(
-    conn: &C,
-    tenant_id: Uuid,
-    user_id: Uuid,
-    role_id: Uuid,
-    actor: Uuid,
-) -> AppResult<()> {
-    tenant_members::ActiveModel {
-        tenant_id: Set(tenant_id),
-        user_id: Set(user_id),
-        role_id: Set(role_id),
-        created_by: Set(actor),
-        created_at: Set(chrono::Utc::now()),
-    }
-    .insert(conn)
-    .await
-    .map_err(db_err)?;
-    Ok(())
-}
-
 async fn insert_team_member<C: ConnectionTrait>(
     conn: &C,
     team_id: Uuid,
@@ -1087,24 +984,6 @@ async fn insert_team_member<C: ConnectionTrait>(
 }
 
 /// 管理员身份落位（事务内；内置角色须已播种）：租户成员行（`tenant_admin`）+
-/// 默认团队的团队成员行（`team_admin`；默认团队不存在则以 `actor` 为创建人补建）。
-async fn assign_tenant_admin<C: ConnectionTrait>(
-    conn: &C,
-    tenant_id: Uuid,
-    user_id: Uuid,
-    actor: Uuid,
-) -> AppResult<()> {
-    let tenant_admin = role_by_code(conn, tenant_id, perms::TENANT_ADMIN).await?;
-    let team_admin = role_by_code(conn, tenant_id, perms::TEAM_ADMIN).await?;
-    let team = match find_team_by_name(conn, tenant_id, DEFAULT_TEAM_NAME).await? {
-        Some(team) => team,
-        None => insert_team(conn, tenant_id, DEFAULT_TEAM_NAME, actor).await?,
-    };
-    insert_tenant_member(conn, tenant_id, user_id, tenant_admin.id, actor).await?;
-    insert_team_member(conn, team.id, user_id, team_admin.id, actor).await?;
-    Ok(())
-}
-
 /// 播种四个内置角色及其权限集（幂等：已存在的 code 跳过）。
 async fn seed_builtin_roles<C: ConnectionTrait>(conn: &C, tenant_id: Uuid) -> AppResult<()> {
     for def in perms::BUILTIN_ROLES {

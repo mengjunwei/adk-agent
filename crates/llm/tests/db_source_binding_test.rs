@@ -49,6 +49,7 @@ async fn fixture() -> (
         name: Set("bind-test".into()),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
+        created_by: Set(None),
     }
     .insert(db.conn())
     .await

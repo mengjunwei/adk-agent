@@ -332,6 +332,7 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
     let owner = Uuid::now_v7();
     let tenant_row = db_entities::tenants::ActiveModel {
         id: Set(tenant),
+        created_by: Set(None),
         name: Set("board-dsp-t".into()),
         brand_ref: Set(None),
         created_at: Set(now),

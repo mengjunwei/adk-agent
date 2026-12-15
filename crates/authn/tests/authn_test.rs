@@ -21,6 +21,7 @@ async fn setup() -> (AuthService, db_core::Database, Uuid, Uuid) {
     let user = Uuid::now_v7();
     let hash = hash_password("s3cret-pw").unwrap_or_default();
     db_entities::tenants::ActiveModel {
+        created_by: sea_orm::Set(None),
         id: sea_orm::Set(tenant),
         name: sea_orm::Set("t0".into()),
         brand_ref: sea_orm::Set(None),

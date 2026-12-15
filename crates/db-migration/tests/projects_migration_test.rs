@@ -105,6 +105,7 @@ async fn sessions_project_foreign_key_and_soft_delete_column() {
     let provider = Uuid::now_v7();
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
+        created_by: Set(None),
         name: Set("fk-tenant".into()),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
@@ -226,9 +227,10 @@ async fn projects_migration_down_up_roundtrip() {
     Migrator::up(db.conn(), None)
         .await
         .unwrap_or_else(|e| panic!("第 12 迁移失败: {e:?}"));
-    // 回滚三步（P2-09 后共 13 个迁移）：m15（fk_drop，no-op down）→ m14_000002
-    // （provider_binding 摘列）→ m14_000001（projects，down 撤 projects 表）→ 到 org_rbac
-    Migrator::down(db.conn(), Some(3))
+    // 回滚四步（RBAC 派生后共 14 个迁移）：m16（rbac_derived，重建 tenant_members）
+    // → m15（fk_drop，no-op down）→ m14_000002（provider_binding 摘列）→
+    // m14_000001（projects，down 撤 projects 表）
+    Migrator::down(db.conn(), Some(4))
         .await
         .unwrap_or_else(|e| panic!("projects 迁移失败: {e:?}"));
     let projects_left = probe_count(
@@ -259,4 +261,83 @@ async fn projects_migration_down_up_roundtrip() {
     )
     .await;
     assert_eq!(perm_back, 3, "重新 up 后 3 码目录行应回到位");
+}
+
+/// 快照回滚锚（QA-DEF-P3-RBAC PM 硬要求②）：m14 DROP tenant_members 前全表行
+/// 导出 TSV 落库文件同目录（`# rows=<n>` 头 + uuid 连字符形态），表随后退役。
+#[tokio::test]
+async fn rbac_migration_snapshots_tenant_members_before_drop() {
+    // 文件库夹具（test_sqlite = 临时目录文件形态）：快照落库文件同目录
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}"));
+    let db_file: String = db
+        .conn()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "PRAGMA database_list".to_owned(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("database_list 失败: {e}"))
+        .map(|r| r.try_get_by_index::<String>(2).unwrap_or_default())
+        .unwrap_or_default();
+    assert!(!db_file.is_empty(), "库文件路径应可取");
+    let dir = std::path::PathBuf::from(&db_file)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| panic!("库文件应有目录"));
+    // 步进到 13（m14 之前：tenant_members 表仍在）
+    Migrator::up(db.conn(), Some(13))
+        .await
+        .unwrap_or_else(|e| panic!("步进 13 失败: {e:?}"));
+    // 播 tenants / users / roles(tenant_admin) / tenant_members 行（blob uuid 用 X'hex'）
+    let (tenant, user, role) = (
+        Uuid::now_v7().simple().to_string(),
+        Uuid::now_v7().simple().to_string(),
+        Uuid::now_v7().simple().to_string(),
+    );
+    macro_rules! exec {
+        ($sql:expr) => {
+            db.conn()
+                .execute_unprepared(&$sql)
+                .await
+                .unwrap_or_else(|e| panic!("播种失败: {e}"))
+        };
+    }
+    exec!(format!(
+        "INSERT INTO tenants (id, name, brand_ref, created_at) VALUES (X'{tenant}', 'snap-t', NULL, '2026-12-16T00:00:00Z')"
+    ));
+    exec!(format!(
+        "INSERT INTO users (id, username, deleted_username, password_hash, display_name, is_platform_admin, created_at, deleted_at, disabled_at) VALUES (X'{user}', 'snap-admin', NULL, 'x', 'snap', 0, '2026-12-16T00:00:00Z', NULL, NULL)"
+    ));
+    exec!(format!(
+        "INSERT INTO roles (id, tenant_id, code, name, scope, builtin, created_at) VALUES (X'{role}', X'{tenant}', 'tenant_admin', '租户管理员', 1, 1, '2026-12-16T00:00:00Z')"
+    ));
+    exec!(format!(
+        "INSERT INTO tenant_members (tenant_id, user_id, role_id, created_by, created_at) VALUES (X'{tenant}', X'{user}', X'{role}', X'{user}', '2026-12-16T00:00:00Z')"
+    ));
+    // 全量 up（m14 执行：快照 → created_by 回填 → 角色行删 → 表 DROP）
+    Migrator::up(db.conn(), None)
+        .await
+        .unwrap_or_else(|e| panic!("m14 失败: {e:?}"));
+    let snap = dir.join("tenant_members.pre-m14.snapshot.tsv");
+    let text =
+        std::fs::read_to_string(&snap).unwrap_or_else(|e| panic!("快照缺失（{snap:?}）: {e}"));
+    assert!(text.starts_with("# rows=1"), "行数头：{text}");
+    let user_hyphen = format!(
+        "{}-{}-{}-{}-{}",
+        &user[0..8],
+        &user[8..12],
+        &user[12..16],
+        &user[16..20],
+        &user[20..32]
+    );
+    assert!(text.contains(&user_hyphen), "行含连字符 uuid：{text}");
+    let left = probe_count(
+        &db,
+        "SELECT COUNT(*) FROM sqlite_master WHERE name='tenant_members'",
+    )
+    .await;
+    assert_eq!(left, 0, "快照后表已退役");
+    std::fs::remove_dir_all(&dir).ok();
 }

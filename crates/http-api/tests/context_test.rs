@@ -53,7 +53,7 @@ async fn team_ctx_404_for_non_member() {
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
     // 仅租户成员（tenant_member 零码）：未挂团队 → team_access None → 404
-    let mate = org.add_user("ctx-404-mate", "tenant_member").await;
+    let mate = org.add_account("ctx-404-mate").await;
     let token = sign_access_token(mate);
     let (status, _) = send(
         &app,
@@ -83,7 +83,7 @@ async fn team_ctx_404_for_non_member() {
 async fn team_ctx_403_when_missing_code() {
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
-    let mate = org.add_user("ctx-403-mate", "tenant_member").await;
+    let mate = org.add_account("ctx-403-mate").await;
     org.add_team_member(mate, "team_member").await;
     let token = org.login("ctx-403-mate").await;
     let (status, _) = send(
@@ -145,15 +145,18 @@ async fn session_ctx_relations() {
     let app = http_api::build_router(org.state.clone());
     // 五类观察者：属主 alice、editor、viewer、manage_any（第二 tenant_admin）、
     // 无关系成员
-    let alice = org.add_user("rel-alice", "tenant_member").await;
-    let editor = org.add_user("rel-editor", "tenant_member").await;
-    let viewer = org.add_user("rel-viewer", "tenant_member").await;
-    let outsider = org.add_user("rel-outsider", "tenant_member").await;
+    let alice = org.add_account("rel-alice").await;
+    let editor = org.add_account("rel-editor").await;
+    let viewer = org.add_account("rel-viewer").await;
+    let outsider = org.add_account("rel-outsider").await;
     org.add_team_member(alice, "team_member").await;
     org.add_team_member(editor, "team_member").await;
     org.add_team_member(viewer, "team_member").await;
     org.add_team_member(outsider, "team_member").await;
-    org.add_user("rel-admin", "tenant_admin").await;
+    // 派生模型：manage_any 经团队级 team_admin 行（team_member 之上的团队级码；
+    // 租户级 tenant_admin 角色不得挂团队行）
+    let rel_admin = org.add_account("rel-admin").await;
+    org.add_team_member(rel_admin, "team_admin").await;
     let alice_token = org.login("rel-alice").await;
     let editor_token = org.login("rel-editor").await;
     let viewer_token = org.login("rel-viewer").await;

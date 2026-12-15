@@ -14,6 +14,7 @@ pub mod m20261212_000001_org_rbac;
 pub mod m20261214_000001_projects;
 pub mod m20261214_000002_provider_binding;
 pub mod m20261215_000001_sessions_provider_fk_drop;
+pub mod m20261216_000001_rbac_derived_membership;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -41,6 +42,7 @@ impl MigratorTrait for Migrator {
             // 供应商绑定：sessions.provider_id 必填（批4a-v2 零存量一句话语义）
             Box::new(m20261214_000002_provider_binding::Migration),
             Box::new(m20261215_000001_sessions_provider_fk_drop::Migration),
+            Box::new(m20261216_000001_rbac_derived_membership::Migration),
         ]
     }
 }

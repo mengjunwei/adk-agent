@@ -404,17 +404,61 @@ impl GrantsBook {
         Ok(state)
     }
 
+    /// QA-DEF-P3-RBAC 派生模型（owner 定案：成员归属一律落团队）：用户∈租户 ⇔
+    /// ∈该租户至少一个团队。创建者恒为租户管理员（tenants.created_by 派生——
+    /// 自举特例显式章节，首团队创建入口鉴权依赖此判定）；派通成员租户作用域码
+    /// 为空集（团队级码在团队视图生效——普通成员不需要租户管理菜单）。
     async fn load_tenant(&self, user_id: Uuid, tenant_id: Uuid) -> AppResult<Option<ScopeState>> {
-        let Some(m) = db_entities::tenant_members::Entity::find_by_id((tenant_id, user_id))
+        use sea_orm::QueryFilter;
+        let Some(tenant) = db_entities::tenants::Entity::find_by_id(tenant_id)
             .one(self.db.conn())
             .await
             .map_err(db_err)?
         else {
             return Ok(None);
         };
-        let perms = self
-            .role_codes(tenant_id, m.role_id, RoleScope::Tenant)
-            .await?;
+        let team_ids: Vec<Uuid> = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tenant_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let derived_member = if team_ids.is_empty() {
+            false
+        } else {
+            db_entities::team_members::Entity::find()
+                .filter(db_entities::team_members::Column::UserId.eq(user_id))
+                .filter(db_entities::team_members::Column::TeamId.is_in(team_ids))
+                .one(self.db.conn())
+                .await
+                .map_err(db_err)?
+                .is_some()
+        };
+        let is_creator = tenant.created_by.as_ref() == Some(&user_id);
+        if !derived_member && !is_creator {
+            return Ok(None);
+        }
+        let perms = if is_creator {
+            let Some(admin_role) = db_entities::roles::Entity::find()
+                .filter(db_entities::roles::Column::TenantId.eq(tenant_id))
+                .filter(db_entities::roles::Column::Code.eq("tenant_admin"))
+                .one(self.db.conn())
+                .await
+                .map_err(db_err)?
+            else {
+                return Ok(Some(ScopeState {
+                    tenant_id,
+                    is_member: true,
+                    perms: Arc::new(HashSet::new()),
+                }));
+            };
+            self.role_codes(tenant_id, admin_role.id, RoleScope::Tenant)
+                .await?
+        } else {
+            HashSet::new()
+        };
         Ok(Some(ScopeState {
             tenant_id,
             is_member: true,
@@ -446,13 +490,28 @@ impl GrantsBook {
                     .await?,
             );
         }
-        if let Some(m) = db_entities::tenant_members::Entity::find_by_id((team.tenant_id, user_id))
+        // QA-DEF-P3-RBAC 派生模型：租户级角色码并入改为**租户创建者派生**（原
+        // tenant_members 查表废除——成员归属一律落团队）。创建者（tenants
+        // .created_by）恒租户管理员，其租户角色持有的团队级码对本团队生效；
+        // 派通成员的团队级码来自其团队角色，租户作用域码在团队视图按 scope 过滤。
+        let tenant_creator = db_entities::tenants::Entity::find_by_id(team.tenant_id)
             .one(self.db.conn())
             .await
             .map_err(db_err)?
+            .map(|t| t.created_by)
+            .unwrap_or(None);
+        if Some(user_id) == tenant_creator
+            && let Some(admin_role) = db_entities::roles::Entity::find()
+                .filter(db_entities::roles::Column::TenantId.eq(team.tenant_id))
+                .filter(db_entities::roles::Column::Code.eq("tenant_admin"))
+                .one(self.db.conn())
+                .await
+                .map_err(db_err)?
         {
+            // 角色自身 scope 为租户级（层级核对按角色挂载位置，非视图作用域）；
+            // 团队视图需要的团队级码由下方 retain 过滤。
             perms.extend(
-                self.role_codes(team.tenant_id, m.role_id, RoleScope::Tenant)
+                self.role_codes(team.tenant_id, admin_role.id, RoleScope::Tenant)
                     .await?,
             );
         }

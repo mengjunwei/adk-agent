@@ -285,6 +285,7 @@ async fn seed_tenant_and_user(
     owner: uuid::Uuid,
 ) -> uuid::Uuid {
     db_entities::tenants::ActiveModel {
+        created_by: sea_orm::Set(None),
         id: Set(tenant),
         name: Set("测试租户".into()),
         brand_ref: Set(None),

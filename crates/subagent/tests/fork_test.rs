@@ -44,6 +44,7 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
         name: Set(format!("fork-test-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
+        created_by: Set(None),
     }
     .insert(db.conn())
     .await

@@ -246,3 +246,21 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **漏注册实锤**：list_providers_aggregate 86 行实现在库但 lib.rs 未挂路由行（skills/mcp 两行已挂，providers 漏）——我的回归例只锚了 sessions/projects GET，未锚 providers GET，盲区被 gv2 冒烟抓到。回归锚已补（聚合 providers 含 B 团队行断言）。
 - **修复**：lib.rs 挂 GET /api/providers = list_providers_aggregate；old_paths 契约同步（/api/providers GET+POST 移出 404 断言清单，POST 走 405 只读守护）。
 - **自证（直读）**：FMT=0 / CLIPPY=0 / http-api 族 **138/0**（含补锚后的 global_aggregate 全链）。
+
+## RBAC 精简原子批：tenant_member 退役 + 派生成员模型（20261216 落盘冻结）
+
+- **owner 定案**：成员归属一律落团队——用户∈租户 ⇔ ∈该租户至少一个团队；「租户成员」悬浮态（tenant_member 零码角色 + tenant_members 表）退役；创建者恒租户管理员（tenants.created_by 锚，自举特例显式章节）；租户成员页 = 团队成员并集派生视图（行内来源团队标注，跨团队用户去重），add/patch/remove 退役——成员管理统一归团队页；邀请一步化（CLI 建号即加入首租户默认团队 team_member）。
+- **迁移 14**（m20261216_000001_rbac_derived_membership）：tenants 补 created_by 列 + 回填（派生前 tenant_admin 成员行）；tenant_member 角色行删除；tenant_members 表 DROP。down 可步进（摘 created_by 列 + 重建空表 + 回植角色行；成员行不回填——偏差登记）。roundtrip 实测过（down 4 步 → up 重放，projects 往返断言全保）。
+- **authz 派生解析**：load_tenant（创建者→tenant_admin 全码；派通成员→空集+is_member=true；无痕→None）；load_team（团队行角色码按租户+层级收窄；创建者锚并入 tenant_admin 码后按 scope 过滤团队级码——层级核对按角色挂载位置非视图作用域，本轮修缺陷①）；init_tenant 管理员落位补回默认团队+team_admin 行播种（无团队行则租户零成员、any_admin 无属主——本轮修缺陷②）；list_tenant_members 重写派生视图（DerivedMemberRow：userId/username/displayName/teamId/teamName/roleCode/roleName/joinedAt）；add_tenant_member/set_tenant_member_role/remove_tenant_member/assign_tenant_admin/assert_not_last_tenant_admin 服务面删除；remove_user_everywhere 简化（仅团队行删除）。
+- **路由退役**：/api/tenants/{id}/members 仅 GET 派生视图（POST/DELETE 未注册，fallback 404 同形）；perms.rs TENANT_MEMBER + BUILTIN_ROLES 条目删除（内置角色 4→3）；http-api context.rs member_and_manage_teams 共享 helper（聚合端点复用）；测试夹具 bootstrap 形态统一（created_by 锚 + team_admin 团队行）。
+- **回归网适配（43 文件 M + 1 D + 1 新）**：authz engine_test 13（tenant_scope_is_creator_admin_or_empty_for_members / team_scope_unions_creator_codes_and_team_role / tenant_creator_admin_applies_in_every_team / creator_without_membership / narrowing 三臂 / invalidate 即时性改团队角色载体等 9 组重写）；org_test 16（creator_admin_is_structural / derived_tenant_member_view_lists_union_with_source_teams / one_step_team_join_grants_tenant_access / default_team_of get-or-create 显式建团形态等）；perms_test 7（内置角色 3 断言 + tenant_member 退役断言）；http-api 139（退役端点守卫 404 同形 / 一步化入队正例 / 派生视图正例 / 降级观察者改局外人账号 / 成员矩阵 team_admin 化）；实体/迁移断言面 + 跨 crate 夹具（server-core/subagent/session-store/llm/agent/audit/cluster/authn）created_by 补列。
+- **自证（直读）**：cargo test --workspace **985 passed / 0 failed**（CARGO_EXIT=0；含新补派生视图正例后 http-api 139）/ CLIPPY=0（workspace --all-targets -D warnings）/ FMT=0。
+- **E0786 定案（教训入册）**：真根因 = 前台 cargo 超 Bash 600s 超时被强杀留半写元数据（受害 crate 每轮随机），非并发竞态；定向 cargo clean（清出 112.5GiB 旧工件）后全量重建复现确认。纪律固化：全 workspace 级构建/测试一律后台跑（30 分钟窗口），前台只留单 crate 快验。
+
+## RBAC 批收尾补录：在线事故处置 + 自举锚修复 + 快照回滚锚（20261216 落盘）
+
+- **/me 3002 在线事故（已撤案）**：DevOps 四查探针误打旧路径 /api/me（路由未命中 fallback 恒 3002），真路径 /api/auth/me 实测 code:0 全字段。我方三层处置：①逐行审计——新码 /me 无 NotFound 产出点，3002 唯一来源=fallback；②DevOps PRE-M14 锚副本本地仿真（boot apply m14 → admin-cli 一步化建号 → 双身份 login）→ /me 全 code:0、创建者锚回填生效、租户码 28 全量——数据路径无罪实锤；③根因定位期间实锤独立真缺陷（见下）。
+- **修复 A（自举锚缺位）**：bootstrap_local_org 原调 init_tenant("local", None)——created_by 锚缺位 → 本机租户管理员租户作用域码恒空集（桌面管理面全瘫）。改先建号再 init_tenant("local", Some((user,user)))（锚+默认团队+team_admin 行一次落位）；http_flow 回归锚断言 created_by=local-user；新增路由级全字段断言 me_returns_full_context_with_derived_perms（PM 第四查口径入回归网）。
+- **修复 B（迁移快照回滚锚，PM 硬要求②）**：m14 up() 在任何破坏性动作前把 tenant_members 全表行导出 TSV（sqlite 落库文件同目录，`# rows=<n>` 头 + uuid 连字符形态；写盘失败=迁移中止 fail-closed）；回归测试 rbac_migration_snapshots_tenant_members_before_drop（步进 13 → 播种 → 全量 up → 断言快照在位且表已退役）。
+- **教训并档（E0786 第三形态 + 进程控制纪律）**：后台 cargo 跑动窗口内编辑源文件 → proc-macro 元数据损坏跨 crate 扩散（macro resolution 失败面）——须全量 clean 重建；跑动窗口从此冻结一切源码编辑。另：live 实例死亡事故如实认领（我的 taskkill /IM server.exe 映像名全匹配误伤主实例，本意只停自己独立端口 scratch 实例）——进程控制纪律生效：kill/restart 收口 DevOps，scratch 停止按端口反查 PID 或走申请通道。
+- **自证（直读终态）**：cargo test --workspace --no-fail-fast -j4 **988 passed / 0 failed**（CARGO_EXIT=0；含修复 A/B 回归新例）/ CLIPPY=0（workspace --all-targets -D warnings）/ FMT=0。附注：server-core shell_standing_allow_writes_audit_entry 在 -j8 满载曾现 0 审计行时序面，隔离 5/5 绿、-j4 基线全量绿——判定为负载时序敏感非功能回归，登记观察。

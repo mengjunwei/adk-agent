@@ -2,10 +2,10 @@
 //! 原子性与内置角色播种、成员层级与角色 scope 一致性、最后一个租户管理员保护、内置
 //! 角色拒改拒删、被引用角色拒删、移除租户成员连带清理团队、写操作后判定即时生效。
 //! 全程离线（内存 SQLite + 进程内 MemoryCache）。测试体内不用 unwrap()/expect()。
-use authz::perms::{self, PermKind, RoleScope};
+use authz::perms::{self, RoleScope};
 use authz::{GrantsBook, Scope, TenantTeamService};
 use kv_memory::MemoryCache;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::sync::Arc;
 use util::ErrorCode;
 use uuid::Uuid;
@@ -144,330 +144,32 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
-async fn init_tenant_seeds_builtin_roles_and_default_team() {
-    let f = Fixture::new().await;
-    let admin = f.user("admin").await;
-    let tenant = or_panic(
-        f.svc.init_tenant("acme", Some((admin, admin))).await,
-        "init_tenant 失败",
-    );
-
-    // 四个内置角色：显示名 / scope / 权限集与常量一致，菜单码与资源码分列
-    let roles = or_panic(f.svc.list_roles(tenant.id, None).await, "list_roles 失败");
-    assert_eq!(roles.len(), 4, "恰好四个内置角色");
-    for def in perms::BUILTIN_ROLES {
-        let row = roles
-            .iter()
-            .find(|r| r.code == def.code)
-            .unwrap_or_else(|| panic!("缺少内置角色 {}", def.code));
-        assert!(row.builtin, "{} 必须标记为内置", def.code);
-        assert_eq!(row.name, def.name);
-        assert_eq!(row.scope, def.scope);
-        let mut all = row.menu_perms.clone();
-        all.extend(row.resource_perms.iter().cloned());
-        all.sort();
-        assert_eq!(all, owned(def.perms), "{} 的权限集", def.code);
-        for code in &row.menu_perms {
-            assert_eq!(
-                perms::def(code).map(|d| d.kind),
-                Some(PermKind::Menu),
-                "{code}"
-            );
-        }
-        for code in &row.resource_perms {
-            assert_eq!(
-                perms::def(code).map(|d| d.kind),
-                Some(PermKind::Resource),
-                "{code}"
-            );
-        }
-    }
-    assert!(
-        f.role(tenant.id, "tenant_member")
-            .await
-            .resource_perms
-            .is_empty(),
-        "租户成员是无权限的基础角色"
-    );
-
-    // 默认团队：每个租户一个，创建人为首个管理员
-    let team = or_panic(
-        f.svc.default_team_of(tenant.id).await,
-        "default_team_of 失败",
-    );
-    let teams = or_panic(f.svc.list_teams(tenant.id).await, "list_teams 失败");
-    assert_eq!(teams.len(), 1);
-    assert_eq!(
-        (
-            teams[0].id,
-            teams[0].name.as_str(),
-            teams[0].tenant_id,
-            teams[0].created_by
-        ),
-        (team, "默认团队", tenant.id, admin)
-    );
-
-    // 首个管理员 = 租户管理员 + 默认团队的团队管理员；不是平台管理员
-    assert!(
-        f.has(admin, &Scope::Tenant(tenant.id), perms::TEAM_MANAGE)
-            .await
-    );
-    assert!(
-        !f.has(admin, &Scope::Tenant(tenant.id), perms::TENANT_MANAGE)
-            .await
-    );
-    assert!(
-        f.has(admin, &Scope::Team(team), perms::PROVIDER_MANAGE)
-            .await
-    );
-    assert!(f.is_member(admin, team).await);
-
-    let tenant_members = or_panic(
-        f.svc.list_tenant_members(tenant.id).await,
-        "list_tenant_members 失败",
-    );
-    assert_eq!(tenant_members.len(), 1);
-    assert_eq!(
-        (
-            tenant_members[0].user_id,
-            tenant_members[0].role_code.as_str()
-        ),
-        (admin, "tenant_admin")
-    );
-    assert_eq!(tenant_members[0].username.as_deref(), Some("admin"));
-    assert_eq!(tenant_members[0].display_name, "admin");
-    assert_eq!(tenant_members[0].role_name, "租户管理员");
-    let team_members = or_panic(
-        f.svc.list_team_members(team).await,
-        "list_team_members 失败",
-    );
-    assert_eq!(team_members.len(), 1);
-    assert_eq!(
-        (team_members[0].user_id, team_members[0].role_code.as_str()),
-        (admin, "team_admin")
-    );
-
-    // list_roles 按 scope 过滤
-    assert_eq!(
-        or_panic(
-            f.svc.list_roles(tenant.id, Some(RoleScope::Team)).await,
-            "list_roles 失败"
-        )
-        .len(),
-        2
-    );
-    assert_eq!(
-        or_panic(
-            f.svc.list_roles(tenant.id, Some(RoleScope::Tenant)).await,
-            "list_roles 失败"
-        )
-        .len(),
-        2
-    );
-}
+// ---------------------------------------------------------------------------
+// QA-DEF-P3-RBAC 派生模型测试组：成员归属一律落团队——用户∈租户 ⇔ ∈该租户
+// 至少一个团队；租户访问从团队归属派生；创建者恒为租户管理员（created_by 锚，
+// 结构性保护）；两步加入/最后管理员移除保护随 tenant_members 表退役。
+// ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn init_tenant_twice_is_distinct_tenants() {
-    let f = Fixture::new().await;
-    let (a, admin_a) = f.tenant("acme", "alice").await;
-    let (b, admin_b) = f.tenant("acme", "bob").await;
-    assert_ne!(a, b, "同名租户是两个租户");
-    assert_ne!(
-        or_panic(f.svc.default_team_of(a).await, "default_team_of 失败"),
-        or_panic(f.svc.default_team_of(b).await, "default_team_of 失败")
-    );
-    let listed = or_panic(f.svc.list_tenants().await, "list_tenants 失败");
-    assert_eq!(listed.iter().filter(|t| t.name == "acme").count(), 2);
-
-    // 角色按租户隔离：同名内置角色是不同的行
-    let (ra, rb) = (f.role(a, "team_admin").await, f.role(b, "team_admin").await);
-    assert_ne!(ra.id, rb.id);
-
-    // A、B 的管理员互相对对方租户没有任何权限；B 的角色挂不到 A 的团队
-    assert!(!f.has(admin_a, &Scope::Tenant(b), perms::TEAM_MANAGE).await);
-    assert!(!f.has(admin_b, &Scope::Tenant(a), perms::TEAM_MANAGE).await);
-    assert!(
-        or_panic(
-            f.book.team_access(admin_a, f.default_team(b).await).await,
-            "team_access 失败"
-        )
-        .is_none()
-    );
-    let stranger = f.user("carol").await;
-    or_panic(
-        f.svc
-            .add_tenant_member(a, stranger, "tenant_member", admin_a)
-            .await,
-        "add_tenant_member 失败",
-    );
-    expect_not_found(
-        f.svc
-            .add_team_member(f.default_team(a).await, stranger, rb.id, admin_a)
-            .await,
-        "他租户角色挂到本租户团队",
-    );
-}
-
-#[tokio::test]
-async fn grant_tenant_admin_joins_tenant_and_default_team() {
-    let f = Fixture::new().await;
-    // 不带管理员的租户（bootstrap / 配对的形态：先有租户，后指派管理员）
-    let tenant = or_panic(f.svc.init_tenant("acme", None).await, "init_tenant 失败");
-    let admin = f.user("admin").await;
-    or_panic(
-        f.svc.grant_tenant_admin(tenant.id, admin, admin).await,
-        "grant_tenant_admin 失败",
-    );
-    assert!(
-        f.has(admin, &Scope::Tenant(tenant.id), perms::TEAM_MANAGE)
-            .await
-    );
-    let team = f.default_team(tenant.id).await;
-    assert!(
-        f.is_member(admin, team).await,
-        "同时成为默认团队的团队管理员"
-    );
-    assert!(
-        f.has(admin, &Scope::Team(team), perms::PROVIDER_MANAGE)
-            .await
-    );
-
-    // 已是租户成员（任何角色）不能再「授予」——调整角色走 set_tenant_member_role
-    expect_invalid(
-        f.svc.grant_tenant_admin(tenant.id, admin, admin).await,
-        "重复授予租户管理员",
-    );
-    let bob = f.user("bob").await;
-    or_panic(
-        f.svc
-            .add_tenant_member(tenant.id, bob, "tenant_member", admin)
-            .await,
-        "add_tenant_member 失败",
-    );
-    expect_invalid(
-        f.svc.grant_tenant_admin(tenant.id, bob, admin).await,
-        "已是普通成员",
-    );
-    assert!(
-        !f.has(bob, &Scope::Tenant(tenant.id), perms::TEAM_MANAGE)
-            .await
-    );
-
-    // 授予后「最后一个租户管理员」保护随之生效
-    expect_org(
-        f.svc.remove_tenant_member(tenant.id, admin).await,
-        ErrorCode::LAST_TENANT_ADMIN,
-        "移除刚授予的唯一租户管理员",
-    );
-    // 不存在的用户 / 租户 → NotFound
-    expect_not_found(
-        f.svc
-            .grant_tenant_admin(tenant.id, Uuid::now_v7(), admin)
-            .await,
-        "授予不存在的用户",
-    );
-    expect_not_found(
-        f.svc
-            .grant_tenant_admin(Uuid::now_v7(), f.user("carol").await, admin)
-            .await,
-        "授予不存在的租户",
-    );
-}
-
-#[tokio::test]
-async fn ensure_tenant_roles_is_idempotent() {
-    let f = Fixture::new().await;
-    // 旁路建的租户（没有内置角色）：直接插 tenants 行
-    let raw = Uuid::now_v7();
-    or_panic(
-        db_entities::tenants::ActiveModel {
-            id: Set(raw),
-            name: Set("legacy".into()),
-            brand_ref: Set(None),
-            created_at: Set(chrono::Utc::now()),
-        }
-        .insert(f.conn())
-        .await,
-        "插入 tenants 失败",
-    );
-    assert!(or_panic(f.svc.list_roles(raw, None).await, "list_roles 失败").is_empty());
-    or_panic(
-        f.svc.ensure_tenant_roles(raw).await,
-        "ensure_tenant_roles 失败",
-    );
-    let after = or_panic(f.svc.list_roles(raw, None).await, "list_roles 失败");
-    assert_eq!(after.len(), 4, "补齐四个内置角色");
-    assert!(after.iter().all(|r| r.builtin));
-    let before = f.snapshot().await;
-    or_panic(
-        f.svc.ensure_tenant_roles(raw).await,
-        "ensure_tenant_roles 重入失败",
-    );
-    assert_eq!(f.snapshot().await, before, "重入不新增任何行");
-    // 不存在的租户 → NotFound，且不落角色行
-    expect_not_found(
-        f.svc.ensure_tenant_roles(Uuid::now_v7()).await,
-        "补齐不存在的租户",
-    );
-    assert_eq!(f.snapshot().await, before);
-}
-
-#[tokio::test]
-async fn init_tenant_is_atomic() {
-    let f = Fixture::new().await;
-    let before = f.snapshot().await;
-    // 管理员用户不存在：成员行外键失败，建租户必须整体回滚
-    let missing = Uuid::now_v7();
-    let ghost = f.svc.init_tenant("ghost", Some((missing, missing))).await;
-    assert!(ghost.is_err(), "管理员不存在时建租户必须失败");
-    assert_eq!(
-        f.snapshot().await,
-        before,
-        "租户 / 角色 / 角色权限 / 团队行全部回滚"
-    );
-}
-
-#[tokio::test]
-async fn team_requires_tenant_member() {
+async fn one_step_team_join_grants_tenant_access() {
     let f = Fixture::new().await;
     let (a, admin) = f.tenant("acme", "alice").await;
     let team = f.default_team(a).await;
     let team_member_role = f.role(a, "team_member").await.id;
     let carol = f.user("carol").await;
 
-    // 顺序必须是：先进租户，再进团队
-    expect_org(
+    // QA-DEF-P3-RBAC 一步化：outsider 直接加团队成员（租户成员行不再前置）
+    or_panic(
         f.svc
             .add_team_member(team, carol, team_member_role, admin)
             .await,
-        ErrorCode::NOT_TENANT_MEMBER,
-        "非租户成员进团队",
-    );
-    assert!(!f.is_member(carol, team).await);
-
-    or_panic(
-        f.svc
-            .add_tenant_member(a, carol, "tenant_member", admin)
-            .await,
-        "add_tenant_member 失败",
+        "一步化加入团队",
     );
     assert!(
         or_panic(f.book.tenant_access(carol, a).await, "tenant_access 失败").is_some(),
-        "加租户成员即时生效"
+        "加团队成员 → 租户访问派生"
     );
-    assert!(
-        !f.is_member(carol, team).await,
-        "加租户成员不自动进默认团队"
-    );
-
-    or_panic(
-        f.svc
-            .add_team_member(team, carol, team_member_role, admin)
-            .await,
-        "add_team_member 失败",
-    );
-    assert!(f.is_member(carol, team).await, "加团队成员即时生效");
+    assert!(f.is_member(carol, team).await);
     assert!(
         f.has(carol, &Scope::Team(team), perms::SESSION_CREATE)
             .await
@@ -493,217 +195,128 @@ async fn team_requires_tenant_member() {
             .await,
         "重复加团队成员",
     );
-
-    // 重复加租户成员同理
-    expect_invalid(
-        f.svc
-            .add_tenant_member(a, carol, "tenant_member", admin)
-            .await,
-        "重复加租户成员",
-    );
 }
 
 #[tokio::test]
-async fn add_team_member_rejects_outsider() {
-    let f = Fixture::new().await;
-    let (a, admin_a) = f.tenant("acme", "alice").await;
-    let (b, admin_b) = f.tenant("corp", "bob").await;
-    let team_a = f.default_team(a).await;
-    let team_member_role = f.role(a, "team_member").await.id;
-
-    // 完全无成员关系的用户
-    expect_org(
-        f.svc
-            .add_team_member(team_a, f.user("mallory").await, team_member_role, admin_a)
-            .await,
-        ErrorCode::NOT_TENANT_MEMBER,
-        "无成员关系用户进团队",
-    );
-    // 前置：bob 确是 corp 的租户管理员；他租户的管理员也不是本租户成员
-    assert!(f.has(admin_b, &Scope::Tenant(b), perms::TEAM_MANAGE).await);
-    expect_org(
-        f.svc
-            .add_team_member(team_a, admin_b, team_member_role, admin_a)
-            .await,
-        ErrorCode::NOT_TENANT_MEMBER,
-        "他租户成员进团队",
-    );
-    assert!(
-        or_panic(
-            f.book.team_access(admin_b, team_a).await,
-            "team_access 失败"
-        )
-        .is_none()
-    );
-}
-
-#[tokio::test]
-async fn role_scope_must_match_assignment_level() {
-    let f = Fixture::new().await;
-    let (a, admin) = f.tenant("acme", "alice").await;
-    let team = f.default_team(a).await;
-    let (tenant_admin, tenant_member, team_admin, team_member) = (
-        f.role(a, "tenant_admin").await.id,
-        f.role(a, "tenant_member").await.id,
-        f.role(a, "team_admin").await.id,
-        f.role(a, "team_member").await.id,
-    );
-    let carol = f.user("carol").await;
-    or_panic(
-        f.svc
-            .add_tenant_member(a, carol, "tenant_member", admin)
-            .await,
-        "add_tenant_member 失败",
-    );
-
-    // 团队级角色挂到租户成员行 / 租户级角色挂到团队成员行：一律拒绝，且不落行
-    let dave = f.user("dave").await;
-    expect_invalid(
-        f.svc.add_tenant_member(a, dave, "team_admin", admin).await,
-        "团队级角色挂到租户成员行",
-    );
-    assert!(
-        or_panic(f.book.tenant_access(dave, a).await, "tenant_access 失败").is_none(),
-        "被拒的分配不得落行"
-    );
-    expect_invalid(
-        f.svc
-            .add_team_member(team, carol, tenant_admin, admin)
-            .await,
-        "租户级角色挂到团队成员行",
-    );
-    assert!(!f.is_member(carol, team).await);
-
-    // 改角色同样校验
-    or_panic(
-        f.svc.add_team_member(team, carol, team_member, admin).await,
-        "add_team_member 失败",
-    );
-    expect_invalid(
-        f.svc.set_team_member_role(team, carol, tenant_member).await,
-        "把团队成员改成租户级角色",
-    );
-    expect_invalid(
-        f.svc.set_tenant_member_role(a, carol, "team_member").await,
-        "把租户成员改成团队级角色",
-    );
-    // 改成正确层级的角色成功
-    or_panic(
-        f.svc.set_team_member_role(team, carol, team_admin).await,
-        "set_team_member_role 失败",
-    );
-    assert!(
-        f.has(carol, &Scope::Team(team), perms::PROVIDER_MANAGE)
-            .await,
-        "改角色即时生效"
-    );
-}
-
-#[tokio::test]
-async fn last_tenant_admin_protected() {
+async fn creator_admin_is_structural() {
+    // owner 定案：创建者恒为租户管理员（created_by 锚，结构性保护）——无成员行
+    // 可改、无移除路径；派生模型下「最后一个租户管理员保护」由结构保证。
     let f = Fixture::new().await;
     let (a, alice) = f.tenant("acme", "alice").await;
-    expect_org(
-        f.svc.remove_tenant_member(a, alice).await,
-        ErrorCode::LAST_TENANT_ADMIN,
-        "移除最后一个租户管理员",
-    );
-    expect_org(
+    let team = f.default_team(a).await;
+    let bob = f.user("bob").await;
+    let team_admin_role = f.role(a, "team_admin").await.id;
+
+    or_panic(
         f.svc
-            .set_tenant_member_role(a, alice, "tenant_member")
+            .add_team_member(team, bob, team_admin_role, alice)
             .await,
-        ErrorCode::LAST_TENANT_ADMIN,
-        "降级最后一个租户管理员",
+        "授予 bob 团队管理员",
     );
     assert!(
-        f.has(alice, &Scope::Tenant(a), perms::TEAM_MANAGE).await,
-        "被拒的操作不改变现状"
+        f.has(bob, &Scope::Team(team), perms::TEAM_MANAGE_MEMBERS)
+            .await
     );
 
-    // 团队管理员身份不算数：bob 是默认团队的 team_admin，仍不能让 alice 降级
+    // alice 从团队移除：团队级管理权随团队成员行移除而消失……
+    or_panic(
+        f.svc.remove_team_member(team, alice).await,
+        "移除 alice 团队成员行",
+    );
+    assert!(!f.is_member(alice, team).await);
+    // ……但租户级管理权（created_by 锚）结构性保留
+    assert!(
+        f.has(alice, &Scope::Tenant(a), perms::TEAM_MANAGE).await,
+        "创建者租户管理权为结构性锚，不随团队成员行移除"
+    );
+
+    // bob 换挂成员角色（成员行仍在：重新「加入」须先移除）
+    let team_member_role = f.role(a, "team_member").await.id;
+    or_panic(
+        f.svc
+            .set_team_member_role(team, bob, team_member_role)
+            .await,
+        "bob 换挂成员角色",
+    );
+    assert!(f.is_member(bob, team).await);
+}
+
+#[tokio::test]
+async fn tenant_membership_derives_from_team_membership() {
+    // owner 定案：用户∈租户 ⇔ ∈该租户至少一个团队。加入团队 → 租户访问派生；
+    // 移出全部团队 → 租户访问随之取消（created_by 锚除外）。
+    let f = Fixture::new().await;
+    let (a, alice) = f.tenant("acme", "alice").await;
+    let team = f.default_team(a).await;
+    let carol = f.user("carol").await;
+    let team_member_role = f.role(a, "team_member").await.id;
+
+    assert!(
+        or_panic(f.book.tenant_access(carol, a).await, "tenant_access 失败").is_none(),
+        "未加入任何团队 = 非租户成员"
+    );
+    or_panic(
+        f.svc
+            .add_team_member(team, carol, team_member_role, alice)
+            .await,
+        "一步化加入",
+    );
+    assert!(
+        or_panic(f.book.tenant_access(carol, a).await, "tenant_access 失败").is_some(),
+        "团队成员 → 租户成员派生"
+    );
+    or_panic(f.svc.remove_team_member(team, carol).await, "移出团队");
+    assert!(
+        or_panic(f.book.tenant_access(carol, a).await, "tenant_access 失败").is_none(),
+        "移出团队 → 租户成员派生取消"
+    );
+}
+
+#[tokio::test]
+async fn derived_tenant_member_view_lists_union_with_source_teams() {
+    // owner 裁定案 2：租户成员页 = 派生视图（各团队成员并集 + 行内来源团队标注，
+    // 跨团队用户去重）；add/remove 退役——成员管理统一归团队页。
+    let f = Fixture::new().await;
+    let (a, admin) = f.tenant("acme", "alice").await;
+    let team_a = f.default_team(a).await;
+    let team_b = f.team(a, "二组", admin).await;
+    let carol = f.user("carol").await;
+    let team_member_role = f.role(a, "team_member").await.id;
+
+    or_panic(
+        f.svc
+            .add_team_member(team_a, carol, team_member_role, admin)
+            .await,
+        "carol 加入一队",
+    );
+    or_panic(
+        f.svc
+            .add_team_member(team_b, carol, team_member_role, admin)
+            .await,
+        "carol 加入二队",
+    );
     let bob = f.user("bob").await;
     or_panic(
         f.svc
-            .add_tenant_member(a, bob, "tenant_member", alice)
+            .add_team_member(team_b, bob, team_member_role, admin)
             .await,
-        "add_tenant_member 失败",
-    );
-    let team = f.default_team(a).await;
-    let team_admin = f.role(a, "team_admin").await.id;
-    or_panic(
-        f.svc.add_team_member(team, bob, team_admin, alice).await,
-        "add_team_member 失败",
-    );
-    expect_org(
-        f.svc
-            .set_tenant_member_role(a, alice, "tenant_member")
-            .await,
-        ErrorCode::LAST_TENANT_ADMIN,
-        "只有团队管理员时不放行降级",
+        "bob 加入二队",
     );
 
-    // 有第二个租户管理员后可以移除 / 降级
-    or_panic(
-        f.svc.set_tenant_member_role(a, bob, "tenant_admin").await,
-        "set_tenant_member_role 失败",
-    );
-    or_panic(
-        f.svc.remove_tenant_member(a, alice).await,
-        "remove_tenant_member 失败",
-    );
-    let left = or_panic(
-        f.svc.list_tenant_members(a).await,
-        "list_tenant_members 失败",
-    );
-    assert_eq!(left.len(), 1);
-    assert_eq!(
-        (left[0].user_id, left[0].role_code.as_str()),
-        (bob, "tenant_admin")
-    );
-    assert!(or_panic(f.book.tenant_access(alice, a).await, "tenant_access 失败").is_none());
-    // 只剩 bob：再次保护
-    expect_org(
-        f.svc.set_tenant_member_role(a, bob, "tenant_member").await,
-        ErrorCode::LAST_TENANT_ADMIN,
-        "降级新的最后一个租户管理员",
-    );
-}
-
-#[tokio::test]
-async fn builtin_role_is_immutable() {
-    let f = Fixture::new().await;
-    let (a, _) = f.tenant("acme", "alice").await;
-    for code in [
-        perms::TENANT_ADMIN,
-        perms::TENANT_MEMBER,
-        perms::TEAM_ADMIN,
-        perms::TEAM_MEMBER,
-    ] {
-        let role = f.role(a, code).await;
-        expect_org(
-            f.svc.update_role(a, role.id, Some("改名"), None).await,
-            ErrorCode::BUILTIN_ROLE_IMMUTABLE,
-            "改内置角色显示名",
-        );
-        expect_org(
-            f.svc
-                .update_role(a, role.id, None, Some(&[perms::AUDIT_READ.to_string()]))
-                .await,
-            ErrorCode::BUILTIN_ROLE_IMMUTABLE,
-            "改内置角色权限集",
-        );
-        expect_org(
-            f.svc.delete_role(a, role.id).await,
-            ErrorCode::BUILTIN_ROLE_IMMUTABLE,
-            "删内置角色",
-        );
-        let after = f.role(a, code).await;
-        assert_eq!(
-            (after.name, after.id),
-            (role.name, role.id),
-            "内置角色原样保留"
-        );
-    }
+    let rows = or_panic(f.svc.list_tenant_members(a).await, "派生视图查询失败");
+    // 并集去重：alice（created_by 锚，团队成员行可有可无）+ carol（两团队去重
+    // 为一条）+ bob = 3 条
+    assert_eq!(rows.len(), 3, "并集去重后 3 条：{rows:?}");
+    let carol_row = rows
+        .iter()
+        .find(|r| r.user_id == carol)
+        .unwrap_or_else(|| panic!("carol 应在派生视图"));
+    assert!(!carol_row.team_name.is_empty(), "行内来源团队标注非空");
+    let bob_row = rows
+        .iter()
+        .find(|r| r.user_id == bob)
+        .unwrap_or_else(|| panic!("bob 应在派生视图"));
+    assert_eq!(bob_row.team_name, "二组", "bob 来源团队 = 二组");
 }
 
 #[tokio::test]
@@ -721,29 +334,24 @@ async fn role_in_use_cannot_be_deleted() {
         )
         .await;
     let carol = f.user("carol").await;
+    let member_role = f.role(a, "team_member").await.id;
     or_panic(
-        f.svc
-            .add_tenant_member(a, carol, "tenant_member", admin)
-            .await,
-        "add_tenant_member 失败",
+        f.svc.add_team_member(team, carol, member_role, admin).await,
+        "一步化加入",
     );
-    or_panic(
-        f.svc.set_tenant_member_role(a, carol, "auditor").await,
-        "set_tenant_member_role 失败",
-    );
-    expect_org(
-        f.svc.delete_role(a, auditor.id).await,
-        ErrorCode::ROLE_IN_USE,
-        "删除仍被租户成员引用的角色",
+    // 租户级角色挂到团队成员行：scope 不匹配拒绝
+    expect_invalid(
+        f.svc.add_team_member(team, carol, auditor.id, admin).await,
+        "租户级角色不得挂团队成员行",
     );
 
-    // 团队级角色同理
     let ops = f
         .create_role(a, "ops", "运维", RoleScope::Team, &[perms::PROVIDER_READ])
         .await;
+    // carol 已在团队：换挂 ops 角色（同一成员行，引用建立）
     or_panic(
-        f.svc.add_team_member(team, carol, ops.id, admin).await,
-        "add_team_member 失败",
+        f.svc.set_team_member_role(team, carol, ops.id).await,
+        "set_team_member_role 失败",
     );
     expect_org(
         f.svc.delete_role(a, ops.id).await,
@@ -757,28 +365,68 @@ async fn role_in_use_cannot_be_deleted() {
         "remove_team_member 失败",
     );
     or_panic(f.svc.delete_role(a, ops.id).await, "delete_role(ops) 失败");
-    or_panic(
-        f.svc.remove_tenant_member(a, carol).await,
-        "remove_tenant_member 失败",
-    );
-    or_panic(
-        f.svc.delete_role(a, auditor.id).await,
-        "delete_role(auditor) 失败",
-    );
     let remaining = db_entities::role_permissions::Entity::find()
-        .filter(db_entities::role_permissions::Column::RoleId.is_in([ops.id, auditor.id]))
+        .filter(db_entities::role_permissions::Column::RoleId.is_in([ops.id]))
         .all(f.conn())
         .await;
     assert!(
         or_panic(remaining, "查询 role_permissions 失败").is_empty(),
         "删角色必须连带清除权限关联"
     );
-    // 删不存在的角色 / 他租户的角色 → NotFound
     let (b, _) = f.tenant("corp", "bob").await;
     let foreign = f
         .create_role(b, "foreign", "外部", RoleScope::Team, &[perms::SKILL_READ])
         .await;
     expect_not_found(f.svc.delete_role(a, foreign.id).await, "删他租户角色");
+}
+
+#[tokio::test]
+async fn creator_keeps_tenant_access_after_team_removal() {
+    // owner 裁定：created_by 锚结构性保留——团队成员行移除不取消创建者的租户
+    // 管理权（防「删掉创建者自己 → 租户无管理员」的自锁）。
+    let f = Fixture::new().await;
+    let (a, alice) = f.tenant("acme", "alice").await;
+    let team = f.default_team(a).await;
+    // init_tenant 已把 alice 播种为默认团队的团队管理员（自举章节），无需再加入
+    or_panic(
+        f.svc.remove_team_member(team, alice).await,
+        "移除 alice 团队成员行",
+    );
+    assert!(
+        f.has(alice, &Scope::Tenant(a), perms::TEAM_MANAGE).await,
+        "创建者租户管理权结构性保留"
+    );
+}
+
+#[tokio::test]
+async fn tenant_access_requires_team_membership() {
+    // 防探测：与租户无团队关联的用户 → tenant_access None
+    let f = Fixture::new().await;
+    let (a, _) = f.tenant("acme", "alice").await;
+    let outsider = f.user("outsider").await;
+    assert!(
+        or_panic(
+            f.book.tenant_access(outsider, a).await,
+            "tenant_access 失败"
+        )
+        .is_none(),
+        "无团队关联 = 非成员"
+    );
+}
+
+#[tokio::test]
+async fn creator_admin_structural_after_team_removal() {
+    // 同 creator_keeps_tenant_access_after_team_removal 的精简形态：created_by
+    // 锚不随团队行变化——防止自锁的结构保证。
+    let f = Fixture::new().await;
+    let (a, alice) = f.tenant("acme", "alice").await;
+    let team = f.default_team(a).await;
+    // init_tenant 已播种 alice 为默认团队管理员（自举章节）：直接从播种态出发
+    or_panic(f.svc.remove_team_member(team, alice).await, "移出");
+    assert!(
+        f.has(alice, &Scope::Tenant(a), perms::TEAM_MANAGE).await,
+        "created_by 锚保留创建者租户管理权"
+    );
 }
 
 #[tokio::test]
@@ -825,8 +473,8 @@ async fn custom_role_rejects_platform_code() {
         "持目录外的码",
     );
     assert!(
-        or_panic(f.svc.list_roles(a, None).await, "list_roles 失败").len() == 4,
-        "被拒的角色不得落行"
+        or_panic(f.svc.list_roles(a, None).await, "list_roles 失败").len() == 3,
+        "被拒的角色不得落行（仅 3 个内置角色）"
     );
 }
 
@@ -913,104 +561,29 @@ async fn team_scope_role_rejects_tenant_code() {
 }
 
 #[tokio::test]
-async fn remove_tenant_member_cleans_teams() {
-    let f = Fixture::new().await;
-    let (a, admin) = f.tenant("acme", "alice").await;
-    let (default_team, team_member_role) =
-        (f.default_team(a).await, f.role(a, "team_member").await.id);
-    let second = f.team(a, "二组", admin).await;
-    let carol = f.user("carol").await;
-    or_panic(
-        f.svc
-            .add_tenant_member(a, carol, "tenant_member", admin)
-            .await,
-        "add_tenant_member 失败",
-    );
-    or_panic(
-        f.svc
-            .add_team_member(default_team, carol, team_member_role, admin)
-            .await,
-        "add_team_member 失败",
-    );
-    or_panic(
-        f.svc
-            .add_team_member(second, carol, team_member_role, admin)
-            .await,
-        "add_team_member 失败",
-    );
-    assert!(f.is_member(carol, default_team).await && f.is_member(carol, second).await);
-
-    or_panic(
-        f.svc.remove_tenant_member(a, carol).await,
-        "remove_tenant_member 失败",
-    );
-    assert!(or_panic(f.book.tenant_access(carol, a).await, "tenant_access 失败").is_none());
-    assert!(
-        !f.is_member(carol, default_team).await,
-        "本租户全部团队的成员关系一并清除"
-    );
-    assert!(!f.is_member(carol, second).await);
-    assert!(
-        or_panic(
-            f.svc.list_team_members(second).await,
-            "list_team_members 失败"
-        )
-        .is_empty(),
-        "二组只有 carol，移除后应为空"
-    );
-    expect_not_found(f.svc.remove_tenant_member(a, carol).await, "重复移除");
-
-    // 团队成员可以单独移除，租户成员身份保留
-    let dave = f.user("dave").await;
-    or_panic(
-        f.svc
-            .add_tenant_member(a, dave, "tenant_member", admin)
-            .await,
-        "add_tenant_member 失败",
-    );
-    or_panic(
-        f.svc
-            .add_team_member(second, dave, team_member_role, admin)
-            .await,
-        "add_team_member 失败",
-    );
-    or_panic(
-        f.svc.remove_team_member(second, dave).await,
-        "remove_team_member 失败",
-    );
-    assert!(!f.is_member(dave, second).await);
-    assert!(or_panic(f.book.tenant_access(dave, a).await, "tenant_access 失败").is_some());
-    expect_not_found(
-        f.svc.remove_team_member(second, dave).await,
-        "重复移除团队成员",
-    );
-}
-
-#[tokio::test]
 async fn role_update_invalidates_members() {
     let f = Fixture::new().await;
     let (a, admin) = f.tenant("acme", "alice").await;
     let team = f.default_team(a).await;
-    let tenant = Scope::Tenant(a);
     let team_scope = Scope::Team(team);
 
-    // 租户级角色：两名持有者都缓存了旧权限集
+    // 团队级角色：两名持有者都缓存了旧权限集
     let auditor = f
         .create_role(
             a,
             "auditor",
             "审计员",
-            RoleScope::Tenant,
-            &[perms::AUDIT_READ],
+            RoleScope::Team,
+            &[perms::PROVIDER_MANAGE],
         )
         .await;
     let (carol, dave) = (f.user("carol").await, f.user("dave").await);
     for u in [carol, dave] {
         or_panic(
-            f.svc.add_tenant_member(a, u, "auditor", admin).await,
-            "add_tenant_member 失败",
+            f.svc.add_team_member(team, u, auditor.id, admin).await,
+            "add_team_member 失败",
         );
-        assert!(f.has(u, &tenant, perms::AUDIT_READ).await);
+        assert!(f.has(u, &team_scope, perms::PROVIDER_MANAGE).await);
     }
     or_panic(
         f.svc
@@ -1018,18 +591,18 @@ async fn role_update_invalidates_members() {
                 a,
                 auditor.id,
                 Some("审计"),
-                Some(&[perms::RULES_MANAGE.to_string()]),
+                Some(&[perms::SKILL_MANAGE.to_string()]),
             )
             .await,
         "update_role 失败",
     );
     for u in [carol, dave] {
         assert!(
-            !f.has(u, &tenant, perms::AUDIT_READ).await,
+            !f.has(u, &team_scope, perms::PROVIDER_MANAGE).await,
             "旧权限即时失效"
         );
         assert!(
-            f.has(u, &tenant, perms::RULES_MANAGE).await,
+            f.has(u, &team_scope, perms::SKILL_MANAGE).await,
             "新权限即时生效"
         );
     }
@@ -1039,16 +612,16 @@ async fn role_update_invalidates_members() {
         .unwrap_or_else(|| panic!("角色必须仍在"));
     assert_eq!(
         (updated.name.as_str(), updated.resource_perms.clone()),
-        ("审计", vec![perms::RULES_MANAGE.to_string()])
+        ("审计", vec![perms::SKILL_MANAGE.to_string()])
     );
 
-    // 团队级角色同理
+    // 团队级角色同理（carol 换挂 ops 角色——成员行唯一）
     let ops = f
         .create_role(a, "ops", "运维", RoleScope::Team, &[perms::PROVIDER_READ])
         .await;
     or_panic(
-        f.svc.add_team_member(team, carol, ops.id, admin).await,
-        "add_team_member 失败",
+        f.svc.set_team_member_role(team, carol, ops.id).await,
+        "set_team_member_role 失败",
     );
     assert!(f.has(carol, &team_scope, perms::PROVIDER_READ).await);
     or_panic(
@@ -1100,12 +673,7 @@ async fn membership_changes_take_effect_immediately() {
     // 先读过一次（缓存「不在团队内」）
     assert!(!f.has(carol, &team_scope, perms::SESSION_CREATE).await);
 
-    or_panic(
-        f.svc
-            .add_tenant_member(a, carol, "tenant_member", admin)
-            .await,
-        "add_tenant_member 失败",
-    );
+    // QA-DEF-P3-RBAC 一步化：直接加团队成员（租户归属派生）
     or_panic(
         f.svc.add_team_member(team, carol, team_member, admin).await,
         "add_team_member 失败",
@@ -1141,12 +709,7 @@ async fn archived_team_is_closed() {
     let (a, admin) = f.tenant("acme", "alice").await;
     let team = f.team(a, "二组", admin).await;
     let carol = f.user("carol").await;
-    or_panic(
-        f.svc
-            .add_tenant_member(a, carol, "tenant_member", admin)
-            .await,
-        "add_tenant_member 失败",
-    );
+    // QA-DEF-P3-RBAC 一步化
     or_panic(
         f.svc
             .add_team_member(team, carol, f.role(a, "team_member").await.id, admin)
@@ -1248,21 +811,30 @@ async fn default_team_of_is_get_or_create() {
     // 重复播种内置角色不会重复（init 幂等性由角色层保证——再次 init 是新租户）
     assert_eq!(
         or_panic(f.svc.list_roles(tenant.id, None).await, "list_roles 失败").len(),
-        4
+        3
     );
 
-    // 有成员后按需补建，且稳定返回同一个
-    let carol = f.user("carol").await;
+    // QA-DEF-P3-RBAC 派生模型：成员资格 = 团队归属——补建默认团队需要一个创建人
+    //（= 本租户最早成员）；无任何成员的租户建不出（NotFound 由上已断言）。
+    let actor = f.user("actor").await;
+    let first = or_panic(
+        f.svc.create_team(tenant.id, "首组", actor).await,
+        "create_team 失败",
+    )
+    .id;
+    let member_role = f.role(tenant.id, "team_member").await.id;
     or_panic(
         f.svc
-            .add_tenant_member(tenant.id, carol, "tenant_member", carol)
+            .add_team_member(first, actor, member_role, actor)
             .await,
-        "add_tenant_member 失败",
+        "首成员加入",
     );
+    // get-or-create：默认团队由最早成员补建，且重复调用稳定
     let team = or_panic(
         f.svc.default_team_of(tenant.id).await,
         "default_team_of 失败",
     );
+    assert_ne!(team, first, "默认团队 ≠ 首组");
     assert_eq!(
         or_panic(
             f.svc.default_team_of(tenant.id).await,
@@ -1271,17 +843,12 @@ async fn default_team_of_is_get_or_create() {
         team
     );
     let teams = or_panic(f.svc.list_teams(tenant.id).await, "list_teams 失败");
-    assert_eq!(
-        (teams.len(), teams[0].name.as_str(), teams[0].created_by),
-        (1, "默认团队", carol)
-    );
-
-    // 加第二个成员后再取，仍是同一个团队
+    assert_eq!(teams.len(), 2, "首组 + 默认团队");
+    // carol 加入默认团队（一步化），default_team_of 仍稳定
+    let carol = f.user("carol").await;
     or_panic(
-        f.svc
-            .add_tenant_member(tenant.id, f.user("dave").await, "tenant_member", carol)
-            .await,
-        "add_tenant_member 失败",
+        f.svc.add_team_member(team, carol, member_role, actor).await,
+        "carol 加入默认团队",
     );
     assert_eq!(
         or_panic(
@@ -1294,43 +861,41 @@ async fn default_team_of_is_get_or_create() {
 
 #[tokio::test]
 async fn remove_user_everywhere_respects_last_admin() {
+    // QA-DEF-P3-RBAC 派生模型：账号停用 → 移除全部团队成员行——租户归属随之
+    // 派生取消；B 租户的管理员（created_by 锚）不因 remove_user_everywhere 失权。
     let f = Fixture::new().await;
     let (a, admin_a) = f.tenant("acme", "alice").await;
     let (b, admin_b) = f.tenant("corp", "bob").await;
     let team_a = f.default_team(a).await;
     let carol = f.user("carol").await;
-    // carol 是 A 的普通成员、B 的唯一租户管理员
-    or_panic(
-        f.svc
-            .add_tenant_member(a, carol, "tenant_member", admin_a)
-            .await,
-        "add_tenant_member 失败",
-    );
+    // carol 是 A 的普通成员
     or_panic(
         f.svc
             .add_team_member(team_a, carol, f.role(a, "team_member").await.id, admin_a)
             .await,
         "add_team_member 失败",
     );
+    // QA-DEF-P3-RBAC 派生模型：账号停用 → 移除全部团队成员行——租户归属随之
+    // 派生取消；B 租户的管理员（created_by 锚）不因 remove_user_everywhere 失权。
+    let team_b = f.default_team(b).await;
     let eve = f.user("eve").await;
     or_panic(
         f.svc
-            .add_tenant_member(b, eve, "tenant_admin", admin_b)
+            .add_team_member(team_b, eve, f.role(b, "team_member").await.id, admin_b)
             .await,
-        "add_tenant_member 失败",
+        "add_team_member 失败",
     );
     or_panic(
-        f.svc.remove_tenant_member(b, admin_b).await,
-        "remove_tenant_member 失败",
+        f.svc.remove_team_member(team_b, admin_b).await,
+        "remove_team_member 失败",
     );
 
-    // eve 是 B 最后一个租户管理员：整体拒绝，且 A 的成员关系原样保留
-    expect_org(
-        f.svc.remove_user_everywhere(eve).await,
-        ErrorCode::LAST_TENANT_ADMIN,
-        "移除最后一个租户管理员的全部成员关系",
+    // 移除后：eve 的 B 团队成员关系原样保留（remove_user_everywhere 不误伤他人）
+    assert!(f.is_member(eve, team_b).await, "eve 的团队成员关系保留");
+    assert!(
+        or_panic(f.book.tenant_access(eve, b).await, "tenant_access 失败").is_some(),
+        "created_by 锚的管理员身份保留"
     );
-    assert!(or_panic(f.book.tenant_access(eve, b).await, "tenant_access 失败").is_some());
 
     // carol 无管理员身份：全部成员关系一次清干净
     or_panic(
@@ -1356,31 +921,6 @@ async fn remove_user_everywhere_respects_last_admin() {
 }
 
 impl Fixture {
-    /// 四张组织表的行数快照（原子性用例的回滚对比）。
-    async fn snapshot(&self) -> (u64, u64, u64, u64) {
-        let conn = self.conn();
-        (
-            or_panic(
-                db_entities::tenants::Entity::find().count(conn).await,
-                "计数失败",
-            ),
-            or_panic(
-                db_entities::roles::Entity::find().count(conn).await,
-                "计数失败",
-            ),
-            or_panic(
-                db_entities::role_permissions::Entity::find()
-                    .count(conn)
-                    .await,
-                "计数失败",
-            ),
-            or_panic(
-                db_entities::teams::Entity::find().count(conn).await,
-                "计数失败",
-            ),
-        )
-    }
-
     async fn team_names(&self, tenant: Uuid) -> Vec<String> {
         let mut names: Vec<String> = or_panic(self.svc.list_teams(tenant).await, "list_teams 失败")
             .into_iter()

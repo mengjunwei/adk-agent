@@ -4836,6 +4836,7 @@ mod tests {
         // seed：transcript.append 与 runner 身份定位依赖租户/用户/会话/模型行
         db_entities::tenants::ActiveModel {
             id: sea_orm::Set(tenant),
+            created_by: sea_orm::Set(None),
             name: sea_orm::Set("探针租户".into()),
             brand_ref: sea_orm::Set(None),
             created_at: sea_orm::Set(chrono::Utc::now()),

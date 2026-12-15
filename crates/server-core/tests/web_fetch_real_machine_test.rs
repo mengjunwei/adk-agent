@@ -44,6 +44,7 @@ async fn seeded_db() -> AppResult<(db_core::Database, uuid::Uuid)> {
     seed_panic(
         db_entities::tenants::ActiveModel {
             id: sea_orm::Set(tenant),
+            created_by: sea_orm::Set(None),
             name: sea_orm::Set("webfetch-真机租户".into()),
             brand_ref: sea_orm::Set(None),
             created_at: sea_orm::Set(chrono::Utc::now()),
