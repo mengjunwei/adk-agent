@@ -6,13 +6,14 @@
 // 批5-1 表单内原生 textarea 保留（批5-2 随 Form 迁移换 antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Empty, Form, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Empty, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { SkillDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
+import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -28,6 +29,9 @@ export function SkillsPage() {
   const [skills, setSkills] = useState<SkillDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
+  // 批5-4 筛选升级：状态 + 标签多选（AND 叠加关键词，前端过滤）
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('');
+  const [tagSelection, setTagSelection] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
   const [createForm] = Form.useForm<{ slug: string; content: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -54,17 +58,26 @@ export function SkillsPage() {
     load();
   }, [load]);
 
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of skills ?? []) for (const t of s.tags) set.add(t);
+    return [...set].sort();
+  }, [skills]);
+
   const filtered = useMemo(() => {
     const rows = skills ?? [];
     const k = keyword.trim().toLowerCase();
-    if (!k) return rows;
+    // 批5-4：关键词（slug/描述/标签模糊）+ 状态 + 标签多选（任一命中）AND 叠加
     return rows.filter(
       (s) =>
-        s.slug.toLowerCase().includes(k) ||
-        s.description.toLowerCase().includes(k) ||
-        s.tags.some((t) => t.toLowerCase().includes(k)),
+        (!k ||
+          s.slug.toLowerCase().includes(k) ||
+          s.description.toLowerCase().includes(k) ||
+          s.tags.some((t) => t.toLowerCase().includes(k))) &&
+        matchStatus(statusFilter, s.enabled) &&
+        (tagSelection.length === 0 || tagSelection.some((t) => s.tags.includes(t))),
     );
-  }, [skills, keyword]);
+  }, [skills, keyword, statusFilter, tagSelection]);
 
   const pager = useClientPage(filtered);
 
@@ -244,20 +257,36 @@ export function SkillsPage() {
         {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
-            <>
-              <Input
-                allowClear
-                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
-                value={keyword}
-                onChange={(e) => {
-                  setKeyword(e.target.value);
-                  pager.reset();
-                }}
-                placeholder="搜索 slug、描述或标签…"
-                style={{ width: 224 }}
-              />
-              <Tag color="processing">共 {skills?.length ?? 0} 个</Tag>
-            </>
+            <FilterBar
+              keyword={keyword}
+              keywordPlaceholder="搜索 slug、描述或标签…"
+              onKeywordChange={(v) => {
+                setKeyword(v);
+                pager.reset();
+              }}
+              status={statusFilter}
+              onStatusChange={(v) => {
+                setStatusFilter(v);
+                pager.reset();
+              }}
+              extra={
+                <Select
+                  mode="multiple"
+                  aria-label="按标签筛选"
+                  className="min-w-40"
+                  virtual={false}
+                  value={tagSelection}
+                  onChange={(v) => {
+                    setTagSelection(v);
+                    pager.reset();
+                  }}
+                  placeholder="标签筛选"
+                  options={allTags.map((t) => ({ value: t, label: t }))}
+                  maxTagCount={2}
+                />
+              }
+              resultCount={filtered.length}
+            />
           }
           right={
             <RequirePerm code="skill:manage" scope="team">

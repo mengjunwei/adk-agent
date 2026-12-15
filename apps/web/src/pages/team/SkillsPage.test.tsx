@@ -1,5 +1,5 @@
 // Skill 管理页测试（FE2）：团队强绑定 / 隔离口径 / 降级 / 交互流。
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
@@ -77,6 +77,28 @@ describe('SkillsPage（FE2 · 团队强绑定）', () => {
     expect(screen.getByText('启用')).toBeInTheDocument();
     expect(screen.getByText('已停用')).toBeInTheDocument();
     expect(listSkills).toHaveBeenCalledWith('tm-1');
+  });
+
+  it('批5-4 筛选升级：状态+标签+关键词 AND 叠加（FilterBar）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['skill:read', 'skill:manage'] }));
+    renderPage({ listSkills: vi.fn().mockResolvedValue(SKILLS) });
+    await waitFor(() => expect(screen.getByText('review-helper')).toBeInTheDocument());
+    // aria-label 双命中（外层 div+内部 input）→ 一律 testid 作用域 + fireEvent.mouseDown 开下拉
+    const statusSel = () => document.querySelector('[aria-label="按状态筛选"] .ant-select-selector') as HTMLElement;
+    fireEvent.mouseDown(statusSel());
+    await userEvent.click(await screen.findByText('停用', { selector: '.ant-select-item-option-content' }));
+    expect(screen.queryByText('review-helper')).toBeNull();
+    expect(screen.getByText('deploy-notes')).toBeInTheDocument();
+    // 状态复位全部：两行都在
+    fireEvent.mouseDown(statusSel());
+    await userEvent.click(await screen.findByText('全部状态', { selector: '.ant-select-item-option-content' }));
+    expect(screen.getByText('review-helper')).toBeInTheDocument();
+    // 标签多选 review：只剩 review-helper（deploy-notes 无标签被排）
+    const tagSel = () => document.querySelector('[aria-label="按标签筛选"] .ant-select-selector') as HTMLElement;
+    fireEvent.mouseDown(tagSel());
+    await userEvent.click(await screen.findByText('review', { selector: '.ant-select-item-option-content' }));
+    expect(screen.getByText('review-helper')).toBeInTheDocument();
+    expect(screen.queryByText('deploy-notes')).toBeNull();
   });
 
   it('无团队上下文：空态引导 + 不发请求（FE1 降级口径复用）', async () => {

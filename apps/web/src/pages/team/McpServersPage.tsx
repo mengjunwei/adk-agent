@@ -11,6 +11,7 @@ import { useApi } from '@/api/context';
 import type { McpServerDto } from '@/api/types';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
+import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { Icon } from '@/components/feIcons';
@@ -67,7 +68,10 @@ export function McpServersPage() {
 
   const [servers, setServers] = useState<McpServerDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [keyword, setKeyword] = useState('');
+  const [keyword, setKeyword] = useState('');  // 批5-4 筛选升级：状态 + 页面专属筛选（AND 叠加关键词，前端过滤）
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('');
+  const [transportFilter, setTransportFilter] = useState<number | ''>('');
+
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<McpServerDto | null>(null);
   const [mcpForm] = Form.useForm<{ slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string }>();
@@ -99,14 +103,17 @@ export function McpServersPage() {
   const filtered = useMemo(() => {
     const rows = servers ?? [];
     const k = keyword.trim().toLowerCase();
-    if (!k) return rows;
+    // 批5-4：关键词（slug/命令/URL 模糊）+ 状态 + 传输类型 AND 叠加
     return rows.filter(
       (s) =>
-        s.slug.toLowerCase().includes(k) ||
-        (s.command ?? '').toLowerCase().includes(k) ||
-        (s.baseUrl ?? '').toLowerCase().includes(k),
+        (!k ||
+          s.slug.toLowerCase().includes(k) ||
+          (s.command ?? '').toLowerCase().includes(k) ||
+          (s.baseUrl ?? '').toLowerCase().includes(k)) &&
+        matchStatus(statusFilter, s.enabled) &&
+        (transportFilter === '' || s.transport === transportFilter),
     );
-  }, [servers, keyword]);
+  }, [servers, keyword, statusFilter, transportFilter]);
 
   const pager = useClientPage(filtered);
 
@@ -365,20 +372,35 @@ export function McpServersPage() {
         {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
-            <>
-              <Input
-                allowClear
-                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
-                value={keyword}
-                onChange={(e) => {
-                  setKeyword(e.target.value);
-                  pager.reset();
-                }}
-                placeholder="搜索 slug、命令或 URL…"
-                style={{ width: 224 }}
-              />
-              <Tag color="processing">共 {servers?.length ?? 0} 个</Tag>
-            </>
+            <FilterBar
+              keyword={keyword}
+              keywordPlaceholder="搜索 slug、命令或 URL…"
+              onKeywordChange={(v) => {
+                setKeyword(v);
+                pager.reset();
+              }}
+              status={statusFilter}
+              onStatusChange={setStatusFilter}
+              extra={
+                <Select
+                  aria-label="按传输类型筛选"
+                  className="w-28"
+                  virtual={false}
+                  value={transportFilter}
+                  onChange={(v) => {
+                    setTransportFilter(typeof v === 'number' ? v : '');
+                    pager.reset();
+                  }}
+                  options={[
+                    { value: '', label: '全部传输' },
+                    { value: 1, label: 'stdio' },
+                    { value: 2, label: 'sse' },
+                    { value: 3, label: 'http' },
+                  ]}
+                />
+              }
+              resultCount={filtered.length}
+            />
           }
           right={
             <RequirePerm code="mcp:manage" scope="team">

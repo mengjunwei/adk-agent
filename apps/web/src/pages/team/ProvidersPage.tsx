@@ -13,6 +13,7 @@ import type { GrantDto, ModelCapabilities, ModelDto, ProviderDto } from '@/api/t
 import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
+import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
@@ -44,7 +45,10 @@ export function ProvidersPage() {
 
   const [providers, setProviders] = useState<ProviderDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [keyword, setKeyword] = useState('');
+  const [keyword, setKeyword] = useState('');  // 批5-4 筛选升级：状态 + 页面专属筛选（AND 叠加关键词，前端过滤）
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('');
+  const [protocolFilter, setProtocolFilter] = useState<number | ''>('');
+
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<ProviderDto | null>(null);
   const [providerForm] = Form.useForm<{ name: string; baseUrl?: string; apiKey?: string; visibility?: 1 | 2 }>();
@@ -123,14 +127,17 @@ export function ProvidersPage() {
   const filtered = useMemo(() => {
     const rows = providers ?? [];
     const k = keyword.trim().toLowerCase();
-    if (!k) return rows;
+    // 批5-4：关键词（名称/URL/密钥尾号模糊）+ 状态 + 协议 AND 叠加
     return rows.filter(
       (p) =>
-        p.name.toLowerCase().includes(k) ||
-        p.baseUrl.toLowerCase().includes(k) ||
-        p.keySuffix.toLowerCase().includes(k),
+        (!k ||
+          p.name.toLowerCase().includes(k) ||
+          p.baseUrl.toLowerCase().includes(k) ||
+          p.keySuffix.toLowerCase().includes(k)) &&
+        matchStatus(statusFilter, p.enabled) &&
+        (protocolFilter === '' || p.protocol === protocolFilter),
     );
-  }, [providers, keyword]);
+  }, [providers, keyword, statusFilter, protocolFilter]);
 
   const pager = useClientPage(filtered);
 
@@ -633,20 +640,34 @@ export function ProvidersPage() {
         {loadError ? <Alert type="error" showIcon message={loadError} className="mb-3" /> : null}
         <Toolbar
           left={
-            <>
-              <Input
-                allowClear
-                prefix={<Icon name="search" size={14} className="text-[var(--muted)]" />}
-                value={keyword}
-                onChange={(e) => {
-                  setKeyword(e.target.value);
-                  pager.reset();
-                }}
-                placeholder="搜索名称、URL 或密钥尾号…"
-                style={{ width: 224 }}
-              />
-              <Tag color="processing">共 {providers?.length ?? 0} 个</Tag>
-            </>
+            <FilterBar
+              keyword={keyword}
+              keywordPlaceholder="搜索名称、URL 或密钥尾号…"
+              onKeywordChange={(v) => {
+                setKeyword(v);
+                pager.reset();
+              }}
+              status={statusFilter}
+              onStatusChange={setStatusFilter}
+              extra={
+                <Select
+                  aria-label="按协议筛选"
+                  className="w-36"
+                  virtual={false}
+                  value={protocolFilter}
+                  onChange={(v) => {
+                    setProtocolFilter(typeof v === 'number' ? v : '');
+                    pager.reset();
+                  }}
+                  options={[
+                    { value: '', label: '全部协议' },
+                    { value: 1, label: 'OpenAI 兼容' },
+                    { value: 2, label: 'Anthropic' },
+                  ]}
+                />
+              }
+              resultCount={filtered.length}
+            />
           }
           right={
             <RequirePerm code="provider:manage" scope="team">
