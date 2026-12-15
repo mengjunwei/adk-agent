@@ -105,8 +105,14 @@ impl From<&AppError> for ErrorEnvelope {
         use AppError::*;
         let (code, message, detail) = match err {
             Invalid(m) => (ErrorCode::INVALID_PARAM, m.clone(), None),
-            // 业务子段精确归位：模型解析失败 4301、无活跃 run 4101（细节不透出）
-            ModelUnavailable(_) => (ErrorCode::MODEL_UNAVAILABLE, "模型不可用".into(), None),
+            // 业务子段精确归位：模型解析失败 4301（QA-DEF-P2-14：内层点名文案
+            // 透出——「供应商已删除，请重选」类引导必须到达用户面，不再吞成
+            // 「模型不可用」天书）、无活跃 run 4101（细节不透出）
+            ModelUnavailable(m) => (
+                ErrorCode::MODEL_UNAVAILABLE,
+                format!("模型不可用：{m}"),
+                None,
+            ),
             RunNotActive(_) => (ErrorCode::RUN_NOT_ACTIVE, "会话无活跃 run".into(), None),
             Unauthenticated => (ErrorCode::UNAUTHENTICATED, "未认证".into(), None),
             // Forbidden 与 NotFound 统一文案（防探测合并，设计 §2.5）

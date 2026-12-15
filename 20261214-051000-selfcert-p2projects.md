@@ -223,3 +223,9 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **实现**：① spawn 双写——`PARENT_SESSION_STATE_KEY`（父业务 UUID 指针，绑定事实源）+ `PROVIDER_STATE_KEY`（父现值快照，仅填列+legacy 兜底）；spawn 路径废除 first_team_provider 盲选（父列恒有值）。② db_source 解析链：`ctx_origin=subagent` 会话 → 按 parent_session_id 指针**实时读父行现 settings.providerId**（新派/队列老条目/复用重跑三路径全归父现绑定）；指针缺失 → legacy 快照兜底；attended 会话顶层 providerId 主形态不变。
 - **回归**：db_source_binding_test subagent_live_parent_binding_over_stale_snapshot（子快照 p2 过期 + 指针父现绑 p1 → 命中父现绑定 a-first）；subagent_adk_state_binding_is_honored（无指针 legacy 快照读法保持）。
 - **自证（直读）**：FMT=0 / CLIPPY=0（五 crate）/ 族 --no-fail-fast **193/0**。
+
+## A+B 小批落树（20261215-180228 落盘，PM 四项裁定全批后收尾件）
+
+- **A（SUBAGENT_HINTS 补自动回报引导）**：prompts.rs 子代理委派段新增一条——派发后自然结束本轮（不轮询不承诺等待），子代理报告自动回报并开启汇总轮——掐「完成后我会立即汇总」错觉承诺 + loop guard 连击诱因。
+- **B（ModelUnavailable 内层消息透出）**：util/error.rs 映射改 `模型不可用：{m}`（原吞成通用「模型不可用」）——悬空供应商场景 UI 将显示「模型不可用：绑定供应商不存在或已删除——请在会话设置中重选供应商」；Frontend P3 文案项就此取消（后端透出界面自动显示）。
+- **自证（直读）**：FMT=0 / CLIPPY=0（util/agent/http-api）/ 九 crate 族 --no-fail-fast **448/0**。

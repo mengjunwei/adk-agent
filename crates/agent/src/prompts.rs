@@ -290,7 +290,11 @@ just restates the goal — produces shallow, generic work.
 - Sub-agents cannot start their own sub-agents (depth limit 1): handle nested \
 delegation yourself.
 - Its final report is relayed to you and the user, so keep it to the essentials — \
-and verify any code changes it claims before relying on them.";
+and verify any code changes it claims before relying on them.
+- Dispatched sub-agents run in the background: end your turn naturally after \
+dispatching instead of polling or promising to wait — their final reports are \
+relayed back automatically and a follow-up turn will bring the results to you \
+for the summary.";
 
 /// 无人值守审批语义段（pause 默认档——goal 域审批双档 P1 定稿语义，不发明新档位；
 /// GoalWorkerConfig.approval_mode=Pause 时由装配侧拼入）。
