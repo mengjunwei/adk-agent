@@ -33,14 +33,6 @@ function PlusIcon() {
   );
 }
 
-function MessageSquareIcon({ size = 15 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-    </svg>
-  );
-}
-
 function UserIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -280,7 +272,6 @@ export function AppSidebar(props: {
   };
 
   const navHomeActive = location.pathname === '/';
-  const navAccountActive = location.pathname === '/account';
 
   // 组织管理菜单（A1 Task 5.1）：由注册表按 menu 码过滤渲染；无任何可见项不占位。
   const adminMenus: MenuNode[] = visibleMenus(me, currentTenant?.id ?? null, currentTeam?.id ?? null);
@@ -333,38 +324,59 @@ export function AppSidebar(props: {
         <span className="hide-c">{creating ? '创建中…' : '新建会话'}</span>
       </button>
 
-      {/* 页面导航 */}
-      <Link to="/" className={`sb-nav${navHomeActive ? ' active' : ''}`} onClick={onCloseDrawer}>
-        <span className="sb-nav-icon"><MessageSquareIcon /></span>
-        <span className="hide-c">会话</span>
-      </Link>
-      <Link to="/account" className={`sb-nav${navAccountActive ? ' active' : ''}`} onClick={onCloseDrawer}>
-        <span className="sb-nav-icon"><UserIcon /></span>
-        <span className="hide-c">账户</span>
-      </Link>
+      {/* 页面导航（批5-3 清理：会话入口与会话轨二合一——轨头即总览链接；账户入口归页脚，
+          消除「会话 nav + 会话列表轨」「账户 nav + 页脚账户」两组重复导航） */}
 
-      {/* 组织管理入口组（menu 码过滤：租户/团队/成员/角色/平台租户/平台账号） */}
+      {/* 管理入口组（menu 码过滤；批5-3 分组：治理面=组织管理，团队资源面=资源管理） */}
       {adminMenus.length > 0 ? (
         <>
           <div className="sb-divider" />
           <div className="sb-sessions-head hide-c">组织管理</div>
-          {adminMenus.map((m) => (
-            <Link
-              key={m.key}
-              to={m.path ?? '#'}
-              className={`sb-nav${isMenuActive(m) ? ' active' : ''}`}
-              onClick={onCloseDrawer}
-            >
-              <span className="sb-nav-icon"><MenuIcon menuKey={m.key} /></span>
-              <span className="hide-c">{m.label}</span>
-            </Link>
-          ))}
+          {adminMenus
+            .filter((m) => m.scope !== 'team')
+            .map((m) => (
+              <Link
+                key={m.key}
+                to={m.path ?? '#'}
+                className={`sb-nav${isMenuActive(m) ? ' active' : ''}`}
+                onClick={onCloseDrawer}
+              >
+                <span className="sb-nav-icon"><MenuIcon menuKey={m.key} /></span>
+                <span className="hide-c">{m.label}</span>
+              </Link>
+            ))}
+          {adminMenus.some((m) => m.scope === 'team') ? (
+            <>
+              <div className="sb-divider" />
+              <div className="sb-sessions-head hide-c">资源管理</div>
+              {adminMenus
+                .filter((m) => m.scope === 'team')
+                .map((m) => (
+                  <Link
+                    key={m.key}
+                    to={m.path ?? '#'}
+                    className={`sb-nav${isMenuActive(m) ? ' active' : ''}`}
+                    onClick={onCloseDrawer}
+                  >
+                    <span className="sb-nav-icon"><MenuIcon menuKey={m.key} /></span>
+                    <span className="hide-c">{m.label}</span>
+                  </Link>
+                ))}
+            </>
+          ) : null}
         </>
       ) : null}
+
       <div className="sb-divider" />
 
-      {/* 会话轨道 */}
-      <div className="sb-sessions-head hide-c">会话列表</div>
+      {/* 会话轨道（批5-3：轨头即会话总览链接——原「会话」nav 与本头二合一） */}
+      <Link
+        to="/"
+        className={`sb-sessions-head hide-c${navHomeActive ? ' active' : ''}`}
+        onClick={onCloseDrawer}
+      >
+        会话列表
+      </Link>
       {/* FE3：项目过滤（必选语义——下拉 = 全部/各项目，无「未挂」；切档重置游标重拉，
           R-c：无匹配 → 空列表非 3002） */}
       {teamId && (projects?.length ?? 0) > 0 ? (

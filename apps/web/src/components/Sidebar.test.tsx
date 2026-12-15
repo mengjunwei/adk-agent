@@ -194,14 +194,26 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     expect(screen.getByText('聊天页')).toBeInTheDocument();
   });
 
-  it('页面导航：账户入口跳账户页', async () => {
+  it('页面导航：页脚账户入口跳账户页（批5-3 清理后唯一账户入口）', async () => {
     const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
     renderSidebar(fetchImpl);
     await waitFor(() =>
-      expect(screen.getByRole('link', { name: '账户' })).toBeInTheDocument(),
+      expect(screen.getByRole('link', { name: '账户与设置' })).toBeInTheDocument(),
     );
-    await userEvent.click(screen.getByRole('link', { name: '账户' }));
+    // 冗余 nav「账户」已退役（入口归页脚）
+    expect(screen.queryByRole('link', { name: '账户' })).toBeNull();
+    await userEvent.click(screen.getByRole('link', { name: '账户与设置' }));
     expect(screen.getByText('账户页')).toBeInTheDocument();
+  });
+
+  it('批5-3 菜单清理：会话 nav 退役——轨头「会话列表」即总览链接', async () => {
+    const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
+    renderSidebar(fetchImpl);
+    await waitFor(() =>
+      expect(screen.getByRole('link', { name: '会话列表' })).toBeInTheDocument(),
+    );
+    // 独立「会话」nav 链接已并入轨头（二合一）
+    expect(screen.queryByRole('link', { name: '会话' })).toBeNull();
   });
 
   it('主题切换钮：点击翻转 html[data-theme]', async () => {
