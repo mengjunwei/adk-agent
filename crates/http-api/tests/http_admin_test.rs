@@ -276,9 +276,10 @@ async fn provider_delete_cascades_models_without_bound_sessions() {
     );
 }
 
-/// 仍有会话绑定的供应商删除 → 1001 显式报错（数量+出路），供应商与模型保留
+/// 仍有会话绑定的供应商删除（QA-DEF-P2-09 owner 定案：**始终允许**）→ 200；
+/// bound-sessions 清单先给出影响面（标题可见）；删除后会话原样保留、模型清空
 #[tokio::test]
-async fn provider_delete_with_bound_sessions_rejected_explicitly() {
+async fn provider_delete_with_bound_sessions_succeeds_and_sessions_survive() {
     let (app, _, team) = app().await;
     let t = login_token(&app).await;
     // 前置 provider + model + project + 绑定该供应商的会话
@@ -334,7 +335,30 @@ async fn provider_delete_with_bound_sessions_rejected_explicitly() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "前置绑定会话创建");
-    // 删除被绑定的供应商 → 1001 显式拒绝
+    let sid = body_json(resp, 65536).await["data"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    // bound-sessions 清单：删除前影响面可见（1 条，标题可辨）
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/teams/{team}/providers/{pid}/bound-sessions"),
+            Some(&t),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "bound-sessions 200");
+    let json = body_json(resp, 1024 * 1024).await;
+    let items = json["data"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1, "绑定清单恰 1 条：{json}");
+    assert_eq!(
+        items.first().and_then(|s| s["title"].as_str()),
+        Some("绑定守卫会话"),
+        "清单含会话标题：{items:?}"
+    );
+    // 删除被绑定的供应商 → **始终成功**（owner 定案：不逐个手清会话）
     let resp = send(
         &app,
         empty_req(
@@ -344,16 +368,8 @@ async fn provider_delete_with_bound_sessions_rejected_explicitly() {
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "绑定守卫 400");
-    let json = body_json(resp, 65536).await;
-    assert_eq!(json["code"], util::ErrorCode::INVALID_PARAM);
-    assert!(
-        json["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("1 个会话绑定") && m.contains("重选供应商")),
-        "1001 文案含数量与出路：{json}"
-    );
-    // 供应商与模型保留（未级联误删）
+    assert_eq!(resp.status(), StatusCode::OK, "绑定会话不拦删除");
+    // 供应商消失 + 模型 CASCADE 清空
     let resp = send(
         &app,
         empty_req(
@@ -369,7 +385,43 @@ async fn provider_delete_with_bound_sessions_rejected_explicitly() {
             .unwrap_or_default();
         String::from_utf8_lossy(&bytes).to_string()
     };
-    assert!(text.contains(&pid), "被绑定供应商保留：{text}");
+    assert!(!text.contains(&pid), "供应商行已消失：{text}");
+    let resp = send(
+        &app,
+        empty_req(Method::GET, &format!("/api/teams/{team}/models"), Some(&t)),
+    )
+    .await;
+    let json = body_json(resp, 1024 * 1024).await;
+    let left = json["data"].as_array().cloned().unwrap_or_default();
+    assert!(
+        left.iter()
+            .all(|m| m["providerId"].as_str() != Some(pid.as_str())),
+        "模型随 CASCADE 一并消失：{left:?}"
+    );
+    // 绑定会话**原样保留**（悬空 providerId 为设计内状态，运行期显式报错兜底）
+    let resp = send(
+        &app,
+        empty_req(Method::GET, &format!("/api/sessions/{sid}"), Some(&t)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "会话在删除供应商后存活");
+    let json = body_json(resp, 65536).await;
+    assert_eq!(
+        json["data"]["settings"]["providerId"].as_str(),
+        Some(pid.as_str()),
+        "settings 里 providerId 悬空保留（设计内状态，不静默重绑）：{json}"
+    );
+    // bound-sessions 端点随供应商删除 → 404（防探测语义）
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/teams/{team}/providers/{pid}/bound-sessions"),
+            Some(&t),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "删后清单端点 404");
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
+    TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -260,11 +261,157 @@ pub async fn delete(
     if m.archived_at.is_some() {
         return ok_json(to_dto(m)); // 幂等：已归档原样返回
     }
-    let mut am = m.into_active_model();
+    // QA-DEF-P2-10（owner 定案：删项目不应把会话晾成「未分组」）：归档事务内把
+    // 绑定会话**批量移入团队默认项目**——项目是组织容器，会话跟着团队走（供应商
+    // 是运行时依赖所以 P2-09 走显式重选，两者出路不同各有道理）；默认项目缺失时
+    // 按 authz/迁移播种同款规则现建（「默认项目」字面量三处一致）。
+    let txn = match state.db.conn().begin().await {
+        Ok(t) => t,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let default_project =
+        match ensure_default_project(&txn, ctx.tenant_id, ctx.team_id, ctx.principal.user_id).await
+        {
+            Ok(p) => p,
+            Err(e) => return error_response(e, &new_trace_id()),
+        };
+    let moved = match db_entities::sessions::Entity::update_many()
+        .col_expr(
+            db_entities::sessions::Column::ProjectId,
+            sea_orm::sea_query::Expr::value(default_project.id),
+        )
+        .col_expr(
+            db_entities::sessions::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(chrono::Utc::now()),
+        )
+        .filter(db_entities::sessions::Column::ProjectId.eq(m.id))
+        .filter(db_entities::sessions::Column::TeamId.eq(ctx.team_id))
+        .exec(&txn)
+        .await
+    {
+        Ok(r) => r.rows_affected,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let mut am = m.clone().into_active_model();
     am.archived_at = Set(Some(chrono::Utc::now()));
     am.updated_at = Set(chrono::Utc::now());
-    match am.update(state.db.conn()).await {
-        Ok(m) => ok_json(to_dto(m)),
+    let archived = match am.update(&txn).await {
+        Ok(m) => m,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    if let Err(e) = txn.commit().await {
+        return error_response(db_err(e), &new_trace_id());
+    }
+    ok_json(serde_json::json!({
+        "project": to_dto(archived),
+        "movedSessions": moved,
+    }))
+}
+
+/// 团队默认项目**缺行自愈**（QA-DEF-P2-10）：查「默认项目」（team 内唯一，语义与
+/// authz `seed_default_project` / 迁移播种同源——session-store fallback_project
+/// 同款防御），无则现建；并发冲突以库内重查为准。
+async fn ensure_default_project<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    actor: Uuid,
+) -> Result<db_entities::projects::Model, util::AppError> {
+    if let Some(p) = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.eq(team_id))
+        .filter(db_entities::projects::Column::Name.eq(authz::tenant_team::DEFAULT_PROJECT_NAME))
+        .one(conn)
+        .await
+        .map_err(db_err)?
+    {
+        return Ok(p);
+    }
+    let now = chrono::Utc::now();
+    let inserted = db_entities::projects::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        tenant_id: Set(tenant_id),
+        team_id: Set(team_id),
+        name: Set(authz::tenant_team::DEFAULT_PROJECT_NAME.into()),
+        description: Set(None),
+        created_by: Set(actor),
+        archived_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(conn)
+    .await;
+    match inserted {
+        Ok(p) => Ok(p),
+        Err(_) => {
+            // 并发撞 UNIQUE(team_id, name) → 重查
+            db_entities::projects::Entity::find()
+                .filter(db_entities::projects::Column::TeamId.eq(team_id))
+                .filter(
+                    db_entities::projects::Column::Name
+                        .eq(authz::tenant_team::DEFAULT_PROJECT_NAME),
+                )
+                .one(conn)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| util::AppError::Internal("默认项目现建失败且重查缺失".into()))
+        }
+    }
+}
+
+/// GET /teams/{team}/projects/{id}/bound-sessions（QA-DEF-P2-10）：项目的绑定
+/// 会话清单——归档确认弹窗「影响面展开」数据源。可见性三重过滤与 sessions list
+/// 同源；已归档会话不出（与 sessions list 口径一致）。
+pub async fn list_project_bound_sessions(
+    State(state): State<AppState>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::PROJECT_READ) {
+        return resp;
+    }
+    let m = match find_team_project(&state, &ctx, id).await {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let manage_any = ctx.perms.contains(authz::perms::SESSION_MANAGE_ANY);
+    let (owner, grant_ids) = if manage_any {
+        (None, Vec::new())
+    } else {
+        let grant_ids = match db_entities::grants::Entity::find()
+            .filter(db_entities::grants::Column::TenantId.eq(ctx.tenant_id))
+            .filter(db_entities::grants::Column::SubjectId.eq(ctx.principal.user_id))
+            .filter(db_entities::grants::Column::ResourceType.eq("session"))
+            .all(state.db.conn())
+            .await
+        {
+            Ok(rows) => rows.into_iter().map(|g| g.resource_id).collect(),
+            Err(e) => return error_response(db_err(e), &new_trace_id()),
+        };
+        (Some(ctx.principal.user_id), grant_ids)
+    };
+    let mut q = db_entities::sessions::Entity::find()
+        .filter(db_entities::sessions::Column::TeamId.eq(ctx.team_id))
+        .filter(db_entities::sessions::Column::ProjectId.eq(m.id))
+        .filter(db_entities::sessions::Column::ArchivedAt.is_null())
+        .filter(sea_orm::sea_query::Expr::cust(
+            "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+        ))
+        .order_by_desc(db_entities::sessions::Column::LastActiveAt);
+    if owner.is_some() || !grant_ids.is_empty() {
+        let mut cond = sea_orm::Condition::any();
+        if let Some(owner) = owner {
+            cond = cond.add(db_entities::sessions::Column::OwnerUserId.eq(owner));
+        }
+        if !grant_ids.is_empty() {
+            cond = cond.add(db_entities::sessions::Column::Id.is_in(grant_ids));
+        }
+        q = q.filter(cond);
+    }
+    match q.all(state.db.conn()).await {
+        Ok(rows) => ok_json(
+            serde_json::to_value(rows.into_iter().map(session::to_dto).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
         Err(e) => error_response(db_err(e), &new_trace_id()),
     }
 }

@@ -5,7 +5,7 @@
 use axum::extract::{Path, State};
 use axum::response::Response;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
     TransactionTrait,
 };
 use uuid::Uuid;
@@ -258,34 +258,79 @@ pub async fn delete_provider(
     {
         return error_response(e, &new_trace_id());
     }
-    // QA-DEF-P2-07（owner 实测「删不掉」）：删除语义显式化。模型侧 FK 本就是
-    // CASCADE（fk_llm_models_provider），真正的拦路面 = sessions.provider_id 的
-    // Restrict 外键（批4a 必选绑定语义：会话必挂供应商，不静默重绑——解析链显式
-    // 失败哲学）。裸删撞 Restrict 会把原始数据库错误透给用户（「删不掉」观感）。
-    // 改为显式前置校验：仍有绑定会话 → 1001 明示数量与出路；无绑定 → 直接删
-    // （模型随 CASCADE 自动清，与删除弹窗「模型清单将随之不可用」文案一致）。
-    let bound = match db_entities::sessions::Entity::find()
-        .filter(db_entities::sessions::Column::ProviderId.eq(id))
-        .count(state.db.conn())
-        .await
-    {
-        Ok(n) => n,
-        Err(e) => return error_response(db_err(e), &new_trace_id()),
-    };
-    if bound > 0 {
-        return error_response(
-            util::AppError::Invalid(format!(
-                "该供应商仍被 {bound} 个会话绑定（会话必选绑定供应商），请先在会话设置中重选供应商或删除相关会话后再删除"
-            )),
-            &new_trace_id(),
-        );
-    }
+    // QA-DEF-P2-09（owner 定案：绑定会话不应逐个手清）：删除**始终允许**——模型随
+    // DB 级 CASCADE（fk_llm_models_provider）自动清；被绑定会话原样保留
+    // （sessions.provider_id 悬空为设计内状态），运行期解析链显式报错「供应商不存
+    // 在或已删除——请重选」（批4a 显式失败哲学：不静默重绑）。影响面透明化走
+    // bound-sessions 清单端点（弹窗展开明细），不在删除路径拦截。
     match db_entities::llm_providers::Entity::delete_by_id(id)
         .filter(db_entities::llm_providers::Column::TeamId.eq(ctx.team_id))
         .exec(state.db.conn())
         .await
     {
         Ok(_) => ok_json(serde_json::json!({})),
+        Err(e) => error_response(db_err(e), &new_trace_id()),
+    }
+}
+
+/// GET /teams/{team}/providers/{id}/bound-sessions（QA-DEF-P2-09）：供应商的绑定
+/// 会话清单——删除确认弹窗「影响面展开」数据源。可见性三重过滤与 sessions list
+/// 同源（manage_any 全团队 ∨ 本人 ∨ session grants）；provider 需可读（防探测：
+/// 异团队/不存在 → 404）。子代理子会话不出用户清单（同 sessions list 语义）。
+pub async fn list_provider_bound_sessions(
+    State(state): State<AppState>,
+    ctx: TeamCtx,
+    Path((_team_id, id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(e) = can_use_resource(
+        &state,
+        &ctx,
+        ResourceType::Provider,
+        ResourceAction::Read,
+        id,
+    )
+    .await
+    {
+        return error_response(e, &new_trace_id());
+    }
+    let manage_any = ctx.perms.contains(authz::perms::SESSION_MANAGE_ANY);
+    let (owner, grant_ids) = if manage_any {
+        (None, Vec::new())
+    } else {
+        let grant_ids = match db_entities::grants::Entity::find()
+            .filter(db_entities::grants::Column::TenantId.eq(ctx.tenant_id))
+            .filter(db_entities::grants::Column::SubjectId.eq(ctx.principal.user_id))
+            .filter(db_entities::grants::Column::ResourceType.eq("session"))
+            .all(state.db.conn())
+            .await
+        {
+            Ok(rows) => rows.into_iter().map(|g| g.resource_id).collect(),
+            Err(e) => return error_response(db_err(e), &new_trace_id()),
+        };
+        (Some(ctx.principal.user_id), grant_ids)
+    };
+    let mut q = db_entities::sessions::Entity::find()
+        .filter(db_entities::sessions::Column::TeamId.eq(ctx.team_id))
+        .filter(db_entities::sessions::Column::ProviderId.eq(id))
+        .filter(sea_orm::sea_query::Expr::cust(
+            "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+        ))
+        .order_by_desc(db_entities::sessions::Column::LastActiveAt);
+    if owner.is_some() || !grant_ids.is_empty() {
+        let mut cond = sea_orm::Condition::any();
+        if let Some(owner) = owner {
+            cond = cond.add(db_entities::sessions::Column::OwnerUserId.eq(owner));
+        }
+        if !grant_ids.is_empty() {
+            cond = cond.add(db_entities::sessions::Column::Id.is_in(grant_ids));
+        }
+        q = q.filter(cond);
+    }
+    match q.all(state.db.conn()).await {
+        Ok(rows) => ok_json(
+            serde_json::to_value(rows.into_iter().map(session::to_dto).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
         Err(e) => error_response(db_err(e), &new_trace_id()),
     }
 }

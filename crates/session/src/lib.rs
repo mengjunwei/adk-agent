@@ -30,7 +30,8 @@ fn db_err(e: sea_orm::DbErr) -> AppError {
     AppError::Database(e.to_string())
 }
 
-fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
+/// DTO 投影（providers bound-sessions 清单端点复用，QA-DEF-P2-09）。
+pub fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
     wire::dto::SessionDto {
         id: m.id.to_string(),
         title: m.title.unwrap_or_default(), // phase3 定稿 title 非 Option（缺省空串）

@@ -353,7 +353,7 @@ async fn rebuild_sessions_without_project_sqlite(manager: &SchemaManager<'_>) ->
 
 /// sessions 终态 DDL（org_rbac `create_sessions_scoped` + project_id NOT NULL 复刻；
 /// 自引用 FK 指回正式表名——改名后即自引用，org_rbac 同款）。
-fn create_sessions_scoped(table: &str) -> TableCreateStatement {
+pub(crate) fn create_sessions_scoped(table: &str) -> TableCreateStatement {
     Table::create()
         .table(Alias::new(table))
         .col(col("id").uuid().not_null().primary_key())

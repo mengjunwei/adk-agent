@@ -65,7 +65,7 @@ impl ModelSource for DbModelSource {
             .map_err(db_err)?;
         let Some(provider) = provider.filter(|p| p.tenant_id == tenant_id) else {
             return Err(AppError::Invalid(format!(
-                "绑定供应商不存在或异团队（providerId 悬挂）：{provider_id}"
+                "绑定供应商不存在或已删除（providerId 悬挂）：{provider_id}——请在会话设置中重选供应商"
             )));
         };
         if !provider.enabled {

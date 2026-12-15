@@ -161,15 +161,28 @@ async fn projects_crud_and_archive_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "归档 200：{body}");
-    assert!(data(&body)["archivedAt"].is_string(), "回执带归档时间");
+    // QA-DEF-P2-10 新契约：data = { project: ProjectDto, movedSessions }——无绑定
+    // 会话时 movedSessions = 0
+    assert!(
+        data(&body)["project"]["archivedAt"].is_string(),
+        "回执 project 带归档时间：{body}"
+    );
+    assert_eq!(
+        data(&body)["movedSessions"].as_i64(),
+        Some(0),
+        "无绑定会话迁移计数 0：{body}"
+    );
     let (status, body) = send(&app, Method::GET, &base, Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
+    // QA-DEF-P2-10：默认列表不含归档项目；归档路径自愈的「默认项目」在列
+    let arr = data(&body).as_array().cloned().unwrap_or_default();
     assert!(
-        data(&body)
-            .as_array()
-            .map(|a| a.is_empty())
-            .unwrap_or(false),
+        !arr.iter().any(|p| p["id"].as_str() == Some(pid.as_str())),
         "默认列表不含归档：{body}"
+    );
+    assert!(
+        arr.iter().any(|p| p["name"].as_str() == Some("默认项目")),
+        "自愈的默认项目在列：{body}"
     );
     let (status, body) = send(
         &app,
@@ -180,10 +193,13 @@ async fn projects_crud_and_archive_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        data(&body).as_array().map(|a| a.len()).unwrap_or(0),
-        1,
-        "含归档参数可查：{body}"
+    // QA-DEF-P2-10：含归档列表 = 归档项目 + 自愈默认项目两行
+    let arr = data(&body).as_array().cloned().unwrap_or_default();
+    assert_eq!(arr.len(), 2, "含归档参数可查（归档 + 自愈默认）：{body}");
+    assert!(
+        arr.iter()
+            .any(|p| p["id"].as_str() == Some(pid.as_str()) && p["archivedAt"].is_string()),
+        "归档项目在含归档列表：{body}"
     );
     let (status, _) = send(
         &app,
@@ -507,5 +523,133 @@ async fn sessions_project_mount_filter_and_probing_404() {
         data(&body)["projectId"].as_str(),
         Some(p2.as_str()),
         "挂点保持 p2"
+    );
+}
+
+// ---- QA-DEF-P2-10：项目归档事务内把绑定会话移入团队默认项目 ----
+
+/// 归档带会话的项目：会话全数移入「默认项目」（movedSessions 计数回执）、
+/// bound-sessions 清单随搬空、会话本身存活可读
+#[tokio::test]
+async fn project_archive_moves_bound_sessions_to_default_project() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    let team = org.team;
+    // 前置：provider 行（sessions.providerId FK 父行，直插）+ 目标项目 + 两个绑定会话
+    let provider = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(org.tenant),
+        team_id: Set(org.team),
+        name: Set("p10-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(org.admin_user),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(org.state.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("前置 provider 失败: {e}"));
+    let mk = |name: &str| serde_json::json!({ "name": name });
+    let (st, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{team}/projects"),
+        Some(&token),
+        Some(mk("p10-move-project")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "前置项目创建：{body}");
+    let prj = data(&body)["id"].as_str().unwrap_or_default().to_string();
+    let mut sids = Vec::new();
+    for title in ["迁移会话甲", "迁移会话乙"] {
+        let (st, body) = send(
+            &app,
+            Method::POST,
+            &format!("/api/teams/{team}/sessions"),
+            Some(&token),
+            Some(serde_json::json!({"title": title, "projectId": prj, "providerId": provider.to_string()})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "前置会话 {title} 创建：{body}");
+        sids.push(data(&body)["id"].as_str().unwrap_or_default().to_string());
+    }
+    // bound-sessions 清单：归档前影响面可见（2 条）
+    let (st, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/teams/{team}/projects/{prj}/bound-sessions"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bound-sessions 200：{body}");
+    let items = body["data"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 2, "清单恰 2 条：{items:?}");
+    // 归档项目 → movedSessions 回执
+    let (st, body) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/teams/{team}/projects/{prj}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "归档 200：{body}");
+    assert_eq!(
+        data(&body)["movedSessions"].as_i64(),
+        Some(2),
+        "回执含迁移会话数：{body}"
+    );
+    // 两个会话全部移入「默认项目」且存活可读
+    let (_, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/teams/{team}/projects"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let default_id = body["data"]
+        .as_array()
+        .and_then(|ps| {
+            ps.iter()
+                .find(|p| p["name"].as_str() == Some("默认项目"))
+                .and_then(|p| p["id"].as_str())
+        })
+        .unwrap_or_else(|| panic!("默认项目应在列表：{body}"))
+        .to_string();
+    for sid in &sids {
+        let (st, body) = send(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{sid}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "会话存活");
+        assert_eq!(
+            data(&body)["projectId"].as_str(),
+            Some(default_id.as_str()),
+            "会话 {sid} 移入默认项目：{body}"
+        );
+    }
+    // 归档后原项目 bound-sessions 清空（会话已搬走）
+    let (_, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/teams/{team}/projects/{prj}/bound-sessions"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert!(
+        body["data"].as_array().is_some_and(|a| a.is_empty()),
+        "搬移后清单清空：{body}"
     );
 }

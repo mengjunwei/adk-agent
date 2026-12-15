@@ -158,3 +158,20 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **修复**：delete_provider 显式前置校验——统计绑定会话数，>0 → 1001「该供应商仍被 N 个会话绑定（会话必选绑定供应商），请先在会话设置中重选供应商或删除相关会话后再删除」；=0 → 直接删（模型随 CASCADE 自动清，与弹窗文案一致）。无事务需求（单删除语句原子 + 模型 DB 级 CASCADE）。
 - **回归 2 格**：无绑定删除 → 200 + 供应商与模型全消；绑定会话删除 → 400/1001（文案含数量与出路）+ 供应商与模型保留。CLIPPY=0 / http-api 族 135/0（直读）。
 - **对齐批4a 哲学**：会话必选绑定不静默重绑（fallback=A 拒绝 1001 同源）；PM 派单的「事务级联删模型」按实际 FK 形态收敛为「DB 级 CASCADE + 会话绑定显式拒绝」。
+
+## QA-DEF-P2-09 删除始终允许 + 影响面清单端点（20261215-104437 落盘，冻结确认 10:44:08）
+
+- **owner 定案**：删除供应商**始终允许**——绑定会话不拦（关联几百个会话逐个手清不成立）；悬空 providerId（列值 + settings JSON）= 设计内状态；影响面透明化 = bound-sessions 清单端点供弹窗展开。
+- **撤拦 + 清单端点**：delete_provider 撤 1001 拦截（P2-07 语义被 P2-09 取代）；GET /teams/{team}/providers/{id}/bound-sessions（provider 可读门控 + 可见性三重过滤同 sessions list + 子代理子会话排除；session::to_dto pub 复用）。
+- **新迁移 m20261215_000001**：撤 sessions.provider_id FK（列保留 NOT NULL，悬空历史引用设计内）。SQLite 无 DROP CONSTRAINT → 建表级重建（复用 create_sessions_scoped pub(crate) + provider_id 无 FK 列；17 列搬数据；三索引复刻；foreign_key_check 守卫）；MySQL DROP FOREIGN KEY；PG drop sessions_provider_id_fkey；down 有意 no-op（偏差登记）。迁移计数 12→13。
+- **运行期兜底文案**：db_source 悬空供应商报错点名「不存在或已删除——请在会话设置中重选供应商」+ llm 悬空报错路径新例（断言已删除/重选字样）。
+- **测试修正两处**：projects_migration roundtrip 回滚步数 2→3（13 链下原 2 步先摘 provider_binding，实证 seaql_migrations 快照）；http_admin 绑定会话存活断言改 settings.providerId（SessionDto 顶层无 providerId 字段）。
+- **自证（直读）**：CLIPPY=0 六 crate；族测试 --no-fail-fast **289/0**。冻结确认已回 DevOps（10:44:08）。
+
+## QA-DEF-P2-10 项目归档移入默认项目（20261215-105807 落盘，冻结确认 10:57:57）
+
+- **owner 定案**：删项目把会话晾「未分组」不合理——归档事务内绑定会话**批量移入团队默认项目**（供应商=运行时依赖走显式重选 P2-09；项目=组织容器走自动搬移，两路各有道理）。
+- **实现**：projects.rs delete（归档）事务化——ensure_default_project 缺行自愈（authz seed_default_project 同源语义 + UNIQUE 冲突重查）→ sessions.update_many 批量改挂默认项目（含 updated_at）→ 归档落列 → commit；回执新契约 `data = {project: ProjectDto, movedSessions}`；GET /teams/{team}/projects/{id}/bound-sessions（PROJECT_READ + 可见性三重过滤 + 已归档会话排除）。
+- **根因注**：原「删除」实为软归档（archived_at 落列，行不消失）——「未分组」的真机制 = 前端分组 join 的项目清单默认不含已归档行；搬移到默认项目后 join 恒有归属。
+- **回归**：projects_route_test 新例（清单 2 条 → 归档 movedSessions=2 → 会话存活且 projectId=默认项目 → 清单搬空）+ 既有 lifecycle 三处契约适配（新回执形态 / 自愈默认项目在列 / 含归档列表两行）。CLIPPY=0 / 六 crate 族 **290/0**。
+- **冻结确认已回 DevOps**：Backend 面（P2-09 + P2-10）全量落树，起轮即可。

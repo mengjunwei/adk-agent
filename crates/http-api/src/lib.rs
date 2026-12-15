@@ -176,6 +176,10 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
                 .delete(routes::providers::delete_provider),
         )
         .route(
+            "/api/teams/{team_id}/providers/{id}/bound-sessions",
+            get(routes::providers::list_provider_bound_sessions),
+        )
+        .route(
             "/api/teams/{team_id}/providers/{id}/probe",
             post(routes::providers::probe_provider),
         )
@@ -284,6 +288,10 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             get(routes::projects::get_one)
                 .patch(routes::projects::patch)
                 .delete(routes::projects::delete),
+        )
+        .route(
+            "/api/teams/{team_id}/projects/{id}/bound-sessions",
+            get(routes::projects::list_project_bound_sessions),
         )
         // 团队全体成员（共享选人用；spec §4.3——任何成员可读）
         .route("/api/teams/{team_id}/people", get(routes::team::people))

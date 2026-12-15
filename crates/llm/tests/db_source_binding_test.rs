@@ -358,6 +358,37 @@ async fn bound_provider_with_zero_models_errors_explicitly() {
     assert!(msg.contains("无可用模型"), "错误文案含引导：{msg}");
 }
 
+/// QA-DEF-P2-09：删除供应商后遗留绑定的会话（providerId 悬空，设计内状态）→
+/// 运行期显式报错**点名「已删除」与「重选」**——不静默漂移（批4a 哲学）。
+#[tokio::test]
+async fn deleted_provider_session_errors_with_reselect_hint() {
+    let (db, source, tenant, _team, (_p1, _m_a, _m_b, _p2)) = fixture().await;
+    let owner = owner_of(&db, tenant).await;
+    let team = team_of(&db, tenant).await;
+    // settings.providerId 指向**已删除**的供应商（行不在库——供应商删除后的遗留绑定）
+    let ghost = Uuid::now_v7();
+    let sid = seed_session(
+        &db,
+        tenant,
+        owner,
+        team,
+        ghost,
+        caps_json(&ghost, None, None),
+        None,
+    )
+    .await;
+    let msg = source
+        .session_model(tenant, sid)
+        .await
+        .err()
+        .map(|e| format!("{e}"))
+        .unwrap_or_else(|| panic!("悬空供应商绑定必须显式报错（不静默降级列 model_id）"));
+    assert!(
+        msg.contains("已删除") && msg.contains("重选供应商"),
+        "错误点名「已删除」与「请重选」：{msg}"
+    );
+}
+
 async fn owner_of(db: &db_core::Database, _tenant: Uuid) -> Uuid {
     db_entities::users::Entity::find()
         .filter(db_entities::users::Column::Username.eq("bind-owner"))

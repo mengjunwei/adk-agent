@@ -35,8 +35,9 @@ async fn projects_migration_empty_database_assertions() {
         .await
         .unwrap_or_else(|e| panic!("迁移失败: {e:?}"));
 
-    // 列/约束在位：sessions.provider_id NOT NULL + FK
-    let col = probe_col(&db, "sessions", "project_id").await;
+    // 列/约束在位：sessions.provider_id NOT NULL（必选语义）；FK 已按 QA-DEF-P2-09
+    // 撤除（供应商删除始终允许，悬空历史引用为设计内状态——m20261215_000001）
+    let col = probe_col(&db, "sessions", "provider_id").await;
     assert_eq!(col, 1, "provider_id NOT NULL 在位");
     let fk = probe_count(
         &db,
@@ -44,7 +45,7 @@ async fn projects_migration_empty_database_assertions() {
          WHERE \"table\" = 'llm_providers' AND \"to\" = 'id';",
     )
     .await;
-    assert_eq!(fk, 1, "provider_id FK Restrict 在位");
+    assert_eq!(fk, 0, "provider FK 已撤除（P2-09 删除始终允许）");
     let project_fk = probe_count(
         &db,
         "SELECT COUNT(*) FROM pragma_foreign_key_list('sessions') \
@@ -225,12 +226,11 @@ async fn projects_migration_down_up_roundtrip() {
     Migrator::up(db.conn(), None)
         .await
         .unwrap_or_else(|e| panic!("第 12 迁移失败: {e:?}"));
-    Migrator::down(db.conn(), Some(1))
+    // 回滚三步（P2-09 后共 13 个迁移）：m15（fk_drop，no-op down）→ m14_000002
+    // （provider_binding 摘列）→ m14_000001（projects，down 撤 projects 表）→ 到 org_rbac
+    Migrator::down(db.conn(), Some(3))
         .await
         .unwrap_or_else(|e| panic!("projects 迁移失败: {e:?}"));
-    Migrator::down(db.conn(), Some(1))
-        .await
-        .unwrap_or_else(|e| panic!("down 失败: {e:?}"));
     let projects_left = probe_count(
         &db,
         "SELECT COUNT(*) FROM sqlite_master WHERE name = 'projects';",
