@@ -31,6 +31,7 @@ export type { MeTeam } from './MeTeam';
 export type { MeTenant } from './MeTenant';
 export type { MeUser } from './MeUser';
 export type { MemberDto } from './MemberDto';
+export type { TenantMemberRow } from './TenantMemberRow';
 export type { PermItemDto } from './PermItemDto';
 export type { ResourceGrantBody } from './ResourceGrantBody';
 export type { RoleDto } from './RoleDto';

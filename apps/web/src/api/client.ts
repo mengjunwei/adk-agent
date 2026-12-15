@@ -10,6 +10,7 @@ import type {
   McpServerDto,
   McpServerUpsert,
   MemberDto,
+  TenantMemberRow,
   ModelDto,
   ModelUpsert,
   Page,
@@ -333,28 +334,10 @@ export class ApiClient {
     return this.httpFetch(`/api/tenants/${tenantId}/teams/${teamId}`, { method: 'PATCH', json: patch });
   }
 
-  listTenantMembers(tenantId: string): Promise<MemberDto[]> {
+  /** 租户成员派生视图（RBAC 精简）：各团队成员并集 + 行内来源团队标注——一人多团队
+   * 多行；add/patch/remove 已退役，成员管理统一归团队页 /api/teams/{id}/members。 */
+  listTenantMembers(tenantId: string): Promise<TenantMemberRow[]> {
     return this.httpFetch(`/api/tenants/${tenantId}/members`);
-  }
-
-  /** 添加租户成员：roleCode 必填；username 不存在则建号（此时 password 必填）。 */
-  addTenantMember(
-    tenantId: string,
-    body: { username: string; roleCode: string; password?: string; displayName?: string },
-  ): Promise<{ userId: string }> {
-    return this.httpFetch(`/api/tenants/${tenantId}/members`, { json: body });
-  }
-
-  /** 改角色（最后一个租户管理员降级被拒 4701）。 */
-  updateTenantMemberRole(tenantId: string, userId: string, roleCode: string): Promise<void> {
-    return this.httpFetch(`/api/tenants/${tenantId}/members/${userId}`, {
-      method: 'PATCH',
-      json: { roleCode },
-    });
-  }
-
-  removeTenantMember(tenantId: string, userId: string): Promise<void> {
-    return this.httpFetch(`/api/tenants/${tenantId}/members/${userId}`, { method: 'DELETE', json: {} });
   }
 
   // 角色域（4.4 重组：/api/tenants/{tenantId}/roles；GET 需 member:manage 或

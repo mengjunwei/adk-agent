@@ -1,38 +1,24 @@
-// 租户成员管理（FE1b→批5-1 antd 换装）：工具栏搜索 + Table + 角色名 Tag + joinedAt
-// + 行操作 + 移除 antd Modal 危险确认 + message。
-// Commit 1 联动：listRoles(tenantId) 新签名（/api/tenants/{tenantId}/roles）。
-// 门控：menu:tenant_members；写操作 member:manage（scope tenant）。
-// 4701 最后租户管理员保护 / 4705 团队成员必须先属租户——服务端消息透出。
-// 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
+// 租户成员（RBAC 精简派生视图）：只读——各团队成员并集 + 行内来源团队标注
+//（一人多团队多行；teamId/teamName/角色随行）。成员增删改统一归团队页
+//（/api/teams/{id}/members）——本页 add/patch/remove 退役；邀请一步化后新成员
+// 建号即入首租户默认团队，无需本页操作。门控：menu:tenant_members；读 member:manage。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Input, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
-import type { MemberDto, RoleDto } from '@/api/types';
-import { RequirePerm } from '@/auth/RequirePerm';
-import { useMe } from '@/auth/meStore';
+import type { TenantMemberRow } from '@/api/types';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
-import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
 
 export function TenantMembersPage() {
   const client = useApi();
   const { tenantId } = useParams<{ tenantId: string }>();
-  const { refresh } = useMe();
-  const [members, setMembers] = useState<MemberDto[] | null>(null);
-  const [roles, setRoles] = useState<RoleDto[]>([]);
+  const [members, setMembers] = useState<TenantMemberRow[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
-  const [adding, setAdding] = useState(false);
-  const [addForm] = Form.useForm<{ username: string; password?: string; displayName?: string; roleCode: string }>();
-  const [dialogError, setDialogError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [roleEditing, setRoleEditing] = useState<MemberDto | null>(null);
-  const [roleEditForm] = Form.useForm<{ roleCode: string }>();
-  const [removing, setRemoving] = useState<MemberDto | null>(null);
 
   const load = useCallback(() => {
     if (!tenantId) return;
@@ -46,22 +32,11 @@ export function TenantMembersPage() {
         setLoadError(e instanceof Error ? e.message : '成员列表加载失败');
         setMembers([]);
       });
-    // 角色下拉数据源（Commit 1 后 /api/tenants/{tenantId}/roles）：失败静默（下拉留空 + 提示）
-    void client
-      .listRoles(tenantId)
-      .then(setRoles)
-      .catch(() => setRoles([]));
   }, [client, tenantId]);
 
   useEffect(() => {
     load();
   }, [load]);
-
-  const tenantRoles = roles.filter((r) => r.scope === 1);
-  const roleNameOf = useCallback(
-    (code: string) => tenantRoles.find((r) => r.code === code)?.name ?? code,
-    [tenantRoles],
-  );
 
   const filtered = useMemo(() => {
     const rows = members ?? [];
@@ -71,13 +46,14 @@ export function TenantMembersPage() {
       (m) =>
         m.displayName.toLowerCase().includes(k) ||
         (m.username ?? '').toLowerCase().includes(k) ||
+        m.teamName.toLowerCase().includes(k) ||
         m.roleCode.toLowerCase().includes(k),
     );
   }, [members, keyword]);
 
   const pager = useClientPage(filtered);
 
-  const columns: ColumnsType<MemberDto> = [
+  const columns: ColumnsType<TenantMemberRow> = [
     {
       title: '成员',
       dataIndex: 'displayName',
@@ -91,10 +67,17 @@ export function TenantMembersPage() {
       render: (_, m) => <span className="cell-muted">{m.username ?? '—'}</span>,
     },
     {
-      title: '角色',
+      // RBAC 派生视图核心列：来源团队（一人多团队=多行，各标注其团队）
+      title: '来源团队',
+      dataIndex: 'teamName',
+      ellipsis: true,
+      render: (_, m) => <span className="cell-muted">{m.teamName}</span>,
+    },
+    {
+      title: '角色（团队内）',
       dataIndex: 'roleCode',
-      width: 144,
-      render: (_, m) => <Tag color="processing">{m.roleName || roleNameOf(m.roleCode)}</Tag>,
+      width: 160,
+      render: (_, m) => <Tag color="processing">{m.roleName || m.roleCode}</Tag>,
     },
     {
       title: '加入时间',
@@ -102,99 +85,7 @@ export function TenantMembersPage() {
       width: 176,
       render: (_, m) => <span className="cell-muted">{formatTime(m.joinedAt)}</span>,
     },
-    {
-      title: '操作',
-      key: 'actions',
-      width: 112,
-      align: 'center',
-      render: (_, m) => (
-        <RequirePerm code="member:manage" scope="tenant">
-          <span className="inline-flex justify-center gap-1">
-            <Button
-              type="text"
-              size="small"
-              title="改角色"
-              aria-label="改角色"
-              icon={<Icon name="pencil" size={15} />}
-              onClick={() => {
-                setRoleEditing(m);
-                setDialogError(null);
-              }}
-            />
-            <Button
-              type="text"
-              size="small"
-              danger
-              title="移除"
-              aria-label="移除"
-              icon={<Icon name="trash" size={15} />}
-              onClick={() => setRemoving(m)}
-            />
-          </span>
-        </RequirePerm>
-      ),
-    },
   ];
-
-  const submitAdd = async (values: { username: string; password?: string; displayName?: string; roleCode: string }) => {
-    const name = values.username.trim();
-    if (!tenantId || name.length === 0 || values.roleCode.length === 0 || submitting) return;
-    setSubmitting(true);
-    setDialogError(null);
-    try {
-      await client.addTenantMember(tenantId, {
-        username: name,
-        roleCode: values.roleCode,
-        password: (values.password ?? '').length > 0 ? values.password : undefined,
-        displayName: (values.displayName ?? '').trim() || undefined,
-      });
-      setAdding(false);
-      addForm.resetFields();
-      msg.success(`成员「${name}」已添加`);
-      // 成员/角色变更成功 → 重拉 me（服务端已 invalidate_user，前端只重拉）
-      void refresh();
-      load();
-    } catch (e: unknown) {
-      setDialogError(e instanceof Error ? e.message : '添加成员失败，请稍后重试');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const submitRoleChange = async (values: { roleCode: string }) => {
-    if (!tenantId || !roleEditing || values.roleCode.length === 0 || submitting) return;
-    setSubmitting(true);
-    setDialogError(null);
-    try {
-      await client.updateTenantMemberRole(tenantId, roleEditing.userId, values.roleCode);
-      setRoleEditing(null);
-      msg.success('成员角色已更新');
-      void refresh();
-      load();
-    } catch (e: unknown) {
-      // 4701 最后一个租户管理员不可降级——服务端中文消息直接透出
-      setDialogError(e instanceof Error ? e.message : '改角色失败，请稍后重试');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const submitRemove = async () => {
-    if (!tenantId || !removing || submitting) return;
-    setSubmitting(true);
-    try {
-      await client.removeTenantMember(tenantId, removing.userId);
-      msg.success(`成员「${removing.displayName || removing.username}」已移除`);
-      setRemoving(null);
-      void refresh();
-      load();
-    } catch (e: unknown) {
-      msg.error(e instanceof Error ? e.message : '移除成员失败');
-      setRemoving(null);
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   return (
     <div className="flex h-full flex-col">
@@ -223,18 +114,16 @@ export function TenantMembersPage() {
                   setKeyword(e.target.value);
                   pager.reset();
                 }}
-                placeholder="搜索成员、用户名或角色…"
+                placeholder="搜索成员、用户名、团队或角色…"
                 style={{ width: 224 }}
               />
-              <Tag color="processing">共 {members?.length ?? 0} 人</Tag>
+              <Tag color="processing">共 {members?.length ?? 0} 条归属</Tag>
             </>
           }
           right={
-            <RequirePerm code="member:manage" scope="tenant">
-              <Button type="primary" onClick={() => setAdding(true)}>
-                添加成员
-              </Button>
-            </RequirePerm>
+            <span className="text-xs text-[var(--muted)]">
+              成员增删改在团队页进行；本页为各团队成员并集（只读）
+            </span>
           }
         />
         <div data-testid="data-table" className="flex-1 overflow-auto">
@@ -242,7 +131,7 @@ export function TenantMembersPage() {
             size="middle"
             columns={columns}
             dataSource={members === null ? undefined : pager.pageRows}
-            rowKey="userId"
+            rowKey={(m) => `${m.userId}:${m.teamId}`}
             loading={members === null}
             pagination={false}
             locale={{
@@ -251,15 +140,10 @@ export function TenantMembersPage() {
                   icon="users"
                   variant={keyword ? 'no-match' : 'no-data'}
                   title={keyword ? '没有匹配的成员' : '暂无成员'}
-                  hint={keyword ? '换个关键词或调整筛选条件试试' : '点击右上角「添加成员」；账号不存在时会自动建号（初始密码必填）'}
-                  action={
-                    !keyword ? (
-                      <RequirePerm code="member:manage" scope="tenant">
-                        <Button type="primary" onClick={() => setAdding(true)}>
-                          添加成员
-                        </Button>
-                      </RequirePerm>
-                    ) : undefined
+                  hint={
+                    keyword
+                      ? '换个关键词或调整筛选条件试试'
+                      : '新成员经邀请建号即自动加入首租户默认团队；如需添加/移除/调整角色，请前往对应团队页操作'
                   }
                 />
               ),
@@ -268,86 +152,6 @@ export function TenantMembersPage() {
         </div>
         <Pager pager={pager} />
       </main>
-
-      <Modal
-        open={adding}
-        destroyOnHidden
-        title="添加成员"
-        onCancel={() => {
-          setAdding(false);
-          setDialogError(null);
-        }}
-        footer={
-          <Button type="primary" loading={submitting} onClick={() => addForm.submit()}>
-            添加
-          </Button>
-        }
-      >
-        <Form form={addForm} layout="vertical" onFinish={submitAdd}>
-          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
-          <Form.Item label="用户名" name="username" rules={[{ required: true, whitespace: true, message: '用户名必填' }]} extra="账号不存在时将自动建号，此时初始密码必填（至少 8 位）。">
-            <Input />
-          </Form.Item>
-          <Form.Item label="初始密码" name="password">
-            <Input type="password" placeholder="仅建号时需要" />
-          </Form.Item>
-          <Form.Item label="显示名" name="displayName">
-            <Input />
-          </Form.Item>
-          <Form.Item label="角色" name="roleCode" rules={[{ required: true, message: '请选择租户级角色' }]}>
-            <Select
-              className="w-full"
-              virtual={false}
-              placeholder="选择租户级角色…"
-              options={tenantRoles.map((r) => ({ value: r.code, label: r.name || r.code }))}
-            />
-          </Form.Item>
-        </Form>
-      </Modal>
-
-      <Modal
-        open={roleEditing != null}
-        destroyOnHidden
-        title="调整角色"
-        onCancel={() => setRoleEditing(null)}
-        footer={
-          <Button type="primary" loading={submitting} onClick={() => roleEditForm.submit()}>
-            保存
-          </Button>
-        }
-      >
-        <Form form={roleEditForm} layout="vertical" onFinish={submitRoleChange}>
-          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
-          <p className="text-sm text-[var(--muted)]">
-            调整「{roleEditing?.displayName || roleEditing?.username}」在当前租户的角色。
-          </p>
-          <Form.Item label="角色" name="roleCode" initialValue={roleEditing?.roleCode} rules={[{ required: true, message: '请选择租户级角色' }]}>
-            <Select
-              className="w-full"
-              virtual={false}
-              placeholder="选择租户级角色…"
-              options={tenantRoles.map((r) => ({ value: r.code, label: r.name || r.code }))}
-            />
-          </Form.Item>
-        </Form>
-      </Modal>
-
-      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
-      <Modal
-        open={removing != null}
-        destroyOnHidden
-        title="移除成员"
-        okText="确认移除"
-        cancelText="取消"
-        okButtonProps={{ danger: true }}
-        confirmLoading={submitting}
-        onOk={() => void submitRemove()}
-        onCancel={() => setRemoving(null)}
-      >
-        <p className="text-sm leading-6 text-[var(--text)]">
-          {`移除「${removing?.displayName || removing?.username}」将同时移除其在本租户全部团队的成员身份；最后一个租户管理员会被拒绝（4701）。`}
-        </p>
-      </Modal>
     </div>
   );
 }

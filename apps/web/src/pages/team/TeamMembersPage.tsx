@@ -145,7 +145,14 @@ export function TeamMembersPage() {
     if (tenantId) {
       void client
         .listTenantMembers(tenantId)
-        .then(setCandidates)
+        // RBAC 派生视图：一行=一人一团队归属——候选源按 userId 去重映射 MemberDto 形状
+        .then((rows) =>
+          setCandidates(
+            rows.map((r) => ({ ...r, roleId: r.teamId })).filter(
+              (v, i, arr) => arr.findIndex((x) => x.userId === v.userId) === i,
+            ),
+          ),
+        )
         .catch(() => setCandidates([]));
     } else {
       setCandidates([]);
