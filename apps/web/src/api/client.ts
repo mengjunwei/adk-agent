@@ -12,8 +12,10 @@ import type {
   MemberDto,
   ModelDto,
   ModelUpsert,
+  Page,
   PermItemDto,
   ProbeResult,
+  SessionDto,
   ProjectDto,
   ProviderDto,
   ProviderUpsert,
@@ -554,7 +556,20 @@ export class ApiClient {
     return this.httpFetch(`/api/teams/${teamId}/providers/${id}`, { method: 'DELETE', json: {} });
   }
 
-  /** 供应商绑定会话清单（QA-DEF-P2-09 删除影响面——契约提案：
+  /** GLOBALVIEW 一期：跨团队聚合会话列表（GET /api/sessions——用户团队集 ×
+   * 行级可见性三臂；before/limit 游标契约同团队款；DTO=SessionDto，teamId 随行） */
+  listAllSessions(before: string, limit: number): Promise<Page<SessionDto>> {
+    const q = before ? `?before=${encodeURIComponent(before)}&limit=${limit}` : `?before=&limit=${limit}`;
+    return this.httpFetch(`/api/sessions${q}`);
+  }
+
+  /** GLOBALVIEW 一期：跨团队聚合项目列表（GET /api/projects——用户所在团队集
+   * 全项目，默认不含归档，includeArchived 同团队域口径；全量不分页） */
+  listAllProjects(includeArchived = false): Promise<Page<ProjectDto>> {
+    return this.httpFetch(`/api/projects${includeArchived ? '?include_archived=true' : ''}`);
+  }
+
+    /** 供应商绑定会话清单（QA-DEF-P2-09 删除影响面——契约提案：
    * GET /api/teams/:teamId/providers/:id/bound-sessions →
    * Array<{ id, title, lastActiveAt }>，按团队 + provider 可见性过滤（Backend 实现口径）。 */
   listProviderBoundSessions(

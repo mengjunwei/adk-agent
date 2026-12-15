@@ -2659,6 +2659,40 @@ html[data-theme='dark'] .form-control:focus {
   padding-left: 26px;
 }
 
+/* ═══ GLOBALVIEW 一期：跨团队两级分组（团队节头=团队名+计数；组内项目组缩进） ═══ */
+.sb-tsection {
+  margin: 2px 0;
+}
+.sb-tsection-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px 3px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.sb-tsection-head .sb-tsection-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-tsection-head.active {
+  color: var(--accent);
+}
+.sb-tsection .sb-pgroup {
+  margin: 0;
+}
+.sb-tsection .sb-pgroup-head {
+  padding-left: 20px;
+}
+.sb-tsection .sb-pgroup-body .sb-session {
+  padding-left: 32px;
+}
+
 /* QA-DEF-P2-08：供应商弹窗字段间距收紧至 antd 标准节奏（默认 24px 偏大） */
 .provider-form .ant-form-item {
   margin-bottom: 14px;

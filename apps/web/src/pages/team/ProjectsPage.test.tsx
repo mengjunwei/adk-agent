@@ -1,4 +1,5 @@
-// 项目管理页测试（FE3）：团队强绑定 / 隔离口径 / CRUD / 归档软删 / 默认项目保护。
+// 项目管理页测试（FE3 → GLOBALVIEW 一期）：聚合数据面 / 归属列数据驱动显隐 /
+// 新建显式选团队+记忆上次 / CRUD / 归档软删 / 默认项目保护。
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -8,7 +9,8 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import { FeedbackBinder, resetFeedback } from '@/feedback';
-import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, pickSelectOption, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import type { Me } from '@/test/tenantTeamTestHarness';
 
 function renderPage(client: unknown) {
   return render(
@@ -18,8 +20,8 @@ function renderPage(client: unknown) {
           <AntdApp>
             <FeedbackBinder />
             <Routes>
-          <Route path="/teams/:teamId/projects" element={<ProjectsPage />} />
-          <Route path="/login" element={<div>登录页</div>} />
+              <Route path="/teams/:teamId/projects" element={<ProjectsPage />} />
+              <Route path="/login" element={<div>登录页</div>} />
             </Routes>
           </AntdApp>
         </ConfigProvider>
@@ -33,48 +35,93 @@ const PROJECTS = [
   { id: 'pj-2', tenantId: 't-1', teamId: 'tm-1', name: '官网重构', description: '门户站点', createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
 ];
 
-function baseClient(): Record<string, unknown> {
-  return { listProjects: vi.fn().mockResolvedValue(PROJECTS) };
+// 跨团队聚合面：pj-3 属团队二/租户二（归属列断言用）
+const PROJECTS_MULTI = [
+  ...PROJECTS,
+  { id: 'pj-3', tenantId: 't-2', teamId: 'tm-2', name: '数据平台', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T09:00:00Z', updatedAt: '2026-12-14T09:00:00Z' },
+];
+
+function page(items: typeof PROJECTS) {
+  return { items, next_cursor: null };
 }
 
-describe('ProjectsPage（FE3 · 团队强绑定）', () => {
+function baseClient(): Record<string, unknown> {
+  return { listAllProjects: vi.fn().mockResolvedValue(page(PROJECTS)) };
+}
+
+const PERMS = ['project:read', 'project:manage', 'menu:projects'];
+
+/** 多团队/多租户 fixture（归属列与团队选择用） */
+function makeMultiMe(): Me {
+  const base = makeMeFixture({ teamPerms: PERMS });
+  return {
+    ...base,
+    tenants: [
+      { id: 't-1', name: '租户一', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [] },
+      { id: 't-2', name: '租户二', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [] },
+    ],
+    teams: [
+      { id: 'tm-1', tenantId: 't-1', tenantName: '租户一', name: '团队一', roleCode: 'team_admin', roleName: '团队管理员', perms: [...PERMS] },
+      { id: 'tm-2', tenantId: 't-2', tenantName: '租户二', name: '团队二', roleCode: 'team_admin', roleName: '团队管理员', perms: [...PERMS] },
+    ],
+  };
+}
+
+describe('ProjectsPage（GLOBALVIEW 一期 · 聚合面）', () => {
   beforeEach(() => {
     resetMe();
     resetFeedback();
+    localStorage.removeItem('adk.lastProjectTeamId');
   });
 
-  it('渲染列表：名称/归档 Tag/描述，查询 URL 携带当前 teamId（隔离口径）', async () => {
-    await setupMe(makeMeFixture({ teamPerms: ['project:read', 'project:manage', 'menu:projects'] }));
-    const listProjects = vi.fn().mockResolvedValue(PROJECTS);
-    renderPage({ listProjects });
+  it('渲染列表：名称/归档 Tag/描述，数据走聚合端点 listAllProjects（默认不含归档）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    const listAllProjects = vi.fn().mockResolvedValue(page(PROJECTS));
+    renderPage({ listAllProjects });
     await waitFor(() => expect(screen.getByText('默认项目')).toBeInTheDocument());
     expect(screen.getByText('官网重构')).toBeInTheDocument();
-    expect(listProjects).toHaveBeenCalledWith('tm-1', { includeArchived: false });
+    expect(listAllProjects).toHaveBeenCalledWith(false);
+    // 单团队：不渲染归属列
+    expect(screen.queryByRole('columnheader', { name: '团队' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
   });
 
-  it('无团队上下文：空态引导 + 不发请求（FE1 降级口径复用）', async () => {
+  it('无团队上下文：空态引导 + 不发请求', async () => {
     resetMe();
-    const listProjects = vi.fn();
-    renderPage({ listProjects });
+    const listAllProjects = vi.fn();
+    renderPage({ listAllProjects });
     expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
-    expect(listProjects).not.toHaveBeenCalled();
+    expect(listAllProjects).not.toHaveBeenCalled();
   });
 
-  it('含已归档开关：切换即以 include_archived=true 重拉', async () => {
-    await setupMe(makeMeFixture({ teamPerms: ['project:read', 'project:manage', 'menu:projects'] }));
-    const listProjects = vi.fn().mockResolvedValue(PROJECTS);
-    renderPage({ listProjects });
-    await waitFor(() => expect(listProjects).toHaveBeenCalledWith('tm-1', { includeArchived: false }));
+  it('含已归档开关：切换即以 include_archived=true 重拉聚合端点', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    const listAllProjects = vi.fn().mockResolvedValue(page(PROJECTS));
+    renderPage({ listAllProjects });
+    await waitFor(() => expect(listAllProjects).toHaveBeenCalledWith(false));
     await userEvent.click(screen.getByLabelText('含已归档'));
-    await waitFor(() => expect(listProjects).toHaveBeenCalledWith('tm-1', { includeArchived: true }));
+    await waitFor(() => expect(listAllProjects).toHaveBeenCalledWith(true));
   });
 
-  it('新建：提交 createProject（name + description 空省略）与当前 teamId', async () => {
-    await setupMe(makeMeFixture({ teamPerms: ['project:read', 'project:manage', 'menu:projects'] }));
+  it('归属列数据驱动显隐：多团队显团队列、多租户显租户列（行内 join 名称）', async () => {
+    await setupMe(makeMultiMe());
+    const listAllProjects = vi.fn().mockResolvedValue(page(PROJECTS_MULTI));
+    renderPage({ listAllProjects });
+    await waitFor(() => expect(screen.getByText('数据平台')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: '租户' })).toBeInTheDocument();
+    expect(screen.getByText('团队二')).toBeInTheDocument();
+    expect(screen.getByText('租户二')).toBeInTheDocument();
+  });
+
+  it('新建（单团队）：提交 createProject（name + description 空省略）与行内所属团队', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const createProject = vi.fn().mockResolvedValue(PROJECTS[1]);
     renderPage({ ...baseClient(), createProject });
     await waitFor(() => expect(screen.getAllByText('新建项目').length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByText('新建项目')[0]!);
+    // 单团队零负担：团队 Form.Item 隐藏（input 在 DOM 但表单项带 hidden 类）
+    expect(screen.getByLabelText('所属团队').closest('.ant-form-item')).toHaveClass('ant-form-item-hidden');
     await userEvent.type(screen.getByLabelText('项目名称'), '官网重构');
     await userEvent.type(screen.getByLabelText('描述'), '门户站点');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
@@ -84,8 +131,33 @@ describe('ProjectsPage（FE3 · 团队强绑定）', () => {
     expect(await screen.findAllByText(/已创建/)).not.toHaveLength(0);
   });
 
-  it('改名：默认项目保护 1001 文案透出（边界格 A）', async () => {
-    await setupMe(makeMeFixture({ teamPerms: ['project:read', 'project:manage', 'menu:projects'] }));
+  it('新建（多团队）：显式选目标团队并记忆上次（reopen 预选）', async () => {
+    await setupMe(makeMultiMe());
+    const createProject = vi.fn().mockResolvedValue(PROJECTS_MULTI[2]);
+    renderPage({
+      listAllProjects: vi.fn().mockResolvedValue(page(PROJECTS_MULTI)),
+      createProject,
+    });
+    await waitFor(() => expect(screen.getAllByText('新建项目').length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByText('新建项目')[0]!);
+    // 初始预选当前团队（团队一）——多租户标签带「租户 / 团队」前缀，selection-item 作用域
+    expect(screen.getByText('租户一 / 团队一', { selector: '.ant-select-selection-item' })).toBeInTheDocument();
+    await pickSelectOption('所属团队', '租户二 / 团队二');
+    await userEvent.type(screen.getByLabelText('项目名称'), '数据平台');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() => expect(createProject).toHaveBeenCalledWith('tm-2', { name: '数据平台' }));
+    // 记忆上次选择
+    expect(localStorage.getItem('adk.lastProjectTeamId')).toBe('tm-2');
+    // reopen：destroyOnHidden 重挂载 → initialValue 从记忆恢复
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await userEvent.click(screen.getAllByText('新建项目')[0]!);
+    expect(
+      await screen.findByText('租户二 / 团队二', { selector: '.ant-select-selection-item' }, { timeout: 3000 }),
+    ).toBeInTheDocument();
+  });
+
+  it('改名：默认项目保护 1001 文案透出（边界格 A，teamId 取行内）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const updateProject = vi.fn().mockRejectedValue(new Error('默认项目不可改名'));
     renderPage({ ...baseClient(), updateProject });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '改名' }).length).toBeGreaterThan(0));
@@ -98,8 +170,8 @@ describe('ProjectsPage（FE3 · 团队强绑定）', () => {
     expect(await screen.findAllByText(/默认项目不可改名/)).not.toHaveLength(0);
   });
 
-  it('删除流：ConfirmDialog 确认后调 archiveProject（QA-DEF-P2-10 删除+迁移语义），影响面计数+明细呈现', async () => {
-    await setupMe(makeMeFixture({ teamPerms: ['project:read', 'project:manage', 'menu:projects'] }));
+  it('删除流：确认后调 archiveProject（QA-DEF-P2-10 删除+迁移语义），影响面计数+明细呈现（teamId 取行内）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const archiveProject = vi.fn().mockResolvedValue({
       project: PROJECTS[1],
       movedSessions: [{ id: 'bs-1', title: '迁移会话甲', lastActiveAt: '2026-12-14T08:00:00Z' }],

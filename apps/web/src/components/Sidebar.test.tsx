@@ -7,6 +7,7 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { ConfigProvider } from 'antd';
 import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import type { Me } from '@/test/tenantTeamTestHarness';
 
 const PROJECTS_FIXTURE = [
   {
@@ -27,6 +28,22 @@ const PROVIDERS_FIXTURE = [
   { id: 'pv-1', name: '本地 cc 代理', protocol: 1, baseUrl: 'http://127.0.0.1:15721', keySuffix: 'c9d0', enabled: true, myRelation: 'owner', ownerUserId: 'u-1', visibility: 1 },
 ];
 
+/** GLOBALVIEW 跨团队 fixture：两租户两团队（归属/两级分组/跨团队创建用） */
+function makeMultiMe(): Me {
+  const base = makeMeFixture({ teamPerms: ['session:create'] });
+  return {
+    ...base,
+    tenants: [
+      { id: 't-1', name: '租户一', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [] },
+      { id: 't-2', name: '租户二', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [] },
+    ],
+    teams: [
+      { id: 'tm-1', tenantId: 't-1', tenantName: '租户一', name: '团队一', roleCode: 'team_admin', roleName: '团队管理员', perms: ['session:create'] },
+      { id: 'tm-2', tenantId: 't-2', tenantName: '租户二', name: '团队二', roleCode: 'team_admin', roleName: '团队管理员', perms: ['session:create'] },
+    ],
+  };
+}
+
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify({ code: 0, message: 'ok', data: payload }), {
     status: 200,
@@ -35,18 +52,22 @@ function jsonResponse(payload: unknown): Response {
 }
 
 /**
- * FE3：按路径分流——`/projects` 返回默认项目清单（新建选择器 + 过滤下拉数据源），
- * 其余按用例给的 sessions 响应序列（队列耗尽后复读末项，保持旧语义）。
+ * GLOBALVIEW 一期：按路径分流——`/api/sessions?`（聚合会话）走响应队列（复读末项）；
+ * `/api/projects`（聚合项目清单，分组域）回 Page 包装；`/teams/:id/projects`、
+ * `/teams/:id/providers`（创建面清单）回裸数组；其余按用例给的项目/供应商 fixture。
  */
 function makeSidebarFetch(
-  /** sessions 响应 **payload**（{items, nextCursor} 或任意 data）——Response body 一次性，
+  /** 聚合会话响应 **payload**（{items, nextCursor} 或任意 data）——Response body 一次性，
    * 切档复读同一实例会 9001，工厂每次调用新建 Response */
   sessionResponses: Array<unknown>,
-  opts?: { projects?: unknown[]; providers?: unknown[] },
+  opts?: { projects?: unknown[]; providers?: unknown[]; allProjects?: unknown[] },
 ): { fetchImpl: typeof fetch; queue: Array<unknown> } {
   const queue = [...sessionResponses];
   const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
     const path = typeof input === 'string' ? input : String(input);
+    if (path.startsWith('/api/projects')) {
+      return jsonResponse({ items: opts?.allProjects ?? opts?.projects ?? PROJECTS_FIXTURE, next_cursor: null });
+    }
     if (path.includes('/providers')) return jsonResponse(opts?.providers ?? PROVIDERS_FIXTURE);
     if (path.includes('/projects')) return jsonResponse(opts?.projects ?? PROJECTS_FIXTURE);
     if (queue.length > 1) return jsonResponse(queue.shift()!);
@@ -91,20 +112,21 @@ function renderSidebar(fetchImpl: typeof fetch, initialEntries: string[] = ['/']
   );
 }
 
-describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => {
-  // Task 4.4 契约切换（Commit 1）：会话数据面走团队前缀路由，me 上下文为数据源——
+describe('AppSidebar（应用壳侧栏 · GLOBALVIEW 一期聚合读面）', () => {
   // 会话类用例统一装载授权 me（teamId=tm-1、持 session:create 写码）；无 me 用例单独构造
   beforeEach(async () => {
     resetMe();
+    localStorage.removeItem('adk.lastCreateTeam');
+    localStorage.removeItem('adk.lastProjectTeamId');
     await setupMe(makeMeFixture({ teamPerms: ['session:create'] }));
   });
 
-  it('渲染会话列表（标题/时间短格式 + 行形态 sb-session）', async () => {
+  it('渲染会话列表（标题/时间短格式 + 行形态 sb-session；数据走聚合端点）', async () => {
     const { fetchImpl } = makeSidebarFetch([
       {
         items: [
-          { id: 's-1', title: '重构认证模块', lastActiveAt: '2026-11-22T08:00:00Z' },
-          { id: 's-2', title: '写部署文档', lastActiveAt: '2026-11-21T08:00:00Z' },
+          { id: 's-1', teamId: 'tm-1', title: '重构认证模块', lastActiveAt: '2026-11-22T08:00:00Z' },
+          { id: 's-2', teamId: 'tm-1', title: '写部署文档', lastActiveAt: '2026-11-21T08:00:00Z' },
         ],
         nextCursor: null,
       },
@@ -112,7 +134,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByText('重构认证模块')).toBeInTheDocument());
     expect(screen.getByText('写部署文档')).toBeInTheDocument();
-    expect(fetchImpl).toHaveBeenCalledWith('/api/teams/tm-1/sessions?before=&limit=100', expect.anything());
+    expect(fetchImpl).toHaveBeenCalledWith('/api/sessions?before=&limit=100', expect.anything());
     // 行形态：sb-session 语言（dot + 标题 + mono 时间）
     const row = screen.getByText('重构认证模块').closest('a');
     expect(row?.className).toContain('sb-session');
@@ -137,31 +159,27 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     );
     await userEvent.click(screen.getByRole('button', { name: '新建会话' }));
     await waitFor(() => expect(screen.getByText('聊天页')).toBeInTheDocument());
-    // FE3 必选语义：单默认项目直建——projectId 随 body 上行
-    // W-NEW-05：创建成功后 load('') 刷新——末次调用变为刷新 GET（POST 用任意次序断言）
+    // FE3 必选语义：单默认项目直建——POST 仍团队前缀（GLOBALVIEW 写路径不变）
     expect(fetchImpl).toHaveBeenCalledWith(
       '/api/teams/tm-1/sessions',
       expect.objectContaining({ json: { source: 1, projectId: 'pj-default', providerId: 'pv-1' } }),
     );
     // W-NEW-04：成功后弹窗自动关闭（不再停留）
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    // W-NEW-05：列表刷新拉取（新会话随 load('') 回到列表首位可见）
+    // W-NEW-05：列表刷新拉取（首页重载语义=替换）——末次调用变为聚合刷新 GET
     await waitFor(() =>
-      expect(fetchImpl).toHaveBeenLastCalledWith(
-        '/api/teams/tm-1/sessions?before=&limit=100',
-        expect.anything(),
-      ),
+      expect(fetchImpl).toHaveBeenLastCalledWith('/api/sessions?before=&limit=100', expect.anything()),
     );
   });
 
-  it('点击加载更多携带 nextCursor 续拉', async () => {
+  it('点击加载更多携带 nextCursor 续拉（聚合游标全局序）', async () => {
     const { fetchImpl } = makeSidebarFetch([
       {
-        items: [{ id: 's-1', title: '第一页', lastActiveAt: '2026-11-22T08:00:00Z' }],
+        items: [{ id: 's-1', teamId: 'tm-1', title: '第一页', lastActiveAt: '2026-11-22T08:00:00Z' }],
         nextCursor: '1',
       },
       {
-        items: [{ id: 's-2', title: '第二页', lastActiveAt: '2026-11-21T08:00:00Z' }],
+        items: [{ id: 's-2', teamId: 'tm-1', title: '第二页', lastActiveAt: '2026-11-21T08:00:00Z' }],
         nextCursor: null,
       },
     ]);
@@ -169,18 +187,15 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await waitFor(() => expect(screen.getByText('第一页')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '加载更多' }));
     await waitFor(() => expect(screen.getByText('第二页')).toBeInTheDocument());
-    expect(fetchImpl).toHaveBeenLastCalledWith(
-      '/api/teams/tm-1/sessions?before=1&limit=100',
-      expect.anything(),
-    );
+    expect(fetchImpl).toHaveBeenLastCalledWith('/api/sessions?before=1&limit=100', expect.anything());
   });
 
   it('当前会话行高亮（/sessions/:id 直达）', async () => {
     const { fetchImpl } = makeSidebarFetch([
       {
         items: [
-          { id: 's-1', title: '当前会话', lastActiveAt: '2026-11-22T08:00:00Z' },
-          { id: 's-2', title: '其他会话', lastActiveAt: '2026-11-21T08:00:00Z' },
+          { id: 's-1', teamId: 'tm-1', title: '当前会话', lastActiveAt: '2026-11-22T08:00:00Z' },
+          { id: 's-2', teamId: 'tm-1', title: '其他会话', lastActiveAt: '2026-11-21T08:00:00Z' },
         ],
         nextCursor: null,
       },
@@ -196,7 +211,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
 
   it('点击会话行跳转聊天页', async () => {
     const { fetchImpl } = makeSidebarFetch([
-      { items: [{ id: 's-9', title: '可跳转会话', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
+      { items: [{ id: 's-9', teamId: 'tm-1', title: '可跳转会话', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
     ]);
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByText('可跳转会话')).toBeInTheDocument());
@@ -206,7 +221,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
 
   it('QA-DEF-P2-11 行内重命名：回车确认发 PATCH（空格裁剪）', async () => {
     const { fetchImpl } = makeSidebarFetch([
-      { items: [{ id: 's-1', title: '旧标题', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
+      { items: [{ id: 's-1', teamId: 'tm-1', title: '旧标题', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
     ]);
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByRole('button', { name: '重命名 旧标题' })).toBeInTheDocument());
@@ -225,7 +240,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
 
   it('QA-DEF-P2-11 行删除：确认弹窗后发 DELETE', async () => {
     const { fetchImpl } = makeSidebarFetch([
-      { items: [{ id: 's-1', title: '待删会话', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
+      { items: [{ id: 's-1', teamId: 'tm-1', title: '待删会话', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
     ]);
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByRole('button', { name: '删除 待删会话' })).toBeInTheDocument());
@@ -242,7 +257,7 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
 
   it('QA-DEF-P2-11 权限代理：无 session:create 码行操作不渲染', async () => {
     const { fetchImpl } = makeSidebarFetch([
-      { items: [{ id: 's-1', title: '只读会话', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
+      { items: [{ id: 's-1', teamId: 'tm-1', title: '只读会话', lastActiveAt: '2026-11-22T08:00:00Z' }], nextCursor: null },
     ]);
     // 覆写 beforeEach 的授权装载：查看者（无 session:create 码）→ 行操作不渲染
     await setupMe(makeMeFixture({ teamPerms: ['menu:projects'] }));
@@ -258,6 +273,12 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: { method?: string }) => {
       const path = typeof input === 'string' ? input : String(input);
       const method = init?.method ?? 'GET';
+      if (path.startsWith('/api/projects')) {
+        return jsonResponse({
+          items: PROJECTS_FIXTURE.concat([{ id: 'pj-2', tenantId: 't-1', teamId: 'tm-1', name: 'E2E演示项目', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' }]),
+          next_cursor: null,
+        });
+      }
       if (path.includes('/providers')) return jsonResponse(PROVIDERS_FIXTURE.map((p, i) => (i === 0 ? { ...p, id: 'pv-2' } : p)));
       if (path.includes('/projects')) return jsonResponse(PROJECTS_FIXTURE.concat([{ id: 'pj-2', tenantId: 't-1', teamId: 'tm-1', name: 'E2E演示项目', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' }]));
       if (method === 'POST') {
@@ -317,16 +338,16 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     expect(['light', 'dark']).toContain(localStorage.getItem('adk.theme'));
   });
 
-  // ── Task 4.4 契约切换降级断言（C3 终稿 B 口径；TC-FE-05 前端侧）──
+  // ── GLOBALVIEW 一期降级与聚合断言 ──
 
-  it('无团队上下文：空态引导「选择租户与团队后查看会话」+ 不发请求 + 新建按钮禁用', async () => {
-    // 无 me（如仅平台管理员）：resetMe 后不装载 me——预期行为空态引导（PM 裁定 2）
+  it('无团队上下文：空态引导 + 聚合请求降级（服务端回空页）+ 新建按钮禁用', async () => {
+    // 无 me（如仅平台管理员）：resetMe 后不装载 me——空态引导；聚合 GET 照发
+    //（服务端按空团队集回空页，无 404 噪音）
     resetMe();
-    const fetchImpl = vi.fn();
+    const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
     renderSidebar(fetchImpl);
     expect(await screen.findByText('选择租户与团队后查看会话')).toBeInTheDocument();
-    // 不发请求（无 404 噪音——降级设计首选：入口不发请求）
-    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledWith('/api/sessions?before=&limit=100', expect.anything());
     const newBtn = screen.getByRole('button', { name: '新建会话' });
     expect(newBtn).toBeDisabled();
     expect(newBtn).toHaveAttribute('title', '选择租户与团队后可新建会话');
@@ -338,38 +359,33 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await setupMe(makeMeFixture({ teamPerms: [] }));
     const { fetchImpl } = makeSidebarFetch([{ items: [], nextCursor: null }]);
     renderSidebar(fetchImpl);
-    await waitFor(() => expect(fetchImpl).toHaveBeenCalledWith('/api/teams/tm-1/sessions?before=&limit=100', expect.anything()));
+    await waitFor(() => expect(fetchImpl).toHaveBeenCalledWith('/api/sessions?before=&limit=100', expect.anything()));
     expect(await screen.findByText('暂无会话，点击上方新建')).toBeInTheDocument();
     const newBtn = screen.getByRole('button', { name: '新建会话' });
     expect(newBtn).toBeDisabled();
     expect(newBtn).toHaveAttribute('title', '当前角色无会话创建权限');
   });
 
-  it('列表 404（非成员/不存在/已归档）：呈现防探测文案「无权限访问该团队资源」', async () => {
-    // 真实链路：httpFetch 把 404 错误信封归一为 ApiError 抛出——测试用同构构造
+  it('聚合列表加载失败（ApiError）：呈现「会话列表加载失败」，新建按钮不受影响', async () => {
+    // 真实链路：httpFetch 把错误信封归一为 ApiError 抛出——测试用同构构造
     const { ApiError } = await import('@/api/client');
     const fetchImpl = vi.fn().mockRejectedValue(
       new ApiError({ code: 3002, message: '资源不存在', detail: null, traceId: '' }, 404),
     );
     renderSidebar(fetchImpl);
-    try {
-      await screen.findByText('无权限访问该团队资源', {}, { timeout: 3000 });
-    } catch {
-      console.log('DBG404 sb-error text:', JSON.stringify(document.querySelector('.sb-error')?.textContent));
-      throw new Error('DBG404');
-    }
+    await screen.findByText('会话列表加载失败', {}, { timeout: 3000 });
     // 新建按钮不受列表错误影响（独立门控：有团队有码 → 可用）
     expect(screen.getByRole('button', { name: '新建会话' })).not.toBeDisabled();
   });
 
-  // ── FE3：项目过滤与必选项目选择器 ──
+  // ── 分组形态（批5-3 项目分组 + GLOBALVIEW 两级）──
 
-  it('批5-3 会话按项目分组：组头=项目名+计数+折叠，未 projectId 行落未分组兜底', async () => {
+  it('单团队退化扁平项目分组：组头=项目名+计数+折叠，未 projectId 行落未分组兜底', async () => {
     const { fetchImpl } = makeSidebarFetch([
       {
         items: [
-          { id: 's-1', title: '默认项目会话', projectId: 'pj-default', lastActiveAt: '2026-11-22T08:00:00Z' },
-          { id: 's-2', title: '异项目会话', lastActiveAt: '2026-11-21T08:00:00Z' },
+          { id: 's-1', teamId: 'tm-1', title: '默认项目会话', projectId: 'pj-default', lastActiveAt: '2026-11-22T08:00:00Z' },
+          { id: 's-2', teamId: 'tm-1', title: '异项目会话', lastActiveAt: '2026-11-21T08:00:00Z' },
         ],
         nextCursor: null,
       },
@@ -390,6 +406,37 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     // 项目过滤下拉已由分区承担退役（旧锚点不再存在）
     expect(screen.queryByLabelText('按项目过滤会话')).toBeNull();
   });
+
+  it('GLOBALVIEW 跨团队分组：多团队=团队→项目两级（团队头+计数+组内项目组）', async () => {
+    await setupMe(makeMultiMe());
+    const { fetchImpl } = makeSidebarFetch(
+      [
+        {
+          items: [
+            { id: 's-1', teamId: 'tm-1', title: '团队一会话', projectId: 'pj-default', lastActiveAt: '2026-11-22T08:00:00Z' },
+            { id: 's-2', teamId: 'tm-2', title: '团队二会话', projectId: 'pj-t2', lastActiveAt: '2026-11-22T09:00:00Z' },
+          ],
+          nextCursor: null,
+        },
+      ],
+      {
+        allProjects: [
+          PROJECTS_FIXTURE[0]!,
+          { id: 'pj-t2', tenantId: 't-2', teamId: 'tm-2', name: '二队项目', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
+        ],
+      },
+    );
+    renderSidebar(fetchImpl);
+    await waitFor(() => expect(screen.getByText('团队一会话')).toBeInTheDocument());
+    // 两级形态：团队头（join me.teams 取名；sb-tsection-name 作用域——工作区 pill 同名文案）
+    expect(screen.getByText('团队一', { selector: '.sb-tsection-name' })).toBeInTheDocument();
+    expect(screen.getByText('团队二', { selector: '.sb-tsection-name' })).toBeInTheDocument();
+    expect(screen.getByText('二队项目')).toBeInTheDocument();
+    expect(screen.getByText('团队二会话').closest('.sb-tsection')).toBeTruthy();
+    expect(screen.getByText('团队一会话').closest('.sb-pgroup')).toBeTruthy();
+  });
+
+  // ── GLOBALVIEW ③：创建弹窗跨团队 ──
 
   it('多项目新建：弹窗预选默认项目，切换选择后 projectId 随 body 上行', async () => {
     const { fetchImpl } = makeSidebarFetch(
@@ -419,12 +466,62 @@ describe('AppSidebar（应用壳侧栏，承接原会话列表语义）', () => 
     await screen.findByText('选择项目（必选；已预选团队默认项目）：');
     const projectSelect = screen.getByLabelText('新建会话选择项目');
     expect(projectSelect).toHaveValue('pj-default');
+    // 单团队：团队选择器不渲染（零负担）
+    expect(screen.queryByLabelText('新建会话选择团队')).toBeNull();
     await userEvent.selectOptions(projectSelect, 'pj-2');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
-    // W-NEW-05：创建成功后 load('') 刷新列表——末次调用变为刷新 GET（POST 已在先前行断言）
+    // W-NEW-05：创建成功后 load('') 刷新列表——POST 已在先前断言
     expect(fetchImpl).toHaveBeenCalledWith(
       '/api/teams/tm-1/sessions',
       expect.objectContaining({ json: { source: 1, projectId: 'pj-2', providerId: 'pv-1' } }),
     );
+  });
+
+  it('GLOBALVIEW 创建弹窗跨团队：显式选团队重载清单，POST 目标团队前缀+记忆上次', async () => {
+    await setupMe(makeMultiMe());
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: { method?: string }) => {
+      const path = typeof input === 'string' ? input : String(input);
+      if (path.startsWith('/api/projects')) return jsonResponse({ items: PROJECTS_FIXTURE, next_cursor: null });
+      if (path.includes('/providers')) {
+        // 团队一：2 供应商（多供应商→弹窗路径，避开单供应商直建快路径）；
+        // 弹窗内切团队二后按其拉取——返回不同 id 便于断言重载
+        if (path.includes('/teams/tm-2/')) {
+          return jsonResponse([{ ...PROVIDERS_FIXTURE[0]!, id: 'pv-t2', name: '二队供应商' }]);
+        }
+        return jsonResponse(
+          PROVIDERS_FIXTURE.concat([{ ...PROVIDERS_FIXTURE[0]!, id: 'pv-2', name: '备用代理' }]),
+        );
+      }
+      if (path.includes('/teams/tm-2/projects')) {
+        return jsonResponse([
+          { id: 'pj-t2', tenantId: 't-2', teamId: 'tm-2', name: '二队项目', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
+        ]);
+      }
+      if (path.includes('/projects')) return jsonResponse(PROJECTS_FIXTURE);
+      if (init?.method === 'POST') {
+        return jsonResponse({ id: 's-new2', title: '', lastActiveAt: '2026-11-22T08:00:00Z' });
+      }
+      return jsonResponse({ items: [], nextCursor: null });
+    }) as unknown as typeof fetch;
+    renderSidebar(fetchImpl);
+    await waitFor(() => expect(screen.getByRole('button', { name: '新建会话' })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '新建会话' }));
+    // 多团队：团队选择器显示（初始=当前团队一）
+    const teamSelect = await screen.findByLabelText('新建会话选择团队');
+    expect(teamSelect).toHaveValue('tm-1');
+    await userEvent.selectOptions(teamSelect, 'tm-2');
+    // 清单随团队重载（供应商/项目均换档）
+    await waitFor(() => expect(screen.getByLabelText('新建会话选择供应商')).toHaveValue('pv-t2'));
+    expect(screen.getByLabelText('新建会话选择项目')).toHaveValue('pj-t2');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    // POST 走目标团队前缀（写路径团队域，聚合只读）
+    await waitFor(() =>
+      expect(fetchImpl).toHaveBeenCalledWith(
+        '/api/teams/tm-2/sessions',
+        expect.objectContaining({ json: { source: 1, projectId: 'pj-t2', providerId: 'pv-t2' } }),
+      ),
+    );
+    // 记忆上次创建团队
+    expect(localStorage.getItem('adk.lastCreateTeam')).toBe('tm-2');
   });
 });

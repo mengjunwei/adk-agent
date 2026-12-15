@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
-import { ApiError } from '@/api/client';
 import type { Page, ProjectDto, ProviderDto, SessionDto } from '@/api/types';
 import { ContextSwitcher } from '@/components/ContextSwitcher';
 import { usePerm } from '@/auth/meStore';
@@ -13,6 +12,9 @@ import { useTheme } from '@/theme';
 
 // 批5-3 续（参照 cortex 会话列表）：大页 100 条供项目分组预览，「加载更多」游标续拉保留
 const PAGE_SIZE = 100;
+
+/** GLOBALVIEW ③：新建会话记忆上次目标团队 */
+const LAST_CREATE_TEAM_KEY = 'adk.lastCreateTeam';
 
 /** 侧栏行时间（对齐参考侧栏 formatSessionTime：当日 HH:MM / 跨日 M/D，mono 短格式） */
 function formatSideTime(iso: string): string {
@@ -118,9 +120,11 @@ function LogoMark() {
 
 /**
  * 常驻侧栏（应用壳，形态对齐参考实现 AppSidebar）：
- * 头部品牌 + 收起/展开；新建会话主操作钮；页面导航（会话/账户）；
- * 会话轨道（列表/游标加载更多/当前会话高亮）；页脚主题切换 + 账户入口。
- * 会话列表数据链路承接原列表页（GET /api/sessions 游标分页 + POST 新建）。
+ * 头部品牌 + 收起/展开；新建会话主操作钮；管理入口分组；
+ * 会话轨道（GLOBALVIEW 一期聚合读面：多团队=团队→项目两级分组、单团队=扁平项目
+ * 分组；游标加载更多；当前会话高亮；行内重命名/删除）；页脚主题切换 + 账户入口。
+ * 会话数据链路：GET /api/sessions 聚合（游标分页）+ POST /api/teams/:tid/sessions
+ * （创建仍团队前缀，目标团队=弹窗显式选择+记忆上次）。
  * 当前会话高亮：壳层无路由参数，按路径前缀解析（/sessions/:id 与其 settings 页）。
  */
 export function AppSidebar(props: {
@@ -134,40 +138,83 @@ export function AppSidebar(props: {
   const navigate = useNavigate();
   const location = useLocation();
   const { theme, toggle: toggleTheme } = useTheme();
-  // 组织上下文与权限（Task 4.4 契约切换）：会话列表/新建走团队前缀路由
+  // GLOBALVIEW 一期：读面聚合（会话/项目清单不再锚 currentTeam——owner 裁定 cortex 式
+  // 全局视图）；创建面仍团队前缀 POST，目标团队=弹窗显式选择+记忆上次
   const { me, currentTenant, currentTeam } = usePerm();
-  const teamId = currentTeam?.id ?? null;
-  // 项目域（FE3 · 决策① 必选）：项目清单 = 新建选择器 + 会话分组组头的数据源；
-  // teamId 变化即重拉（隔离口径）
+  const hasTeams = (me?.teams.length ?? 0) > 0;
+  const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  // 聚合项目清单（含归档——归档项目的会话仍归其组）= 会话分组域数据源
+  const [allProjects, setAllProjects] = useState<ProjectDto[] | null>(null);
+  // 创建面（FE3 批4b 必选语义）：projects/providers = 目标创建团队（createTeamId）清单
   const [projects, setProjects] = useState<ProjectDto[] | null>(null);
   const [createProjectId, setCreateProjectId] = useState('');
   // 供应商（FE3 批4b · 决策① 同款必选语义）：新建会话必须绑定供应商（缺失 422）
   const [providers, setProviders] = useState<ProviderDto[] | null>(null);
   const [createProviderId, setCreateProviderId] = useState('');
+  // GLOBALVIEW ③：创建目标团队（记忆上次；单团队恒首团队零负担）
+  const [createTeamId, setCreateTeamId] = useState('');
+  // 已装载清单对应的团队（ref 防并发回包乱序串档）
+  const listsTeamRef = useRef('');
 
-  const loadProjects = useCallback(() => {
-    // 无团队上下文不发请求；残留清单由渲染层按 teamId 遮蔽（过滤下拉与弹窗均以
-    // teamId 为渲染前提）——避免 effect 内同步 setState（react-hooks 规则）
-    if (!teamId) return;
-    void client
-      .listProjects(teamId)
-      .then(setProjects)
-      .catch(() => setProjects([]));
-  }, [client, teamId]);
+  // 新建目标团队初始值：记忆上次（仍属我的团队集）→ 当前团队 → 首个团队（GLOBALVIEW ③）
+  const pickInitialCreateTeam = (): string => {
+    const teams = me?.teams ?? [];
+    let last: string | null = null;
+    try {
+      last = localStorage.getItem(LAST_CREATE_TEAM_KEY);
+    } catch {
+      // 存储不可用忽略
+    }
+    if (last && teams.some((t) => t.id === last)) return last;
+    const cur = currentTeam?.id;
+    if (cur && teams.some((t) => t.id === cur)) return cur;
+    return teams[0]?.id ?? '';
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- pickInitialCreateTeam 读 localStorage/me 派生，useMemo 仅按 me/currentTeam 失效
+  const initialCreateTeam = useMemo(() => pickInitialCreateTeam(), [me, currentTeam]);
 
-  const loadProviders = useCallback(() => {
-    // 无团队上下文不发请求；残留清单由渲染层按 teamId/teamId 面遮蔽（同 loadProjects 口径）
-    if (!teamId) return;
-    void client
-      .listProviders(teamId)
-      .then((rows) => setProviders(rows.filter((p) => p.enabled)))
-      .catch(() => setProviders([]));
-  }, [client, teamId]);
+  // 创建面清单装载（目标团队）：withDefaults=解析后回填默认预选（弹窗内切团队/开窗装载）；
+  // ref 守卫防慢回包串档（先后切 A→B，A 回包迟到不得覆盖 B 的清单）
+  const loadListsFor = useCallback(
+    (tid: string, withDefaults: boolean) => {
+      listsTeamRef.current = tid;
+      void client
+        .listProjects(tid)
+        .then((rows) => {
+          if (listsTeamRef.current !== tid) return;
+          setProjects(rows);
+          if (withDefaults) {
+            const def = rows.find((p) => p.name === '默认项目') ?? rows[0];
+            setCreateProjectId(def?.id ?? '');
+          }
+        })
+        .catch(() => {
+          if (listsTeamRef.current !== tid) return;
+          setProjects([]);
+          if (withDefaults) setCreateProjectId('');
+        });
+      void client
+        .listProviders(tid)
+        .then((rows) => {
+          if (listsTeamRef.current !== tid) return;
+          const enabled = rows.filter((p) => p.enabled);
+          setProviders(enabled);
+          if (withDefaults) setCreateProviderId(enabled[0]?.id ?? '');
+        })
+        .catch(() => {
+          if (listsTeamRef.current !== tid) return;
+          setProviders([]);
+          if (withDefaults) setCreateProviderId('');
+        });
+    },
+    [client],
+  );
 
+  // 挂载/记忆团队变化：预载初始目标团队清单（直建快路径免等）
   useEffect(() => {
-    loadProjects();
-    loadProviders();
-  }, [loadProjects, loadProviders]);
+    if (initialCreateTeam) loadListsFor(initialCreateTeam, false);
+  }, [initialCreateTeam, loadListsFor]);
 
   // 默认项目（bootstrap 必建，名字锚定；找不到则取首个——防御口径）
   const defaultProject = useMemo(
@@ -176,9 +223,13 @@ export function AppSidebar(props: {
   );
   // 新建弹窗供应商预选：首个启用供应商；无启用供应商 = 引导先配置（方案 A）
   const enabledProviders = useMemo(() => providers?.filter((p) => p.enabled) ?? [], [providers]);
-  // 写门控（C3 终稿 B 口径）：列表 = 纯成员语义（TeamCtx 成功即可列）；
-  // 新建/上传 = session:create（403 语义仅写操作缺码），码级门控禁用按钮
-  const canCreateSession = me != null && currentTeam != null && currentTeam.perms.includes('session:create');
+  // 写门控（C3 终稿 B 口径）代理到创建目标团队：其 perms 含 session:create 才开放
+  //（记忆团队可跨当前团队——码跟着目标团队走，服务端实闸兜底）
+  const createTargetTeam = useMemo(
+    () => me?.teams.find((t) => t.id === initialCreateTeam) ?? null,
+    [me, initialCreateTeam],
+  );
+  const canCreateSession = createTargetTeam != null && createTargetTeam.perms.includes('session:create');
   const [page, setPage] = useState<Page<SessionDto> | null>(null);
   // 游标为 string（phase4 定稿 Option<String>）：首页空串，翻页透传上页 nextCursor
   const [cursor, setCursor] = useState('');
@@ -195,53 +246,57 @@ export function AppSidebar(props: {
   // 原「一态两义」致弹窗开着时侧栏钮误显「创建中…」禁用（QA 观测的挂起假象）
   const [createModalOpen, setCreateModalOpen] = useState(false);
 
+  // 弹窗开着且目标团队与已装载清单不符（跨页记忆漂移/弹窗内切团队）：带默认预选重载
+  useEffect(() => {
+    if (!createModalOpen || !createTeamId) return;
+    if (listsTeamRef.current === createTeamId && projects != null && providers != null) return;
+    loadListsFor(createTeamId, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [createModalOpen, createTeamId, loadListsFor]);
+
   // 当前会话 id：/sessions/:id 与 /sessions/:id/settings 都高亮所属会话行
   const activeMatch = location.pathname.match(/^\/sessions\/([^/]+)/);
   const activeId = activeMatch ? activeMatch[1] : null;
 
+  // GLOBALVIEW 一期：聚合会话读面（GET /api/sessions——before/limit 全局游标序，
+  // 团队无关；无团队用户服务端回空页。首页重载语义=替换（cursor==''），翻页=累积）
   const load = useCallback(
     (nextCursor: string) => {
-      // 无团队上下文（如仅平台管理员）不发请求（PM 裁定 2：预期行为空态引导，非缺陷）；
-      // 旧团队列表残留由渲染层按 !teamId 遮蔽（避免 effect 内同步 setState）
-      if (!teamId) return;
-      void client
-        // 后端游标参数名为 before（routes/sessions.rs ListQuery），值为 RFC3339 时间串：
-        // 必须 encodeURIComponent——未编码的 '+' 会被 query 解码为空格致解析失败静默拉第一页
-        .httpFetch<Page<SessionDto>>(
-          `/api/teams/${teamId}/sessions?before=${encodeURIComponent(nextCursor)}&limit=${PAGE_SIZE}`,
-        )
-        .then((data) => {
-          // 清错误放在异步回调内：effect 体内同步 setState 会触发 react-hooks/set-state-in-effect
-          setLoadError(null);
-          // 累积语义（分组视图）：追加到既有 items，游标取本页返回
-          setPage((prev) =>
-            // 累积语义（分组视图）：追加到既有 items（data.items 缺失防御——POST 回包体
-          // 被复读队列误当页数据时 items 为 undefined，?? [] 防 spread 炸）
-          prev
-            ? {
+      void client.listAllSessions(nextCursor, PAGE_SIZE).then((data) => {
+        // 清错误放在异步回调内：effect 体内同步 setState 会触发 react-hooks/set-state-in-effect
+        setLoadError(null);
+        setPage((prev) =>
+          nextCursor === '' || prev == null
+            ? { items: data.items ?? [], nextCursor: data.nextCursor }
+            : {
                 items: [...prev.items, ...(data.items ?? [])],
                 nextCursor: data.nextCursor,
-              }
-            : data,
-          );
-        })
-        .catch((e: unknown) => {
-          // 错误分层（C3 终稿 B）：非成员/不存在/已归档一律 404（3002 防探测）；403 语义
-          // 仅写操作缺码，成员侧列表不出现——两分支文案统一「无权限访问该团队资源」
-          if (e instanceof ApiError) setLoadError('无权限访问该团队资源');
-          else setLoadError('会话列表加载失败');
-        });
+              },
+        );
+      }).catch(() => {
+        setLoadError('会话列表加载失败');
+      });
     },
-    [client, teamId],
+    [client],
   );
 
   useEffect(() => {
     load(cursor);
   }, [load, cursor]);
 
-  // 批5-3 续：按项目分组的会话分区（参照 cortex groupedSessions）
-  // 组 = 项目清单全量（空项目也列「暂无会话」）+ 未分组兜底（projectId 不在清单内的防御面）；
-  // 组排序 = 组内最新活跃时间倒序（纯前端 join 项目库取名，不动后端/wire）
+  // GLOBALVIEW：聚合项目清单（含归档——归档项目的会话仍归其组；分组域 join 名）
+  useEffect(() => {
+    void client
+      .listAllProjects(true)
+      .then((pg) => setAllProjects(pg.items ?? []))
+      .catch(() => setAllProjects([]));
+  }, [client]);
+
+  // GLOBALVIEW 一期：跨团队分组（参照 cortex groupedSessions + owner 裁定两级形态）
+  // 多团队 = 团队→项目两级（团队头=团队名+计数；组内项目组头=项目名+计数+折叠）；
+  // 单团队 = 退化为扁平项目分组（现形态）。组 = 项目清单全量（空项目也列「暂无会话」）
+  // + 未分组兜底（projectId 不在清单内/grant 直达异团队行——防御面）；
+  // 排序 = 各级最新活跃倒序（纯前端 join，不动后端/wire）
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   const toggleGroup = (key: string) => {
     setCollapsedGroups((prev) => {
@@ -258,7 +313,15 @@ export function AppSidebar(props: {
     latest: number;
     hasActive: boolean;
   }
-  const sessionGroups = useMemo<SessionGroup[]>(() => {
+  interface TeamSection {
+    key: string;
+    name: string;
+    total: number;
+    latest: number;
+    hasActive: boolean;
+    groups: SessionGroup[];
+  }
+  const teamSections = useMemo<TeamSection[]>(() => {
     const items = page?.items ?? [];
     const ts = (s: SessionDto) => new Date(s.lastActiveAt).getTime();
     const mk = (key: string, name: string, sessions: SessionDto[]): SessionGroup => ({
@@ -268,59 +331,95 @@ export function AppSidebar(props: {
       latest: sessions.reduce((m, s) => Math.max(m, ts(s)), 0),
       hasActive: activeId != null && sessions.some((s) => s.id === activeId),
     });
-    const known = new Map<string, SessionDto[]>();
-    const unknown: SessionDto[] = [];
+    // 团队桶：行内 teamId → 组（grant 直达的异团队行落「未分组团队」兜底节）
+    const byTeam = new Map<string, SessionDto[]>();
     for (const s of items) {
-      const p = (projects ?? []).find((x) => x.id === s.projectId);
-      if (p == null) unknown.push(s);
-      else {
-        const arr = known.get(p.id) ?? [];
-        arr.push(s);
-        known.set(p.id, arr);
-      }
+      const arr = byTeam.get(s.teamId) ?? [];
+      arr.push(s);
+      byTeam.set(s.teamId, arr);
     }
-    const groups = (projects ?? []).map((p) => mk(p.id, p.name, known.get(p.id) ?? []));
-    if (unknown.length > 0) groups.push(mk('__ungrouped__', '未分组', unknown));
-    return groups.sort((a, b) => b.latest - a.latest);
-  }, [page, projects, activeId]);
+    const teams = [
+      ...(me?.teams ?? []).map((t) => ({ id: t.id, name: t.name })),
+      ...[...byTeam.keys()]
+        .filter((id) => !(me?.teams ?? []).some((t) => t.id === id))
+        .map((id) => ({ id, name: '未分组团队' })),
+    ];
+    const sections: TeamSection[] = teams.map((t) => {
+      const teamSessions = byTeam.get(t.id) ?? [];
+      const teamProjects = (allProjects ?? []).filter((p) => p.teamId === t.id);
+      const known = new Map<string, SessionDto[]>();
+      const unknown: SessionDto[] = [];
+      for (const s of teamSessions) {
+        const p = teamProjects.find((x) => x.id === s.projectId);
+        if (p == null) unknown.push(s);
+        else {
+          const arr = known.get(p.id) ?? [];
+          arr.push(s);
+          known.set(p.id, arr);
+        }
+      }
+      // 组键带团队前缀（同名/兜底键跨节不串折叠态）
+      const groups = teamProjects.map((p) => mk(`${t.id}:${p.id}`, p.name, known.get(p.id) ?? []));
+      if (unknown.length > 0) groups.push(mk(`${t.id}:__ungrouped__`, '未分组', unknown));
+      groups.sort((a, b) => b.latest - a.latest);
+      return {
+        key: t.id,
+        name: t.name,
+        groups,
+        total: teamSessions.length,
+        latest: teamSessions.reduce((m, s) => Math.max(m, ts(s)), 0),
+        hasActive: activeId != null && teamSessions.some((s) => s.id === activeId),
+      };
+    });
+    return sections.sort((a, b) => b.latest - a.latest);
+  }, [page, allProjects, me, activeId]);
 
   // FE3 必选语义：新建会话必须挂项目——单项目（默认项目兜底）直建零选择负担，
   // 多项目开选择弹窗（预选默认项目）；projectId 缺失 → 422、无效/异团队 → 404（R-b）
+  // GLOBALVIEW ③：目标团队 = 记忆上次（清单已装载时走快路径判定；漂移则弹窗内重载）
   const openCreate = () => {
-    if (!teamId || !canCreateSession) return;
+    if (!hasTeams || !canCreateSession) return;
     // W-NEW-01 单飞闸：在途请求或弹窗开着时，再次点击直接忽略（一条点击只走一条路径）
     if (creating || createModalOpen) return;
-    // 批4b 必选语义前置校验：无启用供应商 → 引导先配置（方案 A，非假播种）
-    if ((enabledProviders.length ?? 0) === 0) {
-      setLoadError('团队未配置模型供应商，请先在「模型供应商」页配置');
-      return;
+    const tid = initialCreateTeam;
+    if (!tid) return;
+    setCreateTeamId(tid);
+    if (listsTeamRef.current === tid && projects != null && providers != null) {
+      // 批4b 必选语义前置校验：无启用供应商 → 引导先配置（方案 A，非假播种）
+      if (enabledProviders.length === 0) {
+        setLoadError('团队未配置模型供应商，请先在「模型供应商」页配置');
+        return;
+      }
+      if (projects.length === 0) {
+        setLoadError('项目清单加载中，请稍后重试');
+        return;
+      }
+      // 单项目 + 单供应商（最常见起步态）：零选择负担直建
+      if (projects.length <= 1 && enabledProviders.length === 1) {
+        const pid = defaultProject?.id;
+        const prid = enabledProviders[0]?.id;
+        if (pid && prid) {
+          void doCreate(tid, pid, prid);
+          return;
+        }
+        setLoadError('清单加载中，请稍后重试');
+        return;
+      }
+      setCreateProjectId(defaultProject?.id ?? projects[0]!.id);
+      setCreateProviderId(enabledProviders[0]?.id ?? '');
     }
-    if ((projects?.length ?? 0) === 0) {
-      setLoadError('项目清单加载中，请稍后重试');
-      return;
-    }
-    // 单项目 + 单供应商（最常见起步态）：零选择负担直建
-    if ((projects?.length ?? 0) <= 1 && enabledProviders.length === 1) {
-      const pid = defaultProject?.id;
-      const prid = enabledProviders[0]?.id;
-      if (pid && prid) void doCreate(pid, prid);
-      else setLoadError('清单加载中，请稍后重试');
-      return;
-    }
-    setCreateProjectId(defaultProject?.id ?? projects![0]!.id);
-    setCreateProviderId(enabledProviders[0]?.id ?? '');
     setCreateModalOpen(true);
   };
 
-  const doCreate = async (projectId: string, providerId: string) => {
+  const doCreate = async (tid: string, projectId: string, providerId: string) => {
     // W-NEW-01 单飞闸：在途即拒（弹窗创建钮 loading 态 + 直建路径共用本守卫）
-    if (!teamId || creating) return;
+    if (!tid || creating) return;
     setCreating(true);
     const seq = ++createSeq.current;
     try {
       // W-NEW-01 防挂起守卫：15s 无回包即解锁按钮并明示报错（迟到回包由 seq 守卫忽略，不导航）
       const created = await Promise.race([
-        client.httpFetch<SessionDto>(`/api/teams/${teamId}/sessions`, {
+        client.httpFetch<SessionDto>(`/api/teams/${tid}/sessions`, {
           json: { source: 1, projectId, providerId },
         }),
         new Promise<never>((_, reject) =>
@@ -328,9 +427,15 @@ export function AppSidebar(props: {
         ),
       ]);
       if (seq !== createSeq.current) return;
+      // GLOBALVIEW ③：记忆上次创建团队（下次新建默认预选）
+      try {
+        localStorage.setItem(LAST_CREATE_TEAM_KEY, tid);
+      } catch {
+        // 存储不可用忽略
+      }
       navigate(`/sessions/${created.id}`);
       onCloseDrawer();
-      // W-NEW-04/05：创建成功 → 弹窗关闭 + 列表刷新（新会话即刻可见，无需手动 reload）
+      // W-NEW-04/05：创建成功 → 弹窗关闭 + 列表刷新（load('') 首页重载语义=替换）
       setCreateModalOpen(false);
       load('');
     } catch (e: unknown) {
@@ -375,6 +480,100 @@ export function AppSidebar(props: {
 
   const navHomeActive = location.pathname === '/';
 
+  // 项目组渲染（组头=项目名+计数+折叠 caret，含当前会话的组高亮；空项目列「暂无会话」；
+  // GLOBALVIEW：单团队扁平渲染、多团队嵌在团队节内复用同款）
+  const renderGroup = (g: SessionGroup) => {
+    const collapsed = collapsedGroups.has(g.key);
+    return (
+      <div key={g.key} className="sb-pgroup">
+        <button
+          type="button"
+          className={`sb-pgroup-head${g.hasActive ? ' active' : ''}`}
+          aria-expanded={!collapsed}
+          data-active={g.hasActive ? 'true' : 'false'}
+          onClick={() => toggleGroup(g.key)}
+        >
+          <span className="sb-pgroup-caret" aria-hidden="true">
+            {collapsed ? '▸' : '▾'}
+          </span>
+          <span className="sb-pgroup-name">{g.name}</span>
+          <span className="sb-pgroup-count">{g.sessions.length}</span>
+        </button>
+        {!collapsed ? (
+          <div className="sb-pgroup-body">
+            {g.sessions.length === 0 ? (
+              <div className="sb-sessions-empty hide-c">暂无会话</div>
+            ) : (
+              g.sessions.map((s) => {
+                const active = s.id === activeId;
+                const editing = renamingId === s.id;
+                return (
+                  <div key={s.id} className="sb-session-wrap">
+                    {editing ? (
+                      <input
+                        className="form-control sb-rename-input"
+                        autoFocus
+                        value={renameDraft}
+                        aria-label="重命名会话"
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void confirmRename(s);
+                          if (e.key === 'Escape') setRenamingId(null);
+                        }}
+                      />
+                    ) : (
+                      <a
+                        href={`#/sessions/${s.id}`}
+                        className={`sb-session${active ? ' active' : ''}`}
+                        title={s.title.length > 0 ? s.title : '未命名会话'}
+                        data-testid="sidebar-session"
+                        data-active={active ? 'true' : 'false'}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          openSession(s.id);
+                        }}
+                      >
+                        <span className={`sb-dot${active ? ' on' : ''}`} aria-hidden="true" />
+                        <span className="sb-session-title">{s.title.length > 0 ? s.title : '未命名会话'}</span>
+                        <span className="sb-session-time">{formatSideTime(s.lastActiveAt)}</span>
+                      </a>
+                    )}
+                    {/* QA-DEF-P2-11 行操作（悬停显隐；查看者无 session:create 码不渲染） */}
+                    {canCreateSession && !editing ? (
+                      <span className="sb-row-actions">
+                        <button
+                          type="button"
+                          className="sb-row-btn"
+                          title="重命名"
+                          aria-label={`重命名 ${s.title.length > 0 ? s.title : '未命名会话'}`}
+                          onClick={() => {
+                            setRenamingId(s.id);
+                            setRenameDraft(s.title);
+                          }}
+                        >
+                          <Icon name="pencil" size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="sb-row-btn"
+                          title="删除"
+                          aria-label={`删除 ${s.title.length > 0 ? s.title : '未命名会话'}`}
+                          onClick={() => setRemovingSession(s)}
+                        >
+                          <Icon name="trash" size={13} />
+                        </button>
+                      </span>
+                    ) : null}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
   // 组织管理菜单（A1 Task 5.1）：由注册表按 menu 码过滤渲染；无任何可见项不占位。
   const adminMenus: MenuNode[] = visibleMenus(me, currentTenant?.id ?? null, currentTeam?.id ?? null);
   const isMenuActive = (m: MenuNode): boolean => m.path != null && location.pathname === m.path;
@@ -411,7 +610,7 @@ export function AppSidebar(props: {
         type="button"
         className="sb-new"
         title={
-          !teamId
+          !hasTeams
             ? '选择租户与团队后可新建会话'
             : !canCreateSession
               ? '当前角色无会话创建权限'
@@ -419,7 +618,7 @@ export function AppSidebar(props: {
                 ? '新建会话'
                 : undefined
         }
-        disabled={creating || createModalOpen || !teamId || !canCreateSession}
+        disabled={creating || createModalOpen || !hasTeams || !canCreateSession}
         onClick={openCreate}
       >
         <PlusIcon />
@@ -481,109 +680,31 @@ export function AppSidebar(props: {
       </Link>
       {/* FE3 批5-3 续：项目过滤下拉退役——分组由项目分区承担（参照 cortex groupedSessions） */}
       <div className="sb-sessions" data-testid="sidebar-sessions">
-        {loadError && teamId ? <div className="sb-error">{loadError}</div> : null}
-        {!teamId && !loadError ? (
+        {loadError ? <div className="sb-error">{loadError}</div> : null}
+        {!hasTeams && !loadError ? (
           <div className="sb-sessions-empty hide-c">选择租户与团队后查看会话</div>
         ) : null}
-        {/* 项目分区（组头=项目名+计数+折叠 caret，含当前会话的组高亮；空项目列「暂无会话」） */}
-        {teamId &&
-          page != null &&
-          sessionGroups.map((g) => {
-            const collapsed = collapsedGroups.has(g.key);
-            return (
-              <div key={g.key} className="sb-pgroup">
-                <button
-                  type="button"
-                  className={`sb-pgroup-head${g.hasActive ? ' active' : ''}`}
-                  aria-expanded={!collapsed}
-                  data-active={g.hasActive ? 'true' : 'false'}
-                  onClick={() => toggleGroup(g.key)}
-                >
-                  <span className="sb-pgroup-caret" aria-hidden="true">
-                    {collapsed ? '▸' : '▾'}
-                  </span>
-                  <span className="sb-pgroup-name">{g.name}</span>
-                  <span className="sb-pgroup-count">{g.sessions.length}</span>
-                </button>
-                {!collapsed ? (
-                  <div className="sb-pgroup-body">
-                    {g.sessions.length === 0 ? (
-                      <div className="sb-sessions-empty hide-c">暂无会话</div>
-                    ) : (
-                      g.sessions.map((s) => {
-                        const active = s.id === activeId;
-                        const editing = renamingId === s.id;
-                        return (
-                          <div key={s.id} className="sb-session-wrap">
-                            {editing ? (
-                              <input
-                                className="form-control sb-rename-input"
-                                autoFocus
-                                value={renameDraft}
-                                aria-label="重命名会话"
-                                onChange={(e) => setRenameDraft(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') void confirmRename(s);
-                                  if (e.key === 'Escape') setRenamingId(null);
-                                }}
-                              />
-                            ) : (
-                              <a
-                                href={`#/sessions/${s.id}`}
-                                className={`sb-session${active ? ' active' : ''}`}
-                                title={s.title.length > 0 ? s.title : '未命名会话'}
-                                data-testid="sidebar-session"
-                                data-active={active ? 'true' : 'false'}
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  openSession(s.id);
-                                }}
-                              >
-                                <span className={`sb-dot${active ? ' on' : ''}`} aria-hidden="true" />
-                                <span className="sb-session-title">{s.title.length > 0 ? s.title : '未命名会话'}</span>
-                                <span className="sb-session-time">{formatSideTime(s.lastActiveAt)}</span>
-                              </a>
-                            )}
-                            {/* QA-DEF-P2-11 行操作（悬停显隐；查看者无 session:create 码不渲染） */}
-                            {canCreateSession && !editing ? (
-                              <span className="sb-row-actions">
-                                <button
-                                  type="button"
-                                  className="sb-row-btn"
-                                  title="重命名"
-                                  aria-label={`重命名 ${s.title.length > 0 ? s.title : '未命名会话'}`}
-                                  onClick={() => {
-                                    setRenamingId(s.id);
-                                    setRenameDraft(s.title);
-                                  }}
-                                >
-                                  <Icon name="pencil" size={13} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="sb-row-btn"
-                                  title="删除"
-                                  aria-label={`删除 ${s.title.length > 0 ? s.title : '未命名会话'}`}
-                                  onClick={() => setRemovingSession(s)}
-                                >
-                                  <Icon name="trash" size={13} />
-                                </button>
-                              </span>
-                            ) : null}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                ) : null}
+        {/* GLOBALVIEW 分区：多团队=团队→项目两级（团队头=团队名+计数，组内项目组）；
+            单团队=退化扁平项目分组（组键已带团队前缀，flatMap 兼容 grant 异团队节） */}
+        {multiTeam && page != null
+          ? teamSections.map((sec) => (
+              <div key={sec.key} className="sb-tsection">
+                <div className={`sb-tsection-head hide-c${sec.hasActive ? ' active' : ''}`}>
+                  <span className="sb-tsection-name">{sec.name}</span>
+                  <span className="sb-pgroup-count">{sec.total}</span>
+                </div>
+                {sec.groups.map((g) => renderGroup(g))}
+                {sec.groups.length === 0 ? <div className="sb-sessions-empty hide-c">暂无会话</div> : null}
               </div>
-            );
-          })}
-        {teamId && page && page.items.length === 0 && !loadError ? (
+            ))
+          : page != null
+            ? teamSections.flatMap((sec) => sec.groups).map((g) => renderGroup(g))
+            : null}
+        {hasTeams && page && page.items.length === 0 && !loadError ? (
           <div className="sb-sessions-empty hide-c">暂无会话，点击上方新建</div>
         ) : null}
         {/* 加载更多（游标分页：还有下一页时展示） */}
-        {teamId && page?.nextCursor != null ? (
+        {page?.nextCursor != null ? (
           <button type="button" className="sb-more hide-c" onClick={() => setCursor(page.nextCursor ?? '')}>
             加载更多
           </button>
@@ -604,14 +725,44 @@ export function AppSidebar(props: {
           <Button
             type="primary"
             loading={creating}
-            disabled={!createProjectId || !createProviderId || creating}
-            onClick={() => void doCreate(createProjectId, createProviderId)}
+            disabled={!createTeamId || !createProjectId || !createProviderId || creating}
+            onClick={() => void doCreate(createTeamId, createProjectId, createProviderId)}
           >
             创建
           </Button>
         }
       >
         <div className="space-y-3">
+          {multiTeam ? (
+            <div>
+              <p className="mb-1 text-sm text-[var(--muted)]">
+                选择团队（必选；默认记忆上次选择）：
+              </p>
+              <select
+                className="form-control"
+                aria-label="新建会话选择团队"
+                value={createTeamId}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setCreateTeamId(v);
+                  // 切团队清预选（清单随 effect 重载后回填默认）
+                  setCreateProjectId('');
+                  setCreateProviderId('');
+                  try {
+                    localStorage.setItem(LAST_CREATE_TEAM_KEY, v);
+                  } catch {
+                    // 存储不可用忽略
+                  }
+                }}
+              >
+                {(me?.teams ?? []).map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {multiTenant ? `${t.tenantName} / ${t.name}` : t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
           <div>
             <p className="mb-1 text-sm text-[var(--muted)]">
               选择供应商（必选；能力自动路由按其模型 tags 执行）：
@@ -628,6 +779,11 @@ export function AppSidebar(props: {
                 </option>
               ))}
             </select>
+            {providers != null && providers.length === 0 ? (
+              <p className="mt-1 text-xs text-[var(--danger,#c0392b)]">
+                该团队未配置启用的模型供应商，请先在「模型供应商」页配置
+              </p>
+            ) : null}
           </div>
           <div>
             <p className="mb-1 text-sm text-[var(--muted)]">选择项目（必选；已预选团队默认项目）：</p>
