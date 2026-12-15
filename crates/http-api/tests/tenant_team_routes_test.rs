@@ -303,12 +303,13 @@ async fn old_paths_are_gone() {
     let app = http_api::build_router(org.state.clone());
     let token = signed_access_token(org.admin_user);
     for path in [
-        // 单查/列表族（spec §5 移除清单 15 族）
+        // 单查/列表族（spec §5 移除清单 15 族）——/api/sessions GET 已随
+        // QA-DEF-P3-GLOBALVIEW（owner 裁定：跨团队聚合视图）以**新语义**回归
+        // （聚合列表，脱离团队前缀），移出本断言清单；POST 仍 404（聚合只读）
         "/api/providers",
         "/api/models",
         "/api/mcp-servers",
         "/api/skills",
-        "/api/sessions",
         "/api/uploads",
         "/api/users",
         "/api/roles",
@@ -336,13 +337,9 @@ async fn old_paths_are_gone() {
         let (status, _) = send(&app, Method::GET, path, Some(&token), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "旧路径 {path} 应 404");
     }
-    // 列表+新建双形态：POST 旧列表路径同样不复存在（不做双路径）
-    for path in [
-        "/api/sessions",
-        "/api/providers",
-        "/api/uploads",
-        "/api/users",
-    ] {
+    // 列表+新建双形态：POST 旧列表路径同样不复存在（不做双路径）——
+    // /api/sessions GET 已回归为 GLOBALVIEW 聚合列表（只读），POST 保持 404
+    for path in ["/api/providers", "/api/uploads", "/api/users"] {
         let (status, _) = send(
             &app,
             Method::POST,

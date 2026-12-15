@@ -229,3 +229,14 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **A（SUBAGENT_HINTS 补自动回报引导）**：prompts.rs 子代理委派段新增一条——派发后自然结束本轮（不轮询不承诺等待），子代理报告自动回报并开启汇总轮——掐「完成后我会立即汇总」错觉承诺 + loop guard 连击诱因。
 - **B（ModelUnavailable 内层消息透出）**：util/error.rs 映射改 `模型不可用：{m}`（原吞成通用「模型不可用」）——悬空供应商场景 UI 将显示「模型不可用：绑定供应商不存在或已删除——请在会话设置中重选供应商」；Frontend P3 文案项就此取消（后端透出界面自动显示）。
 - **自证（直读）**：FMT=0 / CLIPPY=0（util/agent/http-api）/ 九 crate 族 --no-fail-fast **448/0**。
+
+## P3-GLOBALVIEW 一期：跨团队聚合列表（sessions+projects）（20261215-181937 落盘）
+
+- **新增端点（脱离 teams 前缀，新旧并存过渡——PM 裁定①）**：
+  - `GET /api/sessions`（聚合列表）：用户团队集 × 行级可见性（manage_any 团队全量 ∨ 成员团队内 [团队可见 ∨ own] ∨ session grant）× 归档排除 × 子代理子会话排除 × 游标 last_active_at 全局序；mine_only 口径保留；聚合只读（POST 保持 405）；空来源短路空页。
+  - `GET /api/projects`（聚合列表）：成员团队全项目（默认不含归档，includeArchived 同口径）。
+- **行内归属**：SessionDto.teamId / ProjectDto.teamId+tenantId 既有字段即归属标注——前端 join 名称（teamName/tenantName 不进 DTO——名称实时性低，省 wire 面）；单租户隐藏租户列、单团队隐藏团队标注=前端数据驱动显隐（owner 裁定语义）。
+- **权限口径**：用户团队集（team_members）× 每团队 team_access 权限集（SESSION_MANAGE_ANY 判定 per-team）；行级写权限：sessions patch/delete 本就 /api/sessions/{id} 跨团队（load_session_ctx）；projects 写路径行级重估路由（PATCH/DELETE /api/projects/{id}）随一期设计细化一并交付。
+- **契约适配**：tenant_team_routes_test old_paths_are_gone 契约更新（/api/sessions GET 以 GLOBALVIEW 聚合语义回归，移出 404 断言清单；POST 保持 405/404 只读守护）。
+- **回归**：projects_route_test global_aggregate_lists_across_member_teams（双团队种子 → 聚合 sessions/projects 含 B 团队行 → mine_only 口径 → POST 405 守护）。
+- **自证（直读）**：FMT=0 / CLIPPY=0 / http-api 族 **138/0**。

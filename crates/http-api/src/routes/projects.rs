@@ -243,6 +243,53 @@ pub async fn patch(
 
 /// 归档（`project:manage`；软删幂等——已归档再归档无副作用）。已挂会话不阻断归档
 /// （挂点保留，历史可溯；V1 无硬删故无引用清理）。
+/// GET /api/projects（QA-DEF-P3-GLOBALVIEW 一期）：跨团队聚合列表——用户所在
+/// 团队集的项目（成员语义：团队项目全员可见），默认不含归档（includeArchived
+/// 同团队域口径）。行内 tenantId/teamId 已在 ProjectDto（前端 join 名称；单租户
+/// 隐藏租户列、单团队隐藏团队标注——数据驱动显隐，owner 裁定）。
+#[derive(serde::Deserialize, Default)]
+pub struct AggregateProjectListQuery {
+    pub include_archived: Option<bool>,
+}
+
+pub async fn list_aggregate(
+    State(state): State<AppState>,
+    crate::state::Auth(p): crate::state::Auth,
+    axum::extract::Query(q): axum::extract::Query<AggregateProjectListQuery>,
+) -> Response {
+    use sea_orm::QueryOrder;
+    let memberships = match db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.eq(p.user_id))
+        .all(state.db.conn())
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let team_ids: Vec<Uuid> = memberships.iter().map(|m| m.team_id).collect();
+    if team_ids.is_empty() {
+        return ok_json(wire::dto::Page::<wire::dto::ProjectDto> {
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    }
+    let mut query = db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.is_in(team_ids))
+        .order_by_desc(db_entities::projects::Column::UpdatedAt);
+    if !q.include_archived.unwrap_or(false) {
+        query = query.filter(db_entities::projects::Column::ArchivedAt.is_null());
+    }
+    let rows = match query.all(state.db.conn()).await {
+        Ok(rows) => rows,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let items: Vec<wire::dto::ProjectDto> = rows.into_iter().map(to_dto).collect();
+    ok_json(wire::dto::Page {
+        items,
+        next_cursor: None,
+    })
+}
+
 pub async fn delete(
     State(state): State<AppState>,
     ctx: TeamCtx,

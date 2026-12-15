@@ -103,6 +103,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             "/api/teams/{team_id}/sessions",
             get(routes::sessions::list).post(routes::sessions::create),
         )
+        .route("/api/sessions", get(routes::sessions::list_aggregate))
         .route(
             "/api/sessions/{id}",
             get(routes::sessions::get_one)
@@ -279,6 +280,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
         )
         // 项目域（P2 批 2）：团队内项目分组容器——列表/详情 project:read，
         // 新建/修改/归档 project:manage（归档 = 软删）
+        .route("/api/projects", get(routes::projects::list_aggregate))
         .route(
             "/api/teams/{team_id}/projects",
             get(routes::projects::list).post(routes::projects::create),

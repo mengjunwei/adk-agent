@@ -653,3 +653,143 @@ async fn project_archive_moves_bound_sessions_to_default_project() {
         "搬移后清单清空：{body}"
     );
 }
+
+// ---- QA-DEF-P3-GLOBALVIEW 一期：跨团队聚合列表（GET /api/sessions + /api/projects）----
+
+/// 双团队数据聚合：成员用户经聚合端点可见两个团队的项目与会话（行内 teamId
+/// 标注在 DTO，前端 join 名称；单/多租户显隐由前端数据驱动——owner 裁定）
+#[tokio::test]
+async fn global_aggregate_lists_across_member_teams() {
+    use sea_orm::ConnectionTrait;
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    // 第二团队（admin 加为成员，角色=租户内 team_admin）
+    let team_b = Uuid::now_v7();
+    for (sql, values) in [
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(team_b)),
+                sea_orm::Value::Uuid(Some(org.tenant)),
+                sea_orm::Value::String(Some("team-b".into())),
+                sea_orm::Value::Uuid(Some(org.admin_user)),
+                sea_orm::Value::ChronoDateTimeUtc(Some(chrono::Utc::now())),
+            ],
+        ),
+        (
+            "INSERT INTO team_members (team_id, user_id, role_id, created_by, created_at) \
+             SELECT ?, ?, r.id, ?, ? FROM roles r \
+             WHERE r.tenant_id = ? AND r.code = 'team_admin' LIMIT 1",
+            vec![
+                sea_orm::Value::Uuid(Some(team_b)),
+                sea_orm::Value::Uuid(Some(org.admin_user)),
+                sea_orm::Value::Uuid(Some(org.admin_user)),
+                sea_orm::Value::ChronoDateTimeUtc(Some(chrono::Utc::now())),
+                sea_orm::Value::Uuid(Some(org.tenant)),
+            ],
+        ),
+    ] {
+        let stmt = sea_orm::Statement::from_sql_and_values(org.state.db.backend(), sql, values);
+        if let Err(e) = org.state.db.conn().execute_raw(stmt).await {
+            panic!("第二团队种子失败：{e}");
+        }
+    }
+    // B 团队项目 + 供应商行（会话 FK）+ B 团队会话
+    let (st, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{team_b}/projects"),
+        Some(&token),
+        Some(serde_json::json!({"name":"gv-project-b"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "B 团队项目创建：{body}");
+    let prj_b = data(&body)["id"].as_str().unwrap_or_default().to_string();
+    let provider = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(org.tenant),
+        team_id: Set(team_b),
+        name: Set("gv-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(org.admin_user),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(org.state.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("B 团队供应商种子失败：{e}"));
+    let (st, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{team_b}/sessions"),
+        Some(&token),
+        Some(serde_json::json!({"title":"gv-session-b","projectId":prj_b,"providerId":provider.to_string()})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "B 团队会话创建：{body}");
+    // 聚合 sessions：含 B 团队会话（行 teamId = team_b）
+    let (st, body) = send(
+        &app,
+        Method::GET,
+        "/api/sessions?limit=100",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "聚合 sessions 200：{body}");
+    let items = body["data"]["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        items
+            .iter()
+            .any(|s| s["teamId"].as_str() == Some(team_b.to_string().as_str())),
+        "聚合含 B 团队会话：{items:?}"
+    );
+    // 聚合 projects：含 B 团队项目（行内 teamId 标注）
+    let (st, body) = send(&app, Method::GET, "/api/projects", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK, "聚合 projects 200");
+    let items = body["data"]["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        items
+            .iter()
+            .any(|p| p["teamId"].as_str() == Some(team_b.to_string().as_str())),
+        "聚合含 B 团队项目：{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|p| p["name"].as_str() == Some("gv-project-b")),
+        "gv-project-b 在列：{items:?}"
+    );
+    // mine_only=true 口径存在性
+    let (st, body) = send(
+        &app,
+        Method::GET,
+        "/api/sessions?mine_only=true&limit=100",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mine_only 口径 200：{body}");
+    // 旧契约守护：POST /api/sessions 仍 404（聚合只读，无双路径）
+    let (st, _) = send(
+        &app,
+        Method::POST,
+        "/api/sessions",
+        Some(&token),
+        Some(serde_json::json!({"title":"x"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "聚合路径只读：POST 405");
+}

@@ -4,12 +4,14 @@ use axum::response::Response;
 use sea_orm::ColumnTrait;
 use sea_orm::EntityTrait;
 use sea_orm::QueryFilter;
+use sea_orm::{QueryOrder, QuerySelect};
 use uuid::Uuid;
 use wire::dto::SessionPatch;
 
 use crate::context::load_session_ctx;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
+use crate::routes::db_err;
 use crate::state::AppState;
 
 #[derive(serde::Deserialize, Default)]
@@ -23,7 +25,113 @@ pub struct ListQuery {
     pub project_id: Option<String>,
 }
 
-/// 团队域列表（组织基座 Task 4.4：路由 /api/teams/{team_id}/sessions）——
+/// GET /api/sessions（QA-DEF-P3-GLOBALVIEW 一期）：跨团队聚合列表——用户所在
+/// 团队集 × 行级可见性（manage_any 团队全量 ∨ 团队可见 ∨ own ∨ session grant）
+/// × 归档排除 × 子代理子会话排除；游标 last_active_at 全局序（单表查询无合并面）。
+/// 行内 teamId 已在 SessionDto（前端 join 团队名；单团队时前端隐藏归属标注——
+/// 数据驱动显隐，owner 裁定）。写路径 /api/sessions/{id} 本就跨团队（load_session_ctx
+/// 按会话行定位团队）——列表补齐后全局视图读面闭环。
+#[derive(serde::Deserialize, Default)]
+pub struct AggregateListQuery {
+    pub mine_only: Option<bool>,
+    pub limit: Option<u64>,
+    pub before: Option<String>,
+}
+
+pub async fn list_aggregate(
+    State(state): State<AppState>,
+    crate::state::Auth(p): crate::state::Auth,
+    axum::extract::Query(q): axum::extract::Query<AggregateListQuery>,
+) -> Response {
+    use sea_orm::Condition;
+    // ① 用户团队集（team_members）
+    let memberships = match db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.eq(p.user_id))
+        .all(state.db.conn())
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let team_ids: Vec<Uuid> = memberships.iter().map(|m| m.team_id).collect();
+    // ② 各团队 manage_any 判定（team_access 每团队权限集——团队数个位数级）
+    let mut manage_any_teams = Vec::new();
+    for team in &team_ids {
+        if let Ok(Some(access)) = state.authz.team_access(p.user_id, *team).await
+            && access.perms.contains(authz::perms::SESSION_MANAGE_ANY)
+        {
+            manage_any_teams.push(*team);
+        }
+    }
+    let mine_only = q.mine_only.unwrap_or(false);
+    // ③ 跨团队 session grants
+    let grant_ids = if mine_only {
+        Vec::new()
+    } else {
+        match db_entities::grants::Entity::find()
+            .filter(db_entities::grants::Column::SubjectId.eq(p.user_id))
+            .filter(db_entities::grants::Column::ResourceType.eq("session"))
+            .all(state.db.conn())
+            .await
+        {
+            Ok(rows) => rows.into_iter().map(|g| g.resource_id).collect(),
+            Err(e) => return error_response(db_err(e), &new_trace_id()),
+        }
+    };
+    // 无任何可见来源 → 空页（不发查询）
+    if team_ids.is_empty() && grant_ids.is_empty() {
+        return ok_json(wire::dto::Page::<wire::dto::SessionDto> {
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    }
+    // ④ 可见性谓词（三臂 any）：
+    //    manage_any 团队 → 全量 ∨ 成员团队内 (团队可见 ∨ own) ∨ grant 直达
+    let mut any = Condition::any();
+    if !manage_any_teams.is_empty() {
+        any = any.add(db_entities::sessions::Column::TeamId.is_in(manage_any_teams));
+    }
+    if !team_ids.is_empty() {
+        let member_inner = Condition::all()
+            .add(db_entities::sessions::Column::TeamId.is_in(team_ids.clone()))
+            .add(
+                Condition::any()
+                    .add(db_entities::sessions::Column::OwnerUserId.eq(p.user_id))
+                    .add(db_entities::sessions::Column::Visibility.eq(1)),
+            );
+        any = any.add(member_inner);
+    }
+    if !grant_ids.is_empty() {
+        any = any.add(db_entities::sessions::Column::Id.is_in(grant_ids));
+    }
+    let mut query = db_entities::sessions::Entity::find()
+        .filter(db_entities::sessions::Column::ArchivedAt.is_null())
+        .filter(sea_orm::sea_query::Expr::cust(
+            "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+        ))
+        .filter(any)
+        .order_by_desc(db_entities::sessions::Column::LastActiveAt)
+        .limit(q.limit.unwrap_or(20).min(100));
+    // 游标：RFC3339（空串归 None——列表游标契约同款）
+    if let Some(before) = q
+        .before
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    {
+        query = query.filter(
+            db_entities::sessions::Column::LastActiveAt.lt(before.with_timezone(&chrono::Utc)),
+        );
+    }
+    let rows = match query.all(state.db.conn()).await {
+        Ok(rows) => rows,
+        Err(e) => return error_response(db_err(e), &new_trace_id()),
+    };
+    let items: Vec<wire::dto::SessionDto> = rows.into_iter().map(session::to_dto).collect();
+    let next_cursor = items.last().map(|d| d.last_active_at.clone());
+    ok_json(wire::dto::Page { items, next_cursor })
+}
+
 /// 持 `session:manage_any` 可看全团队，否则仅本人会话。
 pub async fn list(
     State(state): State<AppState>,
