@@ -709,7 +709,16 @@ async fn start_refused_depth_target_running() {
         ))
         .await;
     match other {
-        Err(e) => assert_eq!(e.code, "subagent.refused", "未知 target 应 refused"),
+        Err(e) => {
+            assert_eq!(e.code, "subagent.refused", "未知 target 应 refused");
+            // QA-DEF-P2-12：拒绝文案点名 agent/mode 字段混淆与出路（owner 实测
+            // glm-5.3-flash 把 mode 值 "fresh" 填进 agent 后一步自纠依赖此文案）
+            assert!(
+                e.message.contains("agent") && e.message.contains("mode"),
+                "拒绝文案应点名 agent/mode 字段归属：{}",
+                e.message
+            );
+        }
         Ok(_) => panic!("target=other 应被拒绝"),
     }
     // 活跃上限：默认 max_running=8，第 9 个 refused

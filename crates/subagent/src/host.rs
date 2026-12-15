@@ -511,12 +511,16 @@ impl SubagentHost for PlatformSubagentHost {
                 self.cfg.max_depth
             )));
         }
-        // target：V1 单默认 root——非 None 且 != "root" 一律拒（deviations ⑥）
+        // target：V1 单默认 root——非 None 且 != "root" 一律拒（deviations ⑥）。
+        // QA-DEF-P2-12（owner 实测 glm-5.3-flash 把 mode 值 "fresh" 填进 agent）：
+        // 拒绝文案点名字段混淆 + 双出路（填 root/留空 或 mode 字段），模型一步自纠
         if let Some(target) = &request.target
             && target != "root"
         {
             return Err(subagent_refused(format!(
-                "unknown target '{target}'; this host runs only its default target 'root'"
+                "unknown target '{target}': the `agent` field only accepts 'root' or being omitted (default agent); \
+                 if you meant the start mode, put \"fresh\" (new session) or \"fork\" (copy parent context) \
+                 in the `mode` field instead — start_subagent 参数归位指引"
             )));
         }
         // scope 事实源：parent.session_id 须为业务库会话 UUID（launches 表查询键）

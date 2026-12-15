@@ -182,3 +182,16 @@ ws-check EXIT=0、clippy -D warnings EXIT=0、fmt --check EXIT=0、受影响族 
 - **回归新例**（http_flow_test session_purge_direct_and_rename_delete_permissions）：①查看者 purge 他人 403 ②查看者改名他人 403（改名路由权限面补齐）③属主改名 200+GET 回显 ④属主 purge 一格删净（GET 随即 404=物理清除非归档）⑤purge 幽灵 id 404。
 - **自证（直读）**：FMT=0 / CLIPPY=0 / 六 crate 族 291/0（http_flow 21 含新例）。
 - **提交流程**：本面在 DevOps def07 后合并轮（P2-09/P2-10）判定授权之后落树——单独一轮验证后显式路径提交（sessions.rs + http_flow_test.rs + selfcert 增补）。
+
+## P3 加固：start_subagent 参数错位拒绝文案点名化（20261215-134927 落盘）
+
+- **owner 实测根因**：glm-5.3-flash 调 start_subagent 把 mode 值 "fresh" 填进 agent 字段 → host target 校验拒（旧文案英文且不点名字段归属）→ UI 呈「执行失败」→ 模型多花一轮自纠。
+- **PM 三项核对**：①mode 字段 schema 本就是枚举（fresh/fork 带说明）+ ②agent 描述已注明「省略=默认」——**两项在框架 crate adk-agent 3.0.0 已满足**（外部依赖，升级面不在本仓）；③错误文案点名化 = 本仓可修面，已落 host.rs target 拒绝分支（unknown target 文案点名 agent/mode 字段归属 + fresh/fork 出路）。
+- **回归**：host_test target 拒绝格增文案断言（含 agent+mode 字样）；CLIPPY=0 / subagent+agent 族 150/0（直读）。
+
+## W-OWNER-02 子代理排队不执行联查（20261215-135258 落盘）
+
+- **实证链（E2E 库 + runs 库直查）**：4 个子 run 在 runs 库 **state=failed attempt=3**，error=「attempts exhausted: lease expired」×4（各 attempt 持约 ~90s 无心跳无完成）→ **不是没人认领，是认领后执行挂死**。
+- **子会话实拍**：4 个 source=3 子会话 provider=**本地CC代理**（127.0.0.1:15721 空上游）events=0（模型调用从未回包）；父会话 01a277bf=cccccc（434 events，正常出话）。
+- **根因链**：fresh 子会话不继承父 settings.providerId → session-store create 走 first_team_provider 兜底（id 升序）→ 命中最早的 本地CC代理（空上游）→ 子 run 模型调用连接上 cc 代理后无响应（LLM 客户端 idle 上限远大于 lease TTL）→ lease 到期重试 ×3 → failed；UI 端 launch 状态停在「配对中/等待中」。
+- **修复方向三件**：①owner 即时解法=把父会话供应商切 cccccc 后重派（或给 本地CC代理 配真实上游）；②子代理 provider 继承语义（fresh 也应继承父绑定——PM 产品裁定）；③LLM 客户端显式超时硬化（idle ≤ lease TTL，让真错误先于租约过期浮出）。
