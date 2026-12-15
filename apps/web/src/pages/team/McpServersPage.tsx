@@ -16,6 +16,7 @@ import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
+import { TeamScopeSelect } from '@/components/TeamScopeSelect';
 
 const TRANSPORT_LABEL: Record<number, string> = { 1: 'stdio', 2: 'sse', 3: 'http' };
 
@@ -360,6 +361,8 @@ export function McpServersPage() {
         <div className="flex flex-1 items-center gap-2.5">
           <span className="title-accent" aria-hidden="true" />
           <h2>MCP 管理</h2>
+          {/* GLOBALVIEW 过渡兜底：多团队页头团队切换（单团队不渲染） */}
+          <TeamScopeSelect />
           {currentTeam ? <Tag color="processing">{currentTeam.name}</Tag> : null}
         </div>
         <div className="header-right">

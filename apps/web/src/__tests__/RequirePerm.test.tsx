@@ -1,9 +1,8 @@
-// RequirePerm 权限守卫 + ContextSwitcher 切换器渲染（A1 Task 5.1）。
-import { fireEvent, render, screen } from '@testing-library/react';
+// RequirePerm 权限守卫渲染测试（A1 Task 5.1；ContextSwitcher 段随组件退役摘除——GLOBALVIEW 一期收口）。
+import { render } from '@testing-library/react';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, ApiClientProvider } from '@/api/context';
 import { RequirePerm } from '@/auth/RequirePerm';
-import { ContextSwitcher } from '@/components/ContextSwitcher';
 import { clearMe, fetchMe } from '@/auth/meStore';
 import { tokenStore } from '@/auth/tokenStore';
 
@@ -93,76 +92,5 @@ describe('RequirePerm', () => {
       );
       expect(container.textContent).toContain('降级区块');
     }
-  });
-});
-
-describe('ContextSwitcher（批5-3 单一工作区下拉）', () => {
-  /** 组件作用域查询（aria-label 落 antd Select 外层 div——testid 内取 selector 避免全局双命中） */
-  const switcherSelector = (): HTMLElement =>
-    document.querySelector('[data-testid="context-switcher"] .ant-select-selector') as HTMLElement;
-  const triggerText = (): string =>
-    document.querySelector('[data-testid="context-switcher"] .ant-select')?.textContent ?? '';
-
-  it('渲染单一下拉且默认选中当前工作区（租户 / 团队）', async () => {
-    await setupMe(meFixture());
-    render(withProvider(<ContextSwitcher />));
-    expect(switcherSelector()).not.toBeNull();
-    // P2-13 pill 形态 + 极简收口：单租户只显团队名一行（租户副行隐藏）
-    expect(triggerText()).toContain('团队一');
-    expect(triggerText()).not.toContain('租户一');
-  });
-
-  it('跨租户切换：无团队租户可选（切租户），切回跟随团队恢复', async () => {
-    const fixture = {
-      ...meFixture(),
-      tenants: [
-        meFixture().tenants[0],
-        { id: 't-2', name: '租户二', roleCode: 'tenant_member', roleName: '租户成员', perms: [] },
-      ],
-    };
-    await setupMe(fixture);
-    render(withProvider(<ContextSwitcher />));
-    fireEvent.mouseDown(switcherSelector());
-    const opt = await screen.findByText('租户二（暂无团队）', { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
-    fireEvent.click(opt.closest('.ant-select-item-option') ?? opt);
-    // 切租户后无团队：Select 回 placeholder + 空态提示
-    expect(screen.getByText('暂无团队')).toBeInTheDocument();
-    // 切回有团队的租户一：触发器恢复「租户一 / 团队一」（setTenant 跟随 current_team）
-    fireEvent.mouseDown(switcherSelector());
-    const opt2 = await screen.findByText('团队一', { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
-    fireEvent.click(opt2.closest('.ant-select-item-option') ?? opt2);
-    // P2-13 pill 形态：主文案=团队名，副文案=租户名（斜杠拼串退役）
-    expect(triggerText()).toContain('团队一');
-    expect(triggerText()).toContain('租户一');
-  });
-
-  it('无租户上下文（phase3 降级 me）时不渲染', async () => {
-    await setupMe({ userId: 'u-9', tenantId: 't-9', username: 'legacy', isAdmin: false });
-    const { container } = render(withProvider(<ContextSwitcher />));
-    expect(container.querySelector('[data-testid="context-switcher"]')).toBeNull();
-  });
-
-  it('同租户内切换团队：触发器随选择更新', async () => {
-    const fixture = {
-      ...meFixture(),
-      teams: [
-        meFixture().teams[0],
-        {
-          id: 'tm-2',
-          tenantId: 't-1',
-          tenantName: '租户一',
-          name: '团队二',
-          roleCode: 'team_member',
-          roleName: '团队成员',
-          perms: [],
-        },
-      ],
-    };
-    await setupMe(fixture);
-    render(withProvider(<ContextSwitcher />));
-    fireEvent.mouseDown(switcherSelector());
-    const opt = await screen.findByText('团队二', { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
-    fireEvent.click(opt.closest('.ant-select-item-option') ?? opt);
-    expect(triggerText()).toContain('团队二');
   });
 });

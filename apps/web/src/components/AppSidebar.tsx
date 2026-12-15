@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import type { Page, ProjectDto, ProviderDto, SessionDto } from '@/api/types';
-import { ContextSwitcher } from '@/components/ContextSwitcher';
 import { usePerm } from '@/auth/meStore';
 import { visibleMenus, type MenuNode } from '@/menus';
 import { Modal, Button } from 'antd';
@@ -601,8 +600,8 @@ export function AppSidebar(props: {
         </button>
       </div>
 
-      {/* 组织上下文切换器（当前租户/团队；无上下文时不渲染） */}
-      <ContextSwitcher />
+      {/* GLOBALVIEW 一期收口：组织上下文切换器退役（读面已全量聚合，工作区 pill 完成
+          历史使命；团队域页过渡兜底=页头 TeamScopeSelect，二期聚合接入后随归属列收敛） */}
 
       {/* 新建会话（主操作钮；C3 终稿 B：session:create 仅守写操作——无团队上下文或
           当前角色无码时禁用 + tooltip 说明原因，预期行为非缺陷） */}

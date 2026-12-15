@@ -2578,42 +2578,6 @@ html[data-theme='dark'] .form-control:focus {
   }
 }
 
-/* ---- 组织上下文切换器（A1 Task 5.1 ContextSwitcher，侧栏头部下方）---- */
-.sb-orgctx {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 0 10px;
-  margin: 4px 0 8px;
-  flex-shrink: 0;
-}
-.sb-orgctx-select {
-  width: 100%;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
-  background: var(--tool-inset-bg);
-  color: var(--text);
-  font-size: 12.5px;
-  cursor: pointer;
-  appearance: none;
-  outline: none;
-}
-.sb-orgctx-select:focus-visible {
-  border-color: var(--accent);
-}
-.sb-orgctx-empty {
-  height: 28px;
-  display: flex;
-  align-items: center;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px dashed var(--border);
-  color: var(--muted);
-  font-size: 12px;
-}
-
 /* ═══ 批5-3 续：侧栏会话轨道按项目分组（组头/折叠/计数/当前组高亮） ═══ */
 .sb-pgroup {
   margin: 2px 0;
@@ -2739,46 +2703,3 @@ html[data-theme='dark'] .form-control:focus {
 }
 
 /* P2-13：工作区切换器 pill 化（去表单化——无边框/hover 底色/两行文案/右置 chevron） */
-.sb-orgctx {
-  padding: 0 8px;
-}
-.sb-ws-select {
-  width: 100%;
-}
-.sb-ws-select .ant-select-selector {
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  padding: 7px 10px;
-  border-radius: var(--radius-sm);
-  transition: background 0.15s ease;
-}
-.sb-ws-select .ant-select-selector:hover {
-  background: rgba(148, 163, 184, 0.12);
-}
-.sb-ws-select .ant-select-selection-item,
-.sb-ws-select .ant-select-selection-placeholder {
-  padding: 0;
-  margin: 0;
-  line-height: 1.3;
-}
-.sb-ws-pill-label {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-.sb-ws-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-h);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.sb-ws-tenant {
-  font-size: 11px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}

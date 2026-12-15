@@ -14,6 +14,7 @@ import { RequirePerm } from '@/auth/RequirePerm';
 import { useMe, usePerm } from '@/auth/meStore';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
+import { TeamScopeSelect } from '@/components/TeamScopeSelect';
 import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBar';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
@@ -628,6 +629,8 @@ export function ProvidersPage() {
         <div className="flex flex-1 items-center gap-2.5">
           <span className="title-accent" aria-hidden="true" />
           <h2>模型供应商</h2>
+          {/* GLOBALVIEW 过渡兜底：多团队页头团队切换（单团队不渲染） */}
+          <TeamScopeSelect />
           {currentTeam ? <Tag color="processing">{currentTeam.name}</Tag> : null}
         </div>
         <div className="header-right">
