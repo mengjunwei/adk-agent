@@ -225,6 +225,24 @@ async fn role_crud_and_builtin_protection() {
     assert_eq!(status, StatusCode::OK, "建角色 200：{body}");
     let role_id = body["data"]["id"].as_str().unwrap_or_default().to_string();
     assert!(!role_id.is_empty(), "回执带角色 id：{body}");
+    // W-NEW-09 契约强化：缺 scope 显式拒绝（不再静默默认租户级——隐性行为漂移族根治）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/tenants/{}/roles", org.tenant),
+        Some(&token),
+        Some(serde_json::json!({ "code": "no_scope", "name": "缺层级" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "缺 scope 400：{body}");
+    assert_eq!(body["code"], 1001, "1001 参数段：{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("scope 必填"),
+        "点名文案含 scope 必填：{body}"
+    );
     // 改名
     let (status, _) = send(
         &app,

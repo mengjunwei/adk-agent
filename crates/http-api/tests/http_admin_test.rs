@@ -729,7 +729,7 @@ async fn role_delete_route_reachable() {
             Method::POST,
             &roles_url,
             Some(&t),
-            r#"{"code":"ops","name":"运维"}"#.into(),
+            r#"{"code":"ops","name":"运维","scope":1}"#.into(),
         ),
     )
     .await;

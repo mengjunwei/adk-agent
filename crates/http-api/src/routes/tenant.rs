@@ -206,12 +206,14 @@ pub async fn create_role(
     if let Err(resp) = ctx.require(authz::perms::ROLE_MANAGE) {
         return resp;
     }
-    let scope = match body.scope.unwrap_or(1) {
-        1 => authz::perms::RoleScope::Tenant,
-        2 => authz::perms::RoleScope::Team,
+    // W-NEW-09 契约强化（PM 批准）：缺 scope 显式拒绝（原静默默认租户级=隐性
+    // 行为漂移族——角色建错级别比报错更糟；前端弹窗份已改为必选 scope）
+    let scope = match body.scope {
+        Some(1) => authz::perms::RoleScope::Tenant,
+        Some(2) => authz::perms::RoleScope::Team,
         _ => {
             return org_err(util::AppError::Invalid(
-                "scope 仅 1（租户级）/2（团队级）".into(),
+                "scope 必填：仅 1（租户级）/2（团队级）".into(),
             ));
         }
     };

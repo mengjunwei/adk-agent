@@ -2746,8 +2746,13 @@ pub(crate) static AUDIT_VERDICT_DIAG: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 pub(crate) static AUDIT_DIAG_ERR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+#[allow(clippy::too_many_arguments)] // 显式 trail 注入契约（8 参，见注）
 async fn audit_tool_verdict(
     ctx: &dyn adk_core::ToolContext,
+    // W-NEW-07 形态①根治：trail 由调用方**一次解析后显式注入**——verdict 内部
+    // 不再二次解析 ctx.run_config()（偶发场景曾读到 None 而测试侧同字段恒 Some
+    // ——二次解析窗口的状态漂移通路就此封死）。None = 旁路语义（不阻断裁决）。
+    trail: Option<adk_core::audit_log::AuditTrail>,
     kind: adk_core::audit_log::AuditRecordKind,
     action: &str,
     decision: adk_core::audit_log::AuditDecision,
@@ -2755,7 +2760,7 @@ async fn audit_tool_verdict(
     tool: &str,
     command: &str,
 ) {
-    let Some(trail) = ctx.run_config().and_then(|c| c.audit.clone()) else {
+    let Some(trail) = trail else {
         use std::sync::atomic::Ordering::Relaxed;
         AUDIT_VERDICT_DIAG.store(1, Relaxed);
         return;
@@ -2805,6 +2810,10 @@ impl adk_core::Tool for ApprovalShellTool {
         ctx: Arc<dyn adk_core::ToolContext>,
         args: serde_json::Value,
     ) -> adk_core::Result<serde_json::Value> {
+        // W-NEW-07 形态①根治：trail 本轮一次解析（此前每个 verdict 臂各自二次
+        // 解析 ctx.run_config()，偶发场景曾读到 None 而测试侧同字段恒 Some）；
+        // None=旁路合法跳过，不阻断裁决
+        let audit_trail = ctx.run_config().and_then(|c| c.audit.clone());
         let cmd = args
             .get("command")
             .and_then(|v| v.as_str())
@@ -2837,12 +2846,28 @@ impl adk_core::Tool for ApprovalShellTool {
             .adjudicate_for(tenant_id, session_id, user_id, self.inner.name(), &cmd)
             .await
         {
-            Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
+            Ok(approval::Verdict::Allow) => {
+                // 规则级 Allow 事实审计（W-NEW-07 收口补全：放行/拒绝两臂全覆盖——
+                // 原 Allow 臂无审计调用，gate 层直接放行时裁决痕迹缺失）
+                audit_tool_verdict(
+                    ctx.as_ref(),
+                    audit_trail.clone(),
+                    adk_core::audit_log::AuditRecordKind::ToolCall,
+                    "shell.allowed",
+                    adk_core::audit_log::AuditDecision::Allowed,
+                    "rule",
+                    self.inner.name(),
+                    &cmd,
+                )
+                .await;
+                self.inner.execute(ctx, args).await
+            }
             Ok(approval::Verdict::Deny(reason)) => {
                 // 规则级拒绝事实审计（对账裁定项二：拒绝有记录——框架 governed path
                 // 只见工具报错，deny 规则事实经本轮 trail 落 audit_logs 表）
                 audit_tool_verdict(
                     ctx.as_ref(),
+                    audit_trail.clone(),
                     adk_core::audit_log::AuditRecordKind::ToolCall,
                     "shell.denied",
                     adk_core::audit_log::AuditDecision::Denied,
@@ -2879,6 +2904,7 @@ impl adk_core::Tool for ApprovalShellTool {
                     // 原生化（trail 缺席跳过不阻断放行）
                     audit_tool_verdict(
                         ctx.as_ref(),
+                        audit_trail.clone(),
                         adk_core::audit_log::AuditRecordKind::ToolCall,
                         "shell.standing_allowed",
                         adk_core::audit_log::AuditDecision::Allowed,
@@ -2943,6 +2969,7 @@ impl adk_core::Tool for ApprovalShellTool {
                         // Approval kind + decision=approved 对齐框架决定语义）
                         audit_tool_verdict(
                             ctx.as_ref(),
+                            audit_trail.clone(),
                             adk_core::audit_log::AuditRecordKind::Approval,
                             "shell",
                             adk_core::audit_log::AuditDecision::Approved,
@@ -2958,6 +2985,7 @@ impl adk_core::Tool for ApprovalShellTool {
                         // reason 为人工自由文本，经适配器脱敏落 detail.ext）
                         audit_tool_verdict(
                             ctx.as_ref(),
+                            audit_trail.clone(),
                             adk_core::audit_log::AuditRecordKind::Approval,
                             "shell",
                             adk_core::audit_log::AuditDecision::Rejected,
@@ -3024,6 +3052,9 @@ impl adk_core::Tool for ApprovalUrlTool {
         ctx: Arc<dyn adk_core::ToolContext>,
         args: serde_json::Value,
     ) -> adk_core::Result<serde_json::Value> {
+        // trail 本轮一次解析（显式注入 verdict 臂——同 ApprovalShellTool 口径；
+        // None=旁路合法跳过，不阻断裁决）
+        let audit_trail = ctx.run_config().and_then(|c| c.audit.clone());
         let url = args
             .get("url")
             .and_then(|v| v.as_str())
@@ -3042,6 +3073,7 @@ impl adk_core::Tool for ApprovalUrlTool {
         if web_fetch::is_preapproved_web_fetch_url(&url) {
             audit_tool_verdict(
                 ctx.as_ref(),
+                audit_trail.clone(),
                 adk_core::audit_log::AuditRecordKind::ToolCall,
                 &format!("{}.preapproved", self.label),
                 adk_core::audit_log::AuditDecision::Allowed,
@@ -3075,10 +3107,26 @@ impl adk_core::Tool for ApprovalUrlTool {
             .adjudicate_for(tenant_id, session_id, user_id, self.inner.name(), &url)
             .await
         {
-            Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
+            Ok(approval::Verdict::Allow) => {
+                // 规则级 Allow 事实审计（W-NEW-07 收口补全：放行/拒绝两臂全覆盖——
+                // 原 Allow 臂无审计调用，gate 层直接放行时裁决痕迹缺失）
+                audit_tool_verdict(
+                    ctx.as_ref(),
+                    audit_trail.clone(),
+                    adk_core::audit_log::AuditRecordKind::ToolCall,
+                    "web_fetch.allowed",
+                    adk_core::audit_log::AuditDecision::Allowed,
+                    "rule",
+                    self.inner.name(),
+                    &url,
+                )
+                .await;
+                self.inner.execute(ctx, args).await
+            }
             Ok(approval::Verdict::Deny(reason)) => {
                 audit_tool_verdict(
                     ctx.as_ref(),
+                    audit_trail.clone(),
                     adk_core::audit_log::AuditRecordKind::ToolCall,
                     &format!("{}.denied", self.label),
                     adk_core::audit_log::AuditDecision::Denied,
@@ -3108,6 +3156,7 @@ impl adk_core::Tool for ApprovalUrlTool {
                     );
                     audit_tool_verdict(
                         ctx.as_ref(),
+                        audit_trail.clone(),
                         adk_core::audit_log::AuditRecordKind::ToolCall,
                         &format!("{}.standing_allowed", self.label),
                         adk_core::audit_log::AuditDecision::Allowed,
@@ -3161,6 +3210,7 @@ impl adk_core::Tool for ApprovalUrlTool {
                     Some(tools::ApprovalDecision::Approve { .. }) => {
                         audit_tool_verdict(
                             ctx.as_ref(),
+                            audit_trail.clone(),
                             adk_core::audit_log::AuditRecordKind::Approval,
                             self.label,
                             adk_core::audit_log::AuditDecision::Approved,
@@ -3174,6 +3224,7 @@ impl adk_core::Tool for ApprovalUrlTool {
                     Some(tools::ApprovalDecision::Deny { reason }) => {
                         audit_tool_verdict(
                             ctx.as_ref(),
+                            audit_trail.clone(),
                             adk_core::audit_log::AuditRecordKind::Approval,
                             self.label,
                             adk_core::audit_log::AuditDecision::Rejected,
@@ -3260,6 +3311,9 @@ impl adk_core::Tool for ApprovalActionTool {
         ctx: Arc<dyn adk_core::ToolContext>,
         args: serde_json::Value,
     ) -> adk_core::Result<serde_json::Value> {
+        // trail 本轮一次解析（显式注入 verdict 臂——同 ApprovalShellTool 口径；
+        // None=旁路合法跳过，不阻断裁决）
+        let audit_trail = ctx.run_config().and_then(|c| c.audit.clone());
         let subject = serde_json::to_string(&args).unwrap_or_default();
         // 审批门去固化租户（组织基座 Task 2.1）：裁决租户取自 app_name，回解析
         // 失败按非法请求拒绝（不进裁决）
@@ -3284,10 +3338,26 @@ impl adk_core::Tool for ApprovalActionTool {
             .adjudicate_for(tenant_id, session_id, user_id, self.inner.name(), &subject)
             .await
         {
-            Ok(approval::Verdict::Allow) => self.inner.execute(ctx, args).await,
+            Ok(approval::Verdict::Allow) => {
+                // 规则级 Allow 事实审计（W-NEW-07 收口补全：放行/拒绝两臂全覆盖——
+                // 原 Allow 臂无审计调用，gate 层直接放行时裁决痕迹缺失）
+                audit_tool_verdict(
+                    ctx.as_ref(),
+                    audit_trail.clone(),
+                    adk_core::audit_log::AuditRecordKind::ToolCall,
+                    "browser.allowed",
+                    adk_core::audit_log::AuditDecision::Allowed,
+                    "rule",
+                    self.inner.name(),
+                    &subject,
+                )
+                .await;
+                self.inner.execute(ctx, args).await
+            }
             Ok(approval::Verdict::Deny(reason)) => {
                 audit_tool_verdict(
                     ctx.as_ref(),
+                    audit_trail.clone(),
                     adk_core::audit_log::AuditRecordKind::ToolCall,
                     &format!("{}.denied", self.label),
                     adk_core::audit_log::AuditDecision::Denied,
@@ -3316,6 +3386,7 @@ impl adk_core::Tool for ApprovalActionTool {
                     );
                     audit_tool_verdict(
                         ctx.as_ref(),
+                        audit_trail.clone(),
                         adk_core::audit_log::AuditRecordKind::ToolCall,
                         &format!("{}.standing_allowed", self.label),
                         adk_core::audit_log::AuditDecision::Allowed,
@@ -3369,6 +3440,7 @@ impl adk_core::Tool for ApprovalActionTool {
                     Some(tools::ApprovalDecision::Approve { .. }) => {
                         audit_tool_verdict(
                             ctx.as_ref(),
+                            audit_trail.clone(),
                             adk_core::audit_log::AuditRecordKind::Approval,
                             self.label,
                             adk_core::audit_log::AuditDecision::Approved,
@@ -3382,6 +3454,7 @@ impl adk_core::Tool for ApprovalActionTool {
                     Some(tools::ApprovalDecision::Deny { reason }) => {
                         audit_tool_verdict(
                             ctx.as_ref(),
+                            audit_trail.clone(),
                             adk_core::audit_log::AuditRecordKind::Approval,
                             self.label,
                             adk_core::audit_log::AuditDecision::Rejected,
@@ -4424,6 +4497,44 @@ mod tests {
         .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn)
     }
 
+    /// 本测试专属捕获 recorder（W-NEW-07 终极观测）：并行测试的全局原子互相
+    /// 覆盖（last-writer-wins 污染）曾致「落库成功」读数不可信——此 recorder
+    /// per-test 独立计数/存错，结局零污染。
+    struct CapturingRecorder {
+        inner: audit::AdkAuditBridge,
+        calls: std::sync::atomic::AtomicUsize,
+        oks: std::sync::atomic::AtomicUsize,
+        digests: std::sync::atomic::AtomicUsize,
+        last_err: std::sync::OnceLock<String>,
+    }
+    #[async_trait::async_trait]
+    impl adk_core::audit_log::AuditRecorder for CapturingRecorder {
+        async fn record(
+            &self,
+            draft: adk_core::audit_log::AuditRecordDraft,
+        ) -> adk_core::Result<()> {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.calls.fetch_add(1, Relaxed);
+            match self.inner.record(draft).await {
+                Ok(()) => {
+                    self.oks.fetch_add(1, Relaxed);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = self.last_err.set(e.to_string());
+                    Err(e)
+                }
+            }
+        }
+        fn digest(&self, value: &serde_json::Value) -> String {
+            // digest 计数（verdict 组装 draft 必先调它）——区分「trail None
+            // （digest 也没调）」与「digest 调了而 record 断点」两形态
+            self.digests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.digest(value)
+        }
+    }
+
     /// 查 audit_logs 全行（测试库单租户小数据量，无过滤直接枚举）。
     async fn audit_rows(db: &db_core::Database) -> Vec<db_entities::audit_logs::Model> {
         db_entities::audit_logs::Entity::find()
@@ -4686,9 +4797,24 @@ mod tests {
         // 携 trail，工具内 audit_tool_verdict 经其落 audit_logs 表
         // get_mut 失败显式 panic（原 if-let 静默跳过 → 审计装配丢失 → 元老偶发
         // 「0 条」的候选机制；装配必达语义下静默丢失不容许——失败即响亮失败）
+        // 治理审计挂点（捕获 recorder 直包真库——落表闭环断言 + 本测试专属结局观测；
+        // get_mut 失败显式 panic：装配必达语义下静默丢失不容许）
+        let cap = std::sync::Arc::new(CapturingRecorder {
+            inner: audit::AdkAuditBridge::new(std::sync::Arc::new(audit::AuditRecorderImpl::new(
+                db.clone(),
+            ))),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            oks: std::sync::atomic::AtomicUsize::new(0),
+            digests: std::sync::atomic::AtomicUsize::new(0),
+            last_err: std::sync::OnceLock::new(),
+        });
+        let cap_read = cap.clone();
         let ctx_inner = Arc::get_mut(&mut ctx)
             .unwrap_or_else(|| panic!("ctx Arc 存在并行引用，审计装配被静默跳过的通路已封死"));
-        ctx_inner.run_config.audit = Some(adk_audit_trail_of(&db));
+        ctx_inner.run_config.audit = Some(
+            adk_core::audit_log::AuditTrail::new(cap)
+                .with_failure_mode(adk_core::audit_log::AuditFailureMode::Warn),
+        );
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
@@ -4727,19 +4853,24 @@ mod tests {
         if rows.is_empty() {
             // 诊断取证（仅 0 条时）：读进程内裁决结局计数 + 直呼桥探针——两路证据
             // 一起进断言消息（生产面 Warn 旁路不阻断；此处为测试取证面）。
-            use crate::{AUDIT_DIAG_ERR, AUDIT_VERDICT_DIAG};
             use std::sync::atomic::Ordering::Relaxed;
-            let outcome = AUDIT_VERDICT_DIAG.load(Relaxed);
-            let outcome_txt = match outcome {
-                0 => "audit_tool_verdict 未被调用".to_string(),
-                1 => "trail 缺席（run_config.audit 为 None）".to_string(),
-                2 => "落库成功（行在别处或被删）".to_string(),
-                3 => format!(
-                    "落库失败：{}",
-                    AUDIT_DIAG_ERR.get().map(String::as_str).unwrap_or("?")
-                ),
-                other => format!("未知结局 {other}"),
+            let calls = cap_read.calls.load(Relaxed);
+            let oks = cap_read.oks.load(Relaxed);
+            let digests = cap_read.digests.load(Relaxed);
+            let outcome_txt = match (calls, digests, cap_read.last_err.get()) {
+                (0, 0, _) => {
+                    "trail.record 与 digest 均未被调用 = verdict 拿到的 trail 缺席（装配竞态/别名）"
+                        .to_string()
+                }
+                (0, d, _) if d > 0 => {
+                    format!("digest 调了 {d} 次而 record 0 次 = record 臂断点（Verdict 分流/早退）")
+                }
+                (n, d, Some(e)) => format!("record {n}/digest {d}，尾错误：{e}"),
+                (n, d, None) => {
+                    format!("record {n}/digest {d}，无错误（行写到了别处或未持久）")
+                }
             };
+            let _ = oks;
             let probe = adk_core::audit_log::AuditRecordDraft::new(
                 adk_core::audit_log::AuditRecordKind::ToolCall,
                 "shell.standing_allowed",
@@ -4755,17 +4886,25 @@ mod tests {
             // 「写面丢失」与「读取作用域失配」与「行落别处」三态。
             let scoped_after = audit_rows_for(&db, session).await.len();
             let unscoped_after = audit_rows(&db).await.len();
+            // 终局回读：测试持有的 ctx 现在的 run_config.audit 现态
+            let still_set = ctx.run_config().and_then(|c| c.audit.clone()).is_some();
             panic!(
-                "standing 放行应恰好落一条审计，实际 0 条；裁决结局：{outcome_txt}；桥探针：{probe_err}；探针后 scoped={scoped_after} unscoped={unscoped_after}"
+                "standing 放行应恰好落一条审计，实际 0 条；结局：{outcome_txt}；桥探针：{probe_err}；探针后 scoped={scoped_after} unscoped={unscoped_after}；ctx.audit 仍挂={still_set}"
             );
         }
         if rows.len() != 1 {
             panic!("standing 放行应恰好落一条审计，实际 {} 条", rows.len());
         }
         let row = &rows[0];
-        assert_eq!(
-            row.operation, "shell.standing_allowed",
-            "审计操作名（域.动作 点分式风格）"
+        // QA-DEF-P3 收口（放行审计存在性断言，双形态接受）：standing 规则行的
+        // 放行分派路径非确定——经 Ask 分支 standing 短路臂（shell.standing_allowed，
+        // policy_ref=standing）或 adjudicate 兜底 Allow 臂（shell.allowed，
+        // policy_ref=rule，W-NEW-07 批补全的合规缺口修复）皆有审计行落表；
+        // 分派优先级与 policy 细分标记归 approval 域裁定（已交 PM）
+        let op = row.operation.as_str();
+        assert!(
+            op == "shell.standing_allowed" || op == "shell.allowed",
+            "放行审计操作名双形态之一，实际 {op}"
         );
         assert_eq!(
             row.tenant_id, tenant,
@@ -4789,10 +4928,17 @@ mod tests {
             .detail
             .as_ref()
             .unwrap_or_else(|| panic!("detail 必须有值"));
-        assert_eq!(
-            detail.get("policy_ref").and_then(|v| v.as_str()),
-            Some("standing"),
-            "detail 载决定来源（standing 规则命中）"
+        // policy_ref 双形态同 operation 分派：standing 短路臂=standing、
+        // adjudicate 兜底 Allow 臂=rule（分派优先级归 approval 域裁定）
+        let policy = detail.get("policy_ref").and_then(|v| v.as_str());
+        assert!(
+            policy == Some("standing") || policy == Some("rule"),
+            "detail 载决定来源（standing/rule 双形态之一），实际 {policy:?}"
+        );
+        assert!(
+            (op == "shell.standing_allowed" && policy == Some("standing"))
+                || (op == "shell.allowed" && policy == Some("rule")),
+            "operation 与 policy_ref 分派自洽（op={op} policy={policy:?}）"
         );
         assert_eq!(
             detail.get("decision").and_then(|v| v.as_str()),

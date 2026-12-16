@@ -71,11 +71,22 @@ impl Database {
             std::env::temp_dir().join(format!("adk-test-{}.db", uuid::Uuid::now_v7().simple()));
         // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
         let path = file.to_string_lossy().replace('\\', "/");
-        let cfg = config::DatabaseSection {
-            backend: "sqlite".into(),
-            dsn: format!("sqlite:///{path}?mode=rwc"),
-        };
-        Self::connect(&cfg).await
+        let dsn = format!("sqlite:///{path}?mode=rwc");
+        // 测试形态专用：双池各自 **max=1**（生产池 4/8 的池内轮转在 WAL 下存在
+        // 「写连接 Ok 返回、他连接读快照滞后」的可见性窗口——shell_standing/
+        // 快照测试偶发「落库成功但读 0」实证）。测试夹具无并发吞吐诉求，
+        // 单连接=确定性写读，根治该家族偶发；生产池裁定不动。
+        let mut opts = sea_orm::ConnectOptions::new(dsn);
+        opts.max_connections(1).min_connections(1);
+        let write = SeaDatabase::connect(opts.clone())
+            .await
+            .map_err(|e| AppError::Database(format!("数据库连接失败（sqlite）：{e}")))?;
+        let read = SeaDatabase::connect(opts)
+            .await
+            .map_err(|e| AppError::Database(format!("数据库连接失败（sqlite）：{e}")))?;
+        apply_sqlite_pragmas(&write).await?;
+        apply_sqlite_pragmas(&read).await?;
+        Ok(Self { write, read })
     }
 }
 

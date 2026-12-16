@@ -37,6 +37,7 @@ async fn export_tenant_members_snapshot(manager: &SchemaManager<'_>) -> Result<(
         }
         row.try_get_by_index::<String>(i).unwrap_or_default()
     };
+    // 0 行=合法态（空库迁移：表存在但从未有成员）——照常导出 `# rows=0` 文件
     let mut out = format!("# rows={}\n", rows.len());
     for r in &rows {
         out.push_str(&format!(

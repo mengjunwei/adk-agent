@@ -267,12 +267,18 @@ async fn projects_migration_down_up_roundtrip() {
 /// 导出 TSV 落库文件同目录（`# rows=<n>` 头 + uuid 连字符形态），表随后退役。
 #[tokio::test]
 async fn rbac_migration_snapshots_tenant_members_before_drop() {
-    // 文件库夹具（test_sqlite = 临时目录文件形态）：快照落库文件同目录
-    let db = db_core::Database::test_sqlite()
-        .await
-        .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}"));
-    let db_file: String = db
-        .conn()
+    // 文件库夹具：**单连接形态**（sea_orm 直连，max=1）——W-NEW-07 批偶发根治：
+    // 双池门面下种子（写池连接 A）与迁移快照 SELECT（写池轮转连接 B）跨连接
+    // 可见性存在不确定性（探针实锤：probe 读 1 行、m14 内快照读 0 行、同连接
+    // tenants 计数=0——迁移连接看不到种子库作用域）；单连接即确定性写读。
+    let db_file = std::env::temp_dir().join(format!("adk-snap-{}.db", Uuid::now_v7().simple()));
+    let db_file_s = db_file.display().to_string().replace('\\', "/");
+    let conn = sea_orm::Database::connect(sea_orm::ConnectOptions::new(format!(
+        "sqlite:///{db_file_s}?mode=rwc"
+    )))
+    .await
+    .unwrap_or_else(|e| panic!("sqlite 直连失败: {e}"));
+    let db_file_list: String = conn
         .query_one_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "PRAGMA database_list".to_owned(),
@@ -281,13 +287,13 @@ async fn rbac_migration_snapshots_tenant_members_before_drop() {
         .unwrap_or_else(|e| panic!("database_list 失败: {e}"))
         .map(|r| r.try_get_by_index::<String>(2).unwrap_or_default())
         .unwrap_or_default();
-    assert!(!db_file.is_empty(), "库文件路径应可取");
-    let dir = std::path::PathBuf::from(&db_file)
+    assert!(!db_file_list.is_empty(), "库文件路径应可取");
+    let dir = std::path::PathBuf::from(&db_file_list)
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| panic!("库文件应有目录"));
     // 步进到 13（m14 之前：tenant_members 表仍在）
-    Migrator::up(db.conn(), Some(13))
+    Migrator::up(&conn, Some(13))
         .await
         .unwrap_or_else(|e| panic!("步进 13 失败: {e:?}"));
     // 播 tenants / users / roles(tenant_admin) / tenant_members 行（blob uuid 用 X'hex'）
@@ -298,8 +304,7 @@ async fn rbac_migration_snapshots_tenant_members_before_drop() {
     );
     macro_rules! exec {
         ($sql:expr) => {
-            db.conn()
-                .execute_unprepared(&$sql)
+            conn.execute_unprepared(&$sql)
                 .await
                 .unwrap_or_else(|e| panic!("播种失败: {e}"))
         };
@@ -316,8 +321,19 @@ async fn rbac_migration_snapshots_tenant_members_before_drop() {
     exec!(format!(
         "INSERT INTO tenant_members (tenant_id, user_id, role_id, created_by, created_at) VALUES (X'{tenant}', X'{user}', X'{role}', X'{user}', '2026-12-16T00:00:00Z')"
     ));
+    // 播种后计数探针（W-NEW-07 批偶发取证：区分「种子丢失」与「迁移内可见性」）
+    let pre = conn
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM tenant_members".to_owned(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("计数失败: {e}"))
+        .map(|r| r.try_get_by_index::<i64>(0).unwrap_or(0))
+        .unwrap_or(0);
+    assert_eq!(pre, 1, "播种后 m14 前 tenant_members 应恰 1 行，实际 {pre}");
     // 全量 up（m14 执行：快照 → created_by 回填 → 角色行删 → 表 DROP）
-    Migrator::up(db.conn(), None)
+    Migrator::up(&conn, None)
         .await
         .unwrap_or_else(|e| panic!("m14 失败: {e:?}"));
     let snap = dir.join("tenant_members.pre-m14.snapshot.tsv");
@@ -333,11 +349,19 @@ async fn rbac_migration_snapshots_tenant_members_before_drop() {
         &user[20..32]
     );
     assert!(text.contains(&user_hyphen), "行含连字符 uuid：{text}");
-    let left = probe_count(
-        &db,
-        "SELECT COUNT(*) FROM sqlite_master WHERE name='tenant_members'",
-    )
-    .await;
+    let left = conn
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='tenant_members'".to_owned(),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("探测失败: {e}"))
+        .map(|r| r.try_get_by_index::<i64>(0).unwrap_or(0))
+        .unwrap_or(0);
     assert_eq!(left, 0, "快照后表已退役");
     std::fs::remove_dir_all(&dir).ok();
+    drop(conn);
+    let _ = std::fs::remove_file(&db_file);
+    let _ = std::fs::remove_file(db_file.with_extension("db-wal"));
+    let _ = std::fs::remove_file(db_file.with_extension("db-shm"));
 }
