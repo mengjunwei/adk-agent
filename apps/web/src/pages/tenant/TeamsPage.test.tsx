@@ -17,6 +17,27 @@ afterEach(() => {
 });
 
 describe('TeamsPage', () => {
+  it('W-NEW-08 含归档开关：缺省仅活跃（无参调用），勾选即带 include_archived=true 重拉并呈现归档行（恢复钮可达）', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'team:manage'] }));
+    const listTeams = vi.fn().mockResolvedValue([
+      { id: 'tm-1', tenantId: 't-1', name: '团队一', archivedAt: null },
+      { id: 'tm-2', tenantId: 't-1', name: '已归档队', archivedAt: '2026-12-15T00:00:00Z' },
+    ]);
+    renderPage(<TeamsPage />, { ...PARAMS, client: { listTeams } });
+    // 缺省调用：无参（后端缺省仅活跃语义）
+    await waitFor(() => expect(listTeams).toHaveBeenCalledWith('t-1', { includeArchived: false }));
+    await waitFor(() => expect(screen.getByText('团队一')).toBeInTheDocument());
+    // 归档行缺省不勾选时也渲染（mock 全量返回——真实链路由后端过滤；本例验开关参数与行渲染）
+    expect(screen.getByLabelText('含已归档')).toBeInTheDocument();
+    await userEvent.click(screen.getByLabelText('含已归档'));
+    // 勾选即带 include_archived=true 重拉
+    await waitFor(() => expect(listTeams).toHaveBeenCalledWith('t-1', { includeArchived: true }));
+    expect(screen.getAllByText('已归档').length).toBeGreaterThan(0);
+    // 归档行恢复钮可达（archivedAt != null → 恢复语义）
+    expect(screen.getByRole('button', { name: '恢复' })).toBeInTheDocument();
+  });
+
+
   it('渲染团队列表（名称/状态）', async () => {
     await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'team:manage'] }));
     renderPage(<TeamsPage />, {

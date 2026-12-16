@@ -4,7 +4,7 @@
 // 门控：menu:teams；写操作 team:manage（scope tenant）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { Alert, Button, Form, Input, Modal, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Form, Input, Modal, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { TeamDto } from '@/api/types';
@@ -21,6 +21,8 @@ export function TeamsPage() {
   const [teams, setTeams] = useState<TeamDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
+  // W-NEW-08：含归档开关（QA 走查页间不一致——ProjectsPage 同款）
+  const [showArchived, setShowArchived] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createForm] = Form.useForm<{ name: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -32,7 +34,7 @@ export function TeamsPage() {
   const load = useCallback(() => {
     if (!tenantId) return;
     void client
-      .listTeams(tenantId)
+      .listTeams(tenantId, { includeArchived: showArchived })
       .then((rows) => {
         setLoadError(null);
         setTeams(rows);
@@ -41,7 +43,7 @@ export function TeamsPage() {
         setLoadError(e instanceof Error ? e.message : '团队列表加载失败');
         setTeams([]);
       });
-  }, [client, tenantId]);
+  }, [client, tenantId, showArchived]);
 
   useEffect(() => {
     load();
@@ -203,11 +205,22 @@ export function TeamsPage() {
             </>
           }
           right={
-            <RequirePerm code="team:manage" scope="tenant">
-              <Button type="primary" onClick={() => setCreating(true)}>
-                新建团队
-              </Button>
-            </RequirePerm>
+            <>
+              <Checkbox
+                checked={showArchived}
+                onChange={(e) => {
+                  setShowArchived(e.target.checked);
+                  pager.reset();
+                }}
+              >
+                含已归档
+              </Checkbox>
+              <RequirePerm code="team:manage" scope="tenant">
+                <Button type="primary" onClick={() => setCreating(true)}>
+                  新建团队
+                </Button>
+              </RequirePerm>
+            </>
           }
         />
         <div data-testid="data-table" className="flex-1 overflow-auto">

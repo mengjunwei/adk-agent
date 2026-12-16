@@ -322,8 +322,11 @@ export class ApiClient {
 
   // 租户域（/api/tenants/{tenantId}/...：4.4 已实现，路径同 5.1 预留）。
 
-  listTeams(tenantId: string): Promise<TeamDto[]> {
-    return this.httpFetch(`/api/tenants/${tenantId}/teams`);
+  /** 团队清单（缺省仅活跃；includeArchived=true 含归档行——W-NEW-08 契约提案，
+   * Backend 落参前旧二进制忽略该参数=等价现语义，前向安全）。 */
+  listTeams(tenantId: string, opts?: { includeArchived?: boolean }): Promise<TeamDto[]> {
+    const q = opts?.includeArchived ? '?include_archived=true' : '';
+    return this.httpFetch(`/api/tenants/${tenantId}/teams${q}`);
   }
 
   createTeam(tenantId: string, name: string): Promise<TeamDto> {
