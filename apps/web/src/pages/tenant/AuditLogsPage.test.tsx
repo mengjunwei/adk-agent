@@ -32,7 +32,7 @@ describe('AuditLogsPage（三缺页 UI · 审计日志）', () => {
     expect(screen.getByText('{"status":200,"trace_id":"7edd"}')).toBeInTheDocument();
     expect(screen.getByText('系统')).toBeInTheDocument(); // userId null → 系统
     // 缺省调用：limit=50 无过滤
-    expect(listAuditLogs).toHaveBeenCalledWith('t-1', { operation: undefined, limit: 50 });
+    expect(listAuditLogs).toHaveBeenCalledWith('t-1', { operation: undefined, limit: 200 });
   });
 
   it('operation 过滤：输入即带参重拉（游标重置）', async () => {
@@ -43,11 +43,11 @@ describe('AuditLogsPage（三缺页 UI · 审计日志）', () => {
     const input = screen.getByPlaceholderText('按操作精确过滤（如 tool.call）') as HTMLInputElement;
     await userEvent.type(input, 'tool');
     await waitFor(() =>
-      expect(listAuditLogs).toHaveBeenCalledWith('t-1', { operation: 'tool', limit: 50 }),
+      expect(listAuditLogs).toHaveBeenCalledWith('t-1', { operation: 'tool', limit: 200 }),
     );
   });
 
-  it('游标加载更多：满页出现按钮，点击透传 before=末行 createdAt 并增量追加', async () => {
+  it('统一分页（owner 终验裁定）：无「加载更多」钮，后端上限内全量进客户端 Pager', async () => {
     await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'audit:read'] }));
     const full = Array.from({ length: 50 }, (_, i) => ({
       id: `a-${i}`,
@@ -59,25 +59,18 @@ describe('AuditLogsPage（三缺页 UI · 审计日志）', () => {
       detail: null,
       ip: '',
     }));
-    const more = [{ ...full[0]!, id: 'a-more', createdAt: '2025-01-01T00:00:00Z', operation: 'op.more' }];
-    const listAuditLogs = vi.fn().mockResolvedValueOnce(full).mockResolvedValueOnce(more);
+    const listAuditLogs = vi.fn().mockResolvedValue(full);
     renderPage(<AuditLogsPage />, { ...PARAMS, client: { listAuditLogs } });
     await waitFor(() => expect(screen.getByText('op.0')).toBeInTheDocument());
-    // 满页 → 游标=末行 createdAt → 按钮出现
-    const moreBtn = screen.getByRole('button', { name: '加载更多' });
-    await userEvent.click(moreBtn);
-    // 第二次调用透传 before=末行 createdAt
-    await waitFor(() =>
-      expect(listAuditLogs).toHaveBeenLastCalledWith(
-        't-1',
-        { operation: undefined, before: full[49]!.createdAt, limit: 50 },
-      ),
-    );
-    // 增量追加（51 行——pageRows 分页只显当前页，断言计数 Tag）
-    await waitFor(() => expect(screen.getAllByText('共 51 条').length).toBeGreaterThan(0));
+    // 两套分页并存已移除：任何态都不出现「加载更多」
+    expect(screen.queryByText('加载更多')).toBeNull();
+    // 客户端 Pager 在（与其他管理页同款页码分页）
+    expect(document.querySelector('.ant-pagination')).not.toBeNull();
+    // 拉满上限语义：limit=200
+    expect(listAuditLogs).toHaveBeenCalledWith('t-1', { operation: undefined, limit: 200 });
   });
 
-  it('未满页：游标 null 无加载更多按钮', async () => {
+  it('未满页：同样无加载更多按钮', async () => {
     await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'audit:read'] }));
     renderPage(<AuditLogsPage />, {
       ...PARAMS,

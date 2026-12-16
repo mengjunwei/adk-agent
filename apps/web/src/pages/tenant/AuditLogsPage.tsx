@@ -1,7 +1,8 @@
-// 审计日志（三缺页 UI 之一）：只读检索列表——userId/operation 过滤 + before 游标
-// 「加载更多」（createdAt 兼作游标，增量追加）+ Table（时间/操作/资源/用户/详情/IP）。
+// 审计日志（三缺页 UI 之一）：只读检索列表——userId/operation 过滤 + Table
+// （时间/操作/资源/用户/详情/IP）。分页=全应用统一形态（拉满后端上限 200 条进
+// useClientPage 客户端分页，页码 20/页可调——owner 终验裁定移除「加载更多」
+// 双分页并存；后端游标接口无 offset 跳页，>200 条历史仅头部可见为 V1 已知边界）。
 // audit feature 未装配节点 GET 404 → 降级空态提示（非缺陷）。门控：audit:read。
-// 骨架同管理页款（Toolbar+Table+EmptyState+Pager），密度对齐 cortex。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { Alert, Input, Table, Tag } from 'antd';
@@ -14,7 +15,7 @@ import { EmptyState } from '@/components/EmptyState';
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { formatTime } from '@/utils/format';
 
-const PAGE_LIMIT = 50;
+const PAGE_LIMIT = 200; // 后端上限 min(200)——一次拉满进客户端分页
 
 export function AuditLogsPage() {
   const client = useApi();
@@ -26,10 +27,6 @@ export function AuditLogsPage() {
   const [keyword, setKeyword] = useState('');
   // operation 过滤（后端精确匹配参数；输入即过滤，加载更多透传）
   const [operationFilter, setOperationFilter] = useState('');
-  // 增量游标（本页末行 createdAt；null=无更多）
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
-
   const load = useCallback(() => {
     if (!tenantId) return;
     void client
@@ -41,7 +38,6 @@ export function AuditLogsPage() {
         setLoadError(null);
         setNotAvailable(false);
         setRows(items);
-        setCursor(items.length >= PAGE_LIMIT ? (items[items.length - 1]?.createdAt ?? null) : null);
       })
       .catch((e: unknown) => {
         // 404 = audit feature 未装配（本节点无检索面）：降级提示而非错误横幅
@@ -58,23 +54,6 @@ export function AuditLogsPage() {
   useEffect(() => {
     load();
   }, [load]);
-
-  const loadMore = useCallback(() => {
-    if (!tenantId || cursor == null || loadingMore) return;
-    setLoadingMore(true);
-    void client
-      .listAuditLogs(tenantId, {
-        operation: operationFilter.trim() || undefined,
-        before: cursor,
-        limit: PAGE_LIMIT,
-      })
-      .then((items) => {
-        setRows((prev) => [...(prev ?? []), ...items]);
-        setCursor(items.length >= PAGE_LIMIT ? (items[items.length - 1]?.createdAt ?? null) : null);
-      })
-      .catch(() => setCursor(null))
-      .finally(() => setLoadingMore(false));
-  }, [client, tenantId, cursor, loadingMore, operationFilter]);
 
   const filtered = useMemo(() => {
     const list = rows ?? [];
@@ -191,7 +170,7 @@ export function AuditLogsPage() {
           }
           right={
             <RequirePerm code="audit:read" scope="tenant">
-              <span className="text-xs text-[var(--muted)]">只读；增量游标按时间倒序翻页</span>
+              <span className="text-xs text-[var(--muted)]">只读；按时间倒序，近 200 条内检索</span>
             </RequirePerm>
           }
         />
@@ -227,11 +206,6 @@ export function AuditLogsPage() {
             }}
           />
         </div>
-        {cursor != null && !keyword ? (
-          <button type="button" className="sb-more hide-c" disabled={loadingMore} onClick={loadMore}>
-            {loadingMore ? '加载中…' : '加载更多'}
-          </button>
-        ) : null}
         <Pager pager={pager} />
       </main>
     </div>
