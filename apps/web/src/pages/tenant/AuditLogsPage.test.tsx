@@ -10,7 +10,7 @@ import { tokenStore } from '@/auth/tokenStore';
 const PARAMS = { path: '/tenants/:tenantId/audit-logs', route: '/tenants/t-1/audit-logs' };
 
 const ROWS = [
-  { id: 'a-1', createdAt: '2026-12-16T01:00:00Z', userId: 'u-1', operation: 'tool.call', resourceType: 'tool', resourceId: 'tl-1', detail: '调用文件工具', ip: '127.0.0.1' },
+  { id: 'a-1', createdAt: '2026-12-16T01:00:00Z', userId: 'u-1', operation: 'tool.call', resourceType: 'tool', resourceId: 'tl-1', detail: { status: 200, trace_id: "7edd" }, ip: "127.0.0.1" },
   { id: 'a-2', createdAt: '2026-12-16T00:30:00Z', userId: null, operation: 'governance.freeze', resourceType: 'session', resourceId: 's-9', detail: null, ip: '' },
 ];
 
@@ -29,7 +29,7 @@ describe('AuditLogsPage（三缺页 UI · 审计日志）', () => {
     renderPage(<AuditLogsPage />, { ...PARAMS, client: { listAuditLogs } });
     await waitFor(() => expect(screen.getByText('tool.call')).toBeInTheDocument());
     expect(screen.getByText('governance.freeze')).toBeInTheDocument();
-    expect(screen.getByText('调用文件工具')).toBeInTheDocument();
+    expect(screen.getByText('{"status":200,"trace_id":"7edd"}')).toBeInTheDocument();
     expect(screen.getByText('系统')).toBeInTheDocument(); // userId null → 系统
     // 缺省调用：limit=50 无过滤
     expect(listAuditLogs).toHaveBeenCalledWith('t-1', { operation: undefined, limit: 50 });
@@ -95,7 +95,7 @@ describe('AuditLogsPage（三缺页 UI · 审计日志）', () => {
     });
     await waitFor(() => expect(screen.getByText('tool.call')).toBeInTheDocument());
     const input = screen.getByPlaceholderText('搜索操作、资源、详情或 IP…') as HTMLInputElement;
-    await userEvent.type(input, '文件工具');
+    await userEvent.type(input, '7edd'); // detail stringify 后命中（对象 JsonValue 模糊链）
     expect(screen.getByText('tool.call')).toBeInTheDocument();
     expect(screen.queryByText('governance.freeze')).toBeNull();
   });

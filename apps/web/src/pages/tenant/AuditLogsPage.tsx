@@ -86,7 +86,7 @@ export function AuditLogsPage() {
         r.operation.toLowerCase().includes(k) ||
         r.resourceType.toLowerCase().includes(k) ||
         (r.resourceId ?? '').toLowerCase().includes(k) ||
-        (r.detail ?? '').toLowerCase().includes(k) ||
+        (typeof r.detail === 'string' ? r.detail : r.detail != null ? JSON.stringify(r.detail) : '').toLowerCase().includes(k) ||
         r.ip.toLowerCase().includes(k) ||
         (r.userId ?? '').toLowerCase().includes(k),
     );
@@ -130,7 +130,12 @@ export function AuditLogsPage() {
       title: '详情',
       dataIndex: 'detail',
       ellipsis: { showTitle: true },
-      render: (_, r) => <span className="cell-muted truncate text-[13px]">{r.detail ?? '—'}</span>,
+      // detail 实测为 JsonValue（对象 {status,trace_id}）——直接渲染对象会崩 React 整树（owner 终验白屏实证）
+      render: (_, r) => (
+        <span className="cell-muted truncate text-[13px]">
+          {r.detail == null ? '—' : typeof r.detail === 'string' ? r.detail : JSON.stringify(r.detail)}
+        </span>
+      ),
     },
     {
       title: 'IP',
