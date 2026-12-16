@@ -200,8 +200,9 @@ describe('RolesPage', () => {
     await userEvent.click(screen.getAllByRole('button', { name: '新建角色' })[0]!);
     await userEvent.type(screen.getByLabelText('角色代码'), 'dup-test-2');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
-    // pattern 校验拦截：无请求 + 字段级错误提示
+    // pattern 校验拦截：无请求 + 字段级错误提示 + toast 提醒（W-NEW-14 静默观感收口）
     expect(await screen.findByText(/只能由小写字母、数字、下划线组成/)).toBeInTheDocument();
+    expect(await screen.findByText('表单校验未通过，请检查标红字段')).toBeInTheDocument();
     expect(createRole).not.toHaveBeenCalled();
   });
 });

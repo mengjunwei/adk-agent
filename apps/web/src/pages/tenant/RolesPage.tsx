@@ -351,7 +351,16 @@ export function RolesPage() {
           </Button>
         }
       >
-        <Form form={createForm} layout="vertical" onFinish={submitCreate}>
+        <Form
+            form={createForm}
+            layout="vertical"
+            onFinish={submitCreate}
+            onFinishFailed={() => {
+              // W-NEW-09/14 收口：校验拒绝（如 code pattern）原为「静默失败」观感——
+              // 权限树长弹窗里字段红字视觉不显眼，补 toast 提醒（与供应商页反馈模式对齐）
+              msg.warning('表单校验未通过，请检查标红字段');
+            }}
+          >
           {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
           <div className="grid grid-cols-2 gap-4">
             <Form.Item label="角色代码" name="code" rules={[{ required: true, whitespace: true, message: '角色代码必填' }, { pattern: /^[a-z0-9_]{1,64}$/, message: '角色 code 只能由小写字母、数字、下划线组成（1-64 位）' }]} extra="标识符（小写字母/数字/下划线，1-64 位），如 reviewer。">
