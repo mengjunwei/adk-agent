@@ -283,9 +283,14 @@ impl AuthService {
             .filter(db_entities::users::Column::DeletedAt.is_null())
             .limit(limit);
         if let Some(q) = q.map(str::trim).filter(|s| !s.is_empty()) {
-            query = query
-                .filter(db_entities::users::Column::Username.contains(q))
-                .filter(db_entities::users::Column::DisplayName.contains(q));
+            // OR 语义（W-NEW-11/12 收口）：username 或 displayName 任一 contains
+            // 即命中（原 AND：长关键词含于 username 但非 displayName 子串时恒空
+            // ——候选源「搜不到全局新账号」的产品根因）
+            query = query.filter(
+                sea_orm::Condition::any()
+                    .add(db_entities::users::Column::Username.contains(q))
+                    .add(db_entities::users::Column::DisplayName.contains(q)),
+            );
         }
         query.all(self.db.conn()).await.map_err(db_err)
     }

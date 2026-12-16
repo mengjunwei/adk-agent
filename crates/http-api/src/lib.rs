@@ -257,6 +257,10 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             get(routes::tenant::list_tenant_members),
         )
         .route(
+            "/api/tenants/{tenant_id}/directory-users",
+            get(routes::tenant::search_users),
+        )
+        .route(
             "/api/tenants/{tenant_id}/roles",
             get(routes::tenant::list_roles).post(routes::tenant::create_role),
         )

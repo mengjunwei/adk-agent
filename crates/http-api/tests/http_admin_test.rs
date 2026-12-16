@@ -875,3 +875,100 @@ async fn validation_rejects_empty_pattern_tool_and_display_name() {
         "displayName 空串必须拒绝"
     );
 }
+
+/// W-NEW-12 回归（PM 派单双断言）：账号页建号一步化入首租户默认团队——
+/// ① 新账号 /api/auth/me 的 tenants ≥1（建号即归属，无归属态消灭）；
+/// ② TeamMembers 候选源（directory-users）含全局新账号。
+#[tokio::test]
+async fn create_user_onboards_into_first_tenant_and_directory() {
+    let (app, tenant, _) = app().await;
+    let t = login_token(&app).await;
+    let uname = format!("w12-user-{}", uuid::Uuid::now_v7().simple());
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/platform/users",
+            Some(&t),
+            r#"{"username":"__U__","password":"pw123456","displayName":"W12"}"#
+                .replace("__U__", &uname),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "建号 200");
+    let json = body_json(resp, 65536).await;
+    let uid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    assert!(!uid.is_empty(), "回执带账号 id：{json}");
+
+    // ① 新账号视角 me：tenants ≥1（一步化归属派生；真实登录取 token）
+    let body_w12 = r#"{"username":"__U__","password":"pw123456"}"#.replace("__U__", &uname);
+    let login_resp = send(
+        &app,
+        json_req(Method::POST, "/api/auth/login", None, body_w12),
+    )
+    .await;
+    assert_eq!(login_resp.status(), StatusCode::OK, "新账号登录 200");
+    let login_json = body_json(login_resp, 65536).await;
+    let t2 = login_json["data"]["accessToken"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !t2.is_empty(),
+        "登录应签发 accessToken：{}",
+        serde_json::to_string(&login_json).unwrap_or_default()
+    );
+    let t2 = format!("Bearer {t2}"); // json_req/empty_req 直放 header——需 RFC6750 scheme 前缀
+    let resp = send(&app, empty_req(Method::GET, "/api/auth/me", Some(&t2))).await;
+    assert_eq!(resp.status(), StatusCode::OK, "me 200");
+    let json = body_json(resp, 65536).await;
+    let tenants_n = json["data"]["tenants"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert!(
+        tenants_n >= 1,
+        "一步化：新账号 me tenants ≥1，实际 {tenants_n}：{json}"
+    );
+
+    // ② 候选源含全局新账号（TeamMembersPage UserSelector 远程搜索契约）
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/tenants/{tenant}/directory-users?q={uname}&limit=20"),
+            Some(&t),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "目录搜索 200");
+    let json = body_json(resp, 65536).await;
+    let names: Vec<String> = json["data"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter_map(|r| r["username"].as_str().map(|x| x.to_string()))
+        .collect();
+    // 无 q 全目录对照（区分「LIKE 失配」与「目录作用域空」）
+    let resp_all = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/tenants/{tenant}/directory-users"),
+            Some(&t),
+        ),
+    )
+    .await;
+    let json_all = body_json(resp_all, 65536).await;
+    let names_all: Vec<String> = json_all["data"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter_map(|r| r["username"].as_str().map(|x| x.to_string()))
+        .collect();
+    let code_all = json_all["code"].to_string();
+    assert!(
+        names.iter().any(|n| n == &uname),
+        "候选源含全局新账号：q 目录 {names:?}；全目录 code={code_all} 名单 {names_all:?}"
+    );
+}

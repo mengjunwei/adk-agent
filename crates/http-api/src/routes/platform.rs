@@ -170,7 +170,28 @@ pub async fn create_user(
         )
         .await
     {
-        Ok(id) => ok_json(serde_json::json!({ "id": id.to_string() })),
+        Ok(id) => {
+            // W-NEW-12（PM 派单，CLI user_add 语义对齐）：账号页建号一步化入首
+            // 租户默认团队——建号即归属，消灭「无归属→候选源搜不到→永久无归属」
+            // 死锁链。首租户缺席（首启前）静默跳过；归属失败不回滚建号（账号
+            // 主体已成立，补挂团队为幂等后续操作）。
+            let tenants = state.tenant_team.list_tenants().await.unwrap_or_default();
+            if let Some(first) = tenants.first()
+                && let Ok(team) = state.tenant_team.default_team_of(first.id).await
+                && let Some(role) = state
+                    .tenant_team
+                    .list_roles(first.id, None)
+                    .await
+                    .ok()
+                    .and_then(|rs| rs.into_iter().find(|r| r.code == authz::perms::TEAM_MEMBER))
+            {
+                let _ = state
+                    .tenant_team
+                    .add_team_member(team, id, role.id, _p.user_id)
+                    .await;
+            }
+            ok_json(serde_json::json!({ "id": id.to_string() }))
+        }
         Err(e) => org_err(e),
     }
 }

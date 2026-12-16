@@ -361,6 +361,64 @@ async fn tenant_create_without_admin_bootstraps_operator() {
     assert_eq!(status, StatusCode::OK, "创建者建团队 200：{body}");
 }
 
+/// W-NEW-11：租户域全局用户目录搜索（UserSelector 候选源）——挂成员权门控、
+/// q 关键词（username/displayName contains）、最小投影、停用号过滤。
+#[tokio::test]
+async fn directory_users_search_contract() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    // 造一个可搜账号（active）
+    let _ = org.add_account("dir-target").await;
+    // q 关键词命中：最小投影（id/username/displayName）
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/tenants/{}/directory-users?q=dir-target&limit=20",
+            org.tenant
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "目录搜索 200：{body}");
+    let rows = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data：{body}"));
+    assert!(
+        rows.iter()
+            .any(|r| r["username"].as_str() == Some("dir-target")),
+        "关键词命中目录行：{body}"
+    );
+    let row = rows
+        .iter()
+        .find(|r| r["username"].as_str() == Some("dir-target"))
+        .unwrap_or_else(|| panic!("目录行"));
+    assert!(
+        !row["id"].as_str().unwrap_or_default().is_empty()
+            && !row["displayName"].as_str().unwrap_or_default().is_empty(),
+        "最小投影字段：{row}"
+    );
+    // 未命中：空数组
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/tenants/{}/directory-users?q=absent-nobody",
+            org.tenant
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["data"].as_array().unwrap_or(&vec![]).is_empty(),
+        "未命中空数组：{body}"
+    );
+}
+
 fn teams_url_of(tenant_id: String) -> String {
     format!("/api/tenants/{}/teams", tenant_id)
 }

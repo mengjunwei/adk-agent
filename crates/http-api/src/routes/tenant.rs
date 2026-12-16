@@ -305,3 +305,44 @@ pub async fn perm_tree(
         Err(e) => error_response(crate::routes::db_err(e), &new_trace_id()),
     }
 }
+
+// ---- 全局用户远程搜索（W-NEW-11：TeamMembersPage UserSelector 候选源——
+// 一步化语义的 UI 闭环：搜到即拉入团队）----
+
+#[derive(serde::Deserialize)]
+pub struct UserSearchQuery {
+    /// 关键词：username/displayName 双字段 contains（复用 auth::list_accounts）。
+    #[serde(default)]
+    pub q: Option<String>,
+    /// 上限（默认 20，封顶 50——远程搜索分页由前端输入收敛）。
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+/// 全局用户远程搜索（挂成员权门控）：TeamMembersPage UserSelector 候选源——
+/// 一步化语义（add_team_member 直拉全局账号入团队）的 UI 闭环。投影最小化
+/// （id/username/displayName——不含平台管理员标记/账号状态等管理面字段）。
+pub async fn search_users(
+    State(state): State<AppState>,
+    ctx: TenantCtx,
+    axum::extract::Query(q): axum::extract::Query<UserSearchQuery>,
+) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE_MEMBERS) {
+        return resp;
+    }
+    let limit = q.limit.unwrap_or(20).min(50);
+    match state.auth.list_accounts(q.q.as_deref(), limit).await {
+        Ok(rows) => ok_json(
+            rows.iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id.to_string(),
+                        "username": m.username,
+                        "displayName": m.display_name,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Err(e) => org_err(e),
+    }
+}
