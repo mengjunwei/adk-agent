@@ -115,12 +115,15 @@ impl ModelSource for DbModelSource {
             .await
             .map_err(db_err)?;
         let Some(provider) = provider.filter(|p| p.tenant_id == tenant_id) else {
-            return Err(AppError::Invalid(format!(
+            // 4301 归位（QA-DEF-P2-14：模型解析域错误不再走 1001 参数段）——
+            // ModelUnavailable 经映射层产出「模型不可用：{点名文案}」直达用户面
+            return Err(AppError::ModelUnavailable(format!(
                 "绑定供应商不存在或已删除（providerId 悬挂）：{provider_id}——请在会话设置中重选供应商"
             )));
         };
         if !provider.enabled {
-            return Err(AppError::Invalid(format!(
+            // 4301 归位（同上：run 时解析阻断=模型不可用域）
+            return Err(AppError::ModelUnavailable(format!(
                 "供应商 \"{}\" 已停用：请更换供应商或联系管理员启用",
                 provider.name
             )));

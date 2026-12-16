@@ -367,13 +367,20 @@ impl AgentService {
         // (team_id, tenant_id)——聚合工具集与 skill 指令块字符数随团队变化。
         let team_tools = self.deps().tools.tools_for(team_id, tenant_id).await?;
         // 模型三级解析（请求级 → 会话级 → 全局默认；全链路租户维度）
-        // 失败归 4301 MODEL_UNAVAILABLE（审查 I4-1：契约要求模型解析失败精确归位）
+        // 失败归 4301 MODEL_UNAVAILABLE（审查 I4-1）——**内层点名文案保留**：
+        // db_source 的「绑定供应商不存在或已删除…请重选」等不得被固定文案吞掉
+        // （W-NEW-07：|_| 销毁内层曾致错误条退化为天书「模型不可用」）
         let resolved = self
             .deps()
             .resolver
             .resolve(tenant_id, input.model_override, session_id)
             .await
-            .map_err(|_| AppError::ModelUnavailable("无可用模型".into()))?;
+            .map_err(|e| match e {
+                // 解析域错误（4301/1001 两形态）统一归位 4301 并携带内层文案
+                AppError::ModelUnavailable(m) => AppError::ModelUnavailable(m),
+                AppError::Invalid(m) => AppError::ModelUnavailable(m),
+                other => other,
+            })?;
         // provider 构造（test-support 下 mock 优先；失败同样归 4301）
         let llm = llm::ProviderFactory::build(&resolved)
             .map_err(|_| AppError::ModelUnavailable("模型不可用".into()))?;

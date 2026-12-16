@@ -433,12 +433,17 @@ async fn deleted_provider_session_errors_with_reselect_hint() {
         None,
     )
     .await;
-    let msg = source
+    let err = source
         .session_model(tenant, sid)
         .await
         .err()
-        .map(|e| format!("{e}"))
         .unwrap_or_else(|| panic!("悬空供应商绑定必须显式报错（不静默降级列 model_id）"));
+    // W-NEW-07 收口：变体归 4301 ModelUnavailable（不再走 1001 参数段）——
+    // 映射层据此产出「模型不可用：{点名文案}」直达用户面
+    let msg = match &err {
+        util::AppError::ModelUnavailable(m) => m.clone(),
+        other => panic!("悬空面必须 ModelUnavailable，实际 {other:?}"),
+    };
     assert!(
         msg.contains("已删除") && msg.contains("重选供应商"),
         "错误点名「已删除」与「请重选」：{msg}"

@@ -47,11 +47,32 @@ pub struct CreateTeamBody {
     pub name: String,
 }
 
-pub async fn list_teams(State(state): State<AppState>, ctx: TenantCtx) -> Response {
+#[derive(serde::Deserialize)]
+pub struct ListTeamsQuery {
+    /// W-NEW-08：缺省/false 仅活跃团队（现语义）；true 含归档行（恢复操作需见）。
+    /// 双形态皆收：snake_case 主形态（契约文档）+ camelCase alias（projects 端
+    /// `includeArchived` 实际先例——前端两 mock 形态皆兼容）。
+    #[serde(default, alias = "includeArchived")]
+    pub include_archived: Option<bool>,
+}
+
+pub async fn list_teams(
+    State(state): State<AppState>,
+    ctx: TenantCtx,
+    axum::extract::Query(q): axum::extract::Query<ListTeamsQuery>,
+) -> Response {
     if let Err(resp) = ctx.require(authz::perms::TEAM_MANAGE) {
         return resp;
     }
-    match state.tenant_team.list_teams(ctx.tenant_id).await {
+    let rows = if q.include_archived.unwrap_or(false) {
+        state
+            .tenant_team
+            .list_teams_with_archived(ctx.tenant_id)
+            .await
+    } else {
+        state.tenant_team.list_teams(ctx.tenant_id).await
+    };
+    match rows {
         Ok(rows) => ok_json(
             rows.into_iter()
                 .map(|m| {

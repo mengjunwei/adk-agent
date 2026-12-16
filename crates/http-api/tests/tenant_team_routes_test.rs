@@ -393,6 +393,98 @@ async fn me_returns_full_context_with_derived_perms() {
     }
 }
 
+/// W-NEW-08：teams 列表 `?include_archived=true` 契约——缺省仅活跃；true 含
+/// 归档行；恢复（PATCH archived:false）后回活跃列表。
+#[tokio::test]
+async fn list_teams_include_archived_contract() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    let teams_url = format!("/api/tenants/{}/teams", org.tenant);
+    // 建第二团队并归档
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &teams_url,
+        Some(&token),
+        Some(serde_json::json!({ "name": "归档演练组" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建团队 200：{body}");
+    let team_id = body["data"]["id"].as_str().unwrap_or_default().to_string();
+    let (status, body) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/tenants/{}/teams/{}", org.tenant, team_id),
+        Some(&token),
+        Some(serde_json::json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "归档 200：{body}");
+    let names = |b: &serde_json::Value| -> Vec<String> {
+        b["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("data：{b}"))
+            .iter()
+            .filter_map(|m| m["name"].as_str().map(|s| s.to_string()))
+            .collect()
+    };
+    // 缺省：仅活跃，无归档行
+    let (status, body) = send(&app, Method::GET, &teams_url, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ns = names(&body);
+    assert!(
+        !ns.iter().any(|n| n == "归档演练组"),
+        "缺省列表不含归档行：{body}"
+    );
+    // true：含归档行（archivedAt 非空照发）
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("{teams_url}?include_archived=true"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "include_archived 200：{body}");
+    let ns = names(&body);
+    assert!(
+        ns.iter().any(|n| n == "归档演练组"),
+        "true 含归档行：{body}"
+    );
+    // camelCase alias 对照（projects includeArchived 先例形态）
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("{teams_url}?includeArchived=true"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "alias 200：{body}");
+    assert!(
+        names(&body).iter().any(|n| n == "归档演练组"),
+        "camelCase alias 同效：{body}"
+    );
+    // 恢复后回活跃列表
+    let (status, body) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/tenants/{}/teams/{}", org.tenant, team_id),
+        Some(&token),
+        Some(serde_json::json!({ "archived": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "恢复 200：{body}");
+    let (status, body) = send(&app, Method::GET, &teams_url, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ns = names(&body);
+    assert!(
+        ns.iter().any(|n| n == "归档演练组"),
+        "恢复后回活跃列表：{body}"
+    );
+}
+
 /// 局外人访问团队端点 404（非成员且无团队级码——防探测与不存在同形）。
 #[tokio::test]
 async fn outsider_gets_404_on_team_endpoints() {

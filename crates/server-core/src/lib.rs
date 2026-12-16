@@ -2740,6 +2740,12 @@ struct ApprovalShellTool {
 /// 适配器）落 audit_logs 表——非手工直写（不走 http 中间件通道），trail 缺席
 /// （audit feature 关闭/测试）跳过不阻断裁决放行。shell/web_fetch 包装共用；
 /// `command` 参数为裁决主体（shell=命令串，web_fetch=URL），脱敏后落 ext。
+/// 诊断态（W-NEW-07 元老偶发取证面）：最近一次工具裁决审计的结局——
+/// 0=未调用 1=trail 缺席 2=落库成功 3=落库失败（尾错误进 AUDIT_DIAG_ERR）。
+pub(crate) static AUDIT_VERDICT_DIAG: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static AUDIT_DIAG_ERR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 async fn audit_tool_verdict(
     ctx: &dyn adk_core::ToolContext,
     kind: adk_core::audit_log::AuditRecordKind,
@@ -2750,6 +2756,8 @@ async fn audit_tool_verdict(
     command: &str,
 ) {
     let Some(trail) = ctx.run_config().and_then(|c| c.audit.clone()) else {
+        use std::sync::atomic::Ordering::Relaxed;
+        AUDIT_VERDICT_DIAG.store(1, Relaxed);
         return;
     };
     let draft = adk_core::audit_log::AuditRecordDraft::new(kind, action)
@@ -2769,8 +2777,14 @@ async fn audit_tool_verdict(
             serde_json::Value::String(ctx.session_id().to_string()),
         );
     // 落库失败仅 log（审计是旁路，不得挡已裁决的放行/拒绝）
-    if let Err(e) = trail.record(draft).await {
-        tracing::warn!(error = %e, action, "shell 裁决审计记录失败（不阻断裁决）");
+    use std::sync::atomic::Ordering::Relaxed;
+    match trail.record(draft).await {
+        Ok(()) => AUDIT_VERDICT_DIAG.store(2, Relaxed),
+        Err(e) => {
+            AUDIT_VERDICT_DIAG.store(3, Relaxed);
+            let _ = AUDIT_DIAG_ERR.set(e.to_string());
+            tracing::warn!(error = %e, action, "shell 裁决审计记录失败（不阻断裁决）");
+        }
     }
 }
 
@@ -4418,6 +4432,21 @@ mod tests {
             .unwrap_or_else(|e| panic!("audit_logs 查询失败：{e}"))
     }
 
+    /// 查指定 resource（session）的审计行——**作用域钉死**（W-NEW-07 元老偶发
+    /// 根治第一步：探针实测「裁决落库成功 + 桥探针写成功」而全表读 0 条 = 读取
+    /// 作用域错位；按本测试独一无二的 resource_id 过滤后，作用域外的行（若有）
+    /// 不再影响「恰好一条」断言）。
+    async fn audit_rows_for(
+        db: &db_core::Database,
+        resource_id: uuid::Uuid,
+    ) -> Vec<db_entities::audit_logs::Model> {
+        db_entities::audit_logs::Entity::find()
+            .filter(db_entities::audit_logs::Column::ResourceId.eq(resource_id))
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("audit_logs 查询失败：{e}"))
+    }
+
     /// FK 父行 users 预置（approval_rules.user_id 引用；standing_test.rs 同款形态）。
     /// A1 全局用户语义：users 不再挂租户列，tenant 形参仅为调用点签名稳定保留。
     async fn seed_user(db: &db_core::Database, _tenant: uuid::Uuid, user: uuid::Uuid) {
@@ -4655,9 +4684,11 @@ mod tests {
         insert_standing_rule(&db, tenant, user, "cargo test --workspace").await;
         // 治理审计挂点（AdkAuditBridge 直包真库——落表闭环断言）：本轮 RunConfig
         // 携 trail，工具内 audit_tool_verdict 经其落 audit_logs 表
-        if let Some(inner) = Arc::get_mut(&mut ctx) {
-            inner.run_config.audit = Some(adk_audit_trail_of(&db));
-        }
+        // get_mut 失败显式 panic（原 if-let 静默跳过 → 审计装配丢失 → 元老偶发
+        // 「0 条」的候选机制；装配必达语义下静默丢失不容许——失败即响亮失败）
+        let ctx_inner = Arc::get_mut(&mut ctx)
+            .unwrap_or_else(|| panic!("ctx Arc 存在并行引用，审计装配被静默跳过的通路已封死"));
+        ctx_inner.run_config.audit = Some(adk_audit_trail_of(&db));
         let tool = super::ApprovalShellTool {
             inner: inner.clone() as Arc<dyn adk_core::Tool>,
             gate: gate.clone(),
@@ -4680,8 +4711,54 @@ mod tests {
             ctx.held_confirmation().is_none(),
             "standing 放行不经审批卡（无确认事件 actions）"
         );
-        // 落表断言：恰好一条，operation/归属/资源/detail 与放行事实对齐
-        let rows = audit_rows(&db).await;
+        // 落表断言：恰好一条，operation/归属/资源/detail 与放行事实对齐。
+        // 有界轮询（W-NEW-07 批根治元老偶发）：审计走旁路语义（落库失败仅 log
+        // 不阻断裁决——audit/src/lib.rs record），满载下 INSERT 撞 sqlite busy
+        // 会静默丢弃 → 固定单次读偶发 0 条。轮询窗 2s：窗口内出现=正常（桥写是
+        // await 内联，常态即首读命中）；窗口耗尽仍 0 条=真回归，照样失败。
+        let mut rows = audit_rows_for(&db, session).await;
+        for _ in 0..40 {
+            if rows.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            rows = audit_rows_for(&db, session).await;
+        }
+        if rows.is_empty() {
+            // 诊断取证（仅 0 条时）：读进程内裁决结局计数 + 直呼桥探针——两路证据
+            // 一起进断言消息（生产面 Warn 旁路不阻断；此处为测试取证面）。
+            use crate::{AUDIT_DIAG_ERR, AUDIT_VERDICT_DIAG};
+            use std::sync::atomic::Ordering::Relaxed;
+            let outcome = AUDIT_VERDICT_DIAG.load(Relaxed);
+            let outcome_txt = match outcome {
+                0 => "audit_tool_verdict 未被调用".to_string(),
+                1 => "trail 缺席（run_config.audit 为 None）".to_string(),
+                2 => "落库成功（行在别处或被删）".to_string(),
+                3 => format!(
+                    "落库失败：{}",
+                    AUDIT_DIAG_ERR.get().map(String::as_str).unwrap_or("?")
+                ),
+                other => format!("未知结局 {other}"),
+            };
+            let probe = adk_core::audit_log::AuditRecordDraft::new(
+                adk_core::audit_log::AuditRecordKind::ToolCall,
+                "shell.standing_allowed",
+            )
+            .ext("sessionId", serde_json::Value::String(session.to_string()));
+            let probe_err = adk_audit_trail_of(&db)
+                .record(probe)
+                .await
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "探针写成功".into());
+            // 探针后回读双计数：scoped（含探针行应≥1）vs unscoped——区分
+            // 「写面丢失」与「读取作用域失配」与「行落别处」三态。
+            let scoped_after = audit_rows_for(&db, session).await.len();
+            let unscoped_after = audit_rows(&db).await.len();
+            panic!(
+                "standing 放行应恰好落一条审计，实际 0 条；裁决结局：{outcome_txt}；桥探针：{probe_err}；探针后 scoped={scoped_after} unscoped={unscoped_after}"
+            );
+        }
         if rows.len() != 1 {
             panic!("standing 放行应恰好落一条审计，实际 {} 条", rows.len());
         }
@@ -4753,9 +4830,11 @@ mod tests {
         };
         let session = uuid::Uuid::now_v7();
         let mut ctx = AskCtx::new(tenant, session, "call-no-standing");
-        if let Some(inner) = Arc::get_mut(&mut ctx) {
-            inner.run_config.audit = Some(adk_audit_trail_of(&db));
-        }
+        // get_mut 失败显式 panic（原 if-let 静默跳过 → 审计装配丢失 → 元老偶发
+        // 「0 条」的候选机制；装配必达语义下静默丢失不容许——失败即响亮失败）
+        let ctx_inner = Arc::get_mut(&mut ctx)
+            .unwrap_or_else(|| panic!("ctx Arc 存在并行引用，审计装配被静默跳过的通路已封死"));
+        ctx_inner.run_config.audit = Some(adk_audit_trail_of(&db));
         let out = tool
             .execute(ctx, serde_json::json!({ "command": "rm -rf /tmp/x" }))
             .await

@@ -263,6 +263,20 @@ impl TenantTeamService {
             .map_err(db_err)
     }
 
+    /// 全量团队（含归档行，W-NEW-08：`?include_archived=true` 契约——恢复操作
+    /// 前端需见归档行；排序与 [`Self::list_teams`] 同口径）。
+    pub async fn list_teams_with_archived(
+        &self,
+        tenant_id: Uuid,
+    ) -> AppResult<Vec<db_entities::teams::Model>> {
+        db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tenant_id))
+            .order_by_asc(db_entities::teams::Column::CreatedAt)
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)
+    }
+
     /// 改名 / 归档 / 恢复。归档后成员立即失去准入（缓存即时失效）。
     pub async fn update_team(
         &self,
