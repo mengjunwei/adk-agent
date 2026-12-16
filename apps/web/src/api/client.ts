@@ -11,6 +11,7 @@ import type {
   McpServerUpsert,
   ApprovalRuleRow,
   AuditLogRow,
+  DirectoryUserRow,
   MemberDto,
   ScheduleRow,
   ShellRuleRow,
@@ -414,6 +415,19 @@ export class ApiClient {
 
   deleteSchedule(tenantId: string, id: string): Promise<void> {
     return this.httpFetch(`/api/tenants/${tenantId}/schedules/${id}`, { method: 'DELETE', json: {} });
+  }
+
+  /** 全平台用户目录搜索（W-NEW-11 邀请一步化 UI 闭环：租户管理员搜全局新账号
+   * 拉入团队；q=username/displayName OR contains，disabled 停用号不出候选；
+   * limit 缺省 20 封顶 50。门控 team:manage_members）。 */
+  listDirectoryUsers(
+    tenantId: string,
+    opts?: { q?: string; limit?: number },
+  ): Promise<DirectoryUserRow[]> {
+    const qs = new URLSearchParams();
+    if (opts?.q) qs.set('q', opts.q);
+    qs.set('limit', String(opts?.limit ?? 20));
+    return this.httpFetch(`/api/tenants/${tenantId}/directory-users?${qs.toString()}`);
   }
 
   /** 审计日志检索（audit feature；只读游标翻页——createdAt 兼作 before 游标；

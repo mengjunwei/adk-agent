@@ -3,7 +3,7 @@
 // 门控：menu:team_members；写操作 team:manage_members（scope team）。
 // 4705 团队成员必须是租户成员——服务端消息透出。
 // 批5-1 表单内原生 select 保留（批5-2 随 Form 迁移换 antd Select）。
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -136,27 +136,42 @@ export function TeamMembersPage() {
     },
   ];
 
-  // 添加弹窗打开时拉本租户成员候选（只允许把已有租户成员拉入团队）
+  // W-NEW-11 邀请一步化 UI 闭环：候选源=全平台用户目录搜索（directory-users，
+  // 租户管理员拉全局新账号入团队，一步化入本团队）；关键词防抖 300ms 上抛
+  const searchTimer = useRef<number | null>(null);
+  const searchDirectory = useCallback(
+    (kw: string) => {
+      if (!tenantId) return;
+      if (searchTimer.current != null) window.clearTimeout(searchTimer.current);
+      searchTimer.current = window.setTimeout(() => {
+        void client
+          .listDirectoryUsers(tenantId, { q: kw.trim() || undefined, limit: 20 })
+          .then((rows) =>
+            setCandidates(
+              rows.map((u) => ({
+                userId: u.id,
+                username: u.username,
+                displayName: u.displayName,
+                roleId: '',
+                roleCode: '',
+                roleName: '',
+                joinedAt: '',
+              })),
+            ),
+          )
+          .catch(() => setCandidates([]));
+      }, 300);
+    },
+    [client, tenantId],
+  );
+
   const openAdd = () => {
     setAdding(true);
     setUserId('');
     addForm.resetFields();
     setDialogError(null);
-    if (tenantId) {
-      void client
-        .listTenantMembers(tenantId)
-        // RBAC 派生视图：一行=一人一团队归属——候选源按 userId 去重映射 MemberDto 形状
-        .then((rows) =>
-          setCandidates(
-            rows.map((r) => ({ ...r, roleId: r.teamId })).filter(
-              (v, i, arr) => arr.findIndex((x) => x.userId === v.userId) === i,
-            ),
-          ),
-        )
-        .catch(() => setCandidates([]));
-    } else {
-      setCandidates([]);
-    }
+    // 远程搜索模式：候选=关键词搜索结果（初始为空，引导输入关键词）
+    setCandidates([]);
   };
 
   const submitAdd = async (values: { roleId: string }) => {
@@ -306,7 +321,8 @@ export function TeamMembersPage() {
               exclude={members?.map((m) => m.userId) ?? []}
               value={userId}
               onChange={setUserId}
-              emptyText="本租户没有可拉入的成员"
+              onKeywordChange={searchDirectory}
+              emptyText="输入关键词搜索全平台用户（搜到即可拉入团队）"
             />
           </Form.Item>
           <Form.Item label="团队角色" name="roleId" rules={[{ required: true, message: '请选择团队级角色' }]}>

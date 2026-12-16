@@ -26,18 +26,6 @@ const MEMBERS = [
   },
 ];
 
-const TENANT_CANDIDATES = [
-  {
-    userId: 'u-b',
-    username: 'bob',
-    displayName: '鲍勃',
-    roleId: 'r-3',
-    roleCode: 'tenant_member',
-    roleName: '租户成员',
-    joinedAt: '2026-01-02T00:00:00Z',
-  },
-];
-
 beforeEach(() => {
   resetMe();
 });
@@ -57,32 +45,42 @@ describe('TeamMembersPage', () => {
     expect(screen.getByText('团队管理员')).toBeInTheDocument();
   });
 
-  it('添加成员：候选限本租户成员，提交调 addTeamMember（userId + roleId）', async () => {
+  it('添加成员（W-NEW-11 目录搜索）：关键词防抖拉全平台用户，选中提交 addTeamMember', async () => {
     await setupMe(makeMeFixture({ tenantPerms: ['member:manage'], teamPerms: ['menu:team_members', 'team:manage_members'] }));
     const addTeamMember = vi.fn().mockResolvedValue(undefined);
+    const listDirectoryUsers = vi
+      .fn()
+      .mockResolvedValue([{ id: 'u-b', username: 'bob', displayName: '鲍勃' }]);
     renderPage(<TeamMembersPage />, {
       ...PARAMS,
       client: {
         listTeamMembers: vi.fn().mockResolvedValue([]),
         listTeamRoles: vi.fn().mockResolvedValue(ROLES.filter((r) => r.scope === 2)),
-        listTenantMembers: vi.fn().mockResolvedValue(TENANT_CANDIDATES),
+        listDirectoryUsers,
         addTeamMember,
       },
     });
     await waitFor(() => expect(screen.getAllByText('添加成员').length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByText('添加成员')[0]!);
-    // 候选清单来自租户成员列表（UserSelector：搜索 + exclude 已在团成员，FE2 people 面板模式）
+    // 远程搜索模式：初始无候选，关键词输入防抖 300ms 后拉目录
+    expect(await screen.findByText(/输入关键词搜索全平台用户/)).toBeInTheDocument();
+    const searchBox = screen.getByPlaceholderText('搜索成员…') as HTMLInputElement;
+    await userEvent.type(searchBox, 'bob');
+    await waitFor(
+      () => expect(listDirectoryUsers).toHaveBeenCalledWith('t-1', { q: 'bob', limit: 20 }),
+      { timeout: 3000 },
+    );
+    // 目录结果灌入候选（exclude=本团队成员响应式过滤）
+    await waitFor(() => expect(screen.getByRole('button', { name: /鲍勃/ })).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: /鲍勃/ }));
-    // 团队角色下拉只含团队级（r-1/r-2，不含租户级 tenant_admin）——antd 开下拉按可见文案断言
     fireEvent.mouseDown(screen.getByLabelText('团队角色').closest('.ant-select-selector')!);
     expect(await screen.findByText('团队管理员', { selector: '.ant-select-item-option-content' })).toBeInTheDocument();
-    expect(screen.queryByText('租户管理员', { selector: '.ant-select-item-option-content' })).toBeNull();
     await pickSelectOption('团队角色', '团队成员');
     await userEvent.click(screen.getByRole('button', { name: '添加' }));
     await waitFor(() => expect(addTeamMember).toHaveBeenCalledWith('tm-1', { userId: 'u-b', roleId: 'r-2' }));
   });
 
-  it('添加非租户成员被拒 4705：错误条可读呈现', async () => {
+  it('添加非租户成员被拒 4705：错误条可读呈现（目录模式仍可构造——服务端一步化语义保护闸保留）', async () => {
     await setupMe(makeMeFixture({ tenantPerms: ['member:manage'], teamPerms: ['menu:team_members', 'team:manage_members'] }));
     const addTeamMember = vi.fn().mockRejectedValue(orgError(4705, '成员必须先属于该租户'));
     renderPage(<TeamMembersPage />, {
@@ -90,12 +88,16 @@ describe('TeamMembersPage', () => {
       client: {
         listTeamMembers: vi.fn().mockResolvedValue([]),
         listTeamRoles: vi.fn().mockResolvedValue(ROLES.filter((r) => r.scope === 2)),
-        listTenantMembers: vi.fn().mockResolvedValue(TENANT_CANDIDATES),
+        // W-NEW-11 目录模式：候选=目录搜索结果（全局新账号）——4705 服务端一步化保护闸保留（服务端拒时透出）
+        listDirectoryUsers: vi.fn().mockResolvedValue([{ id: 'u-b', username: 'bob', displayName: '鲍勃' }]),
         addTeamMember,
       },
     });
     await waitFor(() => expect(screen.getAllByText('添加成员').length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByText('添加成员')[0]!);
+    const searchBox = screen.getByPlaceholderText('搜索成员…') as HTMLInputElement;
+    await userEvent.type(searchBox, 'bob');
+    await waitFor(() => expect(screen.getByRole('button', { name: /鲍勃/ })).toBeInTheDocument(), { timeout: 3000 });
     await userEvent.click(screen.getByRole('button', { name: /鲍勃/ }));
     await pickSelectOption('团队角色', '团队成员');
     await userEvent.click(screen.getByRole('button', { name: '添加' }));

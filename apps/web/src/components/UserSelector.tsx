@@ -3,12 +3,16 @@
 // 排除已选项（prop 变化即时重算，防「刚移除的成员选不回来」）、label "名称（用户名）"。
 // 无新依赖；隔离口径：数据源永远由父组件按当前 teamId 拉取，本组件不持有 teamId。
 import { useMemo, useState } from 'react';
-import type { MemberDto } from '@/api/types';
+
 import { Icon } from './feIcons';
 
 export interface UserSelectorProps {
-  /** 候选清单（父组件按当前 teamId 拉取并传入——本组件不脱离父级数据源） */
-  candidates: MemberDto[];
+  /** 候选清单（父组件拉取并传入——本地模式=父按 teamId 拉；远程模式=父按关键词
+   * 调目录搜索灌入，配合 onKeywordChange） */
+  candidates: Array<{ userId: string; username: string | null; displayName: string }>;
+  /** 远程搜索模式：keyword 变化上抛父组件（父防抖调目录搜索灌新 candidates）；
+   * 提供后本组件跳过本地关键词过滤（过滤在服务端） */
+  onKeywordChange?: (keyword: string) => void;
   /** 排除的用户 id（如已在团队/授权内的成员）；响应式——prop 变化即时重算 */
   exclude?: string[];
   value: string;
@@ -19,18 +23,25 @@ export interface UserSelectorProps {
   testId?: string;
 }
 
-function labelOf(m: MemberDto): string {
+function labelOf(m: { userId: string; username: string | null; displayName: string }): string {
   const name = m.displayName || m.username || m.userId;
   return m.username && m.username !== name ? `${name}（${m.username}）` : name;
 }
 
 export function UserSelector(props: UserSelectorProps) {
   const [keyword, setKeyword] = useState('');
+  const remote = props.onKeywordChange != null;
 
-  // exclude 响应式：展示层过滤，prop 变化即时生效
+  const onKeyword = (k: string) => {
+    setKeyword(k);
+    props.onKeywordChange?.(k);
+  };
+
+  // exclude 响应式：展示层过滤，prop 变化即时生效；本地模式附加关键词过滤
+  //（远程模式过滤在服务端，关键词不参与本地过滤）
   const options = useMemo(() => {
     const ex = new Set(props.exclude ?? []);
-    const k = keyword.trim().toLowerCase();
+    const k = remote ? '' : keyword.trim().toLowerCase();
     return props.candidates
       .filter((m) => !ex.has(m.userId))
       .filter(
@@ -39,7 +50,7 @@ export function UserSelector(props: UserSelectorProps) {
           m.displayName.toLowerCase().includes(k) ||
           (m.username ?? '').toLowerCase().includes(k),
       );
-  }, [props.candidates, props.exclude, keyword]);
+  }, [props.candidates, props.exclude, keyword, remote]);
 
   const selected = props.candidates.find((m) => m.userId === props.value);
 
@@ -62,7 +73,7 @@ export function UserSelector(props: UserSelectorProps) {
           className="form-control w-full pl-8"
           value={keyword}
           placeholder={props.placeholder ?? '搜索成员…'}
-          onChange={(e) => setKeyword(e.target.value)}
+          onChange={(e) => onKeyword(e.target.value)}
         />
       </div>
       <div className="mt-1.5 max-h-44 overflow-y-auto rounded-[var(--radius-sm)] border border-[var(--border)]">
@@ -81,7 +92,12 @@ export function UserSelector(props: UserSelectorProps) {
               onClick={() => props.onChange(m.userId)}
             >
               <span className="truncate">{labelOf(m)}</span>
-              <span className="cell-muted shrink-0">{m.roleName || m.roleCode}</span>
+              {'roleName' in m ? (
+                <span className="cell-muted shrink-0">
+                  {(m as { roleName?: string; roleCode?: string }).roleName ||
+                    (m as { roleCode?: string }).roleCode}
+                </span>
+              ) : null}
             </button>
           ))
         )}
