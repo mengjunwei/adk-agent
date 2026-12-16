@@ -1,0 +1,113 @@
+// 审计日志页测试：派生列表渲染 / operation 过滤（重拉带参）/ 游标加载更多 /
+// 本地关键词模糊 / feature 未装配 404 降级空态。
+import { screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuditLogsPage } from '@/pages/tenant/AuditLogsPage';
+import { makeMeFixture, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { tokenStore } from '@/auth/tokenStore';
+
+const PARAMS = { path: '/tenants/:tenantId/audit-logs', route: '/tenants/t-1/audit-logs' };
+
+const ROWS = [
+  { id: 'a-1', createdAt: '2026-12-16T01:00:00Z', userId: 'u-1', operation: 'tool.call', resourceType: 'tool', resourceId: 'tl-1', detail: '调用文件工具', ip: '127.0.0.1' },
+  { id: 'a-2', createdAt: '2026-12-16T00:30:00Z', userId: null, operation: 'governance.freeze', resourceType: 'session', resourceId: 's-9', detail: null, ip: '' },
+];
+
+beforeEach(() => {
+  resetMe();
+});
+
+afterEach(() => {
+  tokenStore.clear();
+});
+
+describe('AuditLogsPage（三缺页 UI · 审计日志）', () => {
+  it('渲染审计列表：时间/操作/资源/用户/详情/IP', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'audit:read'] }));
+    const listAuditLogs = vi.fn().mockResolvedValue(ROWS);
+    renderPage(<AuditLogsPage />, { ...PARAMS, client: { listAuditLogs } });
+    await waitFor(() => expect(screen.getByText('tool.call')).toBeInTheDocument());
+    expect(screen.getByText('governance.freeze')).toBeInTheDocument();
+    expect(screen.getByText('调用文件工具')).toBeInTheDocument();
+    expect(screen.getByText('系统')).toBeInTheDocument(); // userId null → 系统
+    // 缺省调用：limit=50 无过滤
+    expect(listAuditLogs).toHaveBeenCalledWith('t-1', { operation: undefined, limit: 50 });
+  });
+
+  it('operation 过滤：输入即带参重拉（游标重置）', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'audit:read'] }));
+    const listAuditLogs = vi.fn().mockResolvedValue(ROWS);
+    renderPage(<AuditLogsPage />, { ...PARAMS, client: { listAuditLogs } });
+    await waitFor(() => expect(screen.getByText('tool.call')).toBeInTheDocument());
+    const input = screen.getByPlaceholderText('按操作精确过滤（如 tool.call）') as HTMLInputElement;
+    await userEvent.type(input, 'tool');
+    await waitFor(() =>
+      expect(listAuditLogs).toHaveBeenCalledWith('t-1', { operation: 'tool', limit: 50 }),
+    );
+  });
+
+  it('游标加载更多：满页出现按钮，点击透传 before=末行 createdAt 并增量追加', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'audit:read'] }));
+    const full = Array.from({ length: 50 }, (_, i) => ({
+      id: `a-${i}`,
+      createdAt: `2026-12-16T00:00:${String(i % 60).padStart(2, '0')}.${String(i).padStart(3, '0')}Z`,
+      userId: null,
+      operation: `op.${i}`,
+      resourceType: 't',
+      resourceId: null,
+      detail: null,
+      ip: '',
+    }));
+    const more = [{ ...full[0]!, id: 'a-more', createdAt: '2025-01-01T00:00:00Z', operation: 'op.more' }];
+    const listAuditLogs = vi.fn().mockResolvedValueOnce(full).mockResolvedValueOnce(more);
+    renderPage(<AuditLogsPage />, { ...PARAMS, client: { listAuditLogs } });
+    await waitFor(() => expect(screen.getByText('op.0')).toBeInTheDocument());
+    // 满页 → 游标=末行 createdAt → 按钮出现
+    const moreBtn = screen.getByRole('button', { name: '加载更多' });
+    await userEvent.click(moreBtn);
+    // 第二次调用透传 before=末行 createdAt
+    await waitFor(() =>
+      expect(listAuditLogs).toHaveBeenLastCalledWith(
+        't-1',
+        { operation: undefined, before: full[49]!.createdAt, limit: 50 },
+      ),
+    );
+    // 增量追加（51 行——pageRows 分页只显当前页，断言计数 Tag）
+    await waitFor(() => expect(screen.getAllByText('共 51 条').length).toBeGreaterThan(0));
+  });
+
+  it('未满页：游标 null 无加载更多按钮', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'audit:read'] }));
+    renderPage(<AuditLogsPage />, {
+      ...PARAMS,
+      client: { listAuditLogs: vi.fn().mockResolvedValue(ROWS) },
+    });
+    await waitFor(() => expect(screen.getByText('tool.call')).toBeInTheDocument());
+    expect(screen.queryByText('加载更多')).toBeNull();
+  });
+
+  it('本地关键词模糊：命中详情/IP 即过滤', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'audit:read'] }));
+    renderPage(<AuditLogsPage />, {
+      ...PARAMS,
+      client: { listAuditLogs: vi.fn().mockResolvedValue(ROWS) },
+    });
+    await waitFor(() => expect(screen.getByText('tool.call')).toBeInTheDocument());
+    const input = screen.getByPlaceholderText('搜索操作、资源、详情或 IP…') as HTMLInputElement;
+    await userEvent.type(input, '文件工具');
+    expect(screen.getByText('tool.call')).toBeInTheDocument();
+    expect(screen.queryByText('governance.freeze')).toBeNull();
+  });
+
+  it('feature 未装配（404）：降级空态提示而非错误横幅', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'audit:read'] }));
+    renderPage(<AuditLogsPage />, {
+      ...PARAMS,
+      client: { listAuditLogs: vi.fn().mockRejectedValue(new Error('资源不存在（404）')) },
+    });
+    expect(await screen.findByText('本节点未开启审计检索')).toBeInTheDocument();
+    expect(screen.getByText(/audit feature 未装配/)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});

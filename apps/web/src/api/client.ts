@@ -9,6 +9,7 @@ import type {
   GrantEntry,
   McpServerDto,
   McpServerUpsert,
+  AuditLogRow,
   MemberDto,
   TenantMemberRow,
   ModelDto,
@@ -341,6 +342,20 @@ export class ApiClient {
    * 多行；add/patch/remove 已退役，成员管理统一归团队页 /api/teams/{id}/members。 */
   listTenantMembers(tenantId: string): Promise<TenantMemberRow[]> {
     return this.httpFetch(`/api/tenants/${tenantId}/members`);
+  }
+
+  /** 审计日志检索（audit feature；只读游标翻页——createdAt 兼作 before 游标；
+   * camelCase query；limit 默认 50 上限 200。feature 未装配节点 404=调用方降级空态）。 */
+  listAuditLogs(
+    tenantId: string,
+    opts?: { userId?: string; operation?: string; before?: string; limit?: number },
+  ): Promise<AuditLogRow[]> {
+    const qs = new URLSearchParams();
+    if (opts?.userId) qs.set('userId', opts.userId);
+    if (opts?.operation) qs.set('operation', opts.operation);
+    if (opts?.before) qs.set('before', opts.before);
+    qs.set('limit', String(opts?.limit ?? 50));
+    return this.httpFetch(`/api/tenants/${tenantId}/audit-logs?${qs.toString()}`);
   }
 
   // 角色域（4.4 重组：/api/tenants/{tenantId}/roles；GET 需 member:manage 或

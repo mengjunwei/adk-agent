@@ -12,6 +12,7 @@ import { AccountsPage } from '@/pages/platform/AccountsPage';
 import { TeamsPage } from '@/pages/tenant/TeamsPage';
 import { TenantMembersPage } from '@/pages/tenant/TenantMembersPage';
 import { RolesPage } from '@/pages/tenant/RolesPage';
+import { AuditLogsPage } from '@/pages/tenant/AuditLogsPage';
 import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
 import { SkillsPage } from '@/pages/team/SkillsPage';
 import { McpServersPage } from '@/pages/team/McpServersPage';
@@ -76,6 +77,14 @@ export function AppRouter() {
             element={
               <RequirePermRoute code="menu:roles" scope="tenant">
                 <RolesPage />
+              </RequirePermRoute>
+            }
+          />
+          <Route
+            path="/tenants/:tenantId/audit-logs"
+            element={
+              <RequirePermRoute code="audit:read" scope="tenant">
+                <AuditLogsPage />
               </RequirePermRoute>
             }
           />
