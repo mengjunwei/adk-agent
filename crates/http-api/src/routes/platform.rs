@@ -103,7 +103,10 @@ pub async fn create_tenant(
                 Err(e) => return org_err(e),
             }
         }
-        None => None,
+        // W-NEW-10（QA 多租户矩阵实锤）：未指定 adminUsername 时**操作人自举为
+        // 创建者**（None=空租户占位曾致 UI 创建的租户无人有权——创建者自己
+        // 3002、默认团队缺失，多租户链路全断）。owner 定案「创建者恒管理员」。
+        None => Some((p.user_id, p.user_id)),
     };
     // init_tenant_on 在调用方事务内执行（建租户 + 建号已各自落库——同事务语义由
     // TenantTeamService 内部保存点保证，见其 doc）

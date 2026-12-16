@@ -306,6 +306,65 @@ async fn tenant_member_remove_endpoint_is_retired() {
     );
 }
 
+/// W-NEW-10 根治回归：无 adminUsername 建租户=**操作人自举为创建者**（原空租户
+/// 占位致创建者自己 3002、默认团队缺失、多租户链路全断）——创建后操作人立即可
+/// 入本租户 teams 页且默认团队已播种。
+#[tokio::test]
+async fn tenant_create_without_admin_bootstraps_operator() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let token = signed_access_token(org.admin_user);
+    // 无 adminUsername 建 walk-t1（QA 多租户矩阵同构请求）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&token),
+        Some(serde_json::json!({ "name": "walk-t1-repro" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建租户 200：{body}");
+    let tenant_id = body["data"]["id"].as_str().unwrap_or_default().to_string();
+    // 创建者（操作人）立即可入：teams 列表 200 且默认团队已播种
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/tenants/{}/teams", tenant_id),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "创建者 teams 列表 200（不再 3002）：{body}"
+    );
+    let ns: Vec<String> = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data：{body}"))
+        .iter()
+        .filter_map(|m| m["name"].as_str().map(|x| x.to_string()))
+        .collect();
+    assert!(
+        ns.iter().any(|n| n == "默认团队"),
+        "默认团队事务内播种在位：{body}"
+    );
+    // 建团队同链路可达（QA 第二证据：弹窗创建不再 3002）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &teams_url_of(tenant_id),
+        Some(&token),
+        Some(serde_json::json!({ "name": "walk-t1-team-b" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "创建者建团队 200：{body}");
+}
+
+fn teams_url_of(tenant_id: String) -> String {
+    format!("/api/tenants/{}/teams", tenant_id)
+}
+
 /// 派生成员视图正例（QA-DEF-P3-RBAC 案 2）：GET /api/tenants/{id}/members =
 /// 团队成员并集 + 行内来源团队标注（tester 经默认团队 team_admin 行入列）。
 #[tokio::test]
