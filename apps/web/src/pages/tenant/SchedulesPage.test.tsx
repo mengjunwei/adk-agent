@@ -103,6 +103,8 @@ describe('SchedulesPage（三缺页 UI · 定时任务）', () => {
     await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'scheduler:manage'] }));
     const setSchedulePaused = vi.fn().mockResolvedValue(undefined);
     renderPage(<SchedulesPage />, { ...PARAMS, client: { listSchedules: vi.fn().mockResolvedValue(ROWS), setSchedulePaused } });
+    // 偶发家族收编（第 9 点位补漏）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
+    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await waitFor(() => expect(screen.getByRole('button', { name: '暂停' })).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '暂停' }));
     await waitFor(() => expect(setSchedulePaused).toHaveBeenCalledWith('t-1', 'sched-1', true));
