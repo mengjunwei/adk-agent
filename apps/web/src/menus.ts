@@ -25,6 +25,8 @@ export const MENUS: MenuNode[] = [
   { key: 'tenantMembers', label: '租户成员', path: '/tenants/:tenantId/members', perm: 'menu:tenant_members', scope: 'tenant' },
   { key: 'roles', label: '角色管理', path: '/tenants/:tenantId/roles', perm: 'menu:roles', scope: 'tenant' },
   { key: 'auditLogs', label: '审计日志', path: '/tenants/:tenantId/audit-logs', perm: 'audit:read', scope: 'tenant' },
+  { key: 'rules', label: '规则管理', path: '/tenants/:tenantId/rules', perm: 'rules:manage', scope: 'tenant' },
+  { key: 'schedules', label: '定时任务', path: '/tenants/:tenantId/schedules', perm: 'scheduler:manage', scope: 'tenant' },
   // 团队域（当前团队合并权限码）
   { key: 'teamMembers', label: '团队成员', path: '/teams/:teamId/members', perm: 'menu:team_members', scope: 'team' },
   // FE2：skill/MCP 管理页——目录无专属 menu 码（30 码目录），可见性 = 列表可读码

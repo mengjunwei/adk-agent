@@ -33,6 +33,8 @@ export type { MeUser } from './MeUser';
 export type { MemberDto } from './MemberDto';
 export type { TenantMemberRow } from './TenantMemberRow';
 export type { AuditLogRow } from './AuditLogRow';
+export type { ApprovalRuleRow, ShellRuleRow } from './RulesRows';
+export type { ScheduleRow, ScheduleSpec } from './ScheduleRow';
 export type { PermItemDto } from './PermItemDto';
 export type { ResourceGrantBody } from './ResourceGrantBody';
 export type { RoleDto } from './RoleDto';

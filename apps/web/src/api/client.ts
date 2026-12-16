@@ -9,8 +9,11 @@ import type {
   GrantEntry,
   McpServerDto,
   McpServerUpsert,
+  ApprovalRuleRow,
   AuditLogRow,
   MemberDto,
+  ScheduleRow,
+  ShellRuleRow,
   TenantMemberRow,
   ModelDto,
   ModelUpsert,
@@ -342,6 +345,75 @@ export class ApiClient {
    * 多行；add/patch/remove 已退役，成员管理统一归团队页 /api/teams/{id}/members。 */
   listTenantMembers(tenantId: string): Promise<TenantMemberRow[]> {
     return this.httpFetch(`/api/tenants/${tenantId}/members`);
+  }
+
+  // ---- 规则域（Shell 规则 / 审批规则——W-NEW 系三缺页笔2；门控 rules:manage）----
+
+  listShellRules(tenantId: string): Promise<ShellRuleRow[]> {
+    return this.httpFetch(`/api/tenants/${tenantId}/shell-rules`);
+  }
+
+  /** 新建 Shell 规则（action：0 拒绝 / 1 询问 / 2 允许）。 */
+  createShellRule(
+    tenantId: string,
+    body: { priority: number; pattern: string; action: number; enabled?: boolean },
+  ): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/shell-rules`, { json: body });
+  }
+
+  deleteShellRule(tenantId: string, id: string): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/shell-rules/${id}`, { method: 'DELETE', json: {} });
+  }
+
+  listApprovalRules(tenantId: string): Promise<ApprovalRuleRow[]> {
+    return this.httpFetch(`/api/tenants/${tenantId}/approval-rules`);
+  }
+
+  /** 新建审批规则（scope：0 用户级 / 1 会话级）。 */
+  createApprovalRule(
+    tenantId: string,
+    body: { scope: number; sessionId?: string; tool?: string; prefix?: string; enabled?: boolean },
+  ): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/approval-rules`, { json: body });
+  }
+
+  deleteApprovalRule(tenantId: string, id: string): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/approval-rules/${id}`, { method: 'DELETE', json: {} });
+  }
+
+  // ---- 计划任务域（三缺页笔3；门控 scheduler:manage；id 为自由 String）----
+
+  listSchedules(tenantId: string): Promise<ScheduleRow[]> {
+    return this.httpFetch(`/api/tenants/${tenantId}/schedules`);
+  }
+
+  /** 新建/更新（upsert 语义：id 省略=服务端生成 uuid）。spec 三态
+   * {kind:'cron',expr,timezone} | {kind:'at',at} | {kind:'every',period_secs}；
+   * missedPolicy："skip" | "fire_once" | {catch_up:n}。 */
+  upsertSchedule(
+    tenantId: string,
+    body: {
+      id?: string;
+      spec: ScheduleRow['spec'];
+      targetSessionId: string;
+      text: string;
+      missedPolicy?: ScheduleRow['missedPolicy'];
+      paused?: boolean;
+    },
+  ): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/schedules`, { json: body });
+  }
+
+  /** 暂停/恢复（PATCH set_paused；返回更新后行）。 */
+  setSchedulePaused(tenantId: string, id: string, paused: boolean): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/schedules/${id}`, {
+      method: 'PATCH',
+      json: { paused },
+    });
+  }
+
+  deleteSchedule(tenantId: string, id: string): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/schedules/${id}`, { method: 'DELETE', json: {} });
   }
 
   /** 审计日志检索（audit feature；只读游标翻页——createdAt 兼作 before 游标；
