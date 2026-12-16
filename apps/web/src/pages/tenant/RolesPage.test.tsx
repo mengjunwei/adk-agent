@@ -188,4 +188,20 @@ describe('RolesPage', () => {
     // antd Modal 关闭走退场动画（jsdom 异步卸载）——缺席式等待
     await waitFor(() => expect(screen.queryByLabelText('显示名')).not.toBeInTheDocument());
   });
+
+  it('W-NEW-09 预校验：code 含非法字符前端拦截不发请求（与后端 400 语义同源）', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:roles', 'role:manage'] }));
+    const createRole = vi.fn().mockResolvedValue({ id: 'r-new' });
+    renderPage(<RolesPage />, {
+      ...PARAMS,
+      client: { listRoles: vi.fn().mockResolvedValue([]), getPermTree: vi.fn().mockResolvedValue([]), createRole },
+    });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '新建角色' }).length).toBeGreaterThan(0));
+    await userEvent.click(screen.getAllByRole('button', { name: '新建角色' })[0]!);
+    await userEvent.type(screen.getByLabelText('角色代码'), 'dup-test-2');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    // pattern 校验拦截：无请求 + 字段级错误提示
+    expect(await screen.findByText(/只能由小写字母、数字、下划线组成/)).toBeInTheDocument();
+    expect(createRole).not.toHaveBeenCalled();
+  });
 });

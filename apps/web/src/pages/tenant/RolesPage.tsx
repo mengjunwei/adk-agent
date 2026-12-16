@@ -354,7 +354,7 @@ export function RolesPage() {
         <Form form={createForm} layout="vertical" onFinish={submitCreate}>
           {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
           <div className="grid grid-cols-2 gap-4">
-            <Form.Item label="角色代码" name="code" rules={[{ required: true, whitespace: true, message: '角色代码必填' }]} extra="标识符，如 reviewer。">
+            <Form.Item label="角色代码" name="code" rules={[{ required: true, whitespace: true, message: '角色代码必填' }, { pattern: /^[a-z0-9_]{1,64}$/, message: '角色 code 只能由小写字母、数字、下划线组成（1-64 位）' }]} extra="标识符（小写字母/数字/下划线，1-64 位），如 reviewer。">
               <Input />
             </Form.Item>
             <Form.Item label="显示名" name="name">
