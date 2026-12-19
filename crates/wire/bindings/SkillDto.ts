@@ -15,6 +15,10 @@ teamId: string,
  */
 slug: string, 
 /**
+ * 显示名（中文名称批：列表主列展示，创建必填；存量回填=slug）
+ */
+displayName: string, 
+/**
  * frontmatter version（可空）
  */
 version: string | null, 

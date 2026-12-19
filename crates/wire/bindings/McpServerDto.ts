@@ -4,4 +4,8 @@ export type McpServerDto = { id: string,
 /**
  * 归属团队（QA-DEF-P3-GLOBALVIEW 二期聚合面，同 ProviderDto 口径）
  */
-teamId: string, slug: string, transport: number, command: string | null, args: Array<string>, envMask: Array<string>, baseUrl: string | null, headersMask: Array<string>, enabled: boolean, };
+teamId: string, slug: string, 
+/**
+ * 显示名（中文名称批：列表主列展示，创建必填；存量回填=slug）
+ */
+displayName: string, transport: number, command: string | null, args: Array<string>, envMask: Array<string>, baseUrl: string | null, headersMask: Array<string>, enabled: boolean, };
