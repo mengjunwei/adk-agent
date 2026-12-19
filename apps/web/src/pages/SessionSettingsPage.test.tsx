@@ -28,7 +28,7 @@ function makeClient() {
             providerId: 'pv-1',
             taskType: null,
             thinkingLevel: 'high',
-            approvalPolicy: 'if_needed',
+            approvalPolicy: 'ask_when_needed',
           },
         };
       }

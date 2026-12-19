@@ -788,7 +788,7 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
     expect(screen.getByRole('menu')).toBeInTheDocument();
   });
 
-  it('未显式设置（null）：无选中 pill、组头当前值显「默认」（A 档诚实显示不伪造回显）', async () => {
+  it('B 档生效值回显：全局默认态选中高亮（思考=中/审批=按需确认，effective 数据源）', async () => {
     const onControlChange = vi.fn();
     render(
       <Composer
@@ -796,14 +796,35 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
         onSend={vi.fn()}
         onSteer={vi.fn()}
         onCancel={vi.fn()}
-        sessionControls={{ thinkingLevel: null, approvalPolicy: null, onControlChange }}
+        sessionControls={{ thinkingLevel: 'medium', approvalPolicy: 'ask_when_needed', onControlChange }}
       />,
     );
     await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
-    expect(screen.getByTestId('composer-controls-menu-group-思考等级')).toHaveTextContent('默认');
-    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent('默认');
-    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:low')).toHaveAttribute('aria-pressed', 'false');
-    expect(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:always')).toHaveAttribute('aria-pressed', 'false');
+    // 全局默认值（Backend 定稿 medium/ask_when_needed）作为生效值回显=选中高亮
+    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:medium')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:ask_when_needed')).toHaveAttribute('aria-pressed', 'true');
+    // 组头当前值显具体值（「默认」标签退役）
+    expect(screen.getByTestId('composer-controls-menu-group-思考等级')).toHaveTextContent('中');
+    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent('按需确认');
+  });
+
+  it('审批存量别名归一：历史显式值 if_needed 按「按需确认」pill 高亮（点选写新域值）', async () => {
+    const onControlChange = vi.fn();
+    render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        sessionControls={{ thinkingLevel: 'high', approvalPolicy: 'if_needed', onControlChange }}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
+    // 存量 if_needed ≡ ask_when_needed（同「按需确认」语义）——正确高亮不丢选中态
+    expect(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:ask_when_needed')).toHaveAttribute('aria-pressed', 'true');
+    // 点选写入新域值（与后端定稿同域）
+    await userEvent.click(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:auto'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto' });
   });
 });
 

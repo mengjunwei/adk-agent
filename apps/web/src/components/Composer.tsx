@@ -650,27 +650,35 @@ export function Composer(props: ComposerProps) {
  *  服务端运行时尚无全局默认解析回显链，不伪造选中态，A 档诚实显示）。值表
  *  复用 SessionSettingsPage 导出常量（同一受控词表，防双份漂移）。 */
 function buildControlItems(c: NonNullable<ComposerProps['sessionControls']>): ComposerMenuItem[] {
+  // B 档（3b2c85c）：sessionControls 读 ChatPage 传入的 effective* 生效值（显式值
+  // 优先否则全局默认 medium/ask_when_needed）——显式/默认都显具体值，组头「默认」
+  // 标签仅作 effective 缺失防御兜底（正常数据不可达）。审批存量别名归一：历史
+  // 显式值 if_needed ≡ ask_when_needed（同「按需确认」语义——存量会话正确高亮），
+  // 新写入统一 ask_when_needed 与后端定稿同域。
+  const normalizeApproval = (v: string | null) => (v === 'if_needed' ? 'ask_when_needed' : v);
+  const thinking = c.thinkingLevel;
+  const approval = normalizeApproval(c.approvalPolicy);
   return [
     {
       value: '',
       title: '',
       group: '思考等级',
-      currentLabel: c.thinkingLevel ? (THINKING_LABELS[c.thinkingLevel] ?? c.thinkingLevel) : '默认',
+      currentLabel: thinking ? (THINKING_LABELS[thinking] ?? thinking) : '默认',
       pills: THINKING_LEVELS.map((v) => ({
         value: `thinkingLevel:${v}`,
         label: THINKING_LABELS[v] ?? v,
-        selected: c.thinkingLevel === v,
+        selected: thinking === v,
       })),
     },
     {
       value: '',
       title: '',
       group: '审批策略',
-      currentLabel: c.approvalPolicy ? (APPROVAL_LABELS[c.approvalPolicy] ?? c.approvalPolicy) : '默认',
+      currentLabel: approval ? (APPROVAL_LABELS[approval] ?? approval) : '默认',
       pills: APPROVAL_POLICIES.map((v) => ({
         value: `approvalPolicy:${v}`,
         label: APPROVAL_LABELS[v] ?? v,
-        selected: c.approvalPolicy === v,
+        selected: approval === v,
       })),
     },
   ];

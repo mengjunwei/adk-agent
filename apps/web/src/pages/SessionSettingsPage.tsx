@@ -11,9 +11,9 @@ import { useApi } from '@/api/context';
 import type { ModelDto, Page, ProviderDto, SessionDto, SessionSettings } from '@/api/types';
 
 export const THINKING_LEVELS = ['off', 'low', 'medium', 'high'] as const;
-export const APPROVAL_POLICIES = ['always', 'if_needed', 'auto'] as const;
+export const APPROVAL_POLICIES = ['always', 'ask_when_needed', 'auto'] as const;
 export const THINKING_LABELS: Record<string, string> = { off: '关闭', low: '低', medium: '中', high: '高' };
-export const APPROVAL_LABELS: Record<string, string> = { always: '总是确认', if_needed: '按需确认', auto: '自动批准' };
+export const APPROVAL_LABELS: Record<string, string> = { always: '总是确认', ask_when_needed: '按需确认', if_needed: '按需确认', auto: '自动批准' };
 
 // 任务类型（批4a 受控五值；general = 不路由走供应商默认锚）
 export const TASK_TYPES = ['general', 'complex', 'vision', 'compaction', 'simple'] as const;

@@ -399,10 +399,13 @@ function ChatInner(props: { sessionId: string }) {
     },
     [session, client, props.sessionId, reloadSession],
   );
+  // B 档契约（3b2c85c）：选中态读 effective* 只读回显字段（显式值优先否则全局
+  // 默认 medium/ask_when_needed——显式/默认都显具体值，「默认」标签退役）；点选
+  // 仍写显式值（PATCH 全字段替换，默认值不固化——生效值不回写显式字段）
   const sessionControls = session
     ? {
-        thinkingLevel: session.settings?.thinkingLevel ?? null,
-        approvalPolicy: session.settings?.approvalPolicy ?? null,
+        thinkingLevel: session.effectiveThinkingLevel ?? null,
+        approvalPolicy: session.effectiveApprovalPolicy ?? null,
         onControlChange,
       }
     : null;
