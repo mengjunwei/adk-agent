@@ -1,0 +1,186 @@
+// 插件管理页测试（W-NEW-13 批 1 管理面）：列表元数据面 / 来源五格式 tag /
+// 无团队空态不发请求 / 过滤 AND 叠加 / 安装 FormData 上传流 / 启停 PATCH enabled /
+// 卸载确认 / 无写码只读。门控口径：入口与列表门控对齐 skill:manage（后端五端点
+// 全复用 SKILL_MANAGE——无独立 plugin 码）。
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { PluginsPage } from '@/pages/team/PluginsPage';
+import { ApiClientProvider } from '@/api/context';
+import { ApiClient } from '@/api/client';
+import { App as AntdApp, ConfigProvider } from 'antd';
+import { FeedbackBinder, resetFeedback } from '@/feedback';
+import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+
+const PERMS = ['skill:manage'];
+
+function renderPage(client: unknown) {
+  return render(
+    <ApiClientProvider client={client as ApiClient}>
+      <MemoryRouter initialEntries={['/teams/tm-1/plugins']}>
+        <ConfigProvider autoInsertSpaceInButton={false}>
+          <AntdApp>
+            <FeedbackBinder />
+            <Routes>
+              <Route path="/teams/:teamId/plugins" element={<PluginsPage />} />
+              <Route path="/login" element={<div>登录页</div>} />
+            </Routes>
+          </AntdApp>
+        </ConfigProvider>
+      </MemoryRouter>
+    </ApiClientProvider>,
+  );
+}
+
+const PLUGINS = [
+  {
+    id: 'pl-1',
+    teamId: 'tm-1',
+    name: 'review-expert',
+    version: '1.2.0',
+    displayName: '评审专家',
+    description: '代码评审专家包（含技能与 MCP）',
+    sourceFormat: 'claude',
+    status: 1,
+    ownerUserId: 'u-1',
+    hasMcp: true,
+    manifestDigest: 'aa'.repeat(32),
+    installedAt: '2026-12-19T08:00:00Z',
+    updatedAt: '2026-12-19T08:00:00Z',
+  },
+  {
+    id: 'pl-2',
+    teamId: 'tm-1',
+    name: 'deploy-pack',
+    version: '',
+    displayName: '部署包',
+    description: '',
+    sourceFormat: 'codex',
+    status: 0,
+    ownerUserId: 'u-1',
+    hasMcp: false,
+    manifestDigest: 'bb'.repeat(32),
+    installedAt: '2026-12-19T09:00:00Z',
+    updatedAt: '2026-12-19T09:00:00Z',
+  },
+];
+
+function makeClient(stubs: Record<string, unknown>) {
+  return { ...stubs } as unknown as ApiClient;
+}
+
+describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
+  beforeEach(() => {
+    resetMe();
+    resetFeedback();
+    localStorage.clear();
+  });
+
+  it('渲染列表：displayName 主显+name mono 小字/来源 tag/状态 tag，数据走团队端点 listPlugins', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    const listPlugins = vi.fn().mockResolvedValue(PLUGINS);
+    renderPage(makeClient({ listPlugins }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    // 主列 displayName 优先 + name mono 小字辅助
+    expect(screen.getByText('review-expert')).toBeInTheDocument();
+    // 来源五格式中文标签
+    expect(screen.getByText('Claude Code')).toBeInTheDocument();
+    expect(screen.getByText('Codex')).toBeInTheDocument();
+    // 状态 tag + 操作列启停钮同文本（tag 启用/停用 + pl-2 行钮「启用」）→ 计数版
+    expect(screen.getAllByText('启用').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('停用').length).toBeGreaterThanOrEqual(2);
+    expect(listPlugins).toHaveBeenCalledWith('tm-1');
+  });
+
+  it('无团队上下文：空态引导 + 不发请求（FE2 隔离口径）', async () => {
+    resetMe();
+    const listPlugins = vi.fn();
+    renderPage(makeClient({ listPlugins }));
+    expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
+    expect(listPlugins).not.toHaveBeenCalled();
+  });
+
+  it('过滤：关键词+状态+来源 AND 叠加', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS) }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    // 关键词命中一个
+    await userEvent.type(screen.getByPlaceholderText('搜索显示名、名称或描述…'), '评审');
+    expect(screen.getByText('评审专家')).toBeInTheDocument();
+    expect(screen.queryByText('部署包')).not.toBeInTheDocument();
+    // 复位关键词，来源筛选 codex → 只剩部署包
+    await userEvent.clear(screen.getByPlaceholderText('搜索显示名、名称或描述…'));
+    const sourceSel = () =>
+      document.querySelector('[aria-label="按来源筛选"] .ant-select-selector') as HTMLElement;
+    fireEvent.mouseDown(sourceSel());
+    await userEvent.click(await screen.findByText('Codex', { selector: '.ant-select-item-option-content' }));
+    expect(screen.getByText('部署包')).toBeInTheDocument();
+    expect(screen.queryByText('评审专家')).not.toBeInTheDocument();
+    // 状态筛选启用 → 空（部署包是停用）
+    const statusSel = () =>
+      document.querySelector('[aria-label="按状态筛选"] .ant-select-selector') as HTMLElement;
+    fireEvent.mouseDown(statusSel());
+    await userEvent.click(await screen.findByText('启用', { selector: '.ant-select-item-option-content' }));
+    expect(screen.getByText('没有匹配的插件')).toBeInTheDocument();
+  });
+
+  it('安装流：选文件+上传 FormData 断言+成功 toast', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    const uploadPlugin = vi.fn().mockResolvedValue({
+      id: 'pl-new',
+      name: 'new-pack',
+      displayName: '新插件',
+      sourceFormat: 'claude',
+      skillsCount: 3,
+      hasMcp: false,
+    });
+    renderPage(
+      makeClient({ listPlugins: vi.fn().mockResolvedValue([]), uploadPlugin }),
+    );
+    await userEvent.click(screen.getAllByRole('button', { name: '安装插件' })[0]!);
+    // 选文件（antd Upload beforeUpload false 自管——input[type=file] 注入 files）
+    const file = new File([new Uint8Array([1, 2, 3])], 'plugin.tar.gz', { type: 'application/gzip' });
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    Object.defineProperty(input, 'files', { value: [file] });
+    fireEvent.change(input);
+    await waitFor(() => expect(screen.getByText('plugin.tar.gz')).toBeInTheDocument());
+    // 单团队：团队选择器隐藏（零负担）
+    expect(screen.queryByLabelText('所属团队')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '上传' }));
+    await waitFor(() => expect(uploadPlugin).toHaveBeenCalledTimes(1));
+    const [tid, sent] = uploadPlugin.mock.calls[0] as unknown as [string, File];
+    expect(tid).toBe('tm-1');
+    expect(sent.name).toBe('plugin.tar.gz');
+    expect(await screen.findByText(/已安装（含 3 个技能）/)).toBeInTheDocument();
+  });
+
+  it('启停：行「停用」钮 PATCH body {enabled:false}', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    const setPluginStatus = vi.fn().mockResolvedValue({ status: 0 });
+    renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS), setPluginStatus }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '停用' }));
+    await waitFor(() => expect(setPluginStatus).toHaveBeenCalledWith('tm-1', 'pl-1', false));
+  });
+
+  it('卸载：确认弹窗后 DELETE', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    const deletePlugin = vi.fn().mockResolvedValue(undefined);
+    renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS), deletePlugin }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    await userEvent.click(screen.getAllByRole('button', { name: '卸载' })[0]!);
+    expect(screen.getByText(/其安装目录与元数据将一并删除/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '确认卸载' }));
+    await waitFor(() => expect(deletePlugin).toHaveBeenCalledWith('tm-1', 'pl-1'));
+  });
+
+  it('无 skill:manage 码：操作列空 + 安装钮不在（只读形态）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['skill:read'] }));
+    renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS) }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '安装插件' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '卸载' })).not.toBeInTheDocument();
+  });
+});

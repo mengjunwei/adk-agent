@@ -9,6 +9,7 @@ import type {
   GrantEntry,
   McpServerDto,
   McpServerUpsert,
+  PluginDto,
   ApprovalRuleRow,
   AuditLogRow,
   DirectoryUserRow,
@@ -508,6 +509,39 @@ export class ApiClient {
   /** skill 摘要清单（无 content 全文——全文走 getSkillContent 专用回读）。 */
   listSkills(teamId: string): Promise<SkillDto[]> {
     return this.httpFetch(`/api/teams/${teamId}/skills`);
+  }
+
+  // ── 插件域（W-NEW-13 批 1：五端点团队前缀，门控全 SKILL_MANAGE 复用——后端
+  // 未建独立 plugin 码，前端菜单可见性与列表门控对齐 skill:manage）。PATCH body
+  // 字段名=enabled（DTO 回显字段=status number，不对称实证）。更新端点后端 V1 无
+  //（upload 仅 file 无 target_plugin_id）——操作列不设更新钮。
+
+  /** 插件清单（本团队；裸数组）。 */
+  listPlugins(teamId: string): Promise<PluginDto[]> {
+    return this.httpFetch(`/api/teams/${teamId}/plugins`);
+  }
+
+  /** 安装插件（multipart file=tar.gz ≤100MB；FormData 不手动设 Content-Type——
+   * boundary 由浏览器生成，同 upload 惯例）。回执含 skillsCount 元数据。 */
+  uploadPlugin(teamId: string, file: File): Promise<{ id: string; name: string; displayName: string; sourceFormat: string; skillsCount: number; hasMcp: boolean }> {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    return this.httpFetch(`/api/teams/${teamId}/plugins/upload`, { method: 'POST', body: form });
+  }
+
+  /** 插件详情（元数据；技能/MCP 名单后端 detail 未展开，V1 弹窗显元数据）。 */
+  getPluginDetail(teamId: string, id: string): Promise<PluginDto> {
+    return this.httpFetch(`/api/teams/${teamId}/plugins/${id}`);
+  }
+
+  /** 启停（body 字段名 enabled；回执 {status: 1|0}）。 */
+  setPluginStatus(teamId: string, id: string, enabled: boolean): Promise<{ status: number }> {
+    return this.httpFetch(`/api/teams/${teamId}/plugins/${id}`, { method: 'PATCH', json: { enabled } });
+  }
+
+  /** 卸载（目录+元数据行）。 */
+  deletePlugin(teamId: string, id: string): Promise<void> {
+    return this.httpFetch(`/api/teams/${teamId}/plugins/${id}`, { method: 'DELETE' });
   }
 
   /** GLOBALVIEW 二期：跨团队聚合 skill 清单（GET /api/skills——用户团队集 × 行级可见性

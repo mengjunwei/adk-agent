@@ -36,7 +36,7 @@ function makeMe(overrides: {
 
 describe('menus 注册表', () => {
   it('管理入口全部声明权限码与作用域（三缺页后 13 项）', () => {
-    expect(MENUS).toHaveLength(13);
+    expect(MENUS).toHaveLength(14);
     for (const node of MENUS) {
       // menu 码为常态；FE2 skill/MCP 两页可见性 = 列表可读资源码（skill:read / mcp:read）；
       // 规则页可见性 = rules:manage（列表门控即 RULES_MANAGE，无 rules:read 码）

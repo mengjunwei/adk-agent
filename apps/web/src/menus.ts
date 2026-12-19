@@ -34,6 +34,9 @@ export const MENUS: MenuNode[] = [
   { key: 'skills', label: 'Skill 管理', path: '/teams/:teamId/skills', perm: 'skill:read', scope: 'team' },
   { key: 'mcpServers', label: 'MCP 管理', path: '/teams/:teamId/mcp-servers', perm: 'mcp:read', scope: 'team' },
   { key: 'providers', label: '模型供应商', path: '/teams/:teamId/providers', perm: 'provider:read', scope: 'team' },
+  // W-NEW-13 插件管理——后端五端点门控全复用 SKILL_MANAGE（无独立 plugin 码），
+  // 入口可见性对齐列表门控 skill:manage（只持 read 的用户列表 403，不给入口）
+  { key: 'plugins', label: '插件管理', path: '/teams/:teamId/plugins', perm: 'skill:manage', scope: 'team' },
   { key: 'projects', label: '项目管理', path: '/teams/:teamId/projects', perm: 'menu:projects', scope: 'team' },
 ];
 
