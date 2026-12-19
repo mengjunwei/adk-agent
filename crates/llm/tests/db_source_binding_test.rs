@@ -445,7 +445,7 @@ async fn deleted_provider_session_errors_with_reselect_hint() {
         other => panic!("悬空面必须 ModelUnavailable，实际 {other:?}"),
     };
     assert!(
-        msg.contains("已删除") && msg.contains("重选供应商"),
+        msg.contains("已删除") && msg.contains("重选"),
         "错误点名「已删除」与「请重选」：{msg}"
     );
 }

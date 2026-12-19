@@ -118,13 +118,13 @@ impl ModelSource for DbModelSource {
             // 4301 归位（QA-DEF-P2-14：模型解析域错误不再走 1001 参数段）——
             // ModelUnavailable 经映射层产出「模型不可用：{点名文案}」直达用户面
             return Err(AppError::ModelUnavailable(format!(
-                "绑定供应商不存在或已删除（providerId 悬挂）：{provider_id}——请在会话设置中重选供应商"
+                "绑定供应商不存在或已删除（providerId 悬挂）：{provider_id}——请在输入框下方模型选择器中重选"
             )));
         };
         if !provider.enabled {
             // 4301 归位（同上：run 时解析阻断=模型不可用域）
             return Err(AppError::ModelUnavailable(format!(
-                "供应商 \"{}\" 已停用：请更换供应商或联系管理员启用",
+                "供应商 \"{}\" 已停用——请联系管理员启用，或在输入框下方模型选择器中重选",
                 provider.name
             )));
         }
@@ -191,8 +191,10 @@ impl ModelSource for DbModelSource {
             .await
             .map_err(db_err)?;
         let Some(default_model) = first else {
-            return Err(AppError::Invalid(format!(
-                "供应商 \"{}\" 无可用模型：请先在供应商管理页添加模型",
+            // P3 文案统一批：域归位（模型解析域错误不再走 1001 参数段——QA-DEF-P2-14
+            // 同款漏网收口）+ 句式与 composer 空态引导统一（管理动作指路供应商管理）
+            return Err(AppError::ModelUnavailable(format!(
+                "供应商 \"{}\" 无可用模型——请在供应商管理为团队添加模型",
                 provider.name
             )));
         };
