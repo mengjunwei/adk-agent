@@ -229,6 +229,34 @@ fn plain_shell_words(cmd: &str) -> Option<Vec<String>> {
 }
 
 impl ApprovalGateImpl {
+    /// 会话审批策略解析（W-NEW-12 批 B 档消费链）：读 sessions.settings JSON 的
+    /// approval_policy（显式值），未设置/缺行/解析失败回全局默认
+    /// ask_when_needed。三值域：always_confirm / ask_when_needed / auto_approve。
+    pub async fn session_approval_policy(&self, session_id: Uuid) -> String {
+        const DEFAULT: &str = "ask_when_needed";
+        let row = match db_entities::sessions::Entity::find_by_id(session_id)
+            .one(self.inner.db.conn())
+            .await
+        {
+            Ok(Some(r)) => r,
+            _ => return DEFAULT.to_string(),
+        };
+        let Some(settings) = row.settings else {
+            return DEFAULT.to_string();
+        };
+        let Ok(v) = serde_json::from_value::<serde_json::Value>(settings) else {
+            return DEFAULT.to_string();
+        };
+        let Some(policy) = v
+            .get("approvalPolicy")
+            .and_then(|x| x.as_str())
+            .or_else(|| v.get("approval_policy").and_then(|x| x.as_str()))
+        else {
+            return DEFAULT.to_string();
+        };
+        policy.to_string()
+    }
+
     /// 单实例构造（组织与权限基座 Task 2.1：去固化租户）——租户经各方法参数
     /// 传入（规则裁决/常驻规则按租户面匹配；等待表行自带 tenant_id）。
     pub fn new(db: db_core::Database) -> Self {

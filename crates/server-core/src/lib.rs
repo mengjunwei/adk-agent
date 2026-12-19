@@ -2882,14 +2882,36 @@ impl adk_core::Tool for ApprovalShellTool {
                 )))
             }
             Ok(approval::Verdict::Ask) => {
+                // 审批策略消费（W-NEW-12 批 B 档运行时链：会话 settings 的
+                // approval_policy 分流）——auto_approve：规则未命中的命令免审批
+                // 直放（sandbox gate 仍生效，审计 shell.auto_approved）；
+                // always_confirm：规则命中与否一律挂审批卡（standing 短路也压制
+                // ——显式「总是确认」优先于 standing 免批）；缺省 ask_when_needed
+                // =现行为不变。
+                let policy = self.gate.session_approval_policy(session_id).await;
+                if policy == "auto_approve" {
+                    audit_tool_verdict(
+                        ctx.as_ref(),
+                        audit_trail.clone(),
+                        adk_core::audit_log::AuditRecordKind::ToolCall,
+                        "shell.auto_approved",
+                        adk_core::audit_log::AuditDecision::Allowed,
+                        "policy:auto_approve",
+                        self.inner.name(),
+                        &cmd,
+                    )
+                    .await;
+                    return self.inner.execute(ctx, args).await;
+                }
                 // standing 规则短路（P2-4，best-practices §8）：'总是允许此类命令'
                 // 命中 → 直接执行（不产生 tool_confirmation actions → 不弹卡、不进
                 // Held、不登记 pending；命中审计以 tracing 为准，audit 面透传登记
                 // deviations）。Deny 已先行返回，standing 永不覆盖显式拒绝。
-                if let Ok(Some(approval::Verdict::Allow)) = self
-                    .gate
-                    .standing_allow(tenant_id, session_id, user_id, self.inner.name(), &cmd)
-                    .await
+                if policy != "always_confirm"
+                    && let Ok(Some(approval::Verdict::Allow)) = self
+                        .gate
+                        .standing_allow(tenant_id, session_id, user_id, self.inner.name(), &cmd)
+                        .await
                 {
                     tracing::info!(
                         session_id = %session_id,
