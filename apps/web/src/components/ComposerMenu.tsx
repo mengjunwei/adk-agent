@@ -3,8 +3,10 @@ import { Icon, ICON_CHECK } from '@/components/icons';
 
 /** composer 富菜单项（zcode 形态：每项=图标+标题+次级说明+当前项勾选）。
  * icon 可选（模型菜单传品牌图标位）；selected=true 的项右侧渲染 ✓。
- * group 非空 = 该条目为分组头（非交互小节标题，如「任务类型」「审批策略」——
- * 会话配置菜单三组共用一个浮层；其余字段缺省）。 */
+ * group 非空 = 该条目为分组段（非交互）：无 pills=纯组头行；有 pills=组头行
+ * （组名 + currentLabel 当前值小字）+ 内联 pill 按钮行（选项平铺 wrap、选中
+ * accent 高亮、点 pill 即改即存不关浮层——owner 裁定 zcode 内联 pill 式，
+ * 会话配置菜单两段共用一个浮层；其余字段缺省）。 */
 export interface ComposerMenuItem {
   value: string;
   title: string;
@@ -12,6 +14,10 @@ export interface ComposerMenuItem {
   icon?: ReactNode;
   selected?: boolean;
   group?: string;
+  /** 组头当前值标签（组名右侧小字；无显式值时显「默认」） */
+  currentLabel?: string;
+  /** 内联 pill 行（点选经 onSelect 上抛；选中项 is-selected 高亮） */
+  pills?: Array<{ value: string; label: string; selected?: boolean }>;
 }
 
 /** composer 富菜单基座（composer 控件 zcode 化批）：自定义 popover 菜单——触发器
@@ -77,10 +83,31 @@ export function ComposerMenu(props: {
             item.group ? (
               <div
                 key={`g-${idx}`}
-                className="composer-menu-group"
+                className="composer-menu-section"
                 data-testid={props.testid ? `${props.testid}-group-${item.group}` : undefined}
               >
-                {item.group}
+                <div className="composer-menu-group">
+                  <span>{item.group}</span>
+                  {item.currentLabel ? (
+                    <span className="composer-menu-current">{item.currentLabel}</span>
+                  ) : null}
+                </div>
+                {item.pills ? (
+                  <div className="composer-menu-pills">
+                    {item.pills.map((p) => (
+                      <button
+                        key={p.value}
+                        type="button"
+                        className={`composer-menu-pill${p.selected ? ' is-selected' : ''}`}
+                        aria-pressed={p.selected === true}
+                        data-testid={`${props.testid ?? 'menu'}-pill-${p.value}`}
+                        onClick={() => props.onSelect(p.value)}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             ) : (
               <button

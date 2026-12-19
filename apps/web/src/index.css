@@ -2754,8 +2754,18 @@ html[data-theme='dark'] .form-control:focus {
 .composer-menu-right {
   right: 0;
 }
+/* 收纳重构批：会话配置段（组头含当前值标签 + 内联 pill 行——zcode 同款） */
+.composer-menu-section {
+  padding: 8px 10px 6px;
+}
+.composer-menu-section + .composer-menu-section {
+  border-top: 1px solid var(--border);
+}
 .composer-menu-group {
-  padding: 8px 10px 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 6px;
   color: var(--muted);
   font-size: 11px;
   font-weight: 600;
@@ -2765,6 +2775,34 @@ html[data-theme='dark'] .form-control:focus {
   border-top: 1px solid var(--border);
   margin-top: 4px;
   padding-top: 8px;
+}
+.composer-menu-current {
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+}
+.composer-menu-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.composer-menu-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+.composer-menu-pill:hover {
+  border-color: var(--accent);
+}
+.composer-menu-pill.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
 }
 .composer-menu-left {
   left: 0;

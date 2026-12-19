@@ -67,6 +67,41 @@ describe('ComposerMenu 富菜单基座（composer 控件 zcode 化批）', () =>
     expect(screen.getByText('通用')).toBeInTheDocument();
   });
 
+  it('内联 pill 段：组头含当前值标签+pill 行选中高亮，点 pill 回调且浮层不关', async () => {
+    const onSelect = vi.fn();
+    render(
+      <ComposerMenu
+        testid="cfg"
+        ariaLabel="会话配置"
+        trigger={<span>会话配置</span>}
+        items={[
+          {
+            value: '',
+            title: '',
+            group: '思考等级',
+            currentLabel: '中',
+            pills: [
+              { value: 'thinkingLevel:off', label: '关闭' },
+              { value: 'thinkingLevel:medium', label: '中', selected: true },
+              { value: 'thinkingLevel:high', label: '高' },
+            ],
+          },
+        ]}
+        onSelect={onSelect}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('cfg-trigger'));
+    const section = screen.getByTestId('cfg-group-思考等级');
+    expect(section).toHaveTextContent('思考等级');
+    expect(section).toHaveTextContent('中');
+    expect(screen.getByTestId('cfg-pill-thinkingLevel:medium')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('cfg-pill-thinkingLevel:off')).toHaveAttribute('aria-pressed', 'false');
+    await userEvent.click(screen.getByTestId('cfg-pill-thinkingLevel:high'));
+    expect(onSelect).toHaveBeenCalledWith('thinkingLevel:high');
+    // pill 即改即存不关浮层（连续调节语义）
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+  });
+
   it('点选项：回调带 value 且浮层收起', async () => {
     const { onSelect } = setup();
     await userEvent.click(screen.getByRole('button', { name: '切换模型' }));

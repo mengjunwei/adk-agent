@@ -5,8 +5,6 @@ import { formatSize } from '@/utils/attachments';
 import {
   APPROVAL_LABELS,
   APPROVAL_POLICIES,
-  TASK_TYPES,
-  TASK_TYPE_LABELS,
   THINKING_LABELS,
   THINKING_LEVELS,
 } from '@/pages/SessionSettingsPage';
@@ -19,7 +17,7 @@ import {
   ICON_BRAIN,
   ICON_CHEVRON_DOWN,
   ICON_CLOSE,
-  ICON_HAND,
+  ICON_SETTINGS,
   ICON_FILE_TEXT,
   ICON_INFO,
   ICON_PLUS,
@@ -59,16 +57,16 @@ export interface ComposerProps {
   /** 会话已有消息（占位文案分流——参照 chat.placeholder：新任务「向 … 提问」、
    *  有历史的后续轮「提出后续修改要求」）；缺省按新任务 */
   hasHistory?: boolean;
-  /** 会话控制选择器（设置页三项进 composer 批——PM 裁定 zcode 富菜单形态）：
-   *  任务类型/思考等级/审批策略三组合一浮层（左簇控制选择器位，对齐 zcode
-   *  「+附件+控制选择器」形态）；切换经 ChatPage PATCH settings 全字段替换
-   *  （null=回落全局默认）。缺省隐藏（非会话态不显） */
+  /** 会话配置选择器（收纳重构批——PM 裁定：内联 pill 式菜单+右簇「⚙ 会话配置」
+   *  常驻触发器，底栏两控件管全部会话配置）。两段=思考等级/审批策略（任务类型
+   *  段 owner 裁定整体移除——能力路由是内部机制不暴露 UI，服务端缺省 general
+   *  静默维持）；无「跟随默认」占位（owner 裁定只留具体选项，null=未显式设置
+   *  无选中态、组头显「默认」标签——不伪造全局默认回显）；点 pill 即改经
+   *  ChatPage PATCH settings 全字段替换。缺省隐藏（非会话态不显） */
   sessionControls?: {
-    taskType: string | null;
     thinkingLevel: string | null;
     approvalPolicy: string | null;
     onControlChange(patch: {
-      taskType?: string | null;
       thinkingLevel?: string | null;
       approvalPolicy?: string | null;
     }): void;
@@ -85,6 +83,9 @@ export interface ComposerProps {
     label: string | null;
     options: Array<{ value: string; label: string; desc?: string }>;
     onModelChange(modelId: string | null): void;
+    /** 团队无可用模型的空态引导（模型选择器常驻批——PM 派单：控件永远在，
+     *  zcode 从不隐藏；菜单尾渲染引导项，点击 onGo 跳供应商页）；缺省不渲染 */
+    emptyHint?: { text: string; onGo(): void };
   } | null;
 }
 
@@ -487,38 +488,6 @@ export function Composer(props: ComposerProps) {
                 </button>
               </>
             ) : null}
-            {/* 会话控制选择器（设置页三项进 composer 批）：ComposerMenu 基座
-                三组合一浮层——任务类型/思考等级/审批策略（组头小节+当前项勾选）；
-                触发器 pill=审批策略当前值（zcode 左簇控制选择器同位同形态；
-                null=「默认策略」）。running 期隐藏（不介入在途轮，同模型快切）；
-                独立渲染不依赖附件通道 */}
-            {props.sessionControls && !props.running ? (
-              <ComposerMenu
-                testid="composer-controls-menu"
-                ariaLabel="会话控制"
-                triggerTitle="会话控制（任务类型 / 思考等级 / 审批策略）"
-                items={buildControlItems(props.sessionControls)}
-                onSelect={(v) => {
-                  const idx = v.indexOf(':');
-                  if (idx <= 0) return;
-                  const field = v.slice(0, idx) as 'taskType' | 'thinkingLevel' | 'approvalPolicy';
-                  const raw = v.slice(idx + 1);
-                  props.sessionControls!.onControlChange({ [field]: raw === '' ? null : raw });
-                }}
-                trigger={
-                  <>
-                    <Icon size={14}>{ICON_HAND}</Icon>
-                    <span className="composer-menu-trigger-label">
-                      {props.sessionControls.approvalPolicy
-                        ? (APPROVAL_LABELS[props.sessionControls.approvalPolicy] ??
-                          props.sessionControls.approvalPolicy)
-                        : '默认策略'}
-                    </span>
-                    <Icon size={12}>{ICON_CHEVRON_DOWN}</Icon>
-                  </>
-                }
-              />
-            ) : null}
             {/* vision 门控提示（审计 P3 #24 对齐参考实现 plus-menu-hint 文案）：
                 无 VL 模型时「+」旁常显——图片被拒收的在场解释 */}
             {!props.running && props.upload && props.visionEnabled === false ? (
@@ -534,6 +503,33 @@ export function Composer(props: ComposerProps) {
             {/* 上下文容量圆环（参照 chat-context-usage-trigger：幽灵图标钮位、
                 悬停显面板） */}
             <UsageIndicator usage={props.usage ?? null} />
+            {/* 会话配置选择器（收纳重构批：右簇常驻触发器「⚙ 会话配置」——底栏
+                两控件管全部会话配置，对齐 zcode 密度）。菜单内联 pill 式两段
+                （思考等级/审批策略——owner 裁定废除 menuitem 纵列与「跟随默认」
+                占位）；点 pill 即改即存不关浮层（连续调两段）；running 期隐藏
+                （不介入在途轮） */}
+            {props.sessionControls && !props.running ? (
+              <ComposerMenu
+                testid="composer-controls-menu"
+                ariaLabel="会话配置"
+                triggerTitle="会话配置（思考等级 / 审批策略）"
+                items={buildControlItems(props.sessionControls)}
+                onSelect={(v) => {
+                  const idx = v.indexOf(':');
+                  if (idx <= 0) return;
+                  const field = v.slice(0, idx) as 'thinkingLevel' | 'approvalPolicy';
+                  const raw = v.slice(idx + 1);
+                  props.sessionControls!.onControlChange({ [field]: raw });
+                }}
+                trigger={
+                  <>
+                    <Icon size={14}>{ICON_SETTINGS}</Icon>
+                    <span className="composer-menu-trigger-label">会话配置</span>
+                    <Icon size={12}>{ICON_CHEVRON_DOWN}</Icon>
+                  </>
+                }
+              />
+            ) : null}
             {/* 模型快切富菜单（控件 zcode 化批：ComposerMenu 基座——菜单项=图标+
                 displayName+供应商次级说明+当前项勾选；触发器 pill=当前模型名+
                 chevron，置发送钮左侧对齐 zcode 底栏右簇）。首项=默认模型占位
@@ -558,7 +554,9 @@ export function Composer(props: ComposerProps) {
                   {
                     value: '',
                     title: '默认模型',
-                    desc: '跟随团队默认设置',
+                    desc: props.modelSelector.emptyHint
+                      ? '当前未指定模型'
+                      : '跟随团队默认设置',
                     icon: <Icon size={14}>{ICON_BRAIN}</Icon>,
                     selected:
                       props.modelSelector.value == null ||
@@ -573,8 +571,23 @@ export function Composer(props: ComposerProps) {
                     icon: <Icon size={14}>{ICON_BRAIN}</Icon>,
                     selected: o.value === props.modelSelector!.value,
                   })),
+                  ...(props.modelSelector.emptyHint
+                    ? [
+                        {
+                          value: '__go_providers__',
+                          title: props.modelSelector.emptyHint.text,
+                          icon: <Icon size={14}>{ICON_PLUS}</Icon>,
+                        },
+                      ]
+                    : []),
                 ]}
-                onSelect={(v) => props.modelSelector!.onModelChange(v === '' ? null : v)}
+                onSelect={(v) => {
+                  if (v === '__go_providers__') {
+                    props.modelSelector!.emptyHint?.onGo();
+                    return;
+                  }
+                  props.modelSelector!.onModelChange(v === '' ? null : v);
+                }}
               />
             ) : null}
             {props.running ? (
@@ -631,39 +644,35 @@ export function Composer(props: ComposerProps) {
   );
 }
 
-/** 会话控制菜单 items 组装（设置页三项进 composer 批）：三组（任务类型/思考
- *  等级/审批策略）共用一个浮层——组头小节（group 条目非交互）+ 跟随默认项
- *  （value field: 空=null 回落全局默认，语义保真）+ 显式值项（当前值勾选）。
- *  值表复用 SessionSettingsPage 导出常量（同一受控词表，防双份漂移）。 */
+/** 会话配置菜单 items 组装（收纳重构批终稿）：两段内联 pill 式（思考等级/
+ *  审批策略——任务类型段 owner 裁定移除）。无「跟随默认」占位（owner 裁定
+ *  只留具体选项；null=未显式设置无选中态、组头 currentLabel 显「默认」——
+ *  服务端运行时尚无全局默认解析回显链，不伪造选中态，A 档诚实显示）。值表
+ *  复用 SessionSettingsPage 导出常量（同一受控词表，防双份漂移）。 */
 function buildControlItems(c: NonNullable<ComposerProps['sessionControls']>): ComposerMenuItem[] {
   return [
-    { value: '', title: '', group: '任务类型' },
-    { value: 'taskType:', title: '跟随默认', desc: '不路由走供应商默认锚', selected: c.taskType == null },
-    ...TASK_TYPES.map((v) => ({
-      value: `taskType:${v}`,
-      title: TASK_TYPE_LABELS[v] ?? v,
-      selected: c.taskType === v,
-    })),
-    { value: '', title: '', group: '思考等级' },
-    { value: 'thinkingLevel:', title: '跟随默认', desc: '回落全局默认设置', selected: c.thinkingLevel == null },
-    ...THINKING_LEVELS.map((v) => ({
-      value: `thinkingLevel:${v}`,
-      title: THINKING_LABELS[v] ?? v,
-      selected: c.thinkingLevel === v,
-    })),
-    { value: '', title: '', group: '审批策略' },
-    { value: 'approvalPolicy:', title: '跟随默认', desc: '回落全局默认策略', selected: c.approvalPolicy == null },
-    ...APPROVAL_POLICIES.map((v) => ({
-      value: `approvalPolicy:${v}`,
-      title: APPROVAL_LABELS[v] ?? v,
-      desc:
-        v === 'always'
-          ? '每次执行工具前确认'
-          : v === 'if_needed'
-            ? '高风险操作时确认'
-            : '自动执行不再询问',
-      selected: c.approvalPolicy === v,
-    })),
+    {
+      value: '',
+      title: '',
+      group: '思考等级',
+      currentLabel: c.thinkingLevel ? (THINKING_LABELS[c.thinkingLevel] ?? c.thinkingLevel) : '默认',
+      pills: THINKING_LEVELS.map((v) => ({
+        value: `thinkingLevel:${v}`,
+        label: THINKING_LABELS[v] ?? v,
+        selected: c.thinkingLevel === v,
+      })),
+    },
+    {
+      value: '',
+      title: '',
+      group: '审批策略',
+      currentLabel: c.approvalPolicy ? (APPROVAL_LABELS[c.approvalPolicy] ?? c.approvalPolicy) : '默认',
+      pills: APPROVAL_POLICIES.map((v) => ({
+        value: `approvalPolicy:${v}`,
+        label: APPROVAL_LABELS[v] ?? v,
+        selected: c.approvalPolicy === v,
+      })),
+    },
   ];
 }
 

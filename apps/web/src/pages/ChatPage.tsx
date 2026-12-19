@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router';
+import { Link, useParams, useSearchParams, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
 import { msg } from '@/feedback';
@@ -112,6 +112,7 @@ function hasFilePayload(dt: DataTransfer | null): boolean {
 function ChatInner(props: { sessionId: string }) {
   const client = useApi();
   const { session, reload: reloadSession } = useSession(client, props.sessionId);
+  const navigate = useNavigate();
   const state = useChatState();
   const dispatch = useChatDispatch();
   const [approvalBusy, setApprovalBusy] = useState(false);
@@ -379,12 +380,13 @@ function ChatInner(props: { sessionId: string }) {
     },
     [session, teamModels, client, props.sessionId, reloadSession],
   );
-  // ── 会话控制选择器（设置页三项进 composer 批——PM 裁定 zcode 富菜单形态）──
-  // 任务类型/思考等级/审批策略三项切换 = PATCH settings 全字段替换（同模型快切
-  // 保存语义：session.settings 现字段展开 + patch 字段替换；null=回落全局默认，
-  // EMPTY_SETTINGS 兜底从未配置过的会话）。保存后 reload 刷新。
+  // ── 会话配置选择器（收纳重构批——PM 裁定：composer 两控件管全部会话配置）──
+  // 思考等级/审批策略两段切换 = PATCH settings 全字段替换（同模型快切保存语义：
+  // session.settings 现字段展开 + patch 字段替换；EMPTY_SETTINGS 兜底从未配置过
+  // 的会话）。任务类型段 owner 裁定移除不暴露 UI（taskType 前端零写入，服务端
+  // 缺省 general 静默维持）。保存后 reload 刷新。
   const onControlChange = useCallback(
-    (patch: { taskType?: string | null; thinkingLevel?: string | null; approvalPolicy?: string | null }) => {
+    (patch: { thinkingLevel?: string | null; approvalPolicy?: string | null }) => {
       if (!session) return;
       const nextSettings = { ...EMPTY_SETTINGS, ...(session.settings ?? {}), ...patch };
       void client
@@ -399,40 +401,47 @@ function ChatInner(props: { sessionId: string }) {
   );
   const sessionControls = session
     ? {
-        taskType: session.settings?.taskType ?? null,
         thinkingLevel: session.settings?.thinkingLevel ?? null,
         approvalPolicy: session.settings?.approvalPolicy ?? null,
         onControlChange,
       }
     : null;
 
-  // 快切控件数据组装（控件 zcode 化批富菜单形态）：options=团队可用模型
-  // （label=displayName 纯名、desc=供应商名次级说明，团队默认模型 desc 加锚）；
-  // label=当前绑定模型 displayName（null=跟随默认）；会话无团队归属或清单空不渲染
-  const modelSelector =
-    session?.teamId && teamModels.length > 0
-      ? {
-          value: sessionModelId,
-          label: sessionModelId
-            ? (teamModels.find((m) => m.id === sessionModelId)?.displayName ?? null)
-            : null,
-          options: teamModels.map((m) => {
-            const providerName = teamProviders.find((p) => p.id === m.providerId)?.name;
-            return {
-              value: m.id,
-              label: m.displayName,
-              desc: providerName
-                ? m.isDefault
-                  ? `${providerName} · 团队默认`
-                  : providerName
-                : m.isDefault
-                  ? '团队默认'
-                  : undefined,
-            };
-          }),
-          onModelChange: onModelChange,
-        }
-      : null;
+  // 快切控件数据组装（控件 zcode 化批富菜单形态 + 模型选择器常驻批——PM 派单
+  // 可见性反转：控件永远在，zcode 从不隐藏；团队无模型时 options 空+空态引导项
+  // 跳供应商页）：options=团队可用模型（label=displayName 纯名、desc=供应商名
+  // 次级说明，团队默认模型 desc 加锚）；label=当前绑定模型 displayName
+  // （null=跟随默认）；仅会话无团队归属不渲染
+  const modelSelector = session?.teamId
+    ? {
+        value: sessionModelId,
+        label: sessionModelId
+          ? (teamModels.find((m) => m.id === sessionModelId)?.displayName ?? null)
+          : null,
+        options: teamModels.map((m) => {
+          const providerName = teamProviders.find((p) => p.id === m.providerId)?.name;
+          return {
+            value: m.id,
+            label: m.displayName,
+            desc: providerName
+              ? m.isDefault
+                ? `${providerName} · 团队默认`
+                : providerName
+              : m.isDefault
+                ? '团队默认'
+                : undefined,
+          };
+        }),
+        onModelChange: onModelChange,
+        emptyHint:
+          teamModels.length === 0
+            ? {
+                text: '该团队暂无可用模型——请在供应商管理为团队添加模型',
+                onGo: () => navigate(`/teams/${session.teamId}/providers`),
+              }
+            : undefined,
+      }
+    : null;
 
   // 等待 callId 集（pending 交互态标注锚）：恢复列表（刷新态等待表）+ SSE 实时卡
   // ——命中交互生命周期卡（held/unknown 相位）升级 pending 交互态（回放与实时

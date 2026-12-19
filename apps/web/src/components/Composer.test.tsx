@@ -710,17 +710,16 @@ describe('Composer 模型快切富菜单', () => {
   });
 });
 
-// ---- 会话控制选择器（设置页三项进 composer 批）----
+// ---- 会话配置选择器（收纳重构批终态：右簇「⚙ 会话配置」+内联 pill 式两段）----
 
-describe('Composer 会话控制选择器（任务类型/思考等级/审批策略三组合一富菜单）', () => {
+describe('Composer 会话配置选择器（思考等级/审批策略两段内联 pill）', () => {
   const controls = {
-    taskType: 'complex' as string | null,
-    thinkingLevel: null as string | null,
+    thinkingLevel: 'medium' as string | null,
     approvalPolicy: 'if_needed' as string | null,
     onControlChange: () => {},
   };
 
-  it('触发器 pill 上墙=审批策略当前值（null=默认策略）；running 期隐藏', () => {
+  it('右簇触发器=「⚙ 会话配置」固定文案；running 期隐藏', () => {
     const onControlChange = vi.fn();
     const first = render(
       <Composer
@@ -731,7 +730,7 @@ describe('Composer 会话控制选择器（任务类型/思考等级/审批策�
         sessionControls={{ ...controls, onControlChange }}
       />,
     );
-    expect(screen.getByTestId('composer-controls-menu-trigger')).toHaveTextContent('按需确认');
+    expect(screen.getByTestId('composer-controls-menu-trigger')).toHaveTextContent('会话配置');
     first.unmount();
     render(
       <Composer
@@ -745,7 +744,7 @@ describe('Composer 会话控制选择器（任务类型/思考等级/审批策�
     expect(screen.queryByTestId('composer-controls-menu-trigger')).not.toBeInTheDocument();
   });
 
-  it('展开菜单：三组组头+跟随默认项+显式值项上墙，当前值勾选；点显式值回调带 field patch', async () => {
+  it('菜单两段内联 pill：组头+当前值标签、选中 pill 高亮（aria-pressed）、任务类型段退役', async () => {
     const onControlChange = vi.fn();
     render(
       <Composer
@@ -757,16 +756,21 @@ describe('Composer 会话控制选择器（任务类型/思考等级/审批策�
       />,
     );
     await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
-    expect(screen.getByText('任务类型')).toBeInTheDocument();
+    // 两段组头+当前值标签（显式值）
     expect(screen.getByText('思考等级')).toBeInTheDocument();
     expect(screen.getByText('审批策略')).toBeInTheDocument();
-    expect(screen.getByRole('menuitem', { name: /复杂任务/ })).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByRole('menuitem', { name: /总是确认/ })).toHaveAttribute('aria-checked', 'false');
-    await userEvent.click(screen.getByTestId('composer-controls-menu-item-approvalPolicy:auto'));
-    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto' });
+    expect(screen.getByTestId('composer-controls-menu-group-思考等级')).toHaveTextContent('中');
+    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent('按需确认');
+    // 任务类型段退役（owner 裁定：内部机制不暴露 UI）
+    expect(screen.queryByText('任务类型')).not.toBeInTheDocument();
+    // 选中 pill 高亮（aria-pressed）
+    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:medium')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:low')).toHaveAttribute('aria-pressed', 'false');
+    // 无「跟随默认」占位（owner 裁定只留具体选项）
+    expect(screen.queryByText('跟随默认')).not.toBeInTheDocument();
   });
 
-  it('点「跟随默认」项：回调带 null（回落全局默认语义）', async () => {
+  it('点 pill 即改即存：回调带 field patch；浮层保持开（连续调两段）', async () => {
     const onControlChange = vi.fn();
     render(
       <Composer
@@ -778,7 +782,58 @@ describe('Composer 会话控制选择器（任务类型/思考等级/审批策�
       />,
     );
     await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
-    await userEvent.click(screen.getByTestId('composer-controls-menu-item-taskType:'));
-    expect(onControlChange).toHaveBeenCalledWith({ taskType: null });
+    await userEvent.click(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:auto'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto' });
+    // pill 连续调节语义：浮层不关闭（点外/Esc 才关）
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+  });
+
+  it('未显式设置（null）：无选中 pill、组头当前值显「默认」（A 档诚实显示不伪造回显）', async () => {
+    const onControlChange = vi.fn();
+    render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        sessionControls={{ thinkingLevel: null, approvalPolicy: null, onControlChange }}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
+    expect(screen.getByTestId('composer-controls-menu-group-思考等级')).toHaveTextContent('默认');
+    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent('默认');
+    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:low')).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:always')).toHaveAttribute('aria-pressed', 'false');
+  });
+});
+
+describe('Composer 模型选择器常驻（无模型空态引导）', () => {
+  it('团队无模型：选择器常驻（触发器=默认模型占位），菜单含空态引导项，点击走 onGo 不调 onModelChange', async () => {
+    const onModelChange = vi.fn();
+    const onGo = vi.fn();
+    render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        modelSelector={{
+          value: null,
+          label: null,
+          options: [],
+          onModelChange,
+          emptyHint: { text: '该团队暂无可用模型——请在供应商管理为团队添加模型', onGo },
+        }}
+      />,
+    );
+    // 常驻：无模型也渲染（触发器 pill=默认模型占位）
+    const trigger = screen.getByTestId('composer-model-menu-trigger');
+    expect(trigger).toHaveTextContent('默认模型');
+    await userEvent.click(trigger);
+    expect(screen.getByRole('menuitem', { name: /默认模型/ })).toHaveAttribute('aria-checked', 'true');
+    // 空态引导项上墙，点击走 onGo（不触发模型切换回调）
+    await userEvent.click(screen.getByRole('menuitem', { name: /该团队暂无可用模型/ }));
+    expect(onGo).toHaveBeenCalledTimes(1);
+    expect(onModelChange).not.toHaveBeenCalled();
   });
 });
