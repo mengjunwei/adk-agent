@@ -114,6 +114,10 @@ async fn insert_foreign_tenant_user(conn: &DatabaseConnection) -> Uuid {
         name: Set("foreign-t".into()),
         brand_ref: Set(None),
         created_at: Set(now),
+
+        status: Set(1),
+
+        archived_at: Set(None),
     };
     t.insert(conn)
         .await

@@ -95,6 +95,10 @@ impl TenantTeamService {
             // = 空租户占位，创建后经 grant_tenant_admin 落位）
             created_by: Set(admin.as_ref().map(|(user, _)| *user)),
             created_at: Set(chrono::Utc::now()),
+
+            status: Set(1),
+
+            archived_at: Set(None),
         };
         let txn = conn.begin().await.map_err(db_err)?;
         let result = async {

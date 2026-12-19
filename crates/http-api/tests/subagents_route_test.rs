@@ -286,6 +286,10 @@ async fn list_session_subagents_scoped_by_access() {
         name: Set("sa-route-foreign".into()),
         brand_ref: Set(None),
         created_at: Set(now),
+
+        status: Set(1),
+
+        archived_at: Set(None),
     }
     .insert(state.db.conn())
     .await
@@ -720,6 +724,10 @@ async fn cancel_subagent_scoped_by_access() {
         name: Set("sa-cancel-foreign".into()),
         brand_ref: Set(None),
         created_at: Set(now),
+
+        status: Set(1),
+
+        archived_at: Set(None),
     }
     .insert(state.db.conn())
     .await

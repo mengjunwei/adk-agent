@@ -211,6 +211,8 @@ async fn insert_tenant(conn: &DatabaseConnection) -> (Uuid, Uuid) {
             created_by: Set(None),
             name: Set(format!("t-{id}")),
             brand_ref: Set(None),
+            status: Set(1),
+            archived_at: Set(None),
             created_at: Set(chrono::Utc::now()),
         }
         .insert(conn)

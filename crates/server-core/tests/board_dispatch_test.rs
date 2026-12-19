@@ -336,6 +336,10 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
         name: Set("board-dsp-t".into()),
         brand_ref: Set(None),
         created_at: Set(now),
+
+        status: Set(1),
+
+        archived_at: Set(None),
     };
     tenant_row
         .insert(conn)

@@ -640,6 +640,8 @@ async fn hook_rig() -> (Arc<DbSessionService>, db_core::Database, Uuid, Arc<Runn
     let now = chrono::Utc::now();
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
+        status: Set(1),
+        archived_at: Set(None),
         name: Set(format!("tenant-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(now),
@@ -842,6 +844,8 @@ async fn report_rig(final_text: &str) -> ReportFixture {
     let now = chrono::Utc::now();
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
+        status: Set(1),
+        archived_at: Set(None),
         name: Set(format!("tenant-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(now),

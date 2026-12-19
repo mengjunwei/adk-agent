@@ -41,6 +41,8 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     // teams.tenant_id FK→tenants——租户行先行
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
+        status: Set(1),
+        archived_at: Set(None),
         name: Set(format!("fork-test-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),

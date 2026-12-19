@@ -290,6 +290,10 @@ async fn seed_tenant_and_user(
         name: Set("测试租户".into()),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
+
+        status: Set(1),
+
+        archived_at: Set(None),
     }
     .insert(db.conn())
     .await

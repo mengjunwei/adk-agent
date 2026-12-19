@@ -1142,3 +1142,66 @@ async fn session_list_follows_grants() {
         "缺 session:create 新建 403（写门不放宽；projectId 已带——422 不会抢在 403 前）"
     );
 }
+
+/// W-NEW-10/234 之③：platform 租户管理端点——改名/停用/软删（PlatformAdmin 门控）。
+#[tokio::test]
+async fn platform_tenant_rename_disable_delete_contract() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let t = signed_access_token(org.admin_user);
+    // 建靶租户（无 adminUsername=操作人自举）
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({ "name": "rename-target" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建靶租户 200：{json}");
+    let tid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    let detail_url = format!("/api/platform/tenants/{tid}");
+
+    // 改名
+    let (status, json) = send(
+        &app,
+        Method::PATCH,
+        &detail_url,
+        Some(&t),
+        Some(serde_json::json!({ "name": "renamed-tenant" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "改名 200：{json}");
+    assert_eq!(json["data"]["name"], "renamed-tenant", "改名生效：{json}");
+
+    // 停用
+    let (status, json) = send(
+        &app,
+        Method::PATCH,
+        &detail_url,
+        Some(&t),
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "停用 200：{json}");
+    assert_eq!(json["data"]["status"], 0, "停用生效：{json}");
+
+    // 软删（archived_at 置当前——行保留可审计；无 GET detail 端点，经库断言）
+    let (status, _) = send(&app, Method::DELETE, &detail_url, Some(&t), None).await;
+    assert_eq!(status, StatusCode::OK, "软删 200");
+    {
+        use sea_orm::{ColumnTrait as CC, EntityTrait as ET, QueryFilter as QF};
+        let row = db_entities::tenants::Entity::find()
+            .filter(db_entities::tenants::Column::Id.eq(
+                uuid::Uuid::parse_str(&tid).unwrap_or_else(|e| panic!("租户 id 解析失败: {e}")),
+            ))
+            .one(org.state.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查租户失败: {e}"));
+        let row = row.unwrap_or_else(|| panic!("软删行应保留"));
+        assert!(
+            row.archived_at.is_some(),
+            "软删后 archived_at 应在位：{row:?}"
+        );
+    }
+}

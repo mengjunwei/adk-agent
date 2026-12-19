@@ -125,6 +125,8 @@ async fn insert_session(
     if tenant_exists.is_none() {
         db_entities::tenants::ActiveModel {
             id: Set(tenant),
+            status: Set(1),
+            archived_at: Set(None),
             created_by: Set(None),
             name: Set(format!("audit-{tenant}")),
             brand_ref: Set(None),

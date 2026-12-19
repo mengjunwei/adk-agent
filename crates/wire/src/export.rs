@@ -68,6 +68,8 @@ pub fn export_all_ts(dir: &str) -> AppResult<usize> {
     export_type!(dir, &mut failures, VisibilityBody);
     // 项目域（P2 批 2）：项目投影
     export_type!(dir, &mut failures, ProjectDto);
+    // 插件域（QA-DEF-P3-PLUGIN 批 1 骨架）：插件投影
+    export_type!(dir, &mut failures, PluginDto);
     // SSE 与错误信封
     export_type!(dir, &mut failures, SseEvent);
     export_type!(dir, &mut failures, util::ErrorEnvelope);

@@ -283,3 +283,100 @@ pub async fn delete_user(
         Err(e) => org_err(e),
     }
 }
+
+// ---- 租户管理（PM 批 234 之③）：改名/停用/删除（PlatformAdmin 门控）----
+
+/// PATCH /api/platform/tenants/{id} —— 改名/停用/恢复（name/status 可选字段）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchTenantBody {
+    #[serde(default)]
+    pub name: Option<String>,
+    /// true=停用（status 0）/ false=恢复（status 1）
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+pub async fn patch_tenant(
+    State(state): State<AppState>,
+    PlatformAdmin(_p): PlatformAdmin,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+    axum::Json(body): axum::Json<PatchTenantBody>,
+) -> Response {
+    use sea_orm::ActiveModelTrait;
+    let row = match db_entities::tenants::Entity::find_by_id(id)
+        .one(state.db.conn())
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return org_err(util::AppError::NotFound),
+        Err(e) => return org_err(util::AppError::Database(e.to_string())),
+    };
+    let mut am = db_entities::tenants::ActiveModel {
+        id: sea_orm::Set(row.id),
+        ..Default::default()
+    };
+    if let Some(name) = &body.name {
+        let name = name.trim();
+        if name.is_empty() {
+            return org_err(util::AppError::Invalid("租户名不可为空".into()));
+        }
+        // 同名唯一校验（他租户占用即拒）
+        let dup = state
+            .tenant_team
+            .list_tenants()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .any(|t| t.id != id && t.name == name);
+        if dup {
+            return org_err(util::AppError::Invalid(format!(
+                "租户名 \"{name}\" 已被其他租户占用"
+            )));
+        }
+        am.name = sea_orm::Set(name.to_string());
+    }
+    if let Some(enabled) = body.enabled {
+        am.status = sea_orm::Set(if enabled { 1 } else { 0 });
+    }
+    if am.name.is_not_set() && am.status.is_not_set() {
+        return org_err(util::AppError::Invalid(
+            "无可更新字段（name/enabled）".into(),
+        ));
+    }
+    match am.update(state.db.conn()).await {
+        Ok(updated) => ok_json(serde_json::json!({
+            "id": updated.id.to_string(),
+            "name": updated.name,
+            "status": updated.status,
+        })),
+        Err(e) => org_err(util::AppError::Database(e.to_string())),
+    }
+}
+
+/// DELETE /api/platform/tenants/{id} —— 软删（archived_at 置当前，非物理删除；
+/// 关联 teams/sessions 等保留可审计）。恢复=SQL 层 archived_at 置 NULL（V1 无端点）。
+pub async fn delete_tenant(
+    State(state): State<AppState>,
+    PlatformAdmin(_p): PlatformAdmin,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> Response {
+    use sea_orm::ActiveModelTrait;
+    let row = match db_entities::tenants::Entity::find_by_id(id)
+        .one(state.db.conn())
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return org_err(util::AppError::NotFound),
+        Err(e) => return org_err(util::AppError::Database(e.to_string())),
+    };
+    let mut am = db_entities::tenants::ActiveModel {
+        id: sea_orm::Set(row.id),
+        ..Default::default()
+    };
+    am.archived_at = sea_orm::Set(Some(chrono::Utc::now()));
+    match am.update(state.db.conn()).await {
+        Ok(_) => ok_json(serde_json::json!({})),
+        Err(e) => org_err(util::AppError::Database(e.to_string())),
+    }
+}

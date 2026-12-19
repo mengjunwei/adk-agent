@@ -17,6 +17,7 @@ pub mod m20261215_000001_sessions_provider_fk_drop;
 pub mod m20261216_000001_rbac_derived_membership;
 mod m20261219_000001_skill_mcp_display_name;
 mod m20261219_000002_plugins;
+mod m20261219_000003_tenant_management;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -47,6 +48,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261216_000001_rbac_derived_membership::Migration),
             Box::new(m20261219_000001_skill_mcp_display_name::Migration),
             Box::new(m20261219_000002_plugins::Migration),
+            Box::new(m20261219_000003_tenant_management::Migration),
         ]
     }
 }

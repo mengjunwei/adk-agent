@@ -107,6 +107,10 @@ async fn seed_tenant(db: &db_core::Database) -> Uuid {
         name: Set("goal-asm-t".into()),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
+
+        status: Set(1),
+
+        archived_at: Set(None),
     };
     row.insert(db.conn())
         .await

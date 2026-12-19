@@ -106,10 +106,11 @@ async fn applied_migration_version_recorded() {
     // 供应商删除始终允许追加 m20261215_000001_sessions_provider_fk_drop 更新为 13；
     // RBAC 精简追加 m20261216_000001_rbac_derived_membership 更新为 14；
     // 中文名称批追加 m20261219_000001_skill_mcp_display_name 更新为 15；
-    // 插件系统批 1 骨架追加 m20261219_000002_plugins 更新为 16
+    // 插件系统批 1 骨架追加 m20261219_000002_plugins 更新为 16；
+    // 租户管理批追加 m20261219_000003_tenant_management 更新为 17
     assert_eq!(
-        applied, 16,
-        "恰好十六个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
+        applied, 17,
+        "恰好十七个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
          m20251206_000002_board + m20261206_000003_subagent + m20261206_000004_skill + \
          m20261206_000005_subagent_fork + m20261208_000001_approval_pending + \
          m20261208_000002_goal_time + m20261210_000001_event_kind_range + \
@@ -117,7 +118,8 @@ async fn applied_migration_version_recorded() {
          m20261214_000002_provider_binding + m20261215_000001_sessions_provider_fk_drop + \
          m20261216_000001_rbac_derived_membership + \
          m20261219_000001_skill_mcp_display_name + \
-         m20261219_000002_plugins）"
+         m20261219_000002_plugins + \
+         m20261219_000003_tenant_management）"
     );
 }
 

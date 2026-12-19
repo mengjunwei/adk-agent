@@ -23,6 +23,10 @@ async fn seed_tenant_user(db: &db_core::Database) -> (Uuid, Uuid) {
         name: Set("t0".into()),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
+
+        status: Set(1),
+
+        archived_at: Set(None),
     }
     .insert(db.conn())
     .await

@@ -49,6 +49,8 @@ async fn seed_tenant_user(db: &db_core::Database, tenant: uuid::Uuid, owner: uui
     use sea_orm::{ActiveModelTrait, Set};
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
+        status: Set(1),
+        archived_at: Set(None),
         name: Set(format!("tenant-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),

@@ -16,6 +16,11 @@ pub struct Model {
     /// 迁移回填自派生前 tenant_admin 成员行，零存量后非 NULL）
     #[sea_orm(nullable)]
     pub created_by: Option<Uuid>,
+    /// 1 启用 / 0 停用（租户管理批：停用=租户内会话拒绝新建，登录面不阻断）
+    pub status: i16,
+    /// 软删时间（对齐 teams/projects 软删口径；NULL=未删）
+    #[sea_orm(nullable)]
+    pub archived_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
 }
 

@@ -32,6 +32,8 @@ pub async fn seed_org<C: ConnectionTrait>(
         id: Set(tenant),
         name: Set(format!("t-{tenant}")),
         brand_ref: Set(None),
+        status: Set(1),
+        archived_at: Set(None),
         created_at: Set(chrono::Utc::now()),
     }
     .insert(conn)

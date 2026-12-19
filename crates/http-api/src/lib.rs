@@ -236,6 +236,11 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             get(routes::platform::list_tenants).post(routes::platform::create_tenant),
         )
         .route(
+            "/api/platform/tenants/{id}",
+            axum::routing::patch(routes::platform::patch_tenant)
+                .delete(routes::platform::delete_tenant),
+        )
+        .route(
             "/api/platform/users",
             get(routes::platform::list_users).post(routes::platform::create_user),
         )

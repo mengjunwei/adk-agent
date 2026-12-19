@@ -129,6 +129,8 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
     // 先补 tenants / teams 父行再种 sessions。
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
+        status: Set(1),
+        archived_at: Set(None),
         name: Set(format!("router-it-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),

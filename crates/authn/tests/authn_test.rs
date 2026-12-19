@@ -26,6 +26,9 @@ async fn setup() -> (AuthService, db_core::Database, Uuid, Uuid) {
         name: sea_orm::Set("t0".into()),
         brand_ref: sea_orm::Set(None),
         created_at: sea_orm::Set(chrono::Utc::now()),
+
+        status: sea_orm::Set(1),
+        archived_at: sea_orm::Set(None),
     }
     .insert(db.conn())
     .await
