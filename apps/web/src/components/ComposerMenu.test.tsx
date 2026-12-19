@@ -44,6 +44,29 @@ describe('ComposerMenu 富菜单基座（composer 控件 zcode 化批）', () =>
     expect(screen.getByRole('menuitem', { name: /GLM-5.4/ })).toHaveAttribute('aria-checked', 'false');
   });
 
+  it('分组头条目：非交互组头渲染（会话配置三组共用浮层）', async () => {
+    render(
+      <ComposerMenu
+        testid="cfg"
+        ariaLabel="会话控制"
+        trigger={<span>默认策略</span>}
+        items={[
+          { value: '', title: '', group: '任务类型' },
+          { value: 'a', title: '通用' },
+          { value: '', title: '', group: '审批策略' },
+          { value: 'b', title: '总是确认' },
+        ]}
+        onSelect={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('cfg-trigger'));
+    expect(screen.getByTestId('cfg-group-任务类型')).toBeInTheDocument();
+    expect(screen.getByTestId('cfg-group-审批策略')).toBeInTheDocument();
+    // 组头不是 menuitem（不可点选）
+    expect(screen.getAllByRole('menuitem')).toHaveLength(2);
+    expect(screen.getByText('通用')).toBeInTheDocument();
+  });
+
   it('点选项：回调带 value 且浮层收起', async () => {
     const { onSelect } = setup();
     await userEvent.click(screen.getByRole('button', { name: '切换模型' }));

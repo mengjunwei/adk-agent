@@ -10,14 +10,14 @@ import { Alert, Button, Select } from 'antd';
 import { useApi } from '@/api/context';
 import type { ModelDto, Page, ProviderDto, SessionDto, SessionSettings } from '@/api/types';
 
-const THINKING_LEVELS = ['off', 'low', 'medium', 'high'] as const;
-const APPROVAL_POLICIES = ['always', 'if_needed', 'auto'] as const;
-const THINKING_LABELS: Record<string, string> = { off: '关闭', low: '低', medium: '中', high: '高' };
-const APPROVAL_LABELS: Record<string, string> = { always: '总是确认', if_needed: '按需确认', auto: '自动批准' };
+export const THINKING_LEVELS = ['off', 'low', 'medium', 'high'] as const;
+export const APPROVAL_POLICIES = ['always', 'if_needed', 'auto'] as const;
+export const THINKING_LABELS: Record<string, string> = { off: '关闭', low: '低', medium: '中', high: '高' };
+export const APPROVAL_LABELS: Record<string, string> = { always: '总是确认', if_needed: '按需确认', auto: '自动批准' };
 
 // 任务类型（批4a 受控五值；general = 不路由走供应商默认锚）
-const TASK_TYPES = ['general', 'complex', 'vision', 'compaction', 'simple'] as const;
-const TASK_TYPE_LABELS: Record<string, string> = {
+export const TASK_TYPES = ['general', 'complex', 'vision', 'compaction', 'simple'] as const;
+export const TASK_TYPE_LABELS: Record<string, string> = {
   general: '通用（走默认模型）',
   complex: '复杂任务',
   vision: '视觉任务',
@@ -34,7 +34,7 @@ const TAG_LABELS: Record<string, string> = {
 
 // wire SessionSettings 全字段（v8：providerId 必填、taskType 路由信号新增）；
 // 会话 settings 字段为 null（从未配置过）时以此空值形态作为编辑底稿。
-const EMPTY_SETTINGS: SessionSettings = {
+export const EMPTY_SETTINGS: SessionSettings = {
   modelId: null,
   providerId: '',
   taskType: null,

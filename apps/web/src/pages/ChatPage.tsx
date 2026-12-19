@@ -4,6 +4,7 @@ import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
 import { msg } from '@/feedback';
 import type { GoalSnapshot, ModelDto, Page, ProviderDto, SubagentSnapshot } from '@/api/types';
+import { EMPTY_SETTINGS } from '@/pages/SessionSettingsPage';
 import {
   useGoalSnapshot,
   usePendingApprovals,
@@ -378,6 +379,33 @@ function ChatInner(props: { sessionId: string }) {
     },
     [session, teamModels, client, props.sessionId, reloadSession],
   );
+  // ── 会话控制选择器（设置页三项进 composer 批——PM 裁定 zcode 富菜单形态）──
+  // 任务类型/思考等级/审批策略三项切换 = PATCH settings 全字段替换（同模型快切
+  // 保存语义：session.settings 现字段展开 + patch 字段替换；null=回落全局默认，
+  // EMPTY_SETTINGS 兜底从未配置过的会话）。保存后 reload 刷新。
+  const onControlChange = useCallback(
+    (patch: { taskType?: string | null; thinkingLevel?: string | null; approvalPolicy?: string | null }) => {
+      if (!session) return;
+      const nextSettings = { ...EMPTY_SETTINGS, ...(session.settings ?? {}), ...patch };
+      void client
+        .httpFetch(`/api/sessions/${props.sessionId}`, { method: 'PATCH', json: { settings: nextSettings } })
+        .then(() => {
+          msg.success('会话设置已更新');
+          return reloadSession();
+        })
+        .catch((e: unknown) => msg.error(e instanceof Error ? e.message : '设置保存失败'));
+    },
+    [session, client, props.sessionId, reloadSession],
+  );
+  const sessionControls = session
+    ? {
+        taskType: session.settings?.taskType ?? null,
+        thinkingLevel: session.settings?.thinkingLevel ?? null,
+        approvalPolicy: session.settings?.approvalPolicy ?? null,
+        onControlChange,
+      }
+    : null;
+
   // 快切控件数据组装（控件 zcode 化批富菜单形态）：options=团队可用模型
   // （label=displayName 纯名、desc=供应商名次级说明，团队默认模型 desc 加锚）；
   // label=当前绑定模型 displayName（null=跟随默认）；会话无团队归属或清单空不渲染
@@ -814,6 +842,7 @@ function ChatInner(props: { sessionId: string }) {
               <Composer
                 running={state.running}
                 modelSelector={modelSelector}
+                sessionControls={sessionControls}
                 upload={(file) =>
                   session?.teamId
                     ? client.upload(session.teamId, file)

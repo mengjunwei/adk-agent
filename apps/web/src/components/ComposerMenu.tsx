@@ -2,13 +2,16 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon, ICON_CHECK } from '@/components/icons';
 
 /** composer 富菜单项（zcode 形态：每项=图标+标题+次级说明+当前项勾选）。
- * icon 可选（模型菜单传品牌图标位）；selected=true 的项右侧渲染 ✓。 */
+ * icon 可选（模型菜单传品牌图标位）；selected=true 的项右侧渲染 ✓。
+ * group 非空 = 该条目为分组头（非交互小节标题，如「任务类型」「审批策略」——
+ * 会话配置菜单三组共用一个浮层；其余字段缺省）。 */
 export interface ComposerMenuItem {
   value: string;
   title: string;
   desc?: string;
   icon?: ReactNode;
   selected?: boolean;
+  group?: string;
 }
 
 /** composer 富菜单基座（composer 控件 zcode 化批）：自定义 popover 菜单——触发器
@@ -70,29 +73,39 @@ export function ComposerMenu(props: {
           role="menu"
           data-testid={props.testid ? `${props.testid}-pop` : undefined}
         >
-          {props.items.map((item) => (
-            <button
-              key={item.value}
-              type="button"
-              role="menuitem"
-              aria-checked={item.selected === true}
-              className={`composer-menu-item${item.selected ? ' is-selected' : ''}`}
-              data-testid={props.testid ? `${props.testid}-item-${item.value || 'default'}` : undefined}
-              onClick={() => {
-                setOpen(false);
-                props.onSelect(item.value);
-              }}
-            >
-              <span className="composer-menu-item-icon">{item.icon}</span>
-              <span className="composer-menu-item-body">
-                <span className="composer-menu-item-title">{item.title}</span>
-                {item.desc ? <span className="composer-menu-item-desc">{item.desc}</span> : null}
-              </span>
-              <span className="composer-menu-item-check">
-                {item.selected ? <Icon size={14}>{ICON_CHECK}</Icon> : null}
-              </span>
-            </button>
-          ))}
+          {props.items.map((item, idx) =>
+            item.group ? (
+              <div
+                key={`g-${idx}`}
+                className="composer-menu-group"
+                data-testid={props.testid ? `${props.testid}-group-${item.group}` : undefined}
+              >
+                {item.group}
+              </div>
+            ) : (
+              <button
+                key={item.value}
+                type="button"
+                role="menuitem"
+                aria-checked={item.selected === true}
+                className={`composer-menu-item${item.selected ? ' is-selected' : ''}`}
+                data-testid={props.testid ? `${props.testid}-item-${item.value || 'default'}` : undefined}
+                onClick={() => {
+                  setOpen(false);
+                  props.onSelect(item.value);
+                }}
+              >
+                <span className="composer-menu-item-icon">{item.icon}</span>
+                <span className="composer-menu-item-body">
+                  <span className="composer-menu-item-title">{item.title}</span>
+                  {item.desc ? <span className="composer-menu-item-desc">{item.desc}</span> : null}
+                </span>
+                <span className="composer-menu-item-check">
+                  {item.selected ? <Icon size={14}>{ICON_CHECK}</Icon> : null}
+                </span>
+              </button>
+            ),
+          )}
         </div>
       ) : null}
     </div>

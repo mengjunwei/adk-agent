@@ -709,3 +709,76 @@ describe('Composer 模型快切富菜单', () => {
     expect(onModelChange).toHaveBeenCalledWith(null);
   });
 });
+
+// ---- 会话控制选择器（设置页三项进 composer 批）----
+
+describe('Composer 会话控制选择器（任务类型/思考等级/审批策略三组合一富菜单）', () => {
+  const controls = {
+    taskType: 'complex' as string | null,
+    thinkingLevel: null as string | null,
+    approvalPolicy: 'if_needed' as string | null,
+    onControlChange: () => {},
+  };
+
+  it('触发器 pill 上墙=审批策略当前值（null=默认策略）；running 期隐藏', () => {
+    const onControlChange = vi.fn();
+    const first = render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        sessionControls={{ ...controls, onControlChange }}
+      />,
+    );
+    expect(screen.getByTestId('composer-controls-menu-trigger')).toHaveTextContent('按需确认');
+    first.unmount();
+    render(
+      <Composer
+        running={true}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        sessionControls={{ ...controls, onControlChange }}
+      />,
+    );
+    expect(screen.queryByTestId('composer-controls-menu-trigger')).not.toBeInTheDocument();
+  });
+
+  it('展开菜单：三组组头+跟随默认项+显式值项上墙，当前值勾选；点显式值回调带 field patch', async () => {
+    const onControlChange = vi.fn();
+    render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        sessionControls={{ ...controls, onControlChange }}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
+    expect(screen.getByText('任务类型')).toBeInTheDocument();
+    expect(screen.getByText('思考等级')).toBeInTheDocument();
+    expect(screen.getByText('审批策略')).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /复杂任务/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('menuitem', { name: /总是确认/ })).toHaveAttribute('aria-checked', 'false');
+    await userEvent.click(screen.getByTestId('composer-controls-menu-item-approvalPolicy:auto'));
+    expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto' });
+  });
+
+  it('点「跟随默认」项：回调带 null（回落全局默认语义）', async () => {
+    const onControlChange = vi.fn();
+    render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        sessionControls={{ ...controls, onControlChange }}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
+    await userEvent.click(screen.getByTestId('composer-controls-menu-item-taskType:'));
+    expect(onControlChange).toHaveBeenCalledWith({ taskType: null });
+  });
+});
