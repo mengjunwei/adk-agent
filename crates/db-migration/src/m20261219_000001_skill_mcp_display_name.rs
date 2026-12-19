@@ -30,8 +30,12 @@ impl MigrationTrait for Migration {
             // 回填=slug（存量数据不丢信息——列表优先显示名、slug 小字辅助）
             manager
                 .get_connection()
+                // W-NEW-16（QA 代码级发现采信）：列为 NOT NULL DEFAULT ''——存量
+                // 行得空串非 NULL，原 WHERE IS NULL 永不命中（有存量环境的回填
+                // 会落空）。改空串命中：仅覆写 DEFAULT 空串行（端点写入的真值
+                // display_name 不被迁移覆盖）
                 .execute_unprepared(&format!(
-                    "UPDATE {table} SET display_name = slug WHERE display_name IS NULL;"
+                    "UPDATE {table} SET display_name = slug WHERE display_name = '';"
                 ))
                 .await?;
         }

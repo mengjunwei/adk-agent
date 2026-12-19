@@ -366,3 +366,65 @@ async fn rbac_migration_snapshots_tenant_members_before_drop() {
     let _ = std::fs::remove_file(db_file.with_extension("db-wal"));
     let _ = std::fs::remove_file(db_file.with_extension("db-shm"));
 }
+
+/// 回填命中空串形态（W-NEW-16 采信回归）：skills 表存量行（display_name 落
+/// DEFAULT 空串）在 m15 up 后回填=slug；端点写入的真值 display_name 不被覆盖。
+#[tokio::test]
+async fn display_name_backfill_hits_default_empty_string() {
+    let db = db_core::Database::test_sqlite()
+        .await
+        .unwrap_or_else(|e| panic!("sqlite 夹具失败: {e}"));
+    // 步进到 14（display_name 列已加、回填已跑过一轮空库——此时再插存量形态行）
+    Migrator::up(db.conn(), Some(14))
+        .await
+        .unwrap_or_else(|e| panic!("步进 14 失败: {e:?}"));
+    let uid = Uuid::now_v7().simple().to_string();
+    let tid = Uuid::now_v7().simple().to_string();
+    let tmid = Uuid::now_v7().simple().to_string();
+    let sid = Uuid::now_v7().simple().to_string();
+    macro_rules! exec {
+        ($sql:expr) => {
+            db.conn()
+                .execute_unprepared(&$sql)
+                .await
+                .unwrap_or_else(|e| panic!("播种失败: {e}"))
+        };
+    }
+    exec!(format!(
+        "INSERT INTO tenants (id, name, brand_ref, created_by, created_at) VALUES (X'{tid}', 'dn-t', NULL, NULL, '2026-12-19T00:00:00Z')"
+    ));
+    exec!(format!(
+        "INSERT INTO users (id, username, deleted_username, password_hash, display_name, is_platform_admin, created_at, deleted_at, disabled_at) VALUES (X'{uid}', 'dn-owner', NULL, 'x', 'dn', 0, '2026-12-19T00:00:00Z', NULL, NULL)"
+    ));
+    exec!(format!(
+        "INSERT INTO teams (id, tenant_id, name, created_by, created_at, archived_at) VALUES (X'{tmid}', X'{tid}', 'dn-team', X'{uid}', '2026-12-19T00:00:00Z', NULL)"
+    ));
+    // 存量形态行：display_name 缺省落 DEFAULT 空串（NOT NULL 列不传即默认）
+    exec!(format!(
+        "INSERT INTO skills (id, tenant_id, team_id, slug, version, description, tags, allowed_tools, refs, trigger_only, content, builtin, enabled, created_at, updated_at, owner_user_id) VALUES (X'{sid}', X'{tid}', X'{tmid}', 'dn-skill', NULL, 'desc', '[]', '[]', '[]', 0, 'body', 0, 1, '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z', X'{uid}')"
+    ));
+    // 全量 up（m15 执行：空串命中回填=slug）
+    Migrator::up(db.conn(), None)
+        .await
+        .unwrap_or_else(|e| panic!("m15 失败: {e:?}"));
+    let got = db
+        .conn()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            format!(
+                "SELECT display_name, slug FROM skills WHERE hex(id) LIKE '%{}'",
+                sid.to_uppercase()
+            ),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("读 skills 失败: {e}"))
+        .map(|r| {
+            (
+                r.try_get_by_index::<String>(0).unwrap_or_default(),
+                r.try_get_by_index::<String>(1).unwrap_or_default(),
+            )
+        })
+        .unwrap_or_else(|| panic!("skills 行应存在"));
+    assert_eq!(got.0, "dn-skill", "空串形态行回填=slug：{got:?}");
+    assert_eq!(got.1, "dn-skill", "slug 不变：{got:?}");
+}
