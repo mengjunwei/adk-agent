@@ -299,6 +299,18 @@ export class ApiClient {
     return this.httpFetch('/api/platform/tenants', { json: body });
   }
 
+  /** 租户改名/停用恢复（3ee3f70 契约：PATCH /api/platform/tenants/{id}——PlatformAdmin；
+   *  body name/enabled 可选字段，同名唯一校验服务端）。停用钮待 GET 列表回体补
+   *  status/archivedAt 字段后接入（契约缺口已申报）。 */
+  patchTenant(id: string, patch: { name?: string; enabled?: boolean }): Promise<unknown> {
+    return this.httpFetch(`/api/platform/tenants/${id}`, { method: 'PATCH', json: patch });
+  }
+
+  /** 租户软删（archived_at 置当前，关联团队/会话保留可审计；恢复 V1 无端点）。 */
+  deleteTenant(id: string): Promise<void> {
+    return this.httpFetch(`/api/platform/tenants/${id}`, { method: 'DELETE' });
+  }
+
   /** 平台账号列表（可选搜索 q 与条数 limit）；行含 isPlatformAdmin/disabled/createdAt。 */
   listAccounts(query?: { q?: string; limit?: number }): Promise<AccountDto[]> {
     const params = new URLSearchParams();

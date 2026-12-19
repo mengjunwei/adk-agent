@@ -1,4 +1,4 @@
-// TenantsPage：列表渲染 + 创建交互 + 权限门控（A1 Task 5.2）。
+// TenantsPage：列表渲染 + 创建/改名/删除交互 + 权限门控（A1 Task 5.2 + 租户管理扩展批）。
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,7 +20,7 @@ describe('TenantsPage', () => {
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
       route: '/platform/tenants',
-      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲' }]) },
+      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲', status: 1, archivedAt: null }]) },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
     expect(screen.getByText('t-a')).toBeInTheDocument();
@@ -31,10 +31,10 @@ describe('TenantsPage', () => {
     const createTenant = vi.fn().mockResolvedValue({ id: 't-b' });
     const listTenants = vi
       .fn()
-      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲' }])
+      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲', status: 1, archivedAt: null }])
       .mockResolvedValueOnce([
-        { id: 't-a', name: '租户甲' },
-        { id: 't-b', name: '租户乙' },
+        { id: 't-a', name: '租户甲', status: 1, archivedAt: null },
+        { id: 't-b', name: '租户乙', status: 1, archivedAt: null },
       ]);
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
@@ -87,9 +87,130 @@ describe('TenantsPage', () => {
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
       route: '/platform/tenants',
-      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲' }]) },
+      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲', status: 1, archivedAt: null }]) },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
     expect(screen.queryByText('新建租户')).not.toBeInTheDocument();
+  });
+});
+
+describe('TenantsPage 行操作（租户管理扩展批）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  it('改名：弹窗预填当前名→保存 PATCH {name}→刷新列表+toast', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    const patchTenant = vi.fn().mockResolvedValue({});
+    const listTenants = vi
+      .fn()
+      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null }])
+      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲改', createdAt: '2026-12-19T08:00:00Z' }]);
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: { listTenants, patchTenant },
+    });
+    await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '改名' }));
+    const nameInput = await screen.findByLabelText('租户名称');
+    expect(nameInput).toHaveValue('租户甲');
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, '租户甲改');
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(patchTenant).toHaveBeenCalledWith('t-a', { name: '租户甲改' }));
+    await waitFor(() => expect(screen.getByText('租户甲改')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText(/已改名/).length).toBeGreaterThan(0));
+  });
+
+  it('删除：软删确认弹窗（警示恢复 V1 无端点）→DELETE→刷新', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    const deleteTenant = vi.fn().mockResolvedValue(undefined);
+    const listTenants = vi
+      .fn()
+      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null }])
+      .mockResolvedValueOnce([]);
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: { listTenants, deleteTenant },
+    });
+    await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '删除' }));
+    // 软删警示（恢复 V1 无端点明示）
+    expect(screen.getByText(/当前版本不支持恢复/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteTenant).toHaveBeenCalledWith('t-a'));
+    await waitFor(() => expect(screen.getByText('暂无租户')).toBeInTheDocument());
+  });
+
+  it('无 tenant:manage 码：行操作列不渲染（只读形态）', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: false, tenantPerms: [] }));
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲', status: 1, archivedAt: null }]) },
+    });
+    await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: '改名' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '删除' })).not.toBeInTheDocument();
+  });
+});
+
+describe('TenantsPage 停用/状态列（8b35c60 契约接入）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  it('状态三态列：启用/停用/已删除（软删行操作钮隐藏——恢复 V1 无端点）', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: {
+        listTenants: vi.fn().mockResolvedValue([
+          { id: 't-1', name: '启用租户', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+          { id: 't-2', name: '停用租户', createdAt: '2026-12-19T08:00:00Z', status: 0, archivedAt: null },
+          { id: 't-3', name: '软删租户', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: '2026-12-20T08:00:00Z' },
+        ]),
+      },
+    });
+    await waitFor(() => expect(screen.getByText('启用租户')).toBeInTheDocument());
+    // 「停用」双命中（状态 tag + 停用行操作钮）→ 计数版；已删除仅 tag 单命中
+    expect(screen.getAllByText('停用').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('已删除')).toBeInTheDocument();
+    // 软删行操作钮整体隐藏（恢复 V1 无端点——不提供误导入口）
+    expect(screen.queryByTestId('tenant-rename-t-3')).not.toBeInTheDocument();
+    // 在用行操作钮在
+    expect(screen.getByTestId('tenant-rename-t-1')).toBeInTheDocument();
+  });
+
+  it('停用/恢复钮数据驱动：停用行显「恢复」，点钮 PATCH {enabled:true}', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    const patchTenant = vi.fn().mockResolvedValue({});
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: {
+        listTenants: vi.fn().mockResolvedValue([
+          { id: 't-2', name: '停用租户', createdAt: '2026-12-19T08:00:00Z', status: 0, archivedAt: null },
+        ]),
+        patchTenant,
+      },
+    });
+    await waitFor(() => expect(screen.getByText('停用租户')).toBeInTheDocument());
+    // 停用行钮文案=恢复（数据驱动）
+    expect(screen.getByRole('button', { name: '恢复' })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '恢复' }));
+    await waitFor(() => expect(patchTenant).toHaveBeenCalledWith('t-2', { enabled: true }));
+    await waitFor(() => expect(screen.getAllByText(/已恢复启用/).length).toBeGreaterThan(0));
   });
 });

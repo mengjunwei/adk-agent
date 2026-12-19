@@ -1,6 +1,7 @@
-// 租户管理（FE1b→批5-1 antd 换装）：工具栏搜索 + Table + 分页 + Empty + 创建
-// 成功 message。按端点能力如实不做行操作（4.4 无租户改名/停用/删除端点——不造假
-// 交互，租户管理增强随下一 Phase 后端补端点跟进）。
+// 租户管理（FE1b→批5-1 antd 换装→租户管理扩展批→8b35c60 契约补齐接入）：工具栏
+// 搜索 + Table + 分页 + 创建/改名/停用恢复/删除行操作（PATCH name/enabled +
+// DELETE 软删）。状态三态=已删除（archivedAt 非空，软删行保留可审计——恢复 V1
+// 无端点，已删行操作钮隐藏）/ 停用（status 0）/ 启用（status 1）。
 // 页面范式：Toolbar → Table（antd）→ Pagination（antd）→ Modal 表单（antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
@@ -25,6 +26,14 @@ export function TenantsPage() {
   const [form] = Form.useForm<{ name: string }>();
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // 行操作（租户管理扩展批）：改名弹窗 + 软删确认
+  const [renaming, setRenaming] = useState<TenantDto | null>(null);
+  const [renameForm] = Form.useForm<{ name: string }>();
+  const [renamingBusy, setRenamingBusy] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<TenantDto | null>(null);
+  const [removingBusy, setRemovingBusy] = useState(false);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
 
   const load = useCallback(() => {
     void client
@@ -56,6 +65,17 @@ export function TenantsPage() {
 
   const columns: ColumnsType<TenantDto> = [
     {
+      title: '状态',
+      width: 90,
+      align: 'center',
+      key: 'status',
+      render: (_, t) => {
+        // 三态：已删除（软删行保留可审计——恢复 V1 无端点）/ 停用 / 启用
+        if (t.archivedAt != null) return <Tag color="error">已删除</Tag>;
+        return t.status === 0 ? <Tag>停用</Tag> : <Tag color="success">启用</Tag>;
+      },
+    },
+    {
       title: '租户名称',
       dataIndex: 'name',
       ellipsis: true,
@@ -72,6 +92,46 @@ export function TenantsPage() {
       dataIndex: 'createdAt',
       width: 176,
       render: (_, t) => <span className="cell-muted">{formatTime(t.createdAt)}</span>,
+    },
+    {
+      title: '操作',
+      width: 130,
+      align: 'center',
+      key: 'actions',
+      render: (_, t) => {
+        // 已删行（软删保留可审计）：恢复 V1 无端点——操作钮整体隐藏
+        if (t.archivedAt != null) return null;
+        const active = t.status !== 0;
+        return (
+          <RequirePerm code="tenant:manage" scope="platform">
+            <div className="flex items-center justify-center gap-1">
+              <Button
+                type="link"
+                size="small"
+                data-testid={`tenant-rename-${t.id}`}
+                onClick={() => {
+                  setRenaming(t);
+                  setRenameError(null);
+                  renameForm.setFieldsValue({ name: t.name });
+                }}
+              >
+                改名
+              </Button>
+              <Button
+                type="link"
+                size="small"
+                loading={togglingId === t.id}
+                onClick={() => void toggleStatus(t)}
+              >
+                {active ? '停用' : '恢复'}
+              </Button>
+              <Button type="link" danger size="small" onClick={() => setRemoving(t)}>
+                删除
+              </Button>
+            </div>
+          </RequirePerm>
+        );
+      },
     },
   ];
 
@@ -91,6 +151,55 @@ export function TenantsPage() {
       setSubmitError(e instanceof Error ? e.message : '创建租户失败，请稍后重试');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const submitRename = async (vals: { name: string }) => {
+    if (!renaming) return;
+    const trimmed = (vals.name ?? '').trim();
+    if (trimmed.length === 0 || renamingBusy) return;
+    setRenamingBusy(true);
+    setRenameError(null);
+    try {
+      await client.patchTenant(renaming.id, { name: trimmed });
+      msg.success(`租户「${trimmed}」已改名`);
+      setRenaming(null);
+      load();
+    } catch (e: unknown) {
+      // 同名唯一校验（4001 域）服务端消息透出
+      setRenameError(e instanceof Error ? e.message : '改名失败，请稍后重试');
+    } finally {
+      setRenamingBusy(false);
+    }
+  };
+
+  // 停用/恢复（8b35c60 契约接入：PATCH {enabled}——status 回显数据驱动钮态）
+  const toggleStatus = async (t: TenantDto) => {
+    if (togglingId) return;
+    setTogglingId(t.id);
+    const enable = t.status === 0;
+    try {
+      await client.patchTenant(t.id, { enabled: enable });
+      msg.success(`租户「${t.name}」已${enable ? '恢复启用' : '停用'}`);
+      load();
+    } catch (e: unknown) {
+      msg.error(e instanceof Error ? e.message : '操作失败');
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const confirmRemove = async () => {
+    if (!removing) return;
+    setRemovingBusy(true);
+    try {
+      await client.deleteTenant(removing.id);
+      msg.success(`租户「${removing.name}」已删除（软删，数据保留可审计）`);
+      setRemoving(null);
+      load();
+    } catch (e: unknown) {
+      msg.error(e instanceof Error ? e.message : '删除租户失败');
+      setRemovingBusy(false);
     }
   };
 
@@ -193,6 +302,51 @@ export function TenantsPage() {
           </Form.Item>
         </Form>
       </Modal>
+      {/* 改名弹窗（预填当前名；同名唯一校验服务端透出） */}
+      <Modal
+        open={renaming != null}
+        title={`租户改名 — ${renaming?.name ?? ''}`}
+        destroyOnHidden
+        onCancel={() => {
+          setRenaming(null);
+          setRenameError(null);
+        }}
+        footer={
+          <Button type="primary" loading={renamingBusy} onClick={() => renameForm.submit()}>
+            保存
+          </Button>
+        }
+      >
+        <Form form={renameForm} layout="vertical" onFinish={submitRename}>
+          {renameError ? <Alert type="error" showIcon message={renameError} className="!mb-3" /> : null}
+          <Form.Item
+            label="租户名称"
+            name="name"
+            rules={[{ required: true, whitespace: true, message: '租户名称必填' }]}
+            extra="改名不影响租户下团队与成员关系。"
+          >
+            <Input placeholder="例如：研发中心" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 软删确认（archived_at 置当前——恢复 V1 无端点，警示明确） */}
+      <Modal
+        open={removing != null}
+        title="删除租户"
+        okText="确认删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true }}
+        confirmLoading={removingBusy}
+        onOk={() => void confirmRemove()}
+        onCancel={() => setRemoving(null)}
+      >
+        <p className="text-sm leading-6 text-[var(--text)]">
+          {`删除租户「${removing?.name}」？软删保留数据可审计（关联团队、会话一并停用视图）；
+          当前版本不支持恢复，删除前请确认。`}
+        </p>
+      </Modal>
+
       {/* 行操作列范式（后续页）：antd Button type="text" + icon + title（原 IconBtn 语义），
           危险操作经 Modal confirm（danger okButtonProps）后再提交。 */}
     </div>
