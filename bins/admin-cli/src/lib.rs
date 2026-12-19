@@ -245,6 +245,9 @@ pub async fn user_passwd(db: &db_core::Database, username: &str, password: &str)
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct McpImportItem {
     pub slug: String,
+    /// 显示名（导入 JSON 未带时回退 slug——存量导出文件兼容；serde default 空串）
+    #[serde(default)]
+    pub display_name: String,
     pub transport: i16,
     #[serde(default)]
     pub command: Option<String>,
@@ -301,7 +304,12 @@ pub async fn mcp_import(db: &db_core::Database, team_id: Uuid, path: &str) -> Ap
             team_id,
             owner,
             mcp_admin::McpServerInput {
-                slug: item.slug,
+                slug: item.slug.clone(),
+                // 导入 JSON 未带 display_name 时回退 slug（存量导出文件兼容）
+                display_name: {
+                    let dn = item.display_name.trim().to_string();
+                    if dn.is_empty() { item.slug.clone() } else { dn }
+                },
                 transport: item.transport,
                 command: item.command,
                 args: item.args,

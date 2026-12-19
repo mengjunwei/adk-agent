@@ -401,6 +401,8 @@ async fn enabled_section_wires_all_three() {
             owner,
             SkillInput {
                 slug: slug.into(),
+
+                display_name: slug.to_string(),
                 content: skill_with_tools(slug, &[]),
                 enabled: true,
             },
@@ -461,6 +463,8 @@ async fn enabled_section_wires_all_three() {
             fn_owner,
             SkillInput {
                 slug: fn_slug.into(),
+
+                display_name: fn_slug.to_string(),
                 content: skill_with_tools(fn_slug, &[]),
                 enabled: true,
             },
@@ -554,6 +558,8 @@ async fn reconcile_write_failure_panics_when_enabled() {
         owner,
         SkillInput {
             slug: "recon-demo".into(),
+
+            display_name: "recon-demo".to_string(),
             content: skill_with_tools("recon-demo", &[]),
             enabled: true,
         },
@@ -656,6 +662,8 @@ async fn toolset_member_resolves_after_install() {
             owner,
             SkillInput {
                 slug: slug.into(),
+
+                display_name: slug.to_string(),
                 content: skill_with_tools(slug, &["alpha"]),
                 enabled: true,
             },

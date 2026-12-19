@@ -32,6 +32,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct SkillInput {
     pub slug: String,
+    /// 显示名（中文名称批：创建必填，列表主列展示；slug 小字辅助）
+    pub display_name: String,
     pub content: String,
     pub enabled: bool,
 }
@@ -42,6 +44,8 @@ pub struct SkillPatch {
     pub content: Option<String>,
     pub enabled: Option<bool>,
     pub version: Option<String>,
+    /// 显示名（中文名称批：编辑可改，trim 非空校验在端点层）
+    pub display_name: Option<String>,
 }
 
 /// 行 → wire 协议 DTO 映射（Task 4 裁定落 skill crate——wire 保持纯协议 crate，
@@ -54,6 +58,7 @@ pub fn to_dto(m: db_entities::skills::Model) -> wire::dto::SkillDto {
         id: m.id.to_string(),
         team_id: m.team_id.to_string(),
         slug: m.slug,
+        display_name: m.display_name,
         version: m.version,
         description: m.description,
         tags: serde_json::from_value(m.tags).unwrap_or_default(),
@@ -211,6 +216,7 @@ impl SkillAdminService {
             id: Set(util_id::new_id()),
             tenant_id: Set(tenant_id),
             slug: Set(input.slug.clone()),
+            display_name: Set(input.display_name.trim().to_string()),
             version: Set(None),
             description: Set(String::new()),
             tags: Set(serde_json::json!([])),
@@ -264,6 +270,22 @@ impl SkillAdminService {
                 v.chars().count()
             )));
         }
+        // display_name（中文名称批）：trim 非空+列宽校验（独立写路径，同 version
+        // 口径——校验失败无副作用），应用置 Set
+        if let Some(dn) = patch.display_name.as_deref() {
+            let dn = dn.trim();
+            if dn.is_empty() {
+                return Err(AppError::Invalid(
+                    "display_name 必填：列表主列展示名（建议中文）".into(),
+                ));
+            }
+            if dn.chars().count() > 256 {
+                return Err(AppError::Invalid(format!(
+                    "display_name {} 字符超列宽上限 256",
+                    dn.chars().count()
+                )));
+            }
+        }
         // content 重解析（slug 不变——双名校验复用 validate_content）
         let mut parsed_opt = None;
         let new_content;
@@ -285,6 +307,7 @@ impl SkillAdminService {
             id: Set(m.id),
             tenant_id: Set(m.tenant_id),
             slug: Set(m.slug.clone()),
+            display_name: Set(patch.display_name.clone().unwrap_or(m.display_name.clone())),
             version: Set(m.version.clone()),
             description: Set(m.description.clone()),
             tags: Set(m.tags.clone()),

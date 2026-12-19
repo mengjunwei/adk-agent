@@ -39,6 +39,7 @@ fn input(slug: &str) -> McpServerInput {
     env.insert("API_TOKEN".to_string(), "sk-secret-value-123".to_string());
     McpServerInput {
         slug: slug.into(),
+        display_name: format!("{slug} 显示名"),
         transport: 1,
         command: Some("npx".into()),
         args: vec!["-y".into(), "mcp-server-fetch".into()],
@@ -169,6 +170,8 @@ async fn patch_broadcasts_invalidation() {
             base_url: None,
             headers: None,
             enabled: Some(false),
+
+            display_name: None,
         },
     )
     .await

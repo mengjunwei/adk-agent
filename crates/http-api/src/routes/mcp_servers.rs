@@ -31,6 +31,8 @@ fn svc(state: &AppState) -> Option<std::sync::Arc<mcp_admin::McpAdminService>> {
 #[serde(rename_all = "camelCase")]
 pub struct McpBody {
     pub slug: String,
+    /// 显示名（中文名称批：创建必填，列表主列展示，建议中文；slug 小字辅助）
+    pub display_name: String,
     pub transport: i16,
     #[serde(default)]
     pub command: Option<String>,
@@ -169,8 +171,17 @@ pub async fn create(
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
+    // W-NEW-10 中文名称批：display_name 必填校验（trim 非空，缺省不回退 slug）
+    let display_name = body.display_name.trim().to_string();
+    if display_name.is_empty() {
+        return error_response(
+            util::AppError::Invalid("display_name 必填：列表主列展示名（建议中文）".into()),
+            &new_trace_id(),
+        );
+    }
     let input = mcp_admin::McpServerInput {
         slug: body.slug,
+        display_name,
         transport: body.transport,
         command: body.command,
         args: body.args,
@@ -191,6 +202,9 @@ pub async fn create(
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpPatchBody {
+    /// 显示名（编辑可改，trim 非空校验在 mcp-admin::patch）
+    #[serde(default)]
+    pub display_name: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -227,6 +241,7 @@ pub async fn patch(
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
     let patch = mcp_admin::McpServerPatch {
+        display_name: body.display_name,
         command: body.command,
         args: body.args,
         env: body.env,

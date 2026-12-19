@@ -12,6 +12,9 @@ pub struct Model {
     pub tenant_id: Uuid,
     #[sea_orm(column_type = "String(StringLen::N(64))")]
     pub slug: String,
+    /// 显示名（中文名称批：列表主列展示，slug 小字辅助；创建必填，存量回填=slug）
+    #[sea_orm(column_type = "String(StringLen::N(256))", default_value = "")]
+    pub display_name: String,
     /// 1 stdio / 2 http（SMALLINT+CHECK 迁移建）
     pub transport: i16,
     #[sea_orm(column_type = "String(StringLen::N(512))", nullable)]

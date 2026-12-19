@@ -17,6 +17,8 @@ fn db_err(e: sea_orm::DbErr) -> AppError {
 #[derive(Debug, Clone)]
 pub struct McpServerInput {
     pub slug: String,
+    /// 显示名（中文名称批：创建必填，列表主列展示；slug 小字辅助）
+    pub display_name: String,
     pub transport: i16,
     pub command: Option<String>,
     pub args: Vec<String>,
@@ -28,6 +30,8 @@ pub struct McpServerInput {
 
 #[derive(Debug, Clone, Default)]
 pub struct McpServerPatch {
+    /// 显示名（编辑可改，trim 非空校验在 update 内）
+    pub display_name: Option<String>,
     pub command: Option<String>,
     pub args: Option<Vec<String>>,
     pub env: Option<HashMap<String, String>>,
@@ -54,6 +58,7 @@ pub fn to_dto(m: db_entities::mcp_servers::Model) -> wire::dto::McpServerDto {
         id: m.id.to_string(),
         team_id: m.team_id.to_string(),
         slug: m.slug,
+        display_name: m.display_name,
         transport: i32::from(m.transport),
         command: m.command,
         args: m
@@ -243,6 +248,7 @@ impl McpAdminService {
             id: Set(id),
             tenant_id: Set(tenant_id),
             slug: Set(input.slug),
+            display_name: Set(input.display_name.trim().to_string()),
             transport: Set(input.transport),
             command: Set(input.command),
             args: Set(Some(serde_json::json!(input.args))),
@@ -326,6 +332,16 @@ impl McpAdminService {
         let key = self.key.master_key()?;
         let aad = format!("mcp_servers:{tenant_id}:{}", m.slug);
         let mut am = m.into_active_model();
+        // display_name（中文名称批）：trim 非空校验+应用（编辑可改）
+        if let Some(dn) = patch.display_name.as_deref() {
+            let dn = dn.trim();
+            if dn.is_empty() {
+                return Err(AppError::Invalid(
+                    "display_name 必填：列表主列展示名（建议中文）".into(),
+                ));
+            }
+            am.display_name = Set(dn.to_string());
+        }
         if let Some(c) = patch.command {
             am.command = Set(Some(c));
         }

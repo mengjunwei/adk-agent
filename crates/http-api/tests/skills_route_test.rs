@@ -106,7 +106,7 @@ async fn create_and_list_skill_roundtrip() {
         &state,
         team,
         user,
-        serde_json::json!({ "slug": "route-demo", "content": valid_skill_md() }),
+        serde_json::json!({ "slug": "route-demo", "displayName": "路由演示", "content": valid_skill_md() }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "create 应 200");
@@ -161,7 +161,7 @@ async fn create_invalid_rejected_by_validation() {
         &state,
         team,
         user,
-        serde_json::json!({ "slug": "route-demo", "content": "没有 frontmatter 的正文" }),
+        serde_json::json!({ "slug": "route-demo", "displayName": "路由演示", "content": "没有 frontmatter 的正文" }),
     )
     .await;
     assert_eq!(
@@ -372,7 +372,7 @@ async fn route_requires_skill_manage_perm() {
         &state,
         team,
         mate_user,
-        serde_json::json!({ "slug": "mate-skill", "content": valid_skill_md() }),
+        serde_json::json!({ "slug": "mate-skill", "displayName": "队友技能", "content": valid_skill_md() }),
     )
     .await;
     assert_eq!(
@@ -410,7 +410,7 @@ async fn create_route_demo(state: &http_api::state::AppState, team: Uuid, user: 
         state,
         team,
         user,
-        serde_json::json!({ "slug": "route-demo", "content": valid_skill_md() }),
+        serde_json::json!({ "slug": "route-demo", "displayName": "路由演示", "content": valid_skill_md() }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "前置 create 应 200");

@@ -256,6 +256,7 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                         team.id,
                         team.created_by,
                         mcp_admin::McpServerInput {
+                            display_name: slug.clone(),
                             slug,
                             transport,
                             command,
@@ -298,6 +299,8 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
                         tenant,
                         id,
                         mcp_admin::McpServerPatch {
+                            // CLI patch 无 display_name 参数：不触碰该列
+                            display_name: None,
                             command,
                             args: None,
                             env: None,

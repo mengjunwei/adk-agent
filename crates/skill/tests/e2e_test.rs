@@ -264,6 +264,8 @@ async fn e2e_install_activate_load_resource_guard() {
             owner,
             SkillInput {
                 slug: "guard-demo".into(),
+
+                display_name: "guard-demo".to_string(),
                 content: content.clone(),
                 enabled: false,
             },
@@ -389,6 +391,8 @@ async fn e2e_disable_removes_surface() {
             owner,
             SkillInput {
                 slug: "temp-loader".into(),
+
+                display_name: "temp-loader".to_string(),
                 content: content.clone(),
                 enabled: true,
             },
@@ -462,6 +466,8 @@ async fn e2e_reconcile_converges_across_restart() {
             owner,
             SkillInput {
                 slug: "conv-demo".into(),
+
+                display_name: "conv-demo".to_string(),
                 content: content.clone(),
                 enabled: true,
             },

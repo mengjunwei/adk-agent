@@ -106,6 +106,8 @@ async fn two_teams_see_only_their_toolsets() {
             owner_a,
             skill::SkillInput {
                 slug: "a-skill".into(),
+
+                display_name: "a-skill".to_string(),
                 content: legal_skill("a-skill"),
                 enabled: true,
             },
@@ -119,6 +121,8 @@ async fn two_teams_see_only_their_toolsets() {
             owner_b,
             skill::SkillInput {
                 slug: "b-skill".into(),
+
+                display_name: "b-skill".to_string(),
                 content: legal_skill("b-skill"),
                 enabled: true,
             },
@@ -207,6 +211,8 @@ async fn invalidation_rebuilds_team_toolset() {
             owner,
             skill::SkillInput {
                 slug: "seed-skill".into(),
+
+                display_name: "seed-skill".to_string(),
                 content: legal_skill("seed-skill"),
                 enabled: true,
             },
@@ -233,6 +239,8 @@ async fn invalidation_rebuilds_team_toolset() {
             owner,
             skill::SkillInput {
                 slug: "late-skill".into(),
+
+                display_name: "late-skill".to_string(),
                 content: legal_skill("late-skill"),
                 enabled: true,
             },

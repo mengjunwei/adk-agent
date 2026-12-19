@@ -315,6 +315,8 @@ pub struct McpServerDto {
     #[serde(default)]
     pub team_id: String,
     pub slug: String,
+    /// 显示名（中文名称批：列表主列展示，创建必填；存量回填=slug）
+    pub display_name: String,
     pub transport: i32, // 1 stdio / 2 http
     pub command: Option<String>,
     pub args: Vec<String>,
@@ -489,6 +491,8 @@ pub struct SkillDto {
     pub team_id: String,
     /// frontmatter name（[a-z0-9-]{1,64}——框架校验即路径安全边界）
     pub slug: String,
+    /// 显示名（中文名称批：列表主列展示，创建必填；存量回填=slug）
+    pub display_name: String,
     /// frontmatter version（可空）
     pub version: Option<String>,
     /// frontmatter 必填 description

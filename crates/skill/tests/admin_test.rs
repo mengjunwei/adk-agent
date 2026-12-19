@@ -19,6 +19,8 @@ fn skill_content(name: &str, description: &str) -> String {
 fn input(slug: &str) -> SkillInput {
     SkillInput {
         slug: slug.into(),
+
+        display_name: slug.to_string(),
         content: skill_content(slug, "A demo skill for admin tests"),
         enabled: true,
     }
@@ -107,6 +109,8 @@ async fn create_valid_skill_writes_row_and_file() {
             owner,
             SkillInput {
                 slug: "repo-search".into(),
+
+                display_name: "repo-search".to_string(),
                 content: content.into(),
                 enabled: true,
             },
@@ -176,6 +180,8 @@ async fn create_rejects_bad_name_and_parse() {
             owner,
             SkillInput {
                 slug: "no-fm".into(),
+
+                display_name: "no-fm".to_string(),
                 content: "# 只有正文，无 frontmatter\n".into(),
                 enabled: true,
             },
@@ -194,6 +200,7 @@ async fn create_rejects_bad_name_and_parse() {
             owner,
             SkillInput {
                 slug: "slug-a".into(),
+                display_name: "slug-a".to_string(),
                 content: skill_content("slug-b", "不一致的双名"),
                 enabled: true,
             },
@@ -218,6 +225,7 @@ async fn create_rejects_oversize_description_or_version() {
             owner,
             SkillInput {
                 slug: "long-desc".into(),
+                display_name: ("long-desc").to_string(),
                 content: format!("---\nname: long-desc\ndescription: {long_desc}\n---\nbody\n"),
                 enabled: true,
             },
@@ -233,6 +241,7 @@ async fn create_rejects_oversize_description_or_version() {
     let err = match svc
         .create(tenant, team, owner, SkillInput {
             slug: "long-version".into(),
+            display_name: ("long-version").to_string(),
             content: format!(
                 "---\nname: long-version\ndescription: d\nversion: \"{long_version}\"\n---\nbody\n"
             ),
@@ -266,6 +275,7 @@ async fn create_enforces_content_and_tenant_limits() {
             owner,
             SkillInput {
                 slug: "big".into(),
+                display_name: ("big").to_string(),
                 content: format!("---\nname: big\ndescription: d\n---\n{big_body}\n"),
                 enabled: true,
             },
@@ -302,6 +312,8 @@ async fn update_refreshes_derived_columns_and_file() {
         SkillPatch {
             content: Some(new_content.clone()),
             enabled: None,
+
+            display_name: None,
             version: None,
         },
     )
@@ -327,6 +339,8 @@ async fn update_refreshes_derived_columns_and_file() {
         SkillPatch {
             content: None,
             enabled: None,
+
+            display_name: None,
             version: Some("9.9.9".into()),
         },
     )
@@ -383,6 +397,7 @@ async fn builtin_protected_from_delete_and_disable() {
         id: sea_orm::Set(id),
         tenant_id: sea_orm::Set(tenant),
         slug: sea_orm::Set("builtin-core".into()),
+        display_name: sea_orm::Set("内置核心".into()),
         version: sea_orm::Set(None),
         description: sea_orm::Set("内置核心技能".into()),
         tags: sea_orm::Set(serde_json::json!([])),
@@ -483,6 +498,8 @@ async fn reconcile_restores_missing_and_removes_orphan() {
         owner,
         SkillInput {
             slug: "lost".into(),
+
+            display_name: "lost".to_string(),
             content: content.clone(),
             enabled: true,
         },
@@ -525,6 +542,8 @@ async fn list_excludes_content_get_content_roundtrip() {
             owner,
             SkillInput {
                 slug: "roundtrip".into(),
+
+                display_name: "roundtrip".to_string(),
                 content: content.clone(),
                 enabled: true,
             },
@@ -575,6 +594,8 @@ async fn update_enable_flip_writes_materialized_file() {
         SkillPatch {
             content: None,
             enabled: Some(true),
+
+            display_name: None,
             version: None,
         },
     )
@@ -613,6 +634,8 @@ async fn patch_version_over_limit_rejected() {
             SkillPatch {
                 content: None,
                 enabled: None,
+
+                display_name: None,
                 version: Some(long_version),
             },
         )
@@ -649,6 +672,8 @@ async fn atomic_write_replaces_existing_without_tmp_residue() {
         SkillPatch {
             content: Some(updated.clone()),
             enabled: None,
+
+            display_name: None,
             version: None,
         },
     )
@@ -706,6 +731,8 @@ async fn atomic_write_failure_keeps_previous_content() {
             SkillPatch {
                 content: Some(skill_content("locked", "should not land")),
                 enabled: None,
+
+                display_name: None,
                 version: None,
             },
         )

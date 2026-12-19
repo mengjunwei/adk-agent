@@ -434,7 +434,7 @@ async fn mcp_servers_crud_and_probe_notfound() {
             Method::POST,
             &format!("/api/teams/{team}/mcp-servers"),
             Some(&t),
-            r#"{"slug":"fetch","transport":1,"command":"npx","args":["-y","mcp-server-fetch"],"env":{}}"#
+            r#"{"slug":"fetch","displayName":"抓取服务","transport":1,"command":"npx","args":["-y","mcp-server-fetch"],"env":{}}"#
                 .into(),
         ),
     )

@@ -21,6 +21,9 @@ pub struct Model {
     /// 即物化路径安全边界）
     #[sea_orm(column_type = "String(StringLen::N(64))")]
     pub slug: String,
+    /// 显示名（中文名称批：列表主列展示，slug 小字辅助；创建必填，存量回填=slug）
+    #[sea_orm(column_type = "String(StringLen::N(256))", default_value = "")]
+    pub display_name: String,
     /// frontmatter version（可空）
     #[sea_orm(column_type = "String(StringLen::N(128))", nullable)]
     pub version: Option<String>,

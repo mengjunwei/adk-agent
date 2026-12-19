@@ -10,6 +10,7 @@ fn dto() -> SkillDto {
         id: "sk-1".into(),
         team_id: "t-1".into(),
         slug: "repo-search".into(),
+        display_name: "仓库检索".into(),
         version: Some("1.2.0".into()),
         description: "Search the repo fast".into(),
         tags: vec!["demo".into()],

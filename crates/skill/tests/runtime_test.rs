@@ -194,6 +194,8 @@ async fn setup_with_skills(
             owner,
             SkillInput {
                 slug: (*slug).into(),
+
+                display_name: (*slug).to_string(),
                 content: (*content).into(),
                 enabled: true,
             },

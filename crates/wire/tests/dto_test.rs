@@ -120,6 +120,7 @@ fn auth_model_mcp_upload_dtos_shape() {
         id: "x-1".into(),
         team_id: "t-1".into(),
         slug: "fs".into(),
+        display_name: "文件系统".into(),
         transport: 1,
         command: Some("npx".into()),
         args: vec!["-y".into()],

@@ -35,6 +35,9 @@ fn svc(state: &AppState) -> Option<std::sync::Arc<skill::SkillAdminService>> {
 #[serde(rename_all = "camelCase")]
 pub struct SkillBody {
     pub slug: String,
+    /// 显示名（中文名称批：创建必填，列表主列展示，建议中文；slug 小字辅助）
+    #[serde(default)]
+    pub display_name: String,
     /// `.md` 全文（frontmatter + body——DB 单一事实源，物化写穿落盘）
     pub content: String,
     #[serde(default)]
@@ -167,8 +170,18 @@ pub async fn create(
     let Some(svc) = svc(&state) else {
         return error_response(util::AppError::NotFound, &new_trace_id());
     };
+    // W-NEW-10 中文名称批：display_name 创建必填（trim 非空校验，缺省回退 slug
+    // 会复活隐性行为漂移——必填报错口径同 create_role scope）
+    let display_name = body.display_name.trim().to_string();
+    if display_name.is_empty() {
+        return error_response(
+            util::AppError::Invalid("display_name 必填：列表主列展示名（建议中文）".into()),
+            &new_trace_id(),
+        );
+    }
     let input = skill::SkillInput {
         slug: body.slug,
+        display_name,
         content: body.content,
         enabled: body.enabled.unwrap_or(true),
     };
@@ -190,6 +203,9 @@ pub struct SkillPatchBody {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub version: Option<String>,
+    /// 显示名（中文名称批：编辑可改，trim 非空校验在 skill::update）
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
 /// 更新（body: content?/enabled?/version?）——content 变更重解析刷新冗余列 +
@@ -220,6 +236,7 @@ pub async fn patch(
         content: body.content,
         enabled: body.enabled,
         version: body.version,
+        display_name: body.display_name,
     };
     match svc.update(ctx.tenant_id, id, patch).await {
         Ok(()) => ok_json(serde_json::json!({})),
