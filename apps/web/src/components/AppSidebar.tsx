@@ -338,11 +338,22 @@ export function AppSidebar(props: {
       byTeam.set(s.teamId, arr);
     }
     const teams = [
-      ...(me?.teams ?? []).map((t) => ({ id: t.id, name: t.name })),
+      ...(me?.teams ?? []).map((t) => ({ id: t.id, name: t.name, tenantId: t.tenantId })),
       ...[...byTeam.keys()]
         .filter((id) => !(me?.teams ?? []).some((t) => t.id === id))
-        .map((id) => ({ id, name: '未分组团队' })),
+        .map((id) => ({ id, name: '未分组团队', tenantId: null as string | null })),
     ];
+    // 同名团队消歧（P3 打磨批首项——owner 实测 walk-t3 与 default 各有「默认团队」，
+    // 组头同名分不清会话在哪节）：同名碰撞时组头加租户名前缀「租户名 / 团队名」
+    // （GLOBALVIEW 归属标注同源语义——team.tenantId join me.tenants 取名，join
+    // 不到回落纯团队名防御）；不碰撞维持纯团队名
+    const nameCounts = new Map<string, number>();
+    for (const t of teams) nameCounts.set(t.name, (nameCounts.get(t.name) ?? 0) + 1);
+    const sectionNameOf = (t: { name: string; tenantId: string | null }) => {
+      if ((nameCounts.get(t.name) ?? 0) <= 1 || t.tenantId == null) return t.name;
+      const tenantName = me?.tenants.find((tn) => tn.id === t.tenantId)?.name;
+      return tenantName ? `${tenantName} / ${t.name}` : t.name;
+    };
     const sections: TeamSection[] = teams.map((t) => {
       const teamSessions = byTeam.get(t.id) ?? [];
       const teamProjects = (allProjects ?? []).filter((p) => p.teamId === t.id);
@@ -363,7 +374,7 @@ export function AppSidebar(props: {
       groups.sort((a, b) => b.latest - a.latest);
       return {
         key: t.id,
-        name: t.name,
+        name: sectionNameOf(t),
         groups,
         total: teamSessions.length,
         latest: teamSessions.reduce((m, s) => Math.max(m, ts(s)), 0),

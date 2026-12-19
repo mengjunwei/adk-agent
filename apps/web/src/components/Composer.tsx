@@ -14,7 +14,6 @@ import {
   ICON_FILE_TEXT,
   ICON_INFO,
   ICON_PLUS,
-  ICON_SETTINGS,
   ICON_SQUARE_FILL,
 } from '@/components/icons';
 
@@ -64,8 +63,6 @@ export interface ComposerProps {
     options: Array<{ value: string; label: string; desc?: string }>;
     onModelChange(modelId: string | null): void;
   } | null;
-  /** 会话设置入口（齿轮钮 → /sessions/:id/settings）；缺省隐藏 */
-  onOpenSettings?: () => void;
 }
 
 /** 附件草稿（chips 数据源）：ack=null 为上传在途，failed=true 为上传失败
@@ -479,19 +476,6 @@ export function Composer(props: ComposerProps) {
             ) : null}
           </div>
           <div className="composer-tools-right">
-            {/* 会话设置入口（composer 对齐 zcode 批：齿轮钮 → /sessions/:id/settings） */}
-            {props.onOpenSettings ? (
-              <button
-                type="button"
-                aria-label="会话设置"
-                title="会话设置"
-                className="tool-btn"
-                data-testid="composer-settings"
-                onClick={props.onOpenSettings}
-              >
-                <Icon size={16}>{ICON_SETTINGS}</Icon>
-              </button>
-            ) : null}
             {/* 上下文容量圆环（参照 chat-context-usage-trigger：幽灵图标钮位、
                 悬停显面板） */}
             <UsageIndicator usage={props.usage ?? null} />

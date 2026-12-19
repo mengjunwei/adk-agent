@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams, useSearchParams , useNavigate} from 'react-router';
+import { Link, useParams, useSearchParams } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
 import { msg } from '@/feedback';
@@ -111,7 +111,6 @@ function hasFilePayload(dt: DataTransfer | null): boolean {
 function ChatInner(props: { sessionId: string }) {
   const client = useApi();
   const { session, reload: reloadSession } = useSession(client, props.sessionId);
-  const navigate = useNavigate();
   const state = useChatState();
   const dispatch = useChatDispatch();
   const [approvalBusy, setApprovalBusy] = useState(false);
@@ -815,7 +814,6 @@ function ChatInner(props: { sessionId: string }) {
               <Composer
                 running={state.running}
                 modelSelector={modelSelector}
-                onOpenSettings={() => navigate(`/sessions/${props.sessionId}/settings`)}
                 upload={(file) =>
                   session?.teamId
                     ? client.upload(session.teamId, file)

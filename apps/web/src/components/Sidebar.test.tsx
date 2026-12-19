@@ -44,6 +44,22 @@ function makeMultiMe(): Me {
   };
 }
 
+/** 同名团队 fixture（P3 消歧例）：两租户下各一个「默认团队」（seeded 同名实测场景） */
+function makeSameNameMe(): Me {
+  const base = makeMeFixture({ teamPerms: ['session:create'] });
+  return {
+    ...base,
+    tenants: [
+      { id: 't-1', name: 'walk-t3', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [] },
+      { id: 't-2', name: 'default', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [] },
+    ],
+    teams: [
+      { id: 'tm-1', tenantId: 't-1', tenantName: 'walk-t3', name: '默认团队', roleCode: 'team_admin', roleName: '团队管理员', perms: ['session:create'] },
+      { id: 'tm-2', tenantId: 't-2', tenantName: 'default', name: '默认团队', roleCode: 'team_admin', roleName: '团队管理员', perms: ['session:create'] },
+    ],
+  };
+}
+
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify({ code: 0, message: 'ok', data: payload }), {
     status: 200,
@@ -434,6 +450,34 @@ describe('AppSidebar（应用壳侧栏 · GLOBALVIEW 一期聚合读面）', () 
     expect(screen.getByText('二队项目')).toBeInTheDocument();
     expect(screen.getByText('团队二会话').closest('.sb-tsection')).toBeTruthy();
     expect(screen.getByText('团队一会话').closest('.sb-pgroup')).toBeTruthy();
+  });
+
+  it('P3 同名团队消歧：组头同名碰撞加租户名前缀（walk-t3 / 默认团队 vs default / 默认团队），不碰撞维持纯名', async () => {
+    await setupMe(makeSameNameMe());
+    const { fetchImpl } = makeSidebarFetch(
+      [
+        {
+          items: [
+            { id: 's-1', teamId: 'tm-1', title: 'walk 会话', projectId: 'pj-a', lastActiveAt: '2026-11-22T08:00:00Z' },
+            { id: 's-2', teamId: 'tm-2', title: 'default 会话', projectId: 'pj-b', lastActiveAt: '2026-11-22T09:00:00Z' },
+          ],
+          nextCursor: null,
+        },
+      ],
+      {
+        allProjects: [
+          { id: 'pj-a', tenantId: 't-1', teamId: 'tm-1', name: 'walk 项目', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
+          { id: 'pj-b', tenantId: 't-2', teamId: 'tm-2', name: 'default 项目', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
+        ],
+      },
+    );
+    renderSidebar(fetchImpl);
+    await waitFor(() => expect(screen.getByText('walk 会话')).toBeInTheDocument());
+    // 碰撞 → 组头「租户名 / 团队名」（sb-tsection-name 作用域）
+    expect(screen.getByText('walk-t3 / 默认团队', { selector: '.sb-tsection-name' })).toBeInTheDocument();
+    expect(screen.getByText('default / 默认团队', { selector: '.sb-tsection-name' })).toBeInTheDocument();
+    // 不碰撞（上一例 团队一/团队二）→ 纯名形态维持（本例反向断言：无同名「walk 项目」组头文本污染）
+    expect(screen.queryByText('walk 项目', { selector: '.sb-tsection-name' })).not.toBeInTheDocument();
   });
 
   // ── GLOBALVIEW ③：创建弹窗跨团队 ──
