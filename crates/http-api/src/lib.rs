@@ -261,6 +261,20 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             get(routes::tenant::search_users),
         )
         .route(
+            "/api/teams/{team_id}/plugins",
+            get(routes::plugins::list).post(routes::plugins::upload),
+        )
+        .route(
+            "/api/teams/{team_id}/plugins/upload",
+            post(routes::plugins::upload),
+        )
+        .route(
+            "/api/teams/{team_id}/plugins/{id}",
+            get(routes::plugins::get_one)
+                .patch(routes::plugins::set_status)
+                .delete(routes::plugins::delete),
+        )
+        .route(
             "/api/tenants/{tenant_id}/roles",
             get(routes::tenant::list_roles).post(routes::tenant::create_role),
         )

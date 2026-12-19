@@ -728,3 +728,30 @@ pub struct ProjectDto {
     pub created_at: String,
     pub updated_at: String,
 }
+
+// ---- 插件域（QA-DEF-P3-PLUGIN 批 1 骨架）----
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct PluginDto {
+    pub id: String,
+    #[serde(default)]
+    pub team_id: String,
+    pub name: String,
+    pub version: String,
+    /// 显示名（cortex 形状：默认=name）
+    pub display_name: String,
+    pub description: String,
+    /// 来源格式（agent-plugins/codex/claude/cursor/codebuddy）
+    pub source_format: String,
+    /// 1 启用 / 0 停用（插件级启停先行）
+    pub status: i32,
+    pub owner_user_id: String,
+    /// 插件包含 MCP server 配置（mcp.json 存在）
+    pub has_mcp: bool,
+    /// manifest SHA256 hex（换包检测）
+    pub manifest_digest: String,
+    pub installed_at: String,
+    pub updated_at: String,
+}

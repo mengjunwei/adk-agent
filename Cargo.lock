@@ -2532,6 +2532,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3250,6 +3260,7 @@ dependencies = [
  "db-core",
  "db-entities",
  "db-migration",
+ "flate2",
  "futures",
  "goal",
  "http-api",
@@ -3258,6 +3269,7 @@ dependencies = [
  "kv-redis",
  "llm",
  "mcp-admin",
+ "plugin",
  "reqwest 0.12.28",
  "sea-orm",
  "serde",
@@ -3268,6 +3280,7 @@ dependencies = [
  "skill",
  "storage",
  "subagent",
+ "tar",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -5245,6 +5258,26 @@ dependencies = [
  "quick-xml 0.42.0",
  "serde",
  "time",
+]
+
+[[package]]
+name = "plugin"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "config",
+ "db-core",
+ "db-entities",
+ "flate2",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tokio",
+ "util",
+ "uuid",
+ "wire",
 ]
 
 [[package]]
@@ -7390,6 +7423,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
+]
+
+[[package]]
 name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9107,6 +9151,16 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "xattr"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
+dependencies = [
+ "libc",
+ "rustix",
 ]
 
 [[package]]

@@ -42,6 +42,7 @@ kv-core.workspace = true
 kv-memory = { workspace = true, optional = true }
 bus.workspace = true
 wire.workspace = true
+plugin = { path = "../plugin" }
 authn.workspace = true
 authz.workspace = true
 session.workspace = true
@@ -79,6 +80,8 @@ cluster = { workspace = true, optional = true }  # routing.rs（feature "cluster
 kv-redis = { workspace = true, optional = true }  # KvHealthProbe（总线降级判定，随 cluster 开启）
 
 [dev-dependencies]
+tar.workspace = true
+flate2.workspace = true
 # 自引用开启 test-support：minimal_state 夹具仅测试期编译（db-core 同款惯例）；
 # 连带开启 skill：skills_route_test 与夹具 skill 装配随默认 `cargo test -p http-api`
 # 生效（feature unification——测试构建图合并 features）
