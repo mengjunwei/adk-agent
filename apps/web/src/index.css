@@ -2703,3 +2703,26 @@ html[data-theme='dark'] .form-control:focus {
 }
 
 /* P2-13：工作区切换器 pill 化（去表单化——无边框/hover 底色/两行文案/右置 chevron） */
+
+/* ═══ composer 对齐 zcode 批：模型快切 select（底部工具行原生控件，紧凑形态） ═══ */
+.composer-model-select {
+  max-width: 180px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  appearance: none;
+  outline: none;
+}
+.composer-model-select:hover {
+  border-color: var(--border);
+  color: var(--text);
+}
+.composer-model-select:focus-visible {
+  border-color: var(--accent);
+  color: var(--text);
+}

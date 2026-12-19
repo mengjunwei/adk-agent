@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router';
+import { Link, useParams, useSearchParams , useNavigate} from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
+import { msg } from '@/feedback';
 import type { GoalSnapshot, ModelDto, Page, SubagentSnapshot } from '@/api/types';
 import {
   useGoalSnapshot,
@@ -109,7 +110,8 @@ function hasFilePayload(dt: DataTransfer | null): boolean {
 
 function ChatInner(props: { sessionId: string }) {
   const client = useApi();
-  const { session } = useSession(client, props.sessionId);
+  const { session, reload: reloadSession } = useSession(client, props.sessionId);
+  const navigate = useNavigate();
   const state = useChatState();
   const dispatch = useChatDispatch();
   const [approvalBusy, setApprovalBusy] = useState(false);
@@ -310,6 +312,9 @@ function ChatInner(props: { sessionId: string }) {
   // 缺省 true 不门控——能力未知不该收走功能（防误伤）
   const sessionModelId = session?.modelId ?? null;
   const [visionEnabled, setVisionEnabled] = useState(true);
+  // composer 模型快切（W-NEW-14 对齐 zcode 批）：团队可用模型清单复用（vision
+  // 门控同源拉取——一次请求两消费）
+  const [teamModels, setTeamModels] = useState<ModelDto[]>([]);
   useEffect(() => {
     let alive = true;
     // Task 4.4 契约：模型清单走团队路径 /api/teams/{teamId}/models（门控降为
@@ -322,6 +327,7 @@ function ChatInner(props: { sessionId: string }) {
         const page = await client.httpFetch<Page<ModelDto> | ModelDto[]>(`/api/teams/${teamId}/models`);
         if (!alive || !page) return;
         const models = Array.isArray(page) ? page : (page.items ?? []);
+        if (alive) setTeamModels(models);
         const model =
           (sessionModelId ? models.find((m) => m.id === sessionModelId) : undefined) ??
           models.find((m) => m.isDefault);
@@ -334,6 +340,44 @@ function ChatInner(props: { sessionId: string }) {
       alive = false;
     };
   }, [client, sessionModelId, session]);
+
+  // ── composer 模型快切（W-NEW-14 对齐 zcode 批）──
+  // 切模型 = PATCH 会话 settings 全字段替换（SessionSettingsPage 同款保存语义）：
+  // session.settings 现字段展开 + modelId/providerId 替换；保存后 useSession
+  // reload 刷新（session.modelId 随之更新——快切 Select 高亮跟随）。
+  const onModelChange = useCallback(
+    (modelId: string) => {
+      const teamId = session?.teamId ?? null;
+      if (!teamId) return;
+      const model = teamModels.find((m) => m.id === modelId);
+      if (!model) return;
+      const nextSettings = { ...(session?.settings ?? {}), modelId, providerId: model.providerId };
+      void client
+        .httpFetch(`/api/sessions/${props.sessionId}`, { method: 'PATCH', json: { settings: nextSettings } })
+        .then(() => {
+          msg.success(`已切换模型：${model.displayName}`);
+          return reloadSession();
+        })
+        .catch((e: unknown) => msg.error(e instanceof Error ? e.message : '模型切换失败'));
+    },
+    [session, teamModels, client, props.sessionId, reloadSession],
+  );
+  // 快切控件数据组装：options=团队可用模型（displayName + 默认锚标记）；label=
+  // 当前绑定模型 displayName（null=跟随默认）；会话无团队归属或清单空不渲染
+  const modelSelector =
+    session?.teamId && teamModels.length > 0
+      ? {
+          value: sessionModelId,
+          label: sessionModelId
+            ? (teamModels.find((m) => m.id === sessionModelId)?.displayName ?? null)
+            : null,
+          options: teamModels.map((m) => ({
+            value: m.id,
+            label: m.isDefault ? `${m.displayName}（默认）` : m.displayName,
+          })),
+          onModelChange: onModelChange,
+        }
+      : null;
 
   // 等待 callId 集（pending 交互态标注锚）：恢复列表（刷新态等待表）+ SSE 实时卡
   // ——命中交互生命周期卡（held/unknown 相位）升级 pending 交互态（回放与实时
@@ -742,6 +786,8 @@ function ChatInner(props: { sessionId: string }) {
             <div className="flex min-w-0 flex-1 flex-col">
               <Composer
                 running={state.running}
+                modelSelector={modelSelector}
+                onOpenSettings={() => navigate(`/sessions/${props.sessionId}/settings`)}
                 upload={(file) =>
                   session?.teamId
                     ? client.upload(session.teamId, file)

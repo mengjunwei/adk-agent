@@ -11,6 +11,7 @@ import {
   ICON_FILE_TEXT,
   ICON_INFO,
   ICON_PLUS,
+  ICON_SETTINGS,
   ICON_SQUARE_FILL,
 } from '@/components/icons';
 
@@ -47,6 +48,19 @@ export interface ComposerProps {
   /** 会话已有消息（占位文案分流——参照 chat.placeholder：新任务「向 … 提问」、
    *  有历史的后续轮「提出后续修改要求」）；缺省按新任务 */
   hasHistory?: boolean;
+  /** 模型快切（W-NEW-14 composer 对齐 zcode 批）：三者齐备才渲染控件（缺省隐藏
+   *  ——非会话态/无团队归属不显）。label=当前绑定模型 displayName（null=跟随
+   *  默认模型，占位「默认模型」）；options=团队可用模型；切换经 ChatPage PATCH
+   *  会话 settings 全字段替换（SessionSettingsPage 同款保存语义） */
+  modelSelector?: {
+    /** 当前会话绑定 modelId（null=跟随默认模型） */
+    value: string | null;
+    label: string | null;
+    options: Array<{ value: string; label: string }>;
+    onModelChange(modelId: string): void;
+  } | null;
+  /** 会话设置入口（齿轮钮 → /sessions/:id/settings）；缺省隐藏 */
+  onOpenSettings?: () => void;
 }
 
 /** 附件草稿（chips 数据源）：ack=null 为上传在途，failed=true 为上传失败
@@ -446,6 +460,31 @@ export function Composer(props: ComposerProps) {
                 >
                   <Icon size={16}>{ICON_PLUS}</Icon>
                 </button>
+                {/* 模型快切（composer 对齐 zcode 批）：原生 select 对齐组件风格；
+                    label null=跟随默认模型（会话 settings.modelId 为 null 时后端
+                    按 isDefault 锚路由） */}
+                {props.modelSelector ? (
+                  <select
+                    className="form-control composer-model-select"
+                    aria-label="切换模型"
+                    data-testid="composer-model-select"
+                    title="切换模型"
+                    value={
+                      props.modelSelector!.value != null &&
+                      props.modelSelector.options.some((o) => o.value === props.modelSelector!.value)
+                        ? props.modelSelector!.value
+                        : ''
+                    }
+                    onChange={(e) => props.modelSelector!.onModelChange(e.target.value)}
+                  >
+                    <option value="">{props.modelSelector.label ?? '默认模型'}</option>
+                    {props.modelSelector.options.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
                 {/* vision 门控提示（审计 P3 #24 对齐参考实现 plus-menu-hint 文案）：
                     无 VL 模型时「+」旁常显——图片被拒收的在场解释 */}
                 {props.visionEnabled === false ? (
@@ -460,6 +499,19 @@ export function Composer(props: ComposerProps) {
             ) : null}
           </div>
           <div className="composer-tools-right">
+            {/* 会话设置入口（composer 对齐 zcode 批：齿轮钮 → /sessions/:id/settings） */}
+            {props.onOpenSettings ? (
+              <button
+                type="button"
+                aria-label="会话设置"
+                title="会话设置"
+                className="tool-btn"
+                data-testid="composer-settings"
+                onClick={props.onOpenSettings}
+              >
+                <Icon size={16}>{ICON_SETTINGS}</Icon>
+              </button>
+            ) : null}
             {/* 上下文容量圆环（参照 chat-context-usage-trigger：幽灵图标钮位、
                 悬停显面板） */}
             <UsageIndicator usage={props.usage ?? null} />
