@@ -20,6 +20,7 @@ const TRANSPORT_LABEL: Record<number, string> = { 1: 'stdio', 2: 'sse', 3: 'http
 
 interface McpForm {
   slug: string;
+  displayName: string;
   transport: number;
   command: string;
   args: string;
@@ -49,6 +50,7 @@ function parsePairs(text: string): Record<string, string> {
 function formBody(f: Partial<McpForm> & Pick<McpForm, 'slug' | 'transport' | 'enabled'>) {
   return {
     slug: f.slug.trim(),
+    displayName: (f.displayName ?? '').trim(),
     transport: f.transport,
     command: (f.command ?? '').trim() || null,
     args: parseLines(f.args ?? ''),
@@ -93,7 +95,7 @@ export function McpServersPage() {
 
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<McpServerDto | null>(null);
-  const [mcpForm] = Form.useForm<{ slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string; teamId?: string }>();
+  const [mcpForm] = Form.useForm<{ slug: string; displayName: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string; teamId?: string }>();
   const [transport, setTransport] = useState(1);
   const [enabled, setEnabled] = useState(true);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -134,6 +136,7 @@ export function McpServersPage() {
       (s) =>
         (!k ||
           s.slug.toLowerCase().includes(k) ||
+          s.displayName.toLowerCase().includes(k) ||
           (s.command ?? '').toLowerCase().includes(k) ||
           (s.baseUrl ?? '').toLowerCase().includes(k)) &&
         matchStatus(statusFilter, s.enabled) &&
@@ -148,7 +151,13 @@ export function McpServersPage() {
       title: 'MCP Server',
       dataIndex: 'slug',
       ellipsis: true,
-      render: (_, s) => <span className="cell-title">{s.slug}</span>,
+      // 中文名称批：主列 displayName 优先（存量回填=slug），slug 小字辅助
+      render: (_, s) => (
+        <span className="cell-title">
+          {s.displayName || s.slug}
+          <span className="ml-1.5 text-[11px] text-[var(--muted)] font-mono">{s.slug}</span>
+        </span>
+      ),
     },
     // 归属列（GLOBALVIEW 二期）：数据驱动显隐——多团队才显团队列、多租户才显租户列
     ...(multiTeam
@@ -249,6 +258,7 @@ export function McpServersPage() {
                 setEditing(s);
                 mcpForm.setFieldsValue({
                   slug: s.slug,
+                  displayName: s.displayName,
                   command: s.command ?? '',
                   args: s.args.join('\n'),
                   baseUrl: s.baseUrl ?? '',
@@ -303,7 +313,7 @@ export function McpServersPage() {
     }
   };
 
-  const submitCreate = async (values: { slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string; teamId?: string }) => {
+  const submitCreate = async (values: { slug: string; displayName: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string; teamId?: string }) => {
     const tid = values.teamId ?? me?.teams[0]?.id ?? null;
     if (!tid || submitting) return;
     setSubmitting(true);
@@ -328,7 +338,7 @@ export function McpServersPage() {
     }
   };
 
-  const submitEdit = async (values: { slug: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string; teamId?: string }) => {
+  const submitEdit = async (values: { slug: string; displayName: string; command?: string; baseUrl?: string; args?: string; env?: string; headers?: string; teamId?: string }) => {
     if (!editing || submitting) return;
     setSubmitting(true);
     setDialogError(null);
@@ -336,6 +346,7 @@ export function McpServersPage() {
       const body = formBody({ ...values, transport, enabled });
       // slug 不可改（V1）；env/headers 留空 = 不变更既有掩码值（PATCH 全省略语义）
       await client.updateMcpServer(editing.teamId, editing.id, {
+        displayName: body.displayName,
         command: body.command ?? undefined,
         args: body.args,
         baseUrl: body.baseUrl ?? undefined,
@@ -358,7 +369,7 @@ export function McpServersPage() {
     setSubmitting(true);
     try {
       await client.deleteMcpServer(removing.teamId, removing.id);
-      msg.success(`MCP「${removing.slug}」已删除`);
+      msg.success(`MCP「${removing.displayName || removing.slug}」已删除`);
       setRemoving(null);
       load();
     } catch (e: unknown) {
@@ -397,6 +408,17 @@ export function McpServersPage() {
           />
         </Form.Item>
       ) : null}
+      <Form.Item
+        label="显示名"
+        name="displayName"
+        rules={[
+          { required: true, whitespace: true, message: '显示名必填' },
+          { max: 20, message: '显示名建议 20 字以内' },
+        ]}
+        extra="列表主列展示，建议中文；slug 仍作标识符。"
+      >
+        <Input placeholder="例如：文件系统服务" />
+      </Form.Item>
       <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }]} extra="所选团队内唯一；跨团队同名互不影响；创建后不可改名。">
         <Input disabled={editing != null} placeholder="例如：filesystem" />
       </Form.Item>
@@ -457,7 +479,7 @@ export function McpServersPage() {
           left={
             <FilterBar
               keyword={keyword}
-              keywordPlaceholder="搜索 slug、命令或 URL…"
+              keywordPlaceholder="搜索显示名、slug、命令或 URL…"
               onKeywordChange={(v) => {
                 setKeyword(v);
                 pager.reset();

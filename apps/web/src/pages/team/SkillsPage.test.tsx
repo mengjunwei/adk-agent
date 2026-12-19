@@ -1,5 +1,6 @@
-// Skill 管理页测试（FE2 →GLOBALVIEW 二期聚合）：聚合数据面 / 归属列数据驱动显隐 /
-// 新建显式选团队+记忆上次 / 行级写码 / 同名跨团队聚合并存 / 交互流。
+// Skill 管理页测试（FE2 →GLOBALVIEW 二期聚合 →中文名称批）：聚合数据面 /
+// 归属列数据驱动显隐 / 显示名主列+slug 小字辅助 / 新建显式选团队+记忆上次 /
+// 行级写码 / 同名跨团队聚合并存 / 交互流。
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -32,14 +33,14 @@ function renderPage(client: unknown) {
 }
 
 const SKILLS = [
-  { id: 'sk-1', teamId: 'tm-1', slug: 'review-helper', version: '1.0', description: '评审助手', tags: ['review'], allowedTools: [], triggerOnly: false, builtin: false, enabled: true, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
-  { id: 'sk-2', teamId: 'tm-1', slug: 'deploy-notes', version: null, description: '部署文档生成', tags: [], allowedTools: [], triggerOnly: true, builtin: false, enabled: false, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
+  { id: 'sk-1', teamId: 'tm-1', slug: 'review-helper', displayName: '评审助手', version: '1.0', description: '评审助手', tags: ['review'], allowedTools: [], triggerOnly: false, builtin: false, enabled: true, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
+  { id: 'sk-2', teamId: 'tm-1', slug: 'deploy-notes', displayName: '部署文档', version: null, description: '部署文档生成', tags: [], allowedTools: [], triggerOnly: true, builtin: false, enabled: false, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
 ];
 
 // 同名跨团队夹具（GLOBALVIEW 二期聚合并存）：A/B 各有同名 deploy，行内 teamId 区分
 const SKILLS_MULTI = [
-  { id: 'sk-a', teamId: 'tm-1', slug: 'deploy', version: 'v1', description: '部署流水线', tags: [], allowedTools: [], triggerOnly: false, builtin: false, enabled: true, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
-  { id: 'sk-b', teamId: 'tm-2', slug: 'deploy', version: 'v2', description: '部署流水线', tags: [], allowedTools: [], triggerOnly: false, builtin: false, enabled: true, createdAt: '2026-12-14T09:00:00Z', updatedAt: '2026-12-14T09:00:00Z' },
+  { id: 'sk-a', teamId: 'tm-1', slug: 'deploy', displayName: '部署流水线', version: 'v1', description: '部署流水线', tags: [], allowedTools: [], triggerOnly: false, builtin: false, enabled: true, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
+  { id: 'sk-b', teamId: 'tm-2', slug: 'deploy', displayName: '部署流水线', version: 'v2', description: '部署流水线', tags: [], allowedTools: [], triggerOnly: false, builtin: false, enabled: true, createdAt: '2026-12-14T09:00:00Z', updatedAt: '2026-12-14T09:00:00Z' },
 ];
 
 function makeMultiMe(): Me {
@@ -57,18 +58,21 @@ function makeMultiMe(): Me {
   };
 }
 
-describe('SkillsPage（GLOBALVIEW 二期 · 聚合面）', () => {
+describe('SkillsPage（GLOBALVIEW 二期 · 聚合面 →中文名称批）', () => {
   beforeEach(() => {
     resetMe();
     resetFeedback();
     localStorage.removeItem('adk.lastResourceTeamId');
   });
 
-  it('渲染列表：slug/版本/启停 Tag 化，数据走聚合端点 listAllSkills', async () => {
+  it('渲染列表：显示名主列+slug 小字辅助/启停 Tag，数据走聚合端点 listAllSkills', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const listAllSkills = vi.fn().mockResolvedValue(SKILLS);
     renderPage({ listAllSkills });
-    await waitFor(() => expect(screen.getByText('review-helper')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('部署文档')).toBeInTheDocument());
+    // 主列 displayName 与描述列「评审助手」同文——getAllByText 双命中即两列各一
+    expect(screen.getAllByText('评审助手').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('review-helper')).toBeInTheDocument();
     expect(screen.getByText('deploy-notes')).toBeInTheDocument();
     expect(screen.getByText('启用')).toBeInTheDocument();
     expect(screen.getByText('已停用')).toBeInTheDocument();
@@ -81,23 +85,23 @@ describe('SkillsPage（GLOBALVIEW 二期 · 聚合面）', () => {
   it('批5-4 筛选升级：状态+标签+关键词 AND 叠加（FilterBar）', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
     renderPage({ listAllSkills: vi.fn().mockResolvedValue(SKILLS) });
-    await waitFor(() => expect(screen.getByText('review-helper')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText(/评审助手/).length).toBeGreaterThanOrEqual(2));
     // aria-label 双命中（外层 div+内部 input）→ 一律 testid 作用域 + fireEvent.mouseDown 开下拉
     const statusSel = () => document.querySelector('[aria-label="按状态筛选"] .ant-select-selector') as HTMLElement;
     fireEvent.mouseDown(statusSel());
     await userEvent.click(await screen.findByText('停用', { selector: '.ant-select-item-option-content' }));
-    expect(screen.queryByText('review-helper')).toBeNull();
-    expect(screen.getByText('deploy-notes')).toBeInTheDocument();
+    expect(screen.queryByText(/评审助手/)).toBeNull();
+    expect(screen.getByText('部署文档')).toBeInTheDocument();
     // 状态复位全部：两行都在
     fireEvent.mouseDown(statusSel());
     await userEvent.click(await screen.findByText('全部状态', { selector: '.ant-select-item-option-content' }));
-    expect(screen.getByText('review-helper')).toBeInTheDocument();
-    // 标签多选 review：只剩 review-helper（deploy-notes 无标签被排）
+    expect(screen.getAllByText(/评审助手/).length).toBeGreaterThanOrEqual(2);
+    // 标签多选 review：只剩评审助手（部署文档无标签被排）
     const tagSel = () => document.querySelector('[aria-label="按标签筛选"] .ant-select-selector') as HTMLElement;
     fireEvent.mouseDown(tagSel());
     await userEvent.click(await screen.findByText('review', { selector: '.ant-select-item-option-content' }));
-    expect(screen.getByText('review-helper')).toBeInTheDocument();
-    expect(screen.queryByText('deploy-notes')).toBeNull();
+    expect(screen.getAllByText(/评审助手/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('部署文档')).toBeNull();
   });
 
   it('无团队上下文：空态引导 + 不发请求', async () => {
@@ -126,7 +130,7 @@ describe('SkillsPage（GLOBALVIEW 二期 · 聚合面）', () => {
     expect(screen.getByText('v2')).toBeInTheDocument();
   });
 
-  it('新建（单团队）：提交 createSkill 带 slug/content 与行内所属团队', async () => {
+  it('新建（单团队）：提交 createSkill（显示名必填+slug+content）与行内所属团队', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const createSkill = vi.fn().mockResolvedValue({ id: 'sk-new' });
     renderPage({
@@ -137,10 +141,17 @@ describe('SkillsPage（GLOBALVIEW 二期 · 聚合面）', () => {
     await userEvent.click(screen.getAllByText('新建 Skill')[0]!);
     // 单团队零负担：团队 Form.Item 隐藏（input 在 DOM 但表单项带 hidden 类）
     expect(screen.getByLabelText('所属团队').closest('.ant-form-item')).toHaveClass('ant-form-item-hidden');
-    await userEvent.type(screen.getByLabelText('slug'), 'review-helper');
-    await userEvent.type(screen.getByLabelText('内容（.md 全文）'), '---\nname: review-helper\n---\n正文');
+    await userEvent.type(screen.getByLabelText('显示名'), '评审助手新');
+    await userEvent.type(screen.getByLabelText('slug'), 'review-helper-new');
+    await userEvent.type(screen.getByLabelText('内容（.md 全文）'), '---\nname: review-helper-new\n---\n正文');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
-    await waitFor(() => expect(createSkill).toHaveBeenCalledWith('tm-1', { slug: 'review-helper', content: expect.stringContaining('正文') }));
+    await waitFor(() =>
+      expect(createSkill).toHaveBeenCalledWith('tm-1', {
+        slug: 'review-helper-new',
+        displayName: '评审助手新',
+        content: expect.stringContaining('正文'),
+      }),
+    );
     expect(await screen.findAllByText(/已创建/)).not.toHaveLength(0);
     // 记忆上次创建团队（共享键）
     expect(localStorage.getItem('adk.lastResourceTeamId')).toBe('tm-1');
@@ -160,10 +171,17 @@ describe('SkillsPage（GLOBALVIEW 二期 · 聚合面）', () => {
     fireEvent.mouseDown(screen.getByLabelText('所属团队').closest('.ant-select-selector')!);
     const opt = await screen.findByText('租户二 / 团队二', { selector: '.ant-select-item-option-content' }, { timeout: 3000 });
     fireEvent.click(opt.closest('.ant-select-item-option') ?? opt);
+    await userEvent.type(screen.getByLabelText('显示名'), '新技能');
     await userEvent.type(screen.getByLabelText('slug'), 'fresh-skill');
     await userEvent.type(screen.getByLabelText('内容（.md 全文）'), '正文');
     await userEvent.click(screen.getByRole('button', { name: '创建' }));
-    await waitFor(() => expect(createSkill).toHaveBeenCalledWith('tm-2', { slug: 'fresh-skill', content: expect.stringContaining('正文') }));
+    await waitFor(() =>
+      expect(createSkill).toHaveBeenCalledWith('tm-2', {
+        slug: 'fresh-skill',
+        displayName: '新技能',
+        content: expect.stringContaining('正文'),
+      }),
+    );
     expect(localStorage.getItem('adk.lastResourceTeamId')).toBe('tm-2');
   });
 
@@ -177,8 +195,6 @@ describe('SkillsPage（GLOBALVIEW 二期 · 聚合面）', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '停用' })).toBeInTheDocument());
     // 批5-2 加固（DevOps b51 偶发同族：Table loading 期 pointer-events:none 拒点）
     await waitFor(() => expect(screen.getByRole('button', { name: '停用' })).toBeEnabled());
-    // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
-    await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     await userEvent.click(screen.getByRole('button', { name: '停用' }));
     await waitFor(() => expect(updateSkill).toHaveBeenCalledWith('tm-1', 'sk-1', { enabled: false }));
   });

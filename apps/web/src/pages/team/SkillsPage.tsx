@@ -56,7 +56,7 @@ export function SkillsPage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('');
   const [tagSelection, setTagSelection] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
-  const [createForm] = Form.useForm<{ slug: string; content: string; teamId?: string }>();
+  const [createForm] = Form.useForm<{ slug: string; displayName: string; content: string; teamId?: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [viewing, setViewing] = useState<{ name: string; content: string } | null>(null);
@@ -102,6 +102,7 @@ export function SkillsPage() {
       (s) =>
         (!k ||
           s.slug.toLowerCase().includes(k) ||
+          s.displayName.toLowerCase().includes(k) ||
           s.description.toLowerCase().includes(k) ||
           s.tags.some((t) => t.toLowerCase().includes(k))) &&
         matchStatus(statusFilter, s.enabled) &&
@@ -116,7 +117,13 @@ export function SkillsPage() {
       title: 'Skill',
       dataIndex: 'slug',
       ellipsis: true,
-      render: (_, s) => <span className="cell-title">{s.slug}</span>,
+      // 中文名称批：主列 displayName 优先（存量回填=slug 不丢信息），slug 小字辅助
+      render: (_, s) => (
+        <span className="cell-title">
+          {s.displayName || s.slug}
+          <span className="ml-1.5 text-[11px] text-[var(--muted)] font-mono">{s.slug}</span>
+        </span>
+      ),
     },
     // 归属列（GLOBALVIEW 二期）：数据驱动显隐——多团队才显团队列、多租户才显租户列
     ...(multiTeam
@@ -222,7 +229,7 @@ export function SkillsPage() {
     setSubmitting(true);
     try {
       await client.updateSkill(s.teamId, s.id, { enabled: !s.enabled });
-      msg.success(`Skill「${s.slug}」已${s.enabled ? '停用' : '启用'}`);
+      msg.success(`Skill「${s.displayName || s.slug}」已${s.enabled ? '停用' : '启用'}`);
       load();
     } catch (e: unknown) {
       msg.error(e instanceof Error ? e.message : '状态变更失败');
@@ -231,14 +238,15 @@ export function SkillsPage() {
     }
   };
 
-  const submitCreate = async (values: { slug: string; content: string; teamId?: string }) => {
+  const submitCreate = async (values: { slug: string; displayName: string; content: string; teamId?: string }) => {
     const trimmed = values.slug.trim();
+    const displayName = values.displayName.trim();
     const tid = values.teamId ?? me?.teams[0]?.id ?? null;
-    if (!tid || trimmed.length === 0 || values.content.trim().length === 0 || submitting) return;
+    if (!tid || trimmed.length === 0 || displayName.length === 0 || values.content.trim().length === 0 || submitting) return;
     setSubmitting(true);
     setDialogError(null);
     try {
-      await client.createSkill(tid, { slug: trimmed, content: values.content });
+      await client.createSkill(tid, { slug: trimmed, displayName, content: values.content });
       // GLOBALVIEW：记忆上次创建团队（跨资源类共享键）
       try {
         localStorage.setItem(LAST_RESOURCE_TEAM_KEY, tid);
@@ -247,7 +255,7 @@ export function SkillsPage() {
       }
       setCreating(false);
       createForm.resetFields();
-      msg.success(`Skill「${trimmed}」已创建`);
+      msg.success(`Skill「${displayName}」已创建`);
       load();
     } catch (e: unknown) {
       setDialogError(e instanceof Error ? e.message : '创建 Skill 失败，请稍后重试');
@@ -259,7 +267,7 @@ export function SkillsPage() {
   const openView = async (s: SkillDto) => {
     try {
       const { content } = await client.getSkillContent(s.teamId, s.id);
-      setViewing({ name: s.slug, content });
+      setViewing({ name: s.displayName || s.slug, content });
     } catch (e: unknown) {
       msg.error(e instanceof Error ? e.message : '内容加载失败');
     }
@@ -270,7 +278,7 @@ export function SkillsPage() {
     setSubmitting(true);
     try {
       await client.deleteSkill(removing.teamId, removing.id);
-      msg.success(`Skill「${removing.slug}」已删除`);
+      msg.success(`Skill「${removing.displayName || removing.slug}」已删除`);
       setRemoving(null);
       load();
     } catch (e: unknown) {
@@ -292,7 +300,8 @@ export function SkillsPage() {
               onClick={() => void openView(s)}
               className="cell-title underline-offset-2 hover:underline"
             >
-              {s.slug}
+              {s.displayName || s.slug}
+              <span className="ml-1.5 text-[11px] text-[var(--muted)] font-mono">{s.slug}</span>
               {s.builtin ? <span className="ml-2 align-middle"><Tag>内置</Tag></span> : null}
             </span>
           ),
@@ -320,7 +329,7 @@ export function SkillsPage() {
           left={
             <FilterBar
               keyword={keyword}
-              keywordPlaceholder="搜索 slug、描述或标签…"
+              keywordPlaceholder="搜索显示名、slug、描述或标签…"
               onKeywordChange={(v) => {
                 setKeyword(v);
                 pager.reset();
@@ -375,7 +384,7 @@ export function SkillsPage() {
                     keyword
                       ? '换个关键词或调整筛选条件试试'
                       : hasTeams
-                        ? '聚合展示你有权限的团队 Skill；点击「新建 Skill」上传 .md 全文（slug 所选团队内唯一）'
+                        ? '聚合展示你有权限的团队 Skill；点击「新建 Skill」上传 .md 全文并填显示名（建议中文）'
                         : '在顶部切换器选择租户与团队后管理 Skill 服务'
                   }
                   action={
@@ -436,7 +445,18 @@ export function SkillsPage() {
               />
             </Form.Item>
           ) : null}
-          <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }]} extra="标识符（[a-z0-9-]），所选团队内唯一；跨团队同名互不影响。">
+          <Form.Item
+            label="显示名"
+            name="displayName"
+            rules={[
+              { required: true, whitespace: true, message: '显示名必填' },
+              { max: 20, message: '显示名建议 20 字以内' },
+            ]}
+            extra="列表主列展示，建议中文；slug 仍作标识符（小写字母/数字/下划线）。"
+          >
+            <Input placeholder="例如：评审助手" />
+          </Form.Item>
+          <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }, { pattern: /^[a-z0-9_-]{1,64}$/, message: 'slug 仅限小写字母、数字、下划线或连字符' }]} extra="标识符（[a-z0-9-]），所选团队内唯一；跨团队同名互不影响。">
             <Input placeholder="例如：review-helper" />
           </Form.Item>
           <Form.Item label="内容（.md 全文）" name="content" rules={[{ required: true, whitespace: true, message: '内容必填' }]} extra="frontmatter + body；创建后可经行点击查看/编辑。">

@@ -518,7 +518,10 @@ export class ApiClient {
   }
 
   /** 新建 skill（slug 本团队内唯一；content = .md 全文，frontmatter + body）。 */
-  createSkill(teamId: string, body: { slug: string; content: string; enabled?: boolean }): Promise<{ id: string }> {
+  createSkill(
+    teamId: string,
+    body: { slug: string; displayName: string; content: string; enabled?: boolean },
+  ): Promise<{ id: string }> {
     return this.httpFetch(`/api/teams/${teamId}/skills`, { json: body });
   }
 
@@ -526,7 +529,7 @@ export class ApiClient {
   updateSkill(
     teamId: string,
     id: string,
-    patch: { content?: string; enabled?: boolean; version?: string },
+    patch: { content?: string; enabled?: boolean; version?: string; displayName?: string },
   ): Promise<void> {
     return this.httpFetch(`/api/teams/${teamId}/skills/${id}`, { method: 'PATCH', json: patch });
   }
@@ -563,6 +566,7 @@ export class ApiClient {
     teamId: string,
     id: string,
     patch: {
+      displayName?: string;
       command?: string;
       args?: string[];
       env?: Record<string, string>;

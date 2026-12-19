@@ -29,8 +29,8 @@ function renderPage(client: unknown) {
 }
 
 const SERVERS = [
-  { id: 'mc-1', teamId: 'tm-1', slug: 'filesystem', transport: 1, command: 'npx -y @mcp/fs', args: ['/tmp'], envMask: ['API_KEY'], headersMask: [], baseUrl: null, enabled: true },
-  { id: 'mc-2', teamId: 'tm-1', slug: 'websearch', transport: 2, command: null, args: [], envMask: [], headersMask: ['Authorization'], baseUrl: 'http://127.0.0.1:3000/sse', enabled: false },
+  { id: 'mc-1', teamId: 'tm-1', slug: 'filesystem', displayName: '文件系统服务', transport: 1, command: 'npx -y @mcp/fs', args: ['/tmp'], envMask: ['API_KEY'], headersMask: [], baseUrl: null, enabled: true },
+  { id: 'mc-2', teamId: 'tm-1', slug: 'websearch', displayName: '网页搜索', transport: 2, command: null, args: [], envMask: [], headersMask: ['Authorization'], baseUrl: 'http://127.0.0.1:3000/sse', enabled: false },
 ];
 
 describe('McpServersPage（FE2 · 团队强绑定）', () => {
@@ -43,7 +43,9 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
     await setupMe(makeMeFixture({ teamPerms: ['mcp:read', 'mcp:manage'] }));
     const listAllMcpServers = vi.fn().mockResolvedValue(SERVERS);
     renderPage({ listAllMcpServers });
-    await waitFor(() => expect(screen.getByText('filesystem')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('文件系统服务')).toBeInTheDocument());
+    expect(screen.getByText('网页搜索')).toBeInTheDocument();
+    expect(screen.getByText('filesystem')).toBeInTheDocument();
     expect(screen.getByText('websearch')).toBeInTheDocument();
     expect(screen.getByText('stdio')).toBeInTheDocument();
     expect(screen.getByText('sse')).toBeInTheDocument();
@@ -67,6 +69,7 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
     });
     await waitFor(() => expect(screen.getAllByText('新建 MCP').length).toBeGreaterThan(0));
     await userEvent.click(screen.getAllByText('新建 MCP')[0]!);
+    await userEvent.type(screen.getByLabelText('显示名'), '文件系统');
     await userEvent.type(screen.getByLabelText('slug'), 'filesystem');
     await userEvent.type(screen.getByLabelText('启动命令'), 'npx -y @mcp/fs');
     await userEvent.type(screen.getByLabelText('环境变量（每行 KEY=value）'), 'API_KEY=sk-1');
@@ -74,7 +77,7 @@ describe('McpServersPage（FE2 · 团队强绑定）', () => {
     await waitFor(() =>
       expect(createMcpServer).toHaveBeenCalledWith(
         'tm-1',
-        expect.objectContaining({ slug: 'filesystem', transport: 1, env: { API_KEY: 'sk-1' }, enabled: true }),
+        expect.objectContaining({ slug: 'filesystem', displayName: '文件系统', transport: 1, env: { API_KEY: 'sk-1' }, enabled: true }),
       ),
     );
     expect(await screen.findAllByText(/已创建/)).not.toHaveLength(0);

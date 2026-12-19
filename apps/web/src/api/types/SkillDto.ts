@@ -11,6 +11,10 @@ export type SkillDto = { id: string, teamId: string,
  */
 slug: string, 
 /**
+ * 显示名（中文名称批：创建必填，列表主列展示，建议中文；存量回填=slug）
+ */
+displayName: string, 
+/**
  * frontmatter version（可空）
  */
 version: string | null, 
