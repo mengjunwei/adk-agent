@@ -217,3 +217,33 @@ describe('SkillsPage（GLOBALVIEW 二期 · 聚合面 →中文名称批）', ()
     expect(await screen.findAllByText(/内置 Skill 不可删除/)).not.toHaveLength(0);
   });
 });
+
+  it('P3 编辑 UI：查看弹窗编辑钮→表单预填→保存 PATCH displayName+content（slug 不入 patch）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['skill:read', 'skill:manage'] }));
+    const getSkillContent = vi.fn().mockResolvedValue({ content: '---\nname: review-helper\n---\n\n正文' });
+    const updateSkill = vi.fn().mockResolvedValue(undefined);
+    renderPage({ listAllSkills: vi.fn().mockResolvedValue(SKILLS), getSkillContent, updateSkill });
+    await waitFor(() => expect(screen.getAllByText(/评审助手/).length).toBeGreaterThanOrEqual(1));
+    // 行点击开查看弹窗
+    await userEvent.click(screen.getAllByText(/评审助手/)[0]!);
+    await waitFor(() => expect(screen.getByTestId('skill-content-view')).toBeInTheDocument());
+    // 查看态编辑钮 → 编辑态表单预填
+    await userEvent.click(screen.getByTestId('skill-edit-btn'));
+    const nameInput = await screen.findByLabelText('显示名');
+    expect(nameInput).toHaveValue('评审助手');
+    // slug 只读展示（Form.Item 无 name 不注入 id——按值断言；disabled 不可改）
+    const slugInput = screen.getByDisplayValue('review-helper') as HTMLInputElement;
+    expect(slugInput).toBeDisabled();
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, '评审助手改');
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() =>
+      expect(updateSkill).toHaveBeenCalledWith('tm-1', 'sk-1', {
+        displayName: '评审助手改',
+        content: expect.stringContaining('正文'),
+      }),
+    );
+    // patch 无 slug 键（slug 不可改——后端结构忽略双保险）
+    const patch = updateSkill.mock.calls[0]?.[2] as Record<string, unknown>;
+    expect('slug' in patch).toBe(false);
+  });

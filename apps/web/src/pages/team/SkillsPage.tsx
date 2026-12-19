@@ -59,7 +59,12 @@ export function SkillsPage() {
   const [createForm] = Form.useForm<{ slug: string; displayName: string; content: string; teamId?: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [viewing, setViewing] = useState<{ name: string; content: string } | null>(null);
+  // 查看弹窗（P3 打磨批升级为查看/编辑双态——owner 派单 Skill 编辑 UI：
+  // 显示名可改、slug 不可改、content 可改；row 锚承载 PATCH 定址）
+  const [viewing, setViewing] = useState<{ row: SkillDto; content: string } | null>(null);
+  const [editingSkill, setEditingSkill] = useState(false);
+  const [editForm] = Form.useForm<{ displayName: string; content: string }>();
+  const [savingEdit, setSavingEdit] = useState(false);
   const [removing, setRemoving] = useState<SkillDto | null>(null);
 
   // GLOBALVIEW 二期：聚合数据面（me 未装载前不发请求；无团队用户服务端回空 items）
@@ -267,9 +272,38 @@ export function SkillsPage() {
   const openView = async (s: SkillDto) => {
     try {
       const { content } = await client.getSkillContent(s.teamId, s.id);
-      setViewing({ name: s.displayName || s.slug, content });
+      setViewing({ row: s, content });
+      setEditingSkill(false);
     } catch (e: unknown) {
       msg.error(e instanceof Error ? e.message : '内容加载失败');
+    }
+  };
+
+  // 编辑态进入（表单预填显示名+content——destroyOnHidden 下弹窗每次重挂，Form
+  // initialValues 直绑即可；slug 只读展示不可改——后端 PATCH 结构忽略 slug）
+  const openEdit = () => {
+    if (!viewing) return;
+    editForm.setFieldsValue({ displayName: viewing.row.displayName || viewing.row.slug, content: viewing.content });
+    setEditingSkill(true);
+  };
+
+  const submitEdit = async (vals: { displayName: string; content: string }) => {
+    if (!viewing) return;
+    const { row } = viewing;
+    setSavingEdit(true);
+    try {
+      await client.updateSkill(row.teamId, row.id, {
+        displayName: (vals.displayName ?? '').trim(),
+        content: vals.content,
+      });
+      msg.success(`Skill「${vals.displayName || row.slug}」已更新`);
+      setEditingSkill(false);
+      setViewing(null);
+      load();
+    } catch (e: unknown) {
+      msg.error(e instanceof Error ? e.message : 'Skill 更新失败');
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -467,14 +501,48 @@ export function SkillsPage() {
 
       <Modal
         open={viewing != null}
-        title={`Skill 内容 — ${viewing?.name ?? ''}`}
+        title={`Skill 内容 — ${viewing?.row.displayName || viewing?.row.slug || ''}`}
         destroyOnHidden
-        onCancel={() => setViewing(null)}
-        footer={null}
+        onCancel={() => {
+          setViewing(null);
+          setEditingSkill(false);
+        }}
+        footer={
+          editingSkill ? (
+            <>
+              <Button onClick={() => setEditingSkill(false)}>取消</Button>
+              <Button type="primary" loading={savingEdit} onClick={() => editForm.submit()}>
+                保存
+              </Button>
+            </>
+          ) : (
+            <RequirePerm code="skill:manage" scope="team">
+              <Button type="primary" onClick={openEdit} data-testid="skill-edit-btn">
+                编辑
+              </Button>
+            </RequirePerm>
+          )
+        }
       >
-        <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--code-bg)] p-3 font-mono text-xs text-[var(--code-text)]" data-testid="skill-content-view">
-          {viewing?.content ?? ''}
-        </pre>
+        {editingSkill && viewing ? (
+          // 编辑态：显示名可改 + content 可改；slug 只读展示（后端 PATCH 结构忽略 slug
+          // ——slug 是标识符不可改，QA 裁定核验过）
+          <Form form={editForm} layout="vertical" onFinish={submitEdit}>
+            <Form.Item label="显示名" name="displayName" rules={[{ required: true, whitespace: true, message: '显示名必填' }, { max: 20, message: '显示名建议 20 字以内' }]}>
+              <Input placeholder="例如：评审助手" />
+            </Form.Item>
+            <Form.Item label="slug（不可修改）">
+              <Input value={viewing.row.slug} disabled />
+            </Form.Item>
+            <Form.Item label="内容（.md 全文）" name="content" rules={[{ required: true, whitespace: true, message: '内容必填' }]}>
+              <Input.TextArea className="!min-h-48 font-mono text-xs" rows={10} />
+            </Form.Item>
+          </Form>
+        ) : (
+          <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--code-bg)] p-3 font-mono text-xs text-[var(--code-text)]" data-testid="skill-content-view">
+            {viewing?.content ?? ''}
+          </pre>
+        )}
       </Modal>
 
       {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}

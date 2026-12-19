@@ -315,7 +315,7 @@ export function TeamMembersPage() {
       >
         <Form form={addForm} layout="vertical" onFinish={submitAdd}>
           {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
-          <Form.Item label="候选成员" extra="仅本租户已有成员可拉入团队（4705）；支持搜索，已在团队内的成员自动排除。">
+          <Form.Item label="候选成员" extra="支持搜索全平台用户，已在团队内的成员自动排除。">
             <UserSelector
               candidates={candidates}
               exclude={members?.map((m) => m.userId) ?? []}
