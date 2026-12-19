@@ -81,9 +81,10 @@ impl Database {
         let write = SeaDatabase::connect(opts.clone())
             .await
             .map_err(|e| AppError::Database(format!("数据库连接失败（sqlite）：{e}")))?;
-        let read = SeaDatabase::connect(opts)
-            .await
-            .map_err(|e| AppError::Database(format!("数据库连接失败（sqlite）：{e}")))?;
+        // 读池=写池 Clone（共享同一连接集——双连接集在 WAL 下存在跨连接快照
+        // 滞后窗口：写池 INSERT 提交后读池偶发读不到，正是 shell_standing/快照
+        // 两族偶发的机制。测试无并发读写吞吐诉求，共享连接集=确定性写读）
+        let read = write.clone();
         apply_sqlite_pragmas(&write).await?;
         apply_sqlite_pragmas(&read).await?;
         Ok(Self { write, read })

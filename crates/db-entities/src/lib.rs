@@ -17,6 +17,7 @@ pub mod llm_providers;
 pub mod mcp_servers;
 pub mod nodes;
 pub mod perm_items;
+pub mod plugins;
 pub mod projects;
 pub mod role_permissions;
 pub mod roles;

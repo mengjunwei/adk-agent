@@ -6,6 +6,7 @@ pub mod goals;
 pub mod health;
 pub mod mcp_servers;
 pub mod platform;
+pub mod plugins;
 pub mod projects;
 pub mod providers;
 pub mod rules;
