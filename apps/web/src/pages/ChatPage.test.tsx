@@ -100,6 +100,13 @@ function renderChat(client: ApiClient) {
 }
 
 describe('ChatPage', () => {
+  it('顶栏无「会话设置」入口（设置页退役批——owner 裁定顶栏只留返回列表+标题）', async () => {
+    const { client } = makeClient(EMPTY_EVENTS);
+    renderChat(client);
+    await waitFor(() => expect(screen.getByText('帮我修这个 bug')).toBeInTheDocument());
+    expect(screen.queryByRole('link', { name: '会话设置' })).not.toBeInTheDocument();
+  });
+
   it('渲染历史回放消息', async () => {
     const { client } = makeClient(EMPTY_EVENTS);
     renderChat(client);

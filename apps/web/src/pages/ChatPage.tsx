@@ -4,7 +4,7 @@ import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
 import { msg } from '@/feedback';
 import type { GoalSnapshot, ModelDto, Page, ProviderDto, SubagentSnapshot } from '@/api/types';
-import { EMPTY_SETTINGS } from '@/pages/SessionSettingsPage';
+import { EMPTY_SETTINGS } from '@/utils/sessionSettings';
 import {
   useGoalSnapshot,
   usePendingApprovals,
@@ -780,11 +780,10 @@ function ChatInner(props: { sessionId: string }) {
         <div className="min-w-0 flex-1 truncate text-center text-[13px] font-medium text-[var(--text)]">
           <SessionTitle sessionId={props.sessionId} title={session?.title ?? null} />
         </div>
-        <div className="header-right">
-          <Link to={`/sessions/${props.sessionId}/settings`} className="header-link text-xs">
-            会话设置
-          </Link>
-        </div>
+        {/* 会话设置入口退役（owner 裁定：设置页功能已全被 composer 底栏两控件
+            覆盖——模型绑定+思考/审批在会话配置；页面与路由随批退役）。
+            header-right 空壳保留维持顶栏三段布局（标题居中） */}
+        <div className="header-right" />
       </header>
       {/* board 通知条（登记项 3）：BoardMessageArrived 提示信号的最小消费——
           仅在有通知时挂载，× 关闭走 board_notice_dismiss 消账 */}

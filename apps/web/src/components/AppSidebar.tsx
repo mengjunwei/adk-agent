@@ -253,7 +253,8 @@ export function AppSidebar(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [createModalOpen, createTeamId, loadListsFor]);
 
-  // 当前会话 id：/sessions/:id 与 /sessions/:id/settings 都高亮所属会话行
+  // 当前会话 id：/sessions/:id 路径前缀解析（settings 页已随退役批摘除，
+  //  前缀正则保留防御性兼容历史路径）
   const activeMatch = location.pathname.match(/^\/sessions\/([^/]+)/);
   const activeId = activeMatch ? activeMatch[1] : null;
 

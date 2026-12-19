@@ -5,7 +5,6 @@ import { RequirePerm } from '@/auth/RequirePerm';
 import { LoginPage } from '@/pages/LoginPage';
 import { HomePage } from '@/pages/HomePage';
 import { ChatPage } from '@/pages/ChatPage';
-import { SessionSettingsPage } from '@/pages/SessionSettingsPage';
 import { AccountPage } from '@/pages/AccountPage';
 import { TenantsPage } from '@/pages/platform/TenantsPage';
 import { AccountsPage } from '@/pages/platform/AccountsPage';
@@ -37,7 +36,6 @@ export function AppRouter() {
           {/* /#/ 旧列表页语义由侧栏承载，路由保留为空态引导页 */}
           <Route path="/" element={<HomePage />} />
           <Route path="/sessions/:id" element={<ChatPage />} />
-          <Route path="/sessions/:id/settings" element={<SessionSettingsPage />} />
           <Route path="/account" element={<AccountPage />} />
           {/* 组织与权限管理页（A1 Task 5.2）：入口可见性由菜单码（menus.ts 注册表 +
               RequirePermRoute 同一判定语义；路由级「码源已下发但无码」→ ForbiddenPage，

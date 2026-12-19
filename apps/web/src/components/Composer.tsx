@@ -7,7 +7,7 @@ import {
   APPROVAL_POLICIES,
   THINKING_LABELS,
   THINKING_LEVELS,
-} from '@/pages/SessionSettingsPage';
+} from '@/utils/sessionSettings';
 import { UsageIndicator, type UsageBreakdownItem } from '@/components/UsageBar';
 import { StatusCapsuleGroup } from '@/components/StatusCapsule';
 import { ComposerMenu, type ComposerMenuItem } from '@/components/ComposerMenu';
