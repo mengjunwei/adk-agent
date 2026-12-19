@@ -1,0 +1,75 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { ComposerMenu, type ComposerMenuItem } from '@/components/ComposerMenu';
+
+const ITEMS: ComposerMenuItem[] = [
+  { value: '', title: '默认模型', desc: '跟随团队默认设置', selected: true },
+  { value: 'm-1', title: 'GLM-5.4', desc: '智谱 · 团队默认' },
+  { value: 'm-2', title: 'Claude Opus', desc: 'Anthropic' },
+];
+
+function setup(onSelect = vi.fn()) {
+  render(
+    <ComposerMenu
+      testid="menu"
+      ariaLabel="切换模型"
+      trigger={<span>默认模型</span>}
+      items={ITEMS}
+      onSelect={onSelect}
+    />,
+  );
+  return { onSelect };
+}
+
+describe('ComposerMenu 富菜单基座（composer 控件 zcode 化批）', () => {
+  it('初始收起：浮层不在，触发器 aria-expanded=false', () => {
+    setup();
+    const trigger = screen.getByRole('button', { name: '切换模型' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+  });
+
+  it('点击触发器展开：三项 title/desc 上墙，选中项带勾选（aria-checked）', async () => {
+    setup();
+    await userEvent.click(screen.getByRole('button', { name: '切换模型' }));
+    const menu = screen.getByRole('menu');
+    expect(menu).toBeInTheDocument();
+    // 触发器占位文本与菜单项 title 同文本 → 计数版（触发器+菜单项 ≥2）
+    expect(screen.getAllByText('默认模型').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('跟随团队默认设置')).toBeInTheDocument();
+    expect(screen.getByText('GLM-5.4')).toBeInTheDocument();
+    expect(screen.getByText('智谱 · 团队默认')).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /默认模型/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('menuitem', { name: /GLM-5.4/ })).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('点选项：回调带 value 且浮层收起', async () => {
+    const { onSelect } = setup();
+    await userEvent.click(screen.getByRole('button', { name: '切换模型' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: /Claude Opus/ }));
+    expect(onSelect).toHaveBeenCalledWith('m-2');
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+  });
+
+  it('Esc 关闭浮层', async () => {
+    setup();
+    await userEvent.click(screen.getByRole('button', { name: '切换模型' }));
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+    // Esc 由 document 层监听（基座挂 keydown）——直接断言收起
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+  });
+
+  it('点外关闭：mousedown 落在根外收起，根内不误关', async () => {
+    const { onSelect } = setup();
+    await userEvent.click(screen.getByRole('button', { name: '切换模型' }));
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    // 再展开后根内 mousedown（触发器自身）不关闭
+    await userEvent.click(screen.getByRole('button', { name: '切换模型' }));
+    fireEvent.mouseDown(screen.getByRole('menu'));
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+});

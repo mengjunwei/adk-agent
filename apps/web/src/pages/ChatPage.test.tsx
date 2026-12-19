@@ -44,6 +44,8 @@ function makeClient(
       }
       return null;
     }),
+    // 团队供应商清单（快切富菜单 desc 数据源——控件 zcode 化批）：默认空
+    listProviders: vi.fn(async () => []),
     sseFetch: vi.fn((_path: string, opts: { json: unknown; onEvent: SseHandler }) => {
       calls.push({ path: '/api/sessions/s-1/run', json: opts.json });
       sseHandlers.push(opts.onEvent);

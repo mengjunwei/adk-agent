@@ -3,7 +3,7 @@ import { Link, useParams, useSearchParams , useNavigate} from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
 import { msg } from '@/feedback';
-import type { GoalSnapshot, ModelDto, Page, SubagentSnapshot } from '@/api/types';
+import type { GoalSnapshot, ModelDto, Page, ProviderDto, SubagentSnapshot } from '@/api/types';
 import {
   useGoalSnapshot,
   usePendingApprovals,
@@ -315,6 +315,10 @@ function ChatInner(props: { sessionId: string }) {
   // composer 模型快切（W-NEW-14 对齐 zcode 批）：团队可用模型清单复用（vision
   // 门控同源拉取——一次请求两消费）
   const [teamModels, setTeamModels] = useState<ModelDto[]>([]);
+  // 快切富菜单供应商次级说明（控件 zcode 化批）：模型项 desc=供应商名——
+  // 团队供应商清单同窗拉取（listProviders 裸数组，join providerId 取名；
+  // 拉取失败 desc 缺省省略不阻塞菜单）
+  const [teamProviders, setTeamProviders] = useState<ProviderDto[]>([]);
   useEffect(() => {
     let alive = true;
     // Task 4.4 契约：模型清单走团队路径 /api/teams/{teamId}/models（门控降为
@@ -336,34 +340,48 @@ function ChatInner(props: { sessionId: string }) {
         // 拉取失败不门控（能力未知收走功能是误伤；下次装载自动重试）
       }
     })();
+    // Promise.resolve 包装：client 形态缺 listProviders（测试 stub/降级）时同步
+    // throw 转 rejection——供应商名仅富菜单次级说明，失败静默（desc 缺省）
+    void Promise.resolve()
+      .then(() => client.listProviders(teamId))
+      .then((providers) => {
+        if (alive) setTeamProviders(providers);
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };
   }, [client, sessionModelId, session]);
 
-  // ── composer 模型快切（W-NEW-14 对齐 zcode 批）──
+  // ── composer 模型快切（W-NEW-14 对齐 zcode 批 + 控件 zcode 化批）──
   // 切模型 = PATCH 会话 settings 全字段替换（SessionSettingsPage 同款保存语义）：
-  // session.settings 现字段展开 + modelId/providerId 替换；保存后 useSession
-  // reload 刷新（session.modelId 随之更新——快切 Select 高亮跟随）。
+  // session.settings 现字段展开 + modelId/providerId 替换；modelId null=回默认
+  // 模型（modelId/providerId 双清——默认路由锚 isDefault 同源选择，悬空 providerId
+  // 会复现「供应商不存在」错误条）；保存后 useSession reload 刷新（快切高亮跟随）。
   const onModelChange = useCallback(
-    (modelId: string) => {
+    (modelId: string | null) => {
       const teamId = session?.teamId ?? null;
       if (!teamId) return;
-      const model = teamModels.find((m) => m.id === modelId);
-      if (!model) return;
-      const nextSettings = { ...(session?.settings ?? {}), modelId, providerId: model.providerId };
+      const model = modelId ? teamModels.find((m) => m.id === modelId) : null;
+      if (modelId && !model) return;
+      const nextSettings = {
+        ...(session?.settings ?? {}),
+        modelId,
+        providerId: model ? model.providerId : null,
+      };
       void client
         .httpFetch(`/api/sessions/${props.sessionId}`, { method: 'PATCH', json: { settings: nextSettings } })
         .then(() => {
-          msg.success(`已切换模型：${model.displayName}`);
+          msg.success(model ? `已切换模型：${model.displayName}` : '已切换为默认模型');
           return reloadSession();
         })
         .catch((e: unknown) => msg.error(e instanceof Error ? e.message : '模型切换失败'));
     },
     [session, teamModels, client, props.sessionId, reloadSession],
   );
-  // 快切控件数据组装：options=团队可用模型（displayName + 默认锚标记）；label=
-  // 当前绑定模型 displayName（null=跟随默认）；会话无团队归属或清单空不渲染
+  // 快切控件数据组装（控件 zcode 化批富菜单形态）：options=团队可用模型
+  // （label=displayName 纯名、desc=供应商名次级说明，团队默认模型 desc 加锚）；
+  // label=当前绑定模型 displayName（null=跟随默认）；会话无团队归属或清单空不渲染
   const modelSelector =
     session?.teamId && teamModels.length > 0
       ? {
@@ -371,10 +389,20 @@ function ChatInner(props: { sessionId: string }) {
           label: sessionModelId
             ? (teamModels.find((m) => m.id === sessionModelId)?.displayName ?? null)
             : null,
-          options: teamModels.map((m) => ({
-            value: m.id,
-            label: m.isDefault ? `${m.displayName}（默认）` : m.displayName,
-          })),
+          options: teamModels.map((m) => {
+            const providerName = teamProviders.find((p) => p.id === m.providerId)?.name;
+            return {
+              value: m.id,
+              label: m.displayName,
+              desc: providerName
+                ? m.isDefault
+                  ? `${providerName} · 团队默认`
+                  : providerName
+                : m.isDefault
+                  ? '团队默认'
+                  : undefined,
+            };
+          }),
           onModelChange: onModelChange,
         }
       : null;

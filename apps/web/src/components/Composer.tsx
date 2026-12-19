@@ -4,9 +4,12 @@ import type { MessageAttachment } from '@/state/chat';
 import { formatSize } from '@/utils/attachments';
 import { UsageIndicator, type UsageBreakdownItem } from '@/components/UsageBar';
 import { StatusCapsuleGroup } from '@/components/StatusCapsule';
+import { ComposerMenu } from '@/components/ComposerMenu';
 import {
   Icon,
   ICON_ARROW_UP,
+  ICON_BRAIN,
+  ICON_CHEVRON_DOWN,
   ICON_CLOSE,
   ICON_FILE_TEXT,
   ICON_INFO,
@@ -48,16 +51,18 @@ export interface ComposerProps {
   /** 会话已有消息（占位文案分流——参照 chat.placeholder：新任务「向 … 提问」、
    *  有历史的后续轮「提出后续修改要求」）；缺省按新任务 */
   hasHistory?: boolean;
-  /** 模型快切（W-NEW-14 composer 对齐 zcode 批）：三者齐备才渲染控件（缺省隐藏
-   *  ——非会话态/无团队归属不显）。label=当前绑定模型 displayName（null=跟随
-   *  默认模型，占位「默认模型」）；options=团队可用模型；切换经 ChatPage PATCH
-   *  会话 settings 全字段替换（SessionSettingsPage 同款保存语义） */
+  /** 模型快切（W-NEW-14 composer 对齐 zcode 批 + 控件 zcode 化批）：三者齐备才
+   *  渲染控件（缺省隐藏——非会话态/无团队归属不显）。label=当前绑定模型
+   *  displayName（null=跟随默认模型，触发器占位「默认模型」）；options=团队可用
+   *  模型（label=displayName 纯名、desc=供应商名次级说明）；切换经 ChatPage PATCH
+   *  会话 settings 全字段替换（SessionSettingsPage 同款保存语义）。控件为富菜单
+   *  形态（ComposerMenu 基座），置右簇发送钮左侧（zcode 底栏布局） */
   modelSelector?: {
     /** 当前会话绑定 modelId（null=跟随默认模型） */
     value: string | null;
     label: string | null;
-    options: Array<{ value: string; label: string }>;
-    onModelChange(modelId: string): void;
+    options: Array<{ value: string; label: string; desc?: string }>;
+    onModelChange(modelId: string | null): void;
   } | null;
   /** 会话设置入口（齿轮钮 → /sessions/:id/settings）；缺省隐藏 */
   onOpenSettings?: () => void;
@@ -460,31 +465,6 @@ export function Composer(props: ComposerProps) {
                 >
                   <Icon size={16}>{ICON_PLUS}</Icon>
                 </button>
-                {/* 模型快切（composer 对齐 zcode 批）：原生 select 对齐组件风格；
-                    label null=跟随默认模型（会话 settings.modelId 为 null 时后端
-                    按 isDefault 锚路由） */}
-                {props.modelSelector ? (
-                  <select
-                    className="form-control composer-model-select"
-                    aria-label="切换模型"
-                    data-testid="composer-model-select"
-                    title="切换模型"
-                    value={
-                      props.modelSelector!.value != null &&
-                      props.modelSelector.options.some((o) => o.value === props.modelSelector!.value)
-                        ? props.modelSelector!.value
-                        : ''
-                    }
-                    onChange={(e) => props.modelSelector!.onModelChange(e.target.value)}
-                  >
-                    <option value="">{props.modelSelector.label ?? '默认模型'}</option>
-                    {props.modelSelector.options.map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
                 {/* vision 门控提示（审计 P3 #24 对齐参考实现 plus-menu-hint 文案）：
                     无 VL 模型时「+」旁常显——图片被拒收的在场解释 */}
                 {props.visionEnabled === false ? (
@@ -515,6 +495,49 @@ export function Composer(props: ComposerProps) {
             {/* 上下文容量圆环（参照 chat-context-usage-trigger：幽灵图标钮位、
                 悬停显面板） */}
             <UsageIndicator usage={props.usage ?? null} />
+            {/* 模型快切富菜单（控件 zcode 化批：ComposerMenu 基座——菜单项=图标+
+                displayName+供应商次级说明+当前项勾选；触发器 pill=当前模型名+
+                chevron，置发送钮左侧对齐 zcode 底栏右簇）。首项=默认模型占位
+                （value ''，session.modelId null 时后端按 isDefault 锚路由——
+                占位语义保留）；running 期隐藏（快切不介入在途轮，同原 select 语义） */}
+            {props.modelSelector && !props.running ? (
+              <ComposerMenu
+                testid="composer-model-menu"
+                ariaLabel="切换模型"
+                triggerTitle="切换模型"
+                align="right"
+                trigger={
+                  <>
+                    <Icon size={14}>{ICON_BRAIN}</Icon>
+                    <span className="composer-menu-trigger-label">
+                      {props.modelSelector.label ?? '默认模型'}
+                    </span>
+                    <Icon size={12}>{ICON_CHEVRON_DOWN}</Icon>
+                  </>
+                }
+                items={[
+                  {
+                    value: '',
+                    title: '默认模型',
+                    desc: '跟随团队默认设置',
+                    icon: <Icon size={14}>{ICON_BRAIN}</Icon>,
+                    selected:
+                      props.modelSelector.value == null ||
+                      !props.modelSelector.options.some(
+                        (o) => o.value === props.modelSelector!.value,
+                      ),
+                  },
+                  ...props.modelSelector.options.map((o) => ({
+                    value: o.value,
+                    title: o.label,
+                    desc: o.desc,
+                    icon: <Icon size={14}>{ICON_BRAIN}</Icon>,
+                    selected: o.value === props.modelSelector!.value,
+                  })),
+                ]}
+                onSelect={(v) => props.modelSelector!.onModelChange(v === '' ? null : v)}
+              />
+            ) : null}
             {props.running ? (
               /* 运行中单钮两态（参照实现语义：一钮随输入切换——空文本=打断
                  方块；有文本=发送即 steer（参照「加入队列」同发送钮形态）。两钮

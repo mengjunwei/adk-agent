@@ -632,3 +632,80 @@ describe('Composer 粘贴判定', () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 });
+
+// ---- 模型快切富菜单（composer 控件 zcode 化批）----
+
+describe('Composer 模型快切富菜单', () => {
+  const modelSelector = {
+    value: 'm-1' as string | null,
+    label: 'GLM-5.4' as string | null,
+    options: [
+      { value: 'm-1', label: 'GLM-5.4', desc: '智谱 · 团队默认' },
+      { value: 'm-2', label: 'Claude Opus', desc: 'Anthropic' },
+    ],
+    onModelChange: () => {},
+  };
+
+  it('触发器 pill 上墙（当前模型名）；running 期隐藏（快切不介入在途轮）', () => {
+    const onModelChange = vi.fn();
+    const first = render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        modelSelector={{ ...modelSelector, onModelChange }}
+      />,
+    );
+    expect(screen.getByTestId('composer-model-menu-trigger')).toHaveTextContent('GLM-5.4');
+    // 运行中隐藏（先卸载空闲态实例再挂运行态——同 document 多实例共存会双命中）
+    first.unmount();
+    render(
+      <Composer
+        running={true}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        modelSelector={{ ...modelSelector, onModelChange }}
+      />,
+    );
+    expect(screen.queryByTestId('composer-model-menu-trigger')).not.toBeInTheDocument();
+  });
+
+  it('展开菜单：默认模型占位项+模型项（title+desc）在、当前项勾选；点模型项回调带 id', async () => {
+    const onModelChange = vi.fn();
+    render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        modelSelector={{ ...modelSelector, onModelChange }}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('composer-model-menu-trigger'));
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    expect(screen.getByText('默认模型')).toBeInTheDocument();
+    expect(screen.getByText('跟随团队默认设置')).toBeInTheDocument();
+    expect(screen.getByText('智谱 · 团队默认')).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /GLM-5.4/ })).toHaveAttribute('aria-checked', 'true');
+    await userEvent.click(screen.getByTestId('composer-model-menu-item-m-2'));
+    expect(onModelChange).toHaveBeenCalledWith('m-2');
+  });
+
+  it('选「默认模型」占位项：回调带 null（回默认语义，ChatPage 双清 modelId/providerId）', async () => {
+    const onModelChange = vi.fn();
+    render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        modelSelector={{ ...modelSelector, onModelChange }}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('composer-model-menu-trigger'));
+    await userEvent.click(screen.getByTestId('composer-model-menu-item-default'));
+    expect(onModelChange).toHaveBeenCalledWith(null);
+  });
+});
