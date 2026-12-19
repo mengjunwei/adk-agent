@@ -202,9 +202,13 @@ fn org_management_dtos_serialize_camel_case() {
         id: "t-1".into(),
         name: "租户一".into(),
         created_at: "2026-12-12T00:00:00Z".into(),
+        status: 1,
+        archived_at: None,
     };
     let j = serde_json::to_value(&tenant).unwrap_or_default();
     assert_eq!(j["createdAt"], "2026-12-12T00:00:00Z");
+    assert_eq!(j["status"], 1);
+    assert_eq!(j["archivedAt"], serde_json::Value::Null);
 
     let team = TeamDto {
         id: "team-1".into(),

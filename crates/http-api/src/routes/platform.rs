@@ -53,6 +53,8 @@ pub async fn list_tenants(
                         "id": m.id.to_string(),
                         "name": m.name,
                         "createdAt": m.created_at.to_rfc3339(),
+                        "status": m.status,
+                        "archivedAt": m.archived_at.map(|t| t.to_rfc3339()),
                     })
                 })
                 .collect::<Vec<_>>(),

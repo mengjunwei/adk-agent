@@ -605,6 +605,10 @@ pub struct TenantDto {
     pub id: String,
     pub name: String,
     pub created_at: String,
+    /// 1 启用 / 0 停用（迁移 17）
+    pub status: i16,
+    /// 软删时间（RFC3339；None = 在用）
+    pub archived_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]

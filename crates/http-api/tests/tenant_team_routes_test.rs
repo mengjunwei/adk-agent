@@ -1186,6 +1186,21 @@ async fn platform_tenant_rename_disable_delete_contract() {
     assert_eq!(status, StatusCode::OK, "停用 200：{json}");
     assert_eq!(json["data"]["status"], 0, "停用生效：{json}");
 
+    // 列表回体契约（Frontend 状态列/停用恢复钮数据驱动依据）：status/archivedAt 透出
+    let (status, json) = send(&app, Method::GET, "/api/platform/tenants", Some(&t), None).await;
+    assert_eq!(status, StatusCode::OK, "列表 200：{json}");
+    let row = json["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data 应为数组：{json}"))
+        .iter()
+        .find(|r| r["name"] == "renamed-tenant")
+        .unwrap_or_else(|| panic!("改名后靶租户行应在列表：{json}"));
+    assert_eq!(row["status"], 0, "列表透出停用态：{json}");
+    assert!(
+        row["archivedAt"].is_null(),
+        "未软删 archivedAt 应为 null：{json}"
+    );
+
     // 软删（archived_at 置当前——行保留可审计；无 GET detail 端点，经库断言）
     let (status, _) = send(&app, Method::DELETE, &detail_url, Some(&t), None).await;
     assert_eq!(status, StatusCode::OK, "软删 200");
@@ -1204,4 +1219,17 @@ async fn platform_tenant_rename_disable_delete_contract() {
             "软删后 archived_at 应在位：{row:?}"
         );
     }
+    // 软删后列表回显 archivedAt 非空（行保留可审计，前端可标注已删态）
+    let (status, json) = send(&app, Method::GET, "/api/platform/tenants", Some(&t), None).await;
+    assert_eq!(status, StatusCode::OK, "软删后列表 200：{json}");
+    let row = json["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data 应为数组：{json}"))
+        .iter()
+        .find(|r| r["id"].as_str() == Some(tid.as_str()))
+        .unwrap_or_else(|| panic!("软删行应仍在列表（审计保留）：{json}"));
+    assert!(
+        row["archivedAt"].is_string(),
+        "软删后列表 archivedAt 应非空：{json}"
+    );
 }
