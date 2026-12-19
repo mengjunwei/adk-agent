@@ -315,6 +315,9 @@ export function AppSidebar(props: {
   interface TeamSection {
     key: string;
     name: string;
+    /** 同名碰撞消歧的租户名（两段式：组头上方小字灰阶独立行）——仅碰撞且有
+     *  租户 join 时有值；不碰撞纯名单行无此字段 */
+    tenantName?: string;
     total: number;
     latest: number;
     hasActive: boolean;
@@ -344,15 +347,15 @@ export function AppSidebar(props: {
         .map((id) => ({ id, name: '未分组团队', tenantId: null as string | null })),
     ];
     // 同名团队消歧（P3 打磨批首项——owner 实测 walk-t3 与 default 各有「默认团队」，
-    // 组头同名分不清会话在哪节）：同名碰撞时组头加租户名前缀「租户名 / 团队名」
-    // （GLOBALVIEW 归属标注同源语义——team.tenantId join me.tenants 取名，join
-    // 不到回落纯团队名防御）；不碰撞维持纯团队名
+    // 组头同名分不清会话在哪节）：同名碰撞时组头两段式堆叠（租户名小字灰阶独立
+    // 行在团队名上方 + 团队名主行——owner 裁定废除「租户名 / 团队名」斜杠拼接
+    // 串形态；team.tenantId join me.tenants 取名，join 不到回落纯团队名防御）；
+    // 不碰撞维持纯团队名单行
     const nameCounts = new Map<string, number>();
     for (const t of teams) nameCounts.set(t.name, (nameCounts.get(t.name) ?? 0) + 1);
-    const sectionNameOf = (t: { name: string; tenantId: string | null }) => {
-      if ((nameCounts.get(t.name) ?? 0) <= 1 || t.tenantId == null) return t.name;
-      const tenantName = me?.tenants.find((tn) => tn.id === t.tenantId)?.name;
-      return tenantName ? `${tenantName} / ${t.name}` : t.name;
+    const sectionTenantOf = (t: { name: string; tenantId: string | null }): string | undefined => {
+      if ((nameCounts.get(t.name) ?? 0) <= 1 || t.tenantId == null) return undefined;
+      return me?.tenants.find((tn) => tn.id === t.tenantId)?.name || undefined;
     };
     const sections: TeamSection[] = teams.map((t) => {
       const teamSessions = byTeam.get(t.id) ?? [];
@@ -374,7 +377,8 @@ export function AppSidebar(props: {
       groups.sort((a, b) => b.latest - a.latest);
       return {
         key: t.id,
-        name: sectionNameOf(t),
+        name: t.name,
+        tenantName: sectionTenantOf(t),
         groups,
         total: teamSessions.length,
         latest: teamSessions.reduce((m, s) => Math.max(m, ts(s)), 0),
@@ -700,7 +704,14 @@ export function AppSidebar(props: {
           ? teamSections.map((sec) => (
               <div key={sec.key} className="sb-tsection">
                 <div className={`sb-tsection-head hide-c${sec.hasActive ? ' active' : ''}`}>
-                  <span className="sb-tsection-name">{sec.name}</span>
+                  <span className="flex min-w-0 flex-col">
+                    {sec.tenantName ? (
+                      <span className="sb-tsection-sub text-[10px] leading-tight text-[var(--muted)]">
+                        {sec.tenantName}
+                      </span>
+                    ) : null}
+                    <span className="sb-tsection-name truncate">{sec.name}</span>
+                  </span>
                   <span className="sb-pgroup-count">{sec.total}</span>
                 </div>
                 {sec.groups.map((g) => renderGroup(g))}

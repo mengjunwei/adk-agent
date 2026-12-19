@@ -473,9 +473,14 @@ describe('AppSidebar（应用壳侧栏 · GLOBALVIEW 一期聚合读面）', () 
     );
     renderSidebar(fetchImpl);
     await waitFor(() => expect(screen.getByText('walk 会话')).toBeInTheDocument());
-    // 碰撞 → 组头「租户名 / 团队名」（sb-tsection-name 作用域）
-    expect(screen.getByText('walk-t3 / 默认团队', { selector: '.sb-tsection-name' })).toBeInTheDocument();
-    expect(screen.getByText('default / 默认团队', { selector: '.sb-tsection-name' })).toBeInTheDocument();
+    // 碰撞 → 两段式堆叠（owner 裁定废除斜杠拼接串）：租户名小字独立行 + 团队名主行
+    const headNames = screen.getAllByText('默认团队', { selector: '.sb-tsection-name' });
+    expect(headNames).toHaveLength(2);
+    expect(screen.getByText('walk-t3', { selector: '.sb-tsection-sub' })).toBeInTheDocument();
+    expect(screen.getByText('default', { selector: '.sb-tsection-sub' })).toBeInTheDocument();
+    // 斜杠拼接串形态退役（两租户名都不以「租户 / 团队」串出现）
+    expect(screen.queryByText('walk-t3 / 默认团队')).not.toBeInTheDocument();
+    expect(screen.queryByText('default / 默认团队')).not.toBeInTheDocument();
     // 不碰撞（上一例 团队一/团队二）→ 纯名形态维持（本例反向断言：无同名「walk 项目」组头文本污染）
     expect(screen.queryByText('walk 项目', { selector: '.sb-tsection-name' })).not.toBeInTheDocument();
   });
