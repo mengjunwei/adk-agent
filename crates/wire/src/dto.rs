@@ -44,6 +44,11 @@ pub struct Page<T> {
 
 // ---- 会话域 ----
 
+/// 全局默认值（B 档定稿，PM 初拍）：思考等级=中、审批策略=按需确认——
+/// 会话未显式设置时的实际生效基准（effective* 回显源；运行时消费链下一批接入）
+pub const DEFAULT_THINKING_LEVEL: &str = "medium";
+pub const DEFAULT_APPROVAL_POLICY: &str = "ask_when_needed";
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -52,7 +57,13 @@ pub struct SessionDto {
     pub title: String,
     pub model_id: Option<String>,
     pub settings: Option<SessionSettings>, // 会话级覆盖项（结构化形态，phase4/5 按此消费）
-    pub source: i32,                       // 1 web / 2 desktop / 3 api
+    /// 思考等级生效值（B 档契约：显式值优先，否则全局默认 medium）——只读回显，
+    /// **不回写 settings 显式字段**（PATCH 全字段替换不固化默认）
+    pub effective_thinking_level: String,
+    /// 审批策略生效值（B 档契约：显式值优先，否则全局默认 ask_when_needed）——
+    /// 只读回显，同上不回写
+    pub effective_approval_policy: String,
+    pub source: i32, // 1 web / 2 desktop / 3 api
     pub fork_session_id: Option<String>,
     pub fork_ordinal: Option<i64>,
     pub last_active_at: String,

@@ -32,11 +32,25 @@ fn db_err(e: sea_orm::DbErr) -> AppError {
 
 /// DTO 投影（providers bound-sessions 清单端点复用，QA-DEF-P2-09）。
 pub fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
+    // B 档解析回显（PM 契约：生效值与显式存储值分离——effective* 只读，不回写
+    // settings）：显式值优先，否则全局默认（medium / ask_when_needed）
+    let settings: Option<wire::dto::SessionSettings> =
+        m.settings.and_then(|v| serde_json::from_value(v).ok());
+    let effective_thinking = settings
+        .as_ref()
+        .and_then(|s| s.thinking_level.clone())
+        .unwrap_or_else(|| wire::dto::DEFAULT_THINKING_LEVEL.to_string());
+    let effective_approval = settings
+        .as_ref()
+        .and_then(|s| s.approval_policy.clone())
+        .unwrap_or_else(|| wire::dto::DEFAULT_APPROVAL_POLICY.to_string());
     wire::dto::SessionDto {
         id: m.id.to_string(),
         title: m.title.unwrap_or_default(), // phase3 定稿 title 非 Option（缺省空串）
         model_id: m.model_id.map(|v| v.to_string()),
-        settings: m.settings.and_then(|v| serde_json::from_value(v).ok()), // 结构化为 SessionSettings
+        settings,
+        effective_thinking_level: effective_thinking,
+        effective_approval_policy: effective_approval,
         source: i32::from(m.source), // phase3 定稿 source i32（1 web / 2 desktop / 3 api）
         fork_session_id: m.fork_session_id.map(|v| v.to_string()),
         fork_ordinal: m.fork_ordinal,

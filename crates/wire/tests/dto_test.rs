@@ -28,6 +28,8 @@ fn session_dto_roundtrips_camel_case() {
         id: "s-1".into(),
         title: "会话一".into(),
         model_id: Some("m-1".into()),
+        effective_thinking_level: "medium".into(),
+        effective_approval_policy: "ask_when_needed".into(),
         settings: Some(SessionSettings {
             model_id: Some("m-2".into()),
             provider_id: "p-1".into(),
@@ -295,6 +297,8 @@ fn session_dto_carries_org_fields() {
         id: "s-1".into(),
         title: "会话一".into(),
         model_id: Some("m-1".into()),
+        effective_thinking_level: "medium".into(),
+        effective_approval_policy: "ask_when_needed".into(),
         settings: None,
         source: 1,
         fork_session_id: None,

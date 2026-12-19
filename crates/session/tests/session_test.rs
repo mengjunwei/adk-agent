@@ -173,9 +173,14 @@ async fn update_merges_title_and_settings() {
         .unwrap_or_else(|e| panic!("读取失败: {e}"));
     assert_eq!(dto.title, "新标题");
     assert_eq!(
-        dto.settings.and_then(|s| s.thinking_level),
-        Some("high".into())
+        dto.settings
+            .as_ref()
+            .and_then(|s| s.thinking_level.as_deref()),
+        Some("high")
     );
+    // B 档解析回显：显式设置时 effective=显式值（生效值与显式存储值分离，不回写）
+    assert_eq!(dto.effective_thinking_level, "high");
+    assert_eq!(dto.effective_approval_policy, "ask_when_needed");
 }
 
 #[tokio::test]
@@ -395,4 +400,38 @@ async fn fork_truncates_long_title_within_column_limit() {
         .await
         .unwrap_or_else(|e| panic!("读取失败: {e}"));
     assert!(dto.title.chars().count() <= 256, "fork 标题不得超列宽");
+}
+
+/// B 档解析回显（PM 契约）：无显式设置的会话 effective=全局默认
+/// （思考=medium / 审批=ask_when_needed）；显式存储字段保真 None 不回写。
+#[tokio::test]
+async fn get_without_explicit_settings_echoes_defaults() {
+    let (svc, tenant, team, owner, _, project, provider) = setup().await;
+    let id = svc
+        .create(
+            tenant,
+            team,
+            owner,
+            Some("无显式设置"),
+            None,
+            2,
+            project,
+            provider,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    let dto = svc
+        .get(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("读取失败: {e}"));
+    assert_eq!(dto.effective_thinking_level, "medium");
+    assert_eq!(dto.effective_approval_policy, "ask_when_needed");
+    // 显式存储保真 None（分离契约：effective 不回写 settings）
+    let explicit_unset = dto
+        .settings
+        .as_ref()
+        .map(|s| s.thinking_level.is_none() && s.approval_policy.is_none())
+        .unwrap_or(true);
+    assert!(explicit_unset, "未显式设置时存储字段保真 None");
 }
