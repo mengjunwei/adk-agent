@@ -43,7 +43,6 @@ fn session_dto_roundtrips_camel_case() {
         fork_ordinal: None,
         last_active_at: "2026-11-22T00:00:00Z".into(),
         created_at: "2026-11-22T00:00:00Z".into(),
-        archived_at: None,
         team_id: "team-1".into(),
         visibility: 1,
         owner_user_id: "u-1".into(),
@@ -203,12 +202,10 @@ fn org_management_dtos_serialize_camel_case() {
         name: "租户一".into(),
         created_at: "2026-12-12T00:00:00Z".into(),
         status: 1,
-        archived_at: None,
     };
     let j = serde_json::to_value(&tenant).unwrap_or_default();
     assert_eq!(j["createdAt"], "2026-12-12T00:00:00Z");
     assert_eq!(j["status"], 1);
-    assert_eq!(j["archivedAt"], serde_json::Value::Null);
 
     let team = TeamDto {
         id: "team-1".into(),
@@ -309,7 +306,6 @@ fn session_dto_carries_org_fields() {
         fork_ordinal: None,
         last_active_at: "2026-12-12T00:00:00Z".into(),
         created_at: "2026-12-12T00:00:00Z".into(),
-        archived_at: None,
         team_id: "team-1".into(),
         visibility: 1,
         owner_user_id: "u-1".into(),

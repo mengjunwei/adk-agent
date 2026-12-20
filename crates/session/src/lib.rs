@@ -1,8 +1,8 @@
-//! 会话域：配置合并 / 两段式删除（archive→purge，事件级联在应用层）/ fork 前缀零复制。
+//! 会话域：配置合并 / 删除（硬删——事件级联在应用层）/ fork 前缀零复制。
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use util::{AppError, AppResult};
 use uuid::Uuid;
@@ -56,7 +56,6 @@ pub fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
         fork_ordinal: m.fork_ordinal,
         created_at: m.created_at.to_rfc3339(),
         last_active_at: m.last_active_at.to_rfc3339(), // RFC3339（列表 Page 游标同口径）
-        archived_at: m.archived_at.map(|v| v.to_rfc3339()),
         // 组织与权限基座（Task 4.2）：归属/可见性/属主投影；my_relation 由
         // 路由层按观察者补齐（域层无观察者上下文，恒空串）
         team_id: m.team_id.to_string(),
@@ -108,7 +107,6 @@ impl SessionService {
             last_active_at: Set(now_utc()),
             created_at: Set(now_utc()),
             updated_at: Set(now_utc()),
-            archived_at: Set(None),
         }
         .insert(self.db.conn())
         .await
@@ -142,8 +140,7 @@ impl SessionService {
         before_last_active: Option<String>,
     ) -> AppResult<Vec<wire::dto::SessionDto>> {
         let mut q = db_entities::sessions::Entity::find()
-            .filter(db_entities::sessions::Column::TeamId.eq(team_id))
-            .filter(db_entities::sessions::Column::ArchivedAt.is_null());
+            .filter(db_entities::sessions::Column::TeamId.eq(team_id));
         if let ProjectScope::Assigned(id) = project {
             q = q.filter(db_entities::sessions::Column::ProjectId.eq(id));
         }
@@ -189,7 +186,6 @@ impl SessionService {
     ) -> AppResult<Vec<wire::dto::SessionDto>> {
         let mut q = db_entities::sessions::Entity::find()
             .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
-            .filter(db_entities::sessions::Column::ArchivedAt.is_null())
             // 子代理子会话不出用户列表（spawn 内部会话泄漏——用户反馈）：spawn 链
             // create 时对 subagent- 前缀 session_id 注入 settings.ctx_origin 标记
             // （session-store create 稳态落库），此处 json_extract 过滤。唯一消费方
@@ -255,31 +251,61 @@ impl SessionService {
         Ok(())
     }
 
-    /// 两段式删除第一段：归档（软删）。幂等：已归档再归档无副作用。
-    pub async fn archive(&self, tenant_id: Uuid, id: Uuid) -> AppResult<()> {
-        let m = self.find_model(tenant_id, id).await?;
-        if m.archived_at.is_some() {
-            return Ok(());
-        }
-        let mut am = m.into_active_model();
-        am.archived_at = Set(Some(now_utc()));
-        am.update(self.db.conn()).await.map_err(db_err)?;
-        Ok(())
-    }
-
-    /// 两段式删除第二段：物理清除。session_events 为分区表无 FK（豁免②），级联在应用层执行
-    /// （phase2 权威 transcript 只有 append/read/fork——事件行删除走 db_entities；
-    /// 外置 blob 失去引用后成为孤儿，由 storage GC（scan_orphans/purge）异步回收）。
-    /// 单事务删 events+session 行（镜像 session-store::delete 的级联一致性）。
+    /// 删除（硬删，2026-12-20 owner 裁定：全平台删除一律硬删——两段式 archive 相
+    /// 退役，DELETE 即物理清除）。session_events 为分区表无 FK（豁免②），级联在
+    /// 应用层执行（phase2 权威 transcript 只有 append/read/fork——事件行删除走
+    /// db_entities；外置 blob 失去引用后成为孤儿，由 storage GC（scan_orphans/
+    /// purge）异步回收）。单事务删 events + 会话派生旁表（无 FK：审批等待/租约/
+    /// 投递/子代理派生行——purge 后不留悬空派生行）+ 会话行（镜像
+    /// session-store::delete 的级联一致性）。
     pub async fn purge(&self, tenant_id: Uuid, id: Uuid) -> AppResult<()> {
         self.find_model(tenant_id, id).await?;
         let txn = self.db.conn().begin().await.map_err(db_err)?;
-        db_entities::session_events::Entity::delete_many()
-            .filter(db_entities::session_events::Column::SessionId.eq(id))
-            .filter(db_entities::session_events::Column::TenantId.eq(tenant_id))
-            .exec(&txn)
-            .await
-            .map_err(db_err)?;
+        // UUID 以绑定参数下发（SQLite uuid 列为 16 字节 blob，文本字面量比较恒不命中）
+        let backend = txn.get_database_backend();
+        let bind = |sql: &str, values: Vec<sea_orm::Value>| -> sea_orm::Statement {
+            sea_orm::Statement::from_sql_and_values(backend, sql, values)
+        };
+        let s = sea_orm::Value::Uuid(Some(id));
+        let t = sea_orm::Value::Uuid(Some(tenant_id));
+        // 无 FK 派生旁表（FK 豁免②/豁免面）：先清，再删会话行
+        txn.execute_raw(bind(
+            "DELETE FROM session_events WHERE session_id = ? AND tenant_id = ?",
+            vec![s.clone(), t.clone()],
+        ))
+        .await
+        .map_err(db_err)?;
+        txn.execute_raw(bind(
+            "DELETE FROM session_assignments WHERE session_id = ?",
+            vec![s.clone()],
+        ))
+        .await
+        .map_err(db_err)?;
+        txn.execute_raw(bind(
+            "DELETE FROM approval_pending WHERE session_id = ? AND tenant_id = ?",
+            vec![s.clone(), t.clone()],
+        ))
+        .await
+        .map_err(db_err)?;
+        txn.execute_raw(bind(
+            "DELETE FROM pending_injections WHERE session_id = ?",
+            vec![s.clone()],
+        ))
+        .await
+        .map_err(db_err)?;
+        txn.execute_raw(bind(
+            "DELETE FROM subagent_launches WHERE parent_session_id = ? AND tenant_id = ?",
+            vec![s.clone(), t.clone()],
+        ))
+        .await
+        .map_err(db_err)?;
+        // fork 自引用 Restrict：他人 fork 指向本会话的指针置空（溯源让位删除可行性）
+        txn.execute_raw(bind(
+            "UPDATE sessions SET fork_session_id = NULL WHERE fork_session_id = ?",
+            vec![s.clone()],
+        ))
+        .await
+        .map_err(db_err)?;
         db_entities::sessions::Entity::delete_by_id(id)
             .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
             .exec(&txn)
@@ -329,7 +355,6 @@ impl SessionService {
             last_active_at: Set(now_utc()),
             created_at: Set(now_utc()),
             updated_at: Set(now_utc()),
-            archived_at: Set(None),
         }
         .insert(self.db.conn())
         .await

@@ -130,7 +130,6 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         status: Set(1),
-        archived_at: Set(None),
         name: Set(format!("router-it-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
@@ -142,12 +141,10 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some("router-it".into())),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("router-it".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
@@ -175,7 +172,6 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
         name: Set("默认项目".into()),
         description: Set(None),
         created_by: Set(owner),
-        archived_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -226,7 +222,6 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
         last_active_at: Set(now),
         created_at: Set(now),
         updated_at: Set(now),
-        archived_at: Set(None),
     }
     .insert(db.conn())
     .await

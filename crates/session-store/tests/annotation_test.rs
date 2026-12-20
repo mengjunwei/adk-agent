@@ -35,7 +35,6 @@ async fn setup_with_session() -> (
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         status: Set(1),
-        archived_at: Set(None),
         name: Set(format!("tenant-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(now),
@@ -47,12 +46,10 @@ async fn setup_with_session() -> (
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some(format!("user-{owner}"))),
-        deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
         display_name: Set("标注测试用户".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())

@@ -235,7 +235,6 @@ impl DbSessionService {
             name: sea_orm::ActiveValue::Set("默认项目".into()),
             description: sea_orm::ActiveValue::Set(None),
             created_by: sea_orm::ActiveValue::Set(owner),
-            archived_at: sea_orm::ActiveValue::Set(None),
             created_at: sea_orm::ActiveValue::Set(now),
             updated_at: sea_orm::ActiveValue::Set(now),
         }
@@ -383,7 +382,6 @@ impl SessionService for DbSessionService {
             last_active_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
             created_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
             updated_at: sea_orm::ActiveValue::Set(chrono::Utc::now()),
-            archived_at: sea_orm::ActiveValue::Set(None),
         }
         .insert(self.db.conn())
         .await
@@ -438,7 +436,6 @@ impl SessionService for DbSessionService {
         let mut q = db_entities::sessions::Entity::find()
             .filter(db_entities::sessions::Column::TenantId.eq(tenant))
             .filter(db_entities::sessions::Column::OwnerUserId.eq(owner))
-            .filter(db_entities::sessions::Column::ArchivedAt.is_null())
             // 子代理子会话不出用户列表（spawn 产生的内部会话泄漏进会话页——
             // 用户反馈）：create 时对 subagent- 前缀 session_id 注入 settings
             // .ctx_origin 标记（随行持久稳态），此处 json_extract 过滤。

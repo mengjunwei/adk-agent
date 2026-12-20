@@ -68,7 +68,6 @@ pub struct SessionDto {
     pub fork_ordinal: Option<i64>,
     pub last_active_at: String,
     pub created_at: String,
-    pub archived_at: Option<String>,
     // 组织与权限基座（Task 4.2）：会话归团队 + 可见性 + 属主 + 观察者关系
     pub team_id: String,
     /// 1 团队可见 / 2 私有（owner + 显式授权）
@@ -605,10 +604,8 @@ pub struct TenantDto {
     pub id: String,
     pub name: String,
     pub created_at: String,
-    /// 1 启用 / 0 停用（迁移 17）
+    /// 1 启用 / 0 停用（迁移 17；删除=硬删行级消失，无归档态）
     pub status: i16,
-    /// 软删时间（RFC3339；None = 在用）
-    pub archived_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -715,8 +712,8 @@ pub struct VisibilityBody {
 
 // ---- 项目域（P2 项目域批 2；纯 REST 无 SSE 变体——PROTOCOL_VERSION 不动） ----
 
-/// 项目投影（projects 表行）。归档 = archived_at（软删，V1 无硬删）；同团队名唯一
-/// （UNIQUE(team_id, name)）、跨团队同名天然隔离。
+/// 项目投影（projects 表行）。删除 = 硬删（2026-12-20 owner 裁定，无归档态）；
+/// 同团队名唯一（UNIQUE(team_id, name)）、跨团队同名天然隔离。
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -727,8 +724,6 @@ pub struct ProjectDto {
     pub name: String,
     pub description: Option<String>,
     pub created_by: String,
-    /// 归档时间（RFC3339；None = 未归档）
-    pub archived_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

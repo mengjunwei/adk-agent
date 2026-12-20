@@ -52,7 +52,6 @@ async fn fixture() -> (
 
         status: Set(1),
 
-        archived_at: Set(None),
         created_by: Set(None),
     }
     .insert(db.conn())
@@ -61,12 +60,10 @@ async fn fixture() -> (
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some("bind-owner".into())),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("bind".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
@@ -170,7 +167,6 @@ async fn seed_session(
                 name: Set("默认项目".into()),
                 description: Set(None),
                 created_by: Set(owner),
-                archived_at: Set(None),
                 created_at: Set(chrono::Utc::now()),
                 updated_at: Set(chrono::Utc::now()),
             }
@@ -198,7 +194,6 @@ async fn seed_session(
         last_active_at: Set(chrono::Utc::now()),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
     }
     .insert(db.conn())
     .await

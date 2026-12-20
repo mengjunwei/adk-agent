@@ -87,7 +87,6 @@ async fn create_then_get_roundtrip() {
         .unwrap_or_else(|e| panic!("读取失败: {e}"));
     assert_eq!(dto.title, "调试会话"); // phase3 定稿 title 非 Option（String）
     assert_eq!(dto.source, 2);
-    assert_eq!(dto.archived_at, None);
     // 跨租户隔离
     assert!(svc.get(Uuid::now_v7(), id).await.is_err());
 }
@@ -184,7 +183,7 @@ async fn update_merges_title_and_settings() {
 }
 
 #[tokio::test]
-async fn two_phase_delete_cascades_events() {
+async fn delete_purges_row_and_cascades_events() {
     let (svc, tenant, team, owner, ts, project, provider) = setup().await;
     let id = svc
         .create(
@@ -229,22 +228,24 @@ async fn two_phase_delete_cascades_events() {
     )
     .await
     .unwrap_or_else(|e| panic!("事件写入失败: {e}"));
-    // 第一段：归档（软删，列表不再出现）
-    svc.archive(tenant, id)
+    // 硬删（2026-12-20 裁定：DELETE 即物理清除，无归档相）：列表先行核对在列，
+    // purge 后行级消失、事件级联清理（分区表无 FK，豁免条款②）
+    let before = svc
+        .list(tenant, Some(owner), 10, None)
         .await
-        .unwrap_or_else(|e| panic!("归档失败: {e}"));
+        .unwrap_or_else(|e| panic!("列表失败: {e}"));
+    assert!(before.iter().any(|d| d.id == id.to_string()), "删除前在列");
+    svc.purge(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("清除失败: {e}"));
     let list = svc
         .list(tenant, Some(owner), 10, None)
         .await
         .unwrap_or_else(|e| panic!("列表失败: {e}"));
     assert!(
         list.iter().all(|d| d.id != id.to_string()),
-        "归档后不出列表"
+        "删除后不出列表（行级消失）"
     );
-    // 第二段：purge（应用层级联删 session_events——分区表无 FK，豁免条款②）
-    svc.purge(tenant, id)
-        .await
-        .unwrap_or_else(|e| panic!("清除失败: {e}"));
     let events = ts
         .read(id, 0, 100)
         .await

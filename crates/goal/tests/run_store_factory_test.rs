@@ -83,8 +83,8 @@ async fn seed_goal_row(conn: &sea_orm::DatabaseConnection, session: Uuid) -> Uui
         (
             // 默认项目行（sessions.project_id 必选语义 FK 父行——NOT EXISTS 幂等）
             "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
-             archived_at, created_at, updated_at) \
-             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+             created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, ?, ?)",
             vec![
                 Value::Uuid(Some(uid(PROJECT))),
                 Value::Uuid(Some(tenant)),

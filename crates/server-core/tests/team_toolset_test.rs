@@ -35,7 +35,6 @@ async fn seed_org(db: &db_core::Database) -> (Uuid, Uuid, Uuid) {
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         status: Set(1),
-        archived_at: Set(None),
         created_by: Set(None),
         name: Set(format!("team-ts-{tenant}")),
         brand_ref: Set(None),
@@ -47,12 +46,10 @@ async fn seed_org(db: &db_core::Database) -> (Uuid, Uuid, Uuid) {
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some(format!("u-{owner}"))),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("owner".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())

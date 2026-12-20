@@ -641,7 +641,6 @@ async fn hook_rig() -> (Arc<DbSessionService>, db_core::Database, Uuid, Arc<Runn
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         status: Set(1),
-        archived_at: Set(None),
         name: Set(format!("tenant-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(now),
@@ -653,12 +652,10 @@ async fn hook_rig() -> (Arc<DbSessionService>, db_core::Database, Uuid, Arc<Runn
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some(format!("user-{owner}"))),
-        deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
         display_name: Set("hook 回归用户".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
@@ -845,7 +842,6 @@ async fn report_rig(final_text: &str) -> ReportFixture {
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         status: Set(1),
-        archived_at: Set(None),
         name: Set(format!("tenant-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(now),
@@ -857,12 +853,10 @@ async fn report_rig(final_text: &str) -> ReportFixture {
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some(format!("user-{owner}"))),
-        deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
         display_name: Set("终答落库用户".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
