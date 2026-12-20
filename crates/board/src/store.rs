@@ -447,8 +447,15 @@ impl BoardStore {
                     &preview,
                 );
                 for target in &targets {
+                    // Uuid 键（返工对照同 drain_pending）：投递目标是会话 UUID 字符串
+                    // （订阅 agent 列），非 UUID 形态目标跳过 pending 落行（钩子照常，
+                    // 分派面自决）
+                    let Ok(target_session) = uuid::Uuid::parse_str(target) else {
+                        tracing::warn!(target, "投递目标非会话 UUID（跳过 pending 投递）");
+                        continue;
+                    };
                     match self
-                        .enqueue_pending(target, crate::PENDING_KIND_BOARD_POST, &envelope)
+                        .enqueue_pending(target_session, crate::PENDING_KIND_BOARD_POST, &envelope)
                         .await
                     {
                         Ok(()) => {
@@ -573,8 +580,10 @@ impl BoardStore {
     // ---- pending 组（消费/投递） ----
 
     /// at-most-once 取走未消费通知（按后端分派：PG SKIP LOCKED 单语句；SQLite/MySQL
-    /// 事务内两步）。失败 warn + 空 Vec 不 Err。
-    pub async fn drain_pending(&self, session_id: &str, limit: u32) -> Vec<(i16, String)> {
+    /// 事务内两步）。失败 warn + 空 Vec 不 Err。session_id 为 Uuid 键（返工对照：
+    /// WSL 集成测试发现 #4——pending_injections.session_id 三方言升 uuid 键，
+    /// 与 sessions.id 同型，硬删 JOIN 与 PG 写面同时闭合）。
+    pub async fn drain_pending(&self, session_id: Uuid, limit: u32) -> Vec<(i16, String)> {
         let backend = self.backend();
         let limit_i64 = i64::from(limit.max(1));
         match backend {
@@ -670,7 +679,7 @@ impl BoardStore {
     }
 
     /// 窥视未消费条数（不消费；失败返回 0）。
-    pub async fn pending_count(&self, session_id: &str) -> u64 {
+    pub async fn pending_count(&self, session_id: Uuid) -> u64 {
         pending_injections::Entity::find()
             .filter(pending_injections::Column::SessionId.eq(session_id))
             .filter(pending_injections::Column::ConsumedAt.is_null())
@@ -678,16 +687,17 @@ impl BoardStore {
             .await
             .unwrap_or(0)
     }
-    /// 投递一条 pending 通知（enqueue；纯 INSERT）。
+    /// 投递一条 pending 通知（enqueue；纯 INSERT）。session_id 为 Uuid 键（返工
+    /// 对照同 drain_pending：三方言与 sessions.id 同型）。
     pub async fn enqueue_pending(
         &self,
-        session_id: &str,
+        session_id: Uuid,
         kind: i16,
         envelope: &str,
     ) -> BoardResult<()> {
         let model = pending_injections::ActiveModel {
             seq: sea_orm::NotSet,
-            session_id: Set(session_id.to_string()),
+            session_id: Set(session_id),
             kind: Set(kind),
             envelope: Set(envelope.to_string()),
             created_at: Set(chrono::Utc::now()),
@@ -717,7 +727,7 @@ impl BoardStore {
     }
 
     /// 会话删除级联清理 pending（树耦合剥离为单 session 直接 DELETE）。
-    pub async fn delete_pending_for_session(&self, session_id: &str) -> u64 {
+    pub async fn delete_pending_for_session(&self, session_id: Uuid) -> u64 {
         let res = pending_injections::Entity::delete_many()
             .filter(pending_injections::Column::SessionId.eq(session_id))
             .exec(self.conn())
@@ -1078,7 +1088,7 @@ impl BoardStore {
     }
 
     /// 板摘要（≤两行：频道数 + 未读 pending 数；0 频道也注入引导行；失败 None）。
-    pub async fn board_digest(&self, user_id: Uuid, session_id: &str) -> Option<String> {
+    pub async fn board_digest(&self, user_id: Uuid, session_id: Uuid) -> Option<String> {
         let Ok(board_id) = self.board_id_of(user_id).await else {
             return None;
         };

@@ -836,11 +836,25 @@ pub(crate) fn assemble_http_state(
         // 子代理域运行时（Task 5 装配直填；None = enabled=false 或降级）
         subagents,
         static_dir: ds.static_dir.clone(),
-        embedded: cfg.server.listen.starts_with("127.0.0.1"),
+        // 返工对照（WSL 集成测试发现 #6 embedded 误判）：listen 前缀匹配把环回异 IP
+        // 多节点形态（127.0.0.11:8100 等）误判为桌面 embedded → 环回白名单只认
+        // 127.0.0.1/localhost/[::1] 字面量 Host → 该节点全部 /api 落 403/3001，
+        // 307 跟随流断裂。改 host 全等匹配（与 is_loopback_host 同一字面量集）——
+        // solo/desktop 的 127.0.0.1/localhost 监听语义不变，环回异 IP 节点落
+        // server 模式（Origin 白名单 + ADK_ALLOWED_ORIGINS 同一信任级）。
+        embedded: listen_host_exact(&cfg.server.listen)
+            .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]")),
         allowed_origins: resolve_allowed_origins(),
         runs: http_api::routes::RunRegistry::default(),
     };
     http_api::AppState::from_inner(inner)
+}
+
+/// listen 地址 `host:port` 的 host 段全等解析（不含端口；空串 = 无分隔符）。
+/// 返工对照（发现 #6）：前缀 starts_with("127.0.0.1") 会把 127.0.0.11 一类环回
+/// 异 IP 误判，host 段须全等比较。
+fn listen_host_exact(listen: &str) -> Option<&str> {
+    listen.rsplit_once(':').map(|(host, _)| host)
 }
 
 /// §5.2 排空超时兜底（审查 I-1）：SSE 长连接只能等自然结束，超时即放弃排空强退。

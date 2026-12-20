@@ -233,13 +233,16 @@ impl AgentService {
         // ——at-most-once（drain 即标记 consumed），此点失败窗口最小（runner 已就绪，
         // 注入内容随本轮 user turn 正常落库）。
         if let Some(board) = &self.deps().board {
-            let sid = session_id.to_string();
-            if let Some(digest) = board.board_digest(owner_user_id, &sid).await {
+            // board pending 面三方言升 Uuid 键（返工对照：WSL 集成测试发现 #4——
+            // pending_injections.session_id 与 sessions.id 同型），直传 Uuid 不再
+            // 绕字符串
+            if let Some(digest) = board.board_digest(owner_user_id, session_id).await {
                 user_content
                     .parts
                     .push(adk_core::Part::Text { text: digest });
             }
-            for (_, envelope) in board.drain_pending(&sid, board::DRAIN_LIMIT_PER_RUN).await {
+            for (_, envelope) in board.drain_pending(session_id, board::DRAIN_LIMIT_PER_RUN).await
+            {
                 user_content
                     .parts
                     .push(adk_core::Part::Text { text: envelope });
