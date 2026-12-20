@@ -154,6 +154,37 @@ impl SessionRouter {
         self.lease.holder(session_id).await
     }
 
+    /// 周期接管扫描（集群审查 M4 接线——后台回路调用面）：枚举 assignment 行已
+    /// 过期的会话并逐行尝试 [`takeover`](Self::takeover)（互斥双门在 takeover 内
+    /// 行级仲裁；他人有效 run guard 持有期间被门① 挡下即跳过——宕机执行节点带
+    /// 600s run guard 的接管延迟上限不变）。limit 限单轮扫描量（行多分轮消化）。
+    /// 返回本轮成功接管的会话清单（接管方补写 run_interrupted 由 takeover 内执行）。
+    pub async fn takeover_due(&self, limit: u64) -> AppResult<Vec<Uuid>> {
+        let now = chrono::Utc::now();
+        let rows: Vec<db_entities::session_assignments::Model> =
+            db_entities::session_assignments::Entity::find()
+                .filter(db_entities::session_assignments::Column::LeaseExpiresAt.lte(now))
+                .limit(Some(limit))
+                .all(self.db.conn())
+                .await
+                .map_err(|e| AppError::Database(format!("接管扫描查询失败：{e}")))?;
+        let mut taken = Vec::new();
+        for row in rows {
+            match self.takeover(row.session_id).await {
+                Ok(Some(_report)) => taken.push(row.session_id),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        session = %row.session_id,
+                        error = %e,
+                        "接管扫描单项失败（行级独立，下轮重试）"
+                    );
+                }
+            }
+        }
+        Ok(taken)
+    }
+
     /// 当前 assignment 节点（不创建）。
     pub async fn node_of(&self, session_id: Uuid) -> AppResult<Option<Uuid>> {
         Ok(self.row(session_id).await?.map(|m| m.node_id))

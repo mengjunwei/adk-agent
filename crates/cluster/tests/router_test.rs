@@ -78,6 +78,73 @@ async fn assign_picks_least_loaded_node() {
     );
 }
 
+/// M4 接线回归锁（takeover_due 扫描面）：仅过期行进入接管（补写 run_interrupted、
+/// 行易主）；未过期行不被触碰（不得误伤健康 sticky）。
+#[tokio::test]
+async fn takeover_due_scans_only_expired_rows() {
+    let db_holder = common::setup_db().await;
+    let Some(db) = db_holder else {
+        return;
+    };
+    let view = Arc::new(FakeView::with(vec![
+        ("http://10.0.0.1:8080".into(), UUID_A.into(), 0),
+        ("http://10.0.0.9:8080".into(), UUID_SELF.into(), 5),
+    ]));
+    let transcript = common::transcript_for(&db).await;
+    let Some(transcript) = transcript else {
+        return;
+    };
+    let (lease, _store, _clock) = common::lease_fixture();
+    let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
+    let router = Arc::new(SessionRouter::new(
+        Arc::clone(&db),
+        view.clone(),
+        lease,
+        Arc::new(transcript),
+        "http://10.0.0.9:8080",
+        self_uuid,
+    ));
+    // 两个会话都 sticky 到 A（负载 0 < 本节点 5）
+    let sid1 = uuid::Uuid::new_v4();
+    let sid2 = uuid::Uuid::new_v4();
+    let first = router.assign(sid1).await.ok();
+    let Some(first) = first else {
+        return;
+    };
+    let _second = router.assign(sid2).await.ok();
+    common::seed_session(&db, sid1).await;
+    common::seed_session(&db, sid2).await;
+    common::insert_tail_events(&db, sid1, &[EventKind::RUN_STARTED, EventKind::MESSAGE]).await;
+    // 故障注入：A 宕机（视图消失）+ 仅 sid1 的 assignment 行过期（sid2 保持新鲜
+    // sticky——心跳面正常运转的健康会话）
+    {
+        let mut nodes = view.nodes.lock().await;
+        nodes.retain(|v| v.uuid != first.to_string());
+    }
+    common::expire_assignment(&db, sid1).await;
+    let taken = router.takeover_due(50).await.ok().unwrap_or_default();
+    assert_eq!(
+        taken,
+        vec![sid1],
+        "扫描面必须恰好命中过期行（未过期 sticky 不误伤）"
+    );
+    // 过期行接管完成：补写恰一条 run_interrupted
+    let n = common::count_events(&db, sid1, EventKind::RUN_INTERRUPTED).await;
+    assert_eq!(n, 1, "过期行接管必须补写 run_interrupted");
+    let n2 = common::count_events(&db, sid2, EventKind::RUN_INTERRUPTED).await;
+    assert_eq!(n2, 0, "未过期行不得被触碰补写");
+    // 未过期行属主不变（仍指向失联前的 A——sticky 新鲜期内不被重写）
+    let row2 = common::assignment_row(&db, sid2).await;
+    let Some(row2) = row2 else {
+        panic!("未过期 assignment 行不得被删除");
+    };
+    assert_eq!(
+        row2.node_id.to_string(),
+        UUID_A,
+        "未过期行属主不得被扫描面改写"
+    );
+}
+
 /// M1 修复回归锁：assign（新建/过期重指派）不再落会话 guard——目标节点随后的
 /// 首个 run acquire 不得被 assign 的 30s guard 挡成 None。原实现：桥接防重入对
 /// 未过期 current 一律拒绝（无论 owner 是否自己）→ 集群态每次新建/过期重指派后

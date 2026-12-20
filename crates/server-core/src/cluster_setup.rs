@@ -233,6 +233,75 @@ pub async fn serve_cluster(
         goal_assembly.as_ref().map(|a| a.runtime.clone()),
         subagent_assembly.as_ref().map(|a| a.runtime()),
     );
+
+    // M4 接线：三后台回路（生命周期同 NodeSync——select shutdown 自退；tick 幂等，
+    // 失败下轮重试）。间隔口径：assignment TTL 30s——心跳 10s（每 TTL 三次续租，
+    // 容忍丢拍）；接管扫描 15s（检测窗口 = TTL + 扫描间隔，带 run 接管延迟上限
+    // 仍为 600s run guard）；负载上报 10s（gossip KV 扩散，assign 负载选节点数据面）。
+    {
+        // ① 执行心跳：本节点活跃 run 的 assignment 行续租（sticky 只在行新鲜期
+        //   成立——原生产零续租致 30s 后必过期重指派，M4 断面①）
+        let hb_router = Arc::clone(&session_router);
+        let hb_state = state.clone();
+        let hb_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                tokio::select! {
+                    _ = hb_shutdown.cancelled() => return,
+                    _ = ticker.tick() => {
+                        for sid in hb_state.runs.active_sessions() {
+                            if let Err(e) = hb_router.heartbeat(sid).await {
+                                tracing::warn!(session = %sid, error = %e, "执行心跳续租失败（下轮重试）");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    {
+        // ② 周期接管扫描：过期 assignment 行逐行 takeover（互斥双门行级仲裁；
+        //   宕机节点带 run 的补写 run_interrupted 自此生产可达——M4 断面②）
+        let to_router = Arc::clone(&session_router);
+        let to_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                tokio::select! {
+                    _ = to_shutdown.cancelled() => return,
+                    _ = ticker.tick() => match to_router.takeover_due(50).await {
+                        Ok(taken) if !taken.is_empty() => {
+                            tracing::info!(count = taken.len(), "周期接管完成（过期 assignment 行已易主）");
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(error = %e, "接管扫描失败（下轮重试）"),
+                    },
+                }
+            }
+        });
+    }
+    {
+        // ③ 负载上报：本节点活跃 run 数写 gossip KV（report_load 原生产零调用致
+        //   负载恒缺、assign 退化为 uuid 最小者优先——M4 断面③）
+        let ld_discovery = Arc::clone(&discovery);
+        let ld_state = state.clone();
+        let ld_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                tokio::select! {
+                    _ = ld_shutdown.cancelled() => return,
+                    _ = ticker.tick() => {
+                        let sessions = ld_state.runs.active_sessions().len();
+                        ld_discovery
+                            .report_load("sessions", &sessions.to_string())
+                            .await;
+                    }
+                }
+            }
+        });
+    }
     let mut app = http_api::build_router_with_cluster(state.clone(), cluster_router);
     app = app
         .merge(consensus::raft_routes(raft.raft().clone()))

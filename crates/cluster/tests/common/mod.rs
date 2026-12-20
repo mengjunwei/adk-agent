@@ -138,9 +138,12 @@ pub async fn seed_session(db: &Arc<db_core::Database>, session_id: uuid::Uuid) {
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("夹具插入 tenants 失败: {e}"));
+    // username 唯一约束：随机后缀——同一库多次 seed_session（takeover_due 扫描面
+    // 需两个会话夹具）不再撞 unique
+    let uname = format!("router-it-{}", uuid::Uuid::now_v7().simple());
     db_entities::users::ActiveModel {
         id: Set(owner),
-        username: Set(Some("router-it".into())),
+        username: Set(Some(uname)),
         password_hash: Set("x".into()),
         display_name: Set("router-it".into()),
         is_platform_admin: Set(false),
