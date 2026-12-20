@@ -128,6 +128,18 @@ fn http_body_json(raw: &str) -> String {
     }
 }
 
+/// ADK_TEST_DB_BACKEND 缺省时的 DSN scheme 推断（CI 接线最少面：只设
+/// ADK_TEST_DB_DSN 即可）。
+fn infer_backend_from_dsn(dsn: &str) -> String {
+    if dsn.starts_with("postgres://") {
+        "postgres".into()
+    } else if dsn.starts_with("mysql://") {
+        "mysql".into()
+    } else {
+        "sqlite".into()
+    }
+}
+
 #[tokio::test]
 async fn missing_node_id_is_clear_error() {
     // ADK_NODE_ID 未设置时必须给出明确指引（不 panic）
@@ -181,10 +193,14 @@ async fn cluster_stack_reaches_ready() {
     set_env("ADK_NODE_ID", "1");
     let mut cfg = missing_node_id_cfg();
     if let Ok(dsn) = std::env::var("ADK_TEST_DB_DSN") {
-        cfg.database = Some(config::DatabaseSection {
-            backend: std::env::var("ADK_TEST_DB_BACKEND").unwrap_or_default(),
-            dsn,
-        });
+        // backend 缺省从 DSN scheme 推断（CI 只需 ADK_TEST_DB_DSN 一个变量；
+        // ADK_TEST_DB_BACKEND 显式覆盖保留）——空 backend 会让 validate 以难排查
+        // 的形态拒绝
+        let backend = std::env::var("ADK_TEST_DB_BACKEND")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| infer_backend_from_dsn(&dsn));
+        cfg.database = Some(config::DatabaseSection { backend, dsn });
     }
     if let Ok(addr) = std::env::var("ADK_TEST_REDIS") {
         let stripped = addr
