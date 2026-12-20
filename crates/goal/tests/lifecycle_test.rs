@@ -1501,6 +1501,26 @@ async fn continuation_prompt_carries_complete_protocol() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 测试 18（2026-12-20 对标批）：被中断回合逐项判定规则进续跑 prompt（纯函数锚）
+// ——已完成部分逐项点名、在已有工作上续建、勿假设全部丢失
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn continuation_prompt_carries_interrupted_turn_rule() {
+    let goal = snap_of(Some(100), 40);
+    let prompt = continuation_prompt(&goal, None);
+    if !prompt.contains("was interrupted") {
+        panic!("续跑 prompt 应携带被中断回合判定规则，实际 {prompt}");
+    }
+    if !prompt.contains("itemize what it already") {
+        panic!("应含逐项点名已完成部分锚点，实际 {prompt}");
+    }
+    if !prompt.contains("do not assume it was all lost") {
+        panic!("应含勿假设全丢锚点，实际 {prompt}");
+    }
+}
+
 #[tokio::test]
 async fn ordinary_completion_text_does_not_stop_chain() {
     let rig = Rig::new(Vec::new()).await;

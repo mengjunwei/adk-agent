@@ -20,8 +20,8 @@ mod http_api_audit_ip {
 }
 
 /// 审计作用域单元格（spec §6.5）：中间件在请求扩展预插，提取器 / 会话上下文
-/// 写入解析出的租户；中间件在处理器返回后读取。平台级操作（无租户解析）恒
-/// `None` → 记 `Uuid::nil()`。
+/// 写入解析出的租户；中间件在处理器返回后读取。平台/认证域操作（无租户解析面）
+/// 兜底 `Uuid::nil()`（QA 格③ P2-C 收口——见 audit_mw 内注释）。
 #[derive(Clone)]
 pub struct AuditScopeCell(std::sync::Arc<std::sync::Mutex<Option<Uuid>>>);
 
@@ -83,15 +83,23 @@ pub async fn audit_mw(
             .as_deref()
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(|t| t.to_string());
+        // 租户作用域解析（spec §6.5）：单元格（提取器/SessionCtx 写入面）优先；
+        // 平台/认证域路径无租户解析面 → `Uuid::nil()` 兜底（QA 格③ P2-C：原实现
+        // 传 None 被 `AuditRecorderImpl::write` 的 NOT NULL 守卫拒收、`let _` 吞错
+        // ——平台域变更操作审计整链缺失；与本 crate AdkAuditBridge 的「无归属兜底
+        // nil」惯例对齐）。其余无单元格路径维持 None（不落行，行为不变）。
+        let tenant_id = scope_cell.tenant().or_else(|| {
+            (path.starts_with("/api/platform/") || path.starts_with("/api/auth/"))
+                .then_some(Uuid::nil())
+        });
         tokio::spawn(async move {
             let user_id = resolve_user_id(&state, principal.as_deref()).await;
-            // 租户取请求作用域单元格（提取器/SessionCtx 解析面）；无解析 =
-            // 平台级操作 → Uuid::nil()（spec §6.5）
-            let tenant_id = scope_cell.tenant();
+            // 租户取请求作用域单元格（提取器/SessionCtx 解析面）；平台/认证域 →
+            // Uuid::nil()（spec §6.5，见上）
             let entry = crate::audit::AuditEntry {
                 tenant_id,
                 user_id,
-                operation,
+                operation: operation.clone(),
                 resource_type,
                 resource_id,
                 detail: Some(serde_json::json!({ "status": status.as_u16() })),
@@ -99,8 +107,12 @@ pub async fn audit_mw(
                 trace_id: crate::error_map::new_trace_id(),
                 timestamp: chrono::Utc::now(),
             };
-            if let Some(recorder) = state.audit.clone() {
-                let _ = recorder.record(entry).await;
+            if let Some(recorder) = state.audit.clone()
+                && let Err(e) = recorder.record(entry).await
+            {
+                // 失败不再静默（P2-C 连带：`let _` 吞错使审计缺口不可观测）——
+                // warn 留痕（trace 细节在 entry.trace_id 与响应信封可对上）
+                tracing::warn!(operation = %operation, code = e.code, "审计落库失败（audit_mw）");
             }
         });
     }

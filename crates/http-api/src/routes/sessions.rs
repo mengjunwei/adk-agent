@@ -44,16 +44,12 @@ pub async fn list_aggregate(
     axum::extract::Query(q): axum::extract::Query<AggregateListQuery>,
 ) -> Response {
     use sea_orm::Condition;
-    // ① 用户团队集（team_members）
-    let memberships = match db_entities::team_members::Entity::find()
-        .filter(db_entities::team_members::Column::UserId.eq(p.user_id))
-        .all(state.db.conn())
-        .await
-    {
+    // ① 用户团队集（QA 补漏 D-1 终态门：alive_member_teams——死租户团队不产生
+    // 聚合可见臂；原实现直用 team_members 原始行）
+    let team_ids = match crate::context::alive_member_teams(&state, p.user_id).await {
         Ok(v) => v,
-        Err(e) => return error_response(db_err(e), &new_trace_id()),
+        Err(e) => return error_response(e, &new_trace_id()),
     };
-    let team_ids: Vec<Uuid> = memberships.iter().map(|m| m.team_id).collect();
     // ② 各团队 manage_any 判定（team_access 每团队权限集——团队数个位数级）
     let mut manage_any_teams = Vec::new();
     for team in &team_ids {
@@ -64,7 +60,8 @@ pub async fn list_aggregate(
         }
     }
     let mine_only = q.mine_only.unwrap_or(false);
-    // ③ 跨团队 session grants
+    // ③ 跨团队 session grants（QA 补漏 D-1：授权臂同按父租户终态过滤——
+    // 死租户授权行不进聚合可见臂，与 load_session_ctx 的 404 漏斗同口径）
     let grant_ids = if mine_only {
         Vec::new()
     } else {
@@ -74,7 +71,13 @@ pub async fn list_aggregate(
             .all(state.db.conn())
             .await
         {
-            Ok(rows) => rows.into_iter().map(|g| g.resource_id).collect(),
+            Ok(rows) => {
+                let ids: Vec<Uuid> = rows.into_iter().map(|g| g.resource_id).collect();
+                match alive_granted_session_ids(&state, ids).await {
+                    Ok(v) => v,
+                    Err(e) => return error_response(e, &new_trace_id()),
+                }
+            }
             Err(e) => return error_response(db_err(e), &new_trace_id()),
         }
     };
@@ -130,6 +133,38 @@ pub async fn list_aggregate(
     let items: Vec<wire::dto::SessionDto> = rows.into_iter().map(session::to_dto).collect();
     let next_cursor = items.last().map(|d| d.last_active_at.clone());
     ok_json(wire::dto::Page { items, next_cursor })
+}
+
+/// QA 补漏 D-1：授权臂会话 id 集按父租户终态过滤（[`authz::tenant_is_alive`]
+/// 单一事实源）——死租户的 grant 直达行不进聚合可见臂。
+async fn alive_granted_session_ids(
+    state: &AppState,
+    session_ids: Vec<Uuid>,
+) -> Result<Vec<Uuid>, util::AppError> {
+    if session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sess_rows = db_entities::sessions::Entity::find()
+        .filter(db_entities::sessions::Column::Id.is_in(session_ids))
+        .all(state.db.conn())
+        .await
+        .map_err(db_err)?;
+    let tenant_ids: Vec<Uuid> = sess_rows.iter().map(|s| s.tenant_id).collect();
+    let tenants = db_entities::tenants::Entity::find()
+        .filter(db_entities::tenants::Column::Id.is_in(tenant_ids))
+        .all(state.db.conn())
+        .await
+        .map_err(db_err)?;
+    let alive: Vec<Uuid> = tenants
+        .into_iter()
+        .filter(authz::tenant_is_alive)
+        .map(|t| t.id)
+        .collect();
+    Ok(sess_rows
+        .into_iter()
+        .filter(|s| alive.contains(&s.tenant_id))
+        .map(|s| s.id)
+        .collect())
 }
 
 /// 持 `session:manage_any` 可看全团队，否则仅本人会话。

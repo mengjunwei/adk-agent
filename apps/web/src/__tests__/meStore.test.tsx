@@ -4,7 +4,16 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { ApiClient } from '@/api/client';
 import { ApiClientProvider } from '@/api/context';
-import { clearMe, fetchMe, parseMe, useMe, usePerm } from '@/auth/meStore';
+import {
+  DEAD_SCOPE_DEBOUNCE_MS,
+  clearMe,
+  fetchMe,
+  noteDeadScope,
+  parseMe,
+  resetDeadScopeForTest,
+  useMe,
+  usePerm,
+} from '@/auth/meStore';
 import { tokenStore } from '@/auth/tokenStore';
 
 /** MeDto 完整夹具：两租户，租户一一个团队、租户二无团队。 */
@@ -217,5 +226,84 @@ describe('can：运行时防御（非法入参恒 false）', () => {
     expect(result.current.can('', 'tenant')).toBe(false);
     expect(result.current.can(123 as unknown as string, 'tenant')).toBe(false);
     expect(result.current.can(undefined as unknown as string, 'platform')).toBe(false);
+  });
+});
+
+// ---- 批③缺陷配套：死租户自愈（404+3002 → noteDeadScope）----
+describe('noteDeadScope：死租户自愈（清 last 系缓存 + 防抖刷 /me + 回落存活项）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    resetDeadScopeForTest();
+    vi.useRealTimers();
+  });
+
+  it('死 id 清缓存：值等于死 team id 的 adk.last* 键即时移除，其余键保留', () => {
+    localStorage.setItem('adk.lastResourceTeamId', 'tm-dead');
+    localStorage.setItem('adk.lastCreateTeam', 'tm-dead');
+    localStorage.setItem('adk.lastProjectTeamId', 'tm-other');
+    localStorage.setItem('adk.orgCtx', JSON.stringify({ tenantId: 't-dead', teamId: 'tm-dead' }));
+    tokenStore.save('a', 'r');
+    noteDeadScope(clientOf(meDtoFixture()), 'tm-dead');
+    expect(localStorage.getItem('adk.lastResourceTeamId')).toBeNull();
+    expect(localStorage.getItem('adk.lastCreateTeam')).toBeNull();
+    // 非本次死域的残留键不动
+    expect(localStorage.getItem('adk.lastProjectTeamId')).toBe('tm-other');
+    // orgCtx 不在此列：由 normalizeCtx 归一（下例断言）
+    expect(JSON.parse(localStorage.getItem('adk.orgCtx') ?? '{}').teamId).toBe('tm-dead');
+  });
+
+  it('防抖刷 /me 后上下文回落 /me 首个存活项（死租户/团队引用被 normalizeCtx 归一）', async () => {
+    localStorage.setItem('adk.orgCtx', JSON.stringify({ tenantId: 't-dead', teamId: 'tm-dead' }));
+    tokenStore.save('a', 'r');
+    const client = clientOf(meDtoFixture());
+    noteDeadScope(client, 'tm-dead');
+    // 防抖窗口内尚未发 /me
+    await vi.advanceTimersByTimeAsync(DEAD_SCOPE_DEBOUNCE_MS - 1);
+    expect(client.getMe).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    // 防抖到点：恰好一次 /me，装载后死引用回落存活项（租户二无团队→团队回落租户一团队一）
+    expect(client.getMe).toHaveBeenCalledTimes(1);
+    const { result } = renderHook(() => usePerm(), { wrapper: wrapperOf().wrapper });
+    expect(result.current.currentTenant?.id).toBe('t-1');
+    expect(result.current.currentTeam?.id).toBe('tm-1');
+    expect(JSON.parse(localStorage.getItem('adk.orgCtx') ?? '{}')).toEqual({
+      tenantId: 't-1',
+      teamId: 'tm-1',
+    });
+  });
+
+  it('失败风暴合并：同窗口多个 404+3002 通知只刷一次 /me', async () => {
+    tokenStore.save('a', 'r');
+    const client = clientOf(meDtoFixture());
+    noteDeadScope(client, 'tm-dead');
+    noteDeadScope(client, 't-dead');
+    noteDeadScope(client, null);
+    await vi.advanceTimersByTimeAsync(DEAD_SCOPE_DEBOUNCE_MS);
+    expect(client.getMe).toHaveBeenCalledTimes(1);
+  });
+
+  it('在途期间到达的通知合并为积压，刷新完成后补一轮（覆盖刷新间隙的新通知）', async () => {
+    tokenStore.save('a', 'r');
+    let resolveGet!: () => void;
+    const getMe = vi.fn(
+      () =>
+        new Promise<unknown>((resolve) => {
+          resolveGet = () => resolve(meDtoFixture());
+        }) as Promise<unknown>,
+    );
+    const client = { getMe } as unknown as ApiClient;
+    noteDeadScope(client, 'tm-dead');
+    await vi.advanceTimersByTimeAsync(DEAD_SCOPE_DEBOUNCE_MS);
+    expect(getMe).toHaveBeenCalledTimes(1); // 首轮在途
+    noteDeadScope(client, 'tm-dead'); // 在途期间新通知 → 积压
+    resolveGet();
+    await vi.advanceTimersByTimeAsync(DEAD_SCOPE_DEBOUNCE_MS);
+    // 积压通知补一轮，且不发散（仅两轮）
+    expect(getMe).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(DEAD_SCOPE_DEBOUNCE_MS * 2);
+    expect(getMe).toHaveBeenCalledTimes(2);
   });
 });

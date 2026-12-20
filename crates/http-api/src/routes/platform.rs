@@ -72,6 +72,24 @@ pub async fn create_tenant(
     axum::Json(body): axum::Json<CreateTenantBody>,
 ) -> Response {
     let org = &state.tenant_team;
+    // 租户名全局唯一（QA 补漏 D-2：同名两次创建均成功实锤；4708 组织域段，与
+    // 改名 dup 校验同码同文案）。判重在管理员建号**之前**——拒绝路径零副作用。
+    // trim 对齐 validate_name 存储口径（init_tenant 内 trim 后落库）。唯一化同时
+    // 封死「新建第二台 default 抢 BUILTIN_TENANT_NAME 保护锚」绕过面。
+    let candidate = body.name.trim();
+    let dup = state
+        .tenant_team
+        .list_tenants()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .any(|t| t.name == candidate);
+    if dup {
+        return org_err(util::AppError::Org(
+            util::error::ErrorCode::TENANT_NAME_TAKEN,
+            format!("租户名 \"{candidate}\" 已被其他租户占用"),
+        ));
+    }
     // 带首个管理员：账号已存在 → 直接加入；不存在 → 建号（口令必填）
     let admin = match &body.admin_username {
         Some(username) => {
@@ -314,6 +332,31 @@ pub async fn patch_tenant(
         Ok(None) => return org_err(util::AppError::NotFound),
         Err(e) => return org_err(util::AppError::Database(e.to_string())),
     };
+    // 终态锁（QA 格③ P3-D 连带）：软删行只读——改名/停用恢复均拒。前端软删行
+    // 操作钮整体隐藏；恢复 V1 无端点，API 面同样不提供误导入口。
+    if row.archived_at.is_some() {
+        return org_err(util::AppError::Org(
+            util::error::ErrorCode::TENANT_INACTIVE,
+            "租户已删除，不可修改".into(),
+        ));
+    }
+    // 内置租户边界（QA 格④ P1-E）：default 停用显式拒绝（4706）。恢复语义不受
+    // 影响（enabled:true 不在本拒面）。识别锚 = 内置租户名（authz::
+    // BUILTIN_TENANT_NAME，admin-cli bootstrap 播种名，改名校验维护全局唯一）。
+    if body.enabled == Some(false) && row.name == authz::tenant_team::BUILTIN_TENANT_NAME {
+        return org_err(util::AppError::Org(
+            util::error::ErrorCode::BUILTIN_TENANT_PROTECTED,
+            "内置 default 租户不可停用".into(),
+        ));
+    }
+    // 内置租户边界（PM 裁定并入）：default 改名显式拒绝——名称即保护锚
+    // （BUILTIN_TENANT_NAME），改名会移锚使停用/删除保护失效，故同列拒面。
+    if body.name.is_some() && row.name == authz::tenant_team::BUILTIN_TENANT_NAME {
+        return org_err(util::AppError::Org(
+            util::error::ErrorCode::BUILTIN_TENANT_PROTECTED,
+            "内置 default 租户不可改名".into(),
+        ));
+    }
     let mut am = db_entities::tenants::ActiveModel {
         id: sea_orm::Set(row.id),
         ..Default::default()
@@ -323,7 +366,8 @@ pub async fn patch_tenant(
         if name.is_empty() {
             return org_err(util::AppError::Invalid("租户名不可为空".into()));
         }
-        // 同名唯一校验（他租户占用即拒）
+        // 同名唯一校验（他租户占用即拒；QA 补漏 D-2 契约统一——create 同码 4708，
+        // 原落 1001 参数段归位 4700 组织域段保护规则）
         let dup = state
             .tenant_team
             .list_tenants()
@@ -332,9 +376,10 @@ pub async fn patch_tenant(
             .into_iter()
             .any(|t| t.id != id && t.name == name);
         if dup {
-            return org_err(util::AppError::Invalid(format!(
-                "租户名 \"{name}\" 已被其他租户占用"
-            )));
+            return org_err(util::AppError::Org(
+                util::error::ErrorCode::TENANT_NAME_TAKEN,
+                format!("租户名 \"{name}\" 已被其他租户占用"),
+            ));
         }
         am.name = sea_orm::Set(name.to_string());
     }
@@ -347,17 +392,28 @@ pub async fn patch_tenant(
         ));
     }
     match am.update(state.db.conn()).await {
-        Ok(updated) => ok_json(serde_json::json!({
-            "id": updated.id.to_string(),
-            "name": updated.name,
-            "status": updated.status,
-        })),
+        Ok(updated) => {
+            // 终态翻转即时化（QA 格②③ P1-A/P2-B）：判定集缓存 30s TTL——停用/
+            // 恢复后失效本租户全员缓存，成员侧拒绝/恢复立即生效（best-effort：
+            // 失败仅告警，TTL 兜底上限 30s）
+            if body.enabled.is_some()
+                && let Err(e) = state.tenant_team.invalidate_tenant_users(id).await
+            {
+                tracing::warn!(tenant = %id, error = %e, "租户终态翻转后判定缓存失效失败");
+            }
+            ok_json(serde_json::json!({
+                "id": updated.id.to_string(),
+                "name": updated.name,
+                "status": updated.status,
+            }))
+        }
         Err(e) => org_err(util::AppError::Database(e.to_string())),
     }
 }
 
-/// DELETE /api/platform/tenants/{id} —— 软删（archived_at 置当前，非物理删除；
-/// 关联 teams/sessions 等保留可审计）。恢复=SQL 层 archived_at 置 NULL（V1 无端点）。
+/// DELETE /api/platform/tenants/{id} —— 软删（archived_at 置当前 + status 终态落 0，
+/// 非物理删除；关联 teams/sessions 等保留可审计）。恢复=SQL 层 archived_at 置 NULL
+/// （V1 无端点）。
 pub async fn delete_tenant(
     State(state): State<AppState>,
     PlatformAdmin(_p): PlatformAdmin,
@@ -372,13 +428,38 @@ pub async fn delete_tenant(
         Ok(None) => return org_err(util::AppError::NotFound),
         Err(e) => return org_err(util::AppError::Database(e.to_string())),
     };
+    // 内置租户边界（QA 格④ P1-F）：default 删除显式拒绝（4706）——软删也不允许
+    // （恢复 V1 无端点，误删不可逆）。
+    if row.name == authz::tenant_team::BUILTIN_TENANT_NAME {
+        return org_err(util::AppError::Org(
+            util::error::ErrorCode::BUILTIN_TENANT_PROTECTED,
+            "内置 default 租户不可删除".into(),
+        ));
+    }
+    // 终态锁：已删行拒绝重复软删（终态不可逆，恢复 V1 无端点）。
+    if row.archived_at.is_some() {
+        return org_err(util::AppError::Org(
+            util::error::ErrorCode::TENANT_INACTIVE,
+            "租户已删除，不可重复删除".into(),
+        ));
+    }
     let mut am = db_entities::tenants::ActiveModel {
         id: sea_orm::Set(row.id),
         ..Default::default()
     };
     am.archived_at = sea_orm::Set(Some(chrono::Utc::now()));
+    // 终态一致性（QA 格③ P3-D）：软删行 status 同步落 0——列表回体不再出现
+    // 「已删除且启用」自相矛盾形态（前端三态列 archivedAt 优先，仅数据卫生收口）。
+    am.status = sea_orm::Set(0);
     match am.update(state.db.conn()).await {
-        Ok(_) => ok_json(serde_json::json!({})),
+        Ok(_) => {
+            // 成员侧隔离即时化（QA 格③ P2-B）：软删后立即失效本租户全员判定缓存
+            // （best-effort，同 patch_tenant）。
+            if let Err(e) = state.tenant_team.invalidate_tenant_users(id).await {
+                tracing::warn!(tenant = %id, error = %e, "租户软删后判定缓存失效失败");
+            }
+            ok_json(serde_json::json!({}))
+        }
         Err(e) => org_err(util::AppError::Database(e.to_string())),
     }
 }

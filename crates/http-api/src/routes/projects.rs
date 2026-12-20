@@ -258,15 +258,12 @@ pub async fn list_aggregate(
     axum::extract::Query(q): axum::extract::Query<AggregateProjectListQuery>,
 ) -> Response {
     use sea_orm::QueryOrder;
-    let memberships = match db_entities::team_members::Entity::find()
-        .filter(db_entities::team_members::Column::UserId.eq(p.user_id))
-        .all(state.db.conn())
-        .await
-    {
+    // QA 补漏 D-1 终态门：成员团队集经 alive_member_teams（死租户团队不产生
+    // 聚合可见臂——原实现直用 team_members 原始行，死租户成员仍见聚合项目行）
+    let team_ids = match crate::context::alive_member_teams(&state, p.user_id).await {
         Ok(v) => v,
-        Err(e) => return error_response(db_err(e), &new_trace_id()),
+        Err(e) => return error_response(e, &new_trace_id()),
     };
-    let team_ids: Vec<Uuid> = memberships.iter().map(|m| m.team_id).collect();
     if team_ids.is_empty() {
         return ok_json(wire::dto::Page::<wire::dto::ProjectDto> {
             items: Vec::new(),

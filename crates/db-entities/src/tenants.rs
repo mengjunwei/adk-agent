@@ -16,7 +16,8 @@ pub struct Model {
     /// 迁移回填自派生前 tenant_admin 成员行，零存量后非 NULL）
     #[sea_orm(nullable)]
     pub created_by: Option<Uuid>,
-    /// 1 启用 / 0 停用（租户管理批：停用=租户内会话拒绝新建，登录面不阻断）
+    /// 1 启用 / 0 停用（批③ QA 收口终态语义：停用/软删租户在判定层整体出界——
+    /// 成员读/写/登录显式拒绝，authz::tenant_is_alive 单一事实源）
     pub status: i16,
     /// 软删时间（对齐 teams/projects 软删口径；NULL=未删）
     #[sea_orm(nullable)]

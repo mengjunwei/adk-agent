@@ -37,6 +37,7 @@ import type {
   UploadAck,
 } from '@/api/types';
 import { tokenStore } from '@/auth/tokenStore';
+import { noteDeadScope } from '@/auth/meStore';
 
 /** SSE 流式请求选项：onEvent 收到的是 wire 判别联合 SseEvent（event 行映射 type）。 */
 export type ApiSseOptions = {
@@ -63,6 +64,26 @@ export class ApiError extends Error {
 }
 
 const NO_AUTH_PATHS = new Set(['/api/auth/login', '/api/auth/refresh']);
+
+// ---- 死租户防护（批③缺陷配套）：成员侧端点 404+3002 的中央响应链自愈 ----
+//
+// 所属租户被停用/软删后，成员侧租户/团队/会话域端点统一返回 HTTP 404 + code=3002
+// （防探测合并语义，无新码）。命中后交 meStore.noteDeadScope 自愈：即时清死 id 的
+// adk.last* 缓存键 + 防抖（一次风暴一次）重拉 /me——死租户已从 me 投影消失，
+// normalizeCtx 将当前租户/团队回落首个存活项。原请求不重试（重试只会再次 404），
+// 错误照常以 ApiError 抛给调用方呈现。
+// 注：client→meStore 为模块环（meStore→context→client），两侧引用均为运行时延迟
+// 调用（提升函数声明/钩子体内引用），ESM 求值序安全；直连而非桥接，避免装配遗漏。
+const DEAD_SCOPE_STATUS = 404;
+const DEAD_SCOPE_CODE = 3002;
+
+/** 从成员域路径提取死 id（/api/teams/{id}/... 、/api/tenants/{id}/...）；聚合端点
+ * （/api/sessions 等）路径无 id 返回 null（仅刷 /me，缓存清理由 orgCtx 归一兜住）。
+ * 路径 id 由前端以原始值拼入（无 encode），与 localStorage 存储值直接全等比对。 */
+function deadScopeIdOf(path: string): string | null {
+  const m = /\/api\/(?:teams|tenants)\/([^/?#]+)/.exec(path);
+  return m?.[1] ?? null;
+}
 
 /**
  * refresh 单飞锁（模块级）：首个 401 发起 refresh 并缓存 Promise，并发 401 共享同一 Promise。
@@ -174,6 +195,9 @@ export class ApiClient {
     const body = (await this.toEnvelope(res)) as Envelope<T> &
       Partial<Pick<ErrorEnvelope, 'detail' | 'traceId'>>;
     if (!res.ok || body.code !== 0) {
+      if (res.status === DEAD_SCOPE_STATUS && body.code === DEAD_SCOPE_CODE) {
+        noteDeadScope(this, deadScopeIdOf(path));
+      }
       const envelope: ErrorEnvelope = {
         code: body.code,
         message: body.message,
@@ -205,7 +229,13 @@ export class ApiClient {
         },
       });
     } catch (err) {
-      if (err instanceof SseHttpError) throw new ApiError(err.envelope, err.status);
+      if (err instanceof SseHttpError) {
+        // SSE 同款死租户防护（会话域 run 流同受停用/软删影响）
+        if (err.status === DEAD_SCOPE_STATUS && err.envelope.code === DEAD_SCOPE_CODE) {
+          noteDeadScope(this, deadScopeIdOf(path));
+        }
+        throw new ApiError(err.envelope, err.status);
+      }
       throw err;
     }
   }

@@ -1,7 +1,9 @@
-// 租户管理（FE1b→批5-1 antd 换装→租户管理扩展批→8b35c60 契约补齐接入）：工具栏
-// 搜索 + Table + 分页 + 创建/改名/停用恢复/删除行操作（PATCH name/enabled +
-// DELETE 软删）。状态三态=已删除（archivedAt 非空，软删行保留可审计——恢复 V1
-// 无端点，已删行操作钮隐藏）/ 停用（status 0）/ 启用（status 1）。
+// 租户管理（FE1b→批5-1 antd 换装→租户管理扩展批→8b35c60 契约补齐接入→批③缺陷
+// 配套守卫）：工具栏搜索 + Table + 分页 + 创建/改名/停用恢复/删除行操作（PATCH
+// name/enabled + DELETE 软删）。状态三态=已删除（archivedAt 非空，软删行保留可
+// 审计——恢复 V1 无端点，已删行操作钮隐藏）/ 停用（status 0）/ 启用（status 1）。
+// 内置 default 租户（保护锚=租户名）三写入口前端同拒：改名/停用置灰、软删确认
+// 拦截；恢复不在拒面；服务端 4706/4707 兜底拒绝时 message 原样透出。
 // 页面范式：Toolbar → Table（antd）→ Pagination（antd）→ Modal 表单（antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
@@ -102,6 +104,10 @@ export function TenantsPage() {
         // 已删行（软删保留可审计）：恢复 V1 无端点——操作钮整体隐藏
         if (t.archivedAt != null) return null;
         const active = t.status !== 0;
+        // 内置 default 租户保护锚（服务端 authz::BUILTIN_TENANT_NAME）：三个写入口
+        // 前端同拒——改名/停用钮置灰、软删 confirm 入口拦截（不弹窗）；恢复
+        // （enabled:true）不在拒面。服务端 4706 兜底拒绝时 message 原样透出。
+        const isBuiltinDefault = t.name === 'default';
         return (
           <RequirePerm code="tenant:manage" scope="platform">
             <div className="flex items-center justify-center gap-1">
@@ -109,6 +115,7 @@ export function TenantsPage() {
                 type="link"
                 size="small"
                 data-testid={`tenant-rename-${t.id}`}
+                disabled={isBuiltinDefault}
                 onClick={() => {
                   setRenaming(t);
                   setRenameError(null);
@@ -120,12 +127,19 @@ export function TenantsPage() {
               <Button
                 type="link"
                 size="small"
+                disabled={isBuiltinDefault && active}
                 loading={togglingId === t.id}
                 onClick={() => void toggleStatus(t)}
               >
                 {active ? '停用' : '恢复'}
               </Button>
-              <Button type="link" danger size="small" onClick={() => setRemoving(t)}>
+              <Button
+                type="link"
+                danger
+                size="small"
+                disabled={isBuiltinDefault}
+                onClick={() => setRemoving(t)}
+              >
                 删除
               </Button>
             </div>

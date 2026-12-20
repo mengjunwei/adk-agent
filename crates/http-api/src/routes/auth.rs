@@ -11,19 +11,46 @@ use crate::error_map::{auth_error_response, error_response, new_trace_id};
 use crate::state::AppState;
 
 /// 登录（spec §5.3：只凭全局用户名；停用账号与密码错误同一文案）。
+/// 终态门（批③ QA 格②③收口 P1-A/P2-B）：凭据核验**之后**判定所属租户存活——
+/// 非平台管理员且无存活租户（status=1 且未软删）→ 显式拒绝 4707。判定放在凭据
+/// 核验成功之后（未通过凭据一律 2003，租户终态不前泄——防探测顺序不可倒置）。
 pub async fn login(
     State(state): State<AppState>,
     axum::Json(body): axum::Json<wire::dto::LoginRequest>,
 ) -> axum::response::Response {
-    match state.auth.login(&body.username, &body.password).await {
-        Ok(sess) => crate::envelope::ok_json(wire::dto::TokenPair {
-            access_token: sess.access_token,
-            refresh_token: sess.refresh_token,
-            token_type: sess.token_type.to_string(),
-            expires_in: sess.expires_in,
-        }),
-        Err(e) => auth_error_response(e),
+    let sess = match state.auth.login(&body.username, &body.password).await {
+        Ok(s) => s,
+        Err(e) => return auth_error_response(e),
+    };
+    let user = db_entities::users::Entity::find()
+        .filter(db_entities::users::Column::Username.eq(&body.username))
+        .filter(db_entities::users::Column::DeletedAt.is_null())
+        .one(state.db.conn())
+        .await;
+    let Some(user) = user.ok().flatten() else {
+        return error_response(util::AppError::Unauthenticated, &new_trace_id());
+    };
+    if !user.is_platform_admin {
+        match state.tenant_team.has_alive_tenancy(user.id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error_response(
+                    util::AppError::Org(
+                        util::error::ErrorCode::TENANT_INACTIVE,
+                        "所属租户已停用或已删除，无法登录".into(),
+                    ),
+                    &new_trace_id(),
+                );
+            }
+            Err(e) => return error_response(e, &new_trace_id()),
+        }
     }
+    crate::envelope::ok_json(wire::dto::TokenPair {
+        access_token: sess.access_token,
+        refresh_token: sess.refresh_token,
+        token_type: sess.token_type.to_string(),
+        expires_in: sess.expires_in,
+    })
 }
 
 /// refresh/logout 请求体（wire 契约统一 camelCase 键）。
@@ -33,19 +60,44 @@ pub struct RefreshBody {
     pub refresh_token: String,
 }
 
+/// refresh（轮换换新对）。终态门（PM 裁定并入，批③格②③续）：与 login 同语义——
+/// refresh token 轮换核验**之后**判定（凭据前不判定，租户终态不前泄）；非平台
+/// 管理员且无存活租户（status=1 且未软删）→ 显式拒绝 4707。身份经新签 access
+/// token 回查 principal（user_id + is_platform_admin 一次取齐；verify_access 自带
+/// 软删/停用即时失效，与本门语义同源）。
 pub async fn refresh(
     State(state): State<AppState>,
     axum::Json(body): axum::Json<RefreshBody>,
 ) -> axum::response::Response {
-    match state.auth.refresh(&body.refresh_token).await {
-        Ok(sess) => crate::envelope::ok_json(wire::dto::TokenPair {
-            access_token: sess.access_token,
-            refresh_token: sess.refresh_token,
-            token_type: sess.token_type.to_string(),
-            expires_in: sess.expires_in,
-        }),
-        Err(e) => auth_error_response(e),
+    let sess = match state.auth.refresh(&body.refresh_token).await {
+        Ok(s) => s,
+        Err(e) => return auth_error_response(e),
+    };
+    let principal = match state.auth.verify_access(&sess.access_token).await {
+        Ok(p) => p,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if !principal.is_platform_admin {
+        match state.tenant_team.has_alive_tenancy(principal.user_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error_response(
+                    util::AppError::Org(
+                        util::error::ErrorCode::TENANT_INACTIVE,
+                        "所属租户已停用或已删除，无法登录".into(),
+                    ),
+                    &new_trace_id(),
+                );
+            }
+            Err(e) => return error_response(e, &new_trace_id()),
+        }
     }
+    crate::envelope::ok_json(wire::dto::TokenPair {
+        access_token: sess.access_token,
+        refresh_token: sess.refresh_token,
+        token_type: sess.token_type.to_string(),
+        expires_in: sess.expires_in,
+    })
 }
 
 pub async fn logout(
@@ -107,6 +159,11 @@ pub async fn me(
             .await
             .ok()
             .flatten();
+        // 终态门（批③ QA 格②③ P1-A/P2-B）：停用/软删租户不出现在 me——me 是前端
+        // 切租器/菜单唯一数据源，停用租户全上下文回显即 QA 格②缺陷形态。
+        let Some(tenant) = tenant.filter(authz::tenant_is_alive) else {
+            continue;
+        };
         let perms = state
             .authz
             .tenant_access(p.user_id, *tenant_id)
@@ -121,7 +178,7 @@ pub async fn me(
         };
         tenants.push(wire::dto::MeTenant {
             id: tenant_id.to_string(),
-            name: tenant.map(|t| t.name).unwrap_or_default(),
+            name: tenant.name,
             role_code,
             role_name,
             perms,
@@ -152,6 +209,16 @@ pub async fn me(
         if team.archived_at.is_some() {
             continue; // 归档团队不出现在 me（前端切换器不可选）
         }
+        // 终态门（批③ QA 格②③ P1-A/P2-B）：所属租户停用/软删 → 团队一并隐去
+        // （成员归属经团队派生，租户终态必须拦在团队投影之前）
+        let tenant_row = db_entities::tenants::Entity::find_by_id(team.tenant_id)
+            .one(state.db.conn())
+            .await
+            .ok()
+            .flatten();
+        let Some(tenant_row) = tenant_row.filter(authz::tenant_is_alive) else {
+            continue;
+        };
         let access = state
             .authz
             .team_access(p.user_id, *team_id_)
@@ -166,17 +233,10 @@ pub async fn me(
             Some(rid) => role_of(&state, *rid).await,
             None => (String::new(), String::new()),
         };
-        let tenant_name = db_entities::tenants::Entity::find_by_id(team.tenant_id)
-            .one(state.db.conn())
-            .await
-            .ok()
-            .flatten()
-            .map(|t| t.name)
-            .unwrap_or_default();
         teams.push(wire::dto::MeTeam {
             id: team_id_.to_string(),
             tenant_id: team.tenant_id.to_string(),
-            tenant_name,
+            tenant_name: tenant_row.name,
             name: team.name.clone(),
             role_code,
             role_name,

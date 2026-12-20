@@ -183,6 +183,10 @@ pub fn goal_verdict(final_text: &str) -> Option<bool> {
 /// 判定指令。校验轮是判定步骤不是执行轮——明确要求模型**不做新任务**、只复核
 /// 目标达成与否，输出结构化判定。模型可见文本英文（continuation_prompt 同
 /// 口径——fff7bf5 用户拍板）。
+///
+/// 完成核销铁则（2026-12-20，CC 2.1.350 模式）：属于人的步骤（审批/确认/
+/// 凭据）人实际做了才算完成——模型停下等待不算；对外发送类动作（消息/推送/
+/// 提交）以实际送达为准——草稿不算。协议面（GOAL_VERDICT 双分支）不动。
 #[must_use]
 pub fn verification_prompt(goal: &GoalSnapshot, last_result: Option<&str>) -> String {
     let mut prompt = format!(
@@ -199,6 +203,13 @@ pub fn verification_prompt(goal: &GoalSnapshot, last_result: Option<&str>) -> St
     if let Some(last) = last_result.filter(|s| !s.is_empty()) {
         prompt.push_str(&format!("\nPrevious round result: {last}"));
     }
+    prompt.push_str(
+        "\nJudge completion strictly: a step that belongs to a human (approval, \
+         confirmation, credentials) counts as done only once that person has \
+         actually done it — asking and waiting is not done. An outward action \
+         (message, push, submission) counts only when actually delivered; a \
+         draft does not.",
+    );
     prompt.push_str(
         "\nYou MUST start your final answer with either \"GOAL_VERDICT: complete\" \
          (the objective is achieved, or it is confirmed impossible to advance \
@@ -237,6 +248,9 @@ pub fn should_verify(goal: &GoalSnapshot, verify_every_rounds: u32) -> bool {
 /// 续跑 prompt（纯函数）：objective + 状态/剩余预算提示 + 上一轮摘要。
 /// 首轮与续跑轮同构（无上一轮结果时省略摘要段）。
 /// 模型可见文本英文（fff7bf5 用户拍板——终审 I-1：原中文模板违反口径）。
+///
+/// 被中断回合判定（2026-12-20，CC 2.1.350 模式）：上一轮被中断时逐项判定
+/// 已完成部分、在已有工作上续建——勿假设全部丢失。GOAL_COMPLETE 显式协议不动。
 #[must_use]
 pub fn continuation_prompt(goal: &GoalSnapshot, last_result: Option<&str>) -> String {
     let mut prompt = format!(
@@ -252,6 +266,10 @@ pub fn continuation_prompt(goal: &GoalSnapshot, last_result: Option<&str>) -> St
     if let Some(last) = last_result.filter(|s| !s.is_empty()) {
         prompt.push_str(&format!("\nPrevious round result: {last}"));
     }
+    prompt.push_str(
+        "\nIf the previous round was interrupted, itemize what it already \
+         completed and build on that work — do not assume it was all lost.",
+    );
     prompt.push_str(
         "\nIf the objective is already achieved, or you have confirmed it cannot be \
          advanced further with the available tools, you MUST start your final answer \

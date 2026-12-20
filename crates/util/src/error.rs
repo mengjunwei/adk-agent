@@ -30,6 +30,15 @@ impl ErrorCode {
     pub const ROLE_IN_USE: i32 = 4703;
     pub const LAST_PLATFORM_ADMIN: i32 = 4704;
     pub const NOT_TENANT_MEMBER: i32 = 4705;
+    /// 内置租户保护（批③ QA 格④收口 P1-E/P1-F）：内置 default 租户停用/删除显式拒绝
+    pub const BUILTIN_TENANT_PROTECTED: i32 = 4706;
+    /// 租户终态拒绝（批③ QA 格②③收口 P1-A/P2-B/P3-D 连带）：已停用/已软删租户的
+    /// 成员登录与行修改显式拒绝（终态语义与迁移 17 一致：status 1 启用/0 停用、
+    /// archived_at 非空=已删）
+    pub const TENANT_INACTIVE: i32 = 4707;
+    /// 租户名全局唯一（QA 补漏扫 D-2）：新建/改名撞占用即拒——同时封死「新建
+    /// 第二台 default 抢保护锚」绕过面（BUILTIN_TENANT_NAME 名称锚闭环件）
+    pub const TENANT_NAME_TAKEN: i32 = 4708;
     // 5000-5999 数据库
     pub const DB_CONSTRAINT: i32 = 5001;
     pub const DB_UNAVAILABLE: i32 = 5002;
@@ -90,7 +99,7 @@ pub enum AppError {
     Sandbox(String),
     #[error("对象存储故障")]
     ObjectStore(String),
-    /// 组织域业务错误——4700-4799 子段：码由调用方给出（语义名常量：`LAST_TENANT_ADMIN` 等，值 4701–4705 不变），
+    /// 组织域业务错误——4700-4799 子段：码由调用方给出（语义名常量：`LAST_TENANT_ADMIN` 等，值 4701–4707 不变），
     /// 消息面向用户直接透出（如「不能移除最后一个租户管理员」）。
     #[error("{1}")]
     Org(i32, String),

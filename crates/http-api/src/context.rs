@@ -286,6 +286,13 @@ pub async fn load_session_ctx(
         .await
         .map_err(crate::routes::db_err)?
         .ok_or(util::AppError::NotFound)?;
+    // 终态门（批③ QA 格②③ P1-A/P2-B）：所属租户停用/软删 → 会话整体不可达
+    // （owner 与授权 viewer/editor 一律不再放行；授权簿 tenant_alive 单一事实源，
+    // 不存在/终态同 404 防探测——与归档团队同口径）。本漏斗覆盖 sessions/run/
+    // goals/sharing/subagents 全部会话域端点。
+    if !state.authz.tenant_alive(row.tenant_id).await? {
+        return Err(util::AppError::NotFound);
+    }
     let tenant_id = row.tenant_id;
     let team_id = row.team_id;
     let perms = state
@@ -483,18 +490,14 @@ pub fn type_tag(t: ResourceType) -> &'static str {
 
 /// QA-DEF-P3-GLOBALVIEW：用户团队集解析（聚合列表端点共享）——
 /// 返回 (成员团队集, 持 `manage_code` 的团队集)。团队数个位数级，逐团队
-/// team_access 判定成本可接受（与单团队路由同源解析）。
+/// team_access 判定成本可接受（与单团队路由同源解析）。成员团队集经终态门
+/// （[`alive_member_teams`]，QA 补漏 D-1）——死租户团队不产生聚合可见臂。
 pub async fn member_and_manage_teams(
     state: &AppState,
     user: Uuid,
     manage_code: &str,
 ) -> util::AppResult<(Vec<Uuid>, Vec<Uuid>)> {
-    let memberships = db_entities::team_members::Entity::find()
-        .filter(db_entities::team_members::Column::UserId.eq(user))
-        .all(state.db.conn())
-        .await
-        .map_err(|e| util::AppError::Database(e.to_string()))?;
-    let member_teams: Vec<Uuid> = memberships.iter().map(|m| m.team_id).collect();
+    let member_teams = alive_member_teams(state, user).await?;
     let mut manage_teams = Vec::new();
     for team in &member_teams {
         if let Ok(Some(access)) = state.authz.team_access(user, *team).await
@@ -504,4 +507,42 @@ pub async fn member_and_manage_teams(
         }
     }
     Ok((member_teams, manage_teams))
+}
+
+/// 终态门（QA 补漏 D-1）：用户团队成员行 → 仅父租户存活（[`authz::tenant_is_alive`]
+/// 单一事实源，批③）的团队集。GLOBALVIEW 聚合列表（projects/providers/
+/// mcp_servers/skills/sessions）共用本门——死租户（status=0 或 archived_at 非空）
+/// 团队不产生聚合可见臂（行消失 = 列表面防探测口径，无新码）。团队→租户两跳
+/// 查询，团队数个位数级成本可忽略。
+pub async fn alive_member_teams(state: &AppState, user: Uuid) -> util::AppResult<Vec<Uuid>> {
+    let memberships = db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.eq(user))
+        .all(state.db.conn())
+        .await
+        .map_err(|e| util::AppError::Database(e.to_string()))?;
+    let team_ids: Vec<Uuid> = memberships.iter().map(|m| m.team_id).collect();
+    if team_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let teams = db_entities::teams::Entity::find()
+        .filter(db_entities::teams::Column::Id.is_in(team_ids))
+        .all(state.db.conn())
+        .await
+        .map_err(|e| util::AppError::Database(e.to_string()))?;
+    let tenant_ids: Vec<Uuid> = teams.iter().map(|t| t.tenant_id).collect();
+    let tenants = db_entities::tenants::Entity::find()
+        .filter(db_entities::tenants::Column::Id.is_in(tenant_ids))
+        .all(state.db.conn())
+        .await
+        .map_err(|e| util::AppError::Database(e.to_string()))?;
+    let alive: Vec<Uuid> = tenants
+        .into_iter()
+        .filter(authz::tenant_is_alive)
+        .map(|t| t.id)
+        .collect();
+    Ok(teams
+        .into_iter()
+        .filter(|t| alive.contains(&t.tenant_id))
+        .map(|t| t.id)
+        .collect())
 }

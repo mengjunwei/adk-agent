@@ -942,3 +942,136 @@ async fn viewer_editor_relation_preference() {
     or_panic(w.book.revoke(t, editor_id).await, "revoke 失败");
     assert!(w.session_relation(bob, res).await.is_none());
 }
+
+// ---------------------------------------------------------------------------
+// 批③验收缺陷回归（QA 格②③ D1/D2 判定层面）：租户终态（停用/软删）在授权簿
+// 整体出界——tenant_access / team_access / tenant_alive 三面同源
+// tenant_is_alive（与迁移 17 语义一致：status 1 启用 / 0 停用、archived_at 非空
+// = 已删）。
+// ---------------------------------------------------------------------------
+
+impl World {
+    /// 终态翻转夹具（停用/恢复/软删通用；与路由面落库形态一致——ActiveModel 直写）。
+    /// `users` = 受影响用户（与路由面 invalidate_tenant_users 的全员失效同语义——
+    /// 判定集缓存 30s TTL，不失效则旧放行/拒绝滞后半个窗口；本用例锁「翻转后
+    /// 判定即时」）。
+    async fn set_tenant_terminal(
+        &self,
+        tenant: Uuid,
+        disabled: bool,
+        archived: bool,
+        users: &[Uuid],
+    ) {
+        let t = db_entities::tenants::Entity::find_by_id(tenant)
+            .one(self.book.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查租户失败: {e}"))
+            .unwrap_or_else(|| panic!("租户 {tenant} 应存在"));
+        let mut am: db_entities::tenants::ActiveModel = t.into();
+        am.status = Set(if disabled { 0 } else { 1 });
+        am.archived_at = Set(archived.then_some(chrono::Utc::now()));
+        or_panic(am.update(self.book.conn()).await, "翻转租户终态失败");
+        for u in users {
+            or_panic(self.book.invalidate_user(*u).await, "缓存失效失败");
+        }
+    }
+}
+
+/// QA D1/D2 判定层面：停用（status=0）与软删（archived_at 非空）租户对成员
+/// 整体出界——租户作用域与团队作用域同时 None（团队视图不成为租户终态的旁路），
+/// 创建者锚与普通成员同判；恢复后回到界内；tenant_alive 直查面与两作用域判定
+/// 同源。
+#[tokio::test]
+async fn tenant_terminal_state_denies_tenant_and_team_scope() {
+    let w = World::new().await;
+    let member = w.user(w.tenant, false).await;
+    w.in_team(w.team, member, w.team_member_role).await;
+    let creator = w.user(w.tenant, false).await;
+    w.set_creator(w.tenant, creator).await;
+    // 存活基线：两臂（成员行 / 创建者锚）均在界
+    assert!(
+        or_panic(
+            w.book.tenant_access(member, w.tenant).await,
+            "tenant_access 失败"
+        )
+        .is_some(),
+        "存活租户成员在界"
+    );
+    assert!(
+        or_panic(w.book.team_access(member, w.team).await, "team_access 失败").is_some(),
+        "存活租户团队成员在界"
+    );
+    assert!(
+        or_panic(
+            w.book.tenant_access(creator, w.tenant).await,
+            "tenant_access 失败"
+        )
+        .is_some(),
+        "存活租户创建者锚在界"
+    );
+    assert!(
+        or_panic(w.book.tenant_alive(w.tenant).await, "tenant_alive 失败"),
+        "存活租户 tenant_alive=true"
+    );
+
+    // D1：停用 → 租户/团队两作用域出界（成员与创建者同判；失效面=两臂全体——
+    // 与路由面 invalidate_tenant_users 同语义）
+    w.set_tenant_terminal(w.tenant, true, false, &[member, creator])
+        .await;
+    assert!(
+        or_panic(
+            w.book.tenant_access(member, w.tenant).await,
+            "tenant_access 失败"
+        )
+        .is_none(),
+        "停用租户成员出界（租户作用域）"
+    );
+    assert!(
+        or_panic(w.book.team_access(member, w.team).await, "team_access 失败").is_none(),
+        "停用租户团队作用域一并出界（旁路面封死）"
+    );
+    assert!(
+        or_panic(
+            w.book.tenant_access(creator, w.tenant).await,
+            "tenant_access 失败"
+        )
+        .is_none(),
+        "停用租户创建者锚同出界"
+    );
+    assert!(
+        !or_panic(w.book.tenant_alive(w.tenant).await, "tenant_alive 失败"),
+        "停用租户 tenant_alive=false"
+    );
+
+    // 恢复 → 回界（停用/恢复数据通路双向）
+    w.set_tenant_terminal(w.tenant, false, false, &[member, creator])
+        .await;
+    assert!(
+        or_panic(
+            w.book.tenant_access(member, w.tenant).await,
+            "tenant_access 失败"
+        )
+        .is_some(),
+        "恢复后成员回界"
+    );
+
+    // D2：软删 → 两作用域出界（archived_at 终态与停用同判）
+    w.set_tenant_terminal(w.tenant, false, true, &[member, creator])
+        .await;
+    assert!(
+        or_panic(
+            w.book.tenant_access(member, w.tenant).await,
+            "tenant_access 失败"
+        )
+        .is_none(),
+        "已删租户成员出界（租户作用域）"
+    );
+    assert!(
+        or_panic(w.book.team_access(member, w.team).await, "team_access 失败").is_none(),
+        "已删租户团队作用域一并出界"
+    );
+    assert!(
+        !or_panic(w.book.tenant_alive(w.tenant).await, "tenant_alive 失败"),
+        "已删租户 tenant_alive=false"
+    );
+}

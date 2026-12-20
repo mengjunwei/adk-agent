@@ -291,7 +291,8 @@ async fn session_ctx_relations() {
 }
 
 /// 审计作用域单元格（§6.5）：TenantCtx 写请求把租户写入扩展，中间件在处理器
-/// 返回后读取落审计——租户操作记该租户、平台操作记 None（装配层映射 nil）。
+/// 返回后读取落审计——租户操作记该租户、平台操作记 nil 租户（QA 格③ P2-C：
+/// 中间件直出 Some(nil)，实库 audit_logs.tenant_id NOT NULL 可落行）。
 #[tokio::test]
 async fn audit_mw_records_team_tenant() {
     let mut org = http_api::test_support::minimal_org().await;
@@ -311,7 +312,7 @@ async fn audit_mw_records_team_tenant() {
     .await;
     assert_eq!(status, StatusCode::OK, "建团队 200：{body}");
 
-    // 平台域写（PlatformAdmin 无租户解析 → 单元格 None）
+    // 平台域写（PlatformAdmin 无租户解析 → 中间件兜底 nil 租户）
     let (status, body) = send(
         &app,
         Method::POST,
@@ -335,7 +336,9 @@ async fn audit_mw_records_team_tenant() {
             if e.resource_id == Some(org.tenant) && tenant_entry.is_none() {
                 tenant_entry = Some(e.clone());
             }
-            if e.tenant_id.is_none() && e.operation == "platform.create" && platform_entry.is_none()
+            if e.tenant_id == Some(uuid::Uuid::nil())
+                && e.operation == "platform.create"
+                && platform_entry.is_none()
             {
                 platform_entry = Some(e.clone());
             }
@@ -353,8 +356,104 @@ async fn audit_mw_records_team_tenant() {
     );
     assert_eq!(tenant_entry.operation, "tenants.create", "操作 = 域.动作");
     let platform_entry = platform_entry.unwrap_or_else(|| panic!("平台域写应落审计条目"));
-    assert!(
-        platform_entry.tenant_id.is_none(),
-        "平台操作无租户解析（装配层映射 nil）"
+    assert_eq!(
+        platform_entry.tenant_id,
+        Some(uuid::Uuid::nil()),
+        "平台操作记 nil 租户（QA 格③ P2-C 收口：中间件直出 nil，不再被 write 守卫拒收）"
     );
+}
+
+/// QA 格③ P2-C 回归：平台域与认证域**全动作链**审计落行——建/改/删租户与真实
+/// 登录均产生 nil 租户条目（operation=域.动作、user_id 回查到操作者），不再被
+/// write 守卫拒收后 `let _` 吞错。
+#[tokio::test]
+async fn audit_mw_platform_and_auth_writes_record_nil_tenant() {
+    let mut org = http_api::test_support::minimal_org().await;
+    let recorder = http_api::test_support::CollectingRecorder::new();
+    org.state.inject_audit(recorder.clone());
+    let app = http_api::build_router(org.state.clone());
+    let admin_token = sign_access_token(org.admin_user);
+
+    // 平台域三动作：建 → 改 → 删（靶租户经 API 建，非内置名，可删）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&admin_token),
+        Some(serde_json::json!({ "name": "audit-nil-target" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建靶租户 200：{body}");
+    let tid = body["data"]["id"].as_str().unwrap_or_default().to_string();
+    let detail_url = format!("/api/platform/tenants/{tid}");
+    let (status, body) = send(
+        &app,
+        Method::PATCH,
+        &detail_url,
+        Some(&admin_token),
+        Some(serde_json::json!({ "name": "audit-nil-renamed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "改名 200：{body}");
+    let (status, _) = send(&app, Method::DELETE, &detail_url, Some(&admin_token), None).await;
+    assert_eq!(status, StatusCode::OK, "软删 200");
+
+    // 认证域：真实登录（tester 平台管理员——终态登录门对平台管理员短路）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(serde_json::json!({ "username": "tester", "password": "pw123456" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "登录 200：{body}");
+
+    // 轮询至四条齐（platform.create/update/delete + auth.create）或超时
+    let want = [
+        "platform.create",
+        "platform.update",
+        "platform.delete",
+        "auth.create",
+    ];
+    let mut got: Vec<http_api::audit::AuditEntry> = Vec::new();
+    for _ in 0..60 {
+        got = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|e| want.contains(&e.operation.as_str()))
+            .collect();
+        if got.len() >= want.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for op in want {
+        let e = got.iter().find(|e| e.operation == op).unwrap_or_else(|| {
+            panic!(
+                "{op} 应落审计条目（QA P2-C：平台/认证域零记录即缺陷）：{:?}",
+                got.iter().map(|e| e.operation.clone()).collect::<Vec<_>>()
+            )
+        });
+        assert_eq!(
+            e.tenant_id,
+            Some(uuid::Uuid::nil()),
+            "{op} 记 nil 租户（audit_logs.tenant_id NOT NULL 由 nil 满足）"
+        );
+    }
+    // 操作者归属：platform.* 三笔经 Bearer 回查到 admin；auth.create（登录）请求
+    // 本身不带 Bearer——按匿名落行（resolve_user_id 契约：缺失 token 落 None，
+    // 审计仍记录匿名操作）
+    for op in ["platform.create", "platform.update", "platform.delete"] {
+        let e = got
+            .iter()
+            .find(|e| e.operation == op)
+            .unwrap_or_else(|| panic!("{op} 条目应已收集"));
+        assert_eq!(e.user_id, Some(org.admin_user), "{op} 操作者 = admin");
+    }
+    let login_entry = got
+        .iter()
+        .find(|e| e.operation == "auth.create")
+        .unwrap_or_else(|| panic!("auth.create 条目应已收集"));
+    assert_eq!(login_entry.user_id, None, "登录探针按匿名落行（无 Bearer）");
 }

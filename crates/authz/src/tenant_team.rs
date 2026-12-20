@@ -5,7 +5,7 @@
 //! - 每个写操作都在**落库之后**才对受影响用户失效权限集缓存（先提交后失效）。
 //! - 成员行是权限的唯一入口：分配的角色必须属于该租户，且层级（scope）与挂载位置一致。
 //! - 引用的租户 / 团队 / 角色 / 用户不存在或不在本租户 → `NotFound`（与越权同语义，防探测）；
-//!   违反保护规则 → `AppError::Org`（4701–4705）；入参不合法 → `AppError::Invalid`。
+//!   违反保护规则 → `AppError::Org`（4701–4707）；入参不合法 → `AppError::Invalid`。
 use super::{GrantsBook, db_err};
 use crate::perms::{self, PermKind, RoleScope};
 use chrono::{DateTime, Utc};
@@ -21,6 +21,11 @@ use uuid::Uuid;
 
 /// 每个租户的默认团队名（存量迁移回填同名；首个管理员的团队管理员身份落在这里）。
 pub const DEFAULT_TEAM_NAME: &str = "默认团队";
+
+/// 内置租户名锚（批③ QA 格④ P1-E/P1-F：内置租户保护）。admin-cli bootstrap 播种
+/// 的租户名（桌面配对播 `local` 不在保护面）；改名同名校验维护全局唯一，故名字
+/// 即身份锚。停用/删除在端点层显式拒绝（4706 BUILTIN_TENANT_PROTECTED）。
+pub const BUILTIN_TENANT_NAME: &str = "default";
 
 /// 每个团队的默认项目名（必选语义：会话永远有处可挂；迁移为存量团队播种同名行）。
 pub const DEFAULT_PROJECT_NAME: &str = "默认项目";
@@ -184,6 +189,95 @@ impl TenantTeamService {
             .all(self.db.conn())
             .await
             .map_err(db_err)
+    }
+
+    /// 登录终态门（批③ QA 格②③ P1-A/P2-B）：用户是否仍有「存活」租户可入。
+    /// 存活 = status=1 且未软删（[`super::tenant_is_alive`]，与迁移 17 语义一致）。
+    /// 两条入臂与判定层 `load_tenant` 同源：① created_by 锚（创建者恒租户管理员，
+    /// 覆盖无团队成员行的自举特例）；② 团队成员行 → 未归档团队 → 存活租户。
+    /// 平台管理员不走本判定（登录路由先查 is_platform_admin 短路）。
+    pub async fn has_alive_tenancy(&self, user_id: Uuid) -> AppResult<bool> {
+        let creator_alive = db_entities::tenants::Entity::find()
+            .filter(db_entities::tenants::Column::CreatedBy.eq(user_id))
+            .filter(db_entities::tenants::Column::Status.eq(1))
+            .filter(db_entities::tenants::Column::ArchivedAt.is_null())
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .is_some();
+        if creator_alive {
+            return Ok(true);
+        }
+        let member_team_ids: Vec<Uuid> = db_entities::team_members::Entity::find()
+            .filter(db_entities::team_members::Column::UserId.eq(user_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|m| m.team_id)
+            .collect();
+        if member_team_ids.is_empty() {
+            return Ok(false);
+        }
+        let tenant_ids: HashSet<Uuid> = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::Id.is_in(member_team_ids))
+            .filter(db_entities::teams::Column::ArchivedAt.is_null())
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|t| t.tenant_id)
+            .collect();
+        if tenant_ids.is_empty() {
+            return Ok(false);
+        }
+        Ok(db_entities::tenants::Entity::find()
+            .filter(db_entities::tenants::Column::Id.is_in(tenant_ids))
+            .filter(db_entities::tenants::Column::Status.eq(1))
+            .filter(db_entities::tenants::Column::ArchivedAt.is_null())
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .is_some())
+    }
+
+    /// 终态翻转后的判定缓存即时失效（停用/恢复/软删共用；QA 格②③ P1-A/P2-B 的
+    /// 即时性面——判定集缓存 30s TTL，不失效则成员侧拒绝/恢复滞后半个 TTL 窗口）。
+    /// 覆盖租户全员（团队成员行并集）+ 创建者锚。先提交后失效惯例——调用方须在
+    /// 落库之后调用。
+    pub async fn invalidate_tenant_users(&self, tenant_id: Uuid) -> AppResult<()> {
+        let team_ids: Vec<Uuid> = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tenant_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let mut users: HashSet<Uuid> = if team_ids.is_empty() {
+            HashSet::new()
+        } else {
+            db_entities::team_members::Entity::find()
+                .filter(db_entities::team_members::Column::TeamId.is_in(team_ids))
+                .all(self.db.conn())
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .map(|m| m.user_id)
+                .collect()
+        };
+        if let Some(t) = db_entities::tenants::Entity::find_by_id(tenant_id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            && let Some(creator) = t.created_by
+        {
+            users.insert(creator);
+        }
+        for u in users {
+            self.book.invalidate_user(u).await?;
+        }
+        Ok(())
     }
 
     /// 租户的默认团队；不存在则按需补建（迁移只为已有成员的租户建过）。补建需要一个
