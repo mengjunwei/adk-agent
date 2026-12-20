@@ -13,7 +13,7 @@ pub struct Model {
     pub token_hash: Vec<u8>,
     pub last_used_at: Option<DateTimeUtc>,
     pub expires_at: Option<DateTimeUtc>,
-    pub revoked_at: Option<DateTimeUtc>, // 撤销即软删语义（网关外按域逻辑过滤）
+    pub revoked_at: Option<DateTimeUtc>, // 撤销即失效语义（网关外按域逻辑过滤；非删除）
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

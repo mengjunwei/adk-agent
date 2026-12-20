@@ -301,7 +301,7 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             get(routes::team::list_team_roles),
         )
         // 项目域（P2 批 2）：团队内项目分组容器——列表/详情 project:read，
-        // 新建/修改/归档 project:manage（归档 = 软删）
+        // 新建/修改/删除 project:manage（删除 = 硬删）
         .route("/api/projects", get(routes::projects::list_aggregate))
         .route(
             "/api/teams/{team_id}/projects",

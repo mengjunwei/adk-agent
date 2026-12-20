@@ -212,7 +212,6 @@ async fn insert_tenant(conn: &DatabaseConnection) -> (Uuid, Uuid) {
             name: Set(format!("t-{id}")),
             brand_ref: Set(None),
             status: Set(1),
-            archived_at: Set(None),
             created_at: Set(chrono::Utc::now()),
         }
         .insert(conn)
@@ -230,12 +229,10 @@ async fn insert_user(conn: &DatabaseConnection, _tenant: Uuid, is_platform_admin
         db_entities::users::ActiveModel {
             id: Set(id),
             username: Set(Some(format!("u-{id}"))),
-            deleted_username: Set(None),
             password_hash: Set("x".into()),
             display_name: Set(format!("User {id}")),
             is_platform_admin: Set(is_platform_admin),
             created_at: Set(chrono::Utc::now()),
-            deleted_at: Set(None),
             disabled_at: Set(None),
         }
         .insert(conn)
@@ -944,24 +941,17 @@ async fn viewer_editor_relation_preference() {
 }
 
 // ---------------------------------------------------------------------------
-// 批③验收缺陷回归（QA 格②③ D1/D2 判定层面）：租户终态（停用/软删）在授权簿
-// 整体出界——tenant_access / team_access / tenant_alive 三面同源
-// tenant_is_alive（与迁移 17 语义一致：status 1 启用 / 0 停用、archived_at 非空
-// = 已删）。
+// 批③验收缺陷回归（QA 格②③ D1/D2 判定层面）：租户终态在授权簿整体出界——
+// tenant_access / team_access / tenant_alive 三面同源 tenant_is_alive（硬删裁定
+// 修订：存活 = status 1 启用 / 0 停用；已删租户行级消失，D2 用例改走物理删行）。
 // ---------------------------------------------------------------------------
 
 impl World {
-    /// 终态翻转夹具（停用/恢复/软删通用；与路由面落库形态一致——ActiveModel 直写）。
+    /// 停用/恢复翻转夹具（ActiveModel 直写，与路由面落库形态一致）。
     /// `users` = 受影响用户（与路由面 invalidate_tenant_users 的全员失效同语义——
     /// 判定集缓存 30s TTL，不失效则旧放行/拒绝滞后半个窗口；本用例锁「翻转后
     /// 判定即时」）。
-    async fn set_tenant_terminal(
-        &self,
-        tenant: Uuid,
-        disabled: bool,
-        archived: bool,
-        users: &[Uuid],
-    ) {
+    async fn set_tenant_disabled(&self, tenant: Uuid, disabled: bool, users: &[Uuid]) {
         let t = db_entities::tenants::Entity::find_by_id(tenant)
             .one(self.book.conn())
             .await
@@ -969,18 +959,51 @@ impl World {
             .unwrap_or_else(|| panic!("租户 {tenant} 应存在"));
         let mut am: db_entities::tenants::ActiveModel = t.into();
         am.status = Set(if disabled { 0 } else { 1 });
-        am.archived_at = Set(archived.then_some(chrono::Utc::now()));
         or_panic(am.update(self.book.conn()).await, "翻转租户终态失败");
+        for u in users {
+            or_panic(self.book.invalidate_user(*u).await, "缓存失效失败");
+        }
+    }
+
+    /// 硬删夹具（硬删裁定后「已删」= 行级消失；按 TenantTeamService::delete_tenant
+    /// 的子表先行拓扑模拟——成员行/团队随租户行级消失，判定天然出界）。
+    /// `users` 语义同上。
+    async fn hard_delete_tenant(&self, tenant: Uuid, users: &[Uuid]) {
+        db_entities::team_members::Entity::delete_many()
+            .filter(
+                db_entities::team_members::Column::TeamId.is_in(
+                    db_entities::teams::Entity::find()
+                        .filter(db_entities::teams::Column::TenantId.eq(tenant))
+                        .all(self.book.conn())
+                        .await
+                        .unwrap_or_else(|e| panic!("查团队失败: {e}"))
+                        .into_iter()
+                        .map(|t| t.id)
+                        .collect::<Vec<_>>(),
+                ),
+            )
+            .exec(self.book.conn())
+            .await
+            .unwrap_or_else(|e| panic!("删成员行失败: {e}"));
+        db_entities::teams::Entity::delete_many()
+            .filter(db_entities::teams::Column::TenantId.eq(tenant))
+            .exec(self.book.conn())
+            .await
+            .unwrap_or_else(|e| panic!("删团队失败: {e}"));
+        db_entities::tenants::Entity::delete_by_id(tenant)
+            .exec(self.book.conn())
+            .await
+            .unwrap_or_else(|e| panic!("删租户失败: {e}"));
         for u in users {
             or_panic(self.book.invalidate_user(*u).await, "缓存失效失败");
         }
     }
 }
 
-/// QA D1/D2 判定层面：停用（status=0）与软删（archived_at 非空）租户对成员
-/// 整体出界——租户作用域与团队作用域同时 None（团队视图不成为租户终态的旁路），
-/// 创建者锚与普通成员同判；恢复后回到界内；tenant_alive 直查面与两作用域判定
-/// 同源。
+/// QA D1/D2 判定层面：停用（status=0）租户与已删租户（硬删裁定后 = 行级消失）
+/// 对成员整体出界——停用行在、判定 None；已删行无、租户作用域与团队作用域同时
+/// None（团队视图不成为租户终态的旁路），创建者锚与普通成员同判；恢复后回到
+/// 界内；tenant_alive 直查面与两作用域判定同源。
 #[tokio::test]
 async fn tenant_terminal_state_denies_tenant_and_team_scope() {
     let w = World::new().await;
@@ -1016,7 +1039,7 @@ async fn tenant_terminal_state_denies_tenant_and_team_scope() {
 
     // D1：停用 → 租户/团队两作用域出界（成员与创建者同判；失效面=两臂全体——
     // 与路由面 invalidate_tenant_users 同语义）
-    w.set_tenant_terminal(w.tenant, true, false, &[member, creator])
+    w.set_tenant_disabled(w.tenant, true, &[member, creator])
         .await;
     assert!(
         or_panic(
@@ -1044,7 +1067,7 @@ async fn tenant_terminal_state_denies_tenant_and_team_scope() {
     );
 
     // 恢复 → 回界（停用/恢复数据通路双向）
-    w.set_tenant_terminal(w.tenant, false, false, &[member, creator])
+    w.set_tenant_disabled(w.tenant, false, &[member, creator])
         .await;
     assert!(
         or_panic(
@@ -1055,9 +1078,8 @@ async fn tenant_terminal_state_denies_tenant_and_team_scope() {
         "恢复后成员回界"
     );
 
-    // D2：软删 → 两作用域出界（archived_at 终态与停用同判）
-    w.set_tenant_terminal(w.tenant, false, true, &[member, creator])
-        .await;
+    // D2：硬删 → 两作用域出界（行级消失：租户行/成员行随删，判定与不存在同语义）
+    w.hard_delete_tenant(w.tenant, &[member, creator]).await;
     assert!(
         or_panic(
             w.book.tenant_access(member, w.tenant).await,

@@ -287,8 +287,8 @@ async fn seed_tenant_user(db: &db_core::Database) {
         // 默认项目行（sessions.project_id 必选语义挂点兜底）
         (
             "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
-             archived_at, created_at, updated_at) \
-             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+             created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(uid(PROJECT))),
                 sea_orm::Value::Uuid(Some(tenant)),

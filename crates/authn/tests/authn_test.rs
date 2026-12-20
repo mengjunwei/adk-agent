@@ -3,7 +3,7 @@
 //! 测试全程离线（无 OIDC 网络）；夹具用内存 SQLite + 编译期迁移。
 use authn::{ACCESS_TTL_SECS, AccountPatch, AuthService};
 use db_core::Database;
-use sea_orm::ActiveModelTrait;
+use sea_orm::{ActiveModelTrait, EntityTrait};
 use util_crypto::jwt::JwtIssuer;
 use util_crypto::password::hash_password;
 use uuid::Uuid;
@@ -28,7 +28,6 @@ async fn setup() -> (AuthService, db_core::Database, Uuid, Uuid) {
         created_at: sea_orm::Set(chrono::Utc::now()),
 
         status: sea_orm::Set(1),
-        archived_at: sea_orm::Set(None),
     }
     .insert(db.conn())
     .await
@@ -37,12 +36,10 @@ async fn setup() -> (AuthService, db_core::Database, Uuid, Uuid) {
     db_entities::users::ActiveModel {
         id: sea_orm::Set(user),
         username: sea_orm::Set(Some("alice".into())),
-        deleted_username: sea_orm::Set(None),
         password_hash: sea_orm::Set(hash),
         display_name: sea_orm::Set("Alice".into()),
         is_platform_admin: sea_orm::Set(false),
         created_at: sea_orm::Set(chrono::Utc::now()),
-        deleted_at: sea_orm::Set(None),
         disabled_at: sea_orm::Set(None),
     }
     .insert(db.conn())
@@ -240,7 +237,7 @@ async fn pairing_code_single_use_and_binds_active_user() {
 }
 
 /// 账号管理接口：create_account_on / find_active_by_username / update_account
-/// 改密生效 / soft_delete_account / platform_admin_count。
+/// 改密生效 / delete_account（硬删）/ platform_admin_count。
 #[tokio::test]
 async fn account_management_roundtrip() {
     let (svc, db, _, _) = setup().await;
@@ -275,22 +272,33 @@ async fn account_management_roundtrip() {
     .unwrap_or_else(|e| panic!("改密失败: {e}"));
     assert!(svc.login("bob", "bob-pw-123").await.is_err(), "旧密码拒");
     assert!(svc.login("bob", "new-pw-456").await.is_ok(), "新密码过");
-    // 软删后：login 拒、find_active 查无、计数回落
-    svc.soft_delete_account(uid)
+    // 硬删后：login 拒、按名查无（行级消失）、计数回落、同名可复用（软删机制退役）
+    svc.delete_account(uid)
         .await
-        .unwrap_or_else(|e| panic!("软删失败: {e}"));
-    assert!(svc.login("bob", "new-pw-456").await.is_err(), "软删后拒登");
+        .unwrap_or_else(|e| panic!("硬删失败: {e}"));
+    assert!(svc.login("bob", "new-pw-456").await.is_err(), "删除后拒登");
     assert!(
         svc.find_active_by_username("bob")
             .await
             .unwrap_or_else(|e| panic!("查名失败: {e}"))
             .is_none(),
-        "软删后按名查无"
+        "删除后按名查无"
     );
-    // 列表不含软删行
+    // 列表不含已删行
     let accounts = svc
         .list_accounts(None, 100)
         .await
         .unwrap_or_else(|e| panic!("列表失败: {e}"));
-    assert!(accounts.iter().all(|a| a.id != uid), "软删行不进列表");
+    assert!(accounts.iter().all(|a| a.id != uid), "已删行不进列表");
+    // 硬删语义：行级消失（DB 无行）且 username 释放——同名可再建（软删的
+    // deleted_username 占名让位随删）
+    let row = db_entities::users::Entity::find_by_id(uid)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查行失败: {e}"));
+    assert!(row.is_none(), "删除后 DB 无行（硬删）");
+    let re = svc
+        .create_account_on(db.conn(), "bob", "again-pw-789", Some("Bob"), false)
+        .await;
+    assert!(re.is_ok(), "同名可复用（唯一键无残留占名）");
 }

@@ -95,7 +95,6 @@ async fn insert_session(conn: &DatabaseConnection, tenant: Uuid, owner: Uuid) ->
         last_active_at: Set(now),
         created_at: Set(now),
         updated_at: Set(now),
-        archived_at: Set(None),
     };
     row.insert(conn)
         .await
@@ -116,8 +115,6 @@ async fn insert_foreign_tenant_user(conn: &DatabaseConnection) -> Uuid {
         created_at: Set(now),
 
         status: Set(1),
-
-        archived_at: Set(None),
     };
     t.insert(conn)
         .await
@@ -125,12 +122,10 @@ async fn insert_foreign_tenant_user(conn: &DatabaseConnection) -> Uuid {
     let u = db_entities::users::ActiveModel {
         id: Set(user),
         username: Set(Some("foreign-user".into())),
-        deleted_username: Set(None),
         password_hash: Set(util_crypto::password::hash_password("pw123456").unwrap_or_default()),
         display_name: Set("外租户用户".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     };
     u.insert(conn)

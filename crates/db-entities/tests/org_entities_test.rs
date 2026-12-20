@@ -25,8 +25,6 @@ async fn seed_tenant_user(db: &db_core::Database) -> (Uuid, Uuid) {
         created_at: Set(chrono::Utc::now()),
 
         status: Set(1),
-
-        archived_at: Set(None),
     }
     .insert(db.conn())
     .await
@@ -34,12 +32,10 @@ async fn seed_tenant_user(db: &db_core::Database) -> (Uuid, Uuid) {
     db_entities::users::ActiveModel {
         id: Set(user),
         username: Set(Some("alice".into())),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("Alice".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
@@ -61,7 +57,7 @@ async fn org_entities_roundtrip() {
         name: Set("平台组".into()),
         created_by: Set(user),
         created_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
+        archived_at: Set(None), // 归档/恢复特性（非删除语义）——teams 列保留
     }
     .insert(db.conn())
     .await
@@ -75,7 +71,6 @@ async fn org_entities_roundtrip() {
         name: Set("默认项目".into()),
         description: Set(None),
         created_by: Set(user),
-        archived_at: Set(None),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
     }
@@ -91,7 +86,6 @@ async fn org_entities_roundtrip() {
         (got.name.as_str(), got.tenant_id, got.created_by),
         ("平台组", tenant, user)
     );
-    assert!(got.archived_at.is_none());
 
     // roles 新列
     let role = Uuid::now_v7();
@@ -188,7 +182,6 @@ async fn org_entities_roundtrip() {
         last_active_at: Set(now),
         created_at: Set(now),
         updated_at: Set(now),
-        archived_at: Set(None),
         team_id: Set(team),
         visibility: Set(2),
         project_id: Set(project),

@@ -34,7 +34,4 @@ impl TenantScoped for Entity {
     fn tenant_column() -> Column {
         Column::TenantId
     }
-    fn soft_delete_column() -> Option<Column> {
-        None // append-only：TTL 走分区维护任务
-    }
 }

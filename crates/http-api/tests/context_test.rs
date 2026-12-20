@@ -396,7 +396,7 @@ async fn audit_mw_platform_and_auth_writes_record_nil_tenant() {
     .await;
     assert_eq!(status, StatusCode::OK, "改名 200：{body}");
     let (status, _) = send(&app, Method::DELETE, &detail_url, Some(&admin_token), None).await;
-    assert_eq!(status, StatusCode::OK, "软删 200");
+    assert_eq!(status, StatusCode::OK, "删除 200");
 
     // 认证域：真实登录（tester 平台管理员——终态登录门对平台管理员短路）
     let (status, body) = send(

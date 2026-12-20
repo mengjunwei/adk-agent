@@ -972,3 +972,74 @@ async fn create_user_onboards_into_first_tenant_and_directory() {
         "候选源含全局新账号：q 目录 {names:?}；全目录 code={code_all} 名单 {names_all:?}"
     );
 }
+
+/// 账号删除硬删语义（2026-12-20 owner 裁定）：DELETE /api/platform/users/{id} 后
+/// 行级消失——登录拒（2003 统一文案防探测）、平台账号列表不含、同名可复用（软删
+/// 时代的 deleted_username 占名让位随删）。
+#[tokio::test]
+async fn delete_user_hard_deletes_account_and_frees_username() {
+    let (app, _tenant, _) = app().await;
+    let t = login_token(&app).await;
+    let uname = format!("hd-user-{}", uuid::Uuid::now_v7().simple());
+    let mk = |u: &str| {
+        r#"{"username":"__U__","password":"pw123456","displayName":"HD"}"#.replace("__U__", u)
+    };
+    let resp = send(
+        &app,
+        json_req(Method::POST, "/api/platform/users", Some(&t), mk(&uname)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "建号 200");
+    let json = body_json(resp, 65536).await;
+    let uid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+
+    // 删除
+    let resp = send(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/platform/users/{uid}"),
+            Some(&t),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "删除 200");
+
+    // 登录拒（行级消失 = 用户不存在——认证面统一文案 401/2003 段防探测）
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            r#"{"username":"__U__","password":"pw123456"}"#.replace("__U__", &uname),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "已删账号登录拒 401");
+
+    // 列表不含
+    let resp = send(
+        &app,
+        empty_req(Method::GET, "/api/platform/users", Some(&t)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp, 1024 * 1024).await;
+    assert!(
+        !json["data"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .any(|u| u["id"].as_str() == Some(uid.as_str())),
+        "已删账号不进列表：{json}"
+    );
+
+    // 同名可复用（username 唯一键无残留占名）
+    let resp = send(
+        &app,
+        json_req(Method::POST, "/api/platform/users", Some(&t), mk(&uname)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "同名可复用：建号 200");
+}

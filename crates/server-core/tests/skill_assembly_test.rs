@@ -106,8 +106,6 @@ async fn seed_tenant(db: &db_core::Database) -> Uuid {
         created_at: Set(chrono::Utc::now()),
 
         status: Set(1),
-
-        archived_at: Set(None),
     };
     row.insert(db.conn())
         .await
@@ -124,7 +122,6 @@ async fn seed_org(db: &db_core::Database) -> (Uuid, Uuid, Uuid) {
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         status: Set(1),
-        archived_at: Set(None),
         created_by: Set(None),
         name: Set(format!("skill-asm-t-{tenant}")),
         brand_ref: Set(None),
@@ -136,12 +133,10 @@ async fn seed_org(db: &db_core::Database) -> (Uuid, Uuid, Uuid) {
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some(format!("skill-asm-u-{owner}"))),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("skill-asm-owner".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())

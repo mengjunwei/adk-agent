@@ -44,13 +44,13 @@ async fn seed_session_with_policy(db: &db_core::Database, policy: Option<&str>) 
             "INSERT INTO tenants (id, name, brand_ref, created_by, created_at) VALUES (X'{tid}', 'p-t', NULL, NULL, '{now}')"
         ),
         format!(
-            "INSERT INTO users (id, username, deleted_username, password_hash, display_name, is_platform_admin, created_at, deleted_at, disabled_at) VALUES (X'{uid}', 'p-owner', NULL, 'x', 'p', 0, '{now}', NULL, NULL)"
+            "INSERT INTO users (id, username, password_hash, display_name, is_platform_admin, created_at, disabled_at) VALUES (X'{uid}', 'p-owner', 'x', 'p', 0, '{now}', NULL)"
         ),
         format!(
             "INSERT INTO teams (id, tenant_id, name, created_by, created_at, archived_at) VALUES (X'{team}', X'{tid}', 'p-team', X'{uid}', '{now}', NULL)"
         ),
         format!(
-            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, archived_at, created_at, updated_at) VALUES (X'{proj}', X'{tid}', X'{team}', 'p-proj', NULL, X'{uid}', NULL, '{now}', '{now}')"
+            "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, created_at, updated_at) VALUES (X'{proj}', X'{tid}', X'{team}', 'p-proj', NULL, X'{uid}', '{now}', '{now}')"
         ),
         format!(
             "INSERT INTO llm_providers (id, tenant_id, team_id, name, protocol, base_url, api_key_enc, key_suffix, enabled, owner_user_id) VALUES (X'{prov}', X'{tid}', X'{team}', 'p-prov', 1, 'https://example.invalid', NULL, NULL, 1, X'{uid}')"

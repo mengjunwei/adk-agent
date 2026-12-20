@@ -1,5 +1,4 @@
 //! 模型/工具安全/审计/集群域实体元数据锚定。
-use db_core::TenantScoped;
 use db_entities::{audit_logs, llm_models, mcp_servers, session_assignments};
 use sea_orm::EntityName;
 
@@ -21,8 +20,7 @@ fn model_tool_cluster_table_names_are_stable() {
 #[test]
 fn cluster_coordinator_tables_skip_tenant_scope() {
     // 集群协调表组（adk_leases/nodes/session_assignments）是全局视角数据，无 tenant_id、
-    // 不实现 TenantScoped——软删元数据断言不可达（编译期保证），此处锚定审计表元数据。
-    assert!(<audit_logs::Entity as TenantScoped>::soft_delete_column().is_none());
-    // mcp_servers 有软删语义吗：无（enabled 布尔管理启用态），锚定 None
-    assert!(<mcp_servers::Entity as TenantScoped>::soft_delete_column().is_none());
+    // 不实现 TenantScoped——租户元数据断言不可达（编译期保证）。软删机制已退役
+    // （2026-12-20 硬删裁定）：TenantScoped 仅剩 tenant_column，本测试锚定审计表
+    // 表名稳定性即可（上测）。
 }

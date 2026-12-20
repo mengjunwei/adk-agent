@@ -1,6 +1,6 @@
 //! goals 五态表（goal 无人值守；迁移建 UNIQUE(tenant_id, session_id) 单会话单 goal）。
 //! 状态机 CASE 语义在 goal 域 crate；本实体只落结构与租户作用域。
-//! 无软删列——goal 删除走会话级联（FK ON DELETE CASCADE）；无租约列（D9：
+//! 无独立删除语义——goal 删除走会话级联（FK ON DELETE CASCADE）；无租约列（D9：
 //! 认领下沉 adk_runs 租约，run_seq 是续跑轮序号非租约语义）。
 use db_core::TenantScoped;
 use sea_orm::entity::prelude::*;
@@ -54,9 +54,5 @@ impl ActiveModelBehavior for ActiveModel {}
 impl TenantScoped for Entity {
     fn tenant_column() -> Column {
         Column::TenantId
-    }
-    // 无软删列：goal 随会话删除级联消亡
-    fn soft_delete_column() -> Option<Column> {
-        None
     }
 }

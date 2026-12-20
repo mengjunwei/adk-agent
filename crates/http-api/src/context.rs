@@ -275,7 +275,7 @@ impl SessionCtx {
 }
 
 /// 一次读会话行 → 团队权限集 → 属主 / 授权关系（spec §5.1 会话路由统一入口）。
-/// 会话不存在 / 已归档 → 404（防探测合并——不区分归属）。
+/// 会话不存在 → 404（防探测合并——不区分归属；删除即行级消失，硬删裁定后无归档态）。
 pub async fn load_session_ctx(
     state: &AppState,
     principal: &authn::AuthPrincipal,
@@ -286,10 +286,10 @@ pub async fn load_session_ctx(
         .await
         .map_err(crate::routes::db_err)?
         .ok_or(util::AppError::NotFound)?;
-    // 终态门（批③ QA 格②③ P1-A/P2-B）：所属租户停用/软删 → 会话整体不可达
+    // 终态门（批③ QA 格②③ P1-A/P2-B）：所属租户停用 → 会话整体不可达
     // （owner 与授权 viewer/editor 一律不再放行；授权簿 tenant_alive 单一事实源，
-    // 不存在/终态同 404 防探测——与归档团队同口径）。本漏斗覆盖 sessions/run/
-    // goals/sharing/subagents 全部会话域端点。
+    // 不存在/终态同 404 防探测——与归档团队同口径。已删租户行级消失，不经本分支）。
+    // 本漏斗覆盖 sessions/run/goals/sharing/subagents 全部会话域端点。
     if !state.authz.tenant_alive(row.tenant_id).await? {
         return Err(util::AppError::NotFound);
     }
@@ -510,10 +510,10 @@ pub async fn member_and_manage_teams(
 }
 
 /// 终态门（QA 补漏 D-1）：用户团队成员行 → 仅父租户存活（[`authz::tenant_is_alive`]
-/// 单一事实源，批③）的团队集。GLOBALVIEW 聚合列表（projects/providers/
-/// mcp_servers/skills/sessions）共用本门——死租户（status=0 或 archived_at 非空）
-/// 团队不产生聚合可见臂（行消失 = 列表面防探测口径，无新码）。团队→租户两跳
-/// 查询，团队数个位数级成本可忽略。
+/// 单一事实源）的团队集。GLOBALVIEW 聚合列表（projects/providers/
+/// mcp_servers/skills/sessions）共用本门——死租户（status=0 停用；已删租户行级
+/// 消失，团队随清）团队不产生聚合可见臂（行消失 = 列表面防探测口径，无新码）。
+/// 团队→租户两跳查询，团队数个位数级成本可忽略。
 pub async fn alive_member_teams(state: &AppState, user: Uuid) -> util::AppResult<Vec<Uuid>> {
     let memberships = db_entities::team_members::Entity::find()
         .filter(db_entities::team_members::Column::UserId.eq(user))

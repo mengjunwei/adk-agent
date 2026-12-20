@@ -13,11 +13,11 @@ use crate::Database;
 
 /// 实体声明的租户作用域元数据（db-entities 每个业务实体实现一次；
 /// 无 tenant_id 的纯关联表经上级表 join 过滤，不实现本 trait）。
+/// 软删过滤列机制已退役（2026-12-20 owner 裁定：全平台删除一律硬删）——
+/// 删除即行级删除，网关不再有软删视图/过滤分支。
 pub trait TenantScoped: EntityTrait {
     /// tenant_id 列（规范 4：显式列，兼作 L3 分片键）
     fn tenant_column() -> Self::Column;
-    /// 软删过滤列（None = 表无软删语义）
-    fn soft_delete_column() -> Option<Self::Column>;
 }
 
 /// 租户作用域网关：所有实体访问的统一入口。
@@ -42,33 +42,24 @@ impl TenantScope<'_> {
         TenantScope { db, tenant_id }
     }
 
-    /// 查询入口：注入 tenant_id 等值 + 软删 is_null；返回 Select 供域层
+    /// 查询入口：注入 tenant_id 等值；返回 Select 供域层
     /// 链式 order_by/paginate/filter（附加过滤仍是普通条件，不破坏注入）。
     pub fn find<E: TenantScoped>(&self) -> Select<E> {
-        let mut q = E::find().filter(E::tenant_column().eq(self.tenant_id));
-        if let Some(col) = E::soft_delete_column() {
-            q = q.filter(col.is_null());
-        }
-        q
-    }
-
-    /// 回收站视图：仅 tenant 注入，不过滤软删行。
-    pub fn find_including_deleted<E: TenantScoped>(&self) -> Select<E> {
         E::find().filter(E::tenant_column().eq(self.tenant_id))
     }
 
-    /// 主键点查（tenant + id + 软删），走读池；跨租户命中返回 None（防探测合并）。
+    /// 主键点查（tenant + id），走读池；跨租户命中返回 None（防探测合并）。
     /// 泛型约束要求主键值为 Uuid（规范 2：全表 UUIDv7 主键，不含复合主键关联表）。
     pub async fn find_by_id<E>(&self, id: Uuid) -> AppResult<Option<E::Model>>
     where
         E: TenantScoped,
         <E::PrimaryKey as PrimaryKeyTrait>::ValueType: From<Uuid>,
     {
-        let mut q = E::find_by_id(id).filter(E::tenant_column().eq(self.tenant_id));
-        if let Some(col) = E::soft_delete_column() {
-            q = q.filter(col.is_null());
-        }
-        q.one(self.db.read_conn()).await.map_err(db_err)
+        E::find_by_id(id)
+            .filter(E::tenant_column().eq(self.tenant_id))
+            .one(self.db.read_conn())
+            .await
+            .map_err(db_err)
     }
 
     /// 插入（走写池）。tenant_id 的一致性由实体 ActiveModel 构造方保证

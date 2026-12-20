@@ -109,8 +109,6 @@ async fn seed_tenant(db: &db_core::Database) -> Uuid {
         created_at: Set(chrono::Utc::now()),
 
         status: Set(1),
-
-        archived_at: Set(None),
     };
     row.insert(db.conn())
         .await
@@ -132,12 +130,10 @@ async fn seed_default_model(db: &db_core::Database, tenant: Uuid, master: &[u8; 
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some(format!("goal-asm-u-{owner}"))),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("goal-asm-owner".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
@@ -366,8 +362,8 @@ async fn goal_enabled_worker_drains_enqueued_run() {
         // 默认项目行（sessions.project_id 必选语义挂点兜底）
         (
             "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
-             archived_at, created_at, updated_at) \
-             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+             created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
                 sea_orm::Value::Uuid(Some(tenant)),
@@ -669,8 +665,8 @@ async fn two_workers_claim_concurrently_single_winner() {
         ),
         (
             "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
-             archived_at, created_at, updated_at) \
-             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+             created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
                 sea_orm::Value::Uuid(Some(tenant)),
@@ -992,8 +988,8 @@ async fn goal_unattended_run_forwards_tool_events_to_bus() {
         ),
         (
             "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
-             archived_at, created_at, updated_at) \
-             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+             created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
                 sea_orm::Value::Uuid(Some(tenant)),

@@ -44,7 +44,6 @@ async fn seed_session(db: &db_core::Database) -> util::AppResult<uuid::Uuid> {
         last_active_at: Set(chrono::Utc::now()),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
     }
     .insert(db.conn())
     .await

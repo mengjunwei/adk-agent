@@ -32,7 +32,4 @@ impl TenantScoped for Entity {
     fn tenant_column() -> Column {
         Column::TenantId
     }
-    fn soft_delete_column() -> Option<Column> {
-        None
-    }
 }

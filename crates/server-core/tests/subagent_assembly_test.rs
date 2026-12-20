@@ -106,8 +106,8 @@ async fn seed_tenant_owner(db: &db_core::Database, tenant: Uuid, owner: Uuid) {
         ),
         (
             "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
-             archived_at, created_at, updated_at) \
-             VALUES (?, ?, ?, '默认项目', NULL, ?, NULL, ?, ?)",
+             created_at, updated_at) \
+             VALUES (?, ?, ?, '默认项目', NULL, ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
                 sea_orm::Value::Uuid(Some(tenant)),

@@ -145,7 +145,6 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
         name: sea_orm::Set("默认项目".into()),
         description: sea_orm::Set(None),
         created_by: sea_orm::Set(owner),
-        archived_at: sea_orm::Set(None),
         created_at: sea_orm::Set(now),
         updated_at: sea_orm::Set(now),
     }
@@ -187,7 +186,6 @@ async fn store_with_session_mounts_and_delete_roundtrips() {
         last_active_at: sea_orm::Set(chrono::Utc::now()),
         created_at: sea_orm::Set(chrono::Utc::now()),
         updated_at: sea_orm::Set(chrono::Utc::now()),
-        archived_at: sea_orm::Set(None),
     }
     .insert(db.conn())
     .await

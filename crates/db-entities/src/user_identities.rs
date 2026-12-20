@@ -21,4 +21,4 @@ pub struct Model {
 pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
-// 白名单表：无 tenant_id、无软删——不实现 TenantScoped（经 user_id join 上级表过滤）
+// 白名单表：无 tenant_id——不实现 TenantScoped（经 user_id join 上级表过滤）

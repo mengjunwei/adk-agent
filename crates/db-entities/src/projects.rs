@@ -1,6 +1,7 @@
 //! projects 表实体（P2 项目域批 1，owner 需求「项目挂在团队下，会话/任务新建选项目」）：
 //! 团队内的项目分组容器。UNIQUE(team_id, name) 在迁移建——同团队名唯一、跨团队同名
-//! 天然隔离（owner 隔离要求在存储层的延续）；归档 = archived_at 软删（V1 无硬删）。
+//! 天然隔离（owner 隔离要求在存储层的延续）。删除 = 硬删（2026-12-20 owner 裁定：
+//! 全平台删除一律硬删——绑定会话先移团队默认项目再删行，无归档态）。
 //! 会话挂点为 sessions.project_id 可空列；goals 经 session join 派生归属（不加列）。
 use db_core::TenantScoped;
 use sea_orm::entity::prelude::*;
@@ -19,9 +20,7 @@ pub struct Model {
     pub name: String,
     #[sea_orm(column_type = "String(StringLen::N(2048))")]
     pub description: Option<String>,
-    pub created_by: Uuid, // FK→users，迁移建 Restrict
-    /// 归档时间（软删语义，规范 12：不进任何唯一键）；V1 无硬删
-    pub archived_at: Option<DateTimeUtc>,
+    pub created_by: Uuid, // 创建者溯源列（2026-12-20 起 FK 退役，不再约束删除）
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }
@@ -34,9 +33,5 @@ impl ActiveModelBehavior for ActiveModel {}
 impl TenantScoped for Entity {
     fn tenant_column() -> Column {
         Column::TenantId
-    }
-    fn soft_delete_column() -> Option<Column> {
-        // 列表默认不含归档行（?include_archived=true 显式可查）
-        Some(Column::ArchivedAt)
     }
 }

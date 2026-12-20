@@ -290,12 +290,10 @@ async fn route_requires_skill_manage_perm() {
         db_entities::users::ActiveModel {
             id: sea_orm::Set(id),
             username: sea_orm::Set(Some("skill-outsider".into())),
-            deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("test-only".into()),
             display_name: sea_orm::Set("技能局外".into()),
             is_platform_admin: sea_orm::Set(false),
             created_at: sea_orm::Set(chrono::Utc::now()),
-            deleted_at: sea_orm::Set(None),
             disabled_at: sea_orm::Set(None),
         }
         .insert(state.db.conn())
@@ -322,12 +320,10 @@ async fn route_requires_skill_manage_perm() {
         db_entities::users::ActiveModel {
             id: sea_orm::Set(id),
             username: sea_orm::Set(Some("skill-mate".into())),
-            deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("test-only".into()),
             display_name: sea_orm::Set("技能队友".into()),
             is_platform_admin: sea_orm::Set(false),
             created_at: sea_orm::Set(chrono::Utc::now()),
-            deleted_at: sea_orm::Set(None),
             disabled_at: sea_orm::Set(None),
         }
         .insert(state.db.conn())

@@ -27,7 +27,7 @@ pub struct ListQuery {
 
 /// GET /api/sessions（QA-DEF-P3-GLOBALVIEW 一期）：跨团队聚合列表——用户所在
 /// 团队集 × 行级可见性（manage_any 团队全量 ∨ 团队可见 ∨ own ∨ session grant）
-/// × 归档排除 × 子代理子会话排除；游标 last_active_at 全局序（单表查询无合并面）。
+/// × 子代理子会话排除；游标 last_active_at 全局序（单表查询无合并面）。
 /// 行内 teamId 已在 SessionDto（前端 join 团队名；单团队时前端隐藏归属标注——
 /// 数据驱动显隐，owner 裁定）。写路径 /api/sessions/{id} 本就跨团队（load_session_ctx
 /// 按会话行定位团队）——列表补齐后全局视图读面闭环。
@@ -108,7 +108,6 @@ pub async fn list_aggregate(
         any = any.add(db_entities::sessions::Column::Id.is_in(grant_ids));
     }
     let mut query = db_entities::sessions::Entity::find()
-        .filter(db_entities::sessions::Column::ArchivedAt.is_null())
         .filter(sea_orm::sea_query::Expr::cust(
             "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
         ))
@@ -485,11 +484,12 @@ pub async fn patch(
     }
 }
 
-/// 两段式删除：未归档→archive（幂等）；已归档→purge 物理清除。
+/// 两段式删除退役（2026-12-20 owner 裁定：全平台删除一律硬删）：DELETE = 直达
+/// 物理清除。`?purge=` 查询键保留解析（协议键名不动），语义恒等效——归档相不再
+/// 存在，一次调用彻底删除。
 #[derive(serde::Deserialize, Default)]
 pub struct DeleteQuery {
-    /// QA-DEF-P2-11：true = **直达物理清除**（一次调用彻底删，跳过两段式归档相）——
-    /// 侧栏行级「删除」按钮口径（产品未上线无历史包袱；两段式默认语义保留不动）。
+    /// 契约兼容保留（原 QA-DEF-P2-11 直达清除键）：true/false 均物理删除。
     #[serde(default)]
     pub purge: bool,
 }
@@ -498,7 +498,7 @@ pub async fn delete(
     State(state): State<AppState>,
     crate::state::Auth(p): crate::state::Auth,
     Path(id): Path<Uuid>,
-    axum::extract::Query(q): axum::extract::Query<DeleteQuery>,
+    axum::extract::Query(_q): axum::extract::Query<DeleteQuery>,
 ) -> Response {
     let sctx = match load_session_ctx(&state, &p, id).await {
         Ok(c) => c,
@@ -508,19 +508,8 @@ pub async fn delete(
     if let Err(resp) = sctx.require_delete() {
         return resp;
     }
-    let result = if q.purge {
-        // 直达物理清除（QA-DEF-P2-11）：属主/管理员一格删净
-        state.sessions.purge(sctx.tenant_id, id).await
-    } else {
-        match state.sessions.get(sctx.tenant_id, id).await {
-            Ok(dto) if dto.archived_at.is_none() => {
-                state.sessions.archive(sctx.tenant_id, id).await
-            }
-            Ok(_) => state.sessions.purge(sctx.tenant_id, id).await,
-            Err(e) => Err(e),
-        }
-    };
-    match result {
+    // 硬删：单调用物理清除（事件级联 + 派生行清理在 purge 内）
+    match state.sessions.purge(sctx.tenant_id, id).await {
         Ok(()) => ok_json(serde_json::json!({})),
         Err(e) => error_response(e, &new_trace_id()),
     }

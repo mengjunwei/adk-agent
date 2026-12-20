@@ -36,9 +36,9 @@ impl ModelSource for DbModelSource {
             .one(self.db.read_conn())
             .await
             .map_err(db_err)?;
-        // 防御性租户过滤：会话不存在/不属于本租户/已归档一律按"无覆盖"处理（归属校验主责在 session 域）。
-        let Some(session) = row.filter(|s| s.tenant_id == tenant_id && s.archived_at.is_none())
-        else {
+        // 防御性租户过滤：会话不存在/不属于本租户一律按"无覆盖"处理（归属校验主责在 session 域；
+        // 软删机制已退役——行存在即在用）。
+        let Some(session) = row.filter(|s| s.tenant_id == tenant_id) else {
             return Ok(None);
         };
         // 供应商绑定档（P2 批4a 决策①）：settings.providerId 有值时启用——

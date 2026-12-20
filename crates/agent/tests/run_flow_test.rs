@@ -292,8 +292,6 @@ async fn seed_tenant_and_user(
         created_at: Set(chrono::Utc::now()),
 
         status: Set(1),
-
-        archived_at: Set(None),
     }
     .insert(db.conn())
     .await
@@ -301,12 +299,10 @@ async fn seed_tenant_and_user(
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some("tester".into())),
-        deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("测试用户".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())

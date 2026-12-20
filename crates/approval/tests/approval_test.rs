@@ -82,12 +82,10 @@ async fn seed_user(db: &db_core::Database, _tenant: Uuid, user: Uuid) {
     if let Err(e) = (db_entities::users::ActiveModel {
         id: sea_orm::Set(user),
         username: sea_orm::Set(Some("rule-owner".into())),
-        deleted_username: sea_orm::Set(None),
         password_hash: sea_orm::Set("x".into()),
         display_name: sea_orm::Set("rule-owner".into()),
         is_platform_admin: sea_orm::Set(false),
         created_at: sea_orm::Set(chrono::Utc::now()),
-        deleted_at: sea_orm::Set(None),
         disabled_at: sea_orm::Set(None),
     })
     .insert(db.conn())

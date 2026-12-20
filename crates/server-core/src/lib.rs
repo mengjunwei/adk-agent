@@ -4586,12 +4586,10 @@ mod tests {
         db_entities::users::ActiveModel {
             id: sea_orm::Set(user),
             username: sea_orm::Set(Some(format!("tester-{}", uuid::Uuid::now_v7().simple()))),
-            deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("test-only".into()),
             display_name: sea_orm::Set("测试用户".into()),
             is_platform_admin: sea_orm::Set(false),
             created_at: sea_orm::Set(chrono::Utc::now()),
-            deleted_at: sea_orm::Set(None),
             disabled_at: sea_orm::Set(None),
         }
         .insert(db.conn())
@@ -5089,8 +5087,6 @@ mod tests {
             created_at: sea_orm::Set(chrono::Utc::now()),
 
             status: sea_orm::Set(1),
-
-            archived_at: sea_orm::Set(None),
         }
         .insert(db.conn())
         .await
@@ -5098,12 +5094,10 @@ mod tests {
         db_entities::users::ActiveModel {
             id: sea_orm::Set(owner),
             username: sea_orm::Set(Some("probe".into())),
-            deleted_username: sea_orm::Set(None),
             password_hash: sea_orm::Set("test-only".into()),
             display_name: sea_orm::Set("探针".into()),
             is_platform_admin: sea_orm::Set(true),
             created_at: sea_orm::Set(chrono::Utc::now()),
-            deleted_at: sea_orm::Set(None),
             disabled_at: sea_orm::Set(None),
         }
         .insert(db.conn())
@@ -5634,8 +5628,8 @@ mod tests {
             (
                 // 默认项目行（必选语义 FK 父行——NOT EXISTS 幂等）
                 "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
-                 archived_at, created_at, updated_at) \
-                 SELECT ?, ?, ?, '默认项目', NULL, ?, NULL, ?, ? WHERE NOT EXISTS \
+                 created_at, updated_at) \
+                 SELECT ?, ?, ?, '默认项目', NULL, ?, ?, ? WHERE NOT EXISTS \
                  (SELECT 1 FROM projects WHERE team_id = ? AND name = '默认项目')",
                 vec![
                     sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
@@ -5650,8 +5644,8 @@ mod tests {
             (
                 // 默认项目行（必选语义 FK 父行——NOT EXISTS 幂等）
                 "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
-                 archived_at, created_at, updated_at) \
-                 SELECT ?, ?, ?, '默认项目', NULL, ?, NULL, ?, ? WHERE NOT EXISTS \
+                 created_at, updated_at) \
+                 SELECT ?, ?, ?, '默认项目', NULL, ?, ?, ? WHERE NOT EXISTS \
                  (SELECT 1 FROM projects WHERE team_id = ? AND name = '默认项目')",
                 vec![
                     sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
@@ -5678,8 +5672,8 @@ mod tests {
             (
                 "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
                  model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
-                 created_at, updated_at, archived_at, project_id, provider_id) \
-                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL, \
+                 created_at, updated_at, project_id, provider_id) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, \
                  (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'), \
                  (SELECT lp.id FROM llm_providers lp WHERE lp.team_id = ? AND lp.name = '进度供应商'))",
                 vec![
@@ -5891,8 +5885,8 @@ mod tests {
             (
                 // 默认项目行（必选语义 FK 父行——NOT EXISTS 幂等）
                 "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, \
-                 archived_at, created_at, updated_at) \
-                 SELECT ?, ?, ?, '默认项目', NULL, ?, NULL, ?, ? WHERE NOT EXISTS \
+                 created_at, updated_at) \
+                 SELECT ?, ?, ?, '默认项目', NULL, ?, ?, ? WHERE NOT EXISTS \
                  (SELECT 1 FROM projects WHERE team_id = ? AND name = '默认项目')",
                 vec![
                     sea_orm::Value::Uuid(Some(uuid::Uuid::now_v7())),
@@ -5919,8 +5913,8 @@ mod tests {
             (
                 "INSERT INTO sessions (id, tenant_id, owner_user_id, team_id, visibility, title, \
                  model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, \
-                 created_at, updated_at, archived_at, project_id, provider_id) \
-                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, NULL, \
+                 created_at, updated_at, project_id, provider_id) \
+                 VALUES (?, ?, ?, ?, 2, NULL, NULL, NULL, 1, NULL, NULL, ?, ?, ?, \
                  (SELECT p.id FROM projects p WHERE p.team_id = ? AND p.name = '默认项目'), \
                  (SELECT lp.id FROM llm_providers lp WHERE lp.team_id = ? AND lp.name = '桥供应商'))",
                 vec![

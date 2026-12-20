@@ -338,8 +338,6 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
         created_at: Set(now),
 
         status: Set(1),
-
-        archived_at: Set(None),
     };
     tenant_row
         .insert(conn)
@@ -348,12 +346,10 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
     let user_row = db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some("board-dsp-user".into())),
-        deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
         display_name: Set("board-dsp-user".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     };
     user_row
@@ -401,7 +397,6 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
         name: Set("默认项目".into()),
         description: Set(None),
         created_by: Set(owner),
-        archived_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -425,7 +420,6 @@ async fn business_db_with_session() -> (db_core::Database, Uuid) {
         last_active_at: Set(now),
         created_at: Set(now),
         updated_at: Set(now),
-        archived_at: Set(None),
     };
     session_row
         .insert(conn)

@@ -47,7 +47,4 @@ impl TenantScoped for Entity {
     fn tenant_column() -> Column {
         Column::TenantId
     }
-    fn soft_delete_column() -> Option<Column> {
-        None // TTL 惰性回收 + cancel 显式删行，无软删列
-    }
 }

@@ -42,12 +42,10 @@ async fn seed_user(db: &db_core::Database, _tenant: Uuid, user: Uuid) {
     db_entities::users::ActiveModel {
         id: Set(user),
         username: Set(Some(format!("tester-{}", Uuid::now_v7().simple()))),
-        deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("测试用户".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())

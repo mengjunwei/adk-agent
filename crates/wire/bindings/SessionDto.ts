@@ -11,7 +11,7 @@ effectiveThinkingLevel: string,
  * 审批策略生效值（B 档契约：显式值优先，否则全局默认 ask_when_needed）——
  * 只读回显，同上不回写
  */
-effectiveApprovalPolicy: string, source: number, forkSessionId: string | null, forkOrdinal: bigint | null, lastActiveAt: string, createdAt: string, archivedAt: string | null, teamId: string, 
+effectiveApprovalPolicy: string, source: number, forkSessionId: string | null, forkOrdinal: bigint | null, lastActiveAt: string, createdAt: string, teamId: string, 
 /**
  * 1 团队可见 / 2 私有（owner + 显式授权）
  */

@@ -42,7 +42,6 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
     db_entities::tenants::ActiveModel {
         id: Set(tenant),
         status: Set(1),
-        archived_at: Set(None),
         name: Set(format!("fork-test-{tenant}")),
         brand_ref: Set(None),
         created_at: Set(chrono::Utc::now()),
@@ -55,12 +54,10 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
         id: Set(uuid::Uuid::now_v7()),
         // username 全局 UNIQUE（uq_users_username）：一测多种子（父+子会话）各带唯一名
         username: Set(Some(format!("u1-{}", uuid::Uuid::now_v7().simple()))),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("u1".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
@@ -107,7 +104,6 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
         name: Set("默认项目".into()),
         description: Set(None),
         created_by: Set(user.id),
-        archived_at: Set(None),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
     }
@@ -131,7 +127,6 @@ async fn seed_session(db: &db_core::Database) -> AppResult<Uuid> {
         last_active_at: Set(chrono::Utc::now()),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
     }
     .insert(db.conn())
     .await

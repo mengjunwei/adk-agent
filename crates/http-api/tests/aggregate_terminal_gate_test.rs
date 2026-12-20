@@ -42,7 +42,7 @@ async fn send(
     (status, json)
 }
 
-/// 死租户成员聚合泄漏探针：靶租户建成员 + 五面资源行，软删后成员五聚合列表
+/// 死租户成员聚合泄漏探针：靶租户建成员 + 五面资源行，删除（硬删）后成员五聚合列表
 /// 全空（终态门生效）；删除前五面均见该行（对照面）。
 #[tokio::test]
 async fn aggregate_lists_exclude_dead_tenant_rows() {
@@ -193,7 +193,7 @@ async fn aggregate_lists_exclude_dead_tenant_rows() {
         "删除前 sessions 应含探针会话：{json}"
     );
 
-    // 软删靶租户
+    // 删除靶租户（硬删——租户与资源行级消失）
     let (status, _) = send(
         &app,
         Method::DELETE,
@@ -202,7 +202,7 @@ async fn aggregate_lists_exclude_dead_tenant_rows() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "软删 200");
+    assert_eq!(status, StatusCode::OK, "删除 200");
 
     // 五面复探：行全部消失（终态门生效——死租户团队不产生聚合可见臂）
     for path in [

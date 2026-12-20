@@ -1582,8 +1582,8 @@ async fn spawn_inherits_parent_provider_binding() {
     let project = Uuid::now_v7();
     for (sql, values) in [
         (
-            "INSERT INTO projects (id, tenant_id, team_id, name, created_by, archived_at, \
-             created_at, updated_at) VALUES (?, ?, ?, 'inh-project', ?, NULL, ?, ?)",
+            "INSERT INTO projects (id, tenant_id, team_id, name, created_by, \
+             created_at, updated_at) VALUES (?, ?, ?, 'inh-project', ?, ?, ?)",
             vec![
                 sea_orm::Value::Uuid(Some(project)),
                 sea_orm::Value::Uuid(Some(fx.tenant)),

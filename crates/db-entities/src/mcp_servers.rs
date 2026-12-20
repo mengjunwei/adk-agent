@@ -49,7 +49,4 @@ impl TenantScoped for Entity {
     fn tenant_column() -> Column {
         Column::TenantId
     }
-    fn soft_delete_column() -> Option<Column> {
-        None // 启用态由 enabled 布尔管理，无软删
-    }
 }

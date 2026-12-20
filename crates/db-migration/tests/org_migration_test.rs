@@ -113,8 +113,8 @@ async fn old_schema_with_rows() -> db_core::Database {
     .await;
     for (sid, owner) in [("s1", ADMIN), ("s2", MEMBER)] {
         exec(&db, &format!(
-            "INSERT INTO sessions (id, tenant_id, owner_user_id, title, model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, created_at, updated_at, archived_at) \
-             VALUES ('{sid}', '{T}', '{owner}', 't', 'm1', NULL, 1, NULL, NULL, '{TS}', '{TS}', '{TS}', NULL)"
+            "INSERT INTO sessions (id, tenant_id, owner_user_id, title, model_id, settings, source, fork_session_id, fork_ordinal, last_active_at, created_at, updated_at) \
+             VALUES ('{sid}', '{T}', '{owner}', 't', 'm1', NULL, 1, NULL, NULL, '{TS}', '{TS}', '{TS}')"
         ))
         .await;
     }

@@ -228,7 +228,7 @@ async fn run_direct(cli: Cli) -> AppResult<()> {
             }
             UserAction::Disable { username } => {
                 admin_cli::user_set_enabled(&db, &username, false).await?;
-                println!("用户已禁用（软删：username 迁 deleted_username）");
+                println!("用户已停用（disabled_at 置值，可经 Enable 恢复）");
             }
         },
         Cmd::Mcp { action } => {
