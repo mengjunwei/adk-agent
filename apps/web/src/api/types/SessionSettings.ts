@@ -7,7 +7,9 @@
 export type SessionSettings = { modelId: string | null, 
 /**
  * 绑定供应商（批4a-v2 决策①**必填**——会话选供应商本体，解析链以列 provider_id
- * 为一级锚；协议 v8：必填属破坏性演进，零存量窗口一次到位）。
+ * 为一级锚；协议 v8：必填属破坏性演进，零存量窗口一次到位）。API 面「必填」由
+ * 路由层执行（缺字段 422 / null 400）；`#[serde(default)]` 保存储/内部序列化
+ * 容忍空串（防存量 JSON 反序列化失败）。
  */
 providerId: string, 
 /**
