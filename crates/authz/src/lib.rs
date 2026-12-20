@@ -38,6 +38,14 @@ pub(crate) fn db_err(e: sea_orm::DbErr) -> AppError {
     AppError::Database(e.to_string())
 }
 
+/// 租户终态单一事实源（批③ QA 格②③收口 P1-A/P2-B）：存活 = status=1（启用）且
+/// 未软删（archived_at 为 NULL）——语义与迁移 17 一致。停用/软删租户在判定层对
+/// 成员整体出界；`tenant_alive`/`load_tenant`/`load_team` 与 http-api 会话上下文
+/// 共用本判定，不得各自复刻条件。
+pub fn tenant_is_alive(t: &db_entities::tenants::Model) -> bool {
+    t.status == 1 && t.archived_at.is_none()
+}
+
 /// 判定作用域。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -197,7 +205,8 @@ impl GrantsBook {
             }))
     }
 
-    /// 租户准入：None = 不是该租户成员。
+    /// 租户准入：None = 不是该租户成员（含租户已停用/已软删——终态租户成员整体
+    /// 出界，防探测与不存在同语义）。
     pub async fn tenant_access(
         &self,
         user_id: Uuid,
@@ -207,6 +216,17 @@ impl GrantsBook {
             .scope_state(user_id, false, &Scope::Tenant(tenant_id))
             .await?
             .map(|s| s.perms))
+    }
+
+    /// 租户终态直查（批③ QA 格②③收口；不走 30s 判定缓存——终态翻转经
+    /// `TenantTeamService::invalidate_tenant_users` 即时失效缓存，本直查面供
+    /// 会话上下文等不经 scope_state 的调用点）。
+    pub async fn tenant_alive(&self, tenant_id: Uuid) -> AppResult<bool> {
+        Ok(db_entities::tenants::Entity::find_by_id(tenant_id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .is_some_and(|t| tenant_is_alive(&t)))
     }
 
     /// 过渡适配（路由切换到团队上下文之前的旧调用面）：租户上下文判定。平台码暂以
@@ -417,6 +437,13 @@ impl GrantsBook {
         else {
             return Ok(None);
         };
+        // 终态门（批③ QA 格②③ P1-A/P2-B）：停用（status=0）或软删（archived_at
+        // 非空）租户对成员/创建者一律出界（None=不在作用域内，404 防探测与团队
+        // 归档同口径）。平台管理员不经本判定（平台作用域是 is_platform_admin 纯
+        // 函数），停用租户仍可经平台端点恢复。
+        if !tenant_is_alive(&tenant) {
+            return Ok(None);
+        }
         let team_ids: Vec<Uuid> = db_entities::teams::Entity::find()
             .filter(db_entities::teams::Column::TenantId.eq(tenant_id))
             .all(self.db.conn())
@@ -475,6 +502,17 @@ impl GrantsBook {
             return Ok(None);
         };
         if team.archived_at.is_some() {
+            return Ok(None);
+        }
+        // 终态门（批③ QA 格②③ P1-A/P2-B）：父租户停用/软删 → 团队作用域一并出界
+        // （成员归属经团队派生，租户终态必须拦在团队视图之前——否则团队级码仍可
+        // 经 /api/teams/{id}/* 旁路存活租户的拒绝语义）
+        let tenant_alive = db_entities::tenants::Entity::find_by_id(team.tenant_id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .is_some_and(|t| tenant_is_alive(&t));
+        if !tenant_alive {
             return Ok(None);
         }
         let mut perms = HashSet::new();

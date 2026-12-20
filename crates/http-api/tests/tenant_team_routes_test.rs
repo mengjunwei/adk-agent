@@ -1233,3 +1233,439 @@ async fn platform_tenant_rename_disable_delete_contract() {
         "软删后列表 archivedAt 应非空：{json}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 批③验收缺陷回归（QA 格③ Fail 六缺陷 D1–D6；语义与迁移 17 一致：
+// status 1 启用 / 0 停用，软删 = archived_at 置时戳）
+// ---------------------------------------------------------------------------
+
+/// QA D1（P1 停用放行）回归：租户停用后成员读/写/me/登录全链显式拒绝——
+/// 停用前成员可读（控制面），停用后 teams 读/写 404（防探测合并 3002）、me 不再
+/// 回显停用租户、唯一租户已停用的成员登录显式拒绝 4707；存活租户成员登录不受
+/// 影响（防过度阻断对照面）。
+#[tokio::test]
+async fn disabled_tenant_member_access_rejected_and_login_gated() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let t = signed_access_token(org.admin_user);
+    // 建靶租户（adminUsername 建号即成员——QA 同构）
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({
+            "name": "d1-target",
+            "adminUsername": "d1-member",
+            "adminPassword": "pw-d1-123"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建靶租户 200：{json}");
+    let tid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    let member = org
+        .state
+        .auth
+        .find_active_by_username("d1-member")
+        .await
+        .unwrap_or_else(|e| panic!("查名失败: {e}"))
+        .unwrap_or_else(|| panic!("靶租户管理员应已建"));
+    let member_token = signed_access_token(member);
+
+    // 控制面：停用前成员可读（200）
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/tenants/{tid}/teams"),
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "停用前成员可读：{body}");
+
+    // 停用
+    let (status, json) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/platform/tenants/{tid}"),
+        Some(&t),
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "停用 200：{json}");
+    assert_eq!(json["data"]["status"], 0, "停用生效：{json}");
+
+    // 读探针：404 + 3002（防探测合并——成员身份但租户终态整体出界）
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/tenants/{tid}/teams"),
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "停用后成员读 404：{body}");
+    assert_eq!(body["code"], 3002, "读探针 3002 信封：{body}");
+    // 写探针：同拒（QA 写探针形态 POST teams）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/tenants/{tid}/teams"),
+        Some(&member_token),
+        Some(serde_json::json!({ "name": "d1-write-probe" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "停用后成员写 404：{body}");
+    assert_eq!(body["code"], 3002, "写探针 3002 信封：{body}");
+
+    // me：停用租户与所属团队不再回显（QA 格②「完整返回停用租户上下文」即缺陷）
+    let (status, me) = send(&app, Method::GET, "/api/auth/me", Some(&member_token), None).await;
+    assert_eq!(status, StatusCode::OK, "me 200：{me}");
+    assert!(
+        !me["data"]["tenants"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .any(|x| x["id"].as_str() == Some(tid.as_str())),
+        "me 不回显停用租户：{me}"
+    );
+    assert!(
+        !me["data"]["teams"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .any(|x| x["tenantId"].as_str() == Some(tid.as_str())),
+        "me 不回显停用租户的团队：{me}"
+    );
+
+    // 登录面（QA 第五探针）：唯一租户已停用 → 4707 显式拒绝（凭据本身正确——
+    // 非 2003，拒绝语义点名租户终态）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(serde_json::json!({ "username": "d1-member", "password": "pw-d1-123" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "停用租户成员登录拒绝 400：{body}"
+    );
+    assert_eq!(body["code"], 4707, "登录拒绝 4707 TENANT_INACTIVE：{body}");
+
+    // 对照面：存活租户成员登录不受影响（防过度阻断回归）
+    let control = org.add_account("d1-control").await;
+    org.add_team_member(control, "team_member").await;
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(serde_json::json!({ "username": "d1-control", "password": "pw-123456" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "存活租户成员登录 200：{body}");
+    assert_eq!(body["code"], 0, "对照面 code:0：{body}");
+
+    // 恢复后成员回到界内（停用/恢复数据通路双向成立——QA「恢复语义在数据层可用」）
+    let (status, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/platform/tenants/{tid}"),
+        Some(&t),
+        Some(serde_json::json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "恢复 200");
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/tenants/{tid}/teams"),
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "恢复后成员可读（缓存已即时失效）：{body}"
+    );
+}
+
+/// QA D2（P2 软删放行）回归：已删（archived_at 置时戳）租户成员读/me/登录全链
+/// 显式拒绝——删除具备隔离效力。
+#[tokio::test]
+async fn archived_tenant_member_access_rejected_and_login_gated() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let t = signed_access_token(org.admin_user);
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({
+            "name": "d2-target",
+            "adminUsername": "d2-member",
+            "adminPassword": "pw-d2-123"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建靶租户 200：{json}");
+    let tid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    let member = org
+        .state
+        .auth
+        .find_active_by_username("d2-member")
+        .await
+        .unwrap_or_else(|e| panic!("查名失败: {e}"))
+        .unwrap_or_else(|| panic!("靶租户管理员应已建"));
+    let member_token = signed_access_token(member);
+
+    // 软删
+    let (status, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/platform/tenants/{tid}"),
+        Some(&t),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "软删 200");
+
+    // 读探针：404 + 3002
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("/api/tenants/{tid}/teams"),
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "已删租户成员读 404：{body}");
+    assert_eq!(body["code"], 3002, "读探针 3002 信封：{body}");
+    // 写探针：同拒
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/tenants/{tid}/teams"),
+        Some(&member_token),
+        Some(serde_json::json!({ "name": "d2-write-probe" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "已删租户成员写 404：{body}");
+
+    // me：已删租户与团队不再回显（QA §4「tenants 仍列该租户、teams 仍列默认团队」即缺陷）
+    let (status, me) = send(&app, Method::GET, "/api/auth/me", Some(&member_token), None).await;
+    assert_eq!(status, StatusCode::OK, "me 200：{me}");
+    assert!(
+        !me["data"]["tenants"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .any(|x| x["id"].as_str() == Some(tid.as_str())),
+        "me 不回显已删租户：{me}"
+    );
+    assert!(
+        !me["data"]["teams"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .any(|x| x["tenantId"].as_str() == Some(tid.as_str())),
+        "me 不回显已删租户的团队：{me}"
+    );
+
+    // 登录面：唯一租户已删 → 4707 显式拒绝（QA §4「重新登录 200 派发新 token」即缺陷）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(serde_json::json!({ "username": "d2-member", "password": "pw-d2-123" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "已删租户成员登录拒绝 400：{body}"
+    );
+    assert_eq!(body["code"], 4707, "登录拒绝 4707 TENANT_INACTIVE：{body}");
+}
+
+// QA D3（P2 平台域审计缺失）回归在 context_test::audit_mw_platform_and_auth_writes_record_nil_tenant
+// （CollectingRecorder 锁中间件契约：平台/认证域全动作链 nil 租户落行）；
+// 实库 NOT NULL 守卫契约由 audit crate record_rejects_missing_tenant 继续锁定。
+
+/// QA D4（P3 已删行 status 仍 1）回归：软删行 status 同步落 0（终态一致性——
+/// 列表回体不再出现「已删除且启用」自相矛盾形态）；软删行只读——改名/启停/
+/// 重复删除均 4707 显式拒绝（终态不可变，恢复 V1 无端点）。
+#[tokio::test]
+async fn delete_tenant_lands_terminal_status_and_locks_row() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let t = signed_access_token(org.admin_user);
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({ "name": "d4-target" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建靶租户 200：{json}");
+    let tid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+
+    let (status, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/platform/tenants/{tid}"),
+        Some(&t),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "软删 200");
+
+    // 列表回体：status=0 + archivedAt 非空（QA D4 口径：已删行不得保持「启用」）
+    let (status, json) = send(&app, Method::GET, "/api/platform/tenants", Some(&t), None).await;
+    assert_eq!(status, StatusCode::OK, "列表 200：{json}");
+    let row = json["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data 应为数组：{json}"))
+        .iter()
+        .find(|r| r["id"].as_str() == Some(tid.as_str()))
+        .unwrap_or_else(|| panic!("软删行应仍在列表：{json}"));
+    assert_eq!(row["status"], 0, "已删行 status 终态落 0：{json}");
+    assert!(row["archivedAt"].is_string(), "archivedAt 非空：{json}");
+
+    // 软删行只读：改名 / 恢复启用 / 重复删除均 4707
+    for (payload, what) in [
+        (serde_json::json!({ "name": "d4-renamed" }), "改名"),
+        (serde_json::json!({ "enabled": true }), "恢复启用"),
+    ] {
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/platform/tenants/{tid}"),
+            Some(&t),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "软删行{what}拒绝 400：{body}"
+        );
+        assert_eq!(
+            body["code"], 4707,
+            "软删行{what} 4707 TENANT_INACTIVE：{body}"
+        );
+    }
+    let (status, body) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/platform/tenants/{tid}"),
+        Some(&t),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "重复软删拒绝 400：{body}");
+    assert_eq!(body["code"], 4707, "重复软删 4707：{body}");
+}
+
+/// QA D5（P1 default 可停用）+ D6（P1 default 可删除）回归：内置 default 租户
+/// 停用/删除显式拒绝 4706（数据不翻转——status 保持 1、archivedAt 保持 null）；
+/// 恢复语义与改名不受内置拒面影响。
+#[tokio::test]
+async fn builtin_default_tenant_disable_and_delete_rejected() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let t = signed_access_token(org.admin_user);
+    // 经 API 建同名 default（保护锚 = 内置租户名，与 bootstrap 播种名同源）
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({ "name": "default" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建 default 租户 200：{json}");
+    let tid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    let detail_url = format!("/api/platform/tenants/{tid}");
+
+    // D5：停用显式拒绝
+    let (status, body) = send(
+        &app,
+        Method::PATCH,
+        &detail_url,
+        Some(&t),
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "default 停用拒绝 400：{body}"
+    );
+    assert_eq!(body["code"], 4706, "4706 BUILTIN_TENANT_PROTECTED：{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("不可停用"),
+        "拒绝文案点名停用：{body}"
+    );
+
+    // D6：删除显式拒绝
+    let (status, body) = send(&app, Method::DELETE, &detail_url, Some(&t), None).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "default 删除拒绝 400：{body}"
+    );
+    assert_eq!(body["code"], 4706, "4706 BUILTIN_TENANT_PROTECTED：{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("不可删除"),
+        "拒绝文案点名删除：{body}"
+    );
+
+    // 数据面零翻转：status 仍 1、archivedAt 仍 null（保护不止于响应码）
+    let (status, json) = send(&app, Method::GET, "/api/platform/tenants", Some(&t), None).await;
+    assert_eq!(status, StatusCode::OK, "列表 200：{json}");
+    let row = json["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data 应为数组：{json}"))
+        .iter()
+        .find(|r| r["id"].as_str() == Some(tid.as_str()))
+        .unwrap_or_else(|| panic!("default 行应在列表：{json}"));
+    assert_eq!(row["status"], 1, "default status 未被翻转：{json}");
+    assert!(
+        row["archivedAt"].is_null(),
+        "default archivedAt 未被置值：{json}"
+    );
+
+    // 非拒面不受影响：显式恢复（enabled:true）与改名正常放行
+    let (status, body) = send(
+        &app,
+        Method::PATCH,
+        &detail_url,
+        Some(&t),
+        Some(serde_json::json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "恢复语义不在拒面：{body}");
+    let (status, _) = send(
+        &app,
+        Method::PATCH,
+        &detail_url,
+        Some(&t),
+        Some(serde_json::json!({ "name": "default" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "改名不在拒面：{body}");
+}

@@ -286,6 +286,13 @@ pub async fn load_session_ctx(
         .await
         .map_err(crate::routes::db_err)?
         .ok_or(util::AppError::NotFound)?;
+    // 终态门（批③ QA 格②③ P1-A/P2-B）：所属租户停用/软删 → 会话整体不可达
+    // （owner 与授权 viewer/editor 一律不再放行；授权簿 tenant_alive 单一事实源，
+    // 不存在/终态同 404 防探测——与归档团队同口径）。本漏斗覆盖 sessions/run/
+    // goals/sharing/subagents 全部会话域端点。
+    if !state.authz.tenant_alive(row.tenant_id).await? {
+        return Err(util::AppError::NotFound);
+    }
     let tenant_id = row.tenant_id;
     let team_id = row.team_id;
     let perms = state
