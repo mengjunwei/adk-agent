@@ -80,10 +80,7 @@ export function SessionsPage() {
         setLoadError(e instanceof Error ? e.message : '会话列表加载失败');
         setSessions([]);
       });
-    void client
-      .listAllProjects(true)
-      .then((pg) => setAllProjects(pg.items ?? []))
-      .catch(() => setAllProjects([]));
+    void client.listAllProjects().then((pg) => setAllProjects(pg.items ?? [])).catch(() => setAllProjects([]));
   }, [client, me]);
 
   useEffect(() => {
@@ -129,10 +126,7 @@ export function SessionsPage() {
   // 清空旧清单在 onChange 处理器完成——effect 内禁同步 setState）
   useEffect(() => {
     if (!creating || !createTeamId) return;
-    void client
-      .listProjects(createTeamId, { includeArchived: false })
-      .then((rows) => setCreateProjects(rows))
-      .catch(() => setCreateProjects([]));
+    void client.listProjects(createTeamId).then((rows) => setCreateProjects(rows)).catch(() => setCreateProjects([]));
     void client
       .listProviders(createTeamId)
       .then((rows) => setCreateProviders(rows.filter((p) => p.enabled)))

@@ -209,7 +209,7 @@ export function clearMe(): void {
 
 // ---- 死租户自愈（批③缺陷配套：404+3002 防探测合并语义的 meStore 封装面）----
 //
-// 成员侧租户/团队/会话域端点在所属租户被停用/软删后返回 HTTP 404 + code=3002（无
+// 成员侧租户/团队/会话域端点在所属租户被停用/删除后返回 HTTP 404 + code=3002（无
 // 新码）。baseClient（client.ts）中央响应链探测到该形态后经 noteDeadScope 通知本
 // 模块：清 adk.last* 死 id 缓存键 + 防抖重拉 /me——死租户已从 me 投影消失，
 // normalizeCtx 将当前租户/团队回落首个存活项（orgCtx 残留引用随之归一）。原请求

@@ -20,7 +20,7 @@ describe('TenantsPage', () => {
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
       route: '/platform/tenants',
-      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲', status: 1, archivedAt: null }]) },
+      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲', status: 1 }]) },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
     expect(screen.getByText('t-a')).toBeInTheDocument();
@@ -31,10 +31,10 @@ describe('TenantsPage', () => {
     const createTenant = vi.fn().mockResolvedValue({ id: 't-b' });
     const listTenants = vi
       .fn()
-      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲', status: 1, archivedAt: null }])
+      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲', status: 1 }])
       .mockResolvedValueOnce([
-        { id: 't-a', name: '租户甲', status: 1, archivedAt: null },
-        { id: 't-b', name: '租户乙', status: 1, archivedAt: null },
+        { id: 't-a', name: '租户甲', status: 1 },
+        { id: 't-b', name: '租户乙', status: 1 },
       ]);
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
@@ -87,7 +87,7 @@ describe('TenantsPage', () => {
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
       route: '/platform/tenants',
-      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲', status: 1, archivedAt: null }]) },
+      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲', status: 1 }]) },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
     expect(screen.queryByText('新建租户')).not.toBeInTheDocument();
@@ -108,7 +108,7 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
     const patchTenant = vi.fn().mockResolvedValue({});
     const listTenants = vi
       .fn()
-      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null }])
+      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1 }])
       .mockResolvedValueOnce([{ id: 't-a', name: '租户甲改', createdAt: '2026-12-19T08:00:00Z' }]);
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
@@ -127,12 +127,12 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
     await waitFor(() => expect(screen.getAllByText(/已改名/).length).toBeGreaterThan(0));
   });
 
-  it('删除：软删确认弹窗（警示恢复 V1 无端点）→DELETE→刷新', async () => {
+  it('删除：硬删确认弹窗（真删警示）→DELETE→刷新', async () => {
     await setupMe(makeMeFixture({ isPlatformAdmin: true }));
     const deleteTenant = vi.fn().mockResolvedValue(undefined);
     const listTenants = vi
       .fn()
-      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null }])
+      .mockResolvedValueOnce([{ id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1 }])
       .mockResolvedValueOnce([]);
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
@@ -141,8 +141,8 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '删除' }));
-    // 软删警示（恢复 V1 无端点明示）
-    expect(screen.getByText(/当前版本不支持恢复/)).toBeInTheDocument();
+    // 真删警示（删除后不可恢复明示）
+    expect(screen.getByText(/删除后不可恢复/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteTenant).toHaveBeenCalledWith('t-a'));
     await waitFor(() => expect(screen.getByText('暂无租户')).toBeInTheDocument());
@@ -152,8 +152,8 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
     await setupMe(makeMeFixture({ isPlatformAdmin: true }));
     const deleteTenant = vi.fn().mockResolvedValue(undefined);
     const rows = [
-      { id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
-      { id: 't-b', name: '租户乙', createdAt: '2026-12-19T09:00:00Z', status: 1, archivedAt: null },
+      { id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1 },
+      { id: 't-b', name: '租户乙', createdAt: '2026-12-19T09:00:00Z', status: 1 },
     ];
     const listTenants = vi.fn().mockResolvedValue(rows);
     renderPage(<TenantsPage />, {
@@ -167,7 +167,7 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteTenant).toHaveBeenCalledWith('t-a'));
     // 成功路已关弹窗（busy 经 finally 复位；antd 关闭态保 DOM 断 hidden 语义）
-    await waitFor(() => expect(screen.getByText(/当前版本不支持恢复/)).not.toBeVisible());
+    await waitFor(() => expect(screen.getByText(/删除后不可恢复/)).not.toBeVisible());
     // 第二笔：删 t-b——确认钮必须立即可点（不复现卡死）
     await userEvent.click(screen.getAllByRole('button', { name: '删除' })[1]!);
     const confirmBtn = screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement;
@@ -185,7 +185,7 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
       return Promise.resolve(undefined);
     });
     const listTenants = vi.fn().mockResolvedValue([
-      { id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+      { id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1 },
     ]);
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
@@ -204,7 +204,7 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteCalls).toBe(2));
     // 第二笔成功：弹窗关闭
-    await waitFor(() => expect(screen.getByText(/当前版本不支持恢复/)).not.toBeVisible());
+    await waitFor(() => expect(screen.getByText(/删除后不可恢复/)).not.toBeVisible());
   });
 
   it('无 tenant:manage 码：行操作列不渲染（只读形态）', async () => {
@@ -212,7 +212,7 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
       route: '/platform/tenants',
-      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲', status: 1, archivedAt: null }]) },
+      client: { listTenants: vi.fn().mockResolvedValue([{ id: 't-a', name: '租户甲', status: 1 }]) },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: '改名' })).not.toBeInTheDocument();
@@ -229,25 +229,24 @@ describe('TenantsPage 停用/状态列（8b35c60 契约接入）', () => {
     tokenStore.clear();
   });
 
-  it('状态三态列：启用/停用/已删除（软删行操作钮隐藏——恢复 V1 无端点）', async () => {
+  it('状态两态列：启用/停用（硬删裁定无归档态）', async () => {
     await setupMe(makeMeFixture({ isPlatformAdmin: true }));
     renderPage(<TenantsPage />, {
       path: '/platform/tenants',
       route: '/platform/tenants',
       client: {
         listTenants: vi.fn().mockResolvedValue([
-          { id: 't-1', name: '启用租户', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
-          { id: 't-2', name: '停用租户', createdAt: '2026-12-19T08:00:00Z', status: 0, archivedAt: null },
-          { id: 't-3', name: '软删租户', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: '2026-12-20T08:00:00Z' },
+          { id: 't-1', name: '启用租户', createdAt: '2026-12-19T08:00:00Z', status: 1 },
+          { id: 't-2', name: '停用租户', createdAt: '2026-12-19T08:00:00Z', status: 0 },
         ]),
       },
     });
     await waitFor(() => expect(screen.getByText('启用租户')).toBeInTheDocument());
-    // 「停用」双命中（状态 tag + 停用行操作钮）→ 计数版；已删除仅 tag 单命中
+    // 「停用」双命中（状态 tag + 停用行操作钮）→ 计数版
     expect(screen.getAllByText('停用').length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText('已删除')).toBeInTheDocument();
-    // 软删行操作钮整体隐藏（恢复 V1 无端点——不提供误导入口）
-    expect(screen.queryByTestId('tenant-rename-t-3')).not.toBeInTheDocument();
+    expect(screen.getByText('启用')).toBeInTheDocument();
+    // 已删除态随硬删裁定退役（无归档行形态）
+    expect(screen.queryByText('已删除')).not.toBeInTheDocument();
     // 在用行操作钮在
     expect(screen.getByTestId('tenant-rename-t-1')).toBeInTheDocument();
   });
@@ -260,7 +259,7 @@ describe('TenantsPage 停用/状态列（8b35c60 契约接入）', () => {
       route: '/platform/tenants',
       client: {
         listTenants: vi.fn().mockResolvedValue([
-          { id: 't-2', name: '停用租户', createdAt: '2026-12-19T08:00:00Z', status: 0, archivedAt: null },
+          { id: 't-2', name: '停用租户', createdAt: '2026-12-19T08:00:00Z', status: 0 },
         ]),
         patchTenant,
       },
@@ -292,7 +291,7 @@ describe('TenantsPage default 行守卫与兜底文案（批③ 4706/4707）', (
       route: '/platform/tenants',
       client: {
         listTenants: vi.fn().mockResolvedValue([
-          { id: 't-def', name: 'default', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+          { id: 't-def', name: 'default', createdAt: '2026-12-19T08:00:00Z', status: 1 },
         ]),
         patchTenant,
         deleteTenant,
@@ -303,12 +302,12 @@ describe('TenantsPage default 行守卫与兜底文案（批③ 4706/4707）', (
     expect(screen.getByTestId('tenant-rename-t-def')).toBeDisabled();
     // 停用置灰（4706 BUILTIN_TENANT_PROTECTED 前端同拒；恢复形态另证）
     expect(screen.getByRole('button', { name: '停用' })).toBeDisabled();
-    // 软删 confirm 入口拦截：钮置灰且点击不弹确认框（不弹窗语义）
+    // 删除 confirm 入口拦截：钮置灰且点击不弹确认框（不弹窗语义）
     const removeBtn = screen.getByRole('button', { name: '删除' });
     expect(removeBtn).toBeDisabled();
     await userEvent.click(removeBtn);
     expect(screen.queryByText('确认删除')).not.toBeInTheDocument();
-    expect(screen.queryByText(/当前版本不支持恢复/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/删除后不可恢复/)).not.toBeInTheDocument();
     expect(patchTenant).not.toHaveBeenCalled();
     expect(deleteTenant).not.toHaveBeenCalled();
   });
@@ -321,7 +320,7 @@ describe('TenantsPage default 行守卫与兜底文案（批③ 4706/4707）', (
       route: '/platform/tenants',
       client: {
         listTenants: vi.fn().mockResolvedValue([
-          { id: 't-def', name: 'default', createdAt: '2026-12-19T08:00:00Z', status: 0, archivedAt: null },
+          { id: 't-def', name: 'default', createdAt: '2026-12-19T08:00:00Z', status: 0 },
         ]),
         patchTenant,
       },
@@ -343,7 +342,7 @@ describe('TenantsPage default 行守卫与兜底文案（批③ 4706/4707）', (
       route: '/platform/tenants',
       client: {
         listTenants: vi.fn().mockResolvedValue([
-          { id: 't-1', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+          { id: 't-1', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1 },
         ]),
         patchTenant,
       },
@@ -364,7 +363,7 @@ describe('TenantsPage default 行守卫与兜底文案（批③ 4706/4707）', (
       route: '/platform/tenants',
       client: {
         listTenants: vi.fn().mockResolvedValue([
-          { id: 't-1', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+          { id: 't-1', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1 },
         ]),
         deleteTenant,
       },

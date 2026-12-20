@@ -1,12 +1,14 @@
 // 项目管理（FE3 → GLOBALVIEW 一期聚合）：跨团队聚合列表（GET /api/projects——
 // 用户所在团队集全项目）；归属列数据驱动显隐（单租户隐租户列、单团队隐团队列，
-// owner 裁定）。新建/改名/归档（软删 antd Modal 危险确认）teamId 一律取行内。
+// owner 裁定）。新建/改名/删除（硬删 antd Modal 危险确认）teamId 一律取行内。
+// 删除 = 硬删（2026-12-20 owner 裁定，无归档态）——绑定会话事务内迁入团队默认
+// 项目（QA-DEF-P2-10），删除影响面弹窗统计绑定清单、成功提示带服务端确认计数。
 // 新建弹窗显式选团队+记忆上次（单团队零负担隐藏选择器）。
 // 默认项目保护 = 服务端 1001 文案透出（前端不做名字判断）。
-// 门控：project:read / project:manage。恢复端点后端 V1 未提供——如实不做恢复操作。
+// 门控：project:read / project:manage。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Checkbox, Collapse, Form, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Collapse, Form, Input, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { ProjectDto } from '@/api/types';
@@ -29,16 +31,15 @@ export function ProjectsPage() {
   const [projects, setProjects] = useState<ProjectDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
-  const [showArchived, setShowArchived] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createForm] = Form.useForm<{ name: string; description?: string; teamId?: string }>();
   const [renameForm] = Form.useForm<{ name: string }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [renaming, setRenaming] = useState<ProjectDto | null>(null);
-  const [archiving, setArchiving] = useState<ProjectDto | null>(null);
+  const [removing, setRemoving] = useState<ProjectDto | null>(null);
   // 删除影响面（QA-DEF-P2-10）：null = 统计中；数组 = 绑定会话清单（空数组 = 无绑定）
-  const [archivingBindings, setArchivingBindings] = useState<
+  const [removingBindings, setRemovingBindings] = useState<
     Array<{ id: string; title: string; lastActiveAt: string }> | null
   >(null);
 
@@ -46,7 +47,7 @@ export function ProjectsPage() {
   const load = useCallback(() => {
     if (!me) return;
     void client
-      .listAllProjects(showArchived)
+      .listAllProjects()
       .then((page) => {
         setLoadError(null);
         setProjects(page.items ?? []);
@@ -55,7 +56,7 @@ export function ProjectsPage() {
         setLoadError(e instanceof Error ? e.message : '项目清单加载失败');
         setProjects([]);
       });
-  }, [client, me, showArchived]);
+  }, [client, me]);
 
   useEffect(() => {
     load();
@@ -109,12 +110,7 @@ export function ProjectsPage() {
       title: '项目',
       dataIndex: 'name',
       ellipsis: true,
-      render: (_, p) => (
-        <span className="cell-title">
-          {p.name}
-          {p.archivedAt != null ? <span className="ml-2 align-middle"><Tag>已归档</Tag></span> : null}
-        </span>
-      ),
+      render: (_, p) => <span className="cell-title">{p.name}</span>,
     },
     // 归属列（GLOBALVIEW ①）：数据驱动显隐——多团队才显团队列、多租户才显租户列
     ...(multiTeam
@@ -162,38 +158,32 @@ export function ProjectsPage() {
             <Button
               type="text"
               size="small"
-              title={p.archivedAt != null ? '查看（归档行仅可查）' : '改名'}
-              aria-label={p.archivedAt != null ? '查看（归档行仅可查）' : '改名'}
+              title="改名"
+              aria-label="改名"
               icon={<Icon name="pencil" size={15} />}
               onClick={() => {
-                if (p.archivedAt != null) {
-                  msg.success('归档行仅可查看；恢复端点后端 V1 未提供（已登记候选）');
-                  return;
-                }
                 setRenaming(p);
                 setDialogError(null);
               }}
             />
-            {p.archivedAt == null ? (
-              <Button
-                type="text"
-                size="small"
-                danger
-                disabled={p.name === '默认项目'}
-                title={p.name === '默认项目' ? '默认项目不可删除' : '删除'}
-                aria-label="删除"
-                icon={<Icon name="archive" size={15} />}
-                onClick={() => {
-                  setArchiving(p);
-                  setArchivingBindings(null);
-                  // 删除影响面统计（QA-DEF-P2-10）：失败降级为无计数基础确认（不阻塞删除）
-                  void client
-                    .listProjectBoundSessions(p.teamId, p.id)
-                    .then(setArchivingBindings)
-                    .catch(() => setArchivingBindings([]));
-                }}
-              />
-            ) : null}
+            <Button
+              type="text"
+              size="small"
+              danger
+              disabled={p.name === '默认项目'}
+              title={p.name === '默认项目' ? '默认项目不可删除' : '删除'}
+              aria-label="删除"
+              icon={<Icon name="archive" size={15} />}
+              onClick={() => {
+                setRemoving(p);
+                setRemovingBindings(null);
+                // 删除影响面统计（QA-DEF-P2-10）：失败降级为无计数基础确认（不阻塞删除）
+                void client
+                  .listProjectBoundSessions(p.teamId, p.id)
+                  .then(setRemovingBindings)
+                  .catch(() => setRemovingBindings([]));
+              }}
+            />
           </span>
         </RequirePerm>
       ),
@@ -247,23 +237,22 @@ export function ProjectsPage() {
     }
   };
 
-  const submitArchive = async () => {
-    if (!archiving || submitting) return;
+  const submitRemove = async () => {
+    if (!removing || submitting) return;
     setSubmitting(true);
     try {
-      // QA-DEF-P2-10 新契约：回执 movedSessions = 服务端确认的迁移清单（比前端预估权威）
-      const { movedSessions } = await client.archiveProject(archiving.teamId, archiving.id);
-      const moved = movedSessions.length;
+      // QA-DEF-P2-10 契约：回执 movedSessions = 服务端确认的迁移会话**计数**（比前端预估权威）
+      const { movedSessions } = await client.deleteProject(removing.teamId, removing.id);
       // 成功提示带影响数（服务端确认口径）
       msg.success(
-        `项目「${archiving.name}」已删除${moved > 0 ? `（${moved} 个会话已移入团队默认项目）` : ''}`,
+        `项目「${removing.name}」已删除${movedSessions > 0 ? `（${movedSessions} 个绑定会话已移至团队默认项目）` : ''}`,
       );
-      setArchiving(null);
+      setRemoving(null);
       load();
     } catch (e: unknown) {
-      // 默认项目归档拒（边界格 A）——透出
-      msg.error(e instanceof Error ? e.message : '归档失败');
-      setArchiving(null);
+      // 默认项目删除拒（边界格 A）——透出
+      msg.error(e instanceof Error ? e.message : '删除项目失败');
+      setRemoving(null);
     } finally {
       setSubmitting(false);
     }
@@ -303,22 +292,11 @@ export function ProjectsPage() {
             </>
           }
           right={
-            <>
-              <Checkbox
-                checked={showArchived}
-                onChange={(e) => {
-                  setShowArchived(e.target.checked);
-                  pager.reset();
-                }}
-              >
-                含已归档
-              </Checkbox>
-              <RequirePerm code="project:manage" scope="team">
-                <Button type="primary" onClick={() => setCreating(true)}>
-                  新建项目
-                </Button>
-              </RequirePerm>
-            </>
+            <RequirePerm code="project:manage" scope="team">
+              <Button type="primary" onClick={() => setCreating(true)}>
+                新建项目
+              </Button>
+            </RequirePerm>
           }
         />
         <div data-testid="data-table" className="flex-1 overflow-auto">
@@ -400,7 +378,7 @@ export function ProjectsPage() {
               />
             </Form.Item>
           ) : null}
-          <Form.Item label="项目名称" name="name" rules={[{ required: true, whitespace: true, message: '项目名称必填' }]} extra="所选团队内唯一（归档行同占名）；会话新建时将以此选择。">
+          <Form.Item label="项目名称" name="name" rules={[{ required: true, whitespace: true, message: '项目名称必填' }]} extra="所选团队内唯一；会话新建时将以此选择。">
             <Input placeholder="例如：官网重构" />
           </Form.Item>
           <Form.Item label="描述" name="description" extra="可选。">
@@ -428,30 +406,31 @@ export function ProjectsPage() {
         </Form>
       </Modal>
 
-      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading） */}
+      {/* 危险操作确认（原 ConfirmDialog → antd Modal：danger ok + confirmLoading）——
+          删除 = 硬删；绑定会话迁默认项目不丢不拦（透明告知 + 可展开明细） */}
       <Modal
-        open={archiving != null}
+        open={removing != null}
         title="删除项目"
         okText="确认删除"
         cancelText="取消"
         okButtonProps={{ danger: true }}
         confirmLoading={submitting}
-        onOk={() => void submitArchive()}
-        onCancel={() => setArchiving(null)}
+        onOk={() => void submitRemove()}
+        onCancel={() => setRemoving(null)}
       >
         <div className="space-y-2">
           <p className="text-sm leading-6 text-[var(--text)]">
-            {`删除「${archiving?.name}」？`}
+            {`删除「${removing?.name}」？删除后不可恢复。`}
           </p>
           {/* QA-DEF-P2-10 删除影响面：计数 + 可展开明细 + 透明告知（会话移入默认项目，不丢不拦） */}
-          {archivingBindings == null ? (
+          {removingBindings == null ? (
             <p className="text-xs text-[var(--muted)]">正在统计绑定的会话…</p>
-          ) : archivingBindings.length > 0 ? (
+          ) : removingBindings.length > 0 ? (
             <>
               <Alert
                 type="warning"
                 showIcon
-                message={`该项目有 ${archivingBindings.length} 个会话`}
+                message={`该项目有 ${removingBindings.length} 个会话`}
                 description="删除后这些会话将移入团队默认项目，可正常继续使用。"
               />
               <Collapse
@@ -459,10 +438,10 @@ export function ProjectsPage() {
                 items={[
                   {
                     key: 'bound-list',
-                    label: `查看绑定会话明细（${archivingBindings.length}）`,
+                    label: `查看绑定会话明细（${removingBindings.length}）`,
                     children: (
                       <div className="space-y-1">
-                        {archivingBindings.map((s) => (
+                        {removingBindings.map((s) => (
                           <div key={s.id} className="flex items-center justify-between gap-2 text-[13px]">
                             <span className="truncate">{s.title.length > 0 ? s.title : '未命名会话'}</span>
                             <span className="cell-muted shrink-0 font-mono text-xs">

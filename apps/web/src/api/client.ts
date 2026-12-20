@@ -67,7 +67,7 @@ const NO_AUTH_PATHS = new Set(['/api/auth/login', '/api/auth/refresh']);
 
 // ---- 死租户防护（批③缺陷配套）：成员侧端点 404+3002 的中央响应链自愈 ----
 //
-// 所属租户被停用/软删后，成员侧租户/团队/会话域端点统一返回 HTTP 404 + code=3002
+// 所属租户被停用/删除后，成员侧租户/团队/会话域端点统一返回 HTTP 404 + code=3002
 // （防探测合并语义，无新码）。命中后交 meStore.noteDeadScope 自愈：即时清死 id 的
 // adk.last* 缓存键 + 防抖（一次风暴一次）重拉 /me——死租户已从 me 投影消失，
 // normalizeCtx 将当前租户/团队回落首个存活项。原请求不重试（重试只会再次 404），
@@ -230,7 +230,7 @@ export class ApiClient {
       });
     } catch (err) {
       if (err instanceof SseHttpError) {
-        // SSE 同款死租户防护（会话域 run 流同受停用/软删影响）
+        // SSE 同款死租户防护（会话域 run 流同受停用/删除影响）
         if (err.status === DEAD_SCOPE_STATUS && err.envelope.code === DEAD_SCOPE_CODE) {
           noteDeadScope(this, deadScopeIdOf(path));
         }
@@ -329,14 +329,14 @@ export class ApiClient {
     return this.httpFetch('/api/platform/tenants', { json: body });
   }
 
-  /** 租户改名/停用恢复（3ee3f70 契约：PATCH /api/platform/tenants/{id}——PlatformAdmin；
-   *  body name/enabled 可选字段，同名唯一校验服务端）。停用钮待 GET 列表回体补
-   *  status/archivedAt 字段后接入（契约缺口已申报）。 */
+  /** 租户改名/停用（PATCH /api/platform/tenants/{id}——PlatformAdmin；
+   *  body name/enabled 可选字段，同名唯一校验服务端）。 */
   patchTenant(id: string, patch: { name?: string; enabled?: boolean }): Promise<unknown> {
     return this.httpFetch(`/api/platform/tenants/${id}`, { method: 'PATCH', json: patch });
   }
 
-  /** 租户软删（archived_at 置当前，关联团队/会话保留可审计；恢复 V1 无端点）。 */
+  /** 租户删除（硬删——2026-12-20 owner 裁定全平台删除一律硬删；级联清成员归属并
+   *  失效判定缓存，内置 default 租户 4706 拒绝）。 */
   deleteTenant(id: string): Promise<void> {
     return this.httpFetch(`/api/platform/tenants/${id}`, { method: 'DELETE' });
   }
@@ -664,13 +664,12 @@ export class ApiClient {
   }
 
   // ---- 项目域（P2 批2 · FE3；团队强绑定隔离同全域口径）。门控 project:read /
-  // 写 project:manage。归档 = DELETE 软删（写 archived_at，V1 无硬删/无恢复端点）；
-  // 默认项目改名/归档双拒（边界格 A，1001 文案透出）；同团队 name 唯一。
+  // 写 project:manage。删除 = 硬删（2026-12-20 owner 裁定：全平台删除一律硬删）；
+  // 默认项目改名/删除双拒（边界格 A，1001 文案透出）；同团队 name 唯一。
 
-  /** 项目清单（默认不含归档行；includeArchived=true 显式含）。 */
-  listProjects(teamId: string, opts?: { includeArchived?: boolean }): Promise<ProjectDto[]> {
-    const qs = opts?.includeArchived ? '?include_archived=true' : '';
-    return this.httpFetch(`/api/teams/${teamId}/projects${qs}`);
+  /** 项目清单。 */
+  listProjects(teamId: string): Promise<ProjectDto[]> {
+    return this.httpFetch(`/api/teams/${teamId}/projects`);
   }
 
   getProject(teamId: string, id: string): Promise<ProjectDto> {
@@ -691,16 +690,10 @@ export class ApiClient {
     return this.httpFetch(`/api/teams/${teamId}/projects/${id}`, { method: 'PATCH', json: patch });
   }
 
-  /** 归档（软删；默认项目拒 1001；已归档幂等原样返回）。 */
-  /** 项目删除（QA-DEF-P2-10 新契约）：回执 data = { project, movedSessions }——
-   * movedSessions = 随删迁移到团队默认项目的会话清单（id/标题/最近活跃）。 */
-  archiveProject(
-    teamId: string,
-    id: string,
-  ): Promise<{
-    project: ProjectDto;
-    movedSessions: Array<{ id: string; title: string; lastActiveAt: string }>;
-  }> {
+  /** 项目删除（QA-DEF-P2-10，硬删）：绑定会话事务内批量迁入团队默认项目——
+   * 回执 data = { movedSessions }（迁移会话**计数**，归档回体的 project 字段随
+   * 归档态退役）。 */
+  deleteProject(teamId: string, id: string): Promise<{ movedSessions: number }> {
     return this.httpFetch(`/api/teams/${teamId}/projects/${id}`, { method: 'DELETE', json: {} });
   }
 
@@ -750,9 +743,9 @@ export class ApiClient {
   }
 
   /** GLOBALVIEW 一期：跨团队聚合项目列表（GET /api/projects——用户所在团队集
-   * 全项目，默认不含归档，includeArchived 同团队域口径；全量不分页） */
-  listAllProjects(includeArchived = false): Promise<Page<ProjectDto>> {
-    return this.httpFetch(`/api/projects${includeArchived ? '?include_archived=true' : ''}`);
+   * 全项目；全量不分页） */
+  listAllProjects(): Promise<Page<ProjectDto>> {
+    return this.httpFetch(`/api/projects`);
   }
 
     /** 供应商绑定会话清单（QA-DEF-P2-09 删除影响面——契约提案：

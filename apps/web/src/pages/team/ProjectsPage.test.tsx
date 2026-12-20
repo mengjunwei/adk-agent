@@ -1,5 +1,5 @@
 // 项目管理页测试（FE3 → GLOBALVIEW 一期）：聚合数据面 / 归属列数据驱动显隐 /
-// 新建显式选团队+记忆上次 / CRUD / 归档软删 / 默认项目保护。
+// 新建显式选团队+记忆上次 / CRUD / 硬删删除 / 默认项目保护。
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -31,14 +31,14 @@ function renderPage(client: unknown) {
 }
 
 const PROJECTS = [
-  { id: 'pj-1', tenantId: 't-1', teamId: 'tm-1', name: '默认项目', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
-  { id: 'pj-2', tenantId: 't-1', teamId: 'tm-1', name: '官网重构', description: '门户站点', createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
+  { id: 'pj-1', tenantId: 't-1', teamId: 'tm-1', name: '默认项目', description: null, createdBy: 'u-1', createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
+  { id: 'pj-2', tenantId: 't-1', teamId: 'tm-1', name: '官网重构', description: '门户站点', createdBy: 'u-1', createdAt: '2026-12-14T08:00:00Z', updatedAt: '2026-12-14T08:00:00Z' },
 ];
 
 // 跨团队聚合面：pj-3 属团队二/租户二（归属列断言用）
 const PROJECTS_MULTI = [
   ...PROJECTS,
-  { id: 'pj-3', tenantId: 't-2', teamId: 'tm-2', name: '数据平台', description: null, createdBy: 'u-1', archivedAt: null, createdAt: '2026-12-14T09:00:00Z', updatedAt: '2026-12-14T09:00:00Z' },
+  { id: 'pj-3', tenantId: 't-2', teamId: 'tm-2', name: '数据平台', description: null, createdBy: 'u-1', createdAt: '2026-12-14T09:00:00Z', updatedAt: '2026-12-14T09:00:00Z' },
 ];
 
 function page(items: typeof PROJECTS) {
@@ -74,13 +74,13 @@ describe('ProjectsPage（GLOBALVIEW 一期 · 聚合面）', () => {
     localStorage.removeItem('adk.lastProjectTeamId');
   });
 
-  it('渲染列表：名称/归档 Tag/描述，数据走聚合端点 listAllProjects（默认不含归档）', async () => {
+  it('渲染列表：名称/描述，数据走聚合端点 listAllProjects', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const listAllProjects = vi.fn().mockResolvedValue(page(PROJECTS));
     renderPage({ listAllProjects });
     await waitFor(() => expect(screen.getByText('默认项目')).toBeInTheDocument());
     expect(screen.getByText('官网重构')).toBeInTheDocument();
-    expect(listAllProjects).toHaveBeenCalledWith(false);
+    expect(listAllProjects).toHaveBeenCalledWith();
     // 单团队：不渲染归属列
     expect(screen.queryByRole('columnheader', { name: '团队' })).not.toBeInTheDocument();
     expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
@@ -92,15 +92,6 @@ describe('ProjectsPage（GLOBALVIEW 一期 · 聚合面）', () => {
     renderPage({ listAllProjects });
     expect(await screen.findByText('选择租户与团队后查看')).toBeInTheDocument();
     expect(listAllProjects).not.toHaveBeenCalled();
-  });
-
-  it('含已归档开关：切换即以 include_archived=true 重拉聚合端点', async () => {
-    await setupMe(makeMeFixture({ teamPerms: PERMS }));
-    const listAllProjects = vi.fn().mockResolvedValue(page(PROJECTS));
-    renderPage({ listAllProjects });
-    await waitFor(() => expect(listAllProjects).toHaveBeenCalledWith(false));
-    await userEvent.click(screen.getByLabelText('含已归档'));
-    await waitFor(() => expect(listAllProjects).toHaveBeenCalledWith(true));
   });
 
   it('归属列数据驱动显隐：多团队显团队列、多租户显租户列（行内 join 名称）', async () => {
@@ -172,16 +163,13 @@ describe('ProjectsPage（GLOBALVIEW 一期 · 聚合面）', () => {
     expect(await screen.findAllByText(/默认项目不可改名/)).not.toHaveLength(0);
   });
 
-  it('删除流：确认后调 archiveProject（QA-DEF-P2-10 删除+迁移语义），影响面计数+明细呈现（teamId 取行内）', async () => {
+  it('删除流：确认后调 deleteProject（QA-DEF-P2-10 硬删+迁移语义），影响面计数+明细呈现（teamId 取行内）', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
-    const archiveProject = vi.fn().mockResolvedValue({
-      project: PROJECTS[1],
-      movedSessions: [{ id: 'bs-1', title: '迁移会话甲', lastActiveAt: '2026-12-14T08:00:00Z' }],
-    });
+    const deleteProject = vi.fn().mockResolvedValue({ movedSessions: 1 });
     const listProjectBoundSessions = vi.fn().mockResolvedValue([
       { id: 'bs-1', title: '迁移会话甲', lastActiveAt: '2026-12-14T08:00:00Z' },
     ]);
-    renderPage({ ...baseClient(), archiveProject, listProjectBoundSessions });
+    renderPage({ ...baseClient(), deleteProject, listProjectBoundSessions });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
     // W-NEW-02：默认项目行删除钮禁用 + tooltip 说明（前端禁用态先于后端拦截）
     const delBtns = screen.getAllByRole('button', { name: '删除' });
@@ -198,9 +186,9 @@ describe('ProjectsPage（GLOBALVIEW 一期 · 聚合面）', () => {
     await userEvent.click(screen.getByText(/查看绑定会话明细/));
     expect(screen.getByText('迁移会话甲')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
-    await waitFor(() => expect(archiveProject).toHaveBeenCalledWith('tm-1', 'pj-2'));
+    await waitFor(() => expect(deleteProject).toHaveBeenCalledWith('tm-1', 'pj-2'));
     // 成功提示带影响数（服务端确认口径 movedSessions）
-    expect(await screen.findAllByText(/1 个会话已移入团队默认项目/)).not.toHaveLength(0);
+    expect(await screen.findAllByText(/1 个绑定会话已移至团队默认项目/)).not.toHaveLength(0);
     expect(listProjectBoundSessions).toHaveBeenCalledWith('tm-1', 'pj-2');
   });
 });

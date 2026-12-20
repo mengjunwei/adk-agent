@@ -1,9 +1,9 @@
-// 租户管理（FE1b→批5-1 antd 换装→租户管理扩展批→8b35c60 契约补齐接入→批③缺陷
-// 配套守卫）：工具栏搜索 + Table + 分页 + 创建/改名/停用恢复/删除行操作（PATCH
-// name/enabled + DELETE 软删）。状态三态=已删除（archivedAt 非空，软删行保留可
-// 审计——恢复 V1 无端点，已删行操作钮隐藏）/ 停用（status 0）/ 启用（status 1）。
-// 内置 default 租户（保护锚=租户名）三写入口前端同拒：改名/停用置灰、软删确认
-// 拦截；恢复不在拒面；服务端 4706/4707 兜底拒绝时 message 原样透出。
+// 租户管理（FE1b→批5-1 antd 换装→租户管理扩展批→8b35c60 契约补齐接入→硬删裁定
+// 适配）：工具栏搜索 + Table + 分页 + 创建/改名/停用/删除行操作（PATCH name/enabled
+// + DELETE 硬删——2026-12-20 owner 裁定全平台删除一律硬删，无归档态）。状态两态=
+// 停用（status 0）/ 启用（status 1）。
+// 内置 default 租户（保护锚=租户名）三写入口前端同拒：改名/停用置灰、删除确认
+// 入口拦截；恢复（enabled:true）不在拒面；服务端 4706/4707 兜底拒绝时 message 原样透出。
 // 页面范式：Toolbar → Table（antd）→ Pagination（antd）→ Modal 表单（antd）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
@@ -28,7 +28,7 @@ export function TenantsPage() {
   const [form] = Form.useForm<{ name: string }>();
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  // 行操作（租户管理扩展批）：改名弹窗 + 软删确认
+  // 行操作（租户管理扩展批）：改名弹窗 + 删除确认（硬删）
   const [renaming, setRenaming] = useState<TenantDto | null>(null);
   const [renameForm] = Form.useForm<{ name: string }>();
   const [renamingBusy, setRenamingBusy] = useState(false);
@@ -73,11 +73,8 @@ export function TenantsPage() {
       width: 90,
       align: 'center',
       key: 'status',
-      render: (_, t) => {
-        // 三态：已删除（软删行保留可审计——恢复 V1 无端点）/ 停用 / 启用
-        if (t.archivedAt != null) return <Tag color="error">已删除</Tag>;
-        return t.status === 0 ? <Tag>停用</Tag> : <Tag color="success">启用</Tag>;
-      },
+      // 两态（硬删裁定：无归档态）——停用 / 启用
+      render: (_, t) => (t.status === 0 ? <Tag>停用</Tag> : <Tag color="success">启用</Tag>),
     },
     {
       title: '租户名称',
@@ -103,11 +100,9 @@ export function TenantsPage() {
       align: 'center',
       key: 'actions',
       render: (_, t) => {
-        // 已删行（软删保留可审计）：恢复 V1 无端点——操作钮整体隐藏
-        if (t.archivedAt != null) return null;
         const active = t.status !== 0;
         // 内置 default 租户保护锚（服务端 authz::BUILTIN_TENANT_NAME）：三个写入口
-        // 前端同拒——改名/停用钮置灰、软删 confirm 入口拦截（不弹窗）；恢复
+        // 前端同拒——改名/停用钮置灰、删除 confirm 入口拦截（不弹窗）；恢复
         // （enabled:true）不在拒面。服务端 4706 兜底拒绝时 message 原样透出。
         const isBuiltinDefault = t.name === 'default';
         return (
@@ -210,7 +205,7 @@ export function TenantsPage() {
     setRemovingBusyId(removing.id);
     try {
       await client.deleteTenant(removing.id);
-      msg.success(`租户「${removing.name}」已删除（软删，数据保留可审计）`);
+      msg.success(`租户「${removing.name}」已删除`);
       setRemoving(null);
       load();
     } catch (e: unknown) {
@@ -347,7 +342,7 @@ export function TenantsPage() {
         </Form>
       </Modal>
 
-      {/* 软删确认（archived_at 置当前——恢复 V1 无端点，警示明确；confirmLoading
+      {/* 硬删确认（2026-12-20 owner 裁定全平台删除一律硬删——警示明确；confirmLoading
           按行锚定 removingBusyId，陈旧 busy 不锁下一行确认钮） */}
       <Modal
         open={removing != null}
@@ -360,8 +355,7 @@ export function TenantsPage() {
         onCancel={() => setRemoving(null)}
       >
         <p className="text-sm leading-6 text-[var(--text)]">
-          {`删除租户「${removing?.name}」？软删保留数据可审计（关联团队、会话一并停用视图）；
-          当前版本不支持恢复，删除前请确认。`}
+          {`删除租户「${removing?.name}」？删除后不可恢复，租户及其团队、成员归属与会话等数据将一并清除，请谨慎操作。`}
         </p>
       </Modal>
 
