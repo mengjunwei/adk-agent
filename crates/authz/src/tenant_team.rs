@@ -102,8 +102,6 @@ impl TenantTeamService {
             created_at: Set(chrono::Utc::now()),
 
             status: Set(1),
-
-            archived_at: Set(None),
         };
         let txn = conn.begin().await.map_err(db_err)?;
         let result = async {
@@ -191,16 +189,293 @@ impl TenantTeamService {
             .map_err(db_err)
     }
 
-    /// 登录终态门（批③ QA 格②③ P1-A/P2-B）：用户是否仍有「存活」租户可入。
-    /// 存活 = status=1 且未软删（[`super::tenant_is_alive`]，与迁移 17 语义一致）。
-    /// 两条入臂与判定层 `load_tenant` 同源：① created_by 锚（创建者恒租户管理员，
-    /// 覆盖无团队成员行的自举特例）；② 团队成员行 → 未归档团队 → 存活租户。
+    /// 删除租户（2026-12-20 owner 裁定：硬删）：行级删除 + 归属链派生数据级联全清。
+    /// 无 archived 行残留；停用（status=0）与删除自此正交——停用保行可恢复，删除
+    /// 不可逆。清理顺序按外键拓扑子表先行（Restrict 链：sessions→teams、
+    /// providers/skills/mcp→teams、sessions→projects、team_members→roles、
+    /// sessions fork 自引用）；无 FK 的旁表（events/pending/boards/launches 等）
+    /// 显式同清。audit_logs 为 append-only 审计历史（FK 豁免②），有意保留。
+    /// 返回值 = 被清理租户的关联用户集（团队成员 ∪ 创建者锚）——调用方在落库后
+    /// 逐用户失效判定缓存（本方法内部不失效：行删后再查集为空）。
+    pub async fn delete_tenant(&self, tenant_id: Uuid) -> AppResult<Vec<Uuid>> {
+        let affected = self.tenant_affected_users(tenant_id).await?;
+        let txn = self.db.conn().begin().await.map_err(db_err)?;
+        let result = async {
+            // UUID 以绑定参数下发（SQLite 侧 uuid 列是 16 字节 blob——文本字面量
+            // 比较恒不命中；其余派生条件一律列对列子查询，方言中性）。双占位语句
+            // 携双参。
+            let backend = txn.get_database_backend();
+            let t = sea_orm::Value::Uuid(Some(tenant_id));
+            async fn exec2<C: sea_orm::ConnectionTrait>(
+                txn: &C,
+                backend: sea_orm::DatabaseBackend,
+                sql: &str,
+                tenant: sea_orm::Value,
+            ) -> Result<(), util::AppError> {
+                txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+                    backend,
+                    sql,
+                    [tenant.clone(), tenant],
+                ))
+                .await
+                .map(|_| ())
+                .map_err(db_err)
+            }
+            async fn exec<C: sea_orm::ConnectionTrait>(
+                txn: &C,
+                backend: sea_orm::DatabaseBackend,
+                sql: &str,
+                tenant: sea_orm::Value,
+            ) -> Result<(), util::AppError> {
+                txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+                    backend,
+                    sql,
+                    [tenant],
+                ))
+                .await
+                .map(|_| ())
+                .map_err(db_err)
+            }
+            // ① 会话旁表（无 FK）：事件/租约/审批等待/投递/子代理派生
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM session_events WHERE session_id IN \
+                 (SELECT id FROM sessions WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM session_assignments WHERE session_id IN \
+                 (SELECT id FROM sessions WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            exec2(
+                &txn,
+                backend,
+                "DELETE FROM approval_pending WHERE tenant_id = ? OR session_id IN \
+                 (SELECT id FROM sessions WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM pending_injections WHERE session_id IN \
+                 (SELECT id FROM sessions WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            exec2(
+                &txn,
+                backend,
+                "DELETE FROM subagent_launches WHERE tenant_id = ? OR parent_session_id IN \
+                 (SELECT id FROM sessions WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            // ② board 族（boards→channels/posts FK Cascade，显式子表先行保三方言一致）
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM board_posts WHERE board_id IN \
+                 (SELECT board_id FROM boards WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM board_channels WHERE board_id IN \
+                 (SELECT board_id FROM boards WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM boards WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            // ③ 会话本体：fork 自引用 Restrict——子（fork）行先行，再清父行
+            //（goals 随 sessions FK Cascade；attachments.session_id SetNull；
+            // llm_models.model_id 会话侧 SetNull 不受阻）
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM sessions WHERE tenant_id = ? AND fork_session_id IS NOT NULL",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM sessions WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            // ④ 审批/壳规则/附件/授权关系（本租户行全清；grants.creator→users
+            // Restrict 只约束删用户，删授权行自身不受阻）
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM approval_rules WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM shell_rules WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM attachments WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM grants WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            // ⑤ 资源表：插件（team 归属）→ 模型 → 供应商 → MCP → skill（team Restrict）
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM plugins WHERE team_id IN \
+                 (SELECT id FROM teams WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM llm_models WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM llm_providers WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM mcp_servers WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM skills WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            // ⑥ 组织结构：成员行（role Restrict 先清）→ 项目（session 已清）→
+            // 团队（sessions/providers/skills/mcp/projects 均已清）→ 角色权限 → 角色
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM team_members WHERE team_id IN \
+                 (SELECT id FROM teams WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM projects WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM teams WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM role_permissions WHERE role_id IN \
+                 (SELECT id FROM roles WHERE tenant_id = ?)",
+                t.clone(),
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM roles WHERE tenant_id = ?",
+                t.clone(),
+            )
+            .await?;
+            // ⑦ 租户行本体
+            exec(&txn, backend, "DELETE FROM tenants WHERE id = ?", t.clone()).await?;
+            Ok(())
+        }
+        .await;
+        finish(txn, result).await?;
+        Ok(affected)
+    }
+
+    /// 租户的关联用户集（团队成员并集 ∪ 创建者锚）——删除/停用前的缓存失效名单。
+    async fn tenant_affected_users(&self, tenant_id: Uuid) -> AppResult<Vec<Uuid>> {
+        let team_ids: Vec<Uuid> = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tenant_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let mut users: HashSet<Uuid> = if team_ids.is_empty() {
+            HashSet::new()
+        } else {
+            db_entities::team_members::Entity::find()
+                .filter(db_entities::team_members::Column::TeamId.is_in(team_ids))
+                .all(self.db.conn())
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .map(|m| m.user_id)
+                .collect()
+        };
+        if let Some(t) = db_entities::tenants::Entity::find_by_id(tenant_id)
+            .one(self.db.conn())
+            .await
+            .map_err(db_err)?
+            && let Some(creator) = t.created_by
+        {
+            users.insert(creator);
+        }
+        Ok(users.into_iter().collect())
+    }
+
+    /// 登录终态门（批③ QA 格②③ P1-A/P2-B；硬删裁定修订）：用户是否仍有「存活」
+    /// 租户可入。存活 = status=1（[`super::tenant_is_alive`] 单一事实源；已删租户
+    /// 行级消失——成员行随删不经本判定）。两条入臂与判定层 `load_tenant` 同源：
+    /// ① created_by 锚（创建者恒租户管理员，覆盖无团队成员行的自举特例）；
+    /// ② 团队成员行 → 未归档团队 → 存活租户。
     /// 平台管理员不走本判定（登录路由先查 is_platform_admin 短路）。
     pub async fn has_alive_tenancy(&self, user_id: Uuid) -> AppResult<bool> {
         let creator_alive = db_entities::tenants::Entity::find()
             .filter(db_entities::tenants::Column::CreatedBy.eq(user_id))
             .filter(db_entities::tenants::Column::Status.eq(1))
-            .filter(db_entities::tenants::Column::ArchivedAt.is_null())
             .one(self.db.conn())
             .await
             .map_err(db_err)?
@@ -234,17 +509,16 @@ impl TenantTeamService {
         Ok(db_entities::tenants::Entity::find()
             .filter(db_entities::tenants::Column::Id.is_in(tenant_ids))
             .filter(db_entities::tenants::Column::Status.eq(1))
-            .filter(db_entities::tenants::Column::ArchivedAt.is_null())
             .one(self.db.conn())
             .await
             .map_err(db_err)?
             .is_some())
     }
 
-    /// 终态翻转后的判定缓存即时失效（停用/恢复/软删共用；QA 格②③ P1-A/P2-B 的
+    /// 终态翻转后的判定缓存即时失效（停用/恢复/删除共用；QA 格②③ P1-A/P2-B 的
     /// 即时性面——判定集缓存 30s TTL，不失效则成员侧拒绝/恢复滞后半个 TTL 窗口）。
     /// 覆盖租户全员（团队成员行并集）+ 创建者锚。先提交后失效惯例——调用方须在
-    /// 落库之后调用。
+    /// 落库之后调用；删除场景行已清、名单须落库前取（见 [`Self::delete_tenant`]）。
     pub async fn invalidate_tenant_users(&self, tenant_id: Uuid) -> AppResult<()> {
         let team_ids: Vec<Uuid> = db_entities::teams::Entity::find()
             .filter(db_entities::teams::Column::TenantId.eq(tenant_id))
@@ -876,10 +1150,9 @@ async fn assert_tenant<C: ConnectionTrait>(conn: &C, tenant_id: Uuid) -> AppResu
         .map(|_| ())
 }
 
-/// 用户必须存在且未软删。
+/// 用户必须存在（软删机制退役——行存在即可）。
 async fn assert_active_user<C: ConnectionTrait>(conn: &C, user_id: Uuid) -> AppResult<()> {
     db_entities::users::Entity::find_by_id(user_id)
-        .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(conn)
         .await
         .map_err(db_err)?
@@ -1030,7 +1303,7 @@ async fn insert_team<C: ConnectionTrait>(
         name: Set(name.to_string()),
         created_by: Set(actor),
         created_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
+        archived_at: Set(None), // 归档/恢复特性（非删除语义）
     }
     .insert(conn)
     .await
@@ -1065,7 +1338,6 @@ async fn seed_default_project<C: ConnectionTrait>(
         name: Set(DEFAULT_PROJECT_NAME.to_string()),
         description: Set(None),
         created_by: Set(actor),
-        archived_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }

@@ -86,12 +86,10 @@ impl Fixture {
             db_entities::users::ActiveModel {
                 id: Set(id),
                 username: Set(Some(name.into())),
-                deleted_username: Set(None),
                 password_hash: Set("x".into()),
                 display_name: Set(name.into()),
                 is_platform_admin: Set(false),
                 created_at: Set(chrono::Utc::now()),
-                deleted_at: Set(None),
                 disabled_at: Set(None),
             }
             .insert(self.book.conn())

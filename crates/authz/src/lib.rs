@@ -38,12 +38,13 @@ pub(crate) fn db_err(e: sea_orm::DbErr) -> AppError {
     AppError::Database(e.to_string())
 }
 
-/// 租户终态单一事实源（批③ QA 格②③收口 P1-A/P2-B）：存活 = status=1（启用）且
-/// 未软删（archived_at 为 NULL）——语义与迁移 17 一致。停用/软删租户在判定层对
-/// 成员整体出界；`tenant_alive`/`load_tenant`/`load_team` 与 http-api 会话上下文
-/// 共用本判定，不得各自复刻条件。
+/// 租户终态单一事实源（批③ QA 格②③收口 P1-A/P2-B；2026-12-20 硬删裁定修订）：
+/// 存活 = status=1（启用）。软删机制已退役——已删租户行级消失（成员行随删，
+/// 判定天然出界），停用（status=0）租户行仍在、由本判定整体出界。停用租户在
+/// 判定层对成员整体出界；`tenant_alive`/`load_tenant`/`load_team` 与 http-api
+/// 会话上下文共用本判定，不得各自复刻条件。
 pub fn tenant_is_alive(t: &db_entities::tenants::Model) -> bool {
-    t.status == 1 && t.archived_at.is_none()
+    t.status == 1
 }
 
 /// 判定作用域。
@@ -205,8 +206,8 @@ impl GrantsBook {
             }))
     }
 
-    /// 租户准入：None = 不是该租户成员（含租户已停用/已软删——终态租户成员整体
-    /// 出界，防探测与不存在同语义）。
+    /// 租户准入：None = 不是该租户成员（含租户已停用——终态租户成员整体
+    /// 出界，防探测与不存在同语义；已删租户行级消失，同为 None）。
     pub async fn tenant_access(
         &self,
         user_id: Uuid,
@@ -437,10 +438,10 @@ impl GrantsBook {
         else {
             return Ok(None);
         };
-        // 终态门（批③ QA 格②③ P1-A/P2-B）：停用（status=0）或软删（archived_at
-        // 非空）租户对成员/创建者一律出界（None=不在作用域内，404 防探测与团队
-        // 归档同口径）。平台管理员不经本判定（平台作用域是 is_platform_admin 纯
-        // 函数），停用租户仍可经平台端点恢复。
+        // 终态门（批③ QA 格②③ P1-A/P2-B；硬删裁定后 = 停用 status=0）：停用租户
+        // 对成员/创建者一律出界（None=不在作用域内，404 防探测与团队归档同口径）。
+        // 平台管理员不经本判定（平台作用域是 is_platform_admin 纯函数），停用租户
+        // 仍可经平台端点恢复。已删租户行级消失（成员行随删），不经本分支。
         if !tenant_is_alive(&tenant) {
             return Ok(None);
         }
@@ -504,9 +505,9 @@ impl GrantsBook {
         if team.archived_at.is_some() {
             return Ok(None);
         }
-        // 终态门（批③ QA 格②③ P1-A/P2-B）：父租户停用/软删 → 团队作用域一并出界
+        // 终态门（批③ QA 格②③ P1-A/P2-B）：父租户停用 → 团队作用域一并出界
         // （成员归属经团队派生，租户终态必须拦在团队视图之前——否则团队级码仍可
-        // 经 /api/teams/{id}/* 旁路存活租户的拒绝语义）
+        // 经 /api/teams/{id}/* 旁路存活租户的拒绝语义。已删租户行级消失，不经本分支）
         let tenant_alive = db_entities::tenants::Entity::find_by_id(team.tenant_id)
             .one(self.db.conn())
             .await
