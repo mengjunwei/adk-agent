@@ -189,6 +189,81 @@ describe('SessionsPage（会话管理页 · 导航重设计形态①）', () => 
     );
   });
 
+  it('连续删除：第一笔成功复位 pending → 第二个会话确认钮可点可成（终验缺陷回归锚）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    const httpFetch = makeHttpFetch({
+      '/api/sessions': (_path, init) => {
+        if (init?.method === 'DELETE') return {};
+        return { items: SESSIONS, nextCursor: null };
+      },
+    });
+    renderPage(
+      makeClient({
+        listAllSessions: vi.fn().mockResolvedValue({ items: SESSIONS, nextCursor: null }),
+        listAllProjects: vi.fn().mockResolvedValue({ items: PROJECTS }),
+        httpFetch,
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('评审评审任务')).toBeInTheDocument());
+    // 第一笔：删 s-1 成功
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() =>
+      expect(httpFetch).toHaveBeenCalledWith(
+        '/api/sessions/s-1',
+        expect.objectContaining({ method: 'DELETE' }),
+      ),
+    );
+    // 成功路已关弹窗（busy 经 finally 复位——陈旧 loading 不残留；antd 关闭态保 DOM，断言 hidden）
+    await waitFor(() => expect(screen.getByText(/物理清除，不可恢复/)).not.toBeVisible());
+    // 第二笔：删 s-2——确认钮必须立即可点（不复现卡死）
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[1]!);
+    const confirmBtn = screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(false);
+    await userEvent.click(confirmBtn);
+    await waitFor(() =>
+      expect(httpFetch).toHaveBeenCalledWith(
+        '/api/sessions/s-2',
+        expect.objectContaining({ method: 'DELETE' }),
+      ),
+    );
+  });
+
+  it('删除失败重试：第一笔 reject 复位确认钮 → 第二笔可发（失败路不卡死后续）', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    let deleteCalls = 0;
+    const httpFetch = makeHttpFetch({
+      '/api/sessions': (_path, init) => {
+        if (init?.method === 'DELETE') {
+          deleteCalls += 1;
+          if (deleteCalls === 1) return Promise.reject(new Error('网络抖动'));
+          return {};
+        }
+        return { items: SESSIONS, nextCursor: null };
+      },
+    });
+    renderPage(
+      makeClient({
+        listAllSessions: vi.fn().mockResolvedValue({ items: SESSIONS, nextCursor: null }),
+        listAllProjects: vi.fn().mockResolvedValue({ items: PROJECTS }),
+        httpFetch,
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('评审评审任务')).toBeInTheDocument());
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteCalls).toBe(1));
+    // 失败路：弹窗保持打开，busy 经 finally 复位——确认钮恢复可点（重试入口）
+    await waitFor(() => {
+      const btn = screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteCalls).toBe(2));
+    // 第二笔成功：弹窗关闭（关闭态保 DOM，断言 hidden）
+    await waitFor(() => expect(screen.getByText(/物理清除，不可恢复/)).not.toBeVisible());
+  });
+
   it('新建会话：三字段弹窗（团队/项目/供应商联动）→ POST body 携带 source/projectId/providerId → 跳聊天页', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const listProjects = vi.fn().mockResolvedValue([

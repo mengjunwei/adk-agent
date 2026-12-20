@@ -49,7 +49,10 @@ export function SessionsPage() {
   const [renameForm] = Form.useForm<{ title: string }>();
   const [renamingBusy, setRenamingBusy] = useState(false);
   const [removing, setRemoving] = useState<SessionDto | null>(null);
-  const [removingBusy, setRemovingBusy] = useState(false);
+  // 删除在途行锚（按行隔离，不全局锁）：只锚当前确认行的 id——确认钮 loading 仅对
+  // 被删行生效；复位走 finally（成功/失败/超时三路都清），防陈旧 busy 卡死后续删除
+  // （终验缺陷：成功路只关弹窗不复位 busy，第二个会话确认钮卡 loading）
+  const [removingBusyId, setRemovingBusyId] = useState<string | null>(null);
 
   // 创建弹窗（三段必选+单飞闸+15s 竞速——侧栏原语义，直建快路径不迁移：管理页
   // 语义=显式弹窗，零选择负担由预选默认项目/首启用供应商承担）
@@ -179,13 +182,14 @@ export function SessionsPage() {
       load();
     } catch (e: unknown) {
       msg.error(e instanceof Error ? e.message : '重命名失败');
+    } finally {
       setRenamingBusy(false);
     }
   };
 
   const confirmRemove = async () => {
     if (!removing) return;
-    setRemovingBusy(true);
+    setRemovingBusyId(removing.id);
     try {
       await client.httpFetch(`/api/sessions/${removing.id}`, { method: 'DELETE', json: {} });
       msg.success('会话已删除');
@@ -193,7 +197,8 @@ export function SessionsPage() {
       load();
     } catch (e: unknown) {
       msg.error(e instanceof Error ? e.message : '删除会话失败');
-      setRemovingBusy(false);
+    } finally {
+      setRemovingBusyId(null);
     }
   };
 
@@ -469,14 +474,15 @@ export function SessionsPage() {
         </Form>
       </Modal>
 
-      {/* 删除确认（物理清除——侧栏原语义） */}
+      {/* 删除确认（物理清除——侧栏原语义；confirmLoading 按行锚定 removingBusyId，
+          陈旧 busy 不会锁到下一行的确认钮） */}
       <Modal
         open={removing != null}
         title="删除会话"
         okText="确认删除"
         cancelText="取消"
         okButtonProps={{ danger: true }}
-        confirmLoading={removingBusy}
+        confirmLoading={removingBusyId === (removing?.id ?? null)}
         onOk={() => void confirmRemove()}
         onCancel={() => setRemoving(null)}
       >
