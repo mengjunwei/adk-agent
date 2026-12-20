@@ -273,6 +273,8 @@ async fn setup(
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
         // 无人值守 run store（Task 5）：本测试为 attended 路径，恒 None
         durable_runs: None,
+        // 记忆后端（[memory] 域）：本测试不装配，恒 None（零泄漏缺省）
+        memory: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
     }
 }

@@ -122,6 +122,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "adk-memory"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a48e0efe30d3eaa848938da239be06f7e40d2c299b7f5882864f12adb57a0a3"
+dependencies = [
+ "adk-core",
+ "async-trait",
+ "chrono",
+ "pgvector",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "adk-model"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -358,6 +376,7 @@ dependencies = [
  "adk-agent",
  "adk-core",
  "adk-eval",
+ "adk-memory",
  "adk-runner",
  "adk-session",
  "async-stream",
@@ -376,6 +395,7 @@ dependencies = [
  "sea-orm",
  "serde_json",
  "session-store",
+ "sqlx",
  "storage",
  "tokio",
  "tools",
@@ -5180,6 +5200,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3673cba5b9a124916096a423b806a9f29620972c6c97b08db5f2053e9428b481"
 dependencies = [
  "serde",
+ "sqlx",
 ]
 
 [[package]]

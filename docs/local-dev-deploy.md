@@ -54,6 +54,10 @@ cargo run -p admin-cli -- migrate
 | `ADK_TELEMETRY__OTLP_ENDPOINT` | 空（不外发） | OTLP 端点，本地留空 |
 | `ADK_STORAGE__*`（`[storage] backend/endpoint/bucket`） | `local` + 空 | 对象存储；solo 默认本地盘 |
 | `ADK_PROFILE` | `solo` | 也可 `--profile` 覆盖 |
+| `ADK_MEMORY__ENABLED`（`[memory] enabled`） | `false` | 长期记忆域总开关（kill switch 默认关） |
+| `ADK_MEMORY__BACKEND`（`[memory] backend`） | `sqlite` | 记忆后端：`sqlite`（单机）/ `postgres`（集群；**cluster 态禁止 sqlite**，启动即拒「集群态须 PG」） |
+| `ADK_MEMORY__SQLITE__PATH`（`[memory.sqlite] path`） | `data/adk-memory.db` | SQLite 记忆库文件（独立文件，与业务库双池隔离） |
+| `ADK_MEMORY__POSTGRES__DSN`（`[memory.postgres] dsn`） | 空 | PG 记忆库连接串（backend=postgres 必填非空） |
 
 ### config.toml 最小样例（本地开发推荐）
 
@@ -70,6 +74,15 @@ dsn = "sqlite://data/dev-adk.db?mode=rwc"
 
 [telemetry]
 log_level = "info"
+
+# 长期记忆域（默认关闭；开启即挂入 Runner 工具面 search_memory/add）
+#[memory]
+#enabled = true
+#backend = "sqlite"                     # sqlite（单机）/ postgres（集群态必选）
+#[memory.sqlite]
+#path = "data/adk-memory.db"            # 独立 SQLite 文件（与业务库双池隔离）
+#[memory.postgres]
+#dsn = "postgres://user:pass@db:5432/adk-memory"  # backend=postgres 必填
 ```
 
 等价环境变量形态（脚本/CI 用）：

@@ -90,6 +90,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 dashmap = "6"
 similar = "2"
 glob = "0.3"
+# sqlx（0.9，与 adk-session/adk-memory 框架家族同版）：memory 装配侧 PG 离线构造
+# （connect_lazy + PostgresMemoryService::from_pool）直连所需；sqlite/postgres 驱动
+# feature 与 adk-memory 声明并集统一，root 只声明装配代码实际引用面
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # 外部依赖（adk-rust 框架，D8；default-features=false 精确裁剪）
 adk-core = { version = "3.0.0", default-features = false }
@@ -99,6 +103,10 @@ adk-eval = "3.0.0"  # TraceAnalyzer：LoopGuard 循环判定（工具调用冗�
 adk-browser = "3.0.0"  # WebDriver 真浏览器工具集（thirtyfour 驱动 Chrome——JS 壳/SPA/反爬页的升级通道）
 adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
 adk-session = { version = "3.0.0", default-features = false, features = ["sqlite"] } # sqlite run store（DurableRunStore/ScheduleStore 后端）
+# 记忆域双后端并存编译（[memory] 配置驱动择一装配）：sqlite-memory=单机 FTS5 关键词；
+# database-memory=集群 PG（自带 tsvector 关键词回落——V1 纯关键词不接 EmbeddingProvider，
+# pgvector 扩展仅建表 schema 需要，检索不走向量）；向量语义检索留后续批次
+adk-memory = { version = "3.0.0", default-features = false, features = ["sqlite-memory", "database-memory"] }
 adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }
 # skill 内核积木（二期 skill P2；agentskills.io 规范全集：目录发现/frontmatter 解析/
 # 内容 hash 索引/加权选择/SkillToolset 渐进披露工具集；progressive-disclosure 提供

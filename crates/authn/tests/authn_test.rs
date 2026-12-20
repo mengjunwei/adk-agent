@@ -350,13 +350,15 @@ async fn login_chain_on_populated_migrated_database() {
         .unwrap_or_else(|e| panic!("verify_access 失败: {e:?}"));
     assert_eq!(
         principal.user_id.to_string(),
-        uuid::Uuid::parse_str(&uid_hex).unwrap().to_string()
+        uuid::Uuid::parse_str(&uid_hex)
+            .unwrap_or_else(|e| panic!("uid_hex 解析失败: {e}"))
+            .to_string()
     );
     // 其余 users 查询面
     assert!(
         svc.find_active_by_username("qa-walk-user")
             .await
-            .unwrap()
+            .unwrap_or_else(|e| panic!("按名查询失败: {e:?}"))
             .is_some(),
         "按名可查"
     );
@@ -366,7 +368,11 @@ async fn login_chain_on_populated_migrated_database() {
         .unwrap_or_else(|e| panic!("列表失败: {e:?}"));
     assert_eq!(accounts.len(), 1, "列表命中造数行");
     assert!(
-        svc.platform_admin_count().await.unwrap() == 0 || true,
+        svc.platform_admin_count()
+            .await
+            .unwrap_or_else(|e| panic!("计数查询失败: {e:?}"))
+            == 0
+            || true,
         "计数查询不炸即达锁面目的"
     );
 }

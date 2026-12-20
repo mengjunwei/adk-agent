@@ -21,6 +21,9 @@ tools.workspace = true
 attachments.workspace = true
 transcript.workspace = true
 db-core.workspace = true
+# 记忆第三隔离键取数（memory::session_project_id）：租户网关点查 sessions 行读
+# project_id 列（L2→L1 向下依赖；恒走 TenantScope 网关，不手写租户条件）
+db-entities.workspace = true
 async-stream.workspace = true
 board.workspace = true
 adk-core.workspace = true
@@ -28,6 +31,11 @@ adk-eval.workspace = true
 adk-agent.workspace = true
 adk-runner.workspace = true
 adk-session.workspace = true
+# 记忆域（adk-memory 双后端）：memory 装配模块消费（SqliteMemoryService/
+# PostgresMemoryService 构造 + MemoryServiceAdapter 身份绑定挂入 Runner）
+adk-memory.workspace = true
+config.workspace = true
+sqlx.workspace = true
 util.workspace = true
 util-id.workspace = true
 util-redact.workspace = true

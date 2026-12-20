@@ -36,6 +36,21 @@ pub struct AgentBuildContext {
     /// Some 时 build_runner 挂 `durable_run_store`（adk-runner builder.rs:531 一行挂点）；
     /// None=不挂（attended 在线路径，语义不变）。
     pub durable_runs: Option<Arc<dyn adk_core::DurableRunStore>>,
+    /// 记忆挂点（`[memory]` 域，memory 装配模块产出）：Some 时 build_runner 挂
+    /// `memory_service`（adk-runner builder.rs:277 一行挂点）——Runner 经
+    /// invocation_ctx.with_memory 暴露给工具面（search_memory/add）。适配器在
+    /// assemble 段构造期绑定租户/属主身份（memory_identity 隔离映射 V1）；
+    /// None=不挂（enabled=false 零泄漏缺省）。
+    pub memory: Option<Arc<dyn adk_core::Memory>>,
+}
+
+impl AgentBuildContext {
+    /// 记忆挂点接线（consume 式，AgentBuildContext 不可 Clone）：Some 时
+    /// build_runner 挂 memory_service。仅 Runner 侧消费（agent 侧无需记忆）。
+    pub fn with_memory(mut self, memory: Option<Arc<dyn adk_core::Memory>>) -> Self {
+        self.memory = memory;
+        self
+    }
 }
 
 impl AgentBuildContext {
@@ -124,6 +139,12 @@ pub async fn build_runner(
     // 该会话未完结 durable runs（adk-runner runner.rs:3027）——goal 消费端零改动的前提
     if let Some(store) = ctx.durable_runs {
         b = b.durable_run_store(store);
+    }
+    // 记忆挂点（`[memory]` 域）：挂上后 Runner 经 invocation_ctx.with_memory 把
+    // search_memory/add 暴露给工具面（adk-runner runner.rs:1339）——身份绑定在
+    // 适配器构造期完成（memory_identity 隔离映射，V1 纯关键词零 EmbeddingProvider）
+    if let Some(memory) = ctx.memory {
+        b = b.memory_service(memory);
     }
     b.build()
         .map_err(|e| AppError::Internal(format!("Runner 构造失败：{} {}", e.code, e.message)))

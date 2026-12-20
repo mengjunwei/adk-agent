@@ -172,6 +172,8 @@ fn make_ctx(
         context_compaction: None,
         summarizing_history_compactor: None,
         durable_runs,
+        // 记忆挂点（[memory] 域）：本测试不装配，恒 None（零泄漏缺省）
+        memory: None,
     }
 }
 
