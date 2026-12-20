@@ -1881,7 +1881,11 @@ async fn tenant_name_globally_unique_on_create() {
         Some(serde_json::json!({ "name": "  dup-name  " })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "空白变体同名拒绝 400：{body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "空白变体同名拒绝 400：{body}"
+    );
     assert_eq!(body["code"], 4708, "空白变体 4708：{body}");
 
     // 保护锚闭环面：default 占位后，第二台 default 同拒
@@ -1902,7 +1906,11 @@ async fn tenant_name_globally_unique_on_create() {
         Some(serde_json::json!({ "name": "default" })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "第二台 default 拒绝 400：{body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "第二台 default 拒绝 400：{body}"
+    );
     assert_eq!(body["code"], 4708, "第二台 default 4708：{body}");
 
     // 改名撞占用：他租户改名撞既有名 → 同码 4708（含撞 default——绕 default
@@ -1925,6 +1933,10 @@ async fn tenant_name_globally_unique_on_create() {
         Some(serde_json::json!({ "name": "default" })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "改名撞 default 拒绝 400：{body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "改名撞 default 拒绝 400：{body}"
+    );
     assert_eq!(body["code"], 4708, "改名撞名 4708：{body}");
 }

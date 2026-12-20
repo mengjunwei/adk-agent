@@ -8,7 +8,7 @@ use axum::http::{Method, Request, StatusCode};
 use tower::ServiceExt;
 
 use http_api::test_support::sign_access_token as signed_access_token;
-use sea_orm::Set;
+use sea_orm::{ActiveModelTrait, Set};
 
 async fn send(
     app: &axum::Router,
@@ -146,8 +146,7 @@ async fn aggregate_lists_exclude_dead_tenant_rows() {
     assert!(!session_id.is_empty(), "会话 id：{json}");
 
     // 删除前对照：五聚合面均见该租户行（泄漏形态基线——成员臂活着）
-    let (status, json) =
-        send(&app, Method::GET, "/api/projects", Some(&m), None).await;
+    let (status, json) = send(&app, Method::GET, "/api/projects", Some(&m), None).await;
     assert_eq!(status, StatusCode::OK, "projects 聚合 200：{json}");
     assert!(
         !json["data"]["items"]
@@ -206,7 +205,12 @@ async fn aggregate_lists_exclude_dead_tenant_rows() {
     assert_eq!(status, StatusCode::OK, "软删 200");
 
     // 五面复探：行全部消失（终态门生效——死租户团队不产生聚合可见臂）
-    for path in ["/api/projects", "/api/providers", "/api/skills", "/api/mcp-servers"] {
+    for path in [
+        "/api/projects",
+        "/api/providers",
+        "/api/skills",
+        "/api/mcp-servers",
+    ] {
         let (status, json) = send(&app, Method::GET, path, Some(&m), None).await;
         assert_eq!(status, StatusCode::OK, "{path} 聚合 200：{json}");
         assert!(
