@@ -474,6 +474,12 @@ mod cluster_layer_tests {
             self_node: "http://10.0.0.9:8080".into(),
             self_node_uuid: self_uuid,
             probe: kv_redis::test_support::static_probe(false),
+            // M5 鉴权前置：同 issuer 密钥（sign_access_token 测试锚）+ 会话存在性
+            auth: Arc::new(authn::AuthService::new(
+                db.clone(),
+                util_crypto::jwt::JwtIssuer::new(&[3u8; 32]),
+            )),
+            db,
         })
     }
 
@@ -481,8 +487,10 @@ mod cluster_layer_tests {
     /// 判定挂在 audit 外层，短路响应绕过 audit_mw——本断言即层序回归探针）。
     #[tokio::test]
     async fn redirect_response_still_reaches_audit_chain() {
-        // minimal_state 三元组（组织基座租户/团队种子随行）——测试只用 state
-        let (mut state, _, _) = crate::test_support::minimal_state().await;
+        // minimal_org 四元组（组织基座租户/团队种子随行 + tester 用户 id——M5 前置门
+        // 需要已认证请求 + 真实会话行才能到达判定层）
+        let org = crate::test_support::minimal_org().await;
+        let mut state = org.state;
         let recorder = Arc::new(CollectingRecorder {
             hits: std::sync::Mutex::new(Vec::new()),
         });
@@ -496,12 +504,59 @@ mod cluster_layer_tests {
             inner.audit = Some(recorder.clone() as Arc<dyn AuditRecorder>);
         }
         let db = state.inner.db.clone();
-        let app = build_router_with_cluster(state, remote_cluster_router(db));
+        let app = build_router_with_cluster(state, remote_cluster_router(db.clone()));
+        // 造会话行（M5 前置门②：判定层只对真实会话开放）+ 签发 tester 令牌
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::Set;
+        let now = chrono::Utc::now();
+        let provider = uuid::Uuid::now_v7();
+        db_entities::llm_providers::ActiveModel {
+            id: Set(provider),
+            tenant_id: Set(org.tenant),
+            team_id: Set(org.team),
+            name: Set("audit-layer-provider".into()),
+            protocol: Set(1),
+            base_url: Set("https://example.invalid/v1".into()),
+            api_key_enc: Set(None),
+            key_suffix: Set(None),
+            enabled: Set(true),
+            owner_user_id: Set(org.admin_user),
+            visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("插供应商失败: {e}"));
+        let project =
+            db_entities::fixtures::seed_project(db.conn(), org.tenant, org.team, org.admin_user)
+                .await;
         let sid = uuid::Uuid::now_v7();
+        db_entities::sessions::ActiveModel {
+            id: Set(sid),
+            tenant_id: Set(org.tenant),
+            owner_user_id: Set(org.admin_user),
+            team_id: Set(org.team),
+            visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+            project_id: Set(project),
+            provider_id: Set(provider),
+            title: Set(Some("audit 层序测试会话".into())),
+            model_id: Set(None),
+            settings: Set(None),
+            source: Set(1),
+            fork_session_id: Set(None),
+            fork_ordinal: Set(None),
+            last_active_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("插会话行失败: {e}"));
+        let token = crate::test_support::sign_access_token(org.admin_user);
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri(format!("/api/sessions/{sid}/run"))
             .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
             .body(axum::body::Body::from("{}"))
             .unwrap_or_else(|e| panic!("请求构造失败：{e}"));
         let resp = tower::ServiceExt::oneshot(app, req).await.ok();

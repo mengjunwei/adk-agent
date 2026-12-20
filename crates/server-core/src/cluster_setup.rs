@@ -142,12 +142,8 @@ pub async fn serve_cluster(
         self_addr.clone(),
         self_node_uuid,
     ));
-    let cluster_router = Arc::new(http_api::routing::ClusterRouter {
-        router: Arc::clone(&session_router),
-        self_node: self_addr.clone(),
-        self_node_uuid,
-        probe: Arc::clone(&probe),
-    });
+    // cluster_router（路由判定中间件服务）延后到 ds 装配后构造——M5 鉴权前置需
+    // ds.auth（与 handler Auth 提取器同源校验），见第 8 步后注释
 
     // 6) 关停信号与后台任务（CancellationToken → watch 桥接：NodeSync 以 watch 为形参）
     let (stop_tx, shutdown_rx) = watch::channel(false);
@@ -185,6 +181,17 @@ pub async fn serve_cluster(
         shutdown.clone(),
     )
     .await?;
+    // 集群路由判定服务（延后构造：M5 鉴权前置需要 ds.auth——执行面拦截面在
+    // decide()（assign 落行 + 租约获取）前先验 Bearer（401）+ 会话存在性（404），
+    // session_assignments（无 FK 无回收）与租约写面对匿名/不存在会话流量关闭）
+    let cluster_router = Arc::new(http_api::routing::ClusterRouter {
+        router: Arc::clone(&session_router),
+        self_node: self_addr.clone(),
+        self_node_uuid,
+        probe: Arc::clone(&probe),
+        auth: Arc::clone(&ds.auth),
+        db: db.as_ref().clone(),
+    });
     // 子代理装配段（Task 5；与 serve_solo 同构调用 assemble_subagent_for_serve
     // 防漂移）——先于 goal 装配（runs 共享连接 + hook/sink 经 wiring 注入）与
     // http state 构造（Inner.subagents 挂点 + capabilities 能力位直填）；run store

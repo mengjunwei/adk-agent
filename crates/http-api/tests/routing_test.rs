@@ -8,11 +8,13 @@ use std::sync::Arc;
 
 use common::FakeView;
 use http_api::routing::{ClusterRouter, RoutingDecision, extract_session_id};
+use sea_orm::EntityTrait;
+use sea_orm::Set;
 
 async fn new_router(
     nodes: Vec<(String, String, u64)>,
     healthy: bool,
-) -> Option<Arc<ClusterRouter>> {
+) -> Option<(Arc<ClusterRouter>, Arc<db_core::Database>)> {
     let db = common::setup_db().await?;
     let view = Arc::new(FakeView::with(nodes));
     let transcript = common::transcript_for(&db).await?;
@@ -20,7 +22,7 @@ async fn new_router(
     // 门闩在实例字段——裸 InMemoryLeaseStore 不可直传，e93b732 直替后同款）
     let lease = agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new()));
     let router = Arc::new(cluster::SessionRouter::new(
-        db,
+        db.clone(),
         view.clone() as Arc<dyn cluster::MembershipView>,
         lease,
         Arc::new(transcript),
@@ -33,12 +35,106 @@ async fn new_router(
     } else {
         kv_redis::test_support::static_probe(false)
     };
-    Some(Arc::new(ClusterRouter {
-        router,
-        self_node: "http://10.0.0.9:8080".into(),
-        self_node_uuid: uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000009").ok()?,
-        probe,
-    }))
+    Some((
+        Arc::new(ClusterRouter {
+            router,
+            self_node: "http://10.0.0.9:8080".into(),
+            self_node_uuid: uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000009").ok()?,
+            probe,
+            // M5 鉴权前置：与 handler Auth 提取器同源（同 issuer 密钥签发的
+            // access token 可验）——sign_access_token 测试锚同款
+            auth: Arc::new(authn::AuthService::new(
+                db.as_ref().clone(),
+                util_crypto::jwt::JwtIssuer::new(&[3u8; 32]),
+            )),
+            db: db.as_ref().clone(),
+        }),
+        db,
+    ))
+}
+
+/// 造组织链 + 会话行（M5 前置门②的正例夹具）：租户 → 未停用用户 → 团队 →
+/// 项目 → 供应商 → 会话。返回 (user_id, session_id)。
+async fn seed_session(db: &db_core::Database) -> (uuid::Uuid, uuid::Uuid) {
+    use sea_orm::ActiveModelTrait;
+    let now = chrono::Utc::now();
+    let tenant = uuid::Uuid::now_v7();
+    let user = uuid::Uuid::now_v7();
+    db_entities::tenants::ActiveModel {
+        id: Set(tenant),
+        created_by: Set(Some(user)),
+        name: Set("m5-t".into()),
+        brand_ref: Set(None),
+        created_at: Set(now),
+        status: Set(1),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插租户失败: {e}"));
+    db_entities::users::ActiveModel {
+        id: Set(user),
+        username: Set(Some("m5-user".into())),
+        password_hash: Set(util_crypto::password::hash_password("pw123456").unwrap_or_default()),
+        display_name: Set("m5".into()),
+        is_platform_admin: Set(false),
+        created_at: Set(now),
+        disabled_at: Set(None),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插用户失败: {e}"));
+    let team = db_entities::fixtures::seed_team(db.conn(), tenant, user).await;
+    let provider = uuid::Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("m5-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(user),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插供应商失败: {e}"));
+    let project = db_entities::fixtures::seed_project(db.conn(), tenant, team, user).await;
+    let sid = uuid::Uuid::now_v7();
+    db_entities::sessions::ActiveModel {
+        id: Set(sid),
+        tenant_id: Set(tenant),
+        owner_user_id: Set(user),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project),
+        provider_id: Set(provider),
+        title: Set(Some("m5 路由前置门测试会话".into())),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(now),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("插会话行失败: {e}"));
+    (user, sid)
+}
+
+/// assignment 行计数（M5 回归断言：未认证/不存在会话不得落行——表无 FK 无回收，
+/// 一次性写入即永久残留）。
+async fn assignment_count(db: &db_core::Database) -> u64 {
+    db_entities::session_assignments::Entity::find()
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("assignments 查询失败: {e}"))
+        .len() as u64
 }
 
 #[test]
@@ -86,7 +182,7 @@ fn extract_session_id_parses_and_rejects() {
 
 #[tokio::test]
 async fn local_session_executes() {
-    let Some(svc) = new_router(
+    let Some((svc, _db)) = new_router(
         vec![(
             "http://10.0.0.9:8080".into(),
             "01940000-0000-7000-8000-000000000009".into(),
@@ -108,7 +204,7 @@ async fn local_session_executes() {
 
 #[tokio::test]
 async fn remote_session_executes_via_bus_when_healthy() {
-    let Some(svc) = new_router(
+    let Some((svc, _db)) = new_router(
         vec![(
             "http://10.0.0.1:8080".into(),
             "01940000-0000-7000-8000-000000000001".into(),
@@ -130,7 +226,7 @@ async fn remote_session_executes_via_bus_when_healthy() {
 
 #[tokio::test]
 async fn remote_session_redirects_when_bus_down() {
-    let Some(svc) = new_router(
+    let Some((svc, _db)) = new_router(
         vec![(
             "http://10.0.0.1:8080".into(),
             "01940000-0000-7000-8000-000000000001".into(),
@@ -150,9 +246,12 @@ async fn remote_session_redirects_when_bus_down() {
     );
 }
 
+/// M5 回归锁（owner 2026-12-20 裁定）：未认证（无 Bearer）执行面请求必须 401，
+/// 且全程不触发 assignment 行写入（session_assignments 无 FK 无 TTL 回收——
+/// 匿名批量写即一次性残留；这是中间件先于鉴权的放大面闭环）。
 #[tokio::test]
-async fn middleware_redirects_sse_request() {
-    let Some(svc) = new_router(
+async fn unauthenticated_run_is_401_and_writes_no_assignment() {
+    let Some((svc, db)) = new_router(
         vec![(
             "http://10.0.0.1:8080".into(),
             "01940000-0000-7000-8000-000000000001".into(),
@@ -164,13 +263,13 @@ async fn middleware_redirects_sse_request() {
     else {
         return;
     };
+    let (_uid, sid) = seed_session(&db).await;
     use axum::http::{Request, StatusCode};
-    use tower::ServiceExt; // oneshot
-    let sid = uuid::Uuid::new_v4();
+    use tower::ServiceExt;
     let app = axum::Router::new()
         .route(
             "/api/sessions/{id}/run",
-            axum::routing::post(|| async { "sse-stream" }),
+            axum::routing::post(|| async { "executed" }),
         )
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&svc),
@@ -190,8 +289,170 @@ async fn middleware_redirects_sse_request() {
     };
     assert_eq!(
         resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "未认证执行面请求必须 401（M5：判定/落行先于鉴权的放大面关闭）"
+    );
+    assert_eq!(
+        assignment_count(&db).await,
+        0,
+        "未认证请求不得触发 assignment 落行（M5 回归锚）"
+    );
+}
+
+/// M5 回归锁：令牌非法（错签发密钥/非 access）同样 401 且零落行——校验失败
+/// 与缺失同语义（与 handler Auth 提取器一致）。
+#[tokio::test]
+async fn invalid_token_run_is_401_and_writes_no_assignment() {
+    let Some((svc, db)) = new_router(
+        vec![(
+            "http://10.0.0.1:8080".into(),
+            "01940000-0000-7000-8000-000000000001".into(),
+            0,
+        )],
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    let (_uid, sid) = seed_session(&db).await;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    let app = axum::Router::new()
+        .route(
+            "/api/sessions/{id}/run",
+            axum::routing::post(|| async { "executed" }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&svc),
+            http_api::routing::sse_routing_mw,
+        ));
+    let req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri(format!("/api/sessions/{sid}/run"))
+        .header("authorization", "Bearer not-a-jwt")
+        .body(axum::body::Body::empty())
+        .ok();
+    let Some(req) = req else {
+        return;
+    };
+    let resp = app.oneshot(req).await.ok();
+    let Some(resp) = resp else {
+        return;
+    };
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "非法令牌必须 401（与缺失同语义）"
+    );
+    assert_eq!(
+        assignment_count(&db).await,
+        0,
+        "令牌非法不得触发 assignment 落行"
+    );
+}
+
+/// M5 回归锁：已认证但会话不存在 → 404（与 solo SessionCtx 防探测同语义），
+/// 且对任意 UUID 零 assignment 落行（无 FK 无回收表的写面收敛到真实会话）。
+#[tokio::test]
+async fn authenticated_missing_session_is_404_and_writes_no_assignment() {
+    let Some((svc, db)) = new_router(
+        vec![(
+            "http://10.0.0.1:8080".into(),
+            "01940000-0000-7000-8000-000000000001".into(),
+            0,
+        )],
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    let (uid, _sid) = seed_session(&db).await;
+    let token = http_api::test_support::sign_access_token(uid);
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    let app = axum::Router::new()
+        .route(
+            "/api/sessions/{id}/run",
+            axum::routing::post(|| async { "executed" }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&svc),
+            http_api::routing::sse_routing_mw,
+        ));
+    let ghost = uuid::Uuid::new_v4(); // 不存在的会话
+    let req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri(format!("/api/sessions/{ghost}/run"))
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::empty())
+        .ok();
+    let Some(req) = req else {
+        return;
+    };
+    let resp = app.oneshot(req).await.ok();
+    let Some(resp) = resp else {
+        return;
+    };
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "已认证 + 不存在会话必须 404（solo SessionCtx 同语义防探测）"
+    );
+    assert_eq!(
+        assignment_count(&db).await,
+        0,
+        "不存在会话不得触发 assignment 落行（M5 任意 UUID 写入面关闭）"
+    );
+}
+
+/// 降级 307 全链（M5 门后正例回归）：已认证 + 会话真实存在 + 总线降级 →
+/// 照常 307 到执行节点（前置门不得破坏既有判定矩阵）；assignment 落行照常。
+#[tokio::test]
+async fn middleware_redirects_sse_request() {
+    let Some((svc, db)) = new_router(
+        vec![(
+            "http://10.0.0.1:8080".into(),
+            "01940000-0000-7000-8000-000000000001".into(),
+            0,
+        )],
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    let (uid, sid) = seed_session(&db).await;
+    let token = http_api::test_support::sign_access_token(uid);
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt; // oneshot
+    let app = axum::Router::new()
+        .route(
+            "/api/sessions/{id}/run",
+            axum::routing::post(|| async { "sse-stream" }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&svc),
+            http_api::routing::sse_routing_mw,
+        ));
+    let req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri(format!("/api/sessions/{sid}/run"))
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::empty())
+        .ok();
+    let Some(req) = req else {
+        return;
+    };
+    let resp = app.oneshot(req).await.ok();
+    let Some(resp) = resp else {
+        return;
+    };
+    assert_eq!(
+        resp.status(),
         StatusCode::TEMPORARY_REDIRECT,
-        "降级必须回 307"
+        "降级必须回 307（已认证 + 会话存在的前置门正例）"
     );
     let loc = resp
         .headers()
@@ -208,6 +469,11 @@ async fn middleware_redirects_sse_request() {
     assert!(
         loc.contains(&format!("/api/sessions/{sid}/run")),
         "Location 必须携带原请求路径（307 follow 的 POST 落点）：{loc}"
+    );
+    // 正例面 assignment 落行照常（decide 的 sticky assign 未被前置门破坏）
+    assert!(
+        assignment_count(&db).await >= 1,
+        "已认证 + 会话存在的判定照常落 assignment 行（sticky 面未破坏）"
     );
 }
 
@@ -251,7 +517,7 @@ async fn missing_live_addr_executes_instead_of_self_redirect() {
         return;
     };
     let router = Arc::new(cluster::SessionRouter::new(
-        db,
+        db.clone(),
         view.clone() as Arc<dyn cluster::MembershipView>,
         lease,
         Arc::new(transcript),
@@ -263,6 +529,11 @@ async fn missing_live_addr_executes_instead_of_self_redirect() {
         self_node: "http://10.0.0.9:8080".into(),
         self_node_uuid: self_uuid,
         probe: kv_redis::test_support::static_probe(false),
+        auth: Arc::new(authn::AuthService::new(
+            db.as_ref().clone(),
+            util_crypto::jwt::JwtIssuer::new(&[3u8; 32]),
+        )),
+        db: db.as_ref().clone(),
     });
     let sid = uuid::Uuid::new_v4();
     // decide 内部：assign（第 1 次 live_nodes，取走唯一远端节点）成功指向远端；
