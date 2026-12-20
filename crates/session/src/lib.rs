@@ -1,5 +1,4 @@
 //! 会话域：配置合并 / 删除（硬删——事件级联在应用层）/ fork 前缀零复制。
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
     QueryOrder, QuerySelect, Set, TransactionTrait,

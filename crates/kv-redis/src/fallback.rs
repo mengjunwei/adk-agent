@@ -184,7 +184,7 @@ impl kv_core::PubSub for PubSubWithFallback {
         let channel = channel.to_string();
         let degraded = Arc::new(AtomicBool::new(false));
         tokio::spawn(async move {
-            let mut tx_remote = tx;
+            let tx_remote = tx;
             let mut backoff = PUBSUB_RECONNECT_MIN;
             loop {
                 if tx_remote.is_closed() {
