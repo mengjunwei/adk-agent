@@ -17,6 +17,9 @@ export interface MenuNode {
 }
 
 export const MENUS: MenuNode[] = [
+  // 会话管理页（导航重设计形态①——owner 拍板：菜单入口+列表页，侧栏会话区退役；
+  // 聚合数据面跨团队，可见性=session:read 自然延伸）
+  { key: 'sessionsList', label: '会话', path: '/sessions', perm: 'session:read', scope: 'team' },
   // 平台域（isPlatformAdmin）
   { key: 'tenants', label: '租户管理', path: '/platform/tenants', perm: 'menu:tenants', scope: 'platform' },
   { key: 'accounts', label: '账号管理', path: '/platform/accounts', perm: 'menu:accounts', scope: 'platform' },

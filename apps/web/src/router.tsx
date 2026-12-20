@@ -4,6 +4,7 @@ import { RequirePermRoute } from '@/auth/RequirePermRoute';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { LoginPage } from '@/pages/LoginPage';
 import { HomePage } from '@/pages/HomePage';
+import { SessionsPage } from '@/pages/SessionsPage';
 import { ChatPage } from '@/pages/ChatPage';
 import { AccountPage } from '@/pages/AccountPage';
 import { TenantsPage } from '@/pages/platform/TenantsPage';
@@ -36,6 +37,7 @@ export function AppRouter() {
         <Route element={<AppShell />}>
           {/* /#/ 旧列表页语义由侧栏承载，路由保留为空态引导页 */}
           <Route path="/" element={<HomePage />} />
+          <Route path="/sessions" element={<SessionsPage />} />
           <Route path="/sessions/:id" element={<ChatPage />} />
           <Route path="/account" element={<AccountPage />} />
           {/* 组织与权限管理页（A1 Task 5.2）：入口可见性由菜单码（menus.ts 注册表 +

@@ -42,7 +42,9 @@ describe('AppShell（应用壳：常驻侧栏 + 主区）', () => {
     // 侧栏结构：品牌头 / 新建会话 / 会话轨道 / 页脚主题钮
     expect(screen.getByText('adk-agent')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '新建会话' })).toBeInTheDocument();
-    expect(screen.getByTestId('sidebar-sessions')).toBeInTheDocument();
+    // 会话区退役（导航重设计形态①）：侧栏回归纯导航，会话列表语义归 /sessions 页
+    expect(screen.queryByTestId('sidebar-sessions')).not.toBeInTheDocument();
+    expect(screen.getByTestId('app-sidebar')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '切换主题' })).toBeInTheDocument();
   });
 

@@ -773,7 +773,7 @@ function ChatInner(props: { sessionId: string }) {
           窄视口为浮动汉堡钮让位——chat-header-top 由断点 CSS 补 padding） */}
       <header className="chat-header-top flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[linear-gradient(180deg,var(--fade-top-color)_0%,transparent_100%)] px-5 py-2.5">
         <div className="flex shrink-0 items-center gap-2">
-          <Link to="/" className="header-link text-xs">
+          <Link to="/sessions" className="header-link text-xs">
             ← 返回列表
           </Link>
         </div>

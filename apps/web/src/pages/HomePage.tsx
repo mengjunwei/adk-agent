@@ -30,7 +30,7 @@ export function HomePage() {
         <div className="flex flex-col items-center gap-3.5 text-center">
           <Ornament />
           <div className="empty-title">adk-agent</div>
-          <div className="empty-desc">从左侧选择会话，或新建会话开始交流</div>
+          <div className="empty-desc">从左侧菜单进入「会话」列表，或新建会话开始交流</div>
         </div>
       </main>
     </div>
