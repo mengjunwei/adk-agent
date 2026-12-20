@@ -440,6 +440,7 @@ async fn custom_role_rejects_platform_code() {
                     "越权",
                     scope,
                     &[perms::TENANT_MANAGE.to_string()],
+                    None,
                 )
                 .await,
             "租户角色持平台资源码",
@@ -452,6 +453,7 @@ async fn custom_role_rejects_platform_code() {
                     "越权",
                     scope,
                     &[perms::MENU_PLATFORM.to_string()],
+                    None,
                 )
                 .await,
             "租户角色持平台菜单码",
@@ -466,6 +468,7 @@ async fn custom_role_rejects_platform_code() {
                 "旧码",
                 RoleScope::Tenant,
                 &["org:manage".to_string()],
+                None,
             )
             .await,
         "持目录外的码",
@@ -489,7 +492,14 @@ async fn team_scope_role_rejects_tenant_code() {
     ] {
         expect_invalid(
             f.svc
-                .create_role(a, "writer", "写入者", RoleScope::Team, &[code.to_string()])
+                .create_role(
+                    a,
+                    "writer",
+                    "写入者",
+                    RoleScope::Team,
+                    &[code.to_string()],
+                    None,
+                )
                 .await,
             "团队级角色持租户级码 {code}",
         );
@@ -527,34 +537,127 @@ async fn team_scope_role_rejects_tenant_code() {
     // code 命名与唯一性
     for bad in ["", "Bad Code", "a:b", "角色"] {
         expect_invalid(
-            f.svc.create_role(a, bad, "x", RoleScope::Team, &[]).await,
+            f.svc
+                .create_role(a, bad, "x", RoleScope::Team, &[], None)
+                .await,
             "非法角色 code {bad:?}",
         );
     }
     expect_invalid(
         f.svc
-            .create_role(a, "writer", "重复", RoleScope::Team, &[])
+            .create_role(a, "writer", "重复", RoleScope::Team, &[], None)
             .await,
         "同租户角色 code 重复",
     );
     expect_invalid(
         f.svc
-            .create_role(a, "ops", "跨 scope 重复", RoleScope::Team, &[])
+            .create_role(a, "ops", "跨 scope 重复", RoleScope::Team, &[], None)
             .await,
         "同租户角色 code 重复（不同 scope）",
     );
     expect_invalid(
         f.svc
-            .create_role(a, "blank", "", RoleScope::Team, &[])
+            .create_role(a, "blank", "", RoleScope::Team, &[], None)
             .await,
         "显示名为空",
     );
     // 自定义角色不得占用内置角色的 code
     expect_invalid(
         f.svc
-            .create_role(a, "team_admin", "山寨管理员", RoleScope::Team, &[])
+            .create_role(a, "team_admin", "山寨管理员", RoleScope::Team, &[], None)
             .await,
         "自定义角色占用内置角色 code",
+    );
+}
+
+/// E 件归属标注 ③：团队锚角色全链——创建校验（scope 互斥/租户归属防探测）、
+/// 列表投影携锚、挂载面收敛（锚定团队可挂、他团队拒）。NULL 锚存量语义不变
+/// （任意团队可挂，既有用例覆盖）；判定层 GrantsBook 不感知锚（约束在分配面）。
+#[tokio::test]
+async fn team_anchored_role_scopes_assignment() {
+    let f = Fixture::new().await;
+    let (a, admin) = f.tenant("acme", "alice").await;
+    let team_a = f.default_team(a).await;
+    // 第二团队（错挂负例面）
+    let team_b = or_panic(f.svc.create_team(a, "二组", admin).await, "建二组").id;
+
+    // 互斥：租户级角色带锚拒绝（两语义互斥）
+    expect_invalid(
+        f.svc
+            .create_role(a, "mixed", "错锚", RoleScope::Tenant, &[], Some(team_a))
+            .await,
+        "租户级角色不可锚定团队",
+    );
+    // 锚定非本租户团队 → NotFound（防探测与不存在同形）
+    expect_not_found(
+        f.svc
+            .create_role(
+                a,
+                "ghost",
+                "幽灵锚",
+                RoleScope::Team,
+                &[],
+                Some(Uuid::now_v7()),
+            )
+            .await,
+        "锚定他租户/不存在团队",
+    );
+    // 合法：团队级角色锚定一队
+    let anchored = f
+        .create_role_anchored(
+            a,
+            "ops1",
+            "一队运维",
+            RoleScope::Team,
+            &[perms::PROVIDER_READ],
+            Some(team_a),
+        )
+        .await;
+    assert_eq!(anchored.team_id, Some(team_a), "RoleRow 携锚");
+    // 列表投影携锚（RoleDto.teamId 数据源）
+    let rows = or_panic(f.svc.list_roles(a, None).await, "list_roles 失败");
+    let row = rows
+        .iter()
+        .find(|r| r.id == anchored.id)
+        .unwrap_or_else(|| panic!("锚定角色应在列表"));
+    assert_eq!(row.team_id, Some(team_a), "list_roles 投影 team_id");
+
+    // 挂载面：锚定团队放行（set 换挂既有成员）
+    let carol = f.user("carol").await;
+    let member_role = f.role(a, "team_member").await.id;
+    or_panic(
+        f.svc
+            .add_team_member(team_a, carol, member_role, admin)
+            .await,
+        "carol 入一队",
+    );
+    or_panic(
+        f.svc.set_team_member_role(team_a, carol, anchored.id).await,
+        "锚定团队内可挂锚定角色",
+    );
+    // 他团队拒挂：换挂与直挂两路均 Invalid
+    let dave = f.user("dave").await;
+    or_panic(
+        f.svc
+            .add_team_member(team_b, carol, member_role, admin)
+            .await,
+        "carol 入二队",
+    );
+    or_panic(
+        f.svc
+            .add_team_member(team_b, dave, member_role, admin)
+            .await,
+        "dave 入二队",
+    );
+    expect_invalid(
+        f.svc.set_team_member_role(team_b, carol, anchored.id).await,
+        "他团队不可换挂锚定角色",
+    );
+    expect_invalid(
+        f.svc
+            .add_team_member(team_b, dave, anchored.id, admin)
+            .await,
+        "他团队不可直挂锚定角色",
     );
 }
 
@@ -943,10 +1046,24 @@ impl Fixture {
         scope: RoleScope,
         codes: &[&str],
     ) -> authz::tenant_team::RoleRow {
+        self.create_role_anchored(tenant, code, name, scope, codes, None)
+            .await
+    }
+
+    /// 团队锚变体（E 件归属标注 ③）：`team_id` Some = 锚定团队角色。
+    async fn create_role_anchored(
+        &self,
+        tenant: Uuid,
+        code: &str,
+        name: &str,
+        scope: RoleScope,
+        codes: &[&str],
+        team_id: Option<Uuid>,
+    ) -> authz::tenant_team::RoleRow {
         let perms: Vec<String> = codes.iter().map(|c| c.to_string()).collect();
         or_panic(
             self.svc
-                .create_role(tenant, code, name, scope, &perms)
+                .create_role(tenant, code, name, scope, &perms, team_id)
                 .await,
             "create_role 失败",
         )

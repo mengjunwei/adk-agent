@@ -7,7 +7,7 @@
 //! - 存量硬清：先迁到 17 → 裸 SQL 造软删租户/软删账号及其派生链 → 迁移 18 →
 //!   软删行 + 派生行全消失、存活行不受累。
 use db_migration::Migrator;
-use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, Statement};
 use sea_orm_migration::MigratorTrait;
 
 async fn exec(db: &db_core::Database, sql: &str) {

@@ -19,25 +19,39 @@ mod http_api_audit_ip {
     }
 }
 
+/// 审计作用域内部态：租户 + 可选团队（Option 对）。
+type AuditScopeInner = std::sync::Arc<std::sync::Mutex<Option<(Uuid, Option<Uuid>)>>>;
+
 /// 审计作用域单元格（spec §6.5）：中间件在请求扩展预插，提取器 / 会话上下文
 /// 写入解析出的租户；中间件在处理器返回后读取。平台/认证域操作（无租户解析面）
 /// 兜底 `Uuid::nil()`（QA 格③ P2-C 收口——见 audit_mw 内注释）。
 #[derive(Clone)]
-pub struct AuditScopeCell(std::sync::Arc<std::sync::Mutex<Option<Uuid>>>);
+pub struct AuditScopeCell(AuditScopeInner);
 
 impl AuditScopeCell {
     pub fn new() -> Self {
         Self(std::sync::Arc::new(std::sync::Mutex::new(None)))
     }
 
-    pub fn set_tenant(&self, tenant: Uuid) {
+    /// 提取器写入面：租户 + 可选团队（TeamCtx 携出 team_id；租户级路由无团队
+    /// 解析面为 None——E 件归属标注 ② 审计行 teamId 源头）。
+    pub fn set_scope(&self, tenant: Uuid, team: Option<Uuid>) {
         if let Ok(mut guard) = self.0.lock() {
-            *guard = Some(tenant);
+            *guard = Some((tenant, team));
         }
     }
 
-    pub fn tenant(&self) -> Option<Uuid> {
+    pub fn set_tenant(&self, tenant: Uuid) {
+        self.set_scope(tenant, None);
+    }
+
+    /// (租户, 团队) 快照（中间件返回后读取）。
+    pub fn scope(&self) -> Option<(Uuid, Option<Uuid>)> {
         self.0.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn tenant(&self) -> Option<Uuid> {
+        self.scope().map(|(t, _)| t)
     }
 }
 
@@ -83,21 +97,25 @@ pub async fn audit_mw(
             .as_deref()
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(|t| t.to_string());
-        // 租户作用域解析（spec §6.5）：单元格（提取器/SessionCtx 写入面）优先；
-        // 平台/认证域路径无租户解析面 → `Uuid::nil()` 兜底（QA 格③ P2-C：原实现
-        // 传 None 被 `AuditRecorderImpl::write` 的 NOT NULL 守卫拒收、`let _` 吞错
-        // ——平台域变更操作审计整链缺失；与本 crate AdkAuditBridge 的「无归属兜底
-        // nil」惯例对齐）。其余无单元格路径维持 None（不落行，行为不变）。
-        let tenant_id = scope_cell.tenant().or_else(|| {
-            (path.starts_with("/api/platform/") || path.starts_with("/api/auth/"))
-                .then_some(Uuid::nil())
-        });
+        // 租户/团队作用域解析在 spawn 内联做（见下）：单元格（提取器写入面）
+        // 优先；平台/认证域路径无租户解析面 → `Uuid::nil()` 兜底（QA 格③ P2-C）。
         tokio::spawn(async move {
             let user_id = resolve_user_id(&state, principal.as_deref()).await;
-            // 租户取请求作用域单元格（提取器/SessionCtx 解析面）；平台/认证域 →
-            // Uuid::nil()（spec §6.5，见上）
+            // 租户/团队取请求作用域单元格（提取器/SessionCtx 解析面）；平台/认证域
+            // → Uuid::nil()（spec §6.5，见上）；团队仅 TeamCtx 路由携带（E 件 ②）
+            let (tenant_id, team_id) = scope_cell
+                .scope()
+                .map(|(t, team)| (Some(t), team))
+                .unwrap_or_else(|| {
+                    (
+                        (path.starts_with("/api/platform/") || path.starts_with("/api/auth/"))
+                            .then_some(Uuid::nil()),
+                        None,
+                    )
+                });
             let entry = crate::audit::AuditEntry {
                 tenant_id,
+                team_id,
                 user_id,
                 operation: operation.clone(),
                 resource_type,

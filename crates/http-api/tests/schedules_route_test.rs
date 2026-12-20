@@ -9,7 +9,7 @@
 //! 断言形态纪律：panic! 宏 / unwrap_or_default，禁 unwrap/expect。
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -116,6 +116,119 @@ fn upsert_body(session: &Uuid) -> String {
     format!(
         r#"{{"spec":{{"kind":"every","period_secs":60}},"targetSessionId":"{session}","text":"定时巡检"}}"#
     )
+}
+
+/// 真实会话行夹具（归属夹具租户默认团队；返回 (会话 id, 团队 id)）：projects/
+/// providers 必选语义 FK 父行查或建（audit 域 insert_session 同构，tester 属主）。
+async fn seed_session_row(state: &http_api::state::AppState, tenant: Uuid) -> (Uuid, Uuid) {
+    let conn = state.db.conn();
+    let team = db_entities::teams::Entity::find()
+        .filter(db_entities::teams::Column::TenantId.eq(tenant))
+        .filter(db_entities::teams::Column::Name.eq("默认团队"))
+        .one(conn)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("夹具默认团队应存在"));
+    let owner = tester_user_id(conn).await;
+    let project_id = match db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.eq(team.id))
+        .one(conn)
+        .await
+        .ok()
+        .flatten()
+    {
+        Some(p) => p.id,
+        None => {
+            let id = Uuid::now_v7();
+            db_entities::projects::ActiveModel {
+                id: Set(id),
+                tenant_id: Set(tenant),
+                team_id: Set(team.id),
+                name: Set("默认项目".into()),
+                description: Set(None),
+                created_by: Set(owner),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+            }
+            .insert(conn)
+            .await
+            .unwrap_or_else(|e| panic!("夹具插入 projects 失败: {e}"));
+            id
+        }
+    };
+    let provider_id = match db_entities::llm_providers::Entity::find()
+        .filter(db_entities::llm_providers::Column::TeamId.eq(team.id))
+        .one(conn)
+        .await
+        .ok()
+        .flatten()
+    {
+        Some(p) => p.id,
+        None => {
+            let id = Uuid::now_v7();
+            db_entities::llm_providers::ActiveModel {
+                id: Set(id),
+                tenant_id: Set(tenant),
+                team_id: Set(team.id),
+                name: Set("sched-provider".into()),
+                protocol: Set(1),
+                base_url: Set("https://example.invalid/v1".into()),
+                api_key_enc: Set(None),
+                key_suffix: Set(None),
+                enabled: Set(true),
+                owner_user_id: Set(owner),
+                visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+            }
+            .insert(conn)
+            .await
+            .unwrap_or_else(|e| panic!("夹具插入 providers 失败: {e}"));
+            id
+        }
+    };
+    let session = Uuid::now_v7();
+    db_entities::sessions::ActiveModel {
+        id: Set(session),
+        tenant_id: Set(tenant),
+        owner_user_id: Set(owner),
+        team_id: Set(team.id),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project_id),
+        provider_id: Set(provider_id),
+        title: Set(None),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(chrono::Utc::now()),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        // archived_at 随硬删裁定退役——存活会话行，归属锚定面
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("夹具插入 sessions 失败: {e}"));
+    (session, team.id)
+}
+
+/// GET /api/tenants/{tenant}/schedules（admin token 门控放行）。
+async fn list_schedules(
+    state: &http_api::state::AppState,
+    tenant: uuid::Uuid,
+    user: Uuid,
+) -> axum::response::Response {
+    let app = http_api::build_router(state.clone());
+    let req = Request::get(format!("/api/tenants/{tenant}/schedules"))
+        .header(
+            "authorization",
+            format!("Bearer {}", signed_access_token(user)),
+        )
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("构造请求失败: {e}"));
+    app.oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot 失败: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -229,5 +342,50 @@ async fn store_absent_falls_back_to_not_enabled() {
     assert!(
         message.contains("未启用"),
         "错误信封应携带未启用语义：{json}"
+    );
+}
+
+/// E 件归属标注 ①：定时任务列表行内归宿——teamId 经 targetSession join
+/// sessions.team_id 派生（schedule 存储行无团队列）；幽灵 target（无会话行）
+/// teamId 落 null。只加展示字段：过滤与可见性面不涉及（列表权限码照旧）。
+#[tokio::test]
+async fn list_rows_carry_team_attribution() {
+    let (state, _store, tenant, user) = state_with_schedules().await;
+    let (session, team) = seed_session_row(&state, tenant).await;
+    let ghost = Uuid::now_v7();
+
+    for target in [&session, &ghost] {
+        let resp = post_schedule(&state, tenant, user, &upsert_body(target)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "创建应 200（target={target}）"
+        );
+    }
+
+    let resp = list_schedules(&state, tenant, user).await;
+    assert_eq!(resp.status(), StatusCode::OK, "列表应 200");
+    let json = body_json(resp).await;
+    let items = json["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("列表应数组：{json}"));
+    assert_eq!(items.len(), 2, "两条 schedule 全返回：{json}");
+    let anchored = items
+        .iter()
+        .find(|r| r["targetSession"] == session.to_string())
+        .unwrap_or_else(|| panic!("锚定行缺席：{json}"));
+    assert_eq!(
+        anchored["teamId"],
+        team.to_string(),
+        "teamId = 目标会话归属团队（join 面）：{anchored}"
+    );
+    let loose = items
+        .iter()
+        .find(|r| r["targetSession"] == ghost.to_string())
+        .unwrap_or_else(|| panic!("幽灵行缺席：{json}"));
+    assert!(
+        loose["teamId"].is_null(),
+        "无会话行 → teamId null（前端无归属展示）：{loose}"
     );
 }

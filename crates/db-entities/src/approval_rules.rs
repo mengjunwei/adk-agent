@@ -28,6 +28,9 @@ pub struct Model {
     /// 完整命令 sha256（fingerprint_of）——逐命令白名单，命令 prefix 外任何部分变化即失效回 Ask（原设计"工具声明指纹"口径由本注释修订吸收，approval 域实现为准）
     #[sea_orm(column_type = "String(StringLen::N(64))", nullable)]
     pub fingerprint: Option<String>,
+    /// 团队锚（E 件归属标注 ④）：NULL = 租户全域规则（存量语义）；锚定后仅该
+    /// 团队会话参与常驻放行判定，管理列表可按团队过滤
+    pub team_id: Option<Uuid>,
     pub enabled: bool,
     pub expires_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,

@@ -2,10 +2,6 @@
 
 export type TenantDto = { id: string, name: string, createdAt: string, 
 /**
- * 1 启用 / 0 停用（迁移 17）
+ * 1 启用 / 0 停用（迁移 17；删除=硬删行级消失，无归档态）
  */
-status: number, 
-/**
- * 软删时间（RFC3339；None = 在用）
- */
-archivedAt: string | null, };
+status: number, };

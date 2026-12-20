@@ -4,4 +4,9 @@ export type RoleDto = { id: string, code: string, name: string,
 /**
  * 1 租户级 / 2 团队级（RoleScope）
  */
-scope: number, builtin: boolean, menuPerms: Array<string>, resourcePerms: Array<string>, };
+scope: number, 
+/**
+ * 团队锚（E 件归属标注 ③）：null = 租户全域（存量语义，任意团队可挂）；
+ * 非空 = 锚定该团队（仅该团队可挂此角色）
+ */
+teamId: string | null, builtin: boolean, menuPerms: Array<string>, resourcePerms: Array<string>, };

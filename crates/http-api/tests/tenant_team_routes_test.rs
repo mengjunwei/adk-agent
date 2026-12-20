@@ -243,6 +243,64 @@ async fn role_crud_and_builtin_protection() {
             .contains("scope 必填"),
         "点名文案含 scope 必填：{body}"
     );
+    // E 件归属标注 ③：团队锚角色——创建携锚回显 + 列表投影；租户级带锚互斥拒绝
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/tenants/{}/roles", org.tenant),
+        Some(&token),
+        Some(serde_json::json!({
+            "code": "anchored_ops",
+            "name": "锚定运维",
+            "scope": 2,
+            "teamId": org.team,
+            "perms": ["provider:use"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建锚定角色 200：{body}");
+    assert_eq!(
+        body["data"]["teamId"],
+        org.team.to_string(),
+        "回执携团队锚：{body}"
+    );
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/tenants/{}/roles", org.tenant),
+        Some(&token),
+        Some(serde_json::json!({
+            "code": "mixed_anchor",
+            "name": "错锚",
+            "scope": 1,
+            "teamId": org.team
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "租户级角色带锚 400：{body}"
+    );
+    let (_, list) = send(
+        &app,
+        Method::GET,
+        &format!("/api/tenants/{}/roles", org.tenant),
+        Some(&token),
+        None,
+    )
+    .await;
+    let anchored = list["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("角色列表：{list}"))
+        .iter()
+        .find(|r| r["code"] == "anchored_ops")
+        .unwrap_or_else(|| panic!("锚定角色应在列表：{list}"));
+    assert_eq!(
+        anchored["teamId"],
+        org.team.to_string(),
+        "列表行携团队锚（RoleDto.teamId 投影）：{anchored}"
+    );
     // 改名
     let (status, _) = send(
         &app,

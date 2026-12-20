@@ -4611,6 +4611,7 @@ mod tests {
             id: sea_orm::Set(uuid::Uuid::now_v7()),
             tenant_id: sea_orm::Set(tenant),
             user_id: sea_orm::Set(user),
+            team_id: sea_orm::Set(None),
             scope: sea_orm::Set(0),
             session_id: sea_orm::Set(uuid::Uuid::nil()),
             tool: sea_orm::Set(Some("shell".into())),

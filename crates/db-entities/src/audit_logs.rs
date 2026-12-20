@@ -13,6 +13,9 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid, // UUIDv7，应用层全局唯一
     pub tenant_id: Uuid,
+    /// 行内团队归宿（E 件归属标注：audit_mw 写行时的 team 上下文；可空——
+    /// 租户级/平台级操作无团队解析面为 NULL。分区表无 FK，归属应用层校验）
+    pub team_id: Option<Uuid>,
     pub user_id: Option<Uuid>, // FK 豁免②：分区表无 FK，归属应用层校验
     #[sea_orm(column_type = "String(StringLen::N(64))")]
     pub operation: String,

@@ -642,6 +642,9 @@ pub struct RoleDto {
     pub name: String,
     /// 1 租户级 / 2 团队级（RoleScope）
     pub scope: i32,
+    /// 团队锚（E 件归属标注 ③）：null = 租户全域（存量语义，任意团队可挂）；
+    /// 非空 = 锚定该团队（仅该团队可挂此角色）
+    pub team_id: Option<String>,
     pub builtin: bool,
     pub menu_perms: Vec<String>,
     pub resource_perms: Vec<String>,
@@ -661,6 +664,15 @@ pub struct PermItemDto {
     pub scope: Option<String>,
 }
 
+/// 账号行内租户摘要（E 件归属标注 ⑤：id+name 最小投影——展示面）
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AccountTenantRef {
+    pub id: String,
+    pub name: String,
+}
+
 /// 平台账号行（users 全局化后；disabled = disabled_at 非空投影）。
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -672,6 +684,9 @@ pub struct AccountDto {
     pub is_platform_admin: bool,
     pub disabled: bool,
     pub created_at: String,
+    /// 行内租户归属摘要（E 件归属标注 ⑤）：团队成员行并集派生租户 ∪ 创建者锚
+    /// 租户（QA-DEF-P3-RBAC 派生模型），distinct 按 id；无任何归属为空数组
+    pub tenants: Vec<AccountTenantRef>,
 }
 
 /// 资源授权行（grants 回读；relation "viewer" | "editor"）。

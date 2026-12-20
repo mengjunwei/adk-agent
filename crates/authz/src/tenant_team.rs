@@ -63,6 +63,9 @@ pub struct RoleRow {
     pub code: String,
     pub name: String,
     pub scope: RoleScope,
+    /// 团队锚（E 件归属标注 ③）：Some = 锚定该团队的角色（仅该团队可挂）；
+    /// None = 租户全域（存量语义，任意团队可挂）
+    pub team_id: Option<Uuid>,
     pub builtin: bool,
     pub menu_perms: Vec<String>,
     pub resource_perms: Vec<String>,
@@ -790,6 +793,7 @@ impl TenantTeamService {
         }
         let role = role_of_tenant(conn, team.tenant_id, role_id).await?;
         require_level(&role, RoleScope::Team)?;
+        assert_role_team_anchor(&role, team_id)?;
         insert_team_member(conn, team_id, user_id, role.id, actor).await?;
         self.book.invalidate_user(user_id).await
     }
@@ -805,6 +809,7 @@ impl TenantTeamService {
         let team = active_team(conn, team_id).await?;
         let role = role_of_tenant(conn, team.tenant_id, role_id).await?;
         require_level(&role, RoleScope::Team)?;
+        assert_role_team_anchor(&role, team_id)?;
         let Some(current) = team_member_row(conn, team_id, user_id).await? else {
             return Err(AppError::NotFound);
         };
@@ -885,6 +890,7 @@ impl TenantTeamService {
                 code: r.code,
                 name: r.name,
                 scope: RoleScope::from_code(r.scope).unwrap_or(RoleScope::Tenant),
+                team_id: r.team_id,
                 builtin: r.builtin,
                 menu_perms: perms_of_kind(&by_role, r.id, PermKind::Menu),
                 resource_perms: perms_of_kind(&by_role, r.id, PermKind::Resource),
@@ -898,7 +904,8 @@ impl TenantTeamService {
     }
 
     /// 自定义角色：code 只能是小写字母 / 数字 / 下划线，不得与内置角色同名；权限码必须
-    /// 在该 scope 下可持有。
+    /// 在该 scope 下可持有。`team_id`（E 件归属标注 ③）仅团队级角色可锚：须为本
+    /// 租户团队；租户级角色带锚即拒（两语义互斥）。NULL 锚 = 租户全域（存量语义）。
     pub async fn create_role(
         &self,
         tenant_id: Uuid,
@@ -906,12 +913,24 @@ impl TenantTeamService {
         name: &str,
         scope: RoleScope,
         perms: &[String],
+        team_id: Option<Uuid>,
     ) -> AppResult<RoleRow> {
         let conn = self.db.conn();
         assert_tenant(conn, tenant_id).await?;
         let code = validate_role_code(code)?;
         let name = validate_name(name, "角色显示名")?;
         let perms = validate_role_perms(scope, perms)?;
+        match (scope, team_id) {
+            (RoleScope::Tenant, Some(_)) => {
+                return Err(AppError::Invalid(
+                    "租户级角色不可锚定团队（teamId 仅团队级角色可带）".into(),
+                ));
+            }
+            (RoleScope::Team, Some(team)) => {
+                team_of_tenant(conn, tenant_id, team).await?;
+            }
+            _ => {}
+        }
         if find_role_by_code(conn, tenant_id, &code).await?.is_some() {
             return Err(AppError::Invalid(format!("角色 code {code} 已存在")));
         }
@@ -923,6 +942,7 @@ impl TenantTeamService {
                 code: Set(code.clone()),
                 name: Set(name.clone()),
                 scope: Set(scope.code()),
+                team_id: Set(team_id),
                 builtin: Set(false),
                 created_at: Set(chrono::Utc::now()),
             }
@@ -943,6 +963,7 @@ impl TenantTeamService {
             code,
             name,
             scope,
+            team_id,
             builtin: false,
             menu_perms,
             resource_perms,
@@ -1120,6 +1141,19 @@ fn require_level(role: &roles::Model, level: RoleScope) -> AppResult<()> {
         RoleScope::Tenant => "租户成员只能挂租户级角色".to_string(),
         RoleScope::Team => "团队成员只能挂团队级角色".to_string(),
     }))
+}
+
+/// 团队锚对齐（E 件归属标注 ③）：锚定团队的角色只能在锚定团队挂载；NULL 锚
+/// （租户全域，存量语义）任意团队可挂。判定层 GrantsBook 无需感知锚——约束在
+/// 分配面收口，判定链（成员行 → 角色 → 权限集）不变。
+fn assert_role_team_anchor(role: &roles::Model, team_id: Uuid) -> AppResult<()> {
+    match role.team_id {
+        None => Ok(()),
+        Some(anchor) if anchor == team_id => Ok(()),
+        Some(_) => Err(AppError::Invalid(
+            "该角色归属其他团队，不可在本团队挂载".into(),
+        )),
+    }
 }
 
 fn perms_of_kind(
@@ -1383,6 +1417,7 @@ async fn seed_builtin_roles<C: ConnectionTrait>(conn: &C, tenant_id: Uuid) -> Ap
             code: Set(def.code.to_string()),
             name: Set(def.name.to_string()),
             scope: Set(def.scope.code()),
+            team_id: Set(None),
             builtin: Set(true),
             created_at: Set(chrono::Utc::now()),
         }

@@ -11,13 +11,16 @@ use crate::context::PlatformAdmin;
 use crate::envelope::ok_json;
 use crate::error_map::{error_response, new_trace_id};
 use crate::state::AppState;
-use sea_orm::EntityTrait;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 fn org_err(e: util::AppError) -> Response {
     error_response(e, &new_trace_id())
 }
 
-fn account_json(m: &db_entities::users::Model) -> serde_json::Value {
+fn account_json(
+    m: &db_entities::users::Model,
+    tenants: &[wire::dto::AccountTenantRef],
+) -> serde_json::Value {
     serde_json::json!({
         "id": m.id.to_string(),
         "username": m.username,
@@ -25,7 +28,78 @@ fn account_json(m: &db_entities::users::Model) -> serde_json::Value {
         "isPlatformAdmin": m.is_platform_admin,
         "disabled": m.disabled_at.is_some(),
         "createdAt": m.created_at.to_rfc3339(),
+        "tenants": tenants,
     })
+}
+
+/// 账号行内租户归属摘要（E 件归属标注 ⑤）：团队成员行并集派生租户 ∪ 创建者锚
+/// 租户（QA-DEF-P3-RBAC 派生模型两条入臂），distinct 按 id（双臂命中同租户取
+/// 首次）。批量四查（成员行/团队/租户/锚定租户），账号数个位到十位级成本可
+/// 忽略。展示面字段：不过滤租户终态（软删/停用租户的归属仍是事实——平台管理
+/// 员处置账号时的归属全貌）。
+async fn account_tenant_index(
+    state: &AppState,
+    users: &[db_entities::users::Model],
+) -> std::collections::HashMap<Uuid, Vec<wire::dto::AccountTenantRef>> {
+    let mut index: std::collections::HashMap<Uuid, Vec<wire::dto::AccountTenantRef>> =
+        std::collections::HashMap::new();
+    if users.is_empty() {
+        return index;
+    }
+    let ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
+    let conn = state.db.conn();
+    let mut push_unique = |user: Uuid, id: Uuid, name: &str| {
+        let entry = index.entry(user).or_default();
+        if !entry.iter().any(|t| t.id == id.to_string()) {
+            entry.push(wire::dto::AccountTenantRef {
+                id: id.to_string(),
+                name: name.to_string(),
+            });
+        }
+    };
+    // 臂①：团队成员行 → 团队 → 租户
+    let memberships = db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.is_in(ids.clone()))
+        .all(conn)
+        .await
+        .unwrap_or_default();
+    let team_ids: Vec<Uuid> = memberships.iter().map(|m| m.team_id).collect();
+    if !team_ids.is_empty() {
+        let teams = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::Id.is_in(team_ids))
+            .all(conn)
+            .await
+            .unwrap_or_default();
+        let tenant_ids: Vec<Uuid> = teams.iter().map(|t| t.tenant_id).collect();
+        let tenants: std::collections::HashMap<Uuid, String> = db_entities::tenants::Entity::find()
+            .filter(db_entities::tenants::Column::Id.is_in(tenant_ids))
+            .all(conn)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.id, t.name))
+            .collect();
+        for m in memberships {
+            if let Some(team) = teams.iter().find(|t| t.id == m.team_id)
+                && let Some(name) = tenants.get(&team.tenant_id)
+            {
+                push_unique(m.user_id, team.tenant_id, name);
+            }
+        }
+    }
+    // 臂②：创建者锚（created_by 恒租户管理员——派生模型自举特例）
+    for t in db_entities::tenants::Entity::find()
+        .filter(db_entities::tenants::Column::CreatedBy.is_in(ids))
+        .all(conn)
+        .await
+        .unwrap_or_default()
+    {
+        let Some(creator) = t.created_by else {
+            continue;
+        };
+        push_unique(creator, t.id, &t.name);
+    }
+    index
 }
 
 // ---- 租户 ----
@@ -157,7 +231,17 @@ pub async fn list_users(
         .list_accounts(q.q.as_deref(), q.limit.unwrap_or(100))
         .await
     {
-        Ok(rows) => ok_json(rows.iter().map(account_json).collect::<Vec<_>>()),
+        Ok(rows) => {
+            let tenants = account_tenant_index(&state, &rows).await;
+            ok_json(
+                rows.iter()
+                    .map(|m| {
+                        let ts = tenants.get(&m.id).cloned().unwrap_or_default();
+                        account_json(m, &ts)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
         Err(e) => org_err(e),
     }
 }

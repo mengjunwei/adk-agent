@@ -67,6 +67,7 @@ async fn insert_shell_rule(
         priority: sea_orm::Set(priority),
         pattern: sea_orm::Set(pattern.into()),
         action: sea_orm::Set(action),
+        team_id: sea_orm::Set(None),
         enabled: sea_orm::Set(true),
     }
     .insert(db.conn())
@@ -124,6 +125,7 @@ async fn insert_approval_rule(
         prefix: sea_orm::Set(prefix.map(Into::into)),
         prefix_digest: sea_orm::Set(None),
         fingerprint: sea_orm::Set(fingerprint),
+        team_id: sea_orm::Set(None),
         enabled: sea_orm::Set(true),
         expires_at: sea_orm::Set(expires_at),
         created_at: sea_orm::Set(chrono::Utc::now()),

@@ -34,6 +34,8 @@ pub struct AuditQuery {
 pub struct AuditLogDto {
     pub id: String,
     pub created_at: String,
+    /// 行内团队归宿（camelCase；None = 无团队上下文的行）
+    pub team_id: Option<String>,
     pub user_id: Option<String>,
     pub operation: String,
     pub resource_type: String,
@@ -77,6 +79,7 @@ impl AuditRecorderImpl {
                 id: m.id.to_string(),
                 // RFC3339：调用方可将 created_at 直接回传作 before 游标（可往返解析）
                 created_at: m.created_at.to_rfc3339(),
+                team_id: m.team_id.map(|v| v.to_string()),
                 user_id: m.user_id.map(|v| v.to_string()),
                 operation: m.operation,
                 resource_type: m.resource_type,
@@ -122,6 +125,7 @@ impl AuditRecorderImpl {
             created_at: Set(e.timestamp),
             id: Set(Uuid::now_v7()),
             tenant_id: Set(tenant_id),
+            team_id: Set(e.team_id),
             user_id: Set(e.user_id),
             operation: Set(e.operation),
             resource_type: Set(e.resource_type),
@@ -172,6 +176,7 @@ impl http_api::audit::AuditQueryProvider for AuditRecorderImpl {
                 .map(|d| http_api::audit::AuditLogRow {
                     id: d.id,
                     created_at: d.created_at,
+                    team_id: d.team_id,
                     user_id: d.user_id,
                     operation: d.operation,
                     resource_type: d.resource_type,
@@ -219,15 +224,16 @@ impl AdkAuditBridge {
     }
 }
 
-/// ext.sessionId 反查会话行租户（治理审计行随会话归属——actor 未携带租户时）。
-/// 会话行缺席（框架直驱测试桩等）返回 None，由调用方落 nil 兜底。
-async fn session_tenant(db: &db_core::Database, session_id: Uuid) -> Option<Uuid> {
+/// ext.sessionId 反查会话行锚点（治理审计行随会话归属——actor 未携带租户时）。
+/// 返回 (租户, 团队)（E 件归属标注 ②：团队随会话行 team_id 一并携出）；会话行
+/// 缺席（框架直驱测试桩等）返回 None，由调用方落 nil 兜底。
+async fn session_anchor(db: &db_core::Database, session_id: Uuid) -> Option<(Uuid, Option<Uuid>)> {
     db_entities::sessions::Entity::find_by_id(session_id)
         .one(db.conn())
         .await
         .ok()
         .flatten()
-        .map(|s| s.tenant_id)
+        .map(|s| (s.tenant_id, Some(s.team_id)))
 }
 
 /// AppError → adk_core::AdkError 映射（AuditTrail 按 failure_mode 处理——Block
@@ -297,14 +303,20 @@ impl adk_core::audit_log::AuditRecorder for AdkAuditBridge {
             .tenant
             .as_deref()
             .and_then(|t| Uuid::parse_str(t).ok());
+        // 团队归宿：仅会话锚点可解析（ext.sessionId 反查会话行 team_id）；actor.tenant
+        // 直落路径无团队解析面 → None（E 件归属标注 ②）
+        let mut team = None;
         if tenant.is_none() {
             let session_id = draft
                 .ext
                 .get("sessionId")
                 .and_then(|v| v.as_str())
                 .and_then(|s| Uuid::parse_str(s).ok());
-            if let Some(sid) = session_id {
-                tenant = session_tenant(&self.inner.db, sid).await;
+            if let Some(sid) = session_id
+                && let Some((t, team_id)) = session_anchor(&self.inner.db, sid).await
+            {
+                tenant = Some(t);
+                team = team_id;
             }
         }
         let tenant = tenant.unwrap_or_else(Uuid::nil);
@@ -350,6 +362,7 @@ impl adk_core::audit_log::AuditRecorder for AdkAuditBridge {
         });
         let entry = http_api::audit::AuditEntry {
             tenant_id: Some(tenant),
+            team_id: team,
             user_id: user,
             operation: draft.action,
             resource_type: draft.kind.as_str().to_string(),

@@ -4,7 +4,7 @@
 //! 规则（fingerprint 非 NULL）双语义共存：approval_rule_decision 对 NULL fingerprint
 //! 只跳过自身（lib.rs:263-267），standing 行在旧三层完全惰性、Allow 只来自新层。
 use approval::{ApprovalGateImpl, Verdict};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -66,6 +66,26 @@ async fn insert_standing_rule(
     enabled: bool,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) {
+    insert_standing_rule_anchored(
+        db, tenant, user, scope, session, tool, prefix, enabled, expires_at, None,
+    )
+    .await;
+}
+
+/// 团队锚变体（E 件归属标注 ④）：`team_id` Some = 锚定团队规则。
+#[allow(clippy::too_many_arguments)]
+async fn insert_standing_rule_anchored(
+    db: &db_core::Database,
+    tenant: Uuid,
+    user: Uuid,
+    scope: i16,
+    session: Uuid,
+    tool: Option<&str>,
+    prefix: &str,
+    enabled: bool,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    team_id: Option<Uuid>,
+) {
     db_entities::approval_rules::ActiveModel {
         id: Set(Uuid::now_v7()),
         tenant_id: Set(tenant),
@@ -76,6 +96,7 @@ async fn insert_standing_rule(
         prefix: Set(Some(prefix.into())),
         prefix_digest: Set(Some(digest_of(prefix))),
         fingerprint: Set(None),
+        team_id: Set(team_id),
         enabled: Set(enabled),
         expires_at: Set(expires_at),
         created_at: Set(chrono::Utc::now()),
@@ -83,6 +104,139 @@ async fn insert_standing_rule(
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("standing 规则插入失败: {e}"));
+}
+
+/// 会话行夹具（归属指定团队；E 件归属标注 ④ 会话侧匹配面）：tenants/teams/
+/// projects/providers FK 父行查或建（audit 域 insert_session 同构收敛）。
+async fn seed_session(db: &db_core::Database, tenant: Uuid, team: Uuid, session: Uuid) {
+    let owner = {
+        let id = Uuid::now_v7();
+        db_entities::users::ActiveModel {
+            id: Set(id),
+            username: Set(Some(format!("owner-{}", Uuid::now_v7().simple()))),
+            password_hash: Set("test-only".into()),
+            display_name: Set("属主".into()),
+            is_platform_admin: Set(false),
+            created_at: Set(chrono::Utc::now()),
+            disabled_at: Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed 属主失败: {e}"));
+        id
+    };
+    // tenants / teams 行查或建
+    if db_entities::tenants::Entity::find_by_id(tenant)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 tenants 失败: {e}"))
+        .is_none()
+    {
+        db_entities::tenants::ActiveModel {
+            id: Set(tenant),
+            status: Set(1),
+            created_by: Set(Some(owner)),
+            name: Set(format!("standing-{tenant}")),
+            brand_ref: Set(None),
+            created_at: Set(chrono::Utc::now()),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed tenants 失败: {e}"));
+    }
+    if db_entities::teams::Entity::find_by_id(team)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 teams 失败: {e}"))
+        .is_none()
+    {
+        db_entities::teams::ActiveModel {
+            id: Set(team),
+            tenant_id: Set(tenant),
+            name: Set(format!("团队-{team}")),
+            created_by: Set(owner),
+            created_at: Set(chrono::Utc::now()),
+            archived_at: Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed teams 失败: {e}"));
+    }
+    let project_id = match db_entities::projects::Entity::find()
+        .filter(db_entities::projects::Column::TeamId.eq(team))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 projects 失败: {e}"))
+    {
+        Some(p) => p.id,
+        None => {
+            let id = Uuid::now_v7();
+            db_entities::projects::ActiveModel {
+                id: Set(id),
+                tenant_id: Set(tenant),
+                team_id: Set(team),
+                name: Set("默认项目".into()),
+                description: Set(None),
+                created_by: Set(owner),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+            }
+            .insert(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("seed projects 失败: {e}"));
+            id
+        }
+    };
+    let provider_id = match db_entities::llm_providers::Entity::find()
+        .filter(db_entities::llm_providers::Column::TeamId.eq(team))
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 providers 失败: {e}"))
+    {
+        Some(p) => p.id,
+        None => {
+            let id = Uuid::now_v7();
+            db_entities::llm_providers::ActiveModel {
+                id: Set(id),
+                tenant_id: Set(tenant),
+                team_id: Set(team),
+                name: Set("standing-provider".into()),
+                protocol: Set(1),
+                base_url: Set("https://example.invalid/v1".into()),
+                api_key_enc: Set(None),
+                key_suffix: Set(None),
+                enabled: Set(true),
+                owner_user_id: Set(owner),
+                visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+            }
+            .insert(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("seed providers 失败: {e}"));
+            id
+        }
+    };
+    db_entities::sessions::ActiveModel {
+        id: Set(session),
+        tenant_id: Set(tenant),
+        owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project_id),
+        provider_id: Set(provider_id),
+        title: Set(None),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(chrono::Utc::now()),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        // archived_at 随硬删裁定退役——存活会话行，团队锚匹配面
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("seed sessions 失败: {e}"));
 }
 
 fn allow(v: Option<Verdict>) -> bool {
@@ -259,6 +413,7 @@ async fn expired_and_digest_mismatch_rows_are_inert() {
         prefix: Set(Some("cargo build".into())),
         prefix_digest: Set(Some(vec![0u8; 32])), // 失配
         fingerprint: Set(None),
+        team_id: Set(None),
         enabled: Set(true),
         expires_at: Set(None),
         created_at: Set(chrono::Utc::now()),
@@ -340,4 +495,119 @@ async fn legacy_pipeline_skips_standing_rows() {
         .ok()
         .flatten();
     assert!(allow(hit), "新层命中");
+}
+
+/// E 件归属标注 ④：团队锚规则只对本团队会话参与——standing 放行与 shell 三层
+/// 裁决双面。NULL 锚（租户全域）行为不变：两团队会话均命中。会话行缺席（无
+/// 团队解析面）锚定规则不命中（保守面，锚定规则不 tenant-wide 失配）。
+#[tokio::test]
+async fn team_anchor_scopes_standing_and_shell_rules() {
+    let (gate, db, tenant, user, _session) = setup().await;
+    let team_a = Uuid::now_v7();
+    let team_b = Uuid::now_v7();
+    let session_a = Uuid::now_v7();
+    let session_b = Uuid::now_v7();
+    seed_session(&db, tenant, team_a, session_a).await;
+    seed_session(&db, tenant, team_b, session_b).await;
+
+    // 锚定一队的 standing 规则（scope=0 常驻）
+    insert_standing_rule_anchored(
+        &db,
+        tenant,
+        user,
+        0,
+        Uuid::nil(),
+        Some("shell"),
+        "cargo test",
+        true,
+        None,
+        Some(team_a),
+    )
+    .await;
+    // NULL 锚 standing 规则（存量语义）
+    insert_standing_rule(
+        &db,
+        tenant,
+        user,
+        0,
+        Uuid::nil(),
+        Some("shell"),
+        "git status",
+        true,
+        None,
+    )
+    .await;
+    // 锚定一队的 shell allow 规则 + NULL 锚 shell ask 规则（排他验证锚面）
+    db_entities::shell_rules::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        tenant_id: Set(tenant),
+        priority: Set(10),
+        pattern: Set("docker ps".into()),
+        action: Set(2), // allow
+        team_id: Set(Some(team_a)),
+        enabled: Set(true),
+    }
+    .insert(db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("shell 锚定规则插入失败: {e}"));
+
+    // standing：一队会话命中锚定规则；二队会话不命中（仅 NULL 锚 git status 命中）
+    let v_a = gate
+        .standing_allow(tenant, session_a, user, "shell", "cargo test --lib")
+        .await
+        .ok()
+        .flatten();
+    assert!(allow(v_a), "一队会话命中锚定 standing 规则");
+    let v_b = gate
+        .standing_allow(tenant, session_b, user, "shell", "cargo test --lib")
+        .await
+        .ok()
+        .flatten();
+    assert!(
+        v_b.is_none(),
+        "二队会话不得命中一队锚定规则（E 件 ④），实际 {v_b:?}"
+    );
+    // NULL 锚规则两团队会话均命中（存量语义不变）
+    let n_a = gate
+        .standing_allow(tenant, session_a, user, "shell", "git status -sb")
+        .await
+        .ok()
+        .flatten();
+    let n_b = gate
+        .standing_allow(tenant, session_b, user, "shell", "git status -sb")
+        .await
+        .ok()
+        .flatten();
+    assert!(allow(n_a) && allow(n_b), "NULL 锚规则两团队均命中");
+
+    // shell 三层（adjudicate_scoped）：一队会话 docker ps → Allow（锚定 allow 命中）；
+    // 二队会话 → 不命中锚定 allow（落 Ask——sandbox/末层不放行 docker）
+    let shell_a = gate
+        .adjudicate_scoped(tenant, Some(team_a), "shell", "docker ps")
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("裁决失败"));
+    assert!(
+        matches!(shell_a, Verdict::Allow),
+        "一队会话锚定 allow 规则命中，实际 {shell_a:?}"
+    );
+    let shell_b = gate
+        .adjudicate_scoped(tenant, Some(team_b), "shell", "docker ps")
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("裁决失败"));
+    assert!(
+        !matches!(shell_b, Verdict::Allow),
+        "二队会话不得命中一队锚定 allow 规则，实际 {shell_b:?}"
+    );
+    // 无团队上下文（None）形态：锚定规则不参与（与 adjudicate_for 会话行缺席同口径）
+    let shell_none = gate
+        .adjudicate_scoped(tenant, None, "shell", "docker ps")
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("裁决失败"));
+    assert!(
+        !matches!(shell_none, Verdict::Allow),
+        "无团队上下文锚定规则不参与，实际 {shell_none:?}"
+    );
 }

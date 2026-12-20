@@ -23,6 +23,9 @@ pub struct Model {
     pub name: String,
     /// 1 租户级 / 2 团队级（SMALLINT+CHECK 迁移建）
     pub scope: i16,
+    /// 团队锚（E 件归属标注 ③）：scope=2 时可锚定具体团队（NULL = 租户全域——
+    /// 存量语义，任意团队可挂）；scope=1 恒 NULL。锚定后仅该团队可挂此角色
+    pub team_id: Option<Uuid>,
     /// 内置角色：权限集由代码常量播种，拒改拒删
     pub builtin: bool,
     pub created_at: DateTimeUtc,

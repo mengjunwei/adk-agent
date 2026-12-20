@@ -282,6 +282,7 @@ async fn insert_role(
             code: Set(code.into()),
             name: Set(code.into()),
             scope: Set(scope.code()),
+            team_id: Set(None),
             builtin: Set(false),
             created_at: Set(chrono::Utc::now()),
         }

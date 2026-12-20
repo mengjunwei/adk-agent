@@ -9,6 +9,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
     pub tenant_id: Option<Uuid>,
+    /// 行内团队归宿（E 件归属标注 ②：TeamCtx 路由写行时经 AuditScopeCell 透出；
+    /// 租户级/平台级操作无团队解析面为 None）
+    pub team_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
     /// "sessions.create" 等 域.动作 点分式
     pub operation: String,
@@ -35,6 +38,8 @@ pub trait AuditRecorder: Send + Sync {
 pub struct AuditLogRow {
     pub id: String,
     pub created_at: String,
+    /// 行内团队归宿（camelCase；None = 无团队上下文的行）
+    pub team_id: Option<String>,
     pub user_id: Option<String>,
     pub operation: String,
     pub resource_type: String,

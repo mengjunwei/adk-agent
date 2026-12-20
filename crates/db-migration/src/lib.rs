@@ -19,6 +19,7 @@ mod m20261219_000001_skill_mcp_display_name;
 mod m20261219_000002_plugins;
 mod m20261219_000003_tenant_management;
 mod m20261220_000001_hard_delete_policy;
+mod m20261220_000002_team_attribution;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -52,6 +53,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261219_000003_tenant_management::Migration),
             // 硬删裁定：归属 FK 退役 + 存量软删行硬清 + 软删列退役 + 租户名唯一索引
             Box::new(m20261220_000001_hard_delete_policy::Migration),
+            // E 件归属标注批：roles/shell_rules/approval_rules/audit_logs 补可空 team_id
+            // （000002 顺延——000001 让位 hard_delete_policy，两迁移表面不相交无顺序依赖）
+            Box::new(m20261220_000002_team_attribution::Migration),
         ]
     }
 }

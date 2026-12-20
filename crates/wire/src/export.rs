@@ -62,6 +62,7 @@ pub fn export_all_ts(dir: &str) -> AppResult<usize> {
     export_type!(dir, &mut failures, RoleDto);
     export_type!(dir, &mut failures, PermItemDto);
     export_type!(dir, &mut failures, AccountDto);
+    export_type!(dir, &mut failures, AccountTenantRef);
     export_type!(dir, &mut failures, GrantDto);
     export_type!(dir, &mut failures, ResourceGrantBody);
     export_type!(dir, &mut failures, GrantEntry);

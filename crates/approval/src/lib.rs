@@ -150,6 +150,22 @@ fn is_unique_violation(e: &sea_orm::DbErr) -> bool {
     s.contains("UNIQUE") || s.contains("unique constraint") || s.contains("duplicate key")
 }
 
+/// 团队锚过滤（E 件归属标注 ④，shell_rules/approval_rules 两查询共用）：NULL 锚
+/// = 租户全域规则恒参与；锚定规则仅同团队会话参与。`session_team` None（无会话
+/// 上下文/会话行缺席）→ 仅 NULL 锚参与（锚定规则不 tenant-wide 失配）。列以
+/// `ColumnTrait` 泛型传入——两实体 Column 同构适用。
+fn team_anchor_condition(
+    session_team: Option<Uuid>,
+    team_col: impl sea_orm::ColumnTrait,
+) -> sea_orm::Condition {
+    match session_team {
+        Some(t) => sea_orm::Condition::any()
+            .add(team_col.is_null())
+            .add(team_col.eq(t)),
+        None => sea_orm::Condition::any().add(team_col.is_null()),
+    }
+}
+
 /// 锁中毒 → 宽接口错误（Agent 组件 Internal，tools::approval store_err 同款形态）。
 fn adk_lock_err() -> adk_core::AdkError {
     adk_core::AdkError::new(
@@ -530,12 +546,33 @@ impl ApprovalGateImpl {
     ///
     /// 规则匹配面 = 参数租户（组织与权限基座 Task 2.1：去固化租户，多租户单实例
     /// 共享等待表与规则表）；per-session/user 的规则收敛在装配层裁决点补（登记
-    /// deviations）。
+    /// deviations）。无会话上下文入口：团队锚定规则不参与（E 件归属标注 ④——
+    /// 缺团队上下文不得让锚定规则 tenant-wide 失配，保守面与 [`Self::adjudicate_for`]
+    /// 的「会话缺席 → 锚定规则不命中」同口径）。
     pub async fn adjudicate(&self, tenant_id: Uuid, tool: &str, cmd: &str) -> AppResult<Verdict> {
-        if let Some(v) = self.shell_rule_decision(tenant_id, cmd).await? {
+        self.adjudicate_scoped(tenant_id, None, tool, cmd).await
+    }
+
+    /// [`Self::adjudicate`] 的团队上下文形态（E 件归属标注 ④）：`session_team`
+    /// 为目标会话归属团队——团队锚定规则仅对该团队会话参与裁决，NULL 锚（租户
+    /// 全域规则）行为不变。
+    pub async fn adjudicate_scoped(
+        &self,
+        tenant_id: Uuid,
+        session_team: Option<Uuid>,
+        tool: &str,
+        cmd: &str,
+    ) -> AppResult<Verdict> {
+        if let Some(v) = self
+            .shell_rule_decision(tenant_id, session_team, cmd)
+            .await?
+        {
             return Ok(v);
         }
-        if let Some(v) = self.approval_rule_decision(tenant_id, tool, cmd).await? {
+        if let Some(v) = self
+            .approval_rule_decision(tenant_id, session_team, tool, cmd)
+            .await?
+        {
             return Ok(v);
         }
         if sandbox_gate::can_sandbox(tool, cmd) {
@@ -546,8 +583,9 @@ impl ApprovalGateImpl {
 
     /// 绑定租户/会话/用户上下文的三层裁决入口（装配层 shell 工具接线点）。租户
     /// 取自 run 上下文（adk 身份约定 app_name = tenant_id，调用方解析后传入——
-    /// 解析失败按非法请求拒绝）；session/user 作为 user 级规则匹配与归属审计的
-    /// 扩展锚点（shell_rules/approval_rules 无 user/session 列，登记 deviations）。
+    /// 解析失败按非法请求拒绝）；session/user 作为 user 级规则匹配、归属审计与
+    /// 团队锚（E 件归属标注 ④：会话行反查 team_id → 团队锚定规则仅本团队会话
+    /// 参与）的扩展锚点。会话行缺席 → 无团队上下文，锚定规则不命中（保守面）。
     pub async fn adjudicate_for(
         &self,
         tenant_id: Uuid,
@@ -556,8 +594,19 @@ impl ApprovalGateImpl {
         tool: &str,
         cmd: &str,
     ) -> AppResult<Verdict> {
-        let _ = (session_id, user_id); // 扩展锚点（见上注）
-        self.adjudicate(tenant_id, tool, cmd).await
+        let _ = user_id; // 扩展锚点（见上注）
+        let session_team = self.session_team(session_id).await?;
+        self.adjudicate_scoped(tenant_id, session_team, tool, cmd)
+            .await
+    }
+
+    /// 会话行 → 归属团队（团队锚定规则的会话侧匹配面；行缺席 → None）。
+    async fn session_team(&self, session_id: Uuid) -> AppResult<Option<Uuid>> {
+        Ok(db_entities::sessions::Entity::find_by_id(session_id)
+            .one(self.inner.db.conn())
+            .await
+            .map_err(db_err)?
+            .map(|s| s.team_id))
     }
 
     /// standing 规则判定（P2-4，best-practices §8）：'总是允许此类命令'常驻规则。
@@ -583,10 +632,16 @@ impl ApprovalGateImpl {
         let Some(cmd_words) = plain_shell_words(cmd) else {
             return Ok(None);
         };
+        // 团队锚（E 件归属标注 ④）：锚定规则仅本团队会话参与（会话行缺席 → 仅 NULL 锚）
+        let session_team = self.session_team(session_id).await?;
         let rows = db_entities::approval_rules::Entity::find()
             .filter(db_entities::approval_rules::Column::TenantId.eq(tenant_id))
             .filter(db_entities::approval_rules::Column::UserId.eq(user_id))
             .filter(db_entities::approval_rules::Column::Enabled.eq(true))
+            .filter(team_anchor_condition(
+                session_team,
+                db_entities::approval_rules::Column::TeamId,
+            ))
             .filter(
                 sea_orm::Condition::any()
                     .add(db_entities::approval_rules::Column::Scope.eq(0i16))
@@ -721,6 +776,8 @@ impl ApprovalGateImpl {
             prefix: Set(Some(prefix.to_string())),
             prefix_digest: Set(Some(Sha256::digest(prefix.as_bytes()).to_vec())),
             fingerprint: Set(None),
+            // remember 落的是用户/会话级规则（无团队锚语义——E 件归属标注 ④）
+            team_id: Set(None),
             enabled: Set(true),
             expires_at: Set(None),
             created_at: Set(chrono::Utc::now()),
@@ -779,10 +836,21 @@ impl ApprovalGateImpl {
     /// 防线：pattern 之外的尾巴含 shell 元字符（命令拼接/替换/重定向，见
     /// has_shell_metachar）→ 降级 Ask 交人工——前缀白名单不得连带放行规则外的
     /// 第二段命令；纯参数尾巴才 Allow。deny/ask 命中方向保守无需检查。
-    async fn shell_rule_decision(&self, tenant_id: Uuid, cmd: &str) -> AppResult<Option<Verdict>> {
+    /// 团队锚（E 件归属标注 ④）：NULL 锚规则恒参与；锚定规则仅 `session_team`
+    /// 同团队会话参与（None = 无会话上下文 → 仅 NULL 锚参与）。
+    async fn shell_rule_decision(
+        &self,
+        tenant_id: Uuid,
+        session_team: Option<Uuid>,
+        cmd: &str,
+    ) -> AppResult<Option<Verdict>> {
         let rows = db_entities::shell_rules::Entity::find()
             .filter(db_entities::shell_rules::Column::TenantId.eq(tenant_id))
             .filter(db_entities::shell_rules::Column::Enabled.eq(true))
+            .filter(team_anchor_condition(
+                session_team,
+                db_entities::shell_rules::Column::TeamId,
+            ))
             .order_by_asc(db_entities::shell_rules::Column::Priority)
             .all(self.inner.db.conn())
             .await
@@ -808,16 +876,21 @@ impl ApprovalGateImpl {
     /// 匹配才 Allow；指纹缺失/不符=失效 → 规则自身跳过（兜底 Ask 由管线末层给出），
     /// 不短路屏蔽后面的指纹 Allow 规则。遍历按 (created_at, id) 固定升序——DB 无序
     /// 返回会令同前缀多规则的命中次序漂移（作废与批准后写回新指纹由 approve 回填
-    /// 路径落库，V1 本层只做判定）。
+    /// 路径落库，V1 本层只做判定）。团队锚口径同 [`Self::shell_rule_decision`]。
     async fn approval_rule_decision(
         &self,
         tenant_id: Uuid,
+        session_team: Option<Uuid>,
         tool: &str,
         cmd: &str,
     ) -> AppResult<Option<Verdict>> {
         let rows = db_entities::approval_rules::Entity::find()
             .filter(db_entities::approval_rules::Column::TenantId.eq(tenant_id))
             .filter(db_entities::approval_rules::Column::Enabled.eq(true))
+            .filter(team_anchor_condition(
+                session_team,
+                db_entities::approval_rules::Column::TeamId,
+            ))
             .order_by_asc(db_entities::approval_rules::Column::CreatedAt)
             .order_by_asc(db_entities::approval_rules::Column::Id)
             .all(self.inner.db.conn())
