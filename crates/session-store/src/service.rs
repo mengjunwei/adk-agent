@@ -441,8 +441,9 @@ impl SessionService for DbSessionService {
             // .ctx_origin 标记（随行持久稳态），此处 json_extract 过滤。
             // 唯一消费方是 http-api 会话列表（goal/子代理按 id 直取不走 list）。
             // 存量行（标记引入前创建）由一次性运维 UPDATE 补标。
-            .filter(Expr::cust(
-                "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+            // 方言分支收口 db-core::dialect（返工对照 WSL 发现 #5）
+            .filter(db_core::dialect::ctx_origin_not_subagent(
+                sea_orm::ConnectionTrait::get_database_backend(self.db.read_conn()),
             ))
             .order_by_desc(db_entities::sessions::Column::LastActiveAt);
         if let Some(o) = req.offset {

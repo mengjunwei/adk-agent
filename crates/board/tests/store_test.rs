@@ -293,22 +293,18 @@ async fn thread_reply_root_validation() {
 #[tokio::test]
 async fn drain_pending_at_most_once() {
     let (store, _db) = setup().await;
-    let session = format!("sess-{}", Uuid::now_v7().simple());
+    let session = Uuid::now_v7();
     for i in 0..3 {
         must(
             store
-                .enqueue_pending(&session, PENDING_KIND_BOARD_POST, &format!("信封{i}"))
+                .enqueue_pending(session, PENDING_KIND_BOARD_POST, &format!("信封{i}"))
                 .await,
             "enqueue",
         );
     }
-    assert_eq!(
-        store.pending_count(&session).await,
-        3,
-        "入队后应 3 条未消费"
-    );
+    assert_eq!(store.pending_count(session).await, 3, "入队后应 3 条未消费");
 
-    let drained = store.drain_pending(&session, 8).await;
+    let drained = store.drain_pending(session, 8).await;
     assert_eq!(drained.len(), 3, "drain(8) 应一次取走全部 3 条");
     assert_eq!(drained[0].1, "信封0", "应按 seq 保序");
     assert_eq!(drained[2].1, "信封2");
@@ -317,49 +313,49 @@ async fn drain_pending_at_most_once() {
     }
 
     assert_eq!(
-        store.pending_count(&session).await,
+        store.pending_count(session).await,
         0,
         "drain 后应全部已消费"
     );
-    let again = store.drain_pending(&session, 8).await;
+    let again = store.drain_pending(session, 8).await;
     assert!(again.is_empty(), "再 drain 应为空（at-most-once）");
 
     // 限流：enqueue 3 条 drain(2) 只取 2 条，余 1 条留下一轮
-    let session2 = format!("sess-{}", Uuid::now_v7().simple());
+    let session2 = Uuid::now_v7();
     for i in 0..3 {
         must(
             store
-                .enqueue_pending(&session2, PENDING_KIND_BOARD_POST, &format!("限流{i}"))
+                .enqueue_pending(session2, PENDING_KIND_BOARD_POST, &format!("限流{i}"))
                 .await,
             "enqueue",
         );
     }
-    let limited = store.drain_pending(&session2, 2).await;
+    let limited = store.drain_pending(session2, 2).await;
     assert_eq!(limited.len(), 2, "drain(2) 应只取 2 条");
-    assert_eq!(store.pending_count(&session2).await, 1, "应余 1 条");
+    assert_eq!(store.pending_count(session2).await, 1, "应余 1 条");
 }
 
 /// 用例 6：pending_count 窥视不消费——count 前后未消费数不变，drain 仍全量取走。
 #[tokio::test]
 async fn pending_count_peek_only() {
     let (store, _db) = setup().await;
-    let session = format!("sess-{}", Uuid::now_v7().simple());
+    let session = Uuid::now_v7();
     must(
         store
-            .enqueue_pending(&session, PENDING_KIND_BOARD_POST, "窥视甲")
+            .enqueue_pending(session, PENDING_KIND_BOARD_POST, "窥视甲")
             .await,
         "enqueue",
     );
     must(
         store
-            .enqueue_pending(&session, PENDING_KIND_BOARD_POST, "窥视乙")
+            .enqueue_pending(session, PENDING_KIND_BOARD_POST, "窥视乙")
             .await,
         "enqueue",
     );
-    let c1 = store.pending_count(&session).await;
-    let c2 = store.pending_count(&session).await;
+    let c1 = store.pending_count(session).await;
+    let c2 = store.pending_count(session).await;
     assert_eq!((c1, c2), (2, 2), "连续窥视不应消费任何条目");
-    let drained = store.drain_pending(&session, 8).await;
+    let drained = store.drain_pending(session, 8).await;
     assert_eq!(drained.len(), 2, "窥视不消费：drain 仍应全量取走");
 }
 
@@ -585,11 +581,11 @@ async fn search_read_thread_read_post() {
 async fn board_digest() {
     let (store, _db) = setup().await;
     let id = identity();
-    let session = format!("sess-{}", Uuid::now_v7().simple());
+    let session = Uuid::now_v7();
 
     // 0 频道：引导行
     must(store.ensure_user_board(&id).await, "建板");
-    let guide = store.board_digest(id.user_id, &session).await;
+    let guide = store.board_digest(id.user_id, session).await;
     let guide = guide.unwrap_or_else(|| panic!("0 频道应返回引导行"));
     assert!(
         guide.contains("no channels yet"),
@@ -602,7 +598,7 @@ async fn board_digest() {
         "建频道",
     );
     let digest = store
-        .board_digest(id.user_id, &session)
+        .board_digest(id.user_id, session)
         .await
         .unwrap_or_else(|| panic!("有频道应返回摘要"));
     assert!(digest.contains("1 channel"), "摘要应含频道数：{digest}");
@@ -611,12 +607,12 @@ async fn board_digest() {
     // 未读 pending 计入摘要
     must(
         store
-            .enqueue_pending(&session, PENDING_KIND_BOARD_POST, "摘要信封")
+            .enqueue_pending(session, PENDING_KIND_BOARD_POST, "摘要信封")
             .await,
         "enqueue",
     );
     let digest2 = store
-        .board_digest(id.user_id, &session)
+        .board_digest(id.user_id, session)
         .await
         .unwrap_or_else(|| panic!("有频道应返回摘要"));
     assert!(digest2.contains("1 unread"), "未读应计数：{digest2}");
@@ -625,7 +621,7 @@ async fn board_digest() {
     let stranger = identity();
     assert!(
         store
-            .board_digest(stranger.user_id, &session)
+            .board_digest(stranger.user_id, session)
             .await
             .is_none(),
         "无板用户 digest 应为 None"
@@ -636,35 +632,35 @@ async fn board_digest() {
 #[tokio::test]
 async fn purge_consumed_only() {
     let (store, _db) = setup().await;
-    let session = format!("sess-{}", Uuid::now_v7().simple());
+    let session = Uuid::now_v7();
     for i in 0..2 {
         must(
             store
-                .enqueue_pending(&session, PENDING_KIND_BOARD_POST, &format!("清理{i}"))
+                .enqueue_pending(session, PENDING_KIND_BOARD_POST, &format!("清理{i}"))
                 .await,
             "enqueue",
         );
     }
     // drain(1)：消费 1 条，留 1 条未消费
-    let drained = store.drain_pending(&session, 1).await;
+    let drained = store.drain_pending(session, 1).await;
     assert_eq!(drained.len(), 1);
 
     let cutoff = chrono::Utc::now() + chrono::Duration::seconds(1);
     let purged = store.purge_consumed_pending_before(cutoff).await;
     assert_eq!(purged, 1, "只应删除 1 条已消费");
-    assert_eq!(store.pending_count(&session).await, 1, "未消费条目必须保留");
+    assert_eq!(store.pending_count(session).await, 1, "未消费条目必须保留");
 
     // 再 purge：无新增已消费，删 0
     let purged2 = store.purge_consumed_pending_before(cutoff).await;
     assert_eq!(purged2, 0, "无新增已消费应删 0");
-    assert_eq!(store.pending_count(&session).await, 1);
+    assert_eq!(store.pending_count(session).await, 1);
 
     // drain 后再 purge：剩余条目被清理
-    let drained2 = store.drain_pending(&session, 8).await;
+    let drained2 = store.drain_pending(session, 8).await;
     assert_eq!(drained2.len(), 1);
     let purged3 = store.purge_consumed_pending_before(cutoff).await;
     assert_eq!(purged3, 1, "新消费条目应被清理");
-    assert_eq!(store.pending_count(&session).await, 0);
+    assert_eq!(store.pending_count(session).await, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -759,11 +755,9 @@ async fn post_delivers_pending_to_subscribers_excluding_author() {
         "第二帖",
     );
 
-    let author_pending = store.pending_count(&author.session_id.to_string()).await;
+    let author_pending = store.pending_count(author.session_id).await;
     assert_eq!(author_pending, 0, "作者不得自投（作者排除）");
-    let sub_pending = store
-        .drain_pending(&subscriber.session_id.to_string(), 8)
-        .await;
+    let sub_pending = store.drain_pending(subscriber.session_id, 8).await;
     assert_eq!(sub_pending.len(), 1, "订阅者应收恰 1 条通知");
     assert_eq!(sub_pending[0].0, PENDING_KIND_BOARD_POST);
     assert!(
@@ -811,9 +805,7 @@ async fn opt_out_subscriber_receives_no_pending() {
             .await,
         "退订后帖",
     );
-    let sub_pending = store
-        .pending_count(&subscriber.session_id.to_string())
-        .await;
+    let sub_pending = store.pending_count(subscriber.session_id).await;
     assert_eq!(sub_pending, 0, "opt_out 订阅者不得收到通知");
     let calls = hook.calls.lock().unwrap_or_else(|e| e.into_inner());
     assert!(calls.is_empty(), "无有效目标时钩子零回调，实际 {:?}", calls);
@@ -847,9 +839,7 @@ async fn append_is_silent_no_pending_no_hook() {
         "append",
     );
 
-    let sub_pending = store
-        .pending_count(&subscriber.session_id.to_string())
-        .await;
+    let sub_pending = store.pending_count(subscriber.session_id).await;
     assert_eq!(sub_pending, 0, "append 静默绕过通知");
     let calls = hook.calls.lock().unwrap_or_else(|e| e.into_inner());
     assert!(calls.is_empty(), "append 不触发钩子，实际 {:?}", calls);

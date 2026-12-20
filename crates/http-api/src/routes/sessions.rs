@@ -108,8 +108,9 @@ pub async fn list_aggregate(
         any = any.add(db_entities::sessions::Column::Id.is_in(grant_ids));
     }
     let mut query = db_entities::sessions::Entity::find()
-        .filter(sea_orm::sea_query::Expr::cust(
-            "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+        // 方言分支收口 db-core::dialect（返工对照 WSL 发现 #5）
+        .filter(db_core::dialect::ctx_origin_not_subagent(
+            sea_orm::ConnectionTrait::get_database_backend(state.db.conn()),
         ))
         .filter(any)
         .order_by_desc(db_entities::sessions::Column::LastActiveAt)

@@ -398,8 +398,9 @@ pub async fn list_provider_bound_sessions(
     let mut q = db_entities::sessions::Entity::find()
         .filter(db_entities::sessions::Column::TeamId.eq(ctx.team_id))
         .filter(db_entities::sessions::Column::ProviderId.eq(id))
-        .filter(sea_orm::sea_query::Expr::cust(
-            "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+        // 方言分支收口 db-core::dialect（返工对照 WSL 发现 #5）
+        .filter(db_core::dialect::ctx_origin_not_subagent(
+            sea_orm::ConnectionTrait::get_database_backend(state.db.conn()),
         ))
         .order_by_desc(db_entities::sessions::Column::LastActiveAt);
     if owner.is_some() || !grant_ids.is_empty() {

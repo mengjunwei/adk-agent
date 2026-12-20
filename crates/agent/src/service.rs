@@ -241,7 +241,9 @@ impl AgentService {
                     .parts
                     .push(adk_core::Part::Text { text: digest });
             }
-            for (_, envelope) in board.drain_pending(session_id, board::DRAIN_LIMIT_PER_RUN).await
+            for (_, envelope) in board
+                .drain_pending(session_id, board::DRAIN_LIMIT_PER_RUN)
+                .await
             {
                 user_content
                     .parts
