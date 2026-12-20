@@ -206,7 +206,9 @@ pub struct SchedulerSection {
     pub poll_interval_ms: u64,
     /// MissedFirePolicy::CatchUp 的补跑上限
     pub catch_up_limit: u32,
-    /// schedule store 独立 SQLite 文件 DSN（与业务库物理隔离，双池裁决沿用）
+    /// schedule store 独立 SQLite 文件 DSN（solo 专用；与业务库物理隔离，双池裁决
+    /// 沿用）。cluster 态不读本字段——schedule store 落共享库（[database] dsn，PG；
+    /// 加载期校验 cluster+scheduler 强制 postgres，见 validate）
     pub dsn: String,
 }
 
@@ -668,6 +670,16 @@ impl AppConfig {
                 if !matches!(db.backend.as_str(), "mysql" | "postgres") {
                     return Err(AppError::Invalid(format!(
                         "profile=cluster 数据库后端必须是 mysql/postgres，实际 {}",
+                        db.backend
+                    )));
+                }
+                // scheduler 触发层（集群审查 M3 修复 + §⑤ 模式推广②）：cluster 态
+                // schedule store 落共享库（[database] dsn），框架 schedule store 仅
+                // postgres 后端——mysql 业务库 + scheduler.enabled 的组合在装配层
+                // 无法成立，加载期显式拒绝（不静默不生效）
+                if self.scheduler.enabled && db.backend != "postgres" {
+                    return Err(AppError::Invalid(format!(
+                        "profile=cluster 的 scheduler 落共享库且仅支持 postgres（[database] backend），实际 {}",
                         db.backend
                     )));
                 }
