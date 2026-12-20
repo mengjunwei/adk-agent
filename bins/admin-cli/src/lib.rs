@@ -51,12 +51,11 @@ pub async fn run_bootstrap(
         return Err(AppError::Invalid("用户名非空且口令至少 8 位".into()));
     }
     let org = org_service(db);
-    // 首管理员（幂等的关键判别）：已有任何未删平台管理员即跳过建号（②③ 段只补
+    // 首管理员（幂等的关键判别）：已有任何平台管理员即跳过建号（②③ 段只补
     // 角色/种子）；全新库走 ⑤ 单事务原子引导（plan Task 4.5：auth.create_account_on
     // + init_tenant_on 同事务，无半初始化中间态）。
     let existing_admin = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::IsPlatformAdmin.eq(true))
-        .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(db.conn())
         .await
         .map_err(db_err)?;
@@ -132,12 +131,10 @@ pub async fn user_add(
     db_entities::users::ActiveModel {
         id: Set(id),
         username: Set(Some(username.into())),
-        deleted_username: Set(None),
         password_hash: Set(hash),
         display_name: Set(display.into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
@@ -171,7 +168,6 @@ async fn first_tenant_id(db: &db_core::Database) -> AppResult<Uuid> {
 /// 返回可打印行（username/display/platform_admin；全局语义）。
 pub async fn user_list(db: &db_core::Database) -> AppResult<Vec<String>> {
     let rows = db_entities::users::Entity::find()
-        .filter(db_entities::users::Column::DeletedAt.is_null())
         .all(db.conn())
         .await
         .map_err(db_err)?;
@@ -188,8 +184,9 @@ pub async fn user_list(db: &db_core::Database) -> AppResult<Vec<String>> {
         .collect())
 }
 
-/// enable=false 走软删（username 迁 deleted_username 置 NULL，规范 12），并先清除该用户
-/// 的全部成员关系（它若是某租户最后一个租户管理员会被拒）。
+/// enable=false = 停用（disabled_at 置值，可恢复；软删机制已退役——2026-12-20
+/// owner 裁定删除一律硬删，CLI 的「禁用」与 HTTP PATCH disabled 同语义），并先
+/// 清除该用户的全部成员关系（它若是某租户最后一个租户管理员会被拒）。
 pub async fn user_set_enabled(
     db: &db_core::Database,
     username: &str,
@@ -197,7 +194,6 @@ pub async fn user_set_enabled(
 ) -> AppResult<()> {
     let m = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::Username.eq(username))
-        .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(db.conn())
         .await
         .map_err(db_err)?
@@ -205,18 +201,12 @@ pub async fn user_set_enabled(
     if !enable {
         org_service(db).remove_user_everywhere(m.id).await?;
     }
-    // 预取软删双列原值再改（ActiveValue::take 需 &mut，链式临时值写法编译不过）
-    let (username_v, deleted_username_v) = (m.username.clone(), m.deleted_username.clone());
     let mut am = m.into_active_model();
-    if enable {
-        am.deleted_at = Set(None);
-        am.username = Set(username_v.or(deleted_username_v));
-        am.deleted_username = Set(None);
+    am.disabled_at = Set(if enable {
+        None
     } else {
-        am.deleted_username = Set(deleted_username_v.or(username_v));
-        am.username = Set(None);
-        am.deleted_at = Set(Some(chrono::Utc::now()));
-    }
+        Some(chrono::Utc::now())
+    });
     am.update(db.conn()).await.map_err(db_err)?;
     Ok(())
 }
@@ -224,7 +214,6 @@ pub async fn user_set_enabled(
 pub async fn user_passwd(db: &db_core::Database, username: &str, password: &str) -> AppResult<()> {
     let m = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::Username.eq(username))
-        .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(db.conn())
         .await
         .map_err(db_err)?
