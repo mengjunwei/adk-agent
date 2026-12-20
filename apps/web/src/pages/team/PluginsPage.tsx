@@ -34,6 +34,12 @@ export function PluginsPage() {
   const { me } = useMe();
   const { currentTeam } = usePerm();
   const hasTeams = (me?.teams.length ?? 0) > 0;
+  // 归属列三档显隐+行内 join（E 件二阶段）：PluginDto 只带 teamId——行内 teamId 经
+  // me.teams 反查团队/租户名（Skills/Mcp 同款），修旧 render 恒取 currentTeam 的串名隐患
+  const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
+  const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
   const canManage = (me?.teams.find((t) => t.id === currentTeam?.id)?.perms ?? []).includes('skill:manage');
 
   const [plugins, setPlugins] = useState<PluginDto[] | null>(null);
@@ -210,12 +216,21 @@ export function PluginsPage() {
         <span className={p.description ? '' : 'text-[var(--muted)]'}>{p.description || '—'}</span>
       ),
     },
-    ...(hasTeams && (me?.teams.length ?? 0) > 1
+    ...(multiTeam
       ? [
           {
             title: '所属团队',
             key: 'team',
-            render: () => <span className="text-xs">{currentTeam?.name ?? '—'}</span>,
+            render: (_, p) => <span className="text-xs">{teamNameOf(p.teamId)}</span>,
+          } as ColumnsType<PluginDto>[number],
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            key: 'tenant',
+            render: (_, p) => <span className="text-xs">{tenantNameOf(p.teamId)}</span>,
           } as ColumnsType<PluginDto>[number],
         ]
       : []),
@@ -263,8 +278,6 @@ export function PluginsPage() {
         ) : null,
     },
   ];
-
-  const multiTeam = (me?.teams.length ?? 0) > 1;
 
   return (
     <div className="flex h-full flex-col">

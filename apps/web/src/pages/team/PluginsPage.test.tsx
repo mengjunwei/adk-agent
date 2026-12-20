@@ -11,7 +11,34 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import { FeedbackBinder, resetFeedback } from '@/feedback';
-import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, resetMe, setupMe, type Me } from '@/test/tenantTeamTestHarness';
+
+/** 多团队夹具（归属列三档）：one-tenant=档②（单租户+多团队）/ two-tenants=档①（多租户+多团队） */
+function makeTwoTeamsMe(shape: 'one-tenant' | 'two-tenants'): Me {
+  const tenantBase = { roleCode: 'tenant_admin', roleName: '租户管理员', perms: [] as string[] };
+  const teamBase = { roleCode: 'team_admin', roleName: '团队管理员', perms: [...PERMS] };
+  return {
+    user: { id: 'u-1', username: 'admin', displayName: '管理员' },
+    isPlatformAdmin: false,
+    tenants:
+      shape === 'one-tenant'
+        ? [{ id: 't-1', name: '租户一', ...tenantBase }]
+        : [
+            { id: 't-1', name: '租户一', ...tenantBase },
+            { id: 't-2', name: '租户二', ...tenantBase },
+          ],
+    teams:
+      shape === 'one-tenant'
+        ? [
+            { id: 'tm-1', tenantId: 't-1', tenantName: '租户一', name: '团队一', ...teamBase },
+            { id: 'tm-2', tenantId: 't-1', tenantName: '租户一', name: '团队二', ...teamBase },
+          ]
+        : [
+            { id: 'tm-1', tenantId: 't-1', tenantName: '租户一', name: '团队一', ...teamBase },
+            { id: 'tm-2', tenantId: 't-2', tenantName: '租户二', name: '团队二', ...teamBase },
+          ],
+  };
+}
 
 const PERMS = ['skill:manage'];
 
@@ -182,5 +209,69 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: '安装插件' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '卸载' })).not.toBeInTheDocument();
+  });
+});
+
+describe('PluginsPage 归属列三档+行内 join（E 件二阶段）', () => {
+  beforeEach(() => {
+    resetMe();
+    resetFeedback();
+    localStorage.clear();
+  });
+
+  const row = (id: string, teamId: string, displayName: string) => ({
+    id,
+    teamId,
+    name: 'review-expert',
+    version: '1.0',
+    displayName,
+    description: '',
+    sourceFormat: 'claude',
+    status: 1,
+    ownerUserId: 'u-1',
+    hasMcp: false,
+    manifestDigest: 'cc'.repeat(32),
+    installedAt: '2026-12-19T08:00:00Z',
+    updatedAt: '2026-12-19T08:00:00Z',
+  });
+
+  it('档① 多租户+多团队：租户列与所属团队列都在，租户列按行 teamId join 取名', async () => {
+    await setupMe(makeTwoTeamsMe('two-tenants'));
+    const listPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-1', '评审专家')]);
+    renderPage(makeClient({ listPlugins }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '所属团队' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: '租户' })).toBeInTheDocument();
+    // join 断言：PluginDto 只带 teamId——经 me.teams 反查团队名/租户名
+    expect(screen.getByText('团队一')).toBeInTheDocument();
+    expect(screen.getByText('租户一')).toBeInTheDocument();
+  });
+
+  it('档② 单租户+多团队：所属团队列在、租户列隐', async () => {
+    await setupMe(makeTwoTeamsMe('one-tenant'));
+    const listPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-1', '评审专家')]);
+    renderPage(makeClient({ listPlugins }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '所属团队' })).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
+  });
+
+  it('档③ 单租户+单团队：所属团队列与租户列都隐', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    const listPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-1', '评审专家')]);
+    renderPage(makeClient({ listPlugins }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    expect(screen.queryByRole('columnheader', { name: '所属团队' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
+  });
+
+  it('失真回归：行 teamId≠currentTeam 时列显行内团队名，不串 currentTeam 名', async () => {
+    await setupMe(makeTwoTeamsMe('one-tenant'));
+    // 数据面按 currentTeam(tm-1) 拉、行 teamId 标 tm-2（陈旧/聚合形态）——列必须显行内「团队二」
+    const listPlugins = vi.fn().mockResolvedValue([row('pl-1', 'tm-2', '评审专家')]);
+    renderPage(makeClient({ listPlugins }));
+    await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
+    expect(screen.getByText('团队二')).toBeInTheDocument();
+    expect(screen.queryByText('团队一')).not.toBeInTheDocument();
   });
 });

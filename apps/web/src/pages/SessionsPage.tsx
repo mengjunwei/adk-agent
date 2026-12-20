@@ -34,7 +34,10 @@ export function SessionsPage() {
   const { me } = useMe();
   const hasTeams = (me?.teams.length ?? 0) > 0;
   const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
   const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
+  // 租户列 join：SessionDto 只带 teamId——经 me.teams 反查 tenantName（Skills/Mcp 同款先例）
+  const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
 
   const [sessions, setSessions] = useState<SessionDto[] | null>(null);
   const [allProjects, setAllProjects] = useState<ProjectDto[]>([]);
@@ -221,6 +224,16 @@ export function SessionsPage() {
             key: 'team',
             width: 140,
             render: (_, s) => <span className="text-xs">{teamNameOf(s.teamId)}</span>,
+          } as ColumnsType<SessionDto>[number],
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            key: 'tenant',
+            width: 140,
+            render: (_, s) => <span className="text-xs">{tenantNameOf(s.teamId)}</span>,
           } as ColumnsType<SessionDto>[number],
         ]
       : []),

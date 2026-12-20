@@ -10,7 +10,19 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import { FeedbackBinder, resetFeedback } from '@/feedback';
-import { makeMeFixture, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, resetMe, setupMe, type Me } from '@/test/tenantTeamTestHarness';
+
+/** 档②夹具：单租户+多团队（租户列隐/团队列显） */
+function makeTwoTeamsOneTenantMe(): Me {
+  const base = makeMeFixture({ teamPerms: PERMS });
+  return {
+    ...base,
+    teams: [
+      { id: 'tm-1', tenantId: 't-1', tenantName: '租户一', name: '团队一', roleCode: 'team_admin', roleName: '团队管理员', perms: [...PERMS] },
+      { id: 'tm-2', tenantId: 't-1', tenantName: '租户一', name: '团队二', roleCode: 'team_admin', roleName: '团队管理员', perms: [...PERMS] },
+    ],
+  };
+}
 
 const PERMS = ['session:create', 'session:read'];
 
@@ -108,6 +120,48 @@ describe('SessionsPage（会话管理页 · 导航重设计形态①）', () => 
     expect(screen.getByText('部署项目')).toBeInTheDocument();
     // 多团队：团队列在
     expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+  });
+
+  it('归属列三档·档①：多租户+多团队显双列，租户列按行 teamId join 取名（E 件二阶段）', async () => {
+    await setupMe(makeMultiMe());
+    renderPage(
+      makeClient({
+        listAllSessions: vi.fn().mockResolvedValue({ items: SESSIONS, nextCursor: null }),
+        listAllProjects: vi.fn().mockResolvedValue({ items: PROJECTS }),
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('评审评审任务')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: '租户' })).toBeInTheDocument();
+    // join 断言：SessionDto 只带 teamId——经 me.teams 反查 tenantName（s-1→tm-1→租户一、s-2→tm-2→租户二）
+    expect(screen.getByText('租户一')).toBeInTheDocument();
+    expect(screen.getByText('租户二')).toBeInTheDocument();
+  });
+
+  it('归属列三档·档②：单租户+多团队只显团队列（租户列隐）', async () => {
+    await setupMe(makeTwoTeamsOneTenantMe());
+    renderPage(
+      makeClient({
+        listAllSessions: vi.fn().mockResolvedValue({ items: SESSIONS, nextCursor: null }),
+        listAllProjects: vi.fn().mockResolvedValue({ items: PROJECTS }),
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('评审评审任务')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
+  });
+
+  it('归属列三档·档③：单租户+单团队团队列与租户列都隐', async () => {
+    await setupMe(makeMeFixture({ teamPerms: PERMS }));
+    renderPage(
+      makeClient({
+        listAllSessions: vi.fn().mockResolvedValue({ items: SESSIONS, nextCursor: null }),
+        listAllProjects: vi.fn().mockResolvedValue({ items: PROJECTS }),
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('评审评审任务')).toBeInTheDocument());
+    expect(screen.queryByRole('columnheader', { name: '团队' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
   });
 
   it('过滤：关键词+团队下拉 AND 叠加', async () => {
