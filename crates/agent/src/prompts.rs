@@ -23,6 +23,19 @@
 //! 会问）、不绕过（被拒/待批动作不得用其他工具等效达成）、一次批准只覆盖原
 //! 动作（与 COMPACT_SUMMARY_PREFIX 既有口径同源）。"check in" 一词在本仓语境
 //! 即 ask_user（其描述面已有「答案改变下一步才问」决策指引）。
+//!
+//! 2026-12-20 提示词对标升级（Claude Code 2.1.350 模式融入，只增不改骨架）：
+//! ① Completion Audit 补评审收尾补漏扫（自查无果后再以新视角只查未覆盖面）；
+//! ② BEHAVIOR_GUIDE 新增 Reporting 段——发现三态标注 CONFIRMED（能点名触发
+//! 输入/状态与错误输出）/ PLAUSIBLE（机制真但触发未证，写明怎样算证实）/
+//! REFUTED（引用排除证据）+ 回合终态四态自报 working/blocked/done/failed
+//! （网络/认证/限额错误一律归 blocked 不算 failed；状态行=具体名词+发生了
+//! 什么）；③ SUBAGENT_HINTS 补子任务执行规程（只做被要求的、顺带发现报
+//! follow-up 不顺手修、同一失败方法最多试一次、缺资源/权限=阻塞不算失败、
+//! 报告=做了什么(文件/位置)+一句可转述摘要）；④ goal 校验/续跑 prompt（
+//! lifecycle.rs）补完成核销铁则（人的步骤人做了才算完成、对外发送以实际
+//! 送达为准草稿不算、被中断回合逐项判定勿假设全丢）。平台无记忆/笔记持久化
+//! 特性（kv-* 为基础设施缓存），CC 记忆整备模式不适用——登记不融入。
 pub const BASE_INSTRUCTION: &str = "\
 You are a capable AI assistant. Be precise, safe, and helpful.
 
@@ -122,12 +135,16 @@ no restating what you did.
 Before deciding the task is done, verify against actual results:
 - Check command output, file existence, or test results as evidence.
 - Treat uncertain or partial results as not done. Keep working until verified.
-- Do not claim completion based on intent alone.";
+- Do not claim completion based on intent alone.
+- When your checks find nothing wrong, do one final pass as a fresh reviewer \
+looking only for what those checks did not cover.";
 
 /// 行为层增补（Claude Code 2.1.337 行为提示词逐段对照，2026-12-11 用户拍板）：
 /// BASE_INSTRUCTION 缺失的会话层规则——换话题切断 / 问答分离 / 读法声明 /
-/// 语气反模式 / 工程克制 / 局部阻塞。属平台常驻规则（best-practices §4 的
-/// 「平台规则」→ stable 层）：进程内字节恒定，进缓存前缀不击穿。
+/// 语气反模式 / 工程克制 / 局部阻塞。2026-12-20 增补 Reporting 段（CC 2.1.350
+/// 模式：发现三态标注 + 回合终态四态自报，见模块头注）。属平台常驻规则
+///（best-practices §4 的「平台规则」→ stable 层）：进程内字节恒定，进缓存
+/// 前缀不击穿。
 pub const BEHAVIOR_GUIDE: &str = "\
 ## New requests
 The user's latest message is the current request. Handle it on its own terms: \
@@ -167,7 +184,18 @@ one only when the WHY is non-obvious.
 ## Blocked parts
 When one part of a task is blocked or unclear, the rest usually is not. Finish \
 everything that does not depend on the stuck part, and open your final message \
-with what is stuck.";
+with what is stuck.
+
+## Reporting
+Grade what you report. CONFIRMED means you can name the input or state that \
+triggers it and the wrong output it produces; PLAUSIBLE means the mechanism is \
+real but the trigger is unproven — say what would confirm it; REFUTED means \
+citing the evidence that rules it out. When a turn ends before the request is \
+fully delivered, say which state it is in: working (you intend to continue), \
+blocked (what is missing can only come from someone else — name it), done, or \
+failed (structurally impossible — rare). Network, auth, and rate-limit errors \
+are blocked, not failed. Keep status lines short and concrete: one specific \
+noun and what happened to it.";
 
 /// environment 静态层（参照实现 prompt.rs:163-198 裁剪版——P0a/p1 笔记 2026-12-06）：
 /// OS + 默认 shell + 工作区根锚点 + runtime 存在性清单。**裁剪两项**（deviations
@@ -276,6 +304,9 @@ call happened and its result is not known — do not guess at what they held.";
 /// Some 时由装配侧拼入 instruction——volatile 条件段，不碰 stable 前缀缓存）。
 /// 三条委托纪律措辞对齐框架 `SubagentTools` description 既有风格（锁定源码
 /// subagents.rs:147——该文案已含 self-contained brief，本段补齐其缺失面）。
+/// 2026-12-20 增补第四条执行规程（CC 2.1.350 模式：只做被要求的 / follow-up
+/// 不顺手修 / 同一方法最多试一次 / 缺资源=阻塞 / 报告=做了什么+一句摘要）——
+/// 子代理与父代理共用同一装配 instruction，本条对两侧同为自纪律。
 /// 工具结果约束（两类组装调用方全覆盖）。呈现面：真机流程测试中 GLM 将工具输出
 /// JSON 倒灌进正文造成嵌套框乱象——工具结果由系统在专用工具卡内向用户展示，
 /// 模型正文只总结关键结论。外部内容口径（Claude Code 借鉴）：疑似提示注入先
@@ -294,7 +325,12 @@ and verify any code changes it claims before relying on them.
 - Dispatched sub-agents run in the background: end your turn naturally after \
 dispatching instead of polling or promising to wait — their final reports are \
 relayed back automatically and a follow-up turn will bring the results to you \
-for the summary.";
+for the summary.
+- Sub-agents do only what the task asks: problems noticed along the way come \
+back as follow-up notes, not unrequested fixes. One attempt per distinct \
+approach before reporting back; a missing file, credential, or permission is a \
+blocked report, not a failure. A useful report states what was done (files and \
+locations) plus a one-sentence summary you can relay verbatim.";
 
 /// 无人值守审批语义段（pause 默认档——goal 域审批双档 P1 定稿语义，不发明新档位；
 /// GoalWorkerConfig.approval_mode=Pause 时由装配侧拼入）。
@@ -378,12 +414,18 @@ mod tests {
                 "BASE_INSTRUCTION 缺对标语义锚点 {anchor}"
             );
         }
+        // 2026-12-20 对标 CC 2.1.350：评审收尾补漏扫（自查无果后以新视角只查
+        // 未覆盖面——发现清单去重后的补漏语义）
+        assert!(
+            BASE_INSTRUCTION.contains("one final pass as a fresh reviewer"),
+            "BASE_INSTRUCTION 缺评审补漏扫锚点"
+        );
     }
 
     #[test]
     fn behavior_guide_covers_conduct_rules() {
-        // 行为层六段锚点（Claude Code 2.1.337 行为提示词借鉴）：防后续编辑静默
-        // 丢失关键段落
+        // 行为层七段锚点（Claude Code 2.1.337 行为提示词借鉴 + 2026-12-20
+        // Reporting 增补）：防后续编辑静默丢失关键段落
         for section in [
             "## New requests",
             "## Questions",
@@ -391,6 +433,7 @@ mod tests {
             "## Style",
             "## Restraint",
             "## Blocked parts",
+            "## Reporting",
         ] {
             assert!(
                 BEHAVIOR_GUIDE.contains(section),
@@ -415,6 +458,23 @@ mod tests {
             assert!(
                 BEHAVIOR_GUIDE.contains(anchor),
                 "BEHAVIOR_GUIDE 缺行为规则锚点 {anchor}"
+            );
+        }
+        // 2026-12-20 Reporting 段锚点（CC 2.1.350 模式）：发现三态标注 /
+        // 四态自报 / API·认证·限额错误归 blocked 不算 failed / 状态行具体短小
+        for anchor in [
+            "CONFIRMED",
+            "PLAUSIBLE",
+            "REFUTED",
+            "working (you intend to continue)",
+            "blocked (what is missing can only come from someone else",
+            "failed (structurally impossible",
+            "are blocked, not failed",
+            "one specific",
+        ] {
+            assert!(
+                BEHAVIOR_GUIDE.contains(anchor),
+                "BEHAVIOR_GUIDE 缺 Reporting 锚点 {anchor}"
             );
         }
     }
@@ -570,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_hints_covers_three_delegation_rules() {
+    fn subagent_hints_covers_delegation_rules() {
         // 三条委托纪律锚点（P2 笔记蓝本——框架 description 缺失面的补齐）：
         // never delegate understanding / 再委托链硬限告知 / 报告 relay 契约
         for anchor in [
@@ -583,6 +643,20 @@ mod tests {
             assert!(
                 SUBAGENT_HINTS.contains(anchor),
                 "SUBAGENT_HINTS 缺锚点 {anchor}"
+            );
+        }
+        // 2026-12-20 第四条执行规程锚点（CC 2.1.350 模式）：只做被要求的 /
+        // follow-up 不顺手修 / 同一方法最多试一次 / 缺资源=阻塞不算失败 /
+        // 报告=做了什么(文件/位置)+一句可转述摘要
+        for anchor in [
+            "follow-up notes, not unrequested fixes",
+            "One attempt per distinct approach",
+            "blocked report, not a failure",
+            "one-sentence summary",
+        ] {
+            assert!(
+                SUBAGENT_HINTS.contains(anchor),
+                "SUBAGENT_HINTS 缺执行规程锚点 {anchor}"
             );
         }
     }

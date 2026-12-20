@@ -427,6 +427,34 @@ fn verification_prompt_carries_objective_and_verdict_instruction() {
 }
 
 // ---------------------------------------------------------------------------
+// 完成核销铁则形态（2026-12-20，CC 2.1.350 模式）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verification_prompt_carries_completion_iron_rules() {
+    let goal = snap(2, Some(5000), 400);
+    let prompt = verification_prompt(&goal, None);
+    // 人的步骤人做了才算完成：停下等待不算
+    assert!(
+        prompt.contains("belongs to a human"),
+        "人的步骤铁则在场：{prompt}"
+    );
+    assert!(
+        prompt.contains("asking and waiting is not done"),
+        "停下等待不算完成锚点"
+    );
+    // 对外发送以实际送达为准：草稿不算
+    assert!(
+        prompt.contains("actually delivered"),
+        "实际送达锚点：{prompt}"
+    );
+    assert!(prompt.contains("a draft does not"), "草稿不算锚点");
+    // 铁则段不携带续跑指令与显式宣告协议（口径同 verification_prompt 形态测试）
+    assert!(!prompt.contains("Continue executing"));
+    assert!(!prompt.contains("GOAL_COMPLETE:"));
+}
+
+// ---------------------------------------------------------------------------
 // 编排面：on_finished 校验轮分派与续跑触发
 // ---------------------------------------------------------------------------
 
