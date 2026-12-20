@@ -348,6 +348,70 @@ impl SkillSection {
     }
 }
 
+/// 记忆域后端档（`[memory] backend`；lowercase 线格式）。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryBackend {
+    /// 单机 SQLite（FTS5 关键词；solo 缺省档）。
+    #[default]
+    Sqlite,
+    /// 集群共享 PostgreSQL（V1 纯关键词——后端自带 tsvector 回落；cluster 态必须档）。
+    Postgres,
+}
+
+/// `[memory.sqlite]` 子段：单机后端落盘位置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct MemorySqliteSection {
+    /// SQLite 文件路径（装配侧转 `sqlite://{path}?mode=rwc` DSN；独立文件与业务库
+    /// 物理隔离，双池裁决沿用）。
+    pub path: String,
+}
+
+impl Default for MemorySqliteSection {
+    fn default() -> Self {
+        Self {
+            path: "data/adk-memory.db".into(),
+        }
+    }
+}
+
+/// `[memory.postgres]` 子段：集群后端连接参数。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct MemoryPostgresSection {
+    /// PG 连接串（enabled=true 且 backend=postgres 必填非空，装配校验收口）。
+    pub dsn: String,
+}
+
+/// `[memory]` 段：长期记忆域（adk-memory 双后端，配置驱动择一装配）。
+/// kill switch 总开关语义：false 时不构造后端、Runner 不挂 memory（零泄漏缺省）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "lowercase")]
+pub struct MemorySection {
+    /// 总开关：false 时全链零装配（无后端构造、capabilities 不带记忆位）。
+    pub enabled: bool,
+    /// 后端档：sqlite（单机缺省）/ postgres（集群）。
+    pub backend: MemoryBackend,
+    /// SQLite 后端子段。
+    pub sqlite: MemorySqliteSection,
+    /// PostgreSQL 后端子段。
+    pub postgres: MemoryPostgresSection,
+}
+
+impl Default for MemorySection {
+    fn default() -> Self {
+        Self {
+            enabled: false, // 未显式开启即禁用（kill switch 默认关，写段不等于开启）
+            backend: MemoryBackend::Sqlite,
+            sqlite: MemorySqliteSection::default(),
+            postgres: MemoryPostgresSection::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct AppConfig {
@@ -369,6 +433,9 @@ pub struct AppConfig {
     /// skill 域（二期 skill P2）：默认关闭——enabled=true 时装配管理服务/
     /// 工具集/能力位（kill switch 三断面全零）
     pub skill: SkillSection,
+    /// 记忆域（adk-memory 双后端）：默认关闭——enabled=true 时按 backend 装配
+    /// 记忆后端并挂入 Runner（零泄漏缺省）
+    pub memory: MemorySection,
     /// web_fetch 域：默认关闭——enabled=true 时装配 web_fetch 内置工具
     ///（服务端进程直抓公网 URL，经 SSRF egress 守卫；审批走三层裁决）
     pub web_fetch: WebFetchSection,

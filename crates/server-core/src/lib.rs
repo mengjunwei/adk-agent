@@ -553,6 +553,11 @@ pub(crate) async fn build_domain_services(
         storage.clone(),
         db.as_ref().clone(),
     )));
+    // 记忆后端构造（`[memory]` 域，agent::memory 装配模块唯一入口）：装配处校验
+    // （cluster+sqlite 启动即拒「集群态须 PG」）→ enabled=false 返回 None（零泄漏
+    // 缺省）；enabled=true 按 backend 构造 Sqlite/Postgres 记忆服务并推送 schema
+    // （V1 纯关键词零 EmbeddingProvider——PG 侧 tsvector 回落，建表需 pgvector 扩展）
+    let memory_backend = agent::build_memory_service(cfg.profile, &cfg.memory).await?;
     // agent 能力（恒开）：完整 AgentDeps（契约 B 十字段）
     let agent = Arc::new(agent::AgentService::new(agent::AgentDeps {
         db: db.as_ref().clone(),
@@ -592,6 +597,9 @@ pub(crate) async fn build_domain_services(
         // 无人值守 run store（goal P1 Task 5）：装配挂点就位，Task 9 接线
         // run_store_factory 传真值（solo 独立文件 adk-runs.db / cluster 共享库 URL）
         durable_runs: None,
+        // 记忆后端（[memory] 域）：装配段构造（enabled=false=None 零泄漏缺省）——
+        // assemble 段每 run 经 MemoryServiceAdapter 绑定租户/属主身份挂入 Runner
+        memory: memory_backend,
         // 治理审计挂点（对账裁定项二）：attended 每轮 RunConfig.audit 接入框架
         // AuditTrail——governed path 自动记录工具/审批决定落 audit_logs 表；
         // feature 关闭时 None（审计旁路）
@@ -5254,6 +5262,7 @@ mod tests {
             window_slot: None,
             board: None,
             durable_runs: None,
+            memory: None, // 记忆后端（[memory] 域）：本测试不装配，恒 None
             subagent: Arc::new(agent::SubagentSlot::empty()),
             // 治理审计挂点（对账裁定项二）：AdkAuditBridge 直包真库——attend 两轮
             // 的框架 governed path 事件（工具/审批决定）落 audit_logs 表的端到端面

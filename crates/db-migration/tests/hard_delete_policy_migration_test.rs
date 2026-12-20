@@ -495,7 +495,10 @@ fn hex_of(v: &[u8]) -> String {
 fn blob_vec(hex: &str) -> Vec<u8> {
     assert_eq!(hex.len() % 2, 0, "hex 长度须为偶数");
     (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        .map(|i| {
+            u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+                .unwrap_or_else(|e| panic!("hex 非法：{e}"))
+        })
         .collect()
 }
 
@@ -548,7 +551,8 @@ async fn hard_delete_policy_migrates_populated_state17_database() {
     let s_live = blob_vec("e1000000000000000000000000000001");
     let s_of_dead = blob_vec("e1000000000000000000000000000002");
     let s_orphan = blob_vec("e1000000000000000000000000000003");
-    let s_ghost_owner = blob_vec("e1000000000000000000000000000005"); // 属主行不存在
+    // （属主行不存在的幽灵属主会话 e1..0005 在下方 seed 段以字面量 hex 直插——
+    // 原死绑定 s_ghost_owner 已删，clippy unused_variables 复位）
     let grant_live = blob_vec("aaa000000000000000000000000000a1");
     let grant_dead_creator = blob_vec("aaa000000000000000000000000000a2");
     let tok_live = blob_vec("f0000000000000000000000000000001");

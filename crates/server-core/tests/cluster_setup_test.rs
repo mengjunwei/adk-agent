@@ -50,6 +50,12 @@ fn missing_node_id_cfg() -> config::AppConfig {
         board: Default::default(),
         subagent: config::SubagentSection::default(),
         skill: config::SkillSection::default(),
+        // web_fetch/browser/hooks/memory（后续批次新增段）：默认关闭档——同上，
+        // 夹具只穿 validate（memory enabled=false 零泄漏缺省）
+        web_fetch: Default::default(),
+        browser: Default::default(),
+        hooks: Default::default(),
+        memory: config::MemorySection::default(),
     }
 }
 
@@ -206,6 +212,7 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
         .unwrap_or_else(|e| panic!("业务库迁移失败：{e:?}"));
     let tenant = Uuid::now_v7();
     let owner = Uuid::now_v7();
+    let team = Uuid::now_v7();
     for (sql, values) in [
         (
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
@@ -224,6 +231,34 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
                 sea_orm::Value::String(Some("hash".into())),
                 sea_orm::Value::String(Some("goal 双租约划界测试用户".into())),
                 sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        // 会话 create 内部链（批4a-v2 供应商绑定必选语义 + 组织基座团队归属）：
+        // fallback_team 需未归档 teams 行、first_team_provider 兜底需团队启用
+        // 供应商行——缺任一 ensure_session 即 上游服务错误（历史腐化补种）
+        (
+            "INSERT INTO teams (id, tenant_id, name, created_by, created_at, archived_at) \
+             VALUES (?, ?, ?, ?, ?, NULL)",
+            vec![
+                sea_orm::Value::Uuid(Some(team)),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("goal-d9 默认团队".into())),
+                sea_orm::Value::Uuid(Some(owner)),
+                sea_orm::Value::String(Some("2026-12-06T00:00:00Z".into())),
+            ],
+        ),
+        (
+            "INSERT INTO llm_providers (id, tenant_id, name, protocol, base_url, api_key_enc, \
+             key_suffix, enabled, team_id, visibility, owner_user_id) \
+             VALUES (?, ?, ?, ?, ?, NULL, NULL, 1, ?, 1, ?)",
+            vec![
+                sea_orm::Value::Uuid(Some(Uuid::now_v7())),
+                sea_orm::Value::Uuid(Some(tenant)),
+                sea_orm::Value::String(Some("goal-d9-provider".into())),
+                sea_orm::Value::SmallInt(Some(1)),
+                sea_orm::Value::String(Some("http://127.0.0.1:1".into())),
+                sea_orm::Value::Uuid(Some(team)),
+                sea_orm::Value::Uuid(Some(owner)),
             ],
         ),
     ] {
@@ -359,7 +394,10 @@ async fn goal_unattended_run_does_not_acquire_session_lease() {
             .unwrap_or_else(|e| panic!("测试存储构造失败：{e}")),
         bus,
         runs: runs.clone(),
-        runner_factory: factory,
+        // 组织基座 Task 3.3 更名（runner_factory → runner_provider）：固定工厂
+        // 经 FactoryRunnerProvider 包一层（忽略 run 身份，测试同建同构）；
+        // Arc<dyn Fn> 不实现 Fn 本体——新闭包捕获 Arc 后经 deref 调用
+        runner_provider: Arc::new(goal::FactoryRunnerProvider(move || factory())),
         subagent: None,
         artifacts: None,        // 产物抄送桥（F3）——测试形态旁路
         audit: None,            // 治理审计挂点（对账裁定项二）——测试形态旁路

@@ -481,7 +481,8 @@ mod cluster_layer_tests {
     /// 判定挂在 audit 外层，短路响应绕过 audit_mw——本断言即层序回归探针）。
     #[tokio::test]
     async fn redirect_response_still_reaches_audit_chain() {
-        let (mut state, _) = crate::test_support::minimal_state().await;
+        // minimal_state 三元组（组织基座租户/团队种子随行）——测试只用 state
+        let (mut state, _, _) = crate::test_support::minimal_state().await;
         let recorder = Arc::new(CollectingRecorder {
             hits: std::sync::Mutex::new(Vec::new()),
         });

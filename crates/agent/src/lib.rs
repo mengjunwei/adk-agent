@@ -10,6 +10,7 @@ pub mod history_compactor;
 pub mod hooks;
 pub mod identity;
 pub mod loop_guard;
+pub mod memory;
 pub mod normalize;
 pub mod precompact;
 pub mod prompts;
@@ -27,6 +28,10 @@ pub use deps::{
 pub use history_compactor::SummarizingHistoryProcessor;
 pub use hooks::PlatformHooks;
 pub use identity::identity_of;
+pub use memory::{
+    MemoryIdentity, build_memory_service, memory_identity, postgres_service_offline,
+    validate_memory_config,
+};
 pub use normalize::normalize_function_pairs;
 pub use precompact::precompact_if_needed;
 pub use runtime::{AgentService, PreparedRun, RunAdmit, SessionRuntime, SessionTable};

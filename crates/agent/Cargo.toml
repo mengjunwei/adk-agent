@@ -28,6 +28,11 @@ adk-eval.workspace = true
 adk-agent.workspace = true
 adk-runner.workspace = true
 adk-session.workspace = true
+# 记忆域（adk-memory 双后端）：memory 装配模块消费（SqliteMemoryService/
+# PostgresMemoryService 构造 + MemoryServiceAdapter 身份绑定挂入 Runner）
+adk-memory.workspace = true
+config.workspace = true
+sqlx.workspace = true
 util.workspace = true
 util-id.workspace = true
 util-redact.workspace = true

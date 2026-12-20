@@ -404,6 +404,18 @@ impl AgentService {
         // 禁工具总结轮把上下文价值保住（取消时随流 drop 自然跳过，不花额外调用）
         let agent = SoftFinishAgent::wrap(Arc::new(agent), llm.clone())?;
         let runner_ctx = self.build_context(tenant_id, &resolved, llm, &team_tools);
+        // 记忆挂点（`[memory]` 域）：共享后端（deps.memory，装配期构造一次）+
+        // 每 run 适配器构造期绑定租户/属主身份（memory_identity 隔离映射 V1，
+        // project_id=None——与会话 AdkIdentity 同源同形，隔离边界一致；
+        // team_id 预留）。None=域关闭零挂载（enabled=false 缺省形态）。
+        let runner_ctx = runner_ctx.with_memory(self.deps().memory.as_ref().map(|svc| {
+            let mid = crate::memory::memory_identity(tenant_id, owner_user_id, Some(team_id));
+            Arc::new(adk_memory::MemoryServiceAdapter::new(
+                svc.clone(),
+                mid.app_name,
+                mid.user_id,
+            )) as Arc<dyn adk_core::Memory>
+        }));
         let runner = build_runner(
             agent,
             self.deps().sessions.clone() as Arc<dyn adk_session::SessionService>,
@@ -784,6 +796,9 @@ impl AgentService {
             summarizing_history_compactor: None,
             // 无人值守 run store 透传（goal P1 Task 5）：attended 路径恒 None
             durable_runs: self.deps().durable_runs.clone(),
+            // 记忆挂点缺省 None（assemble 段经 with_memory 按 deps.memory 接线——
+            // 仅 Runner 侧消费，agent 构造侧不挂）
+            memory: None,
         }
     }
 

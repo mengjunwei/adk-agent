@@ -16,7 +16,9 @@ async fn new_router(
     let db = common::setup_db().await?;
     let view = Arc::new(FakeView::with(nodes));
     let transcript = common::transcript_for(&db).await?;
-    let lease = Arc::new(adk_core::InMemoryLeaseStore::new());
+    // 租约桥接（评审 M-1）：SessionRouter 直收 StoreSessionLease 实例（防重入
+    // 门闩在实例字段——裸 InMemoryLeaseStore 不可直传，e93b732 直替后同款）
+    let lease = agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new()));
     let router = Arc::new(cluster::SessionRouter::new(
         db,
         view.clone() as Arc<dyn cluster::MembershipView>,
@@ -243,7 +245,8 @@ async fn missing_live_addr_executes_instead_of_self_redirect() {
     let Some(transcript) = common::transcript_for(&db).await else {
         return;
     };
-    let lease = Arc::new(adk_core::InMemoryLeaseStore::new());
+    // 租约桥接（评审 M-1，同 make_router）：StoreSessionLease 实例直传
+    let lease = agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new()));
     let Some(self_uuid) = uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000009").ok() else {
         return;
     };

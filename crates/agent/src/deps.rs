@@ -214,6 +214,11 @@ pub struct AgentDeps {
     /// request_cancel 该会话未完结 durable runs（adk-runner runner.rs:3027），
     /// 在线用户 cancel 即可打断无人值守轮。Task 9 server-core 装配传真值。
     pub durable_runs: Option<Arc<dyn adk_core::DurableRunStore>>,
+    /// 记忆后端（`[memory]` 域，memory 装配模块构造）：Some 时 assemble 段每 run
+    /// 经 `MemoryServiceAdapter` 构造期绑定租户/属主身份（memory_identity 隔离
+    /// 映射 V1）挂入 Runner；None=`enabled=false` 零泄漏缺省（Runner 不挂
+    /// memory_service，工具面无记忆能力）。
+    pub memory: Option<Arc<dyn adk_memory::MemoryService>>,
     /// 治理审计挂点（对账裁定项二）：Some 时每轮 RunConfig.audit 接入——框架
     /// governed path 自动记录每次工具决定（Allowed/Denied/ApprovalRequired）与
     /// 审批决定（Approved/Rejected），经审计适配器落 audit_logs 表。None = 审计

@@ -563,8 +563,7 @@ fn orphan_sweep_sql() -> String {
     ));
     // 孤儿项目/资源/团队（会话已清，Restrict 不再受阻）
     stmt(&format!(
-        "DELETE FROM projects WHERE tenant_id NOT IN (SELECT id FROM tenants) \
-     OR team_id NOT IN (SELECT id FROM teams) OR team_id IN ({ORPHAN_TEAMS})"
+        "DELETE FROM projects WHERE id IN ({ORPHAN_PROJECTS})"
     ));
     stmt(&format!(
         "DELETE FROM llm_providers WHERE tenant_id NOT IN (SELECT id FROM tenants) \

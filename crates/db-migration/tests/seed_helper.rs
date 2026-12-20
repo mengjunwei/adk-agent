@@ -9,7 +9,10 @@ pub fn bv(hex: &str) -> Value {
     assert_eq!(hex.len() % 2, 0, "hex 长度须为偶数");
     Value::Bytes(Some(
         (0..hex.len() / 2)
-            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .map(|i| {
+                u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+                    .unwrap_or_else(|e| panic!("hex 非法：{e}"))
+            })
             .collect::<Vec<u8>>(),
     ))
 }
