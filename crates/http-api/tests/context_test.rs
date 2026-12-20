@@ -355,6 +355,47 @@ async fn audit_mw_records_team_tenant() {
         "TenantCtx 写请求审计租户 = 路径租户"
     );
     assert_eq!(tenant_entry.operation, "tenants.create", "操作 = 域.动作");
+    assert_eq!(
+        tenant_entry.team_id, None,
+        "租户级路由无团队解析面 → teamId None"
+    );
+    // 团队域写（TeamCtx 提取成功 → 单元格 = (租户, 团队)；E 件归属标注 ②）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{}/providers", org.team),
+        Some(&admin_token),
+        Some(
+            serde_json::json!({ "name": "audit-provider", "protocol": 1, "baseUrl": "https://example.invalid/v1" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建供应商 200：{body}");
+    let mut team_entry: Option<http_api::audit::AuditEntry> = None;
+    for _ in 0..60 {
+        for e in recorder.snapshot() {
+            // operation 取路径第二段（/api/{domain}/…）→ 团队域建供应商 = teams.create
+            // （与上方租户域 tenants.create 唯一区分）
+            if e.operation == "teams.create" && e.team_id.is_some() && team_entry.is_none() {
+                team_entry = Some(e.clone());
+            }
+        }
+        if team_entry.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let team_entry = team_entry.unwrap_or_else(|| panic!("团队域写应落审计条目"));
+    assert_eq!(
+        team_entry.tenant_id,
+        Some(org.tenant),
+        "TeamCtx 写请求审计租户 = 团队反查租户"
+    );
+    assert_eq!(
+        team_entry.team_id,
+        Some(org.team),
+        "TeamCtx 写请求审计团队 = 路径团队（audit 行 teamId 源头）"
+    );
     let platform_entry = platform_entry.unwrap_or_else(|| panic!("平台域写应落审计条目"));
     assert_eq!(
         platform_entry.tenant_id,

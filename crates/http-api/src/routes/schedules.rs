@@ -5,6 +5,7 @@
 use axum::extract::{Path, State};
 use axum::response::Response;
 use chrono::Utc;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use uuid::Uuid;
 
@@ -32,8 +33,50 @@ fn not_enabled() -> Response {
     )
 }
 
-/// Schedule → JSON（spec 展开 + 派生字段，前端卡片直用）。
-fn schedule_json(s: &adk_core::Schedule) -> serde_json::Value {
+/// 目标会话行 → 归属团队（schedule 行自身无 team 列——adk_core::Schedule 存储
+/// 无归属面；teamId 经 targetSession join sessions.team_id 派生。会话行缺席
+/// （幽灵 target/已删会话）→ None，前端按「无归属」展示）。
+async fn session_team(state: &AppState, session_id: Option<&str>) -> Option<Uuid> {
+    let id = session_id.and_then(|s| Uuid::parse_str(s).ok())?;
+    db_entities::sessions::Entity::find_by_id(id)
+        .one(state.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.team_id)
+}
+
+/// 批量版（列表行）：session id 集 → id→team_id 映射（一次查询，避免逐行 N+1）。
+async fn session_team_map(
+    state: &AppState,
+    rows: &[adk_core::Schedule],
+) -> std::collections::HashMap<Uuid, Uuid> {
+    let ids: Vec<Uuid> = rows
+        .iter()
+        .filter_map(|s| {
+            s.run
+                .session_id
+                .as_deref()
+                .and_then(|v| Uuid::parse_str(v).ok())
+        })
+        .collect();
+    if ids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    db_entities::sessions::Entity::find()
+        .filter(db_entities::sessions::Column::Id.is_in(ids))
+        .all(state.db.conn())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.id, s.team_id))
+        .collect()
+}
+
+/// Schedule → JSON（spec 展开 + 派生字段，前端卡片直用）。teamId = 目标会话
+/// 归属团队（E 件归属标注 ①：定时任务行内归宿展示；行自身无团队列，join 面见
+/// [`session_team`]）。
+fn schedule_json(s: &adk_core::Schedule, team_id: Option<Uuid>) -> serde_json::Value {
     let spec = match &s.spec {
         adk_core::ScheduleSpec::Cron { expr, timezone } => serde_json::json!({
             "kind": "cron", "expr": expr, "timezone": timezone,
@@ -63,6 +106,7 @@ fn schedule_json(s: &adk_core::Schedule) -> serde_json::Value {
         "nextFireAt": s.next_fire_at.map(|t| t.to_rfc3339()),
         "revision": s.revision,
         "targetSession": s.run.session_id.as_deref().unwrap_or_default(),
+        "teamId": team_id.map(|v| v.to_string()),
         "text": s.run.input.get("text").cloned().unwrap_or_default(),
     })
 }
@@ -75,7 +119,22 @@ pub async fn list(State(state): State<AppState>, ctx: TenantCtx) -> Response {
         return not_enabled();
     };
     match store.list().await {
-        Ok(rows) => ok_json(rows.iter().map(schedule_json).collect::<Vec<_>>()),
+        Ok(rows) => {
+            let teams = session_team_map(&state, &rows).await;
+            ok_json(
+                rows.iter()
+                    .map(|s| {
+                        let team = s
+                            .run
+                            .session_id
+                            .as_deref()
+                            .and_then(|v| Uuid::parse_str(v).ok())
+                            .and_then(|id| teams.get(&id).copied());
+                        schedule_json(s, team)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
         Err(e) => error_response(adk_upstream(e), &new_trace_id()),
     }
 }
@@ -92,7 +151,10 @@ pub async fn get_one(
         return not_enabled();
     };
     match store.get(&id).await {
-        Ok(Some(s)) => ok_json(schedule_json(&s)),
+        Ok(Some(s)) => {
+            let team = session_team(&state, s.run.session_id.as_deref()).await;
+            ok_json(schedule_json(&s, team))
+        }
         Ok(None) => error_response(
             util::AppError::Upstream(format!("schedule 不存在：{id}")),
             &new_trace_id(),
@@ -213,7 +275,10 @@ pub async fn upsert(
     owned.run.app_name = ctx.tenant_id.to_string();
     owned.run.user_id = ctx.principal.user_id.to_string();
     match store.upsert(owned).await {
-        Ok(s) => ok_json(schedule_json(&s)),
+        Ok(s) => {
+            let team = session_team(&state, s.run.session_id.as_deref()).await;
+            ok_json(schedule_json(&s, team))
+        }
         Err(e) => error_response(
             // 类别失真修正（可观测性批评审 I1）：存储内部错曾被 Invalid 包装成
             // 400 返回——改 Database（500 类，用户面脱敏、日志带细节）+code 对齐
@@ -237,7 +302,10 @@ pub async fn set_paused(
         return not_enabled();
     };
     match store.set_paused(&id, body.paused).await {
-        Ok(s) => ok_json(schedule_json(&s)),
+        Ok(s) => {
+            let team = session_team(&state, s.run.session_id.as_deref()).await;
+            ok_json(schedule_json(&s, team))
+        }
         Err(e) => error_response(adk_upstream(e), &new_trace_id()),
     }
 }

@@ -172,7 +172,9 @@ impl FromRequestParts<AppState> for TeamCtx {
             .extensions
             .get::<crate::middleware::audit_mw::AuditScopeCell>()
         {
-            cell.set_tenant(access.tenant_id);
+            // 团队上下文随租户一并登记（E 件归属标注 ②：审计行 teamId 源头——
+            // 团队域路由写行携带归属；租户级路由 set_tenant 单参形态 team=None）
+            cell.set_scope(access.tenant_id, Some(team_id));
         }
         Ok(Self {
             principal: auth.0,

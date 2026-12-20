@@ -62,6 +62,7 @@ async fn setup_archive() -> (AuditRecorderImpl, db_core::Database, storage::Obje
 fn entry(op: &str) -> AuditEntry {
     AuditEntry {
         tenant_id: None,
+        team_id: None,
         user_id: Some(Uuid::now_v7()),
         operation: op.into(),
         resource_type: "sessions".into(),
@@ -108,14 +109,15 @@ async fn insert_user(db: &db_core::Database, id: Uuid, _tenant: Uuid) {
 
 /// sessions 行夹具（FK：owner_user_id → users，foreign_keys=ON 下需父行在先）。
 /// 会话自组织基座迁移起归属团队（team_id NOT NULL FK→teams，teams 又 FK→tenants）——
-/// 先补 tenants / teams 父行。
+/// 先补 tenants / teams 父行。返回归属团队 id（E 件归属标注 ② 断言面：审计行
+/// teamId ← 会话行 team_id）。
 async fn insert_session(
     db: &db_core::Database,
     id: Uuid,
     tenant: Uuid,
     owner: Uuid,
     archived_at: Option<chrono::DateTime<Utc>>,
-) {
+) -> Uuid {
     let ts = archived_at.unwrap_or_else(Utc::now);
     // tenants 行查或建（同用例可能多次造会话共用 tenant）
     let tenant_exists = db_entities::tenants::Entity::find_by_id(tenant)
@@ -240,6 +242,7 @@ async fn insert_session(
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("夹具插入 sessions 失败: {e}"));
+    team
 }
 
 #[tokio::test]
@@ -323,6 +326,77 @@ async fn query_isolates_tenants() {
     let rows_b = rec.query(tenant_b, q).await.ok().unwrap_or_default();
     assert_eq!(rows_b.len(), 1);
     assert_eq!(rows_b[0].operation, "b.op");
+}
+
+/// E 件归属标注 ②：审计行 teamId 全链透出——写入带 team_id → 检索投影（camelCase）
+/// 与 http-api 侧 AuditLogRow（AuditQueryProvider 映射面）都携带；无团队上下文的
+/// 行（None 写入）两投影同为 None。
+#[tokio::test]
+async fn query_returns_team_attribution() {
+    let (rec, _db) = setup().await;
+    let tenant = Uuid::now_v7();
+    let team = Uuid::now_v7();
+    let mut e = entry("sessions.create");
+    e.tenant_id = Some(tenant);
+    e.team_id = Some(team);
+    rec.record(e)
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("写入失败"));
+    let mut anon = entry("platform.update");
+    anon.tenant_id = Some(tenant);
+    rec.record(anon)
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("写入失败（无团队行）"));
+    let q = AuditQuery {
+        user_id: None,
+        operation: None,
+        before: None,
+        limit: 10,
+    };
+    // audit crate 检索投影
+    let rows = rec.query(tenant, q).await.ok().unwrap_or_default();
+    assert_eq!(rows.len(), 2);
+    let with_team = rows
+        .iter()
+        .find(|r| r.operation == "sessions.create")
+        .unwrap_or_else(|| panic!("带团队行缺席"));
+    assert_eq!(
+        with_team.team_id.as_deref(),
+        Some(team.to_string().as_str()),
+        "检索投影 teamId = 写入团队"
+    );
+    let no_team = rows
+        .iter()
+        .find(|r| r.operation == "platform.update")
+        .unwrap_or_else(|| panic!("无团队行缺席"));
+    assert_eq!(no_team.team_id, None, "无团队上下文行投影 None");
+    // http-api 侧 AuditLogRow（端点直出形态，AuditQueryProvider 映射）——显式
+    // trait 调用（固有 query 收 AuditQuery，与 filter 形态同名须消歧）
+    let provider_rows = http_api::audit::AuditQueryProvider::query(
+        &rec,
+        tenant,
+        http_api::audit::AuditQueryFilter {
+            user_id: None,
+            operation: None,
+            before: None,
+            limit: 10,
+        },
+    )
+    .await
+    .ok()
+    .unwrap_or_default();
+    assert_eq!(provider_rows.len(), 2, "provider 映射行数一致");
+    let mapped = provider_rows
+        .iter()
+        .find(|r| r.operation == "sessions.create")
+        .unwrap_or_else(|| panic!("provider 行缺席"));
+    assert_eq!(
+        mapped.team_id.as_deref(),
+        Some(team.to_string().as_str()),
+        "AuditLogRow.teamId ← 检索投影透传（端点直出形态）"
+    );
 }
 
 #[tokio::test]
@@ -588,7 +662,7 @@ async fn bridge_maps_draft_to_audit_row() {
     let session = Uuid::now_v7();
     let owner = Uuid::now_v7();
     insert_user(&db, owner, tenant).await;
-    insert_session(&db, session, tenant, owner, None).await;
+    let team = insert_session(&db, session, tenant, owner, None).await;
     bridge
         .record(draft_with_ext(session))
         .await
@@ -630,6 +704,11 @@ async fn bridge_maps_draft_to_audit_row() {
         row.tenant_id, tenant,
         "actor.tenant 缺省 → ext.sessionId 反查会话租户"
     );
+    assert_eq!(
+        row.team_id,
+        Some(team),
+        "E 件归属标注 ②：团队归宿随会话锚点一并反查（teamId ← 会话行 team_id）"
+    );
     assert_eq!(row.user_id, None, "subject id 非 UUID 不落 user");
     assert_eq!(row.ip, Some("unknown".into()), "框架事件无网络面信息");
     let nil_row = rows
@@ -640,6 +719,10 @@ async fn bridge_maps_draft_to_audit_row() {
         nil_row.tenant_id,
         Uuid::nil(),
         "无会话锚点兜底 nil（桥不持 default_tenant）"
+    );
+    assert_eq!(
+        nil_row.team_id, None,
+        "无会话锚点无团队解析面 → teamId None"
     );
     let detail = row
         .detail

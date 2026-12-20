@@ -694,6 +694,7 @@ async fn audit_entry_carries_trace_and_timestamp() {
     let now = chrono::Utc::now();
     let entry = http_api::audit::AuditEntry {
         tenant_id: None,
+        team_id: None,
         user_id: None,
         operation: "sessions.create".into(),
         resource_type: "session".into(),
