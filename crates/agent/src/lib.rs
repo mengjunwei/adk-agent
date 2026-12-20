@@ -30,7 +30,7 @@ pub use hooks::PlatformHooks;
 pub use identity::identity_of;
 pub use memory::{
     MemoryIdentity, build_memory_service, memory_identity, postgres_service_offline,
-    validate_memory_config,
+    session_project_id, validate_memory_config,
 };
 pub use normalize::normalize_function_pairs;
 pub use precompact::precompact_if_needed;

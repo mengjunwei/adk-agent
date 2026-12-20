@@ -405,17 +405,35 @@ impl AgentService {
         let agent = SoftFinishAgent::wrap(Arc::new(agent), llm.clone())?;
         let runner_ctx = self.build_context(tenant_id, &resolved, llm, &team_tools);
         // 记忆挂点（`[memory]` 域）：共享后端（deps.memory，装配期构造一次）+
-        // 每 run 适配器构造期绑定租户/属主身份（memory_identity 隔离映射 V1，
-        // project_id=None——与会话 AdkIdentity 同源同形，隔离边界一致；
-        // team_id 预留）。None=域关闭零挂载（enabled=false 缺省形态）。
-        let runner_ctx = runner_ctx.with_memory(self.deps().memory.as_ref().map(|svc| {
-            let mid = crate::memory::memory_identity(tenant_id, owner_user_id, Some(team_id));
-            Arc::new(adk_memory::MemoryServiceAdapter::new(
-                svc.clone(),
-                mid.app_name,
-                mid.user_id,
-            )) as Arc<dyn adk_core::Memory>
-        }));
+        // 每 run 适配器构造期绑定 (租户,人,项目) 三键身份（memory_identity 隔离
+        // 映射；与会话 AdkIdentity 同源同形，隔离边界一致；team_id 预留）。项目
+        // 键取数=session_project_id 租户网关点查 sessions.project_id（必选语义
+        // P2 决策①）——同用户跨项目记忆互不可见；行缺失/查询失败防御退化
+        // None=全局档双键（debug 记录，不阻断 run）。None=域关闭零挂载
+        //（enabled=false 缺省形态，不发生取数点查）。
+        let runner_ctx = runner_ctx.with_memory(match self.deps().memory.as_ref() {
+            Some(svc) => {
+                let mem_project =
+                    crate::memory::session_project_id(&self.deps().db, tenant_id, session_id).await;
+                let mid = crate::memory::memory_identity(
+                    tenant_id,
+                    owner_user_id,
+                    Some(team_id),
+                    mem_project,
+                );
+                let adapter = adk_memory::MemoryServiceAdapter::new(
+                    svc.clone(),
+                    mid.app_name.clone(),
+                    mid.user_id,
+                );
+                let adapter = match mid.project_id {
+                    Some(pid) => adapter.with_project_id(pid),
+                    None => adapter,
+                };
+                Some(Arc::new(adapter) as Arc<dyn adk_core::Memory>)
+            }
+            None => None,
+        });
         let runner = build_runner(
             agent,
             self.deps().sessions.clone() as Arc<dyn adk_session::SessionService>,

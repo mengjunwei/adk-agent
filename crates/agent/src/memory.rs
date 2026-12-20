@@ -10,11 +10,14 @@
 //! sqlite 记忆后端为配置错误（集群态须 PG——共享库多节点读写，SQLite 本地文件
 //! 无法跨节点）；solo + postgres 合法（记忆后端选择与部署拓扑解耦）。
 //!
-//! 隔离映射（[`memory_identity`]，V1）：`MemoryServiceAdapter` 构造期绑定
-//! app_name=tenant_id、user_id=owner_user_id、project_id=None——与
+//! 隔离映射（[`memory_identity`]，三键）：`MemoryServiceAdapter` 构造期绑定
+//! app_name=tenant_id、user_id=owner_user_id、project_id=会话归属项目——与
 //! [`crate::identity::identity_of`]（会话 AdkIdentity）同源同形，记忆隔离边界
-//! 与会话身份一致；team_id 入参为 team 作用域预留（V1 不消费——team 维度落
-//! project 语义留后续批次）。
+//! 与会话身份一致。项目键贴合「会话挂项目」平台结构（sessions.project_id 必选
+//! 语义，P2 决策①）：同一用户跨项目记忆互不可见（框架 project 语义=项目检索
+//! 命中 全局档+本项目 档）。会话无项目的防御分支（行缺失/查询失败）回退
+//! None=全局档，隔离弱化为 (租户,人) 双键且不阻断 run。team_id 入参仍为
+//! team 作用域预留（不消费）。取数助手 [`session_project_id`]。
 //!
 //! pgvector 必要性（源码实据，adk-memory 3.0.0 postgres.rs）：`migrate()` 的
 //! v1 建表 SQL **无条件**执行 `CREATE EXTENSION IF NOT EXISTS vector` 且带
@@ -26,33 +29,67 @@ use config::{MemoryBackend, MemorySection, Profile};
 use util::{AppError, AppResult};
 use uuid::Uuid;
 
-/// 记忆身份映射产物（`MemoryServiceAdapter::new` 构造期绑定的三元组）。
+/// 记忆身份映射产物（`MemoryServiceAdapter` 构造期绑定的三元组）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryIdentity {
     /// 租户隔离键（= 会话 AdkIdentity.app_name，tenant_id 字符串形式）。
     pub app_name: String,
     /// 属主隔离键（= 会话 AdkIdentity.user_id，owner_user_id 字符串形式）。
     pub user_id: String,
-    /// 项目作用域（V1 恒 None=全局档；team 作用域落地后经此承载）。
+    /// 项目隔离键（= 会话归属 project_id 字符串形式；None=全局档——防御分支
+    /// 或显式无项目形态，检索只见全局档）。
     pub project_id: Option<String>,
 }
 
-/// 隔离映射（V1）：app_name=tenant_id、user_id=owner_user_id、project_id=None。
+/// 隔离映射（三键）：app_name=tenant_id、user_id=owner_user_id、
+/// project_id=会话归属项目（`session_project_id` 取数；None=全局档防御退化）。
 ///
-/// `team_id` 入参为 team 作用域预留位（V1 不消费）；返回值供
+/// `team_id` 入参为 team 作用域预留位（不消费）；返回值供
 /// `adk_memory::MemoryServiceAdapter::new(svc, app_name, user_id)` 构造期绑定
-/// ——每 run 装配段构造（service.rs assemble），共享后端、身份随 run。
+/// ——每 run 装配段构造（service.rs assemble），共享后端、身份随 run。project
+/// 键使同一用户跨项目记忆互不可见（框架 project 语义：项目检索命中 全局档 +
+/// 本项目档；写路径随绑定的 project_id 落项目档）。
 pub fn memory_identity(
     tenant_id: Uuid,
     owner_user_id: Uuid,
     team_id: Option<Uuid>,
+    project_id: Option<Uuid>,
 ) -> MemoryIdentity {
-    // V1 预留：team 作用域后续经 project 维度落地（project_id=Some(team 键)）
+    // team 作用域预留：不消费（后续批次若需 team 维度再解冻）
     let _ = team_id;
     MemoryIdentity {
         app_name: tenant_id.to_string(),
         user_id: owner_user_id.to_string(),
-        project_id: None,
+        project_id: project_id.map(|p| p.to_string()),
+    }
+}
+
+/// 会话项目归属取数（记忆第三隔离键事实源）：租户作用域网关
+/// `TenantScope::find_by_id` 点查 sessions 行读 project_id 列（必选语义，
+/// P2 决策①——列恒非 NULL）。
+///
+/// # 防御分支（回退 None=全局档）
+/// 会话行缺失（跨租户合并防探测也归 None）或查询失败时退化全局档并 debug
+/// 记录——记忆隔离弱化为 (租户,人) 双键，不阻断 run（记忆是旁路面，非关键路径）。
+pub async fn session_project_id(
+    db: &db_core::Database,
+    tenant_id: Uuid,
+    session_id: Uuid,
+) -> Option<Uuid> {
+    match db
+        .tenant_scope(tenant_id)
+        .find_by_id::<db_entities::sessions::Entity>(session_id)
+        .await
+    {
+        Ok(Some(row)) => Some(row.project_id),
+        Ok(None) => {
+            tracing::debug!(%session_id, "memory: 会话行缺失，记忆退化为全局档（双键）");
+            None
+        }
+        Err(e) => {
+            tracing::debug!(%session_id, error = %e, "memory: 会话项目归属查询失败，退化为全局档");
+            None
+        }
     }
 }
 
@@ -137,16 +174,27 @@ mod tests {
     use config::{MemoryPostgresSection, MemorySqliteSection};
 
     #[test]
-    fn identity_maps_tenant_owner_and_defers_team() {
+    fn identity_maps_tenant_owner_project_and_defers_team() {
         let t = Uuid::now_v7();
         let u = Uuid::now_v7();
         let team = Uuid::now_v7();
-        let mid = memory_identity(t, u, Some(team));
+        let project = Uuid::now_v7();
+        let mid = memory_identity(t, u, Some(team), Some(project));
         assert_eq!(mid.app_name, t.to_string(), "app_name=tenant_id 字符串形");
         assert_eq!(mid.user_id, u.to_string(), "user_id=owner_user_id 字符串形");
-        assert_eq!(mid.project_id, None, "V1 project 恒 None（全局档）");
-        // team_id 预留不消费：有无 team 映射产物一致（V1 冻结面，后续批次解冻）
-        assert_eq!(memory_identity(t, u, None), mid);
+        assert_eq!(
+            mid.project_id,
+            Some(project.to_string()),
+            "project_id=会话归属项目字符串形（三键第三维）"
+        );
+        // team_id 预留不消费：有无 team 映射产物一致
+        assert_eq!(memory_identity(t, u, None, Some(project)), mid);
+        // 无项目防御分支：project=None → 全局档（None），与 team 取值无关
+        let mid_global = memory_identity(t, u, Some(team), None);
+        assert_eq!(mid_global.project_id, None, "防御分支回退 None（双键）");
+        assert_eq!(memory_identity(t, u, None, None), mid_global);
+        // 项目键区分：同租户同人跨项目映射产物不同（三键隔离的映射面前提）
+        assert_ne!(mid, memory_identity(t, u, Some(team), Some(Uuid::now_v7())));
     }
 
     #[test]
@@ -220,7 +268,7 @@ mod tests {
         // 创建期即 spawn 维护任务（纯 #[test] 离运行时构造即 panic）。
         let svc = postgres_service_offline("postgres://u:p@127.0.0.1:1/none")
             .unwrap_or_else(|e| panic!("离线构造不应失败：{e}"));
-        let mid = memory_identity(Uuid::now_v7(), Uuid::now_v7(), None);
+        let mid = memory_identity(Uuid::now_v7(), Uuid::now_v7(), None, None);
         let _ = adk_memory::MemoryServiceAdapter::new(
             svc as Arc<dyn adk_memory::MemoryService>,
             mid.app_name,
