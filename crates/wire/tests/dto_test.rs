@@ -240,6 +240,7 @@ fn org_management_dtos_serialize_camel_case() {
         code: "ops".into(),
         name: "运维".into(),
         scope: 2,
+        team_id: Some("t-9".into()),
         builtin: false,
         menu_perms: vec!["menu:team".into()],
         resource_perms: vec!["provider:use".into()],
@@ -247,6 +248,14 @@ fn org_management_dtos_serialize_camel_case() {
     let j = serde_json::to_value(&role).unwrap_or_default();
     assert_eq!(j["menuPerms"][0], "menu:team");
     assert_eq!(j["resourcePerms"][0], "provider:use");
+    // E 件归属标注 ③：teamId 团队锚投影（None → null）
+    assert_eq!(j["teamId"], "t-9");
+    let tenant_wide = RoleDto {
+        team_id: None,
+        ..role
+    };
+    let j = serde_json::to_value(&tenant_wide).unwrap_or_default();
+    assert_eq!(j["teamId"], serde_json::Value::Null, "租户全域锚 → null");
 
     let perm = PermItemDto {
         code: "team:manage".into(),
@@ -266,10 +275,17 @@ fn org_management_dtos_serialize_camel_case() {
         is_platform_admin: true,
         disabled: false,
         created_at: "2026-12-12T00:00:00Z".into(),
+        tenants: vec![AccountTenantRef {
+            id: "t-1".into(),
+            name: "示例租户".into(),
+        }],
     };
     let j = serde_json::to_value(&account).unwrap_or_default();
     assert_eq!(j["isPlatformAdmin"], true);
     assert_eq!(j["disabled"], false);
+    // E 件归属标注 ⑤：tenants 摘要（id+name 数组；camelCase 无变换）
+    assert_eq!(j["tenants"][0]["id"], "t-1");
+    assert_eq!(j["tenants"][0]["name"], "示例租户");
 
     let grant = GrantDto {
         user_id: "u-2".into(),

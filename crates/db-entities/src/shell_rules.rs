@@ -14,6 +14,9 @@ pub struct Model {
     pub pattern: String,
     /// 0 deny / 1 ask / 2 allow（SMALLINT+CHECK 迁移建）
     pub action: i16,
+    /// 团队锚（E 件归属标注 ④）：NULL = 租户全域规则（存量语义）；锚定后仅该
+    /// 团队会话参与裁决，管理列表可按团队过滤
+    pub team_id: Option<Uuid>,
     pub enabled: bool,
 }
 

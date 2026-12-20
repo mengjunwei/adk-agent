@@ -24,6 +24,7 @@ export type { UploadAck } from './UploadAck';
 export type { JsonValue } from './serde_json/JsonValue';
 // 组织与权限域（Task 4.2 wire DTO 生成物）
 export type { AccountDto } from './AccountDto';
+export type { AccountTenantRef } from './AccountTenantRef';
 export type { GrantDto } from './GrantDto';
 export type { GrantEntry } from './GrantEntry';
 export type { MeDto } from './MeDto';

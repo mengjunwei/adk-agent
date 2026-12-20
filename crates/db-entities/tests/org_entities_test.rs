@@ -101,6 +101,7 @@ async fn org_entities_roundtrip() {
         code: Set("team_admin".into()),
         name: Set("团队管理员".into()),
         scope: Set(2),
+        team_id: Set(None),
         builtin: Set(true),
         created_at: Set(chrono::Utc::now()),
     }

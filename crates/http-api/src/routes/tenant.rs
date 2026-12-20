@@ -33,6 +33,7 @@ pub(crate) fn role_json(r: &authz::tenant_team::RoleRow) -> serde_json::Value {
         "code": r.code,
         "name": r.name,
         "scope": r.scope.code(),
+        "teamId": r.team_id.map(|v| v.to_string()),
         "builtin": r.builtin,
         "menuPerms": r.menu_perms,
         "resourcePerms": r.resource_perms,
@@ -177,9 +178,13 @@ pub async fn list_tenant_members(State(state): State<AppState>, ctx: TenantCtx) 
 pub struct CreateRoleBody {
     pub code: String,
     pub name: String,
-    /// 1 租户级 / 2 团队级（缺省租户级）
+    /// 1 租户级 / 2 团队级（必填——W-NEW-09 缺省显式拒绝）
     #[serde(default)]
     pub scope: Option<i16>,
+    /// 团队锚（E 件归属标注 ③）：仅团队级角色可带——锚定后该角色仅此团队可挂；
+    /// 缺省/null = 租户全域（存量语义）。租户级角色带锚 400。
+    #[serde(default)]
+    pub team_id: Option<String>,
     #[serde(default)]
     pub perms: Vec<String>,
 }
@@ -217,9 +222,30 @@ pub async fn create_role(
             ));
         }
     };
+    // 团队锚（E 件归属标注 ③）：解析非法 UUID 即 400；归属/互斥校验交服务层
+    let team_id = match body
+        .team_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Uuid::parse_str)
+    {
+        None => None,
+        Some(Ok(v)) => Some(v),
+        Some(Err(_)) => {
+            return org_err(util::AppError::Invalid("teamId 非法 UUID".into()));
+        }
+    };
     match state
         .tenant_team
-        .create_role(ctx.tenant_id, &body.code, &body.name, scope, &body.perms)
+        .create_role(
+            ctx.tenant_id,
+            &body.code,
+            &body.name,
+            scope,
+            &body.perms,
+            team_id,
+        )
         .await
     {
         Ok(r) => ok_json(role_json(&r)),

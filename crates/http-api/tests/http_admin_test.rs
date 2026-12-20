@@ -483,6 +483,139 @@ async fn shell_rules_crud_ordered_by_priority() {
     );
 }
 
+/// E 件归属标注 ④：规则挂团队——创建携锚（校验：非本租户团队 404 防探测 /
+/// 非法 UUID 400 / 操作者不在成员集 403）、列表行投影 teamId、?teamId= 过滤
+/// （批准的过滤面：严格等值，NULL 锚全域行仅在全量视图出现）。
+#[tokio::test]
+async fn rules_carry_team_attribution_and_filter() {
+    let (app, tenant, team) = app().await;
+    let t = login_token(&app).await;
+    let shell_url = format!("/api/tenants/{tenant}/shell-rules");
+    // 全域规则（无锚，存量语义）
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &shell_url,
+            Some(&t),
+            r#"{"priority":20,"pattern":"git push","action":1}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "全域规则 200");
+    // 锚定规则（操作者 tester 在夹具默认团队——成员集校验放行）
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &shell_url,
+            Some(&t),
+            format!(r#"{{"priority":30,"pattern":"cargo test","action":2,"teamId":"{team}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "锚定规则 200");
+    // 负例：非法 UUID 400 / 非本租户团队 404（防探测）
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &shell_url,
+            Some(&t),
+            r#"{"priority":1,"pattern":"x","action":0,"teamId":"not-a-uuid"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "非法 teamId 400");
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &shell_url,
+            Some(&t),
+            format!(
+                r#"{{"priority":1,"pattern":"x","action":0,"teamId":"{}"}}"#,
+                uuid::Uuid::now_v7()
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "非本租户团队 404");
+
+    // 列表投影：全域行 teamId null、锚定行携团队
+    let resp = send(&app, empty_req(Method::GET, &shell_url, Some(&t))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp, 1024 * 1024).await;
+    let items = json["data"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 2, "全量视图两条：{json}");
+    let anchored = items
+        .iter()
+        .find(|r| r["pattern"] == "cargo test")
+        .unwrap_or_else(|| panic!("锚定行缺席：{json}"));
+    assert_eq!(
+        anchored["teamId"],
+        team.to_string(),
+        "锚定行携团队：{anchored}"
+    );
+    let wide = items
+        .iter()
+        .find(|r| r["pattern"] == "git push")
+        .unwrap_or_else(|| panic!("全域行缺席：{json}"));
+    assert!(wide["teamId"].is_null(), "全域行 teamId null：{wide}");
+
+    // 过滤面：?teamId= 严格等值——只回锚定行
+    let resp = send(
+        &app,
+        empty_req(Method::GET, &format!("{shell_url}?teamId={team}"), Some(&t)),
+    )
+    .await;
+    let json = body_json(resp, 1024 * 1024).await;
+    let items = json["data"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1, "过滤只回锚定行：{json}");
+    assert_eq!(items[0]["pattern"], "cargo test");
+    // 无锚定行的团队 → 空数组
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("{shell_url}?teamId={}", uuid::Uuid::now_v7()),
+            Some(&t),
+        ),
+    )
+    .await;
+    let json = body_json(resp, 1024 * 1024).await;
+    assert!(
+        json["data"].as_array().map(Vec::is_empty).unwrap_or(false),
+        "无锚定行团队过滤为空：{json}"
+    );
+
+    // approval 规则同构：携锚创建 + 列表投影
+    let approval_url = format!("/api/tenants/{tenant}/approval-rules");
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            &approval_url,
+            Some(&t),
+            format!(r#"{{"scope":0,"tool":"shell","prefix":"cargo build","teamId":"{team}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "锚定审批规则 200");
+    let resp = send(&app, empty_req(Method::GET, &approval_url, Some(&t))).await;
+    let json = body_json(resp, 1024 * 1024).await;
+    let items = json["data"].as_array().cloned().unwrap_or_default();
+    let anchored = items
+        .iter()
+        .find(|r| r["prefix"] == "cargo build")
+        .unwrap_or_else(|| panic!("审批锚定行缺席：{json}"));
+    assert_eq!(
+        anchored["teamId"],
+        team.to_string(),
+        "审批规则行携团队锚：{anchored}"
+    );
+}
+
 #[tokio::test]
 async fn perm_tree_readonly_no_post_route() {
     let (app, _, _) = app().await;
@@ -971,4 +1104,75 @@ async fn create_user_onboards_into_first_tenant_and_directory() {
         names.iter().any(|n| n == &uname),
         "候选源含全局新账号：q 目录 {names:?}；全目录 code={code_all} 名单 {names_all:?}"
     );
+}
+
+/// E 件归属标注 ⑤：平台账号列表行内租户归属摘要（id+name 数组）——
+/// 创建者锚臂 + 成员臂双入臂去重合一（tester 双臂同租户）；纯成员臂账号
+/// （W-NEW-12 一步化新号）同样携归属。
+#[tokio::test]
+async fn platform_users_list_carries_tenant_summary() {
+    let (app, tenant, _) = app().await;
+    let t = login_token(&app).await;
+    // 建全局无归属账号（不挂团队）→ 空摘要
+    let uname = format!("sum-user-{}", uuid::Uuid::now_v7().simple());
+    let resp = send(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/platform/users",
+            Some(&t),
+            r#"{"username":"__U__","password":"pw123456"}"#.replace("__U__", &uname),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "建号 200");
+    let resp = send(
+        &app,
+        empty_req(Method::GET, "/api/platform/users?q=tester", Some(&t)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "账号列表 200");
+    let json = body_json(resp, 1024 * 1024).await;
+    let tester_row = json["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("账号列表：{json}"))
+        .iter()
+        .find(|r| r["username"] == "tester")
+        .unwrap_or_else(|| panic!("tester 行缺席：{json}"))
+        .clone();
+    // 双臂合一（成员臂 + 创建者锚臂都指向夹具租户）→ 单条摘要 {id,name}
+    let ts = tester_row["tenants"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tester 行应携 tenants 摘要：{tester_row}"));
+    assert_eq!(ts.len(), 1, "双臂命中同租户去重为一条：{tester_row}");
+    assert_eq!(ts[0]["id"], tenant.to_string(), "摘要租户 id：{tester_row}");
+    assert_eq!(
+        ts[0]["name"], "t0",
+        "摘要租户名（夹具租户名）：{tester_row}"
+    );
+
+    // 新账号臂（W-NEW-12 一步化入首租户默认团队 → 成员臂命中；无创建者锚）——
+    // 证明摘要不依赖创建者锚：纯成员行账号也携归属
+    let resp = send(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/platform/users?q={uname}"),
+            Some(&t),
+        ),
+    )
+    .await;
+    let json = body_json(resp, 1024 * 1024).await;
+    let row = json["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r["username"] == uname)
+        .unwrap_or_else(|| panic!("新账号行缺席：{json}"));
+    let ts = row["tenants"]
+        .as_array()
+        .unwrap_or_else(|| panic!("新账号行应携 tenants 摘要：{row}"));
+    assert_eq!(ts.len(), 1, "成员臂单租户：{row}");
+    assert_eq!(ts[0]["id"], tenant.to_string(), "成员臂租户 id：{row}");
 }
