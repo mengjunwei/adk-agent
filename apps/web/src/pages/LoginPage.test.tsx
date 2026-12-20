@@ -57,4 +57,21 @@ describe('LoginPage 本地账号登录', () => {
     await waitFor(() => expect(screen.getByText('用户名或密码错误')).toBeInTheDocument());
     expect(tokenStore.accessToken).toBeNull();
   });
+
+  it('4707 租户停用/软删拒绝：message 原样透出（口令正确语义，不混 2003 防探测文案）', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response('{"code":4707,"message":"所属租户已停用或已删除，无法登录"}', { status: 400 }),
+    );
+    renderLogin(fetchImpl);
+    await userEvent.type(screen.getByLabelText('用户名'), 'admin');
+    await userEvent.type(screen.getByLabelText('密码'), 'correct-pass');
+    await userEvent.click(screen.getByRole('button', { name: '登录' }));
+    // 4707 TENANT_INACTIVE 专属文案原样透出
+    await waitFor(() =>
+      expect(screen.getByText('所属租户已停用或已删除，无法登录')).toBeInTheDocument(),
+    );
+    // 与 2003 防探测文案不混淆展示
+    expect(screen.queryByText('用户名或密码错误')).not.toBeInTheDocument();
+    expect(tokenStore.accessToken).toBeNull();
+  });
 });

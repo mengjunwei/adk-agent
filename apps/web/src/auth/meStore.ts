@@ -207,6 +207,74 @@ export function clearMe(): void {
   setState({ me: null, tenantId: null, teamId: null });
 }
 
+// ---- 死租户自愈（批③缺陷配套：404+3002 防探测合并语义的 meStore 封装面）----
+//
+// 成员侧租户/团队/会话域端点在所属租户被停用/软删后返回 HTTP 404 + code=3002（无
+// 新码）。baseClient（client.ts）中央响应链探测到该形态后经 noteDeadScope 通知本
+// 模块：清 adk.last* 死 id 缓存键 + 防抖重拉 /me——死租户已从 me 投影消失，
+// normalizeCtx 将当前租户/团队回落首个存活项（orgCtx 残留引用随之归一）。原请求
+// 不重试（重试只会再次 404），调用方照常收到 ApiError 自行呈现。
+//
+// 防抖语义：一次失败风暴（并发多请求同时 3002）只刷一次 /me——排队中/在途期间的
+// 后续通知全部合并；在途完成后若仍有积压通知，再补一轮（不发散：/me 属认证域，
+// 自身不会 3002，风暴收敛有界）。
+
+export const DEAD_SCOPE_DEBOUNCE_MS = 400;
+
+let deadScopeTimer: ReturnType<typeof setTimeout> | null = null;
+let deadScopeInFlight = false;
+let deadScopePending = false;
+
+/** 清 last 系缓存键（adk.last* 前缀、值为裸字符串 id）：值等于死 id 的键整体移除，
+ * 其余键保留（非本次死域的残留不动）。orgCtx 不在此列——它由 normalizeCtx 归一。 */
+function clearLastKeysFor(deadId: string | null): void {
+  if (!deadId) return;
+  try {
+    const doomed: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k !== null && k.startsWith('adk.last') && localStorage.getItem(k) === deadId) {
+        doomed.push(k);
+      }
+    }
+    for (const k of doomed) localStorage.removeItem(k);
+  } catch {
+    // localStorage 不可用：跳过缓存清理（上下文归一仍由 fetchMe 兜住）
+  }
+}
+
+/** 死租户通知入口（client.ts 中央响应链调用）：即时清死 id 缓存键 + 防抖刷 /me。 */
+export function noteDeadScope(client: ApiClient, deadId: string | null): void {
+  clearLastKeysFor(deadId);
+  if (deadScopeInFlight) {
+    // 在途：风暴合并；完成后由 finally 补一轮（覆盖刷新期间到达的新通知）
+    deadScopePending = true;
+    return;
+  }
+  if (deadScopeTimer !== null) return; // 已排队：风暴合并
+  deadScopeTimer = setTimeout(() => {
+    deadScopeTimer = null;
+    deadScopeInFlight = true;
+    void fetchMe(client).finally(() => {
+      deadScopeInFlight = false;
+      if (deadScopePending) {
+        deadScopePending = false;
+        noteDeadScope(client, null);
+      }
+    });
+  }, DEAD_SCOPE_DEBOUNCE_MS);
+}
+
+/** 测试复位：清排队计时器与在途/积压标记（用例间防泄漏）。 */
+export function resetDeadScopeForTest(): void {
+  if (deadScopeTimer !== null) {
+    clearTimeout(deadScopeTimer);
+    deadScopeTimer = null;
+  }
+  deadScopeInFlight = false;
+  deadScopePending = false;
+}
+
 // ---- React 绑定 ----
 
 /** me 状态钩子：me / loading / refresh（变更成功后重拉入口）。 */
