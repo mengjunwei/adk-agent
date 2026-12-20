@@ -1016,7 +1016,11 @@ async fn delete_user_hard_deletes_account_and_frees_username() {
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "已删账号登录拒 401");
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "已删账号登录拒 401"
+    );
 
     // 列表不含
     let resp = send(
