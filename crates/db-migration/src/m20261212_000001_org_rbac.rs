@@ -836,6 +836,8 @@ fn drop_old_unique_keys(backend: DbBackend) -> Vec<String> {
             "ALTER TABLE mcp_servers DROP CONSTRAINT IF EXISTS uq_mcp_servers_tenant_slug".into(),
             "ALTER TABLE skills DROP CONSTRAINT IF EXISTS uq_skills_tenant_slug".into(),
         ],
+        // SQLite：旧键随资源表关外键重建消失（步骤⑤ rebuild），无 DROP 面
+        DbBackend::Sqlite => Vec::new(),
         _ => vec![
             "ALTER TABLE mcp_servers DROP INDEX uq_mcp_servers_tenant_slug".into(),
             "ALTER TABLE skills DROP INDEX uq_skills_tenant_slug".into(),
