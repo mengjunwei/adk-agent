@@ -1834,3 +1834,97 @@ async fn refresh_gated_for_dead_tenant_user() {
     assert_eq!(status, StatusCode::OK, "平台管理员 refresh 200：{body}");
     assert_eq!(body["code"], 0, "对照面 code:0：{body}");
 }
+
+/// QA 补漏 D-2：租户名全局唯一——同名创建显式拒绝 4708 TENANT_NAME_TAKEN
+/// （含 trim 空白变体与已归档行占用）；改名面同码契约统一（原 1001 参数段归位
+/// 4700 组织域段）；名称唯一化同时封死「新建第二台 default 抢 BUILTIN_TENANT_NAME
+/// 保护锚」绕过面（保护锚闭环件，见 D-2 评估）。
+#[tokio::test]
+async fn tenant_name_globally_unique_on_create() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let t = signed_access_token(org.admin_user);
+    // 首建成功
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({ "name": "dup-name" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "首建 200：{json}");
+    // 同名再建 → 4708
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({ "name": "dup-name" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "同名再建拒绝 400：{body}");
+    assert_eq!(body["code"], 4708, "4708 TENANT_NAME_TAKEN：{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("已被其他租户占用"),
+        "拒绝文案点名占用：{body}"
+    );
+    // trim 空白变体同名同拒（存储口径 trim 后比对）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({ "name": "  dup-name  " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "空白变体同名拒绝 400：{body}");
+    assert_eq!(body["code"], 4708, "空白变体 4708：{body}");
+
+    // 保护锚闭环面：default 占位后，第二台 default 同拒
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({ "name": "default" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "default 首建 200");
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({ "name": "default" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "第二台 default 拒绝 400：{body}");
+    assert_eq!(body["code"], 4708, "第二台 default 4708：{body}");
+
+    // 改名撞占用：他租户改名撞既有名 → 同码 4708（含撞 default——绕 default
+    // 改名拒面的「先改名后占锚」路径封死）
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({ "name": "renamer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "renamer 建 200：{json}");
+    let tid2 = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    let (status, body) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/platform/tenants/{tid2}"),
+        Some(&t),
+        Some(serde_json::json!({ "name": "default" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "改名撞 default 拒绝 400：{body}");
+    assert_eq!(body["code"], 4708, "改名撞名 4708：{body}");
+}

@@ -72,6 +72,24 @@ pub async fn create_tenant(
     axum::Json(body): axum::Json<CreateTenantBody>,
 ) -> Response {
     let org = &state.tenant_team;
+    // 租户名全局唯一（QA 补漏 D-2：同名两次创建均成功实锤；4708 组织域段，与
+    // 改名 dup 校验同码同文案）。判重在管理员建号**之前**——拒绝路径零副作用。
+    // trim 对齐 validate_name 存储口径（init_tenant 内 trim 后落库）。唯一化同时
+    // 封死「新建第二台 default 抢 BUILTIN_TENANT_NAME 保护锚」绕过面。
+    let candidate = body.name.trim();
+    let dup = state
+        .tenant_team
+        .list_tenants()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .any(|t| t.name == candidate);
+    if dup {
+        return org_err(util::AppError::Org(
+            util::error::ErrorCode::TENANT_NAME_TAKEN,
+            format!("租户名 \"{candidate}\" 已被其他租户占用"),
+        ));
+    }
     // 带首个管理员：账号已存在 → 直接加入；不存在 → 建号（口令必填）
     let admin = match &body.admin_username {
         Some(username) => {
@@ -348,7 +366,8 @@ pub async fn patch_tenant(
         if name.is_empty() {
             return org_err(util::AppError::Invalid("租户名不可为空".into()));
         }
-        // 同名唯一校验（他租户占用即拒）
+        // 同名唯一校验（他租户占用即拒；QA 补漏 D-2 契约统一——create 同码 4708，
+        // 原落 1001 参数段归位 4700 组织域段保护规则）
         let dup = state
             .tenant_team
             .list_tenants()
@@ -357,9 +376,10 @@ pub async fn patch_tenant(
             .into_iter()
             .any(|t| t.id != id && t.name == name);
         if dup {
-            return org_err(util::AppError::Invalid(format!(
-                "租户名 \"{name}\" 已被其他租户占用"
-            )));
+            return org_err(util::AppError::Org(
+                util::error::ErrorCode::TENANT_NAME_TAKEN,
+                format!("租户名 \"{name}\" 已被其他租户占用"),
+            ));
         }
         am.name = sea_orm::Set(name.to_string());
     }

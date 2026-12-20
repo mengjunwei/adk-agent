@@ -36,6 +36,9 @@ impl ErrorCode {
     /// 成员登录与行修改显式拒绝（终态语义与迁移 17 一致：status 1 启用/0 停用、
     /// archived_at 非空=已删）
     pub const TENANT_INACTIVE: i32 = 4707;
+    /// 租户名全局唯一（QA 补漏扫 D-2）：新建/改名撞占用即拒——同时封死「新建
+    /// 第二台 default 抢保护锚」绕过面（BUILTIN_TENANT_NAME 名称锚闭环件）
+    pub const TENANT_NAME_TAKEN: i32 = 4708;
     // 5000-5999 数据库
     pub const DB_CONSTRAINT: i32 = 5001;
     pub const DB_UNAVAILABLE: i32 = 5002;
