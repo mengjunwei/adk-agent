@@ -111,8 +111,6 @@ async fn sessions_project_foreign_key_and_soft_delete_column() {
         created_at: Set(chrono::Utc::now()),
 
         status: Set(1),
-
-        archived_at: Set(None),
     }
     .insert(db.conn())
     .await
@@ -120,12 +118,10 @@ async fn sessions_project_foreign_key_and_soft_delete_column() {
     db_entities::users::ActiveModel {
         id: Set(owner),
         username: Set(Some("fk-owner".into())),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("fk".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
@@ -165,7 +161,6 @@ async fn sessions_project_foreign_key_and_soft_delete_column() {
         name: Set("fk-project".into()),
         description: Set(None),
         created_by: Set(owner),
-        archived_at: Set(None),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
     }
@@ -189,7 +184,6 @@ async fn sessions_project_foreign_key_and_soft_delete_column() {
         last_active_at: Set(chrono::Utc::now()),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
     }
     .insert(db.conn())
     .await
@@ -212,7 +206,6 @@ async fn sessions_project_foreign_key_and_soft_delete_column() {
         last_active_at: Set(chrono::Utc::now()),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
     }
     .insert(db.conn())
     .await;
@@ -234,8 +227,9 @@ async fn projects_migration_down_up_roundtrip() {
     // 回滚四步（RBAC 派生后共 14 个迁移）：m16（rbac_derived，重建 tenant_members）
     // → m15（fk_drop，no-op down）→ m14_000002（provider_binding 摘列）→
     // m14_000001（projects，down 撤 projects 表）
-    // 迁移链 17 层后：down(7)=回滚 tenant_mgmt(17)+plugins(16)+display(15)+rbac(14)+fk_drop(13)+provider_binding(12)+projects(11)
-    Migrator::down(db.conn(), Some(7))
+    // 迁移链 18 层后：down(8)=回滚 hard_delete(18)+tenant_mgmt(17)+plugins(16)+display(15)+
+    // rbac(14)+fk_drop(13)+provider_binding(12)+projects(11)
+    Migrator::down(db.conn(), Some(8))
         .await
         .unwrap_or_else(|e| panic!("projects 迁移失败: {e:?}"));
     let projects_left = probe_count(

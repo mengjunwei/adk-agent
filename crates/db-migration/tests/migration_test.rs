@@ -107,10 +107,11 @@ async fn applied_migration_version_recorded() {
     // RBAC 精简追加 m20261216_000001_rbac_derived_membership 更新为 14；
     // 中文名称批追加 m20261219_000001_skill_mcp_display_name 更新为 15；
     // 插件系统批 1 骨架追加 m20261219_000002_plugins 更新为 16；
-    // 租户管理批追加 m20261219_000003_tenant_management 更新为 17
+    // 租户管理批追加 m20261219_000003_tenant_management 更新为 17；
+    // 硬删裁定追加 m20261220_000001_hard_delete_policy 更新为 18
     assert_eq!(
-        applied, 17,
-        "恰好十七个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
+        applied, 18,
+        "恰好十八个已应用版本（m20250101_000001_init + m20261206_000001_goals + \
          m20251206_000002_board + m20261206_000003_subagent + m20261206_000004_skill + \
          m20261206_000005_subagent_fork + m20261208_000001_approval_pending + \
          m20261208_000002_goal_time + m20261210_000001_event_kind_range + \
@@ -119,7 +120,8 @@ async fn applied_migration_version_recorded() {
          m20261216_000001_rbac_derived_membership + \
          m20261219_000001_skill_mcp_display_name + \
          m20261219_000002_plugins + \
-         m20261219_000003_tenant_management）"
+         m20261219_000003_tenant_management + \
+         m20261220_000001_hard_delete_policy）"
     );
 }
 
@@ -156,7 +158,7 @@ async fn sqlite_unique_index_and_composite_pk_present() {
     );
     let ddl_users = table_sql(db.conn(), "users").await;
     // users 全局化（m20261212）：租户前导表内 CONSTRAINT 移除、全局唯一走独立
-    // 索引（nullable-unique 语义不变——软删置 NULL 不占唯一性）
+    // 索引（username 列 nullable 形态遗留——应用层恒写 Some，NULL 不占唯一性）
     assert!(
         !ddl_users.contains("uq_users_tenant_username"),
         "users 租户前导唯一约束应已移除：{ddl_users}"
