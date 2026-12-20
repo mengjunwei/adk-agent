@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, ApiError } from '@/api/client';
+import { DEAD_SCOPE_DEBOUNCE_MS, resetDeadScopeForTest } from '@/auth/meStore';
 import type { SseEvent } from '@/api/types';
 import { tokenStore } from '@/auth/tokenStore';
 
@@ -310,6 +311,75 @@ describe('ApiClient.askAnswer（goal P2 ask_user 文本回答通道）', () => {
       expect(err.envelope.code).toBe(4101);
       expect(err.status).toBe(200);
     }
+  });
+});
+
+describe('ApiClient 死租户防护（批③：404+3002 → /me 自愈，原请求不重试）', () => {
+  function deadEnvelope(): Response {
+    // 防探测合并语义：与真实 404-不存在同形态，无新码
+    return new Response('{"code":3002,"message":"资源不存在或不可访问"}', { status: 404 });
+  }
+
+  afterEach(() => {
+    resetDeadScopeForTest();
+    vi.useRealTimers();
+  });
+
+  it('REST 命中 404+3002：抛 ApiError 且不重试原请求，防抖后刷新 /me 恰一次', async () => {
+    vi.useFakeTimers();
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(deadEnvelope())
+      .mockResolvedValue(new Response('{"code":0,"message":"ok","data":null}', { status: 200 }));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    const err = await client.httpFetch('/api/teams/tm-dead/skills').catch((e: unknown) => e);
+    // 错误照常抛给调用方（自行呈现），且未重试原请求（fetch 仅 1 次：防抖窗口内 /me 未发）
+    expect(err).toBeInstanceOf(ApiError);
+    if (err instanceof ApiError) {
+      expect(err.status).toBe(404);
+      expect(err.envelope.code).toBe(3002);
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(DEAD_SCOPE_DEBOUNCE_MS);
+    // 自愈：恰好一次 /me（原请求未重试、未放大）
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(String(fetchImpl.mock.calls[1]?.[0])).toContain('/api/auth/me');
+  });
+
+  it('死 id 缓存清理：值等于路径死 team id 的 adk.last* 键即时移除，其余保留', async () => {
+    localStorage.setItem('adk.lastResourceTeamId', 'tm-dead');
+    localStorage.setItem('adk.lastCreateTeam', 'tm-dead');
+    localStorage.setItem('adk.lastProjectTeamId', 'tm-other');
+    const fetchImpl = vi.fn().mockResolvedValue(deadEnvelope());
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    await client.httpFetch('/api/teams/tm-dead/members').catch(() => undefined);
+    // 清理即时生效（不等防抖窗口）
+    expect(localStorage.getItem('adk.lastResourceTeamId')).toBeNull();
+    expect(localStorage.getItem('adk.lastCreateTeam')).toBeNull();
+    expect(localStorage.getItem('adk.lastProjectTeamId')).toBe('tm-other');
+  });
+
+  it('SSE run 流命中 404+3002：归一 ApiError 且防抖后同样刷新 /me', async () => {
+    vi.useFakeTimers();
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('{"code":3002,"message":"资源不存在或不可访问"}', { status: 404 }),
+      )
+      .mockResolvedValue(new Response('{"code":0,"message":"ok","data":null}', { status: 200 }));
+    const client = new ApiClient({ baseURL: '', fetchImpl });
+    const err = await client
+      .sseFetch('/api/sessions/s-1/run', { onEvent: () => undefined })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    if (err instanceof ApiError) {
+      expect(err.status).toBe(404);
+      expect(err.envelope.code).toBe(3002);
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(DEAD_SCOPE_DEBOUNCE_MS);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(String(fetchImpl.mock.calls[1]?.[0])).toContain('/api/auth/me');
   });
 });
 

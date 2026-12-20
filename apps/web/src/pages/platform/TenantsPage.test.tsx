@@ -214,3 +214,106 @@ describe('TenantsPage 停用/状态列（8b35c60 契约接入）', () => {
     await waitFor(() => expect(screen.getAllByText(/已恢复启用/).length).toBeGreaterThan(0));
   });
 });
+
+describe('TenantsPage default 行守卫与兜底文案（批③ 4706/4707）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  it('default 行三写入口守卫：改名/停用/删除钮置灰，删除点击不弹确认框', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    const patchTenant = vi.fn();
+    const deleteTenant = vi.fn();
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: {
+        listTenants: vi.fn().mockResolvedValue([
+          { id: 't-def', name: 'default', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+        ]),
+        patchTenant,
+        deleteTenant,
+      },
+    });
+    await waitFor(() => expect(screen.getByTestId('tenant-rename-t-def')).toBeInTheDocument());
+    // 改名置灰（PM 增补：改名会移保护锚——前后端同拒）
+    expect(screen.getByTestId('tenant-rename-t-def')).toBeDisabled();
+    // 停用置灰（4706 BUILTIN_TENANT_PROTECTED 前端同拒；恢复形态另证）
+    expect(screen.getByRole('button', { name: '停用' })).toBeDisabled();
+    // 软删 confirm 入口拦截：钮置灰且点击不弹确认框（不弹窗语义）
+    const removeBtn = screen.getByRole('button', { name: '删除' });
+    expect(removeBtn).toBeDisabled();
+    await userEvent.click(removeBtn);
+    expect(screen.queryByText('确认删除')).not.toBeInTheDocument();
+    expect(screen.queryByText(/当前版本不支持恢复/)).not.toBeInTheDocument();
+    expect(patchTenant).not.toHaveBeenCalled();
+    expect(deleteTenant).not.toHaveBeenCalled();
+  });
+
+  it('default 行停用态：恢复钮不置灰（enabled:true 不在拒面，保持可用）', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    const patchTenant = vi.fn().mockResolvedValue({});
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: {
+        listTenants: vi.fn().mockResolvedValue([
+          { id: 't-def', name: 'default', createdAt: '2026-12-19T08:00:00Z', status: 0, archivedAt: null },
+        ]),
+        patchTenant,
+      },
+    });
+    await waitFor(() => expect(screen.getByTestId('tenant-rename-t-def')).toBeInTheDocument());
+    const restoreBtn = screen.getByRole('button', { name: '恢复' });
+    expect(restoreBtn).not.toBeDisabled();
+    await userEvent.click(restoreBtn);
+    await waitFor(() => expect(patchTenant).toHaveBeenCalledWith('t-def', { enabled: true }));
+  });
+
+  it('停用 4706 兜底文案透出（陈数据竞态：本地行非 default、服务端已改名 default 拒绝）', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    const patchTenant = vi
+      .fn()
+      .mockRejectedValue(orgError(4706, '内置 default 租户不可停用'));
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: {
+        listTenants: vi.fn().mockResolvedValue([
+          { id: 't-1', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+        ]),
+        patchTenant,
+      },
+    });
+    await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '停用' }));
+    // 服务端拒绝按 message 原样透出（4706 兜底）
+    await waitFor(() => expect(screen.getAllByText('内置 default 租户不可停用').length).toBeGreaterThan(0));
+  });
+
+  it('删除 4707 兜底文案透出（重复删除竞态）', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    const deleteTenant = vi
+      .fn()
+      .mockRejectedValue(orgError(4707, '租户已删除，不可重复删除'));
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: {
+        listTenants: vi.fn().mockResolvedValue([
+          { id: 't-1', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+        ]),
+        deleteTenant,
+      },
+    });
+    await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '删除' }));
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    // 服务端拒绝按 message 原样透出（4707 兜底）
+    await waitFor(() => expect(screen.getAllByText('租户已删除，不可重复删除').length).toBeGreaterThan(0));
+  });
+});
