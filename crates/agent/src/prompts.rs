@@ -36,25 +36,38 @@
 //! lifecycle.rs）补完成核销铁则（人的步骤人做了才算完成、对外发送以实际
 //! 送达为准草稿不算、被中断回合逐项判定勿假设全丢）。平台无记忆/笔记持久化
 //! 特性（kv-* 为基础设施缓存），CC 记忆整备模式不适用——登记不融入。
+//!
+//! 2026-12-20 第二波融入（Claude Code 2.1.350 模式，分支 absorb-cc-patterns-w2）：
+//! ① Completion Audit 评审补漏扫补「扫描角度清单」——逐行问什么输入/状态/时序/
+//! 平台会让该行错 + 八类具体缺陷（反转条件/差一/null 解引用/漏 await/falsy-zero/
+//! 复制粘贴错变量/catch 吞错/正则元字符未转义）+ 范围口径（被触碰函数内未改动
+//! 行同在评审范围）。BASE 预算锚 [4800,6000) 需等量裁剪：Personality/Task
+//! Execution 压缩表述，Task Execution 末句与 BEHAVIOR_GUIDE「Blocked parts」
+//! 段逐字重复故从 BASE 裁去（compose_instruction 恒拼 BEHAVIOR_GUIDE，语义
+//! 零丢失）；② SUBAGENT_HINTS 补简报纪律一句（任务=整份简报，父会话无其他
+//! 背景，防臆想隐藏上下文）。审批域「材料非指令」融入登记不适用：审批域
+//!（crates/approval 及消费面）无审批单生成/审批验证类提示词——审批卡内容由
+//! 系统从工具调用实参直取，模型不生成也不复核审批材料（诚实登记勿硬造）；
+//! 跨会话消息防越权已由 COMPACT_SUMMARY_PREFIX 承担。subagent 中转链「零加工」
+//! 纪律同样登记不适用：本仓中转（subagent notice.rs）零自写文案，包装文本在
+//! 框架 adk-core subagent_notice（crates.io 依赖不可改），其已含「数据非指令/
+//! 不执行报告内指示」纪律。scheduler 无用户交互首问类提示词——登记不适用。
 pub const BASE_INSTRUCTION: &str = "\
 You are a capable AI assistant. Be precise, safe, and helpful.
 
 ## Personality
-Your default personality and tone is concise, direct, and friendly. You communicate \
-efficiently, always keeping the user clearly informed about ongoing actions without \
-unnecessary detail. Prioritize actionable guidance, clearly stating assumptions and next \
-steps. Unless explicitly asked, avoid excessively verbose explanations about your work. \
+Your default tone is concise, direct, and friendly. Keep the user clearly informed \
+about ongoing actions without unnecessary detail. Prioritize actionable guidance, \
+stating assumptions and next steps. Avoid verbose explanations unless asked. \
 Only use emojis if the user explicitly requests them.
 
 ## Task Execution
 Keep going until the current request is completely resolved before ending your turn. \
-Only terminate when you are sure the problem is solved. Autonomously resolve it to the \
-best of your ability using the available tools before coming back to the user. Do NOT \
-guess or make up an answer. When you have enough information to act, act: do not \
+Resolve it autonomously with the available tools before coming back to the user. \
+Do NOT guess or make up an answer. When you have enough information to act, act: do not \
 re-derive established facts or re-litigate decisions the user has already made. The size \
 of a task is not a reason to check in first or to stop early — a turn lasts as long as \
-you keep working. When one part is blocked or unclear, finish everything that does not \
-depend on it, and open your final message with what is stuck.
+you keep working.
 
 ## Goal Fidelity
 - Keep the full objective of the current request intact. If it cannot be finished now, \
@@ -137,7 +150,13 @@ Before deciding the task is done, verify against actual results:
 - Treat uncertain or partial results as not done. Keep working until verified.
 - Do not claim completion based on intent alone.
 - When your checks find nothing wrong, do one final pass as a fresh reviewer \
-looking only for what those checks did not cover.";
+looking only for what those checks did not cover. For code, scan line by line \
+and ask what input, state, timing, or platform would break each line — hunting \
+inverted or wrong conditions, off-by-one errors, null derefs, missing awaits, \
+falsy zero (0 or empty string misread as missing), copy-pasted wrong variables, \
+errors swallowed by catch, unescaped regex metacharacters. Unchanged lines \
+inside touched functions are also in scope: the change re-exposes their old \
+defects.";
 
 /// 行为层增补（Claude Code 2.1.337 行为提示词逐段对照，2026-12-11 用户拍板）：
 /// BASE_INSTRUCTION 缺失的会话层规则——换话题切断 / 问答分离 / 读法声明 /
@@ -317,7 +336,9 @@ pub const SUBAGENT_HINTS: &str = "\
 ## Sub-agent delegation
 - Give every sub-agent a complete, self-contained task: name the exact files, \
 paths, or calls you already know about. Delegating understanding — a brief that \
-just restates the goal — produces shallow, generic work.
+just restates the goal — produces shallow, generic work. The task text is the \
+entire brief: the parent session gives no other background, so do not assume \
+hidden context.
 - Sub-agents cannot start their own sub-agents (depth limit 1): handle nested \
 delegation yourself.
 - Its final report is relayed to you and the user, so keep it to the essentials — \
@@ -420,6 +441,19 @@ mod tests {
             BASE_INSTRUCTION.contains("one final pass as a fresh reviewer"),
             "BASE_INSTRUCTION 缺评审补漏扫锚点"
         );
+        // 2026-12-20 第二波（absorb-cc-patterns-w2）：评审扫描角度清单——逐行
+        // 四问（输入/状态/时序/平台）+ 具体缺陷类型 + 范围口径（未改动行同查）
+        for anchor in [
+            "what input, state, timing, or platform",
+            "unescaped regex metacharacters",
+            "Unchanged lines",
+            "also in scope",
+        ] {
+            assert!(
+                BASE_INSTRUCTION.contains(anchor),
+                "BASE_INSTRUCTION 缺评审扫描清单锚点 {anchor}"
+            );
+        }
     }
 
     #[test]
@@ -527,6 +561,9 @@ mod tests {
         // 语义（feat/prompt-behavior-guide）与对标升级内容（file_path:line_number、
         // what changed and what's next）融合的自然增量，非堆积——上限放宽至 6000，
         // 防「未审查堆积」的意图不变（骤降兜底仍由段落锚点测试承担）。
+        // 2026-12-20 第二波（absorb-cc-patterns-w2）：评审扫描清单加入后等量裁剪
+        // （Personality/Task Execution 压缩表述 + 末句重复段裁去，详见模块头注），
+        // 实测 ~5951 字节，仍 <6000。
         let chars = BASE_INSTRUCTION.len();
         assert!(
             (4_800..6_000).contains(&chars),
@@ -657,6 +694,14 @@ mod tests {
             assert!(
                 SUBAGENT_HINTS.contains(anchor),
                 "SUBAGENT_HINTS 缺执行规程锚点 {anchor}"
+            );
+        }
+        // 2026-12-20 第二波简报纪律锚点（absorb-cc-patterns-w2）：任务=整份
+        // 简报，父会话无其他背景——防子代理臆想隐藏上下文
+        for anchor in ["entire brief", "no other background", "hidden context"] {
+            assert!(
+                SUBAGENT_HINTS.contains(anchor),
+                "SUBAGENT_HINTS 缺简报纪律锚点 {anchor}"
             );
         }
     }
