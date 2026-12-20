@@ -18,7 +18,7 @@ pub mod m20261216_000001_rbac_derived_membership;
 mod m20261219_000001_skill_mcp_display_name;
 mod m20261219_000002_plugins;
 mod m20261219_000003_tenant_management;
-mod m20261220_000001_team_attribution;
+mod m20261220_000002_team_attribution;
 
 use sea_orm_migration::MigratorTrait;
 use util::{AppError, AppResult};
@@ -51,7 +51,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261219_000002_plugins::Migration),
             Box::new(m20261219_000003_tenant_management::Migration),
             // E 件归属标注批：roles/shell_rules/approval_rules/audit_logs 补可空 team_id
-            Box::new(m20261220_000001_team_attribution::Migration),
+            // （000002 顺延——000001 让位 hard_delete_policy，两迁移表面不相交无顺序依赖）
+            Box::new(m20261220_000002_team_attribution::Migration),
         ]
     }
 }

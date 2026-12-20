@@ -238,7 +238,8 @@ async fn seed_session(db: &db_core::Database, tenant: Uuid, team: Uuid, session:
         last_active_at: Set(chrono::Utc::now()),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
+        // archived_at 不显式置列（NotSet→NULL 缺省；存活会话行——团队锚匹配面）
+        ..Default::default()
     }
     .insert(db.conn())
     .await

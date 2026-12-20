@@ -110,15 +110,11 @@ async fn insert_user(db: &db_core::Database, id: Uuid, _tenant: Uuid) {
 /// sessions 行夹具（FK：owner_user_id → users，foreign_keys=ON 下需父行在先）。
 /// 会话自组织基座迁移起归属团队（team_id NOT NULL FK→teams，teams 又 FK→tenants）——
 /// 先补 tenants / teams 父行。返回归属团队 id（E 件归属标注 ② 断言面：审计行
-/// teamId ← 会话行 team_id）。
-async fn insert_session(
-    db: &db_core::Database,
-    id: Uuid,
-    tenant: Uuid,
-    owner: Uuid,
-    archived_at: Option<chrono::DateTime<Utc>>,
-) -> Uuid {
-    let ts = archived_at.unwrap_or_else(Utc::now);
+/// teamId ← 会话行 team_id）。恒建**存活**会话行——审计 teamId 归属锚定存活会话
+/// 的 team_id（归属值不依赖归档状态；硬删裁定退役 sessions.archived_at 后本夹具
+/// 不再携带归档参数，归档态需求走 [`mark_archived`] 显式标注）。
+async fn insert_session(db: &db_core::Database, id: Uuid, tenant: Uuid, owner: Uuid) -> Uuid {
+    let ts = Utc::now();
     // tenants 行查或建（同用例可能多次造会话共用 tenant）
     let tenant_exists = db_entities::tenants::Entity::find_by_id(tenant)
         .one(db.conn())
@@ -237,12 +233,31 @@ async fn insert_session(
         last_active_at: Set(ts),
         created_at: Set(ts),
         updated_at: Set(ts),
-        archived_at: Set(archived_at),
+        // archived_at 不显式置列（NotSet→NULL 缺省）——硬删裁定退役该列后本夹具
+        // 零耦合（归属恒锚存活会话行；归档态需求走 mark_archived）
+        ..Default::default()
     }
     .insert(db.conn())
     .await
     .unwrap_or_else(|e| panic!("夹具插入 sessions 失败: {e}"));
     team
+}
+
+/// 归档态显式标注（仅归档域（TTL archive_session_events）测试用——分支基线仍存
+/// sessions.archived_at 列；硬删裁定退役后随归档域重构一并消解。审计归属测试
+/// 不使用本助手：teamId 归属恒锚存活会话行）。
+async fn mark_archived(db: &db_core::Database, id: Uuid, at: chrono::DateTime<Utc>) {
+    use sea_orm::IntoActiveModel;
+    let row = db_entities::sessions::Entity::find_by_id(id)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具查询会话失败: {e}"))
+        .unwrap_or_else(|| panic!("夹具会话行缺席: {id}"));
+    let mut am = row.into_active_model();
+    am.archived_at = Set(Some(at));
+    am.update(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("夹具归档标注失败: {e}"));
 }
 
 #[tokio::test]
@@ -443,13 +458,14 @@ async fn archive_session_events_moves_expired_sessions() {
     let sid = Uuid::now_v7();
     // 建一个已归档且归档时间早于保留期的会话 + 事件
     let old = Utc::now() - Duration::days(90);
-    insert_session(&db, sid, tenant, owner, Some(old)).await;
+    insert_session(&db, sid, tenant, owner).await;
+    mark_archived(&db, sid, old).await;
     ts.append(sid, &mut vec![user_event("历史消息")])
         .await
         .unwrap_or_else(|e| panic!("夹具追加事件失败: {e}"));
     // 未归档的活跃会话不应被动
     let live = Uuid::now_v7();
-    insert_session(&db, live, tenant, owner, None).await;
+    insert_session(&db, live, tenant, owner).await;
     ts.append(live, &mut vec![user_event("live")])
         .await
         .unwrap_or_else(|e| panic!("夹具追加事件失败: {e}"));
@@ -482,14 +498,16 @@ async fn archive_skips_unreadable_blob_and_continues_batch() {
     let old = Utc::now() - Duration::days(90);
     // 正常过期会话：应被归档
     let good = Uuid::now_v7();
-    insert_session(&db, good, tenant, owner, Some(old)).await;
+    insert_session(&db, good, tenant, owner).await;
+    mark_archived(&db, good, old).await;
     let ts = transcript::TranscriptStore::new(db.clone(), storage);
     ts.append(good, &mut vec![user_event("good")])
         .await
         .unwrap_or_else(|e| panic!("夹具追加事件失败: {e}"));
     // 损坏过期会话：事件行 content_ref 指向不存在的 blob（hydrate 必失败）
     let bad = Uuid::now_v7();
-    insert_session(&db, bad, tenant, owner, Some(old)).await;
+    insert_session(&db, bad, tenant, owner).await;
+    mark_archived(&db, bad, old).await;
     db_entities::session_events::ActiveModel {
         session_id: Set(bad),
         tenant_id: Set(tenant),
@@ -546,14 +564,15 @@ async fn archive_tolerates_fork_restrict_and_keeps_archive() {
     let old = Utc::now() - Duration::days(90);
     // 源会话过期（应归档），但被 fork 子会话 Restrict 引用 → 删行必报 FK 错
     let src = Uuid::now_v7();
-    insert_session(&db, src, tenant, owner, Some(old)).await;
+    insert_session(&db, src, tenant, owner).await;
+    mark_archived(&db, src, old).await;
     let ts = transcript::TranscriptStore::new(db.clone(), storage.clone());
     ts.append(src, &mut vec![user_event("源历史")])
         .await
         .unwrap_or_else(|e| panic!("夹具追加事件失败: {e}"));
     // fork 子会话：活跃（不在归档范围），fork_session_id → src（Restrict 引用）
     let forked = Uuid::now_v7();
-    insert_session(&db, forked, tenant, owner, None).await;
+    insert_session(&db, forked, tenant, owner).await;
     db_entities::sessions::ActiveModel {
         id: Set(forked),
         fork_session_id: Set(Some(src)),
@@ -662,7 +681,7 @@ async fn bridge_maps_draft_to_audit_row() {
     let session = Uuid::now_v7();
     let owner = Uuid::now_v7();
     insert_user(&db, owner, tenant).await;
-    let team = insert_session(&db, session, tenant, owner, None).await;
+    let team = insert_session(&db, session, tenant, owner).await;
     bridge
         .record(draft_with_ext(session))
         .await

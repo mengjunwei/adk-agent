@@ -205,7 +205,8 @@ async fn seed_session_row(state: &http_api::state::AppState, tenant: Uuid) -> (U
         last_active_at: Set(chrono::Utc::now()),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
+        // archived_at 不显式置列（NotSet→NULL 缺省；存活会话行——归属锚定面）
+        ..Default::default()
     }
     .insert(conn)
     .await
