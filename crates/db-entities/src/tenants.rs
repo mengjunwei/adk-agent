@@ -1,4 +1,5 @@
-//! 租户表（设计 §2.2 身份与权限域）。
+//! 租户表（设计 §2.2 身份与权限域）。删除 = 硬删（行级删除 + 归属链级联全清，
+//! 2026-12-20 owner 裁定：全平台删除一律硬删、软删机制退役）。
 use db_core::TenantScoped;
 use sea_orm::entity::prelude::*;
 
@@ -16,12 +17,9 @@ pub struct Model {
     /// 迁移回填自派生前 tenant_admin 成员行，零存量后非 NULL）
     #[sea_orm(nullable)]
     pub created_by: Option<Uuid>,
-    /// 1 启用 / 0 停用（批③ QA 收口终态语义：停用/软删租户在判定层整体出界——
+    /// 1 启用 / 0 停用（批③ QA 收口终态语义：停用租户在判定层整体出界——
     /// 成员读/写/登录显式拒绝，authz::tenant_is_alive 单一事实源）
     pub status: i16,
-    /// 软删时间（对齐 teams/projects 软删口径；NULL=未删）
-    #[sea_orm(nullable)]
-    pub archived_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
 }
 
@@ -33,8 +31,5 @@ impl ActiveModelBehavior for ActiveModel {}
 impl TenantScoped for Entity {
     fn tenant_column() -> Column {
         Column::Id // 租户表自身主键即作用域键
-    }
-    fn soft_delete_column() -> Option<Column> {
-        None
     }
 }

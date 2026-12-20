@@ -34,7 +34,6 @@ pub struct Model {
     pub last_active_at: DateTimeUtc,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
-    pub archived_at: Option<DateTimeUtc>, // 软删语义（规范 12：不进任何唯一键）
     /// 所属团队（FK→teams，迁移建）
     pub team_id: Uuid,
     /// 1 团队 / 2 私有（SMALLINT+CHECK 迁移建；会话默认 2）
@@ -62,8 +61,5 @@ impl ActiveModelBehavior for ActiveModel {}
 impl TenantScoped for Entity {
     fn tenant_column() -> Column {
         Column::TenantId
-    }
-    fn soft_delete_column() -> Option<Column> {
-        Some(Column::ArchivedAt)
     }
 }

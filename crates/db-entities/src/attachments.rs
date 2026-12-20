@@ -33,7 +33,4 @@ impl TenantScoped for Entity {
     fn tenant_column() -> Column {
         Column::TenantId
     }
-    fn soft_delete_column() -> Option<Column> {
-        None // 生命周期回收走 artifact 域任务
-    }
 }

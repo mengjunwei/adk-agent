@@ -1,5 +1,6 @@
 //! 测试公共夹具：demo 实体演示 TenantScoped 元数据（db-core 不依赖 db-entities，
 //! 用本地实体覆盖网关行为；db-entities 侧的实现契约在 Task 4/5 落实）。
+//! 软删机制已退役（2026-12-20 硬删裁定）——TenantScoped 只剩 tenant_column。
 #![allow(dead_code)]
 use db_core::{Database, TenantScoped};
 use sea_orm::entity::prelude::*;
@@ -16,7 +17,6 @@ pub mod demo {
         pub id: Uuid,
         pub tenant_id: Uuid,
         pub name: String,
-        pub deleted_at: Option<DateTimeUtc>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -27,9 +27,6 @@ pub mod demo {
     impl TenantScoped for Entity {
         fn tenant_column() -> Column {
             Column::TenantId
-        }
-        fn soft_delete_column() -> Option<Column> {
-            Some(Column::DeletedAt) // 软删规范 12：时间戳列不进唯一键，过滤走 is_null
         }
     }
 }

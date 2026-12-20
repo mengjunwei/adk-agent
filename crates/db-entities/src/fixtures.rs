@@ -33,7 +33,6 @@ pub async fn seed_org<C: ConnectionTrait>(
         name: Set(format!("t-{tenant}")),
         brand_ref: Set(None),
         status: Set(1),
-        archived_at: Set(None),
         created_at: Set(chrono::Utc::now()),
     }
     .insert(conn)
@@ -42,12 +41,10 @@ pub async fn seed_org<C: ConnectionTrait>(
     crate::users::ActiveModel {
         id: Set(owner),
         username: Set(Some(format!("u-{owner}"))),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("owner".into()),
         is_platform_admin: Set(is_admin),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(conn)
@@ -81,7 +78,7 @@ pub async fn seed_team<C: ConnectionTrait>(conn: &C, tenant: Uuid, owner: Uuid) 
         name: Set("默认团队".into()),
         created_by: Set(owner),
         created_at: Set(chrono::Utc::now()),
-        archived_at: Set(None),
+        archived_at: Set(None), // 归档/恢复特性（非删除语义）——teams 列保留
     }
     .insert(conn)
     .await
@@ -114,7 +111,6 @@ pub async fn seed_project<C: ConnectionTrait>(
         name: Set("默认项目".into()),
         description: Set(None),
         created_by: Set(owner),
-        archived_at: Set(None),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
     }
