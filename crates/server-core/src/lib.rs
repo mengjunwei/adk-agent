@@ -659,6 +659,9 @@ pub(crate) async fn build_domain_services(
     if skill_caps_ready {
         capabilities.push(wire::CAPABILITY_SKILL.into());
     }
+    // scheduler 触层存储（profile 分派装配，见 build_schedule_store；连接/迁移
+    // 失败 fail-fast 上抛——不再 panic 带崩进程）
+    let schedules = build_schedule_store(cfg).await?;
     Ok(DomainServices {
         bus,
         auth,
@@ -667,9 +670,7 @@ pub(crate) async fn build_domain_services(
         sessions,
         agent,
         approval_gate,
-        // scheduler 触发层（二期 P2）：cfg.scheduler.enabled 时装配 SqliteScheduleStore
-        //（独立文件 cfg.scheduler.dsn 挂数据目录，migrate 自理；None=域关闭）
-        schedules: build_schedule_store(cfg).await,
+        schedules,
         key,
         storage,
         capabilities,
@@ -694,25 +695,74 @@ pub(crate) async fn build_domain_services(
     })
 }
 
-/// scheduler 触发层存储装配（cfg.scheduler.enabled 门控；独立 SQLite 文件
-/// cfg.scheduler.dsn 挂数据目录，migrate 自理）。
-async fn build_schedule_store(cfg: &config::AppConfig) -> Option<Arc<dyn adk_core::ScheduleStore>> {
+/// scheduler 触发层存储装配（cfg.scheduler.enabled 门控；profile 分派——与
+/// `connect_run_store_for_profile` 同级方案，集群审查 M3 修复）：
+/// - solo：独立 SQLite 文件 cfg.scheduler.dsn（数据目录 adk-schedules.db，migrate 自理）；
+/// - cluster：共享 PG（[database] dsn）——多节点共用同一 store，advance revision
+///   CAS 保多副本恰一 fire（框架该论证的前提是「同一共享 store」；节点本地 store
+///   使 schedule 行不接替、幂等键失效、管理面分裂——M3 三断面）。加载期 validate
+///   已强制 cluster+scheduler → postgres（config::validate）；装配点防御性复读。
+///
+/// infra 缺口 fail-fast（连接/迁移失败透传 Err——不再 panic 带崩进程，serve 链
+/// 统一错误出口）。
+async fn build_schedule_store(
+    cfg: &config::AppConfig,
+) -> AppResult<Option<Arc<dyn adk_core::ScheduleStore>>> {
     if !cfg.scheduler.enabled {
-        return None;
+        return Ok(None);
     }
-    let store = adk_session::SqliteScheduleStore::new(&cfg.scheduler.dsn)
-        .await
-        .unwrap_or_else(|e| {
-            panic!(
-                "schedule store 构造失败（{}）：{}",
-                cfg.scheduler.dsn, e.message
-            )
-        });
-    store
-        .migrate()
-        .await
-        .unwrap_or_else(|e| panic!("schedule store migrate 失败：{e}"));
-    Some(Arc::new(store) as Arc<dyn adk_core::ScheduleStore>)
+    match cfg.profile {
+        config::Profile::Solo => {
+            let store = adk_session::SqliteScheduleStore::new(&cfg.scheduler.dsn)
+                .await
+                .map_err(|e| {
+                    util::AppError::Database(format!(
+                        "schedule store 连接失败（{}）：{}",
+                        cfg.scheduler.dsn, e.message
+                    ))
+                })?;
+            store.migrate().await.map_err(|e| {
+                util::AppError::Database(format!("schedule store migrate 失败：{}", e.message))
+            })?;
+            Ok(Some(Arc::new(store) as Arc<dyn adk_core::ScheduleStore>))
+        }
+        config::Profile::Cluster => {
+            #[cfg(feature = "cluster")]
+            {
+                let db_cfg = cfg.database.as_ref().ok_or_else(|| {
+                    util::AppError::Invalid(
+                        "cluster 必须配置 [database]（validate 已拦，装配点复读）".into(),
+                    )
+                })?;
+                if db_cfg.backend != "postgres" {
+                    return Err(util::AppError::Invalid(format!(
+                        "cluster 态 scheduler 落共享库且仅支持 postgres（[database] backend），实际 {}",
+                        db_cfg.backend
+                    )));
+                }
+                let store = adk_session::PostgresScheduleStore::new(&db_cfg.dsn)
+                    .await
+                    .map_err(|e| {
+                        util::AppError::Database(format!(
+                            "schedule store 连接失败（{}）：{}",
+                            db_cfg.dsn, e.message
+                        ))
+                    })?;
+                store.migrate().await.map_err(|e| {
+                    util::AppError::Database(format!("schedule store migrate 失败：{}", e.message))
+                })?;
+                Ok(Some(Arc::new(store) as Arc<dyn adk_core::ScheduleStore>))
+            }
+            #[cfg(not(feature = "cluster"))]
+            {
+                Err(util::AppError::Invalid(
+                    "cluster 态 scheduler 落共享库且仅支持 postgres——需 cluster feature\
+                     （PostgresScheduleStore 随 server-core/cluster 链编译）"
+                        .into(),
+                ))
+            }
+        }
+    }
 }
 
 /// ⑧ http state 构造（原 serve ⑧ 段原样移入）：Inner 全字段 + 审计直填。
@@ -3868,7 +3918,8 @@ mod kv_memory_shim {
 #[cfg(test)]
 mod tests {
     use super::{
-        BusRunEventForwarder, BusSubagentSink, SubagentProgressPush, cancel_active_sessions,
+        BusRunEventForwarder, BusSubagentSink, SubagentProgressPush, build_schedule_store,
+        cancel_active_sessions,
     };
     use adk_session::SessionService as _;
     use goal::RunEventForwarder as _;
@@ -6189,5 +6240,64 @@ mod tests {
             "子会话轮工具事件不应发布父频道，实际收到 {:?}",
             drained.ok().flatten()
         );
+    }
+
+    /// M3 修复回归锁（solo 面）：scheduler.enabled + 独立 SQLite dsn → 装配成功
+    /// （profile 分派后 solo 形态行为不变）。
+    #[tokio::test]
+    async fn schedule_store_solo_sqlite_still_assembles() {
+        let file = std::env::temp_dir().join(format!(
+            "adk-sched-test-{}.db",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = config::AppConfig {
+            scheduler: config::SchedulerSection {
+                enabled: true,
+                dsn: format!(
+                    "sqlite://{}?mode=rwc",
+                    file.to_string_lossy().replace('\\', "/")
+                ),
+                ..config::SchedulerSection::default()
+            },
+            ..config::AppConfig::default()
+        };
+        let store = build_schedule_store(&cfg)
+            .await
+            .unwrap_or_else(|e| panic!("solo sqlite schedule store 必须装配成功：{e}"));
+        assert!(store.is_some(), "enabled 时必须产出 store 挂点");
+    }
+
+    /// M3 修复回归锁（cluster 面）：scheduler.enabled + mysql 业务库 → 装配点防御
+    /// 性拒绝（仅 postgres；config::validate 已在加载期拦，此处锁装配点不静默）。
+    #[tokio::test]
+    async fn schedule_store_cluster_mysql_rejected() {
+        let cfg = config::AppConfig {
+            profile: config::Profile::Cluster,
+            database: Some(config::DatabaseSection {
+                backend: "mysql".into(),
+                dsn: "mysql://u:p@127.0.0.1:1/adk".into(),
+            }),
+            scheduler: config::SchedulerSection {
+                enabled: true,
+                ..config::SchedulerSection::default()
+            },
+            ..config::AppConfig::default()
+        };
+        let res = build_schedule_store(&cfg).await;
+        match res {
+            Err(util::AppError::Invalid(msg)) => {
+                assert!(
+                    msg.contains("postgres"),
+                    "cluster+mysql+scheduler 必须显式拒绝且指明 postgres：{msg}"
+                );
+            }
+            other => panic!(
+                "cluster+mysql+scheduler 必须归 Invalid（实际：{}）",
+                other
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Ok".into())
+            ),
+        }
     }
 }

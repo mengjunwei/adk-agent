@@ -110,6 +110,79 @@ async fn bootstrap_members_appear_in_meta() {
     );
 }
 
+/// bootstrap 幂等复跑（B1 修复回归锁）：已初始化集群再调 bootstrap 必须成功（原
+/// V0 语义返回 Err——崩溃窗口①已提交②未完成后无修复入口），且 ClusterMeta 成员
+/// 表不被复跑破坏。这是 serve 侧 ADK_BOOTSTRAP_MEMBERS 常驻复跑与 admin-cli init
+/// 重入的共识面前提。
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_replay_is_idempotent() {
+    let (r1, a1) = start_node(1).await;
+    let mut members = BTreeMap::new();
+    members.insert(1u64, BasicNode::new(a1.clone()));
+    assert_ok("bootstrap 首次", r1.bootstrap(members.clone()).await);
+    // 复跑：NotAllowed 容错跳过 initialize，选主/补写分支照常收敛
+    assert_ok("bootstrap 复跑", r1.bootstrap(members).await);
+    assert!(
+        wait_until(15, || async { r1.leader() == Some(1) }).await,
+        "复跑后集群必须仍是就绪态"
+    );
+    let meta = r1.read_meta().await.unwrap_or_default();
+    assert_eq!(meta.members.len(), 1, "复跑不得重复追加 ClusterMeta 成员");
+    assert_eq!(meta.members[0].node_id, 1);
+    assert!(
+        r1.is_initialized(),
+        "初始化完成后 is_initialized 必须为 true"
+    );
+}
+
+/// 三节点同成员表并行组建（B1 修复回归锁——ADK_BOOTSTRAP_MEMBERS 全节点同清单
+/// 冷启动形态）：各节点 initialize 同内容收敛为单一 Leader；非当选节点 bootstrap
+/// 同样返回成功（等待的是集群 Leader 而非本节点）；ClusterMeta 由当选者唯一补写
+/// 并复制到全部节点——三节点成员表最终一致。
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_bootstrap_same_members_converges() {
+    let (r1, a1) = start_node(1).await;
+    let (r2, a2) = start_node(2).await;
+    let (r3, a3) = start_node(3).await;
+    let build = || {
+        let mut members = BTreeMap::new();
+        for (id, addr) in [(1u64, a1.clone()), (2, a2.clone()), (3, a3.clone())] {
+            members.insert(id, BasicNode::new(addr));
+        }
+        members
+    };
+    let (b1, b2, b3) = tokio::join!(
+        r1.bootstrap(build()),
+        r2.bootstrap(build()),
+        r3.bootstrap(build())
+    );
+    assert_ok("节点 1 并行 bootstrap", b1);
+    assert_ok("节点 2 并行 bootstrap", b2);
+    assert_ok("节点 3 并行 bootstrap", b3);
+    // 恰一个 Leader 且三节点视图一致（并行组建不得出现脑裂视图）
+    assert!(
+        wait_until(30, || async {
+            let leaders = [r1.leader(), r2.leader(), r3.leader()];
+            leaders.iter().any(|l| l.is_some()) && leaders.iter().all(|l| *l == leaders[0])
+        })
+        .await,
+        "30 秒内未收敛出唯一 Leader 视图"
+    );
+    // ClusterMeta 三节点收敛（当选者补写 + Raft 复制）
+    assert!(
+        wait_until(15, || async {
+            let lens = [
+                r1.read_meta().await.map(|m| m.members.len()).unwrap_or(0),
+                r2.read_meta().await.map(|m| m.members.len()).unwrap_or(0),
+                r3.read_meta().await.map(|m| m.members.len()).unwrap_or(0),
+            ];
+            lens == [3, 3, 3]
+        })
+        .await,
+        "并行组建后 ClusterMeta 未在三节点收敛到同一 3 成员表"
+    );
+}
+
 /// change_membership：单节点集群动态加入第二节点（Raft 提交一致性配置）。
 #[tokio::test(flavor = "multi_thread")]
 async fn change_membership_updates_meta() {
