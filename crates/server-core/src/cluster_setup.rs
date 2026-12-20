@@ -1,8 +1,7 @@
 //! cluster profile 装配（设计 §5.1 启动顺序的集群分支 + §5.2 优雅关停逆序）。
 //! 启动顺序：config 校验(§5.5 交叉校验) → 节点身份解析 → db(迁移) → kv-redis(探测) →
 //! Discovery → RaftNode → SessionRouter/ClusterRouter → NodeSync 循环 →
-//! LeaderElectionDrive(注册归档任务) → http 监听(raft_routes + 内部集群端点 + 路由
-//! 中间件) → ready。
+//! http 监听(raft_routes + 内部集群端点 + 路由中间件) → ready。
 //! 关停逆序：http 停新连接 → 释放租约 → Raft shutdown → gossip leave → kv 探针停。
 //! 其中 Raft shutdown/gossip leave 在 http 排空完成（graceful 结束或 DRAIN_TIMEOUT
 //! 强退）之后执行——排空窗口内 leader 仍在服务 raft RPC，选举扰动不与排空交叠。
@@ -107,7 +106,7 @@ pub async fn serve_cluster(
         .map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
     let raft = Arc::new(consensus::RaftNode::open(node_id, &data_dir.join("raft.db")).await?);
 
-    // 5) 会话路由 + 集群路由判定（对象存储先行构造：TranscriptStore 与 audit 归档共用）
+    // 5) 会话路由 + 集群路由判定（对象存储先行构造：TranscriptStore 事件 blob 共用）
     //    会话互斥唯一出口：同一框架 store + 单桥接实例（lease_bridge）由
     //    SessionRouter（assign/takeover 仲裁）与 run 侧装饰器（NodeScopedSessionLease）
     //    共用——同 key 同互斥出口，防重入门闩覆盖两面（评审 I-2）
@@ -140,7 +139,7 @@ pub async fn serve_cluster(
         probe: Arc::clone(&probe),
     });
 
-    // 6) 关停信号与后台任务（CancellationToken → watch 桥接：NodeSync/LeaderElectionDrive 以 watch 为形参）
+    // 6) 关停信号与后台任务（CancellationToken → watch 桥接：NodeSync 以 watch 为形参）
     let (stop_tx, shutdown_rx) = watch::channel(false);
     {
         let shutdown_bridge = shutdown.clone();
@@ -150,37 +149,13 @@ pub async fn serve_cluster(
         });
     }
     let stop_nodesync = shutdown_rx.clone();
-    let stop_drive = shutdown_rx.clone();
     tokio::spawn(
         cluster::NodeSync::new(Arc::clone(&discovery), Arc::clone(&db)).spawn_loop(stop_nodesync),
     );
 
-    // 7) Leader 周期任务注册（V1：audit TTL 归档——audit::AuditRecorderImpl::
-    //    archive_session_events 闭包包装；它本身就是会话级 TTL 归档（过期已归档会话的事件
-    //    导出 NDJSON 至对象存储后删除），不再单列第二个会话归档任务。二期 scheduler 驱动
-    //    循环（adk-core::ScheduleStore，D9）届时挂同一 Leader 位）
-    #[cfg(feature = "audit")]
-    tokio::spawn({
-        let mut drive = consensus::LeaderElectionDrive::new(
-            Arc::clone(&raft) as Arc<dyn consensus::LeadershipSource>
-        );
-        let recorder = Arc::new(audit::AuditRecorderImpl::with_storage(
-            db.as_ref().clone(),
-            storage.clone(),
-        ));
-        drive.register(consensus::JobSpec {
-            name: "audit-ttl-archive",
-            period: Duration::from_secs(3600),
-            job: Arc::new(move || {
-                let recorder = Arc::clone(&recorder);
-                Box::pin(async move {
-                    let now = chrono::Utc::now().to_rfc3339();
-                    recorder.archive_session_events(now, 365).await.map(|_| ())
-                }) as futures::future::BoxFuture<'static, AppResult<()>>
-            }),
-        });
-        drive.run(stop_drive)
-    });
+    // 7) Leader 周期任务：无注册项（audit TTL 归档已随软删机制退役——2026-12-20
+    //    owner 裁定删除一律硬删，「已归档待清理会话」集合不复存在；二期 scheduler
+    //    驱动循环（adk-core::ScheduleStore，D9）届时挂同一 Leader 位）
 
     // 8) 域服务装配段（两分支共用——与 serve_solo 同源不增删）：run 租约 owner 口径
     //    统一为节点 UUID（硬要求②，NodeScopedSessionLease 装饰器；桥接实例与

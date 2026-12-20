@@ -1,6 +1,6 @@
-//! audit 域集成测试（Task 8 Step 1 + 审查修复轮）：脱敏落库 / 检索过滤 / 会话级
-//! TTL 归档 / 租户隔离与拒写负例 / 归档容错（read 失败跳过、fork Restrict 容错、
-//! 空事件不覆盖归档、极值 retention_days 饱和）。
+//! audit 域集成测试（Task 8 Step 1 + 审查修复轮）：脱敏落库 / 检索过滤 /
+//! 租户隔离与拒写负例 / 治理审计桥接映射。会话级 TTL 归档用例组已随软删机制
+//! 退役删除（2026-12-20 owner 裁定：删除一律硬删，无「已归档待清理」集合）。
 //! 夹具沿 artifact_test.rs 惯例：临时文件 SQLite DSN（db-core 读写双池 + WAL，
 //! 内存库不可用）、迁移建全表、FK 父行（users）预置。
 use audit::{AuditQuery, AuditRecorderImpl};
@@ -33,31 +33,6 @@ async fn setup() -> (AuditRecorderImpl, db_core::Database) {
     (AuditRecorderImpl::new(db.clone()), db)
 }
 
-/// 归档夹具：带对象存储的 recorder（TTL 归档路径专用，共享 local 存储根目录）。
-async fn setup_archive() -> (AuditRecorderImpl, db_core::Database, storage::ObjectStorage) {
-    let file = std::env::temp_dir().join(format!("adk-audit-arch-{}.db", Uuid::now_v7().simple()));
-    let dsn = format!(
-        "sqlite:///{path}?mode=rwc",
-        path = file.to_string_lossy().replace('\\', "/")
-    );
-    let db = db_core::Database::connect(&config::DatabaseSection {
-        backend: "sqlite".into(),
-        dsn,
-    })
-    .await
-    .unwrap_or_else(|e| panic!("连接失败: {e}"));
-    db_migration::migrate(&db)
-        .await
-        .unwrap_or_else(|e| panic!("迁移失败: {e}"));
-    let storage = storage::ObjectStorage::new(&config::StorageSection::default())
-        .unwrap_or_else(|e| panic!("存储初始化失败: {e}"));
-    (
-        AuditRecorderImpl::with_storage(db.clone(), storage.clone()),
-        db,
-        storage,
-    )
-}
-
 /// 审计条目样例（HEAD 协议字段全集，trace_id 用生产 32 hex 形态断言不被掩码）。
 fn entry(op: &str) -> AuditEntry {
     AuditEntry {
@@ -73,32 +48,15 @@ fn entry(op: &str) -> AuditEntry {
     }
 }
 
-/// 一条最简用户消息事件（归档夹具用）。
-fn user_event(text: &str) -> transcript::NewSessionEvent {
-    transcript::NewSessionEvent {
-        kind: 1,
-        role: Some(1),
-        agent_path: String::new(),
-        text: Some(text.into()),
-        content_ref: None,
-        content_digest: None,
-        meta: None,
-        input_tokens: None,
-        output_tokens: None,
-    }
-}
-
 /// FK 父行 users（sessions.owner_user_id / users.tenant_id 引用）。
 async fn insert_user(db: &db_core::Database, id: Uuid, _tenant: Uuid) {
     db_entities::users::ActiveModel {
         id: Set(id),
         username: Set(Some("u1".into())),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("u1".into()),
         is_platform_admin: Set(false),
         created_at: Set(Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(db.conn())
@@ -109,14 +67,8 @@ async fn insert_user(db: &db_core::Database, id: Uuid, _tenant: Uuid) {
 /// sessions 行夹具（FK：owner_user_id → users，foreign_keys=ON 下需父行在先）。
 /// 会话自组织基座迁移起归属团队（team_id NOT NULL FK→teams，teams 又 FK→tenants）——
 /// 先补 tenants / teams 父行。
-async fn insert_session(
-    db: &db_core::Database,
-    id: Uuid,
-    tenant: Uuid,
-    owner: Uuid,
-    archived_at: Option<chrono::DateTime<Utc>>,
-) {
-    let ts = archived_at.unwrap_or_else(Utc::now);
+async fn insert_session(db: &db_core::Database, id: Uuid, tenant: Uuid, owner: Uuid) {
+    let ts = Utc::now();
     // tenants 行查或建（同用例可能多次造会话共用 tenant）
     let tenant_exists = db_entities::tenants::Entity::find_by_id(tenant)
         .one(db.conn())
@@ -126,7 +78,6 @@ async fn insert_session(
         db_entities::tenants::ActiveModel {
             id: Set(tenant),
             status: Set(1),
-            archived_at: Set(None),
             created_by: Set(None),
             name: Set(format!("audit-{tenant}")),
             brand_ref: Set(None),
@@ -179,7 +130,6 @@ async fn insert_session(
                 name: Set("默认项目".into()),
                 description: Set(None),
                 created_by: Set(owner),
-                archived_at: Set(None),
                 created_at: Set(Utc::now()),
                 updated_at: Set(Utc::now()),
             }
@@ -235,7 +185,6 @@ async fn insert_session(
         last_active_at: Set(ts),
         created_at: Set(ts),
         updated_at: Set(ts),
-        archived_at: Set(archived_at),
     }
     .insert(db.conn())
     .await
@@ -359,192 +308,6 @@ async fn query_filters_by_operation_and_user() {
     );
 }
 
-#[tokio::test]
-async fn archive_session_events_moves_expired_sessions() {
-    let (rec, db, storage) = setup_archive().await;
-    let tenant = Uuid::now_v7();
-    let owner = Uuid::now_v7();
-    insert_user(&db, owner, tenant).await;
-    let ts = transcript::TranscriptStore::new(db.clone(), storage);
-    let sid = Uuid::now_v7();
-    // 建一个已归档且归档时间早于保留期的会话 + 事件
-    let old = Utc::now() - Duration::days(90);
-    insert_session(&db, sid, tenant, owner, Some(old)).await;
-    ts.append(sid, &mut vec![user_event("历史消息")])
-        .await
-        .unwrap_or_else(|e| panic!("夹具追加事件失败: {e}"));
-    // 未归档的活跃会话不应被动
-    let live = Uuid::now_v7();
-    insert_session(&db, live, tenant, owner, None).await;
-    ts.append(live, &mut vec![user_event("live")])
-        .await
-        .unwrap_or_else(|e| panic!("夹具追加事件失败: {e}"));
-    // RFC3339 串（to_string 的 "… UTC" 后缀不可被 FromStr 解析，翻页/归档游标需可往返）
-    let now = Utc::now().to_rfc3339();
-    let archived_count = rec
-        .archive_session_events(now, 30)
-        .await
-        .unwrap_or_else(|e| panic!("归档失败: {e}"));
-    assert_eq!(archived_count, 1, "仅过期已归档会话被归档");
-    assert!(
-        ts.read(sid, 0, 100).await.unwrap_or_default().is_empty(),
-        "事件已清理"
-    );
-    assert_eq!(
-        ts.read(live, 0, 100).await.unwrap_or_default().len(),
-        1,
-        "活跃会话不受影响"
-    );
-}
-
-/// I-2：事件 blob 读失败的会话必须整会话跳过（不删行、不产生空归档覆盖），
-/// 且不中断整批——同批的正常会话照常归档。
-#[tokio::test]
-async fn archive_skips_unreadable_blob_and_continues_batch() {
-    let (rec, db, storage) = setup_archive().await;
-    let tenant = Uuid::now_v7();
-    let owner = Uuid::now_v7();
-    insert_user(&db, owner, tenant).await;
-    let old = Utc::now() - Duration::days(90);
-    // 正常过期会话：应被归档
-    let good = Uuid::now_v7();
-    insert_session(&db, good, tenant, owner, Some(old)).await;
-    let ts = transcript::TranscriptStore::new(db.clone(), storage);
-    ts.append(good, &mut vec![user_event("good")])
-        .await
-        .unwrap_or_else(|e| panic!("夹具追加事件失败: {e}"));
-    // 损坏过期会话：事件行 content_ref 指向不存在的 blob（hydrate 必失败）
-    let bad = Uuid::now_v7();
-    insert_session(&db, bad, tenant, owner, Some(old)).await;
-    db_entities::session_events::ActiveModel {
-        session_id: Set(bad),
-        tenant_id: Set(tenant),
-        ordinal: Set(1),
-        kind: Set(1),
-        role: Set(Some(1)),
-        agent_path: Set(String::new()),
-        text: Set(None),
-        content_ref: Set(Some("events/missing/deadbeef.bin".into())),
-        content_digest: Set(Some(vec![0u8; 32])),
-        meta: Set(None),
-        input_tokens: Set(None),
-        output_tokens: Set(None),
-        created_at: Set(Utc::now()),
-    }
-    .insert(db.conn())
-    .await
-    .unwrap_or_else(|e| panic!("夹具插入损坏事件行失败: {e}"));
-    let archived = rec
-        .archive_session_events(Utc::now().to_rfc3339(), 30)
-        .await
-        .unwrap_or_else(|e| panic!("归档失败: {e}"));
-    assert_eq!(archived, 1, "坏会话跳过后好会话仍归档（不中断整批）");
-    // 坏会话原状保留：行与事件行均不删
-    let bad_rows = db_entities::session_events::Entity::find()
-        .filter(db_entities::session_events::Column::SessionId.eq(bad))
-        .all(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("查询坏会话事件行失败: {e}"));
-    assert_eq!(bad_rows.len(), 1, "read 失败会话的事件行保留");
-    let bad_session = db_entities::sessions::Entity::find_by_id(bad)
-        .one(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("查询坏会话行失败: {e}"));
-    assert!(bad_session.is_some(), "read 失败会话行保留");
-    // 好会话事件已清
-    let good_rows = db_entities::session_events::Entity::find()
-        .filter(db_entities::session_events::Column::SessionId.eq(good))
-        .all(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("查询好会话事件行失败: {e}"));
-    assert!(good_rows.is_empty(), "好会话事件已归档清理");
-}
-
-/// I-3 + I-2：fork Restrict 引用致删源会话行失败时逐会话容错（warn + 跳过，
-/// 不中断不重试死循环）；已 put 的归档 ndjson 保留；重试时源会话 read 为空 →
-/// 跳过 put 与删行，已有归档不被空文件覆盖。
-#[tokio::test]
-async fn archive_tolerates_fork_restrict_and_keeps_archive() {
-    let (rec, db, storage) = setup_archive().await;
-    let tenant = Uuid::now_v7();
-    let owner = Uuid::now_v7();
-    insert_user(&db, owner, tenant).await;
-    let old = Utc::now() - Duration::days(90);
-    // 源会话过期（应归档），但被 fork 子会话 Restrict 引用 → 删行必报 FK 错
-    let src = Uuid::now_v7();
-    insert_session(&db, src, tenant, owner, Some(old)).await;
-    let ts = transcript::TranscriptStore::new(db.clone(), storage.clone());
-    ts.append(src, &mut vec![user_event("源历史")])
-        .await
-        .unwrap_or_else(|e| panic!("夹具追加事件失败: {e}"));
-    // fork 子会话：活跃（不在归档范围），fork_session_id → src（Restrict 引用）
-    let forked = Uuid::now_v7();
-    insert_session(&db, forked, tenant, owner, None).await;
-    db_entities::sessions::ActiveModel {
-        id: Set(forked),
-        fork_session_id: Set(Some(src)),
-        fork_ordinal: Set(Some(1)),
-        ..Default::default()
-    }
-    .update(db.conn())
-    .await
-    .unwrap_or_else(|e| panic!("夹具建立 fork 引用失败: {e}"));
-    let key = format!("archive/sessions/{tenant}/{src}.ndjson");
-    let first = rec
-        .archive_session_events(Utc::now().to_rfc3339(), 30)
-        .await
-        .unwrap_or_else(|e| panic!("归档失败: {e}"));
-    assert_eq!(first, 0, "删行失败的源会话不计入成功数");
-    let src_row = db_entities::sessions::Entity::find_by_id(src)
-        .one(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("查询源会话行失败: {e}"));
-    assert!(src_row.is_some(), "fork Restrict 引用的源会话行保留");
-    let bytes = storage
-        .get(&key)
-        .await
-        .unwrap_or_else(|e| panic!("归档 ndjson 应已落储: {e}"));
-    assert!(
-        String::from_utf8(bytes.to_vec())
-            .unwrap_or_default()
-            .contains("源历史"),
-        "归档内容为事件全集而非空文件"
-    );
-    // 幂等重试：此时源会话事件已空 → 跳过 put 与删行，归档文件不被覆盖
-    let second = rec
-        .archive_session_events(Utc::now().to_rfc3339(), 30)
-        .await
-        .unwrap_or_else(|e| panic!("重试归档失败: {e}"));
-    assert_eq!(second, 0);
-    let bytes2 = storage
-        .get(&key)
-        .await
-        .unwrap_or_else(|e| panic!("归档文件不得被空归档覆盖: {e}"));
-    assert!(
-        String::from_utf8(bytes2.to_vec())
-            .unwrap_or_default()
-            .contains("源历史"),
-        "重试后已有归档内容不变"
-    );
-    let src_events = db_entities::session_events::Entity::find()
-        .filter(db_entities::session_events::Column::SessionId.eq(src))
-        .all(db.conn())
-        .await
-        .unwrap_or_else(|e| panic!("查询源事件行失败: {e}"));
-    assert!(src_events.is_empty(), "首轮已删除事件行，重试不新增");
-}
-
-/// M-7：retention_days 为 i64 极值时不得 panic（Duration/DateTime 越界饱和）。
-#[tokio::test]
-async fn archive_extreme_retention_days_does_not_panic() {
-    let (rec, _db, _storage) = setup_archive().await;
-    let n = rec
-        .archive_session_events(Utc::now().to_rfc3339(), i64::MAX)
-        .await
-        .unwrap_or_else(|e| panic!("极值 retention_days 不得报错: {e}"));
-    assert_eq!(n, 0, "饱和 cutoff 下无过期会话");
-}
-
 // ---------------------------------------------------------------------------
 // 治理审计接线（对账裁定项二）：AdkAuditBridge——框架 AuditTrail 事件到我方
 // audit_logs 表的语义映射面（tenant 兜底 / subject 解析 / kind-action 映射 /
@@ -588,7 +351,7 @@ async fn bridge_maps_draft_to_audit_row() {
     let session = Uuid::now_v7();
     let owner = Uuid::now_v7();
     insert_user(&db, owner, tenant).await;
-    insert_session(&db, session, tenant, owner, None).await;
+    insert_session(&db, session, tenant, owner).await;
     bridge
         .record(draft_with_ext(session))
         .await
