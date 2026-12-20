@@ -1,6 +1,6 @@
 //! 项目域路由测试（P2 项目域批 2，QA 评审口径：R-b 挂载防探测 404 / R-c 过滤空列表 /
 //! 隔离硬性项）：
-//! - CRUD 与归档生命周期（软删幂等、列表默认不含归档、include_archived 可查、重名 1001）；
+//! - CRUD 与删除（硬删语义——行级消失、无归档态、重名 1001）；
 //! - 门控（member 可读不可管）与跨团队防探测 404（不区分「不存在」与「不在本团队」）；
 //! - 会话挂点：新建带项目 / 换挂校验 / 显式摘除 / `?project_id=none|uuid|不存在` 过滤；
 //! - 团队任务列表：goals 经 session 派生项目归属 + 过滤档。
@@ -72,12 +72,10 @@ async fn add_team_member_user(
     db_entities::users::ActiveModel {
         id: Set(user),
         username: Set(Some(format!("member-{}", user.simple()))),
-        deleted_username: Set(None),
         password_hash: Set("x".into()),
         display_name: Set("成员".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(state.db.conn())
@@ -151,7 +149,7 @@ async fn projects_crud_and_archive_lifecycle() {
     assert_eq!(status, StatusCode::OK, "改名 200：{body}");
     assert_eq!(data(&body)["name"].as_str(), Some("deploy-v2"));
 
-    // 归档（DELETE = 软删）→ 默认列表不含 → includeArchived 含 → 幂等归档
+    // 删除（硬删——2026-12-20 owner 裁定：删除一律硬删，无归档态）
     let (status, body) = send(
         &app,
         Method::DELETE,
@@ -160,13 +158,9 @@ async fn projects_crud_and_archive_lifecycle() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "归档 200：{body}");
-    // QA-DEF-P2-10 新契约：data = { project: ProjectDto, movedSessions }——无绑定
+    assert_eq!(status, StatusCode::OK, "删除 200：{body}");
+    // 回执仅 movedSessions（归档回体的 project 字段随归档态退役）——无绑定
     // 会话时 movedSessions = 0
-    assert!(
-        data(&body)["project"]["archivedAt"].is_string(),
-        "回执 project 带归档时间：{body}"
-    );
     assert_eq!(
         data(&body)["movedSessions"].as_i64(),
         Some(0),
@@ -174,33 +168,17 @@ async fn projects_crud_and_archive_lifecycle() {
     );
     let (status, body) = send(&app, Method::GET, &base, Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
-    // QA-DEF-P2-10：默认列表不含归档项目；归档路径自愈的「默认项目」在列
+    // 硬删后列表无行；删除路径自愈的「默认项目」在列
     let arr = data(&body).as_array().cloned().unwrap_or_default();
     assert!(
         !arr.iter().any(|p| p["id"].as_str() == Some(pid.as_str())),
-        "默认列表不含归档：{body}"
+        "删除后列表无行（行级消失）：{body}"
     );
     assert!(
         arr.iter().any(|p| p["name"].as_str() == Some("默认项目")),
         "自愈的默认项目在列：{body}"
     );
-    let (status, body) = send(
-        &app,
-        Method::GET,
-        &format!("{base}?includeArchived=true"),
-        Some(&token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    // QA-DEF-P2-10：含归档列表 = 归档项目 + 自愈默认项目两行
-    let arr = data(&body).as_array().cloned().unwrap_or_default();
-    assert_eq!(arr.len(), 2, "含归档参数可查（归档 + 自愈默认）：{body}");
-    assert!(
-        arr.iter()
-            .any(|p| p["id"].as_str() == Some(pid.as_str()) && p["archivedAt"].is_string()),
-        "归档项目在含归档列表：{body}"
-    );
+    // 重复删除 → 404（行已不存在，防探测与不存在同语义）
     let (status, _) = send(
         &app,
         Method::DELETE,
@@ -209,7 +187,7 @@ async fn projects_crud_and_archive_lifecycle() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "幂等归档 200");
+    assert_eq!(status, StatusCode::NOT_FOUND, "重复删除 404");
 }
 
 #[tokio::test]
@@ -267,7 +245,6 @@ async fn projects_gate_and_cross_team_probing_404() {
         name: Set("异团队项目".into()),
         description: Set(None),
         created_by: Set(org.admin_user),
-        archived_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -526,12 +503,12 @@ async fn sessions_project_mount_filter_and_probing_404() {
     );
 }
 
-// ---- QA-DEF-P2-10：项目归档事务内把绑定会话移入团队默认项目 ----
+// ---- QA-DEF-P2-10：项目删除事务内把绑定会话移入团队默认项目 ----
 
-/// 归档带会话的项目：会话全数移入「默认项目」（movedSessions 计数回执）、
-/// bound-sessions 清单随搬空、会话本身存活可读
+/// 删除带会话的项目（硬删）：会话全数移入「默认项目」（movedSessions 计数回执）、
+/// bound-sessions 清单随搬空、会话本身存活可读、项目行消失
 #[tokio::test]
-async fn project_archive_moves_bound_sessions_to_default_project() {
+async fn project_delete_moves_bound_sessions_to_default_project() {
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
     let token = signed_access_token(org.admin_user);
@@ -578,7 +555,7 @@ async fn project_archive_moves_bound_sessions_to_default_project() {
         assert_eq!(st, StatusCode::OK, "前置会话 {title} 创建：{body}");
         sids.push(data(&body)["id"].as_str().unwrap_or_default().to_string());
     }
-    // bound-sessions 清单：归档前影响面可见（2 条）
+    // bound-sessions 清单：删除前影响面可见（2 条）
     let (st, body) = send(
         &app,
         Method::GET,
@@ -590,7 +567,7 @@ async fn project_archive_moves_bound_sessions_to_default_project() {
     assert_eq!(st, StatusCode::OK, "bound-sessions 200：{body}");
     let items = body["data"].as_array().cloned().unwrap_or_default();
     assert_eq!(items.len(), 2, "清单恰 2 条：{items:?}");
-    // 归档项目 → movedSessions 回执
+    // 删除项目 → movedSessions 回执
     let (st, body) = send(
         &app,
         Method::DELETE,
@@ -599,7 +576,7 @@ async fn project_archive_moves_bound_sessions_to_default_project() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "归档 200：{body}");
+    assert_eq!(st, StatusCode::OK, "删除 200：{body}");
     assert_eq!(
         data(&body)["movedSessions"].as_i64(),
         Some(2),
@@ -639,8 +616,8 @@ async fn project_archive_moves_bound_sessions_to_default_project() {
             "会话 {sid} 移入默认项目：{body}"
         );
     }
-    // 归档后原项目 bound-sessions 清空（会话已搬走）
-    let (_, body) = send(
+    // 删除后原项目不可寻址（硬删——行级消失，404 防探测）
+    let (st, _) = send(
         &app,
         Method::GET,
         &format!("/api/teams/{team}/projects/{prj}/bound-sessions"),
@@ -648,9 +625,10 @@ async fn project_archive_moves_bound_sessions_to_default_project() {
         None,
     )
     .await;
-    assert!(
-        body["data"].as_array().is_some_and(|a| a.is_empty()),
-        "搬移后清单清空：{body}"
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "已删项目 bound-sessions 404：{st}"
     );
 }
 

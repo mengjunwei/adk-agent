@@ -1,7 +1,8 @@
 //! 平台管理域端点（spec §5.2 平台段）：`/api/platform/tenants`、
 //! `/api/platform/users`——全部 `PlatformAdmin` 门控。建租户原子带首个租户管理员
 //! （adminUsername 已存在则直接加入，否则建号）；PATCH/DELETE 用户走
-//! `AccountPatch` 语义（最后平台管理员保护 4704；DELETE 为软删 + 清全部成员关系）。
+//! `AccountPatch` 语义（最后平台管理员保护 4704；DELETE 为硬删 + 派生数据级联全清，
+//! 2026-12-20 owner 裁定：全平台删除一律硬删）。
 use axum::extract::{Path, State};
 use axum::response::Response;
 use uuid::Uuid;
@@ -54,7 +55,6 @@ pub async fn list_tenants(
                         "name": m.name,
                         "createdAt": m.created_at.to_rfc3339(),
                         "status": m.status,
-                        "archivedAt": m.archived_at.map(|t| t.to_rfc3339()),
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -273,7 +273,7 @@ pub async fn patch_user(
     }
 }
 
-/// DELETE 账号（软删：username 迁 deleted_username 置 NULL，规范 12）+ 清全部
+/// DELETE 账号（硬删：行级删除 + 派生数据级联清理——authn::delete_account）+ 清全部
 /// 成员关系；最后平台管理员保护同 PATCH。
 pub async fn delete_user(
     State(state): State<AppState>,
@@ -298,7 +298,7 @@ pub async fn delete_user(
     if let Err(e) = state.tenant_team.remove_user_everywhere(id).await {
         return org_err(e);
     }
-    match state.auth.soft_delete_account(id).await {
+    match state.auth.delete_account(id).await {
         Ok(()) => ok_json(serde_json::json!({})),
         Err(e) => org_err(e),
     }
@@ -332,14 +332,6 @@ pub async fn patch_tenant(
         Ok(None) => return org_err(util::AppError::NotFound),
         Err(e) => return org_err(util::AppError::Database(e.to_string())),
     };
-    // 终态锁（QA 格③ P3-D 连带）：软删行只读——改名/停用恢复均拒。前端软删行
-    // 操作钮整体隐藏；恢复 V1 无端点，API 面同样不提供误导入口。
-    if row.archived_at.is_some() {
-        return org_err(util::AppError::Org(
-            util::error::ErrorCode::TENANT_INACTIVE,
-            "租户已删除，不可修改".into(),
-        ));
-    }
     // 内置租户边界（QA 格④ P1-E）：default 停用显式拒绝（4706）。恢复语义不受
     // 影响（enabled:true 不在本拒面）。识别锚 = 内置租户名（authz::
     // BUILTIN_TENANT_NAME，admin-cli bootstrap 播种名，改名校验维护全局唯一）。
@@ -411,15 +403,15 @@ pub async fn patch_tenant(
     }
 }
 
-/// DELETE /api/platform/tenants/{id} —— 软删（archived_at 置当前 + status 终态落 0，
-/// 非物理删除；关联 teams/sessions 等保留可审计）。恢复=SQL 层 archived_at 置 NULL
-/// （V1 无端点）。
+/// DELETE /api/platform/tenants/{id} —— 硬删（2026-12-20 owner 裁定：全平台删除
+/// 一律硬删）：行级删除 + 归属链派生数据级联全清（teams/projects/sessions/
+/// members/roles/grants 等，见 `TenantTeamService::delete_tenant`）。无归档行残留、
+/// 不可恢复；停用（PATCH enabled:false，status 0）是保留态、可恢复——两者正交。
 pub async fn delete_tenant(
     State(state): State<AppState>,
     PlatformAdmin(_p): PlatformAdmin,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
 ) -> Response {
-    use sea_orm::ActiveModelTrait;
     let row = match db_entities::tenants::Entity::find_by_id(id)
         .one(state.db.conn())
         .await
@@ -428,38 +420,23 @@ pub async fn delete_tenant(
         Ok(None) => return org_err(util::AppError::NotFound),
         Err(e) => return org_err(util::AppError::Database(e.to_string())),
     };
-    // 内置租户边界（QA 格④ P1-F）：default 删除显式拒绝（4706）——软删也不允许
-    // （恢复 V1 无端点，误删不可逆）。
+    // 内置租户边界（QA 格④ P1-F）：default 删除显式拒绝（4706）。
     if row.name == authz::tenant_team::BUILTIN_TENANT_NAME {
         return org_err(util::AppError::Org(
             util::error::ErrorCode::BUILTIN_TENANT_PROTECTED,
             "内置 default 租户不可删除".into(),
         ));
     }
-    // 终态锁：已删行拒绝重复软删（终态不可逆，恢复 V1 无端点）。
-    if row.archived_at.is_some() {
-        return org_err(util::AppError::Org(
-            util::error::ErrorCode::TENANT_INACTIVE,
-            "租户已删除，不可重复删除".into(),
-        ));
-    }
-    let mut am = db_entities::tenants::ActiveModel {
-        id: sea_orm::Set(row.id),
-        ..Default::default()
+    // 判定缓存失效名单在落库前取（删除后成员行已清、名单为空）——先提交后失效
+    // 惯例的删除侧变体。
+    let affected = match state.tenant_team.delete_tenant(id).await {
+        Ok(users) => users,
+        Err(e) => return org_err(e),
     };
-    am.archived_at = sea_orm::Set(Some(chrono::Utc::now()));
-    // 终态一致性（QA 格③ P3-D）：软删行 status 同步落 0——列表回体不再出现
-    // 「已删除且启用」自相矛盾形态（前端三态列 archivedAt 优先，仅数据卫生收口）。
-    am.status = sea_orm::Set(0);
-    match am.update(state.db.conn()).await {
-        Ok(_) => {
-            // 成员侧隔离即时化（QA 格③ P2-B）：软删后立即失效本租户全员判定缓存
-            // （best-effort，同 patch_tenant）。
-            if let Err(e) = state.tenant_team.invalidate_tenant_users(id).await {
-                tracing::warn!(tenant = %id, error = %e, "租户软删后判定缓存失效失败");
-            }
-            ok_json(serde_json::json!({}))
+    for u in affected {
+        if let Err(e) = state.authz.invalidate_user(u).await {
+            tracing::warn!(tenant = %id, user = %u, error = %e, "租户删除后判定缓存失效失败");
         }
-        Err(e) => org_err(util::AppError::Database(e.to_string())),
     }
+    ok_json(serde_json::json!({}))
 }

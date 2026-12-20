@@ -340,7 +340,7 @@ async fn refresh_rotation_then_logout_revokes() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn sessions_crud_two_phase_delete() {
+async fn sessions_crud_hard_delete_flow() {
     let (app, st, _, team) = app().await;
     let token = login_token(&app).await;
     let list_url = format!("/api/teams/{team}/sessions");
@@ -387,7 +387,8 @@ async fn sessions_crud_two_phase_delete() {
     assert_eq!(resp.status(), StatusCode::OK, "patch 成功");
     let json = body_json(resp, 65536).await;
     assert_eq!(json["data"]["title"], "改名", "patch 生效回显");
-    // 两段式：第一次 DELETE 归档，列表消失
+    // 删除（硬删——2026-12-20 裁定：DELETE 即物理清除，无归档相）：列表消失、
+    // 回放 404、重复删除 404
     let resp = send(
         &app,
         empty_req(Method::DELETE, &format!("/api/sessions/{id}"), Some(&token)),
@@ -401,15 +402,8 @@ async fn sessions_crud_two_phase_delete() {
             .as_array()
             .map(|a| a.is_empty())
             .unwrap_or(false),
-        "归档后不出列表"
+        "删除后不出列表"
     );
-    // 第二次 DELETE 物理清除；回放 404
-    let resp = send(
-        &app,
-        empty_req(Method::DELETE, &format!("/api/sessions/{id}"), Some(&token)),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
     let resp = send(
         &app,
         empty_req(
@@ -419,7 +413,13 @@ async fn sessions_crud_two_phase_delete() {
         ),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "purge 后回放 404");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "删除后回放 404");
+    let resp = send(
+        &app,
+        empty_req(Method::DELETE, &format!("/api/sessions/{id}"), Some(&token)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "重复删除 404");
 }
 
 // ---------------------------------------------------------------------------
@@ -975,12 +975,10 @@ async fn approve_and_ask_answer_ownership_filter() {
     db_entities::users::ActiveModel {
         id: sea_orm::Set(stranger),
         username: Set(Some("approval-stranger".into())),
-        deleted_username: Set(None),
         password_hash: Set("test-hash".into()),
         display_name: Set("审批无关者".into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(st.db.conn())
@@ -1181,12 +1179,10 @@ async fn seed_plain_user(
     db_entities::users::ActiveModel {
         id: Set(id),
         username: Set(Some(username.into())),
-        deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set(username.into()),
         is_platform_admin: Set(false),
         created_at: Set(chrono::Utc::now()),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(st.db.conn())

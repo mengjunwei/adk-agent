@@ -77,8 +77,6 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         created_at: sea_orm::Set(chrono::Utc::now()),
 
         status: sea_orm::Set(1),
-
-        archived_at: sea_orm::Set(None),
     }
     .insert(db.conn())
     .await
@@ -86,14 +84,12 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
     db_entities::users::ActiveModel {
         id: sea_orm::Set(tester),
         username: sea_orm::Set(Some("tester".into())),
-        deleted_username: sea_orm::Set(None),
         password_hash: sea_orm::Set(
             util_crypto::password::hash_password("pw123456").unwrap_or_default(),
         ),
         display_name: sea_orm::Set("Tester".into()),
         is_platform_admin: sea_orm::Set(true),
         created_at: sea_orm::Set(chrono::Utc::now()),
-        deleted_at: sea_orm::Set(None),
         disabled_at: sea_orm::Set(None),
     }
     .insert(db.conn())
@@ -108,7 +104,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         name: sea_orm::Set("默认团队".into()),
         created_by: sea_orm::Set(tester),
         created_at: sea_orm::Set(chrono::Utc::now()),
-        archived_at: sea_orm::Set(None),
+        archived_at: sea_orm::Set(None), // 归档/恢复特性（非删除语义）
     }
     .insert(db.conn())
     .await

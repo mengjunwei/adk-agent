@@ -1143,7 +1143,8 @@ async fn session_list_follows_grants() {
     );
 }
 
-/// W-NEW-10/234 之③：platform 租户管理端点——改名/停用/软删（PlatformAdmin 门控）。
+/// W-NEW-10/234 之③：platform 租户管理端点——改名/停用/删除（PlatformAdmin 门控）。
+/// 硬删裁定（2026-12-20）：DELETE = 行级删除 + 归属链级联全清，无归档态。
 #[tokio::test]
 async fn platform_tenant_rename_disable_delete_contract() {
     let org = http_api::test_support::minimal_org().await;
@@ -1186,7 +1187,8 @@ async fn platform_tenant_rename_disable_delete_contract() {
     assert_eq!(status, StatusCode::OK, "停用 200：{json}");
     assert_eq!(json["data"]["status"], 0, "停用生效：{json}");
 
-    // 列表回体契约（Frontend 状态列/停用恢复钮数据驱动依据）：status/archivedAt 透出
+    // 列表回体契约（Frontend 状态列/停用恢复钮数据驱动依据）：status 透出；
+    // archivedAt 字段随软删机制退役（回体无该键）
     let (status, json) = send(&app, Method::GET, "/api/platform/tenants", Some(&t), None).await;
     assert_eq!(status, StatusCode::OK, "列表 200：{json}");
     let row = json["data"]
@@ -1197,46 +1199,45 @@ async fn platform_tenant_rename_disable_delete_contract() {
         .unwrap_or_else(|| panic!("改名后靶租户行应在列表：{json}"));
     assert_eq!(row["status"], 0, "列表透出停用态：{json}");
     assert!(
-        row["archivedAt"].is_null(),
-        "未软删 archivedAt 应为 null：{json}"
+        row.get("archivedAt").is_none(),
+        "archivedAt 键已随软删退役（回体不含）：{json}"
     );
 
-    // 软删（archived_at 置当前——行保留可审计；无 GET detail 端点，经库断言）
+    // 硬删（行级删除 + 归属链级联；无 GET detail 端点，经库断言）
     let (status, _) = send(&app, Method::DELETE, &detail_url, Some(&t), None).await;
-    assert_eq!(status, StatusCode::OK, "软删 200");
+    assert_eq!(status, StatusCode::OK, "删除 200");
     {
         use sea_orm::{ColumnTrait as CC, EntityTrait as ET, QueryFilter as QF};
-        let row = db_entities::tenants::Entity::find()
-            .filter(db_entities::tenants::Column::Id.eq(
-                uuid::Uuid::parse_str(&tid).unwrap_or_else(|e| panic!("租户 id 解析失败: {e}")),
-            ))
+        let tidv = uuid::Uuid::parse_str(&tid).unwrap_or_else(|e| panic!("租户 id 解析失败: {e}"));
+        let row = db_entities::tenants::Entity::find_by_id(tidv)
             .one(org.state.db.conn())
             .await
             .unwrap_or_else(|e| panic!("查租户失败: {e}"));
-        let row = row.unwrap_or_else(|| panic!("软删行应保留"));
-        assert!(
-            row.archived_at.is_some(),
-            "软删后 archived_at 应在位：{row:?}"
-        );
+        assert!(row.is_none(), "硬删后 DB 无行（行级消失）：{row:?}");
+        // 归属链级联：靶租户的团队/成员/角色随清（DB 无派生行）
+        let teams = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tidv))
+            .all(org.state.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查 teams 失败: {e}"));
+        assert!(teams.is_empty(), "靶租户团队级联消失：{teams:?}");
     }
-    // 软删后列表回显 archivedAt 非空（行保留可审计，前端可标注已删态）
+    // 删除后列表无行（租户消失即列表面消失——硬删语义）
     let (status, json) = send(&app, Method::GET, "/api/platform/tenants", Some(&t), None).await;
-    assert_eq!(status, StatusCode::OK, "软删后列表 200：{json}");
-    let row = json["data"]
-        .as_array()
-        .unwrap_or_else(|| panic!("data 应为数组：{json}"))
-        .iter()
-        .find(|r| r["id"].as_str() == Some(tid.as_str()))
-        .unwrap_or_else(|| panic!("软删行应仍在列表（审计保留）：{json}"));
+    assert_eq!(status, StatusCode::OK, "删除后列表 200：{json}");
     assert!(
-        row["archivedAt"].is_string(),
-        "软删后列表 archivedAt 应非空：{json}"
+        !json["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("data 应为数组：{json}"))
+            .iter()
+            .any(|r| r["id"].as_str() == Some(tid.as_str())),
+        "删除后列表无靶租户行：{json}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 批③验收缺陷回归（QA 格③ Fail 六缺陷 D1–D6；语义与迁移 17 一致：
-// status 1 启用 / 0 停用，软删 = archived_at 置时戳）
+// 批③验收缺陷回归（QA 格③ Fail 六缺陷 D1–D6；硬删裁定修订：status 1 启用 /
+// 0 停用保留可恢复；删除 = 行级消失，D2 走 DELETE）
 // ---------------------------------------------------------------------------
 
 /// QA D1（P1 停用放行）回归：租户停用后成员读/写/me/登录全链显式拒绝——
@@ -1394,7 +1395,7 @@ async fn disabled_tenant_member_access_rejected_and_login_gated() {
     );
 }
 
-/// QA D2（P2 软删放行）回归：已删（archived_at 置时戳）租户成员读/me/登录全链
+/// QA D2（P2 软删放行）回归（硬删修订：DELETE 即行级消失）：已删租户成员读/me/登录全链
 /// 显式拒绝——删除具备隔离效力。
 #[tokio::test]
 async fn archived_tenant_member_access_rejected_and_login_gated() {
@@ -1424,7 +1425,7 @@ async fn archived_tenant_member_access_rejected_and_login_gated() {
         .unwrap_or_else(|| panic!("靶租户管理员应已建"));
     let member_token = signed_access_token(member);
 
-    // 软删
+    // 删除（硬删——成员行随删，隔离生效）
     let (status, _) = send(
         &app,
         Method::DELETE,
@@ -1433,7 +1434,7 @@ async fn archived_tenant_member_access_rejected_and_login_gated() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "软删 200");
+    assert_eq!(status, StatusCode::OK, "删除 200");
 
     // 读探针：404 + 3002
     let (status, body) = send(
@@ -1498,24 +1499,29 @@ async fn archived_tenant_member_access_rejected_and_login_gated() {
 // （CollectingRecorder 锁中间件契约：平台/认证域全动作链 nil 租户落行）；
 // 实库 NOT NULL 守卫契约由 audit crate record_rejects_missing_tenant 继续锁定。
 
-/// QA D4（P3 已删行 status 仍 1）回归：软删行 status 同步落 0（终态一致性——
-/// 列表回体不再出现「已删除且启用」自相矛盾形态）；软删行只读——改名/启停/
-/// 重复删除均 4707 显式拒绝（终态不可变，恢复 V1 无端点）。
+/// QA D4 回归（硬删裁定修订）：DELETE = 行级删除——列表无行、DB 无行、派生行
+/// 级联消失；重复删除 404（行已不存在，防探测与不存在同语义）。
 #[tokio::test]
-async fn delete_tenant_lands_terminal_status_and_locks_row() {
+async fn delete_tenant_hard_deletes_row_and_derived_rows() {
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
     let t = signed_access_token(org.admin_user);
+    // 建靶租户（带管理员——派生链含团队/成员/角色，断言级联消失面）
     let (status, json) = send(
         &app,
         Method::POST,
         "/api/platform/tenants",
         Some(&t),
-        Some(serde_json::json!({ "name": "d4-target" })),
+        Some(serde_json::json!({
+            "name": "d4-target",
+            "adminUsername": "d4-member",
+            "adminPassword": "pw-d4-123"
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "建靶租户 200：{json}");
     let tid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    let tidv = uuid::Uuid::parse_str(&tid).unwrap_or_else(|e| panic!("租户 id 解析失败: {e}"));
 
     let (status, _) = send(
         &app,
@@ -1525,57 +1531,65 @@ async fn delete_tenant_lands_terminal_status_and_locks_row() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "软删 200");
+    assert_eq!(status, StatusCode::OK, "删除 200");
 
-    // 列表回体：status=0 + archivedAt 非空（QA D4 口径：已删行不得保持「启用」）
+    // 列表无行（硬删语义：租户消失即列表面消失，无「已删除」态行）
     let (status, json) = send(&app, Method::GET, "/api/platform/tenants", Some(&t), None).await;
     assert_eq!(status, StatusCode::OK, "列表 200：{json}");
-    let row = json["data"]
-        .as_array()
-        .unwrap_or_else(|| panic!("data 应为数组：{json}"))
-        .iter()
-        .find(|r| r["id"].as_str() == Some(tid.as_str()))
-        .unwrap_or_else(|| panic!("软删行应仍在列表：{json}"));
-    assert_eq!(row["status"], 0, "已删行 status 终态落 0：{json}");
-    assert!(row["archivedAt"].is_string(), "archivedAt 非空：{json}");
+    assert!(
+        !json["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("data 应为数组：{json}"))
+            .iter()
+            .any(|r| r["id"].as_str() == Some(tid.as_str())),
+        "删除后列表无靶租户行：{json}"
+    );
 
-    // 软删行只读：改名 / 恢复启用 / 重复删除均 4707
-    for (payload, what) in [
-        (serde_json::json!({ "name": "d4-renamed" }), "改名"),
-        (serde_json::json!({ "enabled": true }), "恢复启用"),
+    // DB 无行 + 派生行级联消失（团队/成员/角色）
+    {
+        use sea_orm::{ColumnTrait as CC, EntityTrait as ET, QueryFilter as QF};
+        let row = db_entities::tenants::Entity::find_by_id(tidv)
+            .one(org.state.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查租户失败: {e}"));
+        assert!(row.is_none(), "删除后 DB 无行（行级消失）：{row:?}");
+        let teams = db_entities::teams::Entity::find()
+            .filter(db_entities::teams::Column::TenantId.eq(tidv))
+            .all(org.state.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查 teams 失败: {e}"));
+        assert!(teams.is_empty(), "靶租户团队级联消失：{teams:?}");
+        let roles = db_entities::roles::Entity::find()
+            .filter(db_entities::roles::Column::TenantId.eq(tidv))
+            .all(org.state.db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查 roles 失败: {e}"));
+        assert!(roles.is_empty(), "靶租户角色级联消失：{roles:?}");
+    }
+
+    // 已删行不可再寻址：改名/删除重放均 404（NotFound，与不存在同语义防探测）
+    for (method, payload, what) in [
+        (
+            Method::PATCH,
+            Some(serde_json::json!({ "name": "d4-renamed" })),
+            "改名",
+        ),
+        (Method::DELETE, None, "重复删除"),
     ] {
         let (status, body) = send(
             &app,
-            Method::PATCH,
+            method,
             &format!("/api/platform/tenants/{tid}"),
             Some(&t),
-            Some(payload),
+            payload,
         )
         .await;
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "软删行{what}拒绝 400：{body}"
-        );
-        assert_eq!(
-            body["code"], 4707,
-            "软删行{what} 4707 TENANT_INACTIVE：{body}"
-        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "已删行{what} 404：{body}");
     }
-    let (status, body) = send(
-        &app,
-        Method::DELETE,
-        &format!("/api/platform/tenants/{tid}"),
-        Some(&t),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "重复软删拒绝 400：{body}");
-    assert_eq!(body["code"], 4707, "重复软删 4707：{body}");
 }
 
 /// QA D5（P1 default 可停用）+ D6（P1 default 可删除）回归：内置 default 租户
-/// 停用/删除显式拒绝 4706（数据不翻转——status 保持 1、archivedAt 保持 null）；
+/// 停用/删除显式拒绝 4706（数据不翻转——status 保持 1）；
 /// 恢复语义与改名不受内置拒面影响。
 #[tokio::test]
 async fn builtin_default_tenant_disable_and_delete_rejected() {
@@ -1634,7 +1648,7 @@ async fn builtin_default_tenant_disable_and_delete_rejected() {
         "拒绝文案点名删除：{body}"
     );
 
-    // 数据面零翻转：status 仍 1、archivedAt 仍 null（保护不止于响应码）
+    // 数据面零翻转：status 仍 1（保护不止于响应码；archivedAt 键已随软删退役）
     let (status, json) = send(&app, Method::GET, "/api/platform/tenants", Some(&t), None).await;
     assert_eq!(status, StatusCode::OK, "列表 200：{json}");
     let row = json["data"]
@@ -1645,7 +1659,7 @@ async fn builtin_default_tenant_disable_and_delete_rejected() {
         .unwrap_or_else(|| panic!("default 行应在列表：{json}"));
     assert_eq!(row["status"], 1, "default status 未被翻转：{json}");
     assert!(
-        row["archivedAt"].is_null(),
+        row.get("archivedAt").is_none(),
         "default archivedAt 未被置值：{json}"
     );
 
@@ -1685,7 +1699,7 @@ async fn builtin_default_tenant_disable_and_delete_rejected() {
 }
 
 /// PM 裁定并入（批③格②③续）：refresh 终态门与 login 同语义——唯一租户停用/
-/// 软删的用户 refresh 换新 → 400 4707 显式拒绝；恢复后回通路（200），平台管理员
+/// 已删租户的用户 refresh 换新 → 400 4707 显式拒绝（硬删后成员行随删，同判）；平台管理员
 /// 不受终态门约束（对照面）。
 #[tokio::test]
 async fn refresh_gated_for_dead_tenant_user() {
@@ -1784,7 +1798,7 @@ async fn refresh_gated_for_dead_tenant_user() {
         .unwrap_or_default()
         .to_string();
 
-    // 软删 → 同拒（rotated 后的 refresh token 在手，删除后换新被终态门拦截）
+    // 删除 → 同拒（rotated 后的 refresh token 在手，删除后换新被终态门拦截）
     let (status, _) = send(
         &app,
         Method::DELETE,
@@ -1793,7 +1807,7 @@ async fn refresh_gated_for_dead_tenant_user() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "软删 200");
+    assert_eq!(status, StatusCode::OK, "删除 200");
     let (status, body) = send(
         &app,
         Method::POST,
@@ -1805,7 +1819,7 @@ async fn refresh_gated_for_dead_tenant_user() {
     assert_eq!(
         status,
         StatusCode::BAD_REQUEST,
-        "软删后 refresh 拒绝 400：{body}"
+        "删除后 refresh 拒绝 400：{body}"
     );
     assert_eq!(
         body["code"], 4707,

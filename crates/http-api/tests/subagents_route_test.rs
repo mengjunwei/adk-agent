@@ -97,7 +97,6 @@ async fn insert_session_row(
         last_active_at: Set(now),
         created_at: Set(now),
         updated_at: Set(now),
-        archived_at: Set(None),
     };
     row.insert(conn)
         .await
@@ -288,8 +287,6 @@ async fn list_session_subagents_scoped_by_access() {
         created_at: Set(now),
 
         status: Set(1),
-
-        archived_at: Set(None),
     }
     .insert(state.db.conn())
     .await
@@ -297,12 +294,10 @@ async fn list_session_subagents_scoped_by_access() {
     db_entities::users::ActiveModel {
         id: Set(foreign_user),
         username: Set(Some("sa-route-foreign-user".into())),
-        deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("外租户用户".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(state.db.conn())
@@ -726,8 +721,6 @@ async fn cancel_subagent_scoped_by_access() {
         created_at: Set(now),
 
         status: Set(1),
-
-        archived_at: Set(None),
     }
     .insert(state.db.conn())
     .await
@@ -735,12 +728,10 @@ async fn cancel_subagent_scoped_by_access() {
     db_entities::users::ActiveModel {
         id: Set(foreign_user),
         username: Set(Some("sa-cancel-foreign-user".into())),
-        deleted_username: Set(None),
         password_hash: Set("test-only".into()),
         display_name: Set("外租户用户".into()),
         is_platform_admin: Set(false),
         created_at: Set(now),
-        deleted_at: Set(None),
         disabled_at: Set(None),
     }
     .insert(state.db.conn())

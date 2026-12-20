@@ -1,10 +1,11 @@
 //! 项目域管理端点（P2 项目域批 2，owner 需求「项目挂在团队下，会话/任务新建选项目」）。
 //! 路由族 `/api/teams/{team_id}/projects[...]`，提取器复用 [`TeamCtx`]（项目无
 //! per-project 权限矩阵——行内 team_id 校验即全部防探测语义，异团队 → 404 同形合并）。
-//! 权限门：列表/详情 `project:read`；新建/修改/归档 `project:manage`。归档 = 软删
-//! （archived_at，V1 无硬删）；列表默认不含归档行，`?include_archived=true` 显式可查。
-//! 同团队重名走 `UNIQUE(team_id, name)` 与既有「名称已存在」参数错误惯例（1001）。
-use axum::extract::{Path, Query, State};
+//! 权限门：列表/详情 `project:read`；新建/修改/删除 `project:manage`。删除 = 硬删
+//! （2026-12-20 owner 裁定：全平台删除一律硬删——事务内先把绑定会话移入团队默认
+//! 项目再删行，无归档态）。同团队重名走 `UNIQUE(team_id, name)` 与既有「名称已存在」
+//! 参数错误惯例（1001）。
+use axum::extract::{Path, State};
 use axum::response::Response;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
@@ -19,13 +20,6 @@ use crate::routes::db_err;
 use crate::state::AppState;
 
 #[derive(serde::Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectListQuery {
-    /// true = 含归档行（默认只列未归档）
-    pub include_archived: Option<bool>,
-}
-
-#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectCreateBody {
     pub name: String,
@@ -58,14 +52,12 @@ fn to_dto(m: db_entities::projects::Model) -> wire::dto::ProjectDto {
         name: m.name,
         description: m.description,
         created_by: m.created_by.to_string(),
-        archived_at: m.archived_at.map(|v| v.to_rfc3339()),
         created_at: m.created_at.to_rfc3339(),
         updated_at: m.updated_at.to_rfc3339(),
     }
 }
 
-/// 归档行不外泄的行取数（异团队 / 不存在 / 防探测合并 → 404；archived 详情可查——
-/// 归档不是删除，`?include_archived` 列表含之，单查同样可达）。
+/// 行取数（异团队 / 不存在 / 防探测合并 → 404；硬删裁定后行非在即无）。
 async fn find_team_project(
     state: &AppState,
     ctx: &TeamCtx,
@@ -81,7 +73,7 @@ async fn find_team_project(
 }
 
 /// 默认项目保护（QA 边界格 A 定稿·方案 a）：必选语义下默认项目是新建会话的
-/// 兜底选项——归档/改名都会掏空选择器或断开迁移回填锚，一律拒绝（1001 参数段，
+/// 兜底选项——删除/改名都会掏空选择器或断开迁移回填锚，一律拒绝（1001 参数段，
 /// 与「名称已存在」同段；对齐默认团队的 bootstrap 幂等保护先例）。
 fn guard_default_project(name: &str, action: &str) -> Result<(), Response> {
     if name == authz::tenant_team::DEFAULT_PROJECT_NAME {
@@ -93,7 +85,7 @@ fn guard_default_project(name: &str, action: &str) -> Result<(), Response> {
     Ok(())
 }
 
-/// 同团队重名检查（改名/新建共用；归档行同占名——UNIQUE 不区分归档态，teams 同款）。
+/// 同团队重名检查（改名/新建共用；全行占名——UNIQUE 不区分任何状态，teams 同款）。
 /// 返回 1001 参数错误（「名称已存在」惯例——authz create_team 同款）。
 async fn assert_project_name_free(
     state: &AppState,
@@ -119,20 +111,13 @@ async fn assert_project_name_free(
 }
 
 /// 列表（`project:read`；纯成员语义——TeamCtx 即准入，非成员 404 防探测）。
-pub async fn list(
-    State(state): State<AppState>,
-    ctx: TeamCtx,
-    Query(q): Query<ProjectListQuery>,
-) -> Response {
+pub async fn list(State(state): State<AppState>, ctx: TeamCtx) -> Response {
     if let Err(resp) = ctx.require(authz::perms::PROJECT_READ) {
         return resp;
     }
-    let mut query = db_entities::projects::Entity::find()
+    let query = db_entities::projects::Entity::find()
         .filter(db_entities::projects::Column::TeamId.eq(ctx.team_id))
         .filter(db_entities::projects::Column::TenantId.eq(ctx.tenant_id));
-    if !q.include_archived.unwrap_or(false) {
-        query = query.filter(db_entities::projects::Column::ArchivedAt.is_null());
-    }
     match query
         .order_by_asc(db_entities::projects::Column::CreatedAt)
         .all(state.db.conn())
@@ -170,7 +155,6 @@ pub async fn create(
         name: Set(name.to_string()),
         description: Set(body.description),
         created_by: Set(ctx.principal.user_id),
-        archived_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     };
@@ -241,21 +225,13 @@ pub async fn patch(
     }
 }
 
-/// 归档（`project:manage`；软删幂等——已归档再归档无副作用）。已挂会话不阻断归档
-/// （挂点保留，历史可溯；V1 无硬删故无引用清理）。
 /// GET /api/projects（QA-DEF-P3-GLOBALVIEW 一期）：跨团队聚合列表——用户所在
-/// 团队集的项目（成员语义：团队项目全员可见），默认不含归档（includeArchived
-/// 同团队域口径）。行内 tenantId/teamId 已在 ProjectDto（前端 join 名称；单租户
-/// 隐藏租户列、单团队隐藏团队标注——数据驱动显隐，owner 裁定）。
-#[derive(serde::Deserialize, Default)]
-pub struct AggregateProjectListQuery {
-    pub include_archived: Option<bool>,
-}
-
+/// 团队集的项目（成员语义：团队项目全员可见）。行内 tenantId/teamId 已在
+/// ProjectDto（前端 join 名称；单租户隐藏租户列、单团队隐藏团队标注——数据驱动
+/// 显隐，owner 裁定）。
 pub async fn list_aggregate(
     State(state): State<AppState>,
     crate::state::Auth(p): crate::state::Auth,
-    axum::extract::Query(q): axum::extract::Query<AggregateProjectListQuery>,
 ) -> Response {
     use sea_orm::QueryOrder;
     // QA 补漏 D-1 终态门：成员团队集经 alive_member_teams（死租户团队不产生
@@ -270,13 +246,12 @@ pub async fn list_aggregate(
             next_cursor: None,
         });
     }
-    let mut query = db_entities::projects::Entity::find()
+    let rows = match db_entities::projects::Entity::find()
         .filter(db_entities::projects::Column::TeamId.is_in(team_ids))
-        .order_by_desc(db_entities::projects::Column::UpdatedAt);
-    if !q.include_archived.unwrap_or(false) {
-        query = query.filter(db_entities::projects::Column::ArchivedAt.is_null());
-    }
-    let rows = match query.all(state.db.conn()).await {
+        .order_by_desc(db_entities::projects::Column::UpdatedAt)
+        .all(state.db.conn())
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => return error_response(db_err(e), &new_trace_id()),
     };
@@ -287,6 +262,13 @@ pub async fn list_aggregate(
     })
 }
 
+/// 删除（`project:manage`；硬删——2026-12-20 owner 裁定：全平台删除一律硬删）。
+/// QA-DEF-P2-10（owner 定案：删项目不应把会话晾成「未分组」）：删除事务内把绑定
+/// 会话**批量移入团队默认项目**——项目是组织容器，会话跟着团队走（供应商是运行时
+/// 依赖所以 P2-09 走显式重选，两者出路不同各有道理）；默认项目缺失时按 authz/
+/// 迁移播种同款规则现建（「默认项目」字面量三处一致）。会话移挂先行
+/// （sessions.project_id FK Restrict）后删行，单事务原子；回体仅 movedSessions
+/// （归档回体的 project 字段随归档态退役）。
 pub async fn delete(
     State(state): State<AppState>,
     ctx: TeamCtx,
@@ -299,16 +281,9 @@ pub async fn delete(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    if let Err(resp) = guard_default_project(&m.name, "归档") {
+    if let Err(resp) = guard_default_project(&m.name, "删除") {
         return resp;
     }
-    if m.archived_at.is_some() {
-        return ok_json(to_dto(m)); // 幂等：已归档原样返回
-    }
-    // QA-DEF-P2-10（owner 定案：删项目不应把会话晾成「未分组」）：归档事务内把
-    // 绑定会话**批量移入团队默认项目**——项目是组织容器，会话跟着团队走（供应商
-    // 是运行时依赖所以 P2-09 走显式重选，两者出路不同各有道理）；默认项目缺失时
-    // 按 authz/迁移播种同款规则现建（「默认项目」字面量三处一致）。
     let txn = match state.db.conn().begin().await {
         Ok(t) => t,
         Err(e) => return error_response(db_err(e), &new_trace_id()),
@@ -336,18 +311,17 @@ pub async fn delete(
         Ok(r) => r.rows_affected,
         Err(e) => return error_response(db_err(e), &new_trace_id()),
     };
-    let mut am = m.clone().into_active_model();
-    am.archived_at = Set(Some(chrono::Utc::now()));
-    am.updated_at = Set(chrono::Utc::now());
-    let archived = match am.update(&txn).await {
-        Ok(m) => m,
+    match db_entities::projects::Entity::delete_by_id(m.id)
+        .exec(&txn)
+        .await
+    {
+        Ok(_) => {}
         Err(e) => return error_response(db_err(e), &new_trace_id()),
-    };
+    }
     if let Err(e) = txn.commit().await {
         return error_response(db_err(e), &new_trace_id());
     }
     ok_json(serde_json::json!({
-        "project": to_dto(archived),
         "movedSessions": moved,
     }))
 }
@@ -378,7 +352,6 @@ async fn ensure_default_project<C: sea_orm::ConnectionTrait>(
         name: Set(authz::tenant_team::DEFAULT_PROJECT_NAME.into()),
         description: Set(None),
         created_by: Set(actor),
-        archived_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -403,8 +376,8 @@ async fn ensure_default_project<C: sea_orm::ConnectionTrait>(
 }
 
 /// GET /teams/{team}/projects/{id}/bound-sessions（QA-DEF-P2-10）：项目的绑定
-/// 会话清单——归档确认弹窗「影响面展开」数据源。可见性三重过滤与 sessions list
-/// 同源；已归档会话不出（与 sessions list 口径一致）。
+/// 会话清单——删除确认弹窗「影响面展开」数据源。可见性三重过滤与 sessions list
+/// 同源。
 pub async fn list_project_bound_sessions(
     State(state): State<AppState>,
     ctx: TeamCtx,
@@ -436,7 +409,6 @@ pub async fn list_project_bound_sessions(
     let mut q = db_entities::sessions::Entity::find()
         .filter(db_entities::sessions::Column::TeamId.eq(ctx.team_id))
         .filter(db_entities::sessions::Column::ProjectId.eq(m.id))
-        .filter(db_entities::sessions::Column::ArchivedAt.is_null())
         .filter(sea_orm::sea_query::Expr::cust(
             "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
         ))

@@ -12,7 +12,7 @@ use crate::state::AppState;
 
 /// 登录（spec §5.3：只凭全局用户名；停用账号与密码错误同一文案）。
 /// 终态门（批③ QA 格②③收口 P1-A/P2-B）：凭据核验**之后**判定所属租户存活——
-/// 非平台管理员且无存活租户（status=1 且未软删）→ 显式拒绝 4707。判定放在凭据
+/// 非平台管理员且无存活租户（status=1；已删租户行级消失同拒）→ 显式拒绝 4707。判定放在凭据
 /// 核验成功之后（未通过凭据一律 2003，租户终态不前泄——防探测顺序不可倒置）。
 pub async fn login(
     State(state): State<AppState>,
@@ -24,7 +24,6 @@ pub async fn login(
     };
     let user = db_entities::users::Entity::find()
         .filter(db_entities::users::Column::Username.eq(&body.username))
-        .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(state.db.conn())
         .await;
     let Some(user) = user.ok().flatten() else {
@@ -62,9 +61,9 @@ pub struct RefreshBody {
 
 /// refresh（轮换换新对）。终态门（PM 裁定并入，批③格②③续）：与 login 同语义——
 /// refresh token 轮换核验**之后**判定（凭据前不判定，租户终态不前泄）；非平台
-/// 管理员且无存活租户（status=1 且未软删）→ 显式拒绝 4707。身份经新签 access
+/// 管理员且无存活租户（status=1；已删租户行级消失同拒）→ 显式拒绝 4707。身份经新签 access
 /// token 回查 principal（user_id + is_platform_admin 一次取齐；verify_access 自带
-/// 软删/停用即时失效，与本门语义同源）。
+/// 停用即时失效，与本门语义同源；账号删除行级消失自拒）。
 pub async fn refresh(
     State(state): State<AppState>,
     axum::Json(body): axum::Json<RefreshBody>,
@@ -119,7 +118,6 @@ pub async fn me(
     crate::state::Auth(p): crate::state::Auth,
 ) -> axum::response::Response {
     let user = db_entities::users::Entity::find_by_id(p.user_id)
-        .filter(db_entities::users::Column::DeletedAt.is_null())
         .one(state.db.conn())
         .await;
     let Some(user) = user.ok().flatten() else {
@@ -159,7 +157,7 @@ pub async fn me(
             .await
             .ok()
             .flatten();
-        // 终态门（批③ QA 格②③ P1-A/P2-B）：停用/软删租户不出现在 me——me 是前端
+        // 终态门（批③ QA 格②③ P1-A/P2-B）：停用/已删租户不出现在 me——me 是前端
         // 切租器/菜单唯一数据源，停用租户全上下文回显即 QA 格②缺陷形态。
         let Some(tenant) = tenant.filter(authz::tenant_is_alive) else {
             continue;
