@@ -1649,7 +1649,7 @@ async fn builtin_default_tenant_disable_and_delete_rejected() {
         "default archivedAt 未被置值：{json}"
     );
 
-    // 非拒面不受影响：显式恢复（enabled:true）与改名正常放行
+    // 非拒面不受影响：显式恢复（enabled:true）正常放行
     let (status, body) = send(
         &app,
         Method::PATCH,
@@ -1659,7 +1659,9 @@ async fn builtin_default_tenant_disable_and_delete_rejected() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "恢复语义不在拒面：{body}");
-    let (status, _) = send(
+
+    // PM 裁定并入：default 改名入拒面（名称即保护锚，改名会移锚）→ 4706
+    let (status, body) = send(
         &app,
         Method::PATCH,
         &detail_url,
@@ -1667,5 +1669,168 @@ async fn builtin_default_tenant_disable_and_delete_rejected() {
         Some(serde_json::json!({ "name": "default" })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "改名不在拒面：{body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "default 改名拒绝 400：{body}"
+    );
+    assert_eq!(body["code"], 4706, "4706 BUILTIN_TENANT_PROTECTED：{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("不可改名"),
+        "拒绝文案点名改名：{body}"
+    );
+}
+
+/// PM 裁定并入（批③格②③续）：refresh 终态门与 login 同语义——唯一租户停用/
+/// 软删的用户 refresh 换新 → 400 4707 显式拒绝；恢复后回通路（200），平台管理员
+/// 不受终态门约束（对照面）。
+#[tokio::test]
+async fn refresh_gated_for_dead_tenant_user() {
+    let org = http_api::test_support::minimal_org().await;
+    let app = http_api::build_router(org.state.clone());
+    let t = signed_access_token(org.admin_user);
+    // 建靶租户 + 首管理员，登录拿 refresh token（存活期成功——与 login 门同链）
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/platform/tenants",
+        Some(&t),
+        Some(serde_json::json!({
+            "name": "rf-target",
+            "adminUsername": "rf-member",
+            "adminPassword": "pw-rf-123"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "建靶租户 200：{json}");
+    let tid = json["data"]["id"].as_str().unwrap_or_default().to_string();
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(serde_json::json!({ "username": "rf-member", "password": "pw-rf-123" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "登录 200：{json}");
+    let rt = json["data"]["refreshToken"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!rt.is_empty(), "登录应签发 refreshToken：{json}");
+
+    // 停用 → refresh 显式拒绝 4707（新对签发成功但终态门拦截——与 login 同语义）
+    let (status, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/platform/tenants/{tid}"),
+        Some(&t),
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "停用 200");
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/auth/refresh",
+        None,
+        Some(serde_json::json!({ "refreshToken": rt })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "停用后 refresh 拒绝 400：{body}"
+    );
+    assert_eq!(
+        body["code"], 4707,
+        "refresh 终态门 4707 TENANT_INACTIVE：{body}"
+    );
+
+    // 恢复 → 重新登录（被拒那笔 refresh 已轮换烧掉旧 token——轮换先于终态门，
+    // 客户端须重登）→ refresh 回通路（对照：存活租户成员续期不受影响）
+    let (status, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/platform/tenants/{tid}"),
+        Some(&t),
+        Some(serde_json::json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "恢复 200");
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(serde_json::json!({ "username": "rf-member", "password": "pw-rf-123" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "恢复后重登 200：{json}");
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/auth/refresh",
+        None,
+        Some(serde_json::json!({ "refreshToken": json["data"]["refreshToken"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "存活租户成员 refresh 200：{body}");
+    let rt = body["data"]["refreshToken"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // 软删 → 同拒（rotated 后的 refresh token 在手，删除后换新被终态门拦截）
+    let (status, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/platform/tenants/{tid}"),
+        Some(&t),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "软删 200");
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/auth/refresh",
+        None,
+        Some(serde_json::json!({ "refreshToken": rt })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "软删后 refresh 拒绝 400：{body}"
+    );
+    assert_eq!(
+        body["code"], 4707,
+        "refresh 终态门 4707 TENANT_INACTIVE：{body}"
+    );
+
+    // 对照面：平台管理员 refresh 不受终态门约束
+    let (status, json) = send(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(serde_json::json!({ "username": "tester", "password": "pw123456" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin 登录 200：{json}");
+    let admin_rt = json["data"]["refreshToken"].as_str().unwrap_or_default();
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/auth/refresh",
+        None,
+        Some(serde_json::json!({ "refreshToken": admin_rt })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "平台管理员 refresh 200：{body}");
+    assert_eq!(body["code"], 0, "对照面 code:0：{body}");
 }

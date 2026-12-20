@@ -331,6 +331,14 @@ pub async fn patch_tenant(
             "内置 default 租户不可停用".into(),
         ));
     }
+    // 内置租户边界（PM 裁定并入）：default 改名显式拒绝——名称即保护锚
+    // （BUILTIN_TENANT_NAME），改名会移锚使停用/删除保护失效，故同列拒面。
+    if body.name.is_some() && row.name == authz::tenant_team::BUILTIN_TENANT_NAME {
+        return org_err(util::AppError::Org(
+            util::error::ErrorCode::BUILTIN_TENANT_PROTECTED,
+            "内置 default 租户不可改名".into(),
+        ));
+    }
     let mut am = db_entities::tenants::ActiveModel {
         id: sea_orm::Set(row.id),
         ..Default::default()

@@ -60,19 +60,44 @@ pub struct RefreshBody {
     pub refresh_token: String,
 }
 
+/// refresh（轮换换新对）。终态门（PM 裁定并入，批③格②③续）：与 login 同语义——
+/// refresh token 轮换核验**之后**判定（凭据前不判定，租户终态不前泄）；非平台
+/// 管理员且无存活租户（status=1 且未软删）→ 显式拒绝 4707。身份经新签 access
+/// token 回查 principal（user_id + is_platform_admin 一次取齐；verify_access 自带
+/// 软删/停用即时失效，与本门语义同源）。
 pub async fn refresh(
     State(state): State<AppState>,
     axum::Json(body): axum::Json<RefreshBody>,
 ) -> axum::response::Response {
-    match state.auth.refresh(&body.refresh_token).await {
-        Ok(sess) => crate::envelope::ok_json(wire::dto::TokenPair {
-            access_token: sess.access_token,
-            refresh_token: sess.refresh_token,
-            token_type: sess.token_type.to_string(),
-            expires_in: sess.expires_in,
-        }),
-        Err(e) => auth_error_response(e),
+    let sess = match state.auth.refresh(&body.refresh_token).await {
+        Ok(s) => s,
+        Err(e) => return auth_error_response(e),
+    };
+    let principal = match state.auth.verify_access(&sess.access_token).await {
+        Ok(p) => p,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    if !principal.is_platform_admin {
+        match state.tenant_team.has_alive_tenancy(principal.user_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error_response(
+                    util::AppError::Org(
+                        util::error::ErrorCode::TENANT_INACTIVE,
+                        "所属租户已停用或已删除，无法登录".into(),
+                    ),
+                    &new_trace_id(),
+                );
+            }
+            Err(e) => return error_response(e, &new_trace_id()),
+        }
     }
+    crate::envelope::ok_json(wire::dto::TokenPair {
+        access_token: sess.access_token,
+        refresh_token: sess.refresh_token,
+        token_type: sess.token_type.to_string(),
+        expires_in: sess.expires_in,
+    })
 }
 
 pub async fn logout(
