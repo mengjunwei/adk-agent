@@ -1,5 +1,12 @@
 //! 硬删裁定迁移（2026-12-20 owner 裁定：全平台所有删除一律硬删，软删机制退役）。
-//! 单笔迁移四段：
+//! 单笔迁移五段（数据态安全——真实库含历史漂移行，E2E 部署实锤后的修订）：
+//! ⓪ 历史孤儿行清：父行早已不存在的子行（FK 强制开启前时代漂移——如租户行已被
+//!    删而 teams/projects 仍存、属主用户行已被删而 sessions 仍存）按「派生数据不
+//!    独立存活」的硬删口径清出。**必须先于 ①**：① 重建后的 foreign_key_check
+//!    fail-closed 守卫会在带孤儿数据的真实库上拦停（E2E drill 实锤 33 行违例：
+//!    teams×15 / projects×17 / sessions×1）。全部子行删除 + 悬空 fork 指针切割，
+//!    方言中性；孤儿集谓词用「IN 孤儿父集 ∪ NOT IN 存活父集」双臂（父行缺失与
+//!    父行自身是待清孤儿两态都覆盖）。
 //! ① 归属外键退役：teams.created_by / projects.created_by / grants.created_by /
 //!    llm_providers.owner_user_id / mcp_servers.owner_user_id / skills.owner_user_id
 //!    六处 → users 的 Restrict FK 退役——列保留（溯源语义），对齐
@@ -8,6 +15,10 @@
 //! ② 存量软删行硬清：users.deleted_at 非空账号（派生链：会话+事件+租约+审批等待+
 //!    投递+子代理派生+授权关系，用户行删除后 FK 级联收尾）→ tenants.archived_at
 //!    非空租户（归属链全清：成员/团队/项目/会话/角色/资源/board 族，子表先行）。
+//!    rebuild 表的 SELECT 逐列 1:1 映射（源列全 NOT NULL 或有 DEFAULT，无
+//!    COALESCE 回填面）；UNIQUE 键（uq_teams_tenant_name / uq_projects_team_name /
+//!    uq_grants_full / uq_mcp_servers_team_slug / uq_skills_team_slug）源表既有
+//!    同键约束——重复行不可能存在，无需预去重。
 //! ③ 软删列退役：tenants.archived_at、projects.archived_at、sessions.archived_at、
 //!    users.deleted_at、users.deleted_username 五列 DROP。teams.archived_at **保留**
 //!    （团队归档/恢复是类停用特性，非删除语义）。users.username 列保留 nullable
@@ -29,6 +40,11 @@ pub struct Migration;
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let backend = manager.get_database_backend();
+
+        // ⓪ 历史孤儿行清（先于 ① 的 rebuild+check：孤儿数据会让 foreign_key_check
+        //    fail-closed 拦停部署——E2E drill 实锤）。全段子行删除 + 指针切割，
+        //    不删任何父行，FK ON/OFF 均安全；方言中性。
+        exec(manager, orphan_sweep_sql()).await?;
 
         // ① 归属 FK 退役（先于存量硬清：软删用户可能持有 teams/projects 创建者行，
         //    Restrict 不退役则 DELETE FROM users 被阻）
@@ -447,6 +463,129 @@ async fn relax_attribution_fks_sqlite(manager: &SchemaManager<'_>) -> Result<(),
         )));
     }
     Ok(())
+}
+
+// ---------- ⓪ 历史孤儿行清（父行不存在的漂移子行；FK 强制开启前时代遗留） ----------
+
+/// 孤儿清刷（子行删除 + 指针切割；方言中性，`NOT IN` 子查询列全为 NOT NULL 主键
+/// ——无 NULL 三值逻辑陷阱；孤儿集谓词双臂 = 父行缺失 ∪ 父行自身是待清孤儿）。
+/// 只删子行不删任何父行，先于 ① 的 rebuild+check 与 ② 的软删硬清。
+fn orphan_sweep_sql() -> String {
+    const ORPHAN_TEAMS: &str =
+        "SELECT id FROM teams WHERE tenant_id NOT IN (SELECT id FROM tenants)";
+    const ORPHAN_ROLES: &str =
+        "SELECT id FROM roles WHERE tenant_id NOT IN (SELECT id FROM tenants)";
+    const ORPHAN_PROJECTS: &str = "SELECT id FROM projects WHERE tenant_id NOT IN (SELECT id FROM tenants) \
+     OR team_id NOT IN (SELECT id FROM teams) OR team_id IN (SELECT id FROM teams WHERE tenant_id NOT IN (SELECT id FROM tenants))";
+    const ORPHAN_SESSIONS: &str = "SELECT id FROM sessions WHERE team_id NOT IN (SELECT id FROM teams) \
+     OR team_id IN (SELECT id FROM teams WHERE tenant_id NOT IN (SELECT id FROM tenants)) \
+     OR project_id NOT IN (SELECT id FROM projects) \
+     OR project_id IN (SELECT id FROM projects WHERE tenant_id NOT IN (SELECT id FROM tenants) \
+     OR team_id NOT IN (SELECT id FROM teams) OR team_id IN (SELECT id FROM teams WHERE tenant_id NOT IN (SELECT id FROM tenants))) \
+     OR owner_user_id NOT IN (SELECT id FROM users)";
+    let mut sql = String::new();
+    let mut stmt = |s: &str| {
+        sql.push_str(s);
+        sql.push(';');
+    };
+
+    // 派生面清刷谓词：会话已消失 ∪ 会话本体是待清孤儿（两态都清——无 FK 表不级联）
+    let derived_missing =
+        format!("session_id NOT IN (SELECT id FROM sessions) OR session_id IN ({ORPHAN_SESSIONS})");
+
+    // 会话派生面（无 FK/豁免②——不级联，显式先清）
+    stmt(&format!(
+        "DELETE FROM session_events WHERE {derived_missing}"
+    ));
+    stmt(&format!(
+        "DELETE FROM session_assignments WHERE {derived_missing}"
+    ));
+    stmt(&format!(
+        "DELETE FROM approval_pending WHERE {derived_missing}"
+    ));
+    stmt(&format!(
+        "DELETE FROM pending_injections WHERE {derived_missing}"
+    ));
+    stmt(&format!(
+        "DELETE FROM subagent_launches WHERE parent_session_id NOT IN (SELECT id FROM sessions) \
+     OR parent_session_id IN ({ORPHAN_SESSIONS}) OR tenant_id NOT IN (SELECT id FROM tenants)"
+    ));
+    stmt(&format!("DELETE FROM goals WHERE {derived_missing}"));
+    // 会话孤儿的 fork 子指针切割（悬空源 + 即将删除的孤儿源两臂——fk_sessions_fork_src
+    // Restrict 前置解除；切割谓词与下方会话本体删除谓词同构）
+    stmt(
+        "UPDATE sessions SET fork_session_id = NULL WHERE fork_session_id IS NOT NULL \
+     AND (fork_session_id NOT IN (SELECT id FROM sessions) \
+     OR fork_session_id IN (SELECT id FROM sessions WHERE team_id NOT IN (SELECT id FROM teams) \
+     OR team_id IN (SELECT id FROM teams WHERE tenant_id NOT IN (SELECT id FROM tenants)) \
+     OR project_id NOT IN (SELECT id FROM projects) \
+     OR project_id IN (SELECT id FROM projects WHERE tenant_id NOT IN (SELECT id FROM tenants) \
+     OR team_id NOT IN (SELECT id FROM teams) OR team_id IN (SELECT id FROM teams WHERE tenant_id NOT IN (SELECT id FROM tenants))) \
+     OR owner_user_id NOT IN (SELECT id FROM users)))",
+    );
+    // 附件：悬空会话挂点置 NULL（行保留，owner 面 GC 兜底）；属主已消失的行删除
+    stmt(
+        "UPDATE attachments SET session_id = NULL WHERE session_id IS NOT NULL \
+     AND session_id NOT IN (SELECT id FROM sessions)",
+    );
+    stmt("DELETE FROM attachments WHERE owner_user_id NOT IN (SELECT id FROM users)");
+    // 用户旁表（FK Cascade 面——历史 FK-OFF 漂移的悬空行显式清）
+    stmt("DELETE FROM api_tokens WHERE user_id NOT IN (SELECT id FROM users)");
+    stmt("DELETE FROM user_identities WHERE user_id NOT IN (SELECT id FROM users)");
+    stmt(
+        "DELETE FROM approval_rules WHERE user_id NOT IN (SELECT id FROM users) \
+     OR tenant_id NOT IN (SELECT id FROM tenants)",
+    );
+    stmt("DELETE FROM shell_rules WHERE tenant_id NOT IN (SELECT id FROM tenants)");
+    // 授权/模型/成员/角色权限/插件（孤儿租户与孤儿团队两臂）
+    stmt("DELETE FROM grants WHERE tenant_id NOT IN (SELECT id FROM tenants)");
+    stmt(
+        "DELETE FROM llm_models WHERE tenant_id NOT IN (SELECT id FROM tenants) \
+     OR provider_id NOT IN (SELECT id FROM llm_providers)",
+    );
+    stmt(&format!(
+        "DELETE FROM role_permissions WHERE role_id NOT IN (SELECT id FROM roles) \
+     OR role_id IN ({ORPHAN_ROLES})"
+    ));
+    stmt(&format!(
+        "DELETE FROM team_members WHERE team_id NOT IN (SELECT id FROM teams) \
+     OR team_id IN ({ORPHAN_TEAMS}) OR user_id NOT IN (SELECT id FROM users) \
+     OR role_id NOT IN (SELECT id FROM roles) OR role_id IN ({ORPHAN_ROLES})"
+    ));
+    stmt(&format!(
+        "DELETE FROM plugins WHERE team_id NOT IN (SELECT id FROM teams) \
+     OR team_id IN ({ORPHAN_TEAMS})"
+    ));
+    // 会话本体（孤儿租户/孤儿团队/孤儿项目/属主消失四臂；goals 随 FK CASCADE，
+    // attachments.session_id SetNull——均已前置显式处理）
+    stmt(&format!(
+        "DELETE FROM sessions WHERE id IN ({ORPHAN_SESSIONS})"
+    ));
+    // 孤儿项目/资源/团队（会话已清，Restrict 不再受阻）
+    stmt(&format!(
+        "DELETE FROM projects WHERE tenant_id NOT IN (SELECT id FROM tenants) \
+     OR team_id NOT IN (SELECT id FROM teams) OR team_id IN ({ORPHAN_TEAMS})"
+    ));
+    stmt(&format!(
+        "DELETE FROM llm_providers WHERE tenant_id NOT IN (SELECT id FROM tenants) \
+     OR team_id NOT IN (SELECT id FROM teams) OR team_id IN ({ORPHAN_TEAMS})"
+    ));
+    stmt(&format!(
+        "DELETE FROM mcp_servers WHERE tenant_id NOT IN (SELECT id FROM tenants) \
+     OR team_id NOT IN (SELECT id FROM teams) OR team_id IN ({ORPHAN_TEAMS})"
+    ));
+    stmt(&format!(
+        "DELETE FROM skills WHERE tenant_id NOT IN (SELECT id FROM tenants) \
+     OR team_id NOT IN (SELECT id FROM teams) OR team_id IN ({ORPHAN_TEAMS})"
+    ));
+    // board 族（孤儿租户）
+    stmt("DELETE FROM board_posts WHERE board_id NOT IN (SELECT board_id FROM boards)");
+    stmt("DELETE FROM board_channels WHERE board_id NOT IN (SELECT board_id FROM boards)");
+    stmt("DELETE FROM boards WHERE tenant_id NOT IN (SELECT id FROM tenants)");
+    // 孤儿角色与孤儿团队本体
+    stmt("DELETE FROM roles WHERE tenant_id NOT IN (SELECT id FROM tenants)");
+    stmt("DELETE FROM teams WHERE tenant_id NOT IN (SELECT id FROM tenants)");
+    sql
 }
 
 // ---------- ② 存量软删行硬清（子表先行；三方言公共子集 SQL） ----------
