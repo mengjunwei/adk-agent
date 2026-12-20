@@ -97,6 +97,20 @@ impl StoreSessionLease {
         format!("session:{session_id}")
     }
 
+    /// 当前有效 guard 的持有者（集群审查 M1/M2 修复——跨节点寻址事实源）：未过期
+    /// guard 的 owner。集群口径 owner 恒为节点 UUID（SessionRouter.assign 的 sticky
+    /// guard 与 run 侧 NodeScopedSessionLease 的 600s 执行 guard 同域）；非 UUID
+    /// owner（solo 用户口径或脏数据）归 None——路由面只认节点身份。None = 全集群
+    /// 无有效 guard。
+    pub async fn holder(&self, session_id: Uuid) -> AppResult<Option<Uuid>> {
+        Ok(self
+            .store
+            .current(&Self::key(session_id))
+            .await
+            .map_err(Self::lease_err)?
+            .and_then(|l| Uuid::parse_str(&l.owner).ok()))
+    }
+
     /// 框架 AdkError → AppError 归一：租约存储面错误统一 Internal，消息携带
     /// 框架 code 便于定位（`lease.invalid_ttl` 等入参错误与存储错误不细分——
     /// 本桥 TTL 恒为调用方常量，错误只可能是存储/连接面）。

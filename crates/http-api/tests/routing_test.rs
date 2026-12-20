@@ -6,6 +6,7 @@ mod common;
 
 use std::sync::Arc;
 
+use agent::SessionLease;
 use common::FakeView;
 use http_api::routing::{ClusterRouter, RoutingDecision, extract_session_id};
 use sea_orm::EntityTrait;
@@ -14,17 +15,22 @@ use sea_orm::Set;
 async fn new_router(
     nodes: Vec<(String, String, u64)>,
     healthy: bool,
-) -> Option<(Arc<ClusterRouter>, Arc<db_core::Database>)> {
+) -> Option<(
+    Arc<ClusterRouter>,
+    Arc<db_core::Database>,
+    agent::StoreSessionLease,
+)> {
     let db = common::setup_db().await?;
     let view = Arc::new(FakeView::with(nodes));
     let transcript = common::transcript_for(&db).await?;
     // 租约桥接（评审 M-1）：SessionRouter 直收 StoreSessionLease 实例（防重入
-    // 门闩在实例字段——裸 InMemoryLeaseStore 不可直传，e93b732 直替后同款）
+    // 门闩在实例字段——裸 InMemoryLeaseStore 不可直传，e93b732 直替后同款）；
+    // 桥接随元组携出——holder 面测试经同一桥接落远端执行 guard
     let lease = agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new()));
     let router = Arc::new(cluster::SessionRouter::new(
         db.clone(),
         view.clone() as Arc<dyn cluster::MembershipView>,
-        lease,
+        lease.clone(),
         Arc::new(transcript),
         "http://10.0.0.9:8080",
         uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000009").ok()?,
@@ -50,6 +56,7 @@ async fn new_router(
             db: db.as_ref().clone(),
         }),
         db,
+        lease,
     ))
 }
 
@@ -182,7 +189,7 @@ fn extract_session_id_parses_and_rejects() {
 
 #[tokio::test]
 async fn local_session_executes() {
-    let Some((svc, _db)) = new_router(
+    let Some((svc, _db, _lease)) = new_router(
         vec![(
             "http://10.0.0.9:8080".into(),
             "01940000-0000-7000-8000-000000000009".into(),
@@ -202,9 +209,37 @@ async fn local_session_executes() {
     );
 }
 
+/// 事件面（GET /events）保持既有 bus 转发语义：远端 sticky 且 bus 健康 → 放行
+/// 本地订阅转发（transcript 共享库 + bus 跨节点可服务）。
 #[tokio::test]
-async fn remote_session_executes_via_bus_when_healthy() {
-    let Some((svc, _db)) = new_router(
+async fn events_remote_executes_via_bus_when_healthy() {
+    let Some((svc, _db, _lease)) = new_router(
+        vec![(
+            "http://10.0.0.1:8080".into(),
+            "01940000-0000-7000-8000-000000000001".into(),
+            0,
+        )],
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    let sid = uuid::Uuid::new_v4();
+    assert_eq!(
+        svc.decide_events(sid).await,
+        RoutingDecision::Execute,
+        "事件面 bus 健康时远端会话放行（既有转发语义保持）"
+    );
+}
+
+/// M1 回归锁：执行面（run/steer/cancel/status/stream）远端 sticky 时**即使 bus
+/// 健康**也必须 307 到 sticky 节点——原「bus 健康 → 放行远端本地执行」使非执行
+/// 节点 steer/cancel 4101/false、run_status 误报无活跃、run_stream 空 EOF
+/// （静默失灵的结构缺口）。
+#[tokio::test]
+async fn run_control_remote_redirects_even_when_bus_healthy() {
+    let Some((svc, _db, _lease)) = new_router(
         vec![(
             "http://10.0.0.1:8080".into(),
             "01940000-0000-7000-8000-000000000001".into(),
@@ -219,14 +254,83 @@ async fn remote_session_executes_via_bus_when_healthy() {
     let sid = uuid::Uuid::new_v4();
     assert_eq!(
         svc.decide(sid).await,
+        RoutingDecision::RedirectTo("http://10.0.0.1:8080".into()),
+        "执行面远端 sticky 一律 307（bus 健康不改变执行面寻址）"
+    );
+}
+
+/// M1/M2 回归锁：执行面寻址事实源 = 会话 guard 持有者（真实执行节点）——run 在
+/// 远端 A 进行中（600s guard）时，即使 sticky 行已过期（>30s 无心跳窗口），decide
+/// 仍必须 307 到 A（而非按失效 sticky 重指派到本节点后本地 4101/EOF）。
+#[tokio::test]
+async fn run_control_follows_lease_holder_over_stale_sticky() {
+    let Some((svc, _db, lease)) = new_router(
+        vec![(
+            "http://10.0.0.1:8080".into(),
+            "01940000-0000-7000-8000-000000000001".into(),
+            0,
+        )],
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    let sid = uuid::Uuid::new_v4();
+    let a_uuid = uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000001")
+        .ok()
+        .unwrap_or_default();
+    // 模拟 run 在 A 执行中（600s 执行 guard；不落 assignment 行——模拟 sticky
+    // 已过期的稳态窗口）
+    let placed = lease
+        .acquire(sid, a_uuid, std::time::Duration::from_secs(600))
+        .await
+        .ok()
+        .flatten();
+    assert!(placed.is_some(), "前置：远端执行 guard 落定");
+    assert_eq!(
+        svc.decide(sid).await,
+        RoutingDecision::RedirectTo("http://10.0.0.1:8080".into()),
+        "guard 持有者即寻址目标（真实执行节点优先于失效 sticky）"
+    );
+}
+
+/// M1 回归锁（本节点分支）：guard 持有者 = 本节点 → Execute（本节点即执行节点，
+/// 本地寻址本来就对）。
+#[tokio::test]
+async fn run_control_local_holder_executes() {
+    let Some((svc, _db, lease)) = new_router(
+        vec![(
+            "http://10.0.0.9:8080".into(),
+            "01940000-0000-7000-8000-000000000009".into(),
+            0,
+        )],
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    let sid = uuid::Uuid::new_v4();
+    let self_uuid = uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000009")
+        .ok()
+        .unwrap_or_default();
+    let placed = lease
+        .acquire(sid, self_uuid, std::time::Duration::from_secs(600))
+        .await
+        .ok()
+        .flatten();
+    assert!(placed.is_some(), "前置：本节点执行 guard 落定");
+    assert_eq!(
+        svc.decide(sid).await,
         RoutingDecision::Execute,
-        "总线健康时远端会话放行（SSE handler 经 bus 订阅转发——main 现状已有）"
+        "本节点持有执行 guard → Execute"
     );
 }
 
 #[tokio::test]
 async fn remote_session_redirects_when_bus_down() {
-    let Some((svc, _db)) = new_router(
+    let Some((svc, _db, _lease)) = new_router(
         vec![(
             "http://10.0.0.1:8080".into(),
             "01940000-0000-7000-8000-000000000001".into(),
@@ -251,7 +355,7 @@ async fn remote_session_redirects_when_bus_down() {
 /// 匿名批量写即一次性残留；这是中间件先于鉴权的放大面闭环）。
 #[tokio::test]
 async fn unauthenticated_run_is_401_and_writes_no_assignment() {
-    let Some((svc, db)) = new_router(
+    let Some((svc, db, _lease)) = new_router(
         vec![(
             "http://10.0.0.1:8080".into(),
             "01940000-0000-7000-8000-000000000001".into(),
@@ -303,7 +407,7 @@ async fn unauthenticated_run_is_401_and_writes_no_assignment() {
 /// 与缺失同语义（与 handler Auth 提取器一致）。
 #[tokio::test]
 async fn invalid_token_run_is_401_and_writes_no_assignment() {
-    let Some((svc, db)) = new_router(
+    let Some((svc, db, _lease)) = new_router(
         vec![(
             "http://10.0.0.1:8080".into(),
             "01940000-0000-7000-8000-000000000001".into(),
@@ -356,7 +460,7 @@ async fn invalid_token_run_is_401_and_writes_no_assignment() {
 /// 且对任意 UUID 零 assignment 落行（无 FK 无回收表的写面收敛到真实会话）。
 #[tokio::test]
 async fn authenticated_missing_session_is_404_and_writes_no_assignment() {
-    let Some((svc, db)) = new_router(
+    let Some((svc, db, _lease)) = new_router(
         vec![(
             "http://10.0.0.1:8080".into(),
             "01940000-0000-7000-8000-000000000001".into(),
@@ -411,7 +515,7 @@ async fn authenticated_missing_session_is_404_and_writes_no_assignment() {
 /// 照常 307 到执行节点（前置门不得破坏既有判定矩阵）；assignment 落行照常。
 #[tokio::test]
 async fn middleware_redirects_sse_request() {
-    let Some((svc, db)) = new_router(
+    let Some((svc, db, _lease)) = new_router(
         vec![(
             "http://10.0.0.1:8080".into(),
             "01940000-0000-7000-8000-000000000001".into(),
