@@ -34,7 +34,9 @@ export function TenantsPage() {
   const [renamingBusy, setRenamingBusy] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
   const [removing, setRemoving] = useState<TenantDto | null>(null);
-  const [removingBusy, setRemovingBusy] = useState(false);
+  // 删除在途行锚（按行隔离，不全局锁；D 件 SessionsPage 同形缺陷同笔修法）：
+  // confirmLoading 只对被删行生效；busy 清除收口 finally（成功/失败/超时三路都清）
+  const [removingBusyId, setRemovingBusyId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
   const load = useCallback(() => {
@@ -205,7 +207,7 @@ export function TenantsPage() {
 
   const confirmRemove = async () => {
     if (!removing) return;
-    setRemovingBusy(true);
+    setRemovingBusyId(removing.id);
     try {
       await client.deleteTenant(removing.id);
       msg.success(`租户「${removing.name}」已删除（软删，数据保留可审计）`);
@@ -213,7 +215,8 @@ export function TenantsPage() {
       load();
     } catch (e: unknown) {
       msg.error(e instanceof Error ? e.message : '删除租户失败');
-      setRemovingBusy(false);
+    } finally {
+      setRemovingBusyId(null);
     }
   };
 
@@ -344,14 +347,15 @@ export function TenantsPage() {
         </Form>
       </Modal>
 
-      {/* 软删确认（archived_at 置当前——恢复 V1 无端点，警示明确） */}
+      {/* 软删确认（archived_at 置当前——恢复 V1 无端点，警示明确；confirmLoading
+          按行锚定 removingBusyId，陈旧 busy 不锁下一行确认钮） */}
       <Modal
         open={removing != null}
         title="删除租户"
         okText="确认删除"
         cancelText="取消"
         okButtonProps={{ danger: true }}
-        confirmLoading={removingBusy}
+        confirmLoading={removingBusyId === (removing?.id ?? null)}
         onOk={() => void confirmRemove()}
         onCancel={() => setRemoving(null)}
       >

@@ -148,6 +148,65 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
     await waitFor(() => expect(screen.getByText('暂无租户')).toBeInTheDocument());
   });
 
+  it('连续删除：第一笔成功复位 pending → 第二行确认钮可点可成（D 件同形回归锚）', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    const deleteTenant = vi.fn().mockResolvedValue(undefined);
+    const rows = [
+      { id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+      { id: 't-b', name: '租户乙', createdAt: '2026-12-19T09:00:00Z', status: 1, archivedAt: null },
+    ];
+    const listTenants = vi.fn().mockResolvedValue(rows);
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: { listTenants, deleteTenant },
+    });
+    await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
+    // 第一笔：删 t-a 成功
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteTenant).toHaveBeenCalledWith('t-a'));
+    // 成功路已关弹窗（busy 经 finally 复位；antd 关闭态保 DOM 断 hidden 语义）
+    await waitFor(() => expect(screen.getByText(/当前版本不支持恢复/)).not.toBeVisible());
+    // 第二笔：删 t-b——确认钮必须立即可点（不复现卡死）
+    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[1]!);
+    const confirmBtn = screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(false);
+    await userEvent.click(confirmBtn);
+    await waitFor(() => expect(deleteTenant).toHaveBeenCalledWith('t-b'));
+  });
+
+  it('删除失败重试：第一笔 reject 复位确认钮 → 第二笔可发（失败路不卡死后续）', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    let deleteCalls = 0;
+    const deleteTenant = vi.fn().mockImplementation(() => {
+      deleteCalls += 1;
+      if (deleteCalls === 1) return Promise.reject(orgError(4701, '删除租户失败'));
+      return Promise.resolve(undefined);
+    });
+    const listTenants = vi.fn().mockResolvedValue([
+      { id: 't-a', name: '租户甲', createdAt: '2026-12-19T08:00:00Z', status: 1, archivedAt: null },
+    ]);
+    renderPage(<TenantsPage />, {
+      path: '/platform/tenants',
+      route: '/platform/tenants',
+      client: { listTenants, deleteTenant },
+    });
+    await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
+    await userEvent.click(screen.getByRole('button', { name: '删除' }));
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteCalls).toBe(1));
+    // 失败路：弹窗保持打开，busy 经 finally 复位——确认钮恢复可点（重试入口）
+    await waitFor(() => {
+      const btn = screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteCalls).toBe(2));
+    // 第二笔成功：弹窗关闭
+    await waitFor(() => expect(screen.getByText(/当前版本不支持恢复/)).not.toBeVisible());
+  });
+
   it('无 tenant:manage 码：行操作列不渲染（只读形态）', async () => {
     await setupMe(makeMeFixture({ isPlatformAdmin: false, tenantPerms: [] }));
     renderPage(<TenantsPage />, {
