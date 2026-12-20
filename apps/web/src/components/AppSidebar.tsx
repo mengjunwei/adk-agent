@@ -34,6 +34,16 @@ function MenuIcon({ menuKey }: { menuKey: string }) {
     strokeLinejoin: 'round' as const,
     'aria-hidden': true,
   };
+  if (menuKey === 'capabilities') {
+    // 能力管理（Skill/MCP/插件三合一）：箱体（cortex Package 同母题线性化）
+    return (
+      <svg {...common}>
+        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+        <path d="M3.27 6.96 12 12.01l8.73-5.05" />
+        <path d="M12 22.08V12" />
+      </svg>
+    );
+  }
   if (menuKey === 'sessionsList') {
     // 会话：对话气泡（聚合列表入口——菜单项此前从不渲染，专用图形随可见性修复补齐）
     return (

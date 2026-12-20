@@ -12,6 +12,8 @@ export interface MenuNode {
   /** 路由模板：:tenantId / :teamId 占位由 visibleMenus 按当前上下文替换 */
   path?: string;
   perm: string;
+  /** 任一命中即可见（cortex 合并入口 perm 数组同款语义）；缺省按 perm 单码判定 */
+  permAny?: string[];
   scope: MenuScope;
   children?: MenuNode[];
   /**
@@ -41,16 +43,26 @@ export const MENUS: MenuNode[] = [
   { key: 'schedules', label: '定时任务', path: '/tenants/:tenantId/schedules', perm: 'scheduler:manage', scope: 'tenant' },
   // 团队域（当前团队合并权限码）
   { key: 'teamMembers', label: '团队成员', path: '/teams/:teamId/members', perm: 'menu:team_members', scope: 'team' },
-  // FE2：skill/MCP 管理页——目录无专属 menu 码（30 码目录），可见性 = 列表可读码
-  // （skill:read / mcp:read，spec §4.1 列表与单查 *:read 的入口语义自然延伸）
-  { key: 'skills', label: 'Skill 管理', path: '/teams/:teamId/skills', perm: 'skill:read', scope: 'team' },
-  { key: 'mcpServers', label: 'MCP 管理', path: '/teams/:teamId/mcp-servers', perm: 'mcp:read', scope: 'team' },
+  // FE2：skill/MCP + W-NEW-13 插件三页并一入口（cortex 形态借面：单页聚合 tab——
+  // /teams/:teamId/capabilities 内嵌原三页，旧三路由 redirect 保深链）。permAny=
+  // 任一命中即见入口（cortex route perm 数组同款）；页内 tab 无码者由各页自身
+  // 接口 fail-closed 兜底。代表 perm 取 skill:read（注册表形状断言锚）
+  {
+    key: 'capabilities',
+    label: '能力管理',
+    path: '/teams/:teamId/capabilities',
+    perm: 'skill:read',
+    permAny: ['skill:read', 'mcp:read', 'skill:manage'],
+    scope: 'team',
+  },
   { key: 'providers', label: '模型供应商', path: '/teams/:teamId/providers', perm: 'provider:read', scope: 'team' },
-  // W-NEW-13 插件管理——后端五端点门控全复用 SKILL_MANAGE（无独立 plugin 码），
-  // 入口可见性对齐列表门控 skill:manage（只持 read 的用户列表 403，不给入口）
-  { key: 'plugins', label: '插件管理', path: '/teams/:teamId/plugins', perm: 'skill:manage', scope: 'team' },
   { key: 'projects', label: '项目管理', path: '/teams/:teamId/projects', perm: 'menu:projects', scope: 'team' },
 ];
+
+/** 节点判定码集：permAny 任一命中语义（缺省回落 [perm] 单码）。 */
+function codesOf(node: MenuNode): ReadonlyArray<string> {
+  return node.permAny ?? [node.perm];
+}
 
 function tenantPermsOf(me: Me | null, tenantId: string | null): ReadonlySet<string> {
   if (me == null || tenantId == null) return new Set();
@@ -83,9 +95,9 @@ export function visibleMenus(me: Me | null, tenantId: string | null, teamId: str
               // 码源未下发（teams/tenants 均空）不设闸——usePerm().can 同款
               // fail-open，后端端点强制兜底（cortex 模式 6）
               me?.isPlatformAdmin === true ||
-              (me?.teams.some((t) => t.perms.includes(node.perm)) ?? false) ||
+              (me?.teams.some((t) => codesOf(node).some((c) => t.perms.includes(c))) ?? false) ||
               (me != null && me.teams.length === 0 && me.tenants.length === 0)
-            : teamPerms.has(node.perm);
+            : codesOf(node).some((c) => teamPerms.has(c));
     if (!ok) return [];
     const path = node.path
       ?.replace(':tenantId', tenantId ?? '')

@@ -97,6 +97,16 @@ describe('AppSidebar（会话区退役精简版）', () => {
     expect(screen.getAllByText('资源管理').length).toBeGreaterThan(0);
   });
 
+  it('能力管理三合一（cortex 形态借面）：单入口在，Skill/MCP/插件三入口不再单列', async () => {
+    await setupMe(makeMeFixture({ teamPerms: ['session:create', 'menu:sessions', 'skill:manage'] }));
+    renderSidebar();
+    const entry = screen.getByText('能力管理');
+    expect(entry.closest('a')).toHaveAttribute('href', '/teams/tm-1/capabilities');
+    expect(screen.queryByText('Skill 管理')).not.toBeInTheDocument();
+    expect(screen.queryByText('MCP 管理')).not.toBeInTheDocument();
+    expect(screen.queryByText('插件管理')).not.toBeInTheDocument();
+  });
+
   it('页脚账户入口：点击跳账户页（批5-3 清理后唯一账户入口）', async () => {
     await setupMe(makeMeFixture({ teamPerms: ['session:create'] }));
     renderSidebar();

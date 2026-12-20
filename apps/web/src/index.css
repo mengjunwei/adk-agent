@@ -1002,6 +1002,17 @@ html[data-theme='dark'] ::-webkit-scrollbar-thumb:hover {
   );
   pointer-events: none;
 }
+
+/* 能力管理聚合页 tab 条（Skill/MCP/插件三合一，cortex 形态借面）：main-header 同语言底 */
+.cap-tabs {
+  flex-shrink: 0;
+  padding: 4px 16px 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-overlay);
+}
+.cap-tabs .ant-tabs-tab {
+  padding: 10px 4px;
+}
 /* 页面标题指示：方块刻度（无辉光） */
 .title-accent {
   width: 4px;

@@ -35,11 +35,11 @@ function makeMe(overrides: {
 }
 
 describe('menus 注册表', () => {
-  it('管理入口全部声明权限码与作用域（三缺页后 13 项）', () => {
-    expect(MENUS).toHaveLength(15);
+  it('管理入口全部声明权限码与作用域（Skill/MCP/插件三合一后 13 项）', () => {
+    expect(MENUS).toHaveLength(13);
     for (const node of MENUS) {
-      // menu 码为常态；FE2 skill/MCP 两页可见性 = 列表可读资源码（skill:read / mcp:read）；
-      // 规则页可见性 = rules:manage（列表门控即 RULES_MANAGE，无 rules:read 码）
+      // menu 码为常态；FE2 skill/MCP + 能力聚合入口可见性 = 列表可读资源码
+      // （skill:read / mcp:read / skill:manage，规则页同 rules:manage 口径）
       expect(node.perm.startsWith('menu:') || node.perm.endsWith(':read') || node.perm.endsWith(':manage')).toBe(true);
       expect(['platform', 'tenant', 'team']).toContain(node.scope);
       expect(node.path).toBeTruthy();
@@ -112,5 +112,24 @@ describe('visible_menus_aggregate_session_entry（终验缺陷修复：会话入
   it('码源已下发（有租户）但零团队归属 → 「会话」不可见（无可列团队，负例）', () => {
     const zeroTeams = visibleMenus(makeMe({ withTeam: false, tenantPerms: ['menu:teams'] }), 't-1', null);
     expect(zeroTeams.map((m) => m.key)).not.toContain('sessionsList');
+  });
+});
+
+describe('visible_menus_perm_any（能力管理三合一：任一命中语义）', () => {
+  it('持任一码（skill:read / mcp:read / skill:manage）即见「能力管理」且占位替换', () => {
+    for (const code of ['skill:read', 'mcp:read', 'skill:manage']) {
+      const granted = visibleMenus(makeMe({ teamPerms: [code] }), 't-1', 'tm-1');
+      const cap = granted.find((m) => m.key === 'capabilities');
+      expect(cap, `持 ${code} 应见入口`).toBeDefined();
+      expect(cap?.path).toBe('/teams/tm-1/capabilities');
+    }
+  });
+
+  it('三码皆无 → 「能力管理」隐藏（Skill/MCP/插件三入口不再单列）', () => {
+    const denied = visibleMenus(makeMe({ teamPerms: ['session:create', 'provider:read'] }), 't-1', 'tm-1');
+    expect(denied.map((m) => m.key)).not.toContain('capabilities');
+    expect(denied.map((m) => m.key)).not.toContain('skills');
+    expect(denied.map((m) => m.key)).not.toContain('mcpServers');
+    expect(denied.map((m) => m.key)).not.toContain('plugins');
   });
 });

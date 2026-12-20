@@ -16,10 +16,8 @@ import { AuditLogsPage } from '@/pages/tenant/AuditLogsPage';
 import { RulesPage } from '@/pages/tenant/RulesPage';
 import { SchedulesPage } from '@/pages/tenant/SchedulesPage';
 import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
-import { SkillsPage } from '@/pages/team/SkillsPage';
-import { McpServersPage } from '@/pages/team/McpServersPage';
+import { CapabilitiesPage, CapabilitiesRedirect } from '@/pages/team/CapabilitiesPage';
 import { ProvidersPage } from '@/pages/team/ProvidersPage';
-import { PluginsPage } from '@/pages/team/PluginsPage';
 import { ProjectsPage } from '@/pages/team/ProjectsPage';
 import { AppShell } from '@/components/AppShell';
 
@@ -115,36 +113,19 @@ export function AppRouter() {
               </RequirePermRoute>
             }
           />
-          {/* FE2：skill / MCP 管理（团队强绑定；可见性 = 列表可读码，写操作页内再按 manage 码门控） */}
-          <Route
-            path="/teams/:teamId/skills"
-            element={
-              <RequirePerm code="skill:read" scope="team">
-                <SkillsPage />
-              </RequirePerm>
-            }
-          />
-          <Route
-            path="/teams/:teamId/mcp-servers"
-            element={
-              <RequirePerm code="mcp:read" scope="team">
-                <McpServersPage />
-              </RequirePerm>
-            }
-          />
+          {/* 能力管理（Skill/MCP/插件三合一——cortex 形态借面：单页聚合 tab 内嵌原三页）：
+              入页门控=permAny 任一命中（skill:read ∨ mcp:read ∨ skill:manage，页内自闸
+              ForbiddenPage），tab 无码者由各页自身接口 fail-closed 兜底；旧三路由 redirect
+              保深链（站内外旧链接不断，/skills 无 query 落默认首 tab） */}
+          <Route path="/teams/:teamId/capabilities" element={<CapabilitiesPage />} />
+          <Route path="/teams/:teamId/skills" element={<CapabilitiesRedirect tab="skills" />} />
+          <Route path="/teams/:teamId/mcp-servers" element={<CapabilitiesRedirect tab="mcp" />} />
+          <Route path="/teams/:teamId/plugins" element={<CapabilitiesRedirect tab="plugins" />} />
           <Route
             path="/teams/:teamId/providers"
             element={
               <RequirePerm code="provider:read" scope="team">
                 <ProvidersPage />
-              </RequirePerm>
-            }
-          />
-          <Route
-            path="/teams/:teamId/plugins"
-            element={
-              <RequirePerm code="skill:manage" scope="team">
-                <PluginsPage />
               </RequirePerm>
             }
           />
