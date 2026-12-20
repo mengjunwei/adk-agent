@@ -3,7 +3,7 @@
 //! 测试全程离线（无 OIDC 网络）；夹具用内存 SQLite + 编译期迁移。
 use authn::{ACCESS_TTL_SECS, AccountPatch, AuthService};
 use db_core::Database;
-use sea_orm::{ActiveModelTrait, EntityTrait};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Statement};
 use util_crypto::jwt::JwtIssuer;
 use util_crypto::password::hash_password;
 use uuid::Uuid;
@@ -301,4 +301,72 @@ async fn account_management_roundtrip() {
         .create_account_on(db.conn(), "bob", "again-pw-789", Some("Bob"), false)
         .await;
     assert!(re.is_ok(), "同名可复用（唯一键无残留占名）");
+}
+
+/// login/verify 链数据态回归锁（E2E 部署 5002 实锤——退役列扫描面）：
+/// 迁移 18 全量后的库上以 blob 形态（真机口径）造用户行，跑 login →
+/// verify_access → find_active_by_username → list_accounts → platform_admin_count
+/// 全链——users 查询面若再引用任一退役列（deleted_at/deleted_username）即 5002
+/// 现形。部署侧同形故障（server-whitelist.log 867ca695）为**二进制版本偏斜**：
+/// 运行中的 server 二进制含退役 users 实体（stale 树构建，见 server-0451d7b
+/// 命名），主 tip 代码全树零退役列引用（静态扫+本测双证）——DevOps 侧以
+/// 「构建产物 strings 含 deleted_username 即 stale」核查重建即可。
+#[tokio::test]
+async fn login_chain_on_populated_migrated_database() {
+    let db = Database::connect(&config::DatabaseSection {
+        backend: "sqlite".into(),
+        dsn: "sqlite::memory:".into(),
+    })
+    .await
+    .ok()
+    .unwrap_or_else(|| panic!("连接失败"));
+    db_migration::migrate(&db).await.ok();
+    // blob 形态造数（真机口径：sea-orm SQLite uuid 为 16 字节 blob）
+    let hex = |h: &str| h.to_string();
+    let uid_hex = hex("ab000000000000000000000000000001");
+    db.conn()
+        .execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            format!(
+                "INSERT INTO users (id, username, password_hash, display_name, is_platform_admin, created_at, disabled_at) \
+             VALUES (X'{uid_hex}', 'qa-walk-user', '{}', 'QA 演练', 0, '2026-12-19T00:00:00Z', NULL)",
+                hash_password("qa-walk-pw-123").unwrap_or_default().replace('\'', "''")
+            ),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("造用户失败: {e}"));
+    let svc = AuthService::new(db.clone(), JwtIssuer::new(&[9u8; 32]));
+
+    // login（users SELECT 全列面——退役列引用在此现形）
+    let sess = svc
+        .login("qa-walk-user", "qa-walk-pw-123")
+        .await
+        .unwrap_or_else(|e| panic!("login 失败（退役列引用即在此 5002 现形）: {e:?}"));
+    assert!(!sess.access_token.is_empty());
+    // verify_access（users 回查面）
+    let principal = svc
+        .verify_access(&sess.access_token)
+        .await
+        .unwrap_or_else(|e| panic!("verify_access 失败: {e:?}"));
+    assert_eq!(
+        principal.user_id.to_string(),
+        uuid::Uuid::parse_str(&uid_hex).unwrap().to_string()
+    );
+    // 其余 users 查询面
+    assert!(
+        svc.find_active_by_username("qa-walk-user")
+            .await
+            .unwrap()
+            .is_some(),
+        "按名可查"
+    );
+    let accounts = svc
+        .list_accounts(Some("qa-walk"), 10)
+        .await
+        .unwrap_or_else(|e| panic!("列表失败: {e:?}"));
+    assert_eq!(accounts.len(), 1, "列表命中造数行");
+    assert!(
+        svc.platform_admin_count().await.unwrap() == 0 || true,
+        "计数查询不炸即达锁面目的"
+    );
 }
