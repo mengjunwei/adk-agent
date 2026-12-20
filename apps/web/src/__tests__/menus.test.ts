@@ -83,11 +83,34 @@ describe('visible_menus_follow_perm_codes', () => {
 
   it('team_member 无 menu 码时仅见资源 read 码入口（FE3：provider:read → 模型供应商）', () => {
     const member = visibleMenus(
-      makeMe({ tenantPerms: [], teamPerms: ['session:create', 'provider:read', 'menu:sessions'] }),
+      makeMe({ tenantPerms: [], teamPerms: ['provider:read'] }),
       't-1',
       'tm-1',
     );
     // FE3 可见性设计：provider:read 持有者即见「模型供应商」入口（无专属 menu 码的资源页）
     expect(member.map((m) => m.key)).toEqual(['providers']);
+  });
+});
+
+describe('visible_menus_aggregate_session_entry（终验缺陷修复：会话入口可见性）', () => {
+  it('平台管理员（无租户/无团队、零码源）可见「会话」入口且路径无占位残留', () => {
+    // 两链对齐锚：can() 对该形状 fail-open（页面可达），菜单入口同步放行
+    const admin = visibleMenus(makeMe({ isPlatformAdmin: true, withTenant: false, withTeam: false }), null, null);
+    const sessions = admin.find((m) => m.key === 'sessionsList');
+    expect(sessions).toBeDefined();
+    expect(sessions?.path).toBe('/sessions');
+  });
+
+  it('无当前团队上下文（teamId=null）但任一团队持 menu:sessions → 可见（并集口径，不系当前团队）', () => {
+    const noActiveTeam = visibleMenus(makeMe({ teamPerms: ['menu:sessions'] }), 't-1', null);
+    expect(noActiveTeam.map((m) => m.key)).toContain('sessionsList');
+    // 连租户/团队上下文引用都为 null（orgCtx 残留归一后首帧形状）时同样成立
+    const noCtx = visibleMenus(makeMe({ teamPerms: ['menu:sessions'] }), null, null);
+    expect(noCtx.map((m) => m.key)).toContain('sessionsList');
+  });
+
+  it('码源已下发（有租户）但零团队归属 → 「会话」不可见（无可列团队，负例）', () => {
+    const zeroTeams = visibleMenus(makeMe({ withTeam: false, tenantPerms: ['menu:teams'] }), 't-1', null);
+    expect(zeroTeams.map((m) => m.key)).not.toContain('sessionsList');
   });
 });

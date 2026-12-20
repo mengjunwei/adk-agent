@@ -2027,39 +2027,6 @@ html[data-theme='dark'] .form-control:focus {
   margin: 10px auto 0;
 }
 
-/* ── 新建会话（主操作钮） ── */
-.sb-new {
-  margin: 14px 2px 10px;
-  height: 36px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  border-radius: 9px;
-  border: 1px solid var(--border-glow);
-  background: linear-gradient(180deg, var(--accent-dim), transparent);
-  color: var(--accent-hover);
-  font: 500 12.5px/1 var(--font-sans);
-  cursor: pointer;
-  flex-shrink: 0;
-  position: relative;
-  z-index: 1;
-  transition: border-color 0.15s;
-}
-.sb-new:hover {
-  border-color: var(--accent);
-}
-.sb-new:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-.app-sidebar.collapsed .sb-new {
-  width: 40px;
-  margin-left: auto;
-  margin-right: auto;
-  padding: 0;
-}
-
 /* ── 页面导航（会话 / 账户） ── */
 .sb-nav {
   display: flex;

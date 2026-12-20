@@ -14,12 +14,21 @@ export interface MenuNode {
   perm: string;
   scope: MenuScope;
   children?: MenuNode[];
+  /**
+   * GLOBALVIEW 跨团队聚合读面（QA-DEF-P3-GLOBALVIEW 同名口径）：可见性不依赖
+   * 当前团队上下文——任一团队持码（并集）∪ 平台管理员 ∪ 码源未下发 fail-open
+   * （usePerm().can 同款语义，两链对齐）；path 不含 :teamId/:tenantId 占位，
+   * 无上下文时链接同样成立。
+   */
+  aggregate?: boolean;
 }
 
 export const MENUS: MenuNode[] = [
   // 会话管理页（导航重设计形态①——owner 拍板：菜单入口+列表页，侧栏会话区退役；
-  // 聚合数据面跨团队，可见性=session:read 自然延伸）
-  { key: 'sessionsList', label: '会话', path: '/sessions', perm: 'session:read', scope: 'team' },
+  // 聚合数据面跨团队）。perm 用目录真实菜单码 menu:sessions（33 码目录会话域无
+  // session:read——投影永不携带，判之恒隐即终验缺陷根因）；aggregate=入口不系于
+  // 当前团队上下文（列表端点纯成员语义，码源未下发与平台管理员同 can() 放行口径）
+  { key: 'sessionsList', label: '会话', path: '/sessions', perm: 'menu:sessions', scope: 'team', aggregate: true },
   // 平台域（isPlatformAdmin）
   { key: 'tenants', label: '租户管理', path: '/platform/tenants', perm: 'menu:tenants', scope: 'platform' },
   { key: 'accounts', label: '账号管理', path: '/platform/accounts', perm: 'menu:accounts', scope: 'platform' },
@@ -57,7 +66,8 @@ function teamPermsOf(me: Me | null, teamId: string | null): ReadonlySet<string> 
 
 /**
  * 按权限码过滤出可见菜单，并把路径占位替换为当前上下文 id。
- * 租户/团队节点在无对应上下文（无租户 / 无团队）时整体不可见。
+ * 租户/团队节点在无对应上下文（无租户 / 无团队）时整体不可见；
+ * aggregate 节点例外（跨团队聚合读面，判定见 MenuNode.aggregate 注释）。
  */
 export function visibleMenus(me: Me | null, tenantId: string | null, teamId: string | null): MenuNode[] {
   const tenantPerms = tenantPermsOf(me, tenantId);
@@ -68,7 +78,14 @@ export function visibleMenus(me: Me | null, tenantId: string | null, teamId: str
         ? me?.isPlatformAdmin === true
         : node.scope === 'tenant'
           ? tenantPerms.has(node.perm)
-          : teamPerms.has(node.perm);
+          : node.aggregate === true
+            ? // GLOBALVIEW：任一团队持码（并集，不系当前团队）∪ 平台管理员 ∪
+              // 码源未下发（teams/tenants 均空）不设闸——usePerm().can 同款
+              // fail-open，后端端点强制兜底（cortex 模式 6）
+              me?.isPlatformAdmin === true ||
+              (me?.teams.some((t) => t.perms.includes(node.perm)) ?? false) ||
+              (me != null && me.teams.length === 0 && me.tenants.length === 0)
+            : teamPerms.has(node.perm);
     if (!ok) return [];
     const path = node.path
       ?.replace(':tenantId', tenantId ?? '')
