@@ -21,7 +21,14 @@ import { PermCheckTree } from '@/components/PermCheckTree';
 export function RolesPage() {
   const client = useApi();
   const { tenantId } = useParams<{ tenantId: string }>();
-  const { refresh } = useMe();
+  const { me, refresh } = useMe();
+  // 团队锚列三档显隐（me 投影双旗标口径）——RoleDto.teamId null = 租户全域
+  // （存量语义：任意团队可挂），非空 = 锚定该团队（E 件归属标注③）
+  const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  const teamNameOf = (id: string | null) => (id ? me?.teams.find((t) => t.id === id)?.name ?? '—' : '—');
+  const tenantNameOf = (id: string | null) =>
+    id ? me?.teams.find((t) => t.id === id)?.tenantName ?? '—' : '—';
   const [roles, setRoles] = useState<RoleDto[] | null>(null);
   const [tree, setTree] = useState<PermItemDto[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -103,6 +110,34 @@ export function RolesPage() {
       align: 'center',
       render: (_, r) => <Tag color="processing">{r.scope === 1 ? '租户级' : '团队级'}</Tag>,
     },
+    // 团队锚列（E 件归属标注③）——三档数据驱动；null = 租户全域
+    ...(multiTeam
+      ? [
+          {
+            title: '团队',
+            key: 'team',
+            width: 130,
+            ellipsis: true,
+            render: (_, r) =>
+              r.teamId == null ? (
+                <Tag>全域</Tag>
+              ) : (
+                <span className="text-xs">{teamNameOf(r.teamId)}</span>
+              ),
+          } as ColumnsType<RoleDto>[number],
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            key: 'tenant',
+            width: 130,
+            ellipsis: true,
+            render: (_, r) => <span className="text-xs">{tenantNameOf(r.teamId)}</span>,
+          } as ColumnsType<RoleDto>[number],
+        ]
+      : []),
     {
       title: '权限码',
       key: 'perms',

@@ -9,6 +9,7 @@ import { Alert, Input, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { AuditLogRow } from '@/api/types';
+import { useMe } from '@/auth/meStore';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
@@ -20,6 +21,14 @@ const PAGE_LIMIT = 200; // 后端上限 min(200)——一次拉满进客户端�
 export function AuditLogsPage() {
   const client = useApi();
   const { tenantId } = useParams<{ tenantId: string }>();
+  const { me } = useMe();
+  // 归属列三档显隐（me 投影双旗标口径）——团队列=行内 teamId join（租户级/平台级行
+  // 与框架治理行 teamId null → '—'，E 件归属标注②）
+  const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  const teamNameOf = (id: string | null) => (id ? me?.teams.find((t) => t.id === id)?.name ?? '—' : '—');
+  const tenantNameOf = (id: string | null) =>
+    id ? me?.teams.find((t) => t.id === id)?.tenantName ?? '—' : '—';
   const [rows, setRows] = useState<AuditLogRow[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   // feature 未装配（404）标记：空态文案切降级提示
@@ -80,6 +89,29 @@ export function AuditLogsPage() {
       width: 176,
       render: (_, r) => <span className="cell-muted">{formatTime(r.createdAt)}</span>,
     },
+    // 归属列（E 件归属标注②）——三档数据驱动；null 行（租户级/平台级/框架治理）显 '—'
+    ...(multiTeam
+      ? [
+          {
+            title: '团队',
+            key: 'team',
+            width: 130,
+            ellipsis: true,
+            render: (_, r) => <span className="text-xs">{teamNameOf(r.teamId)}</span>,
+          } as ColumnsType<AuditLogRow>[number],
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            key: 'tenant',
+            width: 130,
+            ellipsis: true,
+            render: (_, r) => <span className="text-xs">{tenantNameOf(r.teamId)}</span>,
+          } as ColumnsType<AuditLogRow>[number],
+        ]
+      : []),
     {
       title: '操作',
       dataIndex: 'operation',

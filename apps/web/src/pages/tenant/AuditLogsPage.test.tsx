@@ -4,7 +4,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuditLogsPage } from '@/pages/tenant/AuditLogsPage';
-import { makeMeFixture, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, makeMultiTeamMe, makeMultiTenantMe, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/audit-logs', route: '/tenants/t-1/audit-logs' };
@@ -102,5 +102,63 @@ describe('AuditLogsPage（三缺页 UI · 审计日志）', () => {
     expect(await screen.findByText('本节点未开启审计检索')).toBeInTheDocument();
     expect(screen.getByText(/audit feature 未装配/)).toBeInTheDocument();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+describe('AuditLogsPage 团队归属列三档（E 件归属标注②）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  const row = (id: string, teamId: string | null) => ({
+    id,
+    createdAt: '2026-12-20T10:00:00Z',
+    teamId,
+    userId: 'u-9',
+    operation: 'session.create',
+    resourceType: 'session',
+    resourceId: 'sess-1',
+    detail: { status: 200 },
+    ip: '127.0.0.1',
+  });
+
+  const clientOf = (rows: ReturnType<typeof row>[]) => ({ listAuditLogs: vi.fn().mockResolvedValue(rows) });
+
+  it('档① 多租户+多团队：团队列+租户列都在，行内 teamId join 取名', async () => {
+    await setupMe(makeMultiTenantMe({ tenantPerms: ['audit:read'] }));
+    renderPage(<AuditLogsPage />, { ...PARAMS, client: clientOf([row('a-1', 'tm-1'), row('a-2', 'tm-2')]) });
+    await waitFor(() => expect(screen.getAllByText('session.create').length).toBeGreaterThan(0));
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: '租户' })).toBeInTheDocument();
+    expect(screen.getByText('团队一')).toBeInTheDocument();
+    expect(screen.getByText('租户二')).toBeInTheDocument();
+  });
+
+  it('档② 单租户+多团队：仅团队列（租户列隐）', async () => {
+    await setupMe(makeMultiTeamMe({ tenantPerms: ['audit:read'] }));
+    renderPage(<AuditLogsPage />, { ...PARAMS, client: clientOf([row('a-1', 'tm-2')]) });
+    await waitFor(() => expect(screen.getAllByText('session.create').length).toBeGreaterThan(0));
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
+    expect(screen.getByText('团队二')).toBeInTheDocument();
+  });
+
+  it('档③ 单租户+单团队：双列都隐', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['audit:read'] }));
+    renderPage(<AuditLogsPage />, { ...PARAMS, client: clientOf([row('a-1', 'tm-1')]) });
+    await waitFor(() => expect(screen.getAllByText('session.create').length).toBeGreaterThan(0));
+    expect(screen.queryByRole('columnheader', { name: '团队' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
+  });
+
+  it('租户级/平台级行 teamId null：列显 — 不误显团队名', async () => {
+    await setupMe(makeMultiTenantMe({ tenantPerms: ['audit:read'] }));
+    renderPage(<AuditLogsPage />, { ...PARAMS, client: clientOf([row('a-9', null)]) });
+    await waitFor(() => expect(screen.getAllByText('session.create').length).toBeGreaterThan(0));
+    expect(screen.queryByText('团队一')).not.toBeInTheDocument();
+    expect(screen.queryByText('租户二')).not.toBeInTheDocument();
   });
 });

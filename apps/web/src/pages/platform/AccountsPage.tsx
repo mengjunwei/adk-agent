@@ -74,6 +74,24 @@ export function AccountsPage() {
       render: (_, a) => <span>{a.displayName || '—'}</span>,
     },
     {
+      // 租户归属摘要（E 件归属标注⑤：团队成员派生 ∪ 创建者锚租户）——平台域页
+      // 恒显（归属列即本页核心新增；无 me 三档语境——平台视角全量可见）。
+      // 形态照 E 清单口径：单租户显名称、多租户显计数（title 悬浮全量名）。
+      title: '归属租户',
+      key: 'tenants',
+      ellipsis: true,
+      render: (_, a) => {
+        const list = a.tenants ?? [];
+        if (list.length === 0) return <span className="cell-muted">—</span>;
+        const names = list.map((t) => t.name).join('、');
+        return (
+          <span className="text-xs" title={names}>
+            {list.length === 1 ? names : `${list.length} 个租户`}
+          </span>
+        );
+      },
+    },
+    {
       title: '身份',
       dataIndex: 'isPlatformAdmin',
       width: 128,

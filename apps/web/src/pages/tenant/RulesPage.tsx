@@ -1,6 +1,7 @@
-// 规则页（三缺页 UI 笔2）：双 Tab——Shell 规则（命令拦截规则：priority/pattern/
-// action 0拒绝·1询问·2允许/enabled）+ 审批规则（scope 0用户级·1会话级/tool/prefix/
-// enabled）。列表 + 新建弹窗 + 删除确认（V1 无单条启停/编辑端点——如实现态：
+// 规则页（三缺页 UI 笔2 → E 件归属标注④适配）：双 Tab——Shell 规则（命令拦截规则：
+// priority/pattern/action 0拒绝·1询问·2允许/enabled）+ 审批规则（scope 0用户级·1会话级/
+// tool/prefix/enabled），两 Tab 各带团队锚列（teamId null=租户全域）；新建弹窗带团队
+// 选择器（可空=全域）。列表 + 新建弹窗 + 删除确认（V1 无单条启停/编辑端点——如实现态：
 // disabled 规则走删除重建）。门控：rules:manage。骨架同管理页款。
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
@@ -8,6 +9,7 @@ import { Alert, Button, Checkbox, Form, Input, InputNumber, Modal, Select, Table
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { ApprovalRuleRow, ShellRuleRow } from '@/api/types';
+import { useMe } from '@/auth/meStore';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
@@ -24,6 +26,14 @@ const SCOPE_LABEL: Record<number, string> = { 0: '用户级', 1: '会话级' };
 export function RulesPage() {
   const client = useApi();
   const { tenantId } = useParams<{ tenantId: string }>();
+  const { me } = useMe();
+  // 团队锚列三档显隐（me 投影双旗标口径）——teamId null = 租户全域规则（存量语义，
+  // 任意团队会话参与裁决；非空 = 仅锚定团队会话参与，E 件归属标注④）
+  const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  const teamNameOf = (id: string | null) => (id ? me?.teams.find((t) => t.id === id)?.name ?? '—' : '—');
+  const tenantNameOf = (id: string | null) =>
+    id ? me?.teams.find((t) => t.id === id)?.tenantName ?? '—' : '—';
   const [shellRules, setShellRules] = useState<ShellRuleRow[] | null>(null);
   const [approvalRules, setApprovalRules] = useState<ApprovalRuleRow[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -32,8 +42,13 @@ export function RulesPage() {
   const [creatingShell, setCreatingShell] = useState(false);
   const [creatingApproval, setCreatingApproval] = useState(false);
   const [removing, setRemoving] = useState<{ kind: 'shell' | 'approval'; id: string; label: string } | null>(null);
-  const [shellForm] = Form.useForm<{ priority: number; pattern: string; action: number; enabled: boolean }>();
-  const [approvalForm] = Form.useForm<{ scope: number; tool?: string; prefix?: string; enabled: boolean }>();
+  const [shellForm] = Form.useForm<{ priority: number; pattern: string; action: number; enabled: boolean; teamId?: string }>();
+  const [approvalForm] = Form.useForm<{ scope: number; tool?: string; prefix?: string; enabled: boolean; teamId?: string }>();
+  // 团队锚选择器 options（两表单共用）：空值 = 租户全域
+  const teamAnchorOptions = [
+    { value: '', label: '全域（所有团队）' },
+    ...(me?.teams ?? []).map((t) => ({ value: t.id, label: t.name })),
+  ];
 
   const load = useCallback(() => {
     if (!tenantId) return;
@@ -60,7 +75,7 @@ export function RulesPage() {
   const shellPager = useClientPage(shellRules ?? []);
   const approvalPager = useClientPage(approvalRules ?? []);
 
-  const submitShellCreate = async (values: { priority: number; pattern: string; action: number; enabled: boolean }) => {
+  const submitShellCreate = async (values: { priority: number; pattern: string; action: number; enabled: boolean; teamId?: string }) => {
     if (!tenantId || submitting) return;
     setSubmitting(true);
     setDialogError(null);
@@ -70,6 +85,8 @@ export function RulesPage() {
         pattern: values.pattern.trim(),
         action: values.action,
         enabled: values.enabled,
+        // 团队锚：空 = 租户全域（存量语义）——空串归一 undefined 走可空 body
+        teamId: values.teamId || undefined,
       });
       setCreatingShell(false);
       shellForm.resetFields();
@@ -82,7 +99,7 @@ export function RulesPage() {
     }
   };
 
-  const submitApprovalCreate = async (values: { scope: number; tool?: string; prefix?: string; enabled: boolean }) => {
+  const submitApprovalCreate = async (values: { scope: number; tool?: string; prefix?: string; enabled: boolean; teamId?: string }) => {
     if (!tenantId || submitting) return;
     setSubmitting(true);
     setDialogError(null);
@@ -92,6 +109,8 @@ export function RulesPage() {
         tool: values.tool?.trim() || undefined,
         prefix: values.prefix?.trim() || undefined,
         enabled: values.enabled,
+        // 团队锚：空 = 租户全域——空串归一 undefined 走可空 body
+        teamId: values.teamId || undefined,
       });
       setCreatingApproval(false);
       approvalForm.resetFields();
@@ -130,6 +149,30 @@ export function RulesPage() {
   const shellColumns: ColumnsType<ShellRuleRow> = [
     { title: '优先级', dataIndex: 'priority', width: 96, render: (_, r) => <span className="cell-muted font-mono">{r.priority}</span> },
     { title: '匹配模式', dataIndex: 'pattern', ellipsis: true, render: (_, r) => <span className="cell-title font-mono text-[13px]">{r.pattern}</span> },
+    // 团队锚列（E 件归属标注④）——三档数据驱动；null = 租户全域
+    ...(multiTeam
+      ? [
+          {
+            title: '团队',
+            key: 'team',
+            width: 120,
+            ellipsis: true,
+            render: (_, r) =>
+              r.teamId == null ? <Tag>全域</Tag> : <span className="text-xs">{teamNameOf(r.teamId)}</span>,
+          } as ColumnsType<ShellRuleRow>[number],
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            key: 'tenant',
+            width: 120,
+            ellipsis: true,
+            render: (_, r) => <span className="text-xs">{tenantNameOf(r.teamId)}</span>,
+          } as ColumnsType<ShellRuleRow>[number],
+        ]
+      : []),
     {
       title: '动作',
       dataIndex: 'action',
@@ -176,6 +219,30 @@ export function RulesPage() {
       align: 'center',
       render: (_, r) => <Tag color="processing">{SCOPE_LABEL[r.scope] ?? String(r.scope)}</Tag>,
     },
+    // 团队锚列（E 件归属标注④）——三档数据驱动；null = 租户全域
+    ...(multiTeam
+      ? [
+          {
+            title: '团队',
+            key: 'team',
+            width: 120,
+            ellipsis: true,
+            render: (_, r) =>
+              r.teamId == null ? <Tag>全域</Tag> : <span className="text-xs">{teamNameOf(r.teamId)}</span>,
+          } as ColumnsType<ApprovalRuleRow>[number],
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            key: 'tenant',
+            width: 120,
+            ellipsis: true,
+            render: (_, r) => <span className="text-xs">{tenantNameOf(r.teamId)}</span>,
+          } as ColumnsType<ApprovalRuleRow>[number],
+        ]
+      : []),
     { title: '工具', dataIndex: 'tool', ellipsis: true, render: (_, r) => <span className="cell-title font-mono text-[13px]">{r.tool ?? '—'}</span> },
     { title: '命令前缀', dataIndex: 'prefix', ellipsis: true, render: (_, r) => <span className="cell-muted font-mono text-[13px]">{r.prefix ?? '—'}</span> },
     {
@@ -346,6 +413,9 @@ export function RulesPage() {
           <Form.Item label="匹配模式" name="pattern" rules={[{ required: true, whitespace: true, message: '匹配模式必填' }]} extra="命令 pattern（如 git *）。">
             <Input className="font-mono text-xs" placeholder="例如：rm -rf *" />
           </Form.Item>
+          <Form.Item label="团队锚" name="teamId" extra="可选；留空 = 租户全域（所有团队会话参与裁决），选定 = 仅该团队会话参与。">
+            <Select className="w-full" virtual={false} allowClear placeholder="全域（所有团队）" options={teamAnchorOptions} />
+          </Form.Item>
           <Form.Item label="动作" name="action" rules={[{ required: true, message: '请选择动作' }]}>
             <Select
               className="w-full"
@@ -393,6 +463,9 @@ export function RulesPage() {
                 { value: 1, label: '会话级' },
               ]}
             />
+          </Form.Item>
+          <Form.Item label="团队锚" name="teamId" extra="可选；留空 = 租户全域（所有团队会话参与审批裁决），选定 = 仅该团队会话参与。">
+            <Select className="w-full" virtual={false} allowClear placeholder="全域（所有团队）" options={teamAnchorOptions} />
           </Form.Item>
           <Form.Item label="工具名" name="tool" extra="可选；需审批的工具名。">
             <Input className="font-mono text-xs" placeholder="例如：shell" />

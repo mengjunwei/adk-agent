@@ -4,7 +4,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SchedulesPage } from '@/pages/tenant/SchedulesPage';
-import { makeMeFixture, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, makeMultiTeamMe, makeMultiTenantMe, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/schedules', route: '/tenants/t-1/schedules' };
@@ -130,5 +130,63 @@ describe('SchedulesPage（三缺页 UI · 定时任务）', () => {
     expect(screen.queryByText('新建定时任务')).toBeNull();
     expect(screen.queryByRole('button', { name: '暂停' })).toBeNull();
     expect(screen.queryByRole('button', { name: '编辑 sched-1' })).toBeNull();
+  });
+});
+describe('SchedulesPage 归属列三档（E 件归属标注①）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  const row = (id: string, teamId: string | null) => ({
+    id,
+    spec: { kind: 'cron', expr: '0 0 * * *', timezone: 'Asia/Shanghai' },
+    missedPolicy: 'skip',
+    paused: false,
+    nextFireAt: null,
+    revision: 1,
+    targetSession: 'sess-1',
+    teamId,
+    text: '例行注入',
+  });
+
+  const clientOf = (rows: ReturnType<typeof row>[]) => ({ listSchedules: vi.fn().mockResolvedValue(rows) });
+
+  it('档① 多租户+多团队：团队列+租户列都在，行内 teamId join 取名', async () => {
+    await setupMe(makeMultiTenantMe());
+    renderPage(<SchedulesPage />, { ...PARAMS, client: clientOf([row('s-1', 'tm-1'), row('s-2', 'tm-2')]) });
+    await waitFor(() => expect(screen.getByText('s-1')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: '租户' })).toBeInTheDocument();
+    expect(screen.getByText('团队一')).toBeInTheDocument();
+    expect(screen.getByText('租户二')).toBeInTheDocument();
+  });
+
+  it('档② 单租户+多团队：仅团队列（租户列隐）', async () => {
+    await setupMe(makeMultiTeamMe());
+    renderPage(<SchedulesPage />, { ...PARAMS, client: clientOf([row('s-1', 'tm-1'), row('s-2', 'tm-2')]) });
+    await waitFor(() => expect(screen.getByText('s-1')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
+    expect(screen.getByText('团队二')).toBeInTheDocument();
+  });
+
+  it('档③ 单租户+单团队：双列都隐', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['scheduler:manage'] }));
+    renderPage(<SchedulesPage />, { ...PARAMS, client: clientOf([row('s-1', 'tm-1')]) });
+    await waitFor(() => expect(screen.getByText('s-1')).toBeInTheDocument());
+    expect(screen.queryByRole('columnheader', { name: '团队' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
+  });
+
+  it('幽灵行 teamId null：不误显团队/租户名（join fallback —）', async () => {
+    await setupMe(makeMultiTenantMe());
+    renderPage(<SchedulesPage />, { ...PARAMS, client: clientOf([row('s-ghost', null)]) });
+    await waitFor(() => expect(screen.getByText('s-ghost')).toBeInTheDocument());
+    expect(screen.queryByText('团队一')).not.toBeInTheDocument();
+    expect(screen.queryByText('租户二')).not.toBeInTheDocument();
   });
 });

@@ -3,7 +3,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TeamsPage } from '@/pages/tenant/TeamsPage';
-import { makeMeFixture, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, makeMultiTenantMe, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/teams', route: '/tenants/t-1/teams' };
@@ -99,5 +99,33 @@ describe('TeamsPage', () => {
     await waitFor(() => expect(screen.getByText('团队一')).toBeInTheDocument());
     expect(screen.queryByText('新建团队')).not.toBeInTheDocument();
     expect(screen.queryByText('改名')).not.toBeInTheDocument();
+  });
+});
+describe('TeamsPage 租户列三档（E 件定域页归宿显式化）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  it('multiTenant 显租户列且 join 取名（行 TeamDto.tenantId）', async () => {
+    await setupMe(makeMultiTenantMe({ tenantPerms: ['menu:teams', 'team:manage'] }));
+    renderPage(<TeamsPage />, { ...PARAMS, client: { listTeams: vi.fn().mockResolvedValue([
+      { id: 'team-1', tenantId: 't-1', name: '团队甲', createdAt: '2026-12-19T08:00:00Z', archivedAt: null },
+    ]) } });
+    await waitFor(() => expect(screen.getByText('团队甲')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '租户' })).toBeInTheDocument();
+    expect(screen.getByText('租户一')).toBeInTheDocument();
+  });
+
+  it('单租户：租户列隐', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'team:manage'] }));
+    renderPage(<TeamsPage />, { ...PARAMS, client: { listTeams: vi.fn().mockResolvedValue([
+      { id: 'team-1', tenantId: 't-1', name: '团队甲', createdAt: '2026-12-19T08:00:00Z', archivedAt: null },
+    ]) } });
+    await waitFor(() => expect(screen.getByText('团队甲')).toBeInTheDocument());
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
   });
 });

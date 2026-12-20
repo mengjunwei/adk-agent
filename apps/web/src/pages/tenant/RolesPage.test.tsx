@@ -3,7 +3,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RolesPage } from '@/pages/tenant/RolesPage';
-import { makeMeFixture, orgError, pickSelectOption, renderPage, resetMe, resetFeedback, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, makeMultiTenantMe, orgError, pickSelectOption, renderPage, resetMe, resetFeedback, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/roles', route: '/tenants/t-1/roles' };
@@ -204,5 +204,47 @@ describe('RolesPage', () => {
     expect(await screen.findByText(/只能由小写字母、数字、下划线组成/)).toBeInTheDocument();
     expect(await screen.findByText('表单校验未通过，请检查标红字段')).toBeInTheDocument();
     expect(createRole).not.toHaveBeenCalled();
+  });
+});
+describe('RolesPage 团队锚列三档（E 件归属标注③）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  const role = (id: string, name: string, teamId: string | null) => ({
+    id,
+    code: id,
+    name,
+    scope: 2,
+    teamId,
+    builtin: false,
+    menuPerms: [],
+    resourcePerms: [],
+  });
+
+  const clientOf = (rows: ReturnType<typeof role>[]) => ({
+    listRoles: vi.fn().mockResolvedValue(rows),
+    getPermTree: vi.fn().mockResolvedValue([]),
+  });
+
+  it('档① 多租户+多团队：团队锚列在——NULL 显「全域」、锚定行 join 取名', async () => {
+    await setupMe(makeMultiTenantMe({ tenantPerms: ['menu:teams', 'role:manage'] }));
+    renderPage(<RolesPage />, { path: '/tenants/:tenantId/roles', route: '/tenants/t-1/roles', client: clientOf([role('r-1', '全域运维', null), role('r-2', '锚定角色', 'tm-2')]) });
+    await waitFor(() => expect(screen.getByText('全域运维')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+    expect(screen.getByText('全域')).toBeInTheDocument();
+    expect(screen.getByText('团队二')).toBeInTheDocument();
+  });
+
+  it('档③ 单租户+单团队：团队锚列隐', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['menu:teams', 'role:manage'] }));
+    renderPage(<RolesPage />, { path: '/tenants/:tenantId/roles', route: '/tenants/t-1/roles', client: clientOf([role('r-1', '全域运维', null)]) });
+    await waitFor(() => expect(screen.getByText('全域运维')).toBeInTheDocument());
+    expect(screen.queryByRole('columnheader', { name: '团队' })).not.toBeInTheDocument();
+    expect(screen.queryByText('全域')).not.toBeInTheDocument();
   });
 });

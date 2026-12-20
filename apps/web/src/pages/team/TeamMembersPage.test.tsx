@@ -3,7 +3,7 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TeamMembersPage } from '@/pages/team/TeamMembersPage';
-import { makeMeFixture, orgError, pickSelectOption, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, makeMultiTenantMe, orgError, pickSelectOption, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/teams/:teamId/members', route: '/teams/tm-1/members' };
@@ -116,5 +116,37 @@ describe('TeamMembersPage', () => {
     await waitFor(() => expect(screen.getByText('爱丽丝')).toBeInTheDocument());
     expect(screen.queryByText('添加成员')).not.toBeInTheDocument();
     expect(screen.queryByText('改角色')).not.toBeInTheDocument();
+  });
+});
+describe('TeamMembersPage 租户列三档（E 件定域页归宿显式化）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  const member = { userId: 'u-2', username: 'bob', displayName: '小波', roleId: 'r-1', roleCode: 'team_member', roleName: '团队成员', joinedAt: '2026-12-19T08:00:00Z' };
+
+  it('multiTenant 显租户列（行同租户取页面级租户名）', async () => {
+    await setupMe(makeMultiTenantMe({ tenantPerms: ['member:manage'], teamPerms: ['menu:team_members', 'team:manage_members'] }));
+    renderPage(<TeamMembersPage />, { ...PARAMS, client: {
+      listTeamMembers: vi.fn().mockResolvedValue([member]),
+      listTeamRoles: vi.fn().mockResolvedValue([]),
+    } });
+    await waitFor(() => expect(screen.getByText('小波')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '租户' })).toBeInTheDocument();
+    expect(screen.getByText('租户一')).toBeInTheDocument();
+  });
+
+  it('单租户：租户列隐', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['member:manage'], teamPerms: ['menu:team_members', 'team:manage_members'] }));
+    renderPage(<TeamMembersPage />, { ...PARAMS, client: {
+      listTeamMembers: vi.fn().mockResolvedValue([member]),
+      listTeamRoles: vi.fn().mockResolvedValue([]),
+    } });
+    await waitFor(() => expect(screen.getByText('小波')).toBeInTheDocument());
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
   });
 });

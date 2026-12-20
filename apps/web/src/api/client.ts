@@ -400,7 +400,7 @@ export class ApiClient {
   /** 新建 Shell 规则（action：0 拒绝 / 1 询问 / 2 允许）。 */
   createShellRule(
     tenantId: string,
-    body: { priority: number; pattern: string; action: number; enabled?: boolean },
+    body: { priority: number; pattern: string; action: number; enabled?: boolean; teamId?: string },
   ): Promise<void> {
     return this.httpFetch(`/api/tenants/${tenantId}/shell-rules`, { json: body });
   }
@@ -416,7 +416,7 @@ export class ApiClient {
   /** 新建审批规则（scope：0 用户级 / 1 会话级）。 */
   createApprovalRule(
     tenantId: string,
-    body: { scope: number; sessionId?: string; tool?: string; prefix?: string; enabled?: boolean },
+    body: { scope: number; sessionId?: string; tool?: string; prefix?: string; enabled?: boolean; teamId?: string },
   ): Promise<void> {
     return this.httpFetch(`/api/tenants/${tenantId}/approval-rules`, { json: body });
   }

@@ -39,6 +39,10 @@ export function TeamMembersPage() {
 
   // 页面路由只有 teamId：所属租户优先从 me.teams 反查，回退当前租户上下文
   const tenantId = me?.teams.find((t) => t.id === teamId)?.tenantId ?? currentTenant?.id ?? null;
+  // 租户列三档显隐（me 投影双旗标口径；定域页行同租户——显式体现行内归宿，
+  // 行值=页面级租户（teamId 反查），名称经 me.tenants join）
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  const tenantName = tenantId ? me?.tenants.find((t) => t.id === tenantId)?.name ?? '—' : '—';
 
   const load = useCallback(() => {
     if (!teamId) return;
@@ -84,6 +88,18 @@ export function TeamMembersPage() {
       ellipsis: true,
       render: (_, m) => <span className="cell-title">{m.displayName || '—'}</span>,
     },
+    // 租户列（E 件定域页归宿显式化）——三档数据驱动（行同租户，multiTenant 才显）
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            key: 'tenant',
+            width: 150,
+            ellipsis: true,
+            render: () => <span className="text-xs">{tenantName}</span>,
+          } as ColumnsType<MemberDto>[number],
+        ]
+      : []),
     {
       title: '用户名',
       dataIndex: 'username',

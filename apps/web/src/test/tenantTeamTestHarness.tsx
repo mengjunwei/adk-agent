@@ -94,6 +94,39 @@ export function resetMe(): void {
   tokenStore.clear();
 }
 
+/** 档② 多团队 fixture（单租户+多团队——归属列三档断言共用，E 件归属列波） */
+export function makeMultiTeamMe(perms?: { tenantPerms?: string[]; teamPerms?: string[] }): Me {
+  const tenantPerms = perms?.tenantPerms ?? [];
+  const teamPerms = perms?.teamPerms ?? [];
+  return {
+    user: { id: 'u-1', username: 'admin', displayName: '管理员' },
+    isPlatformAdmin: false,
+    tenants: [{ id: 't-1', name: '租户一', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [...tenantPerms] }],
+    teams: [
+      { id: 'tm-1', tenantId: 't-1', tenantName: '租户一', name: '团队一', roleCode: 'team_admin', roleName: '团队管理员', perms: [...teamPerms] },
+      { id: 'tm-2', tenantId: 't-1', tenantName: '租户一', name: '团队二', roleCode: 'team_admin', roleName: '团队管理员', perms: [...teamPerms] },
+    ],
+  };
+}
+
+/** 档① 多租户+多团队 fixture（归属列三档断言共用——E 件归属列波） */
+export function makeMultiTenantMe(perms?: { tenantPerms?: string[]; teamPerms?: string[] }): Me {
+  const tenantPerms = perms?.tenantPerms ?? [];
+  const teamPerms = perms?.teamPerms ?? [];
+  return {
+    user: { id: 'u-1', username: 'admin', displayName: '管理员' },
+    isPlatformAdmin: false,
+    tenants: [
+      { id: 't-1', name: '租户一', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [...tenantPerms] },
+      { id: 't-2', name: '租户二', roleCode: 'tenant_admin', roleName: '租户管理员', perms: [...tenantPerms] },
+    ],
+    teams: [
+      { id: 'tm-1', tenantId: 't-1', tenantName: '租户一', name: '团队一', roleCode: 'team_admin', roleName: '团队管理员', perms: [...teamPerms] },
+      { id: 'tm-2', tenantId: 't-2', tenantName: '租户二', name: '团队二', roleCode: 'team_admin', roleName: '团队管理员', perms: [...teamPerms] },
+    ],
+  };
+}
+
 /** ApiError 形态的 mock 拒绝（组织域错误信封）。 */
 export function orgError(code: number, message: string): Error {
   const err = new Error(message) as Error & { envelope: { code: number; message: string }; status: number };

@@ -8,6 +8,7 @@ import { Alert, Button, Checkbox, Form, Input, InputNumber, Modal, Select, Table
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { ScheduleRow, ScheduleSpec } from '@/api/types';
+import { useMe } from '@/auth/meStore';
 import { RequirePerm } from '@/auth/RequirePerm';
 import { Icon } from '@/components/feIcons';
 import { EmptyState } from '@/components/EmptyState';
@@ -39,6 +40,14 @@ function specSummary(spec: ScheduleSpec): string {
 export function SchedulesPage() {
   const client = useApi();
   const { tenantId } = useParams<{ tenantId: string }>();
+  const { me } = useMe();
+  // 归属列三档显隐（me 投影双旗标口径——Skills/Projects 存量同款）
+  const multiTeam = (me?.teams.length ?? 0) > 1;
+  const multiTenant = (me?.tenants.length ?? 0) > 1;
+  // 行内 join：ScheduleRow.teamId 经 targetSession 派生（幽灵行 null → '—'）
+  const teamNameOf = (id: string | null) => (id ? me?.teams.find((t) => t.id === id)?.name ?? '—' : '—');
+  const tenantNameOf = (id: string | null) =>
+    id ? me?.teams.find((t) => t.id === id)?.tenantName ?? '—' : '—';
   const [schedules, setSchedules] = useState<ScheduleRow[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -171,6 +180,29 @@ export function SchedulesPage() {
   const columns: ColumnsType<ScheduleRow> = [
     { title: 'ID', dataIndex: 'id', width: 220, ellipsis: true, render: (_, r) => <span className="cell-title font-mono text-xs">{r.id}</span> },
     { title: '计划', key: 'spec', ellipsis: true, render: (_, r) => <span className="cell-muted font-mono text-[13px]">{specSummary(r.spec)}</span> },
+    // 归属列（E 件归属标注①：teamId 经 targetSession join 派生）——三档数据驱动
+    ...(multiTeam
+      ? [
+          {
+            title: '团队',
+            key: 'team',
+            width: 130,
+            ellipsis: true,
+            render: (_, r) => <span className="text-xs">{teamNameOf(r.teamId)}</span>,
+          } as ColumnsType<ScheduleRow>[number],
+        ]
+      : []),
+    ...(multiTenant
+      ? [
+          {
+            title: '租户',
+            key: 'tenant',
+            width: 130,
+            ellipsis: true,
+            render: (_, r) => <span className="text-xs">{tenantNameOf(r.teamId)}</span>,
+          } as ColumnsType<ScheduleRow>[number],
+        ]
+      : []),
     {
       title: '状态',
       dataIndex: 'paused',

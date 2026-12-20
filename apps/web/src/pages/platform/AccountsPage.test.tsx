@@ -74,3 +74,38 @@ describe('AccountsPage', () => {
     expect(screen.queryByText('新建账号')).not.toBeInTheDocument();
   });
 });
+describe('AccountsPage 归属租户摘要列（E 件归属标注⑤）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  const account = (id: string, name: string, tenants: Array<{ id: string; name: string }>) => ({
+    id,
+    username: name,
+    displayName: name,
+    isPlatformAdmin: false,
+    disabled: false,
+    createdAt: '2026-12-19T08:00:00Z',
+    tenants,
+  });
+
+  it('形态：单租户显名称、多租户显计数、无归属显 —（平台域恒显，无三档语境）', async () => {
+    await setupMe(makeMeFixture({ isPlatformAdmin: true }));
+    renderPage(<AccountsPage />, { path: '/platform/accounts', route: '/platform/accounts', client: { listAccounts: vi.fn().mockResolvedValue([
+      account('a-1', '无归属号', []),
+      account('a-2', '单租户号', [{ id: 't-1', name: '租户一' }]),
+      account('a-3', '多租户号', [{ id: 't-1', name: '租户一' }, { id: 't-2', name: '租户二' }]),
+    ]) } });
+    await waitFor(() => expect(screen.getAllByText('无归属号').length).toBeGreaterThan(0));
+    expect(screen.getByRole('columnheader', { name: '归属租户' })).toBeInTheDocument();
+    // 单租户行：名称直显
+    expect(screen.getByText('租户一')).toBeInTheDocument();
+    // 多租户行：计数形态（title 悬浮全量名）
+    expect(screen.getByText('2 个租户')).toBeInTheDocument();
+    expect(screen.getByText('2 个租户')).toHaveAttribute('title', '租户一、租户二');
+  });
+});

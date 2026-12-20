@@ -3,7 +3,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RulesPage } from '@/pages/tenant/RulesPage';
-import { makeMeFixture, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { makeMeFixture, makeMultiTenantMe, pickSelectOption, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/rules', route: '/tenants/t-1/rules' };
@@ -150,5 +150,79 @@ describe('RulesPage（三缺页 UI · 规则管理双 Tab）', () => {
     await waitFor(() => expect(screen.getByText('暂无 Shell 规则')).toBeInTheDocument());
     const tabPane = within(document.querySelector('#rc-tabs-0-panel-shell') ?? document.body);
     expect(tabPane.getByText(/按优先级匹配 pattern/)).toBeInTheDocument();
+  });
+});
+describe('RulesPage 团队锚列与表单选择器（E 件归属标注④）', () => {
+  beforeEach(() => {
+    resetMe();
+  });
+
+  afterEach(() => {
+    tokenStore.clear();
+  });
+
+  it('团队锚列：全域 NULL 显「全域」、锚定行 join 取名（档① 双列，两 Tab 同构）', async () => {
+    await setupMe(makeMultiTenantMe({ tenantPerms: ['rules:manage'] }));
+    renderPage(<RulesPage />, { ...PARAMS, client: {
+      listShellRules: vi.fn().mockResolvedValue([
+        { id: 'sr-1', priority: 100, pattern: 'git *', action: 2, teamId: null, enabled: true },
+        { id: 'sr-2', priority: 90, pattern: 'rm *', action: 0, teamId: 'tm-2', enabled: true },
+      ]),
+      listApprovalRules: vi.fn().mockResolvedValue([]),
+    } });
+    await waitFor(() => expect(screen.getByText('git *')).toBeInTheDocument());
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: '租户' })).toBeInTheDocument();
+    expect(screen.getByText('全域')).toBeInTheDocument();
+    expect(screen.getByText('团队二')).toBeInTheDocument();
+    // 审批 Tab 团队锚列同构在
+    await userEvent.click(screen.getByRole('tab', { name: '审批规则' }));
+    expect(screen.getByRole('columnheader', { name: '团队' })).toBeInTheDocument();
+  });
+
+  it('档③ 单租户+单团队：双列都隐', async () => {
+    await setupMe(makeMeFixture({ tenantPerms: ['rules:manage'] }));
+    renderPage(<RulesPage />, { ...PARAMS, client: {
+      listShellRules: vi.fn().mockResolvedValue([
+        { id: 'sr-1', priority: 100, pattern: 'git *', action: 2, teamId: null, enabled: true },
+      ]),
+      listApprovalRules: vi.fn().mockResolvedValue([]),
+    } });
+    await waitFor(() => expect(screen.getByText('git *')).toBeInTheDocument());
+    expect(screen.queryByRole('columnheader', { name: '团队' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '租户' })).not.toBeInTheDocument();
+  });
+
+  it('新建 Shell 规则：团队锚选中团队 → 提交体带 teamId', async () => {
+    await setupMe(makeMultiTenantMe({ tenantPerms: ['rules:manage'] }));
+    const createShellRule = vi.fn().mockResolvedValue(undefined);
+    renderPage(<RulesPage />, { ...PARAMS, client: {
+      listShellRules: vi.fn().mockResolvedValue([]),
+      listApprovalRules: vi.fn().mockResolvedValue([]),
+      createShellRule,
+    } });
+    await userEvent.click(screen.getAllByRole('button', { name: '新建 Shell 规则' })[0]!);
+    await userEvent.type(screen.getByLabelText('匹配模式'), 'git *');
+    await pickSelectOption('团队锚', '团队二');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() =>
+      expect(createShellRule).toHaveBeenCalledWith('t-1', expect.objectContaining({ pattern: 'git *', teamId: 'tm-2' })),
+    );
+  });
+
+  it('新建 Shell 规则：团队锚留空全域 → 提交体 teamId 可空（undefined）', async () => {
+    await setupMe(makeMultiTenantMe({ tenantPerms: ['rules:manage'] }));
+    const createShellRule = vi.fn().mockResolvedValue(undefined);
+    renderPage(<RulesPage />, { ...PARAMS, client: {
+      listShellRules: vi.fn().mockResolvedValue([]),
+      listApprovalRules: vi.fn().mockResolvedValue([]),
+      createShellRule,
+    } });
+    await userEvent.click(screen.getAllByRole('button', { name: '新建 Shell 规则' })[0]!);
+    await userEvent.type(screen.getByLabelText('匹配模式'), 'sudo *');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() =>
+      expect(createShellRule).toHaveBeenCalledWith('t-1', expect.objectContaining({ pattern: 'sudo *', teamId: undefined })),
+    );
   });
 });
