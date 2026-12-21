@@ -11,8 +11,9 @@
 //! guard 残留期**不放弃 claim**——`hold_until_guard_release` 按 lease_ttl 心跳
 //! 续租持有、轮询等旧节点 guard 翻 false（零增量 attempt 损耗；放弃即重复 claim
 //! 再烧 attempt，缺省 attended 租约 60s ≪ guard 残留 600s，两次 claim 就烧尽
-//! max_attempts 把 crash 残留 run 静默判死）→ 等待超限（guard_ttl+裕量）才放弃
-//! （租约到期后行可再认领）→ guard 可抢才 takeover（assignment 转移）+ 续跑。
+//! max_attempts）→ 等待超限（guard_ttl+裕量）才放弃——**显式收口 Cancelled**
+//! （F-1 修复：裸放弃不成立，框架 claim 对 attempt≥max_attempts 的过期租约行走
+//! EXHAUST 静默判死）→ guard 可抢才 takeover（assignment 转移）+ 续跑。
 //! guard TTL（`[ha].session_lease_ttl_secs`）决定「run 进行中宕机」的接管延迟
 //! 上限；attended 租约 TTL（`[ha].attended_lease_ttl_secs`）只决定 crash 探测
 //! 窗口。
@@ -135,10 +136,11 @@ async fn resume_one(deps: &RecoveryDeps, claimed: adk_core::run_store::ClaimedRu
     }
     // guard 预检（评审 B-1 修复·持有等待）：claim 已发生（attempt 已计一次）——
     // guard 残留期**不放弃**（放弃即重复 claim 再烧 attempt：缺省 attended 租约
-    // 60s ≪ guard 残留 600s，两次 claim 即烧尽 max_attempts 把 crash 残留 run
-    // 静默判死且永无终态事件）。持有等待（心跳续租，零增量 attempt）到 guard 翻
-    // false 再进 resume；等待超限（guard_ttl+60s 裕量）放弃——租约到期后行可再
-    // 认领（残余 attempt 损耗 V1 接受并告警）。
+    // 60s ≪ guard 残留 600s，两次 claim 即烧尽 max_attempts）。持有等待（心跳续
+    // 租，零增量 attempt）到 guard 翻 false 再进 resume；等待超限
+    // hold_until_guard_release **显式收口 Cancelled** 并返回 false（F-1 修复：
+    // 裸放弃不成立——框架 claim 对 attempt≥max_attempts 的过期租约行走 EXHAUST
+    // 静默转 Failed 终态，无 SSE 无终态行无日志，「到期自愈可再认领」不成立）。
     if !deps
         .durable
         .hold_until_guard_release(
@@ -149,7 +151,7 @@ async fn resume_one(deps: &RecoveryDeps, claimed: adk_core::run_store::ClaimedRu
         )
         .await
     {
-        return; // 等待超限放弃——claim 租约到期自愈（可被再认领）
+        return; // 等待超限——claim 已由 hold_until_guard_release 收口 Cancelled（F-1）
     }
     // assignment 转移（cluster）：sticky 路由对齐恢复节点（best-effort——失败不阻
     // 续跑，事件经 bus 全节点可达；guard 由 resume 内 acquire 正式仲裁）
@@ -216,7 +218,17 @@ async fn resume_one(deps: &RecoveryDeps, claimed: adk_core::run_store::ClaimedRu
         .register_or_fail(session_id, run_uuid)
         .is_err()
     {
-        tracing::warn!(session = %session_id, "本地注册表冲突（异常并发），放弃本次——租约到期重试");
+        // F-1 修复：本地注册表冲突（异常并发）不得裸放弃——旧注释「租约到期重试」
+        // 与框架 EXHAUST 静默判死事实矛盾（attempt 已烧尽的 claim 到期即被下一轮
+        // 轮询静默转 Failed 终态，无任何事件）。显式收口 Cancelled。
+        tracing::warn!(
+            session = %session_id,
+            durable_run_id = %durable_run_id,
+            "本地注册表冲突（异常并发），显式收口 Cancelled（防 EXHAUST 静默判死，F-1）"
+        );
+        deps.durable
+            .finish(&claimed, adk_core::run_store::RunOutcome::Cancelled)
+            .await;
         return;
     }
     tracing::info!(

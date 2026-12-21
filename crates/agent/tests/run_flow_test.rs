@@ -2055,10 +2055,12 @@ async fn guard_residual_hold_waits_without_attempt_burn() {
     assert_eq!(record.attempt, 2, "持有等待零增量 attempt");
 }
 
-/// B-1 负面臂：等待超限（guard 长持不放）放弃 claim——行留 Running 非终态
-///（租约到期后可再认领自愈），**不判死**（区别于旧缺陷的 attempts-exhausted）。
+/// F-1 回归锁（原 B-1 负面臂口径修正）：等待超限（guard 长持不放）放弃 claim
+/// 时 **显式收口 Cancelled 终态**——裸放弃不成立：框架 claim 对 attempt≥
+/// max_attempts 且租约过期的行走 EXHAUST 静默转 Failed（无 SSE 无终态行），
+/// 旧口径「行留 Running 租约到期可再认领自愈」只在前一个 TTL 窗内成立。
 #[tokio::test]
-async fn guard_residual_wait_cap_abandons_without_terminal() {
+async fn guard_residual_wait_cap_settles_cancelled_not_silent_death() {
     let deps = setup(tools::ToolRegistry::new(), None).await;
     let store: Arc<dyn adk_core::DurableRunStore> =
         Arc::new(adk_core::run_store::InMemoryRunStore::new());
@@ -2095,11 +2097,12 @@ async fn guard_residual_wait_cap_abandons_without_terminal() {
         .unwrap_or_else(|e| panic!("恢复认领失败：{} {}", e.code, e.message))
         .unwrap_or_else(|| panic!("过期租约 run 必须可再认领"));
 
-    // guard 全程不释放，cap 120ms → 超限放弃（false）
+    // guard 全程不释放，cap 120ms → 超限（false），且行已收口 Cancelled
+    //（recovery 租约 150ms → hold 轮询量子 50ms，测试时延受控）
     let recovery = agent::AttendedDurable::without_backlog(
         store.clone(),
         "node-recovery",
-        Duration::from_secs(60),
+        Duration::from_millis(150),
     );
     let released = recovery
         .hold_until_guard_release(
@@ -2111,7 +2114,8 @@ async fn guard_residual_wait_cap_abandons_without_terminal() {
         .await;
     assert!(!released, "guard 长持下等待必须超限放弃");
     let _ = leases.release(guard).await;
-    // 核心断言：放弃 ≠ 判死——行仍非终态（Running，租约到期可再认领自愈）
+    // 核心断言（F-1）：放弃 ≠ 裸弃——显式终态 Cancelled，杜绝框架 EXHAUST 静默
+    // 判死路径（attempt 已烧尽的裸弃行在租约到期后被静默转 Failed、零事件）
     let record = store
         .get(&claimed.record.run_id)
         .await
@@ -2119,8 +2123,8 @@ async fn guard_residual_wait_cap_abandons_without_terminal() {
         .unwrap_or_else(|| panic!("run 行必须存在"));
     assert_eq!(
         record.state,
-        adk_core::run_store::RunState::Running,
-        "等待超限放弃不得转终态（区别于 attempts-exhausted 判死）"
+        adk_core::run_store::RunState::Cancelled,
+        "等待超限必须显式收口 Cancelled（裸放弃会被框架 EXHAUST 静默判死，F-1）"
     );
 }
 
@@ -2340,5 +2344,87 @@ async fn resume_answers_unanswered_calls_without_reexecution() {
         records[0].state,
         adk_core::run_store::RunState::Completed,
         "接管续跑收口 Completed"
+    );
+}
+
+/// F-1/F-2 回归锁：resume 时 guard 冲突（hold 观测与 acquire 之间的 TOCTOU 窗
+/// ——周期接管扫描短暂持有）**不判死不烧 attempt**：回持有等待（claim 心跳续
+/// 租）直至 guard 释放后正常续跑收口 Completed。
+#[tokio::test]
+async fn resume_guard_conflict_reholds_then_completes() {
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let mut deps = setup(tools::ToolRegistry::new(), None).await;
+    let store: Arc<dyn adk_core::DurableRunStore> =
+        Arc::new(adk_core::run_store::InMemoryRunStore::new());
+    let leases: Arc<dyn agent::SessionLease> = Arc::new(agent::StoreSessionLease::new(Arc::new(
+        adk_core::InMemoryLeaseStore::new(),
+    )));
+    deps.leases = leases.clone();
+    deps.attended_runs = None; // resume 走显式参数（本测锁恢复面）
+    // resume 内层 hold 轮询量子 = lease_ttl/3：150ms → 50ms（测试时延受控）
+    deps.lease_ttl = Duration::from_millis(150);
+    let svc = AgentService::new(deps);
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&svc.deps().db, tenant, owner).await;
+    let _model = seed_default_model(&svc.deps().db, tenant, owner, team).await;
+    create_session(&svc.deps().sessions, tenant, owner, session).await;
+
+    // 前置持有（F-2 TOCTOU 形态：resume acquire 时 guard 仍被短暂持有）；
+    // 150ms 后释放（周期接管扫描软释放的测试等价）
+    let guard = leases
+        .acquire(session, owner, Duration::from_secs(600))
+        .await
+        .unwrap_or_else(|e| panic!("guard 获取失败：{e}"))
+        .unwrap_or_else(|| panic!("空库 guard 必须获取成功"));
+    let release_leases = leases.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = release_leases.release(guard).await;
+    });
+
+    // 恢复节点 begin（claim attempt=1；ttl 150ms → hold 心跳续租不脱租约）
+    let recovery = Arc::new(agent::AttendedDurable::without_backlog(
+        store.clone(),
+        "node-recovery",
+        Duration::from_millis(150),
+    ));
+    let claimed = recovery
+        .begin(tenant, owner, session, &run_input("run-f1", "你好"))
+        .await
+        .unwrap_or_else(|e| panic!("begin 失败：{e}"))
+        .unwrap_or_else(|| panic!("空队列 begin 必须认领"));
+
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-f1",
+        vec![vec![final_text("恢复收口", None)]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let mut sink = SharedSink::default();
+    let input = agent::restore_run_input(&claimed.record)
+        .ok_or_else(|| util::AppError::Internal("输入复原失败".into()))
+        .unwrap_or_else(|e| panic!("输入复原失败：{e}"));
+    svc.resume_run(
+        tenant, team, owner, session, &recovery, claimed, &input, &mut sink,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("guard 冲突必须回持有等待后正常续跑（F-1/F-2）：{e}"));
+    llm::test_support::reset_default();
+
+    // 核心断言：零 attempt 再烧（attempt==1）且显式收口 Completed（非静默判死）
+    let records = store
+        .list(adk_core::run_store::RunFilter::default().queue(agent::ATTENDED_QUEUE))
+        .await
+        .unwrap_or_else(|e| panic!("durable list 失败：{} {}", e.code, e.message));
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].state,
+        adk_core::run_store::RunState::Completed,
+        "guard 冲突回持有等待后必须正常收口（F-1：不静默判死）"
+    );
+    assert_eq!(
+        records[0].attempt, 1,
+        "持有等待零增量 attempt（F-1：不再烧）"
     );
 }

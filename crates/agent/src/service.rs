@@ -1107,8 +1107,11 @@ impl AgentService {
     /// 连接与重连客户端都能收到——客户端无感迁移）。
     ///
     /// 前置：调用方已完成本地注册表登记与 durable claim（单赢家 fencing）。
-    /// guard 残留冲突返回 Conflict（调用方放弃本次，guard 过期后重试——claim
-    /// 未 finish，attempt 不烧）。
+    /// guard 冲突（F-2 TOCTOU 窗：hold 观测 is_held=false 与 acquire 之间被周期
+    /// 接管扫描短暂持有）**不放弃 claim**——内部回 `hold_until_guard_release`
+    /// （claim 心跳续租，零增量 attempt）直至可抢；等待超限显式收口 Cancelled
+    /// （F-1：裸放弃会被框架 claim 的 EXHAUST 分支静默判死——attempt≥
+    /// max_attempts 的过期租约行直接转 Failed 终态，无 SSE 无终态行无日志）。
     #[allow(clippy::too_many_arguments)]
     pub async fn resume_run(
         &self,
@@ -1121,14 +1124,41 @@ impl AgentService {
         input: &RunInput,
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
-        // ① 会话互斥 guard（与在线 run 同域同 TTL——[ha].session_lease_ttl_secs）
-        let mut guard = Some(
-            self.deps()
+        // ① 会话互斥 guard（与在线 run 同域同 TTL——[ha].session_lease_ttl_secs）。
+        // 冲突（None）回持有等待重试——见方法文档（F-1/F-2 收口：裸放弃会在
+        // attempt≥max 时被框架 EXHAUST 静默判死）。
+        let mut guard = Some(loop {
+            match self
+                .deps()
                 .leases
                 .acquire(session_id, owner_user_id, self.deps().lease_ttl)
                 .await?
-                .ok_or_else(|| AppError::Conflict("会话 guard 仍被持有（旧节点残留）".into()))?,
-        );
+            {
+                Some(g) => break g,
+                None => {
+                    tracing::info!(
+                        session = %session_id,
+                        durable_run_id = %claimed.record.run_id,
+                        "guard 冲突（接管扫描窗/活跃持有），回持有等待（claim 心跳续租零 attempt 损耗）"
+                    );
+                    if !durable
+                        .hold_until_guard_release(
+                            self.deps().leases.as_ref(),
+                            &claimed,
+                            session_id,
+                            self.deps().lease_ttl + Duration::from_secs(60),
+                        )
+                        .await
+                    {
+                        // 等待超限：claim 已被 hold_until_guard_release 收口
+                        // Cancelled（显式终态，F-1）——本节点退出续跑。
+                        return Err(AppError::Conflict(
+                            "会话 guard 长持不放，durable 行已收口 Cancelled".into(),
+                        ));
+                    }
+                }
+            }
+        });
         // ② 装配（在线同构路径；失败=判死不留复活面——恢复装配失败重试大概率
         //    同因复败，retryable:false 防续跑循环）
         let asm = match self
