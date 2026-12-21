@@ -335,32 +335,22 @@ impl AuthService {
             .ok_or(AppError::NotFound)?;
         let txn = self.db.conn().begin().await.map_err(db_err)?;
         let result = async {
-            // UUID 以绑定参数下发（SQLite uuid 列为 16 字节 blob，文本字面量比较恒不命中）
+            // UUID 以绑定参数下发（SQLite uuid 列为 16 字节 blob，文本字面量比较恒不命中）。
+            // 占位符经 db-core::dialect::build_stmt 按方言下发（NEW-2 同族收口：裸 `?`
+            // 经 from_sql_and_values 原样进 PG → syntax error；`{0}` 复用标记三方言
+            // 等价——PG `$1` 复用 / SQLite `?1` 复用 / MySQL `?` 展开重复登记）
             let backend = txn.get_database_backend();
             let u = sea_orm::Value::Uuid(Some(user_id));
-            async fn exec2<C: ConnectionTrait>(
-                txn: &C,
-                backend: sea_orm::DatabaseBackend,
-                sql: &str,
-                user: sea_orm::Value,
-            ) -> Result<(), AppError> {
-                txn.execute_raw(sea_orm::Statement::from_sql_and_values(
-                    backend,
-                    sql,
-                    [user.clone(), user],
-                ))
-                .await
-                .map(|_| ())
-                .map_err(db_err)
-            }
             async fn exec<C: ConnectionTrait>(
                 txn: &C,
                 backend: sea_orm::DatabaseBackend,
                 sql: &str,
-                user: sea_orm::Value,
+                user: &sea_orm::Value,
             ) -> Result<(), AppError> {
-                txn.execute_raw(sea_orm::Statement::from_sql_and_values(
-                    backend, sql, [user],
+                txn.execute_raw(db_core::dialect::build_stmt(
+                    backend,
+                    sql,
+                    std::slice::from_ref(user),
                 ))
                 .await
                 .map(|_| ())
@@ -370,63 +360,57 @@ impl AuthService {
             exec(
                 &txn,
                 backend,
-                "DELETE FROM session_events WHERE session_id IN (SELECT id FROM sessions WHERE owner_user_id = ?)",
-                u.clone(),
+                "DELETE FROM session_events WHERE session_id IN (SELECT id FROM sessions WHERE owner_user_id = {0})",
+                &u,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM session_assignments WHERE session_id IN (SELECT id FROM sessions WHERE owner_user_id = ?)",
-                u.clone(),
-            )
-            .await?;
-            exec2(
-                &txn,
-                backend,
-                "DELETE FROM approval_pending WHERE owner_user_id = ? OR session_id IN (SELECT id FROM sessions WHERE owner_user_id = ?)",
-                u.clone(),
+                "DELETE FROM session_assignments WHERE session_id IN (SELECT id FROM sessions WHERE owner_user_id = {0})",
+                &u,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM pending_injections WHERE session_id IN (SELECT id FROM sessions WHERE owner_user_id = ?)",
-                u.clone(),
+                "DELETE FROM approval_pending WHERE owner_user_id = {0} OR session_id IN (SELECT id FROM sessions WHERE owner_user_id = {0})",
+                &u,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM subagent_launches WHERE parent_session_id IN (SELECT id FROM sessions WHERE owner_user_id = ?)",
-                u.clone(),
+                "DELETE FROM pending_injections WHERE session_id IN (SELECT id FROM sessions WHERE owner_user_id = {0})",
+                &u,
+            )
+            .await?;
+            exec(
+                &txn,
+                backend,
+                "DELETE FROM subagent_launches WHERE parent_session_id IN (SELECT id FROM sessions WHERE owner_user_id = {0})",
+                &u,
             )
             .await?;
             // ② fork 指针切割（fk_sessions_fork_src Restrict：会话级联删除前无引用）
             exec(
                 &txn,
                 backend,
-                "UPDATE sessions SET fork_session_id = NULL WHERE fork_session_id IN (SELECT id FROM sessions WHERE owner_user_id = ?)",
-                u.clone(),
+                "UPDATE sessions SET fork_session_id = NULL WHERE fork_session_id IN (SELECT id FROM sessions WHERE owner_user_id = {0})",
+                &u,
             )
             .await?;
             // ③ 授权关系：本账号创建的（fk_grants_creator Restrict）与指向本账号的
-            exec2(
+            exec(
                 &txn,
                 backend,
-                "DELETE FROM grants WHERE created_by = ? OR subject_id = ?",
-                u.clone(),
+                "DELETE FROM grants WHERE created_by = {0} OR subject_id = {0}",
+                &u,
             )
             .await?;
             // ④ 用户行：FK 级联收尾（sessions/api_tokens/user_identities/
             // approval_rules/attachments/team_members）
-            exec(
-                &txn,
-                backend,
-                "DELETE FROM users WHERE id = ?",
-                u.clone(),
-            )
-            .await?;
+            exec(&txn, backend, "DELETE FROM users WHERE id = {0}", &u).await?;
             Ok(())
         }
         .await;

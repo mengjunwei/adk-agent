@@ -261,48 +261,54 @@ impl SessionService {
     pub async fn purge(&self, tenant_id: Uuid, id: Uuid) -> AppResult<()> {
         self.find_model(tenant_id, id).await?;
         let txn = self.db.conn().begin().await.map_err(db_err)?;
-        // UUID 以绑定参数下发（SQLite uuid 列为 16 字节 blob，文本字面量比较恒不命中）
+        // UUID 以绑定参数下发（SQLite uuid 列为 16 字节 blob，文本字面量比较恒不命中）。
+        // 占位符经 db-core::dialect::build_stmt 按方言下发（NEW-2：裸 `?` 经
+        // from_sql_and_values 原样进 PG → syntax error，会话删除确定性 5002；
+        // 回归锁 tests/dialect_purge_test.rs 双方言）
         let backend = txn.get_database_backend();
-        let bind = |sql: &str, values: Vec<sea_orm::Value>| -> sea_orm::Statement {
-            sea_orm::Statement::from_sql_and_values(backend, sql, values)
-        };
         let s = sea_orm::Value::Uuid(Some(id));
         let t = sea_orm::Value::Uuid(Some(tenant_id));
         // 无 FK 派生旁表（FK 豁免②/豁免面）：先清，再删会话行
-        txn.execute_raw(bind(
-            "DELETE FROM session_events WHERE session_id = ? AND tenant_id = ?",
-            vec![s.clone(), t.clone()],
+        txn.execute_raw(db_core::dialect::build_stmt(
+            backend,
+            "DELETE FROM session_events WHERE session_id = {0} AND tenant_id = {1}",
+            &[s.clone(), t.clone()],
         ))
         .await
         .map_err(db_err)?;
-        txn.execute_raw(bind(
-            "DELETE FROM session_assignments WHERE session_id = ?",
-            vec![s.clone()],
+        txn.execute_raw(db_core::dialect::build_stmt(
+            backend,
+            "DELETE FROM session_assignments WHERE session_id = {0}",
+            std::slice::from_ref(&s),
         ))
         .await
         .map_err(db_err)?;
-        txn.execute_raw(bind(
-            "DELETE FROM approval_pending WHERE session_id = ? AND tenant_id = ?",
-            vec![s.clone(), t.clone()],
+        txn.execute_raw(db_core::dialect::build_stmt(
+            backend,
+            "DELETE FROM approval_pending WHERE session_id = {0} AND tenant_id = {1}",
+            &[s.clone(), t.clone()],
         ))
         .await
         .map_err(db_err)?;
-        txn.execute_raw(bind(
-            "DELETE FROM pending_injections WHERE session_id = ?",
-            vec![s.clone()],
+        txn.execute_raw(db_core::dialect::build_stmt(
+            backend,
+            "DELETE FROM pending_injections WHERE session_id = {0}",
+            std::slice::from_ref(&s),
         ))
         .await
         .map_err(db_err)?;
-        txn.execute_raw(bind(
-            "DELETE FROM subagent_launches WHERE parent_session_id = ? AND tenant_id = ?",
-            vec![s.clone(), t.clone()],
+        txn.execute_raw(db_core::dialect::build_stmt(
+            backend,
+            "DELETE FROM subagent_launches WHERE parent_session_id = {0} AND tenant_id = {1}",
+            &[s.clone(), t.clone()],
         ))
         .await
         .map_err(db_err)?;
         // fork 自引用 Restrict：他人 fork 指向本会话的指针置空（溯源让位删除可行性）
-        txn.execute_raw(bind(
-            "UPDATE sessions SET fork_session_id = NULL WHERE fork_session_id = ?",
-            vec![s.clone()],
+        txn.execute_raw(db_core::dialect::build_stmt(
+            backend,
+            "UPDATE sessions SET fork_session_id = NULL WHERE fork_session_id = {0}",
+            std::slice::from_ref(&s),
         ))
         .await
         .map_err(db_err)?;
