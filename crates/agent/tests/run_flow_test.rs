@@ -2753,5 +2753,5 @@ async fn guard_renewal_extends_lease_beyond_ttl() {
         !leases.is_held(session).await,
         "停止续租后 guard 必须按 TTL 过期自愈（panic 残留路径不得被续租续命）"
     );
-    drop(guard); // 凭据未显式释放（过期收敛面——Drop 不触库）
+    // guard 凭据未显式 release（过期收敛面——续租停止后由 TTL 收敛）
 }
