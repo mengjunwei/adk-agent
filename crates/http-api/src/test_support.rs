@@ -231,7 +231,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         static_dir: None,
         embedded: false,
         allowed_origins: Vec::new(),
-        runs: crate::routes::RunRegistry::default(),
+        runs: std::sync::Arc::new(crate::routes::RunRegistry::default()),
     };
     // 审计记录挂 no-op（测试不落审计行；真实实现由 server-core 装配直填，ledger ⑤）
     inner.audit = Some(Arc::new(crate::audit::NoopRecorder));
@@ -319,6 +319,8 @@ pub fn mock_agent_echo(
         durable_runs: None,
         // 记忆后端（[memory] 域）：http-api 测试不装配，恒 None（零泄漏缺省）
         memory: None,
+        // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
+        attended_runs: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         // 子代理宿主装配槽（P3 Task 5）：http-api 测试为 attended 路径，槽恒空
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
@@ -373,6 +375,8 @@ pub fn mock_agent_with_tools(
         durable_runs: None,
         // 记忆后端（[memory] 域）：http-api 测试不装配，恒 None（零泄漏缺省）
         memory: None,
+        // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
+        attended_runs: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
         // 子代理宿主装配槽：http-api 测试为 attended 路径，槽恒空
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),

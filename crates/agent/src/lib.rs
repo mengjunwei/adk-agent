@@ -27,7 +27,7 @@ pub use deps::{
     SubagentSlot, TeamTools, ToolsetSource,
 };
 pub use durable::{
-    restore_run_input, AttendedDurable, BacklogRx, BacklogTx, HeartbeatHandle, ATTENDED_QUEUE,
+    ATTENDED_QUEUE, AttendedDurable, BacklogRx, BacklogTx, HeartbeatHandle, restore_run_input,
 };
 pub use history_compactor::SummarizingHistoryProcessor;
 pub use hooks::PlatformHooks;

@@ -179,7 +179,7 @@ pub async fn serve_cluster(
         store: lease_bridge,
         node_uuid: self_node_uuid,
     });
-    let ds = crate::build_domain_services(
+    let mut ds = crate::build_domain_services(
         &cfg,
         Arc::clone(&db),
         Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
@@ -249,6 +249,27 @@ pub async fn serve_cluster(
         goal_assembly.as_ref().map(|a| a.runtime.clone()),
         subagent_assembly.as_ref().map(|a| a.runtime()),
     );
+
+    // attended 恢复 worker spawn（HA H2，cluster 面）：backlog 交接 + 空闲轮询
+    // 双源 claim `attended` 队列——他节点宕机的残留 run 由本节点 checkpoint 续跑
+    // （SSE 经 bus 全节点可达，客户端无感迁移）。takeover 对齐 sticky 路由
+    //（session_router Some）；leases 与 run 侧同一互斥出口（DomainServices 携出）。
+    if let Some((durable, backlog)) = ds.attended.take() {
+        crate::attended_recovery::spawn(
+            crate::attended_recovery::RecoveryDeps {
+                agent: Arc::clone(&ds.agent),
+                durable,
+                leases: Arc::clone(&ds.leases),
+                poll_interval: Duration::from_millis(cfg.ha.attended_poll_interval_ms),
+                registry: Arc::clone(&state.runs),
+                bus: ds.bus.clone(),
+                db: Arc::clone(&db),
+                session_router: Some(Arc::clone(&session_router)),
+            },
+            backlog,
+            shutdown.clone(),
+        );
+    }
 
     // M4 接线：三后台回路（生命周期同 NodeSync——select shutdown 自退；tick 幂等，
     // 失败下轮重试）。间隔口径：assignment TTL 30s——心跳 10s（每 TTL 三次续租，

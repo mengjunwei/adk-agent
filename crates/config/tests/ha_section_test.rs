@@ -70,8 +70,14 @@ fn ha_section_tuned_fast_parses() {
     assert_eq!(cfg.ha.session_lease_ttl_secs, 120, "guard 调快到 120s");
     assert_eq!(cfg.ha.assignment_ttl_secs, 10, "assignment TTL 调快到 10s");
     assert_eq!(cfg.ha.node_sync_interval_secs, 2, "同步间隔调密到 2s");
-    assert_eq!(cfg.ha.attended_lease_ttl_secs, 30, "attended 租约调快到 30s");
-    assert_eq!(cfg.ha.attended_poll_interval_ms, 500, "恢复轮询调密到 500ms");
+    assert_eq!(
+        cfg.ha.attended_lease_ttl_secs, 30,
+        "attended 租约调快到 30s"
+    );
+    assert_eq!(
+        cfg.ha.attended_poll_interval_ms, 500,
+        "恢复轮询调密到 500ms"
+    );
     cfg.validate()
         .unwrap_or_else(|e| panic!("调快档必须通过装配校验：{e}"));
 }

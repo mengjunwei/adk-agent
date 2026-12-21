@@ -99,6 +99,8 @@ async fn setup() -> AgentDeps {
         durable_runs: None,
         // 记忆后端（[memory] 域）：本测试不装配，恒 None（零泄漏缺省）
         memory: None,
+        // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
+        attended_runs: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
     }
 }

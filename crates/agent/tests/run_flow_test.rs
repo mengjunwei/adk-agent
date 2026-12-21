@@ -276,6 +276,8 @@ async fn setup(
         durable_runs: None,
         // 记忆后端（[memory] 域）：本测试不装配，恒 None（零泄漏缺省）
         memory: None,
+        // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
+        attended_runs: None,
         audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
     }
 }
@@ -1713,5 +1715,158 @@ async fn team_toolset_source_is_used() {
         calls,
         vec![(team, tenant)],
         "tools_for 收到的 (team, tenant) 必须与 run 入参一致，实际 {calls:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// HA H2：attended durable 镜像 + 接管续跑
+// ---------------------------------------------------------------------------
+
+/// 在线 run 镜像面：deps.attended_runs=Some 时 run 经 durable begin/claim/finish
+/// 落 InMemoryRunStore——执行完成即 Completed（节点不再持有未完结 run，恢复面
+/// 无可认领对象=无复活面）。
+#[tokio::test]
+async fn attended_run_mirrors_to_durable_store() {
+    // 全局 mock 与其他 install_default 测试互斥（MOCK_LOCK 串行）
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let mut deps = setup(tools::ToolRegistry::new(), None).await;
+    let store: Arc<dyn adk_core::DurableRunStore> =
+        Arc::new(adk_core::run_store::InMemoryRunStore::new());
+    deps.attended_runs = Some(Arc::new(agent::AttendedDurable::without_backlog(
+        store.clone(),
+        "node-a",
+        Duration::from_secs(60),
+    )));
+    let svc = AgentService::new(deps);
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&svc.deps().db, tenant, owner).await;
+    let _model = seed_default_model(&svc.deps().db, tenant, owner, team).await;
+    create_session(&svc.deps().sessions, tenant, owner, session).await;
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-attended",
+        vec![vec![final_text("镜像轮完成", usage_15())]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let mut sink = SharedSink::default();
+    svc.run(
+        tenant,
+        team,
+        owner,
+        session,
+        run_input("run-att-1", "你好"),
+        &mut sink,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("镜像轮 run 失败：{e}"));
+    llm::test_support::reset_default();
+
+    // durable store 侧：恰一条 attended run，状态 Completed（业务 run_id 随
+    // idempotency_key 落 input JSON）
+    let records = store
+        .list(adk_core::run_store::RunFilter::default().queue(agent::ATTENDED_QUEUE))
+        .await
+        .unwrap_or_else(|e| panic!("durable list 失败：{} {}", e.code, e.message));
+    assert_eq!(records.len(), 1, "attended 队列恰一条镜像 run");
+    assert_eq!(
+        records[0].state,
+        adk_core::run_store::RunState::Completed,
+        "收尾 settle 后镜像 run 必为 Completed"
+    );
+    assert!(
+        records[0]
+            .input
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s == "run-att-1"),
+        "业务 run_id 随 input JSON 落库（恢复面复原依赖）"
+    );
+}
+
+/// 接管续跑：崩溃节点 begin 后「死」（claim 租约过期不 settle）→ 恢复节点认领
+/// 过期租约 run → resume_run（补答 + 空 user turn 续跑）→ durable Completed +
+/// SSE 终态可达（attempt+1 可观测）。
+#[tokio::test]
+async fn resume_run_takes_over_expired_claim() {
+    // 全局 mock 与其他 install_default 测试互斥（MOCK_LOCK 串行）
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let store: Arc<dyn adk_core::DurableRunStore> =
+        Arc::new(adk_core::run_store::InMemoryRunStore::new());
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    let _model = seed_default_model(&deps.db, tenant, owner, team).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+
+    // 崩溃节点：begin 认领（租约 50ms）后「死」——不 settle
+    let crashed = agent::AttendedDurable::without_backlog(
+        store.clone(),
+        "node-crash",
+        Duration::from_millis(50),
+    );
+    let _crashed_claim = crashed
+        .begin(tenant, owner, session, &run_input("run-res-1", "你好"))
+        .await
+        .unwrap_or_else(|e| panic!("崩溃节点 begin 失败：{e}"))
+        .unwrap_or_else(|| panic!("空队列 begin 必须认领到本 run"));
+    // 租约过期 → 恢复节点认领（单赢家 fencing；attempt 已计 1）
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let recovery = agent::AttendedDurable::without_backlog(
+        store.clone(),
+        "node-recovery",
+        Duration::from_secs(60),
+    );
+    let claimed = store
+        .claim(
+            agent::ATTENDED_QUEUE,
+            "node-recovery",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("恢复认领失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("过期租约 run 必须可再认领"));
+    assert_eq!(
+        claimed.record.attempt, 2,
+        "恢复 claim 计 attempt+1（崩溃原始 + 恢复）"
+    );
+
+    // 恢复节点续跑：restore_run_input 复原（messages 不复原）→ resume_run
+    let svc = AgentService::new(deps);
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-resume",
+        vec![vec![final_text("恢复续跑完成", None)]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let mut sink = SharedSink::default();
+    let input = agent::restore_run_input(&claimed.record)
+        .ok_or_else(|| util::AppError::Internal("输入复原失败".into()))
+        .unwrap_or_else(|e| panic!("输入复原失败：{e}"));
+    svc.resume_run(
+        tenant, team, owner, session, &recovery, claimed, &input, &mut sink,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("接管续跑失败：{e}"));
+    llm::test_support::reset_default();
+
+    // durable 侧：Completed 收口（不再有可认领对象——恢复收敛无复活面）
+    let records = store
+        .list(adk_core::run_store::RunFilter::default().queue(agent::ATTENDED_QUEUE))
+        .await
+        .unwrap_or_else(|e| panic!("durable list 失败：{} {}", e.code, e.message));
+    assert_eq!(records.len(), 1, "队列仍恰一条");
+    assert_eq!(
+        records[0].state,
+        adk_core::run_store::RunState::Completed,
+        "接管续跑收口 Completed"
+    );
+    // SSE 终态：恢复面下发 RunFinished（bus sink 语义——客户端无感迁移面）
+    assert!(
+        sink.snapshot().iter().any(
+            |ev| matches!(ev, wire::SseEvent::RunFinished { run_id } if run_id == "run-res-1")
+        ),
+        "恢复续跑必须下发 RunFinished 终态帧"
     );
 }

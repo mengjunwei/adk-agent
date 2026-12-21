@@ -21,8 +21,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::run_store::{ClaimedRun, NewRun, OnConflict, RunCheckpointRef, RunOutcome};
 use adk_core::DurableRunStore;
+use adk_core::run_store::{ClaimedRun, NewRun, OnConflict, RunCheckpointRef, RunOutcome};
 use tokio_util::sync::CancellationToken;
 use util::{AppError, AppResult};
 use uuid::Uuid;
@@ -176,7 +176,11 @@ impl AttendedDurable {
         // Queued），claim 先返回它们——捎带给恢复 worker，继续认领直到本 run。
         // 上限兜底防异常积压打爆本轮（残留留给恢复 worker 轮询收敛）。
         for _ in 0..16 {
-            match self.store.claim(ATTENDED_QUEUE, &self.worker, self.lease_ttl).await {
+            match self
+                .store
+                .claim(ATTENDED_QUEUE, &self.worker, self.lease_ttl)
+                .await
+            {
                 Ok(Some(claimed)) if claimed.record.run_id == durable_run_id => {
                     return Ok(Some(claimed));
                 }
@@ -311,12 +315,12 @@ impl AttendedDurable {
 
     /// 收尾落库（run_locked 终态统一出口）：Completed/Failed{retryable:false}/
     /// Cancelled。fencing 拒绝（stale epoch）只 warn——旧主不得覆盖新主。
-    pub async fn finish(
-        &self,
-        claim: &ClaimedRun,
-        outcome: RunOutcome,
-    ) {
-        if let Err(e) = self.store.finish(&claim.record.run_id, claim.epoch, outcome).await {
+    pub async fn finish(&self, claim: &ClaimedRun, outcome: RunOutcome) {
+        if let Err(e) = self
+            .store
+            .finish(&claim.record.run_id, claim.epoch, outcome)
+            .await
+        {
             tracing::warn!(
                 durable_run_id = %claim.record.run_id,
                 error = %e.message,

@@ -103,7 +103,9 @@ impl AgentService {
         // epoch）+ 心跳 spawn。存储故障/被抢降级 Ok(None)=内存簿记照常执行（记忆
         // 域外的旁路面，不阻断 run）；Conflict 路径先释 guard 再上抛（跳过 ④）。
         let attended = match &self.deps().attended_runs {
-            Some(durable) => match durable.begin(tenant_id, owner_user_id, session_id, &input).await
+            Some(durable) => match durable
+                .begin(tenant_id, owner_user_id, session_id, &input)
+                .await
             {
                 Ok(Some(claim)) => {
                     let heartbeat = durable.spawn_heartbeat(&claim);
@@ -216,6 +218,7 @@ impl AgentService {
                     )
                     .await;
                 }
+                let assemble_error = ErrorEnvelope::from(&e).message;
                 let _ = self
                     .emit(
                         session_id,
@@ -229,13 +232,12 @@ impl AgentService {
                     .await;
                 // attended 收尾（HA H2）：装配失败=零进展错误终态——durable 判死
                 //（retryable:false），不留 claim 给恢复 worker 复活已报错的 run
-                if let (Some(a), Some(durable)) =
-                    (&attended, self.deps().attended_runs.as_deref())
+                if let (Some(a), Some(durable)) = (&attended, self.deps().attended_runs.as_deref())
                 {
                     a.settle(
                         durable,
                         adk_core::run_store::RunOutcome::Failed {
-                            error: format!("装配失败：{}", envelope.message),
+                            error: format!("装配失败：{assemble_error}"),
                             retryable: false,
                             backoff: None,
                         },
@@ -259,9 +261,7 @@ impl AgentService {
             )
             .await
         {
-            if let (Some(a), Some(durable)) =
-                (&attended, self.deps().attended_runs.as_deref())
-            {
+            if let (Some(a), Some(durable)) = (&attended, self.deps().attended_runs.as_deref()) {
                 a.settle(durable, adk_core::run_store::RunOutcome::Cancelled)
                     .await;
             }
@@ -272,10 +272,9 @@ impl AgentService {
         // 供 cancel 面 request_cancel 寻址；checkpoint 先落引用再动会话（框架恢复
         // 语义——接管续跑从 checkpoint 重放）。尽力而为：失败仅 warn 不阻断。
         if let Some(a) = &attended {
-            self.runtimes()
-                .with_mut(session_id, |rt| {
-                    rt.attended_run_id = Some(a.claim.record.run_id.clone())
-                });
+            self.runtimes().with_mut(session_id, |rt| {
+                rt.attended_run_id = Some(a.claim.record.run_id.clone())
+            });
             if let Some(durable) = self.deps().attended_runs.as_deref() {
                 durable
                     .checkpoint_session(&a.claim, session_id, &input.run_id)
@@ -353,8 +352,9 @@ impl AgentService {
                     serde_json::json!({ "run_id": input.run_id }),
                 ),
                 (PumpOutcome::Failed { err, .. }, false) => {
+                    // AppError 无 Clone 且 message 非公有一一细节经借用映射信封取
                     adk_core::run_store::RunOutcome::Failed {
-                        error: err.message.clone(),
+                        error: ErrorEnvelope::from(err).message,
                         retryable: false,
                         backoff: None,
                     }
@@ -1076,6 +1076,7 @@ impl AgentService {
     /// 前置：调用方已完成本地注册表登记与 durable claim（单赢家 fencing）。
     /// guard 残留冲突返回 Conflict（调用方放弃本次，guard 过期后重试——claim
     /// 未 finish，attempt 不烧）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn resume_run(
         &self,
         tenant_id: Uuid,
@@ -1098,7 +1099,14 @@ impl AgentService {
         // ② 装配（在线同构路径；失败=判死不留复活面——恢复装配失败重试大概率
         //    同因复败，retryable:false 防续跑循环）
         let asm = match self
-            .assemble(tenant_id, team_id, owner_user_id, session_id, input, &mut guard)
+            .assemble(
+                tenant_id,
+                team_id,
+                owner_user_id,
+                session_id,
+                input,
+                &mut guard,
+            )
             .await
         {
             Ok(a) => a,
@@ -1125,10 +1133,9 @@ impl AgentService {
         durable
             .checkpoint_session(&claimed, session_id, &input.run_id)
             .await;
-        self.runtimes()
-            .with_mut(session_id, |rt| {
-                rt.attended_run_id = Some(claimed.record.run_id.clone())
-            });
+        self.runtimes().with_mut(session_id, |rt| {
+            rt.attended_run_id = Some(claimed.record.run_id.clone())
+        });
         let heartbeat = durable.spawn_heartbeat(&claimed);
         // ④ 框架恢复语义：补答未答工具调用（开始无结果答 outcome_unknown、已完
         //    成答账本记录——零二次执行）。补答失败不阻断（以空补答续跑，模型侧
@@ -1136,7 +1143,7 @@ impl AgentService {
         let identity = identity_of(tenant_id, owner_user_id, session_id)?;
         match asm
             .runner
-            .recover_unanswered_calls(&identity.user_id, &identity.session_id)
+            .recover_unanswered_calls(identity.user_id.as_ref(), identity.session_id.as_ref())
             .await
         {
             Ok(n) if n > 0 => {
@@ -1196,7 +1203,7 @@ impl AgentService {
                     serde_json::json!({ "run_id": input.run_id }),
                 ),
                 PumpOutcome::Failed { err, .. } => adk_core::run_store::RunOutcome::Failed {
-                    error: err.message.clone(),
+                    error: ErrorEnvelope::from(err).message,
                     retryable: false,
                     backoff: None,
                 },
