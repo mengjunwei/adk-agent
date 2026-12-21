@@ -151,10 +151,12 @@ impl AgentService {
         // ②'' guard 执行期续租（F-5）：run 时长不再受 guard TTL 硬上限（互斥域
         //    本义恢复——runLimits 承担上限）；panic/提前退出由 LeaseRenewal Drop
         //    兜底取消——续租不与死 run 脱钩（否则 panic 残留续租使 TTL 自愈失效、
-        //    会话死锁 4002）。
+        //    会话死锁 4002）。owner 取 guard 自带凭据（集群 NodeScopedSessionLease
+        //    以节点 UUID 覆写 acquire 的 owner 入参——凭据 owner 才是真实持有者，
+        //    用 owner_user_id 会在集群下续租恒 stale）。
         let mut renewal = guard
             .as_ref()
-            .map(|g| self.spawn_guard_renewal(session_id, owner_user_id, g.generation));
+            .map(|g| self.spawn_guard_renewal(session_id, g.owner, g.generation));
 
         // ③ 主体（resolve/装配/流消费/收尾）。guard 以 Option 外置、run_locked 借用：
         //    装配期任何 `?` 提前返回时 guard 仍在 Option 里，④ 统一释放（审查 C2：
@@ -1363,11 +1365,12 @@ impl AgentService {
             rt.attended_run_id = Some(claimed.record.run_id.clone())
         });
         let heartbeat = durable.spawn_heartbeat(&claimed);
-        // ③' guard 执行期续租（F-5，在线 run ②'' 同款；Drop 兜底覆盖 ④
+        // ③' guard 执行期续租（F-5，在线 run ②'' 同款——owner 取 guard 自带
+        //    凭据，集群节点身份覆写下才不会续租恒 stale；Drop 兜底覆盖 ④
         //    identity_of 的 `?` 提前退出路径）
         let mut renewal = guard
             .as_ref()
-            .map(|g| self.spawn_guard_renewal(session_id, owner_user_id, g.generation));
+            .map(|g| self.spawn_guard_renewal(session_id, g.owner, g.generation));
         // ④ 框架恢复语义：补答未答工具调用（开始无结果答 outcome_unknown、已完
         //    成答账本记录——零二次执行）。补答失败不阻断（以空补答续跑，模型侧
         //    感知未知结果）。
