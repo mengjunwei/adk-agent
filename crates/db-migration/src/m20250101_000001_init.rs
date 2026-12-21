@@ -1283,7 +1283,11 @@ async fn create_session_events_postgres(manager: &SchemaManager<'_>) -> Result<(
     manager
         .get_connection()
         .execute_unprepared(
-            "CREATE INDEX IF NOT EXISTS idx_session_events_tenant\
+            // 返工对照（WSL 集成测试发现 #3 PG 首迁移必败）：Rust `\` 续行吞掉行首
+            // 空白，索引名与 ON 粘连成 idx_session_events_tenantON → PG 语法错。
+            // 本文件 PG DDL 全部 6 处续行已补前置空格（续行符只吞换行不吞前导空白
+            // 的语义下，空格必须在反斜杠之前落字面量）。
+            "CREATE INDEX IF NOT EXISTS idx_session_events_tenant \
              ON session_events (tenant_id, session_id, ordinal);",
         )
         .await?;
@@ -1291,7 +1295,7 @@ async fn create_session_events_postgres(manager: &SchemaManager<'_>) -> Result<(
         manager
             .get_connection()
             .execute_unprepared(&format!(
-                "CREATE TABLE IF NOT EXISTS session_events_p{i}\
+                "CREATE TABLE IF NOT EXISTS session_events_p{i} \
                  PARTITION OF session_events FOR VALUES WITH (MODULUS 16, REMAINDER {i});"
             ))
             .await?;
@@ -1314,14 +1318,16 @@ async fn create_audit_logs_postgres(manager: &SchemaManager<'_>) -> Result<(), D
            ip varchar(45),\
            PRIMARY KEY (created_at, id)\
          ) PARTITION BY RANGE (created_at);",
-        "CREATE TABLE IF NOT EXISTS audit_logs_p2026_12\
+        "CREATE TABLE IF NOT EXISTS audit_logs_p2026_12 \
          PARTITION OF audit_logs FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');",
         "CREATE TABLE IF NOT EXISTS audit_logs_pmax PARTITION OF audit_logs DEFAULT;",
-        "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant\
+        // 返工对照（同发现 #3）：以下 3 处 idx_audit_logs_* 续行同理补空格——
+        // 原形态 idx_audit_logs_tenant[/_user/_op]ON 粘连必败
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant \
          ON audit_logs (tenant_id, created_at);",
-        "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_user\
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_user \
          ON audit_logs (tenant_id, user_id, created_at);",
-        "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_op\
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_op \
          ON audit_logs (tenant_id, operation, created_at);",
     ] {
         manager.get_connection().execute_unprepared(sql).await?;

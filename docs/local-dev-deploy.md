@@ -195,3 +195,35 @@ cd apps/web && pnpm dev               # 5173，/api 代理 → 8080
 - **所有 cargo 编译与测试**（开发验证编译、测试执行、最终编译）**由部署 agent 统一执行**，开发 worker 不自行跑 `cargo build` / `cargo test`。
 - 开发 worker 需要编译/测试验证时，按 orchestration 协议向 `bot:adk-agent 部署` 发请求：注明工作区路径（`D:/code/rust/adk-agent`）、分支、要跑的命令与判定标准；**等待结果期间不得改动该工作区的代码文件**（避免部署 agent 编译到改一半的状态），结果回来后再继续修改或推进。
 - 文档/说明类文件（`docs/` 下的 Markdown）不参与编译，可随时编辑。
+
+## 9. 集群形态（cluster profile）：节点环境变量与首启组建（B1）
+
+集群节点须以 `cluster` feature 编译的 server 启动（`cargo run -p server --features cluster -- --config <cluster 配置>`），必设环境变量：
+
+| 变量 | 含义 |
+|---|---|
+| `ADK_NODE_ID` | 节点号（u64，运维分配；Raft voter 号） |
+| `ADK_ADVERTISE_ADDR` | 本节点对外地址（含 scheme，如 `http://10.0.0.1:8080`）——未配置时以 `[server] listen` 兜底（`0.0.0.0` 兜底地址不可路由，生产必配） |
+| `ADK_NODE_UUID` / `ADK_DATA_DIR` | 可选：节点 UUID（缺省首启生成持久化）与数据目录（缺省 `./data/node-<ADK_NODE_ID>`） |
+| `ADK_BOOTSTRAP_MEMBERS` | 可选：首启组建清单，`node_id=addr` 逗号分隔（如 `1=http://10.0.0.1:8080,2=http://10.0.0.2:8080,3=http://10.0.0.3:8080`），须含本节点号。设了即挂组建回路：http 监听就绪后后台重试 `RaftNode::bootstrap` 至集群选出 Leader（多节点并行同清单冷启动安全，幂等可常驻） |
+
+组建判定锚：`GET /internal/cluster/status`（集群网段内可达；`is_leader=true` 且 `meta.members` 非空即组建完成；组建完成前 `leader=null`）。
+
+手动组建入口（与 `ADK_BOOTSTRAP_MEMBERS` 等价、幂等可重入）：
+
+```sh
+# 单成员起步（其余节点随后 join）
+cargo run -p admin-cli -- cluster init --server http://10.0.0.1:8080 \
+  --member 1=http://10.0.0.1:8080
+# 三节点一次成型（全部节点先启动，任选其一提交）
+cargo run -p admin-cli -- cluster init --server http://10.0.0.1:8080 \
+  --member 1=http://10.0.0.1:8080 --member 2=http://10.0.0.2:8080 --member 3=http://10.0.0.3:8080
+
+# 动态加入（已组建集群）
+cargo run -p admin-cli -- cluster join --server http://10.0.0.1:8080 --node-id 2 --addr http://10.0.0.2:8080
+# 状态/退群
+cargo run -p admin-cli -- cluster status --server http://10.0.0.1:8080
+cargo run -p admin-cli -- cluster leave --server http://10.0.0.1:8080 --node-id 3
+```
+
+部署硬前提（代码注释之外在此登记）：gossip 端口 7946 节点间互通；`/internal/raft/*`、`/internal/cluster/*` 无鉴权，必须由部署层 ACL 限制在集群网段；节点间时钟偏差须远小于租约 TTL（NTP/chrony 数秒内）；集群共享存储为 PG + Redis + S3。

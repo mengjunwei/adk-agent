@@ -464,6 +464,25 @@ async fn approve_and_wake(rig: &Rig, run_id: &str, fingerprint: &str, session: &
     }
 }
 
+/// deny 决定 + wake（返工对照 WSL 集成测试发现 #12：审批停靠轮 deny 后不恢复——
+/// durable 面 deny 决策注入 + 恢复 claim 的行为锁；与 approve_and_wake 对称）。
+async fn deny_and_wake(rig: &Rig, run_id: &str, fingerprint: &str, session: &Uuid) {
+    if let Err(e) = rig
+        .approvals
+        .decide(
+            &rig.scope(session),
+            fingerprint,
+            adk_core::ToolApproval::deny().with_message("用户拒绝"),
+        )
+        .await
+    {
+        panic!("decide 失败：{} {}", e.code, e.message);
+    }
+    if let Err(e) = rig.runs.wake(run_id).await {
+        panic!("wake 失败：{} {}", e.code, e.message);
+    }
+}
+
 /// 断言停靠态：run Waiting + checkpoint=AwaitingApproval（返回指纹与 expires_at）。
 fn assert_parked(
     record: &adk_core::RunRecord,
@@ -988,5 +1007,68 @@ async fn wake_session_parked_ignores_sessions_without_parked_runs() {
             "Queued 轮不应被 wake 写 not_before，实际 {:?}",
             record.not_before
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试（返工对照 WSL 集成测试发现 #12）：deny 决策闭环——停靠轮 deny + wake →
+// claim 恢复轮消费拒绝（工具不执行、拒绝理由回模型）→ run Completed。deny 后
+// 静默终局/二次停靠 = 回归。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pause_mode_resume_after_denial() {
+    let rig = Rig::new([
+        ScriptedResponse::function_call("slow_tool", json!({ "amount": 42 })),
+        ScriptedResponse::text("拒绝后回答"),
+    ])
+    .await;
+    let session = Uuid::now_v7();
+    let snap = rig.start_goal(session, "决定后恢复的目标", None).await;
+    let run_id = rig.only_run_id().await;
+    let worker = make_worker(&rig);
+
+    // 停靠轮
+    match worker.claim_once(&CancellationToken::new()).await {
+        Ok(true) => {}
+        Ok(false) => panic!("首轮 run 应被 claim 执行"),
+        Err(e) => panic!("claim_once(停靠轮) 失败：{e}"),
+    }
+    let record = rig.run(&run_id).await;
+    let (fps, _) = assert_parked(&record, &run_id);
+    let fingerprint = fps[0].clone();
+
+    // deny + wake（与 approve_and_wake 对称）
+    deny_and_wake(&rig, &run_id, &fingerprint, &session).await;
+
+    // claim 恢复轮：拒绝注入 → 模型接续 → Completed
+    match worker.claim_once(&CancellationToken::new()).await {
+        Ok(true) => {}
+        Ok(false) => panic!("deny wake 后恢复轮应可 claim（不恢复 = 发现 #12 回归）"),
+        Err(e) => panic!("claim_once(恢复轮) 失败：{e}"),
+    }
+    let record = rig.run(&run_id).await;
+    if record.state != RunState::Completed {
+        panic!(
+            "deny 决策注入后 run 应 Completed（静默终局 = 发现 #12 回归），实际 {:?}",
+            record.state
+        );
+    }
+    let text = record
+        .result
+        .as_ref()
+        .and_then(|v| v.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if text != "拒绝后回答" {
+        panic!("deny 恢复轮应产出接续文本，实际 {text:?}");
+    }
+    if record.attempt != 1 {
+        panic!("waiting claim 不增 attempt，实际 {}", record.attempt);
+    }
+    // goal 保持 paused（等人工语义与 approve 面同口径——Completed 轮不自动续跑）
+    let goal = rig.goal(&snap.goal_id).await;
+    if goal.status != "paused" {
+        panic!("deny 恢复轮完成后 goal 应保持 paused，实际 {}", goal.status);
     }
 }

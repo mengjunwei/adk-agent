@@ -297,6 +297,11 @@ pub async fn load_session_ctx(
     }
     let tenant_id = row.tenant_id;
     let team_id = row.team_id;
+    // 审计作用域直写（返工对照 audit_mw 发现 #9）：run/steer/cancel/approve 族
+    // 与 sessions/goals/sharing/subagents 全部会话域端点经本漏斗解析上下文（不走
+    // FromRequestParts 提取器）——漏斗级写入使 run/approve 面审计行不再因单元格
+    // 无人写入落 Validation 1001 缺行；请求作用域外（测试直调）no-op。
+    crate::middleware::audit_mw::set_audit_scope(tenant_id, Some(team_id));
     let perms = state
         .authz
         .team_access(principal.user_id, team_id)

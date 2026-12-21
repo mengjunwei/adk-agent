@@ -1,6 +1,7 @@
 //! 会话路由与接管（设计 §3.1）：sticky by session + 租约 + 宕机接管补写 run_interrupted。
-//! 路由事实在共享 DB 的 session_assignments 表（写入方持会话租约）；互斥仲裁经 lease
-//! （fencing generation）；事件经 transcript 落库（§4.1 映射：run_interrupted 落库 kind）。
+//! 路由事实在共享 DB 的 session_assignments 表（行 CAS 仲裁）；互斥仲裁经 lease
+//! （fencing generation，guard 域只服务 run 执行互斥与 takeover 门①——assign 不落
+//! guard，M1 修复划界见 assign 注释）；事件经 transcript 落库（§4.1 映射：run_interrupted 落库 kind）。
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,6 +106,16 @@ impl SessionRouter {
     }
 
     /// sticky 路由：未过期且节点存活 → 原节点；否则选负载最低节点并写新 assignment。
+    ///
+    /// 【guard 域划界（集群审查 M1 修复——happy-path 4002 消除面）】本方法**不再
+    /// 获取会话租约 guard**：路由事实以 assignment 行 CAS 为准（本文件头部声明），
+    /// guard 域只服务两个语义——run 侧执行互斥（NodeScopedSessionLease 600s）与
+    /// takeover 仲裁门①。原实现 assign 后 acquire(target, 30s) 会挡住目标节点自身
+    /// 随后的首个 run acquire（桥接防重入对未过期 current 一律拒绝——无论 owner
+    /// 是否自己）→ 集群态每次新建/过期重指派后的 POST /run 都落 4002「会话已有
+    /// 活跃 run」。protective 窗口不回退：新落行的 30s 新鲜度本身就让 takeover 的
+    /// `!expired && !gone` 前提不成立（行是路由主事实）；带 run 的接管仍由 run
+    /// guard（600s）在门① 仲裁。
     pub async fn assign(&self, session_id: Uuid) -> AppResult<Uuid> {
         let now = chrono::Utc::now();
         if let Some(m) = self.row(session_id).await? {
@@ -136,24 +147,6 @@ impl SessionRouter {
         // 两轮均未收敛 = 持续外部写入竞争，报错交客户端重试。
         for _round in 0..2 {
             if self.write_assignment(session_id, target).await? {
-                // 租约兜底仲裁（assignment 行为主事实；owner 是目标节点 UUID 字符串）。
-                // None = 桥接防重入拒绝（他人持有效 guard 的分区残留，或目标即本节点
-                // 且本节点 run 持 600s guard——评审 I-2：同 owner 重入不得重授予，否则
-                // 会把活 run 的租约 TTL 顶成 30s）：路由事实已落行（assign 是显式的
-                // 会话转移意图），该残留不阻塞路由，由执行路径在该会话首次 run 前的
-                // lease 仲裁兜底——此处仅登记，不丢弃为无声失败。
-                if self
-                    .lease
-                    .acquire(session_id, target, self.ttl)
-                    .await?
-                    .is_none()
-                {
-                    tracing::warn!(
-                        session = %session_id,
-                        node = %target,
-                        "assign 落行成功但会话租约 guard 仍被有效持有（他人未释放/目标节点 run 持有）：路由已转移，首次 run 前由执行路径 lease 仲裁"
-                    );
-                }
                 return Ok(target);
             }
             // CAS 未命中：并发方（assign/takeover 赢家）已写入新鲜行——读回其事实采用
@@ -164,6 +157,45 @@ impl SessionRouter {
         Err(AppError::Internal(
             "assignment 并发竞争两轮未收敛（持续外部写入），请重试".into(),
         ))
+    }
+
+    /// 会话执行节点（M1/M2 跨节点寻址事实源）：未过期 guard 的持有者（节点 UUID
+    /// 口径）。run 进行中 owner=执行节点（600s 执行 guard）；空闲 sticky 期 owner=
+    /// 最近执行节点遗留 guard 过期后为 None（sticky 面退回 assignment 行）。None =
+    /// 全集群无有效 guard。
+    pub async fn lease_holder(&self, session_id: Uuid) -> AppResult<Option<Uuid>> {
+        self.lease.holder(session_id).await
+    }
+
+    /// 周期接管扫描（集群审查 M4 接线——后台回路调用面）：枚举 assignment 行已
+    /// 过期的会话并逐行尝试 [`takeover`](Self::takeover)（互斥双门在 takeover 内
+    /// 行级仲裁；他人有效 run guard 持有期间被门① 挡下即跳过——宕机执行节点带
+    /// 600s run guard 的接管延迟上限不变）。limit 限单轮扫描量（行多分轮消化）。
+    /// 返回本轮成功接管的会话清单（接管方补写 run_interrupted 由 takeover 内执行）。
+    pub async fn takeover_due(&self, limit: u64) -> AppResult<Vec<Uuid>> {
+        let now = chrono::Utc::now();
+        let rows: Vec<db_entities::session_assignments::Model> =
+            db_entities::session_assignments::Entity::find()
+                .filter(db_entities::session_assignments::Column::LeaseExpiresAt.lte(now))
+                .limit(Some(limit))
+                .all(self.db.conn())
+                .await
+                .map_err(|e| AppError::Database(format!("接管扫描查询失败：{e}")))?;
+        let mut taken = Vec::new();
+        for row in rows {
+            match self.takeover(row.session_id).await {
+                Ok(Some(_report)) => taken.push(row.session_id),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        session = %row.session_id,
+                        error = %e,
+                        "接管扫描单项失败（行级独立，下轮重试）"
+                    );
+                }
+            }
+        }
+        Ok(taken)
     }
 
     /// 当前 assignment 节点（不创建）。

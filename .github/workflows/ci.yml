@@ -26,6 +26,32 @@ jobs:
   cluster-feature:
     name: cluster feature 门控 clippy/test（cfg(feature) 面固化）
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: adk
+          POSTGRES_PASSWORD: adk
+          POSTGRES_DB: adk_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U adk"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      # 集群面测试接线（集群审查 M6 修复收口）：全栈 serve_cluster 装配/组建链
+      # （cluster_setup_test::cluster_stack_reaches_ready，B1 修复后含 bootstrap
+      # 真验）与 kv-redis 真后端三 trait 自此在 CI 真跑（原 env 未设恒 early-return
+      # 假跳过）。backend 免设——夹具从 DSN scheme 推断；S3 无 service——ready
+      # 路径不触网（ObjectStorage 构造惰性）。
+      ADK_TEST_CLUSTER: "1"
+      ADK_TEST_DB_DSN: postgres://adk:adk@127.0.0.1:5432/adk_test
+      ADK_TEST_REDIS: redis://127.0.0.1:6379
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -19,7 +19,11 @@ const UUID_SELF: &str = "01940000-0000-7000-8000-000000000009";
 
 async fn new_router(
     nodes: Vec<(String, String, u64)>,
-) -> Option<(Arc<SessionRouter>, Arc<db_core::Database>)> {
+) -> Option<(
+    Arc<SessionRouter>,
+    Arc<db_core::Database>,
+    agent::StoreSessionLease,
+)> {
     let db = common::setup_db().await?;
     let view = Arc::new(FakeView::with(nodes));
     let transcript = common::transcript_for(&db).await?;
@@ -27,17 +31,17 @@ async fn new_router(
     let router = Arc::new(SessionRouter::new(
         db.clone(),
         view,
-        lease,
+        lease.clone(),
         Arc::new(transcript),
         "http://10.0.0.9:8080",
         uuid::Uuid::parse_str(UUID_SELF).ok()?,
     ));
-    Some((router, db))
+    Some((router, db, lease))
 }
 
 #[tokio::test]
 async fn assign_is_sticky_within_lease() {
-    let Some((router, _db)) = new_router(vec![
+    let Some((router, _db, _lease)) = new_router(vec![
         ("http://10.0.0.1:8080".into(), UUID_A.into(), 5),
         ("http://10.0.0.2:8080".into(), UUID_B.into(), 1),
     ])
@@ -56,7 +60,7 @@ async fn assign_is_sticky_within_lease() {
 
 #[tokio::test]
 async fn assign_picks_least_loaded_node() {
-    let Some((router, _db)) = new_router(vec![
+    let Some((router, _db, _lease)) = new_router(vec![
         ("http://10.0.0.1:8080".into(), UUID_A.into(), 9),
         ("http://10.0.0.2:8080".into(), UUID_B.into(), 2),
         ("http://10.0.0.3:8080".into(), UUID_C.into(), 4),
@@ -74,9 +78,111 @@ async fn assign_picks_least_loaded_node() {
     );
 }
 
+/// M4 接线回归锁（takeover_due 扫描面）：仅过期行进入接管（补写 run_interrupted、
+/// 行易主）；未过期行不被触碰（不得误伤健康 sticky）。
+#[tokio::test]
+async fn takeover_due_scans_only_expired_rows() {
+    let db_holder = common::setup_db().await;
+    let Some(db) = db_holder else {
+        return;
+    };
+    let view = Arc::new(FakeView::with(vec![
+        ("http://10.0.0.1:8080".into(), UUID_A.into(), 0),
+        ("http://10.0.0.9:8080".into(), UUID_SELF.into(), 5),
+    ]));
+    let transcript = common::transcript_for(&db).await;
+    let Some(transcript) = transcript else {
+        return;
+    };
+    let (lease, _store, _clock) = common::lease_fixture();
+    let self_uuid = uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default();
+    let router = Arc::new(SessionRouter::new(
+        Arc::clone(&db),
+        view.clone(),
+        lease,
+        Arc::new(transcript),
+        "http://10.0.0.9:8080",
+        self_uuid,
+    ));
+    // 两个会话都 sticky 到 A（负载 0 < 本节点 5）
+    let sid1 = uuid::Uuid::new_v4();
+    let sid2 = uuid::Uuid::new_v4();
+    let first = router.assign(sid1).await.ok();
+    let Some(first) = first else {
+        return;
+    };
+    let _second = router.assign(sid2).await.ok();
+    common::seed_session(&db, sid1).await;
+    common::seed_session(&db, sid2).await;
+    common::insert_tail_events(&db, sid1, &[EventKind::RUN_STARTED, EventKind::MESSAGE]).await;
+    // 故障注入：A 宕机（视图消失）+ 仅 sid1 的 assignment 行过期（sid2 保持新鲜
+    // sticky——心跳面正常运转的健康会话）
+    {
+        let mut nodes = view.nodes.lock().await;
+        nodes.retain(|v| v.uuid != first.to_string());
+    }
+    common::expire_assignment(&db, sid1).await;
+    let taken = router.takeover_due(50).await.ok().unwrap_or_default();
+    assert_eq!(
+        taken,
+        vec![sid1],
+        "扫描面必须恰好命中过期行（未过期 sticky 不误伤）"
+    );
+    // 过期行接管完成：补写恰一条 run_interrupted
+    let n = common::count_events(&db, sid1, EventKind::RUN_INTERRUPTED).await;
+    assert_eq!(n, 1, "过期行接管必须补写 run_interrupted");
+    let n2 = common::count_events(&db, sid2, EventKind::RUN_INTERRUPTED).await;
+    assert_eq!(n2, 0, "未过期行不得被触碰补写");
+    // 未过期行属主不变（仍指向失联前的 A——sticky 新鲜期内不被重写）
+    let row2 = common::assignment_row(&db, sid2).await;
+    let Some(row2) = row2 else {
+        panic!("未过期 assignment 行不得被删除");
+    };
+    assert_eq!(
+        row2.node_id.to_string(),
+        UUID_A,
+        "未过期行属主不得被扫描面改写"
+    );
+}
+
+/// M1 修复回归锁：assign（新建/过期重指派）不再落会话 guard——目标节点随后的
+/// 首个 run acquire 不得被 assign 的 30s guard 挡成 None。原实现：桥接防重入对
+/// 未过期 current 一律拒绝（无论 owner 是否自己）→ 集群态每次新建/过期重指派后
+/// 的 POST /run 都落 4002「会话已有活跃 run」（happy-path 阻断）。
+#[tokio::test]
+async fn assign_does_not_grant_session_guard() {
+    let Some((router, _db, lease)) =
+        new_router(vec![("http://10.0.0.9:8080".into(), UUID_SELF.into(), 0)]).await
+    else {
+        return;
+    };
+    let sid = uuid::Uuid::new_v4();
+    let node = router.assign(sid).await.ok();
+    assert_eq!(
+        node.map(|u| u.to_string()),
+        Some(UUID_SELF.to_string()),
+        "唯一节点即本节点"
+    );
+    // run 侧 acquire（与生产 NodeScopedSessionLease 同构路径）：assign 后立即
+    // acquire 必须成功（600s 执行 guard 到手）——guard 域只归执行面
+    let guard = lease
+        .acquire(
+            sid,
+            uuid::Uuid::parse_str(UUID_SELF).ok().unwrap_or_default(),
+            Duration::from_secs(600),
+        )
+        .await
+        .ok()
+        .flatten();
+    assert!(
+        guard.is_some(),
+        "assign 后首个 run acquire 必须立即可达（assign 不得落 guard）"
+    );
+}
+
 #[tokio::test]
 async fn heartbeat_extends_lease() {
-    let Some((router, db)) =
+    let Some((router, db, _lease)) =
         new_router(vec![("http://10.0.0.9:8080".into(), UUID_SELF.into(), 0)]).await
     else {
         return;
@@ -285,6 +391,8 @@ async fn expired_but_node_alive_takeover() {
 
 /// P1-2 双主锁死：行过期但旧节点活着且持有效 lease guard（分区场景）——acquire 仲裁
 /// 必须放弃接管：不写行、不补写，待 guard 过期后再接管。
+/// （M1 修复后 guard 直接经执行面语义取得——assign 不再落 guard，接管仲裁的
+/// guard 域即 run 执行 guard；旧节点「仍在跑 run、只是心跳停了」直接模拟。）
 #[tokio::test]
 async fn takeover_aborts_while_guard_held() {
     let db_holder = common::setup_db().await;
@@ -304,7 +412,7 @@ async fn takeover_aborts_while_guard_held() {
     let router = Arc::new(SessionRouter::new(
         Arc::clone(&db),
         view,
-        lease,
+        lease.clone(),
         Arc::new(transcript),
         "http://10.0.0.9:8080",
         self_uuid,
@@ -320,8 +428,14 @@ async fn takeover_aborts_while_guard_held() {
     let Some(before) = before else {
         panic!("assign 后 assignment 行必须存在");
     };
-    // 故障注入：仅 assignment 行过期；A 仍在存活视图且其 lease guard 未过期
-    // （lease 表不动 = 模拟旧节点仍在跑 run、只是心跳回路停了）
+    // 故障注入：仅 assignment 行过期；A 仍在存活视图且其 run guard 未过期
+    // （lease 表直接落 A 的执行 guard = 模拟旧节点仍在跑 run、只是心跳回路停了）
+    let _a_guard = lease
+        .acquire(sid, first, Duration::from_secs(600))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("前置：A 的执行 guard 必须成功获取"));
     common::expire_assignment(&db, sid).await;
     let report = router.takeover(sid).await.ok().flatten();
     assert!(
@@ -497,9 +611,9 @@ async fn takeover_releases_guard_for_immediate_run_acquire() {
 // ---------------------------------------------------------------------------
 
 /// I-2 锁定 A（assign 指回本节点不顶租约）：本节点 run 持 600s guard + assignment
-/// 行心跳停摆的异常态下，assign 重指派回本节点——桥接防重入必须拒绝同 owner 重授予
-/// （自建版语义：None、行不动），不得把活 run 的 600s 租约顶成 30s（否则他节点
-/// takeover 门① 提前放行，双主窗口）。
+/// 行心跳停摆的异常态下，assign 重指派回本节点不得触碰租约域（M1 修复后 assign
+/// 完全不 acquire——守卫语义由「无接触」承担，锁保留防回归：run guard 的 epoch
+/// 与 600s 窗口必须原样，他节点 takeover 门① 不得被提前放行）。
 #[tokio::test]
 async fn assign_back_to_self_does_not_clobber_live_run_guard() {
     let Some(db) = common::setup_db().await else {

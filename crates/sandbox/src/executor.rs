@@ -211,7 +211,10 @@ mod unix_exec {
     use std::time::Duration;
 
     use adk_sandbox::{ExecRequest, Language, ProcessBackend, ProcessConfig};
-    use adk_sandbox::{SandboxError, SandboxPolicyBuilder};
+    // SandboxBackend trait import（返工对照：WSL 集成测试发现 #1 Linux 编译断裂——
+    // ProcessBackend::with_sandbox 产物调用 .execute 走 SandboxBackend trait 方法，
+    // 缺 import 落 E0599；Windows 面不编译本模块故三绿不可见。解锁补丁同款处方）
+    use adk_sandbox::{SandboxBackend, SandboxError, SandboxPolicyBuilder};
     use builtin_tools::ShellOutput;
     use util::{AppError, AppResult};
 

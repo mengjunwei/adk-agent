@@ -8,9 +8,9 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub seq: i64,
-    /// 路由键 = 会话 id（varchar(64) 迁移建）
-    #[sea_orm(column_type = "String(StringLen::N(64))")]
-    pub session_id: String,
+    /// 路由键 = 会话 id（uuid 键——PG/MySQL/SQLite 三方言实体同构，迁移返工对照
+    /// 注释见 m20251206_000002_board::create_pending_injections）
+    pub session_id: Uuid,
     /// 1 = board_post（单值；CHECK 留扩展位）
     pub kind: i16,
     /// 渲染好的通知信封文本

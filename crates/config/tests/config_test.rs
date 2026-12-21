@@ -71,3 +71,47 @@ fn schema_export_is_valid_json() {
     let v: serde_json::Value = serde_json::from_str(&s).unwrap_or_default();
     assert!(v.get("properties").is_some());
 }
+
+/// M3 修复回归锁（加载期校验面）：cluster + scheduler.enabled + mysql 业务库必须
+/// 在 validate 显式拒绝（schedule store 仅 postgres；不静默不生效）。
+#[test]
+fn cluster_scheduler_with_mysql_database_is_error() {
+    let bad = "profile = \"cluster\"\n\
+               [database]\nbackend = \"mysql\"\ndsn = \"mysql://u:p@h/db\"\n\
+               [storage]\nbackend = \"s3\"\nendpoint = \"http://s\"\nbucket = \"b\"\n\
+               [kv]\nbackend = \"redis\"\naddrs = [\"r:1\"]\n\
+               [cluster]\nseeds = [\"x:1\"]\n\
+               [scheduler]\nenabled = true\n";
+    let dir = std::env::temp_dir().join("cfg-test-cluster-sched-mysql.toml");
+    std::fs::write(&dir, bad).ok();
+    let cfg = load(Some(dir.to_str().unwrap_or_default())).unwrap_or_default();
+    let err = cfg
+        .validate()
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        err.contains("postgres"),
+        "cluster+mysql+scheduler 必须报错且指明 postgres：{err}"
+    );
+}
+
+/// 正例：cluster + scheduler.enabled + postgres 业务库 → validate 通过
+/// （schedule store 落共享库；[scheduler] dsn 在 cluster 态不读，缺省值不阻断）。
+#[test]
+fn cluster_scheduler_with_postgres_database_validates() {
+    let ok = "profile = \"cluster\"\n\
+              [database]\nbackend = \"postgres\"\ndsn = \"postgres://u:p@h/db\"\n\
+              [storage]\nbackend = \"s3\"\nendpoint = \"http://s\"\nbucket = \"b\"\n\
+              [kv]\nbackend = \"redis\"\naddrs = [\"r:1\"]\n\
+              [cluster]\nseeds = [\"x:1\"]\n\
+              [scheduler]\nenabled = true\n";
+    let dir = std::env::temp_dir().join("cfg-test-cluster-sched-pg.toml");
+    std::fs::write(&dir, ok).ok();
+    let cfg = load(Some(dir.to_str().unwrap_or_default())).unwrap_or_default();
+    assert!(
+        cfg.validate().is_ok(),
+        "cluster+postgres+scheduler 必须放行：{:?}",
+        cfg.validate().err()
+    );
+}

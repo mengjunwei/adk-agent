@@ -498,3 +498,203 @@ async fn audit_mw_platform_and_auth_writes_record_nil_tenant() {
         .unwrap_or_else(|| panic!("auth.create 条目应已收集"));
     assert_eq!(login_entry.user_id, None, "登录探针按匿名落行（无 Bearer）");
 }
+
+// ---------------------------------------------------------------------------
+// 返工对照（WSL 集成测试发现 #9 run/approve 面审计行恒缺失）：run/steer/approve
+// 族经 load_session_ctx / resolve_pending 漏斗解析上下文（不走 FromRequestParts
+// 提取器），作用域单元格无人写入 → tenant None → 该面审计覆盖为零。修复后
+// （audit_mw task_local 双通道 + 漏斗级 set_audit_scope）该面审计行必须存在且
+// 租户/团队正确——本组测试锁行为（含集群 307 面 routing_test 侧）。
+// ---------------------------------------------------------------------------
+
+/// 造会话行（approvals_route_test 同款 FK 链：租户/属主/团队/项目/供应商 → 会话）。
+/// 返回 (session_id, team_id)。
+async fn insert_session_row(
+    conn: &sea_orm::DatabaseConnection,
+    tenant: Uuid,
+    owner: Uuid,
+) -> (Uuid, Uuid) {
+    use sea_orm::{ActiveModelTrait, Set};
+    let id = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    let team = db_entities::fixtures::seed_team(conn, tenant, owner).await;
+    let provider = Uuid::now_v7();
+    db_entities::llm_providers::ActiveModel {
+        id: Set(provider),
+        tenant_id: Set(tenant),
+        team_id: Set(team),
+        name: Set("audit-run-provider".into()),
+        protocol: Set(1),
+        base_url: Set("https://example.invalid/v1".into()),
+        api_key_enc: Set(None),
+        key_suffix: Set(None),
+        enabled: Set(true),
+        owner_user_id: Set(owner),
+        visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("插 provider 失败: {e}"));
+    let project = db_entities::fixtures::seed_project(conn, tenant, team, owner).await;
+    db_entities::sessions::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(tenant),
+        owner_user_id: Set(owner),
+        team_id: Set(team),
+        visibility: Set(db_entities::sessions::VISIBILITY_PRIVATE),
+        project_id: Set(project),
+        provider_id: Set(provider),
+        title: Set(Some("审计 run 面测试会话".into())),
+        model_id: Set(None),
+        settings: Set(None),
+        source: Set(1),
+        fork_session_id: Set(None),
+        fork_ordinal: Set(None),
+        last_active_at: Set(now),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(conn)
+    .await
+    .unwrap_or_else(|e| panic!("造会话行失败: {e}"));
+    (id, team)
+}
+
+/// run/steer/approve 面审计行存在性：POST run（agent 未装配落业务错误）、POST steer、
+/// POST approve（造等待行回填 deny）三笔全部落审计行且租户/团队正确——修复前
+/// 三笔 tenant None（Validation 1001 拒行的生产等价形态），任一回退即在此暴露。
+#[tokio::test]
+async fn audit_mw_run_approve_face_records_rows() {
+    let mut org = http_api::test_support::minimal_org().await;
+    let recorder = http_api::test_support::CollectingRecorder::new();
+    org.state.inject_audit(recorder.clone());
+    let app = http_api::build_router(org.state.clone());
+    let token = sign_access_token(org.admin_user);
+    let owner = org.admin_user;
+
+    let (session, session_team) = insert_session_row(org.state.db.conn(), org.tenant, owner).await;
+
+    // ① run 面（本节点未装配 agent → 业务错误响应；load_session_ctx 已在能力
+    //    判定前写入作用域单元格——审计行不因响应成败缺席）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/sessions/{session}/run"),
+        Some(&token),
+        Some(serde_json::json!({ "messages": [] })),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "run 面 5xx：{body}"
+    );
+
+    // ② steer 面（同漏斗）
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/sessions/{session}/steer"),
+        Some(&token),
+        Some(serde_json::json!({ "content": "审计探针" })),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "steer 面 5xx：{body}"
+    );
+
+    // ③ approve 面：造等待行（tenant/owner/会话齐备）后回填 deny——
+    //    resolve_pending → load_session_ctx 写单元格（会话可写判定在途）
+    let call_id = format!("call-audit-{}", Uuid::now_v7().simple());
+    let run_id = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    use sea_orm::{ActiveModelTrait, Set};
+    db_entities::approval_pending::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        tenant_id: Set(org.tenant),
+        session_id: Set(session),
+        owner_user_id: Set(owner),
+        run_id: Set(run_id.to_string()),
+        function_call_id: Set(call_id.clone()),
+        tool: Set("shell".into()),
+        preview: Set("{\"command\":\"echo audit\"}".into()),
+        created_at: Set(now),
+        decision_json: Set(None),
+        decided_at: Set(None),
+    }
+    .insert(org.state.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("造等待行失败: {e}"));
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/approve"),
+        Some(&token),
+        Some(
+            serde_json::json!({ "approvalId": call_id, "approved": false, "note": "审计探针拒绝" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "deny 回填 200：{body}");
+
+    // 审计落条目异步（tokio::spawn）——轮询至三笔齐或超时
+    let mut run_entry: Option<http_api::audit::AuditEntry> = None;
+    let mut steer_entry: Option<http_api::audit::AuditEntry> = None;
+    let mut approve_entry: Option<http_api::audit::AuditEntry> = None;
+    for _ in 0..80 {
+        for e in recorder.snapshot() {
+            // run/steer 同域同资源键（operation/resource_id 同形）——按 detail.status
+            // 区分不出，任一存在即锁「run 面审计行存在」；分别以先后计数区分无必要
+            if e.resource_id == Some(session)
+                && e.operation == "sessions.create"
+                && run_entry.is_none()
+            {
+                run_entry = Some(e.clone());
+            } else if run_entry.is_some()
+                && e.resource_id == Some(session)
+                && e.operation == "sessions.create"
+                && steer_entry.is_none()
+            {
+                steer_entry = Some(e.clone());
+            }
+            if e.resource_id == Some(run_id) && approve_entry.is_none() {
+                approve_entry = Some(e.clone());
+            }
+        }
+        if run_entry.is_some() && steer_entry.is_some() && approve_entry.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let run_entry = run_entry.unwrap_or_else(|| panic!("run 面审计行应存在（发现 #9 回归）"));
+    assert_eq!(
+        run_entry.tenant_id,
+        Some(org.tenant),
+        "run 面审计租户 = 会话租户"
+    );
+    assert_eq!(
+        run_entry.team_id,
+        Some(session_team),
+        "run 面审计团队 = 会话团队（漏斗级写入携出）"
+    );
+    let _steer_entry =
+        steer_entry.unwrap_or_else(|| panic!("steer 面审计行应存在（发现 #9 回归）"));
+    let approve_entry =
+        approve_entry.unwrap_or_else(|| panic!("approve 面审计行应存在（发现 #9 回归）"));
+    assert_eq!(
+        approve_entry.tenant_id,
+        Some(org.tenant),
+        "approve 面审计租户 = 会话租户"
+    );
+    assert_eq!(
+        approve_entry
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("status"))
+            .and_then(|s| s.as_u64()),
+        Some(200),
+        "approve 面审计行回执态 = 200"
+    );
+}

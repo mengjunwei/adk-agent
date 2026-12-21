@@ -21,6 +21,8 @@ use std::time::Duration;
 use openraft::BasicNode;
 use openraft::ChangeMembers;
 use openraft::Raft;
+use openraft::error::InitializeError;
+use openraft::error::RaftError;
 use openraft::type_config::async_runtime::WatchReceiver;
 use util::AppError;
 use util::AppResult;
@@ -35,8 +37,9 @@ use crate::types::NodeId;
 use crate::types::NodeRecord;
 use crate::types::TypeConfig;
 
-/// bootstrap 内等待本节点成为 Leader 的上限（首次组建：选举超时 150-300ms + 多数派
-/// 确认 + SetMembers 提交；单节点毫秒级，三节点秒级，10s 为宽松上界）。
+/// bootstrap 内等待集群选出 Leader 的上限（首次组建：选举超时 150-300ms + 多数派
+/// 确认 + SetMembers 提交；单节点毫秒级，三节点并行组建含投票重试秒级，10s 为
+/// 宽松上界——三节点冷启动若对端迟迟未起，本轮失败由调用方重试）。
 const BOOTSTRAP_LEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct RaftNode {
@@ -89,25 +92,73 @@ impl RaftNode {
         })
     }
 
-    /// 集群首次组建（幂等性：已初始化的集群再调返回 Err，由调用方判定）。
+    /// 集群首次组建（幂等：已初始化集群复跑安全，任意节点可并行同清单组建）。
     ///
-    /// 两步：① initialize 写 membership 配置日志；② 等待本节点当选 Leader 后写一笔
-    /// SetMembers 应用日志，使 ClusterMeta（read_meta 的成员表权威快照，设计 §3.1）
-    /// 与初始成员一致——membership 配置日志不更新 ClusterMeta（store.rs apply 语义）。
+    /// 三步：① 本地无 membership 配置日志时 initialize 写入（已初始化——重启复跑/
+    /// 多节点并行组建/崩溃窗口复跑——以 openraft `InitializeError::NotAllowed` 容错
+    /// 跳过，非错误）；② 等待集群选出 Leader（任一节点，不限本节点——多节点并行
+    /// 组建时非当选者同样返回成功）；③ 当选 Leader 且 ClusterMeta 成员表为空时写
+    /// 一笔 SetMembers 应用日志（ClusterMeta 是 read_meta 的成员表权威快照，设计
+    /// §3.1；membership 配置日志不更新 ClusterMeta——store.rs apply 语义）。
     ///
-    /// 崩溃窗口与运维修复路径：① 已提交、② 未完成时进程崩溃，重启后再调 bootstrap
-    /// 返回 Err（Raft 已初始化）。此时集群选主不受影响（membership 配置日志已持久），
-    /// 仅 ClusterMeta 成员表缺一笔应用日志——修复：对当选 Leader 节点对现成员清单
-    /// 执行一次 change_membership（内部写 SetMembers 同步 ClusterMeta，§3.1 成员
-    /// 资格仲裁幂等），即补齐快照。
+    /// 【崩溃窗口自愈（原 V0 为运维手工路径，现收敛为幂等复跑）】① 已提交、② 未
+    /// 完成时进程崩溃，重启后复跑 bootstrap：initialize 走 NotAllowed 跳过 → 本
+    /// 节点（重启后当选 Leader）发现 ClusterMeta 为空即补写成员表——无需人工修复。
+    /// 组建完成前对端宕机/未起属常态：等待超时返回 Err，由调用方重试（serve 侧
+    /// ADK_BOOTSTRAP_MEMBERS 为后台重试回路；admin-cli init / 内部端点为一次性，
+    /// 复跑即重试）。
     pub async fn bootstrap(&self, members: BTreeMap<NodeId, BasicNode>) -> AppResult<()> {
+        if !members.contains_key(&self.id) {
+            return Err(AppError::Invalid(format!(
+                "bootstrap 成员表必须包含本节点（node {}）：initialize 要求发起节点可 campaign",
+                self.id
+            )));
+        }
+        if let Err(e) = self.raft.initialize(members.clone()).await {
+            // 幂等回退：仅 NotAllowed（本地已有日志/已初始化）跳过；NotInMembers/
+            // InvalidMembership 等成员表非法错误照常上抛
+            if !matches!(e, RaftError::APIError(InitializeError::NotAllowed(_))) {
+                return Err(AppError::Internal(format!("raft initialize 失败：{e}")));
+            }
+            tracing::debug!("raft 已初始化，bootstrap 幂等跳过 initialize");
+        }
+        self.wait_cluster_leader(BOOTSTRAP_LEADER_TIMEOUT).await?;
+        if self.is_leader() && self.read_meta().await?.members.is_empty() {
+            self.write_members_meta(members).await?;
+        }
+        Ok(())
+    }
+
+    /// bootstrap 的 wire 形态入口（内部管理端点 / server 装配消费——上层不依赖
+    /// openraft 类型，NodeRecord 为共识面唯一对外成员记录）：重复节点号/空表显式
+    /// 拒绝后转入 `bootstrap`。
+    pub async fn bootstrap_records(&self, records: Vec<NodeRecord>) -> AppResult<()> {
+        if records.is_empty() {
+            return Err(AppError::Invalid("bootstrap 成员表不能为空".into()));
+        }
+        let mut members = BTreeMap::new();
+        for r in records {
+            if members.insert(r.node_id, BasicNode::new(r.addr)).is_some() {
+                return Err(AppError::Invalid(format!(
+                    "bootstrap 成员表重复节点号 {}",
+                    r.node_id
+                )));
+            }
+        }
+        self.bootstrap(members).await
+    }
+
+    /// 本节点 Raft 是否已完成初始化（本地存在 membership 配置日志）。advisory 口径：
+    /// metrics 由 Raft 核心任务异步发布，open 后极小窗口内恒 false——幂等判定的主
+    /// 路径是 initialize 的 NotAllowed 容错（见 bootstrap），本方法仅作状态端点展示
+    /// 与运维诊断。
+    pub fn is_initialized(&self) -> bool {
         self.raft
-            .initialize(members.clone())
-            .await
-            .map(|_| ())
-            .map_err(|e| AppError::Internal(format!("raft initialize 失败：{e}")))?;
-        self.wait_local_leader(BOOTSTRAP_LEADER_TIMEOUT).await?;
-        self.write_members_meta(members).await
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .log_id()
+            .is_some()
     }
 
     /// 成员变更（只经 Raft 提交——设计 §3.1 成员资格仲裁；gossip 不改成员资格）：
@@ -170,16 +221,19 @@ impl RaftNode {
         Ok(())
     }
 
-    /// 等待本节点成为 Leader（bootstrap/change_membership 的写前置条件）。
-    async fn wait_local_leader(&self, timeout: Duration) -> AppResult<()> {
+    /// 等待集群选出 Leader（bootstrap 前置条件；任一节点当选即满足——多节点并行
+    /// 组建时非当选者不需要自己也成为 Leader）。返回当选节点号。
+    async fn wait_cluster_leader(&self, timeout: Duration) -> AppResult<NodeId> {
         let deadline = tokio::time::Instant::now() + timeout;
         while tokio::time::Instant::now() < deadline {
-            if self.is_leader() {
-                return Ok(());
+            if let Some(leader) = self.leader() {
+                return Ok(leader);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        Err(AppError::Internal("等待本节点成为 Leader 超时".to_string()))
+        Err(AppError::Internal(
+            "等待集群选出 Leader 超时（多数派未可达或对端未就绪）".to_string(),
+        ))
     }
 
     /// 写一笔 SetMembers 应用日志，使 ClusterMeta.members 与给定成员表一致。

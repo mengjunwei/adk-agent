@@ -2,6 +2,10 @@
 //! 启动顺序：config 校验(§5.5 交叉校验) → 节点身份解析 → db(迁移) → kv-redis(探测) →
 //! Discovery → RaftNode → SessionRouter/ClusterRouter → NodeSync 循环 →
 //! http 监听(raft_routes + 内部集群端点 + 路由中间件) → ready。
+//! 首启组建（B1）：ADK_BOOTSTRAP_MEMBERS 设了即挂组建回路——在 http 监听就绪后
+//! 后台重试 RaftNode::bootstrap 至集群选出 Leader（Raft 传输 RPC 与业务端口合并，
+//! 组建必须晚于监听接受连接）；admin-cli `cluster init` 走 /internal/cluster/
+//! bootstrap 端点为手动等价入口。两入口幂等，可复跑。
 //! 关停逆序：http 停新连接 → 释放租约 → Raft shutdown → gossip leave → kv 探针停。
 //! 其中 Raft shutdown/gossip leave 在 http 排空完成（graceful 结束或 DRAIN_TIMEOUT
 //! 强退）之后执行——排空窗口内 leader 仍在服务 raft RPC，选举扰动不与排空交叠。
@@ -106,6 +110,12 @@ pub async fn serve_cluster(
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
     let raft = Arc::new(consensus::RaftNode::open(node_id, &data_dir.join("raft.db")).await?);
+    // B1 首启组建清单（装配期快败解析；真正组建在 http 监听就绪后执行——Raft
+    // 传输 RPC 与业务端口合并，对端选主投票需本端监听已接受连接，见 serve_task）
+    let bootstrap_members = match std::env::var("ADK_BOOTSTRAP_MEMBERS") {
+        Ok(raw) if !raw.trim().is_empty() => Some(parse_bootstrap_members(&raw, node_id)?),
+        _ => None,
+    };
 
     // 5) 会话路由 + 集群路由判定（对象存储先行构造：TranscriptStore 事件 blob 共用）
     //    会话互斥唯一出口：同一框架 store + 单桥接实例（lease_bridge）由
@@ -137,12 +147,8 @@ pub async fn serve_cluster(
         // assignment/租约 TTL（HA H1-b）：[ha].assignment_ttl_secs 注入（缺省 30s）
         .with_ttl(Duration::from_secs(cfg.ha.assignment_ttl_secs)),
     );
-    let cluster_router = Arc::new(http_api::routing::ClusterRouter {
-        router: Arc::clone(&session_router),
-        self_node: self_addr.clone(),
-        self_node_uuid,
-        probe: Arc::clone(&probe),
-    });
+    // cluster_router（路由判定中间件服务）延后到 ds 装配后构造——M5 鉴权前置需
+    // ds.auth（与 handler Auth 提取器同源校验），见第 8 步后注释
 
     // 6) 关停信号与后台任务（CancellationToken → watch 桥接：NodeSync 以 watch 为形参）
     let (stop_tx, shutdown_rx) = watch::channel(false);
@@ -177,12 +183,31 @@ pub async fn serve_cluster(
         &cfg,
         Arc::clone(&db),
         Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
-        Arc::new(kv.pubsub()),
+        // 返工对照（WSL 集成测试发现 #7 Redis 停机窗 run 域不可用）：bus pubsub
+        // 经 PubSubWithFallback 双面化——订阅永不失败（POST /run 前置
+        // subscribe_session 不再被 Redis 抖动打死成 6001），发布远端优先、失败
+        // 降级进程内枢纽（跨节点直播降级 transcript 回放兜底，恢复自动回归）。
+        // Cache 面 fail-open（CacheWithFallback）的 PubSub 同族语义。
+        Arc::new(kv_redis::PubSubWithFallback::new(
+            Arc::new(kv.pubsub()),
+            Arc::new(kv_memory::MemoryPubSub::new(256)),
+        )),
         storage.clone(),
         leases,
         shutdown.clone(),
     )
     .await?;
+    // 集群路由判定服务（延后构造：M5 鉴权前置需要 ds.auth——执行面拦截面在
+    // decide()（assign 落行 + 租约获取）前先验 Bearer（401）+ 会话存在性（404），
+    // session_assignments（无 FK 无回收）与租约写面对匿名/不存在会话流量关闭）
+    let cluster_router = Arc::new(http_api::routing::ClusterRouter {
+        router: Arc::clone(&session_router),
+        self_node: self_addr.clone(),
+        self_node_uuid,
+        probe: Arc::clone(&probe),
+        auth: Arc::clone(&ds.auth),
+        db: db.as_ref().clone(),
+    });
     // 子代理装配段（Task 5；与 serve_solo 同构调用 assemble_subagent_for_serve
     // 防漂移）——先于 goal 装配（runs 共享连接 + hook/sink 经 wiring 注入）与
     // http state 构造（Inner.subagents 挂点 + capabilities 能力位直填）；run store
@@ -224,6 +249,75 @@ pub async fn serve_cluster(
         goal_assembly.as_ref().map(|a| a.runtime.clone()),
         subagent_assembly.as_ref().map(|a| a.runtime()),
     );
+
+    // M4 接线：三后台回路（生命周期同 NodeSync——select shutdown 自退；tick 幂等，
+    // 失败下轮重试）。间隔口径：assignment TTL 30s——心跳 10s（每 TTL 三次续租，
+    // 容忍丢拍）；接管扫描 15s（检测窗口 = TTL + 扫描间隔，带 run 接管延迟上限
+    // 仍为 600s run guard）；负载上报 10s（gossip KV 扩散，assign 负载选节点数据面）。
+    {
+        // ① 执行心跳：本节点活跃 run 的 assignment 行续租（sticky 只在行新鲜期
+        //   成立——原生产零续租致 30s 后必过期重指派，M4 断面①）
+        let hb_router = Arc::clone(&session_router);
+        let hb_state = state.clone();
+        let hb_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                tokio::select! {
+                    _ = hb_shutdown.cancelled() => return,
+                    _ = ticker.tick() => {
+                        for sid in hb_state.runs.active_sessions() {
+                            if let Err(e) = hb_router.heartbeat(sid).await {
+                                tracing::warn!(session = %sid, error = %e, "执行心跳续租失败（下轮重试）");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    {
+        // ② 周期接管扫描：过期 assignment 行逐行 takeover（互斥双门行级仲裁；
+        //   宕机节点带 run 的补写 run_interrupted 自此生产可达——M4 断面②）
+        let to_router = Arc::clone(&session_router);
+        let to_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                tokio::select! {
+                    _ = to_shutdown.cancelled() => return,
+                    _ = ticker.tick() => match to_router.takeover_due(50).await {
+                        Ok(taken) if !taken.is_empty() => {
+                            tracing::info!(count = taken.len(), "周期接管完成（过期 assignment 行已易主）");
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(error = %e, "接管扫描失败（下轮重试）"),
+                    },
+                }
+            }
+        });
+    }
+    {
+        // ③ 负载上报：本节点活跃 run 数写 gossip KV（report_load 原生产零调用致
+        //   负载恒缺、assign 退化为 uuid 最小者优先——M4 断面③）
+        let ld_discovery = Arc::clone(&discovery);
+        let ld_state = state.clone();
+        let ld_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                tokio::select! {
+                    _ = ld_shutdown.cancelled() => return,
+                    _ = ticker.tick() => {
+                        let sessions = ld_state.runs.active_sessions().len();
+                        ld_discovery
+                            .report_load("sessions", &sessions.to_string())
+                            .await;
+                    }
+                }
+            }
+        });
+    }
     let mut app = http_api::build_router_with_cluster(state.clone(), cluster_router);
     app = app
         .merge(consensus::raft_routes(raft.raft().clone()))
@@ -252,6 +346,46 @@ pub async fn serve_cluster(
     let discovery_for_stop = Arc::clone(&discovery);
     let task = tokio::spawn(async move {
         let state_for_cancel = state.clone();
+        // B1 首启组建（ADK_BOOTSTRAP_MEMBERS 设了才挂）：Raft 传输 RPC 与业务端口
+        // 合并——组建必须在 axum::serve 开始接受连接后进行，否则并行组建节点的选主
+        // 投票无从送达（TCP 背积压不受理）。后台重试至组建成功或关停：三节点冷启动
+        // 时「本端组建先于对端监听完成」是常态而非错误，重试使任意启动顺序都收敛；
+        // 组建完成前 /internal/cluster/status 恒 leader=null（J1 判定锚：admin-cli
+        // status 见 leader 即组建完成）。已初始化集群复跑幂等（NotAllowed 容错 +
+        // ClusterMeta 非空不覆写），env 常驻无副作用。
+        if let Some(members) = bootstrap_members {
+            let raft_for_bootstrap = Arc::clone(&raft_for_stop);
+            let bootstrap_shutdown = run_shutdown.clone();
+            tokio::spawn(async move {
+                let mut attempt: u64 = 0;
+                loop {
+                    if bootstrap_shutdown.is_cancelled() {
+                        return;
+                    }
+                    attempt += 1;
+                    match raft_for_bootstrap.bootstrap_records(members.clone()).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                attempts = attempt,
+                                "集群组建完成（Raft 选主完成，ClusterMeta 成员表就绪）"
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                attempt,
+                                "集群组建未完成（等待对端就绪/多数派可达），2s 后重试"
+                            );
+                        }
+                    }
+                    tokio::select! {
+                        _ = bootstrap_shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                }
+            });
+        }
         // 排空超时兜底（流程测试实测修正，与 solo lib.rs 同构）：timeout 窗口只在
         // 关停信号后约束排空阶段——原实现无条件包住 serve_task，节点启动 30s 后
         // 被强制排空。select 先等 cancel（常驻期无限运行），命中后才限窗排空
@@ -348,16 +482,45 @@ pub fn internal_cluster_routes(
         nodes: Vec<consensus::NodeRecord>,
     }
 
+    /// bootstrap 请求体与 membership 同形（成员表清单；须含目标节点自身——
+    /// initialize 要求发起节点可 campaign，服务端校验给出精确错误）。
+    #[derive(serde::Deserialize)]
+    struct BootstrapRequest {
+        nodes: Vec<consensus::NodeRecord>,
+    }
+
     async fn status(
         State((raft, discovery)): State<(Arc<consensus::RaftNode>, Arc<cluster::Discovery>)>,
     ) -> axum::Json<serde_json::Value> {
         axum::Json(serde_json::json!({
             "node_id": raft.node_id(),
+            // advisory 口径（metrics 异步发布，open 后极小窗口恒 false）；组建判定
+            // 以 leader/meta 为准——J1 判定锚是 is_leader=true 且 meta.members 非空
+            "initialized": raft.is_initialized(),
             "leader": raft.leader(),
             "is_leader": raft.is_leader(),
             "meta": raft.read_meta().await.unwrap_or_default(),
             "members": discovery.members().await,
         }))
+    }
+
+    /// 集群首启组建（B1；admin-cli `cluster init` 消费）：幂等——已初始化集群复跑
+    /// 安全（initialize NotAllowed 容错跳过 + ClusterMeta 非空不覆写），崩溃窗口
+    /// （配置日志已提交、ClusterMeta 未写）复跑即自愈。组建失败（多数派未可达）
+    /// 归 500，调用方复跑即重试。
+    async fn bootstrap(
+        State((raft, _)): State<(Arc<consensus::RaftNode>, Arc<cluster::Discovery>)>,
+        axum::Json(req): axum::Json<BootstrapRequest>,
+    ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+        raft.bootstrap_records(req.nodes)
+            .await
+            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(axum::Json(serde_json::json!({
+            "ok": true,
+            "initialized": raft.is_initialized(),
+            "leader": raft.leader(),
+            "meta": raft.read_meta().await.unwrap_or_default(),
+        })))
     }
 
     async fn membership(
@@ -372,6 +535,7 @@ pub fn internal_cluster_routes(
 
     axum::Router::new()
         .route("/internal/cluster/status", get(status))
+        .route("/internal/cluster/bootstrap", post(bootstrap))
         .route("/internal/cluster/membership", post(membership))
         .with_state((raft, discovery))
 }
@@ -391,6 +555,54 @@ fn advertise_addr(cfg: &config::AppConfig) -> AppResult<String> {
         .map(|(_, p)| p.to_string())
         .unwrap_or_else(|| "8080".into());
     Ok(format!("http://{host}:{port}"))
+}
+
+/// ADK_BOOTSTRAP_MEMBERS 首启组建清单解析（B1）：逗号分隔的 `node_id=addr` 清单
+/// （如 `1=http://10.0.0.1:8080,2=http://10.0.0.2:8080`）。格式错误在装配期快败
+/// （启动即拒，不进重试回路）；清单必须含本节点号——initialize 要求发起节点可
+/// campaign，缺本节点号在共识层报 NotInMembers，此处前置给出可读错误。
+fn parse_bootstrap_members(raw: &str, node_id: u64) -> AppResult<Vec<consensus::NodeRecord>> {
+    let mut records = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(AppError::Invalid(
+                "ADK_BOOTSTRAP_MEMBERS 存在空片段（格式：node_id=addr 逗号分隔）".into(),
+            ));
+        }
+        let (id, addr) = part.split_once('=').ok_or_else(|| {
+            AppError::Invalid(format!(
+                "ADK_BOOTSTRAP_MEMBERS 片段「{part}」非法（格式：node_id=addr）"
+            ))
+        })?;
+        let member_id: u64 = id.trim().parse().map_err(|_| {
+            AppError::Invalid(format!(
+                "ADK_BOOTSTRAP_MEMBERS 节点号「{id}」非法（须为数字）"
+            ))
+        })?;
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return Err(AppError::Invalid(format!(
+                "ADK_BOOTSTRAP_MEMBERS 节点 {member_id} 的 addr 为空（格式：node_id=addr）"
+            )));
+        }
+        if !seen.insert(member_id) {
+            return Err(AppError::Invalid(format!(
+                "ADK_BOOTSTRAP_MEMBERS 重复节点号 {member_id}"
+            )));
+        }
+        records.push(consensus::NodeRecord {
+            node_id: member_id,
+            addr: addr.to_string(),
+        });
+    }
+    if !seen.contains(&node_id) {
+        return Err(AppError::Invalid(format!(
+            "ADK_BOOTSTRAP_MEMBERS 必须包含本节点号 {node_id}（initialize 要求发起节点可 campaign）"
+        )));
+    }
+    Ok(records)
 }
 
 /// 节点 UUID 解析（头部身份映射）：ADK_NODE_UUID 环境变量优先；缺省时读数据目录
@@ -579,6 +791,71 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use uuid::Uuid;
+
+    // B1：ADK_BOOTSTRAP_MEMBERS 清单解析（装配期快败面；纯同步零网络）
+
+    #[test]
+    fn parse_bootstrap_members_accepts_single_member() {
+        let records = super::parse_bootstrap_members("1=http://127.0.0.1:8080", 1)
+            .unwrap_or_else(|e| panic!("单成员清单必须可解析：{e}"));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].node_id, 1);
+        assert_eq!(records[0].addr, "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn parse_bootstrap_members_trims_and_keeps_order() {
+        let records = super::parse_bootstrap_members(
+            " 1=http://a:8080 , 2=http://b:8080 ,3=http://c:8080 ",
+            2,
+        )
+        .unwrap_or_else(|e| panic!("多成员清单必须可解析：{e}"));
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].node_id, 1);
+        assert_eq!(records[1].node_id, 2);
+        assert_eq!(records[1].addr, "http://b:8080");
+        assert_eq!(records[2].node_id, 3);
+    }
+
+    #[test]
+    fn parse_bootstrap_members_rejects_duplicate_node_id() {
+        let err = super::parse_bootstrap_members("1=http://a:8080,1=http://b:8080", 1)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("重复节点号 1"),
+            "重复节点号必须显式拒绝：{err}"
+        );
+    }
+
+    #[test]
+    fn parse_bootstrap_members_requires_self_membership() {
+        let err = super::parse_bootstrap_members("1=http://a:8080,2=http://b:8080", 3)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("本节点号 3"),
+            "缺本节点号必须给出可读错误（initialize 要求发起节点可 campaign）：{err}"
+        );
+    }
+
+    #[test]
+    fn parse_bootstrap_members_rejects_malformed_fragments() {
+        for bad in [
+            "1http://a:8080",   // 缺 =
+            "x=http://a:8080",  // 节点号非数字
+            "1=",               // addr 为空
+            "1=http://a:8080,", // 尾随逗号（空片段）
+        ] {
+            let err = super::parse_bootstrap_members(bad, 1)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(!err.is_empty(), "非法片段「{bad}」必须在装配期拒绝");
+        }
+    }
 
     fn lease_bridge() -> agent::StoreSessionLease {
         agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new()))

@@ -662,6 +662,9 @@ pub(crate) async fn build_domain_services(
     if skill_caps_ready {
         capabilities.push(wire::CAPABILITY_SKILL.into());
     }
+    // scheduler 触层存储（profile 分派装配，见 build_schedule_store；连接/迁移
+    // 失败 fail-fast 上抛——不再 panic 带崩进程）
+    let schedules = build_schedule_store(cfg).await?;
     Ok(DomainServices {
         bus,
         auth,
@@ -670,9 +673,7 @@ pub(crate) async fn build_domain_services(
         sessions,
         agent,
         approval_gate,
-        // scheduler 触发层（二期 P2）：cfg.scheduler.enabled 时装配 SqliteScheduleStore
-        //（独立文件 cfg.scheduler.dsn 挂数据目录，migrate 自理；None=域关闭）
-        schedules: build_schedule_store(cfg).await,
+        schedules,
         key,
         storage,
         capabilities,
@@ -697,25 +698,74 @@ pub(crate) async fn build_domain_services(
     })
 }
 
-/// scheduler 触发层存储装配（cfg.scheduler.enabled 门控；独立 SQLite 文件
-/// cfg.scheduler.dsn 挂数据目录，migrate 自理）。
-async fn build_schedule_store(cfg: &config::AppConfig) -> Option<Arc<dyn adk_core::ScheduleStore>> {
+/// scheduler 触发层存储装配（cfg.scheduler.enabled 门控；profile 分派——与
+/// `connect_run_store_for_profile` 同级方案，集群审查 M3 修复）：
+/// - solo：独立 SQLite 文件 cfg.scheduler.dsn（数据目录 adk-schedules.db，migrate 自理）；
+/// - cluster：共享 PG（[database] dsn）——多节点共用同一 store，advance revision
+///   CAS 保多副本恰一 fire（框架该论证的前提是「同一共享 store」；节点本地 store
+///   使 schedule 行不接替、幂等键失效、管理面分裂——M3 三断面）。加载期 validate
+///   已强制 cluster+scheduler → postgres（config::validate）；装配点防御性复读。
+///
+/// infra 缺口 fail-fast（连接/迁移失败透传 Err——不再 panic 带崩进程，serve 链
+/// 统一错误出口）。
+async fn build_schedule_store(
+    cfg: &config::AppConfig,
+) -> AppResult<Option<Arc<dyn adk_core::ScheduleStore>>> {
     if !cfg.scheduler.enabled {
-        return None;
+        return Ok(None);
     }
-    let store = adk_session::SqliteScheduleStore::new(&cfg.scheduler.dsn)
-        .await
-        .unwrap_or_else(|e| {
-            panic!(
-                "schedule store 构造失败（{}）：{}",
-                cfg.scheduler.dsn, e.message
-            )
-        });
-    store
-        .migrate()
-        .await
-        .unwrap_or_else(|e| panic!("schedule store migrate 失败：{e}"));
-    Some(Arc::new(store) as Arc<dyn adk_core::ScheduleStore>)
+    match cfg.profile {
+        config::Profile::Solo => {
+            let store = adk_session::SqliteScheduleStore::new(&cfg.scheduler.dsn)
+                .await
+                .map_err(|e| {
+                    util::AppError::Database(format!(
+                        "schedule store 连接失败（{}）：{}",
+                        cfg.scheduler.dsn, e.message
+                    ))
+                })?;
+            store.migrate().await.map_err(|e| {
+                util::AppError::Database(format!("schedule store migrate 失败：{}", e.message))
+            })?;
+            Ok(Some(Arc::new(store) as Arc<dyn adk_core::ScheduleStore>))
+        }
+        config::Profile::Cluster => {
+            #[cfg(feature = "cluster")]
+            {
+                let db_cfg = cfg.database.as_ref().ok_or_else(|| {
+                    util::AppError::Invalid(
+                        "cluster 必须配置 [database]（validate 已拦，装配点复读）".into(),
+                    )
+                })?;
+                if db_cfg.backend != "postgres" {
+                    return Err(util::AppError::Invalid(format!(
+                        "cluster 态 scheduler 落共享库且仅支持 postgres（[database] backend），实际 {}",
+                        db_cfg.backend
+                    )));
+                }
+                let store = adk_session::PostgresScheduleStore::new(&db_cfg.dsn)
+                    .await
+                    .map_err(|e| {
+                        util::AppError::Database(format!(
+                            "schedule store 连接失败（{}）：{}",
+                            db_cfg.dsn, e.message
+                        ))
+                    })?;
+                store.migrate().await.map_err(|e| {
+                    util::AppError::Database(format!("schedule store migrate 失败：{}", e.message))
+                })?;
+                Ok(Some(Arc::new(store) as Arc<dyn adk_core::ScheduleStore>))
+            }
+            #[cfg(not(feature = "cluster"))]
+            {
+                Err(util::AppError::Invalid(
+                    "cluster 态 scheduler 落共享库且仅支持 postgres——需 cluster feature\
+                     （PostgresScheduleStore 随 server-core/cluster 链编译）"
+                        .into(),
+                ))
+            }
+        }
+    }
 }
 
 /// ⑧ http state 构造（原 serve ⑧ 段原样移入）：Inner 全字段 + 审计直填。
@@ -789,11 +839,25 @@ pub(crate) fn assemble_http_state(
         // 子代理域运行时（Task 5 装配直填；None = enabled=false 或降级）
         subagents,
         static_dir: ds.static_dir.clone(),
-        embedded: cfg.server.listen.starts_with("127.0.0.1"),
+        // 返工对照（WSL 集成测试发现 #6 embedded 误判）：listen 前缀匹配把环回异 IP
+        // 多节点形态（127.0.0.11:8100 等）误判为桌面 embedded → 环回白名单只认
+        // 127.0.0.1/localhost/[::1] 字面量 Host → 该节点全部 /api 落 403/3001，
+        // 307 跟随流断裂。改 host 全等匹配（与 is_loopback_host 同一字面量集）——
+        // solo/desktop 的 127.0.0.1/localhost 监听语义不变，环回异 IP 节点落
+        // server 模式（Origin 白名单 + ADK_ALLOWED_ORIGINS 同一信任级）。
+        embedded: listen_host_exact(&cfg.server.listen)
+            .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]")),
         allowed_origins: resolve_allowed_origins(),
         runs: http_api::routes::RunRegistry::default(),
     };
     http_api::AppState::from_inner(inner)
+}
+
+/// listen 地址 `host:port` 的 host 段全等解析（不含端口；空串 = 无分隔符）。
+/// 返工对照（发现 #6）：前缀 starts_with("127.0.0.1") 会把 127.0.0.11 一类环回
+/// 异 IP 误判，host 段须全等比较。
+fn listen_host_exact(listen: &str) -> Option<&str> {
+    listen.rsplit_once(':').map(|(host, _)| host)
 }
 
 /// §5.2 排空超时兜底（审查 I-1）：SSE 长连接只能等自然结束，超时即放弃排空强退。
@@ -3871,7 +3935,8 @@ mod kv_memory_shim {
 #[cfg(test)]
 mod tests {
     use super::{
-        BusRunEventForwarder, BusSubagentSink, SubagentProgressPush, cancel_active_sessions,
+        BusRunEventForwarder, BusSubagentSink, SubagentProgressPush, build_schedule_store,
+        cancel_active_sessions,
     };
     use adk_session::SessionService as _;
     use goal::RunEventForwarder as _;
@@ -5444,6 +5509,400 @@ mod tests {
         llm::test_support::reset_default();
     }
 
+    /// 全链回归·deny 面（返工对照 WSL 集成测试发现 #12 审批停靠轮 deny 后不恢复）：
+    /// shell Ask 挂起 → decide_by_call 回填 **Deny** → resume run 消费决定——恢复轮
+    /// 必须把拒绝作为工具错误结果回模型（tool_call_finished is_error=true）、模型
+    /// 续轮产出最终回复、run 正常收尾（RunFinished），**不得二次停靠/静默终局**。
+    /// 与 approve 面对称的行为锁（WSL 实证 approve 恢复走通、deny 静默断链）。
+    /// `native`：true = 原生收件箱主路径（init_approval_service 注入后的生产
+    /// REST deny 形态，decide_native + 窄联动）；false = 窄路径单轨。
+    async fn deny_resume_scenario(native: bool) {
+        let _mock_guard = RESUME_MOCK_LOCK.lock().await;
+        let tenant = uuid::Uuid::now_v7();
+        let owner = uuid::Uuid::now_v7();
+        let session = uuid::Uuid::now_v7();
+        let (gate, db) = ask_gate(tenant).await;
+        if native {
+            // 原生收件箱装配（serve 流程同款注入——None = 无 durable run 可唤醒）
+            gate.init_approval_service(None)
+                .unwrap_or_else(|e| panic!("init_approval_service 失败：{e}"));
+        }
+        // MockLlm：run1 = shell("cd") 调用；run2 = 拒绝告知后的最终回复（恢复轮模型接续）
+        let resp2 = adk_core::LlmResponse::new(
+            adk_core::Content::new("model").with_text("已拒绝，操作未执行"),
+        );
+        let mut resp2 = resp2;
+        resp2.turn_complete = true;
+        llm::test_support::install_default(Arc::new(llm::test_support::MockLlm::new(
+            "mock-shell",
+            vec![
+                vec![adk_core::LlmResponse {
+                    content: Some(adk_core::Content {
+                        role: "model".into(),
+                        parts: vec![adk_core::Part::FunctionCall {
+                            name: "shell".into(),
+                            args: serde_json::json!({ "command": "cd" }),
+                            id: Some("call-deny-1".into()),
+                            thought_signature: None,
+                        }],
+                    }),
+                    turn_complete: false,
+                    ..adk_core::LlmResponse::default()
+                }],
+                vec![resp2],
+            ],
+        )));
+
+        // seed：transcript.append 与 runner 身份定位依赖租户/用户/会话/模型行
+        db_entities::tenants::ActiveModel {
+            id: sea_orm::Set(tenant),
+            created_by: sea_orm::Set(None),
+            name: sea_orm::Set("探针租户".into()),
+            brand_ref: sea_orm::Set(None),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+
+            status: sea_orm::Set(1),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed tenants 失败：{e}"));
+        db_entities::users::ActiveModel {
+            id: sea_orm::Set(owner),
+            username: sea_orm::Set(Some("probe".into())),
+            password_hash: sea_orm::Set("test-only".into()),
+            display_name: sea_orm::Set("探针".into()),
+            is_platform_admin: sea_orm::Set(true),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            disabled_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed users 失败：{e}"));
+
+        let root = std::env::temp_dir().join(format!("adk-deny-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败：{e}"));
+        let storage_cfg = config::StorageSection {
+            backend: "local".into(),
+            endpoint: root.display().to_string(),
+            bucket: String::new(),
+        };
+        let mk_store = || {
+            storage::ObjectStorage::new(&storage_cfg)
+                .unwrap_or_else(|e| panic!("对象存储失败：{e}"))
+        };
+        let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), mk_store()));
+        let sessions = Arc::new(session_store::DbSessionService::new(
+            db.clone(),
+            transcript::TranscriptStore::new(db.clone(), mk_store()),
+        ));
+        let team = uuid::Uuid::now_v7();
+        db_entities::teams::ActiveModel {
+            id: sea_orm::Set(team),
+            tenant_id: sea_orm::Set(tenant),
+            name: sea_orm::Set("默认团队".into()),
+            created_by: sea_orm::Set(owner),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            archived_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed teams 失败：{e}"));
+        let provider = uuid::Uuid::now_v7();
+        let model_id = uuid::Uuid::now_v7();
+        let sealed = util_crypto::envelope::seal(
+            &[7u8; 32],
+            b"sk-probe",
+            &llm::api_key_aad(tenant, provider),
+        )
+        .unwrap_or_else(|e| panic!("api_key 信封加密失败：{e}"));
+        db_entities::llm_providers::ActiveModel {
+            id: sea_orm::Set(provider),
+            tenant_id: sea_orm::Set(tenant),
+            name: sea_orm::Set("probe-provider".into()),
+            protocol: sea_orm::Set(1),
+            base_url: sea_orm::Set("http://127.0.0.1:1".into()),
+            api_key_enc: sea_orm::Set(Some(sealed)),
+            key_suffix: sea_orm::Set(None),
+            enabled: sea_orm::Set(true),
+            team_id: sea_orm::Set(team),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+            owner_user_id: sea_orm::Set(owner),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed llm_providers 失败：{e}"));
+        db_entities::llm_models::ActiveModel {
+            id: sea_orm::Set(model_id),
+            tenant_id: sea_orm::Set(tenant),
+            provider_id: sea_orm::Set(provider),
+            model_key: sea_orm::Set("probe-model".into()),
+            display_name: sea_orm::Set("探针模型".into()),
+            capabilities: sea_orm::Set(Some(serde_json::json!({
+                "context_window": 128_000u64,
+                "thinking": false,
+                "vision": false,
+                "max_output": 4096u64,
+            }))),
+            default_chat_model_id: sea_orm::Set(Some(model_id)),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("seed llm_models 失败：{e}"));
+
+        // 会话行经 DbSessionService 创建（provider 绑定入 state——run 装配的
+        // 绑定供应商寻址事实源；approve 面 resume 测试同款）
+        sessions
+            .create(adk_session::CreateRequest {
+                app_name: tenant.to_string(),
+                user_id: owner.to_string(),
+                session_id: Some(session.to_string()),
+                state: std::collections::HashMap::from([(
+                    session_store::PROVIDER_STATE_KEY.to_string(),
+                    serde_json::json!(provider.to_string()),
+                )]),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("session 创建失败：{e}"));
+
+        // 工具集：SpyTool(name=shell) 经 ApprovalFilterToolset 包装（生产装配同构）
+        let inner = SpyTool::new();
+        let mut registry = tools::ToolRegistry::new();
+        registry.register(inner.clone() as Arc<dyn adk_core::Tool>);
+        let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
+        let toolset = super::ApprovalFilterToolset {
+            name: "probe-builtin",
+            inner: Arc::new(registry),
+            gate: gate.clone(),
+        };
+
+        let deps = agent::AgentDeps {
+            db: db.clone(),
+            transcript,
+            sessions,
+            resolver: Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
+                db.clone(),
+                Arc::new(FixedProbeKey),
+            )))),
+            tools: Arc::new(agent::StaticToolset::new(
+                Arc::new(toolset) as Arc<dyn adk_core::Toolset>
+            )),
+            attachments: Arc::new(attachments::AttachmentNormalizer::new(
+                attachments::NormalizeConfig::default(),
+            )),
+            governor: Arc::new(tools::OutputGovernor::new(
+                64 * 1024,
+                util_redact::Redactor::new(),
+            )),
+            approvals: Some(approvals.clone()),
+            leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
+                adk_core::InMemoryLeaseStore::new(),
+            ))),
+            approval_timeout: std::time::Duration::from_secs(30),
+            window_slot: None,
+            board: None,
+            durable_runs: None,
+            memory: None,
+            subagent: Arc::new(agent::SubagentSlot::empty()),
+            audit: Some(adk_audit_trail_of(&db)),
+        };
+        let svc = Arc::new(agent::AgentService::new(deps));
+
+        let run_input = |run_id: &str, text: &str| agent::RunInput {
+            run_id: run_id.into(),
+            trace_id: format!("trace-{run_id}"),
+            messages: vec![wire::dto::RunMessage {
+                role: "user".into(),
+                text: text.into(),
+            }],
+            attachments: vec![],
+            model_override: None,
+            thinking: false,
+        };
+
+        // —— run1：shell("cd") → Ask 挂起 ——
+        let mut sink1 = ResumeSink::default();
+        svc.run(
+            tenant,
+            team,
+            owner,
+            session,
+            run_input("deny-hold", "执行 cd"),
+            &mut sink1,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("挂起 run 应正常收尾：{e:?}"));
+        let evs1 = sink1.0.lock().map(|g| g.clone()).unwrap_or_default();
+        assert!(
+            evs1.iter().any(|ev| matches!(
+                ev,
+                wire::SseEvent::ApprovalRequested { function_call_id, .. }
+                    if function_call_id == "call-deny-1"
+            )),
+            "run1 必须发 approval_requested，实际 {evs1:?}"
+        );
+        assert!(
+            evs1.iter().any(|ev| matches!(
+                ev,
+                wire::SseEvent::RunInterrupted { reason, .. } if reason == wire::RUN_HELD_REASON
+            )),
+            "run1 以挂起终态收尾，实际 {evs1:?}"
+        );
+        assert!(!inner.was_called(), "挂起态不得执行内部工具");
+
+        // —— REST deny 同款回填（apply_one_decision 等价分派）——
+        let decision = tools::ApprovalDecision::Deny {
+            reason: "用户拒绝".into(),
+        };
+        if native {
+            // 原生主路径（生产 REST deny 形态）：decide_native 命中 + 窄联动
+            // （handler 侧为 `let _ =` 旁路——测试面显式取回写值，暴露原生决策
+            // 对窄行的扰动 = 发现 #12 根因面）
+            let native_hit = gate
+                .decide_native(
+                    "call-deny-1",
+                    approval::NativeAction::Reject {
+                        reason: "用户拒绝".into(),
+                    },
+                )
+                .await;
+            match &native_hit {
+                Ok(Some(_)) => {}
+                other => {
+                    panic!("原生收件箱路径应命中：{other:?}（Ok(None) = 窄面，与本变体前提矛盾）")
+                }
+            }
+            let narrow = tools::ApprovalStore::decide_by_call(
+                approvals.as_ref(),
+                "call-deny-1",
+                decision.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
+            assert!(
+                narrow,
+                "原生决策后窄行回写必须命中（false = 决定断链，恢复轮将无决定可消费——发现 #12 根因）"
+            );
+        } else {
+            let wrote =
+                tools::ApprovalStore::decide_by_call(approvals.as_ref(), "call-deny-1", decision)
+                    .await
+                    .unwrap_or_else(|e| panic!("decide_by_call 失败：{e}"));
+            assert!(wrote, "按 call_id 回填 deny 决定应命中");
+        }
+
+        // —— run2：空文本 resume（前端回填后的恢复 run 同款）——
+        let mut sink2 = ResumeSink::default();
+        svc.run(
+            tenant,
+            team,
+            owner,
+            session,
+            run_input("deny-resume", ""),
+            &mut sink2,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("resume run 应正常收尾：{e}"));
+        let evs2 = sink2.0.lock().map(|g| g.clone()).unwrap_or_default();
+        let denied_then_finished = evs2.iter().any(|ev| {
+            matches!(
+                ev,
+                wire::SseEvent::ToolCallFinished { call_id, is_error, .. }
+                    if call_id == "call-deny-1" && *is_error
+            )
+        }) && evs2
+            .iter()
+            .any(|ev| matches!(ev, wire::SseEvent::RunFinished { .. }));
+        assert!(
+            denied_then_finished,
+            "deny 恢复轮必须以错误工具结果回模型并正常收尾（静默终局 = 发现 #12 回归）——SSE 序列 {evs2:?}"
+        );
+        assert!(
+            !evs2.iter().any(|ev| matches!(
+                ev,
+                wire::SseEvent::ApprovalRequested { function_call_id, .. }
+                    if function_call_id == "call-deny-1"
+            )),
+            "恢复轮消费 deny 后不得二次停靠，实际 {evs2:?}"
+        );
+        assert!(!inner.was_called(), "deny 恢复轮不得执行内部工具");
+
+        // —— transcript 平台面：恢复轮产出落库（断链的对账面，与 approve 面同口径）——
+        let rows = db_entities::session_events::Entity::find()
+            .filter(db_entities::session_events::Column::SessionId.eq(session))
+            .order_by_asc(db_entities::session_events::Column::Ordinal)
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("transcript 查询失败：{e}"));
+        let held_end = rows
+            .iter()
+            .position(|r| r.kind == transcript::EventKind::RUN_INTERRUPTED)
+            .unwrap_or_else(|| panic!("挂起轮必须以 RUN_INTERRUPTED 行收尾"));
+        let recovery = &rows[held_end + 1..];
+        assert!(
+            recovery
+                .iter()
+                .any(|r| r.kind == transcript::EventKind::RUN_STARTED)
+                && recovery
+                    .iter()
+                    .any(|r| r.kind == transcript::EventKind::TOOL_RESULT)
+                && recovery
+                    .iter()
+                    .any(|r| r.kind == transcript::EventKind::MESSAGE)
+                && recovery
+                    .iter()
+                    .any(|r| r.kind == transcript::EventKind::RUN_FINISHED),
+            "deny 恢复轮 transcript 必须含 run_started/tool_result/message/run_finished 行"
+        );
+        assert!(
+            !recovery
+                .iter()
+                .any(|r| r.kind == transcript::EventKind::APPROVAL_REQUESTED),
+            "deny 恢复轮不得再次落 approval_requested 行（二次停靠回归）"
+        );
+
+        // —— 治理审计：deny 决定落行（decision=denied），归属本会话 ——
+        let audits = audit_rows(&db).await;
+        let denied_audit = audits.iter().find(|r| {
+            r.resource_type == "approval"
+                && r.detail
+                    .as_ref()
+                    .and_then(|d| d.get("decision"))
+                    .and_then(|v| v.as_str())
+                    == Some("rejected")
+        });
+        let dump: Vec<String> = audits
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}/{} detail={}",
+                    r.operation,
+                    r.resource_type,
+                    r.detail.as_ref().map(|d| d.to_string()).unwrap_or_default()
+                )
+            })
+            .collect();
+        assert!(
+            denied_audit.is_some(),
+            "deny 决定必须落治理审计行（approval/rejected——框架裁决词表），实际 {}\n{}",
+            audits.len(),
+            dump.join("\n")
+        );
+        llm::test_support::reset_default();
+    }
+
+    /// 窄路径单轨（无原生服务装配——降级/测试形态）。
+    #[tokio::test]
+    async fn shell_deny_resume_consumes_decision() {
+        deny_resume_scenario(false).await;
+    }
+
+    /// 原生收件箱主路径（生产 REST deny 形态）：同链行为锁——原生决策后窄行
+    /// 回写必须仍命中，恢复轮消费 deny 正常收尾（WSL #12 原生面复现/回归锁）。
+    #[tokio::test]
+    async fn shell_deny_native_path_resume_consumes_decision() {
+        deny_resume_scenario(true).await;
+    }
+
     /// 回归夹具的固定主密钥桩（信封加密 api_key 行）。
     struct FixedProbeKey;
 
@@ -6193,5 +6652,64 @@ mod tests {
             "子会话轮工具事件不应发布父频道，实际收到 {:?}",
             drained.ok().flatten()
         );
+    }
+
+    /// M3 修复回归锁（solo 面）：scheduler.enabled + 独立 SQLite dsn → 装配成功
+    /// （profile 分派后 solo 形态行为不变）。
+    #[tokio::test]
+    async fn schedule_store_solo_sqlite_still_assembles() {
+        let file = std::env::temp_dir().join(format!(
+            "adk-sched-test-{}.db",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = config::AppConfig {
+            scheduler: config::SchedulerSection {
+                enabled: true,
+                dsn: format!(
+                    "sqlite://{}?mode=rwc",
+                    file.to_string_lossy().replace('\\', "/")
+                ),
+                ..config::SchedulerSection::default()
+            },
+            ..config::AppConfig::default()
+        };
+        let store = build_schedule_store(&cfg)
+            .await
+            .unwrap_or_else(|e| panic!("solo sqlite schedule store 必须装配成功：{e}"));
+        assert!(store.is_some(), "enabled 时必须产出 store 挂点");
+    }
+
+    /// M3 修复回归锁（cluster 面）：scheduler.enabled + mysql 业务库 → 装配点防御
+    /// 性拒绝（仅 postgres；config::validate 已在加载期拦，此处锁装配点不静默）。
+    #[tokio::test]
+    async fn schedule_store_cluster_mysql_rejected() {
+        let cfg = config::AppConfig {
+            profile: config::Profile::Cluster,
+            database: Some(config::DatabaseSection {
+                backend: "mysql".into(),
+                dsn: "mysql://u:p@127.0.0.1:1/adk".into(),
+            }),
+            scheduler: config::SchedulerSection {
+                enabled: true,
+                ..config::SchedulerSection::default()
+            },
+            ..config::AppConfig::default()
+        };
+        let res = build_schedule_store(&cfg).await;
+        match res {
+            Err(util::AppError::Invalid(msg)) => {
+                assert!(
+                    msg.contains("postgres"),
+                    "cluster+mysql+scheduler 必须显式拒绝且指明 postgres：{msg}"
+                );
+            }
+            other => panic!(
+                "cluster+mysql+scheduler 必须归 Invalid（实际：{}）",
+                other
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Ok".into())
+            ),
+        }
     }
 }

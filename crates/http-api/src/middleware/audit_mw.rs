@@ -2,10 +2,32 @@
 //! 租户作用域（组织与权限基座 Task 4.3）：提取器 / `SessionCtx` 把解析出的
 //! 租户写入请求扩展的 [`AuditScopeCell`]，本中间件在处理器返回后读取——
 //! 平台级操作记 `Uuid::nil()`；路径段推导保留为无单元格时的兜底。
+//!
+//! 返工对照（WSL 集成测试发现 #9 run/approve 面审计行恒缺失）：run/approve 族
+//! 路由经 `context::load_session_ctx` 函数解析会话上下文（不走 FromRequestParts
+//! 提取器），作用域单元格无人写入 → tenant=None → audit 域 Validation 1001 拒行
+//! （「审计落库失败」WARN），该面审计覆盖为零；集群 307 重定向窗（handler 未及
+//! 运行）同病。修复=作用域单元格升 task_local 双通道写面：请求扩展单元格保留
+//! （中间件/路由层访问面不变），同一单元格挂 task_local 作用域贯穿 handler 栈——
+//! `load_session_ctx` / `resolve_pending` / `sse_routing_mw` 等无 parts 形参的
+//! 共享漏斗经 [`set_audit_scope`] 直写（作用域外静默 no-op），单元格无人写入的
+//! 审计缺口在会话域全链闭合。
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use uuid::Uuid;
+
+tokio::task_local! {
+    /// 本请求的审计作用域单元格（audit_mw 挂载，贯穿 handler 调用栈）。
+    static AUDIT_SCOPE_TASKLOCAL: AuditScopeCell;
+}
+
+/// 审计作用域写入面（无 request parts 形参的共享漏斗用）：tenant + 可选 team。
+/// 请求作用域内有效（audit_mw 挂载的 task_local）；作用域外（测试直调/后台任务
+/// 等非请求栈形态）静默 no-op 不 panic。
+pub fn set_audit_scope(tenant: Uuid, team: Option<Uuid>) {
+    let _ = AUDIT_SCOPE_TASKLOCAL.try_with(|cell| cell.set_scope(tenant, team));
+}
 
 /// 审计条目的 IP 提取（内联最小实现：仅 x-forwarded-for 首段；直连场景回退 unknown）。
 mod http_api_audit_ip {
@@ -74,10 +96,14 @@ pub async fn audit_mw(
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_string());
     let ip = http_api_audit_ip::client_ip(req.headers());
-    // 预插审计作用域单元格（提取器写入面——Task 4.3）
+    // 预插审计作用域单元格（提取器写入面——Task 4.3）；同一单元格挂 task_local
+    // 作用域贯穿 handler 栈（返工对照发现 #9：load_session_ctx 等 parts-less
+    // 漏斗的写入面，见模块注释）
     let scope_cell = AuditScopeCell::new();
     req.extensions_mut().insert(scope_cell.clone());
-    let resp = next.run(req).await;
+    let resp = AUDIT_SCOPE_TASKLOCAL
+        .scope(scope_cell.clone(), next.run(req))
+        .await;
     if path.starts_with("/api/") && method != axum::http::Method::GET {
         let state = state.clone();
         let status = resp.status();
@@ -97,22 +123,21 @@ pub async fn audit_mw(
             .as_deref()
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(|t| t.to_string());
-        // 租户/团队作用域解析在 spawn 内联做（见下）：单元格（提取器写入面）
-        // 优先；平台/认证域路径无租户解析面 → `Uuid::nil()` 兜底（QA 格③ P2-C）。
+        // 作用域快照先于 spawn 读取（task_local 不随 tokio::spawn 传播）；
+        // 租户/团队取请求作用域单元格（提取器/共享漏斗写入面）；平台/认证域
+        // → Uuid::nil()（spec §6.5，见上）；团队仅 TeamCtx 路由携带（E 件 ②）
+        let (tenant_id, team_id) = scope_cell
+            .scope()
+            .map(|(t, team)| (Some(t), team))
+            .unwrap_or_else(|| {
+                (
+                    (path.starts_with("/api/platform/") || path.starts_with("/api/auth/"))
+                        .then_some(Uuid::nil()),
+                    None,
+                )
+            });
         tokio::spawn(async move {
             let user_id = resolve_user_id(&state, principal.as_deref()).await;
-            // 租户/团队取请求作用域单元格（提取器/SessionCtx 解析面）；平台/认证域
-            // → Uuid::nil()（spec §6.5，见上）；团队仅 TeamCtx 路由携带（E 件 ②）
-            let (tenant_id, team_id) = scope_cell
-                .scope()
-                .map(|(t, team)| (Some(t), team))
-                .unwrap_or_else(|| {
-                    (
-                        (path.starts_with("/api/platform/") || path.starts_with("/api/auth/"))
-                            .then_some(Uuid::nil()),
-                        None,
-                    )
-                });
             let entry = crate::audit::AuditEntry {
                 tenant_id,
                 team_id,
