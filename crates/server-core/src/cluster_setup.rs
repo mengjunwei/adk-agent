@@ -43,7 +43,9 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use util::{AppError, AppResult};
+use util::AppError;
+use util::AppResult;
+use util_crypto::KeyProvider;
 use uuid::Uuid;
 
 use crate::ServerHandle;
@@ -109,7 +111,18 @@ pub async fn serve_cluster(
     let data_dir = data_dir();
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
-    let raft = Arc::new(consensus::RaftNode::open(node_id, &data_dir.join("raft.db")).await?);
+    // 内部端点鉴权令牌（HA H3）：主密钥派生（各节点同密钥同值，主密钥不上线）——
+    // raft 出站 RPC 附头 + raft_routes/internal_cluster_routes 服务端校验同源
+    let internal_token =
+        util_crypto::internal_endpoint_token(&util_crypto::EnvKeyProvider.master_key()?);
+    let raft = Arc::new(
+        consensus::RaftNode::open(
+            node_id,
+            &data_dir.join("raft.db"),
+            Some(internal_token.clone()),
+        )
+        .await?,
+    );
     // B1 首启组建清单（装配期快败解析；真正组建在 http 监听就绪后执行——Raft
     // 传输 RPC 与业务端口合并，对端选主投票需本端监听已接受连接，见 serve_task）
     let bootstrap_members = match std::env::var("ADK_BOOTSTRAP_MEMBERS") {
@@ -341,10 +354,14 @@ pub async fn serve_cluster(
     }
     let mut app = http_api::build_router_with_cluster(state.clone(), cluster_router);
     app = app
-        .merge(consensus::raft_routes(raft.raft().clone()))
+        .merge(consensus::raft_routes(
+            raft.raft().clone(),
+            Some(internal_token.clone()),
+        ))
         .merge(internal_cluster_routes(
             Arc::clone(&raft),
             Arc::clone(&discovery),
+            Some(internal_token),
         ));
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.listen)
@@ -486,16 +503,19 @@ async fn cancel_cluster_active_sessions(state: &http_api::AppState) {
     .await;
 }
 
-/// 内部集群管理端点（admin-cli 消费；网络边界由部署层 ACL 保证仅集群网段可达——
-/// 硬要求⑨绑定面决定：raft RPC 与管理端点合并业务端口（单端口部署形态），无鉴权
-/// RPC 的暴露面收敛依赖部署层 ACL（生产必须限制 /internal/ 仅集群网段可达）。
+/// 内部集群管理端点（admin-cli 消费；HA H3 起带令牌鉴权——`x-adk-internal-token`
+/// 头恒时校验（util_crypto::tokens_equal），令牌=主密钥派生（各节点/运维面同密
+/// 钥同值，主密钥本体不上线路）；None=未配置放行（单机开发形态）。部署层 ACL
+///（/internal/ 仅集群网段可达）仍为外圈防线——鉴权与 ACL 双门叠加。
 /// membership 请求体为成员表清单（KB 级），axum 默认 2MB body limit 足够，不放宽；
 /// raft 快照路由的放宽见 consensus::raft_routes）。
 pub fn internal_cluster_routes(
     raft: Arc<consensus::RaftNode>,
     discovery: Arc<cluster::Discovery>,
+    token: Option<String>,
 ) -> axum::Router {
     use axum::extract::State;
+    use axum::response::IntoResponse;
     use axum::routing::{get, post};
 
     #[derive(serde::Deserialize)]
@@ -558,6 +578,25 @@ pub fn internal_cluster_routes(
         .route("/internal/cluster/status", get(status))
         .route("/internal/cluster/bootstrap", post(bootstrap))
         .route("/internal/cluster/membership", post(membership))
+        // 内部端点鉴权（HA H3）：令牌配置后要求 `x-adk-internal-token` 恒等；
+        // 401 不带细节（防探测）
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let expected = token.clone();
+                async move {
+                    if consensus::verify_internal_token(
+                        req.headers()
+                            .get(consensus::INTERNAL_TOKEN_HEADER)
+                            .and_then(|v| v.to_str().ok()),
+                        &expected,
+                    ) {
+                        next.run(req).await
+                    } else {
+                        axum::http::StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }
+            },
+        ))
         .with_state((raft, discovery))
 }
 

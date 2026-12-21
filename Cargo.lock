@@ -398,6 +398,7 @@ dependencies = [
  "sqlx",
  "storage",
  "tokio",
+ "tokio-util",
  "tools",
  "tracing",
  "transcript",
@@ -1716,6 +1717,7 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
+ "util-crypto",
  "util-id",
 ]
 
@@ -8396,6 +8398,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "serde",
+ "sha2 0.10.9",
  "util",
 ]
 

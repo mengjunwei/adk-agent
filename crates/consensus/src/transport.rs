@@ -1,7 +1,9 @@
 //! openraft 0.10 网络落地：节点间 Raft RPC 经内部 HTTP。
 //! 客户端 reqwest + 服务端 axum 路由（装配形态见 server-core cluster_setup：与业务
-//! API 合并主端口——单端口部署形态；无鉴权 RPC 的暴露面收敛依赖部署层 ACL，生产
-//! 必须限制 /internal/raft/ 仅集群网段可达，server-core::cluster_setup 文档同步）。
+//! API 合并主端口——单端口部署形态）。内部端点鉴权（HA H3）：节点与运维面共持
+//! 主密钥派生令牌（util_crypto::internal_endpoint_token），客户端附
+//! `x-adk-internal-token` 头、服务端中间件恒时校验——部署层 ACL（/internal/ 仅
+//! 集群网段可达）之上的第二道门，无令牌/错令牌一律 401。
 //! wire 类型直接用 openraft 自带 serde（feature "serde"），不引入第二套协议定义。
 //! 对端地址约定：NodeRecord.addr（含 scheme 的 origin）→ BasicNode.addr。
 //!
@@ -32,6 +34,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
+use axum::response::IntoResponse;
 use axum::routing::post;
 use openraft::BasicNode;
 use openraft::OptionalSend;
@@ -73,15 +76,38 @@ struct SnapshotWire {
     data: Vec<u8>,
 }
 
+/// 内部端点鉴权头（HA H3）：客户端附头与服务端校验共用常量。
+pub const INTERNAL_TOKEN_HEADER: &str = "x-adk-internal-token";
+
+/// 内部端点令牌校验（HA H3）：期望令牌 None=未配置（放行——单机开发形态）；
+/// 配置后要求请求头精确恒等（恒时比较，util_crypto::tokens_equal）。true=放行。
+pub fn verify_internal_token(header: Option<&str>, expected: &Option<String>) -> bool {
+    match expected {
+        None => true,
+        Some(expected) => {
+            let provided = header.filter(|s| !s.is_empty());
+            provided.is_some_and(|p| util_crypto::tokens_equal(p, expected))
+        }
+    }
+}
+
 /// HTTP 传输工厂：为每个对端节点创建独立 `HttpRaftNetwork` 客户端。
 #[derive(Clone, Default)]
 pub struct HttpRaftNetworkFactory {
     client: reqwest::Client,
+    /// 内部端点令牌（HA H3）：Some 时每个 RPC 附 `x-adk-internal-token` 头。
+    token: Option<String>,
 }
 
 impl HttpRaftNetworkFactory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 附内部端点令牌（装配注入：主密钥派生，与对端服务端同值）。
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 }
 
@@ -92,6 +118,7 @@ impl RaftNetworkFactory<TypeConfig> for HttpRaftNetworkFactory {
         HttpRaftNetwork {
             client: self.client.clone(),
             target,
+            token: self.token.clone(),
             // 尾斜杠归一化，避免拼接出 `//internal/...` 破坏 axum 路由匹配
             base: node.addr.trim_end_matches('/').to_string(),
         }
@@ -102,6 +129,7 @@ impl RaftNetworkFactory<TypeConfig> for HttpRaftNetworkFactory {
 pub struct HttpRaftNetwork {
     client: reqwest::Client,
     target: NodeId,
+    token: Option<String>,
     base: String,
 }
 
@@ -128,9 +156,12 @@ impl HttpRaftNetwork {
         ErrWire: DeserializeOwned + std::fmt::Display,
     {
         let url = format!("{}/{}", self.base, uri);
-        let resp = self
-            .client
-            .post(&url)
+        let mut request = self.client.post(&url);
+        // 内部端点鉴权（HA H3）：配置令牌时附 `x-adk-internal-token` 头
+        if let Some(token) = &self.token {
+            request = request.header(INTERNAL_TOKEN_HEADER, token);
+        }
+        let resp = request
             // trait 文档要求：传输层负责施加 soft_ttl 为请求超时
             .timeout(option.soft_ttl())
             .json(&req)
@@ -228,7 +259,7 @@ impl RaftNetworkV2<TypeConfig> for HttpRaftNetwork {
 /// 快照在大成员表/扩展 meta 下会越过默认值；放宽至 64MB 并仅作用于本路由（layer
 /// 限定，不抬全局默认）。V1 meta 状态机仅成员表（KB 级），上限给足余量；无鉴权
 /// RPC 的 DoS 面由部署层 ACL 收敛（仅集群网段可达），不依赖 body limit 兜底。
-pub fn raft_routes(raft: Raft<TypeConfig, RaftStateMachineStore>) -> Router {
+pub fn raft_routes(raft: Raft<TypeConfig, RaftStateMachineStore>, token: Option<String>) -> Router {
     let raft = Arc::new(raft);
     Router::new()
         .route("/internal/raft/vote", post(raft_vote))
@@ -236,6 +267,25 @@ pub fn raft_routes(raft: Raft<TypeConfig, RaftStateMachineStore>) -> Router {
         .route("/internal/raft/append", post(raft_append))
         .route("/internal/raft/snapshot", post(raft_snapshot))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+        // 内部端点鉴权（HA H3）：令牌配置后要求 `x-adk-internal-token` 恒等
+        //（恒时比较）；None=未配置放行（单机开发形态）。401 不带细节（防探测）。
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let expected = token.clone();
+                async move {
+                    if verify_internal_token(
+                        req.headers()
+                            .get(INTERNAL_TOKEN_HEADER)
+                            .and_then(|v| v.to_str().ok()),
+                        &expected,
+                    ) {
+                        next.run(req).await
+                    } else {
+                        axum::http::StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }
+            },
+        ))
         .with_state(raft)
 }
 
@@ -277,4 +327,25 @@ async fn raft_snapshot(
         snapshot: Cursor::new(data),
     };
     Json(raft.install_full_snapshot(vote, snapshot).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_internal_token;
+
+    /// 内部端点令牌校验三态（HA H3）：未配置放行 / 配置后正令牌放行 / 缺头或错
+    /// 令牌一律拒绝（恒时比较语义在 util_crypto::tokens_equal 单测覆盖）。
+    #[test]
+    fn verify_internal_token_three_states() {
+        let expected = Some("tok-abc".to_string());
+        // 未配置（None）：放行（单机开发形态）
+        assert!(verify_internal_token(None, &None));
+        assert!(verify_internal_token(Some("任意"), &None));
+        // 配置后：正令牌放行
+        assert!(verify_internal_token(Some("tok-abc"), &expected));
+        // 缺头 / 错令牌 / 空头：拒绝
+        assert!(!verify_internal_token(None, &expected));
+        assert!(!verify_internal_token(Some("tok-wrong"), &expected));
+        assert!(!verify_internal_token(Some(""), &expected));
+    }
 }

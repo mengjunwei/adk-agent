@@ -20,5 +20,8 @@ pub mod types;
 pub use drive::{JobSpec, LeaderElectionDrive, LeadershipSource, PeriodicJob};
 pub use node::RaftNode;
 pub use store::{RaftDb, RaftLogStore, RaftStateMachineStore};
-pub use transport::{HttpRaftNetwork, HttpRaftNetworkFactory, raft_routes};
+pub use transport::{
+    HttpRaftNetwork, HttpRaftNetworkFactory, INTERNAL_TOKEN_HEADER, raft_routes,
+    verify_internal_token,
+};
 pub use types::{ClientRequest, ClientResponse, ClusterMeta, NodeId, NodeRecord, TypeConfig};
