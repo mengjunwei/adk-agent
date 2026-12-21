@@ -25,17 +25,23 @@
 //! - assignment 行 TTL（SessionRouter.ttl，`[ha].assignment_ttl_secs`，缺省 30s）：
 //!   sticky 路由新鲜度/心跳窗口，接管检测窗口 = TTL + 检测周期；
 //! - run guard TTL（AgentDeps.lease_ttl，`[ha].session_lease_ttl_secs`，缺省 600s）：
-//!   单 run 互斥上限，run 进行中未释放时 takeover 门①（lease acquire 仲裁）拒绝
-//!   未过期 guard——**run 进行中宕机的接管延迟上限实为该 TTL**（assignment TTL 只
-//!   覆盖空闲会话场景）。两级 TTL 同 key 不同 owner 域（见下），互不覆盖语义、由
-//!   takeover 门①统一仲裁。HA H1-b：两值均可经 [ha] 段调快（fencing epoch 兜底）。
+//!   单 run 互斥域租约的基础 TTL（F-5：run 执行期按 ttl/3 心跳续租，run 时长
+//!   不受本值硬上限），run 进行中未释放时 takeover 门①（lease acquire 仲裁）拒绝
+//!   未过期 guard——**run 进行中宕机的接管延迟上限实为该 TTL**（宕机即停止续租；
+//!   assignment TTL 只覆盖空闲会话场景）。两级 TTL 同 key 不同 owner 域（见下），
+//!   互不覆盖语义、由 takeover 门①统一仲裁。HA H1-b：两值均可经 [ha] 段调快
+//!   （fencing epoch 兜底；调快的代价见 config [ha] 段文档）。
 //!
-//! 【事件流交错已知限制声明（硬要求④）】分区假死复活场景：节点 A 分区期间被 B
-//! 接管（run guard 过期抢占 + run_interrupted 补写），A 复活后其存量 run 若仍在
-//! 写事件——V1 依赖执行路径的 generation/fencing 校验拒绝旧持有者写入；未被校验
-//! 挡住的存量写窗口内，A/B 的事件在 transcript 交错（序号各自单调，不丢不重，
-//! 但阅读时序非全局单调）。这是 gossip 容忍过期视图 + lease 最终仲裁的组合代价，
-//! V1 接受并声明；二期可经事件 meta 节点标识区分来源。
+//! 【事件流交错已知限制声明（硬要求④，F-5 深审口径修正）】分区假死复活场景：
+//! 节点 A 分区期间被 B 接管（run guard 过期抢占 + run_interrupted 补写），A
+//! 复活后其存量 run 若仍在写事件——**执行路径不存在 generation/fencing 校验**
+//! （唯一 fencing 在 durable store 写面：finish/heartbeat/checkpoint 按 epoch
+//! 拒旧主；transcript append 与 bus publish 均无 epoch 检查），A/B 的事件在
+//! transcript 交错（序号各自单调，不丢不重，但阅读时序非全局单调）。交错窗口
+//! 实际宽度 = 僵尸 run 剩余时长（可达分钟级），不是「存量写窗口」；收敛通道：
+//! A 的 durable 心跳转 stale epoch → lost 旗标 → lost watcher 本地 interrupt
+//! 收流（F-3），run 时长即交错上限。这是 gossip 容忍过期视图 + lease 最终仲裁
+//! 的组合代价，V1 接受并声明；二期可经事件 meta 节点标识区分来源。
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -809,6 +815,11 @@ impl agent::SessionLease for NodeScopedSessionLease {
 
     async fn release(&self, guard: agent::SessionLeaseGuard) -> AppResult<()> {
         self.store.release(guard).await
+    }
+
+    async fn renew(&self, guard: &agent::SessionLeaseGuard, ttl: Duration) -> AppResult<bool> {
+        // guard.owner 已是节点身份（acquire 覆写产物）——桥接层透传即可
+        self.store.renew(guard, ttl).await
     }
 
     async fn is_held(&self, session_id: Uuid) -> bool {

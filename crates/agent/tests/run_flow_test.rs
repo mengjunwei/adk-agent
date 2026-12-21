@@ -2717,3 +2717,41 @@ async fn resume_skips_user_resend_when_row_persisted() {
         .count();
     assert_eq!(message_rows, 1, "D2 接管不得重复落本消息 user 行");
 }
+
+/// F-5 回归锁：guard 执行期续租——TTL 过后 guard 仍被持有（互斥域本义恢复，
+/// run 时长不受 guard TTL 硬上限、防双跑不再退化为 60s durable 心跳单保险）；
+/// 停止续租后过期自愈路径不变（宕机/panic 残留语义保持）。
+#[tokio::test]
+async fn guard_renewal_extends_lease_beyond_ttl() {
+    let mut deps = setup(tools::ToolRegistry::new(), None).await;
+    let leases: Arc<dyn agent::SessionLease> = Arc::new(agent::StoreSessionLease::new(Arc::new(
+        adk_core::InMemoryLeaseStore::new(),
+    )));
+    deps.leases = leases.clone();
+    deps.lease_ttl = Duration::from_millis(200); // 续租周期 66ms
+    let svc = AgentService::new(deps);
+    let session = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let guard = leases
+        .acquire(session, owner, Duration::from_millis(200))
+        .await
+        .unwrap_or_else(|e| panic!("guard 获取失败：{e}"))
+        .unwrap_or_else(|| panic!("空库 guard 必须获取成功"));
+    let generation = guard.generation;
+
+    // 3×TTL 观测窗：无续租必已过期，有续租必须存活（互斥域本义）
+    let mut renewal = svc.spawn_guard_renewal(session, owner, generation);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        leases.is_held(session).await,
+        "执行期续租必须使 guard 存活超过 TTL（F-5 缺陷位：TTL 过后防双跑退化单保险）"
+    );
+    // 停止续租 → 按最后一次续租的 TTL 过期自愈（宕机/panic 残留语义保持）
+    renewal.stop();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !leases.is_held(session).await,
+        "停止续租后 guard 必须按 TTL 过期自愈（panic 残留路径不得被续租续命）"
+    );
+    drop(guard); // 凭据未显式释放（过期收敛面——Drop 不触库）
+}
