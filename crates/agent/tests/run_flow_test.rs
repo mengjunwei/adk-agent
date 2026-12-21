@@ -15,6 +15,7 @@ use llm::{DbModelSource, ModelResolver};
 use sea_orm::ActiveModelTrait;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use tools::ApprovalStore as _;
 use transcript::{EventKind, EventRole};
 use wire::SseEvent;
 
@@ -1590,6 +1591,156 @@ async fn ask_user_hold_emits_approval_then_resume_completes() {
             .any(|r| r.kind == EventKind::APPROVAL_REQUESTED),
         "恢复轮消费决定后不得二次停靠（二次 approval_requested = 决定未消费回归），实际 {kinds:?}"
     );
+    llm::test_support::reset_default();
+}
+
+/// NEW-1 跨节点 deny 决定消费差分回归锁（WSL 第三轮真验缺陷）：决定在**非执行
+/// 节点**回填（独立 ApprovalGateImpl 实例写库——进程内宽视图分裂的最小同构形态）
+/// → resume 轮必须消费 deny（tool_call_finished is_error + run_finished、二次停靠
+/// =0），不得静默按普通续轮跑。修复前执行节点恢复扫描 has_decision 对残留 pending
+/// 恒 false（决定侧镜像桥只查本节点内存）→ held call 不重派 → 静默续轮。
+#[tokio::test]
+async fn ask_user_hold_resume_consumes_cross_node_deny_decision() {
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let mut deps = setup(tools::ToolRegistry::new(), None).await;
+    // 执行节点 gate（node A）：原生收件箱服务装配 + 注入 agent deps（生产装配形态
+    // ——RunConfig.approval_store 经 native_service().approval_store() 回环本 gate）
+    let gate_a = Arc::new(approval::ApprovalGateImpl::new(deps.db.clone()));
+    gate_a
+        .init_approval_service(None)
+        .unwrap_or_else(|e| panic!("原生审批服务装配失败：{e}"));
+    deps.approvals = Some(gate_a.clone());
+    // ask_user 工具挂同一 gate（锚测试同款——工具体经 hold_or_take_decision 停靠）
+    let mut registry = tools::ToolRegistry::new();
+    registry.register(builtin_tools::ask_user_tool(Some(
+        gate_a.clone() as Arc<dyn tools::ApprovalStore>
+    )));
+    deps.tools = Arc::new(agent::StaticToolset::new(Arc::new(registry)));
+    // 非执行节点 gate（node B）：同一 DB、独立内存宽视图——跨节点 deny 的落点
+    let gate_b = Arc::new(approval::ApprovalGateImpl::new(deps.db.clone()));
+
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    seed_default_model(&deps.db, tenant, owner, team).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    // 脚本：run1 触发 ask_user 停靠；run2 在 deny 消费后续文收尾
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-ask-deny",
+        vec![
+            vec![final_call(
+                "ask_user",
+                serde_json::json!({ "question": "执行破坏性操作？" }),
+                "call-xnode-1",
+            )],
+            vec![final_text("用户已拒绝，停止操作", usage_15())],
+        ],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let svc = Arc::new(AgentService::new(deps));
+
+    // —— run1（node A 执行）：ask_user 停靠 → approval_requested + held 终态 ——
+    let mut sink1 = SharedSink::default();
+    svc.run(
+        tenant,
+        team,
+        owner,
+        session,
+        run_input("run-hold", "问一下用户"),
+        &mut sink1,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("停靠 run 应正常收尾（非错误）：{e}"));
+    let evs1 = sink1.snapshot();
+    assert!(
+        evs1.iter().any(|ev| matches!(
+            ev,
+            SseEvent::ApprovalRequested {
+                function_call_id,
+                tool,
+                ..
+            } if function_call_id == "call-xnode-1" && tool == "ask_user"
+        )),
+        "停靠 run 必须产生 SSE approval_requested，实际 {evs1:?}"
+    );
+    let pending = gate_a
+        .list_pending(tenant, Some(session))
+        .await
+        .unwrap_or_else(|e| panic!("list_pending 失败：{e}"));
+    assert_eq!(pending.len(), 1, "停靠后等待表条目存活");
+
+    // —— 跨节点 deny（node B 回填——独立 Tables）：决策落共享 DB，A 内存不知情 ——
+    let wrote = gate_b
+        .decide_by_call(
+            "call-xnode-1",
+            tools::ApprovalDecision::Deny {
+                reason: "太危险了".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("跨节点 deny 回填失败：{e}"));
+    assert!(wrote, "非执行节点 deny 回填成功（决策已持久化）");
+
+    // —— run2（空文本 resume，node A 执行）：deny 必须被消费——
+    //    tool_call_finished(is_error:true)（deny 语义到达模型）→ run_finished；
+    //    不得静默普通续轮（无 tool_call_finished 的 text-only 续轮 = 修复前形态），
+    //    不得二次停靠（approval_requested 复现 = 决定未消费）——
+    let mut sink2 = SharedSink::default();
+    svc.run(
+        tenant,
+        team,
+        owner,
+        session,
+        run_input("run-resume", ""),
+        &mut sink2,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("resume run 应正常收尾：{e}"));
+    let evs2 = sink2.snapshot();
+    assert!(
+        evs2.iter().any(|ev| matches!(
+            ev,
+            SseEvent::ToolCallFinished {
+                call_id,
+                is_error,
+                ..
+            } if call_id == "call-xnode-1" && *is_error
+        )),
+        "跨节点 deny 必须经恢复轮以工具错误结果送达模型（NEW-1 核心断言），实际 {evs2:?}"
+    );
+    assert!(
+        evs2.iter()
+            .any(|ev| matches!(ev, SseEvent::RunFinished { .. })),
+        "deny 消费后 resume run 正常完成，实际 {evs2:?}"
+    );
+    assert!(
+        !evs2
+            .iter()
+            .any(|ev| matches!(ev, SseEvent::ApprovalRequested { .. })),
+        "恢复轮不得二次停靠（deny 已消费），实际 {evs2:?}"
+    );
+
+    // 消费侧收口：执行节点宽视图/收件箱收敛——收件箱无 open 请求（跨节点 deny
+    // 残留 pending 幽灵卡的收口断言）、窄等待表决定行已消费
+    let inbox = gate_a
+        .inbox_by_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("inbox_by_session 失败：{e}"));
+    assert!(
+        inbox.is_empty(),
+        "deny 消费后收件箱无幽灵条目（WSL 第三轮 CROSS 臂残留形态），实际 {inbox:?}"
+    );
+    let replay = gate_b
+        .decide_by_call(
+            "call-xnode-1",
+            tools::ApprovalDecision::Deny {
+                reason: "迟到拒绝".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("二次回填失败：{e}"));
+    assert!(!replay, "决定已消费，迟到回填落 false（幂等）");
     llm::test_support::reset_default();
 }
 

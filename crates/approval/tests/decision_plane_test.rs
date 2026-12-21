@@ -376,3 +376,239 @@ async fn deny_carries_reason_via_message() {
         "窄决定 Deny 原样保留，实际 {narrow:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// NEW-1 跨节点决定收养（WSL 第三轮差分实验同款回归锁）：决定在非执行节点
+// 回填——两个独立 ApprovalGateImpl 实例共享同一 DB、各自持有进程内宽视图
+// （集群双节点内存分裂的最小同构形态）。修复前：执行节点恢复扫描
+// `has_decision` 对残留 pending 恒 false → 恢复轮永不重派，静默普通续轮；
+// 修复后：恢复扫描经窄表（共享 DB）跨节点事实源报 true → 重派 → 窄消费 +
+// 宽视图/收件箱消费侧收口。
+// ---------------------------------------------------------------------------
+
+/// 跨节点夹具：同一 DB、两个独立 gate 实例（各自 Tables——进程内宽视图分裂态）。
+async fn setup_cross_node() -> (ApprovalGateImpl, ApprovalGateImpl, Uuid, Uuid) {
+    let file = std::env::temp_dir().join(format!("adk-xnode-{}.db", Uuid::now_v7().simple()));
+    // Windows 反斜杠路径会破坏 sqlite URL 解析，统一转正斜杠并以 sqlite:/// 引导绝对路径
+    let dsn = format!(
+        "sqlite:///{path}?mode=rwc",
+        path = file.to_string_lossy().replace('\\', "/")
+    );
+    let db = db_core::Database::connect(&config::DatabaseSection {
+        backend: "sqlite".into(),
+        dsn,
+    })
+    .await
+    .unwrap_or_else(|e| panic!("连接失败: {e}"));
+    db_migration::migrate(&db)
+        .await
+        .unwrap_or_else(|e| panic!("迁移失败: {e}"));
+    let gate_a = ApprovalGateImpl::new(db.clone());
+    // 执行节点装配原生收件箱服务（submit_inbox 提交面；无 durable run store——
+    // 恢复由调用方显式触发，与单元锁口径一致）
+    gate_a
+        .init_approval_service(None)
+        .unwrap_or_else(|e| panic!("原生服务装配失败: {e}"));
+    let gate_b = ApprovalGateImpl::new(db);
+    (gate_a, gate_b, Uuid::now_v7(), Uuid::now_v7())
+}
+
+/// 执行节点停靠登记三面齐写（hold_or_take_decision 停靠形态的最小直构）：
+/// 窄 pending（REST 回填寻址事实源）+ 宽 pending（恢复扫描键）+ 原生收件箱
+/// 请求（decide_native 主路径寻址面）。返回 (scope, fingerprint)。
+async fn dock_on_executing_node(
+    gate: &ApprovalGateImpl,
+    tenant: Uuid,
+    session: Uuid,
+    call_id: &str,
+) -> (ApprovalScope, String) {
+    let scope = ApprovalScope::new(tenant.to_string(), "owner", session.to_string());
+    let call = adk_call(call_id);
+    let fingerprint = call.fingerprint();
+    AdkStore::record_pending(gate, &scope, &call)
+        .await
+        .unwrap_or_else(|e| panic!("宽 pending 登记失败: {e}"));
+    ApprovalStore::record_pending(gate, pending_req(tenant, session, call_id))
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("窄 pending 登记失败"));
+    // 原生收件箱提交（hold_or_take_decision ②b 同款 ApprovalCall 形态）
+    let inbox_call = adk_core::ApprovalCall {
+        scope: scope.clone(),
+        request: call,
+        reason: "Tool 'bash' requires user approval".into(),
+        agent_name: "root".into(),
+        invocation_id: "inv-1".into(),
+        run_id: None,
+        acting: None,
+    };
+    ApprovalStore::submit_inbox(gate, inbox_call)
+        .await
+        .ok()
+        .unwrap_or_else(|| panic!("收件箱提交失败"));
+    (scope, fingerprint)
+}
+
+/// 差分实验 CROSS 臂回归锁（NEW-1）：deny 落非执行节点（gate B）→ 执行节点
+/// （gate A）恢复扫描 `has_decision` 必须命中（修复前恒 false——静默普通续轮的
+/// 直接成因）→ 窄消费取走 Deny → 宽视图/收件箱消费侧收口（pending 清、决定
+/// 带 message、收件箱无 open 请求、消费幂等）。
+#[tokio::test]
+async fn cross_node_deny_decision_is_visible_to_executing_node_resume_scan() {
+    let (gate_a, gate_b, tenant, session) = setup_cross_node().await;
+    let (scope, fingerprint) =
+        dock_on_executing_node(&gate_a, tenant, session, "call-cross-1").await;
+
+    // 修复后前置态自证：停靠未决时恢复扫描不误报（决定未写、pending 在）
+    let before = AdkStore::has_decision(&gate_a, &scope, &fingerprint)
+        .await
+        .unwrap_or_else(|e| panic!("has_decision 查询失败: {e}"));
+    assert!(!before, "未决停靠恢复扫描应为 false（等待决定）");
+
+    // 跨节点 deny：gate B（独立 Tables——非执行节点）窄回填成功；
+    // B 的宽视图无此停靠条目（内存分裂态），决定侧镜像桥空转——跨节点缺口原形态
+    let wrote = ApprovalStore::decide_by_call(
+        &gate_b,
+        "call-cross-1",
+        ApprovalDecision::Deny {
+            reason: "用户拒绝了该操作".into(),
+        },
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| panic!("跨节点窄回填失败"));
+    assert!(wrote, "非执行节点 deny 回填成功（决策已持久化可审计）");
+
+    // THE fix：执行节点恢复扫描经窄表跨节点事实源命中（修复前恒 false → 恢复轮
+    // 不重派 → 静默普通续轮）
+    let has = AdkStore::has_decision(&gate_a, &scope, &fingerprint)
+        .await
+        .unwrap_or_else(|e| panic!("has_decision 查询失败: {e}"));
+    assert!(
+        has,
+        "跨节点 deny 后执行节点恢复扫描必须命中（NEW-1：resume 不静默续轮）"
+    );
+
+    // 恢复轮工具重入消费（ask_user hold_or_take_decision ① 同款）：窄 take 取走
+    // Deny——deny 结果由此随工具错误到达模型
+    let taken = ApprovalStore::take_decision(&gate_a, "call-cross-1")
+        .await
+        .ok()
+        .flatten();
+    assert!(
+        matches!(
+            taken,
+            Some(ApprovalDecision::Deny { ref reason }) if reason == "用户拒绝了该操作"
+        ),
+        "执行节点消费跨节点 Deny 决定，实际 {taken:?}"
+    );
+
+    // 消费侧收口①：宽视图收敛——pending 清空 + 决定带 message 可取
+    let leftover = gate_a
+        .pending(&scope)
+        .await
+        .unwrap_or_else(|e| panic!("adk pending 列举失败: {e}"));
+    assert!(
+        leftover.is_empty(),
+        "消费后宽视图停靠条目清空（收件箱/恢复扫描视图收敛），实际残留 {leftover:?}"
+    );
+    let approval = AdkStore::take_approval(&gate_a, &scope, &fingerprint)
+        .await
+        .ok()
+        .flatten();
+    match approval {
+        Some(a) => {
+            assert!(
+                matches!(a.decision, adk_core::ToolConfirmationDecision::Deny),
+                "宽视图决定为拒绝，实际 {:?}",
+                a.decision
+            );
+            assert!(
+                a.message.as_deref() == Some("用户拒绝了该操作"),
+                "Deny reason 经 message 承载（模型可见），实际 {:?}",
+                a.message
+            );
+        }
+        None => panic!("消费侧镜像决定应命中 take_approval"),
+    }
+
+    // 消费侧收口②：原生收件箱 open 请求随窄消费 withdraw 关单——收件箱视图
+    // （GET approvals 数据源）无幽灵条目（OBS-6 CROSS 臂残留形态收口）
+    let inbox = gate_a
+        .inbox_by_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("inbox_by_session 失败: {e}"));
+    assert!(
+        inbox.is_empty(),
+        "消费后收件箱无 open 请求（跨节点 deny 残留 pending 收口），实际 {inbox:?}"
+    );
+
+    // 消费幂等：二次 take None、迟到回填 false（决定只消费一次）
+    let second = ApprovalStore::take_decision(&gate_a, "call-cross-1")
+        .await
+        .ok()
+        .flatten();
+    assert!(second.is_none(), "决定取走即消费（二次 None）");
+    let replay = ApprovalStore::decide_by_call(
+        &gate_b,
+        "call-cross-1",
+        ApprovalDecision::Deny {
+            reason: "迟到拒绝".into(),
+        },
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| panic!("二次回填失败"));
+    assert!(!replay, "决定已消费，迟到回填落 false（幂等）");
+}
+
+/// 同节点 deny 决定（对照臂，锚 SAME 形态语义不变）：决定侧镜像桥照常收口
+/// ——has_decision 命中、take_approval 带 message、收件箱无 open 请求。
+#[tokio::test]
+async fn same_node_deny_still_converges_via_mirror_bridge() {
+    let (gate_a, _gate_b, tenant, session) = setup_cross_node().await;
+    let (scope, fingerprint) =
+        dock_on_executing_node(&gate_a, tenant, session, "call-same-1").await;
+    // 同节点回填（决定侧 = 执行节点）：镜像桥照常工作（原生 submit 已登记宽
+    // pending——decide_by_call 镜像命中）
+    let wrote = ApprovalStore::decide_by_call(
+        &gate_a,
+        "call-same-1",
+        ApprovalDecision::Deny {
+            reason: "本机拒绝".into(),
+        },
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| panic!("同节点窄回填失败"));
+    assert!(wrote, "同节点 deny 回填成功");
+    let has = AdkStore::has_decision(&gate_a, &scope, &fingerprint)
+        .await
+        .unwrap_or_else(|e| panic!("has_decision 查询失败: {e}"));
+    assert!(has, "同节点 deny 恢复扫描命中（镜像桥既有语义不变）");
+    let approval = AdkStore::take_approval(&gate_a, &scope, &fingerprint)
+        .await
+        .ok()
+        .flatten();
+    assert!(
+        matches!(&approval, Some(a) if a.message.as_deref() == Some("本机拒绝")),
+        "镜像桥决定带 message（既有语义），实际 {approval:?}"
+    );
+    // 窄消费走收口路径（宽视图已清——mirror 二次反查未命中为无害 no-op）
+    let taken = ApprovalStore::take_decision(&gate_a, "call-same-1")
+        .await
+        .ok()
+        .flatten();
+    assert!(
+        matches!(taken, Some(ApprovalDecision::Deny { ref reason }) if reason == "本机拒绝"),
+        "同节点窄消费原样取走，实际 {taken:?}"
+    );
+    let inbox = gate_a
+        .inbox_by_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("inbox_by_session 失败: {e}"));
+    assert!(
+        inbox.is_empty(),
+        "同节点形态收件箱同样收口（消费侧 withdraw 兜底决定节点未 resolve 的形态），实际 {inbox:?}"
+    );
+}
