@@ -165,10 +165,15 @@ impl ModelSource for DbModelSource {
                 .filter(db_entities::llm_models::Column::ProviderId.eq(provider_id))
                 .filter(db_entities::llm_models::Column::TenantId.eq(tenant_id))
                 // task_type 是受控词表值（http-api 入口校验五值），无注入面；
-                // tags JSON 数组元素带引号，LIKE '%\"tag\"%' 精确匹配元素
-                .filter(sea_orm::sea_query::Expr::cust(format!(
-                    "json_extract(capabilities, '$.tags') LIKE '%\"{task_type}\"%'"
-                )))
+                // tags JSON 数组元素带引号，LIKE '%\"tag\"%' 精确匹配元素。
+                // 方言分支收口 db-core::dialect（返工对照 WSL 发现 #5——模型路由
+                // json_extract 在 PG 5002）
+                .filter(db_core::dialect::json_text_like(
+                    sea_orm::ConnectionTrait::get_database_backend(self.db.read_conn()),
+                    "capabilities",
+                    "$.tags",
+                    task_type,
+                ))
                 .order_by_asc(db_entities::llm_models::Column::ModelKey)
                 .one(self.db.read_conn())
                 .await

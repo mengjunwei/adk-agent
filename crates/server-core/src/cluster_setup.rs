@@ -175,7 +175,15 @@ pub async fn serve_cluster(
         &cfg,
         Arc::clone(&db),
         Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
-        Arc::new(kv.pubsub()),
+        // 返工对照（WSL 集成测试发现 #7 Redis 停机窗 run 域不可用）：bus pubsub
+        // 经 PubSubWithFallback 双面化——订阅永不失败（POST /run 前置
+        // subscribe_session 不再被 Redis 抖动打死成 6001），发布远端优先、失败
+        // 降级进程内枢纽（跨节点直播降级 transcript 回放兜底，恢复自动回归）。
+        // Cache 面 fail-open（CacheWithFallback）的 PubSub 同族语义。
+        Arc::new(kv_redis::PubSubWithFallback::new(
+            Arc::new(kv.pubsub()),
+            Arc::new(kv_memory::MemoryPubSub::new(256)),
+        )),
         storage.clone(),
         leases,
         shutdown.clone(),

@@ -1,7 +1,9 @@
 //! SeaORM 连接工厂 / 读写双池（设计 §1.2；TenantScope 查询网关由 Task 3 实现）。
 //! 分层：本 crate 只依赖 L0（util/config）与 SeaORM，禁止依赖 db-entities 及任何上层。
+pub mod dialect;
 pub mod tenant;
 
+pub use dialect::{ctx_origin_filter_sql, ctx_origin_not_subagent, json_path_text, json_text_like};
 pub use tenant::{TenantScope, TenantScoped};
 
 use sea_orm::{

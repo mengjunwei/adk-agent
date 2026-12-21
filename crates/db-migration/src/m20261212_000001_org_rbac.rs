@@ -187,8 +187,8 @@ impl MigrationTrait for Migration {
         for stmt in team_foreign_keys(backend) {
             manager.exec_stmt(stmt).await?;
         }
-        for stmt in drop_old_unique_keys(backend) {
-            manager.exec_stmt(stmt).await?;
+        for sql in drop_old_unique_keys(backend) {
+            exec(manager, sql).await?;
         }
         for stmt in create_team_unique_keys(backend) {
             manager.exec_stmt(stmt).await?;
@@ -269,7 +269,10 @@ fn globalize_users(backend: DbBackend) -> String {
         ]
         .join(";"),
         DbBackend::Postgres => [
-            "DROP INDEX IF EXISTS uq_users_tenant_username",
+            // 返工对照（WSL 集成测试发现 #4 同款）：init 表内 `.unique()` 在 PG 落
+            // UNIQUE CONSTRAINT——DROP INDEX 被依赖拒绝，改 DROP CONSTRAINT（见
+            // drop_old_unique_keys 返工注释）
+            "ALTER TABLE users DROP CONSTRAINT IF EXISTS uq_users_tenant_username",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username ON users(username)",
             "ALTER TABLE users DROP COLUMN tenant_id",
             "ALTER TABLE users RENAME COLUMN is_admin TO is_platform_admin",
@@ -822,20 +825,24 @@ fn team_foreign_keys(backend: DbBackend) -> Vec<ForeignKeyCreateStatement> {
 }
 
 /// PG / MySQL：移除旧的租户前导唯一键。SQLite 上旧键随旧表消失。
-fn drop_old_unique_keys(backend: DbBackend) -> Vec<IndexDropStatement> {
-    if backend == DbBackend::Sqlite {
-        return Vec::new();
+///
+/// 返工对照（WSL 集成测试发现 #4 迁移链 PG 缺陷）：init 的表内 `.unique()` 索引在
+/// PG 落为 **UNIQUE CONSTRAINT**（附带同名索引，被约束依赖）——`DROP INDEX` 被
+/// PG 拒绝（cannot drop index because other objects depend on it）。PG 分支改走
+/// `ALTER TABLE ... DROP CONSTRAINT IF EXISTS`；MySQL 唯一键即索引，保持 DROP INDEX。
+fn drop_old_unique_keys(backend: DbBackend) -> Vec<String> {
+    match backend {
+        DbBackend::Postgres => vec![
+            "ALTER TABLE mcp_servers DROP CONSTRAINT IF EXISTS uq_mcp_servers_tenant_slug".into(),
+            "ALTER TABLE skills DROP CONSTRAINT IF EXISTS uq_skills_tenant_slug".into(),
+        ],
+        // SQLite：旧键随资源表关外键重建消失（步骤⑤ rebuild），无 DROP 面
+        DbBackend::Sqlite => Vec::new(),
+        _ => vec![
+            "ALTER TABLE mcp_servers DROP INDEX uq_mcp_servers_tenant_slug".into(),
+            "ALTER TABLE skills DROP INDEX uq_skills_tenant_slug".into(),
+        ],
     }
-    vec![
-        Index::drop()
-            .name("uq_mcp_servers_tenant_slug")
-            .table(Alias::new("mcp_servers"))
-            .to_owned(),
-        Index::drop()
-            .name("uq_skills_tenant_slug")
-            .table(Alias::new("skills"))
-            .to_owned(),
-    ]
 }
 
 /// PG / MySQL：团队前导唯一键 `(team_id, slug)`。SQLite 上已内联在重建的新表 DDL 里。

@@ -114,14 +114,33 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        for sql in [
-            "ALTER TABLE users ADD COLUMN deleted_username varchar(64)",
-            "ALTER TABLE users ADD COLUMN deleted_at timestamp_with_time_zone",
-            "ALTER TABLE sessions ADD COLUMN archived_at timestamp_with_time_zone",
-            "ALTER TABLE projects ADD COLUMN archived_at timestamp_with_time_zone",
-            "ALTER TABLE tenants ADD COLUMN archived_at timestamp_with_time_zone",
+        // 软删列回植（返工对照——发现 #4 同族 PG 缺陷，矩阵 roundtrip 复核发现）：
+        // 原 raw SQL 直写 `timestamp_with_time_zone`——那是 sea_query 的枚举字面量
+        // 而非 PG/MySQL 类型名（PG 实名 timestamptz / timestamp with time zone），
+        // PG down 首步即败。改 sea_query alter 渲染，与 init 建列同型（三方言各归
+        // 其名：PG timestamptz / MySQL timestamp / SQLite text）。
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(Alias::new("users"))
+                    .add_column(col("deleted_username").string_len(64))
+                    .to_owned(),
+            )
+            .await?;
+        for (table, col_name) in [
+            ("users", "deleted_at"),
+            ("sessions", "archived_at"),
+            ("projects", "archived_at"),
+            ("tenants", "archived_at"),
         ] {
-            exec(manager, sql.to_string()).await?;
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Alias::new(table))
+                        .add_column(col(col_name).timestamp_with_time_zone())
+                        .to_owned(),
+                )
+                .await?;
         }
         Ok(())
     }

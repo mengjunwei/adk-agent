@@ -126,15 +126,23 @@ impl MigrationTrait for Migration {
             .execute_unprepared("ALTER TABLE tenants DROP COLUMN created_by;")
             .await?;
         // 重建空表 + 回植角色行（成员行不回填——偏差登记）；回滚链保持可步进。
+        // 返工对照（发现 #4 同族 PG 缺陷，矩阵 roundtrip 复核发现）：原 `_` 臂
+        // 混用 SQLite 专属类型名 uuid_text / timestamp_with_time_zone 与
+        // randomblob(16)——PG 上类型不存在（down 首败点）。PG/SQLite 分臂各归其名。
         let create = match manager.get_database_backend() {
             DbBackend::MySql => "CREATE TABLE tenant_members (tenant_id CHAR(36) NOT NULL, \
                  user_id CHAR(36) NOT NULL, role_id CHAR(36) NOT NULL, \
                  created_by CHAR(36) NOT NULL, created_at TIMESTAMP(6) NOT NULL, \
                  PRIMARY KEY (tenant_id, user_id));"
                 .to_string(),
+            DbBackend::Postgres => "CREATE TABLE tenant_members (tenant_id uuid NOT NULL, \
+                 user_id uuid NOT NULL, role_id uuid NOT NULL, \
+                 created_by uuid NOT NULL, created_at timestamptz NOT NULL, \
+                 PRIMARY KEY (tenant_id, user_id));"
+                .to_string(),
             _ => "CREATE TABLE tenant_members (tenant_id uuid_text NOT NULL, \
                  user_id uuid_text NOT NULL, role_id uuid_text NOT NULL, \
-                 created_by uuid_text NOT NULL, created_at timestamp_with_time_zone NOT NULL, \
+                 created_by uuid_text NOT NULL, created_at timestamp_with_time_zone_text NOT NULL, \
                  PRIMARY KEY (tenant_id, user_id));"
                 .to_string(),
         };
@@ -142,6 +150,10 @@ impl MigrationTrait for Migration {
         let reseed = match manager.get_database_backend() {
             DbBackend::MySql => "INSERT INTO roles (id, tenant_id, code, name, scope, builtin, created_at) \
                  SELECT UUID(), r.tenant_id, 'tenant_member', '租户成员', 1, TRUE, NOW(6) FROM (SELECT DISTINCT tenant_id FROM roles) r;"
+                .to_string(),
+            DbBackend::Postgres => "INSERT INTO roles (id, tenant_id, code, name, scope, builtin, created_at) \
+                 SELECT gen_random_uuid(), r.tenant_id, 'tenant_member', '租户成员', 1, TRUE, \
+                 '2026-12-16T00:00:00Z' FROM (SELECT DISTINCT tenant_id FROM roles) r;"
                 .to_string(),
             _ => "INSERT INTO roles (id, tenant_id, code, name, scope, builtin, created_at) \
                  SELECT lower(hex(randomblob(16))), r.tenant_id, 'tenant_member', '租户成员', 1, 1, \

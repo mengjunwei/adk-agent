@@ -1,5 +1,4 @@
 //! 会话域：配置合并 / 删除（硬删——事件级联在应用层）/ fork 前缀零复制。
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
     QueryOrder, QuerySelect, Set, TransactionTrait,
@@ -154,9 +153,10 @@ impl SessionService {
             }
             q = q.filter(cond);
         }
-        // 子代理子会话不出用户列表（同 list 语义）
-        q = q.filter(sea_orm::sea_query::Expr::cust(
-            "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+        // 子代理子会话不出用户列表（同 list 语义）；方言分支收口 db-core::dialect
+        //（返工对照 WSL 发现 #5——json_extract 在 PG 读路径 5002）
+        q = q.filter(db_core::dialect::ctx_origin_not_subagent(
+            sea_orm::ConnectionTrait::get_database_backend(self.db.conn()),
         ));
         // 空串游标归一化（QA-DEF-P2-03，owner 实测侧栏首屏 1001 死屏）：前端首屏固定
         // 携带 `before=`（FE1 起的翻页契约形态，cursor 初值 ''），query 层空值反序列化为
@@ -191,8 +191,8 @@ impl SessionService {
             // （session-store create 稳态落库），此处 json_extract 过滤。唯一消费方
             // 是本会话列表（goal/子代理按 id 直取不走 list）；存量行由一次性运维
             // UPDATE 补标。
-            .filter(Expr::cust(
-                "COALESCE(json_extract(settings, '$.ctx_origin'), '') != 'subagent'",
+            .filter(db_core::dialect::ctx_origin_not_subagent(
+                sea_orm::ConnectionTrait::get_database_backend(self.db.read_conn()),
             ))
             .order_by_desc(db_entities::sessions::Column::LastActiveAt)
             .limit(limit);

@@ -95,9 +95,13 @@ async fn wait_signal() {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate()).ok();
         let mut int = signal(SignalKind::interrupt()).ok();
+        // 返工对照（WSL 集成测试发现 #1 Linux 编译断裂 E0308）：tokio 1.x 的
+        // Signal::recv 返回 Option<()>，与 None 臂 pending::<()>() 的 () 不一致——
+        // 解锁补丁处方为两臂 Some 包裹；此处以语句块丢弃 Option 归一为 ()，
+        // 语义同（信号到达即返回，recv 返回值无消费面）。
         tokio::select! {
-            _ = async { match term.as_mut() { Some(s) => s.recv().await, None => std::future::pending::<()>().await } } => {}
-            _ = async { match int.as_mut() { Some(s) => s.recv().await, None => std::future::pending::<()>().await } } => {}
+            _ = async { match term.as_mut() { Some(s) => { s.recv().await; }, None => std::future::pending::<()>().await } } => {}
+            _ = async { match int.as_mut() { Some(s) => { s.recv().await; }, None => std::future::pending::<()>().await } } => {}
         }
     }
     #[cfg(not(unix))]

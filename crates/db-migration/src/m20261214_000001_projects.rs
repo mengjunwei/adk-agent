@@ -161,6 +161,15 @@ impl MigrationTrait for Migration {
                 ),
             )
             .await?;
+        } else if backend == DbBackend::Postgres {
+            // 返工对照（发现 #4 同族 PG 缺陷，矩阵 roundtrip 复核发现）：PG 的
+            // project_id 列 FK 随列直落（DROP COLUMN 级联摘除约束）——原 `_` 臂
+            // 把 SQLite 重建脚本（PRAGMA/uuid_text）误跑在 PG 上（down 语法错）。
+            exec(
+                manager,
+                String::from("ALTER TABLE sessions DROP COLUMN project_id;"),
+            )
+            .await?;
         } else {
             // SQLite：project_id 被 FK 定义引用——DROP COLUMN 拒绝被 FK 引用的列
             // （`unknown column in foreign key definition`），唯一路径是重建回 15 列

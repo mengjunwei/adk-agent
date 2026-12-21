@@ -9,6 +9,7 @@ use std::sync::Arc;
 use agent::SessionLease;
 use common::FakeView;
 use http_api::routing::{ClusterRouter, RoutingDecision, extract_session_id};
+use sea_orm::ActiveModelTrait;
 use sea_orm::EntityTrait;
 use sea_orm::Set;
 
@@ -646,5 +647,97 @@ async fn missing_live_addr_executes_instead_of_self_redirect() {
         svc.decide(sid).await,
         RoutingDecision::Execute,
         "目标地址查无时必须放行自处理（防 307 自环），而非重定向到本节点"
+    );
+}
+
+/// 返工对照（WSL 集成测试发现 #9 连带——L6 执行单「audit 含 307 行」判据）：
+/// 集群 307 重定向窗 handler 不运行、作用域单元格经 sse_routing_mw 会话行直写
+/// （task_local 双通道）→ 重定向请求审计行必须存在且租户非空。修复前该窗审计
+/// 行恒缺失（单元格无人写入 → tenant None → Validation 1001 拒行），回退即暴露。
+#[tokio::test]
+async fn audit_mw_records_redirect_307_face() {
+    let Some((svc, db, _lease)) = new_router(
+        vec![(
+            "http://10.0.0.1:8080".into(),
+            "01940000-0000-7000-8000-000000000001".into(),
+            0,
+        )],
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    let (uid, sid) = seed_session(&db).await;
+    let (mut state, _tenant, _team) = http_api::test_support::minimal_state().await;
+    let recorder = http_api::test_support::CollectingRecorder::new();
+    state.inject_audit(recorder.clone());
+    // 审计中间件的 user 解析走其 AppState.auth（同 JWT 密钥、独立临时库）——
+    // 生产单库同源，测试双库形态需同步种该用户行使 Bearer 回查可命中
+    db_entities::users::ActiveModel {
+        id: Set(uid),
+        username: Set(Some("redirect-audit-user".into())),
+        password_hash: Set(util_crypto::password::hash_password("pw123456").unwrap_or_default()),
+        display_name: Set("redirect-audit".into()),
+        is_platform_admin: Set(false),
+        created_at: Set(chrono::Utc::now()),
+        disabled_at: Set(None),
+    }
+    .insert(state.db.conn())
+    .await
+    .unwrap_or_else(|e| panic!("审计侧用户行使失败: {e}"));
+    let token = http_api::test_support::sign_access_token(uid);
+    use axum::http::Request;
+    use tower::ServiceExt;
+    let app: axum::Router = axum::Router::new()
+        .route(
+            "/api/sessions/{id}/run",
+            axum::routing::post(|| async { "never-reached" }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&svc),
+            http_api::routing::sse_routing_mw,
+        ))
+        // audit_mw 外层（生产中间件链同序：CORS → Origin → audit_mw → 路由判定）
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            http_api::middleware::audit_mw::audit_mw,
+        ));
+    let req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri(format!("/api/sessions/{sid}/run"))
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::empty())
+        .ok();
+    let Some(resp) = req else { return };
+    let resp = app.oneshot(resp).await.ok();
+    let Some(resp) = resp else { return };
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::TEMPORARY_REDIRECT,
+        "307 面正例（重定向即审计行存在性前提）"
+    );
+    // 审计落条目异步——轮询至该资源行出现或超时
+    let mut entry: Option<http_api::audit::AuditEntry> = None;
+    for _ in 0..80 {
+        for e in recorder.snapshot() {
+            if e.resource_id == Some(sid) {
+                entry = Some(e.clone());
+            }
+        }
+        if entry.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let entry = entry.unwrap_or_else(|| panic!("307 重定向请求审计行应存在（发现 #9 连带）"));
+    assert!(
+        entry.tenant_id.is_some(),
+        "307 面审计行租户必须非空（sse_routing_mw 会话行直写）"
+    );
+    assert_eq!(
+        entry.user_id,
+        Some(uid),
+        "307 面审计行操作者 = Bearer 回查用户"
     );
 }

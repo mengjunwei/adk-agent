@@ -159,17 +159,29 @@ pub async fn sse_routing_mw(
     // 前置门②（M5）：会话行存在性——不存在 404（与 solo SessionCtx 防探测同
     // 语义：不区分归属，行级消失即 404）。已认证流量对任意 UUID 的 assignment
     // 行写入面就此关闭（先于 decide 的 assign 落行）。
-    let exists = db_entities::sessions::Entity::find_by_id(session_id)
+    let session_row = match db_entities::sessions::Entity::find_by_id(session_id)
         .one(svc.db.conn())
         .await
-        .map(|row| row.is_some())
-        .unwrap_or(false);
-    if !exists {
+    {
+        Ok(row) => row,
+        // 库读失败同 404 口径（防探测合并——存在性不可证即不存在）
+        Err(_) => {
+            return crate::error_map::error_response(
+                util::AppError::NotFound,
+                &crate::error_map::new_trace_id(),
+            );
+        }
+    };
+    let Some(session_row) = session_row else {
         return crate::error_map::error_response(
             util::AppError::NotFound,
             &crate::error_map::new_trace_id(),
         );
-    }
+    };
+    // 审计作用域直写（返工对照 audit_mw 发现 #9）：307 重定向窗 handler 不运行、
+    // 单元格无人写入 → 重定向请求审计行缺失（L6「audit 含 307 行」判据不可达）。
+    // 会话行在途即写（tenant + team）。
+    crate::middleware::audit_mw::set_audit_scope(session_row.tenant_id, Some(session_row.team_id));
     // 判定分面（M1/M2）：/events 走 transcript 共享面（bus 健康时跨节点可服务，
     // 既有转发语义保持）；其余执行面（run/run-status/run-stream/steer/cancel）
     // 按 guard 持有者/sticky 寻址——bus 健康不再放行远端本地执行。
