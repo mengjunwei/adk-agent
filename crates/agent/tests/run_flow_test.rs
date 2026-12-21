@@ -2512,7 +2512,7 @@ async fn cross_node_cancel_interrupts_live_run() {
     );
 
     // 核心断言 1：执行节点 run 被中断终止（不再跑完）
-    tokio::time::timeout(Duration::from_secs(20), handle)
+    let _ = tokio::time::timeout(Duration::from_secs(20), handle)
         .await
         .unwrap_or_else(|_| panic!("跨节点取消后执行节点 run 未终止（F-3 缺陷位）"))
         .unwrap_or_else(|e| panic!("run join 失败：{e}"));
