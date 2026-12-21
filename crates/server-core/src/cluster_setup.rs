@@ -273,6 +273,8 @@ pub async fn serve_cluster(
                 agent: Arc::clone(&ds.agent),
                 durable,
                 leases: Arc::clone(&ds.leases),
+                // guard 残留等待上限基数（B-1 持有等待：wait_cap = 本值 + 60s）
+                guard_ttl: Duration::from_secs(cfg.ha.session_lease_ttl_secs),
                 poll_interval: Duration::from_millis(cfg.ha.attended_poll_interval_ms),
                 registry: Arc::clone(&state.runs),
                 bus: ds.bus.clone(),

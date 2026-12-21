@@ -7,11 +7,15 @@
 //! 续跑同会话（模型看到完整对话含恢复的调用结果）。事件经 bus 发布：原节点的 SSE
 //! 连接（跨节点经 Redis pubsub）与重连客户端都能继续收到——**SSE 客户端无感迁移**。
 //!
-//! 接管时序：claim 单赢家（fencing epoch）→ 会话互斥 guard 预检（`is_held`）——
-//! 旧节点 guard 残留未过期时**不 claim**（claim 即计 attempt，反复 claim 会烧完
-//! max_attempts 误判死）→ guard 可抢才 claim + takeover（assignment 转移）+ 续跑。
-//! guard TTL（`[ha].session_lease_ttl_secs`）决定「run 进行中宕机」的接管延迟上限；
-//! durable 租约 TTL（`[ha].attended_lease_ttl_secs`）只决定 crash 探测窗口。
+//! 接管时序（评审 B-1 修复·持有等待形态）：claim 单赢家（fencing epoch）→
+//! guard 残留期**不放弃 claim**——`hold_until_guard_release` 按 lease_ttl 心跳
+//! 续租持有、轮询等旧节点 guard 翻 false（零增量 attempt 损耗；放弃即重复 claim
+//! 再烧 attempt，缺省 attended 租约 60s ≪ guard 残留 600s，两次 claim 就烧尽
+//! max_attempts 把 crash 残留 run 静默判死）→ 等待超限（guard_ttl+裕量）才放弃
+//! （租约到期后行可再认领）→ guard 可抢才 takeover（assignment 转移）+ 续跑。
+//! guard TTL（`[ha].session_lease_ttl_secs`）决定「run 进行中宕机」的接管延迟
+//! 上限；attended 租约 TTL（`[ha].attended_lease_ttl_secs`）只决定 crash 探测
+//! 窗口。
 //!
 //! 两域互不干扰（回归锁口径）：本 worker 只 claim `attended` 队列；无人值守域
 //! goal worker 只 claim `tasks` 队列——同一 store 实例、不同队列命名空间。
@@ -31,10 +35,14 @@ use http_api::routes::run::RunRegistry;
 pub(crate) struct RecoveryDeps {
     pub agent: Arc<agent::AgentService>,
     pub durable: Arc<agent::AttendedDurable>,
-    /// 会话互斥 guard 出口（与 run 侧同实例——is_held 预检 + resume 内 acquire
-    /// 同一互斥域；guard TTL 走 AgentDeps.lease_ttl=[ha].session_lease_ttl_secs，
-    /// resume_run 消费 AgentDeps 同值，此处不重复携带）。
+    /// 会话互斥 guard 出口（与 run 侧同实例——持有等待 is_held 轮询 + resume 内
+    /// acquire 同一互斥域；guard TTL 走 AgentDeps.lease_ttl=[ha].session_lease_
+    /// ttl_secs，resume_run 消费 AgentDeps 同值，此处不重复携带）。
     pub leases: Arc<dyn agent::SessionLease>,
+    /// guard 残留等待上限基数（HA H1-b `[ha].session_lease_ttl_secs`）：持有等待
+    /// 的 wait_cap = 本值 + 60s 裕量（评审 B-1 修复——旧节点 guard 残留最长本值，
+    /// 覆盖到「合法可接管」再进 resume，零 attempt 损耗）。
+    pub guard_ttl: Duration,
     /// 恢复轮询间隔（[ha].attended_poll_interval_ms）。
     pub poll_interval: Duration,
     pub registry: Arc<RunRegistry>,
@@ -64,8 +72,8 @@ pub(crate) fn spawn(
                     None => return, // 交接通道关闭（镜像面已撤）——worker 退出
                 },
                 _ = ticker.tick() => {
-                    // 空闲轮询：guard 预检在 resume 侧逐 run 做（claim 的是队列头，
-                    // 逐 run 判定才能跳过 guard 残留的 run 不烧 attempt）
+                    // 空闲轮询：claim 队列头（guard 残留的持有等待在 resume_one
+                    // 侧逐 run 做——等待期心跳续租，不放弃不重 claim）
                     match deps
                         .durable
                         .store()
@@ -125,15 +133,23 @@ async fn resume_one(deps: &RecoveryDeps, claimed: adk_core::run_store::ClaimedRu
             .await;
         return;
     }
-    // guard 预检：旧节点 guard 残留未过期 → 放弃 claim（无 finish——租约到期后
-    // 重试；guard 预检保证了重复 claim 不会发生，attempt 不烧）
-    if deps.leases.is_held(session_id).await {
-        tracing::info!(
-            durable_run_id = %durable_run_id,
-            session = %session_id,
-            "会话 guard 仍被持有（旧节点残留），本次放弃——guard 过期后重试"
-        );
-        return;
+    // guard 预检（评审 B-1 修复·持有等待）：claim 已发生（attempt 已计一次）——
+    // guard 残留期**不放弃**（放弃即重复 claim 再烧 attempt：缺省 attended 租约
+    // 60s ≪ guard 残留 600s，两次 claim 即烧尽 max_attempts 把 crash 残留 run
+    // 静默判死且永无终态事件）。持有等待（心跳续租，零增量 attempt）到 guard 翻
+    // false 再进 resume；等待超限（guard_ttl+60s 裕量）放弃——租约到期后行可再
+    // 认领（残余 attempt 损耗 V1 接受并告警）。
+    if !deps
+        .durable
+        .hold_until_guard_release(
+            deps.leases.as_ref(),
+            &claimed,
+            session_id,
+            deps.guard_ttl + Duration::from_secs(60),
+        )
+        .await
+    {
+        return; // 等待超限放弃——claim 租约到期自愈（可被再认领）
     }
     // assignment 转移（cluster）：sticky 路由对齐恢复节点（best-effort——失败不阻
     // 续跑，事件经 bus 全节点可达；guard 由 resume 内 acquire 正式仲裁）

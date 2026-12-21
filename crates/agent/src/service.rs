@@ -1062,6 +1062,39 @@ impl AgentService {
         {
             durable.request_cancel(&run_id).await;
         }
+        // 执行节点已死面（评审 M-3 补接线）：fired=false = 本地无活跃 runtime
+        //（run 在他节点/原执行节点已宕机）——attended 在位时按会话查非终态
+        // durable 行补 request_cancel。缺口场景：用户 cancel 落在任意存活节点，
+        // 原 fired=false 直接 4101 幂等回执、request_cancel 永不落库——恢复 worker
+        // 认领时 cancel_requested=false 把用户已取消的 run 原样复活。尽力而为：
+        // 查询/落库失败仅 warn（恢复面收敛不受影响）。
+        if !fired && let Some(durable) = &self.deps().attended_runs {
+            match durable
+                .store()
+                .list(
+                    adk_core::run_store::RunFilter::default().queue(crate::durable::ATTENDED_QUEUE),
+                )
+                .await
+            {
+                Ok(records) => {
+                    let session_key = session_id.to_string();
+                    for record in records.iter().filter(|r| {
+                        r.session_id.as_deref() == Some(session_key.as_str())
+                            && !r.state.is_terminal()
+                    }) {
+                        // request_cancel 内部已吞错 warn（旁路面语义）
+                        durable.request_cancel(&record.run_id).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        session = %session_id,
+                        error = %e.message,
+                        "cancel 补落查询 attended 行失败（本地无活跃 run，无 durable 可标记）"
+                    );
+                }
+            }
+        }
         Ok(fired)
     }
 

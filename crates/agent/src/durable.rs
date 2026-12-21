@@ -147,8 +147,9 @@ impl AttendedDurable {
         // 幂等键 = 业务 run_id：同 run 重放（SSE 断连重试等）不重复入队
         .with_idempotency_key(input.run_id.clone())
         .with_concurrency_key(concurrency_key(session_id), OnConflict::Reject)
-        // attempt 计恢复 claim；上限 2 = 原始 + 一次恢复（恢复再崩 → Failed
-        // 判死，防无限续跑循环）
+        // attempt 计恢复 claim；上限 2 = 原始 + 一次恢复。恢复面 guard 残留期走
+        // 持有等待（hold_until_guard_release，零增量 attempt）——本上限不被
+        // guard 等待消耗（评审 B-1 修复口径），仅覆盖「恢复续跑再崩」真重试
         .with_max_attempts(2);
         let enqueued = match self.store.enqueue(new_run).await {
             Ok(e) => e,
@@ -191,6 +192,18 @@ impl AttendedDurable {
                     // 极小概率：他节点恢复 worker 的 poll 在 enqueue 与 claim
                     // 之间抢走本 run（单赢家 claim）。本请求降级放行（内存簿
                     // 记）；被抢 run 由抢得方按恢复语义续跑，自洽。
+                    //
+                    // 孤儿行收敛（评审 M-2）：落 request_cancel 标记——抢得方
+                    // 心跳见旗标即协作取消；行若仍 Queued 则直接转 Cancelled
+                    // 终态。降级必须等价「不持久」：不留非终态孤儿占并发键
+                    //（假性 4002）与喂恢复面幽灵续跑。
+                    if let Err(cancel_err) = self.store.request_cancel(&durable_run_id).await {
+                        tracing::warn!(
+                            durable_run_id = %durable_run_id,
+                            error = %cancel_err.message,
+                            "降级 request_cancel 落库失败（残留孤儿行待恢复面收敛）"
+                        );
+                    }
                     tracing::warn!(
                         session_id = %session_id,
                         durable_run_id = %durable_run_id,
@@ -199,6 +212,15 @@ impl AttendedDurable {
                     return Ok(None);
                 }
                 Err(e) => {
+                    // 孤儿行收敛（评审 M-2，同上）：claim 失败=行仍 Queued 未认领
+                    //——request_cancel 直接转 Cancelled 终态，消掉假性 4002 锁闭
+                    if let Err(cancel_err) = self.store.request_cancel(&durable_run_id).await {
+                        tracing::warn!(
+                            durable_run_id = %durable_run_id,
+                            error = %cancel_err.message,
+                            "降级 request_cancel 落库失败（残留孤儿行待恢复面收敛）"
+                        );
+                    }
                     tracing::warn!(
                         session_id = %session_id,
                         error = %e.message,
@@ -213,6 +235,15 @@ impl AttendedDurable {
             durable_run_id = %durable_run_id,
             "attended durable claim 排干超限，本 run 降级为内存簿记"
         );
+        // 孤儿行收敛（评审 M-2，同前两路）：排干超限时本 run 仍 Queued——
+        // request_cancel 直接转 Cancelled 终态，消掉假性 4002 与幽灵续跑
+        if let Err(cancel_err) = self.store.request_cancel(&durable_run_id).await {
+            tracing::warn!(
+                durable_run_id = %durable_run_id,
+                error = %cancel_err.message,
+                "降级 request_cancel 落库失败（残留孤儿行待恢复面收敛）"
+            );
+        }
         Ok(None)
     }
 
@@ -231,6 +262,66 @@ impl AttendedDurable {
                     "无恢复交接通道（测试形态），残留 run 待租约过期自愈"
                 );
             }
+        }
+    }
+
+    /// guard 残留等待（评审 B-1 修复·持有等待形态，恢复面消费）：claim 已发生
+    /// （attempt 已计一次）——会话 guard 仍被旧节点残留持有期间**不放弃 claim**
+    /// （放弃即重复 claim 再烧 attempt，缺省 60s 租约 ≪ 600s guard 残留下两次
+    /// claim 就烧尽 max_attempts 把 crash 残留 run 静默判死）。改为持有等待：
+    /// 按 lease_ttl 心跳续租该 claim，轮询等 guard 翻 false 后返回 true（零增量
+    /// attempt 损耗）；`wait_cap` 到期仍被持有则返回 false 放弃（不再续租——
+    /// claim 租约到期后行可再认领，本次 attempt 已烧，残余路径 V1 接受并告警）。
+    ///
+    /// `wait_cap` 由调用方给（生产 = `[ha].session_lease_ttl_secs` + 60s 裕量；
+    /// 测试传小值）。
+    pub async fn hold_until_guard_release(
+        &self,
+        leases: &dyn crate::deps::SessionLease,
+        claimed: &ClaimedRun,
+        session_id: Uuid,
+        wait_cap: Duration,
+    ) -> bool {
+        let started = std::time::Instant::now();
+        let poll = (self.lease_ttl / 3).max(Duration::from_millis(50));
+        loop {
+            if !leases.is_held(session_id).await {
+                return true; // guard 已释，可进 resume
+            }
+            if started.elapsed() >= wait_cap {
+                tracing::warn!(
+                    session = %session_id,
+                    durable_run_id = %claimed.record.run_id,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "guard 残留等待超限，放弃本次 claim（租约到期后行可再认领）"
+                );
+                return false;
+            }
+            // claim 租约续期（等待期可能超过 ttl——过期会被他人抢走导致本次
+            // 等待作废）；stale epoch = 他节点已接管本 claim，放弃。
+            match self
+                .store
+                .heartbeat(&claimed.record.run_id, claimed.epoch, self.lease_ttl)
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.code == adk_core::run_store::RUN_STALE_EPOCH_CODE => {
+                    tracing::warn!(
+                        durable_run_id = %claimed.record.run_id,
+                        "等待期 claim 被他节点接管（stale epoch），放弃本次"
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    // 瞬时存储错误：ttl 头寸覆盖数拍，下拍重试
+                    tracing::warn!(
+                        durable_run_id = %claimed.record.run_id,
+                        error = %e.message,
+                        "等待期心跳失败（下拍重试）"
+                    );
+                }
+            }
+            tokio::time::sleep(poll).await;
         }
     }
 
