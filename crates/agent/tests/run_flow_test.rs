@@ -2546,3 +2546,174 @@ async fn cross_node_cancel_interrupts_live_run() {
         "跨节点取消必须落 RUN_INTERRUPTED 行"
     );
 }
+
+/// F-4 回归锁（D0/D1 前泵崩溃窗）：enqueue→claim→装配→pump 首拍间崩溃，用户行
+/// 尚未落库——恢复面检测「入队起会话无 user 行」后从 durable 输入补发用户
+/// turn：模型请求必须含该消息、transcript 必须落 user 行（旧缺陷：空 turn
+/// 续跑 = 模型永远看不到消息，对空气作答）。
+#[tokio::test]
+async fn resume_resends_user_message_in_prepump_crash_window() {
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let mut deps = setup(tools::ToolRegistry::new(), None).await;
+    let store: Arc<dyn adk_core::DurableRunStore> =
+        Arc::new(adk_core::run_store::InMemoryRunStore::new());
+    let recovery = Arc::new(agent::AttendedDurable::without_backlog(
+        store.clone(),
+        "node-recovery",
+        Duration::from_secs(60),
+    ));
+    deps.attended_runs = None; // resume 走显式参数
+    let svc = AgentService::new(deps);
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&svc.deps().db, tenant, owner).await;
+    let _model = seed_default_model(&svc.deps().db, tenant, owner, team).await;
+    create_session(&svc.deps().sessions, tenant, owner, session).await;
+
+    // 崩溃形态：begin 落行认领后「死」——Runner 未启动，transcript 无 user 行
+    let claimed = recovery
+        .begin(tenant, owner, session, &run_input("run-f4", "帮我查天气"))
+        .await
+        .unwrap_or_else(|e| panic!("begin 失败：{e}"))
+        .unwrap_or_else(|| panic!("空队列 begin 必须认领"));
+
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-f4",
+        vec![vec![final_text("今天晴", None)]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let mut sink = SharedSink::default();
+    let input = agent::restore_run_input(&claimed.record)
+        .ok_or_else(|| util::AppError::Internal("输入复原失败".into()))
+        .unwrap_or_else(|e| panic!("输入复原失败：{e}"));
+    assert!(
+        input.messages.iter().any(|m| m.text == "帮我查天气"),
+        "F-4：messages 必须从 durable 输入 JSON 复原（旧实现恒空）"
+    );
+    let enqueued_at = claimed.record.created_at;
+    svc.resume_run(
+        tenant, team, owner, session, &recovery, claimed, &input, &mut sink,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("接管续跑失败：{e}"));
+    llm::test_support::reset_default();
+
+    // 核心断言 1：模型请求含补发的用户消息
+    let recorded = mock.recorded();
+    assert_eq!(recorded.len(), 1, "恢复续跑恰一次模型调用");
+    let rendered = format!("{:?}", recorded[0]);
+    assert!(
+        rendered.contains("帮我查天气"),
+        "模型请求必须含补发的用户消息（F-4 缺陷位：空 turn 对空气作答）"
+    );
+    // 核心断言 2：transcript 有 user 行（Runner 随补发 turn 落库）
+    use adk_session::SessionService as _;
+    let identity =
+        agent::identity_of(tenant, owner, session).unwrap_or_else(|e| panic!("identity 失败：{e}"));
+    let snap = svc
+        .deps()
+        .sessions
+        .get_for_identity(&identity)
+        .await
+        .unwrap_or_else(|e| panic!("会话快照失败：{e}"));
+    assert!(
+        snap.events().all().iter().any(|ev| ev.author == "user"
+            && ev.timestamp >= enqueued_at
+            && format!("{:?}", ev.llm_response).contains("帮我查天气")),
+        "transcript 必须落本 run 的 user 行（回放面恢复）"
+    );
+}
+
+/// F-4 对照臂（D2 执行中接管）：Runner 已把用户行落库（timestamp ≥ 入队时刻）
+/// ——恢复面不补发，空 turn 续跑，user 行数不变（防双发）。
+#[tokio::test]
+async fn resume_skips_user_resend_when_row_persisted() {
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let mut deps = setup(tools::ToolRegistry::new(), None).await;
+    let store: Arc<dyn adk_core::DurableRunStore> =
+        Arc::new(adk_core::run_store::InMemoryRunStore::new());
+    let recovery = Arc::new(agent::AttendedDurable::without_backlog(
+        store.clone(),
+        "node-recovery",
+        Duration::from_secs(60),
+    ));
+    deps.attended_runs = None;
+    let svc = AgentService::new(deps);
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&svc.deps().db, tenant, owner).await;
+    let _model = seed_default_model(&svc.deps().db, tenant, owner, team).await;
+    create_session(&svc.deps().sessions, tenant, owner, session).await;
+
+    let claimed = recovery
+        .begin(
+            tenant,
+            owner,
+            session,
+            &run_input("run-f4b", "已在执行的消息"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("begin 失败：{e}"))
+        .unwrap_or_else(|| panic!("空队列 begin 必须认领"));
+    // 模拟 Runner 已落用户行（D2 形态：执行中接管，事件形态同 Runner user turn）
+    {
+        use adk_session::SessionService as _;
+        let mut ev = adk_core::Event::new(format!("inv-{}", uuid::Uuid::now_v7()));
+        ev.author = "user".to_string();
+        ev.llm_response.content = Some(Content::new("user").with_text("已在执行的消息"));
+        svc.deps()
+            .sessions
+            .append_event(&session.to_string(), ev)
+            .await
+            .unwrap_or_else(|e| panic!("模拟 user 行落库失败：{e}"));
+    }
+
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-f4b",
+        vec![vec![final_text("续跑收尾", None)]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let mut sink = SharedSink::default();
+    let input = agent::restore_run_input(&claimed.record)
+        .ok_or_else(|| util::AppError::Internal("输入复原失败".into()))
+        .unwrap_or_else(|e| panic!("输入复原失败：{e}"));
+    svc.resume_run(
+        tenant, team, owner, session, &recovery, claimed, &input, &mut sink,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("接管续跑失败：{e}"));
+    llm::test_support::reset_default();
+
+    // 核心断言 1：模型请求不重复出现补发消息（历史中的原 user 行恰一次——
+    // 空 turn 续跑，D2 语义不变；若补发则历史 + 新 turn 出现两次）
+    let recorded = mock.recorded();
+    assert_eq!(recorded.len(), 1);
+    let rendered = format!("{:?}", recorded[0]);
+    assert_eq!(
+        rendered.matches("已在执行的消息").count(),
+        1,
+        "user 行已在库时不得补发（防双发污染模型上下文）"
+    );
+    // 核心断言 2：本消息的 user 行恰 1 条（模拟落库的那条——空 turn 的 Runner
+    // 行无文本不计入；补发则出现第二条带文本行）
+    use adk_session::SessionService as _;
+    let identity =
+        agent::identity_of(tenant, owner, session).unwrap_or_else(|e| panic!("identity 失败：{e}"));
+    let snap = svc
+        .deps()
+        .sessions
+        .get_for_identity(&identity)
+        .await
+        .unwrap_or_else(|e| panic!("会话快照失败：{e}"));
+    let message_rows = snap
+        .events()
+        .all()
+        .iter()
+        .filter(|ev| {
+            ev.author == "user" && format!("{:?}", ev.llm_response).contains("已在执行的消息")
+        })
+        .count();
+    assert_eq!(message_rows, 1, "D2 接管不得重复落本消息 user 行");
+}

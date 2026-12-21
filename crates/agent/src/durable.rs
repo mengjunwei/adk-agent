@@ -486,11 +486,19 @@ impl HeartbeatHandle {
 }
 
 /// durable run 输入 JSON → RunInput 复原（恢复 worker 续跑用）：
-/// messages 不复原（续跑不发用户 turn，框架恢复语义以空 user turn 续跑）；
-/// run_id/trace_id/model_override/thinking 复原——transcript 生命周期行与
-/// SSE 终态引用原 run_id（UI 侧同一 run 延续）。
+/// messages 复原（F-4：D0/D1 崩溃窗「enqueue→claim→装配→pump 首拍」用户行尚未
+/// 落库，恢复面据此检测补发用户 turn——执行中接管（D2）时 Runner 已把用户行落
+/// transcript，resume 侧按「入队时刻起会话无 user 行」判定不补发）；
+/// attachments 不复原（原始字节不入 durable input JSON——行体积面；与
+/// persist_user_turn_on_failure 纯文本降级同口径）；run_id/trace_id/
+/// model_override/thinking 复原——transcript 生命周期行与 SSE 终态引用原
+/// run_id（UI 侧同一 run 延续）。
 pub fn restore_run_input(record: &adk_core::run_store::RunRecord) -> Option<RunInput> {
     let stored = record.input.as_object()?;
+    let messages = stored
+        .get("messages")
+        .and_then(|v| serde_json::from_value::<Vec<wire::dto::RunMessage>>(v.clone()).ok())
+        .unwrap_or_default();
     Some(RunInput {
         run_id: stored.get("run_id")?.as_str()?.to_string(),
         trace_id: stored
@@ -498,7 +506,7 @@ pub fn restore_run_input(record: &adk_core::run_store::RunRecord) -> Option<RunI
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        messages: Vec::new(),
+        messages,
         attachments: Vec::new(),
         model_override: stored
             .get("model_override")

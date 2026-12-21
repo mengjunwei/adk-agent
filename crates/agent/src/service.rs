@@ -1296,24 +1296,65 @@ impl AgentService {
                 );
             }
         }
-        // ⑤ 空 user turn 续跑（不发用户消息；模型见完整历史含补答结果）。
-        // pump 期 lost 旗标消费 watcher（F-3，在线 run_locked 同款）：取消/易主
-        // 旗标即本地 interrupt 收流。
-        let lost_watcher = self.spawn_lost_watcher(session_id, &heartbeat);
+        // ⑤ 续跑 turn 构造。F-4：D0/D1 崩溃窗（enqueue→claim→装配→pump 首拍，
+        // 含 precompact 可达秒级）用户行尚未落库——空 turn 续跑会让模型永远看
+        // 不到用户消息（对空气作答、transcript 无该行）。检测：durable 行入队
+        // 时刻起会话事件无 user 行 = 用户行未落 → 从复原的 input.messages 补发
+        // 用户 turn（Runner 随 pump 正常落行，模型上下文与回放双面恢复）；有
+        // user 行（D2 执行中接管形态）→ 空 turn 续跑不变。会话读取失败按未落
+        // 处理（缺失是主缺陷，重复由时间窗收窄——persist_user_turn_on_failure
+        // 查重同口径）；纯空文本消息不补发（空 user turn 语义不变）。
         let empty_turn = Content {
             role: "user".into(),
             parts: Vec::new(),
         };
+        let has_text = input.messages.iter().any(|m| !m.text.trim().is_empty());
+        let resume_turn = if !has_text {
+            empty_turn
+        } else {
+            let enqueued_at = claimed.record.created_at;
+            let user_row_persisted = match self.deps().sessions.get_for_identity(&identity).await {
+                Ok(snap) => snap
+                    .events()
+                    .all()
+                    .iter()
+                    .any(|ev| ev.author == "user" && ev.timestamp >= enqueued_at),
+                Err(_) => false,
+            };
+            if user_row_persisted {
+                empty_turn
+            } else {
+                tracing::info!(
+                    session = %session_id,
+                    durable_run_id = %claimed.record.run_id,
+                    "入队起会话无 user 行（前泵崩溃窗），从 durable 输入补发用户 turn（F-4）"
+                );
+                Content {
+                    role: "user".into(),
+                    parts: input
+                        .messages
+                        .iter()
+                        .filter(|m| !m.text.trim().is_empty())
+                        .map(|m| adk_core::Part::Text {
+                            text: m.text.clone(),
+                        })
+                        .collect(),
+                }
+            }
+        };
+        // pump 期 lost 旗标消费 watcher（F-3，在线 run_locked 同款）：取消/易主
+        // 旗标即本地 interrupt 收流。
+        let lost_watcher = self.spawn_lost_watcher(session_id, &heartbeat);
         let run_started_at = chrono::Utc::now();
         let breakdown = self
-            .measure_breakdown(&identity, &empty_turn, &asm.team_tools)
+            .measure_breakdown(&identity, &resume_turn, &asm.team_tools)
             .await;
         let outcome = self
             .pump(
                 &identity,
                 session_id,
                 input,
-                empty_turn,
+                resume_turn,
                 asm.window,
                 asm.runner,
                 asm.run_config,
