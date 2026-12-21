@@ -612,34 +612,11 @@ impl GoalStore {
 
 // ---------- 方言适配 ----------
 
-/// 逻辑占位符语句构造：模板中 `{N}`（N 从 0 起）替换为后端方言占位符。
-/// - SQLite：`?N`（编号可复用，同编号只登记一次值）；
-/// - PG：`$N`（同上）；
-/// - MySQL：无编号复用，每次出现展开 `?` 并重复登记值。
+/// 逻辑占位符语句构造（`{N}` → 方言占位符）：实现已收口 db-core::dialect
+/// （NEW-2 批统一出口——session purge / authn/authz 级联同族共享，方言形态
+/// 由 dialect 单测锁定），此处薄委托保持既有调用面不变。
 fn build_stmt(backend: DatabaseBackend, template: &str, params: &[Value]) -> Statement {
-    let mut sql = template.to_string();
-    let mut values = Vec::with_capacity(params.len());
-    for (i, v) in params.iter().enumerate() {
-        let marker = format!("{{{i}}}");
-        match backend {
-            DatabaseBackend::Postgres => {
-                sql = sql.replace(&marker, &format!("${}", i + 1));
-                values.push(v.clone());
-            }
-            DatabaseBackend::Sqlite => {
-                sql = sql.replace(&marker, &format!("?{}", i + 1));
-                values.push(v.clone());
-            }
-            // MySQL（及未来后端兜底）：无编号复用，每次出现展开 `?` 并重复登记值
-            _ => {
-                while sql.contains(&marker) {
-                    sql = sql.replacen(&marker, "?", 1);
-                    values.push(v.clone());
-                }
-            }
-        }
-    }
-    Statement::from_sql_and_values(backend, sql, values)
+    db_core::dialect::build_stmt(backend, template, params)
 }
 
 /// SQL 执行错误归一（`AppError::Database` 出口）。

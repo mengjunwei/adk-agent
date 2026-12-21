@@ -9,6 +9,44 @@
 //! `column` 入参为受控列名常量、`path` 为字面量路径（两者皆无注入面）。
 use sea_orm::DatabaseBackend;
 use sea_orm::sea_query::{Expr, SimpleExpr};
+use sea_orm::{Statement, Value};
+
+/// 裸 SQL 编号占位符模板 → 方言 [`Statement`]（goal/subagent store 私有
+/// `build_stmt` 的 db-core 统一出口——session purge / authn 账号硬删级联 /
+/// authz 租户删除级联同族裸 SQL 的方言安全形态）。NEW-2 实锤：`?` 直写经
+/// `Statement::from_sql_and_values` **原样下发**（无改写），SQLite/MySQL 原生
+/// 认 `?` 而 PG 只认 `$N` → syntax error，DELETE /api/sessions/{id} 三节点
+/// 确定性 5002（同族与 json_extract 泄漏同类：方言面直写）。
+///
+/// 模板中 `{N}`（N 从 0 起）替换为后端方言占位符：
+/// - SQLite：`?N`（编号占位符可复用，同编号只登记一次值）；
+/// - PG：`$N`（同上）；
+/// - MySQL：无编号复用，每次出现展开 `?` 并重复登记值。
+pub fn build_stmt(backend: DatabaseBackend, template: &str, params: &[Value]) -> Statement {
+    let mut sql = template.to_string();
+    let mut values = Vec::with_capacity(params.len());
+    for (i, v) in params.iter().enumerate() {
+        let marker = format!("{{{i}}}");
+        match backend {
+            DatabaseBackend::Postgres => {
+                sql = sql.replace(&marker, &format!("${}", i + 1));
+                values.push(v.clone());
+            }
+            DatabaseBackend::Sqlite => {
+                sql = sql.replace(&marker, &format!("?{}", i + 1));
+                values.push(v.clone());
+            }
+            // MySQL（及未来后端兜底）：无编号复用，每次出现展开 `?` 并重复登记值
+            _ => {
+                while sql.contains(&marker) {
+                    sql = sql.replacen(&marker, "?", 1);
+                    values.push(v.clone());
+                }
+            }
+        }
+    }
+    Statement::from_sql_and_values(backend, sql, values)
+}
 
 /// JSON 列按路径取标量文本（结果可为 NULL——COALESCE/LIKE 组装由调用方完成）。
 ///
@@ -92,5 +130,54 @@ mod tests {
             ctx_origin_not_subagent(DatabaseBackend::Postgres),
             sea_orm::sea_query::SimpleExpr::Custom(_)
         ));
+    }
+
+    /// 编号占位符方言分派锁定（NEW-2 回归锁）：同编号复用单值下发；PG `$N`、
+    /// SQLite `?N`、MySQL 展开重复登记。`?` 直写在 PG 的 syntax error 形态
+    /// （`WHERE a = ? AND b = ?` 原样下发）即本函数收口前的实锤形态。
+    #[test]
+    fn build_stmt_placeholders_per_backend() {
+        let id = uuid::Uuid::now_v7();
+        let params = [Value::Uuid(Some(id))];
+        // 复用标记：PG/SQLite 同编号（值只登记一次），MySQL 展开（值重复登记）
+        let reused = "DELETE FROM t WHERE a = {0} OR b = {0}";
+        let pg = build_stmt(DatabaseBackend::Postgres, reused, &params);
+        assert_eq!(pg.sql, "DELETE FROM t WHERE a = $1 OR b = $1");
+        assert_eq!(
+            pg.values.as_ref().map(|v| v.0.len()),
+            Some(1),
+            "PG 同编号复用单值下发"
+        );
+        let sqlite = build_stmt(DatabaseBackend::Sqlite, reused, &params);
+        assert_eq!(sqlite.sql, "DELETE FROM t WHERE a = ?1 OR b = ?1");
+        assert_eq!(sqlite.values.as_ref().map(|v| v.0.len()), Some(1));
+        let mysql = build_stmt(DatabaseBackend::MySql, reused, &params);
+        assert_eq!(mysql.sql, "DELETE FROM t WHERE a = ? OR b = ?");
+        assert_eq!(
+            mysql.values.as_ref().map(|v| v.0.len()),
+            Some(2),
+            "MySQL 无编号占位符按出现次数重复登记"
+        );
+        // 多参数双键（session purge 主形态 session_id + tenant_id）
+        let tenant = uuid::Uuid::now_v7();
+        let two = build_stmt(
+            DatabaseBackend::Postgres,
+            "DELETE FROM session_events WHERE session_id = {0} AND tenant_id = {1}",
+            &[Value::Uuid(Some(id)), Value::Uuid(Some(tenant))],
+        );
+        assert_eq!(
+            two.sql,
+            "DELETE FROM session_events WHERE session_id = $1 AND tenant_id = $2"
+        );
+        assert_eq!(two.values.as_ref().map(|v| v.0.len()), Some(2));
+        let sqlite_two = build_stmt(
+            DatabaseBackend::Sqlite,
+            "UPDATE sessions SET fork_session_id = NULL WHERE fork_session_id = {0}",
+            &[Value::Uuid(Some(id))],
+        );
+        assert_eq!(
+            sqlite_two.sql,
+            "UPDATE sessions SET fork_session_id = NULL WHERE fork_session_id = ?1"
+        );
     }
 }

@@ -211,7 +211,7 @@ impl BoardStore {
             name: Set(name.to_string()),
             name_search: Set(name.to_lowercase()),
             description: Set(description.map(Into::into)),
-            created_by: Set(identity.agent_id()),
+            created_by: Set(identity.session_id),
             created_at: Set(chrono::Utc::now()),
         };
         let res = db_entities::board::board_channels::Entity::insert(model)

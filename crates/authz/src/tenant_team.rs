@@ -205,35 +205,22 @@ impl TenantTeamService {
         let txn = self.db.conn().begin().await.map_err(db_err)?;
         let result = async {
             // UUID 以绑定参数下发（SQLite 侧 uuid 列是 16 字节 blob——文本字面量
-            // 比较恒不命中；其余派生条件一律列对列子查询，方言中性）。双占位语句
-            // 携双参。
+            // 比较恒不命中；其余派生条件一律列对列子查询，方言中性）。占位符经
+            // db-core::dialect::build_stmt 按方言下发（NEW-2 同族收口：裸 `?` 经
+            // from_sql_and_values 原样进 PG → syntax error；`{0}` 复用标记三方言
+            // 等价——PG `$1` 复用 / SQLite `?1` 复用 / MySQL `?` 展开重复登记）。
             let backend = txn.get_database_backend();
             let t = sea_orm::Value::Uuid(Some(tenant_id));
-            async fn exec2<C: sea_orm::ConnectionTrait>(
-                txn: &C,
-                backend: sea_orm::DatabaseBackend,
-                sql: &str,
-                tenant: sea_orm::Value,
-            ) -> Result<(), util::AppError> {
-                txn.execute_raw(sea_orm::Statement::from_sql_and_values(
-                    backend,
-                    sql,
-                    [tenant.clone(), tenant],
-                ))
-                .await
-                .map(|_| ())
-                .map_err(db_err)
-            }
             async fn exec<C: sea_orm::ConnectionTrait>(
                 txn: &C,
                 backend: sea_orm::DatabaseBackend,
                 sql: &str,
-                tenant: sea_orm::Value,
+                tenant: &sea_orm::Value,
             ) -> Result<(), util::AppError> {
-                txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+                txn.execute_raw(db_core::dialect::build_stmt(
                     backend,
                     sql,
-                    [tenant],
+                    std::slice::from_ref(tenant),
                 ))
                 .await
                 .map(|_| ())
@@ -244,40 +231,40 @@ impl TenantTeamService {
                 &txn,
                 backend,
                 "DELETE FROM session_events WHERE session_id IN \
-                 (SELECT id FROM sessions WHERE tenant_id = ?)",
-                t.clone(),
+                 (SELECT id FROM sessions WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
                 "DELETE FROM session_assignments WHERE session_id IN \
-                 (SELECT id FROM sessions WHERE tenant_id = ?)",
-                t.clone(),
+                 (SELECT id FROM sessions WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
-            exec2(
+            exec(
                 &txn,
                 backend,
-                "DELETE FROM approval_pending WHERE tenant_id = ? OR session_id IN \
-                 (SELECT id FROM sessions WHERE tenant_id = ?)",
-                t.clone(),
+                "DELETE FROM approval_pending WHERE tenant_id = {0} OR session_id IN \
+                 (SELECT id FROM sessions WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
                 "DELETE FROM pending_injections WHERE session_id IN \
-                 (SELECT id FROM sessions WHERE tenant_id = ?)",
-                t.clone(),
+                 (SELECT id FROM sessions WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
-            exec2(
+            exec(
                 &txn,
                 backend,
-                "DELETE FROM subagent_launches WHERE tenant_id = ? OR parent_session_id IN \
-                 (SELECT id FROM sessions WHERE tenant_id = ?)",
-                t.clone(),
+                "DELETE FROM subagent_launches WHERE tenant_id = {0} OR parent_session_id IN \
+                 (SELECT id FROM sessions WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
             // ② board 族（boards→channels/posts FK Cascade，显式子表先行保三方言一致）
@@ -285,23 +272,23 @@ impl TenantTeamService {
                 &txn,
                 backend,
                 "DELETE FROM board_posts WHERE board_id IN \
-                 (SELECT board_id FROM boards WHERE tenant_id = ?)",
-                t.clone(),
+                 (SELECT board_id FROM boards WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
                 "DELETE FROM board_channels WHERE board_id IN \
-                 (SELECT board_id FROM boards WHERE tenant_id = ?)",
-                t.clone(),
+                 (SELECT board_id FROM boards WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM boards WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM boards WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             // ③ 会话本体：fork 自引用 Restrict——子（fork）行先行，再清父行
@@ -310,15 +297,15 @@ impl TenantTeamService {
             exec(
                 &txn,
                 backend,
-                "DELETE FROM sessions WHERE tenant_id = ? AND fork_session_id IS NOT NULL",
-                t.clone(),
+                "DELETE FROM sessions WHERE tenant_id = {0} AND fork_session_id IS NOT NULL",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM sessions WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM sessions WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             // ④ 审批/壳规则/附件/授权关系（本租户行全清；grants.creator→users
@@ -326,29 +313,29 @@ impl TenantTeamService {
             exec(
                 &txn,
                 backend,
-                "DELETE FROM approval_rules WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM approval_rules WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM shell_rules WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM shell_rules WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM attachments WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM attachments WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM grants WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM grants WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             // ⑤ 资源表：插件（team 归属）→ 模型 → 供应商 → MCP → skill（team Restrict）
@@ -356,36 +343,36 @@ impl TenantTeamService {
                 &txn,
                 backend,
                 "DELETE FROM plugins WHERE team_id IN \
-                 (SELECT id FROM teams WHERE tenant_id = ?)",
-                t.clone(),
+                 (SELECT id FROM teams WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM llm_models WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM llm_models WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM llm_providers WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM llm_providers WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM mcp_servers WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM mcp_servers WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM skills WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM skills WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
             // ⑥ 组织结构：成员行（role Restrict 先清）→ 项目（session 已清）→
@@ -394,41 +381,29 @@ impl TenantTeamService {
                 &txn,
                 backend,
                 "DELETE FROM team_members WHERE team_id IN \
-                 (SELECT id FROM teams WHERE tenant_id = ?)",
-                t.clone(),
+                 (SELECT id FROM teams WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
             exec(
                 &txn,
                 backend,
-                "DELETE FROM projects WHERE tenant_id = ?",
-                t.clone(),
+                "DELETE FROM projects WHERE tenant_id = {0}",
+                &t,
             )
             .await?;
-            exec(
-                &txn,
-                backend,
-                "DELETE FROM teams WHERE tenant_id = ?",
-                t.clone(),
-            )
-            .await?;
+            exec(&txn, backend, "DELETE FROM teams WHERE tenant_id = {0}", &t).await?;
             exec(
                 &txn,
                 backend,
                 "DELETE FROM role_permissions WHERE role_id IN \
-                 (SELECT id FROM roles WHERE tenant_id = ?)",
-                t.clone(),
+                 (SELECT id FROM roles WHERE tenant_id = {0})",
+                &t,
             )
             .await?;
-            exec(
-                &txn,
-                backend,
-                "DELETE FROM roles WHERE tenant_id = ?",
-                t.clone(),
-            )
-            .await?;
+            exec(&txn, backend, "DELETE FROM roles WHERE tenant_id = {0}", &t).await?;
             // ⑦ 租户行本体
-            exec(&txn, backend, "DELETE FROM tenants WHERE id = ?", t.clone()).await?;
+            exec(&txn, backend, "DELETE FROM tenants WHERE id = {0}", &t).await?;
             Ok(())
         }
         .await;
