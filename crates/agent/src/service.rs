@@ -281,6 +281,12 @@ impl AgentService {
                     .await;
             }
         }
+        // ⑥'' 心跳 lost 旗标消费 watcher（F-3）：cancel_requested（跨节点取消）
+        // 或 stale epoch（租约被他节点接管）时本地 interrupt 收流——跨节点取消对
+        // 存活 run 生效，本节点不再把已取消/已易主的 run 跑完。
+        let lost_watcher = attended
+            .as_ref()
+            .map(|a| self.spawn_lost_watcher(session_id, &a.heartbeat));
 
         // ⑧ 流式消费 + 翻译下发（拆构装配产物：identity 借用与 user_content move 并存）
         let Assembled {
@@ -334,6 +340,9 @@ impl AgentService {
                 run_started_at,
             )
             .await;
+        if let Some(w) = &lost_watcher {
+            w.cancel();
+        }
 
         // ⑨ 收尾事件（每个终止形态只发一次终态 SSE）。
         // cancel() 已命中时即使流干净结束（adk 取消检查点静默 return）也按中断收尾。
@@ -346,8 +355,14 @@ impl AgentService {
         // Failed{retryable:false}（恢复面不复活已报错的 run）/ 挂起·中断·取消→
         // Cancelled（等待连续性由审批域表承载——resume run 是全新 durable run）。
         // 心跳随 settle 停止；fencing 拒绝（stale epoch）只 warn 不覆盖新主。
+        // F-3：心跳 lost（cancel_requested/stale）即使本地 interrupt 未及收流
+        //（pump 收尾的毫秒窗），durable 侧也按取消收口——框架 finish 的 Completed
+        // 分支不受 cancel_requested 影响，必须此处显式归 Cancelled（否则跨节点
+        // 取消下 run 照常跑完且 durable 以 Completed 收口，用户拿 4101 回执但
+        // 计费已完整发生）。
+        let hb_lost = attended.as_ref().is_some_and(|a| a.heartbeat.lost());
         if let (Some(a), Some(durable)) = (&attended, self.deps().attended_runs.as_deref()) {
-            let durable_outcome = match (&outcome, was_cancelled) {
+            let durable_outcome = match (&outcome, was_cancelled || hb_lost) {
                 (PumpOutcome::Completed, false) => adk_core::run_store::RunOutcome::Completed(
                     serde_json::json!({ "run_id": input.run_id }),
                 ),
@@ -1098,6 +1113,65 @@ impl AgentService {
         Ok(fired)
     }
 
+    /// 心跳 lost 旗标消费 watcher（F-3 修复）：`cancel_requested`（跨节点取消经
+    /// request_cancel 落库——307 未送达/客户端不跟随的形态）或 stale epoch（租约
+    /// 被他节点接管）时本地 interrupt 收流——跨节点取消对存活 run 生效，本节点
+    /// 不再把已取消/已易主的 run 跑完。100ms 轮询（AtomicBool 读，成本可忽略）；
+    /// 端到端生效延迟 = 心跳见旗标（≤ttl/3）+ 本轮询。语义同 cancel() 内联段
+    ///（dashmap 锁内判定 + interrupt），但不落 request_cancel（stale 形态该写会
+    /// 污染新主的行——取消语义只属于用户面）。run 收尾显式 cancel；带
+    /// lease_ttl+60s 生存上限（run 任务 panic 残留时自灭，不永久轮询）。
+    fn spawn_lost_watcher(
+        &self,
+        session_id: Uuid,
+        heartbeat: &crate::durable::HeartbeatHandle,
+    ) -> tokio_util::sync::CancellationToken {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task_stop = stop.clone();
+        let lost = heartbeat.lost_flag();
+        let runtimes = self.runtime_table();
+        let lifetime_cap = self.deps().lease_ttl + Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = task_stop.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if !lost.load(std::sync::atomic::Ordering::SeqCst) {
+                            continue;
+                        }
+                        let fired = runtimes
+                            .with_mut(session_id, |rt| {
+                                if !rt.is_busy() || rt.cancelled {
+                                    return false;
+                                }
+                                if rt.runner.interrupt(&session_id.to_string()) {
+                                    rt.cancelled = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        // 命中即收流退出；runtime 已撤（run 收尾清场）亦退出；
+                        // interrupt 未命中（竞态毫秒窗）下拍重试直至生存上限
+                        if fired || runtimes.get(session_id).is_none() {
+                            return;
+                        }
+                        if started.elapsed() >= lifetime_cap {
+                            tracing::warn!(
+                                session = %session_id,
+                                "lost watcher 生存上限到期退出（run 任务异常残留形态）"
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        stop
+    }
+
     /// 接管续跑（HA H2，恢复 worker 消费面）：已 claim 的 attended durable run
     /// 在本节点恢复执行——guard acquire（takeover 门①正式仲裁）→ 装配 → 框架
     /// 恢复语义（`recover_unanswered_calls` 从 ActionLedger 补答中断 worker 留下
@@ -1222,7 +1296,10 @@ impl AgentService {
                 );
             }
         }
-        // ⑤ 空 user turn 续跑（不发用户消息；模型见完整历史含补答结果）
+        // ⑤ 空 user turn 续跑（不发用户消息；模型见完整历史含补答结果）。
+        // pump 期 lost 旗标消费 watcher（F-3，在线 run_locked 同款）：取消/易主
+        // 旗标即本地 interrupt 收流。
+        let lost_watcher = self.spawn_lost_watcher(session_id, &heartbeat);
         let empty_turn = Content {
             role: "user".into(),
             parts: Vec::new(),
@@ -1246,6 +1323,7 @@ impl AgentService {
             )
             .await;
         heartbeat.stop();
+        lost_watcher.cancel();
         let was_cancelled = self
             .runtimes()
             .get(session_id)

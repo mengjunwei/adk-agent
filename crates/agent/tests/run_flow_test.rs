@@ -2428,3 +2428,121 @@ async fn resume_guard_conflict_reholds_then_completes() {
         "持有等待零增量 attempt（F-1：不再烧）"
     );
 }
+
+/// F-3 回归锁：跨节点取消对存活 run 生效——cancel 落点节点（node-b）无本地
+/// runtime（fired=false → M-3 补落 request_cancel），执行节点（node-a）心跳
+/// ≤ttl/3 见旗标置 lost，lost watcher 本地 interrupt 收流：run 中断收尾、
+/// durable 行 Cancelled（旧缺陷形态：run 照常跑完 + Completed 收口，用户拿
+/// 4101 幂等回执但计费完整发生）。
+#[tokio::test]
+async fn cross_node_cancel_interrupts_live_run() {
+    let _mock_guard = MOCK_LOCK.lock().await;
+    let mut deps_a = setup(
+        {
+            let mut reg = tools::ToolRegistry::new();
+            reg.register(Arc::new(EchoTool {
+                delay: Duration::from_millis(800),
+            }));
+            reg
+        },
+        None,
+    )
+    .await;
+    let store: Arc<dyn adk_core::DurableRunStore> =
+        Arc::new(adk_core::run_store::InMemoryRunStore::new());
+    // 心跳 ttl 60ms → 见旗标 ≤20ms；lost watcher 100ms 轮询
+    let durable = Arc::new(agent::AttendedDurable::without_backlog(
+        store.clone(),
+        "node-a",
+        Duration::from_millis(60),
+    ));
+    deps_a.attended_runs = Some(durable.clone());
+    let svc_a = Arc::new(AgentService::new(deps_a));
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&svc_a.deps().db, tenant, owner).await;
+    let _model = seed_default_model(&svc_a.deps().db, tenant, owner, team).await;
+    create_session(&svc_a.deps().sessions, tenant, owner, session).await;
+
+    let mock = Arc::new(llm::test_support::MockLlm::new(
+        "mock-f3",
+        vec![vec![final_call(
+            "echo",
+            serde_json::json!({ "q": "跨节点取消" }),
+            "call-f3",
+        )]],
+    ));
+    llm::test_support::install_default(mock.clone());
+    let sink = SharedSink::default();
+    let svc_run = svc_a.clone();
+    let sink_run = sink.clone();
+    let handle = tokio::spawn(async move {
+        let mut s = sink_run;
+        svc_run
+            .run(
+                tenant,
+                team,
+                owner,
+                session,
+                run_input("run-f3", "调用工具"),
+                &mut s,
+            )
+            .await
+    });
+    let got_call = wait_for(
+        &sink,
+        |e| matches!(e, SseEvent::ToolCallStarted { tool, .. } if tool.as_str() == "echo"),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(got_call, "run 工具启动（超时未现）");
+
+    // 取消落点节点（node-b）：同 durable store、无本地 runtime（跨节点形态）
+    let mut deps_b = setup(tools::ToolRegistry::new(), None).await;
+    deps_b.attended_runs = Some(durable.clone());
+    let svc_b = AgentService::new(deps_b);
+    let fired = svc_b
+        .cancel(tenant, owner, session)
+        .await
+        .unwrap_or_else(|e| panic!("cancel 不应报错：{e}"));
+    assert!(
+        !fired,
+        "取消落点节点无本地 runtime，fired 必为 false（M-3 补落前提）"
+    );
+
+    // 核心断言 1：执行节点 run 被中断终止（不再跑完）
+    tokio::time::timeout(Duration::from_secs(20), handle)
+        .await
+        .unwrap_or_else(|_| panic!("跨节点取消后执行节点 run 未终止（F-3 缺陷位）"))
+        .unwrap_or_else(|e| panic!("run join 失败：{e}"));
+    llm::test_support::reset_default();
+    let evs = sink.snapshot();
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SseEvent::RunFinished { run_id } if run_id.as_str() == "run-f3")),
+        "跨节点取消后不应发 RunFinished（F-3：run 不得跑完）"
+    );
+    // 核心断言 2：durable 行 Cancelled 收口（非 Completed）
+    let records = store
+        .list(adk_core::run_store::RunFilter::default().queue(agent::ATTENDED_QUEUE))
+        .await
+        .unwrap_or_else(|e| panic!("durable list 失败：{} {}", e.code, e.message));
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].state,
+        adk_core::run_store::RunState::Cancelled,
+        "跨节点取消必须以 Cancelled 收口（旧缺陷：Completed 收口）"
+    );
+    // RUN_INTERRUPTED 行已落库（执行节点收尾）
+    let rows = svc_a
+        .deps()
+        .transcript
+        .read(session, 0, 1000)
+        .await
+        .unwrap_or_else(|e| panic!("transcript read 失败：{e}"));
+    assert!(
+        rows.iter().any(|r| r.kind == EventKind::RUN_INTERRUPTED),
+        "跨节点取消必须落 RUN_INTERRUPTED 行"
+    );
+}
