@@ -225,6 +225,11 @@ pub struct AgentDeps {
     /// 映射 V1）挂入 Runner；None=`enabled=false` 零泄漏缺省（Runner 不挂
     /// memory_service，工具面无记忆能力）。
     pub memory: Option<Arc<dyn adk_memory::MemoryService>>,
+    /// attended run 持久镜像面（HA H2）：Some 时在线 run 经 durable begin/claim/
+    /// heartbeat/finish 镜像活跃状态（节点宕机由恢复 worker checkpoint 续跑）；
+    /// None = 域关闭（存储构造失败 fail-open 降级/测试形态）——行为退化为纯内存
+    /// 簿记，run 照常执行。
+    pub attended_runs: Option<Arc<crate::durable::AttendedDurable>>,
     /// 治理审计挂点（对账裁定项二）：Some 时每轮 RunConfig.audit 接入——框架
     /// governed path 自动记录每次工具决定（Allowed/Denied/ApprovalRequired）与
     /// 审批决定（Approved/Rejected），经审计适配器落 audit_logs 表。None = 审计

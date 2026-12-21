@@ -42,6 +42,7 @@ util-redact.workspace = true
 async-trait.workspace = true
 uuid.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 futures.workspace = true
 dashmap.workspace = true
 serde_json.workspace = true

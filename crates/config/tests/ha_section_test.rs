@@ -46,6 +46,14 @@ fn ha_section_defaults_are_conservative() {
         cfg.ha.node_sync_interval_secs, 5,
         "nodes 表同步间隔缺省 5s（历史行为）"
     );
+    assert_eq!(
+        cfg.ha.attended_lease_ttl_secs, 60,
+        "attended durable 租约缺省 60s（H2 crash 探测窗口）"
+    );
+    assert_eq!(
+        cfg.ha.attended_poll_interval_ms, 2000,
+        "attended 恢复轮询缺省 2s（H2）"
+    );
     cfg.validate()
         .unwrap_or_else(|e| panic!("缺省档必须通过装配校验：{e}"));
 }
@@ -53,14 +61,17 @@ fn ha_section_defaults_are_conservative() {
 #[test]
 fn ha_section_tuned_fast_parses() {
     let _gate = lock_env(); // load 读全局 env——与 override 测试串行防泄漏
-    // 集群调快档：guard 600→120、assignment 30→10、sync 5→2（任务示例口径）
+    // 集群调快档：guard 600→120、assignment 30→10、sync 5→2（任务示例口径），
+    // attended 两字段（H2）一并调快
     let cfg = load_str(
         "fast",
-        "[ha]\nsession_lease_ttl_secs = 120\nassignment_ttl_secs = 10\nnode_sync_interval_secs = 2\n",
+        "[ha]\nsession_lease_ttl_secs = 120\nassignment_ttl_secs = 10\nnode_sync_interval_secs = 2\nattended_lease_ttl_secs = 30\nattended_poll_interval_ms = 500\n",
     );
     assert_eq!(cfg.ha.session_lease_ttl_secs, 120, "guard 调快到 120s");
     assert_eq!(cfg.ha.assignment_ttl_secs, 10, "assignment TTL 调快到 10s");
     assert_eq!(cfg.ha.node_sync_interval_secs, 2, "同步间隔调密到 2s");
+    assert_eq!(cfg.ha.attended_lease_ttl_secs, 30, "attended 租约调快到 30s");
+    assert_eq!(cfg.ha.attended_poll_interval_ms, 500, "恢复轮询调密到 500ms");
     cfg.validate()
         .unwrap_or_else(|e| panic!("调快档必须通过装配校验：{e}"));
 }
@@ -111,5 +122,15 @@ fn ha_section_validate_rejects_below_floor() {
         "zero-sync",
         "[ha]\nnode_sync_interval_secs = 0\n",
         "node_sync_interval_secs",
+    );
+    case(
+        "low-attended-lease",
+        "[ha]\nattended_lease_ttl_secs = 5\n",
+        "attended_lease_ttl_secs",
+    );
+    case(
+        "low-attended-poll",
+        "[ha]\nattended_poll_interval_ms = 100\n",
+        "attended_poll_interval_ms",
     );
 }

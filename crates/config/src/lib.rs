@@ -103,6 +103,15 @@ pub struct HaSection {
     /// nodes 表心跳同步间隔（秒）：gossip 视图 → 协调库 nodes 表落库节奏，
     /// 接管的 alive 判定输入之一。缺省 5（历史行为）。
     pub node_sync_interval_secs: u64,
+    /// attended durable run 租约 TTL（秒，HA H2）：执行心跳续租周期基数
+    /// （心跳间隔 = ttl/3）与 crash 探测窗口——执行节点宕机后，恢复 worker 可
+    /// 认领该 run 的延迟上限 ≈ 本值 + 恢复轮询间隔。缺省 60（与 guard TTL
+    /// 600 解耦：本值只管 crash 探测，不管单 run 互斥上限）。
+    pub attended_lease_ttl_secs: u64,
+    /// attended 恢复 worker 空闲轮询间隔（毫秒，HA H2）：claim `attended`
+    /// 队列积压（crash 残留/未认领 run）的周期；inline 交接（同节点 begin 排干
+    /// 捎带）不经此间隔。缺省 2000。
+    pub attended_poll_interval_ms: u64,
 }
 
 impl Default for HaSection {
@@ -111,6 +120,8 @@ impl Default for HaSection {
             session_lease_ttl_secs: 600,
             assignment_ttl_secs: 30,
             node_sync_interval_secs: 5,
+            attended_lease_ttl_secs: 60,
+            attended_poll_interval_ms: 2000,
         }
     }
 }
@@ -138,6 +149,18 @@ impl HaSection {
             return Err(AppError::Invalid(format!(
                 "[ha] node_sync_interval_secs 必须 ≥ 1，实际 {}",
                 self.node_sync_interval_secs
+            )));
+        }
+        if self.attended_lease_ttl_secs < 10 {
+            return Err(AppError::Invalid(format!(
+                "[ha] attended_lease_ttl_secs 必须 ≥ 10（crash 探测窗口下限），实际 {}",
+                self.attended_lease_ttl_secs
+            )));
+        }
+        if self.attended_poll_interval_ms < 200 {
+            return Err(AppError::Invalid(format!(
+                "[ha] attended_poll_interval_ms 必须 ≥ 200（恢复轮询间隔下限），实际 {}",
+                self.attended_poll_interval_ms
             )));
         }
         Ok(())

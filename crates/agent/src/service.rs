@@ -98,6 +98,28 @@ impl AgentService {
             return Err(AppError::Conflict("会话已有活跃 run".into()));
         }
 
+        // ②' attended durable 镜像（HA H2）：enqueue（并发键 Reject=跨节点单活跃
+        // 事实源，Conflict 归 4002 并释放 guard）+ claim（本节点认领取得 fencing
+        // epoch）+ 心跳 spawn。存储故障/被抢降级 Ok(None)=内存簿记照常执行（记忆
+        // 域外的旁路面，不阻断 run）；Conflict 路径先释 guard 再上抛（跳过 ④）。
+        let attended = match &self.deps().attended_runs {
+            Some(durable) => match durable.begin(tenant_id, owner_user_id, session_id, &input).await
+            {
+                Ok(Some(claim)) => {
+                    let heartbeat = durable.spawn_heartbeat(&claim);
+                    Some(crate::durable::AttendedClaim { claim, heartbeat })
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    if let Some(g) = guard.take() {
+                        let _ = self.deps().leases.release(g).await;
+                    }
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+
         // ③ 主体（resolve/装配/流消费/收尾）。guard 以 Option 外置、run_locked 借用：
         //    装配期任何 `?` 提前返回时 guard 仍在 Option 里，④ 统一释放（审查 C2：
         //    按值 move 进 run_locked 会在 runtime 插入前泄漏租约，同会话后续 run 全 4002）
@@ -109,6 +131,7 @@ impl AgentService {
                 session_id,
                 input,
                 &mut guard,
+                attended,
                 sink,
             )
             .await;
@@ -123,7 +146,8 @@ impl AgentService {
     }
 
     /// 已持租约的 run 主体；租约凭据经 `guard` 外置（登记 runtime 时 take），装配期
-    /// 提前返回不触碰租约。
+    /// 提前返回不触碰租约。`attended`：本轮 durable 镜像凭据（HA H2，None=域关闭
+    /// /降级放行）——装配成功后补 runtime 登记 + checkpoint，终态统一 settle。
     #[allow(clippy::too_many_arguments)]
     async fn run_locked(
         &self,
@@ -133,6 +157,7 @@ impl AgentService {
         session_id: Uuid,
         input: RunInput,
         guard: &mut Option<SessionLeaseGuard>,
+        attended: Option<crate::durable::AttendedClaim>,
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
         // 本 run 生命周期起点（审批清场的 created_at 收窄键——见 clear_pending_approvals）
@@ -202,20 +227,61 @@ impl AgentService {
                         row_lifecycle(EventKind::RUN_ERROR, &input.run_id, Some(envelope.message)),
                     )
                     .await;
+                // attended 收尾（HA H2）：装配失败=零进展错误终态——durable 判死
+                //（retryable:false），不留 claim 给恢复 worker 复活已报错的 run
+                if let (Some(a), Some(durable)) =
+                    (&attended, self.deps().attended_runs.as_deref())
+                {
+                    a.settle(
+                        durable,
+                        adk_core::run_store::RunOutcome::Failed {
+                            error: format!("装配失败：{}", envelope.message),
+                            retryable: false,
+                            backoff: None,
+                        },
+                    )
+                    .await;
+                }
                 return Err(e);
             }
         };
 
-        // ⑦ 生命周期：RunStarted
-        self.emit(
-            session_id,
-            sink,
-            wire::SseEvent::RunStarted {
-                run_id: input.run_id.clone(),
-            },
-            row_lifecycle(EventKind::RUN_STARTED, &input.run_id, None),
-        )
-        .await?;
+        // ⑦ 生命周期：RunStarted（失败=客户端断连/桥退场——attended settle
+        // Cancelled，不留 claim 给恢复面复活用户已离场的 run）
+        if let Err(e) = self
+            .emit(
+                session_id,
+                sink,
+                wire::SseEvent::RunStarted {
+                    run_id: input.run_id.clone(),
+                },
+                row_lifecycle(EventKind::RUN_STARTED, &input.run_id, None),
+            )
+            .await
+        {
+            if let (Some(a), Some(durable)) =
+                (&attended, self.deps().attended_runs.as_deref())
+            {
+                a.settle(durable, adk_core::run_store::RunOutcome::Cancelled)
+                    .await;
+            }
+            return Err(e);
+        }
+
+        // ⑥' attended 补登记 + 进展前 checkpoint（HA H2）：runtime attended_run_id
+        // 供 cancel 面 request_cancel 寻址；checkpoint 先落引用再动会话（框架恢复
+        // 语义——接管续跑从 checkpoint 重放）。尽力而为：失败仅 warn 不阻断。
+        if let Some(a) = &attended {
+            self.runtimes()
+                .with_mut(session_id, |rt| {
+                    rt.attended_run_id = Some(a.claim.record.run_id.clone())
+                });
+            if let Some(durable) = self.deps().attended_runs.as_deref() {
+                durable
+                    .checkpoint_session(&a.claim, session_id, &input.run_id)
+                    .await;
+            }
+        }
 
         // ⑧ 流式消费 + 翻译下发（拆构装配产物：identity 借用与 user_content move 并存）
         let Assembled {
@@ -272,6 +338,26 @@ impl AgentService {
             .get(session_id)
             .map(|rt| rt.cancelled)
             .unwrap_or(false);
+        // ⑨' attended durable 终态（HA H2）：Completed→Completed / Failed→
+        // Failed{retryable:false}（恢复面不复活已报错的 run）/ 挂起·中断·取消→
+        // Cancelled（等待连续性由审批域表承载——resume run 是全新 durable run）。
+        // 心跳随 settle 停止；fencing 拒绝（stale epoch）只 warn 不覆盖新主。
+        if let (Some(a), Some(durable)) = (&attended, self.deps().attended_runs.as_deref()) {
+            let durable_outcome = match (&outcome, was_cancelled) {
+                (PumpOutcome::Completed, false) => adk_core::run_store::RunOutcome::Completed(
+                    serde_json::json!({ "run_id": input.run_id }),
+                ),
+                (PumpOutcome::Failed { err, .. }, false) => {
+                    adk_core::run_store::RunOutcome::Failed {
+                        error: err.message.clone(),
+                        retryable: false,
+                        backoff: None,
+                    }
+                }
+                _ => adk_core::run_store::RunOutcome::Cancelled,
+            };
+            a.settle(durable, durable_outcome).await;
+        }
         // ⑩ 统一清场（审批 pending 兜底取消，I2）前置到三臂终态之前：三臂 emit 的 `?`
         // 短路（SSE 客户端断连）不得跳过清场滞留幽灵 pending（终审必修项①）。pump 已
         // 返回即桥已退出、不会再产生新 pending，前置清场语义等价；清场失败仅告警，
@@ -448,6 +534,9 @@ impl AgentService {
             run_token: Some(input.run_id.clone()),
             cancelled: false,
             lease: guard.take(),
+            // attended durable run id（HA H2）：run_locked ⑥' 补登记（assemble
+            // 不感知 attended 面）
+            attended_run_id: None,
         });
 
         // 审批桥（REST approve 回填的轮询通道）
@@ -956,7 +1045,221 @@ impl AgentService {
                 }
             })
             .unwrap_or(false);
+        // durable request_cancel（HA H2）：本地 interrupt 命中时同步落库——执行
+        // 节点存活时心跳可见协作取消；执行节点此后宕机时防「他节点复活已取消
+        // run」。尽力而为：落库失败仅 warn（本地取消照常生效）。
+        if fired
+            && let Some(run_id) = self
+                .runtimes()
+                .get(session_id)
+                .and_then(|rt| rt.attended_run_id.clone())
+            && let Some(durable) = &self.deps().attended_runs
+        {
+            durable.request_cancel(&run_id).await;
+        }
         Ok(fired)
+    }
+
+    /// 接管续跑（HA H2，恢复 worker 消费面）：已 claim 的 attended durable run
+    /// 在本节点恢复执行——guard acquire（takeover 门①正式仲裁）→ 装配 → 框架
+    /// 恢复语义（`recover_unanswered_calls` 从 ActionLedger 补答中断 worker 留下
+    /// 的未答调用：开始无结果答 outcome_unknown、已完成答账本记录——**恢复期间
+    /// 没有任何工具二次执行**）→ 空 user turn 续跑（模型见完整对话含补答结果）
+    /// → durable finish 收口。SSE 经恢复 worker 的 bus sink 全节点可达（原节点
+    /// 连接与重连客户端都能收到——客户端无感迁移）。
+    ///
+    /// 前置：调用方已完成本地注册表登记与 durable claim（单赢家 fencing）。
+    /// guard 残留冲突返回 Conflict（调用方放弃本次，guard 过期后重试——claim
+    /// 未 finish，attempt 不烧）。
+    pub async fn resume_run(
+        &self,
+        tenant_id: Uuid,
+        team_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        durable: &crate::durable::AttendedDurable,
+        claimed: adk_core::run_store::ClaimedRun,
+        input: &RunInput,
+        sink: &mut dyn EventSink,
+    ) -> AppResult<()> {
+        // ① 会话互斥 guard（与在线 run 同域同 TTL——[ha].session_lease_ttl_secs）
+        let mut guard = Some(
+            self.deps()
+                .leases
+                .acquire(session_id, owner_user_id, self.deps().lease_ttl)
+                .await?
+                .ok_or_else(|| AppError::Conflict("会话 guard 仍被持有（旧节点残留）".into()))?,
+        );
+        // ② 装配（在线同构路径；失败=判死不留复活面——恢复装配失败重试大概率
+        //    同因复败，retryable:false 防续跑循环）
+        let asm = match self
+            .assemble(tenant_id, team_id, owner_user_id, session_id, input, &mut guard)
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(g) = guard.take() {
+                    let _ = self.deps().leases.release(g).await;
+                }
+                let message = ErrorEnvelope::from(&e).message;
+                durable
+                    .finish(
+                        &claimed,
+                        adk_core::run_store::RunOutcome::Failed {
+                            error: format!("恢复装配失败：{message}"),
+                            retryable: false,
+                            backoff: None,
+                        },
+                    )
+                    .await;
+                return Err(e);
+            }
+        };
+        // ③ 进展前 checkpoint + runtime 登记（cancel 面寻址）+ 心跳（claim 租约
+        //    续期——续跑时长可能超 ttl/3）
+        durable
+            .checkpoint_session(&claimed, session_id, &input.run_id)
+            .await;
+        self.runtimes()
+            .with_mut(session_id, |rt| {
+                rt.attended_run_id = Some(claimed.record.run_id.clone())
+            });
+        let heartbeat = durable.spawn_heartbeat(&claimed);
+        // ④ 框架恢复语义：补答未答工具调用（开始无结果答 outcome_unknown、已完
+        //    成答账本记录——零二次执行）。补答失败不阻断（以空补答续跑，模型侧
+        //    感知未知结果）。
+        let identity = identity_of(tenant_id, owner_user_id, session_id)?;
+        match asm
+            .runner
+            .recover_unanswered_calls(&identity.user_id, &identity.session_id)
+            .await
+        {
+            Ok(n) if n > 0 => {
+                tracing::info!(session = %session_id, recovered = n, "恢复面补答未答工具调用");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    session = %session_id,
+                    code = %e.code,
+                    message = %e.message,
+                    "补答失败（以空补答续跑）"
+                );
+            }
+        }
+        // ⑤ 空 user turn 续跑（不发用户消息；模型见完整历史含补答结果）
+        let empty_turn = Content {
+            role: "user".into(),
+            parts: Vec::new(),
+        };
+        let run_started_at = chrono::Utc::now();
+        let breakdown = self
+            .measure_breakdown(&identity, &empty_turn, &asm.team_tools)
+            .await;
+        let outcome = self
+            .pump(
+                &identity,
+                session_id,
+                input,
+                empty_turn,
+                asm.window,
+                asm.runner,
+                asm.run_config,
+                breakdown,
+                sink,
+                run_started_at,
+            )
+            .await;
+        heartbeat.stop();
+        let was_cancelled = self
+            .runtimes()
+            .get(session_id)
+            .map(|rt| rt.cancelled)
+            .unwrap_or(false);
+        if !matches!(outcome, PumpOutcome::Held) {
+            self.clear_pending_approvals(tenant_id, session_id, &input.run_id, run_started_at)
+                .await;
+        }
+        // ⑥ durable 终态：lost（心跳见取消请求/租约被他节点接管）或本地取消 →
+        //    Cancelled——stale epoch 时 finish 被 fencing 拒绝（旧主不覆盖新主，
+        //    正是 fencing 语义）；否则在线同款映射（挂起/中断 → Cancelled）。
+        let durable_outcome = if heartbeat.lost() || was_cancelled {
+            adk_core::run_store::RunOutcome::Cancelled
+        } else {
+            match &outcome {
+                PumpOutcome::Completed => adk_core::run_store::RunOutcome::Completed(
+                    serde_json::json!({ "run_id": input.run_id }),
+                ),
+                PumpOutcome::Failed { err, .. } => adk_core::run_store::RunOutcome::Failed {
+                    error: err.message.clone(),
+                    retryable: false,
+                    backoff: None,
+                },
+                _ => adk_core::run_store::RunOutcome::Cancelled,
+            }
+        };
+        durable.finish(&claimed, durable_outcome).await;
+        // ⑦ 终态 SSE 三臂（在线同构；Failed 已由 pump 内下发 RunError——不重复）
+        let res = match outcome {
+            PumpOutcome::Completed if !was_cancelled => self
+                .emit(
+                    session_id,
+                    sink,
+                    wire::SseEvent::RunFinished {
+                        run_id: input.run_id.clone(),
+                    },
+                    row_lifecycle(EventKind::RUN_FINISHED, &input.run_id, None),
+                )
+                .await
+                .map(|_| ()),
+            PumpOutcome::Failed { err, notified } if !was_cancelled => {
+                if !notified {
+                    let mut envelope = ErrorEnvelope::from(&err);
+                    envelope.trace_id = input.trace_id.clone();
+                    let _ = self
+                        .emit(
+                            session_id,
+                            sink,
+                            wire::SseEvent::RunError {
+                                run_id: input.run_id.clone(),
+                                envelope: envelope.clone(),
+                            },
+                            row_lifecycle(
+                                EventKind::RUN_ERROR,
+                                &input.run_id,
+                                Some(envelope.message),
+                            ),
+                        )
+                        .await;
+                }
+                Err(err)
+            }
+            _ => {
+                let reason = if was_cancelled {
+                    "用户取消".to_string()
+                } else {
+                    "上游中断".to_string()
+                };
+                self.emit(
+                    session_id,
+                    sink,
+                    wire::SseEvent::RunInterrupted {
+                        run_id: input.run_id.clone(),
+                        reason: reason.clone(),
+                    },
+                    row_lifecycle(EventKind::RUN_INTERRUPTED, &input.run_id, Some(reason)),
+                )
+                .await
+                .map(|_| ())
+            }
+        };
+        // ⑧ 租约清理（run() ④ 同款：未登记就地释放/已登记随条目释放）
+        if let Some(g) = guard.take() {
+            let _ = self.deps().leases.release(g).await;
+        } else if let Some(g) = self.runtimes().remove(session_id).and_then(|rt| rt.lease) {
+            let _ = self.deps().leases.release(g).await;
+        }
+        res
     }
 
     /// 审批回填（REST approve/deny → 窄 ApprovalStore；桥在 run 内轮询取用）。

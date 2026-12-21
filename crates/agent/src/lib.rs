@@ -5,6 +5,7 @@ pub mod builder;
 pub mod compaction;
 pub mod context_breakdown;
 pub mod deps;
+pub mod durable;
 pub mod env_probe;
 pub mod history_compactor;
 pub mod hooks;
@@ -24,6 +25,9 @@ pub use builder::{AgentBuildContext, build_agent, build_runner, model_changed};
 pub use deps::{
     AgentDeps, RunInput, SessionLease, SessionLeaseGuard, StaticToolset, StoreSessionLease,
     SubagentSlot, TeamTools, ToolsetSource,
+};
+pub use durable::{
+    restore_run_input, AttendedDurable, BacklogRx, BacklogTx, HeartbeatHandle, ATTENDED_QUEUE,
 };
 pub use history_compactor::SummarizingHistoryProcessor;
 pub use hooks::PlatformHooks;
