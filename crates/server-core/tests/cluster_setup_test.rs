@@ -56,6 +56,8 @@ fn missing_node_id_cfg() -> config::AppConfig {
         browser: Default::default(),
         hooks: Default::default(),
         memory: config::MemorySection::default(),
+        // [ha] 段（HA H1-b）：缺省保守值档（600/30/5/60/2000）——夹具只穿 validate
+        ha: config::HaSection::default(),
     }
 }
 

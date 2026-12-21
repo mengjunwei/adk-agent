@@ -47,6 +47,18 @@ impl NodeSync {
         }
     }
 
+    /// 同步间隔覆盖（HA H1-b 接管加速）：`[ha].node_sync_interval_secs` 换算注入
+    /// ——gossip 视图到协调库 nodes 表的落库节奏可调密（缺省 5s 保守值不变）。
+    pub fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = interval;
+        self
+    }
+
+    /// 当前同步间隔（测试断言/观测面）。
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
     /// 单次同步：全部视图行 upsert（主键 = 视图携带的节点 UUID，头部身份映射）；
     /// 返回视图行数。uuid 缺失的行（未上报节点）跳过不落库并告警。
     pub async fn sync_once(&self) -> AppResult<usize> {
@@ -110,5 +122,45 @@ impl NodeSync {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::NodeView;
+
+    /// 空视图（不产任何行——本测试只断言间隔装配位，不触同步行为）。
+    struct NullView;
+
+    #[async_trait::async_trait]
+    impl crate::MembershipView for NullView {
+        async fn live_nodes(&self) -> Vec<NodeView> {
+            Vec::new()
+        }
+    }
+
+    /// HA H1-b 配置生效断言：缺省 5s 不变（保守值语义），with_interval 覆盖落到
+    /// 实例字段——spawn_loop 的 ticker 间隔即此值（跨节点行为面由 cluster_setup
+    /// 装配与 [ha] 段端到端消费）。
+    #[tokio::test]
+    async fn with_interval_overrides_sync_interval() {
+        let Some(db) = db_core::Database::test_sqlite().await.ok() else {
+            return; // 环境夹具不可用静默跳过（惯例）
+        };
+        let default_ns = crate::NodeSync::new_with_view(Arc::new(NullView), Arc::new(db));
+        assert_eq!(
+            default_ns.interval(),
+            Duration::from_secs(5),
+            "缺省同步间隔 5s（历史行为）"
+        );
+        let tuned = default_ns.with_interval(Duration::from_secs(1));
+        assert_eq!(
+            tuned.interval(),
+            Duration::from_secs(1),
+            "with_interval 覆盖必须生效（[ha].node_sync_interval_secs 注入位）"
+        );
     }
 }

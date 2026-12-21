@@ -15,3 +15,6 @@ apps/desktop/src-tauri/gen/
 /adk-agent.db*
 # goal run store 默认数据目录（ADK_DATA_DIR 未设时的运行/冒烟产物，不入库）
 /data/
+
+# 测试运行残留的 run store 落盘（serve 装配段相对路径产物，不入库）
+crates/server-core/data/

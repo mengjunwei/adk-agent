@@ -122,7 +122,8 @@ async fn spawn_node(
         .validate()?,
     );
     let raft = Raft::new(node_id, config, HttpRaftNetworkFactory::new(), log, sm).await?;
-    let app = raft_routes(raft.clone());
+    // 测试形态无内部令牌（None=路由鉴权放行——HA H3 令牌面单测覆盖）
+    let app = raft_routes(raft.clone(), None);
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });

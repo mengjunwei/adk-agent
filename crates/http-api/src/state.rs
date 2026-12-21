@@ -65,7 +65,9 @@ pub struct Inner {
     /// 桌面内嵌：仅 127.0.0.1，默认禁 CORS（§4.3）
     pub embedded: bool,
     pub allowed_origins: Vec<String>,
-    pub runs: crate::routes::RunRegistry,
+    /// 本进程活跃 run 登记簿（HA H2 起 Arc 共享：attended 恢复 worker 复用同一
+    /// 登记面——run_status/关停取消面感知接管续跑中的 run）。
+    pub runs: std::sync::Arc<crate::routes::RunRegistry>,
 }
 
 #[derive(Clone)]

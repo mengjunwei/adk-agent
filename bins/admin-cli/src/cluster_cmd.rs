@@ -55,6 +55,8 @@ pub enum AdminClusterCmd {
 
 impl AdminClusterCmd {
     pub async fn run(&self) -> AppResult<()> {
+        // 内部端点鉴权令牌（HA H3）：主密钥派生（与节点侧同源同值，主密钥不上线路）
+        let token = internal_token()?;
         match self {
             AdminClusterCmd::Init { server, members } => {
                 let nodes = parse_member_specs(members)?;
@@ -65,6 +67,7 @@ impl AdminClusterCmd {
                 let client = reqwest::Client::new();
                 let resp = client
                     .post(format!("{server}/internal/cluster/bootstrap"))
+                    .header(consensus::INTERNAL_TOKEN_HEADER, &token)
                     .json(&serde_json::json!({ "nodes": nodes }))
                     .send()
                     .await
@@ -95,7 +98,7 @@ impl AdminClusterCmd {
             }
             AdminClusterCmd::Status { server } => {
                 let url = format!("{server}/internal/cluster/status");
-                let text = http_get(&url).await?;
+                let text = http_get(&url, &token).await?;
                 println!("{text}");
                 Ok(())
             }
@@ -106,7 +109,7 @@ impl AdminClusterCmd {
             } => {
                 // join = 现状成员 + 新节点（服务器端再读现状合并亦可；此处客户端合并后整体提交）
                 let status: serde_json::Value =
-                    http_get_json(&format!("{server}/internal/cluster/status")).await?;
+                    http_get_json(&format!("{server}/internal/cluster/status"), &token).await?;
                 let mut nodes: Vec<consensus::NodeRecord> = Vec::new();
                 if let Some(members) = status
                     .get("meta")
@@ -136,11 +139,11 @@ impl AdminClusterCmd {
                     node_id: *node_id,
                     addr: addr.clone(),
                 });
-                post_membership(server, &nodes).await
+                post_membership(server, &nodes, &token).await
             }
             AdminClusterCmd::Leave { server, node_id } => {
                 let status: serde_json::Value =
-                    http_get_json(&format!("{server}/internal/cluster/status")).await?;
+                    http_get_json(&format!("{server}/internal/cluster/status"), &token).await?;
                 let mut nodes: Vec<consensus::NodeRecord> = Vec::new();
                 if let Some(members) = status
                     .get("meta")
@@ -165,10 +168,18 @@ impl AdminClusterCmd {
                         }
                     }
                 }
-                post_membership(server, &nodes).await
+                post_membership(server, &nodes, &token).await
             }
         }
     }
+}
+
+/// 内部端点鉴权令牌（HA H3）：主密钥派生（与节点侧同源同值；节点/运维面共持
+/// ADK_MASTER_KEY，主密钥本体不上线路）。
+fn internal_token() -> AppResult<String> {
+    use util_crypto::KeyProvider;
+    let key = util_crypto::EnvKeyProvider.master_key()?;
+    Ok(util_crypto::internal_endpoint_token(&key))
 }
 
 /// `--member node_id=addr` 清单解析（init 子命令；与 serve 侧 ADK_BOOTSTRAP_MEMBERS
@@ -206,10 +217,12 @@ fn parse_member_specs(specs: &[String]) -> AppResult<Vec<consensus::NodeRecord>>
     Ok(records)
 }
 
-async fn http_get(url: &str) -> AppResult<String> {
+async fn http_get(url: &str, token: &str) -> AppResult<String> {
     let client = reqwest::Client::new();
     let resp = client
         .get(url)
+        // 内部端点鉴权（HA H3）：令牌附头
+        .header(consensus::INTERNAL_TOKEN_HEADER, token)
         .send()
         .await
         .map_err(|e| AppError::Upstream(format!("请求失败 {url}：{e}")))?;
@@ -218,17 +231,23 @@ async fn http_get(url: &str) -> AppResult<String> {
         .map_err(|e| AppError::Upstream(format!("读取响应失败：{e}")))
 }
 
-async fn http_get_json(url: &str) -> AppResult<serde_json::Value> {
-    let text = http_get(url).await?;
+async fn http_get_json(url: &str, token: &str) -> AppResult<serde_json::Value> {
+    let text = http_get(url, token).await?;
     serde_json::from_str(&text).map_err(|e| AppError::Upstream(format!("响应不是合法 JSON：{e}")))
 }
 
-async fn post_membership(server: &str, nodes: &[consensus::NodeRecord]) -> AppResult<()> {
+async fn post_membership(
+    server: &str,
+    nodes: &[consensus::NodeRecord],
+    token: &str,
+) -> AppResult<()> {
     let url = format!("{server}/internal/cluster/membership");
     let body = serde_json::json!({ "nodes": nodes });
     let client = reqwest::Client::new();
     let resp = client
         .post(&url)
+        // 内部端点鉴权（HA H3）：令牌附头
+        .header(consensus::INTERNAL_TOKEN_HEADER, token)
         .json(&body)
         .send()
         .await

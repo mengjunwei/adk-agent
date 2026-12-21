@@ -398,6 +398,7 @@ dependencies = [
  "sqlx",
  "storage",
  "tokio",
+ "tokio-util",
  "tools",
  "tracing",
  "transcript",
@@ -1360,6 +1361,8 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 name = "bus"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "bytes",
  "futures",
  "kv-core",
  "kv-memory",
@@ -1368,6 +1371,7 @@ dependencies = [
  "sha2 0.10.9",
  "telemetry",
  "tokio",
+ "tracing",
  "util",
  "uuid",
  "wire",
@@ -1713,6 +1717,7 @@ dependencies = [
  "tokio",
  "tracing",
  "util",
+ "util-crypto",
  "util-id",
 ]
 
@@ -8393,6 +8398,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "serde",
+ "sha2 0.10.9",
  "util",
 ]
 

@@ -210,6 +210,12 @@ pub struct AgentDeps {
     pub leases: Arc<dyn SessionLease>,
     /// 审批等待超时
     pub approval_timeout: Duration,
+    /// attended run 会话互斥租约 TTL（HA H1-b 可配置化：`[ha].session_lease_ttl_secs`
+    /// 换算注入，缺省 600s）。语义 = **单 run 互斥上限**——run 时长超过 TTL 后租约
+    /// 过期，他节点可对同会话发起新 run；panic 路径无法 async 释放的残留 guard 亦靠
+    /// 它过期自愈。集群部署调快（如 120）即缩短「run 进行中宕机」的接管检测窗口
+    /// （takeover 门① 以未过期 guard 仲裁，fencing epoch 保安全）。
+    pub lease_ttl: Duration,
     /// 动态窗口槽（best-practices §3.6）：assemble 写、get_context_remaining 读；
     /// None=未接线（工具不注册、预压缩退化为纯字符估算）
     pub window_slot: Option<crate::window::SharedWindowSlot>,
@@ -233,6 +239,11 @@ pub struct AgentDeps {
     /// 映射 V1）挂入 Runner；None=`enabled=false` 零泄漏缺省（Runner 不挂
     /// memory_service，工具面无记忆能力）。
     pub memory: Option<Arc<dyn adk_memory::MemoryService>>,
+    /// attended run 持久镜像面（HA H2）：Some 时在线 run 经 durable begin/claim/
+    /// heartbeat/finish 镜像活跃状态（节点宕机由恢复 worker checkpoint 续跑）；
+    /// None = 域关闭（存储构造失败 fail-open 降级/测试形态）——行为退化为纯内存
+    /// 簿记，run 照常执行。
+    pub attended_runs: Option<Arc<crate::durable::AttendedDurable>>,
     /// 治理审计挂点（对账裁定项二）：Some 时每轮 RunConfig.audit 接入——框架
     /// governed path 自动记录每次工具决定（Allowed/Denied/ApprovalRequired）与
     /// 审批决定（Approved/Rejected），经审计适配器落 audit_logs 表。None = 审计

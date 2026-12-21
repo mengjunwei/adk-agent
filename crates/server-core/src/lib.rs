@@ -53,6 +53,7 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
     }
 }
 
+pub(crate) mod attended_recovery;
 pub mod board_dispatch;
 #[cfg(feature = "cluster")]
 pub mod cluster_setup;
@@ -129,7 +130,7 @@ async fn serve_solo(
     let leases: Arc<dyn agent::SessionLease> =
         Arc::new(agent::StoreSessionLease::new(Arc::new(lease_store)));
     // ⑦⑧ 域服务装配段（两分支共用，Task 11 防漂移）
-    let ds = build_domain_services(
+    let mut ds = build_domain_services(
         &cfg,
         Arc::clone(&db),
         cache.clone(),
@@ -172,6 +173,32 @@ async fn serve_solo(
         goal_assembly.as_ref().map(|a| a.runtime.clone()),
         subagent_assembly.as_ref().map(|a| a.runtime()),
     );
+
+    // attended 恢复 worker spawn（HA H2）：backlog 交接 + 空闲轮询双源 claim
+    // `attended` 队列——节点宕机残留 run 在本节点 checkpoint 续跑（solo 同形态：
+    // 同进程崩溃重启后自愈）。session_router=None（solo 无 sticky 路由面）。
+    // leases 与 run 侧同一桥接实例（DomainServices 携出——防重入门闩单实例约束，
+    // 评审 M-1）。
+    if let Some((durable, backlog)) = ds.attended.take() {
+        attended_recovery::spawn(
+            attended_recovery::RecoveryDeps {
+                agent: Arc::clone(&ds.agent),
+                durable,
+                leases: Arc::clone(&ds.leases),
+                // guard 残留等待上限基数（B-1 持有等待：wait_cap = 本值 + 60s）
+                guard_ttl: std::time::Duration::from_secs(cfg.ha.session_lease_ttl_secs),
+                poll_interval: std::time::Duration::from_millis(cfg.ha.attended_poll_interval_ms),
+                registry: Arc::clone(&state.runs),
+                bus: ds.bus.clone(),
+                db: Arc::clone(&db),
+                // solo 无 sticky 路由面（字段随 cluster feature 门控）
+                #[cfg(feature = "cluster")]
+                session_router: None,
+            },
+            backlog,
+            shutdown.clone(),
+        );
+    }
 
     let app = http_api::build_router(state.clone());
     // ⑨ 监听（127.0.0.1:0 = 随机端口，桌面内嵌模式）
@@ -304,6 +331,10 @@ pub(crate) struct DomainServices {
     /// （attended 链 run 装配段读槽），assemble_subagent_for_serve 在 run store
     /// 连接后一次性 set——kill switch（enabled=false）槽恒空 = 全链零注入。
     pub subagent_slot: Arc<agent::SubagentSlot>,
+    /// attended 恢复面（HA H2）：镜像面 + backlog 交接通道（serve 两分支在 http
+    /// state 构造后 spawn 恢复 worker；None = run store 构造失败 fail-open 降级，
+    /// 恢复面关闭）。
+    pub attended: Option<(Arc<agent::AttendedDurable>, agent::BacklogRx)>,
     /// 审计写入实现（登记项 1 装配面，audit feature）：域装配段构造一次，三个消费方
     /// 共享同一实例（http 中间件 audit / audit_query 检索 / shell standing 放行审计
     /// ——单实例多消费，审查 M-2 口径）。具体类型（非 dyn）持有以支持双 trait coerce
@@ -325,6 +356,10 @@ pub(crate) struct DomainServices {
     /// 本节点未装配，管理端点统一 404 兜底）。
     #[cfg(feature = "skill")]
     pub skill_svc: Option<Arc<skill::SkillAdminService>>,
+    /// 会话互斥租约桥（HA H2）：与 AgentDeps.leases 同一实例的共享句柄——attended
+    /// 恢复 worker 的 is_held 预检与 resume acquire 复用同一互斥出口（防重入门闩
+    /// 单实例约束，评审 M-1）。
+    pub leases: Arc<dyn agent::SessionLease>,
 }
 
 /// ⑦ 域服务装配（agent/auth 恒开链；原 serve ⑦ 段原样移入）。`leases` 参数注入
@@ -558,6 +593,28 @@ pub(crate) async fn build_domain_services(
     // 缺省）；enabled=true 按 backend 构造 Sqlite/Postgres 记忆服务并推送 schema
     // （V1 纯关键词零 EmbeddingProvider——PG 侧 tsvector 回落，建表需 pgvector 扩展）
     let memory_backend = agent::build_memory_service(cfg.profile, &cfg.memory).await?;
+    // attended durable 镜像面（HA H2）：与 goal 域共用 run-store profile 分派
+    //（solo 独立文件 adk-runs.db / cluster 共享库——两域队列命名空间隔离：
+    // attended 走 `attended` 队列，goal/无人值守走 `tasks`）。构造失败 fail-open
+    // 降级 None（warn 不阻断 serve——持久化缺席 = run 行为退化为纯内存簿记）；
+    // backlog 交接通道经 DomainServices 携出（恢复 worker spawn 消费）。
+    let (attended_durable, attended_backlog) = match connect_run_store_for_profile(cfg).await {
+        Ok(store) => {
+            let (durable, rx) = agent::AttendedDurable::new(
+                store,
+                format!("attended-{}", uuid::Uuid::now_v7()),
+                std::time::Duration::from_secs(cfg.ha.attended_lease_ttl_secs),
+            );
+            (Some(std::sync::Arc::new(durable)), Some(rx))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "attended run store 连接失败（降级内存簿记，恢复面关闭）");
+            (None, None)
+        }
+    };
+    // 会话互斥租约桥共享句柄（HA H2）：DomainServices 携出——恢复 worker 复用
+    // 同一实例（AgentDeps 持有的另一 Arc 同源，评审 M-1 单实例约束）
+    let leases_shared = Arc::clone(&leases);
     // agent 能力（恒开）：完整 AgentDeps（契约 B 十字段）
     let agent = Arc::new(agent::AgentService::new(agent::AgentDeps {
         db: db.as_ref().clone(),
@@ -582,7 +639,9 @@ pub(crate) async fn build_domain_services(
         )),
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
         leases,
-        approval_timeout: std::time::Duration::from_secs(120),
+        approval_timeout: std::time::Duration::from_secs(120), // 会话互斥租约 TTL（HA H1-b）：[ha].session_lease_ttl_secs 注入（缺省 600s
+        // = 历史行为；集群部署可调快缩短接管检测窗口）
+        lease_ttl: std::time::Duration::from_secs(cfg.ha.session_lease_ttl_secs),
         // 动态窗口槽 clone 共享（goal 生产 runner 工厂经 DomainServices 同槽写入）
         window_slot: Some(window_slot.clone()),
         // board 域（二期 P4）：cfg.board.enabled 总开关——开则板工具/run 前注入全启
@@ -600,6 +659,10 @@ pub(crate) async fn build_domain_services(
         // 记忆后端（[memory] 域）：装配段构造（enabled=false=None 零泄漏缺省）——
         // assemble 段每 run 经 MemoryServiceAdapter 绑定租户/属主身份挂入 Runner
         memory: memory_backend,
+        // attended durable 镜像面（HA H2）：装配段构造（构造失败 None fail-open
+        // 降级）——在线 run 经 begin/claim/heartbeat/finish 镜像活跃状态，节点宕机
+        // 由恢复 worker checkpoint 续跑
+        attended_runs: attended_durable.clone(),
         // 治理审计挂点（对账裁定项二）：attended 每轮 RunConfig.audit 接入框架
         // AuditTrail——governed path 自动记录工具/审批决定落 audit_logs 表；
         // feature 关闭时 None（审计旁路）
@@ -682,6 +745,13 @@ pub(crate) async fn build_domain_services(
         window_slot,
         // 子代理宿主装配槽（Task 5）：assemble_subagent_for_serve 一次性 set
         subagent_slot,
+        // attended 恢复面（HA H2）：镜像面 + backlog 交接（serve 分支 spawn 消费）
+        attended: match (attended_durable, attended_backlog) {
+            (Some(durable), Some(backlog)) => Some((durable, backlog)),
+            _ => None,
+        },
+        // 会话互斥租约桥共享句柄（HA H2）：恢复 worker 复用同一互斥出口
+        leases: leases_shared,
         #[cfg(feature = "mcp")]
         mcp_svc,
         #[cfg(feature = "attachments")]
@@ -845,7 +915,9 @@ pub(crate) fn assemble_http_state(
         embedded: listen_host_exact(&cfg.server.listen)
             .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]")),
         allowed_origins: resolve_allowed_origins(),
-        runs: http_api::routes::RunRegistry::default(),
+        // Arc 共享（HA H2）：attended 恢复 worker 复用同一登记面（run_status/
+        // 关停取消面感知接管续跑中的 run）
+        runs: std::sync::Arc::new(http_api::routes::RunRegistry::default()),
     };
     http_api::AppState::from_inner(inner)
 }
@@ -5324,6 +5396,7 @@ mod tests {
                 adk_core::InMemoryLeaseStore::new(),
             ))),
             approval_timeout: std::time::Duration::from_secs(30),
+            lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
             window_slot: None,
             board: None,
             durable_runs: None,
@@ -5332,6 +5405,8 @@ mod tests {
             // 治理审计挂点（对账裁定项二）：AdkAuditBridge 直包真库——attend 两轮
             // 的框架 governed path 事件（工具/审批决定）落 audit_logs 表的端到端面
             audit: Some(adk_audit_trail_of(&db)),
+            // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
+            attended_runs: None,
         };
         let svc = Arc::new(agent::AgentService::new(deps));
 
@@ -5694,12 +5769,15 @@ mod tests {
                 adk_core::InMemoryLeaseStore::new(),
             ))),
             approval_timeout: std::time::Duration::from_secs(30),
+            lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
             window_slot: None,
             board: None,
             durable_runs: None,
             memory: None,
             subagent: Arc::new(agent::SubagentSlot::empty()),
             audit: Some(adk_audit_trail_of(&db)),
+            // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
+            attended_runs: None,
         };
         let svc = Arc::new(agent::AgentService::new(deps));
 

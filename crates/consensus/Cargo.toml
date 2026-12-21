@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 util.workspace = true
 util-id.workspace = true
+# 内部端点鉴权（HA H3）：令牌恒时比较（util_crypto::tokens_equal）
+util-crypto.workspace = true
 openraft.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

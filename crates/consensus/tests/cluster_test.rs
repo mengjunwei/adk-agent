@@ -30,11 +30,12 @@ async fn start_node(id: u64) -> (RaftNode, String) {
         Ok(a) => a,
         Err(e) => panic!("节点 {id} 本地地址读取失败：{e}"),
     };
-    let raft = match RaftNode::open(id, &tmp_db(&format!("n{id}"))).await {
+    // 测试形态无内部令牌（None=路由鉴权放行——HA H3 的令牌面由单测覆盖）
+    let raft = match RaftNode::open(id, &tmp_db(&format!("n{id}")), None).await {
         Ok(r) => r,
         Err(e) => panic!("节点 {id} RaftNode 打开失败：{e}"),
     };
-    let node = raft_routes(raft.raft().clone());
+    let node = raft_routes(raft.raft().clone(), None);
     let raft_for_state = raft.raft().clone();
     tokio::spawn(async move {
         let _ = axum::serve(listener, node).await;

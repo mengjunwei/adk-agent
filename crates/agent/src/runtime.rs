@@ -17,6 +17,10 @@ pub struct SessionRuntime {
     /// 本轮 run 是否被 cancel() 触发过（adk 取消检查点静默收流，run 侧据此发 RunInterrupted）。
     pub cancelled: bool,
     pub lease: Option<crate::deps::SessionLeaseGuard>,
+    /// 本轮 attended durable run id（HA H2）：Some 时 cancel 面同步落
+    /// request_cancel（执行节点宕机后取消不丢、他节点不复活已取消 run）。
+    /// None=未镜像（attended 域关闭/降级放行）。
+    pub attended_run_id: Option<String>,
 }
 
 impl SessionRuntime {

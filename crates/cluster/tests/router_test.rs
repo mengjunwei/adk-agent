@@ -757,3 +757,57 @@ async fn same_node_takeover_does_not_hang_live_run_lease() {
         "放弃接管不得递增 generation（行 CAS 未发生）"
     );
 }
+
+/// HA H1-b 配置生效断言：with_ttl 注入的 assignment TTL 真实驱动接管窗口——
+/// ttl=2s 的 router：新鲜行不接管；越过 2s（行过期、节点仍存活）takeover 立即
+/// 接管。生产行为同构（[ha].assignment_ttl_secs 换算注入，fencing 兜底）。
+#[tokio::test]
+async fn configured_ttl_drives_takeover_window() {
+    let Some(db) = common::setup_db().await else {
+        return;
+    };
+    let view = Arc::new(common::FakeView::with(vec![
+        ("http://10.0.0.9:8080".into(), UUID_SELF.into(), 0),
+        ("http://10.0.0.1:8080".into(), UUID_A.into(), 0),
+    ]));
+    let Some(transcript) = common::transcript_for(&db).await else {
+        return;
+    };
+    let (lease, _store, clock) = common::lease_fixture();
+    let router = Arc::new(
+        SessionRouter::new(
+            db.clone(),
+            view,
+            lease,
+            Arc::new(transcript),
+            "http://10.0.0.9:8080",
+            uuid::Uuid::parse_str(UUID_SELF).unwrap_or_default(),
+        )
+        .with_ttl(Duration::from_secs(2)),
+    );
+    assert_eq!(
+        router.ttl(),
+        Duration::from_secs(2),
+        "with_ttl 覆盖必须生效（[ha].assignment_ttl_secs 注入位）"
+    );
+    // assign 时 self 负载 0 且 uuid 字符串序最小 → 行指向本节点
+    let sid = uuid::Uuid::new_v4();
+    let node = router.assign(sid).await.ok();
+    assert_eq!(
+        node.map(|u| u.to_string()),
+        Some(UUID_SELF.to_string()),
+        "最低负载决胜落本节点"
+    );
+    // 新鲜行（2s TTL 未过期）+ guard 未过期（TestClock 冻结在起点）→ 不接管
+    let fresh = router.takeover(sid).await.ok().flatten();
+    assert!(fresh.is_none(), "配置 TTL 窗口内的新鲜 assignment 不得接管");
+    // 双时间轴齐过期（与生产接管前提同构）：真实时间越行 TTL（assignment 行判定走
+    // chrono::now）+ 测试时钟越 guard TTL（lease 判定走 TestClock，见夹具注释）
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    clock.advance_seconds(3);
+    let report = router.takeover(sid).await.ok().flatten();
+    assert!(
+        report.is_some(),
+        "配置 TTL 过期后必须接管（配置生效断言——接管窗口随注入 TTL 缩短）"
+    );
+}

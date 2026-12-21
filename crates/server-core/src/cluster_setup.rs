@@ -22,12 +22,13 @@
 //! 混合逻辑时钟，时钟同步是互斥正确性的部署前提）。
 //!
 //! 【TTL 两级语义声明（硬要求①）】同一会话键 `session:{session_id}` 上有两级租约：
-//! - assignment 行 TTL 30s（SessionRouter.ttl）：sticky 路由新鲜度/心跳窗口，接管
-//!   检测窗口 = TTL + 心跳间隔；
-//! - run guard TTL 600s（agent::service::LEASE_TTL）：单 run 互斥上限，run 进行中
-//!   未释放时 takeover 门①（lease acquire 仲裁）拒绝未过期 guard——**run 进行中
-//!   宕机的接管延迟上限实为 600s**（assignment 30s 只覆盖空闲会话场景）。两级 TTL
-//!   同 key 不同 owner 域（见下），互不覆盖语义、由 takeover 门①统一仲裁。
+//! - assignment 行 TTL（SessionRouter.ttl，`[ha].assignment_ttl_secs`，缺省 30s）：
+//!   sticky 路由新鲜度/心跳窗口，接管检测窗口 = TTL + 检测周期；
+//! - run guard TTL（AgentDeps.lease_ttl，`[ha].session_lease_ttl_secs`，缺省 600s）：
+//!   单 run 互斥上限，run 进行中未释放时 takeover 门①（lease acquire 仲裁）拒绝
+//!   未过期 guard——**run 进行中宕机的接管延迟上限实为该 TTL**（assignment TTL 只
+//!   覆盖空闲会话场景）。两级 TTL 同 key 不同 owner 域（见下），互不覆盖语义、由
+//!   takeover 门①统一仲裁。HA H1-b：两值均可经 [ha] 段调快（fencing epoch 兜底）。
 //!
 //! 【事件流交错已知限制声明（硬要求④）】分区假死复活场景：节点 A 分区期间被 B
 //! 接管（run guard 过期抢占 + run_interrupted 补写），A 复活后其存量 run 若仍在
@@ -42,7 +43,9 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use util::{AppError, AppResult};
+use util::AppError;
+use util::AppResult;
+use util_crypto::KeyProvider;
 use uuid::Uuid;
 
 use crate::ServerHandle;
@@ -108,7 +111,18 @@ pub async fn serve_cluster(
     let data_dir = data_dir();
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| AppError::Internal(format!("数据目录创建失败：{e}")))?;
-    let raft = Arc::new(consensus::RaftNode::open(node_id, &data_dir.join("raft.db")).await?);
+    // 内部端点鉴权令牌（HA H3）：主密钥派生（各节点同密钥同值，主密钥不上线）——
+    // raft 出站 RPC 附头 + raft_routes/internal_cluster_routes 服务端校验同源
+    let internal_token =
+        util_crypto::internal_endpoint_token(&util_crypto::EnvKeyProvider.master_key()?);
+    let raft = Arc::new(
+        consensus::RaftNode::open(
+            node_id,
+            &data_dir.join("raft.db"),
+            Some(internal_token.clone()),
+        )
+        .await?,
+    );
     // B1 首启组建清单（装配期快败解析；真正组建在 http 监听就绪后执行——Raft
     // 传输 RPC 与业务端口合并，对端选主投票需本端监听已接受连接，见 serve_task）
     let bootstrap_members = match std::env::var("ADK_BOOTSTRAP_MEMBERS") {
@@ -134,14 +148,18 @@ pub async fn serve_cluster(
     // NodeScopedSessionLease（执行面）共用同一 StoreSessionLease——防重入门闩对
     // 两面同时生效，同 owner（节点 UUID）混合调用不再绕过守卫
     let lease_bridge = agent::StoreSessionLease::new(lease_store);
-    let session_router = Arc::new(cluster::SessionRouter::new(
-        Arc::clone(&db),
-        Arc::clone(&discovery) as Arc<dyn cluster::MembershipView>,
-        lease_bridge.clone(),
-        transcript,
-        self_addr.clone(),
-        self_node_uuid,
-    ));
+    let session_router = Arc::new(
+        cluster::SessionRouter::new(
+            Arc::clone(&db),
+            Arc::clone(&discovery) as Arc<dyn cluster::MembershipView>,
+            lease_bridge.clone(),
+            transcript,
+            self_addr.clone(),
+            self_node_uuid,
+        )
+        // assignment/租约 TTL（HA H1-b）：[ha].assignment_ttl_secs 注入（缺省 30s）
+        .with_ttl(Duration::from_secs(cfg.ha.assignment_ttl_secs)),
+    );
     // cluster_router（路由判定中间件服务）延后到 ds 装配后构造——M5 鉴权前置需
     // ds.auth（与 handler Auth 提取器同源校验），见第 8 步后注释
 
@@ -156,7 +174,10 @@ pub async fn serve_cluster(
     }
     let stop_nodesync = shutdown_rx.clone();
     tokio::spawn(
-        cluster::NodeSync::new(Arc::clone(&discovery), Arc::clone(&db)).spawn_loop(stop_nodesync),
+        // nodes 表心跳同步间隔（HA H1-b）：[ha].node_sync_interval_secs 注入（缺省 5s）
+        cluster::NodeSync::new(Arc::clone(&discovery), Arc::clone(&db))
+            .with_interval(Duration::from_secs(cfg.ha.node_sync_interval_secs))
+            .spawn_loop(stop_nodesync),
     );
 
     // 7) Leader 周期任务：无注册项（audit TTL 归档已随软删机制退役——2026-12-20
@@ -171,7 +192,7 @@ pub async fn serve_cluster(
         store: lease_bridge,
         node_uuid: self_node_uuid,
     });
-    let ds = crate::build_domain_services(
+    let mut ds = crate::build_domain_services(
         &cfg,
         Arc::clone(&db),
         Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
@@ -241,6 +262,29 @@ pub async fn serve_cluster(
         goal_assembly.as_ref().map(|a| a.runtime.clone()),
         subagent_assembly.as_ref().map(|a| a.runtime()),
     );
+
+    // attended 恢复 worker spawn（HA H2，cluster 面）：backlog 交接 + 空闲轮询
+    // 双源 claim `attended` 队列——他节点宕机的残留 run 由本节点 checkpoint 续跑
+    // （SSE 经 bus 全节点可达，客户端无感迁移）。takeover 对齐 sticky 路由
+    //（session_router Some）；leases 与 run 侧同一互斥出口（DomainServices 携出）。
+    if let Some((durable, backlog)) = ds.attended.take() {
+        crate::attended_recovery::spawn(
+            crate::attended_recovery::RecoveryDeps {
+                agent: Arc::clone(&ds.agent),
+                durable,
+                leases: Arc::clone(&ds.leases),
+                // guard 残留等待上限基数（B-1 持有等待：wait_cap = 本值 + 60s）
+                guard_ttl: Duration::from_secs(cfg.ha.session_lease_ttl_secs),
+                poll_interval: Duration::from_millis(cfg.ha.attended_poll_interval_ms),
+                registry: Arc::clone(&state.runs),
+                bus: ds.bus.clone(),
+                db: Arc::clone(&db),
+                session_router: Some(Arc::clone(&session_router)),
+            },
+            backlog,
+            shutdown.clone(),
+        );
+    }
 
     // M4 接线：三后台回路（生命周期同 NodeSync——select shutdown 自退；tick 幂等，
     // 失败下轮重试）。间隔口径：assignment TTL 30s——心跳 10s（每 TTL 三次续租，
@@ -312,10 +356,14 @@ pub async fn serve_cluster(
     }
     let mut app = http_api::build_router_with_cluster(state.clone(), cluster_router);
     app = app
-        .merge(consensus::raft_routes(raft.raft().clone()))
+        .merge(consensus::raft_routes(
+            raft.raft().clone(),
+            Some(internal_token.clone()),
+        ))
         .merge(internal_cluster_routes(
             Arc::clone(&raft),
             Arc::clone(&discovery),
+            Some(internal_token),
         ));
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.listen)
@@ -457,16 +505,19 @@ async fn cancel_cluster_active_sessions(state: &http_api::AppState) {
     .await;
 }
 
-/// 内部集群管理端点（admin-cli 消费；网络边界由部署层 ACL 保证仅集群网段可达——
-/// 硬要求⑨绑定面决定：raft RPC 与管理端点合并业务端口（单端口部署形态），无鉴权
-/// RPC 的暴露面收敛依赖部署层 ACL（生产必须限制 /internal/ 仅集群网段可达）。
+/// 内部集群管理端点（admin-cli 消费；HA H3 起带令牌鉴权——`x-adk-internal-token`
+/// 头恒时校验（util_crypto::tokens_equal），令牌=主密钥派生（各节点/运维面同密
+/// 钥同值，主密钥本体不上线路）；None=未配置放行（单机开发形态）。部署层 ACL
+///（/internal/ 仅集群网段可达）仍为外圈防线——鉴权与 ACL 双门叠加。
 /// membership 请求体为成员表清单（KB 级），axum 默认 2MB body limit 足够，不放宽；
 /// raft 快照路由的放宽见 consensus::raft_routes）。
 pub fn internal_cluster_routes(
     raft: Arc<consensus::RaftNode>,
     discovery: Arc<cluster::Discovery>,
+    token: Option<String>,
 ) -> axum::Router {
     use axum::extract::State;
+    use axum::response::IntoResponse;
     use axum::routing::{get, post};
 
     #[derive(serde::Deserialize)]
@@ -529,6 +580,25 @@ pub fn internal_cluster_routes(
         .route("/internal/cluster/status", get(status))
         .route("/internal/cluster/bootstrap", post(bootstrap))
         .route("/internal/cluster/membership", post(membership))
+        // 内部端点鉴权（HA H3）：令牌配置后要求 `x-adk-internal-token` 恒等；
+        // 401 不带细节（防探测）
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let expected = token.clone();
+                async move {
+                    if consensus::verify_internal_token(
+                        req.headers()
+                            .get(consensus::INTERNAL_TOKEN_HEADER)
+                            .and_then(|v| v.to_str().ok()),
+                        &expected,
+                    ) {
+                        next.run(req).await
+                    } else {
+                        axum::http::StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }
+            },
+        ))
         .with_state((raft, discovery))
 }
 

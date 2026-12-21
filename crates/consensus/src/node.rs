@@ -50,7 +50,13 @@ pub struct RaftNode {
 
 impl RaftNode {
     /// 打开节点（打开/创建本地 Raft SQLite 文件并启动 Raft 核心任务）。
-    pub async fn open(node_id: NodeId, db_path: &Path) -> AppResult<Self> {
+    /// `internal_token`：内部端点鉴权令牌（HA H3，主密钥派生）——出站 RPC 附头，
+    /// 与本节点 raft_routes 服务端校验同值（None=未配置放行，单机开发形态）。
+    pub async fn open(
+        node_id: NodeId,
+        db_path: &Path,
+        internal_token: Option<String>,
+    ) -> AppResult<Self> {
         let db = RaftDb::open(db_path)
             .map_err(|e| AppError::Internal(format!("raft 存储打开失败：{e}")))?;
         let config = openraft::Config {
@@ -79,7 +85,8 @@ impl RaftNode {
         let raft = Raft::new(
             node_id,
             config,
-            HttpRaftNetworkFactory::new(),
+            // 内部端点令牌（HA H3）：出站 RPC 附 `x-adk-internal-token` 头
+            HttpRaftNetworkFactory::new().with_token(internal_token),
             log_store,
             state_machine.clone(),
         )
