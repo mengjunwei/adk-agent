@@ -379,6 +379,7 @@ dependencies = [
  "adk-memory",
  "adk-runner",
  "adk-session",
+ "approval",
  "async-stream",
  "async-trait",
  "attachments",

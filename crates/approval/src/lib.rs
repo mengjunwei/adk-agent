@@ -21,6 +21,16 @@
 //! server 重启后挂起审批仍可经 REST 回填（decide/decide_by_call CAS 写库）、工具
 //! 重入经窄 take_decision 库路径取走决定；宽接口三视图（adk_pending/adk_decisions/
 //! requests）留内存（重启丢失由恢复扫描重派 + 窄面库路径兜底闭环，登记 deviations）。
+//!
+//! 跨节点决定事实源（NEW-1 修复，WSL 第三轮差分实验实证的集群缺口）：决定在非
+//! 执行节点回填时，决定侧镜像桥只查本节点内存反查不到执行节点的 adk_pending 而
+//! 空转——执行节点恢复扫描（框架 confirmation_decision_available）对残留 pending
+//! 恒 false，恢复轮永不重派 held call，静默按普通续轮跑。补两面：① 宽接口
+//! `has_decision` override 在 pending 残留时查窄表决定行（共享 DB = 跨节点事实源，
+//! 只读）让恢复轮重派；② 窄 `take_decision` 消费侧收口——镜像宽视图（清 pending +
+//! 写 decisions）+ 原生收件箱 open 请求 withdraw 关单（不写 store 不唤醒，避免第
+//! 二决定面）。决定传递主路径：恢复轮重派 → 工具重入窄消费（deny 结果随工具
+//! 错误到达模型，锚形态 tool_call_finished(isError:true)）。
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -141,6 +151,20 @@ impl std::fmt::Debug for ApprovalGateImpl {
 /// 文案英文口径（登记项 5）：record_pending 的 Err 经确认桥回填进模型上下文，模型可见。
 fn db_err(e: sea_orm::DbErr) -> AppError {
     AppError::Database(format!("Database error (approval): {e}"))
+}
+
+/// AppError → adk 宽接口错误（宽接口方法返回 adk_core::Result——has_decision 库
+/// 读失败透传形态，恢复扫描侧框架按 store 错误冒泡）。组件/类别/错误码与
+/// tools::store_err 同键（approval.store.failed），错误链保全律同款（message=
+/// to_string，原错误挂 source）。
+fn adk_store_err(e: AppError) -> adk_core::AdkError {
+    adk_core::AdkError::new(
+        adk_core::ErrorComponent::Agent,
+        adk_core::ErrorCategory::Internal,
+        "approval.store.failed",
+        e.to_string(),
+    )
+    .with_source(e)
 }
 
 /// 唯一索引冲突判定（remember 落库幂等面）：SQLite 报 "UNIQUE constraint failed"、
@@ -334,6 +358,56 @@ impl ApprovalGateImpl {
     /// 原生服务视图（未装配返回 None——调用方走窄兜底路径）。
     pub fn approval_service(&self) -> Option<Arc<dyn adk_core::ApprovalService>> {
         self.inner.service.get().cloned()
+    }
+
+    /// 原生收件箱 open 请求收口（NEW-1 跨节点消费面卫生）：窄面消费决定后，本节点
+    /// 收件箱仍可能挂 open 请求——跨节点回填形态下 decide_native 只在决定节点命中
+    /// （收件箱/宽视图均留内存），执行节点的请求无人 resolve（WSL 第三轮 CROSS 臂
+    /// 实证：收件箱残留 pending、审批卡幽灵条目）。框架钦定原语 withdraw 语义：
+    /// "a pending request whose call was decided another way"——请求关单（Cancelled、
+    /// outcome_applied=true）但**不写 store 不唤醒 run**（决定已由窄面承载并随本
+    /// 消费路径镜像进宽视图，再写一次 store 反而引入第二决定面）。无服务装配 /
+    /// 查无 open 请求 / 已终态 → 静默跳过；失败仅留痕（卫生面不承载决定传递——
+    /// 决定传递主路径是 has_decision 跨节点事实源 + 工具重入窄消费）。
+    async fn withdraw_native_open_request(
+        &self,
+        scope: &adk_core::ApprovalScope,
+        fingerprint: &str,
+        decision: &ApprovalDecision,
+    ) {
+        let request_id = {
+            let t = match self.inner.tables.lock() {
+                Ok(t) => t,
+                Err(_) => return, // 锁中毒：卫生面放弃，不影响决定消费
+            };
+            t.requests
+                .values()
+                .find(|r| r.is_open() && r.scope == *scope && r.fingerprint == *fingerprint)
+                .map(|r| r.id.clone())
+        };
+        let Some(id) = request_id else {
+            return;
+        };
+        let Some(service) = self.approval_service() else {
+            return;
+        };
+        let reason = match decision {
+            ApprovalDecision::Deny { reason } => reason.clone(),
+            ApprovalDecision::Approve { answer } => answer
+                .clone()
+                .unwrap_or_else(|| "decided via approval waiting table".into()),
+        };
+        match service.withdraw(&id, Some(reason)).await {
+            Ok(_) => tracing::info!(
+                request_id = %id,
+                "原生收件箱请求随窄面决定消费收口（withdraw：call decided another way）"
+            ),
+            Err(e) => tracing::warn!(
+                request_id = %id,
+                error = %e,
+                "原生收件箱请求收口失败（不影响决定消费，仅状态卫生面）"
+            ),
+        }
     }
 
     /// 原生面归属查询（can_touch_pending 的第三寻址）：窄等待项被 run 收尾清场后
@@ -1084,13 +1158,20 @@ impl ApprovalStore for ApprovalGateImpl {
             return Ok(None); // 并发已被取走（多实例/同实例竞态）：二次 None 幂等
         }
         // 行已消费：ask 文本通道随之关闭（与 cancel_pending 同款——sender drop →
-        // wait_answer 收 Closed，防通道悬挂）
-        self.inner
-            .tables
-            .lock()
-            .map_err(|_| lock_err())?
-            .answer_channels
-            .remove(&row.id);
+        // wait_answer 收 Closed，防通道悬挂）；宽视图消费侧收口（NEW-1 跨节点形态
+        // ——决定在非执行节点回填时决定侧镜像桥反查不到本节点 pending 而空转，
+        // 本节点 take 即补镜像：清停靠 pending + 写 adk_decisions，恢复扫描与
+        // 收件箱视图同决定收敛）。命中 = 本节点确有停靠条目（跨节点形态），
+        // 随手收口原生收件箱 open 请求（withdraw：关单不写 store 不唤醒）。
+        let converged = {
+            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            t.answer_channels.remove(&row.id);
+            mirror_to_adk_view(&mut t, function_call_id, &decision)
+        };
+        if let Some((scope, fingerprint)) = converged {
+            self.withdraw_native_open_request(&scope, &fingerprint, &decision)
+                .await;
+        }
         Ok(Some(decision))
     }
 
@@ -1117,15 +1198,23 @@ impl ApprovalStore for ApprovalGateImpl {
         if res.rows_affected == 0 {
             return Ok(false);
         }
-        // 镜像（call_id 从行反查；宽视图写不涉及库行）
+        // 镜像（call_id 从行反查；宽视图写不涉及库行）。镜像命中 = 本节点清了
+        // 停靠 pending 而收件箱请求未必 resolve（decide_native 缺席的窄面形态）
+        // ——随手收口原生 open 请求（withdraw；原生路径已终态则无害跳过）
         let call_id = db_entities::approval_pending::Entity::find_by_id(request_id)
             .one(self.inner.db.conn())
             .await
             .map_err(db_err)?
             .map(|m| m.function_call_id);
         if let Some(call_id) = call_id {
-            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-            mirror_to_adk_view(&mut t, &call_id, &decision);
+            let key = {
+                let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+                mirror_to_adk_view(&mut t, &call_id, &decision)
+            };
+            if let Some((scope, fingerprint)) = key {
+                self.withdraw_native_open_request(&scope, &fingerprint, &decision)
+                    .await;
+            }
         }
         Ok(true)
     }
@@ -1166,8 +1255,16 @@ impl ApprovalStore for ApprovalGateImpl {
         if res.rows_affected == 0 {
             return Ok(false);
         }
-        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        mirror_to_adk_view(&mut t, function_call_id, &decision);
+        // 镜像命中 = 本节点清了停靠 pending 而收件箱请求未必 resolve（decide_native
+        // 缺席/失败的窄面回退形态）——随手收口原生 open 请求（withdraw）
+        let key = {
+            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            mirror_to_adk_view(&mut t, function_call_id, &decision)
+        };
+        if let Some((scope, fingerprint)) = key {
+            self.withdraw_native_open_request(&scope, &fingerprint, &decision)
+                .await;
+        }
         Ok(true)
     }
 
@@ -1292,17 +1389,32 @@ fn decision_payload(decision: &ApprovalDecision) -> AppResult<String> {
 ///
 /// 前提：`function_call_id` 在 `adk_pending` 内唯一（UUID 键——一次调用一挂起，
 /// 反查取首项 `find` 即准；重复同键挂起形态不存在，框架 call_id 生成即唯一）。
-fn mirror_to_adk_view(t: &mut Tables, function_call_id: &str, decision: &ApprovalDecision) {
+///
+/// 返回被镜像条目的 (scope, fingerprint) 键：None = 反查未命中（纯桥接登记形态，
+/// 只写窄视图）；Some = 宽视图已收口（decide 侧调用方忽略返回值；消费侧
+/// take_decision 用它收口原生收件箱 open 请求——NEW-1 跨节点形态）。
+fn mirror_to_adk_view(
+    t: &mut Tables,
+    function_call_id: &str,
+    decision: &ApprovalDecision,
+) -> Option<(adk_core::ApprovalScope, String)> {
     let found = t
         .adk_pending
         .iter()
         .find(|(_, slot)| slot.request.function_call_id.as_deref() == Some(function_call_id))
         .map(|(key, _)| key.clone());
-    let Some(key) = found else {
-        return;
-    };
+    let key = found?;
     t.adk_pending.remove(&key);
-    let approval = match decision {
+    t.adk_decisions
+        .insert(key.clone(), tool_approval_of(decision));
+    Some(key)
+}
+
+/// 窄决定 → 宽视图 `ToolApproval`（镜像桥与消费侧收口共用同一映射——单源防漂移）：
+/// answer 文本 / Deny reason 经 `message` 承载（adk 侧"代替调用结果的回应"，
+/// 模型可见；governance.rs ToolApproval.message 语义）。
+fn tool_approval_of(decision: &ApprovalDecision) -> adk_core::ToolApproval {
+    match decision {
         ApprovalDecision::Approve { answer } => {
             let mut approval = adk_core::ToolApproval::approve();
             // answer=None（纯批准）不带 message；Some 经 message 承载答案文本
@@ -1314,8 +1426,7 @@ fn mirror_to_adk_view(t: &mut Tables, function_call_id: &str, decision: &Approva
         ApprovalDecision::Deny { reason } => {
             adk_core::ToolApproval::deny().with_message(reason.clone())
         }
-    };
-    t.adk_decisions.insert(key, approval);
+    }
 }
 
 /// 绑定会话/用户上下文的窄接口视图（for_session 产出）：与主实例共享等待表，
@@ -1393,8 +1504,18 @@ impl ApprovalStore for SessionScopedStore {
             .map_err(db_err)?
             .map(|m| m.function_call_id);
         if let Some(call_id) = call_id {
-            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-            mirror_to_adk_view(&mut t, &call_id, &decision);
+            // 镜像命中随手收口原生 open 请求（主实现同款——视图共享收件箱）
+            let key = {
+                let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+                mirror_to_adk_view(&mut t, &call_id, &decision)
+            };
+            if let Some((scope, fingerprint)) = key {
+                ApprovalGateImpl {
+                    inner: Arc::clone(&self.inner),
+                }
+                .withdraw_native_open_request(&scope, &fingerprint, &decision)
+                .await;
+            }
         }
         Ok(true)
     }
@@ -1436,8 +1557,18 @@ impl ApprovalStore for SessionScopedStore {
         if res.rows_affected == 0 {
             return Ok(false);
         }
-        let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
-        mirror_to_adk_view(&mut t, function_call_id, &decision);
+        // 镜像命中随手收口原生 open 请求（主实现同款——视图共享收件箱）
+        let key = {
+            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            mirror_to_adk_view(&mut t, function_call_id, &decision)
+        };
+        if let Some((scope, fingerprint)) = key {
+            ApprovalGateImpl {
+                inner: Arc::clone(&self.inner),
+            }
+            .withdraw_native_open_request(&scope, &fingerprint, &decision)
+            .await;
+        }
         Ok(true)
     }
 
@@ -1488,11 +1619,13 @@ impl ApprovalStore for SessionScopedStore {
 /// 宽接口 adk_core::ApprovalStore（governance.rs:1040，11 个必需方法 + 3 个默认方法）
 /// 转发实现：pending/decide/take_decision 审批链路经同一 Tables 的 adk 侧视图（键形态
 /// scope+fingerprint 与窄接口 request_id 不同型，无法无损互转——登记 deviations，双视图
-/// 由联动桥 mirror_to_adk_view 条目定位桥接）；has_decision/record_pending_keyed 沿
-/// trait 默认实现，take_approval override（返回完整 ToolApproval 含 message——默认
-/// wrap take_decision 丢 message，镜像桥写入的 ask 文本/Deny reason 依赖 message
-/// 到达 governed path，分叉预防）；delegation 三方法 V1 无操作（跨节点委托仲裁延后，
-/// 登记 deviations）。装入 RunnerConfig.approval_store 由计划 3 agent 域接线。
+/// 由联动桥 mirror_to_adk_view 条目定位桥接）；record_pending_keyed 沿 trait 默认实现，
+/// take_approval override（返回完整 ToolApproval 含 message——默认 wrap take_decision
+/// 丢 message，镜像桥写入的 ask 文本/Deny reason 依赖 message 到达 governed path，
+/// 分叉预防）；has_decision override（恢复扫描门槛补窄表跨节点事实源——决定在非
+/// 执行节点回填时宽 pending 残留，默认口径恒 false 恢复轮永不重派，NEW-1；见方法注）；
+/// delegation 三方法 V1 无操作（跨节点委托仲裁延后，登记 deviations）。装入
+/// RunnerConfig.approval_store 由计划 3 agent 域接线。
 #[async_trait::async_trait]
 impl adk_core::ApprovalStore for ApprovalGateImpl {
     /// 登记等待决定：同 (scope, fingerprint) 重复登记保留原 requested_at。
@@ -1582,6 +1715,52 @@ impl adk_core::ApprovalStore for ApprovalGateImpl {
             .take_approval(scope, fingerprint)
             .await?
             .map(|approval| approval.decision))
+    }
+
+    /// 恢复扫描门槛 override（NEW-1 跨节点决定收养——只读，消费不在此处）。
+    ///
+    /// 默认实现 = "指纹不在 adk pending 中即报有决定"（decide 清 pending 推断）。
+    /// 本 store 的宽视图留内存（adk_pending/adk_decisions 为进程内 Tables）：集群
+    /// 决定在**非执行节点**回填时（WSL 第三轮差分实验实证），决定节点的
+    /// mirror_to_adk_view 反查不到执行节点的 pending 条目而空转——执行节点 pending
+    /// 残留，默认口径恒 false → 恢复轮永不重派 held call，静默按普通续轮跑
+    /// （deny 语义丢失，违反用户取消意图）。override 补窄表（共享 DB
+    /// approval_pending——集群态跨节点事实源）：pending 残留且同 call_id 决定行
+    /// 已写 → 跨节点已决，报 true 让框架重派 held call（工具重入经窄 take_decision
+    /// 消费决定——deny 结果随工具错误/FunctionResponse 到达模型，锚形态
+    /// tool_call_finished(isError:true)）。
+    ///
+    /// pending 不在沿默认 true：含原生 decide 清 pending 的同节点形态（镜像桥同步
+    /// 清 pending 同此）与纯窄形态（服务未装配不写宽 pending——goal 集成测试依赖
+    /// 恒 true）。governed 策略停靠形态（宽 pending 有、窄表无行——RequireApproval
+    /// 不经窄等待表）查无决定行 → false，与默认口径一致（零回归）。只读不消费：
+    /// 消费面在窄 take_decision（CAS 删行）与本节点消费侧收口。
+    async fn has_decision(
+        &self,
+        scope: &adk_core::ApprovalScope,
+        fingerprint: &str,
+    ) -> adk_core::Result<bool> {
+        let call_id = {
+            let t = self.inner.tables.lock().map_err(|_| adk_lock_err())?;
+            match t.adk_pending.get(&(scope.clone(), fingerprint.to_string())) {
+                Some(slot) => slot.request.function_call_id.clone(),
+                // pending 不在：默认口径（decide 清 pending / 纯窄形态）= 已决
+                None => return Ok(true),
+            }
+        };
+        let Some(call_id) = call_id else {
+            // 无停靠调用 id 的纯请求形态：无窄表事实源可查，按未决（held 等待）
+            return Ok(false);
+        };
+        // by_call 唯一约束全局唯一——寻址不带租户过滤（Task 2.1，与 take_decision 同款）
+        let decided = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::FunctionCallId.eq(call_id.as_str()))
+            .filter(db_entities::approval_pending::Column::DecisionJson.is_not_null())
+            .one(self.inner.db.conn())
+            .await
+            .map_err(db_err)
+            .map_err(adk_store_err)?;
+        Ok(decided.is_some())
     }
 
     /// ApprovalService 请求面：同 id 幂等创建，返回已存值。
