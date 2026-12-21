@@ -1,11 +1,21 @@
 //! bus：kv PubSub 封装——跨节点 SSE 事件转发（sticky 路由）与缓存/配置失效广播。
 //! 载荷 JSON：{"traceparent":"00-..","event":{..}}；W3C traceparent 注入/提取由 telemetry 编解码。
+//!
+//! 断线重订阅（HA H1-a）：kv-redis 的 PubSub 订阅是独占一次性连接，连接断则流终结。
+//! 本层 pump 循环把「流终结」从静默退出升级为退避重订同一 topic 续流（接收端关闭
+//! 才真正退出）——重订成功前断连窗口内发布的消息不补投（Redis pubsub 至多一次语义）。
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::time::Duration;
 use telemetry::traceparent::{self, TraceContext};
 use tokio::sync::mpsc;
 use util::{AppError, AppResult};
 use uuid::Uuid;
+
+/// 重订退避缺省档（指数翻倍）：初始 500ms、上限 10s——上游短暂抖动快速回连，
+/// 长时断链不空转打爆重订频率。
+const RECONNECT_INIT: Duration = Duration::from_millis(500);
+const RECONNECT_MAX: Duration = Duration::from_secs(10);
 
 pub const SESSION_TOPIC_PREFIX: &str = "session:";
 pub const INVALIDATION_TOPIC_PREFIX: &str = "invalidate:";
@@ -56,11 +66,27 @@ enum SsePayload {
 #[derive(Clone)]
 pub struct EventBus {
     ps: Arc<dyn kv_core::PubSub>,
+    /// 重订退避档（初始/上限）：缺省 500ms→10s；测试可经
+    /// [`EventBus::with_reconnect_backoff`] 调快。
+    reconnect_init: Duration,
+    reconnect_max: Duration,
 }
 
 impl EventBus {
     pub fn new(ps: Arc<dyn kv_core::PubSub>) -> Self {
-        Self { ps }
+        Self {
+            ps,
+            reconnect_init: RECONNECT_INIT,
+            reconnect_max: RECONNECT_MAX,
+        }
+    }
+
+    /// 重订退避档定制（装配/测试旋钮）：初始间隔与上限间隔。初始值同时是流终结
+    /// 后的第一拍延迟与每次成功送达后的复位值；上限封顶指数增长。
+    pub fn with_reconnect_backoff(mut self, init: Duration, max: Duration) -> Self {
+        self.reconnect_init = init;
+        self.reconnect_max = max;
+        self
     }
 
     /// 发布会话 SSE 事件到 topic `session:{id}`（执行节点与网关节点共用同一通道）。
@@ -78,26 +104,25 @@ impl EventBus {
     }
 
     /// 订领会话事件（跨节点转发：任意节点发布，本订阅者收到后下发本端 SSE 连接）。
+    /// 断线自动重订续流（H1-a；语义见 [`forward_loop`]）。
     pub async fn subscribe_session(
         &self,
         session_id: Uuid,
     ) -> AppResult<mpsc::Receiver<wire::SseEvent>> {
-        let mut raw = self.ps.subscribe(&session_topic(session_id)).await?; // Subscription(Stream<Message>)
+        let topic = session_topic(session_id);
         let (tx, rx) = mpsc::channel(256);
-        tokio::spawn(async move {
-            use futures::StreamExt;
-            while let Some(msg) = raw.next().await {
-                let Some(BusPayload {
-                    event: SsePayload::Event(ev),
-                    ..
-                }) = decode(&msg.payload)
-                else {
-                    continue;
-                };
-                if tx.send(*ev).await.is_err() {
-                    break; // SSE 连接已断，退出转发
-                }
-            }
+        // 首订失败上抛（建立期错误保持既有契约：调用方当场感知）；建立后的断线
+        // 由 pump 退避重订，不再静默终结
+        let first = self.ps.subscribe(&topic).await?;
+        self.spawn_forward(topic, first, tx, |msg| {
+            let Some(BusPayload {
+                event: SsePayload::Event(ev),
+                ..
+            }) = decode(&msg.payload)
+            else {
+                return None;
+            };
+            Some(*ev)
         });
         Ok(rx)
     }
@@ -118,22 +143,18 @@ impl EventBus {
         &self,
         tenant_id: Uuid,
     ) -> AppResult<mpsc::Receiver<Vec<String>>> {
-        let mut raw = self.ps.subscribe(&invalidation_topic(tenant_id)).await?; // Subscription(Stream<Message>)
+        let topic = invalidation_topic(tenant_id);
         let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(async move {
-            use futures::StreamExt;
-            while let Some(msg) = raw.next().await {
-                let Some(BusPayload {
-                    event: SsePayload::Keys(keys),
-                    ..
-                }) = decode(&msg.payload)
-                else {
-                    continue;
-                };
-                if tx.send(keys).await.is_err() {
-                    break;
-                }
-            }
+        let first = self.ps.subscribe(&topic).await?;
+        self.spawn_forward(topic, first, tx, |msg| {
+            let Some(BusPayload {
+                event: SsePayload::Keys(keys),
+                ..
+            }) = decode(&msg.payload)
+            else {
+                return None;
+            };
+            Some(keys)
         });
         Ok(rx)
     }
@@ -150,25 +171,98 @@ impl EventBus {
     }
 
     /// 订领团队工具集失效（TeamToolsetSource 装配期一次性启动）。
+    /// 订领团队工具集失效（TeamToolsetSource 装配期一次性启动；断线自动重订续流）。
     pub async fn subscribe_toolset_invalidation(&self) -> AppResult<mpsc::Receiver<Vec<String>>> {
-        let mut raw = self.ps.subscribe(&toolset_invalidation_topic()).await?; // Subscription(Stream<Message>)
+        let topic = toolset_invalidation_topic();
         let (tx, rx) = mpsc::channel(16);
-        tokio::spawn(async move {
-            use futures::StreamExt;
-            while let Some(msg) = raw.next().await {
-                let Some(BusPayload {
-                    event: SsePayload::Keys(keys),
-                    ..
-                }) = decode(&msg.payload)
-                else {
-                    continue;
-                };
-                if tx.send(keys).await.is_err() {
-                    break;
-                }
-            }
+        let first = self.ps.subscribe(&topic).await?;
+        self.spawn_forward(topic, first, tx, |msg| {
+            let Some(BusPayload {
+                event: SsePayload::Keys(keys),
+                ..
+            }) = decode(&msg.payload)
+            else {
+                return None;
+            };
+            Some(keys)
         });
         Ok(rx)
+    }
+
+    /// spawn 转发泵（断线重订）：首订流交泵接管，终结后按本实例退避档重订续流。
+    fn spawn_forward<T>(
+        &self,
+        topic: String,
+        first: kv_core::Subscription,
+        tx: mpsc::Sender<T>,
+        decode: impl FnMut(&kv_core::Message) -> Option<T> + Send + 'static,
+    ) where
+        T: Send + 'static,
+    {
+        tokio::spawn(forward_loop(
+            Arc::clone(&self.ps),
+            topic,
+            first,
+            tx,
+            decode,
+            self.reconnect_init,
+            self.reconnect_max,
+        ));
+    }
+}
+
+/// 订阅消费泵（H1-a 断线重订阅）：消费订阅流逐条解码下发；流终结（连接断/服务端
+/// 踢除）不是终点——接收端仍存活时按指数退避重订同一 topic 续流，退避在每次成功
+/// 送达与每次重订成功后复位。退出条件只有「接收端已关闭」（SSE 断开/订阅方释放）。
+///
+/// 已知语义边界：重订成功前断连窗口内发布的消息不补投（Redis pubsub 至多一次，
+/// 无持久化游标）——本件保证的是「恢复后续流」，不是零丢失。
+async fn forward_loop<T>(
+    ps: Arc<dyn kv_core::PubSub>,
+    topic: String,
+    mut sub: kv_core::Subscription,
+    tx: mpsc::Sender<T>,
+    mut decode: impl FnMut(&kv_core::Message) -> Option<T>,
+    reconnect_init: Duration,
+    reconnect_max: Duration,
+) {
+    use futures::StreamExt;
+    let mut backoff = reconnect_init;
+    loop {
+        while let Some(msg) = sub.next().await {
+            let Some(item) = decode(&msg) else {
+                continue;
+            };
+            if tx.send(item).await.is_err() {
+                return; // 接收端已释放（SSE 断开/订阅方关闭），退出不重订
+            }
+            backoff = reconnect_init; // 链路健康证据，退避复位
+        }
+        // 流终结：接收端若也已关闭，重订无意义，直接退出
+        if tx.is_closed() {
+            return;
+        }
+        tracing::warn!(
+            topic = %topic,
+            backoff_ms = backoff.as_millis() as u64,
+            "bus 订阅流终结（连接断开），退避后重订"
+        );
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(reconnect_max);
+        if tx.is_closed() {
+            return; // 退避期间接收端关闭
+        }
+        match ps.subscribe(&topic).await {
+            Ok(s) => {
+                sub = s;
+                backoff = reconnect_init;
+            }
+            Err(e) => {
+                // 重订失败保持退避节奏继续（下一轮 sleep 后再试；backoff 已在上
+                // 一拍翻倍）——订阅面故障与链路抖动同一退避路径收敛
+                tracing::warn!(topic = %topic, error = %e, "bus 重订失败，继续退避重试");
+            }
+        }
     }
 }
 

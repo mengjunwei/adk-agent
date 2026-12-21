@@ -91,6 +91,7 @@ async fn setup() -> AgentDeps {
             adk_core::InMemoryLeaseStore::new(),
         ))),
         approval_timeout: Duration::from_secs(30),
+        lease_ttl: Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
         window_slot: None,
         board: None,
         subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),

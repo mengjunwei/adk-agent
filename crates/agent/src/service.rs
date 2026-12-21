@@ -30,9 +30,6 @@ use crate::soft_finish::SoftFinishAgent;
 use crate::translate::{Outbound, plan, row_lifecycle, sse_of_error};
 use adk_session::SessionService as _;
 
-/// 会话互斥租约 TTL：单 run 上限 10 分钟（超时由 LeaseStore 过期抢占兜底）。
-const LEASE_TTL: Duration = Duration::from_secs(600);
-
 /// SSE 下发面（L4 http-api 实现；测试用 Vec 捕获）。
 #[async_trait::async_trait]
 pub trait EventSink: Send {
@@ -78,11 +75,12 @@ impl AgentService {
         input: RunInput,
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
-        // ① 会话互斥（跨进程租约；None = 已被占用 → 4002）
+        // ① 会话互斥（跨进程租约；None = 已被占用 → 4002）。TTL 来自装配注入
+        //（AgentDeps.lease_ttl ← [ha].session_lease_ttl_secs，缺省 600s）
         let mut guard = Some(
             self.deps()
                 .leases
-                .acquire(session_id, owner_user_id, LEASE_TTL)
+                .acquire(session_id, owner_user_id, self.deps().lease_ttl)
                 .await?
                 .ok_or_else(|| AppError::Conflict("会话已有活跃 run".into()))?,
         );

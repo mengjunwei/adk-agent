@@ -18,12 +18,13 @@
 //! 混合逻辑时钟，时钟同步是互斥正确性的部署前提）。
 //!
 //! 【TTL 两级语义声明（硬要求①）】同一会话键 `session:{session_id}` 上有两级租约：
-//! - assignment 行 TTL 30s（SessionRouter.ttl）：sticky 路由新鲜度/心跳窗口，接管
-//!   检测窗口 = TTL + 心跳间隔；
-//! - run guard TTL 600s（agent::service::LEASE_TTL）：单 run 互斥上限，run 进行中
-//!   未释放时 takeover 门①（lease acquire 仲裁）拒绝未过期 guard——**run 进行中
-//!   宕机的接管延迟上限实为 600s**（assignment 30s 只覆盖空闲会话场景）。两级 TTL
-//!   同 key 不同 owner 域（见下），互不覆盖语义、由 takeover 门①统一仲裁。
+//! - assignment 行 TTL（SessionRouter.ttl，`[ha].assignment_ttl_secs`，缺省 30s）：
+//!   sticky 路由新鲜度/心跳窗口，接管检测窗口 = TTL + 检测周期；
+//! - run guard TTL（AgentDeps.lease_ttl，`[ha].session_lease_ttl_secs`，缺省 600s）：
+//!   单 run 互斥上限，run 进行中未释放时 takeover 门①（lease acquire 仲裁）拒绝
+//!   未过期 guard——**run 进行中宕机的接管延迟上限实为该 TTL**（assignment TTL 只
+//!   覆盖空闲会话场景）。两级 TTL 同 key 不同 owner 域（见下），互不覆盖语义、由
+//!   takeover 门①统一仲裁。HA H1-b：两值均可经 [ha] 段调快（fencing epoch 兜底）。
 //!
 //! 【事件流交错已知限制声明（硬要求④）】分区假死复活场景：节点 A 分区期间被 B
 //! 接管（run guard 过期抢占 + run_interrupted 补写），A 复活后其存量 run 若仍在
@@ -124,14 +125,18 @@ pub async fn serve_cluster(
     // NodeScopedSessionLease（执行面）共用同一 StoreSessionLease——防重入门闩对
     // 两面同时生效，同 owner（节点 UUID）混合调用不再绕过守卫
     let lease_bridge = agent::StoreSessionLease::new(lease_store);
-    let session_router = Arc::new(cluster::SessionRouter::new(
-        Arc::clone(&db),
-        Arc::clone(&discovery) as Arc<dyn cluster::MembershipView>,
-        lease_bridge.clone(),
-        transcript,
-        self_addr.clone(),
-        self_node_uuid,
-    ));
+    let session_router = Arc::new(
+        cluster::SessionRouter::new(
+            Arc::clone(&db),
+            Arc::clone(&discovery) as Arc<dyn cluster::MembershipView>,
+            lease_bridge.clone(),
+            transcript,
+            self_addr.clone(),
+            self_node_uuid,
+        )
+        // assignment/租约 TTL（HA H1-b）：[ha].assignment_ttl_secs 注入（缺省 30s）
+        .with_ttl(Duration::from_secs(cfg.ha.assignment_ttl_secs)),
+    );
     let cluster_router = Arc::new(http_api::routing::ClusterRouter {
         router: Arc::clone(&session_router),
         self_node: self_addr.clone(),
@@ -150,7 +155,10 @@ pub async fn serve_cluster(
     }
     let stop_nodesync = shutdown_rx.clone();
     tokio::spawn(
-        cluster::NodeSync::new(Arc::clone(&discovery), Arc::clone(&db)).spawn_loop(stop_nodesync),
+        // nodes 表心跳同步间隔（HA H1-b）：[ha].node_sync_interval_secs 注入（缺省 5s）
+        cluster::NodeSync::new(Arc::clone(&discovery), Arc::clone(&db))
+            .with_interval(Duration::from_secs(cfg.ha.node_sync_interval_secs))
+            .spawn_loop(stop_nodesync),
     );
 
     // 7) Leader 周期任务：无注册项（audit TTL 归档已随软删机制退役——2026-12-20

@@ -312,6 +312,7 @@ pub fn mock_agent_echo(
         approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
         leases,
         approval_timeout: std::time::Duration::from_secs(30),
+        lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
         window_slot: None,
         board: None,
         // 无人值守 run store（Task 5）：http-api 测试为 attended 路径，恒 None
@@ -365,6 +366,7 @@ pub fn mock_agent_with_tools(
         approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
         leases,
         approval_timeout: std::time::Duration::from_secs(30),
+        lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
         window_slot: None,
         board: None,
         // 无人值守 run store：http-api 测试为 attended 路径，恒 None

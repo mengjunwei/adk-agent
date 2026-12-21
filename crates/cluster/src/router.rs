@@ -80,6 +80,19 @@ impl SessionRouter {
         }
     }
 
+    /// assignment/租约 TTL 覆盖（HA H1-b 接管加速）：`[ha].assignment_ttl_secs`
+    /// 换算注入——集群部署可调快（缺省 30s 保守值不变）。接管检测窗口 =
+    /// TTL + 检测周期；fencing epoch 保证任意激进缩短后旧主苏醒也写不进状态。
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    /// 当前 TTL（测试断言/观测面）。
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
     async fn row(
         &self,
         session_id: Uuid,

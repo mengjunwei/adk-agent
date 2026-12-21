@@ -196,6 +196,12 @@ pub struct AgentDeps {
     pub leases: Arc<dyn SessionLease>,
     /// 审批等待超时
     pub approval_timeout: Duration,
+    /// attended run 会话互斥租约 TTL（HA H1-b 可配置化：`[ha].session_lease_ttl_secs`
+    /// 换算注入，缺省 600s）。语义 = **单 run 互斥上限**——run 时长超过 TTL 后租约
+    /// 过期，他节点可对同会话发起新 run；panic 路径无法 async 释放的残留 guard 亦靠
+    /// 它过期自愈。集群部署调快（如 120）即缩短「run 进行中宕机」的接管检测窗口
+    /// （takeover 门① 以未过期 guard 仲裁，fencing epoch 保安全）。
+    pub lease_ttl: Duration,
     /// 动态窗口槽（best-practices §3.6）：assemble 写、get_context_remaining 读；
     /// None=未接线（工具不注册、预压缩退化为纯字符估算）
     pub window_slot: Option<crate::window::SharedWindowSlot>,

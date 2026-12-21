@@ -583,6 +583,9 @@ pub(crate) async fn build_domain_services(
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
         leases,
         approval_timeout: std::time::Duration::from_secs(120),
+        // 会话互斥租约 TTL（HA H1-b）：[ha].session_lease_ttl_secs 注入（缺省 600s
+        // = 历史行为；集群部署可调快缩短接管检测窗口）
+        lease_ttl: std::time::Duration::from_secs(cfg.ha.session_lease_ttl_secs),
         // 动态窗口槽 clone 共享（goal 生产 runner 工厂经 DomainServices 同槽写入）
         window_slot: Some(window_slot.clone()),
         // board 域（二期 P4）：cfg.board.enabled 总开关——开则板工具/run 前注入全启
@@ -5259,6 +5262,7 @@ mod tests {
                 adk_core::InMemoryLeaseStore::new(),
             ))),
             approval_timeout: std::time::Duration::from_secs(30),
+            lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
             window_slot: None,
             board: None,
             durable_runs: None,
