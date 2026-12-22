@@ -191,6 +191,8 @@ async fn serve_solo(
                 registry: Arc::clone(&state.runs),
                 bus: ds.bus.clone(),
                 db: Arc::clone(&db),
+                // R3 EXHAUST sweep 补终态行写面（与在线 run 同一实例）
+                transcript: state.transcript.clone(),
                 // solo 无 sticky 路由面（字段随 cluster feature 门控）
                 #[cfg(feature = "cluster")]
                 session_router: None,

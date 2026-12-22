@@ -285,6 +285,8 @@ pub async fn serve_cluster(
                 registry: Arc::clone(&state.runs),
                 bus: ds.bus.clone(),
                 db: Arc::clone(&db),
+                // R3 EXHAUST sweep 补终态行写面（与在线 run 同一实例）
+                transcript: state.transcript.clone(),
                 session_router: Some(Arc::clone(&session_router)),
             },
             backlog,
@@ -1024,6 +1026,71 @@ mod tests {
         assert!(
             g2.generation > g1_generation,
             "fencing generation 单调不回退"
+        );
+    }
+
+    /// R4/F-5 返工面组合回归锁：「NodeScoped 覆写 × 续租凭据」。acquire 的发起
+    /// 用户入参被节点 UUID 覆写后，执行期续租必须以**返回 guard 自带三元组**
+    /// （owner=节点 UUID）为凭据：用发起用户凭据续租，RENEW WHERE owner 失配
+    /// 零命中恒 Ok(false)（4f28c59 返工前缺陷形态——集群分支所有 run 的 guard
+    /// 在首个 TTL 过后失联退出，防双跑退化回 F-5 修复前形态；solo 形态
+    /// owner==凭据的单测全绿不显形）。guard.owner 凭据续租则跨越 3×TTL 存活。
+    #[tokio::test]
+    async fn node_scoped_renewal_requires_guard_owner_credentials_across_three_ttls() {
+        let store = lease_bridge();
+        let node_uuid = Uuid::now_v7();
+        let lease = NodeScopedSessionLease {
+            store: store.clone(),
+            node_uuid,
+        };
+        let session = Uuid::now_v7();
+        let user = Uuid::now_v7();
+        let ttl = Duration::from_millis(200);
+        let guard = lease
+            .acquire(session, user, ttl)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("空闲会话 acquire 必须成功"));
+        assert_eq!(
+            guard.owner, node_uuid,
+            "组合前提：NodeScoped 覆写使 guard.owner=节点 UUID（≠发起用户）"
+        );
+
+        // 缺陷形态臂：发起用户凭据续租必失联（owner=节点 UUID 行上 WHERE
+        // owner=user 零命中 → stale → Ok(false)）
+        let user_creds = agent::SessionLeaseGuard {
+            session_id: session,
+            owner: user,
+            generation: guard.generation,
+        };
+        let renewed = lease
+            .renew(&user_creds, ttl)
+            .await
+            .unwrap_or_else(|e| panic!("续租存储错误：{e}"));
+        assert!(
+            !renewed,
+            "发起用户凭据续租必须失联（组合缺陷形态锁——4f28c59 返工面）"
+        );
+
+        // 存活臂：guard 自带三元组续租跨越 3×TTL（续租量子 ttl/2 恒在租约窗内
+        //——与 spawn_guard_renewal 的 ttl/3 同方向；框架 RENEW 无过期校验，
+        // 略有调度抖动不断言脆裂）。3×TTL 后 guard 仍持有。
+        let deadline = std::time::Instant::now() + 3 * ttl;
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(ttl / 2).await;
+            let renewed = lease
+                .renew(&guard, ttl)
+                .await
+                .unwrap_or_else(|e| panic!("续租存储错误：{e}"));
+            assert!(
+                renewed,
+                "guard.owner 凭据续租必须命中（NodeScoped 覆写×guard 凭据组合形态）"
+            );
+        }
+        assert!(
+            lease.is_held(session).await,
+            "3×TTL 后 guard 必须仍存活（互斥域本义——凭据失配则此处必过期）"
         );
     }
 
