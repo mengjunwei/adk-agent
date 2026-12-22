@@ -1324,6 +1324,15 @@ impl AgentService {
                 }
             }
         });
+        // ①' claim 租约心跳前置（O4，R3 同族收口）：resume_run 的 claim 已在
+        //    resume_one 发生（租约 ttl 起算）——guard 持有等待期由 hold_until_
+        //    guard_release 续租，但**装配窗无续租**：assemble 可含模型解析/上
+        //    下文装配秒级-更长耗时，超 ttl 即租约过期，他节点恢复面可再 claim
+        //   （attempt+1；attempt=max 的行随后被框架 EXHAUST 静默判死）。心跳
+        //    先于 assemble spawn 覆盖装配窗（在线 run ②' begin 后立即 spawn
+        //    同口径——在线路径本就无此窗）；装配失败路径显式 stop（防 stale
+        //    噪音退出）。
+        let heartbeat = durable.spawn_heartbeat(&claimed);
         // ② 装配（在线同构路径；失败=判死不留复活面——恢复装配失败重试大概率
         //    同因复败，retryable:false 防续跑循环）
         let asm = match self
@@ -1339,6 +1348,7 @@ impl AgentService {
         {
             Ok(a) => a,
             Err(e) => {
+                heartbeat.stop();
                 if let Some(g) = guard.take() {
                     let _ = self.deps().leases.release(g).await;
                 }
@@ -1356,15 +1366,14 @@ impl AgentService {
                 return Err(e);
             }
         };
-        // ③ 进展前 checkpoint + runtime 登记（cancel 面寻址）+ 心跳（claim 租约
-        //    续期——续跑时长可能超 ttl/3）
+        // ③ 进展前 checkpoint + runtime 登记（cancel 面寻址）。心跳已于 ①'
+        //    前置 spawn（O4：覆盖装配窗——claim 租约续期，续跑时长可能超 ttl/3）
         durable
             .checkpoint_session(&claimed, session_id, &input.run_id)
             .await;
         self.runtimes().with_mut(session_id, |rt| {
             rt.attended_run_id = Some(claimed.record.run_id.clone())
         });
-        let heartbeat = durable.spawn_heartbeat(&claimed);
         // ③' guard 执行期续租（F-5，在线 run ②'' 同款——owner 取 guard 自带
         //    凭据，集群节点身份覆写下才不会续租恒 stale；Drop 兜底覆盖 ④
         //    identity_of 的 `?` 提前退出路径）

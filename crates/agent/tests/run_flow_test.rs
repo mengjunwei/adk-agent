@@ -2385,6 +2385,69 @@ async fn cancel_marks_durable_row_when_local_runtime_missed() {
     );
 }
 
+/// F-8 回归锁：enqueue↔claim↔cancel 三方毫秒竞态——用户 cancel（M-3 补落路径）
+/// 可把仍 Queued 的行直接转 Cancelled 终态（框架 request_cancel 对 Queued 即
+/// 终态化），begin 的 claim 排空随之得 Ok(None)。修复前降级放行 = 已取消 run
+/// 在本节点照常执行（心跳对终态行恒错误、lost 旗标永不置位——取消丢失）；
+/// 修复后降级段回读行态再判，Cancelled 必须中止本地执行（Err 上抛）。
+#[tokio::test]
+async fn begin_aborts_when_durable_row_cancelled_in_enqueue_claim_window() {
+    let store: Arc<dyn adk_core::DurableRunStore> =
+        Arc::new(adk_core::run_store::InMemoryRunStore::new());
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+
+    // 竞态前置：同幂等键（业务 run_id）的行已 enqueue 且被 cancel 直转终态
+    let input = run_input("run-f8", "你好");
+    let new_run = adk_core::run_store::NewRun::new(
+        agent::ATTENDED_QUEUE,
+        tenant.to_string(),
+        owner.to_string(),
+        "root",
+        serde_json::json!({ "run_id": input.run_id, "messages": input.messages }),
+    )
+    .with_session_id(session.to_string())
+    .with_idempotency_key(input.run_id.clone());
+    let seeded = store
+        .enqueue(new_run)
+        .await
+        .unwrap_or_else(|e| panic!("种子 enqueue 失败：{} {}", e.code, e.message));
+    let seeded = seeded
+        .record()
+        .unwrap_or_else(|| panic!("种子行必须 Created"))
+        .clone();
+    store
+        .request_cancel(&seeded.run_id)
+        .await
+        .unwrap_or_else(|e| panic!("种子行 cancel 失败：{} {}", e.code, e.message));
+
+    // begin（同幂等键）→ enqueue 命中 Existing（Cancelled 行）→ claim 排空得
+    // None → 降级段回读行态：修复前此处 Ok(None) 放行，修复后 Err 中止
+    let durable =
+        agent::AttendedDurable::without_backlog(store.clone(), "node-a", Duration::from_secs(60));
+    let res = durable.begin(tenant, owner, session, &input).await;
+    let err = match res {
+        Ok(_) => panic!("行已取消时 begin 必须 Err 中止本地执行（F-8 竞态取消丢失锁）"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, util::AppError::Conflict(_)),
+        "中止错误归 Conflict（会话冲突段），实际：{err:?}"
+    );
+    // 行保持 Cancelled 终态（未被复活为非终态孤儿）
+    let record = store
+        .get(&seeded.run_id)
+        .await
+        .unwrap_or_else(|e| panic!("durable get 失败：{} {}", e.code, e.message))
+        .unwrap_or_else(|| panic!("行必须存在"));
+    assert_eq!(
+        record.state,
+        adk_core::run_store::RunState::Cancelled,
+        "已取消行必须保持终态"
+    );
+}
+
 /// m4 回归锁：带未答工具调用的接管续跑**零二次执行**——崩溃残留形态（model
 /// function_call 事件已落库、无 function_response）：resume_run 经
 /// recover_unanswered_calls 以 outcome_unknown 补答后直接收尾，工具执行计数

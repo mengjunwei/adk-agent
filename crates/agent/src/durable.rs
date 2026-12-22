@@ -196,6 +196,41 @@ impl AttendedDurable {
                     // 之间抢走本 run（单赢家 claim）。本请求降级放行（内存簿
                     // 记）；被抢 run 由抢得方按恢复语义续跑，自洽。
                     //
+                    // F-8（enqueue↔claim↔cancel 三方毫秒竞态收口）——回读必须
+                    // 先于下面的 M-2 request_cancel（否则读到的是自己随后落的
+                    // 收敛标记，恒 Cancelled 误判）：窗口内用户 cancel（cancel
+                    // 面 M-3 补落路径）可把仍 Queued 的行直接转 Cancelled 终态
+                    //（框架 request_cancel 对 Queued 即终态化），本 claim 排空
+                    // 随之得 None——降级放行会让已取消的 run 在本节点照常执行
+                    //（心跳对终态行恒错误、lost 旗标永不置位，取消丢失）。
+                    // 回读见 Cancelled = 用户意图已落库，中止本地执行上抛 Err
+                    //（run ②' 释放 guard 终止；此刻 run 尚未可见——零帧零行，
+                    // 无需补终态）。Running（他节点抢得）维持既有降级语义：抢
+                    // 得方心跳消费取消旗标协作收流。回读失败维持放行（与
+                    // enqueue 降级同 fail-open 口径）。
+                    match self.store.get(&durable_run_id).await {
+                        Ok(Some(record))
+                            if record.state == adk_core::run_store::RunState::Cancelled =>
+                        {
+                            tracing::info!(
+                                session_id = %session_id,
+                                durable_run_id = %durable_run_id,
+                                "attended durable 行已取消（enqueue↔claim 窗用户 cancel 直转终态），中止本地执行（F-8）"
+                            );
+                            return Err(AppError::Conflict(
+                                "run 已取消（durable 行终态），本地执行中止".into(),
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                durable_run_id = %durable_run_id,
+                                error = %e.message,
+                                "降级回读行态失败（维持内存簿记放行）"
+                            );
+                        }
+                    }
+                    //
                     // 孤儿行收敛（评审 M-2）：落 request_cancel 标记——抢得方
                     // 心跳见旗标即协作取消；行若仍 Queued 则直接转 Cancelled
                     // 终态。降级必须等价「不持久」：不留非终态孤儿占并发键
