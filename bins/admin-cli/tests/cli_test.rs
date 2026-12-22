@@ -3,7 +3,7 @@
 //! 每连接独立，db-core 读写双池会拿到空库（镜像 mcp-admin/session_test 夹具口径）。
 //! 风格约束：测试体内禁 unwrap()/expect()——错误一律 unwrap_or_else(|e| panic!("...: {e}")) 透出。
 use admin_cli::run_bootstrap;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 async fn db() -> db_core::Database {
@@ -156,6 +156,104 @@ async fn user_add_and_list() {
         .await
         .unwrap_or_else(|e| panic!("user_list 失败: {e}"));
     assert!(names.iter().any(|u| u.contains("bob")));
+}
+
+/// 迁移后 schema 下 user add 全链回归锁（P3 退役列工单 ③；E2E 部署 5002 实锤面）：
+/// 全量迁移链后的临时库上 bootstrap + user add 成功、字段落位（users 行七列逐列
+/// 核对 + team_members 派生成员行），并核定退役列集合（迁移 18 五退役列不在：
+/// users.deleted_at/deleted_username、tenants/projects/sessions.archived_at；
+/// teams.archived_at 保留例外在位；users 表列集恰为迁移后七列真值）。user add
+/// 链上任何退役列写入/读取引用在此现形为 5002；部署侧同形故障判定锚见
+/// authn_test::login_chain_on_populated_migrated_database（二进制版本偏斜——
+/// stale 树构建，「构建产物 strings 含 deleted_username 即 stale」核查重建）。
+#[tokio::test]
+async fn user_add_full_chain_on_migrated_schema() {
+    set_env("ADK_MASTER_KEY", &"0102".repeat(16));
+    let db = db().await;
+    run_bootstrap(&db, "admin", "pw123456")
+        .await
+        .unwrap_or_else(|e| panic!("bootstrap 失败: {e}"));
+    // user add 全链（users insert + 首租户默认团队派生成员挂载）
+    let id = admin_cli::user_add(&db, "bob", "pw654321", "Bob")
+        .await
+        .unwrap_or_else(|e| panic!("user_add 失败（退役列引用即在此 5002 现形）: {e}"));
+    // 字段落位：users 行七列逐列核对
+    let row = db_entities::users::Entity::find_by_id(id)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 users 行失败: {e}"))
+        .unwrap_or_else(|| panic!("users 行缺失"));
+    assert_eq!(row.username.as_deref(), Some("bob"), "username 落位");
+    assert_eq!(row.display_name, "Bob", "display_name 落位");
+    assert!(!row.is_platform_admin, "普通用户非平台管理员");
+    assert!(row.disabled_at.is_none(), "在役账号未停用");
+    assert!(
+        util_crypto::password::verify_password(&row.password_hash, "pw654321").unwrap_or(false),
+        "口令哈希落位可验"
+    );
+    // 派生成员行落位（add_team_member 半链——基础角色 team_member）
+    let member = db_entities::team_members::Entity::find()
+        .filter(db_entities::team_members::Column::UserId.eq(id))
+        .all(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 team_members 失败: {e}"));
+    assert_eq!(member.len(), 1, "新用户恰一条默认团队成员行: {member:?}");
+    // 退役列集合核定（迁移链终态真值）：五退役列不在 + teams.archived_at 保留例外
+    for (table, col) in [
+        ("users", "deleted_at"),
+        ("users", "deleted_username"),
+        ("tenants", "archived_at"),
+        ("projects", "archived_at"),
+        ("sessions", "archived_at"),
+    ] {
+        assert!(
+            !has_col(&db, table, col).await,
+            "退役列不得在迁移后 schema 出现：{table}.{col}"
+        );
+    }
+    assert!(
+        has_col(&db, "teams", "archived_at").await,
+        "teams.archived_at 为保留例外（归档/恢复特性），必须在位"
+    );
+    // users 表列集恰为迁移后七列真值（多列/少列均偏斜）
+    let mut got = table_cols(&db, "users").await;
+    got.sort();
+    let mut want: Vec<String> = [
+        "id",
+        "username",
+        "password_hash",
+        "display_name",
+        "is_platform_admin",
+        "created_at",
+        "disabled_at",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    want.sort();
+    assert_eq!(
+        got, want,
+        "users 表列集 = 迁移后 schema 真值（无退役列残留）"
+    );
+}
+
+/// 列在位探测（pragma_table_info，镜像 db-migration 硬删迁移测试助手）。
+async fn has_col(db: &db_core::Database, table: &str, col: &str) -> bool {
+    table_cols(db, table).await.iter().any(|c| c == col)
+}
+
+/// 表全列名（pragma_table_info 有序行）。
+async fn table_cols(db: &db_core::Database, table: &str) -> Vec<String> {
+    db.conn()
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            format!("SELECT name FROM pragma_table_info('{table}')"),
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("列探测失败 {table}: {e}"))
+        .iter()
+        .filter_map(|r| r.try_get_by_index::<String>(0).ok())
+        .collect()
 }
 
 /// plan Task 4.5：全新库单事务原子引导——首账号（平台管理员）+ default 租户 +
