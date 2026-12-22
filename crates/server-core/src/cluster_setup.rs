@@ -285,6 +285,8 @@ pub async fn serve_cluster(
                 registry: Arc::clone(&state.runs),
                 bus: ds.bus.clone(),
                 db: Arc::clone(&db),
+                // R3 EXHAUST sweep 补终态行写面（与在线 run 同一实例）
+                transcript: state.transcript.clone(),
                 session_router: Some(Arc::clone(&session_router)),
             },
             backlog,
