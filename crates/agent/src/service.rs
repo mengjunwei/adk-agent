@@ -51,6 +51,32 @@ enum PumpOutcome {
     Failed { err: AppError, notified: bool },
 }
 
+/// guard 续租任务句柄（F-5 修复）：run/resume 执行期按 ttl/3 周期对会话 guard
+/// 续租——互斥域本义恢复（run 时长不再受 guard TTL 硬上限，单 run 上限由
+/// runLimits/迭代上限承担），宕机/panic 残留 guard 仍靠 TTL 过期自愈（续租
+/// 任务随 run 消亡）。正常收尾显式 `stop`（先停续租再释放 guard，防「释放后
+/// 续租」噪声）；run 任务 panic/提前 `?` 退出时 Drop 兜底 cancel——续租不得与
+/// 死 run 脱钩（否则 panic 残留续租把 guard 永久续命，TTL 自愈失效、会话
+/// 死锁 4002）。
+pub struct LeaseRenewal {
+    stop: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl LeaseRenewal {
+    /// 停止续租任务（run/resume 收尾必调）。
+    pub fn stop(&mut self) {
+        if let Some(t) = self.stop.take() {
+            t.cancel();
+        }
+    }
+}
+
+impl Drop for LeaseRenewal {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// 装配产物：RunStarted 之前的全部构件一次性产出（AgentBuildContext 不可 Clone，
 /// 模型/压缩档在 assemble 内按需构造两份；流消费段直接消费，不再有可失败步骤）。
 struct Assembled {
@@ -122,6 +148,16 @@ impl AgentService {
             None => None,
         };
 
+        // ②'' guard 执行期续租（F-5）：run 时长不再受 guard TTL 硬上限（互斥域
+        //    本义恢复——runLimits 承担上限）；panic/提前退出由 LeaseRenewal Drop
+        //    兜底取消——续租不与死 run 脱钩（否则 panic 残留续租使 TTL 自愈失效、
+        //    会话死锁 4002）。owner 取 guard 自带凭据（集群 NodeScopedSessionLease
+        //    以节点 UUID 覆写 acquire 的 owner 入参——凭据 owner 才是真实持有者，
+        //    用 owner_user_id 会在集群下续租恒 stale）。
+        let mut renewal = guard
+            .as_ref()
+            .map(|g| self.spawn_guard_renewal(session_id, g.owner, g.generation));
+
         // ③ 主体（resolve/装配/流消费/收尾）。guard 以 Option 外置、run_locked 借用：
         //    装配期任何 `?` 提前返回时 guard 仍在 Option 里，④ 统一释放（审查 C2：
         //    按值 move 进 run_locked 会在 runtime 插入前泄漏租约，同会话后续 run 全 4002）
@@ -137,8 +173,12 @@ impl AgentService {
                 sink,
             )
             .await;
-        // ④ 统一清理（红线 1）：guard 未被取走 = 未走到 runtime 登记（装配失败）→ 就地
-        //    释放；已被取走 = 随 runtime 条目持有 → remove 后释放
+        // ④ 统一清理（红线 1）：先停 guard 续租（F-5——释放后续租会产生 stale
+        //    噪声）；guard 未被取走 = 未走到 runtime 登记（装配失败）→ 就地释放；
+        //    已被取走 = 随 runtime 条目持有 → remove 后释放
+        if let Some(r) = renewal.as_mut() {
+            r.stop();
+        }
         if let Some(g) = guard.take() {
             let _ = self.deps().leases.release(g).await;
         } else if let Some(g) = self.runtimes().remove(session_id).and_then(|rt| rt.lease) {
@@ -281,6 +321,12 @@ impl AgentService {
                     .await;
             }
         }
+        // ⑥'' 心跳 lost 旗标消费 watcher（F-3）：cancel_requested（跨节点取消）
+        // 或 stale epoch（租约被他节点接管）时本地 interrupt 收流——跨节点取消对
+        // 存活 run 生效，本节点不再把已取消/已易主的 run 跑完。
+        let lost_watcher = attended
+            .as_ref()
+            .map(|a| self.spawn_lost_watcher(session_id, &a.heartbeat));
 
         // ⑧ 流式消费 + 翻译下发（拆构装配产物：identity 借用与 user_content move 并存）
         let Assembled {
@@ -334,6 +380,9 @@ impl AgentService {
                 run_started_at,
             )
             .await;
+        if let Some(w) = &lost_watcher {
+            w.cancel();
+        }
 
         // ⑨ 收尾事件（每个终止形态只发一次终态 SSE）。
         // cancel() 已命中时即使流干净结束（adk 取消检查点静默 return）也按中断收尾。
@@ -346,8 +395,14 @@ impl AgentService {
         // Failed{retryable:false}（恢复面不复活已报错的 run）/ 挂起·中断·取消→
         // Cancelled（等待连续性由审批域表承载——resume run 是全新 durable run）。
         // 心跳随 settle 停止；fencing 拒绝（stale epoch）只 warn 不覆盖新主。
+        // F-3：心跳 lost（cancel_requested/stale）即使本地 interrupt 未及收流
+        //（pump 收尾的毫秒窗），durable 侧也按取消收口——框架 finish 的 Completed
+        // 分支不受 cancel_requested 影响，必须此处显式归 Cancelled（否则跨节点
+        // 取消下 run 照常跑完且 durable 以 Completed 收口，用户拿 4101 回执但
+        // 计费已完整发生）。
+        let hb_lost = attended.as_ref().is_some_and(|a| a.heartbeat.lost());
         if let (Some(a), Some(durable)) = (&attended, self.deps().attended_runs.as_deref()) {
-            let durable_outcome = match (&outcome, was_cancelled) {
+            let durable_outcome = match (&outcome, was_cancelled || hb_lost) {
                 (PumpOutcome::Completed, false) => adk_core::run_store::RunOutcome::Completed(
                     serde_json::json!({ "run_id": input.run_id }),
                 ),
@@ -1098,6 +1153,116 @@ impl AgentService {
         Ok(fired)
     }
 
+    /// guard 执行期续租任务（F-5 修复）：按 lease_ttl/3 周期 renew 会话 guard
+    /// ——「互斥域」本义恢复，run 时长不再受 guard TTL 硬上限（上限由
+    /// runLimits 承担）；他节点 takeover 门① 在 run 进行中恒被未过期 guard
+    /// 拒绝（原地消除 F-5 的「guard TTL 过后 60s durable 心跳成防双跑唯一
+    /// 防线」退化——执行节点存活期间 guard 恒新鲜）。stale（已释放/易主）即
+    /// 退出——互斥域已让渡，跑面安全网为 durable fencing 与心跳 stale 检测；
+    /// 存储故障下拍重试（ttl 头寸覆盖数拍）。pub 供集成测试消费（生产由
+    /// run/resume_run 内部接线）。
+    pub fn spawn_guard_renewal(
+        &self,
+        session_id: Uuid,
+        owner: Uuid,
+        generation: i64,
+    ) -> LeaseRenewal {
+        let ttl = self.deps().lease_ttl;
+        let interval = (ttl / 3).max(Duration::from_millis(50));
+        let leases = Arc::clone(&self.deps().leases);
+        let creds = crate::deps::SessionLeaseGuard {
+            session_id,
+            owner,
+            generation,
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        let stop = token.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // interval 首拍立即返回，跳过
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = ticker.tick() => match leases.renew(&creds, ttl).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                session = %session_id,
+                                "guard 续租失联（已释放/易主）——互斥域让渡；跑面安全网为 durable fencing 与心跳 stale 检测"
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            // 瞬时存储错误：ttl 头寸覆盖数拍，下拍重试
+                            tracing::warn!(session = %session_id, error = %e, "guard 续租失败（下拍重试）");
+                        }
+                    }
+                }
+            }
+        });
+        LeaseRenewal { stop: Some(token) }
+    }
+
+    /// 心跳 lost 旗标消费 watcher（F-3 修复）：`cancel_requested`（跨节点取消经
+    /// request_cancel 落库——307 未送达/客户端不跟随的形态）或 stale epoch（租约
+    /// 被他节点接管）时本地 interrupt 收流——跨节点取消对存活 run 生效，本节点
+    /// 不再把已取消/已易主的 run 跑完。100ms 轮询（AtomicBool 读，成本可忽略）；
+    /// 端到端生效延迟 = 心跳见旗标（≤ttl/3）+ 本轮询。语义同 cancel() 内联段
+    ///（dashmap 锁内判定 + interrupt），但不落 request_cancel（stale 形态该写会
+    /// 污染新主的行——取消语义只属于用户面）。run 收尾显式 cancel；带
+    /// lease_ttl+60s 生存上限（run 任务 panic 残留时自灭，不永久轮询）。
+    fn spawn_lost_watcher(
+        &self,
+        session_id: Uuid,
+        heartbeat: &crate::durable::HeartbeatHandle,
+    ) -> tokio_util::sync::CancellationToken {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task_stop = stop.clone();
+        let lost = heartbeat.lost_flag();
+        let runtimes = self.runtime_table();
+        let lifetime_cap = self.deps().lease_ttl + Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = task_stop.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if !lost.load(std::sync::atomic::Ordering::SeqCst) {
+                            continue;
+                        }
+                        let fired = runtimes
+                            .with_mut(session_id, |rt| {
+                                if !rt.is_busy() || rt.cancelled {
+                                    return false;
+                                }
+                                if rt.runner.interrupt(&session_id.to_string()) {
+                                    rt.cancelled = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        // 命中即收流退出；runtime 已撤（run 收尾清场）亦退出；
+                        // interrupt 未命中（竞态毫秒窗）下拍重试直至生存上限
+                        if fired || runtimes.get(session_id).is_none() {
+                            return;
+                        }
+                        if started.elapsed() >= lifetime_cap {
+                            tracing::warn!(
+                                session = %session_id,
+                                "lost watcher 生存上限到期退出（run 任务异常残留形态）"
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        stop
+    }
+
     /// 接管续跑（HA H2，恢复 worker 消费面）：已 claim 的 attended durable run
     /// 在本节点恢复执行——guard acquire（takeover 门①正式仲裁）→ 装配 → 框架
     /// 恢复语义（`recover_unanswered_calls` 从 ActionLedger 补答中断 worker 留下
@@ -1107,8 +1272,11 @@ impl AgentService {
     /// 连接与重连客户端都能收到——客户端无感迁移）。
     ///
     /// 前置：调用方已完成本地注册表登记与 durable claim（单赢家 fencing）。
-    /// guard 残留冲突返回 Conflict（调用方放弃本次，guard 过期后重试——claim
-    /// 未 finish，attempt 不烧）。
+    /// guard 冲突（F-2 TOCTOU 窗：hold 观测 is_held=false 与 acquire 之间被周期
+    /// 接管扫描短暂持有）**不放弃 claim**——内部回 `hold_until_guard_release`
+    /// （claim 心跳续租，零增量 attempt）直至可抢；等待超限显式收口 Cancelled
+    /// （F-1：裸放弃会被框架 claim 的 EXHAUST 分支静默判死——attempt≥
+    /// max_attempts 的过期租约行直接转 Failed 终态，无 SSE 无终态行无日志）。
     #[allow(clippy::too_many_arguments)]
     pub async fn resume_run(
         &self,
@@ -1121,14 +1289,41 @@ impl AgentService {
         input: &RunInput,
         sink: &mut dyn EventSink,
     ) -> AppResult<()> {
-        // ① 会话互斥 guard（与在线 run 同域同 TTL——[ha].session_lease_ttl_secs）
-        let mut guard = Some(
-            self.deps()
+        // ① 会话互斥 guard（与在线 run 同域同 TTL——[ha].session_lease_ttl_secs）。
+        // 冲突（None）回持有等待重试——见方法文档（F-1/F-2 收口：裸放弃会在
+        // attempt≥max 时被框架 EXHAUST 静默判死）。
+        let mut guard = Some(loop {
+            match self
+                .deps()
                 .leases
                 .acquire(session_id, owner_user_id, self.deps().lease_ttl)
                 .await?
-                .ok_or_else(|| AppError::Conflict("会话 guard 仍被持有（旧节点残留）".into()))?,
-        );
+            {
+                Some(g) => break g,
+                None => {
+                    tracing::info!(
+                        session = %session_id,
+                        durable_run_id = %claimed.record.run_id,
+                        "guard 冲突（接管扫描窗/活跃持有），回持有等待（claim 心跳续租零 attempt 损耗）"
+                    );
+                    if !durable
+                        .hold_until_guard_release(
+                            self.deps().leases.as_ref(),
+                            &claimed,
+                            session_id,
+                            self.deps().lease_ttl + Duration::from_secs(60),
+                        )
+                        .await
+                    {
+                        // 等待超限：claim 已被 hold_until_guard_release 收口
+                        // Cancelled（显式终态，F-1）——本节点退出续跑。
+                        return Err(AppError::Conflict(
+                            "会话 guard 长持不放，durable 行已收口 Cancelled".into(),
+                        ));
+                    }
+                }
+            }
+        });
         // ② 装配（在线同构路径；失败=判死不留复活面——恢复装配失败重试大概率
         //    同因复败，retryable:false 防续跑循环）
         let asm = match self
@@ -1170,6 +1365,12 @@ impl AgentService {
             rt.attended_run_id = Some(claimed.record.run_id.clone())
         });
         let heartbeat = durable.spawn_heartbeat(&claimed);
+        // ③' guard 执行期续租（F-5，在线 run ②'' 同款——owner 取 guard 自带
+        //    凭据，集群节点身份覆写下才不会续租恒 stale；Drop 兜底覆盖 ④
+        //    identity_of 的 `?` 提前退出路径）
+        let mut renewal = guard
+            .as_ref()
+            .map(|g| self.spawn_guard_renewal(session_id, g.owner, g.generation));
         // ④ 框架恢复语义：补答未答工具调用（开始无结果答 outcome_unknown、已完
         //    成答账本记录——零二次执行）。补答失败不阻断（以空补答续跑，模型侧
         //    感知未知结果）。
@@ -1192,21 +1393,65 @@ impl AgentService {
                 );
             }
         }
-        // ⑤ 空 user turn 续跑（不发用户消息；模型见完整历史含补答结果）
+        // ⑤ 续跑 turn 构造。F-4：D0/D1 崩溃窗（enqueue→claim→装配→pump 首拍，
+        // 含 precompact 可达秒级）用户行尚未落库——空 turn 续跑会让模型永远看
+        // 不到用户消息（对空气作答、transcript 无该行）。检测：durable 行入队
+        // 时刻起会话事件无 user 行 = 用户行未落 → 从复原的 input.messages 补发
+        // 用户 turn（Runner 随 pump 正常落行，模型上下文与回放双面恢复）；有
+        // user 行（D2 执行中接管形态）→ 空 turn 续跑不变。会话读取失败按未落
+        // 处理（缺失是主缺陷，重复由时间窗收窄——persist_user_turn_on_failure
+        // 查重同口径）；纯空文本消息不补发（空 user turn 语义不变）。
         let empty_turn = Content {
             role: "user".into(),
             parts: Vec::new(),
         };
+        let has_text = input.messages.iter().any(|m| !m.text.trim().is_empty());
+        let resume_turn = if !has_text {
+            empty_turn
+        } else {
+            let enqueued_at = claimed.record.created_at;
+            let user_row_persisted = match self.deps().sessions.get_for_identity(&identity).await {
+                Ok(snap) => snap
+                    .events()
+                    .all()
+                    .iter()
+                    .any(|ev| ev.author == "user" && ev.timestamp >= enqueued_at),
+                Err(_) => false,
+            };
+            if user_row_persisted {
+                empty_turn
+            } else {
+                tracing::info!(
+                    session = %session_id,
+                    durable_run_id = %claimed.record.run_id,
+                    "入队起会话无 user 行（前泵崩溃窗），从 durable 输入补发用户 turn（F-4）"
+                );
+                Content {
+                    role: "user".into(),
+                    parts: input
+                        .messages
+                        .iter()
+                        .filter(|m| !m.text.trim().is_empty())
+                        .map(|m| adk_core::Part::Text {
+                            text: m.text.clone(),
+                        })
+                        .collect(),
+                }
+            }
+        };
+        // pump 期 lost 旗标消费 watcher（F-3，在线 run_locked 同款）：取消/易主
+        // 旗标即本地 interrupt 收流。
+        let lost_watcher = self.spawn_lost_watcher(session_id, &heartbeat);
         let run_started_at = chrono::Utc::now();
         let breakdown = self
-            .measure_breakdown(&identity, &empty_turn, &asm.team_tools)
+            .measure_breakdown(&identity, &resume_turn, &asm.team_tools)
             .await;
         let outcome = self
             .pump(
                 &identity,
                 session_id,
                 input,
-                empty_turn,
+                resume_turn,
                 asm.window,
                 asm.runner,
                 asm.run_config,
@@ -1216,6 +1461,7 @@ impl AgentService {
             )
             .await;
         heartbeat.stop();
+        lost_watcher.cancel();
         let was_cancelled = self
             .runtimes()
             .get(session_id)
@@ -1298,7 +1544,11 @@ impl AgentService {
                 .map(|_| ())
             }
         };
-        // ⑧ 租约清理（run() ④ 同款：未登记就地释放/已登记随条目释放）
+        // ⑧ 租约清理（run() ④ 同款：先停 guard 续租再释放；未登记就地释放/
+        //    已登记随条目释放）
+        if let Some(r) = renewal.as_mut() {
+            r.stop();
+        }
         if let Some(g) = guard.take() {
             let _ = self.deps().leases.release(g).await;
         } else if let Some(g) = self.runtimes().remove(session_id).and_then(|rt| rt.lease) {

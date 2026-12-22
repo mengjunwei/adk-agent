@@ -60,6 +60,11 @@ pub trait SessionLease: Send + Sync {
         ttl: Duration,
     ) -> AppResult<Option<SessionLeaseGuard>>;
     async fn release(&self, guard: SessionLeaseGuard) -> AppResult<()>;
+    /// run 执行期 guard 续租（F-5 修复）：Ok(true)=已续（互斥域本义恢复——run
+    /// 时长不受 TTL 硬上限，上限由 runLimits 承担）；Ok(false)=租约已释放/易主
+    ///（stale epoch——互斥域已让渡，调用方以 durable fencing 与心跳 stale 检测
+    /// 兜底）；Err=存储故障（调用方下拍重试）。
+    async fn renew(&self, guard: &SessionLeaseGuard, ttl: Duration) -> AppResult<bool>;
     /// 是否被持有（框架 LeaseStore::current 为异步读，trait 同步化为 async）。
     async fn is_held(&self, session_id: Uuid) -> bool;
 }
@@ -183,6 +188,24 @@ impl SessionLease for StoreSessionLease {
         self.store.release(&lease).await.map_err(Self::lease_err)
     }
 
+    async fn renew(&self, guard: &SessionLeaseGuard, ttl: Duration) -> AppResult<bool> {
+        // 凭据三元组拼框架 Lease（与 release 同形——框架 renew 的 WHERE 用
+        // resource/owner/epoch 判定）。stale epoch（已释放/易主）映射 Ok(false)
+        // 而非 Err：续租失联是互斥域让渡的正常信号（调用方据此退出续租），
+        // 不是存储故障。
+        let lease = adk_core::lease::Lease {
+            resource: Self::key(guard.session_id),
+            owner: guard.owner.to_string(),
+            epoch: u64::try_from(guard.generation).unwrap_or(u64::MAX),
+            expires_at: chrono::Utc::now(),
+        };
+        match self.store.renew(&lease, ttl).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.code == adk_core::lease::LEASE_STALE_EPOCH_CODE => Ok(false),
+            Err(e) => Err(Self::lease_err(e)),
+        }
+    }
+
     async fn is_held(&self, session_id: Uuid) -> bool {
         self.store
             .current(&Self::key(session_id))
@@ -211,10 +234,13 @@ pub struct AgentDeps {
     /// 审批等待超时
     pub approval_timeout: Duration,
     /// attended run 会话互斥租约 TTL（HA H1-b 可配置化：`[ha].session_lease_ttl_secs`
-    /// 换算注入，缺省 600s）。语义 = **单 run 互斥上限**——run 时长超过 TTL 后租约
-    /// 过期，他节点可对同会话发起新 run；panic 路径无法 async 释放的残留 guard 亦靠
-    /// 它过期自愈。集群部署调快（如 120）即缩短「run 进行中宕机」的接管检测窗口
-    /// （takeover 门① 以未过期 guard 仲裁，fencing epoch 保安全）。
+    /// 换算注入，缺省 600s）。语义 = **单 run 互斥域租约的基础 TTL**（F-5 修正：
+    /// run 执行期按 ttl/3 心跳续租——run 时长不受本值硬上限，上限由 runLimits
+    /// 承担）；节点宕机/panic 残留 guard（无续租方）靠本值过期自愈，集群「run
+    /// 进行中宕机」的接管检测窗口上限也由此值决定（takeover 门① 以未过期 guard
+    /// 仲裁，fencing epoch 保安全）。集群部署调快（如 120）即缩短接管检测窗口
+    /// ——代价是执行节点 DB 写抖动的容忍窗等比缩小（guard 掉租约后门① 放行，
+    /// 防双跑仅剩 durable 心跳单保险，慎用）。
     pub lease_ttl: Duration,
     /// 动态窗口槽（best-practices §3.6）：assemble 写、get_context_remaining 读；
     /// None=未接线（工具不注册、预压缩退化为纯字符估算）

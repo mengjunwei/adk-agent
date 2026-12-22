@@ -92,10 +92,13 @@ pub struct ClusterSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "lowercase")]
 pub struct HaSection {
-    /// attended run 会话互斥租约 TTL（秒）：**单 run 互斥上限**——run 时长超过
-    /// TTL 后租约过期，他节点可对同会话发起新 run（panic/宕机残留 guard 亦靠它
-    /// 过期自愈）。缺省 600（历史行为）；集群可调快（如 120）缩短宕机接管的
-    /// run 进行中检测窗口。调小即收紧单 run 上限，慎用。
+    /// attended run 会话互斥租约 TTL（秒）：**单 run 互斥域租约的基础 TTL**——
+    /// run 执行期按 ttl/3 心跳续租（F-5），run 时长不受本值硬上限（上限由
+    /// runLimits 承担）；节点宕机/panic 残留 guard（无续租方）靠本值过期自愈，
+    /// 集群「run 进行中宕机」的接管检测窗口上限也由此值决定。缺省 600（历史
+    /// 行为）；集群可调快（如 120）加速宕机接管——代价是执行节点 DB 写抖动的
+    /// 容忍窗等比缩小（guard 掉租约后 takeover 门① 放行，防双跑仅剩 durable
+    /// 心跳单保险），慎用。
     pub session_lease_ttl_secs: u64,
     /// cluster assignment 行 TTL（秒）：sticky 路由新鲜度 + 接管检测窗口基数
     /// （空闲会话的接管延迟 ≈ 本值 + 检测周期）。缺省 30（历史行为）。
@@ -106,7 +109,7 @@ pub struct HaSection {
     /// attended durable run 租约 TTL（秒，HA H2）：执行心跳续租周期基数
     /// （心跳间隔 = ttl/3）与 crash 探测窗口——执行节点宕机后，恢复 worker 可
     /// 认领该 run 的延迟上限 ≈ 本值 + 恢复轮询间隔。缺省 60（与 guard TTL
-    /// 600 解耦：本值只管 crash 探测，不管单 run 互斥上限）。
+    /// 600 解耦：本值只管 crash 探测，不管 run 互斥——guard 面执行期续租）。
     pub attended_lease_ttl_secs: u64,
     /// attended 恢复 worker 空闲轮询间隔（毫秒，HA H2）：claim `attended`
     /// 队列积压（crash 残留/未认领 run）的周期；inline 交接（同节点 begin 排干
@@ -135,7 +138,7 @@ impl HaSection {
     pub fn validate(&self) -> AppResult<()> {
         if self.session_lease_ttl_secs < 10 {
             return Err(AppError::Invalid(format!(
-                "[ha] session_lease_ttl_secs 必须 ≥ 10（单 run 互斥上限的下限），实际 {}",
+                "[ha] session_lease_ttl_secs 必须 ≥ 10（单 run 互斥域租约基础 TTL 的下限），实际 {}",
                 self.session_lease_ttl_secs
             )));
         }

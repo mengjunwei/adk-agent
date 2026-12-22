@@ -5,8 +5,10 @@
 //! - run 开始 → `enqueue`（queue=`attended`，concurrency_key=`session:{id}` +
 //!   `OnConflict::Reject`——跨节点单活跃，对位 RunRegistry 的单会话单活跃）→
 //!   `claim`（本节点立即认领，取得 fencing epoch）；
-//! - 执行中 → 心跳续租（ttl/3 周期）；心跳返回 cancel_requested = true 时协
-//!   作取消（cancel 面经 `request_cancel` 落库——执行节点宕机后取消不丢）；
+//! - 执行中 → 心跳续租（ttl/3 周期）；心跳返回 cancel_requested = true（取消
+//!   请求已落库）或 stale epoch 时置 `lost` 旗标——**lost 由 run 侧 watcher 消费
+//!   触发本地 interrupt 收流（F-3 修复：跨节点取消对存活 run 生效）**；执行
+//!   节点宕机形态由恢复面取消检承接（request_cancel 已落库的 run 不复活）；
 //! - 产生任何进展之前先落 `checkpoint`（`RunCheckpointRef::Session`）；
 //! - 收尾 → `finish`（Completed/Failed{retryable:false}/Cancelled）——挂起
 //!   （Held）与中断同 finish(Cancelled) 语义收口（等待连续性由审批域表承载，
@@ -40,7 +42,8 @@ fn concurrency_key(session_id: Uuid) -> String {
 
 /// 恢复 worker 的交接通道：inline claim 排干队列时捎带的他人过期 run
 /// （crash 残留），交 server-core 恢复 worker 续跑。None（测试形态）时
-/// 捎带面直接放弃 claim（租约到期后自愈，可被再 claim）。
+/// 捎带面按 attempt 分流放弃（见 `hand_off`——attempt 未烧尽可被再 claim，
+/// 已烧尽显式收口 Cancelled 防 EXHAUST 静默判死）。
 pub type BacklogTx = tokio::sync::mpsc::UnboundedSender<ClaimedRun>;
 pub type BacklogRx = tokio::sync::mpsc::UnboundedReceiver<ClaimedRun>;
 
@@ -247,21 +250,38 @@ impl AttendedDurable {
         Ok(None)
     }
 
-    /// 他人过期 run 交接（backlog 满员/缺席时放弃——租约到期后恢复 worker 轮询
-    /// 自然再认领，自愈不丢失）。
+    /// 他人过期 run 交接（backlog 满员/缺席时按 attempt 分流，F-1 同族收口）：
+    /// 本 claim 仍有剩余 attempt（record.attempt < max_attempts）→ 裸放弃（租约
+    /// 到期后可被恢复面正常再认领）；已烧尽（attempt >= max_attempts）→ **显式
+    /// 收口 Cancelled**——裸放弃在租约到期后会被框架 claim 的 EXHAUST 分支静默
+    /// 判死（Failed 终态无 SSE 无终态行无日志），显式终态优于静默判死。
     async fn hand_off(&self, claimed: ClaimedRun) {
-        match &self.backlog {
-            Some(tx) => {
-                if tx.send(claimed).is_err() {
-                    tracing::warn!("attended 恢复交接通道已关闭，残留 run 待租约过期自愈");
+        let bounced = match &self.backlog {
+            Some(tx) => match tx.send(claimed) {
+                Ok(()) => return,
+                Err(bounced) => {
+                    tracing::warn!("attended 恢复交接通道已关闭，交接失败");
+                    bounced.0
                 }
-            }
-            None => {
-                tracing::warn!(
-                    durable_run_id = %claimed.record.run_id,
-                    "无恢复交接通道（测试形态），残留 run 待租约过期自愈"
-                );
-            }
+            },
+            None => claimed,
+        };
+        if bounced.record.attempt >= bounced.record.max_attempts {
+            tracing::warn!(
+                durable_run_id = %bounced.record.run_id,
+                attempt = bounced.record.attempt,
+                max_attempts = bounced.record.max_attempts,
+                "交接失败且 attempt 已烧尽，显式收口 Cancelled（防 EXHAUST 静默判死，F-1）"
+            );
+            self.finish(&bounced, adk_core::run_store::RunOutcome::Cancelled)
+                .await;
+        } else {
+            tracing::warn!(
+                durable_run_id = %bounced.record.run_id,
+                attempt = bounced.record.attempt,
+                max_attempts = bounced.record.max_attempts,
+                "交接失败（attempt 未烧尽），裸放弃——租约到期后恢复面可再认领"
+            );
         }
     }
 
@@ -270,8 +290,13 @@ impl AttendedDurable {
     /// （放弃即重复 claim 再烧 attempt，缺省 60s 租约 ≪ 600s guard 残留下两次
     /// claim 就烧尽 max_attempts 把 crash 残留 run 静默判死）。改为持有等待：
     /// 按 lease_ttl 心跳续租该 claim，轮询等 guard 翻 false 后返回 true（零增量
-    /// attempt 损耗）；`wait_cap` 到期仍被持有则返回 false 放弃（不再续租——
-    /// claim 租约到期后行可再认领，本次 attempt 已烧，残余路径 V1 接受并告警）。
+    /// attempt 损耗）。
+    ///
+    /// `wait_cap` 到期仍被持有则**显式收口 Cancelled 并返回 false**（F-1 修复：
+    /// 裸放弃不成立——框架 claim 对 `attempt >= max_attempts && 租约过期` 的行走
+    /// EXHAUST 静默转 Failed 终态，无 SSE 无终态行无日志，旧注释「到期后行可再
+    /// 认领自愈」与实现事实矛盾）。stale epoch（他节点已接管本 claim）同样返回
+    /// false——此时收口 finish 被 fencing 拒绝（no-op），行归新主续跑，语义自洽。
     ///
     /// `wait_cap` 由调用方给（生产 = `[ha].session_lease_ttl_secs` + 60s 裕量；
     /// 测试传小值）。
@@ -293,8 +318,10 @@ impl AttendedDurable {
                     session = %session_id,
                     durable_run_id = %claimed.record.run_id,
                     waited_ms = started.elapsed().as_millis() as u64,
-                    "guard 残留等待超限，放弃本次 claim（租约到期后行可再认领）"
+                    "guard 残留等待超限，显式收口 Cancelled（裸放弃会被框架 EXHAUST 静默判死，F-1）"
                 );
+                self.finish(claimed, adk_core::run_store::RunOutcome::Cancelled)
+                    .await;
                 return false;
             }
             // claim 租约续期（等待期可能超过 ttl——过期会被他人抢走导致本次
@@ -351,9 +378,9 @@ impl AttendedDurable {
 
     /// 执行中心跳任务（ttl/3 周期续租）：返回句柄（收尾取消 + 失联/取消旗标）。
     /// 心跳 cancel_requested=true 或 stale epoch（租约被他节点接管）→ 置 `lost`
-    /// 并退出（本地协作取消由 cancel 端点的本地 interrupt + durable request_cancel
-    /// 双通道承载；stale 后 finish 被 fencing 拒绝——旧主不得覆盖新主，正是
-    /// fencing 语义）。
+    /// 并退出（F-3：run 侧 lost watcher 轮询消费该旗标触发本地 interrupt 收流
+    /// ——跨节点取消对存活 run 生效；stale 后 finish 被 fencing 拒绝——旧主不得
+    /// 覆盖新主，正是 fencing 语义）。
     pub fn spawn_heartbeat(&self, claim: &ClaimedRun) -> HeartbeatHandle {
         let store = Arc::clone(&self.store);
         let run_id = claim.record.run_id.clone();
@@ -433,7 +460,9 @@ impl AttendedDurable {
     }
 }
 
-/// 心跳任务句柄：收尾取消；`lost` = 曾触发协作取消或失联（观测面）。
+/// 心跳任务句柄：收尾取消；`lost` = 心跳见 cancel_requested 或 stale epoch
+///（F-3：run 侧 lost watcher 轮询消费，触发本地 interrupt 收流——跨节点取消
+/// 对存活 run 生效）。
 pub struct HeartbeatHandle {
     stop: CancellationToken,
     lost: Arc<std::sync::atomic::AtomicBool>,
@@ -448,14 +477,28 @@ impl HeartbeatHandle {
     pub fn lost(&self) -> bool {
         self.lost.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// lost 旗标本体（F-3：lost watcher 后台任务的 'static 捕获面——轮询此
+    /// AtomicBool 触发本地 interrupt 收流）。
+    pub(crate) fn lost_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.lost)
+    }
 }
 
 /// durable run 输入 JSON → RunInput 复原（恢复 worker 续跑用）：
-/// messages 不复原（续跑不发用户 turn，框架恢复语义以空 user turn 续跑）；
-/// run_id/trace_id/model_override/thinking 复原——transcript 生命周期行与
-/// SSE 终态引用原 run_id（UI 侧同一 run 延续）。
+/// messages 复原（F-4：D0/D1 崩溃窗「enqueue→claim→装配→pump 首拍」用户行尚未
+/// 落库，恢复面据此检测补发用户 turn——执行中接管（D2）时 Runner 已把用户行落
+/// transcript，resume 侧按「入队时刻起会话无 user 行」判定不补发）；
+/// attachments 不复原（原始字节不入 durable input JSON——行体积面；与
+/// persist_user_turn_on_failure 纯文本降级同口径）；run_id/trace_id/
+/// model_override/thinking 复原——transcript 生命周期行与 SSE 终态引用原
+/// run_id（UI 侧同一 run 延续）。
 pub fn restore_run_input(record: &adk_core::run_store::RunRecord) -> Option<RunInput> {
     let stored = record.input.as_object()?;
+    let messages = stored
+        .get("messages")
+        .and_then(|v| serde_json::from_value::<Vec<wire::dto::RunMessage>>(v.clone()).ok())
+        .unwrap_or_default();
     Some(RunInput {
         run_id: stored.get("run_id")?.as_str()?.to_string(),
         trace_id: stored
@@ -463,7 +506,7 @@ pub fn restore_run_input(record: &adk_core::run_store::RunRecord) -> Option<RunI
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        messages: Vec::new(),
+        messages,
         attachments: Vec::new(),
         model_override: stored
             .get("model_override")

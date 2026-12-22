@@ -81,7 +81,9 @@ pub struct PreparedRun {
 /// 会话面服务骨架（run/steer/cancel/approve；事件翻译与 transcript 落库在 Task 9 完成）。
 pub struct AgentService {
     deps: Arc<AgentDeps>,
-    runtimes: SessionTable,
+    /// Arc 包装（F-3：lost watcher 后台任务需 'static 捕获会话表做 interrupt——
+    /// 表本体共享同一 DashMap，Arc 只是句柄复制）。
+    runtimes: Arc<SessionTable>,
 }
 
 impl AgentService {
@@ -89,7 +91,7 @@ impl AgentService {
     pub fn new(deps: AgentDeps) -> Self {
         Self {
             deps: Arc::new(deps),
-            runtimes: SessionTable::new(),
+            runtimes: Arc::new(SessionTable::new()),
         }
     }
 
@@ -99,5 +101,10 @@ impl AgentService {
 
     pub fn runtimes(&self) -> &SessionTable {
         &self.runtimes
+    }
+
+    /// Arc 句柄（F-3：lost watcher 后台任务的 'static 捕获面——crate 内消费）。
+    pub(crate) fn runtime_table(&self) -> Arc<SessionTable> {
+        Arc::clone(&self.runtimes)
     }
 }
