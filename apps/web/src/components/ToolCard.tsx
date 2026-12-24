@@ -1,5 +1,7 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ToolCallItem } from '@/state/chat';
+import { copyText } from '@/utils/clipboard';
+import { msg } from '@/feedback';
 import { interactionTypeOf } from '@/utils/interaction';
 import {
   SubagentNamesContext,
@@ -47,21 +49,22 @@ const ICON_BTN =
 
 /**
  * 复制钮（参照实现 XU 复制钮：幽灵图标钮，点后图标打勾 2s + sr-only 文案——
- * 屏幕阅读器可感知；剪贴板不可用时静默失败不炸 UI）。
+ * 屏幕阅读器可感知；copyText 含 http 非安全上下文降级，成败均给 toast 反馈）。
  */
 function CopyButton(props: { text: string }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
   const onCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(props.text);
-      setCopied(true);
-      window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      /* 剪贴板权限不可用：静默（按钮状态不变） */
+    const ok = await copyText(props.text);
+    if (!ok) {
+      msg.error('复制失败，请手动复制');
+      return;
     }
+    msg.success('已复制');
+    setCopied(true);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopied(false), 2000);
   };
   return (
     <button

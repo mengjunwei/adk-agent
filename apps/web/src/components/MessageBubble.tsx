@@ -7,6 +7,8 @@ import { splitBoardInjected, type BoardEnvelope } from '@/utils/boardDigest';
 import { Icon, ICON_MAIL } from '@/components/icons';
 import { formatSize, isImageAttachment } from '@/utils/attachments';
 import { normalizeStreamingNewlines } from '@/utils/markdown';
+import { copyText } from '@/utils/clipboard';
+import { msg } from '@/feedback';
 
 /**
  * 消息行（对齐参照实现 v4 会话时间线的行渲染——用户行 Kkn/dz、助手行 Xkn）：
@@ -368,12 +370,16 @@ function RowActions(props: { align: 'start' | 'end'; children: ReactNode }) {
 function CopyButton(props: { text: string }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const copy = () => {
-    void navigator.clipboard?.writeText(props.text).then(() => {
-      setCopied(true);
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => setCopied(false), 1200);
-    });
+  const copy = async () => {
+    const ok = await copyText(props.text);
+    if (!ok) {
+      msg.error('复制失败，请手动复制');
+      return;
+    }
+    msg.success('已复制');
+    setCopied(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), 1200);
   };
   return (
     <button

@@ -19,6 +19,8 @@ import { ArtifactCard } from '@/components/ArtifactCard';
 import { SubagentNamesContext, launchedSubagentIdOf } from '@/utils/subagentRows';
 import { parseSubagentNotice } from '@/utils/subagentNotice';
 import { useShowReasoning } from '@/prefs';
+import { copyText } from '@/utils/clipboard';
+import { msg } from '@/feedback';
 
 /** 轮次跳转指令（seq 递增去重——连续点击同一轮次也能重新触发定位+高亮） */
 export interface TurnJump {
@@ -43,12 +45,16 @@ function ErrorActions(props: {
 }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const copy = () => {
-    void navigator.clipboard?.writeText(`${props.message}（码 ${props.code}）`).then(() => {
-      setCopied(true);
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => setCopied(false), 1200);
-    });
+  const copy = async () => {
+    const ok = await copyText(`${props.message}（码 ${props.code}）`);
+    if (!ok) {
+      msg.error('复制失败，请手动复制');
+      return;
+    }
+    msg.success('已复制');
+    setCopied(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), 1200);
   };
   return (
     <span className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -494,9 +500,7 @@ function Row(props: {
   }
   return (
     <div className="my-1.5 flex w-full max-w-[88%] flex-wrap items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--error-dim)] px-3.5 py-2 text-sm text-[var(--error)]">
-      <span className="min-w-0 flex-1">
-        出错了：{friendlyErrorText(item.envelope.message)}
-      </span>
+      <span className="min-w-0 flex-1">出错了：{friendlyErrorText(item.envelope.message)}</span>
       <ErrorActions
         message={item.envelope.message}
         code={item.envelope.code}
