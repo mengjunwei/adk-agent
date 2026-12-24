@@ -63,13 +63,13 @@ function makeClient() {
     if (path.includes('/events')) {
       if (infiniteEvents.enabled) {
         // 每页恒满 1000 条且永远有 nextCursor（模拟超分页上限未拉全）
-        const pageItems = Array.from({ length: 1000 }, (_, i) =>
-          row(10_000 + i, 'message', 2, `历史${i}`),
-        );
         const cm = /[?&]cursor=([^&]*)/.exec(path);
-        const cur = cm?.[1] ? decodeURIComponent(cm[1]) : '';
-        const pageIdx = cur.startsWith('cursor-') ? Number(cur.slice(7)) : 0;
-        return { items: pageItems, nextCursor: `cursor-${pageIdx + 1}` };
+        const curNum = cm?.[1] ? Number(decodeURIComponent(cm[1])) : 0;
+        const startOrd = Number.isFinite(curNum) ? curNum : 0;
+        const growing = Array.from({ length: 1000 }, (_, i) =>
+          row(startOrd + i + 1, 'message', 2, `历史${i}`),
+        );
+        return { items: growing, nextCursor: String(startOrd + 1000) };
       }
       if (failHistoryCheck.enabled) {
         throw new Error('历史查询网络故障');

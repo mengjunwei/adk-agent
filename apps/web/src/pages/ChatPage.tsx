@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { Link, useParams, useSearchParams, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
@@ -341,11 +349,25 @@ function ChatInner(props: { sessionId: string }) {
   const queueApprovalPending =
     Boolean(state.pendingApproval) || restoredApprovals.length > 0 || approvalBusy;
   const { pushEvent: runPushEvent } = run;
+  // 衔接去重读当前回放 items 的 ref（layout effect 同步，回调触发时已为最新提交代次）
+  const chatItemsRef = useRef(state.items);
+  useLayoutEffect(() => {
+    chatItemsRef.current = state.items;
+  });
   const queueSink = useMemo<ForegroundSink>(
     () => ({
       pushEvent: (ev) => runPushEvent(ev),
       addOptimisticUser: (text, id) => dispatch({ type: 'optimistic_user', text, id }),
       removeItems: (ids) => dispatch({ type: 'remove_items', ids }),
+      getReplayedTexts: () => {
+        const assistant: string[] = [];
+        const reasoning: string[] = [];
+        for (const it of chatItemsRef.current) {
+          if (it.kind === 'message' && it.role === 'assistant') assistant.push(it.text);
+          else if (it.kind === 'reasoning') reasoning.push(it.text);
+        }
+        return { assistant, reasoning };
+      },
     }),
     [runPushEvent, dispatch],
   );

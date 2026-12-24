@@ -75,6 +75,8 @@ export interface ForegroundSink {
   pushEvent(event: SseEvent): void;
   addOptimisticUser(text: string, id: string): void;
   removeItems(ids: string[]): void;
+  /** 衔接时读取当前 reducer（回放 reset 后）已渲染的 assistant 正文与 reasoning 文本 */
+  getReplayedTexts(): { assistant: string[]; reasoning: string[] };
 }
 
 interface ActiveQueueRun {
@@ -84,8 +86,8 @@ interface ActiveQueueRun {
   bubbleId: string;
   sawRunStarted: boolean;
   startEvent: SseEvent | null;
-  /** 单一保序衔接日志：只保留自最近已落库步骤锚点（tool_call_started/finished）以来
-   *  的增量与事件（锚点前的 delta 对应步骤正文已由后端落库、回放快照已含，故裁剪） */
+  /** 单一保序衔接日志：事件到达时不预删 delta，原序记录本轮未确认增量与事件；
+   *  衔接时按回放实际渲染文本对齐去重后只保留快照尚未覆盖的增量段 */
   pendingLog: SseEvent[];
   /** 本次 POST /run 发出前查询到的最大 ordinal 水位 */
   watermark: number;
@@ -117,6 +119,10 @@ interface SessionSlot {
   generation: number;
   watchAbort: AbortController | null;
   probeSeq: number;
+  cancelRetryTimer: ReturnType<typeof setTimeout> | null;
+  cancelRetrySeq: number;
+  /** ③已缓存本会话已知最大 ordinal（增量游标起点，null=未初始化） */
+  knownMaxOrdinal: number | null;
 }
 
 function createSlot(sessionId: string): SessionSlot {
@@ -138,6 +144,9 @@ function createSlot(sessionId: string): SessionSlot {
     generation: 0,
     watchAbort: null,
     probeSeq: 0,
+    cancelRetryTimer: null,
+    cancelRetrySeq: 0,
+    knownMaxOrdinal: null,
   };
 }
 
@@ -283,6 +292,7 @@ export class SteerQueueRegistry {
 
   noteNormalRunStart(sessionId: string): void {
     const s = this.slot(sessionId);
+    this.stopCancelRetry(s);
     s.busy = true;
     s.paused = false;
     s.cancelling = false;
@@ -302,9 +312,10 @@ export class SteerQueueRegistry {
     s.paused = true;
     s.cancelling = true;
     s.sseApprovalPending = false;
+    this.stopCancelRetry(s);
     this.notify();
-    // 探测一次服务端活跃态：若已退场则解除 cancelling（paused 仍保持，须用户显式恢复）
-    this.probeRunStatus(sessionId, s.attached);
+    // ①首探 running:true 退避重探：本地流已 abort 收不到终态，须主动轮询服务端 run_status
+    this.startCancelProbeLoop(sessionId);
   }
 
   attachForeground(sessionId: string, sink: ForegroundSink): void {
@@ -321,12 +332,14 @@ export class SteerQueueRegistry {
     this.foregroundSid = sessionId;
     this.sink = sink;
     s.attached = true;
-    this.probeRunStatus(sessionId, true);
+    if (s.cancelling) this.startCancelProbeLoop(sessionId);
+    else this.probeRunStatus(sessionId, true);
     this.notify();
   }
 
   detachForeground(sessionId: string): void {
     const s = this.slot(sessionId);
+    this.stopCancelRetry(s);
     s.attached = false;
     s.loaded = false;
     if (this.foregroundSid === sessionId) {
@@ -369,10 +382,7 @@ export class SteerQueueRegistry {
       this.sink
     ) {
       active.presentedGen = s.generation;
-      const startEv = active.startEvent ?? ({ type: 'run_started', runId: '' } as SseEvent);
-      this.sink.pushEvent(startEv);
-      // 单一保序日志原序重放（已按已落库步骤锚点裁掉前序正文 delta，防与回放重复）
-      for (const ev of active.pendingLog) this.sink.pushEvent(ev);
+      this.catchUpQueueRun(active);
       s.running = true;
     }
     this.tryAutoDispatch(sessionId);
@@ -385,6 +395,7 @@ export class SteerQueueRegistry {
     const s = this.slot(sessionId);
     switch (ev.type) {
       case 'run_started':
+        this.stopCancelRetry(s);
         s.running = true;
         s.busy = true;
         s.statusKnown = true;
@@ -402,6 +413,7 @@ export class SteerQueueRegistry {
         this.notify();
         return;
       case 'run_finished': {
+        this.stopCancelRetry(s);
         const hadLocalStream = s.activeQueueRun !== null;
         s.running = false;
         s.busy = false;
@@ -414,6 +426,7 @@ export class SteerQueueRegistry {
         return;
       }
       case 'run_interrupted': {
+        this.stopCancelRetry(s);
         s.running = false;
         s.busy = false;
         s.cancelling = false;
@@ -431,6 +444,7 @@ export class SteerQueueRegistry {
         return;
       }
       case 'run_error':
+        this.stopCancelRetry(s);
         s.running = false;
         s.busy = false;
         s.cancelling = false;
@@ -441,6 +455,139 @@ export class SteerQueueRegistry {
       default:
         return;
     }
+  }
+
+  private static readonly CANCEL_RETRY_DELAYS_MS = [100, 200, 300, 500, 800];
+  private static readonly CANCEL_RETRY_TOTAL_MS = 4000;
+
+  /** 清理取消重探定时器并作废代次 token（切会话/新发起轮/终态到达均调，防迟到污染） */
+  private stopCancelRetry(s: SessionSlot): void {
+    if (s.cancelRetryTimer !== null) {
+      clearTimeout(s.cancelRetryTimer);
+      s.cancelRetryTimer = null;
+    }
+    s.cancelRetrySeq += 1;
+  }
+
+  /** ①停止取消的有限退避轮询（约 4s 预算封顶；超时仍 running:true 也解除本地 busy 锁） */
+  private startCancelProbeLoop(sessionId: string): void {
+    const s = this.slot(sessionId);
+    this.stopCancelRetry(s);
+    const seq = s.cancelRetrySeq;
+    const deadline = Date.now() + SteerQueueRegistry.CANCEL_RETRY_TOTAL_MS;
+    let attempt = 0;
+
+    const scheduleNext = () => {
+      if (s.cancelRetrySeq !== seq || !s.cancelling) return;
+      const remain = deadline - Date.now();
+      if (remain <= 0) {
+        // 终极兜底超时：服务端状态迟迟未翻 false，也解除本地 busy/cancelling 锁定，
+        // 队列保持 paused=true 明示用户（暂停态不自动派发任何队列项）
+        s.cancelling = false;
+        s.busy = false;
+        if (!s.activeQueueRun) s.running = false;
+        s.paused = true;
+        s.cancelRetryTimer = null;
+        msg.warning(
+          '取消收尾等待超时：已解除本地发送锁定并暂停队列自动发送；若旧轮仍在服务端运行，可稍后点「恢复队列」',
+        );
+        this.notify();
+        return;
+      }
+      const delays = SteerQueueRegistry.CANCEL_RETRY_DELAYS_MS;
+      const delay = Math.min(delays[Math.min(attempt, delays.length - 1)] ?? 800, remain);
+      attempt += 1;
+      s.cancelRetryTimer = setTimeout(() => {
+        s.cancelRetryTimer = null;
+        tick();
+      }, delay);
+    };
+
+    const tick = () => {
+      if (s.cancelRetrySeq !== seq || !s.cancelling) return;
+      void Promise.resolve()
+        .then(() =>
+          this.client.httpFetch<{ running: boolean; runId?: string }>(
+            `/api/sessions/${sessionId}/run`,
+          ),
+        )
+        .then(
+          (st) => {
+            if (s.cancelRetrySeq !== seq || !s.cancelling) return;
+            s.statusKnown = true;
+            if (st && st.running === false) {
+              // 服务端已确认退场：清 busy/cancelling（paused 保持已暂停，等用户显式恢复队列）
+              s.cancelling = false;
+              s.busy = false;
+              if (!s.activeQueueRun) s.running = false;
+              this.notify();
+              return;
+            }
+            s.running = true;
+            this.notify();
+            scheduleNext();
+          },
+          () => {
+            // GET 查询网络失败也按退避继续重试直至预算耗尽
+            if (s.cancelRetrySeq !== seq || !s.cancelling) return;
+            scheduleNext();
+          },
+        );
+    };
+    tick();
+  }
+
+  /**
+   * ②衔接时按回放实际渲染文本对齐去重（事件到达时绝不预删 delta）：
+   * 连续同类型 text/thinking 增量合并成段（对应一个模型步的累计输出），用回放 reset
+   * 后已渲染文本池逐个配对消费——配中说明快照已含该步正文（含纯文本步已完结无工具锚点）
+   * → 跳过投递并从 pendingLog 释放；未配中说明是 stale 快照未含或仍在流式段 → 按序补发
+   * 并留在 nextLog 供后续代次核对。非增量工具/审批事件按日志原序随位置投递（工具卡按
+   * callId upsert 幂等），投递后不再驻留 nextLog。满足 a 不漏、b 不重、c 保序、d 裁剪。
+   */
+  private catchUpQueueRun(active: ActiveQueueRun): void {
+    if (!this.sink) return;
+    const sink = this.sink;
+    const startEv = active.startEvent ?? ({ type: 'run_started', runId: '' } as SseEvent);
+    // 先取 reset 后的回放文本池，再补 run_started 恢复运行态
+    const replay = sink.getReplayedTexts();
+    const asstPool = [...replay.assistant];
+    const thinkPool = [...replay.reasoning];
+    const consumeMatch = (pool: string[], text: string): boolean => {
+      const key = text.trim();
+      if (!key) return true;
+      const idx = pool.findIndex((t) => t.trim() === key);
+      if (idx === -1) return false;
+      pool.splice(idx, 1);
+      return true;
+    };
+
+    sink.pushEvent(startEv);
+    const nextLog: SseEvent[] = [];
+    let i = 0;
+    while (i < active.pendingLog.length) {
+      const ev = active.pendingLog[i]!;
+      if (ev.type === 'text_delta' || ev.type === 'thinking_delta') {
+        const type = ev.type;
+        const group: SseEvent[] = [];
+        let joined = '';
+        while (i < active.pendingLog.length && active.pendingLog[i]?.type === type) {
+          const cur = active.pendingLog[i]!;
+          group.push(cur);
+          if (cur.type === 'text_delta' || cur.type === 'thinking_delta') joined += cur.delta;
+          i += 1;
+        }
+        if (consumeMatch(type === 'text_delta' ? asstPool : thinkPool, joined)) {
+          continue; // 快照已包含 → 不投递且从 nextLog 释放
+        }
+        for (const d of group) sink.pushEvent(d);
+        nextLog.push(...group);
+        continue;
+      }
+      sink.pushEvent(ev);
+      i += 1;
+    }
+    active.pendingLog = nextLog;
   }
 
   private probeRunStatus(sessionId: string, forForeground: boolean): void {
@@ -546,12 +693,22 @@ export class SteerQueueRegistry {
   private static readonly MAX_EVENT_PAGES = 100;
   private static readonly EVENT_PAGE_LIMIT = 1000;
 
-  /** 查询当前会话已加载事件的最大 ordinal（作为本轮 POST /run 前水位锚） */
-  private async queryMaxOrdinal(sessionId: string): Promise<number> {
+  /**
+   * ③增量最大 ordinal 水位（缓存本会话已知最大 ordinal 作游标起点）：
+   * 后端 GET /events 游标为严格 ordinal > cursor（transcript/lib.rs read gt(after_ordinal)），
+   * 故 cursor=已知最大 ordinal 增量拉新行既不重也不漏；游标按页内实际最大 ordinal 推进
+   * （兼兼容 mock nextCursor 形态）。超 100 页未拉全返回 complete=false 标记水位不完整。
+   */
+  private async queryMaxOrdinal(
+    sessionId: string,
+  ): Promise<{ ordinal: number; complete: boolean }> {
+    const s = this.slot(sessionId);
     const limit = SteerQueueRegistry.EVENT_PAGE_LIMIT;
-    let cursor = '';
-    let maxOrd = 0;
+    let cursor = s.knownMaxOrdinal ?? 0;
+    if (s.knownMaxOrdinal === null) s.knownMaxOrdinal = 0;
+    let maxOrd = s.knownMaxOrdinal;
     for (let page = 0; page < SteerQueueRegistry.MAX_EVENT_PAGES; page += 1) {
+      const prevCursor = cursor;
       const res = await this.client.httpFetch<{
         items?: Array<{ ordinal?: number | bigint | string | null }>;
         nextCursor?: string | null;
@@ -561,11 +718,21 @@ export class SteerQueueRegistry {
         const n = Number(ev?.ordinal ?? 0);
         if (Number.isFinite(n) && n > maxOrd) maxOrd = n;
       }
+      s.knownMaxOrdinal = maxOrd;
       const next = res?.nextCursor ?? '';
-      if (items.length < limit || !next || next === cursor) break;
-      cursor = next;
+      // 计算本页相对游标的新增最大 ordinal 决定推进/终止
+      let pageMax = prevCursor;
+      for (const ev of items) {
+        const n = Number(ev?.ordinal ?? 0);
+        if (Number.isFinite(n) && n > pageMax) pageMax = n;
+      }
+      if (items.length < limit || !next || pageMax <= prevCursor) {
+        return { ordinal: maxOrd, complete: true };
+      }
+      cursor = pageMax;
     }
-    return maxOrd;
+    // 超页数上限未拉到末尾：水位不完整（已知部分缓存仍推进更新）
+    return { ordinal: maxOrd, complete: false };
   }
 
   /**
@@ -583,7 +750,8 @@ export class SteerQueueRegistry {
     if (!target) return false;
     const limit = SteerQueueRegistry.EVENT_PAGE_LIMIT;
     try {
-      let cursor = '';
+      // 直接从 cursor=watermark 增量查（服务端 ordinal > cursor 严格大于）——只拉水位后新行
+      let cursor = watermark;
       let reachedEnd = false;
       for (let page = 0; page < SteerQueueRegistry.MAX_EVENT_PAGES; page += 1) {
         const res = await this.client.httpFetch<{
@@ -611,11 +779,16 @@ export class SteerQueueRegistry {
           }
         }
         const next = res?.nextCursor ?? '';
-        if (items.length < limit || !next || next === cursor) {
+        let pageMax = Number(cursor) || 0;
+        for (const ev of items) {
+          const n = Number(ev?.ordinal ?? 0);
+          if (Number.isFinite(n) && n > pageMax) pageMax = n;
+        }
+        if (items.length < limit || !next || pageMax <= (Number(cursor) || 0)) {
           reachedEnd = true;
           break;
         }
-        cursor = next;
+        cursor = pageMax;
       }
       return reachedEnd ? false : null;
     } catch {
@@ -770,9 +943,30 @@ export class SteerQueueRegistry {
     let requestStarted = false;
     // 先查当前最大 ordinal 作本轮派发水位（尚未发 POST /run 时查失败绝不误当已进流），再开流
     void this.queryMaxOrdinal(sessionId)
-      .then((wm) => {
+      .then((qres) => {
         if (!isCurrent() || abort.signal.aborted) return undefined;
-        active.watermark = wm;
+        if (!qres.complete) {
+          // ③超页数上限水位不完整：不发 POST /run（不盲发），原文退回队列并暂停
+          s.activeQueueRun = null;
+          s.running = false;
+          s.busy = false;
+          s.paused = true;
+          this.restoreEntryAtFifoPosition(sessionId, {
+            id: active.entry.id,
+            text: active.entry.text,
+            seq: active.entry.seq,
+          });
+          if (this.isForegroundReady(sessionId, s.attached, s.loaded)) {
+            this.sink?.removeItems([active.bubbleId]);
+          }
+          msg.warning(
+            '历史事件水位拉取超上限未完整，消息未发送；原文已保留在待处理队列并暂停自动发送，可稍后点「恢复队列」重试',
+          );
+          persist(sessionId, s.items);
+          this.notify();
+          return undefined;
+        }
+        active.watermark = qres.ordinal;
         requestStarted = true;
         return this.client.sseFetch(`/api/sessions/${sessionId}/run`, {
           json: body,
@@ -851,14 +1045,7 @@ export class SteerQueueRegistry {
               this.notify();
               return;
             }
-            // ③单一保序日志：tool_call_started/finished 是已落库同步锚（后端 deliver 先落
-            // 本步 MESSAGE/工具行再下发工具 SSE）——裁掉锚点前的增量防切回与回放重复，
-            // 其余事件与增量保持原交错时序排在同一队列。
-            if (ev.type === 'tool_call_started' || ev.type === 'tool_call_finished') {
-              active.pendingLog = active.pendingLog.filter(
-                (e) => e.type !== 'text_delta' && e.type !== 'thinking_delta',
-              );
-            }
+            // ②事件到达时不预删任何 delta：原序追加到单一保序日志，衔接时按回放实际内容对齐
             active.pendingLog.push(ev);
             if (isViewingReady()) this.sink?.pushEvent(ev);
             if (ev.type === 'approval_requested' || ev.type === 'approval_resolved') {
