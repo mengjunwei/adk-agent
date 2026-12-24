@@ -4190,6 +4190,8 @@ mod kv_memory_shim {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod gating_chain_tests;
+#[cfg(test)]
 mod gating_tests;
 
 #[cfg(test)]

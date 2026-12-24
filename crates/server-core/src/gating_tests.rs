@@ -744,7 +744,10 @@ async fn g1_mcp_preview_redacted_capped_and_audit_not_leaking_secret() {
         .find(|p| p.function_call_id == "preview-sec")
         .unwrap_or_else(|| panic!("应找到 preview-sec pending 行"));
     assert!(!row.preview.contains(secret), "卡面 preview 不得含密钥");
-    assert!(row.preview.contains("***"), "卡面 preview 应含掩码");
+    assert!(
+        row.preview.contains("[REDACTED]") || row.preview.contains("***"),
+        "卡面 preview 应含掩码（api_key 敏感 key 掩码为 [REDACTED]）"
+    );
     assert!(row.preview.contains("[truncated"), "大卡面参数应带截断提示");
     assert!(
         row.preview.chars().count() <= PREVIEW_MAX_CHARS + 64,
