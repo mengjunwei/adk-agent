@@ -23,11 +23,15 @@ fn short_output_untouched_but_redacted() {
 }
 
 #[test]
-fn compress_whitespace_and_collapse_blank_lines() {
+fn compress_only_collapses_zero_length_blank_lines() {
     let gov = OutputGovernor::new(1000, Redactor::new());
+    // 零长度空行连续 → 折叠为 1；含空白字符的行（"   "、"\t"）是真实内容行，逐字保留
     let out = gov.govern("a\n\n\n\nb     c\n   \n\t\n   \nd");
-    assert!(!out.contains("\n\n\n"), "连续空行（含纯空格行）被压缩");
-    assert_eq!(out, "a\n\nb     c\n\nd", "空行折叠但非空行内空格逐字保留");
+    assert!(!out.contains("\n\n\n"), "连续零长度空行被折叠");
+    assert_eq!(
+        out, "a\n\nb     c\n   \n\t\n   \nd",
+        "零长度空行折叠但含空白字符的行（空格/制表）逐字保留"
+    );
 }
 
 #[test]
@@ -71,4 +75,29 @@ fn redact_precedes_truncate_no_partial_key_leak() {
         "输出不含密钥任何前缀片段（如 sk-、sk-abcdef）"
     );
     assert!(!out.contains(secret), "完整密钥被脱敏");
+}
+
+#[test]
+fn compress_preserves_diff_single_space_empty_context_lines() {
+    // 评审 ③b Low-a：unified diff 的空上下文行是单空格 " "，必须逐字保留且不与相邻
+    // 零长度空行合并——否则回执 hunk 行数与 `@@ -a,b +c,d @@` 计数漂移。
+    let gov = OutputGovernor::new(10_000, Redactor::new());
+    let diff = "--- a/x.rs\n+++ b/x.rs\n@@ -1,5 +1,5 @@\n fn f() {\n \n-    let a = 1;\n+    let a = 2;\n \n\n     let b = 3;\n }";
+    let out = gov.govern(diff);
+    assert_eq!(
+        out, diff,
+        "单空格空上下文行与缩进零改动；仅末段两个连续零长度空行折一（此处无连续空行故全等）"
+    );
+    assert!(
+        out.contains("\n \n-    let a = 1;") && out.contains("\n+    let a = 2;\n \n"),
+        "空上下文行前导空格不丢、不与相邻空行合并: {out:?}"
+    );
+
+    // 混合场景：连续零长度空行仍折叠，单空格行原样保留（hunk 内容行数可数清）
+    let mixed = "--- a/y.rs\n+++ b/y.rs\n@@ -1,4 +1,4 @@\n ctx\n \n\n\n keep\n ";
+    let got = gov.govern(mixed);
+    assert_eq!(
+        got, "--- a/y.rs\n+++ b/y.rs\n@@ -1,4 +1,4 @@\n ctx\n \n\n keep\n ",
+        "三个零长度空行折叠为一个；单空格行两侧逐字保留"
+    );
 }

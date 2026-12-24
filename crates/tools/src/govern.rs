@@ -1,4 +1,4 @@
-//! 输出治理三段管线（设计 §4.2）：① 压缩（仅折叠连续空行）② 脱敏 ③ 截断（阈值 + 尾标）。
+//! 输出治理三段管线（设计 §4.2）：① 压缩（仅折叠连续零长度空行）② 脱敏 ③ 截断（阈值 + 尾标）。
 use util_redact::Redactor;
 
 pub struct OutputGovernor {
@@ -43,13 +43,16 @@ impl OutputGovernor {
     }
 }
 
-/// 只折叠连续空行（连续空白行压成单个空行），绝不改动非空行的原始字符与缩进——
-/// read_file 代码缩进、edit diff 的 `-`/`+`/上下文前缀与 shell 对齐表格均须逐字保真。
+/// 只折叠连续**零长度**空行（`line.is_empty()`），绝不改动非空行与含空白字符行的
+/// 原始字符与缩进——read_file 代码缩进、edit diff 的 `-`/`+`/上下文前缀、unified diff
+/// 的单空格空上下文行 `" "`（`similar` 的 unified_diff 对空上下文行只带一个前导空格）
+/// 与 shell 对齐表格均须逐字保真：`" "`/`"\t"` 这类含空白字符的行是真实内容行，
+/// 折叠或剥空格会让 diff 回执 hunk 行数与 `@@` 计数漂移（评审 ③b Low-a）。
 fn compress(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut blank_run = 0usize;
     for line in raw.lines() {
-        if line.trim().is_empty() {
+        if line.is_empty() {
             blank_run += 1;
             if blank_run > 1 {
                 continue;
