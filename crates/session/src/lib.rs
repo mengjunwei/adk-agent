@@ -408,8 +408,9 @@ fn merge_json(base: &serde_json::Value, patch: &serde_json::Value) -> serde_json
 /// - `approvalPolicy`：唯一规范键 camelCase；patch 只给旧 snake_case `approval_policy` 时迁移
 ///   写入 camelCase，落库结果恒删除 `approval_policy`；显式 `null` = 恢复默认（删除显式键，
 ///   绝不穿透到旧键残留）；非 null 值须在枚举白名单内，否则返回 Invalid（HTTP 400 / 1001）不入库。
-/// - `thinkingLevel`：枚举白名单校验（off/low/medium/high），非法值返回 Invalid 不入库；
-///   `null` = 清除显式覆盖回默认 medium。仅做写侧枚举校验，不改 thinking 透传链。
+/// - `thinkingLevel`：唯一规范键 camelCase；旧 snake_case `thinking_level` 迁移写入 camelCase
+///   并删除旧键；显式 `null` = 恢复默认（删除显式键，不穿透旧键残留）；非 null 值须在枚举
+///   白名单（default/off/low/medium/high）内，否则返回 Invalid（HTTP 400 / 1001）不入库。
 fn merge_settings(
     base: Option<&serde_json::Value>,
     patch: &serde_json::Value,
@@ -465,19 +466,41 @@ fn merge_settings(
         out_map.insert("approvalPolicy".to_string(), v);
     }
 
-    // ② thinkingLevel：写侧枚举白名单校验（null 清除显式覆盖）。
-    if let Some(v) = p.get("thinkingLevel") {
-        match v {
-            serde_json::Value::Null => {
-                out_map.remove("thinkingLevel");
-            }
-            serde_json::Value::String(s) if wire::dto::is_valid_thinking_level(s) => {}
-            _ => {
+    // ② thinkingLevel：写侧归一迁移（规则与 approvalPolicy 完全一致）+ 枚举白名单校验。
+    let explicit_thinking = p.get("thinkingLevel").or_else(|| p.get("thinking_level"));
+    let thinking_desired: Option<serde_json::Value> = match explicit_thinking {
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            if !wire::dto::is_valid_thinking_level(s) {
                 return Err(AppError::Invalid(format!(
-                    "非法 thinkingLevel：{v}（允许 off / low / medium / high，或 null 恢复默认）"
+                    "非法 thinkingLevel：{s}（允许 default / off / low / medium / high，或 null 恢复默认）"
                 )));
             }
+            Some(serde_json::Value::String(s.clone()))
         }
+        Some(other) => {
+            return Err(AppError::Invalid(format!(
+                "非法 thinkingLevel 类型（须字符串或 null）：{other}"
+            )));
+        }
+        None => match base
+            .and_then(|b| b.get("thinking_level"))
+            .and_then(|v| v.as_str())
+            .filter(|s| wire::dto::is_valid_thinking_level(s))
+        {
+            Some(s) if !out_map.get("thinkingLevel").is_some_and(|v| v.is_string()) => {
+                Some(serde_json::Value::String(s.to_string()))
+            }
+            _ => out_map
+                .get("thinkingLevel")
+                .cloned()
+                .filter(|v| !v.is_null()),
+        },
+    };
+    out_map.remove("thinking_level");
+    out_map.remove("thinkingLevel");
+    if let Some(v) = thinking_desired {
+        out_map.insert("thinkingLevel".to_string(), v);
     }
 
     Ok(serde_json::Value::Object(out_map))
@@ -562,6 +585,76 @@ mod policy_settings_tests {
         let cleared = merge_settings(Some(&ok), &json!({"thinkingLevel":null}))
             .unwrap_or_else(|e| panic!("thinkingLevel null 被拒: {e}"));
         assert_eq!(cleared, json!({}));
+    }
+
+    #[test]
+    fn thinking_patch_migrates_legacy_key_and_null_clears_override() {
+        // 1. 旧 snake_case 写入 → 迁移为 camelCase 落库并删旧键
+        let m1 = merge_settings(None, &json!({"thinking_level":"high"}))
+            .unwrap_or_else(|e| panic!("snake thinking 迁移失败: {e}"));
+        assert_eq!(m1, json!({"thinkingLevel":"high"}));
+
+        // 2. 再写 camelCase → 单一规范键，旧键不再存活
+        let m2 = merge_settings(Some(&m1), &json!({"thinkingLevel":"low"}))
+            .unwrap_or_else(|e| panic!("camel thinking 覆盖失败: {e}"));
+        assert_eq!(m2, json!({"thinkingLevel":"low"}));
+
+        // 3. camelCase null → 删除显式键恢复默认，不残留也不穿透
+        let m3 = merge_settings(Some(&m2), &json!({"thinkingLevel":null}))
+            .unwrap_or_else(|e| panic!("thinking null 清除失败: {e}"));
+        assert_eq!(m3, json!({}));
+        assert_eq!(
+            wire::dto::resolve_thinking_level(&m3),
+            wire::dto::DEFAULT_THINKING_LEVEL
+        );
+
+        // 4. 脏 base 残留 snake + camel null → 清双键、解析不穿透 snake
+        let base_dirty = json!({"providerId":"p-1","thinking_level":"high"});
+        let cleared = merge_settings(Some(&base_dirty), &json!({"thinkingLevel":null}))
+            .unwrap_or_else(|e| panic!("混合脏键 thinking null 清除失败: {e}"));
+        assert_eq!(cleared, json!({"providerId":"p-1"}));
+        assert_eq!(
+            wire::dto::resolve_thinking_level(&cleared),
+            wire::dto::DEFAULT_THINKING_LEVEL
+        );
+
+        // 5. 同时给双键：camelCase 权威、旧键删除
+        let both = merge_settings(
+            None,
+            &json!({"thinking_level":"high","thinkingLevel":"off"}),
+        )
+        .unwrap_or_else(|e| panic!("thinking 双键合并失败: {e}"));
+        assert_eq!(both, json!({"thinkingLevel":"off"}));
+
+        // 6. 无关 settings 补丁顺带迁移 base 残留 snake 键
+        let base_legacy = json!({"thinking_level":"medium","taskType":"general"});
+        let other = merge_settings(Some(&base_legacy), &json!({"taskType":"simple"}))
+            .unwrap_or_else(|e| panic!("无关补丁迁移 thinking 旧键失败: {e}"));
+        assert_eq!(other, json!({"taskType":"simple","thinkingLevel":"medium"}));
+    }
+
+    #[test]
+    fn thinking_five_valid_values_roundtrip_dto_and_default_echo() {
+        for level in ["default", "off", "low", "medium", "high"] {
+            for patch in [
+                json!({"thinkingLevel": level}),
+                json!({"thinking_level": level}),
+            ] {
+                let merged = merge_settings(None, &patch)
+                    .unwrap_or_else(|e| panic!("合法 thinkingLevel {level} 被拒: {e}"));
+                assert_eq!(merged, json!({"thinkingLevel": level}));
+                assert!(merged.get("thinking_level").is_none());
+                assert_eq!(wire::dto::resolve_thinking_level(&merged), level);
+                let dto = to_dto(model_with_settings(merged));
+                assert_eq!(dto.effective_thinking_level, level);
+            }
+        }
+        // camel null 不穿透残留 snake（直接读侧）
+        let dirty_null = json!({"thinkingLevel": null, "thinking_level": "high"});
+        assert_eq!(
+            wire::dto::resolve_thinking_level(&dirty_null),
+            wire::dto::DEFAULT_THINKING_LEVEL
+        );
     }
 
     fn model_with_settings(settings: serde_json::Value) -> db_entities::sessions::Model {
