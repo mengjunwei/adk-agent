@@ -433,3 +433,91 @@ async fn write_file_rejects_empty_arguments_with_invalid_input() {
     assert!(root.is_dir(), "工作区根必须仍是目录");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn write_and_edit_file_atomic_overwrite_no_temp_residue() {
+    // ⑤ write_file/edit_file 原子落盘：覆盖短内容无尾残、并发多写者每次完整、零 .adktmp 残留
+    let root =
+        std::env::temp_dir().join(format!("adk-atomic-code-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("{e}"));
+    let tools = code_tools(
+        root.clone(),
+        Arc::new(FileLocks::new()),
+        Arc::new(OutputGovernor::new(4096, Redactor::new())),
+    );
+    let w = find(&tools, "write_file").unwrap_or_else(|| panic!("write_file"));
+    let e = find(&tools, "edit_file").unwrap_or_else(|| panic!("edit_file"));
+    let ctx: Arc<dyn ToolContext> = Arc::new(StubCtx::new());
+
+    let big = format!(
+        "START\n{}\nEND-V1",
+        "  indented line with spaces\n".repeat(3000)
+    );
+    w.execute(
+        ctx.clone(),
+        serde_json::json!({"path": "notes/a.txt", "content": big}),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("初始 write_file: {err:?}"));
+
+    // 并发 8 个 write_file 覆写同一文件（工具 FileLocks 串行 + 锁内原子 rename）
+    let mut handles = Vec::new();
+    for i in 0..8u32 {
+        let w = w.clone();
+        let ctx = ctx.clone();
+        handles.push(tokio::spawn(async move {
+            let body = format!(
+                "writer-{i}-BEGIN\n{}\nwriter-{i}-END",
+                "body-line\n".repeat(500)
+            );
+            w.execute(
+                ctx,
+                serde_json::json!({"path": "notes/a.txt", "content": body}),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("并发 write_file: {err:?}"));
+        }));
+    }
+    for h in handles {
+        h.await.unwrap_or_else(|err| panic!("join: {err}"));
+    }
+    let final_txt = std::fs::read_to_string(root.join("notes/a.txt")).unwrap_or_default();
+    assert!(
+        (0..8u32).any(|i| final_txt.starts_with(&format!("writer-{i}-BEGIN"))
+            && final_txt.ends_with(&format!("writer-{i}-END"))),
+        "最终文件必须是完整一次写入内容: 长度 {}",
+        final_txt.len()
+    );
+
+    // edit_file 原子替换：old 恰命中一次 → 新内容完整落盘
+    let first_line = final_txt.lines().next().unwrap_or_default().to_string();
+    e.execute(
+        ctx,
+        serde_json::json!({"path": "notes/a.txt", "old": first_line, "new": "EDITED-UNIQUE-LINE"}),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("edit_file: {err:?}"));
+    let edited = std::fs::read_to_string(root.join("notes/a.txt")).unwrap_or_default();
+    assert!(
+        edited.starts_with("EDITED-UNIQUE-LINE\n"),
+        "首行已被原子替换: {edited:?}"
+    );
+    assert_eq!(
+        edited.len(),
+        final_txt.len() - first_line.len() + "EDITED-UNIQUE-LINE".len(),
+        "仅目标行长度差"
+    );
+
+    // 目录内除 a.txt 外无任何临时文件残留
+    let leftovers: Vec<_> = std::fs::read_dir(root.join("notes"))
+        .unwrap_or_else(|err| panic!("{err}"))
+        .flatten()
+        .map(|en| en.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        leftovers,
+        vec!["a.txt".to_string()],
+        "目录只留目标文件: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
