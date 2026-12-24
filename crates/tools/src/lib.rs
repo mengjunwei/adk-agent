@@ -4,6 +4,7 @@
 //! 并发分派由框架 `adk-agent` 的 `ToolDispatchMode::Auto`（只读并发/副作用串行）承担。
 pub mod approval;
 pub mod ask_user;
+pub mod gating;
 pub mod govern;
 pub mod registry;
 pub mod suggestion;

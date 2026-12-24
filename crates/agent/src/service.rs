@@ -659,7 +659,11 @@ impl AgentService {
         // SubagentTools 注入 runtime_toolsets（governed path 自动——确认门可对
         // start_subagent 要求审批，审计/预算 carve/from_tool_context 全自动；
         // 无身份手工注入——四工具经 from_tool_context 自动取 scope/tracker/幂等键）
-        push_subagent_toolsets(&mut run_config, self.deps().subagent.get());
+        push_subagent_toolsets(
+            &mut run_config,
+            self.deps().subagent.get(),
+            self.deps().approvals.clone(),
+        );
 
         // user turn 组装（消息文本 + 附件归一化）
         let user_content = self.user_content(input).await?;
@@ -1604,15 +1608,23 @@ impl AgentDeps {
 /// runtime_toolsets。host=None = kill switch（零注入）。pub 供测试断言与装配侧
 /// 复用（goal 链走 LlmAgentBuilder `.tool()` 形态，见 server-core
 /// production_goal_runner_factory——同一 SubagentTools 源）。
+///
+/// 审批门控（G2）：`approvals` 携带具备策略裁决能力的 store（生产
+/// `ApprovalGateImpl`）时四工具一律包 `tools::gating::GatedTool`（Subagent 域）——
+/// 三档策略统一裁决，Ask 走框架 `tool_confirmation` 事件流挂起（goal worker
+/// AwaitingApproval/parked 唤醒链自动生效，拒绝以明确工具错误回模型）。
 pub fn push_subagent_toolsets(
     run_config: &mut adk_core::RunConfig,
     host: Option<Arc<dyn adk_core::SubagentHost>>,
+    approvals: Option<Arc<dyn tools::ApprovalStore>>,
 ) {
     let Some(host) = host else {
         return;
     };
     let mut reg = tools::ToolRegistry::new().with_name("subagent");
-    for t in adk_agent::subagents::SubagentTools::new(host).tools() {
+    let gate = approvals.and_then(|s| s.policy_gate());
+    let tools_list = adk_agent::subagents::SubagentTools::new(host).tools();
+    for t in tools::gating::wrap_tools(tools_list, gate, tools::gating::GatingDomain::Subagent) {
         reg.register(t);
     }
     run_config

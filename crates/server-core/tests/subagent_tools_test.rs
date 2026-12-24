@@ -81,9 +81,10 @@ async fn subagent_tools_expose_four_tools() {
 fn attended_chain_injection_and_kill_switch() {
     let host: Arc<dyn SubagentHost> = Arc::new(FakeHost);
 
-    // Some：注入一个 named toolset
+    // Some：注入一个 named toolset（纯注入测试无审批门参数 → None；生产传 AgentDeps.approvals，
+    // 策略门包装由 gating_tests 覆盖）
     let mut rc = adk_core::RunConfig::default();
-    agent::service::push_subagent_toolsets(&mut rc, Some(host));
+    agent::service::push_subagent_toolsets(&mut rc, Some(host), None);
     assert_eq!(rc.runtime_toolsets.len(), 1, "Some 应注入恰一个 toolset");
     assert_eq!(
         rc.runtime_toolsets[0].toolset().name(),
@@ -93,7 +94,7 @@ fn attended_chain_injection_and_kill_switch() {
 
     // None：kill switch 零注入
     let mut rc = adk_core::RunConfig::default();
-    agent::service::push_subagent_toolsets(&mut rc, None);
+    agent::service::push_subagent_toolsets(&mut rc, None, None);
     assert!(rc.runtime_toolsets.is_empty(), "None 不得注入任何 toolset");
 }
 

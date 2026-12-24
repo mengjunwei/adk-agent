@@ -141,6 +141,7 @@ async fn two_teams_see_only_their_toolsets() {
                 std::collections::HashMap::new(),
             )),
         }),
+        Arc::new(approval::ApprovalGateImpl::new(db.clone())),
     );
     source.start_invalidation_subscription(bus, CancellationToken::new());
 
@@ -199,6 +200,7 @@ async fn invalidation_rebuilds_team_toolset() {
                 std::collections::HashMap::new(),
             )),
         }),
+        Arc::new(approval::ApprovalGateImpl::new(db.clone())),
     );
     source.start_invalidation_subscription(bus.clone(), CancellationToken::new());
 

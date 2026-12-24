@@ -1031,6 +1031,38 @@ impl ApprovalGateImpl {
     }
 }
 
+/// 三档策略门接口（`tools::gating::PolicyGate`）：MCP/子代理/文件写审批包装层经此
+/// 复用本实例既有 `session_approval_policy` + `adjudicate_for_with_policy` 单源裁决，
+/// 零规则模型新增。`approval_store` 返回自身 clone（共享同一 `Arc<Inner>`）。
+#[async_trait::async_trait]
+impl tools::gating::PolicyGate for ApprovalGateImpl {
+    async fn session_policy(&self, session_id: Uuid) -> String {
+        self.session_approval_policy(session_id).await
+    }
+
+    async fn adjudicate_for_policy(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        user_id: Uuid,
+        tool: &str,
+        subject: &str,
+        policy: &str,
+    ) -> AppResult<tools::gating::PolicyVerdict> {
+        self.adjudicate_for_with_policy(tenant_id, session_id, user_id, tool, subject, policy)
+            .await
+            .map(|v| match v {
+                Verdict::Allow => tools::gating::PolicyVerdict::Allow,
+                Verdict::Deny(reason) => tools::gating::PolicyVerdict::Deny(reason),
+                Verdict::Ask => tools::gating::PolicyVerdict::Ask,
+            })
+    }
+
+    fn approval_store(&self) -> Arc<dyn ApprovalStore> {
+        Arc::new(self.clone())
+    }
+}
+
 /// 契约 C 窄接口：record_pending 登记（等待表落库 + function_call_id 唯一约束，
 /// upsert 幂等）、list_pending 列举、take_decision 审批桥/工具重入取回填、decide
 /// REST 回填、pending_count 计数、cancel_pending 生命周期清理（供
@@ -1050,6 +1082,10 @@ impl ApprovalGateImpl {
 
 #[async_trait::async_trait]
 impl ApprovalStore for ApprovalGateImpl {
+    fn policy_gate(&self) -> Option<Arc<dyn tools::gating::PolicyGate>> {
+        Some(Arc::new(self.clone()))
+    }
+
     async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()> {
         let conn = self.inner.db.conn();
         let existing = db_entities::approval_pending::Entity::find_by_id(req.request_id)
