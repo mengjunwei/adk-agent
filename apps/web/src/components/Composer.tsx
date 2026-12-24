@@ -46,8 +46,14 @@ export interface ComposerProps {
   steerQueue?: { id: string; text: string }[];
   /** 队列条目删除（用户点 × 从队列摘除不发送） */
   onRemoveSteer?(id: string): void;
-  /** 队列条目「立即插入当前轮」（显式调 POST /steer 打断当前思路，先出队防重发） */
+  /** 队列条目「注入当前轮（不打断运行）」（显式调 POST /steer，steer 本身不打断 run） */
   onSteerNow?(id: string): void;
+  /** 仅确有活跃运行轮时为 true：非运行态隐藏注入入口，防 4101 无活跃轮误触 */
+  canSteerNow?: boolean;
+  /** 队列是否处于暂停态（用户停止吸收取消/早退暂停）：显示「已暂停」与恢复入口 */
+  queuePaused?: boolean;
+  onResumeQueue?(): void;
+  onClearQueue?(): void;
   /** 上下文容量圆环数据源（ChatPage 透传 state.usage）；null 时圆环隐藏 */
   usage?: { used: number; window: number; breakdown?: UsageBreakdownItem[] } | null;
   /** 附件 vision 门控（审计 P3 #24）：false=当前模型无图片理解能力——图片文件
@@ -308,28 +314,54 @@ export function Composer(props: ComposerProps) {
     /* 输入区外层全宽（左右 16px 与消息列同缘；底 16px——参照 dock 的 pb-4）：
        无分隔线无底色，消息列不滚入其下 */
     <div className="input-area">
-      {/* 本地消息队列（FIFO 逐条新轮派发）：运行中回车进本地队列，轮末终态后
-          按序自动发送；「立即插入当前轮」显式走 steer 打断，删除钮单条摘除 */}
+      {/* 本地消息队列（FIFO 逐条新轮派发）：运行中回车进本地队列，自然轮末按序自动发送；暂停态显示已暂停+恢复/清空；
+          运行中提供「注入当前轮（不打断运行）」显式 steer 入口，删除钮单条摘除 */}
       {props.steerQueue && props.steerQueue.length > 0 ? (
         <div className="composer-queue" data-testid="steer-queue">
-          <div className="composer-queue-count" data-testid="steer-queue-count">
-            待处理 {props.steerQueue.length} 条（下轮自动处理）
+          <div className="composer-queue-count flex items-center justify-between gap-2" data-testid="steer-queue-count">
+            <span>
+              {props.queuePaused
+                ? `待处理 ${props.steerQueue.length} 条（已暂停）`
+                : `待处理 ${props.steerQueue.length} 条（下轮自动处理）`}
+            </span>
+            <span className="flex shrink-0 items-center gap-2">
+              {props.queuePaused && props.onResumeQueue ? (
+                <button
+                  type="button"
+                  className="cursor-pointer text-[var(--accent-secondary)] underline underline-offset-2"
+                  data-testid="steer-queue-resume"
+                  onClick={() => props.onResumeQueue?.()}
+                >
+                  恢复队列
+                </button>
+              ) : null}
+              {props.onClearQueue ? (
+                <button
+                  type="button"
+                  className="cursor-pointer text-[var(--muted)] hover:text-[var(--text)]"
+                  data-testid="steer-queue-clear"
+                  onClick={() => props.onClearQueue?.()}
+                >
+                  清空队列
+                </button>
+              ) : null}
+            </span>
           </div>
           {props.steerQueue.map((q) => (
             <div key={q.id} className="composer-queue-item" data-testid="steer-queue-item">
               <span className="composer-queue-text" title={q.text}>
                 {q.text}
               </span>
-              {props.onSteerNow ? (
+              {props.onSteerNow && props.canSteerNow ? (
                 <button
                   type="button"
-                  aria-label={`立即插入当前轮 ${q.text}`}
-                  title="立即插入当前轮（steer 注入进行中轮次，会打断当前思路）"
+                  aria-label={`注入当前轮（不打断运行） ${q.text}`}
+                  title="注入当前轮（不打断运行）：steer 注入进行中轮次，不中断当前 run"
                   className="cursor-pointer rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
                   data-testid="steer-queue-insert-now"
                   onClick={() => props.onSteerNow?.(q.id)}
                 >
-                  立即插入当前轮
+                  注入当前轮（不打断运行）
                 </button>
               ) : null}
               <button

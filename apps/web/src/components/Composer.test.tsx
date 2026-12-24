@@ -266,22 +266,47 @@ describe('Composer steer 可见队列', () => {
     expect(onRemoveSteer).toHaveBeenCalledWith('q-1');
   });
 
-  it('「立即插入当前轮」按钮：标注文案与回调 id 齐备', () => {
+  it('「注入当前轮（不打断运行）」按钮：文案与 title 无打断语义，仅 canSteerNow 活跃轮渲染', () => {
     const onSteerNow = vi.fn();
+    const base = { onSend: vi.fn(), onSteer: vi.fn(), onCancel: vi.fn(), steerQueue: QUEUE, onSteerNow };
+    // 非活跃运行轮（空闲/非运行）不渲染注入入口（防 4101 无活跃轮误触）
+    const { rerender } = render(<Composer running={false} {...base} canSteerNow={false} />);
+    expect(screen.queryByTestId('steer-queue-insert-now')).not.toBeInTheDocument();
+    // running 但未传 canSteerNow 默认 false 也不渲染
+    rerender(<Composer running {...base} />);
+    expect(screen.queryByTestId('steer-queue-insert-now')).not.toBeInTheDocument();
+
+    rerender(<Composer running {...base} canSteerNow />);
+    const btns = screen.getAllByTestId('steer-queue-insert-now');
+    expect(btns[0]?.textContent).toBe('注入当前轮（不打断运行）');
+    expect(btns[0]?.getAttribute('title')).toContain('注入当前轮（不打断运行）');
+    expect(btns[0]?.getAttribute('title')).not.toContain('打断当前思路');
+    fireEvent.click(btns[1] as HTMLElement);
+    expect(onSteerNow).toHaveBeenCalledWith('q-2');
+  });
+
+  it('暂停态队列：显示「已暂停」去掉「下轮自动处理」，提供恢复队列与清空入口并回调', () => {
+    const onResumeQueue = vi.fn();
+    const onClearQueue = vi.fn();
     render(
       <Composer
-        running
+        running={false}
         onSend={vi.fn()}
         onSteer={vi.fn()}
         onCancel={vi.fn()}
         steerQueue={QUEUE}
-        onSteerNow={onSteerNow}
+        queuePaused
+        onResumeQueue={onResumeQueue}
+        onClearQueue={onClearQueue}
       />,
     );
-    const btns = screen.getAllByTestId('steer-queue-insert-now');
-    expect(btns[0]?.textContent).toBe('立即插入当前轮');
-    fireEvent.click(btns[1] as HTMLElement);
-    expect(onSteerNow).toHaveBeenCalledWith('q-2');
+    const count = screen.getByTestId('steer-queue-count');
+    expect(count.textContent).toContain('待处理 2 条（已暂停）');
+    expect(count.textContent).not.toContain('下轮自动处理');
+    fireEvent.click(screen.getByTestId('steer-queue-resume'));
+    expect(onResumeQueue).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId('steer-queue-clear'));
+    expect(onClearQueue).toHaveBeenCalledTimes(1);
   });
 });
 

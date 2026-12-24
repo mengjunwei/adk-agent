@@ -37,16 +37,30 @@ function makeQueueClient() {
   const httpCalls: Array<{ path: string; json?: unknown }> = [];
   const runStatus: Record<string, { running: boolean; runId?: string }> = {};
   const approvals: Record<string, Array<{ callId: string; tool: string; preview: string }>> = {};
+  const eventItems: Record<string, Array<Record<string, unknown>>> = {};
   const failNext = { error: undefined as unknown };
+  const steerError = { error: undefined as unknown };
+  const eventsHold: { enabled: boolean; releases: Array<() => void> } = {
+    enabled: false,
+    releases: [],
+  };
 
   const httpFetch = vi.fn(async (path: string, init?: { json?: unknown }) => {
     httpCalls.push({ path, json: init?.json });
     const sid = sidFromPath(path);
-    if (path.endsWith('/steer')) return { steerId: 'st-1' };
+    if (path.endsWith('/steer')) {
+      if (steerError.error !== undefined) throw steerError.error;
+      return { steerId: 'st-1' };
+    }
     if (path.endsWith('/cancel') || path.endsWith('/approve')) return {};
     if (path.endsWith('/run')) return runStatus[sid] ?? { running: false };
     if (path.endsWith('/approvals')) return { approvals: approvals[sid] ?? [] };
-    if (path.includes('/events')) return { items: [], nextCursor: null };
+    if (path.includes('/events')) {
+      if (eventsHold.enabled) {
+        await new Promise<void>((resolve) => eventsHold.releases.push(resolve));
+      }
+      return { items: eventItems[sid] ?? [], nextCursor: null };
+    }
     if (path.endsWith('/goal')) return {};
     if (path.endsWith('/subagents')) return [];
     if (path.includes('/models')) return [];
@@ -97,7 +111,10 @@ function makeQueueClient() {
     httpCalls,
     runStatus,
     approvals,
+    eventItems,
     failNext,
+    steerError,
+    eventsHold,
     postRuns,
     postRunTexts,
     steerCalls,
@@ -124,6 +141,11 @@ function renderChatAt(client: ApiClient, initialSid: string) {
     </ApiClientProvider>,
   );
   return {
+    navigateOnly: async (sid: string) => {
+      await act(async () => {
+        navigateFn?.(`/sessions/${sid}`);
+      });
+    },
     switchTo: async (sid: string) => {
       await act(async () => {
         navigateFn?.(`/sessions/${sid}`);
@@ -286,7 +308,7 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '仅终态后发']));
   });
 
-  it('早退重排无孤儿（SSE run_error 未发 run_started）：重排队首 + 回收用户/错误泡 + toast 原因且不空转', async () => {
+  it('⑤流内 run_error 早退已落库核实：保留用户泡与错误条与回放一致，恢复队列只发空文本轮不二次注入原文', async () => {
     const warn = vi.spyOn(msg, 'warning').mockImplementation(() => undefined);
     const m = makeQueueClient();
     renderChatAt(m.client, 's-1');
@@ -303,24 +325,78 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '早退消息']));
     expect(hasUserBubble('早退消息')).toBe(true);
 
-    // 装配段失败：run_started 之前直接下发 run_error
+    // 后端 service.rs:253 B1 已把 user turn 落库，随后才 emit RunError（未发 run_started）
+    m.eventItems['s-1'] = [
+      {
+        ordinal: 10,
+        kind: 'message',
+        role: 1,
+        text: '早退消息',
+        createdAt: new Date().toISOString(),
+      },
+      {
+        ordinal: 11,
+        kind: 'run_error',
+        role: null,
+        text: '模型未配置',
+        createdAt: new Date().toISOString(),
+      },
+    ];
     await emitStream(m.postRuns()[1]!, {
       type: 'run_error',
       runId: 'r2',
       envelope: { code: 4301, message: '模型未配置', detail: null, traceId: 't' },
     });
-    await settle();
+    await settle(50);
 
+    // 实时视图：用户泡保留（与刷新回放一致）、错误条呈现、队列已暂停退回队首
+    expect(userBubbleCount('早退消息')).toBe(1);
+    expect(screen.getByTestId('message-list').textContent).toContain('模型未配置');
     expect(queueTexts()).toEqual(['早退消息', '后一条']);
-    expect(userBubbleCount('早退消息')).toBe(0);
-    expect(screen.getByTestId('message-list').textContent).not.toContain('模型未配置');
-    expect(screen.getByTestId('message-list').textContent).not.toContain('早退消息');
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(String(warn.mock.calls[0]?.[0])).toContain('模型未配置');
-    // 暂停防空转：不自动再撞「后一条」
+    expect(screen.getByTestId('steer-queue-count').textContent).toContain('已暂停');
+    expect(String(warn.mock.calls[0]?.[0])).toContain('已写入会话记录');
+    // 暂停不自动重发
     expect(m.postRuns()).toHaveLength(2);
     const saved = JSON.parse(localStorage.getItem(queueStorageKey('s-1')) ?? '[]') as QueueItem[];
-    expect(saved.map((q) => q.text)).toEqual(['早退消息', '后一条']);
+    expect(saved[0]).toMatchObject({ text: '早退消息', persisted: true });
+
+    // 点「恢复队列」：只发空文本恢复轮（不二次注入原文），不新增用户泡
+    fireEvent.click(screen.getByTestId('steer-queue-resume'));
+    await waitFor(() => expect(m.postRuns()).toHaveLength(3));
+    expect(m.postRunTexts()).toEqual(['首轮', '早退消息', '']);
+    await settle(30);
+    expect(userBubbleCount('早退消息')).toBe(1);
+    // 已落库条目不阻塞后续：上一条恢复轮终态后才继续下一条
+    expect(m.postRuns()).toHaveLength(3);
+  });
+
+  it('⑤流内 run_error 早退核实未落库：回收乐观泡退回普通队列项，恢复后仍按原文发送不丢', async () => {
+    vi.spyOn(msg, 'warning').mockImplementation(() => undefined);
+    const m = makeQueueClient();
+    renderChatAt(m.client, 's-1');
+    await screen.findByTestId('composer');
+    await settle();
+
+    typeAndEnter('首轮');
+    await waitFor(() => expect(m.postRuns()).toHaveLength(1));
+    await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
+    typeAndEnter('未落库消息');
+    await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
+    await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '未落库消息']));
+
+    // B1 兜底落库也失败的极端情况：历史里查不到该 user 行
+    m.eventItems['s-1'] = [];
+    await emitStream(m.postRuns()[1]!, {
+      type: 'run_error',
+      runId: 'r2',
+      envelope: { code: 4301, message: '装配异常', detail: null, traceId: 't' },
+    });
+    await waitFor(() => expect(userBubbleCount('未落库消息')).toBe(0));
+    await settle();
+    expect(queueTexts()).toEqual(['未落库消息']);
+
+    fireEvent.click(screen.getByTestId('steer-queue-resume'));
+    await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '未落库消息', '未落库消息']));
   });
 
   it('早退重排无孤儿（POST /run HTTP 拒绝 409+4002）：重排队首 + 无孤儿泡 + toast', async () => {
@@ -349,7 +425,8 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     expect(String(warn.mock.calls[0]?.[0])).toContain('会话已有活跃 run');
   });
 
-  it('立即插入当前轮：按钮文案齐备，点击调 POST /steer 并立即出队防重发', async () => {
+  it('注入当前轮成功路径：点击调 POST /steer 成功后出队防重发（不打断 run）', async () => {
+    const info = vi.spyOn(msg, 'info').mockImplementation(() => undefined);
     const m = makeQueueClient();
     renderChatAt(m.client, 's-1');
     await screen.findByTestId('composer');
@@ -358,19 +435,21 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     typeAndEnter('首轮');
     await waitFor(() => expect(m.postRuns()).toHaveLength(1));
     await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r1' });
-    typeAndEnter('打断插入这条');
+    typeAndEnter('注入这条');
     typeAndEnter('继续排队这条');
 
     const nowBtns = screen.getAllByTestId('steer-queue-insert-now');
-    expect(nowBtns[0]?.textContent).toBe('立即插入当前轮');
+    expect(nowBtns[0]?.textContent).toBe('注入当前轮（不打断运行）');
+    expect(nowBtns[0]?.getAttribute('title')).not.toContain('打断当前思路');
     fireEvent.click(nowBtns[0]!);
 
     await waitFor(() => expect(m.steerCalls()).toHaveLength(1));
     expect(m.steerCalls()[0]?.path).toBe('/api/sessions/s-1/steer');
-    expect(m.steerCalls()[0]?.json).toEqual({ content: '打断插入这条' });
-    expect(queueTexts()).toEqual(['继续排队这条']);
+    expect(m.steerCalls()[0]?.json).toEqual({ content: '注入这条' });
+    await waitFor(() => expect(queueTexts()).toEqual(['继续排队这条']));
+    expect(info).toHaveBeenCalledWith('已注入当前轮（不打断运行）');
 
-    // 后续终态自动派发不会重发已插入条目
+    // 后续终态自动派发不会重发已注入条目
     await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r1' });
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '继续排队这条']));
   });

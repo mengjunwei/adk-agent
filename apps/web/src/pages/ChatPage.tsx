@@ -196,6 +196,9 @@ function ChatInner(props: { sessionId: string }) {
   const steerQueue = useSyncExternalStore(subscribeQueue, () =>
     queueRegistry.getQueue(props.sessionId),
   );
+  const queuePaused = useSyncExternalStore(subscribeQueue, () =>
+    queueRegistry.isQueuePaused(props.sessionId),
+  );
   const onRunLifecycle = useCallback(
     (ev: SseEvent) => queueRegistry.handleStreamEvent(props.sessionId, ev),
     [queueRegistry, props.sessionId],
@@ -326,7 +329,9 @@ function ChatInner(props: { sessionId: string }) {
   // 活跃 run 刷新恢复订阅（脱管终结）：回放装载完成后查运行态——运行中则挂 GET
   // run/stream 续流（text_delta 等增量从挂流时刻起续；刷新前已损失的增量不追溯，
   // 轮末整轮 message 行落库回放兜底——下次重进完整）
-  useRunRestore(client, props.sessionId, state.loaded, {
+  // 回放 reset 归属当前 sessionId 才认 loaded（防切回首帧沿用上一会话 state.loaded=true 提前触发）
+  const replayReadyForCurrent = state.loaded && session !== null;
+  useRunRestore(client, props.sessionId, replayReadyForCurrent, {
     onLifecycleEvent: onRunLifecycle,
     // 注册表自有队列流在跑时跳过 GET run/stream 恢复挂流（挂流前实时判定），防双通道重复增量
     shouldSkipStream: () => queueRegistry.hasActiveQueueRun(props.sessionId),
@@ -350,11 +355,17 @@ function ChatInner(props: { sessionId: string }) {
   }, [queueRegistry, props.sessionId, queueSink]);
   useEffect(() => {
     queueRegistry.setForegroundFlags(props.sessionId, {
-      loaded: state.loaded,
+      loaded: replayReadyForCurrent,
       running: state.running,
       approvalPending: queueApprovalPending,
     });
-  }, [queueRegistry, props.sessionId, state.loaded, state.running, queueApprovalPending]);
+  }, [
+    queueRegistry,
+    props.sessionId,
+    replayReadyForCurrent,
+    state.running,
+    queueApprovalPending,
+  ]);
 
   // 运行中（含 run_status 恢复的在途标记/队列轮在途）或有队列积压才排队；非运行即发
   const handleSend = (text: string, attachments?: MessageAttachment[]) => {
@@ -368,14 +379,23 @@ function ChatInner(props: { sessionId: string }) {
       msg.error(e instanceof Error ? e.message : '发送失败');
     });
   };
+  // 注入当前轮（steer 不打断 run）：begin 仅标记 pending 锁防并发自动派发，条目原位保留；
+  // 成功才出队，失败（含 4101/409/404/403/断网）条目从未出队天然保留原位并落盘，toast 告知
   const handleSteerNow = (id: string) => {
-    // 先出队防重发，再调 POST /steer（无论回执快慢都不会被自动派发二次发出）
-    const item = queueRegistry.takeItem(props.sessionId, id);
+    if (!state.running) return;
+    const item = queueRegistry.beginSteerNow(props.sessionId, id);
     if (!item) return;
     void run.steer(item.text).then(
-      () => msg.info('已立即插入当前轮'),
-      (e: unknown) =>
-        msg.error(`立即插入失败：${e instanceof Error ? e.message : '当前无活跃轮次'}`),
+      () => {
+        queueRegistry.endSteerNow(props.sessionId, id, true);
+        msg.info('已注入当前轮（不打断运行）');
+      },
+      (e: unknown) => {
+        queueRegistry.endSteerNow(props.sessionId, id, false);
+        msg.error(
+          `注入当前轮失败，消息已保留在队列原位：${e instanceof Error ? e.message : '当前无活跃轮次'}`,
+        );
+      },
     );
   };
 
@@ -958,6 +978,10 @@ function ChatInner(props: { sessionId: string }) {
                 steerQueue={steerQueue}
                 onRemoveSteer={(id) => queueRegistry.remove(props.sessionId, id)}
                 onSteerNow={handleSteerNow}
+                canSteerNow={state.running}
+                queuePaused={queuePaused}
+                onResumeQueue={() => queueRegistry.resumeQueue(props.sessionId)}
+                onClearQueue={() => queueRegistry.clearQueue(props.sessionId)}
                 // composer 上沿状态胶囊组（胶囊组重构批）：goal+activity 并排互斥单开
                 //（StatusCapsuleGroup 容器在 Composer 侧；goal 五回调/判定装配原样）
                 statusCapsules={
