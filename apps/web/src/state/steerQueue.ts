@@ -27,8 +27,8 @@ export interface QueueItem {
   text: string;
   /** 单调递增入队序号：退回队列按原 FIFO 位置归位 */
   seq: number;
-  /** true = 该 user turn 已落库进会话历史：恢复时只跑空文本轮次，不再二次注入原文 */
-  persisted?: boolean;
+  /** 早退退回项记录的派发前 ordinal 水位（恢复前按 ordinal > watermark 复核是否已落库） */
+  watermark?: number;
 }
 
 export const QUEUE_STORAGE_PREFIX = 'adk.steerQueue.';
@@ -52,7 +52,7 @@ function loadPersisted(sessionId: string): QueueItem[] {
         id: o['id'],
         text: o['text'],
         seq: typeof o['seq'] === 'number' ? o['seq'] : 0,
-        ...(o['persisted'] === true ? { persisted: true } : {}),
+        ...(typeof o['watermark'] === 'number' ? { watermark: o['watermark'] } : {}),
       });
     }
     out.sort((a, b) => a.seq - b.seq);
@@ -84,13 +84,14 @@ interface ActiveQueueRun {
   bubbleId: string;
   sawRunStarted: boolean;
   startEvent: SseEvent | null;
-  /** 本轮全部 text/thinking 增量（reset 后重放一次可完整恢复实时流式文本且不重复） */
-  allDeltas: SseEvent[];
-  /** 未向当前 reducer 代次投递的非增量/非 run_started 事件（后台期间到达的工具/审批事件） */
-  missedExtraLog: SseEvent[];
+  /** 单一保序衔接日志：只保留自最近已落库步骤锚点（tool_call_started/finished）以来
+   *  的增量与事件（锚点前的 delta 对应步骤正文已由后端落库、回放快照已含，故裁剪） */
+  pendingLog: SseEvent[];
+  /** 本次 POST /run 发出前查询到的最大 ordinal 水位 */
+  watermark: number;
   /** 已为其投递 run_started/衔接回放的当前 reducer 代次（attach 代次号） */
   presentedGen: number;
-  /** 空文本恢复轮（entry.persisted=true）：不重复注入文本、不产新 optimistic 气泡 */
+  /** 空文本恢复轮（核实 user turn 已落库后恢复）：不重复注入文本、不产新 optimistic 气泡 */
   resumeOnly: boolean;
   /** 异步终态核查进行中（防同一流重复事件二次处理） */
   settling: boolean;
@@ -142,6 +143,10 @@ function createSlot(sessionId: string): SessionSlot {
 
 function isApprovalBlocked(s: SessionSlot): boolean {
   return s.sseApprovalPending || s.uiApprovalPending;
+}
+
+function errorIsHttpStatus(err: unknown): boolean {
+  return err !== null && typeof err === 'object' && 'status' in err;
 }
 
 function errorMessageOf(err: unknown): string {
@@ -247,11 +252,8 @@ export class SteerQueueRegistry {
   resumeQueue(sessionId: string): void {
     const s = this.slot(sessionId);
     s.paused = false;
-    if (s.cancelling || !s.statusKnown) {
-      this.probeRunStatus(sessionId, s.attached);
-    } else {
-      this.tryAutoDispatch(sessionId);
-    }
+    // 先按最新 GET /run 核实服务端在途（清理断流残留 busy/cancelling）再自动派发
+    this.probeRunStatus(sessionId, s.attached);
     this.notify();
   }
 
@@ -367,13 +369,10 @@ export class SteerQueueRegistry {
       this.sink
     ) {
       active.presentedGen = s.generation;
-      const startEv =
-        active.startEvent ??
-        ({ type: 'run_started', runId: '' } as SseEvent);
+      const startEv = active.startEvent ?? ({ type: 'run_started', runId: '' } as SseEvent);
       this.sink.pushEvent(startEv);
-      const backlog = [...active.allDeltas, ...active.missedExtraLog];
-      active.missedExtraLog = [];
-      for (const ev of backlog) this.sink.pushEvent(ev);
+      // 单一保序日志原序重放（已按已落库步骤锚点裁掉前序正文 delta，防与回放重复）
+      for (const ev of active.pendingLog) this.sink.pushEvent(ev);
       s.running = true;
     }
     this.tryAutoDispatch(sessionId);
@@ -462,8 +461,11 @@ export class SteerQueueRegistry {
             if (st.running) {
               s.running = true;
             } else {
+              // ①停止卡死根修：服务端注册表已确认无活跃 run——同步清普通轮残留 busy
+              //（abort 被 consumeSseStream 吞掉致 run.start resolve、终态帧丢失的场景）
               s.cancelling = false;
-              if (!s.busy && !s.activeQueueRun) s.running = false;
+              s.busy = false;
+              if (!s.activeQueueRun) s.running = false;
             }
           }
           this.notify();
@@ -512,7 +514,7 @@ export class SteerQueueRegistry {
     persist(sessionId, s.items);
   }
 
-  /** HTTP 未进流早退（服务端未落 user turn）：删 optimistic 泡、退回原队列项（非持久标记） */
+  /** HTTP 未进流早退（服务端未落 user turn）：删 optimistic 泡、退回原队列项并暂停 */
   private requeueUnacceptedEntry(
     sessionId: string,
     active: ActiveQueueRun,
@@ -523,121 +525,163 @@ export class SteerQueueRegistry {
     s.running = false;
     s.busy = false;
     s.sseApprovalPending = false;
-    const cleanEntry: QueueItem = { id: active.entry.id, text: active.entry.text, seq: active.entry.seq };
+    const cleanEntry: QueueItem = {
+      id: active.entry.id,
+      text: active.entry.text,
+      seq: active.entry.seq,
+    };
     this.restoreEntryAtFifoPosition(sessionId, cleanEntry);
     s.paused = true;
-    if (this.foregroundSid === sessionId && s.attached && this.sink) {
-      this.sink.removeItems([active.bubbleId]);
+    if (this.isForegroundReady(sessionId, s.attached, s.loaded)) {
+      this.sink?.removeItems([active.bubbleId]);
     }
-    msg.warning(`消息未发送成功，已退回待处理队列：${reason}`);
+    // ⑤顺手 Low：统一写明已暂停自动发送与恢复方式
+    msg.warning(
+      `消息未发送成功，已退回待处理队列并暂停自动发送（原因：${reason}）；可点「恢复队列」重试`,
+    );
     persist(sessionId, s.items);
     this.notify();
   }
 
+  private static readonly MAX_EVENT_PAGES = 100;
+  private static readonly EVENT_PAGE_LIMIT = 1000;
+
+  /** 查询当前会话已加载事件的最大 ordinal（作为本轮 POST /run 前水位锚） */
+  private async queryMaxOrdinal(sessionId: string): Promise<number> {
+    const limit = SteerQueueRegistry.EVENT_PAGE_LIMIT;
+    let cursor = '';
+    let maxOrd = 0;
+    for (let page = 0; page < SteerQueueRegistry.MAX_EVENT_PAGES; page += 1) {
+      const res = await this.client.httpFetch<{
+        items?: Array<{ ordinal?: number | bigint | string | null }>;
+        nextCursor?: string | null;
+      }>(`/api/sessions/${sessionId}/events?cursor=${cursor}&limit=${limit}`);
+      const items = Array.isArray(res?.items) ? res.items : [];
+      for (const ev of items) {
+        const n = Number(ev?.ordinal ?? 0);
+        if (Number.isFinite(n) && n > maxOrd) maxOrd = n;
+      }
+      const next = res?.nextCursor ?? '';
+      if (items.length < limit || !next || next === cursor) break;
+      cursor = next;
+    }
+    return maxOrd;
+  }
+
   /**
-   * ⑤核实用户消息是否已写入会话历史（GET /events 找最后一条非空 user 消息比对原文）。
-   * 返回 true/false，查询异常返回 null（未知——调用方按保守不二次注入处理）。
+   * ②按 ordinal 水位核实本轮 user turn 是否已落库：存在 kind=message、role=1、
+   * ordinal > watermark 且文本匹配的行才算 true（旧同文消息 ordinal<=水位绝不误配；
+   * 后续插入其它 user 行也不影响匹配）。
+   * 返回 false=已翻到末页确认未落库；null=查询失败或超分页上限未拉全（未知）。
    */
-  private async isUserTurnPersisted(sessionId: string, text: string): Promise<boolean | null> {
+  private async isUserTurnPersisted(
+    sessionId: string,
+    text: string,
+    watermark: number,
+  ): Promise<boolean | null> {
     const target = text.trim();
     if (!target) return false;
+    const limit = SteerQueueRegistry.EVENT_PAGE_LIMIT;
     try {
       let cursor = '';
-      let lastUserText: string | null = null;
-      for (let page = 0; page < 100; page += 1) {
+      let reachedEnd = false;
+      for (let page = 0; page < SteerQueueRegistry.MAX_EVENT_PAGES; page += 1) {
         const res = await this.client.httpFetch<{
-          items: Array<{ kind: string; role: number | null; text: string | null }>;
+          items?: Array<{
+            ordinal?: number | bigint | string | null;
+            kind?: string;
+            role?: number | null;
+            text?: string | null;
+          }>;
           nextCursor?: string | null;
-        }>(`/api/sessions/${sessionId}/events?cursor=${cursor}&limit=200`);
+        }>(`/api/sessions/${sessionId}/events?cursor=${cursor}&limit=${limit}`);
         const items = Array.isArray(res?.items) ? res.items : [];
         for (const ev of items) {
-          if (ev && ev.kind === 'message' && ev.role === 1 && typeof ev.text === 'string' && ev.text.trim()) {
-            lastUserText = ev.text;
+          const ord = Number(ev?.ordinal ?? 0);
+          if (
+            ev &&
+            ev.kind === 'message' &&
+            ev.role === 1 &&
+            Number.isFinite(ord) &&
+            ord > watermark &&
+            typeof ev.text === 'string' &&
+            ev.text.trim() === target
+          ) {
+            return true;
           }
         }
         const next = res?.nextCursor ?? '';
-        if (items.length < 200 || !next || next === cursor) break;
+        if (items.length < limit || !next || next === cursor) {
+          reachedEnd = true;
+          break;
+        }
         cursor = next;
       }
-      return lastUserText !== null && lastUserText.trim() === target;
+      return reachedEnd ? false : null;
     } catch {
       return null;
     }
   }
 
   /**
-   * ⑤流内 run_started 前 run_error：后端 B1 已尽力把 user turn 落库。
-   * 先投递 run_error 到 reducer（DB 也有 RUN_ERROR 行——实时与刷新回放一致），再查历史：
-   *  - 已落库（或查询失败保守按已落库处理）：保留用户泡，条目标记 persisted 退回队列暂停；
-   *  - 核实未落库：回收 optimistic 用户泡，普通队列项退回暂停。
+   * 未发出 run_started 即失败/干净 EOF 的早退收口（流内 run_error、干净 EOF 无终态共用）：
+   * 先投递已知 run_error 帧（如有）保持与回放一致，再按派发前 ordinal 水位核实 user turn：
+   *  - false（确认未落库）：回收乐观用户泡退回队列（带水位，重试前仍复核再发原文）；
+   *  - true（确认已落库）：保留用户泡与错误条（与回放一致），条目带水位退回队列，
+   *    恢复时经复核后只跑空文本轮不重注入；
+   *  - null（查询失败/分页未拉全）：保守不吞原文——保留用户泡并把原文留在队列，
+   *    恢复时必须先按水位复核成功才发（查不到才发原文，查到才跑空轮）。
    */
-  private handleStreamEarlyError(
+  private requeueUnstartedWithHistoryCheck(
     sessionId: string,
     active: ActiveQueueRun,
-    ev: Extract<SseEvent, { type: 'run_error' }>,
+    reason: string,
+    evToPush?: SseEvent,
   ): void {
     if (active.settling) return;
     active.settling = true;
     const s = this.slot(sessionId);
-    const reason = ev.envelope.message || '服务端未接收';
-    if (active.resumeOnly) {
-      // 空文本恢复轮失败：不注入原文也不落新泡，条目退回队列暂停（用户泡本就在历史）
-      s.activeQueueRun = null;
-      s.running = false;
-      s.busy = false;
-      this.restoreEntryAtFifoPosition(sessionId, { ...active.entry, persisted: true });
-      s.paused = true;
-      s.sseApprovalPending = false;
-      if (this.isForegroundReady(sessionId, s.attached, s.loaded)) {
-        this.sink?.pushEvent(ev);
-      }
-      msg.warning(`恢复轮次未成功，原消息已在会话记录中保留：${reason}`);
-      persist(sessionId, s.items);
-      this.notify();
-      return;
-    }
-
-    // 非恢复轮：错误条入 reducer（与回放 run_error 行对齐），用户泡暂保留待历史核实
-    if (this.isForegroundReady(sessionId, s.attached, s.loaded)) {
-      this.sink?.pushEvent(ev);
-    }
     s.activeQueueRun = null;
     s.running = false;
     s.busy = false;
     s.sseApprovalPending = false;
     s.paused = true;
+    if (evToPush && this.isForegroundReady(sessionId, s.attached, s.loaded)) {
+      this.sink?.pushEvent(evToPush);
+    }
     this.notify();
 
-    void this.isUserTurnPersisted(sessionId, active.entry.text)
+    void this.isUserTurnPersisted(sessionId, active.entry.text, active.watermark)
       .then((persisted) => {
+        const requeued: QueueItem = {
+          id: active.entry.id,
+          text: active.entry.text,
+          seq: active.entry.seq,
+          watermark: active.watermark,
+        };
+        this.restoreEntryAtFifoPosition(sessionId, requeued);
         if (persisted === false) {
-          // 服务端确实未落用户行：回收乐观用户泡并按普通文本项退回
-          if (this.foregroundSid === sessionId && s.attached && this.sink) {
-            this.sink.removeItems([active.bubbleId]);
+          if (this.isForegroundReady(sessionId, s.attached, s.loaded)) {
+            this.sink?.removeItems([active.bubbleId]);
           }
-          this.restoreEntryAtFifoPosition(sessionId, {
-            id: active.entry.id,
-            text: active.entry.text,
-            seq: active.entry.seq,
-          });
-          msg.warning(`消息未发送成功，已退回待处理队列：${reason}`);
-        } else {
-          // 已落库（或查询失败保守不二次注入）：用户泡保留与回放一致，恢复时只跑空文本轮
-          this.restoreEntryAtFifoPosition(sessionId, {
-            ...active.entry,
-            persisted: true,
-          });
           msg.warning(
-            persisted === true
-              ? `本轮未启动成功，用户消息已写入会话记录（继续不会重复发送原文）：${reason}；可点「恢复队列」继续`
-              : `本轮未启动成功且历史核对暂不可用，已保留队列项防重复写入：${reason}`,
+            `消息未发送成功，已退回待处理队列并暂停自动发送（原因：${reason}）；可点「恢复队列」重试`,
+          );
+        } else if (persisted === true) {
+          msg.warning(
+            `用户消息已写入会话记录（继续不会重复发送原文）：${reason}；已暂停自动发送，可点「恢复队列」继续`,
+          );
+        } else {
+          // null 保守路径：绝不发空轮盲恢复，原文在泡与队列中双份保留，恢复前必先按水位核实
+          msg.warning(
+            `未确认用户消息是否落库（${reason}），原文已保留在待处理队列；已暂停自动发送，点「恢复队列」复核历史后再发`,
           );
         }
         persist(sessionId, s.items);
         this.notify();
       })
       .catch(() => {
-        // 兜底永不 reject（零 unhandled）
+        // 永不 reject（零 unhandled）
       });
   }
 
@@ -646,12 +690,12 @@ export class SteerQueueRegistry {
     const entry = s.items[0];
     if (!entry) return;
 
-    // ⑤已落库条目恢复前复核历史：已落库→只跑空文本恢复轮（不再二次注入原文）；
-    // 未落库→普通文本轮；查询失败→保持队列项并暂停提示，绝不盲发原文。
-    if (entry.persisted === true) {
+    // ②早退退回项（带 watermark）：恢复前按原 ordinal 水位复核一次——
+    // 已落库→只跑空文本恢复轮；确认未落库→发原文；查询失败/未拉全→保留原文不动不发送。
+    if (entry.watermark !== undefined) {
       s.checkingPersisted = true;
       this.notify();
-      void this.isUserTurnPersisted(sessionId, entry.text)
+      void this.isUserTurnPersisted(sessionId, entry.text, entry.watermark)
         .then((stillPersisted) => {
           s.checkingPersisted = false;
           if (s.items[0]?.id !== entry.id) {
@@ -660,19 +704,16 @@ export class SteerQueueRegistry {
           }
           if (stillPersisted === null) {
             s.paused = true;
-            msg.warning('会话历史核对暂不可用，已保留队列项并暂停自动发送（防重复写入）');
+            msg.warning(
+              '历史核对暂不可用，原文已保留在队列中未发送；已暂停自动发送，请稍后点「恢复队列」重试',
+            );
             this.notify();
             return;
           }
           s.items = s.items.slice(1);
           persist(sessionId, s.items);
-          if (stillPersisted) {
-            this.launchQueueRun(sessionId, entry, true);
-          } else {
-            this.launchQueueRun(sessionId, entry, false);
-          }
+          this.launchQueueRun(sessionId, entry, stillPersisted);
           this.notify();
-          this.tryAutoDispatch(sessionId);
         })
         .catch(() => {
           s.checkingPersisted = false;
@@ -699,8 +740,8 @@ export class SteerQueueRegistry {
       bubbleId: `queue-user-${entry.id}-${token}`,
       sawRunStarted: false,
       startEvent: null,
-      allDeltas: [],
-      missedExtraLog: [],
+      pendingLog: [],
+      watermark: 0,
       presentedGen: s.loaded && this.foregroundSid === sessionId && s.attached ? s.generation : 0,
       resumeOnly,
       settling: false,
@@ -726,9 +767,14 @@ export class SteerQueueRegistry {
       messages: [{ role: 'user', text: resumeOnly ? '' : entry.text }],
     };
 
-    void Promise.resolve()
-      .then(() =>
-        this.client.sseFetch(`/api/sessions/${sessionId}/run`, {
+    let requestStarted = false;
+    // 先查当前最大 ordinal 作本轮派发水位（尚未发 POST /run 时查失败绝不误当已进流），再开流
+    void this.queryMaxOrdinal(sessionId)
+      .then((wm) => {
+        if (!isCurrent() || abort.signal.aborted) return undefined;
+        active.watermark = wm;
+        requestStarted = true;
+        return this.client.sseFetch(`/api/sessions/${sessionId}/run`, {
           json: body,
           signal: abort.signal,
           onEvent: (ev: SseEvent) => {
@@ -752,9 +798,14 @@ export class SteerQueueRegistry {
             if (ev.type === 'approval_resolved') {
               s.sseApprovalPending = false;
             }
-            // ⑤流内 run_started 前 run_error：先历史核实再决定退回方式（见方法注释）
+            // 流内 run_started 前 run_error：按水位历史核实再决定退回方式
             if (ev.type === 'run_error' && !active.sawRunStarted) {
-              this.handleStreamEarlyError(sessionId, active, ev);
+              this.requeueUnstartedWithHistoryCheck(
+                sessionId,
+                active,
+                ev.envelope.message || '服务端未接收',
+                ev,
+              );
               return;
             }
             if (ev.type === 'run_finished') {
@@ -779,7 +830,6 @@ export class SteerQueueRegistry {
               if (ev.reason === RUN_HELD_REASON) {
                 s.sseApprovalPending = true;
               } else {
-                // ①队列自有轮被中断：显式复位审批锁但吸收取消暂停队列，绝不续发下一条
                 s.sseApprovalPending = false;
                 s.paused = true;
               }
@@ -795,51 +845,103 @@ export class SteerQueueRegistry {
               s.sseApprovalPending = false;
               s.paused = true;
               if (isViewingReady()) this.sink?.pushEvent(ev);
+              msg.warning(
+                `本轮执行出错（${ev.envelope.message || '未知错误'}），已暂停自动发送；可点「恢复队列」继续后续排队消息`,
+              );
               this.notify();
               return;
             }
-            // 普通增量/工具事件：增量入全量日志；未 ready（后台/回放 reset 未完成）不直投
-            // reducer 防被 reset 抹除，非增量事件另记补投队列（切回 loaded 后一次衔接）。
-            if (ev.type === 'text_delta' || ev.type === 'thinking_delta') {
-              active.allDeltas.push(ev);
-              if (isViewingReady()) this.sink?.pushEvent(ev);
-            } else if (isViewingReady()) {
-              this.sink?.pushEvent(ev);
-            } else {
-              active.missedExtraLog.push(ev);
+            // ③单一保序日志：tool_call_started/finished 是已落库同步锚（后端 deliver 先落
+            // 本步 MESSAGE/工具行再下发工具 SSE）——裁掉锚点前的增量防切回与回放重复，
+            // 其余事件与增量保持原交错时序排在同一队列。
+            if (ev.type === 'tool_call_started' || ev.type === 'tool_call_finished') {
+              active.pendingLog = active.pendingLog.filter(
+                (e) => e.type !== 'text_delta' && e.type !== 'thinking_delta',
+              );
             }
+            active.pendingLog.push(ev);
+            if (isViewingReady()) this.sink?.pushEvent(ev);
             if (ev.type === 'approval_requested' || ev.type === 'approval_resolved') {
               this.notify();
             }
           },
-        }),
-      )
-      .catch((err: unknown) => {
-        if (!isCurrent() || abort.signal.aborted) return;
-        // HTTP 层早退（如 409+4002、4101 等未进 2xx 流）：服务端未落用户行
-        if (!active.sawRunStarted) {
-          if (active.resumeOnly) {
-            s.activeQueueRun = null;
-            s.running = false;
-            s.busy = false;
-            s.paused = true;
-            this.restoreEntryAtFifoPosition(sessionId, active.entry);
-            msg.warning(
-              `恢复轮次未启动成功，原消息已保留在会话记录中：${errorMessageOf(err)}`,
+        });
+      })
+      .then(
+        () => {
+          // ④队列流干净 EOF 兜底：promise 正常 resolve 但未见任何终态帧即关流
+          if (!isCurrent() || abort.signal.aborted) return;
+          if (!active.sawRunStarted) {
+            this.requeueUnstartedWithHistoryCheck(
+              sessionId,
+              active,
+              '连接提前结束未收到轮次终态',
             );
-            persist(sessionId, s.items);
-            this.notify();
-          } else {
-            this.requeueUnacceptedEntry(sessionId, active, errorMessageOf(err));
+            return;
           }
-          return;
-        }
-        s.activeQueueRun = null;
-        s.running = false;
-        s.busy = false;
-        s.paused = true;
-        this.notify();
-      });
+          // run_started 后断流 EOF：本条用户消息已在历史中（不二次重发本条文本），
+          // 剩余队列清占用后暂停并给恢复入口
+          s.activeQueueRun = null;
+          s.running = false;
+          s.busy = false;
+          s.cancelling = false;
+          s.sseApprovalPending = false;
+          s.paused = true;
+          msg.warning(
+            '连接提前结束未收到轮次终态：已暂停自动发送（本条消息保留不重发防重复），服务端空闲后可点「恢复队列」继续剩余排队消息',
+          );
+          persist(sessionId, s.items);
+          this.notify();
+        },
+        (err: unknown) => {
+          if (!isCurrent() || abort.signal.aborted) return;
+          // 未进流早退（HTTP 拒绝 409/4002 等，或发请求前水位查询失败）——服务端未落用户行
+          if (!active.sawRunStarted) {
+            if (!requestStarted) {
+              // POST /run 未发出（前置水位查询失败）：服务端绝未收到本条 → 直接安全退回
+              this.requeueUnacceptedEntry(
+                sessionId,
+                active,
+                `连接建立失败：${errorMessageOf(err)}`,
+              );
+              return;
+            }
+            if (active.resumeOnly) {
+              s.activeQueueRun = null;
+              s.running = false;
+              s.busy = false;
+              s.paused = true;
+              this.restoreEntryAtFifoPosition(sessionId, active.entry);
+              msg.warning(
+                `恢复轮次未启动成功，原消息已保留在会话记录中（${errorMessageOf(err)}）；已暂停自动发送，可点「恢复队列」重试`,
+              );
+              persist(sessionId, s.items);
+              this.notify();
+              return;
+            }
+            // HTTP 非 2xx 拒绝（409+4002 等）未进流未落用户行 → 安全退回；若已进流后网络 reject
+            // 但未见 run_started，后端可能已写 user turn → 走带水位核实防二次写
+            if (errorIsHttpStatus(err)) {
+              this.requeueUnacceptedEntry(sessionId, active, errorMessageOf(err));
+            } else {
+              this.requeueUnstartedWithHistoryCheck(
+                sessionId,
+                active,
+                errorMessageOf(err),
+              );
+            }
+            return;
+          }
+          s.activeQueueRun = null;
+          s.running = false;
+          s.busy = false;
+          s.paused = true;
+          msg.warning(
+            `流连接中断（原因：${errorMessageOf(err)}），已暂停自动发送；服务端空闲后可点「恢复队列」继续剩余排队消息`,
+          );
+          this.notify();
+        },
+      );
   }
 
   /**

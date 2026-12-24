@@ -358,7 +358,8 @@ describe('ChatPage 本地消息队列（steer 改真实 FIFO 排队语义）', (
     // 暂停不自动重发
     expect(m.postRuns()).toHaveLength(2);
     const saved = JSON.parse(localStorage.getItem(queueStorageKey('s-1')) ?? '[]') as QueueItem[];
-    expect(saved[0]).toMatchObject({ text: '早退消息', persisted: true });
+    expect(saved[0]).toMatchObject({ text: '早退消息' });
+    expect(typeof saved[0]?.watermark).toBe('number');
 
     // 点「恢复队列」：只发空文本恢复轮（不二次注入原文），不新增用户泡
     fireEvent.click(screen.getByTestId('steer-queue-resume'));

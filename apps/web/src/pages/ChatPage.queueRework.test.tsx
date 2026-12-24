@@ -52,7 +52,12 @@ function makeClient() {
       if (steerError.error !== undefined) throw steerError.error;
       return { steerId: 'st-1' };
     }
-    if (path.endsWith('/cancel') || path.endsWith('/approve')) return {};
+    if (path.endsWith('/cancel')) {
+      // 服务端取消完成即从 RunRegistry 摘除活跃 run
+      runStatus[sid] = { running: false };
+      return {};
+    }
+    if (path.endsWith('/approve')) return {};
     if (path.endsWith('/run')) return runStatus[sid] ?? { running: false };
     if (path.endsWith('/approvals')) return { approvals: approvals[sid] ?? [] };
     if (path.includes('/events')) {
@@ -76,9 +81,23 @@ function makeClient() {
         failNext.error = undefined;
         return Promise.reject(err);
       }
-      streams.push({ path, json: init.json, onEvent: init.onEvent });
+      // 贴合真实 consumeSseStream：signal abort 后吞 AbortError 正常 resolve，且此后不再投递任何帧
+      let aborted = false;
+      const rawOnEvent = init.onEvent;
+      const rec: MockStream = {
+        path,
+        json: init.json,
+        onEvent: (ev: SseEvent) => {
+          if (aborted || init.signal?.aborted) return;
+          rawOnEvent(ev);
+        },
+      };
+      streams.push(rec);
       return new Promise<void>((resolve) => {
-        init.signal?.addEventListener('abort', () => resolve());
+        init.signal?.addEventListener('abort', () => {
+          aborted = true;
+          resolve();
+        });
       });
     },
   );
@@ -215,12 +234,8 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     expect(screen.getByTestId('steer-queue-clear')).toBeInTheDocument();
     expect(m.steerCalls()).toHaveLength(0);
 
-    // 服务端随后补发取消终态：仍吸收保持暂停（不自动发）
-    await emitStream(m.postRuns()[0]!, {
-      type: 'run_interrupted',
-      runId: 'r1',
-      reason: '用户取消',
-    });
+    // 真实语义：本地 SSE 已 abort（consumeSseStream 吞 AbortError resolve），服务端取消已生效
+    //（mock /cancel 已把 run_status 翻为 running:false）——绝不向已断流手动喂 run_interrupted。
     await settle(50);
     expect(m.postRunTexts()).toEqual(['首轮']);
     expect(queueTexts()).toEqual(['排队A']);
