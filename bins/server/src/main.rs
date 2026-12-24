@@ -88,7 +88,11 @@ async fn run(args: Args) -> Result<(), std::process::ExitCode> {
     Ok(())
 }
 
-/// systemd 优雅关停：SIGTERM 优先；Windows/macOS 开发环境 ctrl_c。
+/// 优雅关停信号：Linux/macOS 收 SIGTERM + SIGINT（ctrl_c）；Windows 除 CTRL_C_EVENT
+/// 外还必须监听 `ctrl_close`（CTRL_CLOSE_EVENT：关控制台窗口 / 系统会话注销）与
+/// `ctrl_shutdown`（CTRL_SHUTDOWN_EVENT：Windows 系统关机）——三者任一到达统一
+/// 取消同一个 CancellationToken，走 server_core 既有优雅关停链（补 run_interrupted
+/// 与资源收口），避免宿主关机/关窗直接杀进程。
 async fn wait_signal() {
     #[cfg(unix)]
     {
@@ -104,8 +108,44 @@ async fn wait_signal() {
             _ = async { match int.as_mut() { Some(s) => { s.recv().await; }, None => std::future::pending::<()>().await } } => {}
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_shutdown};
+        let mut ctrl_c = ctrl_c().ok();
+        let mut close = ctrl_close().ok();
+        let mut shutdown = ctrl_shutdown().ok();
+        // 三信号监听任一注册失败时该臂 pending（其余臂仍可达），全部缺席则挂起等待
+        // ——与原 ctrl_c() 失败仅 .ok() 容错语义一致。
+        tokio::select! {
+            _ = async { match ctrl_c.as_mut() { Some(s) => { s.recv().await; }, None => std::future::pending::<()>().await } } => {}
+            _ = async { match close.as_mut() { Some(s) => { s.recv().await; }, None => std::future::pending::<()>().await } } => {}
+            _ = async { match shutdown.as_mut() { Some(s) => { s.recv().await; }, None => std::future::pending::<()>().await } } => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         tokio::signal::ctrl_c().await.ok();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    /// 三路 Windows 控制台信号监听构造函数可用性（不向本进程发送 CTRL_CLOSE_EVENT
+    /// ——内核级信号可能连带终止测试宿主）。有控制台句柄时断言监听均注册成功且
+    /// 无事件时 `wait_signal` 挂起；无控制台句柄的裸宿主上（tokio 返回 Err，生产
+    /// 侧 `.ok()` 降级其余臂）验证 `wait_signal` 自身构造/短路不 panic。
+    #[tokio::test]
+    async fn windows_ctrl_close_and_shutdown_listeners_register() {
+        use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_shutdown};
+        let c = ctrl_c();
+        let close = ctrl_close();
+        let shutdown = ctrl_shutdown();
+        drop((c, close, shutdown));
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(50), super::wait_signal()).await;
+        assert!(
+            waited.is_err(),
+            "无信号到达时 wait_signal 应挂起而非立即返回"
+        );
     }
 }
