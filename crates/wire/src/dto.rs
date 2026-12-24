@@ -52,8 +52,8 @@ pub const DEFAULT_APPROVAL_POLICY: &str = "ask_when_needed";
 /// approvalPolicy 枚举白名单（写侧校验与运行时/回显读侧共用）。
 pub const APPROVAL_POLICY_VALUES: [&str; 3] = ["auto_approve", "ask_when_needed", "always_confirm"];
 
-/// thinkingLevel 枚举白名单（写侧枚举校验专用，不改运行时透传链）。
-pub const THINKING_LEVEL_VALUES: [&str; 4] = ["off", "low", "medium", "high"];
+/// thinkingLevel 枚举白名单（写侧枚举校验与运行时/回显读侧共用）。
+pub const THINKING_LEVEL_VALUES: [&str; 5] = ["default", "off", "low", "medium", "high"];
 
 pub fn is_valid_approval_policy(s: &str) -> bool {
     APPROVAL_POLICY_VALUES.contains(&s)
@@ -85,12 +85,25 @@ pub fn resolve_approval_policy(settings: &serde_json::Value) -> String {
     DEFAULT_APPROVAL_POLICY.to_string()
 }
 
-/// `effectiveThinkingLevel` 读侧解析：存量非法值回退全局默认 `medium`（不回写显式键）。
-pub fn resolve_thinking_level(settings: &serde_json::Value) -> String {
+/// 会话思考等级显式有效值（DTO 回显与运行时思考计划唯一取值源，防回显与执行分裂）：
+/// - 规范键 `thinkingLevel` 存在时只认它（`null`/非法值返回 None，绝不穿透到旧 snake 键）；
+/// - 规范键缺席时兼容存量 `thinking_level`（仅合法枚举值才采纳）；
+/// - 合法值含 `default` 原样返回（`default` = 模型默认不带参）。
+pub fn explicit_thinking_level_value(settings: &serde_json::Value) -> Option<&str> {
+    if let Some(v) = settings.get("thinkingLevel") {
+        return v.as_str().filter(|s| is_valid_thinking_level(s));
+    }
     settings
-        .get("thinkingLevel")
+        .get("thinking_level")
         .and_then(|v| v.as_str())
         .filter(|s| is_valid_thinking_level(s))
+}
+
+/// `effectiveThinkingLevel` 读侧解析（与运行时 `explicit_thinking_level` 同源）：
+/// 显式合法值（含 `default`）优先；缺省/`null`/存量非法值回退全局默认档 `medium`
+/// （`DEFAULT_THINKING_LEVEL`，不回写显式键）。
+pub fn resolve_thinking_level(settings: &serde_json::Value) -> String {
+    explicit_thinking_level_value(settings)
         .unwrap_or(DEFAULT_THINKING_LEVEL)
         .to_string()
 }
@@ -157,7 +170,7 @@ pub struct SessionSettings {
     /// simple / general 默认；general = 不路由走供应商默认锚）。
     #[serde(default)]
     pub task_type: Option<String>,
-    pub thinking_level: Option<String>, // "off"/"low"/"medium"/"high"（思考预算档位）
+    pub thinking_level: Option<String>, // "default"/"off"/"low"/"medium"/"high"（思考预算档位）
     pub approval_policy: Option<String>, // 审批策略（取值域由计划 4 审批域定稿）
     pub sandbox_mode: Option<String>,   // 沙箱模式（取值域由计划 4 沙箱域定稿）
 }

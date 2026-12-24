@@ -23,23 +23,22 @@
 //!   而 `configured.is_some()` 预置保证请求到达闸口时放行通过。
 //! - `RunInput.thinking` 布尔元数据由 `routes/run.rs` 按会话档位回填（off→false，其余 true）。
 
-/// 显式 `thinkingLevel`（camelCase 主、snake_case 兼容）：非空串小写返回；
-/// 未设置 / 空串 / `"default"` 视为未显式设置 → None。
+/// 显式非默认思考档（与 DTO `effectiveThinkingLevel` 共用 `wire::dto` 解析源）：
+/// 仅返回合法显式档位 `off/low/medium/high`；未设置 / `null` / `"default"` / 非法值 → None。
 pub fn explicit_thinking_level(settings: Option<&serde_json::Value>) -> Option<String> {
-    settings
-        .and_then(|v| {
-            v.get("thinkingLevel")
-                .or_else(|| v.get("thinking_level"))
-                .and_then(|x| x.as_str())
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-        .map(|s| s.to_ascii_lowercase())
+    let s = settings.and_then(wire::dto::explicit_thinking_level_value)?;
+    if s == "default" {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }
 
-/// 会话 settings 展示档（DTO/元数据用）：显式值优先，未显式回 `DEFAULT_THINKING_LEVEL`。
+/// 会话 settings 展示档（DTO/元数据用）：与 `wire::dto::resolve_thinking_level` 完全同源，
+/// 显式合法值（含 `"default"`）优先，缺省/`null`/非法值回 `DEFAULT_THINKING_LEVEL`。
 pub fn settings_thinking_level(settings: Option<&serde_json::Value>) -> String {
-    explicit_thinking_level(settings)
+    settings
+        .map(wire::dto::resolve_thinking_level)
         .unwrap_or_else(|| wire::dto::DEFAULT_THINKING_LEVEL.to_string())
 }
 
@@ -129,8 +128,12 @@ mod tests {
             llm::ThinkingPlan::Level(Effort::Medium)
         );
         assert_eq!(
-            thinking_plan_from_settings(Some(&serde_json::json!({"thinking_level": "HIGH"}))),
+            thinking_plan_from_settings(Some(&serde_json::json!({"thinking_level": "high"}))),
             llm::ThinkingPlan::Level(Effort::High)
+        );
+        assert_eq!(
+            thinking_plan_from_settings(Some(&serde_json::json!({"thinkingLevel": "HIGH"}))),
+            llm::ThinkingPlan::Default
         );
         assert_eq!(
             thinking_plan_from_settings(Some(&serde_json::json!({"thinkingLevel": "turbo"}))),
@@ -142,6 +145,55 @@ mod tests {
         assert_eq!(
             llm::ThinkingPlan::Level(Effort::High).request_effort(),
             Some(Effort::High)
+        );
+    }
+
+    #[test]
+    fn resolve_echo_and_runtime_plan_share_source() {
+        use llm::ThinkingPlan;
+        let cases = [
+            ("default", ThinkingPlan::Default),
+            ("off", ThinkingPlan::Off),
+            ("low", ThinkingPlan::Level(Effort::Low)),
+            ("medium", ThinkingPlan::Level(Effort::Medium)),
+            ("high", ThinkingPlan::Level(Effort::High)),
+        ];
+        for (level, plan) in cases {
+            for settings in [
+                serde_json::json!({"thinkingLevel": level}),
+                serde_json::json!({"thinking_level": level}),
+            ] {
+                assert_eq!(settings_thinking_level(Some(&settings)), level);
+                assert_eq!(wire::dto::resolve_thinking_level(&settings), level);
+                assert_eq!(thinking_plan_from_settings(Some(&settings)), plan);
+            }
+        }
+        // default 档显式回显 "default" 且计划为 Default
+        let explicit_default = serde_json::json!({"thinkingLevel": "default"});
+        assert_eq!(settings_thinking_level(Some(&explicit_default)), "default");
+        assert_eq!(explicit_thinking_level(Some(&explicit_default)), None);
+        assert_eq!(
+            thinking_plan_from_settings(Some(&explicit_default)),
+            ThinkingPlan::Default
+        );
+
+        // camel null 不穿透 snake；非法值回默认
+        let null_not_penetrate =
+            serde_json::json!({"thinkingLevel": null, "thinking_level": "high"});
+        assert_eq!(
+            wire::dto::resolve_thinking_level(&null_not_penetrate),
+            "medium"
+        );
+        assert_eq!(
+            thinking_plan_from_settings(Some(&null_not_penetrate)),
+            ThinkingPlan::Default
+        );
+        let garbage = serde_json::json!({"thinkingLevel": "garbage_123"});
+        assert_eq!(wire::dto::resolve_thinking_level(&garbage), "medium");
+        assert_eq!(settings_thinking_level(Some(&garbage)), "medium");
+        assert_eq!(
+            thinking_plan_from_settings(Some(&garbage)),
+            ThinkingPlan::Default
         );
     }
 }
