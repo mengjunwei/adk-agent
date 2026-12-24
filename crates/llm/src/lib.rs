@@ -16,4 +16,4 @@ pub use db_source::{DbModelSource, api_key_aad};
 pub use error::{adk_code, adk_error_envelope};
 pub use factory::ProviderFactory;
 pub use resolver::ModelResolver;
-pub use source::{ModelSource, ProviderProtocol, ResolvedModel};
+pub use source::{ModelSource, ProviderProtocol, ResolvedModel, ThinkingPlan};

@@ -296,8 +296,10 @@ or full rewrites only when the request requires it.",
                                 crate::err::internal_err(e.to_string())
                             })?;
                         }
-                        std::fs::write(&path, content).map_err(|e| {
-                            tracing::warn!(path = %path.display(), io = %e, "write_file 写入失败");
+                        // 原子落盘（同目录唯一临时文件 + rename 原子替换）：写一半进程
+                        // 崩溃/kill 不留下截断半写文件；全程持有同文件写锁 _guard
+                        tools::atomic_write(&path, content.as_bytes()).map_err(|e| {
+                            tracing::warn!(path = %path.display(), io = %e, "write_file 原子写入失败");
                             crate::err::internal_err(e.to_string())
                         })?;
                         let diff = unified_diff(&before, content);
@@ -355,7 +357,7 @@ the file first to copy the exact text, indentation included.",
                             )));
                         }
                         let after = before.replace(old, new);
-                        std::fs::write(&path, &after)
+                        tools::atomic_write(&path, after.as_bytes())
                             .map_err(|e| crate::err::internal_err(e.to_string()))?;
                         let diff = unified_diff(&before, &after);
                         // path（后端联动批 4）：同 write_file——产物桥读文件锚

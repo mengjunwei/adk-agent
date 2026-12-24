@@ -4,14 +4,20 @@
 //! 并发分派由框架 `adk-agent` 的 `ToolDispatchMode::Auto`（只读并发/副作用串行）承担。
 pub mod approval;
 pub mod ask_user;
+pub mod atomic_write;
 pub mod govern;
 pub mod registry;
 pub mod suggestion;
+pub mod tool_results;
 
 pub use approval::{
     AdkConfirmationBridge, ApprovalCtx, ApprovalDecision, ApprovalRequest, ApprovalStore,
     adk_decision, hold_or_take_decision, identity_from_ctx, to_adk,
 };
 pub use ask_user::{ask_user_request, confirmation_actions};
+pub use atomic_write::{atomic_write, atomic_write_async};
 pub use govern::OutputGovernor;
 pub use registry::ToolRegistry;
+pub use tool_results::{
+    GovernedText, SavedToolResult, ToolResultStore, ToolResultsTool, ToolResultsToolset,
+};

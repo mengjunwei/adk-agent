@@ -390,6 +390,13 @@ pub struct SkillSection {
     pub max_per_tenant: usize,
     /// 同时激活 skill 数上限（透传框架 SkillToolsetConfig）。
     pub max_active_skills: usize,
+    /// load_skill 指令字符上限（透传 SkillToolsetConfig.max_instruction_chars）。
+    /// 默认 40_000（框架默认 8_000 会把合法大技能指令腰斩）；允许区间
+    /// [1_000, 262_144]——上限 256K 字符防单技能指令挤爆上下文窗口。
+    pub max_instruction_chars: usize,
+    /// load_skill_resource 资源字符上限（透传 SkillToolsetConfig.max_resource_chars）。
+    /// 默认 16_000（与框架默认一致）；允许区间 [1_000, 262_144]。
+    pub max_resource_chars: usize,
 }
 
 impl Default for SkillSection {
@@ -400,6 +407,8 @@ impl Default for SkillSection {
             max_content_bytes: 262_144, // 256 KiB
             max_per_tenant: 200,
             max_active_skills: 8,
+            max_instruction_chars: 40_000,
+            max_resource_chars: 16_000,
         }
     }
 }
@@ -428,6 +437,20 @@ impl SkillSection {
             return Err(AppError::Invalid(format!(
                 "[skill] max_per_tenant 必须 ≥ 1，实际 {}",
                 self.max_per_tenant
+            )));
+        }
+        const MIN_CHARS: usize = 1_000;
+        const MAX_CHARS: usize = 262_144;
+        if !(MIN_CHARS..=MAX_CHARS).contains(&self.max_instruction_chars) {
+            return Err(AppError::Invalid(format!(
+                "[skill] max_instruction_chars 必须在 {MIN_CHARS}..={MAX_CHARS} 字符内，实际 {}",
+                self.max_instruction_chars
+            )));
+        }
+        if !(MIN_CHARS..=MAX_CHARS).contains(&self.max_resource_chars) {
+            return Err(AppError::Invalid(format!(
+                "[skill] max_resource_chars 必须在 {MIN_CHARS}..={MAX_CHARS} 字符内，实际 {}",
+                self.max_resource_chars
             )));
         }
         Ok(())

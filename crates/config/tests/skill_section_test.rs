@@ -38,6 +38,14 @@ fn skill_section_defaults() {
         s.max_active_skills, 8,
         "同时激活 skill 数默认 8（透传 SkillToolsetConfig）"
     );
+    assert_eq!(
+        s.max_instruction_chars, 40_000,
+        "load_skill 指令字符上限默认 40_000（非框架 8_000）"
+    );
+    assert_eq!(
+        s.max_resource_chars, 16_000,
+        "load_skill_resource 字符上限默认 16_000"
+    );
 }
 
 /// 用例 2：TOML 覆盖全部字段生效（figment 分层回归）。上限值取合法区间内
@@ -51,7 +59,9 @@ fn skill_section_overrides_from_toml() {
          materialize_dir = \"/var/lib/adk/skills\"\n\
          max_content_bytes = 524288\n\
          max_per_tenant = 50\n\
-         max_active_skills = 4\n",
+         max_active_skills = 4\n\
+         max_instruction_chars = 60000\n\
+         max_resource_chars = 24000\n",
     );
     let s = &cfg.skill;
     assert!(s.enabled, "TOML enabled=true 应生效");
@@ -63,6 +73,8 @@ fn skill_section_overrides_from_toml() {
     assert_eq!(s.max_content_bytes, 524_288);
     assert_eq!(s.max_per_tenant, 50);
     assert_eq!(s.max_active_skills, 4);
+    assert_eq!(s.max_instruction_chars, 60_000);
+    assert_eq!(s.max_resource_chars, 24_000);
 }
 
 /// 用例 3：validate 启动校验——max_content_bytes < 1024（下限，配置死路：
@@ -105,4 +117,19 @@ fn skill_section_rejects_bad_limits() {
     );
     let ok_default = load_str("ok-default", "");
     assert!(ok_default.validate().is_ok(), "默认档应通过 validate");
+
+    for bad in [
+        "[skill]\nmax_instruction_chars = 999\n",
+        "[skill]\nmax_instruction_chars = 262145\n",
+        "[skill]\nmax_resource_chars = 0\n",
+        "[skill]\nmax_resource_chars = 999999\n",
+    ] {
+        let cfg = load_str("bad-chars", bad);
+        assert!(cfg.validate().is_err(), "{bad} 应被 validate 拒绝");
+    }
+    let ok_bounds = load_str(
+        "chars-edge-ok",
+        "[skill]\nmax_instruction_chars = 1000\nmax_resource_chars = 262144\n",
+    );
+    assert!(ok_bounds.validate().is_ok(), "上下限边界值应通过 validate");
 }

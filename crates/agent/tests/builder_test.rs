@@ -22,6 +22,7 @@ impl BaseEventsSummarizer for NoopSummary {
 /// 构造一次装配输入（CompactionConfig 持 Box<dyn> 不可 Clone，故按需重复构造）。
 fn make_ctx(llm: Arc<dyn Llm>, summarizer: Arc<dyn BaseEventsSummarizer>) -> AgentBuildContext {
     AgentBuildContext {
+        thinking_effort: None,
         app_name: "tenant".into(),
         agent_name: "root".into(),
         instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),

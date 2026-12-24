@@ -20,7 +20,7 @@ pub use code::{code_tools, unified_diff};
 pub use context::{WindowProvider, context_usage_tool};
 pub use locks::FileLocks;
 pub use probe::env_probe_tool;
-pub use shell::{ShellExecutor, ShellOutput, shell_tool};
+pub use shell::{ShellExecutor, ShellOutput, shell_tool, shell_tool_with_results};
 pub use web_fetch::{RedirectHop, WebFetchArgs, WebFetchOutput, WebFetcher, web_fetch_tool};
 
 #[cfg(feature = "screenshot")]
@@ -54,6 +54,8 @@ pub struct BuiltinConfig {
     /// approve/ask-answer 回填的寻址事实源。None = 审批域缺席（ask_user 降级为
     /// 仅挂事件 actions 的形态）。
     pub approvals: Option<Arc<dyn ApprovalStore>>,
+    /// 会话级大工具结果落盘 store（Some 时 shell 超阈值结果先落盘再截断回执）。
+    pub tool_results: Option<tools::ToolResultStore>,
 }
 
 /// 一次装配全部内置工具。
@@ -63,7 +65,11 @@ pub fn build_registry(cfg: BuiltinConfig) -> ToolRegistry {
         reg.register(t);
     }
     if let Some(exec) = cfg.shell {
-        reg.register(shell_tool(exec, cfg.governor.clone()));
+        reg.register(shell_tool_with_results(
+            exec,
+            cfg.governor.clone(),
+            cfg.tool_results,
+        ));
     }
     if let Some(fetcher) = cfg.web_fetch {
         reg.register(web_fetch_tool(fetcher, cfg.governor.clone()));

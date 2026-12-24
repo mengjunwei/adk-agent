@@ -135,8 +135,11 @@ pub async fn run(
         Ok(rx) => rx,
         Err(e) => return error_response(e, &new_trace_id()),
     };
-    // 契约 B：RunInput 直收 Vec<wire::dto::RunMessage>（无转换层）；wire RunRequest 未
-    // 携带 thinking（V1 不透传，恒 false）；run_id 同时作注册表簿记键与 SSE 终态清理键。
+    // 契约 B：RunInput 直收 Vec<wire::dto::RunMessage>（无转换层）；wire RunRequest
+    // 本身无 thinking 字段（保持 wire DTO 零改动不 bump 协议），运行布尔元数据取自
+    // 会话 settings.thinkingLevel（off → false，其余 true）；真正的 typed effort
+    // 下发在 AgentService::assemble 按会话 settings 装配 before_model_callback。
+    let thinking_level = agent::thinking::settings_thinking_level(sctx.row.settings.as_ref());
     let run_id = Uuid::now_v7();
     let input = agent::RunInput {
         run_id: run_id.to_string(),
@@ -147,7 +150,7 @@ pub async fn run(
             .model_override
             .as_deref()
             .and_then(|s| Uuid::parse_str(s).ok()),
-        thinking: false,
+        thinking: agent::thinking::thinking_input_flag(&thinking_level),
     };
     // 单会话单活跃 run（§4.1 运行行）：原子登记，冲突落 4002 → HTTP 409
     if let Err(e) = state.runs.register_or_fail(id, run_id) {

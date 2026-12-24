@@ -7,7 +7,17 @@
 //! 自持 spawn 的特殊形态（adk-sandbox lib.rs feature 表注记的 run_confined 家族）。
 //! 策略层（`has_shell_metachar`/`can_sandbox` 白名单三层裁决）保留在本 crate——那是
 //! "哪些命令可进沙箱"的准入判定，adk-sandbox 不管准入。
-//! 依赖方向 L3→L2（实现方依赖 trait 定义方，接口反转同 audit/审批例外）。
+//!
+//! ============ 工作区根绑定（cwd 越权修复） ============
+//!
+//! 沙箱执行器必须绑定工作区根（[`SandboxShellExecutor::with_workspace_root`]）：
+//! - `cwd=None` 缺省落**工作区根**（不再是系统临时目录或宿主进程目录——与 shell 工具
+//!   自述 "Runs with cwd at the workspace root" 一致）；
+//! - 显式 `cwd`（绝对路径或相对工作区根的路径）经 `canonicalize` 解析符号链接/ junction
+//!   后，必须落在声明的可写根集合或只读根集合内，否则执行前以 `AppError::Invalid`
+//!   拒绝（`..` 逃逸、根外绝对路径、指向根外的符号链接一律拦截）；
+//! - Windows 与 Unix 策略均只对**绑定根集合**授予文件系统权限（不再对任意调用方 cwd
+//!   目录 `allow_read_write`）；只读根内 cwd 仅获只读授权。
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,16 +29,64 @@ use util::{AppError, AppResult};
 /// 之上再做字符串级截断；与 adk-sandbox ProcessBackend 默认 1MB 输出上限同量级）。
 const PIPE_READ_CAP: u64 = 1024 * 1024;
 
+/// 规范化后的允许根集合（每次执行期解析一次，避免启动后目录重建导致 canonical 失配）。
+#[derive(Debug, Clone)]
+pub struct ResolvedRoots {
+    /// 主工作区根（缺省 cwd，可写）
+    pub workspace: PathBuf,
+    /// 可写根集合（首位为 workspace）
+    pub writable: Vec<PathBuf>,
+    /// 只读根集合（已剔除落在可写根内的冗余条目）
+    pub read_only: Vec<PathBuf>,
+}
+
+fn canonical_existing_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
 /// 平台沙箱执行器：执行层委托 adk-sandbox，探测/直判复用 [`crate::SandboxExecutor`]。
 pub struct SandboxShellExecutor {
     backend: crate::SandboxExecutor,
+    workspace_root: PathBuf,
+    extra_writable_roots: Vec<PathBuf>,
+    read_only_roots: Vec<PathBuf>,
 }
 
 impl SandboxShellExecutor {
+    /// 缺省绑定宿主进程当前目录；服务端装配必须走 [`Self::with_workspace_root`]
+    /// 显式绑定会话/项目工作区根（server-core 传 `{data}/workspace`）。
     pub fn new() -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        Self::with_workspace_root(cwd)
+    }
+
+    pub fn with_workspace_root(root: PathBuf) -> Self {
         Self {
             backend: crate::SandboxExecutor::current(),
+            workspace_root: root,
+            extra_writable_roots: Vec::new(),
+            read_only_roots: Vec::new(),
         }
+    }
+
+    /// 追加声明的可写根（在 workspace 根之外仍允许作为 cwd / 写授权目录）。
+    pub fn with_writable_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.extra_writable_roots.extend(roots);
+        self
+    }
+
+    /// 声明只读根：可作为 cwd 进入，但沙箱策略只授 `allow_read` 不授写。
+    pub fn with_read_only_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.read_only_roots.extend(roots);
+        self
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -45,6 +103,212 @@ impl SandboxShellExecutor {
     /// SandboxGateBridge 消费同款语义。
     pub fn allows_direct(&self, cmd: &str) -> bool {
         self.backend.allows_direct(cmd)
+    }
+
+    /// 带 cwd 的白名单直判：cwd 越界（非允许根内）一律 false（与执行层 exec 拒绝口径
+    /// 完全一致，白名单直判链不为越界 cwd 直放 Allow）。cwd 为 None 时用默认工作区根。
+    pub fn allows_direct_with_cwd(&self, cmd: &str, cwd: Option<&str>) -> bool {
+        self.resolve_work_dir(cwd).is_ok() && self.allows_direct(cmd)
+    }
+
+    pub fn resolved_roots(&self) -> AppResult<ResolvedRoots> {
+        let ws = self.workspace_root.canonicalize().map_err(|e| {
+            AppError::Invalid(format!(
+                "工作区根目录不存在或不可解析：{}（{e}）",
+                self.workspace_root.display()
+            ))
+        })?;
+        if !ws.is_dir() {
+            return Err(AppError::Invalid(format!(
+                "工作区根不是目录：{}",
+                ws.display()
+            )));
+        }
+        let mut writable = vec![ws.clone()];
+        for extra in canonical_existing_dirs(&self.extra_writable_roots) {
+            if !writable.contains(&extra) {
+                writable.push(extra);
+            }
+        }
+        let ro_cands = canonical_existing_dirs(&self.read_only_roots);
+        let mut read_only = Vec::new();
+        for ro in ro_cands {
+            if !writable.iter().any(|w| ro.starts_with(w)) && !read_only.contains(&ro) {
+                read_only.push(ro);
+            }
+        }
+        Ok(ResolvedRoots {
+            workspace: ws,
+            writable,
+            read_only,
+        })
+    }
+
+    /// 解析并校验目标工作目录：`None`/空串落工作区根；相对路径相对工作区根解析；
+    /// canonicalize 后必须位于允许可写根或只读根内，否则 `AppError::Invalid`。
+    pub fn resolve_work_dir(&self, cwd: Option<&str>) -> AppResult<PathBuf> {
+        let roots = self.resolved_roots()?;
+        resolve_in_roots(cwd, &roots)
+    }
+
+    /// 绑定根集合的策略白名单（仅授声明的可写根与只读根 + 系统临时目录，不再对任意
+    /// cwd 子目录或根外目录下发 `allow_read_write`）。
+    pub fn filesystem_policy(&self) -> AppResult<adk_sandbox::sandbox::SandboxPolicy> {
+        let roots = self.resolved_roots()?;
+        Ok(build_fs_policy(&roots).build())
+    }
+}
+
+fn resolve_in_roots(cwd: Option<&str>, roots: &ResolvedRoots) -> AppResult<PathBuf> {
+    let Some(raw) = cwd.filter(|s| !s.trim().is_empty()) else {
+        return Ok(roots.workspace.clone());
+    };
+    let p = Path::new(raw);
+    // 相对 cwd 相对工作区根（而非宿主进程 cwd）解析；绝对路径直用
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        roots.workspace.join(p)
+    };
+    let canon = resolve_cwd(&candidate.to_string_lossy())?;
+    let in_writable = roots.writable.iter().any(|w| canon.starts_with(w));
+    let in_read_only = roots.read_only.iter().any(|r| canon.starts_with(r));
+    if !in_writable && !in_read_only {
+        return Err(AppError::Invalid(format!(
+            "cwd 越出允许的工作区根范围，拒绝执行：{raw}（解析后 {} 不在允许根内；工作区根 = {}）",
+            canon.display(),
+            roots.workspace.display()
+        )));
+    }
+    Ok(canon)
+}
+
+fn build_fs_policy(roots: &ResolvedRoots) -> adk_sandbox::sandbox::SandboxPolicyBuilder {
+    let temp = std::env::temp_dir();
+    let mut builder = adk_sandbox::sandbox::SandboxPolicyBuilder::new();
+    for w in &roots.writable {
+        builder = builder.allow_read_write(w);
+    }
+    for r in &roots.read_only {
+        if !roots.writable.iter().any(|w| r.starts_with(w)) {
+            builder = builder.allow_read(r);
+        }
+    }
+    // 编译器临时文件仍用系统临时目录（受控宿主临时目录，非调用方任意 cwd）
+    let temp_canon = temp.canonicalize().unwrap_or_else(|_| temp.clone());
+    let temp_covered = roots.writable.iter().any(|w| temp_canon.starts_with(w));
+    if !temp_covered {
+        builder = builder.allow_read_write(&temp);
+    }
+    builder
+}
+
+/// Windows `label_low` 权限前置准备（盘根子目录路径敏感失败根因修复）。
+///
+/// `adk-sandbox` `WindowsEnforcer::grant_path` 对 `ReadWrite` 路径先写 DACL（`RESTRICTED`
+/// ACE），随后调 `label_low`（`SetNamedSecurityInfoW(..., LABEL_SECURITY_INFORMATION)`）
+/// 打 Low 完整性标签。修改强制完整性标签的访问检查需要目录上**显式 ACE 授出的
+/// `WRITE_OWNER`**（对象属主只隐式获得 `READ_CONTROL | WRITE_DAC`，不含 `WRITE_OWNER`）：
+/// - 用户目录树（`C:\\Users\\...`、`%TEMP%`）默认继承 `用户名:(OI)(CI)(F)` 显式 Full
+///   Control（含 `WRITE_OWNER`）→ `label_low` 成功；
+/// - 盘根直接子目录（`D:\\adk-gate-*` 等）只继承盘根默认 ACL（`Administrators F`（非提升令牌
+///   中 Administrators 为 deny-only）、`Authenticated Users M`、`BUILTIN\\Users RX`）→
+///   `WRITE_DAC` 靠属主隐式权成立（DACL 写入成功）但 `WRITE_OWNER` 缺失 → `label_low`
+///   报 `SetNamedSecurityInfoW(label) failed (os error 5)`。
+///
+/// 修法：对可写工作区根用系统 `icacls` 给当前属主 SID 幂等补一条显式 Full Control ACE
+/// （`Owner` 本就有隐式 `WRITE_DAC`，属主自行授予自己 Full Control 不构成任何提权；只加
+/// 一条继承标志 ACE、不递归遍历子树，开销毫秒级，且每进程每规范根只做一次）。
+/// best-effort：若极端宿主上 `icacls` 失败不提前短路，仍交由 `spawn_contained` 原样报完整内层错误。
+#[cfg(target_os = "windows")]
+mod windows_acl_prep {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::{Mutex, OnceLock};
+
+    static PREPARED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    static PRINCIPAL_ARG: OnceLock<Option<String>> = OnceLock::new();
+
+    fn system32_tool(exe: &str) -> PathBuf {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let p = PathBuf::from(root).join("System32").join(exe);
+            if p.is_file() {
+                return p;
+            }
+        }
+        PathBuf::from(exe)
+    }
+
+    /// icacls `/grant` 的授权对象参数：优先 `*SID`（免本地化名称查询），回落 `DOMAIN\\user`。
+    fn principal_arg() -> Option<String> {
+        PRINCIPAL_ARG
+            .get_or_init(|| {
+                if let Ok(out) = Command::new(system32_tool("whoami.exe"))
+                    .args(["/user", "/fo", "csv", "/nh"])
+                    .output()
+                    && out.status.success()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    for tok in text.split('"') {
+                        let sid = tok.trim();
+                        if sid.starts_with("S-1-") && sid.len() > 10 {
+                            return Some(format!("*{sid}:(OI)(CI)F"));
+                        }
+                    }
+                }
+                let name = std::env::var("USERNAME").ok()?;
+                let full = match std::env::var("USERDOMAIN").ok() {
+                    Some(dom) if !dom.is_empty() => format!("{dom}\\{name}"),
+                    _ => name,
+                };
+                Some(format!("{full}:(OI)(CI)F"))
+            })
+            .clone()
+    }
+
+    /// 剥离 canonicalize 产生的 `\\?\\` 前缀（`icacls` 等 Win32 工具不接受扩展长度路径）。
+    fn non_verbatim(p: &Path) -> PathBuf {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            p.to_path_buf()
+        }
+    }
+
+    pub(super) fn ensure_writable_roots_labelable(writable: &[PathBuf]) {
+        let Some(arg) = principal_arg() else { return };
+        for root in writable {
+            let key = root.canonicalize().unwrap_or_else(|_| root.clone());
+            {
+                let guard = PREPARED
+                    .get_or_init(|| Mutex::new(HashSet::new()))
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if guard.contains(&key) {
+                    continue;
+                }
+            }
+            // 不持锁跑子进程；并发重复幂等执行 icacls 无害，成功后入集去重
+            let ok = Command::new(system32_tool("icacls.exe"))
+                .arg(non_verbatim(&key))
+                .arg("/grant")
+                .arg(&arg)
+                .arg("/Q")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                PREPARED
+                    .get_or_init(|| Mutex::new(HashSet::new()))
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key);
+            }
+        }
     }
 }
 
@@ -92,12 +356,11 @@ mod windows_exec {
     use std::time::Duration;
 
     use adk_sandbox::process_tree::JobObject;
-    use adk_sandbox::sandbox::SandboxPolicyBuilder;
     use adk_sandbox::sandbox::windows::WindowsEnforcer;
     use builtin_tools::ShellOutput;
     use util::{AppError, AppResult};
 
-    use super::{PIPE_READ_CAP, minimal_env};
+    use super::{PIPE_READ_CAP, ResolvedRoots, build_fs_policy, minimal_env};
 
     /// System32 下的 cmd.exe 绝对路径：CreateProcessAsUserW 对 bare name 的搜索顺序
     /// 含本进程与工作目录（劫持面），受限令牌路径必须用绝对路径；缺失即 fail-closed。
@@ -130,27 +393,17 @@ mod windows_exec {
     /// 授权路径 RESTRICTED ACL + Job Object 从生到死收束整棵进程树。
     pub(super) async fn exec_confined(
         command: &str,
-        cwd: Option<&Path>,
+        work_dir: &Path,
+        roots: &ResolvedRoots,
         timeout: Duration,
     ) -> AppResult<ShellOutput> {
         let program = cmd_exe()?;
-        // cwd 缺席落系统临时目录（spawn_contained 的 cwd 必传；与授权过的受控目录
-        // 同口径，不落宿主进程目录）
-        let work_dir = cwd.map_or_else(std::env::temp_dir, Path::to_path_buf);
-        // 策略：cwd/系统临时目录读写授权（构建类白名单命令写 target/ 与编译器临时
-        // 文件）；网络 Open——restricted-token 无网络过滤器，restrictive 模式会被
-        // Unenforceable 拒绝，Open 与既有直执继承宿主网络同口径；spawn 放开（cmd /C
-        // 链式启动 git 等子进程）；最小子环境（SystemRoot 由 enforcer 自动补）
-        let temp = std::env::temp_dir();
-        // 命令原文经环境变量原样传递（真机流程测试根治修复）：框架 quote_arg 按
-        // CRT 规则对含空格/引号的整条命令重引号（\" 转义），而 cmd.exe 不认反斜杠
-        // 转义——命令行双重解析把引号打碎，`node -e "code"` 实收代码支离破碎
-        // （实测 exit 0 空 stdout）。环境块传值零解析，命令行仅写展开占位符，
-        // cmd 展开后按原生 shell 语义执行——引号行为与真实终端一致
+        // work_dir 已由 resolve_work_dir 校验在工作区允许根内（cwd=None 落工作区根，
+        // 绝不回落系统临时目录）；文件系统策略只授绑定根集合，不再按任意 cwd 授权。
+        // 网络 Open（restricted-token 无网络过滤器，restrictive 模式会被 Unenforceable
+        // 拒绝）与 process_spawn（cmd /C 链式子进程）保持既有口径。
         const CMD_ENV_KEY: &str = "ADK_AGENT_SHELL_CMD";
-        let mut builder = SandboxPolicyBuilder::new()
-            .allow_read_write(&work_dir)
-            .allow_read_write(&temp)
+        let mut builder = build_fs_policy(roots)
             .allow_network()
             .allow_process_spawn()
             .env(CMD_ENV_KEY, command);
@@ -166,21 +419,16 @@ mod windows_exec {
             OsString::from(format!("%{CMD_ENV_KEY}%")),
         ];
         let mut child = enforcer
-            .spawn_contained(&policy, program.as_os_str(), &args, &work_dir)
+            .spawn_contained(&policy, program.as_os_str(), &args, work_dir)
             .map_err(|e| AppError::Sandbox(format!("受限令牌进程启动失败：{e}")))?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        // EOF：白名单命令不消费输入（对齐既有 Stdio::null 形态）
         drop(child.stdin.take());
 
-        // 输出收集后台化（同步管道 → blocking 线程；Job 收树后写端全关 → EOF 收尾）
         let out_f = tokio::task::spawn_blocking(move || read_capped(stdout));
         let err_f = tokio::task::spawn_blocking(move || read_capped(stderr));
 
         let outcome = tokio::time::timeout(timeout, child.process.wait()).await;
-        // 正常退出与超时都收树（对齐 adk-sandbox run_confined 的 end_tree 语义）：
-        // 后台子孙持管道写端会拖住 EOF，terminate_and_wait 等全树退出后再收输出；
-        // 超时时 Job Object 终止整棵树（替代既有 taskkill /T /F 手工杀树）
         let _ = child
             .job
             .terminate_and_wait_async(JobObject::TERMINATION_WAIT)
@@ -211,17 +459,14 @@ mod unix_exec {
     use std::time::Duration;
 
     use adk_sandbox::{ExecRequest, Language, ProcessBackend, ProcessConfig};
-    // SandboxBackend trait import（返工对照：WSL 集成测试发现 #1 Linux 编译断裂——
-    // ProcessBackend::with_sandbox 产物调用 .execute 走 SandboxBackend trait 方法，
-    // 缺 import 落 E0599；Windows 面不编译本模块故三绿不可见。解锁补丁同款处方）
-    use adk_sandbox::{SandboxBackend, SandboxError, SandboxPolicyBuilder};
+    use adk_sandbox::{SandboxBackend, SandboxError};
     use builtin_tools::ShellOutput;
     use util::{AppError, AppResult};
 
-    use super::minimal_env;
+    use super::{ResolvedRoots, build_fs_policy, minimal_env};
 
-    /// shell 单引号转义：cd 前缀是本层拼接的受控值，但 cwd 来自工具参数（外部输入），
-    /// 单引号内的闭合序列 `'` 转义为 `'\''`，阻断经 cwd 注入第二段命令。
+    /// shell 单引号转义：cd 前缀是本层拼接的受控值，cwd 已经 canonicalize 但仍可能
+    /// 含单引号字符——单引号内的闭合序列 `'` 转义为 `'\''`，阻断经 cwd 注入第二段命令。
     fn shell_quote(path: &Path) -> String {
         format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
     }
@@ -230,29 +475,19 @@ mod unix_exec {
     /// 形态），Seatbelt/bubblewrap 由 `get_enforcer()` 按 target 自动选型并 probe。
     pub(super) async fn exec_enforced(
         command: &str,
-        cwd: Option<&Path>,
+        work_dir: &Path,
+        roots: &ResolvedRoots,
         timeout: Duration,
     ) -> AppResult<ShellOutput> {
         let enforcer = adk_sandbox::get_enforcer()
             .map_err(|e| AppError::Sandbox(format!("沙箱 enforcer 不可用：{e}")))?;
-        // 策略：系统临时目录 + cwd 读写授权（编译器临时文件与 target 写；enforcer 对
-        // 未授权路径 deny-by-default）；spawn 放开（sh -c fork 多命令）；网络默认
-        // Denied——对齐既有 bwrap --unshare-net / seatbelt (deny network*) 口径
-        let temp = std::env::temp_dir();
-        let mut builder = SandboxPolicyBuilder::new()
-            .allow_read_write(&temp)
-            .allow_process_spawn();
-        // ExecRequest 无 cwd 字段：工作目录经受控 cd 前缀表达（code 由本层拼接，
-        // cwd 段经单引号转义收口），路径本体经 allow_read_write 授权进 enforcer 白名单
-        let code = match cwd {
-            Some(dir) => {
-                builder = builder.allow_read_write(dir);
-                format!("cd {} && {}", shell_quote(dir), command)
-            }
-            None => command.to_string(),
-        };
-        let backend =
-            ProcessBackend::with_sandbox(ProcessConfig::default(), enforcer, builder.build());
+        // 策略：绑定根集合读写/只读授权 + 系统临时目录 + spawn（sh -c fork 多命令）；
+        // 网络默认 Denied。ExecRequest 无 cwd 字段：恒经 `cd <work_dir> &&` 进入已校验
+        // 工作目录（cwd=None 亦 cd 到工作区根，绝不落宿主服务进程 cwd）。
+        let builder = build_fs_policy(roots).allow_process_spawn();
+        let policy = builder.build();
+        let code = format!("cd {} && {}", shell_quote(work_dir), command);
+        let backend = ProcessBackend::with_sandbox(ProcessConfig::default(), enforcer, policy);
         let request = ExecRequest {
             language: Language::Command,
             code,
@@ -268,8 +503,6 @@ mod unix_exec {
                 exit_code: result.exit_code,
                 timed_out: false,
             }),
-            // 超时：进程组已被 adk-sandbox 收整树；Timeout 错误不携带部分输出
-            // （deviations 登记），映射为 timed_out 输出保持消费面契约
             Err(SandboxError::Timeout { .. }) => Ok(ShellOutput {
                 stdout: String::new(),
                 stderr: String::new(),
@@ -292,25 +525,24 @@ impl ShellExecutor for SandboxShellExecutor {
         if command.trim().is_empty() {
             return Err(AppError::Invalid("shell 命令为空".into()));
         }
-        // fail-closed：enforcer 缺席（受限令牌 probe 失败 / bwrap 缺席 / seatbelt 禁用）
-        // 不得降级为无沙箱直执——拒绝执行交上层
+        // 先校验 cwd 越界（越界恒在执行前以 InvalidInput/Invalid 拒绝，即便宿主沙箱
+        // 不可用也不放行）；再查 enforcer 可用性——fail-closed 不降级无沙箱直执。
+        let roots = self.resolved_roots()?;
+        let work_dir = resolve_in_roots(cwd, &roots)?;
         if !self.backend.available() {
             return Err(AppError::Sandbox(format!(
                 "沙箱后端不可用：{}",
                 self.backend.backend_name()
             )));
         }
-        let dir = match cwd {
-            Some(c) => Some(resolve_cwd(c)?),
-            None => None,
-        };
         #[cfg(target_os = "windows")]
         {
-            windows_exec::exec_confined(command, dir.as_deref(), timeout).await
+            windows_acl_prep::ensure_writable_roots_labelable(&roots.writable);
+            windows_exec::exec_confined(command, &work_dir, &roots, timeout).await
         }
         #[cfg(not(target_os = "windows"))]
         {
-            unix_exec::exec_enforced(command, dir.as_deref(), timeout).await
+            unix_exec::exec_enforced(command, &work_dir, &roots, timeout).await
         }
     }
 }
@@ -318,16 +550,29 @@ impl ShellExecutor for SandboxShellExecutor {
 #[cfg(test)]
 mod tests {
     use super::{PIPE_READ_CAP, SandboxShellExecutor, minimal_env, resolve_cwd};
+    use adk_sandbox::sandbox::AccessMode;
     use builtin_tools::ShellExecutor as _;
+    use std::path::PathBuf;
     use std::time::Duration;
     use util::AppError;
 
-    /// 引号参数完整性（真机流程测试根治回归锁）：命令经环境变量原样传递——
-    /// `node -e "带空格/引号的代码"` 必须完整到达解释器（此前命令行 CRT 重引号 ×
-    /// cmd 双重解析把引号打碎，node 实收代码残缺、exit 0 空 stdout）。
+    fn temp_root(tag: &str) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap_or_else(|e| panic!("临时目录创建失败({tag}): {e}"));
+        let canon = d
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("canonicalize 失败: {e}"));
+        (d, canon)
+    }
+
+    fn make_exec(ws: &std::path::Path) -> SandboxShellExecutor {
+        SandboxShellExecutor::with_workspace_root(ws.to_path_buf())
+    }
+
     #[tokio::test]
     async fn exec_confined_preserves_quoted_interpreter_args() {
-        let exec = SandboxShellExecutor::new();
+        let (_tmp, ws) = temp_root("quoted");
+        let exec = make_exec(&ws);
         let out = exec
             .exec(
                 "node -e \"console.log('QUOTED-ARG-OK', 1 + 2, 'a b c')\"",
@@ -356,21 +601,15 @@ mod tests {
 
     #[test]
     fn resolve_cwd_canonicalizes_existing_directory() {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("临时目录创建失败: {e}"));
-        let resolved = resolve_cwd(dir.path().to_string_lossy().as_ref())
+        let (_tmp, ws) = temp_root("canon");
+        let resolved = resolve_cwd(ws.to_string_lossy().as_ref())
             .unwrap_or_else(|e| panic!("存在的目录必须解析成功: {e}"));
-        assert_eq!(
-            resolved,
-            dir.path()
-                .canonicalize()
-                .unwrap_or_else(|e| panic!("canonicalize 失败: {e}"))
-        );
+        assert_eq!(resolved, ws);
     }
 
     #[test]
     fn minimal_env_is_platform_allowlist() {
         let env = minimal_env();
-        // PATH 是跨平台必需；其余键存在与否取决于宿主（env 缺失时跳过而非报错）
         if std::env::var_os("PATH").is_some() {
             assert!(
                 env.contains_key("PATH"),
@@ -382,13 +621,13 @@ mod tests {
             "最小子环境不得超过白名单键集: {:?}",
             env.keys()
         );
-        let _ = PIPE_READ_CAP; // 常量在执行路径消费，此处仅保证模块引用完整
+        let _ = PIPE_READ_CAP;
     }
 
     #[test]
     fn empty_command_is_rejected() {
-        // 空命令在 exec 入口拒绝（与旧 split_command 空判定同语义）
-        let ex = SandboxShellExecutor::new();
+        let (_tmp, ws) = temp_root("empty-cmd");
+        let ex = make_exec(&ws);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -400,6 +639,210 @@ mod tests {
         assert!(
             matches!(err, AppError::Invalid(_)),
             "空命令归 Invalid: {err:?}"
+        );
+    }
+
+    /// ① `..` 逃逸、② 根外绝对路径、③ 根内子目录通过、④ 缺省 cwd = 工作区根、
+    /// ⑤ 符号链接指根外拒绝、⑥ 白名单直判链 cwd 同步。
+    #[tokio::test]
+    async fn cwd_bounds_enforced_across_escape_subdir_default_symlink() {
+        let (_ws_tmp, ws) = temp_root("ws");
+        let (outside_tmp, outside_canon) = temp_root("outside");
+        std::fs::create_dir_all(ws.join("sub/inner"))
+            .unwrap_or_else(|e| panic!("建子目录失败: {e}"));
+        let ex = make_exec(&ws);
+
+        // ④ 缺省 cwd（None / 空白串）落 canonical 工作区根
+        assert_eq!(
+            ex.resolve_work_dir(None).unwrap_or_else(|e| panic!("{e}")),
+            ws,
+            "cwd=None 必须落工作区根而非临时目录/进程 cwd"
+        );
+        assert_eq!(
+            ex.resolve_work_dir(Some("   "))
+                .unwrap_or_else(|e| panic!("{e}")),
+            ws
+        );
+
+        // ③ 根内子目录（相对 + 绝对）通过
+        assert_eq!(
+            ex.resolve_work_dir(Some("sub/inner"))
+                .unwrap_or_else(|e| panic!("{e}")),
+            ws.join("sub/inner")
+        );
+        assert_eq!(
+            ex.resolve_work_dir(Some(ws.join("sub").to_string_lossy().as_ref()))
+                .unwrap_or_else(|e| panic!("{e}")),
+            ws.join("sub")
+        );
+
+        // ① `..` 逃逸拒绝（相对 .. 与夹带中段子目录再 .. 逃逸）
+        for esc in ["..", "../outside", "sub/../../..", "sub/../../../etc"] {
+            assert!(
+                matches!(ex.resolve_work_dir(Some(esc)), Err(AppError::Invalid(_))),
+                "`..` 逃逸必须 Invalid: {esc}"
+            );
+            // exec 在触碰 enforcer 前同样以 Invalid 拒绝（不依赖真沙箱探测即可锁）
+            let err = ex
+                .exec("echo should-not-run", Some(esc), Duration::from_secs(5))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("越界 cwd exec 必须报错: {esc}"));
+            assert!(
+                matches!(err, AppError::Invalid(_)),
+                "exec 越界须 Invalid: {err:?}"
+            );
+            assert!(
+                !ex.allows_direct_with_cwd("git status", Some(esc)),
+                "白名单直判链对越界 cwd 不得直放: {esc}"
+            );
+        }
+
+        // ② 根外绝对路径拒绝
+        let outside_s = outside_canon.to_string_lossy().into_owned();
+        assert!(matches!(
+            ex.resolve_work_dir(Some(&outside_s)),
+            Err(AppError::Invalid(_))
+        ));
+        assert!(matches!(
+            ex.exec("echo no", Some(&outside_s), Duration::from_secs(5))
+                .await,
+            Err(AppError::Invalid(_))
+        ));
+
+        // ⑤ symlink 指根外拒绝：canonicalize 后落在根外
+        #[cfg(windows)]
+        fn non_verbatim(p: &std::path::Path) -> String {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        }
+        let link_path = ws.join("escape_link");
+        let created: bool = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside_tmp, &link_path).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let mut ok =
+                    std::os::windows::fs::symlink_dir(outside_tmp.path(), &link_path).is_ok();
+                if !ok {
+                    let st = std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(non_verbatim(&link_path))
+                        .arg(non_verbatim(outside_tmp.path()))
+                        .output();
+                    ok = st.map(|o| o.status.success()).unwrap_or(false);
+                }
+                ok
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if created {
+            assert!(
+                matches!(
+                    ex.resolve_work_dir(Some("escape_link")),
+                    Err(AppError::Invalid(_))
+                ),
+                "指向根外的符号链接/junction 经 canonicalize 后必须拒绝"
+            );
+        } else {
+            // 宿主无 symlink 权限且 junction 失败：条件跳过链接专项，改以同根下子目录
+            // 链接对照锚验证链接解析函数不破坏正常子路径（并在任务回报说明）。
+            assert!(
+                link_path.symlink_metadata().is_err(),
+                "未创建链接才允许跳过"
+            );
+            assert!(
+                ex.resolve_work_dir(Some("sub")).is_ok(),
+                "替代锚：根内子目录正常通过"
+            );
+        }
+
+        // ⑤b 根内 symlink 指根内子目录 → 允许（若链接可创建）
+        let inner_link = ws.join("sub_link");
+        let inner_created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(ws.join("sub/inner"), &inner_link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let mut ok =
+                    std::os::windows::fs::symlink_dir(ws.join("sub/inner"), &inner_link).is_ok();
+                if !ok {
+                    let st = std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(non_verbatim(&inner_link))
+                        .arg(non_verbatim(&ws.join("sub/inner")))
+                        .output();
+                    ok = st.map(|o| o.status.success()).unwrap_or(false);
+                }
+                ok
+            }
+        };
+        if inner_created {
+            assert_eq!(
+                ex.resolve_work_dir(Some("sub_link"))
+                    .unwrap_or_else(|e| panic!("{e}")),
+                ws.join("sub/inner")
+                    .canonicalize()
+                    .unwrap_or_else(|e| panic!("{e}"))
+            );
+        }
+        drop(outside_tmp);
+    }
+
+    #[test]
+    fn policy_grants_only_bound_roots_not_arbitrary_cwd_or_ro_writes() {
+        let (_ws_tmp, ws) = temp_root("pol-ws");
+        let (ro_tmp, ro_canon) = temp_root("pol-ro");
+        let (extra_tmp, extra_canon) = temp_root("pol-extra");
+        std::fs::create_dir_all(ws.join("deep/nested")).unwrap_or_else(|e| panic!("{e}"));
+        let ex = make_exec(&ws)
+            .with_read_only_roots(vec![ro_tmp.path().to_path_buf()])
+            .with_writable_roots(vec![extra_tmp.path().to_path_buf()]);
+
+        // 只读根内子目录可作为 cwd 进入
+        let ro_sub = ro_canon.join("sub");
+        std::fs::create_dir_all(&ro_sub).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            ex.resolve_work_dir(Some(&ro_sub.to_string_lossy()))
+                .unwrap_or_else(|e| panic!("{e}")),
+            ro_sub
+        );
+
+        let policy = ex
+            .filesystem_policy()
+            .unwrap_or_else(|e| panic!("policy: {e}"));
+        let rw_paths: Vec<&PathBuf> = policy
+            .allowed_paths
+            .iter()
+            .filter(|p| p.mode == AccessMode::ReadWrite)
+            .map(|p| &p.path)
+            .collect();
+        assert!(rw_paths.iter().any(|p| **p == ws), "工作区根必须可写");
+        assert!(
+            rw_paths.iter().any(|p| **p == extra_canon),
+            "声明额外可写根可写"
+        );
+        assert!(
+            !rw_paths.iter().any(|p| p.starts_with(&ro_canon)),
+            "只读根不得出现在可写授权中: {rw_paths:?}"
+        );
+        assert!(
+            policy
+                .allowed_paths
+                .iter()
+                .any(|p| p.mode == AccessMode::ReadOnly && p.path == ro_canon),
+            "只读根必须获 ReadOnly 授权"
+        );
+        assert!(
+            !rw_paths.iter().any(|p| p.starts_with(ws.join("deep"))),
+            "不得对调用方 cwd 子目录单独下发整目录 allow_read_write: {rw_paths:?}"
         );
     }
 }

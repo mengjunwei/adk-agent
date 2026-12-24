@@ -7,7 +7,7 @@ use adk_tool::FunctionTool;
 use serde_json::{Value, json};
 use util::AppResult;
 
-use tools::OutputGovernor;
+use tools::{OutputGovernor, ToolResultStore};
 
 /// 执行输出。
 #[derive(Debug, Clone)]
@@ -35,7 +35,8 @@ pub trait ShellExecutor: Send + Sync {
 pub struct ShellArgs {
     /// Shell command to execute inside the sandbox.
     pub command: String,
-    /// Working directory for the command (default: the workspace root).
+    /// Working directory inside the workspace root (relative or absolute inside
+    /// it; default: the workspace root). Paths outside the workspace are rejected.
     #[serde(default)]
     pub cwd: Option<String>,
     /// Per-call timeout in seconds (default: 60).
@@ -46,6 +47,17 @@ pub struct ShellArgs {
 pub fn shell_tool(
     executor: Arc<dyn ShellExecutor>,
     governor: Arc<OutputGovernor>,
+) -> Arc<dyn Tool> {
+    shell_tool_with_results(executor, governor, None)
+}
+
+/// shell 工具（带可选会话级 tool-results 落盘 store）：Some 时超阈值 stdout/stderr
+/// 先经共享 `ToolResultStore` 完整脱敏落盘（截断前全文）并附 truncated/saved_path/
+/// saved_bytes 回执；None 时保持原 OutputGovernor 纯截断行为。
+pub fn shell_tool_with_results(
+    executor: Arc<dyn ShellExecutor>,
+    governor: Arc<OutputGovernor>,
+    results: Option<ToolResultStore>,
 ) -> Arc<dyn Tool> {
     Arc::new(
         FunctionTool::new(
@@ -59,11 +71,13 @@ IMPORTANT: avoid using this for file reading/searching/editing — prefer the de
 tools instead, they give the user a much better experience: read_file (NOT cat/head/tail), \
 glob_files (NOT find/dir), grep_files (NOT grep/rg/select-string), write_file/edit_file \
 (NOT echo/sed redirection). For fetching public web content use `web_fetch` instead of \
-curl/wget. Runs with cwd at the workspace root unless `cwd` is given; times out after \
+curl/wget. Runs with cwd at the workspace root unless `cwd` is given (cwd must stay \
+inside the workspace root; paths outside it are rejected); times out after \
 60 seconds unless `timeout_sec` is set.",
-            move |_ctx: Arc<dyn ToolContext>, args: Value| {
+            move |ctx: Arc<dyn ToolContext>, args: Value| {
                 let executor = executor.clone();
                 let governor = governor.clone();
+                let results = results.clone();
                 async move {
                     let command = args
                         .get("command")
@@ -88,20 +102,56 @@ curl/wget. Runs with cwd at the workspace root unless `cwd` is given; times out 
                     let out = executor
                         .exec(command, cwd.as_deref(), timeout)
                         .await
-                        .map_err(|e| {
-                            adk_core::AdkError::new(
+                        .map_err(|e| match &e {
+                            // cwd 越界 / 参数非法 → InvalidInput 友好回执（模型可自纠改
+                            // cwd 重发），而非误报 Unavailable「服务不可用」
+                            util::AppError::Invalid(_) => crate::err::input_err(e.to_string()),
+                            _ => adk_core::AdkError::new(
                                 adk_core::ErrorComponent::Tool,
                                 adk_core::ErrorCategory::Unavailable,
                                 "tool.shell.failed",
                                 e.to_string(),
-                            )
+                            ),
                         })?;
-                    Ok(json!({
-                        "stdout": governor.govern(&out.stdout),
-                        "stderr": governor.govern(&out.stderr),
-                        "exitCode": out.exit_code,
-                        "timedOut": out.timed_out,
-                    }))
+                    if let Some(store) = results {
+                        let session_id = ctx.session_id().to_string();
+                        let sg = store
+                            .govern_text(&session_id, "shell-stdout", &out.stdout, "txt")
+                            .await;
+                        let eg = store
+                            .govern_text(&session_id, "shell-stderr", &out.stderr, "txt")
+                            .await;
+                        let mut v = json!({
+                            "stdout": sg.text,
+                            "stderr": eg.text,
+                            "exitCode": out.exit_code,
+                            "timedOut": out.timed_out,
+                            "truncated": sg.truncated || eg.truncated,
+                        });
+                        // saved_path/saved_bytes：主 stdout 落盘优先，stdout 未落盘而
+                        // stderr 落盘时指向 stderr 完整文件（两流行内亦各带自身指路提示）
+                        let (p, b) = match (sg.saved_path, sg.saved_bytes) {
+                            (Some(p), Some(b)) => (Some(p), Some(b)),
+                            _ => match (eg.saved_path, eg.saved_bytes) {
+                                (Some(p), Some(b)) => (Some(p), Some(b)),
+                                _ => (None, None),
+                            },
+                        };
+                        if let (Some(p), Some(b)) = (p, b)
+                            && let Some(obj) = v.as_object_mut()
+                        {
+                            obj.insert("saved_path".into(), json!(p));
+                            obj.insert("saved_bytes".into(), json!(b));
+                        }
+                        Ok(v)
+                    } else {
+                        Ok(json!({
+                            "stdout": governor.govern(&out.stdout),
+                            "stderr": governor.govern(&out.stderr),
+                            "exitCode": out.exit_code,
+                            "timedOut": out.timed_out,
+                        }))
+                    }
                 }
             },
         )
