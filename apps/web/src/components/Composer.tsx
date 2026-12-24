@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type ReactNode,
+} from 'react';
 import type { UploadAck } from '@/api/types';
 import type { MessageAttachment } from '@/state/chat';
 import { formatSize } from '@/utils/attachments';
@@ -29,15 +36,18 @@ export interface ComposerProps {
   disabled?: boolean;
   /** 发送：attachments 为已上传附件元数据（无附件时以单参调用，兼容纯文本形态） */
   onSend(text: string, attachments?: MessageAttachment[]): void;
+  /** 运行中 Enter/发送钮：默认本地排队（不调 /steer） */
   onSteer(text: string): void;
   onCancel(): void;
   /** 附件上传通道（ChatPage 注入 client.upload）；缺省时附件按钮隐藏 */
   upload?: (file: File) => Promise<UploadAck>;
-  /** steer 可见队列（P1 审计 #1）：运行中发送的持久承载——条目在输入区上方
-   *  可见可删（发送即入队不等 SSE 回执；随 run 终态清空=已消费） */
+  /** 本地消息队列可见承载：条目在输入区上方按 FIFO 展示、逐条可删，
+   *  轮次终态后由队列注册表逐条作为新轮派发（不由 reducer 终态清空） */
   steerQueue?: { id: string; text: string }[];
   /** 队列条目删除（用户点 × 从队列摘除不发送） */
   onRemoveSteer?(id: string): void;
+  /** 队列条目「立即插入当前轮」（显式调 POST /steer 打断当前思路，先出队防重发） */
+  onSteerNow?(id: string): void;
   /** 上下文容量圆环数据源（ChatPage 透传 state.usage）；null 时圆环隐藏 */
   usage?: { used: number; window: number; breakdown?: UsageBreakdownItem[] } | null;
   /** 附件 vision 门控（审计 P3 #24）：false=当前模型无图片理解能力——图片文件
@@ -66,10 +76,7 @@ export interface ComposerProps {
   sessionControls?: {
     thinkingLevel: string | null;
     approvalPolicy: string | null;
-    onControlChange(patch: {
-      thinkingLevel?: string | null;
-      approvalPolicy?: string | null;
-    }): void;
+    onControlChange(patch: { thinkingLevel?: string | null; approvalPolicy?: string | null }): void;
   } | null;
   /** 模型快切（W-NEW-14 composer 对齐 zcode 批 + 控件 zcode 化批）：三者齐备才
    *  渲染控件（缺省隐藏——非会话态/无团队归属不显）。label=当前绑定模型
@@ -174,7 +181,9 @@ export function Composer(props: ComposerProps) {
       // 全文件类型建 objectURL（审计 P3 #23）：图片预览 + 文档下载链接（blob URL
       // 指向本地文件原字节——气泡胶囊 <a download> 可取回原文件）
       const previewUrl = URL.createObjectURL(file);
-      setDrafts((prev) => prev.concat({ key, file, ack: null, failed: false, previewUrl, isImage }));
+      setDrafts((prev) =>
+        prev.concat({ key, file, ack: null, failed: false, previewUrl, isImage }),
+      );
       // 上传回执按 key 回填（chip 已被移除则映射落空，自然丢弃）
       props.upload(file).then(
         (ack) => setDrafts((prev) => prev.map((d) => (d.key === key ? { ...d, ack } : d))),
@@ -190,9 +199,7 @@ export function Composer(props: ComposerProps) {
   const retryDraft = (key: number) => {
     const target = drafts.find((d) => d.key === key);
     if (!target || !props.upload || uploading) return;
-    setDrafts((prev) =>
-      prev.map((d) => (d.key === key ? { ...d, failed: false, ack: null } : d)),
-    );
+    setDrafts((prev) => prev.map((d) => (d.key === key ? { ...d, failed: false, ack: null } : d)));
     props.upload(target.file).then(
       (ack) => setDrafts((prev) => prev.map((d) => (d.key === key ? { ...d, ack } : d))),
       () => setDrafts((prev) => prev.map((d) => (d.key === key ? { ...d, failed: true } : d))),
@@ -301,14 +308,10 @@ export function Composer(props: ComposerProps) {
     /* 输入区外层全宽（左右 16px 与消息列同缘；底 16px——参照 dock 的 pb-4）：
        无分隔线无底色，消息列不滚入其下 */
     <div className="input-area">
-      {/* steer 可见队列（P1 审计 #1）：运行中发送的持久承载——条目在此可见可删，
-          未消费的消息不进聊天气泡（队列是唯一持久可见处；3 秒 SteerNotice 只承担
-          即时反馈）。条目随 run 终态清空（已消费进本轮）或用户手动删除 */}
+      {/* 本地消息队列（FIFO 逐条新轮派发）：运行中回车进本地队列，轮末终态后
+          按序自动发送；「立即插入当前轮」显式走 steer 打断，删除钮单条摘除 */}
       {props.steerQueue && props.steerQueue.length > 0 ? (
-        <div
-          className="composer-queue"
-          data-testid="steer-queue"
-        >
+        <div className="composer-queue" data-testid="steer-queue">
           <div className="composer-queue-count" data-testid="steer-queue-count">
             待处理 {props.steerQueue.length} 条（下轮自动处理）
           </div>
@@ -317,6 +320,18 @@ export function Composer(props: ComposerProps) {
               <span className="composer-queue-text" title={q.text}>
                 {q.text}
               </span>
+              {props.onSteerNow ? (
+                <button
+                  type="button"
+                  aria-label={`立即插入当前轮 ${q.text}`}
+                  title="立即插入当前轮（steer 注入进行中轮次，会打断当前思路）"
+                  className="cursor-pointer rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
+                  data-testid="steer-queue-insert-now"
+                  onClick={() => props.onSteerNow?.(q.id)}
+                >
+                  立即插入当前轮
+                </button>
+              ) : null}
               <button
                 type="button"
                 aria-label={`移除待处理 ${q.text}`}
@@ -357,7 +372,9 @@ export function Composer(props: ComposerProps) {
                   <div
                     key={d.key}
                     className="pending-img-chip"
-                    data-upload-status={d.ack !== null ? 'ready' : d.failed ? 'failed' : 'uploading'}
+                    data-upload-status={
+                      d.ack !== null ? 'ready' : d.failed ? 'failed' : 'uploading'
+                    }
                   >
                     <img src={d.previewUrl} alt={d.file.name} />
                     {d.ack !== null ? (
@@ -400,13 +417,18 @@ export function Composer(props: ComposerProps) {
                   <span
                     key={d.key}
                     className="pending-doc-chip"
-                    data-upload-status={d.ack !== null ? 'ready' : d.failed ? 'failed' : 'uploading'}
+                    data-upload-status={
+                      d.ack !== null ? 'ready' : d.failed ? 'failed' : 'uploading'
+                    }
                   >
                     <span className="pending-doc-icon">
                       <Icon size={16}>{ICON_FILE_TEXT}</Icon>
                     </span>
                     <span className="min-w-0 max-w-40 flex-1">
-                      <span className="pending-doc-name" title={`${d.file.name} · ${formatSize(d.file.size)}`}>
+                      <span
+                        className="pending-doc-name"
+                        title={`${d.file.name} · ${formatSize(d.file.size)}`}
+                      >
                         {d.file.name}
                       </span>
                       <span className="pending-doc-type">{fileTypeOf(d.file.name)}</span>
@@ -491,10 +513,7 @@ export function Composer(props: ComposerProps) {
             {/* vision 门控提示（审计 P3 #24 对齐参考实现 plus-menu-hint 文案）：
                 无 VL 模型时「+」旁常显——图片被拒收的在场解释 */}
             {!props.running && props.upload && props.visionEnabled === false ? (
-              <span
-                className="text-[11px] text-[var(--muted)]"
-                data-testid="vision-hint"
-              >
+              <span className="text-[11px] text-[var(--muted)]" data-testid="vision-hint">
                 当前模型不支持图片输入
               </span>
             ) : null}
@@ -554,9 +573,7 @@ export function Composer(props: ComposerProps) {
                   {
                     value: '',
                     title: '默认模型',
-                    desc: props.modelSelector.emptyHint
-                      ? '当前未指定模型'
-                      : '跟随团队默认设置',
+                    desc: props.modelSelector.emptyHint ? '当前未指定模型' : '跟随团队默认设置',
                     icon: <Icon size={14}>{ICON_BRAIN}</Icon>,
                     selected:
                       props.modelSelector.value == null ||
@@ -591,15 +608,13 @@ export function Composer(props: ComposerProps) {
               />
             ) : null}
             {props.running ? (
-              /* 运行中单钮两态（参照实现语义：一钮随输入切换——空文本=打断
-                 方块；有文本=发送即 steer（参照「加入队列」同发送钮形态）。两钮
-                 并排语义冗余且打断/发送误触风险，用户实测裁定撤并） */
+              /* 运行中单钮两态：空文本=打断方块；有文本=加入本地队列（下轮自动处理） */
               text.trim().length > 0 ? (
                 <button
                   type="submit"
                   disabled={props.disabled}
-                  aria-label="插入指示"
-                  title="插入指示（运行中追加，本轮剩余推理中使用）"
+                  aria-label="排队发送"
+                  title="加入队列（当前轮结束后自动处理）"
                   className="tool-btn pill-btn"
                 >
                   <Icon size={16}>{ICON_ARROW_UP}</Icon>

@@ -22,7 +22,6 @@ const empty: ChatState = {
   usage: null,
   pendingApproval: null,
   steerNote: null,
-  steerQueue: [],
   goal: null,
   boardNotice: null,
   subagents: {},
@@ -650,13 +649,11 @@ describe('applySseEvent 缺口事件', () => {
     let s = applySseEvent(empty, { type: 'run_started', runId: 'r-1' });
     s = applySseEvent(s, { type: 'tool_call_started', callId: 'c-1', tool: 'shell' });
     s = applySseEvent(s, { type: 'text_delta', delta: '半截' });
-    s = chatReducer(s, { type: 'steer_enqueue', id: 'q-1', text: '排队指示' });
     // abort SSE 即本地兜底：流断后 outcome_unknown/run_interrupted 不再到达
     s = chatReducer(s, { type: 'cancel_local' });
     expect(s.running).toBe(false);
     expect(s.activeRunId).toBeNull();
     expect(s.pendingApproval).toBeNull();
-    expect(s.steerQueue).toEqual([]);
     expect(s.items.find((it) => it.kind === 'tool')?.status).toBe('aborted');
     // streaming 气泡同帧落定（不再"仍在打字"假活动）
     const msg = s.items.find((it) => it.kind === 'message');
@@ -2376,51 +2373,21 @@ describe('chatReducer usage_restore 回放用量恢复（审计 P2 销账）', (
   });
 });
 
-describe('chatReducer steer 可见队列（P1 审计 #1）', () => {
-  it('steer_enqueue 乐观入队（多条保序）、steer_remove 按 id 摘除', () => {
-    let s = chatReducer(empty, { type: 'steer_enqueue', id: 'q-1', text: '第一条' });
-    s = chatReducer(s, { type: 'steer_enqueue', id: 'q-2', text: '第二条' });
-    expect(s.steerQueue).toEqual([
-      { id: 'q-1', text: '第一条' },
-      { id: 'q-2', text: '第二条' },
-    ]);
-    s = chatReducer(s, { type: 'steer_remove', id: 'q-1' });
-    expect(s.steerQueue).toEqual([{ id: 'q-2', text: '第二条' }]);
-    // 不存在的 id 幂等
-    s = chatReducer(s, { type: 'steer_remove', id: 'q-9' });
-    expect(s.steerQueue).toEqual([{ id: 'q-2', text: '第二条' }]);
+describe('chatReducer 队列派发消息项寻址（队列态由 steerQueue 注册表独立持有）', () => {
+  it('optimistic_user 支持指定 id，remove_items 精确回收指定消息项（不动其余气泡）', () => {
+    let s = chatReducer(empty, { type: 'optimistic_user', id: 'keep-1', text: '首轮提问' });
+    s = chatReducer(s, { type: 'optimistic_user', id: 'qb-1', text: '排队第一条' });
+    s = chatReducer(s, { type: 'remove_items', ids: ['qb-1'] });
+    const texts = s.items.flatMap((it) => (it.kind === 'message' ? [it.text] : []));
+    expect(texts).toEqual(['首轮提问']);
+    // 不存在 id 幂等
+    s = chatReducer(s, { type: 'remove_items', ids: ['missing'] });
+    expect(s.items).toHaveLength(1);
   });
 
-  it('run 三终态清空队列（服务端消费完成/错误/中断——条目不跨轮滞留）', () => {
-    const enqueue = (s: ChatState): ChatState =>
-      chatReducer(s, { type: 'steer_enqueue', id: 'q-1', text: '待消费指示' });
-    let s = applySseEvent(enqueue(empty), { type: 'run_started', runId: 'r-1' });
-    expect(s.steerQueue).toHaveLength(1);
-    s = applySseEvent(s, { type: 'run_finished', runId: 'r-1' });
-    expect(s.steerQueue).toEqual([]);
-    s = applySseEvent(enqueue(s), { type: 'run_started', runId: 'r-2' });
-    s = applySseEvent(s, {
-      type: 'run_error',
-      runId: 'r-2',
-      envelope: { code: 9001, message: '上游超时', detail: null, traceId: '' },
-    });
-    expect(s.steerQueue).toEqual([]);
-    s = applySseEvent(enqueue(s), { type: 'run_started', runId: 'r-3' });
-    s = applySseEvent(s, { type: 'run_interrupted', runId: 'r-3', reason: '用户取消' });
-    expect(s.steerQueue).toEqual([]);
-  });
-
-  it('steer_accepted 只落 steerNote 不动队列（条目保留到 run 终态）', () => {
-    let s = chatReducer(empty, { type: 'steer_enqueue', id: 'q-1', text: '待消费指示' });
-    s = applySseEvent(s, { type: 'steer_accepted', note: 'steer s1 已注入' });
-    expect(s.steerQueue).toEqual([{ id: 'q-1', text: '待消费指示' }]);
+  it('steer_accepted 只落 steerNote', () => {
+    const s = applySseEvent(empty, { type: 'steer_accepted', note: 'steer s1 已注入' });
     expect(s.steerNote?.text).toBe('steer s1 已注入');
-  });
-
-  it('session_switching 归零清队列（切换会话不残留旧队列条目）', () => {
-    let s = chatReducer(empty, { type: 'steer_enqueue', id: 'q-1', text: '旧会话指示' });
-    s = chatReducer(s, { type: 'session_switching' });
-    expect(s.steerQueue).toEqual([]);
   });
 });
 

@@ -1,9 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, useParams, useSearchParams, useNavigate } from 'react-router';
 import { useApi } from '@/api/context';
 import { ApiError } from '@/api/client';
 import { msg } from '@/feedback';
-import type { GoalSnapshot, ModelDto, Page, ProviderDto, SubagentSnapshot } from '@/api/types';
+import type {
+  GoalSnapshot,
+  ModelDto,
+  Page,
+  ProviderDto,
+  SseEvent,
+  SubagentSnapshot,
+} from '@/api/types';
 import { EMPTY_SETTINGS } from '@/utils/sessionSettings';
 import {
   useGoalSnapshot,
@@ -19,7 +26,8 @@ import {
   hasCapability,
   useCapabilities,
 } from '@/capabilities';
-import { ChatProvider, useChatState, useChatDispatch } from '@/state/chat';
+import { ChatProvider, useChatState, useChatDispatch, type MessageAttachment } from '@/state/chat';
+import { getSteerQueueRegistry, type ForegroundSink } from '@/state/steerQueue';
 import { MessageList, type TurnJump } from '@/components/MessageList';
 import { Composer } from '@/components/Composer';
 import { TurnNav, type TurnEntry } from '@/components/TurnNav';
@@ -179,7 +187,20 @@ function ChatInner(props: { sessionId: string }) {
     dropSeqRef.current += 1;
     setDropPayload({ files, seq: dropSeqRef.current });
   };
-  const run = useRunStream(client, props.sessionId);
+  const queueRegistry = useMemo(() => getSteerQueueRegistry(client), [client]);
+  const subscribeQueue = useCallback(
+    (cb: () => void) => queueRegistry.subscribe(cb),
+    [queueRegistry],
+  );
+  // 队列按 sessionId 键隔离订阅：切会话首帧即只读当前会话队列（不闪旧会话队列）
+  const steerQueue = useSyncExternalStore(subscribeQueue, () =>
+    queueRegistry.getQueue(props.sessionId),
+  );
+  const onRunLifecycle = useCallback(
+    (ev: SseEvent) => queueRegistry.handleStreamEvent(props.sessionId, ev),
+    [queueRegistry, props.sessionId],
+  );
+  const run = useRunStream(client, props.sessionId, { onLifecycleEvent: onRunLifecycle });
   // ask 草稿记忆生产清空入口（评审 M-2：模块级 Map 增长收口）——cleanup 承载
   // 会话切换（sessionId 变更先卸后挂）与页面卸载两时机；pending 期卸载且永不
   // 落定的草稿条目不再跨会话累积（StrictMode 双挂载清空空 Map 无副作用）。
@@ -305,7 +326,58 @@ function ChatInner(props: { sessionId: string }) {
   // 活跃 run 刷新恢复订阅（脱管终结）：回放装载完成后查运行态——运行中则挂 GET
   // run/stream 续流（text_delta 等增量从挂流时刻起续；刷新前已损失的增量不追溯，
   // 轮末整轮 message 行落库回放兜底——下次重进完整）
-  useRunRestore(client, props.sessionId, state.loaded);
+  useRunRestore(client, props.sessionId, state.loaded, {
+    onLifecycleEvent: onRunLifecycle,
+    // 注册表自有队列流在跑时跳过 GET run/stream 恢复挂流（挂流前实时判定），防双通道重复增量
+    shouldSkipStream: () => queueRegistry.hasActiveQueueRun(props.sessionId),
+  });
+
+  // ── 本地消息队列编排（Zed MessageQueue 纪律：运行中入本地队列，终态后逐条 FIFO）──
+  const queueApprovalPending =
+    Boolean(state.pendingApproval) || restoredApprovals.length > 0 || approvalBusy;
+  const { pushEvent: runPushEvent } = run;
+  const queueSink = useMemo<ForegroundSink>(
+    () => ({
+      pushEvent: (ev) => runPushEvent(ev),
+      addOptimisticUser: (text, id) => dispatch({ type: 'optimistic_user', text, id }),
+      removeItems: (ids) => dispatch({ type: 'remove_items', ids }),
+    }),
+    [runPushEvent, dispatch],
+  );
+  useEffect(() => {
+    queueRegistry.attachForeground(props.sessionId, queueSink);
+    return () => queueRegistry.detachForeground(props.sessionId);
+  }, [queueRegistry, props.sessionId, queueSink]);
+  useEffect(() => {
+    queueRegistry.setForegroundFlags(props.sessionId, {
+      loaded: state.loaded,
+      running: state.running,
+      approvalPending: queueApprovalPending,
+    });
+  }, [queueRegistry, props.sessionId, state.loaded, state.running, queueApprovalPending]);
+
+  // 运行中（含 run_status 恢复的在途标记/队列轮在途）或有队列积压才排队；非运行即发
+  const handleSend = (text: string, attachments?: MessageAttachment[]) => {
+    if (state.running || queueRegistry.isBusy(props.sessionId) || steerQueue.length > 0) {
+      queueRegistry.enqueue(props.sessionId, text);
+      return;
+    }
+    queueRegistry.noteNormalRunStart(props.sessionId);
+    void run.start(text, attachments).catch((e: unknown) => {
+      queueRegistry.noteNormalRunError(props.sessionId);
+      msg.error(e instanceof Error ? e.message : '发送失败');
+    });
+  };
+  const handleSteerNow = (id: string) => {
+    // 先出队防重发，再调 POST /steer（无论回执快慢都不会被自动派发二次发出）
+    const item = queueRegistry.takeItem(props.sessionId, id);
+    if (!item) return;
+    void run.steer(item.text).then(
+      () => msg.info('已立即插入当前轮'),
+      (e: unknown) =>
+        msg.error(`立即插入失败：${e instanceof Error ? e.message : '当前无活跃轮次'}`),
+    );
+  };
 
   // ── 附件 vision 门控（审计 P3 #24）──
   // 当前模型 vision 能力解析：会话 modelId（null=跟随默认 → isDefault 模型）在
@@ -329,7 +401,9 @@ function ChatInner(props: { sessionId: string }) {
     void (async () => {
       try {
         // /api/teams/{teamId}/models 返回裸数组（非 Page 信封）：双形态兼容（SessionSettingsPage 同款）
-        const page = await client.httpFetch<Page<ModelDto> | ModelDto[]>(`/api/teams/${teamId}/models`);
+        const page = await client.httpFetch<Page<ModelDto> | ModelDto[]>(
+          `/api/teams/${teamId}/models`,
+        );
         if (!alive || !page) return;
         const models = Array.isArray(page) ? page : (page.items ?? []);
         if (alive) setTeamModels(models);
@@ -371,7 +445,10 @@ function ChatInner(props: { sessionId: string }) {
         providerId: model ? model.providerId : null,
       };
       void client
-        .httpFetch(`/api/sessions/${props.sessionId}`, { method: 'PATCH', json: { settings: nextSettings } })
+        .httpFetch(`/api/sessions/${props.sessionId}`, {
+          method: 'PATCH',
+          json: { settings: nextSettings },
+        })
         .then(() => {
           msg.success(model ? `已切换模型：${model.displayName}` : '已切换为默认模型');
           return reloadSession();
@@ -390,7 +467,10 @@ function ChatInner(props: { sessionId: string }) {
       if (!session) return;
       const nextSettings = { ...EMPTY_SETTINGS, ...(session.settings ?? {}), ...patch };
       void client
-        .httpFetch(`/api/sessions/${props.sessionId}`, { method: 'PATCH', json: { settings: nextSettings } })
+        .httpFetch(`/api/sessions/${props.sessionId}`, {
+          method: 'PATCH',
+          json: { settings: nextSettings },
+        })
         .then(() => {
           msg.success('会话设置已更新');
           return reloadSession();
@@ -861,25 +941,23 @@ function ChatInner(props: { sessionId: string }) {
                 }
                 // 附件 vision 门控（审计 P3 #24）：无 VL 模型拒收图片项 + 提示行
                 visionEnabled={visionEnabled}
-                // attachments 元数据经 run.start 透传：id 随 run 请求携带（模型可读），
-                // 元数据随 optimistic 气泡落位（当轮附件区渲染）
-                onSend={(text, attachments) => void run.start(text, attachments)}
+                // 空闲直发新一轮（run.start 乐观气泡 + attachments 透传）；被占用则排队
+                onSend={(text, attachments) => handleSend(text, attachments)}
                 // 拖拽文件入会话（对齐参照实现 Z2）：全窗 drop 的文件经 seq 触发注入
                 // composer 附件草稿（pickFiles 同链路——上传/预览/chips 与「+」共用），
                 // 运行中拖入也收（草稿保留待下轮发送语义）
                 dropFiles={dropPayload}
-                // steer 乐观入队（P1 审计 #1）：发送即入可见队列（Composer 上方条目承载，
-                // 不等 SSE 回执——steer_accepted 的 note 是固定文案不含用户文本，无法还原
-                // 条目内容）；POST /steer 失败出队回滚；成功后条目保留到 run 终态（服务端
-                // 消费完成清空——reducer 三终态清 steerQueue）
-                onSteer={(text) => {
-                  const steerId = `sq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-                  dispatch({ type: 'steer_enqueue', id: steerId, text });
-                  run.steer(text).catch(() => dispatch({ type: 'steer_remove', id: steerId }));
+                // 本地消息队列（Zed MessageQueue 纪律）：运行中回车只入本地可见队列
+                //（localStorage 按 sessionId 持久化），不调 POST /steer；终态后按 FIFO
+                // 逐条作为新一轮发送（每条独立 user bubble，一条一轮不批排干）
+                onSteer={(text) => queueRegistry.enqueue(props.sessionId, text)}
+                onCancel={() => {
+                  run.cancel();
+                  queueRegistry.noteLocalCancel(props.sessionId);
                 }}
-                onCancel={run.cancel}
-                steerQueue={state.steerQueue}
-                onRemoveSteer={(id) => dispatch({ type: 'steer_remove', id })}
+                steerQueue={steerQueue}
+                onRemoveSteer={(id) => queueRegistry.remove(props.sessionId, id)}
+                onSteerNow={handleSteerNow}
                 // composer 上沿状态胶囊组（胶囊组重构批）：goal+activity 并排互斥单开
                 //（StatusCapsuleGroup 容器在 Composer 侧；goal 五回调/判定装配原样）
                 statusCapsules={
