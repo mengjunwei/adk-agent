@@ -1,4 +1,4 @@
-//! 输出治理三段管线：压缩 → 截断 → 脱敏。
+//! 输出治理三段管线：压缩（仅折叠连续空行，保留缩进） → 脱敏 → 截断。
 use tools::OutputGovernor;
 use util_redact::Redactor;
 
@@ -25,8 +25,37 @@ fn short_output_untouched_but_redacted() {
 #[test]
 fn compress_whitespace_and_collapse_blank_lines() {
     let gov = OutputGovernor::new(1000, Redactor::new());
-    let out = gov.govern("a\n\n\n\nb     c");
-    assert!(!out.contains("\n\n\n"), "连续空行被压缩");
+    let out = gov.govern("a\n\n\n\nb     c\n   \n\t\n   \nd");
+    assert!(!out.contains("\n\n\n"), "连续空行（含纯空格行）被压缩");
+    assert_eq!(out, "a\n\nb     c\n\nd", "空行折叠但非空行内空格逐字保留");
+}
+
+#[test]
+fn compress_preserves_indentation_and_diff_fidelity() {
+    // 回归锁（原 split_whitespace().join(" ") 剥光缩进致 read_file/edit diff 损毁）：
+    // 缩进、多空格对齐、diff 上下文行的前导空格与空上下文行全部逐字保留。
+    let gov = OutputGovernor::new(10_000, Redactor::new());
+    let diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,5 +1,6 @@\n fn foo() {\n-    let x = 1;\n+    let x   =  2;\n+\n+        let y = 3;\n\n\n     if true {   }\n }";
+    let out = gov.govern(diff);
+    assert_eq!(
+        out,
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,5 +1,6 @@\n fn foo() {\n-    let x = 1;\n+    let x   =  2;\n+\n+        let y = 3;\n\n     if true {   }\n }",
+        "unified diff 上下文/增删前缀与缩进零改动（仅连续空行折叠）"
+    );
+
+    let py =
+        "def outer():\n    def inner():\n        return \"  spaced   out  \"\n    return inner()";
+    assert_eq!(gov.govern(py), py, "Python 缩进与字符串内空格逐字保留");
+
+    // 脱敏仍然先于截断且不破坏缩进（在 clean 之后截断）
+    let small = OutputGovernor::new(40, Redactor::new());
+    let src = "fn main() {\n    let key = \"sk-abcdef1234567890abcdefghijkl\";\n    println!(\"{key}\");\n}";
+    let cleaned = small.clean(src);
+    assert!(
+        cleaned.starts_with("fn main() {\n    let key = \""),
+        "{cleaned}"
+    );
+    assert!(!cleaned.contains("sk-abcdef1234567890"), "密钥已脱敏");
 }
 
 #[test]
