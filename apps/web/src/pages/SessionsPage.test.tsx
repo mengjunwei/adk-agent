@@ -10,7 +10,13 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import { FeedbackBinder, resetFeedback } from '@/feedback';
-import { makeMeFixture, resetMe, setupMe, type Me } from '@/test/tenantTeamTestHarness';
+import {
+  clickWhenReady,
+  makeMeFixture,
+  resetMe,
+  setupMe,
+  type Me,
+} from '@/test/tenantTeamTestHarness';
 
 /** 档②夹具：单租户+多团队（租户列隐/团队列显） */
 function makeTwoTeamsOneTenantMe(): Me {
@@ -202,7 +208,8 @@ describe('SessionsPage（会话管理页 · 导航重设计形态①）', () => 
       }),
     );
     await waitFor(() => expect(screen.getByText('评审评审任务')).toBeInTheDocument());
-    await userEvent.click(screen.getAllByRole('button', { name: '重命名' })[0]!);
+    // 偶发家族收口（遮罩时序）：行钮等可点（pointer-events 非 none / enabled）再点——Table loading 退场晚一帧
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '重命名' })[0]!);
     const titleInput = await screen.findByLabelText('会话标题');
     expect(titleInput).toHaveValue('评审评审任务');
     await userEvent.clear(titleInput);
@@ -232,9 +239,9 @@ describe('SessionsPage（会话管理页 · 导航重设计形态①）', () => 
       }),
     );
     await waitFor(() => expect(screen.getByText('评审评审任务')).toBeInTheDocument());
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '删除' })[0]!);
     expect(screen.getByText(/物理清除，不可恢复/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() =>
       expect(httpFetch).toHaveBeenCalledWith(
         '/api/sessions/s-1',
@@ -260,8 +267,8 @@ describe('SessionsPage（会话管理页 · 导航重设计形态①）', () => 
     );
     await waitFor(() => expect(screen.getByText('评审评审任务')).toBeInTheDocument());
     // 第一笔：删 s-1 成功
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '删除' })[0]!);
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() =>
       expect(httpFetch).toHaveBeenCalledWith(
         '/api/sessions/s-1',
@@ -271,10 +278,10 @@ describe('SessionsPage（会话管理页 · 导航重设计形态①）', () => 
     // 成功路已关弹窗（busy 经 finally 复位——陈旧 loading 不残留；antd 关闭态保 DOM，断言 hidden）
     await waitFor(() => expect(screen.getByText(/物理清除，不可恢复/)).not.toBeVisible());
     // 第二笔：删 s-2——确认钮必须立即可点（不复现卡死）
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[1]!);
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '删除' })[1]!);
     const confirmBtn = screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement;
     expect(confirmBtn.disabled).toBe(false);
-    await userEvent.click(confirmBtn);
+    await clickWhenReady(() => confirmBtn);
     await waitFor(() =>
       expect(httpFetch).toHaveBeenCalledWith(
         '/api/sessions/s-2',
@@ -304,15 +311,16 @@ describe('SessionsPage（会话管理页 · 导航重设计形态①）', () => 
       }),
     );
     await waitFor(() => expect(screen.getByText('评审评审任务')).toBeInTheDocument());
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '删除' })[0]!);
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteCalls).toBe(1));
     // 失败路：弹窗保持打开，busy 经 finally 复位——确认钮恢复可点（重试入口）
     await waitFor(() => {
       const btn = screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement;
       expect(btn.disabled).toBe(false);
     });
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    // 重试确认：等 loading 真正撤下再点（antd Button 的 innerLoading 在 effect 里复位，点击会被吞）
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteCalls).toBe(2));
     // 第二笔成功：弹窗关闭（关闭态保 DOM，断言 hidden）
     await waitFor(() => expect(screen.getByText(/物理清除，不可恢复/)).not.toBeVisible());

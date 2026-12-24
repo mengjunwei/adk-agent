@@ -3,7 +3,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TenantsPage } from '@/pages/platform/TenantsPage';
-import { makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import { clickWhenReady, makeMeFixture, orgError, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 beforeEach(() => {
@@ -116,7 +116,7 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
       client: { listTenants, patchTenant },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '改名' }));
+    await clickWhenReady(() => screen.getByRole('button', { name: '改名' }));
     const nameInput = await screen.findByLabelText('租户名称');
     expect(nameInput).toHaveValue('租户甲');
     await userEvent.clear(nameInput);
@@ -140,7 +140,8 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
       client: { listTenants, deleteTenant },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '删除' }));
+    // 偶发家族收口（遮罩时序）：行钮等可点（pointer-events 非 none / enabled）再点，不加固定 sleep
+    await clickWhenReady(() => screen.getByRole('button', { name: '删除' }));
     // 真删警示（删除后不可恢复明示）
     expect(screen.getByText(/删除后不可恢复/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
@@ -162,17 +163,17 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
       client: { listTenants, deleteTenant },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
-    // 第一笔：删 t-a 成功
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    // 第一笔：删 t-a 成功（偶发家族收口：行钮等可点再点——Table loading 遮罩退场晚一帧）
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '删除' })[0]!);
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteTenant).toHaveBeenCalledWith('t-a'));
     // 成功路已关弹窗（busy 经 finally 复位；antd 关闭态保 DOM 断 hidden 语义）
     await waitFor(() => expect(screen.getByText(/删除后不可恢复/)).not.toBeVisible());
     // 第二笔：删 t-b——确认钮必须立即可点（不复现卡死）
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[1]!);
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '删除' })[1]!);
     const confirmBtn = screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement;
     expect(confirmBtn.disabled).toBe(false);
-    await userEvent.click(confirmBtn);
+    await clickWhenReady(() => confirmBtn);
     await waitFor(() => expect(deleteTenant).toHaveBeenCalledWith('t-b'));
   });
 
@@ -193,15 +194,16 @@ describe('TenantsPage 行操作（租户管理扩展批）', () => {
       client: { listTenants, deleteTenant },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '删除' }));
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await clickWhenReady(() => screen.getByRole('button', { name: '删除' }));
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteCalls).toBe(1));
     // 失败路：弹窗保持打开，busy 经 finally 复位——确认钮恢复可点（重试入口）
     await waitFor(() => {
       const btn = screen.getByRole('button', { name: '确认删除' }) as HTMLButtonElement;
       expect(btn.disabled).toBe(false);
     });
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    // 重试确认：等 loading 真正撤下再点（antd Button 的 innerLoading 在 effect 里复位，点击会被吞）
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteCalls).toBe(2));
     // 第二笔成功：弹窗关闭
     await waitFor(() => expect(screen.getByText(/删除后不可恢复/)).not.toBeVisible());
@@ -267,7 +269,7 @@ describe('TenantsPage 停用/状态列（8b35c60 契约接入）', () => {
     await waitFor(() => expect(screen.getByText('停用租户')).toBeInTheDocument());
     // 停用行钮文案=恢复（数据驱动）
     expect(screen.getByRole('button', { name: '恢复' })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: '恢复' }));
+    await clickWhenReady(() => screen.getByRole('button', { name: '恢复' }));
     await waitFor(() => expect(patchTenant).toHaveBeenCalledWith('t-2', { enabled: true }));
     await waitFor(() => expect(screen.getAllByText(/已恢复启用/).length).toBeGreaterThan(0));
   });
@@ -328,7 +330,7 @@ describe('TenantsPage default 行守卫与兜底文案（批③ 4706/4707）', (
     await waitFor(() => expect(screen.getByTestId('tenant-rename-t-def')).toBeInTheDocument());
     const restoreBtn = screen.getByRole('button', { name: '恢复' });
     expect(restoreBtn).not.toBeDisabled();
-    await userEvent.click(restoreBtn);
+    await clickWhenReady(() => restoreBtn);
     await waitFor(() => expect(patchTenant).toHaveBeenCalledWith('t-def', { enabled: true }));
   });
 
@@ -348,7 +350,7 @@ describe('TenantsPage default 行守卫与兜底文案（批③ 4706/4707）', (
       },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '停用' }));
+    await clickWhenReady(() => screen.getByRole('button', { name: '停用' }));
     // 服务端拒绝按 message 原样透出（4706 兜底）
     await waitFor(() => expect(screen.getAllByText('内置 default 租户不可停用').length).toBeGreaterThan(0));
   });
@@ -369,8 +371,8 @@ describe('TenantsPage default 行守卫与兜底文案（批③ 4706/4707）', (
       },
     });
     await waitFor(() => expect(screen.getByText('租户甲')).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '删除' }));
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await clickWhenReady(() => screen.getByRole('button', { name: '删除' }));
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     // 服务端拒绝按 message 原样透出（4707 兜底）
     await waitFor(() => expect(screen.getAllByText('租户已删除，不可重复删除').length).toBeGreaterThan(0));
   });

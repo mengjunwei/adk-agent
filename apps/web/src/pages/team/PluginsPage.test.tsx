@@ -11,7 +11,13 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import { FeedbackBinder, resetFeedback } from '@/feedback';
-import { makeMeFixture, resetMe, setupMe, type Me } from '@/test/tenantTeamTestHarness';
+import {
+  clickWhenReady,
+  makeMeFixture,
+  resetMe,
+  setupMe,
+  type Me,
+} from '@/test/tenantTeamTestHarness';
 
 /** 多团队夹具（归属列三档）：one-tenant=档②（单租户+多团队）/ two-tenants=档①（多租户+多团队） */
 function makeTwoTeamsMe(shape: 'one-tenant' | 'two-tenants'): Me {
@@ -188,7 +194,8 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
     const setPluginStatus = vi.fn().mockResolvedValue({ status: 0 });
     renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS), setPluginStatus }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '停用' }));
+    // 偶发家族收口（遮罩时序）：Table loading 退场比行钮入 DOM 晚一帧（Spin 反相只落 effect），等可点再点
+    await clickWhenReady(() => screen.getByRole('button', { name: '停用' }));
     await waitFor(() => expect(setPluginStatus).toHaveBeenCalledWith('tm-1', 'pl-1', false));
   });
 
@@ -197,9 +204,9 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
     const deletePlugin = vi.fn().mockResolvedValue(undefined);
     renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS), deletePlugin }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
-    await userEvent.click(screen.getAllByRole('button', { name: '卸载' })[0]!);
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '卸载' })[0]!);
     expect(screen.getByText(/其安装目录与元数据将一并删除/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: '确认卸载' }));
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认卸载' }));
     await waitFor(() => expect(deletePlugin).toHaveBeenCalledWith('tm-1', 'pl-1'));
   });
 
