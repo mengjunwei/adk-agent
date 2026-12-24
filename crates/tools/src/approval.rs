@@ -97,6 +97,11 @@ pub trait ApprovalStore: Send + Sync {
     fn native_service(&self) -> Option<Arc<dyn adk_core::ApprovalService>> {
         None
     }
+    /// 三档策略审批门视图（MCP/子代理/文件写策略包装层经此取策略与裁决入口）。
+    /// 默认 None（无策略裁决能力的测试替身）；生产 `ApprovalGateImpl` 覆盖返回 Some。
+    fn policy_gate(&self) -> Option<Arc<dyn crate::gating::PolicyGate>> {
+        None
+    }
 }
 
 /// adk → 窄侧决定映射（adk 侧无文本维度，Approve 一律 `answer: None` 纯批准）。

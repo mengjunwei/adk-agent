@@ -595,8 +595,13 @@ pub(crate) async fn build_domain_services(
     #[cfg(not(feature = "skill"))]
     let team_skill: Option<SkillTeamAssembly> = None;
     let team_toolsets = Arc::new(
-        TeamToolsetSource::new(tools_set.clone(), team_mcp, team_skill)
-            .with_tool_results(tool_results_store),
+        TeamToolsetSource::new(
+            tools_set.clone(),
+            team_mcp,
+            team_skill,
+            approval_gate.clone(),
+        )
+        .with_tool_results(tool_results_store),
     );
     team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
     #[cfg(feature = "attachments")]
@@ -1978,6 +1983,8 @@ struct TeamRunnerProvider {
     goal_base_instruction: String,
     approval_hint: Option<&'static str>,
     subagent: Option<Arc<dyn adk_core::SubagentHost>>,
+    /// 子代理四工具策略审批门（G2 goal 链）：与 attended 链同一 `GatedTool`（Subagent 域）。
+    subagent_policy_gate: Arc<approval::ApprovalGateImpl>,
 }
 
 #[async_trait::async_trait]
@@ -2048,9 +2055,17 @@ impl goal::RunnerProvider for TeamRunnerProvider {
             .max_iterations(8)
             .tool_timeout(std::time::Duration::from_secs(60));
         // 子代理四工具注入（subagent P3 Task 4，goal 链）：与 attended 链同一
-        // SubagentTools 源（框架 governed path 自动：审计/预算 carve/from_tool_context）
+        // SubagentTools 源，并包同一 `GatedTool`（Subagent 域）接三档策略门——
+        // Ask 经 hold_or_take_decision 挂 tool_confirmation → 本 worker 记
+        // AwaitingApproval checkpoint 并 parked 停靠（goal worker 事件消费既有链）
         if let Some(host) = &self.subagent {
-            for t in adk_agent::subagents::SubagentTools::new(host.clone()).tools() {
+            let raw = adk_agent::subagents::SubagentTools::new(host.clone()).tools();
+            let gated = tools::gating::wrap_tools(
+                raw,
+                Some(self.subagent_policy_gate.clone() as Arc<dyn tools::gating::PolicyGate>),
+                tools::gating::GatingDomain::Subagent,
+            );
+            for t in gated {
                 builder = builder.tool(t);
             }
         }
@@ -2219,6 +2234,7 @@ pub(crate) async fn assemble_goal_for_serve(
         goal_base_instruction,
         approval_hint,
         subagent: subagent_host,
+        subagent_policy_gate: ds.approval_gate.clone(),
     });
     // B4-b 装配接线：goal lifecycle 在手 → board 投递接三态分派（board.enabled
     // 且装配成功才接——hook 缺席 = 纯落板兜底形态，投递路径不受影响；goal 未
@@ -2396,6 +2412,9 @@ pub struct TeamToolsetSource {
     skill: Option<SkillTeamAssembly>,
     /// 已装配团队缓存：(tenant_id, team_id) → 产物（Arc 共享给失效订阅任务）。
     cache: CacheHandle,
+    /// 审批策略门（G1 MCP 全接）：按团队装配的每个 MCP toolset 一律经 `GatedToolset`
+    /// 全量包装后才进聚合成员（含插件/外部注册的一切 MCP server，零透传）。
+    policy_gate: Arc<approval::ApprovalGateImpl>,
     /// 会话级大工具结果落盘 store（Some 时按团队装配的 MCP toolset 外包
     /// `ToolResultsToolset` 统一截断保真；None=不挂落盘包装，行为不变）。
     tool_results: Option<tools::ToolResultStore>,
@@ -2411,12 +2430,14 @@ impl TeamToolsetSource {
         global: Arc<dyn adk_core::Toolset>,
         mcp: Option<Arc<mcp_admin::McpAdminService>>,
         skill: Option<SkillTeamAssembly>,
+        policy_gate: Arc<approval::ApprovalGateImpl>,
     ) -> Self {
         Self {
             global,
             mcp,
             skill,
             cache: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            policy_gate,
             tool_results: None,
         }
     }
@@ -2425,6 +2446,15 @@ impl TeamToolsetSource {
     pub fn with_tool_results(mut self, store: tools::ToolResultStore) -> Self {
         self.tool_results = Some(store);
         self
+    }
+
+    /// G1 装配唯一入口：`tools_for` 对每个 `mcp::build_toolset` 产物调本方法包装——
+    /// 抽出独立方法供装配断言测试直接验证生产包装函数本身零透传。
+    fn wrap_mcp_member(&self, ts: Arc<dyn adk_core::Toolset>) -> Arc<dyn adk_core::Toolset> {
+        Arc::new(tools::gating::GatedToolset::mcp(
+            ts,
+            self.policy_gate.clone() as Arc<dyn tools::gating::PolicyGate>,
+        ))
     }
 
     /// bus 失效订阅（装配期一次性启动）：`org:team_toolsets` 通道任一事件（skill/
@@ -2485,14 +2515,17 @@ impl agent::ToolsetSource for TeamToolsetSource {
             for cfg_m in &configs {
                 match mcp::build_toolset(cfg_m).await {
                     Ok(ts) => {
-                        // MCP 链统一结果落盘包装层（大 output 截断前原子落盘 + 回执指针）
-                        let wrapped: Arc<dyn adk_core::Toolset> = match &self.tool_results {
+                        // 顺序（与 main 的 tool_results 合并）：内层先包 ToolResultsToolset
+                        //（大 output 截断前原子落盘 + 回执指针），外层再包 GatedToolset
+                        // 审批门——审批放行后才执行内层并落盘大结果；审批包装器为最外层，
+                        // 其转发 declaration/origin 与 ToolOrigin 跨 run 恢复摘要一致。
+                        let with_results: Arc<dyn adk_core::Toolset> = match &self.tool_results {
                             Some(store) => {
                                 Arc::new(tools::ToolResultsToolset::new(ts, store.clone()))
                             }
                             None => ts,
                         };
-                        members.push(wrapped);
+                        members.push(self.wrap_mcp_member(with_results));
                     }
                     Err(e) => tracing::warn!(
                         slug = %cfg_m.slug,
@@ -2755,8 +2788,10 @@ fn build_builtin_toolset(
     registry
 }
 
-/// 审批过滤视图（ledger ①）：装配层只对 shell/URL/动作类工具调三层裁决——
-/// tools() 产出时把命中名单的工具替换为对应审批包装（其余工具原样透传，不经裁决）。
+/// 审批过滤视图（ledger ① + 最严门控 G3）：shell/URL/动作类按各自包装裁决；
+/// `write_file`/`edit_file` 走 [`tools::gating::GatedTool`]（FileWrite 域，与 shell
+/// 规则/指纹隔离）；其余内置只读/浏览器读取类工具原样透传（MCP 工具集不经本视图
+/// 放行——`TeamToolsetSource` 对 MCP 工具集用 `GatedToolset` 全量包装，零透传）。
 struct ApprovalFilterToolset {
     name: &'static str,
     inner: Arc<dyn adk_core::Toolset>,
@@ -2783,6 +2818,11 @@ impl adk_core::Toolset for ApprovalFilterToolset {
                         inner: t,
                         gate: self.gate.clone(),
                     }) as Arc<dyn adk_core::Tool>,
+                    "write_file" | "edit_file" => Arc::new(tools::gating::GatedTool::new(
+                        t,
+                        self.gate.clone() as Arc<dyn tools::gating::PolicyGate>,
+                        tools::gating::GatingDomain::FileWrite,
+                    )) as Arc<dyn adk_core::Tool>,
                     "web_fetch" => Arc::new(ApprovalUrlTool {
                         inner: t,
                         gate: self.gate.clone(),
@@ -4148,6 +4188,11 @@ mod kv_memory_shim {
 // ---------------------------------------------------------------------------
 // 审查修复轮补测（I-1）：关停取消窗口——提取的全量取消函数经注册表占坑直调验证
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod gating_chain_tests;
+#[cfg(test)]
+mod gating_tests;
 
 #[cfg(test)]
 mod tests {

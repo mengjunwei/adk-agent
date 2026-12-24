@@ -545,7 +545,8 @@ impl ApprovalGateImpl {
                 let (call_id, preview) = match pending {
                     Some(slot) => (
                         slot.request.function_call_id.clone().unwrap_or_default(),
-                        serde_json::to_string(&slot.request.args).unwrap_or_default(),
+                        // L3 修复：宽面 inbox preview 与卡面/窄表统一走脱敏+2048 截断函数
+                        tools::gating::redacted_preview(&slot.request.args),
                     ),
                     // 无 pending 条目（已决待 apply 窗口/纯请求形态）：原生自带脱敏参数
                     None => (
@@ -644,10 +645,7 @@ impl ApprovalGateImpl {
         cmd: &str,
         cwd: Option<&str>,
     ) -> AppResult<Verdict> {
-        if let Some(v) = self
-            .shell_rule_decision(tenant_id, session_team, cmd)
-            .await?
-        {
+        if let Some(v) = self.rule_decision(tenant_id, session_team, cmd).await? {
             return Ok(v);
         }
         if let Some(v) = self
@@ -738,10 +736,7 @@ impl ApprovalGateImpl {
         let _ = user_id; // 扩展锚点（同 adjudicate_for）
         let session_team = self.session_team(session_id).await?;
         if policy == "always_confirm" {
-            if let Some(v) = self
-                .shell_rule_decision(tenant_id, session_team, cmd)
-                .await?
-            {
+            if let Some(v) = self.rule_decision(tenant_id, session_team, cmd).await? {
                 return Ok(match v {
                     Verdict::Allow => Verdict::Ask,
                     other => other,
@@ -1005,6 +1000,39 @@ impl ApprovalGateImpl {
         session_team: Option<Uuid>,
         cmd: &str,
     ) -> AppResult<Option<Verdict>> {
+        self.shell_rule_query(tenant_id, session_team, cmd, false)
+            .await
+    }
+
+    /// 规则匹配分流（L1 修复）：shell 命令走 `shell_rule_decision` 裸前缀匹配；
+    /// 非 shell 门控命名空间主体（`mcp+tool:`/`subagent+tool:`/`file+write:`）只走带
+    /// 命名空间与 `:` 边界校验的 `namespace_rule_decision`，杜绝 `pattern="m"`/`"f"`
+    /// 等短 shell 规则跨域误命中。
+    async fn rule_decision(
+        &self,
+        tenant_id: Uuid,
+        session_team: Option<Uuid>,
+        cmd: &str,
+    ) -> AppResult<Option<Verdict>> {
+        if tools::gating::namespace_of_subject(cmd).is_some() {
+            self.shell_rule_query(tenant_id, session_team, cmd, true)
+                .await
+        } else {
+            self.shell_rule_decision(tenant_id, session_team, cmd).await
+        }
+    }
+
+    /// `shell_rules` 查询共用实现：`namespaced_only=false` 为 shell 原语义；`true` 时
+    /// 仅接受显式以 `"{ns}:"` 开头且收口在域边界（`"{ns}:"` 本身）或完整工具名边界
+    /// （`"{ns}:{tool}:"` 或其后更长的参数前缀，tool 段非空不含 `{`）的规则 pattern。
+    async fn shell_rule_query(
+        &self,
+        tenant_id: Uuid,
+        session_team: Option<Uuid>,
+        cmd: &str,
+        namespaced_only: bool,
+    ) -> AppResult<Option<Verdict>> {
+        let ns_prefix = tools::gating::namespace_of_subject(cmd).map(|ns| format!("{ns}:"));
         let rows = db_entities::shell_rules::Entity::find()
             .filter(db_entities::shell_rules::Column::TenantId.eq(tenant_id))
             .filter(db_entities::shell_rules::Column::Enabled.eq(true))
@@ -1017,6 +1045,26 @@ impl ApprovalGateImpl {
             .await
             .map_err(db_err)?;
         for r in rows {
+            if namespaced_only {
+                let Some(prefix) = &ns_prefix else { continue };
+                let Some(rest_pattern) = r.pattern.strip_prefix(prefix.as_str()) else {
+                    continue;
+                };
+                // 边界校验：rest_pattern 为空 = 域级规则（"{ns}:"）；否则必须在 tool 名后
+                // 紧跟 `:`（拒绝 `mcp+tool:mcp__fs` 半截工具名匹配更长工具名）。
+                let boundary_ok = if rest_pattern.is_empty() {
+                    true
+                } else {
+                    rest_pattern.split_once(':').is_some_and(|(tool_part, _)| {
+                        !tool_part.is_empty()
+                            && !tool_part.contains('{')
+                            && !tool_part.contains('"')
+                    })
+                };
+                if !boundary_ok {
+                    continue;
+                }
+            }
             let Some(rest) = cmd.strip_prefix(r.pattern.as_str()) else {
                 continue;
             };
@@ -1084,6 +1132,38 @@ impl ApprovalGateImpl {
     }
 }
 
+/// 三档策略门接口（`tools::gating::PolicyGate`）：MCP/子代理/文件写审批包装层经此
+/// 复用本实例既有 `session_approval_policy` + `adjudicate_for_with_policy` 单源裁决，
+/// 零规则模型新增。`approval_store` 返回自身 clone（共享同一 `Arc<Inner>`）。
+#[async_trait::async_trait]
+impl tools::gating::PolicyGate for ApprovalGateImpl {
+    async fn session_policy(&self, session_id: Uuid) -> String {
+        self.session_approval_policy(session_id).await
+    }
+
+    async fn adjudicate_for_policy(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        user_id: Uuid,
+        tool: &str,
+        subject: &str,
+        policy: &str,
+    ) -> AppResult<tools::gating::PolicyVerdict> {
+        self.adjudicate_for_with_policy(tenant_id, session_id, user_id, tool, subject, policy)
+            .await
+            .map(|v| match v {
+                Verdict::Allow => tools::gating::PolicyVerdict::Allow,
+                Verdict::Deny(reason) => tools::gating::PolicyVerdict::Deny(reason),
+                Verdict::Ask => tools::gating::PolicyVerdict::Ask,
+            })
+    }
+
+    fn approval_store(&self) -> Arc<dyn ApprovalStore> {
+        Arc::new(self.clone())
+    }
+}
+
 /// 契约 C 窄接口：record_pending 登记（等待表落库 + function_call_id 唯一约束，
 /// upsert 幂等）、list_pending 列举、take_decision 审批桥/工具重入取回填、decide
 /// REST 回填、pending_count 计数、cancel_pending 生命周期清理（供
@@ -1103,6 +1183,10 @@ impl ApprovalGateImpl {
 
 #[async_trait::async_trait]
 impl ApprovalStore for ApprovalGateImpl {
+    fn policy_gate(&self) -> Option<Arc<dyn tools::gating::PolicyGate>> {
+        Some(Arc::new(self.clone()))
+    }
+
     async fn record_pending(&self, req: ApprovalRequest) -> AppResult<()> {
         let conn = self.inner.db.conn();
         let existing = db_entities::approval_pending::Entity::find_by_id(req.request_id)

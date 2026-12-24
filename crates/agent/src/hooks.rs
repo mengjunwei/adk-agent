@@ -33,16 +33,32 @@ impl Default for PlatformHooks {
     }
 }
 
-/// 审批拒绝错误回调：我方审批包装器的 deny 错误（operator 拒绝原因、规则拒绝原因）
-/// 属自产英文文案，经 `on_tool_error` 作为 role:tool 消息体回灌模型（`error` 键保留，
-/// SSE `is_error` 判定不变）；其余工具错误返回 `Ok(None)` 走框架默认脱敏回填。
+/// 三域门控拒绝码（`tool.mcp.denied`/`tool.subagent.denied`/`tool.file_write.denied`）统一
+/// 交框架原生拒绝回执：错误已是 `ErrorCategory::Forbidden`（`is_rejection()=true` 且
+/// `should_retry=false`），框架 `tool_error_response` 自带完整原因文本，并保留
+/// `ToolResultStatus`（is_error=true）与 `error_code`/`error_category` 标注。on_tool_error
+/// 回调若返回 `Some(...)`，框架 `llm_agent` 会把 `status` 清为 `None` 丢弃拒绝标注——
+/// 故两个回调层都识别并返回 `Ok(None)` 放行原生回执，保证有无本回调时行为完全一致。
+fn is_gating_denial(outcome_code: Option<&str>, error_str: &str) -> bool {
+    if let Some(code) = outcome_code {
+        return tools::gating::is_gating_denied_code(code);
+    }
+    // 无 tool_outcome（直接单测裸调回调）时按自产拒绝文案特征兜底识别
+    error_str.contains("rejected by rule:") || error_str.contains("denied by operator:")
+}
+
+/// 审批拒绝错误回调：既有 4 个审批 deny code 维持原白名单透传（`{"error": message, "code": code}`）；
+/// 三域门控拒绝码交原生拒绝回执（见 `is_gating_denial`）；其余工具错误返回 `Ok(None)`。
 pub fn approval_tool_error_callback() -> adk_core::OnToolErrorCallback {
-    Box::new(|ctx, _tool, _args, _error_msg| {
+    Box::new(|ctx, _tool, _args, error_msg| {
         Box::pin(async move {
-            let Some(outcome) = ctx.tool_outcome() else {
+            let outcome = ctx.tool_outcome();
+            let outcome_err = outcome.as_ref().and_then(|o| o.error.as_deref());
+            let outcome_code = outcome_err.map(|e| e.code);
+            if is_gating_denial(outcome_code, &error_msg) {
                 return Ok(None);
-            };
-            let Some(err) = outcome.error.as_ref() else {
+            }
+            let Some(err) = outcome_err else {
                 return Ok(None);
             };
             let code: &str = err.code;
@@ -95,11 +111,22 @@ impl InvocationHooks for PlatformHooks {
 
     async fn on_tool_error(
         &self,
-        _ctx: Arc<dyn CallbackContext>,
+        ctx: Arc<dyn CallbackContext>,
         _tool: Arc<dyn Tool>,
         _args: serde_json::Value,
         error: String,
     ) -> adk_core::Result<Option<serde_json::Value>> {
+        // B2 短路修复：PlatformHooks 在 hook_callbacks 链上先于 approval_tool_error_callback
+        // 执行（首个 Some 即 break）；三域门控拒绝码必须放行原生拒绝回执，不得覆盖成
+        // 无状态标注的通用 error JSON。
+        let outcome = ctx.tool_outcome();
+        let outcome_code = outcome
+            .as_ref()
+            .and_then(|o| o.error.as_ref())
+            .map(|e| e.code);
+        if is_gating_denial(outcome_code, &error) {
+            return Ok(None);
+        }
         tracing::warn!(error = %error, "工具执行失败，回填 error JSON 供模型自纠");
         Ok(Some(json!({ "error": error })))
     }

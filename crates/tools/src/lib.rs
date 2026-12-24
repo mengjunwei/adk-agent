@@ -5,6 +5,7 @@
 pub mod approval;
 pub mod ask_user;
 pub mod atomic_write;
+pub mod gating;
 pub mod govern;
 pub mod registry;
 pub mod suggestion;
