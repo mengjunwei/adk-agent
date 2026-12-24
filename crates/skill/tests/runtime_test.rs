@@ -179,6 +179,13 @@ async fn connect_db(parent: &std::path::Path) -> db_core::Database {
 async fn setup_with_skills(
     contents: &[(&str, &str)],
 ) -> (SkillAdminService, tempfile::TempDir, Uuid) {
+    setup_with_cfg_skills(SkillSection::default(), contents).await
+}
+
+async fn setup_with_cfg_skills(
+    cfg: SkillSection,
+    contents: &[(&str, &str)],
+) -> (SkillAdminService, tempfile::TempDir, Uuid) {
     let root = tempfile::tempdir().unwrap_or_else(|e| panic!("物化临时目录创建失败: {e}"));
     let db = connect_db(root.path()).await;
     let db_entities::fixtures::Org {
@@ -186,7 +193,7 @@ async fn setup_with_skills(
         owner,
         team,
     } = db_entities::fixtures::seed_org_new(db.conn(), false).await;
-    let svc = SkillAdminService::new(db, SkillSection::default(), root.path().to_path_buf(), None);
+    let svc = SkillAdminService::new(db, cfg, root.path().to_path_buf(), None);
     for (slug, content) in contents {
         svc.create(
             tenant,
@@ -430,5 +437,145 @@ async fn validation_permissive_tolerates_unknown_tool() {
             "load_skill_resource".to_string(),
         ],
         "未知工具不追加——工具面仍恰为三核心"
+    );
+}
+
+/// load_skill 不再被框架默认 8000 字符截断：>8000 字符技能在默认 40000 配置下完整返回，
+/// 自定义 max_instruction_chars 生效；load_skill_resource 自定义 max_resource_chars 生效。
+#[tokio::test]
+async fn load_skill_respects_max_instruction_and_resource_chars() {
+    // 构造 >8000 字符（约 12,000 字符）的正文，尾标在末尾验证不截断
+    let paragraph = "Instruction line with clear spacing and detail for verification.\n";
+    let body = format!("{paragraph}{}", "规则明细行 content-line.\n".repeat(600));
+    assert!(body.chars().count() > 8_000);
+    let tail_marker = format!("\nTAIL-INSTRUCTION-MARKER-9999 {}", "x".repeat(120));
+    let full_body = format!("{body}{tail_marker}");
+    assert!(full_body.chars().count() > 8_000 && full_body.chars().count() < 40_000);
+    let content =
+        format!("---\nname: long-skill\ndescription: Long instruction skill\n---\n{full_body}\n");
+
+    // 1) 默认档：max_instruction_chars = 40_000 → >8000 字符完整返回不截断
+    let default_cfg = SkillSection::default();
+    assert_eq!(default_cfg.max_instruction_chars, 40_000);
+    let (_svc, root, team) =
+        setup_with_cfg_skills(default_cfg.clone(), &[("long-skill", &content)]).await;
+    let ts = build_skill_toolset(root.path(), team, snapshot_registry(), &default_cfg)
+        .await
+        .unwrap_or_else(|e| panic!("默认档 toolset 装载失败: {e}"))
+        .unwrap_or_else(|| panic!("非空 skill 目录应返回 Some"));
+    let ctx = Arc::new(FakeCtx::new());
+    let tools = ts
+        .tools(ctx.clone())
+        .await
+        .unwrap_or_else(|e| panic!("tools 失败: {e}"));
+    let load = tool_by_name(&tools, "load_skill");
+    let out = load
+        .execute(ctx.clone(), serde_json::json!({"skill_name": "long-skill"}))
+        .await
+        .unwrap_or_else(|e| panic!("load_skill 失败: {e}"));
+    let instructions = out["instructions"].as_str().unwrap_or_default();
+    assert!(
+        instructions.contains("TAIL-INSTRUCTION-MARKER-9999"),
+        ">8000 字符技能默认 40000 下尾标必须完整返回（长度 {}）",
+        instructions.chars().count()
+    );
+    assert!(
+        !instructions.contains("[... truncated]") && instructions.chars().count() > 8_000,
+        "默认档不得出现框架 8000 截断标记: 长度 {}",
+        instructions.chars().count()
+    );
+
+    // 2) 自定义 max_instruction_chars 生效：调小到 9000 → 同一技能被截断
+    let mut small_cfg = default_cfg.clone();
+    small_cfg.max_instruction_chars = 9_000;
+    assert!(small_cfg.validate().is_ok(), "9000 在合法区间");
+    let ts_small = build_skill_toolset(root.path(), team, snapshot_registry(), &small_cfg)
+        .await
+        .unwrap_or_else(|e| panic!("自定义档 toolset 装载失败: {e}"))
+        .unwrap_or_else(|| panic!("非空 skill 目录应返回 Some"));
+    let ctx_s = Arc::new(FakeCtx::new());
+    let tools_s = ts_small
+        .tools(ctx_s.clone())
+        .await
+        .unwrap_or_else(|e| panic!("tools 失败: {e}"));
+    let out_s = tool_by_name(&tools_s, "load_skill")
+        .execute(
+            ctx_s.clone(),
+            serde_json::json!({"skill_name": "long-skill"}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("load_skill 失败: {e}"));
+    let instr_s = out_s["instructions"].as_str().unwrap_or_default();
+    assert!(
+        instr_s.contains("[... truncated]") && !instr_s.contains("TAIL-INSTRUCTION-MARKER-9999"),
+        "自定义 max_instruction_chars=9000 必须触发截断: 长度 {}",
+        instr_s.chars().count()
+    );
+    assert!(
+        instr_s.chars().count() < 9_000 + 64,
+        "截断后长度贴近自定义上限 9000: {}",
+        instr_s.chars().count()
+    );
+
+    // 3) max_resource_chars 自定义生效（默认 16_000 完整、自定义 2000 截断）
+    let big_res = format!("{}{}", "resource-line\n".repeat(600), "RESOURCE-TAIL-END\n");
+    assert!(big_res.chars().count() > 1_000 && big_res.chars().count() < 16_000);
+    let ref_dir = root.path().join(team.to_string()).join("references");
+    std::fs::create_dir_all(&ref_dir).unwrap_or_else(|e| panic!("建 references 目录失败: {e}"));
+    std::fs::write(ref_dir.join("big.txt"), &big_res)
+        .unwrap_or_else(|e| panic!("写 resource 文件失败: {e}"));
+
+    let tools_d = ts
+        .tools(ctx.clone())
+        .await
+        .unwrap_or_else(|e| panic!("tools: {e}"));
+    // ctx 已完成 load_skill 激活（actions.state_delta 灌入新 state）
+    let key = adk_skill::SkillToolset::activation_state_key(FAKE_AGENT);
+    let act = ctx
+        .actions_snapshot()
+        .state_delta
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| panic!("激活 state_delta 缺 {key}"));
+    let ctx_act = Arc::new(FakeCtx::with_state(key, act));
+    let out_res = tool_by_name(&tools_d, "load_skill_resource")
+        .execute(
+            ctx_act.clone(),
+            serde_json::json!({"skill_name": "long-skill", "file_path": "references/big.txt"}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("load_skill_resource 默认档失败: {e}"));
+    assert!(
+        out_res["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("RESOURCE-TAIL-END"),
+        "默认 16_000 下更短资源完整返回（此处验证自定义前链路可用）"
+    );
+
+    let mut res_cfg = default_cfg;
+    res_cfg.max_resource_chars = 1_000;
+    let ts_res = build_skill_toolset(root.path(), team, snapshot_registry(), &res_cfg)
+        .await
+        .unwrap_or_else(|e| panic!("resource 自定义档装载失败: {e}"))
+        .unwrap_or_else(|| panic!("非空 skill 目录应返回 Some"));
+    // 用默认 16_000 档已激活 state 对应同一 skill 文档 hash 不变，激活记录可直接复用
+    let tools_r = ts_res
+        .tools(ctx_act.clone())
+        .await
+        .unwrap_or_else(|e| panic!("tools: {e}"));
+    let out_r = tool_by_name(&tools_r, "load_skill_resource")
+        .execute(
+            ctx_act,
+            serde_json::json!({"skill_name": "long-skill", "file_path": "references/big.txt"}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("load_skill_resource 自定义档失败: {e}"));
+    assert!(
+        out_r["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[... truncated]"),
+        "自定义 max_resource_chars=1000 必须触发资源截断"
     );
 }

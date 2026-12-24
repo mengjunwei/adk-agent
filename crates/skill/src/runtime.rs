@@ -69,7 +69,8 @@ pub async fn build_skill_toolset(
             resource_access: ResourceAccessPolicy::ActivatedOnly,
             validation_mode: ValidationMode::Permissive,
             max_active_skills: cfg.max_active_skills,
-            ..SkillToolsetConfig::default()
+            max_instruction_chars: cfg.max_instruction_chars,
+            max_resource_chars: cfg.max_resource_chars,
         },
     );
     Ok(Some(Arc::new(toolset) as Arc<dyn Toolset>))
