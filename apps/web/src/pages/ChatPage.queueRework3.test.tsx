@@ -8,9 +8,9 @@ import { useEffect } from 'react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ChatPage } from '@/pages/ChatPage';
 import { ApiClientProvider } from '@/api/context';
-import type { ApiClient } from '@/api/client';
+import { ApiError, type ApiClient } from '@/api/client';
 import { msg } from '@/feedback';
-import { getSteerQueueRegistry } from '@/state/steerQueue';
+import { getSteerQueueRegistry, queueStorageKey } from '@/state/steerQueue';
 import type { SseEvent } from '@/api/types';
 
 beforeAll(() => {
@@ -60,6 +60,10 @@ function makeClient() {
   const infiniteEvents = { enabled: false };
   const failEvents = { enabled: false };
   const eventsCursors: number[] = []; // 记录 limit=1000 水位查询的 cursor 入参
+  // F-1 竞态锁：若抢跑 POST /run 发生即回 409+4002 并计数（证明实现根本没发抢跑 POST）
+  const failNextPostRun = { error: undefined as unknown, rejectedCount: 0 };
+  // GET /run 响应延迟（模拟刷新恢复探针回包慢于本地 running=false 渲染）
+  const runStatusDelayMs = { ms: 0 };
 
   const httpFetch = vi.fn(async (path: string, init?: { json?: unknown }) => {
     httpCalls.push({ path, json: init?.json });
@@ -71,6 +75,9 @@ function makeClient() {
     }
     if (path.endsWith('/approve')) return {};
     if (path.endsWith('/run')) {
+      if (runStatusDelayMs.ms > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, runStatusDelayMs.ms));
+      }
       if (runScript.length > 0) return { running: runScript.shift()! };
       return runStatus[sid] ?? { running: false };
     }
@@ -113,6 +120,13 @@ function makeClient() {
 
   const sseFetch = vi.fn(
     (path: string, init: { json?: unknown; signal?: AbortSignal; onEvent: SseHandler }) => {
+      const isPostRun = path.endsWith('/run') && init.json !== undefined;
+      if (isPostRun && failNextPostRun.error !== undefined) {
+        const err = failNextPostRun.error;
+        failNextPostRun.error = undefined;
+        failNextPostRun.rejectedCount += 1;
+        return Promise.reject(err);
+      }
       const rec: MockStream = {
         path,
         json: init.json,
@@ -154,6 +168,8 @@ function makeClient() {
     infiniteEvents,
     failEvents,
     eventsCursors,
+    failNextPostRun,
+    runStatusDelayMs,
     postRuns,
     postRunTexts,
     runGetCount,
@@ -641,4 +657,60 @@ describe('收口返工3回归锁', () => {
     expect(nodeBefore(queueUserEl, secondAsstEl)).toBe(true);
   });
 
+
+  it('F-1 慢探针 running:true 与陈旧 running=false 竞态：探针未落定/已确认运行态期间不抢跑不撞 409 不入已暂停，原轮终态后按序 FIFO 自动续发', async () => {
+    vi.spyOn(msg, 'warning').mockImplementation(() => undefined);
+    vi.spyOn(msg, 'info').mockImplementation(() => undefined);
+    const m = makeClient();
+    const reg = getSteerQueueRegistry(m.client);
+    // 刷新前持久队列 + 服务端原轮仍在跑（run_status.running=true）
+    localStorage.setItem(
+      queueStorageKey('s-1'),
+      JSON.stringify([{ id: 'q1', text: '刷新前排队项', seq: 1 }]),
+    );
+    m.runStatus['s-1'] = { running: true, runId: 'r-remote' };
+    // 探针回包延迟 80ms：复现「GET /run 慢、本地 running=false 渲染先到」时序
+    m.runStatusDelayMs.ms = 80;
+    // 挂起回放 GET（useSession limit=200）→ useRunRestore 未就绪（不会补 busy=true 掩盖竞态）
+    m.replayHold.enabled = true;
+    // 抢跑 POST /run 会被 409+4002 打回并计数（证明实现根本没发抢跑 POST）
+    m.failNextPostRun.error = new ApiError(
+      { code: 4002, message: '会话已有活跃 run', detail: null, traceId: '' },
+      409,
+    );
+
+    renderChatAt(m.client, 's-1');
+    await screen.findByTestId('steer-queue');
+
+    // ①探针未回包期间触发本地 running=false 渲染/派发评估（与 React effect 同一入口）
+    reg.setForegroundFlags('s-1', { loaded: true, running: false, approvalPending: false });
+    expect(m.postRuns()).toHaveLength(0);
+    expect(m.failNextPostRun.rejectedCount).toBe(0);
+
+    // ②探针落定 running=true 后，陈旧 flags.running=false 再到也不得覆盖运行态/不得抢跑
+    await settle(150);
+    expect(reg.isBusy('s-1')).toBe(true);
+    reg.setForegroundFlags('s-1', { loaded: true, running: false, approvalPending: false });
+    await settle(20);
+    expect(m.postRuns()).toHaveLength(0);
+    expect(m.failNextPostRun.rejectedCount).toBe(0);
+    expect(reg.isQueuePaused('s-1')).toBe(false);
+
+    // ③放行回放（useRunRestore 依 run_status.running=true 恢复运行态并挂恢复流）→ 原轮终态
+    //   run_finished 到达后按序 FIFO 自动续发（不因竞态撞出的 409 卡进已暂停）
+    m.replayHold.enabled = false;
+    await act(async () => {
+      for (const r of m.replayHold.releases.splice(0)) r();
+    });
+    m.failNextPostRun.error = undefined;
+    await waitFor(() =>
+      expect(m.streams.some((x) => x.path === '/api/sessions/s-1/run/stream')).toBe(true),
+    );
+    const restoreStream = m.streams.find((x) => x.path === '/api/sessions/s-1/run/stream')!;
+    await emitStream(restoreStream, { type: 'run_finished', runId: 'r-remote' });
+    await waitFor(() => expect(m.postRunTexts()).toEqual(['刷新前排队项']));
+    expect(m.failNextPostRun.rejectedCount).toBe(0);
+    expect(reg.isQueuePaused('s-1')).toBe(false);
+    await waitFor(() => expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument());
+  });
 });

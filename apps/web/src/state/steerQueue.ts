@@ -119,6 +119,10 @@ interface SessionSlot {
   generation: number;
   watchAbort: AbortController | null;
   probeSeq: number;
+  /** F-1：run_status 探针在途（落定前禁止自动派发，且陈旧 flags.running=false 不覆盖运行态） */
+  restoring: boolean;
+  /** F-1：最近一次探针/流 run_started 确认的服务端运行态 latch（未落定终态前不被陈旧 false 覆写） */
+  probeRunning: boolean;
   cancelRetryTimer: ReturnType<typeof setTimeout> | null;
   cancelRetrySeq: number;
   /** ③已缓存本会话已知最大 ordinal（增量游标起点，null=未初始化） */
@@ -144,6 +148,8 @@ function createSlot(sessionId: string): SessionSlot {
     generation: 0,
     watchAbort: null,
     probeSeq: 0,
+    restoring: false,
+    probeRunning: false,
     cancelRetryTimer: null,
     cancelRetrySeq: 0,
     knownMaxOrdinal: null,
@@ -152,6 +158,13 @@ function createSlot(sessionId: string): SessionSlot {
 
 function isApprovalBlocked(s: SessionSlot): boolean {
   return s.sseApprovalPending || s.uiApprovalPending;
+}
+
+function isConflictError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = (err as { status?: unknown }).status;
+  const code = (err as { envelope?: { code?: unknown } }).envelope?.code;
+  return status === 409 || code === 4002;
 }
 
 function errorIsHttpStatus(err: unknown): boolean {
@@ -364,7 +377,15 @@ export class SteerQueueRegistry {
     if (flags.running) {
       s.running = true;
       s.statusKnown = true;
-    } else if (s.statusKnown && !s.busy && !s.activeQueueRun) {
+      s.probeRunning = true;
+    } else if (
+      // F-1：刷新恢复探针在途/已确认服务端运行态期间，绝不被陈旧 flags.running=false 覆写
+      !s.restoring &&
+      !s.probeRunning &&
+      s.statusKnown &&
+      !s.busy &&
+      !s.activeQueueRun
+    ) {
       s.running = false;
     }
     s.loaded = flags.loaded;
@@ -397,6 +418,7 @@ export class SteerQueueRegistry {
       case 'run_started':
         this.stopCancelRetry(s);
         s.running = true;
+        s.probeRunning = true;
         s.busy = true;
         s.statusKnown = true;
         s.sseApprovalPending = false; // 新轮开启即旧挂起已被消费/替换（②审批锁复位）
@@ -416,6 +438,7 @@ export class SteerQueueRegistry {
         this.stopCancelRetry(s);
         const hadLocalStream = s.activeQueueRun !== null;
         s.running = false;
+        s.probeRunning = false;
         s.busy = false;
         s.cancelling = false;
         s.statusKnown = true;
@@ -428,6 +451,7 @@ export class SteerQueueRegistry {
       case 'run_interrupted': {
         this.stopCancelRetry(s);
         s.running = false;
+        s.probeRunning = false;
         s.busy = false;
         s.cancelling = false;
         s.statusKnown = true;
@@ -446,6 +470,7 @@ export class SteerQueueRegistry {
       case 'run_error':
         this.stopCancelRetry(s);
         s.running = false;
+        s.probeRunning = false;
         s.busy = false;
         s.cancelling = false;
         s.sseApprovalPending = false; // ②错误终态复位审批锁
@@ -517,12 +542,14 @@ export class SteerQueueRegistry {
             s.statusKnown = true;
             if (st && st.running === false) {
               // 服务端已确认退场：清 busy/cancelling（paused 保持已暂停，等用户显式恢复队列）
+              s.probeRunning = false;
               s.cancelling = false;
               s.busy = false;
               if (!s.activeQueueRun) s.running = false;
               this.notify();
               return;
             }
+            s.probeRunning = true;
             s.running = true;
             this.notify();
             scheduleNext();
@@ -593,6 +620,7 @@ export class SteerQueueRegistry {
   private probeRunStatus(sessionId: string, forForeground: boolean): void {
     const s = this.slot(sessionId);
     const probeSeq = ++s.probeSeq;
+    s.restoring = true;
     void Promise.resolve()
       .then(() =>
         this.client.httpFetch<{ running: boolean; runId?: string }>(
@@ -602,9 +630,11 @@ export class SteerQueueRegistry {
       .then(
         (st) => {
           if (s.probeSeq !== probeSeq) return;
+          s.restoring = false;
           if (forForeground && (this.foregroundSid !== sessionId || !s.attached)) return;
           s.statusKnown = true;
           if (st && typeof st.running === 'boolean') {
+            s.probeRunning = st.running;
             if (st.running) {
               s.running = true;
             } else {
@@ -620,6 +650,7 @@ export class SteerQueueRegistry {
         },
         () => {
           if (s.probeSeq !== probeSeq) return;
+          s.restoring = false;
           s.statusKnown = true;
           this.notify();
           this.tryAutoDispatch(sessionId);
@@ -628,6 +659,7 @@ export class SteerQueueRegistry {
   }
 
   private canAutoDispatch(sessionId: string, s: SessionSlot): boolean {
+    if (s.restoring) return false;
     if (s.items.length === 0 || s.paused || s.cancelling || s.checkingPersisted) return false;
     if (s.steerNowPending.size > 0) return false;
     if (s.activeQueueRun !== null || s.busy || s.running) return false;
@@ -661,15 +693,19 @@ export class SteerQueueRegistry {
     persist(sessionId, s.items);
   }
 
-  /** HTTP 未进流早退（服务端未落 user turn）：删 optimistic 泡、退回原队列项并暂停 */
+  /**
+   * HTTP 未进流早退（服务端未落 user turn）：删 optimistic 泡、退回原队列项；
+   * 真实冲突/停止保持 paused 吸收（含已暂停提示），恢复竞态冲突（探针在途或已确认
+   * 服务端仍在跑的 409+4002）只退回队首不污染 paused——等原轮终态 FIFO 自动续发。
+   */
   private requeueUnacceptedEntry(
     sessionId: string,
     active: ActiveQueueRun,
     reason: string,
+    opts?: { recoveryRace?: boolean },
   ): void {
     const s = this.slot(sessionId);
     s.activeQueueRun = null;
-    s.running = false;
     s.busy = false;
     s.sseApprovalPending = false;
     const cleanEntry: QueueItem = {
@@ -678,14 +714,22 @@ export class SteerQueueRegistry {
       seq: active.entry.seq,
     };
     this.restoreEntryAtFifoPosition(sessionId, cleanEntry);
-    s.paused = true;
     if (this.isForegroundReady(sessionId, s.attached, s.loaded)) {
       this.sink?.removeItems([active.bubbleId]);
     }
-    // ⑤顺手 Low：统一写明已暂停自动发送与恢复方式
-    msg.warning(
-      `消息未发送成功，已退回待处理队列并暂停自动发送（原因：${reason}）；可点「恢复队列」重试`,
-    );
+    if (opts?.recoveryRace) {
+      // F-1 恢复竞态：服务端旧轮仍在运行（或探针尚未落定），本地只标记运行态继续观察
+      s.running = true;
+      msg.info(
+        `消息未发送成功，已退回待处理队列（原因：${reason}）；等当前轮结束后自动继续`,
+      );
+    } else {
+      s.running = false;
+      s.paused = true;
+      msg.warning(
+        `消息未发送成功，已退回待处理队列并暂停自动发送（原因：${reason}）；可点「恢复队列」重试`,
+      );
+    }
     persist(sessionId, s.items);
     this.notify();
   }
@@ -1109,7 +1153,11 @@ export class SteerQueueRegistry {
             // HTTP 非 2xx 拒绝（409+4002 等）未进流未落用户行 → 安全退回；若已进流后网络 reject
             // 但未见 run_started，后端可能已写 user turn → 走带水位核实防二次写
             if (errorIsHttpStatus(err)) {
-              this.requeueUnacceptedEntry(sessionId, active, errorMessageOf(err));
+              // F-1：恢复探针在途/已确认服务端运行态下的 409 冲突=刷新恢复竞态，不污染 paused
+              const recoveryRace = isConflictError(err) && (s.probeRunning || s.restoring);
+              this.requeueUnacceptedEntry(sessionId, active, errorMessageOf(err), {
+                recoveryRace,
+              });
             } else {
               this.requeueUnstartedWithHistoryCheck(
                 sessionId,
@@ -1140,6 +1188,7 @@ export class SteerQueueRegistry {
     if (s.attached || s.watchAbort || s.activeQueueRun || s.items.length === 0) return;
     const ctrl = new AbortController();
     s.watchAbort = ctrl;
+    s.restoring = true;
     void (async () => {
       let status: { running: boolean } | null;
       try {
@@ -1149,6 +1198,7 @@ export class SteerQueueRegistry {
       } catch {
         status = null;
       }
+      if (s.watchAbort === ctrl) s.restoring = false;
       if (s.watchAbort !== ctrl) return;
       try {
         const data = await this.client.httpFetch<{ approvals?: unknown }>(
@@ -1163,6 +1213,7 @@ export class SteerQueueRegistry {
       }
       if (s.watchAbort !== ctrl) return;
       s.statusKnown = true;
+      s.probeRunning = Boolean(status?.running);
       s.running = Boolean(status?.running);
       if (!s.running) s.cancelling = false;
       this.notify();
