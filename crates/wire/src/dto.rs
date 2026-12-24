@@ -49,6 +49,52 @@ pub struct Page<T> {
 pub const DEFAULT_THINKING_LEVEL: &str = "medium";
 pub const DEFAULT_APPROVAL_POLICY: &str = "ask_when_needed";
 
+/// approvalPolicy 枚举白名单（写侧校验与运行时/回显读侧共用）。
+pub const APPROVAL_POLICY_VALUES: [&str; 3] = ["auto_approve", "ask_when_needed", "always_confirm"];
+
+/// thinkingLevel 枚举白名单（写侧枚举校验专用，不改运行时透传链）。
+pub const THINKING_LEVEL_VALUES: [&str; 4] = ["off", "low", "medium", "high"];
+
+pub fn is_valid_approval_policy(s: &str) -> bool {
+    APPROVAL_POLICY_VALUES.contains(&s)
+}
+
+pub fn is_valid_thinking_level(s: &str) -> bool {
+    THINKING_LEVEL_VALUES.contains(&s)
+}
+
+/// 会话审批策略唯一解析入口（运行时 `session_approval_policy` 与 DTO
+/// `effectiveApprovalPolicy` 必须共用，防回显与执行分裂）：
+/// - 规范键 `approvalPolicy` 存在时只认它（`null`/非法值回默认，绝不穿透到旧 snake 键）；
+/// - 规范键缺席时兼容存量 `approval_policy`（仅合法枚举值才采纳）；
+/// - 非法字符串一律回退默认 `ask_when_needed`。
+pub fn resolve_approval_policy(settings: &serde_json::Value) -> String {
+    if let Some(v) = settings.get("approvalPolicy") {
+        return match v.as_str().filter(|s| is_valid_approval_policy(s)) {
+            Some(s) => s.to_string(),
+            None => DEFAULT_APPROVAL_POLICY.to_string(),
+        };
+    }
+    if let Some(v) = settings
+        .get("approval_policy")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_approval_policy(s))
+    {
+        return v.to_string();
+    }
+    DEFAULT_APPROVAL_POLICY.to_string()
+}
+
+/// `effectiveThinkingLevel` 读侧解析：存量非法值回退全局默认 `medium`（不回写显式键）。
+pub fn resolve_thinking_level(settings: &serde_json::Value) -> String {
+    settings
+        .get("thinkingLevel")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_thinking_level(s))
+        .unwrap_or(DEFAULT_THINKING_LEVEL)
+        .to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]

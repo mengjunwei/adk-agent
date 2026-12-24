@@ -101,7 +101,9 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
                 crate::normalize::normalize_function_pairs(&mut request.contents);
                 Ok(adk_core::callbacks::BeforeModelResult::Continue(request))
             })
-        }));
+        }))
+        // 审批拒绝原因回灌模型（①-D1 拒绝侧：operator note / 规则 reason 不被脱敏成纯错误码）
+        .on_tool_error(crate::hooks::approval_tool_error_callback());
     builder
         .build()
         .map_err(|e| AppError::Internal(format!("LlmAgent 构造失败：{} {}", e.code, e.message)))

@@ -80,14 +80,27 @@ pub fn kind_of(ev: &Event) -> i16 {
     EventKind::MESSAGE
 }
 
-/// 角色映射（content.role → EventRole）。
+/// 角色映射（content.role / 事件种类 → EventRole）。
+///
+/// 工具结果事件宿主 Content 在框架里常带 `"function"`（或被标 `"model"`）：必须映射为
+/// `EventRole::TOOL` 而非 ASSISTANT，否则读侧还原成 `role:"model"` 后 convert 层
+/// （只从 user/function/tool 提取 FunctionResponse）会丢弃工具结果并产出空 assistant 壳。
 pub fn role_of(ev: &Event) -> Option<i16> {
+    let kind = kind_of(ev);
+    let has_fr = ev.llm_response.content.as_ref().is_some_and(|c| {
+        c.parts
+            .iter()
+            .any(|p| matches!(p, Part::FunctionResponse { .. }))
+    });
+    if kind == EventKind::TOOL_RESULT || has_fr {
+        return Some(EventRole::TOOL);
+    }
     let role = ev
         .llm_response
         .content
         .as_ref()
         .map(|c| c.role.as_str())
-        .unwrap_or(match kind_of(ev) {
+        .unwrap_or(match kind {
             EventKind::TOOL_RESULT => "tool",
             EventKind::RUN_STARTED
             | EventKind::RUN_FINISHED
@@ -99,7 +112,7 @@ pub fn role_of(ev: &Event) -> Option<i16> {
         });
     Some(match role {
         "user" => EventRole::USER,
-        "tool" => EventRole::TOOL,
+        "tool" | "function" => EventRole::TOOL,
         "system" => EventRole::SYSTEM,
         _ => EventRole::ASSISTANT,
     })
@@ -187,11 +200,22 @@ pub fn row_to_event(row: &transcript::SessionEvent) -> AppResult<Option<Event>> 
         // 无 meta 的行只能是业务行（codec 写路径恒带 RowMeta meta）
         None => return Ok(None),
     };
-    let role = match row.role {
-        Some(EventRole::USER) => "user",
-        Some(EventRole::TOOL) => "tool",
-        Some(EventRole::SYSTEM) => "system",
-        _ => "model",
+    // 宿主 Content.role 对齐框架工具结果约定 `"function"`（openai/anthropic/deepseek/gemini
+    // 等 convert 均识别）；携带 FunctionResponse 的历史存量行（含旧版误落 ASSISTANT 的
+    // TOOL_RESULT 行）一并纠偏，防止跨轮次历史重建残留孤儿 tool_calls。
+    let has_fr = meta
+        .parts
+        .iter()
+        .any(|p| matches!(p, Part::FunctionResponse { .. }));
+    let role = if row.kind == EventKind::TOOL_RESULT || has_fr {
+        "function"
+    } else {
+        match row.role {
+            Some(EventRole::USER) => "user",
+            Some(EventRole::TOOL) => "function",
+            Some(EventRole::SYSTEM) => "system",
+            _ => "model",
+        }
     };
     let mut parts = Vec::new();
     if let Some(t) = &row.text {

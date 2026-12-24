@@ -5,7 +5,8 @@
 //!（`BeforeModelResult::Continue` 语义：只替换本次请求、不写回持久历史）补齐配对：
 //! 1. 删除孤立 FR（id 为空或不在任何 FC 的 id 集合中）；
 //! 2. 删空后仅 role=="function" 的消息整条移除（user/model 空壳保留，防误删上下文）；
-//! 3. 为孤立 FC 补占位 FR（`{"error":"[aborted: ...]"}`），空 id 先回写合成 id
+//! 3. 存活 FR 的宿主 Content.role 规范化为 `"function"`（保证 convert 按工具消息序列化）；
+//! 4. 为孤立 FC 补占位 FR（`{"error":"[aborted: ...]"}`），空 id 先回写合成 id
 //!    `call_s{nonce}_{n}`（防 wire 层 `call_{name}` 兜底撞名）。
 //!
 //! 规则移植自参照实现 mod.rs:213-301，adk 适配差异：FR 的工具名在
@@ -77,6 +78,20 @@ pub fn normalize_function_pairs(contents: &mut Vec<Content>) -> usize {
     let before_len = contents.len();
     contents.retain(|c| !(c.role == "function" && c.parts.is_empty()));
     changed += before_len - contents.len();
+
+    // ②b 纵深防御：存活 FR 的宿主 Content.role 归一为 `"function"`。resume supersede
+    // 只替换 part 不改宿主 role——若宿主是 `"model"`（如历史误存 ASSISTANT），provider
+    // convert（openai/anthropic 只认 user|function|tool 宿主）会丢掉 FR、补 assistant 空壳，
+    // 造成孤儿 tool_calls。此处只改请求级角色不计入 changed（保持改动计数契约）。
+    for c in contents.iter_mut() {
+        if c.role != "function"
+            && c.parts
+                .iter()
+                .any(|p| matches!(p, Part::FunctionResponse { .. }))
+        {
+            c.role = "function".into();
+        }
+    }
 
     // ③ 孤立 FC 补占位：存活 FR 的 id 集合 = 已配对集合。
     let fr_ids: std::collections::HashSet<String> = contents

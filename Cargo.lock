@@ -566,6 +566,7 @@ dependencies = [
  "tracing",
  "util",
  "uuid",
+ "wire",
 ]
 
 [[package]]

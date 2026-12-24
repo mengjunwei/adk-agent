@@ -32,16 +32,20 @@ fn db_err(e: sea_orm::DbErr) -> AppError {
 /// DTO 投影（providers bound-sessions 清单端点复用，QA-DEF-P2-09）。
 pub fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
     // B 档解析回显（PM 契约：生效值与显式存储值分离——effective* 只读，不回写
-    // settings）：显式值优先，否则全局默认（medium / ask_when_needed）
-    let settings: Option<wire::dto::SessionSettings> =
-        m.settings.and_then(|v| serde_json::from_value(v).ok());
-    let effective_thinking = settings
+    // settings）：经共享解析函数回显（存量非法值回默认，approvalPolicy 与运行时同源）。
+    let settings: Option<wire::dto::SessionSettings> = m
+        .settings
         .as_ref()
-        .and_then(|s| s.thinking_level.clone())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let effective_thinking = m
+        .settings
+        .as_ref()
+        .map(wire::dto::resolve_thinking_level)
         .unwrap_or_else(|| wire::dto::DEFAULT_THINKING_LEVEL.to_string());
-    let effective_approval = settings
+    let effective_approval = m
+        .settings
         .as_ref()
-        .and_then(|s| s.approval_policy.clone())
+        .map(wire::dto::resolve_approval_policy)
         .unwrap_or_else(|| wire::dto::DEFAULT_APPROVAL_POLICY.to_string());
     wire::dto::SessionDto {
         id: m.id.to_string(),
@@ -88,6 +92,9 @@ impl SessionService {
         initial_settings: Option<serde_json::Value>,
     ) -> AppResult<Uuid> {
         let id = Uuid::now_v7();
+        let initial_settings = initial_settings
+            .map(|s| merge_settings(None, &s))
+            .transpose()?;
         let title = title.map(|t| t.chars().take(256).collect::<String>()); // 应用层物化截断（§2.2）
         db_entities::sessions::ActiveModel {
             id: Set(id),
@@ -222,11 +229,12 @@ impl SessionService {
         patch: wire::dto::SessionPatch,
     ) -> AppResult<()> {
         let m = self.find_model(tenant_id, id).await?;
-        // 合并 base 取自读出的行值（不依赖 into_active_model 产出的 ActiveValue 形态）
-        let merged_settings = patch.settings.map(|p| match &m.settings {
-            Some(base) => merge_json(base, &p),
-            None => p,
-        });
+        // 合并 base 取自读出的行值（不依赖 into_active_model 产出的 ActiveValue 形态）；
+        // approvalPolicy 归一/枚举校验/null 恢复默认语义见 merge_settings。
+        let merged_settings = patch
+            .settings
+            .map(|p| merge_settings(m.settings.as_ref(), &p))
+            .transpose()?;
         let mut am = m.into_active_model();
         if let Some(t) = patch.title {
             am.title = Set(Some(t.chars().take(256).collect()));
@@ -393,5 +401,214 @@ fn merge_json(base: &serde_json::Value, patch: &serde_json::Value) -> serde_json
             serde_json::Value::Object(out)
         }
         _ => patch.clone(),
+    }
+}
+
+/// 会话 settings 写侧合并（在 `merge_json` 浅合并基础上对受控枚举键归一与校验）：
+/// - `approvalPolicy`：唯一规范键 camelCase；patch 只给旧 snake_case `approval_policy` 时迁移
+///   写入 camelCase，落库结果恒删除 `approval_policy`；显式 `null` = 恢复默认（删除显式键，
+///   绝不穿透到旧键残留）；非 null 值须在枚举白名单内，否则返回 Invalid（HTTP 400 / 1001）不入库。
+/// - `thinkingLevel`：枚举白名单校验（off/low/medium/high），非法值返回 Invalid 不入库；
+///   `null` = 清除显式覆盖回默认 medium。仅做写侧枚举校验，不改 thinking 透传链。
+fn merge_settings(
+    base: Option<&serde_json::Value>,
+    patch: &serde_json::Value,
+) -> AppResult<serde_json::Value> {
+    let base_obj = base
+        .and_then(|b| b.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let merged = merge_json(&serde_json::Value::Object(base_obj), patch);
+    let Some(p) = patch.as_object() else {
+        return Ok(merged);
+    };
+    let mut out_map = match merged {
+        serde_json::Value::Object(map) => map,
+        other => return Ok(other),
+    };
+
+    // ① approvalPolicy：patch 显式给 camelCase 优先；只给旧 snake_case 则迁移该值。
+    // patch 未涉及时若 base 残留旧 snake 键，顺带迁移归一（删除旧键）。
+    let explicit = p.get("approvalPolicy").or_else(|| p.get("approval_policy"));
+    let desired: Option<serde_json::Value> = match explicit {
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            if !wire::dto::is_valid_approval_policy(s) {
+                return Err(AppError::Invalid(format!(
+                    "非法 approvalPolicy：{s}（允许 auto_approve / ask_when_needed / always_confirm，或 null 恢复默认）"
+                )));
+            }
+            Some(serde_json::Value::String(s.clone()))
+        }
+        Some(other) => {
+            return Err(AppError::Invalid(format!(
+                "非法 approvalPolicy 类型（须字符串或 null）：{other}"
+            )));
+        }
+        None => match base
+            .and_then(|b| b.get("approval_policy"))
+            .and_then(|v| v.as_str())
+            .filter(|s| wire::dto::is_valid_approval_policy(s))
+        {
+            Some(s) if !out_map.get("approvalPolicy").is_some_and(|v| v.is_string()) => {
+                Some(serde_json::Value::String(s.to_string()))
+            }
+            _ => out_map
+                .get("approvalPolicy")
+                .cloned()
+                .filter(|v| !v.is_null()),
+        },
+    };
+    out_map.remove("approval_policy");
+    out_map.remove("approvalPolicy");
+    if let Some(v) = desired {
+        out_map.insert("approvalPolicy".to_string(), v);
+    }
+
+    // ② thinkingLevel：写侧枚举白名单校验（null 清除显式覆盖）。
+    if let Some(v) = p.get("thinkingLevel") {
+        match v {
+            serde_json::Value::Null => {
+                out_map.remove("thinkingLevel");
+            }
+            serde_json::Value::String(s) if wire::dto::is_valid_thinking_level(s) => {}
+            _ => {
+                return Err(AppError::Invalid(format!(
+                    "非法 thinkingLevel：{v}（允许 off / low / medium / high，或 null 恢复默认）"
+                )));
+            }
+        }
+    }
+
+    Ok(serde_json::Value::Object(out_map))
+}
+
+#[cfg(test)]
+mod policy_settings_tests {
+    use super::{merge_settings, to_dto};
+    use serde_json::json;
+
+    #[test]
+    fn approval_patch_migrates_legacy_key_and_null_clears_override() {
+        // 1. 旧 snake_case 写入 → 迁移为 camelCase 落库并删旧键
+        let m1 = merge_settings(None, &json!({"approval_policy":"auto_approve"}))
+            .unwrap_or_else(|e| panic!("snake 迁移失败: {e}"));
+        assert_eq!(m1, json!({"approvalPolicy":"auto_approve"}));
+
+        // 2. 再写 camelCase → 单一规范键，旧键不再存活
+        let m2 = merge_settings(Some(&m1), &json!({"approvalPolicy":"always_confirm"}))
+            .unwrap_or_else(|e| panic!("camel 覆盖失败: {e}"));
+        assert_eq!(m2, json!({"approvalPolicy":"always_confirm"}));
+
+        // 3. camelCase null → 删除显式键恢复默认，不残留也不穿透
+        let m3 = merge_settings(Some(&m2), &json!({"approvalPolicy":null}))
+            .unwrap_or_else(|e| panic!("null 清除失败: {e}"));
+        assert_eq!(m3, json!({}));
+
+        // 4. QA ①-D2 实证二配方：snake 键在 base、再置 camel null
+        let base_dirty = json!({"providerId":"p-1","approval_policy":"auto_approve"});
+        let cleared = merge_settings(Some(&base_dirty), &json!({"approvalPolicy":null}))
+            .unwrap_or_else(|e| panic!("混合脏键 null 清除失败: {e}"));
+        assert_eq!(cleared, json!({"providerId":"p-1"}));
+
+        // 5. 同时给双键：camelCase 权威、旧键删除
+        let both = merge_settings(
+            None,
+            &json!({"approval_policy":"auto_approve","approvalPolicy":"ask_when_needed"}),
+        )
+        .unwrap_or_else(|e| panic!("双键合并失败: {e}"));
+        assert_eq!(both, json!({"approvalPolicy":"ask_when_needed"}));
+
+        // 6. 无关 settings 补丁顺带清理 base 残留 snake 键（迁移到规范键）
+        let base_legacy = json!({"approval_policy":"auto_approve","taskType":"general"});
+        let other = merge_settings(Some(&base_legacy), &json!({"taskType":"simple"}))
+            .unwrap_or_else(|e| panic!("无关补丁清理旧键失败: {e}"));
+        assert_eq!(
+            other,
+            json!({"taskType":"simple","approvalPolicy":"auto_approve"})
+        );
+    }
+
+    #[test]
+    fn approval_and_thinking_invalid_values_rejected_on_write() {
+        for bad in [
+            json!("bogus_policy"),
+            json!("always"),
+            json!(42),
+            json!(true),
+            json!({"x":1}),
+        ] {
+            let r = merge_settings(None, &json!({"approvalPolicy": bad}));
+            assert!(r.is_err(), "非法 approvalPolicy 必须拒绝：{bad}");
+            assert!(
+                matches!(&r, Err(util::AppError::Invalid(_))),
+                "须为 Invalid 错误：{r:?}"
+            );
+        }
+        assert!(merge_settings(None, &json!({"approval_policy":"bogus"})).is_err());
+        for bad in [json!("turbo"), json!(1), json!(false)] {
+            let r = merge_settings(
+                Some(&json!({"thinkingLevel":"high"})),
+                &json!({"thinkingLevel": bad}),
+            );
+            assert!(
+                matches!(&r, Err(util::AppError::Invalid(_))),
+                "非法 thinkingLevel 须 Invalid：{r:?}"
+            );
+        }
+        // 合法值与 null 恢复默认
+        let ok = merge_settings(None, &json!({"thinkingLevel":"off"}))
+            .unwrap_or_else(|e| panic!("合法 thinkingLevel 被拒: {e}"));
+        let cleared = merge_settings(Some(&ok), &json!({"thinkingLevel":null}))
+            .unwrap_or_else(|e| panic!("thinkingLevel null 被拒: {e}"));
+        assert_eq!(cleared, json!({}));
+    }
+
+    fn model_with_settings(settings: serde_json::Value) -> db_entities::sessions::Model {
+        let id = uuid::Uuid::now_v7();
+        db_entities::sessions::Model {
+            id,
+            tenant_id: uuid::Uuid::now_v7(),
+            owner_user_id: uuid::Uuid::now_v7(),
+            title: Some("t".into()),
+            model_id: None,
+            settings: Some(settings),
+            source: 1,
+            fork_session_id: None,
+            fork_ordinal: None,
+            last_active_at: chrono::Utc::now(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            team_id: uuid::Uuid::now_v7(),
+            visibility: 2,
+            project_id: uuid::Uuid::now_v7(),
+            provider_id: uuid::Uuid::now_v7(),
+        }
+    }
+
+    #[test]
+    fn to_dto_effective_falls_back_on_stale_dirty_values() {
+        // 存量双键 + null 穿透组合：effective 回默认，绝不回 snake 值
+        let dto = to_dto(model_with_settings(
+            json!({"approvalPolicy":null,"approval_policy":"auto_approve","thinkingLevel":"turbo"}),
+        ));
+        assert_eq!(dto.effective_approval_policy, "ask_when_needed");
+        assert_eq!(dto.effective_thinking_level, "medium");
+
+        // 存量非法显式值：effective 回默认
+        let dto2 = to_dto(model_with_settings(
+            json!({"approvalPolicy":"bogus","thinkingLevel":"ultra"}),
+        ));
+        assert_eq!(dto2.effective_approval_policy, "ask_when_needed");
+        assert_eq!(dto2.effective_thinking_level, "medium");
+
+        // 存量仅旧 snake 合法值：回显与共享解析一致
+        let dirty = json!({"approval_policy":"auto_approve"});
+        let dto3 = to_dto(model_with_settings(dirty.clone()));
+        assert_eq!(dto3.effective_approval_policy, "auto_approve");
+        assert_eq!(
+            dto3.effective_approval_policy,
+            wire::dto::resolve_approval_policy(&dirty)
+        );
     }
 }

@@ -33,6 +33,36 @@ impl Default for PlatformHooks {
     }
 }
 
+/// 审批拒绝错误回调：我方审批包装器的 deny 错误（operator 拒绝原因、规则拒绝原因）
+/// 属自产英文文案，经 `on_tool_error` 作为 role:tool 消息体回灌模型（`error` 键保留，
+/// SSE `is_error` 判定不变）；其余工具错误返回 `Ok(None)` 走框架默认脱敏回填。
+pub fn approval_tool_error_callback() -> adk_core::OnToolErrorCallback {
+    Box::new(|ctx, _tool, _args, _error_msg| {
+        Box::pin(async move {
+            let Some(outcome) = ctx.tool_outcome() else {
+                return Ok(None);
+            };
+            let Some(err) = outcome.error.as_ref() else {
+                return Ok(None);
+            };
+            let code: &str = err.code;
+            if !matches!(
+                code,
+                "tool.shell.denied"
+                    | "tool.web_fetch.denied"
+                    | "tool.browser_navigate.denied"
+                    | "tool.browser_action.denied"
+            ) {
+                return Ok(None);
+            }
+            Ok(Some(json!({
+                "error": err.message,
+                "code": err.code,
+            })))
+        })
+    })
+}
+
 /// 兜底终答文案：解释失败 + 给行动指引（hooks_test 锁定关键词）。
 pub const MODEL_FALLBACK_TEXT: &str =
     "模型服务暂时无法处理请求，本轮对话已中止。请稍后重试；若持续失败，请检查网络或联系管理员。";
