@@ -244,6 +244,14 @@ async fn parallel_bootstrap_under_pressure_converges() {
 
     // 调度压力：进程内 CPU 忙任务（blocking 线程池，不饿死异步调度器），覆盖组建+收敛全程
     let stop = Arc::new(AtomicBool::new(false));
+    // RAII 兜底：断言 panic 解栈也置 stop=true，避免 Runtime Drop 无限 join 忙循环线程
+    struct StopBusyOnDrop(Arc<AtomicBool>);
+    impl Drop for StopBusyOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _stop_guard = StopBusyOnDrop(stop.clone());
     let mut loads = Vec::new();
     for _ in 0..2 {
         let stop = stop.clone();
