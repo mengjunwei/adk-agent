@@ -2969,3 +2969,320 @@ async fn guard_renewal_extends_lease_beyond_ttl() {
     );
     // guard 凭据未显式 release（过期收敛面——续租停止后由 TTL 收敛）
 }
+
+// ---------------------------------------------------------------------------
+// QA ① 面锚测试（item 23 复用）：会话 thinkingLevel → 真实 HTTP /chat/completions
+// 请求体可观测差异（合并原「会话 thinking 设置改变运行行为可观测」回归锁与 QA ②-1 验收）
+// ---------------------------------------------------------------------------
+
+struct LoopHttpCapture {
+    base_url: String,
+    bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LoopHttpCapture {
+    fn drop(&mut self) {
+        self.join.abort();
+    }
+}
+
+async fn handle_openai_conn(
+    sock: &mut tokio::net::TcpStream,
+    bodies: &Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 8192];
+    let header_end = loop {
+        let n = match tokio::time::timeout(Duration::from_secs(15), sock.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let header_txt = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut content_len = 0usize;
+    for line in header_txt.lines() {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse::<usize>().unwrap_or(0);
+        }
+    }
+    let total = header_end + 4 + content_len;
+    while buf.len() < total {
+        let n = match tokio::time::timeout(Duration::from_secs(15), sock.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body_val: serde_json::Value = match serde_json::from_slice(&buf[header_end + 4..total]) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let is_stream = body_val
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    bodies
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(body_val);
+    let (ctype, resp_body) = if is_stream {
+        (
+            "text/event-stream",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata: [DONE]\n\n"
+                .to_string(),
+        )
+    } else {
+        (
+            "application/json",
+            serde_json::json!({
+                "id": "c1", "object": "chat.completion", "created": 1700000000_i64,
+                "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+            })
+            .to_string(),
+        )
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        resp_body.len()
+    );
+    let _ = sock.write_all(head.as_bytes()).await;
+    let _ = sock.write_all(resp_body.as_bytes()).await;
+    let _ = sock.flush().await;
+}
+
+async fn spawn_openai_capture() -> LoopHttpCapture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("回环监听 bind 失败: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bg = bodies.clone();
+    let join = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                continue;
+            };
+            handle_openai_conn(&mut sock, &bg).await;
+        }
+    });
+    LoopHttpCapture {
+        base_url: format!("http://{addr}"),
+        bodies,
+        join,
+    }
+}
+
+/// QA ① 面锚测试（item 23 复用，测试名醒目锚定）：
+/// 会话 `settings.thinkingLevel`（default/off/low/medium/high）改变 → 真实 `AgentService::run`
+/// 走 `ProviderFactory` 构造的真 `adk-model` OpenAICompatible 客户端向回环 HTTP mock
+/// 发出的 `/chat/completions` 请求体各档位真实差异；并追加非白名单主流 `glm-4.6` model_key
+/// 验证框架 `takes_reasoning_effort` 闸不会吞掉下发值。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_thinking_level_changes_llm_http_request_body() {
+    use sea_orm::IntoActiveModel as _;
+    let _lock = MOCK_LOCK.lock().await;
+    llm::test_support::reset_default();
+    let server = spawn_openai_capture().await;
+
+    let deps = setup(tools::ToolRegistry::new(), None).await;
+    let tenant = uuid::Uuid::now_v7();
+    let owner = uuid::Uuid::now_v7();
+    let session = uuid::Uuid::now_v7();
+    let team = seed_tenant_and_user(&deps.db, tenant, owner).await;
+    let model_id = seed_default_model(&deps.db, tenant, owner, team).await;
+    create_session(&deps.sessions, tenant, owner, session).await;
+    let db = deps.db.clone();
+
+    // 把种子模型（model_id）所属供应商行的 base_url 指向回环 HTTP 录制器
+    let mrow0 = db_entities::llm_models::Entity::find_by_id(model_id)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 model: {e}"))
+        .unwrap_or_else(|| panic!("seed model 行须在"));
+    let prov_id = mrow0.provider_id;
+    let prov_row = db_entities::llm_providers::Entity::find_by_id(prov_id)
+        .one(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("查 provider: {e}"))
+        .unwrap_or_else(|| panic!("provider 行须在"));
+    let mut prov_am: db_entities::llm_providers::ActiveModel = prov_row.into_active_model();
+    prov_am.base_url = Set(format!("{}/v1", server.base_url));
+    prov_am
+        .update(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("更新 provider base_url: {e}"));
+
+    let set_model_key = |key: &str| {
+        let db = db.clone();
+        let key = key.to_string();
+        async move {
+            let mrow = db_entities::llm_models::Entity::find_by_id(model_id)
+                .one(db.conn())
+                .await
+                .unwrap_or_else(|e| panic!("查 model: {e}"))
+                .unwrap_or_else(|| panic!("model 行须在"));
+            let mut mam: db_entities::llm_models::ActiveModel = mrow.into_active_model();
+            mam.model_key = Set(key);
+            mam.update(db.conn())
+                .await
+                .unwrap_or_else(|e| panic!("更新 model_key: {e}"));
+        }
+    };
+
+    let svc = AgentService::new(deps);
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_level(
+        svc: &AgentService,
+        db: &db_core::Database,
+        server: &LoopHttpCapture,
+        tenant: uuid::Uuid,
+        team: uuid::Uuid,
+        owner: uuid::Uuid,
+        session: uuid::Uuid,
+        label: &str,
+        settings: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let row = db_entities::sessions::Entity::find_by_id(session)
+            .one(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("查 session: {e}"))
+            .unwrap_or_else(|| panic!("业务 sessions 行须在"));
+        let mut am: db_entities::sessions::ActiveModel = row.into();
+        am.settings = Set(settings);
+        am.update(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("更新 settings: {e}"));
+
+        let before = server
+            .bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        let mut sink = SharedSink::default();
+        let res = svc
+            .run(
+                tenant,
+                team,
+                owner,
+                session,
+                run_input(&format!("run-http-{label}-{}", before), "你好"),
+                &mut sink,
+            )
+            .await;
+        let all = server.bodies.lock().unwrap_or_else(|p| p.into_inner());
+        let new_bodies = all[before..].to_vec();
+        drop(all);
+        assert!(
+            res.is_ok(),
+            "run {label} 必须成功（终态: {:?}）: {res:?}",
+            sink.snapshot()
+        );
+        assert!(
+            !new_bodies.is_empty(),
+            "run {label} mock 必须抓到 HTTP 请求体"
+        );
+        // 每轮 run 首请求（主对话请求）body
+        new_bodies[0].clone()
+    }
+
+    set_model_key("gpt-5-mock-qa234").await;
+    let cases = [
+        ("default", None, None),
+        (
+            "off",
+            Some(serde_json::json!({"thinkingLevel": "off"})),
+            Some("none"),
+        ),
+        (
+            "low",
+            Some(serde_json::json!({"thinkingLevel": "low"})),
+            Some("low"),
+        ),
+        (
+            "medium",
+            Some(serde_json::json!({"thinkingLevel": "medium"})),
+            Some("medium"),
+        ),
+        (
+            "high",
+            Some(serde_json::json!({"thinkingLevel": "high"})),
+            Some("high"),
+        ),
+    ];
+    let mut bodies_seen = Vec::new();
+    for (label, settings, expected_re) in cases {
+        let body = run_level(
+            &svc, &db, &server, tenant, team, owner, session, label, settings,
+        )
+        .await;
+        assert_eq!(body["model"], serde_json::json!("gpt-5-mock-qa234"));
+        assert_eq!(
+            body.get("reasoning_effort").cloned(),
+            expected_re.map(|s| serde_json::json!(s)),
+            "模型 gpt-5-mock-qa234 档位 {label} 的 HTTP reasoning_effort 不符: {body}"
+        );
+        assert!(
+            body.get("thinking").is_none(),
+            "OpenAI body 不应混入 Anthropic thinking"
+        );
+        bodies_seen.push((label, body));
+    }
+    for i in 0..bodies_seen.len() {
+        for j in (i + 1)..bodies_seen.len() {
+            let mut a = bodies_seen[i].1.clone();
+            let mut b = bodies_seen[j].1.clone();
+            if let Some(o) = a.as_object_mut() {
+                o.remove("messages");
+            }
+            if let Some(o) = b.as_object_mut() {
+                o.remove("messages");
+            }
+            assert_ne!(
+                a, b,
+                "档位 {} 与 {} 的 /chat/completions 非消息请求体必须存在差异",
+                bodies_seen[i].0, bodies_seen[j].0
+            );
+        }
+    }
+
+    // 非白名单模型名 glm-4.6（不在 adk-model takes_reasoning_effort 白名单内）：
+    // client 预置 configured effort 打开 `configured.is_some()` 闸 → low/high 仍真实下发，
+    // default 仍不带参。
+    set_model_key("glm-4.6").await;
+    for (label, settings, expected_re) in [
+        (
+            "glm-low",
+            Some(serde_json::json!({"thinkingLevel": "low"})),
+            Some("low"),
+        ),
+        (
+            "glm-high",
+            Some(serde_json::json!({"thinkingLevel": "high"})),
+            Some("high"),
+        ),
+        ("glm-default", None, None),
+    ] {
+        let body = run_level(
+            &svc, &db, &server, tenant, team, owner, session, label, settings,
+        )
+        .await;
+        assert_eq!(body["model"], serde_json::json!("glm-4.6"));
+        assert_eq!(
+            body.get("reasoning_effort").cloned(),
+            expected_re.map(|s| serde_json::json!(s)),
+            "白名单外 glm-4.6 档位 {label} 的 HTTP reasoning_effort 应穿透框架闸: {body}"
+        );
+    }
+}

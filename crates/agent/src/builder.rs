@@ -42,6 +42,10 @@ pub struct AgentBuildContext {
     /// assemble 段构造期绑定租户/属主身份（memory_identity 隔离映射 V1）；
     /// None=不挂（enabled=false 零泄漏缺省）。
     pub memory: Option<Arc<dyn adk_core::Memory>>,
+    /// 会话 thinkingLevel 解析出的 typed effort：Some 时每轮模型请求经
+    /// before_model_callback 写入 `GenerateContentConfig.effort`（typed 字段）；
+    /// None=不改写请求 config（provider 客户端默认）。
+    pub thinking_effort: Option<adk_core::Effort>,
 }
 
 impl AgentBuildContext {
@@ -92,6 +96,12 @@ pub async fn build_agent(ctx: AgentBuildContext) -> AppResult<LlmAgent> {
     // 模型调用前），摘要替换 turn 历史；None 时不挂（runner 阈值兜底）。
     if let Some(compactor) = ctx.summarizing_history_compactor {
         builder = builder.history_processor(compactor.into_processor());
+    }
+    // 会话思考档位 typed effort 下发（④ 接通）：排在 FC/FR 归一化之后，
+    // 每次模型请求写入 typed `GenerateContentConfig.effort`（非 extensions）。
+    if let Some(effort) = ctx.thinking_effort {
+        builder =
+            builder.before_model_callback(crate::thinking::effort_before_model_callback(effort));
     }
     let builder = builder
         // 请求级 FC/FR 配对归一化（best-practices §2.4）：历史裁剪/压缩残留的孤儿对

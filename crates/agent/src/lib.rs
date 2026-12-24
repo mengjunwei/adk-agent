@@ -18,6 +18,7 @@ pub mod prompts;
 pub mod runtime;
 pub mod service;
 pub mod soft_finish;
+pub mod thinking;
 pub mod translate;
 pub mod window;
 
