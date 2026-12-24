@@ -637,6 +637,20 @@ impl ApprovalGateImpl {
         tool: &str,
         cmd: &str,
     ) -> AppResult<Verdict> {
+        self.adjudicate_scoped_with_cwd(tenant_id, session_team, tool, cmd, None)
+            .await
+    }
+
+    /// [`Self::adjudicate_scoped`] 带 shell `cwd` 形态：第三层沙箱白名单直判同时
+    /// 校验 cwd 在允许工作区根内（与执行层 cwd 拒绝口径一致，不为越界 cwd 直放）。
+    pub async fn adjudicate_scoped_with_cwd(
+        &self,
+        tenant_id: Uuid,
+        session_team: Option<Uuid>,
+        tool: &str,
+        cmd: &str,
+        cwd: Option<&str>,
+    ) -> AppResult<Verdict> {
         if let Some(v) = self
             .shell_rule_decision(tenant_id, session_team, cmd)
             .await?
@@ -649,7 +663,7 @@ impl ApprovalGateImpl {
         {
             return Ok(v);
         }
-        if sandbox_gate::can_sandbox(tool, cmd) {
+        if sandbox_gate::can_sandbox_with_cwd(tool, cmd, cwd) {
             return Ok(Verdict::Allow);
         }
         Ok(Verdict::Ask)
@@ -668,9 +682,23 @@ impl ApprovalGateImpl {
         tool: &str,
         cmd: &str,
     ) -> AppResult<Verdict> {
+        self.adjudicate_for_with_cwd(tenant_id, session_id, user_id, tool, cmd, None)
+            .await
+    }
+
+    /// [`Self::adjudicate_for`] 带 shell `cwd` 形态（cwd 直传第三层沙箱直判）。
+    pub async fn adjudicate_for_with_cwd(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        user_id: Uuid,
+        tool: &str,
+        cmd: &str,
+        cwd: Option<&str>,
+    ) -> AppResult<Verdict> {
         let _ = user_id; // 扩展锚点（见上注）
         let session_team = self.session_team(session_id).await?;
-        self.adjudicate_scoped(tenant_id, session_team, tool, cmd)
+        self.adjudicate_scoped_with_cwd(tenant_id, session_team, tool, cmd, cwd)
             .await
     }
 
@@ -1855,10 +1883,10 @@ impl adk_core::ApprovalStore for ApprovalGateImpl {
 mod sandbox_gate {
     use super::SANDBOX_GATE;
 
-    pub fn can_sandbox(tool: &str, cmd: &str) -> bool {
+    pub fn can_sandbox_with_cwd(tool: &str, cmd: &str, cwd: Option<&str>) -> bool {
         SANDBOX_GATE
             .get()
-            .map(|g| g.can_sandbox(tool, cmd))
+            .map(|g| g.can_sandbox_with_cwd(tool, cmd, cwd))
             .unwrap_or(false)
     }
 }
@@ -1868,6 +1896,13 @@ mod sandbox_gate {
 /// 直判 Allow；Windows 占位 sandboxed=false 不得与白名单直放同时放开，ledger ⑥）。
 pub trait SandboxGate: Send + Sync {
     fn can_sandbox(&self, tool: &str, cmd: &str) -> bool;
+
+    /// 带 cwd 的白名单直判（默认回落 `can_sandbox`；实现方有 cwd 根绑定时覆写，
+    /// 使 cwd 越界的命令不命中沙箱白名单直放）。
+    fn can_sandbox_with_cwd(&self, tool: &str, cmd: &str, cwd: Option<&str>) -> bool {
+        let _ = cwd;
+        self.can_sandbox(tool, cmd)
+    }
 }
 
 static SANDBOX_GATE: OnceLock<Arc<dyn SandboxGate>> = OnceLock::new();

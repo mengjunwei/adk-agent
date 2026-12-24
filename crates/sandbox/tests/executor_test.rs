@@ -47,32 +47,69 @@ async fn timeout_marks_timed_out() {
     assert_eq!(out.exit_code, -1, "超时收树无真实退出码");
 }
 
-/// cwd 生效：以临时目录为工作目录执行 `cd`（cmd 内置命令，打印当前目录），stdout 必须
-/// 回显该临时目录——证明 cwd 传入执行路径（Windows 由 spawn_contained 原生承接）。
+/// cwd 生效 + 工作区根绑定：执行器绑定临时目录为工作区根时，缺省 cwd（None）与
+/// 根内显式 cwd 均落该根内；根外 cwd 在执行前以 AppError::Invalid 拒绝。
 #[tokio::test]
 async fn cwd_is_honored_by_execution_path() {
-    let ex = SandboxShellExecutor::new();
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("临时目录创建失败: {e}"));
-    let leaf = dir
-        .path()
+    let ex = SandboxShellExecutor::with_workspace_root(dir.path().to_path_buf());
+    let canon_root = dir.path().canonicalize().unwrap_or_else(|e| panic!("{e}"));
+    let leaf = canon_root
         .file_name()
         .unwrap_or_else(|| panic!("临时目录必有末段名称"))
         .to_string_lossy()
         .into_owned();
-    let cwd = dir.path().to_string_lossy().into_owned();
+
+    // ① cwd=None 缺省落工作区根（工具自述口径）
     #[cfg(target_os = "windows")]
     let print_cwd = "cd";
     #[cfg(not(target_os = "windows"))]
     let print_cwd = "pwd";
+    let out_default = ex
+        .exec(print_cwd, None, Duration::from_secs(15))
+        .await
+        .unwrap_or_else(|e| panic!("缺省 cwd 执行失败: {e}"));
+    assert_eq!(
+        out_default.exit_code, 0,
+        "cd 恒 0 退出, stderr: {}",
+        out_default.stderr
+    );
+    assert!(
+        out_default
+            .stdout
+            .trim()
+            .to_lowercase()
+            .contains(&leaf.to_lowercase()),
+        "cwd=None 子进程工作目录必须是绑定工作区根: printed={:?}, leaf={leaf:?}",
+        out_default.stdout
+    );
+
+    // ② 根内子目录显式 cwd 通过
+    let sub = canon_root.join("child-dir");
+    std::fs::create_dir_all(&sub).unwrap_or_else(|e| panic!("建子目录失败: {e}"));
+    let cwd = sub.to_string_lossy().into_owned();
     let out = ex
         .exec(print_cwd, Some(cwd.as_str()), Duration::from_secs(15))
         .await
-        .unwrap_or_else(|e| panic!("cwd 执行失败: {e}"));
+        .unwrap_or_else(|e| panic!("根内 cwd 执行失败: {e}"));
     assert_eq!(out.exit_code, 0, "cd 恒 0 退出, stderr: {}", out.stderr);
-    let printed = out.stdout.trim();
     assert!(
-        printed.to_lowercase().contains(&leaf.to_lowercase()),
-        "子进程工作目录必须是授权的临时目录: printed={printed:?}, leaf={leaf:?}"
+        out.stdout.to_lowercase().contains("child-dir"),
+        "子进程工作目录必须是根内子目录: stdout={:?}",
+        out.stdout
+    );
+
+    // ③ 根外绝对路径 cwd 执行前拒绝（AppError::Invalid，不弹执行）
+    let outside = tempfile::tempdir().unwrap_or_else(|e| panic!("临时目录创建失败: {e}"));
+    let outside_s = outside.path().to_string_lossy().into_owned();
+    let err = ex
+        .exec(print_cwd, Some(outside_s.as_str()), Duration::from_secs(15))
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("根外 cwd 必须拒绝执行"));
+    assert!(
+        matches!(err, util::AppError::Invalid(_)),
+        "根外 cwd 归 Invalid（InvalidInput）: {err:?}"
     );
 }
 
