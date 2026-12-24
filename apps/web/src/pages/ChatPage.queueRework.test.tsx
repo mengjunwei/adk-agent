@@ -278,7 +278,10 @@ describe('返工回归锁：4 项 High + 切回在途队列轮', () => {
     expect(localStorage.getItem(queueStorageKey('s-1'))).toBeNull();
 
     // 变体：远端非挂起中断（非用户点停止、上游中断 reason）也进已暂停吸收取消
+    // 停止后 paused 态下新消息进本地暂停队列，点「恢复队列」后作为新一轮发出
     typeAndEnter('再开一轮');
+    expect(m.postRuns()).toHaveLength(2);
+    fireEvent.click(screen.getByTestId('steer-queue-resume'));
     await waitFor(() => expect(m.postRuns()).toHaveLength(3));
     const r3 = m.postRuns()[2]!;
     await emitStream(r3, { type: 'run_started', runId: 'r-new3' });

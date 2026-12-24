@@ -262,10 +262,14 @@ describe('收口返工3回归锁', () => {
     expect(m.httpCalls.filter((c) => c.path === '/api/sessions/s-1/run').length).toBeGreaterThanOrEqual(4);
     expect(m.postRunTexts()).toEqual(['首轮']);
 
-    // 重探确认空闲后用户输入新消息：直接直发不进暂停队列
+    // 重探确认 busy/cancelling 已清（不点恢复 isBusy 已 false）；因用户停止的 paused 语义仍在，
+    // 新消息先进暂停队列，再点恢复立即 FIFO 发出（非乐观重探若不完成 isBusy 恒 true 前面已超时失败）
     typeAndEnter('重探完成后的新消息');
+    expect(m.postRunTexts()).toEqual(['首轮']);
+    expect(queueTexts()).toEqual(['重探完成后的新消息']);
+    fireEvent.click(screen.getByTestId('steer-queue-resume'));
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '重探完成后的新消息']));
-    expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument());
   });
 
   it('①取消重探定时器在切会话与卸载时清理：切走后不再发出旧会话的定时重探 GET 不串会话', async () => {
@@ -550,4 +554,91 @@ describe('收口返工3回归锁', () => {
     fireEvent.click(screen.getByTestId('steer-queue-resume'));
     await waitFor(() => expect(m.postRunTexts()).toContain('超大历史保护项'));
   });
+
+  it('终审①超时兜底后空队列回车被已暂停队列拦截：0 次新 POST /run，消息入队且 UI 显示已暂停与恢复入口（恢复入口可用）', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(msg, 'warning').mockImplementation(() => undefined);
+      const m = makeClient();
+      renderChatAt(m.client, 's-1');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+
+      typeAndEnter('卡住首轮');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(m.postRuns()).toHaveLength(1);
+      await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r-stuck' });
+      m.cancelClearsRun.enabled = false;
+      m.runStatus['s-1'] = { running: true, runId: 'r-stuck' };
+
+      // 空队列触发 4s 超时兜底 → busy/cancelling 清、paused=true、队列仍为空
+      fireEvent.click(screen.getByTestId('composer-stop'));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4500);
+      });
+      expect(getSteerQueueRegistry(m.client).isBusy('s-1')).toBe(false);
+      expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument();
+
+      // 此时回车：必须进暂停队列而非直发撞 409
+      typeAndEnter('超时后输入的新消息');
+      expect(m.postRuns()).toHaveLength(1);
+      expect(m.postRunTexts()).toEqual(['卡住首轮']);
+      expect(queueTexts()).toEqual(['超时后输入的新消息']);
+      expect(screen.getByTestId('steer-queue-count').textContent).toContain('已暂停');
+      expect(screen.getByTestId('steer-queue-resume')).toBeInTheDocument();
+
+      // 恢复入口可用（服务端空闲后点恢复发出队列项）
+      m.runStatus['s-1'] = { running: false };
+      fireEvent.click(screen.getByTestId('steer-queue-resume'));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(m.postRunTexts()).toEqual(['卡住首轮', '超时后输入的新消息']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('终审②回放文本池限定当前轮：历史轮已答过「好的」时，本轮未落库同文「好的」切回不被抵消（列表两个「好的」）', async () => {
+    const m = makeClient();
+    // 历史已完成旧轮：user「首轮」→ assistant「好的」
+    m.eventItems['s-a'] = [evRow(1, 'message', 1, '首轮'), evRow(2, 'message', 2, '好的')];
+    const nav = renderChatAt(m.client, 's-a');
+    await screen.findByText('好的');
+    await settle();
+
+    // 起一轮后排队「队列任务」，首轮终态自动派发队列轮并流式输出未落库的「好的」
+    typeAndEnter('临时起跑');
+    await waitFor(() => expect(m.postRuns()).toHaveLength(1));
+    await emitStream(m.postRuns()[0]!, { type: 'run_started', runId: 'r0' });
+    typeAndEnter('队列任务');
+    await emitStream(m.postRuns()[0]!, { type: 'run_finished', runId: 'r0' });
+    await waitFor(() => expect(m.postRunTexts()).toEqual(['临时起跑', '队列任务']));
+    const qRun = m.postRuns()[1]!;
+    await emitStream(qRun, { type: 'run_started', runId: 'r-qd' });
+    await emitStream(qRun, { type: 'text_delta', delta: '好的' });
+
+    await nav.switchTo('s-b');
+    // 切回回放快照：含旧轮「好的」回复 + 本轮 user 泡「队列任务」，但不含本轮未落库「好的」
+    m.eventItems['s-a'] = [
+      evRow(1, 'message', 1, '首轮'),
+      evRow(2, 'message', 2, '好的'),
+      evRow(3, 'message', 1, '队列任务'),
+      evRow(4, 'run_started', null, ''),
+    ];
+    await nav.switchTo('s-a');
+    await settle(60);
+
+    const asstTexts = screen.getAllByTestId('assistant-body').map((el) => el.textContent ?? '');
+    expect(asstTexts).toEqual(['好的', '好的']);
+    // 第二个「好的」在当前 user 泡「队列任务」之下（DOM 顺序在「队列任务」之后）
+    const userBubbles = screen.getAllByTestId('user-bubble');
+    const queueUserEl = userBubbles.find((el) => (el.textContent ?? '').includes('队列任务'))!;
+    const secondAsstEl = screen.getAllByTestId('assistant-body')[1]!;
+    expect(nodeBefore(queueUserEl, secondAsstEl)).toBe(true);
+  });
+
 });

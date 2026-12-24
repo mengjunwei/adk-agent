@@ -210,7 +210,7 @@ afterEach(async () => {
 });
 
 describe('返工2回归锁（1 High + 3 Medium）', () => {
-  it('①High 普通轮停止后 busy 不滞留（真实 abort→resolve 不投 run_interrupted）：空队列停止后立即直发新消息不进暂停队列', async () => {
+  it('①High 普通轮停止后 busy 不滞留（真实 abort→resolve 不投 run_interrupted）：空队列停止不卡 busy，新消息进暂停队列点恢复立即发出', async () => {
     const m = makeClient();
     renderChatAt(m.client, 's-1');
     await screen.findByTestId('composer');
@@ -228,11 +228,15 @@ describe('返工2回归锁（1 High + 3 Medium）', () => {
     expect(m.postRunTexts()).toEqual(['首轮']);
     expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument();
 
-    // 停止后立刻发新消息：必须直发 POST /run，不进本地暂停队列
+    // 停止后 paused=true 吸收语义（终审①口径）：新消息进已暂停队列不直发撞 409；
+    // busy 未滞留故点「恢复队列」立即 FIFO 发出（旧 busy 卡死实现此处恢复也发不出）
     typeAndEnter('停止后的新提问');
+    expect(m.postRunTexts()).toEqual(['首轮']);
+    expect(queueTexts()).toEqual(['停止后的新提问']);
+    expect(screen.getByTestId('steer-queue-count').textContent).toContain('已暂停');
+    fireEvent.click(screen.getByTestId('steer-queue-resume'));
     await waitFor(() => expect(m.postRunTexts()).toEqual(['首轮', '停止后的新提问']));
-    expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument();
-    expect(hasUserBubble('停止后的新提问')).toBe(true);
+    await waitFor(() => expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument());
   });
 
   it('①High 普通轮带队列停止后恢复真发出：不靠死后喂 run_interrupted，恢复队列点下即 FIFO 派发不翻假文案', async () => {

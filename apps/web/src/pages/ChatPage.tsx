@@ -362,7 +362,20 @@ function ChatInner(props: { sessionId: string }) {
       getReplayedTexts: () => {
         const assistant: string[] = [];
         const reasoning: string[] = [];
-        for (const it of chatItemsRef.current) {
+        const items = chatItemsRef.current;
+        // 只取最后一条 user 消息之后的文本进池（限定当前轮）：历史旧轮同文回复不抵消本轮新输出；
+        // 无 user 行时保守返回空池——宁可不抵消补投也绝不误吞漏字。
+        let lastUserIdx = -1;
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          const it = items[i];
+          if (it && it.kind === 'message' && it.role === 'user') {
+            lastUserIdx = i;
+            break;
+          }
+        }
+        if (lastUserIdx === -1) return { assistant, reasoning };
+        for (let i = lastUserIdx + 1; i < items.length; i += 1) {
+          const it = items[i]!;
           if (it.kind === 'message' && it.role === 'assistant') assistant.push(it.text);
           else if (it.kind === 'reasoning') reasoning.push(it.text);
         }
@@ -391,7 +404,12 @@ function ChatInner(props: { sessionId: string }) {
 
   // 运行中（含 run_status 恢复的在途标记/队列轮在途）或有队列积压才排队；非运行即发
   const handleSend = (text: string, attachments?: MessageAttachment[]) => {
-    if (state.running || queueRegistry.isBusy(props.sessionId) || steerQueue.length > 0) {
+    if (
+      state.running ||
+      queueRegistry.isBusy(props.sessionId) ||
+      steerQueue.length > 0 ||
+      queueRegistry.isQueuePaused(props.sessionId)
+    ) {
       queueRegistry.enqueue(props.sessionId, text);
       return;
     }
