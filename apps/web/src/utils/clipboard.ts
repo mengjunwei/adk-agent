@@ -24,6 +24,15 @@ function execCommandCopyFallback(text: string): boolean {
       return false;
     }
     if (typeof document.execCommand !== 'function') return false;
+    // 降级前保存焦点与原选区，finally 恢复（防键盘焦点掉到 body、选区被 textarea 覆盖）
+    const prevActive = document.activeElement as HTMLElement | null;
+    const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+    const prevRanges: Range[] = [];
+    if (selection) {
+      for (let i = 0; i < selection.rangeCount; i += 1) {
+        prevRanges.push(selection.getRangeAt(i).cloneRange());
+      }
+    }
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', '');
@@ -34,11 +43,22 @@ function execCommandCopyFallback(text: string): boolean {
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     try {
-      ta.focus();
+      ta.focus({ preventScroll: true });
       ta.select();
       return Boolean(document.execCommand('copy'));
     } finally {
       if (ta.parentNode) ta.parentNode.removeChild(ta);
+      try {
+        if (prevActive && prevActive !== document.body && document.contains(prevActive)) {
+          prevActive.focus({ preventScroll: true });
+        }
+        if (selection) {
+          selection.removeAllRanges();
+          for (const r of prevRanges) selection.addRange(r);
+        }
+      } catch {
+        // 焦点/选区恢复尽力而为（如原节点在复制期间被卸载）
+      }
     }
   } catch {
     return false;

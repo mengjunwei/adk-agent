@@ -92,4 +92,44 @@ describe('copyText 剪贴板统一降级', () => {
     delete (document as { execCommand?: unknown }).execCommand;
     await expect(copyText('no-exec')).resolves.toBe(false);
   });
+
+  it('⑤剪贴板 Low：降级 focus 传 preventScroll 且完成后恢复原焦点与原 Selection ranges（成功/失败同恢复）', async () => {
+    setClipboard(undefined);
+    const prevBtn = document.createElement('button');
+    prevBtn.textContent = '原焦点按钮';
+    const textNodeHost = document.createElement('p');
+    textNodeHost.textContent = '原始选区文本';
+    document.body.appendChild(prevBtn);
+    document.body.appendChild(textNodeHost);
+    prevBtn.focus();
+
+    const range = document.createRange();
+    range.selectNodeContents(textNodeHost);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    const focusSpy = vi.spyOn(HTMLTextAreaElement.prototype, 'focus');
+    try {
+      for (const execResult of [true, false]) {
+        prevBtn.focus();
+        sel.removeAllRanges();
+        sel.addRange(range.cloneRange());
+        document.execCommand = vi.fn().mockReturnValue(execResult);
+        focusSpy.mockClear();
+
+        await expect(copyText('copy-with-restore')).resolves.toBe(execResult);
+
+        expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+        expect(document.activeElement).toBe(prevBtn);
+        expect(sel.rangeCount).toBe(1);
+        expect(sel.getRangeAt(0).toString()).toBe('原始选区文本');
+        expect(document.querySelector('textarea')).toBeNull();
+      }
+    } finally {
+      focusSpy.mockRestore();
+      prevBtn.remove();
+      textNodeHost.remove();
+    }
+  });
 });
