@@ -10,7 +10,13 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import { FeedbackBinder, resetFeedback } from '@/feedback';
-import { makeMeFixture, resetMe, setupMe, type Me } from '@/test/tenantTeamTestHarness';
+import {
+  clickWhenReady,
+  makeMeFixture,
+  resetMe,
+  setupMe,
+  type Me,
+} from '@/test/tenantTeamTestHarness';
 
 const PERMS = ['skill:read', 'skill:manage'];
 
@@ -195,7 +201,8 @@ describe('SkillsPage（GLOBALVIEW 二期 · 聚合面 →中文名称批）', ()
     await waitFor(() => expect(screen.getByRole('button', { name: '停用' })).toBeInTheDocument());
     // 批5-2 加固（DevOps b51 偶发同族：Table loading 期 pointer-events:none 拒点）
     await waitFor(() => expect(screen.getByRole('button', { name: '停用' })).toBeEnabled());
-    await userEvent.click(screen.getByRole('button', { name: '停用' }));
+    // 偶发家族收口（遮罩时序）：toBeEnabled 不看 pointer-events——遮罩退场晚一帧，须按祖先链等可点
+    await clickWhenReady(() => screen.getByRole('button', { name: '停用' }));
     await waitFor(() => expect(updateSkill).toHaveBeenCalledWith('tm-1', 'sk-1', { enabled: false }));
   });
 
@@ -225,7 +232,7 @@ describe('SkillsPage（GLOBALVIEW 二期 · 聚合面 →中文名称批）', ()
     renderPage({ listAllSkills: vi.fn().mockResolvedValue(SKILLS), getSkillContent, updateSkill });
     await waitFor(() => expect(screen.getAllByText(/评审助手/).length).toBeGreaterThanOrEqual(1));
     // 行点击开查看弹窗
-    await userEvent.click(screen.getAllByText(/评审助手/)[0]!);
+    await clickWhenReady(() => screen.getAllByText(/评审助手/)[0]!);
     await waitFor(() => expect(screen.getByTestId('skill-content-view')).toBeInTheDocument());
     // 查看态编辑钮 → 编辑态表单预填
     await userEvent.click(screen.getByTestId('skill-edit-btn'));

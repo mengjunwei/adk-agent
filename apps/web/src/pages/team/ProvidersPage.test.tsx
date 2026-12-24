@@ -8,7 +8,13 @@ import { ApiClientProvider } from '@/api/context';
 import { ApiClient } from '@/api/client';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import { FeedbackBinder, resetFeedback } from '@/feedback';
-import { makeMeFixture, pickSelectOption, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import {
+  clickWhenReady,
+  makeMeFixture,
+  pickSelectOption,
+  resetMe,
+  setupMe,
+} from '@/test/tenantTeamTestHarness';
 
 function renderPage(client: unknown) {
   return render(
@@ -100,9 +106,10 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
       .mockResolvedValueOnce({ ok: false, message: '401 未授权', models: [] });
     renderPage({ ...baseClient(), probeProvider });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '探测连通性' }).length).toBeGreaterThan(0));
-    await userEvent.click(screen.getAllByRole('button', { name: '探测连通性' })[0]!);
+    // 偶发家族收口（遮罩时序）：等行钮可点再点（Table loading 遮罩退场晚一帧，同下方收编守卫）
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '探测连通性' })[0]!);
     expect(await screen.findAllByText(/可达模型 2 个/)).not.toHaveLength(0);
-    await userEvent.click(screen.getAllByRole('button', { name: '探测连通性' })[1]!);
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '探测连通性' })[1]!);
     expect(await screen.findAllByText(/401 未授权/)).not.toHaveLength(0);
   });
 
@@ -231,8 +238,8 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
     // 偶发家族收编（全家族统一守卫）：等 Table loading 遮罩退场（ant-spin-blur 期 pointer-events:none 拒点）
     await waitFor(() => expect(document.querySelector('.ant-spin-blur')).toBeNull());
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '删除' })[0]!);
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteProvider).toHaveBeenCalledWith('tm-1', 'pv-1'));
   });
 
@@ -245,13 +252,15 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
     ]);
     renderPage({ ...baseClient(), deleteProvider, listProviderBoundSessions });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
+    // 偶发家族收口（遮罩时序）：Table loading 遮罩退场比行钮入 DOM 晚一帧——等行钮真正可点再点
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '删除' })[0]!);
     // 透明告知：计数文案 + 可展开明细（cortex 分组同理——看清影响面再删）
     expect(await screen.findByText('该供应商被 2 个会话绑定')).toBeInTheDocument();
-    await userEvent.click(screen.getByText(/查看绑定会话明细/));
+    await clickWhenReady(() => screen.getByText(/查看绑定会话明细/));
     expect(screen.getByText('绑定会话甲')).toBeInTheDocument();
     expect(screen.getByText('绑定会话乙')).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    // 确认钮等 enabled/非 loading 再点（confirmLoading 期 antd Button 点击会被 innerLoading 吞）
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteProvider).toHaveBeenCalledWith('tm-1', 'pv-1'));
     // 成功提示带影响数
     expect(await screen.findAllByText(/影响 2 个会话/)).not.toHaveLength(0);
@@ -267,8 +276,8 @@ describe('ProvidersPage（FE3 · 团队强绑定）', () => {
       listProviderBoundSessions: vi.fn().mockRejectedValue(new Error('endpoint 未上线')),
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
-    await userEvent.click(screen.getAllByRole('button', { name: '删除' })[0]!);
-    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await clickWhenReady(() => screen.getAllByRole('button', { name: '删除' })[0]!);
+    await clickWhenReady(() => screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteProvider).toHaveBeenCalledWith('tm-1', 'pv-1'));
   });
 });

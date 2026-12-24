@@ -4,7 +4,15 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SchedulesPage } from '@/pages/tenant/SchedulesPage';
-import { makeMeFixture, makeMultiTeamMe, makeMultiTenantMe, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import {
+  clickWhenReady,
+  makeMeFixture,
+  makeMultiTeamMe,
+  makeMultiTenantMe,
+  renderPage,
+  resetMe,
+  setupMe,
+} from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/schedules', route: '/tenants/t-1/schedules' };
@@ -83,13 +91,16 @@ describe('SchedulesPage（三缺页 UI · 定时任务）', () => {
     const upsertSchedule = vi.fn().mockResolvedValue(undefined);
     renderPage(<SchedulesPage />, { ...PARAMS, client: { listSchedules: vi.fn().mockResolvedValue(ROWS), upsertSchedule } });
     await waitFor(() => expect(screen.getByRole('button', { name: '编辑 sched-2' })).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '编辑 sched-2' }));
+    // 偶发家族收口（遮罩时序）：Table loading 退场比行钮入 DOM 晚一帧（antd Spin 的 spinning 反相
+    // 只落 effect，该帧 `.ant-spin-blur` = pointer-events:none 拒点）——按行钮祖先链等可点再点
+    await clickWhenReady(() => screen.getByRole('button', { name: '编辑 sched-2' }));
     // 回填：every 间隔 300 / 目标会话 sess-def / 追赶限次 3
     await waitFor(() => expect(screen.getByLabelText('间隔（秒）')).toBeInTheDocument());
     expect((screen.getByLabelText('间隔（秒）') as HTMLInputElement).value).toBe('300');
     expect((screen.getByLabelText('目标会话 ID') as HTMLInputElement).value).toBe('sess-def');
     expect((screen.getByLabelText('注入文本') as HTMLInputElement).value).toBe('轮询任务');
-    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    // 弹窗「保存」钮同样等非 loading（submitting）再点，防 innerLoading 未撤吞点击
+    await clickWhenReady(() => screen.getByRole('button', { name: '保存' }));
     await waitFor(() =>
       expect(upsertSchedule).toHaveBeenCalledWith(
         't-1',
@@ -116,7 +127,8 @@ describe('SchedulesPage（三缺页 UI · 定时任务）', () => {
     const deleteSchedule = vi.fn().mockResolvedValue(undefined);
     renderPage(<SchedulesPage />, { ...PARAMS, client: { listSchedules: vi.fn().mockResolvedValue(ROWS), deleteSchedule } });
     await waitFor(() => expect(screen.getByRole('button', { name: '删除 sched-1' })).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '删除 sched-1' }));
+    // 偶发家族收口（遮罩时序）：同上，等行钮可点再点（Table loading 遮罩退场晚一帧）
+    await clickWhenReady(() => screen.getByRole('button', { name: '删除 sched-1' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '确认删除' })).toBeEnabled());
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteSchedule).toHaveBeenCalledWith('t-1', 'sched-1'));

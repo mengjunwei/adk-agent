@@ -3,7 +3,15 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RulesPage } from '@/pages/tenant/RulesPage';
-import { makeMeFixture, makeMultiTenantMe, pickSelectOption, renderPage, resetMe, setupMe } from '@/test/tenantTeamTestHarness';
+import {
+  clickWhenReady,
+  makeMeFixture,
+  makeMultiTenantMe,
+  pickSelectOption,
+  renderPage,
+  resetMe,
+  setupMe,
+} from '@/test/tenantTeamTestHarness';
 import { tokenStore } from '@/auth/tokenStore';
 
 const PARAMS = { path: '/tenants/:tenantId/rules', route: '/tenants/t-1/rules' };
@@ -86,7 +94,8 @@ describe('RulesPage（三缺页 UI · 规则管理双 Tab）', () => {
       },
     });
     await waitFor(() => expect(screen.getByRole('button', { name: '删除 rm -rf *' })).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: '删除 rm -rf *' }));
+    // 偶发家族收口（遮罩时序）：Table loading 退场比行钮入 DOM 晚一帧（Spin 反相只落 effect），等可点再点
+    await clickWhenReady(() => screen.getByRole('button', { name: '删除 rm -rf *' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '确认删除' })).toBeEnabled());
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(deleteShellRule).toHaveBeenCalledWith('t-1', 'sr-1'));
