@@ -250,6 +250,7 @@ async fn wrapper_identity_matches_inner() {
         .unwrap_or_else(|e| panic!("模型解析失败：{e}"));
     let llm = llm::ProviderFactory::build(&resolved).unwrap_or_else(|e| panic!("构造失败：{e}"));
     let ctx = agent::AgentBuildContext {
+        thinking_effort: None,
         app_name: tenant.to_string(),
         agent_name: "root".into(),
         instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),

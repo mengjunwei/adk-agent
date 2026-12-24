@@ -35,3 +35,4 @@ serde_json.workspace = true
 uuid.workspace = true
 util.workspace = true
 util-redact.workspace = true
+tempfile.workspace = true

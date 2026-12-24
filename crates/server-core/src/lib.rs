@@ -418,6 +418,20 @@ pub(crate) async fn build_domain_services(
     // 外层包审批过滤视图（只有 shell 类工具走三层裁决，ledger ①）
     // 动态窗口槽（best-practices §3.6）：assemble 写、get_context_remaining 读
     let window_slot = agent::new_window_slot();
+    // 会话级大工具结果落盘共享 store（③b）：落 `{workspace}/.tool-results/{session_id}/`
+    //（workspace 在运行时 `{data}/workspace` 下，gitignore，非仓库源码树；read_file 与
+    // 沙箱 shell 均可直接读回 saved_path）。shell 在工具出口经此 store 治理，MCP 在
+    // TeamToolsetSource 经 ToolResultsToolset 统一包装——两链同一 store/回执契约。
+    let tool_results_store = {
+        let ws0 = tool_workspace_root();
+        let _ = std::fs::create_dir_all(&ws0);
+        let ws = std::fs::canonicalize(&ws0).unwrap_or(ws0);
+        let gov = Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util_redact::Redactor::new(),
+        ));
+        tools::ToolResultStore::new(ws, gov)
+    };
     // 审计实现单实例构造（登记项 1 装配面上提）：原 ⑧ 段 assemble_http_state 本地
     // 构造移入域装配段——DomainServices.audit 携出，http state 双填（audit/
     // audit_query）与框架治理审计（AuditTrail 适配器）共享同一实例（审查 M-2 口径）。
@@ -454,6 +468,7 @@ pub(crate) async fn build_domain_services(
         approval_gate.clone(),
         Some(Arc::clone(&window_slot)),
         web_fetch,
+        tool_results_store.clone(),
     );
     // skill allowed-tools 解析快照（skill feature，二期 P2 Task 5）：平台静态工具面
     // 装配期同实例枚举（零重建——code 工具 FileLocks 锁表与主工具面同源）；采集
@@ -579,12 +594,15 @@ pub(crate) async fn build_domain_services(
     });
     #[cfg(not(feature = "skill"))]
     let team_skill: Option<SkillTeamAssembly> = None;
-    let team_toolsets = Arc::new(TeamToolsetSource::new(
-        tools_set.clone(),
-        team_mcp,
-        team_skill,
-        approval_gate.clone(),
-    ));
+    let team_toolsets = Arc::new(
+        TeamToolsetSource::new(
+            tools_set.clone(),
+            team_mcp,
+            team_skill,
+            approval_gate.clone(),
+        )
+        .with_tool_results(tool_results_store),
+    );
     team_toolsets.start_invalidation_subscription(bus.clone(), shutdown.clone());
     #[cfg(feature = "attachments")]
     let artifacts = Some(Arc::new(artifact::ArtifactService::new(
@@ -1981,7 +1999,7 @@ impl goal::RunnerProvider for TeamRunnerProvider {
             util::AppError::Invalid(format!("goal run session_id 非法：{error}"))
         })?;
         // 团队归属：sessions 行 team_id（enqueue 侧预建——缺行按 Invalid 拒）
-        let team_id = db_entities::sessions::Entity::find_by_id(session_uuid)
+        let session_row = db_entities::sessions::Entity::find_by_id(session_uuid)
             .one(self.db.conn())
             .await
             .map_err(|e| util::AppError::Database(e.to_string()))?
@@ -1989,8 +2007,13 @@ impl goal::RunnerProvider for TeamRunnerProvider {
                 util::AppError::Invalid(format!(
                     "goal run 会话行缺失：{session_uuid}（无人值守 run 必绑既有会话）"
                 ))
-            })?
-            .team_id;
+            })?;
+        let team_id = session_row.team_id;
+        // 会话 settings.thinkingLevel 接通无人值守 goal/scheduler 链（④）：typed
+        // effort 预置 client 默认并经 before_model_callback 每次模型请求下发
+        let thinking_plan =
+            agent::thinking::thinking_plan_from_settings(session_row.settings.as_ref());
+        let thinking_effort = thinking_plan.request_effort();
         // 模型三级解析（会话设置优先、租户默认兜底）——模型缺口 run 时透出
         let resolved = self
             .resolver
@@ -2001,7 +2024,7 @@ impl goal::RunnerProvider for TeamRunnerProvider {
                     "goal 生产 runner 模型解析失败（run 租户需先配置默认模型）：{error}"
                 ))
             })?;
-        let model = llm::ProviderFactory::build(&resolved)
+        let model = llm::ProviderFactory::build_with_thinking_plan(&resolved, thinking_plan)
             .map_err(|_| util::AppError::Invalid("goal 模型 provider 构造失败".into()))?;
         let window = resolved.context_window;
         // 团队工具集（Task 3.2 源——全局面 + 该团队 MCP/skill 惰性装配产物）
@@ -2045,6 +2068,10 @@ impl goal::RunnerProvider for TeamRunnerProvider {
             for t in gated {
                 builder = builder.tool(t);
             }
+        }
+        if let Some(effort) = thinking_effort {
+            builder = builder
+                .before_model_callback(agent::thinking::effort_before_model_callback(effort));
         }
         let agent = builder
             // 请求级 FC/FR 配对归一化（best-practices §2.4，与 attended 同款）
@@ -2388,6 +2415,9 @@ pub struct TeamToolsetSource {
     /// 审批策略门（G1 MCP 全接）：按团队装配的每个 MCP toolset 一律经 `GatedToolset`
     /// 全量包装后才进聚合成员（含插件/外部注册的一切 MCP server，零透传）。
     policy_gate: Arc<approval::ApprovalGateImpl>,
+    /// 会话级大工具结果落盘 store（Some 时按团队装配的 MCP toolset 外包
+    /// `ToolResultsToolset` 统一截断保真；None=不挂落盘包装，行为不变）。
+    tool_results: Option<tools::ToolResultStore>,
 }
 
 /// 缓存句柄（源与失效订阅任务共享）。
@@ -2408,7 +2438,14 @@ impl TeamToolsetSource {
             skill,
             cache: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             policy_gate,
+            tool_results: None,
         }
+    }
+
+    /// 挂会话级 tool-results 落盘 store（MCP toolset 统一包装层消费）。
+    pub fn with_tool_results(mut self, store: tools::ToolResultStore) -> Self {
+        self.tool_results = Some(store);
+        self
     }
 
     /// G1 装配唯一入口：`tools_for` 对每个 `mcp::build_toolset` 产物调本方法包装——
@@ -2477,7 +2514,19 @@ impl agent::ToolsetSource for TeamToolsetSource {
             }
             for cfg_m in &configs {
                 match mcp::build_toolset(cfg_m).await {
-                    Ok(ts) => members.push(self.wrap_mcp_member(ts)),
+                    Ok(ts) => {
+                        // 顺序（与 main 的 tool_results 合并）：内层先包 ToolResultsToolset
+                        //（大 output 截断前原子落盘 + 回执指针），外层再包 GatedToolset
+                        // 审批门——审批放行后才执行内层并落盘大结果；审批包装器为最外层，
+                        // 其转发 declaration/origin 与 ToolOrigin 跨 run 恢复摘要一致。
+                        let with_results: Arc<dyn adk_core::Toolset> = match &self.tool_results {
+                            Some(store) => {
+                                Arc::new(tools::ToolResultsToolset::new(ts, store.clone()))
+                            }
+                            None => ts,
+                        };
+                        members.push(self.wrap_mcp_member(with_results));
+                    }
                     Err(e) => tracing::warn!(
                         slug = %cfg_m.slug,
                         error = %e,
@@ -2657,6 +2706,7 @@ fn build_builtin_toolset(
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
     web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
+    tool_results: tools::ToolResultStore,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
@@ -2672,14 +2722,13 @@ fn build_builtin_toolset(
     if let Err(e) = std::fs::create_dir_all(&workspace_root) {
         tracing::warn!(root = %workspace_root.display(), error = %e, "工具工作区目录创建失败（文件类工具将逐调用报错）");
     }
+    let workspace_root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
     // env_probe 工作区根锚点（O-2 真机误判根治）：提示词 environment 层 Working
     // directory 行数据源——canonicalize 绝对路径（相对路径会被模型按服务 cwd 二次
     // 解读）。OnceLock 幂等，两条装配路径（sandbox/not）各自调用安全
-    if let Ok(abs) = std::fs::canonicalize(&workspace_root) {
-        agent::env_probe::set_workspace_root(abs.display().to_string());
-    }
+    agent::env_probe::set_workspace_root(workspace_root.display().to_string());
     let registry = builtin_tools::build_registry(builtin_tools::BuiltinConfig {
-        root: workspace_root,
+        root: workspace_root.clone(),
         governor,
         // 动态窗口接线（best-practices §3.6）：闭包读共享槽（assemble 每次解析刷新）
         context_window_of: window_slot.map(|slot| {
@@ -2688,9 +2737,14 @@ fn build_builtin_toolset(
         }),
         // usage 种子键（get_context_remaining measured 口径）——agent window.rs 单一事实源
         usage_seed_key: agent::USAGE_SEED_KEY,
-        shell: Some(Arc::new(sandbox::SandboxShellExecutor::new())),
+        // 沙箱 shell 执行器绑定同一工具工作区根：cwd=None 落工作区根，显式 cwd 必须
+        // canonicalize 后在该根内（或声明允许根内），否则执行前 InvalidInput 拒绝
+        shell: Some(Arc::new(
+            sandbox::SandboxShellExecutor::with_workspace_root(workspace_root),
+        )),
         web_fetch,
         approvals: Some(approvals),
+        tool_results: Some(tool_results),
     });
     let _ = storage; // 附件/产物域工具（V1 上传走 http 代理读，执行层不消费 storage）
     registry
@@ -2703,6 +2757,7 @@ fn build_builtin_toolset(
     gate: Arc<approval::ApprovalGateImpl>,
     window_slot: Option<agent::SharedWindowSlot>,
     web_fetch: Option<Arc<dyn builtin_tools::WebFetcher>>,
+    _tool_results: tools::ToolResultStore,
 ) -> tools::ToolRegistry {
     let governor = Arc::new(tools::OutputGovernor::new(
         64 * 1024,
@@ -2727,6 +2782,7 @@ fn build_builtin_toolset(
         shell: None,
         web_fetch,
         approvals: Some(approvals),
+        tool_results: None,
     });
     let _ = storage;
     registry
@@ -3006,6 +3062,7 @@ impl adk_core::Tool for ApprovalShellTool {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
+        let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).map(str::to_string);
         // 空命令早拦（真机回归同款）：参数缺失直接 invalid_arguments，不进裁决
         // 不弹空预览审批卡（旧空参卡曾诱导误点拒绝）
         if cmd.trim().is_empty() {
@@ -3033,13 +3090,14 @@ impl adk_core::Tool for ApprovalShellTool {
         let policy = self.gate.session_approval_policy(session_id).await;
         match self
             .gate
-            .adjudicate_for_with_policy(
+            .adjudicate_for_with_policy_and_cwd(
                 tenant_id,
                 session_id,
                 user_id,
                 self.inner.name(),
                 &cmd,
                 &policy,
+                cwd_arg.as_deref(),
             )
             .await
         {
@@ -4041,14 +4099,14 @@ fn adk_input_error(message: &str) -> adk_core::AdkError {
 
 #[cfg(feature = "sandbox")]
 struct SandboxGateBridge {
-    exec: sandbox::SandboxExecutor,
+    exec: sandbox::SandboxShellExecutor,
 }
 
 #[cfg(feature = "sandbox")]
 impl SandboxGateBridge {
     fn new() -> Self {
         Self {
-            exec: sandbox::SandboxExecutor::current(),
+            exec: sandbox::SandboxShellExecutor::with_workspace_root(tool_workspace_root()),
         }
     }
 }
@@ -4060,6 +4118,15 @@ impl approval::SandboxGate for SandboxGateBridge {
         //（执行层委托 adk-sandbox 后探测即真沙箱性——Windows restricted-token probe /
         // Unix enforcer probe；探测失败 fail-closed → false 交 Ask 人工裁决）
         self.exec.allows_direct(cmd)
+    }
+
+    fn can_sandbox_with_cwd(&self, tool: &str, cmd: &str, cwd: Option<&str>) -> bool {
+        if tool != "shell" {
+            return self.exec.allows_direct(cmd);
+        }
+        // cwd 口径与 SandboxShellExecutor::exec 同源：越界 cwd 不进白名单直判 Allow，
+        // 与执行前拒绝保持不裂（也不因白名单直放绕过 cwd 工作区根绑定）
+        self.exec.allows_direct_with_cwd(cmd, cwd)
     }
 }
 
@@ -8022,5 +8089,48 @@ mod tests {
                 r.ordinal
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "sandbox"))]
+mod sandbox_gate_cwd_tests {
+    use super::SandboxGateBridge;
+
+    #[test]
+    fn gate_bridge_cwd_scope_matches_executor_roots() {
+        let ws_tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let out_tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let ws = ws_tmp
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(ws.join("sub")).unwrap_or_else(|e| panic!("{e}"));
+        let bridge = SandboxGateBridge {
+            exec: sandbox::SandboxShellExecutor::with_workspace_root(ws.clone()),
+        };
+        let gate: &dyn approval::SandboxGate = &bridge;
+        let base_direct = gate.can_sandbox("shell", "git status");
+        assert_eq!(
+            gate.can_sandbox_with_cwd("shell", "git status", None),
+            base_direct,
+            "缺省 cwd 直判与无 cwd 口径一致（缺省即工作区根）"
+        );
+        assert_eq!(
+            gate.can_sandbox_with_cwd("shell", "git status", Some("sub")),
+            base_direct,
+            "根内子目录 cwd 不削弱原有白名单直判"
+        );
+        assert!(
+            !gate.can_sandbox_with_cwd(
+                "shell",
+                "git status",
+                Some(out_tmp.path().to_string_lossy().as_ref()),
+            ),
+            "根外 cwd 一律不得命中沙箱白名单直判"
+        );
+        assert!(
+            !gate.can_sandbox_with_cwd("shell", "git status", Some("..")),
+            "`..` 逃逸 cwd 不得命中沙箱白名单直判"
+        );
     }
 }

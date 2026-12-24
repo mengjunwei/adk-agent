@@ -264,6 +264,8 @@ async fn create_enforces_content_and_tenant_limits() {
         max_content_bytes: 1024,
         max_per_tenant: 1,
         max_active_skills: 8,
+        max_instruction_chars: 40_000,
+        max_resource_chars: 16_000,
     };
     let (svc, _db, _root, tenant, team, owner) = setup_with(cfg).await;
     // 内容超字节上限（>1024 字节的 body 撑大全文）

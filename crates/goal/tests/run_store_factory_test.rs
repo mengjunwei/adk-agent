@@ -160,6 +160,7 @@ fn make_ctx(
     durable_runs: Option<Arc<dyn adk_core::DurableRunStore>>,
 ) -> agent::AgentBuildContext {
     agent::AgentBuildContext {
+        thinking_effort: None,
         app_name: "factory-app".into(),
         agent_name: "root".into(),
         instruction: "你是助手".into(),

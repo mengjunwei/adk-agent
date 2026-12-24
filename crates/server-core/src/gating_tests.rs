@@ -1290,7 +1290,15 @@ async fn g3_real_builtin_registry_wraps_write_and_edit_without_changing_construc
         .unwrap_or_else(|e| panic!("ObjectStorage 失败: {e}"));
     // 直接调 server-core 生产 builtin 工具集构造器 → 包装前 write_file/edit_file 原样存在；
     // 包装后 ApprovalFilterToolset 把 write_file/edit_file 变受门控（原构造器未改）
-    let raw_reg = super::build_builtin_toolset(storage, env.gate.clone(), None, None);
+    let tr_root = std::env::temp_dir().join(format!("tr-ws-{}", Uuid::now_v7().simple()));
+    let tool_results = tools::ToolResultStore::new(
+        tr_root,
+        Arc::new(tools::OutputGovernor::new(
+            64 * 1024,
+            util_redact::Redactor::new(),
+        )),
+    );
+    let raw_reg = super::build_builtin_toolset(storage, env.gate.clone(), None, None, tool_results);
     let ts = ApprovalFilterToolset {
         name: "builtin",
         inner: Arc::new(raw_reg),

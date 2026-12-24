@@ -374,6 +374,7 @@ async fn build_agent_wires_history_processor() {
     // 装配冒烟：带 SummarizingHistoryProcessor 的 ctx 构建成功（builder 链回归口径）。
     let llm = Arc::new(MockLlm::new("main", vec![])) as Arc<dyn adk_core::Llm>;
     let ctx = agent::AgentBuildContext {
+        thinking_effort: None,
         app_name: "t".into(),
         agent_name: "root".into(),
         instruction: "You are a capable AI assistant. Be precise, safe, and helpful.".into(),

@@ -220,3 +220,97 @@ async fn env_probe_reports_platform() {
     );
     assert!(!s.to_lowercase().contains("secret"), "不透出敏感 env");
 }
+
+struct BigShell;
+#[async_trait::async_trait]
+impl ShellExecutor for BigShell {
+    async fn exec(
+        &self,
+        _command: &str,
+        _cwd: Option<&str>,
+        _t: std::time::Duration,
+    ) -> util::AppResult<ShellOutput> {
+        Ok(ShellOutput {
+            stdout: format!(
+                "BEGIN\n{}\nBIG-STDOUT-TAIL-MARKER",
+                "line output data\n".repeat(6000)
+            ),
+            stderr: String::new(),
+            exit_code: 0,
+            timed_out: false,
+        })
+    }
+}
+
+struct InvalidCwdShell;
+#[async_trait::async_trait]
+impl ShellExecutor for InvalidCwdShell {
+    async fn exec(
+        &self,
+        _command: &str,
+        _cwd: Option<&str>,
+        _t: std::time::Duration,
+    ) -> util::AppResult<ShellOutput> {
+        Err(util::AppError::Invalid(
+            "cwd 越出允许的工作区根范围，拒绝执行".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn shell_large_output_saved_whole_via_store_and_invalid_cwd_maps_invalid_input() {
+    // ③b shell 链：截断阈值前全文落盘 + 回执 truncated/saved_path/saved_bytes
+    let ws = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let store = tools::ToolResultStore::new(
+        ws.path().to_path_buf(),
+        Arc::new(OutputGovernor::new(64 * 1024, Redactor::new())),
+    );
+    let tool = builtin_tools::shell_tool_with_results(
+        Arc::new(BigShell),
+        Arc::new(OutputGovernor::new(64 * 1024, Redactor::new())),
+        Some(store),
+    );
+    assert!(
+        tool.description().contains("workspace root"),
+        "工具描述与缺省 cwd 口径一致（workspace root）: {}",
+        tool.description()
+    );
+    let ctx: Arc<dyn ToolContext> = Arc::new(CaptureCtx::new());
+    let out = tool
+        .execute(ctx, serde_json::json!({"command": "make big"}))
+        .await
+        .unwrap_or_else(|e| panic!("shell 大输出执行失败: {e}"));
+    assert_eq!(out["truncated"], serde_json::json!(true));
+    let saved_path = out["saved_path"].as_str().unwrap_or_default().to_string();
+    assert!(!saved_path.is_empty(), "回执含 saved_path: {out}");
+    let inline = out["stdout"].as_str().unwrap_or_default();
+    assert!(inline.contains(saved_path.as_str()) && inline.contains("...[truncated]"));
+    assert!(out["saved_bytes"].as_u64().unwrap_or(0) > 0);
+    // 工作区内 read_file 同口径读回完整全文（含尾部标记）
+    let disk = std::fs::read_to_string(ws.path().join(&saved_path))
+        .unwrap_or_else(|e| panic!("按 saved_path 读回失败: {e}"));
+    assert!(
+        disk.contains("BIG-STDOUT-TAIL-MARKER"),
+        "落盘文件含完整尾部"
+    );
+    assert_eq!(disk.len() as u64, out["saved_bytes"].as_u64().unwrap_or(0));
+
+    // ① 执行器 AppError::Invalid（cwd 越界）映射为 tool.invalid_arguments（InvalidInput）
+    let bad = builtin_tools::shell_tool_with_results(
+        Arc::new(InvalidCwdShell),
+        Arc::new(OutputGovernor::new(64, Redactor::new())),
+        None,
+    );
+    let err = bad
+        .execute(
+            Arc::new(CaptureCtx::new()),
+            serde_json::json!({"command": "ls", "cwd": "../outside"}),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("越界 cwd 必须报错"));
+    assert_eq!(
+        err.code, "tool.invalid_arguments",
+        "Invalid 映射 input_err: {err:?}"
+    );
+}

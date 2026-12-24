@@ -525,8 +525,15 @@ impl AgentService {
                 AppError::Invalid(m) => AppError::ModelUnavailable(m),
                 other => other,
             })?;
-        // provider 构造（test-support 下 mock 优先；失败同样归 4301）
-        let llm = llm::ProviderFactory::build(&resolved)
+        // provider 构造（test-support 下 mock 优先；失败同样归 4301）。
+        // 会话 settings.thinkingLevel 接通（④，QA ②-1 对齐）：解析 ThinkingPlan
+        // 下发 ProviderFactory（client 侧 Default 不带参 / Off 关闭思考）+ Level 档
+        // 经 agent before_model_callback 写请求级 typed config.effort。
+        let thinking_plan =
+            crate::thinking::session_thinking_plan_from_db(&self.deps().db, tenant_id, session_id)
+                .await;
+        let thinking_effort = thinking_plan.request_effort();
+        let llm = llm::ProviderFactory::build_with_thinking_plan(&resolved, thinking_plan)
             .map_err(|_| AppError::ModelUnavailable("模型不可用".into()))?;
 
         // 装配（AgentBuildContext 持 Box<dyn> 不可 Clone，模型/压缩档按需构造两份）
@@ -542,12 +549,19 @@ impl AgentService {
             );
         }
         let identity = identity_of(tenant_id, owner_user_id, session_id)?;
-        let agent_ctx = self.build_context(tenant_id, &resolved, llm.clone(), &team_tools);
+        let agent_ctx = self.build_context(
+            tenant_id,
+            &resolved,
+            llm.clone(),
+            &team_tools,
+            thinking_effort,
+        );
         let agent = build_agent(agent_ctx).await?;
         // 软收尾 wrapper（best-practices §2.2）：捕获超限/空轮两类硬 Err，追加
         // 禁工具总结轮把上下文价值保住（取消时随流 drop 自然跳过，不花额外调用）
         let agent = SoftFinishAgent::wrap(Arc::new(agent), llm.clone())?;
-        let runner_ctx = self.build_context(tenant_id, &resolved, llm, &team_tools);
+        let runner_ctx =
+            self.build_context(tenant_id, &resolved, llm, &team_tools, thinking_effort);
         // 记忆挂点（`[memory]` 域）：共享后端（deps.memory，装配期构造一次）+
         // 每 run 适配器构造期绑定 (租户,人,项目) 三键身份（memory_identity 隔离
         // 映射；与会话 AdkIdentity 同源同形，隔离边界一致；team_id 预留）。项目
@@ -942,6 +956,7 @@ impl AgentService {
         resolved: &llm::ResolvedModel,
         model: Arc<dyn adk_core::Llm>,
         team_tools: &std::sync::Arc<crate::deps::TeamTools>,
+        thinking_effort: Option<adk_core::Effort>,
     ) -> AgentBuildContext {
         // 基础指令与分解测量同源（prompts::assemble_base_instruction——防漂移）
         let instruction =
@@ -968,6 +983,7 @@ impl AgentService {
             // 记忆挂点缺省 None（assemble 段经 with_memory 按 deps.memory 接线——
             // 仅 Runner 侧消费，agent 构造侧不挂）
             memory: None,
+            thinking_effort,
         }
     }
 
