@@ -270,7 +270,18 @@ async fn rbac_migration_snapshots_tenant_members_before_drop() {
     // 双池门面下种子（写池连接 A）与迁移快照 SELECT（写池轮转连接 B）跨连接
     // 可见性存在不确定性（探针实锤：probe 读 1 行、m14 内快照读 0 行、同连接
     // tenants 计数=0——迁移连接看不到种子库作用域）；单连接即确定性写读。
-    let db_file = std::env::temp_dir().join(format!("adk-snap-{}.db", Uuid::now_v7().simple()));
+    // 隔离目录：m14 快照文件名固定为库文件同目录 `tenant_members.pre-m14.snapshot.tsv`，
+    // 若库文件直接放 %TEMP% 根目录，会与其他并发 test_sqlite/文件库迁移进程互覆快照
+    // （读到他库 # rows=0 或他行 uuid），且清理时误对共享 %TEMP% 调 remove_dir_all。
+    // 故每测试建独立子目录（PID + UUID 后缀），连接释放后仅删该独占目录。
+    let snap_dir = std::env::temp_dir().join(format!(
+        "adk-snap-dir-{}-{}",
+        std::process::id(),
+        Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&snap_dir)
+        .unwrap_or_else(|e| panic!("创建独占快照目录失败（{snap_dir:?}）: {e}"));
+    let db_file = snap_dir.join("adk-snap.db");
     let db_file_s = db_file.display().to_string().replace('\\', "/");
     let conn = sea_orm::Database::connect(sea_orm::ConnectOptions::new(format!(
         "sqlite:///{db_file_s}?mode=rwc"
@@ -291,6 +302,16 @@ async fn rbac_migration_snapshots_tenant_members_before_drop() {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| panic!("库文件应有目录"));
+    assert_eq!(
+        std::fs::canonicalize(&dir).ok(),
+        std::fs::canonicalize(&snap_dir).ok(),
+        "快照目录应为本测试独占子目录"
+    );
+    assert_ne!(
+        std::fs::canonicalize(&dir).ok(),
+        std::fs::canonicalize(std::env::temp_dir()).ok(),
+        "快照目录严禁为共享 %TEMP% 根目录"
+    );
     // 步进到 13（m14 之前：tenant_members 表仍在）
     Migrator::up(&conn, Some(13))
         .await
@@ -358,11 +379,12 @@ async fn rbac_migration_snapshots_tenant_members_before_drop() {
         .map(|r| r.try_get_by_index::<i64>(0).unwrap_or(0))
         .unwrap_or(0);
     assert_eq!(left, 0, "快照后表已退役");
-    std::fs::remove_dir_all(&dir).ok();
-    drop(conn);
-    let _ = std::fs::remove_file(&db_file);
-    let _ = std::fs::remove_file(db_file.with_extension("db-wal"));
-    let _ = std::fs::remove_file(db_file.with_extension("db-shm"));
+    // 显式 await 关闭连接池（drop 为异步关闭，Windows 下句柄未释放即删目录会失败）
+    conn.close()
+        .await
+        .unwrap_or_else(|e| panic!("关闭 sqlite 连接失败: {e}"));
+    std::fs::remove_dir_all(&snap_dir)
+        .unwrap_or_else(|e| panic!("清理独占快照目录失败（{snap_dir:?}）: {e}"));
 }
 
 /// 回填命中空串形态（W-NEW-16 采信回归）：skills 表存量行（display_name 落
