@@ -370,6 +370,8 @@ export interface UseRunStreamResult {
   start(prompt: string, attachments?: MessageAttachment[]): Promise<void>;
   steer(text: string): Promise<void>;
   cancel(): void;
+  /** 外部代管 run 流（本地队列自动派发流）注入显示事件：与主流同一合帧/reducer 管线 */
+  pushEvent(event: SseEvent): void;
 }
 
 /** 等待表恢复项（GET /api/sessions/{id}/approvals 只读投影的最小消费面——
@@ -528,12 +530,21 @@ function handleRunEvent(dispatch: Dispatch<ChatAction>, event: SseEvent, deps: R
 export function useRunStream(
   client: ApiClient,
   sessionId: string,
-  opts: { onFinished?: () => void } = {},
+  opts: {
+    onFinished?: () => void;
+    /** 普通 run 主流生命周期旁路（队列管理器跟踪运行占用/终态，不代它派发显示） */
+    onLifecycleEvent?: (event: SseEvent) => void;
+  } = {},
 ): UseRunStreamResult {
   const dispatch = useChatDispatch();
   const bufferRef = useRef<DeltaSeg[]>([]);
   const cancelFlushRef = useRef<(() => void) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  // opts 回调经 ref 读取（layout effect 同步，保证回调最新且 start 身份稳定不随内联对象重建）
+  const optsRef = useRef(opts);
+  useLayoutEffect(() => {
+    optsRef.current = opts;
+  });
   // 会话身份哨兵（串台根修②）：hook 最新 sessionId——在途流的事件回调据此判别
   // 「流归属会话 ≠ 当前会话」（用户已切走）丢弃迟到派发。layout effect 同步于
   // 提交更新（SSE 回调是独立任务，永远读不到「已提交未更新」的中间态——passive
@@ -605,16 +616,17 @@ export function useRunStream(
           // 兜底）；②切换后经异步链启动的过期流（审批回填 → run.start('') resume
           // ——POST 仍照常发出，服务端决定消费不受影响，仅显示事件不入新会话视图）
           if (activeSidRef.current !== sessionId) return;
+          optsRef.current.onLifecycleEvent?.(event);
           handleRunEvent(dispatch, event, {
             buffer: bufferRef.current,
             cancelFlushRef,
             flush,
-            onFinished: opts.onFinished,
+            onFinished: () => optsRef.current.onFinished?.(),
           });
         },
       });
     },
-    [client, sessionId, dispatch, flush, opts],
+    [client, sessionId, dispatch, flush],
   );
 
   const steer = useCallback(
@@ -635,7 +647,19 @@ export function useRunStream(
     void client.httpFetch(`/api/sessions/${sessionId}/cancel`, { json: {} });
   }, [client, sessionId, dispatch]);
 
-  return { start, steer, cancel };
+  const pushEvent = useCallback(
+    (event: SseEvent) => {
+      handleRunEvent(dispatch, event, {
+        buffer: bufferRef.current,
+        cancelFlushRef,
+        flush,
+        onFinished: () => optsRef.current.onFinished?.(),
+      });
+    },
+    [dispatch, flush],
+  );
+
+  return { start, steer, cancel, pushEvent };
 }
 
 /**
@@ -653,10 +677,23 @@ export function useRunStream(
  * 之间 run 结束的竞态窗由服务端兜底（stream 端点订阅后复查注册表，无活跃 run 立即
  * EOF）。查询/挂流失败静默——恢复链是增量通道，回放兜底不阻断会话页。
  */
-export function useRunRestore(client: ApiClient, sessionId: string, enabled: boolean): void {
+export function useRunRestore(
+  client: ApiClient,
+  sessionId: string,
+  enabled: boolean,
+  opts?: {
+    onLifecycleEvent?: (event: SseEvent) => void;
+    /** 挂流前实时判定是否已有队列管理器自有流在代管显示（防双通道重复增量） */
+    shouldSkipStream?: () => boolean;
+  },
+): void {
   const dispatch = useChatDispatch();
   const bufferRef = useRef<DeltaSeg[]>([]);
   const cancelFlushRef = useRef<(() => void) | null>(null);
+  const optsRef = useRef(opts);
+  useLayoutEffect(() => {
+    optsRef.current = opts;
+  });
 
   const flush = useCallback(() => {
     dispatchDeltaSegs(dispatch, bufferRef.current);
@@ -676,16 +713,22 @@ export function useRunRestore(client: ApiClient, sessionId: string, enabled: boo
         return; // 运行态查询失败静默（不挂流，回放兜底）
       }
       if (!alive || !status?.running) return;
+      // 队列注册表自有队列流已在代管该会话实时显示与运行态——跳过重复恢复挂流
+      if (optsRef.current?.shouldSkipStream?.()) return;
       // 恢复"运行中"UI 态：run_started 不再由服务端重发（bus 不重放历史），本地补
       // 状态机——runId 缺失时置空串（activeRunId 仅作展示关联，审批寻址走 callId）
+      const startedEv = { type: 'run_started', runId: status.runId ?? '' } as SseEvent;
+      optsRef.current?.onLifecycleEvent?.(startedEv);
       dispatch({
         type: 'apply',
-        event: { type: 'run_started', runId: status.runId ?? '' } as SseEvent,
+        event: startedEv,
       });
       try {
         await client.sseFetch(`/api/sessions/${sessionId}/run/stream`, {
           signal: controller.signal,
           onEvent: (event: SseEvent) => {
+            if (!alive) return;
+            optsRef.current?.onLifecycleEvent?.(event);
             handleRunEvent(dispatch, event, {
               buffer: bufferRef.current,
               cancelFlushRef,

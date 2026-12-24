@@ -235,12 +235,6 @@ export interface ChatState {
   pendingApproval: { runId: string; callId: string; tool: string; preview: string } | null;
   // steer 内联提示（steer_accepted 消费）：3 秒自动消退，计时与消账在组件侧
   steerNote: { id: string; text: string } | null;
-  // steer 可见队列（P1 审计 #1）：运行中发送的持久承载——发送即乐观入队（不依
-  // 赖 SSE 回执：steer_accepted 的 note 是固定文案不含用户文本），条目在 Composer
-  // 上方队列条渲染（待处理 N 条 + 逐条删除），run 终态清空（服务端消费完成/
-  // 中断/错误三路径——条目滞留会让用户误以为未送达而重发）。SteerNotice 只承担
-  // 即时反馈（3 秒即逝），队列才是持久可见处
-  steerQueue: { id: string; text: string }[];
   // goal 状态卡数据源（Task 10）：GET 回读装载（goal_loaded）+ SSE 实时刷新
   //（goal_updated 整体替换快照）。goals 表是唯一事实源，goal 事件不落
   // session_events——重进会话经 GET 回读重建，SSE 只承担增量推送
@@ -261,7 +255,6 @@ export const initialChatState: ChatState = {
   usage: null,
   pendingApproval: null,
   steerNote: null,
-  steerQueue: [],
   goal: null,
   boardNotice: null,
   subagents: {},
@@ -884,8 +877,6 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         activeRunId: null,
         items: endStreaming(settled),
         pendingApproval: null,
-        // steer 队列已随本轮消费（服务端 run 收尾）——队列条收敛
-        steerQueue: [],
       };
     }
     case 'run_error': {
@@ -911,7 +902,6 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         activeRunId: null,
         items,
         pendingApproval: null,
-        steerQueue: [],
       };
     }
     case 'run_interrupted': {
@@ -940,8 +930,6 @@ export function applySseEvent(state: ChatState, event: SseEvent): ChatState {
         // 不清卡：审批卡存活到回填后的 resume run；真实中断（用户取消/上游中断）
         // 仍然清卡（后端已随非挂起收尾清空等待表，留卡只会 4101）
         pendingApproval: event.reason === RUN_HELD_REASON ? state.pendingApproval : null,
-        // 中断即未消费：队列条目不跨轮滞留（对齐参照实现"run 结束清可见队列"）
-        steerQueue: [],
       };
     }
     default:
@@ -1608,7 +1596,9 @@ export type ChatAction =
   | { type: 'usage_restore'; used: number; window: number }
   // attachments（可选）：已上传附件元数据随 optimistic 气泡落位（当轮实时显示；
   // 空数组归一 undefined 保持无附件项形态与历史一致）
-  | { type: 'optimistic_user'; text: string; attachments?: MessageAttachment[] }
+  | { type: 'optimistic_user'; text: string; attachments?: MessageAttachment[]; id?: string }
+  // 按 id 移除消息项（队列派发早退失败回收 optimistic 用户气泡——不留孤儿行）
+  | { type: 'remove_items'; ids: string[] }
   // 决定消账（approve/ask 回填成功路径）：带 callId 只清「本决定」的挂起态——
   // 恢复轮重派期间兄弟调用可能已重新挂起（新 approval_requested 落
   // pendingApproval），无条件清空会把新挂起卡的实时 pending 态误杀
@@ -1635,11 +1625,6 @@ export type ChatAction =
   | { type: 'session_switching' }
   // steer 内联提示消账（组件侧 3 秒计时到期触发）
   | { type: 'steer_note_dismiss' }
-  // steer 可见队列乐观入队（Composer onSteer 发起即入队——P1 审计 #1）：
-  // id 调用方生成（POST /steer 失败回滚出队的寻址键）
-  | { type: 'steer_enqueue'; id: string; text: string }
-  // steer 队列条目移除（用户点 × 从队列摘除不发送 / POST 失败回滚）
-  | { type: 'steer_remove'; id: string }
   // 本地打断兜底（审计 P2，对齐参照 cancelRun）：cancel() abort SSE 后，后端补发
   // 的 outcome_unknown 回执与 run_interrupted 因流断开丢失——in-flight 工具卡保持
   // running 假活动直到刷新。本地立即落 aborted 终态（与回放 outcome_unknown 判定
@@ -1689,7 +1674,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...state,
         items: state.items.concat({
           kind: 'message',
-          id: nextId('m'),
+          id: action.id ?? nextId('m'),
           role: 'user',
           text: action.text,
           attachments: action.attachments?.length ? action.attachments : undefined,
@@ -1697,6 +1682,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           timestamp: new Date().toISOString(),
         }),
       };
+    case 'remove_items': {
+      const drop = new Set(action.ids);
+      return { ...state, items: state.items.filter((it) => !drop.has(it.id)) };
+    }
     case 'approval_done':
       // 消账只清「本决定」的挂起态：callId 缺省（旧调用形态）或命中当前挂起
       // → 清；不同 callId（兄弟调用恢复轮重新挂起的更新值）→ 保留现值防误杀
@@ -1756,14 +1745,6 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return { ...initialChatState };
     case 'steer_note_dismiss':
       return { ...state, steerNote: null };
-    case 'steer_enqueue':
-      // 乐观入队（发送即可见——不等 SSE 回执；条目随 run 终态收敛）
-      return {
-        ...state,
-        steerQueue: [...state.steerQueue, { id: action.id, text: action.text }],
-      };
-    case 'steer_remove':
-      return { ...state, steerQueue: state.steerQueue.filter((q) => q.id !== action.id) };
     case 'goal_loaded':
       return { ...state, goal: action.goal };
     case 'board_notice_dismiss':
@@ -1799,7 +1780,6 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         activeRunId: null,
         items: endStreaming(items, { markAborted: true }),
         pendingApproval: null,
-        steerQueue: [],
       };
     }
     case 'noop':

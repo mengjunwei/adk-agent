@@ -119,7 +119,9 @@ describe('Composer 附件上传链', () => {
       expect(screen.getByTestId('attachment-chips').textContent).toContain('✓');
     });
     expect(screen.getByTestId('attachment-chips').textContent).not.toContain('上传中');
-    expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
   });
 
   it('移除附件 chip 后不再随发送携带（发送退回单参纯文本形态）', async () => {
@@ -182,17 +184,17 @@ describe('Composer composer 形态', () => {
     expect(Number.parseFloat(box.style.height)).toBeGreaterThanOrEqual(40);
   });
 
-  it('运行中单钮两态：空文本=打断（stop-btn），输入文本=插入指示（pill-btn）；空闲渲染发送（send-btn）', async () => {
+  it('运行中单钮两态：空文本=打断（stop-btn），输入文本=排队发送（pill-btn）；空闲渲染发送（send-btn）', async () => {
     const user = userEvent.setup();
     const { rerender } = render(
       <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />,
     );
     // 空文本：打断钮（红方块）
     expect(screen.getByRole('button', { name: '打断' }).className).toContain('stop-btn');
-    expect(screen.queryByRole('button', { name: '插入指示' })).not.toBeInTheDocument();
-    // 输入文本：钮切换为插入指示（纸飞机）——打断钮消失
+    expect(screen.queryByRole('button', { name: '排队发送' })).not.toBeInTheDocument();
+    // 输入文本：钮切换为排队发送（纸飞机）——打断钮消失
     await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '调整方向');
-    expect(screen.getByRole('button', { name: '插入指示' }).className).toContain('pill-btn');
+    expect(screen.getByRole('button', { name: '排队发送' }).className).toContain('pill-btn');
     expect(screen.queryByRole('button', { name: '打断' })).not.toBeInTheDocument();
     rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByRole('button', { name: '发送' }).className).toContain('send-btn');
@@ -207,9 +209,9 @@ describe('Composer composer 形态', () => {
     const stop = screen.getByRole('button', { name: '打断' });
     expect(stop.querySelector('svg')).not.toBeNull();
     expect(stop.textContent).toBe('');
-    // 输入文本后钮切换：插入指示（纸飞机 svg）无文字子节点
+    // 输入文本后钮切换：排队发送（纸飞机 svg）无文字子节点
     await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '调整方向');
-    const steer = screen.getByRole('button', { name: '插入指示' });
+    const steer = screen.getByRole('button', { name: '排队发送' });
     expect(steer.querySelector('svg')).not.toBeNull();
     expect(steer.textContent).toBe('');
     rerender(<Composer running={false} onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
@@ -240,7 +242,9 @@ describe('Composer steer 可见队列', () => {
   });
 
   it('无队列不渲染队列条（缺省 prop 同口径）', () => {
-    render(<Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} steerQueue={[]} />);
+    render(
+      <Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} steerQueue={[]} />,
+    );
     expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument();
     render(<Composer running onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.queryByTestId('steer-queue')).not.toBeInTheDocument();
@@ -260,6 +264,49 @@ describe('Composer steer 可见队列', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: '移除待处理 换个思路重试' }));
     expect(onRemoveSteer).toHaveBeenCalledWith('q-1');
+  });
+
+  it('「注入当前轮（不打断运行）」按钮：文案与 title 无打断语义，仅 canSteerNow 活跃轮渲染', () => {
+    const onSteerNow = vi.fn();
+    const base = { onSend: vi.fn(), onSteer: vi.fn(), onCancel: vi.fn(), steerQueue: QUEUE, onSteerNow };
+    // 非活跃运行轮（空闲/非运行）不渲染注入入口（防 4101 无活跃轮误触）
+    const { rerender } = render(<Composer running={false} {...base} canSteerNow={false} />);
+    expect(screen.queryByTestId('steer-queue-insert-now')).not.toBeInTheDocument();
+    // running 但未传 canSteerNow 默认 false 也不渲染
+    rerender(<Composer running {...base} />);
+    expect(screen.queryByTestId('steer-queue-insert-now')).not.toBeInTheDocument();
+
+    rerender(<Composer running {...base} canSteerNow />);
+    const btns = screen.getAllByTestId('steer-queue-insert-now');
+    expect(btns[0]?.textContent).toBe('注入当前轮（不打断运行）');
+    expect(btns[0]?.getAttribute('title')).toContain('注入当前轮（不打断运行）');
+    expect(btns[0]?.getAttribute('title')).not.toContain('打断当前思路');
+    fireEvent.click(btns[1] as HTMLElement);
+    expect(onSteerNow).toHaveBeenCalledWith('q-2');
+  });
+
+  it('暂停态队列：显示「已暂停」去掉「下轮自动处理」，提供恢复队列与清空入口并回调', () => {
+    const onResumeQueue = vi.fn();
+    const onClearQueue = vi.fn();
+    render(
+      <Composer
+        running={false}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        steerQueue={QUEUE}
+        queuePaused
+        onResumeQueue={onResumeQueue}
+        onClearQueue={onClearQueue}
+      />,
+    );
+    const count = screen.getByTestId('steer-queue-count');
+    expect(count.textContent).toContain('待处理 2 条（已暂停）');
+    expect(count.textContent).not.toContain('下轮自动处理');
+    fireEvent.click(screen.getByTestId('steer-queue-resume'));
+    expect(onResumeQueue).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId('steer-queue-clear'));
+    expect(onClearQueue).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -305,7 +352,9 @@ describe('Composer 粘贴上传', () => {
     const { upload } = deferredUpload();
     renderWithUpload(upload);
     const box = screen.getByRole('textbox', { name: '消息输入框' });
-    fireEvent.paste(box, { clipboardData: { items: [{ kind: 'string', type: 'text/plain', getAsFile: () => null }] } });
+    fireEvent.paste(box, {
+      clipboardData: { items: [{ kind: 'string', type: 'text/plain', getAsFile: () => null }] },
+    });
     expect(upload).not.toHaveBeenCalled();
     expect(screen.queryByTestId('attachment-chips')).not.toBeInTheDocument();
   });
@@ -376,10 +425,9 @@ describe('Composer vision 门控', () => {
     const { upload } = deferredUpload();
     renderWithUpload(upload);
     expect(screen.queryByTestId('vision-hint')).not.toBeInTheDocument();
-    pasteFiles(
-      screen.getByRole('textbox', { name: '消息输入框' }),
-      [new File(['png'], '剪贴板.png', { type: 'image/png' })],
-    );
+    pasteFiles(screen.getByRole('textbox', { name: '消息输入框' }), [
+      new File(['png'], '剪贴板.png', { type: 'image/png' }),
+    ]);
     await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
     expect(screen.getByAltText('剪贴板.png')).toBeInTheDocument();
   });
@@ -494,11 +542,16 @@ describe('Composer 附件失败重试与数量上限（Z9 对齐参照实现）'
     );
     renderWithUpload(upload);
     const input = screen.getByTestId('attachment-input') as HTMLInputElement;
-    const batch = Array.from({ length: 8 }, (_, i) => new File(['x'], `f${i}.txt`, { type: 'text/plain' }));
+    const batch = Array.from(
+      { length: 8 },
+      (_, i) => new File(['x'], `f${i}.txt`, { type: 'text/plain' }),
+    );
     fireEvent.change(input, { target: { files: batch } });
     await waitFor(() => expect(upload).toHaveBeenCalledTimes(8));
     // 第 9 个：全量拦截
-    fireEvent.change(input, { target: { files: [new File(['y'], 'f9.txt', { type: 'text/plain' })] } });
+    fireEvent.change(input, {
+      target: { files: [new File(['y'], 'f9.txt', { type: 'text/plain' })] },
+    });
     expect(upload).toHaveBeenCalledTimes(8);
     expect(screen.getByTestId('attachment-limit-notice')).toBeInTheDocument();
     expect(screen.getByText('最多只能添加 8 个附件')).toBeInTheDocument();
@@ -510,7 +563,10 @@ describe('Composer 附件失败重试与数量上限（Z9 对齐参照实现）'
     );
     renderWithUpload(upload);
     const input = screen.getByTestId('attachment-input') as HTMLInputElement;
-    const batch = Array.from({ length: 10 }, (_, i) => new File(['x'], `g${i}.txt`, { type: 'text/plain' }));
+    const batch = Array.from(
+      { length: 10 },
+      (_, i) => new File(['x'], `g${i}.txt`, { type: 'text/plain' }),
+    );
     fireEvent.change(input, { target: { files: batch } });
     await waitFor(() => expect(upload).toHaveBeenCalledTimes(8));
     // 前 8 个收（文档胶囊文件名承载），后 2 个截断
@@ -562,7 +618,10 @@ describe('Composer 粘贴判定', () => {
 
   it('含文件的普通粘贴拦截为附件上传（默认粘贴被阻止）', () => {
     const { upload } = deferredUpload();
-    const notCanceled = paste({ files: [new File(['png'], 'a.png', { type: 'image/png' })] }, upload);
+    const notCanceled = paste(
+      { files: [new File(['png'], 'a.png', { type: 'image/png' })] },
+      upload,
+    );
     expect(notCanceled).toBe(false);
     expect(upload).toHaveBeenCalledTimes(1);
   });
@@ -609,7 +668,9 @@ describe('Composer 粘贴判定', () => {
       content = await file.text();
     });
     expect(content).toBe('长'.repeat(15_360));
-    await waitFor(() => expect(screen.getByTestId('attachment-chips').textContent).toContain('粘贴文本.txt'));
+    await waitFor(() =>
+      expect(screen.getByTestId('attachment-chips').textContent).toContain('粘贴文本.txt'),
+    );
   });
 
   it('阈值以下纯文本照常粘贴（15359 字符不转附件）', () => {
@@ -688,7 +749,10 @@ describe('Composer 模型快切富菜单', () => {
     expect(screen.getByText('默认模型')).toBeInTheDocument();
     expect(screen.getByText('跟随团队默认设置')).toBeInTheDocument();
     expect(screen.getByText('智谱 · 团队默认')).toBeInTheDocument();
-    expect(screen.getByRole('menuitem', { name: /GLM-5.4/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('menuitem', { name: /GLM-5.4/ })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
     await userEvent.click(screen.getByTestId('composer-model-menu-item-m-2'));
     expect(onModelChange).toHaveBeenCalledWith('m-2');
   });
@@ -760,12 +824,20 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
     expect(screen.getByText('思考等级')).toBeInTheDocument();
     expect(screen.getByText('审批策略')).toBeInTheDocument();
     expect(screen.getByTestId('composer-controls-menu-group-思考等级')).toHaveTextContent('中');
-    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent('按需确认');
+    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent(
+      '按需确认',
+    );
     // 任务类型段退役（owner 裁定：内部机制不暴露 UI）
     expect(screen.queryByText('任务类型')).not.toBeInTheDocument();
     // 选中 pill 高亮（aria-pressed）
-    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:medium')).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:low')).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:medium')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:low')).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
     // 无「跟随默认」占位（owner 裁定只留具体选项）
     expect(screen.queryByText('跟随默认')).not.toBeInTheDocument();
   });
@@ -796,16 +868,27 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
         onSend={vi.fn()}
         onSteer={vi.fn()}
         onCancel={vi.fn()}
-        sessionControls={{ thinkingLevel: 'medium', approvalPolicy: 'ask_when_needed', onControlChange }}
+        sessionControls={{
+          thinkingLevel: 'medium',
+          approvalPolicy: 'ask_when_needed',
+          onControlChange,
+        }}
       />,
     );
     await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
     // 全局默认值（Backend 定稿 medium/ask_when_needed）作为生效值回显=选中高亮
-    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:medium')).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:ask_when_needed')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('composer-controls-menu-pill-thinkingLevel:medium')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(
+      screen.getByTestId('composer-controls-menu-pill-approvalPolicy:ask_when_needed'),
+    ).toHaveAttribute('aria-pressed', 'true');
     // 组头当前值显具体值（「默认」标签退役）
     expect(screen.getByTestId('composer-controls-menu-group-思考等级')).toHaveTextContent('中');
-    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent('按需确认');
+    expect(screen.getByTestId('composer-controls-menu-group-审批策略')).toHaveTextContent(
+      '按需确认',
+    );
   });
 
   it('审批存量别名归一：历史显式值 if_needed 按「按需确认」pill 高亮（点选写新域值）', async () => {
@@ -821,7 +904,9 @@ describe('Composer 会话配置选择器（思考等级/审批策略两段内联
     );
     await userEvent.click(screen.getByTestId('composer-controls-menu-trigger'));
     // 存量 if_needed ≡ ask_when_needed（同「按需确认」语义）——正确高亮不丢选中态
-    expect(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:ask_when_needed')).toHaveAttribute('aria-pressed', 'true');
+    expect(
+      screen.getByTestId('composer-controls-menu-pill-approvalPolicy:ask_when_needed'),
+    ).toHaveAttribute('aria-pressed', 'true');
     // 点选写入新域值（与后端定稿同域）
     await userEvent.click(screen.getByTestId('composer-controls-menu-pill-approvalPolicy:auto'));
     expect(onControlChange).toHaveBeenCalledWith({ approvalPolicy: 'auto' });
@@ -851,7 +936,10 @@ describe('Composer 模型选择器常驻（无模型空态引导）', () => {
     const trigger = screen.getByTestId('composer-model-menu-trigger');
     expect(trigger).toHaveTextContent('默认模型');
     await userEvent.click(trigger);
-    expect(screen.getByRole('menuitem', { name: /默认模型/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('menuitem', { name: /默认模型/ })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
     // 空态引导项上墙，点击走 onGo（不触发模型切换回调）
     await userEvent.click(screen.getByRole('menuitem', { name: /该团队暂无可用模型/ }));
     expect(onGo).toHaveBeenCalledTimes(1);

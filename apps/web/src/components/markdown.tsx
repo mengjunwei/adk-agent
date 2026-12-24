@@ -70,6 +70,8 @@ import {
   ICON_WRAP,
 } from '@/components/icons';
 import { createStreamingReveal } from '@/utils/streamingReveal';
+import { copyText } from '@/utils/clipboard';
+import { msg } from '@/feedback';
 
 /** 幽灵图标钮（参照实现 Button ghost + icon-md：size-7 / rounded-lg / 图标 14px）。 */
 const ICON_BTN =
@@ -455,7 +457,12 @@ function MdTable(props: ComponentProps<'table'> & ExtraProps) {
   const copyMarkdown = () => {
     const d = data();
     if (!d) return;
-    void navigator.clipboard?.writeText(tableDataToMarkdown(d)).then(() => {
+    void copyText(tableDataToMarkdown(d)).then((ok) => {
+      if (!ok) {
+        msg.error('复制失败，请手动复制');
+        return;
+      }
+      msg.success('已复制');
       setCopied(true);
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopied(false), 2000);
