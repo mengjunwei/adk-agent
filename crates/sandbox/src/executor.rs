@@ -203,6 +203,115 @@ fn build_fs_policy(roots: &ResolvedRoots) -> adk_sandbox::sandbox::SandboxPolicy
     builder
 }
 
+/// Windows `label_low` 权限前置准备（盘根子目录路径敏感失败根因修复）。
+///
+/// `adk-sandbox` `WindowsEnforcer::grant_path` 对 `ReadWrite` 路径先写 DACL（`RESTRICTED`
+/// ACE），随后调 `label_low`（`SetNamedSecurityInfoW(..., LABEL_SECURITY_INFORMATION)`）
+/// 打 Low 完整性标签。修改强制完整性标签的访问检查需要目录上**显式 ACE 授出的
+/// `WRITE_OWNER`**（对象属主只隐式获得 `READ_CONTROL | WRITE_DAC`，不含 `WRITE_OWNER`）：
+/// - 用户目录树（`C:\\Users\\...`、`%TEMP%`）默认继承 `用户名:(OI)(CI)(F)` 显式 Full
+///   Control（含 `WRITE_OWNER`）→ `label_low` 成功；
+/// - 盘根直接子目录（`D:\\adk-gate-*` 等）只继承盘根默认 ACL（`Administrators F`（非提升令牌
+///   中 Administrators 为 deny-only）、`Authenticated Users M`、`BUILTIN\\Users RX`）→
+///   `WRITE_DAC` 靠属主隐式权成立（DACL 写入成功）但 `WRITE_OWNER` 缺失 → `label_low`
+///   报 `SetNamedSecurityInfoW(label) failed (os error 5)`。
+///
+/// 修法：对可写工作区根用系统 `icacls` 给当前属主 SID 幂等补一条显式 Full Control ACE
+/// （`Owner` 本就有隐式 `WRITE_DAC`，属主自行授予自己 Full Control 不构成任何提权；只加
+/// 一条继承标志 ACE、不递归遍历子树，开销毫秒级，且每进程每规范根只做一次）。
+/// best-effort：若极端宿主上 `icacls` 失败不提前短路，仍交由 `spawn_contained` 原样报完整内层错误。
+#[cfg(target_os = "windows")]
+mod windows_acl_prep {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::{Mutex, OnceLock};
+
+    static PREPARED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    static PRINCIPAL_ARG: OnceLock<Option<String>> = OnceLock::new();
+
+    fn system32_tool(exe: &str) -> PathBuf {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let p = PathBuf::from(root).join("System32").join(exe);
+            if p.is_file() {
+                return p;
+            }
+        }
+        PathBuf::from(exe)
+    }
+
+    /// icacls `/grant` 的授权对象参数：优先 `*SID`（免本地化名称查询），回落 `DOMAIN\\user`。
+    fn principal_arg() -> Option<String> {
+        PRINCIPAL_ARG
+            .get_or_init(|| {
+                if let Ok(out) = Command::new(system32_tool("whoami.exe"))
+                    .args(["/user", "/fo", "csv", "/nh"])
+                    .output()
+                    && out.status.success()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    for tok in text.split('"') {
+                        let sid = tok.trim();
+                        if sid.starts_with("S-1-") && sid.len() > 10 {
+                            return Some(format!("*{sid}:(OI)(CI)F"));
+                        }
+                    }
+                }
+                let name = std::env::var("USERNAME").ok()?;
+                let full = match std::env::var("USERDOMAIN").ok() {
+                    Some(dom) if !dom.is_empty() => format!("{dom}\\{name}"),
+                    _ => name,
+                };
+                Some(format!("{full}:(OI)(CI)F"))
+            })
+            .clone()
+    }
+
+    /// 剥离 canonicalize 产生的 `\\?\\` 前缀（`icacls` 等 Win32 工具不接受扩展长度路径）。
+    fn non_verbatim(p: &Path) -> PathBuf {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            p.to_path_buf()
+        }
+    }
+
+    pub(super) fn ensure_writable_roots_labelable(writable: &[PathBuf]) {
+        let Some(arg) = principal_arg() else { return };
+        for root in writable {
+            let key = root.canonicalize().unwrap_or_else(|_| root.clone());
+            {
+                let guard = PREPARED
+                    .get_or_init(|| Mutex::new(HashSet::new()))
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if guard.contains(&key) {
+                    continue;
+                }
+            }
+            // 不持锁跑子进程；并发重复幂等执行 icacls 无害，成功后入集去重
+            let ok = Command::new(system32_tool("icacls.exe"))
+                .arg(non_verbatim(&key))
+                .arg("/grant")
+                .arg(&arg)
+                .arg("/Q")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                PREPARED
+                    .get_or_init(|| Mutex::new(HashSet::new()))
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key);
+            }
+        }
+    }
+}
+
 impl Default for SandboxShellExecutor {
     fn default() -> Self {
         Self::new()
@@ -428,6 +537,7 @@ impl ShellExecutor for SandboxShellExecutor {
         }
         #[cfg(target_os = "windows")]
         {
+            windows_acl_prep::ensure_writable_roots_labelable(&roots.writable);
             windows_exec::exec_confined(command, &work_dir, &roots, timeout).await
         }
         #[cfg(not(target_os = "windows"))]
