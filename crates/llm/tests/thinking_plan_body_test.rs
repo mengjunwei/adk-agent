@@ -119,6 +119,15 @@ async fn spawn_loop_server() -> LoopServer {
 }
 
 fn resolved(protocol: ProviderProtocol, model_key: &str, base_url: &str) -> ResolvedModel {
+    resolved_with_thinking(protocol, model_key, base_url, true)
+}
+
+fn resolved_with_thinking(
+    protocol: ProviderProtocol,
+    model_key: &str,
+    base_url: &str,
+    thinking: bool,
+) -> ResolvedModel {
     ResolvedModel {
         model_id: uuid::Uuid::now_v7(),
         model_key: model_key.into(),
@@ -126,7 +135,7 @@ fn resolved(protocol: ProviderProtocol, model_key: &str, base_url: &str) -> Reso
         base_url: base_url.into(),
         api_key: "sk-loopback-test".into(),
         context_window: 128_000,
-        thinking: true,
+        thinking,
         vision: false,
         max_output: 8192,
     }
@@ -281,6 +290,79 @@ async fn anthropic_thinking_bodies_distinct_off_disabled_and_levels_effort() {
                 "Anthropic 档位 {} 与 {} 请求体形状必须不同",
                 shapes[i].0, shapes[j].0
             );
+        }
+    }
+}
+
+/// 评审 ③b ① 返工面回归锁：不支持 effort/thinking 的型号（`claude-sonnet-4-5-*`、
+/// `claude-3-5-*` 目录 Unsupported；`gpt-4o` capabilities.thinking=false）在
+/// low/medium/high/off 任意档位下 HTTP body 都不得出现 `output_config`/`reasoning_effort`/
+/// `thinking`；目录外 Unknown（glm-4.6）与支持型号（gpt-5-*）仍按档位正常带参；
+/// Default 档对所有型号均干净不带参。
+#[tokio::test]
+async fn unsupported_and_nonthinking_models_never_receive_effort_params() {
+    let server = spawn_loop_server().await;
+    let levels = [
+        ("default", ThinkingPlan::Default),
+        ("off", ThinkingPlan::Off),
+        ("low", ThinkingPlan::Level(adk_core::Effort::Low)),
+        ("medium", ThinkingPlan::Level(adk_core::Effort::Medium)),
+        ("high", ThinkingPlan::Level(adk_core::Effort::High)),
+    ];
+
+    // ① Anthropic 目录 Unsupported 型号：任何档位不得带 output_config.effort / thinking
+    for model_key in ["claude-sonnet-4-5-20250929", "claude-3-5-sonnet-20241022"] {
+        let m = resolved(ProviderProtocol::Anthropic, model_key, &server.base_url);
+        for (label, plan) in levels {
+            let body = send_plan(&m, plan, &server).await;
+            assert!(
+                body.get("output_config").is_none(),
+                "Anthropic {model_key} {label} 不得下发 output_config.effort: {body}"
+            );
+            assert!(
+                body.get("thinking").is_none(),
+                "Anthropic {model_key} {label} 不得下发 thinking 控制参数: {body}"
+            );
+        }
+    }
+
+    // ② OpenAI 非思考型号（capabilities.thinking=false）：任何档位不得带 reasoning_effort
+    let gpt4o = resolved_with_thinking(
+        ProviderProtocol::OpenAiCompatible,
+        "gpt-4o",
+        &format!("{}/v1", server.base_url),
+        false,
+    );
+    for (label, plan) in levels {
+        let body = send_plan(&gpt4o, plan, &server).await;
+        assert!(
+            body.get("reasoning_effort").is_none() && body.get("thinking").is_none(),
+            "OpenAI gpt-4o(thinking:false) {label} 不得下发 reasoning_effort/thinking: {body}"
+        );
+    }
+
+    // ③ 支持面保持不变：目录外 Unknown（glm-4.6）与支持型号（gpt-5-*）仍按档位带参
+    for model_key in ["glm-4.6", "gpt-5-mock-qa234"] {
+        let m = resolved(
+            ProviderProtocol::OpenAiCompatible,
+            model_key,
+            &format!("{}/v1", server.base_url),
+        );
+        for (label, plan) in levels {
+            let body = send_plan(&m, plan, &server).await;
+            match label {
+                "default" => assert!(
+                    body.get("reasoning_effort").is_none(),
+                    "{model_key} default 保持干净不带参: {body}"
+                ),
+                "off" => assert_eq!(body["reasoning_effort"], json!("none"), "{model_key} off"),
+                "low" | "medium" | "high" => assert_eq!(
+                    body["reasoning_effort"],
+                    json!(label),
+                    "{model_key} {label} 目录外 Unknown/支持型号仍须按档位下发"
+                ),
+                _ => {}
+            }
         }
     }
 }

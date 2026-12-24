@@ -358,7 +358,7 @@ async fn seed_default_model(
         display_name: Set("Mock 模型".into()),
         capabilities: Set(Some(serde_json::json!({
             "context_window": 128_000u64,
-            "thinking": false,
+            "thinking": true,
             "vision": false,
             "max_output": 4096u64,
         }))),
@@ -3087,7 +3087,8 @@ async fn spawn_openai_capture() -> LoopHttpCapture {
 /// 会话 `settings.thinkingLevel`（default/off/low/medium/high）改变 → 真实 `AgentService::run`
 /// 走 `ProviderFactory` 构造的真 `adk-model` OpenAICompatible 客户端向回环 HTTP mock
 /// 发出的 `/chat/completions` 请求体各档位真实差异；并追加非白名单主流 `glm-4.6` model_key
-/// 验证框架 `takes_reasoning_effort` 闸不会吞掉下发值。
+/// 验证框架 `takes_reasoning_effort` 闸不会吞掉下发值；再追加 `capabilities.thinking=false`
+/// 的 `gpt-4o` 验证非思考型号任何档位不被塞 `reasoning_effort`（评审 ③b 返工面）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_thinking_level_changes_llm_http_request_body() {
     use sea_orm::IntoActiveModel as _;
@@ -3123,7 +3124,7 @@ async fn session_thinking_level_changes_llm_http_request_body() {
         .await
         .unwrap_or_else(|e| panic!("更新 provider base_url: {e}"));
 
-    let set_model_key = |key: &str| {
+    let set_model = |key: &str, thinking: bool| {
         let db = db.clone();
         let key = key.to_string();
         async move {
@@ -3134,9 +3135,15 @@ async fn session_thinking_level_changes_llm_http_request_body() {
                 .unwrap_or_else(|| panic!("model 行须在"));
             let mut mam: db_entities::llm_models::ActiveModel = mrow.into_active_model();
             mam.model_key = Set(key);
+            mam.capabilities = Set(Some(serde_json::json!({
+                "context_window": 128_000u64,
+                "thinking": thinking,
+                "vision": false,
+                "max_output": 4096u64,
+            })));
             mam.update(db.conn())
                 .await
-                .unwrap_or_else(|e| panic!("更新 model_key: {e}"));
+                .unwrap_or_else(|e| panic!("更新 model_key/capabilities: {e}"));
         }
     };
 
@@ -3197,7 +3204,7 @@ async fn session_thinking_level_changes_llm_http_request_body() {
         new_bodies[0].clone()
     }
 
-    set_model_key("gpt-5-mock-qa234").await;
+    set_model("gpt-5-mock-qa234", true).await;
     let cases = [
         ("default", None, None),
         (
@@ -3260,7 +3267,7 @@ async fn session_thinking_level_changes_llm_http_request_body() {
     // 非白名单模型名 glm-4.6（不在 adk-model takes_reasoning_effort 白名单内）：
     // client 预置 configured effort 打开 `configured.is_some()` 闸 → low/high 仍真实下发，
     // default 仍不带参。
-    set_model_key("glm-4.6").await;
+    set_model("glm-4.6", true).await;
     for (label, settings, expected_re) in [
         (
             "glm-low",
@@ -3283,6 +3290,39 @@ async fn session_thinking_level_changes_llm_http_request_body() {
             body.get("reasoning_effort").cloned(),
             expected_re.map(|s| serde_json::json!(s)),
             "白名单外 glm-4.6 档位 {label} 的 HTTP reasoning_effort 应穿透框架闸: {body}"
+        );
+    }
+
+    // 评审 ③b 次级：capabilities.thinking=false 的非思考型号（gpt-4o）任何档位
+    // （含 off/low/medium/high）都不得下发 reasoning_effort/thinking；Default 保持干净不带参。
+    set_model("gpt-4o", false).await;
+    for (label, settings) in [
+        (
+            "gpt4o-off",
+            Some(serde_json::json!({"thinkingLevel": "off"})),
+        ),
+        (
+            "gpt4o-low",
+            Some(serde_json::json!({"thinkingLevel": "low"})),
+        ),
+        (
+            "gpt4o-medium",
+            Some(serde_json::json!({"thinkingLevel": "medium"})),
+        ),
+        (
+            "gpt4o-high",
+            Some(serde_json::json!({"thinkingLevel": "high"})),
+        ),
+        ("gpt4o-default", None),
+    ] {
+        let body = run_level(
+            &svc, &db, &server, tenant, team, owner, session, label, settings,
+        )
+        .await;
+        assert_eq!(body["model"], serde_json::json!("gpt-4o"));
+        assert!(
+            body.get("reasoning_effort").is_none() && body.get("thinking").is_none(),
+            "gpt-4o(thinking:false) 档位 {label} 不得下发 reasoning_effort/thinking: {body}"
         );
     }
 }
