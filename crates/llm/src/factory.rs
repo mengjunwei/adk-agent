@@ -20,60 +20,80 @@ impl ProviderFactory {
     /// test-support feature 下优先返回 `test_support::install_default` 注册的全局 mock
     /// （端到端测试无需 seed provider 行；生产构建不含该分支）。
     pub fn build(m: &ResolvedModel) -> AppResult<Arc<dyn Llm>> {
+        Self::build_with_thinking_plan(m, crate::ThinkingPlan::Default)
+    }
+
+    /// 带会话思考计划构造 provider（④ 接通，语义见 [`crate::ThinkingPlan`]）：
+    /// - OpenAICompatible：`Default` client 不带 effort；`Off` client 带
+    ///   `OpenAIReasoningEffort::None`（请求级 effort 不写 → 落 body `reasoning_effort:"none"`）；
+    ///   `Level(e)` client 带默认 effort 使 `request_reasoning_effort` 的 `configured.is_some()`
+    ///   闸放行任意 model_key（含白名单外的 glm 等型号），请求级 typed effort 覆盖下发。
+    /// - Anthropic：`Level(e)` client 预置 `with_effort`（同样开 `EffortControl::Unknown` 闸）；
+    ///   `Off` 在 RequestAdapter 内写 `thinking: {"type":"disabled"}`（adk-anthropic 原生
+    ///   `ThinkingConfig::Disabled` 反序列化校验后原样下发）；`Default` 不加任何参数。
+    pub fn build_with_thinking_plan(
+        m: &ResolvedModel,
+        plan: crate::ThinkingPlan,
+    ) -> AppResult<Arc<dyn Llm>> {
         #[cfg(feature = "test-support")]
         if let Some(mock) = crate::test_support::default_mock() {
             return Ok(mock);
         }
         match m.protocol {
             ProviderProtocol::OpenAiCompatible => {
-                // 证据：adk-model/src/openai_compatible.rs:86（new(api_key, model)）、:106（with_base_url）、
-                //       :450（OpenAICompatible::new(config) -> Result<Self, AdkError>）、:947（impl Llm）
                 let cfg =
                     adk_model::OpenAICompatibleConfig::new(m.api_key.clone(), m.model_key.clone())
                         .with_base_url(m.base_url.clone());
-                let client = adk_model::OpenAICompatible::new(cfg)
+                let built = match plan {
+                    crate::ThinkingPlan::Default => adk_model::OpenAICompatible::new(cfg),
+                    crate::ThinkingPlan::Off => {
+                        adk_model::OpenAICompatible::new_with_reasoning_effort(
+                            cfg,
+                            Some(adk_model::openai::OpenAIReasoningEffort::None),
+                        )
+                    }
+                    crate::ThinkingPlan::Level(eff) => {
+                        adk_model::OpenAICompatible::new_with_reasoning_effort(
+                            cfg,
+                            Some(adk_model::openai::OpenAIReasoningEffort::from(eff)),
+                        )
+                    }
+                };
+                let client = built
                     .map_err(map_adk)?
-                    // HTTP 显式超时（QA-DEF-P2-13③）：上游无响应必须以真错误浮出，
-                    // 不许挂到 goal worker 租约过期（默认 30s）被「租约耗尽」掩盖——
-                    // connect 10s / idle 20s 双双小于租约 TTL（glm 流式 token 间隙
-                    // 远小于 20s，正常生成不受影响）。
+                    // HTTP 显式超时（QA-DEF-P2-13③）：上游无响应以真错误浮出（connect 10s /
+                    // idle 20s < goal 租约 TTL 30s）。
                     .with_timeouts(LLM_HTTP_TIMEOUTS)
                     .map_err(map_adk)?;
                 Ok(Arc::new(client))
             }
             ProviderProtocol::Anthropic => {
-                // 证据：adk-model/src/anthropic/config.rs:244（new(api_key, model)）、:249（with_max_tokens）、:280（with_base_url）、
-                //       adk-model/src/anthropic/client.rs:137（AnthropicClient::new）、:163-165（max_tokens 兜底）、:717（impl Llm）
                 let mut cfg = adk_model::anthropic::AnthropicConfig::new(
                     m.api_key.clone(),
                     m.model_key.clone(),
                 )
                 .with_base_url(m.base_url.clone());
-                // 输出预算显式下发（DB 能力面 ResolvedModel.max_output，对齐 codex
-                // 的显式 max_output_tokens 请求面）：思考计入同一上限（client.rs:718
-                // "thinking included"），框架兜底只认 Claude 目录（catalog.rs:530）——
-                // 未识别模型名（glm-* 等第三方）落 4096，思考类模型轻易烧光预算致
-                // 正文零输出（finish reason MaxTokens 空响应，真机 01a2535a 实证；
-                // soft_finish 收尾轮复用同一 model 同受此兜底累加失败）。缺省 0 保持
-                // 框架默认不动。
+                if let crate::ThinkingPlan::Level(eff) = plan {
+                    cfg = cfg.with_effort(adk_model::anthropic::Effort::from(eff));
+                }
+                // 输出预算显式下发（DB 能力面 ResolvedModel.max_output）：思考计入同一上限，
+                // 框架兜底只认 Claude 目录——未识别模型名落 4096 思考类模型易烧光预算。
                 if m.max_output > 0 {
                     cfg = cfg.with_max_tokens(m.max_output);
                 }
+                let disable_thinking = matches!(plan, crate::ThinkingPlan::Off);
                 let client = adk_model::AnthropicClient::new(cfg)
                     .map_err(map_adk)?
-                    // HTTP 显式超时（QA-DEF-P2-13③，同 OpenAI 分支：connect 10s /
-                    // idle 20s < goal 租约 TTL 30s，上游无响应以真错误浮出）
                     .with_timeouts(LLM_HTTP_TIMEOUTS)
                     .map_err(map_adk)?
-                    // 兼容 Bearer 型网关（Claude Code 生态 ANTHROPIC_AUTH_TOKEN 口径、
-                    // cc 类代理）：request_adapter 追加 Authorization: Bearer（SDK 的
-                    // x-api-key 保留——双发）。QA-DEF-P2-04 真机定案：bigmodel 对两
-                    // 头均收（真 key 走 x-api-key 过认证 400-model、Claude Code 走
-                    // Bearer 同 key 可用），官方 Anthropic 双头均收——双发对两头-only
-                    // 型网关都兼容；key 值两头一致，分池校验型网关任一头读到同 key。
+                    // 单一 RequestAdapter 双职：off 时写入 adk 原生 thinking disabled 块；
+                    // 兼容 Bearer 型网关追加 Authorization: Bearer（x-api-key 双发保留）。
                     .with_request_adapter({
                         let key = m.api_key.clone();
-                        std::sync::Arc::new(move |_body, headers| {
+                        std::sync::Arc::new(move |body, headers| {
+                            if disable_thinking {
+                                body["thinking"] = serde_json::json!({"type": "disabled"});
+                            }
                             let value =
                                 reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
                                     .map_err(|e| {

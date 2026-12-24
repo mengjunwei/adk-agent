@@ -41,6 +41,35 @@ pub struct ResolvedModel {
     pub max_output: u32,
 }
 
+/// 会话思考档位执行计划（④ thinking 接通，QA ②-1 实证口径定稿）：
+/// - `Default`（未显式设置 / `"default"`）：用模型默认不带参——client 不预置 effort、
+///   请求 `config.effort` 亦不设 → HTTP body 不含 `reasoning_effort` / `thinking` / `output_config`；
+/// - `Off`（`"off"`）：各协议关闭思考的有效表达——OpenAICompatible 经 client
+///   `OpenAIReasoningEffort::None` 下发 `"reasoning_effort": "none"`（adk-core `Effort`
+///   无 Off 变体，走 client 构造参数承载 None 的官方路径）；Anthropic 经
+///   `RequestAdapter` 写 `thinking: {"type": "disabled"}`（adk-anthropic 原生
+///   `ThinkingConfig::Disabled`，框架 `ThinkingMode` 枚举未开放该变体而 adapter 支持）；
+/// - `Level(e)`（`low`/`medium`/`high`）：client 预置对应 effort（令 `configured.is_some()`
+///   成立以打开 adk-model 模型名白名单闸，glm/deepseek 等目录外 model_key 同样下发）+
+///   每次请求 `before_model_callback` 写 typed `request.config.effort = Some(e)`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingPlan {
+    Default,
+    Off,
+    Level(adk_core::Effort),
+}
+
+impl ThinkingPlan {
+    /// 请求级 typed `GenerateContentConfig.effort`（仅 `Level` 写；Default/Off 不写，
+    /// 保证 Default body 完全不带参、Off 不被 request_posture 误开 adaptive thinking）。
+    pub fn request_effort(self) -> Option<adk_core::Effort> {
+        match self {
+            ThinkingPlan::Level(e) => Some(e),
+            ThinkingPlan::Default | ThinkingPlan::Off => None,
+        }
+    }
+}
+
 /// 模型来源（DB 三级解析的抽象点）。
 ///
 /// 默认实现为 [`crate::DbModelSource`]；L3/L4 若有更强语义（缓存、灰度）可整体替换，
