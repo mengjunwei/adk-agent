@@ -344,7 +344,9 @@ async fn update_settings_merges_object_keys() {
             project_id: None,
             title: None,
             model_id: None,
-            settings: Some(serde_json::json!({"thinkingLevel":"low","approvalPolicy":"always"})),
+            settings: Some(
+                serde_json::json!({"thinkingLevel":"low","approvalPolicy":"always_confirm"}),
+            ),
         },
     )
     .await
@@ -369,7 +371,7 @@ async fn update_settings_merges_object_keys() {
     assert_eq!(settings.thinking_level, Some("high".into()), "patch 键覆盖");
     assert_eq!(
         settings.approval_policy,
-        Some("always".into()),
+        Some("always_confirm".into()),
         "base 其他键保留"
     );
 }
@@ -435,4 +437,98 @@ async fn get_without_explicit_settings_echoes_defaults() {
         .map(|s| s.thinking_level.is_none() && s.approval_policy.is_none())
         .unwrap_or(true);
     assert!(explicit_unset, "未显式设置时存储字段保真 None");
+}
+
+#[tokio::test]
+async fn approval_and_thinking_patch_persist_clean_state_and_reject_invalid() {
+    let (svc, tenant, team, owner, _ts, project, provider) = setup().await;
+    let id = svc
+        .create(
+            tenant,
+            team,
+            owner,
+            Some("策略归一"),
+            None,
+            1,
+            project,
+            provider,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("创建失败: {e}"));
+    let patch = |settings| wire::dto::SessionPatch {
+        project_id: None,
+        title: None,
+        model_id: None,
+        settings: Some(settings),
+    };
+
+    // 先 snake_case 写 auto_approve → 落库归一成 approvalPolicy，回显与运行策略一致
+    svc.update(
+        tenant,
+        id,
+        patch(serde_json::json!({"approval_policy":"auto_approve"})),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("snake 写入失败: {e}"));
+    let dto = svc
+        .get(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"));
+    assert_eq!(dto.effective_approval_policy, "auto_approve");
+    assert_eq!(
+        dto.settings
+            .as_ref()
+            .and_then(|s| s.approval_policy.clone()),
+        Some("auto_approve".into())
+    );
+
+    // 再置 camelCase null → 清除覆盖回默认，旧 snake 键无残留
+    svc.update(
+        tenant,
+        id,
+        patch(serde_json::json!({"approvalPolicy":null})),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("null 恢复默认失败: {e}"));
+    let dto = svc
+        .get(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"));
+    assert_eq!(dto.effective_approval_policy, "ask_when_needed");
+    assert_eq!(
+        dto.settings
+            .as_ref()
+            .and_then(|s| s.approval_policy.clone()),
+        None
+    );
+
+    // 先设合法 auto_approve，再尝试非法值（含旧键非法值 / thinkingLevel 非法）→ Invalid 不入库
+    svc.update(
+        tenant,
+        id,
+        patch(serde_json::json!({"approvalPolicy":"auto_approve"})),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("设 auto_approve: {e}"));
+    for bad in [
+        serde_json::json!({"approvalPolicy":"bogus_policy"}),
+        serde_json::json!({"approval_policy":"auto_approve2"}),
+        serde_json::json!({"thinkingLevel":"turbo"}),
+        serde_json::json!({"approvalPolicy":1}),
+    ] {
+        let r = svc.update(tenant, id, patch(bad.clone())).await;
+        assert!(
+            matches!(r, Err(util::AppError::Invalid(_))),
+            "须拒绝并返 Invalid: {bad}"
+        );
+    }
+    let dto = svc
+        .get(tenant, id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"));
+    assert_eq!(
+        dto.effective_approval_policy, "auto_approve",
+        "非法写入不得改变原策略"
+    );
 }

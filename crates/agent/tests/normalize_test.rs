@@ -246,3 +246,19 @@ fn normalize_counts_all_change_kinds() {
     assert_eq!(changed, 4, "三类改动求和口径");
     assert_eq!(contents.len(), 3, "user/model/占位 FR 消息");
 }
+
+#[test]
+fn normalize_repairs_model_role_fr_host_to_function_without_changing_pairing_count() {
+    // 模拟 resume supersede 后：宿主 role 仍是 "model" 但 part 已是真实 FR（id 配对完整）
+    let mut contents = vec![
+        content("user", vec![text_part("执行")]),
+        content("model", vec![fc(Some("c-resume"), "shell")]),
+        content("model", vec![fr(Some("c-resume"), "shell")]),
+    ];
+    let changed = normalize_function_pairs(&mut contents);
+    assert_eq!(changed, 0, "配对已齐不改配对计数（角色归一不计入 changed）");
+    assert_eq!(
+        contents[2].role, "function",
+        "FR 宿主 role 必须规范化为 function"
+    );
+}

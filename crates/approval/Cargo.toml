@@ -19,6 +19,7 @@ postgres = ["db-core/postgres", "db-entities/postgres"]
 [dependencies]
 tracing.workspace = true
 util.workspace = true
+wire.workspace = true
 db-core.workspace = true
 db-entities.workspace = true
 tools.workspace = true

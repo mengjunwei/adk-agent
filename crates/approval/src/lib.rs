@@ -269,32 +269,25 @@ fn plain_shell_words(cmd: &str) -> Option<Vec<String>> {
 }
 
 impl ApprovalGateImpl {
-    /// 会话审批策略解析（W-NEW-12 批 B 档消费链）：读 sessions.settings JSON 的
-    /// approval_policy（显式值），未设置/缺行/解析失败回全局默认
-    /// ask_when_needed。三值域：always_confirm / ask_when_needed / auto_approve。
+    /// 会话审批策略解析（W-NEW-12 批 B 档消费链）：读 sessions.settings JSON，
+    /// 与 DTO `effectiveApprovalPolicy` 共用 `wire::dto::resolve_approval_policy`
+    /// 唯一解析函数（camelCase 规范键优先且 null/非法值不穿透旧 snake 键；三值白名单，
+    /// 非法存量值回默认 ask_when_needed；缺行/解析失败亦回默认）。
     pub async fn session_approval_policy(&self, session_id: Uuid) -> String {
-        const DEFAULT: &str = "ask_when_needed";
         let row = match db_entities::sessions::Entity::find_by_id(session_id)
             .one(self.inner.db.conn())
             .await
         {
             Ok(Some(r)) => r,
-            _ => return DEFAULT.to_string(),
+            _ => return wire::dto::DEFAULT_APPROVAL_POLICY.to_string(),
         };
         let Some(settings) = row.settings else {
-            return DEFAULT.to_string();
+            return wire::dto::DEFAULT_APPROVAL_POLICY.to_string();
         };
         let Ok(v) = serde_json::from_value::<serde_json::Value>(settings) else {
-            return DEFAULT.to_string();
+            return wire::dto::DEFAULT_APPROVAL_POLICY.to_string();
         };
-        let Some(policy) = v
-            .get("approvalPolicy")
-            .and_then(|x| x.as_str())
-            .or_else(|| v.get("approval_policy").and_then(|x| x.as_str()))
-        else {
-            return DEFAULT.to_string();
-        };
-        policy.to_string()
+        wire::dto::resolve_approval_policy(&v)
     }
 
     /// 单实例构造（组织与权限基座 Task 2.1：去固化租户）——租户经各方法参数
@@ -668,8 +661,49 @@ impl ApprovalGateImpl {
         tool: &str,
         cmd: &str,
     ) -> AppResult<Verdict> {
-        let _ = user_id; // 扩展锚点（见上注）
+        let policy = self.session_approval_policy(session_id).await;
+        self.adjudicate_for_with_policy(tenant_id, session_id, user_id, tool, cmd, &policy)
+            .await
+    }
+
+    /// [`Self::adjudicate_for`] 的显式策略入口（包装器已读 `policy` 时传入避免重复查库）。
+    ///
+    /// 契约口径（always_confirm 安全口径）：
+    /// - 显式 `Deny`（shell_rules / approval_rules）恒拒，任何策略不覆盖；
+    /// - `always_confirm` 压制显式 Allow 规则（shell_rules Allow / approval_rules 指纹 Allow），
+    ///   降级为 `Verdict::Ask` 由调用方走人工审批卡（standing 压制在 Ask 臂完成）；
+    /// - 非 `always_confirm` 与沙箱白名单（`can_sandbox`）保持 `adjudicate_scoped` 原语义。
+    pub async fn adjudicate_for_with_policy(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        user_id: Uuid,
+        tool: &str,
+        cmd: &str,
+        policy: &str,
+    ) -> AppResult<Verdict> {
+        let _ = user_id; // 扩展锚点（同 adjudicate_for）
         let session_team = self.session_team(session_id).await?;
+        if policy == "always_confirm" {
+            if let Some(v) = self
+                .shell_rule_decision(tenant_id, session_team, cmd)
+                .await?
+            {
+                return Ok(match v {
+                    Verdict::Allow => Verdict::Ask,
+                    other => other,
+                });
+            }
+            if let Some(v) = self
+                .approval_rule_decision(tenant_id, session_team, tool, cmd)
+                .await?
+            {
+                return Ok(match v {
+                    Verdict::Allow => Verdict::Ask,
+                    other => other,
+                });
+            }
+        }
         self.adjudicate_scoped(tenant_id, session_team, tool, cmd)
             .await
     }

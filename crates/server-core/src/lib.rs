@@ -2043,6 +2043,8 @@ impl goal::RunnerProvider for TeamRunnerProvider {
                     Ok(adk_core::callbacks::BeforeModelResult::Continue(request))
                 })
             }))
+            // 审批拒绝原因回灌模型（与 attended 同一回调口径）
+            .on_tool_error(agent::hooks::approval_tool_error_callback())
             .build()
             .map_err(|e| {
                 util::AppError::Internal(format!("LlmAgent 构造失败：{} {}", e.code, e.message))
@@ -2892,7 +2894,7 @@ pub(crate) static AUDIT_VERDICT_DIAG: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 pub(crate) static AUDIT_DIAG_ERR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-#[allow(clippy::too_many_arguments)] // 显式 trail 注入契约（8 参，见注）
+#[allow(clippy::too_many_arguments)] // 显式 trail 注入契约（含拒绝 reason 共 9 参）
 async fn audit_tool_verdict(
     ctx: &dyn adk_core::ToolContext,
     // W-NEW-07 形态①根治：trail 由调用方**一次解析后显式注入**——verdict 内部
@@ -2905,13 +2907,14 @@ async fn audit_tool_verdict(
     policy_ref: &'static str,
     tool: &str,
     command: &str,
+    reason: Option<&str>,
 ) {
     let Some(trail) = trail else {
         use std::sync::atomic::Ordering::Relaxed;
         AUDIT_VERDICT_DIAG.store(1, Relaxed);
         return;
     };
-    let draft = adk_core::audit_log::AuditRecordDraft::new(kind, action)
+    let mut draft = adk_core::audit_log::AuditRecordDraft::new(kind, action)
         .actor(adk_core::audit_log::AuditActor::for_context(ctx))
         .args_digest(trail.digest(&serde_json::json!({ "command": command })))
         .decision(decision)
@@ -2927,6 +2930,11 @@ async fn audit_tool_verdict(
             "sessionId",
             serde_json::Value::String(ctx.session_id().to_string()),
         );
+    // 拒绝原因独立落 detail.ext.reason（复用 JSON 字段不改表），command 恒为原命令/URL/动作串
+    //（①-D6：旧实现 operator deny 把 command 写成 "denied by operator: ..." 导致原文与摘要双失真）
+    if let Some(r) = reason {
+        draft = draft.ext("reason", serde_json::Value::String(r.to_string()));
+    }
     // 落库失败仅 log（审计是旁路，不得挡已裁决的放行/拒绝）
     use std::sync::atomic::Ordering::Relaxed;
     match trail.record(draft).await {
@@ -2987,9 +2995,19 @@ impl adk_core::Tool for ApprovalShellTool {
                 ));
             }
         };
+        // 会话审批策略本轮读一次：同时供裁决（always_confirm 压制显式 Allow 规则）与
+        // Ask 分流消费，保证同轮裁决与分流策略同源。
+        let policy = self.gate.session_approval_policy(session_id).await;
         match self
             .gate
-            .adjudicate_for(tenant_id, session_id, user_id, self.inner.name(), &cmd)
+            .adjudicate_for_with_policy(
+                tenant_id,
+                session_id,
+                user_id,
+                self.inner.name(),
+                &cmd,
+                &policy,
+            )
             .await
         {
             Ok(approval::Verdict::Allow) => {
@@ -3004,6 +3022,7 @@ impl adk_core::Tool for ApprovalShellTool {
                     "rule",
                     self.inner.name(),
                     &cmd,
+                    None,
                 )
                 .await;
                 self.inner.execute(ctx, args).await
@@ -3020,6 +3039,7 @@ impl adk_core::Tool for ApprovalShellTool {
                     "rule",
                     self.inner.name(),
                     &cmd,
+                    Some(&reason),
                 )
                 .await;
                 // 模型可见拒绝文案英文化（登记项 4）
@@ -3028,13 +3048,11 @@ impl adk_core::Tool for ApprovalShellTool {
                 )))
             }
             Ok(approval::Verdict::Ask) => {
-                // 审批策略消费（W-NEW-12 批 B 档运行时链：会话 settings 的
-                // approval_policy 分流）——auto_approve：规则未命中的命令免审批
-                // 直放（sandbox gate 仍生效，审计 shell.auto_approved）；
-                // always_confirm：规则命中与否一律挂审批卡（standing 短路也压制
-                // ——显式「总是确认」优先于 standing 免批）；缺省 ask_when_needed
-                // =现行为不变。
-                let policy = self.gate.session_approval_policy(session_id).await;
+                // 审批策略消费（W-NEW-12 批 B 档运行时链）：auto_approve 仅对未被规则
+                // 拦截的 Ask 免审批直放（sandbox gate 仍生效，审计 shell.auto_approved）；
+                // always_confirm：显式 Allow 规则在裁决层已降级 Ask 到此，此处再压制
+                // standing 短路——每次都要确认挂审批卡，唯显式 Deny 仍在上游拒绝；
+                // 缺省 ask_when_needed = 现行为不变（standing 命中直放，其余挂卡）。
                 if policy == "auto_approve" {
                     audit_tool_verdict(
                         ctx.as_ref(),
@@ -3045,6 +3063,7 @@ impl adk_core::Tool for ApprovalShellTool {
                         "policy:auto_approve",
                         self.inner.name(),
                         &cmd,
+                        None,
                     )
                     .await;
                     return self.inner.execute(ctx, args).await;
@@ -3079,6 +3098,7 @@ impl adk_core::Tool for ApprovalShellTool {
                         "standing",
                         self.inner.name(),
                         &cmd,
+                        None,
                     )
                     .await;
                     return self.inner.execute(ctx, args).await;
@@ -3144,6 +3164,7 @@ impl adk_core::Tool for ApprovalShellTool {
                             "confirmation",
                             self.inner.name(),
                             &cmd,
+                            None,
                         )
                         .await;
                         self.inner.execute(ctx, args).await
@@ -3159,7 +3180,8 @@ impl adk_core::Tool for ApprovalShellTool {
                             adk_core::audit_log::AuditDecision::Rejected,
                             "confirmation",
                             self.inner.name(),
-                            &format!("denied by operator: {reason}"),
+                            &cmd,
+                            Some(&reason),
                         )
                         .await;
                         // 模型可见拒绝文案英文化（登记项 4）
@@ -3248,6 +3270,7 @@ impl adk_core::Tool for ApprovalUrlTool {
                 "preapproved",
                 self.inner.name(),
                 &url,
+                None,
             )
             .await;
             return self.inner.execute(ctx, args).await;
@@ -3270,9 +3293,17 @@ impl adk_core::Tool for ApprovalUrlTool {
                 ));
             }
         };
+        let policy = self.gate.session_approval_policy(session_id).await;
         match self
             .gate
-            .adjudicate_for(tenant_id, session_id, user_id, self.inner.name(), &url)
+            .adjudicate_for_with_policy(
+                tenant_id,
+                session_id,
+                user_id,
+                self.inner.name(),
+                &url,
+                &policy,
+            )
             .await
         {
             Ok(approval::Verdict::Allow) => {
@@ -3287,6 +3318,7 @@ impl adk_core::Tool for ApprovalUrlTool {
                     "rule",
                     self.inner.name(),
                     &url,
+                    None,
                 )
                 .await;
                 self.inner.execute(ctx, args).await
@@ -3301,6 +3333,7 @@ impl adk_core::Tool for ApprovalUrlTool {
                     "rule",
                     self.inner.name(),
                     &url,
+                    Some(&reason),
                 )
                 .await;
                 Err(adk_tool_error_code(
@@ -3309,12 +3342,30 @@ impl adk_core::Tool for ApprovalUrlTool {
                 ))
             }
             Ok(approval::Verdict::Ask) => {
+                // 会话审批策略同 shell 口径接入 URL 工具（①-D5）：auto_approve 免卡直放；
+                // always_confirm 压制 standing（显式 Allow 规则已在裁决层降级 Ask）；缺省不变。
+                if policy == "auto_approve" {
+                    audit_tool_verdict(
+                        ctx.as_ref(),
+                        audit_trail.clone(),
+                        adk_core::audit_log::AuditRecordKind::ToolCall,
+                        &format!("{}.auto_approved", self.label),
+                        adk_core::audit_log::AuditDecision::Allowed,
+                        "policy:auto_approve",
+                        self.inner.name(),
+                        &url,
+                        None,
+                    )
+                    .await;
+                    return self.inner.execute(ctx, args).await;
+                }
                 // standing 规则短路：'总是允许此域名' 命中 → 直接执行（URL 前缀
-                // 匹配 = 域名级记忆；命中不弹卡不进 Held）
-                if let Ok(Some(approval::Verdict::Allow)) = self
-                    .gate
-                    .standing_allow(tenant_id, session_id, user_id, self.inner.name(), &url)
-                    .await
+                // 匹配 = 域名级记忆；命中不弹卡不进 Held；always_confirm 下被压制）
+                if policy != "always_confirm"
+                    && let Ok(Some(approval::Verdict::Allow)) = self
+                        .gate
+                        .standing_allow(tenant_id, session_id, user_id, self.inner.name(), &url)
+                        .await
                 {
                     tracing::info!(
                         session_id = %session_id,
@@ -3331,6 +3382,7 @@ impl adk_core::Tool for ApprovalUrlTool {
                         "standing",
                         self.inner.name(),
                         &url,
+                        None,
                     )
                     .await;
                     return self.inner.execute(ctx, args).await;
@@ -3385,6 +3437,7 @@ impl adk_core::Tool for ApprovalUrlTool {
                             "confirmation",
                             self.inner.name(),
                             &url,
+                            None,
                         )
                         .await;
                         self.inner.execute(ctx, args).await
@@ -3398,7 +3451,8 @@ impl adk_core::Tool for ApprovalUrlTool {
                             adk_core::audit_log::AuditDecision::Rejected,
                             "confirmation",
                             self.inner.name(),
-                            &format!("denied by operator: {reason}"),
+                            &url,
+                            Some(&reason),
                         )
                         .await;
                         Err(adk_tool_error_code(
@@ -3501,9 +3555,17 @@ impl adk_core::Tool for ApprovalActionTool {
                 ));
             }
         };
+        let policy = self.gate.session_approval_policy(session_id).await;
         match self
             .gate
-            .adjudicate_for(tenant_id, session_id, user_id, self.inner.name(), &subject)
+            .adjudicate_for_with_policy(
+                tenant_id,
+                session_id,
+                user_id,
+                self.inner.name(),
+                &subject,
+                &policy,
+            )
             .await
         {
             Ok(approval::Verdict::Allow) => {
@@ -3518,6 +3580,7 @@ impl adk_core::Tool for ApprovalActionTool {
                     "rule",
                     self.inner.name(),
                     &subject,
+                    None,
                 )
                 .await;
                 self.inner.execute(ctx, args).await
@@ -3532,6 +3595,7 @@ impl adk_core::Tool for ApprovalActionTool {
                     "rule",
                     self.inner.name(),
                     &subject,
+                    Some(&reason),
                 )
                 .await;
                 Err(adk_tool_error_code(
@@ -3540,11 +3604,30 @@ impl adk_core::Tool for ApprovalActionTool {
                 ))
             }
             Ok(approval::Verdict::Ask) => {
-                // standing 规则短路：'总是允许此动作' 命中 → 直接执行（不弹卡不进 Held）
-                if let Ok(Some(approval::Verdict::Allow)) = self
-                    .gate
-                    .standing_allow(tenant_id, session_id, user_id, self.inner.name(), &subject)
-                    .await
+                // 会话审批策略同 shell 口径接入 browser 动作工具（①-D5）：auto_approve 免卡
+                // 直放；always_confirm 压制 standing（显式 Allow 规则已在裁决层降级 Ask）。
+                if policy == "auto_approve" {
+                    audit_tool_verdict(
+                        ctx.as_ref(),
+                        audit_trail.clone(),
+                        adk_core::audit_log::AuditRecordKind::ToolCall,
+                        &format!("{}.auto_approved", self.label),
+                        adk_core::audit_log::AuditDecision::Allowed,
+                        "policy:auto_approve",
+                        self.inner.name(),
+                        &subject,
+                        None,
+                    )
+                    .await;
+                    return self.inner.execute(ctx, args).await;
+                }
+                // standing 规则短路：'总是允许此动作' 命中 → 直接执行（不弹卡不进 Held；
+                // always_confirm 下被压制）
+                if policy != "always_confirm"
+                    && let Ok(Some(approval::Verdict::Allow)) = self
+                        .gate
+                        .standing_allow(tenant_id, session_id, user_id, self.inner.name(), &subject)
+                        .await
                 {
                     tracing::info!(
                         session_id = %session_id,
@@ -3561,6 +3644,7 @@ impl adk_core::Tool for ApprovalActionTool {
                         "standing",
                         self.inner.name(),
                         &subject,
+                        None,
                     )
                     .await;
                     return self.inner.execute(ctx, args).await;
@@ -3615,6 +3699,7 @@ impl adk_core::Tool for ApprovalActionTool {
                             "confirmation",
                             self.inner.name(),
                             &subject,
+                            None,
                         )
                         .await;
                         self.inner.execute(ctx, args).await
@@ -3628,7 +3713,8 @@ impl adk_core::Tool for ApprovalActionTool {
                             adk_core::audit_log::AuditDecision::Rejected,
                             "confirmation",
                             self.inner.name(),
-                            &format!("denied by operator: {reason}"),
+                            &subject,
+                            Some(&reason),
                         )
                         .await;
                         Err(adk_tool_error_code(
@@ -6786,6 +6872,1119 @@ mod tests {
                     .map(|e| e.to_string())
                     .unwrap_or_else(|| "Ok".into())
             ),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // B 档 approval 缺陷修复包回归锁（①-D3 / ①-D5 / ①-D6）
+    // -----------------------------------------------------------------------
+
+    struct CountingTool {
+        tool_name: &'static str,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl adk_core::Tool for CountingTool {
+        fn name(&self) -> &str {
+            self.tool_name
+        }
+        fn description(&self) -> &str {
+            "policy counting stub"
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn adk_core::ToolContext>,
+            args: serde_json::Value,
+        ) -> adk_core::Result<serde_json::Value> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({ "stdout": "STUB_STDOUT", "args": args }))
+        }
+    }
+
+    /// 播种带 settings 的 session 行（补齐 FK 父行；可重复调用同 id 覆盖 settings）。
+    async fn upsert_session_policy_row(
+        db: &db_core::Database,
+        tenant: uuid::Uuid,
+        session: uuid::Uuid,
+        settings: serde_json::Value,
+    ) {
+        use sea_orm::ConnectionTrait;
+        let now = chrono::Utc::now().to_rfc3339();
+        let owner = uuid::Uuid::now_v7();
+        let team = uuid::Uuid::now_v7();
+        let project = uuid::Uuid::now_v7();
+        let provider = uuid::Uuid::now_v7();
+        db_entities::tenants::ActiveModel {
+            id: sea_orm::Set(tenant),
+            created_by: sea_orm::Set(None),
+            name: sea_orm::Set("pol-tenant".into()),
+            brand_ref: sea_orm::Set(None),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            status: sea_orm::Set(1),
+        }
+        .insert(db.conn())
+        .await
+        .ok();
+        db_entities::teams::ActiveModel {
+            id: sea_orm::Set(team),
+            tenant_id: sea_orm::Set(tenant),
+            name: sea_orm::Set("pol-team".into()),
+            created_by: sea_orm::Set(owner),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            archived_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .ok();
+        seed_user(db, tenant, owner).await;
+        db.conn()
+            .execute_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Sqlite,
+                "INSERT INTO projects (id, tenant_id, team_id, name, description, created_by, created_at, updated_at) VALUES (?, ?, ?, 'pol-proj', NULL, ?, ?, ?)",
+                vec![
+                    sea_orm::Value::Uuid(Some(project)),
+                    sea_orm::Value::Uuid(Some(tenant)),
+                    sea_orm::Value::Uuid(Some(team)),
+                    sea_orm::Value::Uuid(Some(owner)),
+                    sea_orm::Value::String(Some(now.clone())),
+                    sea_orm::Value::String(Some(now.clone())),
+                ],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("projects 父行播种失败: {e}"));
+        db_entities::llm_providers::ActiveModel {
+            id: sea_orm::Set(provider),
+            tenant_id: sea_orm::Set(tenant),
+            team_id: sea_orm::Set(team),
+            name: sea_orm::Set("pol-prov".into()),
+            protocol: sea_orm::Set(1),
+            base_url: sea_orm::Set("https://example.invalid/v1".into()),
+            api_key_enc: sea_orm::Set(None),
+            key_suffix: sea_orm::Set(None),
+            enabled: sea_orm::Set(true),
+            owner_user_id: sea_orm::Set(owner),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("provider 父行播种失败: {e}"));
+        db_entities::sessions::ActiveModel {
+            id: sea_orm::Set(session),
+            tenant_id: sea_orm::Set(tenant),
+            owner_user_id: sea_orm::Set(owner),
+            title: sea_orm::Set(Some("pol-session".into())),
+            model_id: sea_orm::Set(None),
+            settings: sea_orm::Set(Some(settings)),
+            source: sea_orm::Set(1),
+            fork_session_id: sea_orm::Set(None),
+            fork_ordinal: sea_orm::Set(None),
+            last_active_at: sea_orm::Set(chrono::Utc::now()),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            updated_at: sea_orm::Set(chrono::Utc::now()),
+            team_id: sea_orm::Set(team),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_PRIVATE),
+            project_id: sea_orm::Set(project),
+            provider_id: sea_orm::Set(provider),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("session 行播种失败: {e}"));
+    }
+
+    async fn set_session_policy(db: &db_core::Database, session: uuid::Uuid, policy: &str) {
+        db_entities::sessions::Entity::update_many()
+            .col_expr(
+                db_entities::sessions::Column::Settings,
+                sea_orm::sea_query::Expr::value(serde_json::json!({ "approvalPolicy": policy })),
+            )
+            .filter(db_entities::sessions::Column::Id.eq(session))
+            .exec(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("settings 切换失败: {e}"));
+    }
+
+    async fn insert_shell_rule_row(
+        db: &db_core::Database,
+        tenant: uuid::Uuid,
+        pattern: &str,
+        action: i16,
+    ) {
+        db_entities::shell_rules::ActiveModel {
+            id: sea_orm::Set(uuid::Uuid::now_v7()),
+            tenant_id: sea_orm::Set(tenant),
+            priority: sea_orm::Set(1),
+            pattern: sea_orm::Set(pattern.into()),
+            action: sea_orm::Set(action),
+            team_id: sea_orm::Set(None),
+            enabled: sea_orm::Set(true),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("shell_rules 插入失败: {e}"));
+    }
+
+    #[tokio::test]
+    async fn always_confirm_suppresses_explicit_allow_and_standing_but_denies_explicit_deny() {
+        let tenant = uuid::Uuid::now_v7();
+        let (gate, db) = ask_gate(tenant).await;
+        let session = uuid::Uuid::now_v7();
+        upsert_session_policy_row(
+            &db,
+            tenant,
+            session,
+            serde_json::json!({"approvalPolicy":"always_confirm"}),
+        )
+        .await;
+
+        // 显式 shell Allow 规则、指纹 Allow 规则、显式 Deny 规则、standing 规则
+        insert_shell_rule_row(&db, tenant, "echo allow_rule_234", 2).await;
+        insert_shell_rule_row(&db, tenant, "echo deny_rule_234", 0).await;
+        let fp_cmd = "echo fingerprint_allow_234";
+        let ctx0 = AskCtx::new(tenant, session, "call-seed-user");
+        let user =
+            uuid::Uuid::parse_str(ctx0.user_id()).unwrap_or_else(|e| panic!("user uuid: {e}"));
+        seed_user(&db, tenant, user).await;
+        db_entities::approval_rules::ActiveModel {
+            id: sea_orm::Set(uuid::Uuid::now_v7()),
+            tenant_id: sea_orm::Set(tenant),
+            user_id: sea_orm::Set(user),
+            team_id: sea_orm::Set(None),
+            scope: sea_orm::Set(0),
+            session_id: sea_orm::Set(uuid::Uuid::nil()),
+            tool: sea_orm::Set(Some("shell".into())),
+            prefix: sea_orm::Set(Some("echo fingerprint_allow_234".into())),
+            prefix_digest: sea_orm::Set(None),
+            fingerprint: sea_orm::Set(Some(approval::fingerprint_of(fp_cmd))),
+            enabled: sea_orm::Set(true),
+            expires_at: sea_orm::Set(None),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("指纹规则插入失败: {e}"));
+        insert_standing_rule(&db, tenant, user, "echo stand234").await;
+
+        let inner = CountingTool {
+            tool_name: "shell",
+            calls: Default::default(),
+        };
+        let calls = inner.calls.clone();
+        let tool = super::ApprovalShellTool {
+            inner: Arc::new(inner) as Arc<dyn adk_core::Tool>,
+            gate: gate.clone(),
+        };
+
+        for (call_id, cmd) in [
+            ("call-ac-shell-allow", "echo allow_rule_234 ok"),
+            ("call-ac-fp-allow", "echo fingerprint_allow_234 arg"),
+            ("call-ac-standing", "echo stand234 arg1"),
+        ] {
+            let ctx = AskCtx::new(tenant, session, call_id);
+            let out = tool
+                .execute(ctx.clone(), serde_json::json!({ "command": cmd }))
+                .await
+                .unwrap_or_else(|e| panic!("always_confirm 应正常挂卡 {cmd}: {e}"));
+            assert_eq!(
+                out.get("status").and_then(|v| v.as_str()),
+                Some("confirmation_pending"),
+                "always_confirm 必须压制 Allow/standing 静默直放：{cmd}"
+            );
+            assert!(ctx.held_confirmation().is_some(), "{cmd} 必须挂确认卡");
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "未批准前内部工具不得执行"
+        );
+
+        // 显式 Deny 规则仍拒（永不进 always_confirm 策略臂）
+        let deny_ctx = AskCtx::new(tenant, session, "call-ac-deny");
+        let err = match tool
+            .execute(
+                deny_ctx.clone(),
+                serde_json::json!({ "command": "echo deny_rule_234 xyz" }),
+            )
+            .await
+        {
+            Err(e) => e,
+            Ok(v) => panic!("显式 Deny 必须 Err，实际 {v:?}"),
+        };
+        assert!(
+            err.message.contains("Shell command rejected by rule"),
+            "Deny 文案：{}",
+            err.message
+        );
+        assert!(deny_ctx.held_confirmation().is_none(), "Deny 不挂确认卡");
+
+        // 对照组：切回默认 ask_when_needed，显式 Allow 规则恢复直接放行（证明规则本身有效）
+        set_session_policy(&db, session, "ask_when_needed").await;
+        let ctrl_ctx = AskCtx::new(tenant, session, "call-ac-ctrl");
+        let out = tool
+            .execute(
+                ctrl_ctx.clone(),
+                serde_json::json!({ "command": "echo allow_rule_234 ok" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("对照组 Ask 应成功: {e}"));
+        assert!(
+            out.get("echo").is_none() || out.get("stdout").is_some(),
+            "对照组返回内部执行结果：{out}"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "默认策略显式 Allow 规则直放执行一次"
+        );
+        assert!(
+            ctrl_ctx.held_confirmation().is_none(),
+            "默认策略显式 Allow 直放不挂卡"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_policy_gates_web_fetch_and_browser_action_tools() {
+        let tenant = uuid::Uuid::now_v7();
+        let (gate, db) = ask_gate(tenant).await;
+        let session = uuid::Uuid::now_v7();
+        upsert_session_policy_row(
+            &db,
+            tenant,
+            session,
+            serde_json::json!({"approvalPolicy":"always_confirm"}),
+        )
+        .await;
+
+        let url_tool = super::ApprovalUrlTool {
+            inner: Arc::new(CountingTool {
+                tool_name: "web_fetch",
+                calls: Default::default(),
+            }),
+            gate: gate.clone(),
+            label: "web_fetch",
+            err_code: "tool.web_fetch.denied",
+        };
+        let ctx1 = AskCtx::new(tenant, session, "call-url-standing");
+        let ctx1_user =
+            uuid::Uuid::parse_str(ctx1.user_id()).unwrap_or_else(|e| panic!("user uuid: {e}"));
+        seed_user(&db, tenant, ctx1_user).await;
+        let target_url = "https://example.com/approval-d5-target";
+        // standing 行 tool=web_fetch、prefix 精确等于目标 URL（词级单 token 相等命中）
+        let digest = sha2::Sha256::digest(target_url.as_bytes()).to_vec();
+        db_entities::approval_rules::ActiveModel {
+            id: sea_orm::Set(uuid::Uuid::now_v7()),
+            tenant_id: sea_orm::Set(tenant),
+            user_id: sea_orm::Set(ctx1_user),
+            team_id: sea_orm::Set(None),
+            scope: sea_orm::Set(0),
+            session_id: sea_orm::Set(uuid::Uuid::nil()),
+            tool: sea_orm::Set(Some("web_fetch".into())),
+            prefix: sea_orm::Set(Some(target_url.into())),
+            prefix_digest: sea_orm::Set(Some(digest)),
+            fingerprint: sea_orm::Set(None),
+            enabled: sea_orm::Set(true),
+            expires_at: sea_orm::Set(None),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("URL standing 插入失败: {e}"));
+
+        // always_confirm 压制 web_fetch standing → 挂卡不直放
+        let out = url_tool
+            .execute(ctx1.clone(), serde_json::json!({ "url": target_url }))
+            .await
+            .unwrap_or_else(|e| panic!("url 挂卡应 Ok: {e}"));
+        assert_eq!(
+            out.get("status").and_then(|v| v.as_str()),
+            Some("confirmation_pending")
+        );
+        assert!(
+            ctx1.held_confirmation().is_some(),
+            "always_confirm 下 web_fetch standing 不得静默直放"
+        );
+
+        // 对照：ask_when_needed 下 standing 命中直放（清空前次 ctx1 挂卡 actions，复用同 user_id 保持 standing 命中）
+        set_session_policy(&db, session, "ask_when_needed").await;
+        ctx1.set_actions(adk_core::EventActions::default());
+        let out = url_tool
+            .execute(ctx1.clone(), serde_json::json!({ "url": target_url }))
+            .await
+            .unwrap_or_else(|e| panic!("url standing 放行应 Ok: {e}"));
+        assert_eq!(
+            out.get("stdout").and_then(|v| v.as_str()),
+            Some("STUB_STDOUT"),
+            "默认策略 standing 直放"
+        );
+        assert!(ctx1.held_confirmation().is_none());
+
+        // auto_approve 下无 standing 的 URL 也免卡直放
+        set_session_policy(&db, session, "auto_approve").await;
+        let ctx3 = AskCtx::new(tenant, session, "call-url-auto");
+        let out = url_tool
+            .execute(
+                ctx3.clone(),
+                serde_json::json!({ "url": "https://example.com/approval-d5-other" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("url auto_approve 应 Ok: {e}"));
+        assert_eq!(
+            out.get("stdout").and_then(|v| v.as_str()),
+            Some("STUB_STDOUT")
+        );
+        assert!(
+            ctx3.held_confirmation().is_none(),
+            "auto_approve 下 web_fetch 不挂卡"
+        );
+
+        // browser 动作工具同样接入策略：auto_approve 直放 Ask，不挂卡
+        let act_tool = super::ApprovalActionTool {
+            inner: Arc::new(CountingTool {
+                tool_name: "browser_click",
+                calls: Default::default(),
+            }),
+            gate: gate.clone(),
+            label: "browser_click",
+        };
+        let ctx_act = AskCtx::new(tenant, session, "call-act-auto");
+        let out = act_tool
+            .execute(
+                ctx_act.clone(),
+                serde_json::json!({ "selector": "#btn-d5" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("browser 动作 auto_approve 应 Ok: {e}"));
+        assert_eq!(
+            out.get("stdout").and_then(|v| v.as_str()),
+            Some("STUB_STDOUT"),
+            "browser 动作 auto_approve 直放"
+        );
+        assert!(ctx_act.held_confirmation().is_none());
+    }
+
+    #[tokio::test]
+    async fn operator_deny_audit_records_original_command_and_separate_reason() {
+        let tenant = uuid::Uuid::now_v7();
+        let (gate, db) = ask_gate(tenant).await;
+        let session = uuid::Uuid::now_v7();
+        let cmd = "echo ORIGINAL_CMD_FOR_DENY_234";
+        let note = "operator reject note 234";
+        let ctx = AskCtx::new(tenant, session, "call-audit-deny-1");
+        let mut ctx = Arc::try_unwrap(ctx).unwrap_or_else(|_| panic!("独占 ctx 才可装配 audit"));
+        ctx.run_config.audit = Some(adk_audit_trail_of(&db));
+        let ctx = Arc::new(ctx);
+        let (t, o, s) =
+            tools::identity_from_ctx(ctx.as_ref()).unwrap_or_else(|e| panic!("身份解析: {e}"));
+        tools::ApprovalStore::record_pending(
+            gate.as_ref(),
+            tools::ApprovalRequest {
+                request_id: uuid::Uuid::now_v7(),
+                tenant_id: t,
+                owner_user_id: o,
+                session_id: s,
+                run_id: "run-audit-deny".into(),
+                function_call_id: "call-audit-deny-1".into(),
+                tool: "shell".into(),
+                preview: "{}".into(),
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("预登记失败: {e}"));
+        tools::ApprovalStore::decide_by_call(
+            gate.as_ref(),
+            "call-audit-deny-1",
+            tools::ApprovalDecision::Deny {
+                reason: note.into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("拒绝回填失败: {e}"));
+
+        let tool = super::ApprovalShellTool {
+            inner: Arc::new(CountingTool {
+                tool_name: "shell",
+                calls: Default::default(),
+            }),
+            gate: gate.clone(),
+        };
+        let r = tool
+            .execute(ctx, serde_json::json!({ "command": cmd }))
+            .await;
+        assert!(r.is_err(), "Deny 决定须返回工具错误");
+
+        let mut found = None;
+        for _ in 0..40 {
+            let rows = audit_rows_for(&db, session).await;
+            found = rows.into_iter().find(|r| {
+                r.detail
+                    .as_ref()
+                    .and_then(|d| d.get("decision"))
+                    .and_then(|v| v.as_str())
+                    == Some("rejected")
+            });
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let row = found.unwrap_or_else(|| panic!("应找到 rejected 审批审计行"));
+        let ext = row
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("ext"))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            ext.get("command").and_then(|v| v.as_str()),
+            Some(cmd),
+            "①-D6：command 必须是原命令原文，不能是 denied by operator 文案"
+        );
+        assert_eq!(
+            ext.get("reason").and_then(|v| v.as_str()),
+            Some(note),
+            "①-D6：拒绝原因必须独立落在 detail.ext.reason"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ①-D1 P1 回归锁：经真实 adk-model OpenAICompatible HTTP 序列化抓包验证
+    // 批准 resume 与拒绝 resume 都把工具结果 / 拒绝原因作为 role:"tool"（带匹配
+    // tool_call_id）送进 /chat/completions 请求体，且第 3 轮历史无孤儿 tool_calls。
+    // -----------------------------------------------------------------------
+
+    struct HttpShellSpy {
+        executed: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl adk_core::Tool for HttpShellSpy {
+        fn name(&self) -> &str {
+            "shell"
+        }
+        fn description(&self) -> &str {
+            "http mock probe shell"
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn adk_core::ToolContext>,
+            args: serde_json::Value,
+        ) -> adk_core::Result<serde_json::Value> {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            self.executed.lock().map(|mut g| g.push(cmd.clone())).ok();
+            Ok(serde_json::json!({ "stdout": format!("REAL_STDOUT_OF[{cmd}]"), "exitCode": 0 }))
+        }
+    }
+
+    enum MockHttpReply {
+        ToolCall {
+            id: &'static str,
+            name: &'static str,
+            args: serde_json::Value,
+        },
+        Text(&'static str),
+    }
+
+    #[derive(Default)]
+    struct HttpCaptureState {
+        bodies: std::sync::Mutex<Vec<serde_json::Value>>,
+        replies: std::sync::Mutex<std::collections::VecDeque<MockHttpReply>>,
+    }
+
+    async fn http_mock_chat(
+        axum::extract::State(state): axum::extract::State<Arc<HttpCaptureState>>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        state.bodies.lock().map(|mut g| g.push(body.clone())).ok();
+        let reply = state
+            .replies
+            .lock()
+            .map(|mut g| g.pop_front())
+            .unwrap_or(None)
+            .unwrap_or_else(|| panic!("mock 收到计划外 LLM 请求：{body}"));
+        let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+        if !is_stream {
+            let (message, finish) = match &reply {
+                MockHttpReply::ToolCall { id, name, args } => (
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": serde_json::Value::Null,
+                        "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]
+                    }),
+                    "tool_calls",
+                ),
+                MockHttpReply::Text(t) => {
+                    (serde_json::json!({"role":"assistant","content":t}), "stop")
+                }
+            };
+            return axum::Json(serde_json::json!({
+                "id": "chatcmpl-http-probe",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "probe-model",
+                "choices": [{"index": 0, "message": message, "finish_reason": finish}]
+            }))
+            .into_response();
+        }
+        let sse = match &reply {
+            MockHttpReply::ToolCall { id, name, args } => {
+                let c1 = serde_json::json!({
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1700000000, "model": "probe-model",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}, "finish_reason": null}]
+                });
+                let c2 = serde_json::json!({
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1700000000, "model": "probe-model",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+                });
+                format!("data: {c1}\n\ndata: {c2}\n\n")
+            }
+            MockHttpReply::Text(t) => {
+                let c1 = serde_json::json!({
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1700000000, "model": "probe-model",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": t}, "finish_reason": null}]
+                });
+                let c2 = serde_json::json!({
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1700000000, "model": "probe-model",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                });
+                format!("data: {c1}\n\ndata: {c2}\n\n")
+            }
+        };
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            sse,
+        )
+            .into_response()
+    }
+
+    struct ResetDefaultMockGuard;
+    impl Drop for ResetDefaultMockGuard {
+        fn drop(&mut self) {
+            llm::test_support::reset_default();
+        }
+    }
+
+    /// 断言 `body.messages` 中所有 assistant tool_calls 均有配对 role:"tool" 响应（无孤儿）。
+    fn assert_no_orphan_tool_calls(body: &serde_json::Value) -> Vec<String> {
+        let messages = body
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .unwrap_or_else(|| panic!("抓包请求体必须含 messages 数组：{body}"));
+        let mut fc_ids: Vec<String> = Vec::new();
+        let mut tool_ids: Vec<String> = Vec::new();
+        for m in messages {
+            match m.get("role").and_then(|r| r.as_str()) {
+                Some("assistant") => {
+                    if let Some(tcs) = m.get("tool_calls").and_then(|t| t.as_array()) {
+                        for tc in tcs {
+                            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                                fc_ids.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+                Some("tool") => {
+                    if let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str()) {
+                        tool_ids.push(id.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let orphans: Vec<String> = fc_ids
+            .iter()
+            .filter(|id| !tool_ids.contains(id))
+            .cloned()
+            .collect();
+        assert!(
+            orphans.is_empty(),
+            "抓包请求存在孤儿 tool_calls：{orphans:?}\nmessages={messages:?}"
+        );
+        tool_ids
+    }
+
+    #[tokio::test]
+    async fn approval_and_deny_resume_send_tool_messages_over_http() {
+        let _mock_guard = RESUME_MOCK_LOCK.lock().await;
+        llm::test_support::reset_default();
+        let _reset_guard = ResetDefaultMockGuard;
+
+        // 本地回环 HTTP mock（真实 adk-model OpenAICompatible 客户端发出 POST /v1/chat/completions）
+        let state = Arc::new(HttpCaptureState::default());
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", axum::routing::post(http_mock_chat))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("绑定回环端口失败: {e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("local_addr: {e}"));
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _srv_guard = AbortOnDrop(srv_handle);
+        let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+
+        let tenant = uuid::Uuid::now_v7();
+        let owner = uuid::Uuid::now_v7();
+        let sess_appr = uuid::Uuid::now_v7();
+        let sess_deny = uuid::Uuid::now_v7();
+        let (gate, db) = ask_gate(tenant).await;
+
+        let root =
+            std::env::temp_dir().join(format!("adk-http-resume-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("临时目录失败: {e}"));
+        let storage_cfg = config::StorageSection {
+            backend: "local".into(),
+            endpoint: root.display().to_string(),
+            bucket: String::new(),
+        };
+        let mk_store = || {
+            storage::ObjectStorage::new(&storage_cfg)
+                .unwrap_or_else(|e| panic!("对象存储失败: {e}"))
+        };
+        let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), mk_store()));
+        let sessions = Arc::new(session_store::DbSessionService::new(
+            db.clone(),
+            transcript::TranscriptStore::new(db.clone(), mk_store()),
+        ));
+
+        // 组织父行
+        db_entities::tenants::ActiveModel {
+            id: sea_orm::Set(tenant),
+            created_by: sea_orm::Set(None),
+            name: sea_orm::Set("http-tenant".into()),
+            brand_ref: sea_orm::Set(None),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            status: sea_orm::Set(1),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("tenants seed: {e}"));
+        db_entities::users::ActiveModel {
+            id: sea_orm::Set(owner),
+            username: sea_orm::Set(Some("http-owner".into())),
+            password_hash: sea_orm::Set("test-only".into()),
+            display_name: sea_orm::Set("owner".into()),
+            is_platform_admin: sea_orm::Set(true),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            disabled_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("users seed: {e}"));
+        let team = uuid::Uuid::now_v7();
+        db_entities::teams::ActiveModel {
+            id: sea_orm::Set(team),
+            tenant_id: sea_orm::Set(tenant),
+            name: sea_orm::Set("默认团队".into()),
+            created_by: sea_orm::Set(owner),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            archived_at: sea_orm::Set(None),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("teams seed: {e}"));
+
+        // provider 行指向本地回环 mock（protocol=1 OpenAICompatible，密钥经 FixedProbeKey 解封）
+        let provider_id = uuid::Uuid::now_v7();
+        let model_id = uuid::Uuid::now_v7();
+        let sealed = util_crypto::envelope::seal(
+            &[7u8; 32],
+            b"sk-probe",
+            &llm::api_key_aad(tenant, provider_id),
+        )
+        .unwrap_or_else(|e| panic!("api_key 信封加密失败: {e}"));
+        db_entities::llm_providers::ActiveModel {
+            id: sea_orm::Set(provider_id),
+            tenant_id: sea_orm::Set(tenant),
+            team_id: sea_orm::Set(team),
+            name: sea_orm::Set("http-mock-prov".into()),
+            protocol: sea_orm::Set(1),
+            base_url: sea_orm::Set(base_url.clone()),
+            api_key_enc: sea_orm::Set(Some(sealed)),
+            key_suffix: sea_orm::Set(None),
+            enabled: sea_orm::Set(true),
+            owner_user_id: sea_orm::Set(owner),
+            visibility: sea_orm::Set(db_entities::sessions::VISIBILITY_TEAM),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("llm_providers seed: {e}"));
+        db_entities::llm_models::ActiveModel {
+            id: sea_orm::Set(model_id),
+            tenant_id: sea_orm::Set(tenant),
+            provider_id: sea_orm::Set(provider_id),
+            model_key: sea_orm::Set("probe-model".into()),
+            display_name: sea_orm::Set("HTTP 探针模型".into()),
+            capabilities: sea_orm::Set(Some(serde_json::json!({
+                "context_window": 128_000u64,
+                "thinking": false,
+                "vision": false,
+                "max_output": 4096u64,
+            }))),
+            default_chat_model_id: sea_orm::Set(Some(model_id)),
+        }
+        .insert(db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("llm_models seed: {e}"));
+
+        for sid in [sess_appr, sess_deny] {
+            sessions
+                .create(adk_session::CreateRequest {
+                    app_name: tenant.to_string(),
+                    user_id: owner.to_string(),
+                    session_id: Some(sid.to_string()),
+                    state: std::collections::HashMap::from([
+                        (
+                            session_store::PROVIDER_STATE_KEY.to_string(),
+                            serde_json::json!(provider_id.to_string()),
+                        ),
+                        (
+                            session_store::TEAM_STATE_KEY.to_string(),
+                            serde_json::json!(team.to_string()),
+                        ),
+                    ]),
+                })
+                .await
+                .unwrap_or_else(|e| panic!("session 创建失败: {e}"));
+        }
+
+        let executed: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let mut registry = tools::ToolRegistry::new();
+        registry.register(Arc::new(HttpShellSpy {
+            executed: executed.clone(),
+        }) as Arc<dyn adk_core::Tool>);
+        let toolset = super::ApprovalFilterToolset {
+            name: "http-probe-builtin",
+            inner: Arc::new(registry),
+            gate: gate.clone(),
+        };
+        let approvals: Arc<dyn tools::ApprovalStore> = gate.clone();
+        let deps = agent::AgentDeps {
+            db: db.clone(),
+            transcript,
+            sessions,
+            resolver: Arc::new(llm::ModelResolver::new(Arc::new(llm::DbModelSource::new(
+                db.clone(),
+                Arc::new(FixedProbeKey),
+            )))),
+            tools: Arc::new(agent::StaticToolset::new(
+                Arc::new(toolset) as Arc<dyn adk_core::Toolset>
+            )),
+            attachments: Arc::new(attachments::AttachmentNormalizer::new(
+                attachments::NormalizeConfig::default(),
+            )),
+            governor: Arc::new(tools::OutputGovernor::new(
+                64 * 1024,
+                util_redact::Redactor::new(),
+            )),
+            approvals: Some(approvals.clone()),
+            leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
+                adk_core::InMemoryLeaseStore::new(),
+            ))),
+            approval_timeout: std::time::Duration::from_secs(30),
+            lease_ttl: std::time::Duration::from_secs(600),
+            window_slot: None,
+            board: None,
+            durable_runs: None,
+            memory: None,
+            subagent: Arc::new(agent::SubagentSlot::empty()),
+            audit: None,
+            attended_runs: None,
+        };
+        let svc = agent::AgentService::new(deps);
+        let run_input = |run_id: &str, text: &str| agent::RunInput {
+            run_id: run_id.into(),
+            trace_id: format!("trace-{run_id}"),
+            messages: vec![wire::dto::RunMessage {
+                role: "user".into(),
+                text: text.into(),
+            }],
+            attachments: vec![],
+            model_override: None,
+            thinking: false,
+        };
+        let push_replies = |items: Vec<MockHttpReply>| {
+            let mut q = state.replies.lock().unwrap_or_else(|p| p.into_inner());
+            for item in items {
+                q.push_back(item);
+            }
+        };
+
+        // ================= 分支一：批准 resume =================
+        push_replies(vec![
+            MockHttpReply::ToolCall {
+                id: "call_http_appr_1",
+                name: "shell",
+                args: serde_json::json!({"command": "echo HTTP_APPR_MARKER_234"}),
+            },
+            MockHttpReply::Text("MOCK_APPR_FINAL"),
+            MockHttpReply::Text("MOCK_APPR_FOLLOWUP"),
+        ]);
+        let mut sink1 = ResumeSink::default();
+        svc.run(
+            tenant,
+            team,
+            owner,
+            sess_appr,
+            run_input("r-appr-1", "执行 echo HTTP_APPR_MARKER_234"),
+            &mut sink1,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("批准支 run1 挂起失败: {e}"));
+        assert!(
+            sink1.0.lock().map(|g| g.iter().any(|ev| matches!(ev, wire::SseEvent::ApprovalRequested { function_call_id, .. } if function_call_id == "call_http_appr_1"))).unwrap_or(false),
+            "run1 必须挂起发 approval_requested"
+        );
+        assert!(
+            executed.lock().map(|g| g.is_empty()).unwrap_or(true),
+            "批准前不得执行 shell"
+        );
+        let wrote = tools::ApprovalStore::decide_by_call(
+            approvals.as_ref(),
+            "call_http_appr_1",
+            tools::ApprovalDecision::Approve { answer: None },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("decide approve 失败: {e}"));
+        assert!(wrote, "批准回填命中");
+
+        let mut sink2 = ResumeSink::default();
+        svc.run(
+            tenant,
+            team,
+            owner,
+            sess_appr,
+            run_input("r-appr-2", ""),
+            &mut sink2,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("批准 resume run 失败: {e}"));
+        assert!(
+            sink2
+                .0
+                .lock()
+                .map(|g| g
+                    .iter()
+                    .any(|ev| matches!(ev, wire::SseEvent::RunFinished { .. })))
+                .unwrap_or(false),
+            "批准 resume 必须 run_finished：{:?}",
+            sink2.0.lock().map(|g| format!("{g:?}")).unwrap_or_default()
+        );
+        assert!(
+            executed
+                .lock()
+                .map(|g| g.iter().any(|c| c == "echo HTTP_APPR_MARKER_234"))
+                .unwrap_or(false),
+            "批准恢复后 shell 真执行"
+        );
+
+        let bodies = state.bodies.lock().map(|g| g.clone()).unwrap_or_default();
+        let resume_appr_body = bodies
+            .iter()
+            .find(|b| {
+                b.get("messages").and_then(|m| m.as_array()).is_some_and(|ms| {
+                    ms.iter().any(|m| {
+                        m.get("role").and_then(|r| r.as_str()) == Some("tool")
+                            && m.get("tool_call_id").and_then(|t| t.as_str()) == Some("call_http_appr_1")
+                    })
+                })
+            })
+            .unwrap_or_else(|| {
+                panic!("①-D1 回归：批准 resume 的 HTTP 请求体缺少 role:tool+tool_call_id=call_http_appr_1，实际 bodies={}", serde_json::Value::Array(bodies.clone()))
+            });
+        {
+            let ms = resume_appr_body
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let tm = ms
+                .iter()
+                .find(|m| {
+                    m.get("role").and_then(|r| r.as_str()) == Some("tool")
+                        && m.get("tool_call_id").and_then(|t| t.as_str())
+                            == Some("call_http_appr_1")
+                })
+                .unwrap_or_else(|| panic!("tool msg"));
+            let content = tm.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            assert!(
+                content.contains("REAL_STDOUT_OF[echo HTTP_APPR_MARKER_234]"),
+                "工具 stdout 必须进 role:tool content，实际 {content}"
+            );
+        }
+        assert_no_orphan_tool_calls(resume_appr_body);
+
+        // 第 3 轮普通用户提问：持久历史重建后仍不得残留孤儿 tool_calls
+        let bodies_before_turn3 = bodies.len();
+        let mut sink3 = ResumeSink::default();
+        svc.run(
+            tenant,
+            team,
+            owner,
+            sess_appr,
+            run_input("r-appr-3", "继续普通提问"),
+            &mut sink3,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("批准支第 3 轮失败: {e}"));
+        {
+            let all = state.bodies.lock().map(|g| g.clone()).unwrap_or_default();
+            let t3 = all
+                .get(bodies_before_turn3)
+                .unwrap_or_else(|| panic!("第 3 轮应发出新 LLM 请求"));
+            assert_no_orphan_tool_calls(t3);
+            let tool_ids = assert_no_orphan_tool_calls(t3);
+            assert!(
+                tool_ids.iter().any(|id| id == "call_http_appr_1"),
+                "第 3 轮历史中 call_http_appr_1 的 tool 配对仍在，tool_ids={tool_ids:?}"
+            );
+        }
+
+        // ================= 分支二：拒绝 resume =================
+        push_replies(vec![
+            MockHttpReply::ToolCall {
+                id: "call_http_deny_1",
+                name: "shell",
+                args: serde_json::json!({"command": "echo HTTP_DENY_MARKER_234"}),
+            },
+            MockHttpReply::Text("MOCK_DENY_FINAL"),
+            MockHttpReply::Text("MOCK_DENY_FOLLOWUP"),
+        ]);
+        let mut dsink1 = ResumeSink::default();
+        svc.run(
+            tenant,
+            team,
+            owner,
+            sess_deny,
+            run_input("r-deny-1", "执行拒绝探针"),
+            &mut dsink1,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("拒绝支 run1 挂起失败: {e}"));
+        let wrote = tools::ApprovalStore::decide_by_call(
+            approvals.as_ref(),
+            "call_http_deny_1",
+            tools::ApprovalDecision::Deny {
+                reason: "deny reason from operator 234".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("decide deny 失败: {e}"));
+        assert!(wrote, "拒绝回填命中");
+
+        let mut dsink2 = ResumeSink::default();
+        svc.run(
+            tenant,
+            team,
+            owner,
+            sess_deny,
+            run_input("r-deny-2", ""),
+            &mut dsink2,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("拒绝 resume run 失败: {e}"));
+        assert!(
+            dsink2.0.lock().map(|g| g.iter().any(|ev| matches!(ev, wire::SseEvent::ToolCallFinished { call_id, is_error, .. } if call_id == "call_http_deny_1" && *is_error))).unwrap_or(false),
+            "拒绝 resume 必须下发 is_error=true 的 ToolCallFinished"
+        );
+        assert!(
+            !executed
+                .lock()
+                .map(|g| g.iter().any(|c| c == "echo HTTP_DENY_MARKER_234"))
+                .unwrap_or(true),
+            "拒绝后 shell 不得执行"
+        );
+
+        let all_bodies = state.bodies.lock().map(|g| g.clone()).unwrap_or_default();
+        let resume_deny_body = all_bodies
+            .iter()
+            .find(|b| {
+                b.get("messages").and_then(|m| m.as_array()).is_some_and(|ms| {
+                    ms.iter().any(|m| {
+                        m.get("role").and_then(|r| r.as_str()) == Some("tool")
+                            && m.get("tool_call_id").and_then(|t| t.as_str()) == Some("call_http_deny_1")
+                    })
+                })
+            })
+            .unwrap_or_else(|| {
+                panic!("①-D1 回归：拒绝 resume 的 HTTP 请求体缺少 role:tool+tool_call_id=call_http_deny_1，实际 bodies={}", serde_json::Value::Array(all_bodies.clone()))
+            });
+        {
+            let ms = resume_deny_body
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let tm = ms
+                .iter()
+                .find(|m| {
+                    m.get("role").and_then(|r| r.as_str()) == Some("tool")
+                        && m.get("tool_call_id").and_then(|t| t.as_str())
+                            == Some("call_http_deny_1")
+                })
+                .unwrap_or_else(|| panic!("tool msg"));
+            let content = tm.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            assert!(
+                content.contains("deny reason from operator 234"),
+                "拒绝原因必须进入 role:tool content，实际 {content}"
+            );
+        }
+        assert_no_orphan_tool_calls(resume_deny_body);
+
+        // 拒绝支第 3 轮普通提问：无孤儿 tool_calls
+        let before_deny_t3 = all_bodies.len();
+        let mut dsink3 = ResumeSink::default();
+        svc.run(
+            tenant,
+            team,
+            owner,
+            sess_deny,
+            run_input("r-deny-3", "再问一个问题"),
+            &mut dsink3,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("拒绝支第 3 轮失败: {e}"));
+        {
+            let all = state.bodies.lock().map(|g| g.clone()).unwrap_or_default();
+            let t3 = all
+                .get(before_deny_t3)
+                .unwrap_or_else(|| panic!("拒绝支第 3 轮应发出新 LLM 请求"));
+            assert_no_orphan_tool_calls(t3);
+        }
+
+        // DB codec 行核验：TOOL_RESULT 行持久 role 为 TOOL(4) 而非旧 ASSISTANT(2)
+        let rows = db_entities::session_events::Entity::find()
+            .filter(db_entities::session_events::Column::SessionId.eq(sess_appr))
+            .all(db.conn())
+            .await
+            .unwrap_or_else(|e| panic!("session_events 查询失败: {e}"));
+        let codec_tr_rows: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == transcript::EventKind::TOOL_RESULT && r.role.is_some())
+            .filter(|r| r.meta.as_ref().and_then(|m| m.get("parts")).is_some())
+            .collect();
+        assert!(!codec_tr_rows.is_empty(), "应存在 codec 工具结果行");
+        for r in codec_tr_rows {
+            assert_eq!(
+                r.role,
+                Some(transcript::EventRole::TOOL),
+                "TOOL_RESULT codec 行 role 必须为 TOOL：ordinal={}",
+                r.ordinal
+            );
         }
     }
 }

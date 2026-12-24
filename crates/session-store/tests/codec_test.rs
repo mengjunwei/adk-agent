@@ -211,3 +211,85 @@ fn business_rows_are_skipped_on_read_path() {
         "USAGE 业务行跳过"
     );
 }
+
+#[test]
+fn tool_result_with_function_or_model_role_maps_to_tool_and_roundtrips_as_function() {
+    for host_role in ["function", "tool", "model"] {
+        let mut ev = text_event("a:1", host_role, "");
+        ev.llm_response.content = Some(Content {
+            role: host_role.into(),
+            parts: vec![Part::FunctionResponse {
+                function_response: adk_core::types::FunctionResponseData::new(
+                    "shell",
+                    serde_json::json!({"stdout":"OK_MARKER"}),
+                ),
+                id: Some("call-fr-1".into()),
+                annotations: None,
+            }],
+        });
+        let row = codec::event_to_row(&ev, "");
+        assert_eq!(row.kind, transcript::EventKind::TOOL_RESULT);
+        assert_eq!(
+            row.role,
+            Some(transcript::EventRole::TOOL),
+            "host role={host_role} 的工具结果必须落 EventRole::TOOL"
+        );
+        let mut r = row_of(row.meta.clone(), row.text.clone());
+        r.kind = row.kind;
+        r.role = row.role;
+        let back = codec::row_to_event(&r)
+            .unwrap_or_else(|e| panic!("row_to_event: {e}"))
+            .unwrap_or_else(|| panic!("codec 行必须还原"));
+        let c = back
+            .llm_response
+            .content
+            .unwrap_or_else(|| panic!("content 存在"));
+        assert_eq!(c.role, "function", "还原 FR 宿主 role 必须是 function");
+        assert!(
+            c.parts
+                .iter()
+                .any(|p| matches!(p, Part::FunctionResponse { .. }))
+        );
+    }
+}
+
+#[test]
+fn legacy_tool_result_row_stored_as_assistant_is_healed_to_function_on_read() {
+    // 复现旧库脏行：kind=TOOL_RESULT(3) 但 role=ASSISTANT(2)、meta.parts 带 FR
+    let fr = Part::FunctionResponse {
+        function_response: adk_core::types::FunctionResponseData::new(
+            "shell",
+            serde_json::json!({"stdout":"LEGACY_STDOUT"}),
+        ),
+        id: Some("call-legacy".into()),
+        annotations: None,
+    };
+    let meta = serde_json::to_value(&codec::RowMeta {
+        id: "legacy:1".into(),
+        timestamp: chrono::Utc::now(),
+        invocation_id: "inv-1".into(),
+        branch: String::new(),
+        author: "root".into(),
+        actions: EventActions::default(),
+        parts: vec![fr],
+        usage: None,
+        finish_reason: None,
+        partial: false,
+        turn_complete: false,
+        llm_request: None,
+        long_running_tool_ids: vec![],
+        provider_metadata: Default::default(),
+    })
+    .unwrap_or_else(|e| panic!("meta 序列化: {e}"));
+    let mut r = row_of(Some(meta), None);
+    r.kind = transcript::EventKind::TOOL_RESULT;
+    r.role = Some(transcript::EventRole::ASSISTANT);
+    let back = codec::row_to_event(&r)
+        .unwrap_or_else(|e| panic!("row_to_event: {e}"))
+        .unwrap_or_else(|| panic!("必须还原"));
+    assert_eq!(
+        back.llm_response.content.as_ref().map(|c| c.role.as_str()),
+        Some("function"),
+        "存量 role=2 工具结果行读侧纠偏为 function，防 resume supersede 产孤儿 tool_calls"
+    );
+}

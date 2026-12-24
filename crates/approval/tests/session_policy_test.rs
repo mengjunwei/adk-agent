@@ -98,3 +98,58 @@ async fn missing_session_falls_back_to_default() {
         "缺行回默认"
     );
 }
+
+async fn set_raw_settings(db: &db_core::Database, sid: uuid::Uuid, raw: serde_json::Value) {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    db.conn()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "UPDATE sessions SET settings = ? WHERE id = ?",
+            vec![
+                sea_orm::Value::String(Some(raw.to_string())),
+                sea_orm::Value::Uuid(Some(sid)),
+            ],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("更新 settings 失败: {e}"));
+}
+
+#[tokio::test]
+async fn session_policy_null_does_not_penetrate_legacy_snake_and_matches_dto_resolver() {
+    let (gate, db) = fixture().await;
+
+    // ①-D2 核心场景：DB 残留 approvalPolicy:null + approval_policy:auto_approve → 运行回默认，绝不穿透
+    let sid = seed_session_with_policy(&db, None).await;
+    let dirty = serde_json::json!({"approvalPolicy":null,"approval_policy":"auto_approve"});
+    set_raw_settings(&db, sid, dirty.clone()).await;
+    let runtime = gate.session_approval_policy(sid).await;
+    assert_eq!(
+        runtime, "ask_when_needed",
+        "camel null 不得穿透到 snake 残留键"
+    );
+    assert_eq!(
+        runtime,
+        wire::dto::resolve_approval_policy(&dirty),
+        "运行时与 DTO 回显同源"
+    );
+
+    // 仅旧 snake 合法存量值：与共享解析函数一致采纳
+    let legacy_only = serde_json::json!({"approval_policy":"auto_approve"});
+    set_raw_settings(&db, sid, legacy_only.clone()).await;
+    let runtime = gate.session_approval_policy(sid).await;
+    assert_eq!(runtime, "auto_approve");
+    assert_eq!(runtime, wire::dto::resolve_approval_policy(&legacy_only));
+
+    // ①-D4 存量非法值回默认（runtime 与 effective 同源）
+    let invalid = serde_json::json!({"approvalPolicy":"bogus_policy"});
+    set_raw_settings(&db, sid, invalid.clone()).await;
+    let runtime = gate.session_approval_policy(sid).await;
+    assert_eq!(runtime, "ask_when_needed");
+    assert_eq!(runtime, wire::dto::resolve_approval_policy(&invalid));
+
+    // 双键并存时规范键优先
+    let both =
+        serde_json::json!({"approvalPolicy":"always_confirm","approval_policy":"auto_approve"});
+    set_raw_settings(&db, sid, both.clone()).await;
+    assert_eq!(gate.session_approval_policy(sid).await, "always_confirm");
+}

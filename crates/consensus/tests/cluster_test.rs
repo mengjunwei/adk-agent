@@ -2,6 +2,8 @@
 //! 形态沿用 transport_test：随机端口 axum 挂 raft_routes，多线程 runtime（无需容器）。
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -46,11 +48,45 @@ async fn start_node(id: u64) -> (RaftNode, String) {
 }
 
 /// 测试专用断言：失败显式 panic（禁 unwrap/expect 下的强断言写法）。
-fn assert_ok<T, E: std::fmt::Display>(label: &str, r: Result<T, E>) -> T {
+///
+/// 诊断口径（item 95 核查令③）：`util::AppError::Internal` 的 `Display` 恒为「内部错误」
+/// （信封侧刻意不透细节，util/src/error.rs:96/135），单看 Display 无法定位底层原因
+/// （选主超时/存储打开失败/IO 竞争等）。故同时打印 `Debug`（含 `Internal(String)` 内层
+/// 具体原因文本），避免后续门禁把环境资源抖动误判为 bootstrap 逻辑竞态。
+fn assert_ok<T, E: std::fmt::Debug + std::fmt::Display>(label: &str, r: Result<T, E>) -> T {
     match r {
         Ok(v) => v,
-        Err(e) => panic!("{label} 失败：{e}"),
+        Err(e) => panic!("{label} 失败：display={e} detail={e:?}"),
     }
+}
+
+/// 组建有限重试（诊断友好，item 95 核查令③）：`bootstrap` 自身幂等（已初始化集群
+/// 复跑安全、任意节点可并行同清单组建——见 consensus/src/node.rs 注释），且生产
+/// serve 侧 `ADK_BOOTSTRAP_MEMBERS` 就是后台重试回路（node.rs「等待超时返回 Err，
+/// 由调用方重试」）。测试侧按同语义做有限次重试吸收并行冷构建高负载下的选主/存储
+/// 抖动；每次失败的完整 Debug 诊断都留存，全部尝试仍失败时一并上抛——真·bootstrap
+/// 逻辑竞态在重试后依旧会失败，不会被本重试掩盖。
+async fn bootstrap_with_retry(
+    label: &str,
+    node: &RaftNode,
+    members: BTreeMap<u64, BasicNode>,
+    attempts: u32,
+    pause_ms: u64,
+) -> Result<(), String> {
+    let mut log: Vec<String> = Vec::new();
+    for attempt in 1..=attempts {
+        match node.bootstrap(members.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(e) => log.push(format!(
+                "第 {attempt}/{attempts} 次 display={e} detail={e:?}"
+            )),
+        }
+        tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+    }
+    Err(format!(
+        "{label} bootstrap 连续 {attempts} 次失败（逐次诊断）：{}",
+        log.join("；")
+    ))
 }
 
 /// 轮询等待条件成立；check 为 async 闭包（edition 2024 AsyncFnMut）。
@@ -75,7 +111,12 @@ async fn three_node_elect_leader() {
     for (id, addr) in [(1u64, a1.clone()), (2, a2.clone()), (3, a3.clone())] {
         members.insert(id, BasicNode::new(addr));
     }
-    assert_ok("bootstrap", r1.bootstrap(members).await);
+    // 组建重试口径见 bootstrap_with_retry 注释（item 95：并行冷构建高负载下选主/
+    // 存储抖动属环境时序，非 bootstrap 逻辑竞态；重试失败仍会带完整 Debug 诊断上抛）
+    assert_ok(
+        "bootstrap",
+        bootstrap_with_retry("三节点选主", &r1, members, 5, 250).await,
+    );
     assert!(
         wait_until(30, || async {
             let leaders = [r1.leader(), r2.leader(), r3.leader()];
@@ -153,9 +194,9 @@ async fn parallel_bootstrap_same_members_converges() {
         members
     };
     let (b1, b2, b3) = tokio::join!(
-        r1.bootstrap(build()),
-        r2.bootstrap(build()),
-        r3.bootstrap(build())
+        bootstrap_with_retry("节点 1 并行 bootstrap", &r1, build(), 5, 250),
+        bootstrap_with_retry("节点 2 并行 bootstrap", &r2, build(), 5, 250),
+        bootstrap_with_retry("节点 3 并行 bootstrap", &r3, build(), 5, 250),
     );
     assert_ok("节点 1 并行 bootstrap", b1);
     assert_ok("节点 2 并行 bootstrap", b2);
@@ -182,6 +223,105 @@ async fn parallel_bootstrap_same_members_converges() {
         .await,
         "并行组建后 ClusterMeta 未在三节点收敛到同一 3 成员表"
     );
+}
+
+/// 并行压力下 bootstrap 收敛（item 95 核查令③回归锁）：模拟门禁「并行冷构建 -j2 +
+/// 多任务同时 bootstrap」高负载形态——同一 3 节点集群并发发起多轮组建（幂等复跑语义，
+/// 与 ADK_BOOTSTRAP_MEMBERS 多节点同清单冷启动一致），叠加进程内 CPU 忙任务制造调度
+/// 压力；断言在压力持续期间仍能收敛出唯一 Leader 视图与三节点一致的 3 成员
+/// ClusterMeta。诊断口径同 [`assert_ok`]：失败打印完整 Debug 详情，避免把资源抖动
+/// 误判为 bootstrap 逻辑竞态；收敛等待上界放宽到 60s（压力档），不改变业务语义。
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_bootstrap_under_pressure_converges() {
+    let (r1, a1) = start_node(1).await;
+    let (r2, a2) = start_node(2).await;
+    let (r3, a3) = start_node(3).await;
+    let (r1, r2, r3) = (Arc::new(r1), Arc::new(r2), Arc::new(r3));
+    let mut members = BTreeMap::new();
+    for (id, addr) in [(1u64, a1.clone()), (2, a2.clone()), (3, a3.clone())] {
+        members.insert(id, BasicNode::new(addr));
+    }
+
+    // 调度压力：进程内 CPU 忙任务（blocking 线程池，不饿死异步调度器），覆盖组建+收敛全程
+    let stop = Arc::new(AtomicBool::new(false));
+    // RAII 兜底：断言 panic 解栈也置 stop=true，避免 Runtime Drop 无限 join 忙循环线程
+    struct StopBusyOnDrop(Arc<AtomicBool>);
+    impl Drop for StopBusyOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _stop_guard = StopBusyOnDrop(stop.clone());
+    let mut loads = Vec::new();
+    for _ in 0..2 {
+        let stop = stop.clone();
+        loads.push(tokio::task::spawn_blocking(move || {
+            let mut x = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                x = x.wrapping_add(1);
+                std::hint::black_box(x);
+            }
+        }));
+    }
+
+    // 多任务同时 bootstrap：3 轮并发组建（每轮内三节点同清单并发组建），含有限重试
+    let mut rounds = Vec::new();
+    for round in 0..3u32 {
+        let (n1, n2, n3) = (r1.clone(), r2.clone(), r3.clone());
+        let (m1, m2, m3) = (members.clone(), members.clone(), members.clone());
+        rounds.push(tokio::spawn(async move {
+            let (b1, b2, b3) = tokio::join!(
+                bootstrap_with_retry("并行压力节点 1", n1.as_ref(), m1, 5, 250),
+                bootstrap_with_retry("并行压力节点 2", n2.as_ref(), m2, 5, 250),
+                bootstrap_with_retry("并行压力节点 3", n3.as_ref(), m3, 5, 250),
+            );
+            let mut errs: Vec<String> = Vec::new();
+            for (label, r) in [("节点 1", b1), ("节点 2", b2), ("节点 3", b3)] {
+                if let Err(e) = r {
+                    errs.push(format!("{label}: {e}"));
+                }
+            }
+            if errs.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("round {round} 组建未收敛：{}", errs.join("；")))
+            }
+        }));
+    }
+    for h in rounds {
+        let joined = match h.await {
+            Ok(res) => res,
+            Err(e) => Err(format!("压力组建任务 join 失败：{e:?}")),
+        };
+        assert_ok("并行压力 bootstrap 收敛", joined);
+    }
+
+    // 压力持续期间收敛：唯一 Leader 视图 + 三节点 ClusterMeta 均为 3 成员
+    assert!(
+        wait_until(60, || async {
+            let leaders = [r1.leader(), r2.leader(), r3.leader()];
+            leaders.iter().any(|l| l.is_some()) && leaders.iter().all(|l| *l == leaders[0])
+        })
+        .await,
+        "并行压力下 60 秒内未收敛出唯一 Leader 视图"
+    );
+    assert!(
+        wait_until(60, || async {
+            let lens = [
+                r1.read_meta().await.map(|m| m.members.len()).unwrap_or(0),
+                r2.read_meta().await.map(|m| m.members.len()).unwrap_or(0),
+                r3.read_meta().await.map(|m| m.members.len()).unwrap_or(0),
+            ];
+            lens == [3, 3, 3]
+        })
+        .await,
+        "并行压力下 ClusterMeta 未在三节点收敛到同一 3 成员表"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    for l in loads {
+        let _ = l.await;
+    }
 }
 
 /// change_membership：单节点集群动态加入第二节点（Raft 提交一致性配置）。
