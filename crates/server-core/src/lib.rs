@@ -358,6 +358,8 @@ pub(crate) struct DomainServices {
     /// 本节点未装配，管理端点统一 404 兜底）。
     #[cfg(feature = "skill")]
     pub skill_svc: Option<Arc<skill::SkillAdminService>>,
+    /// 插件管理域服务（上传安装/启停/卸载级联；内部按 skill/mcp 装配挂点联动）。
+    pub plugin_svc: Arc<plugin::PluginService>,
     /// 会话互斥租约桥（HA H2）：与 AgentDeps.leases 同一实例的共享句柄——attended
     /// 恢复 worker 的 is_held 预检与 resume acquire 复用同一互斥出口（防重入门闩
     /// 单实例约束，评审 M-1）。
@@ -544,7 +546,7 @@ pub(crate) async fn build_domain_services(
     // kill switch（cfg.skill.enabled）单点——admin 服务（[`assemble_skill`]，含
     // 启动对账）与 capabilities 能力位同源判定；enabled=false 全零。**工具面装载
     // 移交 TeamToolsetSource 惰性按团队装配**（{root}/{team_id}/{slug}.md 物化
-    // 布局；bus 失效通道清缓存重装，见下方 team_toolsets 段）。
+    // 布局 `{team_dir}/{skill_uuid}/SKILL.md`；bus 失效通道清缓存重装，见下方 team_toolsets 段）。
     #[cfg(feature = "skill")]
     let (skill_svc, skill_caps_ready, skill_assembly) =
         match assemble_skill(&cfg.skill, &db, Some(bus.clone())).await {
@@ -594,6 +596,27 @@ pub(crate) async fn build_domain_services(
     });
     #[cfg(not(feature = "skill"))]
     let team_skill: Option<SkillTeamAssembly> = None;
+    // 插件管理域服务装配：复用同一 DB / bus / skill 管理面 / mcp 管理面与压缩包上限，
+    // 确保插件启停与卸载直接联动 skills 表、物化目录与 mcp_servers 表。
+    #[cfg(feature = "skill")]
+    let plugin_skill_admin = skill_svc.clone();
+    #[cfg(not(feature = "skill"))]
+    let plugin_skill_admin = None;
+    #[cfg(feature = "mcp")]
+    let plugin_mcp_admin = mcp_svc.clone();
+    #[cfg(not(feature = "mcp"))]
+    let plugin_mcp_admin = None;
+    let plugin_svc = Arc::new(
+        plugin::PluginService::new(db.as_ref().clone(), resolve_plugins_dir())
+            .with_skill_admin(plugin_skill_admin)
+            .with_mcp_admin(plugin_mcp_admin)
+            .with_bus(Some(bus.clone()))
+            .with_archive_sizes(
+                cfg.skill.max_archive_bytes,
+                cfg.skill.max_unpacked_bytes,
+                cfg.skill.max_archive_files,
+            ),
+    );
     let team_toolsets = Arc::new(
         TeamToolsetSource::new(
             tools_set.clone(),
@@ -779,6 +802,7 @@ pub(crate) async fn build_domain_services(
         artifacts,
         #[cfg(feature = "skill")]
         skill_svc,
+        plugin_svc,
         #[cfg(feature = "audit")]
         audit: audit_impl,
         #[cfg(feature = "audit")]
@@ -894,6 +918,7 @@ pub(crate) fn assemble_http_state(
         // 装配降级——端点统一 404 兜底，能力位经 skill_caps_ready 见域装配段）
         #[cfg(feature = "skill")]
         skill: ds.skill_svc.clone(),
+        plugin: Some(ds.plugin_svc.clone()),
         #[cfg(feature = "attachments")]
         artifacts: ds.artifacts.clone(),
         // 工具工作区根（后端联动批 4：产物抄送桥读文件锚——tool_workspace_root
@@ -2536,14 +2561,22 @@ impl agent::ToolsetSource for TeamToolsetSource {
             }
         }
         if let Some(skill_asm) = &self.skill {
-            match skill::build_skill_toolset(
-                &skill_asm.materialize_root,
-                team_id,
-                skill_asm.registry.clone(),
-                &skill_asm.section,
-            )
-            .await
-            {
+            // DB 启用行 UUID 白名单 + 精确 SKILL.md canonical 路径白名单双过滤：
+            // 孤儿/残留目录、.tmp/.old、assets/*.md 均不进索引，list_skills 与 DB 启用一致
+            let toolset_res = match skill_asm.admin.enabled_skill_ids(team_id).await {
+                Ok(ids) => {
+                    skill::build_skill_toolset_with_enabled(
+                        &skill_asm.materialize_root,
+                        team_id,
+                        &ids,
+                        skill_asm.registry.clone(),
+                        &skill_asm.section,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            match toolset_res {
                 Ok(Some(toolset)) => {
                     skill_prompt_chars = skill::build_skill_system_instruction(
                         None,
@@ -2577,6 +2610,14 @@ impl agent::ToolsetSource for TeamToolsetSource {
 /// run store（connect_run_store_for_profile solo 分支）/ cluster_setup::data_dir
 /// 同口径（`ADK_DATA_DIR` env / `./data`；cluster 多节点各自本地物化，DB 单源 +
 /// 启动对账收敛）。
+/// 插件独占存储根解析：`ADK_DATA_DIR`/`./data` 下的 `plugins/`（与运行时 data 根同基准）。
+fn resolve_plugins_dir() -> std::path::PathBuf {
+    let base = std::env::var("ADK_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("./data"));
+    base.join("plugins")
+}
+
 fn resolve_materialize_root(section: &config::SkillSection) -> std::path::PathBuf {
     section
         .materialize_dir

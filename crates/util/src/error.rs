@@ -15,7 +15,7 @@ impl ErrorCode {
     // 3000-3999 权限
     pub const PERMISSION_DENIED: i32 = 3001;
     pub const RESOURCE_NOT_FOUND: i32 = 3002;
-    // 4000-4999 业务（子段：4001-4099 会话 | 4100-4199 run | 4200-4299 审批 | 4300-4399 模型 | 4400-4499 MCP | 4500-4599 artifact | 4600-4699 audit | 4700-4799 组织；未列域按需追加并登记）
+    // 4000-4999 业务（子段：4001-4099 会话 | 4100-4199 run | 4200-4299 审批 | 4300-4399 模型 | 4400-4499 MCP | 4500-4599 artifact | 4600-4699 audit | 4700-4799 组织 | 4800-4899 压缩包安装；未列域按需追加并登记）
     pub const SESSION_NOT_FOUND: i32 = 4001;
     pub const SESSION_CONFLICT: i32 = 4002; // 单会话单活跃 run 冲突
     pub const RUN_NOT_ACTIVE: i32 = 4101;
@@ -39,6 +39,15 @@ impl ErrorCode {
     /// 租户名全局唯一（QA 补漏扫 D-2）：新建/改名撞占用即拒——同时封死「新建
     /// 第二台 default 抢保护锚」绕过面（BUILTIN_TENANT_NAME 名称锚闭环件）
     pub const TENANT_NAME_TAKEN: i32 = 4708;
+    // 4800-4899 压缩包安装子段（技能/插件 zip、tar.gz 上传安装；纯 REST 域不涉 SSE）
+    /// 压缩包超限（原始包超 max_archive_bytes 或解压后总字节超 max_unpacked_bytes / 文件数超限，防 zip bomb）——HTTP 413
+    pub const ARCHIVE_TOO_LARGE: i32 = 4801;
+    /// 压缩包格式/路径不安全（非 zip/gzip 伪装格式、.tar.xz、Zip Slip ../、绝对路径、盘符、符号链接/硬链接条目）——HTTP 400
+    pub const ARCHIVE_UNSAFE: i32 = 4802;
+    /// 包内容结构或清单无效（缺 SKILL.md、frontmatter 解析失败、缺 plugin.json 且无根技能、MCP 配置格式不兼容）——HTTP 400
+    pub const ARCHIVE_INVALID: i32 = 4803;
+    /// 同名冲突（团队内 slug / name 或 MCP slug 冲突且未开 replace=true）——HTTP 409
+    pub const ARCHIVE_CONFLICT: i32 = 4804;
     // 5000-5999 数据库
     pub const DB_CONSTRAINT: i32 = 5001;
     pub const DB_UNAVAILABLE: i32 = 5002;

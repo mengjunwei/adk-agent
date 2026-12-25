@@ -89,6 +89,14 @@ pub fn build_router_with_cluster(
 /// 路由注册公共段（layer 链前段）：全部端点 + cfg 门控路由 + fallback 覆盖。
 /// cfg 门控路由必须在 layer 之前追加（Router::layer 只作用于此前注册的路由）。
 fn build_routes(state: &AppState) -> axum::Router<AppState> {
+    // F-6：业务上限 + 充足 multipart 表单开销余量（16 MiB）。业务超限在 handler 内
+    // 卡 max_archive_bytes 返回 4801/413；顶破 body limit 的流式超限也由 handler 捕获后
+    // 统一映射 4801/413 JSON 信封（不漂成 axum 裸 413 或 400/1001）。
+    let archive_body_limit = state
+        .cfg
+        .skill
+        .max_archive_bytes
+        .saturating_add(16 * 1024 * 1024);
     let mut router = Router::new()
         .route("/api/health", get(routes::health::health))
         // 认证（login/refresh/pairing 无鉴权；logout/me 需 Bearer）
@@ -265,13 +273,19 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             "/api/tenants/{tenant_id}/directory-users",
             get(routes::tenant::search_users),
         )
+        // 插件列表/上传：上传限 max_archive_bytes + 2 MiB multipart 头余量（放宽默认 2MB
+        // 限制让 handler 层按压缩包大小上限给出标准错误码信封，不被 axum 裸 413 截断）
+        .route("/api/plugins", get(routes::plugins::list_aggregate))
         .route(
             "/api/teams/{team_id}/plugins",
-            get(routes::plugins::list).post(routes::plugins::upload),
+            get(routes::plugins::list)
+                .post(routes::plugins::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(archive_body_limit)),
         )
         .route(
             "/api/teams/{team_id}/plugins/upload",
-            post(routes::plugins::upload),
+            post(routes::plugins::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(archive_body_limit)),
         )
         .route(
             "/api/teams/{team_id}/plugins/{id}",
@@ -365,6 +379,11 @@ fn build_routes(state: &AppState) -> axum::Router<AppState> {
             .route(
                 "/api/teams/{team_id}/skills",
                 get(routes::skills::list).post(routes::skills::create),
+            )
+            .route(
+                "/api/teams/{team_id}/skills/upload",
+                post(routes::skills::upload_archive)
+                    .layer(axum::extract::DefaultBodyLimit::max(archive_body_limit)),
             )
             .route(
                 "/api/teams/{team_id}/skills/{id}",

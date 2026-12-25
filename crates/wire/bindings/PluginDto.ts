@@ -20,4 +20,12 @@ hasMcp: boolean,
 /**
  * manifest SHA256 hex（换包检测）
  */
-manifestDigest: string, installedAt: string, updatedAt: string, };
+manifestDigest: string, 
+/**
+ * 当前归属本插件的技能行数（DB 实时计数）
+ */
+skillsCount: number, 
+/**
+ * 当前归属本插件的 MCP server 行数（DB 实时计数）
+ */
+mcpCount: number, installedAt: string, updatedAt: string, };

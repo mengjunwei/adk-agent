@@ -45,6 +45,8 @@ pub struct Model {
     pub builtin: bool,
     /// 启停开关：禁用删物化文件、表行保留（管理面历史不丢）
     pub enabled: bool,
+    /// 来源插件 id（可空：非插件携带的技能/MCP 为 None；插件启停/卸载联动按此列定位，不设 FK 由域服务级联硬清）
+    pub plugin_id: Option<Uuid>,
     /// 所属团队（FK→teams，迁移建）——资源归属域，组织与权限基座 spec §2.2
     pub team_id: Uuid,
     /// 1 团队 / 2 私有（取值见 `crate::sessions::VISIBILITY_*`；资源默认团队可见）

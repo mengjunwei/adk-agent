@@ -7,7 +7,8 @@
 // 不物化（cortex 路线：原地读，env 不落库）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Modal, Select, Table, Tag, Upload } from 'antd';
+import { Alert, Button, Checkbox, Modal, Select, Table, Tag, Upload } from 'antd';
+import type { UploadFile } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { PluginDto } from '@/api/types';
@@ -19,6 +20,7 @@ import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
 import { LAST_RESOURCE_TEAM_KEY } from '@/pages/team/SkillsPage';
+import { ARCHIVE_ACCEPT, validateArchiveFile } from '@/pages/team/archiveUpload';
 
 /** 来源五格式中文标签（后端 source_format db_value） */
 const SOURCE_LABELS: Record<string, string> = {
@@ -27,6 +29,7 @@ const SOURCE_LABELS: Record<string, string> = {
   claude: 'Claude Code',
   cursor: 'Cursor',
   codebuddy: 'CodeBuddy',
+  skill: '单技能包',
 };
 
 export function PluginsPage() {
@@ -40,7 +43,9 @@ export function PluginsPage() {
   const multiTenant = (me?.tenants.length ?? 0) > 1;
   const teamNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.name ?? '—';
   const tenantNameOf = (id: string) => me?.teams.find((t) => t.id === id)?.tenantName ?? '—';
-  const canManage = (me?.teams.find((t) => t.id === currentTeam?.id)?.perms ?? []).includes('skill:manage');
+  const canManage = (me?.teams.find((t) => t.id === currentTeam?.id)?.perms ?? []).includes(
+    'skill:manage',
+  );
 
   const [plugins, setPlugins] = useState<PluginDto[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -51,6 +56,8 @@ export function PluginsPage() {
   const [installing, setInstalling] = useState(false);
   const [installTeamId, setInstallTeamId] = useState<string | undefined>(undefined);
   const [installFile, setInstallFile] = useState<File | null>(null);
+  const [installFileList, setInstallFileList] = useState<UploadFile[]>([]);
+  const [installReplace, setInstallReplace] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [viewing, setViewing] = useState<PluginDto | null>(null);
@@ -83,10 +90,7 @@ export function PluginsPage() {
     const rows = plugins ?? [];
     const k = keyword.trim().toLowerCase();
     return rows.filter((p) => {
-      if (
-        k &&
-        !`${p.displayName}\n${p.name}\n${p.description}`.toLowerCase().includes(k)
-      ) {
+      if (k && !`${p.displayName}\n${p.name}\n${p.description}`.toLowerCase().includes(k)) {
         return false;
       }
       if (statusFilter && !matchStatus(statusFilter, p.status === 1)) return false;
@@ -111,29 +115,45 @@ export function PluginsPage() {
       teams[0]?.id;
     setInstallTeamId(initial);
     setInstallFile(null);
+    setInstallFileList([]);
+    setInstallReplace(false);
     setDialogError(null);
     setInstalling(true);
   };
 
   const submitInstall = async () => {
+    if (uploading) return;
     const tid = installTeamId;
     if (!tid || !installFile) {
-      setDialogError('请选择插件包（tar.gz）与归属团队');
+      setDialogError('请选择插件压缩包（.zip / .tar.gz / .tgz）与归属团队');
+      return;
+    }
+    const localErr = validateArchiveFile(installFile);
+    if (localErr) {
+      setDialogError(localErr);
       return;
     }
     setUploading(true);
     setDialogError(null);
     try {
-      const outcome = await client.uploadPlugin(tid, installFile);
-      msg.success(`插件「${outcome.displayName || outcome.name}」已安装${outcome.skillsCount > 0 ? `（含 ${outcome.skillsCount} 个技能）` : ''}`);
+      const outcome = await client.uploadPlugin(tid, installFile, { replace: installReplace });
+      const mcpNum = outcome.mcpCount ?? 0;
+      msg.success(
+        `插件「${outcome.displayName || outcome.name}」${outcome.replaced ? '覆盖' : ''}安装成功：已安装 ${outcome.skillsCount} 个技能、${mcpNum} 个 MCP`,
+      );
       try {
         localStorage.setItem(LAST_RESOURCE_TEAM_KEY, tid);
       } catch {
         // 存储不可用忽略
       }
       setInstalling(false);
-      if (tid === currentTeam?.id) load();
+      setInstallFile(null);
+      setInstallFileList([]);
+      setInstallReplace(false);
+      // 上传后始终刷新列表（若当前页正看其他团队亦同步刷新一次）
+      load();
     } catch (e: unknown) {
+      // 后端 envelope.message 直透（同名冲突提示勾选覆盖安装、缺少 SKILL.md、Zip Slip、超限等）
       setDialogError(e instanceof Error ? e.message : '插件安装失败');
     } finally {
       setUploading(false);
@@ -141,7 +161,7 @@ export function PluginsPage() {
   };
 
   const toggleStatus = async (p: PluginDto) => {
-    const tid = currentTeam?.id;
+    const tid = p.teamId || currentTeam?.id;
     if (!tid || togglingId) return;
     setTogglingId(p.id);
     try {
@@ -157,8 +177,8 @@ export function PluginsPage() {
   };
 
   const confirmRemove = async () => {
-    const tid = currentTeam?.id;
     const target = removing;
+    const tid = target?.teamId || currentTeam?.id;
     if (!tid || !target) return;
     setRemoving_(true);
     try {
@@ -171,11 +191,6 @@ export function PluginsPage() {
     } finally {
       setRemoving_(false);
     }
-  };
-
-  const onPickFile = (info: { file: File }) => {
-    // antd Upload beforeUpload 返回 false 自管上传——此处只收文件
-    setInstallFile(info.file ?? null);
   };
 
   const columns: ColumnsType<PluginDto> = [
@@ -239,18 +254,15 @@ export function PluginsPage() {
       width: 80,
       align: 'center',
       key: 'status',
-      render: (_, p) =>
-        p.status === 1 ? (
-          <Tag color="success">启用</Tag>
-        ) : (
-          <Tag>停用</Tag>
-        ),
+      render: (_, p) => (p.status === 1 ? <Tag color="success">启用</Tag> : <Tag>停用</Tag>),
     },
     {
       title: '安装时间',
       width: 150,
       key: 'installedAt',
-      render: (_, p) => <span className="text-xs text-[var(--muted)]">{formatTime(p.installedAt)}</span>,
+      render: (_, p) => (
+        <span className="text-xs text-[var(--muted)]">{formatTime(p.installedAt)}</span>
+      ),
     },
     {
       title: '操作',
@@ -321,7 +333,10 @@ export function PluginsPage() {
                     pager.reset();
                   }}
                   placeholder="来源"
-                  options={Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label }))}
+                  options={Object.entries(SOURCE_LABELS).map(([value, label]) => ({
+                    value,
+                    label,
+                  }))}
                 />
               }
               resultCount={filtered.length}
@@ -359,7 +374,7 @@ export function PluginsPage() {
                     keyword || sourceFilter
                       ? '换个关键词或调整筛选条件试试'
                       : hasTeams
-                        ? '点击「安装插件」上传插件包（tar.gz ≤100MB，支持 Agent Plugins / Codex / Claude Code / Cursor / CodeBuddy 五格式）'
+                        ? '点击「安装插件」上传压缩包（.zip / .tar.gz / .tgz ≤50MB，支持多格式 manifest 与根级 SKILL.md）'
                         : '在顶部切换器选择租户与团队后管理插件'
                   }
                   action={
@@ -379,60 +394,105 @@ export function PluginsPage() {
         <Pager pager={pager} />
       </main>
 
-      {/* 安装弹窗：选文件+显式选团队（多团队显隐+记忆上次——GLOBALVIEW 共享键） */}
+      {/* 安装弹窗：点击/拖拽上传 zip/tar.gz/tgz + 显式选团队（单团队默认预填）+ replace 覆盖 */}
       <Modal
         open={installing}
-        title="安装插件"
+        title="上传插件压缩包"
+        okText="上传"
+        cancelText="取消"
         destroyOnHidden
         onCancel={() => {
+          if (uploading) return;
           setInstalling(false);
           setDialogError(null);
         }}
         footer={
-          <Button type="primary" loading={uploading} disabled={!installFile} onClick={() => void submitInstall()}>
-            上传
-          </Button>
+          <div className="flex justify-end gap-2">
+            <Button
+              disabled={uploading}
+              onClick={() => {
+                setInstalling(false);
+                setDialogError(null);
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              type="primary"
+              loading={uploading}
+              disabled={!installFile || !installTeamId}
+              onClick={() => void submitInstall()}
+            >
+              上传
+            </Button>
+          </div>
         }
       >
-        {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
-        <div className="mb-3">
-          <Upload
-            maxCount={1}
-            accept=".gz,.tar.gz,application/gzip"
-            beforeUpload={() => false}
-            onRemove={() => setInstallFile(null)}
-            customRequest={() => undefined}
-            onChange={(info) => onPickFile({ file: (info.fileList[0]?.originFileObj ?? null) as File })}
-          >
-            <Button>选择插件包（tar.gz，≤100MB）</Button>
-          </Upload>
-        </div>
-        <div className="mb-2 text-xs text-[var(--muted)]">
-          支持 Agent Plugins / Codex / Claude Code / Cursor / CodeBuddy 五格式（manifest 自动识别）。
-        </div>
-        {multiTeam ? (
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-[var(--muted)]">所属团队</span>
-            <Select
-              aria-label="所属团队"
-              className="min-w-52"
-              virtual={false}
-              value={installTeamId}
-              onChange={(v: string) => {
-                setInstallTeamId(v);
-                try {
-                  localStorage.setItem(LAST_RESOURCE_TEAM_KEY, v);
-                } catch {
-                  // 存储不可用忽略
-                }
-              }}
-              options={(me?.teams ?? []).map((t) => ({
-                value: t.id,
-                label: multiTeam && (me?.tenants.length ?? 0) > 1 ? `${t.tenantName} / ${t.name}` : t.name,
-              }))}
-            />
-          </div>
+        {dialogError ? (
+          <Alert type="error" showIcon message={dialogError} className="!mb-3" />
         ) : null}
+        <div className="mb-3 text-xs text-[var(--muted)]">
+          支持 .zip / .tar.gz / .tgz（≤50MB）；自动识别 plugin.json（Agent Plugins / Claude Code /
+          Codex / Cursor / CodeBuddy）或根级 SKILL.md，插件内技能与 MCP
+          将真实安装到所选团队（外部命令型 stdio MCP 需 mcp:manage 权限）。
+        </div>
+        <Upload.Dragger
+          accept={ARCHIVE_ACCEPT}
+          maxCount={1}
+          fileList={installFileList}
+          beforeUpload={(file) => {
+            const raw = file as unknown as File;
+            const err = validateArchiveFile(raw);
+            if (err) {
+              setDialogError(err);
+              setInstallFile(null);
+              setInstallFileList([]);
+              return Upload.LIST_IGNORE;
+            }
+            setDialogError(null);
+            setInstallFile(raw);
+            setInstallFileList([
+              { uid: file.uid, name: file.name, size: file.size, originFileObj: file },
+            ]);
+            return false;
+          }}
+          onRemove={() => {
+            setInstallFile(null);
+            setInstallFileList([]);
+          }}
+          customRequest={() => undefined}
+        >
+          <p className="ant-upload-text">点击选择或拖拽插件压缩包到此处</p>
+          <p className="ant-upload-hint text-xs">
+            支持 .zip、.tar.gz、.tgz（不支持 .tar.xz，单包 ≤50MB）
+          </p>
+        </Upload.Dragger>
+        <div className="mt-3">
+          <Checkbox checked={installReplace} onChange={(e) => setInstallReplace(e.target.checked)}>
+            覆盖安装同名插件（replace=true，同步替换其技能）
+          </Checkbox>
+        </div>
+        <div className="mt-3 flex items-center gap-2">
+          <span className="text-xs text-[var(--muted)]">所属团队</span>
+          <Select
+            aria-label="所属团队"
+            className="min-w-52"
+            virtual={false}
+            value={installTeamId}
+            onChange={(v: string) => {
+              setInstallTeamId(v);
+              try {
+                localStorage.setItem(LAST_RESOURCE_TEAM_KEY, v);
+              } catch {
+                // 存储不可用忽略
+              }
+            }}
+            options={(me?.teams ?? []).map((t) => ({
+              value: t.id,
+              label: multiTenant ? `${t.tenantName} / ${t.name}` : t.name,
+            }))}
+          />
+        </div>
       </Modal>
 
       {/* 详情查看弹窗（V1 元数据；技能/MCP 名单待后端 detail 扩展批） */}
@@ -440,9 +500,7 @@ export function PluginsPage() {
         open={viewing != null}
         title={`插件详情 — ${viewing?.displayName || viewing?.name || ''}`}
         destroyOnHidden
-        footer={
-          <Button onClick={() => setViewing(null)}>关闭</Button>
-        }
+        footer={<Button onClick={() => setViewing(null)}>关闭</Button>}
         onCancel={() => setViewing(null)}
       >
         {viewing ? (
@@ -465,8 +523,8 @@ export function PluginsPage() {
               {viewing.description || '—'}
             </div>
             <div>
-              <span className="text-[var(--muted)]">包含 MCP：</span>
-              {viewing.hasMcp ? '是' : '否'}
+              <span className="text-[var(--muted)]">装入技能 / MCP：</span>
+              {viewing.skillsCount ?? 0} 个技能、{viewing.mcpCount ?? 0} 个 MCP
             </div>
             <div className="break-all">
               <span className="text-[var(--muted)]">manifest 摘要：</span>
@@ -489,14 +547,20 @@ export function PluginsPage() {
         footer={
           <>
             <Button onClick={() => setRemoving(null)}>取消</Button>
-            <Button danger type="primary" loading={removingBusy} onClick={() => void confirmRemove()}>
+            <Button
+              danger
+              type="primary"
+              loading={removingBusy}
+              onClick={() => void confirmRemove()}
+            >
               确认卸载
             </Button>
           </>
         }
       >
         <p>
-          确定卸载插件「{removing?.displayName || removing?.name}」？其安装目录与元数据将一并删除，不可恢复。
+          确定卸载插件「{removing?.displayName || removing?.name}」？将硬删其携带技能、归属 MCP
+          与存储目录，不可恢复。
         </p>
       </Modal>
     </div>

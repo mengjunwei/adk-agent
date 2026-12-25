@@ -273,7 +273,7 @@ async fn e2e_install_activate_load_resource_guard() {
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
     assert!(
-        !svc.materialized_path(team, "guard-demo").exists(),
+        !svc.materialized_path(team, id).exists(),
         "禁用态安装不应写物化文件"
     );
 
@@ -281,7 +281,7 @@ async fn e2e_install_activate_load_resource_guard() {
     svc.set_enabled(tenant, id, true)
         .await
         .unwrap_or_else(|e| panic!("enable 失败: {e}"));
-    let path = svc.materialized_path(team, "guard-demo");
+    let path = svc.materialized_path(team, id);
     assert!(path.exists(), "启用后物化文件应存在：{}", path.display());
 
     // ③ build_skill_toolset（Task 5 装配形态）→ 三核心工具
@@ -430,7 +430,7 @@ async fn e2e_disable_removes_surface() {
     svc.set_enabled(tenant, id, false)
         .await
         .unwrap_or_else(|e| panic!("disable 失败: {e}"));
-    let path = svc.materialized_path(team, "temp-loader");
+    let path = svc.materialized_path(team, id);
     assert!(!path.exists(), "禁用后物化文件应删除：{}", path.display());
 
     // reconcile（计划链显式步骤：disable → reconcile → 重建）
@@ -476,7 +476,15 @@ async fn e2e_reconcile_converges_across_restart() {
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
 
     // 手删物化文件：模拟"另一节点写库、本节点未物化"（DB 单源 + 物化缓存漂移）
-    let path = svc.materialized_path(team, "conv-demo");
+    let conv_id = svc
+        .list(team)
+        .await
+        .unwrap_or_else(|e| panic!("list: {e}"))
+        .into_iter()
+        .find(|d| d.slug == "conv-demo")
+        .and_then(|d| Uuid::parse_str(&d.id).ok())
+        .unwrap_or_else(|| panic!("conv-demo row"));
+    let path = svc.materialized_path(team, conv_id);
     std::fs::remove_file(&path).unwrap_or_else(|e| panic!("手删物化文件失败: {e}"));
     assert!(!path.exists(), "前置：手删后文件应不存在");
 

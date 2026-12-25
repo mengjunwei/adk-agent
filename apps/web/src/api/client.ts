@@ -46,6 +46,27 @@ export type ApiSseOptions = {
   onEvent: (event: SseEvent) => void;
 };
 
+/** 插件压缩包安装回执（后端 /api/teams/{team_id}/plugins/upload data 载荷）。 */
+export type PluginInstallOutcome = {
+  id: string;
+  name: string;
+  version: string;
+  displayName: string;
+  sourceFormat: string;
+  skillsCount: number;
+  mcpCount: number;
+  hasMcp: boolean;
+  replaced?: boolean;
+  skills?: Array<{ id: string; slug: string; displayName: string }>;
+  mcpServers?: Array<{
+    id: string;
+    slug: string;
+    transport: number;
+    command?: string | null;
+    baseUrl?: string | null;
+  }>;
+};
+
 export type HttpFetchInit = RequestInit & {
   /** 请求体 JSON（自动序列化并补 Content-Type） */
   json?: unknown;
@@ -262,7 +283,10 @@ export class ApiClient {
   async upload(teamId: string, file: File): Promise<UploadAck> {
     const form = new FormData();
     form.append('file', file, file.name);
-    return this.httpFetch<UploadAck>(`/api/teams/${teamId}/uploads`, { method: 'POST', body: form });
+    return this.httpFetch<UploadAck>(`/api/teams/${teamId}/uploads`, {
+      method: 'POST',
+      body: form,
+    });
   }
 
   /**
@@ -323,9 +347,12 @@ export class ApiClient {
    * 直接加入，否则建号（adminPassword 必填）。省略 admin 时建"裸"租户（管理员后续
    * 经成员端点指派）——页面当前只暴露 name。
    */
-  createTenant(
-    body: { name: string; adminUsername?: string; adminPassword?: string; adminDisplayName?: string },
-  ): Promise<{ id: string; name: string }> {
+  createTenant(body: {
+    name: string;
+    adminUsername?: string;
+    adminPassword?: string;
+    adminDisplayName?: string;
+  }): Promise<{ id: string; name: string }> {
     return this.httpFetch('/api/platform/tenants', { json: body });
   }
 
@@ -351,7 +378,11 @@ export class ApiClient {
   }
 
   /** 建号（users 全局语义；口令至少 8 位）。 */
-  createAccount(body: { username: string; password: string; displayName?: string }): Promise<{ id: string }> {
+  createAccount(body: {
+    username: string;
+    password: string;
+    displayName?: string;
+  }): Promise<{ id: string }> {
     return this.httpFetch('/api/platform/users', { json: body });
   }
 
@@ -381,8 +412,15 @@ export class ApiClient {
     return this.httpFetch(`/api/tenants/${tenantId}/teams`, { json: { name } });
   }
 
-  updateTeam(tenantId: string, teamId: string, patch: { name?: string; archived?: boolean }): Promise<void> {
-    return this.httpFetch(`/api/tenants/${tenantId}/teams/${teamId}`, { method: 'PATCH', json: patch });
+  updateTeam(
+    tenantId: string,
+    teamId: string,
+    patch: { name?: string; archived?: boolean },
+  ): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/teams/${teamId}`, {
+      method: 'PATCH',
+      json: patch,
+    });
   }
 
   /** 租户成员派生视图（RBAC 精简）：各团队成员并集 + 行内来源团队标注——一人多团队
@@ -406,7 +444,10 @@ export class ApiClient {
   }
 
   deleteShellRule(tenantId: string, id: string): Promise<void> {
-    return this.httpFetch(`/api/tenants/${tenantId}/shell-rules/${id}`, { method: 'DELETE', json: {} });
+    return this.httpFetch(`/api/tenants/${tenantId}/shell-rules/${id}`, {
+      method: 'DELETE',
+      json: {},
+    });
   }
 
   listApprovalRules(tenantId: string): Promise<ApprovalRuleRow[]> {
@@ -416,13 +457,23 @@ export class ApiClient {
   /** 新建审批规则（scope：0 用户级 / 1 会话级）。 */
   createApprovalRule(
     tenantId: string,
-    body: { scope: number; sessionId?: string; tool?: string; prefix?: string; enabled?: boolean; teamId?: string },
+    body: {
+      scope: number;
+      sessionId?: string;
+      tool?: string;
+      prefix?: string;
+      enabled?: boolean;
+      teamId?: string;
+    },
   ): Promise<void> {
     return this.httpFetch(`/api/tenants/${tenantId}/approval-rules`, { json: body });
   }
 
   deleteApprovalRule(tenantId: string, id: string): Promise<void> {
-    return this.httpFetch(`/api/tenants/${tenantId}/approval-rules/${id}`, { method: 'DELETE', json: {} });
+    return this.httpFetch(`/api/tenants/${tenantId}/approval-rules/${id}`, {
+      method: 'DELETE',
+      json: {},
+    });
   }
 
   // ---- 计划任务域（三缺页笔3；门控 scheduler:manage；id 为自由 String）----
@@ -457,7 +508,10 @@ export class ApiClient {
   }
 
   deleteSchedule(tenantId: string, id: string): Promise<void> {
-    return this.httpFetch(`/api/tenants/${tenantId}/schedules/${id}`, { method: 'DELETE', json: {} });
+    return this.httpFetch(`/api/tenants/${tenantId}/schedules/${id}`, {
+      method: 'DELETE',
+      json: {},
+    });
   }
 
   /** 全平台用户目录搜索（W-NEW-11 邀请一步化 UI 闭环：租户管理员搜全局新账号
@@ -503,13 +557,23 @@ export class ApiClient {
   }
 
   /** 角色更新（名称/权限集，扁平 perms）。 */
-  updateRole(tenantId: string, roleId: string, patch: { name?: string; perms?: string[] }): Promise<void> {
-    return this.httpFetch(`/api/tenants/${tenantId}/roles/${roleId}`, { method: 'PATCH', json: patch });
+  updateRole(
+    tenantId: string,
+    roleId: string,
+    patch: { name?: string; perms?: string[] },
+  ): Promise<void> {
+    return this.httpFetch(`/api/tenants/${tenantId}/roles/${roleId}`, {
+      method: 'PATCH',
+      json: patch,
+    });
   }
 
   /** 删角色：内置 4702、被成员引用 4703。 */
   deleteRole(tenantId: string, roleId: string): Promise<void> {
-    return this.httpFetch(`/api/tenants/${tenantId}/roles/${roleId}`, { method: 'DELETE', json: {} });
+    return this.httpFetch(`/api/tenants/${tenantId}/roles/${roleId}`, {
+      method: 'DELETE',
+      json: {},
+    });
   }
 
   /** 权限码树（登录即可读）；PermItemDto 含 parentId/可空 scope（C1 对齐版）。 */
@@ -563,12 +627,21 @@ export class ApiClient {
     return this.httpFetch(`/api/teams/${teamId}/plugins`);
   }
 
-  /** 安装插件（multipart file=tar.gz ≤100MB；FormData 不手动设 Content-Type——
-   * boundary 由浏览器生成，同 upload 惯例）。回执含 skillsCount 元数据。 */
-  uploadPlugin(teamId: string, file: File): Promise<{ id: string; name: string; displayName: string; sourceFormat: string; skillsCount: number; hasMcp: boolean }> {
+  /** 安装插件（multipart file=zip/tar.gz/tgz ≤50MB；FormData 不手动设 Content-Type——
+   * boundary 由浏览器生成，同 upload 惯例）。回执含装入技能数与 MCP 数及名单摘要。 */
+  uploadPlugin(
+    teamId: string,
+    file: File,
+    opts?: { replace?: boolean },
+  ): Promise<PluginInstallOutcome> {
     const form = new FormData();
     form.append('file', file, file.name);
-    return this.httpFetch(`/api/teams/${teamId}/plugins/upload`, { method: 'POST', body: form });
+    const replace = opts?.replace ?? false;
+    form.append('replace', replace ? 'true' : 'false');
+    return this.httpFetch(
+      `/api/teams/${teamId}/plugins/upload?replace=${replace ? 'true' : 'false'}`,
+      { method: 'POST', body: form },
+    );
   }
 
   /** 插件详情（元数据；技能/MCP 名单后端 detail 未展开，V1 弹窗显元数据）。 */
@@ -578,7 +651,10 @@ export class ApiClient {
 
   /** 启停（body 字段名 enabled；回执 {status: 1|0}）。 */
   setPluginStatus(teamId: string, id: string, enabled: boolean): Promise<{ status: number }> {
-    return this.httpFetch(`/api/teams/${teamId}/plugins/${id}`, { method: 'PATCH', json: { enabled } });
+    return this.httpFetch(`/api/teams/${teamId}/plugins/${id}`, {
+      method: 'PATCH',
+      json: { enabled },
+    });
   }
 
   /** 卸载（目录+元数据行）。 */
@@ -590,6 +666,30 @@ export class ApiClient {
    * TEAM∨own∨团队manage∨grant；返回 {items}，DTO 行内 teamId 承载归属） */
   async listAllSkills(): Promise<SkillDto[]> {
     const page = await this.httpFetch<{ items: SkillDto[] }>('/api/skills');
+    return page.items ?? [];
+  }
+
+  /** 上传技能压缩包安装（multipart file=.zip/.tar.gz/.tgz；不手动设 Content-Type）。
+   * replace=true 时覆盖同团队内同 slug 的技能；冲突未开 replace 抛 409 ApiError（envelope.message）。 */
+  uploadSkillArchive(
+    teamId: string,
+    file: File,
+    opts?: { replace?: boolean; displayName?: string },
+  ): Promise<SkillDto> {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    const replace = opts?.replace ?? false;
+    form.append('replace', replace ? 'true' : 'false');
+    if (opts?.displayName?.trim()) form.append('displayName', opts.displayName.trim());
+    return this.httpFetch(
+      `/api/teams/${teamId}/skills/upload?replace=${replace ? 'true' : 'false'}`,
+      { method: 'POST', body: form },
+    );
+  }
+
+  /** GLOBALVIEW 聚合插件清单（GET /api/plugins——成员团队集内有 skill:manage 的团队；行内带 teamId）。 */
+  async listAllPlugins(): Promise<PluginDto[]> {
+    const page = await this.httpFetch<{ items: PluginDto[] }>('/api/plugins');
     return page.items ?? [];
   }
 
@@ -651,7 +751,10 @@ export class ApiClient {
       enabled?: boolean;
     },
   ): Promise<void> {
-    return this.httpFetch(`/api/teams/${teamId}/mcp-servers/${id}`, { method: 'PATCH', json: patch });
+    return this.httpFetch(`/api/teams/${teamId}/mcp-servers/${id}`, {
+      method: 'PATCH',
+      json: patch,
+    });
   }
 
   deleteMcpServer(teamId: string, id: string): Promise<void> {
@@ -726,7 +829,13 @@ export class ApiClient {
   updateProvider(
     teamId: string,
     id: string,
-    patch: { name?: string; protocol?: number; baseUrl?: string; apiKey?: string; enabled?: boolean },
+    patch: {
+      name?: string;
+      protocol?: number;
+      baseUrl?: string;
+      apiKey?: string;
+      enabled?: boolean;
+    },
   ): Promise<void> {
     return this.httpFetch(`/api/teams/${teamId}/providers/${id}`, { method: 'PATCH', json: patch });
   }
@@ -738,7 +847,9 @@ export class ApiClient {
   /** GLOBALVIEW 一期：跨团队聚合会话列表（GET /api/sessions——用户团队集 ×
    * 行级可见性三臂；before/limit 游标契约同团队款；DTO=SessionDto，teamId 随行） */
   listAllSessions(before: string, limit: number): Promise<Page<SessionDto>> {
-    const q = before ? `?before=${encodeURIComponent(before)}&limit=${limit}` : `?before=&limit=${limit}`;
+    const q = before
+      ? `?before=${encodeURIComponent(before)}&limit=${limit}`
+      : `?before=&limit=${limit}`;
     return this.httpFetch(`/api/sessions${q}`);
   }
 
@@ -748,7 +859,7 @@ export class ApiClient {
     return this.httpFetch(`/api/projects`);
   }
 
-    /** 供应商绑定会话清单（QA-DEF-P2-09 删除影响面——契约提案：
+  /** 供应商绑定会话清单（QA-DEF-P2-09 删除影响面——契约提案：
    * GET /api/teams/:teamId/providers/:id/bound-sessions →
    * Array<{ id, title, lastActiveAt }>，按团队 + provider 可见性过滤（Backend 实现口径）。 */
   listProviderBoundSessions(

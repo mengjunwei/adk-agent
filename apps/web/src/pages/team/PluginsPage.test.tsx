@@ -78,6 +78,8 @@ const PLUGINS = [
     status: 1,
     ownerUserId: 'u-1',
     hasMcp: true,
+    skillsCount: 2,
+    mcpCount: 1,
     manifestDigest: 'aa'.repeat(32),
     installedAt: '2026-12-19T08:00:00Z',
     updatedAt: '2026-12-19T08:00:00Z',
@@ -147,46 +149,58 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
     const sourceSel = () =>
       document.querySelector('[aria-label="按来源筛选"] .ant-select-selector') as HTMLElement;
     fireEvent.mouseDown(sourceSel());
-    await userEvent.click(await screen.findByText('Codex', { selector: '.ant-select-item-option-content' }));
+    await userEvent.click(
+      await screen.findByText('Codex', { selector: '.ant-select-item-option-content' }),
+    );
     expect(screen.getByText('部署包')).toBeInTheDocument();
     expect(screen.queryByText('评审专家')).not.toBeInTheDocument();
     // 状态筛选启用 → 空（部署包是停用）
     const statusSel = () =>
       document.querySelector('[aria-label="按状态筛选"] .ant-select-selector') as HTMLElement;
     fireEvent.mouseDown(statusSel());
-    await userEvent.click(await screen.findByText('启用', { selector: '.ant-select-item-option-content' }));
+    await userEvent.click(
+      await screen.findByText('启用', { selector: '.ant-select-item-option-content' }),
+    );
     expect(screen.getByText('没有匹配的插件')).toBeInTheDocument();
   });
 
-  it('安装流：选文件+上传 FormData 断言+成功 toast', async () => {
+  it('安装流：选 zip 包+单团队默认预填选择器+覆盖勾选+成功摘要 toast 与自动刷新', async () => {
     await setupMe(makeMeFixture({ teamPerms: PERMS }));
     const uploadPlugin = vi.fn().mockResolvedValue({
       id: 'pl-new',
       name: 'new-pack',
       displayName: '新插件',
+      version: '1.0.0',
       sourceFormat: 'claude',
       skillsCount: 3,
-      hasMcp: false,
+      mcpCount: 2,
+      hasMcp: true,
+      replaced: true,
     });
-    renderPage(
-      makeClient({ listPlugins: vi.fn().mockResolvedValue([]), uploadPlugin }),
-    );
+    const listPlugins = vi.fn().mockResolvedValue([]);
+    renderPage(makeClient({ listPlugins, uploadPlugin }));
     await userEvent.click(screen.getAllByRole('button', { name: '安装插件' })[0]!);
-    // 选文件（antd Upload beforeUpload false 自管——input[type=file] 注入 files）
-    const file = new File([new Uint8Array([1, 2, 3])], 'plugin.tar.gz', { type: 'application/gzip' });
+    const file = new File([new Uint8Array([1, 2, 3])], 'plugin.zip', { type: 'application/zip' });
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
     expect(input).not.toBeNull();
     Object.defineProperty(input, 'files', { value: [file] });
     fireEvent.change(input);
-    await waitFor(() => expect(screen.getByText('plugin.tar.gz')).toBeInTheDocument());
-    // 单团队：团队选择器隐藏（零负担）
-    expect(screen.queryByLabelText('所属团队')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText('plugin.zip')).toBeInTheDocument());
+    // 单团队：团队选择器仍显示且默认预填当前团队 tm-1
+    expect(screen.getAllByLabelText('所属团队').length).toBeGreaterThan(0);
+    await userEvent.click(screen.getByRole('checkbox', { name: /覆盖安装/ }));
     await userEvent.click(screen.getByRole('button', { name: '上传' }));
     await waitFor(() => expect(uploadPlugin).toHaveBeenCalledTimes(1));
-    const [tid, sent] = uploadPlugin.mock.calls[0] as unknown as [string, File];
+    const [tid, sent, opts] = uploadPlugin.mock.calls[0] as unknown as [
+      string,
+      File,
+      { replace: boolean },
+    ];
     expect(tid).toBe('tm-1');
-    expect(sent.name).toBe('plugin.tar.gz');
-    expect(await screen.findByText(/已安装（含 3 个技能）/)).toBeInTheDocument();
+    expect(sent.name).toBe('plugin.zip');
+    expect(opts).toEqual({ replace: true });
+    expect(await screen.findByText(/已安装 3 个技能、2 个 MCP/)).toBeInTheDocument();
+    await waitFor(() => expect(listPlugins.mock.calls.length).toBeGreaterThanOrEqual(2));
   });
 
   it('启停：行「停用」钮 PATCH body {enabled:false}', async () => {
@@ -205,7 +219,7 @@ describe('PluginsPage（插件管理 · W-NEW-13 批 1 管理面）', () => {
     renderPage(makeClient({ listPlugins: vi.fn().mockResolvedValue(PLUGINS), deletePlugin }));
     await waitFor(() => expect(screen.getByText('评审专家')).toBeInTheDocument());
     await clickWhenReady(() => screen.getAllByRole('button', { name: '卸载' })[0]!);
-    expect(screen.getByText(/其安装目录与元数据将一并删除/)).toBeInTheDocument();
+    expect(screen.getByText(/将硬删其携带技能、归属 MCP 与存储目录/)).toBeInTheDocument();
     await clickWhenReady(() => screen.getByRole('button', { name: '确认卸载' }));
     await waitFor(() => expect(deletePlugin).toHaveBeenCalledWith('tm-1', 'pl-1'));
   });

@@ -5,13 +5,17 @@
  * GET `/api/skills/{id}/content` 专用回读；映射函数落 skill crate（admin.rs
  * `to_dto`——wire 保持纯协议 crate，subagent P3 同款裁决）。
  */
-export type SkillDto = { id: string, teamId: string, 
+export type SkillDto = { id: string, 
+/**
+ * 归属团队（QA-DEF-P3-GLOBALVIEW 二期聚合面，同 ProviderDto 口径）
+ */
+teamId: string, 
 /**
  * frontmatter name（[a-z0-9-]{1,64}——框架校验即路径安全边界）
  */
 slug: string, 
 /**
- * 显示名（中文名称批：创建必填，列表主列展示，建议中文；存量回填=slug）
+ * 显示名（中文名称批：列表主列展示，创建必填；存量回填=slug）
  */
 displayName: string, 
 /**
@@ -35,9 +39,13 @@ triggerOnly: boolean,
  */
 builtin: boolean, 
 /**
- * 启停：禁用删物化文件、表行保留
+ * 启停：禁用删物化目录、表行保留
  */
 enabled: boolean, 
+/**
+ * 来源插件 id（可空：仅插件携带安装的技能非空，跟随插件启停与卸载联动）
+ */
+pluginId: string | null, 
 /**
  * 时间一律 RFC3339 字符串（wire 既有口径）
  */

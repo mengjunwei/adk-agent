@@ -16,6 +16,9 @@ pub fn status_of(code: i32) -> StatusCode {
         3001 => StatusCode::FORBIDDEN,
         3002 => StatusCode::NOT_FOUND,
         4002 => StatusCode::CONFLICT,
+        // 压缩包安装段：4801 大小/解压上限 → 413；4804 同名冲突 → 409（须置于 4000..=4999 宽匹配前）
+        4801 => StatusCode::PAYLOAD_TOO_LARGE,
+        4804 => StatusCode::CONFLICT,
         // 4401 必须置于业务段 4000..=4999 之前，否则被吞为 400（brief 原顺序不可达，已修正）
         4401 => StatusCode::BAD_GATEWAY,
         4000..=4999 => StatusCode::BAD_REQUEST,

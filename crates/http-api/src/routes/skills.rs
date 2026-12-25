@@ -289,3 +289,50 @@ pub async fn get_content(
         Err(e) => error_response(e, &new_trace_id()),
     }
 }
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUploadQuery {
+    #[serde(default)]
+    pub replace: Option<bool>,
+}
+
+/// POST /api/teams/{team_id}/skills/upload —— 技能压缩包上传安装（zip / tar.gz / tgz）。
+/// multipart 字段 `file`（必传），`replace`（"true"/"1"，或 query `?replace=true`），
+/// 可选 `displayName`。冲突未开 replace 返回 409 + code 4804 明确冲突文案；
+/// 缺 SKILL.md / 格式伪装 / Zip Slip / 超限返回对应压缩包段错误码信封。
+/// 权限：`skill:manage`（与 create 同码，team_id 来自路径团队，审计作用域自动登记）。
+pub async fn upload_archive(
+    State(state): State<AppState>,
+    ctx: TeamCtx,
+    axum::extract::Query(q): axum::extract::Query<SkillUploadQuery>,
+    mut multipart: axum::extract::Multipart,
+) -> Response {
+    if let Err(resp) = ctx.require(authz::perms::SKILL_MANAGE) {
+        return resp;
+    }
+    let Some(svc) = svc(&state) else {
+        return error_response(util::AppError::NotFound, &new_trace_id());
+    };
+    let max_archive = state.cfg.skill.max_archive_bytes;
+    let fields = match crate::routes::read_archive_multipart(&mut multipart, max_archive).await {
+        Ok(f) => f,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    let replace = q.replace.unwrap_or(fields.replace);
+    match svc
+        .install_archive(skill::SkillArchiveInstall {
+            tenant_id: ctx.tenant_id,
+            team_id: ctx.team_id,
+            owner_user_id: ctx.principal.user_id,
+            filename: fields.filename,
+            bytes: fields.bytes,
+            display_name: fields.display_name,
+            replace,
+        })
+        .await
+    {
+        Ok(dto) => ok_json(serde_json::json!(dto)),
+        Err(e) => error_response(e, &new_trace_id()),
+    }
+}

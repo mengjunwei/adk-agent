@@ -18,6 +18,7 @@ fn dto() -> SkillDto {
         trigger_only: true,
         builtin: false,
         enabled: true,
+        plugin_id: None,
         created_at: "2026-12-06T00:00:00Z".into(),
         updated_at: "2026-12-06T00:01:00Z".into(),
     }

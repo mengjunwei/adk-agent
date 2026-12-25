@@ -39,9 +39,13 @@ triggerOnly: boolean,
  */
 builtin: boolean, 
 /**
- * 启停：禁用删物化文件、表行保留
+ * 启停：禁用删物化目录、表行保留
  */
 enabled: boolean, 
+/**
+ * 来源插件 id（可空：仅插件携带安装的技能非空，跟随插件启停与卸载联动）
+ */
+pluginId: string | null, 
 /**
  * 时间一律 RFC3339 字符串（wire 既有口径）
  */

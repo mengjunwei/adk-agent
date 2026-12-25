@@ -42,7 +42,7 @@ kv-core.workspace = true
 kv-memory = { workspace = true, optional = true }
 bus.workspace = true
 wire.workspace = true
-plugin = { path = "../plugin" }
+plugin.workspace = true
 authn.workspace = true
 authz.workspace = true
 session.workspace = true
@@ -80,6 +80,7 @@ cluster = { workspace = true, optional = true }  # routing.rs（feature "cluster
 kv-redis = { workspace = true, optional = true }  # KvHealthProbe（总线降级判定，随 cluster 开启）
 
 [dev-dependencies]
+zip.workspace = true
 tar.workspace = true
 flate2.workspace = true
 # 自引用开启 test-support：minimal_state 夹具仅测试期编译（db-core 同款惯例）；

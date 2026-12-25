@@ -397,6 +397,12 @@ pub struct SkillSection {
     /// load_skill_resource 资源字符上限（透传 SkillToolsetConfig.max_resource_chars）。
     /// 默认 16_000（与框架默认一致）；允许区间 [1_000, 262_144]。
     pub max_resource_chars: usize,
+    /// 上传压缩包原始大小上限（默认 50 MiB；multipart body limit 同步按此 + 头部余量放宽）。
+    pub max_archive_bytes: usize,
+    /// 解压后累计字节上限（默认 200 MiB，防 zip bomb）。
+    pub max_unpacked_bytes: usize,
+    /// 压缩包内文件条目数上限（默认 4096）。
+    pub max_archive_files: usize,
 }
 
 impl Default for SkillSection {
@@ -409,6 +415,9 @@ impl Default for SkillSection {
             max_active_skills: 8,
             max_instruction_chars: 40_000,
             max_resource_chars: 16_000,
+            max_archive_bytes: 50 * 1024 * 1024,
+            max_unpacked_bytes: 200 * 1024 * 1024,
+            max_archive_files: 4096,
         }
     }
 }
@@ -451,6 +460,25 @@ impl SkillSection {
             return Err(AppError::Invalid(format!(
                 "[skill] max_resource_chars 必须在 {MIN_CHARS}..={MAX_CHARS} 字符内，实际 {}",
                 self.max_resource_chars
+            )));
+        }
+        const ONE_MIB: usize = 1024 * 1024;
+        if !(ONE_MIB..=512 * ONE_MIB).contains(&self.max_archive_bytes) {
+            return Err(AppError::Invalid(format!(
+                "[skill] max_archive_bytes 必须在 1..=512 MiB 内，实际 {}",
+                self.max_archive_bytes
+            )));
+        }
+        if !(ONE_MIB..=4 * 1024 * ONE_MIB).contains(&self.max_unpacked_bytes) {
+            return Err(AppError::Invalid(format!(
+                "[skill] max_unpacked_bytes 必须在 1..=4096 MiB 内，实际 {}",
+                self.max_unpacked_bytes
+            )));
+        }
+        if !(1..=100_000).contains(&self.max_archive_files) {
+            return Err(AppError::Invalid(format!(
+                "[skill] max_archive_files 必须在 1..=100000 内，实际 {}",
+                self.max_archive_files
             )));
         }
         Ok(())
