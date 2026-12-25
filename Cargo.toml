@@ -5,7 +5,7 @@ default-members = ["bins/server", "apps/desktop/src-tauri"] # 裸 cargo build/te
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.95" # adk-rust 3.0.0 要求 ≥1.95（镜像 Cargo.toml:142）
+rust-version = "1.95" # adk-rust 3.1.0 要求 ≥1.95（镜像 Cargo.toml:142）
 publish = false
 license = "Apache-2.0"
 
@@ -96,27 +96,27 @@ glob = "0.3"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # 外部依赖（adk-rust 框架，D8；default-features=false 精确裁剪）
-adk-core = { version = "3.0.0", default-features = false }
-adk-model = { version = "3.0.0", default-features = false, features = ["openai", "anthropic"] }
-adk-agent = { version = "3.0.0", default-features = false }
-adk-eval = "3.0.0"  # TraceAnalyzer：LoopGuard 循环判定（工具调用冗余/重复识别，轻量无重依赖）
-adk-browser = "3.0.0"  # WebDriver 真浏览器工具集（thirtyfour 驱动 Chrome——JS 壳/SPA/反爬页的升级通道）
-adk-runner = { version = "3.0.0", default-features = false, features = ["context-compaction"] }
-adk-session = { version = "3.0.0", default-features = false, features = ["sqlite"] } # sqlite run store（DurableRunStore/ScheduleStore 后端）
+adk-core = { version = "3.1.0", default-features = false }
+adk-model = { version = "3.1.0", default-features = false, features = ["openai", "anthropic"] }
+adk-agent = { version = "3.1.0", default-features = false }
+adk-eval = "3.1.0"  # TraceAnalyzer：LoopGuard 循环判定（工具调用冗余/重复识别，轻量无重依赖）
+adk-browser = "3.1.0"  # WebDriver 真浏览器工具集（thirtyfour 驱动 Chrome——JS 壳/SPA/反爬页的升级通道）
+adk-runner = { version = "3.1.0", default-features = false, features = ["context-compaction"] }
+adk-session = { version = "3.1.0", default-features = false, features = ["sqlite"] } # sqlite run store（DurableRunStore/ScheduleStore 后端）
 # 记忆域双后端并存编译（[memory] 配置驱动择一装配）：sqlite-memory=单机 FTS5 关键词；
 # database-memory=集群 PG（自带 tsvector 关键词回落——V1 纯关键词不接 EmbeddingProvider，
 # pgvector 扩展仅建表 schema 需要，检索不走向量）；向量语义检索留后续批次
-adk-memory = { version = "3.0.0", default-features = false, features = ["sqlite-memory", "database-memory"] }
-adk-tool = { version = "3.0.0", default-features = false, features = ["mcp", "http-transport"] }
+adk-memory = { version = "3.1.0", default-features = false, features = ["sqlite-memory", "database-memory"] }
+adk-tool = { version = "3.1.0", default-features = false, features = ["mcp", "http-transport"] }
 # skill 内核积木（二期 skill P2；agentskills.io 规范全集：目录发现/frontmatter 解析/
 # 内容 hash 索引/加权选择/SkillToolset 渐进披露工具集；progressive-disclosure 提供
-# 工具集面；vertex-skill-registry 云绑定不开。adk-plugin 3.0.0 经其硬依赖传递进树，
+# 工具集面；vertex-skill-registry 云绑定不开。adk-plugin 3.1.0 经其硬依赖传递进树，
 # 平台代码零直接依赖）
-adk-skill = { version = "3.0.0", default-features = false, features = ["progressive-disclosure"] }
+adk-skill = { version = "3.1.0", default-features = false, features = ["progressive-disclosure"] }
 # 沙箱执行层委托（P0 best-practices 附录 B 决议）：process=ProcessBackend 子进程执行、
 # process-tree=Windows Job Object/Unix 进程组树收束、sandbox-native=三平台 OS enforcer
 # （Seatbelt/bubblewrap/restricted-token，按 target 只编译本平台分支，Windows 可编译）
-adk-sandbox = { version = "3.0.0", features = ["process", "process-tree", "sandbox-native"] }
+adk-sandbox = { version = "3.1.0", features = ["process", "process-tree", "sandbox-native"] }
 # 内部 crate（L2.5 board 域，二期 board P4）
 board = { path = "crates/board" }
 # 外部依赖（服务端域新增，计划 4；reqwest/futures/sha2/tokio-stream/bytes 沿用上方既有声明）

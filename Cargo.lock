@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "adk-agent"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19fbe3fc17cbeadc3b244220d626d8a4b96c69e17275af17afcbd0dba65b8657"
+checksum = "8926400b6e2ae0436aaae58e4707fd61e62cb9a6f24e175b719431d57fcb21b0"
 dependencies = [
  "adk-core",
  "adk-telemetry",
@@ -26,9 +26,9 @@ dependencies = [
 
 [[package]]
 name = "adk-anthropic"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c60ebd1ad2f13ed6622baa4b10afd1f85e49dc835f0f0e9c1004c96aa93135e4"
+checksum = "d14829c2a93d70cbafe6c00cb5d41e493ae3899c940fe386c85b847b7c9a65d0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -49,9 +49,9 @@ dependencies = [
 
 [[package]]
 name = "adk-browser"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4103aaf3a54401e15c2bed6990f7c6a3e8b1aec4262d4228800e8bb961816646"
+checksum = "b0586d1971b6385b128754d6b60ada7c8a23c31e4a73096e0e937cbf9aa98fd1"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -67,9 +67,9 @@ dependencies = [
 
 [[package]]
 name = "adk-core"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a0e6f02fa2402231c31edbd492fa72b124948d2e1030751cf19f2ce79ada932"
+checksum = "11e27cb1fcac5c51ce3bc3d12d758bced394187bdcfbcf41ff4af8f495de90ea"
 dependencies = [
  "async-trait",
  "chrono",
@@ -100,9 +100,9 @@ dependencies = [
 
 [[package]]
 name = "adk-eval"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87fda7637b4f29afe5d4f19636e024249aac66609269b4a4235f9c41eab53320"
+checksum = "1982e0c28d5366b22cd20625b9ad32d6430c1222078a1bf3ca8ac63aa12cc7ae"
 dependencies = [
  "adk-core",
  "adk-model",
@@ -123,9 +123,9 @@ dependencies = [
 
 [[package]]
 name = "adk-memory"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a48e0efe30d3eaa848938da239be06f7e40d2c299b7f5882864f12adb57a0a3"
+checksum = "772259c8deb02992d2754cfd37dfaf165084808410d6699b9e32022c6d933d25"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -141,9 +141,9 @@ dependencies = [
 
 [[package]]
 name = "adk-model"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5465436843690159c42dbd357d3decb3f4aab24d629e8bde1680d17c5a195946"
+checksum = "261276563537bdeba920141b06a67f0d149bc619b2b9d7c3b94813ed49235e84"
 dependencies = [
  "adk-anthropic",
  "adk-core",
@@ -166,9 +166,9 @@ dependencies = [
 
 [[package]]
 name = "adk-plugin"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1cdb53763e1b70397e1d936d04e681df0d10045ffb32e9d181ab06ac40233bb"
+checksum = "a0b19f85177e645a83666ea151f1a6e2ae4114e504f9d8b8d48e0563780bd70c"
 dependencies = [
  "adk-core",
  "serde_json",
@@ -178,9 +178,9 @@ dependencies = [
 
 [[package]]
 name = "adk-runner"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b568e961dabf8e837f2d21febd22f3291085c4b7f867f9436408f6f3bbb8986"
+checksum = "83c3588cebf49b648a2130518252a5a5c8bab70763570ffd9cfed5fbd1b0e6ef"
 dependencies = [
  "adk-core",
  "adk-session",
@@ -199,9 +199,9 @@ dependencies = [
 
 [[package]]
 name = "adk-rust-macros"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98119d9c3aa02110c411ea9297b9329859f23c9b793f3816ae03740f5443057f"
+checksum = "82c1ab5193b87cbf18ef300359d593d4df51b57cd0bb41b93ce2b510ce72dcc6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -210,9 +210,9 @@ dependencies = [
 
 [[package]]
 name = "adk-sandbox"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c626c85958b901b47b3e7cc35a46dd4b88db036b7b2aca7e348f0141a56627b"
+checksum = "427c57c00cfc6a6d03345852b2a7bce14976ee7058498c11951fb8abab4bf154"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -229,9 +229,9 @@ dependencies = [
 
 [[package]]
 name = "adk-session"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b09d103f1f59056ad36d03fcaefcdaa402d7fa54f529de86ef74e1d692263c6"
+checksum = "8082545711ce3076b2a3f1ada15de3d67d317272114a67e207077dcdbf88831e"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -239,15 +239,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "adk-skill"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caf88076bd1399a4375f28383aece6f0e23c8fe7932cef791859553fed2284c0"
+checksum = "355f679d192dbc03a3dc636cf9c652f2cd9df15fc36f5946c60f36ca4bf7b577"
 dependencies = [
  "adk-core",
  "adk-plugin",
@@ -260,14 +261,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "walkdir",
+ "walkdir 3.1.1",
 ]
 
 [[package]]
 name = "adk-telemetry"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc1f38228791a710cc2d39c0bdd1688512cc194a9042d468006d4902a69a242f"
+checksum = "6aaa9af091ae29fb5d9abfa4c6576c2c14ad7c24305f0efadec2c9087bd88d8a"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -276,9 +277,9 @@ dependencies = [
 
 [[package]]
 name = "adk-tool"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b0def1d8290d82ce9a2c6ec6f7f752bafa07de8dfb2869504f2a771012ea1d7"
+checksum = "1257ae644c64ce1ae2d20e8ef081fa5aa8a072d8493b1da4501c8359b81bcc05"
 dependencies = [
  "adk-core",
  "adk-rust-macros",
@@ -595,12 +596,6 @@ dependencies = [
  "cpufeatures 0.2.17",
  "password-hash",
 ]
-
-[[package]]
-name = "arraydeque"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "arrayvec"
@@ -3056,11 +3051,10 @@ dependencies = [
 
 [[package]]
 name = "granit-parser"
-version = "2.2.0"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
+checksum = "0c0c9c8d86604ffb2ea33fd74af1c56902afeabd6570996f27088cd56cbcdaec"
 dependencies = [
- "arraydeque",
  "smallvec",
 ]
 
@@ -3831,7 +3825,7 @@ dependencies = [
  "jni-sys 0.3.1",
  "log",
  "thiserror 1.0.69",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.45.0",
 ]
 
@@ -3848,7 +3842,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-link",
 ]
 
@@ -4948,7 +4942,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "walkdir",
+ "walkdir 2.5.1",
  "wasm-bindgen-futures",
  "web-time",
  "windows-sys 0.61.2",
@@ -6439,9 +6433,9 @@ dependencies = [
 
 [[package]]
 name = "serde-saphyr"
-version = "2.2.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
+checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
  "base64 0.23.1",
@@ -7537,7 +7531,7 @@ dependencies = [
  "strsim",
  "tauri-utils",
  "tauri-winres",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -7561,7 +7555,7 @@ dependencies = [
  "tauri-utils",
  "thiserror 2.0.21",
  "uuid",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -7663,7 +7657,7 @@ dependencies = [
  "url",
  "urlpattern",
  "uuid",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -8508,6 +8502,18 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "walkdir"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
