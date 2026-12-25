@@ -1,0 +1,1554 @@
+//! `NativeExecutor`（`WorkflowExecutor` 实现）、模型解析与有界 LRU 缓存（M-3 provider/工具指纹）、
+//! 恢复上下文判据与跨节点 steer 生产化桥（M-4：超时回收、marker 去重、Returned 转下一条消息）。
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use adk_core::{
+    Content, DurableRunStore, Part, RunCheckpointRef, RunRecord, RunState, SessionId, SteerOutcome,
+    UserId,
+};
+use adk_server::background::{WorkflowExecutor, WorkflowRunContext, WorkflowState};
+use adk_session::SessionService;
+use async_trait::async_trait;
+use base64::Engine as _;
+use dashmap::DashMap;
+use futures::StreamExt;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+use util::{AppError, AppResult, ErrorEnvelope};
+use uuid::Uuid;
+
+use super::fence::{
+    AttemptFence, AttemptFenceHook, FencedSessionService, user_turn_persisted_for_invocation,
+    with_session_write_lock,
+};
+use super::node::{PendingTerminal, enqueue_native_run_inner};
+use super::stores::directive_value;
+use super::{NATIVE_TARGET, SessionFrameBus};
+use super::{NativeKernelConfig, NativeStores, SliceRunStore};
+use crate::builder::{AgentBuildContext, build_agent};
+use crate::deps::AgentDeps;
+use crate::deps::{RunInput, TeamTools};
+use crate::identity::identity_of;
+use crate::translate::{plan, row_lifecycle, sse_of_error};
+use transcript::EventKind;
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex_lower(Sha256::digest(data).as_slice())
+}
+
+/// provider 配置摘要（M-3）：对 `base_url + api_key + model_key + protocol + context_window + thinking`
+/// 做 SHA256——只存/打十六进制摘要，**明文 api_key 绝不写进缓存 key 或日志**。
+pub fn provider_config_digest(resolved: &llm::ResolvedModel) -> String {
+    let mut h = Sha256::new();
+    h.update(resolved.base_url.as_bytes());
+    h.update(b"\0");
+    h.update(resolved.api_key.as_bytes());
+    h.update(b"\0");
+    h.update(resolved.model_key.as_bytes());
+    h.update(b"\0");
+    h.update(format!("{:?}", resolved.protocol).as_bytes());
+    h.update(b"\0");
+    h.update(resolved.context_window.to_le_bytes());
+    h.update([u8::from(resolved.thinking)]);
+    sha256_hex(&h.finalize())
+}
+
+// ---------------------------------------------------------------------------
+// 模型解析抽象（生产走 ModelResolver/ProviderFactory；测试注入脚本假模型，零外部 API）
+// ---------------------------------------------------------------------------
+
+pub struct NativeModelSpec {
+    pub model: Arc<dyn adk_core::Llm>,
+    pub model_id: Uuid,
+    pub context_window: u64,
+    pub thinking_effort: Option<adk_core::Effort>,
+    /// provider 配置摘要 hex（由 `provider_config_digest` 生成；非空时进缓存 key）。
+    pub provider_digest: String,
+}
+
+impl fmt::Debug for NativeModelSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeModelSpec")
+            .field("model_id", &self.model_id)
+            .field("context_window", &self.context_window)
+            .field("thinking_effort", &self.thinking_effort)
+            .field("provider_digest", &self.provider_digest)
+            .finish()
+    }
+}
+
+#[async_trait]
+pub trait NativeModelProvider: Send + Sync + fmt::Debug {
+    async fn resolve_model(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        model_override: Option<Uuid>,
+    ) -> AppResult<NativeModelSpec>;
+}
+
+pub struct ResolverModelProvider {
+    pub resolver: Arc<llm::ModelResolver>,
+    pub db: db_core::Database,
+}
+
+impl fmt::Debug for ResolverModelProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolverModelProvider").finish()
+    }
+}
+
+#[async_trait]
+impl NativeModelProvider for ResolverModelProvider {
+    async fn resolve_model(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        model_override: Option<Uuid>,
+    ) -> AppResult<NativeModelSpec> {
+        let resolved = self
+            .resolver
+            .resolve(tenant_id, model_override, session_id)
+            .await
+            .map_err(|e| match e {
+                AppError::ModelUnavailable(_) => e,
+                other => AppError::ModelUnavailable(other.to_string()),
+            })?;
+        // `DbModelSource`/`ModelResolver` 本身无内存缓存（每次直查库），故 digest 即时反映换 key/base_url。
+        let provider_digest = provider_config_digest(&resolved);
+        let thinking_plan =
+            crate::thinking::session_thinking_plan_from_db(&self.db, tenant_id, session_id).await;
+        let model = llm::ProviderFactory::build_with_thinking_plan(&resolved, thinking_plan)
+            .map_err(|_| AppError::ModelUnavailable("模型不可用".into()))?;
+        Ok(NativeModelSpec {
+            model,
+            model_id: resolved.model_id,
+            context_window: resolved.context_window,
+            thinking_effort: thinking_plan.request_effort(),
+            provider_digest,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 输入 JSON 往返（含 base64 附件字节，崩溃恢复不丢附件）
+// ---------------------------------------------------------------------------
+
+pub(crate) fn run_input_to_json(input: &RunInput, team_id: Uuid) -> Value {
+    let atts: Vec<Value> = input
+        .attachments
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "filename": a.filename,
+                "mime_type": a.mime_type,
+                "bytes_b64": base64::engine::general_purpose::STANDARD.encode(&a.bytes),
+            })
+        })
+        .collect();
+    json!({
+        "run_id": input.run_id,
+        "trace_id": input.trace_id,
+        "model_override": input.model_override.map(|u| u.to_string()),
+        "thinking": input.thinking,
+        "messages": input.messages,
+        "team_id": team_id,
+        "attachments": atts,
+    })
+}
+
+pub(crate) fn run_input_from_record(record: &RunRecord) -> Option<RunInput> {
+    let mut input = crate::durable::restore_run_input(record)?;
+    if let Some(arr) = record.input.get("attachments").and_then(Value::as_array) {
+        let mut atts = Vec::new();
+        for item in arr {
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            let filename = item
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mime_type = item
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let bytes = item
+                .get("bytes_b64")
+                .and_then(Value::as_str)
+                .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+                .unwrap_or_default();
+            atts.push(attachments::AttachmentInput {
+                id,
+                filename,
+                mime_type,
+                bytes,
+            });
+        }
+        input.attachments = atts;
+    }
+    Some(input)
+}
+
+// ---------------------------------------------------------------------------
+// Agent 缓存（有界 LRU + provider/工具定义 schema 指纹）与工具指纹上下文
+// ---------------------------------------------------------------------------
+
+struct ToolFingerprintContext {
+    user_content: Content,
+}
+
+#[async_trait]
+impl adk_core::ReadonlyContext for ToolFingerprintContext {
+    fn invocation_id(&self) -> &str {
+        "tool-fingerprint"
+    }
+    fn agent_name(&self) -> &str {
+        "root"
+    }
+    fn user_id(&self) -> &str {
+        "fingerprint"
+    }
+    fn app_name(&self) -> &str {
+        "fingerprint"
+    }
+    fn session_id(&self) -> &str {
+        "fingerprint"
+    }
+    fn branch(&self) -> &str {
+        ""
+    }
+    fn user_content(&self) -> &Content {
+        &self.user_content
+    }
+}
+
+async fn toolset_fingerprint(toolset: &Arc<dyn adk_core::Toolset>) -> String {
+    let ctx = Arc::new(ToolFingerprintContext {
+        user_content: Content::new("user"),
+    });
+    match toolset.tools(ctx).await {
+        Ok(mut tools) => {
+            let mut decls: Vec<String> = tools
+                .drain(..)
+                .map(|t| serde_json::to_string(&t.declaration()).unwrap_or_default())
+                .collect();
+            decls.sort();
+            sha256_hex(decls.join("\n").as_bytes())
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "工具集枚举失败，指纹退回工具集名");
+            sha256_hex(toolset.name().as_bytes())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AgentCacheKey {
+    tenant_id: Uuid,
+    team_id: Uuid,
+    model_id: Uuid,
+    thinking: String,
+    provider_digest: String,
+    tools_digest: String,
+}
+
+struct AgentCacheEntry {
+    agent: Arc<dyn adk_core::Agent>,
+    last_used: Instant,
+}
+
+// ---------------------------------------------------------------------------
+// NativeExecutor
+// ---------------------------------------------------------------------------
+
+pub struct NativeExecutor {
+    pub(crate) config: NativeKernelConfig,
+    pub(crate) deps: Arc<AgentDeps>,
+    pub(crate) models: Arc<dyn NativeModelProvider>,
+    pub(crate) stores: Arc<NativeStores>,
+    pub(crate) slice_runs: Arc<SliceRunStore>,
+    pub(crate) frames: Arc<dyn SessionFrameBus>,
+    pub(crate) outbox: Arc<DashMap<String, PendingTerminal>>,
+    agent_cache: Mutex<HashMap<AgentCacheKey, AgentCacheEntry>>,
+}
+
+impl fmt::Debug for NativeExecutor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeExecutor")
+            .field("queue", &self.config.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeExecutor {
+    pub fn new(
+        config: NativeKernelConfig,
+        deps: Arc<AgentDeps>,
+        models: Arc<dyn NativeModelProvider>,
+        stores: Arc<NativeStores>,
+        slice_runs: Arc<SliceRunStore>,
+        frames: Arc<dyn SessionFrameBus>,
+    ) -> Self {
+        slice_runs.set_lease_ttl(config.lease_ttl);
+        Self {
+            config,
+            deps,
+            models,
+            stores,
+            slice_runs,
+            frames,
+            outbox: Arc::new(DashMap::new()),
+            agent_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn run_store(&self) -> Arc<SliceRunStore> {
+        Arc::clone(&self.slice_runs)
+    }
+
+    /// 清 `LlmAgent` 缓存（供 server-core 接 `bus::publish_toolset_invalidation` /
+    /// provider/model 失效通知与测试直调）。
+    pub fn clear_agent_cache(&self) {
+        let mut g = self
+            .agent_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.clear();
+    }
+
+    pub fn agent_cache_len(&self) -> usize {
+        let g = self
+            .agent_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.len()
+    }
+
+    pub(crate) async fn emit_sse(&self, session_id: Uuid, ev: wire::SseEvent) {
+        if let Err(e) = self.frames.publish_frame(session_id, ev).await {
+            tracing::warn!(session_id = %session_id, error = ?e, "native SSE 帧 bus 发布失败");
+        }
+    }
+
+    /// 生命周期行持久化：短持会话写锁保护 `MAX(ordinal)`，再经 bus 广播帧。
+    pub(crate) async fn append_transcript_locked(
+        &self,
+        session_id: Uuid,
+        row: transcript::NewSessionEvent,
+    ) -> AppResult<()> {
+        with_session_write_lock(self.deps.leases.as_ref(), session_id, || async {
+            self.deps.transcript_append(session_id, row).await
+        })
+        .await
+    }
+
+    async fn emit_lifecycle(
+        &self,
+        session_id: Uuid,
+        kind: i16,
+        biz_run_id: &str,
+        sse: wire::SseEvent,
+        text: Option<String>,
+    ) {
+        if let Err(e) = self
+            .append_transcript_locked(session_id, row_lifecycle(kind, biz_run_id, text))
+            .await
+        {
+            tracing::warn!(session_id = %session_id, error = ?e, "native lifecycle 落库失败");
+        }
+        self.emit_sse(session_id, sse).await;
+    }
+
+    fn queue_terminal_for_run(
+        &self,
+        durable_run_id: &str,
+        epoch: u64,
+        kind: i16,
+        biz_run_id: &str,
+        sse: wire::SseEvent,
+        text: Option<String>,
+    ) {
+        self.outbox.insert(
+            durable_run_id.to_string(),
+            PendingTerminal {
+                epoch,
+                row: row_lifecycle(kind, biz_run_id, text),
+                sse,
+            },
+        );
+    }
+
+    fn queue_early_error(
+        &self,
+        durable_run_id: &str,
+        epoch: u64,
+        input: &RunInput,
+        err: &AppError,
+    ) -> String {
+        let mut envelope = ErrorEnvelope::from(err);
+        envelope.trace_id = input.trace_id.clone();
+        let message = envelope.message.clone();
+        self.queue_terminal_for_run(
+            durable_run_id,
+            epoch,
+            EventKind::RUN_ERROR,
+            &input.run_id,
+            wire::SseEvent::RunError {
+                run_id: input.run_id.clone(),
+                envelope,
+            },
+            Some(message.clone()),
+        );
+        message
+    }
+
+    fn fail_directive(message: String, retryable: bool, backoff_ms: Option<u64>) -> Value {
+        directive_value(json!({
+            "kind": "failed",
+            "error": message,
+            "retryable": retryable,
+            "backoff_ms": backoff_ms,
+        }))
+    }
+
+    async fn ensure_session(
+        &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        identity: &adk_core::AdkIdentity,
+    ) -> adk_core::Result<()> {
+        let svc: &dyn SessionService = self.deps.sessions.as_ref();
+        match svc.get_for_identity(identity).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_not_found() || e.code == "session.not_found" => {
+                match svc
+                    .create(adk_session::CreateRequest {
+                        app_name: tenant_id.to_string(),
+                        user_id: owner_user_id.to_string(),
+                        session_id: Some(session_id.to_string()),
+                        state: HashMap::new(),
+                    })
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(err)
+                        if err.code == "session.already_exists"
+                            || err.category == adk_core::ErrorCategory::Conflict =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn team_id_for(
+        &self,
+        record: &RunRecord,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<Uuid> {
+        if let Some(t) = record
+            .input
+            .get("team_id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            return Ok(t);
+        }
+        let row = self
+            .deps
+            .db
+            .tenant_scope(tenant_id)
+            .find_by_id::<db_entities::sessions::Entity>(session_id)
+            .await
+            .map_err(|e| AppError::Database(format!("读取会话 team_id 失败：{e}")))?;
+        row.map(|r| r.team_id)
+            .ok_or_else(|| AppError::Invalid("会话行不存在，无法解析 team_id".into()))
+    }
+
+    async fn cached_agent(
+        &self,
+        tenant_id: Uuid,
+        team_id: Uuid,
+        spec: &NativeModelSpec,
+        team_tools: &TeamTools,
+    ) -> AppResult<Arc<dyn adk_core::Agent>> {
+        let thinking = spec
+            .thinking_effort
+            .map(|e| format!("{e:?}"))
+            .unwrap_or_default();
+        let provider_digest = if spec.provider_digest.is_empty() {
+            sha256_hex(spec.model.name().as_bytes())
+        } else {
+            spec.provider_digest.clone()
+        };
+        let tools_digest = toolset_fingerprint(&team_tools.toolset).await;
+        let key = AgentCacheKey {
+            tenant_id,
+            team_id,
+            model_id: spec.model_id,
+            thinking,
+            provider_digest,
+            tools_digest,
+        };
+        {
+            let mut cache = self
+                .agent_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.get_mut(&key) {
+                entry.last_used = Instant::now();
+                return Ok(Arc::clone(&entry.agent));
+            }
+        }
+        // instruction / max_iterations=8 / tool_timeout=60s 与 `service.rs:961-971` 一致（锚定防漂移）。
+        let instruction =
+            crate::prompts::assemble_base_instruction(self.deps.subagent.get().is_some());
+        let agent_ctx = AgentBuildContext {
+            app_name: tenant_id.to_string(),
+            agent_name: "root".into(),
+            instruction,
+            model: spec.model.clone(),
+            tools: team_tools.toolset.clone(),
+            max_iterations: 8,
+            tool_timeout: Duration::from_secs(60),
+            intra: Some(crate::compaction::build_intra(10, 3)),
+            events_compaction: None,
+            context_compaction: None,
+            summarizing_history_compactor: None,
+            durable_runs: None,
+            memory: None,
+            thinking_effort: spec.thinking_effort,
+        };
+        let agent = build_agent(agent_ctx).await?;
+        let arc: Arc<dyn adk_core::Agent> = Arc::new(agent);
+        let cap = self.config.agent_cache_max_entries.max(1);
+        {
+            let mut cache = self
+                .agent_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while cache.len() >= cap {
+                // 简单 LRU：淘汰 last_used 最老的一条（锁内纯内存操作，不跨 await）。
+                let oldest_key = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone());
+                match oldest_key {
+                    Some(k) => {
+                        cache.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+            cache.insert(
+                key,
+                AgentCacheEntry {
+                    agent: Arc::clone(&arc),
+                    last_used: Instant::now(),
+                },
+            );
+        }
+        Ok(arc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_runner_for_attempt(
+        &self,
+        tenant_id: Uuid,
+        team_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        spec: &NativeModelSpec,
+        agent: Arc<dyn adk_core::Agent>,
+        session_service: Arc<dyn SessionService>,
+    ) -> AppResult<adk_runner::Runner> {
+        let memory = match self.deps.memory.as_ref() {
+            Some(svc) => {
+                let mem_project =
+                    crate::memory::session_project_id(&self.deps.db, tenant_id, session_id).await;
+                let mid = crate::memory::memory_identity(
+                    tenant_id,
+                    owner_user_id,
+                    Some(team_id),
+                    mem_project,
+                );
+                let adapter = adk_memory::MemoryServiceAdapter::new(
+                    svc.clone(),
+                    mid.app_name.clone(),
+                    mid.user_id,
+                );
+                let adapter = match mid.project_id {
+                    Some(pid) => adapter.with_project_id(pid),
+                    None => adapter,
+                };
+                Some(Arc::new(adapter) as Arc<dyn adk_core::Memory>)
+            }
+            None => None,
+        };
+        // 不装 PlatformHooks.on_model_error（hooks.rs:95-108 会把非重试 400 改成假 Completed）。
+        let base_rc = adk_core::RunConfig::default();
+        let mut b = adk_runner::Runner::builder()
+            .app_name(tenant_id.to_string())
+            .agent(agent)
+            .session_service(session_service)
+            .run_config(base_rc)
+            .intra_compaction_config(crate::compaction::build_intra(10, 3))
+            .context_compaction(crate::compaction::build_context(
+                (spec.context_window as usize) * 9 / 10,
+                3,
+            ))
+            .approval_store(self.stores.approvals.clone())
+            .action_ledger(self.stores.action_ledger.clone());
+        if let Some(mem) = memory {
+            b = b.memory_service(mem);
+        }
+        b.build().map_err(|e| {
+            AppError::Internal(format!("原生 Runner 构造失败：{} {}", e.code, e.message))
+        })
+    }
+
+    async fn user_content_of(&self, input: &RunInput) -> AppResult<Content> {
+        let mut parts: Vec<Part> = input
+            .messages
+            .iter()
+            .filter(|m| !m.text.trim().is_empty())
+            .map(|m| Part::Text {
+                text: m.text.clone(),
+            })
+            .collect();
+        // parity：附件归一化与 `service.rs:998-1002` 同一入口。
+        for a in &input.attachments {
+            let norm = self.deps.attachments.normalize(a).await?;
+            parts.extend(norm);
+        }
+        Ok(Content {
+            role: "user".into(),
+            parts,
+        })
+    }
+
+    fn steer_bridge(&self) -> SteerBridge {
+        SteerBridge {
+            deps: self.deps.clone(),
+            stores: self.stores.clone(),
+            slice_runs: self.slice_runs.clone(),
+            config: self.config.clone(),
+        }
+    }
+
+    /// 供测试直调一轮 steer 处理（正常路径由执行 attempt 的桥接 task 周期调用）。
+    pub async fn process_steer_items_once(
+        &self,
+        runner: &adk_runner::Runner,
+        identity: &adk_core::AdkIdentity,
+        durable_run_id: &str,
+    ) {
+        self.steer_bridge()
+            .tick(runner, identity, durable_run_id)
+            .await;
+    }
+
+    async fn run_attempt(
+        &self,
+        record: &RunRecord,
+        run: WorkflowRunContext,
+    ) -> Result<Value, String> {
+        let epoch = record.lease_epoch;
+        let tenant_id = match Uuid::parse_str(&record.app_name) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(Self::fail_directive(
+                    format!("app_name 非租户 UUID：{e}"),
+                    false,
+                    None,
+                ));
+            }
+        };
+        let owner_user_id = match Uuid::parse_str(&record.user_id) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(Self::fail_directive(
+                    format!("user_id 非 UUID：{e}"),
+                    false,
+                    None,
+                ));
+            }
+        };
+        let session_id = match record
+            .session_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            Some(v) => v,
+            None => {
+                return Ok(Self::fail_directive(
+                    "session_id 缺失或非 UUID".into(),
+                    false,
+                    None,
+                ));
+            }
+        };
+        let input = match run_input_from_record(record) {
+            Some(i) => i,
+            None => {
+                return Ok(Self::fail_directive(
+                    "durable input 无法复原 RunInput".into(),
+                    false,
+                    None,
+                ));
+            }
+        };
+        let Some(track) = self.slice_runs.track_for(&record.run_id, epoch) else {
+            return Ok(Self::fail_directive(
+                "attempt 租约跟踪缺失（fail-closed）".into(),
+                false,
+                None,
+            ));
+        };
+        let fence = AttemptFence::new(
+            self.slice_runs.inner().clone(),
+            track,
+            record.run_id.clone(),
+            epoch,
+        );
+        let identity = match identity_of(tenant_id, owner_user_id, session_id) {
+            Ok(i) => i,
+            Err(e) => return Ok(Self::fail_directive(e.to_string(), false, None)),
+        };
+        let cancel = run.cancel.clone();
+        let approval_resume = matches!(
+            record.checkpoint,
+            Some(RunCheckpointRef::AwaitingApproval { .. })
+        );
+        let lease_resume = matches!(record.checkpoint, Some(RunCheckpointRef::Session { .. }));
+        let resume_invocation_id: Option<String> = match &record.checkpoint {
+            Some(RunCheckpointRef::Session { invocation_id, .. })
+            | Some(RunCheckpointRef::AwaitingApproval { invocation_id, .. }) => {
+                invocation_id.clone()
+            }
+            _ => None,
+        };
+
+        if let Err(e) = self
+            .ensure_session(tenant_id, owner_user_id, session_id, &identity)
+            .await
+        {
+            let retryable = e.is_retryable();
+            if !retryable || record.attempt >= record.max_attempts {
+                self.queue_early_error(
+                    &record.run_id,
+                    epoch,
+                    &input,
+                    &AppError::Database(format!("会话准备失败：{} {}", e.code, e.message)),
+                );
+            }
+            return Ok(Self::fail_directive(
+                format!("会话准备失败：{} {}", e.code, e.message),
+                retryable,
+                None,
+            ));
+        }
+
+        let spec = match self
+            .models
+            .resolve_model(tenant_id, session_id, input.model_override)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                self.queue_early_error(&record.run_id, epoch, &input, &e);
+                return Ok(Self::fail_directive(msg, false, None));
+            }
+        };
+        // 首 attempt 预压缩（真实窗口与模型已解析——紧邻上方 resolve_model，放其后才合理；
+        // 此处覆盖上方占位分支：见下方真正调用块）。
+        if !lease_resume && !approval_resume {
+            if let Err(e) = fence.verify().await {
+                return Err(format!("precompact 前租约失效：{} {}", e.code, e.message));
+            }
+            let report = crate::precompact::precompact_if_needed(
+                &self.deps.sessions,
+                &identity,
+                spec.context_window,
+                spec.model.clone(),
+            )
+            .await;
+            if report.compacted {
+                tracing::info!(session_id = %session_id, "native run 前预压缩已执行");
+            }
+        }
+
+        let team_id = match self.team_id_for(record, tenant_id, session_id).await {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = e.to_string();
+                self.queue_early_error(
+                    &record.run_id,
+                    epoch,
+                    &input,
+                    &AppError::Internal(msg.clone()),
+                );
+                return Ok(Self::fail_directive(msg, false, None));
+            }
+        };
+        let team_tools = match self.deps.tools.tools_for(team_id, tenant_id).await {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("工具集解析失败：{e}");
+                self.queue_early_error(
+                    &record.run_id,
+                    epoch,
+                    &input,
+                    &AppError::Internal(msg.clone()),
+                );
+                return Ok(Self::fail_directive(msg, false, None));
+            }
+        };
+        let agent = match self
+            .cached_agent(tenant_id, team_id, &spec, &team_tools)
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                let msg = format!("LlmAgent 装配失败：{e}");
+                self.queue_early_error(
+                    &record.run_id,
+                    epoch,
+                    &input,
+                    &AppError::Internal(msg.clone()),
+                );
+                return Ok(Self::fail_directive(msg, false, None));
+            }
+        };
+        let fenced_sessions: Arc<dyn SessionService> = Arc::new(FencedSessionService::new(
+            self.deps.sessions.clone() as Arc<dyn SessionService>,
+            fence.clone(),
+            Some(self.deps.leases.clone()),
+        ));
+        let runner = match self
+            .build_runner_for_attempt(
+                tenant_id,
+                team_id,
+                owner_user_id,
+                session_id,
+                &spec,
+                agent,
+                fenced_sessions,
+            )
+            .await
+        {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                let msg = format!("Runner 构造失败：{e}");
+                self.queue_early_error(
+                    &record.run_id,
+                    epoch,
+                    &input,
+                    &AppError::Internal(msg.clone()),
+                );
+                return Ok(Self::fail_directive(msg, false, None));
+            }
+        };
+
+        let mut run_config = adk_core::RunConfig {
+            audit: self.deps.audit.clone(),
+            approval_store: Some(self.stores.approvals.clone()),
+            action_ledger: Some(self.stores.action_ledger.clone()),
+            durable_run_id: Some(record.run_id.clone()),
+            deny_on_confirmation_timeout: false,
+            tool_confirmation_handler: None,
+            invocation_hooks: vec![Arc::new(AttemptFenceHook {
+                fence: fence.clone(),
+            })],
+            ..adk_core::RunConfig::default()
+        };
+        if let Some(store) = &self.deps.board {
+            let identity_b = board::BoardIdentity {
+                tenant_id,
+                user_id: owner_user_id,
+                session_id,
+            };
+            let mut reg = tools::ToolRegistry::new().with_name("board");
+            for t in board::tools::create_board_tools(store.clone(), identity_b) {
+                reg.register(t);
+            }
+            run_config
+                .runtime_toolsets
+                .push(adk_core::RuntimeToolset::new(Arc::new(reg)));
+        }
+        crate::service::push_subagent_toolsets(
+            &mut run_config,
+            self.deps.subagent.get(),
+            self.deps.approvals.clone(),
+        );
+
+        let sid_str = session_id.to_string();
+        let events_before = match self.deps.sessions.get_for_identity(&identity).await {
+            Ok(s) => s.events().all(),
+            Err(e) => {
+                return Ok(Self::fail_directive(
+                    format!("读取会话历史失败：{} {}", e.code, e.message),
+                    e.is_retryable(),
+                    None,
+                ));
+            }
+        };
+
+        let content = if lease_resume || approval_resume {
+            if lease_resume {
+                match runner
+                    .recover_unanswered_calls_with_config(
+                        &record.user_id,
+                        &sid_str,
+                        Some(run_config.clone()),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(e) if e.code == adk_core::run_store::RUN_STALE_EPOCH_CODE => {
+                        return Err("lease lost during recover_unanswered_calls".into());
+                    }
+                    Err(e) => {
+                        return Ok(Self::fail_directive(
+                            format!("recover_unanswered_calls 失败：{} {}", e.code, e.message),
+                            e.is_retryable(),
+                            None,
+                        ));
+                    }
+                }
+            }
+            if user_turn_persisted_for_invocation(&events_before, resume_invocation_id.as_deref()) {
+                Content::new("user")
+            } else {
+                match self.user_content_of(&input).await {
+                    Ok(c) => self.inject_board_once(owner_user_id, session_id, &c).await,
+                    Err(e) => {
+                        self.queue_early_error(&record.run_id, epoch, &input, &e);
+                        return Ok(Self::fail_directive(e.to_string(), false, None));
+                    }
+                }
+            }
+        } else {
+            match self.user_content_of(&input).await {
+                Ok(c) => self.inject_board_once(owner_user_id, session_id, &c).await,
+                Err(e) => {
+                    self.queue_early_error(&record.run_id, epoch, &input, &e);
+                    return Ok(Self::fail_directive(e.to_string(), false, None));
+                }
+            }
+        };
+
+        let typed_user = match UserId::try_from(record.user_id.as_str()) {
+            Ok(u) => u,
+            Err(e) => return Ok(Self::fail_directive(e.to_string(), false, None)),
+        };
+        let typed_session = match SessionId::try_from(sid_str.as_str()) {
+            Ok(s) => s,
+            Err(e) => return Ok(Self::fail_directive(e.to_string(), false, None)),
+        };
+        let invocation = match runner
+            .start_with_config(typed_user, typed_session, content, Some(run_config))
+            .await
+        {
+            Ok(inv) => inv,
+            Err(e) if e.code == adk_core::run_store::RUN_STALE_EPOCH_CODE => {
+                return Err("lease lost at start_with_config".into());
+            }
+            Err(e) => {
+                let retryable = e.is_retryable();
+                if !retryable || record.attempt >= record.max_attempts {
+                    self.queue_terminal_for_run(
+                        &record.run_id,
+                        epoch,
+                        EventKind::RUN_ERROR,
+                        &input.run_id,
+                        sse_of_error(&e, &input.run_id, &input.trace_id),
+                        Some(e.message.clone()),
+                    );
+                }
+                let backoff = retryable.then(|| {
+                    adk_core::run_store::RetryBackoff::new(
+                        self.config.retry_initial,
+                        Duration::from_secs(600),
+                    )
+                    .delay(record.attempt, e.retry.retry_after())
+                    .as_millis() as u64
+                });
+                return Ok(Self::fail_directive(
+                    format!("{} {}", e.code, e.message),
+                    retryable,
+                    backoff,
+                ));
+            }
+        };
+        let invocation_id = invocation.invocation_id().to_string();
+        let interrupt = invocation.interrupt_token();
+        let mut events = invocation.into_events();
+
+        if let Err(e) = self
+            .slice_runs
+            .set_checkpoint(
+                &record.run_id,
+                epoch,
+                RunCheckpointRef::Session {
+                    session_id: sid_str.clone(),
+                    invocation_id: Some(invocation_id.clone()),
+                },
+            )
+            .await
+        {
+            return Err(format!("set_checkpoint 失败：{} {}", e.code, e.message));
+        }
+
+        self.emit_lifecycle(
+            session_id,
+            EventKind::RUN_STARTED,
+            &input.run_id,
+            wire::SseEvent::RunStarted {
+                run_id: input.run_id.clone(),
+            },
+            None,
+        )
+        .await;
+
+        let bridge_stop = CancellationToken::new();
+        // RAII 守卫：run_timeout/租约丢失导致本 future 被外层 drop 时也取消桥接任务（防游离桥抢箱）。
+        struct BridgeStopGuard(CancellationToken);
+        impl Drop for BridgeStopGuard {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let _bridge_guard = BridgeStopGuard(bridge_stop.clone());
+        let bridge_task = {
+            let stop = bridge_stop.clone();
+            let bridge = self.steer_bridge();
+            let bridge_runner = Arc::clone(&runner);
+            let bridge_identity = identity.clone();
+            let bridge_run_id = record.run_id.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(40)) => {
+                            bridge.tick(&bridge_runner, &bridge_identity, &bridge_run_id).await;
+                        }
+                    }
+                }
+            })
+        };
+
+        let mut deltas = adk_core::EventTextDeltas::default();
+        let mut interrupted = false;
+        let mut interrupt_sent = false;
+        let mut stream_err: Option<adk_core::AdkError> = None;
+        let mut confirmation_leak: Option<String> = None;
+        let mut final_text = String::new();
+        let mut lease_lost = false;
+
+        loop {
+            let next = tokio::select! {
+                next = events.next() => next,
+                _ = cancel.cancelled(), if !interrupt_sent => {
+                    interrupt_sent = true;
+                    interrupt.cancel();
+                    continue;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    if !fence.is_locally_valid() {
+                        lease_lost = true;
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let Some(item) = next else { break };
+            match item {
+                Ok(ev) => {
+                    // M-2④：非终态 Ok(ev) 泵流分支同样即时收紧本地 epoch/租约有效性检查。
+                    if !fence.is_locally_valid() {
+                        lease_lost = true;
+                        break;
+                    }
+                    // P1 方案 A 运行期防呆：意外触发工具确认绝不 park 成 Waiting——立即停流并以 Failed 收口。
+                    if let Some(req) = &ev.actions.tool_confirmation {
+                        confirmation_leak =
+                            Some(format!("{}（fp={}）", req.tool_name, req.fingerprint()));
+                        break;
+                    }
+                    if ev.llm_response.interrupted {
+                        interrupted = true;
+                    }
+                    if !ev.llm_response.partial
+                        && ev.author != "user"
+                        && ev.is_final_response()
+                        && let Some(content) = &ev.llm_response.content
+                    {
+                        final_text = content
+                            .parts
+                            .iter()
+                            .filter_map(Part::text)
+                            .collect::<Vec<_>>()
+                            .join("");
+                    }
+                    for o in plan(&ev, &input.run_id, &mut deltas, spec.context_window, None) {
+                        if let Some(row) = o.row
+                            && let Err(e) = self.append_transcript_locked(session_id, row).await
+                        {
+                            tracing::warn!(session_id = %session_id, error = ?e, "native transcript 落库失败");
+                        }
+                        if let Some(sse) = o.sse {
+                            self.emit_sse(session_id, sse).await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(events);
+        bridge_stop.cancel();
+        let _ = bridge_task.await;
+
+        if lease_lost
+            || !fence.is_locally_valid()
+            || stream_err
+                .as_ref()
+                .is_some_and(|e| e.code == adk_core::run_store::RUN_STALE_EPOCH_CODE)
+        {
+            return Err("lease lost; attempt dropped without outcome".into());
+        }
+
+        if let Some(what) = confirmation_leak {
+            let msg = format!(
+                "非免确认会话漏入 native：工具 {what} 触发人工确认（P1 灰度仅开放免确认会话）"
+            );
+            tracing::warn!(
+                session_id = %session_id,
+                durable_run_id = %record.run_id,
+                detail = %what,
+                "非免确认会话漏入 native：拒绝静默 park，显式 Failed 收口"
+            );
+            let mut envelope = ErrorEnvelope::from(&AppError::Invalid(msg.clone()));
+            envelope.trace_id = input.trace_id.clone();
+            self.queue_terminal_for_run(
+                &record.run_id,
+                epoch,
+                EventKind::RUN_ERROR,
+                &input.run_id,
+                wire::SseEvent::RunError {
+                    run_id: input.run_id.clone(),
+                    envelope,
+                },
+                Some(msg.clone()),
+            );
+            return Ok(Self::fail_directive(msg, false, None));
+        }
+
+        if cancel.is_cancelled() {
+            self.queue_terminal_for_run(
+                &record.run_id,
+                epoch,
+                EventKind::RUN_INTERRUPTED,
+                &input.run_id,
+                wire::SseEvent::RunInterrupted {
+                    run_id: input.run_id.clone(),
+                    reason: "用户取消".to_string(),
+                },
+                Some("用户取消".to_string()),
+            );
+            return Ok(directive_value(json!({ "kind": "cancelled" })));
+        }
+
+        if let Some(e) = stream_err {
+            let retryable = e.is_retryable();
+            let exhausted = record.attempt >= record.max_attempts;
+            if !retryable || exhausted {
+                self.queue_terminal_for_run(
+                    &record.run_id,
+                    epoch,
+                    EventKind::RUN_ERROR,
+                    &input.run_id,
+                    sse_of_error(&e, &input.run_id, &input.trace_id),
+                    Some(e.message.clone()),
+                );
+            }
+            let backoff = retryable.then(|| {
+                adk_core::run_store::RetryBackoff::new(
+                    self.config.retry_initial,
+                    Duration::from_secs(600),
+                )
+                .delay(record.attempt, e.retry.retry_after())
+                .as_millis() as u64
+            });
+            return Ok(Self::fail_directive(
+                format!("{} {}", e.code, e.message),
+                retryable,
+                backoff,
+            ));
+        }
+
+        if interrupted {
+            self.queue_terminal_for_run(
+                &record.run_id,
+                epoch,
+                EventKind::RUN_INTERRUPTED,
+                &input.run_id,
+                wire::SseEvent::RunInterrupted {
+                    run_id: input.run_id.clone(),
+                    reason: "上游中断".to_string(),
+                },
+                Some("上游中断".to_string()),
+            );
+            return Ok(directive_value(json!({ "kind": "cancelled" })));
+        }
+
+        self.queue_terminal_for_run(
+            &record.run_id,
+            epoch,
+            EventKind::RUN_FINISHED,
+            &input.run_id,
+            wire::SseEvent::RunFinished {
+                run_id: input.run_id.clone(),
+            },
+            None,
+        );
+        Ok(json!({
+            "run_id": input.run_id,
+            "durable_run_id": record.run_id,
+            "text": final_text,
+        }))
+    }
+
+    /// board 首轮注入（parity 对齐 `service.rs:344-361`：digest + drain_pending；仅在真正发送
+    /// 用户 turn 的分支调用——首跑或入队后用户行尚未落库的 D0/D1 恢复窗，恢复已有用户行的 attempt 不重 drain）。
+    async fn inject_board_once(
+        &self,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        base: &Content,
+    ) -> Content {
+        let mut user_content = base.clone();
+        if let Some(board) = &self.deps.board {
+            if let Some(digest) = board.board_digest(owner_user_id, session_id).await {
+                user_content.parts.push(Part::Text { text: digest });
+            }
+            for (_, envelope) in board
+                .drain_pending(session_id, board::DRAIN_LIMIT_PER_RUN)
+                .await
+            {
+                user_content.parts.push(Part::Text { text: envelope });
+            }
+        }
+        user_content
+    }
+}
+
+#[async_trait]
+impl WorkflowExecutor for NativeExecutor {
+    fn has_workflow(&self, workflow_id: &str) -> bool {
+        workflow_id == NATIVE_TARGET
+    }
+
+    async fn execute(
+        &self,
+        workflow_id: &str,
+        input: WorkflowState,
+        cancel_token: CancellationToken,
+    ) -> Result<Value, String> {
+        self.execute_durable(
+            workflow_id,
+            input,
+            WorkflowRunContext::detached(Uuid::new_v4().to_string(), cancel_token),
+        )
+        .await
+    }
+
+    async fn execute_durable(
+        &self,
+        _workflow_id: &str,
+        _input: WorkflowState,
+        run: WorkflowRunContext,
+    ) -> Result<Value, String> {
+        let record = match self.slice_runs.inner().get(&run.run_id).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(Self::fail_directive("run 不存在".into(), false, None)),
+            Err(e) => return Err(format!("get run 失败：{} {}", e.code, e.message)),
+        };
+        self.run_attempt(&record, run).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 跨节点 steer 生产桥（M-4）：reclaim + session marker 去重 + Returned 转下一条正常消息
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct SteerBridge {
+    deps: Arc<AgentDeps>,
+    stores: Arc<NativeStores>,
+    slice_runs: Arc<SliceRunStore>,
+    config: NativeKernelConfig,
+}
+
+impl SteerBridge {
+    async fn session_has_marker(&self, identity: &adk_core::AdkIdentity, marker_id: &str) -> bool {
+        match self.deps.sessions.get_for_identity(identity).await {
+            Ok(s) => s.events().all().iter().any(|e| {
+                e.actions
+                    .steering
+                    .as_ref()
+                    .is_some_and(|m| m.steer_id == marker_id)
+            }),
+            Err(_) => false,
+        }
+    }
+
+    async fn tick(
+        &self,
+        runner: &adk_runner::Runner,
+        identity: &adk_core::AdkIdentity,
+        current_run_id: &str,
+    ) {
+        // 1) 回收超期 dispatched（原 attempt 非 Running 才回收——活着的 attempt 内存 inbox 不碰）。
+        let cutoff = chrono::Utc::now().timestamp_micros()
+            - self
+                .config
+                .steer_reclaim_after
+                .as_micros()
+                .min(i64::MAX as u128) as i64;
+        if let Ok(stale) = self.stores.steer.stale_dispatched(cutoff).await {
+            for item in stale {
+                if let Some(orig_run) = &item.dispatched_run_id
+                    && matches!(self.slice_runs.inner().get(orig_run).await, Ok(Some(r)) if r.state == RunState::Running)
+                {
+                    continue;
+                }
+                if let Some(mid) = &item.marker_steer_id
+                    && self.session_has_marker(identity, mid).await
+                {
+                    let _ = self
+                        .stores
+                        .steer
+                        .set_status(&item.steer_id, "delivered")
+                        .await;
+                    continue;
+                }
+                let _ = self.stores.steer.requeue(&item.steer_id).await;
+            }
+        }
+
+        // 2) 拉取 pending 并投递本机 Runner::steer。
+        let Ok(items) = self
+            .stores
+            .steer
+            .take_pending(
+                identity.app_name.as_ref(),
+                identity.user_id.as_ref(),
+                identity.session_id.as_ref(),
+                current_run_id,
+            )
+            .await
+        else {
+            return;
+        };
+        for item in items {
+            if let Some(mid) = &item.marker_steer_id
+                && self.session_has_marker(identity, mid).await
+            {
+                let _ = self
+                    .stores
+                    .steer
+                    .set_status(&item.steer_id, "delivered")
+                    .await;
+                continue;
+            }
+            match runner
+                .steer(identity, Content::new("user").with_text(item.text.clone()))
+                .await
+            {
+                Ok(receipt) => {
+                    let marker_id = receipt.steer_id().to_string();
+                    let _ = self
+                        .stores
+                        .steer
+                        .record_marker(&item.steer_id, &marker_id)
+                        .await;
+                    let bridge = self.clone();
+                    let identity_c = identity.clone();
+                    let steer_row_id = item.steer_id.clone();
+                    let raw_text = item.text.clone();
+                    // 关键：outcome 等待任务绝不随 attempt 桥接 stop 取消——run 结束恰是
+                    // SteeringInbox::close() 发出 `SteerOutcome::Returned` 的时刻，若随桥停掉
+                    // 会丢掉 Returned 消息；用 60s 有界超时兜底防永久悬挂。
+                    tokio::spawn(async move {
+                        let out =
+                            tokio::time::timeout(Duration::from_secs(60), receipt.outcome()).await;
+                        match out {
+                            Ok(Ok(SteerOutcome::Delivered { .. })) => {
+                                let _ = bridge
+                                    .stores
+                                    .steer
+                                    .set_status(&steer_row_id, "delivered")
+                                    .await;
+                            }
+                            Ok(Ok(SteerOutcome::Returned(content))) => {
+                                bridge
+                                    .handle_returned(
+                                        &steer_row_id,
+                                        &identity_c,
+                                        &content,
+                                        &raw_text,
+                                    )
+                                    .await;
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                if bridge.session_has_marker(&identity_c, &marker_id).await {
+                                    let _ = bridge
+                                        .stores
+                                        .steer
+                                        .set_status(&steer_row_id, "delivered")
+                                        .await;
+                                } else {
+                                    let _ = bridge.stores.steer.requeue(&steer_row_id).await;
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.code == "agent.steer.no_active_run" => {
+                    self.handle_returned(
+                        &item.steer_id,
+                        identity,
+                        &Content::new("user").with_text(item.text.clone()),
+                        &item.text,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "steer 投递暂败回 pending");
+                    let _ = self.stores.steer.requeue(&item.steer_id).await;
+                }
+            }
+        }
+    }
+
+    async fn handle_returned(
+        &self,
+        steer_id: &str,
+        identity: &adk_core::AdkIdentity,
+        content: &Content,
+        fallback_text: &str,
+    ) {
+        let text = if content.parts.is_empty() {
+            fallback_text.to_string()
+        } else {
+            content
+                .parts
+                .iter()
+                .filter_map(Part::text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if text.trim().is_empty() {
+            let _ = self
+                .stores
+                .steer
+                .set_status(steer_id, "returned_empty")
+                .await;
+            return;
+        }
+        let (Ok(tenant_id), Ok(owner_id), Ok(session_id)) = (
+            Uuid::parse_str(identity.app_name.as_ref()),
+            Uuid::parse_str(identity.user_id.as_ref()),
+            Uuid::parse_str(identity.session_id.as_ref()),
+        ) else {
+            return;
+        };
+        let team_row = self
+            .deps
+            .db
+            .tenant_scope(tenant_id)
+            .find_by_id::<db_entities::sessions::Entity>(session_id)
+            .await;
+        let team_id = match team_row {
+            Ok(Some(r)) => r.team_id,
+            other => {
+                tracing::warn!(session_id = %session_id, ok = other.is_ok(), "steer Returned 读取会话 team_id 失败，回 pending 重试");
+                let _ = self.stores.steer.requeue(steer_id).await;
+                return;
+            }
+        };
+        let biz_id = Uuid::now_v7().to_string();
+        let input = RunInput {
+            run_id: biz_id,
+            trace_id: format!("trace-steer-returned-{steer_id}"),
+            messages: vec![wire::dto::RunMessage {
+                role: "user".into(),
+                text,
+            }],
+            attachments: Vec::new(),
+            model_override: None,
+            thinking: false,
+        };
+        // 确定性幂等键 `steer-returned:{steer_id}`：多次重试/并发节点同时转投都返回同一 follow-up run，
+        // 由 DurableRunStore 唯一索引原子兜底，绝不丢消息也绝不重复开 run。
+        match enqueue_native_run_inner(
+            &self.deps,
+            &self.slice_runs,
+            &self.config,
+            tenant_id,
+            team_id,
+            owner_id,
+            session_id,
+            &input,
+            adk_core::OnConflict::Enqueue,
+            format!("steer-returned:{steer_id}"),
+        )
+        .await
+        {
+            Ok(_) => {
+                let _ = self
+                    .stores
+                    .steer
+                    .set_status(steer_id, "followup_enqueued")
+                    .await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "steer Returned 转下一条消息入队失败，回 pending 重试");
+                let _ = self.stores.steer.requeue(steer_id).await;
+            }
+        }
+    }
+}

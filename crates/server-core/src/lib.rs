@@ -683,6 +683,7 @@ pub(crate) async fn build_domain_services(
         )),
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
         leases,
+        native_cross_guard: None,
         approval_timeout: std::time::Duration::from_secs(120), // 会话互斥租约 TTL（HA H1-b）：[ha].session_lease_ttl_secs 注入（缺省 600s
         // = 历史行为；集群部署可调快缩短接管检测窗口）
         lease_ttl: std::time::Duration::from_secs(cfg.ha.session_lease_ttl_secs),
@@ -5629,6 +5630,7 @@ mod tests {
             leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
                 adk_core::InMemoryLeaseStore::new(),
             ))),
+            native_cross_guard: None,
             approval_timeout: std::time::Duration::from_secs(30),
             lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
             window_slot: None,
@@ -6002,6 +6004,7 @@ mod tests {
             leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
                 adk_core::InMemoryLeaseStore::new(),
             ))),
+            native_cross_guard: None,
             approval_timeout: std::time::Duration::from_secs(30),
             lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
             window_slot: None,
@@ -7841,6 +7844,7 @@ mod tests {
             leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
                 adk_core::InMemoryLeaseStore::new(),
             ))),
+            native_cross_guard: None,
             approval_timeout: std::time::Duration::from_secs(30),
             lease_ttl: std::time::Duration::from_secs(600),
             window_slot: None,

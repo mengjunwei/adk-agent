@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+use sha2::Digest as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -36,28 +37,9 @@ impl util_crypto::KeyProvider for FixedKeyProvider {
 
 pub struct TempDirGuard(pub PathBuf);
 
-fn temp_registry() -> &'static std::sync::Mutex<Vec<PathBuf>> {
-    static REG: std::sync::OnceLock<std::sync::Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
-    REG.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        // 本地测试句柄（node/control/stores）在测试函数返回时先于本 guard 字段释放；
-        // 此刻清扫注册表可一并删掉先前测试因句柄未释放而暂留的目录。
-        let mut reg = temp_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if std::fs::remove_dir_all(&self.0).is_err() && self.0.exists() {
-            reg.push(self.0.clone());
-        }
-        reg.retain(|p| {
-            if p.exists() {
-                std::fs::remove_dir_all(p).is_err() && p.exists()
-            } else {
-                false
-            }
-        });
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -128,11 +110,15 @@ impl NativeModelProvider for MapModelProvider {
                     .map(|e| Arc::clone(e.value()))
             })
             .unwrap_or_else(|| Arc::clone(&self.default_model));
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(model.name().as_bytes());
+        let digest = format!("{:x}", hasher.finalize());
         Ok(NativeModelSpec {
             model,
             model_id: Uuid::nil(),
             context_window: 128_000,
             thinking_effort: None,
+            provider_digest: digest,
         })
     }
 }
@@ -146,6 +132,7 @@ pub struct ClusterFixture {
     pub tools: Arc<dyn agent::ToolsetSource>,
     // Rust 结构体字段按声明顺序 drop：放末位确保连接句柄先 drop 再删临时目录。
     pub _dir_guard: TempDirGuard,
+    pub native_pools: std::sync::Mutex<Vec<sqlx::SqlitePool>>,
 }
 
 pub async fn seed_tenant_and_user(db: &db_core::Database, tenant: Uuid, owner: Uuid) -> Uuid {
@@ -221,6 +208,7 @@ impl ClusterFixture {
             sessions,
             tools: Arc::new(StaticToolset::new(toolset)),
             _dir_guard: guard,
+            native_pools: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -246,6 +234,17 @@ impl ClusterFixture {
     }
 
     pub fn make_deps(&self) -> Arc<AgentDeps> {
+        let leases: Arc<dyn agent::SessionLease> = Arc::new(StoreSessionLease::new(Arc::new(
+            adk_core::InMemoryLeaseStore::new(),
+        )));
+        self.make_deps_with(leases, None)
+    }
+
+    pub fn make_deps_with(
+        &self,
+        leases: Arc<dyn agent::SessionLease>,
+        cross: Option<Arc<dyn agent::deps::SessionStartCrossGuard>>,
+    ) -> Arc<AgentDeps> {
         let storage_cfg = config::StorageSection {
             backend: "local".into(),
             endpoint: self.dir.join("obj").display().to_string(),
@@ -274,9 +273,8 @@ impl ClusterFixture {
                 util_redact::Redactor::new(),
             )),
             approvals: None,
-            leases: Arc::new(StoreSessionLease::new(Arc::new(
-                adk_core::InMemoryLeaseStore::new(),
-            ))),
+            leases: leases.clone(),
+            native_cross_guard: cross,
             approval_timeout: Duration::from_secs(30),
             lease_ttl: Duration::from_secs(600),
             window_slot: None,
@@ -307,11 +305,18 @@ impl ClusterFixture {
     }
 
     pub async fn stores(&self) -> Arc<NativeStores> {
-        Arc::new(
+        let st = Arc::new(
             NativeStores::connect_sqlite(&self.run_url)
                 .await
                 .unwrap_or_else(|e| panic!("connect stores: {e}")),
-        )
+        );
+        if let Some(p) = st.steer.sqlite_pool() {
+            self.native_pools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(p.clone());
+        }
+        st
     }
 
     pub fn node_control(
@@ -367,7 +372,24 @@ impl ClusterFixture {
     }
 
     pub async fn cleanup(self) {
-        drop(self);
+        // 显式关闭共享池（SeaORM 与 sqlx 关闭对全部克隆句柄生效），再短重试删临时目录——
+        // 最后一个 fixture 也无残留（评审 §三.3 卫生项收口）。
+        let pools: Vec<sqlx::SqlitePool> = self
+            .native_pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for p in pools {
+            p.close().await;
+        }
+        self.db.close().await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        for _ in 0..30 {
+            if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
 
@@ -544,5 +566,6 @@ pub fn simple_cfg() -> NativeKernelConfig {
         max_concurrent_runs: 4,
         max_attempts: 3,
         retry_initial: Duration::from_millis(40),
+        ..NativeKernelConfig::default()
     }
 }

@@ -239,11 +239,15 @@
   - 原生 attended 用新队列 `attended-native`（`native_kernel.rs:78` `NATIVE_QUEUE`，可配置）；
   - goal/subagent 继续用 `tasks` 队列。
   两套 worker **各自只 claim 自己的队列名**，在 `DurableRunStore::claim(queue, ...)` SQL `WHERE r.queue = $1` 层物理隔离，**绝不发生双消费**。
-- **但同一业务会话不能同时落两套队列**（因为 `concurrency_key` 索引包含 `queue`，`session/run_store.rs:129,153`：不同队列的同 `concurrency_key` **互不惊阻**！）。所以切流隔离必须按「会话维度」保证同一会话同一时刻只有一条链接收新 run：
-  - 灰度路由判定放在请求进入处的单一函数 `native_kernel_for_session(...)`（例如按配置 `native_kernel_enabled` + 租户/团队白名单百分比 hash，**结果必须确定性稳定**——同一会话在灰度期内永远路由到同一链路，禁止按请求随机百分比！）；
-  - 同一会话只允许 `POST /run` 进一个链路；`run_status`、`run_stream`、`cancel`、`steer` 需**先查两边非终态归属**或在切流钉住期间只查当前链路（推荐灰度判据对会话恒定，因此读哪条链路由同一会话 hash 直接决定，天然一致）；
-  - 回退动作 = 把灰度白名单/hash 比例调回 0：新 `POST /run` 回到 legacy；已在 `attended-native` 队列里未完结的 run **不迁移行、不跨链搬运**，由原生 worker 继续跑到终态（或灰度回退管理操作显式调 `DurableRunStore::request_cancel` 取消，用户重发走 legacy）。保留「原生 worker 排空模式」（只停止接新 enqueue，保留 worker 消费存量直至 `attended-native` 无非终态行），**绝不停止 worker 让存量 run 烂在队列里**，也绝不把原生行改 queue 名塞回 `attended` 交给自研恢复器。
-- **会话互斥跨链过渡**：因 `concurrency_key` 分队列作用域，若灰度 hash 按会话钉住，同一会话不会同时进两条队列；再加一道过渡保险：原生 `submit` 在入队前同时检查 `adk_runs` 旧队列 `attended` 同 `session_id` 的非终态行（`list` 过滤不带 queue，或查两条 filter），有则返回 4002——成本是一次按 session_id 索引查询，可挡住灰度配置切换瞬间的旧链在途冲突。
+- **单一全路由共用谓词 `use_native(session_id)`（`NativeAdmissionGate` / `NativeRoutePredicate`，`crates/agent/src/native_kernel.rs`）**：
+  - 公式：`use_native = (native 队列存在该 session 非终态行 Queued/Running/Waiting) OR (native_kernel_enabled && (白名单命中或确定性 hash(session_id) < rollout_percent%) && 生效审批策略为免确认 auto_approve && 该团队/租户无启用的强制 Ask 规则)`。**不做任何会话级 TTL 缓存**，杜绝开关切换时缓存导致的读链漂移。
+  - `POST /run`、`run_status`、`run_stream`、`cancel`、`steer` 与 `sse_routing_mw` **全部调用这同一个 `gate.use_native(session_id)`**，不允许各写一份或从 hash 单独决定读链。
+  - **drain-pin 钉会话直到排空**：有 native 非终态行的会话即使运维把 `rollout_percent`/`native_kernel_enabled` 调 0（回退开关只调「新会话命中率」），仍恒 `use_native=true`（`POST /run` 进 native 分支由 `concurrency_key`+`OnConflict::Reject` 拒第二活跃 run 4002；`run_status/run_stream/cancel/steer` 全部继续指向 native 存量 run）；只有 native 非终态行清空后该会话才允许回 legacy。原生 worker 在排空期持续运行，绝不停止 worker 让存量 run 烂在队列，也不把行改 queue 名塞回 `attended`。
+- **双向非终态交叉检查 + 原子互斥段（防 check-then-act TOCTOU）**：
+  - 仅靠 check-then-act 后查 SELECT 不够：`concurrency_key` 索引含 `queue` 跨队列互不约束，而 PG `transcript` 按 `MAX(ordinal)+1` 分配序号。切片用**与 legacy `AgentService::run` 完全同一把会话租约锁**（`AgentDeps.leases`，底层同一 `LeaseStore` 的 `adk_leases` `resource = "session:{id}"` 行：SQL 单语句原子 `INSERT ... ON CONFLICT DO UPDATE ... WHERE released OR expired OR owner=...`，`adk-session/src/lease.rs:44-53`）作跨链准入互斥锁：
+    - native `submit`：先以短 TTL（15s，防中途崩溃长占）调用 `deps.leases.acquire`（复用同一实例/同一锁域）取得会话 guard → 持 guard 期间查 legacy `attended` 队列非终态行（有则释放并拒 409/4002）→ `DurableRunStore::enqueue` 提交落库 → 释放 guard。
+    - legacy `AgentService::run`：在 `service.rs` 原有 `guard` acquire 成功之后、装配/写会话之前插入可选钩子 `AgentDeps.native_cross_guard.check_legacy_can_start`（由 server-core 在 native 开关开启时装配，查 `attended-native` 非终态行，有则释放刚取得的 guard 并抛 Conflict 409）；开关关闭时字段恒 `None` 零行为差异。
+    - 两个方向都在持有同一把 `session:{sid}` 锁期间完成「检查对方队列 + 本方落关键事实」：native 先拿锁则 legacy 抢锁失败；legacy 先拿锁则 native 抢锁失败，legacy 若后于 native 拿锁则在其钩子里必读到已提交的 native 非终态行而中止（legacy 正常执行全程持 guard，结束时 legacy `attended` 已 settle 终态才放 guard）。由此串行化两个队列的入队/执行起点，消除双向 TOCTOU 双执行。内部绕过 HTTP 直调排查见蓝图 P1 审计注释：全仓生产代码唯一直调 `AgentService::run` 的位置是 `http-api/src/routes/run.rs`；`attended_recovery.rs` 只调 `resume_run` 且只 claim `attended` 队列；`CompositeSteerer` 只调 `steer`（`RunNotActive` 时上层走 Queued 兜底），goal/subagent/board notice 走 `tasks`/各自队列不经 `AgentService::run`。
 
 ### P0（已完成，本切片交付）— 原生内核垂直切片与离线实证
 
@@ -262,12 +266,13 @@
   2. `http-api` 路由改接（灰度会话命中 `use_native` 谓词）：
      - `POST /sessions/{id}/run`（`crates/http-api/src/routes/run.rs:110-209`）：原生分支**先** `state.bus.subscribe_session(id)`（保持 `:134` 订阅先于入队的零丢帧顺序）→ `NativeControlPlane::submit`（`OnConflict::Reject` 冲突直接映射 4002 HTTP 409）→ 返回 `async_stream_sse` SSE 响应；**不执行 `state.runs.register_or_fail`（`:156`），不本地 `tokio::spawn(agent.run)`（`:183`）**。`async_stream_sse` 内的 `runs.remove`（`:432`）对原生 run 是无害 no-op，可在原生流包装中跳过。
      - `GET /run` `run_status`（`run.rs:220-234`）：原生分支 `control.run_status(tenant, id)` 映射 `{running, runId: business_run_id}`（`unfinished` 字段内部供需要处使用；对外 wire JSON 形状保持 `{running, runId?}` **零协议变更**）。
-     - `GET /run/stream` `run_stream`（`run.rs:249-277`）：订阅 bus → 查 `DurableRunStore` 非终态（`unfinished` 为真即接，**含 `Waiting` 挂起审批**——这样客户端在审批 park 期间刷新重挂 `run/stream`，外部节点 approve+wake 后跑在任意节点的恢复帧也能实时送达同一 SSE 连接）→ 有则转发总线帧直到终态帧关流，无则现有空 EOF 分支。
+     - `GET /run/stream` `run_stream`（`run.rs:249-277`）：先订阅 bus 再查 `DurableRunStore` 非终态（native `unfinished` 含 Running/Queued；P1 准入排除审批会话故正常无 `Waiting`）→ 有则转发该 run 的总线帧直到匹配 `run_id` 的终态帧后关流，无则空 EOF 立即收尾（不读本地 `RunRegistry`）。**修正原 `:265` 矛盾表述**：现有 `async_stream_sse`（`run.rs:426-438`）对**任何** `RunInterrupted`（含 Held）都会在发完后 `break` 关流；因此不能承诺「跨审批保持同一 SSE 连接」。P1 准入排除会触发人工确认的会话，运行期若意外触发确认也显式 `Failed` + `RunError` 收口关流；P2 审批挂起后重挂应走刷新/`run/stream` 查询 `unfinished=true` 重新订阅。
      - `POST /cancel`（`run.rs:507-528`）：原生分支调 `control.cancel(tenant, session)`（内部 `request_cancel`），返回 `{canceled: fired}` 与既有 `false` 幂等语义一致（前端只认 `canceled` 字段）。
-     - `POST /steer`（`run.rs:478-505`）在 P1 可暂仍走 307（见下），或在 P3 提前切原生 `control.steer`。
+     - `POST /steer`（`run.rs:478-505`）：P1 原生会话**强制直连** `control.steer`（写共享 `adk_native_steer_inbox`），立即返回 `{steerId}`；执行端拉取调本机 `Runner::steer` 后经 bus 推 `SteerAccepted`，**删去任何 legacy 307 兜底**（legacy `AgentService::steer` 在猜测的 307 目标节点上找不到本机 Runner，约 1-1/N 概率失败）。
   3. **307 处置决策（P1 建议「原生命中直去 307，旧会话保留 307 兼容过渡」）**：
      - `sse_routing_mw`（`crates/http-api/src/routing.rs:128`）在按 `extract_session_id` 命中 `/run|run/stream|cancel` 且该会话灰度钉住为原生时，**直接放行不调用 `ClusterRouter::decide`**。这比「P1 先保留 307」更彻底且风险更低：因为原生路径根本不读本机内存，307 到任何其他节点也一样工作，307 只剩一个额外跳转开销和「目标节点停机导致自环/不可达」风险；在 `ClusterRouter` 里加 `native_kernel: bool` 或 middleware state 传入 `AppConfig` 只读开关即可（`routing_test.rs` 两处字面量同步）。
-     - 若灰度会话内存在「P1 早期 steer 尚未切」的缺口，steer 可单独在灰度期短暂保留 307，或 P1 同步接入 `control.steer`（切片 T9 已实现并通过，P1 直接接入边际工作量很小——建议 P1 一并接入 steer 和 approve，直接全去 attended 307，但把 P2 完整 SQL ApprovalStore 替换旧窄表卡片联动的收尾留到 P2，见下）。
+     - `sse_routing_mw` 拦截面中的 `/run`、`/run/stream`、`cancel`、`steer` 对 `use_native(session_id)==true` 一律直接 `next.run(req)` 本机处理（在既有 Bearer 鉴权、会话存在性与 `set_audit_scope` 之后短路放行，审计作用域不丢），不调 `ClusterRouter::decide` 不发 307；`/events` 与 legacy 会话逻辑一行不动。
+     - **P1 审批边界选定方案 A（M-5）**：P1 灰度准入只放行生效策略为免确认（`auto_approve` 即本仓 Never 等价档，`wire::dto::resolve_approval_policy` 解析）且无团队/租户生效强制 `Ask` 规则（`shell_rules` `action=1 enabled=true` 且团队锚匹配或为租户全域）的会话；解析失败/拿不准一律留 legacy。原生 attempt 若意外触发工具确认（`tool_confirmation` / Undecided held），**不静默 park 成 Waiting**，而是 WARN「非免确认会话漏入 native」并显式 `Failed`（retryable:false）+ `RunError` 终态帧与 transcript 错误行收口。窄表卡片投影与 `/api/runs/{run_id}/approve` 原生闭环完整留 P2。P1 顺手修复 H-2（`control.approve` 非幂等与泛化 wake）供 P2 复用。
   4. 补齐切片到生产的装配 parity（从 `AgentService::assemble` 对齐项）：
      - `board` 未完结注入（`service.rs:344-361`）在原生首轮 user turn 前按幂等 drain 合并（切片当前只挂了 board `runtime_toolsets`，digest/pending drain 未挂，列为 P1 必补差）；
      - 附件归一化 `attachments.normalize`（切片 `user_content_of` 只拼了文本 parts，`native_kernel.rs` 该方法；生产从 input attachments 或 enqueue 前归一化结果组装 Content）；

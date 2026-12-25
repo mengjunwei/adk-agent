@@ -1,0 +1,831 @@
+//! 存储后端句柄、`SteerInboxStore`（含 PG 建表 advisory lock 与 steer 状态回收）、
+//! 以及 `SliceRunStore` 装饰器（M-1 pre-park 心跳刷新 + directive 单次 finish 翻译）。
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use adk_core::run_store::{RUN_NOT_FOUND_CODE, RUN_STALE_EPOCH_CODE, run_not_found_error};
+use adk_core::{
+    ActionLedger, ApprovalStore, DurableRunStore, Enqueued, NewRun, RunCheckpointRef, RunFilter,
+    RunOutcome, RunRecord, RunState,
+};
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::Row as _;
+use util::{AppError, AppResult};
+
+use super::{DIRECTIVE_KEY, DynRunStore, adk_to_app};
+
+// ---------------------------------------------------------------------------
+// NativeStores：框架原生 SQL run / approval / action-ledger store + 自建 steer/终态标记表
+// ---------------------------------------------------------------------------
+
+pub struct NativeStores {
+    pub inner_runs: Arc<dyn DurableRunStore>,
+    pub approvals: Arc<dyn ApprovalStore>,
+    pub action_ledger: Arc<dyn ActionLedger>,
+    pub steer: SteerInboxStore,
+}
+
+impl fmt::Debug for NativeStores {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeStores").finish_non_exhaustive()
+    }
+}
+
+impl NativeStores {
+    pub async fn connect_sqlite(database_url: &str) -> AppResult<Self> {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+        use std::str::FromStr as _;
+        let opts = SqliteConnectOptions::from_str(database_url)
+            .map_err(|e| AppError::Database(format!("sqlite url 解析失败：{e}")))?
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_secs(30))
+            .journal_mode(SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with(opts)
+            .await
+            .map_err(|e| AppError::Database(format!("sqlite pool 连接失败：{e}")))?;
+        Self::from_sqlite_pool(pool).await
+    }
+
+    pub async fn from_sqlite_pool(pool: sqlx::SqlitePool) -> AppResult<Self> {
+        let runs = adk_session::SqliteRunStore::from_pool(pool.clone());
+        runs.migrate().await.map_err(|e| adk_to_app(&e))?;
+        let approvals = adk_session::SqliteApprovalStore::from_pool(pool.clone());
+        approvals.migrate().await.map_err(|e| adk_to_app(&e))?;
+        let ledger = adk_session::SqliteActionLedger::from_pool(pool.clone());
+        ledger.migrate().await.map_err(|e| adk_to_app(&e))?;
+        let steer = SteerInboxStore::Sqlite(pool);
+        steer.migrate().await?;
+        Ok(Self {
+            inner_runs: Arc::new(runs),
+            approvals: Arc::new(approvals),
+            action_ledger: Arc::new(ledger),
+            steer,
+        })
+    }
+
+    #[cfg(feature = "postgres")]
+    pub async fn connect_postgres(dsn: &str) -> AppResult<Self> {
+        let pool = sqlx::PgPool::connect(dsn)
+            .await
+            .map_err(|e| AppError::Database(format!("pg pool 连接失败：{e}")))?;
+        Self::from_pg_pool(pool).await
+    }
+
+    #[cfg(feature = "postgres")]
+    pub async fn from_pg_pool(pool: sqlx::PgPool) -> AppResult<Self> {
+        let runs = adk_session::PostgresRunStore::from_pool(pool.clone());
+        runs.migrate().await.map_err(|e| adk_to_app(&e))?;
+        let approvals = adk_session::PostgresApprovalStore::from_pool(pool.clone());
+        approvals.migrate().await.map_err(|e| adk_to_app(&e))?;
+        let ledger = adk_session::PostgresActionLedger::from_pool(pool.clone());
+        ledger.migrate().await.map_err(|e| adk_to_app(&e))?;
+        let steer = SteerInboxStore::Postgres(pool);
+        steer.migrate().await?;
+        Ok(Self {
+            inner_runs: Arc::new(runs),
+            approvals: Arc::new(approvals),
+            action_ledger: Arc::new(ledger),
+            steer,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SteerInboxStore：跨节点 steer 共享收件箱 + 终态原子标记表（同池、同事务迁移）
+// ---------------------------------------------------------------------------
+
+/// PG 固定 advisory lock key（M-4③）：多节点冷启动并发 migrate 串行化，防并发建表撞系统目录。
+#[cfg(feature = "postgres")]
+const STEER_PG_MIGRATION_LOCK: i64 = 729_417_365_001;
+
+const STEER_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS adk_native_steer_inbox (\
+    steer_id TEXT PRIMARY KEY, \
+    app_name TEXT NOT NULL, \
+    user_id TEXT NOT NULL, \
+    session_id TEXT NOT NULL, \
+    text TEXT NOT NULL, \
+    status TEXT NOT NULL, \
+    created_at_us BIGINT NOT NULL, \
+    dispatched_at_us BIGINT, \
+    dispatched_run_id TEXT, \
+    marker_steer_id TEXT)";
+
+const STEER_INDEX_DDL: &str = "\
+CREATE INDEX IF NOT EXISTS adk_native_steer_session \
+    ON adk_native_steer_inbox (app_name, user_id, session_id, status)";
+
+const MARKER_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS adk_native_terminal_marks (\
+    marker_key TEXT PRIMARY KEY, \
+    created_at_us BIGINT NOT NULL)";
+
+const EXTRA_STEER_COLUMN_NAMES: [&str; 3] =
+    ["dispatched_at_us", "dispatched_run_id", "marker_steer_id"];
+const SQLITE_ADD_COLUMN_SQL: [&str; 3] = [
+    "ALTER TABLE adk_native_steer_inbox ADD COLUMN dispatched_at_us BIGINT",
+    "ALTER TABLE adk_native_steer_inbox ADD COLUMN dispatched_run_id TEXT",
+    "ALTER TABLE adk_native_steer_inbox ADD COLUMN marker_steer_id TEXT",
+];
+const PG_ADD_COLUMN_SQL: [&str; 3] = [
+    "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS dispatched_at_us BIGINT",
+    "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS dispatched_run_id TEXT",
+    "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS marker_steer_id TEXT",
+];
+
+#[derive(Clone)]
+pub enum SteerInboxStore {
+    Sqlite(sqlx::SqlitePool),
+    #[cfg(feature = "postgres")]
+    Postgres(sqlx::PgPool),
+}
+
+impl fmt::Debug for SteerInboxStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SteerInboxStore").finish()
+    }
+}
+
+pub(crate) struct PendingSteer {
+    pub steer_id: String,
+    pub text: String,
+    pub marker_steer_id: Option<String>,
+}
+
+pub(crate) struct StaleSteer {
+    pub steer_id: String,
+    pub dispatched_run_id: Option<String>,
+    pub marker_steer_id: Option<String>,
+}
+
+impl SteerInboxStore {
+    pub fn sqlite_pool(&self) -> Option<&sqlx::SqlitePool> {
+        match self {
+            Self::Sqlite(pool) => Some(pool),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_) => None,
+        }
+    }
+
+    /// 迁移：PG 包事务级 `pg_advisory_xact_lock` 且所有 DDL 在同事务执行；SQLite 用
+    /// 显式 `BEGIN IMMEDIATE` 写事务串行化多进程冷启动建表/补列（M-4③）。仅在 server
+    /// 启动装配阶段执行一次，worker 运行期不并发裸跑 DDL。
+    pub async fn migrate(&self) -> AppResult<()> {
+        match self {
+            Self::Sqlite(pool) => self.migrate_sqlite(pool).await,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => self.migrate_pg(pool).await,
+        }
+    }
+
+    async fn migrate_sqlite(&self, pool: &sqlx::SqlitePool) -> AppResult<()> {
+        let mut conn = pool
+            .acquire()
+            .await
+            .map_err(|e| AppError::Database(format!("steer 迁移取连接失败：{e}")))?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| AppError::Database(format!("steer BEGIN IMMEDIATE 失败：{e}")))?;
+        let result = async {
+            for sql in [STEER_DDL, STEER_INDEX_DDL, MARKER_DDL] {
+                sqlx::query(sql)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer/标记表 DDL 失败：{e}")))?;
+            }
+            let existing: Vec<String> =
+                sqlx::query("SELECT name FROM pragma_table_info('adk_native_steer_inbox')")
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer 列探测失败：{e}")))?
+                    .into_iter()
+                    .map(|r| r.get::<String, _>(0))
+                    .collect();
+            for (col, ddl) in EXTRA_STEER_COLUMN_NAMES
+                .iter()
+                .zip(SQLITE_ADD_COLUMN_SQL.iter())
+            {
+                if !existing.iter().any(|c| c == col) {
+                    sqlx::query(*ddl)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| AppError::Database(format!("steer 补列 {col} 失败：{e}")))?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer COMMIT 失败：{e}")))?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn migrate_pg(&self, pool: &sqlx::PgPool) -> AppResult<()> {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(format!("steer 迁移事务开启失败：{e}")))?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(STEER_PG_MIGRATION_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(format!("pg_advisory_xact_lock 失败：{e}")))?;
+        for sql in [STEER_DDL, STEER_INDEX_DDL, MARKER_DDL] {
+            sqlx::query(sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(format!("PG steer/标记表 DDL 失败：{e}")))?;
+        }
+        for ddl in PG_ADD_COLUMN_SQL {
+            sqlx::query(ddl)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(format!("PG steer 补列失败：{e}")))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(format!("steer 迁移提交失败：{e}")))?;
+        Ok(())
+    }
+
+    pub(crate) async fn enqueue(
+        &self,
+        tenant_id: uuid::Uuid,
+        user_id: uuid::Uuid,
+        session_id: uuid::Uuid,
+        text: &str,
+    ) -> AppResult<String> {
+        let steer_id = uuid::Uuid::now_v7().to_string();
+        let now_us = Utc::now().timestamp_micros();
+        let app = tenant_id.to_string();
+        let user = user_id.to_string();
+        let sid = session_id.to_string();
+        const SQL: &str = "INSERT INTO adk_native_steer_inbox \
+             (steer_id, app_name, user_id, session_id, text, status, created_at_us) \
+             VALUES ($1, $2, $3, $4, $5, 'pending', $6)";
+        match self {
+            Self::Sqlite(pool) => {
+                sqlx::query(SQL)
+                    .bind(&steer_id)
+                    .bind(&app)
+                    .bind(&user)
+                    .bind(&sid)
+                    .bind(text)
+                    .bind(now_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer 入箱失败：{e}")))?;
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                sqlx::query(SQL)
+                    .bind(&steer_id)
+                    .bind(&app)
+                    .bind(&user)
+                    .bind(&sid)
+                    .bind(text)
+                    .bind(now_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer 入箱失败：{e}")))?;
+            }
+        }
+        Ok(steer_id)
+    }
+
+    pub(crate) async fn take_pending(
+        &self,
+        app_name: &str,
+        user_id: &str,
+        session_id: &str,
+        current_run_id: &str,
+    ) -> AppResult<Vec<PendingSteer>> {
+        const SELECT_SQL: &str = "\
+            SELECT steer_id, text, marker_steer_id FROM adk_native_steer_inbox \
+            WHERE app_name = $1 AND user_id = $2 AND session_id = $3 AND status = 'pending' \
+            ORDER BY created_at_us LIMIT 16";
+        let rows: Vec<(String, String, Option<String>)> = match self {
+            Self::Sqlite(pool) => sqlx::query_as(SELECT_SQL)
+                .bind(app_name)
+                .bind(user_id)
+                .bind(session_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("steer 读取失败：{e}")))?,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_as(SELECT_SQL)
+                .bind(app_name)
+                .bind(user_id)
+                .bind(session_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("steer 读取失败：{e}")))?,
+        };
+        let now_us = Utc::now().timestamp_micros();
+        const CLAIM_SQL: &str = "UPDATE adk_native_steer_inbox \
+             SET status = 'dispatched', dispatched_at_us = $1, dispatched_run_id = $2 \
+             WHERE steer_id = $3 AND status = 'pending'";
+        let mut out = Vec::with_capacity(rows.len());
+        for (steer_id, text, marker_steer_id) in rows {
+            let n = match self {
+                Self::Sqlite(pool) => sqlx::query(CLAIM_SQL)
+                    .bind(now_us)
+                    .bind(current_run_id)
+                    .bind(&steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer 领取失败：{e}")))?
+                    .rows_affected(),
+                #[cfg(feature = "postgres")]
+                Self::Postgres(pool) => sqlx::query(CLAIM_SQL)
+                    .bind(now_us)
+                    .bind(current_run_id)
+                    .bind(&steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer 领取失败：{e}")))?
+                    .rows_affected(),
+            };
+            if n > 0 {
+                out.push(PendingSteer {
+                    steer_id,
+                    text,
+                    marker_steer_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn stale_dispatched(&self, cutoff_us: i64) -> AppResult<Vec<StaleSteer>> {
+        const SQL: &str = "\
+            SELECT steer_id, dispatched_run_id, marker_steer_id FROM adk_native_steer_inbox \
+            WHERE status = 'dispatched' AND dispatched_at_us IS NOT NULL AND dispatched_at_us < $1 \
+            ORDER BY created_at_us LIMIT 64";
+        let rows: Vec<(String, Option<String>, Option<String>)> = match self {
+            Self::Sqlite(pool) => sqlx::query_as(SQL)
+                .bind(cutoff_us)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("steer stale 查询失败：{e}")))?,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_as(SQL)
+                .bind(cutoff_us)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("steer stale 查询失败：{e}")))?,
+        };
+        Ok(rows
+            .into_iter()
+            .map(
+                |(steer_id, dispatched_run_id, marker_steer_id)| StaleSteer {
+                    steer_id,
+                    dispatched_run_id,
+                    marker_steer_id,
+                },
+            )
+            .collect())
+    }
+
+    pub(crate) async fn set_status(&self, steer_id: &str, status: &str) -> AppResult<()> {
+        const SQL: &str = "\
+            UPDATE adk_native_steer_inbox SET status = $1 \
+            WHERE steer_id = $2 AND status IN ('pending', 'dispatched')";
+        match self {
+            Self::Sqlite(pool) => {
+                sqlx::query(SQL)
+                    .bind(status)
+                    .bind(steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer 状态更新失败：{e}")))?;
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                sqlx::query(SQL)
+                    .bind(status)
+                    .bind(steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer 状态更新失败：{e}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn requeue(&self, steer_id: &str) -> AppResult<()> {
+        self.set_status(steer_id, "pending").await
+    }
+
+    pub(crate) async fn record_marker(
+        &self,
+        steer_id: &str,
+        marker_steer_id: &str,
+    ) -> AppResult<()> {
+        const SQL: &str =
+            "UPDATE adk_native_steer_inbox SET marker_steer_id = $1 WHERE steer_id = $2";
+        match self {
+            Self::Sqlite(pool) => {
+                sqlx::query(SQL)
+                    .bind(marker_steer_id)
+                    .bind(steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer marker 记录失败：{e}")))?;
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                sqlx::query(SQL)
+                    .bind(marker_steer_id)
+                    .bind(steer_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer marker 记录失败：{e}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 终态幂等原子锚（M-2）：`ON CONFLICT DO NOTHING` 单条 SQL 决定唯一胜家，
+    /// SQLite 与 PG 都靠主键约束跨进程/跨 sweep 只放一个写入者进入终态落行+发帧临界区。
+    pub async fn claim_terminal_marker(&self, marker_key: &str) -> AppResult<bool> {
+        const SQL: &str = "\
+            INSERT INTO adk_native_terminal_marks (marker_key, created_at_us) \
+            VALUES ($1, $2) ON CONFLICT (marker_key) DO NOTHING";
+        let now_us = Utc::now().timestamp_micros();
+        let n = match self {
+            Self::Sqlite(pool) => sqlx::query(SQL)
+                .bind(marker_key)
+                .bind(now_us)
+                .execute(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("终态标记写入失败：{e}")))?
+                .rows_affected(),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query(SQL)
+                .bind(marker_key)
+                .bind(now_us)
+                .execute(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("终态标记写入失败：{e}")))?
+                .rows_affected(),
+        };
+        Ok(n > 0)
+    }
+
+    pub async fn release_terminal_marker(&self, marker_key: &str) -> AppResult<()> {
+        const SQL: &str = "DELETE FROM adk_native_terminal_marks WHERE marker_key = $1";
+        match self {
+            Self::Sqlite(pool) => {
+                sqlx::query(SQL)
+                    .bind(marker_key)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("终态标记回滚失败：{e}")))?;
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                sqlx::query(SQL)
+                    .bind(marker_key)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("终态标记回滚失败：{e}")))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SliceRunStore：epoch/心跳跟踪 + directive 终态单次翻译（M-1 pre-park 心跳）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct LeaseTrackInner {
+    pub(crate) epoch: u64,
+    pub(crate) valid_until: tokio::time::Instant,
+    pub(crate) lost: bool,
+}
+
+impl LeaseTrackInner {
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.lost && tokio::time::Instant::now() < self.valid_until
+    }
+}
+
+pub(crate) fn lock_track(m: &Mutex<LeaseTrackInner>) -> std::sync::MutexGuard<'_, LeaseTrackInner> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub struct SliceRunStore {
+    inner: DynRunStore,
+    tracks: DashMap<String, Arc<Mutex<LeaseTrackInner>>>,
+    lease_ttl: std::sync::atomic::AtomicU64,
+}
+
+impl fmt::Debug for SliceRunStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SliceRunStore")
+            .field("lease_ttl", &self.current_lease_ttl())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SliceRunStore {
+    pub fn new(inner: DynRunStore) -> Self {
+        Self {
+            inner,
+            tracks: DashMap::new(),
+            lease_ttl: std::sync::atomic::AtomicU64::new(30_000),
+        }
+    }
+
+    pub fn with_lease_ttl(self, ttl: Duration) -> Self {
+        self.set_lease_ttl(ttl);
+        self
+    }
+
+    pub fn set_lease_ttl(&self, ttl: Duration) {
+        self.lease_ttl.store(
+            ttl.as_millis().min(u128::from(u64::MAX)) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn current_lease_ttl(&self) -> Duration {
+        Duration::from_millis(
+            self.lease_ttl
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(50),
+        )
+    }
+
+    pub fn inner(&self) -> &DynRunStore {
+        &self.inner
+    }
+
+    pub(crate) fn track_for(
+        &self,
+        run_id: &str,
+        epoch: u64,
+    ) -> Option<Arc<Mutex<LeaseTrackInner>>> {
+        let track = self
+            .tracks
+            .get(run_id)
+            .map(|entry| Arc::clone(entry.value()))?;
+        if lock_track(&track).epoch == epoch {
+            Some(track)
+        } else {
+            None
+        }
+    }
+
+    pub fn detached_track(&self, epoch: u64, ttl: Duration) -> Arc<Mutex<LeaseTrackInner>> {
+        Arc::new(Mutex::new(LeaseTrackInner {
+            epoch,
+            valid_until: tokio::time::Instant::now() + ttl,
+            lost: false,
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct Directive {
+    kind: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    retryable: bool,
+    #[serde(default)]
+    backoff_ms: Option<u64>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    invocation_id: Option<String>,
+    #[serde(default)]
+    fingerprints: Option<Vec<String>>,
+    #[serde(default)]
+    expires_at: Option<DateTime<Utc>>,
+}
+
+fn directive_of(outcome: &RunOutcome) -> Option<Directive> {
+    let RunOutcome::Completed(value) = outcome else {
+        return None;
+    };
+    let raw = value.get(DIRECTIVE_KEY)?.clone();
+    serde_json::from_value(raw).ok()
+}
+
+/// 构造原生审批 park 指令载荷（供单测/内部 store 测试驱动 `SliceRunStore` park 分支）。
+pub fn park_directive_payload(session_id: impl Into<String>, fingerprints: Vec<String>) -> Value {
+    directive_value(json!({
+        "kind": "park",
+        "session_id": session_id.into(),
+        "fingerprints": fingerprints,
+        "expires_at": null,
+    }))
+}
+
+pub(crate) fn directive_value(payload: Value) -> Value {
+    json!({ DIRECTIVE_KEY: payload })
+}
+
+#[async_trait::async_trait]
+impl DurableRunStore for SliceRunStore {
+    async fn enqueue(&self, run: NewRun) -> adk_core::Result<Enqueued> {
+        self.inner.enqueue(run).await
+    }
+
+    async fn claim(
+        &self,
+        queue: &str,
+        worker: &str,
+        ttl: Duration,
+    ) -> adk_core::Result<Option<adk_core::ClaimedRun>> {
+        let claimed = self.inner.claim(queue, worker, ttl).await?;
+        if let Some(c) = &claimed {
+            self.tracks.insert(
+                c.record.run_id.clone(),
+                Arc::new(Mutex::new(LeaseTrackInner {
+                    epoch: c.epoch,
+                    valid_until: tokio::time::Instant::now() + ttl,
+                    lost: false,
+                })),
+            );
+        }
+        Ok(claimed)
+    }
+
+    async fn heartbeat(&self, run_id: &str, epoch: u64, ttl: Duration) -> adk_core::Result<bool> {
+        let sent = tokio::time::Instant::now();
+        match self.inner.heartbeat(run_id, epoch, ttl).await {
+            Ok(cancel) => {
+                if let Some(track) = self.track_for(run_id, epoch) {
+                    let mut g = lock_track(&track);
+                    g.valid_until = sent + ttl;
+                    g.lost = false;
+                }
+                Ok(cancel)
+            }
+            Err(e) => {
+                if (e.code == RUN_STALE_EPOCH_CODE || e.code == RUN_NOT_FOUND_CODE)
+                    && let Some(track) = self.track_for(run_id, epoch)
+                {
+                    lock_track(&track).lost = true;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn set_checkpoint(
+        &self,
+        run_id: &str,
+        epoch: u64,
+        checkpoint: RunCheckpointRef,
+    ) -> adk_core::Result<()> {
+        self.inner.set_checkpoint(run_id, epoch, checkpoint).await
+    }
+
+    async fn wait(
+        &self,
+        run_id: &str,
+        epoch: u64,
+        until: Option<DateTime<Utc>>,
+    ) -> adk_core::Result<()> {
+        let r = self.inner.wait(run_id, epoch, until).await;
+        if r.is_ok() {
+            self.tracks.remove(run_id);
+        }
+        r
+    }
+
+    async fn wake(&self, run_id: &str) -> adk_core::Result<()> {
+        self.inner.wake(run_id).await
+    }
+
+    async fn finish(
+        &self,
+        run_id: &str,
+        epoch: u64,
+        outcome: RunOutcome,
+    ) -> adk_core::Result<RunRecord> {
+        let res = match directive_of(&outcome) {
+            Some(d) if d.kind == "cancelled" => {
+                self.inner
+                    .finish(run_id, epoch, RunOutcome::Cancelled)
+                    .await
+            }
+            Some(d) if d.kind == "failed" => {
+                self.inner
+                    .finish(
+                        run_id,
+                        epoch,
+                        RunOutcome::Failed {
+                            error: d.error.unwrap_or_else(|| "attempt failed".to_string()),
+                            retryable: d.retryable,
+                            backoff: d.backoff_ms.map(Duration::from_millis),
+                        },
+                    )
+                    .await
+            }
+            Some(d) if d.kind == "park" => {
+                // M-1：对齐 worker.rs:1096-1108 pre-park cancel 刷新——先 heartbeat 刷新
+                // 租约并读 `cancel_requested`（WAIT SQL 本身不查 cancel_requested）。
+                match self
+                    .inner
+                    .heartbeat(run_id, epoch, self.current_lease_ttl())
+                    .await
+                {
+                    Ok(true) => {
+                        // 取消已落库：转单次 finish(Cancelled)，绝不进 Waiting。
+                        self.tracks.remove(run_id);
+                        self.inner
+                            .finish(run_id, epoch, RunOutcome::Cancelled)
+                            .await
+                    }
+                    Ok(false) => {
+                        let session_id = d.session_id.unwrap_or_default();
+                        let fingerprints = d.fingerprints.unwrap_or_default();
+                        self.inner
+                            .set_checkpoint(
+                                run_id,
+                                epoch,
+                                RunCheckpointRef::AwaitingApproval {
+                                    session_id,
+                                    invocation_id: d.invocation_id,
+                                    fingerprints,
+                                    expires_at: d.expires_at,
+                                },
+                            )
+                            .await?;
+                        self.inner.wait(run_id, epoch, d.expires_at).await?;
+                        self.tracks.remove(run_id);
+                        match self.inner.get(run_id).await? {
+                            Some(r) if r.state == RunState::Waiting && r.cancel_requested => {
+                                // 心跳与 wait 微窗口内又到达的 cancel：Waiting 行 request_cancel
+                                // 直接转 Cancelled 终态（REQUEST_CANCEL SQL 非 Running 即终态）。
+                                self.inner.request_cancel(run_id).await?;
+                                match self.inner.get(run_id).await? {
+                                    Some(rec) => Ok(rec),
+                                    None => Err(run_not_found_error(run_id)),
+                                }
+                            }
+                            Some(rec) => Ok(rec), // 真正进入 Waiting（或已被外部并发改变状态）
+                            None => Err(run_not_found_error(run_id)),
+                        }
+                    }
+                    Err(e) => {
+                        if e.code == RUN_STALE_EPOCH_CODE || e.code == RUN_NOT_FOUND_CODE {
+                            self.tracks.remove(run_id);
+                        }
+                        Err(e) // stale/存储错：不写 park，外层也不触发 on_finish
+                    }
+                }
+            }
+            _ => self.inner.finish(run_id, epoch, outcome).await,
+        };
+        if let Ok(rec) = &res
+            && rec.state != RunState::Running
+        {
+            self.tracks.remove(run_id);
+        }
+        res
+    }
+
+    async fn request_cancel(&self, run_id: &str) -> adk_core::Result<()> {
+        self.inner.request_cancel(run_id).await
+    }
+
+    async fn get(&self, run_id: &str) -> adk_core::Result<Option<RunRecord>> {
+        self.inner.get(run_id).await
+    }
+
+    async fn list(&self, filter: RunFilter) -> adk_core::Result<Vec<RunRecord>> {
+        self.inner.list(filter).await
+    }
+
+    async fn prune(&self, finished_before: DateTime<Utc>) -> adk_core::Result<u64> {
+        self.inner.prune(finished_before).await
+    }
+}

@@ -121,6 +121,16 @@ pub struct HaSection {
     /// SQL ApprovalStore 与 wake 驱动审批恢复，控制面 run_status/cancel 直查/直写
     /// DurableRunStore 而不依赖本机 RunRegistry。灰度期须配合独立 queue 蓝绿切换。
     pub native_kernel_enabled: bool,
+    /// 原生内核新会话灰度百分比（0..=100，默认 0 = 不灰度新会话；已有 native 非终态
+    /// 行的会话由 drain-pin 继续钉在 native 直到排空，不受本值回退影响）。
+    pub native_kernel_rollout_percent: u8,
+    /// 原生 DurableWorker 单 attempt `run_timeout`（秒，默认 600）：超时由框架判 Failed
+    /// 并经 `on_finish` 兜底发 RunError 终态行/帧；也约束优雅停机最坏等待。
+    pub native_kernel_run_timeout_secs: u64,
+    /// 原生 LlmAgent 装配缓存最大条目数（默认 256，超出按最近最少使用 LRU 淘汰）。
+    pub native_agent_cache_max_entries: u32,
+    /// 跨节点 steer `dispatched` 未确认回收阈值（秒，默认 30；仅在原 attempt 非 Running 时回收）。
+    pub native_steer_reclaim_secs: u64,
 }
 
 impl Default for HaSection {
@@ -132,6 +142,10 @@ impl Default for HaSection {
             attended_lease_ttl_secs: 60,
             attended_poll_interval_ms: 2000,
             native_kernel_enabled: false,
+            native_kernel_rollout_percent: 0,
+            native_kernel_run_timeout_secs: 600,
+            native_agent_cache_max_entries: 256,
+            native_steer_reclaim_secs: 30,
         }
     }
 }
@@ -172,6 +186,17 @@ impl HaSection {
                 "[ha] attended_poll_interval_ms 必须 ≥ 200（恢复轮询间隔下限），实际 {}",
                 self.attended_poll_interval_ms
             )));
+        }
+        if self.native_kernel_rollout_percent > 100 {
+            return Err(AppError::Invalid(format!(
+                "[ha] native_kernel_rollout_percent 必须 ≤ 100，实际 {}",
+                self.native_kernel_rollout_percent
+            )));
+        }
+        if self.native_kernel_run_timeout_secs < 1 {
+            return Err(AppError::Invalid(
+                "[ha] native_kernel_run_timeout_secs 必须 ≥ 1".to_string(),
+            ));
         }
         Ok(())
     }

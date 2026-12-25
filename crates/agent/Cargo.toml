@@ -10,10 +10,13 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+# 默认开启原生多节点内核（含 PG 后端类型），保证默认 server/clippy/test -p agent 都编译并覆盖；
+# 显式裁剪用 default-features = false（代码内以 feature = "native-kernel" 门控）。
+default = ["native-kernel", "postgres"]
 test-support = []
 # adk-rust 原生多节点执行内核垂直切片（DurableWorker + DurableRunStore + SQL ApprovalStore）：
-# 默认关闭，不改编排现状；开启后复用共享内核同时服务 solo(SQLite) 与 cluster(PG)。
+# 默认编入编译面（见上方 default），运行时由 `[ha] native_kernel_enabled`（默认 false）控制是否装配；
+# 开启后复用同一套 DurableWorker 内核同时服务 solo(SQLite) 与 cluster(PG)。
 native-kernel = ["dep:adk-server"]
 postgres = ["adk-session/postgres"]
 
@@ -52,6 +55,9 @@ futures.workspace = true
 dashmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+base64.workspace = true
+sea-orm.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 

@@ -9,7 +9,7 @@ mod harness;
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::{ApprovalScope, Llm, OnConflict, RunState, ToolApproval};
+use adk_core::{Llm, OnConflict, RunState};
 use adk_model::ScriptedResponse;
 use adk_session::SessionService as _;
 use agent::native_kernel::NativeKernelConfig;
@@ -304,7 +304,8 @@ async fn t3_cross_node_cancel_via_request_cancel_to_cancelled() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t4_approval_park_sql_store_decide_on_other_node_wake_no_reexecute() {
+async fn t4_p1_runtime_unexpected_confirmation_fails_explicitly_not_waiting() {
+    // PM 一.1 方案 A + 运行期防呆：P1 非免确认漏入会触发确认 → 绝不 park Waiting，显式 Failed + RunError。
     let done_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let held_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let toolset = build_registry(vec![
@@ -324,18 +325,18 @@ async fn t4_approval_park_sql_store_decide_on_other_node_wake_no_reexecute() {
     let session = fx.session(tenant, owner).await;
 
     let llm = Arc::new(adk_model::ScriptedLlm::new(
-        "t4-script",
+        "t4-guard",
         vec![
             ScriptedResponse::function_call("prep_step", serde_json::json!({"step": 1})),
             ScriptedResponse::function_call("danger_step", serde_json::json!({"step": 2})),
-            ScriptedResponse::text("approval-resume-completed"),
+            ScriptedResponse::text("should-not-be-reached-after-confirm"),
         ],
     ));
     let models: Arc<dyn agent::native_kernel::NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
     let cfg = simple_cfg();
     let stores_a = fx.stores().await;
-    let node_a = fx.spawn_node(&cfg, stores_a, models.clone(), true, None);
+    let node_a = fx.spawn_node(&cfg, stores_a, models, true, None);
 
     let stores_b = fx.stores().await;
     let control_b = fx.node_control(&cfg, stores_b.clone());
@@ -344,165 +345,80 @@ async fn t4_approval_park_sql_store_decide_on_other_node_wake_no_reexecute() {
         .await
         .unwrap_or_else(|e| panic!("sub: {e}"));
 
-    let input = run_input("biz-t4", "先准备再执行危险操作");
+    let input = run_input("biz-t4-p1", "先准备再执行危险操作");
     let sub = control_b
         .submit(tenant, team, owner, session, &input, OnConflict::Reject)
         .await
         .unwrap_or_else(|e| panic!("submit: {e}"));
 
-    wait_until("park 为 Waiting/AwaitingApproval", Duration::from_secs(15), || {
-        let runs = stores_b.inner_runs.clone();
-        let id = sub.durable_run_id.clone();
-        async move {
-            matches!(runs.get(&id).await, Ok(Some(r)) if r.state == RunState::Waiting
-                && matches!(&r.checkpoint, Some(adk_core::RunCheckpointRef::AwaitingApproval { fingerprints, .. }) if !fingerprints.is_empty()))
-        }
-    })
-    .await;
-    let parked_rec = stores_b
+    let events = collect_until_terminal(&mut bus_b, Duration::from_secs(15)).await;
+    assert_eq!(
+        events.iter().filter(|e| is_terminal_ev(e)).count(),
+        1,
+        "终态帧唯一：{events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(wire::SseEvent::RunError { .. })),
+        "应发 RunError 而非 Held RunInterrupted/RunFinished：{events:?}"
+    );
+    let rec = stores_b
         .inner_runs
         .get(&sub.durable_run_id)
         .await
         .unwrap_or_else(|e| panic!("get: {e}"))
         .unwrap_or_else(|| panic!("missing"));
-    let fingerprint = match &parked_rec.checkpoint {
-        Some(adk_core::RunCheckpointRef::AwaitingApproval { fingerprints, .. }) => {
-            fingerprints[0].clone()
-        }
-        other => panic!("checkpoint 应为 AwaitingApproval，实际 {other:?}"),
-    };
-    assert_eq!(parked_rec.attempt, 1, "park 不消耗额外 attempt");
-    assert!(parked_rec.lease_owner.is_none(), "park 必须释放租约");
-    let parked_status = control_b
-        .run_status(tenant, session)
-        .await
-        .unwrap_or_else(|e| panic!("st: {e}"));
-    assert!(
-        parked_status.unfinished
-            && !parked_status.running
-            && parked_status.state == Some(RunState::Waiting)
+    assert_eq!(
+        rec.state,
+        RunState::Failed,
+        "意外确认必须 Failed 终态，实际 {:?}",
+        rec.state
+    );
+    assert_ne!(
+        rec.state,
+        RunState::Waiting,
+        "绝不许停在 Waiting 让用户看不到审批卡"
     );
     assert_eq!(
         done_calls.load(std::sync::atomic::Ordering::SeqCst),
         1,
-        "挂起前 prep_step 已执行一次"
+        "前置无确认工具已执行 1 次"
     );
     assert_eq!(
         held_calls.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "未批准前 danger_step 绝不执行"
+        "需确认工具未获批绝不执行"
     );
-
-    let scope = ApprovalScope::new(tenant.to_string(), owner.to_string(), session.to_string());
-    let pending_before = stores_b
-        .approvals
-        .pending(&scope)
-        .await
-        .unwrap_or_else(|e| panic!("pending: {e}"));
-    assert!(
-        pending_before.iter().any(|p| p.fingerprint == fingerprint),
-        "框架 SQL ApprovalStore 中应有该 pending（SqliteApprovalStore）"
-    );
-
-    if let Some(w) = node_a.worker.as_ref() {
-        w.abort();
-    }
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    let woken = control_b
-        .approve(&scope, &fingerprint, ToolApproval::approve())
-        .await
-        .unwrap_or_else(|e| panic!("approve: {e}"));
-    assert!(woken, "approve 必须唤醒目标 run");
-
-    let node_c = fx.spawn_node(&cfg, fx.stores().await, models, true, None);
-
-    let mut all_frames = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(20), async {
-        while let Some(ev) = bus_b.recv().await {
-            let is_final =
-                matches!(&ev, wire::SseEvent::RunFinished { run_id } if run_id == "biz-t4");
-            all_frames.push(ev);
-            if is_final {
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(
-        all_frames
-            .iter()
-            .any(|e| matches!(e, wire::SseEvent::RunFinished { run_id } if run_id == "biz-t4")),
-        "外部节点 wake 后必须收到最终 RunFinished，实际帧：{all_frames:?}"
-    );
-    assert_eq!(
-        done_calls.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "已完成 prep_step 在审批恢复后零二次执行"
-    );
-    assert_eq!(
-        held_calls.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "获批 held 工具恰好执行一次"
-    );
-
-    let final_rec = stores_b
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rec.attempt, 1, "非重试防呆失败不重跑（attempt=1）");
+    let rec2 = stores_b
         .inner_runs
         .get(&sub.durable_run_id)
         .await
         .unwrap_or_else(|e| panic!("get: {e}"))
         .unwrap_or_else(|| panic!("missing"));
-    assert_eq!(
-        final_rec.state,
-        RunState::Completed,
-        "run 应收口 Completed 而非 AwaitingApproval 死循环：{final_rec:?}"
-    );
-    assert_eq!(
-        final_rec.attempt, 1,
-        "Waiting wake claim 不增 attempt（run_store.rs:178）"
+    assert_eq!(rec2.state, RunState::Failed, "状态保持 Failed");
+    assert_eq!(rec2.attempt, 1);
+    let st = control_b
+        .run_status(tenant, session)
+        .await
+        .unwrap_or_else(|e| panic!("st: {e}"));
+    assert!(
+        !st.unfinished && !st.running,
+        "失败后 run_status 非活跃，无残留挂起"
     );
 
-    let requests = llm.requests();
-    assert_eq!(
-        requests.len(),
-        3,
-        "三次模型调用（call1/call2/恢复后最终轮），实际 {}",
-        requests.len()
-    );
-    let last = &requests[2];
-    let texts: String = last
-        .contents
-        .iter()
-        .flat_map(|c| c.parts.iter())
-        .filter_map(|p| match p {
-            adk_core::Part::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let reader = fx.transcript_reader();
+    let rows = reader
+        .read(session, 0, 200)
+        .await
+        .unwrap_or_else(|e| panic!("read: {e}"));
     assert!(
-        texts.contains("先准备再执行危险操作"),
-        "恢复轮模型仍见完整历史用户输入：{texts}"
-    );
-    let fr_count = last
-        .contents
-        .iter()
-        .flat_map(|c| c.parts.iter())
-        .filter(|p| matches!(p, adk_core::Part::FunctionResponse { .. }))
-        .count();
-    assert!(
-        fr_count >= 2,
-        "模型请求含已完成与恢复工具两条结果，实际 {fr_count}"
+        rows.iter()
+            .any(|r| r.kind == transcript::EventKind::RUN_ERROR),
+        "transcript 有 RUN_ERROR 行"
     );
 
-    assert!(
-        !control_b
-            .run_status(tenant, session)
-            .await
-            .unwrap_or_else(|e| panic!("st: {e}"))
-            .running
-    );
-    if let Some(w) = node_c.worker.as_ref() {
+    if let Some(w) = node_a.worker.as_ref() {
         w.abort();
     }
     fx.cleanup().await;
@@ -681,6 +597,6 @@ async fn solo_single_process_sqlite_same_kernel_end_to_end() {
             .unwrap_or_else(|e| panic!("st: {e}"))
             .running
     );
-    worker.shutdown().await;
+    worker.shutdown(Duration::from_secs(5)).await;
     fx.cleanup().await;
 }

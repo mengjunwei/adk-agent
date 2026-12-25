@@ -48,6 +48,15 @@ pub struct SessionLeaseGuard {
     pub generation: i64,
 }
 
+/// 跨链启动互斥栅栏（item 132 P1 H-1）：legacy `AgentService::run` 在已取得
+/// `leases` 会话 guard 之后、装配执行之前调用。native 队列若已有同会话非终态行
+/// 则返回 `AppError::Conflict`（调用方负责释放刚取得的 guard）——与 native `submit`
+/// 在同一把会话 guard 锁内入队互为临界区，消除跨队列 check-then-act TOCTOU。
+#[async_trait::async_trait]
+pub trait SessionStartCrossGuard: Send + Sync {
+    async fn check_legacy_can_start(&self, session_id: Uuid) -> AppResult<()>;
+}
+
 /// 会话互斥窄接口（框架 `adk_core::LeaseStore` 桥接；L4 可换分布式实现）。
 #[async_trait::async_trait]
 pub trait SessionLease: Send + Sync {
@@ -231,6 +240,8 @@ pub struct AgentDeps {
     /// L3 approval::ApprovalGateImpl（可为 None：工具确认一律超时拒绝）
     pub approvals: Option<Arc<dyn ApprovalStore>>,
     pub leases: Arc<dyn SessionLease>,
+    /// native 开启时注入的跨队列反向检查钩子（默认 None = legacy 行为零差异）。
+    pub native_cross_guard: Option<Arc<dyn SessionStartCrossGuard>>,
     /// 审批等待超时
     pub approval_timeout: Duration,
     /// attended run 会话互斥租约 TTL（HA H1-b 可配置化：`[ha].session_lease_ttl_secs`
