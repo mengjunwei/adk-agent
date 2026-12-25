@@ -108,6 +108,8 @@ adk-agent = { version = "3.1.0", default-features = false }
 adk-eval = "3.1.0"  # TraceAnalyzer：LoopGuard 循环判定（工具调用冗余/重复识别，轻量无重依赖）
 adk-browser = "3.1.0"  # WebDriver 真浏览器工具集（thirtyfour 驱动 Chrome——JS 壳/SPA/反爬页的升级通道）
 adk-runner = { version = "3.1.0", default-features = false, features = ["context-compaction"] }
+# 原生多节点执行内核垂直切片（item 132）：仅 agent 的 native-kernel feature 引用 background 模块
+adk-server = { version = "3.1.0", default-features = false }
 adk-session = { version = "3.1.0", default-features = false, features = ["sqlite"] } # sqlite run store（DurableRunStore/ScheduleStore 后端）
 # 记忆域双后端并存编译（[memory] 配置驱动择一装配）：sqlite-memory=单机 FTS5 关键词；
 # database-memory=集群 PG（自带 tsvector 关键词回落——V1 纯关键词不接 EmbeddingProvider，

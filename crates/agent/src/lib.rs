@@ -12,6 +12,8 @@ pub mod hooks;
 pub mod identity;
 pub mod loop_guard;
 pub mod memory;
+#[cfg(feature = "native-kernel")]
+pub mod native_kernel;
 pub mod normalize;
 pub mod precompact;
 pub mod prompts;

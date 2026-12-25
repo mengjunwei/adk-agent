@@ -115,6 +115,12 @@ pub struct HaSection {
     /// 队列积压（crash 残留/未认领 run）的周期；inline 交接（同节点 begin 排干
     /// 捎带）不经此间隔。缺省 2000。
     pub attended_poll_interval_ms: u64,
+    /// adk-rust 原生多节点执行内核开关（item 132 垂直切片，需编译 feature
+    /// `agent/native-kernel` 才会装配）：缺省 false 走既有 attended 自研执行/恢复链。
+    /// 开启后使用框架 DurableWorker + 共享 DurableRunStore（独立队列隔离）+
+    /// SQL ApprovalStore 与 wake 驱动审批恢复，控制面 run_status/cancel 直查/直写
+    /// DurableRunStore 而不依赖本机 RunRegistry。灰度期须配合独立 queue 蓝绿切换。
+    pub native_kernel_enabled: bool,
 }
 
 impl Default for HaSection {
@@ -125,6 +131,7 @@ impl Default for HaSection {
             node_sync_interval_secs: 5,
             attended_lease_ttl_secs: 60,
             attended_poll_interval_ms: 2000,
+            native_kernel_enabled: false,
         }
     }
 }
