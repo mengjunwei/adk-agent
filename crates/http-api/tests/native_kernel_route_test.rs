@@ -847,10 +847,22 @@ async fn http_cross_instance_steer_and_cancel_no_307() {
         body_json(c1).await["data"]["canceled"],
         serde_json::json!(true)
     );
-    let frames_c = tokio::time::timeout(Duration::from_secs(10), post_c)
-        .await
-        .unwrap_or_else(|_| panic!("cancel 后 SSE 及时 EOF"))
-        .unwrap_or_else(|e| panic!("join c: {e}"));
+    let frames_c = match tokio::time::timeout(Duration::from_secs(10), post_c).await {
+        Ok(r) => r.unwrap_or_else(|e| panic!("join c: {e}")),
+        Err(_) => {
+            let rows = rig2.run_row(sid2).await;
+            let info: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    format!(
+                        "state={:?} attempt={} cancel_req={} lease_owner={:?} err={:?} result={:?}",
+                        r.state, r.attempt, r.cancel_requested, r.lease_owner, r.error, r.result
+                    )
+                })
+                .collect();
+            panic!("cancel 后 SSE 未及时 EOF；durable rows={info:?}");
+        }
+    };
     let terms: Vec<_> = frames_c
         .iter()
         .filter(|(n, _)| matches!(n.as_str(), "run_finished" | "run_error" | "run_interrupted"))
@@ -860,12 +872,22 @@ async fn http_cross_instance_steer_and_cancel_no_307() {
         terms[0].0, "run_interrupted",
         "cancel 终态为 RunInterrupted"
     );
-    assert!(
-        rig2.run_row(sid2)
-            .await
+    {
+        let rows = rig2.run_row(sid2).await;
+        let info: Vec<String> = rows
             .iter()
-            .any(|r| r.state == RunState::Cancelled)
-    );
+            .map(|r| {
+                format!(
+                    "id={} state={:?} attempt={} epoch={} cancel_req={} err={:?}",
+                    r.run_id, r.state, r.attempt, r.lease_epoch, r.cancel_requested, r.error
+                )
+            })
+            .collect();
+        assert!(
+            rows.iter().any(|r| r.state == RunState::Cancelled),
+            "cancel 测试行无 Cancelled：{info:?}; frames_c={frames_c:?}"
+        );
+    }
     // 重复 cancel 幂等 HTTP 200 成功回执不报错不 307。
     let c2 = rig2
         .send(
@@ -1021,7 +1043,6 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
     }
     assert!(active);
 
-    // 回退开关切到 0 且关闭总开关：drain-pin 仍使读/写链钉在 native。
     rig.gate.set_rollout_percent(0);
     rig.gate.set_enabled(false);
     let st = rig
@@ -1035,7 +1056,7 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
     assert_eq!(
         st.status(),
         StatusCode::OK,
-        "回退后在途 native 会话 run_status 仍不 307 且查 native"
+        "回退后在途 native 会话 run_status 仍不 307"
     );
     assert_eq!(
         body_json(st).await["data"]["running"],
@@ -1043,16 +1064,13 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
         "drain-pin 期间 run_status 不漂移成 legacy running:false"
     );
 
-    // 同会话第二个 POST /run 回退期仍落 native 分支并被并发键/准入拒 409（绝不进 legacy 双执行）。
     let second = HttpRig::run_sse_post(&rig.app_b, sid, &rig.token, "second must conflict").await;
     assert_eq!(
         second.status(),
         StatusCode::CONFLICT,
-        "在途 native run 未完结时第二 POST 必 409 而非 legacy 双跑，实际 {}",
-        second.status()
+        "在途 native run 未完结时第二 POST 必 409"
     );
 
-    // cancel 也仍钉在 native 生效。
     let c = rig
         .send(
             &rig.app_b,
@@ -1068,12 +1086,27 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
     );
     let _ = tokio::time::timeout(Duration::from_secs(10), post1).await;
 
+    let rows_h1 = rig.run_row(sid).await;
+    let info: Vec<String> = rows_h1
+        .iter()
+        .map(|r| {
+            format!(
+                "id={} state={:?} attempt={} epoch={} cancel_req={} owner={:?} err={:?}",
+                r.run_id,
+                r.state,
+                r.attempt,
+                r.lease_epoch,
+                r.cancel_requested,
+                r.lease_owner,
+                r.error
+            )
+        })
+        .collect();
     assert!(
-        rig.run_row(sid)
-            .await
-            .iter()
-            .any(|r| r.state == RunState::Cancelled)
+        rows_h1.iter().any(|r| r.state == RunState::Cancelled),
+        "H-1 非 Cancelled rows={info:?}"
     );
+
     assert_eq!(
         rig.assignments_count(sid).await,
         0,
@@ -1091,12 +1124,10 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
             &serde_json::Value::Null,
         )
         .await;
-    // 排空且开关仍关时该会话回到 legacy 链路：中间件恢复 legacy 307/assign（恰在此刻才落 1 行 assignment）。
     assert_eq!(
         st_after.status(),
         StatusCode::TEMPORARY_REDIRECT,
-        "排空后才回 legacy 307 链，实际 {}",
-        st_after.status()
+        "排空后才回 legacy 307 链"
     );
     assert_eq!(
         rig.assignments_count(sid).await,

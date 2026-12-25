@@ -599,6 +599,44 @@ impl NativeControlPlane {
                 .await
                 .map_err(|e| adk_to_app(&e))?;
         }
+        // 修正 claim 竞态：不能用 request_cancel 之前的旧 state 判断是否需补帧（读时 Queued、随后被
+        // claim 成 Running 时旧判断会对仍在执行的 run 提前发终态帧）。改为 request_cancel 后逐行
+        // 回读真实当前行态：**只有回读已处于终态**（Queued/Waiting 被取消直转 Cancelled 无 worker
+        // attempt、不会触发 on_finish 的情况）才经 `emit_terminal_once` 补终态行/帧；回读仍 Running
+        // 的交给执行 attempt 收尾 on_finish 发终态。若两边因时序重叠都进入，原子终态标记保证只发一次。
+        for r in &list {
+            let after = match self.runs.get(&r.run_id).await {
+                Ok(Some(rec)) => rec,
+                _ => continue,
+            };
+            if after.state.is_terminal()
+                && let Some(session_id) = after
+                    .session_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                let biz_run_id = after
+                    .input
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&after.run_id)
+                    .to_string();
+                if let Some((row, sse)) = synthesize_terminal_from_state(&after, &biz_run_id, None)
+                {
+                    let _ = emit_terminal_once(
+                        &self.deps,
+                        &self.stores,
+                        self.frames.as_ref(),
+                        &after.queue,
+                        session_id,
+                        &biz_run_id,
+                        row,
+                        sse,
+                    )
+                    .await;
+                }
+            }
+        }
         if let Some(w) = self
             .local_heartbeat
             .as_ref()

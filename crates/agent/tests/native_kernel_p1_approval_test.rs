@@ -987,3 +987,75 @@ async fn m2_concurrent_exhaust_sweeps_emit_exactly_one_row_and_frame() {
 
     fx.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_queued_run_without_attempt_still_emits_single_terminal_frame() {
+    let toolset = build_registry(Vec::new());
+    let fx = ClusterFixture::new(toolset).await;
+    let (tenant, team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+    let cfg = simple_cfg();
+    // 不启动任何 worker：确保 run 停在 Queued，模拟「enqueue 后立即 cancel」未认领窗。
+    let control = fx.node_control(&cfg, fx.stores().await);
+    let mut rx = control
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+    let sub = control
+        .submit(
+            tenant,
+            team,
+            owner,
+            session,
+            &run_input("q-cancel", "立刻取消"),
+            OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit: {e}"));
+
+    let fired = control
+        .cancel(tenant, session)
+        .await
+        .unwrap_or_else(|e| panic!("cancel: {e}"));
+    assert!(fired);
+    let frames = collect_until_terminal(&mut rx, Duration::from_secs(5)).await;
+    assert_eq!(
+        frames.len(),
+        1,
+        "Queued 直接取消也必须立刻收到唯一终态帧，不挂流：{frames:?}"
+    );
+    assert!(matches!(frames[0], wire::SseEvent::RunInterrupted { .. }));
+    let rec = control.subscribe_session(session).await.ok();
+    drop(rec);
+    let row = fx
+        .stores()
+        .await
+        .inner_runs
+        .get(&sub.durable_run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"))
+        .unwrap_or_else(|| panic!("row"));
+    assert_eq!(row.state, RunState::Cancelled);
+    assert_eq!(
+        row.attempt, 0,
+        "未认领行保持 attempt=0 证明确属未启 attempt 的取消"
+    );
+    let term_rows = fx
+        .transcript_reader()
+        .read(session, 0, 50)
+        .await
+        .unwrap_or_else(|e| panic!("read: {e}"));
+    let tc = term_rows
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.kind,
+                transcript::EventKind::RUN_FINISHED
+                    | transcript::EventKind::RUN_ERROR
+                    | transcript::EventKind::RUN_INTERRUPTED
+            )
+        })
+        .count();
+    assert_eq!(tc, 1, "transcript 仅 1 条终态行");
+    fx.cleanup().await;
+}
