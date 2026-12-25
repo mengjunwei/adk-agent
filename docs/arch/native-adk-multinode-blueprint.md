@@ -273,12 +273,12 @@
      - `sse_routing_mw`（`crates/http-api/src/routing.rs:128`）在按 `extract_session_id` 命中 `/run|run/stream|cancel` 且该会话灰度钉住为原生时，**直接放行不调用 `ClusterRouter::decide`**。这比「P1 先保留 307」更彻底且风险更低：因为原生路径根本不读本机内存，307 到任何其他节点也一样工作，307 只剩一个额外跳转开销和「目标节点停机导致自环/不可达」风险；在 `ClusterRouter` 里加 `native_kernel: bool` 或 middleware state 传入 `AppConfig` 只读开关即可（`routing_test.rs` 两处字面量同步）。
      - `sse_routing_mw` 拦截面中的 `/run`、`/run/stream`、`cancel`、`steer` 对 `use_native(session_id)==true` 一律直接 `next.run(req)` 本机处理（在既有 Bearer 鉴权、会话存在性与 `set_audit_scope` 之后短路放行，审计作用域不丢），不调 `ClusterRouter::decide` 不发 307；`/events` 与 legacy 会话逻辑一行不动。
      - **P1 审批边界选定方案 A（M-5）**：P1 灰度准入只放行生效策略为免确认（`auto_approve` 即本仓 Never 等价档，`wire::dto::resolve_approval_policy` 解析）且无团队/租户生效强制 `Ask` 规则（`shell_rules` `action=1 enabled=true` 且团队锚匹配或为租户全域）的会话；解析失败/拿不准一律留 legacy。原生 attempt 若意外触发工具确认（`tool_confirmation` / Undecided held），**不静默 park 成 Waiting**，而是 WARN「非免确认会话漏入 native」并显式 `Failed`（retryable:false）+ `RunError` 终态帧与 transcript 错误行收口。窄表卡片投影与 `/api/runs/{run_id}/approve` 原生闭环完整留 P2。P1 顺手修复 H-2（`control.approve` 非幂等与泛化 wake）供 P2 复用。
-  4. 补齐切片到生产的装配 parity（从 `AgentService::assemble` 对齐项）：
-     - `board` 未完结注入（`service.rs:344-361`）在原生首轮 user turn 前按幂等 drain 合并（切片当前只挂了 board `runtime_toolsets`，digest/pending drain 未挂，列为 P1 必补差）；
-     - 附件归一化 `attachments.normalize`（切片 `user_content_of` 只拼了文本 parts，`native_kernel.rs` 该方法；生产从 input attachments 或 enqueue 前归一化结果组装 Content）；
-     - 容量面板七桶分解 `measure_breakdown`（`service.rs:882`）与预压缩 `precompact_if_needed`（`service.rs:210-233`）接入原生 attempt 开头（注意预压缩写会话需经 fencing 或仅首 attempt 做）；
-     - `RunInput` 附件跨节点恢复策略（当前 `durable::restore_run_input` 只复原文本，`durable.rs:527` 注明附件字节不入 input JSON；P1 将归一化后的附件摘要/对象存储 id 写入 input JSON 或入队前已物化到会话，保证恢复轮附件不丢）；
-     - `action_ledger` 将 goal/subagent 的 `InMemoryActionLedger`（`server-core/src/lib.rs:2230-2232`）同步切为 SQL 版本。
+  4. 执行 parity（P1 已落地项与剩余小项）：
+     - **已落地附件归一化**：`user_content_of` 复用 `deps.attachments.normalize`（与 `service.rs:998-1002` 同一入口）；`run_input_to_json`/`run_input_from_record` 以 base64 携带附件字节，跨节点崩溃恢复轮也不丢附件（优于旧 `restore_run_input` 附件为空的局限）。测试 `parity_attachments_normalized_in_native_turn_and_json_roundtrip`。
+     - **已落地预压缩 `precompact_if_needed`**：在首 attempt（非 `lease_resume`/`AwaitingApproval`）且 user turn 写入前调用，与 `service.rs:210-233` 同一函数同一触发点；崩溃恢复 attempt 不重跑摘要（测试 `parity_precompact_runs_initial_attempt_only_not_on_crash_recovery`）。
+     - **已落地 board drain**：`inject_board_once` 按 `service.rs:344-361` 的 digest + `drain_pending` 合并到实际发送用户 turn 的分支（首跑或入队后用户行未落库窗；已有用户行的恢复轮不重 drain）。测试 `parity_board_pending_drained_once_into_user_turn`。
+     - **已落地 `user_turn_persisted`**：改按 checkpoint 的 `invocation_id` 匹配非 steer user 事件（零跨节点时钟比较，steer user 行不掩盖首条未落）。
+     - **剩余小项（留 P2 前评估）**：容量面板七桶分解 `measure_breakdown` 暂传 `None`（`context_usage` 仍发，仅 `breakdown` 字段为空数组——前端既有契约允许空数组）；goal/subagent `tasks` 队列自身的 `InMemoryActionLedger`（`server-core/src/lib.rs:2230`）未在 P1 顺手改（attended 原生执行已全程用 SQL `ActionLedger`）。
 - 独立验收标准：
   1. 本切片 T1–T8 全绿 + 新增 **HTTP 端到端测试**（`http-api` 内 test_support router + 两个 `AppState` 实例共享 bus/SQLite 或 WSL PG+Redis）：`POST /run` 打节点 B、执行 worker 在 A，`GET /run` 打节点 C 返回 `running:true` 正确 `runId`，`POST /cancel` 打节点 D 后 B 的 SSE 收到唯一 `RunInterrupted` 且 `GET /run` 回 `running:false`；全过程无 307（响应 `StatusCode != 307` 且 Location 无）。
   2. 既有 `cargo test -p http-api -p server-core -p agent` 全绿（默认开关 `false` 零回归）。
