@@ -135,6 +135,7 @@ const SQLITE_ADD_COLUMN_SQL: [&str; 3] = [
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN dispatched_run_id TEXT",
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN marker_steer_id TEXT",
 ];
+#[cfg(feature = "postgres")]
 const PG_ADD_COLUMN_SQL: [&str; 3] = [
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS dispatched_at_us BIGINT",
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS dispatched_run_id TEXT",
