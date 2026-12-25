@@ -114,3 +114,15 @@ pub(super) async fn delete_by_id(
         .map(|_| ())
         .map_err(db_err)
 }
+
+/// 按来源插件查技能行（插件启停/卸载级联定位——只返回该插件携带的技能行）。
+pub(super) async fn find_by_plugin(
+    db: &db_core::Database,
+    plugin_id: Uuid,
+) -> AppResult<Vec<db_entities::skills::Model>> {
+    db_entities::skills::Entity::find()
+        .filter(db_entities::skills::Column::PluginId.eq(plugin_id))
+        .all(db.conn())
+        .await
+        .map_err(db_err)
+}

@@ -169,11 +169,57 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
 
     // perm_items 播种已由上方 ensure_tenant_roles 覆盖（内置角色 + 全量码）。
 
+    #[cfg(feature = "mcp")]
+    let mcp_admin_svc = Arc::new(mcp_admin::McpAdminService::new(
+        db_for_approval.clone(),
+        None,
+        bus_for_mcp.clone(),
+        key_for_mcp,
+    ));
+    #[cfg(feature = "skill")]
+    let skill_admin_svc = Arc::new(skill::SkillAdminService::new(
+        db_for_approval.clone(),
+        skill_cfg.clone(),
+        skill_mat_root.clone(),
+        Some(bus.clone()),
+    ));
+    let plugin_store_root =
+        std::env::temp_dir().join(format!("adk-plugin-store-{}", Uuid::now_v7().simple()));
+    let plugin_svc = Arc::new(
+        plugin::PluginService::new(db.clone(), plugin_store_root)
+            .with_skill_admin({
+                #[cfg(feature = "skill")]
+                {
+                    Some(skill_admin_svc.clone())
+                }
+                #[cfg(not(feature = "skill"))]
+                {
+                    None
+                }
+            })
+            .with_mcp_admin({
+                #[cfg(feature = "mcp")]
+                {
+                    Some(mcp_admin_svc.clone())
+                }
+                #[cfg(not(feature = "mcp"))]
+                {
+                    None
+                }
+            })
+            .with_bus(Some(bus.clone()))
+            .with_archive_sizes(
+                cfg.skill.max_archive_bytes,
+                cfg.skill.max_unpacked_bytes,
+                cfg.skill.max_archive_files,
+            ),
+    );
     let mut inner = Inner {
         cfg,
         db,
         cache: Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
         bus,
+        plugin: Some(plugin_svc),
         auth,
         authz,
         tenant_team,
@@ -186,24 +232,12 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         approval: Some(Arc::new(approval::ApprovalGateImpl::new(
             db_for_approval.clone(),        ))),
         #[cfg(feature = "mcp")]
-        // mcp 管理域装配（Task 12：端点组 B 依赖；runtime=None 管理面只读写配置，
-        // 内核 probe 未注入——probe 链路由 mcp-admin 的 NotFound/Invalid 兜底）
-        mcp: Some(Arc::new(mcp_admin::McpAdminService::new(
-            db_for_approval.clone(),
-            None,
-            bus_for_mcp.clone(),
-            key_for_mcp,
-        ))),
+        mcp: Some(mcp_admin_svc.clone()),
         #[cfg(feature = "skill")]
         // skill 管理域装配（二期 skill P2 Task 4：端点面依赖；真服务 + 临时物化
         // 根——路由测试走全链写穿；kill switch 不在夹具面（enabled 默认 false 只
         // 影响 server-core 装配段，挂点表达"本节点是否已装配"与 mcp 同款）
-        skill: Some(Arc::new(skill::SkillAdminService::new(
-            db_for_approval.clone(),
-            skill_cfg,
-            skill_mat_root,
-            None,
-        ))),
+        skill: Some(skill_admin_svc.clone()),
         #[cfg(feature = "attachments")]
         artifacts: Some(Arc::new(artifact::ArtifactService::new(
             mk_storage(),

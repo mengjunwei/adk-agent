@@ -1,34 +1,31 @@
-//! 插件元数据存储：plugins 表 CRUD（sea_orm；对齐 cortex 形状——能力不物化仅存元数据）。
-use sea_orm::entity::prelude::*;
+//! plugins 表访问（统一复用 `db_entities::plugins` 实体，避免同表双实体定义漂移）。
+pub use db_entities::plugins::{ActiveModel, Column, Entity, Model};
 
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-#[sea_orm(table_name = "plugins")]
-pub struct Model {
-    #[sea_orm(primary_key, auto_increment = false)]
-    pub id: Uuid,
-    pub team_id: Uuid,
-    #[sea_orm(column_type = "String(StringLen::N(128))")]
-    pub name: String,
-    #[sea_orm(column_type = "String(StringLen::N(64))", default_value = "")]
-    pub version: String,
-    #[sea_orm(column_type = "String(StringLen::N(128))", default_value = "")]
-    pub display_name: String,
-    #[sea_orm(column_type = "Text", default_value = "")]
-    pub description: String,
-    #[sea_orm(column_type = "String(StringLen::N(32))", default_value = "")]
-    pub source_format: String,
-    pub status: i16,
-    pub owner_user_id: Uuid,
-    pub has_mcp: bool,
-    #[sea_orm(column_type = "String(StringLen::N(64))", default_value = "")]
-    pub manifest_digest: String,
-    #[sea_orm(column_type = "JsonBinary", default_value = "{}")]
-    pub manifest_json: Json,
-    pub installed_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use util::{AppError, AppResult};
+use uuid::Uuid;
+
+pub async fn find_by_team_name(
+    db: &db_core::Database,
+    team_id: Uuid,
+    name: &str,
+) -> AppResult<Option<Model>> {
+    Entity::find()
+        .filter(Column::TeamId.eq(team_id))
+        .filter(Column::Name.eq(name))
+        .one(db.conn())
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
 }
 
-#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
-
-impl ActiveModelBehavior for ActiveModel {}
+pub async fn find_by_id_for_team(
+    db: &db_core::Database,
+    team_id: Uuid,
+    id: Uuid,
+) -> AppResult<Option<Model>> {
+    Entity::find_by_id(id)
+        .filter(Column::TeamId.eq(team_id))
+        .one(db.conn())
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+}

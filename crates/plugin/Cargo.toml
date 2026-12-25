@@ -8,21 +8,36 @@ license.workspace = true
 
 [dependencies]
 db-core.workspace = true
-db-entities = { workspace = true }
+db-entities.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tar = "0.4"
-flate2 = "1"
+tar.workspace = true
+flate2.workspace = true
 sha2.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 util.workspace = true
+util-id.workspace = true
 wire.workspace = true
+skill.workspace = true
+mcp-admin.workspace = true
+archive-install.workspace = true
+adk-skill.workspace = true
+bus.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 config.workspace = true
+zip.workspace = true
+async-trait.workspace = true
+util-crypto.workspace = true
+db-migration.workspace = true
+adk-core.workspace = true
+kv-memory.workspace = true
+db-entities = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

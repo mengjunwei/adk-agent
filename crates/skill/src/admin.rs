@@ -1,58 +1,92 @@
-//! SkillAdminService 管理服务五件套（create/update/set_enabled/delete/list）+
-//! get_content 全文回读 + reconcile 启动对账 + 物化写穿。
+//! SkillAdminService 管理服务（CRUD/启停/删除/list/get_content）+ 压缩包安装 +
+//! reconcile 启动对账 + 目录级物化写穿。
 //!
-//! ============ 写穿原子性裁定（先文件后行 + 失败互补删除） ============
+//! ============ 物化布局（owner 裁定：UUID 目录方案） ============
 //!
-//! 应用层补偿（非事务）。方向化裁定：
-//! - **期望文件出现**的操作（create 启用 / update content / set_enabled(true)）：
-//!   先写物化文件、后动 DB 行——文件写失败则行不变（无半态）；行操作失败则回滚
-//!   删除刚写的文件（互补删除）。
-//! - **期望文件消失**的操作（delete / set_enabled(false) / 禁用态 update）：
-//!   先动 DB 行、后删物化文件——删文件失败仅 warn 留痕不回滚（行状态已达成业务
-//!   语义，残留孤儿由启动对账收敛）。
+//! - 运行时物化目录：`{materialize_root}/{team_id}/{skill_uuid}/SKILL.md` 及包内全部
+//!   子目录/资源文件（references/assets/scripts 等）——`skill_uuid` 取 `skills.id`，
+//!   与 slug 解耦：覆盖更新/同名替换只换该 UUID 目录内容，卸载/禁用按 DB 行 id 精确
+//!   清理目录，绝不按 slug 模糊删目录。运行时 `SkillIndex` 索引键为 frontmatter
+//!   `name`（校验链强制等于 `slug`，团队内 `UNIQUE(team_id, slug)` 保证唯一）。
+//! - 包缓存目录：`{materialize_root}/_packages/{team_id}/{skill_uuid}/` 存完整包树
+//!   供禁用后重新启用恢复全部资源（DB `content` 只存 SKILL.md 正文，不够恢复子资源）。
+//!   `_packages` 非 UUID 目录名，运行时只扫 `{materialize_root}/{team_id}`，reconcile
+//!   只遍历 UUID 团队目录——两处均不会把它扫进索引或误删。
+//! - 原子换入：`.tmp-` 暂存副本 → rename 旧目录到 `.old-` 备份 → rename 新目录就位
+//!   （失败回滚 `.old-`），Drop 兜底清理未提交暂存目录。
 //!
-//! 极端崩溃残留（行文件互斥半态）一律由 `reconcile` 启动收敛兜底。
+//! ============ 写穿原子性裁定 ============
 //!
-//! ============ reconcile DB 权威语义 ============
-//!
-//! DB 是唯一事实源，物化文件只是运行时供给缓存：启用行的物化文件**缺失或内容
-//! 漂移** → 以 DB content 重写（内容级对账，非仅存在性——被篡改/半写的缓存文件
-//! 同属漂移）；物化目录中不对应任何启用行 slug 的 `.md` → 删除（禁用行/已删行
-//! 的残留同面收敛）。非 `.md` 文件与无法解析为租户 id 的目录一律保守跳过。
-use crate::error::{into_app_error, io_err};
-use crate::store;
-use config::SkillSection;
+//! 先完整暂存并换入文件、后动 DB 行；DB 写失败用预先备份的旧包目录/旧物化目录回滚
+//! 文件面（新建行失败直接清理刚建目录），保证「DB 写失败不留污染文件」。
+//! 禁用/删除方向：先动 DB 行后删目录，残留孤儿由 `reconcile` 按 DB 权威收敛。
+
+use archive_install::{
+    ArchiveLimits, conflict_err, extract_archive, invalid_err, remove_dir_quiet, stage_dir,
+};
 use sea_orm::Set;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use util::{AppError, AppResult};
 use uuid::Uuid;
+
+use crate::error::{into_app_error, io_err};
+use crate::store;
+use config::SkillSection;
+use util::{AppError, AppResult};
+
+const SKILL_MD_FILENAME: &str = "SKILL.md";
+/// 包缓存根目录名（下划线前缀非 UUID，与团队 UUID 目录天然隔离）。
+const PACKAGE_CACHE_DIRNAME: &str = "_packages";
 
 /// create 输入（slug/全文/启用态；builtin 不暴露——内置数据 V1 无播种面）。
 #[derive(Debug, Clone)]
 pub struct SkillInput {
     pub slug: String,
-    /// 显示名（中文名称批：创建必填，列表主列展示；slug 小字辅助）
     pub display_name: String,
     pub content: String,
     pub enabled: bool,
 }
 
-/// update 补丁（content 变更走重解析刷新；slug 不可改——V1 裁剪，改名即删除重建）。
+/// update 补丁（content 变更走重解析刷新；slug 不可改——改名即删除重建）。
 #[derive(Debug, Clone, Default)]
 pub struct SkillPatch {
     pub content: Option<String>,
     pub enabled: Option<bool>,
     pub version: Option<String>,
-    /// 显示名（中文名称批：编辑可改，trim 非空校验在端点层）
     pub display_name: Option<String>,
 }
 
-/// 行 → wire 协议 DTO 映射（Task 4 裁定落 skill crate——wire 保持纯协议 crate，
-/// subagent P3 同款裁决）。**无 content 全文**——全文走 get_content 专用回读，
-/// 列表面不携带 `.md` 全文（传输面收窄）。
-/// 行 → wire DTO（QA-DEF-P3-GLOBALVIEW 二期聚合端点跨 crate 复用——pub 化，
-/// wire 保持纯协议 crate 的既有裁决不变）。
+/// 压缩包上传安装输入（技能上传端点直调）。
+#[derive(Debug, Clone)]
+pub struct SkillArchiveInstall {
+    pub tenant_id: Uuid,
+    pub team_id: Uuid,
+    pub owner_user_id: Uuid,
+    pub filename: Option<String>,
+    pub bytes: Vec<u8>,
+    /// 可选显示名；缺省回退 frontmatter name（slug）
+    pub display_name: Option<String>,
+    /// 同名冲突时是否原子覆盖同团队同 slug 的那一行（false=冲突拒绝）
+    pub replace: bool,
+}
+
+/// 已解包目录安装输入（插件内技能复用同一写库+物化链，不重复解包）。
+#[derive(Debug, Clone)]
+pub struct SkillDirInstall<'a> {
+    pub tenant_id: Uuid,
+    pub team_id: Uuid,
+    pub owner_user_id: Uuid,
+    pub skill_dir: &'a Path,
+    pub display_name: Option<String>,
+    pub replace: bool,
+    /// 插件来源 id（独立压缩包安装为 None）
+    pub plugin_id: Option<Uuid>,
+    pub enabled: bool,
+    /// 是否立即广播工具集失效（插件批量安装由插件收尾统一广播一次可传 false）
+    pub publish: bool,
+}
+
+/// 行 → wire DTO（无 content 全文；`plugin_id` 标注插件来源）。
 pub fn to_dto(m: db_entities::skills::Model) -> wire::dto::SkillDto {
     wire::dto::SkillDto {
         id: m.id.to_string(),
@@ -66,14 +100,12 @@ pub fn to_dto(m: db_entities::skills::Model) -> wire::dto::SkillDto {
         trigger_only: m.trigger_only,
         builtin: m.builtin,
         enabled: m.enabled,
+        plugin_id: m.plugin_id.map(|u| u.to_string()),
         created_at: m.created_at.to_rfc3339(),
         updated_at: m.updated_at.to_rfc3339(),
     }
 }
 
-/// skill 管理服务：DB 单一事实源读写 + 本地物化目录写穿（框架 SkillToolset 文件
-/// 系供给面）。bus 依赖仅用于写操作后的团队工具集失效广播（组织基座 Task 3.2：
-/// TeamToolsetSource 缓存清空——变更面热生效）。
 pub struct SkillAdminService {
     db: db_core::Database,
     cfg: SkillSection,
@@ -81,9 +113,87 @@ pub struct SkillAdminService {
     bus: Option<bus::EventBus>,
 }
 
-/// 列宽常量（skills 表 DDL 定宽列——前置校验拒绝，不让超长以 DB 裸错误浮出）。
 const DESCRIPTION_MAX_BYTES: usize = 1024;
 const VERSION_MAX_CHARS: usize = 128;
+
+fn archive_limits(cfg: &SkillSection) -> ArchiveLimits {
+    ArchiveLimits {
+        max_archive_bytes: u64::try_from(cfg.max_archive_bytes).unwrap_or(u64::MAX),
+        max_unpacked_bytes: u64::try_from(cfg.max_unpacked_bytes).unwrap_or(u64::MAX),
+        max_files: cfg.max_archive_files,
+    }
+}
+
+/// 在解压目录定位单技能根：优先根级 SKILL.md，其次单层包裹目录内 SKILL.md
+///（忽略 macOS `__MACOSX`/`.DS_Store`），最后做有限深度（≤2）兜底查找。
+pub fn locate_skill_root(extract_dir: &Path) -> AppResult<PathBuf> {
+    if find_skill_md_direct(extract_dir).is_some() {
+        return Ok(extract_dir.to_path_buf());
+    }
+    let Ok(rd) = std::fs::read_dir(extract_dir) else {
+        return Err(invalid_err("压缩包解压目录不可读"));
+    };
+    let mut visible: Vec<PathBuf> = rd
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            name != "__MACOSX" && name != ".DS_Store"
+        })
+        .collect();
+    visible.sort();
+    if visible.len() == 1 && visible[0].is_dir() && find_skill_md_direct(&visible[0]).is_some() {
+        return Ok(visible[0].clone());
+    }
+    // 有限深度（≤2）浅层查找：找第一个直接含 SKILL.md 的子目录
+    for entry in &visible {
+        if !entry.is_dir() {
+            continue;
+        }
+        if find_skill_md_direct(entry).is_some() {
+            return Ok(entry.clone());
+        }
+        if let Ok(sub) = std::fs::read_dir(entry) {
+            let mut subdirs: Vec<PathBuf> = sub
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for d in subdirs {
+                if find_skill_md_direct(&d).is_some() {
+                    return Ok(d);
+                }
+            }
+        }
+    }
+    Err(invalid_err(
+        "压缩包内缺少 SKILL.md（支持根目录 SKILL.md 或单层目录包裹 SKILL.md）",
+    ))
+}
+
+fn find_skill_md_direct(dir: &Path) -> Option<PathBuf> {
+    let exact = dir.join(SKILL_MD_FILENAME);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    // 大小写宽松兼容（仅同目录内唯一 skill.md 形态）
+    let entries = std::fs::read_dir(dir).ok()?;
+    for e in entries.filter_map(Result::ok) {
+        let name = e.file_name();
+        if name
+            .to_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(SKILL_MD_FILENAME))
+            && e.path().is_file()
+        {
+            return Some(e.path());
+        }
+    }
+    None
+}
 
 impl SkillAdminService {
     pub fn new(
@@ -100,9 +210,10 @@ impl SkillAdminService {
         }
     }
 
-    /// 写操作后的失效广播（None bus = 测试/无广播形态，静默跳过）。block_on：
-    /// 调用点全为 async 上下文——改 await 侵入五件套签名（旁路面不值得），
-    /// memory/redis pubsub 的 publish 均毫秒级。
+    pub fn db(&self) -> &db_core::Database {
+        &self.db
+    }
+
     fn publish_invalidation(&self) {
         if let Some(bus) = &self.bus
             && let Err(e) = futures::executor::block_on(bus.publish_toolset_invalidation())
@@ -111,40 +222,43 @@ impl SkillAdminService {
         }
     }
 
-    // ===== 物化路径唯一入口（布局如需调整只改以下两个函数 + reconcile 扫描 +
-    // runtime.rs build_skill_toolset 的同构消费点（其 team_dir join 与此互认，见
-    // 该处注释），消费面零散点为零）=====
+    // ===== 路径唯一入口 =====
 
-    /// 团队物化目录：`{materialize_root}/{team_id}`（组织基座 Task 3.2：团队是
-    /// 资源归属域，物化布局与运行时索引全按团队）。
     pub fn team_dir(&self, team_id: Uuid) -> PathBuf {
         self.materialize_root.join(team_id.to_string())
     }
 
-    /// 物化文件路径：`{materialize_root}/{team_id}/{slug}.md`。
-    pub fn materialized_path(&self, team_id: Uuid, slug: &str) -> PathBuf {
+    /// 运行时物化目录 `{materialize_root}/{team_id}/{skill_uuid}/`。
+    pub fn materialized_dir(&self, team_id: Uuid, skill_id: Uuid) -> PathBuf {
+        self.team_dir(team_id).join(skill_id.to_string())
+    }
+
+    /// 运行时物化主文件 `{materialize_root}/{team_id}/{skill_uuid}/SKILL.md`。
+    pub fn materialized_path(&self, team_id: Uuid, skill_id: Uuid) -> PathBuf {
+        self.materialized_dir(team_id, skill_id)
+            .join(SKILL_MD_FILENAME)
+    }
+
+    /// 完整包缓存目录 `{materialize_root}/_packages/{team_id}/{skill_uuid}/`。
+    pub fn package_dir(&self, team_id: Uuid, skill_id: Uuid) -> PathBuf {
+        self.materialize_root
+            .join(PACKAGE_CACHE_DIRNAME)
+            .join(team_id.to_string())
+            .join(skill_id.to_string())
+    }
+
+    fn legacy_flat_path(&self, team_id: Uuid, slug: &str) -> PathBuf {
         self.team_dir(team_id).join(format!("{slug}.md"))
     }
 
-    // ===== 校验链（create / update-content 共享）=====
+    // ===== 校验链 =====
 
-    /// 安装期校验链：框架名规则 → 框架解析 → 双名一致 → 全文字节上限 →
-    /// description 字节列宽 → version 字符列宽。全部 422 面（AppError::Invalid）。
-    fn validate_content(&self, slug: &str, content: &str) -> AppResult<adk_skill::ParsedSkill> {
-        // ① 框架名规则（[a-z0-9-]{1,64} 不以连字符首尾）——物化路径安全边界
-        adk_skill::validate_skill_name(slug).map_err(into_app_error)?;
-        // ② 框架解析（frontmatter 格式唯一权威）
-        let parsed =
-            adk_skill::parse_skill_markdown(Path::new(slug), content).map_err(into_app_error)?;
-        // ③ 双名一致（防 frontmatter.name 与路由 slug 漂移——框架按 name 索引，
-        //    漂移会让物化文件名与索引名错位）
-        if parsed.name != slug {
-            return Err(AppError::Invalid(format!(
-                "frontmatter name（{}）与 slug（{slug}）不一致——防双名漂移",
-                parsed.name
-            )));
-        }
-        // ④ 全文字节上限
+    /// 按 frontmatter 解析并取 slug（slug = parsed.name，框架名校验通过）。
+    fn validate_skill_md(&self, content: &str) -> AppResult<(String, adk_skill::ParsedSkill)> {
+        let parsed = adk_skill::parse_skill_markdown(Path::new(SKILL_MD_FILENAME), content)
+            .map_err(into_app_error)?;
+        let slug = parsed.name.clone();
+        adk_skill::validate_skill_name(&slug).map_err(into_app_error)?;
         if content.len() > self.cfg.max_content_bytes {
             return Err(AppError::Invalid(format!(
                 "content {} 字节超上限 {}（max_content_bytes）",
@@ -152,19 +266,12 @@ impl SkillAdminService {
                 self.cfg.max_content_bytes
             )));
         }
-        // ⑤ description 列宽（VARCHAR(1024)）——字节口径（len()）：description 是
-        //    模型可读语义字段，DB VARCHAR 按字节截断风险面按字节挡最保守；
-        // ⑥ version 列宽（VARCHAR(128)）——字符口径（chars().count()）：version 是
-        //    纯展示串（无语义消费面），字符数即用户感知长度。
-        // 两口径并置系评审裁定保留（终审 T2 M-1）：description 字节 ≥ 字符（多字节
-        // UTF-8 下更严），保守侧偏差不构成漏洞——统一口径属行为变更，不动。
         if parsed.description.len() > DESCRIPTION_MAX_BYTES {
             return Err(AppError::Invalid(format!(
                 "description {} 字节超列宽上限 {DESCRIPTION_MAX_BYTES}",
                 parsed.description.len()
             )));
         }
-        // ⑥ version 列宽（VARCHAR(128)）
         if let Some(v) = &parsed.version
             && v.chars().count() > VERSION_MAX_CHARS
         {
@@ -173,14 +280,33 @@ impl SkillAdminService {
                 v.chars().count()
             )));
         }
+        Ok((slug, parsed))
+    }
+
+    fn validate_content(&self, slug: &str, content: &str) -> AppResult<adk_skill::ParsedSkill> {
+        let (parsed_slug, parsed) = self.validate_skill_md(content)?;
+        if parsed_slug != slug {
+            return Err(AppError::Invalid(format!(
+                "frontmatter name（{parsed_slug}）与 slug（{slug}）不一致——防双名漂移"
+            )));
+        }
         Ok(parsed)
+    }
+
+    /// 供插件安装预检：读取目录 SKILL.md 并做完整安装校验，返回 `(slug, content)`。
+    pub async fn validate_skill_dir(&self, skill_dir: &Path) -> AppResult<(String, String)> {
+        let md_path = find_skill_md_direct(skill_dir).ok_or_else(|| {
+            invalid_err(format!("技能目录 {} 缺少 SKILL.md", skill_dir.display()))
+        })?;
+        let content = tokio::fs::read_to_string(&md_path)
+            .await
+            .map_err(|e| invalid_err(format!("读取 SKILL.md 失败（需 UTF-8 文本）：{e}")))?;
+        let (slug, _) = self.validate_skill_md(&content)?;
+        Ok((slug, content))
     }
 
     // ===== 五件套 =====
 
-    /// 创建：校验链 → 上限/唯一治理 → 写穿（先文件后行，插行失败删文件）→ id。
-    /// `team_id` 是归属团队、`owner_user_id` 是属主，由调用方解析并校验；新建的
-    /// skill 对全团队可见。
     pub async fn create(
         &self,
         tenant_id: Uuid,
@@ -189,7 +315,6 @@ impl SkillAdminService {
         input: SkillInput,
     ) -> AppResult<Uuid> {
         let parsed = self.validate_content(&input.slug, &input.content)?;
-        // 租户数上限（计数 < max_per_tenant 才放行）
         let count = store::count_tenant(&self.db, tenant_id).await?;
         if usize::try_from(count).unwrap_or(usize::MAX) >= self.cfg.max_per_tenant {
             return Err(AppError::Invalid(format!(
@@ -197,41 +322,33 @@ impl SkillAdminService {
                 self.cfg.max_per_tenant
             )));
         }
-        // 同团队同 slug 唯一（UNIQUE 前置——裸约束冲突以 Database 错误浮出不贴管理面）
         if store::find_by_slug(&self.db, tenant_id, team_id, &input.slug)
             .await?
             .is_some()
         {
-            return Err(AppError::Conflict(format!(
-                "slug {} 在本团队已存在（单活跃版本）——更新请走 update，改名请删除重建",
+            return Err(archive_install::conflict_err(format!(
+                "slug {} 在本团队已存在（同名冲突）",
                 input.slug
             )));
         }
-        // 写穿（期望文件出现方向）：先文件后行
+        let id = util_id::new_id();
         if input.enabled {
-            self.write_file(team_id, &input.slug, &input.content)
-                .await?;
+            self.write_file(team_id, id, &input.content).await?;
         }
-        let mut am = db_entities::skills::ActiveModel {
-            id: Set(util_id::new_id()),
-            tenant_id: Set(tenant_id),
-            slug: Set(input.slug.clone()),
-            display_name: Set(input.display_name.trim().to_string()),
-            version: Set(None),
-            description: Set(String::new()),
-            tags: Set(serde_json::json!([])),
-            allowed_tools: Set(serde_json::json!([])),
-            refs: Set(serde_json::json!([])),
-            trigger_only: Set(false),
-            content: Set(input.content.clone()),
-            builtin: Set(false), // V1 无内置播种面，恒 false（保护语义测试面直插）
-            enabled: Set(input.enabled),
-            team_id: Set(team_id),
-            visibility: Set(db_entities::sessions::VISIBILITY_TEAM),
-            owner_user_id: Set(owner_user_id),
-            created_at: Set(chrono::Utc::now()),
-            updated_at: Set(chrono::Utc::now()),
-        };
+        let mut am = self.build_active_model(SkillModelParts {
+            id,
+            tenant_id,
+            team_id,
+            slug: input.slug.clone(),
+            owner_user_id,
+            display_name: input.display_name.trim().to_string(),
+            content: input.content.clone(),
+            enabled: input.enabled,
+            plugin_id: None,
+            builtin: false,
+            visibility: db_entities::sessions::VISIBILITY_TEAM,
+            created_at: chrono::Utc::now(),
+        });
         store::apply_parsed(&mut am, &parsed);
         match store::insert(&self.db, am).await {
             Ok(m) => {
@@ -239,17 +356,14 @@ impl SkillAdminService {
                 Ok(m.id)
             }
             Err(e) => {
-                // 互补删除：插行失败回滚刚写的物化文件
                 if input.enabled {
-                    self.remove_file_quiet(team_id, &input.slug).await;
+                    self.remove_materialized_dir(team_id, id).await;
                 }
                 Err(e)
             }
         }
     }
 
-    /// 更新：content 变更 → 重解析校验 + 冗余列刷新 + 物化重写；version 显式
-    /// 覆盖；enabled 变更与 set_enabled 同语义（builtin 拒禁用 + 文件联动）。
     pub async fn update(&self, tenant_id: Uuid, id: Uuid, patch: SkillPatch) -> AppResult<()> {
         let m = store::find_by_id(&self.db, tenant_id, id)
             .await?
@@ -259,9 +373,6 @@ impl SkillAdminService {
                 "内置 skill 禁止禁用（builtin 保护）".into(),
             ));
         }
-        // patch.version 显式覆盖列宽前置校验（独立于 frontmatter 解析的写入路径，
-        // 与 validate_content ⑥ 同口径——防超长以 DB 裸错误浮出；置于写穿之前，
-        // 校验失败无任何文件/行副作用）
         if let Some(v) = &patch.version
             && v.chars().count() > VERSION_MAX_CHARS
         {
@@ -270,8 +381,6 @@ impl SkillAdminService {
                 v.chars().count()
             )));
         }
-        // display_name（中文名称批）：trim 非空+列宽校验（独立写路径，同 version
-        // 口径——校验失败无副作用），应用置 Set
         if let Some(dn) = patch.display_name.as_deref() {
             let dn = dn.trim();
             if dn.is_empty() {
@@ -286,22 +395,28 @@ impl SkillAdminService {
                 )));
             }
         }
-        // content 重解析（slug 不变——双名校验复用 validate_content）
         let mut parsed_opt = None;
-        let new_content;
-        if let Some(c) = &patch.content {
-            parsed_opt = Some(self.validate_content(&m.slug, c)?);
-            new_content = c.clone();
-        } else {
-            new_content = m.content.clone();
-        }
+        let new_content = match &patch.content {
+            Some(c) => {
+                parsed_opt = Some(self.validate_content(&m.slug, c)?);
+                c.clone()
+            }
+            None => m.content.clone(),
+        };
         let content_changed = parsed_opt.is_some();
         let final_enabled = patch.enabled.unwrap_or(m.enabled);
-        // 写穿（期望文件出现方向）：先文件后行——content 变更须重写；禁用态翻
-        // 启用（无 content 变更）文件先前已被删除，须写回（与 set_enabled(true)
-        // 同语义，维持"启用行必有物化文件"不变式）。物化路径按行的归属团队。
+
+        // 启用行写穿：包内 SKILL.md 原地原子覆盖（保留同目录资源文件）
         if final_enabled && (content_changed || !m.enabled) {
-            self.write_file(m.team_id, &m.slug, &new_content).await?;
+            if !m.enabled && self.package_dir(m.team_id, m.id).is_dir() {
+                self.materialize_from_package(m.team_id, m.id, &new_content)
+                    .await?;
+            } else {
+                self.write_file(m.team_id, m.id, &new_content).await?;
+            }
+            if content_changed && self.package_dir(m.team_id, m.id).is_dir() {
+                self.write_package_md(m.team_id, m.id, &new_content).await?;
+            }
         }
         let mut am = db_entities::skills::ActiveModel {
             id: Set(m.id),
@@ -317,6 +432,7 @@ impl SkillAdminService {
             content: Set(m.content.clone()),
             builtin: Set(m.builtin),
             enabled: Set(final_enabled),
+            plugin_id: Set(m.plugin_id),
             team_id: Set(m.team_id),
             visibility: Set(m.visibility),
             owner_user_id: Set(m.owner_user_id),
@@ -326,39 +442,33 @@ impl SkillAdminService {
         if let Some(p) = &parsed_opt {
             store::apply_parsed(&mut am, p);
         }
-        // 显式 version patch 优先于 frontmatter 透传（冗余列不变式让位显式意图）
         if let Some(v) = &patch.version {
             am.version = Set(Some(v.clone()));
         }
         if content_changed {
-            am.content = Set(new_content);
+            am.content = Set(new_content.clone());
         }
-        match store::update(&self.db, am).await {
-            Ok(_) => {}
-            Err(e) => {
-                // 互补删除：更行失败回滚刚写的物化文件（条件与上方写穿一致）。
-                // 次生效应（终审 T2 M-2 登记）：启用行原文件已被 write_file 覆盖，
-                // 此处 quiet 删除后 DB 行仍是旧 content + enabled=true——出现
-                // 「启用行暂无物化文件」窗口（write_file 成功后更行失败才走到）。
-                // 兜底：启动对账 reconcile（DB 权威）按行重写物化，重启自愈。
-                // 原子写已落地（tmp+rename）：write_file 内部失败不会破坏旧目标，
-                // 窗口仅剩「覆盖成功后更行失败」一态，半截内容可见面已消除。
-                if final_enabled && (content_changed || !m.enabled) {
-                    self.remove_file_quiet(m.team_id, &m.slug).await;
+        if let Err(e) = store::update(&self.db, am).await {
+            if final_enabled && (content_changed || !m.enabled) {
+                // 文件已写成功但 DB 失败：尽量恢复旧正文（不动其他资源文件）
+                if !m.enabled {
+                    self.remove_materialized_dir(m.team_id, m.id).await;
+                } else {
+                    let _ = self.write_file(m.team_id, m.id, &m.content).await;
+                    if content_changed && self.package_dir(m.team_id, m.id).is_dir() {
+                        let _ = self.write_package_md(m.team_id, m.id, &m.content).await;
+                    }
                 }
-                return Err(e);
             }
+            return Err(e);
         }
-        // 期望文件消失方向：更行成功后删文件（失败已 quiet warn，对账收敛）
         if !final_enabled {
-            self.remove_file_quiet(m.team_id, &m.slug).await;
+            self.remove_materialized_dir(m.team_id, m.id).await;
         }
         self.publish_invalidation();
         Ok(())
     }
 
-    /// 启停：启用 → 物化写文件；禁用 → 删物化文件（表保留——管理面历史不丢）；
-    /// builtin=true 拒禁用（内置保护——V1 无内置数据但语义先行）。
     pub async fn set_enabled(&self, tenant_id: Uuid, id: Uuid, enabled: bool) -> AppResult<()> {
         let m = store::find_by_id(&self.db, tenant_id, id)
             .await?
@@ -369,35 +479,30 @@ impl SkillAdminService {
             ));
         }
         if m.enabled == enabled {
-            return Ok(()); // 幂等早退：等值启停不重写文件不动行
+            return Ok(());
         }
-        // 先取字段（into_active_model 消费 owned Model）
-        let slug = m.slug.clone();
-        let content = m.content.clone();
         let team_id = m.team_id;
         if enabled {
-            // 期望文件出现方向：先文件后行
-            self.write_file(team_id, &slug, &content).await?;
+            self.materialize_from_package(team_id, id, &m.content)
+                .await?;
             let mut am = sea_orm::IntoActiveModel::into_active_model(m);
             am.enabled = Set(true);
             am.updated_at = Set(chrono::Utc::now());
             if let Err(e) = store::update(&self.db, am).await {
-                self.remove_file_quiet(team_id, &slug).await;
+                self.remove_materialized_dir(team_id, id).await;
                 return Err(e);
             }
         } else {
-            // 期望文件消失方向：先行后删
             let mut am = sea_orm::IntoActiveModel::into_active_model(m);
             am.enabled = Set(false);
             am.updated_at = Set(chrono::Utc::now());
             store::update(&self.db, am).await?;
-            self.remove_file_quiet(team_id, &slug).await;
+            self.remove_materialized_dir(team_id, id).await;
         }
         self.publish_invalidation();
         Ok(())
     }
 
-    /// 删除：builtin=true 拒删（内置保护）；删行 + 删物化文件。
     pub async fn delete(&self, tenant_id: Uuid, id: Uuid) -> AppResult<()> {
         let m = store::find_by_id(&self.db, tenant_id, id)
             .await?
@@ -407,23 +512,20 @@ impl SkillAdminService {
                 "内置 skill 禁止删除（builtin 保护）".into(),
             ));
         }
-        // 期望文件消失方向：先删行后删文件（失败 quiet warn，对账收敛）。
-        // 物化路径按行的归属团队（组织基座 Task 3.2）。
         let team_id = m.team_id;
         store::delete_by_id(&self.db, tenant_id, id).await?;
-        self.remove_file_quiet(team_id, &m.slug).await;
+        self.remove_skill_cache(team_id, id).await;
+        let legacy = self.legacy_flat_path(team_id, &m.slug);
+        let _ = tokio::fs::remove_file(legacy).await;
         self.publish_invalidation();
         Ok(())
     }
 
-    /// 团队列表投影（wire SkillDto——无 content 全文，全文走 get_content 专用回读）。
-    /// 组织基座 Task 3.2：列表按团队面（团队是资源归属域）。
     pub async fn list(&self, team_id: Uuid) -> AppResult<Vec<wire::dto::SkillDto>> {
         let rows = store::list_team(&self.db, team_id).await?;
         Ok(rows.into_iter().map(to_dto).collect())
     }
 
-    /// 全文回读（管理面查看/编辑起点）。
     pub async fn get_content(&self, tenant_id: Uuid, id: Uuid) -> AppResult<String> {
         let m = store::find_by_id(&self.db, tenant_id, id)
             .await?
@@ -431,104 +533,434 @@ impl SkillAdminService {
         Ok(m.content)
     }
 
-    // ===== 物化写穿原语 =====
+    // ===== 压缩包安装 =====
 
-    /// 写物化文件（父目录幂等创建；全文以 DB 行 content 为准逐字节落盘）。
-    ///
-    /// 原子写（终审 T2 M-2 落地）：同目录临时文件写全 → `persist` 原子改名落位
-    /// ——读侧（runtime 装载 / reconcile 比对）不会观察到半截内容窗口。
-    /// Windows 语义：`NamedTempFile::persist` 以 MOVEFILE_REPLACE_EXISTING 落位，
-    /// 覆盖已存在目标与 POSIX rename 等价；persist 失败时临时文件随 drop 清理，
-    /// 目标保持旧内容（失败路径不破坏既有物化面）。临时文件带 `.skill-tmp-`
-    /// 前缀，异常残留可辨识（正常路径 persist/drop 双向消费不残留）。
-    async fn write_file(&self, team_id: Uuid, slug: &str, content: &str) -> AppResult<()> {
-        let dir = self.team_dir(team_id);
-        tokio::fs::create_dir_all(&dir).await.map_err(io_err)?;
-        // 临时文件与目标同目录（同卷 rename 才原子）；内容 KB 级，同步写即可
-        let tmp = tempfile::Builder::new()
-            .prefix(".skill-tmp-")
-            .tempfile_in(&dir)
-            .map_err(io_err)?;
-        {
-            use std::io::Write as _;
-            let mut f = tmp.as_file();
-            f.write_all(content.as_bytes()).map_err(io_err)?;
-            f.flush().map_err(io_err)?;
-            f.sync_all().map_err(io_err)?;
+    /// 上传压缩包安装：安全解压到独占暂存目录 → 定位 SKILL.md 根 → 校验 →
+    /// 冲突治理 → 原子换入包缓存与 UUID 物化目录 → DB 落行（失败回滚文件）。
+    pub async fn install_archive(
+        &self,
+        input: SkillArchiveInstall,
+    ) -> AppResult<wire::dto::SkillDto> {
+        let limits = archive_limits(&self.cfg);
+        if (input.bytes.len() as u64) > limits.max_archive_bytes {
+            return Err(AppError::Org(
+                util::ErrorCode::ARCHIVE_TOO_LARGE,
+                format!(
+                    "压缩包大小超过上限 {} MiB（max_archive_bytes）",
+                    limits.max_archive_bytes / (1024 * 1024)
+                ),
+            ));
         }
-        tmp.persist(self.materialized_path(team_id, slug))
-            .map(|_| ())
-            .map_err(|e| io_err(e.error))
+        tokio::fs::create_dir_all(&self.materialize_root)
+            .await
+            .map_err(io_err)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".skill-archive-")
+            .tempdir_in(&self.materialize_root)
+            .map_err(io_err)?;
+        let extract_dir = stage.path().join("extract");
+        let bytes = input.bytes;
+        let filename = input.filename;
+        let ex = extract_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            extract_archive(&bytes, filename.as_deref(), &ex, &limits)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("压缩包解压任务失败：{e}")))??;
+        let root_dir = locate_skill_root(&extract_dir)?;
+        self.install_from_dir(SkillDirInstall {
+            tenant_id: input.tenant_id,
+            team_id: input.team_id,
+            owner_user_id: input.owner_user_id,
+            skill_dir: &root_dir,
+            display_name: input.display_name,
+            replace: input.replace,
+            plugin_id: None,
+            enabled: true,
+            publish: true,
+        })
+        .await
     }
 
-    /// 静默删物化文件：NotFound 视为已达成；其余失败 warn 留痕（残留孤儿由
-    /// reconcile 收敛——期望文件消失方向不因缓存清理失败回滚行状态）。
-    async fn remove_file_quiet(&self, team_id: Uuid, slug: &str) {
-        let path = self.materialized_path(team_id, slug);
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => tracing::info!(team_id = %team_id, slug = %slug, "物化文件已删除"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    /// 从已解包/已定位的技能目录安装（插件内每个技能目录复用本入口）。
+    /// 同一团队内 slug 唯一（DB `uq_skills_team_slug` 兜底）；replace=true 仅覆盖
+    /// 同 `(tenant_id, team_id, slug)` 行并保持该行 id（UUID 目录随之原位原子替换）。
+    pub async fn install_from_dir(
+        &self,
+        args: SkillDirInstall<'_>,
+    ) -> AppResult<wire::dto::SkillDto> {
+        let (slug, content) = self.validate_skill_dir(args.skill_dir).await?;
+        let parsed = self.validate_content(&slug, &content)?;
+        let display_name = match args.display_name.as_deref() {
+            Some(dn) if !dn.trim().is_empty() => {
+                let dn = dn.trim();
+                if dn.chars().count() > 256 {
+                    return Err(invalid_err("display_name 超过 256 字符上限"));
+                }
+                dn.to_string()
+            }
+            _ => slug.clone(),
+        };
+        let existing = store::find_by_slug(&self.db, args.tenant_id, args.team_id, &slug).await?;
+        if let Some(m) = &existing {
+            if m.builtin {
+                return Err(AppError::Invalid(format!(
+                    "内置 skill（{slug}）禁止被上传包覆盖"
+                )));
+            }
+            if !args.replace {
+                return Err(conflict_err(format!(
+                    "slug「{slug}」在本团队已存在（同名冲突），如需覆盖请勾选覆盖安装（replace=true）"
+                )));
+            }
+        } else {
+            let count = store::count_tenant(&self.db, args.tenant_id).await?;
+            if usize::try_from(count).unwrap_or(usize::MAX) >= self.cfg.max_per_tenant {
+                return Err(AppError::Invalid(format!(
+                    "租户 skill 数已达上限 {}（max_per_tenant）",
+                    self.cfg.max_per_tenant
+                )));
+            }
+        }
+
+        let id = existing
+            .as_ref()
+            .map(|m| m.id)
+            .unwrap_or_else(util_id::new_id);
+        let now = chrono::Utc::now();
+        let (owner_user_id, visibility, created_at) = match &existing {
+            Some(m) => (m.owner_user_id, m.visibility, m.created_at),
+            None => (
+                args.owner_user_id,
+                db_entities::sessions::VISIBILITY_TEAM,
+                now,
+            ),
+        };
+
+        // 先把新包复制到同卷暂存目录（未触碰线上目录），同时备份旧目录供 DB 失败回滚
+        let root_dir = args.skill_dir.to_path_buf();
+        let pkg_target = self.package_dir(args.team_id, id);
+        let mat_target = self.materialized_dir(args.team_id, id);
+        let team_dir = self.team_dir(args.team_id);
+        tokio::fs::create_dir_all(&team_dir).await.map_err(io_err)?;
+        let team_dir_clone = self.materialize_root.clone();
+        let backup_stage = tempfile::Builder::new()
+            .prefix(".skill-backup-")
+            .tempdir_in(&self.materialize_root)
+            .map_err(io_err)?;
+        let old_pkg_bak = backup_stage.path().join("pkg");
+        let old_mat_bak = backup_stage.path().join("mat");
+        let had_pkg = pkg_target.is_dir();
+        let had_mat = mat_target.is_dir();
+        let enabled = args.enabled;
+        let content_for_stage = content.clone();
+        let old_pkg_bak_c = old_pkg_bak.clone();
+        let old_mat_bak_c = old_mat_bak.clone();
+
+        let staged = tokio::task::spawn_blocking(move || -> AppResult<(archive_install::StagedDir, Option<archive_install::StagedDir>)> {
+            if had_pkg {
+                archive_install::copy_dir_all(&pkg_target, &old_pkg_bak_c)?;
+            }
+            if had_mat {
+                archive_install::copy_dir_all(&mat_target, &old_mat_bak_c)?;
+            }
+            // 先在隔离临时目录归一包副本（写标准名 SKILL.md 原文、去同名异大小写重复文件）
+            let work = tempfile::Builder::new()
+                .prefix(".skill-norm-")
+                .tempdir_in(&team_dir_clone)
+                .map_err(io_err)?; // 目标同卷且在团队根之外，避免自复制
+            let norm = work.path().join("skill");
+            archive_install::copy_dir_all(&root_dir, &norm)?;
+            if let Ok(rd) = std::fs::read_dir(&norm) {
+                for e in rd.filter_map(Result::ok) {
+                    if e.file_name().to_string_lossy().eq_ignore_ascii_case(SKILL_MD_FILENAME)
+                        && e.path().is_file()
+                    {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            std::fs::write(norm.join(SKILL_MD_FILENAME), content_for_stage.as_bytes())
+                .map_err(|e| AppError::Internal(format!("写入暂存 SKILL.md 失败：{e}")))?;
+            let pkg_st = stage_dir(&norm, &pkg_target)?;
+            let mat_st = if enabled {
+                Some(stage_dir(&norm, &mat_target)?)
+            } else {
+                None
+            };
+            drop(work);
+            Ok((pkg_st, mat_st))
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("技能包暂存任务失败：{e}")))??;
+        let (pkg_st, mat_st) = staged;
+        // commit 原子换入（rename 同卷原子，StagedDir 失败自带回滚）
+        pkg_st.commit()?;
+        if let Some(ms) = mat_st {
+            ms.commit()?;
+        }
+        if !enabled {
+            self.remove_materialized_dir(args.team_id, id).await;
+        }
+
+        let mut am = self.build_active_model(SkillModelParts {
+            id,
+            tenant_id: args.tenant_id,
+            team_id: args.team_id,
+            slug: slug.clone(),
+            owner_user_id,
+            display_name,
+            content: content.clone(),
+            enabled,
+            plugin_id: args.plugin_id,
+            builtin: false,
+            visibility,
+            created_at,
+        });
+        store::apply_parsed(&mut am, &parsed);
+        let saved: AppResult<db_entities::skills::Model> = if existing.is_some() {
+            store::update(&self.db, am).await
+        } else {
+            store::insert(&self.db, am).await
+        };
+        match saved {
+            Ok(model) => {
+                let legacy = self.legacy_flat_path(args.team_id, &slug);
+                let _ = tokio::fs::remove_file(legacy).await;
+                if args.publish {
+                    self.publish_invalidation();
+                }
+                Ok(to_dto(model))
+            }
             Err(e) => {
-                tracing::warn!(team_id = %team_id, slug = %slug, error = %e, "物化文件删除失败（启动对账将收敛）")
+                // DB 失败互补回滚：恢复旧包目录与旧物化目录（新建则整目录清除）
+                let pkg_t = self.package_dir(args.team_id, id);
+                let mat_t = self.materialized_dir(args.team_id, id);
+                let _ = tokio::fs::remove_dir_all(&pkg_t).await;
+                let _ = tokio::fs::remove_dir_all(&mat_t).await;
+                if had_pkg && old_pkg_bak.is_dir() {
+                    let _ =
+                        archive_install::stage_dir(&old_pkg_bak, &pkg_t).and_then(|s| s.commit());
+                }
+                if had_mat && old_mat_bak.is_dir() {
+                    let _ =
+                        archive_install::stage_dir(&old_mat_bak, &mat_t).and_then(|s| s.commit());
+                } else if let Some(prev) = &existing
+                    && prev.enabled
+                {
+                    let _ = self.write_file(args.team_id, id, &prev.content).await;
+                }
+                Err(e)
             }
         }
     }
 
-    // ===== 启动对账 =====
+    /// 按来源插件精确清理技能物化目录与包缓存目录（插件卸载/回滚用，不动 DB 行）。
+    pub async fn remove_skill_cache(&self, team_id: Uuid, skill_id: Uuid) {
+        self.remove_materialized_dir(team_id, skill_id).await;
+        let pkg = self.package_dir(team_id, skill_id);
+        tokio::task::spawn_blocking(move || remove_dir_quiet(&pkg))
+            .await
+            .ok();
+    }
 
-    /// 物化对账（DB 权威）：启用行文件缺失/内容漂移 → 重写；目录多余 `.md`
-    ///（无对应启用行）→ 删除。启动期同步调用（Task 5 装配段），失败即配置级
-    /// 故障语义（装配段裁定 panic）。组织基座 Task 3.2：物化布局按团队——
-    /// 目录名解析为 team id（非 UUID 目录名保守跳过）。
+    /// 按来源插件列出技能行（供插件服务联动启停/卸载）。
+    pub async fn list_by_plugin(
+        &self,
+        plugin_id: Uuid,
+    ) -> AppResult<Vec<db_entities::skills::Model>> {
+        store::find_by_plugin(&self.db, plugin_id).await
+    }
+
+    /// 从包缓存恢复 UUID 物化目录（供插件回滚恢复被覆盖前状态使用）。
+    pub async fn restore_from_package_dir(
+        &self,
+        team_id: Uuid,
+        skill_id: Uuid,
+        enabled: bool,
+        content: &str,
+    ) -> AppResult<()> {
+        self.remove_materialized_dir(team_id, skill_id).await;
+        if enabled {
+            self.materialize_from_package(team_id, skill_id, content)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // ===== 物化写穿原语 =====
+
+    fn build_active_model(&self, p: SkillModelParts) -> db_entities::skills::ActiveModel {
+        db_entities::skills::ActiveModel {
+            id: Set(p.id),
+            tenant_id: Set(p.tenant_id),
+            slug: Set(p.slug),
+            display_name: Set(p.display_name),
+            version: Set(None),
+            description: Set(String::new()),
+            tags: Set(serde_json::json!([])),
+            allowed_tools: Set(serde_json::json!([])),
+            refs: Set(serde_json::json!([])),
+            trigger_only: Set(false),
+            content: Set(p.content),
+            builtin: Set(p.builtin),
+            enabled: Set(p.enabled),
+            plugin_id: Set(p.plugin_id),
+            team_id: Set(p.team_id),
+            visibility: Set(p.visibility),
+            owner_user_id: Set(p.owner_user_id),
+            created_at: Set(p.created_at),
+            updated_at: Set(chrono::Utc::now()),
+        }
+    }
+
+    async fn write_file(&self, team_id: Uuid, skill_id: Uuid, content: &str) -> AppResult<()> {
+        let dir = self.materialized_dir(team_id, skill_id);
+        tokio::fs::create_dir_all(&dir).await.map_err(io_err)?;
+        self.write_atomic_in(&dir, SKILL_MD_FILENAME, content.as_bytes())
+            .await
+    }
+
+    async fn write_package_md(
+        &self,
+        team_id: Uuid,
+        skill_id: Uuid,
+        content: &str,
+    ) -> AppResult<()> {
+        let dir = self.package_dir(team_id, skill_id);
+        tokio::fs::create_dir_all(&dir).await.map_err(io_err)?;
+        self.write_atomic_in(&dir, SKILL_MD_FILENAME, content.as_bytes())
+            .await
+    }
+
+    async fn write_atomic_in(&self, dir: &Path, file_name: &str, bytes: &[u8]) -> AppResult<()> {
+        let dir = dir.to_path_buf();
+        let file_name = file_name.to_string();
+        let bytes = bytes.to_vec();
+        tokio::task::spawn_blocking(move || -> AppResult<()> {
+            use std::io::Write as _;
+            let tmp = tempfile::Builder::new()
+                .prefix(".skill-tmp-")
+                .tempfile_in(&dir)
+                .map_err(io_err)?;
+            {
+                let mut f = tmp.as_file();
+                f.write_all(&bytes).map_err(io_err)?;
+                f.flush().map_err(io_err)?;
+            }
+            tmp.persist(dir.join(&file_name))
+                .map(|_| ())
+                .map_err(|e| io_err(e.error))
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("物化原子写任务失败：{e}")))?
+    }
+
+    /// 从 `_packages` 完整包目录恢复 UUID 物化目录（原子整目录替换）；无包缓存则回退写单 SKILL.md。
+    async fn materialize_from_package(
+        &self,
+        team_id: Uuid,
+        skill_id: Uuid,
+        content: &str,
+    ) -> AppResult<()> {
+        let pkg = self.package_dir(team_id, skill_id);
+        if pkg.is_dir() {
+            self.write_package_md(team_id, skill_id, content).await?;
+            let dest = self.materialized_dir(team_id, skill_id);
+            tokio::task::spawn_blocking(move || stage_dir(&pkg, &dest).and_then(|s| s.commit()))
+                .await
+                .map_err(|e| AppError::Internal(format!("物化恢复任务失败：{e}")))??;
+        }
+        // 始终校准 SKILL.md 正文与 DB content 一致
+        self.write_file(team_id, skill_id, content).await
+    }
+
+    async fn remove_materialized_dir(&self, team_id: Uuid, skill_id: Uuid) {
+        let dir = self.materialized_dir(team_id, skill_id);
+        match tokio::fs::remove_dir_all(&dir).await {
+            Ok(()) => tracing::info!(team_id = %team_id, skill_id = %skill_id, "物化目录已删除"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(team_id = %team_id, skill_id = %skill_id, error = %e, "物化目录删除失败（启动对账将收敛）")
+            }
+        }
+    }
+
+    // ===== 启动对账（DB 权威，UUID 目录布局） =====
+
     pub async fn reconcile(&self) -> AppResult<()> {
         let rows = store::list_all(&self.db).await?;
-        // 1) 启用行 → 缺失/漂移重写（内容级对账；物化路径按行的归属团队）
+        // 1) 启用行 → 缺失或正文漂移时从包缓存重写；包内资源随包缓存同步落位
         for m in rows.iter().filter(|m| m.enabled) {
-            let path = self.materialized_path(m.team_id, &m.slug);
+            let path = self.materialized_path(m.team_id, m.id);
             let drifted = match tokio::fs::read_to_string(&path).await {
                 Ok(cur) => cur != m.content,
                 Err(_) => true,
             };
             if drifted {
-                tracing::warn!(team_id = %m.team_id, slug = %m.slug, "物化文件缺失/漂移，对账重写");
-                self.write_file(m.team_id, &m.slug, &m.content).await?;
+                tracing::warn!(team_id = %m.team_id, skill_id = %m.id, "物化缺失或内容漂移，对账重写");
+                self.materialize_from_package(m.team_id, m.id, &m.content)
+                    .await?;
             }
         }
-        // 2) 目录扫描 → 非启用集合内的 `.md` 清除（目录名 = team id）
-        let enabled_keys: HashSet<(Uuid, String)> = rows
-            .iter()
-            .filter(|m| m.enabled)
-            .map(|m| (m.team_id, m.slug.clone()))
-            .collect();
+        // 2) 团队目录扫描：非启用行 UUID 目录一律清除；清 .tmp-/.old- 残留与旧布局平铺 .md
         let mut teams = match tokio::fs::read_dir(&self.materialize_root).await {
             Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()), // 根不存在 → 无孤儿面
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_err(e)),
         };
-        while let Some(t_entry) = teams.next_entry().await.map_err(io_err)?
-        // 团队子目录遍历
-        {
+        while let Some(t_entry) = teams.next_entry().await.map_err(io_err)? {
             if !t_entry.file_type().await.map_err(io_err)?.is_dir() {
                 continue;
             }
             let Ok(team_id) = Uuid::parse_str(&t_entry.file_name().to_string_lossy()) else {
-                continue; // 非团队 id 目录名保守跳过（非本服务产物）
+                continue; // `_packages` 等非 UUID 目录保守跳过
             };
+            let enabled_ids: HashSet<String> = rows
+                .iter()
+                .filter(|m| m.enabled && m.team_id == team_id)
+                .map(|m| m.id.to_string())
+                .collect();
             let mut files = tokio::fs::read_dir(t_entry.path()).await.map_err(io_err)?;
             while let Some(f_entry) = files.next_entry().await.map_err(io_err)? {
+                let name = f_entry.file_name().to_string_lossy().to_string();
                 let path = f_entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                    continue;
-                }
-                let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if !enabled_keys.contains(&(team_id, slug.to_string())) {
-                    tracing::warn!(team_id = %team_id, slug = %slug, "孤儿物化文件，对账清除");
+                let ft = f_entry.file_type().await.map_err(io_err)?;
+                if ft.is_dir() {
+                    if enabled_ids.contains(&name) {
+                        continue;
+                    }
+                    if name.starts_with('.')
+                        && !name.starts_with(".tmp-")
+                        && !name.starts_with(".old-")
+                    {
+                        continue; // 非本服务点目录保守跳过
+                    }
+                    tracing::warn!(team_id = %team_id, dir = %name, "孤儿/停用物化目录，对账清除");
+                    tokio::task::spawn_blocking(move || remove_dir_quiet(&path))
+                        .await
+                        .map_err(|e| AppError::Internal(format!("对账清理失败：{e}")))?;
+                } else if name.ends_with(".md") || name.starts_with(".skill-tmp-") {
+                    // 旧平铺 `{slug}.md` 已由 UUID 目录取代；启用行正文已在上方落盘
                     tokio::fs::remove_file(&path).await.map_err(io_err)?;
                 }
             }
         }
         Ok(())
     }
+}
+
+struct SkillModelParts {
+    id: Uuid,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    slug: String,
+    owner_user_id: Uuid,
+    display_name: String,
+    content: String,
+    enabled: bool,
+    plugin_id: Option<Uuid>,
+    builtin: bool,
+    visibility: i16,
+    created_at: chrono::DateTime<chrono::Utc>,
 }

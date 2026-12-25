@@ -60,6 +60,12 @@ url = "2.5"
 uuid = { version = "1.29", features = ["v7", "serde"] }
 tar = "0.4"
 flate2 = "1"
+# zip 安全解包（技能/插件压缩包上传安装；仅 deflate 压缩法，裁剪 bzip2/zstd/aes 面）
+zip = { version = "4", default-features = false, features = ["deflate"] }
+# 技能/插件压缩包安全解压共享层（magic 识别 + 大小/数量/Zip Slip/symlink 硬边界）
+archive-install = { path = "crates/archive-install" }
+# 插件域（L2.5，上传安装与启停/卸载级联）
+plugin = { path = "crates/plugin" }
 aes-gcm = "0.10"
 argon2 = "0.5"
 jsonwebtoken = "9"

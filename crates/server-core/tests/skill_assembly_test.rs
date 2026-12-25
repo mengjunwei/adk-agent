@@ -456,7 +456,7 @@ async fn enabled_section_wires_all_three() {
     let assembly = assembly.unwrap_or_else(|| panic!("enabled 装配应返回 Some(assembly)"));
     let (fn_tenant, fn_owner, fn_team) = seed_org(&db2).await;
     let fn_slug = "fn-demo";
-    assembly
+    let fn_id = assembly
         .admin
         .create(
             fn_tenant,
@@ -480,7 +480,8 @@ async fn enabled_section_wires_all_three() {
         .unwrap_or_else(|e| panic!("首次 reconcile 不应报错: {e}"));
     let path = root2
         .join(fn_team.to_string())
-        .join(format!("{fn_slug}.md"));
+        .join(fn_id.to_string())
+        .join("SKILL.md");
     let first = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("物化文件读取失败: {e}"));
     assembly
         .admin

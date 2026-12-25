@@ -457,7 +457,7 @@ async fn load_skill_respects_max_instruction_and_resource_chars() {
     // 1) 默认档：max_instruction_chars = 40_000 → >8000 字符完整返回不截断
     let default_cfg = SkillSection::default();
     assert_eq!(default_cfg.max_instruction_chars, 40_000);
-    let (_svc, root, team) =
+    let (svc, root, team) =
         setup_with_cfg_skills(default_cfg.clone(), &[("long-skill", &content)]).await;
     let ts = build_skill_toolset(root.path(), team, snapshot_registry(), &default_cfg)
         .await
@@ -520,7 +520,19 @@ async fn load_skill_respects_max_instruction_and_resource_chars() {
     // 3) max_resource_chars 自定义生效（默认 16_000 完整、自定义 2000 截断）
     let big_res = format!("{}{}", "resource-line\n".repeat(600), "RESOURCE-TAIL-END\n");
     assert!(big_res.chars().count() > 1_000 && big_res.chars().count() < 16_000);
-    let ref_dir = root.path().join(team.to_string()).join("references");
+    let long_id = svc
+        .list(team)
+        .await
+        .unwrap_or_else(|e| panic!("list: {e}"))
+        .into_iter()
+        .find(|d| d.slug == "long-skill")
+        .and_then(|d| Uuid::parse_str(&d.id).ok())
+        .unwrap_or_else(|| panic!("long-skill 行 id"));
+    let ref_dir = root
+        .path()
+        .join(team.to_string())
+        .join(long_id.to_string())
+        .join("references");
     std::fs::create_dir_all(&ref_dir).unwrap_or_else(|e| panic!("建 references 目录失败: {e}"));
     std::fs::write(ref_dir.join("big.txt"), &big_res)
         .unwrap_or_else(|e| panic!("写 resource 文件失败: {e}"));

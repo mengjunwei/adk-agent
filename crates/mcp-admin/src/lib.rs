@@ -258,6 +258,7 @@ impl McpAdminService {
             headers_enc: Set(Some(headers_enc)),
             headers_mask: Set(Some(serde_json::json!(headers_mask))),
             enabled: Set(input.enabled),
+            plugin_id: Set(None),
             team_id: Set(team_id),
             // 新建的 MCP server 对全团队可见（团队共享是默认；属主可改私有）
             visibility: Set(db_entities::sessions::VISIBILITY_TEAM),

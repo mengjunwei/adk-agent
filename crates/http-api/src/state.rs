@@ -27,6 +27,9 @@ pub struct Inner {
     /// wire::CAPABILITY_SKILL 能力位）
     #[cfg(feature = "skill")]
     pub skill: Option<Arc<skill::SkillAdminService>>,
+    /// 插件管理服务（上传安装/启停/卸载级联；None = 本节点未装配，端点 404 兜底）。
+    /// 非 feature 门控（与 server-core `plugin` 恒依赖一致），内部经 skill_admin/mcp_admin 挂点联动。
+    pub plugin: Option<Arc<plugin::PluginService>>,
     #[cfg(feature = "attachments")]
     pub artifacts: Option<Arc<artifact::ArtifactService>>,
     /// 工具工作区根目录（后端联动批 4：产物抄送桥的读文件锚——write_file/
@@ -122,6 +125,18 @@ impl AppState {
 
     /// 置 goal 运行时挂点：仅装配期（Arc 独占）可写，与 set_embedded 同款窗口
     /// （server-core 装配段直填；测试夹具经同款入口注入 GoalRuntime）。
+    /// 测试支撑注入口：替换插件服务实例（自定义临时 plugins_dir 等场景）。
+    pub fn set_plugin_service(&mut self, svc: Arc<plugin::PluginService>) {
+        let exclusive = Arc::get_mut(&mut self.inner);
+        debug_assert!(
+            exclusive.is_some(),
+            "set_plugin_service 需在 AppState 共享前调用"
+        );
+        if let Some(i) = exclusive {
+            i.plugin = Some(svc);
+        }
+    }
+
     pub fn set_goal(&mut self, goal: crate::routes::goals::GoalRuntime) {
         let exclusive = Arc::get_mut(&mut self.inner);
         debug_assert!(

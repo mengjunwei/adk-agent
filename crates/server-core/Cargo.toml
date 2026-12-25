@@ -85,6 +85,7 @@ artifact = { workspace = true, optional = true }
 audit = { workspace = true, optional = true }  # Inner.audit 直填（ledger ⑤；crate 名即 audit）
 mcp-admin = { workspace = true, optional = true }
 skill = { workspace = true, optional = true }      # skill 管理面/工具集装配（feature "skill"，Task 5）
+plugin.workspace = true                        # 插件域（上传安装/启停联动/卸载级联）
 kv-redis = { workspace = true, optional = true }  # cluster profile kv 后端（CacheWithFallback 数据面）
 cluster = { workspace = true, optional = true }   # Discovery/NodeSync/SessionRouter（cluster 装配）
 consensus = { workspace = true, optional = true } # RaftNode/LeaderElectionDrive/raft_routes（cluster 装配）

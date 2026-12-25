@@ -5,7 +5,8 @@
 // 隔离（存储 (team_id, slug) 唯一）。门控：skill:read（列表）；写按行内团队码。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Form, Input, Modal, Select, Table, Tag, Upload } from 'antd';
+import type { UploadFile } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useApi } from '@/api/context';
 import type { SkillDto } from '@/api/types';
@@ -17,6 +18,7 @@ import { FilterBar, matchStatus, type StatusFilter } from '@/components/FilterBa
 import { Pager, Toolbar, useClientPage } from '@/components/ui-data';
 import { msg } from '@/feedback';
 import { formatTime } from '@/utils/format';
+import { ARCHIVE_ACCEPT, validateArchiveFile } from '@/pages/team/archiveUpload';
 
 /** 新建资源记忆上次团队（GLOBALVIEW 共享键——跨资源类一致语义） */
 export const LAST_RESOURCE_TEAM_KEY = 'adk.lastResourceTeamId';
@@ -56,7 +58,12 @@ export function SkillsPage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('');
   const [tagSelection, setTagSelection] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
-  const [createForm] = Form.useForm<{ slug: string; displayName: string; content: string; teamId?: string }>();
+  const [createForm] = Form.useForm<{
+    slug: string;
+    displayName: string;
+    content: string;
+    teamId?: string;
+  }>();
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   // 查看弹窗（P3 打磨批升级为查看/编辑双态——owner 派单 Skill 编辑 UI：
@@ -66,6 +73,14 @@ export function SkillsPage() {
   const [editForm] = Form.useForm<{ displayName: string; content: string }>();
   const [savingEdit, setSavingEdit] = useState(false);
   const [removing, setRemoving] = useState<SkillDto | null>(null);
+  // 压缩包上传安装弹窗：拖拽/点击选包 + 归属团队预填 + replace 覆盖 + 错误信封 message 直透
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveFile, setArchiveFile] = useState<File | null>(null);
+  const [archiveFileList, setArchiveFileList] = useState<UploadFile[]>([]);
+  const [archiveTeamId, setArchiveTeamId] = useState<string | undefined>(undefined);
+  const [archiveReplace, setArchiveReplace] = useState(false);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState(false);
 
   // GLOBALVIEW 二期：聚合数据面（me 未装载前不发请求；无团队用户服务端回空 items）
   const load = useCallback(() => {
@@ -138,7 +153,9 @@ export function SkillsPage() {
             dataIndex: 'teamId',
             width: 150,
             ellipsis: true,
-            render: (_: unknown, s: SkillDto) => <span className="cell-muted">{teamNameOf(s.teamId)}</span>,
+            render: (_: unknown, s: SkillDto) => (
+              <span className="cell-muted">{teamNameOf(s.teamId)}</span>
+            ),
           },
         ]
       : []),
@@ -149,7 +166,9 @@ export function SkillsPage() {
             dataIndex: 'teamId',
             width: 150,
             ellipsis: true,
-            render: (_: unknown, s: SkillDto) => <span className="cell-muted">{tenantNameOf(s.teamId)}</span>,
+            render: (_: unknown, s: SkillDto) => (
+              <span className="cell-muted">{tenantNameOf(s.teamId)}</span>
+            ),
           },
         ]
       : []),
@@ -163,7 +182,9 @@ export function SkillsPage() {
       title: '描述',
       dataIndex: 'description',
       ellipsis: true,
-      render: (_, s) => <span className="truncate text-[13px] text-[var(--muted)]">{s.description}</span>,
+      render: (_, s) => (
+        <span className="truncate text-[13px] text-[var(--muted)]">{s.description}</span>
+      ),
     },
     {
       title: '标签',
@@ -175,7 +196,9 @@ export function SkillsPage() {
             {s.tags.slice(0, 3).map((t) => (
               <Tag key={t}>{t}</Tag>
             ))}
-            {s.tags.length > 3 ? <span className="text-xs text-[var(--muted)]">+{s.tags.length - 3}</span> : null}
+            {s.tags.length > 3 ? (
+              <span className="text-xs text-[var(--muted)]">+{s.tags.length - 3}</span>
+            ) : null}
           </span>
         ) : (
           <span className="text-xs text-[var(--muted)]">—</span>
@@ -186,7 +209,8 @@ export function SkillsPage() {
       dataIndex: 'enabled',
       width: 96,
       align: 'center',
-      render: (_, s) => (s.enabled ? <Tag color="success">启用</Tag> : <Tag color="error">已停用</Tag>),
+      render: (_, s) =>
+        s.enabled ? <Tag color="success">启用</Tag> : <Tag color="error">已停用</Tag>,
     },
     {
       title: '更新时间',
@@ -243,11 +267,73 @@ export function SkillsPage() {
     }
   };
 
-  const submitCreate = async (values: { slug: string; displayName: string; content: string; teamId?: string }) => {
+  const openArchiveModal = () => {
+    setArchiveTeamId(pickInitialTeamId());
+    setArchiveFile(null);
+    setArchiveFileList([]);
+    setArchiveReplace(false);
+    setArchiveError(null);
+    setArchiveBusy(false);
+    setArchiveOpen(true);
+  };
+
+  const submitArchiveUpload = async () => {
+    if (archiveBusy) return;
+    if (!archiveFile) {
+      setArchiveError('请先选择或拖入 .zip / .tar.gz / .tgz 压缩包');
+      return;
+    }
+    const localErr = validateArchiveFile(archiveFile);
+    if (localErr) {
+      setArchiveError(localErr);
+      return;
+    }
+    const tid = archiveTeamId ?? me?.teams[0]?.id;
+    if (!tid) {
+      setArchiveError('请选择归属团队');
+      return;
+    }
+    setArchiveBusy(true);
+    setArchiveError(null);
+    try {
+      const dto = await client.uploadSkillArchive(tid, archiveFile, { replace: archiveReplace });
+      try {
+        localStorage.setItem(LAST_RESOURCE_TEAM_KEY, tid);
+      } catch {
+        // 存储不可用忽略
+      }
+      msg.success(`Skill「${dto.displayName || dto.slug}」压缩包已安装`);
+      setArchiveOpen(false);
+      setArchiveFile(null);
+      setArchiveFileList([]);
+      setArchiveReplace(false);
+      setArchiveError(null);
+      load();
+    } catch (e: unknown) {
+      // 冲突（409）与缺 SKILL.md/Zip Slip/超限等后端 envelope.message 直接透出
+      setArchiveError(e instanceof Error ? e.message : '压缩包安装失败，请稍后重试');
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  const submitCreate = async (values: {
+    slug: string;
+    displayName: string;
+    content: string;
+    teamId?: string;
+  }) => {
     const trimmed = values.slug.trim();
     const displayName = values.displayName.trim();
     const tid = values.teamId ?? me?.teams[0]?.id ?? null;
-    if (!tid || trimmed.length === 0 || displayName.length === 0 || values.content.trim().length === 0 || submitting) return;
+    if (
+      !tid ||
+      trimmed.length === 0 ||
+      displayName.length === 0 ||
+      values.content.trim().length === 0 ||
+      submitting
+    )
+      return;
     setSubmitting(true);
     setDialogError(null);
     try {
@@ -283,7 +369,10 @@ export function SkillsPage() {
   // initialValues 直绑即可；slug 只读展示不可改——后端 PATCH 结构忽略 slug）
   const openEdit = () => {
     if (!viewing) return;
-    editForm.setFieldsValue({ displayName: viewing.row.displayName || viewing.row.slug, content: viewing.content });
+    editForm.setFieldsValue({
+      displayName: viewing.row.displayName || viewing.row.slug,
+      content: viewing.content,
+    });
     setEditingSkill(true);
   };
 
@@ -336,7 +425,16 @@ export function SkillsPage() {
             >
               {s.displayName || s.slug}
               <span className="ml-1.5 text-[11px] text-[var(--muted)] font-mono">{s.slug}</span>
-              {s.builtin ? <span className="ml-2 align-middle"><Tag>内置</Tag></span> : null}
+              {s.builtin ? (
+                <span className="ml-2 align-middle">
+                  <Tag>内置</Tag>
+                </span>
+              ) : null}
+              {s.pluginId ? (
+                <span className="ml-2 align-middle">
+                  <Tag>插件</Tag>
+                </span>
+              ) : null}
             </span>
           ),
         }
@@ -394,9 +492,12 @@ export function SkillsPage() {
           }
           right={
             <RequirePerm code="skill:manage" scope="team">
-              <Button type="primary" onClick={() => setCreating(true)}>
-                新建 Skill
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button onClick={openArchiveModal}>上传压缩包</Button>
+                <Button type="primary" onClick={() => setCreating(true)}>
+                  新建 Skill
+                </Button>
+              </div>
             </RequirePerm>
           }
         />
@@ -413,7 +514,9 @@ export function SkillsPage() {
                 <EmptyState
                   icon="file-text"
                   variant={keyword ? 'no-match' : 'no-data'}
-                  title={keyword ? '没有匹配的 Skill' : hasTeams ? '暂无 Skill' : '选择租户与团队后查看'}
+                  title={
+                    keyword ? '没有匹配的 Skill' : hasTeams ? '暂无 Skill' : '选择租户与团队后查看'
+                  }
                   hint={
                     keyword
                       ? '换个关键词或调整筛选条件试试'
@@ -430,7 +533,8 @@ export function SkillsPage() {
                       </RequirePerm>
                     ) : undefined
                   }
-                />              ),
+                />
+              ),
             }}
           />
         </div>
@@ -452,7 +556,9 @@ export function SkillsPage() {
         }
       >
         <Form form={createForm} layout="vertical" onFinish={submitCreate}>
-          {dialogError ? <Alert type="error" showIcon message={dialogError} className="!mb-3" /> : null}
+          {dialogError ? (
+            <Alert type="error" showIcon message={dialogError} className="!mb-3" />
+          ) : null}
           {(me?.teams.length ?? 0) > 0 ? (
             // GLOBALVIEW：显式选目标团队（多团队才显示选择器，单团队零负担；
             // 记忆上次选择——成功创建与手动切换都落 localStorage 共享键）
@@ -461,7 +567,11 @@ export function SkillsPage() {
               name="teamId"
               hidden={(me?.teams.length ?? 0) <= 1}
               rules={[{ required: true, message: '请选择所属团队' }]}
-              extra={multiTenant ? 'Skill 归属团队；跨租户时按「租户 / 团队」展示，默认记忆上次选择' : 'Skill 归属团队；默认记忆上次选择'}
+              extra={
+                multiTenant
+                  ? 'Skill 归属团队；跨租户时按「租户 / 团队」展示，默认记忆上次选择'
+                  : 'Skill 归属团队；默认记忆上次选择'
+              }
             >
               <Select
                 placeholder="选择 Skill 归属团队"
@@ -490,11 +600,28 @@ export function SkillsPage() {
           >
             <Input placeholder="例如：评审助手" />
           </Form.Item>
-          <Form.Item label="slug" name="slug" rules={[{ required: true, whitespace: true, message: 'slug 必填' }, { pattern: /^[a-z0-9_-]{1,64}$/, message: 'slug 仅限小写字母、数字、下划线或连字符' }]} extra="标识符（[a-z0-9-]），所选团队内唯一；跨团队同名互不影响。">
+          <Form.Item
+            label="slug"
+            name="slug"
+            rules={[
+              { required: true, whitespace: true, message: 'slug 必填' },
+              { pattern: /^[a-z0-9_-]{1,64}$/, message: 'slug 仅限小写字母、数字、下划线或连字符' },
+            ]}
+            extra="标识符（[a-z0-9-]），所选团队内唯一；跨团队同名互不影响。"
+          >
             <Input placeholder="例如：review-helper" />
           </Form.Item>
-          <Form.Item label="内容（.md 全文）" name="content" rules={[{ required: true, whitespace: true, message: '内容必填' }]} extra="frontmatter + body；创建后可经行点击查看/编辑。">
-            <Input.TextArea className="!min-h-48 font-mono text-xs" rows={10} placeholder={'---\nname: review-helper\ndescription: …\n---\n\n正文…'} />
+          <Form.Item
+            label="内容（.md 全文）"
+            name="content"
+            rules={[{ required: true, whitespace: true, message: '内容必填' }]}
+            extra="frontmatter + body；创建后可经行点击查看/编辑。"
+          >
+            <Input.TextArea
+              className="!min-h-48 font-mono text-xs"
+              rows={10}
+              placeholder={'---\nname: review-helper\ndescription: …\n---\n\n正文…'}
+            />
           </Form.Item>
         </Form>
       </Modal>
@@ -528,18 +655,32 @@ export function SkillsPage() {
           // 编辑态：显示名可改 + content 可改；slug 只读展示（后端 PATCH 结构忽略 slug
           // ——slug 是标识符不可改，QA 裁定核验过）
           <Form form={editForm} layout="vertical" onFinish={submitEdit}>
-            <Form.Item label="显示名" name="displayName" rules={[{ required: true, whitespace: true, message: '显示名必填' }, { max: 20, message: '显示名建议 20 字以内' }]}>
+            <Form.Item
+              label="显示名"
+              name="displayName"
+              rules={[
+                { required: true, whitespace: true, message: '显示名必填' },
+                { max: 20, message: '显示名建议 20 字以内' },
+              ]}
+            >
               <Input placeholder="例如：评审助手" />
             </Form.Item>
             <Form.Item label="slug（不可修改）">
               <Input value={viewing.row.slug} disabled />
             </Form.Item>
-            <Form.Item label="内容（.md 全文）" name="content" rules={[{ required: true, whitespace: true, message: '内容必填' }]}>
+            <Form.Item
+              label="内容（.md 全文）"
+              name="content"
+              rules={[{ required: true, whitespace: true, message: '内容必填' }]}
+            >
               <Input.TextArea className="!min-h-48 font-mono text-xs" rows={10} />
             </Form.Item>
           </Form>
         ) : (
-          <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--code-bg)] p-3 font-mono text-xs text-[var(--code-text)]" data-testid="skill-content-view">
+          <pre
+            className="max-h-96 overflow-auto whitespace-pre-wrap rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--code-bg)] p-3 font-mono text-xs text-[var(--code-text)]"
+            data-testid="skill-content-view"
+          >
             {viewing?.content ?? ''}
           </pre>
         )}
@@ -559,6 +700,85 @@ export function SkillsPage() {
         <p className="text-sm leading-6 text-[var(--text)]">
           {`删除「${removing?.slug}」？物化文件与表行将被清理，不可恢复；内置 Skill 会被拒绝。`}
         </p>
+      </Modal>
+      <Modal
+        open={archiveOpen}
+        title="上传技能压缩包"
+        okText="上传安装"
+        cancelText="取消"
+        destroyOnHidden
+        onCancel={() => {
+          if (archiveBusy) return;
+          setArchiveOpen(false);
+          setArchiveError(null);
+        }}
+        onOk={() => void submitArchiveUpload()}
+        confirmLoading={archiveBusy}
+        okButtonProps={{ disabled: !archiveFile || !archiveTeamId }}
+      >
+        {archiveError ? (
+          <Alert type="error" showIcon message={archiveError} className="!mb-3" />
+        ) : null}
+        <div className="mb-3 text-xs text-[var(--muted)]">
+          支持 .zip / .tar.gz / .tgz（≤50MB），包内 SKILL.md（根级或单层目录包裹）及
+          references/scripts/assets 等全部资源一并安装到目标团队。
+        </div>
+        <Upload.Dragger
+          accept={ARCHIVE_ACCEPT}
+          maxCount={1}
+          fileList={archiveFileList}
+          customRequest={() => undefined}
+          beforeUpload={(file) => {
+            const raw = file as unknown as File;
+            const err = validateArchiveFile(raw);
+            if (err) {
+              setArchiveError(err);
+              setArchiveFile(null);
+              setArchiveFileList([]);
+              return Upload.LIST_IGNORE;
+            }
+            setArchiveError(null);
+            setArchiveFile(raw);
+            setArchiveFileList([
+              { uid: file.uid, name: file.name, size: file.size, originFileObj: file },
+            ]);
+            return false;
+          }}
+          onRemove={() => {
+            setArchiveFile(null);
+            setArchiveFileList([]);
+          }}
+        >
+          <p className="ant-upload-text">点击或拖拽压缩包到此处</p>
+          <p className="ant-upload-hint text-xs">.zip / .tar.gz / .tgz，单包不超过 50MB</p>
+        </Upload.Dragger>
+        <div className="mt-3">
+          <div className="mb-1 text-xs text-[var(--muted)]">所属团队</div>
+          <Select
+            aria-label="压缩包所属团队"
+            className="w-full"
+            virtual={false}
+            value={archiveTeamId}
+            placeholder="选择技能归属团队"
+            onChange={(v: string) => {
+              setArchiveTeamId(v);
+              try {
+                localStorage.setItem(LAST_RESOURCE_TEAM_KEY, v);
+              } catch {
+                // 存储不可用忽略
+              }
+            }}
+            options={(me?.teams ?? []).map((t) => ({
+              value: t.id,
+              label: multiTenant ? `${t.tenantName} / ${t.name}` : t.name,
+            }))}
+          />
+        </div>
+        <div className="mt-3">
+          <Checkbox checked={archiveReplace} onChange={(e) => setArchiveReplace(e.target.checked)}>
+            同名覆盖安装（replace=true，覆盖本团队同 slug 技能）
+          </Checkbox>
+        </div>
       </Modal>
     </div>
   );

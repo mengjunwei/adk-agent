@@ -573,8 +573,11 @@ pub struct SkillDto {
     pub trigger_only: bool,
     /// 内置保护（拒删/拒禁用——V1 无内置数据但语义先行）
     pub builtin: bool,
-    /// 启停：禁用删物化文件、表行保留
+    /// 启停：禁用删物化目录、表行保留
     pub enabled: bool,
+    /// 来源插件 id（可空：仅插件携带安装的技能非空，跟随插件启停与卸载联动）
+    #[serde(default)]
+    pub plugin_id: Option<String>,
     /// 时间一律 RFC3339 字符串（wire 既有口径）
     pub created_at: String,
     pub updated_at: String,
@@ -825,6 +828,12 @@ pub struct PluginDto {
     pub has_mcp: bool,
     /// manifest SHA256 hex（换包检测）
     pub manifest_digest: String,
+    /// 当前归属本插件的技能行数（DB 实时计数）
+    #[serde(default)]
+    pub skills_count: u32,
+    /// 当前归属本插件的 MCP server 行数（DB 实时计数）
+    #[serde(default)]
+    pub mcp_count: u32,
     pub installed_at: String,
     pub updated_at: String,
 }

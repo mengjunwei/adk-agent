@@ -1,8 +1,9 @@
-//! 插件系统（QA-DEF-P3-PLUGIN，owner 三项定案：plugin:skill namespaced 命名/
-//! {data_dir}/plugins/ 挂载点/插件级启停先行）：对齐 cortex 形状——
-//! discovery（五格式 manifest 发现）/ store（元数据 CRUD）/ service（安装/
-//! 运行时能力装配）三件套。**能力不物化**：skills 与 MCP 配置原地读取。
+//! 插件域（上传安装 / 多格式发现 / 启停联动 / 卸载硬删级联）：
+//! discovery（五格式 manifest + 根级 SKILL.md 纯技能包发现）/ mcp（MCP 配置解析与
+//! slug 归一校验）/ service（安装编排与运行时挂接）/ store（plugins 表访问）。
 pub mod discovery;
+pub mod mcp;
 pub mod service;
-pub use service::{InstallOutcome, PluginService};
 pub mod store;
+
+pub use service::{InstalledMcpInfo, PluginArchiveInput, PluginInstallOutcome, PluginService};

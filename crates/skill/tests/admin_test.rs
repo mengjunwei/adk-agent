@@ -26,9 +26,11 @@ fn input(slug: &str) -> SkillInput {
     }
 }
 
-/// 物化文件路径（与实现布局 `{root}/{tenant_id}/{slug}.md` 对齐的测试侧镜像）。
-fn skill_file(root: &std::path::Path, team: Uuid, slug: &str) -> PathBuf {
-    root.join(team.to_string()).join(format!("{slug}.md"))
+/// 物化 SKILL.md 路径（UUID 目录布局 `{root}/{team_id}/{skill_uuid}/SKILL.md` 测试侧镜像）。
+fn skill_file(root: &std::path::Path, team: Uuid, skill_id: Uuid) -> PathBuf {
+    root.join(team.to_string())
+        .join(skill_id.to_string())
+        .join("SKILL.md")
 }
 
 /// 临时文件 SQLite + 真迁移（skills 表 DDL 就绪，含 UNIQUE(tenant_id, slug)）。
@@ -141,7 +143,7 @@ async fn create_valid_skill_writes_row_and_file() {
     assert!(!s.builtin, "非内置");
     assert!(s.enabled, "创建即启用");
 
-    let path = skill_file(root.path(), team, "repo-search");
+    let path = skill_file(root.path(), team, id);
     assert!(path.exists(), "物化文件应存在：{}", path.display());
     let on_disk = tokio::fs::read_to_string(&path)
         .await
@@ -266,6 +268,7 @@ async fn create_enforces_content_and_tenant_limits() {
         max_active_skills: 8,
         max_instruction_chars: 40_000,
         max_resource_chars: 16_000,
+        ..SkillSection::default()
     };
     let (svc, _db, _root, tenant, team, owner) = setup_with(cfg).await;
     // 内容超字节上限（>1024 字节的 body 撑大全文）
@@ -330,7 +333,7 @@ async fn update_refreshes_derived_columns_and_file() {
         list[0].description, "刷新后的描述文案",
         "description 冗余列应随解析刷新"
     );
-    let on_disk = tokio::fs::read_to_string(skill_file(root.path(), team, "refresh"))
+    let on_disk = tokio::fs::read_to_string(skill_file(root.path(), team, id))
         .await
         .unwrap_or_else(|e| panic!("读物化文件失败: {e}"));
     assert_eq!(on_disk, new_content, "物化文件应重写为新 content");
@@ -370,7 +373,7 @@ async fn set_enabled_toggles_materialized_file() {
         .create(tenant, team, owner, input("toggle"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
-    let path = skill_file(root.path(), team, "toggle");
+    let path = skill_file(root.path(), team, id);
     assert!(path.exists(), "启用行的物化文件应存在");
     // 禁用：文件消失、行保留
     svc.set_enabled(tenant, id, false)
@@ -409,6 +412,7 @@ async fn builtin_protected_from_delete_and_disable() {
         content: sea_orm::Set(skill_content("builtin-core", "内置核心技能")),
         builtin: sea_orm::Set(true),
         enabled: sea_orm::Set(true),
+        plugin_id: sea_orm::Set(None),
         team_id: sea_orm::Set(team),
         visibility: sea_orm::Set(1),
         owner_user_id: sea_orm::Set(owner),
@@ -420,20 +424,20 @@ async fn builtin_protected_from_delete_and_disable() {
         .unwrap_or_else(|e| panic!("builtin 行直插失败: {e}"));
     // 直插不经过服务写穿——手动落物化文件模拟内置 skill 已物化状态
     tokio::fs::create_dir_all(
-        skill_file(root.path(), team, "builtin-core")
+        skill_file(root.path(), team, id)
             .parent()
             .unwrap_or(std::path::Path::new(".")),
     )
     .await
     .unwrap_or_else(|e| panic!("物化目录创建失败: {e}"));
     tokio::fs::write(
-        skill_file(root.path(), team, "builtin-core"),
+        skill_file(root.path(), team, id),
         skill_content("builtin-core", "内置核心技能"),
     )
     .await
     .unwrap_or_else(|e| panic!("手动物化文件失败: {e}"));
     assert!(
-        skill_file(root.path(), team, "builtin-core").exists(),
+        skill_file(root.path(), team, id).exists(),
         "前置：物化文件就位"
     );
     // 拒删
@@ -458,10 +462,7 @@ async fn builtin_protected_from_delete_and_disable() {
         list[0].builtin && list[0].enabled,
         "builtin/enabled 状态未变"
     );
-    assert!(
-        skill_file(root.path(), team, "builtin-core").exists(),
-        "物化文件保留"
-    );
+    assert!(skill_file(root.path(), team, id).exists(), "物化文件保留");
 }
 
 #[tokio::test]
@@ -471,7 +472,7 @@ async fn delete_removes_row_and_file() {
         .create(tenant, team, owner, input("doomed"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
-    let path = skill_file(root.path(), team, "doomed");
+    let path = skill_file(root.path(), team, id);
     assert!(path.exists(), "前置：物化文件就位");
     svc.delete(tenant, id)
         .await
@@ -494,33 +495,42 @@ async fn delete_removes_row_and_file() {
 async fn reconcile_restores_missing_and_removes_orphan() {
     let (svc, _db, root, tenant, team, owner) = setup().await;
     let content = skill_content("lost", "对账恢复样例");
-    svc.create(
-        tenant,
-        team,
-        owner,
-        SkillInput {
-            slug: "lost".into(),
+    let lost_id = svc
+        .create(
+            tenant,
+            team,
+            owner,
+            SkillInput {
+                slug: "lost".into(),
 
-            display_name: "lost".to_string(),
-            content: content.clone(),
-            enabled: true,
-        },
-    )
-    .await
-    .unwrap_or_else(|e| panic!("create 失败: {e}"));
+                display_name: "lost".to_string(),
+                content: content.clone(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("create 失败: {e}"));
     // 手删启用行文件（模拟另一节点写库本节点未物化 / 磁盘丢失）
-    let path = skill_file(root.path(), team, "lost");
+    let path = skill_file(root.path(), team, lost_id);
     tokio::fs::remove_file(&path)
         .await
         .unwrap_or_else(|e| panic!("手删物化文件失败: {e}"));
-    // 手放孤儿文件（无对应启用行）
-    let orphan = skill_file(root.path(), team, "orphan-guest");
+    // 手放孤儿 UUID 目录 + 旧平铺 .md（无对应启用行）
+    let orphan_id = Uuid::now_v7();
+    let orphan = skill_file(root.path(), team, orphan_id);
+    tokio::fs::create_dir_all(orphan.parent().unwrap_or(std::path::Path::new(".")))
+        .await
+        .unwrap_or_else(|e| panic!("建孤儿目录失败: {e}"));
     tokio::fs::write(
         &orphan,
         "---\nname: orphan-guest\ndescription: 孤儿\n---\nbody\n",
     )
     .await
     .unwrap_or_else(|e| panic!("手放孤儿文件失败: {e}"));
+    let legacy_orphan = root.path().join(team.to_string()).join("legacy-orphan.md");
+    tokio::fs::write(&legacy_orphan, "old flat md")
+        .await
+        .unwrap_or_else(|e| panic!("写旧孤儿文件失败: {e}"));
     // 对账：DB 权威——缺失重写、多余清除
     svc.reconcile()
         .await
@@ -530,7 +540,8 @@ async fn reconcile_restores_missing_and_removes_orphan() {
         .await
         .unwrap_or_else(|e| panic!("读恢复文件失败: {e}"));
     assert_eq!(restored, content, "恢复内容与 DB 行一致");
-    assert!(!orphan.exists(), "对账后孤儿文件应清除");
+    assert!(!orphan.exists(), "对账后孤儿目录应清除");
+    assert!(!legacy_orphan.exists(), "对账后旧平铺孤儿 .md 应清除");
 }
 
 #[tokio::test]
@@ -582,7 +593,7 @@ async fn update_enable_flip_writes_materialized_file() {
         .create(tenant, team, owner, input("flip"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
-    let path = skill_file(root.path(), team, "flip");
+    let path = skill_file(root.path(), team, id);
     // 先禁用删文件
     svc.set_enabled(tenant, id, false)
         .await
@@ -681,7 +692,7 @@ async fn atomic_write_replaces_existing_without_tmp_residue() {
     )
     .await
     .unwrap_or_else(|e| panic!("update 失败: {e}"));
-    let on_disk = tokio::fs::read_to_string(skill_file(root.path(), team, "atomic"))
+    let on_disk = tokio::fs::read_to_string(skill_file(root.path(), team, id))
         .await
         .unwrap_or_else(|e| panic!("读物化文件失败: {e}"));
     assert_eq!(on_disk, updated, "已存在目标应被原子覆盖为新 content");
@@ -701,7 +712,7 @@ async fn atomic_write_replaces_existing_without_tmp_residue() {
     names.sort();
     assert_eq!(
         names,
-        vec!["atomic.md".to_string()],
+        vec![id.to_string()],
         "租户目录不应有临时文件残留，实际 {names:?}"
     );
 }
@@ -717,7 +728,7 @@ async fn atomic_write_failure_keeps_previous_content() {
         .create(tenant, team, owner, input("locked"))
         .await
         .unwrap_or_else(|e| panic!("create 失败: {e}"));
-    let path = skill_file(root.path(), team, "locked");
+    let path = skill_file(root.path(), team, id);
     let original = tokio::fs::read_to_string(&path)
         .await
         .unwrap_or_else(|e| panic!("读物化文件失败: {e}"));
@@ -761,7 +772,7 @@ async fn atomic_write_failure_keeps_previous_content() {
     names.sort();
     assert_eq!(
         names,
-        vec!["locked.md".to_string()],
+        vec![id.to_string()],
         "persist 失败路径不应有临时文件残留，实际 {names:?}"
     );
 }

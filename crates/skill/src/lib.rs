@@ -14,7 +14,7 @@
 //! | skill 格式定义 | **不自造**——agentskills.io 规范（SKILL.md + YAML frontmatter），与 Claude Code 生态同构 | best-practices §5"社区现成 skill 大概率直接能吃" |
 //! | skill 存储/注册/启停 | **平台做**——skills 表 + 管理 API + 启停（enabled） | 任务定位"平台只做平台面" |
 //! | skill 运行时（发现/解析/选择/渐进披露） | **框架做**——adk-skill 3.0.0 全集，平台零自研注入内核 | best-practices 决策点："先用内置 feature 跑通，缓存命中率不达标再升级自建（约 1500 行）" |
-//! | skill 安装形态 | **单 .md 文本**（REST body 直传）；zip 包/资源文件上传**不做** | 安全面（解包穿越/资源上限）整体消失；框架 L3 对不存在资源报错行为自然兜底 |
+//! | skill 安装形态 | **单 .md 文本**（REST body 直传）+ **压缩包 zip/tar.gz 上传安装**（SKILL.md + references/scripts/assets 全目录物化，magic 识别 + Zip Slip/symlink/大小与数量硬边界） | agentskills 目录规范，框架 L3 load_skill_resource 直接可读包内资源 |
 //! | skill 同名多版本 | **不做**——单活跃版本，更新即覆盖 | SkillIndex 按 name 去重无多版本语义（锁定源码 index.rs:126-147）；UNIQUE(tenant_id, slug) |
 //! | skill 探测端点 | **不设独立 probe**——create/update 即解析校验（frontmatter 格式 + name 规则 + 上限），错误 422 出口 | 与 mcp probe（网络连通性）性质不同，无需独立端点 |
 //! | plugin 插件包格式 | **零交付**——不自造统一包格式；未来吃现成生态时再兼容 Claude Code plugin.json | best-practices §149 权威拍板 |
@@ -30,7 +30,7 @@
 //! | 数据 | 落点 | 依据 |
 //! |---|---|---|
 //! | skill 元数据 + `.md` 全文 | 业务库新表 `skills`（Task 1 迁移；db-entities 实体 + sea-orm——管理面域跟随 mcp_servers 形态） | 管理面 CRUD/审计/租户隔离需求；mcp_servers 先例 |
-//! | 运行时供给文件 | 本地物化目录 `{data}/skills/{tenant_id}/{slug}.md`（管理操作同步写 + 启动对账） | SkillToolset L3 资源读取是 fs::read（progressive.rs:341）；cluster 多节点经 DB 对账收敛 |
+//! | 运行时供给文件 | 本地物化目录 `{data}/skills/{team_id}/{skill_uuid}/SKILL.md` 及包内资源（UUID 目录，管理操作同步写 + 启动对账） | SkillToolset L3 资源读取是 fs::read（progressive.rs:341）；cluster 多节点经 DB 对账收敛 |
 //! | 选择策略/激活状态/激活 provenance | 不落平台表——SelectionPolicy 平台 config 固定默认；激活状态走框架 session state（`skill:active:{agent}`） | 框架内建（progressive.rs:34/:515），平台零自研 |
 //!
 //! **DB 是唯一事实源，文件系统只是运行时供给缓存**：`skills` 表存 `.md` 全文
@@ -66,7 +66,10 @@ mod store;
 /// AgentDeps.skill_prompt_chars 传入 agent 分解测量——agent crate 不依赖
 /// adk-skill，本 re-export 是唯一透传通道。
 pub use adk_skill::build_skill_system_instruction;
-pub use admin::{SkillAdminService, SkillInput, SkillPatch, to_dto};
+pub use admin::{
+    SkillAdminService, SkillArchiveInstall, SkillDirInstall, SkillInput, SkillPatch,
+    locate_skill_root, to_dto,
+};
 /// 构造签名透传面（`SkillAdminService::new` 的 cfg 参数类型）——re-export 使
 /// 消费方（Task 4 http-api / Task 5 server-core）与装配签名自洽。
 pub use config::SkillSection;
