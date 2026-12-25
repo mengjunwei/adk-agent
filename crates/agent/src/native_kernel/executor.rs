@@ -339,6 +339,19 @@ impl NativeExecutor {
         g.clear();
     }
 
+    /// 当前缓存中出现过的租户集合（供装配层按需订阅各租户的模型/provider 失效广播）。
+    pub fn cached_tenant_ids(&self) -> Vec<Uuid> {
+        let g = self
+            .agent_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.keys()
+            .map(|k| k.tenant_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn agent_cache_len(&self) -> usize {
         let g = self
             .agent_cache

@@ -118,12 +118,6 @@ pub async fn run(
     let owner_user_id = sctx.row.owner_user_id;
     let s_tenant_id = sctx.tenant_id;
     let s_team_id = sctx.row.team_id;
-    let Some(agent) = available_agent(&state) else {
-        return error_response(
-            util::AppError::Invalid("本节点未装配 agent 能力".into()),
-            &new_trace_id(),
-        );
-    };
     // 附件装配放登记之前：失败返回错误不占"单活跃"坑位
     let attachments = match load_attachments(&state, &p, body.attachments).await {
         Ok(a) => a,
@@ -151,6 +145,38 @@ pub async fn run(
             .as_deref()
             .and_then(|s| Uuid::parse_str(s).ok()),
         thinking: agent::thinking::thinking_input_flag(&thinking_level),
+    };
+    // 原生内核分支（H-1 单一谓词 use_native_session）：入队 DurableRunStore + 共享 bus SSE 回流，
+    // 不登记本地 RunRegistry、不在本请求进程直接跑 AgentService::run、不去 307。
+    if state.use_native_session(id).await
+        && let Some(rt) = &state.native_kernel
+    {
+        match rt
+            .control
+            .submit(
+                s_tenant_id,
+                s_team_id,
+                owner_user_id,
+                id,
+                &input,
+                adk_core::OnConflict::Reject,
+            )
+            .await
+        {
+            Ok(_sub) => {
+                return native_sse_response(native_async_stream_sse(
+                    Some(input.run_id.clone()),
+                    bus_rx,
+                ));
+            }
+            Err(e) => return error_response(e, &new_trace_id()),
+        }
+    }
+    let Some(agent) = available_agent(&state) else {
+        return error_response(
+            util::AppError::Invalid("本节点未装配 agent 能力".into()),
+            &new_trace_id(),
+        );
     };
     // 单会话单活跃 run（§4.1 运行行）：原子登记，冲突落 4002 → HTTP 409
     if let Err(e) = state.runs.register_or_fail(id, run_id) {
@@ -225,6 +251,22 @@ pub async fn run_status(
     if let Err(e) = ensure_access(&state, &p, id).await {
         return error_response(e, &new_trace_id());
     }
+    if state.use_native_session(id).await
+        && let Some(rt) = &state.native_kernel
+    {
+        let sctx = match crate::context::load_session_ctx(&state, &p, id).await {
+            Ok(c) => c,
+            Err(e) => return error_response(e, &new_trace_id()),
+        };
+        return match rt.control.run_status(sctx.tenant_id, id).await {
+            Ok(st) if st.unfinished => ok_json(serde_json::json!({
+                "running": true,
+                "runId": st.business_run_id.unwrap_or_default(),
+            })),
+            Ok(_) => ok_json(serde_json::json!({ "running": false })),
+            Err(e) => error_response(e, &new_trace_id()),
+        };
+    }
     match state.runs.active_run(id) {
         Some(run_id) => {
             ok_json(serde_json::json!({ "running": true, "runId": run_id.to_string() }))
@@ -258,6 +300,29 @@ pub async fn run_stream(
         Ok(rx) => rx,
         Err(e) => return error_response(e, &new_trace_id()),
     };
+    if state.use_native_session(id).await
+        && let Some(rt) = &state.native_kernel
+    {
+        let sctx = match crate::context::load_session_ctx(&state, &p, id).await {
+            Ok(c) => c,
+            Err(e) => return error_response(e, &new_trace_id()),
+        };
+        let st = match rt.control.run_status(sctx.tenant_id, id).await {
+            Ok(s) => s,
+            Err(e) => return error_response(e, &new_trace_id()),
+        };
+        if !st.unfinished {
+            drop(bus_rx);
+            let mut resp =
+                Sse::new(futures::stream::empty::<Result<SseFrame, Infallible>>()).into_response();
+            resp.headers_mut().insert(
+                "cache-control",
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+            return resp;
+        }
+        return native_sse_response(native_async_stream_sse(st.business_run_id, bus_rx));
+    }
     let Some(run_id) = state.runs.active_run(id) else {
         // 无活跃 run：空流立即 EOF（rx 随 handler 返回 drop——bus 转发任务在下一次
         // publish 时因 send 失败退出，与 subscribe_session 既有事件驱动退出形态一致）
@@ -412,6 +477,55 @@ pub async fn events_stream(
 /// 关流并清理注册表——bus 订阅通道常开（broadcast 语义），不主动关流消费端将永不
 /// EOF；终态帧本身仍下发（桥接任务 break 前完成 send）。事件名取 serde tag="type"
 /// （定稿 SseEvent 变体名即帧名，如 "text_delta"）。
+/// native 会话流式响应：与 legacy 同一共享 bus 回流，但在「匹配本 run（或当前活跃 run）终态帧」
+/// 到达后干净 EOF 关流——不触碰本地 `RunRegistry`，不受旧 run 迟到终态帧误关新流影响。
+fn native_sse_response(
+    stream: impl Stream<Item = Result<SseFrame, Infallible>> + Send + 'static,
+) -> Response {
+    let mut resp = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response();
+    resp.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    resp
+}
+
+fn native_async_stream_sse(
+    expected_biz_run_id: Option<String>,
+    mut rx: tokio::sync::mpsc::Receiver<wire::SseEvent>,
+) -> impl Stream<Item = Result<SseFrame, Infallible>> + Send + 'static {
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<wire::SseEvent>(64);
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let terminal_for_me = match &ev {
+                wire::SseEvent::RunFinished { run_id }
+                | wire::SseEvent::RunError { run_id, .. }
+                | wire::SseEvent::RunInterrupted { run_id, .. } => expected_biz_run_id
+                    .as_deref()
+                    .is_none_or(|exp| exp == run_id.as_str()),
+                _ => false,
+            };
+            if tx.send(ev).await.is_err() {
+                break;
+            }
+            if terminal_for_me {
+                break;
+            }
+        }
+    });
+    ReceiverStream::new(out_rx).map(|ev| {
+        let value = serde_json::to_value(&ev).unwrap_or_default();
+        let name = value["type"].as_str().unwrap_or("message").to_string();
+        Ok::<_, Infallible>(SseFrame::default().event(name).data(value.to_string()))
+    })
+}
+
 fn async_stream_sse(
     state: &AppState,
     run_id: Uuid,
@@ -489,6 +603,18 @@ pub async fn steer(
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
     let owner_user_id = sctx.row.owner_user_id;
+    if state.use_native_session(id).await
+        && let Some(rt) = &state.native_kernel
+    {
+        return match rt
+            .control
+            .steer(sctx.tenant_id, owner_user_id, id, body.content)
+            .await
+        {
+            Ok(steer_id) => ok_json(serde_json::json!({ "steerId": steer_id })),
+            Err(e) => run_not_active_or_error(e),
+        };
+    }
     let Some(agent) = available_agent(&state) else {
         // 无 agent 能力即无活跃 run（幂等语义优先于能力报错，与 approve 同款）
         return run_not_active_receipt("会话无活跃 run");
@@ -517,6 +643,14 @@ pub async fn cancel(
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
     let owner_user_id = sctx.row.owner_user_id;
+    if state.use_native_session(id).await
+        && let Some(rt) = &state.native_kernel
+    {
+        return match rt.control.cancel(sctx.tenant_id, id).await {
+            Ok(fired) => ok_json(serde_json::json!({ "canceled": fired })),
+            Err(e) => run_not_active_or_error(e),
+        };
+    }
     let Some(agent) = available_agent(&state) else {
         return run_not_active_receipt("会话无活跃 run");
     };

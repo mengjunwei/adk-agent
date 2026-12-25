@@ -489,6 +489,7 @@ mod cluster_layer_tests {
             self_uuid,
         ));
         Arc::new(ClusterRouter {
+            native_gate: None,
             router,
             self_node: "http://10.0.0.9:8080".into(),
             self_node_uuid: self_uuid,

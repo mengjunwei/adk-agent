@@ -57,6 +57,7 @@ pub(crate) mod attended_recovery;
 pub mod board_dispatch;
 #[cfg(feature = "cluster")]
 pub mod cluster_setup;
+pub mod native_setup;
 pub mod tool_hooks;
 pub mod web_fetch;
 
@@ -364,6 +365,8 @@ pub(crate) struct DomainServices {
     /// 恢复 worker 的 is_held 预检与 resume acquire 复用同一互斥出口（防重入门闩
     /// 单实例约束，评审 M-1）。
     pub leases: Arc<dyn agent::SessionLease>,
+    /// 原生多节点执行内核运行时（`[ha] native_kernel_enabled=false` 恒 None）。
+    pub native: Option<Arc<agent::native_kernel::NativeRuntime>>,
 }
 
 /// ⑦ 域服务装配（agent/auth 恒开链；原 serve ⑦ 段原样移入）。`leases` 参数注入
@@ -660,6 +663,22 @@ pub(crate) async fn build_domain_services(
     // 同一实例（AgentDeps 持有的另一 Arc 同源，评审 M-1 单实例约束）
     let leases_shared = Arc::clone(&leases);
     // agent 能力（恒开）：完整 AgentDeps（契约 B 十字段）
+    // 原生内核（P1）：仅在 `[ha] native_kernel_enabled` 为真时连接并迁移原生 stores（关时零迁移零连接）。
+    // 与 legacy `AgentService::run` 共用同一把会话 guard 锁域：legacy 侧反向 cross guard 在此先注入。
+    let native_stores_opt: Option<Arc<agent::native_kernel::NativeStores>> =
+        if cfg.ha.native_kernel_enabled {
+            Some(crate::native_setup::connect_native_stores_for_profile(cfg, None).await?)
+        } else {
+            None
+        };
+    let native_cross_guard_opt: Option<Arc<dyn agent::deps::SessionStartCrossGuard>> =
+        native_stores_opt.as_ref().map(|st| {
+            let q = agent::native_kernel::NativeKernelConfig::from(&cfg.ha).queue;
+            Arc::new(agent::native_kernel::NativeLegacyCrossGuard::new(
+                st.inner_runs.clone(),
+                q,
+            )) as Arc<dyn agent::deps::SessionStartCrossGuard>
+        });
     let agent = Arc::new(agent::AgentService::new(agent::AgentDeps {
         db: db.as_ref().clone(),
         transcript: Arc::new(transcript::TranscriptStore::new(
@@ -683,7 +702,7 @@ pub(crate) async fn build_domain_services(
         )),
         approvals: Some(approval_gate.clone() as Arc<dyn tools::ApprovalStore>),
         leases,
-        native_cross_guard: None,
+        native_cross_guard: native_cross_guard_opt,
         approval_timeout: std::time::Duration::from_secs(120), // 会话互斥租约 TTL（HA H1-b）：[ha].session_lease_ttl_secs 注入（缺省 600s
         // = 历史行为；集群部署可调快缩短接管检测窗口）
         lease_ttl: std::time::Duration::from_secs(cfg.ha.session_lease_ttl_secs),
@@ -770,6 +789,19 @@ pub(crate) async fn build_domain_services(
     // scheduler 触层存储（profile 分派装配，见 build_schedule_store；连接/迁移
     // 失败 fail-fast 上抛——不再 panic 带崩进程）
     let schedules = build_schedule_store(cfg).await?;
+    let native_rt = match native_stores_opt {
+        Some(stores) => Some(
+            crate::native_setup::build_native_runtime_from_stores(
+                cfg,
+                &bus,
+                agent.deps().clone(),
+                stores,
+                shutdown.clone(),
+            )
+            .await,
+        ),
+        None => None,
+    };
     Ok(DomainServices {
         bus,
         auth,
@@ -797,6 +829,7 @@ pub(crate) async fn build_domain_services(
         },
         // 会话互斥租约桥共享句柄（HA H2）：恢复 worker 复用同一互斥出口
         leases: leases_shared,
+        native: native_rt,
         #[cfg(feature = "mcp")]
         mcp_svc,
         #[cfg(feature = "attachments")]
@@ -912,6 +945,7 @@ pub(crate) fn assemble_http_state(
         transcript: transcript::TranscriptStore::new(db.as_ref().clone(), ds.storage.clone()),
         key: ds.key.clone(),
         agent: Some(ds.agent.clone()),
+        native_kernel: ds.native.clone(),
         approval: Some(ds.approval_gate.clone()),
         #[cfg(feature = "mcp")]
         mcp: ds.mcp_svc.clone(),

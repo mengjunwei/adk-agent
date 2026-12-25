@@ -847,7 +847,8 @@ impl NativeControlPlane {
 pub struct NativeRuntime {
     pub control: Arc<NativeControlPlane>,
     pub gate: Arc<NativeAdmissionGate>,
-    pub worker: Arc<NativeWorker>,
+    /// 执行节点为 `Some`；纯控制面/API-only 节点（本切片测试的远端接入节点 B）为 `None`。
+    pub worker: Option<Arc<NativeWorker>>,
     pub slice_runs: Arc<SliceRunStore>,
 }
 
