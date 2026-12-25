@@ -71,6 +71,9 @@ pub struct Inner {
     /// 本进程活跃 run 登记簿（HA H2 起 Arc 共享：attended 恢复 worker 复用同一
     /// 登记面——run_status/关停取消面感知接管续跑中的 run）。
     pub runs: std::sync::Arc<crate::routes::RunRegistry>,
+    /// 原生 DurableWorker 内核运行时（`[ha] native_kernel_enabled` 开启且装配成功才 Some；
+    /// None 或会话 `use_native=false` 时全部运行路由走原 legacy 路径）。
+    pub native_kernel: Option<Arc<agent::native_kernel::NativeRuntime>>,
 }
 
 #[derive(Clone)]
@@ -86,6 +89,25 @@ impl std::ops::Deref for AppState {
 }
 
 impl AppState {
+    /// 全路由统一谓词入口（HTTP handler 与 `sse_routing_mw` 共享同一个 `gate.use_native` 实例）。
+    pub async fn use_native_session(&self, session_id: uuid::Uuid) -> bool {
+        match &self.native_kernel {
+            Some(rt) => rt.gate.use_native(session_id).await,
+            None => false,
+        }
+    }
+
+    /// 装配/测试注入 native 运行时：须在 `AppState` 共享/build_router 前调用。
+    /// 返回 `true` 表示注入成功；若 `AppState` 已被 clone 返回 `false`（不静默假注入）。
+    pub fn inject_native_kernel(&mut self, rt: Arc<agent::native_kernel::NativeRuntime>) -> bool {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.native_kernel = Some(rt);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn from_inner(inner: Inner) -> Self {
         Self {
             inner: Arc::new(inner),

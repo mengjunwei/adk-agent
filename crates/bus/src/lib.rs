@@ -229,7 +229,13 @@ async fn forward_loop<T>(
     use futures::StreamExt;
     let mut backoff = reconnect_init;
     loop {
-        while let Some(msg) = sub.next().await {
+        loop {
+            let msg = tokio::select! {
+                // 409/提前释放订阅但会话暂无后续消息时也能立即回收 forward_loop 与底层订阅（B.3）。
+                _ = tx.closed() => return,
+                next = sub.next() => next,
+            };
+            let Some(msg) = msg else { break };
             let Some(item) = decode(&msg) else {
                 continue;
             };
@@ -247,7 +253,10 @@ async fn forward_loop<T>(
             backoff_ms = backoff.as_millis() as u64,
             "bus 订阅流终结（连接断开），退避后重订"
         );
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            _ = tx.closed() => return,
+            _ = tokio::time::sleep(backoff) => {}
+        }
         backoff = (backoff * 2).min(reconnect_max);
         if tx.is_closed() {
             return; // 退避期间接收端关闭

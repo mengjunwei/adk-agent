@@ -44,6 +44,9 @@ pub struct ClusterRouter {
     pub auth: Arc<authn::AuthService>,
     /// 会话存在性前置（M5 修复）：decide 前读 sessions 行，不存在 404。
     pub db: db_core::Database,
+    /// 原生内核准入谓词（与 `AppState` 共享同一个 `NativeAdmissionGate` 实例）：
+    /// native 会话在 `/run`/`run/stream`/`steer`/`cancel` 直接本机放行，不走 `decide`/307。
+    pub native_gate: Option<Arc<dyn agent::native_kernel::NativeRoutePredicate>>,
 }
 
 impl ClusterRouter {
@@ -185,6 +188,12 @@ pub async fn sse_routing_mw(
     // 判定分面（M1/M2）：/events 走 transcript 共享面（bus 健康时跨节点可服务，
     // 既有转发语义保持）；其余执行面（run/run-status/run-stream/steer/cancel）
     // 按 guard 持有者/sticky 寻址——bus 健康不再放行远端本地执行。
+    if !path.ends_with("/events")
+        && let Some(gate) = &svc.native_gate
+        && gate.use_native(session_id).await
+    {
+        return next.run(req).await;
+    }
     let decision = if path.ends_with("/events") {
         svc.decide_events(session_id).await
     } else {

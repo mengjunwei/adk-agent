@@ -10,8 +10,15 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+# 默认开启原生多节点内核（含 PG 后端类型），保证默认 server/clippy/test -p agent 都编译并覆盖；
+# 显式裁剪用 default-features = false（代码内以 feature = "native-kernel" 门控）。
+default = ["native-kernel", "postgres"]
 test-support = []
+# adk-rust 原生多节点执行内核垂直切片（DurableWorker + DurableRunStore + SQL ApprovalStore）：
+# 默认编入编译面（见上方 default），运行时由 `[ha] native_kernel_enabled`（默认 false）控制是否装配；
+# 开启后复用同一套 DurableWorker 内核同时服务 solo(SQLite) 与 cluster(PG)。
+native-kernel = ["dep:adk-server"]
+postgres = ["adk-session/postgres"]
 
 [dependencies]
 wire.workspace = true
@@ -31,6 +38,7 @@ adk-eval.workspace = true
 adk-agent.workspace = true
 adk-runner.workspace = true
 adk-session.workspace = true
+adk-server = { workspace = true, optional = true, features = ["background"] }
 # 记忆域（adk-memory 双后端）：memory 装配模块消费（SqliteMemoryService/
 # PostgresMemoryService 构造 + MemoryServiceAdapter 身份绑定挂入 Runner）
 adk-memory.workspace = true
@@ -45,12 +53,21 @@ tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
 dashmap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+base64.workspace = true
+sea-orm.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 
 [dev-dependencies]
+session.workspace = true
 llm = { workspace = true, features = ["test-support"] }
+adk-model.workspace = true
+bus.workspace = true
+kv-core.workspace = true
+kv-memory.workspace = true
 builtin-tools.workspace = true      # ask_user 挂起→回填→resume 恢复端到端（C2 修复闭环）
 # NEW-1 跨节点 deny 消费差分回归锁（run_flow_test）：双 ApprovalGateImpl 实例
 # 共享同一 DB 模拟集群双节点宽视图内存分裂

@@ -58,6 +58,12 @@ impl Database {
         &self.read
     }
 
+    /// 关闭底层连接池（供测试/显式生命周期收尾后删除临时 SQLite 文件；克隆句柄共享同一池）。
+    pub async fn close(&self) {
+        let _ = self.write.close_by_ref().await;
+        let _ = self.read.close_by_ref().await;
+    }
+
     /// 后端方言探测。
     pub fn backend(&self) -> DatabaseBackend {
         self.write.get_database_backend()

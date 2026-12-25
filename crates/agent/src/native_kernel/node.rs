@@ -1,0 +1,1244 @@
+//! 原生 worker 封装、终态钩子（M-2 真实 `run.state` 校验 + 幂等原子标记）、无状态控制面
+//! 与后台对账回路（EXHAUST 静默判死 sweep、H-2 approve wake 失败对账）。
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use adk_core::run_store::RunState;
+use adk_core::{
+    ApprovalScope, DurableRunStore, ErrorCategory, ErrorComponent, NewRun, OnConflict, RunFilter,
+    ToolApproval,
+};
+use adk_server::background::{
+    DurableWorker, DurableWorkerConfig, ParkReason, WorkerHandle, WorkerHooks,
+};
+use adk_session::SessionService as _;
+use dashmap::DashMap;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use util::{AppError, AppResult};
+use uuid::Uuid;
+
+use super::admission::{NativeAdmissionGate, legacy_attended_non_terminal};
+use super::executor::{NativeExecutor, run_input_to_json};
+use super::fence::with_session_write_lock;
+use super::{
+    ADMISSION_LOCK_TTL_SECS, NATIVE_EXHAUST_ERROR_PREFIX, NATIVE_TARGET, NativeKernelConfig,
+    NativeStores, SessionFrameBus, SliceRunStore, adk_to_app,
+};
+use crate::deps::AgentDeps;
+use crate::deps::RunInput;
+use crate::identity::identity_of;
+use crate::translate::{row_lifecycle, sse_of_error};
+use transcript::EventKind;
+
+#[derive(Clone)]
+pub(crate) struct PendingTerminal {
+    pub epoch: u64,
+    pub row: transcript::NewSessionEvent,
+    pub sse: wire::SseEvent,
+}
+
+async fn terminal_lifecycle_row_exists(
+    db: &db_core::Database,
+    session_id: Uuid,
+    biz_run_id: &str,
+) -> AppResult<bool> {
+    // 对齐 `attended_recovery.rs:557-577`：SQL 只筛 kind，meta.runId 在 Rust 侧比对（零方言 JSON 函数）。
+    let rows = db_entities::session_events::Entity::find()
+        .filter(db_entities::session_events::Column::SessionId.eq(session_id))
+        .filter(db_entities::session_events::Column::Kind.is_in([
+            EventKind::RUN_FINISHED,
+            EventKind::RUN_ERROR,
+            EventKind::RUN_INTERRUPTED,
+        ]))
+        .all(db.conn())
+        .await
+        .map_err(|e| AppError::Database(format!("session_events 终态行查询失败：{e}")))?;
+    Ok(rows.iter().any(|m| {
+        m.meta
+            .as_ref()
+            .and_then(|meta| meta.get("runId").and_then(Value::as_str))
+            == Some(biz_run_id)
+    }))
+}
+
+/// 读取终态发射未完结状态并做有界宽限平滑（M-P1-1）：仅当当前确有未完结标记时进入
+/// 最多 300ms（每 5ms）轮询，标记一完成立即返回 None（消除「帧已送达、发布端完成 SQL 晚 ~2ms
+/// 落库」的读后假忙）；若 300ms 后仍未完成则原样返回 `Some(biz)` 保守视为未完结（绝不提前报空闲）。
+/// 稳态无未完成标记时只查一次立即返回，零额外延迟。
+pub(crate) async fn pending_terminal_biz_with_grace(
+    steer: &super::SteerInboxStore,
+    queue: &str,
+    session_id: Uuid,
+) -> AppResult<Option<String>> {
+    let first = steer
+        .session_pending_terminal_biz(queue, session_id)
+        .await?;
+    if first.is_none() {
+        return Ok(None);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let cur = steer
+            .session_pending_terminal_biz(queue, session_id)
+            .await?;
+        if cur.is_none() || tokio::time::Instant::now() >= deadline {
+            return Ok(cur);
+        }
+    }
+}
+
+pub(crate) async fn session_row_exists(
+    db: &db_core::Database,
+    tenant_id: Uuid,
+    session_id: Uuid,
+) -> AppResult<bool> {
+    db_entities::sessions::Entity::find_by_id(session_id)
+        .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
+        .one(db.conn())
+        .await
+        .map(|r| r.is_some())
+        .map_err(|e| AppError::Database(format!("sessions 存活查询失败：{e}")))
+}
+
+/// 终态唯一发射口（`on_finish`、取消补发与 EXHAUST sweep 共用，M-P1-1 / High-1 加固）：
+/// 1. 只读 `has_terminal_marker` 短路（已存在标记零 DB 写）；
+/// 2. **会话行已不存在**：只写一次「永不投递」占位标记（`mark_terminal_skipped`），绝不写 transcript、
+///    绝不发 bus 帧、绝不释放标记——从根上消灭已删会话 EXHAUST sweep 每轮 INSERT/写失败/DELETE 死循环；
+/// 3. 会话存活：`terminal_lifecycle_row_exists` 预查 → `claim_terminal_marker_for_session` 原子抢占 →
+///    独立命名空间写短锁内落 transcript 行（失败时若会话已删则转完成占位标记、绝不释放重试；会话仍在
+///    才释放标记供重试）→ 发布共享 bus 终态帧 → **`complete_terminal_marker` 写完成时间**。
+///
+/// `completed_at_us` 严格在 transcript 行落库 **且** 终态帧发布完成后才落库——发布完成之前
+/// `run_status`/`use_native`/`submit` 绝不视会话空闲。为避免「帧已到订阅端 mpsc、发布端最后一小段
+/// 完成 SQL 尚差 ~2ms 提交」造成收到终态帧即查 `run_status`/`use_native` 读到假忙，读取端在见到未完结
+/// 标记时做最多 300ms（5ms 步长）的有界宽限轮询：标记完成立即报空闲，超时仍开则保守报未完结。
+#[allow(clippy::too_many_arguments)] // 终态发射上下文参数面
+pub(crate) async fn emit_terminal_once(
+    deps: &AgentDeps,
+    stores: &NativeStores,
+    frames: &dyn SessionFrameBus,
+    queue: &str,
+    session_id: Uuid,
+    tenant_id: Uuid,
+    biz_run_id: &str,
+    row: transcript::NewSessionEvent,
+    sse: wire::SseEvent,
+) -> bool {
+    let key = format!("native-terminal:{queue}:{biz_run_id}");
+    match stores.steer.has_terminal_marker(&key).await {
+        Ok(true) => return false,
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "终态标记只读预查失败，本轮跳过");
+            return false;
+        }
+    }
+    match session_row_exists(&deps.db, tenant_id, session_id).await {
+        Ok(false) => {
+            if let Err(e) = stores.steer.mark_terminal_skipped(&key, session_id).await {
+                tracing::warn!(error = %e, "已删会话终态跳过标记写入失败（不写 transcript/bus）");
+            }
+            return false;
+        }
+        Ok(true) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "会话存活预查失败，本轮跳过终态发射");
+            return false;
+        }
+    }
+    match terminal_lifecycle_row_exists(&deps.db, session_id, biz_run_id).await {
+        Ok(true) => return false,
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = ?e, "终态行预查失败，本轮跳过下轮重试");
+            return false;
+        }
+    }
+    match stores
+        .steer
+        .claim_terminal_marker_for_session(&key, session_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return false, // 其他节点/sweep 已抢得，绝不重复发
+        Err(e) => {
+            tracing::warn!(error = ?e, "终态标记抢占失败，本轮跳过");
+            return false;
+        }
+    }
+    let appended = with_session_write_lock(deps.leases.as_ref(), session_id, || async {
+        deps.transcript_append(session_id, row).await
+    })
+    .await;
+    if let Err(e) = appended {
+        if matches!(
+            session_row_exists(&deps.db, tenant_id, session_id).await,
+            Ok(false)
+        ) {
+            // 会话在写锁排队期间被硬删：保留并关闭标记为完成态，绝不释放后每轮重试。
+            let _ = stores.steer.complete_terminal_marker(&key).await;
+        } else {
+            tracing::warn!(session_id = %session_id, error = ?e, "终态行落库失败，释放标记等待重试");
+            let _ = stores.steer.release_terminal_marker(&key).await;
+        }
+        return false;
+    }
+    if let Err(e) = frames.publish_frame(session_id, sse).await {
+        tracing::warn!(session_id = %session_id, error = ?e, "终态帧 bus 发布失败（transcript 行已落可回放）");
+    }
+    if let Err(e) = stores.steer.complete_terminal_marker(&key).await {
+        tracing::warn!(session_id = %session_id, error = %e, "终态完成标记落库失败");
+    }
+    true
+}
+
+fn row_with_attempts(
+    kind: i16,
+    biz_run_id: &str,
+    text: Option<String>,
+    extra: Value,
+) -> transcript::NewSessionEvent {
+    let mut row = row_lifecycle(kind, biz_run_id, text);
+    let mut meta = json!({ "runId": biz_run_id });
+    if let (Some(base), Some(extra_obj)) = (meta.as_object_mut(), extra.as_object()) {
+        for (k, v) in extra_obj {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    row.meta = Some(meta);
+    row
+}
+
+fn synthesize_terminal_from_state(
+    run: &adk_core::RunRecord,
+    biz_run_id: &str,
+    candidate: Option<PendingTerminal>,
+) -> Option<(transcript::NewSessionEvent, wire::SseEvent)> {
+    match run.state {
+        RunState::Completed => {
+            if let Some(c) = &candidate
+                && matches!(c.sse, wire::SseEvent::RunFinished { .. })
+            {
+                return Some((c.row.clone(), c.sse.clone()));
+            }
+            Some((
+                row_lifecycle(EventKind::RUN_FINISHED, biz_run_id, None),
+                wire::SseEvent::RunFinished {
+                    run_id: biz_run_id.to_string(),
+                },
+            ))
+        }
+        RunState::Failed => {
+            // Failed 绝不发 RunFinished（即便 outbox 残留旧完成项）。
+            if let Some(c) = &candidate
+                && matches!(c.sse, wire::SseEvent::RunError { .. })
+            {
+                return Some((c.row.clone(), c.sse.clone()));
+            }
+            let msg = run
+                .error
+                .clone()
+                .unwrap_or_else(|| "run failed".to_string());
+            let err = adk_core::AdkError::new(
+                ErrorComponent::Server,
+                ErrorCategory::Internal,
+                "native.run.failed",
+                msg.clone(),
+            );
+            let trace_id = run
+                .input
+                .get("trace_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Some((
+                row_lifecycle(EventKind::RUN_ERROR, biz_run_id, Some(msg)),
+                sse_of_error(&err, biz_run_id, trace_id),
+            ))
+        }
+        RunState::Cancelled => {
+            if let Some(c) = &candidate
+                && matches!(c.sse, wire::SseEvent::RunInterrupted { .. })
+            {
+                return Some((c.row.clone(), c.sse.clone()));
+            }
+            let reason = "用户取消".to_string();
+            Some((
+                row_lifecycle(EventKind::RUN_INTERRUPTED, biz_run_id, Some(reason.clone())),
+                wire::SseEvent::RunInterrupted {
+                    run_id: biz_run_id.to_string(),
+                    reason,
+                },
+            ))
+        }
+        RunState::Waiting => {
+            if let Some(c) = &candidate
+                && matches!(c.sse, wire::SseEvent::RunInterrupted { .. })
+            {
+                return Some((c.row.clone(), c.sse.clone()));
+            }
+            let reason = wire::RUN_HELD_REASON.to_string();
+            Some((
+                row_lifecycle(EventKind::RUN_INTERRUPTED, biz_run_id, Some(reason.clone())),
+                wire::SseEvent::RunInterrupted {
+                    run_id: biz_run_id.to_string(),
+                    reason,
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn tenant_id_from_record(run: &adk_core::RunRecord) -> Uuid {
+    Uuid::parse_str(&run.app_name).unwrap_or_default()
+}
+
+struct NativeWorkerHooks {
+    deps: Arc<AgentDeps>,
+    stores: Arc<NativeStores>,
+    frames: Arc<dyn SessionFrameBus>,
+    outbox: Arc<DashMap<String, PendingTerminal>>,
+}
+
+#[async_trait::async_trait]
+impl WorkerHooks for NativeWorkerHooks {
+    async fn on_finish(&self, run: &adk_core::RunRecord) {
+        if run.state == RunState::Queued {
+            self.outbox
+                .remove_if(&run.run_id, |_, v| v.epoch == run.lease_epoch);
+            return;
+        }
+        let Some(session_id) = run
+            .session_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            return;
+        };
+        let biz_run_id = run
+            .input
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| run.run_id.clone());
+        let tenant_id = Uuid::parse_str(&run.app_name).unwrap_or_default();
+        let candidate = self
+            .outbox
+            .remove_if(&run.run_id, |_, v| v.epoch == run.lease_epoch)
+            .map(|(_, v)| v);
+        if let Some((row, sse)) = synthesize_terminal_from_state(run, &biz_run_id, candidate) {
+            emit_terminal_once(
+                &self.deps,
+                &self.stores,
+                self.frames.as_ref(),
+                &run.queue,
+                session_id,
+                tenant_id,
+                &biz_run_id,
+                row,
+                sse,
+            )
+            .await;
+        }
+    }
+
+    async fn on_park(&self, _run: &adk_core::RunRecord, _reason: ParkReason) {}
+}
+
+// ---------------------------------------------------------------------------
+// NativeWorker 封装（生命周期归框架 DurableWorker）
+// ---------------------------------------------------------------------------
+
+pub struct NativeWorker {
+    handle: Mutex<Option<WorkerHandle>>,
+}
+
+impl std::fmt::Debug for NativeWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeWorker").finish()
+    }
+}
+
+impl NativeWorker {
+    pub fn spawn(executor: &Arc<NativeExecutor>) -> Self {
+        Self::spawn_with_config(
+            executor,
+            executor
+                .config
+                .worker_config(format!("native-worker-{}", Uuid::now_v7().simple())),
+        )
+    }
+
+    pub fn spawn_with_config(
+        executor: &Arc<NativeExecutor>,
+        mut worker_config: DurableWorkerConfig,
+    ) -> Self {
+        // R-2 硬约束：任何调用方传入的 config 都不能打开跨队列 prune；run_timeout 兜底非空。
+        worker_config.retain_finished = None;
+        if worker_config.run_timeout.is_none() {
+            worker_config.run_timeout = Some(executor.config.run_timeout);
+        }
+        let store: Arc<dyn DurableRunStore> = executor.slice_runs.clone();
+        let hooks = Arc::new(NativeWorkerHooks {
+            deps: executor.deps.clone(),
+            stores: executor.stores.clone(),
+            frames: executor.frames.clone(),
+            outbox: executor.outbox.clone(),
+        });
+        let worker = DurableWorker::new(store)
+            .with_workflows(executor.clone())
+            .with_hooks(hooks)
+            .with_config(worker_config);
+        Self {
+            handle: Mutex::new(Some(worker.spawn())),
+        }
+    }
+
+    pub fn heartbeat_now(&self) {
+        let g = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(h) = g.as_ref() {
+            h.heartbeat_now();
+        }
+    }
+
+    pub fn abort(&self) {
+        let g = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(h) = g.as_ref() {
+            h.abort();
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        let g = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.as_ref().map(|h| h.is_finished()).unwrap_or(true)
+    }
+
+    /// 优雅停机（受 `grace` 上界约束，不无限卡住 server 退出；超时后剩余 in-flight 由外层 runtime 退出终止）。
+    pub async fn shutdown(&self, grace: Duration) {
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(h) = handle
+            && tokio::time::timeout(grace, h.shutdown()).await.is_err()
+        {
+            tracing::warn!(
+                grace_ms = grace.as_millis() as u64,
+                "native worker 优雅停机超时，退出兜底"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 控制面与入队辅助
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRunStatus {
+    /// 正在排队或执行（Queued/Running）——驱动前端执行态 spinner。
+    pub running: bool,
+    /// 会话存在未完结 native run 或仍处于终态发射收尾窗口（HTTP `run_status` 据此映射 `running`）。
+    pub unfinished: bool,
+    /// `adk_runs` 中存在非终态活跃行（Queued/Running/Waiting）——`run_stream` **只在它为 true 时挂流**；
+    /// 仅终态发射收尾中时 `unfinished` 可为 true 而 `has_active_row=false`，此时直接空 EOF 走回放
+    /// （终态行已先于帧落 transcript），避免挂上一个已发过终态帧的窗口。
+    pub has_active_row: bool,
+    pub business_run_id: Option<String>,
+    pub durable_run_id: Option<String>,
+    pub state: Option<RunState>,
+    pub attempt: u32,
+    pub cancel_requested: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubmittedNativeRun {
+    pub durable_run_id: String,
+    pub business_run_id: String,
+    pub state: RunState,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enqueue_native_run_inner(
+    deps: &AgentDeps,
+    slice_runs: &SliceRunStore,
+    steer_store: &super::SteerInboxStore,
+    config: &NativeKernelConfig,
+    tenant_id: Uuid,
+    team_id: Uuid,
+    owner_user_id: Uuid,
+    session_id: Uuid,
+    input: &RunInput,
+    on_conflict: OnConflict,
+    idempotency_key: String,
+) -> AppResult<SubmittedNativeRun> {
+    let session_obj = deps
+        .sessions
+        .get_for_identity(&identity_of(tenant_id, owner_user_id, session_id)?)
+        .await
+        .map_err(|e| AppError::Invalid(format!("会话归属校验失败：{}", e.message)))?;
+    // M-P1-5 入队基线序号：记录入队时已有会话事件数写入 `input` JSON 顶层（`restore_run_input`
+    // 按字段读取自动忽略扩展键、旧行缺省 0 天然兼容），恢复判据只在基线之后找本 run 落库的 user 行。
+    let base_event_count = session_obj.events().all().len();
+    // M-P1-1 终态发射沉降栅栏：上一 run 的 DB 行已翻终态但终态 transcript 行 / 终态 bus 帧
+    // 尚未发布完成前，绝不入队新 run（最长短退避等 2s，仍未完成则显式 409 让客户端重试），
+    // 保证 transcript 恒有 `RUN_FINISHED(run1)` 早于 `RUN_STARTED(run2)` 且旧 SSE 流不串新 run delta。
+    let settle_start = tokio::time::Instant::now();
+    loop {
+        let pending = steer_store
+            .session_pending_terminal_biz(&config.queue, session_id)
+            .await?;
+        let Some(pending_biz) = pending else {
+            break;
+        };
+        if settle_start.elapsed() >= Duration::from_secs(2) {
+            return Err(AppError::Conflict(format!(
+                "上一 run（{pending_biz}）终态正在落库收尾，请稍后重试"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mut input_json = run_input_to_json(input, team_id);
+    if let Some(obj) = input_json.as_object_mut() {
+        obj.insert("base_event_count".to_string(), json!(base_event_count));
+    }
+    let new_run = NewRun::new(
+        config.queue.clone(),
+        tenant_id.to_string(),
+        owner_user_id.to_string(),
+        NATIVE_TARGET,
+        input_json,
+    )
+    .with_session_id(session_id.to_string())
+    .with_idempotency_key(idempotency_key)
+    .with_concurrency_key(format!("session:{session_id}"), on_conflict)
+    .with_max_attempts(config.max_attempts);
+    let enqueued = slice_runs
+        .enqueue(new_run)
+        .await
+        .map_err(|e| adk_to_app(&e))?;
+    match enqueued {
+        adk_core::Enqueued::Created(record) | adk_core::Enqueued::Existing(record) => {
+            Ok(SubmittedNativeRun {
+                durable_run_id: record.run_id,
+                business_run_id: input.run_id.clone(),
+                state: record.state,
+            })
+        }
+        adk_core::Enqueued::Rejected { blocking_run_id } => Err(AppError::Conflict(format!(
+            "会话已有进行中的 run（durable {blocking_run_id}）"
+        ))),
+    }
+}
+
+/// 无状态控制面：任意节点构造一份即可服务入队、活跃查询、取消、审批（H-2 幂等）与 steer。
+pub struct NativeControlPlane {
+    pub(crate) config: NativeKernelConfig,
+    pub(crate) deps: Arc<AgentDeps>,
+    pub(crate) runs: Arc<SliceRunStore>,
+    pub(crate) stores: Arc<NativeStores>,
+    pub(crate) frames: Arc<dyn SessionFrameBus>,
+    local_heartbeat: Option<std::sync::Weak<NativeWorker>>,
+    admission_gate: Option<Arc<NativeAdmissionGate>>,
+}
+
+impl std::fmt::Debug for NativeControlPlane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeControlPlane")
+            .field("queue", &self.config.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeControlPlane {
+    pub fn new(
+        config: NativeKernelConfig,
+        deps: Arc<AgentDeps>,
+        runs: Arc<SliceRunStore>,
+        stores: Arc<NativeStores>,
+        frames: Arc<dyn SessionFrameBus>,
+    ) -> Self {
+        Self {
+            config,
+            deps,
+            runs,
+            stores,
+            frames,
+            local_heartbeat: None,
+            admission_gate: None,
+        }
+    }
+
+    pub fn with_local_worker(mut self, worker: &Arc<NativeWorker>) -> Self {
+        self.local_heartbeat = Some(Arc::downgrade(worker));
+        self
+    }
+
+    /// 装配 admission gate 后，`submit` 自身也会复核 `use_native`（双保险）。
+    pub fn with_admission_gate(mut self, gate: Arc<NativeAdmissionGate>) -> Self {
+        self.admission_gate = Some(gate);
+        self
+    }
+
+    fn active_filter(&self, tenant_id: Uuid, session_id: Uuid) -> RunFilter {
+        RunFilter::default()
+            .queue(self.config.queue.clone())
+            .app_name(tenant_id.to_string())
+            .session_id(session_id.to_string())
+            .states([RunState::Queued, RunState::Running, RunState::Waiting])
+    }
+
+    /// 入队（H-1 跨链原子互斥段）：
+    /// 先抢与 legacy `AgentService::run` 完全相同的 `deps.leases` `session:{id}` guard（短 TTL 15s），
+    /// 持锁期间查 legacy `attended` 非终态行并 enqueue 落库，最后释放 guard——与 legacy guard 后的
+    /// `check_legacy_can_start` 反向栅栏互为临界区，双向消灭 check-then-act TOCTOU 双执行。
+    pub async fn submit(
+        &self,
+        tenant_id: Uuid,
+        team_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        input: &RunInput,
+        on_conflict: OnConflict,
+    ) -> AppResult<SubmittedNativeRun> {
+        if let Some(gate) = &self.admission_gate
+            && !gate.use_native(session_id).await
+        {
+            return Err(AppError::Conflict(
+                "会话未命中 native 灰度准入（或已切回 legacy）".into(),
+            ));
+        }
+        // 跨链准入 guard（`session:{id}`，与 legacy 执行 guard 同一资源）：只在本临界区短暂持有。
+        // M-P1-2：写短锁已迁至独立 `native-tx-write:{id}` 命名空间，此处不会再与终态落行/purge 写抢锁；
+        // 跨链准入锁本身保持**单次 fail-fast 不重试**：legacy 持锁期间 native 必须当场 Conflict（H-1 Case A
+        // 语义，不能把「legacy 正在跑」退化成排队等 1s 再插进去），假 409 根因已由锁命名空间隔离消除。
+        // 锁顺序：跨链准入锁内只做查行与 `adk_runs` 入队（`enqueue_native_run_inner` 内仅只读探测终态标记，
+        // 绝不获取写短锁），写短锁闭包内绝不反向申请跨链准入锁，无锁顺序环。
+        let guard = self
+            .deps
+            .leases
+            .acquire(
+                session_id,
+                Uuid::now_v7(),
+                Duration::from_secs(ADMISSION_LOCK_TTL_SECS),
+            )
+            .await?
+            .ok_or_else(|| {
+                AppError::Conflict("会话锁被其他执行体或并发提交持有（跨链互斥栅栏）".into())
+            })?;
+        let inner: AppResult<SubmittedNativeRun> = async {
+            if legacy_attended_non_terminal(self.runs.inner(), tenant_id, session_id).await? {
+                return Err(AppError::Conflict(
+                    "会话在 legacy attended 队列存在未完结 run（跨链互斥拒绝）".into(),
+                ));
+            }
+            enqueue_native_run_inner(
+                &self.deps,
+                &self.runs,
+                &self.stores.steer,
+                &self.config,
+                tenant_id,
+                team_id,
+                owner_user_id,
+                session_id,
+                input,
+                on_conflict,
+                input.run_id.clone(),
+            )
+            .await
+        }
+        .await;
+        if let Err(e) = self.deps.leases.release(guard).await {
+            tracing::warn!(session_id = %session_id, error = %e, "native submit 释放准入短 guard 失败");
+        }
+        inner
+    }
+
+    pub async fn run_status(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<NativeRunStatus> {
+        let mut list = self
+            .runs
+            .list(self.active_filter(tenant_id, session_id))
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        let chosen = list
+            .iter()
+            .find(|r| r.state == RunState::Running)
+            .cloned()
+            .or_else(|| list.drain(..).next());
+        match chosen {
+            Some(r) => {
+                let business = r
+                    .input
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let unfinished = !r.state.is_terminal();
+                Ok(NativeRunStatus {
+                    running: matches!(r.state, RunState::Queued | RunState::Running),
+                    unfinished,
+                    has_active_row: true,
+                    business_run_id: business,
+                    durable_run_id: Some(r.run_id),
+                    state: Some(r.state),
+                    attempt: r.attempt,
+                    cancel_requested: r.cancel_requested,
+                })
+            }
+            None => {
+                // M-P1-1：非终态行为空但上一 run 的终态行/帧仍在发射中——HTTP `run_status`（看 `unfinished`）
+                // 保持 running:true、drain-pin 保持钉 native；探测 SQL 失败时保守按未完结处理不吞成空闲。
+                match pending_terminal_biz_with_grace(
+                    &self.stores.steer,
+                    &self.config.queue,
+                    session_id,
+                )
+                .await
+                {
+                    Ok(Some(biz)) => Ok(NativeRunStatus {
+                        running: false,
+                        unfinished: true,
+                        has_active_row: false,
+                        business_run_id: Some(biz),
+                        durable_run_id: None,
+                        state: None,
+                        attempt: 0,
+                        cancel_requested: false,
+                    }),
+                    Ok(None) => Ok(NativeRunStatus {
+                        running: false,
+                        unfinished: false,
+                        has_active_row: false,
+                        business_run_id: None,
+                        durable_run_id: None,
+                        state: None,
+                        attempt: 0,
+                        cancel_requested: false,
+                    }),
+                    Err(e) => {
+                        tracing::warn!(session_id = %session_id, error = %e, "终态未完结标记探测失败，保守按未完结处理");
+                        Ok(NativeRunStatus {
+                            running: true,
+                            unfinished: true,
+                            has_active_row: false,
+                            business_run_id: None,
+                            durable_run_id: None,
+                            state: None,
+                            attempt: 0,
+                            cancel_requested: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn cancel(&self, tenant_id: Uuid, session_id: Uuid) -> AppResult<bool> {
+        let list = self
+            .runs
+            .list(self.active_filter(tenant_id, session_id))
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        if list.is_empty() {
+            return Ok(false);
+        }
+        for r in &list {
+            self.runs
+                .request_cancel(&r.run_id)
+                .await
+                .map_err(|e| adk_to_app(&e))?;
+        }
+        // 修正 claim 竞态：不能用 request_cancel 之前的旧 state 判断是否需补帧（读时 Queued、随后被
+        // claim 成 Running 时旧判断会对仍在执行的 run 提前发终态帧）。改为 request_cancel 后逐行
+        // 回读真实当前行态：**只有回读已处于终态**（Queued/Waiting 被取消直转 Cancelled 无 worker
+        // attempt、不会触发 on_finish 的情况）才经 `emit_terminal_once` 补终态行/帧；回读仍 Running
+        // 的交给执行 attempt 收尾 on_finish 发终态。若两边因时序重叠都进入，原子终态标记保证只发一次。
+        for r in &list {
+            let after = match self.runs.get(&r.run_id).await {
+                Ok(Some(rec)) => rec,
+                _ => continue,
+            };
+            if after.state.is_terminal()
+                && let Some(session_id) = after
+                    .session_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                let biz_run_id = after
+                    .input
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&after.run_id)
+                    .to_string();
+                if let Some((row, sse)) = synthesize_terminal_from_state(&after, &biz_run_id, None)
+                {
+                    let _ = emit_terminal_once(
+                        &self.deps,
+                        &self.stores,
+                        self.frames.as_ref(),
+                        &after.queue,
+                        session_id,
+                        tenant_id,
+                        &biz_run_id,
+                        row,
+                        sse,
+                    )
+                    .await;
+                }
+            }
+        }
+        if let Some(w) = self
+            .local_heartbeat
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            w.heartbeat_now();
+        }
+        Ok(true)
+    }
+
+    /// H-2 修复（P1 内部能力保留给 P2，P1 灰度会话本身由方案 A 不开放审批）：
+    /// ① 先查 `pending(scope)` 仍存在目标 fingerprint 才 `decide`（绝不重新写入已消费决定）；
+    /// ② wake 严格限定 checkpoint 为 `AwaitingApproval` 且 `fingerprints` 含目标指纹的行
+    ///    （state 限 Waiting 或 checkpoint 已是 AwaitingApproval 的 Running 竞态窗口——绝不对
+    ///    无关 Running 行 blanket wake 污染 `wake_pending`）；
+    /// ③ `decide` 成功但 wake 失败时明确返回 Err 并靠 `reconcile_approved_waits` 周期对账收敛，
+    ///    客户端重试因①的 pending 前置判断幂等无副作用。
+    pub async fn approve(
+        &self,
+        scope: &ApprovalScope,
+        fingerprint: &str,
+        approval: ToolApproval,
+    ) -> AppResult<bool> {
+        for s in [&scope.app_name, &scope.user_id, &scope.session_id] {
+            Uuid::parse_str(s)
+                .map_err(|_| AppError::Invalid("ApprovalScope 非 UUID 三元组".into()))?;
+        }
+        let pending = self
+            .stores
+            .approvals
+            .pending(scope)
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        if !pending.iter().any(|p| p.fingerprint == fingerprint) {
+            // 无 pending = 从未有该请求或决定已被消费/关闭：绝不重建 decision 行。
+            return Ok(false);
+        }
+        self.stores
+            .approvals
+            .decide(scope, fingerprint, approval)
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        self.wake_matching_park(scope, fingerprint).await?;
+        Ok(true)
+    }
+
+    async fn wake_matching_park(
+        &self,
+        scope: &ApprovalScope,
+        fingerprint: &str,
+    ) -> AppResult<usize> {
+        let tenant_id =
+            Uuid::parse_str(&scope.app_name).map_err(|e| AppError::Invalid(e.to_string()))?;
+        let session_id =
+            Uuid::parse_str(&scope.session_id).map_err(|e| AppError::Invalid(e.to_string()))?;
+        let filter = self
+            .active_filter(tenant_id, session_id)
+            .user_id(scope.user_id.clone());
+        let list = self.runs.list(filter).await.map_err(|e| adk_to_app(&e))?;
+        let mut woken = 0usize;
+        let mut failures = 0usize;
+        for r in &list {
+            let matches = matches!(
+                &r.checkpoint,
+                Some(adk_core::RunCheckpointRef::AwaitingApproval { fingerprints, .. })
+                    if fingerprints.iter().any(|fp| fp == fingerprint)
+            );
+            if !matches {
+                continue;
+            }
+            match self.runs.wake(&r.run_id).await {
+                Ok(()) => woken += 1,
+                Err(e) => {
+                    failures += 1;
+                    tracing::warn!(run_id = %r.run_id, error = %e.message, "approve wake 失败，留对账 sweep 补偿");
+                }
+            }
+        }
+        if failures > 0 {
+            return Err(AppError::Database(format!(
+                "审批决定已落库，但 {failures} 个挂起 run wake 失败（对账 sweep 将幂等补唤醒）"
+            )));
+        }
+        Ok(woken)
+    }
+
+    /// H-2 对账：扫 native 队列 `Waiting(not_before IS NULL)` 且 checkpoint 指纹在 SQL
+    /// `ApprovalStore` 有仍有效决定的行补 `wake`（不消费决定，留给恢复 attempt 的 governed path
+    /// `take_approval` 原子消费）。幂等：重复调用不会重复唤醒或重写决定。
+    pub async fn reconcile_approved_waits(&self) -> AppResult<usize> {
+        let waiting = self
+            .runs
+            .list(
+                RunFilter::default()
+                    .queue(self.config.queue.clone())
+                    .states([RunState::Waiting])
+                    .limit(256),
+            )
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        let mut woken = 0usize;
+        for r in waiting {
+            if r.not_before.is_some() || r.cancel_requested {
+                continue;
+            }
+            let Some(adk_core::RunCheckpointRef::AwaitingApproval { fingerprints, .. }) =
+                &r.checkpoint
+            else {
+                continue;
+            };
+            if fingerprints.is_empty() {
+                continue;
+            }
+            let scope = ApprovalScope::new(
+                &r.app_name,
+                &r.user_id,
+                r.session_id.as_deref().unwrap_or(""),
+            );
+            let mut decided = false;
+            for fp in fingerprints {
+                if self
+                    .stores
+                    .approvals
+                    .has_decision(&scope, fp)
+                    .await
+                    .unwrap_or(false)
+                {
+                    decided = true;
+                    break;
+                }
+            }
+            if decided {
+                match self.runs.wake(&r.run_id).await {
+                    Ok(()) => woken += 1,
+                    Err(e) => {
+                        tracing::warn!(run_id = %r.run_id, error = %e.message, "对账补 wake 失败下轮重试")
+                    }
+                }
+            }
+        }
+        Ok(woken)
+    }
+
+    /// M-2② 幂等 EXHAUST 终态对账 sweep：扫本 native 队列 `Failed` 且 error 前缀为框架
+    /// `"attempts exhausted: "` 的行，经共享 `emit_terminal_once`（原子标记抢占 + 已有终态行预查）
+    /// 补终态行与总线帧。多节点/两实例并发跑也只会有一个胜家实际发射。
+    pub async fn sweep_exhaust_failures(&self) -> AppResult<usize> {
+        let failed = self
+            .runs
+            .list(
+                RunFilter::default()
+                    .queue(self.config.queue.clone())
+                    .states([RunState::Failed])
+                    .limit(256),
+            )
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        let mut emitted = 0usize;
+        for r in failed {
+            let Some(err) = r.error.as_deref() else {
+                continue;
+            };
+            if !err.starts_with(NATIVE_EXHAUST_ERROR_PREFIX) {
+                continue;
+            }
+            let Some(session_id) = r
+                .session_id
+                .as_deref()
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            let biz_run_id = r
+                .input
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&r.run_id)
+                .to_string();
+            let reason = "连续崩溃：恢复重试已烧尽".to_string();
+            let row = row_with_attempts(
+                EventKind::RUN_INTERRUPTED,
+                &biz_run_id,
+                Some(reason.clone()),
+                json!({
+                    "reason": "attempts_exhausted",
+                    "durableRunId": r.run_id,
+                    "attempt": r.attempt,
+                    "error": err,
+                }),
+            );
+            let sse = wire::SseEvent::RunInterrupted {
+                run_id: biz_run_id.clone(),
+                reason,
+            };
+            if emit_terminal_once(
+                &self.deps,
+                &self.stores,
+                self.frames.as_ref(),
+                &self.config.queue,
+                session_id,
+                tenant_id_from_record(&r),
+                &biz_run_id,
+                row,
+                sse,
+            )
+            .await
+            {
+                emitted += 1;
+            }
+        }
+        Ok(emitted)
+    }
+
+    /// High-1（复审 #1 1c 修法 1）：会话硬删 `purge` **事务提交前** `before` 钩子——只做可取消的
+    /// 幂等 `request_cancel` + 本地 `heartbeat_now`，**绝不写不可逆跳过标记、绝不物理删派生行**。
+    /// 因此若随后业务删除事务回滚/失败，存活会话的取消 run 仍能正常 `on_finish` 写 `RunInterrupted`
+    /// 终态行、发终态帧（SSE 正常收终态关流），原有 `pending` steer 也原样保留不丢。真实取消存储错
+    /// 直接返回 Err 中止 purge（此时业务表尚未开始删除，可安全重试）。
+    pub async fn hard_delete_session_cleanup(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<()> {
+        let non_terminal = self
+            .runs
+            .list(self.active_filter(tenant_id, session_id).limit(512))
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        for r in &non_terminal {
+            self.runs
+                .request_cancel(&r.run_id)
+                .await
+                .map_err(|e| adk_to_app(&e))?;
+        }
+        if let Some(w) = self
+            .local_heartbeat
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            w.heartbeat_now();
+        }
+        Ok(())
+    }
+
+    /// High-1（复审 #1 1c 修法 1）：`purge` **事务 commit 之后** `after` 钩子（会话行已物理删除）：
+    /// - 幂等二扫非终态行再 `request_cancel`（覆盖 `before`→commit 窗口新漏入的 `Queued` 行），并对
+    ///   该会话行 `mark_terminal_skipped`（`ON CONFLICT DO NOTHING` 不覆盖已存在标记）防迟到 `on_finish`
+    ///   残留任何重复动作（`emit_terminal_once` 自身的 `session_row_exists==false` 分支同样兜底）；
+    /// - 物理删除该会话 `adk_native_steer_inbox`、框架 `adk_approval_pending`、框架 `adk_approval_decisions`
+    ///   派生行；错误上抛由 `session::purge` 记告警（不回滚已提交删除，下次清理/GC 仍可兜底）。
+    pub async fn post_hard_delete_session_cleanup(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<()> {
+        let session_runs = self
+            .runs
+            .list(
+                RunFilter::default()
+                    .queue(self.config.queue.clone())
+                    .app_name(tenant_id.to_string())
+                    .session_id(session_id.to_string())
+                    .limit(1024),
+            )
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        for r in &session_runs {
+            if !r.state.is_terminal()
+                && let Err(e) = self.runs.request_cancel(&r.run_id).await
+            {
+                tracing::warn!(run_id = %r.run_id, error = %e.message, "硬删 after 二扫取消返回错误");
+            }
+            let biz = r
+                .input
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&r.run_id);
+            let key = format!("native-terminal:{}:{biz}", r.queue);
+            if let Err(e) = self
+                .stores
+                .steer
+                .mark_terminal_skipped(&key, session_id)
+                .await
+            {
+                tracing::warn!(run_id = %r.run_id, error = %e, "硬删 after 跳过标记写入失败");
+            }
+        }
+        self.stores.steer.delete_session_derived(session_id).await?;
+        if let Some(w) = self
+            .local_heartbeat
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            w.heartbeat_now();
+        }
+        Ok(())
+    }
+
+    pub async fn steer(
+        &self,
+        tenant_id: Uuid,
+        owner_user_id: Uuid,
+        session_id: Uuid,
+        text: String,
+    ) -> AppResult<String> {
+        if text.trim().is_empty() {
+            return Err(AppError::Invalid("steer 内容为空".into()));
+        }
+        let filter = self
+            .active_filter(tenant_id, session_id)
+            .user_id(owner_user_id.to_string())
+            .states([RunState::Running]);
+        let active = self.runs.list(filter).await.map_err(|e| adk_to_app(&e))?;
+        if active.is_empty() {
+            return Err(AppError::RunNotActive("会话无活跃 run".into()));
+        }
+        self.stores
+            .steer
+            .enqueue(tenant_id, owner_user_id, session_id, &text)
+            .await
+    }
+
+    pub async fn subscribe_session(
+        &self,
+        session_id: Uuid,
+    ) -> AppResult<mpsc::Receiver<wire::SseEvent>> {
+        self.frames.subscribe_session(session_id).await
+    }
+}
+
+/// 装配产物句柄（server-core `DomainServices` / http-api `Inner` / `ClusterRouter` 共用）：
+/// `control` 与 `gate` 保证 handler 与中间件调同一 `gate.use_native` 谓词。
+#[derive(Clone)]
+pub struct NativeRuntime {
+    pub control: Arc<NativeControlPlane>,
+    pub gate: Arc<NativeAdmissionGate>,
+    /// 执行节点为 `Some`；纯控制面/API-only 节点（本切片测试的远端接入节点 B）为 `None`。
+    pub worker: Option<Arc<NativeWorker>>,
+    pub slice_runs: Arc<SliceRunStore>,
+}
+
+/// 后台幂等对账任务：周期执行 H-2 wake 对账与 M-2 EXHAUST 终态 sweep；随 `shutdown` 干净退出。
+pub fn spawn_native_reconcile_loop(
+    control: Arc<NativeControlPlane>,
+    interval: Duration,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(100)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_gc = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = ticker.tick() => {
+                    if let Err(e) = control.reconcile_approved_waits().await {
+                        tracing::debug!(error = %e, "native approve wake 对账失败下轮重试");
+                    }
+                    if let Err(e) = control.sweep_exhaust_failures().await {
+                        tracing::debug!(error = %e, "native EXHAUST sweep 失败下轮重试");
+                    }
+                    // M-P1-3①：每小时跑一次轻量 GC（7 天保留期，分批 SQL LIMIT 500），
+                    // 绝不清 `adk_runs`（框架 prune 无 queue 过滤会误伤 legacy/tasks）。
+                    if last_gc.elapsed() >= Duration::from_secs(3600) {
+                        let cutoff = chrono::Utc::now().timestamp_micros()
+                            - Duration::from_secs(7 * 24 * 3600).as_micros().min(i64::MAX as u128) as i64;
+                        if let Err(e) = control
+                            .stores
+                            .steer
+                            .gc_expired_marks_and_steer(cutoff)
+                            .await
+                        {
+                            tracing::debug!(error = %e, "native 标记/steer 表周期 GC 失败下小时重试");
+                        }
+                        last_gc = tokio::time::Instant::now();
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn fake_run(state: RunState) -> adk_core::RunRecord {
+        let mut r = adk_core::RunRecord::queued(
+            "dur-1",
+            NewRun::new(
+                "q",
+                "app",
+                "user",
+                NATIVE_TARGET,
+                json!({"run_id": "biz-1"}),
+            ),
+            Utc::now(),
+        );
+        r.state = state;
+        r
+    }
+
+    #[test]
+    fn on_finish_state_authority_never_emits_runfinished_for_cancelled_or_failed() {
+        let row = row_lifecycle(EventKind::RUN_FINISHED, "biz-1", None);
+        let bad_outbox = PendingTerminal {
+            epoch: 1,
+            row,
+            sse: wire::SseEvent::RunFinished {
+                run_id: "biz-1".into(),
+            },
+        };
+        let cancelled = fake_run(RunState::Cancelled);
+        let out1 =
+            match synthesize_terminal_from_state(&cancelled, "biz-1", Some(bad_outbox.clone())) {
+                Some(v) => v,
+                None => panic!("Cancelled 必须有合成终态帧"),
+            };
+        assert!(
+            matches!(out1.1, wire::SseEvent::RunInterrupted { .. }),
+            "Cancelled 绝不发 RunFinished"
+        );
+
+        let failed = fake_run(RunState::Failed);
+        let mut failed_rec = failed;
+        failed_rec.error = Some("boom".into());
+        let out2 = match synthesize_terminal_from_state(&failed_rec, "biz-1", Some(bad_outbox)) {
+            Some(v) => v,
+            None => panic!("Failed 必须有合成终态帧"),
+        };
+        assert!(
+            matches!(out2.1, wire::SseEvent::RunError { .. }),
+            "Failed 绝不发 RunFinished，改发 RunError"
+        );
+    }
+}

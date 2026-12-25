@@ -220,6 +220,10 @@ pub async fn serve_cluster(
     // decide()（assign 落行 + 租约获取）前先验 Bearer（401）+ 会话存在性（404），
     // session_assignments（无 FK 无回收）与租约写面对匿名/不存在会话流量关闭）
     let cluster_router = Arc::new(http_api::routing::ClusterRouter {
+        native_gate: ds
+            .native
+            .as_ref()
+            .map(|n| Arc::clone(&n.gate) as Arc<dyn agent::native_kernel::NativeRoutePredicate>),
         router: Arc::clone(&session_router),
         self_node: self_addr.clone(),
         self_node_uuid,
@@ -826,6 +830,10 @@ impl agent::SessionLease for NodeScopedSessionLease {
 
     async fn is_held(&self, session_id: Uuid) -> bool {
         self.store.is_held(session_id).await
+    }
+
+    fn raw_lease_store(&self) -> Option<Arc<dyn adk_core::LeaseStore>> {
+        self.store.raw_lease_store()
     }
 }
 

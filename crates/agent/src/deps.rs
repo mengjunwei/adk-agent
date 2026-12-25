@@ -48,6 +48,15 @@ pub struct SessionLeaseGuard {
     pub generation: i64,
 }
 
+/// 跨链启动互斥栅栏（item 132 P1 H-1）：legacy `AgentService::run` 在已取得
+/// `leases` 会话 guard 之后、装配执行之前调用。native 队列若已有同会话非终态行
+/// 则返回 `AppError::Conflict`（调用方负责释放刚取得的 guard）——与 native `submit`
+/// 在同一把会话 guard 锁内入队互为临界区，消除跨队列 check-then-act TOCTOU。
+#[async_trait::async_trait]
+pub trait SessionStartCrossGuard: Send + Sync {
+    async fn check_legacy_can_start(&self, session_id: Uuid) -> AppResult<()>;
+}
+
 /// 会话互斥窄接口（框架 `adk_core::LeaseStore` 桥接；L4 可换分布式实现）。
 #[async_trait::async_trait]
 pub trait SessionLease: Send + Sync {
@@ -67,6 +76,12 @@ pub trait SessionLease: Send + Sync {
     async fn renew(&self, guard: &SessionLeaseGuard, ttl: Duration) -> AppResult<bool>;
     /// 是否被持有（框架 LeaseStore::current 为异步读，trait 同步化为 async）。
     async fn is_held(&self, session_id: Uuid) -> bool;
+    /// 暴露底层框架 `LeaseStore`（若本桥直接基于它）：供 native 会话写短锁在**独立 key 命名空间**
+    /// （`native-tx-write:{id}`）直接做单条原子 `acquire`/`release`，绝不占用跨链准入/legacy
+    /// guard 的 `session:{id}` 锁行（M-P1-2）。默认 None 供不基于 LeaseStore 的测试 mock 回退进程内锁。
+    fn raw_lease_store(&self) -> Option<Arc<dyn adk_core::LeaseStore>> {
+        None
+    }
 }
 
 /// 框架 `adk_core::LeaseStore` 的桥接实现（key = "session:{session_id}"）。
@@ -188,6 +203,10 @@ impl SessionLease for StoreSessionLease {
         self.store.release(&lease).await.map_err(Self::lease_err)
     }
 
+    fn raw_lease_store(&self) -> Option<Arc<dyn adk_core::LeaseStore>> {
+        Some(Arc::clone(&self.store))
+    }
+
     async fn renew(&self, guard: &SessionLeaseGuard, ttl: Duration) -> AppResult<bool> {
         // 凭据三元组拼框架 Lease（与 release 同形——框架 renew 的 WHERE 用
         // resource/owner/epoch 判定）。stale epoch（已释放/易主）映射 Ok(false)
@@ -231,6 +250,8 @@ pub struct AgentDeps {
     /// L3 approval::ApprovalGateImpl（可为 None：工具确认一律超时拒绝）
     pub approvals: Option<Arc<dyn ApprovalStore>>,
     pub leases: Arc<dyn SessionLease>,
+    /// native 开启时注入的跨队列反向检查钩子（默认 None = legacy 行为零差异）。
+    pub native_cross_guard: Option<Arc<dyn SessionStartCrossGuard>>,
     /// 审批等待超时
     pub approval_timeout: Duration,
     /// attended run 会话互斥租约 TTL（HA H1-b 可配置化：`[ha].session_lease_ttl_secs`

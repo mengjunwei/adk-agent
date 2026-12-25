@@ -44,6 +44,7 @@ async fn new_router(
     };
     Some((
         Arc::new(ClusterRouter {
+            native_gate: None,
             router,
             self_node: "http://10.0.0.9:8080".into(),
             self_node_uuid: uuid::Uuid::parse_str("01940000-0000-7000-8000-000000000009").ok()?,
@@ -630,6 +631,7 @@ async fn missing_live_addr_executes_instead_of_self_redirect() {
         self_uuid,
     ));
     let svc = Arc::new(ClusterRouter {
+        native_gate: None,
         router,
         self_node: "http://10.0.0.9:8080".into(),
         self_node_uuid: self_uuid,

@@ -110,6 +110,16 @@ impl AgentService {
                 .await?
                 .ok_or_else(|| AppError::Conflict("会话已有活跃 run".into()))?,
         );
+        // P1 H-1 跨队列 TOCTOU 栅栏：本 guard 持有期间 native submit 抢不到同一把锁，
+        // 若此前已有 native 非终态行已提交，这里在本地执行前中止并释放 guard。
+        if let Some(cross) = &self.deps().native_cross_guard
+            && let Err(e) = cross.check_legacy_can_start(session_id).await
+        {
+            if let Some(g) = guard.take() {
+                let _ = self.deps().leases.release(g).await;
+            }
+            return Err(e);
+        }
 
         // ② 进程内视图二次确认（快照后立即结束 Ref，不跨 await——红线 2）
         if self

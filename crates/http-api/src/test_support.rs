@@ -36,6 +36,77 @@ pub async fn minimal_state() -> (AppState, Uuid, Uuid) {
     (AppState::from_inner(inner), tenant, team)
 }
 
+fn clone_inner_for_node(
+    base: &Inner,
+    bus: bus::EventBus,
+    cache: Arc<dyn kv_core::Cache<String, String>>,
+) -> Inner {
+    Inner {
+        cfg: base.cfg.clone(),
+        db: base.db.clone(),
+        cache,
+        bus,
+        auth: base.auth.clone(),
+        authz: base.authz.clone(),
+        tenant_team: base.tenant_team.clone(),
+        sessions: base.sessions.clone(),
+        transcript: base.transcript.clone(),
+        key: base.key.clone(),
+        agent: base.agent.clone(),
+        approval: base.approval.clone(),
+        #[cfg(feature = "mcp")]
+        mcp: base.mcp.clone(),
+        #[cfg(feature = "skill")]
+        skill: base.skill.clone(),
+        plugin: base.plugin.clone(),
+        #[cfg(feature = "attachments")]
+        artifacts: base.artifacts.clone(),
+        tool_workspace_root: base.tool_workspace_root.clone(),
+        audit_query: base.audit_query.clone(),
+        audit: base.audit.clone(),
+        schedules: base.schedules.clone(),
+        #[cfg(feature = "oidc")]
+        oidc: base.oidc.clone(),
+        test_storage: base.test_storage.clone(),
+        goal: base.goal.clone(),
+        subagents: base.subagents.clone(),
+        capabilities: base.capabilities.clone(),
+        static_dir: base.static_dir.clone(),
+        embedded: base.embedded,
+        allowed_origins: base.allowed_origins.clone(),
+        // 每节点独立本机 RunRegistry（证明 native 路径不依赖它）；bus 为不同 EventBus 实例包同一 broker。
+        runs: Arc::new(crate::routes::RunRegistry::default()),
+        native_kernel: None,
+    }
+}
+
+/// 构造两个模拟节点的 `AppState`：共享同一 SQLite `Database` 与同一 `MemoryPubSub` broker，
+/// 但各自独立的 `Inner`、独立 `EventBus` 实例与独立本机 `RunRegistry`（天然跨实例测试隔离）。
+/// 返回 `(node_a, node_b, tenant, team, tester_user_id)`。
+pub async fn minimal_pair_on_shared_bus() -> (AppState, AppState, Uuid, Uuid, Uuid) {
+    let (inner_a, tenant, team, tester) = minimal_inner().await;
+    let broker = Arc::new(kv_memory::MemoryPubSub::new(4096)) as Arc<dyn kv_core::PubSub>;
+    let bus_a = bus::EventBus::new(broker.clone());
+    let bus_b = bus::EventBus::new(broker);
+    let inner_a2 = clone_inner_for_node(
+        &inner_a,
+        bus_a,
+        Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+    );
+    let inner_b2 = clone_inner_for_node(
+        &inner_a,
+        bus_b,
+        Arc::new(kv_memory::MemoryCache::<String, String>::new(1024)),
+    );
+    (
+        AppState::from_inner(inner_a2),
+        AppState::from_inner(inner_b2),
+        tenant,
+        team,
+        tester,
+    )
+}
+
 /// 带 static_dir 的夹具（审查 C1 静态托管 fallback 测试用）：目录需已存在
 /// （build_router 按 is_dir() 决定是否挂载）。
 pub async fn state_with_static_dir(dir: std::path::PathBuf) -> AppState {
@@ -227,6 +298,7 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         transcript,
         key,
         agent: None, // 端到端测试用 mock 注入（inject_mock_agent）
+        native_kernel: None,
         // 审批域恒开挂点：ask-answer 回填链路端到端可用（Task 11）。
         // 单实例构造（组织基座 Task 2.1 去固化租户）
         approval: Some(Arc::new(approval::ApprovalGateImpl::new(
@@ -345,6 +417,7 @@ pub fn mock_agent_echo(
         )),
         approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
         leases,
+        native_cross_guard: None,
         approval_timeout: std::time::Duration::from_secs(30),
         lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
         window_slot: None,
@@ -401,6 +474,7 @@ pub fn mock_agent_with_tools(
         )),
         approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
         leases,
+        native_cross_guard: None,
         approval_timeout: std::time::Duration::from_secs(30),
         lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
         window_slot: None,
@@ -465,6 +539,16 @@ impl crate::state::AppState {
 
     /// ask-answer 文本回填链路的端到端用例注入审批域（须在 build_router 前，与
     /// inject_mock_agent 同受 Arc::get_mut 时序约束；approve 链路走 agent.approve 无需注入）。
+    pub fn inject_native_kernel_runtime(
+        &mut self,
+        rt: std::sync::Arc<agent::native_kernel::NativeRuntime>,
+    ) {
+        assert!(
+            self.inject_native_kernel(rt),
+            "inject_native_kernel_runtime 必须在 AppState clone 前调用"
+        );
+    }
+
     pub fn inject_approval(&mut self, gate: std::sync::Arc<approval::ApprovalGateImpl>) {
         let exclusive = Arc::get_mut(&mut self.inner);
         debug_assert!(
