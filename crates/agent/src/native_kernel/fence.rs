@@ -52,9 +52,11 @@ impl RawWriteLeaseGuard {
 
 impl Drop for RawWriteLeaseGuard {
     fn drop(&mut self) {
-        if let Some(l) = self.lease.take() {
+        if let Some(l) = self.lease.take()
+            && let Ok(h) = tokio::runtime::Handle::try_current()
+        {
             let store = self.store.clone();
-            tokio::spawn(async move {
+            h.spawn(async move {
                 let _ = store.release(&l).await;
             });
         }
@@ -466,14 +468,15 @@ pub fn user_turn_persisted_for_invocation(events: &[Event], invocation_id: Optio
 
 /// M-P1-5 恢复 user 幂等判据（扩展版）：
 /// 1. 优先按 checkpoint 记录的 `invocation_id` 精确命中（最准，不受任何内容巧合影响）；
-/// 2. 否则兜底「会话最后一条非 steer user 文本与本次 input 文本一致（含 board digest 拼接后缀时
-///    以前缀包含匹配）」——覆盖「attempt 1 user 行已落库但尚未来得及 `set_checkpoint(Session)` 即崩溃，
+/// 2. 否则兜底「入队基线 `base_event_count` 之后最后一条非 steer user 文本与本次 input 文本去空白精确相等」
+///    （复审 #1 M-P1-5：只比基线后事件且精确相等，上轮残留同文本/子串零误判）——覆盖「attempt 1 user 行已落库但 `Session` checkpoint 未写即崩溃，
 ///    checkpoint 仍 `Graph`」窗口，使恢复 attempt 发空 user turn（`FencedSessionService` 不落空行），
 ///    绝不重发第二条用户消息；全程零跨节点时钟比较、不受 steer user 行干扰。
 pub fn user_turn_already_persisted(
     events: &[Event],
     invocation_id: Option<&str>,
     expected_user_text: &str,
+    base_event_count: usize,
 ) -> bool {
     if user_turn_persisted_for_invocation(events, invocation_id) {
         return true;
@@ -482,7 +485,9 @@ pub fn user_turn_already_persisted(
     if expected.is_empty() {
         return false;
     }
-    let last_user_text = events.iter().rev().find_map(|ev| {
+    // 入队基线过滤：只在本次入队后追加的事件（`skip(base_event_count)`）中找最后一条非 steer
+    // user 文本做去空白**精确相等**比对——上一轮或更早的同文本/长文本子串绝不可能被当成本 run 已落库。
+    let last_user_text = events.iter().skip(base_event_count).rev().find_map(|ev| {
         if ev.author != "user" || ev.actions.steering.is_some() {
             return None;
         }
@@ -499,7 +504,7 @@ pub fn user_turn_already_persisted(
     });
     last_user_text
         .as_deref()
-        .is_some_and(|t| t == expected || t.contains(expected))
+        .is_some_and(|t| t.trim() == expected)
 }
 
 /// T5b 直验探针：构造指定旧 epoch 尝试写会话，验证 fencing 拒绝。不在正常执行路径调用。

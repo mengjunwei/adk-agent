@@ -1135,3 +1135,159 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
     );
     rig.cleanup().await;
 }
+
+// ---------------------------------------------------------------------------
+// 复审 #1 Blocker-SSE 测试①：真实 HTTP `POST /run` SSE 与 `GET /run/stream` SSE 在会话硬删后必须
+// 在有限时间内收到流 EOF（不依赖压制终态帧，也不靠 15s KeepAlive 永久挂流），且不往已删会话写新事件。
+// ---------------------------------------------------------------------------
+
+struct RigPurgeBridge(Arc<NativeControlPlane>);
+
+impl session::SessionPurgeListener for RigPurgeBridge {
+    fn before_session_purge<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> session::PurgeFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .hard_delete_session_cleanup(tenant_id, session_id)
+                .await
+        })
+    }
+
+    fn after_session_purge<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> session::PurgeFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .post_hard_delete_session_cleanup(tenant_id, session_id)
+                .await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_hard_delete_closes_open_http_sse_streams() {
+    let mut chunks: Vec<adk_core::LlmResponse> = (0..200)
+        .map(|i| partial(&format!("long-chunk-{i}-")))
+        .collect();
+    chunks.push(final_t("should-not-reach-end-before-delete"));
+    let mock = Arc::new(
+        llm::test_support::MockLlm::new("http-hd-sse", vec![chunks])
+            .with_chunk_delay(Duration::from_millis(80)),
+    );
+    let rig = HttpRig::new(mock, Vec::new()).await;
+    let control = rig
+        .st_b
+        .native_kernel
+        .as_ref()
+        .map(|rt| Arc::clone(&rt.control))
+        .unwrap_or_else(|| panic!("native runtime injected on B"));
+    rig.st_a
+        .sessions
+        .set_purge_listener(Some(Arc::new(RigPurgeBridge(Arc::clone(&control)))));
+    rig.st_b
+        .sessions
+        .set_purge_listener(Some(Arc::new(RigPurgeBridge(control))));
+
+    let sid = rig.session(true).await;
+
+    // 客户端 1：挂着 POST /run 的 SSE 响应体（内部 read_sse_frames 只在 EOF 时返回）。
+    let app_b_post = rig.app_b.clone();
+    let tok = rig.token.clone();
+    let mut post_task = tokio::spawn(async move {
+        let resp = HttpRig::run_sse_post(&app_b_post, sid, &tok, "流式中途请硬删会话").await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "native POST /run 必须 200 非 307"
+        );
+        read_sse_frames(resp).await
+    });
+
+    // 等 run 进入 Running 并流式产出一段。
+    let mut running_ok = false;
+    for _ in 0..80 {
+        let rows = rig.run_row(sid).await;
+        if rows.iter().any(|r| r.state == RunState::Running) {
+            running_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(running_ok, "native run 应在超时前进入 Running");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 客户端 2：挂着 GET /run/stream 重挂流（确认 HTTP 200 非 307 并已挂上流）。
+    let stream_resp = rig
+        .send(
+            &rig.app_b,
+            Method::GET,
+            &format!("/api/sessions/{sid}/run/stream"),
+            &serde_json::Value::Null,
+        )
+        .await;
+    assert_eq!(
+        stream_resp.status(),
+        StatusCode::OK,
+        "native run/stream 必须 200 直接本机处理（非 307）"
+    );
+    let mut stream_task = tokio::spawn(async move { read_sse_frames(stream_resp).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 通过真实 DELETE /api/sessions/{id} 路由触发 `purge`（含 listener before/after）。
+    let del = rig
+        .send(
+            &rig.app_b,
+            Method::DELETE,
+            &format!("/api/sessions/{sid}"),
+            &serde_json::Value::Null,
+        )
+        .await;
+    let del_status = del.status();
+    let del_body = body_json(del).await;
+    assert_eq!(
+        del_status,
+        StatusCode::OK,
+        "DELETE 硬删会话应 200：status={del_status} body={del_body}"
+    );
+
+    let post_res = tokio::time::timeout(Duration::from_secs(5), &mut post_task).await;
+    if post_res.is_err() {
+        post_task.abort();
+    }
+    assert!(
+        post_res.is_ok(),
+        "Blocker-SSE：硬删后 POST /run 已连 HTTP SSE 必须在 5s 内 EOF（返回流结束）"
+    );
+    let stream_res = tokio::time::timeout(Duration::from_secs(5), &mut stream_task).await;
+    if stream_res.is_err() {
+        stream_task.abort();
+    }
+    assert!(
+        stream_res.is_ok(),
+        "Blocker-SSE：硬删后 run/stream 已挂 HTTP SSE 必须在 5s 内 EOF"
+    );
+
+    let session_still_there = db_entities::sessions::Entity::find_by_id(sid)
+        .one(rig.st_b.db.conn())
+        .await
+        .unwrap_or_else(|e| panic!("query sessions: {e}"))
+        .is_some();
+    assert!(!session_still_there, "purge 后会话行不存在");
+    for _ in 0..2 {
+        let ev_count = db_entities::session_events::Entity::find()
+            .filter(db_entities::session_events::Column::SessionId.eq(sid))
+            .all(rig.st_b.db.conn())
+            .await
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        assert_eq!(ev_count, 0, "硬删后零新 session_events 写入");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    rig.cleanup().await;
+}

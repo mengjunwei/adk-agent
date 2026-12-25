@@ -956,10 +956,17 @@ impl NativeExecutor {
                 .map(|m| m.text.as_str())
                 .collect::<Vec<_>>()
                 .join("");
+            let base_event_count = record
+                .input
+                .get("base_event_count")
+                .and_then(Value::as_u64)
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+                .unwrap_or(0);
             if user_turn_already_persisted(
                 &events_before,
                 resume_invocation_id.as_deref(),
                 &expected_user_text,
+                base_event_count,
             ) {
                 Content::new("user")
             } else {

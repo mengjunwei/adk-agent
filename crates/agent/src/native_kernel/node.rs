@@ -453,8 +453,12 @@ impl NativeWorker {
 pub struct NativeRunStatus {
     /// 正在排队或执行（Queued/Running）——驱动前端执行态 spinner。
     pub running: bool,
-    /// 会话存在未完结 native run（Queued/Running/Waiting）——run_stream 重挂与 cancel 判定。
+    /// 会话存在未完结 native run 或仍处于终态发射收尾窗口（HTTP `run_status` 据此映射 `running`）。
     pub unfinished: bool,
+    /// `adk_runs` 中存在非终态活跃行（Queued/Running/Waiting）——`run_stream` **只在它为 true 时挂流**；
+    /// 仅终态发射收尾中时 `unfinished` 可为 true 而 `has_active_row=false`，此时直接空 EOF 走回放
+    /// （终态行已先于帧落 transcript），避免挂上一个已发过终态帧的窗口。
+    pub has_active_row: bool,
     pub business_run_id: Option<String>,
     pub durable_run_id: Option<String>,
     pub state: Option<RunState>,
@@ -483,10 +487,14 @@ pub(crate) async fn enqueue_native_run_inner(
     on_conflict: OnConflict,
     idempotency_key: String,
 ) -> AppResult<SubmittedNativeRun> {
-    deps.sessions
+    let session_obj = deps
+        .sessions
         .get_for_identity(&identity_of(tenant_id, owner_user_id, session_id)?)
         .await
         .map_err(|e| AppError::Invalid(format!("会话归属校验失败：{}", e.message)))?;
+    // M-P1-5 入队基线序号：记录入队时已有会话事件数写入 `input` JSON 顶层（`restore_run_input`
+    // 按字段读取自动忽略扩展键、旧行缺省 0 天然兼容），恢复判据只在基线之后找本 run 落库的 user 行。
+    let base_event_count = session_obj.events().all().len();
     // M-P1-1 终态发射沉降栅栏：上一 run 的 DB 行已翻终态但终态 transcript 行 / 终态 bus 帧
     // 尚未发布完成前，绝不入队新 run（最长短退避等 2s，仍未完成则显式 409 让客户端重试），
     // 保证 transcript 恒有 `RUN_FINISHED(run1)` 早于 `RUN_STARTED(run2)` 且旧 SSE 流不串新 run delta。
@@ -505,12 +513,16 @@ pub(crate) async fn enqueue_native_run_inner(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let mut input_json = run_input_to_json(input, team_id);
+    if let Some(obj) = input_json.as_object_mut() {
+        obj.insert("base_event_count".to_string(), json!(base_event_count));
+    }
     let new_run = NewRun::new(
         config.queue.clone(),
         tenant_id.to_string(),
         owner_user_id.to_string(),
         NATIVE_TARGET,
-        run_input_to_json(input, team_id),
+        input_json,
     )
     .with_session_id(session_id.to_string())
     .with_idempotency_key(idempotency_key)
@@ -683,6 +695,7 @@ impl NativeControlPlane {
                 Ok(NativeRunStatus {
                     running: matches!(r.state, RunState::Queued | RunState::Running),
                     unfinished,
+                    has_active_row: true,
                     business_run_id: business,
                     durable_run_id: Some(r.run_id),
                     state: Some(r.state),
@@ -691,38 +704,49 @@ impl NativeControlPlane {
                 })
             }
             None => {
-                // M-P1-1：非终态行为空但上一 run 的终态行/帧仍在发射中——客户端视角仍非「空闲」，
-                // `unfinished=true` 让 `run_status` 保持 running:true、`run_stream` 继续挂流等匹配终态帧。
-                let pending_biz = pending_terminal_biz_with_grace(
+                // M-P1-1：非终态行为空但上一 run 的终态行/帧仍在发射中——HTTP `run_status`（看 `unfinished`）
+                // 保持 running:true、drain-pin 保持钉 native；探测 SQL 失败时保守按未完结处理不吞成空闲。
+                match pending_terminal_biz_with_grace(
                     &self.stores.steer,
                     &self.config.queue,
                     session_id,
                 )
                 .await
-                .unwrap_or_default();
-                if let Some(biz) = pending_biz {
-                    return Ok(NativeRunStatus {
-                        // 本 run 已不在排队/执行（行已是终态），故 `running` 为 false；但终态帧/标记
-                        // 尚在收口，故 `unfinished` 保持 true——HTTP `run_status`（用 `unfinished`）、
-                        // `run_stream` 与 `use_native` drain-pin 据此继续把会话视为未完结。
+                {
+                    Ok(Some(biz)) => Ok(NativeRunStatus {
                         running: false,
                         unfinished: true,
+                        has_active_row: false,
                         business_run_id: Some(biz),
                         durable_run_id: None,
                         state: None,
                         attempt: 0,
                         cancel_requested: false,
-                    });
+                    }),
+                    Ok(None) => Ok(NativeRunStatus {
+                        running: false,
+                        unfinished: false,
+                        has_active_row: false,
+                        business_run_id: None,
+                        durable_run_id: None,
+                        state: None,
+                        attempt: 0,
+                        cancel_requested: false,
+                    }),
+                    Err(e) => {
+                        tracing::warn!(session_id = %session_id, error = %e, "终态未完结标记探测失败，保守按未完结处理");
+                        Ok(NativeRunStatus {
+                            running: true,
+                            unfinished: true,
+                            has_active_row: false,
+                            business_run_id: None,
+                            durable_run_id: None,
+                            state: None,
+                            attempt: 0,
+                            cancel_requested: false,
+                        })
+                    }
                 }
-                Ok(NativeRunStatus {
-                    running: false,
-                    unfinished: false,
-                    business_run_id: None,
-                    durable_run_id: None,
-                    state: None,
-                    attempt: 0,
-                    cancel_requested: false,
-                })
             }
         }
     }
@@ -994,12 +1018,11 @@ impl NativeControlPlane {
         Ok(emitted)
     }
 
-    /// High-1：会话硬删（`session::SessionService::purge`）前置原生清理钩子（幂等可重入）：
-    /// - 在 `sessions` 行删除前先取消全部 native 非终态行（`Queued`/`Waiting` SQL 立即转 `cancelled`，
-    ///   `Running` 置 `cancel_requested`），并**预先为它们写入「跳过投递」终态占位标记**——保证这些行
-    ///   后续无论走 worker `on_finish` 还是 sweep，都不会往即将删除/已删除会话写终态行或发终态帧；
-    /// - 同步为现有 EXHAUST `Failed` 行写跳过标记（配合 `emit_terminal_once` 的会话存活检查双保险）；
-    /// - 清理该会话 `adk_native_steer_inbox`、框架 `adk_approval_pending`、`adk_approval_decisions` 行。
+    /// High-1（复审 #1 1c 修法 1）：会话硬删 `purge` **事务提交前** `before` 钩子——只做可取消的
+    /// 幂等 `request_cancel` + 本地 `heartbeat_now`，**绝不写不可逆跳过标记、绝不物理删派生行**。
+    /// 因此若随后业务删除事务回滚/失败，存活会话的取消 run 仍能正常 `on_finish` 写 `RunInterrupted`
+    /// 终态行、发终态帧（SSE 正常收终态关流），原有 `pending` steer 也原样保留不丢。真实取消存储错
+    /// 直接返回 Err 中止 purge（此时业务表尚未开始删除，可安全重试）。
     pub async fn hard_delete_session_cleanup(
         &self,
         tenant_id: Uuid,
@@ -1011,52 +1034,11 @@ impl NativeControlPlane {
             .await
             .map_err(|e| adk_to_app(&e))?;
         for r in &non_terminal {
-            if let Err(e) = self.runs.request_cancel(&r.run_id).await {
-                // 已并发终态的行 request_cancel 幂等容错；真实存储错上抛中止 purge 保证可重入。
-                tracing::warn!(run_id = %r.run_id, error = %e.message, "purge 取消 native 非终态行返回错误");
-            }
-            let biz = r
-                .input
-                .get("run_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&r.run_id);
-            let key = format!("native-terminal:{}:{biz}", r.queue);
-            let _ = self
-                .stores
-                .steer
-                .mark_terminal_skipped(&key, session_id)
-                .await;
+            self.runs
+                .request_cancel(&r.run_id)
+                .await
+                .map_err(|e| adk_to_app(&e))?;
         }
-        let failed = self
-            .runs
-            .list(
-                RunFilter::default()
-                    .queue(self.config.queue.clone())
-                    .session_id(session_id.to_string())
-                    .states([RunState::Failed])
-                    .limit(256),
-            )
-            .await
-            .map_err(|e| adk_to_app(&e))?;
-        for r in &failed {
-            if r.error
-                .as_deref()
-                .is_some_and(|e| e.starts_with(NATIVE_EXHAUST_ERROR_PREFIX))
-            {
-                let biz = r
-                    .input
-                    .get("run_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&r.run_id);
-                let key = format!("native-terminal:{}:{biz}", r.queue);
-                let _ = self
-                    .stores
-                    .steer
-                    .mark_terminal_skipped(&key, session_id)
-                    .await;
-            }
-        }
-        self.stores.steer.delete_session_derived(session_id).await?;
         if let Some(w) = self
             .local_heartbeat
             .as_ref()
@@ -1067,9 +1049,49 @@ impl NativeControlPlane {
         Ok(())
     }
 
-    /// High-1：`purge` 业务事务提交后的幂等二次清理——扫掉 purge 窗口内并发写入的
-    /// steer / approval pending 残留（不往已删会话写任何事件，也不释放任何终态标记）。
-    pub async fn post_hard_delete_session_cleanup(&self, session_id: Uuid) -> AppResult<()> {
+    /// High-1（复审 #1 1c 修法 1）：`purge` **事务 commit 之后** `after` 钩子（会话行已物理删除）：
+    /// - 幂等二扫非终态行再 `request_cancel`（覆盖 `before`→commit 窗口新漏入的 `Queued` 行），并对
+    ///   该会话行 `mark_terminal_skipped`（`ON CONFLICT DO NOTHING` 不覆盖已存在标记）防迟到 `on_finish`
+    ///   残留任何重复动作（`emit_terminal_once` 自身的 `session_row_exists==false` 分支同样兜底）；
+    /// - 物理删除该会话 `adk_native_steer_inbox`、框架 `adk_approval_pending`、框架 `adk_approval_decisions`
+    ///   派生行；错误上抛由 `session::purge` 记告警（不回滚已提交删除，下次清理/GC 仍可兜底）。
+    pub async fn post_hard_delete_session_cleanup(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<()> {
+        let session_runs = self
+            .runs
+            .list(
+                RunFilter::default()
+                    .queue(self.config.queue.clone())
+                    .app_name(tenant_id.to_string())
+                    .session_id(session_id.to_string())
+                    .limit(1024),
+            )
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        for r in &session_runs {
+            if !r.state.is_terminal()
+                && let Err(e) = self.runs.request_cancel(&r.run_id).await
+            {
+                tracing::warn!(run_id = %r.run_id, error = %e.message, "硬删 after 二扫取消返回错误");
+            }
+            let biz = r
+                .input
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&r.run_id);
+            let key = format!("native-terminal:{}:{biz}", r.queue);
+            if let Err(e) = self
+                .stores
+                .steer
+                .mark_terminal_skipped(&key, session_id)
+                .await
+            {
+                tracing::warn!(run_id = %r.run_id, error = %e, "硬删 after 跳过标记写入失败");
+            }
+        }
         self.stores.steer.delete_session_derived(session_id).await?;
         if let Some(w) = self
             .local_heartbeat

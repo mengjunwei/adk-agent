@@ -78,10 +78,14 @@ impl session::SessionPurgeListener for NativePurgeBridge {
 
     fn after_session_purge<'a>(
         &'a self,
-        _tenant_id: uuid::Uuid,
+        tenant_id: uuid::Uuid,
         session_id: uuid::Uuid,
     ) -> session::PurgeFuture<'a> {
-        Box::pin(async move { self.0.post_hard_delete_session_cleanup(session_id).await })
+        Box::pin(async move {
+            self.0
+                .post_hard_delete_session_cleanup(tenant_id, session_id)
+                .await
+        })
     }
 }
 

@@ -142,6 +142,10 @@ async fn mp1_1_terminal_emit_window_pins_status_and_serializes_next_run_order() 
         st_mid.unfinished,
         "M-P1-1：终态行/帧未全部就绪前 run_status.unfinished 必须保持 true：{st_mid:?}"
     );
+    assert!(
+        !st_mid.has_active_row,
+        "收尾窗口 adk_runs 已无活跃非终态行：has_active_row 应为 false（run_stream 走回放 EOF）：{st_mid:?}"
+    );
     gate.set_enabled(false);
     gate.set_rollout_percent(0);
     assert!(
@@ -418,7 +422,7 @@ async fn mp1_2_write_short_lock_separate_namespace_no_false_409() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mp1_5_user_turn_already_persisted_rules_cover_graph_checkpoint_window() {
-    // 纯判据分支（含无 invocation 引用、board digest 拼接、steer 干扰、文本不同负例）。
+    // 纯判据分支（复审 #1：精确相等 + base_event_count 基线过滤，无 contains、无跨轮误判）。
     let mut user_ev = Event::new("inv-att1");
     user_ev.invocation_id = "inv-att1".into();
     user_ev.author = "user".into();
@@ -426,24 +430,44 @@ async fn mp1_5_user_turn_already_persisted_rules_cover_graph_checkpoint_window()
     assert!(user_turn_already_persisted(
         std::slice::from_ref(&user_ev),
         None,
-        "原始提问文本"
+        "原始提问文本",
+        0,
     ));
-    assert!(user_turn_already_persisted(
+    assert!(!user_turn_already_persisted(
+        std::slice::from_ref(&user_ev),
+        None,
+        "提问",
+        0,
+    ));
+    assert!(!user_turn_already_persisted(
         &[Event::new("x"), {
             let mut e = user_ev.clone();
-            e.llm_response.content =
-                Some(Content::new("user").with_text("原始提问文本 [board digest]"));
+            e.llm_response.content = Some(Content::new("user").with_text("请不要继续"));
             e
         }],
         None,
-        "原始提问文本"
+        "继续",
+        0,
     ));
+    // base_event_count=1 跳过上一轮同文本行：基线后无本 run user 行 → false；基线后有 → true。
+    let mut prev = user_ev.clone();
+    prev.llm_response.content = Some(Content::new("user").with_text("继续"));
+    assert!(!user_turn_already_persisted(
+        std::slice::from_ref(&prev),
+        None,
+        "继续",
+        1,
+    ));
+    let mut cur = prev.clone();
+    cur.invocation_id = "inv-att2".into();
+    assert!(user_turn_already_persisted(&[prev, cur], None, "继续", 1,));
     let mut other_user = user_ev.clone();
     other_user.llm_response.content = Some(Content::new("user").with_text("完全不同的后续消息"));
     assert!(!user_turn_already_persisted(
         &[user_ev.clone(), other_user],
         None,
-        "原始提问文本"
+        "原始提问文本",
+        0,
     ));
     let mut steer_only = user_ev.clone();
     steer_only.actions.steering = Some(adk_core::SteeringMarker {
@@ -454,7 +478,8 @@ async fn mp1_5_user_turn_already_persisted_rules_cover_graph_checkpoint_window()
     assert!(!user_turn_already_persisted(
         &[steer_only],
         None,
-        "原始提问文本"
+        "原始提问文本",
+        0,
     ));
 
     // 真实 DB 持久化 roundtrip 后的 Event 形状验证（模拟 attempt 1 user 已落库但 checkpoint 无 invocation）。
@@ -502,7 +527,7 @@ async fn mp1_5_user_turn_already_persisted_rules_cover_graph_checkpoint_window()
     let events: Vec<Event> = s.events().all();
     // checkpoint 为 Graph/None 时 `invocation_id` 传 None，靠最后一条非 steer user 文本命中。
     assert!(
-        user_turn_already_persisted(&events, None, prompt),
+        user_turn_already_persisted(&events, None, prompt, 0),
         "真实 DB roundtrip user 行可被幂等判据识别"
     );
     assert_eq!(events.iter().filter(|e| e.author == "user").count(), 1);
@@ -704,5 +729,173 @@ async fn mp1_5_crash_between_user_persist_and_session_checkpoint_no_duplicate_us
     worker.shutdown(Duration::from_secs(5)).await;
     drop(control);
     drop(executor);
+    fx.cleanup().await;
+}
+
+// 复审 #1 M-P1-5 可证伪测试：上一轮刚完成过同文本 `"继续"`（会话最后一条非 steer user 就是 `"继续"`），
+// 本 run 为同文本新 run 在写 user 行前的装配窗内崩溃（模拟 checkpoint 仍 None、`attempt` 变 2），
+// 恢复 attempt 2 必须正常补发本 run 的 `"继续"`——绝不能被上一轮残留文本吞掉。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mp1_5_prior_same_text_user_turn_not_skipped_when_crash_before_user_write() {
+    let fx = ClusterFixture::new(build_registry(vec![])).await;
+    let (tenant, team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+
+    let cfg = simple_cfg();
+    let stores = fx.stores().await;
+    let (_, models) = scripted_provider(vec![
+        ScriptedResponse::text("answer-for-first-continue"),
+        ScriptedResponse::text("answer-for-second-continue"),
+        ScriptedResponse::text("extra-answer"),
+    ]);
+    // 先无 worker 控制面入队第 1 轮，随后起 worker 跑完第 1 轮。
+    let exec_control = fx.node_control(&cfg, stores.clone());
+    exec_control
+        .submit(
+            tenant,
+            team,
+            owner,
+            session,
+            &run_input("biz-mp15-prev", "继续"),
+            adk_core::OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit prev: {e}"));
+    let exec1 = Arc::new(NativeExecutor::new(
+        cfg.clone(),
+        fx.make_deps(),
+        models.clone(),
+        stores.clone(),
+        Arc::new(SliceRunStore::new(stores.inner_runs.clone())),
+        fx.bus_for_node(),
+    ));
+    let w1 = NativeWorker::spawn(&exec1);
+    let q1 = cfg.queue.clone();
+    wait_until("第 1 轮 run Completed", Duration::from_secs(10), || {
+        let runs = stores.inner_runs.clone();
+        let q1 = q1.clone();
+        async move {
+            runs.list(
+                RunFilter::default()
+                    .queue(q1)
+                    .states([RunState::Completed])
+                    .limit(32),
+            )
+            .await
+            .map(|v| {
+                v.iter().any(|r| {
+                    r.input.get("run_id").and_then(|x| x.as_str()) == Some("biz-mp15-prev")
+                })
+            })
+            .unwrap_or(false)
+        }
+    })
+    .await;
+    w1.shutdown(Duration::from_secs(5)).await;
+
+    let identity = agent::identity_of(tenant, owner, session).unwrap_or_else(|e| panic!("id: {e}"));
+    let s1 = fx
+        .sessions
+        .get_for_identity(&identity)
+        .await
+        .unwrap_or_else(|e| panic!("get s1: {e}"));
+    let base_events_len = s1.events().all().len();
+
+    // 第 2 轮同文本 `"继续"` 入队（无 worker 认领前修改行模拟第 1 次 attempt 装配窗崩溃）。
+    exec_control
+        .submit(
+            tenant,
+            team,
+            owner,
+            session,
+            &run_input("biz-mp15-second", "继续"),
+            adk_core::OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit second: {e}"));
+    let rows = stores
+        .inner_runs
+        .list(
+            RunFilter::default()
+                .queue(&cfg.queue)
+                .session_id(session.to_string()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("list rows: {e}"));
+    let r2 = rows
+        .iter()
+        .find(|r| r.input.get("run_id").and_then(|x| x.as_str()) == Some("biz-mp15-second"))
+        .unwrap_or_else(|| panic!("r2 row exists"));
+    assert_eq!(
+        r2.input.get("base_event_count").and_then(|v| v.as_u64()),
+        Some(base_events_len as u64),
+        "入队写入的 base_event_count 等于当时会话事件基线"
+    );
+    let pool = stores.steer.sqlite_pool().unwrap_or_else(|| panic!("pool"));
+    sqlx::query("UPDATE adk_runs SET attempt = 1, checkpoint = NULL WHERE run_id = $1")
+        .bind(&r2.run_id)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("simulate pre-user crash row: {e}"));
+
+    // 现在启动恢复 worker（认领后 attempt 变为 2，checkpoint 为 None 非 Session）。
+    let exec2 = Arc::new(NativeExecutor::new(
+        cfg.clone(),
+        fx.make_deps(),
+        models,
+        stores.clone(),
+        Arc::new(SliceRunStore::new(stores.inner_runs.clone())),
+        fx.bus_for_node(),
+    ));
+    let w2 = NativeWorker::spawn(&exec2);
+    wait_until("第 2 轮恢复 Completed", Duration::from_secs(12), || {
+        let runs = stores.inner_runs.clone();
+        let id = r2.run_id.clone();
+        async move { matches!(runs.get(&id).await, Ok(Some(r)) if r.state == RunState::Completed) }
+    })
+    .await;
+
+    let s2 = fx
+        .sessions
+        .get_for_identity(&identity)
+        .await
+        .unwrap_or_else(|e| panic!("get s2: {e}"));
+    let continue_texts = s2
+        .events()
+        .all()
+        .iter()
+        .filter(|ev| {
+            ev.author == "user"
+                && ev.actions.steering.is_none()
+                && ev.llm_response.content.as_ref().is_some_and(|c| {
+                    c.parts
+                        .iter()
+                        .filter_map(adk_core::Part::text)
+                        .collect::<String>()
+                        .trim()
+                        == "继续"
+                })
+        })
+        .count();
+    assert_eq!(
+        continue_texts, 2,
+        "上一轮残留的同文本 `继续` 绝不能冒充本 run 已落库——恢复后应有 2 条独立 user 气泡，实际 {continue_texts}"
+    );
+    let r2_final = stores
+        .inner_runs
+        .get(&r2.run_id)
+        .await
+        .unwrap_or_else(|e| panic!("get r2 final: {e}"))
+        .unwrap_or_else(|| panic!("r2 final missing"));
+    assert!(
+        r2_final.attempt >= 2,
+        "确实以恢复 attempt 运行完成：attempt={}",
+        r2_final.attempt
+    );
+
+    w2.shutdown(Duration::from_secs(5)).await;
+    drop(exec2);
+    drop(exec1);
+    drop(exec_control);
     fx.cleanup().await;
 }

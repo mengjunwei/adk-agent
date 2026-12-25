@@ -36,10 +36,14 @@ impl session::SessionPurgeListener for TestPurgeListener {
 
     fn after_session_purge<'a>(
         &'a self,
-        _tenant_id: uuid::Uuid,
+        tenant_id: uuid::Uuid,
         session_id: uuid::Uuid,
     ) -> session::PurgeFuture<'a> {
-        Box::pin(async move { self.0.post_hard_delete_session_cleanup(session_id).await })
+        Box::pin(async move {
+            self.0
+                .post_hard_delete_session_cleanup(tenant_id, session_id)
+                .await
+        })
     }
 }
 
@@ -300,7 +304,7 @@ async fn h1_hard_delete_queued_session_never_resurrected_and_cleans_derived_rows
 // ② Running 流式中途删会话：purge 先置 cancel_requested/跳过终态标记再删业务行；在途 attempt
 // 在 ~150ms 泵流栅栏核对内停止并 Cancelled 收口；之后会话行不复活、零新会话事件、零终态 bus 帧。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn h1_hard_delete_running_session_stops_attempt_no_events_no_terminal_frame() {
+async fn h1_hard_delete_running_session_stops_attempt_no_new_events() {
     let fx = ClusterFixture::new(build_registry(vec![])).await;
     let (tenant, team, owner) = fx.add_tenant().await;
     let session = fx.session(tenant, owner).await;
@@ -388,13 +392,16 @@ async fn h1_hard_delete_running_session_stops_attempt_no_events_no_terminal_fram
         0,
         "删除后不再写入任何新 session_events"
     );
-    let mut post_frames = Vec::new();
-    while let Ok(ev) = bus_rx.try_recv() {
-        post_frames.push(ev);
-    }
-    assert!(
-        !post_frames.iter().any(is_terminal_sse),
-        "已删会话不向 bus 发终态帧：{post_frames:?}"
+    // 复审 1c：测试目标应为「SSE 端最终 EOF 且会话无脏行」，而非压制一切终态帧——commit 前被取消的 run
+    // 若赶在删行前走完 on_finish 正常发 RunInterrupted 是允许的（随后 session_events 已随 purge 清空；
+    // 已连 HTTP SSE 的 EOF 由 `native_async_stream_sse` 会话存活探测兜底，HTTP 级测试在
+    // `native_hard_delete_closes_open_http_sse_streams` 专门验证）。此处再观察 300ms 确认零新事件。
+    while bus_rx.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        session_event_count(&fx, session).await,
+        0,
+        "停止后持续观察 300ms 仍零新 session_events"
     );
 
     if let Some(w) = &node.worker {
@@ -621,6 +628,187 @@ async fn h1_tenant_cascade_bypass_delete_sessions_fence_stops_and_never_resurrec
     if let Some(w) = &node.worker {
         w.shutdown(Duration::from_secs(5)).await;
     }
+    drop(node);
+    fx.cleanup().await;
+}
+
+// 复审 1c 必补测试②：purge 业务事务注入失败回滚（真实 SQLite RAISE(ABORT) trigger 使 DELETE sessions
+// 失败回滚整个事务）——`before` 只做了取消，绝不能预写跳过标记或预删派生 steer；断言存活会话的
+// 被取消 run 的 `RUN_INTERRUPTED` 终态行正常落 transcript、终态帧正常发 bus、pending steer 未丢、
+// run_status 不永久卡 unfinished，且移除 trigger 后重试 purge 可正常删除。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_business_rollback_preserves_terminal_state_for_surviving_session() {
+    use sea_orm::ConnectionTrait as _;
+
+    let fx = ClusterFixture::new(build_registry(vec![])).await;
+    let (tenant, team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+
+    let chunks = Arc::new(AtomicUsize::new(0));
+    let llm = Arc::new(InfinitePartialLlm {
+        calls: AtomicUsize::new(0),
+        chunks: Arc::clone(&chunks),
+    });
+    let models: Arc<dyn NativeModelProvider> =
+        Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
+    let cfg = simple_cfg();
+    let stores = fx.stores().await;
+    let node = fx.spawn_node(&cfg, stores.clone(), models, true, None);
+    let control = node.control.clone();
+    let mut bus_rx = control
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("subscribe: {e}"));
+
+    let sub = control
+        .submit(
+            tenant,
+            team,
+            owner,
+            session,
+            &run_input("biz-purge-rb", "purge 回滚下不能吞我的终态"),
+            OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit: {e}"));
+    wait_until("run Running 且流式输出中", Duration::from_secs(8), || {
+        let c = control.clone();
+        let chunks = Arc::clone(&chunks);
+        async move {
+            chunks.load(Ordering::SeqCst) > 3
+                && matches!(c.run_status(tenant, session).await, Ok(st) if st.state == Some(RunState::Running))
+        }
+    })
+    .await;
+    let steer_id = control
+        .steer(
+            tenant,
+            owner,
+            session,
+            "rollback-must-keep-this-steer".into(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("enqueue steer: {e}"));
+    assert!(!steer_id.is_empty());
+    while bus_rx.try_recv().is_ok() {}
+
+    // 注入触发器：业务 purge 事务最后 DELETE FROM sessions 时必抛错回滚（会话行不删）。
+    fx.db
+        .conn()
+        .execute_unprepared(
+            "CREATE TRIGGER fail_purge_rollback_test BEFORE DELETE ON sessions \
+             BEGIN SELECT RAISE(ABORT, 'injected purge business failure'); END",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("create abort trigger: {e}"));
+
+    let purge_svc = biz_purge_service(&fx, &control);
+    let err = purge_svc.purge(tenant, session).await;
+    assert!(
+        err.is_err(),
+        "注入业务失败时 purge 必须返回 Err 并回滚：{err:?}"
+    );
+
+    fx.db
+        .conn()
+        .execute_unprepared("DROP TRIGGER IF EXISTS fail_purge_rollback_test")
+        .await
+        .unwrap_or_else(|e| panic!("drop trigger: {e}"));
+
+    // 1) 会话行仍在（未复活/未误删）。
+    assert!(
+        session_row_present(&fx, session).await,
+        "purge 回滚后 sessions 行必须仍存在"
+    );
+    // 2) 原有 steer 收件箱行未被 `before` 提前物理删（未被吞）。
+    assert_eq!(
+        native_table_count_for_session(
+            &stores,
+            "SELECT COUNT(*) FROM adk_native_steer_inbox WHERE session_id = $1",
+            session
+        )
+        .await,
+        1,
+        "回滚后 adk_native_steer_inbox 原有 steer 行数保持 1 不被提前删除"
+    );
+    // 3) 被取消的 native run 行转 Cancelled，且 RunInterrupted 终态行写入 transcript（未被跳过标记吞）。
+    wait_until("回滚后被取消 run 落 Cancelled", Duration::from_secs(3), || {
+        let runs = stores.inner_runs.clone();
+        let id = sub.durable_run_id.clone();
+        async move { matches!(runs.get(&id).await, Ok(Some(r)) if r.state == RunState::Cancelled) }
+    })
+    .await;
+    wait_until(
+        "存活会话 transcript 有 RUN_INTERRUPTED 终态行",
+        Duration::from_secs(3),
+        || {
+            let fx_db = fx.db.clone();
+            async move {
+                let rows = db_entities::session_events::Entity::find()
+                    .filter(db_entities::session_events::Column::SessionId.eq(session))
+                    .filter(
+                        db_entities::session_events::Column::Kind
+                            .eq(transcript::EventKind::RUN_INTERRUPTED),
+                    )
+                    .all(fx_db.conn())
+                    .await
+                    .unwrap_or_default();
+                rows.iter().any(|m| {
+                    m.meta
+                        .as_ref()
+                        .and_then(|v| v.get("runId").and_then(|x| x.as_str()))
+                        == Some("biz-purge-rb")
+                })
+            }
+        },
+    )
+    .await;
+    // 4) 订阅端收到对应终态帧（SSE 不永久挂死），run_status 在宽限后回到非 unfinished。
+    let frame = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match bus_rx.recv().await {
+                Some(ev) if is_terminal_sse(&ev) => break ev,
+                Some(_) => continue,
+                None => panic!("bus 提前关闭"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        matches!(frame, Ok(wire::SseEvent::RunInterrupted { .. })),
+        "回滚后订阅端必须收到 RunInterrupted 终态帧（未被跳过标记吞）：{frame:?}"
+    );
+    wait_until(
+        "回滚后 run_status 不永久卡 unfinished",
+        Duration::from_secs(3),
+        || {
+            let c = control.clone();
+            async move { matches!(c.run_status(tenant, session).await, Ok(st) if !st.unfinished) }
+        },
+    )
+    .await;
+
+    // 5) 移除 trigger 后重试 purge 可正常完成硬删（可重入验证）。
+    purge_svc
+        .purge(tenant, session)
+        .await
+        .unwrap_or_else(|e| panic!("移除 trigger 后重试 purge 应成功：{e}"));
+    assert!(!session_row_present(&fx, session).await);
+    assert_eq!(
+        native_table_count_for_session(
+            &stores,
+            "SELECT COUNT(*) FROM adk_native_steer_inbox WHERE session_id = $1",
+            session
+        )
+        .await,
+        0,
+        "真正删除成功后派生 steer 行清零"
+    );
+
+    if let Some(w) = &node.worker {
+        w.shutdown(Duration::from_secs(5)).await;
+    }
+    drop(purge_svc);
     drop(node);
     fx.cleanup().await;
 }

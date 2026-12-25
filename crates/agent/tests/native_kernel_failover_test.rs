@@ -231,6 +231,7 @@ async fn t5b_crash_worker_takeover_single_user_row_old_epoch_fenced_no_orphan_he
         calls: AtomicUsize::new(0),
         second_requests_have_user: Arc::clone(&recovered_sees_user),
     });
+    let llm_calls_for_wait = Arc::clone(&llm);
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm as Arc<dyn Llm>));
     let cfg = agent::native_kernel::NativeKernelConfig {
@@ -262,11 +263,17 @@ async fn t5b_crash_worker_takeover_single_user_row_old_epoch_fenced_no_orphan_he
         "attempt1 用户 turn 与 checkpoint 就绪",
         Duration::from_secs(10),
         || {
+            let calls_probe = Arc::clone(&llm_calls_for_wait);
             let runs = stores_a.inner_runs.clone();
             let id = sub.durable_run_id.clone();
             let sessions = Arc::clone(&fx.sessions);
             let identity = identity.clone();
             async move {
+                // 确保 attempt 1 已真正进入模型调用（消费 CrashOnceLlm 第 0 支挂流脚本）再 abort，
+                // 否则 B 接管会消费第 0 支脚本永久挂起（测试同步竞态，非放宽任何断言）。
+                if calls_probe.calls.load(Ordering::SeqCst) < 1 {
+                    return false;
+                }
                 let Ok(Some(r)) = runs.get(&id).await else {
                     return false;
                 };
