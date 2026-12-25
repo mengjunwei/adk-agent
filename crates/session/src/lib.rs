@@ -16,9 +16,24 @@ pub enum ProjectScope {
     Assigned(Uuid),
 }
 
+pub type PurgeFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>>;
+
+/// 会话硬删外部存储清理钩子（High-1：由 server-core 在 native 内核开启时注入 `agent` 原生
+/// 清理实现，`session` crate 不反向依赖 `agent`）。实现必须幂等、可重入。
+pub trait SessionPurgeListener: Send + Sync {
+    /// 业务硬删事务提交前调用（返回 Err 会中止 purge，保证业务侧未删、可重试）：
+    /// 取消 native 非终态 run、预占终态跳过标记、清理 native 派生行。
+    fn before_session_purge<'a>(&'a self, tenant_id: Uuid, session_id: Uuid) -> PurgeFuture<'a>;
+    /// 业务硬删事务提交成功后调用（会话行已物理删除）：二次清理 purge 窗口内可能新落入的
+    /// steer/pending 残留。返回 Err 仅记录告警，不回滚已提交的会话删除。
+    fn after_session_purge<'a>(&'a self, tenant_id: Uuid, session_id: Uuid) -> PurgeFuture<'a>;
+}
+
 pub struct SessionService {
     db: db_core::Database,
     transcript: transcript::TranscriptStore,
+    purge_listener: std::sync::RwLock<Option<std::sync::Arc<dyn SessionPurgeListener>>>,
 }
 
 fn now_utc() -> sea_orm::prelude::DateTimeUtc {
@@ -71,7 +86,26 @@ pub fn to_dto(m: db_entities::sessions::Model) -> wire::dto::SessionDto {
 
 impl SessionService {
     pub fn new(db: db_core::Database, transcript: transcript::TranscriptStore) -> Self {
-        Self { db, transcript }
+        Self {
+            db,
+            transcript,
+            purge_listener: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// 注入会话硬删外部派生清理钩子（None 恢复无钩子）。装配期调用一次。
+    pub fn set_purge_listener(&self, listener: Option<std::sync::Arc<dyn SessionPurgeListener>>) {
+        *self
+            .purge_listener
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = listener;
+    }
+
+    fn purge_listener_handle(&self) -> Option<std::sync::Arc<dyn SessionPurgeListener>> {
+        self.purge_listener
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// 建会话：应用层生成 UUIDv7，title 物化截断（§2.2）。会话归属团队 `team_id`
@@ -268,6 +302,10 @@ impl SessionService {
     /// session-store::delete 的级联一致性）。
     pub async fn purge(&self, tenant_id: Uuid, id: Uuid) -> AppResult<()> {
         self.find_model(tenant_id, id).await?;
+        let purge_listener = self.purge_listener_handle();
+        if let Some(l) = &purge_listener {
+            l.before_session_purge(tenant_id, id).await?;
+        }
         let txn = self.db.conn().begin().await.map_err(db_err)?;
         // UUID 以绑定参数下发（SQLite uuid 列为 16 字节 blob，文本字面量比较恒不命中）。
         // 占位符经 db-core::dialect::build_stmt 按方言下发（NEW-2：裸 `?` 经
@@ -326,6 +364,15 @@ impl SessionService {
             .await
             .map_err(db_err)?;
         txn.commit().await.map_err(db_err)?;
+        if let Some(l) = &purge_listener
+            && let Err(e) = l.after_session_purge(tenant_id, id).await
+        {
+            tracing::warn!(
+                session_id = %id,
+                error = %e,
+                "会话硬删已提交，native 后置派生清理告警（会话行已不存在，fence/终态写已被拦截）"
+            );
+        }
         Ok(())
     }
 

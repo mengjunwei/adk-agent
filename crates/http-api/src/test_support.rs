@@ -543,7 +543,10 @@ impl crate::state::AppState {
         &mut self,
         rt: std::sync::Arc<agent::native_kernel::NativeRuntime>,
     ) {
-        self.inject_native_kernel(rt);
+        assert!(
+            self.inject_native_kernel(rt),
+            "inject_native_kernel_runtime 必须在 AppState clone 前调用"
+        );
     }
 
     pub fn inject_approval(&mut self, gate: std::sync::Arc<approval::ApprovalGateImpl>) {

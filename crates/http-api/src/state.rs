@@ -98,9 +98,13 @@ impl AppState {
     }
 
     /// 装配/测试注入 native 运行时：须在 `AppState` 共享/build_router 前调用。
-    pub fn inject_native_kernel(&mut self, rt: Arc<agent::native_kernel::NativeRuntime>) {
+    /// 返回 `true` 表示注入成功；若 `AppState` 已被 clone 返回 `false`（不静默假注入）。
+    pub fn inject_native_kernel(&mut self, rt: Arc<agent::native_kernel::NativeRuntime>) -> bool {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.native_kernel = Some(rt);
+            true
+        } else {
+            false
         }
     }
 

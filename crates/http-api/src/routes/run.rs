@@ -496,26 +496,79 @@ fn native_sse_response(
     resp
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeSseFrameAction {
+    Forward,
+    ForwardAndClose,
+    DropOnly,
+}
+
+/// M-P1-1 纯状态过滤器：严格按归属 run 过滤帧。遇到外 run `RunStarted` 不转发并锁死后续
+/// 无 run_id 增量帧（防串 Run2 delta），但**不提前 break**——仍等本流归属 run 的终态帧到达后
+/// 正常下发并关流；`expected=None` 锁定首个 `RunStarted` 作为归属 run（不被任意终态误关）。
+struct NativeSseFilter {
+    target: Option<String>,
+    foreign_started: bool,
+}
+
+impl NativeSseFilter {
+    fn apply(&mut self, ev: &wire::SseEvent) -> NativeSseFrameAction {
+        match ev {
+            wire::SseEvent::RunStarted { run_id } => match self.target.as_deref() {
+                None if !self.foreign_started => {
+                    self.target = Some(run_id.clone());
+                    NativeSseFrameAction::Forward
+                }
+                Some(exp) if exp == run_id && !self.foreign_started => {
+                    NativeSseFrameAction::Forward
+                }
+                _ => {
+                    self.foreign_started = true;
+                    NativeSseFrameAction::DropOnly
+                }
+            },
+            wire::SseEvent::RunFinished { run_id }
+            | wire::SseEvent::RunError { run_id, .. }
+            | wire::SseEvent::RunInterrupted { run_id, .. } => {
+                if self.target.as_deref() == Some(run_id.as_str()) {
+                    NativeSseFrameAction::ForwardAndClose
+                } else {
+                    NativeSseFrameAction::DropOnly
+                }
+            }
+            _ => {
+                if self.foreign_started {
+                    NativeSseFrameAction::DropOnly
+                } else {
+                    NativeSseFrameAction::Forward
+                }
+            }
+        }
+    }
+}
+
 fn native_async_stream_sse(
     expected_biz_run_id: Option<String>,
     mut rx: tokio::sync::mpsc::Receiver<wire::SseEvent>,
 ) -> impl Stream<Item = Result<SseFrame, Infallible>> + Send + 'static {
     let (tx, out_rx) = tokio::sync::mpsc::channel::<wire::SseEvent>(64);
     tokio::spawn(async move {
+        let mut filter = NativeSseFilter {
+            target: expected_biz_run_id,
+            foreign_started: false,
+        };
         while let Some(ev) = rx.recv().await {
-            let terminal_for_me = match &ev {
-                wire::SseEvent::RunFinished { run_id }
-                | wire::SseEvent::RunError { run_id, .. }
-                | wire::SseEvent::RunInterrupted { run_id, .. } => expected_biz_run_id
-                    .as_deref()
-                    .is_none_or(|exp| exp == run_id.as_str()),
-                _ => false,
-            };
-            if tx.send(ev).await.is_err() {
-                break;
-            }
-            if terminal_for_me {
-                break;
+            match filter.apply(&ev) {
+                NativeSseFrameAction::Forward => {
+                    if tx.send(ev).await.is_err() {
+                        break;
+                    }
+                }
+                NativeSseFrameAction::ForwardAndClose => {
+                    let _ = tx.send(ev).await;
+                    break;
+                }
+                NativeSseFrameAction::DropOnly => {}
             }
         }
     });
@@ -1422,4 +1475,71 @@ async fn emit_approval_resolved(
         (false, None) => "已拒绝".to_string(),
     };
     emit_resolved(state, target, outcome, &summary).await;
+}
+
+#[cfg(test)]
+mod native_sse_filter_tests {
+    use super::*;
+
+    #[test]
+    fn native_sse_filter_isolates_runs_and_none_locks_first_started() {
+        use NativeSseFrameAction as A;
+        let mut f1 = NativeSseFilter {
+            target: Some("r1".into()),
+            foreign_started: false,
+        };
+        assert_eq!(
+            f1.apply(&wire::SseEvent::TextDelta { delta: "d1".into() }),
+            A::Forward
+        );
+        assert_eq!(
+            f1.apply(&wire::SseEvent::RunFinished {
+                run_id: "r0".into()
+            }),
+            A::DropOnly
+        );
+        // 外 run RunStarted 到来：不转发、锁死后续增量帧，但本 run 终态帧仍可正常下发并关流。
+        assert_eq!(
+            f1.apply(&wire::SseEvent::RunStarted {
+                run_id: "r2".into()
+            }),
+            A::DropOnly
+        );
+        assert_eq!(
+            f1.apply(&wire::SseEvent::TextDelta {
+                delta: "leak-delta".into()
+            }),
+            A::DropOnly
+        );
+        assert_eq!(
+            f1.apply(&wire::SseEvent::RunFinished {
+                run_id: "r1".into()
+            }),
+            A::ForwardAndClose
+        );
+
+        let mut f2 = NativeSseFilter {
+            target: None,
+            foreign_started: false,
+        };
+        assert_eq!(
+            f2.apply(&wire::SseEvent::RunFinished {
+                run_id: "other".into()
+            }),
+            A::DropOnly
+        );
+        assert_eq!(
+            f2.apply(&wire::SseEvent::RunStarted {
+                run_id: "r9".into()
+            }),
+            A::Forward
+        );
+        assert_eq!(f2.target.as_deref(), Some("r9"));
+        assert_eq!(
+            f2.apply(&wire::SseEvent::RunFinished {
+                run_id: "r9".into()
+            }),
+            A::ForwardAndClose
+        );
+    }
 }

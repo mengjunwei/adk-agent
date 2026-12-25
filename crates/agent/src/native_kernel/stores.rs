@@ -128,6 +128,14 @@ CREATE TABLE IF NOT EXISTS adk_native_terminal_marks (\
     marker_key TEXT PRIMARY KEY, \
     created_at_us BIGINT NOT NULL)";
 
+const MARKER_SESSION_INDEX_DDL: &str = "\
+CREATE INDEX IF NOT EXISTS adk_native_terminal_marks_session \
+    ON adk_native_terminal_marks (session_id, completed_at_us)";
+
+const MARKER_CREATED_INDEX_DDL: &str = "\
+CREATE INDEX IF NOT EXISTS adk_native_terminal_marks_created \
+    ON adk_native_terminal_marks (created_at_us)";
+
 const EXTRA_STEER_COLUMN_NAMES: [&str; 3] =
     ["dispatched_at_us", "dispatched_run_id", "marker_steer_id"];
 const SQLITE_ADD_COLUMN_SQL: [&str; 3] = [
@@ -140,6 +148,18 @@ const PG_ADD_COLUMN_SQL: [&str; 3] = [
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS dispatched_at_us BIGINT",
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS dispatched_run_id TEXT",
     "ALTER TABLE adk_native_steer_inbox ADD COLUMN IF NOT EXISTS marker_steer_id TEXT",
+];
+
+/// 终态标记表增量列（M-P1-1 `session_id` 定位 + `completed_at_us` 区分「抢占中」与「行/帧均已完成」）。
+const EXTRA_MARKER_COLUMN_NAMES: [&str; 2] = ["session_id", "completed_at_us"];
+const SQLITE_MARKER_ADD_SQL: [&str; 2] = [
+    "ALTER TABLE adk_native_terminal_marks ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE adk_native_terminal_marks ADD COLUMN completed_at_us BIGINT",
+];
+#[cfg(feature = "postgres")]
+const PG_MARKER_ADD_SQL: [&str; 2] = [
+    "ALTER TABLE adk_native_terminal_marks ADD COLUMN IF NOT EXISTS session_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE adk_native_terminal_marks ADD COLUMN IF NOT EXISTS completed_at_us BIGINT",
 ];
 
 #[derive(Clone)]
@@ -196,35 +216,59 @@ impl SteerInboxStore {
             .execute(&mut *conn)
             .await
             .map_err(|e| AppError::Database(format!("steer BEGIN IMMEDIATE 失败：{e}")))?;
-        let result = async {
-            for sql in [STEER_DDL, STEER_INDEX_DDL, MARKER_DDL] {
-                sqlx::query(sql)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(|e| AppError::Database(format!("steer/标记表 DDL 失败：{e}")))?;
-            }
-            let existing: Vec<String> =
-                sqlx::query("SELECT name FROM pragma_table_info('adk_native_steer_inbox')")
-                    .fetch_all(&mut *conn)
-                    .await
-                    .map_err(|e| AppError::Database(format!("steer 列探测失败：{e}")))?
-                    .into_iter()
-                    .map(|r| r.get::<String, _>(0))
-                    .collect();
-            for (col, ddl) in EXTRA_STEER_COLUMN_NAMES
-                .iter()
-                .zip(SQLITE_ADD_COLUMN_SQL.iter())
-            {
-                if !existing.iter().any(|c| c == col) {
-                    sqlx::query(*ddl)
+        let result =
+            async {
+                for sql in [STEER_DDL, STEER_INDEX_DDL, MARKER_DDL] {
+                    sqlx::query(sql)
                         .execute(&mut *conn)
                         .await
-                        .map_err(|e| AppError::Database(format!("steer 补列 {col} 失败：{e}")))?;
+                        .map_err(|e| AppError::Database(format!("steer/标记表 DDL 失败：{e}")))?;
                 }
+                let existing: Vec<String> =
+                    sqlx::query("SELECT name FROM pragma_table_info('adk_native_steer_inbox')")
+                        .fetch_all(&mut *conn)
+                        .await
+                        .map_err(|e| AppError::Database(format!("steer 列探测失败：{e}")))?
+                        .into_iter()
+                        .map(|r| r.get::<String, _>(0))
+                        .collect();
+                for (col, ddl) in EXTRA_STEER_COLUMN_NAMES
+                    .iter()
+                    .zip(SQLITE_ADD_COLUMN_SQL.iter())
+                {
+                    if !existing.iter().any(|c| c == col) {
+                        sqlx::query(*ddl).execute(&mut *conn).await.map_err(|e| {
+                            AppError::Database(format!("steer 补列 {col} 失败：{e}"))
+                        })?;
+                    }
+                }
+                let existing_marks: Vec<String> =
+                    sqlx::query("SELECT name FROM pragma_table_info('adk_native_terminal_marks')")
+                        .fetch_all(&mut *conn)
+                        .await
+                        .map_err(|e| AppError::Database(format!("标记表列探测失败：{e}")))?
+                        .into_iter()
+                        .map(|r| r.get::<String, _>(0))
+                        .collect();
+                for (col, ddl) in EXTRA_MARKER_COLUMN_NAMES
+                    .iter()
+                    .zip(SQLITE_MARKER_ADD_SQL.iter())
+                {
+                    if !existing_marks.iter().any(|c| c == col) {
+                        sqlx::query(*ddl).execute(&mut *conn).await.map_err(|e| {
+                            AppError::Database(format!("标记表补列 {col} 失败：{e}"))
+                        })?;
+                    }
+                }
+                for sql in [MARKER_SESSION_INDEX_DDL, MARKER_CREATED_INDEX_DDL] {
+                    sqlx::query(sql)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| AppError::Database(format!("标记表索引 DDL 失败：{e}")))?;
+                }
+                Ok(())
             }
-            Ok(())
-        }
-        .await;
+            .await;
         match result {
             Ok(()) => {
                 sqlx::query("COMMIT")
@@ -262,6 +306,18 @@ impl SteerInboxStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| AppError::Database(format!("PG steer 补列失败：{e}")))?;
+        }
+        for ddl in PG_MARKER_ADD_SQL {
+            sqlx::query(ddl)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(format!("PG 标记表补列失败：{e}")))?;
+        }
+        for sql in [MARKER_SESSION_INDEX_DDL, MARKER_CREATED_INDEX_DDL] {
+            sqlx::query(sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(format!("PG 标记表索引 DDL 失败：{e}")))?;
         }
         tx.commit()
             .await
@@ -467,33 +523,6 @@ impl SteerInboxStore {
         Ok(())
     }
 
-    /// 终态幂等原子锚（M-2）：`ON CONFLICT DO NOTHING` 单条 SQL 决定唯一胜家，
-    /// SQLite 与 PG 都靠主键约束跨进程/跨 sweep 只放一个写入者进入终态落行+发帧临界区。
-    pub async fn claim_terminal_marker(&self, marker_key: &str) -> AppResult<bool> {
-        const SQL: &str = "\
-            INSERT INTO adk_native_terminal_marks (marker_key, created_at_us) \
-            VALUES ($1, $2) ON CONFLICT (marker_key) DO NOTHING";
-        let now_us = Utc::now().timestamp_micros();
-        let n = match self {
-            Self::Sqlite(pool) => sqlx::query(SQL)
-                .bind(marker_key)
-                .bind(now_us)
-                .execute(pool)
-                .await
-                .map_err(|e| AppError::Database(format!("终态标记写入失败：{e}")))?
-                .rows_affected(),
-            #[cfg(feature = "postgres")]
-            Self::Postgres(pool) => sqlx::query(SQL)
-                .bind(marker_key)
-                .bind(now_us)
-                .execute(pool)
-                .await
-                .map_err(|e| AppError::Database(format!("终态标记写入失败：{e}")))?
-                .rows_affected(),
-        };
-        Ok(n > 0)
-    }
-
     pub async fn release_terminal_marker(&self, marker_key: &str) -> AppResult<()> {
         const SQL: &str = "DELETE FROM adk_native_terminal_marks WHERE marker_key = $1";
         match self {
@@ -510,10 +539,291 @@ impl SteerInboxStore {
                     .bind(marker_key)
                     .execute(pool)
                     .await
-                    .map_err(|e| AppError::Database(format!("终态标记回滚失败：{e}")))?;
+                    .map_err(|e| AppError::Database(format!("PG 终态标记回滚失败：{e}")))?;
             }
         }
         Ok(())
+    }
+
+    /// 只读探测标记是否已存在（不抢写）：供 `emit_terminal_once` 短路——已存在标记时
+    /// 零 DB 写，杜绝已删会话 EXHAUST sweep 每轮反复 INSERT/DELETE 放大。
+    pub async fn has_terminal_marker(&self, marker_key: &str) -> AppResult<bool> {
+        const SQL: &str =
+            "SELECT marker_key FROM adk_native_terminal_marks WHERE marker_key = $1 LIMIT 1";
+        match self {
+            Self::Sqlite(pool) => sqlx::query(SQL)
+                .bind(marker_key)
+                .fetch_optional(pool)
+                .await
+                .map(|r| r.is_some())
+                .map_err(|e| AppError::Database(format!("终态标记查询失败：{e}"))),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query(SQL)
+                .bind(marker_key)
+                .fetch_optional(pool)
+                .await
+                .map(|r| r.is_some())
+                .map_err(|e| AppError::Database(format!("PG 终态标记查询失败：{e}"))),
+        }
+    }
+
+    pub async fn claim_terminal_marker_for_session(
+        &self,
+        marker_key: &str,
+        session_id: uuid::Uuid,
+    ) -> AppResult<bool> {
+        const SQL: &str = "\
+            INSERT INTO adk_native_terminal_marks (marker_key, session_id, created_at_us) \
+            VALUES ($1, $2, $3) ON CONFLICT (marker_key) DO NOTHING";
+        let sid = session_id.to_string();
+        let now_us = Utc::now().timestamp_micros();
+        let n = match self {
+            Self::Sqlite(pool) => sqlx::query(SQL)
+                .bind(marker_key)
+                .bind(&sid)
+                .bind(now_us)
+                .execute(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("终态标记写入失败：{e}")))?
+                .rows_affected(),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query(SQL)
+                .bind(marker_key)
+                .bind(&sid)
+                .bind(now_us)
+                .execute(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG 终态标记写入失败：{e}")))?
+                .rows_affected(),
+        };
+        Ok(n > 0)
+    }
+
+    /// High-1：会话已不存在时的「永不投递」终态占位标记（`completed_at_us` 同步置完成，
+    /// 后续 sweep/`emit_terminal_once` 只读 `has_terminal_marker` 命中即短路，零重复写循环）。
+    pub async fn mark_terminal_skipped(
+        &self,
+        marker_key: &str,
+        session_id: uuid::Uuid,
+    ) -> AppResult<bool> {
+        const SQL: &str = "\
+            INSERT INTO adk_native_terminal_marks \
+                (marker_key, session_id, created_at_us, completed_at_us) \
+            VALUES ($1, $2, $3, $3) ON CONFLICT (marker_key) DO NOTHING";
+        let sid = session_id.to_string();
+        let now_us = Utc::now().timestamp_micros();
+        let n = match self {
+            Self::Sqlite(pool) => sqlx::query(SQL)
+                .bind(marker_key)
+                .bind(&sid)
+                .bind(now_us)
+                .execute(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("跳过终态标记写入失败：{e}")))?
+                .rows_affected(),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query(SQL)
+                .bind(marker_key)
+                .bind(&sid)
+                .bind(now_us)
+                .execute(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG 跳过终态标记写入失败：{e}")))?
+                .rows_affected(),
+        };
+        Ok(n > 0)
+    }
+
+    /// M-P1-1：终态 transcript 行已落库且终态 bus 帧已发布后才调用——写 `completed_at_us`
+    /// 释放「终态发射中」过渡判定（`run_status`/`use_native`/`submit` 在此之前仍视会话未空闲）。
+    pub async fn complete_terminal_marker(&self, marker_key: &str) -> AppResult<()> {
+        const SQL: &str =
+            "UPDATE adk_native_terminal_marks SET completed_at_us = $2 WHERE marker_key = $1";
+        let now_us = Utc::now().timestamp_micros();
+        match self {
+            Self::Sqlite(pool) => {
+                sqlx::query(SQL)
+                    .bind(marker_key)
+                    .bind(now_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("完成终态标记更新失败：{e}")))?;
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                sqlx::query(SQL)
+                    .bind(marker_key)
+                    .bind(now_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("PG 完成终态标记更新失败：{e}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// M-P1-1：返回该会话仍处于「终态发射未完结」窗口的 `biz_run_id`（若有）：
+    /// - 分支 A：已抢占但 `completed_at_us IS NULL` 且标记仍新鲜（<120s，防崩溃节点永久卡会话）的标记；
+    /// - 分支 B：`adk_runs` 最近 3s 内刚翻终态但尚未写入任何标记的行（覆盖 `finish` SQL 提交与
+    ///   `on_finish`/`cancel` 抢占标记之间的亚毫秒窗口，跨节点查询同样成立）。
+    pub async fn session_pending_terminal_biz(
+        &self,
+        queue: &str,
+        session_id: uuid::Uuid,
+    ) -> AppResult<Option<String>> {
+        let now_us = Utc::now().timestamp_micros();
+        let stale_cutoff = now_us - 120 * 1_000_000;
+        let recent_cutoff = now_us - 3 * 1_000_000;
+        let sid = session_id.to_string();
+
+        const OPEN_MARK_SQL: &str = "\
+            SELECT marker_key FROM adk_native_terminal_marks \
+            WHERE session_id = $1 AND completed_at_us IS NULL AND created_at_us >= $2 \
+            ORDER BY created_at_us LIMIT 1";
+        let open_mark: Option<String> = match self {
+            Self::Sqlite(pool) => sqlx::query_scalar(OPEN_MARK_SQL)
+                .bind(&sid)
+                .bind(stale_cutoff)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("未完结终态标记查询失败：{e}")))?,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_scalar(OPEN_MARK_SQL)
+                .bind(&sid)
+                .bind(stale_cutoff)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG 未完结终态标记查询失败：{e}")))?,
+        };
+        let prefix = format!("native-terminal:{queue}:");
+        if let Some(key) = open_mark {
+            let biz = key.strip_prefix(&prefix).unwrap_or(&key).to_string();
+            return Ok(Some(biz));
+        }
+
+        const RECENT_TERM_SQL: &str = "\
+            SELECT run_id, input FROM adk_runs \
+            WHERE queue = $1 AND session_id = $2 \
+              AND state IN ('completed', 'failed', 'cancelled') AND updated_at_us >= $3 \
+            ORDER BY updated_at_us DESC LIMIT 16";
+        let rows: Vec<(String, String)> = match self {
+            Self::Sqlite(pool) => sqlx::query_as(RECENT_TERM_SQL)
+                .bind(queue)
+                .bind(&sid)
+                .bind(recent_cutoff)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("最近终态 run 查询失败：{e}")))?,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_as(RECENT_TERM_SQL)
+                .bind(queue)
+                .bind(&sid)
+                .bind(recent_cutoff)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Database(format!("PG 最近终态 run 查询失败：{e}")))?,
+        };
+        for (run_id, input_raw) in rows {
+            let biz = serde_json::from_str::<Value>(&input_raw)
+                .ok()
+                .and_then(|v| v.get("run_id").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| run_id.clone());
+            let key = format!("{prefix}{biz}");
+            if !self.has_terminal_marker(&key).await? {
+                return Ok(Some(biz));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn exec_sid_sql(&self, sql: &'static str, session_id: &str) -> AppResult<()> {
+        match self {
+            Self::Sqlite(pool) => sqlx::query(sql)
+                .bind(session_id)
+                .execute(pool)
+                .await
+                .map(|_| ())
+                .map_err(|e| AppError::Database(format!("会话派生行清理失败：{e}"))),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query(sql)
+                .bind(session_id)
+                .execute(pool)
+                .await
+                .map(|_| ())
+                .map_err(|e| AppError::Database(format!("PG 会话派生行清理失败：{e}"))),
+        }
+    }
+
+    /// High-1：清理该会话在 native 侧的派生表残留（共享 steer 收件箱 + 框架 SQL
+    /// `adk_approval_pending` 未消费 pending + `adk_approval_decisions` 决定行）。
+    /// 只按 `session_id` 精确删（UUID 全局唯一；三表列均为 TEXT，SQLite/PG 占位 `$1` 兼容），
+    /// 不触碰业务窄表 `approval_pending`（由 `session::SessionService::purge` 自身事务删）。
+    pub async fn delete_session_derived(&self, session_id: uuid::Uuid) -> AppResult<()> {
+        let sid = session_id.to_string();
+        self.exec_sid_sql(
+            "DELETE FROM adk_native_steer_inbox WHERE session_id = $1",
+            &sid,
+        )
+        .await?;
+        self.delete_approval_pending(session_id).await?;
+        self.exec_sid_sql(
+            "DELETE FROM adk_approval_decisions WHERE session_id = $1",
+            &sid,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// High-1 / M-5 防呆：`confirmation_leak` 收口前清理框架 `adk_approval_pending`
+    /// 已被 `record_held_call` 写入但永不消费的 pending 行。
+    pub async fn delete_approval_pending(&self, session_id: uuid::Uuid) -> AppResult<()> {
+        self.exec_sid_sql(
+            "DELETE FROM adk_approval_pending WHERE session_id = $1",
+            &session_id.to_string(),
+        )
+        .await
+    }
+
+    /// M-P1-3 轻量 GC（按 7 天保留期）：删过期终态标记与已终态（非 pending/dispatched）steer 行。
+    /// 防重安全：正常会话仍有 `terminal_lifecycle_row_exists` transcript 预查兜底；已删会话
+    /// 由 `emit_terminal_once` 的会话存在性检查拦截（只会补 1 次 skipped 占位标记，绝不写业务行/帧）。
+    pub async fn gc_expired_marks_and_steer(&self, cutoff_us: i64) -> AppResult<u64> {
+        const MARK_SQL: &str = "DELETE FROM adk_native_terminal_marks WHERE created_at_us < $1";
+        const STEER_SQL: &str = "\
+            DELETE FROM adk_native_steer_inbox WHERE steer_id IN (\
+                SELECT steer_id FROM adk_native_steer_inbox \
+                WHERE status NOT IN ('pending', 'dispatched') AND created_at_us < $1 LIMIT 500)";
+        let mut total = 0u64;
+        match self {
+            Self::Sqlite(pool) => {
+                let r1 = sqlx::query(MARK_SQL)
+                    .bind(cutoff_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("终态标记 GC 失败：{e}")))?;
+                let r2 = sqlx::query(STEER_SQL)
+                    .bind(cutoff_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("steer GC 失败：{e}")))?;
+                total += r1.rows_affected() + r2.rows_affected();
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                let r1 = sqlx::query(MARK_SQL)
+                    .bind(cutoff_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("PG 终态标记 GC 失败：{e}")))?;
+                let r2 = sqlx::query(STEER_SQL)
+                    .bind(cutoff_us)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| AppError::Database(format!("PG steer GC 失败：{e}")))?;
+                total += r1.rows_affected() + r2.rows_affected();
+            }
+        }
+        Ok(total)
     }
 }
 

@@ -831,6 +831,10 @@ impl agent::SessionLease for NodeScopedSessionLease {
     async fn is_held(&self, session_id: Uuid) -> bool {
         self.store.is_held(session_id).await
     }
+
+    fn raw_lease_store(&self) -> Option<Arc<dyn adk_core::LeaseStore>> {
+        self.store.raw_lease_store()
+    }
 }
 
 /// RedisCache（kv-redis 定稿值域 Cache<String, Vec<u8>>）→ http-api Inner.cache

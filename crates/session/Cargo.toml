@@ -26,6 +26,7 @@ uuid.workspace = true
 sea-orm.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 db-entities = { workspace = true, features = ["test-support"] } # 集成测试夹具（db_entities::fixtures）

@@ -802,6 +802,14 @@ pub(crate) async fn build_domain_services(
         ),
         None => None,
     };
+    // High-1：原生内核开启时给会话硬删挂原生清理钩子（取消 native 非终态 run + 清派生行/防循环标记）；
+    // 开关关闭时保持 None，`purge` 与 main 行为完全一致。
+    match &native_rt {
+        Some(rt) => sessions.set_purge_listener(Some(Arc::new(
+            crate::native_setup::NativePurgeBridge(Arc::clone(&rt.control)),
+        ))),
+        None => sessions.set_purge_listener(None),
+    }
     Ok(DomainServices {
         bus,
         auth,

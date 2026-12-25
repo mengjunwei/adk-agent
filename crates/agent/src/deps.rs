@@ -76,6 +76,12 @@ pub trait SessionLease: Send + Sync {
     async fn renew(&self, guard: &SessionLeaseGuard, ttl: Duration) -> AppResult<bool>;
     /// 是否被持有（框架 LeaseStore::current 为异步读，trait 同步化为 async）。
     async fn is_held(&self, session_id: Uuid) -> bool;
+    /// 暴露底层框架 `LeaseStore`（若本桥直接基于它）：供 native 会话写短锁在**独立 key 命名空间**
+    /// （`native-tx-write:{id}`）直接做单条原子 `acquire`/`release`，绝不占用跨链准入/legacy
+    /// guard 的 `session:{id}` 锁行（M-P1-2）。默认 None 供不基于 LeaseStore 的测试 mock 回退进程内锁。
+    fn raw_lease_store(&self) -> Option<Arc<dyn adk_core::LeaseStore>> {
+        None
+    }
 }
 
 /// 框架 `adk_core::LeaseStore` 的桥接实现（key = "session:{session_id}"）。
@@ -195,6 +201,10 @@ impl SessionLease for StoreSessionLease {
             expires_at: chrono::Utc::now(),
         };
         self.store.release(&lease).await.map_err(Self::lease_err)
+    }
+
+    fn raw_lease_store(&self) -> Option<Arc<dyn adk_core::LeaseStore>> {
+        Some(Arc::clone(&self.store))
     }
 
     async fn renew(&self, guard: &SessionLeaseGuard, ttl: Duration) -> AppResult<bool> {

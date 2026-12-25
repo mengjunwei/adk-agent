@@ -131,6 +131,9 @@ pub struct HaSection {
     pub native_agent_cache_max_entries: u32,
     /// 跨节点 steer `dispatched` 未确认回收阈值（秒，默认 30；仅在原 attempt 非 Running 时回收）。
     pub native_steer_reclaim_secs: u64,
+    /// 原生内核后台对账（approve wake 对账、EXHAUST 终态 sweep 与周期 GC）轮询周期（秒，默认 5；
+    /// 避免 500ms 高频空转全量拉表）。
+    pub native_kernel_reconcile_interval_secs: u64,
 }
 
 impl Default for HaSection {
@@ -146,6 +149,7 @@ impl Default for HaSection {
             native_kernel_run_timeout_secs: 600,
             native_agent_cache_max_entries: 256,
             native_steer_reclaim_secs: 30,
+            native_kernel_reconcile_interval_secs: 5,
         }
     }
 }
@@ -196,6 +200,11 @@ impl HaSection {
         if self.native_kernel_run_timeout_secs < 1 {
             return Err(AppError::Invalid(
                 "[ha] native_kernel_run_timeout_secs 必须 ≥ 1".to_string(),
+            ));
+        }
+        if self.native_kernel_reconcile_interval_secs < 1 {
+            return Err(AppError::Invalid(
+                "[ha] native_kernel_reconcile_interval_secs 必须 ≥ 1".to_string(),
             ));
         }
         Ok(())

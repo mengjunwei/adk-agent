@@ -13,8 +13,7 @@ use uuid::Uuid;
 use crate::deps::SessionStartCrossGuard;
 use crate::durable::ATTENDED_QUEUE as LEGACY_ATTENDED_QUEUE;
 
-use super::DynRunStore;
-use super::NativeKernelConfig;
+use super::{DynRunStore, NativeKernelConfig, SteerInboxStore};
 
 /// 免确认策略判定（唯一入口）：直接调 `wire::dto::resolve_approval_policy`（与运行时
 /// `session_approval_policy` 和 DTO `effectiveApprovalPolicy` 同一函数）。
@@ -82,6 +81,7 @@ pub struct NativeAdmissionGate {
     db: db_core::Database,
     native_runs: DynRunStore,
     native_queue: String,
+    steer: RwLock<Option<SteerInboxStore>>,
 }
 
 impl std::fmt::Debug for NativeAdmissionGate {
@@ -110,7 +110,18 @@ impl NativeAdmissionGate {
             db,
             native_runs,
             native_queue: config.queue.clone(),
+            steer: RwLock::new(None),
         }
+    }
+
+    /// M-P1-1：接入共享 steer/标记存储后，`use_native` 的 drain-pin 在「上一 run 已终态但
+    /// 终态 transcript 行与终态帧尚未发布完成」窗口内继续保持 native，不提前切回 legacy。
+    pub fn with_steer_store(self, steer: SteerInboxStore) -> Self {
+        *self
+            .steer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(steer);
+        self
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -160,6 +171,21 @@ impl NativeAdmissionGate {
                 tracing::warn!(session_id = %session_id, error = %e.message, "native 非终态查询失败，保守留 native 链路");
                 return self.enabled.load(Ordering::SeqCst);
             }
+        }
+        // M-P1-1：终态行/帧发射中过渡窗口同样钉在 native（完成标记写入后才解除）。
+        let steer_opt = self.steer.read().ok().and_then(|g| g.clone());
+        if let Some(steer) = steer_opt
+            && matches!(
+                super::node::pending_terminal_biz_with_grace(
+                    &steer,
+                    &self.native_queue,
+                    session_id,
+                )
+                .await,
+                Ok(Some(_))
+            )
+        {
+            return true;
         }
         // ② 新会话准入：开关 + 白名单/确定性 hash。
         if !self.enabled.load(Ordering::SeqCst) {

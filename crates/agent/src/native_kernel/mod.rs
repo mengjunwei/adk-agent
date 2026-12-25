@@ -14,7 +14,10 @@
 //!   另有幂等 EXHAUST 对账 sweep 补框架 EXHAUST 静默判死终态。
 //! - 会话写 fencing：workflow 路径框架不装原生 `LeaseFence`（`worker.rs:1544`），本模块自装
 //!   `AttemptFenceHook` 四边界钩子 + `FencedSessionService` 持久写前核对 `lease_epoch`，
-//!   并在会话事件/transcript 持久写时短持 `adk_leases` 会话写锁保护 `MAX(ordinal)` 分配。
+//!   并在会话事件/transcript 持久写时短持独立命名空间 `native-tx-write:{id}` 写锁保护
+//!   `MAX(ordinal)` 分配（M-P1-2：不占跨链准入/legacy guard 的 `session:{id}` 锁行）；
+//! - 会话硬删防护（High-1）：`ensure_session` 只查不建，`AttemptFence`/`FencedSessionService`
+//!   校验会话行存活，终态发射对不存在会话写跳过占位标记后永不写 transcript/bus 且不反复写删。
 
 mod admission;
 mod executor;
@@ -30,7 +33,10 @@ pub use executor::{
     NativeExecutor, NativeModelProvider, NativeModelSpec, ResolverModelProvider,
     provider_config_digest,
 };
-pub use fence::{user_turn_persisted_for_invocation, verify_stale_session_write_rejected};
+pub use fence::{
+    user_turn_already_persisted, user_turn_persisted_for_invocation,
+    verify_stale_session_write_rejected,
+};
 pub use node::{
     NativeControlPlane, NativeRunStatus, NativeRuntime, NativeWorker, SubmittedNativeRun,
     spawn_native_reconcile_loop,
@@ -90,6 +96,9 @@ pub struct NativeKernelConfig {
     pub agent_cache_max_entries: usize,
     /// steer `dispatched` 超时回收窗口（默认 30s；只在原 attempt 非 Running 时回收）。
     pub steer_reclaim_after: Duration,
+    /// 后台 reconcile（approve wake 对账 + EXHAUST sweep + 周期 GC）轮询周期（默认 5s；
+    /// 替代早期 500ms 密集空转，`list` 均带 `queue`/`states`/`limit` 服务端过滤）。
+    pub reconcile_interval: Duration,
 }
 
 impl Default for NativeKernelConfig {
@@ -107,6 +116,7 @@ impl Default for NativeKernelConfig {
             run_timeout: Duration::from_secs(600),
             agent_cache_max_entries: 256,
             steer_reclaim_after: Duration::from_secs(30),
+            reconcile_interval: Duration::from_secs(5),
         }
     }
 }
@@ -128,6 +138,9 @@ impl From<&config::HaSection> for NativeKernelConfig {
             run_timeout: Duration::from_secs(ha.native_kernel_run_timeout_secs.max(1)),
             agent_cache_max_entries: (ha.native_agent_cache_max_entries as usize).max(1),
             steer_reclaim_after: Duration::from_secs(ha.native_steer_reclaim_secs.max(1)),
+            reconcile_interval: Duration::from_secs(
+                ha.native_kernel_reconcile_interval_secs.max(1),
+            ),
             ..Self::default()
         }
     }

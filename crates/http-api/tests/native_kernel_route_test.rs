@@ -214,11 +214,10 @@ impl HttpRig {
         let deps_a = deps_for(st_a.db.clone(), &dir, tools_src.clone());
         let deps_b = deps_for(st_b.db.clone(), &dir, tools_src);
 
-        let gate = Arc::new(NativeAdmissionGate::new(
-            &cfg,
-            st_a.db.clone(),
-            stores_a.inner_runs.clone(),
-        ));
+        let gate = Arc::new(
+            NativeAdmissionGate::new(&cfg, st_a.db.clone(), stores_a.inner_runs.clone())
+                .with_steer_store(stores_a.steer.clone()),
+        );
         let slice_a = Arc::new(SliceRunStore::new(stores_a.inner_runs.clone()));
         let slice_b = Arc::new(SliceRunStore::new(stores_b.inner_runs.clone()));
         let exec_a = Arc::new(agent::native_kernel::NativeExecutor::new(
@@ -264,8 +263,8 @@ impl HttpRig {
             worker: None, // B 无 worker（纯控制面接入）
             slice_runs: slice_b,
         });
-        st_a.inject_native_kernel(rt_a);
-        st_b.inject_native_kernel(rt_b);
+        assert!(st_a.inject_native_kernel(rt_a));
+        assert!(st_b.inject_native_kernel(rt_b));
 
         let remote_uuid = "01940000-0000-7000-8000-000000000099";
         let remote_addr = "http://10.0.0.99:8080";

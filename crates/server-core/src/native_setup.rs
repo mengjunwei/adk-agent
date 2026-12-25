@@ -58,6 +58,33 @@ fn solo_run_store_url() -> String {
     )
 }
 
+/// High-1：`session::SessionPurgeListener` 原生实现桥（`server-core` 层桥接，避免 `session`
+/// 反向依赖 `agent`）。`session::SessionService::purge` 在删 `sessions` 行前调 `before`、提交后
+/// 调 `after`；两者均幂等可重入。
+pub struct NativePurgeBridge(pub Arc<NativeControlPlane>);
+
+impl session::SessionPurgeListener for NativePurgeBridge {
+    fn before_session_purge<'a>(
+        &'a self,
+        tenant_id: uuid::Uuid,
+        session_id: uuid::Uuid,
+    ) -> session::PurgeFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .hard_delete_session_cleanup(tenant_id, session_id)
+                .await
+        })
+    }
+
+    fn after_session_purge<'a>(
+        &'a self,
+        _tenant_id: uuid::Uuid,
+        session_id: uuid::Uuid,
+    ) -> session::PurgeFuture<'a> {
+        Box::pin(async move { self.0.post_hard_delete_session_cleanup(session_id).await })
+    }
+}
+
 /// 按 profile 连接并迁移原生 SQL stores（只应在开关开启的启动阶段调用一次）。
 /// 测试可经 `sqlite_url_override` 指向临时库，绝不碰 `data/`。
 pub async fn connect_native_stores_for_profile(
@@ -118,11 +145,15 @@ pub async fn build_native_runtime_from_stores(
         frames.clone(),
     ));
     let worker = Arc::new(NativeWorker::spawn(&executor));
-    let gate = Arc::new(NativeAdmissionGate::new(
-        &kcfg,
-        agent_deps.db.clone(),
-        slice_runs.clone() as Arc<dyn DurableRunStore>,
-    ));
+    let gate = Arc::new(
+        NativeAdmissionGate::new(
+            &kcfg,
+            agent_deps.db.clone(),
+            slice_runs.clone() as Arc<dyn DurableRunStore>,
+        )
+        .with_steer_store(stores_for_control.steer.clone()),
+    );
+    let reconcile_interval = kcfg.reconcile_interval;
     let control = Arc::new(
         NativeControlPlane::new(
             kcfg,
@@ -135,12 +166,9 @@ pub async fn build_native_runtime_from_stores(
         .with_admission_gate(gate.clone()),
     );
 
-    // 后台 EXHAUST 终态 sweep + H-2 approve wake 对账（shutdown token 停止）。
-    let _reconcile_task = spawn_native_reconcile_loop(
-        control.clone(),
-        Duration::from_millis(500),
-        shutdown.clone(),
-    );
+    // 后台 EXHAUST 终态 sweep + H-2 approve wake 对账（默认 5s 周期，shutdown token 停止）。
+    let _reconcile_task =
+        spawn_native_reconcile_loop(control.clone(), reconcile_interval, shutdown.clone());
 
     // 团队工具集失效广播（skill/plugin/MCP 变更发 bus.publish_toolset_invalidation）→ 清 Agent 缓存。
     match bus.subscribe_toolset_invalidation().await {

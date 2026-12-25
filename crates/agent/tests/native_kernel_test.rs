@@ -417,6 +417,18 @@ async fn t4_p1_runtime_unexpected_confirmation_fails_explicitly_not_waiting() {
             .any(|r| r.kind == transcript::EventKind::RUN_ERROR),
         "transcript 有 RUN_ERROR 行"
     );
+    // High-1 顺带清理 M-5 防呆 pending：confirmation_leak 收口后框架 adk_approval_pending 零残留。
+    let scope =
+        adk_core::ApprovalScope::new(tenant.to_string(), owner.to_string(), session.to_string());
+    let leftover = stores_b
+        .approvals
+        .pending(&scope)
+        .await
+        .unwrap_or_else(|e| panic!("query approval pending: {e}"));
+    assert!(
+        leftover.is_empty(),
+        "confirmation_leak 收口后 adk_approval_pending 必须清空：{leftover:?}"
+    );
 
     if let Some(w) = node_a.worker.as_ref() {
         w.abort();

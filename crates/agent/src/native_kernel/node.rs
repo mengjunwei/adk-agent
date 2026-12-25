@@ -65,9 +65,58 @@ async fn terminal_lifecycle_row_exists(
     }))
 }
 
-/// 终态唯一发射口（`on_finish` 与 EXHAUST sweep 共用）：
-/// 先查已有终态行 → 原子 `INSERT ... ON CONFLICT DO NOTHING` 抢标记（跨节点/跨任务唯一胜家）→
-/// 短持会话写锁写 transcript 行（失败则释放标记供重试）→ 发共享 bus 终态帧。返回是否本次发射。
+/// 读取终态发射未完结状态并做有界宽限平滑（M-P1-1）：仅当当前确有未完结标记时进入
+/// 最多 300ms（每 5ms）轮询，标记一完成立即返回 None（消除「帧已送达、发布端完成 SQL 晚 ~2ms
+/// 落库」的读后假忙）；若 300ms 后仍未完成则原样返回 `Some(biz)` 保守视为未完结（绝不提前报空闲）。
+/// 稳态无未完成标记时只查一次立即返回，零额外延迟。
+pub(crate) async fn pending_terminal_biz_with_grace(
+    steer: &super::SteerInboxStore,
+    queue: &str,
+    session_id: Uuid,
+) -> AppResult<Option<String>> {
+    let first = steer
+        .session_pending_terminal_biz(queue, session_id)
+        .await?;
+    if first.is_none() {
+        return Ok(None);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let cur = steer
+            .session_pending_terminal_biz(queue, session_id)
+            .await?;
+        if cur.is_none() || tokio::time::Instant::now() >= deadline {
+            return Ok(cur);
+        }
+    }
+}
+
+pub(crate) async fn session_row_exists(
+    db: &db_core::Database,
+    tenant_id: Uuid,
+    session_id: Uuid,
+) -> AppResult<bool> {
+    db_entities::sessions::Entity::find_by_id(session_id)
+        .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
+        .one(db.conn())
+        .await
+        .map(|r| r.is_some())
+        .map_err(|e| AppError::Database(format!("sessions 存活查询失败：{e}")))
+}
+
+/// 终态唯一发射口（`on_finish`、取消补发与 EXHAUST sweep 共用，M-P1-1 / High-1 加固）：
+/// 1. 只读 `has_terminal_marker` 短路（已存在标记零 DB 写）；
+/// 2. **会话行已不存在**：只写一次「永不投递」占位标记（`mark_terminal_skipped`），绝不写 transcript、
+///    绝不发 bus 帧、绝不释放标记——从根上消灭已删会话 EXHAUST sweep 每轮 INSERT/写失败/DELETE 死循环；
+/// 3. 会话存活：`terminal_lifecycle_row_exists` 预查 → `claim_terminal_marker_for_session` 原子抢占 →
+///    独立命名空间写短锁内落 transcript 行（失败时若会话已删则转完成占位标记、绝不释放重试；会话仍在
+///    才释放标记供重试）→ 发布共享 bus 终态帧 → **`complete_terminal_marker` 写完成时间**。
+///
+/// `completed_at_us` 严格在 transcript 行落库 **且** 终态帧发布完成后才落库——发布完成之前
+/// `run_status`/`use_native`/`submit` 绝不视会话空闲。为避免「帧已到订阅端 mpsc、发布端最后一小段
+/// 完成 SQL 尚差 ~2ms 提交」造成收到终态帧即查 `run_status`/`use_native` 读到假忙，读取端在见到未完结
+/// 标记时做最多 300ms（5ms 步长）的有界宽限轮询：标记完成立即报空闲，超时仍开则保守报未完结。
 #[allow(clippy::too_many_arguments)] // 终态发射上下文参数面
 pub(crate) async fn emit_terminal_once(
     deps: &AgentDeps,
@@ -75,10 +124,33 @@ pub(crate) async fn emit_terminal_once(
     frames: &dyn SessionFrameBus,
     queue: &str,
     session_id: Uuid,
+    tenant_id: Uuid,
     biz_run_id: &str,
     row: transcript::NewSessionEvent,
     sse: wire::SseEvent,
 ) -> bool {
+    let key = format!("native-terminal:{queue}:{biz_run_id}");
+    match stores.steer.has_terminal_marker(&key).await {
+        Ok(true) => return false,
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "终态标记只读预查失败，本轮跳过");
+            return false;
+        }
+    }
+    match session_row_exists(&deps.db, tenant_id, session_id).await {
+        Ok(false) => {
+            if let Err(e) = stores.steer.mark_terminal_skipped(&key, session_id).await {
+                tracing::warn!(error = %e, "已删会话终态跳过标记写入失败（不写 transcript/bus）");
+            }
+            return false;
+        }
+        Ok(true) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "会话存活预查失败，本轮跳过终态发射");
+            return false;
+        }
+    }
     match terminal_lifecycle_row_exists(&deps.db, session_id, biz_run_id).await {
         Ok(true) => return false,
         Ok(false) => {}
@@ -87,8 +159,11 @@ pub(crate) async fn emit_terminal_once(
             return false;
         }
     }
-    let key = format!("native-terminal:{queue}:{biz_run_id}");
-    match stores.steer.claim_terminal_marker(&key).await {
+    match stores
+        .steer
+        .claim_terminal_marker_for_session(&key, session_id)
+        .await
+    {
         Ok(true) => {}
         Ok(false) => return false, // 其他节点/sweep 已抢得，绝不重复发
         Err(e) => {
@@ -101,12 +176,23 @@ pub(crate) async fn emit_terminal_once(
     })
     .await;
     if let Err(e) = appended {
-        tracing::warn!(session_id = %session_id, error = ?e, "终态行落库失败，释放标记等待重试");
-        let _ = stores.steer.release_terminal_marker(&key).await;
+        if matches!(
+            session_row_exists(&deps.db, tenant_id, session_id).await,
+            Ok(false)
+        ) {
+            // 会话在写锁排队期间被硬删：保留并关闭标记为完成态，绝不释放后每轮重试。
+            let _ = stores.steer.complete_terminal_marker(&key).await;
+        } else {
+            tracing::warn!(session_id = %session_id, error = ?e, "终态行落库失败，释放标记等待重试");
+            let _ = stores.steer.release_terminal_marker(&key).await;
+        }
         return false;
     }
     if let Err(e) = frames.publish_frame(session_id, sse).await {
         tracing::warn!(session_id = %session_id, error = ?e, "终态帧 bus 发布失败（transcript 行已落可回放）");
+    }
+    if let Err(e) = stores.steer.complete_terminal_marker(&key).await {
+        tracing::warn!(session_id = %session_id, error = %e, "终态完成标记落库失败");
     }
     true
 }
@@ -208,6 +294,10 @@ fn synthesize_terminal_from_state(
     }
 }
 
+fn tenant_id_from_record(run: &adk_core::RunRecord) -> Uuid {
+    Uuid::parse_str(&run.app_name).unwrap_or_default()
+}
+
 struct NativeWorkerHooks {
     deps: Arc<AgentDeps>,
     stores: Arc<NativeStores>,
@@ -236,6 +326,7 @@ impl WorkerHooks for NativeWorkerHooks {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| run.run_id.clone());
+        let tenant_id = Uuid::parse_str(&run.app_name).unwrap_or_default();
         let candidate = self
             .outbox
             .remove_if(&run.run_id, |_, v| v.epoch == run.lease_epoch)
@@ -247,6 +338,7 @@ impl WorkerHooks for NativeWorkerHooks {
                 self.frames.as_ref(),
                 &run.queue,
                 session_id,
+                tenant_id,
                 &biz_run_id,
                 row,
                 sse,
@@ -381,6 +473,7 @@ pub struct SubmittedNativeRun {
 pub(crate) async fn enqueue_native_run_inner(
     deps: &AgentDeps,
     slice_runs: &SliceRunStore,
+    steer_store: &super::SteerInboxStore,
     config: &NativeKernelConfig,
     tenant_id: Uuid,
     team_id: Uuid,
@@ -394,6 +487,24 @@ pub(crate) async fn enqueue_native_run_inner(
         .get_for_identity(&identity_of(tenant_id, owner_user_id, session_id)?)
         .await
         .map_err(|e| AppError::Invalid(format!("会话归属校验失败：{}", e.message)))?;
+    // M-P1-1 终态发射沉降栅栏：上一 run 的 DB 行已翻终态但终态 transcript 行 / 终态 bus 帧
+    // 尚未发布完成前，绝不入队新 run（最长短退避等 2s，仍未完成则显式 409 让客户端重试），
+    // 保证 transcript 恒有 `RUN_FINISHED(run1)` 早于 `RUN_STARTED(run2)` 且旧 SSE 流不串新 run delta。
+    let settle_start = tokio::time::Instant::now();
+    loop {
+        let pending = steer_store
+            .session_pending_terminal_biz(&config.queue, session_id)
+            .await?;
+        let Some(pending_biz) = pending else {
+            break;
+        };
+        if settle_start.elapsed() >= Duration::from_secs(2) {
+            return Err(AppError::Conflict(format!(
+                "上一 run（{pending_biz}）终态正在落库收尾，请稍后重试"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let new_run = NewRun::new(
         config.queue.clone(),
         tenant_id.to_string(),
@@ -500,6 +611,12 @@ impl NativeControlPlane {
                 "会话未命中 native 灰度准入（或已切回 legacy）".into(),
             ));
         }
+        // 跨链准入 guard（`session:{id}`，与 legacy 执行 guard 同一资源）：只在本临界区短暂持有。
+        // M-P1-2：写短锁已迁至独立 `native-tx-write:{id}` 命名空间，此处不会再与终态落行/purge 写抢锁；
+        // 跨链准入锁本身保持**单次 fail-fast 不重试**：legacy 持锁期间 native 必须当场 Conflict（H-1 Case A
+        // 语义，不能把「legacy 正在跑」退化成排队等 1s 再插进去），假 409 根因已由锁命名空间隔离消除。
+        // 锁顺序：跨链准入锁内只做查行与 `adk_runs` 入队（`enqueue_native_run_inner` 内仅只读探测终态标记，
+        // 绝不获取写短锁），写短锁闭包内绝不反向申请跨链准入锁，无锁顺序环。
         let guard = self
             .deps
             .leases
@@ -521,6 +638,7 @@ impl NativeControlPlane {
             enqueue_native_run_inner(
                 &self.deps,
                 &self.runs,
+                &self.stores.steer,
                 &self.config,
                 tenant_id,
                 team_id,
@@ -572,15 +690,40 @@ impl NativeControlPlane {
                     cancel_requested: r.cancel_requested,
                 })
             }
-            None => Ok(NativeRunStatus {
-                running: false,
-                unfinished: false,
-                business_run_id: None,
-                durable_run_id: None,
-                state: None,
-                attempt: 0,
-                cancel_requested: false,
-            }),
+            None => {
+                // M-P1-1：非终态行为空但上一 run 的终态行/帧仍在发射中——客户端视角仍非「空闲」，
+                // `unfinished=true` 让 `run_status` 保持 running:true、`run_stream` 继续挂流等匹配终态帧。
+                let pending_biz = pending_terminal_biz_with_grace(
+                    &self.stores.steer,
+                    &self.config.queue,
+                    session_id,
+                )
+                .await
+                .unwrap_or_default();
+                if let Some(biz) = pending_biz {
+                    return Ok(NativeRunStatus {
+                        // 本 run 已不在排队/执行（行已是终态），故 `running` 为 false；但终态帧/标记
+                        // 尚在收口，故 `unfinished` 保持 true——HTTP `run_status`（用 `unfinished`）、
+                        // `run_stream` 与 `use_native` drain-pin 据此继续把会话视为未完结。
+                        running: false,
+                        unfinished: true,
+                        business_run_id: Some(biz),
+                        durable_run_id: None,
+                        state: None,
+                        attempt: 0,
+                        cancel_requested: false,
+                    });
+                }
+                Ok(NativeRunStatus {
+                    running: false,
+                    unfinished: false,
+                    business_run_id: None,
+                    durable_run_id: None,
+                    state: None,
+                    attempt: 0,
+                    cancel_requested: false,
+                })
+            }
         }
     }
 
@@ -629,6 +772,7 @@ impl NativeControlPlane {
                         self.frames.as_ref(),
                         &after.queue,
                         session_id,
+                        tenant_id,
                         &biz_run_id,
                         row,
                         sse,
@@ -732,7 +876,8 @@ impl NativeControlPlane {
             .list(
                 RunFilter::default()
                     .queue(self.config.queue.clone())
-                    .states([RunState::Waiting]),
+                    .states([RunState::Waiting])
+                    .limit(256),
             )
             .await
             .map_err(|e| adk_to_app(&e))?;
@@ -788,7 +933,8 @@ impl NativeControlPlane {
             .list(
                 RunFilter::default()
                     .queue(self.config.queue.clone())
-                    .states([RunState::Failed]),
+                    .states([RunState::Failed])
+                    .limit(256),
             )
             .await
             .map_err(|e| adk_to_app(&e))?;
@@ -835,6 +981,7 @@ impl NativeControlPlane {
                 self.frames.as_ref(),
                 &self.config.queue,
                 session_id,
+                tenant_id_from_record(&r),
                 &biz_run_id,
                 row,
                 sse,
@@ -845,6 +992,93 @@ impl NativeControlPlane {
             }
         }
         Ok(emitted)
+    }
+
+    /// High-1：会话硬删（`session::SessionService::purge`）前置原生清理钩子（幂等可重入）：
+    /// - 在 `sessions` 行删除前先取消全部 native 非终态行（`Queued`/`Waiting` SQL 立即转 `cancelled`，
+    ///   `Running` 置 `cancel_requested`），并**预先为它们写入「跳过投递」终态占位标记**——保证这些行
+    ///   后续无论走 worker `on_finish` 还是 sweep，都不会往即将删除/已删除会话写终态行或发终态帧；
+    /// - 同步为现有 EXHAUST `Failed` 行写跳过标记（配合 `emit_terminal_once` 的会话存活检查双保险）；
+    /// - 清理该会话 `adk_native_steer_inbox`、框架 `adk_approval_pending`、`adk_approval_decisions` 行。
+    pub async fn hard_delete_session_cleanup(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<()> {
+        let non_terminal = self
+            .runs
+            .list(self.active_filter(tenant_id, session_id).limit(512))
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        for r in &non_terminal {
+            if let Err(e) = self.runs.request_cancel(&r.run_id).await {
+                // 已并发终态的行 request_cancel 幂等容错；真实存储错上抛中止 purge 保证可重入。
+                tracing::warn!(run_id = %r.run_id, error = %e.message, "purge 取消 native 非终态行返回错误");
+            }
+            let biz = r
+                .input
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&r.run_id);
+            let key = format!("native-terminal:{}:{biz}", r.queue);
+            let _ = self
+                .stores
+                .steer
+                .mark_terminal_skipped(&key, session_id)
+                .await;
+        }
+        let failed = self
+            .runs
+            .list(
+                RunFilter::default()
+                    .queue(self.config.queue.clone())
+                    .session_id(session_id.to_string())
+                    .states([RunState::Failed])
+                    .limit(256),
+            )
+            .await
+            .map_err(|e| adk_to_app(&e))?;
+        for r in &failed {
+            if r.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(NATIVE_EXHAUST_ERROR_PREFIX))
+            {
+                let biz = r
+                    .input
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&r.run_id);
+                let key = format!("native-terminal:{}:{biz}", r.queue);
+                let _ = self
+                    .stores
+                    .steer
+                    .mark_terminal_skipped(&key, session_id)
+                    .await;
+            }
+        }
+        self.stores.steer.delete_session_derived(session_id).await?;
+        if let Some(w) = self
+            .local_heartbeat
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            w.heartbeat_now();
+        }
+        Ok(())
+    }
+
+    /// High-1：`purge` 业务事务提交后的幂等二次清理——扫掉 purge 窗口内并发写入的
+    /// steer / approval pending 残留（不往已删会话写任何事件，也不释放任何终态标记）。
+    pub async fn post_hard_delete_session_cleanup(&self, session_id: Uuid) -> AppResult<()> {
+        self.stores.steer.delete_session_derived(session_id).await?;
+        if let Some(w) = self
+            .local_heartbeat
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            w.heartbeat_now();
+        }
+        Ok(())
     }
 
     pub async fn steer(
@@ -899,6 +1133,7 @@ pub fn spawn_native_reconcile_loop(
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(100)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_gc = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -908,6 +1143,21 @@ pub fn spawn_native_reconcile_loop(
                     }
                     if let Err(e) = control.sweep_exhaust_failures().await {
                         tracing::debug!(error = %e, "native EXHAUST sweep 失败下轮重试");
+                    }
+                    // M-P1-3①：每小时跑一次轻量 GC（7 天保留期，分批 SQL LIMIT 500），
+                    // 绝不清 `adk_runs`（框架 prune 无 queue 过滤会误伤 legacy/tasks）。
+                    if last_gc.elapsed() >= Duration::from_secs(3600) {
+                        let cutoff = chrono::Utc::now().timestamp_micros()
+                            - Duration::from_secs(7 * 24 * 3600).as_micros().min(i64::MAX as u128) as i64;
+                        if let Err(e) = control
+                            .stores
+                            .steer
+                            .gc_expired_marks_and_steer(cutoff)
+                            .await
+                        {
+                            tracing::debug!(error = %e, "native 标记/steer 表周期 GC 失败下小时重试");
+                        }
+                        last_gc = tokio::time::Instant::now();
                     }
                 }
             }

@@ -23,8 +23,8 @@ use util::{AppError, AppResult, ErrorEnvelope};
 use uuid::Uuid;
 
 use super::fence::{
-    AttemptFence, AttemptFenceHook, FencedSessionService, user_turn_persisted_for_invocation,
-    with_session_write_lock,
+    AttemptFence, AttemptFenceHook, FencedSessionService, PumpFenceState,
+    user_turn_already_persisted, with_session_write_lock,
 };
 use super::node::{PendingTerminal, enqueue_native_run_inner};
 use super::stores::directive_value;
@@ -447,38 +447,12 @@ impl NativeExecutor {
         }))
     }
 
-    async fn ensure_session(
-        &self,
-        tenant_id: Uuid,
-        owner_user_id: Uuid,
-        session_id: Uuid,
-        identity: &adk_core::AdkIdentity,
-    ) -> adk_core::Result<()> {
+    /// High-1：worker 端**只校验、绝不建会话**。生产会话行由 API/入队层保证已存在；
+    /// `NotFound` 说明会话已被硬删（或入队与删除竞态），向上返回 `NotFound` 由调用方立即按
+    /// `Cancelled` 收口，绝不 `create` 重建同 UUID `sessions` 行、绝不继续跑模型。
+    async fn ensure_session(&self, identity: &adk_core::AdkIdentity) -> adk_core::Result<()> {
         let svc: &dyn SessionService = self.deps.sessions.as_ref();
-        match svc.get_for_identity(identity).await {
-            Ok(_) => Ok(()),
-            Err(e) if e.is_not_found() || e.code == "session.not_found" => {
-                match svc
-                    .create(adk_session::CreateRequest {
-                        app_name: tenant_id.to_string(),
-                        user_id: owner_user_id.to_string(),
-                        session_id: Some(session_id.to_string()),
-                        state: HashMap::new(),
-                    })
-                    .await
-                {
-                    Ok(_) => Ok(()),
-                    Err(err)
-                        if err.code == "session.already_exists"
-                            || err.category == adk_core::ErrorCategory::Conflict =>
-                    {
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-            Err(e) => Err(e),
-        }
+        svc.get_for_identity(identity).await.map(|_| ())
     }
 
     async fn team_id_for(
@@ -751,7 +725,8 @@ impl NativeExecutor {
             track,
             record.run_id.clone(),
             epoch,
-        );
+        )
+        .with_session_scope(self.deps.db.clone(), tenant_id, session_id);
         let identity = match identity_of(tenant_id, owner_user_id, session_id) {
             Ok(i) => i,
             Err(e) => return Ok(Self::fail_directive(e.to_string(), false, None)),
@@ -770,10 +745,16 @@ impl NativeExecutor {
             _ => None,
         };
 
-        if let Err(e) = self
-            .ensure_session(tenant_id, owner_user_id, session_id, &identity)
-            .await
-        {
+        if let Err(e) = self.ensure_session(&identity).await {
+            // High-1：会话已被硬删 → 立即以 Cancelled 收口，不写 transcript、不入队错误帧、不重试。
+            if e.is_not_found() || e.code == "session.not_found" {
+                tracing::info!(
+                    session_id = %session_id,
+                    durable_run_id = %record.run_id,
+                    "会话不存在（已硬删），native attempt 直接 Cancelled 收口（不重建会话）"
+                );
+                return Ok(directive_value(json!({ "kind": "cancelled" })));
+            }
             let retryable = e.is_retryable();
             if !retryable || record.attempt >= record.max_attempts {
                 self.queue_early_error(
@@ -804,7 +785,7 @@ impl NativeExecutor {
         };
         // 首 attempt 预压缩（真实窗口与模型已解析——紧邻上方 resolve_model，放其后才合理；
         // 此处覆盖上方占位分支：见下方真正调用块）。
-        if !lease_resume && !approval_resume {
+        if record.attempt <= 1 && !lease_resume && !approval_resume {
             if let Err(e) = fence.verify().await {
                 return Err(format!("precompact 前租约失效：{} {}", e.code, e.message));
             }
@@ -928,6 +909,9 @@ impl NativeExecutor {
         let events_before = match self.deps.sessions.get_for_identity(&identity).await {
             Ok(s) => s.events().all(),
             Err(e) => {
+                if e.is_not_found() || e.code == "session.not_found" {
+                    return Ok(directive_value(json!({ "kind": "cancelled" })));
+                }
                 return Ok(Self::fail_directive(
                     format!("读取会话历史失败：{} {}", e.code, e.message),
                     e.is_retryable(),
@@ -936,8 +920,11 @@ impl NativeExecutor {
             }
         };
 
-        let content = if lease_resume || approval_resume {
-            if lease_resume {
+        // M-P1-5：任何恢复/重试 attempt（`attempt > 1`，不再要求 checkpoint 已是 `Session`）
+        // 统一做 user 持久化幂等判据，消除「user 行已落库但 `Session` checkpoint 未写即崩溃」窗口重发。
+        let attempt_resume = record.attempt > 1 || lease_resume || approval_resume;
+        let content = if attempt_resume {
+            if (record.attempt > 1 || lease_resume) && !approval_resume {
                 match runner
                     .recover_unanswered_calls_with_config(
                         &record.user_id,
@@ -951,6 +938,9 @@ impl NativeExecutor {
                         return Err("lease lost during recover_unanswered_calls".into());
                     }
                     Err(e) => {
+                        if matches!(fence.session_exists().await, Ok(false)) {
+                            return Ok(directive_value(json!({ "kind": "cancelled" })));
+                        }
                         return Ok(Self::fail_directive(
                             format!("recover_unanswered_calls 失败：{} {}", e.code, e.message),
                             e.is_retryable(),
@@ -959,7 +949,18 @@ impl NativeExecutor {
                     }
                 }
             }
-            if user_turn_persisted_for_invocation(&events_before, resume_invocation_id.as_deref()) {
+            let expected_user_text = input
+                .messages
+                .iter()
+                .filter(|m| !m.text.trim().is_empty())
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>()
+                .join("");
+            if user_turn_already_persisted(
+                &events_before,
+                resume_invocation_id.as_deref(),
+                &expected_user_text,
+            ) {
                 Content::new("user")
             } else {
                 match self.user_content_of(&input).await {
@@ -1087,6 +1088,9 @@ impl NativeExecutor {
         let mut confirmation_leak: Option<String> = None;
         let mut final_text = String::new();
         let mut lease_lost = false;
+        let mut session_deleted = false;
+        let mut fence_cancelled = false;
+        let mut tick_count: u32 = 0;
 
         loop {
             let next = tokio::select! {
@@ -1100,6 +1104,30 @@ impl NativeExecutor {
                     if !fence.is_locally_valid() {
                         lease_lost = true;
                         break;
+                    }
+                    tick_count = tick_count.wrapping_add(1);
+                    // High-1 / 快取消：每 ~150ms 核对一次 run cancel_requested 与会话行存活，
+                    // 不依赖框架心跳（ttl/3 最长可达 10s）才发现硬删/取消。
+                    if tick_count.is_multiple_of(3) {
+                        match fence.pump_state().await {
+                            PumpFenceState::Continue => {}
+                            PumpFenceState::LeaseLost => {
+                                lease_lost = true;
+                                break;
+                            }
+                            PumpFenceState::SessionDeleted => {
+                                session_deleted = true;
+                                interrupt.cancel();
+                                break;
+                            }
+                            PumpFenceState::CancelRequested => {
+                                fence_cancelled = true;
+                                if !interrupt_sent {
+                                    interrupt_sent = true;
+                                    interrupt.cancel();
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1163,6 +1191,33 @@ impl NativeExecutor {
             return Err("lease lost; attempt dropped without outcome".into());
         }
 
+        // High-1：运行过程中会话被硬删——立即按 Cancelled 收口，绝不写 Failed/RunError 会话行。
+        if session_deleted || !matches!(fence.session_exists().await, Ok(true)) {
+            tracing::info!(
+                session_id = %session_id,
+                durable_run_id = %record.run_id,
+                "attempt 收尾前检测到会话已删除，按 Cancelled 收口且不再写会话事件"
+            );
+            return Ok(directive_value(json!({ "kind": "cancelled" })));
+        }
+
+        // 取消优先于一切 stream_err/interrupted 分支收口：取消中断流可能以 Err 结束，
+        // 只要取消请求已到达就统一按 Cancelled + 唯一 RunInterrupted 收口。
+        if cancel.is_cancelled() || fence_cancelled {
+            self.queue_terminal_for_run(
+                &record.run_id,
+                epoch,
+                EventKind::RUN_INTERRUPTED,
+                &input.run_id,
+                wire::SseEvent::RunInterrupted {
+                    run_id: input.run_id.clone(),
+                    reason: "用户取消".to_string(),
+                },
+                Some("用户取消".to_string()),
+            );
+            return Ok(directive_value(json!({ "kind": "cancelled" })));
+        }
+
         if let Some(what) = confirmation_leak {
             let msg = format!(
                 "非免确认会话漏入 native：工具 {what} 触发人工确认（P1 灰度仅开放免确认会话）"
@@ -1173,6 +1228,11 @@ impl NativeExecutor {
                 detail = %what,
                 "非免确认会话漏入 native：拒绝静默 park，显式 Failed 收口"
             );
+            // High-1 顺带清 M-5 防呆残留：`record_held_call` 已写进框架 `adk_approval_pending` 的
+            // pending 行在本 run 直接判 Failed 后永不消费——收口前按 session scope 精确删除。
+            if let Err(e) = self.stores.steer.delete_approval_pending(session_id).await {
+                tracing::warn!(session_id = %session_id, error = %e, "confirmation_leak 清理框架 approval pending 失败");
+            }
             let mut envelope = ErrorEnvelope::from(&AppError::Invalid(msg.clone()));
             envelope.trace_id = input.trace_id.clone();
             self.queue_terminal_for_run(
@@ -1187,21 +1247,6 @@ impl NativeExecutor {
                 Some(msg.clone()),
             );
             return Ok(Self::fail_directive(msg, false, None));
-        }
-
-        if cancel.is_cancelled() {
-            self.queue_terminal_for_run(
-                &record.run_id,
-                epoch,
-                EventKind::RUN_INTERRUPTED,
-                &input.run_id,
-                wire::SseEvent::RunInterrupted {
-                    run_id: input.run_id.clone(),
-                    reason: "用户取消".to_string(),
-                },
-                Some("用户取消".to_string()),
-            );
-            return Ok(directive_value(json!({ "kind": "cancelled" })));
         }
 
         if let Some(e) = stream_err {
@@ -1540,6 +1585,7 @@ impl SteerBridge {
         match enqueue_native_run_inner(
             &self.deps,
             &self.slice_runs,
+            &self.stores.steer,
             &self.config,
             tenant_id,
             team_id,
