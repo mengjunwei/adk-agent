@@ -603,13 +603,23 @@ async fn h1_cross_queue_atomic_interlock_never_dual_running_executors() {
 
     let legacy_completed_runs = Arc::new(AtomicUsize::new(0));
     let native_submitted = Arc::new(AtomicUsize::new(0));
-    for round in 0..12 {
+    // 前 4 轮 legacy 先起跑（native 睡 5ms）、再 4 轮 native 先起跑（legacy 睡 5ms），保证两个互斥方向
+    // 都有确定性获胜样本；最后 10 轮纯 barrier 同时释放压真实竞态（不受单次调度偏斜影响稳定性）。
+    for round in 0..18 {
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
         let b1 = barrier.clone();
         let svc = legacy_agent.clone();
         let lc = legacy_completed_runs.clone();
+        let leg_delay = if (4..8).contains(&round) {
+            Duration::from_millis(5)
+        } else {
+            Duration::ZERO
+        };
         let l_task = tokio::spawn(async move {
             b1.wait().await;
+            if !leg_delay.is_zero() {
+                tokio::time::sleep(leg_delay).await;
+            }
             let mut sink = SharedVecSink::default();
             if svc
                 .run(
@@ -629,8 +639,16 @@ async fn h1_cross_queue_atomic_interlock_never_dual_running_executors() {
         let nc = native_control.clone();
         let b2 = barrier.clone();
         let ns = native_submitted.clone();
+        let nat_delay = if round < 4 {
+            Duration::from_millis(5)
+        } else {
+            Duration::ZERO
+        };
         let n_task = tokio::spawn(async move {
             b2.wait().await;
+            if !nat_delay.is_zero() {
+                tokio::time::sleep(nat_delay).await;
+            }
             if nc
                 .submit(
                     tenant,
@@ -649,7 +667,6 @@ async fn h1_cross_queue_atomic_interlock_never_dual_running_executors() {
         barrier.wait().await;
         l_task.await.unwrap_or_else(|e| panic!("join l: {e}"));
         n_task.await.unwrap_or_else(|e| panic!("join n: {e}"));
-        // 等本轮两侧排空（guard 释放 + native 非终态清零）再进下一轮。
         wait_until("round 排空", Duration::from_secs(10), || {
             let l = legacy_leases.clone();
             let runs = stores_a.inner_runs.clone();
@@ -658,9 +675,16 @@ async fn h1_cross_queue_atomic_interlock_never_dual_running_executors() {
                 if l.is_held(session).await {
                     return false;
                 }
-                matches!(runs.list(adk_core::RunFilter::default().queue(q).session_id(session.to_string()).states([
-                    RunState::Queued, RunState::Running, RunState::Waiting,
-                ])).await, Ok(v) if v.is_empty())
+                matches!(
+                    runs.list(
+                        adk_core::RunFilter::default()
+                            .queue(q)
+                            .session_id(session.to_string())
+                            .states([RunState::Queued, RunState::Running, RunState::Waiting])
+                    )
+                    .await,
+                    Ok(v) if v.is_empty()
+                )
             }
         })
         .await;

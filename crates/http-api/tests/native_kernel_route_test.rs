@@ -422,17 +422,35 @@ impl HttpRig {
     }
 
     async fn cleanup(self) {
-        self.worker_a.shutdown(Duration::from_secs(10)).await;
-        self.st_a.db.close().await;
-        self.st_b.db.close().await;
-        if let Some(p) = self.stores_a.steer.sqlite_pool() {
+        let Self {
+            worker_a,
+            stores_a,
+            stores_b,
+            st_a,
+            st_b,
+            app_a,
+            app_b,
+            dir,
+            ..
+        } = self;
+        worker_a.shutdown(Duration::from_secs(10)).await;
+        drop(app_a);
+        drop(app_b);
+        st_a.db.close().await;
+        st_b.db.close().await;
+        if let Some(p) = stores_a.steer.sqlite_pool() {
             p.close().await;
         }
-        if let Some(p) = self.stores_b.steer.sqlite_pool() {
+        if let Some(p) = stores_b.steer.sqlite_pool() {
             p.close().await;
         }
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+        drop(st_a);
+        drop(st_b);
+        drop(stores_a);
+        drop(stores_b);
+        drop(worker_a);
+        for _ in 0..40 {
+            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
