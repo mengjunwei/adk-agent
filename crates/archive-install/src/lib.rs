@@ -335,17 +335,20 @@ fn extract_zip(bytes: &[u8], dest_root: &Path, budget: &mut ExtractBudget) -> Ap
         let name = file.name().to_string();
         let mode = file.unix_mode().unwrap_or(0);
         let ftype = mode & 0o170000;
-        if ftype == 0o120000 {
+        if ftype == 0o120000 || file.is_symlink() {
             return Err(unsafe_err(format!(
                 "zip 包含符号链接条目，拒绝解压：{name}"
             )));
         }
-        let is_dir = file.is_dir() || name.ends_with('/');
-        if mode != 0 && ftype != 0o100000 && ftype != 0o040000 {
+        // F-3：ftype == 0（external_attr 只有权限位如 0o600<<16，Linux/macOS Python
+        // zipfile.writestr 默认产物）视为普通文件；仅拒明确的非普通类型
+        //（FIFO/char/block/socket 等）；目录由目录分支处理。
+        if ftype != 0 && ftype != 0o100000 && ftype != 0o040000 {
             return Err(unsafe_err(format!(
                 "zip 包含特殊文件类型条目，拒绝解压：{name}"
             )));
         }
+        let is_dir = ftype == 0o040000 || file.is_dir() || name.ends_with('/');
         let Some(rel) = safe_relative_path(&name)? else {
             continue;
         };
@@ -399,25 +402,42 @@ fn nonce() -> String {
 /// 新目录 rename 就位；rename 失败自动把 `.old-` 改回原名。Drop 兜底清理未提交的 `.tmp-`。
 pub struct StagedDir {
     tmp_path: PathBuf,
+    old_path: PathBuf,
     dest_path: PathBuf,
     committed: bool,
 }
 
+/// 默认在目标父目录内暂存（调用方确保父目录不在运行时扫描根内时使用）。
 pub fn stage_dir(src_dir: &Path, dest_path: &Path) -> AppResult<StagedDir> {
+    let parent = dest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    stage_dir_in(&parent, src_dir, dest_path)
+}
+
+/// 在指定独占换入暂存/备份根 `swap_root`（须与 `dest_path` 同卷，且在运行时索引扫描树之外）
+/// 准备副本：staging 目录名 `staging-{nonce}`、旧版备份名 `backup-{nonce}`，绝不落在
+/// `{team_id}` 目录树内（防 adk-skill 递归扫描把暂存/备份 SKILL.md 索引成旧版或幽灵技能）。
+pub fn stage_dir_in(swap_root: &Path, src_dir: &Path, dest_path: &Path) -> AppResult<StagedDir> {
     let parent = dest_path
         .parent()
         .ok_or_else(|| io_internal("目标目录无父路径", io::Error::other("no parent")))?;
     fs::create_dir_all(parent).map_err(|e| io_internal("创建目标父目录失败", e))?;
-    let key = dest_path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "dir".into());
-    let tmp_path = parent.join(format!(".tmp-{key}-{}", nonce()));
+    fs::create_dir_all(swap_root).map_err(|e| io_internal("创建换入暂存根失败", e))?;
+    let n = nonce();
+    let tmp_path = swap_root.join(format!("staging-{n}"));
+    let old_path = swap_root.join(format!("backup-{n}"));
     copy_dir_all(src_dir, &tmp_path).inspect_err(|_e| {
-        let _ = fs::remove_dir_all(&tmp_path);
+        if let Err(rm) = fs::remove_dir_all(&tmp_path)
+            && rm.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %tmp_path.display(), error = %rm, "暂存副本回滚删除失败（留痕，reconcile 兜底）");
+        }
     })?;
     Ok(StagedDir {
         tmp_path,
+        old_path,
         dest_path: dest_path.to_path_buf(),
         committed: false,
     })
@@ -425,39 +445,104 @@ pub fn stage_dir(src_dir: &Path, dest_path: &Path) -> AppResult<StagedDir> {
 
 impl StagedDir {
     pub fn commit(mut self) -> AppResult<()> {
-        if self.dest_path.exists() {
-            let parent = self
-                .dest_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let key = self
-                .dest_path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "dir".into());
-            let old_path = parent.join(format!(".old-{key}-{}", nonce()));
-            fs::rename(&self.dest_path, &old_path).map_err(|e| io_internal("备份旧目录失败", e))?;
+        let dest_exists = fs::symlink_metadata(&self.dest_path).is_ok();
+        if dest_exists {
+            // 旧目录挪入独立 swap_root 备份（同卷 rename 原子）
+            fs::rename(&self.dest_path, &self.old_path)
+                .map_err(|e| io_internal("备份旧目录到换入暂存根失败", e))?;
             if let Err(e) = fs::rename(&self.tmp_path, &self.dest_path) {
-                let _ = fs::rename(&old_path, &self.dest_path);
-                let _ = fs::remove_dir_all(&self.tmp_path);
-                return Err(io_internal("原子换入新目录失败", e));
+                match fs::rename(&self.old_path, &self.dest_path) {
+                    Ok(()) => {
+                        if self.tmp_path.exists()
+                            && let Err(rm) = fs::remove_dir_all(&self.tmp_path)
+                        {
+                            tracing::warn!(path = %self.tmp_path.display(), error = %rm, "换入失败暂存清理失败");
+                        }
+                        return Err(io_internal("原子换入新目录失败（已回滚旧版目录）", e));
+                    }
+                    Err(rb) => {
+                        // 回滚也失败：保留 old_path（旧版仅存副本），如实返回错误不删备份
+                        tracing::error!(
+                            dest = %self.dest_path.display(),
+                            backup = %self.old_path.display(),
+                            error = %e,
+                            rollback_error = %rb,
+                            "原子换入新目录失败且旧目录回滚失败（旧版备份留存于独立暂存根，启动 reconcile 兜底恢复）"
+                        );
+                        return Err(AppError::Internal(format!(
+                            "原子换入失败且回滚失败（旧版备份留存 {}）：{e}；回滚错误：{rb}",
+                            self.old_path.display()
+                        )));
+                    }
+                }
             }
-            let _ = fs::remove_dir_all(&old_path);
+            // 新目录已就位：旧备份清理失败不静默吞错——记 WARN 留痕并由启动 reconcile 清 swap_root 兜底
+            self.committed = true;
+            if self.old_path.exists()
+                && let Err(e) = fs::remove_dir_all(&self.old_path)
+            {
+                tracing::warn!(
+                    backup = %self.old_path.display(),
+                    error = %e,
+                    "旧目录备份删除失败（新目录已生效，残留备份留痕并由启动 reconcile 兜底清理）"
+                );
+            }
+            Ok(())
         } else if let Err(e) = fs::rename(&self.tmp_path, &self.dest_path) {
-            return Err(io_internal("原子落位目录失败", e));
+            Err(io_internal("原子落位目录失败", e))
+        } else {
+            self.committed = true;
+            Ok(())
         }
-        self.committed = true;
-        Ok(())
     }
 }
 
 impl Drop for StagedDir {
     fn drop(&mut self) {
-        if !self.committed && self.tmp_path.exists() {
-            let _ = fs::remove_dir_all(&self.tmp_path);
+        if self.committed {
+            return;
+        }
+        if self.tmp_path.exists()
+            && let Err(e) = fs::remove_dir_all(&self.tmp_path)
+        {
+            tracing::warn!(path = %self.tmp_path.display(), error = %e, "未提交暂存目录 Drop 清理失败（reconcile 兜底）");
+        }
+        // 安全兜底：若目标缺失而旧备份仍在（极端回滚路径），绝不删旧备份，尝试恢复并留痕
+        if self.old_path.exists() {
+            if !self.dest_path.exists() {
+                if let Err(e) = fs::rename(&self.old_path, &self.dest_path) {
+                    tracing::error!(path = %self.old_path.display(), error = %e, "Drop 恢复旧目录备份失败（保留备份文件供人工/reconcile 恢复）");
+                }
+            } else if let Err(e) = fs::remove_dir_all(&self.old_path) {
+                tracing::warn!(path = %self.old_path.display(), error = %e, "冗余旧目录备份清理失败（reconcile 兜底）");
+            }
         }
     }
+}
+
+/// 清理独立换入暂存根下的全部遗留 staging-*/backup-* 项（启动 reconcile 调用；
+/// 失败记 WARN 留痕不静默；NotFound 视为已干净）。返回成功清理的项数。
+pub fn sweep_swap_root(swap_root: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(swap_root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.filter_map(Result::ok) {
+        let p = entry.path();
+        let r = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            fs::remove_dir_all(&p)
+        } else {
+            fs::remove_file(&p)
+        };
+        match r {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(path = %p.display(), error = %e, "启动对账清理换入暂存残留失败")
+            }
+        }
+    }
+    removed
 }
 
 /// 静默递归删目录（不存在视为已达成）。
@@ -642,6 +727,89 @@ mod tests {
         };
         let r2 = extract_archive(&z, Some("x.zip"), &dir.path().join("raw"), &limits2);
         assert!(matches!(r2, Err(AppError::Org(code, _)) if code == ErrorCode::ARCHIVE_TOO_LARGE));
+    }
+
+    fn with_unix_external_attr(mut zip_bytes: Vec<u8>, ext_attr: u32) -> Vec<u8> {
+        // 定位中央目录头 PK\x01\x02：offset 4 version_made_by（高字节 OS=3 Unix），offset 38 external_attr
+        let pos = zip_bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap_or_else(|| panic!("central dir sig not found"));
+        zip_bytes[pos + 4..pos + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+        zip_bytes[pos + 38..pos + 42].copy_from_slice(&ext_attr.to_le_bytes());
+        zip_bytes
+    }
+
+    #[test]
+    fn f3_zip_unix_permissions_only_modes_accepted_and_special_rejected() {
+        for perm in [0o600u32, 0o644u32, 0o644u32 | 0o100000] {
+            let raw = make_zip(&[("SKILL.md", b"python mode ok")]);
+            let z = with_unix_external_attr(raw, perm << 16);
+            // 先验证 zip crate 解析出的 unix_mode 确实只有权限位（f型=0 的场景）
+            if perm == 0o600 {
+                let mut za = zip::ZipArchive::new(io::Cursor::new(&z))
+                    .unwrap_or_else(|e| panic!("open: {e}"));
+                let f = za.by_index(0).unwrap_or_else(|e| panic!("idx: {e}"));
+                assert_eq!(
+                    f.unix_mode(),
+                    Some(0o600),
+                    "模拟 Python external_attr 只有 0o600 权限位"
+                );
+            }
+            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+            let dest = dir.path().join("x");
+            extract_archive(&z, Some("p.zip"), &dest, &ArchiveLimits::default())
+                .unwrap_or_else(|e| panic!("权限位 {perm:o} 应正常解压: {e:?}"));
+            assert_eq!(
+                fs::read_to_string(dest.join("SKILL.md")).unwrap_or_default(),
+                "python mode ok"
+            );
+        }
+        // 负面对照：FIFO 类型位仍拒绝 4802
+        let raw = make_zip(&[("pipe-entry", b"x")]);
+        let fifo_zip = with_unix_external_attr(raw, (0o010000u32 | 0o644) << 16);
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        assert!(matches!(
+            extract_archive(&fifo_zip, Some("f.zip"), &dir.path().join("f"), &ArchiveLimits::default()),
+            Err(AppError::Org(code, _)) if code == ErrorCode::ARCHIVE_UNSAFE
+        ));
+    }
+
+    #[test]
+    fn f1_stage_dir_in_keeps_tmp_and_backup_outside_dest_parent() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let team_dir = dir.path().join("team-1");
+        let dest = team_dir.join("skill-uuid");
+        fs::create_dir_all(&dest).unwrap_or_else(|e| panic!("mkdir dest: {e}"));
+        fs::write(dest.join("SKILL.md"), b"old-body").unwrap_or_else(|e| panic!("write: {e}"));
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap_or_else(|e| panic!("mkdir src: {e}"));
+        fs::write(src.join("SKILL.md"), b"new-body").unwrap_or_else(|e| panic!("write src: {e}"));
+        let swap_root = dir.path().join(".staging");
+
+        let st =
+            stage_dir_in(&swap_root, &src, &dest).unwrap_or_else(|e| panic!("stage_dir_in: {e:?}"));
+        // 未提交时 team_dir 内只有 skill-uuid 一个目录，绝无 staging-*/backup-* 落 team_dir
+        let names: Vec<String> = fs::read_dir(&team_dir)
+            .unwrap_or_else(|e| panic!("read team_dir: {e}"))
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["skill-uuid".to_string()],
+            "team_dir 内绝不出现暂存/备份目录"
+        );
+        st.commit().unwrap_or_else(|e| panic!("commit: {e:?}"));
+        assert_eq!(
+            fs::read_to_string(dest.join("SKILL.md")).unwrap_or_default(),
+            "new-body"
+        );
+        assert_eq!(
+            sweep_swap_root(&swap_root),
+            0,
+            "commit 已清干净旧备份，swap_root 无残留"
+        );
     }
 
     #[test]

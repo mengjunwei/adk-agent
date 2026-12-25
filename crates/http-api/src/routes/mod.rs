@@ -49,7 +49,14 @@ pub(crate) async fn read_archive_multipart(
     let mut display_name: Option<String> = None;
     loop {
         let field = mp.next_field().await.map_err(|e| {
-            util::AppError::Invalid(format!("multipart 解析失败（或超 body 上限）：{e}"))
+            if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                util::AppError::Org(
+                    util::ErrorCode::ARCHIVE_TOO_LARGE,
+                    format!("上传压缩包超过大小上限（请求体超路由限制）：{e}"),
+                )
+            } else {
+                util::AppError::Invalid(format!("multipart 解析失败：{e}"))
+            }
         })?;
         let Some(field) = field else {
             break;
@@ -58,10 +65,16 @@ pub(crate) async fn read_archive_multipart(
         match name.as_str() {
             "file" => {
                 filename = field.file_name().map(str::to_string);
-                let data = field
-                    .bytes()
-                    .await
-                    .map_err(|e| util::AppError::Invalid(format!("读取上传文件失败：{e}")))?;
+                let data = field.bytes().await.map_err(|e| {
+                    if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                        util::AppError::Org(
+                            util::ErrorCode::ARCHIVE_TOO_LARGE,
+                            format!("上传压缩包超过大小上限：{e}"),
+                        )
+                    } else {
+                        util::AppError::Invalid(format!("读取上传文件失败：{e}"))
+                    }
+                })?;
                 if data.len() > hard_max_bytes {
                     return Err(util::AppError::Org(
                         util::ErrorCode::ARCHIVE_TOO_LARGE,

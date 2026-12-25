@@ -76,4 +76,6 @@ pub use config::SkillSection;
 /// 平台静态工具面快照注册表（装配期快照形态裁定见模块头注）。
 pub use registry::PlatformToolRegistry;
 /// tenant 索引装载 + 渐进披露工具集组装（Task 5 装配段入口）。
-pub use runtime::build_skill_toolset;
+pub use runtime::{
+    build_skill_toolset, build_skill_toolset_with_enabled, load_whitelisted_skill_index,
+};

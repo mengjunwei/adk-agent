@@ -89,11 +89,14 @@ pub fn build_router_with_cluster(
 /// 路由注册公共段（layer 链前段）：全部端点 + cfg 门控路由 + fallback 覆盖。
 /// cfg 门控路由必须在 layer 之前追加（Router::layer 只作用于此前注册的路由）。
 fn build_routes(state: &AppState) -> axum::Router<AppState> {
+    // F-6：业务上限 + 充足 multipart 表单开销余量（16 MiB）。业务超限在 handler 内
+    // 卡 max_archive_bytes 返回 4801/413；顶破 body limit 的流式超限也由 handler 捕获后
+    // 统一映射 4801/413 JSON 信封（不漂成 axum 裸 413 或 400/1001）。
     let archive_body_limit = state
         .cfg
         .skill
         .max_archive_bytes
-        .saturating_add(2 * 1024 * 1024);
+        .saturating_add(16 * 1024 * 1024);
     let mut router = Router::new()
         .route("/api/health", get(routes::health::health))
         // 认证（login/refresh/pairing 无鉴权；logout/me 需 Bearer）

@@ -323,3 +323,140 @@ async fn plugin_upload_status_linkage_and_delete_cascade_over_http() {
             .unwrap_or(false)
     );
 }
+
+fn patch_zip_unix_mode(zip_bytes: &mut [u8], ext_attr: u32) {
+    let pos = zip_bytes
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .unwrap_or_else(|| panic!("central dir sig"));
+    zip_bytes[pos + 4..pos + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+    zip_bytes[pos + 38..pos + 42].copy_from_slice(&ext_attr.to_le_bytes());
+}
+
+fn make_stored_zip_with_size(target_bytes: usize) -> Vec<u8> {
+    // Stored 不压缩，快速构造指定字节量级（>业务上限或 >路由 body limit）的 zip
+    let mut buf = Vec::with_capacity(target_bytes + 4096);
+    {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        w.start_file("SKILL.md", opts)
+            .unwrap_or_else(|e| panic!("start SKILL: {e}"));
+        use std::io::Write as _;
+        w.write_all(b"---\nname: big-over-skill\ndescription: over size test\n---\nbody\n")
+            .unwrap_or_else(|e| panic!("write SKILL: {e}"));
+        w.start_file("big.bin", opts)
+            .unwrap_or_else(|e| panic!("start big: {e}"));
+        let chunk = vec![b'a'; 1024 * 1024];
+        let mut written = 0usize;
+        while written < target_bytes {
+            w.write_all(&chunk)
+                .unwrap_or_else(|e| panic!("write big: {e}"));
+            written += chunk.len();
+        }
+        w.finish().unwrap_or_else(|e| panic!("finish zip: {e}"));
+    }
+    buf
+}
+
+#[tokio::test]
+async fn f3_python_permissions_only_zip_over_http_returns_200() {
+    let (st, _tenant, team) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
+    let token = token_for(tester_id(&st.db).await).await;
+    let boundary = "PyZipBnd";
+    let ct = format!("multipart/form-data; boundary={boundary}");
+
+    for (i, perm) in [0o600u32, 0o644u32].into_iter().enumerate() {
+        let slug = format!("py-perm-skill-{i}");
+        let md_s = format!("---\nname: {slug}\ndescription: python mode\n---\nbody\n");
+        let mut z = make_zip(&[("SKILL.md", md_s.as_bytes())]);
+        patch_zip_unix_mode(&mut z, perm << 16);
+        // 确认测试样本确实是 unix_mode 仅权限位（ftype=0）
+        {
+            let mut za = zip::ZipArchive::new(std::io::Cursor::new(&z))
+                .unwrap_or_else(|e| panic!("read zip: {e}"));
+            let f = za.by_index(0).unwrap_or_else(|e| panic!("by_index: {e}"));
+            assert_eq!(f.unix_mode(), Some(perm), "样本 external_attr 只有权限位");
+        }
+        let (code, j) = send(
+            &app,
+            Method::POST,
+            &format!("/api/teams/{team}/skills/upload"),
+            &token,
+            multipart_file(boundary, &format!("py-{i}.zip"), &z),
+            Some(&ct),
+        )
+        .await;
+        assert_eq!(
+            code,
+            StatusCode::OK,
+            "权限位 {perm:o} Python zip 应 HTTP 200：{j}"
+        );
+        assert_eq!(j["code"], 0);
+        assert_eq!(j["data"]["slug"].as_str(), Some(slug.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn f6_oversize_under_and_over_body_limit_both_return_413_4801_json() {
+    let (st, _tenant, team) = http_api::test_support::minimal_state().await;
+    let app = http_api::build_router(st.clone());
+    let token = token_for(tester_id(&st.db).await).await;
+    let boundary = "SizeBnd";
+    let ct = format!("multipart/form-data; boundary={boundary}");
+
+    // 51 MiB：大于业务上限 50 MiB、小于路由 body limit（50+16=66 MiB）→ 业务层 413/4801
+    let zip_51m = make_stored_zip_with_size(51 * 1024 * 1024);
+    let (c1, j1) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{team}/skills/upload"),
+        &token,
+        multipart_file(boundary, "51m.zip", &zip_51m),
+        Some(&ct),
+    )
+    .await;
+    assert_eq!(
+        c1,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "51MiB 应 HTTP 413，实际 {c1} {j1}"
+    );
+    assert_eq!(j1["code"], 4801, "51MiB 应 code 4801：{j1}");
+    assert!(j1["message"].as_str().is_some_and(|m| !m.is_empty()));
+
+    // 70 MiB：顶破路由 DefaultBodyLimit（66 MiB）→ 也必须统一 413/4801 JSON 而非 400/1001 或裸 413
+    let zip_70m = make_stored_zip_with_size(70 * 1024 * 1024);
+    let (c2, j2) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{team}/skills/upload"),
+        &token,
+        multipart_file(boundary, "70m.zip", &zip_70m),
+        Some(&ct),
+    )
+    .await;
+    assert_eq!(
+        c2,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "70MiB 顶破 body limit 也应 HTTP 413，实际 {c2} {j2}"
+    );
+    assert_eq!(j2["code"], 4801, "70MiB 应 code 4801 JSON 信封：{j2}");
+
+    // 插件上传路由同样口径
+    let (c3, j3) = send(
+        &app,
+        Method::POST,
+        &format!("/api/teams/{team}/plugins/upload"),
+        &token,
+        multipart_file(boundary, "70m-p.zip", &zip_70m),
+        Some(&ct),
+    )
+    .await;
+    assert_eq!(
+        c3,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "插件 70MiB 应 HTTP 413，实际 {c3} {j3}"
+    );
+    assert_eq!(j3["code"], 4801, "插件 70MiB 应 code 4801：{j3}");
+}

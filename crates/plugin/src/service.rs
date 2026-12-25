@@ -304,9 +304,20 @@ impl PluginService {
                         "插件内技能「{slug}」与本团队内置技能同名，拒绝覆盖"
                     )));
                 }
+                // F-5 归属保护（与 MCP 非本插件不覆盖完全对齐）：凡 plugin_id 为 NULL
+                //（非插件独立技能）或不等于当前 plugin_id（属于另一插件）一律拒绝，不改写归属、不覆盖目录
+                if row.plugin_id != Some(plugin_id) {
+                    let who = match row.plugin_id {
+                        None => "非插件用户独立技能".to_string(),
+                        Some(other_pid) => format!("另一插件（plugin_id={other_pid}）"),
+                    };
+                    return Err(conflict_err(format!(
+                        "技能名「{slug}」已被非本插件资源占用（现有归属：{who}），不可覆盖（即使 replace=true 也不改其归属）"
+                    )));
+                }
                 if !input.replace {
                     return Err(conflict_err(format!(
-                        "插件内技能 slug「{slug}」在本团队已存在（同名冲突，可能来自其他插件）；如需覆盖请勾选覆盖安装（replace=true）"
+                        "插件内技能 slug「{slug}」在本团队已存在（本插件同名技能需 replace=true 覆盖）"
                     )));
                 }
                 prev_skill_rows.push(row);
@@ -391,9 +402,29 @@ impl PluginService {
             }
         }
 
-        // ===== 备份既有目录供补偿回滚（位于暂存目录内，成功结束后自动删除） =====
+        // F-4：计算本插件旧有但新包已移除的技能行（只限 plugin_id == 本插件的行，绝不碰非本插件）
+        let old_plugin_skills = db_entities::skills::Entity::find()
+            .filter(db_entities::skills::Column::PluginId.eq(plugin_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        let planned_slug_set: HashSet<&str> =
+            planned_skills.iter().map(|(_, s)| s.as_str()).collect();
+        let removed_rows: Vec<db_entities::skills::Model> = old_plugin_skills
+            .iter()
+            .filter(|r| !planned_slug_set.contains(r.slug.as_str()))
+            .cloned()
+            .collect();
+        let mut rollback_skill_rows = prev_skill_rows.clone();
+        for r in &removed_rows {
+            if !rollback_skill_rows.iter().any(|x| x.id == r.id) {
+                rollback_skill_rows.push(r.clone());
+            }
+        }
+
+        // ===== 备份既有目录供补偿回滚（含被覆盖行与被移除行，位于暂存目录内自动清理） =====
         let pkg_backup_root = stage.path().join("rollback-pkg");
-        for prev in &prev_skill_rows {
+        for prev in &rollback_skill_rows {
             let sa = self
                 .skill_admin
                 .as_ref()
@@ -434,7 +465,7 @@ impl PluginService {
             plugin_id,
             owner_user_id: input.owner_user_id,
             created_skill_ids: Vec::new(),
-            prev_skill_rows: prev_skill_rows.clone(),
+            prev_skill_rows: rollback_skill_rows.clone(),
             pkg_backup_root: pkg_backup_root.clone(),
             created_mcp_ids: Vec::new(),
             prev_mcp,
@@ -478,6 +509,25 @@ impl PluginService {
                 Err(e) => {
                     self.rollback(&plan).await;
                     return Err(e);
+                }
+            }
+        }
+
+        // F-4 执行清理新包已移除的旧归属技能：精确按行删 DB 行 + UUID 目录 + _packages 缓存；
+        // 已纳入 plan.prev_skill_rows 与备份，后续任一步失败 rollback 会把它们完整恢复。
+        for r in &removed_rows {
+            let del_res = db_entities::skills::Entity::delete_by_id(r.id)
+                .exec(self.db.conn())
+                .await;
+            match del_res {
+                Ok(_) => {
+                    if let Some(sa) = &self.skill_admin {
+                        sa.remove_skill_cache(r.team_id, r.id).await;
+                    }
+                }
+                Err(e) => {
+                    self.rollback(&plan).await;
+                    return Err(db_err(e));
                 }
             }
         }
@@ -619,24 +669,46 @@ impl PluginService {
                 if let Ok(Some(row)) = db_entities::skills::Entity::find_by_id(*id).one(conn).await
                 {
                     sa.remove_skill_cache(row.team_id, row.id).await;
-                    let _ = db_entities::skills::Entity::delete_by_id(row.id)
+                    if let Err(e) = db_entities::skills::Entity::delete_by_id(row.id)
                         .exec(conn)
-                        .await;
+                        .await
+                    {
+                        tracing::error!(skill_id = %id, error = %e, "回滚删除新建技能行失败");
+                    }
                 }
             }
-            // 2. 恢复被覆盖前技能行 + 旧包缓存 + 旧物化目录
+            // 2. 恢复被覆盖/被移除前的技能行（存在则全字段 Set 覆盖，不存在则插回原行）+ 包缓存 + 物化目录
             for prev in &plan.prev_skill_rows {
+                let am = skill_model_full_active(prev);
+                let exists = db_entities::skills::Entity::find_by_id(prev.id)
+                    .one(conn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let db_r = if exists {
+                    am.update(conn).await.map(|_| ())
+                } else {
+                    am.insert(conn).await.map(|_| ())
+                };
+                if let Err(e) = db_r {
+                    tracing::error!(skill_id = %prev.id, error = %e, "回滚恢复技能 DB 行失败");
+                }
                 let pkg_dir = sa.package_dir(prev.team_id, prev.id);
                 remove_dir_quiet(&pkg_dir);
                 let bak = plan.pkg_backup_root.join(prev.id.to_string());
-                if bak.is_dir() {
-                    let _ = archive_install::stage_dir(&bak, &pkg_dir).and_then(|s| s.commit());
+                if bak.is_dir()
+                    && let Err(e) =
+                        archive_install::stage_dir(&bak, &pkg_dir).and_then(|s| s.commit())
+                {
+                    tracing::error!(skill_id = %prev.id, error = %e, "回滚恢复包缓存目录失败");
                 }
-                let am: db_entities::skills::ActiveModel = prev.clone().into_active_model();
-                let _ = am.update(conn).await;
-                let _ = sa
+                if let Err(e) = sa
                     .restore_from_package_dir(prev.team_id, prev.id, prev.enabled, &prev.content)
-                    .await;
+                    .await
+                {
+                    tracing::error!(skill_id = %prev.id, error = %e, "回滚恢复物化目录失败");
+                }
             }
         }
         // 3. 清理新建 MCP 行 + 恢复旧 MCP 配置
@@ -669,8 +741,10 @@ impl PluginService {
         // 4. 插件 DB 行与独占存储目录
         if plan.plugin_row_written {
             if let Some(prev) = &plan.prev_plugin_row {
-                let am: store::ActiveModel = prev.clone().into_active_model();
-                let _ = am.update(conn).await;
+                let am = plugin_model_full_active(prev);
+                if let Err(e) = am.update(conn).await {
+                    tracing::error!(plugin_id = %prev.id, error = %e, "回滚恢复插件 DB 行失败");
+                }
             } else {
                 let _ = store::Entity::delete_by_id(plan.plugin_id).exec(conn).await;
             }
@@ -699,35 +773,65 @@ impl PluginService {
             .await?
             .ok_or(util::AppError::NotFound)?;
         let target_status: i16 = if enabled { 1 } else { 0 };
-        if row.status == target_status {
-            return Ok(());
+        // F-7：去掉只看 status 的早退——上次若中途失败导致 status 已是目标但子技能/MCP 未同步，
+        // 重试同目标必须继续按实际状态补齐所有子资源；子项尽力全部跑完再汇总首个错误返回，
+        // 最后统一广播失效保证工具集缓存不滞留半态。
+        let mut first_err: Option<util::AppError> = None;
+        if row.status != target_status {
+            let mut am: store::ActiveModel = row.clone().into_active_model();
+            am.status = Set(target_status);
+            am.updated_at = Set(chrono::Utc::now());
+            if let Err(e) = am.update(self.db.conn()).await {
+                return Err(db_err(e));
+            }
         }
-        let mut am: store::ActiveModel = row.clone().into_active_model();
-        am.status = Set(target_status);
-        am.updated_at = Set(chrono::Utc::now());
-        am.update(self.db.conn()).await.map_err(db_err)?;
-
         if let Some(sa) = &self.skill_admin {
-            let rows = sa.list_by_plugin(id).await?;
-            for r in rows {
-                if r.tenant_id == tenant_id && r.enabled != enabled {
-                    sa.set_enabled(tenant_id, r.id, enabled).await?;
+            match sa.list_by_plugin(id).await {
+                Ok(rows) => {
+                    for r in rows {
+                        if r.tenant_id == tenant_id
+                            && let Err(e) = sa.set_enabled(tenant_id, r.id, enabled).await
+                            && first_err.is_none()
+                        {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
         if let Some(mcp_svc) = &self.mcp_admin {
-            let mcps = db_entities::mcp_servers::Entity::find()
+            let mcps_res = db_entities::mcp_servers::Entity::find()
                 .filter(db_entities::mcp_servers::Column::PluginId.eq(id))
                 .all(self.db.conn())
-                .await
-                .map_err(db_err)?;
-            for m in mcps {
-                if m.tenant_id == tenant_id && m.enabled != enabled {
-                    mcp_svc.set_enabled(tenant_id, m.id, enabled).await?;
+                .await;
+            match mcps_res {
+                Ok(mcps) => {
+                    for m in mcps {
+                        if m.tenant_id == tenant_id
+                            && m.enabled != enabled
+                            && let Err(e) = mcp_svc.set_enabled(tenant_id, m.id, enabled).await
+                            && first_err.is_none()
+                        {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(db_err(e));
+                    }
                 }
             }
         }
         self.publish_toolset_invalidation().await;
+        if let Some(e) = first_err {
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -770,5 +874,50 @@ impl PluginService {
             .map_err(|e| util::AppError::Internal(format!("清理插件目录任务失败：{e}")))?;
         self.publish_toolset_invalidation().await;
         Ok(())
+    }
+}
+
+/// 技能 Model → 全字段 `Set` ActiveModel（避免 IntoActiveModel 全 Unchanged 不更新列）。
+fn skill_model_full_active(m: &db_entities::skills::Model) -> db_entities::skills::ActiveModel {
+    db_entities::skills::ActiveModel {
+        id: Set(m.id),
+        tenant_id: Set(m.tenant_id),
+        slug: Set(m.slug.clone()),
+        display_name: Set(m.display_name.clone()),
+        version: Set(m.version.clone()),
+        description: Set(m.description.clone()),
+        tags: Set(m.tags.clone()),
+        allowed_tools: Set(m.allowed_tools.clone()),
+        refs: Set(m.refs.clone()),
+        trigger_only: Set(m.trigger_only),
+        content: Set(m.content.clone()),
+        builtin: Set(m.builtin),
+        enabled: Set(m.enabled),
+        plugin_id: Set(m.plugin_id),
+        team_id: Set(m.team_id),
+        visibility: Set(m.visibility),
+        owner_user_id: Set(m.owner_user_id),
+        created_at: Set(m.created_at),
+        updated_at: Set(chrono::Utc::now()),
+    }
+}
+
+/// 插件 Model → 全字段 `Set` ActiveModel（回滚恢复用）。
+fn plugin_model_full_active(m: &store::Model) -> store::ActiveModel {
+    store::ActiveModel {
+        id: Set(m.id),
+        team_id: Set(m.team_id),
+        name: Set(m.name.clone()),
+        version: Set(m.version.clone()),
+        display_name: Set(m.display_name.clone()),
+        description: Set(m.description.clone()),
+        source_format: Set(m.source_format.clone()),
+        status: Set(m.status),
+        owner_user_id: Set(m.owner_user_id),
+        has_mcp: Set(m.has_mcp),
+        manifest_digest: Set(m.manifest_digest.clone()),
+        manifest_json: Set(m.manifest_json.clone()),
+        installed_at: Set(m.installed_at),
+        updated_at: Set(chrono::Utc::now()),
     }
 }

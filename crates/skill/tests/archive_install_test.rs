@@ -674,3 +674,338 @@ async fn live_server_materialize_tree_skilltoolset_probe() {
         "load_skill_resource 读到的内容应与包内文件一致"
     );
 }
+
+async fn call_skill_tool(
+    ts: &Arc<dyn adk_core::Toolset>,
+    ctx: &Arc<FakeCtx>,
+    name: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let tools = ts.tools(ctx.clone()).await.map_err(|e| e.to_string())?;
+    let tool = tools
+        .iter()
+        .find(|t| t.name() == name)
+        .cloned()
+        .ok_or_else(|| format!("工具 {name} 不在工具面"))?;
+    tool.execute(ctx.clone(), args)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn list_skill_names(out: &serde_json::Value) -> Vec<String> {
+    let arr = out
+        .as_array()
+        .unwrap_or_else(|| panic!("list_skills 应返回数组：{out}"));
+    let mut names: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v["name"].as_str().map(str::to_string))
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn f1_replace_swaps_outside_team_dir_and_load_skill_reads_new_body() {
+    let (svc, _db, root, tenant, team, owner) = setup(SkillSection::default()).await;
+    let mat_root = root.path().join("materialize");
+    let team_dir = mat_root.join(team.to_string());
+
+    let v1_a = md("alpha-keep", "甲技能", "ALPHA-BODY");
+    let v1_b = md("bravo-pack", "乙技能", "STALE-OLD-BRAVO-BODY");
+    svc.install_archive(archive_input(
+        tenant,
+        team,
+        owner,
+        "a.zip",
+        make_zip(&[("SKILL.md", v1_a.as_bytes())]),
+        false,
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("装 alpha: {e}"));
+    let dto_b1 = svc
+        .install_archive(archive_input(
+            tenant,
+            team,
+            owner,
+            "b.zip",
+            make_zip(&[
+                ("bravo/SKILL.md", v1_b.as_bytes()),
+                ("bravo/references/ref.md", b"REF-V1"),
+            ]),
+            false,
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("装 bravo v1: {e}"));
+
+    // 手工在 team_dir 放模拟残留 .old-/.tmp- 与平铺 .md（模拟历史版本遗留）：索引白名单必须全部无视
+    let dot_old = team_dir.join(".old-bravo-decoy");
+    std::fs::create_dir_all(&dot_old).unwrap_or_else(|e| panic!("mkdir decoy: {e}"));
+    std::fs::write(
+        dot_old.join("SKILL.md"),
+        md("bravo-pack", "旧备份诱饵", "DECOY-OLD-DIR-BODY"),
+    )
+    .unwrap_or_else(|e| panic!("write decoy: {e}"));
+    let dot_tmp = team_dir.join(".tmp-bravo-decoy");
+    std::fs::create_dir_all(&dot_tmp).unwrap_or_else(|e| panic!("mkdir tmp decoy: {e}"));
+    std::fs::write(
+        dot_tmp.join("SKILL.md"),
+        md("ghost-tmp-orphan", "幽灵技能", "GHOST"),
+    )
+    .unwrap_or_else(|e| panic!("write tmp decoy: {e}"));
+    std::fs::write(
+        team_dir.join("legacy-flat.md"),
+        md("flat-ghost", "平铺诱饵", "FLAT"),
+    )
+    .unwrap_or_else(|e| panic!("write flat decoy: {e}"));
+
+    let ts_before = build_skill_toolset(
+        &mat_root,
+        team,
+        snapshot_registry(),
+        &SkillSection::default(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("toolset: {e}"))
+    .unwrap_or_else(|| panic!("Some toolset"));
+    let ctx = Arc::new(FakeCtx::new());
+    let names = list_skill_names(
+        &call_skill_tool(&ts_before, &ctx, "list_skills", serde_json::json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("list_skills: {e}")),
+    );
+    assert_eq!(
+        names,
+        vec!["alpha-keep".to_string(), "bravo-pack".to_string()],
+        ".old/.tmp/平铺诱饵不得进 list_skills"
+    );
+    let loaded_old = call_skill_tool(
+        &ts_before,
+        &ctx,
+        "load_skill",
+        serde_json::json!({ "skill_name": "bravo-pack" }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("load_skill: {e}"));
+    assert!(
+        loaded_old["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("STALE-OLD-BRAVO-BODY"),
+        "load_skill 不得命中 .old- 正文"
+    );
+
+    // reconcile 清掉模拟残留并启动对账；swap_root 也清扫干净
+    svc.reconcile()
+        .await
+        .unwrap_or_else(|e| panic!("reconcile: {e}"));
+    assert!(
+        !dot_old.exists() && !dot_tmp.exists(),
+        "reconcile 清除 .old/.tmp 残留目录"
+    );
+
+    // 执行 replace=true 覆盖更新 bravo-pack → 新版正文
+    let v2_b = md("bravo-pack", "乙技能", "LIVE-BRAVO-NEW-V2");
+    let dto_b2 = svc
+        .install_archive(archive_input(
+            tenant,
+            team,
+            owner,
+            "b2.zip",
+            make_zip(&[
+                ("SKILL.md", v2_b.as_bytes()),
+                ("references/ref.md", b"REF-V2"),
+            ]),
+            true,
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("replace bravo v2: {e}"));
+    assert_eq!(dto_b2.id, dto_b1.id, "replace 保持行 id");
+
+    // team_dir 直接子项只含规范 UUID 目录（无任何 .tmp-/.old-/.md/点目录残留）
+    let entries: Vec<String> = std::fs::read_dir(&team_dir)
+        .unwrap_or_else(|e| panic!("read team_dir: {e}"))
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        2,
+        "team_dir 只含 2 个启用 UUID 目录，实际 {entries:?}"
+    );
+    for name in &entries {
+        assert!(
+            Uuid::parse_str(name).is_ok(),
+            "team_dir 子项必须是 UUID 目录：{name}"
+        );
+    }
+    // 独立 swap_root 也已清干净（无 staging-*/backup-* 残留）
+    if svc.swap_root().is_dir() {
+        assert_eq!(
+            std::fs::read_dir(svc.swap_root())
+                .map(|r| r.count())
+                .unwrap_or(0),
+            0,
+            "swap_root 无残留"
+        );
+    }
+
+    // F-1 核心断言：覆盖后 load_skill 读到新版正文，load_skill_resource 读到新版资源
+    let ts_after = build_skill_toolset(
+        &mat_root,
+        team,
+        snapshot_registry(),
+        &SkillSection::default(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("toolset after: {e}"))
+    .unwrap_or_else(|| panic!("Some toolset after"));
+    let ctx2 = Arc::new(FakeCtx::new());
+    let loaded_new = call_skill_tool(
+        &ts_after,
+        &ctx2,
+        "load_skill",
+        serde_json::json!({ "skill_name": "bravo-pack" }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("load_skill v2: {e}"));
+    let instr = loaded_new["instructions"].as_str().unwrap_or_default();
+    assert!(
+        instr.contains("LIVE-BRAVO-NEW-V2"),
+        "更新后 load_skill 须读到新版正文，实际 {instr}"
+    );
+    assert!(
+        !instr.contains("STALE-OLD-BRAVO-BODY"),
+        "更新后不得含旧版正文"
+    );
+    let names_after = list_skill_names(
+        &call_skill_tool(&ts_after, &ctx2, "list_skills", serde_json::json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("list_skills after: {e}")),
+    );
+    assert_eq!(names_after.len(), 2, "list_skills 计数与 DB 启用行数一致");
+}
+
+#[tokio::test]
+async fn f2_assets_frontmatter_md_not_in_list_skills_but_loadable_as_resource() {
+    let (svc, _db, root, tenant, team, owner) = setup(SkillSection::default()).await;
+    let mat_root = root.path().join("materialize");
+    let main_md = md("f2-main-skill", "主技能", "主技能指令正文");
+    let asset_doc = "---\nname: asset-ghost-frontmatter\ndescription: 资产文档带 frontmatter\n---\n\n资产文档正文 ORIGINAL-ASSET-DOC\n";
+    let ghost_nested_md = md("nested-ghost-skill", "内嵌技能诱饵", "nested body");
+    let z = make_zip(&[
+        ("f2-pkg/SKILL.md", main_md.as_bytes()),
+        ("f2-pkg/assets/doc.md", asset_doc.as_bytes()),
+        (
+            "f2-pkg/skills/nested-ghost/SKILL.md",
+            ghost_nested_md.as_bytes(),
+        ),
+        ("f2-pkg/references/ref.md", b"REF-DOC-OK"),
+    ]);
+    let dto = svc
+        .install_archive(archive_input(tenant, team, owner, "f2.zip", z, false))
+        .await
+        .unwrap_or_else(|e| panic!("F-2 安装: {e:?}"));
+    assert_eq!(
+        svc.list(team).await.unwrap_or_default().len(),
+        1,
+        "DB 只有 1 行技能"
+    );
+    // 磁盘资源文件未被删除
+    let sid = Uuid::parse_str(&dto.id).unwrap_or_else(|e| panic!("uuid: {e}"));
+    assert!(
+        svc.materialized_path(team, sid)
+            .parent()
+            .is_some_and(|d| d.join("assets/doc.md").is_file())
+    );
+
+    // 文件系统白名单与生产 DB 启用白名单两种入口都验证
+    let enabled_ids = svc
+        .enabled_skill_ids(team)
+        .await
+        .unwrap_or_else(|e| panic!("enabled ids: {e}"));
+    for ts_opt in [
+        build_skill_toolset(
+            &mat_root,
+            team,
+            snapshot_registry(),
+            &SkillSection::default(),
+        )
+        .await,
+        skill::build_skill_toolset_with_enabled(
+            &mat_root,
+            team,
+            &enabled_ids,
+            snapshot_registry(),
+            &SkillSection::default(),
+        )
+        .await,
+    ] {
+        let ts = ts_opt
+            .unwrap_or_else(|e| panic!("toolset build: {e}"))
+            .unwrap_or_else(|| panic!("Some toolset"));
+        let ctx = Arc::new(FakeCtx::new());
+        let out = call_skill_tool(&ts, &ctx, "list_skills", serde_json::json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("list_skills: {e}"));
+        let names = list_skill_names(&out);
+        assert_eq!(
+            names,
+            vec!["f2-main-skill".to_string()],
+            "assets/*.md 与嵌套 SKILL.md 不得成幽灵技能"
+        );
+        assert_eq!(
+            names.len(),
+            enabled_ids.len(),
+            "list_skills 计数与 DB 启用技能数一致"
+        );
+        // 先 load_skill 激活并把 state_delta 灌入新 ctx，再调 load_skill_resource（ActivatedOnly 规则）
+        let _ = call_skill_tool(
+            &ts,
+            &ctx,
+            "load_skill",
+            serde_json::json!({ "skill_name": "f2-main-skill" }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("load_skill 主技能: {e}"));
+        let key = adk_skill::SkillToolset::activation_state_key(FAKE_AGENT);
+        let act = ctx
+            .delta()
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| panic!("激活 state_delta 缺键"));
+        let ctx_act = Arc::new(FakeCtx::with_state(key, act));
+        let res = call_skill_tool(
+            &ts,
+            &ctx_act,
+            "load_skill_resource",
+            serde_json::json!({ "skill_name": "f2-main-skill", "file_path": "assets/doc.md" }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("load_skill_resource assets/doc.md: {e}"));
+        assert_eq!(
+            res["content"].as_str(),
+            Some(asset_doc),
+            "assets/doc.md 内容原样可读"
+        );
+        // 幽灵技能不能通过 load_skill 激活
+        let ghost = call_skill_tool(
+            &ts,
+            &ctx,
+            "load_skill",
+            serde_json::json!({ "skill_name": "asset-ghost-frontmatter" }),
+        )
+        .await;
+        assert!(
+            ghost.is_err(),
+            "未入索引的 assets 幽灵名不可被 load_skill 加载"
+        );
+        let ghost2 = call_skill_tool(
+            &ts,
+            &ctx,
+            "load_skill",
+            serde_json::json!({ "skill_name": "nested-ghost-skill" }),
+        )
+        .await;
+        assert!(ghost2.is_err(), "嵌套子目录幽灵名不可被 load_skill 加载");
+    }
+}

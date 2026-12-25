@@ -2561,14 +2561,22 @@ impl agent::ToolsetSource for TeamToolsetSource {
             }
         }
         if let Some(skill_asm) = &self.skill {
-            match skill::build_skill_toolset(
-                &skill_asm.materialize_root,
-                team_id,
-                skill_asm.registry.clone(),
-                &skill_asm.section,
-            )
-            .await
-            {
+            // DB 启用行 UUID 白名单 + 精确 SKILL.md canonical 路径白名单双过滤：
+            // 孤儿/残留目录、.tmp/.old、assets/*.md 均不进索引，list_skills 与 DB 启用一致
+            let toolset_res = match skill_asm.admin.enabled_skill_ids(team_id).await {
+                Ok(ids) => {
+                    skill::build_skill_toolset_with_enabled(
+                        &skill_asm.materialize_root,
+                        team_id,
+                        &ids,
+                        skill_asm.registry.clone(),
+                        &skill_asm.section,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            match toolset_res {
                 Ok(Some(toolset)) => {
                     skill_prompt_chars = skill::build_skill_system_instruction(
                         None,

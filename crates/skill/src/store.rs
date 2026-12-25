@@ -126,3 +126,17 @@ pub(super) async fn find_by_plugin(
         .await
         .map_err(db_err)
 }
+
+/// 查询团队内启用行 UUID 集合（运行时 SkillIndex 的 DB 启用白名单）。
+pub(super) async fn list_enabled_ids(
+    db: &db_core::Database,
+    team_id: Uuid,
+) -> AppResult<std::collections::HashSet<Uuid>> {
+    let rows = db_entities::skills::Entity::find()
+        .filter(db_entities::skills::Column::TeamId.eq(team_id))
+        .filter(db_entities::skills::Column::Enabled.eq(true))
+        .all(db.conn())
+        .await
+        .map_err(db_err)?;
+    Ok(rows.into_iter().map(|m| m.id).collect())
+}

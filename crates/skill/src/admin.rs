@@ -22,9 +22,10 @@
 //! 禁用/删除方向：先动 DB 行后删目录，残留孤儿由 `reconcile` 按 DB 权威收敛。
 
 use archive_install::{
-    ArchiveLimits, conflict_err, extract_archive, invalid_err, remove_dir_quiet, stage_dir,
+    ArchiveLimits, conflict_err, extract_archive, invalid_err, remove_dir_quiet, stage_dir_in,
+    sweep_swap_root,
 };
-use sea_orm::Set;
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -37,6 +38,8 @@ use util::{AppError, AppResult};
 const SKILL_MD_FILENAME: &str = "SKILL.md";
 /// 包缓存根目录名（下划线前缀非 UUID，与团队 UUID 目录天然隔离）。
 const PACKAGE_CACHE_DIRNAME: &str = "_packages";
+/// 独立换入暂存/旧备份根（位于 materialize_root 下、任何 team_dir 之外）。
+const SWAP_DIRNAME: &str = ".staging";
 
 /// create 输入（slug/全文/启用态；builtin 不暴露——内置数据 V1 无播种面）。
 #[derive(Debug, Clone)]
@@ -245,6 +248,20 @@ impl SkillAdminService {
             .join(PACKAGE_CACHE_DIRNAME)
             .join(team_id.to_string())
             .join(skill_id.to_string())
+    }
+
+    /// 换入暂存/备份专用根 `{materialize_root}/.staging`（绝不落在 `{team_id}` 目录树内，
+    /// 且 reconcile 启动时全量清扫其中残留的 staging-*/backup-* 项）。
+    pub fn swap_root(&self) -> PathBuf {
+        self.materialize_root.join(SWAP_DIRNAME)
+    }
+
+    /// 团队内 DB 启用行 UUID 集合（供运行时 SkillIndex DB 启用白名单）。
+    pub async fn enabled_skill_ids(
+        &self,
+        team_id: Uuid,
+    ) -> AppResult<std::collections::HashSet<Uuid>> {
+        store::list_enabled_ids(&self.db, team_id).await
     }
 
     fn legacy_flat_path(&self, team_id: Uuid, slug: &str) -> PathBuf {
@@ -478,18 +495,28 @@ impl SkillAdminService {
                 "内置 skill 禁止禁用（builtin 保护）".into(),
             ));
         }
-        if m.enabled == enabled {
+        let team_id = m.team_id;
+        // F-7 自愈：仅当 DB 标志与磁盘物化状态一致才早退；若上次中途失败或磁盘缺失/残留，
+        // 即使目标状态相同也继续执行补齐收敛，保证失败后重试同目标可成功收敛。
+        let dir_ok = if enabled {
+            self.materialized_path(team_id, id).is_file()
+        } else {
+            !self.materialized_dir(team_id, id).exists()
+        };
+        if m.enabled == enabled && dir_ok {
             return Ok(());
         }
-        let team_id = m.team_id;
         if enabled {
             self.materialize_from_package(team_id, id, &m.content)
                 .await?;
+            let was_enabled = m.enabled;
             let mut am = sea_orm::IntoActiveModel::into_active_model(m);
             am.enabled = Set(true);
             am.updated_at = Set(chrono::Utc::now());
             if let Err(e) = store::update(&self.db, am).await {
-                self.remove_materialized_dir(team_id, id).await;
+                if !was_enabled {
+                    self.remove_materialized_dir(team_id, id).await;
+                }
                 return Err(e);
             }
         } else {
@@ -608,6 +635,16 @@ impl SkillAdminService {
                     "内置 skill（{slug}）禁止被上传包覆盖"
                 )));
             }
+            // 归属一致性硬边界：非插件技能只能被非插件上传覆盖，插件技能只能被同 plugin_id 覆盖
+            if m.plugin_id != args.plugin_id {
+                let cur_desc = m
+                    .plugin_id
+                    .map(|u| format!("插件 {u}"))
+                    .unwrap_or_else(|| "非插件独立资源".to_string());
+                return Err(conflict_err(format!(
+                    "技能名「{slug}」已被非本插件资源占用（现有归属：{cur_desc}），不可覆盖（即使 replace=true 也不改其归属）"
+                )));
+            }
             if !args.replace {
                 return Err(conflict_err(format!(
                     "slug「{slug}」在本团队已存在（同名冲突），如需覆盖请勾选覆盖安装（replace=true）"
@@ -643,7 +680,8 @@ impl SkillAdminService {
         let mat_target = self.materialized_dir(args.team_id, id);
         let team_dir = self.team_dir(args.team_id);
         tokio::fs::create_dir_all(&team_dir).await.map_err(io_err)?;
-        let team_dir_clone = self.materialize_root.clone();
+        let swap_root = self.swap_root();
+        let swap_root_c = swap_root.clone();
         let backup_stage = tempfile::Builder::new()
             .prefix(".skill-backup-")
             .tempdir_in(&self.materialize_root)
@@ -657,34 +695,41 @@ impl SkillAdminService {
         let old_pkg_bak_c = old_pkg_bak.clone();
         let old_mat_bak_c = old_mat_bak.clone();
 
-        let staged = tokio::task::spawn_blocking(move || -> AppResult<(archive_install::StagedDir, Option<archive_install::StagedDir>)> {
+        // 暂存副本与旧备份全部放入 materialize_root/.staging（team_dir 之外），
+        // 团队目录内只会在 commit rename 时原子出现 {skill_uuid}/ 最终目录
+        let (pkg_st, mat_st) = tokio::task::spawn_blocking(move || -> AppResult<(
+            archive_install::StagedDir,
+            Option<archive_install::StagedDir>,
+        )> {
             if had_pkg {
                 archive_install::copy_dir_all(&pkg_target, &old_pkg_bak_c)?;
             }
             if had_mat {
                 archive_install::copy_dir_all(&mat_target, &old_mat_bak_c)?;
             }
-            // 先在隔离临时目录归一包副本（写标准名 SKILL.md 原文、去同名异大小写重复文件）
+            std::fs::create_dir_all(&swap_root_c).map_err(io_err)?;
             let work = tempfile::Builder::new()
-                .prefix(".skill-norm-")
-                .tempdir_in(&team_dir_clone)
-                .map_err(io_err)?; // 目标同卷且在团队根之外，避免自复制
+                .prefix("staging-norm-")
+                .tempdir_in(&swap_root_c)
+                .map_err(io_err)?;
             let norm = work.path().join("skill");
             archive_install::copy_dir_all(&root_dir, &norm)?;
             if let Ok(rd) = std::fs::read_dir(&norm) {
                 for e in rd.filter_map(Result::ok) {
-                    if e.file_name().to_string_lossy().eq_ignore_ascii_case(SKILL_MD_FILENAME)
+                    if e.file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(SKILL_MD_FILENAME)
                         && e.path().is_file()
                     {
-                        let _ = std::fs::remove_file(e.path());
+                        std::fs::remove_file(e.path()).map_err(io_err)?;
                     }
                 }
             }
             std::fs::write(norm.join(SKILL_MD_FILENAME), content_for_stage.as_bytes())
-                .map_err(|e| AppError::Internal(format!("写入暂存 SKILL.md 失败：{e}")))?;
-            let pkg_st = stage_dir(&norm, &pkg_target)?;
+                .map_err(io_err)?;
+            let pkg_st = stage_dir_in(&swap_root_c, &norm, &pkg_target)?;
             let mat_st = if enabled {
-                Some(stage_dir(&norm, &mat_target)?)
+                Some(stage_dir_in(&swap_root_c, &norm, &mat_target)?)
             } else {
                 None
             };
@@ -693,15 +738,6 @@ impl SkillAdminService {
         })
         .await
         .map_err(|e| AppError::Internal(format!("技能包暂存任务失败：{e}")))??;
-        let (pkg_st, mat_st) = staged;
-        // commit 原子换入（rename 同卷原子，StagedDir 失败自带回滚）
-        pkg_st.commit()?;
-        if let Some(ms) = mat_st {
-            ms.commit()?;
-        }
-        if !enabled {
-            self.remove_materialized_dir(args.team_id, id).await;
-        }
 
         let mut am = self.build_active_model(SkillModelParts {
             id,
@@ -718,40 +754,126 @@ impl SkillAdminService {
             created_at,
         });
         store::apply_parsed(&mut am, &parsed);
-        let saved: AppResult<db_entities::skills::Model> = if existing.is_some() {
-            store::update(&self.db, am).await
-        } else {
-            store::insert(&self.db, am).await
-        };
-        match saved {
+
+        // 统一事务段：目录换入与 DB 写任一步失败都进入同一补偿回滚（不留半换新包缓存半旧行）
+        let exec_result: AppResult<db_entities::skills::Model> = async {
+            pkg_st.commit()?;
+            if let Some(ms) = mat_st {
+                ms.commit()?;
+            }
+            if !enabled {
+                self.remove_materialized_dir(args.team_id, id).await;
+            }
+            if existing.is_some() {
+                store::update(&self.db, am).await
+            } else {
+                store::insert(&self.db, am).await
+            }
+        }
+        .await;
+
+        match exec_result {
             Ok(model) => {
                 let legacy = self.legacy_flat_path(args.team_id, &slug);
-                let _ = tokio::fs::remove_file(legacy).await;
+                if let Err(e) = tokio::fs::remove_file(&legacy).await
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(path = %legacy.display(), error = %e, "旧平铺 .md 清理失败（reconcile 兜底）");
+                }
                 if args.publish {
                     self.publish_invalidation();
                 }
                 Ok(to_dto(model))
             }
             Err(e) => {
-                // DB 失败互补回滚：恢复旧包目录与旧物化目录（新建则整目录清除）
-                let pkg_t = self.package_dir(args.team_id, id);
-                let mat_t = self.materialized_dir(args.team_id, id);
-                let _ = tokio::fs::remove_dir_all(&pkg_t).await;
-                let _ = tokio::fs::remove_dir_all(&mat_t).await;
-                if had_pkg && old_pkg_bak.is_dir() {
-                    let _ =
-                        archive_install::stage_dir(&old_pkg_bak, &pkg_t).and_then(|s| s.commit());
-                }
-                if had_mat && old_mat_bak.is_dir() {
-                    let _ =
-                        archive_install::stage_dir(&old_mat_bak, &mat_t).and_then(|s| s.commit());
-                } else if let Some(prev) = &existing
-                    && prev.enabled
-                {
-                    let _ = self.write_file(args.team_id, id, &prev.content).await;
-                }
+                self.rollback_install(InstallRollback {
+                    id,
+                    team_id: args.team_id,
+                    old_pkg_bak: &old_pkg_bak,
+                    old_mat_bak: &old_mat_bak,
+                    had_pkg,
+                    had_mat,
+                    prev_row: &existing,
+                    swap_root: &swap_root,
+                })
+                .await;
                 Err(e)
             }
+        }
+    }
+
+    /// 安装/换入失败的补偿回滚：DB 行恢复原状 + 包缓存与 UUID 物化目录恢复旧版，
+    /// 所有恢复动作失败均 WARN/ERROR 留痕（启动 reconcile 按 DB 权威二次收敛），不静默吞错。
+    async fn rollback_install(&self, rb: InstallRollback<'_>) {
+        let InstallRollback {
+            id,
+            team_id,
+            old_pkg_bak,
+            old_mat_bak,
+            had_pkg,
+            had_mat,
+            prev_row,
+            swap_root,
+        } = rb;
+        let db_conn = self.db.conn();
+        match prev_row {
+            Some(prev) => match store::find_by_id(&self.db, prev.tenant_id, id).await {
+                Ok(Some(_)) => {
+                    let am = model_to_full_active(prev);
+                    if let Err(re) = am.update(db_conn).await {
+                        tracing::error!(skill_id = %id, error = %re, "回滚恢复旧技能 DB 行失败");
+                    }
+                }
+                Ok(None) => {
+                    let am = model_to_full_active(prev);
+                    if let Err(re) = am.insert(db_conn).await {
+                        tracing::error!(skill_id = %id, error = %re, "回滚重新插入旧技能 DB 行失败");
+                    }
+                }
+                Err(re) => tracing::error!(skill_id = %id, error = %re, "回滚查询技能 DB 行失败"),
+            },
+            None => {
+                if let Err(re) = db_entities::skills::Entity::delete_by_id(id)
+                    .exec(db_conn)
+                    .await
+                {
+                    tracing::error!(skill_id = %id, error = %re, "回滚删除新建技能行失败");
+                }
+            }
+        }
+
+        let pkg_t = self.package_dir(team_id, id);
+        let mat_t = self.materialized_dir(team_id, id);
+        let old_pkg_c = old_pkg_bak.to_path_buf();
+        let old_mat_c = old_mat_bak.to_path_buf();
+        let swap_c = swap_root.to_path_buf();
+        let r = tokio::task::spawn_blocking(move || -> AppResult<()> {
+            if had_pkg && old_pkg_c.is_dir() {
+                stage_dir_in(&swap_c, &old_pkg_c, &pkg_t).and_then(|s| s.commit())?;
+            } else {
+                remove_dir_quiet(&pkg_t);
+            }
+            if had_mat && old_mat_c.is_dir() {
+                stage_dir_in(&swap_c, &old_mat_c, &mat_t).and_then(|s| s.commit())?;
+            } else {
+                remove_dir_quiet(&mat_t);
+            }
+            Ok(())
+        })
+        .await;
+        match r {
+            Ok(Ok(())) => {}
+            Ok(Err(re)) => {
+                tracing::error!(skill_id = %id, error = %re, "安装失败回滚物化目录恢复失败（reconcile 兜底）")
+            }
+            Err(re) => {
+                tracing::error!(skill_id = %id, error = %re, "安装失败回滚任务异常（reconcile 兜底）")
+            }
+        }
+        if let Err(re) = tokio::fs::remove_dir_all(old_pkg_bak).await
+            && re.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %re, "回滚临时备份清理失败");
         }
     }
 
@@ -867,9 +989,12 @@ impl SkillAdminService {
         if pkg.is_dir() {
             self.write_package_md(team_id, skill_id, content).await?;
             let dest = self.materialized_dir(team_id, skill_id);
-            tokio::task::spawn_blocking(move || stage_dir(&pkg, &dest).and_then(|s| s.commit()))
-                .await
-                .map_err(|e| AppError::Internal(format!("物化恢复任务失败：{e}")))??;
+            let swap_root = self.swap_root();
+            tokio::task::spawn_blocking(move || {
+                stage_dir_in(&swap_root, &pkg, &dest).and_then(|s| s.commit())
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("物化恢复任务失败：{e}")))??;
         }
         // 始终校准 SKILL.md 正文与 DB content 一致
         self.write_file(team_id, skill_id, content).await
@@ -946,8 +1071,27 @@ impl SkillAdminService {
                 }
             }
         }
+        // 3) 独立换入暂存根清扫：启动清理所有残留 staging-*/backup-*（防中断残留）
+        let swap_root = self.swap_root();
+        let cleaned = tokio::task::spawn_blocking(move || sweep_swap_root(&swap_root))
+            .await
+            .map_err(|e| AppError::Internal(format!("清理换入暂存根任务失败：{e}")))?;
+        if cleaned > 0 {
+            tracing::info!(count = cleaned, "启动对账已清理换入暂存根历史残留");
+        }
         Ok(())
     }
+}
+
+struct InstallRollback<'a> {
+    id: Uuid,
+    team_id: Uuid,
+    old_pkg_bak: &'a Path,
+    old_mat_bak: &'a Path,
+    had_pkg: bool,
+    had_mat: bool,
+    prev_row: &'a Option<db_entities::skills::Model>,
+    swap_root: &'a Path,
 }
 
 struct SkillModelParts {
@@ -963,4 +1107,29 @@ struct SkillModelParts {
     builtin: bool,
     visibility: i16,
     created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// 完整字段 `Set` 的 ActiveModel（`IntoActiveModel` 默认全 `Unchanged` 不可直接用于回滚覆盖写）。
+fn model_to_full_active(m: &db_entities::skills::Model) -> db_entities::skills::ActiveModel {
+    db_entities::skills::ActiveModel {
+        id: Set(m.id),
+        tenant_id: Set(m.tenant_id),
+        slug: Set(m.slug.clone()),
+        display_name: Set(m.display_name.clone()),
+        version: Set(m.version.clone()),
+        description: Set(m.description.clone()),
+        tags: Set(m.tags.clone()),
+        allowed_tools: Set(m.allowed_tools.clone()),
+        refs: Set(m.refs.clone()),
+        trigger_only: Set(m.trigger_only),
+        content: Set(m.content.clone()),
+        builtin: Set(m.builtin),
+        enabled: Set(m.enabled),
+        plugin_id: Set(m.plugin_id),
+        team_id: Set(m.team_id),
+        visibility: Set(m.visibility),
+        owner_user_id: Set(m.owner_user_id),
+        created_at: Set(m.created_at),
+        updated_at: Set(chrono::Utc::now()),
+    }
 }

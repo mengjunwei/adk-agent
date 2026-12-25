@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use plugin::{PluginArchiveInput, PluginService};
-use sea_orm::EntityTrait;
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use skill::{SkillAdminService, SkillSection};
 use util::{AppError, ErrorCode};
 use uuid::Uuid;
@@ -342,7 +342,7 @@ async fn plugin_install_skills_mcps_runtime_toggle_and_hard_uninstall_clean() {
 }
 
 #[tokio::test]
-async fn cross_plugin_same_slug_conflict_then_replace_and_exact_uninstall() {
+async fn cross_plugin_same_slug_conflict_and_cross_replace_rejected() {
     let env = setup().await;
     let pkg_a = make_zip(&[
         (
@@ -372,7 +372,7 @@ async fn cross_plugin_same_slug_conflict_then_replace_and_exact_uninstall() {
             .unwrap_or_default(),
     )
     .unwrap_or(Uuid::nil());
-    let shared_id_before = Uuid::parse_str(
+    let shared_id = Uuid::parse_str(
         &out_a
             .skills
             .iter()
@@ -382,8 +382,26 @@ async fn cross_plugin_same_slug_conflict_then_replace_and_exact_uninstall() {
     )
     .unwrap_or(Uuid::nil());
 
-    // 插件 B 携带同名技能且 replace=false → 冲突整包拒装，A 原封不动
-    let pkg_b = make_zip(&[
+    // 非 replace 撞 A 的同名技能 → 冲突
+    let pkg_b_nonrep = make_zip(&[
+        (
+            "plugin.json",
+            serde_json::json!({"name":"plug-b"}).to_string().as_bytes(),
+        ),
+        (
+            "skills/shared-tool/SKILL.md",
+            md("shared-tool", "B 版技能正文").as_bytes(),
+        ),
+    ]);
+    let err = must_err(
+        env.plugin_svc
+            .install_archive(env.input("b.zip", pkg_b_nonrep, false, false))
+            .await,
+    );
+    assert!(matches!(err, AppError::Org(c, _) if c == ErrorCode::ARCHIVE_CONFLICT));
+
+    // F-5：即便 replace=true，插件 B 也不得覆盖/吞并插件 A 的技能（含 b-new 也不得半装）
+    let pkg_b_rep = make_zip(&[
         (
             "plugin.json",
             serde_json::json!({"name":"plug-b"}).to_string().as_bytes(),
@@ -397,60 +415,57 @@ async fn cross_plugin_same_slug_conflict_then_replace_and_exact_uninstall() {
             md("b-new", "B 的新技能").as_bytes(),
         ),
     ]);
-    let err = must_err(
+    let err2 = must_err(
         env.plugin_svc
-            .install_archive(env.input("b.zip", pkg_b.clone(), false, false))
+            .install_archive(env.input("b.zip", pkg_b_rep, true, false))
             .await,
     );
-    assert!(matches!(err, AppError::Org(c, _) if c == ErrorCode::ARCHIVE_CONFLICT));
-    assert_eq!(env.db_counts().await, (1, 2, 0), "B 未插任何行，A 两行不动");
-    assert!(!env.plugins_root.join("b.zip").exists());
-    let b_plugins = db_entities::plugins::Entity::find()
-        .all(env.db.conn())
-        .await
-        .unwrap_or_default();
-    assert_eq!(b_plugins.len(), 1);
-    assert_eq!(b_plugins[0].id, out_a.id);
-    // A 的物化内容未被污染，且 b-new 未安装
-    let shared_mat_dir = env
-        .mat_root
-        .join(env.team.to_string())
-        .join(shared_id_before.to_string());
     assert!(
-        std::fs::read_to_string(shared_mat_dir.join("SKILL.md"))
-            .unwrap_or_default()
-            .contains("A 版技能正文")
+        matches!(err2, AppError::Org(c, ref m) if c == ErrorCode::ARCHIVE_CONFLICT && m.contains("非本插件")),
+        "F-5 跨插件覆盖应报非本插件冲突：{err2}"
     );
+    assert_eq!(
+        env.db_counts().await,
+        (1, 2, 0),
+        "B 任何行都不落库，A 两行不动"
+    );
+    let shared_row = db_entities::skills::Entity::find_by_id(shared_id)
+        .one(env.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("shared-tool 行仍在"));
+    assert_eq!(
+        shared_row.plugin_id,
+        Some(out_a.id),
+        "plugin_id 归属绝不篡改"
+    );
+    assert!(shared_row.content.contains("A 版技能正文"));
     assert!(!env.skill_index_has("b-new"));
 
-    // replace=true 显式覆盖：同名行 id 不变并归属插件 B，UUID 目录内容切换为 B
+    // 独立的 B（不同 slug）正常安装与卸载不影响 A
+    let pkg_b_clean = make_zip(&[
+        (
+            "plugin.json",
+            serde_json::json!({"name":"plug-b"}).to_string().as_bytes(),
+        ),
+        (
+            "skills/b-new/SKILL.md",
+            md("b-new", "B 的新技能").as_bytes(),
+        ),
+    ]);
     let out_b = env
         .plugin_svc
-        .install_archive(env.input("b.zip", pkg_b, true, false))
+        .install_archive(env.input("b.zip", pkg_b_clean, false, false))
         .await
-        .unwrap_or_else(|e| panic!("B replace 安装: {e:?}"));
-    let shared_now = out_b
-        .skills
-        .iter()
-        .find(|s| s.slug == "shared-tool")
-        .cloned()
-        .unwrap_or_else(|| panic!("B 应含 shared-tool"));
-    assert_eq!(
-        shared_now.id,
-        shared_id_before.to_string(),
-        "replace 只覆盖同一行"
-    );
-    assert_eq!(
-        shared_now.plugin_id.as_deref(),
-        Some(out_b.id.to_string().as_str())
-    );
-    assert!(
-        std::fs::read_to_string(shared_mat_dir.join("SKILL.md"))
-            .unwrap_or_default()
-            .contains("B 版技能正文")
-    );
+        .unwrap_or_else(|e| panic!("装干净 B: {e:?}"));
+    env.plugin_svc
+        .uninstall(env.team, out_b.id)
+        .await
+        .unwrap_or_else(|e| panic!("卸载干净 B: {e}"));
+    assert!(env.skill_index_has("shared-tool") && env.skill_index_has("a-only"));
 
-    // 卸载插件 A：只清 A 独有的 a-only UUID 目录（已被 B 接管的 shared-tool 保留）
+    // 卸载 A：精确清理 A 自身 UUID 目录
     env.plugin_svc
         .uninstall(env.team, out_a.id)
         .await
@@ -459,13 +474,15 @@ async fn cross_plugin_same_slug_conflict_then_replace_and_exact_uninstall() {
         !env.mat_root
             .join(env.team.to_string())
             .join(a_only_id.to_string())
-            .exists(),
-        "A 独有技能目录已精确删除"
+            .exists()
     );
     assert!(
-        shared_mat_dir.join("SKILL.md").exists(),
-        "已归 B 的同名技能不被 A 卸载误删"
+        !env.mat_root
+            .join(env.team.to_string())
+            .join(shared_id.to_string())
+            .exists()
     );
+    assert!(!env.skill_index_has("shared-tool"));
 }
 
 #[tokio::test]
@@ -622,4 +639,397 @@ async fn stdio_permission_and_bad_mcp_and_missing_skill_atomic_rollback() {
             .is_err()
     );
     assert_eq!(env.db_counts().await, (0, 1, 0));
+}
+
+#[tokio::test]
+async fn f4_plugin_replace_removes_dropped_skills_and_keeps_remaining() {
+    let env = setup().await;
+    // 预置一个同团队非插件手工技能，验证不受影响
+    let manual_id = env
+        .skill_admin
+        .create(
+            env.tenant,
+            env.team,
+            env.owner,
+            skill::SkillInput {
+                slug: "f4-manual".into(),
+                display_name: "手工".into(),
+                content: md("f4-manual", "manual"),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("手工技能: {e}"));
+
+    let v1 = make_zip(&[
+        (
+            "plugin.json",
+            serde_json::json!({"name":"upd-pack","version":"1.0.0"})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("skills/s-keep/SKILL.md", md("s-keep", "keep v1").as_bytes()),
+        ("skills/s-keep/references/old-res.txt", b"OLD-RES"),
+        ("skills/s-drop/SKILL.md", md("s-drop", "drop v1").as_bytes()),
+        ("skills/s-drop/references/drop-res.txt", b"DROP-RES"),
+    ]);
+    let out1 = env
+        .plugin_svc
+        .install_archive(env.input("v1.zip", v1, false, false))
+        .await
+        .unwrap_or_else(|e| panic!("v1 安装: {e:?}"));
+    assert_eq!(out1.skills.len(), 2);
+    let keep_id = Uuid::parse_str(
+        &out1
+            .skills
+            .iter()
+            .find(|s| s.slug == "s-keep")
+            .map(|s| s.id.clone())
+            .unwrap_or_default(),
+    )
+    .unwrap_or(Uuid::nil());
+    let drop_id = Uuid::parse_str(
+        &out1
+            .skills
+            .iter()
+            .find(|s| s.slug == "s-drop")
+            .map(|s| s.id.clone())
+            .unwrap_or_default(),
+    )
+    .unwrap_or(Uuid::nil());
+    let keep_dir = env
+        .mat_root
+        .join(env.team.to_string())
+        .join(keep_id.to_string());
+    let drop_dir = env
+        .mat_root
+        .join(env.team.to_string())
+        .join(drop_id.to_string());
+    assert!(keep_dir.join("references/old-res.txt").is_file());
+    assert!(drop_dir.join("references/drop-res.txt").is_file());
+    assert!(env.skill_admin.package_dir(env.team, drop_id).is_dir());
+
+    // v2 replace=true 只含 s-keep（新资源文件）
+    let v2 = make_zip(&[
+        (
+            "plugin.json",
+            serde_json::json!({"name":"upd-pack","version":"2.0.0"})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("skills/s-keep/SKILL.md", md("s-keep", "keep v2").as_bytes()),
+        ("skills/s-keep/references/new-res.txt", b"NEW-RES"),
+    ]);
+    let out2 = env
+        .plugin_svc
+        .install_archive(env.input("v2.zip", v2, true, false))
+        .await
+        .unwrap_or_else(|e| panic!("v2 replace 安装: {e:?}"));
+    assert_eq!(out2.skills.len(), 1);
+    assert!(out2.replaced);
+
+    // DB：s-drop 行消失；s-keep 行 id 不变且 plugin_id 仍本插件；list_by_plugin 与 skillsCount 一致（1）
+    assert_eq!(
+        db_entities::skills::Entity::find_by_id(drop_id)
+            .one(env.db.conn())
+            .await
+            .unwrap_or(None),
+        None,
+        "s-drop DB 行已删"
+    );
+    let keep_row = db_entities::skills::Entity::find_by_id(keep_id)
+        .one(env.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("s-keep 行在"));
+    assert!(keep_row.enabled && keep_row.plugin_id == Some(out1.id));
+    let owned = env
+        .skill_admin
+        .list_by_plugin(out1.id)
+        .await
+        .unwrap_or_default();
+    assert_eq!(
+        owned.len(),
+        1,
+        "list_by_plugin 计数与回执 skillsCount=1 一致"
+    );
+
+    // 磁盘：s-drop UUID 目录与 _packages 缓存清零；s-keep 目录换新版无旧资源
+    assert!(!drop_dir.exists(), "s-drop UUID 目录已删");
+    assert!(
+        !env.skill_admin.package_dir(env.team, drop_id).exists(),
+        "s-drop _packages 缓存已删"
+    );
+    assert!(keep_dir.join("references/new-res.txt").is_file());
+    assert!(
+        !keep_dir.join("references/old-res.txt").exists(),
+        "s-keep 旧资源已清"
+    );
+    assert!(
+        env.skill_admin
+            .package_dir(env.team, keep_id)
+            .join("references/new-res.txt")
+            .is_file()
+    );
+
+    // 运行时：s-drop 不在 SkillIndex，s-keep 在，且非插件手工技能完好
+    assert!(
+        !env.skill_index_has("s-drop"),
+        "s-drop 退出运行时 SkillIndex"
+    );
+    assert!(env.skill_index_has("s-keep"));
+    assert!(env.skill_index_has("f4-manual"));
+    let keep_manual_dir = env
+        .mat_root
+        .join(env.team.to_string())
+        .join(manual_id.to_string());
+    assert!(
+        keep_manual_dir.join("SKILL.md").is_file(),
+        "非插件手工技能不被插件 replace 清理"
+    );
+}
+
+#[tokio::test]
+async fn f5_plugin_replace_cannot_absorb_manual_or_other_plugin_skills() {
+    let env = setup().await;
+    // 1. 用户手工非插件技能 slug=manual-x（plugin_id=NULL）
+    let manual_id = env
+        .skill_admin
+        .create(
+            env.tenant,
+            env.team,
+            env.owner,
+            skill::SkillInput {
+                slug: "manual-x".into(),
+                display_name: "用户技能".into(),
+                content: md("manual-x", "MANUAL-ORIGINAL-BODY"),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("建手工技能: {e}"));
+
+    let plug_zip = make_zip(&[
+        (
+            "plugin.json",
+            serde_json::json!({"name":"absorb-plug"})
+                .to_string()
+                .as_bytes(),
+        ),
+        (
+            "skills/manual-x/SKILL.md",
+            md("manual-x", "PLUGIN-STEAL-BODY").as_bytes(),
+        ),
+    ]);
+    let err = must_err(
+        env.plugin_svc
+            .install_archive(env.input("absorb.zip", plug_zip, true, false))
+            .await,
+    );
+    assert!(
+        matches!(err, AppError::Org(c, ref m) if c == ErrorCode::ARCHIVE_CONFLICT && m.contains("非本插件")),
+        "F-5 拒改归属冲突码与文案：{err}"
+    );
+
+    // 原技能完好：plugin_id 仍 NULL、正文不变、物化文件不变
+    let row = db_entities::skills::Entity::find_by_id(manual_id)
+        .one(env.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("手工行在"));
+    assert_eq!(row.plugin_id, None, "plugin_id 仍为 NULL 未被改");
+    assert!(row.content.contains("MANUAL-ORIGINAL-BODY"));
+    let manual_dir = env
+        .mat_root
+        .join(env.team.to_string())
+        .join(manual_id.to_string());
+    assert!(
+        std::fs::read_to_string(manual_dir.join("SKILL.md"))
+            .unwrap_or_default()
+            .contains("MANUAL-ORIGINAL-BODY")
+    );
+    assert_eq!(env.db_counts().await, (0, 1, 0), "失败插件零落库");
+
+    // 尝试后安装另一个正常插件并卸载它，原非插件技能仍毫发无损
+    let ok_plug = make_zip(&[
+        (
+            "plugin.json",
+            serde_json::json!({"name":"other-ok"})
+                .to_string()
+                .as_bytes(),
+        ),
+        (
+            "skills/other-y/SKILL.md",
+            md("other-y", "other y").as_bytes(),
+        ),
+    ]);
+    let out_ok = env
+        .plugin_svc
+        .install_archive(env.input("ok.zip", ok_plug, false, false))
+        .await
+        .unwrap_or_else(|e| panic!("装 ok 插件: {e}"));
+    env.plugin_svc
+        .uninstall(env.team, out_ok.id)
+        .await
+        .unwrap_or_else(|e| panic!("卸 ok 插件: {e}"));
+    assert!(
+        manual_dir.join("SKILL.md").is_file()
+            && db_entities::skills::Entity::find_by_id(manual_id)
+                .one(env.db.conn())
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+        "卸载后用户原技能仍在"
+    );
+
+    // 2. 另一插件已占 x → 插件 B replace=true 拒（cross 测试亦覆盖），此处再测独立压缩包 replace=true 覆盖插件技能也被拒
+    let plug_a_zip = make_zip(&[
+        (
+            "plugin.json",
+            serde_json::json!({"name":"plug-owner-a"})
+                .to_string()
+                .as_bytes(),
+        ),
+        (
+            "skills/plug-owned-x/SKILL.md",
+            md("plug-owned-x", "PLUGIN-A-BODY").as_bytes(),
+        ),
+    ]);
+    let out_pa = env
+        .plugin_svc
+        .install_archive(env.input("pa.zip", plug_a_zip, false, false))
+        .await
+        .unwrap_or_else(|e| panic!("装插件 A: {e}"));
+    let pid_a = out_pa.id;
+    let stand_err = must_err(
+        env.skill_admin
+            .install_archive(skill::SkillArchiveInstall {
+                tenant_id: env.tenant,
+                team_id: env.team,
+                owner_user_id: env.owner,
+                filename: Some("stand.zip".into()),
+                bytes: make_zip(&[("SKILL.md", md("plug-owned-x", "STANDALONE-BODY").as_bytes())]),
+                display_name: None,
+                replace: true,
+            })
+            .await,
+    );
+    assert!(
+        matches!(stand_err, AppError::Org(c, _) if c == ErrorCode::ARCHIVE_CONFLICT),
+        "独立包不得吞并插件技能归属"
+    );
+    let pr = db_entities::skills::Entity::find()
+        .all(env.db.conn())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.slug == "plug-owned-x")
+        .unwrap_or_else(|| panic!("插件技能行在"));
+    assert_eq!(pr.plugin_id, Some(pid_a), "插件技能归属不变");
+}
+
+#[tokio::test]
+async fn f7_set_enabled_retry_after_partial_failure_converges_without_retoggle() {
+    let env = setup().await;
+    let mcp_json = serde_json::json!({
+        "mcpServers": { "f7-http-mcp": { "type": "http", "url": "https://example.com/mcp" } }
+    })
+    .to_string();
+    let pkg = make_zip(&[
+        (
+            "plugin.json",
+            serde_json::json!({"name":"f7-plug"}).to_string().as_bytes(),
+        ),
+        (
+            "skills/f7-skill/SKILL.md",
+            md("f7-skill", "f7 body").as_bytes(),
+        ),
+        ("mcp.json", mcp_json.as_bytes()),
+    ]);
+    let out = env
+        .plugin_svc
+        .install_archive(env.input("f7.zip", pkg, false, false))
+        .await
+        .unwrap_or_else(|e| panic!("装 F-7 插件: {e:?}"));
+    let pid = out.id;
+    let sid = Uuid::parse_str(&out.skills[0].id).unwrap_or(Uuid::nil());
+
+    // 注入触发器使 MCP UPDATE 失败：插件 status 先写 0、技能已禁用，但 MCP 仍 enabled=true → set_enabled 返回 Err
+    env.db.conn().execute_unprepared("CREATE TRIGGER fail_mcp_upd BEFORE UPDATE ON mcp_servers BEGIN SELECT RAISE(ABORT, 'injected'); END;").await.unwrap_or_else(|e| panic!("建触发器: {e}"));
+    let r1 = env
+        .plugin_svc
+        .set_enabled(env.tenant, env.team, pid, false)
+        .await;
+    assert!(r1.is_err(), "触发器注入下停用应中途报错");
+    assert_eq!(
+        sqlite_plugin_status(&env.db, pid).await,
+        0,
+        "失败前插件 status 已提交为 0（制造早退陷阱场景）"
+    );
+    let mcp_still_on = db_entities::mcp_servers::Entity::find()
+        .filter(db_entities::mcp_servers::Column::PluginId.eq(pid))
+        .one(env.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.enabled)
+        .unwrap_or(false);
+    assert!(mcp_still_on, "MCP 尚未同步停用");
+    env.db
+        .conn()
+        .execute_unprepared("DROP TRIGGER IF EXISTS fail_mcp_upd")
+        .await
+        .unwrap_or_else(|e| panic!("删触发器: {e}"));
+
+    // 同一目标 false 重试（旧逻辑会因 status==0 早退而不修 MCP）→ 现在必须收敛成功
+    env.plugin_svc
+        .set_enabled(env.tenant, env.team, pid, false)
+        .await
+        .unwrap_or_else(|e| panic!("同目标 false 重试应成功: {e}"));
+    let mcp_off = db_entities::mcp_servers::Entity::find()
+        .filter(db_entities::mcp_servers::Column::PluginId.eq(pid))
+        .one(env.db.conn())
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.enabled)
+        .unwrap_or(true);
+    assert!(!mcp_off, "重试后 MCP 已同步停用");
+    assert!(!env.skill_index_has("f7-skill"));
+
+    // 启用方向同理：磁盘手工删掉 SKILL.md 模拟半态，set_enabled(true) 即使 DB enabled=true 也自愈补齐
+    let sa = &env.skill_admin;
+    env.plugin_svc
+        .set_enabled(env.tenant, env.team, pid, true)
+        .await
+        .unwrap_or_else(|e| panic!("启用插件: {e}"));
+    let md_path = sa.materialized_path(env.team, sid);
+    std::fs::remove_file(&md_path).unwrap_or_else(|e| panic!("手删物化 SKILL.md: {e}"));
+    env.plugin_svc
+        .set_enabled(env.tenant, env.team, pid, true)
+        .await
+        .unwrap_or_else(|e| panic!("同目标 true 重试应成功: {e}"));
+    assert!(
+        md_path.is_file(),
+        "同目标重试把缺失的物化 SKILL.md 也补齐了"
+    );
+    let (cfgs, _) = env
+        .mcp_admin
+        .load_enabled_configs(env.team)
+        .await
+        .unwrap_or_default();
+    assert_eq!(cfgs.len(), 1, "MCP 配置恢复装载 1 个");
+}
+
+async fn sqlite_plugin_status(db: &db_core::Database, id: Uuid) -> i16 {
+    db_entities::plugins::Entity::find_by_id(id)
+        .one(db.conn())
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.status)
+        .unwrap_or(-1)
 }
