@@ -1476,6 +1476,101 @@ impl ApprovalStore for ApprovalGateImpl {
         Ok(true)
     }
 
+    /// P2 D-P2-2 对账判据：按 `(session_id, run_id)` 汇总窄表审批行 `(总行数, 已决行数)`。
+    /// 无行返回 `None`（调用方回退框架 `has_decision`——governed 无窄面/纯框架形态）。
+    async fn run_rows_state(
+        &self,
+        session_id: Uuid,
+        run_id: &str,
+    ) -> AppResult<Option<(u64, u64)>> {
+        let rows = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::SessionId.eq(session_id))
+            .filter(db_entities::approval_pending::Column::RunId.eq(run_id))
+            .all(self.inner.db.conn())
+            .await
+            .map_err(db_err)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let decided = rows.iter().filter(|m| m.decision_json.is_some()).count() as u64;
+        Ok(Some((rows.len() as u64, decided)))
+    }
+
+    /// P2 D-P2-3 取消清场：删除该会话全部窄表审批行（未决 + 已决）并关闭 ask 文本通道，
+    /// 同时清理本地原生收件箱内存宽视图（本会话 `adk_pending`/`adk_decisions` 条目删除、
+    /// open 请求 `withdraw` 关单）——取消后 `GET /approvals` 不再出幽灵卡，迟到 approve
+    /// 因窄行已不存在而落 4101 幂等回执（绝非 200/code 0 空操作）。
+    async fn cancel_session_pending(&self, session_id: Uuid) -> AppResult<u64> {
+        let conn = self.inner.db.conn();
+        let rows = db_entities::approval_pending::Entity::find()
+            .filter(db_entities::approval_pending::Column::SessionId.eq(session_id))
+            .all(conn)
+            .await
+            .map_err(db_err)?;
+        let mut deleted = 0u64;
+        for row in rows {
+            let res = db_entities::approval_pending::Entity::delete_many()
+                .filter(db_entities::approval_pending::Column::Id.eq(row.id))
+                .exec(conn)
+                .await
+                .map_err(db_err)?;
+            deleted += res.rows_affected;
+            self.inner
+                .tables
+                .lock()
+                .map_err(|_| lock_err())?
+                .answer_channels
+                .remove(&row.id);
+        }
+        // 本地宽视图：锁内只做内存清理并收集 open 请求 id（service.withdraw 另行 await，
+        // 不持锁跨 await——Tables 单锁不可重入）。
+        let session_key = session_id.to_string();
+        let open_ids: Vec<String> = {
+            let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+            let keys: Vec<(adk_core::ApprovalScope, String)> = t
+                .adk_pending
+                .keys()
+                .chain(t.adk_decisions.keys())
+                .filter(|(scope, _)| scope.session_id == session_key)
+                .cloned()
+                .collect();
+            for (scope, fp) in keys {
+                t.adk_pending.remove(&(scope.clone(), fp.clone()));
+                t.adk_decisions.remove(&(scope, fp));
+            }
+            t.requests
+                .values()
+                .filter(|r| r.is_open() && r.scope.session_id == session_key)
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        match self.approval_service() {
+            Some(service) => {
+                for id in open_ids {
+                    if let Err(e) = service
+                        .withdraw(&id, Some("session cancelled".into()))
+                        .await
+                    {
+                        tracing::warn!(
+                            request_id = %id,
+                            error = %e,
+                            "取消会话时收口原生审批请求失败（仅卫生面，窄行已清）"
+                        );
+                    }
+                }
+            }
+            None => {
+                if !open_ids.is_empty() {
+                    let mut t = self.inner.tables.lock().map_err(|_| lock_err())?;
+                    for id in &open_ids {
+                        t.requests.remove(id);
+                    }
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
     /// 等待项归属查询（Task 13 端点过滤事实源）：登记时已强制归属本实例租户。
     async fn ownership(&self, request_id: Uuid) -> AppResult<Option<(Uuid, Uuid, Uuid)>> {
         let row = db_entities::approval_pending::Entity::find_by_id(request_id)
@@ -1755,6 +1850,26 @@ impl ApprovalStore for SessionScopedStore {
             inner: Arc::clone(&self.inner),
         };
         gate.cancel_pending(function_call_id).await
+    }
+
+    /// P2 对账判据：会话视图固定本会话 id（run_id 由调用方给），转发主实现。
+    async fn run_rows_state(
+        &self,
+        _session_id: Uuid,
+        run_id: &str,
+    ) -> AppResult<Option<(u64, u64)>> {
+        let gate = ApprovalGateImpl {
+            inner: Arc::clone(&self.inner),
+        };
+        gate.run_rows_state(self.session_id, run_id).await
+    }
+
+    /// P2 取消清场：视图固定本会话 id（跨会话越权在类型层免除），转发主实现。
+    async fn cancel_session_pending(&self, _session_id: Uuid) -> AppResult<u64> {
+        let gate = ApprovalGateImpl {
+            inner: Arc::clone(&self.inner),
+        };
+        gate.cancel_session_pending(self.session_id).await
     }
 
     /// 会话视图归属查询：主实现三元组直接返回（session 维度一致性由视图自身
