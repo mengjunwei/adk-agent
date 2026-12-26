@@ -403,7 +403,10 @@
 
 1. **native 是唯一默认执行路径**：`[ha] native_kernel_enabled` 默认值翻转为 **true**、
    `native_kernel_rollout_percent` 默认 **100**（白名单机制保留但默认为空不产生收窄；
-   hash 桶在 rollout=100 下退化为直通，机制保留作显式流量整形位）。
+   hash 桶在 rollout=100 下退化为直通，机制保留作显式流量整形位）。**调低 rollout 的
+   语义后果（Low-2）：未命中准入（白名单/比例）的新会话 `POST /run` 将被 submit 准入
+   复核拒绝（`Conflict` 4002）——是「拒绝提交」而非「回落 legacy」**（P4 起 legacy 已
+   退役；drain-pin 会话不受影响）。
 2. **逃生口 = 旧版本二进制回退，而非进程内切换**：P4 物理删除了进程内 legacy attended
    执行面（`AgentService::run/resume_run/steer/cancel`、`AttendedDurable`、本地
    `RunRegistry`、`SessionLease` guard、`attended_recovery.rs` 三回路）——因此

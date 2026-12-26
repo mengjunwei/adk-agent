@@ -237,6 +237,15 @@ fn set_env(k: &str, v: &str) {
     unsafe { std::env::set_var(k, v) }
 }
 
+/// serve 全链用例进程内串行锁（P4 默认翻转后 serve_solo 装配 native runs 池——
+/// `ADK_DATA_DIR` 是进程级 env，两个 serve 用例并行时 env 竞争会使两个 serve 的
+/// native 池在**连接时**（`native_setup.rs` `solo_run_store_url` 读 env）解析到
+/// 同一目录，同进程双池并发锁同一 `adk-runs.db` → SQLITE_BUSY（
+/// `native_kernel/stores.rs:53`）。串行域 = env 写入 → serve → join 收尾；
+/// 不持锁的用例（assemble_subagent 直连面，自带独立临时库）并行不受影响。
+/// 新增 serve 全链用例必须入此锁。
+static SERVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
     let mut stream = tokio::net::TcpStream::connect(addr)
         .await
@@ -300,6 +309,7 @@ fn set_temp_data_dir() {
 /// serve 全链：enabled=false → /api/health capabilities 不带 "subagent"。
 #[tokio::test]
 async fn disabled_section_reports_no_capability() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
     set_temp_data_dir();
     let dir = std::env::temp_dir().join(format!("sa-asm-disabled-{}", Uuid::now_v7()));
@@ -342,6 +352,7 @@ async fn disabled_section_reports_no_capability() {
 
 #[tokio::test]
 async fn enabled_section_wires_host_and_capabilities() {
+    let _serve_guard = SERVE_LOCK.lock().await;
     set_env("ADK_MASTER_KEY", &"0102".repeat(16));
     set_temp_data_dir();
     let dir = std::env::temp_dir().join(format!("sa-asm-enabled-{}", Uuid::now_v7()));
