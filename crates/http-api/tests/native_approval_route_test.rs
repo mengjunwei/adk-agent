@@ -1009,3 +1009,278 @@ async fn http_default_off_keeps_legacy_approval_path() {
     );
     org.state.db.close().await;
 }
+
+// ---------------------------------------------------------------------------
+// ⑥ P3 R2-1 / R2-2a：执行节点宽视图幽灵卡——对账收口 + 迟到 approve/ask 全拓扑 4101
+//
+// 复现 QA 拓扑：执行节点 wrapper 经 `hold_or_take_decision → submit_inbox` 在本节点
+// 内存宽视图登记停靠卡；跨节点批准（另一 gate/控制面只写共享窄表 + 框架面 + wake）
+// 后恢复轮 governed 消费（不触碰执行节点宽视图）→ 执行节点残留幽灵卡。
+// ---------------------------------------------------------------------------
+
+/// 在指定 gate（「节点」的内存宽视图）登记停靠卡——等价 QA 拓扑中执行节点
+/// wrapper 的 `submit_inbox`（用挂起卡的同一 scope + 框架 pending 行携带的原始请求）。
+async fn seed_wide_view_on(rig: &Rig, gate: &Arc<approval::ApprovalGateImpl>, session: Uuid) {
+    gate.init_approval_service(None)
+        .unwrap_or_else(|e| panic!("init service: {e}"));
+    let scope = adk_core::ApprovalScope::new(
+        rig.tenant.to_string(),
+        rig.owner.to_string(),
+        session.to_string(),
+    );
+    let pending = rig
+        .stores
+        .approvals
+        .pending(&scope)
+        .await
+        .unwrap_or_else(|e| panic!("pending: {e}"));
+    assert!(!pending.is_empty(), "框架面挂起在册");
+    let service = gate.approval_service().unwrap_or_else(|| panic!("service"));
+    for entry in &pending {
+        service
+            .submit_call(adk_core::ApprovalCall {
+                scope: scope.clone(),
+                request: entry.request.clone(),
+                reason: "P3 ghost topology seed".into(),
+                agent_name: "root".into(),
+                invocation_id: "inv-p3-ghost".into(),
+                run_id: None,
+                acting: None,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("submit_call: {e}"));
+    }
+}
+
+/// 跨节点批准：另一 gate 实例 + 共享 stores 的控制面直调 `approve_by_call`
+/// （只经共享窄表 CAS + 框架 decide + wake——绝不触碰执行节点内存宽视图）。
+async fn cross_node_approve(rig: &Rig, session: Uuid, call_id: &str) -> bool {
+    let gate_b: Arc<approval::ApprovalGateImpl> =
+        Arc::new(approval::ApprovalGateImpl::new(rig.state.db.clone()));
+    let empty_toolset: Arc<dyn adk_core::Toolset> =
+        Arc::new(tools::ToolRegistry::new().with_name("cross-node-tools"));
+    let deps = Arc::new(AgentDeps {
+        db: rig.state.db.clone(),
+        transcript: Arc::new(transcript::TranscriptStore::new(
+            rig.state.db.clone(),
+            rig.state
+                .test_storage
+                .clone()
+                .unwrap_or_else(|| panic!("storage")),
+        )),
+        sessions: Arc::new(session_store::DbSessionService::new(
+            rig.state.db.clone(),
+            transcript::TranscriptStore::new(
+                rig.state.db.clone(),
+                rig.state
+                    .test_storage
+                    .clone()
+                    .unwrap_or_else(|| panic!("storage")),
+            ),
+        )),
+        resolver: Arc::new(llm::ModelResolver::new(Arc::new(MockSource))),
+        tools: Arc::new(StaticToolset::new(empty_toolset)),
+        attachments: Arc::new(attachments::AttachmentNormalizer::new(
+            attachments::NormalizeConfig::default(),
+        )),
+        governor: Arc::new(tools::OutputGovernor::new(
+            2048,
+            util_redact::Redactor::new(),
+        )),
+        approvals: Some(gate_b as Arc<dyn tools::ApprovalStore>),
+        leases: Arc::new(StoreSessionLease::new(Arc::new(
+            adk_core::InMemoryLeaseStore::new(),
+        ))),
+        native_cross_guard: None,
+        approval_timeout: Duration::from_secs(30),
+        lease_ttl: Duration::from_secs(600),
+        window_slot: None,
+        board: None,
+        subagent: Arc::new(SubagentSlot::empty()),
+        durable_runs: None,
+        memory: None,
+        attended_runs: None,
+        audit: None,
+    });
+    let slice = Arc::new(SliceRunStore::new(rig.stores.inner_runs.clone()));
+    let control = NativeControlPlane::new(
+        NativeKernelConfig {
+            queue: rig.queue.clone(),
+            ..NativeKernelConfig::default()
+        },
+        deps,
+        slice,
+        rig.stores.clone(),
+        Arc::new(FrameBus(rig.state.bus.clone())),
+    );
+    control
+        .approve_by_call(
+            rig.tenant,
+            rig.owner,
+            session,
+            call_id,
+            &tools::ApprovalDecision::Approve { answer: None },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("cross approve: {e}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_native_ghost_card_reconciled_and_late_approve_ask_are_4101() {
+    let rig = Rig::new(vec![
+        vec![fn_call("danger_step", serde_json::json!({"step": 21}))],
+        vec![text("approved-then-done")],
+    ])
+    .await;
+    let session = rig.session().await;
+    let _ = rig.run_sse(session, "执行危险操作").await;
+    let cards = open_cards(&rig.state, session).await;
+    assert_eq!(cards.len(), 1, "挂起 1 张卡");
+    let call_id = cards[0]["callId"].as_str().unwrap_or_default().to_string();
+
+    // 执行节点宽视图登记（wrapper submit_inbox 等价物，登记在 rig 自有 gate）。
+    let rig_gate = rig
+        .state
+        .approval
+        .clone()
+        .unwrap_or_else(|| panic!("approval"));
+    seed_wide_view_on(&rig, &rig_gate, session).await;
+
+    // 跨节点批准 + 恢复轮收尾（governed 消费不触碰执行节点宽视图 → 幽灵卡）。
+    assert!(
+        cross_node_approve(&rig, session, &call_id).await,
+        "跨节点批准成功"
+    );
+    rig.wait_runs_terminal(session, Duration::from_secs(15))
+        .await;
+    assert_eq!(rig.danger.load(Ordering::SeqCst), 1, "工具恰执行 1 次");
+
+    // R2-2a：幽灵卡迟到 approve——新代码 4101（旧代码回落 legacy 宽路径 200/code 0
+    // 假成功：decide_native 在执行节点宽视图 open 请求上成功）。
+    let resp = rig
+        .send(
+            Method::POST,
+            &format!("/api/runs/{}/approve", Uuid::now_v7()),
+            &serde_json::json!({"approvalId": call_id, "approved": true}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(
+        v["code"].as_i64(),
+        Some(4101),
+        "执行节点幽灵卡 approve 必须 4101（旧代码 200 假成功）：{v}"
+    );
+    assert_eq!(
+        rig.danger.load(Ordering::SeqCst),
+        1,
+        "幽灵卡 approve 零副作用"
+    );
+
+    // R2-2a ask 臂：幽灵卡 ask-answer 同样 4101（旧代码 decide_native Respond 200）。
+    let resp = rig
+        .send(
+            Method::POST,
+            "/api/ask-answer",
+            &serde_json::json!({"approvalId": call_id, "answer": "late-answer"}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(
+        v["code"].as_i64(),
+        Some(4101),
+        "执行节点幽灵卡 ask-answer 必须 4101：{v}"
+    );
+
+    // R2-1：GET /approvals 查询时点对账——幽灵卡在本响应即消失（三节点视图一致；
+    // 旧代码此处持续返回 1 张幽灵卡 ≥70s 直至重启）。
+    let resp = rig
+        .send(
+            Method::GET,
+            &format!("/api/sessions/{session}/approvals"),
+            &serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(
+        v["data"]["approvals"].as_array().map(Vec::len),
+        Some(0),
+        "跨节点已决后执行节点 GET /approvals 不再出幽灵卡：{v}"
+    );
+    assert!(
+        open_cards(&rig.state, session).await.is_empty(),
+        "窄表无残留未决卡"
+    );
+
+    rig.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ⑦ P3 R2-2b：3 路并发 approve 恰 1×200/code 0、其余 4101（副作用严格单次）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_native_concurrent_approve_yields_exactly_one_success() {
+    let rig = Rig::new(vec![
+        vec![fn_call("danger_step", serde_json::json!({"step": 31}))],
+        vec![text("concurrent-final")],
+    ])
+    .await;
+    let session = rig.session().await;
+    let _ = rig.run_sse(session, "并发批准").await;
+    let cards = open_cards(&rig.state, session).await;
+    assert_eq!(cards.len(), 1, "挂起 1 张卡");
+    let call_id = cards[0]["callId"].as_str().unwrap_or_default().to_string();
+
+    // 3 路并发 approve 同卡（barrier 同发；WSL 三节点真机由 QA 复测覆盖 2×200 旧象）。
+    // 契约：恰 1×200/code 0、其余 4101；副作用（工具执行/决定落库）严格单次。
+    let send = |rig: &Rig, cid: String| {
+        let app = rig.app.clone();
+        let token = rig.token.clone();
+        let uri = format!("/api/runs/{}/approve", Uuid::now_v7());
+        let body = serde_json::json!({"approvalId": cid, "approved": true}).to_string();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", token)
+                .body(Body::from(body))
+                .unwrap_or_else(|e| panic!("req: {e}"));
+            app.oneshot(req)
+                .await
+                .unwrap_or_else(|e| panic!("oneshot: {e}"))
+        }
+    };
+    let (r1, r2, r3) = tokio::join!(
+        send(&rig, call_id.clone()),
+        send(&rig, call_id.clone()),
+        send(&rig, call_id.clone()),
+    );
+    let mut zero = 0usize;
+    let mut gone = 0usize;
+    for r in [r1, r2, r3] {
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        match v["code"].as_i64() {
+            None | Some(0) => zero += 1,
+            Some(4101) => gone += 1,
+            other => panic!("并发 approve 响应契约外码：{other:?} {v}"),
+        }
+    }
+    assert_eq!(zero, 1, "并发 approve 恰 1×200/code 0");
+    assert_eq!(gone, 2, "其余并发请求 4101 幂等回执");
+
+    // 副作用严格单次 + 收尾闭环。
+    rig.wait_runs_terminal(session, Duration::from_secs(15))
+        .await;
+    assert_eq!(rig.danger.load(Ordering::SeqCst), 1, "工具恰执行 1 次");
+    assert!(
+        open_cards(&rig.state, session).await.is_empty(),
+        "卡片清空无残留"
+    );
+
+    rig.cleanup().await;
+}
