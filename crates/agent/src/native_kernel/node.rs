@@ -1307,11 +1307,8 @@ impl NativeControlPlane {
     /// 且 `state IN ('completed','failed','cancelled')` 且 `updated_at_us` 早于
     /// `config.finished_retain`（默认 7 天）的行，每批 `LIMIT 500` 循环到删完或达
     /// 单轮上限（余量留待下轮 reconcile）。native 关闭时零动作（reconcile 循环本身
-    /// 也只在 native 装配后才启动）。返回本轮删除行数。
+    /// 也只在 native 装配后才启动；P5 起无 enabled 开关——装配即恒真）。返回本轮删除行数。
     pub async fn gc_finished_runs(&self) -> AppResult<u64> {
-        if !self.config.enabled {
-            return Ok(0);
-        }
         let retain_us = i64::try_from(self.config.finished_retain.as_micros())
             .unwrap_or(i64::MAX)
             .max(0);

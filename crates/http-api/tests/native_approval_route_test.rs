@@ -207,8 +207,6 @@ impl Rig {
                 .unwrap_or_else(|e| panic!("stores: {e}")),
         );
         let cfg = NativeKernelConfig {
-            enabled: true,
-            rollout_percent: 100,
             queue: format!("attended-native-httpp2-{}", Uuid::now_v7().simple()),
             lease_ttl: std::time::Duration::from_secs(6),
             poll_interval: std::time::Duration::from_millis(25),

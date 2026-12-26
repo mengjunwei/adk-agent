@@ -31,8 +31,8 @@
 //! 【TTL 语义声明】会话键 `session:{session_id}` 的 run guard TTL
 //!（AgentDeps.lease_ttl，`[ha].session_lease_ttl_secs`，缺省 600s）：单 run 互斥域
 //! 租约的基础 TTL（F-5：run 执行期按 ttl/3 心跳续租，run 时长不受本值硬上限）。
-//! P4 起 assignment 行/`[ha].assignment_ttl_secs` 已停用（sticky 面退役，配置项
-//! 保留兼容存量 toml；P5 与 Discovery/SessionRouter 残留一并清理）。
+//! P4 起 assignment 行已停写（sticky 面退役）；`[ha].assignment_ttl_secs` 配置项
+//! 已随 P5 M3 整体移除（存量 toml 中该键被 serde 忽略）。
 //!
 //! 【事件流交错已知限制声明（硬要求④，F-5 深审口径修正）】分区假死复活场景：
 //! 节点 A 分区期间被 B 接管（run guard 过期抢占 + run_interrupted 补写），A
@@ -119,7 +119,7 @@ pub async fn serve_cluster(
     // `session:{id}` 写入方）。
     let lease_store_for_write_lock: Option<Arc<dyn adk_core::LeaseStore>> = Some(lease_store);
     // cluster_router（路由判定中间件服务）延后到 ds 装配后构造——M5 鉴权前置需
-    // ds.auth（与 handler Auth 提取器同源校验），见第 8 步后注释
+    // ds.auth（与 handler Auth 提取器同源校验），见第 7 步后注释
 
     // 5) 关停信号与后台任务（CancellationToken → watch 桥接：NodeSync 以 watch 为形参）
     let (stop_tx, shutdown_rx) = watch::channel(false);
@@ -144,9 +144,9 @@ pub async fn serve_cluster(
     //    Leader 位已随 consensus 退役——多副本安全的周期推进走 ScheduleStore CAS /
     //    DurableRunStore 队列原子认领，不依赖任何 leader）
 
-    // 8) 域服务装配段（两分支共用——与 serve_solo 同源不增删）：run 租约 owner 口径
-    //    统一为节点 UUID（硬要求②，NodeScopedSessionLease 装饰器；桥接实例与
-    //    SessionRouter 共用，见第 5 步）；kv 段差异：cache/pubsub 经 KvRedis
+    // 7) 域服务装配段（两分支共用——与 serve_solo 同源不增删）：run 租约 owner 口径
+    //    统一为节点 UUID（硬要求②；桥接实例见第 4 步——P4 起 owner 域装饰器与
+    //    SessionRouter 已退役）；kv 段差异：cache/pubsub 经 KvRedis
     //    派生（cache 值域适配 Vec<u8> → String，见文件尾部 shim）
     let ds = crate::build_domain_services(
         &cfg,
@@ -204,7 +204,7 @@ pub async fn serve_cluster(
         goal_assembly.as_ref().map(|a| a.runs.clone()),
         shutdown.clone(),
     );
-    // 9) http 装配：build_router_with_cluster（公共域 state + 路由判定中间件置于
+    // 8) http 装配：build_router_with_cluster（公共域 state + 路由判定中间件置于
     //    audit_mw 内层，硬要求⑤）。P5 起 raft 内部端点（/internal/raft/*）与集群
     //    管理端点（/internal/cluster/*）均已退役——路由表只剩公共域 + 会话门。
     let state = crate::assemble_http_state(

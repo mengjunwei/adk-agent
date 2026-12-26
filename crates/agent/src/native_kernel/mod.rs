@@ -66,21 +66,11 @@ pub(crate) const DIRECTIVE_KEY: &str = "__adk_native_kernel_directive";
 // native submit 间由 `concurrency_key` + `OnConflict` 唯一仲裁，跨链互斥不再有
 // 对侧；写短锁 `native-tx-write:{id}`（fence.rs WRITE_LOCK_*）保留。
 
-/// 内核配置（`[ha] native_kernel_enabled` 控制运行时是否装配；**P4 起默认 true**——
-/// native 是唯一默认执行路径，legacy attended 执行面已随 P4 退役，开关语义为
-/// 「紧急逃生口 = 回滚部署 P3- 旧二进制」，见蓝图 §5 P4 开关口径声明）。
+/// 内核配置（P5 起无总开关/灰度面——native 是唯一执行路径，legacy 残留与
+/// `native_kernel_enabled`/`native_kernel_rollout_percent` 配置项已随 P5 清零；
+/// 紧急回退 = 回滚部署 P5- 更早版本二进制，见蓝图 §5 P4「开关口径声明」P5 补记）。
 #[derive(Debug, Clone)]
 pub struct NativeKernelConfig {
-    /// 运行时总开关（默认 true：native 唯一默认路径；false 时 serve 装配段拒绝
-    /// 启动——进程内无 legacy 执行面可回退，`assemble_native_kernel` 仅测试形态
-    /// 返回 None）。
-    pub enabled: bool,
-    /// 新会话准入百分比 0..=100（**默认 100 = 全量放行**）；只影响「无 native 非终态
-    /// 行的新会话」命中率，白名单机制保留但默认为空不产生收窄。P4 起 legacy 执行面
-    /// 已退役，调低本值不再切回 legacy——仅作显式流量整形保留位。
-    pub rollout_percent: u8,
-    /// 显式灰度白名单会话集合（优先于百分比，仍需免确认策略准入）。
-    pub whitelist: Vec<Uuid>,
     /// 消费队列（固定/默认 `attended-native`，蓝绿隔离键）。
     pub queue: String,
     /// 租约 TTL（框架心跳周期 = ttl/3）。
@@ -113,9 +103,6 @@ pub struct NativeKernelConfig {
 impl Default for NativeKernelConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            rollout_percent: 100,
-            whitelist: Vec::new(),
             queue: NATIVE_QUEUE.to_string(),
             lease_ttl: Duration::from_secs(30),
             poll_interval: Duration::from_millis(200),
@@ -133,18 +120,7 @@ impl Default for NativeKernelConfig {
 
 impl From<&config::HaSection> for NativeKernelConfig {
     fn from(ha: &config::HaSection) -> Self {
-        let whitelist = std::env::var("ADK_HA__NATIVE_KERNEL_WHITELIST")
-            .ok()
-            .map(|raw| {
-                raw.split(',')
-                    .filter_map(|s| Uuid::parse_str(s.trim()).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
         Self {
-            enabled: ha.native_kernel_enabled,
-            rollout_percent: ha.native_kernel_rollout_percent.min(100),
-            whitelist,
             run_timeout: Duration::from_secs(ha.native_kernel_run_timeout_secs.max(1)),
             agent_cache_max_entries: (ha.native_agent_cache_max_entries as usize).max(1),
             steer_reclaim_after: Duration::from_secs(ha.native_steer_reclaim_secs.max(1)),

@@ -257,35 +257,8 @@ async fn p2_gc_finished_runs_batches_with_limit_and_round_cap() {
 // ③ A3：native 关闭时 GC 零动作（绝不在 native 关闭时运行）
 // ---------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn p2_gc_finished_runs_is_noop_when_native_disabled() {
-    let toolset = build_registry(Vec::new());
-    let fx = ClusterFixture::new(toolset).await;
-    let (tenant, _team, owner) = fx.add_tenant().await;
-    let stores = fx.stores().await;
-    let mut cfg = simple_cfg();
-    cfg.enabled = false;
-    let control = fx.node_control(&cfg, stores.clone());
-
-    let expired = seed_finished_run(
-        &stores,
-        &cfg.queue,
-        tenant,
-        owner,
-        None,
-        "completed",
-        8 * 24 * 3600,
-    )
-    .await;
-    let deleted = control
-        .gc_finished_runs()
-        .await
-        .unwrap_or_else(|e| panic!("gc: {e}"));
-    assert_eq!(deleted, 0, "native 关闭时必须零动作");
-    assert!(run_exists(&stores, &expired).await, "native 关闭时绝不删行");
-
-    fx.cleanup().await;
-}
+// P5 注记：`p2_gc_finished_runs_is_noop_when_native_disabled` 随 enabled 开关退役
+// 删除（无开关即无「关闭时 GC 零动作」形态；GC 行为由保留期/队列过滤用例锁定）。
 
 // ---------------------------------------------------------------------------
 // ④ A4：`context_usage` 携带七桶 breakdown（legacy 同源同口径）

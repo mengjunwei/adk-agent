@@ -27,18 +27,19 @@ fn cluster_full_parses_and_validates() {
     let cfg = load(fixture("cluster-full.toml").as_str()).unwrap_or_default();
     assert!(matches!(cfg.profile, Profile::Cluster));
     assert!(cfg.validate().is_ok());
-    assert_eq!(cfg.cluster.map(|c| c.seeds.len()).unwrap_or(0), 1);
 }
 
 #[test]
-fn solo_with_cluster_section_is_error() {
-    let bad = "profile = \"solo\"\n[cluster]\nseeds = [\"x:1\"]\n";
-    let dir = std::env::temp_dir().join("cfg-test-solo-bad.toml");
-    std::fs::write(&dir, bad).ok();
+fn solo_with_cluster_section_is_ignored() {
+    // P5：chitchat [cluster] 段已退役——结构体无该字段，serde 忽略未知段
+    //（存量 toml 兼容：可留可删，装载与校验均不受影响）。
+    let text = "profile = \"solo\"\n[cluster]\nseeds = [\"x:1\"]\n";
+    let dir = std::env::temp_dir().join("cfg-test-solo-cluster-ignored.toml");
+    std::fs::write(&dir, text).ok();
     let cfg = load(Some(dir.to_str().unwrap_or_default())).unwrap_or_default();
     assert!(
-        cfg.validate().is_err(),
-        "solo 下出现 [cluster] 段必须启动报错"
+        cfg.validate().is_ok(),
+        "solo 下遗留 [cluster] 段必须被忽略而非拒绝：{cfg:?}"
     );
 }
 

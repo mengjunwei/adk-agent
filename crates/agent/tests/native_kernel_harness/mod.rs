@@ -602,7 +602,6 @@ pub fn scripted_provider(
 
 pub fn simple_cfg() -> NativeKernelConfig {
     NativeKernelConfig {
-        enabled: true,
         queue: format!("native-test-{}", Uuid::now_v7().simple()),
         lease_ttl: Duration::from_secs(6),
         poll_interval: Duration::from_millis(40),

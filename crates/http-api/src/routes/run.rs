@@ -83,7 +83,7 @@ pub async fn run(
         thinking: agent::thinking::thinking_input_flag(&thinking_level),
     };
     // P4：native 内核唯一执行链路——入队 DurableRunStore + 共享 bus SSE 回流。
-    // 生产装配恒 Some（serve 入口对 native_kernel_enabled=false 拒绝启动）；
+    // 生产装配恒 Some（P5 起 native 是唯一执行路径，无开关）；
     // None 仅测试夹具形态，落明确错误不静默。
     let Some(rt) = state.native_kernel.as_ref() else {
         return error_response(

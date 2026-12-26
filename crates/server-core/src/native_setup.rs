@@ -1,8 +1,6 @@
 //! 原生多节点内核的 server 装配（L3 层桥接 `bus::EventBus` 与模型解析器到 `agent` 内核）。
 //!
-//! - `native_kernel_enabled=false`（默认）：`assemble_native_kernel` 首行即返回 `None`——
-//!   不连原生库、不执行任何原生表迁移、不启动 worker/对账/失效订阅任务，线上行为与 main 一致。
-//! - 开启时：solo 走 `Sqlite*` 原生 store、cluster 走 `Postgres*` 原生 store（同一份
+//! - solo 走 `Sqlite*` 原生 store、cluster 走 `Postgres*` 原生 store（同一份
 //!   `NativeExecutor` / `DurableWorker` 代码路径），迁移在启动阶段由 `NativeStores` 串行 +
 //!   PG advisory lock 完成，worker 队列固定 `attended-native`、`.with_retain_finished(None)` 硬编码、
 //!   所有 worker 访问都经 `SliceRunStore` 装饰器。
@@ -128,10 +126,7 @@ pub async fn connect_native_stores_for_profile(
                 .map(|d| d.dsn.clone())
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
-                    AppError::Invalid(
-                        "native_kernel_enabled=true 的 cluster 需要 [database] dsn（PG 原生 store）"
-                            .into(),
-                    )
+                    AppError::Invalid("cluster profile 需要 [database] dsn（PG 原生 store）".into())
                 })?;
             let _ = sqlite_url_override;
             Ok(Arc::new(NativeStores::connect_postgres(&dsn).await?))
@@ -149,8 +144,7 @@ pub async fn build_native_runtime_from_stores(
     stores: Arc<NativeStores>,
     shutdown: CancellationToken,
 ) -> Arc<NativeRuntime> {
-    let mut kcfg = NativeKernelConfig::from(&cfg.ha);
-    kcfg.enabled = cfg.ha.native_kernel_enabled;
+    let kcfg = NativeKernelConfig::from(&cfg.ha);
     let frames: Arc<dyn SessionFrameBus> = Arc::new(EventBusFrameBridge(bus.clone()));
     let slice_runs =
         Arc::new(SliceRunStore::new(stores.inner_runs.clone()).with_lease_ttl(kcfg.lease_ttl));
@@ -281,8 +275,8 @@ pub async fn build_native_runtime_from_stores(
     })
 }
 
-/// 便捷入口（测试与直接装配）：开关关闭时首行返回 `None`（零连接/零迁移/零任务启动）；
-/// `sqlite_url_override` 仅测试指向临时库用，生产传 `None`。
+/// 便捷入口（测试与直接装配；P5 起无开关恒装配——返回 None 的形态已随 legacy
+/// 残留清零退役）。`sqlite_url_override` 仅测试指向临时库用，生产传 `None`。
 pub async fn assemble_native_kernel(
     cfg: &config::AppConfig,
     bus: &bus::EventBus,
@@ -290,9 +284,6 @@ pub async fn assemble_native_kernel(
     sqlite_url_override: Option<&str>,
     shutdown: CancellationToken,
 ) -> AppResult<Option<Arc<NativeRuntime>>> {
-    if !cfg.ha.native_kernel_enabled {
-        return Ok(None);
-    }
     let stores = connect_native_stores_for_profile(cfg, sqlite_url_override).await?;
     Ok(Some(
         build_native_runtime_from_stores(cfg, bus, agent_deps, stores, shutdown).await,

@@ -53,48 +53,11 @@ async fn test_deps(db: db_core::Database, dir: &std::path::Path) -> Arc<AgentDep
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_kernel_explicit_disabled_assembly_creates_no_db_file_and_no_worker() {
-    // P4 双态装配测试（逃生口态）：显式 `native_kernel_enabled=false` 时
-    // `assemble_native_kernel` 返回 None——不连库、不迁移、零 worker。注意 P4 起
-    // 该显式关态在生产 serve 装配段会拒绝启动（逃生口 = 回滚部署 P3- 旧二进制，
-    // 见蓝图开关口径声明）；本测试锁定的是装配函数自身的关态语义。
-    let dir = std::env::temp_dir().join(format!("adk-native-asm-off-{}", Uuid::now_v7().simple()));
-    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
-    let db = db_core::Database::test_sqlite()
-        .await
-        .unwrap_or_else(|e| panic!("db: {e}"));
-    let deps = test_deps(db.clone(), &dir).await;
-    let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(64)));
-    let mut cfg = config::AppConfig::default();
-    // P4 默认已翻转 true——逃生口态必须显式置 false 才能观察关态装配。
-    cfg.ha.native_kernel_enabled = false;
-
-    let db_file = dir.join("should-not-be-created-runs.db");
-    let url = format!(
-        "sqlite://{}?mode=rwc",
-        db_file.display().to_string().replace('\\', "/")
-    );
-    let rt = server_core::native_setup::assemble_native_kernel(
-        &cfg,
-        &bus,
-        deps,
-        Some(&url),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("disabled assemble 不应报错：{e}"));
-    assert!(rt.is_none(), "显式关闭返回 None");
-    assert!(
-        !db_file.exists(),
-        "显式关闭绝不连库/建文件/执行 native 专属迁移"
-    );
-    db.close().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
+// P5 注记：`native_kernel_explicit_disabled_assembly_*` 测试随 `native_kernel_enabled`
+// 开关退役删除（无开关即无关态装配；None 形态仅存于测试夹具直接构造）。
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_kernel_enabled_assembly_runs_worker_and_stops_on_shutdown_token() {
+async fn native_kernel_assembly_runs_worker_and_stops_on_shutdown_token() {
     let dir = std::env::temp_dir().join(format!("adk-native-asm-on-{}", Uuid::now_v7().simple()));
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
     let db = db_core::Database::test_sqlite()
@@ -225,13 +188,9 @@ async fn native_kernel_enabled_assembly_runs_worker_and_stops_on_shutdown_token(
     llm::test_support::install_default(mock);
     let deps = test_deps(db.clone(), &dir).await;
     let bus = bus::EventBus::new(Arc::new(kv_memory::MemoryPubSub::new(1024)));
-    // P4 双态装配测试（默认态）：**零显式配置**——`AppConfig::default()` 即
-    // native 全量态（enabled=true / rollout=100），证明默认装配产出 worker + gate。
+    // 默认装配测试：**零显式配置**——P5 起无开关（native 是唯一执行路径），
+    // `AppConfig::default()` 直接装配即产出 worker + gate。
     let cfg = config::AppConfig::default();
-    assert!(
-        cfg.ha.native_kernel_enabled && cfg.ha.native_kernel_rollout_percent == 100,
-        "P4：默认配置必须已是 native 全量态"
-    );
 
     let run_file = dir.join("asm-runs.db");
     let url = format!(

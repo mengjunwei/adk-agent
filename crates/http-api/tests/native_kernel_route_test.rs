@@ -162,8 +162,6 @@ impl HttpRig {
         );
         let queue = format!("attended-native-httptest-{}", Uuid::now_v7().simple());
         let cfg = NativeKernelConfig {
-            enabled: true,
-            rollout_percent: 100,
             queue: queue.clone(),
             lease_ttl: Duration::from_secs(6),
             poll_interval: Duration::from_millis(25),
@@ -855,11 +853,9 @@ async fn middleware_execution_paths_pass_through_locally_without_307() {
     )
     .await;
     let s_nat = rig.session(true).await;
-    // 准入未命中形态（gate 关 + rollout=0）：P4 起无 legacy 可回——中间件无路由
-    // 判定，请求照样本机放行，由 handler/控制面给出业务结果或明确错误。
-    rig.gate.set_whitelist(vec![s_nat]);
-    rig.gate.set_rollout_percent(0);
-    let s_unadmitted = rig.session(false).await; // 不在白名单 → use_native=false
+    // 准入未命中形态（P5 起唯一形态 = 会话行缺失——开关/白名单灰度面已退役）：
+    // 中间件无路由判定，请求照样本机处理（行缺失走 404 短路），绝不 307。
+    let s_unadmitted = uuid::Uuid::now_v7();
 
     // native 会话四条路径：/run (GET run_status)、/run/stream、/steer、/cancel 全部本机处理非 307。
     let r1 = rig
@@ -1000,8 +996,6 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
     }
     assert!(active);
 
-    rig.gate.set_rollout_percent(0);
-    rig.gate.set_enabled(false);
     let st = rig
         .send(
             &rig.app_b,
@@ -1069,9 +1063,11 @@ async fn http_h1_rollback_switch_drains_native_session_and_blocks_dual_409() {
         0,
         "native 执行与 drain-pin 阶段全程零 assignment 落行"
     );
+    // P5：排空后谓词归准入语义（会话行在 + 策略可解析 → true；钉住由非终态行
+    // 驱动，本会话已 Cancelled 排空）。
     assert!(
-        !rig.gate.use_native(sid).await,
-        "排空后（无非终态行 + 开关关）谓词不再钉 native"
+        rig.gate.use_native(sid).await,
+        "排空后谓词归准入语义（会话可解析即 true，与 P4 的开关 false 形态不同）"
     );
     // P4：谓词翻 false 也不再回 legacy/307——执行面请求仍本机处理（中间件无路由
     // 判定），run_status 走 native 控制面报空闲，assignment 全程零写入。

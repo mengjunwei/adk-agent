@@ -146,11 +146,9 @@ async fn mp1_1_terminal_emit_window_pins_status_and_serializes_next_run_order() 
         !st_mid.has_active_row,
         "收尾窗口 adk_runs 已无活跃非终态行：has_active_row 应为 false（run_stream 走回放 EOF）：{st_mid:?}"
     );
-    gate.set_enabled(false);
-    gate.set_rollout_percent(0);
     assert!(
         gate.use_native(session).await,
-        "M-P1-1：终态发射未完结窗口 drain-pin 仍钉在 native（即使开关已调 0）"
+        "M-P1-1：终态发射未完结窗口 drain-pin 仍钉在 native"
     );
 
     let c2 = control.clone();
@@ -209,9 +207,11 @@ async fn mp1_1_terminal_emit_window_pins_status_and_serializes_next_run_order() 
         },
     )
     .await;
+    // P5：排空（非终态行清空 + 终态发射沉降，上方 wait_until 已证）后谓词归
+    // 准入语义——会话行在且策略可解析即 true，无「开关关闭」false 形态。
     assert!(
-        !gate.use_native(session).await,
-        "全部 native 行与终态发射排空后，开关关闭会话才解除 native 钉住"
+        gate.use_native(session).await,
+        "排空后谓词归准入语义（会话可解析即 true）"
     );
 
     let rows = fx

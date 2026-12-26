@@ -94,9 +94,6 @@ pub struct HaSection {
     /// 容忍窗等比缩小（guard 掉租约后 takeover 门① 放行，防双跑仅剩 durable
     /// 心跳单保险），慎用。
     pub session_lease_ttl_secs: u64,
-    /// cluster assignment 行 TTL（秒）：sticky 路由新鲜度 + 接管检测窗口基数
-    /// （空闲会话的接管延迟 ≈ 本值 + 检测周期）。缺省 30（历史行为）。
-    pub assignment_ttl_secs: u64,
     /// nodes 表自注册心跳间隔（秒，P5 起无 gossip——本值即节点自注册心跳与失联
     /// 清理节奏，接管的 alive 判定输入之一）。缺省 5（历史行为）。
     pub node_sync_interval_secs: u64,
@@ -109,19 +106,11 @@ pub struct HaSection {
     /// 队列积压（crash 残留/未认领 run）的周期；inline 交接（同节点 begin 排干
     /// 捎带）不经此间隔。缺省 2000。
     pub attended_poll_interval_ms: u64,
-    /// adk-rust 原生多节点执行内核开关（需编译 feature `agent/native-kernel` 才会
-    /// 装配）：**P4 起默认 true——native 是唯一默认执行路径**（框架 DurableWorker +
-    /// 共享 DurableRunStore 独立队列 + SQL ApprovalStore wake 审批 + 控制面直查
-    /// DurableRunStore）。本开关是**紧急逃生口**保留项：P4 起进程内 legacy attended
-    /// 执行面已退役，置 false 的服务在装配段拒绝启动——回退 legacy 行为的唯一方式
-    /// 是**回滚部署 P3 及更早的二进制**（蓝图文书口径，见 `docs/arch/
-    /// native-adk-multinode-blueprint.md` §5 P4「开关口径声明」）。
-    pub native_kernel_enabled: bool,
-    /// 原生内核新会话灰度百分比（0..=100，**P4 起默认 100 = 全量放行**；白名单机制
-    /// 保留但默认为空、不产生收窄。已有 native 非终态行的会话由 drain-pin 继续钉在
-    /// native 直到排空。调低本值不再切回 legacy（P4 起 legacy 执行面已退役）——
-    /// 仅作为 native 准入的显式流量整形保留位）。
-    pub native_kernel_rollout_percent: u8,
+    /// **P5 起已移除的配置项（迁移注记）**：`native_kernel_enabled` 与
+    /// `native_kernel_rollout_percent` 已随 P5 legacy 残留清零整体删除——native 是
+    /// 唯一执行路径，无开关无灰度（准入只看 drain-pin 与会话存在性；紧急回退 =
+    /// 回滚部署 P5- 更早版本二进制，见蓝图 §5 P4「开关口径声明」P5 补记）。存量
+    /// toml 中的这两个键被 serde 忽略，可留可删。
     /// 原生 DurableWorker 单 attempt `run_timeout`（秒，默认 600）：超时由框架判 Failed
     /// 并经 `on_finish` 兜底发 RunError 终态行/帧；也约束优雅停机最坏等待。
     pub native_kernel_run_timeout_secs: u64,
@@ -145,12 +134,9 @@ impl Default for HaSection {
     fn default() -> Self {
         Self {
             session_lease_ttl_secs: 600,
-            assignment_ttl_secs: 30,
             node_sync_interval_secs: 5,
             attended_lease_ttl_secs: 60,
             attended_poll_interval_ms: 2000,
-            native_kernel_enabled: true,
-            native_kernel_rollout_percent: 100,
             native_kernel_run_timeout_secs: 600,
             native_agent_cache_max_entries: 256,
             native_steer_reclaim_secs: 30,
@@ -173,12 +159,6 @@ impl HaSection {
                 self.session_lease_ttl_secs
             )));
         }
-        if self.assignment_ttl_secs < 5 {
-            return Err(AppError::Invalid(format!(
-                "[ha] assignment_ttl_secs 必须 ≥ 5（sticky 路由/接管窗口下限），实际 {}",
-                self.assignment_ttl_secs
-            )));
-        }
         if self.node_sync_interval_secs < 1 {
             return Err(AppError::Invalid(format!(
                 "[ha] node_sync_interval_secs 必须 ≥ 1，实际 {}",
@@ -195,12 +175,6 @@ impl HaSection {
             return Err(AppError::Invalid(format!(
                 "[ha] attended_poll_interval_ms 必须 ≥ 200（恢复轮询间隔下限），实际 {}",
                 self.attended_poll_interval_ms
-            )));
-        }
-        if self.native_kernel_rollout_percent > 100 {
-            return Err(AppError::Invalid(format!(
-                "[ha] native_kernel_rollout_percent 必须 ≤ 100，实际 {}",
-                self.native_kernel_rollout_percent
             )));
         }
         if self.native_kernel_run_timeout_secs < 1 {

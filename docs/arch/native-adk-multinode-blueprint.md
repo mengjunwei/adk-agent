@@ -401,7 +401,7 @@
 
 #### P4 开关口径声明（owner 2026-12-26 拍板口径的落地表述）
 
-1. **native 是唯一默认执行路径**：`[ha] native_kernel_enabled` 默认值翻转为 **true**、
+1. **native 是唯一默认执行路径（P5 补记：开关面已整体移除——`[ha] native_kernel_enabled`/`native_kernel_rollout_percent` 配置项与 `ensure_native_kernel_enabled` 硬校验、准入 gate 的 enabled/rollout/白名单机制随 P5-M3 全部删除；native 无开关无灰度，紧急回退 = 回滚部署 P5- 更早版本二进制。下文 P4 口径保留作决策史）**：`[ha] native_kernel_enabled` 默认值翻转为 **true**、
    `native_kernel_rollout_percent` 默认 **100**（白名单机制保留但默认为空不产生收窄；
    hash 桶在 rollout=100 下退化为直通，机制保留作显式流量整形位）。**调低 rollout 的
    语义后果（Low-2）：未命中准入（白名单/比例）的新会话 `POST /run` 将被 submit 准入
@@ -526,7 +526,12 @@
 >   - **消费者穷举后整 crate 物理删除**：`consensus::` 消费面仅 admin-cli（M1 已摘）+ cluster_setup（本批摘）+ crate 自身测试；`cluster::Discovery`/`MembershipView`/`GOSSIP_PORT` 消费面仅 cluster_setup + crate 自身测试。`crates/consensus/` 目录删除；`crates/cluster/src/discovery.rs` 删除；workspace `openraft`/`rusqlite` 依赖、`consensus` path 键删除；server-core cluster feature 去除 `dep:consensus`；`util_crypto::internal_endpoint_token`/`tokens_equal`（唯一消费面是内部端点鉴权）与 util-crypto 的 `sha2` 依赖一并移除。
 >   - **集群组建/选主语义变化（声明）**：`crates/cluster/src/node_sync.rs` 重写为节点自注册心跳——周期 upsert 本节点行（state=active、addr/心跳刷新）+ 失联清理（心跳超 `HEARTBEAT_STALE_AFTER_SECS=30s` 的 active 行置 gone，事务内两步，任意节点可执行共享 DB 单事实源）；`ADK_BOOTSTRAP_MEMBERS` 组建回路与解析函数删除（自注册取代组建，env 不再被读取）；`[cluster]` 配置段（seeds）从 config 删除（solo 拒绝规则随之作废；旧 toml 未知段被 serde 忽略，兼容存量）；`raft.db` 不再落盘（存量部署旧文件直接废弃，成员以共享 DB 为准）；`ADK_NODE_ID` 语义收缩为「数据目录隔离号」（缺省拒启防多节点同机互踩 node-uuid）；gossip 7946 端口不再监听，节点间只需业务端口互通。
 >   - node_sync 测试重写（自注册幂等/换 addr 不换身份/失联清理只动 active 行，临时 SQLite 直验）。
-> - **M3（legacy/unused 清零 + 蓝图终章）**：见 §5 P4「开关口径声明」段的退役补充与本节验收实况（native_kernel_enabled/rollout 配置项移除、unused workspace 依赖清零、docs 运维文档同步）。
+> - **M3（legacy/unused 清零 + 蓝图终章）**：
+>   - `crates/config` `HaSection`：`native_kernel_enabled`/`native_kernel_rollout_percent`/`assignment_ttl_secs`（P4 预告的 sticky 残留）三配置项物理删除（validate 下限/上限检查同步删除；`serve` 入口 `ensure_native_kernel_enabled` 硬校验移除——存量 toml 中的这些键被 serde 忽略可留可删）。
+>   - `crates/agent` `NativeKernelConfig.enabled/rollout_percent/whitelist` 字段与 `NativeAdmissionGate` 的 enabled/rollout Atomic/白名单状态机删除——`use_native` 收敛为 `drain-pin || 终态发射未沉降（M-P1-1）|| 会话可解析`；`ADK_HA__NATIVE_KERNEL_WHITELIST` env 解析一并删除。
+>   - 退役面测试删除/改写：`serve_refuses_explicit_native_kernel_disabled`、`native_kernel_explicit_disabled_assembly_*`、`p2_gc_finished_runs_is_noop_when_native_disabled` 整体删除（前提形态不复存在）；`config_defaults_*`/p1 灰度断言/drain-pin 开关切换断言改写为 P5 口径；route_test「准入未命中」形态改为唯一合法形态（会话行缺失）。
+>   - unused 依赖清零：workspace 层 `admin-cli`/`admin-cli-core`/`inventory`/`sandbox-linux`/`sandbox-macos`/`sandbox-windows`/`server`/`time` 八项孤儿键移除；per-crate 层 http-api 的 `cluster`/`kv-redis`（P4 起 routing.rs 零引用）、util-crypto 的 `sha2`（internal_endpoint_token 随内部端点退役）等逐个 grep 核实后移除（不凭警告一刀切）。
+>   - 文档终章同步：本节 P4「开关口径声明」P5 补记、§3 退役面表（chitchat/openraft 行）、设计文档 §1.2 crate 树与 §3.1/3.2/D4 退役注记、`docs/local-dev-deploy.md` §9（部署不再需要 7946 端口/raft 目录，bootstrap 流程=自注册）、CLAUDE.md cluster 门禁口径（六 crate → 五 crate）。
 > - **回退口径（P5）**：纯代码退役，数据库 schema 零变更；紧急回退 = git revert/回滚部署 P4 版本二进制（旧二进制重开本地 raft.db 冷组建——`raft.db` 文件未删的节点才可；已删节点的成员以共享 DB 为准重新 bootstrap）。
 
 **人日汇总**：P1（8–11d）+ P2（6–8d）+ P3（3–4d）+ P4（8–10d）+ P5（4–6d）= **29–39 人日**（其中 P0 垂直切片与论证已完成，P3 因切片已实证可压到下限）。若 P1 把 steer/approve 一并提前接入以直去全部 307，可在总工期上再重叠节省 2–3 天。
