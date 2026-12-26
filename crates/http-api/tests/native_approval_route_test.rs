@@ -979,13 +979,15 @@ async fn http_native_cancel_parked_run_clears_cards_and_late_approve_is_4101() {
 }
 
 // ---------------------------------------------------------------------------
-// ⑤ 默认开关关（native_kernel_enabled=false）：审批链走 legacy 分流零变化
+// ⑤ native 运行时缺席形态（测试夹具不注入 rt）：审批链走 legacy 双寻址零变化
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_default_off_keeps_legacy_approval_path() {
-    // 不注入 native 运行时（= 生产默认 `native_kernel_enabled=false`）：
-    // 审批端点走 legacy 双寻址路径，未知 id 恒 4101、不触发任何 native 侧动作。
+    // 不注入 native 运行时（夹具形态；P4 起生产装配恒有 native rt——本测试锁定
+    // 的是分流判据的 None 臂：审批端点走 legacy 双寻址路径，未知 id 恒 4101、
+    // 不触发任何 native 侧动作。遗留 legacy 卡的 REST 收敛能力在 P4 退役 legacy
+    // 执行面后仍然保留——见 run.rs approve 双寻址路径）。
     let org = http_api::test_support::minimal_org().await;
     let app = http_api::build_router(org.state.clone());
     let token = format!(

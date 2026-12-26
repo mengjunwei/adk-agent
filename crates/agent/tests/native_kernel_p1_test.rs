@@ -147,8 +147,8 @@ async fn p2_admission_admits_confirm_policies_and_ask_rules_rollout_gates() {
     // P2 语义：native 内核已支持人工确认挂起（park + 窄表卡片 + REST 回填 + wake），
     // 故三档审批策略与启用中的强制 Ask 规则都不再把会话挡在 legacy——P1「只放
     // auto_approve / 排除 Ask 规则」的收窄随 `confirmation_leak` 防呆一并退役。
-    // 默认运行时开关（native_kernel_enabled=false / rollout 0%）行为不变：本测试用
-    // rollout=100 + enabled 才能观察准入面，生产缺省仍是零命中。
+    // P4 起默认即 enabled=true / rollout=100（全量放行）；本测试显式传参保持
+    // 对「显式配置准入面」的覆盖（与默认值翻转正交）。
     let toolset = build_registry(Vec::new());
     let fx = ClusterFixture::new(toolset).await;
     let (tenant, team, owner) = fx.add_tenant().await;

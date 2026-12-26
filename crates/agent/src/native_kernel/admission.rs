@@ -1,5 +1,10 @@
-//! P1 灰度准入与全路由统一谓词 `use_native(session_id)`（drain-pin、免确认策略、
-//! 团队强制 Ask 规则排除）与 legacy 侧反向跨队列启动栅栏（H-1）。
+//! P4 全量准入与全路由统一谓词 `use_native(session_id)`（drain-pin、策略可解析性、
+//! 确定性 hash 直通）。
+//!
+//! P4 口径：**全类型会话一律可进 native**——三档审批策略（auto_approve / ask_when_needed /
+//! always_confirm）及其缺省归一回全部被 `native_policy_supports_approvals` 放行（P2 已放
+//! 开工具侧 Ask 挂起与人工确认挂起；本模块不再存在任何策略/规则收窄分支），默认
+//! `rollout_percent = 100` 使 hash 桶退化为直通、白名单默认为空不产生收窄。
 
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
