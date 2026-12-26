@@ -89,6 +89,25 @@ impl session::SessionPurgeListener for NativePurgeBridge {
     }
 }
 
+/// A2：批删路径（`delete_tenant` / `delete_account` 的 raw SQL 批量 `DELETE FROM sessions`）
+/// 的同一座桥——复用单会话清理语义逐会话执行，保证「硬删目标下 native 派生表零孤儿行、
+/// 迟到 `on_finish` 不写 transcript 不发业务帧」与单会话 `purge` 完全一致。
+impl db_core::SessionBatchPurgeListener for NativePurgeBridge {
+    fn before_batch_purge<'a>(
+        &'a self,
+        sessions: &'a [(uuid::Uuid, uuid::Uuid)],
+    ) -> db_core::BatchPurgeFuture<'a> {
+        Box::pin(async move { self.0.hard_delete_sessions_cleanup(sessions).await })
+    }
+
+    fn after_batch_purge<'a>(
+        &'a self,
+        sessions: &'a [(uuid::Uuid, uuid::Uuid)],
+    ) -> db_core::BatchPurgeFuture<'a> {
+        Box::pin(async move { self.0.post_hard_delete_sessions_cleanup(sessions).await })
+    }
+}
+
 /// 按 profile 连接并迁移原生 SQL stores（只应在开关开启的启动阶段调用一次）。
 /// 测试可经 `sqlite_url_override` 指向临时库，绝不碰 `data/`。
 pub async fn connect_native_stores_for_profile(

@@ -74,11 +74,36 @@ pub struct RoleRow {
 pub struct TenantTeamService {
     db: db_core::Database,
     book: Arc<GrantsBook>,
+    /// 批量会话硬删的 native 派生行清理钩子（A2）：由 server-core 在 native 内核
+    /// 开启时注入；`None`（默认）= 批删行为与 main 完全一致。
+    batch_purge: std::sync::RwLock<Option<Arc<dyn db_core::SessionBatchPurgeListener>>>,
 }
 
 impl TenantTeamService {
     pub fn new(db: db_core::Database, book: Arc<GrantsBook>) -> Self {
-        Self { db, book }
+        Self {
+            db,
+            book,
+            batch_purge: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// 注入/移除批量会话硬删清理钩子（幂等；native 内核关闭时调 `None`）。
+    pub fn set_session_batch_purge_listener(
+        &self,
+        listener: Option<Arc<dyn db_core::SessionBatchPurgeListener>>,
+    ) {
+        *self
+            .batch_purge
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = listener;
+    }
+
+    fn batch_purge_listener(&self) -> Option<Arc<dyn db_core::SessionBatchPurgeListener>> {
+        self.batch_purge
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     // ---- 租户 ----
@@ -202,6 +227,13 @@ impl TenantTeamService {
     /// 逐用户失效判定缓存（本方法内部不失效：行删后再查集为空）。
     pub async fn delete_tenant(&self, tenant_id: Uuid) -> AppResult<Vec<Uuid>> {
         let affected = self.tenant_affected_users(tenant_id).await?;
+        // A2：批删前收集将删会话并交 native 清理桥（取消非终态 run、预占终态跳过标记
+        // ——不做不可逆物理删，业务事务仍可能回滚）。钩子 Err 即中止整批删除
+        //（业务侧一行未删、可安全重试）。
+        let doomed = self.tenant_session_ids(tenant_id).await?;
+        if let Some(l) = self.batch_purge_listener() {
+            l.before_batch_purge(&doomed).await?;
+        }
         let txn = self.db.conn().begin().await.map_err(db_err)?;
         let result = async {
             // UUID 以绑定参数下发（SQLite 侧 uuid 列是 16 字节 blob——文本字面量
@@ -408,7 +440,31 @@ impl TenantTeamService {
         }
         .await;
         finish(txn, result).await?;
+        // A2：批删提交后物理清理 native 派生行（会话行已物理删除）。失败仅告警
+        // ——不回滚已提交的删除，残留行由 native GC / 对账兜底。
+        if let Some(l) = self.batch_purge_listener()
+            && let Err(e) = l.after_batch_purge(&doomed).await
+        {
+            tracing::warn!(
+                tenant_id = %tenant_id,
+                error = %e,
+                "租户批删 native 后置派生清理告警（业务删除已提交）"
+            );
+        }
         Ok(affected)
+    }
+
+    /// 批删将物理删除的会话清单 `(tenant_id, session_id)`（A2 清理桥入参）。
+    async fn tenant_session_ids(&self, tenant_id: Uuid) -> AppResult<Vec<(Uuid, Uuid)>> {
+        let rows = db_entities::sessions::Entity::find()
+            .filter(db_entities::sessions::Column::TenantId.eq(tenant_id))
+            .all(self.db.conn())
+            .await
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|m| (m.tenant_id, m.id))
+            .collect::<Vec<_>>())
     }
 
     /// 租户的关联用户集（团队成员并集 ∪ 创建者锚）——删除/停用前的缓存失效名单。

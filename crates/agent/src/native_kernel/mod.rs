@@ -99,6 +99,11 @@ pub struct NativeKernelConfig {
     /// 后台 reconcile（approve wake 对账 + EXHAUST sweep + 周期 GC）轮询周期（默认 5s；
     /// 替代早期 500ms 密集空转，`list` 均带 `queue`/`states`/`limit` 服务端过滤）。
     pub reconcile_interval: Duration,
+    /// 原生终态 run 行保留期（默认 7 天）：GC 只删 `queue = self.queue` 且 state 为
+    /// completed/failed/cancelled 且 `updated_at_us` 早于保留期的行，每批 `LIMIT 500`
+    /// 循环到删完或达单轮上限。**绝不碰 legacy `attended` 与 goal/subagent `tasks`**
+    /// 队列，也绝不调用框架无 queue 过滤的 `.prune()`。
+    pub finished_retain: Duration,
 }
 
 impl Default for NativeKernelConfig {
@@ -117,6 +122,7 @@ impl Default for NativeKernelConfig {
             agent_cache_max_entries: 256,
             steer_reclaim_after: Duration::from_secs(30),
             reconcile_interval: Duration::from_secs(5),
+            finished_retain: Duration::from_secs(7 * 24 * 3600),
         }
     }
 }
@@ -140,6 +146,9 @@ impl From<&config::HaSection> for NativeKernelConfig {
             steer_reclaim_after: Duration::from_secs(ha.native_steer_reclaim_secs.max(1)),
             reconcile_interval: Duration::from_secs(
                 ha.native_kernel_reconcile_interval_secs.max(1),
+            ),
+            finished_retain: Duration::from_secs(
+                ha.native_kernel_finished_retain_secs.max(3600),
             ),
             ..Self::default()
         }

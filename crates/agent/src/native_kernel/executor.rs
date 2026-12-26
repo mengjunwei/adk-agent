@@ -988,6 +988,18 @@ impl NativeExecutor {
             }
         };
 
+        // A4：容量面板七桶分解（run 前请求前测量，整个 run 恒定快照——逐帧随
+        // `context_usage` 重复携带同一快照）。legacy `service::measure_breakdown`
+        // 同一装配入口（`context_breakdown::measure_for_attempt`），七桶口径单源。
+        // fail-open：测量失败/缺席逐桶记 0，绝不影响 run 主流程；线协议字段与格式不变。
+        let breakdown = crate::context_breakdown::measure_for_attempt(
+            self.deps.as_ref(),
+            &identity,
+            &content,
+            team_tools.as_ref(),
+        )
+        .await;
+
         let typed_user = match UserId::try_from(record.user_id.as_str()) {
             Ok(u) => u,
             Err(e) => return Ok(Self::fail_directive(e.to_string(), false, None)),
@@ -1168,7 +1180,13 @@ impl NativeExecutor {
                             .collect::<Vec<_>>()
                             .join("");
                     }
-                    for o in plan(&ev, &input.run_id, &mut deltas, spec.context_window, None) {
+                    for o in plan(
+                        &ev,
+                        &input.run_id,
+                        &mut deltas,
+                        spec.context_window,
+                        Some(&breakdown),
+                    ) {
                         if let Some(row) = o.row
                             && let Err(e) = self.append_transcript_locked(session_id, row).await
                         {

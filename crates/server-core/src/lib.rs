@@ -810,6 +810,22 @@ pub(crate) async fn build_domain_services(
         ))),
         None => sessions.set_purge_listener(None),
     }
+    // A2：批删路径（`delete_tenant` / `delete_account` 的 raw SQL 批量 `DELETE FROM sessions`，
+    // 绕过 `SessionService::purge`）同一座桥——批删前取消 native 非终态 run、批删提交后
+    // 物理清 native 派生行。开关关闭时两处置 None，批删行为与 main 完全一致。
+    match &native_rt {
+        Some(rt) => {
+            let bridge: Arc<dyn db_core::SessionBatchPurgeListener> = Arc::new(
+                crate::native_setup::NativePurgeBridge(Arc::clone(&rt.control)),
+            );
+            tenant_team.set_session_batch_purge_listener(Some(Arc::clone(&bridge)));
+            auth.set_session_batch_purge_listener(Some(bridge));
+        }
+        None => {
+            tenant_team.set_session_batch_purge_listener(None);
+            auth.set_session_batch_purge_listener(None);
+        }
+    }
     Ok(DomainServices {
         bus,
         auth,

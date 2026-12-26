@@ -221,6 +221,41 @@ impl ReadonlyContext for MeasureCtx {
     }
 }
 
+/// 请求前七桶分解的**统一装配入口**（legacy `service::measure_breakdown` 与 native
+/// `native_kernel::executor` 共用同源——两处各自拼 `BreakdownInputs` 会漂移）。
+///
+/// 会话快照一次装载：state 视图供工具面按 skill 激活态枚举 + 事件历史投影
+/// `messages` 桶；读取失败按空会话继续（新会话首轮同形态，breakdown 缺历史只少
+/// messages）。fail-open：逐桶 best-effort，绝不影响 run 主流程。
+pub(crate) async fn measure_for_attempt(
+    deps: &crate::deps::AgentDeps,
+    identity: &adk_core::AdkIdentity,
+    user_turn: &Content,
+    team_tools: &crate::deps::TeamTools,
+) -> Vec<ContextBreakdownItem> {
+    use adk_session::SessionService as _;
+    let snapshot = deps.sessions.get_for_identity(identity).await.ok();
+    let state_view = snapshot
+        .as_ref()
+        .map(|s| adk_session::State::all(s.state()));
+    let history_events = snapshot
+        .as_ref()
+        .map(|s| s.events().all())
+        .unwrap_or_default();
+    measure(BreakdownInputs {
+        base_instruction: crate::prompts::assemble_base_instruction(deps.subagent.get().is_some()),
+        skill_prompt_chars: team_tools.skill_prompt_chars,
+        tools: team_tools.toolset.clone(),
+        app_name: identity.app_name.as_ref().to_string(),
+        user_id: identity.user_id.as_ref().to_string(),
+        session_id: identity.session_id.as_ref().to_string(),
+        state_view,
+        history_events,
+        user_turn: user_turn.clone(),
+    })
+    .await
+}
+
 /// 分解测量输入（service 层组装；字段语义见模块头注分桶映射）。
 pub(crate) struct BreakdownInputs {
     /// 装配层基础指令（BASE [+ SUBAGENT_HINTS]，prompts::assemble_base_instruction

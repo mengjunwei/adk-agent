@@ -1085,6 +1085,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tracing",
  "util",
  "util-crypto",
  "uuid",
@@ -1095,6 +1096,7 @@ dependencies = [
 name = "authz"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "config",
  "db-core",
@@ -1104,6 +1106,7 @@ dependencies = [
  "kv-memory",
  "sea-orm",
  "tokio",
+ "tracing",
  "util",
  "uuid",
 ]
@@ -2234,7 +2237,9 @@ dependencies = [
  "db-entities",
  "sea-orm",
  "sea-orm-migration",
+ "sqlx",
  "tokio",
+ "tracing",
  "util",
  "uuid",
 ]
