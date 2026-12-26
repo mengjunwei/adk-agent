@@ -52,7 +52,6 @@ fn clone_inner_for_node(
         sessions: base.sessions.clone(),
         transcript: base.transcript.clone(),
         key: base.key.clone(),
-        agent: base.agent.clone(),
         approval: base.approval.clone(),
         #[cfg(feature = "mcp")]
         mcp: base.mcp.clone(),
@@ -74,8 +73,6 @@ fn clone_inner_for_node(
         static_dir: base.static_dir.clone(),
         embedded: base.embedded,
         allowed_origins: base.allowed_origins.clone(),
-        // 每节点独立本机 RunRegistry（证明 native 路径不依赖它）；bus 为不同 EventBus 实例包同一 broker。
-        runs: Arc::new(crate::routes::RunRegistry::default()),
         native_kernel: None,
     }
 }
@@ -297,7 +294,6 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         sessions,
         transcript,
         key,
-        agent: None, // 端到端测试用 mock 注入（inject_mock_agent）
         native_kernel: None,
         // 审批域恒开挂点：ask-answer 回填链路端到端可用（Task 11）。
         // 单实例构造（组织基座 Task 2.1 去固化租户）
@@ -337,7 +333,6 @@ async fn minimal_inner() -> (Inner, Uuid, Uuid, Uuid) {
         static_dir: None,
         embedded: false,
         allowed_origins: Vec::new(),
-        runs: std::sync::Arc::new(crate::routes::RunRegistry::default()),
     };
     // 审计记录挂 no-op（测试不落审计行；真实实现由 server-core 装配直填，ledger ⑤）
     inner.audit = Some(Arc::new(crate::audit::NoopRecorder));
@@ -362,181 +357,7 @@ fn mk_storage() -> storage::ObjectStorage {
         .unwrap_or_else(|e| panic!("测试存储装配失败: {e}"))
 }
 
-// ---------------------------------------------------------------------------
-// mock agent 注入（Task 11）：MockLlm 脚本回放 + AgentDeps 装配 + 审批域注入
-// ---------------------------------------------------------------------------
-
-/// 测试注入口：注入 mock AgentService（MockLlm 脚本回放：单轮文本响应 + usage）。
-/// 契约 A：AgentService::new(AgentDeps) 为同步构造（无 .await）；approvals 字段接
-/// approval::ApprovalGateImpl（None = 无审批模式：工具确认一律超时拒绝）。
-pub fn mock_agent_echo(
-    db: db_core::Database,
-    storage: storage::ObjectStorage,
-    approval: Option<Arc<approval::ApprovalGateImpl>>,
-) -> Arc<agent::AgentService> {
-    // llm::test_support::MockLlm（feature test-support，契约 E 测试面）：脚本回放
-    // LlmResponse + 录制 LlmRequest；install_default 后 ProviderFactory::build 的
-    // test-support 分支优先返回该 mock，端到端用例不触网。
-    let mut resp =
-        adk_core::LlmResponse::new(adk_core::Content::new("mock-model").with_text("你好，世界"));
-    resp.turn_complete = true; // 单轮收束（脚本耗尽会被 Runner 视作上游故障）
-    resp.usage_metadata = Some(adk_core::UsageMetadata {
-        prompt_token_count: 1,
-        candidates_token_count: 2,
-        total_token_count: 3,
-        ..Default::default()
-    });
-    llm::test_support::install_default(std::sync::Arc::new(llm::test_support::MockLlm::new(
-        "mock",
-        vec![vec![resp]],
-    )));
-    let leases = Arc::new(agent::StoreSessionLease::new(Arc::new(
-        adk_core::InMemoryLeaseStore::new(),
-    ))); // 契约 D 框架桥接（进程内 InMemory store——测试形态零 DB 依赖）
-    let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), storage));
-    let sessions = Arc::new(session_store::DbSessionService::new(
-        db.clone(),
-        transcript::TranscriptStore::new(db.clone(), mk_storage()),
-    ));
-    std::sync::Arc::new(agent::AgentService::new(agent::AgentDeps {
-        db,
-        transcript,
-        sessions,
-        resolver: std::sync::Arc::new(llm::ModelResolver::new(std::sync::Arc::new(
-            MockModelSource,
-        ))),
-        tools: std::sync::Arc::new(agent::StaticToolset::new(std::sync::Arc::new(
-            tools::ToolRegistry::new(),
-        ))),
-        attachments: std::sync::Arc::new(attachments::AttachmentNormalizer::new(
-            attachments::NormalizeConfig::default(),
-        )),
-        governor: std::sync::Arc::new(tools::OutputGovernor::new(
-            64 * 1024,
-            util_redact::Redactor::new(),
-        )),
-        approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
-        leases,
-        native_cross_guard: None,
-        approval_timeout: std::time::Duration::from_secs(30),
-        lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
-        window_slot: None,
-        board: None,
-        // 无人值守 run store（Task 5）：http-api 测试为 attended 路径，恒 None
-        durable_runs: None,
-        // 记忆后端（[memory] 域）：http-api 测试不装配，恒 None（零泄漏缺省）
-        memory: None,
-        // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
-        attended_runs: None,
-        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
-        // 子代理宿主装配槽（P3 Task 5）：http-api 测试为 attended 路径，槽恒空
-        subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
-    }))
-}
-
-/// mock 模型源：恒解析到 mock 假模型（契约 E 三方法；ProviderFactory 的 test-support
-/// 覆盖点优先返回已注册 MockLlm，binding 只需给出协议合法的 ResolvedModel）。
-struct MockModelSource;
-
-/// 带工具注册的 mock agent 构造（审批恢复链 e2e 用）：`customize` 在空注册表上
-/// 注册工具（如 builtin ask_user），其余装配与 [`mock_agent_echo`] 同构——
-/// 审批域注入（None = 无审批模式）与 MockLlm 脚本回放（install_default 由调用方负责）。
-pub fn mock_agent_with_tools(
-    db: db_core::Database,
-    storage: storage::ObjectStorage,
-    approval: Option<Arc<approval::ApprovalGateImpl>>,
-    customize: impl FnOnce(&mut tools::ToolRegistry),
-) -> Arc<agent::AgentService> {
-    let mut registry = tools::ToolRegistry::new();
-    customize(&mut registry);
-    let leases = Arc::new(agent::StoreSessionLease::new(Arc::new(
-        adk_core::InMemoryLeaseStore::new(),
-    )));
-    let transcript = Arc::new(transcript::TranscriptStore::new(db.clone(), storage));
-    let sessions = Arc::new(session_store::DbSessionService::new(
-        db.clone(),
-        transcript::TranscriptStore::new(db.clone(), mk_storage()),
-    ));
-    std::sync::Arc::new(agent::AgentService::new(agent::AgentDeps {
-        db,
-        transcript,
-        sessions,
-        resolver: std::sync::Arc::new(llm::ModelResolver::new(std::sync::Arc::new(
-            MockModelSource,
-        ))),
-        tools: std::sync::Arc::new(agent::StaticToolset::new(std::sync::Arc::new(registry))),
-        attachments: std::sync::Arc::new(attachments::AttachmentNormalizer::new(
-            attachments::NormalizeConfig::default(),
-        )),
-        governor: std::sync::Arc::new(tools::OutputGovernor::new(
-            64 * 1024,
-            util_redact::Redactor::new(),
-        )),
-        approvals: approval.map(|a| a as std::sync::Arc<dyn tools::ApprovalStore>),
-        leases,
-        native_cross_guard: None,
-        approval_timeout: std::time::Duration::from_secs(30),
-        lease_ttl: std::time::Duration::from_secs(600), // 测试缺省档（= [ha] 缺省）
-        window_slot: None,
-        board: None,
-        // 无人值守 run store：http-api 测试为 attended 路径，恒 None
-        durable_runs: None,
-        // 记忆后端（[memory] 域）：http-api 测试不装配，恒 None（零泄漏缺省）
-        memory: None,
-        // attended durable 镜像面（HA H2）：测试形态不装配，恒 None
-        attended_runs: None,
-        audit: None, // 治理审计挂点（对账裁定项二）——测试形态旁路
-        // 子代理宿主装配槽：http-api 测试为 attended 路径，槽恒空
-        subagent: std::sync::Arc::new(agent::SubagentSlot::empty()),
-    }))
-}
-
-#[async_trait::async_trait]
-impl llm::ModelSource for MockModelSource {
-    async fn session_model(
-        &self,
-        _tenant_id: uuid::Uuid,
-        _session_id: uuid::Uuid,
-    ) -> util::AppResult<Option<uuid::Uuid>> {
-        Ok(None)
-    }
-    async fn global_default(&self, _tenant_id: uuid::Uuid) -> util::AppResult<Option<uuid::Uuid>> {
-        Ok(Some(uuid::Uuid::nil()))
-    }
-    async fn binding(
-        &self,
-        _tenant_id: uuid::Uuid,
-        _model_id: uuid::Uuid,
-    ) -> util::AppResult<llm::ResolvedModel> {
-        Ok(llm::ResolvedModel {
-            // 契约 E 九字段
-            model_id: uuid::Uuid::nil(),
-            model_key: "mock-model".into(),
-            protocol: llm::ProviderProtocol::OpenAiCompatible,
-            base_url: "http://127.0.0.1:9".into(),
-            api_key: String::new(),
-            context_window: 100_000,
-            thinking: false,
-            vision: false,
-            max_output: 4096,
-        })
-    }
-}
-
 impl crate::state::AppState {
-    /// 注入 mock AgentService：仅装配期（AppState 共享/build_router 前）可调用——
-    /// Arc 独占窗口与 set_embedded 同款约束（共享后静默忽略，debug 构建断言失败）。
-    pub fn inject_mock_agent(&mut self, agent: std::sync::Arc<agent::AgentService>) {
-        let exclusive = Arc::get_mut(&mut self.inner);
-        debug_assert!(
-            exclusive.is_some(),
-            "inject_mock_agent 需在 AppState 共享（clone/构建 router）前调用"
-        );
-        if let Some(inner) = exclusive {
-            inner.agent = Some(agent);
-        }
-    }
-
     /// ask-answer 文本回填链路的端到端用例注入审批域（须在 build_router 前，与
     /// inject_mock_agent 同受 Arc::get_mut 时序约束；approve 链路走 agent.approve 无需注入）。
     pub fn inject_native_kernel_runtime(

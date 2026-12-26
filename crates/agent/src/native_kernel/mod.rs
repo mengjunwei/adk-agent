@@ -26,8 +26,7 @@ mod node;
 mod stores;
 
 pub use admission::{
-    NativeAdmissionGate, NativeLegacyCrossGuard, NativeRoutePredicate,
-    native_policy_supports_approvals, session_admits_native_policy,
+    NativeAdmissionGate, native_policy_supports_approvals, session_admits_native_policy,
 };
 pub use executor::{
     NativeExecutor, NativeModelProvider, NativeModelSpec, ResolverModelProvider,
@@ -63,9 +62,9 @@ pub const NATIVE_QUEUE: &str = "attended-native";
 pub const NATIVE_EXHAUST_ERROR_PREFIX: &str = "attempts exhausted: ";
 
 pub(crate) const DIRECTIVE_KEY: &str = "__adk_native_kernel_directive";
-/// 跨链准入临界区/会话写锁短 TTL（秒）：正常临界区仅数次 SQL 往返（毫秒级），
-/// 崩溃残留最长 15s 过期自愈，不用 600s 长 TTL 防锁死。
-pub(crate) const ADMISSION_LOCK_TTL_SECS: u64 = 15;
+// P4：跨链准入短锁（`session:{id}` guard 15s 临界区）已随 legacy 执行面退役——
+// native submit 间由 `concurrency_key` + `OnConflict` 唯一仲裁，跨链互斥不再有
+// 对侧；写短锁 `native-tx-write:{id}`（fence.rs WRITE_LOCK_*）保留。
 
 /// 内核配置（`[ha] native_kernel_enabled` 控制运行时是否装配；**P4 起默认 true**——
 /// native 是唯一默认执行路径，legacy attended 执行面已随 P4 退役，开关语义为

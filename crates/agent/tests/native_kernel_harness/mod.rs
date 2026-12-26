@@ -20,7 +20,7 @@ use agent::native_kernel::{
     NativeControlPlane, NativeExecutor, NativeKernelConfig, NativeModelProvider, NativeModelSpec,
     NativeStores, NativeWorker, SessionFrameBus, SliceRunStore,
 };
-use agent::{AgentDeps, RunInput, StaticToolset, StoreSessionLease, SubagentSlot};
+use agent::{AgentDeps, RunInput, StaticToolset, SubagentSlot};
 use bus::EventBus;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 use tokio::sync::mpsc;
@@ -166,6 +166,14 @@ pub async fn seed_tenant_and_user(db: &db_core::Database, tenant: Uuid, owner: U
 
 impl ClusterFixture {
     pub async fn new(toolset: Arc<dyn adk_core::Toolset>) -> Self {
+        Self::with_toolset_fn(|_| toolset).await
+    }
+
+    /// 工具集工厂形态：夹具建库后回调构造工具集（策略链测试用——GatedTool 的
+    /// PolicyGate 需要持夹具同库的 `ApprovalGateImpl`，会话策略解析读同一 sessions 表）。
+    pub async fn with_toolset_fn(
+        make: impl FnOnce(&db_core::Database) -> Arc<dyn adk_core::Toolset>,
+    ) -> Self {
         let dir =
             std::env::temp_dir().join(format!("adk-native-kernel-{}", Uuid::now_v7().simple()));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("创建临时目录失败：{e}"));
@@ -195,6 +203,7 @@ impl ClusterFixture {
             db.clone(),
             transcript::TranscriptStore::new(db.clone(), storage),
         ));
+        let tools = make(&db);
         let run_path = dir.join("native-runs.db");
         let run_url = format!(
             "sqlite://{}?mode=rwc",
@@ -206,7 +215,7 @@ impl ClusterFixture {
             broker: Arc::new(kv_memory::MemoryPubSub::new(4096)),
             run_url,
             sessions,
-            tools: Arc::new(StaticToolset::new(toolset)),
+            tools: Arc::new(StaticToolset::new(tools)),
             _dir_guard: guard,
             native_pools: std::sync::Mutex::new(Vec::new()),
         }
@@ -234,26 +243,28 @@ impl ClusterFixture {
     }
 
     pub fn make_deps(&self) -> Arc<AgentDeps> {
-        let leases: Arc<dyn agent::SessionLease> = Arc::new(StoreSessionLease::new(Arc::new(
-            adk_core::InMemoryLeaseStore::new(),
-        )));
-        self.make_deps_with(leases, None)
-    }
-
-    pub fn make_deps_with(
-        &self,
-        leases: Arc<dyn agent::SessionLease>,
-        cross: Option<Arc<dyn agent::deps::SessionStartCrossGuard>>,
-    ) -> Arc<AgentDeps> {
-        self.make_deps_full(leases, cross, None)
+        self.make_deps_full(None)
     }
 
     /// P2：带审批域（窄表 `approval_pending` 投影 / 决定消费面）的 deps——审批闭环
     /// 测试必须装配 `Some`（工具内确认 `hold_or_take_decision` 与 park 投影都走它）。
+    /// 写短锁走进程内 `InMemoryLeaseStore`（`native-tx-write:{id}` 命名空间语义与
+    /// 生产一致）；需要 spy/追踪底层租约行的用例走 [`Self::make_deps_with_lease_store`]。
     pub fn make_deps_full(
         &self,
-        leases: Arc<dyn agent::SessionLease>,
-        cross: Option<Arc<dyn agent::deps::SessionStartCrossGuard>>,
+        approvals: Option<Arc<dyn tools::ApprovalStore>>,
+    ) -> Arc<AgentDeps> {
+        self.make_deps_with_lease_store(
+            Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
+            approvals,
+        )
+    }
+
+    /// 自定义写短锁底层 `LeaseStore`（spy/追踪测试；P4 起 guard 桥已退役——直接传
+    /// 框架 `LeaseStore`）。
+    pub fn make_deps_with_lease_store(
+        &self,
+        lease_store: Option<Arc<dyn adk_core::LeaseStore>>,
         approvals: Option<Arc<dyn tools::ApprovalStore>>,
     ) -> Arc<AgentDeps> {
         let storage_cfg = config::StorageSection {
@@ -284,16 +295,13 @@ impl ClusterFixture {
                 util_redact::Redactor::new(),
             )),
             approvals,
-            leases: leases.clone(),
-            native_cross_guard: cross,
+            lease_store,
             approval_timeout: Duration::from_secs(30),
-            lease_ttl: Duration::from_secs(600),
             window_slot: None,
             board: None,
             subagent: Arc::new(SubagentSlot::empty()),
             durable_runs: None,
             memory: None,
-            attended_runs: None,
             audit: None,
         })
     }
@@ -347,13 +355,7 @@ impl ClusterFixture {
     ) -> Arc<NativeControlPlane> {
         Arc::new(NativeControlPlane::new(
             cfg.clone(),
-            self.make_deps_full(
-                Arc::new(StoreSessionLease::new(Arc::new(
-                    adk_core::InMemoryLeaseStore::new(),
-                ))),
-                None,
-                approvals,
-            ),
+            self.make_deps_full(approvals),
             Arc::new(SliceRunStore::new(stores.inner_runs.clone())),
             stores,
             self.bus_for_node(),
@@ -382,13 +384,7 @@ impl ClusterFixture {
         custom_worker_cfg: Option<adk_server::background::DurableWorkerConfig>,
         approvals: Option<Arc<dyn tools::ApprovalStore>>,
     ) -> Arc<SimNode> {
-        let deps = self.make_deps_full(
-            Arc::new(StoreSessionLease::new(Arc::new(
-                adk_core::InMemoryLeaseStore::new(),
-            ))),
-            None,
-            approvals,
-        );
+        let deps = self.make_deps_full(approvals);
         let slice_runs = Arc::new(SliceRunStore::new(stores.inner_runs.clone()));
         let executor = Arc::new(NativeExecutor::new(
             cfg.clone(),

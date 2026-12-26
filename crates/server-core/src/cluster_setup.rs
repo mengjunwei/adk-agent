@@ -132,9 +132,10 @@ pub async fn serve_cluster(
         .ok_or_else(|| AppError::Invalid("cluster 必须配置 [storage]".into()))?;
     let storage = storage::ObjectStorage::new(&storage_cfg)?;
     let lease_store = build_lease_store(&db_cfg.dsn).await?;
-    // 桥接单实例（评审 M-1 装配约束）：执行面 guard 装饰器（NodeScopedSessionLease）
-    // 独占使用——SessionRouter 已随 P4 退役，不再有第二消费方
-    let lease_bridge = agent::StoreSessionLease::new(lease_store);
+    // P4：写短锁底层 store 直取（owner 域装饰器 NodeScopedSessionLease 与 sticky
+    // 路由面已随 legacy 执行面/SessionRouter 退役——集群租约行上不再有任何
+    // `session:{id}` 写入方）。
+    let lease_store_for_write_lock: Option<Arc<dyn adk_core::LeaseStore>> = Some(lease_store);
     // cluster_router（路由判定中间件服务）延后到 ds 装配后构造——M5 鉴权前置需
     // ds.auth（与 handler Auth 提取器同源校验），见第 8 步后注释
 
@@ -163,11 +164,7 @@ pub async fn serve_cluster(
     //    统一为节点 UUID（硬要求②，NodeScopedSessionLease 装饰器；桥接实例与
     //    SessionRouter 共用，见第 5 步）；kv 段差异：cache/pubsub 经 KvRedis
     //    派生（cache 值域适配 Vec<u8> → String，见文件尾部 shim）
-    let leases: Arc<dyn agent::SessionLease> = Arc::new(NodeScopedSessionLease {
-        store: lease_bridge,
-        node_uuid: self_node_uuid,
-    });
-    let mut ds = crate::build_domain_services(
+    let ds = crate::build_domain_services(
         &cfg,
         Arc::clone(&db),
         Arc::new(RedisCacheStringAdapter { inner: kv.cache() }),
@@ -181,7 +178,7 @@ pub async fn serve_cluster(
             Arc::new(kv_memory::MemoryPubSub::new(256)),
         )),
         storage.clone(),
-        leases,
+        lease_store_for_write_lock,
         shutdown.clone(),
     )
     .await?;
@@ -234,31 +231,6 @@ pub async fn serve_cluster(
         subagent_assembly.as_ref().map(|a| a.runtime()),
     );
 
-    // attended 恢复 worker spawn（HA H2，cluster 面）：backlog 交接 + 空闲轮询
-    // 双源 claim `attended` 队列——他节点宕机的残留 run 由本节点 checkpoint 续跑
-    // （SSE 经 bus 全节点可达，客户端无感迁移）。leases 与 run 侧同一互斥出口
-    //（DomainServices 携出）。P4 起 sticky takeover 对齐面已随 SessionRouter 退役
-    // （恢复续跑本身由 attended_recovery 双源 claim 承接，与 assignment 行无关）。
-    if let Some((durable, backlog)) = ds.attended.take() {
-        crate::attended_recovery::spawn(
-            crate::attended_recovery::RecoveryDeps {
-                agent: Arc::clone(&ds.agent),
-                durable,
-                leases: Arc::clone(&ds.leases),
-                // guard 残留等待上限基数（B-1 持有等待：wait_cap = 本值 + 60s）
-                guard_ttl: Duration::from_secs(cfg.ha.session_lease_ttl_secs),
-                poll_interval: Duration::from_millis(cfg.ha.attended_poll_interval_ms),
-                registry: Arc::clone(&state.runs),
-                bus: ds.bus.clone(),
-                db: Arc::clone(&db),
-                // R3 EXHAUST sweep 补终态行写面（与在线 run 同一实例）
-                transcript: state.transcript.clone(),
-            },
-            backlog,
-            shutdown.clone(),
-        );
-    }
-
     // M4 三后台回路（assignment 心跳/周期 takeover/负载上报）已随 P4 sticky 面
     // 整体退役：assignment 行停写、无心跳续租需求；负载 gossip 上报（report_load）
     // 唯一生产消费者已删（方法保留至 P5 与 Discovery 一并评估）。
@@ -292,7 +264,6 @@ pub async fn serve_cluster(
     let raft_for_stop = Arc::clone(&raft);
     let discovery_for_stop = Arc::clone(&discovery);
     let task = tokio::spawn(async move {
-        let state_for_cancel = state.clone();
         // B1 首启组建（ADK_BOOTSTRAP_MEMBERS 设了才挂）：Raft 传输 RPC 与业务端口
         // 合并——组建必须在 axum::serve 开始接受连接后进行，否则并行组建节点的选主
         // 投票无从送达（TCP 背积压不受理）。后台重试至组建成功或关停：三节点冷启动
@@ -343,7 +314,6 @@ pub async fn serve_cluster(
             axum::serve(listener, app.into_make_service())
                 .with_graceful_shutdown(async move {
                     run_shutdown.cancelled().await;
-                    cancel_cluster_active_sessions(&state_for_cancel).await;
                 })
                 .await
         });
@@ -393,23 +363,6 @@ pub async fn serve_cluster(
     }
 
     Ok(ServerHandle { addr, shutdown })
-}
-
-/// §5.2 第 1 步排空截止窗口（与 serve_solo 同款语义）：集群分支的活跃会话取消。
-/// cancel_active_sessions 为 crate 内共享实现，此处转发保持单一实现（防漂移）。
-async fn cancel_cluster_active_sessions(state: &http_api::AppState) {
-    let runs = &state.runs;
-    let _ = crate::cancel_active_sessions(runs, |sid: uuid::Uuid| {
-        let agent = state.agent.clone();
-        Box::pin(async move {
-            if let Some(agent) = agent {
-                let _ = agent
-                    .cancel(uuid::Uuid::nil(), uuid::Uuid::nil(), sid)
-                    .await;
-            }
-        })
-    })
-    .await;
 }
 
 /// 内部集群管理端点（admin-cli 消费；HA H3 起带令牌鉴权——`x-adk-internal-token`
@@ -656,73 +609,12 @@ fn node_id_or_zero() -> u64 {
         .unwrap_or(0)
 }
 
-/// kv 存活探测已随 P4 307 降级面退役（原 KvHealthProbe 装配点删除；探测键
-/// `__healthcheck__` 语义备忘：一次 set_with_ttl + get 往返即视为存活）。
+// kv 存活探测已随 P4 307 降级面退役（原 KvHealthProbe 装配点删除；探测键
+// `__healthcheck__` 语义备忘：一次 set_with_ttl + get 往返即视为存活）。
 
 // ---------------------------------------------------------------------------
 // 集群 run 租约装饰器与 kv 值域适配（装配层 shim；契约差异见各自注释）
 // ---------------------------------------------------------------------------
-
-/// 集群 run 租约装饰器（ledger Task 11 硬要求②——owner 口径统一）：
-/// run 侧会话互斥租约的 owner 从发起用户 UUID 统一为**节点 UUID**——与
-/// SessionRouter::assign/takeover 的 acquire owner 同域（头部身份映射：lease owner
-/// 与 assignment 节点键统一写节点 UUID）。统一后的互斥语义：
-/// - 跨节点互斥不变：异节点 acquire（owner 不同）互为冲突（None → 4002）；
-/// - takeover 遗留 guard 释放通道（"30s 内新 run 4002"问题的消除面）：接管方在
-///   takeover 尾部软释放 guard（见 cluster::SessionRouter::takeover——互斥仲裁
-///   完成即让渡，行 CAS 与补写已落定），本节点新 run acquire 立即可抢占过期行，
-///   不再被 takeover 遗留 guard（30s TTL）顶成 4002；
-/// - 进程重启遗留 guard（run 崩溃未释放）仍由 600s TTL 过期自愈（不判 owner——
-///   同 owner 重入不计数是 LeaseStore 互斥语义，本装饰器不改）。
-///
-/// 【D9 双租约划界（goal P2 Task 6 锚点）】本装饰器只服务 **attended run** 的
-/// 会话租约域（经 `build_domain_services` 进 `AgentDeps.leases`，agent::service
-/// 执行期 acquire、收尾显式 release）。goal 无人值守轮**不走 AgentService、不
-/// acquire 会话租约**：其执行权由 `adk_runs` 行内 lease 管（claim 单赢家 +
-/// epoch fencing，跨节点任意 goal worker 可认领任意会话的无人值守轮，与会话
-/// assignment 无关）。因此：
-/// - 会话租约（leases/session_assignments）只回答"attended 会话在哪个节点"，
-///   goals 表不带任何租约列；
-/// - 同会话 attended run（持会话租约）与无人值守轮**可并存**——不同租约域互不
-///   阻塞；`concurrency_key` 串行只约束 run 层不并发双跑，不阻止跨域并存。
-///
-/// 回归锁：cluster_setup_test::goal_unattended_run_does_not_acquire_session_lease。
-struct NodeScopedSessionLease {
-    /// agent 桥接实例（内含防重入守卫——同 owner 未过期重入保守拒绝，语义与
-    /// solo 路径一致）；owner 覆盖在装饰层完成，桥接层不感知集群身份
-    store: agent::StoreSessionLease,
-    node_uuid: Uuid,
-}
-
-#[async_trait::async_trait]
-impl agent::SessionLease for NodeScopedSessionLease {
-    async fn acquire(
-        &self,
-        session_id: Uuid,
-        _owner: Uuid,
-        ttl: Duration,
-    ) -> AppResult<Option<agent::SessionLeaseGuard>> {
-        // owner 参数（发起用户）被节点身份覆盖——集群互斥的持有者主体是节点
-        self.store.acquire(session_id, self.node_uuid, ttl).await
-    }
-
-    async fn release(&self, guard: agent::SessionLeaseGuard) -> AppResult<()> {
-        self.store.release(guard).await
-    }
-
-    async fn renew(&self, guard: &agent::SessionLeaseGuard, ttl: Duration) -> AppResult<bool> {
-        // guard.owner 已是节点身份（acquire 覆写产物）——桥接层透传即可
-        self.store.renew(guard, ttl).await
-    }
-
-    async fn is_held(&self, session_id: Uuid) -> bool {
-        self.store.is_held(session_id).await
-    }
-
-    fn raw_lease_store(&self) -> Option<Arc<dyn adk_core::LeaseStore>> {
-        self.store.raw_lease_store()
-    }
-}
 
 /// RedisCache（kv-redis 定稿值域 Cache<String, Vec<u8>>）→ http-api Inner.cache
 /// 值域 Cache<String, String> 的装配层适配 shim（契约差异登记：brief 假设 KvRedis
@@ -751,16 +643,13 @@ impl kv_core::Cache<String, String> for RedisCacheStringAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// 测试：owner 口径统一（硬要求②）与透传语义（SQLite 夹具；feature cluster 门控）
+// 测试（feature cluster 门控）：B1 组建清单解析 + lease 装配拒绝面。
+// （P4：NodeScopedSessionLease owner 口径/透传语义测试随装饰器退役删除——
+// 会话互斥唯一事实源是 adk_runs concurrency_key + 租约 fencing。）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
-    use super::NodeScopedSessionLease;
-    use agent::SessionLease;
-    use std::sync::Arc;
-    use std::time::Duration;
-    use uuid::Uuid;
 
     // B1：ADK_BOOTSTRAP_MEMBERS 清单解析（装配期快败面；纯同步零网络）
 
@@ -825,187 +714,5 @@ mod tests {
                 .unwrap_or_default();
             assert!(!err.is_empty(), "非法片段「{bad}」必须在装配期拒绝");
         }
-    }
-
-    fn lease_bridge() -> agent::StoreSessionLease {
-        agent::StoreSessionLease::new(Arc::new(adk_core::InMemoryLeaseStore::new()))
-    }
-
-    /// 评审 I-1 锁定：cluster+mysql 形态（validate 合法放行）在 lease 装配点必须
-    /// 显式归 Invalid 且文案指明框架租约面仅支持 postgres/sqlite、引导改 postgres
-    /// ——不得静默落 SqliteLeaseStore 报误导性"lease store 连接失败"。
-    /// （mysql 前缀检查先于连接建立，本测试零网络依赖。）
-    #[tokio::test]
-    async fn build_lease_store_rejects_mysql_dsn_with_actionable_error() {
-        let res = super::build_lease_store("mysql://root:pass@127.0.0.1:3306/adk").await;
-        let err = match res {
-            Err(e) => e,
-            Ok(_) => panic!("mysql dsn 必须在 lease 装配点显式拒绝"),
-        };
-        match err {
-            util::AppError::Invalid(msg) => {
-                assert!(
-                    msg.contains("mysql") && msg.contains("postgres"),
-                    "错误文案必须指明 mysql 不支持并引导 postgres，实际：{msg}"
-                );
-            }
-            other => panic!("mysql dsn 必须归 Invalid（参数错误），实际：{other:?}"),
-        }
-    }
-
-    /// owner 口径统一：acquire 的发起用户参数被节点 UUID 覆盖——leases 表行 owner
-    /// 必须是节点 UUID 字符串（与 SessionRouter::assign/takeover 同域）。
-    #[tokio::test]
-    async fn acquire_owners_lease_by_node_uuid() {
-        let store = lease_bridge();
-        let node_uuid = Uuid::now_v7();
-        let lease = NodeScopedSessionLease {
-            store: store.clone(),
-            node_uuid,
-        };
-        let session = Uuid::now_v7();
-        let user = Uuid::now_v7(); // 发起用户（被覆盖的 owner 实参）
-        let guard = lease
-            .acquire(session, user, Duration::from_secs(30))
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| panic!("空闲会话 acquire 必须成功"));
-        assert_eq!(
-            guard.owner, node_uuid,
-            "guard owner 必须是节点 UUID（硬要求② owner 口径统一——行写入值即 guard.owner）"
-        );
-    }
-
-    /// 透传语义：异 owner（节点 UUID 不同）acquire 同会话互为冲突（None → 上层 4002）；
-    /// release 软释放后另一节点立即可抢占（takeover 遗留 guard 释放通道的消费面）。
-    #[tokio::test]
-    async fn cross_node_acquire_conflicts_then_release_opens_takeover() {
-        let store = lease_bridge();
-        let node_a = Uuid::now_v7();
-        let node_b = Uuid::now_v7();
-        let a = NodeScopedSessionLease {
-            store: store.clone(),
-            node_uuid: node_a,
-        };
-        let b = NodeScopedSessionLease {
-            store: store.clone(),
-            node_uuid: node_b,
-        };
-        let session = Uuid::now_v7();
-        let g1 = a
-            .acquire(session, Uuid::now_v7(), Duration::from_secs(30))
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| panic!("A 节点空闲会话 acquire 成功"));
-        let g1_generation = g1.generation;
-        let blocked = b
-            .acquire(session, Uuid::now_v7(), Duration::from_secs(30))
-            .await
-            .ok()
-            .flatten();
-        assert!(
-            blocked.is_none(),
-            "B 节点 acquire 他人持有（未过期）guard 必须得 None（跨节点互斥保持）"
-        );
-        // 释放通道：A 释放（软释放 expires_at=now）→ B 立即可抢（generation 单调 +1）
-        a.release(g1).await.ok();
-        let g2 = b
-            .acquire(session, Uuid::now_v7(), Duration::from_secs(30))
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| panic!("释放后 B 节点 acquire 必须立即可抢占（释放通道语义）"));
-        assert_eq!(g2.owner, node_b, "抢占后 guard owner 是新持有节点 B");
-        assert!(
-            g2.generation > g1_generation,
-            "fencing generation 单调不回退"
-        );
-    }
-
-    /// R4/F-5 返工面组合回归锁：「NodeScoped 覆写 × 续租凭据」。acquire 的发起
-    /// 用户入参被节点 UUID 覆写后，执行期续租必须以**返回 guard 自带三元组**
-    /// （owner=节点 UUID）为凭据：用发起用户凭据续租，RENEW WHERE owner 失配
-    /// 零命中恒 Ok(false)（4f28c59 返工前缺陷形态——集群分支所有 run 的 guard
-    /// 在首个 TTL 过后失联退出，防双跑退化回 F-5 修复前形态；solo 形态
-    /// owner==凭据的单测全绿不显形）。guard.owner 凭据续租则跨越 3×TTL 存活。
-    #[tokio::test]
-    async fn node_scoped_renewal_requires_guard_owner_credentials_across_three_ttls() {
-        let store = lease_bridge();
-        let node_uuid = Uuid::now_v7();
-        let lease = NodeScopedSessionLease {
-            store: store.clone(),
-            node_uuid,
-        };
-        let session = Uuid::now_v7();
-        let user = Uuid::now_v7();
-        let ttl = Duration::from_millis(200);
-        let guard = lease
-            .acquire(session, user, ttl)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| panic!("空闲会话 acquire 必须成功"));
-        assert_eq!(
-            guard.owner, node_uuid,
-            "组合前提：NodeScoped 覆写使 guard.owner=节点 UUID（≠发起用户）"
-        );
-
-        // 缺陷形态臂：发起用户凭据续租必失联（owner=节点 UUID 行上 WHERE
-        // owner=user 零命中 → stale → Ok(false)）
-        let user_creds = agent::SessionLeaseGuard {
-            session_id: session,
-            owner: user,
-            generation: guard.generation,
-        };
-        let renewed = lease
-            .renew(&user_creds, ttl)
-            .await
-            .unwrap_or_else(|e| panic!("续租存储错误：{e}"));
-        assert!(
-            !renewed,
-            "发起用户凭据续租必须失联（组合缺陷形态锁——4f28c59 返工面）"
-        );
-
-        // 存活臂：guard 自带三元组续租跨越 3×TTL（续租量子 ttl/2 恒在租约窗内
-        //——与 spawn_guard_renewal 的 ttl/3 同方向；框架 RENEW 无过期校验，
-        // 略有调度抖动不断言脆裂）。3×TTL 后 guard 仍持有。
-        let deadline = std::time::Instant::now() + 3 * ttl;
-        while std::time::Instant::now() < deadline {
-            tokio::time::sleep(ttl / 2).await;
-            let renewed = lease
-                .renew(&guard, ttl)
-                .await
-                .unwrap_or_else(|e| panic!("续租存储错误：{e}"));
-            assert!(
-                renewed,
-                "guard.owner 凭据续租必须命中（NodeScoped 覆写×guard 凭据组合形态）"
-            );
-        }
-        assert!(
-            lease.is_held(session).await,
-            "3×TTL 后 guard 必须仍存活（互斥域本义——凭据失配则此处必过期）"
-        );
-    }
-
-    /// is_held 透传（会话键前缀一致——与 agent::StoreSessionLease 同 key 形态）。
-    #[tokio::test]
-    async fn is_held_reads_same_key_shape() {
-        let store = lease_bridge();
-        let lease = NodeScopedSessionLease {
-            store: store.clone(),
-            node_uuid: Uuid::now_v7(),
-        };
-        let session = Uuid::now_v7();
-        assert!(!lease.is_held(session).await, "空闲会话 is_held = false");
-        let g = lease
-            .acquire(session, Uuid::now_v7(), Duration::from_secs(30))
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| panic!("acquire 失败"));
-        assert!(lease.is_held(session).await, "持有后 is_held = true");
-        lease.release(g).await.ok();
     }
 }

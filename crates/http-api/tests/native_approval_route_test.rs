@@ -16,7 +16,7 @@ use agent::native_kernel::{
     NativeModelProvider, NativeModelSpec, NativeRuntime, NativeStores, NativeWorker,
     SessionFrameBus, SliceRunStore,
 };
-use agent::{AgentDeps, StaticToolset, StoreSessionLease, SubagentSlot};
+use agent::{AgentDeps, StaticToolset, SubagentSlot};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -257,18 +257,13 @@ impl Rig {
             )),
             // 审批域（窄表 `approval_pending` 投影 + 决定消费面）——审批闭环必需。
             approvals: Some(state.approval.clone().unwrap_or_else(|| panic!("approval"))),
-            leases: Arc::new(StoreSessionLease::new(Arc::new(
-                adk_core::InMemoryLeaseStore::new(),
-            ))),
-            native_cross_guard: None,
+            lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
             approval_timeout: std::time::Duration::from_secs(30),
-            lease_ttl: std::time::Duration::from_secs(600),
             window_slot: None,
             board: None,
             subagent: Arc::new(SubagentSlot::empty()),
             durable_runs: None,
             memory: None,
-            attended_runs: None,
             audit: None,
         });
 
@@ -1090,18 +1085,13 @@ async fn cross_node_approve(rig: &Rig, session: Uuid, call_id: &str) -> bool {
             util_redact::Redactor::new(),
         )),
         approvals: Some(gate_b as Arc<dyn tools::ApprovalStore>),
-        leases: Arc::new(StoreSessionLease::new(Arc::new(
-            adk_core::InMemoryLeaseStore::new(),
-        ))),
-        native_cross_guard: None,
+        lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
         approval_timeout: Duration::from_secs(30),
-        lease_ttl: Duration::from_secs(600),
         window_slot: None,
         board: None,
         subagent: Arc::new(SubagentSlot::empty()),
         durable_runs: None,
         memory: None,
-        attended_runs: None,
         audit: None,
     });
     let slice = Arc::new(SliceRunStore::new(rig.stores.inner_runs.clone()));

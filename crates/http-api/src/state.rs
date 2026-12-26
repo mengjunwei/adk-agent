@@ -15,9 +15,8 @@ pub struct Inner {
     pub sessions: Arc<session::SessionService>,
     pub transcript: transcript::TranscriptStore,
     pub key: Arc<dyn util_crypto::KeyProvider>,
-    // agent/auth/approval 恒开（设计 §1.3）：无 cfg 开关，Option 仅表达"本节点是否已装配"
-    pub agent: Option<Arc<agent::AgentService>>,
-    /// ask-answer 文本回填挂点（approve 走 agent.approve → ApprovalStore::decide）
+    // 审批域恒开（设计 §1.3）：approve/ask-answer 直调 approval 域（P4 起 legacy
+    // `AgentService` 已退役——审批回填不再经 agent 挂点）。
     pub approval: Option<Arc<approval::ApprovalGateImpl>>,
     #[cfg(feature = "mcp")]
     pub mcp: Option<Arc<mcp_admin::McpAdminService>>,
@@ -68,11 +67,8 @@ pub struct Inner {
     /// 桌面内嵌：仅 127.0.0.1，默认禁 CORS（§4.3）
     pub embedded: bool,
     pub allowed_origins: Vec<String>,
-    /// 本进程活跃 run 登记簿（HA H2 起 Arc 共享：attended 恢复 worker 复用同一
-    /// 登记面——run_status/关停取消面感知接管续跑中的 run）。
-    pub runs: std::sync::Arc<crate::routes::RunRegistry>,
     /// 原生 DurableWorker 内核运行时（`[ha] native_kernel_enabled` 开启且装配成功才 Some；
-    /// None 或会话 `use_native=false` 时全部运行路由走原 legacy 路径）。
+    /// P4 起生产装配恒 Some——serve 入口对显式 false 拒绝启动，None 仅测试夹具形态）。
     pub native_kernel: Option<Arc<agent::native_kernel::NativeRuntime>>,
 }
 
@@ -89,14 +85,6 @@ impl std::ops::Deref for AppState {
 }
 
 impl AppState {
-    /// 全路由统一谓词入口（HTTP handler 与 `sse_routing_mw` 共享同一个 `gate.use_native` 实例）。
-    pub async fn use_native_session(&self, session_id: uuid::Uuid) -> bool {
-        match &self.native_kernel {
-            Some(rt) => rt.gate.use_native(session_id).await,
-            None => false,
-        }
-    }
-
     /// 装配/测试注入 native 运行时：须在 `AppState` 共享/build_router 前调用。
     /// 返回 `true` 表示注入成功；若 `AppState` 已被 clone 返回 `false`（不静默假注入）。
     pub fn inject_native_kernel(&mut self, rt: Arc<agent::native_kernel::NativeRuntime>) -> bool {

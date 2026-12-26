@@ -397,7 +397,94 @@
 
 ### P4 — 退役 307 / sticky / `session_assignments` / `RunRegistry` / `SessionLease` 与 gossip `Discovery` 路由耦合
 
-> **现状校准（P1/P2 后）**：P1 已落地 `sse_routing_mw` 对 `use_native(session_id)` 的本机直放行（不调 `ClusterRouter::decide`、不发 307）与 `run_status`/`run_stream`/`cancel`/`steer` 原生分支，并把准入改为门槛 + drain-pin；P2 已落地审批端点（`/approve` / `/ask-answer` / `/sessions/{id}/approvals`）原生分流与恢复链（空文本 `POST /run` 挂回），前端审批卡零改动。**仍待 P4 退役**：`RunRegistry`（含 `run.rs` 的注册/关流清理）、`SessionRouter` 与 `session_assignments` 写入及 `cluster_setup.rs` 三后台回路、`ClusterRouter` 307 分支、`AgentService` 旧 `run/resume_run`、`AttendedDurable`、`attended_recovery.rs`、`SessionLease`/`StoreSessionLease`/`NodeScopedSessionLease`、legacy 审批窄桥（`AdkConfirmationBridge`、`Tables.adk_pending/adk_decisions` 内存宽视图、approve 的 legacy 双寻址与 `decide_native`）、`Discovery` gossip 路由耦合。**P4 新增前置**：`native_kernel_enabled=true` 且 `rollout_percent=100` 连续观察 ≥2 周、`adk_runs` 中 `attended` 队列无非终态行、且无 legacy-only 会话仍依赖审批窄桥。
+> **P4 落地记录（本批交付；owner 拍板 P4+P5 连做，本单为 P4，提交 M1/M2/M3 三段）——见下方「P4 落地记录与开关口径声明」。**
+
+#### P4 开关口径声明（owner 2026-12-26 拍板口径的落地表述）
+
+1. **native 是唯一默认执行路径**：`[ha] native_kernel_enabled` 默认值翻转为 **true**、
+   `native_kernel_rollout_percent` 默认 **100**（白名单机制保留但默认为空不产生收窄；
+   hash 桶在 rollout=100 下退化为直通，机制保留作显式流量整形位）。
+2. **逃生口 = 旧版本二进制回退，而非进程内切换**：P4 物理删除了进程内 legacy attended
+   执行面（`AgentService::run/resume_run/steer/cancel`、`AttendedDurable`、本地
+   `RunRegistry`、`SessionLease` guard、`attended_recovery.rs` 三回路）——因此
+   `native_kernel_enabled=false` 在 P4+ 二进制上**无进程内回退目标**。配置项保留作
+   紧急逃生口标记，但语义变更为「回滚部署 P3 及更早版本的二进制」：serve 装配入口
+   （`server_core::serve` → `ensure_native_kernel_enabled`）对显式 false **拒绝启动**
+   并给出可操作错误文案；`assemble_native_kernel` 对 false 返回 `None` 仅测试形态。
+   回滚操作 = 部署 P3- 旧二进制（其配套 `native_kernel_enabled=false` 配置语义随旧
+   二进制不变；`session_assignments` 表保留未删，旧二进制可冷重建 sticky 行）。
+3. **准入谓词保留项**：drain-pin（native 非终态行钉住）与终态发射窗钉住保留（读链
+   一致性：run_status/stream 在窗口期按 native 口径应答）；native 非终态查询失败时
+   按「未钉住」继续（P4 起无 legacy 可退，fail-closed 的跨链双跑防护对象已消失，
+   submit 自身归属校验/入队以真实存储错误收口）。
+
+#### P4 落地记录（M1 准入放开 → M2 307/sticky/assignment 退役 → M3 legacy 执行面退役）
+
+- **M1（准入放开 + 开关翻转）**：`crates/config/src/lib.rs`（HaSection 默认值 true/100
+  + 文档）、`crates/agent/src/native_kernel/mod.rs`（NativeKernelConfig 默认翻转）。
+  P2 已放开的三档策略准入核验无收窄残留（`admission.rs` 仅存注释口径更新）。双态装配
+  测试：`server-core/tests/native_assembly_test.rs`（默认态零显式配置全量装配 e2e 跑通
+  worker；显式 false → `assemble_native_kernel` 返回 None 零连库零迁移）；
+  `agent/tests/native_kernel_test.rs::config_defaults_native_full_rollout_and_retain_finished_none`
+  反向锚（默认必须 true/100）。
+- **M2（307/sticky/assignment 退役）**：
+  - `crates/http-api/src/routing.rs`：`sse_routing_mw` 删除 decide/decide_events/307/
+    assign 全部分支，仅保留 Bearer 401 → 会话行 404 → `set_audit_scope` 三前置后直接
+    本机处理；`ClusterRouter` 收缩为 `ClusterSessionGate{auth, db}`。
+  - `crates/cluster/src/router.rs`（SessionRouter/MembershipView impl/TakeoverReport）
+    整体删除；`MembershipView` trait 迁入 `discovery.rs`（NodeSync 的 gossip→nodes 表
+    同步仍消费，P5 范围）。
+  - `crates/server-core/src/cluster_setup.rs`：三后台回路（assignment 心跳/周期
+    takeover/负载上报）与 KvHealthProbe 装配删除（probe 唯一消费者是 307 降级判定）。
+  - **`session_assignments` 停写**：表保留只读供二进制级回滚；`authn::delete_account`
+    与 `authz::TenantTeamService::delete_tenant` 的级联 DELETE 保留清历史行（注释注明
+    停写）。零写入断言：`routing_test.rs`（全部用例）+ `native_kernel_route_test.rs`
+    （H-1 drain-pin 测试全程 assignments==0）+ `http-api/src/lib.rs::cluster_layer_tests`。
+  - 307 消失断言：`http-api/tests/routing_test.rs`（历史 assignment 行存在也绝不 307）、
+    `native_kernel_route_test.rs::middleware_execution_paths_pass_through_locally_without_307`
+    （准入未命中会话同样绝不 307）。
+- **M3（legacy attended 执行面退役）**：
+  - 删除（物理删除，git 历史可溯）：`crates/agent/src/runtime.rs`（AgentService/
+    SessionTable/SessionRuntime）、`crates/agent/src/durable.rs`（AttendedDurable/
+    spawn_heartbeat/hold_until_guard_release/backlog 交接；`restore_run_input` 迁入
+    `native_kernel/executor.rs` 供 crash 恢复复用）、`crates/server-core/src/
+    attended_recovery.rs`（三后台回路；native 的 reconcile/EXHAUST sweep/GC/对账回路
+    在 `native_setup.rs`/`node.rs` **全部保留**）、`crates/http-api` 的 `RunRegistry`/
+    `BusSink`/`async_stream_sse` legacy 分支。
+  - `crates/agent/src/service.rs` 收缩为 `push_subagent_toolsets`（goal/native executor
+    同源消费）；`deps.rs`：`SessionLease` trait/`StoreSessionLease`/`SessionLeaseGuard`/
+    `SessionStartCrossGuard` 删除，`AgentDeps.leases/native_cross_guard/lease_ttl/
+    attended_runs` 四字段退役 → `lease_store: Option<Arc<dyn LeaseStore>>`（仅供
+    `native-tx-write:{id}` 写短锁）。
+  - **H-1 跨链准入锁退役**：`submit_with_cross_chain_lock`（`session:{id}` guard 15s
+    临界区 + legacy 队列反查）删除——native submit 间由 `concurrency_key` + `OnConflict`
+    唯一仲裁；写短锁 `native-tx-write:{id}` 命名空间保留（M-P1-2 语义不变）。
+  - run_status/run_stream/cancel/steer/approve/ask-answer 路由：legacy 分支（
+    `use_native=false` 臂）删除，native 为唯一路径（`native_kernel=None` 仅测试夹具
+    形态，落明确错误）；审批 REST 的 legacy 窄面双寻址兜底**保留**（历史遗留 legacy
+    卡的收敛能力——`resolve_pending`/`decide_by_call`/`decide(request_id)` 一行未动）。
+  - `CompositeSteerer` attended 臂（`AgentService::steer`）删除——无人值守活跃桥
+    （SteerRegistry）是唯一活跃注入面（native attended 轮的子代理 send 语义不变：
+    miss → Queued follow-up 兜底，与退役前 native 轮行为一致）。
+  - 优雅关停：`cancel_active_sessions`（RunRegistry 活跃广播）删除——在途 native run
+    由框架 worker 优雅停机（run_timeout 上界）+ 租约过期接管收敛。
+  - 回归红线核验（消费者 grep 逐个确认，退役面不波及）：goal/subagent `tasks` 队列
+    （自持 run store，不经 AgentService）；board（工具注入经 `deps.board`，分派经
+    `BoardDispatcher`）；scheduler（ScheduleStore CAS）；硬删（`SessionPurgeBridge`
+    批删桥直连 NativeControlPlane）；附件（`run_input_to_json` base64 往返 +
+    `load_attachments` 归一化，native 链路）；precompact/board drain/七桶 breakdown
+    （native executor 同源函数 `context_breakdown::measure_for_attempt`/
+    `precompact_if_needed`，parity 套件锁定）。
+  - 全类型会话 native 全链测试（本批新增）：`agent/tests/native_kernel_p4_policy_test.rs`
+    —— auto_approve（无卡直通）/ always_confirm（挂卡→approve→恢复恰执行 1）/
+    ask_when_needed（挂卡→deny→0 执行收尾）三档各一 + 默认准入面锚。
+  - 测试清理（legacy 面随退役移除，误导性断言不留）：`run_flow_test.rs`（31 例 legacy
+    run/resume/guard e2e）、`session_lease_test.rs`、`approve_resume_replay_test.rs`
+    整文件删除；`soft_finish_test.rs` 收缩为 wrapper 单元面（goal 链仍消费
+    SoftFinishAgent）；`http_flow_test.rs`/`run_stream_test.rs` 删除 mock-agent legacy
+    run 用例（保留鉴权面/审批幂等回执/ownership 过滤）；server-core lib 内 4 个
+    AgentService::run 驱动的 resume 全链用例删除（native 对应物 =
+    `native_kernel_p2_approval_test` park/approve/deny/consume 全套）。
 
 - 前置条件：P1–P3 全量（或 100% 租户）开启原生内核且连续灰度观察 ≥2 周，旧 `attended` 队列无非终态行（SQL 检查 `SELECT count(*) FROM adk_runs WHERE queue='attended' AND state IN ('queued','running','waiting')` 为 0）。
 - 工作内容（退役清单 §3.2 中 P4 项）：

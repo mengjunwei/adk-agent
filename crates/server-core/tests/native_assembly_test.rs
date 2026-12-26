@@ -42,18 +42,13 @@ async fn test_deps(db: db_core::Database, dir: &std::path::Path) -> Arc<AgentDep
             util_redact::Redactor::new(),
         )),
         approvals: None,
-        leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
-            adk_core::InMemoryLeaseStore::new(),
-        ))),
-        native_cross_guard: None,
+        lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
         approval_timeout: Duration::from_secs(30),
-        lease_ttl: Duration::from_secs(600),
         window_slot: None,
         board: None,
         subagent: Arc::new(agent::SubagentSlot::empty()),
         durable_runs: None,
         memory: None,
-        attended_runs: None,
         audit: None,
     })
 }

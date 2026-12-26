@@ -1,86 +1,23 @@
-//! Run 登记：单会话单活跃 run（§4.1 运行行）。
-//! 契约 A：steer/cancel/approve 由 agent::AgentService 以 (tenant_id, owner_user_id, session_id)
-//! 寻址，审批/ask 回填由 approval::ApprovalGateImpl 承接（Task 9）——注册表只承担
-//! "单活跃"簿记与关停窗口的取消广播。
-//! 审查 I-2：原 assert_idle + register 两步分离存在 TOCTOU（并发双 run 双双通过
-//! 空闲检查），合并为单锁 check-and-insert 的 register_or_fail 原子完成。
-use std::collections::HashMap;
-use std::sync::Mutex;
-use util::{AppError, AppResult};
+//! run 生命周期端点（P4：native 内核唯一执行链路）。
+//! - POST /run：准入 → `NativeControlPlane::submit`（`concurrency_key` 单活跃仲裁）
+//!   → 共享 bus SSE 回流；空文本 resume 链挂回在途 run（P2 审批恢复契约）。
+//! - GET /run：`NativeControlPlane::run_status`（DurableRunStore 查询 + 终态发射窗）。
+//! - GET /run/stream：订阅先于查询，非终态行在场才挂流。
+//! - POST /steer|/cancel：控制面直写（共享 steer 表 / request_cancel）。
+//! - 审批回填（approve/ask-answer/approvals 列表）：native 分流主路径 + legacy
+//!   窄面双寻址兜底（历史遗留 legacy 卡的 REST 收敛能力保留）。
+//!
+//! P4 退役面：本地 `RunRegistry`、`BusSink`、legacy `AgentService::run/steer/cancel`
+//! 分支——`AgentService` 已随 legacy 执行面整体删除（git 历史可溯）。
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+use util::AppError;
 use uuid::Uuid;
-
-pub struct ActiveRun {
-    pub run_id: Uuid,
-    pub session_id: Uuid,
-}
-
-/// 簿记双表：run_id -> 活跃 run；session_id -> run_id（单活跃约束）。
-/// 单锁保护（原子性来源）。
-#[derive(Default)]
-struct Books {
-    runs: HashMap<Uuid, ActiveRun>,
-    by_session: HashMap<Uuid, Uuid>,
-}
-
-#[derive(Default)]
-pub struct RunRegistry {
-    books: Mutex<Books>,
-}
-
-impl RunRegistry {
-    /// 原子登记（审查 I-2）：同持锁 check-and-insert；会话已有活跃 run → Conflict。
-    pub fn register_or_fail(&self, session_id: Uuid, run_id: Uuid) -> AppResult<()> {
-        let mut b = self
-            .books
-            .lock()
-            .map_err(|_| AppError::Internal("run 注册表锁中毒".into()))?;
-        if b.by_session.contains_key(&session_id) {
-            return Err(AppError::Conflict("会话已有进行中的 run".into()));
-        }
-        b.by_session.insert(session_id, run_id);
-        b.runs.insert(run_id, ActiveRun { run_id, session_id });
-        Ok(())
-    }
-
-    /// 收尾摘除（幂等；仅当会话仍指向该 run 时清理映射）。
-    pub fn remove(&self, run_id: Uuid) {
-        let Ok(mut b) = self.books.lock() else { return };
-        if let Some(run) = b.runs.remove(&run_id)
-            && b.by_session.get(&run.session_id).copied() == Some(run_id)
-        {
-            b.by_session.remove(&run.session_id);
-        }
-    }
-
-    /// 关停窗口：取全部活跃会话（调用方逐一经 AgentService::cancel 发取消，§5.2 第 1 步）。
-    /// by_session 键即 session_id——旧实现 values() 返回的是 run_id，与关停按会话
-    /// 寻址（契约 A）不符，新测试暴露后顺带修正。
-    pub fn active_sessions(&self) -> Vec<Uuid> {
-        self.books
-            .lock()
-            .map(|b| b.by_session.keys().copied().collect())
-            .unwrap_or_default()
-    }
-
-    /// 会话活跃 run 查询（GET run 运行态端点数据源）：Some(run_id) = 该会话有
-    /// 进行中的 run。锁中毒落 None（与 active_sessions/is_empty 同款降级口径——
-    /// 运行态查询是只读探针，中毒不该把它放大成 500）。
-    pub fn active_run(&self, session_id: Uuid) -> Option<Uuid> {
-        self.books.lock().ok()?.by_session.get(&session_id).copied()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.books.lock().map(|b| b.runs.is_empty()).unwrap_or(true)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 端点组 A（Task 11）：run SSE / steer / cancel / 审批回填 / ask 回答回填
 // ---------------------------------------------------------------------------
-
-use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::response::sse::{Event as SseFrame, KeepAlive, Sse};
@@ -145,141 +82,77 @@ pub async fn run(
             .and_then(|s| Uuid::parse_str(s).ok()),
         thinking: agent::thinking::thinking_input_flag(&thinking_level),
     };
-    // 原生内核分支（H-1 单一谓词 use_native_session）：入队 DurableRunStore + 共享 bus SSE 回流，
-    // 不登记本地 RunRegistry、不在本请求进程直接跑 AgentService::run、不去 307。
-    if state.use_native_session(id).await
-        && let Some(rt) = &state.native_kernel
-    {
-        // P2 审批恢复链（前端 approve/ask-answer 后的空文本 resume run，`run.start('')`）：
-        // **不新建 run**——同 `concurrency_key` 的在途 run 会被 `OnConflict::Reject` 拒
-        // （4002），而前端契约是「POST /run 返回这一轮的 SSE」。故空文本且有在途 native
-        // run 时改为挂回该 run 的共享 bus 流（decide+wake 已由 approve 端点完成；
-        // `resume_target` 对停靠且已有决定的 run 补 wake，幂等收敛 approve 侧 wake 失败）。
-        let empty_resume =
-            input.messages.iter().all(|m| m.text.trim().is_empty()) && input.attachments.is_empty();
-        if empty_resume {
-            match rt.control.resume_target(s_tenant_id, id).await {
-                Ok(Some(st)) => {
-                    return native_sse_response(native_async_stream_sse(
-                        st.business_run_id,
-                        bus_rx,
-                        Some((state.db.clone(), id)),
-                    ));
-                }
-                // 无在途 run：仅当会话仍有未消费的审批决定（「分先后批准」：上一 resume 轮
-                // 已收尾，第二个决定需新一轮 RESUME HELD CALLS 消费）才新建 resume 轮。
-                // P2 D-P2-4：否则本轮已收尾（approve 自动 wake 的恢复 run 已跑完）——
-                // 前端 approve/ask-answer 后固定再发空文本 `run.start('')`，若据此 submit
-                // 会新建一条空用户轮 run（模型收到空消息多产一轮）。此时返回 200 空 SSE
-                // 流立即 EOF（与 `run_stream` 无活跃 run 同形：前端零特判、不 submit、
-                // 不写 transcript、不调模型）。真人输入侧空文本本就被 Composer 拦死
-                // （`text.trim().length === 0` 不发；附件-only 发送 `attachments` 非空 →
-                // `empty_resume=false` 走正常提交），不受影响。
-                Ok(None) => match rt.control.has_pending_approval_resume(id).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        drop(bus_rx);
-                        let mut resp =
-                            Sse::new(futures::stream::empty::<Result<SseFrame, Infallible>>())
-                                .into_response();
-                        resp.headers_mut().insert(
-                            "cache-control",
-                            axum::http::HeaderValue::from_static("no-cache"),
-                        );
-                        return resp;
-                    }
-                    Err(e) => return error_response(e, &new_trace_id()),
-                },
-                Err(e) => return error_response(e, &new_trace_id()),
-            }
-        }
-        match rt
-            .control
-            .submit(
-                s_tenant_id,
-                s_team_id,
-                owner_user_id,
-                id,
-                &input,
-                adk_core::OnConflict::Reject,
-            )
-            .await
-        {
-            Ok(_sub) => {
+    // P4：native 内核唯一执行链路——入队 DurableRunStore + 共享 bus SSE 回流。
+    // 生产装配恒 Some（serve 入口对 native_kernel_enabled=false 拒绝启动）；
+    // None 仅测试夹具形态，落明确错误不静默。
+    let Some(rt) = state.native_kernel.as_ref() else {
+        return error_response(
+            AppError::Invalid("本节点未装配原生执行内核（native_kernel 未装配）".into()),
+            &new_trace_id(),
+        );
+    };
+    // P2 审批恢复链（前端 approve/ask-answer 后的空文本 resume run，`run.start('')`）：
+    // **不新建 run**——同 `concurrency_key` 的在途 run 会被 `OnConflict::Reject` 拒
+    // （4002），而前端契约是「POST /run 返回这一轮的 SSE」。故空文本且有在途 native
+    // run 时改为挂回该 run 的共享 bus 流（decide+wake 已由 approve 端点完成；
+    // `resume_target` 对停靠且已有决定的 run 补 wake，幂等收敛 approve 侧 wake 失败）。
+    let empty_resume =
+        input.messages.iter().all(|m| m.text.trim().is_empty()) && input.attachments.is_empty();
+    if empty_resume {
+        match rt.control.resume_target(s_tenant_id, id).await {
+            Ok(Some(st)) => {
                 return native_sse_response(native_async_stream_sse(
-                    Some(input.run_id.clone()),
+                    st.business_run_id,
                     bus_rx,
                     Some((state.db.clone(), id)),
                 ));
             }
+            // 无在途 run：仅当会话仍有未消费的审批决定（「分先后批准」：上一 resume 轮
+            // 已收尾，第二个决定需新一轮 RESUME HELD CALLS 消费）才新建 resume 轮。
+            // P2 D-P2-4：否则本轮已收尾（approve 自动 wake 的恢复 run 已跑完）——
+            // 前端 approve/ask-answer 后固定再发空文本 `run.start('')`，若据此 submit
+            // 会新建一条空用户轮 run（模型收到空消息多产一轮）。此时返回 200 空 SSE
+            // 流立即 EOF（与 `run_stream` 无活跃 run 同形：前端零特判、不 submit、
+            // 不写 transcript、不调模型）。真人输入侧空文本本就被 Composer 拦死
+            // （`text.trim().length === 0` 不发；附件-only 发送 `attachments` 非空 →
+            // `empty_resume=false` 走正常提交），不受影响。
+            Ok(None) => match rt.control.has_pending_approval_resume(id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    drop(bus_rx);
+                    let mut resp =
+                        Sse::new(futures::stream::empty::<Result<SseFrame, Infallible>>())
+                            .into_response();
+                    resp.headers_mut().insert(
+                        "cache-control",
+                        axum::http::HeaderValue::from_static("no-cache"),
+                    );
+                    return resp;
+                }
+                Err(e) => return error_response(e, &new_trace_id()),
+            },
             Err(e) => return error_response(e, &new_trace_id()),
         }
     }
-    let Some(agent) = available_agent(&state) else {
-        return error_response(
-            util::AppError::Invalid("本节点未装配 agent 能力".into()),
-            &new_trace_id(),
-        );
-    };
-    // 单会话单活跃 run（§4.1 运行行）：原子登记，冲突落 4002 → HTTP 409
-    if let Err(e) = state.runs.register_or_fail(id, run_id) {
-        return error_response(e, &new_trace_id());
-    }
-    // 契约 A：AgentService::run(tenant_id, owner_user_id, session_id, RunInput,
-    // &mut dyn EventSink)——事件（含落库）全部经 BusSink 下发；审批经
-    // tools::AdkConfirmationBridge 登记 pending 并等待 REST approve 回填。
-    // 产物桥材料（后端联动批 4）：artifacts + workspace root 双在才挂（缺席 =
-    // 桥旁路——能力缺席不降级主事件流）。
-    let bridge = match (state.artifacts.clone(), state.tool_workspace_root.clone()) {
-        (Some(artifacts), Some(root)) => Some(ArtifactBridgeCtx {
-            transcript: state.transcript.clone(),
-            tool_ctx: artifact::ToolArtifactCtx {
-                tenant_id: s_tenant_id,
-                owner_user_id,
-                session_id: Some(id),
-                workspace_root: root,
-            },
-            artifacts,
-        }),
-        _ => None,
-    };
-    let mut sink = BusSink {
-        bus: state.bus.clone(),
-        session_id: id,
-        bridge,
-    };
-    let run_agent = agent;
-    let spawn_state = state.clone();
-    tokio::spawn(async move {
-        if let Err(e) = run_agent
-            .run(s_tenant_id, s_team_id, owner_user_id, id, input, &mut sink)
-            .await
-        {
-            // Debug 形态携带内层细节（AppError Display 对 Database/Internal 脱敏——
-            // 真机流程测试实证 DB 类错误日志无细节不可排障；日志面不该同盲）
-            tracing::warn!(error = ?e, "run 执行失败");
-        }
-        // 兜底摘除（SSE 客户端提前断连时，流侧终态清理不可达）；remove 幂等
-        spawn_state.runs.remove(run_id);
-    });
-    let stream = async_stream_sse(&state, run_id, bus_rx);
-    let mut resp = Sse::new(stream)
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("keep-alive"),
+    match rt
+        .control
+        .submit(
+            s_tenant_id,
+            s_team_id,
+            owner_user_id,
+            id,
+            &input,
+            adk_core::OnConflict::Reject,
         )
-        .into_response();
-    resp.headers_mut().insert(
-        "cache-control",
-        axum::http::HeaderValue::from_static("no-cache"),
-    );
-    resp
-}
-
-/// agent 挂点：agent 恒开，None = 本节点未装配（测试最小态），handler 落幂等/明确错误。
-fn available_agent(state: &AppState) -> Option<Arc<agent::AgentService>> {
-    state.agent.clone()
+        .await
+    {
+        Ok(_sub) => native_sse_response(native_async_stream_sse(
+            Some(input.run_id.clone()),
+            bus_rx,
+            Some((state.db.clone(), id)),
+        )),
+        Err(e) => error_response(e, &new_trace_id()),
+    }
 }
 
 /// 运行态查询（活跃 run 刷新恢复订阅 · 端点 1）：GET /api/sessions/{id}/run →
@@ -294,35 +167,31 @@ pub async fn run_status(
     if let Err(e) = ensure_access(&state, &p, id).await {
         return error_response(e, &new_trace_id());
     }
-    if state.use_native_session(id).await
-        && let Some(rt) = &state.native_kernel
-    {
-        let sctx = match crate::context::load_session_ctx(&state, &p, id).await {
-            Ok(c) => c,
-            Err(e) => return error_response(e, &new_trace_id()),
-        };
-        return match rt.control.run_status(sctx.tenant_id, id).await {
-            Ok(st) if st.unfinished => {
-                // P2：`Waiting`（审批挂起，`not_before=NULL`）**不报 running**——与 legacy
-                // 挂起后 `RunRegistry` 已清的口径一致（前端据此不挂 run/stream、不转圈，
-                // 审批卡由 `GET /api/sessions/{id}/approvals` 恢复）。M-P1-1 的终态发射
-                // 收尾窗（`state=None` + `unfinished`）仍报 running:true，避免帧已发而
-                // 查询早于完成 SQL 的假空闲。
-                let parked = matches!(st.state, Some(adk_core::RunState::Waiting));
-                ok_json(serde_json::json!({
-                    "running": !parked,
-                    "runId": st.business_run_id.unwrap_or_default(),
-                }))
-            }
-            Ok(_) => ok_json(serde_json::json!({ "running": false })),
-            Err(e) => error_response(e, &new_trace_id()),
-        };
-    }
-    match state.runs.active_run(id) {
-        Some(run_id) => {
-            ok_json(serde_json::json!({ "running": true, "runId": run_id.to_string() }))
+    // P4：唯一链路 = native 控制面查询（None 仅测试夹具形态）。
+    let Some(rt) = state.native_kernel.as_ref() else {
+        return error_response(
+            AppError::Invalid("本节点未装配原生执行内核（native_kernel 未装配）".into()),
+            &new_trace_id(),
+        );
+    };
+    let sctx = match crate::context::load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    match rt.control.run_status(sctx.tenant_id, id).await {
+        Ok(st) if st.unfinished => {
+            // P2：`Waiting`（审批挂起，`not_before=NULL`）**不报 running**（前端据此不挂
+            // run/stream、不转圈，审批卡由 `GET /api/sessions/{id}/approvals` 恢复）。
+            // M-P1-1 的终态发射收尾窗（`state=None` + `unfinished`）仍报 running:true，
+            // 避免帧已发而查询早于完成 SQL 的假空闲。
+            let parked = matches!(st.state, Some(adk_core::RunState::Waiting));
+            ok_json(serde_json::json!({
+                "running": !parked,
+                "runId": st.business_run_id.unwrap_or_default(),
+            }))
         }
-        None => ok_json(serde_json::json!({ "running": false })),
+        Ok(_) => ok_json(serde_json::json!({ "running": false })),
+        Err(e) => error_response(e, &new_trace_id()),
     }
 }
 
@@ -351,39 +220,26 @@ pub async fn run_stream(
         Ok(rx) => rx,
         Err(e) => return error_response(e, &new_trace_id()),
     };
-    if state.use_native_session(id).await
-        && let Some(rt) = &state.native_kernel
-    {
-        let sctx = match crate::context::load_session_ctx(&state, &p, id).await {
-            Ok(c) => c,
-            Err(e) => return error_response(e, &new_trace_id()),
-        };
-        let st = match rt.control.run_status(sctx.tenant_id, id).await {
-            Ok(s) => s,
-            Err(e) => return error_response(e, &new_trace_id()),
-        };
-        // 复审 Low 修法：`run_stream` 只在 `adk_runs` 仍有非终态活跃行（`has_active_row`）时挂流；
-        // 仅终态收尾标记窗口（或探测异常保守态）直接空 EOF 走 transcript 回放（终态行已先于帧落库），
-        // 避免挂上等一个已发过的终态帧。
-        if !st.has_active_row {
-            drop(bus_rx);
-            let mut resp =
-                Sse::new(futures::stream::empty::<Result<SseFrame, Infallible>>()).into_response();
-            resp.headers_mut().insert(
-                "cache-control",
-                axum::http::HeaderValue::from_static("no-cache"),
-            );
-            return resp;
-        }
-        return native_sse_response(native_async_stream_sse(
-            st.business_run_id,
-            bus_rx,
-            Some((state.db.clone(), id)),
-        ));
-    }
-    let Some(run_id) = state.runs.active_run(id) else {
-        // 无活跃 run：空流立即 EOF（rx 随 handler 返回 drop——bus 转发任务在下一次
-        // publish 时因 send 失败退出，与 subscribe_session 既有事件驱动退出形态一致）
+    // P4：唯一链路 = native（None 仅测试夹具形态）。
+    let Some(rt) = state.native_kernel.as_ref() else {
+        drop(bus_rx);
+        return error_response(
+            AppError::Invalid("本节点未装配原生执行内核（native_kernel 未装配）".into()),
+            &new_trace_id(),
+        );
+    };
+    let sctx = match crate::context::load_session_ctx(&state, &p, id).await {
+        Ok(c) => c,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    let st = match rt.control.run_status(sctx.tenant_id, id).await {
+        Ok(s) => s,
+        Err(e) => return error_response(e, &new_trace_id()),
+    };
+    // 复审 Low 修法：`run_stream` 只在 `adk_runs` 仍有非终态活跃行（`has_active_row`）时挂流；
+    // 仅终态收尾标记窗口（或探测异常保守态）直接空 EOF 走 transcript 回放（终态行已先于帧落库），
+    // 避免挂上等一个已发过的终态帧。
+    if !st.has_active_row {
         drop(bus_rx);
         let mut resp =
             Sse::new(futures::stream::empty::<Result<SseFrame, Infallible>>()).into_response();
@@ -392,93 +248,12 @@ pub async fn run_stream(
             axum::http::HeaderValue::from_static("no-cache"),
         );
         return resp;
-    };
-    let stream = async_stream_sse(&state, run_id, bus_rx);
-    let mut resp = Sse::new(stream)
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("keep-alive"),
-        )
-        .into_response();
-    resp.headers_mut().insert(
-        "cache-control",
-        axum::http::HeaderValue::from_static("no-cache"),
-    );
-    resp
-}
-
-/// EventSink 实现（契约 A）：内核事件 → bus topic（SSE 消费者全部从 bus 收；
-/// 单节点 memory pubsub 即时、跨节点同一代码路径，§3.1 sticky 转发）。
-/// 产物桥（后端联动批 4）：write_file/edit_file 成功响应抄送对象存储并追加
-/// 下发 `ArtifactCreated`（bridge 挂点在——root/artifacts 缺席 None = 桥旁路）。
-struct BusSink {
-    bus: bus::EventBus,
-    session_id: Uuid,
-    /// 产物抄送桥上下文（后端联动批 4）：None = 未装配（root/artifacts 缺席）。
-    bridge: Option<ArtifactBridgeCtx>,
-}
-
-/// 产物桥上下文（run handler 构造时从 AppState 取材料——transcript 落库行 +
-/// bus 追加发布同通道；抄送面聚合 artifact::ToolArtifactCtx）。
-struct ArtifactBridgeCtx {
-    artifacts: Arc<artifact::ArtifactService>,
-    transcript: transcript::TranscriptStore,
-    tool_ctx: artifact::ToolArtifactCtx,
-}
-
-#[async_trait::async_trait]
-impl agent::EventSink for BusSink {
-    async fn send(&mut self, ev: wire::SseEvent) -> util::AppResult<()> {
-        // 产物桥摘取（后端联动批 4）：写文件工具的成功响应（clone 解耦借用——
-        // 主事件 move 发布在前，抄送 spawn 在后；ArtifactCreated 经抄送完成后
-        // 追加发布，总线序天然在工具完成事件之后——产物卡时序正确）
-        let bridge_input = match (&self.bridge, &ev) {
-            (
-                Some(_),
-                wire::SseEvent::ToolCallFinished {
-                    tool,
-                    is_error,
-                    response,
-                    ..
-                },
-            ) if matches!(tool.as_str(), "write_file" | "edit_file") => {
-                Some((tool.clone(), *is_error, response.clone()))
-            }
-            _ => None,
-        };
-        let published = self.bus.publish_session_event(self.session_id, ev).await;
-        if let (Some(bridge), Some((tool, is_error, response))) =
-            (self.bridge.as_ref(), bridge_input)
-        {
-            let ctx = (
-                bridge.artifacts.clone(),
-                bridge.transcript.clone(),
-                bridge.tool_ctx.clone(),
-            );
-            let bus = self.bus.clone();
-            let session_id = self.session_id;
-            // 抄送 fire-and-forget（产物是旁路——失败仅 warn 不影响主事件流）
-            tokio::spawn(async move {
-                let (artifacts, transcript, mut tool_ctx) = ctx;
-                // 抄送面会话归属（attended run 必绑会话）
-                tool_ctx.session_id = Some(session_id);
-                if let Some((artifact_ev, row)) = artifacts
-                    .bridge_tool_response(&tool_ctx, &tool, is_error, &response)
-                    .await
-                {
-                    let mut rows = vec![row];
-                    if let Err(error) = transcript.append(session_id, &mut rows).await {
-                        tracing::warn!(error = %error, "产物落库行写入失败（回放兜底缺席）");
-                    }
-                    if let Err(error) = bus.publish_session_event(session_id, artifact_ev).await {
-                        tracing::warn!(error = %error, "ArtifactCreated 发布失败（旁路）");
-                    }
-                }
-            });
-        }
-        published
     }
+    native_sse_response(native_async_stream_sse(
+        st.business_run_id,
+        bus_rx,
+        Some((state.db.clone(), id)),
+    ))
 }
 
 /// 会话事件流订阅（F2 分屏面板增流）：GET /api/sessions/{id}/events/stream ——
@@ -665,40 +440,6 @@ fn native_async_stream_sse(
     })
 }
 
-fn async_stream_sse(
-    state: &AppState,
-    run_id: Uuid,
-    rx: tokio::sync::mpsc::Receiver<wire::SseEvent>,
-) -> impl Stream<Item = Result<SseFrame, Infallible>> + Send + 'static {
-    let (tx, out_rx) = tokio::sync::mpsc::channel::<wire::SseEvent>(64);
-    let bridge_state = state.clone();
-    tokio::spawn(async move {
-        let mut rx = rx;
-        while let Some(ev) = rx.recv().await {
-            let terminal = matches!(
-                ev,
-                wire::SseEvent::RunFinished { .. }
-                    | wire::SseEvent::RunError { .. }
-                    | wire::SseEvent::RunInterrupted { .. }
-            );
-            if terminal {
-                bridge_state.runs.remove(run_id);
-            }
-            if tx.send(ev).await.is_err() {
-                break; // SSE 客户端断连（响应体提前 drop）
-            }
-            if terminal {
-                break; // 终态帧已下发，关流收尾
-            }
-        }
-    });
-    ReceiverStream::new(out_rx).map(|ev| {
-        let value = serde_json::to_value(&ev).unwrap_or_default();
-        let name = value["type"].as_str().unwrap_or("message").to_string();
-        Ok::<_, Infallible>(SseFrame::default().event(name).data(value.to_string()))
-    })
-}
-
 /// wire RunRequest.attachments（UploadAck.id 列表）→ 契约 B 的 AttachmentInput：
 /// 按 attachments 行取 mime、经 artifact 服务读回字节。
 async fn load_attachments(
@@ -742,25 +483,15 @@ pub async fn steer(
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
     let owner_user_id = sctx.row.owner_user_id;
-    if state.use_native_session(id).await
-        && let Some(rt) = &state.native_kernel
-    {
-        return match rt
-            .control
-            .steer(sctx.tenant_id, owner_user_id, id, body.content)
-            .await
-        {
-            Ok(steer_id) => ok_json(serde_json::json!({ "steerId": steer_id })),
-            Err(e) => run_not_active_or_error(e),
-        };
-    }
-    let Some(agent) = available_agent(&state) else {
-        // 无 agent 能力即无活跃 run（幂等语义优先于能力报错，与 approve 同款）
-        return run_not_active_receipt("会话无活跃 run");
+    // P4：唯一链路 = native 共享 steer 收件箱（None 仅测试夹具形态）。
+    let Some(rt) = state.native_kernel.as_ref() else {
+        return error_response(
+            AppError::Invalid("本节点未装配原生执行内核（native_kernel 未装配）".into()),
+            &new_trace_id(),
+        );
     };
-    // 契约 A：steer(tenant_id, owner_user_id, session_id, text) -> AppResult<String>
-    //（返回 steer_id）；wire::dto::SteerRequest 载荷字段为 content
-    match agent
+    match rt
+        .control
         .steer(sctx.tenant_id, owner_user_id, id, body.content)
         .await
     {
@@ -781,20 +512,15 @@ pub async fn cancel(
     if !sctx.can_write() {
         return error_response(util::AppError::Forbidden, &new_trace_id());
     }
-    let owner_user_id = sctx.row.owner_user_id;
-    if state.use_native_session(id).await
-        && let Some(rt) = &state.native_kernel
-    {
-        return match rt.control.cancel(sctx.tenant_id, id).await {
-            Ok(fired) => ok_json(serde_json::json!({ "canceled": fired })),
-            Err(e) => run_not_active_or_error(e),
-        };
-    }
-    let Some(agent) = available_agent(&state) else {
-        return run_not_active_receipt("会话无活跃 run");
+    let _ = sctx.row.owner_user_id; // 控制面按 (tenant, session) 寻址
+    // P4：唯一链路 = native request_cancel（None 仅测试夹具形态）。
+    let Some(rt) = state.native_kernel.as_ref() else {
+        return error_response(
+            AppError::Invalid("本节点未装配原生执行内核（native_kernel 未装配）".into()),
+            &new_trace_id(),
+        );
     };
-    // 契约 A：cancel 返回 bool（false = 无活跃 run）
-    match agent.cancel(sctx.tenant_id, owner_user_id, id).await {
+    match rt.control.cancel(sctx.tenant_id, id).await {
         Ok(fired) => ok_json(serde_json::json!({ "canceled": fired })),
         Err(e) => run_not_active_or_error(e),
     }
@@ -981,7 +707,9 @@ async fn apply_one_decision(
     // 判定键 = `use_native_session`（全路由统一谓词，含 drain-pin）：native 会话的审批卡
     // 走 `NativeControlPlane::approve_by_call`（框架 SQL `ApprovalStore` 决定 + 业务窄表
     // 卡片 + wake 停靠 run）；非 native 会话一行不动走下方既有双寻址路径。
-    if state.native_kernel.is_some() && state.use_native_session(target.session_id).await {
+    // P4 分流判据：native rt 在场即走 SQL ApprovalStore 主路径（无 legacy 会话态；
+    // 历史遗留 legacy 卡仍经 `Ok(false)` + 窄表未决复核回落双寻址收敛）。
+    if state.native_kernel.is_some() {
         let Some(rt) = state.native_kernel.as_ref() else {
             return (receipt(), ApplyOutcome::Gone);
         };
@@ -1332,7 +1060,9 @@ pub async fn ask_answer(
     // ask 文本作为 `Approve{answer}` 落框架 SQL ApprovalStore（message 承载文本）+
     // 业务窄表（工具 `hold_or_take_decision` 的 `take_decision` 消费面），并 wake
     // 停靠 run；未命中 native 审批面时回落下方 legacy 双寻址（历史 legacy 会话零改动）。
-    if state.native_kernel.is_some() && state.use_native_session(target.session_id).await {
+    // P4 分流判据：native rt 在场即走 SQL ApprovalStore 主路径（无 legacy 会话态；
+    // 历史遗留 legacy 卡仍经 `Ok(false)` + 窄表未决复核回落双寻址收敛）。
+    if state.native_kernel.is_some() {
         let Some(rt) = state.native_kernel.as_ref() else {
             return receipt();
         };

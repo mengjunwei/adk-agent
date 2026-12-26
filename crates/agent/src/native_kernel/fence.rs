@@ -67,15 +67,13 @@ impl Drop for RawWriteLeaseGuard {
 /// 保护 `transcript::append` 的 `MAX(ordinal)+1` 分配在多写入者（native 泵流、
 /// `on_finish` 终态行、EXHAUST sweep）之间不并发交错。
 ///
-/// 锁域与顺序约定（M-P1-2）：
-/// - 底层 `LeaseStore` 可用时直接单语句 `acquire` + `release`（2 次 SQL 往返，无 `SessionLease`
-///   桥的三段 `current` 检查与进程内 gate 串行门闩）；每次调用用全新随机 owner，绝不触发同 owner 重入；
-///   RAII 兜底在 future 被 abort/drop 时也立即释放。
+/// 锁域与顺序约定（M-P1-2；P4 起 `session:{id}` 跨链准入 guard 域已退役，本锁是
+/// 会话键上唯一仍写入的租约行）：
+/// - 底层 `LeaseStore` 可用时直接单语句 `acquire` + `release`（2 次 SQL 往返）；每次调用用
+///   全新随机 owner；RAII 兜底在 future 被 abort/drop 时也立即释放。
 /// - 锁等待最多 ~10s（每 25ms 重试），获锁后 6s TTL 防进程崩溃长占（TTL < 等待上限）。
-/// - **禁止嵌套顺序反转**：本写短锁闭包内绝不申请跨链准入锁 `session:{id}`；跨链准入锁内也无需
-///   获取写短锁（锁顺序恒为「跨链准入锁 → （如需）写短锁」，写短锁内绝不反向申请准入锁），无死锁环。
 pub(crate) async fn with_session_write_lock<T, F, Fut>(
-    leases: &dyn crate::deps::SessionLease,
+    lease_store: Option<&Arc<dyn adk_core::LeaseStore>>,
     session_id: Uuid,
     f: F,
 ) -> util::AppResult<T>
@@ -83,7 +81,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = util::AppResult<T>>,
 {
-    if let Some(store) = leases.raw_lease_store() {
+    if let Some(store) = lease_store {
         let key = format!("{WRITE_LOCK_KEY_PREFIX}{session_id}");
         let owner = Uuid::now_v7().to_string();
         let ttl = Duration::from_secs(WRITE_LOCK_TTL_SECS);
@@ -321,19 +319,19 @@ impl InvocationHooks for AttemptFenceHook {
 pub(crate) struct FencedSessionService {
     inner: Arc<dyn SessionService>,
     fence: AttemptFence,
-    leases: Option<Arc<dyn crate::deps::SessionLease>>,
+    lease_store: Option<Arc<dyn adk_core::LeaseStore>>,
 }
 
 impl FencedSessionService {
     pub(crate) fn new(
         inner: Arc<dyn SessionService>,
         fence: AttemptFence,
-        leases: Option<Arc<dyn crate::deps::SessionLease>>,
+        lease_store: Option<Arc<dyn adk_core::LeaseStore>>,
     ) -> Self {
         Self {
             inner,
             fence,
-            leases,
+            lease_store,
         }
     }
 
@@ -391,9 +389,9 @@ impl FencedSessionService {
             return Ok(());
         }
         self.fence.verify().await?;
-        match &self.leases {
-            Some(leases) => with_session_write_lock(
-                leases.as_ref(),
+        match &self.lease_store {
+            Some(store) => with_session_write_lock(
+                Some(store),
                 Uuid::parse_str(sid).unwrap_or_else(|_| Uuid::nil()),
                 || self.do_append_app(event, identity, sid),
             )

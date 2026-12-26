@@ -1430,13 +1430,7 @@ async fn p2_inline_approve_wake_failure_reconcile_wakes_once_and_consumes_decisi
         inner: stores_b.inner_runs.clone(),
         fail_once: AtomicBool::new(true),
     })));
-    let deps_flaky = fx.make_deps_full(
-        Arc::new(agent::StoreSessionLease::new(Arc::new(
-            adk_core::InMemoryLeaseStore::new(),
-        ))),
-        None,
-        gate_store.clone(),
-    );
+    let deps_flaky = fx.make_deps_full(gate_store.clone());
     let control = Arc::new(NativeControlPlane::new(
         cfg.clone(),
         deps_flaky,

@@ -78,18 +78,13 @@ fn deps_with_board(
             util_redact::Redactor::new(),
         )),
         approvals: None,
-        leases: Arc::new(agent::StoreSessionLease::new(Arc::new(
-            adk_core::InMemoryLeaseStore::new(),
-        ))),
-        native_cross_guard: None,
+        lease_store: Some(Arc::new(adk_core::InMemoryLeaseStore::new())),
         approval_timeout: Duration::from_secs(30),
-        lease_ttl: Duration::from_secs(600),
         window_slot: None,
         board,
         subagent: Arc::new(agent::SubagentSlot::empty()),
         durable_runs: None,
         memory: None,
-        attended_runs: None,
         audit: None,
     })
 }
