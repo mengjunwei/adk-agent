@@ -12,15 +12,16 @@
 mod harness;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use adk_core::{
-    ApprovalScope, Llm, OnConflict, RunCheckpointRef, RunState, ToolApproval,
+    ApprovalScope, ClaimedRun, DurableRunStore, Enqueued, ErrorCategory, ErrorComponent, Llm,
+    NewRun, OnConflict, RunCheckpointRef, RunFilter, RunOutcome, RunRecord, RunState, ToolApproval,
     ToolConfirmationRequest,
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
-use agent::native_kernel::NativeStores;
+use agent::native_kernel::{NativeControlPlane, NativeStores, SliceRunStore};
 use harness::*;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
@@ -893,6 +894,747 @@ async fn p2_hard_delete_while_parked_cleans_card_and_never_resurrects() {
     assert!(
         narrow_rows(&fx, session).await.is_empty(),
         "迟到 approve 不得复活卡片"
+    );
+
+    if let Some(w) = node_a.worker.as_ref() {
+        w.abort();
+    }
+    fx.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ⑥ D-P2-2：同指纹二次确认必须重新挂起等待用户（无陈旧框架决定自动唤醒 /
+//    无 already_succeeded 假完成 / 无 adk_approval_decisions 残留）
+// ---------------------------------------------------------------------------
+
+/// 延迟装配的工具集（夹具先建、`ApprovalGateImpl` 依赖夹具 DB，故工具集后装）。
+struct LateToolset(std::sync::OnceLock<Arc<dyn adk_core::Toolset>>);
+
+#[async_trait::async_trait]
+impl adk_core::Toolset for LateToolset {
+    fn name(&self) -> &str {
+        "late-toolset"
+    }
+    async fn tools(
+        &self,
+        ctx: Arc<dyn adk_core::ReadonlyContext>,
+    ) -> adk_core::Result<Vec<Arc<dyn adk_core::Tool>>> {
+        match self.0.get() {
+            Some(ts) => ts.tools(ctx).await,
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// 模型请求里全部 FunctionResponse 载荷的文本拼接（工具结果 → 模型可见事实）。
+fn function_response_texts(req: &adk_core::LlmRequest) -> String {
+    req.contents
+        .iter()
+        .flat_map(|c| c.parts.iter())
+        .filter_map(|p| match p {
+            adk_core::Part::FunctionResponse {
+                function_response, ..
+            } => Some(function_response.response.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn ask_user_registry(gate: &Arc<approval::ApprovalGateImpl>) -> Arc<dyn adk_core::Toolset> {
+    build_registry(vec![builtin_tools::ask_user_tool(Some(
+        gate.clone() as Arc<dyn tools::ApprovalStore>
+    ))])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_same_fingerprint_second_confirmation_holds_again_without_auto_wake() {
+    let late = Arc::new(LateToolset(std::sync::OnceLock::new()));
+    let fx = ClusterFixture::new(late.clone()).await;
+    let (tenant, _team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+    let gate = Arc::new(approval::ApprovalGateImpl::new(fx.db.clone()));
+    assert!(
+        late.0.set(ask_user_registry(&gate)).is_ok(),
+        "late toolset 注入一次"
+    );
+
+    // 两个 run 都调同参数 ask_user（同工具同参 → 同指纹；框架每次模型调用生成不同
+    // function_call_id，与真机 QA repro 同形）。
+    let llm = Arc::new(ScriptedLlm::new(
+        "p2-same-fp",
+        vec![
+            ScriptedResponse::function_call("ask_user", serde_json::json!({"question": "SAME_Q"})),
+            ScriptedResponse::text("run1-done"),
+            ScriptedResponse::function_call("ask_user", serde_json::json!({"question": "SAME_Q"})),
+            ScriptedResponse::text("run2-done"),
+        ],
+    ));
+    let models = Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
+    let cfg = simple_cfg();
+    let gate_store = Some(gate.clone() as Arc<dyn tools::ApprovalStore>);
+    let stores_b = fx.stores().await;
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        fx.stores().await,
+        models,
+        true,
+        None,
+        gate_store.clone(),
+    );
+    let control_b = fx.node_control_full(&cfg, stores_b.clone(), gate_store);
+    let mut bus_b = control_b
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+    let scope = scope_of(tenant, owner, session);
+    let team = team_of(&fx, tenant, owner).await;
+
+    // ── run1：ask_user 挂起 → 批准 FIRST_ANSWER → 恢复执行 → RunFinished ──
+    let input1 = run_input("biz-samefp-1", "第一轮");
+    control_b
+        .submit(tenant, team, owner, session, &input1, OnConflict::Reject)
+        .await
+        .unwrap_or_else(|e| panic!("submit1: {e}"));
+    let ev1 = next_terminal(&mut bus_b).await;
+    assert!(
+        ev1.iter()
+            .any(|e| matches!(e, wire::SseEvent::ApprovalRequested { .. })),
+        "run1 必须下发 approval_requested：{ev1:?}"
+    );
+    let cards1 = open_narrow_rows(&fx, session).await;
+    assert_eq!(cards1.len(), 1, "run1 挂起 1 张未决卡：{cards1:?}");
+    let call1 = cards1[0].function_call_id.clone();
+    let pending1 = stores_b
+        .approvals
+        .pending(&scope)
+        .await
+        .unwrap_or_else(|e| panic!("pending1: {e}"));
+    assert_eq!(pending1.len(), 1, "框架 pending 恰 1 条：{pending1:?}");
+    let fp = pending1[0].fingerprint.clone();
+    assert_eq!(
+        pending1[0].request.function_call_id.as_deref(),
+        Some(call1.as_str())
+    );
+    assert_eq!(llm.requests().len(), 1, "run1 挂起前恰 1 次模型调用");
+
+    assert!(
+        control_b
+            .approve_by_call(
+                tenant,
+                owner,
+                session,
+                &call1,
+                &tools::ApprovalDecision::Approve {
+                    answer: Some("FIRST_ANSWER".into()),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("approve1: {e}")),
+        "run1 首次批准必须受理"
+    );
+    let ev1r = next_terminal(&mut bus_b).await;
+    assert!(
+        ev1r.iter()
+            .any(|e| matches!(e, wire::SseEvent::RunFinished { .. })),
+        "run1 恢复必须以 RunFinished 收尾：{ev1r:?}"
+    );
+    assert_eq!(llm.requests().len(), 2, "run1 恢复轮恰 1 次模型调用");
+    let seen1 = function_response_texts(&llm.requests()[1]);
+    assert!(
+        seen1.contains("FIRST_ANSWER"),
+        "run1 恢复轮模型必须收到真实用户答案：{seen1}"
+    );
+    assert_eq!(
+        decision_rows(&stores_b, &fp).await,
+        0,
+        "D-P2-2：inline 确认消费后框架 adk_approval_decisions 必须零残留（旧代码遗留 1 行）"
+    );
+    assert!(
+        open_narrow_rows(&fx, session).await.is_empty(),
+        "run1 完成后无未决卡"
+    );
+
+    // ── run2：同会话新 run 同参数 ask_user（同指纹）→ 必须重新挂起等待第二次批准 ──
+    let input2 = run_input("biz-samefp-2", "第二轮");
+    control_b
+        .submit(tenant, team, owner, session, &input2, OnConflict::Reject)
+        .await
+        .unwrap_or_else(|e| panic!("submit2: {e}"));
+    let ev2 = next_terminal(&mut bus_b).await;
+    assert!(
+        ev2.iter()
+            .any(|e| matches!(e, wire::SseEvent::ApprovalRequested { .. })),
+        "run2 同指纹必须重新发 approval_requested：{ev2:?}"
+    );
+    let held2 = ev2
+        .iter()
+        .find_map(|e| match e {
+            wire::SseEvent::RunInterrupted { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("run2 必须挂起（Held 帧）：{ev2:?}"));
+    assert_eq!(held2, wire::RUN_HELD_REASON, "run2 挂起帧 reason 稳定标记");
+    let cards2 = open_narrow_rows(&fx, session).await;
+    assert_eq!(cards2.len(), 1, "run2 新卡必须未决挂起：{cards2:?}");
+    let call2 = cards2[0].function_call_id.clone();
+    assert_ne!(call1, call2, "同指纹二次确认是独立 call_id 的新卡");
+    let pending2 = stores_b
+        .approvals
+        .pending(&scope)
+        .await
+        .unwrap_or_else(|e| panic!("pending2: {e}"));
+    assert_eq!(
+        pending2.len(),
+        1,
+        "框架 pending 重新登记该指纹：{pending2:?}"
+    );
+    assert_eq!(
+        pending2[0].fingerprint, fp,
+        "同工具同参指纹相同（D-P2-2 激励条件）"
+    );
+    assert_eq!(
+        decision_rows(&stores_b, &fp).await,
+        0,
+        "run2 挂起时框架决定表零残留（不清理会被 reconcile 误判为新决定）"
+    );
+    assert_eq!(
+        llm.requests().len(),
+        3,
+        "run2 挂起前 1 次模型调用（累计 3）"
+    );
+
+    // ── 反复 reconcile 扫：绝不得未经第二次批准自动唤醒（旧代码此处按残留 has_decision 唤醒）──
+    for i in 0..4 {
+        let woken = control_b
+            .reconcile_approved_waits()
+            .await
+            .unwrap_or_else(|e| panic!("reconcile {i}: {e}"));
+        assert_eq!(
+            woken, 0,
+            "第 {i} 轮 reconcile 不得唤醒未批准的同指纹新挂起（D-P2-2 旧缺陷）"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let st2 = control_b
+        .run_status(tenant, session)
+        .await
+        .unwrap_or_else(|e| panic!("st2: {e}"));
+    assert_eq!(
+        st2.state,
+        Some(RunState::Waiting),
+        "reconcile 后 run2 必须仍 Waiting（未二次批准不得自行恢复）"
+    );
+    assert!(!st2.running, "Waiting 不报 running");
+    assert_eq!(
+        llm.requests().len(),
+        3,
+        "无自动唤醒 → 无恢复模型调用（旧代码会以 already_succeeded 继续并完成）"
+    );
+    assert_eq!(
+        open_narrow_rows(&fx, session).await.len(),
+        1,
+        "run2 卡必须仍挂起未决（旧代码卡片残留而 run 已 completed）"
+    );
+    assert_eq!(decision_rows(&stores_b, &fp).await, 0);
+
+    // ── 用户第二次批准 SECOND_ANSWER → 恢复 → 工具真实执行 → 模型收到第二次真实答案 ──
+    assert!(
+        control_b
+            .approve_by_call(
+                tenant,
+                owner,
+                session,
+                &call2,
+                &tools::ApprovalDecision::Approve {
+                    answer: Some("SECOND_ANSWER".into()),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("approve2: {e}")),
+        "run2 第二次批准必须受理"
+    );
+    let ev2r = next_terminal(&mut bus_b).await;
+    assert!(
+        ev2r.iter()
+            .any(|e| matches!(e, wire::SseEvent::RunFinished { .. })),
+        "run2 恢复必须以 RunFinished 收尾：{ev2r:?}"
+    );
+    assert_eq!(llm.requests().len(), 4, "run2 恢复轮恰 1 次模型调用");
+    let seen2 = function_response_texts(&llm.requests()[3]);
+    assert!(
+        seen2.contains("SECOND_ANSWER"),
+        "run2 恢复轮模型必须收到第二次真实用户答案：{seen2}"
+    );
+    assert!(
+        !seen2.contains("already_succeeded"),
+        "绝不可是 already_succeeded 假完成（D-P2-2 旧缺陷）：{seen2}"
+    );
+    assert_eq!(
+        decision_rows(&stores_b, &fp).await,
+        0,
+        "run2 消费后框架决定行再次清零（无残留）"
+    );
+    assert!(
+        open_narrow_rows(&fx, session).await.is_empty(),
+        "run2 完成后无未决卡"
+    );
+
+    if let Some(w) = node_a.worker.as_ref() {
+        w.abort();
+    }
+    fx.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ⑦ D-P2-3：挂起期取消清窄表卡 + 框架 pending/decisions，迟到 approve 显式 no-op
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_cancel_parked_run_cleans_cards_and_late_approve_is_noop() {
+    let late = Arc::new(LateToolset(std::sync::OnceLock::new()));
+    let fx = ClusterFixture::new(late.clone()).await;
+    let (tenant, _team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+    let gate = Arc::new(approval::ApprovalGateImpl::new(fx.db.clone()));
+    assert!(late.0.set(ask_user_registry(&gate)).is_ok());
+
+    let llm = Arc::new(ScriptedLlm::new(
+        "p2-cancel",
+        vec![
+            ScriptedResponse::function_call(
+                "ask_user",
+                serde_json::json!({"question": "CANCEL_Q"}),
+            ),
+            ScriptedResponse::text("never"),
+        ],
+    ));
+    let models = Arc::new(MapModelProvider::with_default(llm as Arc<dyn Llm>));
+    let cfg = simple_cfg();
+    let gate_store = Some(gate.clone() as Arc<dyn tools::ApprovalStore>);
+    let stores_b = fx.stores().await;
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        fx.stores().await,
+        models,
+        true,
+        None,
+        gate_store.clone(),
+    );
+    let control_b = fx.node_control_full(&cfg, stores_b.clone(), gate_store);
+    let mut bus_b = control_b
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+    let scope = scope_of(tenant, owner, session);
+    let team = team_of(&fx, tenant, owner).await;
+
+    let input = run_input("biz-p2-cancel", "提问后取消");
+    control_b
+        .submit(tenant, team, owner, session, &input, OnConflict::Reject)
+        .await
+        .unwrap_or_else(|e| panic!("submit: {e}"));
+    let _ = next_terminal(&mut bus_b).await;
+    let cards = open_narrow_rows(&fx, session).await;
+    assert_eq!(cards.len(), 1, "挂起 1 张未决卡：{cards:?}");
+    let call_id = cards[0].function_call_id.clone();
+    let pending = stores_b
+        .approvals
+        .pending(&scope)
+        .await
+        .unwrap_or_else(|e| panic!("pending: {e}"));
+    assert_eq!(pending.len(), 1);
+    let fp = pending[0].fingerprint.clone();
+
+    // 挂起期取消（POST /cancel 同一入口）
+    assert!(
+        control_b
+            .cancel(tenant, session)
+            .await
+            .unwrap_or_else(|e| panic!("cancel: {e}")),
+        "挂起 run 应可取消"
+    );
+    // 取消终态帧（合成 RunInterrupted 用户取消）
+    let ev = next_terminal(&mut bus_b).await;
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            wire::SseEvent::RunInterrupted { reason, .. } if reason == "用户取消"
+        )),
+        "取消必须发 RunInterrupted(用户取消)：{ev:?}"
+    );
+
+    // 取消后立即（同步）清干净：窄表卡（未决 + 已决）、框架 pending/decisions 零残留
+    assert!(
+        narrow_rows(&fx, session).await.is_empty(),
+        "取消后窄表审批行必须零残留（GET /approvals 无幽灵卡）"
+    );
+    assert!(
+        stores_b
+            .approvals
+            .pending(&scope)
+            .await
+            .unwrap_or_else(|e| panic!("pending after cancel: {e}"))
+            .is_empty(),
+        "取消后框架 adk_approval_pending 必须零残留"
+    );
+    let pool = stores_b
+        .steer
+        .sqlite_pool()
+        .unwrap_or_else(|| panic!("sqlite"));
+    let framework_rows: i64 = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM adk_approval_pending WHERE session_id = $1",
+    )
+    .bind(session.to_string())
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("count pending: {e}"));
+    assert_eq!(framework_rows, 0, "框架 pending 行零残留");
+    assert_eq!(
+        decision_rows(&stores_b, &fp).await,
+        0,
+        "取消后框架决定行零残留"
+    );
+    let inbox = gate
+        .inbox_by_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("inbox: {e}"));
+    assert!(inbox.is_empty(), "取消后会话审批列表必须为空：{inbox:?}");
+
+    // 迟到 approve（点已取消的卡）：显式 no-op（调用方 4101），不写决定不复活卡
+    let late = control_b
+        .approve_by_call(
+            tenant,
+            owner,
+            session,
+            &call_id,
+            &tools::ApprovalDecision::Approve { answer: None },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("late approve: {e}"));
+    assert!(!late, "取消后迟到 approve 必须 no-op（非 200 假成功）");
+    assert!(
+        narrow_rows(&fx, session).await.is_empty(),
+        "迟到 approve 不得复活卡"
+    );
+    assert_eq!(
+        decision_rows(&stores_b, &fp).await,
+        0,
+        "迟到 approve 不得复活决定行"
+    );
+    // 再取消一次：无活跃 run → false（幂等）
+    assert!(
+        !control_b
+            .cancel(tenant, session)
+            .await
+            .unwrap_or_else(|e| panic!("cancel2: {e}")),
+        "无活跃 run 的重复取消幂等 false"
+    );
+
+    if let Some(w) = node_a.worker.as_ref() {
+        w.abort();
+    }
+    fx.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ⑧ D-P2-2/P1 H-2：approve_by_call 窄 CAS 已决 + 框架决定已落但 wake 失败 →
+//    reconcile 幂等补唤醒一次；恢复后 inline 工具消费真实决定并清残留
+// ---------------------------------------------------------------------------
+
+struct FailWakeOnce {
+    inner: Arc<dyn DurableRunStore>,
+    fail_once: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl DurableRunStore for FailWakeOnce {
+    async fn enqueue(&self, run: NewRun) -> adk_core::Result<Enqueued> {
+        self.inner.enqueue(run).await
+    }
+    async fn claim(&self, q: &str, w: &str, ttl: Duration) -> adk_core::Result<Option<ClaimedRun>> {
+        self.inner.claim(q, w, ttl).await
+    }
+    async fn heartbeat(&self, r: &str, e: u64, ttl: Duration) -> adk_core::Result<bool> {
+        self.inner.heartbeat(r, e, ttl).await
+    }
+    async fn set_checkpoint(&self, r: &str, e: u64, c: RunCheckpointRef) -> adk_core::Result<()> {
+        self.inner.set_checkpoint(r, e, c).await
+    }
+    async fn wait(
+        &self,
+        r: &str,
+        e: u64,
+        u: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> adk_core::Result<()> {
+        self.inner.wait(r, e, u).await
+    }
+    async fn wake(&self, r: &str) -> adk_core::Result<()> {
+        if self.fail_once.swap(false, Ordering::SeqCst) {
+            return Err(adk_core::AdkError::new(
+                ErrorComponent::Agent,
+                ErrorCategory::Unavailable,
+                "test.injected_wake_failure",
+                "injected wake failure".to_string(),
+            ));
+        }
+        self.inner.wake(r).await
+    }
+    async fn finish(&self, r: &str, e: u64, o: RunOutcome) -> adk_core::Result<RunRecord> {
+        self.inner.finish(r, e, o).await
+    }
+    async fn request_cancel(&self, r: &str) -> adk_core::Result<()> {
+        self.inner.request_cancel(r).await
+    }
+    async fn get(&self, r: &str) -> adk_core::Result<Option<RunRecord>> {
+        self.inner.get(r).await
+    }
+    async fn list(&self, f: RunFilter) -> adk_core::Result<Vec<RunRecord>> {
+        self.inner.list(f).await
+    }
+    async fn prune(&self, t: chrono::DateTime<chrono::Utc>) -> adk_core::Result<u64> {
+        self.inner.prune(t).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_inline_approve_wake_failure_reconcile_wakes_once_and_consumes_decision() {
+    let late = Arc::new(LateToolset(std::sync::OnceLock::new()));
+    let fx = ClusterFixture::new(late.clone()).await;
+    let (tenant, _team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+    let gate = Arc::new(approval::ApprovalGateImpl::new(fx.db.clone()));
+    assert!(late.0.set(ask_user_registry(&gate)).is_ok());
+
+    let llm = Arc::new(ScriptedLlm::new(
+        "p2-wake-fail",
+        vec![
+            ScriptedResponse::function_call("ask_user", serde_json::json!({"question": "WAKE_Q"})),
+            ScriptedResponse::text("wake-recovered"),
+        ],
+    ));
+    let models = Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
+    let cfg = simple_cfg();
+    let gate_store = Some(gate.clone() as Arc<dyn tools::ApprovalStore>);
+    let stores_b = fx.stores().await;
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        fx.stores().await,
+        models,
+        true,
+        None,
+        gate_store.clone(),
+    );
+    // 控制面（带 fail-once wake 注入）：approve_by_call 的 wake 首次失败。
+    let flaky_runs = Arc::new(SliceRunStore::new(Arc::new(FailWakeOnce {
+        inner: stores_b.inner_runs.clone(),
+        fail_once: AtomicBool::new(true),
+    })));
+    let deps_flaky = fx.make_deps_full(
+        Arc::new(agent::StoreSessionLease::new(Arc::new(
+            adk_core::InMemoryLeaseStore::new(),
+        ))),
+        None,
+        gate_store.clone(),
+    );
+    let control = Arc::new(NativeControlPlane::new(
+        cfg.clone(),
+        deps_flaky,
+        flaky_runs,
+        stores_b.clone(),
+        fx.bus_for_node(),
+    ));
+    let mut bus_b = control
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+    let scope = scope_of(tenant, owner, session);
+
+    let input = run_input("biz-p2-wakefail", "提问");
+    control
+        .submit(
+            tenant,
+            team_of(&fx, tenant, owner).await,
+            owner,
+            session,
+            &input,
+            OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit: {e}"));
+    let _ = next_terminal(&mut bus_b).await;
+    let cards = open_narrow_rows(&fx, session).await;
+    let call_id = cards[0].function_call_id.clone();
+    let pending = stores_b
+        .approvals
+        .pending(&scope)
+        .await
+        .unwrap_or_else(|e| panic!("pending: {e}"));
+    let fp = pending[0].fingerprint.clone();
+    assert_eq!(cards.len(), 1);
+
+    // approve_by_call：窄 CAS 占位 + 框架 decide 成功，但 wake 注入失败 → 返回 Err。
+    let r = control
+        .approve_by_call(
+            tenant,
+            owner,
+            session,
+            &call_id,
+            &tools::ApprovalDecision::Approve {
+                answer: Some("WAKE_RECOVERED_ANSWER".into()),
+            },
+        )
+        .await;
+    assert!(r.is_err(), "wake 失败 approve_by_call 必须 Err：{r:?}");
+    assert_eq!(
+        decision_rows(&stores_b, &fp).await,
+        1,
+        "双决定已落（窄已决 + 框架 decision 行）"
+    );
+    assert!(
+        open_narrow_rows(&fx, session).await.is_empty(),
+        "窄 CAS 已决：卡片立即消失（旧代码先 decide 后窄写，wake 失败时窄行仍未决）"
+    );
+    let st_wait = control
+        .run_status(tenant, session)
+        .await
+        .unwrap_or_else(|e| panic!("st: {e}"));
+    assert_eq!(
+        st_wait.state,
+        Some(RunState::Waiting),
+        "wake 失败后仍 Waiting"
+    );
+
+    // 对账补唤醒：窄已决 + 框架决定在 → 恰唤醒 1 次；重复对账幂等 0。
+    let n1 = control
+        .reconcile_approved_waits()
+        .await
+        .unwrap_or_else(|e| panic!("reconcile: {e}"));
+    assert_eq!(n1, 1, "对账补唤醒 1 行（窄表已决判定）");
+    let n2 = control
+        .reconcile_approved_waits()
+        .await
+        .unwrap_or_else(|e| panic!("reconcile2: {e}"));
+    assert_eq!(n2, 0, "重复对账幂等不重复 wake");
+
+    // 恢复轮：await_user 真实消费窄决定（第二次答案文本）→ 模型收到答案 → RunFinished → GC 清框架决定。
+    let ev = next_terminal(&mut bus_b).await;
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, wire::SseEvent::RunFinished { .. })),
+        "对账唤醒后恢复轮必须 RunFinished：{ev:?}"
+    );
+    assert_eq!(llm.requests().len(), 2, "恢复轮恰 1 次模型调用");
+    let seen = function_response_texts(&llm.requests()[1]);
+    assert!(
+        seen.contains("WAKE_RECOVERED_ANSWER"),
+        "恢复轮模型必须收到真实答案（非 already_succeeded）：{seen}"
+    );
+    assert_eq!(
+        decision_rows(&stores_b, &fp).await,
+        0,
+        "恢复消费后框架决定行由 GC 清零"
+    );
+
+    if let Some(w) = node_a.worker.as_ref() {
+        w.abort();
+    }
+    fx.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ⑨ PLAUSIBLE-1：并发重复 approve 恰一个赢家（窄表 CAS 原子占位），其余显式 false
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_concurrent_duplicate_approve_has_single_winner() {
+    let late = Arc::new(LateToolset(std::sync::OnceLock::new()));
+    let fx = ClusterFixture::new(late.clone()).await;
+    let (tenant, _team, owner) = fx.add_tenant().await;
+    let session = fx.session(tenant, owner).await;
+    let gate = Arc::new(approval::ApprovalGateImpl::new(fx.db.clone()));
+    assert!(late.0.set(ask_user_registry(&gate)).is_ok());
+
+    // 只挂起不恢复：不启 worker（approve 赢家不应触发真实 resume 干扰断言）。
+    let llm = Arc::new(ScriptedLlm::new(
+        "p2-concurrent",
+        vec![ScriptedResponse::function_call(
+            "ask_user",
+            serde_json::json!({"question": "CONCURRENT_Q"}),
+        )],
+    ));
+    let models = Arc::new(MapModelProvider::with_default(llm as Arc<dyn Llm>));
+    let cfg = simple_cfg();
+    let gate_store = Some(gate.clone() as Arc<dyn tools::ApprovalStore>);
+    let stores = fx.stores().await;
+    let node_a = fx.spawn_node_full(
+        &cfg,
+        fx.stores().await,
+        models,
+        true,
+        None,
+        gate_store.clone(),
+    );
+    let control_1 = fx.node_control_full(&cfg, stores.clone(), gate_store.clone());
+    let control_2 = fx.node_control_full(&cfg, stores.clone(), gate_store);
+    let mut bus = control_1
+        .subscribe_session(session)
+        .await
+        .unwrap_or_else(|e| panic!("sub: {e}"));
+    let input = run_input("biz-p2-concurrent", "并发批准");
+    control_1
+        .submit(
+            tenant,
+            team_of(&fx, tenant, owner).await,
+            owner,
+            session,
+            &input,
+            OnConflict::Reject,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("submit: {e}"));
+    let _ = next_terminal(&mut bus).await;
+    let cards = open_narrow_rows(&fx, session).await;
+    assert_eq!(cards.len(), 1);
+    let call_id = cards[0].function_call_id.clone();
+    let scope = scope_of(tenant, owner, session);
+    let fp = stores
+        .approvals
+        .pending(&scope)
+        .await
+        .unwrap_or_else(|e| panic!("pending: {e}"))[0]
+        .fingerprint
+        .clone();
+
+    // 停掉本地 worker 前先取消它对该 run 的认领可能：直接用两个控制面并发 approve 同一 call。
+    let (r1, r2) = tokio::join!(
+        control_1.approve_by_call(
+            tenant,
+            owner,
+            session,
+            &call_id,
+            &tools::ApprovalDecision::Approve { answer: None },
+        ),
+        control_2.approve_by_call(
+            tenant,
+            owner,
+            session,
+            &call_id,
+            &tools::ApprovalDecision::Approve { answer: None },
+        ),
+    );
+    let oks = usize::from(matches!(&r1, Ok(true))) + usize::from(matches!(&r2, Ok(true)));
+    assert_eq!(
+        oks, 1,
+        "并发重复 approve 恰一个赢家（旧代码可双 200）：{r1:?} / {r2:?}"
+    );
+    // 让赢家触发的恢复轮跑完（脚本耗尽 → 终态帧），框架决定行由 GC 清零、卡片清空。
+    let _ = next_terminal(&mut bus).await;
+    assert!(open_narrow_rows(&fx, session).await.is_empty(), "卡片清空");
+    assert_eq!(
+        decision_rows(&stores, &fp).await,
+        0,
+        "并发生效一次：消费后无残留决定行"
     );
 
     if let Some(w) = node_a.worker.as_ref() {
