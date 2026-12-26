@@ -167,9 +167,30 @@ pub async fn run(
                         Some((state.db.clone(), id)),
                     ));
                 }
-                // 无在途 run：正常提交（「分先后批准」时上一 resume 轮已收尾，第二个
-                // 决定需要新一轮 RESUME HELD CALLS 消费）。
-                Ok(None) => {}
+                // 无在途 run：仅当会话仍有未消费的审批决定（「分先后批准」：上一 resume 轮
+                // 已收尾，第二个决定需新一轮 RESUME HELD CALLS 消费）才新建 resume 轮。
+                // P2 D-P2-4：否则本轮已收尾（approve 自动 wake 的恢复 run 已跑完）——
+                // 前端 approve/ask-answer 后固定再发空文本 `run.start('')`，若据此 submit
+                // 会新建一条空用户轮 run（模型收到空消息多产一轮）。此时返回 200 空 SSE
+                // 流立即 EOF（与 `run_stream` 无活跃 run 同形：前端零特判、不 submit、
+                // 不写 transcript、不调模型）。真人输入侧空文本本就被 Composer 拦死
+                // （`text.trim().length === 0` 不发；附件-only 发送 `attachments` 非空 →
+                // `empty_resume=false` 走正常提交），不受影响。
+                Ok(None) => match rt.control.has_pending_approval_resume(id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        drop(bus_rx);
+                        let mut resp =
+                            Sse::new(futures::stream::empty::<Result<SseFrame, Infallible>>())
+                                .into_response();
+                        resp.headers_mut().insert(
+                            "cache-control",
+                            axum::http::HeaderValue::from_static("no-cache"),
+                        );
+                        return resp;
+                    }
+                    Err(e) => return error_response(e, &new_trace_id()),
+                },
                 Err(e) => return error_response(e, &new_trace_id()),
             }
         }

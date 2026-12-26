@@ -6,8 +6,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use adk_core::{Content, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, ToolEffect};
+use adk_core::{
+    Content, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, RunFilter, ToolEffect,
+};
 use agent::native_kernel::{
     NativeAdmissionGate, NativeControlPlane, NativeExecutor, NativeKernelConfig,
     NativeModelProvider, NativeModelSpec, NativeRuntime, NativeStores, NativeWorker,
@@ -26,6 +29,8 @@ use uuid::Uuid;
 
 struct ScriptLlm {
     steps: std::sync::Mutex<Vec<Vec<LlmResponse>>>,
+    /// 模型调用计数（D-P2-4 断言：空文本已收尾不得触发额外模型调用）。
+    calls: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for ScriptLlm {
@@ -44,11 +49,21 @@ impl Llm for ScriptLlm {
         _r: LlmRequest,
         _s: bool,
     ) -> adk_core::Result<LlmResponseStream> {
-        let next = self
-            .steps
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(0);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let next = {
+            let mut g = self
+                .steps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.is_empty() {
+                None
+            } else {
+                Some(g.remove(0))
+            }
+        };
+        let Some(next) = next else {
+            return Err(adk_core::AdkError::model("p2-script exhausted"));
+        };
         Ok(Box::pin(futures::stream::iter(
             next.into_iter().map(Ok::<_, adk_core::AdkError>),
         )))
@@ -168,6 +183,8 @@ struct Rig {
     owner: Uuid,
     stores: Arc<NativeStores>,
     danger: Arc<AtomicUsize>,
+    llm_calls: Arc<AtomicUsize>,
+    queue: String,
     dir: std::path::PathBuf,
     worker: Arc<NativeWorker>,
 }
@@ -255,9 +272,12 @@ impl Rig {
             audit: None,
         });
 
+        let llm_calls = Arc::new(AtomicUsize::new(0));
         let llm: Arc<dyn Llm> = Arc::new(ScriptLlm {
             steps: std::sync::Mutex::new(steps),
+            calls: Arc::clone(&llm_calls),
         });
+        let queue = cfg.queue.clone();
         let gate = Arc::new(
             NativeAdmissionGate::new(&cfg, db.clone(), stores.inner_runs.clone())
                 .with_steer_store(stores.steer.clone()),
@@ -303,8 +323,47 @@ impl Rig {
             owner: org.user,
             stores,
             danger,
+            llm_calls,
+            queue,
             dir,
             worker,
+        }
+    }
+
+    /// 该会话 native run 行数（D-P2-4：空文本已收尾不得新建空 run）。
+    async fn run_count(&self, session: Uuid) -> usize {
+        self.stores
+            .inner_runs
+            .list(
+                RunFilter::default()
+                    .queue(self.queue.clone())
+                    .session_id(session.to_string()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("list runs: {e}"))
+            .len()
+    }
+
+    /// 等待会话内全部 native run 收尾（终态行落库）。
+    async fn wait_runs_terminal(&self, session: Uuid, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let all_done = self
+                .stores
+                .inner_runs
+                .list(
+                    RunFilter::default()
+                        .queue(self.queue.clone())
+                        .session_id(session.to_string()),
+                )
+                .await
+                .map(|v| !v.is_empty() && v.iter().all(|r| r.state.is_terminal()))
+                .unwrap_or(false);
+            if all_done {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "等待 run 收尾超时");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -572,17 +631,34 @@ async fn http_native_approve_card_roundtrip_executes_tool_once() {
         "approve 后卡片必须从未决集消失"
     );
 
-    // 恢复链（前端 approve 后的空文本 POST /run）→ 工具恰执行 1 次 → RunFinished
+    // 恢复链（前端 approve 后的空文本 POST /run）→ 工具恰执行 1 次 → RunFinished。
+    // 在途（Waiting/Queued/Running）→ 挂流收 run_finished；若恢复 run 已抢先收尾
+    // （D-P2-4 竞争窗口）→ 服务端返回空流且**不新建空 run**（不产生空用户轮）。
     let frames2 = rig.run_sse(session, "").await;
-    let names2: Vec<&str> = frames2.iter().map(|(n, _)| n.as_str()).collect();
-    assert!(
-        names2.contains(&"run_finished"),
-        "恢复轮必须以 run_finished 收尾：{names2:?}"
-    );
-    assert!(
-        !names2.contains(&"approval_requested"),
-        "恢复轮不得二次停靠：{names2:?}"
-    );
+    if frames2.is_empty() {
+        rig.wait_runs_terminal(session, Duration::from_secs(10))
+            .await;
+        assert_eq!(
+            rig.run_count(session).await,
+            1,
+            "已收尾空文本不得新建空用户轮 run"
+        );
+        assert_eq!(
+            rig.llm_calls.load(Ordering::SeqCst),
+            2,
+            "首轮 + 恢复轮恰 2 次模型调用（不得多一轮空消息）"
+        );
+    } else {
+        let names2: Vec<&str> = frames2.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(
+            names2.contains(&"run_finished"),
+            "恢复轮必须以 run_finished 收尾：{names2:?}"
+        );
+        assert!(
+            !names2.contains(&"approval_requested"),
+            "恢复轮不得二次停靠：{names2:?}"
+        );
+    }
     assert_eq!(rig.danger.load(Ordering::SeqCst), 1, "获批工具恰执行 1 次");
 
     rig.cleanup().await;
@@ -685,11 +761,22 @@ async fn http_native_deny_executes_zero_tool_and_run_finishes() {
     );
 
     let frames = rig.run_sse(session, "").await;
-    let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
-    assert!(
-        names.contains(&"run_finished"),
-        "deny 后 run 必须正常收尾：{names:?}"
-    );
+    if !frames.is_empty() {
+        let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(
+            names.contains(&"run_finished"),
+            "deny 后挂流 run 必须正常收尾：{names:?}"
+        );
+    } else {
+        // D-P2-4：恢复 run 已抢先收尾 → 空流且不新建空 run
+        rig.wait_runs_terminal(session, Duration::from_secs(10))
+            .await;
+        assert_eq!(
+            rig.run_count(session).await,
+            1,
+            "已收尾空文本不得新建空 run"
+        );
+    }
     assert_eq!(rig.danger.load(Ordering::SeqCst), 0, "被拒工具 0 执行");
     assert!(
         open_cards(&rig.state, session).await.is_empty(),
@@ -746,6 +833,147 @@ async fn http_native_repeated_approve_is_idempotent_4101() {
 
     let _ = rig.run_sse(session, "").await;
     assert_eq!(rig.danger.load(Ordering::SeqCst), 1, "工具恰执行 1 次");
+
+    rig.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ④b D-P2-4：approve 后空文本 POST /run 在恢复 run 已收尾时不新建空用户轮 run
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_native_empty_text_run_after_resume_completed_creates_no_empty_run() {
+    let rig = Rig::new(vec![
+        vec![fn_call("danger_step", serde_json::json!({"step": 9}))],
+        vec![text("approved-and-done")],
+    ])
+    .await;
+    let session = rig.session().await;
+    let _ = rig.run_sse(session, "执行危险操作").await;
+    let cards = open_cards(&rig.state, session).await;
+    assert_eq!(cards.len(), 1, "挂起 1 张卡：{cards:?}");
+    let call_id = cards[0]["callId"].as_str().unwrap_or_default().to_string();
+
+    let resp = rig
+        .send(
+            Method::POST,
+            &format!("/api/runs/{}/approve", Uuid::now_v7()),
+            &serde_json::json!({"approvalId": call_id, "approved": true}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let receipt = body_json(resp).await;
+    assert_eq!(receipt["code"].as_i64(), Some(0), "approve 成功：{receipt}");
+
+    // 等恢复 run 彻底收尾（工具执行 + 终态落库）
+    rig.wait_runs_terminal(session, Duration::from_secs(10))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while rig.danger.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "恢复轮工具执行超时");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let runs_before = rig.run_count(session).await;
+    let calls_before = rig.llm_calls.load(Ordering::SeqCst);
+    assert_eq!(runs_before, 1, "单条 durable run（原 run 原地恢复）");
+    assert_eq!(calls_before, 2, "首轮 + 恢复轮恰 2 次模型调用");
+
+    // 前端 approve 后固定补发的空文本 POST /run：此刻无在途 run、无待消费决定 →
+    // 必须 200 空 SSE 流立即 EOF；绝不 submit 空用户轮新 run / 不调模型 / 不写新轮次。
+    let frames = rig.run_sse(session, "").await;
+    assert!(
+        frames.is_empty(),
+        "空文本且无待恢复决定必须返回空流：{frames:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        rig.run_count(session).await,
+        runs_before,
+        "空文本已收尾绝不得新建空 run"
+    );
+    assert_eq!(
+        rig.llm_calls.load(Ordering::SeqCst),
+        calls_before,
+        "不得多调一次模型（模型不得收到空用户消息）"
+    );
+    assert_eq!(rig.danger.load(Ordering::SeqCst), 1, "工具不得重复执行");
+
+    rig.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// ④c D-P2-3：挂起期 POST /cancel 清卡 + 迟到 approve 显式 4101（非 200/code 0 假成功）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_native_cancel_parked_run_clears_cards_and_late_approve_is_4101() {
+    let rig = Rig::new(vec![
+        vec![fn_call("danger_step", serde_json::json!({"step": 11}))],
+        vec![text("never")],
+    ])
+    .await;
+    let session = rig.session().await;
+    let _ = rig.run_sse(session, "执行危险操作").await;
+    let cards = open_cards(&rig.state, session).await;
+    assert_eq!(cards.len(), 1, "挂起 1 张卡：{cards:?}");
+    let call_id = cards[0]["callId"].as_str().unwrap_or_default().to_string();
+
+    // 挂起期取消（与真机 QA 同形：另一节点 POST /api/sessions/{id}/cancel）
+    let resp = rig
+        .send(
+            Method::POST,
+            &format!("/api/sessions/{session}/cancel"),
+            &serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(
+        v["data"]["canceled"].as_bool(),
+        Some(true),
+        "挂起 run 取消必须生效：{v}"
+    );
+
+    // GET /approvals 立即空（无幽灵卡）
+    let resp = rig
+        .send(
+            Method::GET,
+            &format!("/api/sessions/{session}/approvals"),
+            &serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(
+        v["data"]["approvals"].as_array().map(Vec::len),
+        Some(0),
+        "取消后审批列表必须为空（无幽灵卡）：{v}"
+    );
+
+    // 迟到 approve（点已取消的卡）：显式 4101 回执（绝非 200/code 0 空操作）
+    let resp = rig
+        .send(
+            Method::POST,
+            &format!("/api/runs/{}/approve", Uuid::now_v7()),
+            &serde_json::json!({"approvalId": call_id, "approved": true}),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK, "迟到 approve 恒 200 回执");
+    let v = body_json(resp).await;
+    assert_eq!(
+        v["code"].as_i64(),
+        Some(4101),
+        "已取消卡的迟到 approve 必须 4101 显式失败/幂等丢弃：{v}"
+    );
+    assert_eq!(
+        rig.danger.load(Ordering::SeqCst),
+        0,
+        "取消后迟到 approve 不得执行工具"
+    );
+    assert!(
+        open_cards(&rig.state, session).await.is_empty(),
+        "迟到 approve 不得复活卡"
+    );
 
     rig.cleanup().await;
 }
