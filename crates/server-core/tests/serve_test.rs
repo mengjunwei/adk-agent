@@ -104,14 +104,17 @@ async fn solo_serve_health_then_graceful_stop() {
 
 #[tokio::test]
 async fn invalid_profile_config_rejected() {
+    // P5 起 [cluster] 段已随 chitchat 退役（旧 toml 中的未知段被 serde 忽略，
+    // 不再是非法配置）——solo profile 非法组合锚改用后端约束：solo 必须 sqlite。
     let mut cfg = solo_cfg();
-    cfg.cluster = Some(config::ClusterSection {
-        seeds: vec!["10.0.0.1:7946".into()],
+    cfg.database = Some(config::DatabaseSection {
+        backend: "postgres".into(),
+        dsn: "postgres://adk:adk@127.0.0.1:1/adk".into(),
     });
     let shutdown = tokio_util::sync::CancellationToken::new();
     assert!(
         server_core::serve(cfg, shutdown).await.is_err(),
-        "solo 配置带 [cluster] 段必须装配失败（config.validate 前置）"
+        "solo 配置带 postgres 后端必须装配失败（config.validate 前置）"
     );
 }
 

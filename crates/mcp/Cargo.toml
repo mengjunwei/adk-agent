@@ -16,7 +16,6 @@ test-support = []
 [dependencies]
 adk-core.workspace = true
 adk-tool.workspace = true
-wire.workspace = true
 util.workspace = true
 tokio.workspace = true
 tracing.workspace = true

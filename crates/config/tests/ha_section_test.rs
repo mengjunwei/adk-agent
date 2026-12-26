@@ -32,19 +32,16 @@ fn lock_env() -> MutexGuard<'static, ()> {
 #[test]
 fn ha_section_defaults_are_conservative() {
     let _gate = lock_env();
-    // 未声明 [ha] 段 → 缺省保守值 = 历史行为（600/30/5）
+    // 未声明 [ha] 段 → 缺省保守值 = 历史行为（600/5；P5 起 assignment/native 开关
+    // 字段已退役——存量 toml 中的这些键被 serde 忽略）
     let cfg = load_str("empty", "");
     assert_eq!(
         cfg.ha.session_lease_ttl_secs, 600,
         "会话租约 guard 缺省 600s（历史行为）"
     );
     assert_eq!(
-        cfg.ha.assignment_ttl_secs, 30,
-        "assignment 行 TTL 缺省 30s（历史行为）"
-    );
-    assert_eq!(
         cfg.ha.node_sync_interval_secs, 5,
-        "nodes 表同步间隔缺省 5s（历史行为）"
+        "nodes 表自注册心跳间隔缺省 5s（历史行为）"
     );
     assert_eq!(
         cfg.ha.attended_lease_ttl_secs, 60,
@@ -61,14 +58,13 @@ fn ha_section_defaults_are_conservative() {
 #[test]
 fn ha_section_tuned_fast_parses() {
     let _gate = lock_env(); // load 读全局 env——与 override 测试串行防泄漏
-    // 集群调快档：guard 600→120、assignment 30→10、sync 5→2（任务示例口径），
+    // 集群调快档：guard 600→120、sync 5→2（任务示例口径），
     // attended 两字段（H2）一并调快
     let cfg = load_str(
         "fast",
-        "[ha]\nsession_lease_ttl_secs = 120\nassignment_ttl_secs = 10\nnode_sync_interval_secs = 2\nattended_lease_ttl_secs = 30\nattended_poll_interval_ms = 500\n",
+        "[ha]\nsession_lease_ttl_secs = 120\nnode_sync_interval_secs = 2\nattended_lease_ttl_secs = 30\nattended_poll_interval_ms = 500\n",
     );
     assert_eq!(cfg.ha.session_lease_ttl_secs, 120, "guard 调快到 120s");
-    assert_eq!(cfg.ha.assignment_ttl_secs, 10, "assignment TTL 调快到 10s");
     assert_eq!(cfg.ha.node_sync_interval_secs, 2, "同步间隔调密到 2s");
     assert_eq!(
         cfg.ha.attended_lease_ttl_secs, 30,
@@ -118,11 +114,6 @@ fn ha_section_validate_rejects_below_floor() {
         "low-guard",
         "[ha]\nsession_lease_ttl_secs = 5\n",
         "session_lease_ttl_secs",
-    );
-    case(
-        "low-assignment",
-        "[ha]\nassignment_ttl_secs = 3\n",
-        "assignment_ttl_secs",
     );
     case(
         "zero-sync",

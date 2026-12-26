@@ -76,7 +76,6 @@ fn gated_registry(
 
 fn simple_cfg() -> NativeKernelConfig {
     NativeKernelConfig {
-        enabled: true,
         queue: format!("native-p4-{}", uuid::Uuid::now_v7().simple()),
         lease_ttl: Duration::from_secs(6),
         poll_interval: Duration::from_millis(25),

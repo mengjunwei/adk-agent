@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 adk-core.workspace = true
-config.workspace = true
 util.workspace = true
 uuid.workspace = true
 chrono.workspace = true

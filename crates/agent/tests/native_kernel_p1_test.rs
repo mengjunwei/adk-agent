@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use adk_core::{Llm, LlmRequest, LlmResponseStream, OnConflict, RunState};
 use agent::native_kernel::{
-    NativeAdmissionGate, NativeKernelConfig, NativeModelProvider, native_policy_supports_approvals,
+    NativeAdmissionGate, NativeModelProvider, native_policy_supports_approvals,
     session_admits_native_policy,
 };
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
@@ -46,11 +46,7 @@ async fn p2_admission_admits_confirm_policies_and_ask_rules_rollout_gates() {
     let (tenant, team, owner) = fx.add_tenant().await;
     let session = fx.session(tenant, owner).await;
     let stores = fx.stores().await;
-    let cfg = NativeKernelConfig {
-        enabled: true,
-        rollout_percent: 100,
-        ..simple_cfg()
-    };
+    let cfg = simple_cfg();
     let gate = Arc::new(NativeAdmissionGate::new(
         &cfg,
         fx.db.clone(),
@@ -140,26 +136,14 @@ async fn p2_admission_admits_confirm_policies_and_ask_rules_rollout_gates() {
         .await
         .unwrap_or_else(|e| panic!("del2: {e}"));
 
-    // 灰度面语义不变（默认开关/比例的对外行为零变化）。
-    gate.set_rollout_percent(0);
-    assert!(
-        !gate.use_native(session).await,
-        "rollout=0 无白名单不进 native"
-    );
-    gate.set_whitelist(vec![session]);
-    assert!(
-        gate.use_native(session).await,
-        "白名单命中不受 rollout=0 限制"
-    );
-    gate.set_whitelist(Vec::new());
-    gate.set_rollout_percent(100);
-    assert!(gate.use_native(session).await);
+    // P5：开关/灰度/白名单收窄面已随 legacy 残留清零退役——`use_native` 只剩
+    // drain-pin + 策略可解析（native 是唯一执行路径，无准入刹车）。
 
     fx.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn h1_drain_pin_holds_session_on_native_until_drained_even_switch_off() {
+async fn h1_drain_pin_holds_session_on_native_until_drained() {
     let toolset = build_registry(Vec::new());
     let fx = ClusterFixture::new(toolset).await;
     let (tenant, team, owner) = fx.add_tenant().await;
@@ -194,11 +178,7 @@ async fn h1_drain_pin_holds_session_on_native_until_drained_even_switch_off() {
     }
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(Arc::new(SlowLlm)));
-    let cfg = NativeKernelConfig {
-        enabled: true,
-        rollout_percent: 100,
-        ..simple_cfg()
-    };
+    let cfg = simple_cfg();
     let stores_a = fx.stores().await;
     let gate = Arc::new(NativeAdmissionGate::new(
         &cfg,
@@ -227,11 +207,9 @@ async fn h1_drain_pin_holds_session_on_native_until_drained_even_switch_off() {
     })
     .await;
 
-    gate.set_rollout_percent(0);
-    gate.set_enabled(false);
     assert!(
         gate.use_native(session).await,
-        "drain-pin：存量 native 非终态会话仍钉在 native（开关面不影响在途 run 读链）"
+        "drain-pin：存量 native 非终态会话钉在 native（读链一致）"
     );
 
     let fired = control_a
@@ -245,9 +223,12 @@ async fn h1_drain_pin_holds_session_on_native_until_drained_even_switch_off() {
         async move { matches!(runs.get(&id).await, Ok(Some(r)) if r.state == RunState::Cancelled) }
     })
     .await;
+    // P5：开关面已随 legacy 残留清零退役——排空后谓词不再有「开关关闭归 false」
+    // 形态，返回的是准入语义（会话行在 + 策略可解析 → true）；钉住与否只由
+    // 非终态行/终态发射窗驱动（上方 Cancelled wait_until 已证排空完成）。
     assert!(
-        !gate.use_native(session).await,
-        "排空后（无 native 非终态行）谓词不再钉住（P4：无 legacy 可回，谓词归 false 仅表达准入复核未命中）"
+        gate.use_native(session).await,
+        "排空后谓词归准入语义（会话可解析即 true，与 P4 的开关 false 形态不同）"
     );
 
     if let Some(w) = node_a.worker.as_ref() {

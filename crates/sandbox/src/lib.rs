@@ -6,7 +6,7 @@
 //!
 //! 说明：sandbox-linux / sandbox-windows / sandbox-macos 三个平台后端 crate 已随执行
 //! 层迁移退出依赖图（探测改走 adk-sandbox 的 get_enforcer / WindowsEnforcer probe），
-//! 目录暂留待后续清理。
+//! P5 已物理删除。
 pub mod executor;
 
 pub use executor::SandboxShellExecutor;

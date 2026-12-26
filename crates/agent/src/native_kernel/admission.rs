@@ -1,17 +1,14 @@
-//! P4 全量准入与全路由统一谓词 `use_native(session_id)`（drain-pin、策略可解析性、
-//! 确定性 hash 直通）。
+//! 全路由统一谓词 `use_native(session_id)`（P5：drain-pin + 会话存在性/策略可解析性；
+//! 开关与灰度面已随 legacy 残留清零退役）。
 //!
-//! P4 口径：**全类型会话一律可进 native**——三档审批策略（auto_approve / ask_when_needed /
+//! P5 口径：**全类型会话一律可进 native**——三档审批策略（auto_approve / ask_when_needed /
 //! always_confirm）及其缺省归一回全部被 `native_policy_supports_approvals` 放行（P2 已放
-//! 开工具侧 Ask 挂起与人工确认挂起；本模块不再存在任何策略/规则收窄分支），默认
-//! `rollout_percent = 100` 使 hash 桶退化为直通、白名单默认为空不产生收窄。
-
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+//! 开工具侧 Ask 挂起与人工确认挂起）；P4 的 enabled/rollout/白名单开关面已随 P5
+//! legacy 残留清零删除（`use_native = drain-pin || 会话可解析`，无流量整形收窄——
+//! native 是唯一执行路径，无需准入刹车）。
 
 use adk_core::RunFilter;
 use adk_core::RunState;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{DynRunStore, NativeKernelConfig, SteerInboxStore};
@@ -56,27 +53,20 @@ pub async fn session_admits_native_policy(db: &db_core::Database, session_id: Uu
     native_policy_supports_approvals(row.settings.as_ref())
 }
 
-/// 全路由统一判定门（无会话级缓存，杜绝开关切换时 TTL 缓存引起的读链漂移）：
-/// `use_native = native 队列有该 session 非终态行（drain-pin） || (enabled && (whitelist || hash) && policy/rules 准入)`。
+/// 全路由统一判定门（无会话级缓存，杜绝读链漂移；P5 起无开关/灰度状态——
+/// `use_native = native 队列有该 session 非终态行（drain-pin） || 终态发射未沉降
+///（M-P1-1 过渡窗） || 会话行存在且审批策略可解析`）。
 pub struct NativeAdmissionGate {
-    enabled: AtomicBool,
-    rollout_percent: AtomicU8,
-    whitelist: RwLock<Vec<Uuid>>,
     db: db_core::Database,
     native_runs: DynRunStore,
     native_queue: String,
-    steer: RwLock<Option<SteerInboxStore>>,
+    steer: std::sync::RwLock<Option<SteerInboxStore>>,
 }
 
 impl std::fmt::Debug for NativeAdmissionGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeAdmissionGate")
             .field("queue", &self.native_queue)
-            .field("enabled", &self.enabled.load(Ordering::Relaxed))
-            .field(
-                "rollout_percent",
-                &self.rollout_percent.load(Ordering::Relaxed),
-            )
             .finish_non_exhaustive()
     }
 }
@@ -88,46 +78,21 @@ impl NativeAdmissionGate {
         native_runs: DynRunStore,
     ) -> Self {
         Self {
-            enabled: AtomicBool::new(config.enabled),
-            rollout_percent: AtomicU8::new(config.rollout_percent.min(100)),
-            whitelist: RwLock::new(config.whitelist.clone()),
             db,
             native_runs,
             native_queue: config.queue.clone(),
-            steer: RwLock::new(None),
+            steer: std::sync::RwLock::new(None),
         }
     }
 
     /// M-P1-1：接入共享 steer/标记存储后，`use_native` 的 drain-pin 在「上一 run 已终态但
-    /// 终态 transcript 行与终态帧尚未发布完成」窗口内继续保持 native，不提前切回 legacy。
+    /// 终态 transcript 行与终态帧尚未发布完成」窗口内继续保持 native，不提前判空闲。
     pub fn with_steer_store(self, steer: SteerInboxStore) -> Self {
         *self
             .steer
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(steer);
         self
-    }
-
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::SeqCst);
-    }
-
-    /// 只调新会话命中率；drain-pin 会话由非终态查询钉住不受影响。
-    pub fn set_rollout_percent(&self, percent: u8) {
-        self.rollout_percent
-            .store(percent.min(100), Ordering::SeqCst);
-    }
-
-    pub fn set_whitelist(&self, list: Vec<Uuid>) {
-        let mut g = self
-            .whitelist
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *g = list;
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
     }
 
     async fn native_non_terminal(&self, session_id: Uuid) -> adk_core::Result<bool> {
@@ -145,18 +110,18 @@ impl NativeAdmissionGate {
     }
 
     pub async fn use_native(&self, session_id: Uuid) -> bool {
-        // ① drain-pin 最高优先：即使 enabled/rollout 被调低，存量 native 非终态会话
-        //    仍走 native（读链一致性：run_status/stream 在该窗口按 native 口径应答）。
+        // ① drain-pin 最高优先：存量 native 非终态会话走 native（读链一致性：
+        //    run_status/stream 在该窗口按 native 口径应答）。
         match self.native_non_terminal(session_id).await {
             Ok(true) => return true,
             Ok(false) => {}
             Err(e) => {
-                // P4：native 是唯一链路，查询失败无 legacy 可退——按未钉住继续走
+                // native 是唯一链路，查询失败无旁路——按未钉住继续走
                 // ②③（submit 自身的归属校验/入队会以真实存储错误收口）。
                 tracing::warn!(session_id = %session_id, error = %e.message, "native 非终态查询失败（唯一链路，按未钉住继续）");
             }
         }
-        // M-P1-1：终态行/帧发射中过渡窗口同样钉在 native（完成标记写入后才解除）。
+        // ② M-P1-1：终态行/帧发射中过渡窗口同样钉在 native（完成标记写入后才解除）。
         let steer_opt = self.steer.read().ok().and_then(|g| g.clone());
         if let Some(steer) = steer_opt
             && matches!(
@@ -171,24 +136,8 @@ impl NativeAdmissionGate {
         {
             return true;
         }
-        // ② 新会话准入：开关 + 白名单/确定性 hash（P4 默认 enabled=true 且
-        //    rollout=100 使 hash 恒命中——机制保留作显式流量整形位）。
-        if !self.enabled.load(Ordering::SeqCst) {
-            return false;
-        }
-        let in_whitelist = self
-            .whitelist
-            .read()
-            .map(|w| w.contains(&session_id))
-            .unwrap_or(false);
-        let rollout = self.rollout_percent.load(Ordering::Relaxed);
-        let digest = Sha256::digest(session_id.as_bytes());
-        let bucket = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 100;
-        let hash_hit = rollout >= 100 || (rollout > 0 && bucket < u32::from(rollout));
-        if !(in_whitelist || hash_hit) {
-            return false;
-        }
-        // ③ 生效审批策略可解析（三档任一 / 缺省归一）。
+        // ③ 会话行存在且生效审批策略可解析（三档任一 / 缺省归一）——P5 起无
+        //    开关/白名单/hash 收窄面（准入刹车随唯一执行路径语义退役）。
         session_admits_native_policy(&self.db, session_id).await
     }
 }

@@ -23,7 +23,6 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 tokio.workspace = true
-dashmap.workspace = true
 tracing.workspace = true
 schemars.workspace = true
 ts-rs.workspace = true

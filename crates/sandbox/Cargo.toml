@@ -22,5 +22,5 @@ adk-sandbox.workspace = true
 tempfile.workspace = true        # executor 集成测试的 cwd 临时目录
 
 # 说明：sandbox-linux / sandbox-windows / sandbox-macos 三个平台后端 crate 已随执行层
-# 迁移退出依赖图（探测与包裹改走 adk-sandbox 的 get_enforcer / WindowsEnforcer），
-# path 声明暂留 workspace.dependencies 待后续清理。
+# 迁移退出依赖图（探测与包裹改走 adk-sandbox 的 get_enforcer / WindowsEnforcer）——
+# P5 已物理删除（crate 目录与 workspace path 键一并清理）。

@@ -41,7 +41,6 @@ fn missing_node_id_cfg() -> config::AppConfig {
             backend: "redis".into(),
             addrs: vec!["127.0.0.1:1".into()],
         }),
-        cluster: Some(config::ClusterSection::default()),
         goal: None,
         telemetry: Default::default(),
         // scheduler/board/subagent 域（二期新增段）：默认关闭档——本夹具只穿 validate
@@ -76,7 +75,7 @@ fn remove_env(k: &str) {
     unsafe { std::env::remove_var(k) }
 }
 
-/// 裸 TCP GET（serve_test 同款惯例）：探活内部集群端点。零新 dev 依赖（登记
+/// 裸 TCP GET（serve_test 同款惯例）：探活健康端点。零新 dev 依赖（登记
 /// 偏差：brief 用 reqwest dev-dep，本实现以裸 TCP 替代——离线纪律 + 依赖面最小）。
 async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -95,39 +94,6 @@ async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     (status, text)
-}
-
-/// 裸 TCP POST JSON（同 http_get 惯例）：内部集群管理面写端点（bootstrap）。
-async fn http_post_json(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(addr)
-        .await
-        .ok()
-        .unwrap_or_else(|| panic!("连接失败"));
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n\
-         content-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).await.ok();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.ok();
-    let text = String::from_utf8_lossy(&buf).to_string();
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    (status, text)
-}
-
-/// HTTP 响应 JSON 体截取（裸 TCP 读取含头；取首个 `{` 到末个 `}` 的片段——
-/// 对 content-length 与 chunked 两种帧形态都稳健，chunk 大小行落在 `{` 之外）。
-fn http_body_json(raw: &str) -> String {
-    match (raw.find('{'), raw.rfind('}')) {
-        (Some(s), Some(e)) if s < e => raw[s..=e].to_string(),
-        _ => String::new(),
-    }
 }
 
 /// ADK_TEST_DB_BACKEND 缺省时的 DSN scheme 推断（CI 接线最少面：只设
@@ -219,39 +185,10 @@ async fn cluster_stack_reaches_ready() {
         remove_env("ADK_NODE_ID");
         panic!("全栈装配必须到达 ready");
     };
-    // 探活：内部集群状态端点可达
-    let url_path = "/internal/cluster/status";
-    let (status, body) = http_get(h.addr, url_path).await;
-    assert_eq!(status, 200, "status 端点必须可达（内部集群管理面）：{body}");
-    // B1 组建链路真验：经 /internal/cluster/bootstrap 提交单成员组建 → status 见
-    // is_leader=true 且 meta.members 非空（原用例只探活 status——无 bootstrap 也
-    // ready 的假绿面，正是审查报告指出的 cluster_setup_test 缺口）。
-    let bootstrap_addr = format!("http://{}", h.addr);
-    let bootstrap_body = format!(r#"{{"nodes":[{{"node_id":1,"addr":"{bootstrap_addr}"}}]}}"#);
-    let (bstatus, bbody) =
-        http_post_json(h.addr, "/internal/cluster/bootstrap", &bootstrap_body).await;
-    assert_eq!(
-        bstatus, 200,
-        "bootstrap 端点必须组建成功（单成员起步合法）：{bbody}"
-    );
-    let (sstatus, sbody) = http_get(h.addr, url_path).await;
-    assert_eq!(sstatus, 200, "组建后 status 必须仍可达：{sbody}");
-    let sj: serde_json::Value = serde_json::from_str(&http_body_json(&sbody))
-        .unwrap_or_else(|e| panic!("status 响应不是合法 JSON：{e}"));
-    assert_eq!(
-        sj.get("is_leader").and_then(|v| v.as_bool()),
-        Some(true),
-        "组建后本节点必须当选 Leader（J1 判定锚）：{sj}"
-    );
-    let meta_members = sj
-        .pointer("/meta/members")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    assert_eq!(
-        meta_members, 1,
-        "组建后 ClusterMeta 成员表必须含 1 个成员（权威快照就绪）：{sj}"
-    );
+    // 探活：健康端点可达（P5 起 /internal/cluster/* 管理面已退役——成员表直读
+    // 共享 DB，栈就绪观测面回到 /api/health + 优雅关停 join）
+    let (status, body) = http_get(h.addr, "/api/health").await;
+    assert_eq!(status, 200, "健康端点必须可达（集群栈就绪）：{body}");
     h.shutdown.cancel(); // main 现状 ServerHandle 字段：shutdown 为 CancellationToken
     let stopped = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -260,7 +197,7 @@ async fn cluster_stack_reaches_ready() {
     .await;
     assert!(
         stopped.map(|r| r.is_ok()).unwrap_or(false),
-        "优雅关停必须在超时内完成"
+        "优雅关停必须在超时内完成（raft shutdown/gossip leave 尾步悬挂即失败）"
     );
     remove_env("ADK_NODE_ID");
 }

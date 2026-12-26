@@ -19,16 +19,12 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 #[test]
 fn config_defaults_native_full_rollout_and_retain_finished_none() {
-    // P4 口径：native 是唯一默认执行路径——[ha] 默认 enabled=true / rollout=100
-    //（白名单默认为空，全量放行；显式 enabled=false 的语义是「回滚部署 P3- 旧
-    // 二进制」，进程内在 serve 装配段拒绝启动）。
+    // P5 口径：native 是唯一执行路径——开关/灰度/白名单配置面（`enabled`/
+    // `rollout_percent`/`whitelist` 字段与 [ha] `native_kernel_enabled`/
+    // `native_kernel_rollout_percent`）已随 legacy 残留清零整体删除（无字段即无
+    // 默认值——本测试锁定派生配置的队列与 GC 口径不变）。
     let ha = HaSection::default();
-    assert!(ha.native_kernel_enabled, "P4：默认必须开启 native 内核");
-    assert_eq!(ha.native_kernel_rollout_percent, 100, "P4：默认全量放行");
     let kc = NativeKernelConfig::from(&ha);
-    assert!(kc.enabled);
-    assert_eq!(kc.rollout_percent, 100);
-    assert!(kc.whitelist.is_empty(), "P4：白名单默认为空不产生收窄");
     assert_eq!(kc.queue, agent::native_kernel::NATIVE_QUEUE);
     let wc = kc.worker_config("w-test");
     assert!(

@@ -1,10 +1,9 @@
-//! 集群发现层（chitchat 0.14 封装）与节点协调（nodes 表同步）。
-//! 分层定位（设计 §3.1）：发现要快要容忍过期（视图可能过期，非权威）；
-//! 成员资格权威在 consensus（Raft 集群配置）；业务强一致在共享 DB。
-//! P4 起 sticky 路由/307/`session_assignments` 写面已退役（`router.rs` 整体下线，
-//! 表保留只读供二进制级回滚）；`Discovery`/`NodeSync` 为 P5 退役范围。
-pub mod discovery;
+//! 节点注册协调（共享 DB `nodes` 表自注册心跳）。
+//! **P5 起 raft（openraft）与 chitchat gossip 整体退役**（蓝图 §5 P5）：成员/活性
+//! 事实源 = 共享 DB nodes 表——节点启动即自注册心跳（NodeSync），健康与寻址走
+//! 共享 DB + 直连地址，无 gossip 端口、无 leader 概念；P4 已退役 sticky 路由/
+//! 307/`session_assignments` 写面（`router.rs` 整体下线，表保留只读供二进制级
+//! 回滚）。运维读改面在 admin-cli `cluster` 子命令（同库直连，与节点侧同口径）。
 pub mod node_sync;
 
-pub use discovery::{Discovery, MembershipView, NodeView};
 pub use node_sync::NodeSync;

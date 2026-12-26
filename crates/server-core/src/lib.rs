@@ -41,7 +41,6 @@ pub async fn join(addr: std::net::SocketAddr) -> AppResult<()> {
 /// serve_solo（域装配段与 cluster 分支共用，防两份装配代码漂移）；cluster 分支仅在
 /// feature "cluster" 开启时编译、未编译时报明确装配错误。
 pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppResult<ServerHandle> {
-    ensure_native_kernel_enabled(&cfg)?;
     match cfg.profile {
         config::Profile::Solo => serve_solo(cfg, shutdown).await,
         #[cfg(feature = "cluster")]
@@ -52,22 +51,6 @@ pub async fn serve(cfg: config::AppConfig, shutdown: CancellationToken) -> AppRe
                 .into(),
         )),
     }
-}
-
-/// P4 开关口径（蓝图 §5「P4 开关口径声明」）：进程内 legacy attended 执行面已随 P4
-/// 退役，`native_kernel_enabled=false` 在 P4+ 二进制上无进程内回退目标——装配段显式
-/// 拒绝启动并给出可操作错误。回退 legacy 行为的唯一方式 = **回滚部署 P3 及更早版本
-/// 的二进制**（其配套配置 `native_kernel_enabled=false` 在旧二进制上语义不变）。
-pub(crate) fn ensure_native_kernel_enabled(cfg: &config::AppConfig) -> AppResult<()> {
-    if !cfg.ha.native_kernel_enabled {
-        return Err(util::AppError::Invalid(
-            "[ha] native_kernel_enabled=false：P4 起进程内 legacy attended 执行面已退役，\
-             本二进制无 legacy 回退路径。如需 legacy 行为，请回滚部署 P3 及更早版本的二进制\
-             （配置语义随旧二进制不变）；在本二进制上请移除该开关或显式置 true。"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 pub mod board_dispatch;
@@ -334,8 +317,8 @@ pub(crate) struct DomainServices {
     pub skill_svc: Option<Arc<skill::SkillAdminService>>,
     /// 插件管理域服务（上传安装/启停/卸载级联；内部按 skill/mcp 装配挂点联动）。
     pub plugin_svc: Arc<plugin::PluginService>,
-    /// 原生多节点执行内核运行时（`[ha] native_kernel_enabled=false` 恒 None——
-    /// 仅测试形态；生产 serve 入口对显式 false 拒绝启动）。
+    /// 原生多节点执行内核运行时（native 是唯一执行路径——None 仅测试形态；P5 起
+    /// 无 `native_kernel_enabled` 开关，生产装配恒 Some）。
     pub native: Option<Arc<agent::native_kernel::NativeRuntime>>,
 }
 
@@ -612,14 +595,10 @@ pub(crate) async fn build_domain_services(
     // agent 依赖注入面（恒开）：完整 AgentDeps。
     // P4：legacy attended 镜像面/跨链 cross guard 已退役——执行互斥唯一事实源是
     // `adk_runs` 的 `concurrency_key` + 租约 epoch fencing。
-    // 原生内核（P1 起）：仅在 `[ha] native_kernel_enabled` 为真时连接并迁移原生 stores
-    //（P4 起生产 serve 入口对显式 false 拒绝启动，此处 None 仅测试形态）。
+    // 原生内核（P1 起）：连接并迁移原生 stores——P5 起无 `native_kernel_enabled`
+    // 开关（native 是唯一执行路径，装配恒连库迁移；None 仅测试形态）。
     let native_stores_opt: Option<Arc<agent::native_kernel::NativeStores>> =
-        if cfg.ha.native_kernel_enabled {
-            Some(crate::native_setup::connect_native_stores_for_profile(cfg, None).await?)
-        } else {
-            None
-        };
+        Some(crate::native_setup::connect_native_stores_for_profile(cfg, None).await?);
     let agent_deps = Arc::new(agent::AgentDeps {
         db: db.as_ref().clone(),
         transcript: Arc::new(transcript::TranscriptStore::new(
@@ -4233,31 +4212,6 @@ mod tests {
         // 产出面抽查：审批门单实例在位（同 V1 装配产出）；主动取消收尾
         let _ = ds.approval_gate;
         shutdown.cancel();
-    }
-
-    /// P4 开关口径（逃生口 = 回滚部署旧二进制）：`native_kernel_enabled=false` 在
-    /// serve 入口必须显式拒绝启动（进程内无 legacy 执行面可回退），错误文案给出
-    /// 可操作指引；默认配置（true）恒放行。
-    #[test]
-    fn serve_refuses_explicit_native_kernel_disabled() {
-        let mut cfg = config::AppConfig::default();
-        assert!(
-            crate::ensure_native_kernel_enabled(&cfg).is_ok(),
-            "默认配置（enabled=true）必须放行"
-        );
-        cfg.ha.native_kernel_enabled = false;
-        let err = crate::ensure_native_kernel_enabled(&cfg)
-            .err()
-            .unwrap_or_else(|| panic!("显式 false 必须拒绝启动"));
-        match err {
-            util::AppError::Invalid(msg) => {
-                assert!(
-                    msg.contains("native_kernel_enabled") && msg.contains("P3"),
-                    "错误文案必须指明开关与回滚指引：{msg}"
-                );
-            }
-            other => panic!("拒绝必须归 Invalid（参数错误），实际：{other:?}"),
-        }
     }
 
     // -------------------------------------------------------------------------

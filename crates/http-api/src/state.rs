@@ -67,7 +67,7 @@ pub struct Inner {
     /// 桌面内嵌：仅 127.0.0.1，默认禁 CORS（§4.3）
     pub embedded: bool,
     pub allowed_origins: Vec<String>,
-    /// 原生 DurableWorker 内核运行时（`[ha] native_kernel_enabled` 开启且装配成功才 Some；
+    /// 原生 DurableWorker 内核运行时（装配成功恒 Some——P5 起 native 是唯一执行路径；
     /// P4 起生产装配恒 Some——serve 入口对显式 false 拒绝启动，None 仅测试夹具形态）。
     pub native_kernel: Option<Arc<agent::native_kernel::NativeRuntime>>,
 }
