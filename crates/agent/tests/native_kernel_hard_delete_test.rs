@@ -94,6 +94,17 @@ async fn native_table_count_for_session(
 struct InfinitePartialLlm {
     calls: AtomicUsize,
     chunks: Arc<AtomicUsize>,
+    /// `true` = 只有**第 1 次**调用无限流，后续调用立即给终答。
+    ///
+    /// 给 `purge_business_rollback_...` 用：该用例在无限流进行中发了一条 steer，
+    /// 若 SteerBridge 的 40ms tick 在 `before` 取消前抢到它，P1 既有的
+    /// `SteerOutcome::Returned` 路径会在取消**之后**以幂等键 `steer-returned:<id>`
+    /// 追加一条 follow-up run（产品语义，正确且保留）。无限流 mock 下这条 follow-up
+    /// 会永久运行 → `run_status.unfinished` 合法地恒真 → 用例 9% 假红。
+    /// 置 `true` 让 follow-up 正常收尾（真实 LLM 下它本来也会结束），用例观测口径
+    /// 回到「原 run 的终态行/帧 + 会话最终回到非 unfinished」。
+    /// 其余用例不置位（行为与改动前逐字节一致）。
+    followup_terminates: bool,
 }
 
 #[async_trait::async_trait]
@@ -107,7 +118,13 @@ impl Llm for InfinitePartialLlm {
         _req: LlmRequest,
         _stream: bool,
     ) -> adk_core::Result<LlmResponseStream> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call > 0 && self.followup_terminates {
+            // 后续调用（steer-returned follow-up run）立即收尾：不制造永久悬挂。
+            return Ok(Box::pin(async_stream::stream! {
+                yield Ok(final_text("followup-done"));
+            }));
+        }
         let chunks = Arc::clone(&self.chunks);
         Ok(Box::pin(async_stream::stream! {
             loop {
@@ -140,6 +157,7 @@ async fn h1_hard_delete_queued_session_never_resurrected_and_cleans_derived_rows
     let llm = Arc::new(InfinitePartialLlm {
         calls: AtomicUsize::new(0),
         chunks: Arc::new(AtomicUsize::new(0)),
+        followup_terminates: false,
     });
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
@@ -313,6 +331,7 @@ async fn h1_hard_delete_running_session_stops_attempt_no_new_events() {
     let llm = Arc::new(InfinitePartialLlm {
         calls: AtomicUsize::new(0),
         chunks: Arc::clone(&chunks),
+        followup_terminates: false,
     });
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
@@ -339,7 +358,7 @@ async fn h1_hard_delete_running_session_stops_attempt_no_new_events() {
 
     wait_until(
         "run Running 且流式 chunk 持续产出",
-        Duration::from_secs(60),
+        Duration::from_secs(8),
         || {
             let control = control.clone();
             let chunks = Arc::clone(&chunks);
@@ -362,7 +381,7 @@ async fn h1_hard_delete_running_session_stops_attempt_no_new_events() {
     while bus_rx.try_recv().is_ok() {}
 
     // 短窗口内（3s 上限，实测通常 <0.3s）attempt 行转为 Cancelled。
-    wait_until("Running 删除后 attempt 短窗口转 Cancelled", Duration::from_secs(60), || {
+    wait_until("Running 删除后 attempt 短窗口转 Cancelled", Duration::from_secs(3), || {
         let runs = stores.inner_runs.clone();
         let id = sub.durable_run_id.clone();
         async move {
@@ -542,6 +561,7 @@ async fn h1_tenant_cascade_bypass_delete_sessions_fence_stops_and_never_resurrec
     let llm = Arc::new(InfinitePartialLlm {
         calls: AtomicUsize::new(0),
         chunks: Arc::clone(&chunks),
+        followup_terminates: false,
     });
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
@@ -563,7 +583,7 @@ async fn h1_tenant_cascade_bypass_delete_sessions_fence_stops_and_never_resurrec
         .unwrap_or_else(|e| panic!("submit: {e}"));
     wait_until(
         "run Running 且模型流已产出",
-        Duration::from_secs(60),
+        Duration::from_secs(8),
         || {
             let control = control.clone();
             let chunks = Arc::clone(&chunks);
@@ -588,7 +608,7 @@ async fn h1_tenant_cascade_bypass_delete_sessions_fence_stops_and_never_resurrec
     let events_at_bypass_delete = session_event_count(&fx, session).await;
     wait_until(
         "bypass 删除后 fence 在短窗口内停 attempt",
-        Duration::from_secs(60),
+        Duration::from_secs(3),
         || {
             let runs = stores.inner_runs.clone();
             let id = sub.durable_run_id.clone();
@@ -648,6 +668,7 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
     let llm = Arc::new(InfinitePartialLlm {
         calls: AtomicUsize::new(0),
         chunks: Arc::clone(&chunks),
+        followup_terminates: true,
     });
     let models: Arc<dyn NativeModelProvider> =
         Arc::new(MapModelProvider::with_default(llm.clone() as Arc<dyn Llm>));
@@ -671,7 +692,7 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
         )
         .await
         .unwrap_or_else(|e| panic!("submit: {e}"));
-    wait_until("run Running 且流式输出中", Duration::from_secs(60), || {
+    wait_until("run Running 且流式输出中", Duration::from_secs(8), || {
         let c = control.clone();
         let chunks = Arc::clone(&chunks);
         async move {
@@ -680,6 +701,13 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
         }
     })
     .await;
+    // 观测口径说明（P2 评审 §四取证）：这里发 steer 是为了断言回滚后 steer 行不被
+    // `before` 提前物理删。SteerBridge 的 40ms tick 若在下面 `before` 取消**之前**抢到
+    // 这条 steer，取消会让 `SteeringInbox::close()` 发出 `SteerOutcome::Returned`，
+    // 由 P1 既有路径以幂等键 `steer-returned:<steer_id>` 追加一条 follow-up run（合法
+    // 产品语义，保留）。本用例的 mock LLM 对 follow-up 调用立即给终答
+    // （`followup_terminates: true`），故 follow-up 正常收尾、不制造永久悬挂——
+    // 观测目标始终是「原 run（biz-purge-rb）的终态行/帧 + 会话最终回到非 unfinished」。
     let steer_id = control
         .steer(
             tenant,
@@ -732,7 +760,7 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
         "回滚后 adk_native_steer_inbox 原有 steer 行数保持 1 不被提前删除"
     );
     // 3) 被取消的 native run 行转 Cancelled，且 RunInterrupted 终态行写入 transcript（未被跳过标记吞）。
-    wait_until("回滚后被取消 run 落 Cancelled", Duration::from_secs(60), || {
+    wait_until("回滚后被取消 run 落 Cancelled", Duration::from_secs(3), || {
         let runs = stores.inner_runs.clone();
         let id = sub.durable_run_id.clone();
         async move { matches!(runs.get(&id).await, Ok(Some(r)) if r.state == RunState::Cancelled) }
@@ -740,7 +768,7 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
     .await;
     wait_until(
         "存活会话 transcript 有 RUN_INTERRUPTED 终态行",
-        Duration::from_secs(60),
+        Duration::from_secs(3),
         || {
             let fx_db = fx.db.clone();
             async move {
@@ -763,11 +791,22 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
         },
     )
     .await;
-    // 4) 订阅端收到对应终态帧（SSE 不永久挂死），run_status 在宽限后回到非 unfinished。
-    let frame = tokio::time::timeout(Duration::from_secs(60), async {
+    // 4) 订阅端收到原 run 的终态帧（SSE 不永久挂死），run_status 在宽限后回到非 unfinished。
+    //    只认 run_id == biz-purge-rb 的终态帧：同一会话上被 steer-returned 追加入队的
+    //    follow-up run 也会有它自己的终态帧（另一 run_id），跳过而非误判——断言强度
+    //    不降（原 run 的终态帧若被跳过标记吞掉，这里必然超时失败）。
+    let frame = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match bus_rx.recv().await {
-                Some(ev) if is_terminal_sse(&ev) => break ev,
+                Some(ev)
+                    if matches!(
+                        &ev,
+                        wire::SseEvent::RunInterrupted { run_id, .. } if run_id == "biz-purge-rb"
+                    ) =>
+                {
+                    break ev;
+                }
+                Some(ev) if is_terminal_sse(&ev) => continue,
                 Some(_) => continue,
                 None => panic!("bus 提前关闭"),
             }
@@ -776,23 +815,13 @@ async fn purge_business_rollback_preserves_terminal_state_for_surviving_session(
     .await;
     assert!(
         matches!(frame, Ok(wire::SseEvent::RunInterrupted { .. })),
-        "回滚后订阅端必须收到 RunInterrupted 终态帧（未被跳过标记吞）：{frame:?}"
+        "回滚后订阅端必须收到原 run 的 RunInterrupted 终态帧（未被跳过标记吞）：{frame:?}"
     );
-    // 宽限窗从 3s 放宽到 15s（纯时间窗 flake 修复，非断言语义变化）：`session_pending_
-    // terminal_biz` 的分支 B（最近 3s 内终态行且尚无标记）本身就占满 3s，叠加
-    // `pending_terminal_biz_with_grace` 每次至多 300ms 平滑与 Windows 并行测试线程
-    // 抖动，3s 窗在本机稳定复现 2–3/8 超时（与本批改动无关——A/B：撤销本批
-    // `terminal_lifecycle_row_exists` 改动后仍 2/8 复现）。断言语义不变（"最终回到
-    // 非 unfinished"），只放宽观测窗口。
-    // 观测窗从 3s 放宽到 60s（纯观测窗修复，断言语义不变：「最终回到非 unfinished」）。
-    // 根因是 P1 既有时间窗 flake：本文件 5 个用例并行跑在同一 SQLite（native store
-    // `busy_timeout=30s`），单次 SQL 可被 WAL 写锁挂数秒，`wait_until` 的 `f().await`
-    // 本身就可能耗掉整个 deadline。A/B 实证：撤销本批 `terminal_lifecycle_row_exists`
-    // 改动后仍 2/8 复现，与本批改动无关；本批另加终态标记自愈（`complete_terminal_marker`
-    // 失败即释放标记，不留「已抢占未完成」悬挂态卡住 `run_status`）。
+    // 收敛判据：原 run 终态 + 若被 steer-returned 追加了 follow-up，它也会正常收尾
+    //（`followup_terminates: true`）——两者都终态后 run_status 必须回到非 unfinished。
     wait_until(
         "回滚后 run_status 不永久卡 unfinished",
-        Duration::from_secs(60),
+        Duration::from_secs(3),
         || {
             let c = control.clone();
             async move { matches!(c.run_status(tenant, session).await, Ok(st) if !st.unfinished) }
